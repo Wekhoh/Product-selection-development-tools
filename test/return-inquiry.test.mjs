@@ -233,11 +233,15 @@ test('Stage 5A ② ReturnCauseDiagnosis: strict variant binding, honest complain
   badExcerpt.causes[0].citations[0].excerpt = 'thin box broke during shipping so buyer returned';
   assert.throws(() => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(badExcerpt), taskInput), /verbatim/i);
 
-  // Guard 2: Non-return complaint mislabeled as explicit_buyer_return rejected
+  // Guard 2: Non-return complaint mislabeled as explicit_buyer_return gracefully downgrades label instead of trashing paid report
   const badReturnClaim = structuredClone(validOutput);
   badReturnClaim.causes[1].claim_basis = 'explicit_buyer_return';
   badReturnClaim.causes[1].citations[0].mentions_return_explicitly = true;
-  assert.throws(() => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(badReturnClaim), taskInput), /return|refund/i);
+  const downgradedClaim = parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(badReturnClaim), taskInput);
+  assert.equal(downgradedClaim.valid, true);
+  assert.equal(downgradedClaim.causes[1].citations[0].mentions_return_explicitly, false);
+  assert.equal(downgradedClaim.causes[1].claim_basis, 'buyer_complaint_possible_return');
+  assert.equal(downgradedClaim.causes[1].claim_basis_label_zh, '买家抱怨／可能导致退货');
 
   // Guard 3: Citing 5-star review as a return cause rejected
   const bad5Star = structuredClone(validOutput);
@@ -787,9 +791,17 @@ test('Stage 5A Round 1 Astra Regressions (STD-1..3, SPEC-2..5): provider normali
     }),
     { ...ctx, reviews: [{ review_id: 'r-zh', stars: 2, variant_sku: 'WOOD', sku_verified: true, text: body }] },
   );
-  assert.throws(() => runExplicitReturn('I kept it because the return window closed.'), /affirmative buyer return/i);
-  assert.throws(() => runExplicitReturn('Can I get a refund?'), /affirmative buyer return/i);
-  assert.throws(() => runExplicitReturn('I did not return it.', 'return it'), /affirmative buyer return/i);
+  for (const [body, excerpt] of [
+    ['I kept it because the return window closed.'],
+    ['Can I get a refund?'],
+    ['I did not return it.', 'return it'],
+  ]) {
+    const downgraded = runExplicitReturn(body, excerpt ?? body);
+    assert.equal(downgraded.valid, true);
+    assert.equal(downgraded.causes[0].citations[0].mentions_return_explicitly, false);
+    assert.equal(downgraded.causes[0].claim_basis, 'buyer_complaint_possible_return');
+    assert.equal(downgraded.causes[0].claim_basis_label_zh, '买家抱怨／可能导致退货');
+  }
   assert.equal(runExplicitReturn('I returned it.').causes[0].claim_basis_label_zh, '买家明言退货');
 
   // SPEC-5: No-text deterministic summary synthesis + all-prose refund back-calc + private path rejection
@@ -1225,4 +1237,74 @@ test('Stage 5A Pipeline Wiring (SPEC-1 & STD-4): runPhase2Batch attaches optiona
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Synthetic Terra contract fixtures: saddened-to-return semantic preservation, \\u0002f URL slash repair + Chinese disclaimer, and 3层交叉胶合板 non-redaction', async () => {
+  const { buildRightsPreScreenRequest, parseRightsPreScreenResult, parse1688VisionInspectResult } = await import('../src/openai/workflow-tasks.mjs');
+  const { sanitizeDiagnosticText } = await import('../src/contracts.mjs');
+  const fixtures = JSON.parse(readFileSync(new URL('../fixtures/terra-real-redacted.json', import.meta.url), 'utf8'));
+
+  // A buyer can describe an explicit return in ordinary language.
+  const rcFix = fixtures.return_cause_saddened_to_return;
+  const parsedRc = parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(rcFix.raw_model_output), rcFix.task_input);
+  assert.equal(parsedRc.valid, true);
+  assert.equal(parsedRc.causes[0].claim_basis, 'explicit_buyer_return');
+  assert.equal(parsedRc.causes[0].claim_basis_label_zh, '买家明言退货');
+  assert.equal(parsedRc.causes[0].citations[0].mentions_return_explicitly, true);
+
+  // 2. Rights pre-screen response (\u0002f escaped slashes + Chinese disclaimer) + Chinese prompt instruction
+  const rightsFix = fixtures.rights_prescreen_u0002f_slash_escape;
+  const rightsReq = buildRightsPreScreenRequest(rightsFix.task_input);
+  const rightsPromptText = rightsReq.input[0].content[0].text;
+  assert.equal(rightsPromptText.includes('Initial public pre-screen only; this is not final legal clearance'), false);
+  assert.match(rightsPromptText, /本结论仅为公开信息初步排查提示，不构成最终法律放行或正式法律意见/);
+
+  const parsedRights = parseRightsPreScreenResult(wrapResponsesEnvelope(rightsFix.raw_model_output), rightsFix.task_input);
+  assert.equal(parsedRights.valid, true);
+  assert.equal(
+    parsedRights.specific_design_rights.citations[0].url,
+    'https://patents.google.com/patent/US516015A/en',
+  );
+  assert.equal(
+    parsedRights.applicable_public_requirements.citations[0].url,
+    'https://www.aphis.usda.gov/plant-imports/file-lacey-act-declaration/requirements',
+  );
+
+  // Also verify single malformed citation URL degrades gracefully instead of trashing whole paid response
+  const degradedRightsRaw = structuredClone(rightsFix.raw_model_output);
+  degradedRightsRaw.specific_design_rights.citations.push({
+    title: 'Truncated broken citation',
+    url: 'not-a-url-at-all',
+    identifier: null,
+    applies_to_target_spec: false,
+    legal_status: null,
+  });
+  const parsedDegraded = parseRightsPreScreenResult(wrapResponsesEnvelope(degradedRightsRaw), rightsFix.task_input);
+  assert.equal(parsedDegraded.valid, true);
+  assert.equal(parsedDegraded.specific_design_rights.citations.length, 2);
+
+  // 3. Multi-ply 1688 vision response ("3层交叉胶合板" / "3层交叉胶合结构") survives sanitizeDiagnosticText + parser intact
+  const visFix = fixtures.vision_1688_3ply_cross_plywood;
+  const sanitizedRawJson = sanitizeDiagnosticText(JSON.stringify(visFix.raw_model_output));
+  assert.equal(sanitizedRawJson.includes('[REDACTED_UNIT]'), false);
+  const parsedVis = parse1688VisionInspectResult(wrapResponsesEnvelope(JSON.parse(sanitizedRawJson)), visFix.task_input);
+  assert.equal(parsedVis.valid, true);
+  assert.equal(parsedVis.spec_match_verdict, 'mismatch');
+  assert.match(parsedVis.component_gaps[1], /3层交叉胶合结构/);
+  assert.match(parsedVis.wangwang_questions[1], /3层交叉胶合板/);
+
+  // 4. Real Terra 6.1 FactoryInquiryChecklist1688 Slot 2 compound negation ("不要首单优惠或不含运报价") must pass cleanly,
+  // while genuinely freight-excluded Slot 2 ("运费另算") still throws.
+  const inqFix = fixtures.factory_inquiry_negated_freight_excluded;
+  const parsedInq = parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(inqFix.raw_model_output), inqFix.task_input);
+  assert.equal(parsedInq.valid, true);
+  assert.match(parsedInq.wangwang_questions[1], /不要首单优惠或不含运报价/);
+
+  const badFreightInq = structuredClone(inqFix.raw_model_output);
+  badFreightInq.wangwang_questions[1] = '请报100套、300套发深圳价格与大货交期，运费另算。';
+  badFreightInq.structured_items[1].question_zh = badFreightInq.wangwang_questions[1];
+  assert.throws(
+    () => parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(badFreightInq), inqFix.task_input),
+    /freight-included|运费另算/,
+  );
 });

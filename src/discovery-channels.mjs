@@ -531,14 +531,6 @@ export function auditDiscoveryCoverage(store, {
   if (totalLeads === 0) {
     alerts.push({ code: 'empty_lead_pool', message: 'No raw_leads persisted yet; sweep multiple non-Amazon and in-site routes.' });
   } else {
-    const sortedChannels = Object.entries(byChannel).sort((a, b) => b[1] - a[1]);
-    const [topChannel, topCount] = sortedChannels[0];
-    if (totalLeads >= 3 && (topCount / totalLeads) > 0.70) {
-      alerts.push({
-        code: 'single_channel_concentration',
-        message: `${topCount}/${totalLeads} (${((topCount / totalLeads) * 100).toFixed(1)}%) leads originate from "${topChannel}"; broaden across neglected channels.`,
-      });
-    }
     const activeRoutes = DISCOVERY_ROUTES.filter(r => byRoute[r].leads > 0);
     if (totalLeads >= 3 && activeRoutes.length < 2) {
       alerts.push({
@@ -602,7 +594,6 @@ export function planDiscoveryBatch(store, {
   as_of_date = new Date().toISOString().slice(0, 10),
   max_channels = 6,
   task_slots = null,
-  enforce_80_20_mix = false,
   include_1688_cold_start = true,
   include_deferred = false,
 } = {}) {
@@ -631,11 +622,14 @@ export function planDiscoveryBatch(store, {
     primaryCountByChannel[m.channel_id] = (primaryCountByChannel[m.channel_id] ?? 0) + 1;
   }
 
-  // Score channels by neglect: untested routes & untested channels first, preferring non-keyword & supply-gap diversity.
+  // Prioritize third-party keyword/list/ABA/storefront channels (in_site) as primary discovery entrypoints,
+  // with off-site social/crowdfunding signals included as auxiliary — zero hardcoded percentage split.
   const ranked = allChannels.map(ch => {
-    const chCount = enforce_80_20_mix ? (primaryCountByChannel[ch.channel_id] ?? 0) : (coverage.channels[ch.channel_id] ?? 0);
+    const chCount = primaryCountByChannel[ch.channel_id] ?? 0;
     const routeCount = coverage.routes[ch.route]?.leads ?? 0;
-    const priority = (routeCount === 0 ? 100 : 0) +
+    const inSitePrimaryBoost = isStationOrigin(ch) ? 25 : 0;
+    const priority = inSitePrimaryBoost +
+      (routeCount === 0 ? 100 : 0) +
       (chCount === 0 ? 50 : Math.max(0, 20 - chCount * 5)) +
       (ch.non_keyword_origin ? 10 : 0) +
       (ch.default_opportunity_types.includes('supply_gap') ? 5 : 0);
@@ -648,42 +642,23 @@ export function planDiscoveryBatch(store, {
     };
   }).sort((a, b) => b.priority - a.priority || a.channel_id.localeCompare(b.channel_id));
 
-  let selected = [];
-  if (enforce_80_20_mix) {
-    const targetOffSite = Math.max(0, Math.round(totalSlots * 0.20));
-    const targetInSite = Math.max(0, totalSlots - targetOffSite);
-    const inSitePool = ranked.filter(ch => ch.station_origin === 'in_site');
-    const offSitePool = ranked.filter(ch => ch.station_origin === 'off_site');
-    const pickCycle = (pool, count) => {
-      const out = [];
-      if (pool.length === 0 || count <= 0) return out;
-      for (let i = 0; i < count; i++) out.push(pool[i % pool.length]);
-      return out;
-    };
-    selected = [...pickCycle(inSitePool, targetInSite), ...pickCycle(offSitePool, targetOffSite)];
-  } else {
-    // Pick up to totalSlots ensuring multi-route spread first, then filling remaining slots.
-    const pickedRoutes = new Set();
-    for (const ch of ranked) {
-      if (selected.length >= totalSlots) break;
-      if (!pickedRoutes.has(ch.route)) {
-        selected.push(ch);
-        pickedRoutes.add(ch.route);
-      }
-    }
-    for (const ch of ranked) {
-      if (selected.length >= totalSlots) break;
-      if (!selected.some(s => s.channel_id === ch.channel_id)) {
-        selected.push(ch);
-      }
+  const selected = [];
+  const inSitePool = ranked.filter(ch => ch.station_origin === 'in_site');
+  const offSitePool = ranked.filter(ch => ch.station_origin === 'off_site');
+  // Qualitative ordering: cover primary third-party keyword/list/storefront tools first, ensure at least one auxiliary off-site channel when slots >= 2, and cycle if totalSlots exceeds distinct active channels.
+  const orderedDistinct = [...inSitePool, ...offSitePool];
+  if (totalSlots >= 2 && inSitePool.length > 0 && offSitePool.length > 0 && totalSlots <= inSitePool.length) {
+    for (let i = 0; i < totalSlots - 1; i++) selected.push(inSitePool[i]);
+    selected.push(offSitePool[0]);
+  } else if (orderedDistinct.length > 0) {
+    for (let i = 0; i < totalSlots; i++) {
+      selected.push(orderedDistinct[i % orderedDistinct.length]);
     }
   }
 
   return {
     as_of_date,
-    policy_note: enforce_80_20_mix
-      ? '80% station-internal (SellerSprite + SIF) / 20% off-site auxiliary independent discovery task split; station_verification calls on off-site leads do not consume primary 80% slots.'
-      : 'Anti-convergence planning guide (no forced category/source quotas; cooldown on one form never suspends other sources).',
+    policy_note: 'Keyword & third-party tool discovery primary (SellerSprite / SIF), off-site social/crowdfunding auxiliary (no fixed percentage quota; station_verification calls on off-site leads do not inflate primary discovery counts).',
     gate0_defaults: {
       exclude_childrens_products: true,
       avoid_red_ocean: { apparel: true, consumer_electronics_3c: true, red_ocean_furniture: false },

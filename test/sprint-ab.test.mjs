@@ -731,7 +731,7 @@ test('P0-5: Multi-channel anti-convergence registry, coverage audit, batch plann
     spec_match: { candidate_url: 'not-a-url', matched: true },
   }), /SpecMatcher|url|dimensions|match/i);
 
-  // Add 6 Amazon in-site leads so coverage audit flags single-channel concentration (>70%) & plans untested routes first!
+  // A productive channel can supply most leads while untested routes remain visible.
   for (let i = 1; i <= 6; i++) {
     store.upsertRawLead({
       lead_id: `ld-amz-${i}`,
@@ -743,7 +743,7 @@ test('P0-5: Multi-channel anti-convergence registry, coverage audit, batch plann
     });
   }
   const audit = auditDiscoveryCoverage(store);
-  assert.ok(audit.anti_convergence_alerts.some(a => a.code === 'single_channel_concentration'));
+  assert.equal(audit.anti_convergence_alerts.some(a => a.code === 'single_channel_concentration'), false);
   assert.ok(audit.available_untested_channels.includes('1688_factory_cold_start'));
   assert.equal(DISCOVERY_CHANNELS.x_twitter.active, false);
   assert.equal(resolveChannelMeta('x').channel_id, 'x_twitter');

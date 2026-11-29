@@ -28,6 +28,7 @@ import {
 import { attachStoreDiscoveryProvenance } from '../discovery.mjs';
 import { scoreBatch } from '../scoring.mjs';
 import { renderReport } from '../report.mjs';
+import { serializeRedactedResultBytes } from '../contracts.mjs';
 import { ingestTrialSpecification } from '../raw-ingest.mjs';
 import {
   WORKFLOW_RESPONSES_TASKS,
@@ -417,20 +418,19 @@ export async function runDailyWorkflowBatchCommand({
     const discoveryPlan = planDiscoveryBatch(store, {
       max_channels: Math.max(5, limit),
       task_slots: Math.max(5, limit),
-      enforce_80_20_mix: true,
     });
     const coverageAudit = auditDiscoveryCoverage(store, { profile_revision: profile.revision });
     const isPaused = Boolean(queueState && queueState.status === 'CAPTCHA_PAUSED');
-    let marked = { updated_count: 0, presented_at: null, form_ids: [] };
-    let selectedForms = selection.selected;
-    if (!hasDryRun && !isPaused && selection.selected.length > 0) {
-      marked = store.markFormsPresented(selection.selected.map(s => s.form_id));
-      selectedForms = selection.selected.map(s => ({
-        ...s,
-        last_presented_at: marked.presented_at,
-        presentation_count: (s.presentation_count ?? 0) + 1,
-      }));
-    }
+    const shouldMarkPresented = !hasDryRun && !isPaused && selection.selected.length > 0;
+    if (shouldMarkPresented) store._assertWritable();
+    const plannedPresentedAt = shouldMarkPresented ? new Date().toISOString() : null;
+    const selectedForms = shouldMarkPresented
+      ? selection.selected.map(s => ({
+          ...s,
+          last_presented_at: plannedPresentedAt,
+          presentation_count: (s.presentation_count ?? 0) + 1,
+        }))
+      : selection.selected;
     const { selected: _ignoredSelected, ...selectionMeta } = selection;
     const outStore = {
       ok: true,
@@ -448,11 +448,11 @@ export async function runDailyWorkflowBatchCommand({
         resumable: true,
       } : {}),
       queue_state: queueState,
-      marked_presented: marked.updated_count > 0,
-      presented_at: marked.presented_at,
+      marked_presented: shouldMarkPresented,
+      presented_at: plannedPresentedAt,
       ...selectionMeta,
       selected_forms: selectedForms,
-      discovery_plan_80_20: discoveryPlan,
+      discovery_plan: discoveryPlan,
       coverage_audit: coverageAudit,
     };
     checkOperatorPayload(outStore);
@@ -463,6 +463,9 @@ export async function runDailyWorkflowBatchCommand({
         Buffer.from(jsonStore, 'utf8'),
         [...sqlitePaths(dbPath), profilePath],
       );
+    }
+    if (shouldMarkPresented) {
+      store.markFormsPresented(selection.selected.map(s => s.form_id), plannedPresentedAt);
     }
     streams.stdout.write(jsonStore);
     return 0;
@@ -619,9 +622,12 @@ export async function runDailyWorkflowBatchCommand({
     const { form: upsertedForm } = store.upsertCandidateForm(formObj, {
       preserveExisting: Boolean(existingDbForm && !hasExplicitFormSpec),
     });
-    const quoteList = (Array.isArray(rawItem.quotes)
+    const rawQuoteArr = Array.isArray(rawItem.quotes)
       ? rawItem.quotes
-      : (rawItem.quote && typeof rawItem.quote === 'object' ? [rawItem.quote] : [])
+      : (Array.isArray(rawItem.quotes_1688)
+          ? rawItem.quotes_1688
+          : (Array.isArray(rawItem.sourcing_quotes_1688) ? rawItem.sourcing_quotes_1688 : null));
+    const quoteList = (rawQuoteArr ?? (rawItem.quote && typeof rawItem.quote === 'object' ? [rawItem.quote] : [])
     ).filter(qObj => {
       if (!qObj || typeof qObj !== 'object') return false;
       if ((profile.revision ?? 59) >= 59 && qObj.require_ui_readback === false) {
@@ -968,7 +974,6 @@ export async function runDailyWorkflowBatchCommand({
     ? planDiscoveryBatch(store, {
         max_channels: Math.max(5, hydratedItems.length),
         task_slots: Math.max(5, hydratedItems.length),
-        enforce_80_20_mix: true,
       })
     : null;
   const batchIdOpt = values['batch-id']?.trim() || (typeof spec?.batch_id === 'string' && spec.batch_id.trim() ? spec.batch_id.trim() : null);
@@ -1080,7 +1085,10 @@ export async function runDailyWorkflowBatchCommand({
             : (targetQueue === 'deferred' ? 'deferred' : 'pending_evidence'));
         let mutated = false;
         for (const sc of scoredSingle.candidates) {
-          if ((sc.candidate_id ?? sc.id) === singleFormId && sc.qualification?.counts_toward_target === true) {
+          const needsWorkflowOverride =
+            (sc.candidate_id ?? sc.id) === singleFormId &&
+            (sc.qualification?.counts_toward_target === true || sc.queue !== targetQueue || sc.effective_disposition !== targetDisposition);
+          if (needsWorkflowOverride) {
             sc.queue = targetQueue;
             sc.effective_disposition = targetDisposition;
             sc.qualification = {
@@ -1162,7 +1170,7 @@ export async function runDailyWorkflowBatchCommand({
       if (Array.isArray(storedPackagingShortlist) && storedPackagingShortlist.length > 0) {
         scoredSingle.packaging_redesign_shortlist = storedPackagingShortlist;
       }
-      const resBytes = Buffer.from(`${JSON.stringify(scoredSingle, null, 2)}\n`, 'utf8');
+      const resBytes = serializeRedactedResultBytes(scoredSingle);
       const htmBytes = Buffer.from(renderReport(scoredSingle, boundSingleBatch), 'utf8');
       singleExportedReport = await writeReportArtifacts(requestedReportDir, {
         resultBytes: resBytes,
@@ -1188,7 +1196,7 @@ export async function runDailyWorkflowBatchCommand({
       selected_count: selectedRawItems.length,
       truncated_by_limit: explicitLimit !== undefined && inputItemCount > explicitLimit,
     } : {}),
-    ...(discoveryPlan ? { discovery_plan_80_20: discoveryPlan } : {}),
+    ...(discoveryPlan ? { discovery_plan: discoveryPlan } : {}),
     ...(coverageAudit ? { coverage_audit: coverageAudit } : {}),
     ...(reverseSolution ? { reverse_1688: reverseSolution } : {}),
     ...(singleExportedReport ? { exported: singleExportedReport } : {}),

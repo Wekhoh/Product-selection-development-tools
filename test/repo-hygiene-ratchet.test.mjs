@@ -14,6 +14,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { STATES as REPORT_STATES } from '../src/report.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -38,6 +39,16 @@ const R1_GOVERNANCE_FILES = Object.freeze([
   '.github/PULL_REQUEST_TEMPLATE.md',
   'docs/API-MIGRATION.md',
 ]);
+
+// Shrink-only monotonic line ceilings on the 6 largest legacy monoliths (anti-relaxation rule: may only decrease).
+const MONOLITH_LINE_CEILINGS = Object.freeze({
+  'src/openai/budget-ledger.mjs': 6083,
+  'src/pipeline.mjs': 6072,
+  'src/fba-calculator.mjs': 6064,
+  'src/openai/client.mjs': 5992,
+  'src/store.mjs': 4610,
+  'src/scoring.mjs': 4471,
+});
 
 // Frozen SHA-256 + byte-length manifest of all 22 files under docs/archive/ (PR #40 merged main).
 // Embedded directly so immutability is enforced even under shallow CI checkouts (fetch-depth: 1).
@@ -968,7 +979,7 @@ test('hygiene rule 5 (negative & boundary): catches new duplicate utils and emai
   }
 });
 
-// --- Rule 6: R1 governance docs ratchet ---
+// --- Rule 6 (slimmed): Single Rule-to-Enforcer table & SSOT review governance in docs/DEVELOPMENT.md ---
 
 const R1_BANNED_PATTERNS = [
   { label: '自由发挥', re: /自由发挥/ },
@@ -976,66 +987,331 @@ const R1_BANNED_PATTERNS = [
   { label: '<= 2 calls', re: /<=\s*2\s*calls/i },
 ];
 
-function assertR1GovernanceDocs(repoRoot, files = R1_GOVERNANCE_FILES) {
+function assertR1GovernanceDocs(repoRoot, files = R1_GOVERNANCE_FILES, singleTableDoc = 'docs/DEVELOPMENT.md') {
   const failures = [];
   for (const rel of files) {
     const content = readFileSync(join(repoRoot, rel), 'utf8');
     for (const { label, re } of R1_BANNED_PATTERNS) {
       if (re.test(content)) {
-        failures.push(`${rel}: contains banned R1 pattern (${label})`);
+        failures.push(`${rel}: contains retired multi-round/nitpick pattern (${label}); see ${singleTableDoc}`);
       }
     }
-    if (!/(?:1-round|1\s+round|1\s*轮)/i.test(content)) {
-      failures.push(`${rel}: missing strict 1-round GPT cap`);
+  }
+  const devAbs = join(repoRoot, singleTableDoc);
+  if (!existsSync(devAbs)) {
+    failures.push(`${singleTableDoc}: missing single Rule-to-Enforcer governance document`);
+  } else {
+    const devContent = readFileSync(devAbs, 'utf8');
+    if (!devContent.includes('| Active Rule / Invariant | Automated Enforcer | Scope & Ratchet Ceiling |')) {
+      failures.push(`${singleTableDoc}: missing single Rule-to-Enforcer table header`);
     }
-    if (!/strictly\s+ZERO\s+(?:post-review\s+)?code\s+edits/i.test(content)) {
-      failures.push(`${rel}: missing strictly ZERO code edits gate`);
+    if (!devContent.includes('目标 + 验收标准 + 两条边界')) {
+      failures.push(`${singleTableDoc}: missing SSOT prompt template "目标 + 验收标准 + 两条边界"`);
     }
-    if (!/桶\s*A/.test(content) || !/桶\s*B/.test(content)) {
-      failures.push(`${rel}: missing Chinese two-bucket approval summary (桶 A / 桶 B)`);
-    }
-    if (rel === 'docs/DEVELOPMENT.md' && !content.includes('目标 + 验收标准 + 两条边界')) {
-      failures.push(`${rel}: missing SSOT prompt template "目标 + 验收标准 + 两条边界"`);
+    if (!/strictly\s+ZERO\s+(?:post-review\s+)?code\s+edits/i.test(devContent) || !/桶\s*A/.test(devContent) || !/桶\s*B/.test(devContent)) {
+      failures.push(`${singleTableDoc}: missing Zero-Edit Owner Two-Bucket Approval Gate (桶 A / 桶 B)`);
     }
   }
   assert.deepEqual(
     failures,
     [],
-    `R1 governance doc invariant failure(s):\n${failures.map(f => `  - ${f}`).join('\n')}`,
+    `Governance & Rule-to-Enforcer invariant failure(s) (fix in ${singleTableDoc} or remove retired pattern):\n${failures.map(f => `  - ${f}`).join('\n')}`,
   );
   return files.length;
 }
 
-test('hygiene rule 6 (live): 5 governance/template files enforce strict 1-round GPT cap + zero-edit owner two-bucket gate and ban nitpick/multi-round rules', () => {
+test('hygiene rule 6 (live): slimmed governance check points to single Rule-to-Enforcer table in docs/DEVELOPMENT.md and blocks retired multi-round patterns', () => {
   assert.equal(assertR1GovernanceDocs(REPO_ROOT), 5);
 });
 
-test('hygiene rule 6 (negative & boundary): detects banned 自由发挥 / 3 rounds / <= 2 calls or missing R1 two-bucket gate', () => {
+test('hygiene rule 6 (negative & boundary): detects banned 自由发挥 / 3 rounds / <= 2 calls or missing single Rule-to-Enforcer table', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hygiene-r6-'));
   try {
-    const docPath = join(dir, 'GOV.md');
-    const validText = [
-      'Strict 1-round cap on ALL GPT reviews.',
-      'Strictly ZERO code edits after ANY GPT review until owner approves.',
-      'Present 桶 A: 真问题·建议修 / 桶 B: 过度防御·建议驳回 in plain Chinese.',
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    const devPath = join(dir, 'docs', 'DEVELOPMENT.md');
+    const peerPath = join(dir, 'AGENTS.md');
+    const validDev = [
+      '| Active Rule / Invariant | Automated Enforcer | Scope & Ratchet Ceiling |',
+      'Prompt template: 目标 + 验收标准 + 两条边界.',
+      'Strictly ZERO code edits after ANY GPT review until owner approves 桶 A / 桶 B.',
     ].join('\n');
-    writeFileSync(docPath, validText, 'utf8');
-    assert.equal(assertR1GovernanceDocs(dir, ['GOV.md']), 1);
+    writeFileSync(devPath, validDev, 'utf8');
+    writeFileSync(peerPath, ' concise pointer to docs/DEVELOPMENT.md\n', 'utf8');
+    assert.equal(assertR1GovernanceDocs(dir, ['AGENTS.md', 'docs/DEVELOPMENT.md'], 'docs/DEVELOPMENT.md'), 2);
 
     for (const badLine of ['Add + 自由发挥', 'Max 3 rounds allowed', 'Capped at <= 2 calls']) {
-      writeFileSync(docPath, `${validText}\n${badLine}\n`, 'utf8');
+      writeFileSync(peerPath, `${badLine}\n`, 'utf8');
       assert.throws(
-        () => assertR1GovernanceDocs(dir, ['GOV.md']),
-        /R1 governance doc invariant failure/,
+        () => assertR1GovernanceDocs(dir, ['AGENTS.md', 'docs/DEVELOPMENT.md'], 'docs/DEVELOPMENT.md'),
+        /contains retired multi-round\/nitpick pattern/,
       );
     }
 
-    writeFileSync(docPath, 'Strict 1-round cap only.\n', 'utf8');
+    writeFileSync(peerPath, 'clean\n', 'utf8');
+    writeFileSync(devPath, 'Missing table header\n', 'utf8');
     assert.throws(
-      () => assertR1GovernanceDocs(dir, ['GOV.md']),
-      /missing strictly ZERO code edits gate/,
+      () => assertR1GovernanceDocs(dir, ['AGENTS.md', 'docs/DEVELOPMENT.md'], 'docs/DEVELOPMENT.md'),
+      /missing single Rule-to-Enforcer table header/,
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// --- Rule 7: Shrink-only monotonic line ceilings on 6 legacy monoliths ---
+
+function countLogicalSourceLines(textContent) {
+  return textContent.replace(/\r?\n$/, '').split(/\r?\n/).length;
+}
+
+function assertMonolithLineCeilings(repoRoot, ceilings = MONOLITH_LINE_CEILINGS) {
+  const violations = [];
+  const counts = {};
+  for (const [relPath, ceiling] of Object.entries(ceilings)) {
+    const abs = join(repoRoot, relPath);
+    if (!existsSync(abs)) {
+      violations.push(`${relPath}: file missing (update MONOLITH_LINE_CEILINGS only if intentionally retired)`);
+      continue;
+    }
+    const lineCount = countLogicalSourceLines(readFileSync(abs, 'utf8'));
+    counts[relPath] = lineCount;
+    if (lineCount > ceiling) {
+      violations.push(
+        `${relPath}: ${lineCount} lines > shrink-only ceiling ${ceiling} (+${lineCount - ceiling}). ` +
+        'Extract new logic into a focused helper module at the touched seam instead of growing this monolith, and NEVER raise MONOLITH_LINE_CEILINGS without explicit owner approval.',
+      );
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `Monolith line-ceiling ratchet violation(s):\n${violations.map(v => `  - ${v}`).join('\n')}`,
+  );
+  return counts;
+}
+
+test('hygiene rule 7 (live): 6 legacy monoliths stay at or below shrink-only line ceilings', () => {
+  const counts = assertMonolithLineCeilings(REPO_ROOT);
+  assert.equal(Object.keys(counts).length, 6);
+});
+
+test('hygiene rule 7 (negative & boundary): exact ceiling passes while +1 line fails with actionable extraction instructions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r7-'));
+  try {
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    const f = join(dir, 'src', 'mono.mjs');
+    writeFileSync(f, 'const a = 1;\nconst b = 2;\nconst c = 3;\n', 'utf8');
+    assert.deepEqual(assertMonolithLineCeilings(dir, { 'src/mono.mjs': 3 }), { 'src/mono.mjs': 3 });
+
+    writeFileSync(f, 'const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n', 'utf8');
+    assert.throws(
+      () => assertMonolithLineCeilings(dir, { 'src/mono.mjs': 3 }),
+      /4 lines > shrink-only ceiling 3.*Extract new logic into a focused helper module/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Rule 8: Active-docs stale src/, test/, scripts/ path scanner ---
+
+function collectActiveDocMarkdownFiles(repoRoot) {
+  const rootCandidates = ['README.md', 'AGENTS.md', 'GLOSSARY.md', '.github/PULL_REQUEST_TEMPLATE.md']
+    .map(rel => join(repoRoot, rel))
+    .filter(abs => existsSync(abs));
+  const docsDir = join(repoRoot, 'docs');
+  if (!existsSync(docsDir)) return rootCandidates;
+  const archiveDirNorm = toPosixRel(repoRoot, join(docsDir, 'archive'));
+  const docFiles = walkFiles(docsDir, (full, name) => {
+    if (!name.endsWith('.md')) return false;
+    const rel = toPosixRel(repoRoot, full);
+    return rel !== archiveDirNorm && !rel.startsWith(`${archiveDirNorm}/`);
+  });
+  return [...rootCandidates, ...docFiles];
+}
+
+function scanStaleCodePathsInActiveDocs(repoRoot) {
+  const mdFiles = collectActiveDocMarkdownFiles(repoRoot);
+  const pathRefRe = /(?:^|[\s`("'\[\]])((?:\.\.\/|\.\/)?(?:src|test|scripts)\/[A-Za-z0-9_./*{},-]+)/g;
+  const missing = [];
+  let checkedCount = 0;
+
+  for (const mdFile of mdFiles) {
+    const raw = readFileSync(mdFile, 'utf8');
+    const relMd = toPosixRel(repoRoot, mdFile);
+    let match;
+    while ((match = pathRefRe.exec(raw)) !== null) {
+      const token = match[1]
+        .replace(/[.,;:!?)'"`\]>]+$/, '')
+        .replace(/:L?\d+(?:[-..]+\d+)?$/i, '')
+        .replace(/#L\d+.*$/i, '');
+      if (!token) continue;
+
+      const braceMatch = /^(.*)\{([^{}]+)\}(.*)$/.exec(token);
+      const expanded = braceMatch
+        ? braceMatch[2].split(',').map(part => `${braceMatch[1]}${part.trim()}${braceMatch[3]}`)
+        : [token];
+
+      for (const candidateRel of expanded) {
+        if (candidateRel.includes('*')) {
+          const prefix = candidateRel.split('*')[0].replace(/\/+$/, '');
+          if (!prefix) continue;
+          checkedCount += 1;
+          const fromDoc = resolve(dirname(mdFile), prefix);
+          const fromRoot = resolve(repoRoot, prefix.replace(/^(?:\.\.\/|\.\/)+/, ''));
+          if (!existsSync(fromDoc) && !existsSync(fromRoot)) {
+            missing.push({ from: relMd, reference: token, missing_target: prefix });
+          }
+          continue;
+        }
+        checkedCount += 1;
+        const fromDoc = resolve(dirname(mdFile), candidateRel);
+        const fromRoot = resolve(repoRoot, candidateRel.replace(/^(?:\.\.\/|\.\/)+/, ''));
+        if (!existsSync(fromDoc) && !existsSync(fromRoot)) {
+          missing.push({ from: relMd, reference: token, missing_target: candidateRel });
+        }
+      }
+    }
+  }
+  return { mdFilesCount: mdFiles.length, checkedCount, missing };
+}
+
+function assertNoStaleCodePathsInActiveDocs(repoRoot) {
+  const res = scanStaleCodePathsInActiveDocs(repoRoot);
+  assert.deepEqual(
+    res.missing,
+    [],
+    'Stale src/, test/, or scripts/ path(s) found in active docs (update or remove outdated path references):\n' +
+      res.missing.map(m => `  - ${m.from}: "${m.reference}" -> missing "${m.missing_target}"`).join('\n'),
+  );
+  return res;
+}
+
+test('hygiene rule 8 (live): active docs contain zero stale src/, test/, or scripts/ paths without false-positiving on docs/ names', () => {
+  const res = assertNoStaleCodePathsInActiveDocs(REPO_ROOT);
+  assert.ok(res.checkedCount >= 100);
+});
+
+test('hygiene rule 8 (negative & boundary): catches deleted src/test/scripts paths in active docs while ignoring docs/archive/ and planned docs/ names', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r8-'));
+  try {
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    mkdirSync(join(dir, 'test'), { recursive: true });
+    mkdirSync(join(dir, 'docs', 'archive'), { recursive: true });
+    writeFileSync(join(dir, 'src', 'real.mjs'), 'export const x = 1;\n', 'utf8');
+    writeFileSync(join(dir, 'test', 'real.test.mjs'), 'export const t = 1;\n', 'utf8');
+    // Frozen archive may mention retired paths without triggering Rule 8
+    writeFileSync(join(dir, 'docs', 'archive', 'OLD.md'), 'Retired `test/revision58.test.mjs`.\n', 'utf8');
+    // Planned docs/ARCHITECTURE.md & docs/RUNBOOK.md must NOT trigger Rule 8
+    writeFileSync(
+      join(dir, 'docs', 'STATE.md'),
+      'See `src/real.mjs:12`, `../test/real.test.mjs`, and planned `docs/ARCHITECTURE.md` / `docs/RUNBOOK.md`.\n',
+      'utf8',
+    );
+    assert.equal(assertNoStaleCodePathsInActiveDocs(dir).missing.length, 0);
+
+    writeFileSync(
+      join(dir, 'docs', 'STATE.md'),
+      'Broken pointer to `src/deleted-shadow-helper.mjs`.\n',
+      'utf8',
+    );
+    assert.throws(
+      () => assertNoStaleCodePathsInActiveDocs(dir),
+      /Stale src\/, test\/, or scripts\/ path[\s\S]*src\/deleted-shadow-helper\.mjs/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Rule 9: report.mjs STATES enum full-coverage check against scoring.mjs screening condition statuses ---
+
+function extractScreeningConditionStatusesFromScoringSource(scoringSourceText) {
+  const evalProfitStart = scoringSourceText.indexOf('function scoreEconomics(');
+  const aggregateStart = scoringSourceText.indexOf('function aggregate(', Math.max(0, evalProfitStart));
+  assert.ok(evalProfitStart >= 0 && aggregateStart > evalProfitStart, 'Could not locate scoreEconomics..screenCandidate region in scoring.mjs');
+  const slice = scoringSourceText.slice(evalProfitStart, aggregateStart);
+
+  const statuses = new Set();
+  // 1. marginStatus assignments: let marginStatus = '...' or marginStatus = '...'
+  for (const m of slice.matchAll(/\bmarginStatus\s*=\s*'([a-z_]+)'/g)) {
+    statuses.add(m[1]);
+  }
+  // 2. rightsStatus assignments / ternaries
+  const rightsBlock = /const\s+rightsStatus\s*=([\s\S]*?);/.exec(slice);
+  if (rightsBlock) {
+    for (const m of rightsBlock[1].matchAll(/'([a-z_]+)'/g)) {
+      if (m[1] !== 'scored') statuses.add(m[1]);
+    }
+  }
+  // 3. Explicit condition object `status: ...` expressions inside screenCandidate conditions
+  const condStart = slice.indexOf('const conditions = [');
+  const condEnd = slice.indexOf('const status = conditions.some', Math.max(0, condStart));
+  if (condStart >= 0 && condEnd > condStart) {
+    const condRegion = slice.slice(condStart, condEnd);
+    for (const lineMatch of condRegion.matchAll(/\bstatus:\s*([^\n,]+)/g)) {
+      for (const lit of lineMatch[1].matchAll(/'([a-z_]+)'/g)) {
+        statuses.add(lit[1]);
+      }
+    }
+  }
+  return [...statuses].sort();
+}
+
+function assertReportStatesCoverScoringStatuses(scoringSourceText, statesMap = REPORT_STATES) {
+  const emitted = extractScreeningConditionStatusesFromScoringSource(scoringSourceText);
+  assert.ok(emitted.length >= 5, `Expected >= 5 screening condition statuses in scoring.mjs, found: ${emitted.join(', ')}`);
+  const missingOrUntranslated = [];
+  for (const st of emitted) {
+    const label = statesMap?.[st];
+    if (typeof label !== 'string' || !label.trim()) {
+      missingOrUntranslated.push(`${st}: missing from src/report.mjs STATES`);
+    } else if (!/[\u4e00-\u9fff]/.test(label)) {
+      missingOrUntranslated.push(`${st}: STATES["${st}"]="${label}" lacks Simplified Chinese translation`);
+    }
+  }
+  assert.deepEqual(
+    missingOrUntranslated,
+    [],
+    `Unmapped or untranslated screening condition status(es) in src/report.mjs STATES:\n${missingOrUntranslated.map(x => `  - ${x}`).join('\n')}`,
+  );
+  return emitted;
+}
+
+test('hygiene rule 9 (live): src/report.mjs STATES translates every screening condition status emitted by src/scoring.mjs into Simplified Chinese', () => {
+  const scoringTxt = readFileSync(join(REPO_ROOT, 'src', 'scoring.mjs'), 'utf8');
+  const emitted = assertReportStatesCoverScoringStatuses(scoringTxt, REPORT_STATES);
+  assert.deepEqual(emitted, ['crossing_pass', 'defer', 'fail', 'pass', 'pending']);
+});
+
+test('hygiene rule 9 (negative & boundary): fails if scoring.mjs introduces a new condition status or STATES leaves an English placeholder', () => {
+  const syntheticScoring = [
+    'function scoreEconomics() {',
+    "  let marginStatus = 'pending';",
+    "  marginStatus = 'crossing_pass';",
+    "  marginStatus = 'borderline_new_state';",
+    '}',
+    'function screenCandidate() {',
+    "  const rightsStatus = 'pass';",
+    '  const conditions = [',
+    "    { id: 'reference_price', status: ok ? 'pass' : 'fail' },",
+    "    { id: 'strong_date_dependency', status: 'defer' },",
+    '  ];',
+    '  const status = conditions.some(c => c.status === "fail") ? "excluded" : "eligible";',
+    '}',
+    'function aggregate() {}',
+  ].join('\n');
+
+  assert.throws(
+    () => assertReportStatesCoverScoringStatuses(syntheticScoring, REPORT_STATES),
+    /borderline_new_state: missing from src\/report\.mjs STATES/,
+  );
+
+  assert.throws(
+    () => assertReportStatesCoverScoringStatuses(
+      readFileSync(join(REPO_ROOT, 'src', 'scoring.mjs'), 'utf8'),
+      { ...REPORT_STATES, crossing_pass: 'crossing_pass' },
+    ),
+    /crossing_pass: STATES\["crossing_pass"\]="crossing_pass" lacks Simplified Chinese translation/,
+  );
 });

@@ -210,7 +210,7 @@ export function calculateEconomics(input, options = {}) {
     delete copy.exact_usd_rational;
     return copy;
   });
-  fraction(r, 'refund_fraction');
+  if (r != null) fraction(r, 'refund_fraction');
   const map = new Map();
   for (const line of lines) {
     if (!REQUIRED_COSTS.includes(line.id) || map.has(line.id)) throw new TypeError(`Unknown or duplicate cost: ${line.id}`);
@@ -218,6 +218,11 @@ export function calculateEconomics(input, options = {}) {
       typeof line.basis !== 'string' || !line.basis.trim()) throw new TypeError(`Cost status and basis required: ${line.id}`);
     if (line.amount_usd !== null && (!finite(line.amount_usd) || line.amount_usd < 0)) throw new TypeError(`Invalid amount: ${line.id}`);
     if (line.status === 'not_applicable' && line.amount_usd !== 0) throw new TypeError(`Not-applicable cost must be explicit zero: ${line.id}`);
+    if (r == null && (line.id === 'referral' || line.id === 'collection' ||
+      (line.id === 'returns_processing' && input.physical_return_fraction == null))) {
+      line.status = 'pending';
+      line.amount_usd = null;
+    }
     map.set(line.id, line);
   }
   // ADR-0002 (P1-5): Explicit bare-goods ledgers (`cost_basis: 'bare_goods_1688'` / `bare_goods_screening: true`)
@@ -711,7 +716,7 @@ export function calculateEconomics(input, options = {}) {
     }
   }
 
-  if (options.requireFeeBasis) {
+  if (options.requireFeeBasis && r != null) {
     refundComponents = netReferral({ ...input.referral_terms,
       minimum_referral_usd: isR57Plus ? input.referral_terms?.minimum_referral_usd : 0,
       price_usd: p, refund_fraction: r });
@@ -739,7 +744,7 @@ export function calculateEconomics(input, options = {}) {
       throw new TypeError('Deferred outcomes must retain null amounts, not asserted zeros');
     }
   }
-  if (options.requireFeeBasis && map.has('collection') && !r58ReturnsInvalid &&
+  if (options.requireFeeBasis && r != null && map.has('collection') && !r58ReturnsInvalid &&
     amazonDeductions.every(key => deferred.includes(key) || (map.has(key) && finite(map.get(key).amount_usd) && map.get(key).status !== 'pending'))) {
     payoutComponents = collectionFromDisbursement({ net_revenue_usd: p * (1 - r), rate: input.collection_rate,
       amazon_deductions_usd: [
@@ -787,8 +792,9 @@ export function calculateEconomics(input, options = {}) {
   for (const [key, line] of map) {
     if (!pending.includes(key) && !deferred.includes(key)) known += (key === 'recovery_credit' ? -1 : 1) * line.amount_usd;
   }
-  const net = p * (1 - r), complete = pending.length === 0 && !invalid.has('context');
-  if (!finite(net) || net <= 0 || !finite(known)) throw new TypeError('Economic totals must remain finite with positive net revenue.');
+  const net = r == null ? null : p * (1 - r);
+  const complete = net !== null && pending.length === 0 && !invalid.has('context');
+  if ((net !== null && (!finite(net) || net <= 0)) || !finite(known)) throw new TypeError('Economic totals must remain finite with positive net revenue.');
   const cost = complete ? known : null, contribution = complete ? net - cost : null;
   const sensitivityInvalid = isR58Plus && input.sensitivity_only !== undefined && typeof input.sensitivity_only !== 'boolean';
   const supported = complete && input.sensitivity_only !== true && !sensitivityInvalid;
@@ -844,7 +850,7 @@ export function calculateEconomics(input, options = {}) {
       } : {}),
     } : {}),
     ...(r59KitCheck ? { single_factory_complete_kit: r59KitCheck } : {}),
-    expected_refund_usd: round(p * r), net_revenue_usd: round(net),
+    expected_refund_usd: r == null ? null : round(p * r), net_revenue_usd: net === null ? null : round(net),
     known_cost_usd: round(known), pending_lines: pending, deferred_lines: deferred,
     net_cost_usd: complete ? round(cost) : null,
     contribution_usd: complete ? round(contribution) : null,

@@ -14,6 +14,7 @@ import { calculateEconomics, netReferral } from './economics.mjs';
 import { assertNoRawPii, containsSecretToken } from './contracts.mjs';
 import { analyzeMainstreamPriceBand } from './price-band.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { PATENT_VISUAL_VERDICTS } from './openai/patent-visual-compare.mjs';
 import {
   FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
   FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
@@ -35,6 +36,7 @@ import {
 import { canonicalJson, openSelectionStore, sha256Hex } from './store.mjs';
 import {
   ASIN_EXACT_RE,
+  parseMcpReceiptText,
   isPayloadUpstreamFailure,
   hasEnvelopeFailureMarkers,
   isFailedOrEmptyRawReceipt,
@@ -97,6 +99,7 @@ export function resolveStage1QualitativeJudgments({
   spec_verification = null,
   review_judge = null,
   rights_prescreen = null,
+  patent_visual_comparisons = null,
   market_seller_count = null,
   reference_price_usd = null,
   default_target_variant_asin = null,
@@ -169,11 +172,9 @@ export function resolveStage1QualitativeJudgments({
       (targetReviewSku && nonemptyStr(c?.variant_sku) && c.variant_sku.trim().toLowerCase() !== targetReviewSku.toLowerCase()),
     )
   );
-  const reviewsInspected = Boolean(
-    review_judge &&
-    review_judge.reviews_inspected !== false &&
-    ['supported', 'not_supported', 'no_actionable_flaw', 'inspected_none'].includes(review_judge.status),
-  );
+  const reviewDecided = ['supported', 'not_supported', 'no_actionable_flaw', 'inspected_none'].includes(review_judge?.status);
+  const reviewsInspected = review_judge?.reviews_inspected !== false &&
+    (reviewDecided || (review_judge?.status === 'unknown' && hasSkuVerifiedReview));
   const deferLightDiffToSample = Boolean(
     review_judge?.sample_check_required === true || review_judge?.defer_to_sample === true,
   );
@@ -205,7 +206,7 @@ export function resolveStage1QualitativeJudgments({
       reason: review_judge.reason || '已验证子体差评存在部分可低成本微改空间（moderate -> 0.5/1）。',
       evidence,
     };
-  } else if (reviewsInspected && !hasConflictingSkuReview && (
+  } else if (reviewsInspected && reviewDecided && !hasConflictingSkuReview && (
     review_judge?.status !== 'supported' ||
     supportLevel === 'weak' ||
     supportLevel === 'none' ||
@@ -224,7 +225,8 @@ export function resolveStage1QualitativeJudgments({
       ...(deferLightDiffToSample ? { sample_check_required: true } : {}),
       reason: hasConflictingSkuReview
         ? '差评引文归属子体 ASIN／variant_sku 与当前目标规格冲突，保持待定 null 待重新核验对应子体评论。'
-        : (review_judge?.reason || '尚未完成 Gate 1B 后子体差评抽检（未查差评须保持待定 null，不得默认记 0）。'),
+        : (review_judge?.reason || (reviewsInspected ? '已抽检对应子体差评，低成本微改可行性待核。'
+            : '尚未完成 Gate 1B 后子体差评抽检（未查差评须保持待定 null，不得默认记 0）。')),
       evidence,
     };
   }
@@ -277,8 +279,32 @@ export function resolveStage1QualitativeJudgments({
     }
     return !UNKNOWN_RIGHTS_SCOPE_RE.test(secSummary);
   };
+  const designIds = text => Array.from(String(text ?? '').matchAll(/\b(?:US[\s.-]*)?D[\s-]*(\d{1,3}(?:,\d{3})+|\d{5,8})(?:\s*S1?)?\b/gi),
+    ([, digits]) => `USD${Number(digits.replaceAll(',', ''))}S1`);
+  const requiredIds = new Set();
+  const outOfScopeIds = new Set();
+  for (const citation of sdrSec?.citations ?? []) {
+    const ids = designIds([citation?.identifier, citation?.patent_id, citation?.url, citation?.title].join(' '));
+    const applicable = citation?.applies_to_target_spec !== false && !['expired', 'abandoned'].includes(citation?.legal_status);
+    for (const id of ids) (applicable ? requiredIds : outOfScopeIds).add(id);
+  }
+  const visualCompareList = [patent_visual_comparisons].flat().filter(v => {
+    const [id] = designIds(v?.patent_id);
+    return id && PATENT_VISUAL_VERDICTS.includes(v.verdict) && (!outOfScopeIds.has(id) || requiredIds.has(id));
+  });
+  const comparedIds = new Set(visualCompareList.flatMap(v => designIds(v.patent_id)));
+  const missingIds = [...requiredIds].filter(id => !comparedIds.has(id));
+  const visualCollisionHit = visualCompareList.find(v => v.verdict === 'high_similarity_eliminate' && v.applies_to_target_spec === true);
+  const unclearFigures = visualCompareList.filter(v => v.verdict === 'insufficient_figures_needs_check');
+  const visualPartialHits = visualCompareList.filter(v => v.verdict === 'partial_similarity_verify_diff');
+  const visualDistinctHits = visualCompareList.filter(v => v.verdict === 'distinct_appearance_low_risk');
+  const formatVisualSummarySuffix = () => {
+    if (visualCompareList.length === 0) return '';
+    return ` 【外观专利附图视觉比对：${visualCompareList.map(v => `${v.patent_id} -> ${v.verdict_label_zh || v.verdict}（${v.actionable_conclusion_zh || ''}）`).join('；')}】`;
+  };
   const sdrProvenTargetConflict = Boolean(
-    sdrStatus === 'proven_conflict' && sectionHasEnforceableTargetHit(sdrSec),
+    visualCollisionHit ||
+    (sdrStatus === 'proven_conflict' && sectionHasEnforceableTargetHit(sdrSec)),
   );
   const tmProvenTargetConflict = Boolean(
     tmSec?.status === 'proven_conflict' && sectionHasEnforceableTargetHit(tmSec),
@@ -289,12 +315,26 @@ export function resolveStage1QualitativeJudgments({
       proven_conflict: true,
       applies_to_target_spec: true,
       legal_status: sdrProvenTargetConflict ? (sdrSec?.legal_status ?? 'active') : (tmSec?.legal_status ?? 'active'),
-      reason: sdrProvenTargetConflict
-        ? (sdrSec.summary || '公开专利检索命中具体外观／结构冲突，直接一票否决。')
-        : (tmSec.summary || '公开商标检索命中目标规格／词条冲突，直接一票否决。'),
+      reason: visualCollisionHit
+        ? `外观专利附图视觉比对命中高危撞脸（${visualCollisionHit.patent_id}：${visualCollisionHit.actionable_conclusion_zh || '高度撞脸直接淘汰'}）。`
+        : (sdrProvenTargetConflict
+            ? (sdrSec.summary || '公开专利检索命中具体外观／结构冲突，直接一票否决。')
+            : (tmSec.summary || '公开商标检索命中目标规格／词条冲突，直接一票否决。')),
       evidence,
     };
-  } else if (sdrStatus === 'no_public_hit_observed' && isPrescreenCompletedCleanly(sdrSec) && tmClean && !tmNeedsSampleOrVerification) {
+  } else if (missingIds.length || unclearFigures.length) {
+    const gaps = [
+      ...(missingIds.length ? [`尚缺附图比对：${missingIds.join('、')}`] : []),
+      ...(unclearFigures.length ? [`附图不全或看不清：${unclearFigures.map(v => v.patent_id).join('、')}`] : []),
+    ];
+    specificRights = { anchor: null, prescreen_completed: false, sample_check_required: false, reason: gaps.join('；'), evidence };
+  } else if (
+    (sdrStatus === 'no_public_hit_observed' || (sdrStatus === 'needs_verification' && requiredIds.size > 0 && visualDistinctHits.length > 0)) &&
+    isPrescreenCompletedCleanly(sdrSec) &&
+    tmClean &&
+    !tmNeedsSampleOrVerification &&
+    visualPartialHits.length === 0
+  ) {
     objectiveTags.push('留存后二阶段实物细节专利复核');
     if (finite(market_seller_count) && market_seller_count >= 1 && market_seller_count <= 3 &&
       finite(reference_price_usd) && reference_price_usd >= 45) {
@@ -303,11 +343,11 @@ export function resolveStage1QualitativeJudgments({
     specificRights = {
       anchor: 3,
       prescreen_completed: true,
-      reason: `${sdrSec.summary || '有界公开专利初查未见同结构冲突。'}（初筛记 3/3，留存后复核实物细节权利要求）。`,
+      reason: `${sdrSec.summary || '有界公开专利初查未见同结构冲突。'}${formatVisualSummarySuffix()}（初筛记 3/3，留存后复核实物细节权利要求）。`,
       evidence,
     };
   } else if (
-    (sdrStatus === 'needs_sample_comparison' || sdrStatus === 'needs_verification' || (sdrStatus === 'no_public_hit_observed' && tmNeedsSampleOrVerification)) &&
+    (sdrStatus === 'needs_sample_comparison' || sdrStatus === 'needs_verification' || (sdrStatus === 'no_public_hit_observed' && (tmNeedsSampleOrVerification || visualPartialHits.length > 0))) &&
     isPrescreenCompletedCleanly(sdrSec) &&
     tmClean
   ) {
@@ -316,9 +356,9 @@ export function resolveStage1QualitativeJudgments({
       anchor: null,
       prescreen_completed: true,
       sample_check_required: true,
-      reason: tmNeedsSampleOrVerification && sdrStatus === 'no_public_hit_observed'
+      reason: `${tmNeedsSampleOrVerification && sdrStatus === 'no_public_hit_observed'
         ? (tmSec?.summary || '公开商标检索存在待人工／拿样核对项。')
-        : (sdrSec?.summary || '公开专利初筛无实锤侵权冲突；1–2 件近似专利号待拿样与实物结构比对。'),
+        : (sdrSec?.summary || '公开专利初筛无实锤侵权冲突；1–2 件近似专利号待拿样与实物结构比对。')}${formatVisualSummarySuffix()}`,
       evidence,
     };
   } else {
@@ -1131,11 +1171,23 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
     });
     const primaryScenarios = collectPrimaryScenariosForPriceCheck(cand);
     const rawReferencedAsins = collectReferencedComparableAsinsForPricing(cand, primaryScenarios, excludedAsins);
+    const WORKSHOP_METROLOGY_ROOTS = new Set([
+      'tools-and-home-improvement',
+      'hi',
+      '228013',
+      'industrial-and-scientific',
+      'industrial',
+      '16310091',
+    ]);
+    const isCatCompatibleWithTarget = cat =>
+      targetCategoryRoots.has(cat) ||
+      (WORKSHOP_METROLOGY_ROOTS.has(cat) && [...targetCategoryRoots].some(tc => WORKSHOP_METROLOGY_ROOTS.has(tc)));
+
     const referencedComparableAsins = new Set(
       [...rawReferencedAsins].filter(a => {
         if (targetCategoryRoots.size === 0) return true;
         const aCats = (candCatalog.get(a) ?? []).map(r => r.category_root).filter(Boolean);
-        return aCats.length === 0 || aCats.some(c => targetCategoryRoots.has(c));
+        return aCats.length === 0 || aCats.some(isCatCompatibleWithTarget);
       }),
     );
     const referencedPeerPrices = [
@@ -1255,7 +1307,7 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
       if (scenTargetAsin) {
         const scenRecs = candCatalog.get(scenTargetAsin) ?? [];
         const scenCats = [...new Set(scenRecs.map(r => r.category_root).filter(Boolean))];
-        if (targetCategoryRoots.size > 0 && scenCats.length > 0 && !scenCats.some(c => targetCategoryRoots.has(c))) {
+        if (targetCategoryRoots.size > 0 && scenCats.length > 0 && !scenCats.some(isCatCompatibleWithTarget)) {
           throw new TypeError(
             `Scenario price provenance violation on candidate "${cand.id}": scenario "${sc?.id ?? 'unknown'}" target_variant_asin "${scenTargetAsin}" belongs to category [${scenCats.join(', ')}], disjoint from candidate category [${[...targetCategoryRoots].join(', ')}].`,
           );
@@ -1601,7 +1653,7 @@ export function ingestTrialSpecification(spec, profile, {
     const absPath = resolve(baseDir, String(fp));
     const rawBytes = readFileSync(absPath);
     const rawFileSha = sha256Hex(rawBytes);
-    const parsedPayload = JSON.parse(rawBytes.toString('utf8'));
+    const parsedPayload = parseMcpReceiptText(rawBytes.toString('utf8'), fp);
     const canonicalSha = sha256Hex(canonicalJson(parsedPayload));
     if (expectedRawSha256sField && typeof expectedRawSha256sField === 'object') {
       const expSha = expectedRawSha256sField[String(fp)] ?? null;
@@ -2157,13 +2209,24 @@ export function ingestTrialSpecification(spec, profile, {
     }
     delete cand.q31_review_sources;
 
-    if (entry.qualitative_inputs) {
+    if (Array.isArray(entry.patent_visual_comparisons) && entry.patent_visual_comparisons.length > 0) {
+      cand.patent_visual_comparisons = structuredClone(entry.patent_visual_comparisons);
+    }
+    if (entry.qualitative_inputs || cand.patent_visual_comparisons?.length) {
+      if (cand.patent_visual_comparisons?.some(v => v?.form_id && v.form_id !== cand.id)) {
+        throw new TypeError(`Candidate "${cand.id}" has a patent comparison belonging to a different form.`);
+      }
       const qual = resolveStage1QualitativeJudgments({
         default_target_variant_asin: cand?.screening?.reference_price_usd?.target_variant_asin ?? cand?.target_variant_asin ?? null,
         default_target_variant_sku: cand?.screening?.reference_price_usd?.target_variant_sku ?? cand?.target_variant_sku ?? cand?.economics?.target_variant_sku ?? null,
-        ...entry.qualitative_inputs,
+        ...(entry.qualitative_inputs ?? { evidence: cand.judgments?.specific_design_rights?.evidence ?? [] }),
+        ...(cand.patent_visual_comparisons?.length ? { patent_visual_comparisons: cand.patent_visual_comparisons } : {}),
       });
-      cand.judgments = { ...(cand.judgments ?? {}), ...qual.judgments };
+      if (entry.qualitative_inputs) {
+        cand.judgments = { ...cand.judgments, ...qual.judgments };
+      } else if (!cand.judgments?.specific_design_rights?.proven_conflict) {
+        cand.judgments = { ...cand.judgments, specific_design_rights: qual.judgments.specific_design_rights };
+      }
       if (qual.objective_tags.length > 0) {
         cand.presentation = {
           ...(cand.presentation ?? {}),
@@ -2297,7 +2360,7 @@ export function ingestTrialSpecification(spec, profile, {
         : null);
     const autoSpCatalogNodes = [];
     const autoSpFeesCandidates = [];
-    let autoSpRestrictionsRaw = null;
+    const matchedRestrictions = [];
     const findSpApiErrorsDeep = (obj, depth = 0) => {
       if (!obj || typeof obj !== 'object' || depth > 5) return null;
       if (Array.isArray(obj.errors) && obj.errors.length > 0 &&
@@ -2305,7 +2368,7 @@ export function ingestTrialSpecification(spec, profile, {
         !Array.isArray(obj.items)) {
         return obj.errors[0];
       }
-      for (const k of ['structuredContent', 'data', 'result', 'response', 'payload']) {
+      for (const k of ['structuredContent', 'data', 'result', 'response', 'payload', 'catalogItemRaw', 'feesEstimateRaw', 'restrictionsRaw']) {
         const hit = findSpApiErrorsDeep(obj[k], depth + 1);
         if (hit) return hit;
       }
@@ -2329,6 +2392,9 @@ export function ingestTrialSpecification(spec, profile, {
       for (const item of entryCandPayloads) {
         const rawP = item?.payload ?? item;
         if (!rawP || typeof rawP !== 'object') continue;
+        const unw = unwrapMcpEnvelope(rawP);
+        const isBundle = unw && ('catalogItemRaw' in Object(unw) || 'feesEstimateRaw' in Object(unw) || 'restrictionsRaw' in Object(unw));
+        if (isBundle && (!targetVariantAsin || String(unw.asin ?? '').trim().toUpperCase() !== targetVariantAsin)) continue;
         const spErr = findSpApiErrorsDeep(rawP);
         if (spErr) {
           const reason = `Candidate "${cand.id}" includes an upstream SP-API error receipt (${spErr?.code ?? spErr?.message ?? 'SP_API_ERROR'}); finalist calibration isolated to pending.`;
@@ -2337,24 +2403,25 @@ export function ingestTrialSpecification(spec, profile, {
           hasUpstreamSpApiError = true;
           break;
         }
-        const unw = unwrapMcpEnvelope(rawP);
         if (!unw || typeof unw !== 'object') continue;
         if (targetVariantAsin) {
-          const candidateCatNodes = collectCatalogItemNodes(unw).filter(n =>
+          const catalog = isBundle ? unwrapMcpEnvelope(unw.catalogItemRaw) : unw;
+          const candidateCatNodes = collectCatalogItemNodes(catalog).filter(n =>
             nonemptyStr(n.asin) &&
             n.asin.trim().toUpperCase() === targetVariantAsin &&
-            (Array.isArray(n.dimensions) || n.attributes?.item_package_dimensions || n.attributes?.item_package_weight),
+            (isBundle || Array.isArray(n.dimensions) || n.attributes?.item_package_dimensions || n.attributes?.item_package_weight),
           );
           if (candidateCatNodes.length > 0) autoSpCatalogNodes.push(...candidateCatNodes);
-          const isNativeFeesArray = Array.isArray(unw) && unw.some(x => x && typeof x === 'object' && (x.FeesEstimateResult || x.FeesEstimateIdentifier || x.FeesEstimate));
-          const isArchivedFeesSummary = Array.isArray(unw.fees_estimates) && unw.fees_estimates.length > 0;
-          if (isNativeFeesArray || isArchivedFeesSummary || unw.FeesEstimateResult || unw.FeesEstimateResultList || unw.payload?.FeesEstimateResult || unw.payload?.FeesEstimateResultList) {
-            autoSpFeesCandidates.push(rawP);
+          const fees = isBundle ? unwrapMcpEnvelope(unw.feesEstimateRaw) : unw;
+          const isNativeFeesArray = Array.isArray(fees) && fees.some(x => x?.FeesEstimateResult || x?.FeesEstimateIdentifier || x?.FeesEstimate);
+          if (isNativeFeesArray || fees?.fees_estimates?.length || fees?.FeesEstimateResult || fees?.FeesEstimateResultList ||
+              fees?.payload?.FeesEstimateResult || fees?.payload?.FeesEstimateResultList) {
+            autoSpFeesCandidates.push(fees);
           }
-          if (!autoSpRestrictionsRaw && (Array.isArray(unw.restrictions) || Array.isArray(unw.listings_restrictions))) {
-            if (!nonemptyStr(unw.asin) || unw.asin.trim().toUpperCase() === targetVariantAsin) {
-              autoSpRestrictionsRaw = rawP;
-            }
+          const rest = isBundle ? unwrapMcpEnvelope(unw.restrictionsRaw) : unw;
+          if ((Array.isArray(rest?.restrictions) || Array.isArray(rest?.listings_restrictions) || (isBundle && Array.isArray(rest))) &&
+              (!nonemptyStr(rest.asin) || rest.asin.trim().toUpperCase() === targetVariantAsin)) {
+            matchedRestrictions.push(rest);
           }
         }
       }
@@ -2362,6 +2429,9 @@ export function ingestTrialSpecification(spec, profile, {
     const autoSpCatalogRaw = autoSpCatalogNodes.length === 0
       ? null
       : (autoSpCatalogNodes.length === 1 ? autoSpCatalogNodes[0] : { items: autoSpCatalogNodes });
+    const autoSpRestrictionsRaw = matchedRestrictions.length > 1
+      ? { restrictions: matchedRestrictions.flatMap(body => body.restrictions ?? body.listings_restrictions ?? body) }
+      : matchedRestrictions[0];
     const autoSpFeesRaw = autoSpFeesCandidates.length === 0
       ? null
       : (autoSpFeesCandidates.length === 1

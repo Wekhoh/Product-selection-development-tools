@@ -15,4 +15,5 @@ export * from './budget-ledger.mjs';
 export * from './client.mjs';
 export * from './evidence-review.mjs';
 export * from './codex-runner.mjs';
+export * from './patent-visual-compare.mjs';
 export * from './workflow-tasks.mjs';

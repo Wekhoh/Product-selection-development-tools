@@ -1,0 +1,245 @@
+{
+  "schema_version": 1,
+  "description": "Synthetic regression examples for Terra response contracts. Buyer text and identifiers are fictional.",
+  "return_cause_saddened_to_return": {
+    "task_input": {
+      "form_id": "form-syn-acrylic-tile-rack-4pc",
+      "product_label": "合成加厚亚克力牌架四件套",
+      "target_spec": "20-inch thickened acrylic tile racks with magnetic pushers, set of 4, widened shelf lip",
+      "target_variant_sku": "Size: Set of 4",
+      "qa_count_only": true,
+      "total_qa_count": 6,
+      "reviews": [
+        {
+          "review_id": "SYNREV_SADDENED_RETURN_01",
+          "stars": 3,
+          "variant_sku": "Size: Set of 4",
+          "sku_verified": true,
+          "text": "For our imaginary comet club, I lined the four clear rests with blue practice tiles. The tiles balanced sideways but tipped when upright. The acrylic felt solid. We felt saddened to return them after our rehearsal."
+        },
+        {
+          "review_id": "SYNREV_NARROW_LIP_02",
+          "stars": 3,
+          "variant_sku": "Size: Set of 4",
+          "sku_verified": true,
+          "text": "Our rehearsal kit has four holders. Whenever the cardboard moon marker brushed a normal tile, it slipped over the shallow front ridge. A deeper ridge would keep our practice layout in place."
+        }
+      ]
+    },
+    "raw_model_output": {
+      "schema_version": 1,
+      "contract": "ReturnCauseDiagnosis",
+      "form_id": "form-syn-acrylic-tile-rack-4pc",
+      "target_variant_sku": "Size: Set of 4",
+      "evidence_status": "verified_variant_quotes",
+      "missing_evidence_flags": [
+        "missing_qa_body_text"
+      ],
+      "missing_evidence_notes_zh": [
+        "有 Q&A 数量标记，但缺可核 Q&A 正文。"
+      ],
+      "causes": [
+        {
+          "cause_id": "narrow_tile_shelf",
+          "category": "manufacturing_or_structural_defect",
+          "actionability": "structural_defect_trap",
+          "claim_basis": "explicit_buyer_return",
+          "summary_zh": "买家反映搁牌唇口过浅或过窄，较大牌竖放及标准牌使用时易滑落；其中一名买家明确表示退货。这是潜在结构设计问题，不能只靠修改页面解决。",
+          "purchased_spec_note": "评论对应四件装；买家未提供牌的具体尺寸，也未证实评论款是否为目标加高加宽版。",
+          "counter_evidence_zh": "退货买家同时称其较大牌横放正常、产品质量好；目标规格宣称唇口已加高加宽，但是否解决上述问题尚未实测。",
+          "factory_verification_hook_zh": "1688 问厂：核对目标款与评论款的结构差异，提供搁牌深度、唇高及适配牌尺寸实测，并用标准牌和较大牌进行竖放、横放稳定性测试。",
+          "citations": [
+            {
+              "source_type": "review",
+              "source_id": "SYNREV_SADDENED_RETURN_01",
+              "stars": 3,
+              "variant_sku": "Size: Set of 4",
+              "sku_verified": true,
+              "mentions_return_explicitly": true,
+              "excerpt": "For our imaginary comet club, I lined the four clear rests with blue practice tiles. The tiles balanced sideways but tipped when upright. The acrylic felt solid. We felt saddened to return them after our rehearsal."
+            },
+            {
+              "source_type": "review",
+              "source_id": "SYNREV_NARROW_LIP_02",
+              "stars": 3,
+              "variant_sku": "Size: Set of 4",
+              "sku_verified": true,
+              "mentions_return_explicitly": false,
+              "excerpt": "Our rehearsal kit has four holders. Whenever the cardboard moon marker brushed a normal tile, it slipped over the shallow front ridge. A deeper ridge would keep our practice layout in place."
+            }
+          ]
+        }
+      ],
+      "summary_zh": "四件套差评集中在搁牌唇口过浅导致大牌或标准牌竖放易滑落，其中一名买家因此退货；拿样阶段需实测唇口深度与防滑稳定性。",
+      "disclaimer_zh": "本诊断仅基于公开 1–3 星评论原文归纳退货与抱怨线索，不反推真实退货率，亦不改动确定性评分。"
+    }
+  },
+  "rights_prescreen_u0002f_slash_escape": {
+    "task_input": {
+      "form_id": "form-syn-beechwood-yarn-swift",
+      "label": "合成榉木伞式绕线架",
+      "buyer_task": "Clamp onto table edge and hold yarn hanks smoothly while winding"
+    },
+    "raw_model_output": {
+      "schema_version": 1,
+      "contract": "RightsAndCompliancePreScreener",
+      "specific_design_rights": {
+        "status": "no_public_hit_observed",
+        "summary": "传统伞式绕线架主体结构属于历史公知技术（早年美国专利早已届满），公开检索未见覆盖常规榉木伞式结构的有效美国外观或发明专利冲突。",
+        "citations": [
+          {
+            "title": "Historical Yarn-swift patent (expired public domain)",
+            "url": "https:\u0002f\u0002fpatents.google.com\u0002fpatent\u0002fUS516015A\u0002fen",
+            "identifier": "US516015A",
+            "applies_to_target_spec": false,
+            "legal_status": "expired"
+          },
+          {
+            "title": "Yarn swift utility patent",
+            "url": "https:\u0002f\u0002fpatents.justia.com\u0002fpatent\u0002f10221035",
+            "identifier": "US10221035B2",
+            "applies_to_target_spec": false,
+            "legal_status": "active"
+          }
+        ]
+      },
+      "trademark_conflicts": {
+        "status": "no_public_hit_observed",
+        "summary": "通用英文品名 umbrella yarn swift 无专属商标垄断，中性白牌销售应避开竞品注册词。",
+        "citations": [
+          {
+            "title": "USPTO Trademark Search Guidance",
+            "url": "https:\u0002f\u0002fwww.uspto.gov\u0002ftrademarks\u0002fsearch",
+            "identifier": null,
+            "applies_to_target_spec": false,
+            "legal_status": null
+          }
+        ]
+      },
+      "applicable_public_requirements": {
+        "status": "needs_verification",
+        "frameworks_checked": [
+          "Lacey_Act",
+          "EPA",
+          "CPSC",
+          "Prop_65"
+        ],
+        "summary": "实木制品进口美国须核实《雷斯法案》（Lacey Act）树种拉丁学名与采伐国申报；若含胶合部件须确认符合 EPA TSCA Title VI 甲醛释放标准。",
+        "citations": [
+          {
+            "title": "USDA APHIS Lacey Act Declaration Requirements",
+            "url": "https:\u0002f\u0002fwww.aphis.usda.gov\u0002fplant-imports\u0002ffile-lacey-act-declaration\u0002frequirements",
+            "identifier": "Lacey-Act-PPQ505",
+            "applies_to_target_spec": true,
+            "legal_status": "active"
+          },
+          {
+            "title": "EPA TSCA Requirements for Importing Chemicals and Composite Wood",
+            "url": "https:\u0002f\u0002fwww.epa.gov\u0002ftsca-import-export-requirements\u0002ftsca-requirements-importing-chemicals",
+            "identifier": "40-CFR-770",
+            "applies_to_target_spec": true,
+            "legal_status": "active"
+          }
+        ]
+      },
+      "trade_duty_alerts": {
+        "status": "unknown",
+        "summary": "关税与反倾销税目留待入选后报关行复核。",
+        "citations": []
+      },
+      "disclaimer": "本结论仅为公开信息初步排查提示，不构成最终法律放行或正式法律意见。"
+    }
+  },
+  "vision_1688_3ply_cross_plywood": {
+    "task_input": {
+      "offer_id": "SYN1688_BOOKPRESS_01",
+      "sku_label": "套装1 / 套装2",
+      "target_spec": "11.6x7.9 in 3-ply cross-laminated hardwood book press 50pc complete kit"
+    },
+    "raw_model_output": {
+      "schema_version": 1,
+      "contract": "VisionInspector1688",
+      "spec_match_verdict": "mismatch",
+      "dimension_weight_findings": {
+        "product_dimensions_mm": "375 × 290 mm；板厚18 mm；板间距75 mm（两层装订机尺寸图，未确认对应套装1或2）",
+        "package_dimensions_mm": null,
+        "unit_weight_g": null,
+        "package_weight_g": null,
+        "carton_pack_qty": null,
+        "evidence_notes": "两层装订机图示37.5 × 29 cm，大于目标板面尺寸。页面另标“皮革35件套：尺寸41 × 31 cm，重量2031 g”和“皮革19件套：尺寸36.5 × 24.5 cm，重量1642 g”，但未明确这些尺寸是否为包装尺寸。"
+      },
+      "sensitive_freebie_flags": {
+        "oil_or_glue": "unknown",
+        "battery_type": "unknown",
+        "strong_magnet": "unknown",
+        "notes": "图片中有刷子，但未明确是否随附胶水或油液；电池和强磁是否存在也未明确。"
+      },
+      "component_gaps": [
+        "图示套装分别标为19件和35件，均非目标50件套；与套装1、2的对应关系及完整件数未确认。",
+        "板材是否为真木或竹、具体木种或竹种、是否为3层交叉胶合结构均未确认；图示18 mm板厚尚未与具体SKU对应。"
+      ],
+      "wangwang_questions": [
+        "请分别确认套装1、2对应哪张19件或35件套图片及尺寸图，并提供各自压板长宽厚、板间距和螺杆规格；是否有板面长11.6–13英寸、宽7.9英寸的版本？",
+        "压板是真木还是竹材？具体树种或竹种是什么，是否为至少18 mm厚的3层交叉胶合板？能否提供板材截面照片？",
+        "请提供套装1、2逐项配件清单和数量，是否能包含50件及折骨刀、锥子、蜡线、针、装帧布、PVA胶刷、夹子、尺子和收纳袋？折骨刀是什么材质，线是否上蜡？",
+        "套装或赠品是否含胶水、油液、电池或强磁？如有电池，请说明是内置还是随附及电池类型。",
+        "请分别提供单套产品净重、含包装毛重、外包装尺寸及保护内衬情况。"
+      ]
+    }
+  },
+  "factory_inquiry_negated_freight_excluded": {
+    "task_input": {
+      "form_id": "form-synthetic-bamboo-board",
+      "product_label": "可折叠楠竹定型板套装（合成回归样本）",
+      "target_spec": "天然楠竹对折合页定型板（配立式底座、不锈钢针与收纳袋）",
+      "allow_on_demand_pending": true
+    },
+    "raw_model_output": {
+      "schema_version": 1,
+      "contract": "FactoryInquiryChecklist1688",
+      "form_id": "form-synthetic-bamboo-board",
+      "auto_send_prohibited": true,
+      "manual_handoff_note_zh": "请人工核对后复制到1688问厂；AI不会向供应商发送消息。",
+      "copy_paste_message_zh": "1. 请确认天然楠竹对折板展开约15.5–17英寸，列明加固不锈钢合页及螺丝、立式底座、304不锈钢针、绒布收纳袋的材质和完整配件清单，并发整套实物合照。\n2. 请分别报日常复购100套、300套发深圳的实际含运总价、单套含运价及各自大货交期；不要首单优惠或不含运报价。\n3. 请提供单套零售包装后的长宽高和毛重、每外箱装几套、外箱长宽高和毛重；自带盒能否原盒直发亚马逊仓？\n4. 针对板材开裂、合页螺丝松动滑牙、锁扣不对位及针生锈问题，请说明螺丝抗拔、涂层防霉及针材防锈的质检标准。\n5. 能否寄完整样品并封样，保证大货与样品材质工艺一致，并配合做整套包装防摔测试？",
+      "wangwang_questions": [
+        "1. 请确认天然楠竹对折板展开约15.5–17英寸，列明加固不锈钢合页及螺丝、立式底座、304不锈钢针、绒布收纳袋的材质和完整配件清单，并发整套实物合照。",
+        "2. 请分别报日常复购100套、300套发深圳的实际含运总价、单套含运价及各自大货交期；不要首单优惠或不含运报价。",
+        "3. 请提供单套零售包装后的长宽高和毛重、每外箱装几套、外箱长宽高和毛重；自带盒能否原盒直发亚马逊仓？",
+        "4. 针对板材开裂、合页螺丝松动滑牙、锁扣不对位及针生锈问题，请说明螺丝抗拔、涂层防霉及针材防锈的质检标准。",
+        "5. 能否寄完整样品并封样，保证大货与样品材质工艺一致，并配合做整套包装防摔测试？"
+      ],
+      "structured_items": [
+        {
+          "slot": 1,
+          "topic": "spec_parts_material_accessories",
+          "question_zh": "1. 请确认天然楠竹对折板展开约15.5–17英寸，列明加固不锈钢合页及螺丝、立式底座、304不锈钢针、绒布收纳袋的材质和完整配件清单，并发整套实物合照。",
+          "includes_package_compression_check": false
+        },
+        {
+          "slot": 2,
+          "topic": "regular_100_300_shenzhen_quote_lead_time",
+          "question_zh": "2. 请分别报日常复购100套、300套发深圳的实际含运总价、单套含运价及各自大货交期；不要首单优惠或不含运报价。",
+          "includes_package_compression_check": false
+        },
+        {
+          "slot": 3,
+          "topic": "retail_packaging_master_carton_own_box",
+          "question_zh": "3. 请提供单套零售包装后的长宽高和毛重、每外箱装几套、外箱长宽高和毛重；自带盒能否原盒直发亚马逊仓？",
+          "includes_package_compression_check": false
+        },
+        {
+          "slot": 4,
+          "topic": "return_cause_and_quality_checks",
+          "question_zh": "4. 针对板材开裂、合页螺丝松动滑牙、锁扣不对位及针生锈问题，请说明螺丝抗拔、涂层防霉及针材防锈的质检标准。",
+          "includes_package_compression_check": false
+        },
+        {
+          "slot": 5,
+          "topic": "post_sample_verification_and_gaps",
+          "question_zh": "5. 能否寄完整样品并封样，保证大货与样品材质工艺一致，并配合做整套包装防摔测试？",
+          "includes_package_compression_check": false
+        }
+      ]
+    }
+  }
+}

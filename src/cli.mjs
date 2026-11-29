@@ -6,6 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { parseArgs } from 'node:util';
 import { scoreBatch } from './scoring.mjs';
 import { renderReport } from './report.mjs';
+import { serializeRedactedResultBytes } from './contracts.mjs';
 import { prepareDiscovery, attachDiscovery } from './discovery.mjs';
 
 const USAGE = '用法：node src/cli.mjs --input <batch.json> --profile <profile.json> [--discovery <bundle.json>] --output <directory>\n';
@@ -122,7 +123,7 @@ export async function runCli(args = process.argv.slice(2), streams = { stdout: p
     stages.score = milliseconds(performance.now() - scoreStart);
     const renderStart = performance.now();
     const htmlBytes = Buffer.from(renderReport(result, boundBatch), 'utf8');
-    const resultBytes = Buffer.from(`${JSON.stringify(result, null, 2)}\n`, 'utf8');
+    const resultBytes = serializeRedactedResultBytes(result);
     stages.render = milliseconds(performance.now() - renderStart);
     const output = resolve(values.output);
     try { await mkdir(output, { recursive: true }); }

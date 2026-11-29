@@ -260,7 +260,7 @@ test('Seam 1: all 36 official US FBA return thresholds, 2027 Bulky 4 tiers, Gues
   assert.equal(check.best_price_usd, 50.00);
 });
 
-test('Seam 2: 3-tier target_child_units, parent sales dedup, category return fallback, Google Trends weekly check, sub-form split, dual price bands, and 80/20 discovery', () => {
+test('Seam 2: 3-tier target_child_units, parent sales dedup, category return fallback, Google Trends weekly check, sub-form split, dual price bands, and keyword-primary + social-auxiliary discovery', () => {
   // 1) 3-tier target_child_units
   const t1 = resolveTargetChildSalesObservation({
     asin: 'B0SINGLE01',
@@ -431,16 +431,17 @@ test('Seam 2: 3-tier target_child_units, parent sales dedup, category return fal
   assert.equal(dualBand.newcomer_launch_band.peer_count, 1);
   assert.equal(dualBand.newcomer_launch_band.p50_usd, 58.00);
 
-  // 7) sif_keyword_opportunity alias + 80/20 station-internal vs off-site task split
+  // 7) sif_keyword_opportunity alias + keyword/tool primary vs off-site auxiliary planning (no hardcoded 80/20 quota)
   assert.equal(resolveChannelMeta('sif_keyword_opportunity').provider, 'sif');
   assert.equal(resolveChannelMeta('sif_keyword_opportunity').known_channel, true);
   const store = openSelectionStore(':memory:');
-  const plan10 = planDiscoveryBatch(store, { task_slots: 10, enforce_80_20_mix: true });
+  const plan10 = planDiscoveryBatch(store, { task_slots: 10 });
   assert.equal(plan10.recommended_channels.length, 10);
   const inSiteSlots = plan10.recommended_channels.filter(c => c.station_origin === 'in_site').length;
   const offSiteSlots = plan10.recommended_channels.filter(c => c.station_origin === 'off_site').length;
-  assert.equal(inSiteSlots, 8);
-  assert.equal(offSiteSlots, 2);
+  assert.ok(inSiteSlots > offSiteSlots, 'Third-party keyword/list tools must remain the primary majority of discovery slots');
+  assert.ok(offSiteSlots >= 1, 'Off-site social/crowdfunding auxiliary channels remain included');
+  assert.equal(plan10.recommended_channels[0].station_origin, 'in_site');
   store.close();
 });
 
@@ -703,7 +704,7 @@ test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gat
   });
   st.linkLeadToForm({ lead_id: 'lead-legacy-verif', form_id: 'form-legacy-v', link_role: 'corroboration' });
   st.db.prepare("UPDATE lead_form_links SET verification_subrole = 'station_verification' WHERE lead_id = 'lead-legacy-verif'").run();
-  const planCheck = planDiscoveryBatch(st, { task_slots: 20, enforce_80_20_mix: true });
+  const planCheck = planDiscoveryBatch(st, { task_slots: 20 });
   const kwEntry = planCheck.recommended_channels.find(c => c.channel_id === 'keyword_library');
   assert.equal(kwEntry?.observed_leads ?? 0, 0, 'station_verification subrole must not count as primary discovery');
 
@@ -725,7 +726,7 @@ test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gat
   });
   st.linkLeadToForm({ lead_id: 'lead-dual-role', form_id: 'form-primary-a', link_role: 'primary_discovery' });
   st.linkLeadToForm({ lead_id: 'lead-dual-role', form_id: 'form-legacy-v', link_role: 'station_verification' });
-  const planDual = planDiscoveryBatch(st, { task_slots: 20, enforce_80_20_mix: true });
+  const planDual = planDiscoveryBatch(st, { task_slots: 20 });
   const kwDual = planDual.recommended_channels.find(c => c.channel_id === 'keyword_library');
   assert.equal(kwDual?.observed_leads, 1, 'Lead serving as primary_discovery on Form A must keep observed_leads = 1');
   assert.equal(planDual.primary_discovery_counts_by_channel.keyword_library, 1);
