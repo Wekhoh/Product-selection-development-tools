@@ -5,6 +5,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
+import { assembleAndCommitLiveBatch, normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
 import { validateSourcingVerifier1688Output } from '../src/contracts.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
@@ -58,6 +59,147 @@ import {
 const CLI_PATH = join(REPO_ROOT, 'src', 'phase2-cli.mjs');
 const r59Profile = loadR59Profile();
 const synthBatch = loadSyntheticBatch();
+
+const syntheticKitQuote = {
+  quote_id: 'synthetic-kit', form_id: 'synthetic-form', unit_price_cny: 25,
+  observed_at: '2026-11-28', raw_readback_ref: 'synthetic-readback',
+  pkg: { length_cm: 12, width_cm: 10, height_cm: 8, unit_weight_kg: 1 },
+  ui_readback: DEFAULT_R59_UI_READBACK, vision_inspection: { spec_match_verdict: 'match', component_gaps: [] },
+};
+
+test('Live 1688 quotes count complete sets only with page and kit evidence', () => {
+  const raw = syntheticKitQuote;
+  const facts = q => [q.quote_status, q.actual_complete_sets];
+  assert.deepEqual(facts(normalizeCanonical1688QuoteInput(raw)), ['verified', 100]);
+  for (const field of Object.keys(DEFAULT_R59_UI_READBACK)) {
+    const ui = { ...DEFAULT_R59_UI_READBACK };
+    delete ui[field];
+    assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...raw, ui_readback: ui })), ['pending', 0], field);
+  }
+  const missingUi = normalizeCanonical1688QuoteInput({ ...raw, ui_readback: undefined });
+  assert.deepEqual(facts(missingUi), ['pending', 0]);
+  assert.equal(missingUi.ui_readback ?? null, null);
+  for (const inspection of [
+    undefined, null, { spec_match_verdict: 'unknown', component_gaps: [] },
+    { spec_match_verdict: 'match' }, { spec_match_verdict: 'comparable', component_gaps: ['missing latch'] },
+  ]) {
+    assert.deepEqual(facts(normalizeCanonical1688QuoteInput({
+      ...raw, accessories_verified_complete: true, vision_inspection: inspection, quote_status: 'verified',
+    })), ['pending', 0]);
+  }
+  const receipt = { ...raw, complete_set_verified: true, redacted_webp_sha256: 'ab'.repeat(32) };
+  for (const verdict of ['match', 'exact_match', 'comparable']) {
+    const normalized = normalizeCanonical1688QuoteInput({ ...raw, vision_inspection: { spec_match_verdict: verdict, component_gaps: [] } });
+    assert.deepEqual(facts(normalized), ['verified', 100]);
+    assert.deepEqual(facts(normalizeCanonical1688QuoteInput(normalized)), ['verified', 100]);
+  }
+  delete receipt.vision_inspection;
+  assert.deepEqual(facts(normalizeCanonical1688QuoteInput(receipt)), ['verified', 100]);
+  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...receipt, redacted_webp_sha256: null })), ['pending', 0]);
+  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...receipt, vision_inspection_missing: true })), ['pending', 0]);
+  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({
+    ...receipt, vision_inspection: { spec_match_verdict: 'mismatch', component_gaps: [] },
+  })), ['rejected_spec', 0]);
+});
+
+test('An unverified historical quote may have unknown packaging', () => {
+  const quote = normalizeCanonical1688QuoteInput({ ...syntheticKitQuote, pkg: null, ui_readback: null });
+  assert.equal(quote.quote_status, 'pending');
+  assert.equal(quote.actual_complete_sets, 0);
+  assert.equal(quote.pkg, null);
+});
+
+test('Live replay moves a preassembled margin based on a pending or unknown quote to stress only', async () => {
+  const store = openSelectionStore(':memory:');
+  try {
+    const candidate = structuredClone(synthBatch.candidates[0]);
+    candidate.id = syntheticKitQuote.form_id;
+    const scenario = candidate.economics.scenarios[0];
+    scenario.quote_id = syntheticKitQuote.quote_id;
+    scenario.cost_ledger.lines.find(line => line.id === 'procurement').status = 'sourced';
+    candidate.economics.expected_primary_scenarios = [{ id: scenario.id, status: 'active' }];
+    const spec = { as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: [{
+      candidate, quotes_1688: [{ ...syntheticKitQuote, ui_readback: null }],
+      form: { form_id: candidate.id, product_family_key: 'synthetic', label: 'Kit',
+        buyer_task: 'Store tools', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] },
+    }] };
+    for (const id of [syntheticKitQuote.quote_id, 'synthetic-absent']) {
+      scenario.quote_id = id;
+      const { batch, scored } = await assembleAndCommitLiveBatch({ store, spec, profile: r59Profile });
+      const economics = batch.candidates[0].economics;
+      for (const primary of economics.scenarios) {
+        const cost = primary.cost_ledger.lines.find(line => line.id === 'procurement');
+        assert.equal(cost.status, 'pending');
+        assert.equal(cost.amount_usd, null);
+        assert.equal(primary.margin ?? null, null);
+        assert.ok(economics.expected_primary_scenarios.some(item => item.id === primary.id && item.status === 'active'));
+      }
+      assert.ok(economics.stress_scenarios.some(stress => stress.quote_id === id));
+      assert.equal(scored.candidates[0].diagnostics.economics.margin_range, null);
+      assert.equal(store.getQuoteById(syntheticKitQuote.quote_id).actual_complete_sets, 0);
+    }
+  } finally { store.close(); }
+});
+
+test('SQLite keeps a zero-set pending or rejected receipt separate from its 100-set order plan', () => {
+  const store = openSelectionStore(':memory:');
+  try {
+    store.upsertCandidateForm({
+      form_id: syntheticKitQuote.form_id, product_family_key: 'synthetic', label: 'Kit',
+      buyer_task: 'Store tools', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+    });
+    const verified = normalizeCanonical1688QuoteInput(syntheticKitQuote);
+    assert.equal(store.recordSourcingQuote1688(verified).quote.actual_complete_sets, 100);
+    for (const quote_status of ['pending', 'rejected_spec']) {
+      const quote = { ...verified, quote_id: quote_status, quote_status, complete_set_verified: false, actual_complete_sets: 0 };
+      const saved = store.recordSourcingQuote1688(quote);
+      assert.equal(saved.quote.quote_status, quote_status);
+      assert.equal(saved.quote.actual_sets, 100);
+      assert.equal(saved.quote.actual_complete_sets, 0);
+    }
+    assert.throws(() => store.recordSourcingQuote1688({
+      ...verified, quote_id: 'invalid', actual_complete_sets: 0,
+    }), /actual_complete_sets/);
+    const noCount = { ...verified, quote_id: 'pending-implicit', quote_status: 'pending' };
+    delete noCount.actual_complete_sets;
+    assert.equal(store.recordSourcingQuote1688(noCount).quote.actual_complete_sets, 0);
+  } finally { store.close(); }
+});
+
+test('Reopening a database with the previous minimum-one constraint corrects only unverified evidence', () => {
+  withTempDir('sourcing-previous-schema-', dir => {
+    const dbPath = join(dir, 'previous.sqlite');
+    const store = openSelectionStore(dbPath);
+    try {
+      store.upsertCandidateForm({
+        form_id: syntheticKitQuote.form_id, product_family_key: 'synthetic', label: 'Kit',
+        buyer_task: 'Store tools', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+      });
+      const verified = normalizeCanonical1688QuoteInput(syntheticKitQuote);
+      for (const status of ['verified', 'superseded_uncompetitive', 'pending', 'rejected_spec']) {
+        store.recordSourcingQuote1688({ ...verified, quote_id: status, quote_status: status, actual_complete_sets: 100 });
+      }
+      const currentDdl = store.db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'sourcing_quotes_1688'").get().sql;
+      const oldDdl = currentDdl.replace(/actual_complete_sets INTEGER NOT NULL[^\n]+/, 'actual_complete_sets INTEGER NOT NULL CHECK(actual_complete_sets >= 1),');
+      store.db.exec(`ALTER TABLE sourcing_quotes_1688 RENAME TO seed_quotes;
+        ${oldDdl}; INSERT INTO sourcing_quotes_1688 SELECT * FROM seed_quotes; DROP TABLE seed_quotes;`);
+    } finally { store.close(); }
+    for (let open = 0; open < 2; open++) {
+      const migrated = openSelectionStore(dbPath);
+      try {
+        for (const status of ['verified', 'superseded_uncompetitive', 'pending', 'rejected_spec']) {
+          const quoted = migrated.getQuoteById(status);
+          assert.equal(quoted.quote_status, status);
+          assert.equal(quoted.actual_sets, 100);
+          assert.equal(quoted.actual_complete_sets, ['verified', 'superseded_uncompetitive'].includes(status) ? 100 : 0, status);
+        }
+        assert.throws(() => migrated.db.prepare("UPDATE sourcing_quotes_1688 SET actual_complete_sets = 0 WHERE quote_id = 'verified'").run(), /CHECK/);
+        assert.throws(() => migrated.db.prepare("UPDATE sourcing_quotes_1688 SET actual_complete_sets = -1 WHERE quote_id = 'pending'").run(), /CHECK/);
+        assert.deepEqual(migrated.db.prepare('PRAGMA foreign_key_check').all(), []);
+      } finally { migrated.close(); }
+    }
+  });
+});
 
 test('Issue #28 (Luna red-line-only non-overreach): Luna never auto-excludes powered items, suspected patents, uncertain niches, adult exemptions, or soft-avoid items', () => {
   const candidates = [

@@ -52,6 +52,70 @@ import {
 const r59Profile = loadR59Profile();
 const syntheticFixture = loadSyntheticBatch();
 
+test('peer sheets cover every row of a SellerSprite page and bind model tile numbers to the rendered product', async () => {
+  const { preparePeerSheets } = await import('../src/cli/peer-visual-inputs.mjs');
+  const items = Array.from({ length: 30 }, (_, i) => ({
+    asin: `B0SYN${String(i + 1).padStart(5, '0')}`, price: i + 1, monthlySales: i, title: `Display ${i + 1}`,
+    imageUrl: `https://example.test/image-${i + 1}.jpg`, sellerId: 'private-seller-id',
+  }));
+  const sheets = preparePeerSheets({ data: { items } }, { target_spec: { mechanism: 'sliding panels' } });
+  assert.deepEqual(sheets.map(s => s.listings.length), [16, 14]);
+  assert.deepEqual(sheets.flatMap(s => s.listings.map(x => x.candidate_id)), items.map(x => x.asin));
+  assert.deepEqual(sheets[1].listings.map(x => x.tile_index), Array.from({ length: 14 }, (_, i) => i + 1));
+  const row = sheets[1].listings[1];
+  assert.equal(row.source_rank, 18);
+  assert.equal(row.image_url, items[17].imageUrl);
+  assert.equal(row.price_usd, 18);
+  assert.equal(row.sales_30d, 17);
+  assert.equal(row.sellerId, undefined);
+  assert.equal(sheets[1].target_spec.mechanism, 'sliding panels');
+  assert.throws(() => preparePeerSheets({ items: [...items, items[0]] }, { target_spec: {} }), /duplicate/i);
+});
+
+test('a spec-match packet binds one selected peer and identifies target and peer photos separately', async () => {
+  const { preparePeerSpecMatch } = await import('../src/cli/peer-visual-inputs.mjs');
+  const sheet = { target_spec: { buyer_task: 'Display one set' }, listings: [
+    { asin: 'B0SYN00001', title: 'Other cabinet' }, { asin: 'B0SYN00002', title: 'Selected cabinet' },
+  ] };
+  const target = [{ ref: 'target.png', data: 'target image' }];
+  const peer = [{ ref: 'side.png', data: 'peer image' }];
+  const packet = preparePeerSpecMatch(sheet, 'B0SYN00002', target, peer);
+  assert.equal(packet.peer_listing.title, 'Selected cabinet');
+  assert.deepEqual(packet.images, ['target image', 'peer image']);
+  assert.deepEqual(packet.evidence_refs, ['target.png', 'side.png']);
+  assert.deepEqual(packet.target_spec.image_refs, ['target.png']);
+  assert.deepEqual(packet.peer_listing.image_refs, ['side.png']);
+  assert.match(packet.scope, /B0SYN00002/);
+  assert.throws(() => preparePeerSpecMatch(sheet, 'missing', target, peer), /peer/i);
+});
+
+test('the standard CLI prepares a complete peer page and a visual comparison for its last listing', async () => {
+  await withTempDirAsync(async dir => {
+    const source = join(dir, 'raw.json');
+    const target = join(dir, 'target.json');
+    const photos = [join(dir, 'target.jpg'), join(dir, 'peer.jpg')];
+    const output = join(dir, 'comparison.json');
+    const items = Array.from({ length: 17 }, (_, i) => ({ asin: `B0SYN${String(i).padStart(5, '0')}`, title: `Cabinet ${i}` }));
+    writeFileSync(source, JSON.stringify({ data: { items } }));
+    writeFileSync(target, JSON.stringify({ target_spec: { buyer_task: 'Display collectibles' } }));
+    for (const photo of photos) writeFileSync(photo, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+    const pages = await runCliMem(['prepare-peer-sheets', '--input', source, '--target', target, '--dir', dir]);
+    assert.equal(pages.code, 0, pages.stderr);
+    assert.deepEqual(JSON.parse(pages.stdout).rows, [16, 1]);
+    const sheet = join(dir, 'sheet-2.json');
+    assert.equal(JSON.parse(readFileSync(sheet)).listings[0].source_rank, 17);
+    const args = ['prepare-peer-spec-match', '--input', sheet, '--asin', items.at(-1).asin,
+      '--target-photo', photos[0], '--peer-photo', photos[1]];
+    const match = await runCliMem([...args, '--output', output]);
+    assert.equal(match.code, 0, match.stderr);
+    const packet = JSON.parse(readFileSync(output));
+    assert.equal(packet.peer_listing.asin, items.at(-1).asin);
+    assert.deepEqual(packet.evidence_refs, ['target.jpg', 'peer.jpg']);
+    assert.equal(packet.images.length, 2);
+    assert.notEqual((await runCliMem([...args, '--output', photos[0]])).code, 0);
+  });
+});
+
 test('Issue #11: approved registry value (2) supplements with 0/1 veterans, stops with 2 veterans, and keeps <59 replay on archive tag', () => {
   assert.equal(BUSINESS_THRESHOLDS.min_veterans_before_growth_supplement, 2);
 
@@ -589,8 +653,8 @@ test('Batch A1 Req 5: retires ss_vine_sustained_traction from planDiscoveryBatch
     for (const opts of [
       { as_of_date: STAGE4_AS_OF_DATE, max_channels: 30 },
       { as_of_date: STAGE4_AS_OF_DATE, max_channels: 30, include_deferred: true },
-      { as_of_date: STAGE4_AS_OF_DATE, task_slots: 30, enforce_80_20_mix: true },
-      { as_of_date: STAGE4_AS_OF_DATE, task_slots: 30, enforce_80_20_mix: true, include_deferred: true },
+      { as_of_date: STAGE4_AS_OF_DATE, task_slots: 30 },
+      { as_of_date: STAGE4_AS_OF_DATE, task_slots: 30, include_deferred: true },
     ]) {
       const plan = planDiscoveryBatch(store, opts);
       assert.equal(plan.recommended_channels.some(c => c.channel_id === 'ss_vine_sustained_traction'), false);

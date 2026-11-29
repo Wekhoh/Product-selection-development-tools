@@ -25,7 +25,7 @@ const US_PHONE_TEST_RE = new RegExp(US_PHONE_GLOBAL_RE.source);
 const LOCAL_PATH_GLOBAL_RE = /(?:(?<![A-Za-z0-9_])[A-Za-z]:\\|\\\\[^\\/\s]+\\[^\\/\s]+\\|(?<![A-Za-z0-9_])[A-Za-z]:\/|(?<![A-Za-z0-9_-])\.local[\\/])[^\s"'<>；;，,）)\]。]+/gi;
 const LOCAL_PATH_TEST_RE = new RegExp(LOCAL_PATH_GLOBAL_RE.source, 'i');
 
-const AFFIRMATIVE_BUYER_RETURN_RE = /\b(?:returned|returning|sent\s+(?:it\s+|them\s+|this\s+)?back|sending\s+(?:it\s+|them\s+|this\s+)?back|had\s+to\s+return|going\s+back|refunded|got\s+a\s+refund|received\s+a\s+refund|requested\s+a\s+refund|asked\s+for\s+a\s+refund|for\s+a\s+refund|full\s+refund|money\s+back|exchanged\s+(?:it|them|this)|return\s+for\s+(?:a\s+)?refund|i\s+return(?:ed)?\s+(?:it|them|this))\b|已退货|退货了|退回了|退了货|申请(?:了)?退[货款]|已退款|退款了|退钱了|已换货|退回去了/i;
+const RETURN_OR_REFUND_CONCEPT_RE = /\b(?:return(?:ed|ing|s)?|refund(?:ed|ing|s)?|exchang(?:e|ed|ing|es)|sent\s+(?:it\s+|them\s+|this\s+)?back|sending\s+(?:it\s+|them\s+|this\s+)?back|going\s+back|went\s+back|money\s+back|ship(?:ped|ping)?\s+(?:it\s+|them\s+|this\s+)?back)\b|退货|退回|退了|退款|退钱|换货/i;
 const QUESTION_RETURN_RE = /[?？]\s*$|\b(?:can|could|may|would|will|how\s+(?:do|can|to)|is\s+it\s+possible)\s+(?:i|we|you)\b[^.!?]*\b(?:return|refund|exchange|send\s+(?:it\s+)?back)\b|(?:可以|能否|能不能|怎么|如何)(?:退货|退款|换货)/i;
 const NEGATED_OR_KEPT_RETURN_RE = /\b(?:did\s*not|didn['’]t|do\s*not|don['’]t|never|not|haven['’]t|hasn['’]t|won['’]t|would\s*not|wouldn['’]t|can['’]t|cannot|couldn['’]t|unable\s+to|too\s+late\s+to|not\s+worth|decided\s+not\s+to|didn['’]t\s+bother)\s+(?:to\s+)?(?:return(?:ing)?|refund(?:ing)?|send(?:ing)?\s+(?:it\s+|them\s+|this\s+)?back|exchange(?:ing)?)\b|\b(?:kept\s+it|keeping\s+it|kept\s+them|return\s+window|return\s+period|return\s+policy|return\s+deadline|past\s+the\s+return|missed\s+the\s+return|outside\s+the\s+return|might\s+return|may\s+return|thinking\s+(?:of|about)\s+returning|considering\s+returning|if\s+i\s+return)\b|没退货|未退货|没退|未退|没有退|不退货|不打算退|没打算退|过了?退货期|错过退货|懒得退|留着[了用]|算了不退|打算退|考虑退/i;
 
@@ -37,8 +37,8 @@ const SLOT4_TRIM_VERB_RE = /(?:减薄|压缩|缩减|减尺寸|减小|改小|调�
 const SLOT4_PROTECTION_RE = /(?:防护|强度|缓冲|防摔|抗压|保护)/;
 
 const FIRST_ORDER_TOKEN_RE = /首单|新人价|首购/g;
-const NEGATED_PREFIX_RE = /(?:不用|无需|不含|不要|不按|不走|非|免|无)[^。；，,]{0,4}$/;
-const FREIGHT_EXCLUDED_RE = /运费另算|不含运费?|不包邮|运费自理|运费到付|出厂价(?!.*(?:含运|包邮|包运费|到深圳|发深圳|送深圳))/;
+const NEGATED_PREFIX_RE = /(?:不用|无需|不含|不要|不按|不走|不接受|勿报|切勿|拒绝|非|免|无)[^。；;，,！？!?]{0,14}$/;
+const FREIGHT_EXCLUDED_TOKEN_RE = /运费另算|不含运费?|不包邮|运费自理|运费到付|出厂价(?!.*(?:含运|包邮|包运费|到深圳|发深圳|送深圳))/g;
 
 export const RETURN_CAUSE_CATEGORIES = Object.freeze([
   'listing_expectation_gap',
@@ -269,9 +269,17 @@ function hasExplicitAffirmativeBuyerReturn(sourceText, matchSpan, excerpt) {
     ? extractContainingSentence(sourceText, matchSpan.start, matchSpan.end)
     : excerpt;
   if (!fullContext) return false;
-  if (QUESTION_RETURN_RE.test(fullContext) || QUESTION_RETURN_RE.test(excerpt)) return false;
-  if (NEGATED_OR_KEPT_RETURN_RE.test(fullContext) || NEGATED_OR_KEPT_RETURN_RE.test(excerpt)) return false;
-  return AFFIRMATIVE_BUYER_RETURN_RE.test(excerpt) || AFFIRMATIVE_BUYER_RETURN_RE.test(fullContext);
+  const sentences = fullContext
+    .split(/(?<=[.!?\n。！？])\s*/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  const candidates = sentences.length > 0 ? sentences : [fullContext];
+  return candidates.some(sentence => {
+    if (!RETURN_OR_REFUND_CONCEPT_RE.test(sentence)) return false;
+    if (QUESTION_RETURN_RE.test(sentence)) return false;
+    if (NEGATED_OR_KEPT_RETURN_RE.test(sentence)) return false;
+    return true;
+  });
 }
 
 function firstNonNegativeInt(...values) {
@@ -877,16 +885,10 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null) {
         }
       }
 
-      if (cit.mentions_return_explicitly === true) {
-        if (cit.source_type === 'qa') {
-          throw new TypeError(
-            `${citLabel} Q&A citation cannot set mentions_return_explicitly=true; label as "buyer_complaint_possible_return" ("买家抱怨／可能导致退货").`,
-          );
-        }
-        if (!hasExplicitAffirmativeBuyerReturn(srcTextForReturnCheck, matchSpan, finalExcerpt)) {
-          throw new TypeError(
-            `${citLabel} claims mentions_return_explicitly=true, but full source context does not state an affirmative buyer return/refund; label as "buyer_complaint_possible_return" ("买家抱怨／可能导致退货") instead.`,
-          );
+      let effectiveMentionsReturn = cit.mentions_return_explicitly;
+      if (effectiveMentionsReturn === true) {
+        if (cit.source_type === 'qa' || !hasExplicitAffirmativeBuyerReturn(srcTextForReturnCheck, matchSpan, finalExcerpt)) {
+          effectiveMentionsReturn = false;
         }
       }
 
@@ -896,7 +898,7 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null) {
         stars: cit.stars,
         variant_sku: citVariantSku,
         sku_verified: cit.sku_verified,
-        mentions_return_explicitly: cit.mentions_return_explicitly,
+        mentions_return_explicitly: effectiveMentionsReturn,
         excerpt: finalExcerpt,
       };
     });
@@ -905,18 +907,17 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null) {
       allCausesHaveVerifiedTargetCitation = false;
     }
 
-    if (cause.claim_basis === 'explicit_buyer_return' && !normalizedCitations.some(c => c.mentions_return_explicitly === true)) {
-      throw new TypeError(
-        `${cLabel} claims claim_basis="explicit_buyer_return" without any verbatim citation stating an affirmative buyer return/refund; use "buyer_complaint_possible_return" ("买家抱怨／可能导致退货").`,
-      );
-    }
+    const effectiveClaimBasis = (cause.claim_basis === 'explicit_buyer_return' &&
+      !normalizedCitations.some(c => c.mentions_return_explicitly === true))
+      ? 'buyer_complaint_possible_return'
+      : cause.claim_basis;
 
     return {
       cause_id: causeId,
       category: cause.category,
       actionability: cause.actionability,
-      claim_basis: cause.claim_basis,
-      claim_basis_label_zh: cause.claim_basis === 'explicit_buyer_return'
+      claim_basis: effectiveClaimBasis,
+      claim_basis_label_zh: effectiveClaimBasis === 'explicit_buyer_return'
         ? '买家明言退货'
         : '买家抱怨／可能导致退货',
       summary_zh: cSummary,
@@ -1103,7 +1104,15 @@ export function resolvePackageCompressionTriggered(input) {
 
 function mentionsUnnegatedFirstOrder(text) {
   for (const m of text.matchAll(FIRST_ORDER_TOKEN_RE)) {
-    const prefix = text.slice(Math.max(0, m.index - 8), m.index);
+    const prefix = text.slice(Math.max(0, m.index - 18), m.index);
+    if (!NEGATED_PREFIX_RE.test(prefix)) return true;
+  }
+  return false;
+}
+
+function mentionsUnnegatedFreightExcluded(text) {
+  for (const m of text.matchAll(FREIGHT_EXCLUDED_TOKEN_RE)) {
+    const prefix = text.slice(Math.max(0, m.index - 18), m.index);
     if (!NEGATED_PREFIX_RE.test(prefix)) return true;
   }
   return false;
@@ -1320,7 +1329,7 @@ export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null
       'FactoryInquiryChecklist1688 slot 2 must request regular repeat-order pricing, NOT first-order/promo pricing ("首单").',
     );
   }
-  if (FREIGHT_EXCLUDED_RE.test(q2)) {
+  if (mentionsUnnegatedFreightExcluded(q2)) {
     throw new TypeError(
       'FactoryInquiryChecklist1688 slot 2 must request freight-included Shenzhen pricing, NOT freight-excluded quotes ("运费另算/不含运").',
     );

@@ -1,6 +1,57 @@
 /**
  * Shared MCP envelope unwrapping & upstream error/empty-receipt guards across SellerSprite, SIF, and SP-API.
  */
+export function parseMcpReceiptText(rawText, filePath) {
+  const text = rawText.replace(/^(?:Created At:[^\r\n]*\r?\n|Completed At:[^\r\n]*\r?\n|Command exited[^\r\n]*\r?\n|Command output:\r?\n|\s)+/, '').trim();
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    const split = text.lastIndexOf('\n');
+    if (split !== -1) {
+      try {
+        const head = JSON.parse(text.slice(0, split));
+        const trailer = JSON.parse(text.slice(split + 1));
+        const [key] = Object.keys(trailer);
+        if (head && typeof head === 'object' && !Array.isArray(head) && Object.keys(trailer).length === 1 &&
+            ['billing', '_billing', '_quota'].includes(key) && trailer[key] && typeof trailer[key] === 'object') {
+          return { ...trailer, ...head };
+        }
+      } catch { /* Report the original parse error with its source file. */ }
+    }
+    throw new TypeError('Invalid JSON receipt ' + filePath + ': ' + error.message);
+  }
+}
+
+export function inspectMcpReceiptBilling(payload) {
+  const result = { sif: null, ss_mcp: null, is_error: false };
+  const units = raw => {
+    const n = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  const visit = (value, depth) => {
+    if (value == null || depth > 5) return;
+    if (typeof value === 'string') {
+      if (/^\s*[\[{]/.test(value)) {
+        try { visit(JSON.parse(value), depth + 1); } catch { /* Non-JSON tool text. */ }
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const block of value) visit(block, depth + 1);
+      return;
+    }
+    if (typeof value !== 'object') return;
+    if (value.isError === true || value.is_error === true) result.is_error = true;
+    result.sif ??= units(value._quota?.costThisCall ?? value.quota?.costThisCall ?? value.billing?.costPoints ?? value.costThisCall ?? value.costPoints);
+    result.ss_mcp ??= units(value._billing?.chargedUnits ?? value.billing?.chargedUnits ?? value.chargedUnits);
+    for (const key of ['billing', '_billing', '_quota', 'quota', 'structuredContent', 'content', 'response', 'result', 'data', 'text']) {
+      if (value[key] != null) visit(value[key], depth + 1);
+    }
+  };
+  visit(payload, 0);
+  return result;
+}
+
 export function hasUpstreamErrorMarkers(obj) {
   if (!obj || typeof obj !== 'object') return false;
   if (obj.isError === true) return true;

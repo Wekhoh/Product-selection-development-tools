@@ -193,7 +193,10 @@ Prevent defect classes structurally rather than accumulating prose reminders (th
 | Frozen historical archive immutability | `test/repo-hygiene-ratchet.test.mjs` (Rule 3) | Exact 22-file SHA-256 + byte-length manifest for `docs/archive/` |
 | Domain-organized tests (no fragmented chronicle suites) | `test/repo-hygiene-ratchet.test.mjs` (Rule 4) | `CHRONICLE_TEST_ALLOWLIST` empty (`0` allowlisted files) recursively across `test/` (forbids `issue-*`, `batch-*`, `stage*`, `r59-*`) |
 | Single-source core utilities & email PII redaction regexes | `test/repo-hygiene-ratchet.test.mjs` (Rule 5) | `0` duplicate utility declarations outside `src/utils/` (plus `assertNonemptyString` in `src/contracts.mjs`) and `0` duplicate email regexes outside `src/contracts.mjs` |
-| 1-round GPT review cap, Zero-Edit Owner Two-Bucket Approval Gate (`桶 A` / `桶 B`), and SSOT prompt governance | `test/repo-hygiene-ratchet.test.mjs` (Rule 6) | Enforced across `AGENTS.md`, `docs/DEVELOPMENT.md`, `docs/SPEC.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `docs/API-MIGRATION.md` |
+| 1-round GPT review cap, Zero-Edit Owner Two-Bucket Approval Gate (`桶 A` / `桶 B`), and SSOT prompt governance | `test/repo-hygiene-ratchet.test.mjs` (Rule 6) | Single-source Rule-to-Enforcer table + `"目标 + 验收标准 + 两条边界"` template in `docs/DEVELOPMENT.md`; blocks retired multi-round or freeform nitpick prompts across governance docs |
+| Monotonic line-count ceilings on 6 legacy monoliths | `test/repo-hygiene-ratchet.test.mjs` (Rule 7) | Shrink-only ceilings (`budget-ledger.mjs <= 6083`, `pipeline.mjs <= 6072`, `fba-calculator.mjs <= 6064`, `client.mjs <= 5992`, `store.mjs <= 4610`, `scoring.mjs <= 4471`) |
+| Zero stale `src/`, `test/`, `scripts/` file references in active docs | `test/repo-hygiene-ratchet.test.mjs` (Rule 8) | Scans root `.md` + `docs/**/*.md` (excluding `docs/archive/**`) without false-positiving on historical/planned `docs/` names |
+| Complete Simplified Chinese translation coverage for screening condition states | `test/repo-hygiene-ratchet.test.mjs` (Rule 9) | Verifies `src/report.mjs` `STATES` covers every screening condition `status` emitted by `src/scoring.mjs` |
 
 ### 2. Deterministic Code vs. LLM Semantic Boundary & No-Shadow-Script Rule
 

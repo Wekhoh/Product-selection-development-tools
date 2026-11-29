@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   validateSocialBridgeOutput,
@@ -12,6 +12,8 @@ import {
 } from '../src/contracts.mjs';
 import {
   computeEvidenceBundleHash,
+  canonicalJson,
+  stripAdvisoryAttachmentsForBundleHash,
   sha256Hex,
 } from '../src/store.mjs';
 import {
@@ -37,6 +39,99 @@ const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.jso
 
 const withTempDir = fn => _withTempDir('phase2-test-', fn);
 const withTempDirAsync = fn => _withTempDirAsync('phase2-test-', fn);
+
+test('repair-evaluation-bindings authenticates historical reports, relinks sorted inputs atomically and preserves provenance', async () => {
+  await withTempDirAsync(async dir => {
+    const dbPath = join(dir, 'history.sqlite');
+    const store = openSelectionStore(dbPath);
+    const asOf = '2026-02-15';
+    const forms = ['fixture-left', 'fixture-right'].map(id => {
+      store.upsertCandidateForm({ form_id: id, product_family_key: id, label: id, buyer_task: 'Organize supplies',
+        saleable_set_composition: { bins: 2 }, grade_or_material: 'wood' });
+      return { id, spec_sha256: store.getCandidateForm(id).spec_sha256, evidence_review: { candidate_id: id, source: 'fixture' } };
+    });
+    const outputs = forms.map(c => ({ candidate_id: c.id })).reverse();
+    const result = JSON.stringify({ profile_revision: 59, candidates: outputs });
+    const save = (name, contents) => writeFileSync(join(dir, name), contents);
+    save('result.json', result);
+    const manifest = { reports: [] };
+    const saveInputs = (name, candidates) => save(name, JSON.stringify({ profile_revision: 59, candidates }));
+    const bundle = (form, input) => computeEvidenceBundleHash({ form_spec_sha256: form.spec_sha256,
+      candidate_input: stripAdvisoryAttachmentsForBundleHash(input), discovery_manifest: { as_of_date: asOf },
+      profile_snapshot: profile, fee_table_snapshot: getFba2027RateTableSnapshot({ profileRevision: 59 }) });
+    const publications = [forms, [{ ...forms[0], revised_source: true }, forms[1]]];
+    const expected = new Map();
+    for (const [n, inputs] of publications.entries()) {
+      const html = `<p>Historical fixture ${n}</p>`;
+      const receipt = { kind: 'canonical_live_batch_assembly', profile_revision: 59, as_of_date: asOf,
+        result_sha256: sha256Hex(result), html_sha256: sha256Hex(html), summary: {} };
+      const files = { batch: `batch-${n}.json`, html: `index-${n}.html`, receipt: `receipt-${n}.json`, result: 'result.json' };
+      save(files.html, html);
+      save(files.receipt, JSON.stringify(receipt));
+      saveInputs(files.batch, inputs);
+      manifest.reports.push(files);
+      for (const [i, output] of outputs.entries()) {
+        const form = inputs.find(c => c.id === output.candidate_id);
+        const { evaluation } = store.recordEvaluation({ form_id: form.id, period_id: 'annual', profile_revision: 59,
+          evidence_bundle_sha256: bundle(form, inputs[i]), result_sha256: sha256Hex(canonicalJson(output)),
+          qualification: {}, queue_bucket: 'pending_evidence', covered_weight: 0, supported_range: [0, 0],
+          html_sha256: receipt.html_sha256, evidence_review: inputs[i].evidence_review,
+          receipt: { batch_result_sha256: receipt.result_sha256, batch_html_sha256: receipt.html_sha256 } });
+        expected.set(form.id + receipt.html_sha256, { evaluation, correct: bundle(form, form) });
+      }
+    }
+    save('pack.json', JSON.stringify(manifest));
+    const rows = () => store.db.prepare('SELECT * FROM evaluations ORDER BY form_id, evidence_bundle_sha256').all();
+    const before = rows();
+    const invoke = async (...extra) => {
+      let message = '';
+      const sink = { write(s) { message += s; } };
+      const code = await runPhase2Cli(['repair-evaluation-bindings', '--db', dbPath, '--input', join(dir, 'pack.json'), ...extra],
+        { stdout: sink, stderr: sink });
+      return { code, message };
+    };
+    try {
+      saveInputs('batch-0.json', forms.map((c, i) => i === 0 ? { ...c, changed: true } : c));
+      assert.notEqual((await invoke()).code, 0);
+      assert.deepEqual(rows(), before);
+      saveInputs('batch-0.json', forms);
+      const dry = await invoke('--dry-run');
+      assert.equal(dry.code, 0, dry.message);
+      assert.deepEqual(rows(), before);
+      const repaired = await invoke();
+      assert.equal(repaired.code, 0, repaired.message);
+      const after = rows();
+      assert.deepEqual(before.map(r => r.form_id), [forms[0].id, forms[1].id, forms[1].id]);
+      assert.deepEqual(after.map(r => r.form_id), [forms[0].id, forms[0].id, forms[1].id]);
+      for (const row of after) {
+        assert.equal(JSON.parse(row.evidence_review_json).candidate_id, row.form_id);
+        for (const entry of JSON.parse(row.receipt_json).batch_receipts) {
+          const key = row.form_id + entry.batch_html_sha256;
+          const { evaluation, correct } = expected.get(key);
+          expected.delete(key);
+          assert.equal(row.evidence_bundle_sha256, correct);
+          assert.equal(row.result_sha256, evaluation.result_sha256);
+          assert.equal(JSON.parse(entry.evidence_review_json).candidate_id, row.form_id);
+          assert.equal(entry.previous_binding.evidence_bundle_sha256, evaluation.evidence_bundle_sha256);
+          assert.equal(entry.previous_binding.evaluation_id, evaluation.evaluation_id);
+        }
+      }
+      assert.equal(expected.size, 0);
+      assert.equal((await invoke()).code, 0);
+      assert.deepEqual(rows(), after);
+      const recent = after.at(-1);
+      const laterHtml = sha256Hex('newer verified fixture report');
+      store.recordEvaluation({ ...recent, qualification: {}, sort_keys: {}, supported_range: [0, 0],
+        html_sha256: laterHtml, evidence_review: { candidate_id: recent.form_id, source: 'later fixture' },
+        receipt: { batch_result_sha256: sha256Hex('newer result'), batch_html_sha256: laterHtml } });
+      const withLaterPublication = rows();
+      const checked = await invoke('--dry-run');
+      assert.equal(checked.code, 0, checked.message);
+      assert.equal(JSON.parse(checked.message).changed, false);
+      assert.deepEqual(rows(), withLaterPublication);
+    } finally { store.close(); }
+  });
+});
 
 function makeStandardGate1AScenario(overrides = {}) {
   return {

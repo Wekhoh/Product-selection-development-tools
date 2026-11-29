@@ -2657,7 +2657,7 @@ test('Step 3.3: openai-recover & openai-batch-poll CLI commands recover GET /v1/
       'openai-recover',
       '--db', dbPath,
       '--credential-file', credPath,
-      '--attempt', droppedAttemptId,
+      '--attempt-id', droppedAttemptId,
     ], hooks);
     assert.equal(recOut.code, 0, recOut.stderr);
     assert.equal(postCount, 0, 'openai-recover must NEVER issue a POST');
@@ -3294,5 +3294,260 @@ test('Issue #55 & Step 2 CLI: daily-batch supports uncapped --input vs explicit 
     assert.equal(jReadme.batch_report.gate1a[0].proceed_to_gate1b, true);
     assert.equal(jReadme.batch_report.gate1b[0].status, 'gate1b_pending');
     assert.equal(jReadme.batch_report.evaluations.length, 0);
+  });
+});
+
+test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 1B excluded summary on missing bids, #14 all 5 result.json email redactions, and 3层交叉胶合板 non-PII)', async () => {
+  const { resolve } = await import('node:path');
+  const { sha256Hex } = await import('../src/store.mjs');
+  const { detectRawPii, sanitizeDiagnosticText } = await import('../src/contracts.mjs');
+  const { runCli } = await import('../src/cli.mjs');
+  const { replayBatchIntoStore } = await import('../src/history-import.mjs');
+
+  // Live Bug 3: "3层交叉胶合板" must NOT be flagged or redacted as a building floor unit
+  assert.equal(detectRawPii('是否为至少18 mm厚的3层交叉胶合板？'), null);
+  assert.equal(sanitizeDiagnosticText('是否为至少18 mm厚的3层交叉胶合板？'), '是否为至少18 mm厚的3层交叉胶合板？');
+  assert.equal(sanitizeDiagnosticText('5层椴木夹板与2层亚克力隔板'), '5层椴木夹板与2层亚克力隔板');
+  assert.equal(detectRawPii('收件地址：科技路88号3栋5层'), 'detailed_street_address');
+  assert.equal(detectRawPii('科技大厦5层办公区'), 'detailed_street_address');
+  assert.match(sanitizeDiagnosticText('科技大厦5层办公区'), /\[REDACTED_UNIT\]/);
+
+  await withTempDirAsync('m6-cli-pii-', async dir => {
+    // #11: daily-batch --from-store --output <existing-dir> must fail WITHOUT marking 10 cards presented
+    const qDbPath = join(dir, 'q11.sqlite');
+    const st11 = openSelectionStore(qDbPath);
+    for (let i = 1; i <= 11; i++) {
+      st11.upsertCandidateForm({
+        form_id: `form-q11-${String(i).padStart(2, '0')}`,
+        product_family_key: `fam-q11-${i}`,
+        label: `Card ${i}`,
+        buyer_task: 'Task',
+        saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+        lifecycle_status: 'discovered',
+      });
+    }
+    st11.close();
+
+    const existingOutDir = join(dir, 'already-a-dir');
+    mkdirSync(existingOutDir, { recursive: true });
+    const failPull = await runCliMem(['daily-batch', '--db', qDbPath, '--from-store', '--limit', '10', '--output', existingOutDir]);
+    assert.notEqual(failPull.code, 0, '--output pointing to an existing directory must fail');
+
+    const nextPull = await runCliMem(['daily-batch', '--db', qDbPath, '--from-store', '--limit', '10', '--dry-run']);
+    assert.equal(nextPull.code, 0, nextPull.stderr);
+    const nextPullJson = JSON.parse(nextPull.stdout);
+    assert.equal(nextPullJson.selected_count, 10, 'Failed --output must leave all 11 cards unpresented');
+
+    // #13: single-product --report-dir rejected at Gate 1B (< 30% margin) with missing bid data exports 0 pending / 1 excluded
+    const spDbPath = join(dir, 'sp13.sqlite');
+    const synBatch = JSON.parse(readFileSync(resolve('fixtures/synthetic-batch.json'), 'utf8'));
+    const baseCand = structuredClone(synBatch.candidates[0]);
+    baseCand.id = 'form-sp13-highcost';
+    baseCand.label = 'High Cost Rejected Press';
+    delete baseCand.metrics.relevant_purchase_entry_bid;
+    const syntheticEmail = ['qa-supplier', 'example.test'].join('@');
+    baseCand.evidence = [
+      ...(baseCand.evidence ?? []),
+      { id: 'ev-email-pii', source: `Supplier contact ${syntheticEmail} quote sheet`, observed_at: '2026-11-27' },
+    ];
+    const mkQuote900 = n => ({
+      quote_id: `q13-${n}`,
+      form_id: 'form-sp13-highcost',
+      factory_id: `fac-13-${n}`,
+      supplier_name: `Factory ${n}`,
+      pricing_basis: 'bare_goods_1688',
+      bare_goods_screening: true,
+      require_ui_readback: true,
+      ui_readback: {
+        logged_in: true,
+        viewport_width_px: 1600,
+        selected_sku_row_visible: true,
+        settlement_bar_visible: true,
+        applied_quantity_confirmed: true,
+      },
+      pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 2.0 },
+      fx_cny_per_usd: 7.0,
+      pack_multiple: 1,
+      moq_sets: 100,
+      actual_sets: 100,
+      actual_complete_sets: 100,
+      goods_cny_total: 90000,
+      domestic_freight_cny_total: null,
+      goods_first_order_promotion: false,
+      freight_first_order_promotion: false,
+      lead_time_days: 7,
+      redacted_destination: '广东深圳',
+      raw_readback_ref: `readback-syn-13-${n}`,
+      observed_at: '2026-11-27',
+      expires_at: null,
+      quote_status: 'verified',
+      sku_lines: [{ offer_id: `off-13-${n}`, sku_id: `sku-${n}`, component_id: 'unit', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 900, regular_goods_promo_false: true }],
+    });
+    const spSpecPath = join(dir, 'sp13-input.json');
+    writeFileSync(spSpecPath, JSON.stringify({
+      as_of_date: '2026-11-27',
+      form: {
+        form_id: 'form-sp13-highcost',
+        product_family_key: 'sp13-highcost',
+        label: 'High Cost Rejected Press',
+        buyer_task: 'Press paper',
+        saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+      },
+      asin: 'B0SYN13001',
+      gate1a_scenarios: [{
+        id: 'sc-40',
+        price_usd: 40,
+        available_date: '2025-05-01',
+        pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 2.0 },
+        fx_cny_per_usd: 7.0,
+        refund_fraction: 0.04,
+        physical_return_fraction: 0.04,
+        fee_category: 'Home and Kitchen',
+        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
+        headhaul_usd: 2.0,
+        collection_rate: 0.005,
+        other_applicable_usd: 0,
+        sales_window: { from: '2027-02-01', through: '2027-10-14' },
+        storage_window: { from: '2027-02-01', through: '2027-09-30' },
+        inbound_window: { from: '2027-01-15', through: '2027-10-14' },
+      }],
+      quotes_1688: [mkQuote900(1), mkQuote900(2), mkQuote900(3)],
+      scored_batch: { schema_version: 1, profile_revision: 59, candidates: [baseCand] },
+    }, null, 2));
+
+    const spReportDir = join(dir, 'sp13-report');
+    const rSp13 = await runCliMem(['single-product', '--db', spDbPath, '--input', spSpecPath, '--report-dir', spReportDir]);
+    assert.equal(rSp13.code, 0, rSp13.stderr);
+    const sp13ResRaw = readFileSync(join(spReportDir, 'result.json'), 'utf8');
+    const sp13Res = JSON.parse(sp13ResRaw);
+    assert.equal(sp13Res.summary.pending, 0, 'Gate 1B rejected candidate must not export as pending');
+    assert.equal(sp13Res.summary.excluded, 1, 'Gate 1B rejected candidate must export as excluded');
+    assert.equal(sp13ResRaw.includes(syntheticEmail), false, '#14 write point 1 (batch-commands single-product) must redact email');
+    assert.match(sp13ResRaw, /\[REDACTED_EMAIL\]/);
+
+    // #14: Verify remaining 4 result.json write points (phase2-cli export-report, cli.mjs, history-import, pipeline)
+    const piiBatchPath = join(dir, 'pii-batch.json');
+    const piiBatchObj = { schema_version: 1, profile_revision: 59, candidates: [baseCand] };
+    writeFileSync(piiBatchPath, JSON.stringify(piiBatchObj, null, 2));
+
+    // Write point 2: phase2-cli export-report
+    const expReportDir = join(dir, 'exp-report');
+    const rExp = await runCliMem([
+      'export-report', '--db', spDbPath, '--batch', piiBatchPath,
+      '--profile', resolve('docs/design/reference-profile.r59.draft.json'),
+      '--output', expReportDir,
+    ]);
+    assert.equal(rExp.code, 0, rExp.stderr);
+    const expResRaw = readFileSync(join(expReportDir, 'result.json'), 'utf8');
+    assert.equal(expResRaw.includes(syntheticEmail), false, '#14 write point 2 (export-report) must redact email');
+    assert.match(expResRaw, /\[REDACTED_EMAIL\]/);
+
+    // Write point 3: src/cli.mjs
+    const cli1Dir = join(dir, 'cli1-report');
+    let cli1Out = '';
+    const cli1Code = await runCli(
+      ['--input', piiBatchPath, '--profile', resolve('docs/design/reference-profile.r59.draft.json'), '--output', cli1Dir],
+      { stdout: { write: s => { cli1Out += s; } }, stderr: { write: s => { cli1Out += s; } } },
+    );
+    assert.equal(cli1Code, 0, cli1Out);
+    const cli1ResRaw = readFileSync(join(cli1Dir, 'result.json'), 'utf8');
+    assert.equal(cli1ResRaw.includes(syntheticEmail), false, '#14 write point 3 (src/cli.mjs) must redact email');
+    assert.match(cli1ResRaw, /\[REDACTED_EMAIL\]/);
+
+    // Write point 4: src/history-import.mjs replayBatchIntoStore (result_sha256 matches redacted resultBytes)
+    const histStore = openSelectionStore(':memory:');
+    const r59Prof = JSON.parse(readFileSync(resolve('docs/design/reference-profile.r59.draft.json'), 'utf8'));
+    const replayed = replayBatchIntoStore(histStore, { batch: structuredClone(piiBatchObj), profile: r59Prof });
+    const expSha = sha256Hex(Buffer.from(expResRaw, 'utf8'));
+    assert.equal(replayed.result_sha256, expSha, '#14 write point 4 (history-import) must compute result_sha256 on email-redacted result.json');
+    histStore.close();
+
+    // Write point 5: src/pipeline.mjs runPhase2Batch (evaluations.result_sha256 matches redacted resultBytes)
+    const pipeDbPath = join(dir, 'pipe-exp.sqlite');
+    const okCand = structuredClone(synBatch.candidates[0]);
+    okCand.id = 'form-pipe-pii';
+    okCand.evidence = [
+      ...(okCand.evidence ?? []),
+      { id: 'ev-pipe-email', source: `Factory email ${syntheticEmail}`, observed_at: '2026-11-27' },
+    ];
+    const okSc = okCand.economics.scenarios[0];
+    const okPrice = okSc.cost_ledger.price_usd;
+    const okHh = okSc.cost_ledger.lines.find(l => l.id === 'headhaul').amount_usd;
+    const pipeG1aSc = {
+      id: okSc.id,
+      price_usd: okPrice,
+      available_date: '2025-05-01',
+      pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
+      fx_cny_per_usd: 7.0,
+      refund_fraction: okSc.cost_ledger.refund_fraction ?? 0.04,
+      physical_return_fraction: okSc.cost_ledger.refund_fraction ?? 0.04,
+      fee_category: 'Home and Kitchen',
+      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
+      headhaul_usd: okHh,
+      collection_rate: okSc.cost_ledger.collection_rate ?? 0.005,
+      other_applicable_usd: 0,
+      sales_window: { from: '2027-02-01', through: '2027-10-14' },
+      storage_window: { from: '2027-02-01', through: '2027-09-30' },
+      inbound_window: { from: '2027-01-15', through: '2027-10-14' },
+    };
+    const pipeRawEst = estimateGate1A2027(pipeG1aSc);
+    okSc.quote_id = 'q-pipe-ok';
+    okSc.cost_ledger.fee_context = {
+      ...okSc.cost_ledger.fee_context,
+      sales: pipeG1aSc.sales_window,
+      storage: pipeG1aSc.storage_window,
+      inbound: pipeG1aSc.inbound_window,
+    };
+    okSc.cost_ledger.source_inputs = { ...(okSc.cost_ledger.source_inputs ?? {}), quote_id: 'q-pipe-ok', fx_cny_per_usd: 7.0 };
+    for (const l of okSc.cost_ledger.lines) {
+      if (l.id === 'procurement') { l.fx_cny_per_usd = 7.0; l.order_units = 100; l.amount_usd = Number((40 / 7.0).toFixed(6)); }
+      if (l.id === 'domestic_freight') { l.status = 'deferred'; l.amount_usd = null; delete l.fx_cny_per_usd; }
+      if (l.id === 'fulfillment') l.amount_usd = pipeRawEst.components.fulfillment.total_usd;
+      if (l.id === 'placement') l.amount_usd = pipeRawEst.components.placement.selected_usd;
+      if (l.id === 'storage') l.amount_usd = Math.max(l.amount_usd, pipeRawEst.components.storage.per_unit_usd);
+    }
+    const nonColPipe = ['referral', 'fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition']
+      .reduce((sum, lid) => sum + (okSc.cost_ledger.lines.find(l => l.id === lid)?.amount_usd ?? 0), 0);
+    const colLinePipe = okSc.cost_ledger.lines.find(l => l.id === 'collection');
+    if (colLinePipe) {
+      colLinePipe.amount_usd = Number((Math.max(0, okPrice * (1 - (okSc.cost_ledger.refund_fraction ?? 0.04)) - nonColPipe) * (okSc.cost_ledger.collection_rate ?? 0.005)).toFixed(6));
+    }
+    const pipeSpecPath = join(dir, 'pipe-input.json');
+    writeFileSync(pipeSpecPath, JSON.stringify({
+      as_of_date: '2026-11-27',
+      form: {
+        form_id: 'form-pipe-pii',
+        product_family_key: 'pipe-pii',
+        label: 'Pipe PII Test',
+        buyer_task: 'Test',
+        saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+      },
+      asin: 'B0SYN14001',
+      gate1a_scenarios: [pipeG1aSc],
+      quotes_1688: [{
+        ...mkQuote900(1),
+        quote_id: 'q-pipe-ok',
+        form_id: 'form-pipe-pii',
+        pkg: pipeG1aSc.pkg,
+        goods_cny_total: 4000,
+        sku_lines: [{ offer_id: 'off-p', sku_id: 'sku-p', component_id: 'unit', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 40, regular_goods_promo_false: true }],
+      }],
+      scored_batch: { schema_version: 1, profile_revision: 59, candidates: [okCand] },
+    }, null, 2));
+    const pipeRepDir = join(dir, 'pipe-check');
+    const rPipe = await runCliMem(['single-product', '--db', pipeDbPath, '--input', pipeSpecPath, '--report-dir', pipeRepDir]);
+    assert.equal(rPipe.code, 0, rPipe.stderr);
+    const pipeReadStore = openSelectionStore(pipeDbPath, { readOnly: true });
+    const evalRow = pipeReadStore.db.prepare('SELECT receipt_json FROM evaluations WHERE form_id = ?').get('form-pipe-pii');
+    pipeReadStore.close();
+    const batchResultSha = evalRow?.receipt_json ? JSON.parse(evalRow.receipt_json).batch_result_sha256 : null;
+    const redactedPipeBytes = readFileSync(join(pipeRepDir, 'result.json'));
+    assert.ok(batchResultSha, 'runPhase2Batch must persist receipt.batch_result_sha256');
+    assert.equal(redactedPipeBytes.toString('utf8').includes(syntheticEmail), false);
+    assert.equal(
+      batchResultSha,
+      sha256Hex(redactedPipeBytes),
+      '#14 write point 5 (pipeline) must hash serializeRedactedResultBytes(scoredResult) identically to redacted result.json',
+    );
   });
 });

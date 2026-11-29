@@ -1,13 +1,6 @@
 /**
  * Phase 2 SQLite persistence store (Core 5 business objects + lead_form_links + queue_state).
  * Uses Node built-in node:sqlite (DatabaseSync) in WAL mode with short atomic transactions.
- *
- * Core 5 business objects:
- *  1. api_request_ledger   (logical request key + physical attempt lifecycle + 4-way quota + permanent locks)
- *  2. raw_leads            (+ lead_form_links many-to-many discovery vs corroboration links)
- *  3. candidate_forms      (stable form_id + versioned specification + Gate 1A/1B results & negotiation shortlist)
- *  4. sourcing_quotes_1688 (PII-redacted 1688 SKU lines, persisted order_plan_json, Shenzhen & readback proof)
- *  5. evaluations          (immutable per (form_id, period_id, profile_revision, evidence_bundle_sha256))
  */
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
@@ -20,6 +13,7 @@ import {
   assertNoRawPii,
   containsRawEmail,
   containsSecretToken,
+  invalid1688ReadbackField,
   redactRawEmails,
   sanitizeDiagnosticText,
   validateRedactedDestination,
@@ -433,7 +427,7 @@ const SOURCING_QUOTES_V2_COLUMNS = `
   pack_multiple INTEGER NOT NULL CHECK(pack_multiple >= 1),
   moq_sets INTEGER NOT NULL CHECK(moq_sets >= 1),
   actual_sets INTEGER NOT NULL CHECK(actual_sets >= 1),
-  actual_complete_sets INTEGER NOT NULL CHECK(actual_complete_sets >= 1),
+  actual_complete_sets INTEGER NOT NULL CHECK((quote_status IN ('verified', 'superseded_uncompetitive') AND actual_complete_sets >= 1) OR (quote_status NOT IN ('verified', 'superseded_uncompetitive') AND actual_complete_sets >= 0)),
   goods_cny_total REAL CHECK((quote_status IN ('pending', 'incomplete_cross_factory_kit') AND (goods_cny_total IS NULL OR goods_cny_total > 0)) OR (quote_status NOT IN ('pending', 'incomplete_cross_factory_kit') AND goods_cny_total IS NOT NULL AND goods_cny_total > 0)),
   domestic_freight_cny_total REAL CHECK(domestic_freight_cny_total IS NULL OR domestic_freight_cny_total >= 0),
   pkg_json TEXT,
@@ -741,18 +735,6 @@ function sleepSyncMs(ms) {
   Atomics.wait(view, 0, 0, Math.max(1, Math.trunc(ms)));
 }
 
-function isVerifiedFiveFieldUiReadback(ui) {
-  return Boolean(
-    ui &&
-    typeof ui === 'object' &&
-    ui.logged_in === true &&
-    Number(ui.viewport_width_px) >= 1440 &&
-    ui.selected_sku_row_visible === true &&
-    ui.settlement_bar_visible === true &&
-    (ui.applied_quantity_confirmed === true || ui.applied_qty_confirmed === true),
-  );
-}
-
 function sourcingQuoteFromRow(row) {
   const { pkg_json, fx_cny_per_usd, ...quote } = row;
   if (pkg_json != null) quote.pkg = JSON.parse(pkg_json);
@@ -766,7 +748,7 @@ function sourcingQuoteFromRow(row) {
       }
       if (parsedPlan?.ui_readback && typeof parsedPlan.ui_readback === 'object') {
         quote.ui_readback = parsedPlan.ui_readback;
-        quote.ui_readback_verified = isVerifiedFiveFieldUiReadback(parsedPlan.ui_readback);
+        quote.ui_readback_verified = !invalid1688ReadbackField(parsedPlan.ui_readback, { allowQuantityAlias: true });
       } else if (parsedPlan?.ui_readback_verified === false) {
         quote.ui_readback_verified = false;
       }
@@ -901,16 +883,18 @@ ${API_REQUEST_LEDGER_V2_COLUMNS}
   }
 
   _migrateSourcingQuotesCheckIfNeeded() {
-    const master = this.db.prepare(
+    const ddl = this.db.prepare(
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sourcing_quotes_1688'",
-    ).get();
-    if (!master?.sql) return;
-    const hadNotNullFreightConstraint = master.sql.includes('domestic_freight_cny_total IS NOT NULL');
-    const needsRebuild = !master.sql.includes("'superseded_uncompetitive'") || hadNotNullFreightConstraint;
-    if (!needsRebuild) return;
+    );
+    const previous = ddl.get()?.sql;
+    if (!previous) return;
+    const hadNotNullFreightConstraint = previous.includes('domestic_freight_cny_total IS NOT NULL');
+    const oldCompleteSetsCheck = /actual_complete_sets\s*>=\s*1\s*\)/i.test(previous) && !/actual_complete_sets\s*>=\s*0\b/i.test(previous);
+    if (previous.includes("'superseded_uncompetitive'") && !hadNotNullFreightConstraint && !oldCompleteSetsCheck) return;
     this.db.exec('PRAGMA foreign_keys = OFF;');
     try {
       this._withImmediateTx(() => {
+        if (ddl.get()?.sql !== previous) return;
         const existing = this._tableColumns('sourcing_quotes_1688');
         for (const [colName, colDef] of [
           ['pkg_json', 'TEXT'],
@@ -938,6 +922,9 @@ ${API_REQUEST_LEDGER_V2_COLUMNS}
 ${SOURCING_QUOTES_V2_COLUMNS}
           );
           INSERT INTO sourcing_quotes_1688_v2 (${colList}) SELECT ${colList} FROM sourcing_quotes_1688;
+          UPDATE sourcing_quotes_1688_v2 SET actual_complete_sets = 0
+            WHERE quote_status NOT IN ('verified', 'superseded_uncompetitive') AND (actual_complete_sets = ${BUSINESS_THRESHOLDS.min_order_units}
+              OR (json_valid(order_plan_json) AND actual_complete_sets = json_extract(order_plan_json, '$.actual_complete_sets')));
           DROP TABLE sourcing_quotes_1688;
           ALTER TABLE sourcing_quotes_1688_v2 RENAME TO sourcing_quotes_1688;
           CREATE INDEX IF NOT EXISTS idx_quotes_form ON sourcing_quotes_1688(form_id, quote_status);
@@ -2255,7 +2242,6 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       observed_at: lead.observed_at,
     }));
     if (!HEX_SHA256_RE.test(evidenceSha)) throw new TypeError('lead.evidence_sha256 must be a 64-char hex SHA-256.');
-
     assertNoRawPii({
       lead_id: leadId,
       phrase,
@@ -2266,11 +2252,11 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     if (lead.metadata !== undefined && containsSecretToken(lead.metadata)) {
       throw new TypeError('raw_lead.metadata contains a credential or token; redact before persisting.');
     }
-
     const now = this._now();
     return this._withImmediateTx(() => {
       const existing = this.db.prepare('SELECT * FROM raw_leads WHERE lead_id = ?').get(leadId);
       if (existing) {
+        if (lead.source_attempt_id && existing.source_attempt_id && lead.source_attempt_id !== existing.source_attempt_id) throw new TypeError(`Conflicting source_attempt_id for ${leadId}.`);
         if (preserveExisting) return { inserted: false, lead: { ...existing } };
         this.db.prepare(`
           UPDATE raw_leads
@@ -2280,7 +2266,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
               entry_group = COALESCE(?, entry_group),
               opportunity_type = COALESCE(?, opportunity_type),
               promotion_track = COALESCE(?, promotion_track),
-              metadata_json = ?
+              source_attempt_id = COALESCE(source_attempt_id, ?), metadata_json = ?
           WHERE lead_id = ?
         `).run(
           disposition,
@@ -2288,7 +2274,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
           lead.route !== undefined && lead.route !== null ? channelMeta.route : null,
           lead.entry_group !== undefined && lead.entry_group !== null ? channelMeta.entry_group : null,
           lead.opportunity_type ?? null,
-          promotionTrack,
+          promotionTrack, lead.source_attempt_id ?? null,
           canonicalJson(lead.metadata ?? JSON.parse(existing.metadata_json)),
           leadId,
         );
@@ -2488,7 +2474,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
   // 3. candidate_forms
   // ---------------------------------------------------------------------------
 
-  upsertCandidateForm(form, { preserveExisting = false } = {}) {
+  upsertCandidateForm(form, { preserveExisting = false, restoreSpecification = false } = {}) {
     this._assertWritable();
     if (!form || typeof form !== 'object') throw new TypeError('Candidate form object is required.');
     const formId = nonemptyStr(form.form_id) ? form.form_id.trim() : null;
@@ -2529,12 +2515,19 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       leaf_node_path: form.leaf_node_path ?? null,
     };
     const specSha = sha256Hex(canonicalJson(specPayload));
+    const initialVersion = restoreSpecification ? form.spec_version : 1;
+    if (restoreSpecification && (form.spec_sha256 !== specSha || !Number.isSafeInteger(initialVersion) || initialVersion < 1)) {
+      throw new TypeError('Retained specification snapshot does not match its content or version.');
+    }
     const now = this._now();
 
     return this._withImmediateTx(() => {
       const existing = this.db.prepare('SELECT * FROM candidate_forms WHERE form_id = ?').get(formId);
       if (existing) {
         if (preserveExisting) {
+          if (restoreSpecification && (existing.spec_sha256 !== specSha || existing.spec_version !== initialVersion)) {
+            throw new TypeError('Retained specification snapshot conflicts with the stored form.');
+          }
           return { inserted: false, spec_changed: false, form: { ...existing } };
         }
         const nextVersion = existing.spec_sha256 === specSha ? existing.spec_version : existing.spec_version + 1;
@@ -2581,10 +2574,11 @@ ${SOURCING_QUOTES_V2_COLUMNS}
           saleable_set_composition_json, grade_or_material, target_child_asin, leaf_node_path,
           lifecycle_status, gate1a_result_json, gate1b_result_json, negotiation_shortlist_json,
           landed_domestic_cap_cny, cooldown_until, cooldown_reason, promotion_track, created_at, updated_at
-        ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)
       `).run(
         formId,
         familyKey,
+        initialVersion,
         specSha,
         label,
         buyerTask,
@@ -2983,7 +2977,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
   // 4. sourcing_quotes_1688 (PII-redacted + component, Shenzhen, readback & order_plan verified)
   // ---------------------------------------------------------------------------
 
-  recordSourcingQuote1688(quote) {
+  recordSourcingQuote1688(quote, { reconcile = false } = {}) {
     this._assertWritable();
     if (!quote || typeof quote !== 'object') throw new TypeError('1688 quote object is required.');
     assertNoRawPii(quote, 'sourcing_quote_1688');
@@ -2991,7 +2985,6 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     const form = this.getCandidateForm(quote.form_id);
     if (!form) throw new TypeError(`Unknown form_id for 1688 quote: ${quote.form_id}`);
     const composition = JSON.parse(form.saleable_set_composition_json || '{}');
-    // Support array-form ([{ component_id, qty_per_saleable_set }]), { components: [...] }, and single-component object ({ component_id, qty_per_saleable_set }).
     const expectedComponents = Array.isArray(composition)
       ? composition
       : (Array.isArray(composition?.components)
@@ -3003,8 +2996,8 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     const kitCheck = evaluateSingleFactoryCompleteKit(quote);
     const isCrossFactoryOrBarePart = kitCheck.is_cross_factory_or_incomplete;
 
-    const quoteStatus = quote.quote_status === 'rejected_spec'
-      ? 'rejected_spec'
+    const quoteStatus = quote.quote_status === 'rejected_spec' || quote.quote_status === 'pending'
+      ? quote.quote_status
       : (isCrossFactoryOrBarePart ? 'incomplete_cross_factory_kit' : (quote.quote_status ?? 'verified'));
     const kitNote = nonemptyStr(quote.kit_note)
       ? sanitizeDiagnosticText(quote.kit_note.trim())
@@ -3060,10 +3053,10 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       }
     }
 
-    const contractStatus = quoteStatus === 'verified'
+    const verifiedKitStatus = quoteStatus === 'verified' || quoteStatus === 'superseded_uncompetitive';
+    const contractStatus = verifiedKitStatus
       ? 'verified'
       : (quoteStatus === 'pending' || quoteStatus === 'incomplete_cross_factory_kit' ? 'unknown' : 'rejected');
-    // Keep expires_at null unless explicitly supplied (never auto-invent a 30-day expiry date).
     const explicitExpiresAt = quote.expires_at ?? null;
     const verified = validateSourcingVerifier1688Output({
       schema_version: 1,
@@ -3123,7 +3116,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         applied_quantity_confirmed: Boolean(ui.applied_quantity_confirmed === true || ui.applied_qty_confirmed === true),
       };
       orderPlan.ui_readback = normalizedUi;
-      orderPlan.ui_readback_verified = isVerifiedFiveFieldUiReadback(normalizedUi);
+      orderPlan.ui_readback_verified = !invalid1688ReadbackField(normalizedUi);
     }
     const skuLines = Array.isArray(verified.normalized_sku_lines)
       ? verified.normalized_sku_lines
@@ -3133,9 +3126,13 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       ? Math.max(100, ...skuLines.map(l => Math.ceil((l.moq_qty ?? 1) / l.qty_per_saleable_set)))
       : 100);
     const actualSets = orderPlan ? orderPlan.allocated_sets : (quote.actual_sets ?? 100);
-    const actualCompleteSets = orderPlan ? orderPlan.actual_complete_sets : (quote.actual_complete_sets ?? 100);
+    const actualCompleteSets = verifiedKitStatus ? orderPlan.actual_complete_sets : (quote.actual_complete_sets ?? 0);
     const quoteId = nonemptyStr(quote.quote_id) ? quote.quote_id.trim() : randomUUID();
     const specVersion = quote.spec_version ?? form.spec_version;
+    const prior = reconcile && this.getQuoteById(quoteId);
+    if (prior && (prior.form_id !== form.form_id || prior.spec_version !== specVersion)) throw new TypeError(`1688 quote "${quoteId}" belongs to a different form or spec version.`);
+    const refreshFields = 'sku_lines_json order_plan_json pack_multiple moq_sets actual_sets actual_complete_sets goods_cny_total domestic_freight_cny_total pkg_json fx_cny_per_usd quote_status expires_at redacted_screenshot_path redacted_webp_sha256 raw_readback_ref'.split(' ');
+    const onConflict = reconcile ? `ON CONFLICT(quote_id) DO UPDATE SET ${refreshFields.map(c => `${c} = excluded.${c}`).join(', ')}` : '';
     const now = this._now();
 
     this.db.prepare(`
@@ -3146,7 +3143,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         goods_first_order_promotion, freight_first_order_promotion, lead_time_days,
         sensitive_freebie_flags_json, redacted_destination, redacted_screenshot_path,
         redacted_webp_sha256, raw_readback_ref, observed_at, expires_at, quote_status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ${onConflict}
     `).run(
       quoteId,
       form.form_id,
@@ -3232,7 +3229,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     return this._rerankSameSpecBareGoodsLocked(formId, { spec_version, spec_variant_key });
   }
 
-  recordSourcingQuotesBatch1688(quotes) {
+  recordSourcingQuotesBatch1688(quotes, options) {
     this._assertWritable();
     if (!Array.isArray(quotes) || quotes.length === 0) {
       throw new TypeError('quotes must be a nonempty array.');
@@ -3292,7 +3289,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       const prevOuter = this._inOuterTx;
       this._inOuterTx = true;
       try {
-        return quotes.map(q => this.recordSourcingQuote1688(q));
+        return quotes.map(q => this.recordSourcingQuote1688(q, options));
       } finally {
         this._inOuterTx = prevOuter;
       }

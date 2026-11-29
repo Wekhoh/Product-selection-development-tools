@@ -24,6 +24,7 @@ import {
   solveMinPriceForMargin2027,
 } from './fba-calculator.mjs';
 import { buildFunnelLedger, checkFormDuplicates } from './funnel-ledger.mjs';
+import { repairEvaluationBindings } from './cli/repair-evaluation-bindings.mjs';
 import {
   importRecoveryLockFile,
   importRequestLedgerFile,
@@ -52,27 +53,37 @@ import { attachDiscovery, attachStoreDiscoveryProvenance, prepareDiscovery } fro
 import { scoreBatch } from './scoring.mjs';
 import { renderReport } from './report.mjs';
 import { extractSpApiFinalistCalibration, ingestTrialSpecification, mergeKeepaPayloadsIntoPeerListings } from './raw-ingest.mjs';
-import { assertNoRawPii, containsSecretToken, sanitizeDiagnosticText } from './contracts.mjs';
+import { assertNoRawPii, containsSecretToken, sanitizeDiagnosticText, serializeRedactedResultBytes } from './contracts.mjs';
 import {
   DEFAULT_CODEX_SERVICE_TIER,
   WORKFLOW_RESPONSES_TASKS,
   OpenAiClient,
   assertSafeOpenAiAccountScope,
   assertValidMonthUtc,
+  bindPatentDrawingManifest,
+  build1688SearchRankingDecisionsRequests,
   currentMonthUtc,
+  fetchPublicUsDesignPatentDrawings,
   inspectLegacyAutopilotBudget,
   openOpenAiBudgetLedger,
+  parse1688SearchRankingDecisionsResponses,
   resolveCodexCommand,
   runCodexEvidenceReview,
 } from './openai/index.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
+import { runPreparePeerInputsCommand } from './cli/peer-visual-inputs.mjs';
 import {
   runDailyWorkflowBatchCommand,
   runOpenAiBatchBuildCommand,
   runOpenAiBatchPollCommand,
 } from './cli/batch-commands.mjs';
+import {
+  assembleAndCommitLiveBatch,
+  preflightCandidateForPaidOpenAi,
+} from './live-assembly.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_R59_PROFILE_PATH = resolve(THIS_DIR, '..', 'docs', 'design', 'reference-profile.r59.draft.json');
 const REPO_CANONICAL_BUDGET_DB = resolve(THIS_DIR, '..', '.local', 'state', 'selection.sqlite');
 const CONTACT_SHEET_SCRIPT = resolve(THIS_DIR, '..', 'scripts', 'render_contact_sheet.py');
 const stringifyCliJson = value => JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? v.toString() : v), 2);
@@ -96,24 +107,31 @@ const USAGE = [
   '  resume-1688     --db <sqlite-path> --login-verified --city <city> --quantity <n> --sku <sku> --validity <YYYY-MM-DD> [--form <paused-form-id>] [--as-of <YYYY-MM-DD>]',
   '  price-band         --input <listings.json> [--output <out.json>]  (无状态，执行 Gate-0 边界 + Stage-1 主流价位带去噪)',
   '  contact-sheet      --input <items.json> --output <sheet.png> [--manifest-out <out.json>] [--title <text>] [--mode auto|amazon|1688] [--cols <n>] [--rows <n>] [--offline]',
+  '  prepare-peer-sheets --input <receipt.json> --target <target.json> --dir <sheets-dir>',
+  '  prepare-peer-spec-match --input <sheet.json> --asin <asin> --target-photo <file>... --peer-photo <file>... --output <task.json>',
   '  openai-status      --db <sqlite> [--legacy-budget <sqlite>] [--account-scope <scope>] [--month <YYYY-MM>]  (只读)',
   '  openai-reconcile   --db <sqlite> [--legacy-budget <sqlite>] [--enable --confirm-auto-recharge-off --confirm-hard-limit | --disable] [--monthly-limit-cents <0..20000>] [--same-month-pending-buffer-cents <0..2000>] [--account-scope <scope>] [--attempt <id> --status <completed|failed_known|pending_recovery> --note <text> (--usage-cost-micros <n> | --posted-billed-cents <n> | --confirmed-zero-charge)]',
   '  luna-triage        --db <sqlite> --credential-file <json> --listings <listings.json> [--contact-sheet <png>] [--detail <low|high|auto>] --output <out.json>',
-  '  openai-task        --db <sqlite> --credential-file <json> --task <social-bridge|spec-matcher|1688-vision|review-judge|rights-prescreen> --input <task.json> --output <out.json> [--background] [--progress-file <progress.json>] [--max-tool-calls <n>] [--delete-after]',
+  '  luna-1688-rank     --db <sqlite> --credential-file <json> --input <offers.json> [--contact-sheet <png>] [--detail <low|high|auto>] [--max-factories <1..3>] --output <out.json>  (1688 搜索页 20-40 家源头厂排序，绝不淘汰候选品)',
+  '  fetch-patent-drawings --patent <USD...> --dir <output-dir> [--max-figures <1..6>] [--output <manifest.json>]  (无状态，拉取公开美国外观专利官方线条附图 PNG)',
+  '  openai-task        --db <sqlite> --credential-file <json> --task <social-bridge|spec-matcher|1688-vision|review-judge|rights-prescreen|return-cause-diagnosis|factory-inquiry-1688|patent-visual-compare> --input <task.json> --output <out.json> [--patent-manifest <manifest.json>] [--background] [--progress-file <progress.json>] [--max-tool-calls <n>] [--delete-after]',
   '  openai-cancel      --db <sqlite> --credential-file <json> --attempt <id> [--output <out.json>]',
   '  solve-min-price    --input <spec.json> [--output <out.json>]  (无状态，按 1688 成本算保底定价：求解美亚 30% 毛利最低零售价)',
   '  dedupe-forms       --db <sqlite> --input <leads-or-forms.json> [--output <out.json>]',
   '  funnel-ledger      --db <sqlite> [--since <ISO-timestamp>] [--output <out.json>]',
   '  openai-batch-build --task <social-bridge|spec-matcher|1688-vision|review-judge|rights-prescreen> --input <items.json> --output <batch.jsonl> [--max-tool-calls <n>]',
+  '  openai-preflight   --input <candidate-spec.json> [--output <out.json>]  (无状态，调用付费 OpenAI 前硬拦截 <30% 毛利与禁售冲突)',
   '  ingest-trial       --input <spec.json> --profile <profile.json> [--output <out.batch.json>]  (无状态，校验原始回执 ASIN 溯源并生成 r59 双季批次)',
+  '  assemble-live-batch --db <sqlite> --spec <live-spec.json> (alias --input) [--profile <profile.json>] [--report-dir <dir>] [--batch-out <batch.json>] [--batch-id <id>] [--as-of <YYYY-MM-DD>] [--output <summary.json>]  (正式实时组装入库、单次同源评分导出与校准落账)',
+  '  repair-evaluation-bindings --db <sqlite> --input <historical-report-index.json> [--profile <profile.json>] [--dry-run]  (按原始发布回执校正历史评估绑定)',
   '  sp-api-calibrate   --input <sp-api-bundle.json> [--output <out.json>]  (无状态，从只读 SP-API 终审回执提取官方包装尺寸、佣金比例与限售状态)',
   '  serve-report       --dir <report-dir> [--port <port>] [--check | --once]  (无状态，在 127.0.0.1 启动本地 HTML 报告渲染预览服务)',
   '  redteam-review     --packet <packet.json> --output <review.json> [--effort <xhigh|max>] [--image <file>...] [--dry-run | --offline]  (未传 --dry-run/--offline 时调用本地订阅 codex exec)',
-  '  daily-batch        --db <sqlite> (--input <daily-batch.json> [--limit <n>] | --from-store [--limit <n>] [--pending-pool | --include-shown] [--dry-run]) [--profile <profile.json>] [--batch-id <id>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (日常 80% 站内 + 20% 站外 + 1688 源头厂批量入口，或按需从 SQLite 拉取未确认队列；支持滑块暂停续跑)',
+  '  daily-batch        --db <sqlite> (--input <daily-batch.json> [--limit <n>] | --from-store [--limit <n>] [--pending-pool | --include-shown] [--dry-run]) [--profile <profile.json>] [--batch-id <id>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (日常第三方工具关键词/榜单主挖 + 社媒辅助 + 1688 源头厂批量入口，或按需从 SQLite 拉取未确认队列；支持滑块暂停续跑)',
   '  single-product     --db <sqlite> --input <asin-or-post.json> [--profile <profile.json>] [--report-dir <dir>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (单品种子登记、Gate1A/1B/21项评分与 V4 报告导出；兼容别名 single-dive)',
   '  reverse-1688       --db <sqlite> --input <1688-spec.json> [--profile <profile.json>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (按 1688 成本算保底定价：1688 源头厂裸货价测美亚 30% 保底零售价与深挖)',
   '  profit-check       --input <profit-spec.json> [--output <out.json>]  (无状态，快速 2027 淡季利润体检 + 非 SIPP 合并费 + <=10mm 改盒可救检测)',
-  '  openai-recover     --db <sqlite> --credential-file <json> --attempt <id> [--output <out.json>]  (零重复 POST 读取 GET /v1/responses/{id} 断点恢复并补记新用量)',
+  '  openai-recover     --db <sqlite> --credential-file <json> --attempt-id <id> (alias --attempt) [--task <task> --input <original.json> [--patent-manifest <manifest.json>]] [--output <out.json>]  (GET 恢复原请求，可重建后台任务回执)',
   '  openai-batch-poll  --db <sqlite> --credential-file <json> (--batch-id <id> | --submit-jsonl <batch.jsonl>) [--attempt <id>] [--download-output] [--output <out.json>]  (Batch API 提交/轮询)',
   '  rate-lookup        --input <rate-spec.json> [--persist-file <supplemental-rates.json>] [--output <out.json>]  (无状态，表外官网费率查证指令与落库助手)',
   '  calibration-track  --db <sqlite> [--input <tracking.json>] [--confirm-owner | --exclude-demo] [--list] [--summary] [--batch-id <id>] [--form <form-id>] [--output <out.json>]  (记录/查询校准追踪与主人回顾摘要)',
@@ -126,13 +144,17 @@ const STATELESS_COMMANDS = new Set([
   'profit-check',
   'rate-lookup',
   'contact-sheet',
+  'prepare-peer-sheets',
+  'prepare-peer-spec-match',
+  'fetch-patent-drawings',
+  'openai-preflight',
   'openai-batch-build',
   'ingest-trial',
   'sp-api-calibrate',
   'serve-report',
   'redteam-review',
 ]);
-const LIVE_COMMANDS = new Set(['luna-triage', 'openai-task', 'openai-cancel', 'openai-recover', 'openai-batch-poll']);
+const LIVE_COMMANDS = new Set(['luna-triage', 'luna-1688-rank', 'openai-task', 'openai-cancel', 'openai-recover', 'openai-batch-poll']);
 const OPENAI_DB_COMMANDS = new Set(['openai-status', 'openai-reconcile', ...LIVE_COMMANDS]);
 const READ_ONLY_DB_COMMANDS = new Set(['status', 'trace', 'coverage', 'plan-discovery', 'openai-status', 'dedupe-forms', 'funnel-ledger']);
 
@@ -922,21 +944,31 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
   const submitJsonlPath = command === 'openai-batch-poll' && values['submit-jsonl']
     ? resolve(values['submit-jsonl'])
     : null;
-  const inputPath = (command === 'openai-cancel' || command === 'openai-recover' || command === 'openai-batch-poll')
+  const recoverTask = command === 'openai-recover' && Boolean(values.task);
+  const inputPath = (command === 'openai-cancel' || (command === 'openai-recover' && !recoverTask) || command === 'openai-batch-poll')
     ? null
     : command === 'luna-triage'
       ? resolve(requireOption(values.listings, 'listings'))
-      : resolve(requireOption(values.input, 'input'));
+      : command === 'luna-1688-rank'
+        ? resolve(requireOption(values.input ?? values.listings, 'input'))
+        : resolve(requireOption(values.input, 'input'));
   const output = (command === 'openai-cancel' || command === 'openai-recover' || command === 'openai-batch-poll')
     ? values.output
     : requireOption(values.output, 'output');
   const sheet = values['contact-sheet'] && resolve(values['contact-sheet']);
+  const patentManifest = values['patent-manifest'] && resolve(values['patent-manifest']);
+  if (patentManifest && ((!recoverTask && command !== 'openai-task') || values.task !== 'patent-visual-compare')) throw new Phase2CliError('--patent-manifest 仅适用于专利附图比对。');
   const progress = values['progress-file'] && resolve(values['progress-file']);
-  const inputs = [credentialFile, inputPath, submitJsonlPath, sheet].filter(Boolean);
+  const inputs = [credentialFile, inputPath, submitJsonlPath, sheet, patentManifest].filter(Boolean);
   const allProtectedSqlitePaths = [...new Set([...sqlitePaths(dbPath), ...sqlitePaths(budgetDbPath)])];
   if (inputs.some(p => allProtectedSqlitePaths.some(s => isSamePhysicalFileCli(p, s))) ||
-      [inputPath, submitJsonlPath, sheet].some(p => isSamePhysicalFileCli(p, credentialFile))) throw new Phase2CliError('凭据、输入与数据库需要各自独立的路径。');
-  const input = inputPath && await readJsonFileSafe(inputPath, '任务输入文件');
+      [inputPath, submitJsonlPath, sheet, patentManifest].some(p => isSamePhysicalFileCli(p, credentialFile))) throw new Phase2CliError('凭据、输入与数据库需要各自独立的路径。');
+  let input = inputPath && await readJsonFileSafe(inputPath, '任务输入文件');
+  if (patentManifest) {
+    const bound = bindPatentDrawingManifest(input, await readJsonFileSafe(patentManifest, '专利附图清单'), patentManifest);
+    input = bound.input;
+    inputs.push(...bound.files);
+  }
   if (input) checkOperatorPayload(input);
   const ledger = openOpenAiBudgetLedger(budgetDbPath, testHooks?.testLedgerOptions);
   let stage;
@@ -950,8 +982,8 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
     const client = new OpenAiClient({ ...testHooks?.openAiClientOptions, ledger, credentialFile });
     const policy = { accountScope, maxRetries: 0 };
     let result, receipts, ok;
-    if (command === 'openai-recover') {
-      const attemptRef = requireOption(values.attempt, 'attempt');
+    if (command === 'openai-recover' && !recoverTask) {
+      const attemptRef = requireOption(values['attempt-id'] ?? values.attempt, 'attempt-id');
       const recovered = await client.recoverPendingResponse(attemptRef, policy);
       const resolvedAttemptId = recovered?.attempt?.attempt_id ?? attemptRef;
       const receipt = spendReceipt(ledger, resolvedAttemptId, accountScope);
@@ -989,11 +1021,12 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       result = { response_status: response.response_status ?? response.status, receipt,
         ...(response.error_code ? { error_code: response.error_code } : {}) };
       ok = ['completed','failed_known'].includes(receipt?.status);
-    } else if (command === 'openai-task') {
+    } else if (command === 'openai-task' || recoverTask) {
       const task = requireOption(values.task, 'task');
       if (!Object.hasOwn(WORKFLOW_RESPONSES_TASKS, task)) throw new Phase2CliError('未知 Terra 任务。');
       const requestOptions = workflowSearchOptions(task, values['max-tool-calls']);
-      const background = task === 'rights-prescreen' || values.background === true;
+      const recoveryId = recoverTask ? requireOption(values['attempt-id'] ?? values.attempt, 'attempt-id') : null;
+      const background = recoverTask || task === 'rights-prescreen' || values.background === true;
       if (progress && !background) throw new Phase2CliError('--progress-file 需要后台任务。');
       Object.assign(policy, { background, deleteAfterPersist: values['delete-after'] === true,
         ...(progress ? { progressFile: progress } : {}) });
@@ -1002,6 +1035,10 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
         responseExecutor: async request => {
           policy.logicalRequestId = 'cli-task-' + sha256Hex(canonicalJson([accountScope, task, request, background, policy.deleteAfterPersist]));
           const prior = ledger.getAttemptByLogicalId(policy.logicalRequestId, { accountScope });
+          if (recoverTask) {
+            if (prior?.attempt_id !== recoveryId) throw new Phase2CliError('原请求与此任务输入不匹配，无法恢复。');
+            return client.pollBackgroundResponse({ ...policy, attemptId: recoveryId });
+          }
           if (background && prior?.provider_response_id) {
             return client.pollBackgroundResponse({ ...policy, attemptId: prior.attempt_id });
           }
@@ -1009,8 +1046,62 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
         },
       });
       const attempt = policy.logicalRequestId && ledger.getAttemptByLogicalId(policy.logicalRequestId, { accountScope });
+      if (recoverTask && attempt?.attempt_id !== recoveryId) throw new Phase2CliError('无法将原请求与恢复输入绑定。');
       result = { ...taskResult, receipt: attempt ? spendReceipt(ledger, attempt.attempt_id, accountScope) : null };
       ok = taskResult.status === 'ready';
+    } else if (command === 'luna-1688-rank') {
+      const offers = Array.isArray(input) ? input : (input?.offers ?? input?.items ?? input?.listings);
+      if (!Array.isArray(offers) || offers.length === 0 || offers.length > (sheet ? 40 : 200)) {
+        throw new Phase2CliError('luna-1688-rank 需要 1 至 200 条 1688 搜索候选（传入 --contact-sheet 时单张最多 40 条）。');
+      }
+      const targetSpec = input?.target_spec ?? input?.form_spec;
+      if (!targetSpec || typeof targetSpec !== 'object') {
+        throw new Phase2CliError('luna-1688-rank 输入必须包含 target_spec 对象。');
+      }
+      const detail = values.detail ?? 'high';
+      if (!['low', 'high', 'auto'].includes(detail)) throw new Phase2CliError('--detail 必须为 low、high 或 auto。');
+      const maxFactories = values['max-factories'] !== undefined ? Number(values['max-factories']) : 3;
+      if (!Number.isInteger(maxFactories) || maxFactories < 1 || maxFactories > 3) {
+        throw new Phase2CliError('--max-factories 必须为 1..3 的整数。');
+      }
+      const sheetBytes = sheet ? await readFile(sheet) : null;
+      const sheetMime = sheet && /\.jpe?g$/i.test(sheet) ? 'image/jpeg' : (sheet && /\.webp$/i.test(sheet) ? 'image/webp' : 'image/png');
+      const sheetDataUrl = sheetBytes ? `data:${sheetMime};base64,${sheetBytes.toString('base64')}` : undefined;
+      const reqs = build1688SearchRankingDecisionsRequests({
+        offers,
+        targetSpec,
+        ...(sheetDataUrl ? { contactSheetDataUrl: sheetDataUrl } : {}),
+        imageDetail: detail,
+      });
+      const baseLogicalId = 'luna-1688-' + sha256Hex(canonicalJson([
+        accountScope,
+        offers,
+        targetSpec,
+        sheetBytes ? sha256Hex(sheetBytes) : null,
+        detail,
+      ])).slice(0, 32);
+      const rawResponses = [];
+      receipts = [];
+      for (let i = 0; i < reqs.length; i += 1) {
+        const chunkLogicalId = `${baseLogicalId}-chunk-${i + 1}`;
+        const prior = ledger.getAttemptByLogicalId(chunkLogicalId, { accountScope });
+        let decResp;
+        if (prior?.status === 'completed' && prior?.raw_body_text) {
+          decResp = JSON.parse(prior.raw_body_text);
+        } else {
+          decResp = await client.createDecision(reqs[i], { ...policy, logicalRequestId: chunkLogicalId });
+        }
+        rawResponses.push(decResp?.response ?? decResp);
+        const row = ledger.getAttemptByLogicalId(chunkLogicalId, { accountScope });
+        if (row) receipts.push(spendReceipt(ledger, row.attempt_id, accountScope));
+      }
+      const ranked = parse1688SearchRankingDecisionsResponses(offers, rawResponses, {
+        requests: reqs,
+        contactSheetDataUrl: sheetDataUrl ?? null,
+        maxFactoriesToOpen: maxFactories,
+      });
+      result = { ...ranked, request_count: reqs.length, receipts };
+      ok = ranked.valid === true;
     } else {
       const listings = Array.isArray(input) ? input : input?.listings ?? input?.candidates ?? input?.items;
       if (!Array.isArray(listings) || !listings.length || listings.length > (sheet ? 16 : 200)) {
@@ -1076,9 +1167,14 @@ export async function runPhase2Cli(
         options: {
           db: { type: 'string' },
           input: { type: 'string' },
+          ...(command === 'assemble-live-batch' ? { spec: { type: 'string' } } : {}),
           output: { type: 'string' },
           'manifest-out': { type: 'string' },
           title: { type: 'string' },
+          ...(command === 'prepare-peer-sheets' ? { target: { type: 'string' } } : {}),
+          ...(command === 'prepare-peer-spec-match' ? {
+            asin: { type: 'string' }, 'target-photo': { type: 'string', multiple: true }, 'peer-photo': { type: 'string', multiple: true },
+          } : {}),
           offline: { type: 'boolean' },
           mode: { type: 'string' },
           cols: { type: 'string' },
@@ -1102,6 +1198,7 @@ export async function runPhase2Cli(
           form: { type: 'string' },
           'profile-revision': { type: 'string' },
           attempt: { type: 'string' },
+          ...(command === 'openai-recover' ? { 'attempt-id': { type: 'string' } } : {}),
           status: { type: 'string' },
           note: { type: 'string' },
           'sif-units': { type: 'string' },
@@ -1119,6 +1216,7 @@ export async function runPhase2Cli(
           'same-month-pending-buffer-cents': { type: 'string' },
           'credential-file': { type: 'string' },
           'contact-sheet': { type: 'string' },
+          'patent-manifest': { type: 'string' },
           'progress-file': { type: 'string' },
           'max-tool-calls': { type: 'string' },
           'delete-after': { type: 'boolean' },
@@ -1160,6 +1258,10 @@ export async function runPhase2Cli(
           limit: { type: 'string' },
           'pending-pool': { type: 'boolean' },
           'include-shown': { type: 'boolean' },
+          patent: { type: 'string' },
+          'max-figures': { type: 'string' },
+          'max-factories': { type: 'string' },
+          'batch-out': { type: 'string' },
         },
       });
     } catch {
@@ -1170,12 +1272,70 @@ export async function runPhase2Cli(
 
     // Stateless commands that do not require SQLite.
     if (STATELESS_COMMANDS.has(command)) {
+      if (command === 'prepare-peer-sheets' || command === 'prepare-peer-spec-match') {
+        const result = await runPreparePeerInputsCommand(command, values, { requireOption, readJsonFileSafe, writeSingleFileSafe, checkOperatorPayload });
+        streams.stdout.write(`${stringifyCliJson({ ok: true, command, ...result })}\n`);
+        return 0;
+      }
+      if (command === 'fetch-patent-drawings') {
+        const patentId = requireOption(values.patent, 'patent');
+        const outDir = resolve(requireOption(values.dir, 'dir'));
+        const maxFigures = values['max-figures'] !== undefined ? Number(values['max-figures']) : 3;
+        if (!Number.isInteger(maxFigures) || maxFigures < 1 || maxFigures > 6) {
+          throw new Phase2CliError('--max-figures 必须为 1..6 的整数。');
+        }
+        const fetched = await fetchPublicUsDesignPatentDrawings(patentId, {
+          outputDir: outDir,
+          maxFigures,
+          ...(typeof testHooks?.fetchImpl === 'function' ? { fetchImpl: testHooks.fetchImpl } : {}),
+        });
+        const manifestOut = {
+          ok: true,
+          command,
+          patent_id: fetched.patent_id,
+          canonical_id: fetched.canonical_id,
+          patent_url: fetched.patent_url,
+          legal_status_hint: fetched.legal_status_hint,
+          figure_count: fetched.figure_urls.length,
+          figure_urls: fetched.figure_urls,
+          saved_files: fetched.saved_paths.map(p => sanitizeCliDisplayPath(p)),
+        };
+        checkOperatorPayload(manifestOut);
+        const json = `${stringifyCliJson(manifestOut)}\n`;
+        if (values.output) {
+          await writeSingleFileSafe(resolve(values.output), Buffer.from(json, 'utf8'), fetched.saved_paths);
+        }
+        streams.stdout.write(json);
+        return 0;
+      }
+
       if (command === 'profit-check') {
         const inputPath = resolve(requireOption(values.input, 'input'));
         const spec = await readJsonFileSafe(inputPath, '快速利润体检输入文件');
         checkOperatorPayload(spec);
         const healthcheck = runFastProfitHealthcheck2027(spec);
         const out = { ok: true, command, healthcheck };
+        checkOperatorPayload(out);
+        const json = `${stringifyCliJson(out)}\n`;
+        if (values.output) {
+          await writeSingleFileSafe(resolve(values.output), Buffer.from(json, 'utf8'), [inputPath]);
+        }
+        streams.stdout.write(json);
+        return 0;
+      }
+
+      if (command === 'openai-preflight') {
+        const inputPath = resolve(requireOption(values.input, 'input'));
+        const spec = await readJsonFileSafe(inputPath, '付费 OpenAI 预检输入文件');
+        checkOperatorPayload(spec);
+        const items = Array.isArray(spec?.candidates) ? spec.candidates : [spec];
+        const results = items.map(item => preflightCandidateForPaidOpenAi(item));
+        const out = {
+          ok: true,
+          command,
+          all_eligible: results.every(r => r.eligible_for_paid_openai === true),
+          results,
+        };
         checkOperatorPayload(out);
         const json = `${stringifyCliJson(out)}\n`;
         if (values.output) {
@@ -2037,7 +2197,7 @@ export async function runPhase2Cli(
         }
       }
     }
-    const isReadOnlyCmd = READ_ONLY_DB_COMMANDS.has(command) ||
+    const isReadOnlyCmd = READ_ONLY_DB_COMMANDS.has(command) || (command === 'repair-evaluation-bindings' && values['dry-run']) ||
       (command === 'calibration-track' && (values.list === true || values.summary === true) && !values.input);
     const openReadOnly = (isReadOnlyCmd || (command === 'export-report' && existsSync(dbPath))) && dbPath !== ':memory:';
     const reconcileOnOpen = command === 'init' && values['reconcile-crashed'] === true;
@@ -2047,6 +2207,12 @@ export async function runPhase2Cli(
       reconcileOnOpen,
     });
     try {
+      if (command === 'repair-evaluation-bindings') {
+        const profile = await readJsonFileSafe(values.profile ?? DEFAULT_R59_PROFILE_PATH, '评分配置文件');
+        const summary = repairEvaluationBindings(store.db, resolve(requireOption(values.input, 'input')), profile, { dryRun: !!values['dry-run'] });
+        streams.stdout.write(`${JSON.stringify({ ok: true, command, ...summary }, null, 2)}\n`);
+        return 0;
+      }
       if (command === 'dedupe-forms' || command === 'funnel-ledger') {
         const inputPath = command === 'dedupe-forms' ? resolve(requireOption(values.input, 'input')) : null;
         const input = inputPath && await readJsonFileSafe(inputPath, '去重输入文件');
@@ -2088,7 +2254,7 @@ export async function runPhase2Cli(
         if (!Number.isInteger(budget) || budget < 1) {
           throw new Phase2CliError('--budget 必须为正整数。');
         }
-        const plan = planDiscoveryBatch(store, { max_channels: budget, task_slots: budget, enforce_80_20_mix: true });
+        const plan = planDiscoveryBatch(store, { max_channels: budget, task_slots: budget });
         streams.stdout.write(`${JSON.stringify({ ok: true, command, plan }, null, 2)}\n`);
         return 0;
       }
@@ -2248,7 +2414,7 @@ export async function runPhase2Cli(
           scoredResult.packaging_redesign_shortlist = mergedPkgShortlist;
         }
 
-        const resultBytes = Buffer.from(`${JSON.stringify(scoredResult, null, 2)}\n`, 'utf8');
+        const resultBytes = serializeRedactedResultBytes(scoredResult);
         const htmlBytes = Buffer.from(renderReport(scoredResult, boundBatch, reportRenderOpts), 'utf8');
         const resultSha = sha256Hex(resultBytes);
         const htmlSha = sha256Hex(htmlBytes);
@@ -2626,6 +2792,58 @@ export async function runPhase2Cli(
             resolve(values.output),
             Buffer.from(json, 'utf8'),
             [...sqlitePaths(dbPath), ...(inputPath ? [inputPath] : [])],
+          );
+        }
+        streams.stdout.write(json);
+        return 0;
+      }
+
+      if (command === 'assemble-live-batch') {
+        if (values.spec && values.input && resolve(values.spec) !== resolve(values.input)) throw new Phase2CliError('--spec 与 --input 指向不同文件。');
+        const inputPath = resolve(requireOption(values.spec ?? values.input, 'spec'));
+        const profilePath = values.profile ? resolve(values.profile) : DEFAULT_R59_PROFILE_PATH;
+        const spec = await readJsonFileSafe(inputPath, '实时批次组装规格文件');
+        const profile = await readJsonFileSafe(profilePath, '评分配置文件');
+        if ((profile.revision ?? 59) < 59) {
+          throw new Phase2CliError('当前主线仅运行 Revision 59+（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
+        }
+        const reportDir = values['report-dir'] ? resolve(values['report-dir']) : null;
+        const batchOutPath = values['batch-out'] ? resolve(values['batch-out']) : null;
+        const assembled = await assembleAndCommitLiveBatch({
+          store,
+          dbPath,
+          spec: {
+            ...spec,
+            ...(values['allow-synthetic'] === true ? { allow_synthetic_without_receipts: true } : {}),
+          },
+          specBaseDir: dirname(inputPath),
+          profile,
+          reportDir,
+          batchOutPath,
+          batchId: values['batch-id'] ? values['batch-id'].trim() : null,
+          asOfDate: values['as-of'] ? values['as-of'].trim() : null,
+          enrichBatchFn: enrichBatchAndResultFromStore,
+        });
+        const out = {
+          ok: true,
+          command,
+          batch_id: assembled.batch_id,
+          as_of_date: assembled.as_of_date,
+          candidate_count: assembled.scored.candidates.length,
+          summary: assembled.scored.summary,
+          result_sha256: assembled.result_sha256,
+          html_sha256: assembled.html_sha256,
+          verified_raw_asin_count: assembled.verified_raw_asin_count,
+          ...(reportDir ? { report_dir: sanitizeCliDisplayPath(reportDir) } : {}),
+          ...(batchOutPath ? { batch_out: sanitizeCliDisplayPath(batchOutPath) } : {}),
+        };
+        checkOperatorPayload(out);
+        const json = `${stringifyCliJson(out)}\n`;
+        if (values.output) {
+          await writeSingleFileSafe(
+            resolve(values.output),
+            Buffer.from(json, 'utf8'),
+            [...sqlitePaths(dbPath), inputPath, profilePath, ...(batchOutPath ? [batchOutPath] : [])],
           );
         }
         streams.stdout.write(json);

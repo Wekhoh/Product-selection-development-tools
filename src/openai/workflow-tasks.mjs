@@ -53,6 +53,15 @@ import {
   buildFactoryInquiryChecklistRequest,
   parseFactoryInquiryChecklistResult,
 } from './stage5-return-inquiry.mjs';
+import {
+  PATENT_VISUAL_VERDICTS,
+  PATENT_VISUAL_VERDICT_LABELS_ZH,
+  PATENT_VISUAL_COMPARE_JSON_SCHEMA,
+  normalizeUsDesignPatentId,
+  fetchPublicUsDesignPatentDrawings,
+  buildPatentVisualCompareRequest,
+  parsePatentVisualCompareResult,
+} from './patent-visual-compare.mjs';
 
 export {
   RETURN_CAUSE_CATEGORIES,
@@ -71,6 +80,13 @@ export {
   resolvePackageCompressionTriggered,
   buildFactoryInquiryChecklistRequest,
   parseFactoryInquiryChecklistResult,
+  PATENT_VISUAL_VERDICTS,
+  PATENT_VISUAL_VERDICT_LABELS_ZH,
+  PATENT_VISUAL_COMPARE_JSON_SCHEMA,
+  normalizeUsDesignPatentId,
+  fetchPublicUsDesignPatentDrawings,
+  buildPatentVisualCompareRequest,
+  parsePatentVisualCompareResult,
 };
 
 export const DEFAULT_DECISIONS_MODEL = 'gpt-6-luna';
@@ -133,7 +149,7 @@ export const REGULATORY_FRAMEWORKS = Object.freeze([
 const DATA_IMAGE_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/i;
 const MAX_INLINE_IMAGE_BYTES = 25 * 1024 * 1024;
 const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
-const NON_LEGAL_CLEARANCE_DISCLAIMER_RE = /(?:not\s+(?:final\s+)?legal\s+(?:clearance|advice|opinion)|not\s+constitute\s+legal\s+(?:clearance|advice)|非最终法律(?:清关|意见|放行)|不构成法律意见|并非法律清关)/i;
+const NON_LEGAL_CLEARANCE_DISCLAIMER_RE = /(?:not\s+(?:final\s+)?legal\s+(?:clearance|advice|opinion)|not\s+constitute\s+legal\s+(?:clearance|advice)|非最终法律(?:清关|意见|放行)|不构成(?:最终)?(?:法律放行|正式法律意见|法律意见|法律清关)|并非(?:最终)?法律(?:清关|放行|意见))/i;
 const FALSE_CLEARANCE_CLAIM_RE = /\b(?:guaranteed\s+non[- ]infringing|certified\s+legal\s+clearance|final\s+legal\s+clearance\s+granted)\b/i;
 
 const FORBIDDEN_PRODUCT_P3_MATH_KEYS = new Set(DETERMINISTIC_MATH_KEYS);
@@ -233,8 +249,17 @@ function clonePlainDataDeep(value, label = 'taskInput', depth = 0, seen = new Se
   }
 }
 
+function sanitizeModelHttpsUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return rawUrl;
+  return rawUrl
+    .replace(/\\u0002[fF]/g, '/')
+    .replace(/\u0002[fF]/g, '/')
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200d\ufeff]/g, '')
+    .trim();
+}
+
 function assertHttpsUrl(rawUrl, label) {
-  const trimmed = assertNonemptyString(rawUrl, label, { maxLength: 2048 });
+  const trimmed = assertNonemptyString(sanitizeModelHttpsUrl(rawUrl), label, { maxLength: 2048 });
   let parsed;
   try {
     parsed = new URL(trimmed);
@@ -3008,7 +3033,7 @@ export function buildRightsPreScreenRequest(input, options = {}) {
       `1. Focus web_search strictly on three active screening sections: specific_design_rights (US utility/design patents), trademark_conflicts (USPTO word/trade-dress terms), and applicable_public_requirements (prioritize relevant frameworks: ${fwScope.applicable.join(', ')}${fwScope.focus_notes.length ? ` — ${fwScope.focus_notes.join('; ')}` : ''}). ${pruneLine} NOTE: trade_duty_alerts (HTS/Section 301/AD-CVD) is deferred to post-retention customs review — do NOT spend extra web_search queries digging into tariff schedules; report only incidental alerts already observed or mark trade_duty_alerts status="unknown" with a brief deferral note.`,
       '2. Every citation url MUST be a verifiable https:// URL, with applies_to_target_spec (boolean or null) and legal_status ("active" | "expired" | "abandoned" | "pending" | "reexamination" | "unknown" | null). Any section marked "proven_conflict" MUST include at least one active https:// citation that applies to the target product spec (expired/abandoned patents or non-matching specs are NOT proven conflicts).',
       '3. For each material unresolved question, try 2–3 distinct search angles, such as formal registry terminology, buyer or product synonyms, and a relevant official or technical source. Stop when the public evidence supports a finding or distinct searches stop adding materially new information. Avoid repeating near-identical queries. Return "no_public_hit_observed" when those searches produced no matching public hit, and "needs_verification" when material uncertainties or access gaps remain. Absence of a search hit never establishes legal clearance.',
-      '4. Include an explicit disclaimer stating: "Initial public pre-screen only; this is not final legal clearance or legal advice."',
+      '4. 所有 summary 与 disclaimer 字段请统一使用自然简体中文（保留专利号、商标词与法规代号原文）；disclaimer 必须明确声明：“本结论仅为公开信息初步排查提示，不构成最终法律放行或正式法律意见。”',
       '5. Product-P3 boundary: NEVER emit Q32 numeric points, weights, FBA fees, or margins.',
     ],
     userContent: JSON.stringify({
@@ -3041,7 +3066,10 @@ function validateRightsSection(section, sectionName, { hasFrameworks = false } =
   if (!Array.isArray(section.citations)) {
     throw new TypeError(`${sectionName}.citations must be an array.`);
   }
-  const normalizedCitations = section.citations.map((cit, idx) => {
+  const normalizedCitations = [];
+  let droppedMalformedUrls = 0;
+  for (let idx = 0; idx < section.citations.length; idx += 1) {
+    const cit = section.citations[idx];
     assertPlainObject(cit, `${sectionName}.citations[${idx}]`);
     assertAllowedObjectKeys(
       cit,
@@ -3050,7 +3078,6 @@ function validateRightsSection(section, sectionName, { hasFrameworks = false } =
       ['title', 'url', 'identifier'],
     );
     const title = assertNonemptyString(cit.title, `${sectionName}.citations[${idx}].title`, { maxLength: 512 });
-    const url = assertHttpsUrl(cit.url, `${sectionName}.citations[${idx}].url`);
     const identifier = cit.identifier === null
       ? null
       : assertNonemptyString(cit.identifier, `${sectionName}.citations[${idx}].identifier`, { maxLength: 128 });
@@ -3070,16 +3097,31 @@ function validateRightsSection(section, sectionName, { hasFrameworks = false } =
           }
           return cit.legal_status;
         })();
-    return {
+    assertNoRawPii(cit.url, `${sectionName}.citations[${idx}].url`);
+    let url;
+    try {
+      url = assertHttpsUrl(cit.url, `${sectionName}.citations[${idx}].url`);
+    } catch (err) {
+      if (containsSecretToken(cit.url)) throw err;
+      droppedMalformedUrls += 1;
+      continue;
+    }
+    normalizedCitations.push({
       title,
       url,
       identifier,
       ...(cit.applies_to_target_spec !== undefined ? { applies_to_target_spec: appliesToTargetSpec } : {}),
       ...(cit.legal_status !== undefined ? { legal_status: legalStatus } : {}),
-    };
-  });
+    });
+  }
+  const effectiveStatus = (section.status === 'proven_conflict' && normalizedCitations.length === 0 && droppedMalformedUrls > 0)
+    ? 'needs_verification'
+    : section.status;
+  const effectiveSummary = droppedMalformedUrls > 0
+    ? `${summary}（注：已忽略 ${droppedMalformedUrls} 条格式损坏的引用链接）`
+    : summary;
 
-  if (section.status === 'proven_conflict') {
+  if (effectiveStatus === 'proven_conflict') {
     if (normalizedCitations.length === 0) {
       throw new TypeError(`${sectionName} with status "proven_conflict" requires at least one https:// citation.`);
     }
@@ -3117,20 +3159,20 @@ function validateRightsSection(section, sectionName, { hasFrameworks = false } =
       }
       return fw;
     }))];
-    if (section.status !== 'unknown' && frameworks.length === 0) {
+    if (effectiveStatus !== 'unknown' && frameworks.length === 0) {
       throw new TypeError(`${sectionName}.frameworks_checked must be non-empty when status is not "unknown".`);
     }
     return {
-      status: section.status,
+      status: effectiveStatus,
       frameworks_checked: frameworks,
-      summary,
+      summary: effectiveSummary,
       citations: normalizedCitations,
     };
   }
 
   return {
-    status: section.status,
-    summary,
+    status: effectiveStatus,
+    summary: effectiveSummary,
     citations: normalizedCitations,
   };
 }
@@ -3941,6 +3983,9 @@ const WORKFLOW_TASK_ALIASES = Object.freeze({
   ReturnCauseDiagnosis: 'return-cause-diagnosis',
   'factory-inquiry-1688': 'factory-inquiry-1688',
   FactoryInquiryChecklist1688: 'factory-inquiry-1688',
+  'patent-visual-compare': 'patent-visual-compare',
+  'design-patent-visual-compare': 'patent-visual-compare',
+  DesignPatentVisualComparator: 'patent-visual-compare',
 });
 
 function normalizeEvidenceRefsForContext(rawRefs) {
@@ -4141,6 +4186,11 @@ export const WORKFLOW_RESPONSES_TASKS = deepFreeze({
     buildRequest: buildFactoryInquiryChecklistRequest,
     parseResult: parseFactoryInquiryChecklistResult,
     schema: FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA,
+  },
+  'patent-visual-compare': {
+    buildRequest: buildPatentVisualCompareRequest,
+    parseResult: parsePatentVisualCompareResult,
+    schema: PATENT_VISUAL_COMPARE_JSON_SCHEMA,
   },
 });
 

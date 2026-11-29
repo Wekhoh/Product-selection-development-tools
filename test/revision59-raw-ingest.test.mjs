@@ -12,6 +12,7 @@ import {
   ingestRawCategoryAndDemandMetrics,
   extractSifThreeTierBidPlan,
   classifySpApiRestrictionReasons,
+  extractSpApiFinalistCalibration,
   resolveStage1QualitativeJudgments,
   buildPairedSeasonalOperatingPeriods,
   ingestSellerSpriteMonthlyArchiveMarket,
@@ -30,6 +31,65 @@ const FIXTURE_PATH = join(REPO_ROOT, 'fixtures', 'synthetic-batch.json');
 
 const r59Profile = JSON.parse(readFileSync(R59_PROFILE_PATH, 'utf8'));
 const fixture = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8'));
+
+test('a SKU-verified review can be inspected while the feasibility of an improvement remains unknown', () => {
+  const citation = { sku_verified: true, variant_sku: 'synthetic sliding door', excerpt: 'A synthetic observation.' };
+  const judge = (citations, extra = {}) => resolveStage1QualitativeJudgments({
+    default_target_variant_sku: citation.variant_sku,
+    review_judge: { status: 'unknown', support_level: 'unknown', proposed_score: null, review_citations: citations, ...extra },
+  }).judgments.feasible_light_differentiation;
+  const inspected = judge([citation]);
+  assert.equal(inspected.reviews_inspected, true);
+  assert.equal(inspected.anchor, null);
+  assert.doesNotMatch(inspected.reason, /尚未完成.*差评抽检/);
+  assert.equal(judge([]).reviews_inspected, false);
+  assert.equal(judge([{ ...citation, variant_sku: 'other' }]).reviews_inspected, false);
+  assert.equal(judge([citation], { reviews_inspected: false }).reviews_inspected, false);
+});
+
+test('assembled candidates bind combined SP-API catalog, fees and US category bans to the matching ASIN', () => {
+  withTempDir('sp-calibration-', dir => {
+    const candidate = structuredClone(fixture.candidates[0]);
+    const asin = 'B0SYN00SP1';
+    const price = candidate.screening.reference_price_usd.value;
+    candidate.screening.reference_price_usd.target_variant_asin = asin;
+    candidate.economics.scenarios[0].price_anchor = { target_variant_asin: asin, value: price };
+    writeFileSync(join(dir, 'market.json'), JSON.stringify({ items: [{ asin, price }] }));
+    const dimension = { value: 5, unit: 'inches' };
+    const bundle = {
+      asin, price_usd: price,
+      catalogItemRaw: { asin, dimensions: [{ marketplaceId: 'ATVPDKIKX0DER',
+        package: { length: dimension, width: dimension, height: dimension, weight: { value: 2, unit: 'pounds' } } }] },
+      feesEstimateRaw: { payload: { FeesEstimateResult: {
+        Status: 'Success', FeesEstimateIdentifier: { MarketplaceId: 'ATVPDKIKX0DER', IdType: 'ASIN', IdValue: asin,
+          IsAmazonFulfilled: true, PriceToEstimateFees: { ListingPrice: { CurrencyCode: 'USD', Amount: price } } },
+        FeesEstimate: { FeeDetailList: ['ReferralFee', 'FBAFees'].map(FeeType => ({ FeeType, FinalFee: { CurrencyCode: 'USD', Amount: 6 } })) },
+      } } },
+      restrictionsRaw: { restrictions: [{ marketplaceId: 'ATVPDKIKX0DER', conditionType: 'new_new',
+        reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'This category is prohibited from sale in the US.' }] }] },
+    };
+    const ingest = (receipt, preceding = []) => {
+      writeFileSync(join(dir, 'packet.json'), JSON.stringify(receipt));
+      const files = ['market.json', ...preceding, 'packet.json'];
+      return ingestTrialSpecification({ profile_revision: 59, raw_receipt_files: files,
+        candidates: [{ candidate, raw_receipt_files: files }] }, r59Profile, { baseDir: dir });
+    };
+    const { batch, scored } = ingest(bundle);
+    const expected = extractSpApiFinalistCalibration(bundle);
+    const cal = batch.candidates[0].sp_api_calibration;
+    assert.equal(cal?.restrictions?.hard_category_ban, true);
+    assert.deepEqual(cal.official_pkg, expected.official_pkg);
+    assert.deepEqual(cal.fee_calibration, expected.fee_calibration);
+    assert.equal(cal.fee_calibration_status, 'verified');
+    assert.equal(scored.candidates[0].screening.status, 'excluded');
+    const wrong = ingest({ ...bundle, asin: 'B0SYN00SP2' });
+    assert.equal(wrong.batch.candidates[0].sp_api_calibration, undefined);
+    writeFileSync(join(dir, 'other-marketplace.json'), JSON.stringify({ asin, restrictions: [
+      { marketplaceId: 'A2EUQ1WTGCTBG2', reasons: [] },
+    ] }));
+    assert.equal(ingest(bundle, ['other-marketplace.json']).scored.candidates[0].screening.status, 'excluded');
+  });
+});
 
 test('Slice 3A: Raw ASIN provenance guard, avgReturnRatio extraction (never returnRatio), SIF 3-tier bid extractor, and SP-API brand-vs-category classifier', () => {
   const rawPayloads = [

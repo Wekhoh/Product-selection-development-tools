@@ -4,7 +4,7 @@
  * quantities, sets, component coverage, SKU-level review provenance, and PII boundaries.
  */
 import { crc32, inflateSync } from 'node:zlib';
-import { BARE_GOODS_DISCLOSURE_ZH } from './business-thresholds.mjs';
+import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { validEvidenceDate } from './observations.mjs';
 import { computeOrderPlan } from './fba-calculator.mjs';
 import { toBigRat, addBigRat, mulBigRat, roundBigRat, ratCmp } from './fba-calculator.mjs';
@@ -21,19 +21,20 @@ export const ALLOWED_DISPOSITIONS = Object.freeze([
 ]);
 
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
-const NON_PHONE_MACHINE_TOKEN_RE = /\b(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b|\bdata:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+/gi;
+const NON_PHONE_MACHINE_TOKEN_RE = /\b(?:resp|msg|ws|rs|batch|file|dec|call|req)_[A-Za-z0-9_-]{16,128}\b|\bfile-[A-Za-z0-9_-]{16,128}\b|\b(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b|\bdata:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+/gi;
 
-const CHINESE_NON_FLOOR_LAYER_SUFFIX = '硬盒|纸箱|瓦楞|纸板|实木|木板|胶合|板|搁板|架|收纳|抽屉|托盘|隔板|漆|涂装|刀片|防护|过滤|海绵|泡棉|内衬|缓冲|包装|结构|工艺|材料|材质|卡|滑|裂|坏|松|紧|弯|断|薄|厚|高|低|宽|窄|深|浅|空|满|装|放|摆|叠';
-const CHINESE_BUILDING_UNIT_RE = new RegExp(
-  `(?:栋|幢|单元|室|号楼|楼层)\\s*[零一二三四五六七八九十百千\\d]+|[零一二三四五六七八九十百千\\d]+\\s*(?:栋|幢|单元|室|号楼)|(?<!第)[零一二三四五六七八九十百千\\d]+\\s*层(?!${CHINESE_NON_FLOOR_LAYER_SUFFIX})`,
-);
+// A room, size or numbered tier in a product description is not a street address.
+// Match a named locality/street/building and its contiguous door, block, floor and room details together.
+const CHINESE_ADDRESS_CONTEXT = /(?<=[\u3400-\u9fff])(?:省|市|县|镇|乡|街道|大道|路|街|巷|弄|工业园|科技园|产业园|创业园|物流园|园区|大厦|广场|商务中心|写字楼|商城|花园|小区|公寓|(?<!分|展示|工作|办公|收纳|陈列|功能)区)/;
+const CHINESE_NUMBERED_UNIT = /(?:[A-Za-z\d零〇一二两三四五六七八九十百千-]+\s*(?:号楼|单元|号|栋|幢|座|层|楼|室)|(?:楼层|单元|栋|幢|室|号楼)\s*[:：]?\s*[\d零〇一二两三四五六七八九十百千]+)/;
+const CHINESE_BUILDING_UNIT_RE = new RegExp(`${CHINESE_ADDRESS_CONTEXT.source}(?:\\s*${CHINESE_NUMBERED_UNIT.source})+`);
 const CHINESE_BUILDING_UNIT_GLOBAL_RE = new RegExp(CHINESE_BUILDING_UNIT_RE.source, 'g');
 
 const PII_PATTERNS = [
   { name: 'cn_mobile_number', re: /(?<!\d)1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?!\d)/, maskMachineTokens: true },
   { name: 'cn_landline_number', re: /(?<!\d)0\d{2,3}[\s-]\d{7,8}(?!\d)/, maskMachineTokens: true },
   { name: 'receiver_contact_label', re: /(收货人|收件人|联系人)\s*[:：]\s*[^\s,，;；]+/ },
-  { name: 'detailed_street_address', re: new RegExp(`(?:路|大道|街|巷|弄)\\s*[零一二三四五六七八九十百千\\d]+\\s*号|${CHINESE_BUILDING_UNIT_RE.source}`) },
+  { name: 'detailed_street_address', re: CHINESE_BUILDING_UNIT_RE },
   { name: 'windows_user_path', re: /[A-Za-z]:\\Users\\[^\\\s"'<>]+/i },
   { name: 'posix_user_path', re: /(?:^|[\s"'(=/])(?:file:\/\/\/)?(?:Users|home)\/[^/\s"'<>]+/i },
 ];
@@ -115,20 +116,30 @@ function scrubRawEmailValue(value, maxDepth, seen, depth) {
     return value.replace(RAW_EMAIL_GLOBAL_RE, '[REDACTED_EMAIL]');
   }
   if (typeof value !== 'object') return value;
-  if (seen.has(value)) return value;
-  seen.add(value);
+  if (seen.has(value)) return seen.get(value);
   if (Array.isArray(value)) {
-    return value.map(item => scrubRawEmailValue(item, maxDepth, seen, depth + 1));
+    const outArr = [];
+    seen.set(value, outArr);
+    for (const item of value) {
+      outArr.push(scrubRawEmailValue(item, maxDepth, seen, depth + 1));
+    }
+    return outArr;
   }
   const out = {};
+  seen.set(value, out);
   for (const [k, v] of Object.entries(value)) {
-    out[k] = scrubRawEmailValue(v, maxDepth, seen, depth + 1);
+    const cleanKey = DATA_IMAGE_URI_PREFIX_RE.test(k) ? k : k.replace(RAW_EMAIL_GLOBAL_RE, '[REDACTED_EMAIL]');
+    out[cleanKey] = scrubRawEmailValue(v, maxDepth, seen, depth + 1);
   }
   return out;
 }
 
 export function redactRawEmails(value, maxDepth = 64) {
-  return scrubRawEmailValue(value, maxDepth, new Set(), 0);
+  return scrubRawEmailValue(value, maxDepth, new Map(), 0);
+}
+
+export function serializeRedactedResultBytes(result) {
+  return Buffer.from(`${JSON.stringify(redactRawEmails(result), null, 2)}\n`, 'utf8');
 }
 
 function assertBoolean(value, label) {
@@ -206,7 +217,6 @@ export function sanitizeDiagnosticText(text) {
     /(?:"(receiver_name|recipient_name|contact_name|registrant_name)"\s*:\s*"[^"]*"|\b(receiver_name|recipient_name|contact_name|registrant_name)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\n\r,，;；"'}]+))/gi,
     (_, qk, bk) => (qk ? `"${qk}":"[REDACTED_NAME]"` : `${bk}=[REDACTED_NAME]`),
   );
-  out = out.replace(/(?:路|大道|街|巷|弄)\s*[零一二三四五六七八九十百千\d]+\s*号/g, '[REDACTED_STREET]');
   out = out.replace(CHINESE_BUILDING_UNIT_GLOBAL_RE, '[REDACTED_UNIT]');
   out = out.replace(/[A-Za-z]:\\Users\\[^\\\s"'<>]+(?:\\[^\s"'<>]*)*/gi, '[REDACTED_PATH]');
   out = out.replace(/(?:file:\/\/\/|(?<![A-Za-z0-9._-])\/|(?<![A-Za-z0-9._/-]))(?:Users|home)\/[^/\s"'<>]+(?:\/[^\s"'<>]*)*/gi, '[REDACTED_PATH]');
@@ -233,6 +243,7 @@ export function sanitizeDiagnosticText(text) {
 
 const DEDICATED_RASTER_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/i;
 const DEDICATED_RASTER_IMAGE_KEYS = new Set([
+  'images',
   'image_url',
   'image_urls',
   'image_data_uri',
@@ -242,6 +253,12 @@ const DEDICATED_RASTER_IMAGE_KEYS = new Set([
   'sheet_data_uri',
   'screenshot_data_uri',
   'screenshot_data_uris',
+  'patent_drawing_images',
+  'factory_1688_images',
+  'patent_drawing_data_uris',
+  'patent_drawings',
+  'product_photo_data_uris',
+  'product_photos',
 ]);
 const SAFE_PNG_CHUNKS = new Set([
   'IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'pHYs', 'sBIT', 'bKGD',
@@ -668,6 +685,20 @@ export function validateSpecMatcherOutput(output) {
   };
 }
 
+export function invalid1688ReadbackField(ui, { allowQuantityAlias = false, requireQuantity = true } = {}) {
+  if (ui?.logged_in !== true) return 'logged_in';
+  if (ui.selected_sku_row_visible !== true) return 'selected_sku_row_visible';
+  if (ui.settlement_bar_visible !== true) return 'settlement_bar_visible';
+  if (!finite(ui.viewport_width_px) || ui.viewport_width_px < BUSINESS_THRESHOLDS.min_1688_viewport_width_px) {
+    return `viewport_width_px >= ${BUSINESS_THRESHOLDS.min_1688_viewport_width_px}`;
+  }
+  const applied = ui.applied_quantity_confirmed ?? (allowQuantityAlias ? ui.applied_qty_confirmed : undefined);
+  if (applied === false || ui.applied_qty_confirmed === false || (requireQuantity && applied !== true)) {
+    return 'applied_quantity_confirmed';
+  }
+  return null;
+}
+
 /**
  * Contract 3: SourcingVerifier1688
  * Machine-verifies 1688 SKU lines, required component completeness, carton/MOQ arithmetic via
@@ -764,22 +795,8 @@ export function validateSourcingVerifier1688Output(output, { expected_components
     }
     if (output.ui_readback !== undefined && output.ui_readback !== null) {
       const ui = assertObject(output.ui_readback, 'ui_readback');
-      if (ui.logged_in !== true) {
-        throw new TypeError('Verified 1688 quote requires ui_readback.logged_in === true (logged-out or empty 1688 readbacks cannot establish verified repeat-order quotes).');
-      }
-      if (ui.selected_sku_row_visible !== true) {
-        throw new TypeError('Verified 1688 quote requires ui_readback.selected_sku_row_visible === true so the selected SKU row matches the saleable set.');
-      }
-      if (ui.settlement_bar_visible !== true) {
-        throw new TypeError('Verified 1688 quote requires ui_readback.settlement_bar_visible === true (wide >=1440px viewport without cropped Shenzhen freight bar).');
-      }
-      if (!finite(ui.viewport_width_px) || ui.viewport_width_px < 1440) {
-        throw new TypeError('Verified 1688 quote requires ui_readback.viewport_width_px >= 1440 so the right-side Shenzhen freight bar is uncropped.');
-      }
-      if (ui.applied_quantity_confirmed === false || ui.applied_qty_confirmed === false ||
-        (requiresUiReadback && ui.applied_quantity_confirmed !== true && ui.applied_qty_confirmed !== true)) {
-        throw new TypeError('Verified 1688 quote requires applied_quantity_confirmed === true after quantity field blur.');
-      }
+      const field = invalid1688ReadbackField(ui, { allowQuantityAlias: true, requireQuantity: requiresUiReadback });
+      if (field) throw new TypeError(`Verified 1688 quote requires a valid ui_readback.${field}.`);
     }
   }
 
@@ -794,6 +811,9 @@ export function validateSourcingVerifier1688Output(output, { expected_components
     })
     : output.sku_lines;
 
+  if (output.actual_complete_sets != null && (!Number.isSafeInteger(output.actual_complete_sets) || output.actual_complete_sets < 0)) {
+    throw new TypeError('actual_complete_sets must be a nonnegative integer.');
+  }
   if (output.status === 'unknown') {
     // Pending/unknown quotes may omit goods_cny_total or domestic_freight_cny_total while keeping strict validation if supplied.
     if (output.goods_cny_total !== undefined && output.goods_cny_total !== null && (!finite(output.goods_cny_total) || output.goods_cny_total <= 0)) {
@@ -868,7 +888,7 @@ export function validateSourcingVerifier1688Output(output, { expected_components
   if (output.actual_sets !== undefined && output.actual_sets !== orderPlan.allocated_sets) {
     throw new TypeError(`Declared actual_sets (${output.actual_sets}) does not match computed carton/MOQ plan (${orderPlan.allocated_sets}).`);
   }
-  if (output.actual_complete_sets !== undefined && output.actual_complete_sets !== orderPlan.actual_complete_sets) {
+  if (output.status === 'verified' && output.actual_complete_sets !== undefined && output.actual_complete_sets !== orderPlan.actual_complete_sets) {
     throw new TypeError(`Declared actual_complete_sets (${output.actual_complete_sets}) does not match computed complete sets (${orderPlan.actual_complete_sets}).`);
   }
 

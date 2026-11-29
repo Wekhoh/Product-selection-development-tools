@@ -93,8 +93,8 @@ Formal pre-ad margin models **steady-state profitable replenishment** (ocean slo
 
 ## 4. 0→1 Discovery Channels, 4-Step Uncapped Funnel & AI Routing ([ADR-0003](adr/0003-local-multimodel-orchestration-and-luna-non-overreach.md), [ADR-0004](adr/0004-early-alpha-discovery-scope-and-non-goals.md))
 
-### 4.1 Active 0→1 Discovery Channels & `80/20` Mix
-All active channels feed ONE deduplicated SQLite `raw_leads` / `candidate_forms` pool (cross-channel hits boost priority via `track_a_resonance`, never duplicate cards). Discovery allocates **80%** of slots to Amazon-native structured channels (`1`, `3`, and incumbent supply-gap/newcomer screens) and **20%** to external/1688/social/crowdfunding channels (`2` and `4`); Amazon demand verification queries run on external leads record under `station_verification` without overwriting discovery-origin attribution:
+### 4.1 Active 0→1 Discovery Channels (Keyword & Tool Primary + Social Auxiliary)
+All active channels feed ONE deduplicated SQLite `raw_leads` / `candidate_forms` pool (cross-channel hits boost priority via `track_a_resonance`, never duplicate cards). Discovery is **driven primarily by keyword research and third-party selection tool screens (`SellerSprite / SIF` keyword mining, ABA modes, niche/low-star/FBM lists, and boutique storefront mining)** (`1`, `3`, and incumbent supply-gap/newcomer screens), with **external social/crowdfunding/1688 signals (`2` and `4`) serving as auxiliary corroboration and pain-point seed sources** (with **zero hardcoded percentage quota** such as an unconfirmed `80/20` split); Amazon demand verification queries run on external leads record under `station_verification` without overwriting discovery-origin attribution:
 
 1. **Boutique Multi-Product Storefront Mining (`ss_boutique_storefront_mining` / 精铺反挖 — Confirmed 2026-11-26 First-Round Observational Trial Baseline):**
    - Powered by native SellerSprite `asin_list` (`searchType: SELLER` / `sellerInclude` / `brandInclude` + `bestSellingVariant: true`) + SIF traffic verification.

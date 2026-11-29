@@ -326,14 +326,8 @@ export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
   },
 
   // ---------------------------------------------------------------------------
-  // 6. Discovery 80/20 Split, OpenAI Budget & Luna Triage
+  // 6. OpenAI Budget, Luna Triage & Codex CLI Defaults
   // ---------------------------------------------------------------------------
-  discovery_in_site_share: {
-    value: 0.80,
-    unit: 'fraction',
-    confirmed_at: '2026-11-23',
-    provenance: '80% station-internal (SellerSprite + SIF) / 20% external discovery batch split',
-  },
   openai_monthly_limit_cents: {
     value: 20_000,
     unit: 'USD_cents',

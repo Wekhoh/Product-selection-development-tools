@@ -42,7 +42,13 @@ export function extractItemCategoryRoot(obj) {
   if (Array.isArray(obj.categoryPath) && nonemptyStr(obj.categoryPath[0])) {
     return obj.categoryPath[0].trim().toLowerCase();
   }
-  if (nonemptyStr(obj.rootCategory)) return obj.rootCategory.trim().toLowerCase();
+  if (nonemptyStr(obj.rootCategory)) {
+    const rawRoot = obj.rootCategory.trim().toLowerCase();
+    if (/^\d+$/.test(rawRoot) && nonemptyStr(obj.rootCategoryLabel)) {
+      return obj.rootCategoryLabel.trim().toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    }
+    return rawRoot;
+  }
   return null;
 }
 

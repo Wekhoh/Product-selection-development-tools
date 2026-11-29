@@ -46,7 +46,7 @@ import {
   assertNoRawPii,
   containsSecretToken,
   detectRawPii,
-  sanitizeDiagnosticText,
+  sanitizeDiagnosticText, serializeRedactedResultBytes,
   validateSpecMatcherOutput,
   validatePainPointAndRubricJudgeOutput,
 } from './contracts.mjs';
@@ -5498,7 +5498,7 @@ export async function runPhase2Batch(store, {
         }
       }
 
-      const resultBytes = Buffer.from(`${JSON.stringify(scoredResult, null, 2)}\n`, 'utf8');
+      const resultBytes = serializeRedactedResultBytes(scoredResult);
       const htmlBytes = Buffer.from(
         renderReport(scoredResult, boundBatch, {
           receiptStoreDir,

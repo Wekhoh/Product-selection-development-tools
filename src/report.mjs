@@ -28,12 +28,12 @@ const ITEM_LABELS = {
   low_return_preference: '低退货偏好', storage_tolerance: '储存耐受', transport_tolerance: '运输耐受',
   routine_complexity: '日常工作简洁度', specific_design_rights: '具体款式权利初查', applicable_public_requirements: '适用公开准入要求',
 };
-const QUEUES = { comparable: '完整可比', pending: '待补证', deferred: '本期暂缓', excluded: '当前规格排除', seasonal_review: '分季评估' };
-const STATES = { pass: '通过此项', fail: '不满足', pending: '待补证', defer: '本期暂缓', crossing_pass: '区间跨线待核' };
-const MEMBER_STATES = {
+export const QUEUES = Object.freeze({ comparable: '完整可比', pending: '待补证', deferred: '本期暂缓', excluded: '当前规格排除', seasonal_review: '分季评估' });
+export const STATES = Object.freeze({ pass: '通过此项', fail: '不满足', pending: '待补证', defer: '本期暂缓', crossing_pass: '区间跨线待核' });
+export const MEMBER_STATES = Object.freeze({
   qualified: '纳入参照', excluded: '排除参照', pending: '待核实', auxiliary: '辅助观察', duplicate: '已去重',
   unsampled_stratified: '分层未抽样', ramp_up_zero_sales: '未满30天零销量（起量前排除）',
-};
+});
 const QUALIFIERS = {
   low_return_preference: '这是对应类目的退货率代理，不是本产品的实测退货率；损失金额只在费用中计算一次。',
   storage_tolerance: '这是当前材料、结构和储存证据支持的初步判断，不是储存试验保证。',
@@ -2862,6 +2862,60 @@ function r59FactoryInquiryChecklistSection(result, original, rev = 59) {
   </section>`;
 }
 
+function resolveR59PatentVisualComparisons(result, original) {
+  const rawList = result?.patent_visual_comparisons ?? original?.patent_visual_comparisons ?? original?.presentation?.patent_visual_comparisons;
+  const arr = Array.isArray(rawList) ? rawList : (rawList && typeof rawList === 'object' ? [rawList] : []);
+  const cardFormId = string(result?.candidate_id ?? original?.id).trim();
+  return arr.filter(it => {
+    if (!it || typeof it !== 'object' || Array.isArray(it)) return false;
+    if (it.contract !== 'DesignPatentVisualComparator') return false;
+    if (!['high_similarity_eliminate', 'partial_similarity_verify_diff', 'distinct_appearance_low_risk', 'insufficient_figures_needs_check'].includes(it.verdict)) {
+      return false;
+    }
+    const fId = string(it.form_id).trim();
+    return Boolean(fId) && (!cardFormId || fId === cardFormId);
+  });
+}
+
+function r59PatentVisualCompareSection(result, original, rev = 59) {
+  if (!(rev >= 59)) return '';
+  const items = resolveR59PatentVisualComparisons(result, original);
+  if (items.length === 0) return '';
+
+  const rowsHtml = items.map(it => {
+    const tone = it.verdict === 'high_similarity_eliminate'
+      ? 'fail'
+      : (it.verdict === 'distinct_appearance_low_risk' ? 'pass' : 'pending');
+    const verdictLabel = it.verdict === 'high_similarity_eliminate'
+      ? '高度撞脸（直接淘汰）'
+      : it.verdict === 'partial_similarity_verify_diff'
+        ? '局部相似（需确认改款点）'
+        : it.verdict === 'distinct_appearance_low_risk'
+          ? '外观结构明显不同（低风险可跟进）'
+          : '附图不全（待补图核对）';
+    const patId = scrubShareableText(string(it.patent_id));
+    const claimed = scrubShareableText(string(it.solid_line_claimed_features_zh));
+    const conclusion = scrubShareableText(string(it.actionable_conclusion_zh));
+    const sims = array(it.visual_similarities_zh).map(s => scrubShareableText(string(s))).filter(Boolean);
+    const diffs = array(it.visual_differences_zh).map(s => scrubShareableText(string(s))).filter(Boolean);
+    return `<li><div><span class="state-inline state-${tone}"><i class="dot" aria-hidden="true"></i>${escape(verdictLabel)}</span> · <strong>在期美国外观专利 <span class="mono-id">${escape(patId)}</span></strong></div>${conclusion ? `<p>${escape(conclusion)}</p>` : ''}${claimed ? `<p class="muted"><strong>专利实线保护特征：</strong>${escape(claimed)}</p>` : ''}${sims.length ? `<p class="muted"><strong>外观相似点：</strong>${sims.map(s => escape(s)).join('；')}</p>` : ''}${diffs.length ? `<p class="muted"><strong>与 1688 实物关键差异：</strong>${diffs.map(s => escape(s)).join('；')}</p>` : ''}</li>`;
+  }).join('');
+
+  const disclaimer = scrubShareableText(string(
+    items[0]?.disclaimer_zh,
+    '本结论仅为公开专利附图初步视觉比对提示，不构成最终不侵权法律意见；大货下单前须由专业知识产权律师复核。',
+  ));
+
+  return `<section class="quiet-surface" data-section="patent-visual-compare" aria-label="美国外观专利附图与 1688 实物视觉比对">
+    <div class="section-head">
+      <h3>美国外观专利附图 vs 1688 工厂实物视觉比对</h3>
+      <span class="muted">实线保护范围逐图对照 · 命中高度撞脸自动一票否决</span>
+    </div>
+    <ul class="brief-list">${rowsHtml}</ul>
+    <p class="muted">${escape(disclaimer)}</p>
+  </section>`;
+}
+
 function r59CoreAndRemainingSection(snapshot, rev = 59) {
   if (!snapshot) return '';
   const hasCore = Array.isArray(snapshot.core85Range);
@@ -3093,7 +3147,7 @@ function r58SeasonalCard(result, original, index, rev = 59, reportOptions = {}, 
         ${renderR58SculpturalLedger(snapshot, '待补证')}
         <p class="spec-copy">${escape(result.form ?? '具体可售规格尚待明确')}</p>
         ${starReferenceSection(original)}
-        ${r59CoreAndRemainingSection(snapshot, rev)}${r59PriceBandBannersAndObservationBar(original, rev)}${r59SamplePendingBanner(snapshot, rev)}${r59ReturnCauseDiagnosisSection(result, original, rev)}${r59FactoryInquiryChecklistSection(result, original, rev)}${hasBrief ? `<section class="quiet-surface brief-grid" aria-label="关键风险与核查清单">
+        ${r59CoreAndRemainingSection(snapshot, rev)}${r59PriceBandBannersAndObservationBar(original, rev)}${r59SamplePendingBanner(snapshot, rev)}${r59ReturnCauseDiagnosisSection(result, original, rev)}${r59PatentVisualCompareSection(result, original, rev)}${r59FactoryInquiryChecklistSection(result, original, rev)}${hasBrief ? `<section class="quiet-surface brief-grid" aria-label="关键风险与核查清单">
           ${r57BriefList('风险与边界提示', presentation.risks, rev)}
           ${r57BriefList('后续核查事项', presentation.next_checks, rev)}
           ${blockers.length ? `<div class="brief-col"><h3>共同问题与后续处理</h3><ul class="brief-list">${blockers.map(row => `<li><strong>${escape(rev >= 59 ? unifyFactoryInquiryLabel(row.problem) : row.problem)}</strong>${typeof row.next_step === 'string' ? `<p class="muted">下一步：${escape(rev >= 59 ? unifyFactoryInquiryLabel(row.next_step) : row.next_step)}</p>` : ''}</li>`).join('')}</ul></div>` : ''}
@@ -3185,7 +3239,7 @@ function r58SingleCard(result, original, index, rev = 59, reportOptions = {}, im
           ${result.conditional_total_range ? `<p class="muted">满足准入后可能范围 ${escape(rangeText(result.conditional_total_range))}。这是数学界限，不是已获得总分或预测。</p>` : ''}
           ${result.may_exceed_comparable_leader ? '<p class="ink-pass">有效可能上界高于当前完整队列首项的保守端点，值得补证；这不代表已经胜出。</p>' : ''}
         </div>
-        ${r59CoreAndRemainingSection(snapshot, rev)}${r59PriceBandBannersAndObservationBar(original, rev)}${r59SamplePendingBanner(snapshot, rev)}${r59ReturnCauseDiagnosisSection(result, original, rev)}${r59FactoryInquiryChecklistSection(result, original, rev)}${hasBrief ? `<section class="quiet-surface brief-grid" aria-label="关键风险与缺口">
+        ${r59CoreAndRemainingSection(snapshot, rev)}${r59PriceBandBannersAndObservationBar(original, rev)}${r59SamplePendingBanner(snapshot, rev)}${r59ReturnCauseDiagnosisSection(result, original, rev)}${r59PatentVisualCompareSection(result, original, rev)}${r59FactoryInquiryChecklistSection(result, original, rev)}${hasBrief ? `<section class="quiet-surface brief-grid" aria-label="关键风险与缺口">
           ${r57BriefList('风险与边界提示', presentation.risks, rev)}
           ${r57BriefList('后续核查事项', presentation.next_checks, rev)}
           ${mainGaps.length ? `<div class="brief-col"><h3>${queue === 'excluded' && gaps.length === 0 ? '排除原因与后续处理' : '需要解决的缺口'}</h3><ul class="brief-list">${mainGaps.map(row => `<li>${row.head !== undefined ? `<strong>${escape(row.head)}</strong>${renderFoldableReason(row.reason, '：')}` : `<strong>${escape(rev >= 59 ? unifyFactoryInquiryLabel(row.problem) : row.problem)}</strong>`}${typeof row.next_step === 'string' ? `<p class="muted">下一步：${escape(rev >= 59 ? unifyFactoryInquiryLabel(row.next_step) : row.next_step)}</p>` : ''}</li>`).join('')}</ul></div>` : ''}

@@ -1,0 +1,49 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { assertNoRawPii, detectRawPii, sanitizeDiagnosticText } from '../src/contracts.mjs';
+
+test('OpenAI resource identifiers survive redaction while a phone in the same message is masked', () => {
+  const phone = ['138', '1234', '5678'].join('');
+  for (const prefix of ['resp_', 'msg_', 'ws_', 'rs_', 'batch_', 'file_', 'dec_', 'call_', 'req_', 'file-']) {
+    const id = prefix + 'Ab_X-' + phone + '-example';
+    assert.equal(detectRawPii(id), null, prefix);
+    assert.equal(sanitizeDiagnosticText(id), id);
+    assert.equal(detectRawPii(id + ' 联系电话 ' + phone), 'cn_mobile_number');
+    assert.equal(sanitizeDiagnosticText(id + ' 联系电话 ' + phone), id + ' 联系电话 [REDACTED_PHONE]');
+  }
+});
+
+test('Chinese product sizes, rooms and storage tiers survive privacy checks and diagnostic redaction', () => {
+  for (const description of [
+    '3栋厂房', '3层收纳架', '大号3层收纳架', '中号2层展示盒', '小号4层零件架',
+    '型号3层抽屉', '加厚号2层架', '底座2层防滑垫', '卡座2层隔板', '插座2层支架',
+    '分区3层工具包', '展示区3层陈列架', '工作区3层工具车', 'A区2层样品盒',
+    '浴室2层置物架', '卧室3层实木架', '办公室2层桌面收纳盒',
+    '教室2层图书架', '画室2层画材架', '茶室2层茶杯架', '3层交叉胶合板',
+  ]) {
+    assert.equal(detectRawPii(description), null, description);
+    assert.doesNotThrow(() => assertNoRawPii({ specification: description }));
+    assert.equal(sanitizeDiagnosticText(description), description);
+  }
+});
+
+test('Chinese address evidence redacts the whole contiguous building and unit number', () => {
+  for (const [address, units] of [
+    ['示例市样本区虚构路八十八号3栋502室', ['八十八号', '3栋', '502室']],
+    ['示例县8号楼2单元1301室', ['8号楼', '2单元', '1301室']],
+    ['样本区6栋501室', ['6栋', '501室']],
+    ['示例工业园 A座 9楼', ['A座', '9楼']],
+    ['示例小区2幢3单元601室', ['2幢', '3单元', '601室']],
+    ['示例公寓12楼301室', ['12楼', '301室']],
+    ['示例大厦5层办公区', ['5层']],
+    ['示例写字楼 楼层：七', ['楼层：七']],
+  ]) {
+    assert.equal(detectRawPii(address), 'detailed_street_address', address);
+    assert.throws(() => assertNoRawPii({ note: address }), /detailed_street_address/);
+    const scrubbed = sanitizeDiagnosticText(address);
+    assert.match(scrubbed, /\[REDACTED_(UNIT|STREET)\]/);
+    for (const unit of units) assert.ok(!scrubbed.includes(unit), scrubbed);
+    assert.equal(detectRawPii(scrubbed), null);
+  }
+  assert.equal(detectRawPii('广东深圳'), null);
+});

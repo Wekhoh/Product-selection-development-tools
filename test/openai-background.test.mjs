@@ -146,8 +146,8 @@ test('background Responses bind the ID before polling and settle actual search c
     try { unlinkSync(progressFile); } catch (err) { if (err.code !== 'ENOENT') throw err; }
     rmdirSync(temp);
   });
-  const id = 'resp_background_fixture';
   const phone = ['138', '0013', '8000'].join('');
+  const id = 'resp_' + 'a'.repeat(8) + ['137', '0000', '0000'].join('') + 'b'.repeat(31);
   const email = ['example', '@', 'example.invalid'].join('');
   const outputs = [
     search('ws_one', 'Fixture bracket patent'),

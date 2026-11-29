@@ -154,4 +154,11 @@ test('business-thresholds: guard check blocks re-introduction of purged AI-inven
     false,
     'Forced per-batch single_leaf_concentration alerts are retired; keep zero forced category dispersion caps.',
   );
+  assert.equal(
+    Object.hasOwn(BUSINESS_THRESHOLDS, 'discovery_in_site_share') ||
+      Object.hasOwn(BUSINESS_THRESHOLD_AUDIT_REGISTRY, 'discovery_in_site_share') ||
+      /discovery_in_site_share|80%\s*station-internal|totalSlots\s*\*\s*0\.20/.test(discSrc),
+    false,
+    'Owner never approved an 80/20 discovery percentage quota; keep keyword-first + social-auxiliary qualitative without numeric 80/20 splits.',
+  );
 });

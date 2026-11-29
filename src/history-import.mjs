@@ -5,10 +5,12 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inspectMcpReceiptBilling, parseMcpReceiptText } from './adapters/mcp-envelope.mjs';
 import { prepareDiscovery, attachDiscovery } from './discovery.mjs';
 import { resolveChannelMeta } from './discovery-channels.mjs';
 import { scoreBatch } from './scoring.mjs';
 import { renderReport } from './report.mjs';
+import { serializeRedactedResultBytes } from './contracts.mjs';
 import { getFba2027RateTableSnapshot } from './fba-calculator.mjs';
 import {
   canonicalJson,
@@ -65,51 +67,11 @@ function toSafeRelativePath(filePath, repoRoot = process.cwd()) {
 }
 
 function inspectRawArtifactCharges(rawText) {
-  let parsed;
-  try { parsed = JSON.parse(rawText); } catch { return { sif: null, ss_mcp: null, is_error: false }; }
-  let sif = null;
-  let ssMcp = null;
-  let isError = false;
-  const seen = new Set();
-
-  const visit = (v, depth = 0) => {
-    if (v === null || v === undefined || depth > 5) return;
-    if (typeof v === 'string') {
-      const s = v.trim();
-      if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
-        try { visit(JSON.parse(s), depth + 1); } catch { /* ignore non-json string */ }
-      }
-      return;
-    }
-    if (typeof v !== 'object') return;
-    if (seen.has(v)) return;
-    seen.add(v);
-    if (Array.isArray(v)) {
-      for (const item of v) visit(item, depth + 1);
-      return;
-    }
-    if (v.isError === true || v.is_error === true) isError = true;
-    if (v._quota && typeof v._quota.costThisCall === 'number' && Number.isFinite(v._quota.costThisCall) && sif === null) {
-      sif = v._quota.costThisCall;
-    }
-    if (v.quota && typeof v.quota.costThisCall === 'number' && Number.isFinite(v.quota.costThisCall) && sif === null) {
-      sif = v.quota.costThisCall;
-    }
-    if (typeof v.costThisCall === 'number' && Number.isFinite(v.costThisCall) && sif === null) {
-      sif = v.costThisCall;
-    }
-    if (v.billing && typeof v.billing.chargedUnits === 'number' && Number.isFinite(v.billing.chargedUnits) && ssMcp === null) {
-      ssMcp = v.billing.chargedUnits;
-    }
-    if (typeof v.chargedUnits === 'number' && Number.isFinite(v.chargedUnits) && ssMcp === null) {
-      ssMcp = v.chargedUnits;
-    }
-    for (const k of ['structuredContent', 'content', 'response', 'result', 'data', 'billing', '_quota', 'quota', 'text']) {
-      if (v[k] !== undefined) visit(v[k], depth + 1);
-    }
-  };
-  visit(parsed, 0);
-  return { sif, ss_mcp: ssMcp, is_error: isError };
+  try {
+    return inspectMcpReceiptBilling(parseMcpReceiptText(rawText, 'historical artifact'));
+  } catch {
+    return { sif: null, ss_mcp: null, is_error: false };
+  }
 }
 
 function resolveExistingArtifact(candidates, ledgerDir, repoRoot) {
@@ -501,7 +463,7 @@ export function replayBatchIntoStore(store, {
   const result = scoreBatch(boundBatch, profile);
   if (manifest) result.discovery = { ...manifest, summary: boundBatch.discovery_summary };
 
-  const resultBytes = Buffer.from(`${JSON.stringify(result, null, 2)}\n`, 'utf8');
+  const resultBytes = serializeRedactedResultBytes(result);
   const htmlBytes = Buffer.from(renderReport(result, boundBatch), 'utf8');
   const batchResultSha = sha256Hex(resultBytes);
   const batchHtmlSha = sha256Hex(htmlBytes);
