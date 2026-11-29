@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { assertNoRawPii, assertNonemptyString, containsRawEmail, containsSecretToken } from './contracts.mjs';
+import { assertNoRawPii, assertNonemptyString, containsRawEmail, containsSecretToken, redactRawEmails } from './contracts.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { sameSpecification } from './candidate-specification.mjs';
 import { PROMOTION_TRACKS } from './discovery-channels.mjs';
 import { validEvidenceDate } from './observations.mjs';
 import { assertPlainObject, canonicalJson, nonemptyStr, sha256Hex } from './utils/objects.mjs';
@@ -21,28 +22,82 @@ const STEADY = 'track_c_steady_sample';
 const PRODUCT_BANS = `decisions AS (
   SELECT form_id, gate1a_result_json AS evidence FROM candidate_forms
   UNION ALL SELECT form_id, qualification_json FROM evaluations
-), product_bans AS (
-  SELECT form_id FROM reservoir_items WHERE scratch_scope = 'product_permanent'
-  UNION ALL SELECT form_id FROM decisions WHERE json_valid(evidence) AND (
-    evidence ->> '$.reason_code' IN ${SQL_BAN_CODES}
-    OR evidence ->> '$.reason' IN ${SQL_BAN_CODES}
-    OR evidence ->> '$.mode' IN ${SQL_BAN_CODES}
-    OR json_type(evidence, '$.children_product') = 'true'
-    OR json_type(evidence, '$.strong_date_dependency') = 'true'
-    OR evidence ->> '$.gate0.verdict' = 'excluded_childrens_product'
-    OR (evidence ->> '$.gate_status' = 'deferred'
-        AND evidence ->> '$.reason' = 'Strong holiday/date dependency (deferred, not excluded).')
-    OR EXISTS (SELECT 1 FROM json_each(evidence, '$.reasons') WHERE value IN ${SQL_BAN_CODES})
-    OR EXISTS (SELECT 1 FROM json_each(evidence, '$.reason_codes') WHERE value IN ${SQL_BAN_CODES})
+  UNION ALL SELECT form_id, receipt_json FROM evaluations
+), ban_codes(code) AS (VALUES ${BAN_CODES.map(code => "('" + code + "')").join(', ')}),
+product_bans(form_id, code) AS (
+  SELECT form_id, scratch_reason_code FROM reservoir_items WHERE scratch_scope = 'product_permanent'
+  UNION ALL SELECT form_id, 'strong_date_dependency' FROM evaluations
+    WHERE profile_revision >= 59 AND queue_bucket = 'deferred' AND json_valid(qualification_json) AND json_valid(receipt_json)
+      AND qualification_json ->> '$.mode' = 'none'
+      AND receipt_json -> '$.strong_date_dependency' IS NULL
+      AND EXISTS (SELECT 1 FROM json_each(qualification_json, '$.reasons') WHERE value = 'Initial screening status is deferred.')
+  UNION ALL SELECT form_id, code FROM decisions CROSS JOIN ban_codes WHERE json_valid(evidence) AND (
+    code IN (evidence ->> '$.reason_code', evidence ->> '$.reason', evidence ->> '$.mode')
+    OR json_type(evidence, '$.' || code) = 'true'
+    OR EXISTS (SELECT 1 FROM json_each(evidence, '$.reasons') WHERE value = code)
+    OR EXISTS (SELECT 1 FROM json_each(evidence, '$.reason_codes') WHERE value = code)
+    OR (code = 'children_product' AND evidence ->> '$.gate0.verdict' = 'excluded_childrens_product')
+    OR (code = 'strong_date_dependency' AND (
+      (evidence ->> '$.gate_status' = 'deferred' AND evidence ->> '$.reason' = 'Strong holiday/date dependency (deferred, not excluded).')
+      OR (json_type(evidence, '$.screening.strong_date_dependency.value') = 'true'
+        AND json_type(evidence, '$.screening.strong_date_dependency.supported') IS NOT 'false'
+        AND json_type(evidence, '$.screening.strong_date_dependency.material_conflict') IS NOT 'true')
+      OR EXISTS (SELECT 1 FROM json_each(evidence, '$.screening.conditions')
+        WHERE value ->> '$.id' = code AND value ->> '$.status' = 'defer')
+    ))
   )
 )`;
 
-function sameSpecification(form, version, hash) {
-  return (version ?? 1) === form.spec_version && (hash == null || hash === form.spec_sha256);
-}
-
 function parseStoredJson(value) {
   try { return JSON.parse(value); } catch { return null; }
+}
+
+const EVALUATION_COLUMNS = 'form_id, profile_revision, evidence_bundle_sha256, receipt_json, qualification_json, queue_bucket';
+const EVALUATION_ORDER = 'ORDER BY created_at DESC, rowid DESC';
+
+function rejectedGate(gate) {
+  return gate && (TERMINAL.has(gate.gate_status ?? gate.status) || gate.specific_rights_conflict_proven === true ||
+    gate.specific_rights_conflict === true || gate.sourcing_disposition === 'private_mold_reserved');
+}
+
+function rejectedEvaluation(row) {
+  return ['excluded', 'deferred'].includes(row.queue_bucket) ||
+    ['private_mold_reserved', 'hard_excluded', 'deferred'].includes(parseStoredJson(row.qualification_json)?.mode);
+}
+
+function terminalLifecycle(form) {
+  return TERMINAL.has(form.lifecycle_status) || form.sourcing_disposition === 'private_mold_reserved';
+}
+
+// The gate results and evaluation receipts carry a version; older form rows
+// only mirrored the terminal status. A bound old rejection can outlive that mirror.
+function specificationDecision(form, rows) {
+  const gates = [form.gate1a_result_json, form.gate1b_result_json].map(parseStoredJson);
+  const [a, b] = gates.map(g => g && sameSpecification(form, g.spec_version, g.spec_sha256) ? g : null);
+  let staleRejection = gates.some(g => rejectedGate(g) && (g.spec_version != null || g.spec_sha256 != null) &&
+    !sameSpecification(form, g.spec_version, g.spec_sha256));
+  const evals = rows.filter(row => {
+    const r = parseStoredJson(row.receipt_json);
+    if (!r) return false;
+    if (sameSpecification(form, r.spec_version, r.form_spec_sha256)) return true;
+    if ((r.spec_version != null || r.form_spec_sha256 != null) && rejectedEvaluation(row)) staleRejection = true;
+    return false;
+  });
+  const active = evals.filter(e => e.profile_revision >= 59);
+  const latest = active.filter(e => e.evidence_bundle_sha256 === active[0].evidence_bundle_sha256);
+  const modes = latest.map(e => parseStoredJson(e.qualification_json)?.mode).filter(Boolean);
+  const mode = modes[0] ?? null;
+  const terminal = terminalLifecycle(form);
+  const staleMirror = terminal && form.spec_version > 1 &&
+    (form.lifecycle_spec_version == null ? staleRejection : form.lifecycle_spec_version !== form.spec_version);
+  let reason = null;
+  if (terminal && !staleMirror) reason = 'terminal_lifecycle_or_private_mold';
+  else if (rejectedGate(a)) reason = 'gate1a_rejected_json';
+  else if (rejectedGate(b)) reason = 'gate1b_rejected_json';
+  else if (evals.length && !active.length) reason = 'legacy_pre_r59_archived';
+  else if (modes.includes('private_mold_reserved') || ['hard_excluded', 'deferred'].includes(mode) ||
+    (latest.length && latest.every(e => ['excluded', 'deferred'].includes(e.queue_bucket)))) reason = 'evaluation_reserved_or_excluded';
+  return { a, b, evals, latest, mode, reason, lifecycle: staleMirror ? 'discovered' : form.lifecycle_status };
 }
 
 // Read-only inspection of a pre-migration database projects the same legacy rows
@@ -55,7 +110,7 @@ function legacyQueueSources(store) {
   const count = cols.has('presentation_count') ? 'MAX(1,presentation_count)' : '1';
   return `candidate_presentations(form_id,spec_version,presented_at,presentation_count) AS (
     SELECT form_id,spec_version,${stamp},${count} FROM candidate_forms WHERE ${stamp} IS NOT NULL),
-    reservoir_items(form_id,target_spec_version,scratch_scope,inspected_spec_sha256) AS (SELECT NULL,NULL,NULL,NULL WHERE 0),
+    reservoir_items(form_id,target_spec_version,scratch_scope,scratch_reason_code,inspected_spec_sha256) AS (SELECT NULL,NULL,NULL,NULL,NULL WHERE 0),
     calibration_tracking(form_id,spec_version,system_verdict,owner_decision,owner_decision_source) AS (
       ${cal.size ? `SELECT form_id,spec_version,system_verdict,owner_decision,${cal.has('owner_decision_source')
         ? 'owner_decision_source' : "CASE WHEN owner_decision IS NOT NULL THEN 'legacy_unknown' END"} FROM main.calibration_tracking`
@@ -122,26 +177,44 @@ export class ReservoirStore {
     `);
   }
 
+  productExclusionReason(formId) {
+    return this.store.db.prepare(`WITH ${legacyQueueSources(this.store)} ${PRODUCT_BANS}
+      SELECT code FROM product_bans WHERE form_id = ? ORDER BY code LIMIT 1`).get(formId)?.code ?? null;
+  }
+
   isProductPermanentlyExcluded(formId) {
-    return Boolean(this.store.db.prepare(`WITH ${PRODUCT_BANS} SELECT 1 FROM product_bans WHERE form_id = ? LIMIT 1`).get(formId));
+    return this.productExclusionReason(formId) !== null;
+  }
+
+  #evaluationsFor(formId) {
+    return this.store.db.prepare(`SELECT ${EVALUATION_COLUMNS} FROM evaluations WHERE form_id = ? ${EVALUATION_ORDER}`).all(formId);
+  }
+
+  getCandidateForm(formId) {
+    const form = this.store.db.prepare('SELECT * FROM candidate_forms WHERE form_id = ?').get(formId);
+    if (!form) return null;
+    if (terminalLifecycle(form) && form.spec_version > 1 && form.lifecycle_spec_version !== form.spec_version) {
+      const decision = specificationDecision(form, this.#evaluationsFor(formId));
+      if (!decision.reason && !this.isProductPermanentlyExcluded(formId)) {
+        form.lifecycle_status = decision.lifecycle;
+        form.sourcing_disposition = null;
+      }
+    }
+    const lifecycle = form.sourcing_disposition === 'private_mold_reserved' ? 'private_mold_reserved' : form.lifecycle_status;
+    return { ...form, effective_lifecycle_status: lifecycle };
   }
 
   // Called inside the same write transaction as the candidate_forms version increment.
-  prepareSpecificationUpgrade(previous, version) {
+  prepareSpecificationUpgrade(previous) {
     const db = this.store.db;
     const banned = this.isProductPermanentlyExcluded(previous.form_id);
-    const resetStatus = !banned && (TERMINAL.has(previous.lifecycle_status) || previous.sourcing_disposition === 'private_mold_reserved');
+    const resetStatus = !banned && terminalLifecycle(previous);
     db.prepare(`UPDATE candidate_forms SET last_presented_at = NULL, presentation_count = 0,
       lifecycle_status = CASE WHEN ? THEN 'discovered' ELSE lifecycle_status END,
       gate1a_result_json = CASE WHEN ? THEN gate1a_result_json END, gate1b_result_json = NULL,
       sourcing_disposition = NULL, landed_domestic_cap_cny = NULL,
       negotiation_shortlist_json = NULL, packaging_redesign_shortlist_json = NULL WHERE form_id = ?`)
       .run(Number(resetStatus), Number(banned), previous.form_id);
-    if (!banned) {
-      db.prepare(`UPDATE reservoir_items SET status = 'queued', target_spec_version = ?, scratch_scope = NULL,
-        manual_recheck_requested = 0, updated_at = ? WHERE form_id = ? AND target_spec_version = ?`)
-        .run(version, this.store._now(), previous.form_id, previous.spec_version);
-    }
   }
 
   // Each input is one observed lead. The curator supplies the semantic key and the
@@ -149,6 +222,7 @@ export class ReservoirStore {
   upsertReservoirItem(input) {
     assertPlainObject(input, 'reservoir lead');
     assertNoRawPii(input, 'reservoir lead');
+    if (containsSecretToken(input)) throw new TypeError('Reservoir lead contains a credential or token.');
     const key = assertNonemptyString(input.synonym_cluster_key, 'synonym_cluster_key');
     const label = assertNonemptyString(input.canonical_label, 'canonical_label');
     assertPlainObject(input.physical_spec, 'physical_spec');
@@ -175,8 +249,9 @@ export class ReservoirStore {
       }
       const formId = old?.form_id ?? input.form_id ?? null;
       const form = formId == null ? null : this.store.getCandidateForm(formId);
-      if ((formId != null && !form) || (input.target_spec_version != null && form?.spec_version !== input.target_spec_version)) {
-        throw new Error('Reservoir lead does not match the current candidate specification.');
+      const targetVersion = old?.target_spec_version ?? form?.spec_version ?? null;
+      if ((formId != null && !form) || (input.target_spec_version != null && targetVersion !== input.target_spec_version)) {
+        throw new Error('Reservoir lead does not match the linked candidate specification.');
       }
       const provenance = JSON.parse(old?.merge_provenance_json ?? '[]');
       const channels = JSON.parse(old?.source_channels_json ?? '[]');
@@ -198,7 +273,7 @@ export class ReservoirStore {
           ranker_attempt_id = excluded.ranker_attempt_id, updated_at = excluded.updated_at RETURNING *`)
         .get(old?.reservoir_id ?? randomUUID(), key, label, input.primary_direction, identity,
           canonicalJson(provenance), canonicalJson(channels), (old?.corroboration_count ?? 0) + Number(corroborates),
-          track, formId, form?.spec_version ?? null, input.potential_rank ?? old?.potential_rank ?? null,
+          track, formId, targetVersion, input.potential_rank ?? old?.potential_rank ?? null,
           input.potential_rationale_zh ?? old?.potential_rationale_zh ?? null, input.ranker_attempt_id ?? old?.ranker_attempt_id ?? null, now, now);
     });
   }
@@ -211,22 +286,31 @@ export class ReservoirStore {
       // Alternate protected and ordinary turns when both lanes have stock.
       // FIFO in the protected lane also serves older, low-ranked steady leads.
       const protectSteady = Number(Boolean(last) && last.promotion_track !== STEADY);
-      const item = db.prepare(`WITH ${PRODUCT_BANS}
-        UPDATE reservoir_items SET status = 'investigating', claim_sequence = ?, manual_recheck_requested = 0, updated_at = ?
-        WHERE reservoir_id = (
-          SELECT r.reservoir_id FROM reservoir_items r WHERE r.status = 'queued'
-            AND NOT EXISTS (SELECT 1 FROM product_bans b WHERE b.form_id = r.form_id)
-            AND NOT EXISTS (SELECT 1 FROM calibration_tracking c WHERE c.form_id = r.form_id AND c.spec_version = r.target_spec_version
-              AND (c.owner_decision_source IN ('owner_confirmed','script_demo_excluded') OR c.owner_decision IN ('keep','sample_check','drop','hold')))
-            AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM candidate_presentations p
-              WHERE p.form_id = r.form_id AND p.spec_version = r.target_spec_version))
-          ORDER BY r.manual_recheck_requested DESC,
-            ((r.promotion_track IS ?) = ?) DESC,
-            CASE WHEN r.promotion_track = ? THEN r.rowid END,
-            r.potential_rank ASC NULLS LAST, r.corroboration_count DESC, r.rowid LIMIT 1
-        ) RETURNING *`).get((last?.claim_sequence ?? 0) + 1, this.store._now(), STEADY, protectSteady, STEADY);
-      if (!item) return null;
-      return { ...item, target_form: item.form_id ? this.store.getCandidateForm(item.form_id) : null };
+      const candidates = db.prepare(`WITH ${PRODUCT_BANS}
+        SELECT r.reservoir_id, r.manual_recheck_requested, f.*
+        FROM reservoir_items r LEFT JOIN candidate_forms f ON f.form_id = r.form_id
+        WHERE r.status = 'queued' AND (r.form_id IS NULL OR r.target_spec_version = f.spec_version)
+          AND NOT EXISTS (SELECT 1 FROM product_bans b WHERE b.form_id = r.form_id)
+          AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM candidate_presentations p WHERE p.form_id = r.form_id
+            AND p.spec_version = r.target_spec_version AND p.delivery_kind = 'report_verified'))
+          AND NOT EXISTS (SELECT 1 FROM calibration_tracking c WHERE c.form_id = r.form_id AND c.spec_version = r.target_spec_version
+            AND (c.owner_decision_source = 'script_demo_excluded' OR c.owner_decision IN ('keep','sample_check')
+              OR (NOT r.manual_recheck_requested AND (c.owner_decision_source = 'owner_confirmed' OR c.owner_decision IN ('drop','hold')
+                OR c.system_verdict = 'private_mold_reserved'))))
+          AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM reservoir_items s WHERE s.form_id = r.form_id
+            AND s.target_spec_version = f.spec_version AND s.inspected_spec_sha256 = f.spec_sha256 AND s.scratch_scope = 'spec_version_only'))
+        ORDER BY r.manual_recheck_requested DESC, ((r.promotion_track IS ?) = ?) DESC,
+          CASE WHEN r.promotion_track = ? THEN r.rowid END, r.potential_rank ASC NULLS LAST,
+          r.corroboration_count DESC, r.rowid`);
+      for (const candidate of candidates.iterate(STEADY, protectSteady, STEADY)) {
+        if (candidate.form_id && !candidate.manual_recheck_requested &&
+          specificationDecision(candidate, this.#evaluationsFor(candidate.form_id)).reason) continue;
+        const item = db.prepare(`UPDATE reservoir_items SET status = 'investigating', claim_sequence = ?,
+          manual_recheck_requested = 0, updated_at = ? WHERE reservoir_id = ? RETURNING *`)
+          .get((last?.claim_sequence ?? 0) + 1, this.store._now(), candidate.reservoir_id);
+        return { ...item, target_form: item.form_id ? this.store.getCandidateForm(item.form_id) : null };
+      }
+      return null;
     });
   }
 
@@ -242,6 +326,7 @@ export class ReservoirStore {
       const formId = row.form_id ?? form_id ?? null;
       const form = formId && this.store.getCandidateForm(formId);
       if ((form_id && form_id !== formId) || (scope === 'spec_version_only' && !form) ||
+          (row.target_spec_version != null && row.target_spec_version !== spec_version) ||
           (formId && (!form || spec_version !== form.spec_version || spec_sha256 !== form.spec_sha256))) {
         throw new Error('Scratch requires the inspected candidate specification.');
       }
@@ -257,8 +342,17 @@ export class ReservoirStore {
       const row = this.store.db.prepare('SELECT * FROM reservoir_items WHERE reservoir_id = ?').get(id);
       if (!row) throw new Error('Unknown reservoir item.');
       if (row.scratch_scope === 'product_permanent' || this.isProductPermanentlyExcluded(row.form_id)) throw new Error('Permanent exclusion cannot be reopened.');
+      const form = row.form_id && this.store.getCandidateForm(row.form_id);
+      if (!form || row.target_spec_version !== form.spec_version) throw new Error('Recheck needs the current candidate specification.');
+      const calibration = this.store.getCalibrationTrackingForForm(row.form_id, row.target_spec_version);
+      if (['keep', 'sample_check'].includes(calibration?.owner_decision) || calibration?.owner_decision_source === 'script_demo_excluded') {
+        throw new Error('This calibration decision is outside the investigation queue.');
+      }
       if (row.manual_recheck_requested) return row;
-      if (row.scratch_scope !== 'spec_version_only') throw new Error('Only a scratched specification can be requeued for recheck.');
+      if (row.scratch_scope !== 'spec_version_only' && !['drop', 'hold'].includes(calibration?.owner_decision) &&
+        !specificationDecision(form, this.#evaluationsFor(row.form_id)).reason) {
+        throw new Error('Only a scratched or excluded specification can be requeued for recheck.');
+      }
       if (dryRun) return row;
       return this.store.db.prepare(`UPDATE reservoir_items SET status = 'queued', scratch_scope = NULL, manual_recheck_requested = 1,
         updated_at = ? WHERE reservoir_id = ? RETURNING *`).get(this.store._now(), id);
@@ -297,8 +391,7 @@ export class ReservoirStore {
           AND q.spec_version = f.spec_version AND q.quote_status = 'verified') AS verified_quotes
       FROM candidate_forms f LEFT JOIN candidate_presentations p USING(form_id, spec_version)
       LEFT JOIN calibration_tracking c USING(form_id, spec_version)`).all();
-    const evaluations = Map.groupBy(db.prepare(`SELECT form_id, profile_revision, evidence_bundle_sha256, receipt_json,
-      qualification_json, queue_bucket FROM evaluations ORDER BY created_at DESC, rowid DESC`).all(), e => e.form_id);
+    const evaluations = Map.groupBy(db.prepare(`SELECT ${EVALUATION_COLUMNS} FROM evaluations ${EVALUATION_ORDER}`).all(), e => e.form_id);
     const excluded = {
       historical_trial_drill: 0, terminal_lifecycle_or_private_mold: 0, cooldown_active: 0,
       gate1a_rejected_json: 0, gate1b_rejected_json: 0, legacy_pre_r59_archived: 0,
@@ -306,30 +399,13 @@ export class ReservoirStore {
     };
     const unseen = [], pending = [];
     for (const f of forms) {
-      const gate = json => {
-        const g = parseStoredJson(json);
-        if (!g || (g.spec_sha256 != null && g.spec_sha256 !== f.spec_sha256)) return null;
-        return (g.spec_version ?? (g.spec_sha256 ? f.spec_version : 1)) === f.spec_version ? g : null;
-      };
-      const a = gate(f.gate1a_result_json), b = gate(f.gate1b_result_json);
-      const evals = (evaluations.get(f.form_id) ?? []).filter(e => {
-        const receipt = parseStoredJson(e.receipt_json);
-        return receipt && sameSpecification(f, receipt.spec_version, receipt.form_spec_sha256);
-      });
-      const active = evals.filter(e => e.profile_revision >= 59);
-      const latest = active.filter(e => e.evidence_bundle_sha256 === active[0].evidence_bundle_sha256);
-      const modes = latest.map(e => parseStoredJson(e.qualification_json)?.mode).filter(Boolean);
-      const mode = modes[0] ?? null;
+      const { a, b, evals, latest, mode, lifecycle, reason: specReason } = specificationDecision(f, evaluations.get(f.form_id) ?? []);
       let reason;
       if (f.banned || f.scratched) reason = 'reservoir_scratched';
       else if (DRILL_FORM_IDS.has(f.form_id) || f.drill_lead) reason = 'historical_trial_drill';
-      else if (TERMINAL.has(f.lifecycle_status) || f.sourcing_disposition === 'private_mold_reserved') reason = 'terminal_lifecycle_or_private_mold';
+      else if (specReason === 'terminal_lifecycle_or_private_mold') reason = specReason;
       else if (f.cooldown_until > day) reason = 'cooldown_active';
-      else if (a?.gate_status === 'gate1a_rejected' || a?.specific_rights_conflict_proven === true) reason = 'gate1a_rejected_json';
-      else if (b?.status === 'gate1b_rejected') reason = 'gate1b_rejected_json';
-      else if (evals.length && !active.length) reason = 'legacy_pre_r59_archived';
-      else if (modes.includes('private_mold_reserved') || mode === 'hard_excluded' || mode === 'deferred' ||
-        (latest.length && latest.every(e => ['excluded','deferred'].includes(e.queue_bucket)))) reason = 'evaluation_reserved_or_excluded';
+      else if (specReason) reason = specReason;
       else if (['owner_confirmed','script_demo_excluded'].includes(f.owner_decision_source) || DECIDED.has(f.owner_decision) ||
         f.system_verdict === 'private_mold_reserved') reason = 'calibration_decided_or_excluded';
       if (reason) {
@@ -337,10 +413,10 @@ export class ReservoirStore {
         continue;
       }
 
-      const tier1 = READY.has(f.lifecycle_status) || (!evals.length && b?.status === 'gate1b_passed');
+      const tier1 = READY.has(lifecycle) || (!evals.length && b?.status === 'gate1b_passed');
       (f.presented_at ? pending : unseen).push({
         form_id: f.form_id, spec_version: f.spec_version, spec_sha256: f.spec_sha256,
-        label: f.label, target_child_asin: f.target_child_asin, lifecycle_status: f.lifecycle_status,
+        label: f.label, target_child_asin: f.target_child_asin, lifecycle_status: lifecycle,
         promotion_track: f.promotion_track, priority_tier: tier1 ? 1 : (evals.length ? 3 : 2),
         gate1a_status: a?.gate_status ?? null, gate1b_status: b?.status ?? null, eval_count: evals.length,
         max_eval_rev: evals.length ? Math.max(...evals.map(e => e.profile_revision)) : null,
@@ -391,11 +467,13 @@ export class ReservoirStore {
     const qualifyingIds = new Set(result.qualifying_order);
     for (const f of forms) {
       assertNonemptyString(f?.form_id, 'presentation form_id');
-      const spec = receipt.presentation_specs?.find(s => s.form_id === f.form_id);
-      if (receipt.presentation_specs && (!spec || spec.spec_version !== f.spec_version || spec.spec_sha256 !== f.spec_sha256)) {
+      const reportId = redactRawEmails(f.form_id);
+      const spec = receipt.presentation_specs?.find(s =>
+        s.form_id === reportId && s.spec_version === f.spec_version && s.spec_sha256 === f.spec_sha256);
+      if (receipt.presentation_specs && !spec) {
         throw new Error('Delivered specification differs from the report receipt.');
       }
-      if (!qualifyingIds.has(spec?.candidate_id ?? f.form_id)) throw new Error('Selected form is missing from the qualifying report.');
+      if (!qualifyingIds.has(spec?.candidate_id ?? reportId)) throw new Error('Selected form is missing from the qualifying report.');
       // Older report receipts do not contain a roster. A reissued form needs a
       // version-bound evaluation receipt linking these exact report bytes to it.
       if (!spec && f.spec_version > 1 && !this.store.getEvaluationsForForm(f.form_id).some(e => {

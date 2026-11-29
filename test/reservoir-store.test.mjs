@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { openSelectionStore } from '../src/store.mjs';
-import { REPO_ROOT, runCliMem, withTempDir, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { replayBatchIntoStore } from '../src/history-import.mjs';
+import { runGate1AForForm } from '../src/pipeline.mjs';
+import { REPO_ROOT, loadR59Profile, loadSyntheticBatch, runCliMem, withTempDir, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 function lead(key, options = {}) {
   return {
@@ -96,9 +98,134 @@ test('legacy and mismatched evaluation receipts cannot archive or exclude anothe
       setReceipt(mismatch);
       assert.equal(eligible(), true);
     }
-    setReceipt({ spec_version: 2, form_spec_sha256: v2.spec_sha256 });
-    assert.equal(eligible(), false);
+    for (const version of [null, 2]) {
+      setReceipt({ spec_version: version, form_spec_sha256: v2.spec_sha256 });
+      assert.equal(eligible(), false, 'A matching hash still identifies v2 when the receipt has no version.');
+    }
   }
+});
+
+test('a stored v1 decision cannot leave a revised form blocked by its unversioned lifecycle mirror', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  for (const status of ['gate1a_rejected', 'gate1b_rejected', 'excluded', 'deferred', 'private_mold_reserved']) {
+    const input = formInput('syn-old-' + status);
+    const v1 = store.upsertCandidateForm(input).form;
+    const decision = runGate1AForForm(store, { form_id: v1.form_id, allow_forward_price_discovery: true, specific_rights_conflict: true });
+    assert.equal(decision.gate_status, 'gate1a_rejected');
+    // Pre-Slice-1 databases kept the projection and the old, explicitly bound ruling after an upgrade.
+    store.updateFormLifecycle(v1.form_id, status, { gate1a_result: decision, sourcing_disposition: 'private_mold_reserved' });
+    store.db.prepare("UPDATE candidate_forms SET spec_version = 2, grade_or_material = 'B', lifecycle_spec_version = NULL, spec_sha256 = ? WHERE form_id = ?")
+      .run('b'.repeat(64), v1.form_id);
+    const v2 = store.getCandidateForm(v1.form_id);
+    assert.ok(store.selectNextStoreBatch().selected.some(row => row.form_id === v2.form_id), status);
+    assert.equal(v2.lifecycle_status, 'discovered', 'the form passed to the next gate must also be reopened');
+    assert.equal(v2.effective_lifecycle_status, 'discovered');
+    evaluation(store, v2, { mode: 'hard_excluded' });
+    assert.ok(!store.selectNextStoreBatch().selected.some(row => row.form_id === v2.form_id), status);
+  }
+});
+
+test('a deliberate current terminal lifecycle still blocks a form with older excluded evaluations', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  const input = formInput('syn-current-terminal');
+  const v1 = store.upsertCandidateForm(input).form;
+  evaluation(store, v1, { mode: 'hard_excluded' });
+  store.upsertCandidateForm({ ...input, grade_or_material: 'B', lifecycle_status: 'deferred' });
+  assert.equal(store.selectNextStoreBatch().selected_count, 0);
+  store.upsertCandidateForm({ ...input, grade_or_material: 'C' });
+  assert.equal(store.selectNextStoreBatch().selected_count, 1);
+  store.updateFormLifecycle(v1.form_id, 'gate1b_rejected');
+  assert.equal(store.selectNextStoreBatch().selected_count, 0);
+});
+
+test('replay binds declared revisions to the frozen form through an A to B to A change', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  const batch = loadSyntheticBatch();
+  const candidate = batch.candidates[0];
+  batch.candidates = [candidate];
+  const original = formInput(candidate.id);
+  Object.assign(candidate, original, { spec_version: 1 });
+  const v1 = store.upsertCandidateForm(original).form;
+  store.upsertCandidateForm({ ...original, grade_or_material: 'B' });
+  const replay = () => replayBatchIntoStore(store, { batch, profile: loadR59Profile() });
+  const expected = [{ candidate_id: candidate.id, form_id: candidate.id, spec_version: 1, spec_sha256: v1.spec_sha256 }];
+  assert.deepEqual(replay().presentation_specs, expected);
+  const v3 = store.upsertCandidateForm(original).form;
+  assert.equal(v3.spec_version, 3);
+  // An earlier replay could store a guessed revision for this exact immutable input.
+  store.db.exec("UPDATE evaluations SET receipt_json = json_set(receipt_json, '$.spec_version', 3)");
+  assert.deepEqual(replay().presentation_specs, expected);
+  const receipts = store.getEvaluationsForForm(candidate.id).map(e => JSON.parse(e.receipt_json));
+  assert.ok(receipts.length && receipts.every(r => r.spec_version === 1 && r.form_spec_sha256 === v1.spec_sha256));
+  assert.deepEqual(store.selectNextStoreBatch().selected.map(f => f.spec_version), [3]);
+});
+
+test('saved scoring and receipt evidence distinguishes a strict date from an ordinary deferral', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  const batch = loadSyntheticBatch();
+  batch.candidates = [batch.candidates[0]];
+  batch.candidates[0].screening.strong_date_dependency.value = true;
+  replayBatchIntoStore(store, { batch, profile: loadR59Profile() });
+  const id = batch.candidates[0].id;
+  store.db.exec("UPDATE evaluations SET receipt_json = json_remove(receipt_json, '$.strong_date_dependency')");
+  assert.equal(store.reservoir.isProductPermanentlyExcluded(id), true, 'frozen r59 screening deferral');
+  store.db.exec("UPDATE evaluations SET qualification_json = '{\"mode\":\"deferred\"}'");
+  assert.equal(store.reservoir.isProductPermanentlyExcluded(id), false, 'a generic deferred queue is specification-scoped');
+  const condition = { id: 'strong_date_dependency', status: 'defer', input: { value: true } };
+  for (const screening of [{ conditions: [condition] }, { strong_date_dependency: { value: true } }]) {
+    store.db.prepare('UPDATE evaluations SET receipt_json = ?').run(JSON.stringify({ screening }));
+    assert.equal(store.reservoir.isProductPermanentlyExcluded(id), true);
+  }
+});
+
+test('replaying identical unversioned batch evidence retains its original receipt across a return to material A', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  const batch = loadSyntheticBatch();
+  const candidate = batch.candidates[0];
+  const input = formInput(candidate.id);
+  Object.assign(candidate, input);
+  batch.candidates = [candidate];
+  const replay = () => replayBatchIntoStore(store, { batch, profile: loadR59Profile() });
+  const [first] = replay().presentation_specs;
+  store.upsertCandidateForm({ ...input, grade_or_material: 'B' });
+  store.upsertCandidateForm(input);
+  assert.deepEqual(replay().presentation_specs, [first]);
+  assert.equal(JSON.parse(store.getEvaluationsForForm(candidate.id)[0].receipt_json).spec_version, 1);
+});
+
+test('a supported date screen from scoring persists across materials; an unsupported observation stays open', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  for (const supported of [true, false]) {
+    const batch = loadSyntheticBatch();
+    const candidate = batch.candidates[0];
+    candidate.id = 'syn-date-' + supported;
+    candidate.screening.strong_date_dependency = { ...candidate.screening.strong_date_dependency, value: true, supported };
+    batch.candidates = [candidate];
+    const { result } = replayBatchIntoStore(store, { batch, profile: loadR59Profile() });
+    assert.equal(result.candidates[0].queue === 'deferred', supported);
+    store.upsertCandidateForm(formInput(candidate.id, 'B'));
+    assert.equal(store.reservoir.isProductPermanentlyExcluded(candidate.id), supported);
+    assert.equal(store.selectNextStoreBatch().selected.some(f => f.form_id === candidate.id), !supported);
+  }
+});
+
+test('omitting a known strict date in Gate 1A preserves the same permanent decision', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  const form = formInput('syn-gate-date');
+  store.upsertCandidateForm(form);
+  const args = { form_id: form.form_id, allow_forward_price_discovery: true };
+  assert.equal(runGate1AForForm(store, { ...args, strong_date_dependency: true }).gate_status, 'deferred');
+  assert.equal(runGate1AForForm(store, args).gate_status, 'deferred');
+  store.upsertCandidateForm({ ...form, grade_or_material: 'B' });
+  assert.equal(runGate1AForForm(store, args).gate_status, 'deferred');
+  assert.equal(store.selectNextStoreBatch().selected_count, 0);
 });
 
 test('statutory child and strict date decisions survive a specification change', t => {
@@ -211,9 +338,16 @@ test('only a new specification or an explicit recheck releases a scratched speci
       scratch('spec_version_only', reason);
       const v2 = store.upsertCandidateForm({ ...input, grade_or_material: 'B' }).form;
       assert.deepEqual(store.selectNextStoreBatch().selected.map(f => f.spec_version), [2]);
-      assert.equal(pool.claimNextReservoirItem().target_spec_version, 2);
+      pool.upsertReservoirItem(lead(input.form_id, { form_id: input.form_id, wave_id: 'syn-later' }));
+      const unchanged = store.db.prepare('SELECT * FROM reservoir_items WHERE reservoir_id = ?').get(item.reservoir_id);
+      assert.equal(unchanged.target_spec_version, 1);
+      assert.equal(unchanged.status, 'scratched_spec');
+      assert.equal(pool.claimNextReservoirItem(), null);
+      const newItem = pool.upsertReservoirItem(lead('syn-revised', { form_id: input.form_id, physical_spec: { material: 'B' } }));
+      assert.equal(pool.claimNextReservoirItem().reservoir_id, newItem.reservoir_id);
+      assert.equal(pool.claimNextReservoirItem(), null);
       assert.throws(() => scratch('spec_version_only', reason), /specification/i);
-      pool.scratchReservoirItem(item.reservoir_id, { scratch_scope: 'spec_version_only', scratch_reason_code: reason,
+      pool.scratchReservoirItem(newItem.reservoir_id, { scratch_scope: 'spec_version_only', scratch_reason_code: reason,
         form_id: v2.form_id, spec_version: 2, spec_sha256: v2.spec_sha256 });
     } else {
       scratch('product_permanent', reason);
@@ -223,6 +357,38 @@ test('only a new specification or an explicit recheck releases a scratched speci
       assert.equal(store.selectNextStoreBatch().selected_count, 0);
     }
   }
+});
+
+test('reservoir claims honor current decisions and never dispatch an old physical lead for a newer form', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  const pool = store.reservoir;
+  for (const source of ['gate1a', 'gate1b', 'lifecycle', 'evaluation', 'old-lead']) {
+    const input = formInput('syn-claim-' + source);
+    const form = store.upsertCandidateForm(input).form;
+    pool.upsertReservoirItem(lead(input.form_id, { form_id: input.form_id }));
+    const binding = { spec_version: 1, spec_sha256: form.spec_sha256 };
+    if (source === 'gate1a') store.updateFormLifecycle(form.form_id, 'discovered', {
+      gate1a_result: { ...binding, specific_rights_conflict_proven: true },
+    });
+    if (source === 'gate1b') store.updateFormLifecycle(form.form_id, 'discovered', {
+      gate1b_result: { ...binding, status: 'gate1b_rejected' },
+    });
+    if (source === 'lifecycle') store.updateFormLifecycle(form.form_id, 'gate1a_rejected');
+    if (source === 'evaluation') evaluation(store, form, { mode: 'hard_excluded' });
+    if (source === 'old-lead') store.upsertCandidateForm({ ...input, grade_or_material: 'B' });
+    assert.equal(pool.claimNextReservoirItem(), null, source);
+  }
+});
+
+test('a reservoir lead containing a credential is rejected before it can be persisted', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  const pool = store.reservoir;
+  for (const secret of ['Bearer ' + 'x'.repeat(32), 'sk-' + 'y'.repeat(40)]) {
+    assert.throws(() => pool.upsertReservoirItem(lead('syn-secret', { potential_rationale_zh: secret })), /credential|secret|token/i);
+  }
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM reservoir_items').get().n, 0);
 });
 
 test('the owner folder reads confirmed decisions live and consumes no claim or new-card slot', t => {
@@ -304,7 +470,12 @@ test('a verified report stamps the whole delivered set only after all three byte
     empty();
     store.db.exec('DROP TRIGGER refuse_last');
     store.markFormsPresented([forms[0].form_id]); // A plain queue export can subsequently acquire verified proof.
+    const makeLead = (form, key) => store.reservoir.upsertReservoirItem(lead(key, { form_id: form.form_id }));
+    const queued = makeLead(forms[0], 'syn-exported-lead');
+    assert.equal(store.reservoir.claimNextReservoirItem()?.reservoir_id, queued.reservoir_id);
+    const reviewed = makeLead(forms[1], 'syn-verified-lead');
     deliver();
+    assert.equal(store.reservoir.claimNextReservoirItem(), null);
     deliver();
     store.markFormsPresented(snapshots);
     const rows = store.db.prepare('SELECT * FROM candidate_presentations ORDER BY form_id').all();
@@ -318,6 +489,10 @@ test('a verified report stamps the whole delivered set only after all three byte
       assert.equal(row.receipt_json_sha256, expected.receipt_json_sha256);
       assert.equal(store.getCandidateForm(row.form_id).presentation_count, 1);
     }
+    store.upsertCalibrationTracking({ form_id: reviewed.form_id, system_verdict: 'pending_evidence',
+      owner_decision: 'drop', owner_decision_source: 'owner_confirmed' });
+    store.reservoir.requestReservoirRecheck(reviewed.reservoir_id);
+    assert.equal(store.reservoir.claimNextReservoirItem()?.reservoir_id, reviewed.reservoir_id);
     const changed = store.upsertCandidateForm(formInput(forms[1].form_id, 'B')).form;
     assert.throws(() => deliver(), /specification/i);
     assert.throws(() => deliver({ forms: [snapshots[0], changed] }), /specification/i);

@@ -54,6 +54,7 @@ import { scoreBatch } from './scoring.mjs';
 import { renderReport } from './report.mjs';
 import { extractSpApiFinalistCalibration, ingestTrialSpecification, mergeKeepaPayloadsIntoPeerListings } from './raw-ingest.mjs';
 import { assertNoRawPii, containsSecretToken, sanitizeDiagnosticText, serializeRedactedResultBytes } from './contracts.mjs';
+import { LIFECYCLE_DEFERRAL_REASON, qualifyingPresentationSpecs } from './candidate-specification.mjs';
 import {
   DEFAULT_CODEX_SERVICE_TIER,
   WORKFLOW_RESPONSES_TASKS,
@@ -85,12 +86,23 @@ import {
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_R59_PROFILE_PATH = resolve(THIS_DIR, '..', 'docs', 'design', 'reference-profile.r59.draft.json');
 export function resolveCanonicalRepoBudgetDbPath(startDir = THIS_DIR) {
-  const { GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, ...env } = process.env;
-  const git = spawnSync('git', ['-C', startDir, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-    { env, encoding: 'utf8', windowsHide: true });
-  const common = git.status === 0 && git.stdout.trim();
-  const root = common ? dirname(resolve(startDir, common)) : resolve(THIS_DIR, '..');
-  return resolve(root, '.local', 'state', 'selection.sqlite');
+  let dir = resolve(startDir);
+  while (true) {
+    const marker = join(dir, '.git');
+    const stat = statSync(marker, { throwIfNoEntry: false });
+    if (stat?.isDirectory()) return join(dir, '.local', 'state', 'selection.sqlite');
+    if (stat?.isFile()) {
+      const pointer = /^gitdir:\s*(.+)$/i.exec(readFileSync(marker, 'utf8').trim());
+      if (!pointer) throw new Error('Invalid Git worktree pointer for the primary budget ledger.');
+      const gitDir = resolve(dir, pointer[1]);
+      const common = readFileSync(join(gitDir, 'commondir'), 'utf8').trim();
+      if (!common) throw new Error('Missing Git common directory for the primary budget ledger.');
+      return join(dirname(resolve(gitDir, common)), '.local', 'state', 'selection.sqlite');
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return resolve(THIS_DIR, '..', '.local', 'state', 'selection.sqlite');
+    dir = parent;
+  }
 }
 const CONTACT_SHEET_SCRIPT = resolve(THIS_DIR, '..', 'scripts', 'render_contact_sheet.py');
 const stringifyCliJson = value => JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? v.toString() : v), 2);
@@ -368,8 +380,6 @@ async function writeReportArtifacts(outputDir, {
   summary,
   profileRevision,
   presentationSpecs,
-  sourceCandidates = [],
-  qualifyingOrder = [],
   protectedInputPaths = [],
 }) {
   const absOut = resolve(outputDir);
@@ -402,11 +412,6 @@ async function writeReportArtifacts(outputDir, {
     'result.json': { sha256: resultSha, bytes: resultBytes.length },
     'index.html': { sha256: htmlSha, bytes: htmlBytes.length },
   };
-  // Bind versions declared by the actual report inputs before any SQLite enrichment.
-  // Replays supply the equivalent roster computed from their frozen physical specifications.
-  const declaredSpecs = sourceCandidates.filter(c => qualifyingOrder.includes(c.id) && c.spec_sha256 && c.spec_version)
-    .map(c => ({ candidate_id: c.id, form_id: c.discovery?.form_id ?? c.id, spec_version: c.spec_version, spec_sha256: c.spec_sha256 }));
-  const roster = presentationSpecs ?? (declaredSpecs.length ? declaredSpecs : null);
   const baseReceipt = {
     schema_version: 1,
     kind: 'phase2_report_export',
@@ -415,7 +420,7 @@ async function writeReportArtifacts(outputDir, {
     profile_revision: profileRevision,
     result_sha256: resultSha,
     html_sha256: htmlSha,
-    ...(roster ? { presentation_specs: roster } : {}),
+    presentation_specs: presentationSpecs,
     summary,
   };
 
@@ -432,7 +437,7 @@ async function writeReportArtifacts(outputDir, {
     pending.delete(tmp);
   };
   const writeReceipt = async value => {
-    const bytes = Buffer.from(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
+    const bytes = serializeRedactedResultBytes(value);
     const tmp = await stage('receipt.json', bytes);
     await commit(tmp, 'receipt.json');
     return sha256Hex(bytes);
@@ -632,7 +637,8 @@ function enrichBatchAndResultFromStore(boundBatch, store, options = {}) {
       if (Number.isInteger(form?.spec_version) && form.spec_version > 0) {
         cand.spec_version = form.spec_version;
       }
-      if (form?.lifecycle_status === 'deferred' && !expectedHtmlSha256 && effectiveRevForSnap >= 59) {
+      if (form?.lifecycle_status === 'deferred' && cand.screening?.strong_date_dependency?.value !== true &&
+        !expectedHtmlSha256 && effectiveRevForSnap >= 59) {
         if (!Array.isArray(cand.evidence) || cand.evidence.length === 0) {
           cand.evidence = [{
             id: 'sqlite-lifecycle-deferred',
@@ -646,7 +652,7 @@ function enrichBatchAndResultFromStore(boundBatch, store, options = {}) {
             value: true,
             unit: 'boolean',
             evidence: [cand.evidence[0].id],
-            reason: 'Synchronized from SQLite lifecycle_status: deferred.',
+            reason: LIFECYCLE_DEFERRAL_REASON,
           },
         };
       }
@@ -2450,8 +2456,7 @@ export async function runPhase2Cli(
         const exported = await writeReportArtifacts(outputDir, {
           resultBytes,
           htmlBytes,
-          sourceCandidates: batch.candidates,
-          qualifyingOrder: scoredResult.qualifying_order,
+          presentationSpecs: qualifyingPresentationSpecs(store, batch.candidates, scoredResult),
           resultSha,
           htmlSha,
           summary: scoredResult.summary,

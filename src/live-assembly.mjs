@@ -22,6 +22,7 @@ import { inspectMcpReceiptBilling, parseMcpReceiptText, unwrapMcpEnvelope } from
 import { assertNoRawPii, containsSecretToken, invalid1688ReadbackField, redactRawEmails, serializeRedactedResultBytes } from './contracts.mjs';
 import { validateImageAttachments, verifySavedCodexReceipt } from './openai/codex-runner.mjs';
 import { attachStoreDiscoveryProvenance } from './discovery.mjs';
+import { evaluationSpecification, qualifyingPresentationSpecs } from './candidate-specification.mjs';
 import { calculateEconomics, collectionFromDisbursement, netReferral } from './economics.mjs';
 import {
   FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
@@ -1490,7 +1491,9 @@ export async function assembleAndCommitLiveBatch({
         throw new TypeError(`Cannot bind evaluation: input or evidence_review.candidate_id does not match form ${fId}.`);
       }
       const formRow = store.getCandidateForm(fId);
-      if (!formRow) continue;
+      if (!formRow || formRow.spec_version !== inputCand.spec_version || formRow.spec_sha256 !== inputCand.spec_sha256) {
+        throw new Error('Candidate specification changed before the scored evaluation could be recorded: ' + fId);
+      }
 
       const bundleHash = computeEvidenceBundleHash({
         form_spec_sha256: formRow.spec_sha256,
@@ -1532,7 +1535,7 @@ export async function assembleAndCommitLiveBatch({
           html_sha256: htmlSha,
           receipt: {
             profile_revision: profile.revision ?? 59,
-            form_spec_sha256: formRow.spec_sha256,
+            ...evaluationSpecification(formRow, sc),
             batch_result_sha256: resultSha,
             batch_html_sha256: htmlSha,
             summary: scoredResult.summary,
@@ -1585,14 +1588,20 @@ export async function assembleAndCommitLiveBatch({
     const receiptObj = {
       schema_version: 1,
       kind: 'canonical_live_batch_assembly',
+      status: 'complete',
       batch_id: effectiveBatchId,
       as_of_date: effectiveAsOf,
       profile_revision: profile.revision ?? 59,
       result_sha256: resultSha,
       html_sha256: htmlSha,
+      outputs: {
+        'index.html': { sha256: htmlSha, bytes: htmlBytes.length },
+        'result.json': { sha256: resultSha, bytes: resultBytes.length },
+      },
+      presentation_specs: qualifyingPresentationSpecs(store, boundBatch.candidates, scoredResult),
       summary: scoredResult.summary,
     };
-    await writeAtomicFile(join(absRep, 'receipt.json'), Buffer.from(`${JSON.stringify(receiptObj, null, 2)}\n`, 'utf8'));
+    await writeAtomicFile(join(absRep, 'receipt.json'), serializeRedactedResultBytes(receiptObj));
   }
 
   return {

@@ -16,6 +16,7 @@ import {
   solveMinPriceForMargin2027,
 } from '../fba-calculator.mjs';
 import { replayBatchIntoStore } from '../history-import.mjs';
+import { qualifyingPresentationSpecs } from '../candidate-specification.mjs';
 import {
   applyPeerComparabilityRulings,
   attachGate1APriceCliffStress,
@@ -1200,8 +1201,7 @@ export async function runDailyWorkflowBatchCommand({
       singleExportedReport = await writeReportArtifacts(requestedReportDir, {
         resultBytes: resBytes,
         htmlBytes: htmBytes,
-        sourceCandidates: singleBatchSrc.candidates,
-        qualifyingOrder: scoredSingle.qualifying_order,
+        presentationSpecs: qualifyingPresentationSpecs(store, singleBatchSrc.candidates, scoredSingle),
         resultSha: sha256Hex(resBytes),
         htmlSha: sha256Hex(htmBytes),
         summary: scoredSingle.summary,

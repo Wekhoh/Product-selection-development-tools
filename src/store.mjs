@@ -38,6 +38,7 @@ import {
 } from './fba-calculator.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { ReservoirStore } from './reservoir-store.mjs';
+import { specificationSha256 } from './candidate-specification.mjs';
 
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
@@ -504,6 +505,7 @@ CREATE TABLE IF NOT EXISTS candidate_forms (
     'gate2_3_in_progress', 'evaluated', 'deferred', 'excluded'
   )),
   sourcing_disposition TEXT,
+  lifecycle_spec_version INTEGER,
   gate1a_result_json TEXT,
   gate1b_result_json TEXT,
   negotiation_shortlist_json TEXT,
@@ -1013,6 +1015,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       ['cooldown_reason', 'TEXT'],
       ['promotion_track', 'TEXT'],
       ['sourcing_disposition', 'TEXT'],
+      ['lifecycle_spec_version', 'INTEGER'],
       ['packaging_redesign_shortlist_json', 'TEXT'],
       ['last_presented_at', 'TEXT'],
       ['presentation_count', 'INTEGER NOT NULL DEFAULT 0 CHECK(presentation_count >= 0)'],
@@ -2510,14 +2513,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       throw new TypeError(`form.promotion_track must be one of ${PROMOTION_TRACKS.join(', ')} or null.`);
     }
 
-    const specPayload = {
-      buyer_task: buyerTask,
-      saleable_set_composition: composition,
-      grade_or_material: form.grade_or_material ?? null,
-      target_child_asin: form.target_child_asin ?? null,
-      leaf_node_path: form.leaf_node_path ?? null,
-    };
-    const specSha = sha256Hex(canonicalJson(specPayload));
+    const specSha = specificationSha256(form);
     const initialVersion = restoreSpecification ? form.spec_version : 1;
     if (restoreSpecification && (form.spec_sha256 !== specSha || !Number.isSafeInteger(initialVersion) || initialVersion < 1)) {
       throw new TypeError('Retained specification snapshot does not match its content or version.');
@@ -2535,7 +2531,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         }
         const nextVersion = existing.spec_sha256 === specSha ? existing.spec_version : existing.spec_version + 1;
         if (nextVersion !== existing.spec_version) {
-          this.reservoir.prepareSpecificationUpgrade(existing, nextVersion);
+          this.reservoir.prepareSpecificationUpgrade(existing);
         }
         this.db.prepare(`
           UPDATE candidate_forms
@@ -2549,6 +2545,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
               target_child_asin = ?,
               leaf_node_path = ?,
               lifecycle_status = COALESCE(?, lifecycle_status),
+              lifecycle_spec_version = COALESCE(?, lifecycle_spec_version),
               cooldown_until = COALESCE(?, cooldown_until),
               cooldown_reason = COALESCE(?, cooldown_reason),
               promotion_track = COALESCE(?, promotion_track),
@@ -2565,6 +2562,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
           form.target_child_asin ?? null,
           form.leaf_node_path ?? null,
           form.lifecycle_status ?? null,
+          form.lifecycle_status == null ? null : nextVersion,
           cooldownUntil,
           cooldownReason,
           promotionTrack,
@@ -2578,9 +2576,9 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         INSERT INTO candidate_forms (
           form_id, product_family_key, spec_version, spec_sha256, label, buyer_task,
           saleable_set_composition_json, grade_or_material, target_child_asin, leaf_node_path,
-          lifecycle_status, gate1a_result_json, gate1b_result_json, negotiation_shortlist_json,
+          lifecycle_status, lifecycle_spec_version, gate1a_result_json, gate1b_result_json, negotiation_shortlist_json,
           landed_domestic_cap_cny, cooldown_until, cooldown_reason, promotion_track, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)
       `).run(
         formId,
         familyKey,
@@ -2593,6 +2591,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         form.target_child_asin ?? null,
         form.leaf_node_path ?? null,
         status,
+        initialVersion,
         cooldownUntil,
         cooldownReason,
         promotionTrack,
@@ -2637,72 +2636,28 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     const effectiveSourcingDisp = sourcing_disposition !== undefined
       ? sourcing_disposition
       : (lifecycleStatus === 'private_mold_reserved' ? 'private_mold_reserved' : undefined);
-    const now = this._now();
-    const res = hasPkgShortlistCol
-      ? this.db.prepare(`
-          UPDATE candidate_forms
-          SET lifecycle_status = ?,
-              sourcing_disposition = CASE WHEN ? = 1 THEN ? ELSE sourcing_disposition END,
-              gate1a_result_json = CASE WHEN ? = 1 THEN ? ELSE gate1a_result_json END,
-              gate1b_result_json = CASE WHEN ? = 1 THEN ? ELSE gate1b_result_json END,
-              negotiation_shortlist_json = CASE WHEN ? = 1 THEN ? ELSE negotiation_shortlist_json END,
-              packaging_redesign_shortlist_json = CASE WHEN ? = 1 THEN ? ELSE packaging_redesign_shortlist_json END,
-              landed_domestic_cap_cny = CASE WHEN ? = 1 THEN ? ELSE landed_domestic_cap_cny END,
-              updated_at = ?
-          WHERE form_id = ?
-        `).run(
-          storedStatus,
-          effectiveSourcingDisp !== undefined ? 1 : 0,
-          effectiveSourcingDisp ?? null,
-          gate1a_result !== undefined ? 1 : 0,
-          gate1a_result !== undefined ? canonicalJson(gate1a_result) : null,
-          gate1b_result !== undefined ? 1 : 0,
-          gate1b_result !== undefined ? canonicalJson(gate1b_result) : null,
-          negotiation_shortlist !== undefined ? 1 : 0,
-          negotiation_shortlist !== undefined ? canonicalJson(negotiation_shortlist) : null,
-          packaging_redesign_shortlist !== undefined ? 1 : 0,
-          packaging_redesign_shortlist !== undefined ? canonicalJson(packaging_redesign_shortlist) : null,
-          landed_domestic_cap_cny !== undefined ? 1 : 0,
-          landed_domestic_cap_cny ?? null,
-          now,
-          formId,
-        )
-      : this.db.prepare(`
-          UPDATE candidate_forms
-          SET lifecycle_status = ?,
-              sourcing_disposition = CASE WHEN ? = 1 THEN ? ELSE sourcing_disposition END,
-              gate1a_result_json = CASE WHEN ? = 1 THEN ? ELSE gate1a_result_json END,
-              gate1b_result_json = CASE WHEN ? = 1 THEN ? ELSE gate1b_result_json END,
-              negotiation_shortlist_json = CASE WHEN ? = 1 THEN ? ELSE negotiation_shortlist_json END,
-              landed_domestic_cap_cny = CASE WHEN ? = 1 THEN ? ELSE landed_domestic_cap_cny END,
-              updated_at = ?
-          WHERE form_id = ?
-        `).run(
-          storedStatus,
-          effectiveSourcingDisp !== undefined ? 1 : 0,
-          effectiveSourcingDisp ?? null,
-          gate1a_result !== undefined ? 1 : 0,
-          gate1a_result !== undefined ? canonicalJson(gate1a_result) : null,
-          gate1b_result !== undefined ? 1 : 0,
-          gate1b_result !== undefined ? canonicalJson(gate1b_result) : null,
-          negotiation_shortlist !== undefined ? 1 : 0,
-          negotiation_shortlist !== undefined ? canonicalJson(negotiation_shortlist) : null,
-          landed_domestic_cap_cny !== undefined ? 1 : 0,
-          landed_domestic_cap_cny ?? null,
-          now,
-          formId,
-        );
+    const assignments = ['lifecycle_status = ?', 'lifecycle_spec_version = spec_version', 'updated_at = ?'];
+    const values = [storedStatus, this._now()];
+    for (const [column, value] of [
+      ['sourcing_disposition', effectiveSourcingDisp],
+      ['gate1a_result_json', gate1a_result],
+      ['gate1b_result_json', gate1b_result],
+      ['negotiation_shortlist_json', negotiation_shortlist],
+      ['packaging_redesign_shortlist_json', hasPkgShortlistCol ? packaging_redesign_shortlist : undefined],
+      ['landed_domestic_cap_cny', landed_domestic_cap_cny],
+    ]) {
+      if (value === undefined) continue;
+      assignments.push(column + ' = ?');
+      values.push(column.endsWith('_json') ? canonicalJson(value) : value);
+    }
+    const res = this.db.prepare('UPDATE candidate_forms SET ' + assignments.join(', ') + ' WHERE form_id = ?')
+      .run(...values, formId);
     if (res.changes !== 1) throw new Error(`Form ${formId} not found.`);
     return this.getCandidateForm(formId);
   }
 
   getCandidateForm(formId) {
-    const row = this.db.prepare('SELECT * FROM candidate_forms WHERE form_id = ?').get(formId);
-    if (!row) return null;
-    const effectiveStatus = row.sourcing_disposition === 'private_mold_reserved'
-      ? 'private_mold_reserved'
-      : row.lifecycle_status;
-    return { ...row, effective_lifecycle_status: effectiveStatus };
+    return this.reservoir.getCandidateForm(formId);
   }
 
   selectNextStoreBatch(options) {
@@ -3122,6 +3077,11 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         const prevAttempts = JSON.parse(existing.source_attempt_ids_json || '[]');
         const mergedAttempts = [...new Set([...prevAttempts, ...(ev.source_attempt_ids ?? [])])].sort();
         const prevReceipt = JSON.parse(existing.receipt_json || '{}');
+        const binding = ev.receipt;
+        const sameFrozenHash = binding?.form_spec_sha256 != null && binding.form_spec_sha256 === prevReceipt.form_spec_sha256;
+        const revisionChanged = sameFrozenHash && binding.spec_version != null && binding.spec_version !== prevReceipt.spec_version;
+        const dateChanged = sameFrozenHash && binding.strong_date_dependency != null &&
+          binding.strong_date_dependency !== prevReceipt.strong_date_dependency && prevReceipt.strong_date_dependency !== true;
         const batchReceipts = Array.isArray(prevReceipt.batch_receipts) ? [...prevReceipt.batch_receipts] : [];
         if (prevReceipt.batch_result_sha256 && batchReceipts.length === 0) {
           batchReceipts.push({
@@ -3175,9 +3135,11 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         const evidenceReviewChanged = nextEvidenceReviewJson !== (existing.evidence_review_json ?? null);
         const htmlShaChanged = nextHtmlSha !== (existing.html_sha256 ?? null);
         const attemptsChanged = mergedAttempts.length !== prevAttempts.length;
-        if (attemptsChanged || receiptChanged || notesChanged || evidenceReviewChanged || htmlShaChanged) {
+        if (attemptsChanged || receiptChanged || notesChanged || evidenceReviewChanged || htmlShaChanged || revisionChanged || dateChanged) {
           const nextReceipt = {
             ...prevReceipt,
+            ...(revisionChanged ? { spec_version: binding.spec_version } : {}),
+            ...(dateChanged ? { strong_date_dependency: binding.strong_date_dependency } : {}),
             batch_html_sha256: nextHtmlSha ?? prevReceipt.batch_html_sha256 ?? null,
             batch_receipts: batchReceipts,
           };
