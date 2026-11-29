@@ -12,6 +12,8 @@
  *  - Origin- and credential-bound `recoverPendingResponse` via `GET /v1/responses/{id}`
  *  - 50%-discount Batch `.jsonl` builder/parser & durable upload-bound submission (`/v1/responses`)
  */
+import { mapDecisionAnswers } from './decision-answers.mjs';
+import { bindBatchWorkflowContext, validateBatchWorkflowResult } from './batch-workflow.mjs';
 import { readFileSync } from 'node:fs';
 import {
   assertNoRawPii,
@@ -1017,125 +1019,6 @@ function validateDecisionQuestions(questions) {
   return { aliasToEntry, questionEntries, normalizedQuestions };
 }
 
-function validateDecisionAnswerAgainstQuestion(item, matchedEntry) {
-  if (item.type !== matchedEntry.questionType) {
-    return `Decision answer "${matchedEntry.canonicalId}" returned type="${String(item.type)}", expected "${matchedEntry.questionType}".`;
-  }
-
-  if (item.probability !== undefined && item.probability !== null) {
-    if (typeof item.probability !== 'number' || !Number.isFinite(item.probability) || item.probability < 0 || item.probability > 1) {
-      return `Decision answer "${matchedEntry.canonicalId}" has invalid probability (${String(item.probability)}); expected [0, 1].`;
-    }
-  }
-
-  if (matchedEntry.questionType === 'predicate') {
-    if (item.choice_probabilities !== undefined || item.probabilities !== undefined) {
-      return `Predicate answer "${matchedEntry.canonicalId}" must not include choice_probabilities.`;
-    }
-    if (item.value !== undefined && item.value !== null && typeof item.value !== 'boolean') {
-      return `Predicate answer "${matchedEntry.canonicalId}" value must be boolean (got ${typeof item.value}).`;
-    }
-    const hasBool = typeof item.value === 'boolean';
-    const hasProb = typeof item.probability === 'number';
-    if (!hasBool && !hasProb) {
-      return `Predicate answer "${matchedEntry.canonicalId}" requires boolean value or [0, 1] probability.`;
-    }
-    return null;
-  }
-
-  if (matchedEntry.questionType === 'choice') {
-    const checkProbCollection = (probCollection, fieldName) => {
-      if (Array.isArray(probCollection)) {
-        const seenChoices = new Set();
-        let sum = 0;
-        for (let idx = 0; idx < probCollection.length; idx++) {
-          const entry = probCollection[idx];
-          if (!isPlainObject(entry)) {
-            return `Choice answer "${matchedEntry.canonicalId}" ${fieldName}[${idx}] must be an object.`;
-          }
-          const choiceVal = typeof entry.value === 'string'
-            ? entry.value.trim()
-            : (typeof entry.choice === 'string' ? entry.choice.trim() : '');
-          if (!choiceVal || !matchedEntry.allowedChoices.has(choiceVal)) {
-            return `Choice answer "${matchedEntry.canonicalId}" ${fieldName}[${idx}] contains unrequested choice "${sanitizeDiagnosticText(choiceVal)}".`;
-          }
-          if (seenChoices.has(choiceVal)) {
-            return `Choice answer "${matchedEntry.canonicalId}" ${fieldName} contains duplicate choice "${sanitizeDiagnosticText(choiceVal)}".`;
-          }
-          seenChoices.add(choiceVal);
-          const pv = entry.probability;
-          if (typeof pv !== 'number' || !Number.isFinite(pv) || pv < 0 || pv > 1) {
-            return `Choice answer "${matchedEntry.canonicalId}" ${fieldName}["${sanitizeDiagnosticText(choiceVal)}"] is out of [0, 1].`;
-          }
-          sum += pv;
-        }
-        if (sum > 1.05) {
-          return `Choice answer "${matchedEntry.canonicalId}" ${fieldName} probabilities sum to ${sum} (> 1.05).`;
-        }
-        return { count: seenChoices.size, error: null };
-      }
-      if (!isPlainObject(probCollection)) {
-        return { count: 0, error: `Choice answer "${matchedEntry.canonicalId}" ${fieldName} must be an array or object.` };
-      }
-      const keys = Object.keys(probCollection);
-      let sum = 0;
-      for (const k of keys) {
-        if (!matchedEntry.allowedChoices.has(k)) {
-          return { count: 0, error: `Choice answer "${matchedEntry.canonicalId}" ${fieldName} contains unrequested choice "${sanitizeDiagnosticText(k)}".` };
-        }
-        const pv = probCollection[k];
-        if (typeof pv !== 'number' || !Number.isFinite(pv) || pv < 0 || pv > 1) {
-          return { count: 0, error: `Choice answer "${matchedEntry.canonicalId}" ${fieldName}["${sanitizeDiagnosticText(k)}"] is out of [0, 1].` };
-        }
-        sum += pv;
-      }
-      if (sum > 1.05) {
-        return { count: 0, error: `Choice answer "${matchedEntry.canonicalId}" ${fieldName} probabilities sum to ${sum} (> 1.05).` };
-      }
-      return { count: keys.length, error: null };
-    };
-
-    let hasAnyChoiceProb = false;
-    if (item.choice_probabilities !== undefined && item.choice_probabilities !== null) {
-      const resCheck = checkProbCollection(item.choice_probabilities, 'choice_probabilities');
-      if (typeof resCheck === 'string') return resCheck;
-      if (resCheck.error) return resCheck.error;
-      hasAnyChoiceProb = resCheck.count > 0;
-    }
-    if (item.probabilities !== undefined && item.probabilities !== null) {
-      const resCheck = checkProbCollection(item.probabilities, 'probabilities');
-      if (typeof resCheck === 'string') return resCheck;
-      if (resCheck.error) return resCheck.error;
-      hasAnyChoiceProb = hasAnyChoiceProb || resCheck.count > 0;
-    }
-
-    const selected = item.value ?? item.choice ?? null;
-    if (selected !== null) {
-      if (typeof selected !== 'string' || !matchedEntry.allowedChoices.has(selected.trim())) {
-        return `Choice answer "${matchedEntry.canonicalId}" selected invalid option "${sanitizeDiagnosticText(String(selected))}".`;
-      }
-    } else if (!hasAnyChoiceProb) {
-      return `Choice answer "${matchedEntry.canonicalId}" omitted both value and choice_probabilities.`;
-    }
-    return null;
-  }
-
-  if (matchedEntry.questionType === 'score') {
-    const numVal = item.value ?? item.score;
-    if (typeof numVal !== 'number' || !Number.isFinite(numVal)) {
-      return `Score answer "${matchedEntry.canonicalId}" requires a finite numeric value.`;
-    }
-    if (matchedEntry.scoreMin !== null && numVal < matchedEntry.scoreMin) {
-      return `Score answer "${matchedEntry.canonicalId}" (${numVal}) is below min (${matchedEntry.scoreMin}).`;
-    }
-    if (matchedEntry.scoreMax !== null && numVal > matchedEntry.scoreMax) {
-      return `Score answer "${matchedEntry.canonicalId}" (${numVal}) exceeds max (${matchedEntry.scoreMax}).`;
-    }
-    return null;
-  }
-
-  return null;
-}
 
 /**
  * Validate that a JSON Schema uses only supported recursive keywords (`P1-01`).
@@ -1910,6 +1793,9 @@ export function buildBatchJsonl(rawRequests, options = {}) {
     const rawBody = item.body ?? item.request;
     requirePlainObject(rawBody, `requests[${i}].body`);
 
+    const normalizeBody = body => validateAndNormalizeResponsesBody(body, {
+      allowAstraApi, batch: true, uncappedWebSearchReservationCalls,
+    });
     const {
       wire,
       canonicalModel,
@@ -1918,11 +1804,7 @@ export function buildBatchJsonl(rawRequests, options = {}) {
       expectsJsonObject,
       jsonSchema,
       lockedLogicalRequestId,
-    } = validateAndNormalizeResponsesBody(origBodyRef ?? rawBody, {
-      allowAstraApi,
-      batch: true,
-      uncappedWebSearchReservationCalls,
-    });
+    } = normalizeBody(origBodyRef ?? rawBody);
     if (lockedLogicalRequestId !== null) {
       if (cleanCustomId !== lockedLogicalRequestId) {
         throw new OpenAiPolicyError(
@@ -1947,6 +1829,7 @@ export function buildBatchJsonl(rawRequests, options = {}) {
       model: canonicalModel,
       expects_json_object: expectsJsonObject,
       schema_json: jsonSchema ?? null,
+      ...(item.workflow_context ? { workflow_context: bindBatchWorkflowContext(item.workflow_context, wire, normalizeBody) } : {}),
     };
     const explicitIn = Number.isSafeInteger(item.estimatedInputTokens) && item.estimatedInputTokens >= 0
       ? Math.max(inferredInputTokens, item.estimatedInputTokens)
@@ -2020,6 +1903,7 @@ export function buildBatchJsonl(rawRequests, options = {}) {
  */
 export function parseBatchOutputJsonl(jsonlText, {
   allowAstraApi = true,
+  requireWorkflowContext = false,
   lineModels = null,
   lineSpecs = null,
   expectedEndpoint = null,
@@ -2263,7 +2147,17 @@ export function parseBatchOutputJsonl(jsonlText, {
       hasUnknownUsage = true;
     }
 
-    const rawLineContentStatus = (!hasTerminalRespStatus || modelMismatch || unexpectedAstra)
+    let workflowResult = null;
+    let domainError = null;
+    if ((requireWorkflowContext || lineSpec?.workflow_context) && hasTerminalRespStatus &&
+        !modelMismatch && !unexpectedAstra && extracted.contentStatus === 'usable') {
+      try {
+        workflowResult = validateBatchWorkflowResult(lineSpec, body, extracted.outputText);
+      } catch (error) {
+        domainError = scrubTextForReceipt(error.message, literalSecret);
+      }
+    }
+    const rawLineContentStatus = (!hasTerminalRespStatus || modelMismatch || unexpectedAstra || domainError)
       ? 'invalid'
       : extracted.contentStatus;
     const isLineUsable = rawLineContentStatus === 'usable' && usageMicros !== null;
@@ -2298,13 +2192,15 @@ export function parseBatchOutputJsonl(jsonlText, {
       response_status: extracted.responseStatus,
       http_status: 200,
       content_status: finalLineContentStatus,
-      output_text: extracted.outputText,
+      output_text: domainError ? null : extracted.outputText,
+      ...(domainError ? { domain_validation_error: domainError } : {}),
+      ...(workflowResult ? { workflow_result: workflowResult } : {}),
       refusal: extracted.refusal,
       incomplete_details: extracted.incompleteDetails,
       web_search_calls: extracted.webSearchCalls,
       usage: body.usage ?? null,
       usage_cost_micros: usageMicros,
-      body,
+      body: domainError ? null : body,
     };
     results.push(entry);
     defineSafeProp(byCustomId, cleanId, entry);
@@ -2677,6 +2573,7 @@ export class OpenAiClient {
       attemptId: p.attemptId ?? p.attempt_id ?? null,
       logicalRequestId: p.logicalRequestId ?? p.logical_request_id ?? null,
       packetSha256: p.packetSha256 ?? p.packet_sha256 ?? null,
+      readOnlyRecovery: p.readOnlyRecovery === true,
     };
   }
 
@@ -3147,86 +3044,10 @@ export class OpenAiClient {
       const isEnvelopeFailedOrCancelled =
         rawEnvelopeStatus === 'failed' || rawEnvelopeStatus === 'cancelled' || hasTopLevelError;
 
-      const rawItems = Array.isArray(sanitizedBody.decisions)
-        ? sanitizedBody.decisions
-        : (Array.isArray(sanitizedBody.answers)
-          ? sanitizedBody.answers
-          : (Array.isArray(sanitizedBody.output) ? sanitizedBody.output : []));
-
-      let refusalCount = 0;
-      let mappingInvalidReason = null;
-      const seenCanonicalIds = new Set();
-      let byQuestionId = Object.create(null);
-      let decisions = [];
-
-      if (!isEnvelopeFailedOrCancelled && !hasTopLevelIncomplete) {
-        for (let idx = 0; idx < rawItems.length; idx++) {
-          const item = rawItems[idx];
-          if (!item || typeof item !== 'object') {
-            mappingInvalidReason = `Decision answer[${idx}] is not an object.`;
-            break;
-          }
-          const itemAliases = [item.id, item.question_id, item.name]
-            .filter(v => typeof v === 'string' && v.trim().length > 0)
-            .map(v => v.trim());
-          if (itemAliases.length === 0) {
-            mappingInvalidReason = `Decision answer[${idx}] is missing explicit id/question_id/name.`;
-            break;
-          }
-
-          let matchedEntry = null;
-          for (const alias of itemAliases) {
-            if (!Object.hasOwn(aliasToEntry, alias)) {
-              mappingInvalidReason = `Decision response contained foreign question identifier "${sanitizeDiagnosticText(alias)}".`;
-              break;
-            }
-            const candidateEntry = aliasToEntry[alias];
-            if (matchedEntry && matchedEntry.canonicalId !== candidateEntry.canonicalId) {
-              mappingInvalidReason = `Decision answer[${idx}] carried conflicting question identifiers.`;
-              break;
-            }
-            matchedEntry = candidateEntry;
-          }
-          if (mappingInvalidReason || !matchedEntry) break;
-
-          if (seenCanonicalIds.has(matchedEntry.canonicalId)) {
-            mappingInvalidReason = `Decision response contained duplicate answer for question "${matchedEntry.canonicalId}".`;
-            break;
-          }
-          seenCanonicalIds.add(matchedEntry.canonicalId);
-
-          const isRefusal = item.type === 'refusal' || item.status === 'refused' ||
-            (typeof item.refusal === 'string' && item.refusal.length > 0);
-          const normalizedDecision = cloneSafeMapRecord(item);
-          defineSafeProp(normalizedDecision, 'id', matchedEntry.canonicalId);
-          defineSafeProp(normalizedDecision, 'name', matchedEntry.canonicalName);
-          if (isRefusal) {
-            refusalCount++;
-            defineSafeProp(normalizedDecision, 'type', 'refusal');
-            defineSafeProp(
-              normalizedDecision,
-              'refusal',
-              scrubTextForReceipt(item.refusal ?? item.reason ?? 'Question refused by model.', apiKey),
-            );
-          } else {
-            const ansErr = validateDecisionAnswerAgainstQuestion(item, matchedEntry);
-            if (ansErr) {
-              mappingInvalidReason = ansErr;
-              break;
-            }
-          }
-
-          decisions.push(normalizedDecision);
-          defineSafeProp(byQuestionId, matchedEntry.canonicalId, normalizedDecision);
-          if (matchedEntry.canonicalName !== matchedEntry.canonicalId) {
-            defineSafeProp(byQuestionId, matchedEntry.canonicalName, normalizedDecision);
-          }
-        }
-
-        if (!mappingInvalidReason && seenCanonicalIds.size !== questionEntries.length) {
-          mappingInvalidReason = `Decision response answered ${seenCanonicalIds.size} of ${questionEntries.length} requested questions.`;
-        }
-      }
+      let { decisions, byQuestionId, mappingInvalidReason, refusalCount } = mapDecisionAnswers(
+        sanitizedBody, { aliasToEntry, questionEntries }, !isEnvelopeFailedOrCancelled && !hasTopLevelIncomplete,
+        text => scrubTextForReceipt(text, apiKey),
+      );
 
       let modelMismatchReason = null;
       if (typeof sanitizedBody.model === 'string' && sanitizedBody.model.trim()) {
@@ -3677,6 +3498,28 @@ export class OpenAiClient {
     };
   }
 
+  replayWorkflowReceipt(attemptId, request, policy = {}) {
+    const eff = this._resolveEffectivePolicy(policy);
+    const row = this._requireBillableLedger(eff).getAttemptById(attemptId, { accountScope: eff.accountScope });
+    const { apiKey, credentialFingerprintSha256 } = this._resolveApiKeyAndFingerprint(eff);
+    this._assertBoundAttemptConnection(row, eff, credentialFingerprintSha256);
+    if (row?.status !== 'completed' || !row.raw_receipt || sha256Hex(row.raw_receipt_json) !== row.raw_receipt_sha256) {
+      throw new OpenAiValidationError('Completed workflow receipt is missing or its digest does not match.');
+    }
+    if (row.endpoint === '/v1/responses') {
+      return { ...this._backgroundActiveEnvelope(row), usage_cost_micros: 0, reused_from_ledger: true };
+    }
+    const mapped = mapDecisionAnswers(row.raw_receipt, validateDecisionQuestions(request.questions), true,
+      text => scrubTextForReceipt(text, apiKey));
+    if (mapped.mappingInvalidReason) throw new OpenAiValidationError(mapped.mappingInvalidReason);
+    return {
+      status: row.status, content_status: row.content_status, usable: row.content_status === 'usable',
+      decisions: mapped.decisions, by_question_id: mapped.byQuestionId, refusal_count: mapped.refusalCount,
+      attempt_id: row.attempt_id, logical_request_id: row.logical_request_id, provider_response_id: row.provider_response_id,
+      usage_cost_micros: 0, reused_from_ledger: true,
+    };
+  }
+
   _getBoundBackgroundAttempt(selector, eff, fingerprint, { allowProviderId = false } = {}) {
     const ledger = this._requireBillableLedger(eff);
     const scope = { accountScope: eff.accountScope };
@@ -3754,7 +3597,7 @@ export class OpenAiClient {
   }
 
   async _resumeBackgroundCleanup(attempt, eff, apiKey) {
-    if (attempt.background_delete_dispatched_at && !attempt.delete_ack_at) {
+    if (eff.readOnlyRecovery || (attempt.background_delete_dispatched_at && !attempt.delete_ack_at)) {
       return this._backgroundActiveEnvelope(attempt);
     }
     try {
@@ -4281,7 +4124,7 @@ export class OpenAiClient {
       }
     }
 
-    const wantCleanup = Boolean(cleanupRequired && desiredTerminalStatus !== 'pending_recovery');
+    const wantCleanup = Boolean(cleanupRequired && !eff.readOnlyRecovery && desiredTerminalStatus !== 'pending_recovery');
 
     const hasEnrichedUsageForSettled =
       alreadyFinanciallySettled &&
@@ -5737,6 +5580,7 @@ export class OpenAiClient {
           }
 
           parsedOutput = parseBatchOutputJsonl(downloadedOut.jsonlText, {
+            requireWorkflowContext: true,
             allowAstraApi: eff.allowAstraApi,
             lineModels: manifest?.line_models ?? null,
             lineSpecs: manifest?.line_specs ?? null,
@@ -5757,6 +5601,7 @@ export class OpenAiClient {
           const downloadedErr = await downloadBatchFileContent(sanitized.error_file_id, 'error_file_id');
           if (downloadedErr.jsonlText.trim().length > 0) {
             parsedError = parseBatchOutputJsonl(downloadedErr.jsonlText, {
+              requireWorkflowContext: true,
               allowAstraApi: eff.allowAstraApi,
               lineModels: manifest?.line_models ?? null,
               lineSpecs: manifest?.line_specs ?? null,
@@ -5922,9 +5767,9 @@ export class OpenAiClient {
       : Boolean(outputFileError || errorFileError);
 
     return {
-      ok: refreshedAttempt
+      ok: !reconciliation?.items.some(item => item.domain_validation_error) && (refreshedAttempt
         ? refreshedAttempt.status === 'completed'
-        : (!outputFileError && !errorFileError),
+        : (!outputFileError && !errorFileError)),
       status: effectiveLedgerStatus,
       fenced: isFenced,
       ...(wasAlreadyCompletedBefore ? { already_settled: true } : {}),

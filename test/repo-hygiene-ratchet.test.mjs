@@ -45,7 +45,7 @@ const MONOLITH_LINE_CEILINGS = Object.freeze({
   'src/openai/budget-ledger.mjs': 6083,
   'src/pipeline.mjs': 6064,
   'src/fba-calculator.mjs': 6064,
-  'src/openai/client.mjs': 5992,
+  'src/openai/client.mjs': 5837,
   'src/store.mjs': 4309,
   'src/scoring.mjs': 4471,
 });

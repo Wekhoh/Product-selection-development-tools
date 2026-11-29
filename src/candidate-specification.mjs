@@ -1,6 +1,13 @@
-import { canonicalJson, sha256Hex } from './utils/objects.mjs';
+import { assertPlainObject, canonicalJson, sha256Hex } from './utils/objects.mjs';
 
 export const LIFECYCLE_DEFERRAL_REASON = 'Synchronized from SQLite lifecycle_status: deferred.';
+
+export function reservoirPhysicalIdentity(spec) {
+  assertPlainObject(spec, 'physical_spec');
+  const { color, ...physical } = spec;
+  if (!Object.keys(physical).length) throw new TypeError('A physical specification is required to establish cluster identity.');
+  return canonicalJson(physical);
+}
 
 export function specificationSha256(form) {
   return sha256Hex(canonicalJson({

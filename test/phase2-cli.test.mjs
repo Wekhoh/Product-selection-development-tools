@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { Writable } from 'node:stream';
@@ -1112,6 +1112,7 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
     );
     assert.match(pollPayload.reconciliation.by_custom_id['lead-alpha'].output_text, /wood paint rack/);
     assert.match(pollPayload.reconciliation.by_custom_id['lead-beta'].output_text, /bamboo drawer tray/);
+    assert.equal(pollPayload.reconciliation.by_custom_id['lead-beta'].workflow_result.output.source_ref, 'pinterest:syn-2');
     assert.equal(pollPayload.receipt.status, 'completed');
     assert.ok(pollPayload.receipt.usage_cost_micros > 0);
 
@@ -1123,6 +1124,99 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
     ], hooks);
     assert.equal(settledPoll.code, 0, settledPoll.stderr);
     assert.equal(JSON.parse(settledPoll.stdout).already_settled, true);
+  });
+});
+
+test('workflow Batch rejects unsupported quotes and reverse terms after the build files move', async () => {
+  const social = { platform: 'reddit', source_ref: 'synthetic:post', post_text: 'I need a removable desk tray.',
+    source_url: null, observed_at: '2026-11-27', event_dedup_key: 'synthetic-post' };
+  const main = { form_id: 'synthetic-tray', source_channel: 'reddit',
+    reverse_receipts: [{ provider: 'sif', receipt_ref: 'synthetic:terms', terms: [{ query: 'desk tray' }] }] };
+  const peers = [{ asin: 'B0SYNTH001', price_usd: 40 }];
+  const market = { form_id: main.form_id, buyer_task: 'organize a desk', peers,
+    spiral_watch: [{ asin: 'B0SYNTH002', list_price_usd: 32, watch_reasons: ['young_heavy_coupon_outlier'] }] };
+  for (const [task, input, forged, immediate] of [
+    ['social-bridge', social, { schema_version: 1, contract: 'SocialBridgeExtractor', status: 'extracted',
+      platform: social.platform, source_ref: social.source_ref, source_url: null, observed_at: social.observed_at,
+      event_dedup_key: social.event_dedup_key, verbatim_excerpt: 'a forged quote', buyer_task: 'organize',
+      candidate_phrases: ['desk tray'], notes: null }, false],
+    ['main-purchase-entry', main, { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
+      main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [] }, false],
+    ['main-purchase-entry', main, { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
+      main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [] }, true],
+    ['market-observation', market, { schema_version: 1, contract: 'MarketObservationJudge', form_id: main.form_id,
+      market_summary_zh: '仅记录第一款。', peer_observations: [{ asin: peers[0].asin, mandatory_facts: {
+        observed_price_usd: 40, keepa_high_usd: null, keepa_low_usd: null, review_count: null,
+        keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: null,
+      }, qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true,
+        keep_in_observation_bar: false, reason_zh: '同款可比。' } }] }, false],
+  ]) {
+    await withTempDirAsync(async dir => {
+      const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+      const source = join(dir, 'items.json');
+      const wire = join(dir, 'requests.jsonl');
+      writeFileSync(source, JSON.stringify([{ custom_id: 'item', input }]));
+      const built = await runCliMem(['openai-batch-build', '--task', task, '--input', source, '--output', wire]);
+      assert.equal(built.code, 0, built.stderr);
+      const calls = [];
+      const batch = { id: 'batch_syn_domain', endpoint: '/v1/responses', input_file_id: 'file_syn_in' };
+      const fetchImpl = (url, init) => {
+        const path = new URL(url).pathname;
+        calls.push([init.method, path]);
+        if (path === '/v1/files') return makeJsonResponse(200, { id: 'file_syn_in', purpose: 'batch' });
+        if (path === '/v1/batches') return makeJsonResponse(200, { ...batch, status: 'validating' });
+        if (path === '/v1/batches/' + batch.id) return makeJsonResponse(200, { ...batch, status: 'completed',
+          output_file_id: 'file_syn_out', request_counts: { total: 1, completed: 1, failed: 0 } });
+        assert.equal(path, '/v1/files/file_syn_out/content');
+        return makeJsonResponse(200, makeBatchOutputLine('item', JSON.stringify(forged)) + '\n');
+      };
+      const poll = (...flags) => runCliMem(['openai-batch-poll', '--db', dbPath, '--credential-file', credPath, ...flags],
+        { testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl } });
+      let result = await poll('--submit-jsonl', wire, ...(immediate ? ['--download-output'] : []));
+      if (!immediate) {
+        assert.equal(result.code, 0, result.stderr);
+        renameSync(source, source + '.moved');
+        renameSync(wire, wire + '.moved');
+        renameSync(wire + '.workflow.json', wire + '.workflow.moved');
+        result = await poll('--batch-id', batch.id, '--download-output');
+      }
+      assert.notEqual(result.code, 0, task + ' accepted fabricated evidence');
+      const report = JSON.parse(result.stdout);
+      const row = report.reconciliation.by_custom_id.item;
+      assert.equal(row.usable, false);
+      assert.equal(row.content_status, 'invalid');
+      assert.match(row.domain_validation_error, /verbatim|reverse receipts|without silent deletion/);
+      assert.ok(row.usage_cost_micros > 0);
+      assert.equal(report.receipt.status, 'completed');
+      assert.equal(report.receipt.content_status, 'invalid');
+      assert.deepEqual(calls.map(([method]) => method), ['POST', 'POST', 'GET', 'GET']);
+    });
+  }
+});
+
+test('detached or cross-wired workflow Batch inputs fail before the first upload', async () => {
+  await withTempDirAsync(async dir => {
+    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const source = join(dir, 'sources.json');
+    const wire = join(dir, 'terms.jsonl');
+    const manifest = wire + '.workflow.json';
+    const input = { form_id: 'synthetic-tray', source_channel: 'reddit', reverse_receipts: [
+      { provider: 'sif', receipt_ref: 'synthetic:original', terms: [{ query: 'small tray' }] }] };
+    writeFileSync(source, JSON.stringify([{ custom_id: 'lead', input }]));
+    assert.equal((await runCliMem(['openai-batch-build', '--task', 'main-purchase-entry',
+      '--input', source, '--output', wire])).code, 0);
+    assert.equal(Object.keys(JSON.parse(readFileSync(wire))).includes('workflow_context'), false);
+    renameSync(manifest, manifest + '.original');
+    let networkCalls = 0;
+    const submit = () => runCliMem(['openai-batch-poll', '--db', dbPath, '--credential-file', credPath, '--submit-jsonl', wire], {
+      testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl() { networkCalls++; throw new Error('unexpected upload'); } },
+    });
+    assert.notEqual((await submit()).code, 0);
+    const swapped = JSON.parse(readFileSync(manifest + '.original'));
+    swapped.items[0].input.reverse_receipts[0].terms[0].query = 'unrelated';
+    writeFileSync(manifest, JSON.stringify(swapped));
+    assert.notEqual((await submit()).code, 0);
+    assert.equal(networkCalls, 0);
   });
 });
 

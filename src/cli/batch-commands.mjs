@@ -3,6 +3,7 @@
  * daily workflow batch (`daily-batch`, `single-product`, `single-dive`, `reverse-1688`)
  * command handlers for `src/phase2-cli.mjs`.
  */
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { Writable } from 'node:stream';
 import { dirname, resolve } from 'node:path';
@@ -32,10 +33,12 @@ import { scoreBatch } from '../scoring.mjs';
 import { renderReport } from '../report.mjs';
 import { serializeRedactedResultBytes } from '../contracts.mjs';
 import { ingestTrialSpecification } from '../raw-ingest.mjs';
+import { batchWorkflowTask } from '../openai/batch-workflow.mjs';
 import {
   WORKFLOW_RESPONSES_TASKS,
   buildBatchJsonl,
   buildWorkflowTaskRequest,
+  freezeWorkflowTaskContext,
   parseBatchInputJsonl,
 } from '../openai/index.mjs';
 
@@ -120,6 +123,9 @@ export async function runOpenAiBatchBuildCommand({ values, streams, helpers }) {
     Phase2CliError,
     requireOption,
     readJsonFileSafe,
+    preflightSingleFileDestination,
+    commitStagedSingleFile,
+    cleanupStagedSingleFile,
     writeSingleFileSafe,
     sanitizeCliDisplayPath,
     workflowSearchOptions,
@@ -143,6 +149,8 @@ export async function runOpenAiBatchBuildCommand({ values, streams, helpers }) {
     throw new Phase2CliError('Batch 输入 JSON 必须为非空数组，或包含非空 items[] 数组的对象。');
   }
 
+  const options = { model: 'gpt-6.1-terra', reasoningEffort: 'xhigh', ...workflowSearchOptions(task, values['max-tool-calls']) };
+  const manifestItems = [];
   const batchRequests = rawItems.map((rawItem, idx) => {
     if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
       throw new Phase2CliError(`Batch 第 ${idx + 1} 项必须为 JSON 对象。`);
@@ -158,11 +166,9 @@ export async function runOpenAiBatchBuildCommand({ values, streams, helpers }) {
         const { custom_id: _c1, customId: _c2, ...rest } = rawItem;
         return rest;
       })();
-    const body = buildWorkflowTaskRequest(task, taskPayload, {
-      model: 'gpt-6.1-terra',
-      reasoningEffort: 'xhigh',
-      ...workflowSearchOptions(task, values['max-tool-calls']),
-    });
+    const body = buildWorkflowTaskRequest(task, taskPayload, options);
+    freezeWorkflowTaskContext(task, taskPayload);
+    manifestItems.push({ custom_id: customId, input: taskPayload });
     return {
       custom_id: customId,
       method: 'POST',
@@ -175,7 +181,15 @@ export async function runOpenAiBatchBuildCommand({ values, streams, helpers }) {
     endpoint: '/v1/responses',
     allowAstraApi: false,
   });
-  await writeSingleFileSafe(outputPath, Buffer.from(built.jsonl, 'utf8'), [inputPath]);
+  const manifestPath = outputPath + '.workflow.json';
+  const manifest = { task, options, items: manifestItems };
+  const outputStage = await preflightSingleFileDestination(outputPath, [inputPath, manifestPath]);
+  try {
+    await writeSingleFileSafe(manifestPath, Buffer.from(JSON.stringify(manifest)), [inputPath, outputPath]);
+    await commitStagedSingleFile(outputStage, Buffer.from(built.jsonl, 'utf8'));
+  } finally {
+    await cleanupStagedSingleFile(outputStage);
+  }
 
   const out = {
     ok: true,
@@ -186,6 +200,7 @@ export async function runOpenAiBatchBuildCommand({ values, streams, helpers }) {
     reasoning_effort: 'xhigh',
     service_tier: 'batch',
     output_path: sanitizeCliDisplayPath(outputPath),
+    manifest_path: sanitizeCliDisplayPath(manifestPath),
     line_count: built.line_count,
     custom_ids: built.custom_ids,
     jsonl_sha256: built.jsonl_sha256,
@@ -194,6 +209,28 @@ export async function runOpenAiBatchBuildCommand({ values, streams, helpers }) {
   };
   streams.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
   return 0;
+}
+
+async function bindBatchWorkflowInputs(requests, jsonlPath, { checkOperatorPayload, readJsonFileSafe }) {
+  const taskFor = request => batchWorkflowTask((request.body ?? request.request)?.text?.format?.schema);
+  // Raw provider batches have no local workflow contract. Ignore non-wire
+  // properties in caller-provided JSONL, including any inline source context.
+  const wireRequests = requests.map(({ workflow_context, ...request }) => request);
+  const manifestPath = jsonlPath + '.workflow.json';
+  if (!wireRequests.some(taskFor) && !existsSync(manifestPath)) return wireRequests;
+  const manifest = await readJsonFileSafe(manifestPath, 'Batch 原始任务输入清单');
+  checkOperatorPayload(manifest);
+  if (!Array.isArray(manifest.items)) throw new TypeError('Missing workflow Batch manifest items.');
+  const byId = new Map(manifest.items.map(row => [row.custom_id, row.input]));
+  if (byId.size !== manifest.items.length || byId.size !== wireRequests.length) {
+    throw new TypeError('Workflow Batch manifest custom_ids differ from the submitted requests.');
+  }
+  return wireRequests.map(request => {
+    const task = taskFor(request);
+    const input = byId.get(request.custom_id);
+    if (task !== manifest.task || !input) throw new TypeError('No matching workflow Batch input for ' + request.custom_id);
+    return { ...request, workflow_context: { task, input, options: manifest.options } };
+  });
 }
 
 /**
@@ -307,12 +344,26 @@ export async function runOpenAiBatchPollCommand({
       return { result, ok: false };
     }
 
+    const boundRequests = await bindBatchWorkflowInputs(parsedInput.requests, submitJsonlPath, helpers);
     const submitted = await client.submitBatch({
-      requests: parsedInput.requests,
+      requests: boundRequests,
       endpoint: parsedInput.endpoint,
       completion_window: '24h',
     }, { ...policy, maxRetries: 0, logicalRequestId: logicalId });
     const resolvedAttemptId = submitted.attempt_id ?? ledger.getAttemptByLogicalId(logicalId, { accountScope })?.attempt_id ?? null;
+    if (downloadOutput && submitted.batch_id) {
+      const polled = await client.retrieveBatch(submitted.batch_id, {
+        ...policy, maxRetries: 0, attemptId: resolvedAttemptId, downloadOutput: true,
+      });
+      return {
+        result: summarizeBatchPollOutput(polled, {
+          mode: 'submitted', batchId: submitted.batch_id, attemptId: resolvedAttemptId, downloadRequested: true,
+          receipt: spendReceipt(ledger, resolvedAttemptId, accountScope),
+          extra: { logical_request_id: logicalId, request_count: built.line_count, custom_ids: built.custom_ids },
+        }),
+        ok: polled.ok !== false,
+      };
+    }
     const receipt = resolvedAttemptId ? spendReceipt(ledger, resolvedAttemptId, accountScope) : null;
     const inputFileId = submitted.input_file_id ?? null;
     const result = {

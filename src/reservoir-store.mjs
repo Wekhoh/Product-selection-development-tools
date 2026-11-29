@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { assertNoRawPii, assertNonemptyString, containsRawEmail, containsSecretToken, redactRawEmails } from './contracts.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { sameSpecification } from './candidate-specification.mjs';
+import { reservoirPhysicalIdentity, sameSpecification } from './candidate-specification.mjs';
 import { PROMOTION_TRACKS } from './discovery-channels.mjs';
 import { validEvidenceDate } from './observations.mjs';
 import { assertPlainObject, canonicalJson, nonemptyStr, sha256Hex } from './utils/objects.mjs';
@@ -225,10 +225,8 @@ export class ReservoirStore {
     if (containsSecretToken(input)) throw new TypeError('Reservoir lead contains a credential or token.');
     const key = assertNonemptyString(input.synonym_cluster_key, 'synonym_cluster_key');
     const label = assertNonemptyString(input.canonical_label, 'canonical_label');
-    assertPlainObject(input.physical_spec, 'physical_spec');
-    const { color, ...physical } = input.physical_spec;
-    if (!Object.keys(physical).length) throw new TypeError('A physical specification is required to establish cluster identity.');
-    const identity = canonicalJson(physical);
+    const identity = reservoirPhysicalIdentity(input.physical_spec);
+    const color = input.physical_spec.color;
     const hit = {
       wave_id: assertNonemptyString(input.wave_id, 'wave_id'), lead_id: assertNonemptyString(input.lead_id, 'lead_id'),
       source_channel: assertNonemptyString(input.source_channel, 'source_channel'), label, color: color ?? null,
