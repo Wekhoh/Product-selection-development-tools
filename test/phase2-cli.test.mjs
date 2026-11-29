@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { Writable } from 'node:stream';
+import { join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { runPhase2Batch, runGate1AForForm, runGate1BForForm, applyPeerComparabilityRulings } from '../src/pipeline.mjs';
 import { openSelectionStore } from '../src/store.mjs';
@@ -26,10 +29,265 @@ import {
   runCliMem,
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
-import { runPhase2Cli } from '../src/phase2-cli.mjs';
+import { resolveCanonicalRepoBudgetDbPath, runPhase2Cli } from '../src/phase2-cli.mjs';
 
 const r59Profile = loadR59Profile();
 const syntheticFixture = loadSyntheticBatch();
+
+test('queue publication waits for both the output file and stdout before recording the selected versions', async () => {
+  await withTempDirAsync('queue-publish-', async dir => {
+    const path = join(dir, 'queue.sqlite'), output = join(dir, 'published.json');
+    const store = openSelectionStore(path);
+    try {
+      for (let i = 1; i <= 12; i++) {
+        store.upsertCandidateForm({
+          form_id: 'syn-q-' + i, label: 'Synthetic ' + i, buyer_task: 'Task',
+          saleable_set_composition: { components: ['unit'] },
+        });
+      }
+      const args = ['daily-batch', '--db', path, '--from-store', '--limit', '12'];
+      const invoke = (...extra) => spawnSync(process.execPath, [join(REPO_ROOT, 'src', 'phase2-cli.mjs'), ...args, ...extra],
+        { encoding: 'utf8', windowsHide: true });
+      const state = () => ({
+        receipts: store.db.prepare('SELECT * FROM candidate_presentations ORDER BY form_id').all(),
+        forms: store.db.prepare('SELECT form_id, last_presented_at, presentation_count FROM candidate_forms ORDER BY form_id').all(),
+      });
+      const ids = json => JSON.parse(json).selected_forms.map(f => f.form_id);
+      const before = state();
+      const preview = invoke('--dry-run');
+      assert.equal(preview.status, 0, preview.stderr);
+      assert.equal(ids(preview.stdout).length, 12);
+      assert.notEqual(invoke('--output', dir).status, 0);
+      assert.deepEqual(state(), before);
+
+      const broken = new Writable({ write(chunk, encoding, done) { setImmediate(done, new Error('synthetic stdout failure')); } });
+      broken.on('error', () => {});
+      assert.notEqual(await runPhase2Cli(args, { stdout: broken, stderr: { write() {} } }), 0);
+      assert.deepEqual(state(), before);
+
+      for (const [surface, pause] of [['reddit', 'LOGIN_EXPIRED_PAUSED'], ['sp_api', 'SP_API_UNAVAILABLE_PAUSED']]) {
+        store.db.prepare('INSERT INTO surface_pause_state(surface_id,status,updated_at) VALUES (?,?,?)')
+          .run(surface, pause, '2026-01-01');
+        const paused = invoke();
+        assert.equal(paused.status, 0, paused.stderr);
+        assert.equal(JSON.parse(paused.stdout).pause_status, pause);
+        assert.deepEqual(state(), before);
+        store.db.prepare("UPDATE surface_pause_state SET status = 'active' WHERE surface_id = ?").run(surface);
+      }
+      const success = invoke('--output', output);
+      assert.equal(success.status, 0, success.stderr);
+      assert.deepEqual(ids(success.stdout), ids(preview.stdout));
+      assert.equal(readFileSync(output, 'utf8'), success.stdout);
+      const delivered = state();
+      assert.equal(delivered.receipts.length, 12);
+      assert.ok(delivered.receipts.every(r => r.delivery_kind === 'queue_export' && r.spec_version === 1 && r.presentation_count === 1));
+      assert.ok(delivered.forms.every(r => r.last_presented_at && r.presentation_count === 1));
+      const again = invoke('--pending-pool');
+      assert.equal(again.status, 0, again.stderr);
+      assert.ok(JSON.parse(again.stdout).selected_forms.every(f => f.presentation_count === 1));
+      assert.deepEqual(state(), delivered);
+    } finally { store.close(); }
+  });
+});
+
+test('a linked worktree accepts only the primary budget database before credential lookup', async () => {
+  await withTempDirAsync('budget-worktree-', async dir => {
+    const main = join(dir, 'main repo'), linked = join(dir, 'linked checkout');
+    mkdirSync(main);
+    const git = (...args) => execFileSync('git', ['-C', main, ...args], { windowsHide: true, stdio: 'pipe' });
+    git('init', '--template=');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=synthetic', '-c', 'commit.gpgSign=false',
+      'commit', '--allow-empty', '-m', 'Synthetic worktree fixture');
+    git('worktree', 'add', '--detach', linked);
+    cpSync(join(REPO_ROOT, 'src'), join(linked, 'src'), { recursive: true });
+    const canonical = join(main, '.local', 'state', 'selection.sqlite');
+    assert.equal(resolveCanonicalRepoBudgetDbPath(dir), join(REPO_ROOT, '.local', 'state', 'selection.sqlite'));
+    assert.equal(resolveCanonicalRepoBudgetDbPath(linked), canonical);
+    const alias = join(dir, 'relative checkout');
+    mkdirSync(alias);
+    const gitDirectory = readFileSync(join(linked, '.git'), 'utf8').slice('gitdir:'.length).trim();
+    writeFileSync(join(alias, '.git'), 'gitdir: ' + relative(alias, gitDirectory) + '\n');
+    assert.equal(resolveCanonicalRepoBudgetDbPath(alias), canonical);
+    const invoke = path => spawnSync(process.execPath,
+      [join(linked, 'src', 'phase2-cli.mjs'), 'openai-task', '--db', ':memory:', '--budget-db', path],
+      { cwd: dir, env: { ...process.env, PATH: dir }, encoding: 'utf8', windowsHide: true });
+    const allowed = invoke(canonical);
+    assert.match(allowed.stderr, /credential-file/);
+    for (const other of [':memory:', join(linked, '.local', 'state', 'selection.sqlite'), join(dir, 'copy.sqlite')]) {
+      assert.match(invoke(other).stderr, /主预算账本|持久化主账本/);
+    }
+    assert.equal(existsSync(canonical), false);
+  });
+});
+
+test('daily-batch accepts a named reservoir recheck without marking a card as presented', async () => {
+  await withTempDirAsync('queue-recheck-', async dir => {
+    const db = join(dir, 'test.sqlite');
+    const store = openSelectionStore(db);
+    try {
+      const form = store.upsertCandidateForm({ form_id: 'syn-recheck', label: 'Synthetic', buyer_task: 'Task',
+        saleable_set_composition: { components: ['unit'] } }).form;
+      const item = store.reservoir.upsertReservoirItem({ synonym_cluster_key: 'syn-key', canonical_label: 'Synthetic', primary_direction: 1,
+        source_channel: 'syn-source', wave_id: 'syn-wave', lead_id: 'syn-lead', physical_spec: { material: 'A' }, form_id: form.form_id });
+      store.upsertCalibrationTracking({ form_id: form.form_id, system_verdict: 'pending_evidence',
+        owner_decision: 'hold', owner_decision_source: 'owner_confirmed' });
+      store.reservoir.scratchReservoirItem(item.reservoir_id, { ...form, scratch_scope: 'spec_version_only', scratch_reason_code: 'below_margin' });
+      const args = ['daily-batch', '--db', db, '--recheck', item.reservoir_id];
+      const preview = await runCliMem([...args, '--dry-run']);
+      assert.equal(preview.code, 0, preview.stderr);
+      assert.equal(store.reservoir.claimNextReservoirItem(), null);
+      const result = await runCliMem(args);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).reservoir_id, item.reservoir_id);
+      assert.equal(store.reservoir.claimNextReservoirItem().form_id, form.form_id);
+      assert.equal(store.getCandidateForm(form.form_id).presentation_count, 0);
+    } finally { store.close(); }
+  });
+});
+
+test('a named recheck can investigate an owner drop with no separate scratch record', async () => {
+  await withTempDirAsync('owner-recheck-', async dir => {
+    const db = join(dir, 'queue.sqlite');
+    const store = openSelectionStore(db);
+    try {
+      const { form } = store.upsertCandidateForm({ form_id: 'syn-drop', label: 'Synthetic', buyer_task: 'Task',
+        saleable_set_composition: { components: ['unit'] } });
+      const item = store.reservoir.upsertReservoirItem({ synonym_cluster_key: 'syn-drop', canonical_label: 'Synthetic',
+        primary_direction: 1, wave_id: 'wave', lead_id: 'lead', source_channel: 'fixture', physical_spec: { material: 'A' }, form_id: form.form_id });
+      store.upsertCalibrationTracking({ form_id: form.form_id, system_verdict: 'pending_evidence',
+        owner_decision: 'drop', owner_decision_source: 'owner_confirmed' });
+      assert.equal(store.reservoir.claimNextReservoirItem(), null);
+      const result = await runCliMem(['daily-batch', '--db', db, '--recheck', item.reservoir_id]);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(store.reservoir.claimNextReservoirItem()?.reservoir_id, item.reservoir_id);
+      assert.equal(store.getCalibrationTrackingForForm(form.form_id, 1).owner_decision, 'drop');
+    } finally { store.close(); }
+  });
+});
+
+test('export-report binds every qualifying card, including inputs without a prefilled revision', async () => {
+  await withTempDirAsync('export-roster-', async dir => {
+    const db = join(dir, 'selection.sqlite'), input = join(dir, 'batch.json'), output = join(dir, 'report');
+    const store = openSelectionStore(db);
+    try {
+      const batch = loadSyntheticBatch();
+      const [first, revised] = batch.candidates;
+      const form = { form_id: revised.id, label: revised.label, buyer_task: 'Synthetic buyer task',
+        saleable_set_composition: { components: ['unit'] }, grade_or_material: 'A' };
+      store.upsertCandidateForm(form);
+      Object.assign(revised, { ...form, grade_or_material: 'B' });
+      store.upsertCandidateForm(revised);
+      replayBatchIntoStore(store, { batch, profile: r59Profile });
+      const firstForm = store.getCandidateForm(first.id);
+      Object.assign(first, { spec_version: firstForm.spec_version, spec_sha256: firstForm.spec_sha256 });
+      writeFileSync(input, JSON.stringify(batch));
+      const result = await runCliMem(['export-report', '--db', db, '--batch', input, '--output', output,
+        '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json')]);
+      assert.equal(result.code, 0, result.stderr);
+      const { exported } = JSON.parse(result.stdout);
+      const receipt = JSON.parse(readFileSync(join(output, 'receipt.json')));
+      const expected = [first, revised].map(({ id }) => {
+        const { form_id, spec_version, spec_sha256 } = store.getCandidateForm(id);
+        return { candidate_id: id, form_id, spec_version, spec_sha256 };
+      });
+      assert.deepEqual(receipt.presentation_specs, expected);
+      const saved = store.reservoir.commitVerifiedReportPresentation({ report_dir: output, forms: expected,
+        astra_review_id: 'synthetic-review', report_html_sha256: exported.html_sha256,
+        result_json_sha256: exported.result_sha256, receipt_json_sha256: exported.receipt_json_sha256 });
+      assert.equal(saved.updated_count, 2);
+    } finally { store.close(); }
+  });
+});
+
+test('ordinary report receipts redact emails within presentation identifiers', async () => {
+  await withTempDirAsync('redacted-roster-', async dir => {
+    const db = join(dir, 'selection.sqlite'), input = join(dir, 'batch.json');
+    const output = join(dir, 'report');
+    const batch = loadSyntheticBatch();
+    const contact = 'synthetic' + '@example.test';
+    const candidate = batch.candidates[0];
+    candidate.discovery = { form_id: contact, leads: [], lead_keywords: [] };
+    batch.candidates = [candidate];
+    writeFileSync(input, JSON.stringify(batch));
+    const result = await runCliMem(['replay', '--db', db, '--batch', input, '--output', output,
+      '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json')]);
+    assert.equal(result.code, 0, result.stderr);
+    const receipt = readFileSync(join(output, 'receipt.json'), 'utf8');
+    assert.ok(JSON.parse(receipt).presentation_specs.length === 1);
+    assert.ok(!receipt.includes(contact));
+    const store = openSelectionStore(db);
+    try {
+      const { exported } = JSON.parse(result.stdout);
+      const saved = store.reservoir.commitVerifiedReportPresentation({ report_dir: output, forms: [store.getCandidateForm(contact)],
+        astra_review_id: 'syn-review', report_html_sha256: exported.html_sha256, result_json_sha256: exported.result_sha256,
+        receipt_json_sha256: exported.receipt_json_sha256 });
+      assert.equal(saved.updated_count, 1);
+    } finally { store.close(); }
+  });
+});
+
+test('an empty export database derives the same qualifying physical specifications as frozen replay', async () => {
+  await withTempDirAsync('standalone-roster-', async dir => {
+    const db = join(dir, 'empty.sqlite'), output = join(dir, 'report');
+    const store = openSelectionStore(db);
+    try {
+      const run = await runCliMem(['export-report', '--db', db, '--batch', join(REPO_ROOT, 'fixtures/synthetic-batch.json'),
+        '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json'), '--output', output]);
+      assert.equal(run.code, 0, run.stderr);
+      assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM candidate_forms').get().n, 0);
+      const expected = replayBatchIntoStore(store, { batch: loadSyntheticBatch(), profile: r59Profile }).presentation_specs;
+      assert.equal(expected.length, 2);
+      assert.deepEqual(JSON.parse(readFileSync(join(output, 'receipt.json'))).presentation_specs, expected);
+    } finally { store.close(); }
+  });
+});
+
+test('assemble-live-batch writes a redacted receipt that can atomically deliver the qualifying revision', async () => {
+  await withTempDirAsync('assembled-receipt-', async dir => {
+    const db = join(dir, 'selection.sqlite'), input = join(dir, 'spec.json'), output = join(dir, 'report');
+    const candidate = loadSyntheticBatch().candidates[0];
+    const store = openSelectionStore(db);
+    try {
+      const original = { form_id: candidate.id, label: candidate.label, buyer_task: 'Synthetic task',
+        saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }], grade_or_material: 'A' };
+      store.upsertCandidateForm(original);
+      const { form } = store.upsertCandidateForm({ ...original, grade_or_material: 'B' });
+      const quote = { quote_id: 'syn-quote', factory_id: 'syn-factory', unit_price_cny: 8.317 * 7.2, fx_cny_per_usd: 7.2,
+        pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1 }, raw_readback_ref: 'syn-readback',
+        ui_readback: DEFAULT_R59_UI_READBACK, vision_inspection: { spec_match_verdict: 'match', component_gaps: [] } };
+      writeFileSync(input, JSON.stringify({ batch_id: 'syn-live', as_of_date: '2026-11-28', candidates: [{ candidate, quotes_1688: [quote] }] }));
+      const result = await runCliMem(['assemble-live-batch', '--db', db, '--spec', input, '--allow-synthetic', '--report-dir', output]);
+      assert.equal(result.code, 0, result.stderr);
+      const bytes = name => readFileSync(join(output, name));
+      const digest = name => createHash('sha256').update(bytes(name)).digest('hex');
+      const receipt = JSON.parse(bytes('receipt.json'));
+      assert.equal(receipt.status, 'complete');
+      for (const name of ['index.html', 'result.json']) {
+        assert.deepEqual(receipt.outputs[name], { sha256: digest(name), bytes: bytes(name).length });
+      }
+      assert.deepEqual(JSON.parse(bytes('result.json')).qualifying_order, [candidate.id]);
+      assert.deepEqual(receipt.presentation_specs, [{ candidate_id: candidate.id, form_id: form.form_id,
+        spec_version: 2, spec_sha256: form.spec_sha256 }]);
+      const evaluations = store.getEvaluationsForForm(candidate.id);
+      assert.ok(evaluations.length);
+      for (const evaluation of evaluations) {
+        const binding = JSON.parse(evaluation.receipt_json);
+        assert.equal(binding.spec_version, 2);
+        assert.equal(binding.form_spec_sha256, form.spec_sha256);
+      }
+      const delivered = store.reservoir.commitVerifiedReportPresentation({ report_dir: output, forms: receipt.presentation_specs,
+        astra_review_id: 'synthetic-review', report_html_sha256: digest('index.html'),
+        result_json_sha256: digest('result.json'), receipt_json_sha256: digest('receipt.json') });
+      assert.equal(delivered.updated_count, 1);
+      store.updateFormLifecycle(form.form_id, 'deferred');
+      const deferred = await runCliMem(['assemble-live-batch', '--db', db, '--spec', input, '--allow-synthetic', '--report-dir', output]);
+      assert.equal(deferred.code, 0, deferred.stderr);
+      assert.equal(JSON.parse(deferred.stdout).summary.deferred, 1);
+      store.upsertCandidateForm({ ...original, grade_or_material: 'C' });
+      assert.equal(store.reservoir.isProductPermanentlyExcluded(form.form_id), false, 'a lifecycle-only deferral carries no date evidence');
+    } finally { store.close(); }
+  });
+});
 
 test('Issue #8 (4C) SQLite E2E: runPhase2Batch binds DB spec_sha256 pre-score (enforces v1 ruling, blocks stale v1 ruling on v2) and matches export-report --verify-result with Gate-4 dispute', async () => {
   await withTempDirAsync('issue8-sqlite-e2e-', async dir => {

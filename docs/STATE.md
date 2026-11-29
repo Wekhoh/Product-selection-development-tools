@@ -6,7 +6,7 @@ Updated: 2026-11-29. Single maintained task and recovery record. Active business
 
 ## Current assignment and ownership
 
-**Current handoff (2026-11-29).** M6 merged to `main` in PR #63 (`8159e98`). Slice 0 on `docs/selection-agent-upgrade-slice0` records the approved contract and thresholds. Gemini owns review and publication. Slice 1 implements the waiting reservoir and Issue #61 after that handoff.
+**Current handoff (2026-11-29).** Slice 1 on `feat/waiting-reservoir-slice1` follows Slice 0 (`8357c4b`, PR #64). The independent review of `44ba663` and the owner's two-bucket decision are complete. The 13 approved fixes bind selection, investigation, replay and report delivery to the correct [candidate specification](../src/candidate-specification.mjs), preserve supported product-wide bans and resolve the primary budget ledger directly from Git worktree files. Synthetic SQLite and CLI cases reproduced the defects before implementation. Offline acceptance passed all 438 tests with zero skips, including the tightened store and pipeline line ceilings. Gemini owns the publication handoff. Real-card acceptance and the local pruning command are scheduled for Slice 3.
 
 **2026-11-26..27 Optimization Cycle (Matt Pocock + Poteto + 1-Round `GPT-6.2 Astra max` Review + Zero-Edit Owner Two-Bucket Approval Gate + GitHub Issues/PR Loop):**
 

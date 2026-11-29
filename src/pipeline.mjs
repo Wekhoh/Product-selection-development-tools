@@ -58,6 +58,7 @@ import {
   tightenClusterBands,
 } from './price-band.mjs';
 import { scoreBatch } from './scoring.mjs';
+import { evaluationSpecification, hasProvenRightsConflictOnCurrentSpec } from './candidate-specification.mjs';
 import { renderReport } from './report.mjs';
 import { resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
 import { prepareDiscovery, attachDiscovery, attachStoreDiscoveryProvenance } from './discovery.mjs';
@@ -171,20 +172,6 @@ function deriveOrderPlanFromPersistedQuote(quote) {
   } catch {
     return null;
   }
-}
-
-function hasProvenRightsConflictOnCurrentSpec(form) {
-  if (!form) return false;
-  for (const rawJson of [form.gate1a_result_json, form.gate1b_result_json]) {
-    if (!rawJson) continue;
-    try {
-      const parsed = JSON.parse(rawJson);
-      if (parsed?.spec_sha256 === form.spec_sha256 && parsed?.specific_rights_conflict_proven === true) {
-        return true;
-      }
-    } catch { /* ignore malformed historical JSON */ }
-  }
-  return false;
 }
 
 function hasTerminalRejectionOrDeferralOnCurrentSpec(form) {
@@ -1177,10 +1164,14 @@ export function runGate1AForForm(store, {
     effectiveRights = true;
   }
 
+  const permanentBan = store.reservoir.productExclusionReason(form_id);
+  const confirmedDate = strong_date_dependency === true || permanentBan === 'strong_date_dependency';
   const baseMeta = {
     spec_sha256: form.spec_sha256,
     spec_version: form.spec_version,
     specific_rights_conflict_proven: effectiveRights === true,
+    ...(confirmedDate ? { strong_date_dependency: true } : {}),
+    ...(permanentBan === 'children_product' ? { children_product: true } : {}),
     minimum_price_usd,
     disallow_pre1688_cost_guess_kill,
     allow_forward_price_discovery,
@@ -1201,12 +1192,13 @@ export function runGate1AForForm(store, {
     profile_revision: profile_revision ?? 59,
   });
   const enforceRedOceanHardBlock = gate0_options?.enforce_red_ocean_skip === true || !isR59Gate1ADefault;
-  if (gate0.hard_exclusion === true || (gate0.passed === false && enforceRedOceanHardBlock)) {
+  if (permanentBan === 'children_product' || gate0.hard_exclusion === true || (gate0.passed === false && enforceRedOceanHardBlock)) {
     const payload = {
       ...baseMeta,
       gate_status: 'gate1a_rejected',
       gate0,
-      reason: `Gate 0 category boundary rejected form: ${gate0.reasons.join(' ')}`,
+      reason: permanentBan === 'children_product' ? 'Previously confirmed statutory children\'s product exclusion.' :
+        `Gate 0 category boundary rejected form: ${gate0.reasons.join(' ')}`,
       proceed_to_gate1b: false,
       proceed_to_gate2_3: false,
       scenarios: [],
@@ -1617,7 +1609,7 @@ export function runGate1AForForm(store, {
     return payload;
   }
 
-  if (strong_date_dependency === true) {
+  if (confirmedDate) {
     const payload = {
       ...baseMeta,
       gate_status: 'deferred',
@@ -5551,7 +5543,7 @@ export async function runPhase2Batch(store, {
             html_sha256: htmlSha,
             receipt: {
               profile_revision: profile.revision,
-              form_spec_sha256: recheck.spec_sha256,
+              ...evaluationSpecification(recheck, scoredCand),
               batch_result_sha256: batchResultSha,
               batch_html_sha256: htmlSha,
               summary: scoredResult.summary,

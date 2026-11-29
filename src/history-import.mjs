@@ -9,6 +9,7 @@ import { inspectMcpReceiptBilling, parseMcpReceiptText } from './adapters/mcp-en
 import { prepareDiscovery, attachDiscovery } from './discovery.mjs';
 import { resolveChannelMeta } from './discovery-channels.mjs';
 import { scoreBatch } from './scoring.mjs';
+import { batchSpecification, evaluationSpecification, formFromBatchCandidate, specificationSha256 } from './candidate-specification.mjs';
 import { renderReport } from './report.mjs';
 import { serializeRedactedResultBytes } from './contracts.mjs';
 import { getFba2027RateTableSnapshot } from './fba-calculator.mjs';
@@ -475,6 +476,7 @@ export function replayBatchIntoStore(store, {
     throw new Error(`Replay index.html SHA-256 mismatch: expected ${expected_html_sha256}, got ${batchHtmlSha}`);
   }
 
+  const presentationSpecs = [];
   const storedEvaluations = store.runInTransaction(() => {
     const leadIdsByNormKey = new Map();
     if (manifest) {
@@ -511,35 +513,21 @@ export function replayBatchIntoStore(store, {
       const scored = result.candidates[i];
       const candId = scored.candidate_id || scored.id || boundBatch.candidates[i]?.id;
       const inputCand = boundBatch.candidates.find(c => c.id === candId) ?? boundBatch.candidates[i];
-      const formId = inputCand?.discovery?.form_id || candId;
-      const label = inputCand?.discovery?.label || scored.label || scored.name || formId;
-      const candSaleableUnit = inputCand?.saleable_unit ||
-        inputCand?.economics?.saleable_unit ||
-        inputCand?.operating_periods?.[0]?.scenarios?.[0]?.saleable_unit ||
-        scored?.economics?.saleable_unit ||
-        scored?.operating_periods?.[0]?.scenarios?.[0]?.saleable_unit ||
-        label;
-      const buyerTask = (typeof inputCand?.buyer_task === 'string' && inputCand.buyer_task.trim())
-        ? inputCand.buyer_task.trim()
-        : (inputCand?.discovery?.description || candSaleableUnit || label);
-      const frozenComposition = inputCand?.saleable_set_composition && typeof inputCand.saleable_set_composition === 'object'
-        ? inputCand.saleable_set_composition
-        : { saleable_unit: candSaleableUnit };
-      const frozenGradeOrMaterial = inputCand?.grade_or_material ?? null;
-      const frozenTargetChildAsin = inputCand?.target_child_asin ?? null;
-      const frozenLeafNodePath = inputCand?.leaf_node_path ?? null;
-
-      const { form } = store.upsertCandidateForm({
-        form_id: formId,
-        product_family_key: candId,
-        label,
-        buyer_task: buyerTask,
-        saleable_set_composition: frozenComposition,
-        grade_or_material: frozenGradeOrMaterial,
-        target_child_asin: frozenTargetChildAsin,
-        leaf_node_path: frozenLeafNodePath,
-        lifecycle_status: 'evaluated',
-      }, { preserveExisting: true });
+      const form = formFromBatchCandidate(inputCand, scored);
+      const formId = form.form_id;
+      const replaySpecSha = specificationSha256(form);
+      const bundleHash = computeEvidenceBundleHash({
+        form_spec_sha256: replaySpecSha,
+        candidate_input: stripAdvisoryAttachmentsForBundleHash(inputCand),
+        discovery_manifest: manifest,
+        profile_snapshot: profile,
+        fee_table_snapshot: effectiveFeeSnapshot,
+      });
+      const spec = batchSpecification(store, inputCand, { frozenSha: replaySpecSha, bundleHash });
+      store.upsertCandidateForm({ ...form, ...spec, lifecycle_status: 'evaluated' }, {
+        preserveExisting: true,
+        restoreSpecification: inputCand.spec_version != null && !store.getCandidateForm(formId),
+      });
 
       if (inputCand?.discovery?.lead_keywords) {
         inputCand.discovery.lead_keywords.forEach((normKey, idx) => {
@@ -554,23 +542,6 @@ export function replayBatchIntoStore(store, {
         });
       }
 
-      // Hash the frozen batch's own spec snapshot so replaying an old batch never attaches stale scores to an upgraded live form spec.
-      const replaySpecSha = sha256Hex(canonicalJson({
-        buyer_task: buyerTask,
-        saleable_set_composition: frozenComposition,
-        grade_or_material: frozenGradeOrMaterial,
-        target_child_asin: frozenTargetChildAsin,
-        leaf_node_path: frozenLeafNodePath,
-      }));
-      const deterministicCandInput = stripAdvisoryAttachmentsForBundleHash(inputCand);
-      const bundleHash = computeEvidenceBundleHash({
-        form_spec_sha256: replaySpecSha,
-        candidate_input: deterministicCandInput,
-        discovery_manifest: manifest,
-        profile_snapshot: profile,
-        fee_table_snapshot: effectiveFeeSnapshot,
-      });
-
       const intrinsicScoredForHash = (scored && typeof scored === 'object')
         ? (() => {
             const {
@@ -584,6 +555,7 @@ export function replayBatchIntoStore(store, {
         : scored;
       const perCandidateSha = sha256Hex(canonicalJson(intrinsicScoredForHash));
       const qualification = scored.qualification;
+      if (qualification?.counts_toward_target && spec.spec_version != null) presentationSpecs.push(spec);
       const linkedAttempts = findMatchingAttemptIdsForCandidate(store, inputCand, source_attempt_ids, repoRoot);
 
       const periods = Array.isArray(scored.operating_periods) && scored.operating_periods.length > 0
@@ -618,8 +590,7 @@ export function replayBatchIntoStore(store, {
           html_sha256: batchHtmlSha,
           receipt: {
             profile_revision: profile.revision,
-            form_spec_sha256: replaySpecSha,
-            spec_version: form.spec_sha256 === replaySpecSha ? form.spec_version : null,
+            ...evaluationSpecification(spec, scored),
             batch_result_sha256: batchResultSha,
             batch_html_sha256: batchHtmlSha,
             summary: result.summary,
@@ -641,6 +612,7 @@ export function replayBatchIntoStore(store, {
     result_sha256: batchResultSha,
     html_sha256: batchHtmlSha,
     evaluations_recorded: storedEvaluations.length,
+    presentation_specs: presentationSpecs,
     summary: result.summary,
   };
 }
