@@ -4202,19 +4202,33 @@ test('prune-local protects state, historical receipts, linked evidence and the l
       writeFileSync(path, bytes);
       return '.local/' + file;
     }
+    const receiptDir = 'receipts/codex-evidence-review';
+    function saveReceipt(reviewId) {
+      const body = JSON.stringify({ review_id: reviewId });
+      const hash = sha256Hex(body);
+      return { hash, path: save(`${receiptDir}/receipt-${hash}.json`, body) };
+    }
+    const stored = saveReceipt('stored'), reported = saveReceipt('reported'), orphan = saveReceipt('orphan');
+    const retainedId = '01234567-89ab-4cde-8fab-0123456789ab';
     const protectedPaths = [
       save('secrets/one'), save('state/CANDIDATE-PROGRESS.md'), save('state/OWNER-OPERATING-NOTES.md'),
       save('trials/20261118-r57-closure/proof'), save('trials/20261116-next-cards/new-request-log.json'),
       save('trials/20261115-next-cards/request-recovery.json'), save('trials/demo/raw/with spaces.png'),
-      save('trials/demo/cited.txt'), save('trials/last/report/index.html'), save('trials/last/report/result.json'),
-      save('trials/last/report/receipt.json'), save('trials/last/report/attachment.png'),
+      save('trials/demo/cited.txt'), save('trials/last/report/index.html'),
+      save('trials/last/report/result.json', JSON.stringify({ candidates: [{ evidence_review: { receipt_sha256: reported.hash } }] })),
+      save('trials/last/report/receipt.json', JSON.stringify({ private_retained_ref: 'codex-retained:' + retainedId })),
+      save('trials/last/report/attachment.png'), stored.path, reported.path,
+      save(`${receiptDir}/retained/retained-${retainedId}.meta.json`), save(`${receiptDir}/retained/retained-${retainedId}.bin`),
       save('trials/demo/a documented file.png'),
     ];
     const history = save('trials/old/investigate.mjs');
     const temp = save('trials/old/.index.html.00000000-0000-4000-8000-000000000001.tmp', '');
     const db = new DatabaseSync(join(local, 'state/selection.sqlite'));
     db.exec('CREATE TABLE old_notes(uncatalogued TEXT)');
-    db.prepare('INSERT INTO old_notes VALUES (?)').run(JSON.stringify({ evidence: ['../raw/with spaces.png'] }));
+    const insert = db.prepare('INSERT INTO old_notes VALUES (?)');
+    insert.run(JSON.stringify({ evidence: ['../raw/with spaces.png'] }));
+    insert.run(stored.hash);
+    insert.run(orphan.hash + 'f');
     db.close();
     mkdirSync(join(root, 'docs'));
     writeFileSync(join(root, 'docs', 'now.md'), 'Active evidence in ' + protectedPaths[7] +
@@ -4225,7 +4239,7 @@ test('prune-local protects state, historical receipts, linked evidence and the l
     const result = JSON.parse(dry.stdout);
     assert.equal(result.mode, 'dry-run');
     assert.deepEqual(result.confirmed.files.map(f => f.path), [temp]);
-    assert.deepEqual(result.uncertain.files.map(f => f.path), [history]);
+    assert.deepEqual(result.uncertain.files.map(f => f.path).sort(), [history, orphan.path].sort());
     for (const path of [...protectedPaths, '.local/state/selection.sqlite', '../other']) {
       assert.notEqual((await run(['--apply', '--allow-path', path])).code, 0, path);
     }

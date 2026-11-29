@@ -6,6 +6,10 @@ const slash = path => path.replaceAll('\\', '/');
 const key = path => slash(path).toLowerCase();
 const mb = bytes => Number((bytes / 1_000_000).toFixed(6));
 const id = name => '"' + name.replaceAll('"', '""') + '"';
+const sha256 = '[a-f0-9]{64}';
+const uuid = '[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
+const receiptFile = new RegExp(`^(?:receipt-(${sha256})\\.json|retained-(${uuid})\\..+)$`);
+const receiptToken = new RegExp(`(?<![a-z0-9])(?:${sha256}|${uuid})(?![a-z0-9])`, 'gi');
 const frozen = /^\.local\/(?:secrets(?:\/|$)|state\/(?:selection\.sqlite[^/]*|candidate-progress\.md|owner-operating-notes\.md)$|trials\/(?:20261118-r57-closure(?:\/|$)|20261116-next-cards\/(?:.*\/)?[^/]*request[^/]*\.json$|20261115-next-cards\/request-recovery\.json$))/i;
 
 function inventory(root) {
@@ -26,16 +30,27 @@ function inventory(root) {
 // matching suffix and protect every match when the original base is ambiguous.
 function referenceIndex(rows) {
   const suffixes = new Map();
-  for (const path of rows.keys()) {
+  const receiptPaths = new Map();
+  function add(index, token, path) {
+    if (!index.has(token)) index.set(token, []);
+    index.get(token).push(path);
+  }
+  for (const [path, row] of rows) {
     const parts = path.split('/');
-    for (let i = 0; i < parts.length; i++) {
-      const suffix = parts.slice(i).join('/');
-      if (!suffixes.has(suffix)) suffixes.set(suffix, []);
-      suffixes.get(suffix).push(path);
+    for (let i = 0; i < parts.length; i++) add(suffixes, parts.slice(i).join('/'), path);
+    if (!row.dir && path.startsWith('.local/receipts/')) {
+      const address = receiptFile.exec(parts.at(-1));
+      if (address) add(receiptPaths, address[1] ?? address[2], path);
     }
   }
   const refs = new Set();
+  function matchReceiptTokens(text) {
+    for (const [token] of text.matchAll(receiptToken)) {
+      for (const path of receiptPaths.get(token.toLowerCase()) ?? []) refs.add(path);
+    }
+  }
   function match(raw, docDir) {
+    matchReceiptTokens(raw);
     let path = key(raw.trim()).replace(/(?:#[^/]*|:\d+(?:-\d+)?)$/, '').replace(/\/+$/, '');
     if (!path || path.length > 4096) return;
     try { path = decodeURIComponent(path); } catch { /* literal filenames can contain % */ }
@@ -80,7 +95,16 @@ function referenceIndex(rows) {
       match(token[1] ?? token[2] ?? token[3] ?? token[4], docDir);
     }
   }
-  return { scan, refs };
+  function isReferenced(path) {
+    for (let part = path; part !== '.local' && part !== '.'; part = posix.dirname(part)) {
+      if (refs.has(part)) return true;
+    }
+    return false;
+  }
+  function scanReport(file) {
+    if (receiptPaths.size) matchReceiptTokens(readFileSync(file, 'utf8'));
+  }
+  return { scan, refs, isReferenced, scanReport };
 }
 
 function collectReferences(root, index) {
@@ -139,18 +163,18 @@ export function pruneLocal(rootPath, { apply = false, dryRun = false, allowPaths
     const dir = posix.dirname(path);
     if (row.modified === latestWrite || row.delivered === latestDelivery ||
         ['index.html', 'result.json', 'receipt.json'].some(name => index.refs.has(dir + '/' + name))) index.refs.add(dir);
+    if (index.isReferenced(dir)) {
+      for (const name of ['result.json', 'receipt.json']) {
+        index.scanReport(join(root, rows.get(dir + '/' + name).name));
+      }
+    }
   }
 
   const confirmed = { title: '确认零引用 · 已作废建议删', files: [], mb: 0 };
   const uncertain = { title: '拿不准以后有没有用 · 请主人定夺留还是删', files: [], mb: 0 };
   const eligible = new Map();
   for (const [path, row] of rows) {
-    if (row.dir || index.refs.has(path)) continue;
-    let referenced = false;
-    for (let dir = posix.dirname(path); dir !== '.local' && dir !== '.'; dir = posix.dirname(dir)) {
-      if (index.refs.has(dir)) referenced = true;
-    }
-    if (referenced) continue;
+    if (row.dir || index.isReferenced(path)) continue;
     // Only an empty atomic-write staging file can have no surviving evidence.
     const obsolete = verified && !row.size && /^\..+\.[a-f0-9-]{36}\.tmp$/i.test(basename(path));
     const group = obsolete ? confirmed : uncertain;
