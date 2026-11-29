@@ -7,13 +7,8 @@ import {
   BUSINESS_THRESHOLDS,
   CALCULATOR_1688_FLOOR_PRICE_NAME_ZH,
 } from './business-thresholds.mjs';
-/**
- * Phase 2 single-controller resumable selection pipeline:
- *  Stage 0: Multi-source lead ingestion & form registration (raw_leads + lead_form_links + candidate_forms)
- *  Stage 1: Gate 1A zero-browser 2027 landed-domestic cap & $49.99/$50.00/$50.01 cliff screening
- *  Stage 2: Gate 1B serial 1688 sourcing queue (exclusive DB lease) with persistent CAPTCHA_PAUSED isolation
- *  Stage 3: Gate 2/3 guarded deep research (forced fresh_observation, isolated per-form errors) -> immutable evaluations
- */
+// This controller registers leads, checks domestic costs, and serializes 1688 sourcing under a DB lease.
+// Gate 2/3 ties fresh research to each admitted form and records its immutable evaluation.
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -64,6 +59,7 @@ import {
 import { scoreBatch } from './scoring.mjs';
 import { evaluationSpecification, hasProvenRightsConflictOnCurrentSpec } from './candidate-specification.mjs';
 import { renderReport } from './report.mjs';
+import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
 import { prepareDiscovery, attachDiscovery, attachStoreDiscoveryProvenance } from './discovery.mjs';
 import { canonicalJson, computeEvidenceBundleHash, isSocialBridgeAlignedWithForm, sha256Hex } from './store.mjs';
@@ -5332,6 +5328,7 @@ export async function runPhase2Batch(store, {
         }
       }
 
+      attachAssemblyLedger(scoredResult, { store, batch: boundBatch });
       const resultBytes = serializeRedactedResultBytes(scoredResult);
       const htmlBytes = Buffer.from(
         renderReport(scoredResult, boundBatch, {

@@ -237,10 +237,81 @@ test('an empty export database derives the same qualifying physical specificatio
       const run = await runCliMem(['export-report', '--db', db, '--batch', join(REPO_ROOT, 'fixtures/synthetic-batch.json'),
         '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json'), '--output', output]);
       assert.equal(run.code, 0, run.stderr);
+      const scored = JSON.parse(readFileSync(join(output, 'result.json')));
+      const ledger = scored.selection_ledger;
+      assert.equal(ledger.mode, 'assembly');
+      assert.equal(ledger.delivered, scored.summary.qualifying);
+      assert.equal(ledger.inspected, scored.candidates.length);
+      assert.equal(ledger.remaining, 0);
+      assert.equal(ledger.deep_research, 0);
+      assert.equal(ledger.dispositions.hard_excluded, scored.summary.dispositions.hard_excluded + scored.summary.dispositions.deferred);
+      assert.equal(ledger.scratched.length, ledger.dispositions.hard_excluded);
+      assert.equal(ledger.dispositions.packaging_redesign_shortlist, scored.packaging_redesign_shortlist?.length ?? 0);
+      assert.deepEqual(Object.values(ledger.waves[0].directions), Array(5).fill('not_scheduled'));
       assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM candidate_forms').get().n, 0);
       const expected = replayBatchIntoStore(store, { batch: loadSyntheticBatch(), profile: r59Profile }).presentation_specs;
       assert.equal(expected.length, 2);
       assert.deepEqual(JSON.parse(readFileSync(join(output, 'receipt.json'))).presentation_specs, expected);
+    } finally { store.close(); }
+  });
+});
+
+test('a read-only assembly ledger counts only this batch’s waves and exposes absent legacy pool tables', async () => {
+  await withTempDirAsync('assembly-ledger-', async dir => {
+    const path = join(dir, 'snapshot.sqlite'), input = join(dir, 'batch.json'), output = join(dir, 'report');
+    const batch = { ...loadSyntheticBatch(), batch_id: 'current-wave' };
+    const lowPrice = { ...structuredClone(batch.candidates[0]), id: 'low-price' };
+    lowPrice.screening.reference_price_usd.value = 19.99;
+    const seasonal = { ...structuredClone(batch.candidates[0]), id: 'fixed-holiday' };
+    seasonal.screening.strong_date_dependency.value = true;
+    batch.candidates.push(lowPrice, seasonal);
+    batch.packaging_redesign_shortlist = [lowPrice.id, 'other-batch'].map(form_id => ({
+      form_id, eligible: true, overshoot_mm: 5, original_margin: 0.2, redesigned_margin: 0.32,
+    }));
+    writeFileSync(input, JSON.stringify(batch));
+    const exportLedger = async () => {
+      const result = await runCliMem(['export-report', '--db', path, '--batch', input, '--output', output,
+        '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json')]);
+      assert.equal(result.code, 0, result.stderr);
+      return JSON.parse(readFileSync(join(output, 'result.json'))).selection_ledger;
+    };
+    // A pre-created, empty SQLite file stays empty during a read-only export.
+    new DatabaseSync(path).close();
+    const blank = await exportLedger();
+    assert.equal(blank.remaining, 0);
+    assert.deepEqual(Object.values(blank.waves[0].directions), Array(5).fill('not_scheduled'));
+    assert.equal(blank.dispositions.packaging_redesign_shortlist, 0);
+    assert.equal(blank.dispositions.hard_excluded, 2);
+    assert.equal(blank.dispositions.deferred, 1);
+    assert.deepEqual(blank.scratched.map(row => row.form_id).sort(), [seasonal.id, lowPrice.id]);
+    const store = openSelectionStore(path);
+    try {
+      const insertWave = store.db.prepare(`INSERT INTO discovery_waves(wave_id,batch_id,trigger_reason,status,
+        channel_outcomes_json,created_at) VALUES(?,?,'reservoir_empty','complete',?,'2026-11-28')`);
+      const wave = { directions: { 2: 'checked_zero', 3: 'has_leads' }, gate0_skipped: [
+        { lead_id: 'same-lead', label: 'Seasonal lead', reason: '只在节日能卖' },
+        { lead_id: 'same-lead', label: 'Seasonal lead', reason: '只在节日能卖' },
+      ] };
+      insertWave.run('current', batch.batch_id, JSON.stringify(wave));
+      insertWave.run('old', 'unrelated-batch', JSON.stringify({ directions: { 5: 'paused_error' } }));
+      store.reservoir.upsertReservoirItem({ synonym_cluster_key: 'stock', canonical_label: 'Stock', primary_direction: 1,
+        wave_id: 'old', lead_id: 'stock', source_channel: 'keyword_library', physical_spec: { material: 'steel' } });
+      const form = store.upsertCandidateForm({ form_id: 'folder', label: 'Folder', buyer_task: 'Synthetic',
+        saleable_set_composition: { components: ['unit'] } }).form;
+      store.upsertCalibrationTracking({ ...form, system_verdict: 'pending_evidence', owner_decision: 'keep', owner_decision_source: 'owner_confirmed' });
+      const ledger = await exportLedger();
+      assert.equal(ledger.remaining, 1);
+      assert.equal(ledger.deep_research, 1);
+      assert.deepEqual(ledger.waves.map(row => row.wave_id), ['current']);
+      assert.deepEqual(ledger.waves[0].directions, wave.directions);
+      assert.equal(ledger.scratched.filter(row => row.lead_id === 'same-lead').length, 1);
+      assert.equal(ledger.dispositions.hard_excluded, blank.dispositions.hard_excluded + 1);
+      store.db.exec('DROP TABLE reservoir_items; DROP TABLE discovery_waves; DROP TABLE calibration_tracking; DROP TABLE lead_form_links; DROP TABLE raw_leads');
+      const legacy = await exportLedger();
+      assert.equal(legacy.remaining, null);
+      assert.equal(legacy.deep_research, null);
+      assert.deepEqual(legacy.waves, []);
+      assert.equal(store._hasTable('reservoir_items'), false);
     } finally { store.close(); }
   });
 });
@@ -4025,8 +4096,11 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
     const histStore = openSelectionStore(':memory:');
     const r59Prof = JSON.parse(readFileSync(resolve('docs/design/reference-profile.r59.draft.json'), 'utf8'));
     const replayed = replayBatchIntoStore(histStore, { batch: structuredClone(piiBatchObj), profile: r59Prof });
-    const expSha = sha256Hex(Buffer.from(expResRaw, 'utf8'));
-    assert.equal(replayed.result_sha256, expSha, '#14 write point 4 (history-import) must compute result_sha256 on email-redacted result.json');
+    const { selection_ledger: presentationLedger, ...exportedScores } = JSON.parse(expResRaw);
+    assert.equal(presentationLedger.mode, 'assembly');
+    assert.deepEqual(exportedScores, JSON.parse(cli1ResRaw));
+    const replayBytesSha = sha256Hex(Buffer.from(cli1ResRaw, 'utf8'));
+    assert.equal(replayed.result_sha256, replayBytesSha, '#14 historical replay must match the redacted scoring result before the SQLite presentation ledger is attached');
     histStore.close();
 
     // Write point 5: src/pipeline.mjs runPhase2Batch (evaluations.result_sha256 matches redacted resultBytes)

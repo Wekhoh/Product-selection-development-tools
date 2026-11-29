@@ -8,8 +8,10 @@ import { assembleAndCommitLiveBatch } from '../src/live-assembly.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { makeDatedKeepaReceipt, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
 import { preparePeerSheets } from '../src/cli/peer-visual-inputs.mjs';
-import { buildStage1DecisionsRequests } from '../src/openai/workflow-tasks.mjs';
+import { buildStage1DecisionsRequests, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
+import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
+import { readSelectionWorkflowLine } from '../src/selection-evidence.mjs';
 
 const profile = JSON.parse(readFileSync('docs/design/reference-profile.r59.draft.json'));
 const template = JSON.parse(readFileSync('fixtures/synthetic-batch.json')).candidates[0];
@@ -103,6 +105,11 @@ test('native multi-sheet Luna input preserves tile order across two raw pages an
   assert.equal((await run()).batch.candidates[0].selection_checks.visual_peers, true);
   receipt.triage.items.at(-1).sheet_index = 1;
   assert.equal((await run()).batch.candidates[0].selection_checks.visual_peers, false);
+  receipt.triage.items.at(-1).sheet_index = 2;
+  const firstImage = Buffer.from(sheet_images[0].split(',')[1], 'base64');
+  const oldFirstSheetKey = sha256Hex(canonicalJson(['openai-default', input.listings, target, sha256Hex(firstImage), 'high', {}]));
+  receipt.receipts.forEach((line, i) => { line.logical_request_id = 'cli-triage-' + oldFirstSheetKey + '-chunk-' + (i + 1); });
+  assert.equal((await run()).batch.candidates[0].selection_checks.visual_peers, false);
 });
 
 test('a missing purchase selector blocks bid and demand even with prefabricated metrics and a complete visual and Keepa packet', async t => {
@@ -135,4 +142,84 @@ test('formal assembly rejects a visually excluded ASIN used by a scenario includ
   const scenario = structuredClone(entry.candidate.economics.scenarios[0]);
   entry.candidate.economics.stress_scenarios = [{ ...scenario, id: 'mismatch', price_anchor: { value: 52, target_variant_asin: other } }];
   await assert.rejects(run, /visually excluded.*B0SYNOTH01/i);
+});
+
+test('formal assembly can reject an evidenced low regular price before paid steps, independently of seasonality', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'selection-verified-low-price-'));
+  const store = openSelectionStore(':memory:');
+  t.after(() => { store.close(); rmSync(dir, { recursive: true }); });
+  const asin = 'B0SYNFLO01';
+  const rawFile = 'curve.json';
+  const detailFile = 'detail.json';
+  const prices = [...Array(4).fill(19), ...Array(41).fill(20), 22, ...Array(24).fill(25), ...Array(20).fill(33)];
+  const raw = makeDatedKeepaReceipt({ asin, startDate: '2026-08-31', prices });
+  writeFileSync(join(dir, detailFile), JSON.stringify({ items: [{ asin, price: 33, fulfillment: 'FBA' }] }));
+  const candidate = { id: 'form-synthetic-price', form: 'Synthetic kit', target_child_asin: asin,
+    evidence: [rawFile], screening: { strong_date_dependency: { value: true, unit: 'boolean', evidence: [rawFile] } } };
+  const reference = { value: 20, unit: 'USD', target_variant_asin: asin, matched_spec: true,
+    fulfillment_channel: 'FBA', sales_history_supported: true, supported_price_range: [19, 21], evidence: [rawFile] };
+  async function replay(curve = raw, overrides = {}) {
+    writeFileSync(join(dir, rawFile), JSON.stringify(curve));
+    const source = structuredClone(candidate);
+    source.screening.reference_price_usd = { ...reference, ...overrides };
+    const entry = { candidate: source, raw_receipt_files: [rawFile, detailFile] };
+    const result = await assembleAndCommitLiveBatch({ store, profile, specBaseDir: dir,
+      spec: { as_of_date: '2026-11-28', candidates: [entry] } });
+    return { card: result.batch.candidates[0], score: result.scored.candidates[0] };
+  }
+  const { card, score } = await replay();
+  assert.equal(score.effective_disposition, 'hard_excluded');
+  assert.equal(score.screening.conditions.find(row => row.id === 'reference_price').status, 'fail');
+  assert.equal(score.screening.conditions.find(row => row.id === 'strong_date_dependency').status, 'defer');
+  assert.equal(card.screening.reference_price_usd.value, 20);
+  assert.equal(card.selection_checks.price_band, false);
+  assert.equal(card.selection_checks.price_floor_keepa.upper_bound_usd, 21);
+  const arithmeticMedian = await replay(raw, { value: 21 });
+  assert.equal(arithmeticMedian.card.screening.reference_price_usd.value, 21);
+  assert.equal(arithmeticMedian.score.effective_disposition, 'hard_excluded');
+  const belowFloor = makeDatedKeepaReceipt({ asin, startDate: '2026-08-31',
+    prices: [...Array(30).fill(19), ...Array(40).fill(23), ...Array(20).fill(25)] });
+  const observed = await replay(belowFloor, { value: 25, supported_price_range: [19, 25] });
+  assert.equal(observed.card.screening.reference_price_usd.value, 25);
+  assert.equal(observed.score.effective_disposition, 'hard_excluded');
+  const undated = structuredClone(raw);
+  delete undated.keepa_trend.ts;
+  for (const [curve, override] of [
+    [{ ...raw, asin: 'B0SYNOTH01' }, {}], [undated, {}],
+    [raw, { supported_price_range: [19, 29.99] }], [raw, { supported_price_range: [19, 20.25] }],
+    [raw, { value_range: [19, 33] }], [raw, { supported_price_range: [19, 20] }],
+    [raw, { supported_price_range: [21, 19] }], [raw, { value: 19 }],
+    [makeDatedKeepaReceipt({ asin, startDate: '2026-08-31', prices: [...Array(1).fill(20), ...Array(89).fill(33)] }), {}],
+    [makeDatedKeepaReceipt({ asin, startDate: '2026-08-31', priceUsd: 33 }), { value: 33, supported_price_range: [33, 33] }],
+  ]) {
+    const held = await replay(curve, override);
+    assert.equal(held.score.screening.conditions.find(row => row.id === 'reference_price').status, 'pending');
+    assert.equal(held.card.selection_checks.price_floor_keepa, undefined);
+    assert.equal(held.score.qualification.counts_toward_target, false);
+  }
+});
+
+test('original single CLI image and Terra receipt hashes bind their exact input, account and revision', async t => {
+  const { entry, run } = trial(t);
+  const proof = entry.selection_evidence;
+  const luna = proof.stage1_sheets[0], terra = proof.spec_matches[0];
+  const imageBytes = Buffer.from(luna.sheet_images[0].split(',')[1], 'base64');
+  const triageKey = sha256Hex(canonicalJson(['openai-default', luna.input.listings, luna.input.target_spec,
+    sha256Hex(imageBytes), 'high', {}]));
+  luna.receipt.receipts[0].logical_request_id = 'cli-triage-' + triageKey + '-chunk-1';
+  const prepared = prepareWorkflowTaskRequest('spec-matcher', terra.input);
+  const id = 'cli-task-' + sha256Hex(canonicalJson(['openai-default', 'spec-matcher', prepared.request, false, true]));
+  terra.receipt.receipt.logical_request_id = id;
+  assert.equal((await run()).batch.candidates[0].selection_checks.visual_peers, true);
+  assert.equal(readSelectionWorkflowLine(terra, 'spec-matcher', { form: { ...entry.form, spec_version: 2 } }), null);
+  assert.equal(readSelectionWorkflowLine({ ...terra, account_scope: 'different' }, 'spec-matcher'), null);
+  const otherInput = structuredClone(terra.input);
+  otherInput.peer_listing.title = 'Changed the actual comparison';
+  assert.equal(readSelectionWorkflowLine({ ...terra, input: otherInput }, 'spec-matcher'), null);
+  const custom_id = 'one';
+  const batch = { manifest: { task: 'spec-matcher', items: [{ custom_id, input: terra.input }] }, custom_id,
+    receipt: { reconciliation: { items: [{ custom_id, usable: true, workflow_request_id: id, workflow_result: terra.receipt.result }] } } };
+  assert.equal(readSelectionWorkflowLine(batch, 'spec-matcher'), null);
+  luna.sheet_images[0] = 'data:image/png;base64,' + Buffer.concat([imageBytes, Buffer.from([1])]).toString('base64');
+  assert.equal((await run()).batch.candidates[0].selection_checks.visual_peers, false);
 });

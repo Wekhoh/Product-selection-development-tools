@@ -68,20 +68,29 @@ export function workflowLogicalRequestId(task, input, request, accountScope = 'o
   return 'wf:' + task + ':' + sha256Hex(canonicalJson([accountScope, workflowScope(input), content]));
 }
 
+export function legacyResponseRequestIds(task, input, request, accountScope = 'openai-default') {
+  if (Array.isArray(request.questions) || !legacyWireBindsWorkflow(input, request)) return [];
+  const legacyRequest = task === 'rights-prescreen' ? { ...request, background: true } : request;
+  const ids = [];
+  for (const background of [false, true]) {
+    for (const cleanup of [false, true]) {
+      ids.push('cli-task-' + sha256Hex(canonicalJson([accountScope, task, legacyRequest, background, cleanup])));
+    }
+  }
+  return ids;
+}
+
+export function legacyLunaTriageId({ accountScope = 'openai-default', candidates, input, sheetBytes, detail }) {
+  if (sheetBytes.length > 1) return null;
+  return 'cli-triage-' + sha256Hex(canonicalJson([accountScope, candidates, input.target_spec ?? null,
+    sheetBytes.length ? sha256Hex(sheetBytes[0]) : null, detail, input.gate0_options ?? {}]));
+}
+
 export function findWorkflowAttempt({ ledger, accountScope, task, input, request, legacyIds = [], recoveryAttemptId }) {
   const logicalRequestId = workflowLogicalRequestId(task, input, request, accountScope);
   const knownIds = [logicalRequestId];
-  if (legacyWireBindsWorkflow(input, request)) {
-    knownIds.push(...legacyIds);
-    if (!Array.isArray(request.questions)) {
-      const legacyRequest = task === 'rights-prescreen' ? { ...request, background: true } : request;
-      for (const background of [false, true]) {
-        for (const cleanup of [false, true]) {
-          knownIds.push('cli-task-' + sha256Hex(canonicalJson([accountScope, task, legacyRequest, background, cleanup])));
-        }
-      }
-    }
-  }
+  if (legacyIds.length && legacyWireBindsWorkflow(input, request)) knownIds.push(...legacyIds);
+  knownIds.push(...legacyResponseRequestIds(task, input, request, accountScope));
   if (recoveryAttemptId) {
     const prior = ledger.getAttemptById(recoveryAttemptId, { accountScope });
     if (!prior || !knownIds.includes(prior.logical_request_id)) throw new TypeError('原请求与此任务输入不匹配，无法恢复。');

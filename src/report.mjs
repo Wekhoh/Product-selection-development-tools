@@ -539,7 +539,7 @@ function createReportImagePool(candidates, originals) {
     const pres = object(orig?.presentation);
     if (pres.contact_sheet_data_uri) countRef(pres.contact_sheet_data_uri, 2);
     if (pres.image_data_uri) countRef(pres.image_data_uri, 2);
-    countRef(pres.target_variant_image_data_uri, 2);
+    countRef(imageUri(pres.target_variant_image_data_uri) ?? imageUri(pres.hero_image_data_uri) ?? imageUri(pres.image_data_uri), 2);
     countRef(pres.selected_sku_screenshot_data_uri, 2);
     const concepts = sanitizeR58ConceptImages(resolveR58ConceptImages(cand, orig)) ?? [];
     for (const item of concepts) {
@@ -1793,7 +1793,7 @@ function r59PackagingRedesignAppendix(eligible) {
   if (!eligible.length) return '';
   const sideLabelOf = s => ({ longest: '最长边', median: '次长边', shortest: '最短边' }[s] ?? string(s, '单边'));
   return `<section class="method-section" data-section="packaging-redesign-shortlist" aria-labelledby="pkg-redesign-heading"><h2 id="pkg-redesign-heading" class="sr-only">改包装可救提醒池</h2><details class="quiet-fold batch-context" open><summary>单边压线 ≤10 mm 改包装可救提醒池（${eligible.length} 款 · 原包装主毛利仍如实按 &lt;30% 记录，不计入达标卡）</summary><div class="fold-body"><dl class="kv-rows">${eligible.map(item => {
-    const title = sanitizeTextPaths(string(item.label ?? item.candidate_id ?? item.form_id, '压线可救款式'));
+    const title = (item.historical_only ? '历史留存 · ' : '') + sanitizeTextPaths(string(item.label ?? item.candidate_id ?? item.form_id, '压线可救款式'));
     const origM = finite(item.original_margin) ? `${escape(numberText(item.original_margin * 100))}%` : '未知';
     const trimM = `${escape(numberText(item.redesigned_margin * 100))}%`;
     const sideTxt = typeof item.offending_side_label_zh === 'string' && item.offending_side_label_zh.trim()

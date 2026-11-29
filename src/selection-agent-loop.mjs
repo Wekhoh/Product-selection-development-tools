@@ -7,57 +7,12 @@ import { attachStoreDiscoveryProvenance } from './discovery.mjs';
 import { publishPreparedLiveBatch } from './live-assembly.mjs';
 import { readHandoff, refillReservoir } from './selection-loop-intake.mjs';
 import { investigate } from './selection-loop-investigation.mjs';
+import { buildRunLedger } from './selection-ledger.mjs';
 import { SelectionRunJournal } from './selection-loop-journal.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 
 function disposition({ score }) {
   return score.effective_disposition ?? score.qualification?.mode ?? 'pending_evidence';
-}
-
-function buildLedger(journal, processed, limit) {
-  const records = processed.filter(r => !r.duplicate);
-  const waves = journal.waves().map(row => ({ wave_id: row.wave_id, ...JSON.parse(row.channel_outcomes_json) }));
-  const waveIds = new Set(waves.map(w => w.wave_id));
-  const qualifying = records.filter(r => r.score.qualification.counts_toward_target);
-  const newlyDelivered = qualifying.filter(r =>
-    waveIds.has(JSON.parse(r.claim.merge_provenance_json)[0].wave_id),
-  ).length;
-  const dispositions = {
-    crossing_30pct_interval: 0,
-    packaging_redesign_shortlist: 0,
-    private_mold_reserved: 0,
-    pending_evidence: 0,
-    hard_excluded: 0,
-  };
-  const scratched = waves.flatMap(w =>
-    (w.gate0_skipped ?? []).map(hit => ({ label: hit.label, step: 'Gate 0', reason: hit.reason })),
-  );
-  for (const r of records) {
-    const bucket = disposition(r);
-    if (Object.hasOwn(dispositions, bucket)) dispositions[bucket]++;
-    if (bucket === 'hard_excluded' || bucket === 'deferred') {
-      const failed = (r.score.screening?.conditions ?? []).filter(c => ['fail', 'defer'].includes(c.status));
-      scratched.push({
-        form_id: r.form.form_id,
-        label: r.score.label,
-        step: r.review ? 'Gate 4' : '筛查',
-        reason: failed.map(c => c.reason).join('，') || r.score.qualification.reasons.join('，'),
-        target_goods_cny_for_30pct: r.gate?.target_goods_cny_for_30pct ?? null,
-      });
-    }
-  }
-  return {
-    target: limit,
-    delivered: qualifying.length,
-    new_delivered: newlyDelivered,
-    stock_delivered: qualifying.length - newlyDelivered,
-    inspected: records.length,
-    dispositions,
-    scratched,
-    waves,
-    remaining: journal.db.prepare("SELECT COUNT(*) AS n FROM reservoir_items WHERE status='queued'").get().n,
-    deep_research: journal.store.reservoir.listDeepResearchFolder().length,
-  };
 }
 
 function closeClaim(store, r) {
@@ -196,7 +151,7 @@ export async function runSelectionAgentLoop({
     }
     cursor.claim = null;
     cursor.stepId = 'publish_report';
-    const ledger = buildLedger(journal, processed, limit);
+    const ledger = buildRunLedger(journal, processed, limit);
     const cards = processed.filter(r => !r.duplicate);
     const assembled = cards.map(r => r.prepared);
     const prepared = {
@@ -212,6 +167,7 @@ export async function runSelectionAgentLoop({
         store,
       ),
       storedNotesByFormId: new Map(assembled.flatMap(p => [...p.storedNotesByFormId])),
+      reviewFilesByCandidateId: new Map(assembled.flatMap(p => [...p.reviewFilesByCandidateId])),
       storedPackagingShortlist: assembled.flatMap(p => p.storedPackagingShortlist),
       verifiedRawAsinCount: assembled.reduce((sum, p) => sum + p.verifiedRawAsinCount, 0),
     };

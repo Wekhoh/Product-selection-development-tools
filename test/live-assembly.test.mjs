@@ -34,6 +34,49 @@ function runSyntheticBatch(store, entries, options = {}) {
     spec: { as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: entries }, ...options });
 }
 
+test('the assembled batch retains its explicit delivery ledger for a later read-only export', async () => {
+  await withTempDirAsync('explicit-selection-ledger-', async dir => {
+    const db = join(dir, 'selection.sqlite'), output = join(dir, 'report'), batchOutPath = join(dir, 'batch.json');
+    const store = openSelectionStore(db);
+    const selectionLedger = { target: 7, delivered: 0, inspected: 1, new_delivered: 0, stock_delivered: 0,
+      remaining: 3, deep_research: 1, dispositions: { pending_evidence: 1 }, waves: [], scratched: [] };
+    try {
+      const entry = syntheticEntry('explicit-ledger');
+      const fixtures = JSON.parse(readFileSync('fixtures/terra-real-redacted.json'));
+      entry.return_cause_diagnosis = { ...fixtures.return_cause_saddened_to_return.raw_model_output, form_id: entry.candidate.id };
+      entry.factory_inquiry_1688 = { ...fixtures.factory_inquiry_negated_freight_excluded.raw_model_output, form_id: entry.candidate.id };
+      entry.patent_visual_comparisons = [{ form_id: entry.candidate.id, patent_id: 'USD900001S1', verdict: 'insufficient_figures_needs_check' }];
+      const assembled = await runSyntheticBatch(store, [entry], { batchId: 'confirmed-batch', batchOutPath,
+        reportDir: output, selectionLedger });
+      const saved = JSON.parse(readFileSync(batchOutPath));
+      assert.equal(saved.batch_id, 'confirmed-batch');
+      assert.deepEqual(saved.selection_ledger, selectionLedger);
+      const replayArgs = ['export-report', '--db', db, '--batch', batchOutPath, '--output', join(dir, 'copy'),
+        '--profile', 'docs/design/reference-profile.r59.draft.json'];
+      const replay = await runCliMem(replayArgs);
+      assert.equal(replay.code, 0, replay.stderr);
+      const mirror = JSON.parse(readFileSync(join(dir, 'copy', 'result.json')));
+      assert.deepEqual(mirror.selection_ledger, selectionLedger);
+      for (const key of ['return_cause_diagnosis', 'factory_inquiry_1688', 'patent_visual_comparisons']) {
+        assert.ok(assembled.scored.candidates[0][key], key);
+        assert.deepEqual(mirror.candidates[0][key], assembled.scored.candidates[0][key], key);
+      }
+      assert.deepEqual(readFileSync(join(dir, 'copy', 'result.json')), readFileSync(join(output, 'result.json')));
+      assert.deepEqual(readFileSync(join(dir, 'copy', 'index.html')), readFileSync(join(output, 'index.html')));
+      delete saved.selection_ledger;
+      writeFileSync(batchOutPath, JSON.stringify(saved));
+      store.db.prepare(`INSERT INTO selection_runs(batch_id,as_of_date,target,status,report_dir,delivery_json,updated_at)
+        VALUES(?, '2026-11-28', 7, 'complete', ?, ?, '2026-11-28')`).run(saved.batch_id, output,
+        JSON.stringify({ selection_ledger: selectionLedger, outputs: { 'result.json': assembled.result_sha256 } }));
+      assert.equal((await runCliMem(replayArgs)).code, 0);
+      assert.deepEqual(JSON.parse(readFileSync(join(dir, 'copy', 'result.json'))).selection_ledger, selectionLedger);
+      writeFileSync(join(output, 'result.json'), '{}');
+      assert.equal((await runCliMem(replayArgs)).code, 0);
+      assert.equal(JSON.parse(readFileSync(join(dir, 'copy', 'result.json'))).selection_ledger.mode, 'assembly');
+    } finally { store.close(); }
+  });
+});
+
 test('a retained form replays its verified specification revision into an empty database', async t => {
   const existing = openSelectionStore(':memory:');
   const empty = openSelectionStore(':memory:');
@@ -129,6 +172,50 @@ test('live assembly uses inline and file-backed review judge receipts under both
   }
 });
 
+test('a private batch export rereads each review image before checking its saved execution receipt', async () => {
+  await withTempDirAsync('assembly-review-export-', async dir => {
+    const dbPath = join(dir, 'selection.sqlite');
+    const batchOutPath = join(dir, 'snapshots', 'batch.json');
+    const store = openSelectionStore(dbPath);
+    const entries = [];
+    try {
+      for (const id of ['first', 'second']) {
+        const entry = syntheticEntry(id);
+        entry.form = { form_id: id, label: id, buyer_task: 'Store samples',
+          saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] };
+        const form = store.upsertCandidateForm(entry.form).form;
+        const bytes = Buffer.concat([Buffer.from(TINY_PNG_B64, 'base64'), Buffer.from(id)]);
+        const file = `private-${id}.png`;
+        writeFileSync(join(dir, file), bytes);
+        entry.evidence_review_attachment_files = [file];
+        entry.evidence_review = { candidate_id: id, form_spec_sha256: form.spec_sha256, status: 'ready',
+          receipt_sha256: sha256Hex(id), attachment_sha256s: [sha256Hex(bytes)] };
+        entries.push(entry);
+      }
+      await runSyntheticBatch(store, entries, { specBaseDir: dir, batchOutPath, reportDir: join(dir, 'original') });
+    } finally { store.close(); }
+    const args = ['export-report', '--db', dbPath, '--batch', batchOutPath, '--output', join(dir, 'report'),
+      '--profile', 'docs/design/reference-profile.r59.draft.json'];
+    const verified = [];
+    const hooks = { verifyReceiptFn: envelope => {
+      verified.push(envelope.candidate_id);
+      return { verified: false, reason: 'Synthetic input lacks an execution receipt.' };
+    } };
+    const first = await runCliMem(args, hooks);
+    assert.equal(first.code, 0, first.stderr);
+    assert.deepEqual(verified.sort(), ['first', 'second'], 'both intact images reached the execution-receipt verifier');
+    for (const name of ['result.json', 'index.html', 'receipt.json']) {
+      assert.doesNotMatch(readFileSync(join(dir, 'report', name), 'utf8'), /private-(?:first|second)\.png/);
+    }
+    writeFileSync(join(dir, 'private-first.png'), readFileSync(join(dir, 'private-second.png')));
+    verified.length = 0;
+    const changed = await runCliMem(args, hooks);
+    assert.equal(changed.code, 0, changed.stderr);
+    assert.deepEqual(verified, ['second'], 'replacing one image does not invalidate its neighbouring card');
+    assert.match(readFileSync(join(dir, 'report', 'index.html'), 'utf8'), /matching current per-candidate attachment digests/);
+  });
+});
+
 test('provider receipts reconcile historical units by content, including explicit zero and missing billing', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'billing-'));
   const store = openSelectionStore(':memory:');
@@ -186,7 +273,12 @@ test('discovery replays bind leads to original byte-verified request IDs and acc
       untouched = store.getAttempt('other-scope-proxy');
       store.upsertRawLead(lead);
     }
-    await run(store);
+    const assembly = await run(store);
+    assert.equal(assembly.scored.selection_ledger.mode, 'assembly');
+    assert.equal(assembly.scored.selection_ledger.inspected, 1);
+    assert.deepEqual(assembly.scored.selection_ledger.waves, [{ directions: {
+      1: 'has_leads', 2: 'not_scheduled', 3: 'not_scheduled', 4: 'not_scheduled', 5: 'not_scheduled',
+    } }]);
     const original = store.getAttempt(source.attempt_id);
     assert.equal(original.payload_sha256, source.payload_sha256);
     assert.equal(original.sif_units, hasProxy ? 0 : 3);
@@ -392,6 +484,8 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
     const reportDir = join(tmpDir, 'report');
     const batchOutPath = join(tmpDir, 'assembled.batch.json');
     const specPath = join(tmpDir, 'live-spec.json');
+    const photo = Buffer.from(TINY_PNG_B64, 'base64');
+    writeFileSync(join(tmpDir, 'exhibit.png'), photo);
     const rawSsReceiptPath = join(tmpDir, 'raw-ss-tote.json');
     writeFileSync(rawSsReceiptPath, JSON.stringify({
       billing: { chargedUnits: 1, remainingUnits: 450 },
@@ -422,6 +516,7 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
         {
           candidate: candTote,
           ...toteProof,
+          target_variant_main_image: { asin: 'B0SYNTOTE1', file: 'exhibit.png', sha256: sha256Hex(photo) },
           raw_receipt_files: ['raw-ss-tote.json', ...toteProof.raw_receipt_files],
           form: {
             form_id: 'form-syn-tote',
@@ -438,7 +533,7 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
             observed_at: '2026-11-28',
             disposition: 'product',
           }],
-          quotes_1688: [verifiedQuote],
+          quotes_1688: [{ ...verifiedQuote, redacted_screenshot_path: 'exhibit.png', redacted_webp_sha256: sha256Hex(photo) }],
           scenario_builders: [
             {
               id: 'sc-tote-3999',
@@ -528,6 +623,17 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
       { stdout: { write: s => { cliOut += s; } }, stderr: { write: s => { cliErr += s; } } },
     );
     assert.equal(code, 0, cliErr || cliOut);
+
+    const firstReceipt = JSON.parse(readFileSync(join(reportDir, 'receipt.json')));
+    const mirrorDir = join(tmpDir, 'mirror');
+    const mirrored = await runCliMem(['export-report', '--db', dbPath, '--batch', batchOutPath, '--output', mirrorDir,
+      '--profile', 'docs/design/reference-profile.r59.draft.json', '--verify-result', firstReceipt.result_sha256,
+      '--verify-html', firstReceipt.html_sha256]);
+    assert.equal(mirrored.code, 0, mirrored.stderr);
+    const mirroredHtml = readFileSync(join(mirrorDir, 'index.html'), 'utf8');
+    assert.match(mirroredHtml, /亚马逊目标变体主图/);
+    assert.match(mirroredHtml, /1688 选定规格与百套结算截图/);
+    assert.ok(mirroredHtml.includes(TINY_PNG_B64));
 
     const reportResult = JSON.parse(readFileSync(join(reportDir, 'result.json'), 'utf8'));
     const toteScored = reportResult.candidates.find(c => c.candidate_id === 'form-syn-tote');

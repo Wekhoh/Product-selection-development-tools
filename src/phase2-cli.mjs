@@ -14,7 +14,8 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { includeStoredPackagingShortlist } from './selection-holds.mjs';
+import { attachAssemblyLedger } from './selection-ledger.mjs';
+import { readExportReviewImages } from './review-attachments.mjs';
 import { pruneLocal } from './cli/prune-local.mjs';
 import { parseArgs } from 'node:util';
 import { BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from './business-thresholds.mjs';
@@ -68,6 +69,7 @@ import {
   build1688SearchRankingDecisionsRequests,
   currentMonthUtc,
   executeIdempotentTask,
+  legacyLunaTriageId,
   workflowScope,
   fetchPublicUsDesignPatentDrawings,
   inspectLegacyAutopilotBudget,
@@ -637,6 +639,7 @@ function enrichBatchAndResultFromStore(boundBatch, store, options = {}) {
   const effectiveFeeSnapshot = feeTableSnapshot ?? (profile ? getFba2027RateTableSnapshot({ profileRevision: effectiveRevForSnap }) : null);
 
   const notesByFormId = new Map();
+  const hasEvaluations = store._hasTable('evaluations');
   if (Array.isArray(boundBatch?.candidates)) {
     for (const cand of boundBatch.candidates) {
       if (!cand?.id) continue;
@@ -671,7 +674,7 @@ function enrichBatchAndResultFromStore(boundBatch, store, options = {}) {
           attachGate1APriceCliffStress(cand, JSON.parse(form.gate1a_result_json));
         } catch { /* ignore malformed historical JSON */ }
       }
-      const evals = store.getEvaluationsForForm(cand.id);
+      const evals = hasEvaluations ? store.getEvaluationsForForm(cand.id) : [];
 
       let expectedBundleSha = null;
       if (form?.spec_sha256 && profile && effectiveFeeSnapshot) {
@@ -833,35 +836,12 @@ function enrichBatchAndResultFromStore(boundBatch, store, options = {}) {
       }
     }
   }
-  const shortlistForms = store.db.prepare(`
-    SELECT form_id, lifecycle_status, spec_sha256, label, gate1a_result_json, gate1b_result_json, negotiation_shortlist_json
-    FROM candidate_forms
-    WHERE negotiation_shortlist_json IS NOT NULL
-    ORDER BY form_id ASC
-  `).all();
-  const storedShortlist = [];
-  for (const row of shortlistForms) {
-    // Only Gate 1B economically rejected forms where all scenarios fell below 30% may enter negotiation_shortlist;
-    // 30%-crossing / gate1b_pending forms never enter the shortlist.
-    if (!qualifiesForEconomicShortlist(row)) continue;
-    try {
-      const neg = JSON.parse(row.negotiation_shortlist_json);
-      const disc = neg?.required_discount_fraction ?? neg?.required_reduction_fraction;
-      if (neg && neg.eligible === true && typeof disc === 'number' && Number.isFinite(disc) && disc > 0 && disc <= 0.12) {
-        storedShortlist.push({
-          ...neg,
-          form_id: row.form_id,
-          label: row.label,
-        });
-      }
-    } catch { /* ignore */ }
-  }
-  const packagingForms = store.db.prepare(`
+  const packagingForms = store._tableColumns('candidate_forms').has('packaging_redesign_shortlist_json') ? store.db.prepare(`
     SELECT form_id, lifecycle_status, spec_sha256, label, gate1a_result_json, gate1b_result_json, packaging_redesign_shortlist_json
     FROM candidate_forms
     WHERE packaging_redesign_shortlist_json IS NOT NULL
     ORDER BY form_id ASC
-  `).all();
+  `).all() : [];
   const storedPackagingShortlist = [];
   for (const row of packagingForms) {
     if (!qualifiesForEconomicShortlist(row, { allowPackagingHold: true })) continue;
@@ -885,11 +865,12 @@ function enrichBatchAndResultFromStore(boundBatch, store, options = {}) {
           trimmed_margin: trimM,
           form_id: row.form_id,
           label: row.label,
+          spec_sha256: row.spec_sha256,
         });
       }
     } catch { /* ignore */ }
   }
-  return { notesByFormId, storedShortlist, storedPackagingShortlist };
+  return { notesByFormId, storedPackagingShortlist };
 }
 
 function runPythonContactSheet({ inputPath, outputPath, manifestOut, title, offline, mode, cols, rows }) {
@@ -1147,8 +1128,7 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
         ...row, candidate_id: row.candidate_id ?? row.asin ?? row.id,
         ...(sheet ? { tile_index: row.tile_index ?? row.idx ?? (i % MAX_CONTACT_SHEET_TILES) + 1 } : {}),
       }));
-      const legacyTriageId = 'cli-triage-' + sha256Hex(canonicalJson([accountScope, candidates, input.target_spec ?? null,
-        sheetBytes.length ? sha256Hex(sheetBytes[0]) : null, detail, input.gate0_options ?? {}]));
+      const legacyTriageId = legacyLunaTriageId({ accountScope, candidates, input, sheetBytes, detail });
       receipts = [];
       const triage = await runOptionalStage12LunaTriage({ enabled: true, client, policy, candidates,
         decisionExecutor: async (request, index) => {
@@ -2267,11 +2247,15 @@ export async function runPhase2Cli(
     const openReadOnly = (isReadOnlyCmd || (command === 'export-report' && existsSync(dbPath))) && dbPath !== ':memory:';
     const reconcileOnOpen = command === 'init' && values['reconcile-crashed'] === true;
 
-    const store = openSelectionStore(dbPath, {
+    let store = openSelectionStore(dbPath, {
       readOnly: openReadOnly,
       reconcileOnOpen,
     });
     try {
+      if (command === 'export-report' && openReadOnly && !store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").get()) {
+        store.close();
+        store = openSelectionStore(':memory:');
+      }
       if (command === 'repair-evaluation-bindings') {
         const profile = await readJsonFileSafe(values.profile ?? DEFAULT_R59_PROFILE_PATH, '评分配置文件');
         const summary = repairEvaluationBindings(store.db, resolve(requireOption(values.input, 'input')), profile, { dryRun: !!values['dry-run'] });
@@ -2407,31 +2391,9 @@ export async function runPhase2Cli(
         const discoveryBundle = discoveryPath ? await readJsonFileSafe(discoveryPath, '发现记录文件') : null;
         const manifest = discoveryBundle ? prepareDiscovery(discoveryBundle.pool, discoveryBundle.decisions) : null;
         const withManifest = manifest ? attachDiscovery(batch, manifest) : structuredClone(batch);
-        const rawImageArgs = values.image ?? [];
-        const candCount = Array.isArray(withManifest?.candidates) ? withManifest.candidates.length : 0;
-        const exportImagePaths = [];
-        const attachmentShasByCandidateId = new Map();
-        let singleCandShas = null;
-        for (const rawArg of rawImageArgs) {
-          const kvMatch = /^([A-Za-z0-9._-]+)=(.+)$/.exec(String(rawArg));
-          if (kvMatch) {
-            const cid = kvMatch[1];
-            const absImg = resolve(kvMatch[2]);
-            exportImagePaths.push(absImg);
-            const list = attachmentShasByCandidateId.get(cid) ?? [];
-            list.push(sha256Hex(readFileSync(absImg)));
-            attachmentShasByCandidateId.set(cid, list);
-          } else {
-            if (candCount > 1) {
-              throw new Phase2CliError('多候选批次导出时，--image 必须采用 <candidate_id>=<文件路径> 逐卡绑定附件。');
-            }
-            const absImg = resolve(rawArg);
-            exportImagePaths.push(absImg);
-            singleCandShas = singleCandShas ?? [];
-            singleCandShas.push(sha256Hex(readFileSync(absImg)));
-          }
-        }
-        const boundBatch = attachStoreDiscoveryProvenance(withManifest, store);
+        const { attachmentShasByCandidateId, exportImagePaths } = readExportReviewImages(withManifest, batchPath, values.image ?? []);
+        const boundBatch = store._hasTable('raw_leads') && store._hasTable('lead_form_links')
+          ? attachStoreDiscoveryProvenance(withManifest, store) : withManifest;
         const testReceiptStoreDir = typeof testHooks?.codexReceiptDir === 'string'
           ? resolve(testHooks.codexReceiptDir)
           : (typeof testHooks?.reportOptions?.receiptStoreDir === 'string' ? resolve(testHooks.reportOptions.receiptStoreDir) : null);
@@ -2450,24 +2412,18 @@ export async function runPhase2Cli(
           expectedFormSpecSha256: opts?.currentFormSpecSha256 ?? null,
           expectedCandidateId: opts?.expectedCandidateId ?? null,
         });
-        const { notesByFormId, storedShortlist, storedPackagingShortlist } = enrichBatchAndResultFromStore(boundBatch, store, {
+        const { notesByFormId, storedPackagingShortlist } = enrichBatchAndResultFromStore(boundBatch, store, {
           profileRevision: profile.revision,
           profile,
           manifest,
           expectedHtmlSha256: values['verify-html'] ?? null,
-          currentAttachmentSha256s: singleCandShas,
-          attachmentShasByCandidateId: attachmentShasByCandidateId.size > 0 ? attachmentShasByCandidateId : null,
+          attachmentShasByCandidateId,
           verifyReceiptFn: typeof testHooks?.verifyReceiptFn === 'function' ? testHooks.verifyReceiptFn : defaultVerifyReceiptFn,
         });
         const scoredResult = scoreBatch(boundBatch, profile);
         if (manifest) scoredResult.discovery = { ...manifest, summary: boundBatch.discovery_summary };
-        if (notesByFormId.size > 0 && Array.isArray(scoredResult.candidates)) {
-          for (const sc of scoredResult.candidates) {
-            const notes = notesByFormId.get(sc.candidate_id || sc.id);
-            if (notes && notes.length > 0) sc.review_notes = notes;
-          }
-        }
-        includeStoredPackagingShortlist(scoredResult, storedPackagingShortlist);
+        attachAssemblyLedger(scoredResult, { store, batch: boundBatch, batchId: values['batch-id'] ?? batch.batch_id,
+          storedPackagingShortlist, storedNotesByFormId: notesByFormId });
 
         const resultBytes = serializeRedactedResultBytes(scoredResult);
         const htmlBytes = Buffer.from(renderReport(scoredResult, boundBatch, reportRenderOpts), 'utf8');

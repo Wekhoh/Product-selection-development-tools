@@ -1083,8 +1083,15 @@ export function resolveCandidateReferenceAsOfDate(cand, fallbackDate = null) {
   return observedDates.length > 0 ? observedDates.sort().at(-1) : null;
 }
 
+function pricesMatchWithHardBoundaries(observedUsd, declaredUsd, tol = 0.05) {
+  if (!finite(observedUsd) || !finite(declaredUsd) || Math.abs(observedUsd - declaredUsd) > tol) return false;
+  const minFloor = BUSINESS_THRESHOLDS.minimum_reference_price_usd;
+  return (observedUsd < minFloor) === (declaredUsd < minFloor) && priceBand2027(observedUsd) === priceBand2027(declaredUsd);
+}
+
 function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
   candPayloads = [],
+  verifiedLowRegularPrice = null,
   extraVerifiedAsins = [],
   allowSyntheticIds = false,
   effectiveRev = 59,
@@ -1139,16 +1146,12 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
     const observedPrices = reconciledRef.observed_prices_usd;
     const listOnlyPrices = reconciledRef.list_prices_usd;
     const hasAnyPriceProvenance = observedPrices.length > 0 || listOnlyPrices.length > 0;
-    const pricesMatchWithHardBoundaries = (observedUsd, declaredUsd, tol = 0.05) => {
-      if (!finite(observedUsd) || !finite(declaredUsd) || Math.abs(observedUsd - declaredUsd) > tol) return false;
-      const minFloor = BUSINESS_THRESHOLDS.minimum_reference_price_usd;
-      if ((observedUsd < minFloor) !== (declaredUsd < minFloor)) return false;
-      if (priceBand2027(observedUsd) !== priceBand2027(declaredUsd)) return false;
-      return true;
-    };
     if (refPriceScalar !== null && (refPrice.matched_spec === true || (hasAnyPriceProvenance && refPrice.allow_unobserved_derived_price !== true))) {
       const matched = observedPrices.some(p => pricesMatchWithHardBoundaries(p, refPriceScalar));
-      if (!matched) {
+      const matchedLowMedian = verifiedLowRegularPrice?.target_variant_asin === targetAsin &&
+        verifiedLowRegularPrice.regular_median_usd === refPriceScalar &&
+        verifiedLowRegularPrice.upper_bound_usd < BUSINESS_THRESHOLDS.minimum_reference_price_usd;
+      if (!matched && !matchedLowMedian) {
         const matchedListOnly = listOnlyPrices.some(p => Math.abs(p - refPriceScalar) <= 0.05);
         throw new TypeError(
           matchedListOnly
@@ -1163,13 +1166,6 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
   // Blocks un-evidenced prices ($89.99), value_range / mega-bundle hijacking ($289.99), cross-category detail batch quantiles ($64.69),
   // free-text prose wall-mount notes ($49.99), AND excluded_different_task ASIN hijacking.
   if (!allowSyntheticIds) {
-    const pricesMatchWithHardBoundaries = (observedUsd, declaredUsd, tol = 0.05) => {
-      if (!finite(observedUsd) || !finite(declaredUsd) || Math.abs(observedUsd - declaredUsd) > tol) return false;
-      const minFloor = BUSINESS_THRESHOLDS.minimum_reference_price_usd;
-      if ((observedUsd < minFloor) !== (declaredUsd < minFloor)) return false;
-      if (priceBand2027(observedUsd) !== priceBand2027(declaredUsd)) return false;
-      return true;
-    };
     const targetAsinNorm = nonemptyStr(refPrice?.target_variant_asin)
       ? refPrice.target_variant_asin.trim().toUpperCase()
       : null;
@@ -2778,6 +2774,7 @@ export function ingestTrialSpecification(spec, profile, {
         ? new Set()
         : assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
             candPayloads,
+            verifiedLowRegularPrice: proof?.verifiedLowRegularPrice,
             extraVerifiedAsins: entry.verified_asins ?? [],
             allowSyntheticIds: allowSynthetic,
             effectiveRev,

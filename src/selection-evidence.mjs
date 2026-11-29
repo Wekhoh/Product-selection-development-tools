@@ -5,7 +5,8 @@ import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
 import { isFailedOrEmptyRawReceipt, parseMcpReceiptText, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
 import { extractSifThreeTierBidPlan, normalizeQueryKey } from './adapters/sif.mjs';
-import { workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
+import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
+  workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import {
   buildStage1DecisionsRequests, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
   prepareWorkflowTaskRequest, WORKFLOW_RESPONSES_TASKS,
@@ -65,7 +66,9 @@ export function readSelectionWorkflowLine(packet, task, { form = null, waveId = 
   }
   if (!input || !result || (form && !matchesForm(input, form)) || (waveId && input.wave_id !== waveId)) return null;
   const prepared = prepareWorkflowTaskRequest(task, input, options);
-  if (requestId !== workflowLogicalRequestId(task, prepared.input, prepared.request, packet.account_scope)) return null;
+  if (requestId !== workflowLogicalRequestId(task, prepared.input, prepared.request, packet.account_scope) &&
+      (packet.custom_id != null || typeof requestId !== 'string' || !requestId.startsWith('cli-task-') ||
+       !legacyResponseRequestIds(task, prepared.input, prepared.request, packet.account_scope).includes(requestId))) return null;
   // These receipts contain derived provenance fields. Recompute them from the
   // original input; only the actual provider schema belongs in the parser.
   const wire = result.output ?? wireFields(result, WORKFLOW_RESPONSES_TASKS[task].schema);
@@ -84,8 +87,14 @@ export function boundContactSheets(packet, input, listings, receipt, baseDir, { 
     ...(images.length > 1 ? { contactSheetDataUrls: images } : { contactSheetDataUrl: images[0] ?? null }) });
   return requests.length === receipt.receipts?.length && requests.every((request, i) => {
     const row = receipt.receipts[i];
-    return row?.status === 'completed' && row.content_status === 'usable' &&
-      row.logical_request_id === workflowLogicalRequestId('luna-triage', input, request, packet.account_scope);
+    if (row?.status !== 'completed' || row.content_status !== 'usable') return false;
+    if (row.logical_request_id === workflowLogicalRequestId('luna-triage', input, request, packet.account_scope)) return true;
+    if (typeof row.logical_request_id !== 'string' || !row.logical_request_id.startsWith('cli-triage-') ||
+        images.length > 1 || !legacyWireBindsWorkflow(input, request) ||
+        (images.length && !images[0].startsWith('data:image/png;base64,'))) return false;
+    const legacyId = legacyLunaTriageId({ accountScope: packet.account_scope, candidates, input, detail: packet.detail ?? 'high',
+      sheetBytes: images.map(url => Buffer.from(url.slice('data:image/png;base64,'.length), 'base64')) });
+    return row.logical_request_id === legacyId + '-chunk-' + (i + 1);
   });
 }
 
@@ -167,6 +176,7 @@ export function readSelectionEvidence(entry, form, baseDir) {
   const demand = buildVerifiedComparableDemandMetric({ ...entry.demand_pages, pages, page_files: [],
     excluded_asins: rows.filter(row => !peers.selected.has(asinOf(row.asin))).map(row => row.asin), baseDir });
   return { main, bids: selectedBids(main, entry), demand, peers, q31: completeLeafPage(entry, baseDir),
+    target_child_asin: form.target_child_asin ?? (entry.candidate ?? entry).target_child_asin,
     listings: rows.filter(row => peers.selected.has(asinOf(row.asin))) };
 }
 
@@ -215,6 +225,32 @@ function matchesObservedPrice(peer, price) {
   if (!peer || !finite(price)) return false;
   return [peer.keepa_steady_reference?.price_usd, peer.net_price_usd].some(value =>
     finite(value) && Math.round(value * 100) === Math.round(price * 100));
+}
+
+// This evidence can stop a low-price specification before paid research. It
+// cannot establish a positive comparable cohort, admissible margin or score.
+function verifiedLowRegularPrice(ref, targetAsin, history, ranges) {
+  const floor = BUSINESS_THRESHOLDS.minimum_reference_price_usd;
+  const asin = asinOf(ref?.target_variant_asin);
+  if (!asin || (targetAsin && asinOf(targetAsin) !== asin) || ref.unit !== 'USD' ||
+      ref.matched_spec !== true || ref.fulfillment_channel !== 'FBA' || ref.sales_history_supported !== true ||
+      ref.supported === false || ref.material_conflict === true || !finite(ref.value) || ref.value >= floor) return null;
+  const window = history?.window_90d;
+  // regular_median_usd is emitted by the Keepa parser only for a dated, full
+  // trailing window with an established regular-price series.
+  const median = history?.regular_median_usd;
+  const plateau = history?.dominant_plateau_usd;
+  if (history?.asin !== asin || !history.has_timestamps || !window || !finite(median) || median >= floor ||
+      !finite(plateau) || plateau >= floor) return null;
+  const observed = new Set(window.runs.map(run => run.value).filter(finite));
+  observed.add(median);
+  if (!observed.has(plateau) || !observed.has(ref.value)) return null;
+  if (ref.value !== median && ref.value !== plateau && [...observed].some(price => price >= floor)) return null;
+  const regularUpper = Math.max(median, plateau);
+  if (!ranges.every(range => Array.isArray(range) && range.length === 2 && observed.has(range[0]) &&
+      observed.has(range[1]) && range[0] <= Math.min(median, plateau) && range[1] >= regularUpper && range[1] < floor)) return null;
+  return { target_variant_asin: asin, regular_median_usd: median, dominant_plateau_usd: plateau,
+    upper_bound_usd: Math.max(ref.value, regularUpper, ...ranges.map(range => range[1])), from: window.from, through: window.through };
 }
 
 export function deriveSelectionReference(candidate, proof, target) {
@@ -293,11 +329,24 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
     (band?.keepa_dated_90d_verified === true || band?.all_under_90d_blue_ocean === true);
   const bandPoints = new Set([...peers.values()].map(row => row.net_price_usd));
   for (const name of ['p25_usd', 'p50_usd', 'p75_usd']) bandPoints.add(band?.band?.[name]);
-  const referenceBound = hasPricing && matchesObservedPrice(refPeer, ref?.value ?? ref?.value_range?.[0]);
-  if (hasPricing && refPeer && finite(ref.value) && !referenceBound) {
+  const ranges = [ref?.value_range, ref?.supported_price_range].filter(range => range != null);
+  const floor = BUSINESS_THRESHOLDS.minimum_reference_price_usd;
+  const validRanges = ranges.every(range => Array.isArray(range) && range.length === 2 &&
+    range.every(value => finite(value) && value > 0) && range[0] <= range[1] &&
+    (!finite(ref.value) || (range[0] <= ref.value && ref.value <= range[1])));
+  const straddlesFloor = ranges.some(range => range[0] < floor && range[1] >= floor) ||
+    (finite(ref?.value) && ref.value < floor && [...peers.values()].some(peer => peer.net_price_usd >= floor));
+  const referenceMatched = hasPricing && matchesObservedPrice(refPeer, ref?.value ?? ref?.value_range?.[0]);
+  const referenceBound = referenceMatched && validRanges && !straddlesFloor;
+  const lowPrice = validRanges && !straddlesFloor && !referenceBound &&
+    verifiedLowRegularPrice(ref, proof.target_child_asin, keepaByAsin.get(refAsin), ranges);
+  proof.verifiedLowRegularPrice = lowPrice || null;
+  if (lowPrice) checks.price_floor_keepa = lowPrice;
+  else delete checks.price_floor_keepa;
+  if (hasPricing && refPeer && finite(ref.value) && !referenceMatched && !lowPrice) {
     throw new TypeError('Reference price is not derived from the retained Keepa peer ' + refAsin + '.');
   }
-  for (const point of [...(ref?.value_range ?? []), ...(ref?.supported_price_range ?? [])]) {
+  for (const point of ranges.flat()) {
     if (hasPricing && !bandPoints.has(point)) throw new TypeError('Price interval is not derived from the retained Keepa peers.');
   }
   const periods = [candidate.economics, ...(candidate.economics?.operating_periods ?? [])].filter(Boolean);
@@ -336,8 +385,8 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
   };
   const allQuotesBound = quoteIds.size > 0 && periods.every(period => (period.scenarios ?? []).every(quoteBound));
   if (!referenceBound || unpriced.size || !calibrated || !allQuotesBound || !hasReturnReceipt) {
-    const priceGap = '缺少同款验图和原始价格依据。';
-    if (!referenceBound && ref) {
+    const priceGap = straddlesFloor ? '同规格价格区间跨过售价门槛，需拆分或复核价格。' : '缺少同款验图和原始价格依据。';
+    if (!referenceBound && !lowPrice && ref) {
       candidate.screening.reference_price_usd = { ...ref, value: null, value_range: null, matched_spec: false, reason: priceGap };
     }
     for (const period of periods) {

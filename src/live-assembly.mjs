@@ -1,19 +1,9 @@
 import { buildVerifiedComparableDemandMetric } from './comparable-demand.mjs';
 export { buildVerifiedComparableDemandMetric };
 /**
- * Canonical live-batch assembly, preflight & single-pass store-commit pipeline (`src/live-assembly.mjs`).
- *
- * Replaces ad-hoc `.local/trials/` shadow scripts with one tested canonical `src/` entrypoint that:
- *  1. Computes steady-state Kaiqi nationwide headhaul (`>= 5` cartons `$0` placement + `¥10.0/kg` base + `¥1/kg` bond)
- *     using max(actual weight, volumetric `L_cm * W_cm * H_cm / 6000`) via `computeHeadhaulWithA4Rules` (`fba-calculator.mjs`);
- *  2. Enforces single-factory complete-kit verification (unverified/incomplete accessories stay `pending` / `rejected_spec`
- *     with `actual_complete_sets: 0`) and `expires_at: null` whenever no explicit supplier validity date was stated;
- *  3. Enforces exact SellerSprite / SIF CPC bounds (forbidding synthetic `±25%` bid fabrication) and full-page
- *     comparable-only demand deduplication (`hasMore === true` stays unsupported `pending`);
- *  4. Hard-blocks `< 30%` Gate-1B eliminated candidates before dispatching any paid post-Gate-1B OpenAI task;
- *  5. Routes through `ingestTrialSpecification` (`raw-ingest.mjs`) + `applyPeerComparabilityRulings` (`pipeline.mjs`),
- *     then runs ONE single `scoreBatch` feeding BOTH `report/{result.json, index.html, receipt.json}` (email-redacted)
- *     AND SQLite (`evaluations` + `calibration_tracking` preserving `owner_confirmed` rows) with zero margin divergence.
+ * Bind raw receipts and factory quotes to their candidate specifications before scoring.
+ * Incomplete kits keep zero verified sets. Their photos remain available for inspection.
+ * A single scoreBatch result feeds SQLite evaluations, calibration tracking and the report.
  */
 import { mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
@@ -22,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { inspectMcpReceiptBilling, parseMcpReceiptText, unwrapMcpEnvelope } from './adapters/index.mjs';
 import { assertNoRawPii, containsSecretToken, invalid1688ReadbackField, redactRawEmails, serializeRedactedResultBytes } from './contracts.mjs';
-import { validateImageAttachments, verifySavedCodexReceipt } from './openai/codex-runner.mjs';
+import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { attachStoreDiscoveryProvenance } from './discovery.mjs';
 import { evaluationSpecification, qualifyingPresentationSpecs } from './candidate-specification.mjs';
 import { calculateEconomics, collectionFromDisbursement, netReferral } from './economics.mjs';
@@ -39,9 +29,11 @@ import {
 import { applyPeerComparabilityRulings } from './pipeline.mjs';
 import { deriveSelectionPricing, ingestTrialSpecification, resolveCandidateReferenceAsOfDate } from './raw-ingest.mjs';
 import { observedCategoryReturn } from './adapters/category-return.mjs';
-import { assertNoVisuallyExcludedScenarios, deriveSelectionReference, readSelectionEvidence, selectionScenarioInputs, verifiedSelectionQuote } from './selection-evidence.mjs';
-import { includeStoredPackagingShortlist, recordSelectionLifecycle } from './selection-holds.mjs';
-import { attachSelectionPresentation } from './selection-presentation.mjs';
+import { assertNoVisuallyExcludedScenarios, deriveSelectionReference, readSelectionEvidence, readSelectionWorkflowLine, selectionScenarioInputs, verifiedSelectionQuote } from './selection-evidence.mjs';
+import { recordSelectionLifecycle } from './selection-holds.mjs';
+import { attachAssemblyLedger } from './selection-ledger.mjs';
+import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
+import { attachSelectionPresentation, readSelectionImage } from './selection-presentation.mjs';
 import { renderReport } from './report.mjs';
 import { scoreBatch } from './scoring.mjs';
 import { canonicalJson, computeEvidenceBundleHash, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
@@ -166,18 +158,12 @@ export function computeSteadyStateVolumetricHeadhaul2027({
   };
 }
 
-function evidenceScreenshotHash(quote, baseDir) {
-  const hash = quote.redacted_webp_sha256;
-  if (!nonemptyStr(quote.redacted_screenshot_path)) return typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash) ? hash : null;
-  // Older receipts use repository-relative .local/ paths; new specifications may use sibling artifacts.
-  const path = quote.redacted_screenshot_path.trim();
-  const file = resolve(/^[.]local[/\\]/.test(path) ? process.cwd() : baseDir, path);
-  try {
-    const [image] = validateImageAttachments([file]);
-    return hash == null || image.sha256 === hash ? image.sha256 : null;
-  } catch {
-    return null;
-  }
+function quoteInspection(quote, form, baseDir) {
+  if (!quote.vision_receipt) return isPlainObject(quote.vision_inspection) ? quote.vision_inspection : null;
+  const line = readSelectionWorkflowLine(quote.vision_receipt, '1688-vision', { form, baseDir });
+  if (!line || quote.offer_id == null || String(line.input.offer_id) !== String(quote.offer_id) ||
+      (quote.sku_label != null && quote.sku_label !== line.input.sku_label)) return null;
+  return line.result;
 }
 
 /**
@@ -186,7 +172,7 @@ function evidenceScreenshotHash(quote, baseDir) {
  *  - Single-factory complete-kit check against `vision_inspection` (`VisionInspector1688`):
  *    unverified accessories or `mismatch` cannot be persisted as a verified 100-set complete kit (M6 #1).
  */
-export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.cwd() } = {}) {
+export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.cwd(), form } = {}) {
   assertPlainObject(rawQuote, '1688 quote input');
   const quoteId = String(rawQuote.quote_id ?? '').trim();
   const formId = String(rawQuote.form_id ?? '').trim();
@@ -208,10 +194,10 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     ? rawQuote.goods_cny_total
     : Number((unitPriceCny * orderUnits).toFixed(2));
 
-  const vis = isPlainObject(rawQuote.vision_inspection) ? rawQuote.vision_inspection : null;
+  const vis = quoteInspection(rawQuote, form ?? { ...rawQuote, form_id: formId, spec_version: rawQuote.spec_version ?? 1 }, baseDir);
   const visionPassed = ['match', 'exact_match', 'comparable'].includes(vis?.spec_match_verdict) &&
     Array.isArray(vis.component_gaps) && vis.component_gaps.length === 0;
-  const screenshotHash = evidenceScreenshotHash(rawQuote, baseDir);
+  const screenshotHash = rawQuote.redacted_webp_sha256 ?? readSelectionImage(rawQuote.redacted_screenshot_path, baseDir)?.sha256;
   const kitVerified = visionPassed &&
     rawQuote.complete_set_verified !== false && rawQuote.accessories_verified_complete !== false;
   let quoteStatus = rawQuote.quote_status ?? 'verified';
@@ -977,7 +963,7 @@ export function prepareLiveBatch({
   const rulingsByCandId = new Map();
   const cpcBoundsByCandId = new Map();
   const selectionById = new Map();
-  const attachmentShasByCandidateId = new Map();
+  const reviewFilesByCandidateId = new Map();
 
   const ingestEntries = rawEntries.map((rawEntry, idx) => {
     const entry = structuredClone(rawEntry);
@@ -985,6 +971,9 @@ export function prepareLiveBatch({
     const candId = String(cand.id ?? entry.form?.form_id ?? `cand-${idx + 1}`).trim();
     cand.id = candId;
 
+    if (nonemptyStr(entry.offer_rank_receipt_file)) {
+      entry.offer_rank_receipt = loadJsonRelative(specBaseDir, entry.offer_rank_receipt_file);
+    }
     if (nonemptyStr(entry.return_cause_diagnosis_file)) {
       cand.return_cause_diagnosis = loadJsonRelative(specBaseDir, entry.return_cause_diagnosis_file);
       delete entry.return_cause_diagnosis_file;
@@ -1060,15 +1049,9 @@ export function prepareLiveBatch({
     const pageFiles = [...(entry.demand_pages?.page_files ?? []), ...(entry.q31_page_file ? [entry.q31_page_file] : [])];
     if (pageFiles.length) entry.raw_receipt_files = [...new Set([...(entry.raw_receipt_files ?? []), ...pageFiles])];
     if (entry.evidence_review_attachment_files !== undefined) {
-      const files = entry.evidence_review_attachment_files;
-      if (!Array.isArray(files) || !files.every(nonemptyStr)) throw new TypeError('evidence_review_attachment_files must be an array of image paths.');
-      try {
-        const images = validateImageAttachments(files.map(file => resolve(specBaseDir, file)));
-        attachmentShasByCandidateId.set(candId, images.map(image => image.sha256));
-      } catch (error) {
-        if (!['CODEX_IMAGE_NOT_FOUND', 'CODEX_IMAGE_INVALID'].includes(error.code)) throw error;
-        cand.evidence_review = unavailableEvidenceReview(candId, savedForm.spec_sha256, 'stale_packet_mismatch', '本卡独立审核所需的原始图片缺失或无效。');
-      }
+      const files = readAssemblyReviewImages(entry.evidence_review_attachment_files, specBaseDir);
+      if (files) reviewFilesByCandidateId.set(candId, files);
+      else cand.evidence_review = unavailableEvidenceReview(candId, savedForm.spec_sha256, 'stale_packet_mismatch', '本卡独立审核所需的原始图片缺失或无效。');
       delete entry.evidence_review_attachment_files;
     }
 
@@ -1118,7 +1101,7 @@ export function prepareLiveBatch({
       form_id: savedForm.form_id,
       expected_components: parsedSavedComp,
       observed_at: q.observed_at ?? effectiveAsOf,
-    }, { baseDir: specBaseDir }));
+    }, { baseDir: specBaseDir, form: savedForm }));
     if (normalizedQuotes.length > 0) {
       store.recordSourcingQuotesBatch1688(normalizedQuotes.map(q => ({ ...q, spec_version: savedForm.spec_version })), { reconcile: true });
     }
@@ -1126,7 +1109,7 @@ export function prepareLiveBatch({
     const quotesForSpec = store.getQuotesForForm(savedForm.form_id).filter(q =>
       q.spec_version === savedForm.spec_version && (!q.expires_at || q.expires_at.slice(0, 10) >= effectiveAsOf.slice(0, 10))).map(q => {
       const live = normalizedQuotes.find(row => row.quote_id === q.quote_id);
-      const quote = { ...q, vision_inspection: live?.vision_inspection ?? q.vision_inspection };
+      const quote = { ...q, vision_inspection: live ? live.vision_inspection : q.vision_inspection };
       return quote.quote_status === 'verified' && !verifiedSelectionQuote(quote) ? { ...quote, quote_status: 'pending' } : quote;
     });
     proof.verifiedQuoteIds = new Set(quotesForSpec.filter(verifiedSelectionQuote).map(row => row.quote_id));
@@ -1269,6 +1252,7 @@ export function prepareLiveBatch({
 
   // Step 4: Bind SQLite discovery provenance & optional store enrichment, then run ONE single scoreBatch!
   const boundBatch = attachStoreDiscoveryProvenance(ingested.batch, store);
+  const attachmentShasByCandidateId = new Map([...reviewFilesByCandidateId].map(([id, files]) => [id, files.map(file => file.sha256)]));
   let storedNotesByFormId = new Map();
   let storedPackagingShortlist = [];
   if (typeof enrichBatchFn === 'function') {
@@ -1285,7 +1269,7 @@ export function prepareLiveBatch({
     cand.evidence_review ??= unavailableEvidenceReview(cand.id, cand.spec_sha256, 'not_submitted', '未提供本卡独立审核回执。');
   }
   return {
-    boundBatch, storedNotesByFormId, storedPackagingShortlist, attachmentShasByCandidateId,
+    boundBatch, storedNotesByFormId, storedPackagingShortlist, attachmentShasByCandidateId, reviewFilesByCandidateId,
     effectiveBatchId, effectiveAsOf, verifiedRawAsinCount: ingested.verified_raw_asin_count,
   };
 }
@@ -1298,27 +1282,10 @@ export async function publishPreparedLiveBatch({
     effectiveBatchId, effectiveAsOf, verifiedRawAsinCount,
   } = prepared;
   const scoredResult = scoreBatch(boundBatch, profile);
-  if (selectionLedger) scoredResult.selection_ledger = selectionLedger;
-  const inputByCandId = new Map(boundBatch.candidates.map(c => [c.id, c]));
-  if (Array.isArray(scoredResult.candidates)) {
-    for (const sc of scoredResult.candidates) {
-      const fId = sc.candidate_id || sc.id;
-      const notes = storedNotesByFormId.get(fId);
-      if (notes && notes.length > 0) sc.review_notes = notes;
-      const origCand = inputByCandId.get(fId);
-      if (origCand?.return_cause_diagnosis && !sc.return_cause_diagnosis) {
-        sc.return_cause_diagnosis = origCand.return_cause_diagnosis;
-      }
-      if (origCand?.factory_inquiry_1688 && !sc.factory_inquiry_1688) {
-        sc.factory_inquiry_1688 = origCand.factory_inquiry_1688;
-      }
-      if (Array.isArray(origCand?.patent_visual_comparisons) && origCand.patent_visual_comparisons.length > 0 && !sc.patent_visual_comparisons) {
-        sc.patent_visual_comparisons = origCand.patent_visual_comparisons;
-      }
-    }
-  }
-  includeStoredPackagingShortlist(scoredResult, selectionLedger
-    ? storedPackagingShortlist.filter(row => inputByCandId.has(row.form_id)) : storedPackagingShortlist);
+  const inputByCandId = attachAssemblyLedger(scoredResult, {
+    store, batch: boundBatch, batchId: effectiveBatchId, selectionLedger, storedPackagingShortlist, storedNotesByFormId,
+  });
+  Object.assign(boundBatch, { batch_id: effectiveBatchId, selection_ledger: scoredResult.selection_ledger });
 
   const resultBytes = serializeRedactedResultBytes(scoredResult);
   const htmlBytes = Buffer.from(renderReport(scoredResult, boundBatch), 'utf8');
@@ -1422,7 +1389,8 @@ export async function publishPreparedLiveBatch({
   });
 
   if (batchOutPath) {
-    await writeAtomicFile(batchOutPath, Buffer.from(`${JSON.stringify(boundBatch, null, 2)}\n`, 'utf8'));
+    const privateBatch = privateBatchWithReviewFiles(boundBatch, prepared.reviewFilesByCandidateId, batchOutPath);
+    await writeAtomicFile(batchOutPath, Buffer.from(`${JSON.stringify(privateBatch, null, 2)}\n`, 'utf8'));
   }
   let receiptSha = null;
   let presentationSpecs = [];

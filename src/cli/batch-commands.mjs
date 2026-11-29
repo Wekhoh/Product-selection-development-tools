@@ -31,6 +31,7 @@ import {
 import { attachStoreDiscoveryProvenance } from '../discovery.mjs';
 import { scoreBatch } from '../scoring.mjs';
 import { renderReport } from '../report.mjs';
+import { attachAssemblyLedger } from '../selection-ledger.mjs';
 import { sanitizeWorkflowEvidence, serializeRedactedResultBytes } from '../contracts.mjs';
 import { ingestTrialSpecification } from '../raw-ingest.mjs';
 import {
@@ -1201,6 +1202,7 @@ export async function runDailyWorkflowBatchCommand({
       if (Array.isArray(storedPackagingShortlist) && storedPackagingShortlist.length > 0) {
         scoredSingle.packaging_redesign_shortlist = storedPackagingShortlist;
       }
+      attachAssemblyLedger(scoredSingle, { store, batch: boundSingleBatch });
       const resBytes = serializeRedactedResultBytes(scoredSingle);
       const htmBytes = Buffer.from(renderReport(scoredSingle, boundSingleBatch), 'utf8');
       singleExportedReport = await writeReportArtifacts(requestedReportDir, {

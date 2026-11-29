@@ -44,16 +44,16 @@ const R1_GOVERNANCE_FILES = Object.freeze([
 // Shrink-only monotonic line ceilings on the 12 maintained source files (anti-relaxation rule: may only decrease).
 const MONOLITH_LINE_CEILINGS = Object.freeze({
   'src/openai/budget-ledger.mjs': 6068,
-  'src/pipeline.mjs': 5906,
+  'src/pipeline.mjs': 5903,
   'src/fba-calculator.mjs': 6064,
   'src/openai/client.mjs': 5751,
   'src/store.mjs': 4277,
   'src/scoring.mjs': 4471,
   'src/openai/workflow-tasks.mjs': 4265,
   'src/openai/codex-runner.mjs': 3638,
-  'src/raw-ingest.mjs': 2846,
-  'src/phase2-cli.mjs': 2981,
-  'src/live-assembly.mjs': 1471,
+  'src/raw-ingest.mjs': 2843,
+  'src/phase2-cli.mjs': 2937,
+  'src/live-assembly.mjs': 1439,
   'src/report.mjs': 3426,
 });
 

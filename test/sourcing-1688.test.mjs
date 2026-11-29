@@ -7,6 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { assembleAndCommitLiveBatch, normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
 import { factorySearchState } from '../src/sourcing-factories.mjs';
+import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
+import { prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { validateSourcingVerifier1688Output } from '../src/contracts.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
@@ -108,6 +110,42 @@ test('An unverified historical quote may have unknown packaging', () => {
   assert.equal(quote.quote_status, 'pending');
   assert.equal(quote.actual_complete_sets, 0);
   assert.equal(quote.pkg, null);
+});
+
+test('A saved quote preserves its declared screenshot hash across normalization', () => {
+  withTempDir('quote-exhibit-', dir => {
+    writeFileSync(join(dir, 'quote.png'), Buffer.from(TINY_PNG_B64, 'base64'));
+    const raw = { ...syntheticKitQuote, redacted_screenshot_path: 'quote.png', redacted_webp_sha256: 'af'.repeat(32) };
+    const saved = normalizeCanonical1688QuoteInput(raw, { baseDir: dir });
+    assert.equal(saved.redacted_webp_sha256, raw.redacted_webp_sha256);
+    const legacy = normalizeCanonical1688QuoteInput({ ...raw, redacted_webp_sha256: null }, { baseDir: dir });
+    assert.match(legacy.redacted_webp_sha256, /^[a-f0-9]{64}$/);
+    assert.notEqual(legacy.redacted_webp_sha256, saved.redacted_webp_sha256);
+  });
+});
+
+test('A Terra exhibit belongs to the inspected factory offer and current form', () => {
+  const offer = 'example-offer';
+  const input = { target_spec: { form_id: syntheticKitQuote.form_id }, offer_id: offer, images: [TINY_PNG_DATA_URI] };
+  const prepared = prepareWorkflowTaskRequest('1688-vision', input);
+  const result = parse1688VisionInspectResult({
+    schema_version: 1, contract: 'VisionInspector1688', spec_match_verdict: 'unknown',
+    dimension_weight_findings: { product_dimensions_mm: null, package_dimensions_mm: null, unit_weight_g: null,
+      package_weight_g: null, carton_pack_qty: null, evidence_notes: 'The accessory is partly hidden.' },
+    sensitive_freebie_flags: { oil_or_glue: 'none', battery_type: 'none', strong_magnet: 'none', notes: null },
+    component_gaps: ['Unconfirmed accessory'], wangwang_questions: ['请确认每套是否都包含这个配件？'],
+  });
+  const receipt = { task: '1688-vision', status: 'ready', content_status: 'usable', result,
+    workflow_request_id: workflowLogicalRequestId('1688-vision', prepared.input, prepared.request) };
+  const raw = { ...syntheticKitQuote, offer_id: offer, vision_receipt: { input, receipt } };
+  const saved = normalizeCanonical1688QuoteInput(raw);
+  assert.deepEqual(saved.vision_inspection.component_gaps, ['Unconfirmed accessory']);
+  assert.equal(saved.actual_complete_sets, 0);
+  for (const change of [{ offer_id: 'another-offer' }, { form_id: 'another-form' }, { spec_version: 2 }]) {
+    const other = normalizeCanonical1688QuoteInput({ ...raw, ...change });
+    assert.equal(other.vision_inspection, undefined);
+    assert.equal(other.actual_complete_sets, 0);
+  }
 });
 
 test('Live replay moves a preassembled margin based on a pending or unknown quote to stress only', async () => {

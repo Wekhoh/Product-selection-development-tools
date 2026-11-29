@@ -2621,8 +2621,9 @@ test('Phase 3 Round-3 audit (r59): export-report preserves current packaging hol
     assert.equal(cliRes.status, 0, cliRes.stderr);
     const resJson = JSON.parse(readFileSync(join(outDir, 'result.json'), 'utf8'));
     assert.deepEqual((resJson.packaging_redesign_shortlist ?? []).map(x => x.form_id), ['synthetic-current-rescue', 'synthetic-rej-allbelow']);
+    assert.equal(resJson.selection_ledger.dispositions.packaging_redesign_shortlist, 0);
     const html = readFileSync(join(outDir, 'index.html'), 'utf8');
-    assert.match(html, /All Below Floor Form/);
+    assert.match(html, /历史留存 · All Below Floor Form/);
     assert.doesNotMatch(html, /Crossing Margin Form/);
     assert.doesNotMatch(html, /Rights Rejected Form/);
   });

@@ -1166,12 +1166,12 @@ test('Batch A2.2: single-file HTML deduplicates decodable PNG/JPEG/WebP, rotates
   assert.equal(countOccurrences(html, b64B), 1, 'repeated JPEG must appear once');
   assert.equal(countOccurrences(html, b64C), 1, 'repeated WebP must appear once');
   assert.equal(countOccurrences(html, b64Exif6), 1, 'repeated EXIF-6 JPEG must appear once');
-  assert.equal(countOccurrences(html, pngSingle.split(',')[1]), 1, 'single-use PNG appears once');
+  assert.equal(countOccurrences(html, pngSingle.split(',')[1]), 1, 'gallery and reference hero share one PNG payload');
 
   // Independent byte-savings check against 1x1-placeholder baseline HTML (no algebraic cancellation!)
-  // Naive total embedded image payload: 8*pngA + 4*jpegB + 4*webpC + 4*exif6Jpeg + 1*pngSingle
+  // Two additional reference-hero uses per card (paired figure and its lightbox).
   const uniquePayloadBytes = pngA.length + jpegB.length + webpC.length + exif6Jpeg.length + pngSingle.length;
-  const naivePayloadBytes = 8 * pngA.length + 4 * jpegB.length + 4 * webpC.length + 4 * exif6Jpeg.length + pngSingle.length;
+  const naivePayloadBytes = 12 * pngA.length + 4 * jpegB.length + 4 * webpC.length + 4 * exif6Jpeg.length + 3 * pngSingle.length;
   const actualDeltaBytes = Buffer.byteLength(html, 'utf8') - placeholderBytes;
   assert.ok(
     actualDeltaBytes < uniquePayloadBytes + 4_000,
@@ -1199,7 +1199,7 @@ test('Batch A2.2: single-file HTML deduplicates decodable PNG/JPEG/WebP, rotates
   badExifBatch.candidates[0].presentation.image_data_uri = badExifUri;
   const badExifHtml = renderReport(scoreBatch(badExifBatch, profile), badExifBatch);
   assert.doesNotMatch(badExifHtml, /img-defs-sprite/, 'malformed EXIF JPEG must not hoist into SVG sprite');
-  assert.equal(countOccurrences(badExifHtml, badExifUri.split(',')[1]), 3, 'malformed EXIF JPEG stays inline <img>');
+  assert.equal(countOccurrences(badExifHtml, badExifUri.split(',')[1]), 5, 'malformed EXIF JPEG stays inline in the gallery, source and paired view');
 
   // Small repeated 48x48 PNG (short URI) must NOT hoist and bloat HTML beyond inline baseline (Astra P2 #10)
   const tinyPng = makeDecodablePngDataUri(48, 48, { seedByte: 0x55, solid: true, compressionLevel: 9 });
@@ -1806,7 +1806,8 @@ test('selection cards disclose missing checks, crossed margins and paired specif
   assert.match(html, /毛利跨 30% 待核 · 暂未跑差评\/专利付费深挖/);
   assert.match(html, /缺少主买词回执/);
   assert.match(html, /缺少 Terra 验图/);
-  assert.match(html, /class="spec-pair"[\s\S]*?亚马逊目标变体主图[\s\S]*?<img [\s\S]*?1688 选定规格与百套结算截图[\s\S]*?<img /);
+  assert.match(html, /class="spec-pair"[\s\S]*?亚马逊目标变体主图[\s\S]*?<img [\s\S]*?1688 实拍报价截图（待补五项回读或齐套核实）[\s\S]*?<img /);
+  assert.doesNotMatch(html, /<figcaption>1688 选定规格与百套结算截图<\/figcaption>/);
   assert.match(html, /<details class="scratched-ledger">/);
   assert.doesNotMatch(html, /<script\b/i);
 });
@@ -1840,9 +1841,11 @@ test('the displayed photos bind to the target child ASIN and the selected verifi
     const bound = bind();
     assert.equal(bound.presentation.target_variant_image_data_uri, uri);
     assert.equal(bound.presentation.selected_sku_screenshot_data_uri, uri);
+    assert.equal(bound.presentation.selected_sku_screenshot_status, 'verified');
     assert.equal(bound.selection_checks.vision, true);
     assert.equal(bound.selection_checks.readback, true);
     assert.equal(bind({ target_variant_main_image: { ...entry.target_variant_main_image, asin: 'OTHER' } }).presentation.target_variant_image_data_uri, undefined);
+    assert.equal(bind({ target_variant_main_image: { ...entry.target_variant_main_image, asin: 7 } }).presentation.target_variant_image_data_uri, undefined);
     assert.equal(bind({ selected_quote_id: 'another' }).presentation.selected_sku_screenshot_data_uri, undefined);
     const unrelated = bind({
       selected_quote_id: 'another',
@@ -1853,8 +1856,116 @@ test('the displayed photos bind to the target child ASIN and the selected verifi
     const badScreenshot = bind({}, [{ ...quote, redacted_webp_sha256: 'f'.repeat(64) }]);
     assert.equal(badScreenshot.selection_checks.readback, true);
     assert.equal(badScreenshot.presentation.selected_sku_screenshot_data_uri, undefined);
-    assert.equal(bind({}, [{ ...quote, ui_readback: { ...quote.ui_readback, settlement_bar_visible: false } }]).presentation.selected_sku_screenshot_data_uri, undefined);
+    const incomplete = bind({}, [{ ...quote, ui_readback: { ...quote.ui_readback, settlement_bar_visible: false } }]);
+    assert.equal(incomplete.selection_checks.readback, false);
+    assert.equal(incomplete.presentation.selected_sku_screenshot_data_uri, uri);
   });
+});
+
+test('assembly cards show the real quotation photograph and the Terra verdict separately from verified pricing', () => {
+  withTempDir('report-assembly-exhibits-', dir => {
+    const hero = makeDecodablePngDataUri(2, 3, { seedByte: 12 });
+    const target = makeDecodablePngDataUri(3, 2, { seedByte: 18 });
+    const shot = makeDecodablePngDataUri(4, 2, { seedByte: 29 });
+    const save = (file, uri) => {
+      const bytes = Buffer.from(uri.split(',')[1], 'base64');
+      writeFileSync(join(dir, file), bytes);
+      return createHash('sha256').update(bytes).digest('hex');
+    };
+    const targetHash = save('target.png', target);
+    const shotHash = save('exhibit.png', shot);
+    const base = structuredClone(fixture.candidates[0]);
+    const form = { form_id: base.id, spec_version: 2, spec_sha256: 'a'.repeat(64) };
+    base.presentation = { hero_image_data_uri: hero, contact_sheet_data_uri: target };
+    base.screening.reference_price_usd.target_variant_asin = 'SYN-TARGET';
+    const quote = {
+      ...form, quote_id: 'current', quote_status: 'verified', actual_complete_sets: 100, ui_readback_verified: true,
+      goods_first_order_promotion: 0, sku_lines_json: '[]', redacted_screenshot_path: 'exhibit.png',
+      ui_readback: { logged_in: true, selected_sku_row_visible: true, settlement_bar_visible: true,
+        applied_quantity_confirmed: true, viewport_width_px: 1440 },
+      vision_inspection: { spec_match_verdict: 'exact_match', component_gaps: [] },
+    };
+    const entry = { selected_quote_id: 'current', target_variant_main_image: { asin: 'SYN-TARGET', file: 'target.png', sha256: targetHash } };
+    const display = (changedEntry, quotes, pres = base.presentation) => {
+      const cand = structuredClone(base);
+      cand.presentation = pres;
+      attachSelectionPresentation(cand, { entry: { ...entry, ...changedEntry }, quotes, form, baseDir: dir });
+      const batch = { ...fixture, candidates: [cand] };
+      const html = renderReport(scoreBatch(batch, profile), batch);
+      const pair = html.match(/<section class="spec-pair"[^>]*>([\s\S]*?)<\/section>/)[1];
+      const figures = [...pair.matchAll(/<figure>([\s\S]*?)<\/figure>/g)].map(m => m[1]);
+      return { checks: cand.selection_checks, presentation: cand.presentation, figures, html };
+    };
+    const verified = display({}, [quote]);
+    assert.equal(verified.checks.vision_status, 'passed');
+    assert.ok(verified.figures[0].includes('<figcaption>亚马逊目标变体主图</figcaption>') && verified.figures[0].includes(target));
+    assert.ok(verified.figures[1].includes('<figcaption>1688 选定规格与百套结算截图</figcaption>') && verified.figures[1].includes(shot));
+
+    const statuses = [
+      ['pending', { spec_match_verdict: 'unknown', component_gaps: ['配件待核'] }, 'gaps_found',
+        '1688 实拍报价截图（待补五项回读或齐套核实）', 'Terra 已验图 · 发现配件或材质细节待向工厂确认（暂按未齐套留待补证）。'],
+      ['rejected_spec', { spec_match_verdict: 'mismatch', component_gaps: ['材质不符'] }, 'mismatch',
+        '1688 实拍报价截图（规格不符留档）', 'Terra 已验图 · 判定当前工厂规格与目标款不符。'],
+      ['pending', null, 'missing',
+        '1688 实拍报价截图（待补五项回读或齐套核实）', '缺少 Terra 验图，工厂所选规格是否齐套待核。'],
+    ];
+    for (const [status, inspection, state, caption, banner] of statuses) {
+      const current = { ...quote, quote_status: status, actual_complete_sets: 0, ui_readback_verified: false, vision_inspection: inspection };
+      const archived = display({ selected_quote_id: undefined, target_variant_main_image: { ...entry.target_variant_main_image, asin: 'WRONG' } },
+        [{ ...current, quote_id: 'absent-photo', redacted_screenshot_path: 'absent.png' }, current,
+          { ...quote, spec_version: 1, quote_id: 'wrong-version' }]);
+      assert.equal(archived.checks.vision_status, state);
+      assert.equal(archived.checks.vision, false);
+      assert.equal(archived.checks.readback, false);
+      assert.ok(archived.html.includes(banner));
+      if (inspection) assert.doesNotMatch(archived.html, /缺少 Terra 验图/);
+      assert.ok(archived.figures[0].includes('<figcaption>亚马逊参考主图（待单绑目标变体）</figcaption>') && archived.figures[0].includes(hero));
+      assert.ok(archived.figures[1].includes('<figcaption>' + caption + '</figcaption>') && archived.figures[1].includes(shot));
+    }
+    const hashConflict = display({ quotes_1688: [{ quote_id: 'current', redacted_webp_sha256: 'f'.repeat(64) }] },
+      [{ ...quote, redacted_webp_sha256: shotHash }]);
+    assert.equal(hashConflict.presentation.selected_sku_screenshot_data_uri, undefined);
+    assert.ok(hashConflict.figures[1].includes('缺少对应图片'));
+    const noHero = display({ target_variant_main_image: { ...entry.target_variant_main_image, sha256: 'f'.repeat(64) } },
+      [quote], { hero_image_data_uri: 'https://example.test/hero.png', contact_sheet_data_uri: target });
+    assert.ok(noHero.figures[0].includes('缺少对应图片'));
+    assert.ok(!noHero.figures[0].includes(target));
+    const singleReference = display({ target_variant_main_image: null }, [quote],
+      { hero_image_data_uri: 'data:image/svg+xml;base64,PHN2Zy8+', image_data_uri: hero, contact_sheet_data_uri: target });
+    assert.ok(singleReference.figures[0].includes('亚马逊参考主图（待单绑目标变体）') && singleReference.figures[0].includes(hero));
+    const referencedFile = display({ target_variant_main_image: null, reference_main_image: { file: 'target.png', sha256: targetHash } }, [quote], {});
+    assert.ok(referencedFile.figures[0].includes('亚马逊参考主图（待单绑目标变体）') && referencedFile.figures[0].includes(target));
+    assert.equal(referencedFile.presentation.target_variant_image_data_uri, undefined);
+    const otherQuote = { ...quote, quote_id: 'other', redacted_screenshot_path: 'target.png', redacted_webp_sha256: targetHash };
+    const ordered = { selected_quote_id: undefined, quotes_1688: [{ quote_id: quote.quote_id }, { quote_id: otherQuote.quote_id }] };
+    for (const returned of [[otherQuote, quote], [quote, otherQuote]]) {
+      assert.equal(display(ordered, returned).presentation.selected_sku_screenshot_data_uri, shot);
+    }
+    const invalidReceipt = display({ quotes_1688: [{ quote_id: 'current', vision_receipt: { invalid: true },
+      vision_inspection: quote.vision_inspection }] }, [{ ...quote, vision_inspection: undefined }]);
+    assert.equal(invalidReceipt.checks.vision_status, 'missing');
+    assert.ok(invalidReceipt.figures[1].includes('待补五项回读或齐套核实'));
+  });
+});
+
+test('assembly reports count inspected and qualifying cards without inventing a quota or discovery history', () => {
+  const result = scoreBatch(fixture, profile);
+  result.selection_ledger = { mode: 'assembly', inspected: 10, delivered: 3,
+    dispositions: { pending_evidence: 6, crossing_30pct_interval: 1 },
+    waves: [{ directions: { 1: 'has_leads', 2: 'not_scheduled' } }], remaining: 2, deep_research: 0 };
+  const ledgerSection = () => renderReport(result, fixture).match(/<section class="selection-ledger">[\s\S]*?<\/section>/)[0];
+  const assembled = ledgerSection();
+  assert.match(assembled, /本批组装实查 10 款 ／ 净合格 3 张/);
+  assert.match(assembled, /池内余 2 款，入选深究夹在研 0 款/);
+  assert.match(assembled, /跨 30% 待核 1/);
+  assert.match(assembled, /关键词榜单<\/strong> 查到线索/);
+  assert.match(assembled, /精品店与新品店铺<\/strong> 本轮未安排/);
+  assert.match(assembled, /类目供给缺口<\/strong> 未收到回执/);
+  assert.doesNotMatch(assembled, /目标净合格|蓄水池存货|新挖|未知/);
+  result.selection_ledger = { mode: 'assembly', inspected: 0, delivered: 0, waves: [], dispositions: {} };
+  const empty = ledgerSection();
+  assert.doesNotMatch(empty, /未知|已查，零线索|本轮未安排/);
+  assert.match(empty, /未收到.*渠道.*回执|未附.*渠道.*回执/);
 });
 
 test('the receipt ledger distinguishes unchecked channels and missing counts from checked zero', () => {
@@ -1864,7 +1975,9 @@ test('the receipt ledger distinguishes unchecked channels and missing counts fro
     dispositions: { pending_evidence: 1, private_mold_reserved: 0, hard_excluded: 1 },
     waves: [{ wave_id: 'offline-wave', directions: { 1: 'has_leads', 2: 'checked_zero', 3: 'not_scheduled', 4: 'paused_error' } }],
     scratched: [{ label: '合成划掉款', step: '1688 核价', reason: '两厂全区间不足',
-      margin_interval_verdict: 'all_below_30pct', target_goods_cny_for_30pct: 42 }],
+      margin_interval_verdict: 'all_below_30pct', target_goods_cny_for_30pct: 42 },
+    { label: '合成售价与毛利未过款', step: '同款价格核验', reasons: ['Supported matched-spec reference price is below USD 29.99.',
+      'The supported margin upper bound is below the existing 30% floor.'] }],
   };
   const html = renderReport(result, fixture);
   const ledger = html.match(/<section class="selection-ledger">[\s\S]*?<\/section>/)[0];
@@ -1877,6 +1990,8 @@ test('the receipt ledger distinguishes unchecked channels and missing counts fro
   assert.match(ledger, /1688 站内上升榜<\/strong> 遇阻暂停/);
   assert.match(ledger, /站外真实需求<\/strong> 未收到回执/);
   assert.match(html, /<details class="scratched-ledger"><summary>[\s\S]*?1688 核价 · 两厂全区间不足，需把拿货价压到 ¥42\.00 才达标/);
+  const scratched = html.match(/<details class="scratched-ledger">[\s\S]*?<\/details>/)[0];
+  assert.match(scratched, /有据同规格参考价低于29.99美元。.*有据毛利率上界仍低于30%/);
 });
 
 test('only a cost rejection borrows its own card’s 30 percent goods-price target', () => {

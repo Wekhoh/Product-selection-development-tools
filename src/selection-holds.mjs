@@ -67,19 +67,6 @@ export function applySelectionHold(score, candidate) {
   };
 }
 
-export function includeStoredPackagingShortlist(result, stored) {
-  if (!stored?.length) return;
-  const active = result.packaging_redesign_shortlist ?? [];
-  const covered = new Set(active.map(row => row.form_id ?? row.candidate_id ?? row.id));
-  const merged = [...active];
-  for (const row of stored) {
-    if (covered.has(row.form_id)) continue;
-    merged.push(row);
-    covered.add(row.form_id);
-  }
-  result.packaging_redesign_shortlist = merged;
-}
-
 export function recordSelectionLifecycle(store, form, candidate, score, period, margins) {
   const needsFactory = (period ?? score).screening?.conditions?.some(c => c.second_factory_quote_needed);
   const rescue = score.effective_disposition === 'packaging_redesign_shortlist' && score.packaging_redesign_shortlist;

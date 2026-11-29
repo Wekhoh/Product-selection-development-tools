@@ -1,4 +1,5 @@
-import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { sameRevision } from './selection-ledger.mjs';
+export { packagingRescues } from './selection-ledger.mjs';
 import { nonemptyStr } from './utils/objects.mjs';
 
 const channelLabels = ['关键词榜单', '精品店与新品店铺', '类目供给缺口', '1688 站内上升榜', '站外真实需求'];
@@ -33,11 +34,13 @@ export function resolveR59FactoryInquiryChecklist(result, original) {
 
 export function renderSelectionLedger(result, format, escape) {
   const ledger = result.selection_ledger;
+  const assembly = ledger?.mode === 'assembly';
   const count = key => format(ledger?.[key]);
   const dispositions = ledger ? ledger.dispositions : result.summary?.dispositions;
-  const holdings = Object.entries(pools).map(([key, label]) =>
-    label + ' ' + format(dispositions?.[key]));
-  const channels = (ledger?.waves?.length ? ledger.waves : [{}]).map(wave => {
+  const holdings = Object.entries(pools).filter(([key]) => !assembly || Number.isFinite(dispositions?.[key]))
+    .map(([key, label]) => label + ' ' + format(dispositions?.[key]));
+  const waves = ledger?.waves?.length ? ledger.waves : assembly ? [] : [{}];
+  const channels = waves.map(wave => {
     const directions = channelLabels.map((label, index) => {
       const state = wave.directions?.[index + 1];
       const status = Object.hasOwn(channelStates, state) ? channelStates[state] : '未收到回执';
@@ -46,13 +49,25 @@ export function renderSelectionLedger(result, format, escape) {
     const waveName = wave.wave_id ? '<p>' + escape(wave.wave_id) + '</p>' : '';
     return waveName + '<ul class="wave-directions">' + directions.join('') + '</ul>';
   });
-  return '<section class="selection-ledger"><h2>本批蓄水池进出与五路渠道底账</h2>' +
-    '<p>目标净合格 ' + count('target') + ' 张 ／ 实交 ' + count('delivered') +
-    ' 张（新挖 ' + count('new_delivered') + '，蓄水池存货 ' + count('stock_delivered') + '）</p>' +
-    '<p>实查 ' + count('inspected') + ' 款，池内余 ' + count('remaining') +
-    ' 款，入选深究夹在研 ' + count('deep_research') + ' 款</p>' +
-    '<p>' + holdings.join(' ／ ') + '</p>' + channels.join('') + '</section>';
+  const headline = assembly
+    ? '本批组装实查 ' + count('inspected') + ' 款 ／ 净合格 ' + count('delivered') + ' 张'
+    : '目标净合格 ' + count('target') + ' 张 ／ 实交 ' + count('delivered') +
+      ' 张（新挖 ' + count('new_delivered') + '，蓄水池存货 ' + count('stock_delivered') + '）';
+  const balances = [];
+  if (!assembly) balances.push('实查 ' + count('inspected') + ' 款');
+  if (!assembly || Number.isFinite(ledger.remaining)) balances.push('池内余 ' + count('remaining') + ' 款');
+  if (!assembly || Number.isFinite(ledger.deep_research)) balances.push('入选深究夹在研 ' + count('deep_research') + ' 款');
+  return '<section class="selection-ledger"><h2>本批蓄水池进出与五路渠道底账</h2><p>' + headline + '</p>' +
+    (balances.length ? '<p>' + balances.join('，') + '</p>' : '') +
+    (holdings.length ? '<p>' + holdings.join(' ／ ') + '</p>' : '') +
+    (channels.length ? channels.join('') : '<p>本批未附五路渠道发现回执。</p>') + '</section>';
 }
+
+const visionBanners = {
+  gaps_found: 'Terra 已验图 · 发现配件或材质细节待向工厂确认（暂按未齐套留待补证）。',
+  mismatch: 'Terra 已验图 · 判定当前工厂规格与目标款不符。',
+  missing: '缺少 Terra 验图，工厂所选规格是否齐套待核。',
+};
 
 export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inquiry }) {
   const checks = candidate.selection_checks ?? {};
@@ -63,10 +78,11 @@ export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inqui
   if (checks.visual_peers !== true) gaps.push('同款拼图或逐款规格比对缺回执，价格带待核。');
   if (checks.price_band === false) gaps.push('同款售价缺少可核对的价格历史，价格带待核。');
   if (checks.q31_leaf_page === false) gaps.push('缺少小类前 100 名的完整单页，新品起步样板待核。');
-  if (checks.vision !== true) gaps.push('缺少 Terra 验图，工厂所选规格是否齐套待核。');
+  const vision = checks.vision_status ?? (checks.vision ? 'passed' : 'missing');
+  if (Object.hasOwn(visionBanners, vision)) gaps.push(visionBanners[vision]);
   if (checks.readback !== true) gaps.push('缺少 1688 页面五项回读，百套结算数量或所选规格待核。');
   else if (!candidate.presentation?.selected_sku_screenshot_data_uri) {
-    gaps.push('已收到 1688 页面五项回读，已核实报价的脱敏结算截图待补。');
+    gaps.push('已收到 1688 页面五项回读，所选报价的脱敏截图待补。');
   }
   if (candidate.sp_api_calibration?.finalist_calibration_complete !== true) {
     gaps.push('缺少完整 SP-API 校准，待核官方包装、费用或美国站销售限制。');
@@ -104,11 +120,18 @@ export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inqui
 }
 
 export function renderSpecPair(presentation, imagePool, imageUri, cardId) {
+  const target = imageUri(presentation.target_variant_image_data_uri);
+  const reference = target ? null : imageUri(presentation.hero_image_data_uri) ?? imageUri(presentation.image_data_uri);
+  const quotation = imageUri(presentation.selected_sku_screenshot_data_uri);
+  const labels = {
+    verified: '1688 选定规格与百套结算截图', mismatch: '1688 实拍报价截图（规格不符留档）',
+    pending: '1688 实拍报价截图（待补五项回读或齐套核实）',
+  };
+  const status = presentation.selected_sku_screenshot_status ?? 'pending';
   const figures = [
-    ['amazon', '亚马逊目标变体主图', presentation.target_variant_image_data_uri],
-    ['factory', '1688 选定规格与百套结算截图', presentation.selected_sku_screenshot_data_uri],
-  ].map(([side, label, source]) => {
-    const uri = imageUri(source);
+    ['amazon', reference ? '亚马逊参考主图（待单绑目标变体）' : '亚马逊目标变体主图', target ?? reference],
+    ['factory', Object.hasOwn(labels, status) ? labels[status] : labels.pending, quotation],
+  ].map(([side, label, uri]) => {
     const caption = '<figcaption>' + label + '</figcaption>';
     if (!uri) return '<figure>' + caption + '<p class="muted">缺少对应图片</p></figure>';
     const zoomId = cardId + '-' + side + '-zoom';
@@ -120,60 +143,6 @@ export function renderSpecPair(presentation, imagePool, imageUri, cardId) {
       media + '</div></div></figure>';
   });
   return '<section class="spec-pair" aria-label="同规格图片核对">' + figures.join('') + '</section>';
-}
-
-function sameRevision(a, b) {
-  const hashA = a?.form_spec_sha256 ?? a?.spec_sha256;
-  const hashB = b?.form_spec_sha256 ?? b?.spec_sha256;
-  return (a?.spec_version == null || b?.spec_version == null || a.spec_version === b.spec_version) &&
-    (!hashA || !hashB || hashA === hashB);
-}
-
-export function packagingRescues(cards, originals, snapshots, saved) {
-  const states = new Map(snapshots.map(s => [s.candidateId, s]));
-  const owners = new Map();
-  const attached = [];
-  for (const card of cards) {
-    if (!card?.candidate_id) continue;
-    const original = originals.get(card.candidate_id);
-    const snapshot = states.get(card.candidate_id);
-    const owner = { card, original, snapshot };
-    owners.set(card.candidate_id, owner);
-    if (snapshot?.formId) owners.set(snapshot.formId, owner);
-    if (card.packaging_redesign_shortlist) {
-      attached.push({ ...card.packaging_redesign_shortlist, form_id: snapshot?.formId ?? card.candidate_id, label: card.label });
-    }
-  }
-  const rescued = new Map();
-  for (const row of [...attached, ...saved]) {
-    if (row?.eligible !== true || row.specific_rights_conflict || row.rights_conflict || row.specific_rights_conflict_proven ||
-        row.needs_another_before_cost_kill || (row.margin_interval_verdict && row.margin_interval_verdict !== 'all_below_30pct')) continue;
-    const price = row.price_usd ?? row.effective_price_usd;
-    const originalMargin = row.original_margin ?? row.current_margin;
-    const improvedMargin = row.redesigned_margin ?? row.trimmed_margin;
-    if (!Number.isFinite(row.overshoot_mm) || row.overshoot_mm <= 0 ||
-        row.overshoot_mm > BUSINESS_THRESHOLDS.borderline_package_rescue_max_mm ||
-        !Number.isFinite(improvedMargin) || improvedMargin < BUSINESS_THRESHOLDS.pre_ad_margin_floor ||
-        (Number.isFinite(originalMargin) && originalMargin >= BUSINESS_THRESHOLDS.pre_ad_margin_floor) ||
-        (Number.isFinite(price) && price < BUSINESS_THRESHOLDS.minimum_reference_price_usd)) continue;
-
-    const id = row.form_id ?? row.candidate_id ?? row.id;
-    const owner = owners.get(id);
-    if (owner) {
-      const modern = owner.card.effective_disposition === 'packaging_redesign_shortlist';
-      const historical = owner.card.effective_disposition === 'hard_excluded' ||
-        (!owner.card.effective_disposition && owner.card.queue === 'excluded');
-      const needsFactory = owner.original?.selection_checks?.needs_another_before_cost_kill;
-      if ((!modern && !historical) || !owner.snapshot?.marginOnlyRejection ||
-          needsFactory === true || (modern && needsFactory !== false) ||
-          !sameRevision(row, owner.original) || owner.original?.judgments?.specific_design_rights?.proven_conflict) continue;
-    }
-    const key = owner?.snapshot?.formId ?? id ?? row.label;
-    if (!rescued.has(key)) rescued.set(key, { ...row, form_id: key, redesigned_margin: improvedMargin,
-      ...(owner?.original?.spec_version != null ? { spec_version: owner.original.spec_version } : {}) });
-  }
-  return [...rescued.values()].sort((a, b) => a.overshoot_mm - b.overshoot_mm ||
-    b.redesigned_margin - a.redesigned_margin || String(a.form_id).localeCompare(String(b.form_id), 'en'));
 }
 
 export function renderHoldingLedger(result, snapshots, packaging, { escape, reasonText, rangeText }) {
@@ -210,8 +179,9 @@ export function renderHoldingLedger(result, snapshots, packaging, { escape, reas
         (snapshot?.targetGoodsCnyAt30Pct ? rangeText(snapshot.targetGoodsCnyAt30Pct) : null);
       target = amount ? '，需把拿货价压到 ¥' + amount + ' 才达标' : '，达到 30% 毛利所需拿货价待核';
     }
+    const reasons = Array.isArray(row.reasons) ? row.reasons.map(reasonText) : [];
     return '<li><strong>' + escape(row.label) + '</strong> · ' + escape(row.step) + ' · ' +
-      escape(row.reason || '原因待补证') + target + '</li>';
+      escape(reasons.join('，') || reasonText(row.reason || '原因待补证')) + target + '</li>';
   });
   const empty = runLedger ? '本轮没有划掉或暂缓的款式。' : '本批未提供完整的逐款淘汰记录。';
   const count = runLedger || rows.length ? '（' + rows.length + '）' : '';
