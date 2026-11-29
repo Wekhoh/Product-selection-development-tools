@@ -81,7 +81,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
     route: 'social_cross_platform',
     entry_group: 'social',
     provider: 'exa',
-    receipt_providers: EXTERNAL_RECEIPT_PROVIDERS,
+    receipt_providers: Object.freeze([...EXTERNAL_RECEIPT_PROVIDERS, 'sellersprite', 'sif']),
     minimum_reference_price_usd: BUSINESS_THRESHOLDS.minimum_reference_price_usd,
     tool_hint: 'Real accessory query tables, with third-party marks excluded from the product and packaging',
     non_keyword_origin: false,

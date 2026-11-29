@@ -9,7 +9,7 @@ import { Writable } from 'node:stream';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from '../business-thresholds.mjs';
-import { canonicalJson, sha256Hex } from '../store.mjs';
+import { sha256Hex } from '../store.mjs';
 import {
   computeHeadhaulWithA4Rules,
   computeOrderPlan,
@@ -31,14 +31,14 @@ import {
 import { attachStoreDiscoveryProvenance } from '../discovery.mjs';
 import { scoreBatch } from '../scoring.mjs';
 import { renderReport } from '../report.mjs';
-import { serializeRedactedResultBytes } from '../contracts.mjs';
+import { sanitizeWorkflowEvidence, serializeRedactedResultBytes } from '../contracts.mjs';
 import { ingestTrialSpecification } from '../raw-ingest.mjs';
-import { batchWorkflowTask } from '../openai/batch-workflow.mjs';
+import {
+  batchWorkflowTask, findBatchAttempt, workflowRequestsFromManifest,
+} from '../openai/batch-workflow.mjs';
 import {
   WORKFLOW_RESPONSES_TASKS,
   buildBatchJsonl,
-  buildWorkflowTaskRequest,
-  freezeWorkflowTaskContext,
   parseBatchInputJsonl,
 } from '../openai/index.mjs';
 
@@ -110,6 +110,7 @@ function summarizeBatchPollOutput(polled, {
       known_usage_cost_micros: reconciliation.known_usage_cost_micros,
       has_unknown_usage: reconciliation.has_unknown_usage,
     } : {}),
+    ...(polled?.reused_workflow_lines ? { reused_workflow_lines: polled.reused_workflow_lines } : {}),
     ...(receipt ? { receipt } : {}),
     ...extra,
   };
@@ -150,8 +151,7 @@ export async function runOpenAiBatchBuildCommand({ values, streams, helpers }) {
   }
 
   const options = { model: 'gpt-6.1-terra', reasoningEffort: 'xhigh', ...workflowSearchOptions(task, values['max-tool-calls']) };
-  const manifestItems = [];
-  const batchRequests = rawItems.map((rawItem, idx) => {
+  const items = rawItems.map((rawItem, idx) => {
     if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
       throw new Phase2CliError(`Batch 第 ${idx + 1} 项必须为 JSON 对象。`);
     }
@@ -166,23 +166,15 @@ export async function runOpenAiBatchBuildCommand({ values, streams, helpers }) {
         const { custom_id: _c1, customId: _c2, ...rest } = rawItem;
         return rest;
       })();
-    const body = buildWorkflowTaskRequest(task, taskPayload, options);
-    freezeWorkflowTaskContext(task, taskPayload);
-    manifestItems.push({ custom_id: customId, input: taskPayload });
-    return {
-      custom_id: customId,
-      method: 'POST',
-      url: '/v1/responses',
-      body,
-    };
+    return { custom_id: customId, input: taskPayload };
   });
 
-  const built = buildBatchJsonl(batchRequests, {
+  const manifest = sanitizeWorkflowEvidence({ task, options, items }, 'workflow Batch manifest');
+  const built = buildBatchJsonl(workflowRequestsFromManifest(manifest), {
     endpoint: '/v1/responses',
     allowAstraApi: false,
   });
   const manifestPath = outputPath + '.workflow.json';
-  const manifest = { task, options, items: manifestItems };
   const outputStage = await preflightSingleFileDestination(outputPath, [inputPath, manifestPath]);
   try {
     await writeSingleFileSafe(manifestPath, Buffer.from(JSON.stringify(manifest)), [inputPath, outputPath]);
@@ -211,28 +203,6 @@ export async function runOpenAiBatchBuildCommand({ values, streams, helpers }) {
   return 0;
 }
 
-async function bindBatchWorkflowInputs(requests, jsonlPath, { checkOperatorPayload, readJsonFileSafe }) {
-  const taskFor = request => batchWorkflowTask((request.body ?? request.request)?.text?.format?.schema);
-  // Raw provider batches have no local workflow contract. Ignore non-wire
-  // properties in caller-provided JSONL, including any inline source context.
-  const wireRequests = requests.map(({ workflow_context, ...request }) => request);
-  const manifestPath = jsonlPath + '.workflow.json';
-  if (!wireRequests.some(taskFor) && !existsSync(manifestPath)) return wireRequests;
-  const manifest = await readJsonFileSafe(manifestPath, 'Batch 原始任务输入清单');
-  checkOperatorPayload(manifest);
-  if (!Array.isArray(manifest.items)) throw new TypeError('Missing workflow Batch manifest items.');
-  const byId = new Map(manifest.items.map(row => [row.custom_id, row.input]));
-  if (byId.size !== manifest.items.length || byId.size !== wireRequests.length) {
-    throw new TypeError('Workflow Batch manifest custom_ids differ from the submitted requests.');
-  }
-  return wireRequests.map(request => {
-    const task = taskFor(request);
-    const input = byId.get(request.custom_id);
-    if (task !== manifest.task || !input) throw new TypeError('No matching workflow Batch input for ' + request.custom_id);
-    return { ...request, workflow_context: { task, input, options: manifest.options } };
-  });
-}
-
 /**
  * Live `openai-batch-poll` handler (submit JSONL via structured `requests[]`, read-only GET
  * recovery on existing/known batch IDs, zero duplicate POSTs on unknown submissions, and
@@ -254,52 +224,28 @@ export async function runOpenAiBatchPollCommand({
     throw new Phase2CliError('--submit-jsonl 与 --batch-id 不能同时传入；请二选一。');
   }
 
+  const manifestPath = values['workflow-manifest'] ?? (submitJsonlPath && submitJsonlPath + '.workflow.json');
+  const companion = manifestPath && (values['workflow-manifest'] || existsSync(manifestPath))
+    ? await helpers.readJsonFileSafe(manifestPath, 'Batch 原始任务输入清单')
+    : null;
   if (submitJsonlPath) {
     const jsonlText = await readFile(submitJsonlPath, 'utf8');
     checkOperatorPayload(jsonlText);
     const parsedInput = parseBatchInputJsonl(jsonlText, { defaultEndpoint: '/v1/responses' });
-    const built = buildBatchJsonl(parsedInput.requests, {
-      endpoint: parsedInput.endpoint,
+    const wireRequests = parsedInput.requests.map(({ workflow_context, ...request }) => request);
+    const boundRequests = companion ? workflowRequestsFromManifest(companion, wireRequests) : wireRequests;
+    const built = buildBatchJsonl(boundRequests, {
+      endpoint: parsedInput.endpoint, accountScope,
       allowAstraApi: false,
     });
-    // Order-insensitive logicalRequestId over normalized JSONL lines sorted by custom_id so
-    // swapping two lines in batch.jsonl never triggers a duplicate billable POST.
-    const normalizedLines = built.jsonl.trim().split('\n');
-    const orderInsensitiveLines = normalizedLines
-      .map((line, idx) => ({ customId: built.custom_ids[idx], line }))
-      .sort((a, b) => a.customId.localeCompare(b.customId))
-      .map(entry => entry.line);
-    const orderInsensitiveSha = sha256Hex(`${orderInsensitiveLines.join('\n')}\n`);
-    const baseLogicalId = 'cli-batch-' + sha256Hex(canonicalJson([
-      accountScope,
-      parsedInput.endpoint,
-      orderInsensitiveSha,
-    ]));
-
-    // Check existing ledger attempt BEFORE any billable POST to guarantee 0 duplicate POSTs!
-    // Allow a fresh retry slot ONLY when a prior attempt is provably pre-batch zero-charge terminal
-    // (rejected/failed_known with confirmed_zero_charge=true, no batch_id, and no batch_post_sha256).
-    let logicalId = baseLogicalId;
-    let prior = ledger.getAttemptByLogicalId(logicalId, { accountScope });
-    let retryIdx = 0;
-    while (prior) {
-      const isPreBatchZeroChargeTerminal = Boolean(
-        (prior.status === 'rejected' || prior.status === 'failed_known') &&
-        prior.confirmed_zero_charge === true &&
-        !prior.provider_response_id &&
-        !prior.batch_manifest?.batch_post_sha256,
-      );
-      if (!isPreBatchZeroChargeTerminal) break;
-      retryIdx += 1;
-      logicalId = `${baseLogicalId}-r${retryIdx}`;
-      prior = ledger.getAttemptByLogicalId(logicalId, { accountScope });
-    }
+    const { logicalId, prior } = findBatchAttempt(ledger, accountScope, parsedInput.endpoint, built);
     if (prior) {
       if (prior.provider_response_id) {
         const polled = await client.retrieveBatch(prior.provider_response_id, {
           ...policy,
           maxRetries: 0,
           attemptId: prior.attempt_id,
+          workflowManifest: companion,
           downloadOutput,
         });
         const receipt = spendReceipt(ledger, prior.attempt_id, accountScope);
@@ -344,12 +290,17 @@ export async function runOpenAiBatchPollCommand({
       return { result, ok: false };
     }
 
-    const boundRequests = await bindBatchWorkflowInputs(parsedInput.requests, submitJsonlPath, helpers);
+    if (!companion && Object.values(built.line_specs).some(spec => batchWorkflowTask(spec.schema_json))) {
+      throw new Phase2CliError('工作流 Batch 需要与 JSONL 同源的 .workflow.json 清单。');
+    }
     const submitted = await client.submitBatch({
       requests: boundRequests,
       endpoint: parsedInput.endpoint,
       completion_window: '24h',
     }, { ...policy, maxRetries: 0, logicalRequestId: logicalId });
+    if (submitted.reused_from_ledger) {
+      return { ok: true, result: { ...submitted, mode: 'reused_from_ledger', request_count: built.line_count } };
+    }
     const resolvedAttemptId = submitted.attempt_id ?? ledger.getAttemptByLogicalId(logicalId, { accountScope })?.attempt_id ?? null;
     if (downloadOutput && submitted.batch_id) {
       const polled = await client.retrieveBatch(submitted.batch_id, {
@@ -377,6 +328,8 @@ export async function runOpenAiBatchPollCommand({
       request_count: built.line_count,
       custom_ids: built.custom_ids,
       receipt,
+      ...(submitted.batch_manifest?.reused_workflow_lines
+        ? { reused_workflow_lines: submitted.batch_manifest.reused_workflow_lines } : {}),
     };
     return { result, ok: Boolean(result.batch_id) };
   }
@@ -395,6 +348,7 @@ export async function runOpenAiBatchPollCommand({
     maxRetries: 0,
     ...(resolvedAttemptId ? { attemptId: resolvedAttemptId } : { bindPendingRecoveryByManifest: true }),
     downloadOutput,
+    workflowManifest: companion,
   };
   const polled = await client.retrieveBatch(batchId, pollPolicy);
   const finalAttemptId = resolvedAttemptId ?? polled?.attempt_id ?? null;

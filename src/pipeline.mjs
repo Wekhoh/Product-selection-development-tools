@@ -68,8 +68,8 @@ import {
   SCHEMA_VERSION as EVIDENCE_REVIEW_SCHEMA_VERSION,
   buildStage1DecisionsRequests,
   parseStage1DecisionsResponses,
-  buildWorkflowTaskRequest,
-  freezeWorkflowTaskContext,
+  prepareWorkflowTaskRequest,
+  executeIdempotentTask,
   parseWorkflowTaskResult,
   resolveFactoryInquiryEligibility,
   freezeEvidenceReviewPacket,
@@ -79,6 +79,7 @@ import {
   stageAndHashReviewAttachments,
 } from './openai/index.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
+import { workflowProgressDiagnostic } from './openai/background.mjs';
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
@@ -3329,13 +3330,6 @@ export async function runOptionalStage12LunaTriage({
   }
 }
 
-function workflowProgressDiagnostic(source) {
-  const error = source?.progress_error;
-  if (error?.code !== 'BACKGROUND_PROGRESS_FILE_WRITE_FAILED') return {};
-  const ioCode = typeof error.io_code === 'string' && /^[A-Z_]{2,40}$/.test(error.io_code) ? error.io_code : null;
-  return { progress_error: { code: error.code, io_code: ioCode } };
-}
-
 /**
  * Optional `gpt-6.1-terra` (`effort: 'xhigh'`) `/v1/responses` structured workflow task runner.
  * Validates inputs & builds strict Structured Output wire payloads offline first; degrades
@@ -3364,12 +3358,12 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
     };
   }
 
-  let frozenTaskInput;
+  let prepared;
   let builtRequest;
   try {
-    frozenTaskInput = freezeWorkflowTaskContext(taskName, taskInput);
-    builtRequest = buildWorkflowTaskRequest(taskName, frozenTaskInput, requestOptions);
-    if (taskName === 'rights-prescreen') {
+    prepared = prepareWorkflowTaskRequest(taskName, taskInput, requestOptions);
+    builtRequest = prepared.request;
+    if (prepared.task === 'rights-prescreen') {
       const background = policy?.background ?? requestOptions.background ?? true;
       builtRequest.background = assertStrictOptionalBoolean(background, 'background');
     }
@@ -3414,7 +3408,9 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
   try {
     resp = typeof responseExecutor === 'function'
       ? await responseExecutor(builtRequest)
-      : await client.createResponse(builtRequest, policy);
+      : await executeIdempotentTask({
+        ...prepared, client, policy, recoveryAttemptId: policy.recoveryAttemptId,
+      });
   } catch (err) {
     if (isAccountFencedPreDispatchError(err)) {
       return {
@@ -3474,7 +3470,7 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
   }
 
   try {
-    const parsed = parseWorkflowTaskResult(taskName, resp, frozenTaskInput);
+    const parsed = parseWorkflowTaskResult(taskName, resp, prepared.input);
     return {
       status: 'ready',
       execution_status: 'completed',
@@ -3484,6 +3480,7 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
       usage_cost_micros: resp?.usage_cost_micros ?? null,
       ...workflowProgressDiagnostic(resp),
       result: parsed,
+      reused_from_ledger: resp?.reused_from_ledger === true,
       reason: null,
     };
   } catch (parseErr) {

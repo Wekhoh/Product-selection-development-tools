@@ -42,10 +42,10 @@ const R1_GOVERNANCE_FILES = Object.freeze([
 
 // Shrink-only monotonic line ceilings on the 6 largest legacy monoliths (anti-relaxation rule: may only decrease).
 const MONOLITH_LINE_CEILINGS = Object.freeze({
-  'src/openai/budget-ledger.mjs': 6083,
-  'src/pipeline.mjs': 6064,
+  'src/openai/budget-ledger.mjs': 6068,
+  'src/pipeline.mjs': 6061,
   'src/fba-calculator.mjs': 6064,
-  'src/openai/client.mjs': 5837,
+  'src/openai/client.mjs': 5751,
   'src/store.mjs': 4309,
   'src/scoring.mjs': 4471,
 });

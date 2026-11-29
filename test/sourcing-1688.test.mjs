@@ -434,7 +434,7 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
   const pages = onlyFactory.map((offer, idx) => ({
     page: idx + 1, has_more: idx === 0, offer_ids: [offer.offer_id], receipt_ref: `synthetic-page-${idx + 1}`,
   }));
-  const rank = (offers, searchPages) => parse1688SearchRankingDecisionsResponses(offers, [{
+  const rank = (offers, searchPages, maxFactoriesToOpen = 1) => parse1688SearchRankingDecisionsResponses(offers, [{
     answers: offers.flatMap(offer => {
       const ids = get1688OfferRankDecisionQuestionIds(offer.offer_id);
       return [
@@ -442,8 +442,17 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
         { id: ids.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' },
       ];
     }),
-  }], { searchPages, maxFactoriesToOpen: 1 });
+  }], { searchPages, maxFactoriesToOpen });
   assert.equal(rank(onlyFactory, pages).comparable_offers_exhausted, true);
+  for (const [field, first, second] of [
+    ['seller_member_id', 'store-a', 'store-b'],
+    ['shop_url', 'https://store-a.1688.com', 'https://store-b.1688.com'],
+    ['company_name', 'Synthetic Store A', 'Synthetic Store B'],
+  ]) {
+    const conflicting = [{ ...single, [field]: first }, { ...onlyFactory[1], [field]: second }];
+    assert.equal(rank(conflicting, pages).comparable_offers_exhausted, false, field);
+    assert.equal(rank(conflicting, pages, 2).shortlist_to_open.length, 2, field);
+  }
   assert.equal(rank(onlyFactory, pages.slice(0, 1)).comparable_offers_exhausted, false);
   assert.equal(rank(onlyFactory, [pages[1]]).comparable_offers_exhausted, false);
   assert.equal(rank(onlyFactory, [{ ...pages[0], has_more: false }]).comparable_offers_exhausted, false);

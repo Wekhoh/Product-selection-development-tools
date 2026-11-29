@@ -129,13 +129,21 @@ function scrubRawEmailValue(value, maxDepth, seen, depth) {
   seen.set(value, out);
   for (const [k, v] of Object.entries(value)) {
     const cleanKey = DATA_IMAGE_URI_PREFIX_RE.test(k) ? k : k.replace(RAW_EMAIL_GLOBAL_RE, '[REDACTED_EMAIL]');
-    out[cleanKey] = scrubRawEmailValue(v, maxDepth, seen, depth + 1);
+    Object.defineProperty(out, cleanKey, {
+      value: scrubRawEmailValue(v, maxDepth, seen, depth + 1), enumerable: true, configurable: true, writable: true,
+    });
   }
   return out;
 }
 
 export function redactRawEmails(value, maxDepth = 64) {
   return scrubRawEmailValue(value, maxDepth, new Map(), 0);
+}
+
+export function sanitizeWorkflowEvidence(value, label) {
+  assertNoRawPii(value, label);
+  if (containsSecretToken(value)) throw new TypeError(label + ' contains a credential or secret token.');
+  return containsRawEmail(value) ? redactRawEmails(value) : value;
 }
 
 export function serializeRedactedResultBytes(result) {

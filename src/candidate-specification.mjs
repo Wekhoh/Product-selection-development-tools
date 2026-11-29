@@ -2,10 +2,18 @@ import { assertPlainObject, canonicalJson, sha256Hex } from './utils/objects.mjs
 
 export const LIFECYCLE_DEFERRAL_REASON = 'Synchronized from SQLite lifecycle_status: deferred.';
 
+function substantiveAttribute(value) {
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0;
+  return value != null && typeof value === 'object' && Object.values(value).some(substantiveAttribute);
+}
+
 export function reservoirPhysicalIdentity(spec) {
   assertPlainObject(spec, 'physical_spec');
   const { color, ...physical } = spec;
-  if (!Object.keys(physical).length) throw new TypeError('A physical specification is required to establish cluster identity.');
+  if (!substantiveAttribute(physical)) {
+    throw new TypeError('Supply a substantive physical attribute or an independent specification identifier.');
+  }
   return canonicalJson(physical);
 }
 

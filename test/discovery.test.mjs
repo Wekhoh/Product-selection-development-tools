@@ -12,7 +12,9 @@ test('all active intake channels resolve to their specified direction and observ
   for (const channel of active) {
     assert.equal(resolveChannelMeta(channel.channel_id).direction, channel.direction);
     if (channel.direction === 5) {
-      assert.deepEqual(channel.receipt_providers, ['exa', 'openai_web_search', 'local_browser']);
+      const expected = ['exa', 'openai_web_search', 'local_browser'];
+      if (channel.channel_id === 'flagship_companion_accessories') expected.push('sellersprite', 'sif');
+      assert.deepEqual(channel.receipt_providers, expected);
     }
   }
   assert.equal(resolveChannelMeta('kickstarter').channel_id, 'crowdfunding_kickstarter_indiegogo');

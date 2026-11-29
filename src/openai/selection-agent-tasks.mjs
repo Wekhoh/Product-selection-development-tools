@@ -1,5 +1,5 @@
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
-import { exactBidStatus, isOpportunisticTerm } from '../adapters/sif.mjs';
+import { aggregatePurchaseQueries, normalizeQueryKey, partitionPurchaseQueries } from '../adapters/sif.mjs';
 import { reservoirPhysicalIdentity } from '../candidate-specification.mjs';
 import { assertNoRawPii, assertNonemptyString, containsSecretToken } from '../contracts.mjs';
 import { DISCOVERY_CHANNELS, PROMOTION_TRACKS, resolveChannelMeta } from '../discovery-channels.mjs';
@@ -86,6 +86,11 @@ const FORBIDDEN_SOURCES = [
 
 function eligibleWaveSource(channel, row) {
   switch (channel.channel_id) {
+    case 'etsy':
+      return ['product_listing', 'listing', 'ranking_entry'].includes(row.kind) &&
+        Number.isFinite(row.reference_price_usd) &&
+        row.reference_price_usd >= BUSINESS_THRESHOLDS.etsy_handmade_reference_min_usd &&
+        row.reference_price_usd <= BUSINESS_THRESHOLDS.etsy_handmade_reference_max_usd;
     case '1688_rising_potential_lists':
       return row.kind === 'ranking_entry' && channel.ranking_kinds.includes(row.ranking_kind);
     case '1688_factory_cold_start':
@@ -121,8 +126,10 @@ function waveEvidence(input) {
     if (!(channel.receipt_providers ?? [channel.provider]).includes(row.provider)) {
       throw new TypeError('Receipt provider does not match discovery channel.');
     }
-    const origins = [row.receipt_ref, row.source_url, row.ranking_kind, row.platform, row.value];
-    if (String(row.platform ?? '').trim().toLowerCase() === 'x' ||
+    const origins = [row.channel_id, row.receipt_ref, row.source_url, row.ranking_kind, row.platform];
+    const platformQuery = row.kind === 'query_table' &&
+      /^(?:tiktok|x|twitter)(?:\.com)?(?:\s+(?:shop|login|official(?: site)?))?$/i.test(row.value.trim());
+    if (platformQuery || String(row.platform ?? '').trim().toLowerCase() === 'x' ||
         origins.some(value => typeof value === 'string' && FORBIDDEN_SOURCES.some(pattern => pattern.test(value)))) {
       throw new TypeError('Forbidden discovery source.');
     }
@@ -225,7 +232,7 @@ function purchaseEvidence(input) {
   if (!Array.isArray(brands)) throw new TypeError('third_party_brands must be an array.');
   return {
     form_id, direction: channel.direction, reverse_receipts: input.reverse_receipts,
-    third_party_brands: brands.map(brand => assertNonemptyString(brand, 'third_party_brand').toLowerCase()),
+    third_party_brands: brands.map(brand => normalizeQueryKey(assertNonemptyString(brand, 'third_party_brand'))),
     us_entry_search_complete: input.us_entry_search_complete === true,
     unbid_after_all_tiers: input.unbid_after_all_tiers === true,
     buyer_task: input.buyer_task ?? null, physical_spec: input.physical_spec ?? null,
@@ -234,49 +241,38 @@ function purchaseEvidence(input) {
 
 function isBrandNavigation(term, brands) {
   if (term.brand_navigation === true || term.intent === 'brand_navigation') return true;
-  const query = term.query.toLowerCase().trim().replace(/\s+/g, ' ');
+  const query = normalizeQueryKey(term.query);
   const navigational = query.replace(/\s+(?:official(?: store| website| site)?|store(?:front)?|website|shop)$/, '');
   return brands.includes(navigational);
 }
 
 function bindPurchaseEntries(output, evidence) {
-  const observed = new Map();
-  for (const receipt of evidence.reverse_receipts) {
-    for (const row of receipt.terms) {
-      const term = observed.get(row.query) ?? { refs: new Set(), paid: false, unbid: false, navigation: false, direct: false };
-      term.refs.add(receipt.receipt_ref);
-      term.navigation ||= isBrandNavigation(row, evidence.third_party_brands);
-      term.direct ||= row.entry_scope !== 'parent_functional_proxy';
-      const bidStatus = exactBidStatus(row);
-      term.paid ||= bidStatus === 'bid';
-      term.unbid ||= bidStatus === 'unbid';
-      observed.set(row.query, term);
-    }
-  }
+  const observed = aggregatePurchaseQueries(evidence.reverse_receipts.flatMap(receipt =>
+    receipt.terms.map(row => ({ ...row, provider: receipt.provider, receipt_ref: receipt.receipt_ref }))));
   const scope = output.entry_scope;
-  const eligible = [...observed.values()].filter(term => !term.navigation);
-  if (scope !== 'direct' && (evidence.direction !== 4 || !evidence.us_entry_search_complete || eligible.some(t => t.direct))) {
+  const eligible = [...observed.values()].filter(term =>
+    !term.rows.some(row => isBrandNavigation(row, evidence.third_party_brands)));
+  const isDirect = term => term.rows.some(row => row.entry_scope !== 'parent_functional_proxy');
+  if (scope !== 'direct' && (evidence.direction !== 4 || !evidence.us_entry_search_complete || eligible.some(isDirect))) {
     throw new TypeError('Cold-start scope requires an evidenced 1688 search with no dedicated US entry.');
   }
-  const main_entries = [];
-  const long_tail_opportunistic_terms = [];
+  const selected = new Map();
   const refs = new Set();
-  for (const query of new Set([...output.main_entries, ...output.long_tail_opportunistic_terms])) {
-    const term = observed.get(query);
-    if (!term) throw new TypeError('Selected query is not verbatim in reverse receipts: ' + query);
-    if (term.navigation) continue;
-    if (scope === 'direct' && !term.direct) throw new TypeError('Parent proxy cannot serve as a direct entry.');
-    for (const ref of term.refs) refs.add(ref);
-    const soleEntry = scope !== 'zero_us_entry' && eligible.length === 1;
-    const status = term.paid ? 'bid' : (term.unbid ? 'unbid' : 'unknown');
-    if (!soleEntry && isOpportunisticTerm(query, status)) {
-      long_tail_opportunistic_terms.push(query);
-    } else {
-      main_entries.push(query);
-    }
+  for (const query of [...output.main_entries, ...output.long_tail_opportunistic_terms]) {
+    const term = observed.get(normalizeQueryKey(query));
+    if (!term?.spellings.has(query)) throw new TypeError('Selected query is not verbatim in reverse receipts: ' + query);
+    if (!eligible.includes(term) || selected.has(term.key)) continue;
+    if (scope === 'direct' && !isDirect(term)) throw new TypeError('Parent proxy cannot serve as a direct entry.');
+    for (const row of term.rows) refs.add(row.receipt_ref);
+    selected.set(term.key, { ...term, query });
   }
+  const { main, opportunistic } = partitionPurchaseQueries([...selected.values()], {
+    preferredCore: new Set(output.main_entries.map(normalizeQueryKey)),
+  });
+  const main_entries = main.map(term => term.query);
+  const long_tail_opportunistic_terms = opportunistic.map(term => term.query);
   if (scope === 'zero_us_entry') {
-    if (!evidence.unbid_after_all_tiers || eligible.some(t => t.paid || !t.unbid) || main_entries.length) {
+    if (!evidence.unbid_after_all_tiers || eligible.some(term => term.bid_status !== 'unbid') || main_entries.length) {
       throw new TypeError('Zero US entry requires evidenced exhaustion of all bid tiers.');
     }
     for (const receipt of evidence.reverse_receipts) refs.add(receipt.receipt_ref);

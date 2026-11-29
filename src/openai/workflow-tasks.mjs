@@ -3,6 +3,7 @@ import { deepFreeze, isPlainObject, assertPlainObject } from '../utils/objects.m
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 import { DEFAULT_TERRA_MAX_OUTPUT_TOKENS } from './pricing.mjs';
 import { DiscoveryWavePlanner, MainPurchaseEntrySelector, ReservoirCurator } from './selection-agent-tasks.mjs';
+import { workflowScope } from './idempotent-executor.mjs';
 /**
  * Six first-principles OpenAI workflow task builders, strict deep-frozen JSON Schemas, and post-validators.
  *
@@ -21,11 +22,13 @@ import {
   assertNoRawPii,
   containsRawEmail,
   containsSecretToken,
+  sanitizeWorkflowEvidence,
   validatePainPointAndRubricJudgeOutput,
   validateSocialBridgeOutput,
   validateSpecMatcherOutput,
 } from '../contracts.mjs';
 import {
+  evaluateSingleFactoryCompleteKit,
   extractNormalizedFactoryIdentityKeys,
   resolveVerifiedFactoryKey,
 } from '../fba-calculator.mjs';
@@ -2113,17 +2116,17 @@ function soleComparableFactory(rankedOffers, pages) {
   }
   if (observedIds.size !== rankedOffers.length || rankedOffers.some(row => !observedIds.has(row.offer_id))) return false;
 
-  const factories = new Set();
+  const comparable = [];
   let matched = false;
   for (const row of rankedOffers) {
     if (row.predicate_refused || row.choice_refused) return false;
     if (row.complete_kit_likely === false &&
         ['demote_bare_part_or_incomplete', 'demote_wrong_spec_or_material'].includes(row.rank_tier)) continue;
     if (!row.canonical_factory_key) return false;
-    factories.add(row.canonical_factory_key);
+    comparable.push(row);
     if (row.rank_tier === 'priority_complete_kit_factory' && row.complete_kit_likely === true) matched = true;
   }
-  return matched && factories.size === 1;
+  return matched && evaluateSingleFactoryCompleteKit({ sku_lines: comparable }).is_single_factory_complete_kit;
 }
 
 function extract1688RequestsMetadata(requests) {
@@ -2431,6 +2434,8 @@ export function parse1688SearchRankingDecisionsResponses(offers, responses, {
       factory_id: normOffer.factory_id ?? null,
       supplier_id: normOffer.supplier_id ?? null,
       seller_member_id: normOffer.seller_member_id ?? null,
+      company_name: normOffer.company_name ?? null,
+      shop_url: normOffer.shop_url ?? null,
       canonical_factory_key: canonicalFactoryKey,
       factory_identity_keys: factoryIdentityKeys,
       factory_identity_known: factoryIdentityKeys.length > 0,
@@ -2478,16 +2483,15 @@ export function parse1688SearchRankingDecisionsResponses(offers, responses, {
   const allChoicesRefused = evaluated.length > 0 && evaluated.every(o => o.choice_refused);
   const noModelRankingAvailable = allRefused || allChoicesRefused;
   const shortlistToOpen = [];
-  const seenShortlistFactoryKeys = new Set();
   let confirmedDistinctFactoriesShortlisted = 0;
   if (!noModelRankingAvailable) {
     for (const offer of rankedOffers) {
       if (offer.demoted) continue;
       if (shortlistToOpen.length >= maxFactoriesToOpen) break;
-      const idKeys = Array.isArray(offer.factory_identity_keys) ? offer.factory_identity_keys : [];
-      if (idKeys.length > 0 && idKeys.some(k => seenShortlistFactoryKeys.has(k))) continue;
-      if (idKeys.length > 0) {
-        for (const k of idKeys) seenShortlistFactoryKeys.add(k);
+      if (offer.factory_identity_known) {
+        const alreadyRepresented = shortlistToOpen.some(prior => prior.factory_identity_known &&
+          evaluateSingleFactoryCompleteKit({ sku_lines: [prior, offer] }).is_single_factory_complete_kit);
+        if (alreadyRepresented) continue;
         confirmedDistinctFactoriesShortlisted += 1;
       }
       shortlistToOpen.push({ ...offer, action: 'open_for_terra_hd_verification' });
@@ -4067,8 +4071,8 @@ export function freezeWorkflowTaskContext(taskName, rawInput) {
     );
   }
   assertPlainObject(rawInput, `${canonicalTask} taskInput`);
-  const cloned = clonePlainDataDeep(rawInput, `${canonicalTask} taskInput`);
-  assertSafeInput(cloned, `${canonicalTask} taskInput`);
+  const snapshot = clonePlainDataDeep(rawInput, `${canonicalTask} taskInput`);
+  const cloned = sanitizeWorkflowEvidence(snapshot, `${canonicalTask} taskInput`);
 
   if (canonicalTask === 'social-bridge') {
     const platform = cloned.platform !== undefined && cloned.platform !== null
@@ -4166,6 +4170,7 @@ export function freezeWorkflowTaskContext(taskName, rawInput) {
   if (canonicalTask === 'return-cause-diagnosis') {
     const normalized = normalizeReturnCauseInput(cloned, { requireSpec: false });
     return deepFreeze({
+      ...workflowScope(cloned),
       ...normalized,
       evidence_refs: normalizeEvidenceRefsForContext(normalized.evidence_refs),
     });
@@ -4260,6 +4265,12 @@ export function buildWorkflowTaskRequest(taskName, itemInput, options = {}) {
     );
   }
   return entry.buildRequest(itemInput, options);
+}
+
+export function prepareWorkflowTaskRequest(taskName, rawInput, options) {
+  const input = freezeWorkflowTaskContext(taskName, rawInput);
+  const task = WORKFLOW_TASK_ALIASES[taskName];
+  return { task, input, request: buildWorkflowTaskRequest(task, input, options) };
 }
 
 export function parseWorkflowTaskResult(taskName, rawResponse, taskInput = null) {

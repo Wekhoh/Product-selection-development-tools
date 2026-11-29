@@ -153,7 +153,7 @@ const USAGE = [
   '  reverse-1688       --db <sqlite> --input <1688-spec.json> [--profile <profile.json>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (按 1688 成本算保底定价：1688 源头厂裸货价测美亚 30% 保底零售价与深挖)',
   '  profit-check       --input <profit-spec.json> [--output <out.json>]  (无状态，快速 2027 淡季利润体检 + 非 SIPP 合并费 + <=10mm 改盒可救检测)',
   '  openai-recover     --db <sqlite> --credential-file <json> --attempt-id <id> (alias --attempt) [--task <task> --input <original.json> [--patent-manifest <manifest.json>]] [--output <out.json>]  (GET 恢复原请求，可重建后台任务回执)',
-  '  openai-batch-poll  --db <sqlite> --credential-file <json> (--batch-id <id> | --submit-jsonl <batch.jsonl>) [--attempt <id>] [--download-output] [--output <out.json>]  (Batch API 提交/轮询)',
+  '  openai-batch-poll  --db <sqlite> --credential-file <json> (--batch-id <id> | --submit-jsonl <batch.jsonl>) [--workflow-manifest <file>] [--attempt <id>] [--download-output] [--output <out.json>]  (Batch API 提交/轮询)',
   '  rate-lookup        --input <rate-spec.json> [--persist-file <supplemental-rates.json>] [--output <out.json>]  (无状态，表外官网费率查证指令与落库助手)',
   '  calibration-track  --db <sqlite> [--input <tracking.json>] [--confirm-owner | --exclude-demo] [--list] [--summary] [--batch-id <id>] [--form <form-id>] [--output <out.json>]  (记录/查询校准追踪与主人回顾摘要)',
   '',
@@ -987,11 +987,14 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
   const patentManifest = values['patent-manifest'] && resolve(values['patent-manifest']);
   if (patentManifest && ((!recoverTask && command !== 'openai-task') || values.task !== 'patent-visual-compare')) throw new Phase2CliError('--patent-manifest 仅适用于专利附图比对。');
   const progress = values['progress-file'] && resolve(values['progress-file']);
-  const batchManifestPath = submitJsonlPath && submitJsonlPath + '.workflow.json';
-  const inputs = [credentialFile, inputPath, submitJsonlPath, batchManifestPath, sheet, patentManifest].filter(Boolean);
+  const dataInputs = [
+    inputPath, submitJsonlPath, submitJsonlPath && submitJsonlPath + '.workflow.json',
+    values['workflow-manifest'] && resolve(values['workflow-manifest']), sheet, patentManifest,
+  ].filter(Boolean);
+  const inputs = [credentialFile, ...dataInputs];
   const allProtectedSqlitePaths = [...new Set([...sqlitePaths(dbPath), ...sqlitePaths(budgetDbPath)])];
   if (inputs.some(p => allProtectedSqlitePaths.some(s => isSamePhysicalFileCli(p, s))) ||
-      [inputPath, submitJsonlPath, batchManifestPath, sheet, patentManifest].some(p => isSamePhysicalFileCli(p, credentialFile))) throw new Phase2CliError('凭据、输入与数据库需要各自独立的路径。');
+      dataInputs.some(p => isSamePhysicalFileCli(p, credentialFile))) throw new Phase2CliError('凭据、输入与数据库需要各自独立的路径。');
   let input = inputPath && await readJsonFileSafe(inputPath, '任务输入文件');
   if (patentManifest) {
     const bound = bindPatentDrawingManifest(input, await readJsonFileSafe(patentManifest, '专利附图清单'), patentManifest);
@@ -1059,18 +1062,11 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       if (progress && !background) throw new Phase2CliError('--progress-file 需要后台任务。');
       Object.assign(policy, { background, deleteAfterPersist: values['delete-after'] === true,
         ...(progress ? { progressFile: progress } : {}) });
-      let response;
       const taskResult = await runOptionalTerraWorkflowTask(task, input, {
-        enabled: true, requestOptions,
-        responseExecutor: async request => {
-          const legacyIds = [background, !background].flatMap(bg => [policy.deleteAfterPersist, !policy.deleteAfterPersist]
-            .map(cleanup => 'cli-task-' + sha256Hex(canonicalJson([accountScope, task, request, bg, cleanup]))));
-          response = await executeIdempotentTask({ client, task, input, request, policy, legacyIds, recoveryAttemptId: recoveryId });
-          return response;
-        },
+        enabled: true, client, requestOptions, policy: { ...policy, recoveryAttemptId: recoveryId },
       });
       if (recoverTask && taskResult.attempt_id !== recoveryId) throw new Phase2CliError('无法将原请求与恢复输入绑定。');
-      result = { ...taskResult, reused_from_ledger: response?.reused_from_ledger === true,
+      result = { ...taskResult, reused_from_ledger: taskResult.reused_from_ledger === true,
         receipt: taskResult.attempt_id ? spendReceipt(ledger, taskResult.attempt_id, accountScope) : null };
       ok = taskResult.status === 'ready';
     } else if (command === 'luna-1688-rank') {
@@ -1282,6 +1278,7 @@ export async function runPhase2Cli(
           check: { type: 'boolean' },
           'batch-id': { type: 'string' },
           'submit-jsonl': { type: 'string' },
+          'workflow-manifest': { type: 'string' },
           'download-output': { type: 'boolean' },
           'persist-file': { type: 'string' },
           'report-dir': { type: 'string' },

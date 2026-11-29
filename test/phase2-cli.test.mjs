@@ -11,7 +11,8 @@ import { openSelectionStore } from '../src/store.mjs';
 import { replayBatchIntoStore } from '../src/history-import.mjs';
 import { estimateGate1A2027, getFba2027RateTableSnapshot } from '../src/fba-calculator.mjs';
 import { freezeEvidenceReviewPacket } from '../src/openai/evidence-review.mjs';
-import { openOpenAiBudgetLedger, OpenAiClient } from '../src/openai/index.mjs';
+import { buildWorkflowTaskRequest, openOpenAiBudgetLedger, OpenAiClient } from '../src/openai/index.mjs';
+import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { renderReport } from '../src/report.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
 import { buildEvergreen2027OffPeakEconomics } from '../src/raw-ingest.mjs';
@@ -1127,7 +1128,7 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
   });
 });
 
-test('workflow Batch rejects unsupported quotes and reverse terms after the build files move', async () => {
+test('workflow Batch verifies quotes and reverse terms after the build files move', async () => {
   const social = { platform: 'reddit', source_ref: 'synthetic:post', post_text: 'I need a removable desk tray.',
     source_url: null, observed_at: '2026-11-27', event_dedup_key: 'synthetic-post' };
   const main = { form_id: 'synthetic-tray', source_channel: 'reddit',
@@ -1135,11 +1136,16 @@ test('workflow Batch rejects unsupported quotes and reverse terms after the buil
   const peers = [{ asin: 'B0SYNTH001', price_usd: 40 }];
   const market = { form_id: main.form_id, buyer_task: 'organize a desk', peers,
     spiral_watch: [{ asin: 'B0SYNTH002', list_price_usd: 32, watch_reasons: ['young_heavy_coupon_outlier'] }] };
-  for (const [task, input, forged, immediate] of [
-    ['social-bridge', social, { schema_version: 1, contract: 'SocialBridgeExtractor', status: 'extracted',
-      platform: social.platform, source_ref: social.source_ref, source_url: null, observed_at: social.observed_at,
-      event_dedup_key: social.event_dedup_key, verbatim_excerpt: 'a forged quote', buyer_task: 'organize',
-      candidate_phrases: ['desk tray'], notes: null }, false],
+  const extract = excerpt => ({
+    schema_version: 1, contract: 'SocialBridgeExtractor', status: 'extracted', platform: social.platform,
+    source_ref: social.source_ref, source_url: null, observed_at: social.observed_at, event_dedup_key: social.event_dedup_key,
+    verbatim_excerpt: excerpt, buyer_task: 'organize', candidate_phrases: ['desk tray'], notes: null,
+  });
+  const rawAddress = 'fixture' + '@example.invalid';
+  for (const [task, input, answer, immediate, usable = false] of [
+    ['social-bridge', social, extract('a forged quote'), false],
+    ['social-bridge', { ...social, post_text: social.post_text + ' Contact ' + rawAddress },
+      extract('Contact [REDACTED_EMAIL]'), false, true],
     ['main-purchase-entry', main, { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
       main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [] }, false],
     ['main-purchase-entry', main, { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
@@ -1158,6 +1164,8 @@ test('workflow Batch rejects unsupported quotes and reverse terms after the buil
       writeFileSync(source, JSON.stringify([{ custom_id: 'item', input }]));
       const built = await runCliMem(['openai-batch-build', '--task', task, '--input', source, '--output', wire]);
       assert.equal(built.code, 0, built.stderr);
+      assert.ok(!readFileSync(wire, 'utf8').includes(rawAddress));
+      assert.ok(!readFileSync(wire + '.workflow.json', 'utf8').includes(rawAddress));
       const calls = [];
       const batch = { id: 'batch_syn_domain', endpoint: '/v1/responses', input_file_id: 'file_syn_in' };
       const fetchImpl = (url, init) => {
@@ -1168,7 +1176,7 @@ test('workflow Batch rejects unsupported quotes and reverse terms after the buil
         if (path === '/v1/batches/' + batch.id) return makeJsonResponse(200, { ...batch, status: 'completed',
           output_file_id: 'file_syn_out', request_counts: { total: 1, completed: 1, failed: 0 } });
         assert.equal(path, '/v1/files/file_syn_out/content');
-        return makeJsonResponse(200, makeBatchOutputLine('item', JSON.stringify(forged)) + '\n');
+        return makeJsonResponse(200, makeBatchOutputLine('item', JSON.stringify(answer)) + '\n');
       };
       const poll = (...flags) => runCliMem(['openai-batch-poll', '--db', dbPath, '--credential-file', credPath, ...flags],
         { testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl } });
@@ -1180,18 +1188,215 @@ test('workflow Batch rejects unsupported quotes and reverse terms after the buil
         renameSync(wire + '.workflow.json', wire + '.workflow.moved');
         result = await poll('--batch-id', batch.id, '--download-output');
       }
-      assert.notEqual(result.code, 0, task + ' accepted fabricated evidence');
+      assert.equal(result.code === 0, usable, result.stderr || result.stdout);
       const report = JSON.parse(result.stdout);
       const row = report.reconciliation.by_custom_id.item;
-      assert.equal(row.usable, false);
-      assert.equal(row.content_status, 'invalid');
-      assert.match(row.domain_validation_error, /verbatim|reverse receipts|without silent deletion/);
+      assert.equal(row.usable, usable);
+      assert.equal(row.content_status, usable ? 'usable' : 'invalid');
+      if (!usable) assert.match(row.domain_validation_error, /verbatim|reverse receipts|without silent deletion/);
       assert.ok(row.usage_cost_micros > 0);
       assert.equal(report.receipt.status, 'completed');
-      assert.equal(report.receipt.content_status, 'invalid');
+      assert.equal(report.receipt.content_status, row.content_status);
       assert.deepEqual(calls.map(([method]) => method), ['POST', 'POST', 'GET', 'GET']);
     });
   }
+});
+
+async function withPurchaseBatch(check, { rejectFirstUpload = false } = {}) {
+  await withTempDirAsync(async dir => {
+    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
+    const task = 'main-purchase-entry';
+    const input = { form_id: 'synthetic-tray', spec_version: 1, source_channel: 'reddit', reverse_receipts: [
+      { provider: 'sif', receipt_ref: 'synthetic:reverse', terms: [{ query: 'desk tray' }] }] };
+    const payload = { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
+      main_entries: ['desk tray'], long_tail_opportunistic_terms: [] };
+    const source = join(dir, 'input.json');
+    const wire = join(dir, 'batch.jsonl');
+    const manifest = wire + '.workflow.json';
+    const calls = [];
+    let uploads = 0;
+    const fetchImpl = (url, init) => {
+      const path = new URL(url).pathname;
+      calls.push([init.method, path]);
+      if (path === '/v1/responses') return makeJsonResponse(200,
+        JSON.parse(makeBatchOutputLine('line', JSON.stringify(payload))).response.body);
+      if (path === '/v1/files') {
+        uploads++;
+        if (rejectFirstUpload && uploads === 1) return makeJsonResponse(400, { error: { message: 'invalid file' } });
+        return makeJsonResponse(200, { id: 'file_input_' + uploads, purpose: 'batch' });
+      }
+      const index = path === '/v1/batches' ? uploads : Number(path.match(/_(\d+)/)?.[1]);
+      const batch = { id: 'batch_test_' + index, input_file_id: 'file_input_' + index, endpoint: '/v1/responses' };
+      if (path === '/v1/batches') return makeJsonResponse(200, { ...batch, status: 'validating' });
+      if (path.startsWith('/v1/batches/')) return makeJsonResponse(200, { ...batch, status: 'completed',
+        output_file_id: 'file_output_' + index, request_counts: { total: 1, completed: 1, failed: 0 } });
+      return makeJsonResponse(200, makeBatchOutputLine('line', JSON.stringify(payload)) + '\n');
+    };
+    const hooks = { testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl } };
+    const live = (command, ...args) =>
+      runCliMem([command, '--db', dbPath, '--credential-file', credPath, ...args], hooks);
+    const build = async data => {
+      writeFileSync(source, JSON.stringify([{ custom_id: 'line', input: data }]));
+      const result = await runCliMem(['openai-batch-build', '--task', task, '--input', source, '--output', wire]);
+      assert.equal(result.code, 0, result.stderr);
+      return JSON.parse(readFileSync(wire, 'utf8'));
+    };
+    try {
+      await check({ task, input, payload, source, wire, manifest, calls, build, live, ledger,
+        client: new OpenAiClient({ ledger, credentialFile: credPath, ...hooks.openAiClientOptions }) });
+    } finally { ledger.close(); }
+  });
+}
+
+test('Batch reuses an existing single-task receipt and submits distinct versions or hashes independently', async () => {
+  await withPurchaseBatch(async ({ task, input, source, wire, calls, build, live }) => {
+    writeFileSync(source, JSON.stringify(input));
+    const single = await live('openai-task', '--task', task, '--input', source, '--output', source + '.result');
+    assert.equal(single.code, 0, single.stderr || single.stdout);
+    const submit = async data => {
+      await build(data);
+      const result = await live('openai-batch-poll', '--submit-jsonl', wire, '--download-output');
+      assert.equal(result.code, 0, result.stderr || result.stdout);
+      return JSON.parse(result.stdout);
+    };
+    assert.equal((await submit(input)).reused_from_ledger, true);
+    assert.deepEqual(calls.map(([method]) => method), ['POST']);
+    const second = await submit({ ...input, spec_version: 2, spec_sha256: 'a'.repeat(64) });
+    const third = await submit({ ...input, spec_version: 2, spec_sha256: 'b'.repeat(64) });
+    assert.notEqual(second.batch_id, third.batch_id);
+    assert.equal((await submit({ ...input, spec_version: 2, spec_sha256: 'a'.repeat(64) })).batch_id, second.batch_id);
+    assert.equal(calls.filter(([method]) => method === 'POST').length, 5);
+  });
+});
+
+test('rebuilt source manifests recover legacy Batch attempts through either polling entry point', async () => {
+  for (const standalone of [false, true]) {
+    await withPurchaseBatch(async ({ input, wire, manifest, calls, build, live, client, ledger, payload }) => {
+      const request = await build(input);
+      const legacy = 'cli-batch-' + sha256Hex(canonicalJson(['openai-default', '/v1/responses',
+        sha256Hex(readFileSync(wire))]));
+      const old = await client.submitBatch({ requests: [request] }, { logicalRequestId: legacy });
+      const before = calls.length;
+      let settledCost;
+      if (standalone) {
+        const detached = await client.retrieveBatch(old.batch_id, { downloadOutput: true });
+        assert.equal(detached.reconciliation.by_custom_id.line.content_status, 'invalid');
+        settledCost = ledger.getAttemptById(old.attempt_id).usage_cost_micros;
+      }
+      const flags = standalone ? ['--batch-id', old.batch_id, '--workflow-manifest', manifest] : ['--submit-jsonl', wire];
+      const result = await live('openai-batch-poll', ...flags, '--download-output');
+      assert.equal(result.code, 0, result.stderr || result.stdout);
+      const receipt = JSON.parse(result.stdout);
+      assert.equal(receipt.reconciliation.by_custom_id.line.workflow_result.main_entries[0], payload.main_entries[0]);
+      assert.equal(receipt.receipt.content_status, 'usable');
+      if (standalone) assert.equal(receipt.receipt.usage_cost_micros, settledCost);
+      assert.ok(calls.slice(before).every(([method]) => method === 'GET'));
+      const next = await live('openai-batch-poll', '--batch-id', old.batch_id, '--download-output');
+      assert.equal(next.code, 0, next.stderr || next.stdout);
+      await build({ ...input, spec_version: 2 });
+      const upgraded = await live('openai-batch-poll', '--submit-jsonl', wire);
+      assert.equal(upgraded.code, 0, upgraded.stderr || upgraded.stdout);
+      assert.notEqual(JSON.parse(upgraded.stdout).batch_id, old.batch_id);
+    });
+  }
+});
+
+test('generic programmatic Batch output does not acquire a workflow contract from its text', async () => {
+  await withPurchaseBatch(async ({ client }) => {
+    const job = await client.submitBatch({ requests: [{ custom_id: 'line', body: {
+      model: 'gpt-6.1-terra', input: 'Return a sample JSON object.', max_output_tokens: 4096,
+    } }] });
+    const result = await client.retrieveBatch(job.batch_id, { attemptId: job.attempt_id, downloadOutput: true });
+    assert.equal(result.reconciliation.by_custom_id.line.usable, true);
+  });
+});
+
+test('an operator can bind the original hashed spec to an explicit legacy Batch only once', async () => {
+  await withPurchaseBatch(async ({ input, manifest, calls, build, live, client, ledger }) => {
+    const original = { ...input, spec_version: 2, spec_sha256: 'a'.repeat(64) };
+    const request = await build(original);
+    const submitted = await client.submitBatch({ requests: [request] });
+    const recover = () => live('openai-batch-poll', '--batch-id', submitted.batch_id,
+      '--workflow-manifest', manifest, '--download-output');
+    const restored = await recover();
+    assert.equal(restored.code, 0, restored.stderr || restored.stdout);
+    assert.equal(ledger.getAttemptById(submitted.attempt_id).batch_manifest.line_specs.line.workflow_context.input.spec_sha256,
+      original.spec_sha256);
+    await build({ ...original, spec_sha256: 'b'.repeat(64) });
+    assert.notEqual((await recover()).code, 0);
+    assert.equal(calls.filter(([method]) => method === 'POST').length, 2);
+  });
+});
+
+test('a confirmed zero-charge upload failure leaves its workflow lines eligible for a new batch', async () => {
+  await withPurchaseBatch(async ({ input, wire, build, live, calls }) => {
+    await build(input);
+    const submit = () => live('openai-batch-poll', '--submit-jsonl', wire);
+    assert.notEqual((await submit()).code, 0);
+    const retry = await submit();
+    assert.equal(retry.code, 0, retry.stdout || retry.stderr);
+    assert.equal(calls.filter(([, path]) => path === '/v1/batches').length, 1);
+  }, { rejectFirstUpload: true });
+});
+
+test('repeating a programmatic workflow Batch resumes its reserved scope with no second POST', async () => {
+  await withPurchaseBatch(async ({ task, input, calls, build, client }) => {
+    const request = await build(input);
+    const params = { requests: [{ ...request, workflow_context: { task, input } }] };
+    const first = await client.submitBatch(params);
+    const resumed = await client.submitBatch(params, { downloadOutput: true });
+    assert.equal(resumed.batch_id, first.batch_id);
+    assert.equal(resumed.reconciliation.by_custom_id.line.usable, true);
+    assert.equal((await client.submitBatch(params)).already_settled, true);
+    assert.deepEqual(calls.map(([method]) => method), ['POST', 'POST', 'GET', 'GET']);
+  });
+});
+
+test('a mixed Batch uploads only missing work and preserves the local line on standalone polling', async () => {
+  await withPurchaseBatch(async ({ task, input, source, wire, manifest, calls, live, ledger }) => {
+    writeFileSync(source, JSON.stringify(input));
+    const single = await live('openai-task', '--task', task, '--input', source, '--output', source + '.result');
+    assert.equal(single.code, 0, single.stderr);
+    writeFileSync(source, JSON.stringify([{ custom_id: 'cached', input }, { custom_id: 'line', input: { ...input, spec_version: 2 } }]));
+    const built = await runCliMem(['openai-batch-build', '--task', task, '--input', source, '--output', wire]);
+    assert.equal(built.code, 0, built.stderr);
+    const submit = await live('openai-batch-poll', '--submit-jsonl', wire);
+    assert.equal(submit.code, 0, submit.stderr);
+    const { batch_id, attempt_id } = JSON.parse(submit.stdout);
+    assert.deepEqual(ledger.getAttemptById(attempt_id).batch_manifest.custom_ids, ['line']);
+    for (const flags of [['--batch-id', batch_id], ['--submit-jsonl', wire]]) {
+      const readback = await live('openai-batch-poll', ...flags, '--download-output');
+      assert.equal(readback.code, 0, readback.stderr || readback.stdout);
+      const result = JSON.parse(readback.stdout);
+      assert.equal(result.reused_workflow_lines.cached.usage_cost_micros, 0);
+      assert.equal(result.reconciliation.by_custom_id.line.usable, true);
+    }
+    assert.equal(calls.filter(([method]) => method === 'POST').length, 3);
+    const swapped = JSON.parse(readFileSync(manifest, 'utf8'));
+    swapped.items[0].input.spec_version = 3;
+    writeFileSync(manifest, JSON.stringify(swapped));
+    const wrong = await live('openai-batch-poll', '--batch-id', batch_id, '--workflow-manifest', manifest, '--download-output');
+    assert.notEqual(wrong.code, 0, 'A cached Batch line cannot be rebound to another specification.');
+  });
+});
+
+test('the Batch sidecar and SQLite retain the same scrubbed source used to validate literal output', async () => {
+  await withPurchaseBatch(async ({ task, input, manifest, build, client, ledger }) => {
+    const address = 'fixture' + '@' + 'example.invalid';
+    const data = { ...input, buyer_task: 'Contact ' + address, private_note: address };
+    const request = await build(data);
+    const sidecar = readFileSync(manifest, 'utf8');
+    assert.ok(!sidecar.includes(address));
+    assert.ok(JSON.stringify(request.body).includes('[REDACTED_EMAIL]'));
+    const job = await client.submitBatch({ requests: [{ ...request, workflow_context: { task, input: data } }] });
+    const stored = ledger.getAttemptById(job.attempt_id).batch_manifest;
+    assert.ok(!JSON.stringify(stored).includes(address));
+    assert.equal(stored.line_specs.line.workflow_context.input.buyer_task, JSON.parse(sidecar).items[0].input.buyer_task);
+    const cleanBody = buildWorkflowTaskRequest(task, input);
+    await assert.rejects(client.submitBatch({ requests: [{ custom_id: 'secret', body: cleanBody,
+      workflow_context: { task, input: { ...input, notes: 'sk-' + 'syntheticsecret'.repeat(4) } } }] }));
+  });
 });
 
 test('detached or cross-wired workflow Batch inputs fail before the first upload', async () => {

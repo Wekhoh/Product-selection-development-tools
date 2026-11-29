@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { buildBatchJsonl, buildWorkflowTaskRequest, parseWorkflowTaskResult } from '../src/openai/index.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { extractSifThreeTierBidPlan } from '../src/adapters/sif.mjs';
+import { reservoirPhysicalIdentity } from '../src/candidate-specification.mjs';
 
 const paidAccessory = 'desk stand compatible with SynthDock Pro';
 const unbidAccessory = 'small adjustable desktop bracket for organizer';
@@ -17,6 +18,62 @@ const reverseInput = {
     ] },
   ],
 };
+
+test('reverse receipts share bid evidence and preserve literal spellings across both purchase paths', () => {
+  const other = 'travel stand for my screen';
+  const unknown = 'small metal holder for portable panels';
+  const rows = [
+    { query: paidAccessory, bid_status: 'unbid' },
+    { query: paidAccessory.toUpperCase(), exactPpc: 1.4 },
+    { query: paidAccessory.replace(' ', '  '), cpc_fixed_exact: 1.2 },
+    { query: other, cpc_raise_exact: 0.8 },
+    { query: unknown, bid_status: 'unbid' },
+    { query: unknown.toUpperCase() },
+  ];
+  const receipts = rows.map((row, index) => ({
+    provider: index === 1 ? 'sellersprite' : 'sif', receipt_ref: 'synthetic:bid-' + index, terms: [row],
+  }));
+  const result = parseWorkflowTaskResult('main-purchase-entry', {
+    contract: 'MainPurchaseEntrySelector', entry_scope: 'direct', main_entries: [paidAccessory],
+    long_tail_opportunistic_terms: [paidAccessory.toUpperCase(), other, unknown],
+  }, { ...reverseInput, reverse_receipts: receipts });
+  assert.deepEqual(result.main_entries, [paidAccessory, other, unknown]);
+  assert.deepEqual(result.long_tail_opportunistic_terms, []);
+  assert.deepEqual(new Set(result.evidence_refs), new Set(receipts.map(row => row.receipt_ref)));
+  const plan = extractSifThreeTierBidPlan({ queries: rows });
+  assert.deepEqual(plan.entries.map(row => row.query), result.main_entries);
+  assert.equal(plan.entries[0].sellersprite.value, 1.4);
+  assert.equal(plan.entries[0].sif.value, 1.2);
+  assert.equal(plan.entries[1].sif.cpc_raise_exact, 0.8);
+});
+
+test('an all-unbid niche keeps its selected core entries before routing other long terms', () => {
+  const queries = ['small oak stand for a monitor', 'short steel stand for small monitors',
+    'brass stand for a portable screen', 'folding stand for a second screen'];
+  const terms = queries.map(query => ({ query, all_tiers_exhausted: true }));
+  const result = parseWorkflowTaskResult('main-purchase-entry', {
+    contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
+    main_entries: [queries[0]], long_tail_opportunistic_terms: queries.slice(1),
+  }, { ...reverseInput, reverse_receipts: [{ provider: 'sif', receipt_ref: 'synthetic:all-unbid', terms }] });
+  assert.deepEqual(result.main_entries, [queries[0]]);
+  assert.deepEqual(result.long_tail_opportunistic_terms, queries.slice(1));
+  const plan = extractSifThreeTierBidPlan({ queries: terms });
+  assert.ok(plan.entries.length >= 1 && plan.entries.length <= 3);
+  assert.equal(plan.unbid_after_all_tiers, true);
+  assert.equal(plan.entries.length + plan.long_tail_opportunistic_terms.length, queries.length);
+});
+
+test('physical identity requires a substantive attribute after removing color', () => {
+  for (const physical_spec of [{ material: null, pack_count: null }, { material: '   ', color: 'blue' },
+    { dimensions: { width: null }, parts: [null, {}] }, { pack_count: 0 }]) {
+    assert.throws(() => reservoirPhysicalIdentity(physical_spec), /physical/i);
+    assert.throws(() => buildWorkflowTaskRequest('reservoir-curator', { wave_id: 'synthetic', leads: [
+      { lead_id: 'sample', source_channel: 'reddit', gate0_status: 'allowed', physical_spec },
+    ] }), /physical/i);
+  }
+  assert.notEqual(reservoirPhysicalIdentity({ components: [{ count: 2 }] }),
+    reservoirPhysicalIdentity({ components: [{ count: 4 }] }));
+});
 
 test('reverse receipts govern verbatim main terms, paid long queries, unknown bids and brand navigation', () => {
   const request = buildWorkflowTaskRequest('main-purchase-entry', reverseInput);
@@ -60,6 +117,11 @@ test('1688 cold starts require real reverse-lookup evidence for a functional pro
   assert.throws(() => parse('zero_us_entry', [], input));
   const empty = { ...input, unbid_after_all_tiers: true, reverse_receipts: [{ ...input.reverse_receipts[0], terms: [] }] };
   assert.equal(parse('zero_us_entry', [], empty).unbid_after_all_tiers, true);
+  const unbidProxy = { ...empty, reverse_receipts: [{ ...empty.reverse_receipts[0], terms: [
+    { query: unbidAccessory, entry_scope: 'parent_functional_proxy', bid_status: 'unbid' },
+  ] }] };
+  assert.throws(() => parseWorkflowTaskResult('main-purchase-entry', { contract: 'MainPurchaseEntrySelector',
+    entry_scope: 'zero_us_entry', main_entries: [], long_tail_opportunistic_terms: [unbidAccessory] }, unbidProxy));
   assert.throws(() => parse('zero_us_entry', [], { ...empty, reverse_receipts: [] }));
   assert.throws(() => parse('zero_us_entry', [], { ...empty, us_entry_search_complete: false }));
 });
@@ -156,5 +218,19 @@ test('wave plans bind every query and channel to an admitted receipt row', () =>
     { ...project, source_url: 'https://example.org/mislabeled-campaign' }));
   for (const platform of ['TikTok', 'X', 'Vine 次月']) {
     assert.throws(() => planSource('reddit', { kind: 'community_post', platform }));
+  }
+  const post = { kind: 'community_post', value: 'Saw it on TikTok yesterday. I need a removable stand.' };
+  assert.equal(planSource('reddit', post).query, post.value);
+  assert.throws(() => planSource('reddit', { ...post, source_url: 'https://www.tiktok.com/example' }));
+  for (const kind of ['product_listing', 'listing', 'ranking_entry']) {
+    for (const reference_price_usd of [50, 120]) {
+      assert.equal(planSource('etsy', { kind, reference_price_usd }).direction, 5);
+    }
+    for (const reference_price_usd of [12, 121, null]) {
+      assert.throws(() => planSource('etsy', { kind, reference_price_usd }));
+    }
+  }
+  for (const provider of ['sif', 'sellersprite']) {
+    assert.equal(planSource('flagship_companion_accessories', { provider }).provider, provider);
   }
 });

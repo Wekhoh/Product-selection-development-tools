@@ -13,7 +13,12 @@
  *  - 50%-discount Batch `.jsonl` builder/parser & durable upload-bound submission (`/v1/responses`)
  */
 import { mapDecisionAnswers } from './decision-answers.mjs';
-import { bindBatchWorkflowContext, validateBatchWorkflowResult } from './batch-workflow.mjs';
+import { reconcileBatchFilesByCustomId } from './batch-reconciliation.mjs';
+export { reconcileBatchFilesByCustomId };
+import {
+  bindBatchWorkflowContext, planWorkflowBatch, rebuildBatchWorkflowManifest,
+  validateBatchWorkflowResult,
+} from './batch-workflow.mjs';
 import { readFileSync } from 'node:fs';
 import {
   assertNoRawPii,
@@ -1577,151 +1582,6 @@ export function parseBatchInputJsonl(jsonlText, {
 }
 
 /**
- * Reconcile parsed Batch `output_file` and `error_file` results by `custom_id`, preserving
- * submitted manifest order (preventing out-of-order misalignment), surfacing partial successes,
- * error lines, missing/expired items, duplicates, unexpected IDs, and known vs unknown spend.
- */
-export function reconcileBatchFilesByCustomId({
-  parsedOutput = null,
-  parsedError = null,
-  manifestCustomIds = null,
-  batchStatus = null,
-  outputFileError = null,
-  errorFileError = null,
-} = {}) {
-  const outputById = parsedOutput?.by_custom_id ?? Object.create(null);
-  const errorById = parsedError?.by_custom_id ?? Object.create(null);
-  const outputIds = Object.keys(outputById);
-  const errorIds = Object.keys(errorById);
-  const hasManifest = Array.isArray(manifestCustomIds) && manifestCustomIds.length > 0;
-  const manifestSet = hasManifest ? new Set(manifestCustomIds) : null;
-
-  const duplicateCustomIds = [];
-  const unexpectedCustomIds = [];
-  const missingCustomIds = [];
-  const succeededCustomIds = [];
-  const failedCustomIds = [];
-  const items = [];
-  const byCustomId = Object.create(null);
-
-  const observedUnion = [...new Set([...outputIds, ...errorIds])];
-  for (const cid of observedUnion) {
-    if (Object.hasOwn(outputById, cid) && Object.hasOwn(errorById, cid)) {
-      duplicateCustomIds.push(cid);
-    }
-    if (manifestSet && !manifestSet.has(cid)) {
-      unexpectedCustomIds.push(cid);
-    }
-  }
-
-  const orderedIds = hasManifest ? manifestCustomIds : observedUnion;
-  let nonConflictKnownMicrosBig = 0n;
-  for (const cid of orderedIds) {
-    const inOut = Object.hasOwn(outputById, cid);
-    const inErr = Object.hasOwn(errorById, cid);
-    let entry;
-    if (inOut && inErr) {
-      entry = {
-        custom_id: cid,
-        ok: false,
-        usable: false,
-        status: 'duplicate_conflict',
-        source_file: 'both',
-        http_status: outputById[cid].http_status ?? errorById[cid].http_status ?? null,
-        content_status: 'invalid',
-        error: `Duplicate custom_id "${cid}" appeared in both output_file and error_file.`,
-        output_entry: outputById[cid],
-        error_entry: errorById[cid],
-        usage: null,
-        usage_cost_micros: null,
-      };
-      failedCustomIds.push(cid);
-    } else if (inOut) {
-      entry = { ...outputById[cid], source_file: 'output_file' };
-      if (Number.isSafeInteger(entry.usage_cost_micros) && entry.usage_cost_micros > 0) {
-        nonConflictKnownMicrosBig += BigInt(entry.usage_cost_micros);
-      }
-      if (entry.usable === true) {
-        succeededCustomIds.push(cid);
-      } else {
-        failedCustomIds.push(cid);
-      }
-    } else if (inErr) {
-      entry = { ...errorById[cid], source_file: 'error_file' };
-      if (Number.isSafeInteger(entry.usage_cost_micros) && entry.usage_cost_micros > 0) {
-        nonConflictKnownMicrosBig += BigInt(entry.usage_cost_micros);
-      }
-      failedCustomIds.push(cid);
-    } else {
-      missingCustomIds.push(cid);
-      const missingStatus = batchStatus === 'expired'
-        ? 'expired'
-        : (batchStatus === 'cancelled' ? 'cancelled' : 'missing');
-      entry = {
-        custom_id: cid,
-        ok: false,
-        usable: false,
-        status: missingStatus,
-        source_file: null,
-        http_status: null,
-        content_status: 'missing',
-        error: missingStatus === 'expired'
-          ? 'Batch item did not complete before batch expiry.'
-          : (missingStatus === 'cancelled'
-            ? 'Batch item did not complete before batch cancellation.'
-            : 'Batch item missing from both output_file and error_file.'),
-        usage: null,
-        usage_cost_micros: null,
-      };
-    }
-    items.push(entry);
-    defineSafeProp(byCustomId, cid, entry);
-  }
-
-  // Exclude duplicate_conflict & unexpected lines from known_usage_cost_micros to prevent
-  // double-counting the same response across output_file + error_file (which would trip USAGE_REDUCTION_FORBIDDEN).
-  const knownUsageMicrosBig = (duplicateCustomIds.length === 0 && unexpectedCustomIds.length === 0)
-    ? BigInt(parsedOutput?.known_usage_cost_micros ?? 0) + BigInt(parsedError?.known_usage_cost_micros ?? 0)
-    : nonConflictKnownMicrosBig;
-  const knownUsageCostMicros = safeMicrosToNumber(knownUsageMicrosBig);
-  const hasUnknownUsage = Boolean(
-    outputFileError ||
-    errorFileError ||
-    parsedOutput?.has_unknown_usage ||
-    parsedError?.has_unknown_usage ||
-    missingCustomIds.length > 0 ||
-    duplicateCustomIds.length > 0 ||
-    unexpectedCustomIds.length > 0 ||
-    (!parsedOutput && !parsedError && orderedIds.length > 0),
-  );
-  const partialSuccess =
-    succeededCustomIds.length > 0 &&
-    (failedCustomIds.length > 0 || missingCustomIds.length > 0 || Boolean(parsedError) || Boolean(errorFileError));
-
-  return {
-    total_expected: hasManifest ? manifestCustomIds.length : items.length,
-    output_line_count: parsedOutput?.total_lines ?? 0,
-    error_line_count: parsedError?.total_lines ?? 0,
-    succeeded_count: succeededCustomIds.length,
-    failed_count: failedCustomIds.length,
-    missing_count: missingCustomIds.length,
-    partial_success: partialSuccess,
-    known_usage_cost_micros: knownUsageCostMicros,
-    total_usage_cost_micros: hasUnknownUsage ? null : knownUsageCostMicros,
-    has_unknown_usage: hasUnknownUsage,
-    ...(outputFileError ? { output_file_error: outputFileError } : {}),
-    ...(errorFileError ? { error_file_error: errorFileError } : {}),
-    succeeded_custom_ids: succeededCustomIds,
-    failed_custom_ids: failedCustomIds,
-    missing_custom_ids: missingCustomIds,
-    duplicate_custom_ids: duplicateCustomIds,
-    unexpected_custom_ids: unexpectedCustomIds,
-    items,
-    by_custom_id: byCustomId,
-  };
-}
-
-/**
  * Build validated `.jsonl` payload + cryptographic manifest for OpenAI Batch API
  * (`/v1/responses` or `/v1/images/generations`) with 50%-off conservative cent reservation.
  */
@@ -1805,23 +1665,27 @@ export function buildBatchJsonl(rawRequests, options = {}) {
       jsonSchema,
       lockedLogicalRequestId,
     } = normalizeBody(origBodyRef ?? rawBody);
-    if (lockedLogicalRequestId !== null) {
-      if (cleanCustomId !== lockedLogicalRequestId) {
-        throw new OpenAiPolicyError(
-          `Batch requests[${i}].custom_id ("${cleanCustomId}") must match locked logical request ID "${lockedLogicalRequestId}".`,
-          { code: 'LOCKED_LOGICAL_REQUEST_ID_MISMATCH', notDispatched: true },
-        );
-      }
-      if (seenLockedIds.has(lockedLogicalRequestId)) {
+    if (lockedLogicalRequestId !== null && cleanCustomId !== lockedLogicalRequestId) {
+      throw new OpenAiPolicyError(
+        `Batch requests[${i}].custom_id ("${cleanCustomId}") must match locked logical request ID "${lockedLogicalRequestId}".`,
+        { code: 'LOCKED_LOGICAL_REQUEST_ID_MISMATCH', notDispatched: true },
+      );
+    }
+    delete wire.service_tier;
+    const context = item.workflow_context
+      ? bindBatchWorkflowContext(item.workflow_context, wire, normalizeBody, options.accountScope)
+      : null;
+    const lineLogicalId = lockedLogicalRequestId ?? context?.logical_request_id;
+    if (lineLogicalId) {
+      if (seenLockedIds.has(lineLogicalId)) {
         throw new OpenAiValidationError(
-          `Duplicate locked logical request ID "${lockedLogicalRequestId}" in Batch requests.`,
+          `Duplicate locked logical request ID "${lineLogicalId}" in Batch requests.`,
           { code: 'DUPLICATE_BATCH_CUSTOM_ID' },
         );
       }
-      seenLockedIds.add(lockedLogicalRequestId);
-      lockedLogicalIds.push(lockedLogicalRequestId);
+      seenLockedIds.add(lineLogicalId);
+      lockedLogicalIds.push(lineLogicalId);
     }
-    delete wire.service_tier;
     const normalizedBody = wire;
     const canonicalLineModel = canonicalModel;
     const lineSpecObj = {
@@ -1829,7 +1693,7 @@ export function buildBatchJsonl(rawRequests, options = {}) {
       model: canonicalModel,
       expects_json_object: expectsJsonObject,
       schema_json: jsonSchema ?? null,
-      ...(item.workflow_context ? { workflow_context: bindBatchWorkflowContext(item.workflow_context, wire, normalizeBody) } : {}),
+      ...(context ? { workflow_context: context } : {}),
     };
     const explicitIn = Number.isSafeInteger(item.estimatedInputTokens) && item.estimatedInputTokens >= 0
       ? Math.max(inferredInputTokens, item.estimatedInputTokens)
@@ -3460,15 +3324,15 @@ export class OpenAiClient {
     );
   }
 
-  _backgroundActiveEnvelope(attempt, response = null) {
+  _backgroundActiveEnvelope(attempt, response = null, verifiedLocalReceipt = false) {
     const rawResponse = response ?? attempt.raw_receipt ?? null;
     const extracted = extractResponsesContent(rawResponse, {
       expectsJsonObject: ['json_object', 'json_schema'].includes(attempt.response_format?.type),
       jsonSchema: attempt.response_format?.schema ?? null,
     });
     const settled = isSettledResponseAttempt(attempt);
-    const hasTerminalReceipt = settled || hasPersistedBackgroundTerminal(attempt);
-    const usable = settled && attempt.status === 'completed' && attempt.content_status === 'usable';
+    const hasTerminalReceipt = verifiedLocalReceipt || settled || hasPersistedBackgroundTerminal(attempt);
+    const usable = (settled || verifiedLocalReceipt) && attempt.status === 'completed' && attempt.content_status === 'usable';
     return {
       ok: usable,
       usable,
@@ -3507,7 +3371,7 @@ export class OpenAiClient {
       throw new OpenAiValidationError('Completed workflow receipt is missing or its digest does not match.');
     }
     if (row.endpoint === '/v1/responses') {
-      return { ...this._backgroundActiveEnvelope(row), usage_cost_micros: 0, reused_from_ledger: true };
+      return { ...this._backgroundActiveEnvelope(row, null, true), usage_cost_micros: 0, reused_from_ledger: true };
     }
     const mapped = mapDecisionAnswers(row.raw_receipt, validateDecisionQuestions(request.questions), true,
       text => scrubTextForReceipt(text, apiKey));
@@ -4741,6 +4605,7 @@ export class OpenAiClient {
     const ledger = this._requireBillableLedger(eff);
 
     const builtBatch = buildBatchJsonl(rawParams.requests, {
+      accountScope: eff.accountScope,
       endpoint: rawParams.endpoint ?? '/v1/responses',
       allowAstraApi: eff.allowAstraApi,
       uncappedWebSearchReservationCalls: eff.uncappedWebSearchReservationCalls,
@@ -4921,17 +4786,27 @@ export class OpenAiClient {
 
     let endpoint = rawParams.endpoint ?? '/v1/responses';
     let builtBatch = null;
+    let workflowPlan;
     if (hasRequests) {
-      builtBatch = buildBatchJsonl(rawParams.requests, {
-        endpoint,
+      const options = {
+        endpoint, accountScope: eff.accountScope,
         allowAstraApi: eff.allowAstraApi,
         uncappedWebSearchReservationCalls: eff.uncappedWebSearchReservationCalls,
-      });
+      };
+      builtBatch = buildBatchJsonl(rawParams.requests, options);
       const endpointsUsed = Object.keys(builtBatch.endpoint_counts);
       if (endpointsUsed.length !== 1) {
         throw new OpenAiValidationError('A single OpenAI Batch submission must target one uniform endpoint.');
       }
       endpoint = endpointsUsed[0];
+      if (Object.values(builtBatch.line_specs).some(spec => spec.workflow_context)) {
+        workflowPlan = planWorkflowBatch(rawParams.requests, builtBatch, this, {
+          ...policy, ledger: this._requireBillableLedger(eff), accountScope: eff.accountScope,
+        }, endpoint, eff.logicalRequestId ?? rawParams.logical_request_id ?? rawParams.logicalRequestId);
+        if (workflowPlan.reused && workflowPlan.remaining.length) {
+          builtBatch = buildBatchJsonl(workflowPlan.remaining, options);
+        }
+      }
     }
     const params = snapshotPlainValue(rawParams, 'Batch params');
 
@@ -4949,14 +4824,8 @@ export class OpenAiClient {
     if (builtBatch) {
       reservedCents = builtBatch.estimated_reservation_cents;
       verifiedManifest = {
-        endpoint,
-        jsonl_sha256: builtBatch.jsonl_sha256,
-        line_count: builtBatch.line_count,
-        custom_ids: [...builtBatch.custom_ids],
-        locked_logical_ids: [...builtBatch.locked_logical_ids],
-        line_models: cloneSafeMapRecord(builtBatch.line_models),
-        line_specs: cloneSafeMapRecord(builtBatch.line_specs),
-        estimated_reservation_cents: reservedCents,
+        ...builtBatch.batch_manifest,
+        ...(workflowPlan?.reused ? { reused_workflow_lines: workflowPlan.reused } : {}),
         input_file_id: null,
         uploaded_file_id: null,
       };
@@ -5079,10 +4948,31 @@ export class OpenAiClient {
       input_file_id: inputFileId,
       jsonl_sha256: verifiedManifest.jsonl_sha256,
       custom_ids: verifiedManifest.custom_ids,
+      ...(workflowPlan ? { workflow_request_id: workflowPlan.logicalId } : {}),
       metadata: clonedMetadata,
     };
     const payloadSha256 = computeRequestPayloadSha256('/v1/batches', JSON.stringify(payloadIdentity));
-    const logicalRequestId = eff.logicalRequestId ?? params.logical_request_id ?? params.logicalRequestId ?? `batch-req-${generatePiiSafeUuid()}`;
+    const logicalRequestId = eff.logicalRequestId ?? params.logical_request_id ?? params.logicalRequestId ??
+      workflowPlan?.logicalId ?? `batch-req-${generatePiiSafeUuid()}`;
+    if (workflowPlan?.prior) {
+      const prior = workflowPlan.prior;
+      this._assertBoundAttemptConnection(prior, eff, credentialFingerprintSha256);
+      if (prior.provider_response_id) {
+        return this.retrieveBatch(prior.provider_response_id, {
+          ...policy, attemptId: prior.attempt_id, boundWorkflowRequests: rawParams.requests,
+        });
+      }
+      return {
+        ok: false, status: prior.status, attempt_id: prior.attempt_id, logical_request_id: logicalRequestId,
+        batch_id: null, duplicate_post_prevented: true, reused_existing_attempt: true,
+      };
+    }
+    if (workflowPlan?.remaining.length === 0) {
+      return {
+        ok: true, status: 'completed', logical_request_id: logicalRequestId, custom_ids: builtBatch.custom_ids,
+        reused_from_ledger: true, usage_cost_micros: 0, reused_workflow_lines: workflowPlan.reused,
+      };
+    }
 
     const attempt = ledger.reserveBillableRequest({
       logicalRequestId,
@@ -5361,7 +5251,17 @@ export class OpenAiClient {
     const requestSignal = buildTimeoutSignal(eff.timeoutMs, eff.signal);
     const { apiKey, credentialFingerprintSha256 } = this._resolveApiKeyAndFingerprint(eff);
 
-    let boundAttempt = null;
+    const bindSources = attempt => {
+      if (!policy.workflowManifest && !policy.boundWorkflowRequests) return attempt;
+      if (!attempt?.batch_manifest) throw new OpenAiValidationError('Workflow source recovery needs the original Batch ledger entry.');
+      const stored = attempt.batch_manifest;
+      const rebuilt = rebuildBatchWorkflowManifest(policy.workflowManifest, stored, buildBatchJsonl, {
+        endpoint: stored.endpoint, accountScope: eff.accountScope, allowAstraApi: eff.allowAstraApi,
+        boundRequests: policy.boundWorkflowRequests, uncappedWebSearchReservationCalls: eff.uncappedWebSearchReservationCalls,
+      });
+      return eff.ledger.bindRecoveredWorkflowManifest(attempt.attempt_id, stored, rebuilt);
+    };
+    let boundAttempt;
     if (eff.attemptId || eff.logicalRequestId) {
       const ledger = this._requireBillableLedger(eff);
       // P2-03: Use typed getAttemptById / getAttemptByLogicalId!
@@ -5373,6 +5273,11 @@ export class OpenAiClient {
           code: 'ATTEMPT_NOT_FOUND',
         });
       }
+    } else {
+      boundAttempt = eff.ledger?.getAttemptByProviderResponseId(safeId, { accountScope: eff.accountScope, endpoint: '/v1/batches' });
+    }
+    const initiallyBound = Boolean(boundAttempt);
+    if (initiallyBound) {
       if (boundAttempt.endpoint !== '/v1/batches') {
         throw new OpenAiValidationError(
           `Attempt "${boundAttempt.attempt_id}" is endpoint="${boundAttempt.endpoint}", not "/v1/batches".`,
@@ -5389,7 +5294,7 @@ export class OpenAiClient {
         );
       }
       this._assertBoundAttemptConnection(boundAttempt, eff, credentialFingerprintSha256);
-
+      if (boundAttempt.provider_response_id) boundAttempt = bindSources(boundAttempt);
       if (boundAttempt.status === 'completed' && !eff.downloadOutput) {
         return {
           ok: true,
@@ -5400,6 +5305,8 @@ export class OpenAiClient {
           batch_id: safeId,
           batch_status: 'completed',
           batch: boundAttempt.raw_receipt,
+          ...(boundAttempt.batch_manifest?.reused_workflow_lines
+            ? { reused_workflow_lines: boundAttempt.batch_manifest.reused_workflow_lines } : {}),
           parsed_output: null,
         };
       }
@@ -5480,7 +5387,9 @@ export class OpenAiClient {
         originalBodySha256: batchGetOrigSha,
         reason: `Bound recovered Batch "${safeId}" (status=${sanitized.status ?? 'unknown'}) onto pending_recovery attempt after verified endpoint & uploaded_file_id match.`,
       });
-      boundAttempt = eff.ledger.getAttemptById(boundAttempt.attempt_id);
+      boundAttempt = bindSources(eff.ledger.getAttemptById(boundAttempt.attempt_id));
+    } else if (!initiallyBound) {
+      boundAttempt = bindSources(boundAttempt);
     }
 
     let parsedOutput = null;
@@ -5659,14 +5568,17 @@ export class OpenAiClient {
           reconciliation.unexpected_custom_ids.length === 0 &&
           reconciliation.missing_custom_ids.length === 0;
 
-        if (wasAlreadyCompletedBefore) {
-          if (outputFileError || errorFileError || !countMatches || !requestCountsParityOk || !exactCustomIdSetMatch) {
-            throw new OpenAiBudgetError(
-              `Settled Batch "${safeId}" redownloaded output failed manifest custom_ids or request_counts parity verification.`,
-              { code: 'BATCH_OUTPUT_DIGEST_MISMATCH' },
-            );
-          }
-        } else if (
+        if (wasAlreadyCompletedBefore && (outputFileError || errorFileError || !countMatches ||
+            !requestCountsParityOk || !exactCustomIdSetMatch)) {
+          throw new OpenAiBudgetError(
+            `Settled Batch "${safeId}" redownloaded output failed manifest custom_ids or request_counts parity verification.`,
+            { code: 'BATCH_OUTPUT_DIGEST_MISMATCH' },
+          );
+        }
+        const revalidatedWorkflow = wasAlreadyCompletedBefore && outputSha256 && outputSha256 === manifest.accepted_output_sha256 &&
+          reconciliation.total_usage_cost_micros === boundAttempt.usage_cost_micros &&
+          Object.values(manifest.line_specs ?? {}).some(spec => spec.workflow_context);
+        if ((!wasAlreadyCompletedBefore || revalidatedWorkflow) &&
           sanitized.status === 'completed' &&
           !outputFileError &&
           !errorFileError &&
@@ -5699,7 +5611,7 @@ export class OpenAiClient {
             ...(outputSha256 ? { acceptedOutputSha256: outputSha256 } : {}),
             ...(outId ? { acceptedOutputFileId: outId } : {}),
           });
-        } else {
+        } else if (!wasAlreadyCompletedBefore) {
           let holdReason;
           if (outputFileError || errorFileError) {
             const parts = [
@@ -5771,6 +5683,8 @@ export class OpenAiClient {
         ? refreshedAttempt.status === 'completed'
         : (!outputFileError && !errorFileError)),
       status: effectiveLedgerStatus,
+      ...(boundAttempt?.batch_manifest?.reused_workflow_lines
+        ? { reused_workflow_lines: boundAttempt.batch_manifest.reused_workflow_lines } : {}),
       fenced: isFenced,
       ...(wasAlreadyCompletedBefore ? { already_settled: true } : {}),
       http_status: res.status,

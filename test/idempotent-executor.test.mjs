@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openSelectionStore } from '../src/store.mjs';
+import { runOptionalTerraWorkflowTask } from '../src/pipeline.mjs';
+import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import {
-  OpenAiClient, buildWorkflowTaskRequest, executeIdempotentTask, openOpenAiBudgetLedger,
+  OpenAiClient, buildBatchJsonl, buildWorkflowTaskRequest, executeIdempotentTask, openOpenAiBudgetLedger,
   reserveExternalLookup, workflowLogicalRequestId,
 } from '../src/openai/index.mjs';
 import { makeActivatedTestBudgetDb, runCliMem, withTempDirAsync } from './helpers/test-fixtures.mjs';
@@ -33,6 +35,72 @@ function taskCli(dir, fetchImpl) {
     return { ...JSON.parse(readFileSync(output, 'utf8')), code: run.code };
   };
 }
+
+test('optional Terra and CLI share one paid receipt and only v1 can claim the unversioned legacy id', async () => {
+  await withTempDirAsync(async dir => {
+    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
+    const calls = [];
+    const fetchImpl = (_url, init) => {
+      calls.push(init.method);
+      return completed('resp_syn_optional_' + calls.length);
+    };
+    try {
+      const client = new OpenAiClient({ ledger, credentialFile: credPath, testMode: true, fetchImpl });
+      const task = 'main-purchase-entry';
+      const request = buildWorkflowTaskRequest(task, entry);
+      const legacy = 'cli-task-' + sha256Hex(canonicalJson(['openai-default', task, request, false, false]));
+      const old = await client.createResponse(request, { logicalRequestId: legacy });
+      const run = input => runOptionalTerraWorkflowTask(task, input, { enabled: true, client });
+      assert.equal((await run(entry)).attempt_id, old.attempt_id);
+      const revision = { ...entry, spec_version: 2, spec_sha256: 'a'.repeat(64) };
+      const current = await run(revision);
+      assert.notEqual(current.attempt_id, old.attempt_id);
+      const replay = await run(revision);
+      assert.equal(replay.reused_from_ledger, true);
+      assert.deepEqual(replay.result, current.result);
+      const path = join(dir, 'revision.json');
+      writeFileSync(path, JSON.stringify(revision));
+      const cli = await runCliMem(['openai-task', '--task', task, '--db', dbPath, '--credential-file', credPath,
+        '--input', path, '--output', join(dir, 'result.json')], {
+        testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl },
+      });
+      assert.equal(cli.code, 0, cli.stderr);
+      assert.equal(JSON.parse(cli.stdout).receipt.attempt_id, current.attempt_id);
+      assert.notEqual((await run({ ...revision, spec_sha256: 'b'.repeat(64) })).attempt_id, current.attempt_id);
+      assert.deepEqual(calls, ['POST', 'POST', 'POST']);
+    } finally { ledger.close(); }
+  });
+});
+
+test('pending remote cleanup keeps a verified local response usable on CLI restart', async () => {
+  await withTempDirAsync(async dir => {
+    const methods = [];
+    const cleaning = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const run = taskCli(dir, (_url, init) => {
+      methods.push(init.method);
+      if (init.method === 'POST') return completed('resp_syn_cleanup');
+      cleaning.resolve();
+      return finish.promise;
+    });
+    const submitting = run(entry, ['--delete-after']);
+    await cleaning.promise;
+    let replay;
+    try {
+      replay = await run(entry);
+    } finally {
+      finish.resolve(Response.json({ error: { message: 'temporary cleanup failure' } }, { status: 503 }));
+    }
+    const first = await submitting;
+    assert.equal(first.receipt.status, 'completed');
+    assert.equal(first.receipt.content_status, 'usable');
+    assert.equal(replay.code, 0, replay.reason);
+    assert.equal(replay.reused_from_ledger, true);
+    assert.equal(replay.usage_cost_micros, 0);
+    assert.deepEqual(methods, ['POST', 'DELETE']);
+  });
+});
 
 test('reopening the CLI replays the same usable specification at zero cost and validates its result again', async () => {
   await withTempDirAsync(async dir => {
@@ -181,6 +249,19 @@ test('reservoir lead sets keep one request identity across order changes but new
   };
   assert.equal(id('one', [a, b]), id('one', [b, a]));
   assert.notEqual(id('two', [a, b]), id('one', [a, b]));
+});
+
+test('a projected return-diagnosis source retains its exact single-task spec identity inside Batch', () => {
+  const task = 'return-cause-diagnosis';
+  const base = { form_id: 'tray', product_label: 'Synthetic tray', target_spec: 'steel tray', reviews: [], qa_items: [] };
+  for (const spec_version of [1, 2]) {
+    const input = { ...base, spec_version, spec_sha256: String(spec_version).repeat(64) };
+    const body = buildWorkflowTaskRequest(task, input);
+    const expected = workflowLogicalRequestId(task, input, body);
+    const built = buildBatchJsonl([{ custom_id: 'diagnosis', body, workflow_context: { task, input } }]);
+    assert.equal(built.line_specs.diagnosis.workflow_context.logical_request_id, expected);
+    assert.deepEqual(built.locked_logical_ids, [expected]);
+  }
 });
 
 test('reordering fields in a structured peer record preserves the paid request identity', () => {

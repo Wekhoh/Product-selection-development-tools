@@ -1,6 +1,7 @@
 // Offline trial calculations, with revision-50 replay. Importing performs no I/O.
 import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews } from './observations.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { normalizeQueryKey } from './adapters/sif.mjs';
 import { calculateEconomics, ledgerMeetsMarginFloor, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
 import {
   resolveEffectivePricing,
@@ -510,13 +511,13 @@ function scoreBids(item, bids, ctx) {
     !Array.isArray(bids.entries) || bids.entries.length === 0) {
     return missing(item, bids?.reason ?? 'A supported main-entry set with US/exact/USD scope is required.', bids, r59ScopeMeta);
   }
-  if (bids.entries.length > 3) {
+  if (bids.entries.length > BUSINESS_THRESHOLDS.cpc_tier1_max_core_entries) {
     return missing(item, 'Revision 59 Tier 1 restricts main purchase entries to 1–3 core/mid-core queries; move peripheral long-tail queries to long_tail_opportunistic_terms.', bids, r59ScopeMeta);
   }
   const queries = new Set();
   let duplicate = false;
   const entries = bids.entries.map(entry => {
-    const query = typeof entry?.query === 'string' ? entry.query.trim().replace(/\s+/g, ' ').toLowerCase() : '';
+    const query = normalizeQueryKey(entry?.query);
     if (!query || queries.has(query)) duplicate = true;
     queries.add(query);
     const volume = readNumber(entry?.volume, 'searches_per_month', ctx);
@@ -529,7 +530,6 @@ function scoreBids(item, bids, ctx) {
       volume.reason = 'Supplied monthly volumes need a declared common period.';
     }
     const sources = Object.fromEntries(['sellersprite', 'sif'].map(source => [source, bidSource(entry?.[source], source, bids, ctx)]));
-    // Tier 3a ss_web is strictly a fallback when SIF Tier 1/2 has no usable exact bid.
     const rawUsable = Object.entries(sources).filter(([, value]) => value.point !== null);
     const usable = sources.sif.point !== null && sources.sellersprite.channel === 'ss_web'
       ? [['sif', sources.sif]]
