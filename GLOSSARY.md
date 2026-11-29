@@ -235,3 +235,19 @@ _Avoid_: Scaling earned points up to 100, treating deferred post-sample items as
 **85-point objective core vs. 100-point full score (85 分客观核心排位与 100 分满分)**:
 The Revision 59 ranking separation where full card score always remains `100` points across all 21 items, while qualifying cards (`complete`, `seasonal_eligible`, and `sample_pending_qualifying`) are ranked fairly on their shared 14-item `85`-point objective core (`core_85_range`) so strong sample-pending cards are not penalized below weaker cards that already have post-sample items filled.
 _Avoid_: Changing total profile budget from 100 to 85, dropping the 15 post-sample points from the scoring profile
+
+**Waiting reservoir (待查蓄水池)**:
+The persistent, deduplicated queue of Gate-0-eligible product leads awaiting full Amazon comparable-market and 1688 factory investigation across selection rounds, ordered with steady-niche protection so surplus leads carry forward to future pulls without re-running discovery from scratch while fresh marketplace and supplier prices are fetched on the day each item is investigated.
+_Avoid_: Treating queued leads as scored qualifying cards, discarding uninspected leads at the end of a 10-card pull, starving modest-volume steady niches behind high-search-volume terms
+
+**Owner deep-research folder (入选深究夹)**:
+The owner's isolated working set of delivered selection cards chosen for manual deep due diligence, patent verification, sample ordering, and supplier negotiation, kept separate from the unseen new-card pull table so ongoing owner follow-up never reduces the count of fresh cards delivered in subsequent rounds.
+_Avoid_: Re-pushing deep-research cards as new discoveries, subtracting retained research cards from a default 10-card fresh pull unless explicitly requested
+
+**1688 rising and potential lists (1688 潜力／上升榜单)**:
+Early-stage domestic 1688 trend-rising, new-arrival, potential-sourcing, and source-factory new-release rankings used to spot emerging physical forms before cross-border saturation, followed by reverse demand and keyword verification on Amazon US.
+_Avoid_: 1688 public Cross-Border Hot / Best-Seller red-ocean rankings, treating a 1688 list headline price as a verified 100-set complete-kit quote
+
+**Checked-and-crossed-off lead (已查完划掉线索)**:
+A reservoir lead whose investigation reached a supported disposition for its evaluated specification version (or a permanent product-level statutory/holiday exclusion), skipped by subsequent automatic pulls to prevent redundant tool spend while remaining eligible for manual re-check or a materially new specification version.
+_Avoid_: Crossing off a candidate before completing required multi-factory or pagination checks, letting a v1 specification exclusion permanently block a materially distinct v2 bundle or material form

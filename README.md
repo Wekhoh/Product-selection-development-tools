@@ -8,6 +8,8 @@ An independent, open-source product-selection tool for personal use and optional
 
 Use Node.js 24 or newer; this repository has zero third-party npm dependencies and no embedded credentials.
 
+For live contact-sheet rendering (`scripts/render_contact_sheet.py`), install `Python 3.11+` with `Pillow` (`python -m pip install Pillow`). Clean clones initialize local state via `node src/phase2-cli.mjs init --db .local/state/selection.sqlite` (store OpenAI credentials at `.local/secrets/openai-credentials.json`; pass `--offline` / `--dry-run` on `redteam-review` when running without a local `Codex` subscription).
+
 ```sh
 node --test
 node src/cli.mjs --input fixtures/synthetic-batch.json --profile docs/design/reference-profile.r59.draft.json --output outputs/example
@@ -77,7 +79,8 @@ For a fresh selection run from 0→1 to 10 decision cards, `node src/phase2-cli.
 | Start here | Purpose |
 | --- | --- |
 | [Active specification](docs/SPEC.md) | Single active business & workflow specification, model boundaries, and permanent Non-Goals |
-| [Architecture decisions](docs/adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md) | Concise records of hard-to-reverse architectural and business-boundary tradeoffs (`ADR-0001..0004`) |
+| [Selection agent upgrade](docs/SELECTION-AGENT-UPGRADE.md) | 5-direction waiting reservoir (`待查蓄水池`), 5-step anti-skip gates, OpenAI task contracts, anti-omission report rules, and local disk hygiene |
+| [Architecture decisions](docs/adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md) | Concise records of hard-to-reverse architectural and business-boundary tradeoffs (`ADR-0001..0005`) |
 | [Current state](docs/STATE.md) | Single current outcome, evidence, blockers, and next step |
 | [Context router](docs/CONTEXT-ROUTER.md) | Causal history, code/test map, and private source routing |
 | [Archived requirements & decisions](docs/archive/PRODUCT.md) | Frozen historical [PRODUCT.md](docs/archive/PRODUCT.md) and [DECISIONS.md](docs/archive/DECISIONS.md) ledgers (superseded by `docs/SPEC.md`) |

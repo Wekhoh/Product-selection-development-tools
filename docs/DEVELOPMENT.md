@@ -7,8 +7,9 @@ Status: development process, updated 2026-11-28. The bounded native-research, of
 | Record | Purpose |
 | --- | --- |
 | [AGENTS.md](../AGENTS.md) | Ownership, independence, privacy and engineering constraints |
-| [SPEC.md](SPEC.md) | Single active business specification, 4-step workflow blueprint, model boundaries, and permanent Non-Goals |
-| [Architecture decision records](adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md) | Concise records of hard-to-reverse architectural and business-boundary tradeoffs (options, rationale, consequences) |
+| [SPEC.md](SPEC.md) | Single active business specification, five-step workflow, model boundaries, and permanent Non-Goals |
+| [SELECTION-AGENT-UPGRADE.md](SELECTION-AGENT-UPGRADE.md) | Waiting reservoir, five evidence gates, model tasks, card delivery and disk hygiene |
+| [Architecture decision records](adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md) (`ADR-0001..0005`) | Hard-to-reverse choices and their consequences, including [ADR-0005](adr/0005-waiting-reservoir-and-five-step-anti-skip-gates.md) on reservoir and presentation boundaries |
 | [Archived PRODUCT.md](archive/PRODUCT.md) | Frozen historical product requirements baseline (superseded by `SPEC.md`) |
 | [Archived DECISIONS.md](archive/DECISIONS.md) | Frozen dated decision chronology, Q1–Q32 history, and superseded proposals (superseded by `SPEC.md` + `adr/`) |
 | [Domain glossary](../GLOSSARY.md) | Pure domain meanings (no implementation details or second task list) |
@@ -216,7 +217,10 @@ Prevent defect classes structurally rather than accumulating prose reminders (th
 
 ### 4. Anti-Bloat Maintenance, Ratchet Integrity & Operational Hygiene
 
-- **Monotonic file-size / debt ceilings on legacy monoliths:** Pin oversized legacy modules (such as `budget-ledger`, `pipeline`, `fba-calculator`, `client`, `store`, `scoring`) under monotonic ceilings that may only decrease, forcing new capabilities into narrow decoupled modules at touched seams instead of halting delivery for risky rewrites; audit unwired/orphan modules for integration or deletion.
+- **Monotonic file-size / debt ceilings on legacy monoliths.** Keep the six existing shrink-only ceilings in `test/repo-hygiene-ratchet.test.mjs`. Extract at touched seams and lower the donor file's ceiling by the lines extracted. Audit orphan modules for integration or removal.
+  - Orchestration calls the canonical fee, margin, price-band, ingest and scoring modules. Remove parallel calculations, field mapping and scenario-rebuilding glue as touched. A file-size ceiling is no reason to duplicate a calculator or assembler.
+  - **Replace, don't layer.** Apply the Deep-Module Deletion Test. Remove superseded branches, forwarding wrappers and obsolete shallow tests in the same PR. Report what was removed and what was added, with deleted, added and net line counts.
+  - After Slice 3 stabilizes, measure and pin shrink-only ceilings for `src/openai/workflow-tasks.mjs`, `src/openai/codex-runner.mjs`, `src/raw-ingest.mjs`, `src/phase2-cli.mjs` and `src/live-assembly.mjs`.
 - **Anti-relaxation / anti-cheating rule (`cookout` ADR 0109 / ADR 0021):** Never tamper with audit conclusions or SQLite ledgers; and never raise a ratchet ceiling, weaken a guard or assertion, skip a failing test, or introduce third-party npm dependencies (preserving zero-dependency Node.js 24 ESM) without an explicit `Merge Danger` declaration and explicit owner approval.
 - **Environment-upgrading `retro`:** Every stage `retro` MUST land `>= 1` concrete structural, guard, ratchet, or template upgrade eliminating an observed defect class — or explicitly sign off `"0 recurring defect classes"` with verification evidence. Do not reduce `retro` to a routine `STATE.md` entry.
 - **Dated + commit-SHA anchors in [STATE.md](STATE.md):** Record milestones using dates plus commit SHAs / Git tags rather than brittle prose architecture snapshots or volatile manual test-count totals that rot across PRs.
