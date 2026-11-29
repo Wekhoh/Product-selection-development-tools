@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
+import { selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
 import { runCliMem, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
 import { extractItemCategoryRoot } from '../src/adapters/sellersprite.mjs';
@@ -311,6 +312,7 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
   assert.equal(gappedMultiPage.supported, false, 'M6 #5: Skipped intermediate cursor page must stay unsupported');
 
   const cleanDemand = buildVerifiedComparableDemandMetric({
+    sort: 'monthly_sales_desc',
     pages: [
       {
         page: { cursor: 0, nextCursor: 40, hasMore: true },
@@ -396,13 +398,21 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
       data: {
         page: { cursor: 0, hasMore: false, size: 40 },
         items: [
-          { asin: 'B0SYNTOTE1', parent: 'B0SYNTOTE1', price: 39.99, monthlySales: 420, title: 'Synthetic Canvas Pottery Tool Tote' },
-          { asin: 'B0SYNBIRCH', parent: 'B0SYNBIRCH', price: 66.99, monthlySales: 110, title: 'Synthetic Birch Peer' },
+          { asin: 'B0SYNTOTE1', parent: 'B0SYNTOTE1', price: 39.99, monthlySales: 420, title: 'Synthetic Canvas Pottery Tool Tote', availableDate: '2023-01-01', fulfillment: 'FBA' },
+          { asin: 'B0SYNBIRCH', parent: 'B0SYNBIRCH', price: 66.99, monthlySales: 110, title: 'Synthetic Birch Peer', availableDate: '2023-01-01', fulfillment: 'FBA' },
           { asin: 'B0SYNSPBAN', parent: 'B0SYNSPBAN', price: 40.00, monthlySales: 50, title: 'Synthetic Restricted Item' },
         ],
       },
     }, null, 2));
 
+    candTote.bids.entries = [{ query: 'pottery tool bag', volume: { value: 1200 }, sellersprite: { value: 0.63, low: 0.54, high: 0.72 } }];
+    const toteProof = selectionEvidenceFixture({
+      dir: tmpDir, candidate: candTote, form: { form_id: candTote.id, buyer_task: 'Carry pottery tools upright' },
+      asOfDate: '2026-12-29', items: JSON.parse(readFileSync(rawSsReceiptPath, 'utf8')).data.items, excluded: ['B0SYNSPBAN'], returnRatio: 0.0369,
+    });
+    const parcel = toteProof.sp_api_calibration_inputs.catalogItemRaw.dimensions[0].package;
+    for (const [side, cm] of Object.entries({ length: 42, width: 27, height: 7 })) parcel[side] = { value: cm, unit: 'centimeters' };
+    parcel.weight = { value: 0.73, unit: 'kilograms' };
     writeFileSync(specPath, JSON.stringify({
       as_of_date: '2026-12-29', // Tests M6 #10: quotes observed 2026-11-28 with expires_at: null remain valid on 2026-12-29!
       batch_id: 'syn-live-20261128',
@@ -411,6 +421,8 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
       candidates: [
         {
           candidate: candTote,
+          ...toteProof,
+          raw_receipt_files: ['raw-ss-tote.json', ...toteProof.raw_receipt_files],
           form: {
             form_id: 'form-syn-tote',
             product_family_key: 'syn-tote',
@@ -431,13 +443,8 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
             {
               id: 'sc-tote-3999',
               quote_id: 'q-syn-tote-ok',
-              price_usd: 39.99,
               target_variant_asin: 'B0SYNTOTE1',
-              pkg_cm: { length_cm: 42, width_cm: 27, height_cm: 7, unit_weight_kg: 0.730 },
-              fx_cny_per_usd: 6.7152,
-              goods_cny_per_unit: 70,
               fee_category: 'Home and Kitchen',
-              return_ratio: 0.0369,
               evidence: ['synthetic-evidence'],
             },
             {
@@ -457,6 +464,7 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
             { query: 'pottery tool bag', monthly_volume: 1200, exact_bid_usd: 0.63, bid_min_usd: 0.54, bid_max_usd: 0.72, source: 'sellersprite', evidence: ['synthetic-evidence'] },
           ],
           demand_pages: {
+            sort: 'monthly_sales_desc',
             page_files: ['raw-ss-tote.json'],
             excluded_asins: ['B0SYNSPBAN'],
             niche: 'Synthetic Canvas Pottery Tool Tote',
@@ -532,7 +540,8 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
 
     // M6 #3: $66.99 birch scenario excluded from active margin upper bound (~57.5% excluded -> ~31.1% active)
     assert.ok(toteMarginRange[1] < 0.40, `M6 #3: Excluded $66.99 birch peer must not inflate margin upper bound above 40% (got ${toteMarginRange[1]})`);
-    assert.ok(toteMarginRange[0] >= 0.30, `M6 #2: Volumetric tote margin still clears 30% (got ${toteMarginRange[0]})`);
+    assert.ok(Math.abs(toteMarginRange[0] - 0.2932231113) < 1e-8,
+      'The bound official package and fees place the first factory below 30%.');
 
     // M6 #5 + #6: Demand metric scores cleanly in scoring.mjs AND exact CPC bounds preserved on canonical cand.bids
     const demandScoredItem = (toteScored.items ?? toteScored.operating_periods?.[0]?.items ?? []).find(it => it.id === 'purchase_demand_scale');
@@ -659,6 +668,7 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
             },
           ],
           demand_pages: {
+            sort: 'monthly_sales_desc',
             page_files: ['raw-ss-two-line.json'],
             excluded_asins: ['B0SYNBIRCH'],
             niche: 'Synthetic Two-Line Tote',
@@ -683,4 +693,16 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('sales-floor termination needs a sorted, contiguous monthly-sales receipt', () => {
+  const get = (end, overrides = {}, sort = 'monthly_sales_desc') => buildVerifiedComparableDemandMetric({
+    sort, pages: [{ page: { cursor: 0, hasMore: true, ...overrides }, items: [{ asin: 'A', monthlySales: end }] }],
+  });
+  assert.equal(get(9).pagination_stopped_at_tail_floor, true);
+  assert.equal(get(9).value, 9);
+  assert.equal(get(10).supported, false);
+  assert.equal(get(null).supported, false);
+  assert.equal(get(9, { cursor: 40 }).supported, false);
+  assert.equal(get(9, { hasMore: false }, 'rank').supported, false);
 });

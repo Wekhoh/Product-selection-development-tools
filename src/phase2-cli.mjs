@@ -14,6 +14,8 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { includeStoredPackagingShortlist } from './selection-holds.mjs';
+import { pruneLocal } from './cli/prune-local.mjs';
 import { parseArgs } from 'node:util';
 import { BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from './business-thresholds.mjs';
 import { canonicalJson, computeEvidenceBundleHash, openSelectionStore, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
@@ -57,6 +59,7 @@ import { assertNoRawPii, containsSecretToken, sanitizeDiagnosticText, serializeR
 import { LIFECYCLE_DEFERRAL_REASON, qualifyingPresentationSpecs } from './candidate-specification.mjs';
 import {
   DEFAULT_CODEX_SERVICE_TIER,
+  MAX_CONTACT_SHEET_TILES,
   WORKFLOW_RESPONSES_TASKS,
   OpenAiClient,
   assertSafeOpenAiAccountScope,
@@ -65,6 +68,7 @@ import {
   build1688SearchRankingDecisionsRequests,
   currentMonthUtc,
   executeIdempotentTask,
+  workflowScope,
   fetchPublicUsDesignPatentDrawings,
   inspectLegacyAutopilotBudget,
   openOpenAiBudgetLedger,
@@ -131,7 +135,7 @@ const USAGE = [
   '  prepare-peer-spec-match --input <sheet.json> --asin <asin> --target-photo <file>... --peer-photo <file>... --output <task.json>',
   '  openai-status      --db <sqlite> [--legacy-budget <sqlite>] [--account-scope <scope>] [--month <YYYY-MM>]  (只读)',
   '  openai-reconcile   --db <sqlite> [--legacy-budget <sqlite>] [--enable --confirm-auto-recharge-off --confirm-hard-limit | --disable] [--monthly-limit-cents <0..20000>] [--same-month-pending-buffer-cents <0..2000>] [--account-scope <scope>] [--attempt <id> --status <completed|failed_known|pending_recovery> --note <text> (--usage-cost-micros <n> | --posted-billed-cents <n> | --confirmed-zero-charge)]',
-  '  luna-triage        --db <sqlite> --credential-file <json> --listings <listings.json> [--contact-sheet <png>] [--detail <low|high|auto>] --output <out.json>',
+  '  luna-triage        --db <sqlite> --credential-file <json> --listings <listings.json> [--contact-sheet <png> ...] [--detail <low|high|auto>] --output <out.json>',
   '  luna-1688-rank     --db <sqlite> --credential-file <json> --input <offers.json> [--contact-sheet <png>] [--detail <low|high|auto>] [--max-factories <1..3>] --output <out.json>  (1688 搜索页 20-40 家源头厂排序，绝不淘汰候选品)',
   '  fetch-patent-drawings --patent <USD...> --dir <output-dir> [--max-figures <1..6>] [--output <manifest.json>]  (无状态，拉取公开美国外观专利官方线条附图 PNG)',
   `  openai-task        --db <sqlite> --credential-file <json> --task <${Object.keys(WORKFLOW_RESPONSES_TASKS).join('|')}> --input <task.json> --output <out.json> [--patent-manifest <manifest.json>] [--background] [--progress-file <progress.json>] [--max-tool-calls <n>] [--delete-after]`,
@@ -142,6 +146,8 @@ const USAGE = [
   `  openai-batch-build --task <${Object.keys(WORKFLOW_RESPONSES_TASKS).join('|')}> --input <items.json> --output <batch.jsonl> [--max-tool-calls <n>]`,
   '  openai-preflight   --input <candidate-spec.json> [--output <out.json>]  (无状态，调用付费 OpenAI 前硬拦截 <30% 毛利与禁售冲突)',
   '  ingest-trial       --input <spec.json> --profile <profile.json> [--output <out.batch.json>]  (无状态，校验原始回执 ASIN 溯源并生成 r59 双季批次)',
+  '  selection-agent-loop --db <sqlite> --input <回执清单.json> --report-dir <dir> [--batch-id <id>] [--limit <N>] [--max-waves <N>] [--profile <profile.json>]  (从蓄水池查到净 N 张新卡，断点可续跑)',
+  '  prune-local [--dry-run] | --apply --allow-path <repo-relative-file>...  (核对 SQLite 和文档引用后列出清理清单)',
   '  assemble-live-batch --db <sqlite> --spec <live-spec.json> (alias --input) [--profile <profile.json>] [--report-dir <dir>] [--batch-out <batch.json>] [--batch-id <id>] [--as-of <YYYY-MM-DD>] [--output <summary.json>]  (正式实时组装入库、单次同源评分导出与校准落账)',
   '  repair-evaluation-bindings --db <sqlite> --input <historical-report-index.json> [--profile <profile.json>] [--dry-run]  (按原始发布回执校正历史评估绑定)',
   '  sp-api-calibrate   --input <sp-api-bundle.json> [--output <out.json>]  (无状态，从只读 SP-API 终审回执提取官方包装尺寸、佣金比例与限售状态)',
@@ -592,13 +598,16 @@ function formatNarrowLedgerStatus(st) {
   };
 }
 
-function qualifiesForEconomicShortlist(row) {
-  if (row.lifecycle_status !== 'gate1b_rejected') return false;
+function qualifiesForEconomicShortlist(row, { allowPackagingHold = false } = {}) {
   let g1b = null;
   try {
     g1b = row.gate1b_result_json ? JSON.parse(row.gate1b_result_json) : null;
   } catch { g1b = null; }
   if (!g1b || g1b.margin_interval_verdict !== 'all_below_30pct') return false;
+  const heldForPackaging = allowPackagingHold && row.lifecycle_status === 'gate1b_pending' &&
+    g1b.disposition === 'packaging_redesign_shortlist' && g1b.second_factory_quote_needed === false &&
+    g1b.spec_sha256 === row.spec_sha256;
+  if (row.lifecycle_status !== 'gate1b_rejected' && !heldForPackaging) return false;
   if (g1b.spec_sha256 && g1b.spec_sha256 !== row.spec_sha256) return false;
   let hasRights = false;
   for (const raw of [row.gate1a_result_json, row.gate1b_result_json]) {
@@ -855,7 +864,7 @@ function enrichBatchAndResultFromStore(boundBatch, store, options = {}) {
   `).all();
   const storedPackagingShortlist = [];
   for (const row of packagingForms) {
-    if (!qualifiesForEconomicShortlist(row)) continue;
+    if (!qualifiesForEconomicShortlist(row, { allowPackagingHold: true })) continue;
     try {
       const pkg = JSON.parse(row.packaging_redesign_shortlist_json);
       const trimM = pkg?.redesigned_margin ?? pkg?.trimmed_margin;
@@ -983,13 +992,14 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
   const output = (command === 'openai-cancel' || command === 'openai-recover' || command === 'openai-batch-poll')
     ? values.output
     : requireOption(values.output, 'output');
-  const sheet = values['contact-sheet'] && resolve(values['contact-sheet']);
+  const sheets = [values['contact-sheet'] ?? []].flat().map(path => resolve(path));
+  const sheet = sheets[0];
   const patentManifest = values['patent-manifest'] && resolve(values['patent-manifest']);
   if (patentManifest && ((!recoverTask && command !== 'openai-task') || values.task !== 'patent-visual-compare')) throw new Phase2CliError('--patent-manifest 仅适用于专利附图比对。');
   const progress = values['progress-file'] && resolve(values['progress-file']);
   const dataInputs = [
     inputPath, submitJsonlPath, submitJsonlPath && submitJsonlPath + '.workflow.json',
-    values['workflow-manifest'] && resolve(values['workflow-manifest']), sheet, patentManifest,
+    values['workflow-manifest'] && resolve(values['workflow-manifest']), ...sheets, patentManifest,
   ].filter(Boolean);
   const inputs = [credentialFile, ...dataInputs];
   const allProtectedSqlitePaths = [...new Set([...sqlitePaths(dbPath), ...sqlitePaths(budgetDbPath)])];
@@ -1120,31 +1130,35 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
           requests: reqs, contactSheetDataUrl: sheetDataUrl ?? null, searchPages: input.search_pages,
           maxFactoriesToOpen: maxFactories,
         });
-        result = { ...ranked, request_count: reqs.length, receipts };
+        result = { ...ranked, target_scope: workflowScope(input), request_count: reqs.length, receipts };
       }
       ok = result.valid === true;
     } else {
       const listings = Array.isArray(input) ? input : input?.listings ?? input?.candidates ?? input?.items;
-      if (!Array.isArray(listings) || !listings.length || listings.length > (sheet ? 16 : 200)) {
-        throw new Phase2CliError('Luna 需要 1 至 200 行候选；单张 4×4 联系表最多 16 行。');
+      if (!Array.isArray(listings) || !listings.length ||
+          (sheets.length ? sheets.length !== Math.ceil(listings.length / MAX_CONTACT_SHEET_TILES) : listings.length > 200)) {
+        throw new Phase2CliError('按列表顺序为每组最多 16 行提供一张 4×4 拼图。无拼图的元数据模式支持 1 至 200 行。');
       }
       const detail = values.detail ?? 'high';
       if (!['low','high','auto'].includes(detail)) throw new Phase2CliError('--detail 必须为 low、high 或 auto。');
-      const sheetBytes = sheet ? await readFile(sheet) : null;
-      const candidates = listings.map((row, i) => ({ ...row, candidate_id: row.candidate_id ?? row.asin ?? row.id,
-        ...(sheet ? { tile_index: row.tile_index ?? row.idx ?? i + 1 } : {}) }));
+      const sheetBytes = await Promise.all(sheets.map(path => readFile(path)));
+      const images = sheetBytes.map(bytes => 'data:image/png;base64,' + bytes.toString('base64'));
+      const candidates = listings.map((row, i) => ({
+        ...row, candidate_id: row.candidate_id ?? row.asin ?? row.id,
+        ...(sheet ? { tile_index: row.tile_index ?? row.idx ?? (i % MAX_CONTACT_SHEET_TILES) + 1 } : {}),
+      }));
       const legacyTriageId = 'cli-triage-' + sha256Hex(canonicalJson([accountScope, candidates, input.target_spec ?? null,
-        sheetBytes && sha256Hex(sheetBytes), detail, input.gate0_options ?? {}]));
+        sheetBytes.length ? sha256Hex(sheetBytes[0]) : null, detail, input.gate0_options ?? {}]));
       receipts = [];
       const triage = await runOptionalStage12LunaTriage({ enabled: true, client, policy, candidates,
         decisionExecutor: async (request, index) => {
           const response = await executeIdempotentTask({
-            client, task: command, input, request, policy, legacyIds: [`${legacyTriageId}-chunk-${index + 1}`],
+            client, task: command, input, request, policy, legacyIds: sheets.length > 1 ? [] : [`${legacyTriageId}-chunk-${index + 1}`],
           });
           receipts.push({ ...spendReceipt(ledger, response.attempt_id, accountScope), reused_from_ledger: response.reused_from_ledger === true });
           return response;
         },
-        contactSheetDataUrl: sheetBytes ? 'data:image/png;base64,' + sheetBytes.toString('base64') : null,
+        ...(images.length > 1 ? { contactSheetDataUrls: images } : { contactSheetDataUrl: images[0] ?? null }),
         imageDetail: detail, targetSpec: input.target_spec, gate0Config: input.gate0_options });
       const peerIds = new Set(triage.triage?.items.filter(r => r.gate0_status === 'allowed' && r.visual_cluster === 'exact_peer')
         .map(r => r.candidate_id));
@@ -1246,7 +1260,7 @@ export async function runPhase2Cli(
           'monthly-limit-cents': { type: 'string' },
           'same-month-pending-buffer-cents': { type: 'string' },
           'credential-file': { type: 'string' },
-          'contact-sheet': { type: 'string' },
+          'contact-sheet': { type: 'string', multiple: command === 'luna-triage' },
           'patent-manifest': { type: 'string' },
           'progress-file': { type: 'string' },
           'max-tool-calls': { type: 'string' },
@@ -1267,6 +1281,9 @@ export async function runPhase2Cli(
           'service-tier': { type: 'string' },
           'form-spec-sha256': { type: 'string' },
           image: { type: 'string', multiple: true },
+          ...(command === 'prune-local' ? {
+            apply: { type: 'boolean' }, 'allow-path': { type: 'string', multiple: true },
+          } : {}),
           'dry-run': { type: 'boolean' },
           'allow-synthetic': { type: 'boolean' },
           'codex-bin': { type: 'string' },
@@ -1289,6 +1306,10 @@ export async function runPhase2Cli(
           'from-store': { type: 'boolean' },
           ...(command === 'daily-batch' ? { recheck: { type: 'string' } } : {}),
           limit: { type: 'string' },
+          ...(command === 'selection-agent-loop' ? {
+            'max-waves': { type: 'string' },
+            'resume-surface': { type: 'string' },
+          } : {}),
           'pending-pool': { type: 'boolean' },
           'include-shown': { type: 'boolean' },
           patent: { type: 'string' },
@@ -1302,6 +1323,14 @@ export async function runPhase2Cli(
     }
 
     const { values } = parsed;
+
+    if (command === 'prune-local') {
+      const result = pruneLocal(testHooks?.repoRoot ?? resolve(THIS_DIR, '..'), {
+        apply: values.apply, dryRun: values['dry-run'], allowPaths: values['allow-path'],
+      });
+      streams.stdout.write(JSON.stringify(result, null, 2) + '\n');
+      return 0;
+    }
 
     // Stateless commands that do not require SQLite.
     if (STATELESS_COMMANDS.has(command)) {
@@ -2189,7 +2218,7 @@ export async function runPhase2Cli(
         throw new Phase2CliError('--profile-revision 必须为 >= 59 的整数（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
       }
     }
-    if (values.profile && ['replay', 'export-report', 'daily-batch', 'single-product', 'single-dive', 'reverse-1688'].includes(command)) {
+    if (values.profile && ['selection-agent-loop', 'replay', 'export-report', 'daily-batch', 'single-product', 'single-dive', 'reverse-1688'].includes(command)) {
       const preProf = await readJsonFileSafe(resolve(values.profile), '评分配置文件');
       const effPreRev = values['profile-revision'] !== undefined ? Number(values['profile-revision']) : (preProf?.revision ?? 59);
       if (!Number.isInteger(effPreRev) || effPreRev < 59) {
@@ -2438,18 +2467,7 @@ export async function runPhase2Cli(
             if (notes && notes.length > 0) sc.review_notes = notes;
           }
         }
-        if (Array.isArray(storedPackagingShortlist) && storedPackagingShortlist.length > 0) {
-          const existingPkgList = Array.isArray(scoredResult.packaging_redesign_shortlist) ? scoredResult.packaging_redesign_shortlist : [];
-          const seenPkgIds = new Set(existingPkgList.map(x => x?.form_id || x?.candidate_id || x?.id).filter(Boolean));
-          const mergedPkgShortlist = [...existingPkgList];
-          for (const item of storedPackagingShortlist) {
-            if (!seenPkgIds.has(item.form_id)) {
-              seenPkgIds.add(item.form_id);
-              mergedPkgShortlist.push(item);
-            }
-          }
-          scoredResult.packaging_redesign_shortlist = mergedPkgShortlist;
-        }
+        includeStoredPackagingShortlist(scoredResult, storedPackagingShortlist);
 
         const resultBytes = serializeRedactedResultBytes(scoredResult);
         const htmlBytes = Buffer.from(renderReport(scoredResult, boundBatch, reportRenderOpts), 'utf8');
@@ -2609,7 +2627,8 @@ export async function runPhase2Cli(
           profile_revision: g1bProfileRev,
           early_screen_builder: scenarios ? () => scenarios : undefined,
           as_of_date: values['as-of'] ? values['as-of'].trim() : (spec.as_of_date ?? new Date().toISOString().slice(0, 10)),
-          allow_crossing_to_gate2_3: spec.allow_crossing_to_gate2_3 === true,
+          offer_rank_receipt: spec.offer_rank_receipt ?? spec.search_offer_rank_receipt,
+          allow_crossing_to_gate2_3: spec.allow_crossing_to_gate2_3 ?? BUSINESS_THRESHOLDS.allow_crossing_auto_paid_step5,
           manual_owner_entry: manualEntryFlag,
         });
         streams.stdout.write(`${JSON.stringify({ ok: true, command, result }, null, 2)}\n`);
@@ -2833,6 +2852,29 @@ export async function runPhase2Cli(
           );
         }
         streams.stdout.write(json);
+        return 0;
+      }
+
+      if (command === 'selection-agent-loop') {
+        const { runSelectionAgentLoop } = await import('./selection-agent-loop.mjs');
+        const inputPath = resolve(requireOption(values.input, 'input'));
+        const manifest = await readJsonFileSafe(inputPath, '选品回执清单');
+        checkOperatorPayload(manifest);
+        const profile = await readJsonFileSafe(values.profile ?? DEFAULT_R59_PROFILE_PATH, '评分配置文件');
+        const result = await runSelectionAgentLoop({
+          store, dbPath, profile, manifest, specBaseDir: dirname(inputPath),
+          batchId: values['batch-id'] ?? manifest.batch_id,
+          asOfDate: values['as-of'] ?? manifest.as_of_date,
+          reportDir: resolve(requireOption(values['report-dir'], 'report-dir')),
+          limit: parseOptionalNonNegSafeInt(values.limit, 'limit'),
+          maxWaves: parseOptionalNonNegSafeInt(values['max-waves'], 'max-waves'),
+          resumeSurface: values['resume-surface'],
+          enrichBatchFn: enrichBatchAndResultFromStore,
+          providers: testHooks?.selectionProviders,
+          receiptStoreDir: manifest.receipt_store_dir,
+        });
+        checkOperatorPayload(result);
+        streams.stdout.write(stringifyCliJson(result) + '\n');
         return 0;
       }
 

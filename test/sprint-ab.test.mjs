@@ -2567,7 +2567,7 @@ test('Phase 3 Round-3 audit: seasonal candidate with excluded or deferred primar
   assert.match(defHtml, /id="filter-hold">淘汰／暂缓 1</);
 });
 
-test('Phase 3 Round-3 audit (r59): phase2-cli export-report admits only gate1b_rejected all_below_30pct into packaging_redesign_shortlist and excludes crossing-30% pending & rights-conflict forms', () => {
+test('Phase 3 Round-3 audit (r59): export-report preserves current packaging holds and historical rescues without admitting ordinary pending or rights-conflict forms', () => {
   withTempDir(dir => {
     const dbPath = join(dir, 'shortlist-filter.sqlite');
     const s = openSelectionStore(dbPath);
@@ -2603,13 +2603,24 @@ test('Phase 3 Round-3 audit (r59): phase2-cli export-report admits only gate1b_r
       gate1b_result: { status: 'gate1b_rejected', margin_interval_verdict: 'all_below_30pct', spec_sha256: fBelow.spec_sha256 },
       packaging_redesign_shortlist: { eligible: true, overshoot_mm: 5, current_margin: 0.27, redesigned_margin: 0.32, current_tier_id: 'small_bulky', target_tier_id: 'large_standard' },
     });
+    const makeHold = (id, checked) => {
+      const form = s.upsertCandidateForm({ form_id: id, label: id, buyer_task: 'Task D',
+        saleable_set_composition: { qty: 1 } }).form;
+      s.updateFormLifecycle(id, 'gate1b_pending', {
+        gate1b_result: { status: 'gate1b_pending', disposition: 'packaging_redesign_shortlist',
+          second_factory_quote_needed: !checked, margin_interval_verdict: 'all_below_30pct', spec_sha256: form.spec_sha256 },
+        packaging_redesign_shortlist: { eligible: true, overshoot_mm: 5, current_margin: 0.27, redesigned_margin: 0.32 },
+      });
+    };
+    makeHold('synthetic-current-rescue', true);
+    makeHold('synthetic-first-factory-only', false);
     s.close();
 
     const outDir = join(dir, 'out-report');
     const cliRes = spawnSync(process.execPath, [CLI_PATH, 'export-report', '--db', dbPath, '--batch', FIXTURE_PATH, '--profile', PROFILE_PATH, '--output', outDir], { encoding: 'utf8' });
     assert.equal(cliRes.status, 0, cliRes.stderr);
     const resJson = JSON.parse(readFileSync(join(outDir, 'result.json'), 'utf8'));
-    assert.deepEqual((resJson.packaging_redesign_shortlist ?? []).map(x => x.form_id), ['synthetic-rej-allbelow']);
+    assert.deepEqual((resJson.packaging_redesign_shortlist ?? []).map(x => x.form_id), ['synthetic-current-rescue', 'synthetic-rej-allbelow']);
     const html = readFileSync(join(outDir, 'index.html'), 'utf8');
     assert.match(html, /All Below Floor Form/);
     assert.doesNotMatch(html, /Crossing Margin Form/);

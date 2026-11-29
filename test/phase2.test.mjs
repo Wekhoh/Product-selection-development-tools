@@ -736,7 +736,7 @@ test('Phase 2 Lead Deduplication, Variant Coexistence, and Immutable Versioned E
   store.close();
 });
 
-test('Phase 2 End-to-End Pipeline: non-Amazon lead Gate 1A 0-call rejection, Gate 1B CAPTCHA_PAUSED non-blocking isolation, and verified resume', async () => {
+test('Phase 2 End-to-End Pipeline: non-Amazon lead package watch, Gate 1B CAPTCHA_PAUSED non-blocking isolation, and verified resume', async () => {
   await withTempDirAsync(async dir => {
     const dbPath = join(dir, 'pipeline.sqlite');
     const store = openSelectionStore(dbPath);
@@ -779,6 +779,7 @@ test('Phase 2 End-to-End Pipeline: non-Amazon lead Gate 1A 0-call rejection, Gat
       profile,
       sourcing_executor: async ({ form }) => {
         sourcingCalls.push(form.form_id);
+        if (form.form_id === 'form-social-g1a-dead') return { status: 'no_matched_offer' };
         if (form.form_id === 'form-g1b-reject') {
           // Expensive 1688 quote -> fails <30% margin in Gate 1B, triggers 0 Gate 2/3 calls!
           return {
@@ -821,7 +822,7 @@ test('Phase 2 End-to-End Pipeline: non-Amazon lead Gate 1A 0-call rejection, Gat
         };
       },
       items: [
-        // 1. Independent non-Amazon Reddit lead -> heavy/low-price -> Gate 1A 0-browser elimination!
+        // A heavy package still gets a real sourcing lookup.
         {
           leads: [{
             lead_id: 'lead-reddit-heavy',
@@ -939,8 +940,9 @@ test('Phase 2 End-to-End Pipeline: non-Amazon lead Gate 1A 0-call rejection, Gat
       ],
     });
 
-    // Assert Gate 1A zero-browser elimination + 0 incremental calls + unbroken lineage back to Reddit lead!
-    assert.equal(store.getCandidateForm('form-social-g1a-dead').lifecycle_status, 'gate1a_rejected');
+    // The fee warning preserves sourcing eligibility and Reddit provenance.
+    assert.ok(batchOut.gate1a.find(row => row.form_id === 'form-social-g1a-dead').pre1688_pkg_watch_note);
+    assert.equal(store.getCandidateForm('form-social-g1a-dead').lifecycle_status, 'gate1b_pending');
     assert.equal(store.countIncrementalRequestsForForm('form-social-g1a-dead'), 0);
     const deadLineage = store.traceFormLineage('form-social-g1a-dead');
     assert.equal(deadLineage.primary_discovery_leads.length, 1);
@@ -951,13 +953,13 @@ test('Phase 2 End-to-End Pipeline: non-Amazon lead Gate 1A 0-call rejection, Gat
     assert.ok(g1aCliff.scenarios[0].price_cliff_50);
 
     // Assert Gate 1B rejection triggered 0 Gate 2/3 requests and retired negotiation_shortlist in r59!
-    assert.equal(store.getCandidateForm('form-g1b-reject').lifecycle_status, 'gate1b_rejected');
+    assert.equal(store.getCandidateForm('form-g1b-reject').lifecycle_status, 'gate1b_pending');
     assert.equal(store.countIncrementalRequestsForForm('form-g1b-reject', ['gate2_3']), 0);
     const g1bRej = batchOut.gate1b.find(x => x.form_id === 'form-g1b-reject');
     assert.equal(g1bRej.negotiation_shortlist, null);
 
     // Assert CAPTCHA_PAUSED immediately stops the r59 batch (Emergency Stop #1: zero calls to form-behind-captcha!)
-    assert.deepEqual(sourcingCalls, ['form-g1b-reject', 'form-captcha-trigger']);
+    assert.deepEqual(sourcingCalls, ['form-social-g1a-dead', 'form-g1b-reject', 'form-captcha-trigger']);
     assert.deepEqual(deepResearchCalls, []);
     assert.equal(batchOut.batch_paused, true);
     assert.equal(batchOut.queue_state.status, 'CAPTCHA_PAUSED');
@@ -1278,7 +1280,8 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     existing_quote: storedExpQuote,
     early_screen_builder: makeEarlyScreenBuilder(54.99, 1, 0),
   });
-  assert.equal(forgedRes.status, 'gate1b_rejected');
+  assert.equal(forgedRes.status, 'gate1b_pending');
+    assert.equal(forgedRes.second_factory_quote_needed, true);
   assert.equal(forgedRes.proceed_to_gate2_3, false);
   // #11a: Under r59, negotiation_shortlist is retired (null in traceFormLineage)!
   assert.equal(store.traceFormLineage('f-forge-cost').negotiation_shortlist, null);
@@ -2118,7 +2121,8 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
         makeEarlyScreenBuilder(47, 120, 2)(),
       ],
     });
-    assert.equal(negRes.status, 'gate1b_rejected');
+    assert.equal(negRes.status, 'gate1b_pending');
+    assert.equal(negRes.second_factory_quote_needed, true);
     assert.equal(negRes.negotiation_shortlist, null);
     assert.equal(store.traceFormLineage('f-neg-best').negotiation_shortlist, null);
 

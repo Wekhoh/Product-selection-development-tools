@@ -8,6 +8,10 @@ import {
 } from './fba-calculator.mjs';
 import { extractNewcomerReviewOriginBreakdown } from './observations.mjs';
 import { R58_FONT_FACE_CSS } from './report-fonts.mjs';
+import {
+  packagingRescues, renderCardChecks, renderHoldingLedger, renderSelectionLedger, renderSpecPair,
+  resolveR59FactoryInquiryChecklist, resolveR59ReturnCauseDiagnosis,
+} from './report-selection.mjs';
 import { R58_STUDIO_CSS, R58_AI_SECTIONS_CSS } from './report-studio-css.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { isUsableActivePricingScenario, resolveScenarioComparabilityLinkage } from './scoring.mjs';
@@ -298,7 +302,7 @@ function sanitizeTextPaths(value) {
 }
 
 function isAllowedRootImageKey(keyName) {
-  return keyName === 'image_data_uri' || keyName === 'contact_sheet_data_uri' || keyName === 'hero_image_data_uri';
+  return keyName === 'target_variant_image_data_uri' || keyName === 'selected_sku_screenshot_data_uri' || keyName === 'image_data_uri' || keyName === 'contact_sheet_data_uri' || keyName === 'hero_image_data_uri';
 }
 
 function sanitizeDisplayTree(value, keyName = '', allowRootImageUri = false) {
@@ -535,6 +539,8 @@ function createReportImagePool(candidates, originals) {
     const pres = object(orig?.presentation);
     if (pres.contact_sheet_data_uri) countRef(pres.contact_sheet_data_uri, 2);
     if (pres.image_data_uri) countRef(pres.image_data_uri, 2);
+    countRef(pres.target_variant_image_data_uri, 2);
+    countRef(pres.selected_sku_screenshot_data_uri, 2);
     const concepts = sanitizeR58ConceptImages(resolveR58ConceptImages(cand, orig)) ?? [];
     for (const item of concepts) {
       if (item?.data_uri) countRef(item.data_uri, 2);
@@ -792,6 +798,7 @@ function extractMetricsSnapshot(candidate, rev = candidate?.profile_revision ?? 
     (allScenarios.length > 0 && scenarios.length === 0) ||
     scenarios.some(s => !(s?.input?.cost_ledger?.sensitivity_only === true) && !isScoredSupportedR58(s));
   const marginScreenStatus = array(target?.screening?.conditions).find(c => c?.id === 'margin')?.status ?? null;
+  const failedChecks = array(target?.screening?.conditions).filter(c => ['fail', 'defer'].includes(c.status));
   const margins = Array.isArray(target?.diagnostics?.economics?.margin_range) && target.diagnostics.economics.margin_range.length === 2
     ? target.diagnostics.economics.margin_range
     : (hasUnresolvedPrimaryScenario
@@ -920,6 +927,9 @@ function extractMetricsSnapshot(candidate, rev = candidate?.profile_revision ?? 
     landedCapUsd,
     landedCapCny,
     targetGoodsCnyAt30Pct,
+    formId: original?.discovery?.form_id ?? candidate?.candidate_id,
+    candidateId: candidate?.candidate_id,
+    marginOnlyRejection: marginScreenStatus === 'fail' && failedChecks.every(c => c.id === 'margin'),
     margins,
     stressMargins,
     marginFloorStatus,
@@ -1779,50 +1789,13 @@ function r57ReviewNotes(result, original, rev = 0) {
   }).join('')}</ul></section>`;
 }
 
-function r59PackagingRedesignAppendix(result, batch, rev = 0) {
-  const nonExcludedR59Ids = new Set(
-    array(result?.candidates)
-      .filter(c => c?.effective_disposition !== 'hard_excluded' && c?.queue !== 'excluded')
-      .map(c => c?.candidate_id ?? c?.id)
-      .filter(Boolean),
-  );
-  const rawList = [];
-  for (const item of [...array(result?.packaging_redesign_shortlist), ...array(batch?.packaging_redesign_shortlist)]) {
-    if (!item || typeof item !== 'object') continue;
-    const itemFid = item.candidate_id ?? item.form_id ?? item.id ?? null;
-    if (itemFid && nonExcludedR59Ids.has(itemFid)) continue;
-    rawList.push(item);
-  }
-  for (const cand of array(result?.candidates)) {
-    if (cand?.effective_disposition !== 'hard_excluded' && cand?.queue !== 'excluded') continue;
-    if (cand?.packaging_redesign_shortlist && typeof cand.packaging_redesign_shortlist === 'object') {
-      rawList.push({ candidate_id: cand.candidate_id, label: cand.label ?? cand.candidate_id, ...cand.packaging_redesign_shortlist });
-    }
-  }
-  const seen = new Set();
-  const keyOf = item => String(item.candidate_id ?? item.form_id ?? item.label ?? JSON.stringify(item));
-  const trimMarginOf = item => item?.redesigned_margin ?? item?.trimmed_margin;
-  const eligible = rawList
-    .filter(item => {
-      if (item.eligible !== true) return false;
-      if (item.specific_rights_conflict === true || item.rights_conflict === true) return false;
-      const effPrice = item.price_usd ?? item.effective_price_usd;
-      if (finite(effPrice) && effPrice < 29.99) return false;
-      if (!finite(item.overshoot_mm) || item.overshoot_mm <= 0 || item.overshoot_mm > 10.0001) return false;
-      const tm = trimMarginOf(item);
-      if (!finite(tm) || tm < 0.30) return false;
-      const key = keyOf(item);
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .sort((a, b) => (a.overshoot_mm - b.overshoot_mm) || (trimMarginOf(b) - trimMarginOf(a)) || (keyOf(a) < keyOf(b) ? -1 : keyOf(a) > keyOf(b) ? 1 : 0));
+function r59PackagingRedesignAppendix(eligible) {
   if (!eligible.length) return '';
   const sideLabelOf = s => ({ longest: '最长边', median: '次长边', shortest: '最短边' }[s] ?? string(s, '单边'));
   return `<section class="method-section" data-section="packaging-redesign-shortlist" aria-labelledby="pkg-redesign-heading"><h2 id="pkg-redesign-heading" class="sr-only">改包装可救提醒池</h2><details class="quiet-fold batch-context" open><summary>单边压线 ≤10 mm 改包装可救提醒池（${eligible.length} 款 · 原包装主毛利仍如实按 &lt;30% 记录，不计入达标卡）</summary><div class="fold-body"><dl class="kv-rows">${eligible.map(item => {
     const title = sanitizeTextPaths(string(item.label ?? item.candidate_id ?? item.form_id, '压线可救款式'));
     const origM = finite(item.original_margin) ? `${escape(numberText(item.original_margin * 100))}%` : '未知';
-    const trimM = `${escape(numberText(trimMarginOf(item) * 100))}%`;
+    const trimM = `${escape(numberText(item.redesigned_margin * 100))}%`;
     const sideTxt = typeof item.offending_side_label_zh === 'string' && item.offending_side_label_zh.trim()
       ? item.offending_side_label_zh.trim()
       : sideLabelOf(item.offending_role ?? item.offending_side);
@@ -2723,32 +2696,6 @@ const STAGE5_INQUIRY_SLOT_LABELS = Object.freeze({
 
 const STAGE5_COPY_BLOCK_CSS = '.copy-block{margin:0.6rem 0 0;padding:0.85rem 1rem;background:var(--surface,#fafaf8);border:1px solid var(--hairline);font-family:var(--sans);font-size:0.875rem;line-height:1.68;white-space:pre-wrap;word-break:break-word;user-select:all;color:var(--ink)}';
 
-function resolveR59ReturnCauseDiagnosis(result, original) {
-  const raw = result?.return_cause_diagnosis ?? original?.return_cause_diagnosis ?? original?.presentation?.return_cause_diagnosis;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  if (raw.contract !== 'ReturnCauseDiagnosis') return null;
-  if (!['verified_variant_quotes', 'partial_or_unverified_variant', 'insufficient_evidence'].includes(raw.evidence_status)) return null;
-  const cardFormId = string(result?.candidate_id ?? original?.id).trim();
-  const diagFormId = string(raw.form_id).trim();
-  if (!diagFormId || (cardFormId && diagFormId !== cardFormId)) return null;
-  return raw;
-}
-
-function resolveR59FactoryInquiryChecklist(result, original) {
-  const raw = result?.factory_inquiry_1688 ?? original?.factory_inquiry_1688 ?? original?.presentation?.factory_inquiry_1688;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  if (raw.contract !== 'FactoryInquiryChecklist1688') return null;
-  if (raw.auto_send_prohibited !== true) return null;
-  const cardFormId = string(result?.candidate_id ?? original?.id).trim();
-  const checklistFormId = string(raw.form_id).trim();
-  if (!checklistFormId || (cardFormId && checklistFormId !== cardFormId)) return null;
-  const structured = array(raw.structured_items).filter(it => it && typeof it === 'object');
-  const rawQuestions = array(raw.wangwang_questions).filter(q => typeof q === 'string' && q.trim());
-  const bulletCount = structured.length > 0 ? structured.length : rawQuestions.length;
-  if (bulletCount !== 5) return null;
-  return raw;
-}
-
 function r59ReturnCauseDiagnosisSection(result, original, rev = 59) {
   if (!(rev >= 59)) return '';
   const diag = resolveR59ReturnCauseDiagnosis(result, original);
@@ -3110,6 +3057,14 @@ function r59CalibrationSummarySection(original, rev = 59) {
   return r57KeyValueSection('SP-API 官方尺寸与同款包装校参', rows);
 }
 
+function selectionEvidence(result, original, snapshot, imagePool, prefix) {
+  const checks = renderCardChecks(result, original ?? {}, snapshot, {
+    diagnosis: resolveR59ReturnCauseDiagnosis(result, original),
+    inquiry: resolveR59FactoryInquiryChecklist(result, original),
+  });
+  return checks + renderSpecPair(original?.presentation ?? {}, imagePool, imageUri, prefix);
+}
+
 function r58SeasonalCard(result, original, index, rev = 59, reportOptions = {}, imagePool) {
   const presentation = object(original?.presentation);
   const registry = array(result.evidence);
@@ -3137,6 +3092,7 @@ function r58SeasonalCard(result, original, index, rev = 59, reportOptions = {}, 
           <span class="ed-idx ed-idx-lg">${idxPad}</span>
           <h2>${escape(cardLabel)}</h2>
         </div>
+        ${selectionEvidence(result, original, snapshot, imagePool, prefix)}
         <div class="status-row">
           ${typeof presentation.subtitle_en === 'string' && presentation.subtitle_en.trim() ? `<span class="st-en">${escape(presentation.subtitle_en.trim())}</span><span class="pc-sep">·</span>` : ''}
           ${renderDotStatus(result, snapshot, rev)}
@@ -3223,6 +3179,7 @@ function r58SingleCard(result, original, index, rev = 59, reportOptions = {}, im
           <span class="ed-idx ed-idx-lg">${idxPad}</span>
           <h2>${escape(cardLabel)}</h2>
         </div>
+        ${selectionEvidence(result, original, snapshot, imagePool, prefix)}
         <div class="status-row">
           ${typeof presentation.subtitle_en === 'string' && presentation.subtitle_en.trim() ? `<span class="st-en">${escape(presentation.subtitle_en.trim())}</span><span class="pc-sep">·</span>` : ''}
           ${renderDotStatus(result, snapshot, rev)}
@@ -3405,6 +3362,8 @@ function renderR58Report(result, batch = {}, reportOptions = {}) {
 
   const maxPanels = Math.max(12, ...candidates.map(c => (c?.queue === 'seasonal_review' ? array(c.operating_periods).length + 2 : 4)));
   const reportSnaps = candidates.map(cand => extractMetricsSnapshot(cand, rev, originals.get(cand?.candidate_id)));
+  const packaging = packagingRescues(candidates, originals, reportSnaps,
+    [...array(result?.packaging_redesign_shortlist), ...array(batch?.packaging_redesign_shortlist)]);
   const anyOver100Report = reportSnaps.some(s => s.orderUnitsRange && s.orderUnitsRange[1] > 100);
   const allBareGoodsReport = reportSnaps.length > 0 && reportSnaps.every(s => s.isBareGoods);
   const anyBareGoodsReport = reportSnaps.some(s => s.isBareGoods);
@@ -3452,7 +3411,14 @@ function renderR58Report(result, batch = {}, reportOptions = {}) {
     ? `，平铺待拿样入围 ${escape(numberText(flatSamplePendingEligibleCount))} 个`
     : '';
 
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="text-scale" content="scale"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; script-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"><meta name="referrer" content="no-referrer"><title>${escape(title)}</title><style>${R58_FONT_FACE_CSS}${R58_STUDIO_CSS}\n${dynamicCss}</style></head><body><a class="skip-link" href="#cards">跳到候选卡</a>${imagePool.defsSpriteHtml()}<main class="studio-page"><header class="masthead"><div class="mh-left"><h1>${escape(title)}</h1><p class="mh-colophon"><span class="mh-en">US FBA Product Curation · 2027 Fee Architecture · Rev ${escape(result?.profile_revision ?? 59)}</span>${typeof presentation.summary === 'string' ? `<span class="mh-sep">／</span><span>${escape(presentation.summary)}</span>` : ''}</p><p class="batch-counts">本轮 ${escape(numberText(candidates.length))} 个候选；完整可比 ${escape(numberText(completeCount))} 个${flatSamplePendingHeadline}，${headlinePendingText}。${seasonalCounts}${r58OrderRule}</p></div>${candidates.length ? `<div class="mh-right" role="region" aria-label="筛选与视图控制"><div class="typo-nav" role="radiogroup" aria-label="候选筛选">${filterNavHtml}</div>${queueLinks ? `<nav class="queue-nav" aria-label="跳转候选队列">${queueLinks}</nav>` : ''}</div>` : ''}</header>${renderR58ExhibitionReel(candidates, originals, rev, imagePool)}<p class="filter-empty muted">当前筛选条件下暂无候选款式，请切换至“全部”查看完整展列。</p><section id="cards" aria-label="候选产品深度精算展台">${candidates.length ? candidates.map((candidate, index) => (candidate?.queue === 'seasonal_review' ? r58SeasonalCard(object(candidate), originals.get(candidate?.candidate_id), index, rev, reportOptions, imagePool) : r58SingleCard(object(candidate), originals.get(candidate?.candidate_id), index, rev, reportOptions, imagePool))).join('') : '<div class="empty-state"><h2>本轮没有候选卡</h2><p class="muted">保留发现与覆盖记录；没有候选不等于市场中没有机会。</p></div>'}</section>${renderComparisonMatrix(candidates, originals, rev)}${r59PackagingRedesignAppendix(result, batch, rev)}${r57BatchContext(presentation)}<footer class="report-footer"><p>评分反映本轮证据与已确认试评规则。未知不按零计，不把已知部分折算为100分；初步评分、供应验证、主人决定与实际经营效果分别核验。</p><p>规则版本：修订 ${escape(result?.profile_revision ?? '未知')} · 离线单文件零外部请求</p></footer></main></body></html>`;
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="text-scale" content="scale"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; script-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"><meta name="referrer" content="no-referrer"><title>${escape(title)}</title><style>${R58_FONT_FACE_CSS}${R58_STUDIO_CSS}\n${dynamicCss}</style></head><body><a class="skip-link" href="#cards">跳到候选卡</a>${imagePool.defsSpriteHtml()}<main class="studio-page"><header class="masthead"><div class="mh-left"><h1>${escape(title)}</h1><p class="mh-colophon"><span class="mh-en">US FBA Product Curation · 2027 Fee Architecture · Rev ${escape(result?.profile_revision ?? 59)}</span>${typeof presentation.summary === 'string' ? `<span class="mh-sep">／</span><span>${escape(presentation.summary)}</span>` : ''}</p><p class="batch-counts">本轮 ${escape(numberText(candidates.length))} 个候选；完整可比 ${escape(numberText(completeCount))} 个${flatSamplePendingHeadline}，${headlinePendingText}。${seasonalCounts}${r58OrderRule}</p></div>${candidates.length ? `<div class="mh-right" role="region" aria-label="筛选与视图控制"><div class="typo-nav" role="radiogroup" aria-label="候选筛选">${filterNavHtml}</div>${queueLinks ? `<nav class="queue-nav" aria-label="跳转候选队列">${queueLinks}</nav>` : ''}</div>` : ''}</header>
+  ${renderSelectionLedger(result, numberText, escape)}
+  ${renderR58ExhibitionReel(candidates, originals, rev, imagePool)}<p class="filter-empty muted">当前筛选条件下暂无候选款式，请切换至“全部”查看完整展列。</p><section id="cards" aria-label="候选产品深度精算展台">${candidates.length ? candidates.map((candidate, index) => (candidate?.queue === 'seasonal_review' ? r58SeasonalCard(object(candidate), originals.get(candidate?.candidate_id), index, rev, reportOptions, imagePool) : r58SingleCard(object(candidate), originals.get(candidate?.candidate_id), index, rev, reportOptions, imagePool))).join('') : '<div class="empty-state"><h2>本轮没有候选卡</h2><p class="muted">保留发现与覆盖记录；没有候选不等于市场中没有机会。</p></div>'}</section>
+  ${renderComparisonMatrix(candidates, originals, rev)}
+  ${r59PackagingRedesignAppendix(packaging)}
+  ${r57BatchContext(presentation)}
+  ${renderHoldingLedger(result, reportSnaps, packaging, { escape, reasonText, rangeText })}
+  <footer class="report-footer"><p>评分反映本轮证据与已确认试评规则。未知不按零计，不把已知部分折算为100分；初步评分、供应验证、主人决定与实际经营效果分别核验。</p><p>规则版本：修订 ${escape(result?.profile_revision ?? '未知')} · 离线单文件零外部请求</p></footer></main></body></html>`;
 }
 
 export function renderReport(result, batch = {}, reportOptions = {}) {

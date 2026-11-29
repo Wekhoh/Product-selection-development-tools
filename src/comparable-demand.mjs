@@ -1,0 +1,152 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { parseMcpReceiptText, unwrapMcpEnvelope, isFailedOrEmptyRawReceipt } from './adapters/index.mjs';
+import { finite, isPlainObject, nonemptyStr } from './utils/objects.mjs';
+
+function monthlySales(row) {
+  const value = row?.units ?? row?.monthlySales ?? row?.sales;
+  return finite(value) && value >= 0 ? value : null;
+}
+
+export function readComparablePages({ pages = [], page_files = [] } = {}, baseDir) {
+  const records = [...page_files.map(file => parseRawReceiptJsonFile(resolve(baseDir, file))), ...pages];
+  return records.map(raw => {
+    if (isFailedOrEmptyRawReceipt(raw)) throw new Error('Comparable search page is unavailable.');
+    const body = unwrapMcpEnvelope(raw) ?? raw;
+    return isPlainObject(body?.data) && Array.isArray(body.data.items) ? body.data : body;
+  });
+}
+
+function parseRawReceiptJsonFile(filePath) {
+  const payload = parseMcpReceiptText(readFileSync(filePath, 'utf8'), filePath);
+  return unwrapMcpEnvelope(payload) ?? payload;
+}
+
+/**
+ * Build a verified comparable demand metric (`#4 purchase_demand_scale`), enforcing:
+ *  - `supported: false` when the final page still has `hasMore === true` or intermediate cursors skip a page (M6 #5);
+ *  - Parent-deduplicated aggregation (`row.parent` / `row.parentAsin`) excluding `excluded_asins` (M6 #5).
+ */
+export function buildVerifiedComparableDemandMetric({
+  sort = null,
+  pages = [],
+  page_files = [],
+  baseDir = process.cwd(),
+  excluded_asins = [],
+  niche = 'Comparable Niche Cohort',
+  period = '2026-10-30/2026-11-28',
+  evidence = [],
+} = {}) {
+  const normalizedPages = readComparablePages({ page_files, pages }, baseDir);
+  if (normalizedPages.length === 0) {
+    return {
+      value: null,
+      unit: 'units',
+      grain: 'parent_units',
+      window_days: 30,
+      window_basis: 'latest_30_days',
+      niche: String(niche || 'Comparable Niche Cohort').trim(),
+      period,
+      marketplace: 'US',
+      coverage_supported: false,
+      deduplicated: false,
+      supported: false,
+      reason: '缺少类目或主词销量回执。',
+      evidence,
+    };
+  }
+  let contiguous = true;
+  let descending = true;
+  let previousSales = Infinity;
+  let expectedCursor = 0;
+  for (const [i, page] of normalizedPages.entries()) {
+    const meta = page.page ?? page;
+    const pageSort = meta.sort ?? page.sort ?? sort;
+    if (pageSort !== 'monthly_sales_desc') descending = false;
+    if (!Number.isSafeInteger(meta.cursor) || meta.cursor !== expectedCursor) contiguous = false;
+    for (const row of page.items ?? []) {
+      const sales = monthlySales(row);
+      if (sales == null || sales > previousSales) descending = false;
+      previousSales = sales;
+    }
+    if (i < normalizedPages.length - 1 &&
+        (meta.hasMore !== true || !Number.isSafeInteger(meta.nextCursor) || meta.nextCursor <= meta.cursor)) contiguous = false;
+    expectedCursor = meta.nextCursor;
+  }
+  const last = normalizedPages.at(-1);
+  const meta = last.page ?? last;
+  const tail = monthlySales(last.items?.at(-1));
+  const complete = contiguous && descending && meta.truncated !== true && Array.isArray(last.items) &&
+    (meta.hasMore === false || (tail != null && tail < BUSINESS_THRESHOLDS.comparable_demand_tail_stop_monthly_sales));
+  const hasUnfetchedMore = !complete;
+
+  const excludedSet = new Set(excluded_asins.map(a => String(a || '').trim().toUpperCase()).filter(Boolean));
+  const bestByParent = new Map();
+  let excludedUnits = 0;
+  let hasUnverifiedMultiVariantParent = false;
+
+  for (const p of normalizedPages) {
+    const items = Array.isArray(p?.items) ? p.items : [];
+    for (const row of items) {
+      const asin = String(row?.asin ?? '').trim().toUpperCase();
+      if (!asin) continue;
+      const units = monthlySales(row);
+      if (!finite(units) || units < 0) continue;
+      if (excludedSet.has(asin)) {
+        excludedUnits += units;
+        continue;
+      }
+      const parentKey = String(row?.parent ?? row?.parentAsin ?? row?.parent_asin ?? asin).trim().toUpperCase() || asin;
+      if (row?.monthlySalesScope === 'representative_variant' && parentKey !== asin && units > 0) {
+        hasUnverifiedMultiVariantParent = true;
+      }
+      const prev = bestByParent.get(parentKey) ?? 0;
+      if (units > prev) bestByParent.set(parentKey, units);
+    }
+  }
+
+  const comparableSum = [...bestByParent.values()].reduce((acc, v) => acc + v, 0);
+  const cleanNiche = String(niche || 'Comparable Niche Cohort').trim();
+  if (hasUnfetchedMore || hasUnverifiedMultiVariantParent) {
+    return {
+      value: null,
+      observed_partial_floor_units: comparableSum,
+      excluded_non_comparable_units: excludedUnits,
+      incomplete_pagination: hasUnfetchedMore,
+      representative_variant_only: hasUnverifiedMultiVariantParent,
+      unit: 'units',
+      grain: 'parent_units',
+      window_days: 30,
+      window_basis: 'latest_30_days',
+      niche: cleanNiche,
+      marketplace: 'US',
+      period,
+      coverage_supported: false,
+      deduplicated: true,
+      supported: false,
+      reason: hasUnfetchedMore
+        ? '缺少按月销降序、连续游标或合法末页的回执，当前只记录已查销量。'
+        : '原始销量回执口径为 representative_variant 且含多变体父体，仅记录可比代表变体保底销量下界，不冒充完整父体总销量计分。',
+      evidence,
+    };
+  }
+
+  return {
+    pagination_stopped_at_tail_floor: complete,
+    value: comparableSum,
+    comparable_family_count: bestByParent.size,
+    excluded_non_comparable_units: excludedUnits,
+    unit: 'units',
+    grain: 'parent_units',
+    window_days: 30,
+    window_basis: 'latest_30_days',
+    niche: cleanNiche,
+    marketplace: 'US',
+    period,
+    coverage_supported: true,
+    deduplicated: true,
+    supported: true,
+    evidence,
+  };
+}

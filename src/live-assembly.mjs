@@ -1,3 +1,5 @@
+import { buildVerifiedComparableDemandMetric } from './comparable-demand.mjs';
+export { buildVerifiedComparableDemandMetric };
 /**
  * Canonical live-batch assembly, preflight & single-pass store-commit pipeline (`src/live-assembly.mjs`).
  *
@@ -35,7 +37,11 @@ import {
   lookupUnifiedStorageFee2027,
 } from './fba-calculator.mjs';
 import { applyPeerComparabilityRulings } from './pipeline.mjs';
-import { ingestTrialSpecification } from './raw-ingest.mjs';
+import { deriveSelectionPricing, ingestTrialSpecification, resolveCandidateReferenceAsOfDate } from './raw-ingest.mjs';
+import { observedCategoryReturn } from './adapters/category-return.mjs';
+import { assertNoVisuallyExcludedScenarios, deriveSelectionReference, readSelectionEvidence, selectionScenarioInputs, verifiedSelectionQuote } from './selection-evidence.mjs';
+import { includeStoredPackagingShortlist, recordSelectionLifecycle } from './selection-holds.mjs';
+import { attachSelectionPresentation } from './selection-presentation.mjs';
 import { renderReport } from './report.mjs';
 import { scoreBatch } from './scoring.mjs';
 import { canonicalJson, computeEvidenceBundleHash, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
@@ -160,7 +166,7 @@ export function computeSteadyStateVolumetricHeadhaul2027({
   };
 }
 
-function historicalScreenshotHash(quote, baseDir) {
+function evidenceScreenshotHash(quote, baseDir) {
   const hash = quote.redacted_webp_sha256;
   if (!nonemptyStr(quote.redacted_screenshot_path)) return typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash) ? hash : null;
   // Older receipts use repository-relative .local/ paths; new specifications may use sibling artifacts.
@@ -205,10 +211,8 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   const vis = isPlainObject(rawQuote.vision_inspection) ? rawQuote.vision_inspection : null;
   const visionPassed = ['match', 'exact_match', 'comparable'].includes(vis?.spec_match_verdict) &&
     Array.isArray(vis.component_gaps) && vis.component_gaps.length === 0;
-  const historicalHash = rawQuote.vision_inspection === undefined && rawQuote.vision_inspection_missing !== true &&
-    !rawQuote.missing_evidence?.includes?.('vision_inspection') && rawQuote.complete_set_verified === true
-    ? historicalScreenshotHash(rawQuote, baseDir) : null;
-  const kitVerified = (visionPassed || historicalHash !== null) &&
+  const screenshotHash = evidenceScreenshotHash(rawQuote, baseDir);
+  const kitVerified = visionPassed &&
     rawQuote.complete_set_verified !== false && rawQuote.accessories_verified_complete !== false;
   let quoteStatus = rawQuote.quote_status ?? 'verified';
   if (vis?.spec_match_verdict === 'mismatch' || quoteStatus === 'rejected_spec') quoteStatus = 'rejected_spec';
@@ -245,6 +249,9 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   return {
     quote_id: quoteId,
     form_id: formId,
+    spec_variant_key: nonemptyStr(rawQuote.spec_variant_key) ? rawQuote.spec_variant_key.trim() : null,
+    supersede_same_spec: rawQuote.supersede_same_spec === true || rawQuote.supersede_expensive_same_spec === true,
+    keep_parallel_spec: rawQuote.keep_parallel_spec === true,
     factory_id: nonemptyStr(rawQuote.factory_id) ? rawQuote.factory_id.trim() : (nonemptyStr(rawQuote.supplier_name) ? rawQuote.supplier_name.trim() : null),
     supplier_name: nonemptyStr(rawQuote.supplier_name) ? rawQuote.supplier_name.trim() : '1688 Source Factory',
     pricing_basis: rawQuote.pricing_basis ?? 'bare_goods_1688',
@@ -267,7 +274,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     redacted_destination: rawQuote.redacted_destination ?? '广东深圳',
     ...(nonemptyStr(rawQuote.raw_readback_ref) ? { raw_readback_ref: rawQuote.raw_readback_ref.trim() } : {}),
     ...(nonemptyStr(rawQuote.redacted_screenshot_path) ? { redacted_screenshot_path: rawQuote.redacted_screenshot_path.trim() } : {}),
-    ...(nonemptyStr(historicalHash ?? rawQuote.redacted_webp_sha256) ? { redacted_webp_sha256: historicalHash ?? rawQuote.redacted_webp_sha256.trim() } : {}),
+    ...(screenshotHash ? { redacted_webp_sha256: screenshotHash } : {}),
     observed_at: rawQuote.observed_at,
     expires_at: expiresAt,
     quote_status: quoteStatus,
@@ -331,138 +338,6 @@ function bind1688ScenarioEvidence(container, key, quotes, excludedPeers) {
     container.expected_primary_scenarios = container.expected_primary_scenarios.filter(e => e.status !== 'active' || !stressOnly.has(e.id));
   }
   return allPending;
-}
-
-function parseRawReceiptJsonFile(filePath) {
-  const payload = parseMcpReceiptText(readFileSync(filePath, 'utf8'), filePath);
-  return unwrapMcpEnvelope(payload) ?? payload;
-}
-
-/**
- * Build a verified comparable demand metric (`#4 purchase_demand_scale`), enforcing:
- *  - `supported: false` when the final page still has `hasMore === true` or intermediate cursors skip a page (M6 #5);
- *  - Parent-deduplicated aggregation (`row.parent` / `row.parentAsin`) excluding `excluded_asins` (M6 #5).
- */
-export function buildVerifiedComparableDemandMetric({
-  pages = [],
-  page_files = [],
-  baseDir = process.cwd(),
-  excluded_asins = [],
-  niche = 'Comparable Niche Cohort',
-  period = '2026-10-30/2026-11-28',
-  evidence = [],
-} = {}) {
-  const loadedFromFiles = Array.isArray(page_files)
-    ? page_files.filter(nonemptyStr).map(fp => parseRawReceiptJsonFile(resolve(baseDir, fp.trim())))
-    : [];
-  const allRawPages = [...loadedFromFiles, ...(Array.isArray(pages) ? pages : [])];
-  if (allRawPages.length === 0) {
-    return {
-      value: null,
-      unit: 'units',
-      grain: 'parent_units',
-      window_days: 30,
-      window_basis: 'latest_30_days',
-      niche: String(niche || 'Comparable Niche Cohort').trim(),
-      period,
-      marketplace: 'US',
-      coverage_supported: false,
-      deduplicated: false,
-      supported: false,
-      reason: '缺少类目或主词销量回执。',
-      evidence,
-    };
-  }
-  const normalizedPages = allRawPages.map(raw => {
-    const u = unwrapMcpEnvelope(raw) ?? raw;
-    return isPlainObject(u?.data) && (Array.isArray(u.data.items) || isPlainObject(u.data.page)) ? u.data : u;
-  });
-  const readPageMeta = u => {
-    const pg = isPlainObject(u?.page) ? u.page : null;
-    return {
-      cursor: Number.isInteger(pg?.cursor) ? pg.cursor : (Number.isInteger(u?.cursor) ? u.cursor : null),
-      nextCursor: Number.isInteger(pg?.nextCursor) ? pg.nextCursor : (Number.isInteger(u?.nextCursor) ? u.nextCursor : null),
-      hasMore: pg?.hasMore === true || u?.hasMore === true || pg?.truncated === true || u?.truncated === true,
-    };
-  };
-  let hasCursorGap = false;
-  for (let i = 0; i < normalizedPages.length - 1; i += 1) {
-    const curMeta = readPageMeta(normalizedPages[i]);
-    const nxtMeta = readPageMeta(normalizedPages[i + 1]);
-    if (curMeta.nextCursor !== null && nxtMeta.cursor !== null && curMeta.nextCursor !== nxtMeta.cursor) {
-      hasCursorGap = true;
-    }
-  }
-  const lastMeta = readPageMeta(normalizedPages[normalizedPages.length - 1]);
-  const hasUnfetchedMore = lastMeta.hasMore || hasCursorGap;
-
-  const excludedSet = new Set(excluded_asins.map(a => String(a || '').trim().toUpperCase()).filter(Boolean));
-  const bestByParent = new Map();
-  let excludedUnits = 0;
-  let hasUnverifiedMultiVariantParent = false;
-
-  for (const p of normalizedPages) {
-    const items = Array.isArray(p?.items) ? p.items : [];
-    for (const row of items) {
-      const asin = String(row?.asin ?? '').trim().toUpperCase();
-      if (!asin) continue;
-      const units = Number(row?.units ?? row?.monthlySales ?? row?.sales ?? 0);
-      if (!finite(units) || units < 0) continue;
-      if (excludedSet.has(asin)) {
-        excludedUnits += units;
-        continue;
-      }
-      const parentKey = String(row?.parent ?? row?.parentAsin ?? row?.parent_asin ?? asin).trim().toUpperCase() || asin;
-      if (row?.monthlySalesScope === 'representative_variant' && parentKey !== asin && units > 0) {
-        hasUnverifiedMultiVariantParent = true;
-      }
-      const prev = bestByParent.get(parentKey) ?? 0;
-      if (units > prev) bestByParent.set(parentKey, units);
-    }
-  }
-
-  const comparableSum = [...bestByParent.values()].reduce((acc, v) => acc + v, 0);
-  const cleanNiche = String(niche || 'Comparable Niche Cohort').trim();
-  if (hasUnfetchedMore || hasUnverifiedMultiVariantParent) {
-    return {
-      value: null,
-      observed_partial_floor_units: comparableSum,
-      excluded_non_comparable_units: excludedUnits,
-      incomplete_pagination: hasUnfetchedMore,
-      representative_variant_only: hasUnverifiedMultiVariantParent,
-      unit: 'units',
-      grain: 'parent_units',
-      window_days: 30,
-      window_basis: 'latest_30_days',
-      niche: cleanNiche,
-      marketplace: 'US',
-      period,
-      coverage_supported: false,
-      deduplicated: true,
-      supported: false,
-      reason: hasUnfetchedMore
-        ? '原始销量回执仍存在未翻完的下一页（hasMore=true），不得将局部页当作完整市场需求计分。'
-        : '原始销量回执口径为 representative_variant 且含多变体父体，仅记录可比代表变体保底销量下界，不冒充完整父体总销量计分。',
-      evidence,
-    };
-  }
-
-  return {
-    value: comparableSum,
-    comparable_family_count: bestByParent.size,
-    excluded_non_comparable_units: excludedUnits,
-    unit: 'units',
-    grain: 'parent_units',
-    window_days: 30,
-    window_basis: 'latest_30_days',
-    niche: cleanNiche,
-    marketplace: 'US',
-    period,
-    coverage_supported: true,
-    deduplicated: true,
-    supported: true,
-    evidence,
-  };
 }
 
 /**
@@ -535,6 +410,7 @@ export function buildCanonicalEvergreenScenario2027({
     price_usd,
     fx_cny_per_usd,
     pkg: hh.pkg,
+    packages: [{ ...hh.pkg, id: pkg_ref }],
     steady_state_replenishment: true,
     headhaul: hh.headhaul_spec,
     refund_fraction: return_ratio,
@@ -819,12 +695,15 @@ export function preflightCandidateForPaidOpenAi({
       evidence: ['preflight'],
     });
     return built.calculation.margin;
-  }).filter(finite);
+  });
 
-  if (margins.length === 0) {
+  if (!margins.every(finite)) {
     return { form_id, eligible_for_paid_openai: false, stop_reason: 'gate1b_uncomputed_margin' };
   }
   const maxMargin = Math.max(...margins);
+  if (Math.min(...margins) < BUSINESS_THRESHOLDS.pre_ad_margin_floor && maxMargin >= BUSINESS_THRESHOLDS.pre_ad_margin_floor) {
+    return { form_id, eligible_for_paid_openai: false, max_margin: round6(maxMargin), stop_reason: 'crossing_30pct_interval' };
+  }
   if (maxMargin < BUSINESS_THRESHOLDS.pre_ad_margin_floor) {
     return {
       form_id,
@@ -922,7 +801,7 @@ function readRawReceipt(file, baseDir) {
   return { payload, rawFileSha: sha256Hex(bytes), canonicalSha: sha256Hex(canonicalJson(payload)) };
 }
 
-function bindDiscoverySourceReceipts(store, sources, specBaseDir) {
+export function bindDiscoverySourceReceipts(store, sources, specBaseDir) {
   if (!Array.isArray(sources)) throw new TypeError('discovery_source_receipts must be an array.');
   const claimedHashes = new Set();
   const billedRows = store.db.prepare(`SELECT attempt_id, ss_mcp_units, ss_web_realtime_tasks, sif_units, exa_calls
@@ -1070,14 +949,12 @@ function loadJsonRelative(baseDir, relPath, opts = {}) {
  * run `ingestTrialSpecification` + `applyPeerComparabilityRulings`, execute ONE `scoreBatch`,
  * and write both `report/{result.json, index.html, receipt.json}` AND SQLite `evaluations` + `calibration_tracking`.
  */
-export async function assembleAndCommitLiveBatch({
+export function prepareLiveBatch({
   store,
   dbPath = null,
   spec,
   specBaseDir = process.cwd(),
   profile,
-  reportDir = null,
-  batchOutPath = null,
   batchId = null,
   asOfDate = null,
   enrichBatchFn = null,
@@ -1099,6 +976,7 @@ export async function assembleAndCommitLiveBatch({
   // Step 1: Upsert forms, leads, and normalized 1688 quotes (`expires_at: null`, complete-kit verified) in SQLite
   const rulingsByCandId = new Map();
   const cpcBoundsByCandId = new Map();
+  const selectionById = new Map();
   const attachmentShasByCandidateId = new Map();
 
   const ingestEntries = rawEntries.map((rawEntry, idx) => {
@@ -1176,6 +1054,11 @@ export async function assembleAndCommitLiveBatch({
       preserveExisting: Boolean(existingForm && !entry.force_form_update),
       restoreSpecification: formInput.spec_sha256 != null,
     });
+    const proof = readSelectionEvidence(entry, savedForm, specBaseDir);
+    assertNoVisuallyExcludedScenarios(cand, entry, proof.peers.excluded);
+    selectionById.set(candId, proof);
+    const pageFiles = [...(entry.demand_pages?.page_files ?? []), ...(entry.q31_page_file ? [entry.q31_page_file] : [])];
+    if (pageFiles.length) entry.raw_receipt_files = [...new Set([...(entry.raw_receipt_files ?? []), ...pageFiles])];
     if (entry.evidence_review_attachment_files !== undefined) {
       const files = entry.evidence_review_attachment_files;
       if (!Array.isArray(files) || !files.every(nonemptyStr)) throw new TypeError('evidence_review_attachment_files must be an array of image paths.');
@@ -1240,23 +1123,35 @@ export async function assembleAndCommitLiveBatch({
       store.recordSourcingQuotesBatch1688(normalizedQuotes.map(q => ({ ...q, spec_version: savedForm.spec_version })), { reconcile: true });
     }
 
-    if (Array.isArray(entry.scenario_builders) && entry.scenario_builders.length > 0) {
-      const scenarios = entry.scenario_builders.map(sb => buildCanonicalEvergreenScenario2027({
-        ...sb,
-        saleable_unit: sb.saleable_unit ?? cand?.economics?.saleable_unit ?? '1 complete set',
-      }));
-      const firstPkg = scenarios[0].cost_ledger.pkg;
-      entry.evergreen_2027 = {
-        saleable_unit: cand.economics?.saleable_unit ?? scenarios[0].saleable_unit,
-        cubic_feet_per_unit: Number(((firstPkg.length_in * firstPkg.width_in * firstPkg.height_in) / 1728).toFixed(6)),
-        size_tier: classifySizeTier2027(firstPkg)?.size_tier ?? 'large_standard',
-        off_peak_scenarios: scenarios,
-        ...(cand.economics?.stress_scenarios ? { stress_scenarios: cand.economics.stress_scenarios } : {}),
-      };
-      delete cand.economics;
-    }
     const quotesForSpec = store.getQuotesForForm(savedForm.form_id).filter(q =>
-      q.spec_version === savedForm.spec_version && (!q.expires_at || q.expires_at.slice(0, 10) >= effectiveAsOf.slice(0, 10)));
+      q.spec_version === savedForm.spec_version && (!q.expires_at || q.expires_at.slice(0, 10) >= effectiveAsOf.slice(0, 10))).map(q => {
+      const live = normalizedQuotes.find(row => row.quote_id === q.quote_id);
+      const quote = { ...q, vision_inspection: live?.vision_inspection ?? q.vision_inspection };
+      return quote.quote_status === 'verified' && !verifiedSelectionQuote(quote) ? { ...quote, quote_status: 'pending' } : quote;
+    });
+    proof.verifiedQuoteIds = new Set(quotesForSpec.filter(verifiedSelectionQuote).map(row => row.quote_id));
+    if (entry.scenario_builders?.length) {
+      const files = entry.raw_receipt_files?.length ? entry.raw_receipt_files : (rawEntries.length === 1 ? spec.raw_receipt_files ?? [] : []);
+      const payloads = files.map(file => ({ source_id: file, payload: parseMcpReceiptText(readFileSync(resolve(specBaseDir, file), 'utf8'), file) }));
+      const asOf = resolveCandidateReferenceAsOfDate(cand, entry.as_of_date ?? effectiveAsOf);
+      proof.pricing = deriveSelectionPricing(proof.listings, payloads, asOf);
+      deriveSelectionReference(cand, proof, savedForm.target_child_asin ?? entry.sp_api_calibration_inputs?.asin);
+      proof.observedReturn = observedCategoryReturn(cand, payloads);
+      const scenarios = entry.scenario_builders.map(recipe => selectionScenarioInputs(recipe, cand, proof, quotesForSpec))
+        .filter(Boolean).map(buildCanonicalEvergreenScenario2027);
+      if (scenarios.length) {
+        const firstPkg = scenarios[0].cost_ledger.pkg;
+        entry.evergreen_2027 = {
+          saleable_unit: cand.economics?.saleable_unit ?? scenarios[0].saleable_unit,
+          cubic_feet_per_unit: Number(((firstPkg.length_in * firstPkg.width_in * firstPkg.height_in) / 1728).toFixed(6)),
+          size_tier: classifySizeTier2027(firstPkg).size_tier,
+          off_peak_scenarios: scenarios,
+          ...(cand.economics?.stress_scenarios ? { stress_scenarios: cand.economics.stress_scenarios } : {}),
+        };
+        delete cand.economics;
+      }
+      delete entry.scenario_builders;
+    }
     const excludedPeers = new Set((entry.peer_comparability_rulings ?? [])
       .filter(r => r?.status === 'confirmed_excluded' && nonemptyStr(r.peer_asin)).map(r => r.peer_asin.trim().toUpperCase()));
     const containers = [entry.evergreen_2027, entry.paired_seasonal, cand.economics, ...(cand.economics?.operating_periods ?? [])]
@@ -1277,82 +1172,14 @@ export async function assembleAndCommitLiveBatch({
       }
     }
 
-    if (entry.demand_pages) {
-      cand.metrics = {
-        ...(isPlainObject(cand.metrics) ? cand.metrics : {}),
-        purchase_demand_scale: buildVerifiedComparableDemandMetric({
-          baseDir: specBaseDir,
-          niche: cand.label ?? candId,
-          ...entry.demand_pages,
-        }),
-      };
-    }
-
-    const exactCpc = normalizeExactCpcEntries(entry.exact_cpc_entries);
-    if (exactCpc) {
-      cpcBoundsByCandId.set(candId, exactCpc);
-      const cpcPeriod = entry.cpc_common_period ?? '2026-10';
-      const allCpcEvidence = [...new Set(exactCpc.flatMap(ce => ce.evidence))];
-      const mapBidEntry = ce => ({
-        query: ce.query,
-        volume: {
-          value: ce.monthly_volume,
-          unit: 'searches_per_month',
-          period: cpcPeriod,
-          evidence: ce.evidence,
-        },
-        sellersprite: ce.source === 'sif'
-          ? {
-              value: null,
-              unit: 'USD',
-              match_type: 'exact',
-              evidence: ce.evidence,
-              reason: 'SIF 精准竞价基准已提供。',
-            }
-          : {
-              value: ce.exact_bid_usd,
-              low: ce.raw_bid_range_usd[0],
-              high: ce.raw_bid_range_usd[1],
-              unit: 'USD',
-              currency: 'USD',
-              marketplace: 'US',
-              match_type: 'exact',
-              strategy: 'fixed',
-              observed_at: effectiveAsOf,
-              evidence: ce.evidence,
-            },
-        sif: ce.source === 'sif'
-          ? {
-              value: ce.exact_bid_usd,
-              low: ce.raw_bid_range_usd[0],
-              high: ce.raw_bid_range_usd[1],
-              unit: 'USD',
-              currency: 'USD',
-              marketplace: 'US',
-              match_type: 'exact',
-              observed_at: effectiveAsOf,
-              evidence: ce.evidence,
-            }
-          : {
-              value: null,
-              unit: 'USD',
-              match_type: 'exact',
-              evidence: ce.evidence,
-              reason: '已采用卖家精灵 keyword_batch_info 原始精准竞价上下限。',
-            },
-      });
-      const coreCpc = exactCpc.slice(0, 3);
-      const extraCpc = exactCpc.slice(3);
-      cand.bids = {
-        marketplace: 'US',
-        currency: 'USD',
-        match_type: 'exact',
-        volume_period: cpcPeriod,
-        selection_reason: entry.cpc_selection_reason ?? '卖家精灵/SIF 原始精准竞价区间（严禁 ±25% 人为浮动）。',
-        evidence: allCpcEvidence,
-        entries: coreCpc.map(mapBidEntry),
-        ...(extraCpc.length > 0 ? { long_tail_opportunistic_terms: extraCpc.map(mapBidEntry) } : {}),
-      };
+    if (proof.main) {
+      const bounds = normalizeExactCpcEntries(entry.exact_cpc_entries) ?? [];
+      const sourced = bounds.filter(point => proof.bids.entries.some(bid => {
+        const observed = bid[point.source === 'sif' ? 'sif' : 'sellersprite'];
+        return bid.query === point.query && point.exact_bid_usd === observed?.value &&
+          point.raw_bid_range_usd[0] === observed.low && point.raw_bid_range_usd[1] === observed.high;
+      }));
+      if (sourced.length) cpcBoundsByCandId.set(candId, sourced);
     }
 
     let finalCand = cand;
@@ -1371,6 +1198,7 @@ export async function assembleAndCommitLiveBatch({
       }
     }
 
+    attachSelectionPresentation(finalCand, { entry, form: savedForm, quotes: quotesForSpec, baseDir: specBaseDir });
     ensureCandidateEvidenceRegistry(finalCand, effectiveAsOf);
 
     return {
@@ -1408,6 +1236,9 @@ export async function assembleAndCommitLiveBatch({
     {
       baseDir: specBaseDir,
       ledgerDbPath: dbPath && dbPath !== ':memory:' ? dbPath : null,
+      selectionStore: store,
+      selectionById,
+      score: false,
       allowSyntheticWithoutReceipts: spec.allow_synthetic_without_receipts === true || spec.allow_synthetic_ids === true,
     },
   );
@@ -1453,7 +1284,21 @@ export async function assembleAndCommitLiveBatch({
   for (const cand of boundBatch.candidates) {
     cand.evidence_review ??= unavailableEvidenceReview(cand.id, cand.spec_sha256, 'not_submitted', '未提供本卡独立审核回执。');
   }
+  return {
+    boundBatch, storedNotesByFormId, storedPackagingShortlist, attachmentShasByCandidateId,
+    effectiveBatchId, effectiveAsOf, verifiedRawAsinCount: ingested.verified_raw_asin_count,
+  };
+}
+
+export async function publishPreparedLiveBatch({
+  store, profile, prepared, reportDir = null, batchOutPath = null, selectionLedger = null,
+}) {
+  const {
+    boundBatch, storedNotesByFormId, storedPackagingShortlist,
+    effectiveBatchId, effectiveAsOf, verifiedRawAsinCount,
+  } = prepared;
   const scoredResult = scoreBatch(boundBatch, profile);
+  if (selectionLedger) scoredResult.selection_ledger = selectionLedger;
   const inputByCandId = new Map(boundBatch.candidates.map(c => [c.id, c]));
   if (Array.isArray(scoredResult.candidates)) {
     for (const sc of scoredResult.candidates) {
@@ -1472,9 +1317,8 @@ export async function assembleAndCommitLiveBatch({
       }
     }
   }
-  if (storedPackagingShortlist.length > 0) {
-    scoredResult.packaging_redesign_shortlist = storedPackagingShortlist;
-  }
+  includeStoredPackagingShortlist(scoredResult, selectionLedger
+    ? storedPackagingShortlist.filter(row => inputByCandId.has(row.form_id)) : storedPackagingShortlist);
 
   const resultBytes = serializeRedactedResultBytes(scoredResult);
   const htmlBytes = Buffer.from(renderReport(scoredResult, boundBatch), 'utf8');
@@ -1546,9 +1390,6 @@ export async function assembleAndCommitLiveBatch({
         });
       }
 
-      const nextLifecycle = sc.queue === 'excluded' ? 'excluded' : (sc.queue === 'deferred' ? 'deferred' : 'evaluated');
-      store.updateFormLifecycle(fId, nextLifecycle);
-
       const calSourcePeriod = Array.isArray(sc.operating_periods) && sc.operating_periods.length > 0
         ? (sc.operating_periods.find(p => p.id === (sc.qualification?.primary_period_id ?? sc.qualification?.display_period_id)) ?? sc.operating_periods[0] ?? null)
         : null;
@@ -1556,6 +1397,8 @@ export async function assembleAndCommitLiveBatch({
       const calCore85 = sc.core_85_range ?? calSourcePeriod?.core_85_range ?? null;
       const calSupportedRange = sc.supported_range ?? calSourcePeriod?.supported_range ?? null;
       const calPreAdMargin = sc.diagnostics?.economics?.margin_range ?? calSourcePeriod?.diagnostics?.economics?.margin_range ?? null;
+
+      recordSelectionLifecycle(store, formRow, inputCand, sc, calSourcePeriod, calPreAdMargin);
 
       const priorCal = store.getCalibrationTrackingForForm(fId, formRow.spec_version);
       const preserveOwnerDecision = Boolean(
@@ -1581,10 +1424,13 @@ export async function assembleAndCommitLiveBatch({
   if (batchOutPath) {
     await writeAtomicFile(batchOutPath, Buffer.from(`${JSON.stringify(boundBatch, null, 2)}\n`, 'utf8'));
   }
+  let receiptSha = null;
+  let presentationSpecs = [];
   if (reportDir) {
     const absRep = resolve(reportDir);
     await writeAtomicFile(join(absRep, 'result.json'), resultBytes);
     await writeAtomicFile(join(absRep, 'index.html'), htmlBytes);
+    presentationSpecs = qualifyingPresentationSpecs(store, boundBatch.candidates, scoredResult);
     const receiptObj = {
       schema_version: 1,
       kind: 'canonical_live_batch_assembly',
@@ -1598,10 +1444,12 @@ export async function assembleAndCommitLiveBatch({
         'index.html': { sha256: htmlSha, bytes: htmlBytes.length },
         'result.json': { sha256: resultSha, bytes: resultBytes.length },
       },
-      presentation_specs: qualifyingPresentationSpecs(store, boundBatch.candidates, scoredResult),
+      presentation_specs: presentationSpecs,
       summary: scoredResult.summary,
     };
-    await writeAtomicFile(join(absRep, 'receipt.json'), serializeRedactedResultBytes(receiptObj));
+    const receiptBytes = serializeRedactedResultBytes(receiptObj);
+    receiptSha = sha256Hex(receiptBytes);
+    await writeAtomicFile(join(absRep, 'receipt.json'), receiptBytes);
   }
 
   return {
@@ -1611,6 +1459,13 @@ export async function assembleAndCommitLiveBatch({
     scored: scoredResult,
     result_sha256: resultSha,
     html_sha256: htmlSha,
-    verified_raw_asin_count: ingested.verified_raw_asin_count,
+    receipt_json_sha256: receiptSha,
+    presentation_specs: presentationSpecs,
+    verified_raw_asin_count: verifiedRawAsinCount,
   };
+}
+
+export async function assembleAndCommitLiveBatch(options) {
+  const prepared = prepareLiveBatch(options);
+  return publishPreparedLiveBatch({ ...options, prepared });
 }

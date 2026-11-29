@@ -1,3 +1,4 @@
+import { sourcingQuoteFromRow } from './sourcing-factories.mjs';
 /**
  * Phase 2 SQLite persistence store (Core 5 business objects + lead_form_links + queue_state).
  * Uses Node built-in node:sqlite (DatabaseSync) in WAL mode with short atomic transactions.
@@ -736,43 +737,6 @@ function isTransientSqliteOpenContention(error) {
 function sleepSyncMs(ms) {
   const view = new Int32Array(new SharedArrayBuffer(4));
   Atomics.wait(view, 0, 0, Math.max(1, Math.trunc(ms)));
-}
-
-function sourcingQuoteFromRow(row) {
-  const { pkg_json, fx_cny_per_usd, ...quote } = row;
-  if (pkg_json != null) quote.pkg = JSON.parse(pkg_json);
-  if (fx_cny_per_usd != null) quote.fx_cny_per_usd = fx_cny_per_usd;
-  if (quote.order_plan_json) {
-    try {
-      const parsedPlan = JSON.parse(quote.order_plan_json);
-      if (parsedPlan?.carton_pack_unverified_stage1 === true) {
-        quote.carton_pack_unverified_stage1 = true;
-        quote.carton_verification_tag = parsedPlan.carton_verification_tag ?? '整箱装箱率待向客服核实';
-      }
-      if (parsedPlan?.ui_readback && typeof parsedPlan.ui_readback === 'object') {
-        quote.ui_readback = parsedPlan.ui_readback;
-        quote.ui_readback_verified = !invalid1688ReadbackField(parsedPlan.ui_readback, { allowQuantityAlias: true });
-      } else if (parsedPlan?.ui_readback_verified === false) {
-        quote.ui_readback_verified = false;
-      }
-      if (parsedPlan?.pricing_basis === 'bare_goods_1688' || parsedPlan?.pricing_basis === 'landed_domestic_explicit') {
-        quote.pricing_basis = parsedPlan.pricing_basis;
-      }
-      if (parsedPlan?.domestic_freight_advisory_cny_total !== undefined) {
-        quote.domestic_freight_advisory_cny_total = parsedPlan.domestic_freight_advisory_cny_total;
-      }
-      if (parsedPlan?.manual_owner_entry === true) {
-        quote.manual_owner_entry = true;
-      }
-    } catch { /* ignore */ }
-  }
-  if (!quote.pricing_basis) {
-    quote.pricing_basis = quote.domestic_freight_cny_total == null ? 'bare_goods_1688' : 'landed_domestic_explicit';
-  }
-  if (quote.domestic_freight_advisory_cny_total === undefined) {
-    quote.domestic_freight_advisory_cny_total = null;
-  }
-  return quote;
 }
 
 export class SelectionStore {
@@ -2793,6 +2757,10 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     if (pricingInputs.issue) throw new TypeError(pricingInputs.issue);
     const orderPlan = verified.order_plan ? { ...verified.order_plan } : null;
     if (orderPlan) {
+      if (quote.vision_inspection) {
+        const { spec_match_verdict, component_gaps } = quote.vision_inspection;
+        orderPlan.vision_inspection = { spec_match_verdict, component_gaps };
+      }
       orderPlan.pricing_basis = verified.pricing_basis ?? (prospectiveIsBareGoods ? 'bare_goods_1688' : 'landed_domestic_explicit');
       if (verified.domestic_freight_advisory_cny_total !== null && verified.domestic_freight_advisory_cny_total !== undefined) {
         orderPlan.domestic_freight_advisory_cny_total = verified.domestic_freight_advisory_cny_total;

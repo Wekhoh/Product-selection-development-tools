@@ -170,11 +170,21 @@ export class ReservoirStore {
         status TEXT NOT NULL CHECK(status IN ('active','CAPTCHA_PAUSED','SP_API_UNAVAILABLE_PAUSED','LOGIN_EXPIRED_PAUSED')),
         paused_form_id TEXT, pause_reason TEXT, updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS selection_runs (
+        batch_id TEXT PRIMARY KEY, as_of_date TEXT NOT NULL, target INTEGER NOT NULL,
+        status TEXT NOT NULL, checkpoint_json TEXT, report_dir TEXT NOT NULL,
+        delivery_json TEXT, updated_at TEXT NOT NULL
+      );
       INSERT INTO candidate_presentations(form_id, spec_version, spec_sha256, delivery_kind, presentation_count, presented_at)
         SELECT form_id, spec_version, spec_sha256, 'legacy', MAX(1, presentation_count), last_presented_at
         FROM candidate_forms WHERE last_presented_at IS NOT NULL
         ON CONFLICT(form_id, spec_version) DO NOTHING;
     `);
+    for (const [table, column] of [['reservoir_items', 'claim_batch_id'], ['discovery_waves', 'batch_id']]) {
+      if (!this.store.db.prepare('PRAGMA table_info(' + table + ')').all().some(row => row.name === column)) {
+        this.store.db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' TEXT');
+      }
+    }
   }
 
   productExclusionReason(formId) {
@@ -230,6 +240,7 @@ export class ReservoirStore {
     const hit = {
       wave_id: assertNonemptyString(input.wave_id, 'wave_id'), lead_id: assertNonemptyString(input.lead_id, 'lead_id'),
       source_channel: assertNonemptyString(input.source_channel, 'source_channel'), label, color: color ?? null,
+      ...(input.proposed_form_id ? { proposed_form_id: input.proposed_form_id, proposed_spec_version: input.proposed_spec_version ?? null } : {}),
     };
     if (!Number.isInteger(input.primary_direction) || input.primary_direction < 1 || input.primary_direction > 5) {
       throw new TypeError('primary_direction must be an integer between 1 and 5.');
@@ -276,7 +287,7 @@ export class ReservoirStore {
     });
   }
 
-  claimNextReservoirItem() {
+  claimNextReservoirItem(batchId = null) {
     const db = this.store.db;
     return this.store.runInTransaction(() => {
       if (this.getActivePause()) return null;
@@ -289,6 +300,8 @@ export class ReservoirStore {
         FROM reservoir_items r LEFT JOIN candidate_forms f ON f.form_id = r.form_id
         WHERE r.status = 'queued' AND (r.form_id IS NULL OR r.target_spec_version = f.spec_version)
           AND NOT EXISTS (SELECT 1 FROM product_bans b WHERE b.form_id = r.form_id)
+          AND NOT EXISTS (SELECT 1 FROM reservoir_items claimed WHERE claimed.claim_batch_id = ?
+            AND claimed.form_id = r.form_id AND claimed.target_spec_version = r.target_spec_version)
           AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM candidate_presentations p WHERE p.form_id = r.form_id
             AND p.spec_version = r.target_spec_version AND p.delivery_kind = 'report_verified'))
           AND NOT EXISTS (SELECT 1 FROM calibration_tracking c WHERE c.form_id = r.form_id AND c.spec_version = r.target_spec_version
@@ -300,12 +313,12 @@ export class ReservoirStore {
         ORDER BY r.manual_recheck_requested DESC, ((r.promotion_track IS ?) = ?) DESC,
           CASE WHEN r.promotion_track = ? THEN r.rowid END, r.potential_rank ASC NULLS LAST,
           r.corroboration_count DESC, r.rowid`);
-      for (const candidate of candidates.iterate(STEADY, protectSteady, STEADY)) {
+      for (const candidate of candidates.iterate(batchId, STEADY, protectSteady, STEADY)) {
         if (candidate.form_id && !candidate.manual_recheck_requested &&
           specificationDecision(candidate, this.#evaluationsFor(candidate.form_id)).reason) continue;
-        const item = db.prepare(`UPDATE reservoir_items SET status = 'investigating', claim_sequence = ?,
+        const item = db.prepare(`UPDATE reservoir_items SET status = 'investigating', claim_sequence = ?, claim_batch_id = ?,
           manual_recheck_requested = 0, updated_at = ? WHERE reservoir_id = ? RETURNING *`)
-          .get((last?.claim_sequence ?? 0) + 1, this.store._now(), candidate.reservoir_id);
+          .get((last?.claim_sequence ?? 0) + 1, batchId, this.store._now(), candidate.reservoir_id);
         return { ...item, target_form: item.form_id ? this.store.getCandidateForm(item.form_id) : null };
       }
       return null;
@@ -439,8 +452,8 @@ export class ReservoirStore {
   }
 
   commitVerifiedReportPresentation({ report_dir, forms, report_html_sha256, result_json_sha256, receipt_json_sha256, astra_review_id }) {
-    assertNonemptyString(astra_review_id, 'astra_review_id');
-    if (!Array.isArray(forms) || !forms.length) throw new TypeError('A verified delivery needs its selected specifications.');
+    if (!Array.isArray(forms)) throw new TypeError('A verified delivery needs its selected specifications.');
+    if (forms.length) assertNonemptyString(astra_review_id, 'astra_review_id');
     const readVerified = (name, expected) => {
       const bytes = readFileSync(resolve(report_dir, name));
       if (sha256Hex(bytes) !== expected) throw new Error(name + ' SHA-256 mismatch.');
@@ -462,7 +475,12 @@ export class ReservoirStore {
     const result = JSON.parse(resultBytes);
     assertNoRawPii(result, 'redacted result.json');
     if (containsRawEmail(result) || containsSecretToken(result)) throw new Error('result.json is not redacted.');
+    if (!Array.isArray(result.qualifying_order)) throw new Error('The report lacks its qualifying order.');
     const qualifyingIds = new Set(result.qualifying_order);
+    if (qualifyingIds.size !== result.qualifying_order.length || qualifyingIds.size !== forms.length) {
+      throw new Error('Selected specifications must cover the complete qualifying report exactly once.');
+    }
+    const selectedIds = new Set();
     for (const f of forms) {
       assertNonemptyString(f?.form_id, 'presentation form_id');
       const reportId = redactRawEmails(f.form_id);
@@ -471,7 +489,9 @@ export class ReservoirStore {
       if (receipt.presentation_specs && !spec) {
         throw new Error('Delivered specification differs from the report receipt.');
       }
-      if (!qualifyingIds.has(spec?.candidate_id ?? reportId)) throw new Error('Selected form is missing from the qualifying report.');
+      const selectedId = spec?.candidate_id ?? reportId;
+      if (!qualifyingIds.has(selectedId) || selectedIds.has(selectedId)) throw new Error('Selected form is missing or repeated in the qualifying report.');
+      selectedIds.add(selectedId);
       // Older report receipts do not contain a roster. A reissued form needs a
       // version-bound evaluation receipt linking these exact report bytes to it.
       if (!spec && f.spec_version > 1 && !this.store.getEvaluationsForForm(f.form_id).some(e => {

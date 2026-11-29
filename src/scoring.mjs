@@ -1,3 +1,5 @@
+import { canonicalJson as canonicalJsonStable } from './utils/objects.mjs';
+import { applySelectionHold, factoryMarginScreen } from './selection-holds.mjs';
 // Offline trial calculations, with revision-50 replay. Importing performs no I/O.
 import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews } from './observations.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
@@ -508,7 +510,7 @@ function scoreBids(item, bids, ctx) {
 
   if (!bids || bids.marketplace !== 'US' || bids.currency !== 'USD' || bids.match_type !== 'exact' ||
     !text(bids.selection_reason) || !hasEvidence(bids.evidence, ctx) ||
-    !Array.isArray(bids.entries) || bids.entries.length === 0) {
+    !Array.isArray(bids.entries) || (bids.entries.length === 0 && !(bids.entry_scope === 'zero_us_entry' && bids.unbid_after_all_tiers === true))) {
     return missing(item, bids?.reason ?? 'A supported main-entry set with US/exact/USD scope is required.', bids, r59ScopeMeta);
   }
   if (bids.entries.length > BUSINESS_THRESHOLDS.cpc_tier1_max_core_entries) {
@@ -2894,7 +2896,7 @@ function screenCandidate(candidate, ctx, profit, items, profile, periodId = null
         ? (pricePass ? `Supported matched-spec reference price is at least USD ${priceRule.minimum_inclusive}.` : `Supported matched-spec reference price is below USD ${priceRule.minimum_inclusive}.`)
         : r58Anchor.reason ?? priceInput?.reason ?? 'A supported positive matched-spec reference price is required.'),
     },
-    profit.screening,
+    factoryMarginScreen(profit.screening, candidate),
     { id: 'specific_form_rights', status: rightsStatus,
       reason: rights.reason, evidence: rights.evidence },
     { id: 'strong_date_dependency', status: dateSupported ? date.value ? 'defer' : 'pass' : 'pending', input: date ?? null,
@@ -3238,13 +3240,6 @@ function mergeExpectedPrimaryScenarios(rootList, periodList) {
     }
   }
   return [...byId.values(), ...extras];
-}
-
-function canonicalJsonStable(val) {
-  if (val === null || typeof val !== 'object') return JSON.stringify(val);
-  if (Array.isArray(val)) return `[${val.map(canonicalJsonStable).join(',')}]`;
-  const entries = Object.keys(val).sort().filter(k => val[k] !== undefined).map(k => `${JSON.stringify(k)}:${canonicalJsonStable(val[k])}`);
-  return `{${entries.join(',')}}`;
 }
 
 function mergeStressScenarios(rootList, periodList) {
@@ -3989,6 +3984,11 @@ function buildOperationalDisclosuresR58(candidate, scenarios = []) {
 }
 
 export function scoreCandidate(candidate, profile, internal = null) {
+  const score = evaluateCandidate(candidate, profile, internal);
+  return internal ? score : applySelectionHold(score, candidate);
+}
+
+function evaluateCandidate(candidate, profile, internal) {
   const defs = definitions(profile);
   const ctx = context(candidate);
   const isOperatingPeriod = internal === INTERNAL_PERIOD_TOKEN;
@@ -4429,7 +4429,7 @@ export function scoreBatch(batch, profile) {
   const filteredPackagingRedesignShortlist = rawPkgShortlist.filter(row => {
     if (!row || row.eligible !== true) return false;
     const fid = row?.form_id ?? row?.candidate_id ?? row?.id ?? null;
-    if (fid && dispositionByCandId.has(fid) && dispositionByCandId.get(fid) !== 'hard_excluded') return false;
+    if (fid && dispositionByCandId.has(fid) && !['hard_excluded', 'packaging_redesign_shortlist'].includes(dispositionByCandId.get(fid))) return false;
     const dedupKey = fid ? `${fid}::${row.scenario_id ?? ''}` : JSON.stringify(row);
     if (seenPkgShortlistIds.has(dedupKey)) return false;
     seenPkgShortlistIds.add(dedupKey);

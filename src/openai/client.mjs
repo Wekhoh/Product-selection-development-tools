@@ -2029,7 +2029,6 @@ export function parseBatchOutputJsonl(jsonlText, {
       ? 'invalid'
       : rawLineContentStatus;
 
-    // P1-04: Derive aggregate counters STRICTLY from final per-line disposition!
     if (usageMicros === null) {
       failedCount++;
     } else if (isLineUsable) {
@@ -2045,11 +2044,10 @@ export function parseBatchOutputJsonl(jsonlText, {
       failedCount++;
     }
 
-    const safeRespId = extractSafeProviderId(rawParsed.response?.body?.id, literalSecret);
     const entry = {
       custom_id: cleanId,
       batch_request_id: safeBatchReqId,
-      provider_response_id: safeRespId,
+      provider_response_id: extractSafeProviderId(rawParsed.response?.body?.id, literalSecret),
       ok: isLineUsable,
       usable: isLineUsable,
       status: finalLineContentStatus === 'invalid' || usageMicros === null ? 'failed' : 'completed',
@@ -2058,7 +2056,10 @@ export function parseBatchOutputJsonl(jsonlText, {
       content_status: finalLineContentStatus,
       output_text: domainError ? null : extracted.outputText,
       ...(domainError ? { domain_validation_error: domainError } : {}),
-      ...(workflowResult ? { workflow_result: workflowResult } : {}),
+      ...(workflowResult ? {
+        workflow_result: workflowResult,
+        workflow_request_id: lineSpec.workflow_context.logical_request_id,
+      } : {}),
       refusal: extracted.refusal,
       incomplete_details: extracted.incompleteDetails,
       web_search_calls: extracted.webSearchCalls,
@@ -2069,7 +2070,6 @@ export function parseBatchOutputJsonl(jsonlText, {
     results.push(entry);
     defineSafeProp(byCustomId, cleanId, entry);
   }
-
   let overallContentStatus;
   if (usableCount === results.length) {
     overallContentStatus = 'usable';

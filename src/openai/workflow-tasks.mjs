@@ -1,3 +1,4 @@
+import { soleComparableFactory } from '../sourcing-factories.mjs';
 import { buildStructuredTaskRequest, DETERMINISTIC_MATH_KEYS, validateResponsesModelOptions } from './task-request.mjs';
 import { deepFreeze, isPlainObject, assertPlainObject } from '../utils/objects.mjs';
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
@@ -2104,31 +2105,6 @@ export function build1688SearchRankingDecisionsRequests({
   });
 }
 
-// A shortlist is capped and may cover only one photograph or page. Exhaustion
-// requires the complete observed page sequence and all of its ranked offers.
-function soleComparableFactory(rankedOffers, pages) {
-  if (!Array.isArray(pages) || !pages.length) return false;
-  const observedIds = new Set();
-  for (const [index, page] of pages.entries()) {
-    if (page?.page !== index + 1 || page.has_more !== (index < pages.length - 1) ||
-        typeof page.receipt_ref !== 'string' || !page.receipt_ref.trim() || !Array.isArray(page.offer_ids)) return false;
-    for (const id of page.offer_ids) observedIds.add(String(id));
-  }
-  if (observedIds.size !== rankedOffers.length || rankedOffers.some(row => !observedIds.has(row.offer_id))) return false;
-
-  const comparable = [];
-  let matched = false;
-  for (const row of rankedOffers) {
-    if (row.predicate_refused || row.choice_refused) return false;
-    if (row.complete_kit_likely === false &&
-        ['demote_bare_part_or_incomplete', 'demote_wrong_spec_or_material'].includes(row.rank_tier)) continue;
-    if (!row.canonical_factory_key) return false;
-    comparable.push(row);
-    if (row.rank_tier === 'priority_complete_kit_factory' && row.complete_kit_likely === true) matched = true;
-  }
-  return matched && evaluateSingleFactoryCompleteKit({ sku_lines: comparable }).is_single_factory_complete_kit;
-}
-
 function extract1688RequestsMetadata(requests) {
   if (!Array.isArray(requests) || requests.length === 0) return null;
   const inMemoryFrozen = extractFrozenCandidatesFromRequests(requests);
@@ -2501,6 +2477,7 @@ export function parse1688SearchRankingDecisionsResponses(offers, responses, {
   for (const offer of rankedOffers) {
     if (shortlistIds.has(offer.offer_id)) offer.action = 'open_for_terra_hd_verification';
   }
+  const offersExhausted = soleComparableFactory(rankedOffers, searchPages);
   const demotedOffers = rankedOffers.filter(o => o.demoted);
   const fallbackPriceOrderOffers = noModelRankingAvailable
     ? [...rankedOffers].sort((a, b) => (a.price_cny - b.price_cny) || (a.moq - b.moq) || a.offer_id.localeCompare(b.offer_id))
@@ -2509,7 +2486,9 @@ export function parse1688SearchRankingDecisionsResponses(offers, responses, {
   return {
     valid: true,
     contract: 'SearchOfferRanker1688',
-    comparable_offers_exhausted: soleComparableFactory(rankedOffers, searchPages),
+    comparable_offers_exhausted: offersExhausted,
+    ...(offersExhausted ? { search_pages: searchPages.map(({ page, has_more, offer_ids, receipt_ref }) =>
+      ({ page, has_more, offer_ids, receipt_ref })) } : {}),
     candidate_eliminated: false,
     product_status: 'retained_for_sourcing',
     next_step: shortlistToOpen.length > 0

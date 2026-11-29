@@ -10,6 +10,7 @@ import { scoreBatch, isUsableActivePricingScenario } from '../src/scoring.mjs';
 import { applyPeerComparabilityRulings, attachCandidateEvidenceReview, runOptionalGate4EvidenceReview } from '../src/pipeline.mjs';
 import { freezeEvidenceReviewPacket, runCodexEvidenceReview } from '../src/openai/index.mjs';
 import { renderReport, safeHttpUrl } from '../src/report.mjs';
+import { attachSelectionPresentation } from '../src/selection-presentation.mjs';
 import { makeSeasonalCandidate, makeStage4OrganizerTrayCandidate, withTempDir, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url), 'utf8'));
@@ -1791,3 +1792,154 @@ test('non-qualifying pending_evidence and crossing_30pct_interval cards deduplic
 });
 
 
+
+test('selection cards disclose missing checks, crossed margins and paired specification images', () => {
+  const batch = structuredClone(fixture);
+  const candidate = batch.candidates[0];
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  candidate.presentation = { ...candidate.presentation, target_variant_image_data_uri: png, selected_sku_screenshot_data_uri: png };
+  candidate.selection_hold = 'crossing_30pct_interval';
+  const result = scoreBatch(batch, profile);
+  const html = renderReport(result, batch);
+  assert.match(html, /本批蓄水池进出与五路渠道底账/);
+  assert.match(html, /跨 30% 待核区/);
+  assert.match(html, /毛利跨 30% 待核 · 暂未跑差评\/专利付费深挖/);
+  assert.match(html, /缺少主买词回执/);
+  assert.match(html, /缺少 Terra 验图/);
+  assert.match(html, /class="spec-pair"[\s\S]*?亚马逊目标变体主图[\s\S]*?<img [\s\S]*?1688 选定规格与百套结算截图[\s\S]*?<img /);
+  assert.match(html, /<details class="scratched-ledger">/);
+  assert.doesNotMatch(html, /<script\b/i);
+});
+
+test('the displayed photos bind to the target child ASIN and the selected verified quotation', () => {
+  withTempDir('selection-report-pair-', dir => {
+    const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+    const sha256 = createHash('sha256').update(image).digest('hex');
+    const uri = 'data:image/png;base64,' + image.toString('base64');
+    writeFileSync(join(dir, 'main.png'), image);
+    writeFileSync(join(dir, 'selected.png'), image);
+    const form = { form_id: 'form', spec_version: 2, spec_sha256: 'a'.repeat(64) };
+    const quote = {
+      ...form, quote_id: 'selected', factory_id: 'factory', quote_status: 'verified', actual_complete_sets: 100,
+      ui_readback_verified: true, goods_first_order_promotion: 0, sku_lines_json: '[]',
+      ui_readback: { logged_in: true, selected_sku_row_visible: true, settlement_bar_visible: true,
+        applied_quantity_confirmed: true, viewport_width_px: 1440 },
+      redacted_screenshot_path: 'selected.png', redacted_webp_sha256: sha256,
+    };
+    const entry = {
+      target_variant_main_image: { asin: 'SYN-TARGET', file: 'main.png', sha256 },
+      selected_quote_id: 'selected',
+      quotes_1688: [{ quote_id: 'selected', vision_inspection: { spec_match_verdict: 'match', component_gaps: [] } }],
+    };
+    const candidate = {
+      screening: { reference_price_usd: { target_variant_asin: 'SYN-TARGET' } },
+      presentation: { hero_image_data_uri: uri, selected_sku_screenshot_data_uri: uri },
+    };
+    const bind = (changes = {}, quotes = [quote]) =>
+      attachSelectionPresentation(structuredClone(candidate), { entry: { ...entry, ...changes }, form, quotes, baseDir: dir });
+    const bound = bind();
+    assert.equal(bound.presentation.target_variant_image_data_uri, uri);
+    assert.equal(bound.presentation.selected_sku_screenshot_data_uri, uri);
+    assert.equal(bound.selection_checks.vision, true);
+    assert.equal(bound.selection_checks.readback, true);
+    assert.equal(bind({ target_variant_main_image: { ...entry.target_variant_main_image, asin: 'OTHER' } }).presentation.target_variant_image_data_uri, undefined);
+    assert.equal(bind({ selected_quote_id: 'another' }).presentation.selected_sku_screenshot_data_uri, undefined);
+    const unrelated = bind({
+      selected_quote_id: 'another',
+      evergreen_2027: { off_peak_scenarios: [{ quote_id: 'selected' }] },
+    }, [quote, { ...quote, quote_id: 'another' }]);
+    assert.equal(unrelated.presentation.selected_sku_screenshot_data_uri, undefined);
+    assert.equal(bind({}, [{ ...quote, spec_version: 1 }]).presentation.selected_sku_screenshot_data_uri, undefined);
+    const badScreenshot = bind({}, [{ ...quote, redacted_webp_sha256: 'f'.repeat(64) }]);
+    assert.equal(badScreenshot.selection_checks.readback, true);
+    assert.equal(badScreenshot.presentation.selected_sku_screenshot_data_uri, undefined);
+    assert.equal(bind({}, [{ ...quote, ui_readback: { ...quote.ui_readback, settlement_bar_visible: false } }]).presentation.selected_sku_screenshot_data_uri, undefined);
+  });
+});
+
+test('the receipt ledger distinguishes unchecked channels and missing counts from checked zero', () => {
+  const result = scoreBatch(fixture, profile);
+  result.selection_ledger = {
+    target: 4, delivered: 3, new_delivered: 1, stock_delivered: 2, inspected: 7, deep_research: 0,
+    dispositions: { pending_evidence: 1, private_mold_reserved: 0, hard_excluded: 1 },
+    waves: [{ wave_id: 'offline-wave', directions: { 1: 'has_leads', 2: 'checked_zero', 3: 'not_scheduled', 4: 'paused_error' } }],
+    scratched: [{ label: '合成划掉款', step: '1688 核价', reason: '两厂全区间不足',
+      margin_interval_verdict: 'all_below_30pct', target_goods_cny_for_30pct: 42 }],
+  };
+  const html = renderReport(result, fixture);
+  const ledger = html.match(/<section class="selection-ledger">[\s\S]*?<\/section>/)[0];
+  assert.match(ledger, /目标净合格 4 张 ／ 实交 3 张（新挖 1，蓄水池存货 2）/);
+  assert.match(ledger, /实查 7 款，池内余 未知 款，入选深究夹在研 0 款/);
+  assert.match(ledger, /跨 30% 待核 未知/);
+  assert.match(ledger, /关键词榜单<\/strong> 查到线索/);
+  assert.match(ledger, /精品店与新品店铺<\/strong> 已查，零线索/);
+  assert.match(ledger, /类目供给缺口<\/strong> 本轮未安排/);
+  assert.match(ledger, /1688 站内上升榜<\/strong> 遇阻暂停/);
+  assert.match(ledger, /站外真实需求<\/strong> 未收到回执/);
+  assert.match(html, /<details class="scratched-ledger"><summary>[\s\S]*?1688 核价 · 两厂全区间不足，需把拿货价压到 ¥42\.00 才达标/);
+});
+
+test('only a cost rejection borrows its own card’s 30 percent goods-price target', () => {
+  const batch = structuredClone(fixture);
+  const [cost] = batch.candidates;
+  const rights = structuredClone(cost);
+  const unknown = structuredClone(cost);
+  batch.candidates = [cost, rights, unknown];
+  rights.id = 'rights-form';
+  unknown.id = 'no-fx-form';
+  for (const card of batch.candidates) {
+    card.label = '同名规格';
+    for (const scenario of card.economics.scenarios) {
+      scenario.margin.value = 0.20;
+      scenario.contribution_usd.value = 8;
+      scenario.cost_ledger.lines.find(line => line.id === 'procurement').amount_usd += 12;
+      if (card !== unknown) scenario.cost_ledger.source_inputs = { ...scenario.cost_ledger.source_inputs, fx_cny_per_usd: 7.2 };
+    }
+  }
+  rights.judgments.specific_design_rights.anchor = 0;
+  const result = scoreBatch(batch, profile);
+  result.selection_ledger = { scratched: [
+    { form_id: rights.id, label: rights.label, step: '终审', reason: '有已证实的权利冲突', target_goods_cny_for_30pct: 123 },
+    { form_id: unknown.id, label: unknown.label, step: '核价', reason: '缺少人民币汇率' },
+    { form_id: cost.id, label: cost.label, step: '核价', reason: '两厂报价均低于毛利底线' },
+  ] };
+  const html = renderReport(result, batch);
+  const fold = html.match(/<details class="scratched-ledger">([\s\S]*?)<\/details>/)[1];
+  assert.match(fold, /两厂报价均低于毛利底线，需把拿货价压到 ¥117\.48 才达标/);
+  assert.match(fold, /缺少人民币汇率，达到 30% 毛利所需拿货价待核/);
+  assert.match(fold, /有已证实的权利冲突<\/li>/);
+  assert.equal(fold.match(/需把拿货价压到/g)?.length, 1);
+});
+
+test('the packaging pool shows current and historical rescues without also scratching the current specification', () => {
+  const batch = structuredClone(fixture);
+  const template = batch.candidates[0];
+  for (const scenario of template.economics.scenarios) {
+    scenario.margin.value = 0.2;
+    scenario.contribution_usd.value = 8;
+    scenario.cost_ledger.lines.find(line => line.id === 'procurement').amount_usd += 12;
+  }
+  const rescue = { eligible: true, overshoot_mm: 6, original_margin: 0.26, redesigned_margin: 0.32 };
+  batch.candidates = ['rescued', 'short', 'rights', 'cross', 'no-proof'].map(id => ({
+    ...structuredClone(template), id, label: '款式-' + id, spec_version: 2,
+    selection_checks: id === 'no-proof' ? {} : { needs_another_before_cost_kill: id === 'short' },
+  }));
+  batch.candidates[2].judgments.specific_design_rights.anchor = 0;
+  const result = scoreBatch(batch, profile);
+  for (const card of result.candidates) {
+    card.queue = 'pending';
+    card.effective_disposition = card.candidate_id === 'cross' ? 'crossing_30pct_interval' : 'packaging_redesign_shortlist';
+    card.packaging_redesign_shortlist = rescue;
+  }
+  result.packaging_redesign_shortlist = [
+    { ...rescue, form_id: 'historical', label: '历史淘汰附表' },
+    { ...rescue, form_id: 'rescued', label: '过期旧规格', spec_version: 1 },
+  ];
+  result.selection_ledger = { scratched: [{ form_id: 'rescued', label: '款式-rescued', step: '筛查', reason: '原包装未达标' }] };
+  const html = renderReport(result, batch);
+  const appendix = html.match(/<section class="method-section" data-section="packaging-redesign-shortlist"[\s\S]*?<\/section>/)[0];
+  assert.match(appendix, /款式-rescued/);
+  assert.match(appendix, /历史淘汰附表/);
+  assert.doesNotMatch(appendix, /款式-(?:short|rights|cross|no-proof)|过期旧规格/);
+  assert.doesNotMatch(html.match(/<details class="scratched-ledger">[\s\S]*?<\/details>/)[0], /款式-rescued/);
+});

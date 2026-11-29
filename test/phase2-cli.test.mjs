@@ -32,6 +32,8 @@ import {
 } from './helpers/test-fixtures.mjs';
 import { resolveCanonicalRepoBudgetDbPath, runPhase2Cli } from '../src/phase2-cli.mjs';
 
+import { selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+
 const r59Profile = loadR59Profile();
 const syntheticFixture = loadSyntheticBatch();
 
@@ -256,7 +258,12 @@ test('assemble-live-batch writes a redacted receipt that can atomically deliver 
       const quote = { quote_id: 'syn-quote', factory_id: 'syn-factory', unit_price_cny: 8.317 * 7.2, fx_cny_per_usd: 7.2,
         pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1 }, raw_readback_ref: 'syn-readback',
         ui_readback: DEFAULT_R59_UI_READBACK, vision_inspection: { spec_match_verdict: 'match', component_gaps: [] } };
-      writeFileSync(input, JSON.stringify({ batch_id: 'syn-live', as_of_date: '2026-11-28', candidates: [{ candidate, quotes_1688: [quote] }] }));
+      const evidence = selectionEvidenceFixture({ dir, form, candidate });
+      const scenario = candidate.economics.scenarios[0];
+      scenario.quote_id = quote.quote_id;
+      scenario.price_anchor = { ...candidate.screening.reference_price_usd };
+      writeFileSync(input, JSON.stringify({ batch_id: 'syn-live', as_of_date: '2026-11-28',
+        candidates: [{ ...evidence, candidate, quotes_1688: [quote] }] }));
       const result = await runCliMem(['assemble-live-batch', '--db', db, '--spec', input, '--allow-synthetic', '--report-dir', output]);
       assert.equal(result.code, 0, result.stderr);
       const bytes = name => readFileSync(join(output, name));
@@ -1371,6 +1378,9 @@ test('a mixed Batch uploads only missing work and preserves the local line on st
       const result = JSON.parse(readback.stdout);
       assert.equal(result.reused_workflow_lines.cached.usage_cost_micros, 0);
       assert.equal(result.reconciliation.by_custom_id.line.usable, true);
+      const remoteId = result.reconciliation.by_custom_id.line.workflow_request_id;
+      assert.equal(remoteId, ledger.getAttemptById(attempt_id).batch_manifest.line_specs.line.workflow_context.logical_request_id);
+      assert.notEqual(remoteId, result.reused_workflow_lines.cached.workflow_request_id);
     }
     assert.equal(calls.filter(([method]) => method === 'POST').length, 3);
     const swapped = JSON.parse(readFileSync(manifest, 'utf8'));
@@ -4106,5 +4116,76 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
       sha256Hex(redactedPipeBytes),
       '#14 write point 5 (pipeline) must hash serializeRedactedResultBytes(scoredResult) identically to redacted result.json',
     );
+  });
+});
+
+test('prune-local protects state, historical receipts, linked evidence and the latest report before any deletion', async () => {
+  await withTempDirAsync('prune-manifest-', async root => {
+    const local = join(root, '.local');
+    function save(file, bytes = '{}') {
+      const path = join(local, file);
+      mkdirSync(join(path, '..'), { recursive: true });
+      writeFileSync(path, bytes);
+      return '.local/' + file;
+    }
+    const protectedPaths = [
+      save('secrets/one'), save('state/CANDIDATE-PROGRESS.md'), save('state/OWNER-OPERATING-NOTES.md'),
+      save('trials/20261118-r57-closure/proof'), save('trials/20261116-next-cards/new-request-log.json'),
+      save('trials/20261115-next-cards/request-recovery.json'), save('trials/demo/raw/with spaces.png'),
+      save('trials/demo/cited.txt'), save('trials/last/report/index.html'), save('trials/last/report/result.json'),
+      save('trials/last/report/receipt.json'), save('trials/last/report/attachment.png'),
+      save('trials/demo/a documented file.png'),
+    ];
+    const history = save('trials/old/investigate.mjs');
+    const temp = save('trials/old/.index.html.00000000-0000-4000-8000-000000000001.tmp', '');
+    const db = new DatabaseSync(join(local, 'state/selection.sqlite'));
+    db.exec('CREATE TABLE old_notes(uncatalogued TEXT)');
+    db.prepare('INSERT INTO old_notes VALUES (?)').run(JSON.stringify({ evidence: ['../raw/with spaces.png'] }));
+    db.close();
+    mkdirSync(join(root, 'docs'));
+    writeFileSync(join(root, 'docs', 'now.md'), 'Active evidence in ' + protectedPaths[7] +
+      '\n另有截图 ' + protectedPaths.at(-1) + '，仍需保留。');
+    const run = args => runCliMem(['prune-local', ...args], { repoRoot: root });
+    const dry = await run([]);
+    assert.equal(dry.code, 0, dry.stderr);
+    const result = JSON.parse(dry.stdout);
+    assert.equal(result.mode, 'dry-run');
+    assert.deepEqual(result.confirmed.files.map(f => f.path), [temp]);
+    assert.deepEqual(result.uncertain.files.map(f => f.path), [history]);
+    for (const path of [...protectedPaths, '.local/state/selection.sqlite', '../other']) {
+      assert.notEqual((await run(['--apply', '--allow-path', path])).code, 0, path);
+    }
+    assert.notEqual((await run(['--apply'])).code, 0);
+    assert.equal((await run(['--apply', '--allow-path', temp])).code, 0);
+    assert.equal(existsSync(join(root, temp)), false);
+    assert.equal(existsSync(join(root, history)), true);
+  });
+});
+
+test('the selection loop CLI distinguishes a missing intake receipt from an explicitly bounded empty run', async () => {
+  await withTempDirAsync('selection-loop-cli-', async dir => {
+    const db = join(dir, 'blank.sqlite');
+    const input = join(dir, 'handoff.json');
+    writeFileSync(input, JSON.stringify({ batch_id: 'syn-intake', as_of_date: '2026-11-29' }));
+    const args = ['selection-agent-loop', '--input', input, '--db', db, '--report-dir', join(dir, 'report')];
+    assert.notEqual((await runCliMem([...args, '--limit', '0'])).code, 0);
+    const first = await runCliMem(args);
+    assert.equal(first.code, 0, first.stderr);
+    assert.equal(JSON.parse(first.stdout).checkpoint.step_id, 'DiscoveryWavePlanner');
+    const bounded = [...args, '--batch-id', 'syn-bounded', '--limit', '17', '--max-waves', '0'];
+    const report = await runCliMem(bounded);
+    assert.equal(report.code, 0, report.stderr);
+    const completed = JSON.parse(report.stdout);
+    assert.equal(completed.status, 'max_waves', JSON.stringify(completed));
+    assert.equal(completed.selection_ledger.target, 17);
+    assert.equal(completed.selection_ledger.delivered, 0);
+    for (const [name, digest] of Object.entries(completed.outputs)) {
+      assert.equal(sha256Hex(readFileSync(join(dir, 'report', name))), digest);
+    }
+    const repeated = await runCliMem(bounded);
+    assert.equal(JSON.parse(repeated.stdout).replayed, true);
+    const store = openSelectionStore(db, { readOnly: true });
+    try { assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM candidate_presentations').get().n, 0); }
+    finally { store.close(); }
   });
 });
