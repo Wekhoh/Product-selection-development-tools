@@ -9,6 +9,10 @@
  */
 import { deepFreeze } from './utils/objects.mjs';
 
+const LOW_RATING_PROVENANCE = 'Owner 2026-11-29 final upgrade sign-off: Direction 3 ss_supply_gap_low_rating aligned to 3.2-4.1 stars and >= $29.99';
+const BOUTIQUE_TRIAL_PROVENANCE = 'docs/SPEC.md §4.1 & ADR-0004 first-round observational trial baseline, not a global hard kill line';
+const ETSY_REFERENCE_PROVENANCE = 'docs/SPEC.md §4.1 Etsy handmade high-ticket reference band';
+
 export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
   // ---------------------------------------------------------------------------
   // 1. Four Hard Kill Lines (铁底线只留 4 条)
@@ -76,6 +80,18 @@ export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
     unit: 'factories',
     confirmed_at: '2026-11-24',
     provenance: '1688 stop rule: 1st reliable complete-kit factory >= 30% stops; crossing/<30% checks 2nd, at most 3rd distinct factory_id',
+  },
+  min_1688_factories_before_cost_kill: {
+    value: 2,
+    unit: 'factories',
+    confirmed_at: '2026-11-28',
+    provenance: 'DECISIONS.md + Owner 2026-11-28/29 6-state 1688 stop/kill rule: < 30% margin requires checking 2-3 distinct complete-kit factories unless comparable_offers_exhausted === true',
+  },
+  allow_crossing_auto_paid_step5: {
+    value: false,
+    unit: 'boolean',
+    confirmed_at: '2026-11-29',
+    provenance: 'Owner 2026-11-29 Option A sign-off: crossing_30pct_interval skips automatic paid Step-5 deep mining during batch runs and runs Step 5 on-demand when moved into 入选深究夹',
   },
   amazon_optimized_min_cartons: {
     value: 5,
@@ -192,6 +208,12 @@ export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
     unit: 'listings',
     confirmed_at: '2026-11-24',
     provenance: 'Owner 2026-11-24 3-tier listing-age rule: 91-364d steady growth supplements ONLY when >= 365d steady veterans < 2',
+  },
+  comparable_demand_tail_stop_monthly_sales: {
+    value: 10,
+    unit: 'units_per_month',
+    confirmed_at: '2026-11-28',
+    provenance: 'Owner 2026-11-28 Q9 + 2026-11-29 upgrade sign-off: stop comparable search pagination when sorted by monthly sales DESC, zero cursor gaps, and tail listing < 10 units/month',
   },
   zombie_min_monthly_sales: {
     value: 10,
@@ -363,6 +385,82 @@ export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
     unit: 'reasoning_effort',
     confirmed_at: '2026-11-25',
     provenance: 'AGENTS.md + Owner 2026-11-25: max reasoning effort for GPT-6.2 Astra reviews',
+  },
+
+  // ---------------------------------------------------------------------------
+  // 7. Fresh Card Pulls & Discovery Screens
+  // ---------------------------------------------------------------------------
+  default_qualifying_card_limit: {
+    value: 10,
+    unit: 'cards',
+    confirmed_at: '2026-11-28',
+    provenance: 'Owner 2026-11-28 Q10/Q11b + 2026-11-29 upgrade sign-off: default 10 net qualifying fresh cards per pull (overridable via --limit N for N >= 1)',
+  },
+  supply_gap_low_rating_min_stars: {
+    value: 3.2,
+    unit: 'stars',
+    confirmed_at: '2026-11-29',
+    provenance: LOW_RATING_PROVENANCE,
+  },
+  supply_gap_low_rating_max_stars: {
+    value: 4.1,
+    unit: 'stars',
+    confirmed_at: '2026-11-29',
+    provenance: LOW_RATING_PROVENANCE,
+  },
+  boutique_storefront_min_parents: {
+    value: 5,
+    unit: 'parent_listings',
+    confirmed_at: '2026-11-26',
+    provenance: BOUTIQUE_TRIAL_PROVENANCE,
+  },
+  boutique_storefront_max_parents: {
+    value: 50,
+    unit: 'parent_listings',
+    confirmed_at: '2026-11-26',
+    provenance: BOUTIQUE_TRIAL_PROVENANCE,
+  },
+  boutique_storefront_min_active_share: {
+    value: 0.50,
+    unit: 'fraction',
+    confirmed_at: '2026-11-26',
+    provenance: BOUTIQUE_TRIAL_PROVENANCE,
+  },
+  boutique_storefront_min_monthly_revenue_usd: {
+    value: 30000,
+    unit: 'USD_per_month',
+    confirmed_at: '2026-11-26',
+    provenance: BOUTIQUE_TRIAL_PROVENANCE,
+  },
+  boutique_breakout_max_age_days: {
+    value: 180,
+    unit: 'days',
+    confirmed_at: '2026-11-26',
+    provenance: BOUTIQUE_TRIAL_PROVENANCE,
+  },
+  boutique_breakout_min_price_usd: {
+    value: 30.00,
+    unit: 'USD',
+    confirmed_at: '2026-11-26',
+    provenance: BOUTIQUE_TRIAL_PROVENANCE,
+  },
+  boutique_breakout_min_monthly_revenue_usd: {
+    value: 5000,
+    unit: 'USD_per_month',
+    confirmed_at: '2026-11-26',
+    provenance: BOUTIQUE_TRIAL_PROVENANCE,
+  },
+  etsy_handmade_reference_min_usd: {
+    value: 50.00,
+    unit: 'USD',
+    confirmed_at: '2026-11-26',
+    provenance: ETSY_REFERENCE_PROVENANCE,
+  },
+  etsy_handmade_reference_max_usd: {
+    value: 120.00,
+    unit: 'USD',
+    confirmed_at: '2026-11-26',
+    provenance: ETSY_REFERENCE_PROVENANCE,
   },
 });
 

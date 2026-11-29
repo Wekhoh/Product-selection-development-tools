@@ -49,6 +49,31 @@ test('business-thresholds: every registered cutoff is deep-frozen with verified 
   }
 });
 
+test('business-thresholds: selection pull, sourcing and discovery parameters retain their signed values, units and dates', () => {
+  const expected = [
+    ['default_qualifying_card_limit', 10, 'cards', '2026-11-28'],
+    ['comparable_demand_tail_stop_monthly_sales', 10, 'units_per_month', '2026-11-28'],
+    ['min_1688_factories_before_cost_kill', 2, 'factories', '2026-11-28'],
+    ['allow_crossing_auto_paid_step5', false, 'boolean', '2026-11-29'],
+    ['supply_gap_low_rating_min_stars', 3.2, 'stars', '2026-11-29'],
+    ['supply_gap_low_rating_max_stars', 4.1, 'stars', '2026-11-29'],
+    ['boutique_storefront_min_parents', 5, 'parent_listings', '2026-11-26'],
+    ['boutique_storefront_max_parents', 50, 'parent_listings', '2026-11-26'],
+    ['boutique_storefront_min_active_share', 0.50, 'fraction', '2026-11-26'],
+    ['boutique_storefront_min_monthly_revenue_usd', 30000, 'USD_per_month', '2026-11-26'],
+    ['boutique_breakout_max_age_days', 180, 'days', '2026-11-26'],
+    ['boutique_breakout_min_price_usd', 30.00, 'USD', '2026-11-26'],
+    ['boutique_breakout_min_monthly_revenue_usd', 5000, 'USD_per_month', '2026-11-26'],
+    ['etsy_handmade_reference_min_usd', 50.00, 'USD', '2026-11-26'],
+    ['etsy_handmade_reference_max_usd', 120.00, 'USD', '2026-11-26'],
+  ];
+  for (const [key, value, unit, confirmedAt] of expected) {
+    const entry = BUSINESS_THRESHOLD_AUDIT_REGISTRY[key];
+    assert.ok(entry, `Register the signed threshold ${key} in src/business-thresholds.mjs.`);
+    assert.deepEqual([entry.value, entry.unit, entry.confirmed_at], [value, unit, confirmedAt], key);
+  }
+});
+
 test('business-thresholds: locked 4 hard kill lines, 21-item 100-pt rubric, 15-pt USD CPC anchors, 2027 windows, and normal-speed Codex default match active runtime', () => {
   // 4 hard kill lines
   assert.equal(BUSINESS_THRESHOLDS.minimum_reference_price_usd, 29.99);
@@ -113,6 +138,7 @@ test('business-thresholds: guard check blocks re-introduction of purged AI-inven
   const priceBandSrc = readFileSync(new URL('../src/price-band.mjs', import.meta.url), 'utf8');
   const wtSrc = readFileSync(new URL('../src/openai/workflow-tasks.mjs', import.meta.url), 'utf8');
   const discSrc = readFileSync(new URL('../src/discovery-channels.mjs', import.meta.url), 'utf8');
+  const assemblySrc = readFileSync(new URL('../src/live-assembly.mjs', import.meta.url), 'utf8');
   const keepaSrc = readFileSync(new URL('../src/adapters/keepa.mjs', import.meta.url), 'utf8');
   const fbaSrc = readFileSync(new URL('../src/fba-calculator.mjs', import.meta.url), 'utf8');
   const econSrc = readFileSync(new URL('../src/economics.mjs', import.meta.url), 'utf8');
@@ -153,6 +179,16 @@ test('business-thresholds: guard check blocks re-introduction of purged AI-inven
     /single_leaf_concentration/.test(discSrc),
     false,
     'Forced per-batch single_leaf_concentration alerts are retired; keep zero forced category dispersion caps.',
+  );
+  assert.equal(
+    /\bsingle_channel_concentration\b/.test(discSrc),
+    false,
+    'Remove the retired single_channel_concentration warning from discovery coverage. No channel-share cutoff was approved.',
+  );
+  assert.equal(
+    /\breturn_ratio\s*(?:=|:|\?\?|\|\|)\s*0?\.040*\b/.test(assemblySrc),
+    false,
+    'Remove the 4% return_ratio default from live assembly. An unobserved category return rate must stay null.',
   );
   assert.equal(
     Object.hasOwn(BUSINESS_THRESHOLDS, 'discovery_in_site_share') ||

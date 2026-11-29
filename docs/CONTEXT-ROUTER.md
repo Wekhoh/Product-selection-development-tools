@@ -12,7 +12,7 @@ The owner expects the agent to investigate, challenge consequential assumptions,
 
 ## First reading pass
 
-1. Read [AGENTS](../AGENTS.md), [STATE](STATE.md), and **[SPEC](SPEC.md)** (active business rules, model boundaries, and permanent Non-Goals); inspect branch, remote, dirty files and open GitHub Issues.
+1. Read [AGENTS](../AGENTS.md), [STATE](STATE.md), **[SPEC](SPEC.md)** (active business rules, model boundaries, and permanent Non-Goals), and **[SELECTION-AGENT-UPGRADE](SELECTION-AGENT-UPGRADE.md)** (5-direction waiting reservoir state machine, anti-skip evidence gates, OpenAI contracts, and anti-omission report rules); inspect branch, remote, dirty files and open GitHub Issues.
 2. Read [docs/adr/](adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md) and [active profile (`r59`)](design/reference-profile.r59.draft.json) (frozen historical ledgers & drafts live under [archive/](archive/)). Later explicit decisions supersede only their stated scope. Older "pending", "not executed" or "proposal" labels are dated evidence, not reasons to reopen settled questions.
 3. Read the current card report, acceptance receipt and source audits in STATE if local evidence is available. Separate implementation success, source support, initial-card eligibility and business results.
 4. Select a topic below. Read its rule, actual source/input, implementation and focused checks together. Retrieve original dialogue when a consequential interpretation remains ambiguous.
@@ -35,6 +35,7 @@ The owner expects the agent to investigate, challenge consequential assumptions,
 | Requested BSR filters returned the wrong products or population. | Official-contract readback (`src/provider-guards.mjs`) requires `categoryIdExact` / `filterSub=Y` and verified pagination/population scope. | `src/provider-guards.mjs`, `src/adapters/sellersprite.mjs` |
 | Login success was confused with a later site-policy denial. | Keep tool identities and `CAPTCHA_PAUSED` emergency stop distinct; never scrape truncated logged-out views. | AGENTS, STATE |
 | Framework/API work could grow before a usable card existed. | Scheme A single-checkout Node.js 24 ESM core (`src/` + `src/openai/`), zero npm dependencies, and audited `src/business-thresholds.mjs`. | [Reuse study](archive/research/reuse-and-workbench-20261111.md), DEVELOPMENT, [API-MIGRATION](API-MIGRATION.md) |
+| Manual multi-step CLI assembly allowed truncated pagination, optimistic `verified` 1688 defaults, premature `last_presented_at` stamps, and hidden unexecuted report sections. | Persistent waiting reservoir (`待查蓄水池`) + isolated `入选深究夹`, 5 mandatory receipt-locked gates, inverted `pending` defaults, on-demand crossing-`30%` Step 5, and top-of-card gap banners + side-by-side visuals. | [SELECTION-AGENT-UPGRADE](SELECTION-AGENT-UPGRADE.md), [SPEC](SPEC.md), `src/live-assembly.mjs`, `src/report.mjs` |
 
 These rows explain changes; owning documents define exact conditions. An example, withdrawn proposal or research option is not a newly approved score. Verify changing external facts against current documentation before new acquisition or implementation; dated research is a starting point, not current API/fee proof.
 
@@ -45,7 +46,7 @@ The local operational path is `src/phase2-cli.mjs` (while `src/cli.mjs` remains 
 | Review topic | Owning specification | Implementation and existing checks |
 | --- | --- | --- |
 | Input, evidence IDs, source dates and zero semantics | [SPEC](SPEC.md), [TRIAL-INPUT](archive/design/TRIAL-INPUT.md) | `src/observations.mjs`, `src/adapters/`, `src/raw-ingest.mjs`, `test/observations.test.mjs`, `test/keepa-adapter.test.mjs`, `test/revision59-raw-ingest.test.mjs` |
-| Word/form/source linkage & daily entrypoints | [SPEC](SPEC.md) | `src/discovery.mjs`, `src/discovery-channels.mjs`, `src/phase2-cli.mjs`, `test/discovery.test.mjs`, `test/discovery-flow.test.mjs`, `test/phase2-cli.test.mjs` |
+| Word/form/source linkage, waiting reservoir & anti-skip loop | [SPEC](SPEC.md), [SELECTION-AGENT-UPGRADE](SELECTION-AGENT-UPGRADE.md) | `src/discovery.mjs`, `src/discovery-channels.mjs`, `src/live-assembly.mjs`, `src/phase2-cli.mjs`, `src/openai/`, `test/discovery.test.mjs`, `test/discovery-flow.test.mjs`, `test/phase2-cli.test.mjs` |
 | All 21 mappings, 85-pt core ranking & business thresholds | [SPEC](SPEC.md), [Profile (`r59`)](design/reference-profile.r59.draft.json), `src/business-thresholds.mjs` | `src/scoring.mjs`, `src/business-thresholds.mjs`, `test/scoring.test.mjs`, `test/business-thresholds.test.mjs`, `test/revision59-scoring-pipeline.test.mjs` |
 | Exact bids and 3-tier progressive weighting | [SPEC](SPEC.md), [SUGGESTED-BID](archive/design/SUGGESTED-BID.draft.md) | `src/scoring.mjs`, `test/single-entry-bid.test.mjs`, `test/equal-entry-bid.test.mjs`, `test/revision59-foundations.test.mjs` |
 | `<= 90d` newcomers, 3-tier age priority & Q31 `4 + 1` | [SPEC](SPEC.md), [Q31](archive/design/Q31-NORMAL-NEWCOMER.draft.md) | `src/scoring.mjs`, `src/price-band.mjs`, `test/scoring.test.mjs`, `test/price-band.test.mjs`, `test/q31-review-origins.test.mjs` |
@@ -67,6 +68,7 @@ Paths below are repository-root-relative. They are pointers, not published busin
 | Why did query selection and quote/weight rules change? | `.local/trials/20261116-next-cards/resumed-flow/bid-research/`, `single-entry-r55/`, `equal-entry-r56/`; query audit, owner readout, frozen inputs, independent review and publication receipts |
 | What is the latest real result and replay? | Follow the current evidence directory and replay instructions in [STATE](STATE.md) for the latest result and its supporting files. |
 | Which requests are already saved or ambiguous? | `.local/trials/20261116-next-cards/request-ledger.json`, adjacent `resumed-flow/request-reconciliation.json`, `.local/trials/20261115-next-cards/request-recovery.json` |
+| Where are standing owner habits, active candidate progress, and recent milestone audits? | `.local/state/OWNER-OPERATING-NOTES.md`, `.local/state/CANDIDATE-PROGRESS.md`, `.local/state/selection.sqlite`, and milestone review directories under `.local/reviews/` |
 
 Original external handoff locations requested by the owner are preserved in the ignored handoff source index. Use migrated local sources first and compare originals for a provenance or interpretation conflict. Earlier Autopilot material is historical evidence, never a runtime prerequisite or an instruction to restart it.
 
