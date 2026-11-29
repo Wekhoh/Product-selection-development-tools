@@ -475,6 +475,7 @@ export function replayBatchIntoStore(store, {
     throw new Error(`Replay index.html SHA-256 mismatch: expected ${expected_html_sha256}, got ${batchHtmlSha}`);
   }
 
+  const presentationSpecs = [];
   const storedEvaluations = store.runInTransaction(() => {
     const leadIdsByNormKey = new Map();
     if (manifest) {
@@ -584,6 +585,9 @@ export function replayBatchIntoStore(store, {
         : scored;
       const perCandidateSha = sha256Hex(canonicalJson(intrinsicScoredForHash));
       const qualification = scored.qualification;
+      if (qualification?.counts_toward_target && form.spec_sha256 === replaySpecSha) {
+        presentationSpecs.push({ candidate_id: candId, form_id: formId, spec_version: form.spec_version, spec_sha256: replaySpecSha });
+      }
       const linkedAttempts = findMatchingAttemptIdsForCandidate(store, inputCand, source_attempt_ids, repoRoot);
 
       const periods = Array.isArray(scored.operating_periods) && scored.operating_periods.length > 0
@@ -641,6 +645,7 @@ export function replayBatchIntoStore(store, {
     result_sha256: batchResultSha,
     html_sha256: batchHtmlSha,
     evaluations_recorded: storedEvaluations.length,
+    presentation_specs: presentationSpecs,
     summary: result.summary,
   };
 }

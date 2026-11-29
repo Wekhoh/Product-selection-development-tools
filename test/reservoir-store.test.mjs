@@ -1,0 +1,348 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { openSelectionStore } from '../src/store.mjs';
+import { REPO_ROOT, runCliMem, withTempDir, withTempDirAsync } from './helpers/test-fixtures.mjs';
+
+function lead(key, options = {}) {
+  return {
+    synonym_cluster_key: key, canonical_label: key, primary_direction: 1,
+    wave_id: 'syn-wave-1', lead_id: key, source_channel: 'syn-source-a',
+    physical_spec: { material: 'A', structure: 'rigid', size: 'S', bundle: [1], color: 'blue' },
+    ...options,
+  };
+}
+
+function formInput(id, material = 'A') {
+  return {
+    form_id: id, label: id, buyer_task: 'Synthetic task', grade_or_material: material,
+    saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+  };
+}
+
+function evaluation(store, form, qualification, revision = 59) {
+  return store.recordEvaluation({
+    form_id: form.form_id, profile_revision: revision, period_id: 'annual',
+    evidence_bundle_sha256: form.spec_sha256, result_sha256: 'c'.repeat(64),
+    qualification, queue_bucket: 'excluded', covered_weight: 0, supported_range: [0, 0],
+  }).evaluation;
+}
+
+test('unseen and pending pulls follow the presented specification through a restart', () => {
+  withTempDir(dir => {
+    const path = join(dir, 'queue.sqlite');
+    const store = openSelectionStore(path);
+    try {
+      const input = formInput('syn-presented');
+      store.upsertCandidateForm(input);
+      store.markFormsPresented([input.form_id]);
+      store.upsertCandidateForm(input);
+      assert.equal(store.selectNextStoreBatch().selected_count, 0);
+      assert.deepEqual(store.selectNextStoreBatch({ pendingPool: true }).pending_pool_form_ids, [input.form_id]);
+      store.upsertCandidateForm({ ...input, grade_or_material: 'B' });
+      assert.deepEqual(store.selectNextStoreBatch().selected.map(f => f.spec_version), [2]);
+    } finally { store.close(); }
+    const reopened = openSelectionStore(path);
+    try {
+      assert.equal(reopened.selectNextStoreBatch().pending_pool_total_count, 0);
+      assert.deepEqual(reopened.db.prepare('SELECT spec_version FROM candidate_presentations').all().map(r => r.spec_version), [1]);
+    } finally { reopened.close(); }
+  });
+});
+
+test('a new material releases specification verdicts, while current evidence still excludes', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  for (const status of ['gate1a_rejected', 'gate1b_rejected', 'excluded', 'deferred', 'private_mold_reserved']) {
+    const input = formInput('syn-' + status);
+    const v1 = store.upsertCandidateForm(input).form;
+    store.updateFormLifecycle(input.form_id, status, {
+      gate1a_result: { gate_status: 'gate1a_rejected', specific_rights_conflict_proven: true },
+      gate1b_result: { status: 'gate1b_rejected' }, sourcing_disposition: 'private_mold_reserved',
+    });
+    evaluation(store, v1, { mode: 'hard_excluded' });
+    assert.equal(store.selectNextStoreBatch().selected_count, 0);
+    const v2 = store.upsertCandidateForm({ ...input, grade_or_material: 'B' }).form;
+    assert.equal(v2.lifecycle_status, 'discovered', status);
+    assert.equal(v2.sourcing_disposition, null);
+    assert.deepEqual(store.selectNextStoreBatch().selected.map(f => f.form_id), [input.form_id]);
+    evaluation(store, v2, { mode: 'hard_excluded' });
+    assert.equal(store.selectNextStoreBatch().selected_count, 0);
+  }
+});
+
+test('legacy and mismatched evaluation receipts cannot archive or exclude another version', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  for (const revision of [58, 59]) {
+    const input = formInput('syn-legacy-' + revision);
+    const v1 = store.upsertCandidateForm(input).form;
+    const ev = evaluation(store, v1, { mode: 'hard_excluded' }, revision);
+    const setReceipt = receipt => store.db.prepare('UPDATE evaluations SET receipt_json = ? WHERE evaluation_id = ?')
+      .run(JSON.stringify(receipt), ev.evaluation_id);
+    const eligible = () => store.selectNextStoreBatch().selected.some(f => f.form_id === input.form_id);
+    setReceipt({});
+    assert.equal(eligible(), false);
+    setReceipt({ form_spec_sha256: '0'.repeat(64) });
+    assert.equal(eligible(), true);
+    setReceipt({ form_spec_sha256: v1.spec_sha256 });
+    assert.equal(eligible(), false);
+    const v2 = store.upsertCandidateForm({ ...input, grade_or_material: 'B' }).form;
+    assert.equal(eligible(), true);
+    for (const mismatch of [{}, { spec_version: 1, form_spec_sha256: v2.spec_sha256 },
+      { spec_version: 2, form_spec_sha256: v1.spec_sha256 }]) {
+      setReceipt(mismatch);
+      assert.equal(eligible(), true);
+    }
+    setReceipt({ spec_version: 2, form_spec_sha256: v2.spec_sha256 });
+    assert.equal(eligible(), false);
+  }
+});
+
+test('statutory child and strict date decisions survive a specification change', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  for (const [source, evidence] of [
+    ['gate', { gate_status: 'gate1a_rejected', gate0: { verdict: 'excluded_childrens_product', hard_exclusion: true } }],
+    ['gate', { gate_status: 'deferred', reason: 'Strong holiday/date dependency (deferred, not excluded).' }],
+    ['evaluation', { mode: 'hard_excluded', reason_code: 'children_product' }],
+    ['evaluation', { mode: 'deferred', strong_date_dependency: true }],
+  ]) {
+    const input = formInput('syn-permanent-' + evidence.gate_status + '-' + evidence.mode);
+    const v1 = store.upsertCandidateForm(input).form;
+    if (source === 'gate') store.updateFormLifecycle(input.form_id, evidence.gate_status, { gate1a_result: evidence });
+    else evaluation(store, v1, evidence);
+    store.upsertCandidateForm({ ...input, grade_or_material: 'B' });
+    assert.equal(store.selectNextStoreBatch().selected_count, 0, JSON.stringify(evidence));
+  }
+});
+
+test('reopening an old queue backfills its actual version and historical count exactly once', () => {
+  withTempDir(dir => {
+    const path = join(dir, 'migration.sqlite');
+    const old = openSelectionStore(path);
+    const input = formInput('syn-before-migration');
+    old.upsertCandidateForm(input);
+    const current = old.upsertCandidateForm({ ...input, grade_or_material: 'B' }).form;
+    old.db.exec("DROP TABLE candidate_presentations; UPDATE candidate_forms SET last_presented_at = '2025-01-01', presentation_count = 4");
+    old.close();
+    const readOnly = openSelectionStore(path, { readOnly: true });
+    try {
+      assert.equal(readOnly.selectNextStoreBatch({ pendingPool: true }).selected[0].presentation_count, 4);
+      assert.equal(readOnly.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'candidate_presentations'").get(), undefined);
+    } finally { readOnly.close(); }
+    for (let run = 0; run < 2; run++) {
+      const migrated = openSelectionStore(path);
+      try {
+        const [row] = migrated.selectNextStoreBatch({ pendingPool: true }).selected;
+        assert.equal(row.spec_version, 2);
+        assert.equal(row.spec_sha256, current.spec_sha256);
+        assert.equal(row.presentation_count, 4);
+        assert.equal(migrated.markFormsPresented([input.form_id]).updated_count, 0);
+        assert.equal(migrated.db.prepare('SELECT count(*) AS n FROM candidate_presentations').get().n, 1);
+      } finally { migrated.close(); }
+    }
+  });
+});
+
+test('independent waves merge color evidence once and retain separate physical variants', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  const pool = store.reservoir;
+  const base = lead('syn-cluster');
+  const first = pool.upsertReservoirItem(base);
+  const other = { ...base, wave_id: 'syn-wave-2', lead_id: 'syn-other', source_channel: 'syn-source-b',
+    canonical_label: 'Synthetic synonym', physical_spec: { ...base.physical_spec, color: 'teal' } };
+  pool.upsertReservoirItem(other);
+  const merged = pool.upsertReservoirItem(other);
+  assert.equal(merged.reservoir_id, first.reservoir_id);
+  assert.equal(merged.corroboration_count, 2);
+  assert.deepEqual(JSON.parse(merged.source_channels_json), ['syn-source-a', 'syn-source-b']);
+  assert.deepEqual(JSON.parse(merged.merge_provenance_json).map(p => [p.wave_id, p.color]),
+    [['syn-wave-1', 'blue'], ['syn-wave-2', 'teal']]);
+  for (const [field, value] of Object.entries({ material: 'B', structure: 'folding', size: 'L', bundle: [2] })) {
+    assert.throws(() => pool.upsertReservoirItem({ ...other, physical_spec: { ...other.physical_spec, [field]: value } }), /physical spec/i);
+  }
+  assert.equal(pool.claimNextReservoirItem().reservoir_id, first.reservoir_id);
+  assert.equal(pool.claimNextReservoirItem(), null);
+});
+
+test('Track C retains a turn across restarts while higher-ranked discoveries continue to arrive', () => {
+  withTempDir(dir => {
+    const path = join(dir, 'fairness.sqlite');
+    let store = openSelectionStore(path);
+    try {
+      const add = (key, rank, track) => store.reservoir.upsertReservoirItem(lead(key, { potential_rank: rank, promotion_track: track }));
+      add('syn-high-1', 1, 'track_a_resonance');
+      add('syn-steady', 999, 'track_c_steady_sample');
+      assert.equal(store.reservoir.claimNextReservoirItem().canonical_label, 'syn-high-1');
+      store.close();
+      store = openSelectionStore(path);
+      add('syn-high-2', 1, 'track_a_resonance');
+      assert.equal(store.reservoir.claimNextReservoirItem().canonical_label, 'syn-steady');
+      add('syn-steady-2', 999, 'track_c_steady_sample');
+      assert.equal(store.reservoir.claimNextReservoirItem().canonical_label, 'syn-high-2');
+    } finally { store.close(); }
+  });
+});
+
+test('only a new specification or an explicit recheck releases a scratched specification', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  const pool = store.reservoir;
+  for (const reason of ['below_margin', 'children_product', 'strong_date_dependency']) {
+    const input = formInput('syn-' + reason);
+    const v1 = store.upsertCandidateForm(input).form;
+    const item = pool.upsertReservoirItem(lead(input.form_id, { form_id: input.form_id }));
+    const claim = pool.claimNextReservoirItem();
+    assert.equal(claim.reservoir_id, item.reservoir_id);
+    const scratch = (scope, code) => pool.scratchReservoirItem(claim.reservoir_id, {
+      scratch_scope: scope, scratch_reason_code: code, form_id: v1.form_id, spec_version: 1, spec_sha256: v1.spec_sha256,
+    });
+    if (reason === 'below_margin') {
+      assert.throws(() => scratch('product_permanent', reason), /permanent/i);
+      scratch('spec_version_only', reason);
+      assert.equal(pool.claimNextReservoirItem(), null);
+      assert.equal(store.selectNextStoreBatch().selected_count, 0);
+      pool.requestReservoirRecheck(item.reservoir_id);
+      assert.equal(pool.claimNextReservoirItem().target_spec_version, 1);
+      scratch('spec_version_only', reason);
+      const v2 = store.upsertCandidateForm({ ...input, grade_or_material: 'B' }).form;
+      assert.deepEqual(store.selectNextStoreBatch().selected.map(f => f.spec_version), [2]);
+      assert.equal(pool.claimNextReservoirItem().target_spec_version, 2);
+      assert.throws(() => scratch('spec_version_only', reason), /specification/i);
+      pool.scratchReservoirItem(item.reservoir_id, { scratch_scope: 'spec_version_only', scratch_reason_code: reason,
+        form_id: v2.form_id, spec_version: 2, spec_sha256: v2.spec_sha256 });
+    } else {
+      scratch('product_permanent', reason);
+      store.upsertCandidateForm({ ...input, grade_or_material: 'B' });
+      assert.throws(() => pool.requestReservoirRecheck(item.reservoir_id), /permanent/i);
+      assert.equal(pool.claimNextReservoirItem(), null);
+      assert.equal(store.selectNextStoreBatch().selected_count, 0);
+    }
+  }
+});
+
+test('the owner folder reads confirmed decisions live and consumes no claim or new-card slot', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  for (const decision of ['keep', 'sample_check', 'drop', 'pending_owner_review']) {
+    const input = formInput('syn-' + decision);
+    store.upsertCandidateForm(input);
+    store.reservoir.upsertReservoirItem(lead(input.form_id, { form_id: input.form_id }));
+    store.upsertCalibrationTracking({ form_id: input.form_id, system_verdict: 'pending_evidence',
+      owner_decision: decision, owner_decision_source: decision === 'pending_owner_review' ? null : 'owner_confirmed' });
+  }
+  assert.deepEqual(store.reservoir.listDeepResearchFolder().map(r => r.owner_decision), ['keep', 'sample_check']);
+  assert.deepEqual(store.selectNextStoreBatch({ limit: 1 }).selected.map(f => f.form_id), ['syn-pending_owner_review']);
+  assert.equal(store.reservoir.claimNextReservoirItem().form_id, 'syn-pending_owner_review');
+  assert.equal(store.reservoir.claimNextReservoirItem(), null);
+  store.upsertCalibrationTracking({ form_id: 'syn-pending_owner_review', system_verdict: 'pending_evidence',
+    owner_decision: 'keep', owner_decision_source: 'legacy_unknown' });
+  store.upsertCalibrationTracking({ form_id: 'syn-keep', system_verdict: 'pending_evidence',
+    owner_decision: 'drop', owner_decision_source: 'owner_confirmed' });
+  assert.deepEqual(store.reservoir.listDeepResearchFolder().map(r => r.form_id), ['syn-sample_check']);
+});
+
+test('a verified report stamps the whole delivered set only after all three bytestrings and receipt bindings match', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  const forms = ['syn-report-a', 'syn-report-b'].map(id => store.upsertCandidateForm(formInput(id)).form);
+  const snapshots = forms.map(({ form_id, spec_version, spec_sha256 }) => ({ form_id, spec_version, spec_sha256 }));
+  withTempDir(dir => {
+    const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+    const html = '<html lang="zh">合成卡</html>\n';
+    const result = JSON.stringify({ candidates: snapshots.map(f => ({ candidate_id: f.form_id })),
+      qualifying_order: snapshots.map(f => f.form_id) });
+    const receipt = {
+      status: 'complete', html_sha256: hash(html), result_sha256: hash(result), presentation_specs: snapshots,
+      outputs: { 'index.html': { sha256: hash(html), bytes: Buffer.byteLength(html) },
+        'result.json': { sha256: hash(result), bytes: Buffer.byteLength(result) } },
+    };
+    const files = { 'index.html': html, 'result.json': result, 'receipt.json': JSON.stringify(receipt) };
+    for (const [name, data] of Object.entries(files)) writeFileSync(join(dir, name), data);
+    const expected = {
+      report_dir: dir, forms: snapshots, report_html_sha256: hash(html), result_json_sha256: hash(result),
+      receipt_json_sha256: hash(files['receipt.json']), astra_review_id: 'syn-review',
+    };
+    const deliver = (overrides = {}) => store.reservoir.commitVerifiedReportPresentation({ ...expected, ...overrides });
+    const empty = () => {
+      assert.equal(store.db.prepare('SELECT count(*) AS n FROM candidate_presentations').get().n, 0);
+      assert.ok(forms.every(f => store.getCandidateForm(f.form_id).last_presented_at === null));
+    };
+    for (const [name, bytes] of Object.entries(files)) {
+      const path = join(dir, name);
+      unlinkSync(path);
+      assert.throws(() => deliver(), /ENOENT|missing/i);
+      empty();
+      writeFileSync(path, bytes + ' ');
+      assert.throws(() => deliver(), /SHA-256/);
+      empty();
+      writeFileSync(path, bytes);
+    }
+    for (const bad of [
+      { ...receipt, html_sha256: 'a'.repeat(64) },
+      { ...receipt, outputs: { ...receipt.outputs, 'result.json': { sha256: 'b'.repeat(64) } } },
+      { ...receipt, status: 'writing' },
+    ]) {
+      const bytes = JSON.stringify(bad);
+      writeFileSync(join(dir, 'receipt.json'), bytes);
+      assert.throws(() => deliver({ receipt_json_sha256: hash(bytes) }), /receipt/i);
+      empty();
+    }
+    writeFileSync(join(dir, 'receipt.json'), files['receipt.json']);
+    // A failure on the second insert must also roll back the first and its legacy projection.
+    store.db.exec(`CREATE TRIGGER refuse_last BEFORE INSERT ON candidate_presentations
+      WHEN NEW.form_id = 'syn-report-b' BEGIN SELECT RAISE(ABORT, 'synthetic second insert failure'); END`);
+    assert.throws(() => deliver(), /second insert/);
+    empty();
+    store.runInTransaction(() => {
+      assert.throws(() => deliver(), /second insert/);
+    });
+    empty();
+    store.db.exec('DROP TRIGGER refuse_last');
+    store.markFormsPresented([forms[0].form_id]); // A plain queue export can subsequently acquire verified proof.
+    deliver();
+    deliver();
+    store.markFormsPresented(snapshots);
+    const rows = store.db.prepare('SELECT * FROM candidate_presentations ORDER BY form_id').all();
+    assert.equal(rows.length, 2);
+    for (const [i, row] of rows.entries()) {
+      assert.equal(row.spec_sha256, snapshots[i].spec_sha256);
+      assert.equal(row.delivery_kind, 'report_verified');
+      assert.equal(row.astra_review_id, 'syn-review');
+      assert.equal(row.presentation_count, 1);
+      assert.equal(hash(readFileSync(row.report_html_path)), row.report_html_sha256);
+      assert.equal(row.receipt_json_sha256, expected.receipt_json_sha256);
+      assert.equal(store.getCandidateForm(row.form_id).presentation_count, 1);
+    }
+    const changed = store.upsertCandidateForm(formInput(forms[1].form_id, 'B')).form;
+    assert.throws(() => deliver(), /specification/i);
+    assert.throws(() => deliver({ forms: [snapshots[0], changed] }), /specification/i);
+    assert.deepEqual(store.selectNextStoreBatch().selected.map(f => f.spec_version), [2]);
+  });
+});
+
+test('the phase2 report publisher supplies the digests and specifications required to record its qualifying cards', async () => {
+  await withTempDirAsync('verified-replay-', async dir => {
+    const path = join(dir, 'test.sqlite'), report = join(dir, 'report');
+    const replay = await runCliMem(['replay', '--db', path, '--batch', join(REPO_ROOT, 'fixtures', 'synthetic-batch.json'),
+      '--profile', join(REPO_ROOT, 'docs', 'design', 'reference-profile.r59.draft.json'), '--output', report]);
+    assert.equal(replay.code, 0, replay.stderr);
+    const { exported } = JSON.parse(replay.stdout);
+    const receipt = JSON.parse(readFileSync(join(report, 'receipt.json')));
+    const store = openSelectionStore(path);
+    try {
+      assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM candidate_presentations').get().n, 0);
+      const result = store.reservoir.commitVerifiedReportPresentation({
+        report_dir: report, forms: receipt.presentation_specs, astra_review_id: 'synthetic-gate-4',
+        receipt_json_sha256: exported.receipt_json_sha256, report_html_sha256: exported.html_sha256, result_json_sha256: exported.result_sha256,
+      });
+      assert.equal(result.updated_count, 2);
+      const stored = store.db.prepare("SELECT form_id FROM candidate_presentations WHERE delivery_kind = 'report_verified' ORDER BY form_id").all();
+      assert.deepEqual(stored.map(r => r.form_id), ['synthetic-complete', 'synthetic-range']);
+    } finally { store.close(); }
+  });
+});

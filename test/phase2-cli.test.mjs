@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { Writable } from 'node:stream';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { runPhase2Batch, runGate1AForForm, runGate1BForForm, applyPeerComparabilityRulings } from '../src/pipeline.mjs';
@@ -26,10 +28,114 @@ import {
   runCliMem,
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
-import { runPhase2Cli } from '../src/phase2-cli.mjs';
+import { resolveCanonicalRepoBudgetDbPath, runPhase2Cli } from '../src/phase2-cli.mjs';
 
 const r59Profile = loadR59Profile();
 const syntheticFixture = loadSyntheticBatch();
+
+test('queue publication waits for both the output file and stdout before recording the selected versions', async () => {
+  await withTempDirAsync('queue-publish-', async dir => {
+    const path = join(dir, 'queue.sqlite'), output = join(dir, 'published.json');
+    const store = openSelectionStore(path);
+    try {
+      for (let i = 1; i <= 12; i++) {
+        store.upsertCandidateForm({
+          form_id: 'syn-q-' + i, label: 'Synthetic ' + i, buyer_task: 'Task',
+          saleable_set_composition: { components: ['unit'] },
+        });
+      }
+      const args = ['daily-batch', '--db', path, '--from-store', '--limit', '12'];
+      const invoke = (...extra) => spawnSync(process.execPath, [join(REPO_ROOT, 'src', 'phase2-cli.mjs'), ...args, ...extra],
+        { encoding: 'utf8', windowsHide: true });
+      const state = () => ({
+        receipts: store.db.prepare('SELECT * FROM candidate_presentations ORDER BY form_id').all(),
+        forms: store.db.prepare('SELECT form_id, last_presented_at, presentation_count FROM candidate_forms ORDER BY form_id').all(),
+      });
+      const ids = json => JSON.parse(json).selected_forms.map(f => f.form_id);
+      const before = state();
+      const preview = invoke('--dry-run');
+      assert.equal(preview.status, 0, preview.stderr);
+      assert.equal(ids(preview.stdout).length, 12);
+      assert.notEqual(invoke('--output', dir).status, 0);
+      assert.deepEqual(state(), before);
+
+      const broken = new Writable({ write(chunk, encoding, done) { setImmediate(done, new Error('synthetic stdout failure')); } });
+      broken.on('error', () => {});
+      assert.notEqual(await runPhase2Cli(args, { stdout: broken, stderr: { write() {} } }), 0);
+      assert.deepEqual(state(), before);
+
+      for (const [surface, pause] of [['reddit', 'LOGIN_EXPIRED_PAUSED'], ['sp_api', 'SP_API_UNAVAILABLE_PAUSED']]) {
+        store.db.prepare('INSERT INTO surface_pause_state(surface_id,status,updated_at) VALUES (?,?,?)')
+          .run(surface, pause, '2026-01-01');
+        const paused = invoke();
+        assert.equal(paused.status, 0, paused.stderr);
+        assert.equal(JSON.parse(paused.stdout).pause_status, pause);
+        assert.deepEqual(state(), before);
+        store.db.prepare("UPDATE surface_pause_state SET status = 'active' WHERE surface_id = ?").run(surface);
+      }
+      const success = invoke('--output', output);
+      assert.equal(success.status, 0, success.stderr);
+      assert.deepEqual(ids(success.stdout), ids(preview.stdout));
+      assert.equal(readFileSync(output, 'utf8'), success.stdout);
+      const delivered = state();
+      assert.equal(delivered.receipts.length, 12);
+      assert.ok(delivered.receipts.every(r => r.delivery_kind === 'queue_export' && r.spec_version === 1 && r.presentation_count === 1));
+      assert.ok(delivered.forms.every(r => r.last_presented_at && r.presentation_count === 1));
+      const again = invoke('--pending-pool');
+      assert.equal(again.status, 0, again.stderr);
+      assert.ok(JSON.parse(again.stdout).selected_forms.every(f => f.presentation_count === 1));
+      assert.deepEqual(state(), delivered);
+    } finally { store.close(); }
+  });
+});
+
+test('a linked worktree accepts only the primary budget database before credential lookup', async () => {
+  await withTempDirAsync('budget-worktree-', async dir => {
+    const main = join(dir, 'main repo'), linked = join(dir, 'linked checkout');
+    mkdirSync(main);
+    const git = (...args) => execFileSync('git', ['-C', main, ...args], { windowsHide: true, stdio: 'pipe' });
+    git('init', '--template=');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=synthetic', '-c', 'commit.gpgSign=false',
+      'commit', '--allow-empty', '-m', 'Synthetic worktree fixture');
+    git('worktree', 'add', '--detach', linked);
+    cpSync(join(REPO_ROOT, 'src'), join(linked, 'src'), { recursive: true });
+    const canonical = join(main, '.local', 'state', 'selection.sqlite');
+    assert.equal(resolveCanonicalRepoBudgetDbPath(dir), join(REPO_ROOT, '.local', 'state', 'selection.sqlite'));
+    assert.equal(resolveCanonicalRepoBudgetDbPath(linked), canonical);
+    const invoke = path => spawnSync(process.execPath,
+      [join(linked, 'src', 'phase2-cli.mjs'), 'openai-task', '--db', ':memory:', '--budget-db', path],
+      { cwd: dir, encoding: 'utf8', windowsHide: true });
+    const allowed = invoke(canonical);
+    assert.match(allowed.stderr, /credential-file/);
+    for (const other of [':memory:', join(linked, '.local', 'state', 'selection.sqlite'), join(dir, 'copy.sqlite')]) {
+      assert.match(invoke(other).stderr, /主预算账本|持久化主账本/);
+    }
+    assert.equal(existsSync(canonical), false);
+  });
+});
+
+test('daily-batch accepts a named reservoir recheck without marking a card as presented', async () => {
+  await withTempDirAsync('queue-recheck-', async dir => {
+    const db = join(dir, 'test.sqlite');
+    const store = openSelectionStore(db);
+    try {
+      const form = store.upsertCandidateForm({ form_id: 'syn-recheck', label: 'Synthetic', buyer_task: 'Task',
+        saleable_set_composition: { components: ['unit'] } }).form;
+      const item = store.reservoir.upsertReservoirItem({ synonym_cluster_key: 'syn-key', canonical_label: 'Synthetic', primary_direction: 1,
+        source_channel: 'syn-source', wave_id: 'syn-wave', lead_id: 'syn-lead', physical_spec: { material: 'A' }, form_id: form.form_id });
+      store.reservoir.scratchReservoirItem(item.reservoir_id, { ...form, scratch_scope: 'spec_version_only', scratch_reason_code: 'below_margin' });
+      const args = ['daily-batch', '--db', db, '--recheck', item.reservoir_id];
+      const preview = await runCliMem([...args, '--dry-run']);
+      assert.equal(preview.code, 0, preview.stderr);
+      assert.equal(store.reservoir.claimNextReservoirItem(), null);
+      const result = await runCliMem(args);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).reservoir_id, item.reservoir_id);
+      assert.equal(store.reservoir.claimNextReservoirItem().form_id, form.form_id);
+      assert.equal(store.getCandidateForm(form.form_id).presentation_count, 0);
+    } finally { store.close(); }
+  });
+});
 
 test('Issue #8 (4C) SQLite E2E: runPhase2Batch binds DB spec_sha256 pre-score (enforces v1 ruling, blocks stale v1 ruling on v2) and matches export-report --verify-result with Gate-4 dispute', async () => {
   await withTempDirAsync('issue8-sqlite-e2e-', async dir => {

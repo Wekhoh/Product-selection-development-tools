@@ -46,7 +46,7 @@ const MONOLITH_LINE_CEILINGS = Object.freeze({
   'src/pipeline.mjs': 6072,
   'src/fba-calculator.mjs': 6064,
   'src/openai/client.mjs': 5992,
-  'src/store.mjs': 4610,
+  'src/store.mjs': 4347,
   'src/scoring.mjs': 4471,
 });
 

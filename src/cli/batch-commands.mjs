@@ -4,9 +4,10 @@
  * command handlers for `src/phase2-cli.mjs`.
  */
 import { readFile } from 'node:fs/promises';
+import { Writable } from 'node:stream';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BARE_GOODS_DISCLOSURE_ZH, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from '../business-thresholds.mjs';
+import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from '../business-thresholds.mjs';
 import { canonicalJson, sha256Hex } from '../store.mjs';
 import {
   computeHeadhaulWithA4Rules,
@@ -39,6 +40,22 @@ import {
 
 const CLI_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_R59_PROFILE_PATH = resolve(CLI_DIR, '..', '..', 'docs', 'design', 'reference-profile.r59.draft.json');
+
+async function publishQueueOutput(stdout, json) {
+  if (!(stdout instanceof Writable)) {
+    // Embedded callers can supply a synchronous or promise-returning sink.
+    await stdout.write(json);
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    stdout.once('error', reject);
+    stdout.write(json, error => {
+      if (error) return reject(error); // Node emits 'error' after the write callback.
+      stdout.off('error', reject);
+      resolve();
+    });
+  });
+}
 
 function summarizeBatchPollOutput(polled, {
   mode = 'polled',
@@ -368,6 +385,15 @@ export async function runDailyWorkflowBatchCommand({
   const hasPendingPool = values['pending-pool'] === true;
   const hasIncludeShown = values['include-shown'] === true;
   const hasDryRun = values['dry-run'] === true;
+  if (values.recheck !== undefined) {
+    if (values.input || values.output || hasIncludeShown || hasPendingPool || values.limit !== undefined) {
+      throw new Phase2CliError('--recheck 是单款重查，不能同时导入、导出或拉取新卡。');
+    }
+    const item = store.reservoir.requestReservoirRecheck(values.recheck, { dryRun: hasDryRun });
+    streams.stdout.write(`${stringifyCliJson({ ok: true, command, mode: 'reservoir_recheck', dry_run: hasDryRun,
+      reservoir_id: item.reservoir_id, status: item.status })}\n`);
+    return 0;
+  }
   let explicitLimit;
   if (values.limit !== undefined) {
     const rawLim = String(values.limit).trim();
@@ -407,7 +433,7 @@ export async function runDailyWorkflowBatchCommand({
 
   if (hasFromStore) {
     const asOfDate = values['as-of'] ? values['as-of'].trim() : new Date().toISOString().slice(0, 10);
-    const limit = explicitLimit ?? 10;
+    const limit = explicitLimit ?? BUSINESS_THRESHOLDS.default_qualifying_card_limit;
     const queueState = store.getQueueState('gate1b_1688_queue');
     const selection = store.selectNextStoreBatch({
       limit,
@@ -416,19 +442,18 @@ export async function runDailyWorkflowBatchCommand({
       asOfDate,
     });
     const discoveryPlan = planDiscoveryBatch(store, {
-      max_channels: Math.max(5, limit),
-      task_slots: Math.max(5, limit),
+      task_slots: Math.max(5, selection.selected_count),
     });
     const coverageAudit = auditDiscoveryCoverage(store, { profile_revision: profile.revision });
-    const isPaused = Boolean(queueState && queueState.status === 'CAPTCHA_PAUSED');
-    const shouldMarkPresented = !hasDryRun && !isPaused && selection.selected.length > 0;
+    const pause = store.reservoir.getActivePause(queueState);
+    const shouldMarkPresented = !hasDryRun && !pause && selection.selected.some(f => !f.last_presented_at);
     if (shouldMarkPresented) store._assertWritable();
     const plannedPresentedAt = shouldMarkPresented ? new Date().toISOString() : null;
     const selectedForms = shouldMarkPresented
       ? selection.selected.map(s => ({
           ...s,
-          last_presented_at: plannedPresentedAt,
-          presentation_count: (s.presentation_count ?? 0) + 1,
+          last_presented_at: s.last_presented_at ?? plannedPresentedAt,
+          presentation_count: s.last_presented_at ? s.presentation_count : 1,
         }))
       : selection.selected;
     const { selected: _ignoredSelected, ...selectionMeta } = selection;
@@ -440,11 +465,12 @@ export async function runDailyWorkflowBatchCommand({
       pending_pool: hasPendingPool,
       include_shown: hasIncludeShown,
       dry_run: hasDryRun,
-      ...(!hasDryRun && isPaused ? {
+      ...(!hasDryRun && pause ? {
         batch_paused: true,
-        pause_status: 'CAPTCHA_PAUSED',
-        pause_reason: queueState.pause_reason ?? '1688 queue is persistently paused (CAPTCHA_PAUSED); clear slider and resume before continuing batch.',
-        paused_form_id: queueState.paused_form_id ?? null,
+        pause_status: pause.status,
+        pause_reason: pause.pause_reason ?? pause.status,
+        paused_surface_id: pause.surface_id ?? '1688',
+        paused_form_id: pause.paused_form_id ?? null,
         resumable: true,
       } : {}),
       queue_state: queueState,
@@ -464,10 +490,8 @@ export async function runDailyWorkflowBatchCommand({
         [...sqlitePaths(dbPath), profilePath],
       );
     }
-    if (shouldMarkPresented) {
-      store.markFormsPresented(selection.selected.map(s => s.form_id), plannedPresentedAt);
-    }
-    streams.stdout.write(jsonStore);
+    await publishQueueOutput(streams.stdout, jsonStore);
+    if (shouldMarkPresented) store.markFormsPresented(selection.selected, plannedPresentedAt);
     return 0;
   }
 
@@ -496,6 +520,7 @@ export async function runDailyWorkflowBatchCommand({
       exported = await writeReportArtifacts(requestedReportDir, {
         resultBytes: replayOut.result_bytes,
         htmlBytes: replayOut.html_bytes,
+        presentationSpecs: replayOut.presentation_specs,
         resultSha: replayOut.result_sha256,
         htmlSha: replayOut.html_sha256,
         summary: replayOut.summary,
@@ -1175,6 +1200,8 @@ export async function runDailyWorkflowBatchCommand({
       singleExportedReport = await writeReportArtifacts(requestedReportDir, {
         resultBytes: resBytes,
         htmlBytes: htmBytes,
+        sourceCandidates: singleBatchSrc.candidates,
+        qualifyingOrder: scoredSingle.qualifying_order,
         resultSha: sha256Hex(resBytes),
         htmlSha: sha256Hex(htmBytes),
         summary: scoredSingle.summary,

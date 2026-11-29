@@ -84,7 +84,14 @@ import {
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_R59_PROFILE_PATH = resolve(THIS_DIR, '..', 'docs', 'design', 'reference-profile.r59.draft.json');
-const REPO_CANONICAL_BUDGET_DB = resolve(THIS_DIR, '..', '.local', 'state', 'selection.sqlite');
+export function resolveCanonicalRepoBudgetDbPath(startDir = THIS_DIR) {
+  const { GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, ...env } = process.env;
+  const git = spawnSync('git', ['-C', startDir, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+    { env, encoding: 'utf8', windowsHide: true });
+  const common = git.status === 0 && git.stdout.trim();
+  const root = common ? dirname(resolve(startDir, common)) : resolve(THIS_DIR, '..');
+  return resolve(root, '.local', 'state', 'selection.sqlite');
+}
 const CONTACT_SHEET_SCRIPT = resolve(THIS_DIR, '..', 'scripts', 'render_contact_sheet.py');
 const stringifyCliJson = value => JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? v.toString() : v), 2);
 const ioCode = error => (typeof error?.code === 'string' && /^[A-Z_]+$/.test(error.code) ? error.code : 'IO_ERROR');
@@ -128,6 +135,7 @@ const USAGE = [
   '  serve-report       --dir <report-dir> [--port <port>] [--check | --once]  (无状态，在 127.0.0.1 启动本地 HTML 报告渲染预览服务)',
   '  redteam-review     --packet <packet.json> --output <review.json> [--effort <xhigh|max>] [--image <file>...] [--dry-run | --offline]  (未传 --dry-run/--offline 时调用本地订阅 codex exec)',
   '  daily-batch        --db <sqlite> (--input <daily-batch.json> [--limit <n>] | --from-store [--limit <n>] [--pending-pool | --include-shown] [--dry-run]) [--profile <profile.json>] [--batch-id <id>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (日常第三方工具关键词/榜单主挖 + 社媒辅助 + 1688 源头厂批量入口，或按需从 SQLite 拉取未确认队列；支持滑块暂停续跑)',
+  '  daily-batch        --db <sqlite> --recheck <reservoir-id> [--dry-run]  (把指定的已划掉规格重新排入待查蓄水池)',
   '  single-product     --db <sqlite> --input <asin-or-post.json> [--profile <profile.json>] [--report-dir <dir>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (单品种子登记、Gate1A/1B/21项评分与 V4 报告导出；兼容别名 single-dive)',
   '  reverse-1688       --db <sqlite> --input <1688-spec.json> [--profile <profile.json>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (按 1688 成本算保底定价：1688 源头厂裸货价测美亚 30% 保底零售价与深挖)',
   '  profit-check       --input <profit-spec.json> [--output <out.json>]  (无状态，快速 2027 淡季利润体检 + 非 SIPP 合并费 + <=10mm 改盒可救检测)',
@@ -359,6 +367,9 @@ async function writeReportArtifacts(outputDir, {
   htmlSha,
   summary,
   profileRevision,
+  presentationSpecs,
+  sourceCandidates = [],
+  qualifyingOrder = [],
   protectedInputPaths = [],
 }) {
   const absOut = resolve(outputDir);
@@ -391,6 +402,11 @@ async function writeReportArtifacts(outputDir, {
     'result.json': { sha256: resultSha, bytes: resultBytes.length },
     'index.html': { sha256: htmlSha, bytes: htmlBytes.length },
   };
+  // Bind versions declared by the actual report inputs before any SQLite enrichment.
+  // Replays supply the equivalent roster computed from their frozen physical specifications.
+  const declaredSpecs = sourceCandidates.filter(c => qualifyingOrder.includes(c.id) && c.spec_sha256 && c.spec_version)
+    .map(c => ({ candidate_id: c.id, form_id: c.discovery?.form_id ?? c.id, spec_version: c.spec_version, spec_sha256: c.spec_sha256 }));
+  const roster = presentationSpecs ?? (declaredSpecs.length ? declaredSpecs : null);
   const baseReceipt = {
     schema_version: 1,
     kind: 'phase2_report_export',
@@ -399,6 +415,7 @@ async function writeReportArtifacts(outputDir, {
     profile_revision: profileRevision,
     result_sha256: resultSha,
     html_sha256: htmlSha,
+    ...(roster ? { presentation_specs: roster } : {}),
     summary,
   };
 
@@ -415,8 +432,10 @@ async function writeReportArtifacts(outputDir, {
     pending.delete(tmp);
   };
   const writeReceipt = async value => {
-    const tmp = await stage('receipt.json', Buffer.from(`${JSON.stringify(value, null, 2)}\n`, 'utf8'));
+    const bytes = Buffer.from(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
+    const tmp = await stage('receipt.json', bytes);
     await commit(tmp, 'receipt.json');
+    return sha256Hex(bytes);
   };
   const cleanup = async () => {
     for (const tmp of [...pending]) {
@@ -443,7 +462,7 @@ async function writeReportArtifacts(outputDir, {
         throw new Error('Output readback SHA-256 does not match staged bytes.');
       }
     }
-    await writeReceipt({
+    const receiptSha = await writeReceipt({
       ...baseReceipt,
       status: 'complete',
       completed_at: new Date().toISOString(),
@@ -453,6 +472,7 @@ async function writeReportArtifacts(outputDir, {
       output_dir: sanitizeDiagnosticText(canonicalOut),
       result_sha256: resultSha,
       html_sha256: htmlSha,
+      receipt_json_sha256: receiptSha,
     };
   } catch (error) {
     await cleanup();
@@ -930,13 +950,14 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
     testHooks?.testLedgerOptions?.testMode === true ||
     testHooks?.openAiClientOptions?.testMode === true,
   );
-  if (!isTestRun && process.env.OPENAI_ALLOW_CUSTOM_BUDGET_DB_FOR_TESTS !== '1') {
+  if (!isTestRun) {
     if (budgetDbPath === ':memory:') {
       throw new Phase2CliError('实时付费 OpenAI 命令禁止使用 :memory: 临时预算账本；请绑定仓库唯一持久化主账本 .local/state/selection.sqlite。');
     }
-    if (pathKey(budgetDbPath) !== pathKey(REPO_CANONICAL_BUDGET_DB)) {
+    const canonicalBudgetDb = resolveCanonicalRepoBudgetDbPath();
+    if (pathKey(budgetDbPath) !== pathKey(canonicalBudgetDb)) {
       throw new Phase2CliError(
-        `实时付费 OpenAI 命令必须绑定账户唯一主预算账本（${sanitizeDiagnosticText(REPO_CANONICAL_BUDGET_DB)}），禁止使用其他目录或副账本重置 $200 自然月累计额度；如需将选品结果写入独立候选库，请同时传入 --budget-db 指向上述主预算账本。`,
+        `实时付费 OpenAI 命令必须绑定账户唯一主预算账本（${sanitizeDiagnosticText(canonicalBudgetDb)}），禁止使用其他目录或副账本重置 $200 自然月累计额度；如需将选品结果写入独立候选库，请同时传入 --budget-db 指向上述主预算账本。`,
       );
     }
   }
@@ -1255,6 +1276,7 @@ export async function runPhase2Cli(
           'confirm-owner': { type: 'boolean' },
           'exclude-demo': { type: 'boolean' },
           'from-store': { type: 'boolean' },
+          ...(command === 'daily-batch' ? { recheck: { type: 'string' } } : {}),
           limit: { type: 'string' },
           'pending-pool': { type: 'boolean' },
           'include-shown': { type: 'boolean' },
@@ -2303,6 +2325,7 @@ export async function runPhase2Cli(
           exported = await writeReportArtifacts(values.output, {
             resultBytes: out.result_bytes,
             htmlBytes: out.html_bytes,
+            presentationSpecs: out.presentation_specs,
             resultSha: out.result_sha256,
             htmlSha: out.html_sha256,
             summary: out.summary,
@@ -2427,6 +2450,8 @@ export async function runPhase2Cli(
         const exported = await writeReportArtifacts(outputDir, {
           resultBytes,
           htmlBytes,
+          sourceCandidates: batch.candidates,
+          qualifyingOrder: scoredResult.qualifying_order,
           resultSha,
           htmlSha,
           summary: scoredResult.summary,
