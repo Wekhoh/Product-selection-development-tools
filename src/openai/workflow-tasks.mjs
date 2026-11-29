@@ -2,6 +2,8 @@ import { buildStructuredTaskRequest, DETERMINISTIC_MATH_KEYS, validateResponsesM
 import { deepFreeze, isPlainObject, assertPlainObject } from '../utils/objects.mjs';
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 import { DEFAULT_TERRA_MAX_OUTPUT_TOKENS } from './pricing.mjs';
+import { DiscoveryWavePlanner, MainPurchaseEntrySelector, ReservoirCurator } from './selection-agent-tasks.mjs';
+import { workflowScope } from './idempotent-executor.mjs';
 /**
  * Six first-principles OpenAI workflow task builders, strict deep-frozen JSON Schemas, and post-validators.
  *
@@ -20,11 +22,13 @@ import {
   assertNoRawPii,
   containsRawEmail,
   containsSecretToken,
+  sanitizeWorkflowEvidence,
   validatePainPointAndRubricJudgeOutput,
   validateSocialBridgeOutput,
   validateSpecMatcherOutput,
 } from '../contracts.mjs';
 import {
+  evaluateSingleFactoryCompleteKit,
   extractNormalizedFactoryIdentityKeys,
   resolveVerifiedFactoryKey,
 } from '../fba-calculator.mjs';
@@ -2100,6 +2104,31 @@ export function build1688SearchRankingDecisionsRequests({
   });
 }
 
+// A shortlist is capped and may cover only one photograph or page. Exhaustion
+// requires the complete observed page sequence and all of its ranked offers.
+function soleComparableFactory(rankedOffers, pages) {
+  if (!Array.isArray(pages) || !pages.length) return false;
+  const observedIds = new Set();
+  for (const [index, page] of pages.entries()) {
+    if (page?.page !== index + 1 || page.has_more !== (index < pages.length - 1) ||
+        typeof page.receipt_ref !== 'string' || !page.receipt_ref.trim() || !Array.isArray(page.offer_ids)) return false;
+    for (const id of page.offer_ids) observedIds.add(String(id));
+  }
+  if (observedIds.size !== rankedOffers.length || rankedOffers.some(row => !observedIds.has(row.offer_id))) return false;
+
+  const comparable = [];
+  let matched = false;
+  for (const row of rankedOffers) {
+    if (row.predicate_refused || row.choice_refused) return false;
+    if (row.complete_kit_likely === false &&
+        ['demote_bare_part_or_incomplete', 'demote_wrong_spec_or_material'].includes(row.rank_tier)) continue;
+    if (!row.canonical_factory_key) return false;
+    comparable.push(row);
+    if (row.rank_tier === 'priority_complete_kit_factory' && row.complete_kit_likely === true) matched = true;
+  }
+  return matched && evaluateSingleFactoryCompleteKit({ sku_lines: comparable }).is_single_factory_complete_kit;
+}
+
 function extract1688RequestsMetadata(requests) {
   if (!Array.isArray(requests) || requests.length === 0) return null;
   const inMemoryFrozen = extractFrozenCandidatesFromRequests(requests);
@@ -2187,6 +2216,7 @@ export function parse1688SearchRankingDecisionsResponses(offers, responses, {
   contactSheetCount = null,
   tileBindings = null,
   maxFactoriesToOpen = BUSINESS_THRESHOLDS.max_1688_factories_to_check,
+  searchPages = null,
 } = {}) {
   const reqMeta = extract1688RequestsMetadata(requests);
   const effectiveOffers = reqMeta?.offers ?? offers;
@@ -2404,6 +2434,8 @@ export function parse1688SearchRankingDecisionsResponses(offers, responses, {
       factory_id: normOffer.factory_id ?? null,
       supplier_id: normOffer.supplier_id ?? null,
       seller_member_id: normOffer.seller_member_id ?? null,
+      company_name: normOffer.company_name ?? null,
+      shop_url: normOffer.shop_url ?? null,
       canonical_factory_key: canonicalFactoryKey,
       factory_identity_keys: factoryIdentityKeys,
       factory_identity_known: factoryIdentityKeys.length > 0,
@@ -2451,16 +2483,15 @@ export function parse1688SearchRankingDecisionsResponses(offers, responses, {
   const allChoicesRefused = evaluated.length > 0 && evaluated.every(o => o.choice_refused);
   const noModelRankingAvailable = allRefused || allChoicesRefused;
   const shortlistToOpen = [];
-  const seenShortlistFactoryKeys = new Set();
   let confirmedDistinctFactoriesShortlisted = 0;
   if (!noModelRankingAvailable) {
     for (const offer of rankedOffers) {
       if (offer.demoted) continue;
       if (shortlistToOpen.length >= maxFactoriesToOpen) break;
-      const idKeys = Array.isArray(offer.factory_identity_keys) ? offer.factory_identity_keys : [];
-      if (idKeys.length > 0 && idKeys.some(k => seenShortlistFactoryKeys.has(k))) continue;
-      if (idKeys.length > 0) {
-        for (const k of idKeys) seenShortlistFactoryKeys.add(k);
+      if (offer.factory_identity_known) {
+        const alreadyRepresented = shortlistToOpen.some(prior => prior.factory_identity_known &&
+          evaluateSingleFactoryCompleteKit({ sku_lines: [prior, offer] }).is_single_factory_complete_kit);
+        if (alreadyRepresented) continue;
         confirmedDistinctFactoriesShortlisted += 1;
       }
       shortlistToOpen.push({ ...offer, action: 'open_for_terra_hd_verification' });
@@ -2478,6 +2509,7 @@ export function parse1688SearchRankingDecisionsResponses(offers, responses, {
   return {
     valid: true,
     contract: 'SearchOfferRanker1688',
+    comparable_offers_exhausted: soleComparableFactory(rankedOffers, searchPages),
     candidate_eliminated: false,
     product_status: 'retained_for_sourcing',
     next_step: shortlistToOpen.length > 0
@@ -3585,13 +3617,32 @@ export const MARKET_OBSERVATION_JSON_SCHEMA = deepFreeze({
   },
 });
 
+function marketObservationPeers(input) {
+  if (!Array.isArray(input.peers)) throw new TypeError('MarketObservationJudge requires input.peers[].');
+  const peers = new Map();
+  for (const peer of input.peers) {
+    const asin = assertNonemptyString(peer?.asin, 'peer.asin').toUpperCase();
+    if (peers.has(asin)) throw new TypeError('Duplicate MarketObservationJudge peer ' + asin);
+    peers.set(asin, peer);
+  }
+  for (const watched of input.spiral_watch ?? []) {
+    const asin = assertNonemptyString(watched?.asin, 'spiral_watch.asin').toUpperCase();
+    const peer = peers.get(asin);
+    peers.set(asin, { ...watched, ...peer,
+      observed_price_usd: peer?.observed_price_usd ?? peer?.price_usd ?? peer?.price ??
+        watched.observed_price_usd ?? watched.price_usd ?? watched.price ?? watched.list_price_usd });
+  }
+  return [...peers.values()];
+}
+
 export function buildMarketObservationRequest(input, options = {}) {
   assertPlainObject(input, 'MarketObservationJudge input');
   assertSafeInput(input, 'MarketObservationJudge input');
 
   const formId = assertNonemptyString(input.form_id, 'input.form_id', { maxLength: 128 });
   const buyerTask = assertNonemptyString(input.buyer_task, 'input.buyer_task', { maxLength: 1024 });
-  if (!Array.isArray(input.peers) || input.peers.length === 0) {
+  const peers = marketObservationPeers(input);
+  if (peers.length === 0) {
     throw new TypeError('MarketObservationJudge input.peers must be a nonempty array.');
   }
 
@@ -3610,7 +3661,7 @@ export function buildMarketObservationRequest(input, options = {}) {
       form_id: formId,
       buyer_task: buyerTask,
       target_spec: input.target_spec ?? null,
-      peers: input.peers,
+      peers,
     }),
     schemaName: 'market_observation_judge_v1',
     schema: MARKET_OBSERVATION_JSON_SCHEMA,
@@ -3650,7 +3701,7 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
 
   const rawPeerMap = new Map();
   if (Array.isArray(taskInput?.peers)) {
-    for (const p of taskInput.peers) {
+    for (const p of marketObservationPeers(taskInput)) {
       const asin = String(p?.asin ?? '').trim().toUpperCase();
       if (asin) rawPeerMap.set(asin, p);
     }
@@ -3966,6 +4017,12 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
 }
 
 const WORKFLOW_TASK_ALIASES = Object.freeze({
+  'main-purchase-entry': 'main-purchase-entry',
+  MainPurchaseEntrySelector: 'main-purchase-entry',
+  'reservoir-curator': 'reservoir-curator',
+  ReservoirCurator: 'reservoir-curator',
+  'discovery-wave-planner': 'discovery-wave-planner',
+  DiscoveryWavePlanner: 'discovery-wave-planner',
   'social-bridge': 'social-bridge',
   SocialBridgeExtractor: 'social-bridge',
   'spec-matcher': 'spec-matcher',
@@ -4010,12 +4067,12 @@ export function freezeWorkflowTaskContext(taskName, rawInput) {
     : null;
   if (!canonicalTask) {
     throw new TypeError(
-      `Unknown workflow task "${String(taskName)}"; supported tasks: social-bridge, spec-matcher, 1688-vision, rights-prescreen, review-judge, market-observation, return-cause-diagnosis, factory-inquiry-1688.`,
+      `Unknown workflow task "${String(taskName)}"; supported tasks: ${Object.keys(WORKFLOW_RESPONSES_TASKS).join(', ')}.`,
     );
   }
   assertPlainObject(rawInput, `${canonicalTask} taskInput`);
-  const cloned = clonePlainDataDeep(rawInput, `${canonicalTask} taskInput`);
-  assertSafeInput(cloned, `${canonicalTask} taskInput`);
+  const snapshot = clonePlainDataDeep(rawInput, `${canonicalTask} taskInput`);
+  const cloned = sanitizeWorkflowEvidence(snapshot, `${canonicalTask} taskInput`);
 
   if (canonicalTask === 'social-bridge') {
     const platform = cloned.platform !== undefined && cloned.platform !== null
@@ -4113,6 +4170,7 @@ export function freezeWorkflowTaskContext(taskName, rawInput) {
   if (canonicalTask === 'return-cause-diagnosis') {
     const normalized = normalizeReturnCauseInput(cloned, { requireSpec: false });
     return deepFreeze({
+      ...workflowScope(cloned),
       ...normalized,
       evidence_refs: normalizeEvidenceRefsForContext(normalized.evidence_refs),
     });
@@ -4147,6 +4205,9 @@ export function freezeWorkflowTaskContext(taskName, rawInput) {
 // =============================================================================
 
 export const WORKFLOW_RESPONSES_TASKS = deepFreeze({
+  'main-purchase-entry': MainPurchaseEntrySelector,
+  'reservoir-curator': ReservoirCurator,
+  'discovery-wave-planner': DiscoveryWavePlanner,
   'social-bridge': {
     buildRequest: buildSocialBridgeRequest,
     parseResult: parseSocialBridgeResult,
@@ -4204,6 +4265,12 @@ export function buildWorkflowTaskRequest(taskName, itemInput, options = {}) {
     );
   }
   return entry.buildRequest(itemInput, options);
+}
+
+export function prepareWorkflowTaskRequest(taskName, rawInput, options) {
+  const input = freezeWorkflowTaskContext(taskName, rawInput);
+  const task = WORKFLOW_TASK_ALIASES[taskName];
+  return { task, input, request: buildWorkflowTaskRequest(task, input, options) };
 }
 
 export function parseWorkflowTaskResult(taskName, rawResponse, taskInput = null) {

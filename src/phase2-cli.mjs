@@ -15,7 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from './business-thresholds.mjs';
+import { BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from './business-thresholds.mjs';
 import { canonicalJson, computeEvidenceBundleHash, openSelectionStore, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
 import {
   buildOutOfTableLookupDirective,
@@ -64,6 +64,7 @@ import {
   bindPatentDrawingManifest,
   build1688SearchRankingDecisionsRequests,
   currentMonthUtc,
+  executeIdempotentTask,
   fetchPublicUsDesignPatentDrawings,
   inspectLegacyAutopilotBudget,
   openOpenAiBudgetLedger,
@@ -133,12 +134,12 @@ const USAGE = [
   '  luna-triage        --db <sqlite> --credential-file <json> --listings <listings.json> [--contact-sheet <png>] [--detail <low|high|auto>] --output <out.json>',
   '  luna-1688-rank     --db <sqlite> --credential-file <json> --input <offers.json> [--contact-sheet <png>] [--detail <low|high|auto>] [--max-factories <1..3>] --output <out.json>  (1688 搜索页 20-40 家源头厂排序，绝不淘汰候选品)',
   '  fetch-patent-drawings --patent <USD...> --dir <output-dir> [--max-figures <1..6>] [--output <manifest.json>]  (无状态，拉取公开美国外观专利官方线条附图 PNG)',
-  '  openai-task        --db <sqlite> --credential-file <json> --task <social-bridge|spec-matcher|1688-vision|review-judge|rights-prescreen|return-cause-diagnosis|factory-inquiry-1688|patent-visual-compare> --input <task.json> --output <out.json> [--patent-manifest <manifest.json>] [--background] [--progress-file <progress.json>] [--max-tool-calls <n>] [--delete-after]',
+  `  openai-task        --db <sqlite> --credential-file <json> --task <${Object.keys(WORKFLOW_RESPONSES_TASKS).join('|')}> --input <task.json> --output <out.json> [--patent-manifest <manifest.json>] [--background] [--progress-file <progress.json>] [--max-tool-calls <n>] [--delete-after]`,
   '  openai-cancel      --db <sqlite> --credential-file <json> --attempt <id> [--output <out.json>]',
   '  solve-min-price    --input <spec.json> [--output <out.json>]  (无状态，按 1688 成本算保底定价：求解美亚 30% 毛利最低零售价)',
   '  dedupe-forms       --db <sqlite> --input <leads-or-forms.json> [--output <out.json>]',
   '  funnel-ledger      --db <sqlite> [--since <ISO-timestamp>] [--output <out.json>]',
-  '  openai-batch-build --task <social-bridge|spec-matcher|1688-vision|review-judge|rights-prescreen> --input <items.json> --output <batch.jsonl> [--max-tool-calls <n>]',
+  `  openai-batch-build --task <${Object.keys(WORKFLOW_RESPONSES_TASKS).join('|')}> --input <items.json> --output <batch.jsonl> [--max-tool-calls <n>]`,
   '  openai-preflight   --input <candidate-spec.json> [--output <out.json>]  (无状态，调用付费 OpenAI 前硬拦截 <30% 毛利与禁售冲突)',
   '  ingest-trial       --input <spec.json> --profile <profile.json> [--output <out.batch.json>]  (无状态，校验原始回执 ASIN 溯源并生成 r59 双季批次)',
   '  assemble-live-batch --db <sqlite> --spec <live-spec.json> (alias --input) [--profile <profile.json>] [--report-dir <dir>] [--batch-out <batch.json>] [--batch-id <id>] [--as-of <YYYY-MM-DD>] [--output <summary.json>]  (正式实时组装入库、单次同源评分导出与校准落账)',
@@ -152,7 +153,7 @@ const USAGE = [
   '  reverse-1688       --db <sqlite> --input <1688-spec.json> [--profile <profile.json>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (按 1688 成本算保底定价：1688 源头厂裸货价测美亚 30% 保底零售价与深挖)',
   '  profit-check       --input <profit-spec.json> [--output <out.json>]  (无状态，快速 2027 淡季利润体检 + 非 SIPP 合并费 + <=10mm 改盒可救检测)',
   '  openai-recover     --db <sqlite> --credential-file <json> --attempt-id <id> (alias --attempt) [--task <task> --input <original.json> [--patent-manifest <manifest.json>]] [--output <out.json>]  (GET 恢复原请求，可重建后台任务回执)',
-  '  openai-batch-poll  --db <sqlite> --credential-file <json> (--batch-id <id> | --submit-jsonl <batch.jsonl>) [--attempt <id>] [--download-output] [--output <out.json>]  (Batch API 提交/轮询)',
+  '  openai-batch-poll  --db <sqlite> --credential-file <json> (--batch-id <id> | --submit-jsonl <batch.jsonl>) [--workflow-manifest <file>] [--attempt <id>] [--download-output] [--output <out.json>]  (Batch API 提交/轮询)',
   '  rate-lookup        --input <rate-spec.json> [--persist-file <supplemental-rates.json>] [--output <out.json>]  (无状态，表外官网费率查证指令与落库助手)',
   '  calibration-track  --db <sqlite> [--input <tracking.json>] [--confirm-owner | --exclude-demo] [--list] [--summary] [--batch-id <id>] [--form <form-id>] [--output <out.json>]  (记录/查询校准追踪与主人回顾摘要)',
   '',
@@ -986,10 +987,14 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
   const patentManifest = values['patent-manifest'] && resolve(values['patent-manifest']);
   if (patentManifest && ((!recoverTask && command !== 'openai-task') || values.task !== 'patent-visual-compare')) throw new Phase2CliError('--patent-manifest 仅适用于专利附图比对。');
   const progress = values['progress-file'] && resolve(values['progress-file']);
-  const inputs = [credentialFile, inputPath, submitJsonlPath, sheet, patentManifest].filter(Boolean);
+  const dataInputs = [
+    inputPath, submitJsonlPath, submitJsonlPath && submitJsonlPath + '.workflow.json',
+    values['workflow-manifest'] && resolve(values['workflow-manifest']), sheet, patentManifest,
+  ].filter(Boolean);
+  const inputs = [credentialFile, ...dataInputs];
   const allProtectedSqlitePaths = [...new Set([...sqlitePaths(dbPath), ...sqlitePaths(budgetDbPath)])];
   if (inputs.some(p => allProtectedSqlitePaths.some(s => isSamePhysicalFileCli(p, s))) ||
-      [inputPath, submitJsonlPath, sheet, patentManifest].some(p => isSamePhysicalFileCli(p, credentialFile))) throw new Phase2CliError('凭据、输入与数据库需要各自独立的路径。');
+      dataInputs.some(p => isSamePhysicalFileCli(p, credentialFile))) throw new Phase2CliError('凭据、输入与数据库需要各自独立的路径。');
   let input = inputPath && await readJsonFileSafe(inputPath, '任务输入文件');
   if (patentManifest) {
     const bound = bindPatentDrawingManifest(input, await readJsonFileSafe(patentManifest, '专利附图清单'), patentManifest);
@@ -1030,7 +1035,7 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
         ledger,
         policy,
         submitJsonlPath,
-        helpers: { Phase2CliError, requireOption, checkOperatorPayload, spendReceipt },
+        helpers: { Phase2CliError, requireOption, readJsonFileSafe, checkOperatorPayload, spendReceipt },
       });
       result = batchOutcome.result;
       ok = batchOutcome.ok;
@@ -1058,23 +1063,11 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       Object.assign(policy, { background, deleteAfterPersist: values['delete-after'] === true,
         ...(progress ? { progressFile: progress } : {}) });
       const taskResult = await runOptionalTerraWorkflowTask(task, input, {
-        enabled: true, requestOptions,
-        responseExecutor: async request => {
-          policy.logicalRequestId = 'cli-task-' + sha256Hex(canonicalJson([accountScope, task, request, background, policy.deleteAfterPersist]));
-          const prior = ledger.getAttemptByLogicalId(policy.logicalRequestId, { accountScope });
-          if (recoverTask) {
-            if (prior?.attempt_id !== recoveryId) throw new Phase2CliError('原请求与此任务输入不匹配，无法恢复。');
-            return client.pollBackgroundResponse({ ...policy, attemptId: recoveryId });
-          }
-          if (background && prior?.provider_response_id) {
-            return client.pollBackgroundResponse({ ...policy, attemptId: prior.attempt_id });
-          }
-          return client.createResponse(request, policy);
-        },
+        enabled: true, client, requestOptions, policy: { ...policy, recoveryAttemptId: recoveryId },
       });
-      const attempt = policy.logicalRequestId && ledger.getAttemptByLogicalId(policy.logicalRequestId, { accountScope });
-      if (recoverTask && attempt?.attempt_id !== recoveryId) throw new Phase2CliError('无法将原请求与恢复输入绑定。');
-      result = { ...taskResult, receipt: attempt ? spendReceipt(ledger, attempt.attempt_id, accountScope) : null };
+      if (recoverTask && taskResult.attempt_id !== recoveryId) throw new Phase2CliError('无法将原请求与恢复输入绑定。');
+      result = { ...taskResult, reused_from_ledger: taskResult.reused_from_ledger === true,
+        receipt: taskResult.attempt_id ? spendReceipt(ledger, taskResult.attempt_id, accountScope) : null };
       ok = taskResult.status === 'ready';
     } else if (command === 'luna-1688-rank') {
       const offers = Array.isArray(input) ? input : (input?.offers ?? input?.items ?? input?.listings);
@@ -1087,9 +1080,10 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       }
       const detail = values.detail ?? 'high';
       if (!['low', 'high', 'auto'].includes(detail)) throw new Phase2CliError('--detail 必须为 low、high 或 auto。');
-      const maxFactories = values['max-factories'] !== undefined ? Number(values['max-factories']) : 3;
-      if (!Number.isInteger(maxFactories) || maxFactories < 1 || maxFactories > 3) {
-        throw new Phase2CliError('--max-factories 必须为 1..3 的整数。');
+      const cap = BUSINESS_THRESHOLDS.max_1688_factories_to_check;
+      const maxFactories = values['max-factories'] !== undefined ? Number(values['max-factories']) : cap;
+      if (!Number.isInteger(maxFactories) || maxFactories < 1 || maxFactories > cap) {
+        throw new Phase2CliError(`--max-factories 必须为 1..${cap} 的整数。`);
       }
       const sheetBytes = sheet ? await readFile(sheet) : null;
       const sheetMime = sheet && /\.jpe?g$/i.test(sheet) ? 'image/jpeg' : (sheet && /\.webp$/i.test(sheet) ? 'image/webp' : 'image/png');
@@ -1110,25 +1104,25 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       const rawResponses = [];
       receipts = [];
       for (let i = 0; i < reqs.length; i += 1) {
-        const chunkLogicalId = `${baseLogicalId}-chunk-${i + 1}`;
-        const prior = ledger.getAttemptByLogicalId(chunkLogicalId, { accountScope });
-        let decResp;
-        if (prior?.status === 'completed' && prior?.raw_body_text) {
-          decResp = JSON.parse(prior.raw_body_text);
-        } else {
-          decResp = await client.createDecision(reqs[i], { ...policy, logicalRequestId: chunkLogicalId });
+        const response = await executeIdempotentTask({
+          client, task: command, input, request: reqs[i], policy, legacyIds: [`${baseLogicalId}-chunk-${i + 1}`],
+        });
+        receipts.push({ ...spendReceipt(ledger, response.attempt_id, accountScope), reused_from_ledger: response.reused_from_ledger === true });
+        if (response.status !== 'completed' || (response.usable === false && response.content_status !== 'refused')) {
+          result = { status: response.status, reason: response.reason ?? response.status, receipts, candidate_eliminated: false,
+            comparable_offers_exhausted: false };
+          break;
         }
-        rawResponses.push(decResp?.response ?? decResp);
-        const row = ledger.getAttemptByLogicalId(chunkLogicalId, { accountScope });
-        if (row) receipts.push(spendReceipt(ledger, row.attempt_id, accountScope));
+        rawResponses.push(response);
       }
-      const ranked = parse1688SearchRankingDecisionsResponses(offers, rawResponses, {
-        requests: reqs,
-        contactSheetDataUrl: sheetDataUrl ?? null,
-        maxFactoriesToOpen: maxFactories,
-      });
-      result = { ...ranked, request_count: reqs.length, receipts };
-      ok = ranked.valid === true;
+      if (!result) {
+        const ranked = parse1688SearchRankingDecisionsResponses(offers, rawResponses, {
+          requests: reqs, contactSheetDataUrl: sheetDataUrl ?? null, searchPages: input.search_pages,
+          maxFactoriesToOpen: maxFactories,
+        });
+        result = { ...ranked, request_count: reqs.length, receipts };
+      }
+      ok = result.valid === true;
     } else {
       const listings = Array.isArray(input) ? input : input?.listings ?? input?.candidates ?? input?.items;
       if (!Array.isArray(listings) || !listings.length || listings.length > (sheet ? 16 : 200)) {
@@ -1139,9 +1133,17 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       const sheetBytes = sheet ? await readFile(sheet) : null;
       const candidates = listings.map((row, i) => ({ ...row, candidate_id: row.candidate_id ?? row.asin ?? row.id,
         ...(sheet ? { tile_index: row.tile_index ?? row.idx ?? i + 1 } : {}) }));
-      policy.logicalRequestId = 'cli-triage-' + sha256Hex(canonicalJson([accountScope, candidates, input.target_spec ?? null,
+      const legacyTriageId = 'cli-triage-' + sha256Hex(canonicalJson([accountScope, candidates, input.target_spec ?? null,
         sheetBytes && sha256Hex(sheetBytes), detail, input.gate0_options ?? {}]));
+      receipts = [];
       const triage = await runOptionalStage12LunaTriage({ enabled: true, client, policy, candidates,
+        decisionExecutor: async (request, index) => {
+          const response = await executeIdempotentTask({
+            client, task: command, input, request, policy, legacyIds: [`${legacyTriageId}-chunk-${index + 1}`],
+          });
+          receipts.push({ ...spendReceipt(ledger, response.attempt_id, accountScope), reused_from_ledger: response.reused_from_ledger === true });
+          return response;
+        },
         contactSheetDataUrl: sheetBytes ? 'data:image/png;base64,' + sheetBytes.toString('base64') : null,
         imageDetail: detail, targetSpec: input.target_spec, gate0Config: input.gate0_options });
       const peerIds = new Set(triage.triage?.items.filter(r => r.gate0_status === 'allowed' && r.visual_cluster === 'exact_peer')
@@ -1150,13 +1152,15 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       const bandOptions = { ...input.options, gate0_config: input.gate0_options ?? input.options?.gate0_config };
       const analysis = analyzeMainstreamPriceBand(peers, bandOptions);
       const tightened_clusters = peers.length ? tightenClusterBands(analysis, [{ cluster_id: 'exact_peer', asins: peers.map(p => p.asin) }], bandOptions) : null;
-      receipts = [];
-      for (let i = 0; i < triage.request_count; i++) {
-        const row = ledger.getAttemptByLogicalId(policy.logicalRequestId + '-chunk-' + (i + 1), { accountScope });
-        if (row) receipts.push(spendReceipt(ledger, row.attempt_id, accountScope));
+      if (triage.current_chunk?.attempt_id && !receipts.some(row => row.attempt_id === triage.current_chunk.attempt_id)) {
+        receipts.push(spendReceipt(ledger, triage.current_chunk.attempt_id, accountScope));
       }
       result = { ...triage, analysis, tightened_clusters, receipts };
       ok = triage.status === 'ready';
+    }
+    if (Array.isArray(receipts) && receipts.length) {
+      result.reused_from_ledger = receipts.every(receipt => receipt?.reused_from_ledger === true);
+      if (result.reused_from_ledger) result.usage_cost_micros = 0;
     }
     const out = { ok, command, ...result };
     checkOperatorPayload(out);
@@ -1274,6 +1278,7 @@ export async function runPhase2Cli(
           check: { type: 'boolean' },
           'batch-id': { type: 'string' },
           'submit-jsonl': { type: 'string' },
+          'workflow-manifest': { type: 'string' },
           'download-output': { type: 'boolean' },
           'persist-file': { type: 'string' },
           'report-dir': { type: 'string' },
@@ -1761,6 +1766,9 @@ export async function runPhase2Cli(
             Phase2CliError,
             requireOption,
             readJsonFileSafe,
+            preflightSingleFileDestination,
+            commitStagedSingleFile,
+            cleanupStagedSingleFile,
             writeSingleFileSafe,
             sanitizeCliDisplayPath,
             workflowSearchOptions,

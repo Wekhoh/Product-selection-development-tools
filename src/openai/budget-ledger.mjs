@@ -7,6 +7,8 @@
  * `.local/state/selection.sqlite` alongside `SelectionStore` or run standalone.
  */
 import { DatabaseSync } from 'node:sqlite';
+import { assertSafeStoredValue, sanitizeSafeNote, serializeBatchManifest } from './ledger-privacy.mjs';
+import { batchNeverDispatched } from './idempotent-executor.mjs';
 import {
   existsSync,
   mkdirSync,
@@ -24,6 +26,7 @@ import {
   assertNoRawPii,
   containsSecretToken,
   detectRawPii,
+  sanitizeWorkflowEvidence,
   sanitizeDiagnosticText,
 } from '../contracts.mjs';
 import { canonicalJson, sha256Hex } from '../store.mjs';
@@ -268,59 +271,6 @@ function assertSafeApiBaseUrl(apiBaseUrl) {
   }
   assertSafeStoredValue(clean, 'apiBaseUrl');
   return clean;
-}
-
-const SHA256_HEX_WORD_RE = /\b[0-9a-f]{64}\b/gi;
-const UUID_HEX_WORD_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-
-function maskHexIdsForPiiScan(value, seen = new Map(), depth = 0) {
-  if (value === null || value === undefined || depth > 6) return value;
-  if (typeof value === 'string') {
-    return value
-      .replace(SHA256_HEX_WORD_RE, '0'.repeat(64))
-      .replace(UUID_HEX_WORD_RE, '00000000-0000-0000-0000-000000000000');
-  }
-  if (typeof value !== 'object') return value;
-  if (seen.has(value)) return seen.get(value);
-  if (Array.isArray(value)) {
-    const arr = [];
-    seen.set(value, arr);
-    for (let i = 0; i < value.length; i++) {
-      arr.push(maskHexIdsForPiiScan(value[i], seen, depth + 1));
-    }
-    return arr;
-  }
-  const copy = Object.create(null);
-  seen.set(value, copy);
-  for (const [k, v] of Object.entries(value)) {
-    Object.defineProperty(copy, k, {
-      value: maskHexIdsForPiiScan(v, seen, depth + 1),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
-  return copy;
-}
-
-function assertSafeStoredValue(value, label) {
-  if (value === null || value === undefined) return;
-  assertNoRawPii(maskHexIdsForPiiScan(value), label);
-  if (containsSecretToken(value)) {
-    throw new OpenAiPolicyError(
-      `${label} contains a credential or secret token; redact before persisting to SQLite.`,
-      { code: 'SECRET_TOKEN_DETECTED' },
-    );
-  }
-}
-
-function sanitizeSafeNote(text, label = 'note') {
-  if (text === null || text === undefined) return null;
-  let cleaned = sanitizeDiagnosticText(String(text));
-  cleaned = cleaned.replace(/\bBearer\s+\S+/gi, '[REDACTED_BEARER]').trim();
-  if (!cleaned) return null;
-  assertSafeStoredValue(cleaned, label);
-  return cleaned;
 }
 
 function truncateUtf8Safe(text, maxBytes = MAX_PERSISTED_RAW_BODY_BYTES) {
@@ -3209,8 +3159,7 @@ export class OpenAiBudgetLedger {
         input_file_id: cleanFileId,
         uploaded_file_id: cleanFileId,
       };
-      assertSafeStoredValue(mergedManifest, 'batchManifest');
-      const manifestJson = canonicalJson(mergedManifest);
+      const manifestJson = serializeBatchManifest(mergedManifest);
 
       const existing = this.db.prepare(`
         SELECT * FROM openai_batch_uploads
@@ -4091,7 +4040,7 @@ export class OpenAiBudgetLedger {
     }
 
     const batchRows = this.db.prepare(`
-      SELECT attempt_id, account_scope, status, batch_manifest_json
+      SELECT attempt_id, account_scope, status, confirmed_zero_charge, provider_response_id, batch_manifest_json
       FROM openai_request_ledger
       WHERE endpoint = '/v1/batches' AND batch_manifest_json IS NOT NULL AND status != 'not_submitted'
     `).all();
@@ -4101,6 +4050,7 @@ export class OpenAiBudgetLedger {
       if (!manifest || !Array.isArray(manifest.locked_logical_ids)) continue;
       for (const lockedId of manifest.locked_logical_ids) {
         if (typeof lockedId === 'string' && checkSet.has(lockedId)) {
+          if (lockedId.startsWith('wf:') && batchNeverDispatched(bRow, manifest)) continue;
           if (bRow.account_scope !== scope) {
             throw new OpenAiBudgetError(
               `Locked logical request "${sanitizeDiagnosticText(lockedId)}" is not accessible under account_scope "${scope}".`,
@@ -4235,8 +4185,7 @@ export class OpenAiBudgetLedger {
       if (typeof batchManifest !== 'object' || Array.isArray(batchManifest)) {
         throw new OpenAiValidationError('batchManifest must be a plain object when provided.');
       }
-      assertSafeStoredValue(batchManifest, 'batchManifest');
-      manifestJson = canonicalJson(batchManifest);
+      manifestJson = serializeBatchManifest(batchManifest);
     }
 
     let responseFormatJson = null;
@@ -4663,14 +4612,44 @@ export class OpenAiBudgetLedger {
         input_file_id: cleanFileId,
         uploaded_file_id: cleanFileId,
       };
-      assertSafeStoredValue(nextManifest, 'batchManifest');
       this.db.prepare(`
         UPDATE openai_request_ledger
         SET batch_manifest_json = ?,
             updated_at = ?
         WHERE attempt_id = ?
-      `).run(canonicalJson(nextManifest), now, existing.attempt_id);
+      `).run(serializeBatchManifest(nextManifest), now, existing.attempt_id);
       return this.getAttemptById(existing.attempt_id);
+    });
+  }
+
+  bindRecoveredWorkflowManifest(attemptId, original, rebuilt) {
+    this._assertWritable();
+    return this._withImmediateTx(() => {
+      const row = this.getAttemptById(attemptId);
+      const stored = row?.batch_manifest;
+      if (row?.endpoint !== '/v1/batches' || stored?.jsonl_sha256 !== rebuilt.jsonl_sha256 ||
+          canonicalJson(stored.custom_ids) !== canonicalJson(rebuilt.custom_ids)) {
+        throw new OpenAiValidationError('Recovered workflow manifest does not match the admitted Batch.');
+      }
+      if (canonicalJson(stored.line_specs) === canonicalJson(rebuilt.line_specs)) return row;
+      if (canonicalJson(stored.line_specs) !== canonicalJson(original.line_specs)) {
+        throw new OpenAiValidationError('Workflow source binding changed during recovery.');
+      }
+      for (const id of stored.custom_ids) {
+        const prior = stored.line_specs?.[id]?.workflow_context;
+        const next = rebuilt.line_specs[id].workflow_context;
+        if (prior && (prior.task !== next?.task ||
+            canonicalJson(sanitizeWorkflowEvidence(prior.input, 'original workflow source')) !== canonicalJson(next.input))) {
+          throw new OpenAiValidationError('Original Batch source input is immutable.');
+        }
+      }
+      const manifest = {
+        ...stored, line_specs: rebuilt.line_specs,
+        locked_logical_ids: [...new Set([...(stored.locked_logical_ids ?? []), ...rebuilt.locked_logical_ids])],
+      };
+      this.db.prepare('UPDATE openai_request_ledger SET batch_manifest_json = ?, updated_at = ? WHERE attempt_id = ?')
+        .run(serializeBatchManifest(manifest), this._nowIso(), attemptId);
+      return this.getAttemptById(attemptId);
     });
   }
 
@@ -4830,14 +4809,13 @@ export class OpenAiBudgetLedger {
         batch_post_sha256: postSha,
         dispatch_stage: 'batch_post_claimed',
       };
-      assertSafeStoredValue(nextManifest, 'batchManifest');
 
       this.db.prepare(`
         UPDATE openai_request_ledger
         SET batch_manifest_json = ?,
             updated_at = ?
         WHERE attempt_id = ?
-      `).run(canonicalJson(nextManifest), now, existing.attempt_id);
+      `).run(serializeBatchManifest(nextManifest), now, existing.attempt_id);
 
       return this.getAttemptById(existing.attempt_id);
     });
@@ -5119,6 +5097,14 @@ export class OpenAiBudgetLedger {
             { code: 'BATCH_OUTPUT_DIGEST_MISMATCH' },
           );
         }
+        // Rebinding a historical input can change the semantic verdict on
+        // identical output bytes. The settled usage and provider receipt stand.
+        if (existing.endpoint === '/v1/batches' && cleanAcceptedOutputSha && prevAcceptedSha === cleanAcceptedOutputSha &&
+            cleanRespId === existing.provider_response_id && contentStatus && existing.content_status !== contentStatus) {
+          this.db.prepare('UPDATE openai_request_ledger SET content_status = ?, updated_at = ? WHERE attempt_id = ?')
+            .run(contentStatus, now, existing.attempt_id);
+          return this.getAttemptById(existing.attempt_id);
+        }
         return existing;
       }
 
@@ -5288,8 +5274,7 @@ export class OpenAiBudgetLedger {
           ...(cleanAcceptedOutputSha ? { accepted_output_sha256: cleanAcceptedOutputSha } : {}),
           ...(cleanAcceptedOutputFileId ? { accepted_output_file_id: cleanAcceptedOutputFileId } : {}),
         };
-        assertSafeStoredValue(nextManifest, 'batchManifest');
-        nextManifestJson = canonicalJson(nextManifest);
+        nextManifestJson = serializeBatchManifest(nextManifest);
       }
 
       // P0-24: Preserve prior body/receipt audit trail in recovery_history_json before overwriting!

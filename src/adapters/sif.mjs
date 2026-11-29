@@ -4,10 +4,74 @@
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
-const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
+const bidPoint = value => finite(value) && value >= 0;
+
+export function normalizeQueryKey(query) {
+  return typeof query === 'string' ? query.trim().replace(/\s+/g, ' ').toLowerCase() : '';
+}
+
+function sellerSpritePoint(row) {
+  const ss = row.ss_row ?? row;
+  return [ss.exactPpc, ss.ppc?.exact?.value, row.ss_exact_usd,
+    row.provider === 'sellersprite' ? row.exact_bid_usd : null].find(bidPoint) ?? null;
+}
+
+function sifSignals(row) {
+  return row.sif_row?.supporting_signals ?? row.sif_row ?? row.supporting_signals ?? row;
+}
+
+function sifFixedPoint(row) {
+  const fixed = sifSignals(row).cpc_fixed_exact;
+  if (bidPoint(fixed)) return fixed;
+  return row.provider === 'sif' && bidPoint(row.exact_bid_usd) ? row.exact_bid_usd : null;
+}
+
+export function exactBidStatus(row) {
+  const signals = sifSignals(row);
+  const prices = [row.exact_bid_usd, sellerSpritePoint(row), sifFixedPoint(row), signals.cpc_raise_exact];
+  if (row.bid_status === 'bid' || prices.some(bidPoint)) return 'bid';
+  const observedEmptySifBids = signals.cpc_fixed_exact === null && signals.cpc_raise_exact === null;
+  if (row.bid_status === 'unbid' || row.unbid_after_all_tiers === true || row.all_tiers_exhausted === true ||
+      observedEmptySifBids) return 'unbid';
+  return 'unknown';
+}
+
+export function isOpportunisticTerm(query, bidStatus) {
+  return bidStatus === 'unbid' && query.trim().split(/\s+/).length >= BUSINESS_THRESHOLDS.cpc_opportunistic_min_words;
+}
+
+export function aggregatePurchaseQueries(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const key = normalizeQueryKey(row?.query);
+    if (!key) continue;
+    if (!groups.has(key)) groups.set(key, { key, query: row.query, rows: [], spellings: new Set() });
+    const group = groups.get(key);
+    group.rows.push(row);
+    group.spellings.add(row.query);
+  }
+  for (const group of groups.values()) {
+    const statuses = group.rows.map(exactBidStatus);
+    group.bid_status = statuses.includes('bid') ? 'bid' : statuses.every(s => s === 'unbid') ? 'unbid' : 'unknown';
+  }
+  return groups;
+}
+
+// Preserve the selected core of an all-unbid niche. A receipt-only caller
+// supplies its ordered queries; the selector also supplies its preferred core.
+export function partitionPurchaseQueries(groups, { preferredCore } = {}) {
+  const main = groups.filter(group => !isOpportunisticTerm(group.query, group.bid_status));
+  if (!main.length) {
+    const preferred = preferredCore && groups.filter(group => preferredCore.has(group.key));
+    const fallback = preferredCore ? groups.slice(0, 1) : groups;
+    main.push(...(preferred?.length ? preferred : fallback).slice(0, BUSINESS_THRESHOLDS.cpc_tier1_max_core_entries));
+  }
+  const retained = new Set(main.map(group => group.key));
+  return { main, opportunistic: groups.filter(group => !retained.has(group.key)) };
+}
 
 /**
-Build a Revision 59 3-Tier Progressive Bid payload from raw SIF & SellerSprite rows:
+ * Build a Revision 59 3-Tier Progressive Bid payload from raw SIF & SellerSprite rows:
  *  - Tier 1: keeps 1–3 searched mid-core purchase terms in `entries`; moves unbid 5+-word ultra-long-tail terms to `long_tail_opportunistic_terms[]`.
  *  - Tier 2: prefers SIF `cpc_fixed_exact`, automatically falling back to SIF `cpc_raise_exact` (`up_and_down`) when fixed exact is absent.
  *  - Tier 3: supports `entry_scope: 'parent_functional_proxy'` or `unbid_after_all_tiers: true`.
@@ -27,60 +91,50 @@ export function extractSifThreeTierBidPlan({
   const entries = [];
   const opportunistic = [];
   const mainQueriesMeta = [];
-  const validQueries = Array.isArray(queries) ? queries.filter(q => q && nonemptyStr(q.query)) : [];
-  const queryHasAnyBid = q => {
-    const ssExact = finite(q.ss_row?.exactPpc) ? q.ss_row.exactPpc
-      : finite(q.ss_row?.ppc?.exact?.value) ? q.ss_row.ppc.exact.value
-        : finite(q.ss_exact_usd) ? q.ss_exact_usd : null;
-    const sig = q.sif_row?.supporting_signals ?? q.sif_row ?? {};
-    const hasSif = finite(sig.cpc_fixed_exact) || finite(sig.cpc_raise_exact);
-    const effSs = (q.ss_channel === 'ss_web' && hasSif) ? null : ssExact;
-    return effSs !== null || hasSif;
-  };
-  const nonOpportunisticMainCount = validQueries.filter(q => {
-    const wc = q.query.trim().split(/\s+/).length;
-    return queryHasAnyBid(q) || (wc < BUSINESS_THRESHOLDS.cpc_opportunistic_min_words && q.is_long_tail_opportunistic !== true);
-  }).length;
+  const groups = aggregatePurchaseQueries(Array.isArray(queries) ? queries : []);
+  const partition = partitionPurchaseQueries([...groups.values()]);
+  for (const group of partition.opportunistic) {
+    opportunistic.push({
+      query: group.query.trim(),
+      volume: group.rows.find(row => finite(row.monthly_searches))?.monthly_searches ?? null,
+      note: '超长尾蓝海捡漏词（同行未单独建精准词组，不锁死主词竞价 15 分）',
+    });
+  }
+  for (const group of partition.main) {
+    const { rows } = group;
+    const queryText = group.query.trim();
+    const monthlySearches = rows.find(row => finite(row.monthly_searches))?.monthly_searches;
+    const ssRow = rows.find(row => row.ss_channel !== 'ss_web' && sellerSpritePoint(row) !== null)
+      ?? rows.find(row => sellerSpritePoint(row) !== null) ?? {};
+    const ssExact = sellerSpritePoint(ssRow);
+    const ss = ssRow.ss_row ?? ssRow;
+    const ssLow = finite(ss.minExactPpc) ? ss.minExactPpc : null;
+    const ssHigh = finite(ss.maxExactPpc) ? ss.maxExactPpc : null;
+    const ssStrategy = ssRow.ss_strategy ?? 'unspecified';
 
-  for (const q of validQueries) {
-    const queryText = q.query.trim();
-    const wordCount = queryText.split(/\s+/).length;
-    const ssExact = finite(q.ss_row?.exactPpc) ? q.ss_row.exactPpc
-      : finite(q.ss_row?.ppc?.exact?.value) ? q.ss_row.ppc.exact.value
-        : finite(q.ss_exact_usd) ? q.ss_exact_usd : null;
-    const ssLow = finite(q.ss_row?.minExactPpc) ? q.ss_row.minExactPpc : null;
-    const ssHigh = finite(q.ss_row?.maxExactPpc) ? q.ss_row.maxExactPpc : null;
-    const ssStrategy = q.ss_strategy ?? 'unspecified';
-
-    const sig = q.sif_row?.supporting_signals ?? q.sif_row ?? {};
-    const sifFixed = finite(sig.cpc_fixed_exact) ? sig.cpc_fixed_exact : null;
-    const sifFixedLow = finite(sig.cpc_fixed_exact_low) ? sig.cpc_fixed_exact_low : null;
-    const sifFixedHigh = finite(sig.cpc_fixed_exact_high) ? sig.cpc_fixed_exact_high : null;
-    const sifRaise = finite(sig.cpc_raise_exact) ? sig.cpc_raise_exact : null;
-    const sifRaiseLow = finite(sig.cpc_raise_exact_low) ? sig.cpc_raise_exact_low : null;
-    const sifRaiseHigh = finite(sig.cpc_raise_exact_high) ? sig.cpc_raise_exact_high : null;
+    const fixedRow = rows.find(row => sifFixedPoint(row) !== null) ?? {};
+    const fixed = sifSignals(fixedRow);
+    const raise = sifSignals(rows.find(row => bidPoint(sifSignals(row).cpc_raise_exact)) ?? {});
+    const sifFixed = sifFixedPoint(fixedRow);
+    const sifFixedLow = finite(fixed.cpc_fixed_exact_low) ? fixed.cpc_fixed_exact_low : null;
+    const sifFixedHigh = finite(fixed.cpc_fixed_exact_high) ? fixed.cpc_fixed_exact_high : null;
+    const sifRaise = bidPoint(raise.cpc_raise_exact) ? raise.cpc_raise_exact : null;
+    const sifRaiseLow = finite(raise.cpc_raise_exact_low) ? raise.cpc_raise_exact_low : null;
+    const sifRaiseHigh = finite(raise.cpc_raise_exact_high) ? raise.cpc_raise_exact_high : null;
 
     const hasSifTier1Or2 = sifFixed !== null || sifRaise !== null;
     // Tier 3a (`ss_web`) is strictly a fallback when Tier 1/2 lack exact bids; ignore ss_web when SIF Tier 1/2 already returned an exact point!
-    const effectiveSsExact = (q.ss_channel === 'ss_web' && hasSifTier1Or2) ? null : ssExact;
+    const effectiveSsExact = (ssRow.ss_channel === 'ss_web' && hasSifTier1Or2) ? null : ssExact;
     const hasAnyExactBid = effectiveSsExact !== null || hasSifTier1Or2;
 
-    // Tier 1: unbid 5+-word ultra-long-tail queries move to opportunistic list ONLY when >=1 other main entry remains
-    // (if the sole 5-word main query is unbid across all tiers, keep it in entries so scoring resolves 0/15 honestly).
-    if (!hasAnyExactBid && (wordCount >= BUSINESS_THRESHOLDS.cpc_opportunistic_min_words || q.is_long_tail_opportunistic === true) && nonOpportunisticMainCount >= 1) {
-      opportunistic.push({
-        query: queryText,
-        volume: finite(q.monthly_searches) ? q.monthly_searches : null,
-        note: '超长尾蓝海捡漏词（同行未单独建精准词组，不锁死主词竞价 15 分）',
-      });
-      continue;
-    }
+    const exhausted = rows.some(row => (row.unbid_after_all_tiers === true || row.all_tiers_exhausted === true) &&
+      (group.bid_status === 'unbid' || exactBidStatus(row) === 'bid'));
 
     const entry = {
       query: queryText,
-      ...(finite(q.monthly_searches) && volume_period ? {
+      ...(finite(monthlySearches) && volume_period ? {
         volume: {
-          value: q.monthly_searches,
+          value: monthlySearches,
           unit: 'searches_per_month',
           period: volume_period,
           evidence,
@@ -92,7 +146,7 @@ export function extractSifThreeTierBidPlan({
         unit: 'USD',
         match_type: 'exact',
         strategy: ssStrategy,
-        ...(q.ss_channel ? { channel: q.ss_channel } : {}),
+        ...(ssRow.ss_channel ? { channel: ssRow.ss_channel } : {}),
         evidence,
       } : null,
       sif: sifFixed !== null ? {
@@ -114,13 +168,10 @@ export function extractSifThreeTierBidPlan({
         strategy: 'up_and_down',
         evidence,
       } : null,
-      ...(q.unbid_after_all_tiers === true || q.all_tiers_exhausted === true ? { all_tiers_exhausted: true } : {}),
+      ...(exhausted ? { all_tiers_exhausted: true } : {}),
     };
     entries.push(entry);
-    mainQueriesMeta.push({
-      hasAnyExactBid,
-      exhausted: q.unbid_after_all_tiers === true || q.all_tiers_exhausted === true,
-    });
+    mainQueriesMeta.push({ hasAnyExactBid, exhausted });
   }
 
   const allMainQueriesExhausted = mainQueriesMeta.length > 0 &&

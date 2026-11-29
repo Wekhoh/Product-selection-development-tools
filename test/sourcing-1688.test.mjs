@@ -411,6 +411,7 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
   const ranked = parse1688SearchRankingDecisionsResponses(offers30, [{ answers }], { requests: reqs });
   assert.equal(ranked.candidate_eliminated, false);
   assert.equal(ranked.product_status, 'retained_for_sourcing');
+  assert.equal(ranked.comparable_offers_exhausted, false);
   assert.equal(ranked.next_step, 'open_detail_pages_for_terra_hd_verification');
   assert.equal(ranked.ranked_offers.length, 30);
   assert.equal(ranked.shortlist_to_open.length, BUSINESS_THRESHOLDS.max_1688_factories_to_check);
@@ -428,6 +429,35 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
   assert.equal(allDemotedRes.candidate_eliminated, false);
   assert.equal(allDemotedRes.product_status, 'retained_for_sourcing');
   assert.equal(allDemotedRes.shortlist_to_open.length, 0);
+  const [single] = offers30;
+  const onlyFactory = [single, { ...single, offer_id: 'same-factory-second-listing' }];
+  const pages = onlyFactory.map((offer, idx) => ({
+    page: idx + 1, has_more: idx === 0, offer_ids: [offer.offer_id], receipt_ref: `synthetic-page-${idx + 1}`,
+  }));
+  const rank = (offers, searchPages, maxFactoriesToOpen = 1) => parse1688SearchRankingDecisionsResponses(offers, [{
+    answers: offers.flatMap(offer => {
+      const ids = get1688OfferRankDecisionQuestionIds(offer.offer_id);
+      return [
+        { id: ids.completeKitPredicateId, type: 'predicate', value: true },
+        { id: ids.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' },
+      ];
+    }),
+  }], { searchPages, maxFactoriesToOpen });
+  assert.equal(rank(onlyFactory, pages).comparable_offers_exhausted, true);
+  for (const [field, first, second] of [
+    ['seller_member_id', 'store-a', 'store-b'],
+    ['shop_url', 'https://store-a.1688.com', 'https://store-b.1688.com'],
+    ['company_name', 'Synthetic Store A', 'Synthetic Store B'],
+  ]) {
+    const conflicting = [{ ...single, [field]: first }, { ...onlyFactory[1], [field]: second }];
+    assert.equal(rank(conflicting, pages).comparable_offers_exhausted, false, field);
+    assert.equal(rank(conflicting, pages, 2).shortlist_to_open.length, 2, field);
+  }
+  assert.equal(rank(onlyFactory, pages.slice(0, 1)).comparable_offers_exhausted, false);
+  assert.equal(rank(onlyFactory, [pages[1]]).comparable_offers_exhausted, false);
+  assert.equal(rank(onlyFactory, [{ ...pages[0], has_more: false }]).comparable_offers_exhausted, false);
+  assert.equal(rank([single, { ...onlyFactory[1], factory_id: 'other-factory' }], pages).comparable_offers_exhausted, false);
+  assert.equal(rank([single, { ...onlyFactory[1], factory_id: null }], pages).comparable_offers_exhausted, false);
   assert.equal(allDemotedRes.next_step, 'refine_1688_search_or_manual_review');
 
   const handoff = prepare1688DetailVerificationHandoff({

@@ -4,6 +4,9 @@
  * Purely diagnostic anti-convergence reporting — NEVER imposes artificial category or source quotas.
  */
 import { validEvidenceDate } from './observations.mjs';
+import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+
+const EXTERNAL_RECEIPT_PROVIDERS = Object.freeze(['exa', 'openai_web_search', 'local_browser']);
 
 export const OPPORTUNITY_TYPES = Object.freeze([
   'growth',
@@ -27,8 +30,67 @@ export const DISCOVERY_ROUTES = Object.freeze([
 ]);
 
 export const DISCOVERY_CHANNELS = Object.freeze({
+  ss_boutique_storefront_mining: Object.freeze({
+    channel_id: 'ss_boutique_storefront_mining',
+    direction: 2,
+    label: 'Boutique Multi-Product Storefront Mining',
+    route: 'in_site_product_market',
+    entry_group: 'in_site',
+    provider: 'sellersprite',
+    tool_hint: 'Paginate parent listings and verify organic breakout sales with SIF. Trial observations only.',
+    trial_baseline: Object.freeze({
+      min_parents: BUSINESS_THRESHOLDS.boutique_storefront_min_parents,
+      max_parents: BUSINESS_THRESHOLDS.boutique_storefront_max_parents,
+      min_active_share: BUSINESS_THRESHOLDS.boutique_storefront_min_active_share,
+      min_monthly_revenue_usd: BUSINESS_THRESHOLDS.boutique_storefront_min_monthly_revenue_usd,
+      breakout_max_age_days: BUSINESS_THRESHOLDS.boutique_breakout_max_age_days,
+      breakout_min_price_usd: BUSINESS_THRESHOLDS.boutique_breakout_min_price_usd,
+      breakout_min_monthly_revenue_usd: BUSINESS_THRESHOLDS.boutique_breakout_min_monthly_revenue_usd,
+    }),
+    non_keyword_origin: true,
+    default_opportunity_types: Object.freeze(['steady', 'growth']),
+  }),
+  '1688_rising_potential_lists': Object.freeze({
+    channel_id: '1688_rising_potential_lists',
+    direction: 4,
+    label: '1688 Domestic Rising & Potential Lists',
+    route: 'supply_factory_cold_start',
+    entry_group: 'factory_catalog',
+    provider: '1688_browser',
+    ranking_kinds: Object.freeze(['domestic_rising', 'new_arrival', 'potential_sourcing', 'source_factory_new_release']),
+    tool_hint: 'Domestic trend, sourcing and factory new-release rankings',
+    non_keyword_origin: true,
+    default_opportunity_types: Object.freeze(['growth', 'supply_gap']),
+  }),
+  crowdfunding_kickstarter_indiegogo: Object.freeze({
+    channel_id: 'crowdfunding_kickstarter_indiegogo',
+    direction: 5,
+    label: 'Kickstarter & Indiegogo Funded Physical Rewards',
+    route: 'social_cross_platform',
+    entry_group: 'social',
+    provider: 'exa',
+    receipt_providers: EXTERNAL_RECEIPT_PROVIDERS,
+    tool_hint: 'Funded physical early-bird rewards on Kickstarter or Indiegogo',
+    non_keyword_origin: true,
+    default_opportunity_types: Object.freeze(['growth', 'supply_gap']),
+  }),
+  flagship_companion_accessories: Object.freeze({
+    channel_id: 'flagship_companion_accessories',
+    direction: 5,
+    label: 'Flagship Companion Accessories',
+    route: 'social_cross_platform',
+    entry_group: 'social',
+    provider: 'exa',
+    receipt_providers: Object.freeze([...EXTERNAL_RECEIPT_PROVIDERS, 'sellersprite', 'sif']),
+    minimum_reference_price_usd: BUSINESS_THRESHOLDS.minimum_reference_price_usd,
+    tool_hint: 'Real accessory query tables, with third-party marks excluded from the product and packaging',
+    non_keyword_origin: false,
+    default_opportunity_types: Object.freeze(['steady', 'supply_gap']),
+  }),
   reddit: Object.freeze({
     channel_id: 'reddit',
+    direction: 5,
+    receipt_providers: EXTERNAL_RECEIPT_PROVIDERS,
     label: 'Reddit Niche Communities',
     route: 'social_cross_platform',
     entry_group: 'social',
@@ -39,6 +101,8 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   pinterest: Object.freeze({
     channel_id: 'pinterest',
+    direction: 5,
+    receipt_providers: EXTERNAL_RECEIPT_PROVIDERS,
     label: 'Pinterest Visual & DIY Trends',
     route: 'social_cross_platform',
     entry_group: 'social',
@@ -61,6 +125,8 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   etsy: Object.freeze({
     channel_id: 'etsy',
+    direction: 5,
+    receipt_providers: EXTERNAL_RECEIPT_PROVIDERS,
     label: 'Etsy Specialty & Handmade Demand',
     route: 'social_cross_platform',
     entry_group: 'social',
@@ -71,6 +137,8 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   youtube: Object.freeze({
     channel_id: 'youtube',
+    direction: 5,
+    receipt_providers: EXTERNAL_RECEIPT_PROVIDERS,
     label: 'YouTube Gear, Workflow & DIY Reviews',
     route: 'social_cross_platform',
     entry_group: 'social',
@@ -81,6 +149,8 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   specialist_forums_catalogs: Object.freeze({
     channel_id: 'specialist_forums_catalogs',
+    direction: 5,
+    receipt_providers: EXTERNAL_RECEIPT_PROVIDERS,
     label: 'Specialist Vertical Forums & Catalogs',
     route: 'social_cross_platform',
     entry_group: 'social',
@@ -91,6 +161,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   google_trends: Object.freeze({
     channel_id: 'google_trends',
+    direction: 1,
     label: 'Google Trends (Web + Shopping 5-Yr)',
     route: 'demand_signals_trends',
     entry_group: 'trends',
@@ -101,6 +172,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   '1688_factory_cold_start': Object.freeze({
     channel_id: '1688_factory_cold_start',
+    direction: 4,
     label: '1688 Source Factory Cold Start',
     route: 'supply_factory_cold_start',
     entry_group: 'factory_catalog',
@@ -111,6 +183,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   ss_supply_gap_low_rating: Object.freeze({
     channel_id: 'ss_supply_gap_low_rating',
+    direction: 3,
     label: 'SellerSprite Low-Rating High-Sales Pain-Point Screen',
     route: 'in_site_product_market',
     entry_group: 'in_site',
@@ -121,6 +194,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   ss_supply_gap_fbm_low_lqs: Object.freeze({
     channel_id: 'ss_supply_gap_fbm_low_lqs',
+    direction: 3,
     label: 'SellerSprite FBM High-Sales / Low-LQS Mismatch Screen',
     route: 'in_site_product_market',
     entry_group: 'in_site',
@@ -131,6 +205,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   amz_opportunity_explorer: Object.freeze({
     channel_id: 'amz_opportunity_explorer',
+    direction: 3,
     label: 'Amazon Opportunity Explorer / Category Demand Report',
     route: 'in_site_product_market',
     entry_group: 'in_site',
@@ -141,6 +216,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   ss_category_steady: Object.freeze({
     channel_id: 'ss_category_steady',
+    direction: 3,
     label: 'SellerSprite Steady Category / Leaf BSR Sweep',
     route: 'in_site_product_market',
     entry_group: 'in_site',
@@ -151,6 +227,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   ss_related_expansion: Object.freeze({
     channel_id: 'ss_related_expansion',
+    direction: 1,
     label: 'SellerSprite Sourced Competitor & Related Expansion',
     route: 'competitor_keyword_expansion',
     entry_group: 'in_site',
@@ -161,6 +238,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   sif_root_opportunities: Object.freeze({
     channel_id: 'sif_root_opportunities',
+    direction: 1,
     label: 'SIF Root & Keyword Opportunity Screen',
     route: 'competitor_keyword_expansion',
     entry_group: 'in_site',
@@ -171,6 +249,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   keyword_library: Object.freeze({
     channel_id: 'keyword_library',
+    direction: 1,
     label: 'Keyword Libraries & Demand Records',
     route: 'competitor_keyword_expansion',
     entry_group: 'in_site',
@@ -181,6 +260,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   ss_aba_six_modes: Object.freeze({
     channel_id: 'ss_aba_six_modes',
+    direction: 1,
     label: 'SellerSprite ABA 6-Mode Rank/Surge/Longtail Screen',
     route: 'demand_signals_trends',
     entry_group: 'in_site',
@@ -191,6 +271,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   ss_title_density_gap: Object.freeze({
     channel_id: 'ss_title_density_gap',
+    direction: 1,
     label: 'SellerSprite Keyword Title-Density Supply Gap',
     route: 'competitor_keyword_expansion',
     entry_group: 'in_site',
@@ -201,6 +282,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   ss_newcomer_low_review: Object.freeze({
     channel_id: 'ss_newcomer_low_review',
+    direction: 3,
     label: 'SellerSprite <90d Low-Review High-Sales Newcomer Screen',
     route: 'in_site_product_market',
     entry_group: 'in_site',
@@ -211,6 +293,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   ss_us_seller_high_ticket: Object.freeze({
     channel_id: 'ss_us_seller_high_ticket',
+    direction: 3,
     label: 'SellerSprite US-Seller High-Ticket Arbitrage Screen',
     route: 'in_site_product_market',
     entry_group: 'in_site',
@@ -221,6 +304,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
   }),
   ss_whitehat_launchpad_storefront: Object.freeze({
     channel_id: 'ss_whitehat_launchpad_storefront',
+    direction: 2,
     label: 'White-Hat Successful Newcomer Seller Storefront Mining',
     route: 'in_site_product_market',
     entry_group: 'in_site',
@@ -245,6 +329,11 @@ export const DISCOVERY_CHANNELS = Object.freeze({
 });
 
 const CHANNEL_ALIASES = Object.freeze({
+  boutique_storefront: 'ss_boutique_storefront_mining',
+  '1688_domestic_rising': '1688_rising_potential_lists',
+  kickstarter: 'crowdfunding_kickstarter_indiegogo',
+  indiegogo: 'crowdfunding_kickstarter_indiegogo',
+  flagship_accessories: 'flagship_companion_accessories',
   x: 'x_twitter',
   twitter: 'x_twitter',
   'x/twitter': 'x_twitter',
@@ -293,18 +382,21 @@ export function resolveChannelMeta(sourceChannel, explicitRoute = null, explicit
   const norm = raw.toLowerCase().replace(/\s+/g, '_');
   const directKey = Object.hasOwn(DISCOVERY_CHANNELS, norm)
     ? norm
-    : (CHANNEL_ALIASES[norm] ?? null);
+    : (Object.hasOwn(CHANNEL_ALIASES, norm) ? CHANNEL_ALIASES[norm] : null);
 
   if (directKey) {
     const ch = DISCOVERY_CHANNELS[directKey];
     return {
       channel_id: ch.channel_id,
+      direction: ch.direction ?? null,
       route: explicitRoute && DISCOVERY_ROUTES.includes(explicitRoute) ? explicitRoute : ch.route,
       entry_group: explicitEntryGroup && String(explicitEntryGroup).trim() ? String(explicitEntryGroup).trim() : ch.entry_group,
       provider: ch.provider,
+      ...(ch.receipt_providers ? { receipt_providers: ch.receipt_providers } : {}),
       non_keyword_origin: ch.non_keyword_origin,
       known_channel: true,
-      ...(ch.retired === true ? { retired: true, active: false } : {}),
+      ...(ch.active === false ? { active: false } : {}),
+      ...(ch.retired === true ? { retired: true } : {}),
     };
   }
 
@@ -671,11 +763,14 @@ export function planDiscoveryBatch(store, {
     },
     recommended_channels: selected.map(ch => ({
       channel_id: ch.channel_id,
+      direction: ch.direction ?? null,
+      ...(ch.trial_baseline ? { trial_baseline: ch.trial_baseline } : {}),
       label: ch.label,
       route: ch.route,
       entry_group: ch.entry_group,
       station_origin: ch.station_origin,
       provider: ch.provider,
+      ...(ch.receipt_providers ? { receipt_providers: ch.receipt_providers } : {}),
       tool_hint: ch.tool_hint,
       non_keyword_origin: ch.non_keyword_origin,
       target_opportunity_types: [...ch.default_opportunity_types],

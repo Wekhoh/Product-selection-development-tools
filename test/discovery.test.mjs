@@ -3,6 +3,28 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { attachDiscovery, prepareDiscovery } from '../src/discovery.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
+import { DISCOVERY_CHANNELS, resolveChannelMeta } from '../src/discovery-channels.mjs';
+
+test('all active intake channels resolve to their specified direction and observation policy', () => {
+  const active = Object.values(DISCOVERY_CHANNELS).filter(channel => channel.active !== false);
+  assert.equal(active.length, 23);
+  assert.deepEqual([1, 2, 3, 4, 5].map(id => active.filter(c => c.direction === id).length), [6, 2, 6, 2, 7]);
+  for (const channel of active) {
+    assert.equal(resolveChannelMeta(channel.channel_id).direction, channel.direction);
+    if (channel.direction === 5) {
+      const expected = ['exa', 'openai_web_search', 'local_browser'];
+      if (channel.channel_id === 'flagship_companion_accessories') expected.push('sellersprite', 'sif');
+      assert.deepEqual(channel.receipt_providers, expected);
+    }
+  }
+  assert.equal(resolveChannelMeta('kickstarter').channel_id, 'crowdfunding_kickstarter_indiegogo');
+  assert.equal(resolveChannelMeta('indiegogo').direction, 5);
+  assert.equal(resolveChannelMeta('1688_domestic_rising').direction, 4);
+  assert.deepEqual(DISCOVERY_CHANNELS.ss_boutique_storefront_mining.trial_baseline, {
+    min_parents: 5, max_parents: 50, min_active_share: 0.5, min_monthly_revenue_usd: 30000,
+    breakout_max_age_days: 180, breakout_min_price_usd: 30, breakout_min_monthly_revenue_usd: 5000,
+  });
+});
 
 const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-discovery.json', import.meta.url), 'utf8'));
 const batchFixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.json', import.meta.url), 'utf8'));

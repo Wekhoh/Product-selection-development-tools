@@ -1,0 +1,159 @@
+import { canonicalJson, sha256Hex } from '../utils/objects.mjs';
+
+function normalizedUserContent(message) {
+  if (message?.role !== 'user' || !Array.isArray(message.content)) return message;
+  const content = message.content.map(part => {
+    if (part.type !== 'input_text' || typeof part.text !== 'string') return part;
+    const first = part.text.trimStart()[0];
+    if (first !== '{' && first !== '[') return part;
+    try {
+      return { ...part, text: canonicalJson(JSON.parse(part.text)) };
+    } catch {
+      // Some builders append a verbatim source excerpt after a JSON header.
+      return part;
+    }
+  });
+  return { ...message, content };
+}
+
+export function workflowScope(input) {
+  const target = input?.target_spec ?? input?.form_spec ?? input?.form;
+  return {
+    wave_id: input?.wave_id,
+    form_id: input?.form_id ?? input?.candidate_id ?? target?.form_id,
+    spec_version: input?.spec_version ?? input?.target_spec_version ?? target?.spec_version,
+    spec_sha256: input?.spec_sha256 ?? input?.target_spec_sha256 ?? input?.form_spec_sha256 ?? target?.spec_sha256,
+  };
+}
+
+export function acceptsUnversionedWorkflow(input) {
+  const { spec_version, spec_sha256 } = workflowScope(input);
+  return (spec_version == null || spec_version === 1) && spec_sha256 == null;
+}
+
+// A legacy wire-only id is also conclusive when the original user payload
+// explicitly identifies this revision. Only the subject can attest its scope.
+export function legacyWireBindsWorkflow(input, request) {
+  if (acceptsUnversionedWorkflow(input)) return true;
+  const wanted = workflowScope(input);
+  const messages = Array.isArray(request?.input) ? request.input : [];
+  return messages.some(message => message.role === 'user' && Array.isArray(message.content) &&
+    message.content.some(part => {
+      let payload = part.type === 'input_json' ? part.data : null;
+      if (part.type === 'input_text') {
+        try { payload = JSON.parse(part.text); } catch { return false; }
+      }
+      if (!payload) return false;
+      const bound = workflowScope(payload);
+      return bound.form_id === wanted.form_id && bound.spec_version === wanted.spec_version &&
+        bound.spec_sha256 === wanted.spec_sha256;
+    }));
+}
+
+export function sameWorkflowScope(first, second) {
+  return canonicalJson(workflowScope(first)) === canonicalJson(workflowScope(second));
+}
+
+export function batchNeverDispatched(row, manifest = row?.batch_manifest) {
+  return Boolean(row && ['rejected', 'failed_known'].includes(row.status) &&
+    (row.confirmed_zero_charge === true || row.confirmed_zero_charge === 1) &&
+    !row.provider_response_id && !manifest?.batch_post_sha256);
+}
+
+// Transport switches do not create a new business request. Wire arrays
+// retain their order because changing image tiles changes the question.
+export function workflowLogicalRequestId(task, input, request, accountScope = 'openai-default') {
+  const { background, ...content } = request;
+  if (Array.isArray(content.input)) content.input = content.input.map(normalizedUserContent);
+  return 'wf:' + task + ':' + sha256Hex(canonicalJson([accountScope, workflowScope(input), content]));
+}
+
+export function findWorkflowAttempt({ ledger, accountScope, task, input, request, legacyIds = [], recoveryAttemptId }) {
+  const logicalRequestId = workflowLogicalRequestId(task, input, request, accountScope);
+  const knownIds = [logicalRequestId];
+  if (legacyWireBindsWorkflow(input, request)) {
+    knownIds.push(...legacyIds);
+    if (!Array.isArray(request.questions)) {
+      const legacyRequest = task === 'rights-prescreen' ? { ...request, background: true } : request;
+      for (const background of [false, true]) {
+        for (const cleanup of [false, true]) {
+          knownIds.push('cli-task-' + sha256Hex(canonicalJson([accountScope, task, legacyRequest, background, cleanup])));
+        }
+      }
+    }
+  }
+  if (recoveryAttemptId) {
+    const prior = ledger.getAttemptById(recoveryAttemptId, { accountScope });
+    if (!prior || !knownIds.includes(prior.logical_request_id)) throw new TypeError('原请求与此任务输入不匹配，无法恢复。');
+    return { logicalRequestId, prior };
+  }
+  for (const id of knownIds) {
+    const prior = ledger.getAttemptByLogicalId(id, { accountScope });
+    if (prior) return { logicalRequestId, prior };
+  }
+  return { logicalRequestId, prior: null };
+}
+
+function existingOutcome(row, client, request, policy) {
+  const ref = {
+    attempt_id: row.attempt_id,
+    logical_request_id: row.logical_request_id,
+    provider_response_id: row.provider_response_id,
+  };
+  if (row.status === 'completed' && ['usable', 'refused'].includes(row.content_status)) {
+    return client.replayWorkflowReceipt(row.attempt_id, request, policy);
+  }
+  if (!['in_progress', 'pending_recovery'].includes(row.status)) {
+    return { ...ref, status: row.status, usable: false, content_status: row.content_status ?? 'invalid' };
+  }
+  // The Decisions create contract has no supported GET-by-decision-ID route.
+  // A queued or ambiguously billed decision stays bound to its original attempt.
+  if (!row.provider_response_id || row.endpoint === '/v1/decisions') {
+    return {
+      ...ref,
+      status: 'pending_recovery',
+      usable: false,
+      fenced: true,
+      reason: row.provider_response_id ? 'decision_requires_reconciliation' : 'missing_provider_response_id',
+    };
+  }
+  const recoveryPolicy = { ...policy, readOnlyRecovery: true, deleteAfterPersist: false, attemptId: row.attempt_id };
+  if (row.background_mode) return client.pollBackgroundResponse(recoveryPolicy);
+  return client.recoverPendingResponse(row.attempt_id, recoveryPolicy).then(recovery =>
+    recovery.response ?? { ...ref, status: recovery.status, usable: false, fenced: recovery.fenced });
+}
+
+export async function executeIdempotentTask({
+  client, task, input, request, policy = {}, legacyIds = [], recoveryAttemptId = null,
+}) {
+  const ledger = policy.ledger ?? client.ledger;
+  const accountScope = policy.accountScope ?? policy.account_scope ?? client.defaultAccountScope;
+  const { logicalRequestId, prior } = findWorkflowAttempt({
+    ledger, accountScope, task, input, request, legacyIds, recoveryAttemptId,
+  });
+  if (prior) return existingOutcome(prior, client, request, policy);
+  const dispatchPolicy = { ...policy, accountScope, logicalRequestId, maxRetries: 0 };
+  try {
+    return Array.isArray(request.questions)
+      ? await client.createDecision(request, dispatchPolicy)
+      : await client.createResponse(request, dispatchPolicy);
+  } catch (error) {
+    // Two workers can both see no row before one wins the SQLite reservation.
+    if (!['DUPLICATE_LOGICAL_REQUEST', 'PAYLOAD_HASH_MISMATCH'].includes(error.code)) throw error;
+    const winner = ledger.getAttemptByLogicalId(logicalRequestId, { accountScope });
+    if (!winner) throw error;
+    return existingOutcome(winner, client, request, policy);
+  }
+}
+
+// Reserve in the existing api_request_ledger. Only an allowed reservation can
+// dispatch. Reusing a withheld result requires its referenced local artifact.
+export function reserveExternalLookup(store, spec) {
+  if (!['sellersprite', 'sif'].includes(spec.provider)) throw new TypeError('Expected SellerSprite or SIF.');
+  const reservation = store.reserveRequestAttempt({ ...spec, reuse_completed: true });
+  if (reservation.reused && reservation.payload == null) {
+    const reason = reservation.raw_artifact_path ? 'local_artifact_required' : 'completed_payload_unavailable';
+    return { ...reservation, reused: false, reason };
+  }
+  return reservation;
+}

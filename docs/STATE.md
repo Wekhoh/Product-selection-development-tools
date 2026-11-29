@@ -6,7 +6,13 @@ Updated: 2026-11-29. Single maintained task and recovery record. Active business
 
 ## Current assignment and ownership
 
-**Current handoff (2026-11-29).** Slice 1 on `feat/waiting-reservoir-slice1` follows Slice 0 (`8357c4b`, PR #64). The independent review of `44ba663` and the owner's two-bucket decision are complete. The 13 approved fixes bind selection, investigation, replay and report delivery to the correct [candidate specification](../src/candidate-specification.mjs), preserve supported product-wide bans and resolve the primary budget ledger directly from Git worktree files. Synthetic SQLite and CLI cases reproduced the defects before implementation. Offline acceptance passed all 438 tests with zero skips, including the tightened store and pipeline line ceilings. Gemini owns the publication handoff. Real-card acceptance and the local pruning command are scheduled for Slice 3.
+**Current handoff (2026-11-29).** Slice 2 on `feat/five-directions-and-idempotent-tasks-slice2` starts at `dd79b52` (Slice 1, PR #65). The 23 discovery entries feed five directions. After the single independent review, the owner approved 12 findings across four defect classes. The first implementation is `11ce4c3`. The follow-up binds Terra, CLI and Batch work to the same specification and evidence, aggregates SIF and SellerSprite bids before routing purchase terms, and requires positive identity evidence for products and factories. Channel admission distinguishes provenance from quoted buyer text.
+
+Batch JSONL, the companion and SQLite share scrubbed evidence. An existing single-task receipt can fulfill a Batch line locally. A mixed batch submits only the remaining lines. For a historical batch without saved inputs, an operator can supply the original companion to `openai-batch-poll --batch-id <id> --workflow-manifest <file> --download-output`. Recovery verifies the submitted wire digest and custom IDs before preserving the binding for future polls. Stored Responses recover by GET. Ambiguous Decisions await reconciliation. Pending remote cleanup permits local replay of verified content.
+
+Offline acceptance passed all 468 tests with zero skips. The shrink-only ceilings now match 5,751 lines in the HTTP client, 6,068 in the budget ledger and 6,061 in the pipeline. Gemini owns the local-branch handoff. Slice 3 owns the receipt-derived gates, real-card acceptance and the reference-verified local pruning command.
+
+**Slice 1 baseline.** The 13 owner-approved fixes bind selection, investigation, replay and report delivery to the correct [candidate specification](../src/candidate-specification.mjs), preserve supported product-wide bans and find the primary budget ledger from Git worktree files. Its offline acceptance passed 438 tests.
 
 **2026-11-26..27 Optimization Cycle (Matt Pocock + Poteto + 1-Round `GPT-6.2 Astra max` Review + Zero-Edit Owner Two-Bucket Approval Gate + GitHub Issues/PR Loop):**
 

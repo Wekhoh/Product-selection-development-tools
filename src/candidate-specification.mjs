@@ -1,6 +1,21 @@
-import { canonicalJson, sha256Hex } from './utils/objects.mjs';
+import { assertPlainObject, canonicalJson, sha256Hex } from './utils/objects.mjs';
 
 export const LIFECYCLE_DEFERRAL_REASON = 'Synchronized from SQLite lifecycle_status: deferred.';
+
+function substantiveAttribute(value) {
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0;
+  return value != null && typeof value === 'object' && Object.values(value).some(substantiveAttribute);
+}
+
+export function reservoirPhysicalIdentity(spec) {
+  assertPlainObject(spec, 'physical_spec');
+  const { color, ...physical } = spec;
+  if (!substantiveAttribute(physical)) {
+    throw new TypeError('Supply a substantive physical attribute or an independent specification identifier.');
+  }
+  return canonicalJson(physical);
+}
 
 export function specificationSha256(form) {
   return sha256Hex(canonicalJson({

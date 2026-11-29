@@ -17,6 +17,13 @@ export function hasPersistedBackgroundTerminal(attempt) {
     attempt.raw_receipt_sha256 && Number.isSafeInteger(attempt.usage_cost_micros));
 }
 
+export function workflowProgressDiagnostic(source) {
+  const error = source?.progress_error;
+  if (error?.code !== 'BACKGROUND_PROGRESS_FILE_WRITE_FAILED') return {};
+  const ioCode = typeof error.io_code === 'string' && /^[A-Z_]{2,40}$/.test(error.io_code) ? error.io_code : null;
+  return { progress_error: { code: error.code, io_code: ioCode } };
+}
+
 export function getWebSearchActions(response) {
   const seen = new Set();
   const actions = [];
