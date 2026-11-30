@@ -18,6 +18,7 @@ import { scoreBatch } from '../src/scoring.mjs';
 import { buildEvergreen2027OffPeakEconomics } from '../src/raw-ingest.mjs';
 import {
   DEFAULT_R59_UI_READBACK,
+  TINY_PNG_B64,
   REPO_ROOT,
   loadR59Profile,
   loadSyntheticBatch,
@@ -326,7 +327,9 @@ test('assemble-live-batch writes a redacted receipt that can atomically deliver 
         saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }], grade_or_material: 'A' };
       store.upsertCandidateForm(original);
       const { form } = store.upsertCandidateForm({ ...original, grade_or_material: 'B' });
+      writeFileSync(join(dir, 'kit.png'), Buffer.from(TINY_PNG_B64, 'base64'));
       const quote = { quote_id: 'syn-quote', factory_id: 'syn-factory', unit_price_cny: 8.317 * 7.2, fx_cny_per_usd: 7.2,
+        redacted_screenshot_path: 'kit.png',
         pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1 }, raw_readback_ref: 'syn-readback',
         ui_readback: DEFAULT_R59_UI_READBACK, vision_inspection: { spec_match_verdict: 'match', component_gaps: [] } };
       const evidence = selectionEvidenceFixture({ dir, form, candidate });
@@ -4210,16 +4213,17 @@ test('prune-local protects state, historical receipts, linked evidence and the l
     }
     const stored = saveReceipt('stored'), reported = saveReceipt('reported'), orphan = saveReceipt('orphan');
     const retainedId = '01234567-89ab-4cde-8fab-0123456789ab';
+    const productImage = save('captures/selected-sku.webp'), quoteImage = save('captures/factory quote.webp');
     const protectedPaths = [
       save('secrets/one'), save('state/CANDIDATE-PROGRESS.md'), save('state/OWNER-OPERATING-NOTES.md'),
       save('trials/20261118-r57-closure/proof'), save('trials/20261116-next-cards/new-request-log.json'),
       save('trials/20261115-next-cards/request-recovery.json'), save('trials/demo/raw/with spaces.png'),
       save('trials/demo/cited.txt'), save('trials/last/report/index.html'),
-      save('trials/last/report/result.json', JSON.stringify({ candidates: [{ evidence_review: { receipt_sha256: reported.hash } }] })),
-      save('trials/last/report/receipt.json', JSON.stringify({ private_retained_ref: 'codex-retained:' + retainedId })),
+      save('trials/last/report/result.json', JSON.stringify({ candidates: [{ image: productImage, evidence_review: { receipt_sha256: reported.hash } }] })),
+      save('trials/last/report/receipt.json', JSON.stringify({ image: quoteImage, private_retained_ref: 'codex-retained:' + retainedId })),
       save('trials/last/report/attachment.png'), stored.path, reported.path,
       save(`${receiptDir}/retained/retained-${retainedId}.meta.json`), save(`${receiptDir}/retained/retained-${retainedId}.bin`),
-      save('trials/demo/a documented file.png'),
+      productImage, quoteImage, save('trials/demo/a documented file.png'),
     ];
     const history = save('trials/old/investigate.mjs');
     const temp = save('trials/old/.index.html.00000000-0000-4000-8000-000000000001.tmp', '');

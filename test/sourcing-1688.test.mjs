@@ -49,6 +49,7 @@ import {
   DEFAULT_R59_UI_READBACK,
   REPO_ROOT,
   STAGE4_AS_OF_DATE,
+  SYNTHETIC_QUOTE_IMAGE,
   TINY_PNG_B64,
   TINY_PNG_DATA_URI,
   loadR59Profile,
@@ -65,6 +66,7 @@ const synthBatch = loadSyntheticBatch();
 
 const syntheticKitQuote = {
   quote_id: 'synthetic-kit', form_id: 'synthetic-form', unit_price_cny: 25,
+  redacted_screenshot_path: SYNTHETIC_QUOTE_IMAGE,
   observed_at: '2026-11-28', raw_readback_ref: 'synthetic-readback',
   pkg: { length_cm: 12, width_cm: 10, height_cm: 8, unit_weight_kg: 1 },
   ui_readback: DEFAULT_R59_UI_READBACK, vision_inspection: { spec_match_verdict: 'match', component_gaps: [] },
@@ -74,6 +76,13 @@ test('Live 1688 quotes count complete sets only with page and kit evidence', () 
   const raw = syntheticKitQuote;
   const facts = q => [q.quote_status, q.actual_complete_sets];
   assert.deepEqual(facts(normalizeCanonical1688QuoteInput(raw)), ['verified', 100]);
+  for (const image of [
+    { redacted_screenshot_path: null },
+    { redacted_screenshot_path: 'absent.png', redacted_webp_sha256: 'ab'.repeat(32) },
+    { redacted_webp_sha256: 'ab'.repeat(32) },
+  ]) {
+    assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...raw, ...image })), ['pending', 0]);
+  }
   for (const field of Object.keys(DEFAULT_R59_UI_READBACK)) {
     const ui = { ...DEFAULT_R59_UI_READBACK };
     delete ui[field];
@@ -100,9 +109,9 @@ test('Live 1688 quotes count complete sets only with page and kit evidence', () 
   assert.deepEqual(facts(normalizeCanonical1688QuoteInput(receipt)), ['pending', 0], 'A historical screenshot digest cannot replace a kit inspection');
   assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...receipt, redacted_webp_sha256: null })), ['pending', 0]);
   assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...receipt, vision_inspection_missing: true })), ['pending', 0]);
-  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({
-    ...receipt, vision_inspection: { spec_match_verdict: 'mismatch', component_gaps: [] },
-  })), ['rejected_spec', 0]);
+  const mismatch = { spec_match_verdict: 'mismatch', component_gaps: [] };
+  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...raw, vision_inspection: mismatch })), ['rejected_spec', 0]);
+  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...receipt, vision_inspection: mismatch })), ['pending', 0]);
 });
 
 test('An unverified historical quote may have unknown packaging', () => {
@@ -137,10 +146,15 @@ test('A Terra exhibit belongs to the inspected factory offer and current form', 
   });
   const receipt = { task: '1688-vision', status: 'ready', content_status: 'usable', result,
     workflow_request_id: workflowLogicalRequestId('1688-vision', prepared.input, prepared.request) };
-  const raw = { ...syntheticKitQuote, offer_id: offer, vision_receipt: { input, receipt } };
+  const raw = { ...syntheticKitQuote, offer_id: offer, redacted_screenshot_path: null, vision_receipt: { input, receipt } };
   const saved = normalizeCanonical1688QuoteInput(raw);
   assert.deepEqual(saved.vision_inspection.component_gaps, ['Unconfirmed accessory']);
   assert.equal(saved.actual_complete_sets, 0);
+  const complete = { ...receipt, result: parse1688VisionInspectResult({
+    ...result.output, spec_match_verdict: 'exact_match', component_gaps: [], wangwang_questions: [],
+  }) };
+  const covered = normalizeCanonical1688QuoteInput({ ...raw, vision_receipt: { input, receipt: complete } });
+  assert.deepEqual([covered.quote_status, covered.actual_complete_sets], ['verified', 100]);
   for (const change of [{ offer_id: 'another-offer' }, { form_id: 'another-form' }, { spec_version: 2 }]) {
     const other = normalizeCanonical1688QuoteInput({ ...raw, ...change });
     assert.equal(other.vision_inspection, undefined);
@@ -178,6 +192,26 @@ test('Live replay moves a preassembled margin based on a pending or unknown quot
       assert.equal(store.getQuoteById(syntheticKitQuote.quote_id).actual_complete_sets, 0);
     }
   } finally { store.close(); }
+});
+
+test('assembly admits a fourth factory only for its individually owner-entered quote', async t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  const candidate = { id: syntheticKitQuote.form_id, form: 'Synthetic kit' };
+  const quotes = Array.from({ length: 4 }, (_, i) => ({
+    ...syntheticKitQuote, quote_id: 'quote-' + i, factory_id: 'factory-' + i, fx_cny_per_usd: 7,
+  }));
+  const entry = { candidate, quotes_1688: quotes, scenario_builders: quotes.map(q => ({
+    id: q.quote_id, quote_id: q.quote_id, price_usd: 40, target_variant_asin: 'B0SYNPEER1',
+  })) };
+  const spec = { as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: [entry] };
+  const run = () => assembleAndCommitLiveBatch({ store, spec, profile: r59Profile });
+  await assert.rejects(run, /would reach 4/);
+  quotes[3].manual_owner_entry = true;
+  await run();
+  const saved = store.getQuotesForForm(candidate.id);
+  assert.equal(saved.filter(q => q.quote_status === 'verified').length, 4);
+  assert.deepEqual(saved.filter(q => q.manual_owner_entry).map(q => q.quote_id), ['quote-3']);
 });
 
 test('SQLite keeps a zero-set pending or rejected receipt separate from its 100-set order plan', () => {

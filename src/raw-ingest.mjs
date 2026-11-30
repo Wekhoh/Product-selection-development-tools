@@ -13,7 +13,7 @@ import { calculateEconomics, netReferral } from './economics.mjs';
 import { assertNoRawPii, containsSecretToken } from './contracts.mjs';
 import { analyzeMainstreamPriceBand } from './price-band.mjs';
 import { observedCategoryReturn } from './adapters/category-return.mjs';
-import { assertNoVisuallyExcludedScenarios, deriveSelectionReference, finalizeSelectionEvidence, readSelectionEvidence, verifiedSelectionQuote } from './selection-evidence.mjs';
+import { collectPrimaryContainersForChecks, assertNoVisuallyExcludedScenarios, deriveSelectionReference, finalizeSelectionEvidence, readSelectionEvidence, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { PATENT_VISUAL_VERDICTS } from './openai/patent-visual-compare.mjs';
 import {
@@ -1028,31 +1028,6 @@ function collectReferencedComparableAsinsForPricing(cand, primaryScenarios = [],
     addAsin(sc?.price_anchor?.target_variant_asin);
   }
   return refs;
-}
-
-function isCompanionHolidayPeakOnlyPeriod(p) {
-  return Array.isArray(p?.months) &&
-    p.months.length > 0 &&
-    p.months.length <= 4 &&
-    [10, 11, 12].every(m => p.months.includes(m)) &&
-    p.months.every(m => m === 10 || m === 11 || m === 12 || m === 1);
-}
-
-function collectPrimaryContainersForChecks(cand) {
-  const econ = cand?.economics;
-  if (!econ || typeof econ !== 'object') return [];
-  if (Array.isArray(econ.operating_periods) && econ.operating_periods.length > 0) {
-    // Identify primary vs companion holiday peak periods strictly by months (matching scoring.mjs), NEVER by p.id === 'peak'!
-    const nonHolidayPeriods = econ.operating_periods.filter(p => !isCompanionHolidayPeakOnlyPeriod(p));
-    const selectedPeriods = nonHolidayPeriods.length > 0 ? nonHolidayPeriods : econ.operating_periods;
-    return selectedPeriods.map(p => ({
-      container_id: p?.id ?? 'operating_period',
-      scenarios: Array.isArray(p?.scenarios) ? p.scenarios : [],
-    }));
-  }
-  return Array.isArray(econ.scenarios)
-    ? [{ container_id: 'annual', scenarios: econ.scenarios }]
-    : [];
 }
 
 function collectPrimaryScenariosForPriceCheck(cand) {
@@ -2126,7 +2101,7 @@ export function ingestTrialSpecification(spec, profile, {
       if (proof.q31 !== null) cand.selection_checks.q31_leaf_page = proof.q31;
       if (proof.q31 === false) {
         cand.newcomer_cohort.query_complete = false;
-        cand.newcomer_cohort.reason = 'Q31 缺少同一小类完整的单页 BSR Top 100 回执。';
+        cand.newcomer_cohort.reason = 'Q31 小类前 100 名单页、样本身份或月销量未核实。';
       }
       cand.metrics = { ...cand.metrics, purchase_demand_scale: proof.main && proof.peers.complete
         ? proof.demand : { ...proof.demand, value: null, supported: false, coverage_supported: false,

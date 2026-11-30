@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
 import { assembleAndCommitLiveBatch } from '../src/live-assembly.mjs';
 import { openSelectionStore } from '../src/store.mjs';
-import { makeDatedKeepaReceipt, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
+import { DEFAULT_R59_UI_READBACK, makeDatedKeepaReceipt, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
 import { preparePeerSheets } from '../src/cli/peer-visual-inputs.mjs';
 import { buildStage1DecisionsRequests, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
@@ -16,11 +16,12 @@ import { readSelectionWorkflowLine } from '../src/selection-evidence.mjs';
 const profile = JSON.parse(readFileSync('docs/design/reference-profile.r59.draft.json'));
 const template = JSON.parse(readFileSync('fixtures/synthetic-batch.json')).candidates[0];
 
-function trial(t, items, excluded = []) {
+function trial(t, items, excluded = [], referencePrice = template.screening.reference_price_usd.value) {
   const dir = mkdtempSync(join(tmpdir(), 'selection-receipts-'));
   const store = openSelectionStore(':memory:');
   t.after(() => { store.close(); rmSync(dir, { recursive: true }); });
   const candidate = structuredClone(template);
+  candidate.screening.reference_price_usd.value = referencePrice;
   const form = { form_id: candidate.id, buyer_task: 'Organize synthetic tiles', label: 'Synthetic kit',
     saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] };
   const entry = { candidate, form, ...selectionEvidenceFixture({ dir, candidate, form, items, excluded }) };
@@ -28,6 +29,84 @@ function trial(t, items, excluded = []) {
     spec: { as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: [entry] } });
   return { entry, run, dir };
 }
+
+function pricedTrial(t, items, referencePrice = items[0].price) {
+  const setup = trial(t, items, [], referencePrice);
+  const { dir, entry } = setup;
+  writeFileSync(join(dir, 'kit.png'), Buffer.from(TINY_PNG_DATA_URI.split(',')[1], 'base64'));
+  entry.quotes_1688 = [{
+    quote_id: 'complete-kit', factory_id: 'kit-factory', fx_cny_per_usd: 7.2, unit_price_cny: 54,
+    pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 2 },
+    ui_readback: DEFAULT_R59_UI_READBACK, redacted_screenshot_path: 'kit.png',
+    vision_inspection: { spec_match_verdict: 'match', component_gaps: [] },
+  }];
+  entry.scenario_builders = [{ id: 'regular', target_variant_asin: items[0].asin, quote_id: 'complete-kit' }];
+  return setup;
+}
+
+test('a factory-sized scenario keeps its package while the comparable ASIN supplies the official referral rate', async t => {
+  const { entry, run } = pricedTrial(t, [{ asin: 'B0SYNPEER1', price: 49.99, monthlySales: 100 }]);
+  const pkg = { length_in: 20, width_in: 13, height_in: 8, unit_weight_lb: 4.2 };
+  entry.quotes_1688[0].pkg = pkg;
+  Object.assign(entry.scenario_builders[0], { package_source: 'factory_quote', referral_fraction: 0.08 });
+  const card = (await run()).batch.candidates[0];
+  const [scenario] = card.economics.scenarios;
+  assert.equal(scenario.package_source, 'factory_quote');
+  assert.deepEqual(scenario.cost_ledger.pkg, pkg);
+  assert.equal(scenario.cost_ledger.lines.find(row => row.id === 'fulfillment').amount_usd.toFixed(2), '15.39');
+  assert.equal(scenario.cost_ledger.referral_terms.referral_fraction, 0.15);
+});
+
+test('routine coupons preserve the list-price FBA tier and redemption fee through assembly and scoring', async t => {
+  for (const source of ['peer', 'recipe']) {
+    const terms = { list_price_usd: 52, ongoing_coupon_usd: 4 };
+    const peer = { asin: 'B0SYNPEER1', price: 48, monthlySales: 100, ...(source === 'peer' ? terms : {}) };
+    const { entry, run } = pricedTrial(t, [peer]);
+    if (source === 'recipe') Object.assign(entry.scenario_builders[0], terms, { package_source: 'factory_quote' });
+    const { batch, scored } = await run();
+    const [sc] = batch.candidates[0].economics.scenarios;
+    for (const record of [sc, sc.cost_ledger]) {
+      assert.equal(record.list_price_usd, 52, source);
+      assert.equal(record.ongoing_coupon_usd, 4, source);
+    }
+    assert.equal(sc.price_anchor.value, 48);
+    for (const lines of [sc.cost_ledger.lines, scored.candidates[0].diagnostics.economics.scenarios[0].input.calculation.lines]) {
+      assert.equal(lines.find(row => row.id === 'fulfillment').amount_usd.toFixed(2), '7.67');
+      assert.equal(lines.find(row => row.id === 'other_applicable').amount_usd, 1.25);
+    }
+    if (source === 'peer') {
+      entry.demand_pages.pages[0].items[0].coupon_campaign_units = 50;
+      const updated = (await run()).batch.candidates[0].economics.scenarios[0].cost_ledger;
+      assert.equal(updated.coupon_campaign_units, 50);
+      assert.equal(updated.lines.find(row => row.id === 'other_applicable').amount_usd, 1.30);
+    }
+  }
+});
+
+test('the primary operating margin must cover the evidenced lower price even when the high-price kit qualifies', async t => {
+  const high = { asin: 'B0SYNPEER1', price: 49.99, monthlySales: 100 };
+  const low = { asin: 'B0SYNPEER2', price: 29.99, monthlySales: 90 };
+  const { entry, run } = pricedTrial(t, [high, low]);
+  const lowRecipe = { id: 'lower', target_variant_asin: low.asin, quote_id: 'complete-kit' };
+  for (const range of [undefined, [29.99, 49.99]]) {
+    entry.candidate.screening.reference_price_usd.supported_price_range = range;
+    const { batch, scored } = await run();
+    assert.equal(batch.candidates[0].selection_checks.price_band, true);
+    assert.equal(batch.candidates[0].selection_hold, 'pending_evidence');
+    assert.equal(scored.candidates[0].qualification.counts_toward_target, false);
+    assert.match(scored.candidates[0].qualification.reasons.join(' '), /未覆盖.*价格带下沿/);
+  }
+  entry.scenario_builders.push(lowRecipe);
+  const covered = await run();
+  assert.notEqual(covered.batch.candidates[0].selection_hold, 'pending_evidence');
+  const margins = covered.scored.candidates[0].diagnostics.economics.margin_range;
+  assert.ok(margins[0] < 0.30 && margins[1] > 0.30);
+  entry.peer_comparability_rulings = [{ scenario_id: 'lower', status: 'confirmed_excluded',
+    source: 'kit-photo', reason: 'This scenario pairs the price with a different kit.' }];
+  const invalidLow = await run();
+  assert.equal(invalidLow.batch.candidates[0].selection_hold, 'pending_evidence');
+  assert.equal(invalidLow.scored.candidates[0].qualification.counts_toward_target, false);
+});
 
 test('official assembly selects comparable ASINs from the full visual cohort and resolves mixed Batch lines by custom_id', async t => {
   const rows = Array.from({ length: 17 }, (_, i) => ({
@@ -68,6 +147,33 @@ test('Q31 keeps the whole leaf Top 100 when comparable search legitimately stops
   const skipped = (await run()).batch.candidates[0];
   assert.equal(skipped.selection_checks.q31_leaf_page, false);
   assert.equal(skipped.newcomer_cohort.query_complete, false);
+});
+
+test('Q31 verifies both newcomer sales and the family sales underlying the market median against the leaf page', async t => {
+  const { entry, run } = trial(t);
+  const cohort = entry.candidate.newcomer_cohort;
+  for (const source of [cohort.members[0], cohort.market_reference.families[0]]) {
+    const row = entry.q31_page.items.find(item => item.asin === (source.asin ?? source.family_id));
+    row.units = 1000;
+    const { batch, scored } = await run();
+    assert.equal(batch.candidates[0].selection_checks.q31_leaf_page, false);
+    assert.equal(scored.candidates[0].diagnostics.newcomers.references.sales_median, null);
+    row.units = source.units_30d.value;
+  }
+  assert.equal((await run()).batch.candidates[0].selection_checks.q31_leaf_page, true);
+});
+
+test('complete representative-variant pages retain the verified price and margin while parent demand stays unknown', async t => {
+  const { entry, run } = pricedTrial(t, [{ asin: 'B0SYNPEER1', parent: 'B0SYNPAR01',
+    price: 49.99, monthlySales: 100, monthlySalesScope: 'representative_variant' }]);
+  const { batch, scored } = await run();
+  const card = batch.candidates[0];
+  assert.equal(card.selection_checks.pagination, true);
+  assert.equal(card.metrics.purchase_demand_scale.value, null);
+  assert.equal(card.screening.reference_price_usd.value, 49.99);
+  assert.ok(scored.candidates[0].diagnostics.economics.margin_range[0] > 0);
+  entry.demand_pages.pages[0].page.hasMore = true;
+  assert.equal((await run()).batch.candidates[0].selection_checks.pagination, false);
 });
 
 test('all-young pricing uses the retained ASIN and its real observed history even before its ninetieth day', async t => {

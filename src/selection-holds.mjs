@@ -59,11 +59,16 @@ export function applySelectionHold(score, candidate) {
   const needFactory = period.screening?.conditions?.some(c => c.second_factory_quote_needed === true);
   const hold = needFactory ? 'pending_evidence' : candidate.selection_hold;
   if (!['crossing_30pct_interval', 'pending_evidence'].includes(hold) || ['excluded', 'deferred'].includes(score.queue)) return score;
+  const low = candidate.selection_checks?.uncovered_band_low_usd;
+  const qualification = { ...score.qualification, counts_toward_target: false, mode: hold };
+  if (Number.isFinite(low)) {
+    qualification.reasons = [...(qualification.reasons ?? []), `主运营期毛利场景未覆盖已核实的价格带下沿 $${low.toFixed(2)}。`];
+  }
   return {
     ...score,
     queue: 'pending',
     effective_disposition: hold,
-    qualification: { ...score.qualification, counts_toward_target: false, mode: hold },
+    qualification,
   };
 }
 

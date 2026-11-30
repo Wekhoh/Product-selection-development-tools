@@ -317,7 +317,7 @@ export class ReservoirStore {
         if (candidate.form_id && !candidate.manual_recheck_requested &&
           specificationDecision(candidate, this.#evaluationsFor(candidate.form_id)).reason) continue;
         const item = db.prepare(`UPDATE reservoir_items SET status = 'investigating', claim_sequence = ?, claim_batch_id = ?,
-          manual_recheck_requested = 0, updated_at = ? WHERE reservoir_id = ? RETURNING *`)
+          updated_at = ? WHERE reservoir_id = ? RETURNING *, manual_recheck_requested AS recheck_requested`)
           .get((last?.claim_sequence ?? 0) + 1, batchId, this.store._now(), candidate.reservoir_id);
         return { ...item, target_form: item.form_id ? this.store.getCandidateForm(item.form_id) : null };
       }

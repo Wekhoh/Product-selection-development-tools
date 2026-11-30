@@ -20,7 +20,7 @@ export class SelectionRunJournal {
 
   claims() {
     return this.db
-      .prepare('SELECT * FROM reservoir_items WHERE claim_batch_id = ? ORDER BY claim_sequence')
+      .prepare('SELECT *, manual_recheck_requested AS recheck_requested FROM reservoir_items WHERE claim_batch_id = ? ORDER BY claim_sequence')
       .all(this.batchId);
   }
 

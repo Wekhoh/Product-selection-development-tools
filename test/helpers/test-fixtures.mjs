@@ -46,8 +46,8 @@ export function loadSyntheticBatch() {
   return structuredClone(SYNTHETIC_BATCH_RAW);
 }
 
-export const TINY_PNG_B64 =
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+export const SYNTHETIC_QUOTE_IMAGE = 'fixtures/synthetic-quote.png';
+export const TINY_PNG_B64 = readFileSync(join(REPO_ROOT, SYNTHETIC_QUOTE_IMAGE)).toString('base64');
 export const TINY_PNG_DATA_URI = `data:image/png;base64,${TINY_PNG_B64}`;
 
 export function removeTemporaryFixtureDirectory(dir) {

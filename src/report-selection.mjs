@@ -77,7 +77,7 @@ export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inqui
   if (checks.pagination !== true) gaps.push('缺少连续翻页见底回执，同款总销量待核。');
   if (checks.visual_peers !== true) gaps.push('同款拼图或逐款规格比对缺回执，价格带待核。');
   if (checks.price_band === false) gaps.push('同款售价缺少可核对的价格历史，价格带待核。');
-  if (checks.q31_leaf_page === false) gaps.push('缺少小类前 100 名的完整单页，新品起步样板待核。');
+  if (checks.q31_leaf_page === false) gaps.push('小类前 100 名单页、样本身份或月销量待核，新品起步样板待补证。');
   const vision = checks.vision_status ?? (checks.vision ? 'passed' : 'missing');
   if (Object.hasOwn(visionBanners, vision)) gaps.push(visionBanners[vision]);
   if (checks.readback !== true) gaps.push('缺少 1688 页面五项回读，百套结算数量或所选规格待核。');

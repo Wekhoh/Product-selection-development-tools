@@ -10,6 +10,7 @@ import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs'
 import { runSelectionAgentLoop } from '../src/selection-agent-loop.mjs';
 import {
   DEFAULT_R59_UI_READBACK,
+  TINY_PNG_B64,
   loadR59Profile,
   loadSyntheticBatch,
   withTempDirAsync,
@@ -32,8 +33,10 @@ function investigation(store, dir, id) {
   };
   const saved = store.upsertCandidateForm(form).form;
   const proof = selectionEvidenceFixture({ dir, form: saved, candidate, asOfDate: day });
+  writeFileSync(join(dir, 'kit.png'), Buffer.from(TINY_PNG_B64, 'base64'));
   const quote = {
     quote_id: 'quote-' + id,
+    redacted_screenshot_path: 'kit.png',
     factory_id: 'factory-' + id,
     spec_variant_key: 'synthetic-rigid-kit',
     unit_price_cny: 8.317 * 7.2,
@@ -143,7 +146,7 @@ function deepReceipts(form) {
 }
 
 async function reviewed(form, dir, subject, disposition) {
-  const id = 'audit-' + form.form_id;
+  const id = 'audit-' + form.form_id + '-' + subject;
   const packet = {
     schema_version: 'evidence-review-draft-v1',
     review_id: id,
@@ -243,12 +246,12 @@ test('an empty waiting reservoir asks for a discovery wave and records exactly w
   });
 });
 
-test('an Astra dispute parks the first form and another verified specification fills the delivery slot', async () => {
+test('a patent collision and an unresolved Astra dispute leave the delivery slot for the next verified form', async () => {
   await withTempDirAsync('selection-replacement-', async dir => {
     const store = openSelectionStore(join(dir, 'blank.sqlite'));
     try {
       const investigations = {};
-      for (const [index, id] of ['first', 'second'].entries()) {
+      for (const [index, id] of ['collision', 'first', 'second'].entries()) {
         investigations[id] = investigation(store, dir, id);
         store.reservoir.upsertReservoirItem({
           wave_id: 'old',
@@ -275,22 +278,38 @@ test('an Astra dispute parks the first form and another verified specification f
         manifest: { investigations },
         testHooks: { allowTestDoubleReceipt: true },
         providers: {
-          step5: ({ form }) => deepReceipts(form),
+          step5: ({ form }) => {
+            if (form.form_id !== 'collision') return deepReceipts(form);
+            const image = 'data:image/png;base64,' + TINY_PNG_B64;
+            const input = { form_id: form.form_id, spec_sha256: form.spec_sha256, spec_version: form.spec_version,
+              product_label: form.label, target_spec: form.buyer_task, patent_id: 'USD123456S1',
+              patent_drawing_images: [image], factory_1688_images: [image] };
+            return { patents: [taskLine('patent-visual-compare', input, {
+              schema_version: 1, contract: 'DesignPatentVisualComparator', form_id: form.form_id,
+              patent_id: input.patent_id, verdict: 'high_similarity_eliminate', applies_to_target_spec: true,
+              solid_line_claimed_features_zh: '实线标出卡扣和箱体外形。', visual_similarities_zh: ['卡扣轮廓相同。'],
+              visual_differences_zh: [], actionable_conclusion_zh: '高度撞脸，淘汰此规格。',
+              disclaimer_zh: '仅为公开附图初步比对，不构成最终法律意见。',
+            })] };
+          },
           review: async ({ form, candidate }) => {
             reviews.push(form.form_id);
-            return reviewed(
-              form,
-              dir,
-              candidate.screening.reference_price_usd.target_variant_asin,
-              form.form_id === 'first' ? 'pending' : 'included',
-            );
+            const asin = candidate.screening.reference_price_usd.target_variant_asin;
+            const bundle = await reviewed(form, dir, 'peer-' + asin, 'pending');
+            if (form.form_id === 'second') {
+              bundle.rulings = [{ peer_asin: asin, status: 'confirmed_comparable', source: 'sku-photo',
+                reason: 'Confirmed the photographed kit matches.' }];
+            }
+            return bundle;
           },
         },
       };
       const result = await runSelectionAgentLoop(options);
       assert.equal(result.status, 'complete', JSON.stringify(result));
       assert.deepEqual(reviews, ['first', 'second']);
-      assert.equal(result.selection_ledger.inspected, 2);
+      assert.equal(result.selection_ledger.inspected, 3);
+      assert.equal(result.selection_ledger.dispositions.hard_excluded, 1);
+      assert.equal(store.getCalibrationTrackingForForm('collision', 1).system_verdict, 'hard_excluded');
       assert.equal(result.selection_ledger.stock_delivered, 1);
       assert.equal(result.selection_ledger.dispositions.pending_evidence, 1);
       assert.deepEqual(JSON.parse(readFileSync(join(dir, 'report', 'result.json'))).qualifying_order, ['second']);
@@ -304,6 +323,53 @@ test('an Astra dispute parks the first form and another verified specification f
       const replay = await runSelectionAgentLoop(options);
       assert.equal(replay.replayed, true);
       assert.deepEqual(reviews, ['first', 'second']);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('a named recheck of a presented owner drop survives a pause and records the new system verdict', async () => {
+  await withTempDirAsync('selection-recheck-', async dir => {
+    const store = openSelectionStore(join(dir, 'recheck.sqlite'));
+    try {
+      const id = 'rechecked-kit';
+      const entry = investigation(store, dir, id);
+      const lead = storeLead(store, id);
+      const options = {
+        store, profile: loadR59Profile(), batchId: 'original', reportDir: join(dir, 'first'),
+        asOfDate: day, limit: 1, maxWaves: 0, specBaseDir: dir, receiptStoreDir: dir,
+        manifest: { investigations: { [id]: entry } }, testHooks: { allowTestDoubleReceipt: true },
+        providers: {
+          step5: ({ form }) => deepReceipts(form),
+          review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included'),
+        },
+      };
+      const first = await runSelectionAgentLoop(options);
+      assert.equal(first.selection_ledger?.stock_delivered, 1, JSON.stringify(first));
+      store.upsertCalibrationTracking({ form_id: id, owner_decision: 'drop', owner_reason: 'Owner declined the first sample.',
+        owner_decision_source: 'owner_confirmed', owner_decision_confirmed_at: day + 'T12:00:00Z' });
+      const original = store.getCalibrationTrackingForForm(id, 1);
+      const presentations = () => store.db.prepare('SELECT * FROM candidate_presentations WHERE form_id = ?').all(id);
+      const originalPresentation = presentations();
+      assert.equal(originalPresentation.length, 1);
+      store.reservoir.requestReservoirRecheck(lead.reservoir_id);
+      const retry = { ...options, batchId: 'named-recheck', reportDir: join(dir, 'second'), providers: {} };
+      const paused = await runSelectionAgentLoop(retry);
+      assert.equal(paused.checkpoint?.step_id, 'Step5', JSON.stringify(paused));
+      delete entry.selection_evidence.main_purchase_entry;
+      const result = await runSelectionAgentLoop(retry);
+      assert.equal(result.selection_ledger?.inspected, 1, JSON.stringify(result));
+      assert.equal(result.selection_ledger.dispositions.pending_evidence, 1);
+      const now = store.getCalibrationTrackingForForm(id, 1);
+      assert.equal(now.system_verdict, 'pending_evidence');
+      assert.notEqual(now.system_verdict, original.system_verdict);
+      for (const key of ['owner_decision', 'owner_decision_source', 'owner_reason', 'owner_decision_confirmed_at', 'owner_decision_system_verdict']) {
+        assert.equal(now[key], original[key], key);
+      }
+      assert.deepEqual(presentations(), originalPresentation);
+      assert.equal(store.db.prepare('SELECT manual_recheck_requested FROM reservoir_items WHERE reservoir_id=?').get(lead.reservoir_id).manual_recheck_requested, 0);
+      assert.equal(store.reservoir.claimNextReservoirItem('next-round'), null);
     } finally {
       store.close();
     }
@@ -519,6 +585,36 @@ test('a low first quote requests a second factory and a missing finalist calibra
   });
 });
 
+test('a file-backed sole-factory search completes the cost decision without waiting for a second factory', async () => {
+  await withTempDirAsync('selection-exhausted-', async dir => {
+    for (const key of ['offer_rank_receipt_file', 'search_offer_rank_receipt_file']) {
+      const store = openSelectionStore(':memory:');
+      try {
+        const id = 'sole-factory';
+        const entry = investigation(store, dir, id);
+        const [quote] = entry.quotes_1688;
+        quote.unit_price_cny = 22 * 7.2;
+        entry.candidate.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = 22;
+        const offer = { factory_id: quote.factory_id, canonical_factory_key: quote.factory_id,
+          offer_id: quote.quote_id, rank_tier: 'priority_complete_kit_factory', complete_kit_likely: true };
+        const { form_id, spec_version, spec_sha256 } = store.getCandidateForm(id);
+        entry[key] = 'search.json';
+        writeFileSync(join(dir, entry[key]), JSON.stringify({ result: {
+          contract: 'SearchOfferRanker1688', valid: true, comparable_offers_exhausted: true,
+          target_scope: { form_id, spec_version, spec_sha256 }, ranked_offers: [offer],
+          search_pages: [{ page: 1, has_more: false, receipt_ref: 'last-page', offer_ids: [offer.offer_id] }],
+        } }));
+        storeLead(store, id);
+        const result = await runSelectionAgentLoop({ store, profile: loadR59Profile(), specBaseDir: dir,
+          asOfDate: day, batchId: key, reportDir: join(dir, key), limit: 1, maxWaves: 0,
+          manifest: { investigations: { [id]: entry } } });
+        assert.equal(result.status, 'max_waves', JSON.stringify(result));
+        assert.equal(result.selection_ledger.dispositions.hard_excluded, 1);
+      } finally { store.close(); }
+    }
+  });
+});
+
 test('a verified Astra envelope for the same specification cannot deliver an earlier evidence packet', async () => {
   await withTempDirAsync('selection-review-replay-', async dir => {
     const store = openSelectionStore(join(dir, 'selection.sqlite'));
@@ -534,7 +630,7 @@ test('a verified Astra envelope for the same specification cannot deliver an ear
       );
       entry.evidence_review_packet = structuredClone(bundle.packet);
       entry.evidence_review_packet.evidence[0].summary = 'Newly observed factory quote';
-      const result = await runSelectionAgentLoop({
+      const run = () => runSelectionAgentLoop({
         store,
         profile: loadR59Profile(),
         reportDir: join(dir, 'report'),
@@ -547,8 +643,16 @@ test('a verified Astra envelope for the same specification cannot deliver an ear
         manifest: { investigations: { repriced: entry }, reviews: { repriced: bundle } },
         providers: { step5: ({ form }) => deepReceipts(form) },
       });
+      const result = await run();
       assert.equal(result.status, 'paused');
       assert.equal(result.checkpoint.step_id, 'Gate4');
+      const olderPeer = await reviewed(form, dir, 'B0OLDPEER1', 'included');
+      Object.assign(bundle, olderPeer);
+      entry.evidence_review_packet = olderPeer.packet;
+      const stalePeer = await run();
+      assert.equal(stalePeer.status, 'paused');
+      assert.equal(stalePeer.checkpoint.step_id, 'Gate4');
+      assert.match(stalePeer.checkpoint.reason, /B0SYNPEER1/);
       assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM candidate_presentations').get().n, 0);
     } finally {
       store.close();

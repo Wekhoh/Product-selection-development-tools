@@ -1,4 +1,5 @@
 import { resolve } from 'node:path';
+import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
 import { validateImageAttachments } from './openai/codex-runner.mjs';
 import { verifiedSelectionQuote } from './selection-evidence.mjs';
@@ -49,7 +50,7 @@ function quotationExhibit(entry, candidate, quotes, baseDir) {
       (q.form_id == null || q.form_id === quote.form_id) && (q.spec_version == null || q.spec_version === quote.spec_version));
     const uri = verifiedPicture(quote.redacted_screenshot_path ?? raw?.redacted_screenshot_path, baseDir,
       quote.redacted_webp_sha256, raw?.redacted_webp_sha256);
-    const inspection = quote.vision_inspection ?? (raw?.vision_receipt == null ? raw?.vision_inspection : null);
+    const inspection = quote.vision_inspection ?? (uri && raw?.vision_receipt == null ? raw?.vision_inspection : null);
     const exhibit = { quote, uri, inspection };
     first ??= exhibit;
     if (uri) return exhibit;
@@ -97,7 +98,7 @@ export function attachSelectionPresentation(candidate, { entry, form, quotes, ba
       ? 'mismatch' : verified ? 'verified' : 'pending';
     if (uri) presentation.selected_sku_screenshot_data_uri = uri;
   }
-  const search = factorySearchState(current, form, entry.offer_rank_receipt ?? entry.search_offer_rank_receipt);
+  const search = factorySearchState(current, form, readOfferRankReceipt(entry, baseDir));
   const gate = form.gate1b_result_json ? JSON.parse(form.gate1b_result_json) : null;
   const firstFactoryPassed = gate?.spec_sha256 === form.spec_sha256 && gate?.spec_version === form.spec_version &&
     gate.margin_interval_verdict === 'all_ge_30pct' && gate.second_factory_quote_needed === false &&

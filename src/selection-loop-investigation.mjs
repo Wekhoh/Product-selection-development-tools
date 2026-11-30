@@ -1,11 +1,12 @@
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
 import { reservoirPhysicalIdentity } from './candidate-specification.mjs';
 import { prepareLiveBatch } from './live-assembly.mjs';
 import { DEFAULT_CODEX_MODEL } from './openai/codex-runner.mjs';
-import { applyPeerComparabilityRulings } from './peer-comparability-rulings.mjs';
+import { applyPeerComparabilityRulings, normalizeComparabilityTargetKey } from './peer-comparability-rulings.mjs';
 import { attachCandidateEvidenceReview } from './pipeline.mjs';
 import { scoreCandidate } from './scoring.mjs';
-import { readSelectionWorkflowLine } from './selection-evidence.mjs';
+import { primaryPricingAsins, readSelectionWorkflowLine } from './selection-evidence.mjs';
 import { readHandoff } from './selection-loop-intake.mjs';
 import { factorySearchState } from './sourcing-factories.mjs';
 
@@ -15,16 +16,23 @@ function step5Attachments(packets, form, baseDir) {
     if (!line) throw new Error('Step 5 缺少当前规格的有效回执：' + key);
     return line.result.output ?? line.result;
   };
-  return {
-    qualitative_inputs: {
-      review_judge: task('review-judge'),
-      rights_prescreen: task('rights-prescreen'),
-      evidence: packets.evidence ?? [],
-    },
-    return_cause_diagnosis: task('return-cause-diagnosis'),
-    factory_inquiry_1688: task('factory-inquiry-1688'),
-    patent_visual_comparisons: (packets.patents ?? []).map(packet => task('patent-visual-compare', packet)),
+  const patents = (packets.patents ?? []).map(packet => task('patent-visual-compare', packet));
+  const collision = patents.some(row => row.verdict === 'high_similarity_eliminate' && row.applies_to_target_spec);
+  const missing = [];
+  const attachments = {
+    qualitative_inputs: { evidence: packets.evidence ?? [] },
+    patent_visual_comparisons: patents,
   };
+  for (const [key, field, target] of [
+    ['rights-prescreen', 'rights_prescreen', attachments.qualitative_inputs],
+    ['review-judge', 'review_judge', attachments.qualitative_inputs],
+    ['return-cause-diagnosis', 'return_cause_diagnosis', attachments],
+    ['factory-inquiry-1688', 'factory_inquiry_1688', attachments],
+  ]) {
+    if (collision && !packets[key]) missing.push(key);
+    else target[field] = task(key);
+  }
+  return { attachments, missing };
 }
 
 function afterReview(candidate, receipt, packet, attachmentDigests, { receiptStoreDir, testHooks }) {
@@ -45,11 +53,20 @@ function afterReview(candidate, receipt, packet, attachmentDigests, { receiptSto
     throw new Error('Gate-4 缺少当前证据包和规格的 Astra max 磁盘回执：' + (checked?.reason ?? '模型或规格不符'));
   }
   const subjects = checked.review.subjects;
+  const reviewedKeys = new Set(subjects.map(subject => normalizeComparabilityTargetKey(subject.subject_id)));
+  for (const asin of primaryPricingAsins(candidate)) {
+    if (!reviewedKeys.has(asin)) throw new Error('Gate-4 终审未覆盖当前定价对标 ASIN ' + asin);
+  }
   const disputes = subjects.filter(subject => subject.disposition !== 'included');
   const rulings = receipt.rulings ?? [];
-  const subjectId = ruling => ruling.subject_id ?? ruling.peer_asin ?? ruling.target_variant_asin ?? ruling.scenario_id;
+  const matchesSubject = (ruling, subject) => {
+    const ids = [ruling.subject_id, ruling.peer_asin, ruling.target_variant_asin].filter(id => id != null);
+    if (!ids.length) return ruling.scenario_id === subject.subject_id;
+    const key = normalizeComparabilityTargetKey(subject.subject_id);
+    return ids.every(id => normalizeComparabilityTargetKey(id) === key);
+  };
   const unresolved = disputes.filter(
-    s => !rulings.some(r => subjectId(r) === s.subject_id && r.status !== 'pending_evidence'),
+    s => !rulings.some(r => matchesSubject(r, s) && r.status !== 'pending_evidence'),
   );
   // Astra's annotations are advisory. A confirmed ruling is the only way to
   // remove an ASIN from the active interval. An open dispute parks the card.
@@ -57,7 +74,7 @@ function afterReview(candidate, receipt, packet, attachmentDigests, { receiptSto
     const sha = r.spec_sha256 ?? r.form_spec_sha256;
     if (
       r.stale_spec ||
-      !subjects.some(s => subjectId(r) === s.subject_id) ||
+      !subjects.some(s => matchesSubject(r, s)) ||
       (r.candidate_id && r.candidate_id !== candidate.id) ||
       (sha && sha !== candidate.spec_sha256) ||
       (r.spec_version && r.spec_version !== candidate.spec_version)
@@ -142,7 +159,7 @@ function inspectEvidence(entry, claim, context) {
   const factories = factorySearchState(
     quotes,
     form,
-    entry.offer_rank_receipt ?? entry.search_offer_rank_receipt,
+    readOfferRankReceipt(entry, context.specBaseDir),
     context.asOfDate,
   );
   return { entry, prepared, form, candidate, score, margins, factories, quotes };
@@ -172,15 +189,12 @@ export async function investigate(claim, options, cursor) {
         other.target_spec_version === form.spec_version,
     );
   const owner = store.getCalibrationTrackingForForm(formId, form.spec_version);
-  if (
-    otherCopy ||
-    owner?.owner_decision_source === 'owner_confirmed' ||
-    store.db
-      .prepare(
-        "SELECT 1 FROM candidate_presentations WHERE form_id=? AND spec_version=? AND delivery_kind='report_verified'",
-      )
-      .get(formId, form.spec_version)
-  )
+  const protectedDecision = ['keep', 'sample_check'].includes(owner?.owner_decision) ||
+    owner?.owner_decision_source === 'script_demo_excluded';
+  const alreadyDecided = owner?.owner_decision_source === 'owner_confirmed' || store.db
+    .prepare("SELECT 1 FROM candidate_presentations WHERE form_id=? AND spec_version=? AND delivery_kind='report_verified'")
+    .get(formId, form.spec_version);
+  if (otherCopy || protectedDecision || (claim.recheck_requested !== 1 && alreadyDecided))
     return { claim, form, duplicate: true };
 
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
@@ -237,7 +251,7 @@ export async function investigate(claim, options, cursor) {
       specBaseDir,
       cursor.stepId,
     );
-    const deep = step5Attachments(packets, form, specBaseDir);
+    const { attachments: deep, missing } = step5Attachments(packets, form, specBaseDir);
     deep.qualitative_inputs = {
       spec_verification: candidate.judgments?.existing_solution_fit,
       ...entry.qualitative_inputs,
@@ -246,6 +260,9 @@ export async function investigate(claim, options, cursor) {
     prepared = makePrepared({ ...entry, ...deep }, options);
     candidate = prepared.boundBatch.candidates[0];
     score = scoreCandidate(candidate, profile);
+    if (missing.length && score.effective_disposition !== 'hard_excluded') {
+      throw new Error('Step 5 缺少当前规格的有效回执：' + missing.join('、'));
+    }
   }
   if (score.qualification?.counts_toward_target === true) {
     if (!sourced || !candidate.sp_api_calibration?.finalist_calibration_complete)

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
 import { selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
-import { runCliMem, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { runCliMem, SYNTHETIC_QUOTE_IMAGE, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
 import { extractItemCategoryRoot } from '../src/adapters/sellersprite.mjs';
 import {
@@ -361,6 +361,7 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
 
   const verifiedQuote = normalizeCanonical1688QuoteInput({
     quote_id: 'q-syn-tote-ok',
+    redacted_screenshot_path: SYNTHETIC_QUOTE_IMAGE,
     form_id: 'form-syn-tote',
     factory_id: 'fac-tote-1',
     supplier_name: '某帆布箱包厂',

@@ -101,8 +101,10 @@ function referenceIndex(rows) {
     }
     return false;
   }
-  function scanReport(file) {
-    if (receiptPaths.size) matchReceiptTokens(readFileSync(file, 'utf8'));
+  function scanReport(file, dir) {
+    const contents = readFileSync(file, 'utf8');
+    scan(contents, dir);
+    if (receiptPaths.size) matchReceiptTokens(contents);
   }
   return { scan, refs, isReferenced, scanReport };
 }
@@ -165,7 +167,7 @@ export function pruneLocal(rootPath, { apply = false, dryRun = false, allowPaths
         ['index.html', 'result.json', 'receipt.json'].some(name => index.refs.has(dir + '/' + name))) index.refs.add(dir);
     if (index.isReferenced(dir)) {
       for (const name of ['result.json', 'receipt.json']) {
-        index.scanReport(join(root, rows.get(dir + '/' + name).name));
+        index.scanReport(join(root, rows.get(dir + '/' + name).name), dir);
       }
     }
   }

@@ -87,7 +87,9 @@ export function selectionEvidenceFixture({ dir, form, candidate, asOfDate = '202
   }
   const cohort = candidate.newcomer_cohort;
   const identities = [...(cohort?.members ?? []), ...(cohort?.market_reference?.families ?? [])];
-  const bsr = identities.map(row => ({ asin: row.asin ?? row.family_id, parent: row.family_id }));
+  const bsr = identities.map(row => ({
+    asin: row.asin ?? row.family_id, parent: row.family_id, units: row.units_30d?.value ?? row.units_30d,
+  }));
   for (let i = bsr.length; i < 100; i++) bsr.push({ asin: 'Q31-FIXTURE-' + i, units: 1 });
   return {
     selection_evidence: { main_purchase_entry: main, stage1_sheets: sheets, spec_matches: matches },

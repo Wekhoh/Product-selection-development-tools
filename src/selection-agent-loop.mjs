@@ -27,7 +27,7 @@ function closeClaim(store, r) {
     return;
   }
   store.db
-    .prepare('UPDATE reservoir_items SET status=?,updated_at=? WHERE reservoir_id=?')
+    .prepare('UPDATE reservoir_items SET status=?, manual_recheck_requested=0, updated_at=? WHERE reservoir_id=?')
     .run(
       !r.duplicate && r.score.qualification.counts_toward_target ? 'promoted_qualifying' : 'parked_pending_pool',
       store._now(),

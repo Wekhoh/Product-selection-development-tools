@@ -16,6 +16,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { readExportReviewImages } from './review-attachments.mjs';
+import { runGate1BInput } from './cli/gate1b.mjs';
 import { pruneLocal } from './cli/prune-local.mjs';
 import { parseArgs } from 'node:util';
 import { BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from './business-thresholds.mjs';
@@ -39,7 +40,6 @@ import {
   doesReviewPacketMatchDbFormSpec,
   runFastProfitHealthcheck2027,
   runGate1AForForm,
-  runGate1BForForm,
   runOptionalStage12LunaTriage,
   runOptionalTerraWorkflowTask,
 } from './pipeline.mjs';
@@ -2526,66 +2526,8 @@ export async function runPhase2Cli(
       if (command === 'gate1b') {
         const specPath = resolve(requireOption(values.input, 'input'));
         const spec = await readJsonFileSafe(specPath, 'Gate 1B 输入文件');
-        const formId = spec.form_id;
-        if (typeof formId !== 'string' || !formId.trim()) {
-          throw new Phase2CliError('gate1b 输入 JSON 必须包含非空 form_id。');
-        }
-        const g1bProfileRev = values['profile-revision'] !== undefined
-          ? Number(values['profile-revision'])
-          : (spec.profile_revision ?? 59);
-        if (!Number.isInteger(g1bProfileRev) || g1bProfileRev < 59) {
-          throw new Phase2CliError('--profile-revision 必须为 >= 59 的整数（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
-        }
-        if (g1bProfileRev >= 59 && spec.require_ui_readback === false) {
-          throw new Phase2CliError('Revision 59 严禁关闭 1688 ui_readback 核验门禁。');
-        }
-        const form = store.getCandidateForm(formId);
-        if (!form) throw new Phase2CliError(`未找到候选形态：${formId}`);
-        if (Array.isArray(spec.quotes) && spec.quotes.length > 0) {
-          store.recordSourcingQuotesBatch1688(spec.quotes.map(qObj => {
-            if (g1bProfileRev >= 59 && qObj?.require_ui_readback === false) {
-              throw new Phase2CliError('Revision 59 严禁关闭 1688 ui_readback 核验门禁。');
-            }
-            return {
-              ...qObj,
-              ...(spec.manual_owner_entry === true && qObj?.manual_owner_entry !== false ? { manual_owner_entry: true } : {}),
-              ...(g1bProfileRev >= 59 ? { require_ui_readback: true } : {}),
-              form_id: formId,
-              spec_version: form.spec_version,
-            };
-          }));
-        } else if (spec.quote && typeof spec.quote === 'object') {
-          if (g1bProfileRev >= 59 && spec.quote.require_ui_readback === false) {
-            throw new Phase2CliError('Revision 59 严禁关闭 1688 ui_readback 核验门禁。');
-          }
-          store.recordSourcingQuote1688({
-            ...spec.quote,
-            ...(spec.manual_owner_entry === true && spec.quote.manual_owner_entry !== false ? { manual_owner_entry: true } : {}),
-            ...(g1bProfileRev >= 59 ? { require_ui_readback: true } : {}),
-            form_id: formId,
-            spec_version: form.spec_version,
-          });
-        }
-        const existingQuotes = store.getQuotesForForm(formId).filter(
-          q => q.quote_status === 'verified' && q.spec_version === form.spec_version,
-        );
-        const scenarios = Array.isArray(spec.early_screen_scenarios)
-          ? spec.early_screen_scenarios
-          : (spec.early_screen_scenario ? [spec.early_screen_scenario] : null);
-        const manualEntryFlag =
-          spec.manual_owner_entry === true ||
-          spec.quote?.manual_owner_entry === true ||
-          (Array.isArray(spec.quotes) && spec.quotes.some(q => q?.manual_owner_entry === true));
-        const result = await runGate1BForForm(store, {
-          form_id: formId,
-          existing_quote: existingQuotes[0] ?? null,
-          existing_quotes: existingQuotes,
-          profile_revision: g1bProfileRev,
-          early_screen_builder: scenarios ? () => scenarios : undefined,
-          as_of_date: values['as-of'] ? values['as-of'].trim() : (spec.as_of_date ?? new Date().toISOString().slice(0, 10)),
-          offer_rank_receipt: spec.offer_rank_receipt ?? spec.search_offer_rank_receipt,
-          allow_crossing_to_gate2_3: spec.allow_crossing_to_gate2_3 ?? BUSINESS_THRESHOLDS.allow_crossing_auto_paid_step5,
-          manual_owner_entry: manualEntryFlag,
+        const result = await runGate1BInput(store, spec, {
+          baseDir: dirname(specPath), asOfDate: values['as-of'], profileRevision: values['profile-revision'],
         });
         streams.stdout.write(`${JSON.stringify({ ok: true, command, result }, null, 2)}\n`);
         return 0;

@@ -4,8 +4,8 @@ import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { parseMcpReceiptText, unwrapMcpEnvelope, isFailedOrEmptyRawReceipt } from './adapters/index.mjs';
 import { finite, isPlainObject, nonemptyStr } from './utils/objects.mjs';
 
-function monthlySales(row) {
-  const value = row?.units ?? row?.monthlySales ?? row?.sales;
+export function monthlySales(row) {
+  const value = row?.units ?? row?.monthlySales ?? row?.sales ?? row?.units_30d?.value ?? row?.units_30d;
   return finite(value) && value >= 0 ? value : null;
 }
 
@@ -98,7 +98,7 @@ export function buildVerifiedComparableDemandMetric({
         continue;
       }
       const parentKey = String(row?.parent ?? row?.parentAsin ?? row?.parent_asin ?? asin).trim().toUpperCase() || asin;
-      if (row?.monthlySalesScope === 'representative_variant' && parentKey !== asin && units > 0) {
+      if (row?.monthlySalesScope === 'representative_variant' && parentKey !== asin) {
         hasUnverifiedMultiVariantParent = true;
       }
       const prev = bestByParent.get(parentKey) ?? 0;
@@ -112,6 +112,7 @@ export function buildVerifiedComparableDemandMetric({
     return {
       value: null,
       observed_partial_floor_units: comparableSum,
+      pagination_stopped_at_tail_floor: complete,
       excluded_non_comparable_units: excludedUnits,
       incomplete_pagination: hasUnfetchedMore,
       representative_variant_only: hasUnverifiedMultiVariantParent,

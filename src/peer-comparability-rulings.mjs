@@ -1,4 +1,5 @@
 import { nonemptyStr } from './utils/objects.mjs';
+import { checkSelectionPriceCoverage } from './selection-evidence.mjs';
 
 const VALID_PEER_COMPARABILITY_RULING_STATUSES = new Set([
   'confirmed_excluded',
@@ -6,7 +7,7 @@ const VALID_PEER_COMPARABILITY_RULING_STATUSES = new Set([
   'confirmed_comparable',
 ]);
 
-function normalizeComparabilityTargetKey(raw) {
+export function normalizeComparabilityTargetKey(raw) {
   if (!nonemptyStr(raw)) return null;
   const upper = raw.trim().toUpperCase();
   const stripped = upper.replace(/^(?:PEER|ASIN|COMPETITOR)[-_:\s]+/, '');
@@ -127,5 +128,6 @@ export function applyPeerComparabilityRulings(candidate, rulings, { currentSpecS
   }
 
   out.peer_comparability_rulings = merged;
+  checkSelectionPriceCoverage(out);
   return out;
 }

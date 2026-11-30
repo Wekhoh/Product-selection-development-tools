@@ -51,9 +51,9 @@ const MONOLITH_LINE_CEILINGS = Object.freeze({
   'src/scoring.mjs': 4471,
   'src/openai/workflow-tasks.mjs': 4265,
   'src/openai/codex-runner.mjs': 3638,
-  'src/raw-ingest.mjs': 2843,
-  'src/phase2-cli.mjs': 2937,
-  'src/live-assembly.mjs': 1439,
+  'src/raw-ingest.mjs': 2818,
+  'src/phase2-cli.mjs': 2879,
+  'src/live-assembly.mjs': 983,
   'src/report.mjs': 3426,
 });
 
