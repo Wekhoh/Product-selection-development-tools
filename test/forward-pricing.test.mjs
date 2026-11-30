@@ -101,7 +101,7 @@ test('heavy single-coupon discounts at the >=20% r59 boundary and <=90d newcomer
   assert.deepEqual(tightened.clusters[0].spiral_watch_asins, ['COUPON-A', 'COUPON-B', 'YOUNG-A']);
 });
 
-test('Gate 1A ignores pre-quote guesses and requires regular price or non-domestic cost proof to reject', t => {
+test('Gate 1A ignores pre-quote guesses and labels estimated package cost while admitting real sourcing', t => {
   const store = openSelectionStore();
   t.after(() => store.close());
   register(store, 'gate-proof');
@@ -118,8 +118,9 @@ test('Gate 1A ignores pre-quote guesses and requires regular price or non-domest
     profile_revision: 59,
     scenarios: [scenario({ headhaul_usd: 100 })],
   });
-  assert.equal(gross.gate_status, 'gate1a_rejected');
-  assert.equal(gross.reason_code, 'non_domestic_cost_exceeds_70pct_at_zero_goods');
+  assert.equal(gross.gate_status, 'gate1a_passed');
+  assert.equal(gross.proceed_to_gate1b, true);
+  assert.match(gross.pre1688_pkg_watch_note, /包装/);
 
   const promo = scenario({ price_usd: 24.00, age_days: 150, keepa_90d_median_usd: 30 });
   const isolated = runGate1AForForm(store, { form_id: 'gate-proof', profile_revision: 59, scenarios: [promo] });

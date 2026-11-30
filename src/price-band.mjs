@@ -365,13 +365,26 @@ export function parseSingleUnitUsdCoupon(rawCoupon) {
   return { type: 'none', pct: null, usd: null };
 }
 
-function parseCouponValue(rawCoupon, listPrice) {
-  const parsed = parseSingleUnitUsdCoupon(rawCoupon);
-  if (parsed.type === 'pct' && finite(listPrice) && listPrice > 0) {
-    return round(listPrice * parsed.pct, 4);
+// Keep the source discount components so the scenario ledger can price the same checkout.
+export function listingDiscountTerms(raw) {
+  const amount = [raw?.ongoing_coupon_usd, raw?.coupon_usd].find(value => finite(value) && value > 0);
+  const percent = [raw?.ongoing_coupon_pct, raw?.coupon_pct].find(value => finite(value) && value > 0 && value < 1);
+  const token = amount || percent ? null : parseSingleUnitUsdCoupon(raw?.coupon);
+  const terms = {};
+  if (amount || token?.usd) terms.ongoing_coupon_usd = amount ?? token.usd;
+  if (percent || token?.pct) terms.ongoing_coupon_pct = percent ?? token.pct;
+  if (terms.ongoing_coupon_usd || terms.ongoing_coupon_pct) {
+    for (const key of ['coupon_campaign_units', 'coupon_redemption_share', 'include_coupon_campaign_flat']) {
+      if (raw[key] != null) terms[key] = raw[key];
+    }
   }
-  if (parsed.type === 'usd') return parsed.usd;
-  return 0;
+  if (finite(raw?.prime_exclusive_discount_usd) && raw.prime_exclusive_discount_usd > 0) {
+    terms.prime_exclusive_discount_usd = raw.prime_exclusive_discount_usd;
+  }
+  if (finite(raw?.prime_exclusive_discount_pct) && raw.prime_exclusive_discount_pct > 0 && raw.prime_exclusive_discount_pct < 1) {
+    terms.prime_exclusive_discount_pct = raw.prime_exclusive_discount_pct;
+  }
+  return terms;
 }
 
 function resolveListingNetPrice(raw) {
@@ -379,20 +392,15 @@ function resolveListingNetPrice(raw) {
     ? raw.list_price_usd
     : (finite(raw?.price_usd) && raw.price_usd > 0 ? raw.price_usd : (finite(raw?.price) && raw.price > 0 ? raw.price : null));
 
+  const terms = listingDiscountTerms(raw);
+  const couponDiscountUsd = (terms.ongoing_coupon_usd ?? 0) + listPrice * (terms.ongoing_coupon_pct ?? 0);
+  const primeDiscountUsd = (terms.prime_exclusive_discount_usd ?? 0) + listPrice * (terms.prime_exclusive_discount_pct ?? 0);
   const explicitNet = raw?.net_effective_price_usd ?? raw?.net_price_usd;
   if (finite(explicitNet) && explicitNet > 0) {
     const discFrac = listPrice > explicitNet ? round((listPrice - explicitNet) / listPrice, 6) : 0;
     let singleCouponFrac = discFrac;
-    const hasPrime = (finite(raw?.prime_exclusive_discount_usd) && raw.prime_exclusive_discount_usd > 0) ||
-      (finite(raw?.prime_exclusive_discount_pct) && raw.prime_exclusive_discount_pct > 0 && raw.prime_exclusive_discount_pct < 1);
-    if (hasPrime && listPrice > 0) {
-      let cUsd = 0;
-      if (finite(raw?.ongoing_coupon_usd) && raw.ongoing_coupon_usd > 0) cUsd += raw.ongoing_coupon_usd;
-      else if (finite(raw?.coupon_usd) && raw.coupon_usd > 0) cUsd += raw.coupon_usd;
-      if (finite(raw?.ongoing_coupon_pct) && raw.ongoing_coupon_pct > 0 && raw.ongoing_coupon_pct < 1) cUsd += listPrice * raw.ongoing_coupon_pct;
-      else if (finite(raw?.coupon_pct) && raw.coupon_pct > 0 && raw.coupon_pct < 1) cUsd += listPrice * raw.coupon_pct;
-      else if (raw?.coupon !== undefined) cUsd += parseCouponValue(raw.coupon, listPrice);
-      singleCouponFrac = cUsd > 0 ? round(Math.min(listPrice, cUsd) / listPrice, 6) : 0;
+    if (primeDiscountUsd > 0 && listPrice > 0) {
+      singleCouponFrac = round(Math.min(listPrice, couponDiscountUsd) / listPrice, 6);
     }
     return { valid: true, list_price_usd: listPrice, net_price_usd: explicitNet, discount_fraction: discFrac, single_coupon_fraction: singleCouponFrac };
   }
@@ -403,29 +411,6 @@ function resolveListingNetPrice(raw) {
     return { valid: true, list_price_usd: listPrice, net_price_usd: net, discount_fraction: discFrac, single_coupon_fraction: discFrac };
   }
 
-  let couponDiscountUsd = 0;
-  let primeDiscountUsd = 0;
-  const hasExplicitCouponUsd = (finite(raw?.ongoing_coupon_usd) && raw.ongoing_coupon_usd > 0) ||
-    (finite(raw?.coupon_usd) && raw.coupon_usd > 0);
-  const hasExplicitCouponPct = (finite(raw?.ongoing_coupon_pct) && raw.ongoing_coupon_pct > 0 && raw.ongoing_coupon_pct < 1) ||
-    (finite(raw?.coupon_pct) && raw.coupon_pct > 0 && raw.coupon_pct < 1);
-
-  if (finite(raw?.ongoing_coupon_usd) && raw.ongoing_coupon_usd > 0) couponDiscountUsd += raw.ongoing_coupon_usd;
-  else if (finite(raw?.coupon_usd) && raw.coupon_usd > 0) couponDiscountUsd += raw.coupon_usd;
-
-  if (finite(raw?.ongoing_coupon_pct) && raw.ongoing_coupon_pct > 0 && raw.ongoing_coupon_pct < 1) {
-    couponDiscountUsd += listPrice * raw.ongoing_coupon_pct;
-  } else if (finite(raw?.coupon_pct) && raw.coupon_pct > 0 && raw.coupon_pct < 1) {
-    couponDiscountUsd += listPrice * raw.coupon_pct;
-  } else if (!hasExplicitCouponUsd && !hasExplicitCouponPct && raw?.coupon !== undefined) {
-    couponDiscountUsd += parseCouponValue(raw.coupon, listPrice);
-  }
-  if (finite(raw?.prime_exclusive_discount_usd) && raw.prime_exclusive_discount_usd > 0) {
-    primeDiscountUsd += raw.prime_exclusive_discount_usd;
-  }
-  if (finite(raw?.prime_exclusive_discount_pct) && raw.prime_exclusive_discount_pct > 0 && raw.prime_exclusive_discount_pct < 1) {
-    primeDiscountUsd += listPrice * raw.prime_exclusive_discount_pct;
-  }
   const discountUsd = couponDiscountUsd + primeDiscountUsd;
 
   // Settle discounted US checkout prices in whole cents (matching fee-basis.mjs resolveEffectivePricing across $10/$50 FBA cliffs).
@@ -1257,6 +1242,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         net_price_usd: priceRes.net_price_usd,
         discount_fraction: priceRes.discount_fraction,
         single_coupon_fraction: priceRes.single_coupon_fraction ?? priceRes.discount_fraction,
+        ...listingDiscountTerms(raw),
         ...(regularReference ? { regular_price_reference: regularReference } : {}),
         ...(steadyKeepaRef ? { keepa_steady_reference: steadyKeepaRef } : {}),
         keepa_dated_90d_verified: isDated90dVerified,

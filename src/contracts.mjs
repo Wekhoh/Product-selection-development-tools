@@ -258,6 +258,8 @@ const DEDICATED_RASTER_IMAGE_KEYS = new Set([
   'image_data_uris',
   'contact_sheet_data_uri',
   'hero_image_data_uri',
+  'target_variant_image_data_uri',
+  'selected_sku_screenshot_data_uri',
   'sheet_data_uri',
   'screenshot_data_uri',
   'screenshot_data_uris',

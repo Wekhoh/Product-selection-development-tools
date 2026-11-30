@@ -31,8 +31,10 @@ import {
 import { attachStoreDiscoveryProvenance } from '../discovery.mjs';
 import { scoreBatch } from '../scoring.mjs';
 import { renderReport } from '../report.mjs';
+import { attachAssemblyLedger } from '../selection-ledger.mjs';
 import { sanitizeWorkflowEvidence, serializeRedactedResultBytes } from '../contracts.mjs';
 import { ingestTrialSpecification } from '../raw-ingest.mjs';
+import { readOfferRankReceipt } from '../adapters/task-receipt.mjs';
 import {
   batchWorkflowTask, findBatchAttempt, workflowRequestsFromManifest,
 } from '../openai/batch-workflow.mjs';
@@ -720,6 +722,7 @@ export async function runDailyWorkflowBatchCommand({
     return {
       ...rawItem,
       form: formObj,
+      offer_rank_receipt: readOfferRankReceipt(rawItem, dirname(inputPath)),
       leads,
       ...(resolvedG1aScenarios && !rawItem.gate1a_scenarios ? { gate1a_scenarios: resolvedG1aScenarios } : {}),
       disallow_pre1688_cost_guess_kill: true,
@@ -1201,6 +1204,7 @@ export async function runDailyWorkflowBatchCommand({
       if (Array.isArray(storedPackagingShortlist) && storedPackagingShortlist.length > 0) {
         scoredSingle.packaging_redesign_shortlist = storedPackagingShortlist;
       }
+      attachAssemblyLedger(scoredSingle, { store, batch: boundSingleBatch });
       const resBytes = serializeRedactedResultBytes(scoredSingle);
       const htmBytes = Buffer.from(renderReport(scoredSingle, boundSingleBatch), 'utf8');
       singleExportedReport = await writeReportArtifacts(requestedReportDir, {

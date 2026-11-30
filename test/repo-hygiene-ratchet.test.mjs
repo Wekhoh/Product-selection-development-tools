@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -40,14 +41,20 @@ const R1_GOVERNANCE_FILES = Object.freeze([
   'docs/API-MIGRATION.md',
 ]);
 
-// Shrink-only monotonic line ceilings on the 6 largest legacy monoliths (anti-relaxation rule: may only decrease).
+// Shrink-only monotonic line ceilings on the 12 maintained source files (anti-relaxation rule: may only decrease).
 const MONOLITH_LINE_CEILINGS = Object.freeze({
   'src/openai/budget-ledger.mjs': 6068,
-  'src/pipeline.mjs': 6061,
+  'src/pipeline.mjs': 5903,
   'src/fba-calculator.mjs': 6064,
   'src/openai/client.mjs': 5751,
-  'src/store.mjs': 4309,
+  'src/store.mjs': 4277,
   'src/scoring.mjs': 4471,
+  'src/openai/workflow-tasks.mjs': 4265,
+  'src/openai/codex-runner.mjs': 3638,
+  'src/raw-ingest.mjs': 2818,
+  'src/phase2-cli.mjs': 2879,
+  'src/live-assembly.mjs': 983,
+  'src/report.mjs': 3426,
 });
 
 // Frozen SHA-256 + byte-length manifest of all 22 files under docs/archive/ (PR #40 merged main).
@@ -1058,7 +1065,7 @@ test('hygiene rule 6 (negative & boundary): detects banned 自由发挥 / 3 roun
   }
 });
 
-// --- Rule 7: Shrink-only monotonic line ceilings on 6 legacy monoliths ---
+// --- Rule 7: Shrink-only monotonic line ceilings on 12 maintained source files ---
 
 function countLogicalSourceLines(textContent) {
   return textContent.replace(/\r?\n$/, '').split(/\r?\n/).length;
@@ -1090,9 +1097,9 @@ function assertMonolithLineCeilings(repoRoot, ceilings = MONOLITH_LINE_CEILINGS)
   return counts;
 }
 
-test('hygiene rule 7 (live): 6 legacy monoliths stay at or below shrink-only line ceilings', () => {
+test('hygiene rule 7 (live): 12 maintained source files stay at or below shrink-only line ceilings', () => {
   const counts = assertMonolithLineCeilings(REPO_ROOT);
-  assert.equal(Object.keys(counts).length, 6);
+  assert.equal(Object.keys(counts).length, 12);
 });
 
 test('hygiene rule 7 (negative & boundary): exact ceiling passes while +1 line fails with actionable extraction instructions', () => {
@@ -1314,4 +1321,17 @@ test('hygiene rule 9 (negative & boundary): fails if scoring.mjs introduces a ne
     ),
     /crossing_pass: STATES\["crossing_pass"\]="crossing_pass" lacks Simplified Chinese translation/,
   );
+});
+
+function misplacedTrackedScripts(paths) {
+  const executable = /\.(?:[cm]?[jt]sx?|py|ps1|sh|bash|bat|cmd)$/i;
+  return paths.filter(path => executable.test(path) &&
+    !['src/', 'test/', 'scripts/'].some(dir => path.startsWith(dir)));
+}
+
+test('tracked executable scripts live only in maintained code, test and script directories', () => {
+  const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: REPO_ROOT, encoding: 'utf8' }).split('\0');
+  assert.deepEqual(misplacedTrackedScripts(tracked), [], 'Move the maintained script to its standard directory or untrack the scratch file.');
+  assert.deepEqual(misplacedTrackedScripts(['test/helpers/fixture.mjs', 'scripts/contact_sheet.py', 'notes/probe.ps1', 'once.sh']),
+    ['notes/probe.ps1', 'once.sh']);
 });

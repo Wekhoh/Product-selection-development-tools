@@ -6,13 +6,14 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
   extractNewcomerReviewOriginBreakdown,
-  resolveCategoryReturnWithFallback,
   sanitizeNewcomerMemberReviews,
 } from './observations.mjs';
 import { scoreBatch } from './scoring.mjs';
 import { calculateEconomics, netReferral } from './economics.mjs';
 import { assertNoRawPii, containsSecretToken } from './contracts.mjs';
 import { analyzeMainstreamPriceBand } from './price-band.mjs';
+import { observedCategoryReturn } from './adapters/category-return.mjs';
+import { collectPrimaryContainersForChecks, assertNoVisuallyExcludedScenarios, deriveSelectionReference, finalizeSelectionEvidence, readSelectionEvidence, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { PATENT_VISUAL_VERDICTS } from './openai/patent-visual-compare.mjs';
 import {
@@ -37,7 +38,6 @@ import { canonicalJson, openSelectionStore, sha256Hex } from './store.mjs';
 import {
   ASIN_EXACT_RE,
   parseMcpReceiptText,
-  isPayloadUpstreamFailure,
   hasEnvelopeFailureMarkers,
   isFailedOrEmptyRawReceipt,
   unwrapMcpEnvelope,
@@ -425,6 +425,7 @@ export function resolveStage1QualitativeJudgments({
       specific_design_rights: specificRights,
       applicable_public_requirements: publicReq,
     },
+    design_figures_rule_skipped: isPrescreenCompletedCleanly(sdrSec) && sdrStatus === 'no_public_hit_observed' && requiredIds.size === 0,
     objective_tags: [...new Set(objectiveTags)],
   };
 }
@@ -892,6 +893,21 @@ export function mergeKeepaPayloadsIntoPeerListings(listings = [], rawPayloads = 
   });
 }
 
+// Preserve age and the observed listing when history is missing. Only parsed
+// raw Keepa series may supply dates, medians or steadiness on a selection run.
+export function deriveSelectionPricing(listings, payloads, asOfDate, history = extractKeepaFactsByAsinFromPayloads(payloads, { asOfDate })) {
+  const peers = listings.map(row => {
+    const observed = { ...row };
+    for (const name of Object.keys(observed)) {
+      if (/^(?:keepa|historical_regular_price|series$|price_history)/.test(name)) delete observed[name];
+    }
+    return mergeKeepaReceiptIntoListingRow(observed, history.get(row.asin?.toUpperCase()));
+  });
+  return { history, band: peers.length ? analyzeMainstreamPriceBand(peers, {
+    ...(asOfDate ? { as_of_date: asOfDate } : {}), strict_mature_only: true, require_keepa_steady_evidence: true,
+  }) : null };
+}
+
 function extractQuantileSupportedPricesFromPayloads(candPayloads = [], {
   asOfDate = null,
   excludedAsins = new Set(),
@@ -1014,31 +1030,6 @@ function collectReferencedComparableAsinsForPricing(cand, primaryScenarios = [],
   return refs;
 }
 
-function isCompanionHolidayPeakOnlyPeriod(p) {
-  return Array.isArray(p?.months) &&
-    p.months.length > 0 &&
-    p.months.length <= 4 &&
-    [10, 11, 12].every(m => p.months.includes(m)) &&
-    p.months.every(m => m === 10 || m === 11 || m === 12 || m === 1);
-}
-
-function collectPrimaryContainersForChecks(cand) {
-  const econ = cand?.economics;
-  if (!econ || typeof econ !== 'object') return [];
-  if (Array.isArray(econ.operating_periods) && econ.operating_periods.length > 0) {
-    // Identify primary vs companion holiday peak periods strictly by months (matching scoring.mjs), NEVER by p.id === 'peak'!
-    const nonHolidayPeriods = econ.operating_periods.filter(p => !isCompanionHolidayPeakOnlyPeriod(p));
-    const selectedPeriods = nonHolidayPeriods.length > 0 ? nonHolidayPeriods : econ.operating_periods;
-    return selectedPeriods.map(p => ({
-      container_id: p?.id ?? 'operating_period',
-      scenarios: Array.isArray(p?.scenarios) ? p.scenarios : [],
-    }));
-  }
-  return Array.isArray(econ.scenarios)
-    ? [{ container_id: 'annual', scenarios: econ.scenarios }]
-    : [];
-}
-
 function collectPrimaryScenariosForPriceCheck(cand) {
   const econ = cand?.economics;
   if (!econ || typeof econ !== 'object') return [];
@@ -1048,7 +1039,7 @@ function collectPrimaryScenariosForPriceCheck(cand) {
   return Array.isArray(econ.scenarios) ? econ.scenarios : [];
 }
 
-function resolveCandidateReferenceAsOfDate(cand, fallbackDate = null) {
+export function resolveCandidateReferenceAsOfDate(cand, fallbackDate = null) {
   const observedDates = [];
   const pushIsoDate = raw => {
     if (!nonemptyStr(raw)) return;
@@ -1067,8 +1058,15 @@ function resolveCandidateReferenceAsOfDate(cand, fallbackDate = null) {
   return observedDates.length > 0 ? observedDates.sort().at(-1) : null;
 }
 
+function pricesMatchWithHardBoundaries(observedUsd, declaredUsd, tol = 0.05) {
+  if (!finite(observedUsd) || !finite(declaredUsd) || Math.abs(observedUsd - declaredUsd) > tol) return false;
+  const minFloor = BUSINESS_THRESHOLDS.minimum_reference_price_usd;
+  return (observedUsd < minFloor) === (declaredUsd < minFloor) && priceBand2027(observedUsd) === priceBand2027(declaredUsd);
+}
+
 function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
   candPayloads = [],
+  verifiedLowRegularPrice = null,
   extraVerifiedAsins = [],
   allowSyntheticIds = false,
   effectiveRev = 59,
@@ -1123,16 +1121,12 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
     const observedPrices = reconciledRef.observed_prices_usd;
     const listOnlyPrices = reconciledRef.list_prices_usd;
     const hasAnyPriceProvenance = observedPrices.length > 0 || listOnlyPrices.length > 0;
-    const pricesMatchWithHardBoundaries = (observedUsd, declaredUsd, tol = 0.05) => {
-      if (!finite(observedUsd) || !finite(declaredUsd) || Math.abs(observedUsd - declaredUsd) > tol) return false;
-      const minFloor = BUSINESS_THRESHOLDS.minimum_reference_price_usd;
-      if ((observedUsd < minFloor) !== (declaredUsd < minFloor)) return false;
-      if (priceBand2027(observedUsd) !== priceBand2027(declaredUsd)) return false;
-      return true;
-    };
     if (refPriceScalar !== null && (refPrice.matched_spec === true || (hasAnyPriceProvenance && refPrice.allow_unobserved_derived_price !== true))) {
       const matched = observedPrices.some(p => pricesMatchWithHardBoundaries(p, refPriceScalar));
-      if (!matched) {
+      const matchedLowMedian = verifiedLowRegularPrice?.target_variant_asin === targetAsin &&
+        verifiedLowRegularPrice.regular_median_usd === refPriceScalar &&
+        verifiedLowRegularPrice.upper_bound_usd < BUSINESS_THRESHOLDS.minimum_reference_price_usd;
+      if (!matched && !matchedLowMedian) {
         const matchedListOnly = listOnlyPrices.some(p => Math.abs(p - refPriceScalar) <= 0.05);
         throw new TypeError(
           matchedListOnly
@@ -1147,13 +1141,6 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
   // Blocks un-evidenced prices ($89.99), value_range / mega-bundle hijacking ($289.99), cross-category detail batch quantiles ($64.69),
   // free-text prose wall-mount notes ($49.99), AND excluded_different_task ASIN hijacking.
   if (!allowSyntheticIds) {
-    const pricesMatchWithHardBoundaries = (observedUsd, declaredUsd, tol = 0.05) => {
-      if (!finite(observedUsd) || !finite(declaredUsd) || Math.abs(observedUsd - declaredUsd) > tol) return false;
-      const minFloor = BUSINESS_THRESHOLDS.minimum_reference_price_usd;
-      if ((observedUsd < minFloor) !== (declaredUsd < minFloor)) return false;
-      if (priceBand2027(observedUsd) !== priceBand2027(declaredUsd)) return false;
-      return true;
-    };
     const targetAsinNorm = nonemptyStr(refPrice?.target_variant_asin)
       ? refPrice.target_variant_asin.trim().toUpperCase()
       : null;
@@ -1617,6 +1604,9 @@ export function ingestTrialSpecification(spec, profile, {
   baseDir = process.cwd(),
   allowSyntheticWithoutReceipts = false,
   ledgerDbPath = null,
+  selectionStore = null,
+  selectionById = null,
+  score = true,
 } = {}) {
   if (!spec || typeof spec !== 'object') throw new TypeError('Trial specification object is required.');
   const {
@@ -1684,11 +1674,11 @@ export function ingestTrialSpecification(spec, profile, {
   const resolvedLedgerDb = ledgerDbPath ?? (nonemptyStr(specLedgerDbField) ? resolve(baseDir, String(specLedgerDbField)) : null);
   const dbFormConstraintsById = new Map();
   const unmatchedLedgerReceiptFiles = [];
-  if (resolvedLedgerDb) {
-    if (!existsSync(resolvedLedgerDb)) {
+  if (resolvedLedgerDb || selectionStore) {
+    if (!selectionStore && !existsSync(resolvedLedgerDb)) {
       throw new TypeError(`Specified ledger_db_path does not exist: "${resolvedLedgerDb}".`);
     }
-    const roStore = openSelectionStore(resolvedLedgerDb, { readOnly: true });
+    const roStore = selectionStore ?? openSelectionStore(resolvedLedgerDb, { readOnly: true });
     try {
       if (rawPayloads.length > 0) {
         const completedRows = roStore.db.prepare(
@@ -1740,6 +1730,8 @@ export function ingestTrialSpecification(spec, profile, {
         dbFormConstraintsById.set(cid, {
           dbFormPresent: true,
           dbFormSpec: {
+            form_id: cid,
+            spec_version: dbForm.spec_version,
             spec_sha256: dbForm.spec_sha256 ?? null,
             buyer_task: dbForm.buyer_task ?? null,
             saleable_set_composition: parsedDbComp,
@@ -1756,7 +1748,7 @@ export function ingestTrialSpecification(spec, profile, {
         });
       }
     } finally {
-      roStore.close();
+      if (!selectionStore) roStore.close();
     }
   }
 
@@ -2088,6 +2080,34 @@ export function ingestTrialSpecification(spec, profile, {
   const builtCandidates = rawCandidateEntries.map((entry, idx) => {
     const cand = structuredClone(entry.candidate ?? entry);
     if (!nonemptyStr(cand?.id)) throw new TypeError(`Candidate #${idx + 1} requires a nonempty id.`);
+    const storedConstraints = dbFormConstraintsById.get(cand.id) ?? null;
+    const proof = selectionById?.get(cand.id) ?? (entry.selection_evidence
+      ? readSelectionEvidence(entry, storedConstraints?.dbFormSpec ?? entry.form ?? {
+        form_id: cand.id, spec_version: cand.spec_version ?? 1, spec_sha256: cand.spec_sha256,
+      }, baseDir) : null);
+    const dbConstraints = storedConstraints && proof ? { ...storedConstraints } : storedConstraints;
+    if (proof) {
+      if (dbConstraints) {
+        dbConstraints.usableQuotes = dbConstraints.usableQuotes.filter(row =>
+          proof.verifiedQuoteIds ? proof.verifiedQuoteIds.has(row.quote_id) : verifiedSelectionQuote(row));
+        dbConstraints.verifiedQuoteIds = dbConstraints.usableQuotes.map(row => row.quote_id);
+      }
+      delete cand.selection_evidence;
+      delete cand.price_band_analysis;
+      delete cand.sp_api_calibration;
+      assertNoVisuallyExcludedScenarios(cand, entry, proof.peers.excluded);
+      const pagination = proof.demand.pagination_stopped_at_tail_floor === true;
+      cand.selection_checks = { ...cand.selection_checks, main_entry: Boolean(proof.main), pagination, visual_peers: proof.peers.complete };
+      if (proof.q31 !== null) cand.selection_checks.q31_leaf_page = proof.q31;
+      if (proof.q31 === false) {
+        cand.newcomer_cohort.query_complete = false;
+        cand.newcomer_cohort.reason = 'Q31 小类前 100 名单页、样本身份或月销量未核实。';
+      }
+      cand.metrics = { ...cand.metrics, purchase_demand_scale: proof.main && proof.peers.complete
+        ? proof.demand : { ...proof.demand, value: null, supported: false, coverage_supported: false,
+          reason: '主买词或同款视觉回执待补。' } };
+      cand.bids = proof.bids;
+    }
 
     // Enforce #4 purchase_demand_scale total comparable sales rule (never single-color / single-child / median).
     const demandScaleMetric = cand?.metrics?.purchase_demand_scale;
@@ -2227,6 +2247,7 @@ export function ingestTrialSpecification(spec, profile, {
       } else if (!cand.judgments?.specific_design_rights?.proven_conflict) {
         cand.judgments = { ...cand.judgments, specific_design_rights: qual.judgments.specific_design_rights };
       }
+      cand.design_figures_rule_skipped = qual.design_figures_rule_skipped;
       if (qual.objective_tags.length > 0) {
         cand.presentation = {
           ...(cand.presentation ?? {}),
@@ -2235,7 +2256,7 @@ export function ingestTrialSpecification(spec, profile, {
       }
     }
 
-    if (entry.bid_plan_inputs) {
+    if (!proof && entry.bid_plan_inputs) {
       try {
         cand.bids = extractSifThreeTierBidPlan(entry.bid_plan_inputs);
       } catch (err) {
@@ -2263,12 +2284,12 @@ export function ingestTrialSpecification(spec, profile, {
     const entryCandPayloads = rawPayloads.length > 0
       ? (Array.isArray(entry.raw_receipt_files) && entry.raw_receipt_files.length > 0
         ? entry.raw_receipt_files.map(fp => rawPayloadByResolvedPath.get(resolve(baseDir, String(fp)))).filter(Boolean)
-        : rawPayloads)
+        : (proof && rawCandidateEntries.length > 1 ? [] : rawPayloads))
       : [];
     const entryAsOfDate = resolveCandidateReferenceAsOfDate(cand, entry?.as_of_date ?? spec.as_of_date ?? null);
-    const entryKeepaByAsin = entryCandPayloads.length > 0
+    const entryKeepaByAsin = proof?.pricing?.history ?? (entryCandPayloads.length > 0
       ? extractKeepaFactsByAsinFromPayloads(entryCandPayloads, { asOfDate: entryAsOfDate })
-      : new Map();
+      : new Map());
     if (entryKeepaByAsin.size > 0) {
       const keepaPeerFacts = {};
       for (const [kAsin, kParsed] of entryKeepaByAsin.entries()) {
@@ -2343,7 +2364,11 @@ export function ingestTrialSpecification(spec, profile, {
         }
       }
     }
-    if (Array.isArray(entry.peer_listings) && entry.peer_listings.length > 0) {
+    if (proof) {
+      proof.pricing ??= deriveSelectionPricing(proof.listings, entryCandPayloads, entryAsOfDate, entryKeepaByAsin);
+      if (proof.pricing.band) cand.price_band_analysis = proof.pricing.band;
+      deriveSelectionReference(cand, proof, entry.form?.target_child_asin ?? entry.sp_api_calibration_inputs?.asin);
+    } else if (Array.isArray(entry.peer_listings) && entry.peer_listings.length > 0) {
       const mergedPeers = mergeKeepaPayloadsIntoPeerListings(entry.peer_listings, entryCandPayloads, {
         as_of_date: entryAsOfDate,
       });
@@ -2607,7 +2632,6 @@ export function ingestTrialSpecification(spec, profile, {
       }
     }
 
-    const dbConstraints = dbFormConstraintsById.get(cand.id) ?? null;
     if (effectiveRev >= 59 && dbConstraints?.dbFormSpec) {
       const s = dbConstraints.dbFormSpec;
       if (cand.buyer_task === undefined && s.buyer_task) cand.buyer_task = s.buyer_task;
@@ -2685,6 +2709,15 @@ export function ingestTrialSpecification(spec, profile, {
     if (parityCheck.isolatedReason) {
       isolatedCandidates.push({ candidate_id: cand.id, reason: parityCheck.isolatedReason });
     }
+    const expectedReturn = effectiveRev >= 59 ? (proof?.observedReturn ?? observedCategoryReturn(cand, entryCandPayloads)) : null;
+    if (proof) {
+      if (proof.pendingBuilders?.length) {
+        const period = cand.economics.scenarios ? cand.economics : cand.economics.operating_periods[0];
+        period.scenarios.push(...proof.pendingBuilders);
+      }
+      finalizeSelectionEvidence(cand, proof, { band: cand.price_band_analysis, quotes: dbConstraints?.usableQuotes ?? [],
+        keepaByAsin: entryKeepaByAsin, hasReturnReceipt: expectedReturn !== null });
+    }
 
     if (rawPayloads.length > 0) {
       let candPayloads = rawPayloads;
@@ -2706,6 +2739,9 @@ export function ingestTrialSpecification(spec, profile, {
         perCandidateVerifiedAsinCounts[cand.id] = 0;
         return cand;
       }
+      if (proof?.listings.length) {
+        candPayloads = [...candPayloads, { source_id: 'retained-comparable-search', payload: { items: proof.listings } }];
+      }
       const candCatalog = candPayloads === rawPayloads
         ? globalCatalog
         : extractVerifiedAsinCatalogFromRawPayloads(candPayloads);
@@ -2713,135 +2749,31 @@ export function ingestTrialSpecification(spec, profile, {
         ? new Set()
         : assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
             candPayloads,
+            verifiedLowRegularPrice: proof?.verifiedLowRegularPrice,
             extraVerifiedAsins: entry.verified_asins ?? [],
             allowSyntheticIds: allowSynthetic,
             effectiveRev,
             fallbackAsOfDate: entry?.as_of_date ?? spec.as_of_date ?? null,
           });
-      if (effectiveRev >= 59) {
-        const candLeafNodeIds = new Set();
-        const rawRelBsr = String(cand?.newcomer_cohort?.relevant_bsr_node ?? '').trim();
-        for (const m of rawRelBsr.matchAll(/\b\d{5,15}\b/g)) candLeafNodeIds.add(m[0]);
-        const rawCatLabel = String(cand?.metrics?.low_return_preference?.category ?? '');
-        const leafTagMatch = rawCatLabel.match(/leaf\s+(\d{5,15})\b/i) ?? rawCatLabel.match(/\((\d{5,15})\)\s*$/);
-        if (leafTagMatch) candLeafNodeIds.add(leafTagMatch[1]);
-
-        const validDemandReceipts = [];
-        let hasNoDataDemandReceipt = false;
-        for (const item of candPayloads) {
-          const rawP = item?.payload;
-          let parsedTextObj = null;
-          if (Array.isArray(rawP?.content)) {
-            for (const block of rawP.content) {
-              if (typeof block?.text === 'string') {
-                const s = block.text.trim();
-                if (s.startsWith('{') && s.endsWith('}')) {
-                  try {
-                    const p = JSON.parse(s);
-                    if (p && typeof p === 'object' && ('ratioComparison' in p || 'ratioComparison' in (p.data ?? {}))) {
-                      parsedTextObj = p.data ?? p;
-                      break;
-                    }
-                  } catch { /* ignore */ }
-                }
-              }
-            }
-          }
-          const rawData = rawP?.structuredContent?.data ?? rawP?.structuredContent ?? rawP?.data ?? parsedTextObj ?? rawP;
-          const looksLikeDemand = /(?:demand|compass)/i.test(String(item?.source_id ?? '')) ||
-            Boolean(rawData && typeof rawData === 'object' && ('ratioComparison' in rawData || ('goodsTrendItems' in rawData && 'popularKeywordItems' in rawData)));
-          if (looksLikeDemand && isPayloadUpstreamFailure(rawP)) {
-            throw new TypeError(
-              `Candidate "${cand.id}" binds a failed category_demand_report receipt ("${item.source_id}"); upstream errors cannot be treated as NO_DATA fallback.`,
-            );
-          }
-          if (looksLikeDemand && (rawP?.dataStatus === 'NO_DATA' || rawData?.dataStatus === 'NO_DATA' || rawData?.ratioComparison === null)) {
-            hasNoDataDemandReceipt = true;
-          }
-          const unw = unwrapMcpEnvelope(rawP);
-          const rc = unw?.ratioComparison;
-          if (rc && typeof rc === 'object' && (finite(rc.returnRatio) || finite(rc.avgReturnRatio))) {
-            const np = String(unw?.nodePath ?? unw?.categoryId ?? '').trim();
-            const tailNode = np.match(/(\d{5,15})\s*$/)?.[1] ?? null;
-            validDemandReceipts.push({
-              source_id: item?.source_id ?? 'unknown',
-              rc,
-              leafNodeId: tailNode,
-            });
-          }
+      if (expectedReturn !== null) {
+        const suppliedPref = cand?.metrics?.low_return_preference?.value;
+        if (cand?.metrics?.low_return_preference?.applicable !== false && (!finite(suppliedPref) || Math.abs(suppliedPref - expectedReturn) > 1e-6)) {
+          throw new TypeError(
+            `Revision 59 leaf-first return-rate parity violation on candidate "${cand.id}": metrics.low_return_preference.value (${suppliedPref}) disagrees with bound category_demand_report (${expectedReturn}); fix low_return_preference to match resolveCategoryReturnWithFallback.`,
+          );
         }
-
-        if (validDemandReceipts.length >= 1) {
-          const matchingLeafReceipts = validDemandReceipts.filter(r => r.leafNodeId && candLeafNodeIds.has(r.leafNodeId));
-          let expectedReturn = null;
-          if (matchingLeafReceipts.length >= 1) {
-            const leafVals = matchingLeafReceipts
-              .map(r => resolveCategoryReturnWithFallback(r.rc, null, { preferLeafReturnRatio: true }).value)
-              .filter(finite);
-            if (leafVals.some(v => Math.abs(v - leafVals[0]) > 1e-6)) {
-              throw new TypeError(
-                `Revision 59 leaf-first return-rate ambiguity on candidate "${cand.id}": multiple bound leaf category_demand_report receipts disagree (${leafVals.join(', ')}).`,
-              );
-            }
-            expectedReturn = leafVals[0] ?? null;
-          } else if (hasNoDataDemandReceipt) {
-            const hasDistinctLeafRate = validDemandReceipts.some(
-              r => finite(r.rc.returnRatio) && finite(r.rc.avgReturnRatio) && Math.abs(r.rc.returnRatio - r.rc.avgReturnRatio) > 1e-6,
-            );
-            if (hasDistinctLeafRate && (candLeafNodeIds.size === 0 || validDemandReceipts.some(r => !r.leafNodeId))) {
-              throw new TypeError(
-                `Revision 59 leaf-first return-rate check on candidate "${cand.id}": department NO_DATA fallback requires explicit candidate leaf node ID (relevant_bsr_node) and receipt nodePath to prove the valid receipt is not the candidate's own leaf.`,
-              );
-            }
-            const deptVals = validDemandReceipts
-              .map(r => resolveCategoryReturnWithFallback(null, r.rc, { preferLeafReturnRatio: true }).value)
-              .filter(finite);
-            if (deptVals.length === 0) {
-              throw new TypeError(
-                `Revision 59 leaf-first return-rate check on candidate "${cand.id}": NO_DATA fallback receipt lacks department avgReturnRatio.`,
-              );
-            }
-            if (deptVals.some(v => Math.abs(v - deptVals[0]) > 1e-6)) {
-              throw new TypeError(
-                `Revision 59 leaf-first return-rate ambiguity on candidate "${cand.id}": bound fallback category_demand_report receipts have conflicting avgReturnRatio values (${deptVals.join(', ')}).`,
-              );
-            }
-            expectedReturn = deptVals[0];
-          } else if (validDemandReceipts.length > 1) {
+        for (const sc of collectPrimaryScenariosForPriceCheck(cand)) {
+          const scRef = sc?.cost_ledger?.refund_fraction;
+          if (finite(scRef) && Math.abs(scRef - expectedReturn) > 1e-6) {
             throw new TypeError(
-              `Revision 59 leaf-first return-rate ambiguity on candidate "${cand.id}": ${validDemandReceipts.length} category_demand_report receipts bound without matching candidate leaf node (${[...candLeafNodeIds].join(',') || 'none'}); set newcomer_cohort.relevant_bsr_node or bind only the candidate's leaf report.`,
+              `Revision 59 leaf-first return-rate parity violation on candidate "${cand.id}" scenario "${sc?.id ?? 'unknown'}": refund_fraction (${scRef}) disagrees with bound category_demand_report (${expectedReturn}).`,
             );
-          } else {
-            const only = validDemandReceipts[0];
-            if (only.leafNodeId && candLeafNodeIds.size > 0 && !candLeafNodeIds.has(only.leafNodeId)) {
-              throw new TypeError(
-                `Revision 59 leaf-first return-rate mismatch on candidate "${cand.id}": bound category_demand_report node (${only.leafNodeId}) disagrees with candidate leaf node (${[...candLeafNodeIds].join(',')}) without a NO_DATA leaf receipt.`,
-              );
-            }
-            expectedReturn = resolveCategoryReturnWithFallback(only.rc, null, { preferLeafReturnRatio: true }).value;
           }
-
-          if (expectedReturn !== null) {
-            const suppliedPref = cand?.metrics?.low_return_preference?.value;
-            if (cand?.metrics?.low_return_preference?.applicable !== false && (!finite(suppliedPref) || Math.abs(suppliedPref - expectedReturn) > 1e-6)) {
-              throw new TypeError(
-                `Revision 59 leaf-first return-rate parity violation on candidate "${cand.id}": metrics.low_return_preference.value (${suppliedPref}) disagrees with bound category_demand_report (${expectedReturn}); fix low_return_preference to match resolveCategoryReturnWithFallback.`,
-              );
-            }
-            for (const sc of collectPrimaryScenariosForPriceCheck(cand)) {
-              const scRef = sc?.cost_ledger?.refund_fraction;
-              if (finite(scRef) && Math.abs(scRef - expectedReturn) > 1e-6) {
-                throw new TypeError(
-                  `Revision 59 leaf-first return-rate parity violation on candidate "${cand.id}" scenario "${sc?.id ?? 'unknown'}": refund_fraction (${scRef}) disagrees with bound category_demand_report (${expectedReturn}).`,
-                );
-              }
-              const scPhys = sc?.cost_ledger?.physical_return_fraction;
-              if (finite(scPhys) && Math.abs(scPhys - expectedReturn) > 1e-6) {
-                throw new TypeError(
-                  `Revision 59 leaf-first return-rate parity violation on candidate "${cand.id}" scenario "${sc?.id ?? 'unknown'}": physical_return_fraction (${scPhys}) disagrees with bound category_demand_report (${expectedReturn}).`,
-                );
-              }
-            }
+          const scPhys = sc?.cost_ledger?.physical_return_fraction;
+          if (finite(scPhys) && Math.abs(scPhys - expectedReturn) > 1e-6) {
+            throw new TypeError(
+              `Revision 59 leaf-first return-rate parity violation on candidate "${cand.id}" scenario "${sc?.id ?? 'unknown'}": physical_return_fraction (${scPhys}) disagrees with bound category_demand_report (${expectedReturn}).`,
+            );
           }
         }
       }
@@ -2861,8 +2793,8 @@ export function ingestTrialSpecification(spec, profile, {
     candidates: builtCandidates,
   };
 
-  const scored = scoreBatch(batch, profile);
-  if (effectiveRev >= 59 && unverifiedUiQuoteCandidateIds.size > 0) {
+  const scored = score ? scoreBatch(batch, profile) : null;
+  if (scored && effectiveRev >= 59 && unverifiedUiQuoteCandidateIds.size > 0) {
     const falselyQualifying = (scored?.candidates ?? []).filter(
       c => unverifiedUiQuoteCandidateIds.has(c?.candidate_id ?? c?.id) && c?.qualification?.counts_toward_target === true,
     );

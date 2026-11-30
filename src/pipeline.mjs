@@ -1,15 +1,14 @@
+import { crossingObjectiveInputs } from './selection-holds.mjs';
+import { factorySearchState, isQuoteBareGoods } from './sourcing-factories.mjs';
+import { applyPeerComparabilityRulings } from './peer-comparability-rulings.mjs';
+export { applyPeerComparabilityRulings };
 import {
   BARE_GOODS_DISCLOSURE_ZH,
   BUSINESS_THRESHOLDS,
   CALCULATOR_1688_FLOOR_PRICE_NAME_ZH,
 } from './business-thresholds.mjs';
-/**
- * Phase 2 single-controller resumable selection pipeline:
- *  Stage 0: Multi-source lead ingestion & form registration (raw_leads + lead_form_links + candidate_forms)
- *  Stage 1: Gate 1A zero-browser 2027 landed-domestic cap & $49.99/$50.00/$50.01 cliff screening
- *  Stage 2: Gate 1B serial 1688 sourcing queue (exclusive DB lease) with persistent CAPTCHA_PAUSED isolation
- *  Stage 3: Gate 2/3 guarded deep research (forced fresh_observation, isolated per-form errors) -> immutable evaluations
- */
+// This controller registers leads, checks domestic costs, and serializes 1688 sourcing under a DB lease.
+// Gate 2/3 ties fresh research to each admitted form and records its immutable evaluation.
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -60,6 +59,7 @@ import {
 import { scoreBatch } from './scoring.mjs';
 import { evaluationSpecification, hasProvenRightsConflictOnCurrentSpec } from './candidate-specification.mjs';
 import { renderReport } from './report.mjs';
+import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
 import { prepareDiscovery, attachDiscovery, attachStoreDiscoveryProvenance } from './discovery.mjs';
 import { canonicalJson, computeEvidenceBundleHash, isSocialBridgeAlignedWithForm, sha256Hex } from './store.mjs';
@@ -130,15 +130,6 @@ const ALLOWED_GATE1B_ENTRY_STATUSES = new Set([
   'gate1b_passed',
   'evaluated',
 ]);
-
-function isQuoteBareGoods(quote) {
-  return Boolean(
-    quote?.pricing_basis === 'bare_goods_1688' ||
-    quote?.bare_goods_screening === true ||
-    quote?.domestic_freight_cny_total === null ||
-    quote?.domestic_freight_cny_total === undefined,
-  );
-}
 
 function isQuoteUsableForForm(quote, form, asOfDay) {
   if (!quote || quote.quote_status !== 'verified') return false;
@@ -1652,30 +1643,7 @@ export function runGate1AForForm(store, {
   const bestCapCny = !priceDiscoveryOnly && verifiedPriceScenarios.length > 0
     ? Math.max(...verifiedPriceScenarios.map(s => s.estimate.landed_domestic_cap_cny))
     : null;
-  const allNonDomesticCostsOverCeiling = eligiblePriceScenarios.every(
-    s => s.estimate.non_domestic_cost_exceeds_70pct_at_zero_goods === true,
-  );
-  const allZeroBrowserRejected = !priceDiscoveryOnly && (disallow_pre1688_cost_guess_kill
-    ? allNonDomesticCostsOverCeiling
-    : eligiblePriceScenarios.every(s => s.estimate.zero_browser_fail === true));
-
-  if (allZeroBrowserRejected) {
-    const payload = {
-      ...baseMeta,
-      gate_status: 'gate1a_rejected',
-      gate0,
-      reason_code: allNonDomesticCostsOverCeiling
-        ? 'non_domestic_cost_exceeds_70pct_at_zero_goods'
-        : 'domestic_cost_estimate_exceeds_landed_cap',
-      reason: 'All evidenced feasible scenarios fail 30% pre-ad margin ceiling even before 1688 browsing (zero-browser elimination).',
-      best_landed_domestic_cap_cny: bestCapCny,
-      proceed_to_gate1b: false,
-      proceed_to_gate2_3: false,
-      scenarios: scenarioResults,
-    };
-    store.updateFormLifecycle(form_id, 'gate1a_rejected', { gate1a_result: payload, landed_domestic_cap_cny: bestCapCny });
-    return payload;
-  }
+  const packageWatch = verifiedPriceScenarios.some(s => s.estimate.non_domestic_cost_exceeds_70pct_at_zero_goods === true);
 
   const declaredScenarios = (priceDiscoveryOnly ? [] : eligiblePriceScenarios).map(s => ({
     id: s.id,
@@ -1725,9 +1693,10 @@ export function runGate1AForForm(store, {
     gate0,
     ...(resolvedPriceBand ? { price_band_guardrail: resolvedPriceBand.guardrail } : {}),
     ...(resolvedClusterBands ? { cluster_bands: resolvedClusterBands } : {}),
+    ...(packageWatch ? { pre1688_pkg_watch_note: '预估包装费用偏高，查百套裸货价时请核实工厂实包装。' } : {}),
     reason: priceDiscoveryOnly
       ? 'Gate 1B may verify sourcing costs for forward pricing. A regular matched-spec price is still required for margin qualification.'
-      : 'At least one verified 2027 feasible scenario stays within the pre-1688 non-domestic cost ceiling.',
+      : 'Matched selling price verified; check 100-set sourcing cost and actual packaging.',
     best_landed_domestic_cap_cny: bestCapCny,
     forward_price_discovery_only: priceDiscoveryOnly,
     forward_pricing_scenarios: forwardPricingScenarios,
@@ -1760,7 +1729,8 @@ export async function runGate1BForForm(store, {
   require_ui_readback = undefined,
   as_of_date = new Date().toISOString().slice(0, 10),
   lease_owner = 'gate1b',
-  allow_crossing_to_gate2_3 = false,
+  allow_crossing_to_gate2_3 = BUSINESS_THRESHOLDS.allow_crossing_auto_paid_step5,
+  offer_rank_receipt = null,
   manual_owner_entry = false,
   on_lease_acquired_hook = null,
 } = {}) {
@@ -1987,6 +1957,7 @@ export async function runGate1BForForm(store, {
     if (!sourcingOutcome || typeof sourcingOutcome !== 'object') {
       throw new TypeError('sourcing_executor must return an outcome object.');
     }
+    offer_rank_receipt = sourcingOutcome.offer_rank_receipt ?? offer_rank_receipt;
     // Queue-wide CAPTCHA / login expiry MUST pause the queue FIRST, even if the form spec also changed.
     if (sourcingOutcome.status === 'captcha_triggered' || sourcingOutcome.status === 'login_expired') {
       const pauseReason = sourcingOutcome.reason || `1688 queue paused due to ${sourcingOutcome.status}`;
@@ -2298,6 +2269,7 @@ export async function runGate1BForForm(store, {
         break;
       }
       sourcingOutcome = nextOutcome;
+      offer_rank_receipt = nextOutcome.offer_rank_receipt ?? offer_rank_receipt;
       const nextQuotes = Array.isArray(nextOutcome.quotes) && nextOutcome.quotes.length > 0
         ? nextOutcome.quotes
         : [nextOutcome.quote];
@@ -2477,7 +2449,7 @@ export async function runGate1BForForm(store, {
     });
     const qEvaluations = qEnrichedScenarios.map((raw, i) => {
       const authoritativeInput = applyAuthoritativeQuoteToScreenInput(raw, activeQuote, activePlan, qQuoteBindings[i], effectiveRevForEval);
-      return evaluateEarlyScreen(authoritativeInput, { profileRevision: effectiveRevForEval });
+      return evaluateEarlyScreen(authoritativeInput, { profileRevision: effectiveRevForEval, includeCostLedger: true });
     });
     if (qEvaluations.some(e => e.gate_status === 'pass' || e.gate_status === 'economic_pass_rights_unsearched')) {
       passingQuoteIds.push(activeQuote.quote_id);
@@ -2692,17 +2664,23 @@ export async function runGate1BForForm(store, {
     } catch { /* ignore */ }
   }
 
-  const countDistinctCheckedFactories = () => {
-    const rows = store.getQuotesForForm(form_id).filter(
-      q => q.spec_version === expectedSpecVersion &&
-        q.goods_first_order_promotion === 0 &&
-        (isQuoteBareGoods(q) || q.freight_first_order_promotion === 0) &&
-        (q.quote_status === 'verified' || q.quote_status === 'superseded_uncompetitive'),
-    );
-    return new Set(rows.map(resolveVerifiedFactoryKey).filter(Boolean)).size;
-  };
+  const factoryState = factorySearchState(store.getQuotesForForm(form_id), form, offer_rank_receipt, as_of_date);
+  const checkedFactoryQuotesCount = factoryState.checked_factory_quotes_count;
+  const exhausted = factoryState.comparable_offers_exhausted;
 
   if (anyRightsHardFail || (allSuppliedFail && interiorPassPrices.length === 0)) {
+    if (!anyRightsHardFail && factoryState.needs_another_before_cost_kill) {
+      const pending = {
+        status: 'gate1b_pending', margin_interval_verdict: 'all_below_30pct',
+        spec_sha256: form.spec_sha256, evaluated_scenarios: evaluatedScenarioSummary,
+        checked_factory_quotes_count: checkedFactoryQuotesCount, second_factory_quote_needed: true,
+        reason: '当前报价低于 30%，需继续核对独立源头厂的整套报价。',
+        ...quotePricing,
+      };
+      store.updateFormLifecycle(form_id, pending.status, { gate1b_result: pending, packaging_redesign_shortlist: null });
+      return { form_id, ...pending, quote: persistedQuote, order_plan: orderPlan,
+        early_screen: evaluations.length === 1 ? evaluations[0] : evaluations, negotiation_shortlist: null, proceed_to_gate2_3: false };
+    }
     let bestPackagingRedesign = null;
     let maxTargetGoodsCnyFor30Pct = null;
     if (!anyRightsHardFail) {
@@ -2785,9 +2763,9 @@ export async function runGate1BForForm(store, {
         }
       }
     }
-    const checkedFactoryQuotesCount = countDistinctCheckedFactories();
     const g1bRes = {
-      status: 'gate1b_rejected',
+      status: bestPackagingRedesign ? 'gate1b_pending' : 'gate1b_rejected',
+      ...(bestPackagingRedesign ? { disposition: 'packaging_redesign_shortlist' } : {}),
       margin_interval_verdict: anyRightsHardFail ? 'rights_conflict' : 'all_below_30pct',
       spec_sha256: form.spec_sha256,
       specific_rights_conflict_proven: anyRightsHardFail,
@@ -2797,24 +2775,22 @@ export async function runGate1BForForm(store, {
       evaluated_scenarios: evaluatedScenarioSummary,
       checked_factory_quotes_count: checkedFactoryQuotesCount,
       ...(maxTargetGoodsCnyFor30Pct !== null ? { target_goods_cny_for_30pct: maxTargetGoodsCnyFor30Pct } : {}),
-      ...(!anyRightsHardFail ? { second_factory_quote_needed: checkedFactoryQuotesCount < BUSINESS_THRESHOLDS.max_1688_factories_to_check } : {}),
+      second_factory_quote_needed: false,
+      scratch_scope: bestPackagingRedesign ? null : 'spec_version_only',
+      ...(exhausted ? { comparable_offers_exhausted: true } : {}),
       ...(bestPackagingRedesign ? { packaging_redesign_shortlist: bestPackagingRedesign } : {}),
-      reasons: evaluations.flatMap(e => e.reasons || []).map(sanitizeDiagnosticText),
+      reasons: [
+        ...evaluations.flatMap(e => e.reasons || []).map(sanitizeDiagnosticText),
+        ...(maxTargetGoodsCnyFor30Pct === null ? [] : ['需把拿货价压到 ¥' + maxTargetGoodsCnyFor30Pct.toFixed(2) + ' 才达标']),
+      ],
     };
-    store.updateFormLifecycle(form_id, 'gate1b_rejected', {
+    store.updateFormLifecycle(form_id, g1bRes.status, {
       gate1b_result: g1bRes,
       negotiation_shortlist: null,
       packaging_redesign_shortlist: bestPackagingRedesign,
     });
     return {
-      form_id,
-      status: 'gate1b_rejected',
-      margin_interval_verdict: g1bRes.margin_interval_verdict,
-      checked_factory_quotes_count: checkedFactoryQuotesCount,
-      ...(maxTargetGoodsCnyFor30Pct !== null ? { target_goods_cny_for_30pct: maxTargetGoodsCnyFor30Pct } : {}),
-      ...(!anyRightsHardFail ? { second_factory_quote_needed: checkedFactoryQuotesCount < BUSINESS_THRESHOLDS.max_1688_factories_to_check } : {}),
-      ...(sampleWarningTag ? { sample_warning_tag: sampleWarningTag } : {}),
-      ...quotePricing,
+      form_id, ...g1bRes,
       quote: persistedQuote,
       order_plan: orderPlan,
       early_screen: evaluations.length === 1 ? evaluations[0] : evaluations,
@@ -2847,12 +2823,12 @@ export async function runGate1BForForm(store, {
 
   if (allSuppliedPass && interiorFailPrices.length === 0 && missingDeclared.length === 0) {
     const latest = store.getCandidateForm(form_id) ?? form;
-    const secondFactoryQuoteNeeded = false;
     const nextStatus = latest.lifecycle_status === 'evaluated' ? 'evaluated' : 'gate1b_passed';
     const g1bRes = {
       status: 'gate1b_passed',
       margin_interval_verdict: 'all_ge_30pct',
-      second_factory_quote_needed: secondFactoryQuoteNeeded,
+      second_factory_quote_needed: false,
+      checked_factory_quotes_count: checkedFactoryQuotesCount,
       spec_sha256: latest.spec_sha256,
       ...(sampleWarningTag ? { sample_warning_tag: sampleWarningTag } : {}),
       ...quotePricing,
@@ -2870,7 +2846,8 @@ export async function runGate1BForForm(store, {
       form_id,
       status: 'gate1b_passed',
       margin_interval_verdict: 'all_ge_30pct',
-      second_factory_quote_needed: secondFactoryQuoteNeeded,
+      second_factory_quote_needed: false,
+      checked_factory_quotes_count: checkedFactoryQuotesCount,
       ...(sampleWarningTag ? { sample_warning_tag: sampleWarningTag } : {}),
       ...quotePricing,
       quote: persistedQuote,
@@ -2898,13 +2875,12 @@ export async function runGate1BForForm(store, {
     const marginRange = margins.length > 0 ? [Math.min(...margins), Math.max(...margins)] : null;
     const anyPendingEval = evaluations.some(ev => ev.gate_status === 'pending' || ev.gate_status === 'deferred');
     const canProceed = allow_crossing_to_gate2_3 === true && missingDeclared.length === 0 && !anyPendingEval && (anyPass || interiorPassPrices.length > 0);
-    const checkedFactoryQuotesCountCross = countDistinctCheckedFactories();
     const g1bRes = {
       status: 'gate1b_pending',
       margin_interval_verdict: 'crosses_30pct',
       spec_sha256: form.spec_sha256,
-      checked_factory_quotes_count: checkedFactoryQuotesCountCross,
-      second_factory_quote_needed: checkedFactoryQuotesCountCross < BUSINESS_THRESHOLDS.max_1688_factories_to_check,
+      checked_factory_quotes_count: checkedFactoryQuotesCount,
+      second_factory_quote_needed: !exhausted && checkedFactoryQuotesCount < BUSINESS_THRESHOLDS.max_1688_factories_to_check,
       owner_review_required: !canProceed || hasInteriorCliffCrossing,
       owner_crossing_override: canProceed,
       ...quotePricing,
@@ -2937,25 +2913,9 @@ export async function runGate1BForForm(store, {
       packaging_redesign_shortlist: null,
     });
     return {
-      form_id,
-      status: 'gate1b_pending',
-      margin_interval_verdict: 'crosses_30pct',
-      checked_factory_quotes_count: checkedFactoryQuotesCountCross,
-      second_factory_quote_needed: checkedFactoryQuotesCountCross < BUSINESS_THRESHOLDS.max_1688_factories_to_check,
-      owner_review_required: g1bRes.owner_review_required,
-      owner_crossing_override: canProceed,
-      ...(sampleWarningTag ? { sample_warning_tag: sampleWarningTag } : {}),
-      ...quotePricing,
-      passing_prices_usd: passingPrices,
-      failing_prices_usd: failingPrices,
-      ...(allSuppliedFail && interiorPassPrices.length > 0 ? { interior_cliff_feasible_prices_usd: interiorPassPrices } : {}),
-      ...(allSuppliedPass && interiorFailPrices.length > 0 ? { interior_cliff_failing_prices_usd: interiorFailPrices } : {}),
-      ...(quotesToEvaluate.length > 1 ? {
-        passing_quote_ids: passingQuoteIds,
-        failing_quote_ids: failingQuoteIds,
-      } : {}),
-      margin_range: marginRange,
-      reason: g1bRes.reason,
+      form_id, ...g1bRes,
+      objective_score_ready: !anyPendingEval && !missingDeclared.length &&
+        (checkedFactoryQuotesCount >= BUSINESS_THRESHOLDS.min_1688_factories_before_cost_kill || exhausted),
       quote: persistedQuote,
       quotes: quotesToEvaluate,
       order_plan: orderPlan,
@@ -4313,136 +4273,6 @@ export function attachCandidateEvidenceReview(
   return boundEnvelope;
 }
 
-const VALID_PEER_COMPARABILITY_RULING_STATUSES = new Set([
-  'confirmed_excluded',
-  'pending_evidence',
-  'confirmed_comparable',
-]);
-
-function normalizeComparabilityTargetKey(raw) {
-  if (!nonemptyStr(raw)) return null;
-  const upper = raw.trim().toUpperCase();
-  const stripped = upper.replace(/^(?:PEER|ASIN|COMPETITOR)[-_:\s]+/, '');
-  return stripped || upper;
-}
-
-/**
- * Bind formal peer comparability rulings (`confirmed_excluded` / `pending_evidence` / `confirmed_comparable`)
- * to a candidate's current spec identity while preserving raw scenarios, raw quotes, and review history.
- * Pure (non-mutating): returns a cloned candidate object ready for deterministic `scoreBatch` / `renderReport`.
- */
-export function applyPeerComparabilityRulings(candidate, rulings, { currentSpecSha = null, currentSpecVersion = null } = {}) {
-  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
-    throw new TypeError('applyPeerComparabilityRulings requires a candidate object.');
-  }
-  const inputList = Array.isArray(rulings) ? rulings : (rulings && typeof rulings === 'object' ? [rulings] : null);
-  if (!inputList || inputList.length === 0) {
-    throw new TypeError('applyPeerComparabilityRulings requires a non-empty ruling or rulings array.');
-  }
-
-  const candId = nonemptyStr(candidate.id)
-    ? candidate.id.trim()
-    : (nonemptyStr(candidate.candidate_id) ? candidate.candidate_id.trim() : null);
-  const resolvedSpecSha = nonemptyStr(currentSpecSha)
-    ? currentSpecSha.trim()
-    : (nonemptyStr(candidate.spec_sha256)
-        ? candidate.spec_sha256.trim()
-        : (nonemptyStr(candidate.form_spec_sha256) ? candidate.form_spec_sha256.trim() : null));
-  const resolvedSpecVer = Number.isInteger(currentSpecVersion) && currentSpecVersion > 0
-    ? currentSpecVersion
-    : (Number.isInteger(candidate.spec_version) && candidate.spec_version > 0 ? candidate.spec_version : null);
-
-  const normalizedIncoming = inputList.map((raw, idx) => {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new TypeError(`Peer comparability ruling at index ${idx} must be an object.`);
-    }
-    const status = nonemptyStr(raw.status) ? raw.status.trim() : '';
-    if (!VALID_PEER_COMPARABILITY_RULING_STATUSES.has(status)) {
-      throw new TypeError(
-        `Peer comparability ruling at index ${idx} has invalid status "${status}"; expected one of confirmed_excluded, pending_evidence, confirmed_comparable.`,
-      );
-    }
-    const source = nonemptyStr(raw.source) ? raw.source.trim() : '';
-    if (!source) {
-      throw new TypeError(`Peer comparability ruling at index ${idx} requires a non-empty source.`);
-    }
-    const reason = nonemptyStr(raw.reason) ? raw.reason.trim() : '';
-    if (!reason) {
-      throw new TypeError(`Peer comparability ruling at index ${idx} requires a non-empty reason.`);
-    }
-    const peerRaw = [raw.peer_asin, raw.target_variant_asin, raw.subject_id].find(nonemptyStr) ?? null;
-    const scenarioId = nonemptyStr(raw.scenario_id) ? raw.scenario_id.trim() : null;
-    if (!peerRaw && !scenarioId) {
-      throw new TypeError(`Peer comparability ruling at index ${idx} requires peer_asin, subject_id, or scenario_id.`);
-    }
-    const peerAsin = peerRaw ? normalizeComparabilityTargetKey(peerRaw) : null;
-    const periodId = nonemptyStr(raw.period_id)
-      ? raw.period_id.trim()
-      : (nonemptyStr(raw.operating_period_id) ? raw.operating_period_id.trim() : null);
-    const rulingCandId = nonemptyStr(raw.candidate_id) ? raw.candidate_id.trim() : candId;
-    const specSha = nonemptyStr(raw.spec_sha256)
-      ? raw.spec_sha256.trim()
-      : (nonemptyStr(raw.form_spec_sha256) ? raw.form_spec_sha256.trim() : resolvedSpecSha);
-    const specVer = Number.isInteger(raw.spec_version) && raw.spec_version > 0
-      ? raw.spec_version
-      : resolvedSpecVer;
-    const evidence = Array.isArray(raw.evidence)
-      ? raw.evidence.filter(nonemptyStr).map(e => e.trim())
-      : [];
-    return {
-      ...(peerAsin ? { peer_asin: peerAsin } : {}),
-      ...(nonemptyStr(raw.subject_id) ? { subject_id: raw.subject_id.trim() } : {}),
-      ...(scenarioId ? { scenario_id: scenarioId } : {}),
-      ...(periodId ? { period_id: periodId } : {}),
-      status,
-      source,
-      reason,
-      ...(evidence.length > 0 ? { evidence } : {}),
-      ...(rulingCandId ? { candidate_id: rulingCandId } : {}),
-      ...(specSha ? { spec_sha256: specSha } : {}),
-      ...(specVer !== null ? { spec_version: specVer } : {}),
-      ...(raw.stale_spec === true ? { stale_spec: true } : {}),
-      ...(nonemptyStr(raw.ruled_at) ? { ruled_at: raw.ruled_at.trim() } : {}),
-    };
-  });
-
-  const out = structuredClone(candidate);
-  const existing = Array.isArray(out.peer_comparability_rulings) ? out.peer_comparability_rulings : [];
-  const merged = [...existing];
-
-  const targetSig = entry => {
-    const peerKey = normalizeComparabilityTargetKey(entry?.peer_asin ?? entry?.target_variant_asin ?? entry?.subject_id) ?? '';
-    const scKey = nonemptyStr(entry?.scenario_id) ? entry.scenario_id.trim() : '';
-    const perKey = nonemptyStr(entry?.period_id ?? entry?.operating_period_id)
-      ? String(entry.period_id ?? entry.operating_period_id).trim()
-      : '';
-    const shaKey = nonemptyStr(entry?.spec_sha256 ?? entry?.form_spec_sha256)
-      ? String(entry.spec_sha256 ?? entry.form_spec_sha256).trim().toLowerCase()
-      : '';
-    const verKey = Number.isInteger(entry?.spec_version) ? String(entry.spec_version) : '';
-    return `${shaKey}|${verKey}|${perKey}|${peerKey}|${scKey}`;
-  };
-
-  for (const nextRuling of normalizedIncoming) {
-    const sig = targetSig(nextRuling);
-    let prevStatus = null;
-    for (let i = merged.length - 1; i >= 0; i -= 1) {
-      if (targetSig(merged[i]) === sig) {
-        prevStatus = merged[i]?.status ?? null;
-        break;
-      }
-    }
-    // Append-only: preserves every prior ruling reason/history and guarantees newest ruling wins.
-    merged.push({
-      ...nextRuling,
-      ...(prevStatus && prevStatus !== nextRuling.status ? { previous_status: prevStatus } : {}),
-    });
-  }
-
-  out.peer_comparability_rulings = merged;
-  return out;
-}
-
 function projectActiveQuotesForResumeHash(usableQuotesPool, requiredQuoteIds, gate1bRecord) {
   const quotes = [...(Array.isArray(usableQuotesPool) ? usableQuotesPool : [])]
     .sort((a, b) => String(a?.quote_id ?? '').localeCompare(String(b?.quote_id ?? '')))
@@ -4472,6 +4302,7 @@ function projectActiveQuotesForResumeHash(usableQuotesPool, requiredQuoteIds, ga
     usable_quotes: quotes,
     gate1b_verdict: gate1bRecord ? {
       status: gate1bRecord.status ?? null,
+      ...(gate1bRecord.owner_crossing_override === true ? { owner_crossing_override: true } : {}),
       margin_interval_verdict: gate1bRecord.margin_interval_verdict ?? null,
       quote_id: gate1bRecord.quote_id ?? null,
       quote_ids: Array.isArray(gate1bRecord.quote_ids) ? [...gate1bRecord.quote_ids].sort() : null,
@@ -4926,6 +4757,9 @@ export async function runPhase2Batch(store, {
     let g1b;
     try {
       const hasVisionInput = Boolean(item.vision_1688_input && typeof item.vision_1688_input === 'object');
+      const decision = store.getCalibrationTrackingForForm(formId, entry.expected_spec_version);
+      const ownerSelected = decision?.owner_decision_source === 'owner_confirmed' &&
+        ['keep', 'sample_check'].includes(decision.owner_decision) && decision.system_verdict === 'crossing_30pct_interval';
       g1b = await runGate1BForForm(store, {
         form_id: formId,
         sourcing_executor: item.sourcing_executor ?? sourcing_executor,
@@ -4935,7 +4769,8 @@ export async function runPhase2Batch(store, {
         profile_revision: profile.revision ?? 59,
         require_ui_readback: item.require_ui_readback,
         as_of_date,
-        allow_crossing_to_gate2_3: item.allow_crossing_to_gate2_3 === true,
+        offer_rank_receipt: item.offer_rank_receipt,
+        allow_crossing_to_gate2_3: item.allow_crossing_to_gate2_3 ?? (ownerSelected || BUSINESS_THRESHOLDS.allow_crossing_auto_paid_step5),
         manual_owner_entry: item.manual_owner_entry === true,
         // P0-29: Dispatch 1688 vision precheck ONLY AFTER authoritative Gate-1B queue admission & exclusive lease acquisition!
         on_lease_acquired_hook: hasVisionInput
@@ -5013,8 +4848,10 @@ export async function runPhase2Batch(store, {
       report.resumable = true;
       return report;
     }
-    if (g1b.proceed_to_gate2_3) {
+    const objectiveOnly = !g1b.proceed_to_gate2_3 && g1b.objective_score_ready === true;
+    if (g1b.proceed_to_gate2_3 || objectiveOnly) {
       readyForGate23.push({
+        objectiveGate: objectiveOnly ? g1b : null,
         item,
         form_id: formId,
         quote_id: g1b.quote?.quote_id ?? null,
@@ -5148,7 +4985,10 @@ export async function runPhase2Batch(store, {
       }
 
       store.updateFormLifecycle(formId, 'gate2_3_in_progress');
-      const researchFn = item.deep_research_executor ?? deep_research_executor;
+      const objectiveOnly = entry.objectiveGate != null;
+      const researchFn = objectiveOnly
+        ? () => crossingObjectiveInputs(item, form, entry.objectiveGate, profile)
+        : item.deep_research_executor ?? deep_research_executor;
       if (typeof researchFn !== 'function') {
         throw new TypeError(`Gate 2/3 requires deep_research_executor for passed form ${formId}.`);
       }
@@ -5226,7 +5066,7 @@ export async function runPhase2Batch(store, {
       // Re-check live form/spec/rights/deferral BEFORE EVERY paid or external dispatch!
       let rightsPreScreenOut = null;
       const rightsInput = researchOut.rights_prescreen_input ?? item.rights_prescreen_input ?? null;
-      if (rightsInput) {
+      if (!objectiveOnly && rightsInput) {
         const preRightsGuard = checkLiveFormAllowsDispatch();
         if (!preRightsGuard.allowed) {
           report.gate2_3.push({ form_id: formId, status: preRightsGuard.status, reason: preRightsGuard.reason, attempt_ids: attemptIds });
@@ -5250,7 +5090,7 @@ export async function runPhase2Batch(store, {
 
       let reviewJudgeOut = null;
       const reviewJudgeInput = researchOut.review_judge_input ?? item.review_judge_input ?? null;
-      if (reviewJudgeInput) {
+      if (!objectiveOnly && reviewJudgeInput) {
         reviewJudgeOut = await runOptionalReviewJudge(reviewJudgeInput, openai_hooks?.review_judge ?? {});
         if (reviewJudgeOut?.attempt_id) attemptIds.push(reviewJudgeOut.attempt_id);
       }
@@ -5312,6 +5152,7 @@ export async function runPhase2Batch(store, {
 
       // Bind authoritative DB form spec identity BEFORE deterministic scoreBatch and bundle hashing
       // so formal comparability rulings validate strictly against current form spec_sha256/spec_version.
+      if (objectiveOnly) rawInputCand.selection_hold = 'crossing_30pct_interval';
       if (latestForm.spec_sha256) {
         rawInputCand.spec_sha256 = latestForm.spec_sha256;
       }
@@ -5375,7 +5216,7 @@ export async function runPhase2Batch(store, {
       const receiptStoreDir = gate4HookOpts.receiptStoreDir ?? gate4HookOpts.receiptDir ?? null;
       const allowTestDoubleReceipt = Boolean(gate4HookOpts.allowTestDoubleReceipt === true);
       const reviewPacket = researchOut.evidence_review_packet ?? item.evidence_review_packet ?? null;
-      if (reviewPacket) {
+      if (!objectiveOnly && reviewPacket) {
         const pktSpecCheck = doesReviewPacketMatchDbFormSpec(reviewPacket, latestForm);
         if (!pktSpecCheck.matches) {
           const stalePktMarker = projectSafeAdvisoryMarker({
@@ -5405,7 +5246,7 @@ export async function runPhase2Batch(store, {
             });
           }
         }
-      } else if (researchOut.evidence_review && typeof researchOut.evidence_review === 'object') {
+      } else if (!objectiveOnly && researchOut.evidence_review && typeof researchOut.evidence_review === 'object') {
         attachedEvidenceReview = attachCandidateEvidenceReview(inputCand, researchOut.evidence_review, null, {
           formSpecSha256: latestForm.spec_sha256,
           receiptStoreDir,
@@ -5433,7 +5274,7 @@ export async function runPhase2Batch(store, {
       // Strictly non-scoring, post-bundleHash, manual-handoff-only, and disabled unless hooks are enabled.
       let returnCauseOut = null;
       const returnCauseInputRaw = researchOut.return_cause_diagnosis_input ?? item.return_cause_diagnosis_input ?? null;
-      if (returnCauseInputRaw && typeof returnCauseInputRaw === 'object') {
+      if (!objectiveOnly && returnCauseInputRaw && typeof returnCauseInputRaw === 'object') {
         const rcHookOpts = openai_hooks?.return_cause_diagnosis ?? {};
         const rcInput = {
           form_id: formId,
@@ -5455,7 +5296,7 @@ export async function runPhase2Batch(store, {
         rawInquiryInput ||
         (inqHookOpts.enabled === true && (qualification?.counts_toward_target === true || item.allow_on_demand_pending === true)),
       );
-      if (shouldAttemptFactoryInquiry) {
+      if (!objectiveOnly && shouldAttemptFactoryInquiry) {
         const inqInput = {
           form_id: formId,
           product_label: scoredCand.label ?? inputCand.label ?? formId,
@@ -5487,6 +5328,7 @@ export async function runPhase2Batch(store, {
         }
       }
 
+      attachAssemblyLedger(scoredResult, { store, batch: boundBatch });
       const resultBytes = serializeRedactedResultBytes(scoredResult);
       const htmlBytes = Buffer.from(
         renderReport(scoredResult, boundBatch, {

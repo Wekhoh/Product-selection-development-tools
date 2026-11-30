@@ -6,6 +6,9 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { assembleAndCommitLiveBatch, normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
+import { factorySearchState } from '../src/sourcing-factories.mjs';
+import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
+import { prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { validateSourcingVerifier1688Output } from '../src/contracts.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
@@ -46,6 +49,7 @@ import {
   DEFAULT_R59_UI_READBACK,
   REPO_ROOT,
   STAGE4_AS_OF_DATE,
+  SYNTHETIC_QUOTE_IMAGE,
   TINY_PNG_B64,
   TINY_PNG_DATA_URI,
   loadR59Profile,
@@ -62,6 +66,7 @@ const synthBatch = loadSyntheticBatch();
 
 const syntheticKitQuote = {
   quote_id: 'synthetic-kit', form_id: 'synthetic-form', unit_price_cny: 25,
+  redacted_screenshot_path: SYNTHETIC_QUOTE_IMAGE,
   observed_at: '2026-11-28', raw_readback_ref: 'synthetic-readback',
   pkg: { length_cm: 12, width_cm: 10, height_cm: 8, unit_weight_kg: 1 },
   ui_readback: DEFAULT_R59_UI_READBACK, vision_inspection: { spec_match_verdict: 'match', component_gaps: [] },
@@ -71,6 +76,13 @@ test('Live 1688 quotes count complete sets only with page and kit evidence', () 
   const raw = syntheticKitQuote;
   const facts = q => [q.quote_status, q.actual_complete_sets];
   assert.deepEqual(facts(normalizeCanonical1688QuoteInput(raw)), ['verified', 100]);
+  for (const image of [
+    { redacted_screenshot_path: null },
+    { redacted_screenshot_path: 'absent.png', redacted_webp_sha256: 'ab'.repeat(32) },
+    { redacted_webp_sha256: 'ab'.repeat(32) },
+  ]) {
+    assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...raw, ...image })), ['pending', 0]);
+  }
   for (const field of Object.keys(DEFAULT_R59_UI_READBACK)) {
     const ui = { ...DEFAULT_R59_UI_READBACK };
     delete ui[field];
@@ -94,12 +106,12 @@ test('Live 1688 quotes count complete sets only with page and kit evidence', () 
     assert.deepEqual(facts(normalizeCanonical1688QuoteInput(normalized)), ['verified', 100]);
   }
   delete receipt.vision_inspection;
-  assert.deepEqual(facts(normalizeCanonical1688QuoteInput(receipt)), ['verified', 100]);
+  assert.deepEqual(facts(normalizeCanonical1688QuoteInput(receipt)), ['pending', 0], 'A historical screenshot digest cannot replace a kit inspection');
   assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...receipt, redacted_webp_sha256: null })), ['pending', 0]);
   assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...receipt, vision_inspection_missing: true })), ['pending', 0]);
-  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({
-    ...receipt, vision_inspection: { spec_match_verdict: 'mismatch', component_gaps: [] },
-  })), ['rejected_spec', 0]);
+  const mismatch = { spec_match_verdict: 'mismatch', component_gaps: [] };
+  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...raw, vision_inspection: mismatch })), ['rejected_spec', 0]);
+  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...receipt, vision_inspection: mismatch })), ['pending', 0]);
 });
 
 test('An unverified historical quote may have unknown packaging', () => {
@@ -107,6 +119,47 @@ test('An unverified historical quote may have unknown packaging', () => {
   assert.equal(quote.quote_status, 'pending');
   assert.equal(quote.actual_complete_sets, 0);
   assert.equal(quote.pkg, null);
+});
+
+test('A saved quote preserves its declared screenshot hash across normalization', () => {
+  withTempDir('quote-exhibit-', dir => {
+    writeFileSync(join(dir, 'quote.png'), Buffer.from(TINY_PNG_B64, 'base64'));
+    const raw = { ...syntheticKitQuote, redacted_screenshot_path: 'quote.png', redacted_webp_sha256: 'af'.repeat(32) };
+    const saved = normalizeCanonical1688QuoteInput(raw, { baseDir: dir });
+    assert.equal(saved.redacted_webp_sha256, raw.redacted_webp_sha256);
+    const legacy = normalizeCanonical1688QuoteInput({ ...raw, redacted_webp_sha256: null }, { baseDir: dir });
+    assert.match(legacy.redacted_webp_sha256, /^[a-f0-9]{64}$/);
+    assert.notEqual(legacy.redacted_webp_sha256, saved.redacted_webp_sha256);
+  });
+});
+
+test('A Terra exhibit belongs to the inspected factory offer and current form', () => {
+  const offer = 'example-offer';
+  const input = { target_spec: { form_id: syntheticKitQuote.form_id }, offer_id: offer, images: [TINY_PNG_DATA_URI] };
+  const prepared = prepareWorkflowTaskRequest('1688-vision', input);
+  const result = parse1688VisionInspectResult({
+    schema_version: 1, contract: 'VisionInspector1688', spec_match_verdict: 'unknown',
+    dimension_weight_findings: { product_dimensions_mm: null, package_dimensions_mm: null, unit_weight_g: null,
+      package_weight_g: null, carton_pack_qty: null, evidence_notes: 'The accessory is partly hidden.' },
+    sensitive_freebie_flags: { oil_or_glue: 'none', battery_type: 'none', strong_magnet: 'none', notes: null },
+    component_gaps: ['Unconfirmed accessory'], wangwang_questions: ['请确认每套是否都包含这个配件？'],
+  });
+  const receipt = { task: '1688-vision', status: 'ready', content_status: 'usable', result,
+    workflow_request_id: workflowLogicalRequestId('1688-vision', prepared.input, prepared.request) };
+  const raw = { ...syntheticKitQuote, offer_id: offer, redacted_screenshot_path: null, vision_receipt: { input, receipt } };
+  const saved = normalizeCanonical1688QuoteInput(raw);
+  assert.deepEqual(saved.vision_inspection.component_gaps, ['Unconfirmed accessory']);
+  assert.equal(saved.actual_complete_sets, 0);
+  const complete = { ...receipt, result: parse1688VisionInspectResult({
+    ...result.output, spec_match_verdict: 'exact_match', component_gaps: [], wangwang_questions: [],
+  }) };
+  const covered = normalizeCanonical1688QuoteInput({ ...raw, vision_receipt: { input, receipt: complete } });
+  assert.deepEqual([covered.quote_status, covered.actual_complete_sets], ['verified', 100]);
+  for (const change of [{ offer_id: 'another-offer' }, { form_id: 'another-form' }, { spec_version: 2 }]) {
+    const other = normalizeCanonical1688QuoteInput({ ...raw, ...change });
+    assert.equal(other.vision_inspection, undefined);
+    assert.equal(other.actual_complete_sets, 0);
+  }
 });
 
 test('Live replay moves a preassembled margin based on a pending or unknown quote to stress only', async () => {
@@ -139,6 +192,26 @@ test('Live replay moves a preassembled margin based on a pending or unknown quot
       assert.equal(store.getQuoteById(syntheticKitQuote.quote_id).actual_complete_sets, 0);
     }
   } finally { store.close(); }
+});
+
+test('assembly admits a fourth factory only for its individually owner-entered quote', async t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  const candidate = { id: syntheticKitQuote.form_id, form: 'Synthetic kit' };
+  const quotes = Array.from({ length: 4 }, (_, i) => ({
+    ...syntheticKitQuote, quote_id: 'quote-' + i, factory_id: 'factory-' + i, fx_cny_per_usd: 7,
+  }));
+  const entry = { candidate, quotes_1688: quotes, scenario_builders: quotes.map(q => ({
+    id: q.quote_id, quote_id: q.quote_id, price_usd: 40, target_variant_asin: 'B0SYNPEER1',
+  })) };
+  const spec = { as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: [entry] };
+  const run = () => assembleAndCommitLiveBatch({ store, spec, profile: r59Profile });
+  await assert.rejects(run, /would reach 4/);
+  quotes[3].manual_owner_entry = true;
+  await run();
+  const saved = store.getQuotesForForm(candidate.id);
+  assert.equal(saved.filter(q => q.quote_status === 'verified').length, 4);
+  assert.deepEqual(saved.filter(q => q.manual_owner_entry).map(q => q.quote_id), ['quote-3']);
 });
 
 test('SQLite keeps a zero-set pending or rejected receipt separate from its 100-set order plan', () => {
@@ -443,7 +516,20 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
       ];
     }),
   }], { searchPages, maxFactoriesToOpen });
-  assert.equal(rank(onlyFactory, pages).comparable_offers_exhausted, true);
+  const form = { form_id: 'synthetic-form', spec_version: 1, spec_sha256: 'a'.repeat(64) };
+  const proof = { ...rank(onlyFactory, pages), target_scope: form };
+  const checkedQuote = {
+    ...form, factory_id: single.factory_id, quote_status: 'verified',
+    goods_first_order_promotion: 0, ui_readback_verified: true, actual_complete_sets: 100,
+    sku_lines_json: JSON.stringify([single]),
+  };
+  assert.equal(proof.comparable_offers_exhausted, true);
+  assert.equal(factorySearchState([checkedQuote], form, proof).needs_another_before_cost_kill, false);
+  for (const target_scope of [undefined, { ...form, spec_version: 2 }, { ...form, spec_sha256: 'b'.repeat(64) }]) {
+    assert.equal(factorySearchState([checkedQuote], form, { ...proof, target_scope }).needs_another_before_cost_kill, true);
+  }
+  const otherListing = { ...checkedQuote, sku_lines_json: JSON.stringify([{ ...single, offer_id: 'unobserved' }]) };
+  assert.equal(factorySearchState([otherListing], form, proof).needs_another_before_cost_kill, true);
   for (const [field, first, second] of [
     ['seller_member_id', 'store-a', 'store-b'],
     ['shop_url', 'https://store-a.1688.com', 'https://store-b.1688.com'],
@@ -1189,7 +1275,7 @@ test('Stage 3A: r59 crosses_30pct never auto-sets owner_crossing_override:true a
     assert.equal(storedG1b.owner_crossing_override, false);
 
     let deepCalls = 0;
-    const batchNoAuth = await runPhase2Batch(store, {
+    const batchInput = {
       profile: r59Profile,
       as_of_date: '2026-11-26',
       items: [{
@@ -1214,13 +1300,25 @@ test('Stage 3A: r59 crosses_30pct never auto-sets owner_crossing_override:true a
         early_screen_builder: esBuilder,
         deep_research_executor: async () => {
           deepCalls += 1;
-          return { batch: { schema_version: 1, profile_revision: 59, candidates: [] } };
+          return { status: 'pending_step5_evidence' };
         },
       }],
-    });
+    };
+    const batchNoAuth = await runPhase2Batch(store, batchInput);
     assert.equal(batchNoAuth.gate1b[0].owner_crossing_override, false);
     assert.equal(batchNoAuth.gate1b[0].proceed_to_gate2_3, false);
+    assert.ok(batchNoAuth.evaluations.length, JSON.stringify(batchNoAuth.gate2_3));
+    assert.equal(store.getCalibrationTrackingForForm('form-cross-auth', 1).system_verdict, 'crossing_30pct_interval');
     assert.equal(deepCalls, 0, 'Gate 2/3 deep_research_executor must NOT run without explicit allow_crossing_to_gate2_3: true');
+
+    store.upsertCalibrationTracking({
+      form_id: 'form-cross-auth', spec_version: 1, system_verdict: 'crossing_30pct_interval',
+      owner_decision: 'sample_check', owner_decision_source: 'owner_confirmed',
+    });
+    const followup = await runPhase2Batch(store, { ...batchInput, resume_skip_completed: true });
+    assert.equal(followup.gate1b[0].proceed_to_gate2_3, true);
+    assert.equal(followup.gate2_3[0].status, 'pending_step5_evidence');
+    assert.equal(deepCalls, 1, 'A previous free score cannot satisfy the requested deep research');
 
     const g1bAuth = await runGate1BForForm(store, {
       form_id: 'form-cross-auth',
@@ -3060,7 +3158,7 @@ test('Step 4 Sign-Off (#7 & #8): r59 17x13=221 order plan + ¥20.20 per-complete
       sourcing_executor: async () => ({ status: 'quoted', quotes: [makeQuoteObj(10, 145), makeQuoteObj(11, 142), makeQuoteObj(12, 140)] }),
       early_screen_builder: esBuilder,
     });
-    assert.equal(unverifiedRes.status, 'gate1b_rejected');
+    assert.equal(unverifiedRes.status, 'gate1b_pending');
     assert.equal(unverifiedRes.checked_factory_quotes_count, 0);
     assert.equal(unverifiedRes.second_factory_quote_needed, true);
 
@@ -3249,7 +3347,7 @@ test('1688 superseded_uncompetitive archival, expires_at:null, incomplete_cross_
           },
         }),
       });
-      assert.equal(g1bFirstFail.status, 'gate1b_rejected');
+      assert.equal(g1bFirstFail.status, 'gate1b_pending');
       assert.equal(g1bFirstFail.second_factory_quote_needed, true);
 
       const g1bSecondPass = await runGate1BForForm(gateDb, {
@@ -3351,7 +3449,7 @@ test('1688 superseded_uncompetitive archival, expires_at:null, incomplete_cross_
         },
       };
       const bRun1 = await runPhase2Batch(r2Store, { profile: r59Profile, as_of_date: '2026-11-24', items: [seqBatchItem] });
-      assert.equal(bRun1.gate1b[0].status, 'gate1b_rejected');
+      assert.equal(bRun1.gate1b[0].status, 'gate1b_pending');
       assert.equal(bRun1.gate1b[0].second_factory_quote_needed, true);
       assert.equal(batchFactoryCalls, 1);
 
@@ -3471,7 +3569,7 @@ test('1688 superseded_uncompetitive archival, expires_at:null, incomplete_cross_
         },
       });
       assert.equal(g1bSameFac.checked_factory_quotes_count, 2);
-      assert.equal(g1bSameFac.second_factory_quote_needed, true);
+      assert.equal(g1bSameFac.second_factory_quote_needed, false);
     } finally {
       r3Store.close();
     }

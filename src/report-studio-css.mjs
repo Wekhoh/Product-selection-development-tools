@@ -428,7 +428,7 @@ code,.mono-id,.mono-kw{
 
 .inline-score-status{
   margin-top:1.1rem;
-  padding-block:0.75rem;
+  padding:0.75rem 0;
   border-bottom:1px solid var(--hairline);
   font-size:0.90625rem;
 }
@@ -862,6 +862,21 @@ p+p{margin-top:0.35rem}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}
 }
+.selection-ledger,.scratched-ledger{border-block-start:1px solid var(--ink);padding-block:1rem;margin-block:2rem}
+.selection-ledger h2{font-size:1.25rem;margin-block-end:.7rem}
+.wave-directions,.card-checks ul,.scratched-ledger ul{padding-inline-start:1.25rem;margin-block:.5rem}
+.wave-directions{display:flex;flex-wrap:wrap;gap:.5rem 2rem}
+.card-checks{background:#f6eddc;color:#442e18;padding:.8rem 1rem;margin-block:1rem}
+.card-checks div+div{margin-block-start:.8rem}
+.card-checks ul{margin-block-end:0}
+.checks-complete,.spec-pair .muted{color:var(--muted)}
+.spec-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem;margin-block:1rem}
+.spec-pair figure{margin:0;min-width:0}
+.spec-pair figcaption{font-weight:650;color:var(--ink);margin-block-end:.4rem}
+.spec-pair .zoom-trigger{display:block}
+.spec-pair .zoom-trigger>*{display:block;width:100%;height:auto;max-height:20rem;object-fit:contain}
+.scratched-ledger summary{cursor:pointer;font-weight:620}
+@media(max-width:36rem){.spec-pair{gap:.5rem}.wave-directions{display:block}}
 @media print{
   body{background:#fff;color:#000;font-size:9.5pt}
   .studio-page{padding:0}
@@ -876,7 +891,6 @@ p+p{margin-top:0.35rem}
 `;
 
 export const R58_AI_SECTIONS_CSS = `
-.inline-score-status{padding:0.75rem 0}
 .state-muted{color:#383a42}
 .state-muted .dot{background:#383a42}
 .rt-audit .rt-head{margin-bottom:0.35rem}

@@ -1169,7 +1169,9 @@ test('Astra Round-2 H2 Regression: runGate1BForForm interior $50.00 cliff probe 
         },
       ]),
     });
-    assert.equal(g1b.status, 'gate1b_rejected', 'Must NOT omit $1.51 Bulky packaging fee at interior $50.00 cliff probe');
+    assert.equal(g1b.margin_interval_verdict, 'all_below_30pct', 'The $50.00 cliff probe includes the $1.51 Bulky packaging fee');
+    assert.equal(g1b.status, 'gate1b_pending');
+    assert.equal(g1b.second_factory_quote_needed, true);
     assert.equal(g1b.proceed_to_gate2_3, false);
   } finally {
     store.close();

@@ -1925,24 +1925,22 @@ export function evaluateEarlyScreen(input, options = {}) {
     ...(activeSkuLines ? { sku_lines: activeSkuLines } : {}),
   });
   const earlyKitIncomplete = earlyKitCheck.is_cross_factory_or_incomplete;
-  const ledger = calculateEconomics(
-    {
-      id, saleable_unit, price_usd, refund_fraction,
-      ...(earlyKitIncomplete
-        ? { single_factory_complete_kit: false }
-        : (earlyKitCheck.resolved_factory_id ? { factory_id: earlyKitCheck.resolved_factory_id } : {})),
-      ...(requiredCouponFeeUsd > 0 ? {
-        coupon_redemption_fee_usd: requiredCouponFeeUsd,
-        coupon_campaign_units: couponCampaignUnits,
-        include_coupon_campaign_flat: includeCouponCampaignFlat,
-        coupon_fee_already_in_other: true,
-      } : {}),
-      ...(hasExplicitPhysical ? { physical_return_fraction } : {}),
-      ...(orderPlan && finite(fx) && fx > 0 ? { source_inputs: { fx_cny_per_usd: fx } } : {}),
-      assumptions, lines,
-    },
-    { profileRevision: rev },
-  );
+  const costLedger = {
+    id, saleable_unit, price_usd, refund_fraction,
+    ...(earlyKitIncomplete
+      ? { single_factory_complete_kit: false }
+      : (earlyKitCheck.resolved_factory_id ? { factory_id: earlyKitCheck.resolved_factory_id } : {})),
+    ...(requiredCouponFeeUsd > 0 ? {
+      coupon_redemption_fee_usd: requiredCouponFeeUsd,
+      coupon_campaign_units: couponCampaignUnits,
+      include_coupon_campaign_flat: includeCouponCampaignFlat,
+      coupon_fee_already_in_other: true,
+    } : {}),
+    ...(hasExplicitPhysical ? { physical_return_fraction } : {}),
+    ...(orderPlan && finite(fx) && fx > 0 ? { source_inputs: { fx_cny_per_usd: fx } } : {}),
+    assumptions, lines,
+  };
+  const ledger = calculateEconomics(costLedger, { profileRevision: rev });
   if (earlyKitIncomplete) {
     ledger.single_factory_complete_kit = earlyKitCheck;
   }
@@ -2103,6 +2101,7 @@ export function evaluateEarlyScreen(input, options = {}) {
       margin: !marginComplete ? 'pending' : marginPass ? 'pass' : 'fail',
     },
     ledger,
+    ...(options.includeCostLedger ? { cost_ledger: costLedger } : {}),
     metrics: {
       price_usd,
       net_revenue_usd: ledger.net_revenue_usd,

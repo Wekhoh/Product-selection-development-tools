@@ -1,0 +1,191 @@
+import { sameRevision } from './selection-ledger.mjs';
+export { packagingRescues } from './selection-ledger.mjs';
+import { nonemptyStr } from './utils/objects.mjs';
+
+const channelLabels = ['关键词榜单', '精品店与新品店铺', '类目供给缺口', '1688 站内上升榜', '站外真实需求'];
+const channelStates = {
+  has_leads: '查到线索', checked_zero: '已查，零线索',
+  not_scheduled: '本轮未安排', paused_error: '遇阻暂停',
+};
+const pools = {
+  crossing_30pct_interval: '跨 30% 待核', packaging_redesign_shortlist: '改包装可救',
+  private_mold_reserved: '私模留存', pending_evidence: '待补证', hard_excluded: '已划掉',
+};
+
+function cardAttachment(result, original, key, contract) {
+  const raw = result?.[key] ?? original?.[key] ?? original?.presentation?.[key];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.contract !== contract || !nonemptyStr(raw.form_id)) return null;
+  const id = result?.candidate_id ?? original?.id;
+  return !nonemptyStr(id) || raw.form_id.trim() === id.trim() ? raw : null;
+}
+
+export function resolveR59ReturnCauseDiagnosis(result, original) {
+  const raw = cardAttachment(result, original, 'return_cause_diagnosis', 'ReturnCauseDiagnosis');
+  return ['verified_variant_quotes', 'partial_or_unverified_variant', 'insufficient_evidence'].includes(raw?.evidence_status) ? raw : null;
+}
+
+export function resolveR59FactoryInquiryChecklist(result, original) {
+  const raw = cardAttachment(result, original, 'factory_inquiry_1688', 'FactoryInquiryChecklist1688');
+  if (raw?.auto_send_prohibited !== true) return null;
+  const structured = Array.isArray(raw.structured_items) ? raw.structured_items.filter(it => it && typeof it === 'object') : [];
+  const questions = Array.isArray(raw.wangwang_questions) ? raw.wangwang_questions.filter(nonemptyStr) : [];
+  return (structured.length || questions.length) === 5 ? raw : null;
+}
+
+export function renderSelectionLedger(result, format, escape) {
+  const ledger = result.selection_ledger;
+  const assembly = ledger?.mode === 'assembly';
+  const count = key => format(ledger?.[key]);
+  const dispositions = ledger ? ledger.dispositions : result.summary?.dispositions;
+  const holdings = Object.entries(pools).filter(([key]) => !assembly || Number.isFinite(dispositions?.[key]))
+    .map(([key, label]) => label + ' ' + format(dispositions?.[key]));
+  const waves = ledger?.waves?.length ? ledger.waves : assembly ? [] : [{}];
+  const channels = waves.map(wave => {
+    const directions = channelLabels.map((label, index) => {
+      const state = wave.directions?.[index + 1];
+      const status = Object.hasOwn(channelStates, state) ? channelStates[state] : '未收到回执';
+      return '<li><strong>' + label + '</strong> ' + status + '</li>';
+    });
+    const waveName = wave.wave_id ? '<p>' + escape(wave.wave_id) + '</p>' : '';
+    return waveName + '<ul class="wave-directions">' + directions.join('') + '</ul>';
+  });
+  const headline = assembly
+    ? '本批组装实查 ' + count('inspected') + ' 款 ／ 净合格 ' + count('delivered') + ' 张'
+    : '目标净合格 ' + count('target') + ' 张 ／ 实交 ' + count('delivered') +
+      ' 张（新挖 ' + count('new_delivered') + '，蓄水池存货 ' + count('stock_delivered') + '）';
+  const balances = [];
+  if (!assembly) balances.push('实查 ' + count('inspected') + ' 款');
+  if (!assembly || Number.isFinite(ledger.remaining)) balances.push('池内余 ' + count('remaining') + ' 款');
+  if (!assembly || Number.isFinite(ledger.deep_research)) balances.push('入选深究夹在研 ' + count('deep_research') + ' 款');
+  return '<section class="selection-ledger"><h2>本批蓄水池进出与五路渠道底账</h2><p>' + headline + '</p>' +
+    (balances.length ? '<p>' + balances.join('，') + '</p>' : '') +
+    (holdings.length ? '<p>' + holdings.join(' ／ ') + '</p>' : '') +
+    (channels.length ? channels.join('') : '<p>本批未附五路渠道发现回执。</p>') + '</section>';
+}
+
+const visionBanners = {
+  gaps_found: 'Terra 已验图 · 发现配件或材质细节待向工厂确认（暂按未齐套留待补证）。',
+  mismatch: 'Terra 已验图 · 判定当前工厂规格与目标款不符。',
+  missing: '缺少 Terra 验图，工厂所选规格是否齐套待核。',
+};
+
+export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inquiry }) {
+  const checks = candidate.selection_checks ?? {};
+  const gaps = [];
+  const skips = [];
+  if (checks.main_entry !== true) gaps.push('缺少主买词回执，需求与精准竞价待核。');
+  if (checks.pagination !== true) gaps.push('缺少连续翻页见底回执，同款总销量待核。');
+  if (checks.visual_peers !== true) gaps.push('同款拼图或逐款规格比对缺回执，价格带待核。');
+  if (checks.price_band === false) gaps.push('同款售价缺少可核对的价格历史，价格带待核。');
+  if (checks.q31_leaf_page === false) gaps.push('小类前 100 名单页、样本身份或月销量待核，新品起步样板待补证。');
+  const vision = checks.vision_status ?? (checks.vision ? 'passed' : 'missing');
+  if (Object.hasOwn(visionBanners, vision)) gaps.push(visionBanners[vision]);
+  if (checks.readback !== true) gaps.push('缺少 1688 页面五项回读，百套结算数量或所选规格待核。');
+  else if (!candidate.presentation?.selected_sku_screenshot_data_uri) {
+    gaps.push('已收到 1688 页面五项回读，所选报价的脱敏截图待补。');
+  }
+  if (candidate.sp_api_calibration?.finalist_calibration_complete !== true) {
+    gaps.push('缺少完整 SP-API 校准，待核官方包装、费用或美国站销售限制。');
+  }
+  if (checks.needs_another_before_cost_kill && checks.checked_factories === 1 &&
+      ['fail', 'cross'].includes(snapshot.marginFloorStatus)) {
+    gaps.push('目前仅核实一家齐套源头厂，继续核第 2–3 家报价后再定。');
+  }
+  if (checks.dispute || snapshot.pendingPeerCount) gaps.push('终审对同款规格仍有异议，暂不计入合格张数。');
+  else if (snapshot.aiDisputeCount) gaps.push('独立复核发现同款规格有异议，等待正式裁定。');
+
+  const crossing = candidate.selection_hold === 'crossing_30pct_interval' ||
+    scored.effective_disposition === 'crossing_30pct_interval';
+  if (candidate.selection_hold === 'crossing_30pct_interval' ||
+      (crossing && !diagnosis && !inquiry && !candidate.design_figures_rule_skipped)) {
+    skips.push('毛利跨 30% 待核 · 暂未跑差评/专利付费深挖');
+  } else if (scored.qualification?.counts_toward_target || diagnosis || inquiry) {
+    if (!diagnosis) gaps.push('缺少差评与退货原因核对。');
+    if (!candidate.judgments?.specific_design_rights?.prescreen_completed) gaps.push('缺少针对本规格的权利预查回执。');
+    if (!inquiry) gaps.push('缺少按本规格整理的 1688 问厂清单。');
+  }
+  if (candidate.design_figures_rule_skipped === true) {
+    skips.push('未检出相关在期 USD 外观附图 · 按规则免跑附图比对');
+  }
+  if ((checks.first_factory_passed || checks.checked_factories === 1) && checks.vision && checks.readback &&
+      snapshot.marginFloorStatus === 'pass' && !snapshot.pendingPeerCount && !snapshot.aiDisputeCount) {
+    skips.push('首家源头厂毛利稳过 30% · 按防滑块规则停翻第 2 家');
+  }
+  const group = (label, rows) => rows.length
+    ? '<div><strong>' + label + '</strong><ul>' + rows.map(line => '<li>' + line + '</li>').join('') + '</ul></div>'
+    : '';
+  if (!gaps.length && !skips.length) return '<p class="checks-complete">本卡已核对主买词、同款、货源和官方费用。</p>';
+  return '<aside class="card-checks" aria-label="缺口与规则免跑">' +
+    group('待补证', gaps) + group('按规则暂缓或免跑', skips) + '</aside>';
+}
+
+export function renderSpecPair(presentation, imagePool, imageUri, cardId) {
+  const target = imageUri(presentation.target_variant_image_data_uri);
+  const reference = target ? null : imageUri(presentation.hero_image_data_uri) ?? imageUri(presentation.image_data_uri);
+  const quotation = imageUri(presentation.selected_sku_screenshot_data_uri);
+  const labels = {
+    verified: '1688 选定规格与百套结算截图', mismatch: '1688 实拍报价截图（规格不符留档）',
+    pending: '1688 实拍报价截图（待补五项回读或齐套核实）',
+  };
+  const status = presentation.selected_sku_screenshot_status ?? 'pending';
+  const figures = [
+    ['amazon', reference ? '亚马逊参考主图（待单绑目标变体）' : '亚马逊目标变体主图', target ?? reference],
+    ['factory', Object.hasOwn(labels, status) ? labels[status] : labels.pending, quotation],
+  ].map(([side, label, uri]) => {
+    const caption = '<figcaption>' + label + '</figcaption>';
+    if (!uri) return '<figure>' + caption + '<p class="muted">缺少对应图片</p></figure>';
+    const zoomId = cardId + '-' + side + '-zoom';
+    const media = imagePool.renderImage(uri, { alt: label });
+    return '<figure>' + caption + '<a class="zoom-trigger" href="#' + zoomId + '" aria-label="放大' + label + '">' + media + '</a>' +
+      '<div class="css-lightbox" id="' + zoomId + '" role="dialog" aria-label="' + label + '">' +
+      '<a class="lb-backdrop" href="#' + cardId + '" aria-label="关闭大图"></a><div class="lb-sheet">' +
+      '<div class="lb-head"><strong>' + label + '</strong><a class="lb-close" href="#' + cardId + '">关闭返回</a></div>' +
+      media + '</div></div></figure>';
+  });
+  return '<section class="spec-pair" aria-label="同规格图片核对">' + figures.join('') + '</section>';
+}
+
+export function renderHoldingLedger(result, snapshots, packaging, { escape, reasonText, rangeText }) {
+  const cards = result.candidates ?? [];
+  const crossing = cards.flatMap((card, i) => card.effective_disposition === 'crossing_30pct_interval'
+    ? ['<li><a href="#candidate-' + (i + 1) + '">' + escape(card.label ?? card.candidate_id) + '</a></li>'] : []);
+  const runLedger = result.selection_ledger?.scratched;
+  const snapshotById = new Map(snapshots.map(s => [runLedger ? s.formId : s.candidateId, s]));
+  const scratched = runLedger ?? cards.flatMap(card => {
+    if (!['excluded', 'deferred'].includes(card.queue) &&
+        !['hard_excluded', 'deferred'].includes(card.effective_disposition)) return [];
+    const primary = card.operating_periods?.find(p => p.id === card.qualification?.display_period_id) ?? card;
+    const failed = primary.screening?.conditions?.filter(c => ['fail', 'defer'].includes(c.status)) ?? [];
+    const steps = {
+      strong_date_dependency: '发现初筛', reference_price: '同款价格核验', margin: '1688 核价',
+      specific_form_rights: '权利预查', public_compliance_or_category_ban: '合规核验',
+    };
+    return [{
+      form_id: card.candidate_id, label: card.label ?? card.candidate_id, step: steps[failed[0]?.id] ?? '筛查',
+      reason: failed.map(check => reasonText(check.reason)).join('，'),
+      target_goods_cny_for_30pct: primary.diagnostics?.economics?.target_goods_cny_for_30pct,
+    }];
+  });
+  const rescued = new Map(packaging.map(item => [item.form_id, item]));
+  const rows = scratched.filter(row => {
+    const key = snapshotById.get(row.form_id)?.formId ?? row.form_id;
+    return !rescued.has(key) || !sameRevision(row, rescued.get(key));
+  }).map(row => {
+    const snapshot = snapshotById.get(row.form_id);
+    const costOnly = snapshot?.marginOnlyRejection ?? row.margin_interval_verdict === 'all_below_30pct';
+    let target = '';
+    if (costOnly) {
+      const amount = Number.isFinite(row.target_goods_cny_for_30pct) ? row.target_goods_cny_for_30pct.toFixed(2) :
+        (snapshot?.targetGoodsCnyAt30Pct ? rangeText(snapshot.targetGoodsCnyAt30Pct) : null);
+      target = amount ? '，需把拿货价压到 ¥' + amount + ' 才达标' : '，达到 30% 毛利所需拿货价待核';
+    }
+    const reasons = Array.isArray(row.reasons) ? row.reasons.map(reasonText) : [];
+    return '<li><strong>' + escape(row.label) + '</strong> · ' + escape(row.step) + ' · ' +
+      escape(reasons.join('，') || reasonText(row.reason || '原因待补证')) + target + '</li>';
+  });
+  const empty = runLedger ? '本轮没有划掉或暂缓的款式。' : '本批未提供完整的逐款淘汰记录。';
+  const count = runLedger || rows.length ? '（' + rows.length + '）' : '';
+  return (crossing.length ? '<section class="method-section"><h2>跨 30% 待核区</h2><ul>' + crossing.join('') + '</ul></section>' : '') +
+    '<details class="scratched-ledger"><summary>本轮划掉与暂缓' + count + '</summary>' +
+    (rows.length ? '<ul>' + rows.join('') + '</ul>' : '<p>' + empty + '</p>') + '</details>';
+}

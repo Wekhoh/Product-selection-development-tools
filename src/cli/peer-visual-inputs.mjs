@@ -1,15 +1,18 @@
 import { readFile } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
-import { unwrapMcpEnvelope } from '../adapters/mcp-envelope.mjs';
+import { isFailedOrEmptyRawReceipt, unwrapMcpEnvelope } from '../adapters/mcp-envelope.mjs';
 import { MAX_CONTACT_SHEET_TILES } from '../openai/workflow-tasks.mjs';
 import { isPlainObject } from '../utils/objects.mjs';
 
 // A renderer and a Luna request must consume the same ordered rows, including the last short sheet.
 export function preparePeerSheets(receipt, { target_spec, options = {} }) {
-  const items = unwrapMcpEnvelope(receipt)?.items;
-  if (!Array.isArray(items) || !items.length || !isPlainObject(target_spec)) {
+  const pages = receipt?.pages ?? [receipt];
+  if (!Array.isArray(pages) || !pages.length || !isPlainObject(target_spec) ||
+      pages.some(page => isFailedOrEmptyRawReceipt(page) || !Array.isArray(unwrapMcpEnvelope(page)?.items))) {
     throw new TypeError('Expected a SellerSprite receipt with items and a target_spec.');
   }
+  const items = pages.flatMap(page => unwrapMcpEnvelope(page).items);
+  if (!items.length) throw new TypeError('Expected at least one listing for visual review.');
   const sheets = [];
   const seen = new Set();
   for (const [i, row] of items.entries()) {

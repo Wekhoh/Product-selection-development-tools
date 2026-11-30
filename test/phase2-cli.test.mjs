@@ -18,6 +18,7 @@ import { scoreBatch } from '../src/scoring.mjs';
 import { buildEvergreen2027OffPeakEconomics } from '../src/raw-ingest.mjs';
 import {
   DEFAULT_R59_UI_READBACK,
+  TINY_PNG_B64,
   REPO_ROOT,
   loadR59Profile,
   loadSyntheticBatch,
@@ -31,6 +32,8 @@ import {
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
 import { resolveCanonicalRepoBudgetDbPath, runPhase2Cli } from '../src/phase2-cli.mjs';
+
+import { selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
 
 const r59Profile = loadR59Profile();
 const syntheticFixture = loadSyntheticBatch();
@@ -235,10 +238,81 @@ test('an empty export database derives the same qualifying physical specificatio
       const run = await runCliMem(['export-report', '--db', db, '--batch', join(REPO_ROOT, 'fixtures/synthetic-batch.json'),
         '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json'), '--output', output]);
       assert.equal(run.code, 0, run.stderr);
+      const scored = JSON.parse(readFileSync(join(output, 'result.json')));
+      const ledger = scored.selection_ledger;
+      assert.equal(ledger.mode, 'assembly');
+      assert.equal(ledger.delivered, scored.summary.qualifying);
+      assert.equal(ledger.inspected, scored.candidates.length);
+      assert.equal(ledger.remaining, 0);
+      assert.equal(ledger.deep_research, 0);
+      assert.equal(ledger.dispositions.hard_excluded, scored.summary.dispositions.hard_excluded + scored.summary.dispositions.deferred);
+      assert.equal(ledger.scratched.length, ledger.dispositions.hard_excluded);
+      assert.equal(ledger.dispositions.packaging_redesign_shortlist, scored.packaging_redesign_shortlist?.length ?? 0);
+      assert.deepEqual(Object.values(ledger.waves[0].directions), Array(5).fill('not_scheduled'));
       assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM candidate_forms').get().n, 0);
       const expected = replayBatchIntoStore(store, { batch: loadSyntheticBatch(), profile: r59Profile }).presentation_specs;
       assert.equal(expected.length, 2);
       assert.deepEqual(JSON.parse(readFileSync(join(output, 'receipt.json'))).presentation_specs, expected);
+    } finally { store.close(); }
+  });
+});
+
+test('a read-only assembly ledger counts only this batch’s waves and exposes absent legacy pool tables', async () => {
+  await withTempDirAsync('assembly-ledger-', async dir => {
+    const path = join(dir, 'snapshot.sqlite'), input = join(dir, 'batch.json'), output = join(dir, 'report');
+    const batch = { ...loadSyntheticBatch(), batch_id: 'current-wave' };
+    const lowPrice = { ...structuredClone(batch.candidates[0]), id: 'low-price' };
+    lowPrice.screening.reference_price_usd.value = 19.99;
+    const seasonal = { ...structuredClone(batch.candidates[0]), id: 'fixed-holiday' };
+    seasonal.screening.strong_date_dependency.value = true;
+    batch.candidates.push(lowPrice, seasonal);
+    batch.packaging_redesign_shortlist = [lowPrice.id, 'other-batch'].map(form_id => ({
+      form_id, eligible: true, overshoot_mm: 5, original_margin: 0.2, redesigned_margin: 0.32,
+    }));
+    writeFileSync(input, JSON.stringify(batch));
+    const exportLedger = async () => {
+      const result = await runCliMem(['export-report', '--db', path, '--batch', input, '--output', output,
+        '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json')]);
+      assert.equal(result.code, 0, result.stderr);
+      return JSON.parse(readFileSync(join(output, 'result.json'))).selection_ledger;
+    };
+    // A pre-created, empty SQLite file stays empty during a read-only export.
+    new DatabaseSync(path).close();
+    const blank = await exportLedger();
+    assert.equal(blank.remaining, 0);
+    assert.deepEqual(Object.values(blank.waves[0].directions), Array(5).fill('not_scheduled'));
+    assert.equal(blank.dispositions.packaging_redesign_shortlist, 0);
+    assert.equal(blank.dispositions.hard_excluded, 2);
+    assert.equal(blank.dispositions.deferred, 1);
+    assert.deepEqual(blank.scratched.map(row => row.form_id).sort(), [seasonal.id, lowPrice.id]);
+    const store = openSelectionStore(path);
+    try {
+      const insertWave = store.db.prepare(`INSERT INTO discovery_waves(wave_id,batch_id,trigger_reason,status,
+        channel_outcomes_json,created_at) VALUES(?,?,'reservoir_empty','complete',?,'2026-11-28')`);
+      const wave = { directions: { 2: 'checked_zero', 3: 'has_leads' }, gate0_skipped: [
+        { lead_id: 'same-lead', label: 'Seasonal lead', reason: '只在节日能卖' },
+        { lead_id: 'same-lead', label: 'Seasonal lead', reason: '只在节日能卖' },
+      ] };
+      insertWave.run('current', batch.batch_id, JSON.stringify(wave));
+      insertWave.run('old', 'unrelated-batch', JSON.stringify({ directions: { 5: 'paused_error' } }));
+      store.reservoir.upsertReservoirItem({ synonym_cluster_key: 'stock', canonical_label: 'Stock', primary_direction: 1,
+        wave_id: 'old', lead_id: 'stock', source_channel: 'keyword_library', physical_spec: { material: 'steel' } });
+      const form = store.upsertCandidateForm({ form_id: 'folder', label: 'Folder', buyer_task: 'Synthetic',
+        saleable_set_composition: { components: ['unit'] } }).form;
+      store.upsertCalibrationTracking({ ...form, system_verdict: 'pending_evidence', owner_decision: 'keep', owner_decision_source: 'owner_confirmed' });
+      const ledger = await exportLedger();
+      assert.equal(ledger.remaining, 1);
+      assert.equal(ledger.deep_research, 1);
+      assert.deepEqual(ledger.waves.map(row => row.wave_id), ['current']);
+      assert.deepEqual(ledger.waves[0].directions, wave.directions);
+      assert.equal(ledger.scratched.filter(row => row.lead_id === 'same-lead').length, 1);
+      assert.equal(ledger.dispositions.hard_excluded, blank.dispositions.hard_excluded + 1);
+      store.db.exec('DROP TABLE reservoir_items; DROP TABLE discovery_waves; DROP TABLE calibration_tracking; DROP TABLE lead_form_links; DROP TABLE raw_leads');
+      const legacy = await exportLedger();
+      assert.equal(legacy.remaining, null);
+      assert.equal(legacy.deep_research, null);
+      assert.deepEqual(legacy.waves, []);
+      assert.equal(store._hasTable('reservoir_items'), false);
     } finally { store.close(); }
   });
 });
@@ -253,10 +327,17 @@ test('assemble-live-batch writes a redacted receipt that can atomically deliver 
         saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }], grade_or_material: 'A' };
       store.upsertCandidateForm(original);
       const { form } = store.upsertCandidateForm({ ...original, grade_or_material: 'B' });
+      writeFileSync(join(dir, 'kit.png'), Buffer.from(TINY_PNG_B64, 'base64'));
       const quote = { quote_id: 'syn-quote', factory_id: 'syn-factory', unit_price_cny: 8.317 * 7.2, fx_cny_per_usd: 7.2,
+        redacted_screenshot_path: 'kit.png',
         pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1 }, raw_readback_ref: 'syn-readback',
         ui_readback: DEFAULT_R59_UI_READBACK, vision_inspection: { spec_match_verdict: 'match', component_gaps: [] } };
-      writeFileSync(input, JSON.stringify({ batch_id: 'syn-live', as_of_date: '2026-11-28', candidates: [{ candidate, quotes_1688: [quote] }] }));
+      const evidence = selectionEvidenceFixture({ dir, form, candidate });
+      const scenario = candidate.economics.scenarios[0];
+      scenario.quote_id = quote.quote_id;
+      scenario.price_anchor = { ...candidate.screening.reference_price_usd };
+      writeFileSync(input, JSON.stringify({ batch_id: 'syn-live', as_of_date: '2026-11-28',
+        candidates: [{ ...evidence, candidate, quotes_1688: [quote] }] }));
       const result = await runCliMem(['assemble-live-batch', '--db', db, '--spec', input, '--allow-synthetic', '--report-dir', output]);
       assert.equal(result.code, 0, result.stderr);
       const bytes = name => readFileSync(join(output, name));
@@ -1371,6 +1452,9 @@ test('a mixed Batch uploads only missing work and preserves the local line on st
       const result = JSON.parse(readback.stdout);
       assert.equal(result.reused_workflow_lines.cached.usage_cost_micros, 0);
       assert.equal(result.reconciliation.by_custom_id.line.usable, true);
+      const remoteId = result.reconciliation.by_custom_id.line.workflow_request_id;
+      assert.equal(remoteId, ledger.getAttemptById(attempt_id).batch_manifest.line_specs.line.workflow_context.logical_request_id);
+      assert.notEqual(remoteId, result.reused_workflow_lines.cached.workflow_request_id);
     }
     assert.equal(calls.filter(([method]) => method === 'POST').length, 3);
     const swapped = JSON.parse(readFileSync(manifest, 'utf8'));
@@ -4015,8 +4099,11 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
     const histStore = openSelectionStore(':memory:');
     const r59Prof = JSON.parse(readFileSync(resolve('docs/design/reference-profile.r59.draft.json'), 'utf8'));
     const replayed = replayBatchIntoStore(histStore, { batch: structuredClone(piiBatchObj), profile: r59Prof });
-    const expSha = sha256Hex(Buffer.from(expResRaw, 'utf8'));
-    assert.equal(replayed.result_sha256, expSha, '#14 write point 4 (history-import) must compute result_sha256 on email-redacted result.json');
+    const { selection_ledger: presentationLedger, ...exportedScores } = JSON.parse(expResRaw);
+    assert.equal(presentationLedger.mode, 'assembly');
+    assert.deepEqual(exportedScores, JSON.parse(cli1ResRaw));
+    const replayBytesSha = sha256Hex(Buffer.from(cli1ResRaw, 'utf8'));
+    assert.equal(replayed.result_sha256, replayBytesSha, '#14 historical replay must match the redacted scoring result before the SQLite presentation ledger is attached');
     histStore.close();
 
     // Write point 5: src/pipeline.mjs runPhase2Batch (evaluations.result_sha256 matches redacted resultBytes)
@@ -4106,5 +4193,91 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
       sha256Hex(redactedPipeBytes),
       '#14 write point 5 (pipeline) must hash serializeRedactedResultBytes(scoredResult) identically to redacted result.json',
     );
+  });
+});
+
+test('prune-local protects state, historical receipts, linked evidence and the latest report before any deletion', async () => {
+  await withTempDirAsync('prune-manifest-', async root => {
+    const local = join(root, '.local');
+    function save(file, bytes = '{}') {
+      const path = join(local, file);
+      mkdirSync(join(path, '..'), { recursive: true });
+      writeFileSync(path, bytes);
+      return '.local/' + file;
+    }
+    const receiptDir = 'receipts/codex-evidence-review';
+    function saveReceipt(reviewId) {
+      const body = JSON.stringify({ review_id: reviewId });
+      const hash = sha256Hex(body);
+      return { hash, path: save(`${receiptDir}/receipt-${hash}.json`, body) };
+    }
+    const stored = saveReceipt('stored'), reported = saveReceipt('reported'), orphan = saveReceipt('orphan');
+    const retainedId = '01234567-89ab-4cde-8fab-0123456789ab';
+    const productImage = save('captures/selected-sku.webp'), quoteImage = save('captures/factory quote.webp');
+    const protectedPaths = [
+      save('secrets/one'), save('state/CANDIDATE-PROGRESS.md'), save('state/OWNER-OPERATING-NOTES.md'),
+      save('trials/20261118-r57-closure/proof'), save('trials/20261116-next-cards/new-request-log.json'),
+      save('trials/20261115-next-cards/request-recovery.json'), save('trials/demo/raw/with spaces.png'),
+      save('trials/demo/cited.txt'), save('trials/last/report/index.html'),
+      save('trials/last/report/result.json', JSON.stringify({ candidates: [{ image: productImage, evidence_review: { receipt_sha256: reported.hash } }] })),
+      save('trials/last/report/receipt.json', JSON.stringify({ image: quoteImage, private_retained_ref: 'codex-retained:' + retainedId })),
+      save('trials/last/report/attachment.png'), stored.path, reported.path,
+      save(`${receiptDir}/retained/retained-${retainedId}.meta.json`), save(`${receiptDir}/retained/retained-${retainedId}.bin`),
+      productImage, quoteImage, save('trials/demo/a documented file.png'),
+    ];
+    const history = save('trials/old/investigate.mjs');
+    const temp = save('trials/old/.index.html.00000000-0000-4000-8000-000000000001.tmp', '');
+    const db = new DatabaseSync(join(local, 'state/selection.sqlite'));
+    db.exec('CREATE TABLE old_notes(uncatalogued TEXT)');
+    const insert = db.prepare('INSERT INTO old_notes VALUES (?)');
+    insert.run(JSON.stringify({ evidence: ['../raw/with spaces.png'] }));
+    insert.run(stored.hash);
+    insert.run(orphan.hash + 'f');
+    db.close();
+    mkdirSync(join(root, 'docs'));
+    writeFileSync(join(root, 'docs', 'now.md'), 'Active evidence in ' + protectedPaths[7] +
+      '\n另有截图 ' + protectedPaths.at(-1) + '，仍需保留。');
+    const run = args => runCliMem(['prune-local', ...args], { repoRoot: root });
+    const dry = await run([]);
+    assert.equal(dry.code, 0, dry.stderr);
+    const result = JSON.parse(dry.stdout);
+    assert.equal(result.mode, 'dry-run');
+    assert.deepEqual(result.confirmed.files.map(f => f.path), [temp]);
+    assert.deepEqual(result.uncertain.files.map(f => f.path).sort(), [history, orphan.path].sort());
+    for (const path of [...protectedPaths, '.local/state/selection.sqlite', '../other']) {
+      assert.notEqual((await run(['--apply', '--allow-path', path])).code, 0, path);
+    }
+    assert.notEqual((await run(['--apply'])).code, 0);
+    assert.equal((await run(['--apply', '--allow-path', temp])).code, 0);
+    assert.equal(existsSync(join(root, temp)), false);
+    assert.equal(existsSync(join(root, history)), true);
+  });
+});
+
+test('the selection loop CLI distinguishes a missing intake receipt from an explicitly bounded empty run', async () => {
+  await withTempDirAsync('selection-loop-cli-', async dir => {
+    const db = join(dir, 'blank.sqlite');
+    const input = join(dir, 'handoff.json');
+    writeFileSync(input, JSON.stringify({ batch_id: 'syn-intake', as_of_date: '2026-11-29' }));
+    const args = ['selection-agent-loop', '--input', input, '--db', db, '--report-dir', join(dir, 'report')];
+    assert.notEqual((await runCliMem([...args, '--limit', '0'])).code, 0);
+    const first = await runCliMem(args);
+    assert.equal(first.code, 0, first.stderr);
+    assert.equal(JSON.parse(first.stdout).checkpoint.step_id, 'DiscoveryWavePlanner');
+    const bounded = [...args, '--batch-id', 'syn-bounded', '--limit', '17', '--max-waves', '0'];
+    const report = await runCliMem(bounded);
+    assert.equal(report.code, 0, report.stderr);
+    const completed = JSON.parse(report.stdout);
+    assert.equal(completed.status, 'max_waves', JSON.stringify(completed));
+    assert.equal(completed.selection_ledger.target, 17);
+    assert.equal(completed.selection_ledger.delivered, 0);
+    for (const [name, digest] of Object.entries(completed.outputs)) {
+      assert.equal(sha256Hex(readFileSync(join(dir, 'report', name))), digest);
+    }
+    const repeated = await runCliMem(bounded);
+    assert.equal(JSON.parse(repeated.stdout).replayed, true);
+    const store = openSelectionStore(db, { readOnly: true });
+    try { assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM candidate_presentations').get().n, 0); }
+    finally { store.close(); }
   });
 });
