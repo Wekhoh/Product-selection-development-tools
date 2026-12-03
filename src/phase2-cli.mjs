@@ -953,7 +953,7 @@ function prepareReceiptPreview(source, spec, path, profile, values, testHooks, {
       memory.recordHistoricalAttempt({ ...existing, params: JSON.parse(existing.normalized_params_json),
         source_ledger_ref: existing.source_ledger_ref ?? receipt.attempt_id });
     }
-    return prepareLiveBatch({ store: memory, profile, spec, specBaseDir: dirname(path),
+    return prepareLiveBatch({ store: memory, receiptLedger: source ?? memory, profile, spec, specBaseDir: dirname(path),
       asOfDate: values['as-of'], batchId: values['batch-id'],
       receiptStoreDir: receiptDirectory(values, spec, path, testHooks), testHooks, deferReview });
   } finally {

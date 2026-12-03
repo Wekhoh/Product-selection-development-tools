@@ -53,7 +53,7 @@ function trial(t, items, excluded = [], referencePrice = template.screening.refe
     entry.evidence_review_packet = packet;
     entry.gate4_receipt = envelope;
   }
-  return { entry, run, dir, recordReview, savedForm };
+  return { entry, run, dir, recordReview, savedForm, store };
 }
 
 function pricedTrial(t, items, excluded = []) {
@@ -492,6 +492,25 @@ test('a hand-entered BSR request cannot certify a page with no original sort evi
   const card = (await setup.run()).batch.candidates[0];
   assert.equal(card.selection_checks.q31_leaf_page, false);
   assert.equal(card.newcomer_cohort.query_complete, false);
+});
+
+test('a response-only ranking uses the sort and node of its completed native request', async t => {
+  for (const [sort, accepted] of [['bsr', true], ['total_units', false]]) {
+    const { entry, run, store } = trial(t, [{ asin: 'B0SYNPEER1', price: 49.99, monthlySales: 100 }]);
+    const { items, page } = entry.q31_page;
+    const response = { dataMode: 'NEAR_30_DAYS', items, page };
+    entry.q31_page = { structuredContent: { data: response } };
+    entry.q31_request = { filterSub: 'Y', pageSize: 100, pageNum: 1, node: '111111', order: { field: 'bsr' } };
+    const attempt = store.reserveRequestAttempt({ account_scope: 'test-native', provider: 'sellersprite',
+      tool_name: 'asin_list', observation_cutoff_date: '2026-11-28',
+      params: { marketplace: 'US', filtersub: true, node_paths: ['100000:111111'],
+        page: { cursor: '0', size: 100 }, orderfield: sort } });
+    store.markAttemptInFlight(attempt.attempt_id);
+    store.completeAttempt(attempt.attempt_id, { payload: response });
+    const card = (await run()).batch.candidates[0];
+    assert.equal(card.selection_checks.q31_leaf_page, accepted, sort);
+    assert.equal(card.selection_checks.complete_leaf_count, accepted ? 1 : null);
+  }
 });
 
 test('a different leaf cannot supply returns by changing the card label or its requested BSR node', async t => {

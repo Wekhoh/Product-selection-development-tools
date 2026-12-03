@@ -19,7 +19,7 @@ async function makeInput(dir, evidenceOptions = {}) {
   }
 }
 
-async function runEntrypoints(dir, entry) {
+async function runEntrypoints(dir, entry, originalQuery = null) {
   const spec = { as_of_date: day, receipt_store_dir: '.', candidates: [entry],
     raw_receipt_files: entry.raw_receipt_files, discovery_source_receipts: entry.discovery_source_receipts ?? [] };
   const input = join(dir, 'receipts.json');
@@ -29,9 +29,15 @@ async function runEntrypoints(dir, entry) {
   for (const command of ['single-product', 'daily-batch', 'selection-agent-loop', 'export-report']) {
     const db = join(dir, command + '.sqlite');
     const report = join(dir, command);
-    if (command !== 'export-report') {
+    if (command !== 'export-report' || originalQuery) {
       const setup = openSelectionStore(db);
       try {
+        if (originalQuery) {
+          const attempt = setup.reserveRequestAttempt({ account_scope: 'test-native', provider: 'sellersprite',
+            tool_name: 'asin_list', observation_cutoff_date: day, params: originalQuery });
+          setup.markAttemptInFlight(attempt.attempt_id);
+          setup.completeAttempt(attempt.attempt_id, { payload: entry.q31_page });
+        }
         if (command === 'selection-agent-loop') storeLead(setup, id);
       } finally {
         setup.close();
@@ -61,7 +67,7 @@ async function runEntrypoints(dir, entry) {
     }
     const run = await runCliMem(args, hooks);
     const state = run.stdout.trim() ? JSON.parse(run.stdout) : {};
-    if (command === 'export-report') assert.equal(existsSync(db), false, 'Report export created a source database');
+    if (command === 'export-report' && !originalQuery) assert.equal(existsSync(db), false, 'Report export created a source database');
     const path = join(report, 'result.json');
     outcomes.set(command, {
       candidate: existsSync(path) ? JSON.parse(readFileSync(path)).candidates.find(candidate => candidate.candidate_id === id) : null,
@@ -99,6 +105,26 @@ test('single, daily, interrupted/resumed loop and fresh report export adjudicate
       snapshots.push(result);
     }
     for (const snapshot of snapshots.slice(1)) assert.deepEqual(snapshot, snapshots[0]);
+  });
+});
+
+test('all four entry points recover the query of a row-only provider response by its digest', async () => {
+  await withTempDirAsync('card-native-ranking-', async dir => {
+    const entry = await makeInput(dir);
+    const { page, items } = entry.q31_page;
+    entry.q31_page = { page, items };
+    const file = entry.raw_receipt_files.find(path => path.startsWith('leaf-ranking-'));
+    writeFileSync(join(dir, file), JSON.stringify(entry.q31_page));
+    const query = { marketplace: 'US', filtersub: true, node_paths: ['100000:111111'],
+      page: { cursor: '0', size: 100 }, orderfield: 'bsr' };
+    let reference;
+    for (const [command, { candidate, failure }] of await runEntrypoints(dir, entry, query)) {
+      assert.ok(candidate, failure);
+      assert.equal(candidate.complete_leaf_count, 1, command);
+      assert.equal(candidate.qualification.counts_toward_target, true, command);
+      reference ??= facts(candidate);
+      assert.deepEqual(facts(candidate), reference, command);
+    }
   });
 });
 

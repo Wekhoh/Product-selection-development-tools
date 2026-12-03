@@ -562,6 +562,7 @@ function applySavedCardResearch(candidate, entry, {
 export function prepareLiveBatch({
   store,
   dbPath = null,
+  receiptLedger = store,
   spec,
   specBaseDir = process.cwd(),
   profile,
@@ -648,7 +649,7 @@ export function prepareLiveBatch({
         if (observation && !registered.has(sha256Hex(canonicalJson(observation)))) delete entry.sp_api_calibration_inputs[key];
       }
     }
-    const proof = readSelectionEvidence(entry, savedForm, specBaseDir, cardDay, registered);
+    const proof = readSelectionEvidence(entry, savedForm, specBaseDir, cardDay, registered, receiptLedger);
     const sources = new Map();
     for (const { source_id, payload, canonicalSha, rawFileSha } of payloads) {
       const capture = payload.observed_at ?? unwrapMcpEnvelope(payload)?.observed_at ?? null;

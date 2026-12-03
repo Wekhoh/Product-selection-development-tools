@@ -196,7 +196,7 @@ function selectedBids(line, entry) {
   return plan;
 }
 
-export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_of_date ?? new Date().toISOString().slice(0, 10), registered = null) {
+export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_of_date ?? new Date().toISOString().slice(0, 10), registered = null, receiptLedger = null) {
   const proof = entry.selection_evidence ?? {};
   const main = readSelectionWorkflowLine(proof.main_purchase_entry, 'main-purchase-entry', { form, baseDir });
   const pages = readComparablePages(entry.demand_pages, baseDir, registered);
@@ -210,7 +210,7 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
   const target = asinOf(form.target_child_asin ?? entry.sp_api_calibration_inputs?.asin ??
     (entry.candidate ?? entry).screening?.reference_price_usd?.target_variant_asin ?? listings[0]?.asin);
   const leafPath = leafPathForPeer(target, listings, entry.sp_api_calibration_inputs?.catalogItemRaw);
-  const ranking = readLeafRanking(entry, leafPath.at(-1), baseDir, registered);
+  const ranking = readLeafRanking(entry, leafPath.at(-1), baseDir, registered, receiptLedger);
   return { main, bids: selectedBids(main, entry), demand, peers, listings, target_child_asin: target, leafPath,
     q31: Boolean(ranking), complete_leaf_count: ranking?.complete_count ?? null,
     cohort: leafCohort(entry, ranking, peers, asOfDate), ranking };
@@ -238,25 +238,47 @@ function leafPathForPeer(target, listings, catalogRaw) {
     ? paths[0] : [];
 }
 
-function readLeafRanking(entry, node, baseDir, registered) {
-  const raw = entry.q31_page_file
-    ? parseMcpReceiptText(readFileSync(resolve(baseDir, entry.q31_page_file), 'utf8'), entry.q31_page_file)
-    : entry.q31_page;
+function matchesFirstLeafPage(request, node, size) {
+  const paths = request.node_paths ?? request.nodePaths;
+  const path = Array.isArray(paths) && paths.length === 1 ? paths[0] : null;
+  const requestedNode = request.node ?? request.nodeId ?? String(path ?? '').split(/[:/>]/).at(-1);
+  const cursor = request.page?.cursor;
+  const number = request.pageNum ?? request.page_number ?? (Number.isInteger(request.page) ? request.page : null);
+  const first = number != null ? number === 1 : cursor === 0 || cursor === '0';
+  const requestSize = request.pageSize ?? request.page_size ?? request.size ?? request.page?.size ?? size;
+  return ['Y', true].includes(request.filterSub ?? request.filtersub) && String(requestedNode) === node &&
+    requestSize === 100 && first;
+}
+
+function readLeafRanking(entry, node, baseDir, registered, receiptLedger) {
+  const bytes = entry.q31_page_file ? readFileSync(resolve(baseDir, entry.q31_page_file)) : null;
+  const raw = bytes ? parseMcpReceiptText(bytes.toString('utf8'), entry.q31_page_file) : entry.q31_page;
   if (!node || !raw || isFailedOrEmptyRawReceipt(raw)) return null;
-  if (!entry.q31_page_file && registered && !registered.has(sha256Hex(canonicalJson(raw)))) return null;
+  const digest = sha256Hex(canonicalJson(raw));
+  if (!bytes && registered && !registered.has(digest)) return null;
   const body = unwrapMcpEnvelope(raw);
-  const request = raw.request ?? body?.request ?? body;
   const page = body?.page;
   const items = body?.items;
-  if (!Array.isArray(items) || !items.length || items.length > 100 || request.filterSub !== 'Y' ||
-      (request.pageSize ?? request.page_size ?? request.size ?? page?.size) !== 100 ||
-      (request.pageNum ?? request.page_number ?? (Number.isInteger(request.page) ? request.page : undefined)) !== 1 ||
-      String(request.node ?? request.nodeId) !== node || page?.truncated === true ||
+  if (!Array.isArray(items) || !items.length || items.length > 100 || page?.truncated === true ||
       (items.length < 100 && page?.hasMore !== false)) return null;
-  const orders = [raw, request, body].filter(Boolean).flatMap(data =>
-    [data.order?.field, data.orderField, data.order_field].filter(field => field != null));
-  if (!orders.length || orders.some(field => !['bsr', 'bsr_rank', 'rank', 'sub_bsr'].includes(field)) ||
-      [request.order, body.order].some(order => order?.desc === true || String(order?.direction).toLowerCase() === 'desc')) return null;
+
+  // SellerSprite can return only rows. A completed original request identifies exactly
+  // what those bytes answer. Re-importing hand-written query parameters supplies no such link.
+  const bodyDigest = body === raw ? digest : sha256Hex(canonicalJson(body));
+  const nativeRequests = receiptLedger?._hasTable('api_request_ledger') ? receiptLedger.db.prepare(`
+    SELECT normalized_params_json FROM api_request_ledger
+    WHERE provider = 'sellersprite' AND tool_name = 'asin_list' AND marketplace = 'US'
+      AND mode = 'fresh_observation' AND status = 'completed'
+      AND payload_sha256 IN (?, ?, ?)
+  `).all(digest, bytes ? sha256Hex(bytes) : digest, bodyDigest)
+    .map(row => JSON.parse(row.normalized_params_json)) : [];
+  const request = raw.request ?? body?.request ?? nativeRequests[0] ?? body;
+  if (![request, ...nativeRequests].every(query => matchesFirstLeafPage(query, node, page?.size))) return null;
+  const metadata = [raw, body, request, ...nativeRequests].filter(Boolean);
+  const orderFields = metadata.flatMap(query => [query.order?.field, query.orderField, query.order_field, query.orderfield]
+    .filter(field => field != null));
+  if (!orderFields.length || orderFields.some(field => !['bsr', 'bsr_rank', 'rank', 'sub_bsr'].includes(field)) ||
+      metadata.some(query => query.order?.desc === true || String(query.order?.direction).toLowerCase() === 'desc')) return null;
   const rankOf = row => row.subcategories?.find(category => String(category.code) === node)?.rank ??
     (String(row.current_bsr_node ?? row.leaf_node_id) === node ? row.current_bsr_rank ?? row.leaf_bsr_rank : null);
   const ranked = items.map(row => ({ row, rank: rankOf(row) }));
