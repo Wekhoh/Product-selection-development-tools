@@ -58,6 +58,18 @@ export function readReportedWebSearchCalls(response) {
   return null;
 }
 
+function hasOnlyZeroMeters(value) {
+  if (value == null || value === 0) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.values(value).every(hasOnlyZeroMeters);
+}
+
+export function isUnbilledCancellation(response) {
+  if (response?.status !== 'cancelled' || getWebSearchActions(response).length > 0) return false;
+  return [response.usage, response.error?.usage].every(usage =>
+    usage == null || (typeof usage === 'object' && hasOnlyZeroMeters(usage)));
+}
+
 export function validateBackgroundOptions(options = {}, defaultPollIntervalMs = DEFAULT_POLL_INTERVAL_MS) {
   const pollIntervalMs = options.pollIntervalMs ?? defaultPollIntervalMs;
   if (!Number.isSafeInteger(pollIntervalMs) || pollIntervalMs < 0 || pollIntervalMs > MAX_TIMER_MS) {

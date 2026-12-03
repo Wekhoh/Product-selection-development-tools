@@ -64,6 +64,7 @@ export function batchNeverDispatched(row, manifest = row?.batch_manifest) {
 // retain their order because changing image tiles changes the question.
 export function workflowLogicalRequestId(task, input, request, accountScope = 'openai-default') {
   const { background, ...content } = request;
+  if (!Array.isArray(content.questions)) delete content.prompt_cache_options;
   if (Array.isArray(content.input)) content.input = content.input.map(normalizedUserContent);
   return 'wf:' + task + ':' + sha256Hex(canonicalJson([accountScope, workflowScope(input), content]));
 }

@@ -14,6 +14,7 @@ import {
   parseBatchOutputJsonl,
   reconcileLegacyBudgetIntoStore,
 } from '../src/openai/index.mjs';
+import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 
 const monthUtc = '2026-11';
 const now = () => new Date(`${monthUtc}-20T15:10:00Z`);
@@ -78,6 +79,106 @@ function terminal(id, searches = []) {
     { type: 'message', status: 'completed', content: [{ type: 'output_text', text: 'Reviewed.' }] },
   ], usage);
 }
+
+test('interactive Responses default to a short POST and bound GET, with an explicit synchronous override', async t => {
+  const calls = [];
+  const client = makeClient(t, (path, init) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ method: init.method, path, background: body?.background });
+    if (init.method === 'GET') return Response.json(terminal('resp_default'));
+    if (body.input === 'Queue a fixture.') return Response.json(payload('resp_default', 'queued'));
+    return Response.json(terminal('resp_foreground'));
+  });
+  const submitted = await client.createResponse({ input: 'Queue a fixture.' }, defaultOptions);
+  assert.equal(submitted.status, 'completed');
+  const synchronous = await client.createResponse({ input: 'Return immediately.' }, { background: false });
+  assert.equal(synchronous.status, 'completed');
+  assert.deepEqual(calls, [
+    { method: 'POST', path: '/v1/responses', background: true },
+    { method: 'GET', path: '/v1/responses/resp_default', background: undefined },
+    { method: 'POST', path: '/v1/responses', background: false },
+  ]);
+  assert.equal(client.ledger.getAttemptById(synchronous.attempt_id).background_mode, false);
+});
+
+test('Responses workflow cache options reach the wire, preserving the reusable static prefix and task identity', async t => {
+  const task = 'rights-prescreen';
+  const input = { form_id: 'red', label: 'Sample fixture', buyer_task: 'Hold a sample' };
+  const options = { prompt_cache_options: { ttl: '30m' } };
+  const plain = buildWorkflowTaskRequest(task, input);
+  const cached = buildWorkflowTaskRequest(task, input, options);
+  const second = buildWorkflowTaskRequest(task, { ...input, form_id: 'blue' }, options);
+  assert.deepEqual(cached.prompt_cache_options, { ttl: '30m' });
+  assert.deepEqual(cached.input[0], second.input[0]);
+  assert.deepEqual(cached.text.format, second.text.format);
+  assert.notDeepEqual(cached.input.at(-1), second.input.at(-1));
+  assert.equal(workflowLogicalRequestId(task, input, cached), workflowLogicalRequestId(task, input, plain));
+  let sent;
+  const client = makeClient(t, (path, init) => {
+    sent = JSON.parse(init.body);
+    return Response.json(terminal('resp_cache'));
+  });
+  await client.createResponse(cached);
+  assert.deepEqual(sent.prompt_cache_options, options.prompt_cache_options);
+});
+
+test('a terminal POST binds its ID before receipt storage can throw and another in-flight request settles independently', async t => {
+  const calls = [];
+  const client = makeClient(t, (path, init) => {
+    calls.push(init.method);
+    if (init.method === 'GET') return Response.json(terminal('resp_archive_failure'));
+    const id = JSON.parse(init.body).input === 'Receipt A' ? 'resp_archive_failure' : 'resp_sibling';
+    return Response.json(terminal(id));
+  });
+  const save = client.ledger.savePrivatePayload.bind(client.ledger);
+  let idAtArchiveTime;
+  client.ledger.savePrivatePayload = (attemptId, stage, bytes, options) => {
+    if (stage === 'response_post' && JSON.parse(bytes).id === 'resp_archive_failure') {
+      idAtArchiveTime = client.ledger.getAttemptById(attemptId).provider_response_id;
+      throw new Error('Synthetic receipt storage failure');
+    }
+    return save(attemptId, stage, bytes, options);
+  };
+  const [failure, sibling] = await Promise.allSettled([
+    client.createResponse({ input: 'Receipt A' }, { logicalRequestId: 'fixture-a' }),
+    client.createResponse({ input: 'Receipt B' }, { logicalRequestId: 'fixture-b' }),
+  ]);
+  assert.equal(failure.status, 'rejected');
+  assert.equal(idAtArchiveTime, 'resp_archive_failure');
+  assert.equal(failure.reason.provider_response_id, 'resp_archive_failure');
+  const interrupted = client.ledger.getAttemptByLogicalId('fixture-a');
+  assert.equal(interrupted.provider_response_id, 'resp_archive_failure');
+  assert.equal(interrupted.status, 'pending_recovery');
+  assert.equal(sibling.value.status, 'completed');
+  const recovered = await client.pollBackgroundResponse(interrupted.attempt_id, defaultOptions);
+  assert.equal(recovered.status, 'completed');
+  assert.deepEqual(calls, ['POST', 'POST', 'GET']);
+});
+
+test('freezing a selection run blocks fresh paid admissions and keeps bound GET recovery available', async t => {
+  const calls = [];
+  const policy = { selectionBatchId: 'run', selectionReservoirId: 'lead', selectionTask: 'rights-prescreen' };
+  const client = makeClient(t, (path, init) => {
+    calls.push(init.method);
+    return Response.json(init.method === 'POST' ? payload('resp_admitted', 'queued') : terminal('resp_admitted'));
+  });
+  client.ledger.db.exec(`
+    CREATE TABLE selection_runs(batch_id TEXT PRIMARY KEY, dispatch_frozen INTEGER NOT NULL);
+    CREATE TABLE selection_card_attempts(batch_id TEXT, reservoir_id TEXT, attempt_id TEXT, task TEXT,
+      PRIMARY KEY(batch_id, reservoir_id, attempt_id));
+    INSERT INTO selection_runs VALUES ('run', 0);
+  `);
+  const admitted = await client.createResponse({ input: 'Poll me later.' }, { ...policy, waitForCompletion: false });
+  client.ledger.db.prepare('UPDATE selection_runs SET dispatch_frozen=1 WHERE batch_id=?').run('run');
+  await assert.rejects(client.createResponse({ input: 'A fresh paid task.' }, { ...policy, logicalRequestId: 'frozen-task' }),
+    { code: 'SELECTION_DISPATCH_FROZEN' });
+  assert.equal(client.ledger.getAttemptByLogicalId('frozen-task'), null);
+  const link = client.ledger.db.prepare('SELECT * FROM selection_card_attempts').get();
+  assert.deepEqual({ ...link }, { batch_id: 'run', reservoir_id: 'lead', attempt_id: admitted.attempt_id, task: 'rights-prescreen' });
+  const recovered = await client.pollBackgroundResponse(admitted.attempt_id, { ...policy, ...defaultOptions });
+  assert.equal(recovered.status, 'completed');
+  assert.deepEqual(calls, ['POST', 'GET']);
+});
 
 test('uncapped Responses and Batch reserve configurable estimates while sending no cap', async t => {
   const request = { input: 'Check the public evidence.', tools: [{ type: 'web_search' }], service_tier: 'standard' };
@@ -389,7 +490,7 @@ test('an unrepresentable active cost still binds the response ID and retains a c
   assert.ok(client.ledger.getMonthlySummary().effective_committed_cents > 20_000);
 });
 
-test('background cancellation is bound, single-dispatch, and preserves missing-usage and ambiguous holds', async t => {
+test('background cancellation settles a bound provider cancellation at zero and preserves transport ambiguity', async t => {
   for (const scenario of ['verified-usage', 'null-usage', 'transport-failure', 'foreign-id']) {
     const id = `resp_cancel_${scenario}`;
     const calls = [];
@@ -416,15 +517,16 @@ test('background cancellation is bound, single-dispatch, and preserves missing-u
     } else {
       const result = await cancelling;
       assert.equal(result.response_status, 'cancelled');
-      assert.equal(result.status, scenario === 'null-usage' ? 'pending_recovery' : 'failed_known');
+      assert.equal(result.status, 'failed_known');
     }
     assert.deepEqual(calls, ['POST /v1/responses', `POST /v1/responses/${id}/cancel`]);
     const persisted = client.ledger.getAttemptById(attempt.attempt_id);
     assert.equal(persisted.background_cancel_dispatched_at, now().toISOString());
     assert.equal(persisted.provider_response_id, id);
-    if (scenario === 'verified-usage') {
+    if (scenario === 'verified-usage' || scenario === 'null-usage') {
       assert.equal((await client.cancelResponse(attempt.attempt_id)).already_settled, true);
-      assert.equal(persisted.usage_cost_micros, computeUsageCostMicros({ model, usage }));
+      assert.equal(persisted.confirmed_zero_charge, scenario === 'null-usage');
+      assert.equal(persisted.usage_cost_micros, scenario === 'null-usage' ? 0 : computeUsageCostMicros({ model, usage }));
       assert.equal(calls.length, 2);
     } else {
       assert.equal(persisted.usage_cost_micros, null);
@@ -433,6 +535,28 @@ test('background cancellation is bound, single-dispatch, and preserves missing-u
       assert.equal(calls.at(-1), `GET /v1/responses/${id}`);
       assert.equal(calls.length, 3);
     }
+  }
+});
+
+test('a bound cancelled GET with empty or zero token usage settles only when no billable work was observed', async t => {
+  const cases = [
+    { label: 'null', meters: null, expected: 'failed_known', cost: 0 },
+    { label: 'empty', meters: {}, expected: 'failed_known', cost: 0 },
+    { label: 'zero', meters: { input_tokens: 0, output_tokens: 0 }, expected: 'failed_known', cost: 0 },
+    { label: 'malformed', meters: { input_tokens: 'unknown' }, expected: 'pending_recovery', cost: null },
+    { label: 'search', meters: null, output: [search('ws_final', 'test')], expected: 'pending_recovery', cost: null },
+    { label: 'earlier-search', meters: null, earlier: [search('ws_earlier', 'test')], expected: 'pending_recovery', cost: null },
+  ];
+  for (const { label, meters, earlier = [], output = [], expected, cost } of cases) {
+    const id = 'resp_cancel_' + label;
+    const client = makeClient(t, (path, init) => Response.json(init.method === 'POST'
+      ? payload(id, 'queued', earlier)
+      : payload(id, 'cancelled', output, meters)));
+    const result = await client.createResponse({ input: 'Cancel before any work.' }, defaultOptions);
+    const saved = client.ledger.getAttemptById(result.attempt_id);
+    assert.equal(saved.status, expected, label);
+    assert.equal(saved.usage_cost_micros, cost, label);
+    assert.equal(saved.confirmed_zero_charge, cost === 0, label);
   }
 });
 

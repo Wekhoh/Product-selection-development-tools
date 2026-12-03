@@ -30,7 +30,7 @@ import {
   sanitizeDiagnosticText,
 } from '../contracts.mjs';
 import { canonicalJson, sha256Hex } from '../store.mjs';
-import { hasPersistedBackgroundTerminal } from './background.mjs';
+import { hasPersistedBackgroundTerminal, isUnbilledCancellation } from './background.mjs';
 import {
   OpenAiError,
   OpenAiPolicyError,
@@ -990,6 +990,19 @@ function quoteIdent(name) {
   return `"${name}"`;
 }
 
+function hasArchivedZeroCancellation(row) {
+  if (!row.cancellation_receipt || !row.cancellation_id || !row.cancellation_sha ||
+      (row.cancellation_floor ?? 0) > 0 || sha256Hex(row.cancellation_receipt) !== row.cancellation_sha) {
+    return false;
+  }
+  try {
+    const receipt = JSON.parse(row.cancellation_receipt);
+    return receipt?.id === row.cancellation_id && isUnbilledCancellation(receipt);
+  } catch {
+    return false;
+  }
+}
+
 function inspectSnapshotDatabase(db, {
   targetMonth,
   displayPath,
@@ -1142,9 +1155,15 @@ function inspectSnapshotDatabase(db, {
           boolLockCol,
           holderCol,
         ].filter(Boolean));
-        const selectExpr = neededColsSet.size > 0
-          ? [...neededColsSet].map(quoteIdent).join(', ')
-          : '1 AS _present';
+        const select = [...neededColsSet].map(quoteIdent);
+        if (isLedgerTable && ['raw_receipt_json', 'raw_receipt_sha256', 'provider_response_id'].every(col => colLowerMap.has(col))) {
+          // Completed receipts can contain large outputs. Read only candidate cancellation evidence.
+          select.push(`CASE WHEN lower(${quoteIdent(statusCol)}) IN ('cancelled', 'canceled', 'pending_recovery')
+            THEN raw_receipt_json END AS cancellation_receipt`, 'raw_receipt_sha256 AS cancellation_sha',
+            'provider_response_id AS cancellation_id');
+          if (colLowerMap.has('background_usage_floor_micros')) select.push('background_usage_floor_micros AS cancellation_floor');
+        }
+        const selectExpr = select.length ? select.join(', ') : '1 AS _present';
         const rowIter = db.prepare(`SELECT ${selectExpr} FROM ${qTable}`).iterate();
 
         for (const row of rowIter) {
@@ -1271,7 +1290,8 @@ function inspectSnapshotDatabase(db, {
               (mon.usageMicros !== null && mon.usageMicros > 0) ||
               (mon.provisionalUsageMicros !== null && mon.provisionalUsageMicros > 0);
             const contradictoryZeroFlag = rawConfirmedZero && hasPositiveObservedConsumption;
-            const confirmedZero = rawConfirmedZero && !hasPositiveObservedConsumption;
+            const remoteZeroCancellation = !hasPositiveObservedConsumption && hasArchivedZeroCancellation(row);
+            const confirmedZero = (rawConfirmedZero || remoteZeroCancellation) && !hasPositiveObservedConsumption;
 
             // P0-10 & P0-13: Promo-credit / posted-only zero mask check:
             // ANY completed or failed row with posted_billed_cents === 0 and no verified usage (unless confirmedZero on non-completed) is held!
@@ -1299,6 +1319,8 @@ function inspectSnapshotDatabase(db, {
               unfinalizedProvisionalConsumption
             ) {
               isUnresolved = true;
+            } else if (remoteZeroCancellation) {
+              effectiveRowCents = 0;
             } else if (LEGACY_COMPLETED_STATUSES.has(normStatus)) {
               if (!mon.hasAnyPresentMonetary) {
                 isUnresolved = true;
@@ -4073,6 +4095,9 @@ export class OpenAiBudgetLedger {
   reserveBillableRequest({
     attemptId = null,
     logicalRequestId,
+    selectionBatchId = null,
+    selectionReservoirId = null,
+    selectionTask = null,
     accountScope = 'openai-default',
     monthUtc = undefined,
     allowTestClockOverride = false,
@@ -4201,6 +4226,10 @@ export class OpenAiBudgetLedger {
       ? attemptId.trim()
       : generatePiiSafeUuid();
     assertSafeStoredValue(resolvedAttemptId, 'attemptId');
+    if (selectionReservoirId !== null && selectionBatchId === null) {
+      throw new OpenAiValidationError('A selection reservoir ID must be bound to its batch.');
+    }
+    if (selectionTask !== null) assertSafeShortLabel(selectionTask, 'selectionTask');
 
     return this._withImmediateTx(() => {
       // P0-08: Sample authoritative UTC clock INSIDE BEGIN IMMEDIATE!
@@ -4356,6 +4385,9 @@ export class OpenAiBudgetLedger {
         );
       }
 
+      if (this._selectionDispatchFrozen(selectionBatchId)) {
+        throw new OpenAiPolicyError('Selection batch is closed to new paid requests.', { code: 'SELECTION_DISPATCH_FROZEN' });
+      }
       this.db.prepare(`
         INSERT INTO openai_request_ledger (
           attempt_id, logical_request_id, account_scope, month_utc,
@@ -4392,9 +4424,20 @@ export class OpenAiBudgetLedger {
         now,
         now,
       );
-
+      if (selectionReservoirId !== null) {
+        this.db.prepare(`
+          INSERT INTO selection_card_attempts(batch_id, reservoir_id, attempt_id, task)
+          VALUES (?, ?, ?, ?) ON CONFLICT(batch_id, reservoir_id, attempt_id) DO NOTHING
+        `).run(selectionBatchId, selectionReservoirId, resolvedAttemptId, selectionTask ?? cleanEndpoint);
+      }
       return this.getAttemptById(resolvedAttemptId);
     });
+  }
+
+  _selectionDispatchFrozen(selectionBatchId) {
+    if (selectionBatchId === null) return false;
+    const run = this.db.prepare('SELECT dispatch_frozen FROM selection_runs WHERE batch_id=?').get(selectionBatchId);
+    return run?.dispatch_frozen !== 0;
   }
 
   _assertImmutableAndUniqueProviderId(existing, incomingRespId) {
@@ -4624,6 +4667,7 @@ export class OpenAiBudgetLedger {
    */
   claimBatchCreationStage(attemptId, {
     accountScope = 'openai-default',
+    selectionBatchId = null,
     uploadedFileId,
     batchPostSha256,
     monthUtc = undefined,
@@ -4693,6 +4737,12 @@ export class OpenAiBudgetLedger {
         return null;
       };
 
+      if (this._selectionDispatchFrozen(selectionBatchId)) {
+        const reason = 'Selection batch froze during upload. Paid batch creation was never dispatched.';
+        return abortAndRejectAttempt(reason, new OpenAiPolicyError(reason, {
+          code: 'SELECTION_DISPATCH_FROZEN', notDispatched: false,
+        }));
+      }
       if (effectiveMonth !== existing.month_utc) {
         const reason = `UTC month rolled over during /v1/files upload (reserved in ${existing.month_utc}, now ${effectiveMonth}); aborting POST /v1/batches before batch creation.`;
         return abortAndRejectAttempt(
@@ -5128,7 +5178,8 @@ export class OpenAiBudgetLedger {
 
       if (
         confirmedZeroCharge === true &&
-        ((mergedUsageCost !== null && mergedUsageCost > 0) ||
+        ((existing.background_usage_floor_micros ?? 0) > 0 ||
+          (mergedUsageCost !== null && mergedUsageCost > 0) ||
           (mergedProvMicros !== null && mergedProvMicros > 0) ||
           (existing.posted_billed_cents !== null && existing.posted_billed_cents > 0))
       ) {
