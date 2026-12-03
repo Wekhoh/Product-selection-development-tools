@@ -160,8 +160,11 @@ function earlyObservation(entry, claim, context) {
 function nextMarketObservation(observed) {
   if (['excluded','deferred'].includes(observed.score.queue) || observed.score.effective_disposition === 'private_mold_reserved') return null;
   const checks = observed.candidate.selection_checks ?? {};
-  return ['main_entry','pagination','visual_peers','price_band'].find(step => !checks[step]) ??
-    (!observed.quotes.length ? observed.candidate.sourcing_search_action ?? 'first_factory' : null);
+  const missingStep = ['main_entry','pagination','visual_peers'].find(step => !checks[step]) ??
+    (!checks.price_band && !checks.keepa_peers_observed ? 'price_band' : null);
+  if (missingStep) return missingStep;
+  if (!checks.price_band) return null;
+  return !observed.quotes.length ? observed.candidate.sourcing_search_action ?? 'first_factory' : null;
 }
 
 function inspectEvidence(entry, claim, context) {

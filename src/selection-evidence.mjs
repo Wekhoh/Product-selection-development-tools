@@ -1109,6 +1109,15 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
       }
     }
   }
+  const activeFbaPeers = (proof.listings ?? [])
+    .filter(row => resolveFulfillment(row) === 'FBA' && (monthlySales(row) ?? 0) >= BUSINESS_THRESHOLDS.zombie_min_monthly_sales)
+    .map(row => asinOf(row.asin))
+    .filter(Boolean);
+  checks.keepa_peers_observed = checks.pagination && proof.peers.complete && activeFbaPeers.length > 0 &&
+    activeFbaPeers.every(asin => {
+      const history = keepaByAsin.get(asin);
+      return history?.has_timestamps === true && history.window_90d?.sampled_days > 0;
+    });
   checks.price_band = referenceBound;
   const sp = candidate.sp_api_calibration;
   const officialPrice = sp?.fee_calibration?.listing_price_usd;

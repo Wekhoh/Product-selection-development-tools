@@ -961,6 +961,50 @@ test('missing category returns leave the estimate pending and allow the next cla
   });
 });
 
+test('keepa-observed niche with fewer than two steady peers parks in pending_evidence while missing keepa still pauses at price_band', async () => {
+  await withTempDirAsync('selection-unsteady-niche-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const unsteady = investigation(store, dir, 'unsteady-growth', {
+        items: [
+          { asin: 'B0GROWTH01', price: 49.99, monthlySales: 120, availableDate: '2026-05-20', title: 'Single steady growth peer' },
+          { asin: 'B0NEWPEER1', price: 54.99, monthlySales: 30, availableDate: '2026-11-04', title: 'Recent newcomer peer' },
+        ],
+      });
+      delete unsteady.sp_api_calibration_inputs;
+      unsteady.quotes_1688 = [];
+      const missingKeepa = structuredClone(unsteady);
+      missingKeepa.raw_receipt_files = missingKeepa.raw_receipt_files.filter(name => !name.startsWith('keepa-'));
+      const next = investigation(store, dir, 'next-steady-card');
+      for (const [index, entry] of [unsteady, next].entries()) {
+        const id = entry.form.form_id;
+        store.reservoir.upsertReservoirItem({ wave_id: 'existing-wave', lead_id: id, form_id: id, synonym_cluster_key: id,
+          source_channel: 'keyword_library', primary_direction: 1, physical_spec: physical, canonical_label: id, potential_rank: index + 1 });
+      }
+      const paused = await runSelectionAgentLoop({ store, profile: loadR59Profile(), asOfDate: day, batchId: 'unsteady-niche',
+        limit: 1, reportDir: join(dir, 'report'), receiptStoreDir: dir, specBaseDir: dir,
+        testHooks: { allowTestDoubleReceipt: true }, manifest: { investigations: { 'unsteady-growth': missingKeepa, 'next-steady-card': next } } });
+      assert.equal(paused.status, 'paused');
+      assert.equal(paused.checkpoint?.step_id, 'price_band');
+
+      const dispatches = [];
+      const result = await runSelectionAgentLoop({ store, profile: loadR59Profile(), asOfDate: day, batchId: 'unsteady-niche',
+        takeover: true, limit: 1, reportDir: join(dir, 'report'), receiptStoreDir: dir, specBaseDir: dir,
+        testHooks: { allowTestDoubleReceipt: true }, manifest: { investigations: { 'unsteady-growth': unsteady, 'next-steady-card': next } },
+        providers: {
+          step5: ({ form }) => { dispatches.push(form.form_id); return deepReceipts(form); },
+          review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate }),
+        } });
+      assert.equal(result.status, 'complete', JSON.stringify(result.checkpoint));
+      assert.equal(result.selection_ledger.dispositions.pending_evidence, 1);
+      assert.equal(result.selection_ledger.stock_delivered, 1);
+      assert.deepEqual(dispatches, ['next-steady-card']);
+    } finally {
+      store.close();
+    }
+  });
+});
+
 test('a low first quote requests a second factory and a missing finalist calibration resumes on the same claim', async () => {
   await withTempDirAsync('selection-factories-', async dir => {
     const store = openSelectionStore(join(dir, 'selection.sqlite'));
