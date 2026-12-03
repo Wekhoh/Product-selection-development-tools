@@ -15,6 +15,25 @@ import {
   isPayloadUpstreamFailure,
   unwrapMcpEnvelope,
 } from './mcp-envelope.mjs';
+import { SP_API_CALIBRATION_ENDPOINTS } from '../provider-guards.mjs';
+
+/** Native MCP call arguments and their versioned SQLite observation scope. */
+export function buildSpApiReadOnlyLookup(endpoint, parameters, scope) {
+  if (!Object.hasOwn(SP_API_CALIBRATION_ENDPOINTS, endpoint)) {
+    throw new TypeError('Unknown read-only SP-API endpoint: ' + endpoint);
+  }
+  if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) {
+    throw new TypeError('Native SP-API parameters must be an object.');
+  }
+  const { method, version } = SP_API_CALIBRATION_ENDPOINTS[endpoint];
+  return {
+    ...scope,
+    provider: 'sp_api',
+    tool_name: 'sp_api_read_only',
+    tool_version: version,
+    params: { endpoint, method, parameters },
+  };
+}
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;

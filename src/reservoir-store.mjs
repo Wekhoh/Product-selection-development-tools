@@ -175,6 +175,26 @@ export class ReservoirStore {
         status TEXT NOT NULL, checkpoint_json TEXT, report_dir TEXT NOT NULL,
         delivery_json TEXT, updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS selection_run_cards (
+        batch_id TEXT NOT NULL REFERENCES selection_runs(batch_id),
+        reservoir_id TEXT NOT NULL REFERENCES reservoir_items(reservoir_id),
+        next_action TEXT NOT NULL, source_dir TEXT, entry_json TEXT, decision_json TEXT,
+        sourcing_passed INTEGER NOT NULL DEFAULT 0, step5_prequalified INTEGER NOT NULL DEFAULT 0,
+        gate4_delivered INTEGER NOT NULL DEFAULT 0, disposition TEXT, updated_at TEXT NOT NULL,
+        PRIMARY KEY(batch_id,reservoir_id)
+      );
+      CREATE TABLE IF NOT EXISTS selection_card_attempts (
+        batch_id TEXT NOT NULL REFERENCES selection_runs(batch_id),
+        reservoir_id TEXT NOT NULL REFERENCES reservoir_items(reservoir_id), attempt_id TEXT NOT NULL,
+        task TEXT NOT NULL, PRIMARY KEY(batch_id,reservoir_id,attempt_id)
+      );
+      CREATE TABLE IF NOT EXISTS selection_evidence_images (sha256 TEXT PRIMARY KEY, bytes BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS selection_wave_artifacts (
+        batch_id TEXT NOT NULL REFERENCES selection_runs(batch_id), wave_id TEXT NOT NULL,
+        step TEXT NOT NULL, subject TEXT NOT NULL, artifact_json TEXT NOT NULL,
+        PRIMARY KEY(batch_id,wave_id,step,subject)
+      );
+      CREATE INDEX IF NOT EXISTS idx_reservoir_claim_batch ON reservoir_items(status, claim_sequence);
       INSERT INTO candidate_presentations(form_id, spec_version, spec_sha256, delivery_kind, presentation_count, presented_at)
         SELECT form_id, spec_version, spec_sha256, 'legacy', MAX(1, presentation_count), last_presented_at
         FROM candidate_forms WHERE last_presented_at IS NOT NULL
@@ -184,11 +204,16 @@ export class ReservoirStore {
       ['reservoir_items', 'claim_batch_id'], ['reservoir_items', 'origin_reservoir_id'],
       ['reservoir_items', 'card_as_of_date'], ['selection_runs', 'batch_started_at'],
       ['selection_runs', 'batch_completed_at'], ['discovery_waves', 'batch_id'],
+      ['selection_runs', 'context_json'], ['selection_runs', 'worker_token'],
     ]) {
       if (!this.store.db.prepare('PRAGMA table_info(' + table + ')').all().some(row => row.name === column)) {
         this.store.db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' TEXT');
       }
     }
+    if (!this.store._tableColumns('selection_runs').has('dispatch_frozen')) {
+      this.store.db.exec('ALTER TABLE selection_runs ADD COLUMN dispatch_frozen INTEGER NOT NULL DEFAULT 0');
+    }
+    this.store.db.exec('CREATE INDEX IF NOT EXISTS idx_reservoir_claim_owner ON reservoir_items(claim_batch_id,claim_sequence)');
   }
 
   productExclusionReason(formId) {
@@ -297,6 +322,11 @@ export class ReservoirStore {
     const db = this.store.db;
     return this.store.runInTransaction(() => {
       if (this.getActivePause()) return null;
+      const slot = db.prepare(`SELECT dispatch_frozen, target,
+        (SELECT COUNT(*) FROM selection_run_cards WHERE batch_id=r.batch_id AND gate4_delivered=1) +
+        (SELECT COUNT(*) FROM reservoir_items WHERE claim_batch_id=r.batch_id AND status IN ('investigating','paused_external')) AS occupied
+        FROM selection_runs r WHERE batch_id=?`).get(batchId);
+      if (slot && (slot.dispatch_frozen || slot.occupied >= slot.target)) return null;
       const last = db.prepare('SELECT promotion_track, claim_sequence FROM reservoir_items WHERE claim_sequence IS NOT NULL ORDER BY claim_sequence DESC LIMIT 1').get();
       // Alternate protected and ordinary turns when both lanes have stock.
       // FIFO in the protected lane also serves older, low-ranked steady leads.
@@ -306,10 +336,14 @@ export class ReservoirStore {
         FROM reservoir_items r LEFT JOIN candidate_forms f ON f.form_id = r.form_id
         WHERE r.status = 'queued' AND (r.form_id IS NULL OR r.target_spec_version = f.spec_version)
           AND NOT EXISTS (SELECT 1 FROM product_bans b WHERE b.form_id = r.form_id)
-          AND NOT EXISTS (SELECT 1 FROM reservoir_items claimed WHERE claimed.claim_batch_id = ?
+          AND NOT EXISTS (SELECT 1 FROM reservoir_items claimed WHERE (claimed.claim_batch_id = ? OR claimed.status IN ('investigating','paused_external'))
             AND claimed.form_id = r.form_id AND claimed.target_spec_version = r.target_spec_version)
           AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM candidate_presentations p WHERE p.form_id = r.form_id
             AND p.spec_version = r.target_spec_version AND p.delivery_kind = 'report_verified'))
+          AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM selection_run_cards c
+            JOIN reservoir_items sealed ON sealed.reservoir_id=c.reservoir_id AND sealed.claim_batch_id=c.batch_id
+            WHERE c.next_action='sealed' AND sealed.form_id=r.form_id AND sealed.target_spec_version=r.target_spec_version
+              AND sealed.inspected_spec_sha256=f.spec_sha256))
           AND NOT EXISTS (SELECT 1 FROM calibration_tracking c WHERE c.form_id = r.form_id AND c.spec_version = r.target_spec_version
             AND (c.owner_decision_source = 'script_demo_excluded' OR c.owner_decision IN ('keep','sample_check')
               OR (NOT r.manual_recheck_requested AND (c.owner_decision_source = 'owner_confirmed' OR c.owner_decision IN ('drop','hold')
@@ -508,7 +542,8 @@ export class ReservoirStore {
     };
   }
 
-  commitVerifiedReportPresentation({ report_dir, forms, report_html_sha256, result_json_sha256, receipt_json_sha256, astra_review_id }) {
+  commitVerifiedReportPresentation({ report_dir, forms, report_html_sha256, result_json_sha256, receipt_json_sha256, astra_review_id,
+    stopped_batch_id = null }, completeRun) {
     if (!Array.isArray(forms)) throw new TypeError('A verified delivery needs its selected specifications.');
     if (forms.length) assertNonemptyString(astra_review_id, 'astra_review_id');
     const readVerified = (name, expected) => {
@@ -557,8 +592,15 @@ export class ReservoirStore {
           [r, ...(r.batch_receipts ?? [])].some(b => b.batch_html_sha256 === report_html_sha256 && b.batch_result_sha256 === result_json_sha256);
       })) throw new Error('Report has no binding for this specification.');
     }
-    return this.#commitPresentations(forms, this.store._now(), {
-      report_html_path: resolve(report_dir, 'index.html'), report_html_sha256, result_json_sha256, receipt_json_sha256, astra_review_id,
+    return this.store.runInTransaction(() => {
+      const committed = this.#commitPresentations(forms, this.store._now(), {
+        report_html_path: resolve(report_dir, 'index.html'), report_html_sha256, result_json_sha256, receipt_json_sha256, astra_review_id,
+        allow_paused_delivery: stopped_batch_id != null && receipt.batch_id === stopped_batch_id &&
+          !!this.store.db.prepare("SELECT 1 FROM selection_runs WHERE batch_id=? AND report_dir=? AND dispatch_frozen=1 AND status='publishing'")
+            .get(stopped_batch_id,resolve(report_dir)),
+      });
+      if (completeRun) completeRun();
+      return committed;
     });
   }
 
@@ -570,7 +612,7 @@ export class ReservoirStore {
     if (!Array.isArray(forms)) throw new TypeError('formIds must be an array.');
     const ts = this.store._normalizeOptionalIsoTimestamp(presentedAt, 'presentedAt') ?? this.store._now();
     const recordBatch = () => {
-      if (this.getActivePause()) throw new Error('Presentation paused before delivery could be recorded.');
+      if (!report?.allow_paused_delivery && this.getActivePause()) throw new Error('Presentation paused before delivery could be recorded.');
       const record = this.store.db.prepare(`INSERT INTO candidate_presentations
         (form_id, spec_version, spec_sha256, presented_at, delivery_kind, report_html_path, report_html_sha256,
          result_json_sha256, receipt_json_sha256, astra_review_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

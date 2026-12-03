@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { buildVerifiedComparableDemandMetric, monthlySales } from './comparable-demand.mjs';
 import { resolveTargetChildSalesObservation } from './observations.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
@@ -10,11 +10,12 @@ import { isFailedOrEmptyRawReceipt, parseMcpReceiptText, unwrapMcpEnvelope } fro
 import { ingestSellerSpriteMonthlyArchiveMarket } from './adapters/sellersprite.mjs';
 import { extractSifThreeTierBidPlan } from './adapters/sif.mjs';
 import { workflowFactDigest } from './adapters/task-receipt.mjs';
+import { packSpecMatcherInputs } from './openai/peer-spec-matches.mjs';
 import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
   workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import {
   buildStage1DecisionsRequests, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
-  freezeWorkflowTaskContext, WORKFLOW_RESPONSES_TASKS,
+  freezeWorkflowTaskContext, normalizeUsDesignPatentId, WORKFLOW_RESPONSES_TASKS,
 } from './openai/workflow-tasks.mjs';
 import { canonicalJson, sha256Hex, isPlainObject, normalizeQueryKey, finite } from './utils/objects.mjs';
 
@@ -98,18 +99,20 @@ function historicSubmissionModel(task, input, options, requestId, accountScope, 
 
 // Validate each line against the input actually paired with its custom_id, including
 // mixed Batch receipts where some items were fulfilled locally before submission.
-export function readSelectionWorkflowLine(packet, task, { form = null, waveId = null, baseDir = process.cwd(), receiptLedger = null } = {}) {
+export function readSelectionWorkflowLine(packet, expectedTask, { form = null, waveId = null, baseDir = process.cwd(), receiptLedger = null } = {}) {
   const receipt = artifact(packet, 'receipt', baseDir);
   const outputSha = verifiedWorkflowReceipt(packet, receipt, baseDir);
   if (!outputSha) return null;
+  const manifest = packet.custom_id != null ? artifact(packet, 'manifest', baseDir) : null;
+  const task = packet.custom_id != null ? manifest?.task : receipt.task;
+  if (Array.isArray(expectedTask) ? !expectedTask.includes(task) : expectedTask !== task) return null;
   const accountScope = packet.account_scope ?? receipt.account_scope ?? 'openai-default';
   let input, result, requestId, options, source, savedContext;
   let native = null;
   if (packet.custom_id != null) {
     const id = packet.custom_id;
-    const manifest = artifact(packet, 'manifest', baseDir);
     const sources = manifest?.items?.filter(line => line.custom_id === id) ?? [];
-    if (manifest?.task !== task || sources.length !== 1) return null;
+    if (sources.length !== 1) return null;
     input = sources[0].input;
     options = manifest.options;
     const cached = receipt.reused_workflow_lines?.[id];
@@ -126,8 +129,14 @@ export function readSelectionWorkflowLine(packet, task, { form = null, waveId = 
       savedContext = JSON.parse(batch.batch_manifest_json).line_specs?.[id]?.workflow_context;
     }
   } else {
-    if (receipt.task !== task || receipt.status !== 'ready' || receipt.content_status !== 'usable') return null;
+    if (receipt.status !== 'ready' || receipt.content_status !== 'usable') return null;
     input = artifact(packet, 'input', baseDir);
+    if (task === 'spec-matcher-pack' && packet.peer_input_range != null) {
+      const { offset, count } = packet.peer_input_range;
+      if (!Array.isArray(input) || !Number.isSafeInteger(offset) || offset < 0 ||
+          !Number.isSafeInteger(count) || count < 1 || offset + count > input.length) return null;
+      input = packSpecMatcherInputs(input.slice(offset, offset + count));
+    }
     source = receipt;
     result = receipt.result;
     requestId = receipt.workflow_request_id ?? receipt.receipt?.logical_request_id;
@@ -192,7 +201,26 @@ export function boundContactSheets(packet, input, listings, receipt, baseDir, { 
   });
 }
 
-function matchPeerCohort(proof, rows, form, baseDir) {
+export function* peerMatchPackets(proof, baseDir) {
+  for (const packet of proof.spec_matches ?? []) {
+    if (!packet.pack_file) {
+      yield { packet, directory: baseDir };
+      continue;
+    }
+    const file = resolve(baseDir, packet.pack_file);
+    const directory = dirname(file);
+    const bundle = JSON.parse(readFileSync(file, 'utf8'));
+    const inputFiles = new Map();
+    for (const item of bundle.packets ?? []) {
+      const inputFile = resolve(directory, item.input_file);
+      if (!inputFiles.has(inputFile)) inputFiles.set(inputFile, JSON.parse(readFileSync(inputFile, 'utf8')));
+      const { input_file, ...rest } = item;
+      yield { packet: { ...rest, input: inputFiles.get(inputFile) }, directory };
+    }
+  }
+}
+
+function matchPeerCohort(proof, rows, form, baseDir, receiptLedger) {
   const selected = new Set(), excluded = new Set(), inspected = new Set(), zoom = new Set();
   let offset = 0;
   let complete = rows.length > 0;
@@ -232,21 +260,30 @@ function matchPeerCohort(proof, rows, form, baseDir) {
     if (offset < rows.length && offset % MAX_CONTACT_SHEET_TILES !== 0) complete = false;
   }
   const matched = new Set();
-  for (const packet of proof.spec_matches ?? []) {
-    const line = readSelectionWorkflowLine(packet, 'spec-matcher', { form, baseDir });
-    if (!line) { complete = false; continue; }
-    const asin = asinOf((line.input.peer_listing ?? line.input.subject_spec)?.asin);
-    const photos = line.input.images ?? line.input.image_urls;
+  const admitMatch = (asin, photos, result) => {
     if (!zoom.has(asin) || matched.has(asin) || !Array.isArray(photos) || photos.length < 2 ||
         photos.some(photo => typeof photo !== 'string' || !photo.startsWith('data:image/'))) {
       complete = false;
-      continue;
+      return;
     }
     matched.add(asin);
-    if (line.result.verdict === 'mismatch' || line.result.comparable_for_q31 === false) excluded.add(asin);
-    else if (line.result.verdict === 'unknown' || line.result.comparable_for_q31 === 'unknown') continue;
-    else if (['exact_match', 'approximate_match'].includes(line.result.verdict) && line.result.comparable_for_q31 === true) selected.add(asin);
+    if (result.verdict === 'mismatch' || result.comparable_for_q31 === false) excluded.add(asin);
+    else if (result.verdict === 'unknown' || result.comparable_for_q31 === 'unknown') return;
+    else if (['exact_match', 'approximate_match'].includes(result.verdict) && result.comparable_for_q31 === true) selected.add(asin);
     else complete = false;
+  };
+  for (const { packet, directory } of peerMatchPackets(proof, baseDir)) {
+    const line = readSelectionWorkflowLine(packet, ['spec-matcher', 'spec-matcher-pack'], { form, baseDir: directory, receiptLedger });
+    if (!line) { complete = false; continue; }
+    if (line.result.contract === 'SpecMatcherPack') {
+      const byAsin = new Map(line.result.matches.map(row => [row.asin, row]));
+      for (const peer of line.input.peers) {
+        admitMatch(peer.asin, peer.image_indices.map(index => line.input.images[index]), byAsin.get(peer.asin));
+      }
+    } else {
+      admitMatch(asinOf((line.input.peer_listing ?? line.input.subject_spec)?.asin),
+        line.input.images ?? line.input.image_urls, line.result);
+    }
   }
   return { selected, excluded, complete: complete && inspected.size === rows.length && matched.size === zoom.size };
 }
@@ -260,6 +297,34 @@ function selectedBids(line, entry) {
   const plan = extractSifThreeTierBidPlan({ ...scope, queries, evidence: evidence_refs, volume_period: entry.cpc_common_period });
   plan.long_tail_opportunistic_terms = long_tail_opportunistic_terms.map(query => ({ query }));
   return plan;
+}
+
+// A public grant number is a lead for this specification. Only the existing
+// signed visual comparison can establish that the grant covers its design.
+export function readPublicDesignPrescreen(entry, form, baseDir) {
+  const patents = new Map();
+  for (const packet of entry.selection_evidence?.public_design_patents ?? []) {
+    const input = artifact(packet, 'input', baseDir);
+    if (!input || !matchesForm(input, form)) continue;
+    const receipt = artifact(packet, 'receipt', baseDir);
+    const digest = verifiedWorkflowReceipt(packet, receipt, baseDir);
+    if (!digest || !URL.canParse(receipt.patent_url)) continue;
+    const url = new URL(receipt.patent_url);
+    if (url.protocol !== 'https:' || url.username || url.password) continue;
+    let publication;
+    if (url.hostname === 'patents.google.com') publication = /^\/patent\/(USD\d{5,8}S1?)(?:\/[^/]+)?\/?$/i.exec(url.pathname)?.[1];
+    if (url.hostname === 'image-ppubs.uspto.gov') publication = /^\/dirsearch-public\/print\/downloadPdf\/(D\d{5,8})$/i.exec(url.pathname)?.[1];
+    if (!publication) continue;
+    const sourceId = normalizeUsDesignPatentId(publication);
+    const claimedId = receipt.canonical_id ?? receipt.patent_id;
+    if (!sourceId.google_candidates.includes(claimedId)) continue;
+    const status = receipt.legal_status_hint ?? 'unknown';
+    const next = ['expired', 'abandoned'].includes(status) ? 'record_inactive_grant' :
+      status === 'active' ? 'compare_official_views' : 'verify_grant_status';
+    patents.set(claimedId, { patent_id: claimedId, patent_url: url.origin + url.pathname,
+      legal_status_hint: status, receipt_sha256: digest, next_action: next });
+  }
+  return [...patents.values()];
 }
 
 function woodOrMagneticFreight(entry, form) {
@@ -280,7 +345,7 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
   const main = readSelectionWorkflowLine(proof.main_purchase_entry, 'main-purchase-entry', { form, baseDir });
   const pages = readComparablePages(entry.demand_pages, baseDir, registered);
   const rows = pages.flatMap(page => page.items ?? []);
-  const peers = matchPeerCohort(proof, rows, form, baseDir);
+  const peers = matchPeerCohort(proof, rows, form, baseDir, receiptLedger);
   const pageEvidence = [...(entry.demand_pages?.page_files ?? []),
     ...(entry.demand_pages?.pages ?? []).map(page => sha256Hex(canonicalJson(page)))];
   const demand = buildVerifiedComparableDemandMetric({ ...entry.demand_pages, pages, evidence: pageEvidence,
@@ -291,6 +356,7 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
   const leafPath = leafPathForPeer(target, listings, entry.sp_api_calibration_inputs?.catalogItemRaw);
   const ranking = readLeafRanking(entry, leafPath.at(-1), baseDir, registered, receiptLedger);
   return { main, bids: selectedBids(main, entry), demand, peers, listings, target_child_asin: target, leafPath,
+    public_design_patents: readPublicDesignPrescreen(entry, form, baseDir),
     is_wood_or_magnetic: woodOrMagneticFreight(entry, form),
     q31: Boolean(ranking), complete_leaf_count: ranking?.complete_count ?? null,
     cohort: leafCohort(entry, ranking, peers, asOfDate), ranking };

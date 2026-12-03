@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
 import { buildStage1DecisionsRequests, parseStage1DecisionsResponses } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
+import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { runSelectionAgentLoop } from '../src/selection-agent-loop.mjs';
 import { SelectionRunJournal } from '../src/selection-loop-journal.mjs';
 import { applyCardReview } from '../src/selection-review.mjs';
@@ -12,11 +13,285 @@ import { canonicalJson } from '../src/utils/objects.mjs';
 import {
   TINY_PNG_B64,
   loadR59Profile,
+  makeActivatedTestBudgetDb,
+  runCliMem,
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
 
 import { completedInvestigation, day, physical, investigation, taskLine, storeLead, deepReceipts, reviewed } from './helpers/card-receipts.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+
+test('enabling research on a selection run requires the account budget database', async () => {
+  await withTempDirAsync('selection-budget-binding-', async dir => {
+    const result = await runCliMem(['selection-agent-loop', '--db', join(dir, 'alternate.sqlite'),
+      '--batch-id', 'budget-binding', '--report-dir', join(dir, 'report'), '--enable',
+      '--credential-file', join(dir, 'unused.json')]);
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /唯一主预算账本/);
+  });
+});
+
+test('the reservoir enforces occupancy and stop at every new-claim entry point', t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  const journal = new SelectionRunJournal(store, 'one-slot', day, 1, 'unused-report');
+  journal.acquire({ limit: 1, context: {} });
+  storeLead(store, 'first-kit');
+  storeLead(store, 'backup-kit');
+  const first = journal.nextClaim(new Map());
+  assert.ok(first);
+  assert.equal(store.reservoir.claimNextReservoirItem(journal.batchId), null);
+  assert.equal(journal.nextClaim(new Map()).reservoir_id, first.reservoir_id);
+  const stopped = new SelectionRunJournal(store, 'one-slot', day, 1, 'unused-report');
+  stopped.acquire({ limit: 1, stop: true, context: {} });
+  assert.equal(store.reservoir.claimNextReservoirItem(journal.batchId), null);
+});
+
+test('only explicit crash recovery moves an interrupted OpenAI submission to reconciliation', async () => {
+  await withTempDirAsync('selection-reconcile-', async dir => {
+    const { dbPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
+    try {
+      const original = ledger.reserveBillableRequest({ logicalRequestId: 'offline-interrupted', endpoint: '/v1/responses',
+        model: 'gpt-6.1-terra', payloadSha256: 'a'.repeat(64) });
+      const args = ['init', '--db', dbPath];
+      assert.equal((await runCliMem(args)).code, 0);
+      assert.equal(ledger.getAttemptById(original.attempt_id).status, 'in_progress');
+      const recovered = await runCliMem([...args, '--reconcile-crashed']);
+      assert.equal(recovered.code, 0, recovered.stderr);
+      const row = ledger.getAttemptById(original.attempt_id);
+      assert.equal(row.status, 'pending_recovery');
+      assert.equal(row.provider_response_id, null);
+      assert.throws(() => ledger.reserveBillableRequest({ logicalRequestId: 'offline-interrupted', endpoint: '/v1/responses',
+        model: 'gpt-6.1-terra', payloadSha256: 'a'.repeat(64) }), /forbidden|pending|locked/i);
+    } finally { ledger.close(); }
+  });
+});
+
+test('owner stop publishes verified cards before an outstanding request returns and bars further dispatch', async () => {
+  await withTempDirAsync('stop-while-running-', async dir => {
+    const path = join(dir,'state.sqlite');
+    const store = openSelectionStore(path);
+    const waiting = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let run;
+    try {
+      const fast = await completedInvestigation(store,dir,'fast-ready');
+      const slow = investigation(store,dir,'slow-pending');
+      storeLead(store,'fast-ready');
+      storeLead(store,'slow-pending');
+      storeLead(store,'unused');
+      let gate4Calls = 0;
+      run = runSelectionAgentLoop({ store,batchId:'owner-stop',profile:loadR59Profile(),asOfDate:day,limit:2,
+        specBaseDir:dir,receiptStoreDir:dir,reportDir:join(dir,'out'),testHooks:{allowTestDoubleReceipt:true},
+        manifest:{investigations:{'fast-ready':fast,'slow-pending':slow}},
+        providers:{step5:async ({form}) => { waiting.resolve(); await release.promise; return deepReceipts(form); },
+          review:()=>{ gate4Calls++; throw new Error('Gate-4 was dispatched after stop'); }} });
+      await waiting.promise;
+      const snapshot = await runCliMem(['status','--db',path,'--batch-id','owner-stop']);
+      assert.equal(JSON.parse(snapshot.stdout).counts.gate4_delivered,1);
+      const close = await runCliMem(['resume','--db',path,'--batch-id','owner-stop','--stop']);
+      assert.equal(close.code,0,close.stderr);
+      assert.deepEqual(JSON.parse(readFileSync(join(dir,'out','result.json'))).qualifying_order,['fast-ready']);
+      assert.equal(store.db.prepare("SELECT status FROM reservoir_items WHERE synonym_cluster_key='unused'").get().status,'queued');
+      const published = JSON.parse(close.stdout).selection_ledger;
+      assert.equal(published.dispositions.pending_evidence, 1);
+      assert.equal(published.unfinished_at_stop[0].form_id, 'slow-pending');
+      const finalStatus = JSON.parse((await runCliMem(['status', '--db', path, '--batch-id', 'owner-stop'])).stdout);
+      assert.equal(finalStatus.dispositions.pending_evidence, published.dispositions.pending_evidence);
+      release.resolve();
+      assert.equal((await run).status,'superseded');
+      assert.equal(gate4Calls,0);
+    } finally { release.resolve(); await run; store.close(); }
+  });
+});
+
+test('interrupted report publication resumes its original outcome using only stored facts', async () => {
+  await withTempDirAsync('resume-publication-', async dir => {
+    const reportDir = join(dir, 'report');
+    const store = openSelectionStore(join(dir, 'state.sqlite'));
+    try {
+      writeFileSync(reportDir, 'temporary write obstruction');
+      const options = { store, batchId: 'publish-interruption', asOfDate: day, reportDir, profile: loadR59Profile(), maxWaves: 0 };
+      const attempted = await runSelectionAgentLoop(options);
+      assert.equal(attempted.checkpoint?.step_id, 'publish_report');
+      unlinkSync(reportDir);
+      const result = await runSelectionAgentLoop({ store, batchId: options.batchId, takeover: true,
+        providers: { wave() { throw new Error('restarted discovery during publication'); } } });
+      assert.equal(result.status, 'max_waves');
+      assert.equal(JSON.parse(readFileSync(join(reportDir, 'receipt.json'))).status, 'complete');
+    } finally { store.close(); }
+  });
+});
+
+test('the operator can record the form and an individual lookup without a batch handoff', async () => {
+  await withTempDirAsync('incremental-card-', async dir => {
+    const path = join(dir, 'source.sqlite');
+    const store = openSelectionStore(path);
+    try {
+      const entry = investigation(store, dir, 'incremental-kit');
+      const claim = storeLead(store, 'incremental-kit');
+      const start = await runCliMem(['selection-agent-loop','--db',path,'--batch-id','intake','--as-of',day,
+        '--report-dir',join(dir,'report'),'--limit','1']);
+      assert.equal(start.code,0,start.stderr);
+      assert.equal(JSON.parse(start.stdout).checkpoint.reservoir_id,claim.reservoir_id);
+      const receipt = async (step,name,value) => {
+        const file = join(dir,name);
+        writeFileSync(file,JSON.stringify(value));
+        return runCliMem(['record-card-step','--db',path,'--batch-id','intake','--reservoir-id',claim.reservoir_id,
+          '--step',step,'--input',file]);
+      };
+      const form = await receipt('investigate','form.json',{form:entry.form,as_of_date:day});
+      assert.equal(form.code,0,form.stderr);
+      assert.equal(JSON.parse(form.stdout).next_action,'main_entry');
+      const main = await receipt('main_entry','word.json',{selection_evidence:{main_purchase_entry:entry.selection_evidence.main_purchase_entry}});
+      assert.equal(main.code,0,main.stderr);
+      assert.equal(JSON.parse(main.stdout).next_action,'pagination');
+      const board = await runCliMem(['resume','--db',path]);
+      assert.equal(JSON.parse(board.stdout).in_flight[0].next_action,'pagination');
+      const observedActions = [];
+      await runSelectionAgentLoop({ store, batchId: 'intake',
+        manifest: { investigations: { 'incremental-kit': { form: entry.form, as_of_date: day } } },
+        providers: { observe({ action }) { observedActions.push(action); throw new Error('waiting for a search page'); } } });
+      assert.deepEqual(observedActions, ['pagination']);
+      const stopped = await runCliMem(['resume','--db',path,'--stop']);
+      assert.equal(stopped.code,0,stopped.stderr);
+      assert.deepEqual(JSON.parse(readFileSync(join(dir,'report','result.json'),'utf8')).qualifying_order,[]);
+    } finally { store.close(); }
+  });
+});
+
+test('a fast Gate-4 releases a rejected slot while a slow Step 5 remains in flight', async () => {
+  await withTempDirAsync('overlap-research-', async dir => {
+    const path = join(dir, 'overlap.sqlite');
+    const store = openSelectionStore(path);
+    const slow = Promise.withResolvers();
+    const replacement = Promise.withResolvers();
+    const seen = [];
+    const stepCalls = [];
+    const prepared = {};
+    let active = 0, peak = 0;
+    let run;
+    try {
+      for (const id of ['slow','hard-finding','spare','reserve']) {
+        prepared[id] = investigation(store, dir, id);
+        storeLead(store, id);
+      }
+      run = runSelectionAgentLoop({ store, profile: loadR59Profile(), batchId: 'overlap', asOfDate: day, limit: 2,
+        reportDir: join(dir, 'report'), specBaseDir: dir, receiptStoreDir: dir, testHooks: { allowTestDoubleReceipt: true },
+        providers: {
+          investigate: claim => prepared[claim.form_id],
+          step5: async ({ form }) => {
+            stepCalls.push(form.form_id);
+            active++;
+            peak = Math.max(peak,active);
+            try {
+              if (form.form_id === 'slow') await slow.promise;
+              return deepReceipts(form);
+            } finally { active--; }
+          },
+          review: async ({ form, candidate }) => {
+            const asin = candidate.screening.reference_price_usd.target_variant_asin;
+            const excluded = form.form_id === 'hard-finding';
+            const answer = await reviewed(form, dir, asin, excluded ? 'excluded' : 'pending',
+              { findingKind: excluded ? 'wrong_dimensions' : 'sample_confirmation' });
+            seen.push(form.form_id);
+            if (form.form_id === 'spare') replacement.resolve();
+            return answer;
+          },
+        } });
+      const arrived = await Promise.race([replacement.promise.then(() => true),
+        new Promise(resolve => { const timer = setTimeout(() => resolve(false), 3000); timer.unref(); })]);
+      assert.equal(arrived, true, 'the next reviewed card should finish before releasing the slow task');
+      slow.resolve();
+      const result = await run;
+      assert.equal(result.status, 'complete', JSON.stringify(result));
+      assert.deepEqual(seen, ['hard-finding','spare','slow']);
+      assert.deepEqual(stepCalls, ['slow','hard-finding','spare']);
+      assert.equal(peak, 2);
+      assert.equal(result.selection_ledger.delivered, 2);
+      assert.equal(store.db.prepare("SELECT status FROM reservoir_items WHERE form_id='reserve'").get().status,'queued');
+    } finally { slow.resolve(); await run; store.close(); }
+  });
+});
+
+test('a restarted batch resumes the second factory at its target and skips sealed specifications', async () => {
+  await withTempDirAsync('resume-second-factory-', async dir => {
+    const path = join(dir, 'state.sqlite');
+    let store = openSelectionStore(path);
+    const base = { profile: loadR59Profile(), batchId: 'restart', asOfDate: day, limit: 1,
+      reportDir: join(dir, 'report'), specBaseDir: dir, maxWaves: 0 };
+    try {
+      const privateKit = investigation(store, dir, 'private-kit');
+      const privateForm = store.getCandidateForm('private-kit');
+      const moldObservation = { form_id: privateForm.form_id, spec_version: privateForm.spec_version,
+        spec_sha256: privateForm.spec_sha256, observed_at: day, reframe_count: 1, supplementary_term: 'storage kit',
+        target_correctly_framed: true, public_mold_count: 0, search_complete: true };
+      const moldBytes = JSON.stringify(moldObservation);
+      writeFileSync(join(dir,'private-mold.json'), moldBytes);
+      privateKit.sourcing_search_receipt = { receipt_file: 'private-mold.json', receipt_sha256: sha256Hex(moldBytes) };
+      privateKit.quotes_1688 = [];
+      const missing = investigation(store, dir, 'factory-followup');
+      const form = store.getCandidateForm('factory-followup');
+      const initial = repriceObservedQuote(missing.quotes_1688[0], form, dir, { unit_price_cny: 160 });
+      const second = repriceObservedQuote(initial, form, dir,
+        { factory_id: 'source-two', quote_id: 'source-two-quote', offer_id: 'source-two-offer', unit_price_cny: 170 });
+      missing.quotes_1688 = [initial];
+      for (const id of ['private-kit', 'factory-followup']) storeLead(store, id);
+      const entries = { 'private-kit': privateKit, 'factory-followup': missing };
+      const first = await runSelectionAgentLoop({ ...base, store, providers: { investigate: claim => entries[claim.form_id] } });
+      assert.equal(first.checkpoint?.step_id, 'next_complete_factory', JSON.stringify(first));
+      assert.equal(store.db.prepare('SELECT status FROM reservoir_items WHERE form_id=?').get('private-kit').status,
+        'parked_pending_pool');
+      store.close();
+      store = openSelectionStore(path);
+      const board = await runCliMem(['resume', '--db', path, '--batch-id', base.batchId]);
+      assert.equal(board.code, 0, board.stderr);
+      assert.equal(JSON.parse(board.stdout).in_flight[0].next_action, 'next_complete_factory');
+      assert.equal(JSON.parse(board.stdout).dispositions.private_mold_reserved, 1);
+      const calls = [];
+      const done = await runSelectionAgentLoop({ ...base, store, providers: {
+        investigate: () => { throw new Error('a previously investigated form was searched again'); },
+        nextFactory: ({ form: bound }) => { calls.push(bound.form_id); return { ...missing, quotes_1688: [second] }; },
+      } });
+      assert.equal(done.status, 'max_waves', JSON.stringify(done));
+      assert.deepEqual(calls, ['factory-followup']);
+      assert.equal(store.getQuotesForForm(form.form_id).length, 2);
+      assert.equal(store.db.prepare('SELECT status FROM reservoir_items WHERE form_id=?').get(form.form_id).status, 'scratched_spec');
+    } finally { store.close(); }
+  });
+});
+
+test('lowering a target from ten to nine publishes the stored Gate-4 roster without any provider call', async () => {
+  await withTempDirAsync('finish-nine-', async dir => {
+    const db = join(dir, 'state.sqlite');
+    const store = openSelectionStore(db);
+    try {
+      const entries = {};
+      for (let index = 1; index <= 9; index++) {
+        const id = 'kit-' + index;
+        entries[id] = await completedInvestigation(store, dir, id);
+        storeLead(store, id);
+      }
+      const limits = { store, profile: loadR59Profile(), reportDir: join(dir, 'report'), batchId: 'target',
+        asOfDate: day, specBaseDir: dir, receiptStoreDir: dir, testHooks: { allowTestDoubleReceipt: true } };
+      const wait = await runSelectionAgentLoop({ ...limits, limit: 10, manifest: { investigations: entries } });
+      assert.equal(wait.status, 'paused', JSON.stringify(wait));
+      const before = await runCliMem(['status', '--db', db, '--batch-id', 'target']);
+      const status = JSON.parse(before.stdout);
+      assert.deepEqual(status.counts, { sourcing_passed: 9, step5_prequalified: 9, gate4_delivered: 9 });
+      assert.ok(before.stdout.trim().split(/\r?\n/).length < 80);
+      let paid = 0;
+      const noCalls = () => { paid++; throw new Error('new dispatch during closeout'); };
+      const done = await runCliMem(['resume', '--db', db, '--batch-id', 'target', '--limit', '9'],
+        { selectionProviders: { investigate: noCalls, wave: noCalls, step5: noCalls, review: noCalls } });
+      assert.equal(done.code, 0, done.stderr);
+      assert.equal(paid, 0);
+      assert.equal(JSON.parse(readFileSync(join(dir, 'report', 'result.json'))).qualifying_order.length, 9);
+      assert.equal(JSON.parse(readFileSync(join(dir, 'report', 'receipt.json'))).status, 'complete');
+    } finally { store.close(); }
+  });
+});
 
 function repriceObservedQuote(quote, form, dir, overrides) {
   const observed = { ...quote, ...overrides };

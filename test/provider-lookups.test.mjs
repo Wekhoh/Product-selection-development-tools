@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as spApi from '../src/adapters/sp-api.mjs';
+import { validateProviderCall } from '../src/provider-guards.mjs';
+import { executeProviderLookup } from '../src/provider-lookups.mjs';
+import { openSelectionStore } from '../src/store.mjs';
+import { sha256Hex } from '../src/utils/objects.mjs';
+
+const scope = { account_scope: 'offline', observation_cutoff_date: '2026-12-03', marketplace: 'US' };
+
+test('native SP-API calibration permits the five host operation IDs and caches a successful observation', async t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  const parameters = { asin: 'B0SYNPEER1', marketplaceIds: ['ATVPDKIKX0DER'] };
+  for (const [endpoint, method, version] of [
+    ['catalogItems_getCatalogItem', 'GET', '2022-04-01'],
+    ['catalogItems_searchCatalogItems', 'GET', '2022-04-01'],
+    ['productFees_getMyFeesEstimateForASIN', 'POST', 'v0'],
+    ['productFees_getMyFeesEstimates', 'POST', 'v0'],
+    ['listingsRestrictions_getListingsRestrictions', 'GET', '2021-08-01'],
+  ]) {
+    const spec = spApi.buildSpApiReadOnlyLookup(endpoint, parameters, scope);
+    assert.equal(spec.tool_name, 'sp_api_read_only');
+    assert.equal(spec.tool_version, version);
+    assert.deepEqual(spec.params, { endpoint, method, parameters });
+    assert.equal(validateProviderCall('sp_api', spec.tool_name, spec.params).valid, true);
+  }
+  const spec = spApi.buildSpApiReadOnlyLookup('catalogItems_getCatalogItem', parameters, scope);
+  let upstream = 0;
+  const executor = async ({ attempt_id }) => {
+    assert.equal(store.getAttempt(attempt_id).status, 'in_flight');
+    ++upstream;
+    return { payload: { asin: parameters.asin, dimensions: [] } };
+  };
+  const first = await store.executeGuardedRequest(spec, executor);
+  const cached = await store.executeGuardedRequest({
+    ...spec, form_id: 'another-card',
+    tool_name: 'mcp__codex_apps__amz_spapi_sp_api_read_only',
+    params: { parameters: { marketplaceIds: parameters.marketplaceIds, asin: parameters.asin.toLowerCase() }, endpoint: spec.params.endpoint },
+  }, executor);
+  assert.equal(cached.attempt_id, first.attempt_id);
+  assert.deepEqual(cached.payload, first.payload);
+  assert.equal(cached.reused, true);
+  assert.equal(upstream, 1);
+  for (const svc of [
+    { endpoint: 'productFees_getMyFeesEstimateForSKU' },
+    { endpoint: '/catalog/2026-12-03/items/B0SYNPEER1' },
+    { endpoint: 'listingsItems_putListingsItem', method: 'PUT' },
+    { endpoint: 'catalogItems_getCatalogItem', method: 'POST' },
+  ]) {
+    await assert.rejects(store.executeGuardedRequest({ ...spec, params: svc }, executor));
+  }
+  assert.equal(validateProviderCall('sp_api', 'sp_api_execute', { method: 'GET', path: '/catalog/guessed/items/B0SYNPEER1' }).valid, false);
+  assert.equal(upstream, 1);
+});
+
+test('a daily Keepa lookup accounts for the measured SellerSprite deduction and serves duplicates for free', async t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  const spec = { ...scope, provider: 'sellersprite', tool_name: 'keepa_info', params: { asin: 'B0SYNPEER1' } };
+  let upstream = 0;
+  const executor = async () => {
+    ++upstream;
+    return { payload: { data: { asin: 'B0SYNPEER1' }, billing: { remainingUnits: 117 } }, remaining_units_before: 119 };
+  };
+  const first = await store.executeGuardedRequest(spec, executor);
+  const cached = await store.executeGuardedRequest({ ...spec, params: { asin: 'b0synpeer1', country: 'US' } }, executor);
+  assert.equal(store.getAttempt(first.attempt_id).ss_mcp_units, 2);
+  assert.equal(cached.reused, true);
+  assert.equal(cached.attempt_id, first.attempt_id);
+  assert.deepEqual(cached.payload, first.payload);
+  assert.equal(upstream, 1);
+  const noBill = await store.executeGuardedRequest({ ...spec, params: { asin: 'B0SYNPEER2' } }, async () => ({ payload: { data: { ok: true } } }));
+  assert.equal(store.getAttempt(noBill.attempt_id).billing_status, 'unknown_not_exposed');
+  const failed = await store.executeGuardedRequest({ ...spec, params: { asin: 'B0SYNPEER3' } }, async () => ({
+    payload: { content: [{ type: 'text', text: '{"isError":true,"billing":{"chargedUnits":1}}' }] },
+  }));
+  assert.equal(failed.completed, false);
+  assert.equal(store.getAttempt(failed.attempt_id).ss_mcp_units, 1);
+});
+
+test('an artifact-only lookup verifies the original receipt on cache hit and fences a damaged copy', async t => {
+  const store = openSelectionStore(':memory:');
+  const dir = mkdtempSync(join(tmpdir(), 'provider-cache-'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true }); });
+  const spec = { ...scope, provider: 'exa', tool_name: 'web_search_exa', params: { query: 'synthetic' }, artifact_base_dir: dir };
+  const bytes = Buffer.from('{"results":["synthetic source"]}\n');
+  writeFileSync(join(dir, 'lookup.json'), bytes);
+  let calls = 0;
+  const submit = async () => {
+    ++calls;
+    return { raw_artifact_path: 'lookup.json', payload_sha256: sha256Hex(bytes) };
+  };
+  await store.executeGuardedRequest(spec, submit);
+  const cached = await store.executeGuardedRequest(spec, submit);
+  assert.deepEqual(cached.payload, { results: ['synthetic source'] });
+  writeFileSync(join(dir, 'lookup.json'), '{"results":["substitute"]}');
+  const damaged = await store.executeGuardedRequest(spec, submit);
+  assert.equal(damaged.completed, false);
+  assert.equal(damaged.reused, false);
+  assert.equal(damaged.allowed, false);
+  assert.equal(calls, 1);
+});
+
+test('a native SIF receipt is reusable across cards, including a signed no-retry row', async t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  let calls = 0;
+  const params = { asin: 'B0SYNPEER1', timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true };
+  const reservations = [];
+  const spec = { ...scope, provider: 'sif', tool_name: 'ops_get_listing_traffic_overview', params,
+    onReserved: attemptId => reservations.push(attemptId) };
+  const call = async (tool, query, { attempt_id }) => {
+    assert.equal(tool, spec.tool_name);
+    assert.deepEqual(query, params);
+    assert.equal(store.getAttempt(attempt_id).status, 'in_flight');
+    assert.deepEqual(reservations, [attempt_id]);
+    calls++;
+    return { content: [{ type: 'text', text: '{"_quota":{"costThisCall":4},"data":{"seen":true}}' }] };
+  };
+  const first = await executeProviderLookup(store, spec, call);
+  assert.equal(store.getAttempt(first.attempt_id).sif_units, 4);
+  store.db.prepare('UPDATE api_request_ledger SET repeat_submission_allowed=0 WHERE attempt_id=?').run(first.attempt_id);
+  const second = await executeProviderLookup(store, { ...spec, reuse_completed: false, form_id: 'second' }, call);
+  assert.equal(second.reused, true);
+  assert.equal(second.attempt_id, first.attempt_id);
+  assert.deepEqual(reservations, [first.attempt_id]);
+  assert.deepEqual(second.payload, first.payload);
+  assert.equal(calls, 1);
+});

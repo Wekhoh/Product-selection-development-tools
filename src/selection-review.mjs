@@ -1,7 +1,13 @@
 import { resolve } from 'node:path';
-import { DEFAULT_CODEX_MODEL } from './openai/codex-runner.mjs';
+import { DEFAULT_CODEX_MODEL, runCodexEvidenceReview } from './openai/codex-runner.mjs';
+import { readFileSync } from 'node:fs';
+import { designPatentIds, designPatentScope } from './design-patent-scope.mjs';
+import { buildCardReviewPacket } from './card-review-packet.mjs';
+import { bindPatentDrawingManifest, fetchPublicUsDesignPatentDrawings } from './openai/patent-visual-compare.mjs';
+import { resolveFactoryInquiryEligibility } from './openai/stage5-return-inquiry.mjs';
+import { executeProviderLookup } from './provider-lookups.mjs';
 import { applyPeerComparabilityRulings, normalizeComparabilityTargetKey, primaryPricingAsins } from './peer-comparability-rulings.mjs';
-import { attachCandidateEvidenceReview, runOptionalFactoryInquiryChecklist } from './pipeline.mjs';
+import { attachCandidateEvidenceReview, runOptionalFactoryInquiryChecklist, runOptionalTerraWorkflowTask } from './pipeline.mjs';
 import { gate4SubjectAction } from './business-thresholds.mjs';
 import { readSelectionWorkflowLine } from './selection-evidence.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
@@ -49,13 +55,142 @@ export function readCardStep5Receipts(packets, form, baseDir, { store, receiptLe
     target[STEP5_FIELDS[task]] = output;
   }
   const missing = Object.keys(STEP5_FIELDS).filter(task => !facts.has(task + ':' + form.form_id));
-  return { attachments, missing };
+  const cited = designPatentScope(attachments.qualitative_inputs.rights_prescreen?.specific_design_rights).applicable;
+  const compared = new Set(attachments.patent_visual_comparisons.flatMap(row => designPatentIds(row.patent_id)));
+  const missingPatents = [...cited].filter(([id]) => !compared.has(id));
+  if (missingPatents.length) missing.push('patent-visual-compare');
+  return { attachments, missing, missingPatents };
 }
 
-export async function dispatchMissingCardStep5({ form, candidate, score, claim, entry, step5, inquiryHook }) {
+function researchInput(task, { entry, form, candidate, score, allow_on_demand_pending: ownerRequested }) {
+  const identity = { form_id: form.form_id, spec_version: form.spec_version, spec_sha256: form.spec_sha256 };
+  const saleableSpec = { buyer_task: form.buyer_task, components: candidate.saleable_set_composition,
+    material: form.grade_or_material, ...entry.physical_spec };
+  const reviews = entry.review_judge_input?.reviews ?? entry.return_cause_diagnosis_input?.reviews ?? entry.reviews;
+  const targetSku = entry.review_judge_input?.target_variant_sku ?? entry.return_cause_diagnosis_input?.target_variant_sku ??
+    candidate.screening?.reference_price_usd?.target_variant_sku ?? null;
+  const targetAsin = candidate.screening?.reference_price_usd?.target_variant_asin;
+  if (task === 'review-judge') {
+    if (!entry.review_judge_input && !Array.isArray(reviews)) throw new Error('缺当前规格的差评取样回执。');
+    return { item_id: 'feasible_light_differentiation', candidate_spec: saleableSpec, reviews,
+      evidence_refs: (reviews ?? []).map(row => row.review_id).filter(Boolean), target_variant_sku: targetSku,
+      ...entry.review_judge_input, ...identity };
+  }
+  if (task === 'return-cause-diagnosis') {
+    if (!entry.return_cause_diagnosis_input && !Array.isArray(reviews)) throw new Error('缺差评或 Q&A 采样回执。');
+    return { product_label: form.label, target_spec: saleableSpec, target_variant_sku: targetSku,
+      target_variant_asin: targetAsin, reviews, ...entry.return_cause_diagnosis_input, ...identity };
+  }
+  if (task === 'rights-prescreen') {
+    return { label: form.label, buyer_task: form.buyer_task, saleable_spec: saleableSpec,
+      search_terms: entry.search_terms ?? [], ...entry.rights_prescreen_input, ...identity };
+  }
+  return { ...entry.factory_inquiry_input, ...identity, product_label: form.label, target_spec: saleableSpec,
+    qualification: score.qualification, queue: score.queue, effective_disposition: score.effective_disposition,
+    screening: score.screening, sample_check_items: score.sample_check_items ?? [],
+    packaging_redesign_shortlist: score.packaging_redesign_shortlist, return_cause_diagnosis: candidate.return_cause_diagnosis,
+    allow_on_demand_pending: ownerRequested === true };
+}
+
+function factoryViews(source, { entry, form, store, specBaseDir }) {
+  const originals = entry.quotes_1688 ?? entry.quotes ?? [];
+  for (const quote of store.getQuotesForForm(form.form_id)) {
+    if (quote.spec_version !== form.spec_version || quote.quote_status !== 'verified') continue;
+    const offers = new Set(JSON.parse(quote.sku_lines_json).map(line => line.offer_id));
+    if (source.factory_offer_id && !offers.has(source.factory_offer_id)) continue;
+    if (source.factory_offer_id && source.factory_1688_images?.length) {
+      return { factory_offer_id: source.factory_offer_id, factory_1688_images: source.factory_1688_images };
+    }
+    const original = originals.find(row => row.quote_id === quote.quote_id && offers.has(row.offer_id));
+    if (!original) continue;
+    if (original.factory_1688_images?.length) return { factory_offer_id: original.offer_id, factory_1688_images: original.factory_1688_images };
+    const vision = original.vision_receipt && readSelectionWorkflowLine(original.vision_receipt, '1688-vision',
+      { form, baseDir: specBaseDir, receiptLedger: store });
+    if (vision?.receipt_sha256 !== quote.vision_receipt_sha256 || vision?.input.offer_id !== original.offer_id) continue;
+    const gallery = (vision.input.images ?? vision.input.image_urls ?? []).filter(uri => {
+      const match = /^data:image\/[a-z]+;base64,(.+)$/i.exec(uri);
+      return match && sha256Hex(Buffer.from(match[1], 'base64')) !== quote.redacted_webp_sha256;
+    });
+    if (gallery.length) return { factory_offer_id: original.offer_id, factory_1688_images: gallery };
+  }
+  return null;
+}
+
+async function patentInput(id, citation, args) {
+  const { entry, form, providers, openaiHooks, specBaseDir } = args;
+  const source = (entry.patent_visual_inputs ?? []).find(row => designPatentIds(row.patent_id).includes(id)) ?? {};
+  const views = factoryViews(source, args);
+  if (!views) throw new Error(id + ' 缺同厂同规格的 1688 工厂实物侧面、背面或拆件图。');
+  const input = { form_id: form.form_id, spec_version: form.spec_version, spec_sha256: form.spec_sha256,
+    product_label: form.label, target_spec: source.target_spec ?? { buyer_task: form.buyer_task, components: JSON.parse(form.saleable_set_composition_json) },
+    patent_id: id, patent_title: citation.title, patent_legal_status: citation.legal_status ?? 'unknown', patent_url: citation.url,
+    ...views };
+  if (source.patent_drawing_manifest_file) {
+    const file = resolve(specBaseDir, source.patent_drawing_manifest_file);
+    return bindPatentDrawingManifest(input, JSON.parse(readFileSync(file, 'utf8')), file).input;
+  }
+  const fetchDrawings = providers.fetchPatentDrawings ?? (openaiHooks?.workflow?.client ? fetchPublicUsDesignPatentDrawings : null);
+  if (!fetchDrawings) throw new Error(id + ' 缺官方专利视图，待提供专利全图清单或公开检索通道。');
+  const drawing = await fetchDrawings(id);
+  if (!drawing?.drawing_set_complete || !designPatentIds(drawing.canonical_id).includes(id) ||
+    !drawing.data_uris?.length || drawing.data_uris.length !== drawing.figure_sha256s?.length ||
+    drawing.data_uris.some((uri, index) => sha256Hex(Buffer.from(uri.split(',')[1], 'base64')) !== drawing.figure_sha256s[index])) {
+    throw new Error(id + ' 缺官方专利视图，当前附图不完整或哈希不符。');
+  }
+  if (['expired', 'abandoned'].includes(drawing.legal_status_hint)) throw new Error(id + ' 官方法律状态与初筛不一致，待核对。');
+  return { ...input, patent_url: drawing.patent_url, patent_drawing_images: drawing.data_uris };
+}
+
+async function runCardResearchTasks(args) {
+  const { form, store, entry, specBaseDir, providers, openaiHooks, claim, journal, reassess } = args;
+  const load = packets => readCardStep5Receipts(packets, form, specBaseDir, { store });
+  const dispatch = async (task, input) => {
+    const hook = openaiHooks?.workflow ?? {};
+    const policy = { ...hook.policy, selectionBatchId: journal.batchId, selectionReservoirId: claim?.reservoir_id, selectionTask: task };
+    journal.beforeDispatch();
+    let packet;
+    if (providers.workflowTask) {
+      packet = await providers.workflowTask({ task, input, options: hook.requestOptions, policy, claim, form });
+    } else {
+      const receipt = await runOptionalTerraWorkflowTask(task, input, { ...hook, policy });
+      if (receipt.status !== 'ready') throw Object.assign(new Error(task + '：' + receipt.reason),
+        { code: receipt.error_code, attempt_id: receipt.attempt_id });
+      packet = { input, options: hook.requestOptions, account_scope: receipt.account_scope,
+        receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+    }
+    if (!packet) throw new Error(task + ' 缺少执行回执。');
+    load(task === 'patent-visual-compare' ? { patents: [packet] } : { [task]: packet });
+  };
+  const facts = load(entry.step5_receipts);
+  const tasks = ['review-judge', 'return-cause-diagnosis', 'rights-prescreen'].filter(task => facts.missing.includes(task));
+  const settled = await Promise.allSettled(tasks.map(async task => dispatch(task, researchInput(task, args))));
+  const failure = settled.find(result => result.status === 'rejected');
+  let current = reassess();
+  if (['excluded', 'deferred'].includes(current.score.queue)) return {};
+  if (failure) throw failure.reason;
+
+  const read = load(null);
+  for (const [id, citation] of read.missingPatents) {
+    journal.beforeDispatch();
+    await dispatch('patent-visual-compare', await patentInput(id, citation, args));
+    current = reassess();
+    if (['excluded', 'deferred'].includes(current.score.queue) ||
+        current.candidate.patent_visual_comparisons?.some(row => row.verdict === 'high_similarity_eliminate' &&
+          row.applies_to_target_spec === true && !row.view_gaps?.length)) return {};
+  }
+  if (read.missing.includes('factory-inquiry-1688')) {
+    const input = researchInput('factory-inquiry-1688', { ...args, ...current });
+    if (resolveFactoryInquiryEligibility(input).eligible) await dispatch('factory-inquiry-1688', input);
+  }
+  // Each success is already durable. The caller assembles the card from SQLite.
+  return {};
+}
+
+export async function dispatchMissingCardStep5({ form, candidate, score, claim, entry, step5, inquiryHook, executeTasks }) {
   const { missing_tasks: missing, owner_requested: onDemand } = candidate.step5_research;
   if (!missing.length || ['excluded', 'deferred'].includes(score.queue)) return null;
   if (step5) return step5({ claim, form, candidate, score, missing_tasks: missing, allow_on_demand_pending: onDemand });
+  if (executeTasks) return executeTasks({ form, candidate, score, entry, missing_tasks: missing, allow_on_demand_pending: onDemand });
   if (!onDemand || !missing.includes('factory-inquiry-1688') || inquiryHook?.enabled !== true) return null;
   const input = { ...entry.factory_inquiry_input, form_id: form.form_id, spec_version: form.spec_version,
     spec_sha256: form.spec_sha256, product_label: form.label, target_spec: form.buyer_task,
@@ -71,6 +206,30 @@ export async function dispatchMissingCardStep5({ form, candidate, score, claim, 
   }
   return { 'factory-inquiry-1688': { input, options: inquiryHook.requestOptions, account_scope: received.account_scope,
     receipt: received, receipt_sha256: sha256Hex(canonicalJson(received)) } };
+}
+
+export function createSelectionExecutors({ store, providers, journal, testHooks, receiptStoreDir, serviceTier, openaiHooks, profile }) {
+  const lookupFor = claim => spec => executeProviderLookup(store,
+    { ...spec, batch_id: journal.batchId, reservoir_id: claim?.reservoir_id, form_id: claim?.form_id ?? spec.form_id }, providers.callTool);
+  const enabled = providers.workflowTask || openaiHooks?.workflow?.enabled === true;
+  const executeTasks = enabled ? args => runCardResearchTasks({ ...args, journal, store, providers, openaiHooks }) : null;
+  const reviewOptions = openaiHooks?.gate4;
+  const reviewCard = reviewOptions?.enabled ? async ({ form, candidate, entry, specBaseDir }) => {
+    const provided = entry.evidence_review_packet ?? entry.evidence_review_packet_file;
+    const receiptDir = receiptStoreDir ?? reviewOptions.receiptStoreDir ?? reviewOptions.receiptDir ??
+      resolve(testHooks?.mockCodexExecutor ? specBaseDir : '.local/receipts', 'codex-evidence-review');
+    const built = provided ? null : buildCardReviewPacket({ form, candidate, entry, store, specBaseDir, receiptDir });
+    const packet = built?.packet ?? (typeof provided === 'string' ? JSON.parse(readFileSync(resolve(specBaseDir, provided), 'utf8')) : provided);
+    const files = built?.attachmentFiles ?? entry.evidence_review_attachment_files ?? [];
+    const envelope = await runCodexEvidenceReview(packet, {
+      ...reviewOptions, enabled: true, model: DEFAULT_CODEX_MODEL, reasoningEffort: 'max', serviceTier,
+      candidateId: form.form_id, formSpecSha256: form.spec_sha256, receiptStoreDir: receiptDir,
+      imagePaths: files.map(file => resolve(specBaseDir, file.file ?? file.path ?? file)),
+      ...(testHooks?.mockCodexExecutor ? { testMode: true, mockExecutor: testHooks.mockCodexExecutor } : {}),
+    });
+    return { envelope, packet, ...(built ? { attachmentFiles: built.attachmentFiles } : {}) };
+  } : null;
+  return { lookupFor, executeTasks, reviewCard };
 }
 
 export function applyCardReview(candidate, receipt, packet, attachmentDigests, { receiptStoreDir, testHooks, allowTestDoubleReceipt = false } = {}) {

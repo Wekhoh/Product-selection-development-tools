@@ -1,4 +1,5 @@
 import { crossingObjectiveInputs } from './selection-holds.mjs';
+import { runPackedSpecMatches } from './openai/peer-spec-matches.mjs';
 import { factorySearchState, isQuoteBareGoods } from './sourcing-factories.mjs';
 import { applyPeerComparabilityRulings } from './peer-comparability-rulings.mjs';
 import {
@@ -3486,6 +3487,7 @@ export function runOptionalSocialBridge(input, options = {}) {
 }
 
 export function runOptionalSpecMatcher(input, options = {}) {
+  if (Array.isArray(input)) return runPackedSpecMatches(input, runOptionalTerraWorkflowTask, options);
   return runOptionalTerraWorkflowTask('spec-matcher', input, options);
 }
 

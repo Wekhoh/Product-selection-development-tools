@@ -90,14 +90,22 @@ All 12 `/v1/responses` tasks support both live synchronous/background execution 
 
 ## Running and resuming a selection batch
 
-Use the repository CLI from the active checkout. Keep the original input and report paths for a resumed batch.
+Start the batch with its target and report directory. SQLite records the current action for each claimed reservoir item, its bound specification, verified receipts, in-flight attempts and final disposition. An intake host can call the observation and provider interfaces directly or record the requested step with the CLI.
 
 ```sh
-node src/phase2-cli.mjs selection-agent-loop --db <selection.sqlite> --input <handoff.json> --report-dir <report-directory> --limit 10
-node src/phase2-cli.mjs prune-local --dry-run
+node src/phase2-cli.mjs selection-agent-loop --db <selection.sqlite> --batch-id <id> --report-dir <report-directory> --limit 10 --step5-concurrency 2
+node src/phase2-cli.mjs status --db <selection.sqlite> --batch-id <id>
+node src/phase2-cli.mjs record-card-step --db <selection.sqlite> --batch-id <id> --reservoir-id <id> --step <next_action> --input <receipt-fragment.json>
+node src/phase2-cli.mjs resume --db <selection.sqlite> --batch-id <id> --run
+node src/phase2-cli.mjs resume --db <selection.sqlite> --batch-id <id> --limit 9
+node src/phase2-cli.mjs prune-local --dry-run --scratch-dir <session-scratch-directory>
 ```
 
-`batch_id` identifies the batch. `batch_started_at` and `batch_completed_at` bound actual observations, including those collected across local midnight. One reservoir lead may expand into several inspected specifications. Each retains its own `form_id`, `spec_version`, `spec_sha256` and `card_as_of_date`. Dated quotes retain their original `observed_at`. A receipt without a provider timestamp records its verification cutoff separately. A bare source label cannot establish an observation date. Archived date-only handoffs use their declared `as_of_date`. It carries ordered `waves`, current `investigations` keyed by reservoir ID, synonym cluster or form ID, and per-form Step 5 and Gate-4 receipts. Preserve original task inputs, sheet photographs, Batch companions and request IDs. Supply a hash-bound `target_variant_main_image` and the selected quote's redacted settlement screenshot for the visual comparison. Multiple verified offers may use `selected_quote_id` to identify the offer displayed. Report export can re-evaluate the original receipt manifest in memory. An assembled current card snapshot can also be exported when its card digest matches a stored adjudication.
+`status` and plain `resume` show three counts: sourcing passed, Step 5 prequalified and Gate-4 delivered. Only `resume --run` takes over active work. Use `--reconcile-crashed` during confirmed exclusive recovery. Requests with a saved provider ID resume by lookup. An unresolved submission without its provider ID stays fenced. Lowering the target or using `--stop` freezes dispatch and publishes the already verified roster from SQLite. The original report directory and scoring profile are retained.
+
+`batch_started_at` and `batch_completed_at` bound actual observations, including those collected across local midnight. One reservoir lead may expand into several inspected specifications. Each retains its own `form_id`, `spec_version`, `spec_sha256` and `card_as_of_date`. Dated quotes retain their original `observed_at`. A receipt without a provider timestamp records its verification cutoff separately. A bare source label cannot establish an observation date.
+
+Historical replay accepts `--input <handoff.json>`. A date-only handoff uses its declared `as_of_date`. It carries ordered `waves`, investigations keyed by reservoir ID, synonym cluster or form ID, and per-form Step 5 and Gate-4 receipts. Preserve original task inputs, photographs, Batch companions and request IDs. Supply a hash-bound `target_variant_main_image` and the selected quote's redacted settlement screenshot for comparison. Multiple verified offers may use `selected_quote_id` to identify the displayed offer. Report export can re-evaluate the original receipt manifest in memory. An assembled current card snapshot can also be exported when its card digest matches a stored adjudication.
 
 For a lead without a registered form, include the reservoir item's physical attributes in `entry.physical_spec`. For a cheaper quote on the same specification, carry the same `spec_variant_key` on both quotes. A file-driven Gate-4 review also needs the current original evidence packet in `entry.evidence_review_packet`, `entry.evidence_review_packet_file` or `manifest.review_packets[form_id]`, alongside its saved review envelope and any original image attachments.
 

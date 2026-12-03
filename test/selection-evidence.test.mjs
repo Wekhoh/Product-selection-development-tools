@@ -6,17 +6,152 @@ import { join } from 'node:path';
 import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
 import { deepReceipts, reviewed } from './helpers/card-receipts.mjs';
 import { assembleAndCommitLiveBatch } from '../src/live-assembly.mjs';
+import { runOptionalSpecMatcher } from '../src/pipeline.mjs';
 import { openSelectionStore } from '../src/store.mjs';
-import { DEFAULT_R59_UI_READBACK, makeDatedKeepaReceipt, makeSpApiFeesEstimate, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
+import { DEFAULT_R59_UI_READBACK, makeActivatedTestBudgetDb, makeDatedKeepaReceipt, makeSpApiFeesEstimate, runCliMem, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
 import { buildVerifiedComparableDemandMetric } from '../src/comparable-demand.mjs';
 import { preparePeerSheets } from '../src/cli/peer-visual-inputs.mjs';
 import { buildStage1DecisionsRequests, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
-import { readSelectionWorkflowLine } from '../src/selection-evidence.mjs';
+import { readSelectionWorkflowLine, readSelectionEvidence } from '../src/selection-evidence.mjs';
 
 const profile = JSON.parse(readFileSync('docs/design/reference-profile.r59.draft.json'));
 const template = JSON.parse(readFileSync('fixtures/synthetic-batch.json')).candidates[0];
+
+test('a free public design grant attaches before the first factory and requests comparison against this specification', async t => {
+  const { entry, savedForm, dir, run } = trial(t);
+  const receipt = {
+    command: 'fetch-patent-drawings', canonical_id: 'USD1234567S1',
+    patent_url: 'https://patents.google.com/patent/USD1234567S1/en', legal_status_hint: 'active',
+  };
+  const input = { form_id: savedForm.form_id, spec_version: savedForm.spec_version, spec_sha256: savedForm.spec_sha256 };
+  const packet = { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+  entry.selection_evidence.public_design_patents = [packet];
+  const read = () => readSelectionEvidence(entry, savedForm, dir, '2026-11-28').public_design_patents;
+  assert.deepEqual(read(), [{ patent_id: 'USD1234567S1', patent_url: receipt.patent_url,
+    legal_status_hint: 'active', receipt_sha256: packet.receipt_sha256, next_action: 'compare_official_views' }]);
+  entry.candidate.public_design_patents = [{ patent_id: 'unverified manual input' }];
+  assert.deepEqual((await run()).batch.candidates[0].public_design_patents, read());
+  receipt.canonical_id = 'USD7654321S1';
+  assert.deepEqual(read(), []);
+  receipt.canonical_id = 'USD1234567S1';
+  input.spec_version += 1;
+  assert.deepEqual(read(), []);
+  assert.equal((await run()).batch.candidates[0].public_design_patents, undefined);
+});
+
+test('nine visual peers share one request while the price band and Q31 retain each individual verdict', async t => {
+  const rows = Array.from({ length: 10 }, (_, index) => ({
+    asin: index === 0 ? 'B0SYNPEER1' : 'B0SYNX' + String(index).padStart(4, '0'),
+    availableDate: '2026-11-11', price: 40 + index, monthlySales: 150 - index,
+  }));
+  const { entry, run } = trial(t, rows, [], 40);
+  const singles = entry.selection_evidence.spec_matches;
+  for (const packet of singles.slice(0, 9)) packet.input.evidence_refs = ['photo-' + packet.input.peer_listing.asin];
+  let requests = 0;
+  const outputRows = peers => peers.map(({ asin, scope, evidence_refs }) => ({
+    asin, scope, buyer_task: entry.form.buyer_task,
+    verdict: asin === rows[8].asin ? 'mismatch' : 'exact_match',
+    comparable_for_q31: asin !== rows[8].asin, reason: 'Synthetic comparison of the kit.', evidence_refs,
+  })).reverse();
+  const matched = await runOptionalSpecMatcher(singles.slice(0, 9).map(row => row.input), {
+    enabled: true, packSize: 10, concurrency: 4,
+    responseExecutor: async request => {
+      requests++;
+      const content = request.input.find(message => message.role === 'user').content;
+      assert.equal(content.filter(part => part.type === 'input_image').length, 1, 'shared photo supplied once');
+      const { peers } = JSON.parse(content[0].text);
+      return { contract: 'SpecMatcherPack', schema_version: 1, matches: outputRows(peers) };
+    },
+  });
+  assert.equal(requests, 1);
+  assert.equal(matched.status, 'ready');
+  entry.selection_evidence.spec_matches = [...matched.packets, singles[9]];
+  const card = (await run()).batch.candidates[0];
+  assert.equal(card.selection_checks.visual_peers, true);
+  assert.equal(card.price_band_analysis.input_count, 9);
+  assert.equal(card.newcomer_cohort.members.find(peer => peer.asin === rows[8].asin).status, 'excluded');
+  assert.equal(card.newcomer_cohort.members.find(peer => peer.asin === rows[9].asin).status, 'qualified');
+  const corrupt = await runOptionalSpecMatcher(singles.slice(0, 9).map(row => row.input), {
+    enabled: true, packSize: 10,
+    responseExecutor: async request => {
+      const result = outputRows(JSON.parse(request.input[1].content[0].text).peers);
+      result[0].evidence_refs = result[1].evidence_refs;
+      return { contract: 'SpecMatcherPack', schema_version: 1, matches: result };
+    },
+  });
+  assert.equal(corrupt.packets[0].receipt.content_status, 'invalid');
+});
+
+test('packed SpecMatcher limits active calls to four and isolates a failed group until recovery', async t => {
+  const { entry } = trial(t);
+  const target = entry.selection_evidence.spec_matches[0].input;
+  const peers = Array.from({ length: 41 }, (_, index) => ({
+    ...target, peer_listing: { asin: 'B0SYNX' + String(index).padStart(4, '0') },
+  }));
+  let finishFirstWave;
+  const gate = new Promise(resolve => { finishFirstWave = resolve; });
+  const sizes = [];
+  let active = 0;
+  let maximum = 0;
+  const running = runOptionalSpecMatcher(peers, { enabled: true, responseExecutor: async request => {
+    const { peers: subjects } = JSON.parse(request.input[1].content[0].text);
+    const callIndex = sizes.length;
+    sizes.push(subjects.length);
+    maximum = Math.max(maximum, ++active);
+    await gate;
+    --active;
+    if (callIndex === 2) throw new Error('offline dropped receipt');
+    return { contract: 'SpecMatcherPack', schema_version: 1, matches: subjects.map(subject => ({
+      asin: subject.asin, scope: subject.scope, buyer_task: target.buyer_task, verdict: 'exact_match',
+      comparable_for_q31: true, reason: 'Synthetic kit.', evidence_refs: subject.evidence_refs,
+    })) };
+  } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(active, 4);
+  finishFirstWave();
+  const result = await running;
+  assert.deepEqual(sizes, [8, 8, 8, 8, 8, 1]);
+  assert.equal(maximum, 4);
+  assert.equal(result.status, 'pending_evidence');
+  assert.equal(result.packets.filter(packet => packet.receipt.status === 'ready').length, 5);
+  assert.equal(result.packets[2].receipt.status, 'unavailable');
+});
+
+test('openai-task groups peer inputs on the CLI and replays the signed groups without copying their HD images', async t => {
+  const rows = Array.from({ length: 9 }, (_, index) => ({
+    asin: index ? 'B0SYNE' + String(index).padStart(4, '0') : 'B0SYNPEER1', price: 40, monthlySales: 100 - index,
+  }));
+  const { dir, entry, run } = trial(t, rows);
+  const input = join(dir, 'ordered-inputs.json');
+  const output = join(dir, 'pack-results.json');
+  writeFileSync(input, JSON.stringify(entry.selection_evidence.spec_matches.map(packet => packet.input)));
+  const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+  const sizes = [];
+  const hooks = { testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl: async (_, init) => {
+    assert.equal(init.method, 'POST');
+    const { peers, buyer_task } = JSON.parse(JSON.parse(init.body).input[1].content[0].text);
+    sizes.push(peers.length);
+    const matches = peers.map(peer => ({ asin: peer.asin, scope: peer.scope, buyer_task,
+      verdict: 'exact_match', comparable_for_q31: true, reason: 'Matched synthetic kit.', evidence_refs: peer.evidence_refs }));
+    return Response.json({ id: 'resp_syn_pack_' + sizes.length, status: 'completed', model: 'gpt-6.1-terra',
+      usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: 'message', content: [{ type: 'output_text',
+        text: JSON.stringify({ contract: 'SpecMatcherPack', schema_version: 1, matches }) }] }] });
+  } } };
+  const args = ['openai-task', '--task', 'spec-matcher', '--db', dbPath, '--credential-file', credPath,
+    '--input', input, '--output', output, '--pack-size', '8', '--peer-concurrency', '2'];
+  for (const expectedReuse of [false, true]) {
+    const cli = await runCliMem(args, hooks);
+    assert.equal(cli.code, 0, cli.stderr);
+    const bytes = readFileSync(output, 'utf8');
+    assert.equal(bytes.includes('data:image/'), false);
+    assert.equal(JSON.parse(bytes).reused_from_ledger, expectedReuse);
+  }
+  assert.deepEqual(sizes, [8, 1]);
+  entry.selection_evidence.spec_matches = [{ pack_file: 'pack-results.json' }];
+  assert.equal((await run()).batch.candidates[0].price_band_analysis.input_count, 9);
+});
 
 function trial(t, items, excluded = [], referencePrice = template.screening.reference_price_usd.value) {
   const dir = mkdtempSync(join(tmpdir(), 'selection-receipts-'));

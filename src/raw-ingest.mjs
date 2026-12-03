@@ -18,6 +18,7 @@ import { collectPrimaryContainersForChecks } from './peer-comparability-rulings.
 import { assertNoVisuallyExcludedScenarios, deriveSelectionReference, finalizeSelectionEvidence, readSelectionEvidence, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { PATENT_VISUAL_VERDICTS } from './openai/patent-visual-compare.mjs';
+import { designPatentIds, designPatentScope } from './design-patent-scope.mjs';
 import {
   FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
   FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
@@ -296,21 +297,13 @@ export function resolveStage1QualitativeJudgments({
     }
     return !UNKNOWN_RIGHTS_SCOPE_RE.test(secSummary);
   };
-  const designIds = text => Array.from(String(text ?? '').matchAll(/\b(?:US[\s.-]*)?D[\s-]*(\d{1,3}(?:,\d{3})+|\d{5,8})(?:\s*S1?)?\b/gi),
-    ([, digits]) => `USD${Number(digits.replaceAll(',', ''))}S1`);
-  const requiredIds = new Set();
-  const outOfScopeIds = new Set();
-  for (const citation of sdrSec?.citations ?? []) {
-    const ids = designIds([citation?.identifier, citation?.patent_id, citation?.url, citation?.title].join(' '));
-    const applicable = citation?.applies_to_target_spec !== false && !['expired', 'abandoned'].includes(citation?.legal_status);
-    for (const id of ids) (applicable ? requiredIds : outOfScopeIds).add(id);
-  }
+  const { applicable: requiredIds, outOfScopeIds } = designPatentScope(sdrSec);
   const visualCompareList = [patent_visual_comparisons].flat().filter(v => {
-    const [id] = designIds(v?.patent_id);
+    const [id] = designPatentIds(v?.patent_id);
     return id && PATENT_VISUAL_VERDICTS.includes(v.verdict) && (!outOfScopeIds.has(id) || requiredIds.has(id));
   });
-  const comparedIds = new Set(visualCompareList.flatMap(v => designIds(v.patent_id)));
-  const missingIds = [...requiredIds].filter(id => !comparedIds.has(id));
+  const comparedIds = new Set(visualCompareList.flatMap(v => designPatentIds(v.patent_id)));
+  const missingIds = [...requiredIds.keys()].filter(id => !comparedIds.has(id));
   const unclearFigures = visualCompareList.filter(v => v.verdict === 'insufficient_figures_needs_check' || v.view_gaps?.length);
   const visualCollisionHit = visualCompareList.find(v => !v.view_gaps?.length &&
     v.verdict === 'high_similarity_eliminate' && v.applies_to_target_spec === true);

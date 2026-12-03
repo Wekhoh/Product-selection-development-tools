@@ -260,124 +260,68 @@ export function validateSifCall(toolName, rawParams = {}, options = {}) {
   return result;
 }
 
-const SP_API_READ_ONLY_TOOLS = new Set([
-  'catalogitems_getcatalogitem',
-  'catalogitems_searchcatalogitems',
-  'getcatalogitem',
-  'searchcatalogitems',
-  'productfees_getmyfeesestimateforasin',
-  'productfees_getmyfeesestimateforsku',
-  'productfees_getmyfeesestimates',
-  'getmyfeesestimateforasin',
-  'getmyfeesestimateforsku',
-  'getmyfeesestimates',
-  'listingsrestrictions_getlistingsrestrictions',
-  'getlistingsrestrictions',
-  'definitionsproducttypes_getdefinitionsproducttype',
-  'definitionsproducttypes_searchdefinitionsproducttypes',
-  'getdefinitionsproducttype',
-  'searchdefinitionsproducttypes',
-  'productpricing_getcompetitivepricing',
-  'productpricing_getitemoffers',
-  'productpricing_getitemoffersbatch',
-  'sp_api_explore_catalog',
-  'sp_api_reference',
-  'sp_api_generate_code_sample',
-  'sp_api_migration_assistant',
-  'sp_api_optimize',
-  'zp_director_ok',
-]);
+// The host dispatches native endpoint IDs. The legacy paths only identify
+// existing requests from the same three versioned APIs.
+export const SP_API_CALIBRATION_ENDPOINTS = Object.freeze({
+  catalogItems_getCatalogItem: { method: 'GET', version: '2022-04-01', path: /^\/catalog\/2022-04-01\/items\/[A-Z0-9]{10}$/ },
+  catalogItems_searchCatalogItems: { method: 'GET', version: '2022-04-01', path: /^\/catalog\/2022-04-01\/items$/ },
+  listingsRestrictions_getListingsRestrictions: { method: 'GET', version: '2021-08-01', path: /^\/listings\/2021-08-01\/restrictions$/ },
+  productFees_getMyFeesEstimateForASIN: { method: 'POST', version: 'v0', path: /^\/products\/fees\/v0\/items\/[A-Z0-9]{10}\/feesEstimate$/ },
+  productFees_getMyFeesEstimates: { method: 'POST', version: 'v0', path: /^\/products\/fees\/v0\/feesEstimate$/ },
+});
+for (const operation of Object.values(SP_API_CALIBRATION_ENDPOINTS)) Object.freeze(operation);
 
-const SP_API_WRITE_PATTERN_RE = /(?:putlistingsitem|patchlistingsitem|deletelistingsitem|createfeed|submitfeed|cancelFeed|createinbound|updateinventory|confirmshipment|submitinvoice|createreturn|updateoffer|createcampaign|updatecampaign|updatebid)/i;
-
-/**
- * Validate SP-API MCP calls for finalist dimension/fee/restriction calibration:
- *  - Permits read-only catalog, fee-estimate, restriction, and schema-definition lookups.
- *  - Permits `putListingsItem` ONLY when `mode === "VALIDATION_PREVIEW"` AND `options.allow_validation_preview === true`.
- *  - Strictly blocks all live store/listing/price/inventory/feed write operations unless explicit per-item owner approval is supplied outside selection automation.
- */
 export function validateSpApiCall(toolName, rawParams = {}, options = {}) {
   const canonical = canonicalizeConnectorToolName(toolName);
-  const p = unwrapParams(rawParams);
+  const params = unwrapParams(rawParams);
+  const method = params.method ?? params.httpMethod;
+  const endpointEntries = Object.entries(SP_API_CALIBRATION_ENDPOINTS);
+  let endpoint = null;
+  if (canonical === 'sp_api_read_only' || canonical === 'sp_api_execute') {
+    const named = params.endpoint ?? params.operationId ?? params.operation;
+    if (typeof named === 'string' && Object.hasOwn(SP_API_CALIBRATION_ENDPOINTS, named.trim())) {
+      endpoint = named.trim();
+    } else if (canonical === 'sp_api_execute' && named == null && method && typeof params.path === 'string') {
+      endpoint = endpointEntries.find(([, operation]) => operation.path.test(params.path))?.[0];
+    }
+    if (canonical === 'sp_api_read_only' && params.endpoint == null) endpoint = null;
+  } else {
+    endpoint = endpointEntries.find(([name]) => name.toLowerCase() === canonical)?.[0];
+  }
+  const operation = SP_API_CALIBRATION_ENDPOINTS[endpoint];
   const issues = [];
-  const notices = [];
-  const add = (code, message) => issues.push({ code, message });
-
-  const method = String(p.method ?? p.httpMethod ?? '').trim().toUpperCase();
-  const pathStr = String(p.path ?? p.endpoint ?? p.url ?? '').trim();
-  const opStr = String(p.operation ?? p.operationId ?? canonical).trim();
-  const queryMode = String(p.mode ?? p.query?.mode ?? p.queryParams?.mode ?? '').trim().toUpperCase();
-
-  const isFeeEstimatePost =
-    method === 'POST' &&
-    /\/products\/fees\/v0\/(?:items\/[^/]+\/feesEstimate|feesEstimate)/i.test(pathStr);
-  const isOffersBatchPost =
-    method === 'POST' &&
-    /\/batches\/products\/pricing\/v0\/(?:itemOffers|listingOffers)/i.test(pathStr);
-  const isValidationPreviewPut =
-    (/putlistingsitem/i.test(opStr) || (method === 'PUT' && /\/listings\/\d{4}-\d{2}-\d{2}\/items\//i.test(pathStr))) &&
-    queryMode === 'VALIDATION_PREVIEW' &&
-    options.allow_validation_preview === true;
-
-  if (canonical === 'sp_api_execute') {
-    if (!method && !pathStr && !p.operation) {
-      add('sp_api_missing_operation', 'sp_api_execute requires an explicit method/path or operation.');
-    } else if (method && !['GET', 'POST', 'PUT'].includes(method)) {
-      add(
-        'sp_api_store_write_forbidden',
-        `SP-API HTTP method "${method}" (${pathStr || opStr}) is blocked: all store write operations are strictly prohibited without explicit per-item owner approval.`,
-      );
-    } else if (method === 'POST' && !isFeeEstimatePost && !isOffersBatchPost) {
-      add(
-        'sp_api_store_write_forbidden',
-        `SP-API POST "${pathStr || opStr}" is blocked: only read-only fee-estimate / pricing-batch POST endpoints are allowed in product selection.`,
-      );
-    } else if (method === 'PUT' && !isValidationPreviewPut) {
-      add(
-        'sp_api_store_write_forbidden',
-        `SP-API PUT "${pathStr || opStr}" is blocked: live listing writes are strictly prohibited without explicit per-item owner approval.`,
-      );
-    } else if (!method && SP_API_WRITE_PATTERN_RE.test(`${opStr} ${pathStr}`) && !isValidationPreviewPut) {
-      add(
-        'sp_api_store_write_forbidden',
-        `SP-API write operation "${opStr || pathStr}" is strictly prohibited in product selection.`,
-      );
-    }
-  } else if (!SP_API_READ_ONLY_TOOLS.has(canonical)) {
-    if (isValidationPreviewPut) {
-      notices.push('VALIDATION_PREVIEW dry-run permitted without mutating store listings.');
-    } else if (SP_API_WRITE_PATTERN_RE.test(canonical) || /^(?:post|put|patch|delete)_/i.test(canonical)) {
-      add(
-        'sp_api_store_write_forbidden',
-        `SP-API write tool "${canonical}" is strictly prohibited: all store writes require explicit per-item owner approval.`,
-      );
-    } else {
-      add(
-        'sp_api_unlisted_tool_requires_review',
-        `Unlisted SP-API tool "${canonical}"; product-selection automation permits only read-only catalogItems, productFees, listingsRestrictions, and productType definition lookups.`,
-      );
-    }
+  if (!operation) {
+    issues.push({ code: 'sp_api_unapproved_endpoint', message: 'Expected a standard catalogItems, productFees or listingsRestrictions read-only endpoint.' });
+  } else if (method != null && String(method).trim().toUpperCase() !== operation.method) {
+    issues.push({ code: 'sp_api_method_mismatch', message: endpoint + ' requires ' + operation.method + '.' });
   }
-
-  if ((/listingsrestrictions/i.test(canonical) || /\/listings\/\d{4}-\d{2}-\d{2}\/restrictions/i.test(pathStr)) &&
-    options.is_competitor_branded_asin === true) {
-    notices.push(
-      'Passing a branded competitor ASIN to getListingsRestrictions may surface competitor brand-gating; classify via classifySpApiRestrictionReasons() so competitor brand locks are not mistaken for category gating.',
-    );
-  }
-
-  const result = {
-    valid: issues.length === 0,
-    provider: 'sp_api',
-    canonical_tool: canonical,
-    read_only_verified: issues.length === 0,
-    issues,
-    notices,
+  if (issues.length && options.throwOnError) throw new TypeError('SP-API guard violation: ' + issues[0].message);
+  return {
+    provider: 'sp_api', canonical_tool: canonical, valid: issues.length === 0,
+    read_only_verified: issues.length === 0, issues,
+    notices: endpoint === 'listingsRestrictions_getListingsRestrictions' && options.is_competitor_branded_asin
+      ? ['Competitor brand-gating on this ASIN is distinct from category gating.'] : [],
   };
-  if (options.throwOnError && !result.valid) {
-    throw new TypeError(`SP-API guard violation (${canonical}): ${issues.map(i => i.message).join(' ')}`);
-  }
-  return result;
+}
+
+// Native method defaults and ASIN spelling describe the same observation.
+// Preserve ordering and every price/body field in multi-estimate requests.
+export function spApiObservationSpec(spec) {
+  const tool = canonicalizeConnectorToolName(spec.tool_name);
+  if (!['sp_api_read_only', 'sp_api_execute'].includes(tool)) return spec;
+  const params = unwrapParams(spec.params);
+  const endpoint = typeof params.endpoint === 'string' ? params.endpoint.trim() : null;
+  if (!Object.hasOwn(SP_API_CALIBRATION_ENDPOINTS, endpoint)) return spec;
+  validateSpApiCall(tool, params, { throwOnError: true });
+  const operation = SP_API_CALIBRATION_ENDPOINTS[endpoint];
+  const normalizeAsins = (value, key) => {
+    if (typeof value === 'string' && key?.toLowerCase() === 'asin') return value.trim().toUpperCase();
+    if (Array.isArray(value)) return value.map(item => normalizeAsins(item, key));
+    if (!value || typeof value !== 'object') return value;
+    return Object.fromEntries(Object.entries(value).map(([name, part]) => [name, normalizeAsins(part, name)]));
+  };
+  return { ...spec, provider: 'sp_api', tool_name: 'sp_api_read_only', tool_version: operation.version,
+    params: { ...params, endpoint, method: operation.method, parameters: normalizeAsins(params.parameters) } };
 }
 
 /**

@@ -30,6 +30,7 @@ import { applyCardReview, dispatchMissingCardStep5, readCardStep5Receipts } from
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
 import { attachSelectionPresentation, readSelectionImage } from './selection-presentation.mjs';
+import { next1688SearchAction } from './sourcing-browser.mjs';
 import { renderReport } from './report.mjs';
 import { scoreBatch, scoreCandidate } from './scoring.mjs';
 import { canonicalJson, computeEvidenceBundleHash, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
@@ -682,6 +683,7 @@ export function prepareLiveBatch({
     delete entry.peer_comparability_rulings;
     delete cand.selection_checks;
     delete cand.selection_hold;
+    delete cand.public_design_patents;
     const cardDay = cardDays[idx];
     cand.card_as_of_date = cardDay;
 
@@ -712,6 +714,7 @@ export function prepareLiveBatch({
       }
     }
     const proof = readSelectionEvidence(entry, savedForm, specBaseDir, cardDay, registered, receiptLedger);
+    if (proof.public_design_patents.length) cand.public_design_patents = proof.public_design_patents;
     const sources = new Map();
     for (const { source_id, payload, canonicalSha, rawFileSha } of payloads) {
       const capture = payload.observed_at ?? unwrapMcpEnvelope(payload)?.observed_at ?? null;
@@ -870,6 +873,23 @@ export function prepareLiveBatch({
       if (sourced.length) cpcBoundsByCandId.set(candId, sourced);
     }
 
+    const searchPacket = entry.sourcing_search_receipt;
+    if (searchPacket?.receipt_sha256) {
+      const bytes = searchPacket.receipt_file ? readFileSync(resolve(specBaseDir, searchPacket.receipt_file)) :
+        Buffer.from(canonicalJson(searchPacket.receipt));
+      if (sha256Hex(bytes) !== searchPacket.receipt_sha256) throw new Error('1688 搜索原件哈希不符。');
+      const search = JSON.parse(bytes);
+      if (search.form_id !== savedForm.form_id || search.spec_version !== savedForm.spec_version ||
+          search.spec_sha256 !== savedForm.spec_sha256 || !observationWindow.containsObservation(search.observed_at,cardDay)) {
+        throw new Error('1688 搜索原件与当前实查规格或时段不符。');
+      }
+      cand.sourcing_search_action = next1688SearchAction(search, { ...search, receipt_sha256: searchPacket.receipt_sha256 });
+      if (cand.sourcing_search_action === 'private_mold_reserved' && !quotesForSpec.some(quote => quote.quote_status === 'verified')) {
+        cand.sourcing_disposition = 'private_mold_reserved';
+        sources.set(searchPacket.receipt_sha256, { source: '1688-open-mold-search', receipt_sha256: searchPacket.receipt_sha256,
+          observed_at: search.observed_at, verified_on: cardDay });
+      }
+    }
     const finalCand = cand;
     setFactoryChecks(finalCand, entry, savedForm, quotesForSpec, specBaseDir);
     attachSelectionPresentation(finalCand, { entry, form: savedForm, quotes: quotesForSpec, baseDir: specBaseDir });

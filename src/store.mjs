@@ -1,4 +1,6 @@
 import { sourcingQuoteFromRow } from './sourcing-factories.mjs';
+import { assertBatchDispatchOpen } from './selection-loop-journal.mjs';
+import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.mjs';
 /**
  * Phase 2 SQLite persistence store (Core 5 business objects + lead_form_links + queue_state).
  * Uses Node built-in node:sqlite (DatabaseSync) in WAL mode with short atomic transactions.
@@ -30,7 +32,9 @@ import {
   PROMOTION_TRACKS,
   resolveChannelMeta,
 } from './discovery-channels.mjs';
-import { canonicalizeConnectorToolName, validateProviderCall } from './provider-guards.mjs';
+import { canonicalizeConnectorToolName, spApiObservationSpec, validateProviderCall } from './provider-guards.mjs';
+import { inspectMcpReceiptBilling, isPayloadUpstreamFailure } from './adapters/mcp-envelope.mjs';
+import { reuseReservedProviderLookup } from './provider-lookups.mjs';
 import {
   bindSourcingQuotePricingInputs,
   evaluateSingleFactoryCompleteKit,
@@ -1342,6 +1346,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       }
 
       // Check 4: Reserve synchronously before dispatch (persisting 4-way estimated units for crash safety).
+      assertBatchDispatchOpen(this, spec.batch_id);
       this.db.prepare(`
         INSERT INTO api_request_ledger (
           attempt_id, logical_request_key, semantic_lock_key, account_scope,
@@ -1374,6 +1379,10 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         now,
       );
 
+      if (spec.batch_id && spec.reservoir_id) {
+        this.db.prepare('INSERT INTO selection_card_attempts(batch_id,reservoir_id,attempt_id,task) VALUES(?,?,?,?)')
+          .run(spec.batch_id, spec.reservoir_id, attemptId, stage);
+      }
       return {
         allowed: true,
         reused: false,
@@ -1887,21 +1896,17 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     }
 
     if (typeof executor !== 'function') throw new TypeError('executor function is required.');
-    // Enforce SellerSprite/SIF/SP-API connector guards BEFORE reservation by default on every dispatch.
-    if (spec.enforce_provider_guards !== false) {
-      const rawProv = String(spec.provider || '').trim().toLowerCase();
-      const isSpApi = rawProv === 'sp_api' || rawProv === 'sp-api' || rawProv === 'amazon_sp_api' ||
-        /^(?:sp_api_|catalogitems_|productfees_|listingsrestrictions_|listingsitems_|definitionsproducttypes_)/i.test(String(spec.tool_name || '').trim());
-      const prov = isSpApi ? 'sp_api' : normalizeProvider(spec.provider, spec.tool_name);
-      if (prov === 'sellersprite' || prov === 'sif' || prov === 'sp_api') {
-        validateProviderCall(prov, spec.tool_name, spec.params ?? {}, {
-          ...(spec.provider_guard_context ?? {}),
-          throwOnError: true,
-        });
-      }
+    const namedTool = canonicalizeConnectorToolName(spec.tool_name);
+    const spTool = /^(?:sp_api_|catalogitems_|productfees_|listingsrestrictions_|listingsitems_|definitionsproducttypes_)/.test(namedTool);
+    const prov = spTool ? 'sp_api' : normalizeProvider(spec.provider, spec.tool_name);
+    if (prov === 'sp_api' || (spec.enforce_provider_guards !== false && ['sellersprite', 'sif'].includes(prov))) {
+      validateProviderCall(prov, spec.tool_name, spec.params ?? {}, {
+        ...(spec.provider_guard_context ?? {}),
+        throwOnError: true,
+      });
     }
-    const reservation = this.reserveRequestAttempt(spec);
-    if (!reservation.allowed) return reservation;
+    const reservation = this.reserveRequestAttempt(prov === 'sp_api' ? spApiObservationSpec(spec) : spec);
+    if (!reservation.allowed) return reuseReservedProviderLookup(this, reservation, spec.artifact_base_dir);
 
     const attemptId = reservation.attempt_id;
     this.markAttemptInFlight(attemptId);
@@ -1955,47 +1960,16 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         nonemptyStr(outcome.payload_sha256) ||
         nonemptyStr(outcome.raw_artifact_path);
 
-      const isReturnedError = Boolean(
-        outcome.isError === true ||
-        outcome.is_error === true ||
-        outcome.error ||
-        outcome.status === 'error' ||
-        outcome.status === 'returned_error' ||
-        outcome.payload?.isError === true ||
-        outcome.payload?.is_error === true,
-      );
-
-      // Auto-extract real provider charges from payload when executor omitted explicit unit counts.
-      const extractPayloadCharge = payloadObj => {
-        let sif = 0;
-        let ss = 0;
-        const visit = (v, d = 0) => {
-          if (v === null || v === undefined || d > 5) return;
-          if (typeof v === 'string') {
-            const s = v.trim();
-            if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
-              try { visit(JSON.parse(s), d + 1); } catch { /* ignore */ }
-            }
-            return;
-          }
-          if (typeof v !== 'object') return;
-          if (Array.isArray(v)) { for (const it of v) visit(it, d + 1); return; }
-          if (typeof v._quota?.costThisCall === 'number' && Number.isFinite(v._quota.costThisCall)) sif = Math.max(sif, v._quota.costThisCall);
-          if (typeof v.billing?.chargedUnits === 'number' && Number.isFinite(v.billing.chargedUnits)) ss = Math.max(ss, v.billing.chargedUnits);
-          for (const k of ['structuredContent', 'content', 'response', 'result', 'data', 'text']) {
-            if (v[k] !== undefined) visit(v[k], d + 1);
-          }
-        };
-        visit(payloadObj, 0);
-        return { sif, ss };
-      };
-      const inferredCharge = outcome.payload !== undefined && outcome.payload !== null
-        ? extractPayloadCharge(outcome.payload)
-        : { sif: 0, ss: 0 };
-      const normProv = normalizeProvider(spec.provider, spec.tool_name);
-      const effectiveSifUnits = Math.max(outcome.sif_units ?? 0, normProv === 'sif' ? inferredCharge.sif : 0);
-      const effectiveSsUnits = Math.max(outcome.ss_mcp_units ?? 0, normProv === 'sellersprite' ? inferredCharge.ss : 0);
-      const effectiveExaCalls = Math.max(outcome.exa_calls ?? 0, (normProv === 'exa' && !isReturnedError && hasReceiptContent) ? 1 : 0);
+      const measured = inspectMcpReceiptBilling(outcome.payload, {
+        remainingUnitsBefore: outcome.remaining_units_before,
+      });
+      const isReturnedError = Boolean(outcome.isError || outcome.is_error || outcome.error ||
+        ['error', 'returned_error'].includes(outcome.status) || isPayloadUpstreamFailure(outcome.payload));
+      const effectiveSifUnits = Math.max(outcome.sif_units ?? 0, prov === 'sif' ? measured.sif ?? 0 : 0);
+      const effectiveSsUnits = Math.max(outcome.ss_mcp_units ?? 0, prov === 'sellersprite' ? measured.ss_mcp ?? 0 : 0);
+      const effectiveExaCalls = Math.max(outcome.exa_calls ?? 0, (prov === 'exa' && !isReturnedError && hasReceiptContent) ? 1 : 0);
+      const billingUnknown = (prov === 'sif' && outcome.sif_units == null && measured.sif == null) ||
+        (prov === 'sellersprite' && outcome.ss_mcp_units == null && outcome.ss_web_realtime_tasks == null && measured.ss_mcp == null);
 
       if (isReturnedError || !hasReceiptContent) {
         const errDetail = isReturnedError
@@ -2041,7 +2015,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         ss_web_realtime_tasks: outcome.ss_web_realtime_tasks ?? 0,
         sif_units: effectiveSifUnits,
         exa_calls: effectiveExaCalls,
-        billing_status: outcome.billing_status ?? 'known',
+        billing_status: outcome.billing_status ?? (billingUnknown ? 'unknown_not_exposed' : 'known'),
         reconciliation_note: outcome.reconciliation_note ?? null,
       });
       return {
@@ -3225,7 +3199,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     if (!this._hasTable('card_workflow_receipts')) return [];
     return this.db.prepare(`SELECT task, subject_id, input_sha256, receipt_sha256, packet_json, source_dir
       FROM card_workflow_receipts WHERE form_id=? AND spec_version=? AND spec_sha256=? ORDER BY task, subject_id`)
-      .all(form.form_id, form.spec_version, form.spec_sha256).map(({ packet_json, ...row }) => ({ ...row, packet: JSON.parse(packet_json) }));
+      .all(form.form_id, form.spec_version, form.spec_sha256).map(({ packet_json, ...row }) => ({ ...row, packet: readCardArtifact(this.db, packet_json) }));
   }
 
   recordCardWorkflowReceipts(form, records) {
@@ -3239,7 +3213,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       for (const record of records) {
         const sourceDir = record.source_dir == null ? null : relative(process.cwd(), resolve(record.source_dir)) || '.';
         save.run(form.form_id, form.spec_version, form.spec_sha256, record.task, record.subject_id,
-          record.input_sha256, record.receipt_sha256, JSON.stringify(record.packet), sourceDir);
+          record.input_sha256, record.receipt_sha256, serializeCardArtifact(this.db, record.packet), sourceDir);
       }
     });
   }

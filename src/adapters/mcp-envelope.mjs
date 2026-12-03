@@ -22,7 +22,7 @@ export function parseMcpReceiptText(rawText, filePath) {
   }
 }
 
-export function inspectMcpReceiptBilling(payload) {
+export function inspectMcpReceiptBilling(payload, { remainingUnitsBefore = null } = {}) {
   const result = { sif: null, ss_mcp: null, is_error: false };
   const units = raw => {
     const n = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
@@ -44,11 +44,16 @@ export function inspectMcpReceiptBilling(payload) {
     if (value.isError === true || value.is_error === true) result.is_error = true;
     result.sif ??= units(value._quota?.costThisCall ?? value.quota?.costThisCall ?? value.billing?.costPoints ?? value.costThisCall ?? value.costPoints);
     result.ss_mcp ??= units(value._billing?.chargedUnits ?? value.billing?.chargedUnits ?? value.chargedUnits);
+    const before = units(value.remainingUnitsBefore ?? remainingUnitsBefore);
+    const after = units(value.remainingUnits);
+    if (before !== null && after !== null && before >= after) measuredDelta ??= before - after;
     for (const key of ['billing', '_billing', '_quota', 'quota', 'structuredContent', 'content', 'response', 'result', 'data', 'text']) {
       if (value[key] != null) visit(value[key], depth + 1);
     }
   };
+  let measuredDelta = null;
   visit(payload, 0);
+  result.ss_mcp ??= measuredDelta;
   return result;
 }
 
