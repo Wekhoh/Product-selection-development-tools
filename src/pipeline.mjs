@@ -79,6 +79,8 @@ import {
 } from './openai/index.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { workflowProgressDiagnostic } from './openai/background.mjs';
+import { workflowLogicalRequestId } from './openai/idempotent-executor.mjs';
+import { workflowFactDigest } from './adapters/task-receipt.mjs';
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
@@ -3363,6 +3365,7 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
     };
   }
 
+  const sourceInputSha = sha256Hex(canonicalJson(taskInput));
   let resp;
   try {
     resp = typeof responseExecutor === 'function'
@@ -3430,11 +3433,19 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
 
   try {
     const parsed = parseWorkflowTaskResult(taskName, resp, prepared.input);
+    const accountScope = policy.accountScope ?? policy.account_scope ?? client?.defaultAccountScope ?? 'openai-default';
+    const requestId = resp.logical_request_id ?? workflowLogicalRequestId(prepared.task, prepared.input, builtRequest, accountScope);
     return {
       status: 'ready',
       execution_status: 'completed',
       content_status: 'usable',
       task: taskName,
+      workflow_request_id: requestId,
+      account_scope: accountScope,
+      workflow_fact_sha256: workflowFactDigest({
+        task: prepared.task, accountScope, inputSha256: sourceInputSha, requestId, model: builtRequest.model, result: parsed,
+      }),
+      model: builtRequest.model,
       attempt_id: resp?.attempt_id ?? null,
       usage_cost_micros: resp?.usage_cost_micros ?? null,
       ...workflowProgressDiagnostic(resp),
@@ -4156,9 +4167,21 @@ export function attachCandidateEvidenceReview(
     return staleMarker;
   }
 
+  // The signed original contains every citation even when a historical public
+  // envelope collapsed multiple private source paths to the same placeholder.
+  const receiptCheck = expectedCandId ? verifySavedCodexReceipt(reviewEnvelope, {
+    receiptStoreDir,
+    allowTestDouble: allowTestDoubleReceipt === true,
+    expectedCandidateId: expectedCandId,
+    expectedFormSpecSha256: expectedSpecSha,
+    expectedPacketSha256: frozen.packet_sha256,
+    expectedAttachmentSha256s: Array.isArray(effectiveAttachmentShas) ? effectiveAttachmentShas : boundAttShas,
+  }) : null;
+
   let validated;
   try {
-    validated = scrubLocalUserPaths(validateEvidenceReviewOutput(frozen, reviewEnvelope.review ?? reviewEnvelope));
+    const review = receiptCheck?.verified ? receiptCheck.raw_review : (reviewEnvelope.review ?? reviewEnvelope);
+    validated = scrubLocalUserPaths(validateEvidenceReviewOutput(frozen, review));
   } catch (valErr) {
     const invalidMarker = {
       status: 'unavailable',
@@ -4194,16 +4217,6 @@ export function attachCandidateEvidenceReview(
     candidate.evidence_review = missingCandMarker;
     return missingCandMarker;
   }
-
-  // P1-16: Verify saved Codex execution receipt on disk before granting `validated_envelope: true` (`已复核`)!
-  const receiptCheck = verifySavedCodexReceipt(reviewEnvelope, {
-    receiptStoreDir,
-    allowTestDouble: allowTestDoubleReceipt === true,
-    expectedCandidateId: expectedCandId,
-    expectedFormSpecSha256: expectedSpecSha,
-    expectedPacketSha256: frozen.packet_sha256,
-    expectedAttachmentSha256s: Array.isArray(effectiveAttachmentShas) ? effectiveAttachmentShas : boundAttShas,
-  });
 
   if (!receiptCheck.verified) {
     const effortStr = typeof (reviewEnvelope.reasoning_effort ?? reviewEnvelope.effort) === 'string'

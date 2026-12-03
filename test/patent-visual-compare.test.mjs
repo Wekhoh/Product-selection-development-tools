@@ -160,6 +160,24 @@ test('PDF fallback selects the requested grant and can run when the Google publi
   assert.equal(fromUspto.figure_urls.length, 16);
 });
 
+test('a gap in numbered PNGs requires the official PDF even when every listed image loads', async () => {
+  const root = 'https://patentimages.storage.googleapis.com/aa/D';
+  const html = [1, 3, 4].map(n => '<meta itemprop="full" content="' + root + String(n).padStart(5, '0') + '.png">').join('');
+  const source = { fetchImpl: async url => {
+    if (url.startsWith('https://patents.google.com/')) return new Response(html);
+    if (url.startsWith(root)) return new Response(Buffer.from(TINY_PNG_DATA_URI.split(',')[1], 'base64'));
+    return new Response('', { status: 404 });
+  } };
+  await assert.rejects(fetchPublicUsDesignPatentDrawings('D123456', source), error =>
+    error.drawing_set_complete === false && error.view_gaps?.includes('official_patent_views'));
+  const pdf = fixtureDrawingPdf();
+  const recovered = await fetchPublicUsDesignPatentDrawings('D123456', {
+    fetchImpl: url => url.startsWith('https://image-ppubs.uspto.gov/') ? new Response(pdf) : source.fetchImpl(url),
+  });
+  assert.equal(recovered.figure_urls.length, 16);
+  assert.ok(recovered.figure_urls.every(url => url.startsWith(recovered.pdf_url + '#page=')));
+});
+
 test('a scan-only grant uses the publication’s complete numbered drawing index and PDF page count to separate the cover', async () => {
   const base = 'https://patentimages.storage.googleapis.com/aa/bb/USD123456S1-D';
   const full = number => `<meta itemprop="full" content="${base}${String(number).padStart(5, '0')}.png">`;
@@ -199,7 +217,7 @@ test('drawing download uses full-size page links in figure order and never sends
   const one = root + 'b/SYN-D00001.png';
   const two = root + 'c/SYN-D00002.png';
   const thumbnail = root + 'd/SYN-D00001.png';
-  const fallback = root + 'e/SYN-D00003.png';
+  const fallback = root + 'e/SYN-D00001.png';
   const shared = `<meta itemprop="image" content="${fallback}">
     <img src='${thumbnail}' itemprop='thumbnail'>
     <meta itemprop="image" content="${thumbnail}">`;
@@ -263,6 +281,12 @@ test('rights prescreen requires every applicable live US design patent; unreadab
   assert.equal(missing.prescreen_completed, false);
   assert.match(missing.reason, /123457/);
   assert.equal(check(clear, second).anchor, 3);
+  for (const gap of ['official_patent_views', 'factory_1688_views']) {
+    const result = resolveStage1QualitativeJudgments({ rights_prescreen, evidence,
+      patent_visual_comparisons: [clear, { ...second, view_gaps: [gap] }] });
+    const rights = result.judgments.specific_design_rights;
+    assert.deepEqual([rights.anchor, rights.prescreen_completed, result.patent_view_gaps], [null, false, [gap]]);
+  }
   const partial = check(clear, { ...second, verdict: 'partial_similarity_verify_diff' });
   assert.deepEqual([partial.anchor, partial.prescreen_completed, partial.sample_check_required], [null, true, true]);
   const unreadable = check(clear, { ...second, verdict: 'insufficient_figures_needs_check' });

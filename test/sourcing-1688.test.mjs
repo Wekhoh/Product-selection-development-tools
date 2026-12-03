@@ -6,13 +6,14 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { assembleAndCommitLiveBatch, normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
-import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
 import { factorySearchState, soleComparableFactory } from '../src/sourcing-factories.mjs';
 import { readOfferRankReceipt } from '../src/adapters/task-receipt.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { build1688VisionInspectRequest, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { validateSourcingVerifier1688Output } from '../src/contracts.mjs';
 import { openSelectionStore } from '../src/store.mjs';
+import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
 import { renderReport } from '../src/report.mjs';
 import {
@@ -143,6 +144,116 @@ test('the stored offer preserves quoted bag and accessory units, per-SKU prices 
       row.ordered_qty, row.unit_price_cny, row.moq_qty, row.lead_time_days]), [
       ['1000-per-bag', '袋', 1000, 100, 96, 5, 6], ['storage-case', '个', 1, 100, 3.25, 10, 4],
     ]);
+  } finally { store.close(); }
+});
+
+const component = (component_id, qty_per_saleable_set) => ({ component_id, qty_per_saleable_set });
+const terminalSet = [component('terminal', 1000)];
+const cutlerySet = ['fork', 'spoon', 'knife', 'teaspoon', 'salad-fork'].map(id => component(id, 4));
+const packLine = (id, sales_unit, count, price, pack = {}) => ({
+  ...syntheticKitQuote.sku_lines[0], component_id: id, sku_id: id, sales_unit,
+  qty_per_saleable_set: count, ordered_qty: count * 100, unit_price_cny: price, ...pack,
+});
+
+function setPriceCheckout(form, composition, skuLabel, setPrice, vision = {}) {
+  const checkout = bindQuoteEvidence({
+    ...syntheticKitQuote, form_id: form.form_id, sku_label: skuLabel, sku_lines: undefined,
+    unit_price_cny: setPrice, goods_cny_total: setPrice * 100,
+  }, form, vision);
+  const { input, receipt: original } = checkout.vision_receipt;
+  input.listing_attributes.saleable_set_composition = composition;
+  const receipt = selectionTaskReceipt('1688-vision', input, original.result);
+  receipt.receipt.model = original.receipt.model;
+  checkout.vision_receipt = { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+  return checkout;
+}
+
+for (const [label, composition, rows, totalCny] of [
+  ['whole bag', terminalSet, [packLine('terminal', '袋', 1, 96, { units_per_order_pack: 1000 })], 9600],
+  ['two half bags', terminalSet, [packLine('terminal', '袋', 2, 47.5, { units_per_order_pack: 500 })], 9500],
+  ['one assembled set', ['ladle', 'slice', 'turner', 'spoon', 'fork'].map(id => component(id, 1)),
+    [packLine('utensil-kit', '套', 1, 75, { covers_full_saleable_set: true })], 7500],
+  ['loose components', cutlerySet, cutlerySet.map((item, index) => packLine(item.component_id, '支', 4, index + 1)), 6000],
+]) {
+  test(`a signed checkout preserves purchase units and counts complete saleable sets for ${label}`, () => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const { form } = store.upsertCandidateForm({ form_id: 'fixture-packs', label, buyer_task: 'Assemble sets',
+        saleable_set_composition: composition });
+      const raw = bindQuoteEvidence({ ...syntheticKitQuote, form_id: form.form_id, sku_lines: rows,
+        unit_price_cny: rows.length === 1 ? rows[0].unit_price_cny : undefined, goods_cny_total: totalCny }, form);
+      const saved = store.recordSourcingQuote1688(normalizeCanonical1688QuoteInput(raw, { form })).quote;
+      assert.deepEqual([saved.quote_status, saved.actual_complete_sets, saved.goods_cny_total], ['verified', 100, totalCny]);
+      const plan = JSON.parse(saved.order_plan_json);
+      assert.equal(plan.per_complete_set_goods_cny, totalCny / 100);
+      assert.deepEqual(JSON.parse(saved.sku_lines_json), rows);
+      const kit = evaluateSingleFactoryCompleteKit({ ...saved, saleable_set_composition: composition });
+      assert.equal(kit.is_single_factory_complete_kit, true, kit.reasons.join('\n'));
+    } finally { store.close(); }
+  });
+}
+
+for (const [skuLabel, perSet, measuredQty, measuredPrice, archivedRow] of [
+  ['每袋 1000 只', 96, 100, 96, packLine('terminal', '只', 1000, 0.096)],
+  ['每袋 500 只 × 200袋 (= 100套 × 1000只)', 95, 200, 47.5, packLine('terminal', '袋', 2, 47.5)],
+]) {
+  test(`a signed single-SKU whole-set checkout supplies the purchase row for ${skuLabel}`, () => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const { form } = store.upsertCandidateForm({ form_id: 'fixture-bag', label: '袋装端子', buyer_task: 'Crimp wire',
+        saleable_set_composition: terminalSet });
+      const checkout = setPriceCheckout(form, terminalSet, skuLabel, perSet);
+      checkout.sku_lines = [archivedRow];
+      const saved = store.recordSourcingQuote1688(normalizeCanonical1688QuoteInput(checkout, { form })).quote;
+      assert.deepEqual([saved.quote_status, saved.actual_complete_sets, saved.goods_cny_total], ['verified', 100, perSet * 100]);
+      const [row] = JSON.parse(saved.sku_lines_json);
+      assert.deepEqual([row.sales_unit, row.ordered_qty, row.unit_price_cny, row.qty_per_saleable_set],
+        ['袋', measuredQty, measuredPrice, measuredQty / 100]);
+    } finally { store.close(); }
+  });
+}
+
+test('a repeated offer counts as one checked factory under different supplier names', () => {
+  const form = { form_id: 'repeated-offer', spec_version: 1, spec_sha256: 'b'.repeat(64) };
+  const checked = { ...form, ui_readback_verified: true, actual_complete_sets: 100,
+    goods_first_order_promotion: 0, quote_status: 'verified', sku_lines_json: JSON.stringify([{ offer_id: 'same-offer' }]) };
+  const quotes = [{ ...checked, factory_id: 'first-name' }, { ...checked, factory_id: 'second-name' }];
+  assert.equal(factorySearchState(quotes, form).checked_factory_quotes_count, 1);
+  assert.equal(factorySearchState(quotes, form).needs_another_before_cost_kill, true);
+  quotes.push({ ...checked, factory_id: 'independent', sku_lines_json: JSON.stringify([{ offer_id: 'another-offer' }]) });
+  quotes.push({ ...checked, factory_id: 'first-name', sku_lines_json: JSON.stringify([{ offer_id: 'second-listing' }]) });
+  assert.equal(factorySearchState(quotes.toReversed(), form).checked_factory_quotes_count, 2);
+});
+
+test('a bag checkout cannot claim fractional pieces or omit half of the required set', () => {
+  const store = openSelectionStore(':memory:');
+  try {
+    const { form } = store.upsertCandidateForm({ form_id: 'fixture-short-pack', label: '短装包', buyer_task: 'Crimp wire',
+      saleable_set_composition: terminalSet });
+    for (const [units, expectedError] of [[500, /needs qty_per_saleable_set=1000, got 500/],
+      [999.5, /units_per_order_pack must be a positive integer/]]) {
+      const raw = bindQuoteEvidence({ ...syntheticKitQuote, form_id: form.form_id,
+        sku_lines: [packLine('terminal', '袋', 1, 96, { units_per_order_pack: units })],
+        unit_price_cny: 96, goods_cny_total: 9600 }, form);
+      assert.throws(() => store.recordSourcingQuote1688(normalizeCanonical1688QuoteInput(raw, { form })), expectedError);
+    }
+  } finally { store.close(); }
+});
+
+test('a set-price receipt for several selected SKUs cannot supply their individual prices', () => {
+  const store = openSelectionStore(':memory:');
+  try {
+    const { form } = store.upsertCandidateForm({ form_id: 'fixture-unpriced-lines', label: '餐具', buyer_task: 'Dine',
+      saleable_set_composition: cutlerySet });
+    for (const [verdict, status] of [['exact_match', 'pending'], ['mismatch', 'rejected_spec']]) {
+      const checkout = setPriceCheckout(form, cutlerySet, '五款餐具各400支', 60, { verdict });
+      checkout.quote_id += '-' + verdict;
+      const saved = store.recordSourcingQuote1688(normalizeCanonical1688QuoteInput(checkout, { form })).quote;
+      assert.deepEqual([saved.quote_status, saved.actual_complete_sets, saved.goods_cny_total], [status, 0, 6000]);
+      assert.deepEqual(JSON.parse(saved.sku_lines_json), []);
+      assert.equal(saved.vision_receipt_sha256, checkout.vision_receipt.receipt_sha256);
+      assert.equal(saved.ui_readback_verified, true);
+    }
   } finally { store.close(); }
 });
 

@@ -20,7 +20,7 @@ import { runGate1BInput } from './cli/gate1b.mjs';
 import { pruneLocal } from './cli/prune-local.mjs';
 import { parseArgs } from 'node:util';
 import { BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from './business-thresholds.mjs';
-import { canonicalJson, computeEvidenceBundleHash, openSelectionStore, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
+import { canonicalJson, computeEvidenceBundleHash, openSelectionPreviewStore, openSelectionStore, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
 import {
   buildOutOfTableLookupDirective,
   getFba2027RateTableSnapshot,
@@ -931,29 +931,10 @@ function receiptDirectory(values, spec, path, testHooks) {
   return testHooks?.codexReceiptDir ?? testHooks?.reportOptions?.receiptStoreDir ?? null;
 }
 
-function prepareReceiptPreview(source, spec, path, profile, values, testHooks, { deferReview = false } = {}) {
-  const memory = openSelectionStore(':memory:');
+async function prepareReceiptPreview(source, spec, path, profile, values, testHooks, { deferReview = false } = {}) {
+  const memory = await openSelectionPreviewStore(source);
   try {
-    for (const entry of spec.candidates ?? []) {
-      const id = entry.form?.form_id ?? entry.candidate?.id ?? entry.id;
-      const form = id && source?.getCandidateForm(id);
-      if (!form) continue;
-      memory.upsertCandidateForm({ ...form, saleable_set_composition: JSON.parse(form.saleable_set_composition_json) },
-        { preserveExisting: true, restoreSpecification: true });
-      const decision = source.getCalibrationTrackingForForm(form.form_id, form.spec_version);
-      if (decision?.owner_decision_source === 'owner_confirmed') {
-        memory.upsertCalibrationTracking({ form_id: form.form_id, spec_version: form.spec_version,
-          owner_decision: decision.owner_decision, owner_decision_source: decision.owner_decision_source,
-          owner_decision_confirmed_at: decision.owner_decision_confirmed_at, system_verdict: decision.system_verdict });
-      }
-    }
-    for (const receipt of spec.discovery_source_receipts ?? []) {
-      const existing = source?.getAttempt(receipt.attempt_id);
-      if (!existing) continue;
-      memory.recordHistoricalAttempt({ ...existing, params: JSON.parse(existing.normalized_params_json),
-        source_ledger_ref: existing.source_ledger_ref ?? receipt.attempt_id });
-    }
-    return prepareLiveBatch({ store: memory, receiptLedger: source ?? memory, profile, spec, specBaseDir: dirname(path),
+    return prepareLiveBatch({ store: memory, profile, spec, specBaseDir: dirname(path),
       asOfDate: values['as-of'], batchId: values['batch-id'],
       receiptStoreDir: receiptDirectory(values, spec, path, testHooks), testHooks, deferReview });
   } finally {
@@ -1435,7 +1416,7 @@ export async function runPhase2Cli(
           const profile = await readJsonFileSafe(values.profile ?? DEFAULT_R59_PROFILE_PATH, '评分配置文件');
           const source = values.db && values.db !== ':memory:' ? openSelectionStore(resolve(values.db), { readOnly: true }) : null;
           try {
-            items = prepareReceiptPreview(source, spec, inputPath, profile, values, testHooks).boundBatch.candidates;
+            items = (await prepareReceiptPreview(source, spec, inputPath, profile, values, testHooks)).boundBatch.candidates;
           } finally {
             source?.close();
           }
@@ -1925,7 +1906,7 @@ export async function runPhase2Cli(
               const origin = await readJsonFileSafe(rawInputPath, '当前单卡证据包');
               if (!isSelectionReceiptBatch(origin)) throw new Phase2CliError('--input 必须使用含原始回执的选品包。');
               const profile = await readJsonFileSafe(values.profile ?? DEFAULT_R59_PROFILE_PATH, '评分配置文件');
-              const { boundBatch } = prepareReceiptPreview(source, origin, rawInputPath, profile, values, testHooks,
+              const { boundBatch } = await prepareReceiptPreview(source, origin, rawInputPath, profile, values, testHooks,
                 { deferReview: true });
               const current = boundBatch.candidates.find(candidate => candidate.id === boundCandidateId);
               if (!current || (form?.spec_sha256 && form.spec_sha256 !== current.spec_sha256) ||
@@ -2422,7 +2403,7 @@ export async function runPhase2Cli(
         }
         const discoveryBundle = discoveryPath ? await readJsonFileSafe(discoveryPath, '发现记录文件') : null;
         const manifest = discoveryBundle ? prepareDiscovery(discoveryBundle.pool, discoveryBundle.decisions) : null;
-        const prepared = isSelectionReceiptBatch(batch) ? prepareReceiptPreview(store, batch, batchPath, profile, values, testHooks) : null;
+        const prepared = isSelectionReceiptBatch(batch) ? await prepareReceiptPreview(store, batch, batchPath, profile, values, testHooks) : null;
         if (!prepared) {
           for (const card of batch.candidates ?? []) {
             const saved = store._hasTable('evaluations') && card.id

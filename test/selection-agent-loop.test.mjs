@@ -15,7 +15,7 @@ import {
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
 
-import { day, physical, investigation, taskLine, storeLead, deepReceipts, reviewed } from './helpers/card-receipts.mjs';
+import { completedInvestigation, day, physical, investigation, taskLine, storeLead, deepReceipts, reviewed } from './helpers/card-receipts.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
 
 function repriceObservedQuote(quote, form, dir, overrides) {
@@ -304,7 +304,7 @@ test('a named recheck of a presented owner drop survives a pause and records the
       store.reservoir.requestReservoirRecheck(lead.reservoir_id);
       const retry = { ...options, batchId: 'named-recheck', reportDir: join(dir, 'second'), providers: {} };
       const paused = await runSelectionAgentLoop(retry);
-      assert.equal(paused.checkpoint?.step_id, 'Step5', JSON.stringify(paused));
+      assert.equal(paused.checkpoint?.step_id, 'Gate4', 'The same specification already has all four Step 5 receipts.');
       delete entry.selection_evidence.main_purchase_entry;
       const result = await runSelectionAgentLoop(retry);
       assert.equal(result.selection_ledger?.inspected, 1, JSON.stringify(result));
@@ -318,6 +318,26 @@ test('a named recheck of a presented owner drop survives a pause and records the
       assert.deepEqual(presentations(), originalPresentation);
       assert.equal(store.db.prepare('SELECT manual_recheck_requested FROM reservoir_items WHERE reservoir_id=?').get(lead.reservoir_id).manual_recheck_requested, 0);
       assert.equal(store.reservoir.claimNextReservoirItem('next-round'), null);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('finalist dispatch reuses the authenticated Step 5 and Gate-4 handoff when executors are configured', async () => {
+  await withTempDirAsync('selection-reuse-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = await completedInvestigation(store, dir, 'finished-card');
+      storeLead(store, 'finished-card');
+      const dispatches = [];
+      const result = await runSelectionAgentLoop({ store, profile: loadR59Profile(), reportDir: join(dir, 'report'),
+        receiptStoreDir: dir, specBaseDir: dir, asOfDate: day, batchId: 'finished', limit: 1, maxWaves: 0,
+        manifest: { investigations: { 'finished-card': entry } }, testHooks: { allowTestDoubleReceipt: true },
+        providers: { step5: () => dispatches.push('Step5'), review: () => dispatches.push('Gate4') } });
+      assert.deepEqual(dispatches, [], 'Authenticated completed work was submitted again');
+      assert.equal(result.status, 'complete');
+      assert.equal(result.selection_ledger.stock_delivered, 1);
     } finally {
       store.close();
     }
@@ -465,6 +485,39 @@ test('a genuine ranking wave runs planner, channel, Luna and curator before cons
       assert.equal(resume.selection_ledger.dispositions.pending_evidence, 1);
       assert.equal(store.reservoir.getActivePause(), null);
       assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM candidate_presentations').get().n, 0);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('missing category returns leave the estimate pending and allow the next claim to finish without SP-API', async () => {
+  await withTempDirAsync('selection-missing-margin-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const gap = investigation(store, dir, 'missing-return');
+      delete gap.sp_api_calibration_inputs;
+      gap.raw_receipt_files = gap.raw_receipt_files.filter(name =>
+        !name.startsWith('category-demand-') && !['catalogItemRaw', 'feesEstimateRaw', 'restrictionsRaw'].some(key => name.endsWith('-' + key + '.json')));
+      const next = investigation(store, dir, 'next-card');
+      for (const [index, entry] of [gap, next].entries()) {
+        const id = entry.form.form_id;
+        store.reservoir.upsertReservoirItem({ wave_id: 'existing-wave', lead_id: id, form_id: id, synonym_cluster_key: id,
+          source_channel: 'keyword_library', primary_direction: 1, physical_spec: physical, canonical_label: id, potential_rank: index + 1 });
+      }
+      const dispatches = [];
+      const result = await runSelectionAgentLoop({ store, profile: loadR59Profile(), asOfDate: day, batchId: 'null-margin',
+        limit: 1, reportDir: join(dir, 'report'), receiptStoreDir: dir, specBaseDir: dir,
+        testHooks: { allowTestDoubleReceipt: true }, manifest: { investigations: { 'missing-return': gap, 'next-card': next } },
+        providers: {
+          step5: ({ form }) => { dispatches.push(form.form_id); return deepReceipts(form); },
+          review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included'),
+        } });
+      assert.equal(result.status, 'complete', JSON.stringify(result.checkpoint));
+      assert.equal(result.selection_ledger.dispositions.pending_evidence, 1);
+      assert.equal(result.selection_ledger.stock_delivered, 1);
+      assert.deepEqual(dispatches, ['next-card']);
+      assert.equal(store.reservoir.getActivePause(), null);
     } finally {
       store.close();
     }

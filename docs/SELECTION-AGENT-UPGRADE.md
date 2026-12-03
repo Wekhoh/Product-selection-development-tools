@@ -47,6 +47,10 @@ Updated: 2026-11-29. Companion orchestration and state-machine specification to 
 
 ## 3. Five Mandatory Anti-Skip Pipeline Steps & Deterministic Evidence Locks
 
+Preview and re-export read a consistent snapshot of the source SQLite. A verified receipt attaches to its candidate specification before the system considers a new request. A confirmed rights conflict takes effect even with an incomplete BSR page or margin. When a margin is unknown, the loop moves the card to pending evidence and continues. An owner-selected crossing card records which Step 5 tasks are still due. A configured executor receives those missing tasks on `single-product`, including `--rescan`.
+
+The full-leaf count requires an unfiltered BSR request. Any truncated search page or unknown sales in a surviving comparable family leave demand incomplete. Missing numbers in an official drawing sequence trigger PDF recovery. An unresolved official or factory view leaves the design-rights score pending.
+
 | Step | Mandatory Action | Required Artifacts & Deterministic Anti-Skip Gate |
 | --- | --- | --- |
 | **Step 1 — Five-Direction Intake & Reservoir Queuing** | Pull authentic channel payloads via existing SellerSprite / SIF / Exa MCPs & local signed-in Chrome -> deduplicate -> `Stage1Decisions` (`Luna`) non-cost red-line screen -> `ReservoirCurator` (`Terra xhigh`) pure-color synonym clustering & `Track C`-aware priority ranking | Rejects unrecorded seed words; logs 1-line reason for every Gate-0 exclusion/skip; forbids merging distinct materials/bundles; forbids pre-1688 fee-ratio kills. |

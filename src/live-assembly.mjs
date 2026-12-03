@@ -7,7 +7,7 @@ export { buildVerifiedComparableDemandMetric };
  */
 import { mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { inspectMcpReceiptBilling, parseMcpReceiptText, unwrapMcpEnvelope } from './adapters/index.mjs';
@@ -26,14 +26,14 @@ import { categoryReturnForLeaf } from './adapters/category-return.mjs';
 import { assertNoVisuallyExcludedScenarios, bindMarketFacts, observedScenarioRecipes, deriveSelectionReference, readSelectionEvidence, readSelectionWorkflowLine, selectionScenarioInputs, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { PASSED_1688_VISION_VERDICTS, factorySearchState } from './sourcing-factories.mjs';
 import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
-import { applyCardReview, readCardStep5Receipts } from './selection-review.mjs';
+import { applyCardReview, dispatchMissingCardStep5, readCardStep5Receipts } from './selection-review.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
 import { attachSelectionPresentation, readSelectionImage } from './selection-presentation.mjs';
 import { renderReport } from './report.mjs';
 import { scoreBatch, scoreCandidate } from './scoring.mjs';
 import { canonicalJson, computeEvidenceBundleHash, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
-import { addBigRat, mulBigRat, roundBigRat, toBigRat } from './utils/rational.mjs';
+import { addBigRat, divBigRat, mulBigRat, ratCmp, roundBigRat, toBigRat } from './utils/rational.mjs';
 import { assertPlainObject, finite, isPlainObject, nonemptyStr } from './utils/objects.mjs';
 
 
@@ -54,6 +54,47 @@ function quoteInspection(quote, form, baseDir) {
   if ((attributes.factory_id && attributes.factory_id !== quote.factory_id) ||
       (attributes.supplier_name && attributes.supplier_name !== quote.supplier_name)) return null;
   return { ...line, attributes };
+}
+
+// Older single-SKU receipts priced the US saleable set. Their signed SKU labels sometimes
+// include the explicit checkout equation, e.g. "× 200袋 (= 100套 × 1000pcs)".
+function purchaseLineFromSetReadback(inspection, quote, observedSingle) {
+  const attributes = inspection?.attributes;
+  const components = attributes?.saleable_set_composition;
+  const sets = attributes?.order_units_sets;
+  const setPrice = attributes?.unit_price_cny;
+  if (!Array.isArray(components) || !components.length ||
+      (components.length > 1 && !observedSingle && attributes.covers_full_saleable_set !== true) ||
+      !Number.isSafeInteger(sets) || sets < 1 || !finite(setPrice) || setPrice <= 0) return null;
+
+  const label = inspection.input.sku_label;
+  const equation = /[×*x]\s*(\d+)\s*([\p{L}]+)\s*[（(]\s*=\s*(\d+)\s*套/u.exec(label);
+  if (equation && Number(equation[3]) !== sets) return null;
+  const orderedQty = attributes.ordered_qty ?? (equation ? Number(equation[1]) : sets);
+  const packsPerSet = orderedQty / sets;
+  if (!Number.isSafeInteger(orderedQty) || !Number.isSafeInteger(packsPerSet) || packsPerSet < 1) return null;
+  if (packsPerSet > 1 && components.length !== 1) return null;
+  const component = components[0];
+  const unitsPerPack = component?.qty_per_saleable_set / packsPerSet;
+  if (!Number.isSafeInteger(unitsPerPack) || unitsPerPack < 1) return null;
+
+  const price = divBigRat(toBigRat(setPrice), toBigRat(packsPerSet));
+  const unitPrice = Number(price.n) / Number(price.d);
+  if (!finite(unitPrice) || ratCmp(toBigRat(unitPrice), price) !== 0) return null;
+  // Read the literal unit from a seller's count expression ("每袋 1000只", "1000pcs袋装", "5件套").
+  const labelUnit = label.match(/每([\p{Script=Han}])\s*\d+/u)?.[1] ??
+    label.match(/\d+\s*(?:pcs|件|只|个)\s*([\p{Script=Han}])(?:装)?$/iu)?.[1];
+  return {
+    offer_id: inspection.input.offer_id, sku_id: quote.sku_id ?? label,
+    component_id: component.component_id ?? component.id,
+    sales_unit: attributes.sales_unit ?? equation?.[2] ?? labelUnit ?? quote.sales_unit ?? label,
+    qty_per_saleable_set: packsPerSet,
+    ...(packsPerSet === 1 ? { covers_full_saleable_set: true } : { units_per_order_pack: unitsPerPack }),
+    pack_multiple: attributes.pack_multiple ?? quote.pack_multiple ?? 1,
+    moq_qty: attributes.moq_qty ?? (quote.moq_sets ?? sets) * packsPerSet,
+    ordered_qty: orderedQty, unit_price_cny: unitPrice,
+    regular_goods_promo_false: quote.goods_first_order_promotion !== true,
+  };
 }
 
 /**
@@ -79,17 +120,25 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   const suppliedLines = Array.isArray(rawQuote.sku_lines) && rawQuote.sku_lines.length ? rawQuote.sku_lines : null;
   const observedSingle = suppliedLines?.length === 1 && suppliedLines[0].ordered_qty === attributes.order_units_sets &&
     suppliedLines[0].unit_price_cny === attributes.unit_price_cny &&
+    suppliedLines[0].covers_full_saleable_set !== true && suppliedLines[0].units_per_order_pack == null &&
     String(suppliedLines[0].offer_id) === String(rawQuote.offer_id);
-  const observedLines = signedLines ?? (observedSingle ? suppliedLines : null);
+  const setPriceReadback = !signedLines && Array.isArray(attributes.saleable_set_composition) &&
+    attributes.saleable_set_composition.length > 0;
+  const setReadbackLine = setPriceReadback && (!suppliedLines || suppliedLines.length === 1)
+    ? purchaseLineFromSetReadback(inspection, rawQuote, observedSingle) : null;
+  const receiptLines = signedLines ?? (setReadbackLine ? [setReadbackLine] : null);
+  const observedLines = receiptLines ?? (!setPriceReadback && observedSingle ? suppliedLines : null);
   const validLines = observedLines?.every(row => Number.isSafeInteger(row.ordered_qty) && row.ordered_qty > 0 &&
     finite(row.unit_price_cny) && row.unit_price_cny > 0 && String(row.offer_id) === String(rawQuote.offer_id));
   const exactTotal = validLines
     ? observedLines.reduce((total, row) => addBigRat(total, mulBigRat(toBigRat(row.ordered_qty), toBigRat(row.unit_price_cny))), toBigRat(0))
     : finite(unitPriceCny) && Number.isSafeInteger(orderUnits) ? mulBigRat(toBigRat(unitPriceCny), toBigRat(orderUnits)) : null;
   const goodsTotal = exactTotal ? roundBigRat(exactTotal.n, exactTotal.d, 4) : rawQuote.goods_cny_total ?? null;
-  const priceBound = signedLines ? validLines : finite(attributes.unit_price_cny) && Number.isSafeInteger(attributes.order_units_sets);
+  const priceBound = signedLines || setPriceReadback
+    ? validLines : finite(attributes.unit_price_cny) && Number.isSafeInteger(attributes.order_units_sets);
   const quantityAgrees = [rawQuote.actual_sets, rawQuote.order_units].every(qty => qty == null || qty === orderUnits);
-  const rowsAgree = !suppliedLines || (signedLines ? canonicalJson(signedLines) === canonicalJson(suppliedLines) : observedSingle);
+  const rowsAgree = !suppliedLines || (signedLines ? canonicalJson(signedLines) === canonicalJson(suppliedLines) :
+    Boolean(setReadbackLine) || observedSingle);
   const amountAgrees = priceBound && rowsAgree && quantityAgrees && goodsTotal > 0 &&
     (rawQuote.goods_cny_total == null || (exactTotal && [goodsTotal, roundBigRat(exactTotal.n, exactTotal.d, 2)].includes(rawQuote.goods_cny_total))) &&
     (attributes.unit_price_cny == null || rawQuote.unit_price_cny == null || attributes.unit_price_cny === rawQuote.unit_price_cny);
@@ -120,7 +169,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     ? expComps[0].component_id.trim()
     : null;
   // A single checkout SKU describes the unit the factory sells. A BOM cannot turn a bag price into a price per piece.
-  const skuLines = observedLines ?? (finite(unitPriceCny) && Number.isSafeInteger(orderUnits) && orderUnits > 0 ? [{
+  const skuLines = observedLines ?? (!setPriceReadback && finite(unitPriceCny) && Number.isSafeInteger(orderUnits) && orderUnits > 0 ? [{
     offer_id: String(rawQuote.offer_id ?? quoteId),
     sku_id: String(rawQuote.sku_id ?? rawQuote.sku_label ?? quoteId),
     component_id: String(rawQuote.component_id ?? singleExpectedCompId ?? 'unit'),
@@ -161,7 +210,9 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     lead_time_days: attributes.lead_time_days ?? rawQuote.lead_time_days ?? null,
     redacted_destination: destination ?? '待核实',
     ...(nonemptyStr(rawQuote.raw_readback_ref) ? { raw_readback_ref: rawQuote.raw_readback_ref.trim() } : {}),
-    ...(nonemptyStr(rawQuote.redacted_screenshot_path) ? { redacted_screenshot_path: rawQuote.redacted_screenshot_path.trim() } : {}),
+    ...(nonemptyStr(rawQuote.redacted_screenshot_path) ? {
+      redacted_screenshot_path: screenshot ? relative(process.cwd(), screenshot.originalPath) : rawQuote.redacted_screenshot_path.trim(),
+    } : {}),
     ...(screenshotHash ? { redacted_webp_sha256: screenshotHash } : {}),
     observed_at: rawQuote.observed_at,
     expires_at: expiresAt,
@@ -519,17 +570,13 @@ function unavailableEvidenceReview(candidateId, specSha, executionStatus, reason
  */
 
 function applySavedCardResearch(candidate, entry, {
-  store, profile, specBaseDir, receiptStoreDir, testHooks, deferReview, attachmentShas, review, reviewPacket, sources,
+  store, receiptLedger, profile, specBaseDir, receiptStoreDir, testHooks, deferReview, attachmentShas, review, reviewPacket, sources,
 }) {
   const form = store.getCandidateForm(candidate.id);
-  const decision = verifiedPreflight(candidate, profile);
-  const calibration = store.getCalibrationTrackingForForm(candidate.id, form.spec_version);
-  const ownerCrossing = decision.stop_reason === 'crossing_30pct_interval' &&
-    calibration?.owner_decision_source === 'owner_confirmed' && ['keep', 'sample_check'].includes(calibration.owner_decision);
-  const supplied = entry.step5_receipts;
-  if (supplied && (decision.eligible_for_paid_openai || ownerCrossing)) {
-    const packets = typeof supplied === 'string' ? JSON.parse(readFileSync(resolve(specBaseDir, supplied), 'utf8')) : supplied;
-    const { attachments } = readCardStep5Receipts(packets, form, specBaseDir);
+  const load = value => typeof value === 'string' ? JSON.parse(readFileSync(resolve(specBaseDir, value), 'utf8')) : value;
+  const { attachments, missing } = readCardStep5Receipts(load(entry.step5_receipts), form, specBaseDir, { store, receiptLedger });
+  const evidence = attachments.qualitative_inputs.evidence;
+  if (evidence.length) {
     const facts = resolveStage1QualitativeJudgments({
       ...attachments.qualitative_inputs, default_target_variant_asin: candidate.screening?.reference_price_usd?.target_variant_asin,
       spec_verification: candidate.judgments?.existing_solution_fit, patent_visual_comparisons: attachments.patent_visual_comparisons,
@@ -540,20 +587,35 @@ function applySavedCardResearch(candidate, entry, {
     candidate.design_figures_rule_skipped = facts.design_figures_rule_skipped;
     candidate.return_cause_diagnosis = attachments.return_cause_diagnosis;
     candidate.factory_inquiry_1688 = attachments.factory_inquiry_1688;
-    for (const digest of attachments.qualitative_inputs.evidence) {
+    for (const digest of evidence) {
       sources.set(digest, { source: digest, receipt_sha256: digest, observed_at: null, verified_on: candidate.card_as_of_date });
     }
     ensureCandidateEvidenceRegistry(candidate, sources);
   }
-  if (ownerCrossing) candidate.selection_hold = 'crossing_30pct_interval';
-  if (!deferReview) {
-    const load = value => typeof value === 'string' ? JSON.parse(readFileSync(resolve(specBaseDir, value), 'utf8')) : value;
-    if (review && reviewPacket && decision.eligible_for_paid_openai && supplied) {
+  if (review && reviewPacket) {
+    try {
+      if (attachmentShas.length !== (entry.evidence_review_attachment_files ?? []).length) {
+        throw new Error('Gate-4 当前证据包中仍有未核实的附图。');
+      }
       candidate = applyCardReview(candidate, load(review), load(reviewPacket), attachmentShas,
         { receiptStoreDir, testHooks }).candidate;
-    } else if (decision.eligible_for_paid_openai) {
-      candidate.selection_hold = 'pending_evidence';
+    } catch (error) {
+      error.step_id = 'Gate4';
+      throw error;
     }
+  }
+  const decision = verifiedPreflight(candidate, profile);
+  const calibration = store.getCalibrationTrackingForForm(candidate.id, form.spec_version);
+  const ownerCrossing = decision.stop_reason === 'crossing_30pct_interval' && candidate.selection_hold !== 'pending_evidence' &&
+    calibration?.owner_decision_source === 'owner_confirmed' && ['keep', 'sample_check'].includes(calibration.owner_decision);
+  candidate.step5_research = {
+    status: missing.length ? (evidence.length ? 'partial' : 'pending') : 'complete',
+    missing_tasks: missing,
+    owner_requested: ownerCrossing,
+  };
+  if (ownerCrossing) candidate.selection_hold = 'crossing_30pct_interval';
+  if (!deferReview && decision.eligible_for_paid_openai && (missing.length || !review || !reviewPacket)) {
+    candidate.selection_hold = 'pending_evidence';
   }
   paidPreflight.set(candidate, decision);
   return candidate;
@@ -879,7 +941,7 @@ export function prepareLiveBatch({
   for (const [index, initial] of boundBatch.candidates.entries()) {
     const entry = originals.get(initial.id);
     if (!entry) throw new TypeError('Missing original receipts for adjudicated form ' + initial.id);
-    const cand = applySavedCardResearch(initial, entry, { store, profile, specBaseDir, receiptStoreDir, testHooks, deferReview,
+    const cand = applySavedCardResearch(initial, entry, { store, receiptLedger, profile, specBaseDir, receiptStoreDir, testHooks, deferReview,
       sources: selectionById.get(initial.id).sources, attachmentShas: attachmentShasByCandidateId.get(initial.id) ?? [],
       review: entry.gate4_receipt ?? spec.reviews?.[initial.id],
       reviewPacket: entry.evidence_review_packet ?? spec.review_packets?.[initial.id] ?? entry.evidence_review_packet_file,
@@ -1082,6 +1144,16 @@ export async function publishPreparedLiveBatch({
 }
 
 export async function assembleAndCommitLiveBatch(options) {
-  const prepared = prepareLiveBatch(options);
+  let prepared = prepareLiveBatch(options);
+  const candidate = prepared.boundBatch.candidates[0];
+  if (options.singleProduct && candidate.step5_research.owner_requested && candidate.step5_research.missing_tasks.length) {
+    const entry = options.spec.candidates[0];
+    const packets = await dispatchMissingCardStep5({ form: options.store.getCandidateForm(candidate.id),
+      candidate, score: scoreCandidate(candidate, options.profile), entry,
+      step5: options.providers?.step5, inquiryHook: options.openaiHooks?.factory_inquiry_1688 });
+    if (packets) {
+      prepared = prepareLiveBatch({ ...options, spec: { ...options.spec, candidates: [{ ...entry, step5_receipts: packets }] } });
+    }
+  }
   return publishPreparedLiveBatch({ ...options, prepared });
 }

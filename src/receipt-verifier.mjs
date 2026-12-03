@@ -17,6 +17,16 @@ const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 export const MAX_RECEIPT_FILE_BYTES = 16 * 1024 * 1024;
 export const ALLOWED_GATE4_EFFORTS = Object.freeze(['xhigh', 'max']);
 
+// Before paths had distinct identities, saved envelopes projected this exact
+// representation. It is compared only to the hashed original; never publish it.
+function matchesArchivedPathProjection(original, envelopeJson) {
+  if (!envelopeJson?.includes('[REDACTED_PATH]')) return false;
+  const archivedJson = JSON.stringify(original, (_, value) => typeof value !== 'string' ? value : value
+    .replace(/(?:file:\/\/\/)?[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'<>)]+(?:[\\/][^\s"'<>)]*)*/gi, '[REDACTED_PATH]')
+    .replace(/(?:file:\/\/\/|(?<![A-Za-z0-9._:-])\/|(?<=^|[\s"'(=]))(?:Users|home)\/[^/\s"'<>)]+(?:\/[^\s"'<>)]*)*/gi, '[REDACTED_PATH]'));
+  return canonicalJson(JSON.parse(archivedJson)) === envelopeJson;
+}
+
 const DEFAULT_TEST_RECEIPT_STORE_DIR = join(
   tmpdir(),
   `codex-test-receipt-store-${process.pid}-${randomUUID()}`,
@@ -227,7 +237,8 @@ export function verifySavedCodexReceipt(envelope, {
     if (
       !envReviewJson ||
       (canonicalJson(parsedRawReview) !== envReviewJson &&
-        canonicalJson(cleanReview) !== envReviewJson)
+        canonicalJson(cleanReview) !== envReviewJson &&
+        !matchesArchivedPathProjection(parsedRawReview, envReviewJson))
     ) {
       return Object.freeze({ verified: false, reason: 'Envelope review body is missing or differs from verified receipt original output.' });
     }

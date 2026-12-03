@@ -54,6 +54,10 @@ test('Gate-4 sends only the five documented contradictions back for recalculatio
     assert.equal(gate4SubjectAction(checked.subjects[0]), action);
   }
   assert.equal(gate4SubjectAction({ disposition: 'pending', reason: 'Listing has no stainless grade.' }), 'sample_confirmation');
+  const historical = { disposition: 'excluded', evidence_ids: ['measured-peer'], reason: 'The documented size does not fit.' };
+  assert.equal(gate4SubjectAction(historical), 'recompute');
+  assert.equal(Object.hasOwn(historical, 'finding_kind'), false);
+  assert.equal(gate4SubjectAction({ ...historical, finding_kind: 'sample_confirmation' }), 'sample_confirmation');
 });
 
 test('business-thresholds: every registered cutoff is deep-frozen with a verified confirmation date or zoned timestamp and provenance', () => {

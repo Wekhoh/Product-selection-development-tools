@@ -11,15 +11,17 @@ const mime = { '.jpeg': 'image/jpeg', '.jpg': 'image/jpeg', '.png': 'image/png',
 export function readSelectionImage(file, baseDir = process.cwd(), ...expectedHashes) {
   if (typeof file !== 'string' || !file.trim()) return null;
   const name = file.trim();
-  const path = resolve(/^[.]local[/\\]/.test(name) ? process.cwd() : baseDir, name);
-  try {
-    const [image] = validateImageAttachments([path]);
-    if (!mime[image.ext] || expectedHashes.some(hash => hash != null && image.sha256 !== hash)) return null;
-    return image;
-  } catch {
-    // A missing or unreadable exhibit must still leave the card and its other evidence visible.
-    return null;
+  const paths = new Set([resolve(/^[.]local[/\\]/.test(name) ? process.cwd() : baseDir, name)]);
+  if (expectedHashes.some(Boolean)) paths.add(resolve(name));
+  for (const path of paths) {
+    try {
+      const [image] = validateImageAttachments([path]);
+      if (mime[image.ext] && expectedHashes.every(hash => hash == null || image.sha256 === hash)) return image;
+    } catch {
+      // A stored quote's original image can live outside the current handoff directory.
+    }
   }
+  return null;
 }
 
 function verifiedPicture(file, baseDir, ...expectedHashes) {

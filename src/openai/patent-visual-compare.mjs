@@ -53,7 +53,7 @@ const FORBIDDEN_MATH_KEYS = new Set([
   'weight',
 ]);
 
-export const PATENT_VISUAL_COMPARE_JSON_SCHEMA = deepFreeze({
+const ARCHIVED_PATENT_OUTPUT_SCHEMA = deepFreeze({
   type: 'object',
   additionalProperties: false,
   required: [
@@ -62,7 +62,6 @@ export const PATENT_VISUAL_COMPARE_JSON_SCHEMA = deepFreeze({
     'form_id',
     'patent_id',
     'verdict',
-    'view_gaps',
     'applies_to_target_spec',
     'solid_line_claimed_features_zh',
     'visual_similarities_zh',
@@ -76,7 +75,6 @@ export const PATENT_VISUAL_COMPARE_JSON_SCHEMA = deepFreeze({
     form_id: { type: 'string', minLength: 1, maxLength: 128 },
     patent_id: { type: 'string', minLength: 4, maxLength: 64 },
     verdict: { type: 'string', enum: [...PATENT_VISUAL_VERDICTS] },
-    view_gaps: { type: 'array', items: { type: 'string', enum: VIEW_GAPS }, maxItems: 2 },
     applies_to_target_spec: { type: 'boolean' },
     solid_line_claimed_features_zh: { type: 'string', minLength: 6, maxLength: 1200 },
     visual_similarities_zh: {
@@ -91,6 +89,15 @@ export const PATENT_VISUAL_COMPARE_JSON_SCHEMA = deepFreeze({
     },
     actionable_conclusion_zh: { type: 'string', minLength: 6, maxLength: 1200 },
     disclaimer_zh: { type: 'string', minLength: 10, maxLength: 600 },
+  },
+});
+
+export const PATENT_VISUAL_COMPARE_JSON_SCHEMA = deepFreeze({
+  ...ARCHIVED_PATENT_OUTPUT_SCHEMA,
+  required: ARCHIVED_PATENT_OUTPUT_SCHEMA.required.flatMap(key => key === 'verdict' ? [key, 'view_gaps'] : [key]),
+  properties: {
+    ...ARCHIVED_PATENT_OUTPUT_SCHEMA.properties,
+    view_gaps: { type: 'array', items: { type: 'string', enum: VIEW_GAPS }, maxItems: 2 },
   },
 });
 
@@ -255,15 +262,17 @@ export async function fetchPublicUsDesignPatentDrawings(rawPatentId, {
       if (/^https:\/\/patentimages\.storage\.googleapis\.com\/[\w/.-]+\.(?:png|jpe?g|webp)$/i.test(url)) urls.add(url);
     }
   }
-  const drawingOrder = url => Number(/-D(\d+)\./i.exec(url)?.[1]) || Infinity;
+  const drawingOrder = url => Number(/[/-]D(\d+)\./i.exec(url)?.[1]) || Infinity;
   const prioritizedUrls = [...(hasFullTag ? full : fallback)].filter(url => !thumbnails.has(url))
     .sort((a, b) => drawingOrder(a) - drawingOrder(b));
   const sheetNumbers = prioritizedUrls.map(drawingOrder).filter(Number.isFinite);
-  const indexedSheets = hasFullTag && sheetNumbers.every((number, index) => number === index + 1)
-    ? sheetNumbers.length : null;
-  let figures = [];
+  const lastSheet = sheetNumbers.at(-1) ?? 0;
   const sheetCount = Number(/\b(\d+)\s+drawing sheets?\b/i.exec(html)?.[1]) || null;
-  for (const figUrl of prioritizedUrls) {
+  const missingNumberedSheet = new Set(sheetNumbers).size !== lastSheet ||
+    (lastSheet > 0 && sheetCount != null && lastSheet < sheetCount);
+  const indexedSheets = hasFullTag && !missingNumberedSheet ? lastSheet : null;
+  let figures = [];
+  for (const figUrl of missingNumberedSheet ? [] : prioritizedUrls) {
     try {
       const response = await fetchImpl(figUrl, { headers });
       if (!response?.ok) break;
@@ -285,7 +294,9 @@ export async function fetchPublicUsDesignPatentDrawings(rawPatentId, {
         if (!response?.ok) continue;
         const bytes = Buffer.from(await response.arrayBuffer());
         if (bytes.subarray(0, 5).toString('ascii') !== '%PDF-') continue;
-        figures = await extractOfficialPdf(bytes, url, sheetCount, indexedSheets);
+        const pdfFigures = await extractOfficialPdf(bytes, url, sheetCount, indexedSheets);
+        if (new Set(pdfFigures.map(figure => figure.url)).size < lastSheet) continue;
+        figures = pdfFigures;
         usedPdf = { url, bytes };
         break;
       } catch (error) {
@@ -294,7 +305,7 @@ export async function fetchPublicUsDesignPatentDrawings(rawPatentId, {
     }
     if (!usedPdf) {
       throw Object.assign(new Error(`No public patent drawing set available for ${canonicalId} (缺官方专利视图). ${failure}`),
-        { view_gaps: ['official_patent_views'], patent_id: rawPatentId, canonical_id: canonicalId,
+        { drawing_set_complete: false, view_gaps: ['official_patent_views'], patent_id: rawPatentId, canonical_id: canonicalId,
           patent_url: patentUrl, legal_status_hint: legalStatusHint });
     }
   }
@@ -312,6 +323,7 @@ export async function fetchPublicUsDesignPatentDrawings(rawPatentId, {
   }
 
   return {
+    drawing_set_complete: true,
     patent_id: rawPatentId,
     canonical_id: canonicalId,
     patent_url: patentUrl,
@@ -359,6 +371,14 @@ export function bindPatentDrawingManifest(input, manifest, manifestPath, { histo
 }
 
 export function buildPatentVisualCompareRequest(input, options = {}) {
+  return patentVisualWire(input, options, PATENT_VISUAL_COMPARE_JSON_SCHEMA);
+}
+
+export function archivedPatentVisualCompareRequest(input, options = {}) {
+  return patentVisualWire(input, options, ARCHIVED_PATENT_OUTPUT_SCHEMA);
+}
+
+function patentVisualWire(input, options, outputSchema) {
   assertPlainObject(input, 'PatentVisualCompare input');
   assertSafeObject(input, 'PatentVisualCompare input');
 
@@ -438,14 +458,14 @@ export function buildPatentVisualCompareRequest(input, options = {}) {
       '   - 若整体或局部存在相似特征、需要确认实物细节或做外观改款避让，verdict 填 "partial_similarity_verify_diff"（对应中文“局部相似（需确认改款点）”）；',
       '   - 若整体结构轮廓、核心装饰特征与专利实线主张明显不同，verdict 填 "distinct_appearance_low_risk"（对应中文“外观结构明显不同（低风险可跟进）”，applies_to_target_spec = false）；',
       '   - 若附图或实物图遮挡严重无法判断关键面，verdict 填 "insufficient_figures_needs_check"（对应中文“附图不全（待补图核对）”）。',
-      '在 view_gaps 中分别标识实际缺口：缺官方专利视图填 official_patent_views；缺 1688 工厂实物侧面、背面或拆件图填 factory_1688_views。两项可并存，视图完整填空数组。',
+      ...(outputSchema.properties.view_gaps ? ['在 view_gaps 中分别标识实际缺口：缺官方专利视图填 official_patent_views；缺 1688 工厂实物侧面、背面或拆件图填 factory_1688_views。两项可并存，视图完整填空数组。'] : []),
       '2. solid_line_claimed_features_zh 说明专利附图实线部分主张的核心外观特征；visual_similarities_zh 与 visual_differences_zh 用简明大白话列出具体相同点与不同点；actionable_conclusion_zh 以对应中文结论词开头给出给卖家的明确操作建议。',
       '3. disclaimer_zh 必须使用简体中文写明：“本结论仅为公开专利附图初步视觉比对提示，不构成最终不侵权法律意见；大货下单前须由专业知识产权律师复核。”',
       '4. Product-P3 边界：严禁输出任何分数、权重、FBA 费用或毛利率字段。',
     ],
     userContent,
     schemaName: 'design_patent_visual_comparator_v1',
-    schema: PATENT_VISUAL_COMPARE_JSON_SCHEMA,
+    schema: outputSchema,
   });
 }
 

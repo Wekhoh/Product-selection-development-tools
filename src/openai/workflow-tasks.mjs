@@ -65,7 +65,7 @@ import {
   PATENT_VISUAL_COMPARE_JSON_SCHEMA,
   normalizeUsDesignPatentId,
   fetchPublicUsDesignPatentDrawings,
-  buildPatentVisualCompareRequest,
+  archivedPatentVisualCompareRequest, buildPatentVisualCompareRequest,
   parsePatentVisualCompareResult,
 } from './patent-visual-compare.mjs';
 
@@ -2823,20 +2823,28 @@ const CITATION_ITEM_SCHEMA = deepFreeze({
   },
 });
 
-const RIGHTS_SECTION_SCHEMA = deepFreeze({
+const RIGHTS_SECTION_V1 = deepFreeze({
   type: 'object',
   additionalProperties: false,
-  required: ['status', 'summary', 'citations', 'prescreen_completed', 'registry_unavailable'],
+  required: ['status', 'summary', 'citations'],
   properties: {
     status: { type: 'string', enum: [...RIGHTS_SCREEN_STATUSES] },
     summary: { type: 'string' },
     citations: { type: 'array', items: CITATION_ITEM_SCHEMA },
+  },
+});
+
+const RIGHTS_SECTION_SCHEMA = deepFreeze({
+  ...RIGHTS_SECTION_V1,
+  required: [...RIGHTS_SECTION_V1.required, 'prescreen_completed', 'registry_unavailable'],
+  properties: {
+    ...RIGHTS_SECTION_V1.properties,
     prescreen_completed: { type: 'boolean', description: 'Whether this section of the public register check completed.' },
     registry_unavailable: { type: 'boolean', description: 'Whether a needed public register failed to return results.' },
   },
 });
 
-export const RIGHTS_PRESCREEN_JSON_SCHEMA = deepFreeze({
+const rightsOutputSchema = (section, requiredFrameworkFields) => deepFreeze({
   type: 'object',
   additionalProperties: false,
   required: [
@@ -2851,24 +2859,28 @@ export const RIGHTS_PRESCREEN_JSON_SCHEMA = deepFreeze({
   properties: {
     schema_version: { type: 'integer', enum: [1] },
     contract: { type: 'string', enum: ['RightsAndCompliancePreScreener'] },
-    specific_design_rights: RIGHTS_SECTION_SCHEMA,
-    trademark_conflicts: RIGHTS_SECTION_SCHEMA,
+    specific_design_rights: section,
+    trademark_conflicts: section,
     applicable_public_requirements: {
       type: 'object',
       additionalProperties: false,
-      required: [...RIGHTS_SECTION_SCHEMA.required, 'frameworks_checked'],
+      required: requiredFrameworkFields,
       properties: {
-        ...RIGHTS_SECTION_SCHEMA.properties,
+        ...section.properties,
         frameworks_checked: {
           type: 'array',
           items: { type: 'string', enum: [...REGULATORY_FRAMEWORKS] },
         },
       },
     },
-    trade_duty_alerts: RIGHTS_SECTION_SCHEMA,
+    trade_duty_alerts: section,
     disclaimer: { type: 'string' },
   },
 });
+
+// The field order inside the required array belongs to the admission digest.
+const ARCHIVED_RIGHTS_OUTPUT_SCHEMA = rightsOutputSchema(RIGHTS_SECTION_V1, ['status', 'frameworks_checked', 'summary', 'citations']);
+export const RIGHTS_PRESCREEN_JSON_SCHEMA = rightsOutputSchema(RIGHTS_SECTION_SCHEMA, [...RIGHTS_SECTION_SCHEMA.required, 'frameworks_checked']);
 
 const WOOD_PLANT_RE = /\b(wood|wooden|walnut|oak|pine|bamboo|basswood|birch|maple|acacia|mahogany|teak|mdf|plywood|cork|rattan|wicker)\b|实木|胡桃木|相思木|松木|竹|椴木|胶合板|密度板|木质|木盒|木架/i;
 const COMPOSITE_WOOD_RE = /\b(mdf|plywood|particle\s*board|basswood\s*plywood|fiberboard)\b|密度板|胶合板|多层板|刨花板/i;
@@ -2981,6 +2993,10 @@ export function resolveRelevantRegulatoryFrameworks(input = {}) {
 }
 
 export function buildRightsPreScreenRequest(input, options = {}) {
+  return rightsPreScreenWire(input, options, RIGHTS_PRESCREEN_JSON_SCHEMA);
+}
+
+function rightsPreScreenWire(input, options, outputSchema) {
   assertPlainObject(input, 'RightsPreScreen input');
   assertSafeInput(input, 'RightsPreScreen input');
 
@@ -3020,7 +3036,7 @@ export function buildRightsPreScreenRequest(input, options = {}) {
       candidate_terms: input.search_terms ?? input.brand_terms ?? [],
     }),
     schemaName: 'rights_and_compliance_prescreener_v1',
-    schema: RIGHTS_PRESCREEN_JSON_SCHEMA,
+    schema: outputSchema,
   });
 }
 
@@ -4173,6 +4189,7 @@ export const WORKFLOW_RESPONSES_TASKS = deepFreeze({
   },
   'rights-prescreen': {
     buildRequest: buildRightsPreScreenRequest,
+    archivedRequest: (input, options = {}) => rightsPreScreenWire(input, options, ARCHIVED_RIGHTS_OUTPUT_SCHEMA),
     parseResult: parseRightsPreScreenResult,
     schema: RIGHTS_PRESCREEN_JSON_SCHEMA,
   },
@@ -4198,6 +4215,7 @@ export const WORKFLOW_RESPONSES_TASKS = deepFreeze({
   },
   'patent-visual-compare': {
     buildRequest: buildPatentVisualCompareRequest,
+    archivedRequest: archivedPatentVisualCompareRequest,
     parseResult: parsePatentVisualCompareResult,
     schema: PATENT_VISUAL_COMPARE_JSON_SCHEMA,
   },

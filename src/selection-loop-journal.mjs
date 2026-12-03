@@ -125,7 +125,8 @@ export class SelectionRunJournal {
       );
   }
 
-  pause({ claim, stepId, waveId }, error) {
+  pause({ claim, stepId: activeStep, waveId }, error) {
+    const stepId = error.step_id ?? activeStep;
     const surface = error.surface_id;
     const isSurfacePause =
       surface === 'sp_api'

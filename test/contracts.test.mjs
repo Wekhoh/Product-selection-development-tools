@@ -59,7 +59,7 @@ test('scrubLocalUserPaths and sanitizeDiagnosticText redact Windows forward/back
   for (const rawPath of [winForward, winBack, posixPath, homePath, fileUri]) {
     assert.notEqual(detectRawPii(rawPath), null, rawPath);
     const diag = sanitizeDiagnosticText(rawPath);
-    assert.equal(diag, '[REDACTED_PATH]', rawPath);
+    assert.match(diag, /^\[REDACTED_PATH:[0-9a-f]+\]$/, rawPath);
     assert.equal(detectRawPii(diag), null, rawPath);
   }
 
@@ -69,16 +69,26 @@ test('scrubLocalUserPaths and sanitizeDiagnosticText redact Windows forward/back
     source_url: 'https://www.amazon.com/dp/B000000001',
     note: '广东深圳 100套裸货价',
   });
-  assert.deepEqual(scrubbed.answers[0].evidence_ids, [
-    'ev-peer-01',
-    '[REDACTED_PATH]',
-    '[REDACTED_PATH]',
-    '[REDACTED_PATH]',
-    '[REDACTED_PATH]',
-    '[REDACTED_PATH]',
-  ]);
+  assert.deepEqual(scrubbed.answers[0].evidence_ids,
+    ['ev-peer-01', ...[winForward, winBack, posixPath, homePath, fileUri].map(path => scrubLocalUserPaths(path))]);
   assert.equal(scrubbed.image_data_uri, dataUri);
   assert.equal(scrubbed.source_url, 'https://www.amazon.com/dp/B000000001');
   assert.equal(scrubbed.note, '广东深圳 100套裸货价');
   assert.doesNotThrow(() => assertNoRawPii(scrubbed, 'scrubbed_review'));
+});
+
+test('private source references with spaces stay distinct and stable across receipt replay', () => {
+  const paths = [
+    'C:\\Users\\Local Buyer\\FBA quotes\\catalog.json',
+    'C:\\Users\\Local Buyer\\FBA backup\\catalog.json',
+    '/home/Local Buyer/FBA quotes/catalog.json',
+    '/Users/Local Buyer/FBA backup/catalog.json',
+  ];
+  const refs = scrubLocalUserPaths(paths);
+  assert.equal(new Set(refs).size, paths.length);
+  for (const ref of refs) assert.match(ref, /^\[REDACTED_PATH:[0-9a-f]+\]$/);
+  assert.deepEqual(scrubLocalUserPaths(refs), refs);
+  const separate = '("' + paths[0] + '"; ' + paths[1] + ')\n' + paths[2] + '; ' + paths[3];
+  assert.equal(scrubLocalUserPaths(separate), '("' + refs[0] + '"; ' + refs[1] + ')\n' + refs[2] + '; ' + refs[3]);
+  assert.equal(scrubLocalUserPaths(paths[0] + ' ' + paths[1]), refs[0] + ' ' + refs[1]);
 });

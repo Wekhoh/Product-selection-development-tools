@@ -4,9 +4,10 @@
  * quantities, sets, component coverage, SKU-level review provenance, and PII boundaries.
  */
 import { crc32, inflateSync } from 'node:zlib';
+import { sha256Hex } from './utils/objects.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { validEvidenceDate } from './observations.mjs';
-import { computeOrderPlan } from './fba-calculator.mjs';
+import { computeOrderPlan, saleableSetCoverageIssues } from './fba-calculator.mjs';
 import { toBigRat, addBigRat, mulBigRat, roundBigRat, ratCmp } from './fba-calculator.mjs';
 
 export const ALLOWED_DISPOSITIONS = Object.freeze([
@@ -82,13 +83,18 @@ const RAW_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 const RAW_EMAIL_GLOBAL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const STRICT_EMAIL_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
 const DATA_IMAGE_URI_PREFIX_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i;
-const LOCAL_WINDOWS_USER_PATH_GLOBAL_RE = /(?:file:\/\/\/)?[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'<>)]+(?:[\\/][^\s"'<>)]*)*/gi;
-const LOCAL_POSIX_USER_PATH_GLOBAL_RE = /(?:file:\/\/\/|(?<![A-Za-z0-9._:-])\/|(?<=^|[\s"'(=]))(?:Users|home)\/[^/\s"'<>)]+(?:\/[^\s"'<>)]*)*/gi;
+const USER_PATH_PREFIX = String.raw`(?:file:\/\/\/)?[a-z]:[\\/]+Users[\\/]+|(?:file:\/\/\/|(?<![a-z0-9._:/-])\/|(?<=^|[\s"'(=]))(?:Users|home)\/`;
+// A space can be part of a Windows account, folder or filename. Quotes, list
+// separators and the start of a second absolute path delimit source references.
+const USER_PATH_TAIL = String.raw`(?:(?![a-z]:[\\/]|[ \t]+(?:[a-z]:[\\/]|file:\/\/\/|\/(?:Users|home)\/))[^"'<>()[\]{},，;；\r\n])+`;
+const LOCAL_USER_PATH_RE = new RegExp('(?:' + USER_PATH_PREFIX + ')' + USER_PATH_TAIL, 'gi');
 
 function scrubLocalUserPathString(text) {
-  return text
-    .replace(LOCAL_WINDOWS_USER_PATH_GLOBAL_RE, '[REDACTED_PATH]')
-    .replace(LOCAL_POSIX_USER_PATH_GLOBAL_RE, '[REDACTED_PATH]');
+  return text.replace(LOCAL_USER_PATH_RE, match => {
+    const path = match.trimEnd();
+    const identifier = sha256Hex(path);
+    return '[REDACTED_PATH:' + identifier + ']' + match.slice(path.length);
+  });
 }
 
 function scrubLocalUserPathValue(value, maxDepth, seen, depth) {
@@ -874,8 +880,9 @@ export function validateSourcingVerifier1688Output(output, { expected_components
   if (output.actual_complete_sets != null && (!Number.isSafeInteger(output.actual_complete_sets) || output.actual_complete_sets < 0)) {
     throw new TypeError('actual_complete_sets must be a nonnegative integer.');
   }
-  if (output.status === 'unknown') {
-    // Pending/unknown quotes may omit goods_cny_total or domestic_freight_cny_total while keeping strict validation if supplied.
+  const rejectedWithoutPrices = output.status === 'rejected' && Array.isArray(normalizedInputSkuLines) && !normalizedInputSkuLines.length;
+  if (output.status === 'unknown' || rejectedWithoutPrices) {
+    // A visual mismatch can reject the SKU before individual purchase prices are available.
     if (output.goods_cny_total !== undefined && output.goods_cny_total !== null && (!finite(output.goods_cny_total) || output.goods_cny_total <= 0)) {
       throw new TypeError('goods_cny_total must be a positive finite number or null when pending.');
     }
@@ -895,7 +902,7 @@ export function validateSourcingVerifier1688Output(output, { expected_components
     return {
       valid: true,
       contract: 'SourcingVerifier1688',
-      status: 'unknown',
+      status: output.status,
       redacted_destination: redactedDestination,
       sensitive_freebie_flags: normalizedFlags,
       order_plan: pendingPlan,
@@ -914,21 +921,9 @@ export function validateSourcingVerifier1688Output(output, { expected_components
 
   // Enforce complete saleable-set component coverage when form.saleable_set_composition declares components.
   const requiredComponents = expected_components ?? output.expected_components ?? null;
-  if (Array.isArray(requiredComponents) && requiredComponents.length > 0 && output.status === 'verified') {
-    for (const comp of requiredComponents) {
-      const compId = assertNonemptyString(comp.component_id ?? comp.id, 'expected_component.component_id');
-      const reqQty = comp.qty_per_saleable_set;
-      if (!Number.isSafeInteger(reqQty) || reqQty < 1) {
-        throw new TypeError(`expected_component ${compId} requires positive integer qty_per_saleable_set.`);
-      }
-      const matched = normalizedInputSkuLines.filter(l => (l.component_id ?? l.sku_id) === compId);
-      const coveredQty = matched.reduce((sum, l) => sum + (Number.isSafeInteger(l.qty_per_saleable_set) ? l.qty_per_saleable_set : 0), 0);
-      if (coveredQty < reqQty) {
-        throw new TypeError(
-          `Verified 1688 quote is missing required saleable-set component "${compId}" (needs qty_per_saleable_set=${reqQty}, got ${coveredQty}).`,
-        );
-      }
-    }
+  if (output.status === 'verified') {
+    const issues = saleableSetCoverageIssues(normalizedInputSkuLines, Array.isArray(requiredComponents) ? requiredComponents : []);
+    if (issues.length > 0) throw new TypeError(`Verified 1688 quote: ${issues.join(' ')}`);
   }
 
   const allowRemainder = Boolean(output.allow_remainder ?? false);

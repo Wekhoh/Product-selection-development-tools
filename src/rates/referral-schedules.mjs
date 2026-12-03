@@ -58,6 +58,23 @@ export function buildOutOfTableLookupDirective({ reason = '', fee_category = nul
 const SUPPLEMENTAL_OUT_OF_TABLE_RULES_2027 = new Map();
 const OFFICIAL_AMAZON_SOURCE_RE = /^https:\/\/(?:[a-z0-9-]+\.)?(?:sellercentral|sell|advertising|developer-docs)\.amazon\.[a-z.]+\/\S+/i;
 
+export function referralAtPublishedPrice(schedule, price) {
+  if (!schedule || !finite(price) || price <= 0) return null;
+  let fee = price * schedule.rate;
+  if (schedule.type === 'tiered') {
+    let start = 0;
+    fee = 0;
+    for (const tier of schedule.tiers) {
+      const end = Math.min(tier.up_to_usd ?? price, price);
+      fee += (end - start) * tier.rate;
+      if (end === price) break;
+      start = end;
+    }
+  }
+  const feeUsd = Math.max(schedule.minimum_fee_usd, Math.round(fee * 100) / 100);
+  return { price_usd: price, referral_fee_usd: feeUsd, effective_rate: Math.round(feeUsd / price * 1e6) / 1e6 };
+}
+
 export function validateAndComputeOutOfTableRule2027(ruleRecord, { test_price_usd = null } = {}) {
   if (!ruleRecord || typeof ruleRecord !== 'object' || Array.isArray(ruleRecord)) {
     throw new TypeError('Out-of-table rule record must be an object.');
@@ -131,34 +148,7 @@ export function validateAndComputeOutOfTableRule2027(ruleRecord, { test_price_us
     throw new TypeError('Out-of-table rule must supply referral_schedule and/or return_threshold_fraction.');
   }
 
-  let sampleReferralAtTestPrice = null;
-  if (normalizedReferral && finite(test_price_usd) && test_price_usd > 0) {
-    if (normalizedReferral.type === 'flat') {
-      const feeUsd = Math.max(normalizedReferral.minimum_fee_usd, Math.round(test_price_usd * normalizedReferral.rate * 100) / 100);
-      sampleReferralAtTestPrice = {
-        price_usd: test_price_usd,
-        referral_fee_usd: feeUsd,
-        effective_rate: Math.round((feeUsd / test_price_usd) * 1e6) / 1e6,
-      };
-    } else {
-      let remaining = test_price_usd;
-      let prev = 0;
-      let rawFee = 0;
-      for (const tier of normalizedReferral.tiers) {
-        if (remaining <= 0) break;
-        const slice = tier.up_to_usd === null ? remaining : Math.max(0, Math.min(test_price_usd, tier.up_to_usd) - prev);
-        rawFee += slice * tier.rate;
-        if (tier.up_to_usd !== null) prev = tier.up_to_usd;
-        remaining = Math.max(0, test_price_usd - prev);
-      }
-      const feeUsd = Math.max(normalizedReferral.minimum_fee_usd, Math.round(rawFee * 100) / 100);
-      sampleReferralAtTestPrice = {
-        price_usd: test_price_usd,
-        referral_fee_usd: feeUsd,
-        effective_rate: Math.round((feeUsd / test_price_usd) * 1e6) / 1e6,
-      };
-    }
-  }
+  const sampleReferralAtTestPrice = referralAtPublishedPrice(normalizedReferral, test_price_usd);
 
   const normalized = {
     fee_category: feeCategory,

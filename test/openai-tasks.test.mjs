@@ -1110,6 +1110,10 @@ test('Codex receipts redact local paths in signed diagnostics while authenticati
     const frozen = freezeEvidenceReviewPacket(packet);
     const output = makeValidReviewOutput(frozen);
     output.conclusion += ' Reviewed C:\\Users\\SyntheticOperator\\proof.json';
+    output.subjects[0].evidence_ids.push(
+      'C:\\Users\\Local Buyer\\First folder\\catalog.json',
+      'C:\\Users\\Local Buyer\\Second folder\\catalog.json',
+    );
     // JSON permits escaped separators; scrubbing the serialized bytes alone misses these.
     const providerText = JSON.stringify(output).replaceAll('\\\\', '\\u005c') + '\n';
     const archived = await runCodexEvidenceReview(packet, {
@@ -1127,12 +1131,20 @@ test('Codex receipts redact local paths in signed diagnostics while authenticati
     const receipt = JSON.parse(bytes);
     assert.doesNotMatch(receipt.raw_output_scrubbed, /SyntheticOperator/);
     assert.doesNotMatch(receipt.stderr_scrubbed, /SyntheticOperator/);
-    assert.match(receipt.raw_output_scrubbed, /\[REDACTED_PATH\]/);
+    assert.match(receipt.raw_output_scrubbed, /\[REDACTED_PATH:[0-9a-f]+\]/);
+    assert.doesNotMatch(receipt.raw_output_scrubbed, /Local Buyer|First folder|Second folder/);
     assert.equal(sha256Hex(bytes), archived.receipt_sha256);
     assert.equal(sha256Hex(Buffer.from(providerText)), archived.raw_output_sha256);
     const verified = verifySavedCodexReceipt(archived, { receiptStoreDir: dir, allowTestDouble: true });
     assert.equal(verified.verified, true);
-    assert.match(archived.review.conclusion, /\[REDACTED_PATH\]/);
+    assert.match(archived.review.conclusion, /\[REDACTED_PATH:[0-9a-f]+\]/);
+    const candidate = { id: frozen.candidate.subject_id };
+    const attached = attachCandidateEvidenceReview(candidate, archived, frozen, {
+      allowTestDoubleReceipt: true, receiptStoreDir: dir,
+    });
+    assert.equal(attached.validated_envelope, true);
+    assert.equal(new Set(attached.subjects[0].evidence_ids).size, 3);
+    assert.equal(verifySavedCodexReceipt(attached, { receiptStoreDir: dir, allowTestDouble: true }).verified, true);
     assert.equal(verified.raw_review.conclusion, archived.review.conclusion);
     // A historical envelope can still carry the original text; prove its byte parity first.
     assert.equal(verifySavedCodexReceipt({ ...archived, review: output }, { receiptStoreDir: dir, allowTestDouble: true }).verified, true);
@@ -1148,6 +1160,17 @@ test('Codex receipts redact local paths in signed diagnostics while authenticati
     writeFileSync(join(dir, 'receipt-' + historicalSha + '.json'), historicalBytes);
     const historical = { ...archived, receipt_sha256: historicalSha, private_receipt_ref: "codex-receipt:" + historicalSha, raw_output_sha256: historicalReceipt.raw_output_sha256, review: historicalReview };
     assert.equal(verifySavedCodexReceipt(historical, { receiptStoreDir: dir, allowTestDouble: true }).verified, true);
+    // Some archived envelopes already applied the old path scrubber, including
+    // its first-space truncation. Rehydrate safe, distinct references from signed bytes.
+    const oldProjection = structuredClone(historicalReview);
+    oldProjection.conclusion = oldProjection.conclusion.replace('C:\\Users\\SyntheticOperator\\proof.json', '[REDACTED_PATH]');
+    oldProjection.subjects[0].evidence_ids = ['ev-1', '[REDACTED_PATH] Buyer\\First folder\\catalog.json', '[REDACTED_PATH] Buyer\\Second folder\\catalog.json'];
+    const historicalAttached = attachCandidateEvidenceReview(candidate, { ...historical, review: oldProjection }, frozen, {
+      allowTestDoubleReceipt: true, receiptStoreDir: dir,
+    });
+    assert.equal(historicalAttached.validated_envelope, true);
+    assert.deepEqual(historicalAttached.subjects[0].evidence_ids, attached.subjects[0].evidence_ids);
+    assert.equal(verifySavedCodexReceipt(historicalAttached, { receiptStoreDir: dir, allowTestDouble: true }).verified, true);
   });
 });
 

@@ -334,6 +334,7 @@ export function extractSpApiFinalistCalibration({
     }
   }
 
+  const referralObservations = [];
   let feeCalibration = null;
   let feeCalibrationStatus = null;
   if (feesBody && typeof feesBody === 'object') {
@@ -357,7 +358,7 @@ export function extractSpApiFinalistCalibration({
         nonemptyStr(errObj.code) || nonemptyStr(errObj.message)
       ),
     );
-    const asinScopedNodes = candidateNodes.filter(node => {
+    const nodesForTarget = candidateNodes.filter(node => {
       const ident = node?.FeesEstimateIdentifier ?? node?.feesEstimateIdentifier ?? null;
       const idType = nonemptyStr(ident?.IdType) ? ident.IdType.trim().toUpperCase() : null;
       const idVal = nonemptyStr(ident?.IdValue) ? ident.IdValue.trim().toUpperCase() : null;
@@ -366,11 +367,6 @@ export function extractSpApiFinalistCalibration({
         ? ident.PriceToEstimateFees.ListingPrice.CurrencyCode.trim().toUpperCase()
         : null;
       const isFba = ident?.IsAmazonFulfilled;
-      const lp = ident?.PriceToEstimateFees?.ListingPrice?.Amount;
-      const shipAmt = finite(ident?.PriceToEstimateFees?.Shipping?.Amount)
-        ? ident.PriceToEstimateFees.Shipping.Amount
-        : 0;
-      const totalInputPrice = finite(lp) ? lp + shipAmt : null;
       if ((asin || finite(price_usd)) && !ident) return false;
       if (asin && idType && idType !== 'ASIN') return false;
       if (asin && idVal && idVal !== asin) return false;
@@ -379,7 +375,6 @@ export function extractSpApiFinalistCalibration({
       if (mktId && mktId !== targetMkt) return false;
       if (curCode && curCode !== targetCur) return false;
       if (isFba === false) return false;
-      if (finite(price_usd) && price_usd > 0 && finite(totalInputPrice) && Math.round(totalInputPrice * 100) !== Math.round(price_usd * 100)) return false;
       const est = node?.FeesEstimate ?? node?.feesEstimate ?? null;
       if (est && typeof est === 'object') {
         const totalCur = nonemptyStr(est.TotalFeesEstimate?.CurrencyCode) ? est.TotalFeesEstimate.CurrencyCode.trim().toUpperCase() : null;
@@ -393,6 +388,24 @@ export function extractSpApiFinalistCalibration({
       }
       return true;
     });
+    const asinScopedNodes = [];
+    for (const node of nodesForTarget) {
+      const identifier = node.FeesEstimateIdentifier ?? node.feesEstimateIdentifier;
+      const amounts = identifier?.PriceToEstimateFees;
+      const shipping = finite(amounts?.Shipping?.Amount) ? amounts.Shipping.Amount : 0;
+      const price = finite(amounts?.ListingPrice?.Amount) ? amounts.ListingPrice.Amount + shipping : null;
+      const estimate = node.FeesEstimate ?? node.feesEstimate;
+      const details = Array.isArray(estimate?.FeeDetailList) ? estimate.FeeDetailList : [];
+      const referral = details.find(row => String(row?.FeeType ?? '').toLowerCase() === 'referralfee');
+      const fee = referral?.FinalFee?.Amount ?? referral?.FeeAmount?.Amount;
+      if (price > 0 && finite(fee) && fee > 0 && fee < price &&
+          (!node.Status || String(node.Status).toLowerCase() === 'success') && !hasRealErrorObj(node.Error ?? node.error)) {
+        referralObservations.push({ price_usd: price, referral_fee_usd: fee });
+      }
+      if (!finite(price_usd) || price_usd <= 0 || !finite(price) || Math.round(price * 100) === Math.round(price_usd * 100)) {
+        asinScopedNodes.push(node);
+      }
+    }
 
     for (const node of asinScopedNodes) {
       const st = nonemptyStr(node?.Status) ? node.Status.trim().toLowerCase() : null;
@@ -589,6 +602,7 @@ export function extractSpApiFinalistCalibration({
     official_pkg: officialPkg,
     local_2027_off_peak_fulfillment: local2027?.status === 'verified' ? local2027 : null,
     fee_calibration: feeCalibration,
+    ...(referralObservations.length ? { referral_observations: referralObservations } : {}),
     ...(feeCalibrationStatus ? { fee_calibration_status: feeCalibrationStatus } : {}),
     restrictions,
     ...(restrictionsStatus && restrictionsStatus !== 'verified' ? { restrictions_status: restrictionsStatus } : {}),

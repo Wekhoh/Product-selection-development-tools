@@ -3,7 +3,7 @@ import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
 import { reservoirPhysicalIdentity } from './candidate-specification.mjs';
 import { prepareLiveBatch } from './live-assembly.mjs';
 import { scoreCandidate } from './scoring.mjs';
-import { applyCardReview } from './selection-review.mjs';
+import { applyCardReview, dispatchMissingCardStep5 } from './selection-review.mjs';
 import { readHandoff } from './selection-loop-intake.mjs';
 import { factorySearchState } from './sourcing-factories.mjs';
 
@@ -23,6 +23,8 @@ function makePrepared(entry, context) {
       candidates: [entry],
       discovery_source_receipts: entry.discovery_source_receipts ?? [],
       raw_receipt_files: entry.raw_receipt_files ?? [],
+      reviews: context.manifest.reviews,
+      review_packets: context.manifest.review_packets,
       as_of_date: context.asOfDate,
       batch_started_at: context.journal.startedAt,
       batch_completed_at: context.journal.completedAt ?? context.store._now(),
@@ -46,7 +48,8 @@ function inspectEvidence(entry, claim, context) {
   }
   const window = context.journal.observationWindow();
   const cardDay = window.cardAsOfDate(entry, context.asOfDate);
-  const prepared = makePrepared(entry, { ...context, asOfDate: cardDay });
+  const existingStep5 = entry.step5_receipts ?? context.manifest.step5_receipts?.[formId];
+  const prepared = makePrepared({ ...entry, step5_receipts: existingStep5 }, { ...context, asOfDate: cardDay });
   const form = context.store.getCandidateForm(formId);
   if (links.some(hit => hit.proposed_spec_version != null && hit.proposed_spec_version !== form.spec_version)) {
     throw new Error('实查规格版本与入池线索不符。');
@@ -139,7 +142,7 @@ export async function investigate(claim, options, cursor) {
     checks.pagination &&
     checks.visual_peers &&
     checks.price_band &&
-    (margins == null || margins[0] >= floor) &&
+    margins != null && margins[0] >= floor &&
     sourced &&
     !['excluded', 'deferred'].includes(score.queue) &&
     !candidate.sp_api_calibration?.finalist_calibration_complete;
@@ -152,16 +155,14 @@ export async function investigate(claim, options, cursor) {
   }
   let review = null;
   if (
-    sourced &&
+    sourced && candidate.step5_research.missing_tasks.length &&
     !candidate.selection_hold &&
     margins?.[0] >= floor &&
     !['excluded', 'deferred'].includes(score.queue)
   ) {
     cursor.stepId = 'Step5';
     const packets = readHandoff(
-      providers.step5
-        ? await providers.step5({ claim, form, candidate, score })
-        : (entry.step5_receipts ?? manifest.step5_receipts?.[formId]),
+      await dispatchMissingCardStep5({ claim, form, candidate, score, entry, step5: providers.step5 }),
       specBaseDir,
       cursor.stepId,
     );
@@ -169,8 +170,15 @@ export async function investigate(claim, options, cursor) {
     candidate = prepared.boundBatch.candidates[0];
     candidate.card_as_of_date = claim.card_as_of_date;
     score = scoreCandidate(candidate, profile);
+    if (candidate.step5_research.missing_tasks.length && score.queue !== 'excluded') {
+      throw new Error('Step 5 缺少回执：' + candidate.step5_research.missing_tasks.join('、'));
+    }
   }
-  if (score.qualification?.counts_toward_target === true) {
+  const finalReview = candidate.evidence_review;
+  if (finalReview?.validated_envelope && !['excluded', 'deferred'].includes(score.queue)) {
+    review = { candidate, reviewId: finalReview.review_id, receiptSha: finalReview.receipt_sha256 };
+  }
+  if (score.qualification?.counts_toward_target === true && !review) {
     if (!sourced || !candidate.sp_api_calibration?.finalist_calibration_complete)
       throw new Error('Finalist lacks a current complete factory or SP-API calibration.');
     cursor.stepId = 'Gate4';
@@ -198,7 +206,7 @@ export async function investigate(claim, options, cursor) {
     candidate = review.candidate;
     prepared.boundBatch.candidates[0] = candidate;
     score = scoreCandidate(candidate, profile);
-    journal.step(claim, 'Gate4', 'complete', { ref: review.reviewId, sha256: review.receiptSha });
   }
+  if (review) journal.step(claim, 'Gate4', 'complete', { ref: review.reviewId, sha256: review.receiptSha });
   return { claim, form, prepared, score, review, gate: JSON.parse(form.gate1b_result_json ?? 'null') };
 }

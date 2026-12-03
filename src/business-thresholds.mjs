@@ -479,6 +479,7 @@ export const BUSINESS_THRESHOLDS = deepFreeze(
 
 /** Apply the owner's five-category rule without altering the signed reviewer output. */
 export function gate4SubjectAction(subject) {
+  if (subject?.finding_kind == null && subject?.disposition === 'excluded') return 'recompute';
   if (subject?.finding_kind === 'sample_confirmation') return 'sample_confirmation';
   if (BUSINESS_THRESHOLDS.gate4_recalculation_findings.includes(subject?.finding_kind) &&
       Array.isArray(subject.evidence_ids) && subject.evidence_ids.length > 0) return 'recompute';

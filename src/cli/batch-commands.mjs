@@ -509,12 +509,14 @@ export async function runDailyWorkflowBatchCommand({
     if (command !== 'daily-batch' && receiptBatch.candidates.length !== 1) throw new Phase2CliError('单品原始回执模式每次仅支持 1 个候选。');
     const sourceBatch = command === 'daily-batch' && explicitLimit !== undefined
       ? { ...receiptBatch, candidates: receiptBatch.candidates.slice(0, explicitLimit) } : receiptBatch;
-    const assembled = await assembleAndCommitLiveBatch({ store, dbPath, profile, specBaseDir: dirname(inputPath),
+    const assembled = await assembleAndCommitLiveBatch({ store, dbPath, profile, specBaseDir: dirname(inputPath), singleProduct: command !== 'daily-batch',
+      providers: testHooks?.selectionProviders, openaiHooks: testHooks?.openaiHooks,
       spec: sourceBatch, asOfDate, batchId: values['batch-id'] ?? spec.batch_id, reportDir: requestedReportDir,
       receiptStoreDir: values['receipt-store-dir'] ? resolve(values['receipt-store-dir'])
         : spec.receipt_store_dir ? resolve(dirname(inputPath), spec.receipt_store_dir)
         : testHooks?.codexReceiptDir ?? testHooks?.receiptStoreDir, testHooks, enrichBatchFn: enrichBatchAndResultFromStore });
     const outIngest = { ok: true, command, mode: 'ingested_and_scored', candidate_id: assembled.batch.candidates[0]?.id,
+      ...(command !== 'daily-batch' ? { step5: assembled.batch.candidates[0].step5_research } : {}),
       result_sha256: assembled.result_sha256, html_sha256: assembled.html_sha256, summary: assembled.scored.summary,
       evaluations_recorded: assembled.scored.candidates.reduce((sum, card) => sum + (card.operating_periods?.length || 1), 0),
       ...(requestedReportDir ? { exported: { report_dir: sanitizeCliDisplayPath(requestedReportDir), result_sha256: assembled.result_sha256, html_sha256: assembled.html_sha256 } } : {}) };

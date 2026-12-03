@@ -7,7 +7,8 @@ import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection
 import { deepReceipts, reviewed } from './helpers/card-receipts.mjs';
 import { assembleAndCommitLiveBatch } from '../src/live-assembly.mjs';
 import { openSelectionStore } from '../src/store.mjs';
-import { DEFAULT_R59_UI_READBACK, makeDatedKeepaReceipt, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
+import { DEFAULT_R59_UI_READBACK, makeDatedKeepaReceipt, makeSpApiFeesEstimate, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
+import { buildVerifiedComparableDemandMetric } from '../src/comparable-demand.mjs';
 import { preparePeerSheets } from '../src/cli/peer-visual-inputs.mjs';
 import { buildStage1DecisionsRequests, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
@@ -95,6 +96,111 @@ test('seasonal cards build both operating periods from observed prices and quote
   for (const period of card.economics.operating_periods) {
     assert.deepEqual(period.scenarios.map(scenario => scenario.price_anchor.value), [49.99]);
   }
+});
+
+test('every price scenario carries wood and magnetic freight from the card specification', async t => {
+  const peers = [{ asin: 'B0SYNPEER1', price: 50, monthlySales: 100 }, { asin: 'B0SYNPEER2', price: 30, monthlySales: 90 }];
+  for (const [physicalSpec, surcharge] of [
+    [{ material: 'aluminum_alloy', structure: 'grinder_with_magnetic_catch_cup' }, 1],
+    [{ material: 'solid_olivewood' }, 1],
+    [{ material: 'steel', is_wood_or_magnetic: true }, 1],
+    [{ material: 'stainless_steel', structure: 'non_magnetic_lid' }, 0],
+  ]) {
+    const { entry, run } = pricedTrial(t, peers);
+    entry.form.physical_spec = physicalSpec;
+    const scenarios = (await run()).batch.candidates[0].economics.scenarios;
+    assert.equal(scenarios.length, 2);
+    for (const { cost_ledger } of scenarios) {
+      const freight = cost_ledger.lines.find(line => line.id === 'headhaul');
+      assert.equal(cost_ledger.headhaul.surcharge_cny_per_kg, surcharge, JSON.stringify(physicalSpec));
+      assert.equal(freight.components.includes('wood_surcharge'), Boolean(surcharge));
+    }
+  }
+});
+
+test('a verified category referral rule prices every peer using the single rate or its applicable tier', async t => {
+  const peers = [{ asin: 'B0SYNPEER1', price: 50, monthlySales: 100 }, { asin: 'B0SYNPEER2', price: 30, monthlySales: 90 }];
+  const { entry, run, dir } = pricedTrial(t, peers);
+  const estimate = (price, rate) => makeSpApiFeesEstimate({ asin: peers[0].asin, priceUsd: price, referralUsd: price * rate, fbaUsd: 4 });
+  for (const [fees, expectedLow] of [
+    [estimate(50, 0.08), 0.08],
+    [{ FeesEstimateResultList: [estimate(50, 0.08).FeesEstimateResult, estimate(30, 0.12).FeesEstimateResult] }, 0.12],
+  ]) {
+    entry.sp_api_calibration_inputs.feesEstimateRaw = fees;
+    writeFileSync(join(dir, entry.raw_receipt_files.find(name => name.endsWith('-feesEstimateRaw.json'))), JSON.stringify(fees));
+    const card = (await run()).batch.candidates[0];
+    assert.equal(card.sp_api_calibration.fee_calibration_status, 'verified');
+    assert.deepEqual(card.economics.scenarios.map(({ cost_ledger }) => [cost_ledger.price_usd, cost_ledger.referral_terms.referral_fraction]),
+      [[30, expectedLow], [50, 0.08]]);
+    for (const scenario of card.economics.scenarios) {
+      const referral = scenario.cost_ledger.lines.find(row => row.id === 'referral');
+      assert.equal(scenario.calculation.lines.find(row => row.id === 'referral').amount_usd, referral.amount_usd);
+      assert.equal(scenario.margin.value, scenario.calculation.margin);
+    }
+  }
+  // At the reference price, the first $30 costs 5% and the remaining $20 costs 12.5% ($4 in total).
+  // At $30, the same published schedule charges only the first tier.
+  const fees = estimate(50, 0.08);
+  entry.sp_api_calibration_inputs.feesEstimateRaw = fees;
+  writeFileSync(join(dir, entry.raw_receipt_files.find(name => name.endsWith('-feesEstimateRaw.json'))), JSON.stringify(fees));
+  const name = 'verified-category-rate.json';
+  const rule = { fee_category: 'Synthetic fee category', comparable_asin: peers[0].asin, sp_api_verified: true,
+    official_source_url: 'https://sell.amazon.com/pricing', effective_from: '2027-02-01',
+    referral_schedule: { type: 'tiered', tiers: [{ up_to_usd: 30, rate: 0.05 }, { up_to_usd: null, rate: 0.125 }] } };
+  writeFileSync(join(dir, name), JSON.stringify({ ok: true, command: 'rate-lookup', mode: 'verified_rule_registered', rule }));
+  entry.raw_receipt_files.push(name);
+  assert.deepEqual((await run()).batch.candidates[0].economics.scenarios.map(({ cost_ledger }) => cost_ledger.referral_terms.referral_fraction),
+    [0.05, 0.08]);
+  entry.raw_receipt_files.pop();
+  const sparse = { FeesEstimateResultList: [estimate(50, 0.08).FeesEstimateResult, estimate(20, 0.12).FeesEstimateResult] };
+  entry.sp_api_calibration_inputs.feesEstimateRaw = sparse;
+  writeFileSync(join(dir, entry.raw_receipt_files.find(file => file.endsWith('-feesEstimateRaw.json'))), JSON.stringify(sparse));
+  const unmatched = (await run()).batch.candidates[0].economics.scenarios.find(scenario => scenario.cost_ledger.price_usd === 30);
+  assert.equal(unmatched.cost_ledger.lines.find(row => row.id === 'referral').status, 'pending');
+  assert.equal(unmatched.margin.value, null);
+});
+
+test('Q31 requires the unfiltered leaf in both the captured request and its native request ledger', async t => {
+  for (const filter of [{ launchDateStart: '2026-09-01' }, { maxPrice: 50 }, { includeKeywords: ['organizer'] },
+    { filters: { ratingMin: 4, reviewsMax: 50 } }]) {
+    for (const native of [false, true]) {
+      const { entry, store, run } = trial(t);
+      const { items, page, ...query } = entry.q31_page;
+      Object.assign(query, filter);
+      if (native) {
+        const response = { items, page };
+        entry.q31_page = { structuredContent: { data: response } };
+        const attempt = store.reserveRequestAttempt({ account_scope: 'test-filter', provider: 'sellersprite',
+          tool_name: 'asin_list', observation_cutoff_date: '2026-11-28', params: query });
+        store.markAttemptInFlight(attempt.attempt_id);
+        store.completeAttempt(attempt.attempt_id, { payload: response });
+      } else {
+        Object.assign(entry.q31_page, filter);
+      }
+      const checks = (await run()).batch.candidates[0].selection_checks;
+      assert.deepEqual([checks.q31_leaf_page, checks.complete_leaf_count], [false, null], JSON.stringify(filter));
+    }
+  }
+});
+
+test('truncation on an earlier page and unknown sales on a surviving family each leave demand incomplete', () => {
+  const pages = [
+    { page: { cursor: 0, nextCursor: 2, hasMore: true }, items: [{ asin: 'A', monthlySales: 12 }, { asin: 'B', monthlySales: 0 }] },
+    { page: { cursor: 2, hasMore: false }, items: [{ asin: 'C', monthlySales: 0 }] },
+  ];
+  const metric = (records, excluded = []) => buildVerifiedComparableDemandMetric({ sort: 'monthly_sales_desc', pages: records, excluded_asins: excluded });
+  assert.equal(metric(pages).value, 12);
+  for (const change of [
+    records => { records[0].page.truncated = true; },
+    records => { records[1].items[0].monthlySales = null; },
+  ]) {
+    const records = structuredClone(pages);
+    change(records);
+    const demand = metric(records);
+    assert.deepEqual([demand.value, demand.supported, demand.coverage_supported, demand.observed_partial_floor_units], [null, false, false, 12]);
+  }
+  pages[1].items[0].monthlySales = null;
+  assert.equal(metric(pages, ['C']).value, 12);
 });
 
 test('routine coupons preserve the list-price FBA tier and redemption fee through assembly and scoring', async t => {

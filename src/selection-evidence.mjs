@@ -9,11 +9,12 @@ import { checkSelectionPriceCoverage, scenarioAsins } from './peer-comparability
 import { isFailedOrEmptyRawReceipt, parseMcpReceiptText, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
 import { ingestSellerSpriteMonthlyArchiveMarket } from './adapters/sellersprite.mjs';
 import { extractSifThreeTierBidPlan } from './adapters/sif.mjs';
+import { workflowFactDigest } from './adapters/task-receipt.mjs';
 import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
   workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import {
   buildStage1DecisionsRequests, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
-  prepareWorkflowTaskRequest, WORKFLOW_RESPONSES_TASKS,
+  freezeWorkflowTaskContext, WORKFLOW_RESPONSES_TASKS,
 } from './openai/workflow-tasks.mjs';
 import { canonicalJson, sha256Hex, isPlainObject, normalizeQueryKey, finite } from './utils/objects.mjs';
 
@@ -62,13 +63,48 @@ function wireFields(value, schema) {
     .map(([key, field]) => [key, wireFields(value[key], field)]));
 }
 
+function readSavedWorkflowAttempt(ledger, attemptId) {
+  if (!attemptId || !ledger?._hasTable('openai_request_ledger')) return null;
+  return ledger.db.prepare(`
+    SELECT account_scope, logical_request_id, status, content_status, model,
+           raw_receipt_json, raw_receipt_sha256, batch_manifest_json
+      FROM openai_request_ledger WHERE attempt_id = ?
+  `).get(attemptId) ?? null;
+}
+
+function hasAdmittedCardReceipt(ledger, form, task, input, receiptSha, accountScope) {
+  if (!form || !ledger?._hasTable('card_workflow_receipts')) return false;
+  return Boolean(ledger.db.prepare(`
+    SELECT 1 FROM card_workflow_receipts
+     WHERE form_id = ? AND spec_version = ? AND spec_sha256 = ? AND task = ?
+       AND input_sha256 = ? AND receipt_sha256 = ?
+       AND COALESCE(json_extract(packet_json, '$.account_scope'), 'openai-default') = ?
+  `).get(form.form_id, form.spec_version, form.spec_sha256, task, sha256Hex(canonicalJson(input)), receiptSha, accountScope));
+}
+
+function historicSubmissionModel(task, input, options, requestId, accountScope, allowLegacyId) {
+  const descriptor = WORKFLOW_RESPONSES_TASKS[task];
+  const admitted = freezeWorkflowTaskContext(task, input);
+  // The first generation saved only the admission ID. Reproduce the signed
+  // protocol, including candidate revision and any image/ASIN/patent binding.
+  for (const build of [descriptor.archivedRequest, descriptor.buildRequest].filter(Boolean)) {
+    const request = build(admitted, options);
+    if (requestId === workflowLogicalRequestId(task, admitted, request, accountScope) ||
+        (allowLegacyId && requestId.startsWith('cli-task-') &&
+          legacyResponseRequestIds(task, admitted, request, accountScope).includes(requestId))) return request.model;
+  }
+  return null;
+}
+
 // Validate each line against the input actually paired with its custom_id, including
 // mixed Batch receipts where some items were fulfilled locally before submission.
-export function readSelectionWorkflowLine(packet, task, { form = null, waveId = null, baseDir = process.cwd() } = {}) {
+export function readSelectionWorkflowLine(packet, task, { form = null, waveId = null, baseDir = process.cwd(), receiptLedger = null } = {}) {
   const receipt = artifact(packet, 'receipt', baseDir);
   const outputSha = verifiedWorkflowReceipt(packet, receipt, baseDir);
   if (!outputSha) return null;
-  let input, result, requestId, options;
+  const accountScope = packet.account_scope ?? receipt.account_scope ?? 'openai-default';
+  let input, result, requestId, options, source, savedContext;
+  let native = null;
   if (packet.custom_id != null) {
     const id = packet.custom_id;
     const manifest = artifact(packet, 'manifest', baseDir);
@@ -80,26 +116,56 @@ export function readSelectionWorkflowLine(packet, task, { form = null, waveId = 
     const remote = receipt.reconciliation?.items?.filter(row => row.custom_id === id) ??
       [receipt.reconciliation?.by_custom_id?.[id]].filter(Boolean);
     if ((cached ? 1 : 0) + remote.length !== 1) return null;
-    requestId = (cached ?? remote[0]).workflow_request_id;
+    source = cached ?? remote[0];
+    requestId = source.workflow_request_id;
     result = cached?.reused_from_ledger === true ? cached.workflow_result :
       remote[0]?.usable === true ? remote[0].workflow_result : null;
+    const batch = readSavedWorkflowAttempt(receiptLedger, receipt.attempt_id);
+    if (batch?.batch_manifest_json) {
+      if (batch.account_scope !== accountScope) return null;
+      savedContext = JSON.parse(batch.batch_manifest_json).line_specs?.[id]?.workflow_context;
+    }
   } else {
     if (receipt.task !== task || receipt.status !== 'ready' || receipt.content_status !== 'usable') return null;
     input = artifact(packet, 'input', baseDir);
+    source = receipt;
     result = receipt.result;
     requestId = receipt.workflow_request_id ?? receipt.receipt?.logical_request_id;
     options = packet.options;
+    const spend = receipt.receipt;
+    if (spend?.logical_request_id && spend.logical_request_id !== requestId) return null;
+    if (receipt.attempt_id && spend?.attempt_id && receipt.attempt_id !== spend.attempt_id) return null;
+    native = readSavedWorkflowAttempt(receiptLedger, receipt.attempt_id ?? spend?.attempt_id);
+    if (native && (native.account_scope !== accountScope || native.logical_request_id !== requestId ||
+        native.status !== 'completed' || native.content_status !== 'usable' ||
+        !native.raw_receipt_json || sha256Hex(native.raw_receipt_json) !== native.raw_receipt_sha256)) return null;
   }
-  if (!input || !result || (form && !matchesForm(input, form)) || (waveId && input.wave_id !== waveId)) return null;
-  const prepared = prepareWorkflowTaskRequest(task, input, options);
-  if (requestId !== workflowLogicalRequestId(task, prepared.input, prepared.request, packet.account_scope) &&
-      (packet.custom_id != null || typeof requestId !== 'string' || !requestId.startsWith('cli-task-') ||
-       !legacyResponseRequestIds(task, prepared.input, prepared.request, packet.account_scope).includes(requestId))) return null;
+  if (!input || !result || typeof requestId !== 'string' || (form && !matchesForm(input, form)) ||
+      (waveId && input.wave_id !== waveId)) return null;
+  const idPrefix = requestId.startsWith('cli-task-') && packet.custom_id == null ? 'cli-task-' : 'wf:' + task + ':';
+  if (!requestId.startsWith(idPrefix) || !/^[0-9a-f]{64}$/.test(requestId.slice(idPrefix.length))) return null;
+
+  let model = native?.model ?? receipt.receipt?.model ?? receipt.model;
+  if (source.workflow_fact_sha256 != null) {
+    const expected = workflowFactDigest({ task, accountScope, inputSha256: sha256Hex(canonicalJson(input)), requestId, model, result });
+    if (expected !== source.workflow_fact_sha256) return null;
+  } else if (savedContext) {
+    if (savedContext.task !== task || savedContext.logical_request_id !== requestId ||
+        canonicalJson(savedContext.input) !== canonicalJson(freezeWorkflowTaskContext(task, input))) return null;
+  } else if (!hasAdmittedCardReceipt(receiptLedger, form, task, input, outputSha, accountScope)) {
+    const matchedModel = historicSubmissionModel(task, input, options, requestId, accountScope, packet.custom_id == null);
+    if (!matchedModel) return null;
+    model ??= matchedModel;
+  }
   // These receipts contain derived provenance fields. Recompute them from the
   // original input; only the actual provider schema belongs in the parser.
   const wire = result.output ?? wireFields(result, WORKFLOW_RESPONSES_TASKS[task].schema);
-  const model = receipt.receipt?.model ?? receipt.model ?? prepared.request.model;
-  return { input, result: parseWorkflowTaskResult(task, wire, input), receipt_sha256: outputSha, model };
+  const parsed = parseWorkflowTaskResult(task, wire, input);
+  if (native) {
+    const recorded = parseWorkflowTaskResult(task, JSON.parse(native.raw_receipt_json), input);
+    if (canonicalJson(recorded) !== canonicalJson(parsed)) return null;
+  }
+  return { input, result: parsed, receipt_sha256: outputSha, model };
 }
 
 export function boundContactSheets(packet, input, listings, receipt, baseDir, { allowMetadata = false } = {}) {
@@ -196,6 +262,19 @@ function selectedBids(line, entry) {
   return plan;
 }
 
+function woodOrMagneticFreight(entry, form) {
+  const candidate = entry.candidate ?? entry;
+  const physical = entry.form?.physical_spec ?? entry.physical_spec ?? candidate.physical_spec ?? {};
+  if ([entry, candidate, candidate.operations, form, physical].some(source =>
+    source?.is_wood_or_magnetic === true || source?.contains_magnets === true || source?.is_solid_wood === true)) return true;
+  // These are material and construction fields of the specification, independent of peer pricing.
+  const material = [physical.material, form?.grade_or_material].filter(Boolean).join(' ');
+  const construction = [material, physical.structure].filter(Boolean).join(' ').toLowerCase().replace(/[_-]+/g, ' ');
+  const actual = construction.replace(/\b(?:non\s*|without\s+)(?:magnets?|magnetic)\b|无磁|非磁性/g, '')
+    .replace(/\b(?:faux wood|wood (?:look|effect|grain))\b|仿木纹?/g, '');
+  return /\b(?:magnets?|magnetic|wood|wooden|hardwood|softwood|olivewood|walnut|solid (?:oak|maple|beech|pine|teak))\b|磁吸|磁铁|磁石|实木|原木/.test(actual);
+}
+
 export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_of_date ?? new Date().toISOString().slice(0, 10), registered = null, receiptLedger = null) {
   const proof = entry.selection_evidence ?? {};
   const main = readSelectionWorkflowLine(proof.main_purchase_entry, 'main-purchase-entry', { form, baseDir });
@@ -212,6 +291,7 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
   const leafPath = leafPathForPeer(target, listings, entry.sp_api_calibration_inputs?.catalogItemRaw);
   const ranking = readLeafRanking(entry, leafPath.at(-1), baseDir, registered, receiptLedger);
   return { main, bids: selectedBids(main, entry), demand, peers, listings, target_child_asin: target, leafPath,
+    is_wood_or_magnetic: woodOrMagneticFreight(entry, form),
     q31: Boolean(ranking), complete_leaf_count: ranking?.complete_count ?? null,
     cohort: leafCohort(entry, ranking, peers, asOfDate), ranking };
 }
@@ -238,12 +318,30 @@ function leafPathForPeer(target, listings, catalogRaw) {
     ? paths[0] : [];
 }
 
+// SellerSprite parameters that identify a leaf, shape its rows or project its response.
+// A populated condition outside this set narrows the sample and cannot establish full-leaf coverage.
+const LEAF_RANKING_FIELDS = new Set([
+  'node', 'nodeid', 'nodepath', 'nodepaths', 'nodeidpath', 'nodeidpaths', 'categoryid', 'categoryidexact',
+  'filtersub', 'page', 'pagenum', 'pagenumber', 'pagesize', 'size', 'order', 'orderfield', 'desc',
+  'marketplace', 'country', 'bestsellingvariant', 'listingsearch', 'islistingsearch', 'matchtype',
+  'searchtype', 'weightunit', 'datamode', 'datamonth', 'includefields', 'returnfields', 'showtype',
+  'requestid', 'billing', 'items',
+]);
+
+function populatedQueryCondition(value) {
+  if (Array.isArray(value)) return value.some(populatedQueryCondition);
+  if (isPlainObject(value)) return Object.values(value).some(populatedQueryCondition);
+  return value != null && (typeof value !== 'string' || value.trim() !== '');
+}
+
 function matchesFirstLeafPage(request, node, size) {
-  const paths = request.node_paths ?? request.nodePaths;
+  if (!isPlainObject(request) || Object.entries(request).some(([key, value]) =>
+    !LEAF_RANKING_FIELDS.has(key.toLowerCase().replaceAll('_', '')) && populatedQueryCondition(value))) return false;
+  const paths = request.node_paths ?? request.nodePaths ?? request.nodeIdPaths;
   const path = Array.isArray(paths) && paths.length === 1 ? paths[0] : null;
-  const requestedNode = request.node ?? request.nodeId ?? String(path ?? '').split(/[:/>]/).at(-1);
+  const requestedNode = request.node ?? request.nodeId ?? String(request.categoryId ?? request.nodeIdPath ?? path ?? '').split(/[:/>]/).at(-1);
   const cursor = request.page?.cursor;
-  const number = request.pageNum ?? request.page_number ?? (Number.isInteger(request.page) ? request.page : null);
+  const number = request.pageNum ?? request.page_num ?? request.page_number ?? (Number.isInteger(request.page) ? request.page : null);
   const first = number != null ? number === 1 : cursor === 0 || cursor === '0';
   const requestSize = request.pageSize ?? request.page_size ?? request.size ?? request.page?.size ?? size;
   return ['Y', true].includes(request.filterSub ?? request.filtersub) && String(requestedNode) === node &&
@@ -272,13 +370,14 @@ function readLeafRanking(entry, node, baseDir, registered, receiptLedger) {
       AND payload_sha256 IN (?, ?, ?)
   `).all(digest, bytes ? sha256Hex(bytes) : digest, bodyDigest)
     .map(row => JSON.parse(row.normalized_params_json)) : [];
-  const request = raw.request ?? body?.request ?? nativeRequests[0] ?? body;
-  if (![request, ...nativeRequests].every(query => matchesFirstLeafPage(query, node, page?.size))) return null;
-  const metadata = [raw, body, request, ...nativeRequests].filter(Boolean);
+  const queries = [raw.request, body?.request, ...nativeRequests].filter(Boolean);
+  if (!queries.length) queries.push(body);
+  if (!queries.every(query => matchesFirstLeafPage(query, node, page?.size))) return null;
+  const metadata = [raw, body, ...queries].filter(Boolean);
   const orderFields = metadata.flatMap(query => [query.order?.field, query.orderField, query.order_field, query.orderfield]
     .filter(field => field != null));
   if (!orderFields.length || orderFields.some(field => !['bsr', 'bsr_rank', 'rank', 'sub_bsr'].includes(field)) ||
-      metadata.some(query => query.order?.desc === true || String(query.order?.direction).toLowerCase() === 'desc')) return null;
+      metadata.some(query => query.desc === true || query.order?.desc === true || String(query.order?.direction).toLowerCase() === 'desc')) return null;
   const rankOf = row => row.subcategories?.find(category => String(category.code) === node)?.rank ??
     (String(row.current_bsr_node ?? row.leaf_node_id) === node ? row.current_bsr_rank ?? row.leaf_bsr_rank : null);
   const ranked = items.map(row => ({ row, rank: rankOf(row) }));
@@ -591,6 +690,7 @@ export function observedScenarioRecipes(proof, quotes, candidate) {
   const peers = [...new Map(wanted.map(row => [row.asin, row])).values()];
   return quotes.filter(verifiedSelectionQuote).flatMap(quote => peers.map(peer => ({
     id: quote.quote_id + '-' + peer.asin, quote_id: quote.quote_id, target_variant_asin: peer.asin,
+    is_wood_or_magnetic: proof.is_wood_or_magnetic,
     package_source: 'factory_quote', saleable_unit: candidate.economics?.saleable_unit ?? '1 complete set',
     evidence: proof.demand.evidence,
   })));

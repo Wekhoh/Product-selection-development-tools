@@ -1,5 +1,5 @@
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { finite, isPlainObject, nonemptyStr } from './utils/objects.mjs';
+import { finite } from './utils/objects.mjs';
 
 export function monthlySales(row) {
   const value = row?.units ?? row?.monthlySales ?? row?.sales ?? row?.units_30d?.value ?? row?.units_30d;
@@ -43,16 +43,13 @@ export function buildVerifiedComparableDemandMetric({
   let expectedCursor = 0;
   for (const [i, page] of normalizedPages.entries()) {
     const meta = page.page ?? page;
+    if (page.truncated === true || meta.truncated === true || !Array.isArray(page.items)) contiguous = false;
     const pageSort = meta.sort ?? page.sort ?? sort;
     if (pageSort !== 'monthly_sales_desc') descending = false;
     if (!Number.isSafeInteger(meta.cursor) || meta.cursor !== expectedCursor) contiguous = false;
     for (const row of page.items ?? []) {
       const sales = monthlySales(row);
-      if (sales == null) {
-        if (previousSales !== 0) descending = false;
-        previousSales = 0;
-        continue;
-      }
+      if (sales == null) continue;
       if (sales > previousSales) descending = false;
       previousSales = sales;
     }
@@ -63,9 +60,8 @@ export function buildVerifiedComparableDemandMetric({
   const last = normalizedPages.at(-1);
   const meta = last.page ?? last;
   const tail = monthlySales(last.items?.at(-1));
-  const complete = contiguous && descending && meta.truncated !== true && Array.isArray(last.items) &&
+  const paginationComplete = contiguous && descending &&
     (meta.hasMore === false || (tail != null && tail < BUSINESS_THRESHOLDS.comparable_demand_tail_stop_monthly_sales));
-  const hasUnfetchedMore = !complete;
 
   const excludedSet = new Set(excluded_asins.map(a => String(a || '').trim().toUpperCase()).filter(Boolean));
   const bestByParent = new Map();
@@ -73,6 +69,7 @@ export function buildVerifiedComparableDemandMetric({
   const comparableAsinsByParent = new Map();
   const variationsByParent = new Map();
   const repScopeMultiParents = new Set();
+  const unmeasuredParents = new Set();
   let excludedUnits = 0;
 
   for (const p of normalizedPages) {
@@ -81,12 +78,11 @@ export function buildVerifiedComparableDemandMetric({
       const asin = String(row?.asin ?? '').trim().toUpperCase();
       if (!asin) continue;
       const parentKey = String(row?.parent ?? row?.parentAsin ?? row?.parent_asin ?? asin).trim().toUpperCase() || asin;
-      const rawUnits = monthlySales(row);
-      const units = rawUnits ?? 0;
-      if (!finite(units) || units < 0) continue;
+      const units = monthlySales(row);
+      if (units == null) unmeasuredParents.add(parentKey);
       if (excludedSet.has(asin)) {
         excludedParents.add(parentKey);
-        excludedUnits += units;
+        excludedUnits = units != null && excludedUnits != null ? excludedUnits + units : null;
         continue;
       }
       if (row?.monthlySalesScope === 'representative_variant' && parentKey !== asin) {
@@ -102,8 +98,7 @@ export function buildVerifiedComparableDemandMetric({
         const prevVars = variationsByParent.get(parentKey) ?? 0;
         if (row.variations > prevVars) variationsByParent.set(parentKey, row.variations);
       }
-      const prev = bestByParent.get(parentKey) ?? 0;
-      if (units > prev) bestByParent.set(parentKey, units);
+      if (units != null) bestByParent.set(parentKey, Math.max(bestByParent.get(parentKey) ?? 0, units));
     }
   }
 
@@ -122,13 +117,15 @@ export function buildVerifiedComparableDemandMetric({
     }
   }
   const cleanNiche = String(niche || 'Comparable Niche Cohort').trim();
-  if (hasUnfetchedMore) {
+  const missingFamilySales = [...unmeasuredParents].some(parent => comparableAsinsByParent.has(parent));
+  const complete = paginationComplete && !missingFamilySales;
+  if (!complete) {
     return {
       value: null,
-      observed_partial_floor_units: highSum,
+      observed_partial_floor_units: lowSum,
       pagination_stopped_at_tail_floor: complete,
       excluded_non_comparable_units: excludedUnits,
-      incomplete_pagination: true,
+      incomplete_pagination: !paginationComplete,
       unit: 'units',
       grain: 'parent_units',
       window_days: 30,
@@ -139,7 +136,8 @@ export function buildVerifiedComparableDemandMetric({
       coverage_supported: false,
       deduplicated: true,
       supported: false,
-      reason: '缺少按月销降序、连续游标或合法末页的回执，当前只记录已查销量。',
+      reason: missingFamilySales ? '存活同款父体缺少销量，当前只记录已核实的销量下限。'
+        : '缺少完整的月销降序分页回执，当前只记录已核实的销量下限。',
       evidence,
     };
   }

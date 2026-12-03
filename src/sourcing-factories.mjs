@@ -84,19 +84,30 @@ export function factorySearchState(quotes, form, rankReceipt = null, asOf = null
     q.goods_first_order_promotion === 0 && (isQuoteBareGoods(q) || q.freight_first_order_promotion === 0) &&
     q.ui_readback_verified === true && q.actual_complete_sets >= BUSINESS_THRESHOLDS.min_order_units &&
     ['verified', 'superseded_uncompetitive'].includes(q.quote_status));
-  const keys = new Set(checked.map(resolveVerifiedFactoryKey).filter(Boolean));
-  const offerIds = new Set(checked.flatMap(q => JSON.parse(q.sku_lines_json).map(line => String(line.offer_id))));
+  // A factory can have several listings and the same listing can carry different factory aliases.
+  let factories = [];
+  for (const quote of checked) {
+    const key = resolveVerifiedFactoryKey(quote);
+    if (!key) continue;
+    const identifiers = new Set([`factory:${key}`]);
+    for (const line of JSON.parse(quote.sku_lines_json)) {
+      if (line.offer_id != null) identifiers.add(`offer:${line.offer_id}`);
+    }
+    const overlapping = factories.filter(factory => !factory.isDisjointFrom(identifiers));
+    factories = factories.filter(factory => !overlapping.includes(factory));
+    factories.push(overlapping.reduce((merged, factory) => merged.union(factory), identifiers));
+  }
   const scope = rankReceipt?.target_scope;
   const bound = scope?.form_id === form.form_id && scope.spec_version === form.spec_version &&
     scope.spec_sha256 === form.spec_sha256;
-  const exhausted = bound && keys.size === 1 && rankReceipt.contract === 'SearchOfferRanker1688' &&
+  const exhausted = bound && factories.length === 1 && rankReceipt.contract === 'SearchOfferRanker1688' &&
     rankReceipt.valid === true && rankReceipt.comparable_offers_exhausted === true &&
     Array.isArray(rankReceipt.ranked_offers) && soleComparableFactory(rankReceipt.ranked_offers, rankReceipt.search_pages) &&
     rankReceipt.ranked_offers.some(offer => offer.rank_tier === 'priority_complete_kit_factory' &&
-      keys.has(offer.canonical_factory_key) && offerIds.has(String(offer.offer_id)));
+      factories[0].has(`factory:${offer.canonical_factory_key}`) && factories[0].has(`offer:${offer.offer_id}`));
   return {
-    checked_factory_quotes_count: keys.size,
+    checked_factory_quotes_count: factories.length,
     comparable_offers_exhausted: exhausted,
-    needs_another_before_cost_kill: !exhausted && keys.size < BUSINESS_THRESHOLDS.min_1688_factories_before_cost_kill,
+    needs_another_before_cost_kill: !exhausted && factories.length < BUSINESS_THRESHOLDS.min_1688_factories_before_cost_kill,
   };
 }

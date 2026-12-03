@@ -104,8 +104,9 @@ export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inqui
 
   const crossing = candidate.selection_hold === 'crossing_30pct_interval' ||
     scored.effective_disposition === 'crossing_30pct_interval';
-  if (candidate.selection_hold === 'crossing_30pct_interval' ||
-      (crossing && !diagnosis && !inquiry && !candidate.design_figures_rule_skipped)) {
+  if (candidate.step5_research?.owner_requested && !inquiry) {
+    gaps.push('主人已点名深究，1688 问厂清单待生成。');
+  } else if (crossing && !diagnosis && !inquiry && !candidate.design_figures_rule_skipped) {
     skips.push('毛利跨 30% 待核 · 暂未跑差评/专利付费深挖');
   } else if (scored.qualification?.counts_toward_target || diagnosis || inquiry) {
     if (!diagnosis) gaps.push('缺少差评与退货原因核对。');

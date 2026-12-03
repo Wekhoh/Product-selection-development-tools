@@ -3,7 +3,7 @@ import { sourcingQuoteFromRow } from './sourcing-factories.mjs';
  * Phase 2 SQLite persistence store (Core 5 business objects + lead_form_links + queue_state).
  * Uses Node built-in node:sqlite (DatabaseSync) in WAL mode with short atomic transactions.
  */
-import { DatabaseSync } from 'node:sqlite';
+import { backup, DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
@@ -543,6 +543,19 @@ ${SOURCING_QUOTES_V2_COLUMNS}
 );
 
 CREATE INDEX IF NOT EXISTS idx_quotes_form ON sourcing_quotes_1688(form_id, quote_status);
+
+CREATE TABLE IF NOT EXISTS card_workflow_receipts (
+  form_id TEXT NOT NULL REFERENCES candidate_forms(form_id),
+  spec_version INTEGER NOT NULL,
+  spec_sha256 TEXT NOT NULL,
+  task TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  input_sha256 TEXT NOT NULL,
+  receipt_sha256 TEXT NOT NULL,
+  packet_json TEXT NOT NULL,
+  source_dir TEXT,
+  PRIMARY KEY(form_id, spec_version, spec_sha256, task, subject_id)
+);
 
 CREATE TABLE IF NOT EXISTS evaluations (
   evaluation_id TEXT PRIMARY KEY,
@@ -2755,7 +2768,9 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     }
     const pricingInputs = bindSourcingQuotePricingInputs(quote);
     if (pricingInputs.issue) throw new TypeError(pricingInputs.issue);
-    const orderPlan = verified.order_plan ? { ...verified.order_plan } : null;
+    // Keep the receipt and checkout observations even when this page cannot price a complete BOM.
+    const hasCheckoutEvidence = quote.vision_receipt_sha256 || quote.ui_readback;
+    const orderPlan = verified.order_plan || hasCheckoutEvidence ? { ...verified.order_plan } : null;
     if (orderPlan) {
       if (quote.vision_receipt_sha256) orderPlan.vision_receipt_sha256 = quote.vision_receipt_sha256;
       if (quote.vision_inspection) {
@@ -2789,7 +2804,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     const moqSets = quote.moq_sets ?? (skuLines.length > 0
       ? Math.max(100, ...skuLines.map(l => Math.ceil((l.moq_qty ?? 1) / l.qty_per_saleable_set)))
       : 100);
-    const actualSets = orderPlan ? orderPlan.allocated_sets : (quote.actual_sets ?? 100);
+    const actualSets = verified.order_plan?.allocated_sets ?? quote.actual_sets ?? 100;
     const actualCompleteSets = verifiedKitStatus ? orderPlan.actual_complete_sets : (quote.actual_complete_sets ?? 0);
     const quoteId = nonemptyStr(quote.quote_id) ? quote.quote_id.trim() : randomUUID();
     const specVersion = quote.spec_version ?? form.spec_version;
@@ -3204,6 +3219,29 @@ ${SOURCING_QUOTES_V2_COLUMNS}
 
   getEvaluationsForForm(formId) {
     return this.db.prepare('SELECT * FROM evaluations WHERE form_id = ? ORDER BY created_at ASC').all(formId).map(r => ({ ...r }));
+  }
+
+  getCardWorkflowReceipts(form) {
+    if (!this._hasTable('card_workflow_receipts')) return [];
+    return this.db.prepare(`SELECT task, subject_id, input_sha256, receipt_sha256, packet_json, source_dir
+      FROM card_workflow_receipts WHERE form_id=? AND spec_version=? AND spec_sha256=? ORDER BY task, subject_id`)
+      .all(form.form_id, form.spec_version, form.spec_sha256).map(({ packet_json, ...row }) => ({ ...row, packet: JSON.parse(packet_json) }));
+  }
+
+  recordCardWorkflowReceipts(form, records) {
+    this._withImmediateTx(() => {
+      const save = this.db.prepare(`INSERT INTO card_workflow_receipts
+        (form_id, spec_version, spec_sha256, task, subject_id, input_sha256, receipt_sha256, packet_json, source_dir)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(form_id, spec_version, spec_sha256, task, subject_id) DO UPDATE SET
+          input_sha256=excluded.input_sha256, receipt_sha256=excluded.receipt_sha256,
+          packet_json=excluded.packet_json, source_dir=excluded.source_dir`);
+      for (const record of records) {
+        const sourceDir = record.source_dir == null ? null : relative(process.cwd(), resolve(record.source_dir)) || '.';
+        save.run(form.form_id, form.spec_version, form.spec_sha256, record.task, record.subject_id,
+          record.input_sha256, record.receipt_sha256, JSON.stringify(record.packet), sourceDir);
+      }
+    });
   }
 
   appendEvaluationReviewNotes(evaluationId, notes) {
@@ -4286,4 +4324,18 @@ ${SOURCING_QUOTES_V2_COLUMNS}
 
 export function openSelectionStore(dbPath = ':memory:', options = {}) {
   return new SelectionStore(dbPath, options);
+}
+
+// Keep the named in-memory database alive while SQLite snapshots every committed
+// table, including data in the source WAL. Migrate only the private snapshot.
+export async function openSelectionPreviewStore(source) {
+  if (!source) return openSelectionStore(':memory:');
+  const address = 'file:selection-preview-' + randomUUID() + '?mode=memory&cache=shared';
+  const anchor = new DatabaseSync(address);
+  try {
+    await backup(source.db, address);
+    return openSelectionStore(address);
+  } finally {
+    anchor.close();
+  }
 }

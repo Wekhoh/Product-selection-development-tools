@@ -13,6 +13,7 @@ import { calculateEconomics, netReferral } from './economics.mjs';
 import { assertNoRawPii, containsSecretToken } from './contracts.mjs';
 import { analyzeMainstreamPriceBand } from './price-band.mjs';
 import { observedCategoryReturn } from './adapters/category-return.mjs';
+import { referralAtPublishedPrice, validateAndComputeOutOfTableRule2027 } from './rates/referral-schedules.mjs';
 import { collectPrimaryContainersForChecks } from './peer-comparability-rulings.mjs';
 import { assertNoVisuallyExcludedScenarios, deriveSelectionReference, finalizeSelectionEvidence, readSelectionEvidence, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
@@ -84,6 +85,29 @@ export {
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
+
+function categoryReferralAtPrice(calibration, rules, price, salesWindow) {
+  const observations = calibration.referral_observations ?? [];
+  const cents = amount => Math.round(amount * 100);
+  const exactFees = new Set(observations.filter(row => cents(row.price_usd) === cents(price)).map(row => row.referral_fee_usd));
+  if (exactFees.size === 1) return { fraction: Number(([...exactFees][0] / price).toFixed(6)) };
+  if (exactFees.size > 1) return { pending: true };
+  const reference = calibration.fee_calibration;
+  if (!finite(reference?.referral_fraction)) return null;
+  const rule = rules.find(record => record.effective_from <= salesWindow?.from &&
+    (!record.effective_through || record.effective_through >= salesWindow.through));
+  if (rule) {
+    const schedule = rule.referral_schedule;
+    if (!observations.every(row => cents(referralAtPublishedPrice(schedule, row.price_usd).referral_fee_usd) === cents(row.referral_fee_usd))) {
+      return { pending: true };
+    }
+    return { fraction: referralAtPublishedPrice(schedule, price).effective_rate, minimum: schedule.minimum_fee_usd };
+  }
+  const fraction = reference.referral_fraction;
+  if (observations.every(row => cents(row.price_usd * fraction) === cents(row.referral_fee_usd))) return { fraction };
+  // Different observed rates establish tiers, but do not establish an unpublished breakpoint.
+  return { pending: true };
+}
 const round2 = v => Number(v.toFixed(2));
 
 function readScenarioPrice(sc) {
@@ -287,8 +311,9 @@ export function resolveStage1QualitativeJudgments({
   });
   const comparedIds = new Set(visualCompareList.flatMap(v => designIds(v.patent_id)));
   const missingIds = [...requiredIds].filter(id => !comparedIds.has(id));
-  const visualCollisionHit = visualCompareList.find(v => v.verdict === 'high_similarity_eliminate' && v.applies_to_target_spec === true);
-  const unclearFigures = visualCompareList.filter(v => v.verdict === 'insufficient_figures_needs_check');
+  const unclearFigures = visualCompareList.filter(v => v.verdict === 'insufficient_figures_needs_check' || v.view_gaps?.length);
+  const visualCollisionHit = visualCompareList.find(v => !v.view_gaps?.length &&
+    v.verdict === 'high_similarity_eliminate' && v.applies_to_target_spec === true);
   const visualPartialHits = visualCompareList.filter(v => v.verdict === 'partial_similarity_verify_diff');
   const visualDistinctHits = visualCompareList.filter(v => v.verdict === 'distinct_appearance_low_risk');
   const formatVisualSummarySuffix = () => {
@@ -318,7 +343,7 @@ export function resolveStage1QualitativeJudgments({
   } else if (missingIds.length || unclearFigures.length) {
     const gaps = [
       ...(missingIds.length ? [`尚缺附图比对：${missingIds.join('、')}`] : []),
-      ...(unclearFigures.length ? [`附图不全或看不清：${unclearFigures.map(v => v.patent_id).join('、')}`] : []),
+      ...(unclearFigures.length ? [`专利附图或工厂实物视角待补：${unclearFigures.map(v => v.patent_id).join('、')}`] : []),
     ];
     specificRights = { anchor: null, prescreen_completed: false, sample_check_required: false, reason: gaps.join('；'), evidence };
   } else if (
@@ -1761,7 +1786,7 @@ export function ingestTrialSpecification(spec, profile, {
       !/(?:provenance|disagrees|conflicts|mismatch|smuggl|ui_readback|Cartesian|omitted|excluded_different_task|disjoint|Duplicate|unknown or expired quote_id|failed category_demand_report)/i.test(msg);
   };
 
-  const applySpApiCalibrationToScenario = (sc, spCal, rawFeesForLookup = null) => {
+  const applySpApiCalibrationToScenario = (sc, spCal, referralRules) => {
     if (!sc || typeof sc !== 'object' || !sc.cost_ledger || typeof sc.cost_ledger !== 'object') return;
     const isFactoryPkg = sc.package_source === 'factory_quote';
     const ledger = sc.cost_ledger;
@@ -1772,33 +1797,23 @@ export function ingestTrialSpecification(spec, profile, {
     if (!finite(netP) || netP <= 0) return;
 
     let mutated = false;
-    let effectiveFeeCal = spCal?.fee_calibration ?? null;
-    const initialCalBasePrice = finite(effectiveFeeCal?.total_price_usd)
-      ? effectiveFeeCal.total_price_usd
-      : effectiveFeeCal?.listing_price_usd;
-    if (rawFeesForLookup && (!effectiveFeeCal || !finite(initialCalBasePrice) || Math.round(netP * 100) !== Math.round(initialCalBasePrice * 100))) {
-      try {
-        const perScCal = extractSpApiFinalistCalibration({
-          asin: spCal?.asin ?? null,
-          price_usd: netP,
-          feesEstimateRaw: rawFeesForLookup,
-        });
-        if (perScCal.fee_calibration_status === 'verified' && perScCal.fee_calibration) {
-          effectiveFeeCal = perScCal.fee_calibration;
-        }
-      } catch { /* ignore */ }
-    }
-    const refFrac = effectiveFeeCal?.referral_fraction;
-    const calPrice = finite(effectiveFeeCal?.total_price_usd)
-      ? effectiveFeeCal.total_price_usd
-      : effectiveFeeCal?.listing_price_usd;
-    const priceMatchesCalibratedTier = !finite(calPrice) || Math.round(netP * 100) === Math.round(calPrice * 100);
-    if (finite(refFrac) && refFrac > 0 && refFrac < 1 && priceMatchesCalibratedTier) {
+    const referral = categoryReferralAtPrice(spCal, referralRules, netP, ledger.fee_context?.sales);
+    const refFrac = referral?.fraction;
+    if (referral?.pending) {
+      ledger.referral_terms = { ...ledger.referral_terms, referral_fraction: null };
+      for (const line of lines.filter(row => row.id === 'referral' || row.id === 'collection')) {
+        line.status = 'pending';
+        line.amount_usd = null;
+        line.basis = '已观察到不同档位佣金，尚缺本售价的官方费率。';
+      }
+      mutated = true;
+    } else if (finite(refFrac) && refFrac > 0 && refFrac < 1) {
       ledger.referral_terms = {
         refund_admin_fraction: 0.20,
         refund_admin_cap_usd: 5.00,
         minimum_referral_usd: 0.30,
         ...(ledger.referral_terms ?? {}),
+        ...(referral.minimum != null ? { minimum_referral_usd: referral.minimum } : {}),
         referral_fraction: refFrac,
       };
       const refLine = lines.find(l => l?.id === 'referral');
@@ -1809,6 +1824,7 @@ export function ingestTrialSpecification(spec, profile, {
           refund_fraction: finite(ledger.refund_fraction) ? ledger.refund_fraction : 0,
         });
         refLine.amount_usd = netRef.net_usd;
+        refLine.basis = `${Number((refFrac * 100).toFixed(4))}% 已核类目佣金，扣退款返还并计退款管理费。`;
         mutated = true;
       }
     }
@@ -2061,13 +2077,15 @@ export function ingestTrialSpecification(spec, profile, {
       }
       try {
         const recalc = calculateEconomics(ledger, { requireFeeBasis: false, profileRevision: effectiveRev });
-        if (recalc.margin !== null && sc.margin && typeof sc.margin === 'object') {
+        if (sc.calculation) sc.calculation = recalc;
+        if (sc.margin && typeof sc.margin === 'object') {
           sc.margin = { ...sc.margin, value: recalc.margin };
         }
-        if (recalc.contribution_usd !== null && sc.contribution_usd && typeof sc.contribution_usd === 'object') {
+        if (sc.contribution_usd && typeof sc.contribution_usd === 'object') {
           sc.contribution_usd = { ...sc.contribution_usd, value: recalc.contribution_usd };
         }
       } catch {
+        delete sc.calculation;
         delete sc.margin;
         delete sc.contribution_usd;
       }
@@ -2576,7 +2594,12 @@ export function ingestTrialSpecification(spec, profile, {
       }
 
       if (spCal.official_pkg || spCal.fee_calibration?.referral_fraction || mergedSpInputs.feesEstimateRaw) {
-        const rawFeesForLookup = mergedSpInputs.feesEstimateRaw ?? null;
+        const referralRules = entryCandPayloads.map(item => unwrapMcpEnvelope(item.payload ?? item))
+          .filter(original => original?.ok === true && original.command === 'rate-lookup' &&
+            original.mode === 'verified_rule_registered' && original.rule?.sp_api_verified === true &&
+            original.rule.comparable_asin === spCal.asin && original.rule.referral_schedule)
+          .map(original => validateAndComputeOutOfTableRule2027(original.rule).rule)
+          .sort((a, b) => b.effective_from.localeCompare(a.effective_from));
         for (const builderObj of [activeEvergreen2027, activePairedSeasonal]) {
           if (!builderObj) continue;
           if (spCal.official_pkg) {
@@ -2589,20 +2612,20 @@ export function ingestTrialSpecification(spec, profile, {
           const bScens = Array.isArray(builderObj.off_peak_scenarios) ? builderObj.off_peak_scenarios : builderObj.scenarios;
           if (Array.isArray(bScens)) {
             for (const sc of bScens) {
-              applySpApiCalibrationToScenario(sc, spCal, rawFeesForLookup);
+              applySpApiCalibrationToScenario(sc, spCal, referralRules);
             }
           }
         }
         if (Array.isArray(cand?.economics?.scenarios)) {
           for (const sc of cand.economics.scenarios) {
-            applySpApiCalibrationToScenario(sc, spCal, rawFeesForLookup);
+            applySpApiCalibrationToScenario(sc, spCal, referralRules);
           }
         }
         if (Array.isArray(cand?.economics?.operating_periods)) {
           for (const op of cand.economics.operating_periods) {
             if (Array.isArray(op?.scenarios)) {
               for (const sc of op.scenarios) {
-                applySpApiCalibrationToScenario(sc, spCal, rawFeesForLookup);
+                applySpApiCalibrationToScenario(sc, spCal, referralRules);
               }
             }
           }

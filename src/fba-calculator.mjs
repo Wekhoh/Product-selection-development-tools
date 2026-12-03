@@ -647,6 +647,43 @@ function normalizeExpectedComponentsList(raw) {
   return null;
 }
 
+// SKU quantities count the units a factory sells. The BOM counts their contents.
+export function saleableSetCoverageIssues(skuLines, expectedComponents) {
+  const issues = [];
+  const suppliedComponents = new Map();
+  const wholeSet = skuLines.length === 1 && skuLines[0]?.covers_full_saleable_set === true &&
+    skuLines[0].qty_per_saleable_set === 1;
+  for (const line of skuLines) {
+    if (line?.covers_full_saleable_set === true && !wholeSet) {
+      issues.push('A full saleable set must be one supplier SKU purchased once per set.');
+      continue;
+    }
+    const unitsPerOrderPack = line?.units_per_order_pack ?? 1;
+    if (!Number.isSafeInteger(unitsPerOrderPack) || unitsPerOrderPack < 1) {
+      issues.push('units_per_order_pack must be a positive integer.');
+      continue;
+    }
+    const packsPerSet = line?.qty_per_saleable_set;
+    if (!Number.isSafeInteger(packsPerSet) || packsPerSet < 1) continue;
+    const id = line.component_id ?? line.sku_id;
+    const pieces = BigInt(packsPerSet) * BigInt(unitsPerOrderPack);
+    suppliedComponents.set(id, (suppliedComponents.get(id) ?? 0n) + pieces);
+  }
+  for (const component of expectedComponents ?? []) {
+    const id = component?.component_id ?? component?.id;
+    const quantity = component?.qty_per_saleable_set;
+    if (typeof id !== 'string' || !id.trim() || !Number.isSafeInteger(quantity) || quantity < 1) {
+      issues.push('Each expected_component requires a component_id and positive integer qty_per_saleable_set.');
+      continue;
+    }
+    const supplied = suppliedComponents.get(id.trim()) ?? 0n;
+    if (!wholeSet && supplied < BigInt(quantity)) {
+      issues.push(`missing required saleable-set component "${id}" (needs qty_per_saleable_set=${quantity}, got ${supplied}).`);
+    }
+  }
+  return issues;
+}
+
 /**
  * Unified single-factory complete-kit adjudication shared by sourcing storage (`src/store.mjs`),
  * cost/fee validation (`src/fba-calculator.mjs`, `src/economics.mjs`), standalone scoring
@@ -784,19 +821,7 @@ export function evaluateSingleFactoryCompleteKit(source) {
     null;
   if (expectedComponents && expectedComponents.length > 0 && candidateSkuArrays.length > 0) {
     for (const skuLines of candidateSkuArrays) {
-      for (const comp of expectedComponents) {
-        if (!comp || typeof comp !== 'object') continue;
-        const compId = typeof comp.component_id === 'string' && comp.component_id.trim()
-          ? comp.component_id.trim()
-          : (typeof comp.id === 'string' && comp.id.trim() ? comp.id.trim() : null);
-        const reqQty = comp.qty_per_saleable_set;
-        if (!compId || !Number.isSafeInteger(reqQty) || reqQty < 1) continue;
-        const matched = skuLines.filter(l => l && typeof l === 'object' && (l.component_id ?? l.sku_id) === compId);
-        const coveredQty = matched.reduce((sum, l) => sum + (Number.isSafeInteger(l.qty_per_saleable_set) ? l.qty_per_saleable_set : 0), 0);
-        if (coveredQty < reqQty) {
-          reasons.add(`Missing required saleable-set component "${compId}" (needs qty_per_saleable_set=${reqQty}, got ${coveredQty}).`);
-        }
-      }
+      for (const issue of saleableSetCoverageIssues(skuLines, expectedComponents)) reasons.add(issue);
     }
   }
 
@@ -5377,7 +5402,10 @@ export function computeOrderPlan({
       ...(line.requires_cross_factory_packaging === true ? { requires_cross_factory_packaging: true } : {}),
       offer_id: line.offer_id ?? null,
       sku_id: line.sku_id ?? `sku-${index + 1}`,
-      quote_unit: line.quote_unit ?? 'piece',
+      quote_unit: line.quote_unit ?? line.sales_unit ?? 'piece',
+      ...(line.sales_unit != null ? { sales_unit: line.sales_unit } : {}),
+      ...(line.units_per_order_pack != null ? { units_per_order_pack: line.units_per_order_pack } : {}),
+      ...(line.covers_full_saleable_set === true ? { covers_full_saleable_set: true } : {}),
       qty_per_saleable_set: q,
       pack_multiple: p,
       moq_qty: m,
