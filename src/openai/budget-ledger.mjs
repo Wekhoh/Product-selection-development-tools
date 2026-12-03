@@ -4583,45 +4583,6 @@ export class OpenAiBudgetLedger {
     });
   }
 
-  recordBatchUploadedFileId(attemptId, uploadedFileId) {
-    this._assertWritable();
-    const cleanFileId = assertSafeShortLabel(uploadedFileId, 'uploadedFileId', 128);
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const existing = this.getAttemptById(attemptId);
-      if (!existing) {
-        throw new OpenAiBudgetError(`OpenAI batch attempt "${attemptId}" not found.`, {
-          code: 'ATTEMPT_NOT_FOUND',
-        });
-      }
-      if (existing.endpoint !== '/v1/batches') {
-        throw new OpenAiValidationError('recordBatchUploadedFileId is only valid on /v1/batches attempts.');
-      }
-      const prevManifest = existing.batch_manifest && typeof existing.batch_manifest === 'object'
-        ? existing.batch_manifest
-        : {};
-      if (prevManifest.uploaded_file_id && prevManifest.uploaded_file_id !== cleanFileId) {
-        throw new OpenAiBudgetError(
-          `Batch attempt "${existing.attempt_id}" already recorded uploaded_file_id "${prevManifest.uploaded_file_id}".`,
-          { code: 'BATCH_UPLOADED_FILE_ID_IMMUTABLE' },
-        );
-      }
-      const nextManifest = {
-        ...prevManifest,
-        input_file_id: cleanFileId,
-        uploaded_file_id: cleanFileId,
-      };
-      this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET batch_manifest_json = ?,
-            updated_at = ?
-        WHERE attempt_id = ?
-      `).run(serializeBatchManifest(nextManifest), now, existing.attempt_id);
-      return this.getAttemptById(existing.attempt_id);
-    });
-  }
-
   bindRecoveredWorkflowManifest(attemptId, original, rebuilt) {
     this._assertWritable();
     return this._withImmediateTx(() => {

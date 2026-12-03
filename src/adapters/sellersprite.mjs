@@ -21,16 +21,6 @@ export const ASIN_EXACT_RE = /^B0[A-Z0-9]{8}$/;
 export const ASIN_TOKEN_RE = /\bB0[A-Z0-9]{8}\b/g;
 const STRUCTURED_ASIN_KEY_RE = /^(?:asin|parent|parent_asin|parentAsin|child_asin|target_asin|variation_asin|IdValue)$/i;
 const STRUCTURED_ASIN_ARRAY_KEY_RE = /^(?:asins|asinList|top_asins|topAsins|variationAsins|childAsins)$/i;
-const DIRECT_PRICE_KEYS = [
-  'price',
-  'price_usd',
-  'list_price_usd',
-  'net_price_usd',
-  'keepa_90d_median_usd',
-  'historical_regular_price_usd',
-  'buyboxPrice',
-  'salePrice',
-];
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
 const round2 = v => Number(v.toFixed(2));

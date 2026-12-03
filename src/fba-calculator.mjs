@@ -147,10 +147,6 @@ const windowValid = validIsoWindow;
 const validWindow = validIsoWindow;
 const toRat = toBigRat;
 
-const CM_PER_INCH = 2.54;
-const KG_PER_LB = 0.45359237;
-const OZ_PER_LB = 16;
-
 /**
  * Resolve ongoing Coupon / Prime exclusive discount into a single net effective USD price
  * without double-deducting when price_usd is already supplied net.
@@ -989,7 +985,6 @@ export function storageMeets2027Floor(input, storageLine, storageMonths) {
 
 export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, requireRegularRepeatOrder = false, profileRevision = 59 } = {}) {
   const strictR57 = true;
-  const isR58 = true;
   const isR59 = (profileRevision ?? 59) >= 59 || profileRevision === 0;
   const context = input.fee_context;
   const sources = new Set(evidenceIds);
@@ -1001,7 +996,7 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
     ['sales', 'storage', 'inbound'].every(key => windowValid(context[key]));
   if (!validContext) add('context', 'missing_fee_context', 'US/USD, one package reference and explicit valid sales, storage and inbound date windows are required.');
   else {
-    if (isR58 && context.inbound.from > context.sales.through) {
+    if (context.inbound.from > context.sales.through) {
       add('context', 'operating_period_mismatch', 'The inbound plan window cannot start after the declared sales window ends.');
     }
     if (operatingMonths) {
@@ -1009,7 +1004,7 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
       const storageMonths = monthsIn(context.storage);
       const canonicalR59OffPeak = isR59 && isCanonical2027OffPeakWin(context.sales) && isCanonical2027OffPeakStorageWin(context.storage);
       const canonicalR59Peak = isR59 && isCanonical2027PeakWin(context.sales) && isCanonical2027PeakStorageWin(context.storage);
-      const yearMismatch = isR58 && !canonicalR59Peak && (
+      const yearMismatch = !canonicalR59Peak && (
         context.sales.from.slice(0, 4) !== context.sales.through.slice(0, 4) ||
         context.storage.from.slice(0, 4) !== context.storage.through.slice(0, 4) ||
         context.sales.from.slice(0, 4) !== context.storage.from.slice(0, 4)
@@ -1034,14 +1029,14 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
       }
     }
   }
-  const pkgResR58 = isR58 ? resolveUniquePackageByRef(input.packages, context?.package_ref) : { present: false, valid: true, pkg: null };
-  if (isR58 && pkgResR58.present && !pkgResR58.valid) {
+  const packageResolution = resolveUniquePackageByRef(input.packages, context?.package_ref);
+  if (packageResolution.present && !packageResolution.valid) {
     add('context', 'invalid_fee_basis', 'packages[] must have unique nonempty ids matching fee_context.package_ref.');
   }
-  const matchedPkgR58 = pkgResR58.pkg;
-  const ledgerApparelCheck = isR58 ? collectLedgerFlag(input, 'is_apparel_or_shoes', matchedPkgR58) : { present: false, valid: true, value: false };
-  const ledgerDgCheck = isR58 ? collectLedgerFlag(input, 'is_dangerous_goods', matchedPkgR58) : { present: false, valid: true, value: false };
-  const ledgerOverCheck = isR58 ? collectLedgerFlag(input, 'is_oversize', matchedPkgR58) : { present: false, valid: true, value: false };
+  const matchedPackage = packageResolution.pkg;
+  const ledgerApparelCheck = collectLedgerFlag(input, 'is_apparel_or_shoes', matchedPackage);
+  const ledgerDgCheck = collectLedgerFlag(input, 'is_dangerous_goods', matchedPackage);
+  const ledgerOverCheck = collectLedgerFlag(input, 'is_oversize', matchedPackage);
 
   const procLine = input.lines.find(line => line.id === 'procurement');
   const domLine = input.lines.find(line => line.id === 'domestic_freight');
@@ -1053,13 +1048,13 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
     ((domLine && domLine.status === 'not_applicable' && domLine.amount_usd === 0) ||
       (isBareGoodsLedgerDeclared && !domLine)),
   );
-  const validOrderUnits = value => isR58 ? (Number.isSafeInteger(value) && value >= 100) : value === 100;
-  const orderUnitsMismatch = isR58 && procLine && domLine && !isBareGoodsDomLine &&
+  const validOrderUnits = value => Number.isSafeInteger(value) && value >= 100;
+  const orderUnitsMismatch = procLine && domLine && !isBareGoodsDomLine &&
     procLine.status !== 'pending' && domLine.status !== 'pending' &&
     procLine.order_units !== domLine.order_units;
   let invalidSourceUnits = false;
   if (input.source_inputs && typeof input.source_inputs === 'object') {
-    const unitKeys = isR58 ? ['complete_saleable_sets', 'order_units'] : ['complete_saleable_sets'];
+    const unitKeys = ['complete_saleable_sets', 'order_units'];
     const presentSourceUnits = [];
     for (const k of unitKeys) {
       if (Object.hasOwn(input.source_inputs, k)) {
@@ -1071,7 +1066,7 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
     if (presentSourceUnits.length > 1 && presentSourceUnits.some(v => v !== presentSourceUnits[0])) {
       invalidSourceUnits = true;
     }
-    if (isR58 && presentSourceUnits.length > 0) {
+    if (presentSourceUnits.length > 0) {
       const sv = presentSourceUnits[0];
       if ((procLine && procLine.status !== 'pending' && sv !== procLine.order_units) ||
         (domLine && !isBareGoodsDomLine && domLine.status !== 'pending' && sv !== domLine.order_units)) {
@@ -1081,8 +1076,8 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
   }
   const invalidSourcePromo = input.source_inputs && Object.hasOwn(input.source_inputs, 'first_order_promotion') &&
     input.source_inputs.first_order_promotion !== false;
-  const skuResolution = isR58 ? resolveConsistentSkuLines(input, procLine) : { present: false, conflict: false, skuLines: undefined };
-  const skuCheck = isR58 && skuResolution.present && !skuResolution.conflict
+  const skuResolution = resolveConsistentSkuLines(input, procLine);
+  const skuCheck = skuResolution.present && !skuResolution.conflict
     ? validateSkuLinesR58(skuResolution.skuLines, procLine?.order_units, procLine?.amount_usd, [
       procLine?.fx_cny_per_usd, input.fx_cny_per_usd, input.source_inputs?.fx_cny_per_usd,
     ])
@@ -1102,7 +1097,7 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
   // Revision 58 physical return rate (distinct from refund_fraction when explicitly supplied).
   let rPhysical = input.refund_fraction;
   let invalidPhysicalReturn = false;
-  if (isR58 && input.physical_return_fraction !== undefined && input.physical_return_fraction !== null) {
+  if (input.physical_return_fraction !== undefined && input.physical_return_fraction !== null) {
     if (!finite(input.physical_return_fraction) || input.physical_return_fraction < 0 || input.physical_return_fraction >= 1) {
       invalidPhysicalReturn = true;
     } else {
@@ -1119,9 +1114,7 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
     } else if (strictR57 && (line.id === 'procurement' || (line.id === 'domestic_freight' && !isBareGoodsDomLine)) &&
       line.status !== 'pending' && (line.first_order_promotion !== false || !validOrderUnits(line.order_units) ||
         orderUnitsMismatch || invalidSourceUnits || invalidSourcePromo || invalidSkuLines)) {
-      add(line.id, 'domestic_quote_required', isR58
-        ? 'Revision 58 requires explicit integer order_units >= 100 (matching across procurement, domestic delivery, source_inputs, and any sku_lines[]) plus first_order_promotion: false.'
-        : 'Revision 57 requires explicit order_units: 100 and first_order_promotion: false on both regular repeat-order procurement and domestic delivery.');
+      add(line.id, 'domestic_quote_required', 'Revision 58 requires explicit integer order_units >= 100 (matching across procurement, domestic delivery, source_inputs, and any sku_lines[]) plus first_order_promotion: false.');
     }
     if (isR59 && line.id === 'headhaul' && line.status !== 'pending') {
       const rawHhSpecs = collectStructuredHeadhaulSpecs(line.cny_derivation, input.headhaul, input.source_inputs?.headhaul);
@@ -1131,7 +1124,6 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
           const effFx = rawHhSpec.fx ?? rawHhSpec.fx_cny_per_usd ?? input.fx_cny_per_usd ?? input.source_inputs?.fx_cny_per_usd;
           const effUnits = input.order_units ?? procLine?.order_units ?? rawHhSpec.order_units ?? null;
           const hhCalc = computeHeadhaulWithA4Rules(rawHhSpec, effFx, effUnits, {
-            isR58: true,
             isR59: true,
             steadyStateReplenishment: input.steady_state_replenishment,
           });
@@ -1160,13 +1152,13 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
         }
       }
     }
-    if (isR58 && line.id === 'returns_processing' && line.status !== 'pending') {
+    if (line.id === 'returns_processing' && line.status !== 'pending') {
       if (invalidPhysicalReturn) {
         add('returns_processing', 'invalid_return_rate', 'Supplied physical_return_fraction must be a finite fraction in [0, 1).');
       } else {
         const hasExemption = Boolean(line.exemption && typeof line.exemption === 'object' &&
           text(line.exemption.reason) && evidenced(line.exemption.evidence));
-        const wtCheck = resolveConsistentPkgWeightLb(matchedPkgR58);
+        const wtCheck = resolveConsistentPkgWeightLb(matchedPackage);
         const isApparel = ledgerApparelCheck.value === true;
         const isOfficial2027RetVersion = /^US-FBA-2027/i.test(String(line.fee_basis?.version ?? '').trim());
         const backdatedOfficial2027Ret = !isOfficial2027ScheduleWindowValid('returns_processing', line.fee_basis, isApparel);
@@ -1174,7 +1166,7 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
         const maxRetEnd = isR59 ? '2028-01-14' : '2027-12-31';
         const in2027RetSchedule = validContext && context.sales.from >= minRetStart && context.sales.through <= maxRetEnd;
         const verifiedPerRet = (!isApparel || isR59) && (in2027RetSchedule || isOfficial2027RetVersion)
-          ? lookupVerified2027PerReturnFee(matchedPkgR58, { isApparelOrShoes: isApparel, allowAll2027Tiers: isR59 })
+          ? lookupVerified2027PerReturnFee(matchedPackage, { isApparelOrShoes: isApparel, allowAll2027Tiers: isR59 })
           : null;
         const catCheck = resolveConsistentFeeCategory([line.fee_basis?.fee_category, line.fee_category, input.fee_category]);
         const verifiedCat = catCheck.valid && catCheck.present ? lookupVerified2027ReturnThreshold(catCheck.value) : null;
@@ -1186,7 +1178,7 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
           [line.fee_basis?.per_return_fee_usd, line.per_return_fee_usd, input.per_return_fee_usd],
           v => finite(v) && v > 0,
         );
-        if ((pkgResR58.present && !pkgResR58.valid) || !ledgerApparelCheck.valid || !ledgerDgCheck.valid || !ledgerOverCheck.valid ||
+        if ((packageResolution.present && !packageResolution.valid) || !ledgerApparelCheck.valid || !ledgerDgCheck.valid || !ledgerOverCheck.valid ||
           (wtCheck.present && !wtCheck.valid)) {
           add('returns_processing', 'returns_processing_required', 'Conflicting or invalid is_apparel_or_shoes, is_dangerous_goods, is_oversize, or package fields.');
         } else if (backdatedOfficial2027Ret) {
@@ -1246,7 +1238,7 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
       }
     }
     if (!Object.hasOwn(FEE_WINDOWS, line.id) || (line.id === 'other_applicable' && line.payee === 'external')) continue;
-    if (isR58 && line.id === 'fulfillment' && validContext && context.sales.through > '2027-10-14' &&
+    if (line.id === 'fulfillment' && validContext && context.sales.through > '2027-10-14' &&
       (line.status !== 'pending' || line.fee_basis?.status === 'published') &&
       hasProhibited2026PeakExtrapolation(line, input)) {
       add('fulfillment', 'prohibited_2026_peak_extrapolation', '2027 Q4 peak fulfillment fees cannot be estimated from 2026 peak uplifts; keep 2027 Q4 peak margin blank/pending until Amazon publishes official 2027 peak rates.');
@@ -1264,7 +1256,7 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
       add(line.id, 'invalid_fee_basis', 'A fee version, registered sources and valid effective dates are required; fulfillment needs a bounded published window.');
       continue;
     }
-    if (isR58 && !isOfficial2027ScheduleWindowValid(line.id, basis, ledgerApparelCheck.value === true)) {
+    if (!isOfficial2027ScheduleWindowValid(line.id, basis, ledgerApparelCheck.value === true)) {
       add(line.id, 'invalid_fee_basis', `${line.id}: declared dates on official 2027 schedule (${basis.version}) exceed its published effective window.`);
       continue;
     }
@@ -1280,12 +1272,12 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
       const targetMonthsForSeason = monthsIn(target);
       if (!Array.isArray(basis.months) || !basis.months.length ||
         basis.months.some(month => !Number.isInteger(month) || month < 1 || month > 12)) {
-        add(line.id, isR58 ? 'invalid_fee_basis' : 'fee_season_mismatch', `${line.id}: declared fee_basis.months must be a nonempty array of integers 1..12.`);
+        add(line.id, 'invalid_fee_basis', `${line.id}: declared fee_basis.months must be a nonempty array of integers 1..12.`);
       } else if (targetMonthsForSeason.some(month => !basis.months.includes(month))) {
         add(line.id, 'fee_season_mismatch', `${line.id}: the target months are not covered by the declared seasonal rate.`);
       }
     }
-    if (isR58 && line.id === 'fulfillment' && line.status !== 'pending') {
+    if (line.id === 'fulfillment' && line.status !== 'pending') {
       const pricingRes = resolveEffectivePricing(input);
       if (pricingRes.valid) {
         const bandOf = p => (p < 10 ? 'under_10' : p <= 50 ? '10_to_50' : 'over_50');
@@ -1307,33 +1299,31 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
         }
       }
     }
-    if (isR58 && line.id === 'storage' && !storageMeets2027Floor(input, line, monthsIn(target))) {
+    if (line.id === 'storage' && !storageMeets2027Floor(input, line, monthsIn(target))) {
       add('storage', 'fee_season_mismatch', 'storage: amount or rate violates the 2027 US unified monthly storage floor ($0.78 Jan–Sep / $2.40 Oct–Dec, >=45d average inventory).');
     }
   }
-  if (isR58) {
-    const headhaulLine = input.lines.find(l => l.id === 'headhaul');
-    if (headhaulLine && headhaulLine.amount_usd > 0 && !['pending', 'deferred'].includes(headhaulLine.status)) {
-      const hasBondExemption = Boolean(
-        headhaulLine.bond_exemption &&
-        typeof headhaulLine.bond_exemption === 'object' &&
-        text(headhaulLine.bond_exemption.reason) &&
-        evidenced(headhaulLine.bond_exemption.evidence),
-      );
-      const bondInHeadhaul = Array.isArray(headhaulLine.components) && headhaulLine.components.includes('carrier_bond');
-      const bondElsewherePositive = input.lines.some(
-        l => l &&
-          l.id !== 'headhaul' &&
-          l.id !== 'recovery_credit' &&
-          !['pending', 'deferred'].includes(l.status) &&
-          typeof l.amount_usd === 'number' &&
-          l.amount_usd > 0 &&
-          Array.isArray(l.components) &&
-          l.components.includes('carrier_bond'),
-      );
-      if (!bondInHeadhaul && !bondElsewherePositive && !hasBondExemption) {
-        add('headhaul', 'missing_carrier_bond', 'Revision 58 requires positive headhaul to include "carrier_bond" in components (or declare carrier_bond once in another positive cost line, never recovery_credit or negative credit, or supply an evidenced bond_exemption).');
-      }
+  const headhaulLine = input.lines.find(l => l.id === 'headhaul');
+  if (headhaulLine && headhaulLine.amount_usd > 0 && !['pending', 'deferred'].includes(headhaulLine.status)) {
+    const hasBondExemption = Boolean(
+      headhaulLine.bond_exemption &&
+      typeof headhaulLine.bond_exemption === 'object' &&
+      text(headhaulLine.bond_exemption.reason) &&
+      evidenced(headhaulLine.bond_exemption.evidence),
+    );
+    const bondInHeadhaul = Array.isArray(headhaulLine.components) && headhaulLine.components.includes('carrier_bond');
+    const bondElsewherePositive = input.lines.some(
+      l => l &&
+        l.id !== 'headhaul' &&
+        l.id !== 'recovery_credit' &&
+        !['pending', 'deferred'].includes(l.status) &&
+        typeof l.amount_usd === 'number' &&
+        l.amount_usd > 0 &&
+        Array.isArray(l.components) &&
+        l.components.includes('carrier_bond'),
+    );
+    if (!bondInHeadhaul && !bondElsewherePositive && !hasBondExemption) {
+      add('headhaul', 'missing_carrier_bond', 'Revision 58 requires positive headhaul to include "carrier_bond" in components (or declare carrier_bond once in another positive cost line, never recovery_credit or negative credit, or supply an evidenced bond_exemption).');
     }
   }
   return {
@@ -1506,7 +1496,6 @@ function totalsConsistentWithinDecimalPrecision(unitNum, countR, totalNum, total
  *  - Base rate + product surcharge + per-kg or per-shipment carrier bond
  */
 export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
-  isR58 = true,
   isR59 = false,
   steadyStateReplenishment = undefined,
 } = {}) {
@@ -1584,7 +1573,7 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
   const effectiveUnits = finite(orderUnits) && orderUnits > 0
     ? orderUnits
     : (finite(headhaul.order_units) && headhaul.order_units > 0 ? headhaul.order_units : null);
-  const needsUnits = !isR58 || hasShipmentBond || hasA4Extras || isR59;
+  const needsUnits = hasShipmentBond || hasA4Extras || isR59;
 
   const cartonCmRes = normalizeCartonDimensionsCm(carton_cm);
   if (cartonCmRes.present && !cartonCmRes.valid) {
@@ -2175,7 +2164,7 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
   return {
     amount_usd: roundBigRat(usdPerUnitR.n, usdPerUnitR.d, 10),
     exact_usd_rational: usdPerUnitR,
-    cny_derivation: isR58 ? cnyDerivation : null,
+    cny_derivation: cnyDerivation,
     ...(advisoryReplenishmentNote ? { advisory_replenishment_note: advisoryReplenishmentNote } : {}),
     a4_applied: {
       steady_state_replenishment: !applySmallBatchPenalties,
@@ -4399,7 +4388,6 @@ function estimateGate1AWithLandedCost({
       ? order_units
       : (finite(structuredHeadhaulObj.order_units) && structuredHeadhaulObj.order_units > 0 ? structuredHeadhaulObj.order_units : 100);
     const a4Res = computeHeadhaulWithA4Rules(structuredHeadhaulObj, fx_cny_per_usd, effOrderUnits, {
-      isR58: true,
       isR59: (profile_revision ?? 59) >= 59,
       steadyStateReplenishment: steady_state_replenishment,
     });
@@ -5326,44 +5314,6 @@ export function solveMinPriceForMargin2027({
 }
 
 /**
- * Exact negotiation shortlist check for all-scenarios-below-30% economic failures.
- * Drops the old 26.5% heuristic cutoff; uses exact max(0, floor*R - G) / C <= maxDiscountFraction.
- */
-export function computeNegotiationShortlist({
-  net_revenue_usd,
-  contribution_usd,
-  negotiable_cost_usd,
-  margin_floor = 0.30,
-  max_discount_fraction = 0.12,
-} = {}) {
-  if (!finite(net_revenue_usd) || net_revenue_usd <= 0 || !finite(contribution_usd) ||
-    !finite(negotiable_cost_usd) || negotiable_cost_usd <= 0 || !finite(margin_floor)) {
-    return { eligible: false, required_discount_fraction: null, gap_usd: null, reason: 'Valid positive net revenue, contribution, and negotiable cost are required.' };
-  }
-  // Exact BigInt rational comparison without premature rounding: max(0, floor*R - G) / C <= max_discount_fraction
-  const flRat = toRat(margin_floor);
-  const revRat = toRat(net_revenue_usd);
-  const contribRat = toRat(contribution_usd);
-  const targetGRat = { n: flRat.n * revRat.n, d: flRat.d * revRat.d };
-  const gapRat = { n: targetGRat.n * contribRat.d - contribRat.n * targetGRat.d, d: targetGRat.d * contribRat.d };
-  if (gapRat.n <= 0n) {
-    return { eligible: false, required_discount_fraction: 0, gap_usd: 0, reason: 'Scenario already meets or exceeds the margin floor.' };
-  }
-  const costRat = toRat(negotiable_cost_usd);
-  const maxDiscRat = toRat(max_discount_fraction);
-  const reqRat = { n: gapRat.n * costRat.d, d: gapRat.d * costRat.n };
-  const eligible = ratCmp(reqRat, maxDiscRat) <= 0;
-  const gapUsd = round(Number(gapRat.n) / Number(gapRat.d));
-  return {
-    eligible,
-    required_discount_fraction: round((Number(gapRat.n) / Number(gapRat.d)) / negotiable_cost_usd),
-    gap_usd: gapUsd,
-    negotiable_cost_usd: round(negotiable_cost_usd),
-    max_discount_fraction,
-  };
-}
-
-/**
  * Gate 1B deterministic carton/MOQ order planner for single-SKU or multi-SKU sku_lines[].
  * - No-remainder path (K <= lcm_cap and !allow_remainder):
  *     K = lcm_i(p_i / gcd(p_i, q_i)), S_min = max(min_sets, max_i ceil(m_i / q_i)),
@@ -5575,7 +5525,7 @@ function ceilBigRatDecimal(r, decimals = 8) {
 }
 
 /**
- * Packaging Down-Tier Rescuable Check (`packaging_redesign_shortlist`, peer-level with `negotiation_shortlist`).
+ * Packaging Down-Tier Rescuable Check (`packaging_redesign_shortlist`).
  * For a candidate about to be rejected (`margin < 30%`), checks whether:
  *   1) Compressing a SINGLE package side (`length`, `width`, or `height`) by `> 0 mm` and `<= 10 mm` (`1 cm`,
  *      exact rational `50/127 in`) crosses a discrete 2027 FBA size-tier, special-handling, or dimensional-fee boundary
