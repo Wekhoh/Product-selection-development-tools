@@ -59,6 +59,7 @@ import { extractSpApiFinalistCalibration, ingestTrialSpecification, mergeKeepaPa
 import { assertNoRawPii, containsSecretToken, sanitizeDiagnosticText, serializeRedactedResultBytes } from './contracts.mjs';
 import { LIFECYCLE_DEFERRAL_REASON, qualifyingPresentationSpecs } from './candidate-specification.mjs';
 import {
+  DEFAULT_CODEX_MODEL,
   DEFAULT_CODEX_SERVICE_TIER,
   MAX_CONTACT_SHEET_TILES,
   WORKFLOW_RESPONSES_TASKS,
@@ -87,6 +88,8 @@ import {
 } from './cli/batch-commands.mjs';
 import {
   assembleAndCommitLiveBatch,
+  isSelectionReceiptBatch,
+  prepareLiveBatch,
   preflightCandidateForPaidOpenAi,
 } from './live-assembly.mjs';
 
@@ -139,7 +142,7 @@ const USAGE = [
   '  openai-reconcile   --db <sqlite> [--legacy-budget <sqlite>] [--enable --confirm-auto-recharge-off --confirm-hard-limit | --disable] [--monthly-limit-cents <0..20000>] [--same-month-pending-buffer-cents <0..2000>] [--account-scope <scope>] [--attempt <id> --status <completed|failed_known|pending_recovery> --note <text> (--usage-cost-micros <n> | --posted-billed-cents <n> | --confirmed-zero-charge)]',
   '  luna-triage        --db <sqlite> --credential-file <json> --listings <listings.json> [--contact-sheet <png> ...] [--detail <low|high|auto>] --output <out.json>',
   '  luna-1688-rank     --db <sqlite> --credential-file <json> --input <offers.json> [--contact-sheet <png>] [--detail <low|high|auto>] [--max-factories <1..3>] --output <out.json>  (1688 搜索页 20-40 家源头厂排序，绝不淘汰候选品)',
-  '  fetch-patent-drawings --patent <USD...> --dir <output-dir> [--max-figures <1..6>] [--output <manifest.json>]  (无状态，拉取公开美国外观专利官方线条附图 PNG)',
+  '  fetch-patent-drawings --patent <USD...> --dir <output-dir> [--output <manifest.json>]  (拉取美国外观专利全部官方附图)',
   `  openai-task        --db <sqlite> --credential-file <json> --task <${Object.keys(WORKFLOW_RESPONSES_TASKS).join('|')}> --input <task.json> --output <out.json> [--patent-manifest <manifest.json>] [--background] [--progress-file <progress.json>] [--max-tool-calls <n>] [--delete-after]`,
   '  openai-cancel      --db <sqlite> --credential-file <json> --attempt <id> [--output <out.json>]',
   '  solve-min-price    --input <spec.json> [--output <out.json>]  (无状态，按 1688 成本算保底定价：求解美亚 30% 毛利最低零售价)',
@@ -154,10 +157,10 @@ const USAGE = [
   '  repair-evaluation-bindings --db <sqlite> --input <historical-report-index.json> [--profile <profile.json>] [--dry-run]  (按原始发布回执校正历史评估绑定)',
   '  sp-api-calibrate   --input <sp-api-bundle.json> [--output <out.json>]  (无状态，从只读 SP-API 终审回执提取官方包装尺寸、佣金比例与限售状态)',
   '  serve-report       --dir <report-dir> [--port <port>] [--check | --once]  (无状态，在 127.0.0.1 启动本地 HTML 报告渲染预览服务)',
-  '  redteam-review     --packet <packet.json> --output <review.json> [--effort <xhigh|max>] [--image <file>...] [--dry-run | --offline]  (未传 --dry-run/--offline 时调用本地订阅 codex exec)',
+  '  redteam-review     --packet <packet.json> --output <review.json> [--db <sqlite>] [--input <当前单卡原始回执.json>] [--effort <xhigh|max>] [--service-tier <default|ultrafast>] [--image <file>...] [--dry-run | --offline]',
   '  daily-batch        --db <sqlite> (--input <daily-batch.json> [--limit <n>] | --from-store [--limit <n>] [--pending-pool | --include-shown] [--dry-run]) [--profile <profile.json>] [--batch-id <id>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (日常第三方工具关键词/榜单主挖 + 社媒辅助 + 1688 源头厂批量入口，或按需从 SQLite 拉取未确认队列；支持滑块暂停续跑)',
   '  daily-batch        --db <sqlite> --recheck <reservoir-id> [--dry-run]  (把指定的已划掉规格重新排入待查蓄水池)',
-  '  single-product     --db <sqlite> --input <asin-or-post.json> [--profile <profile.json>] [--report-dir <dir>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (单品种子登记、Gate1A/1B/21项评分与 V4 报告导出；兼容别名 single-dive)',
+  '  single-product     --db <sqlite> --input <asin-or-post.json> [--rescan] [--profile <profile.json>] [--report-dir <dir>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (单品登记、实查和报告导出；--rescan 重新核对原件；兼容别名 single-dive)',
   '  reverse-1688       --db <sqlite> --input <1688-spec.json> [--profile <profile.json>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (按 1688 成本算保底定价：1688 源头厂裸货价测美亚 30% 保底零售价与深挖)',
   '  profit-check       --input <profit-spec.json> [--output <out.json>]  (无状态，快速 2027 淡季利润体检 + 非 SIPP 合并费 + <=10mm 改盒可救检测)',
   '  openai-recover     --db <sqlite> --credential-file <json> --attempt-id <id> (alias --attempt) [--task <task> --input <original.json> [--patent-manifest <manifest.json>]] [--output <out.json>]  (GET 恢复原请求，可重建后台任务回执)',
@@ -920,6 +923,44 @@ function checkOperatorPayload(value) {
   assertNoRawPii(value, 'operator data');
 }
 
+// Prepare live receipts in a private SQLite store. Reports and standalone reviews
+// can use the same current spec without importing forms or quotes into the owner's DB.
+function receiptDirectory(values, spec, path, testHooks) {
+  if (values['receipt-store-dir']) return resolve(values['receipt-store-dir']);
+  if (spec?.receipt_store_dir) return resolve(dirname(path), spec.receipt_store_dir);
+  return testHooks?.codexReceiptDir ?? testHooks?.reportOptions?.receiptStoreDir ?? null;
+}
+
+function prepareReceiptPreview(source, spec, path, profile, values, testHooks, { deferReview = false } = {}) {
+  const memory = openSelectionStore(':memory:');
+  try {
+    for (const entry of spec.candidates ?? []) {
+      const id = entry.form?.form_id ?? entry.candidate?.id ?? entry.id;
+      const form = id && source?.getCandidateForm(id);
+      if (!form) continue;
+      memory.upsertCandidateForm({ ...form, saleable_set_composition: JSON.parse(form.saleable_set_composition_json) },
+        { preserveExisting: true, restoreSpecification: true });
+      const decision = source.getCalibrationTrackingForForm(form.form_id, form.spec_version);
+      if (decision?.owner_decision_source === 'owner_confirmed') {
+        memory.upsertCalibrationTracking({ form_id: form.form_id, spec_version: form.spec_version,
+          owner_decision: decision.owner_decision, owner_decision_source: decision.owner_decision_source,
+          owner_decision_confirmed_at: decision.owner_decision_confirmed_at, system_verdict: decision.system_verdict });
+      }
+    }
+    for (const receipt of spec.discovery_source_receipts ?? []) {
+      const existing = source?.getAttempt(receipt.attempt_id);
+      if (!existing) continue;
+      memory.recordHistoricalAttempt({ ...existing, params: JSON.parse(existing.normalized_params_json),
+        source_ledger_ref: existing.source_ledger_ref ?? receipt.attempt_id });
+    }
+    return prepareLiveBatch({ store: memory, profile, spec, specBaseDir: dirname(path),
+      asOfDate: values['as-of'], batchId: values['batch-id'],
+      receiptStoreDir: receiptDirectory(values, spec, path, testHooks), testHooks, deferReview });
+  } finally {
+    memory.close();
+  }
+}
+
 function workflowSearchOptions(task, rawCap) {
   const maxToolCalls = parseOptionalNonNegSafeInt(rawCap, 'max-tool-calls');
   if (maxToolCalls === undefined) return {};
@@ -988,7 +1029,8 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       dataInputs.some(p => isSamePhysicalFileCli(p, credentialFile))) throw new Phase2CliError('凭据、输入与数据库需要各自独立的路径。');
   let input = inputPath && await readJsonFileSafe(inputPath, '任务输入文件');
   if (patentManifest) {
-    const bound = bindPatentDrawingManifest(input, await readJsonFileSafe(patentManifest, '专利附图清单'), patentManifest);
+    const bound = bindPatentDrawingManifest(input, await readJsonFileSafe(patentManifest, '专利附图清单'), patentManifest,
+      { historicalRecovery: Boolean(recoverTask) });
     input = bound.input;
     inputs.push(...bound.files);
   }
@@ -1279,12 +1321,14 @@ export async function runPhase2Cli(
           'download-output': { type: 'boolean' },
           'persist-file': { type: 'string' },
           'report-dir': { type: 'string' },
+          'receipt-store-dir': { type: 'string' },
           list: { type: 'boolean' },
           summary: { type: 'boolean' },
           'confirm-owner': { type: 'boolean' },
           'exclude-demo': { type: 'boolean' },
           'from-store': { type: 'boolean' },
           ...(command === 'daily-batch' ? { recheck: { type: 'string' } } : {}),
+          ...(['single-product', 'single-dive'].includes(command) ? { rescan: { type: 'boolean' } } : {}),
           limit: { type: 'string' },
           ...(command === 'selection-agent-loop' ? {
             'max-waves': { type: 'string' },
@@ -1322,15 +1366,28 @@ export async function runPhase2Cli(
       if (command === 'fetch-patent-drawings') {
         const patentId = requireOption(values.patent, 'patent');
         const outDir = resolve(requireOption(values.dir, 'dir'));
-        const maxFigures = values['max-figures'] !== undefined ? Number(values['max-figures']) : 3;
-        if (!Number.isInteger(maxFigures) || maxFigures < 1 || maxFigures > 6) {
-          throw new Phase2CliError('--max-figures 必须为 1..6 的整数。');
+        // Old invocations may still supply this hint. Every comparison receives all official views.
+        if (values['max-figures'] !== undefined &&
+            !(Number.isSafeInteger(Number(values['max-figures'])) && Number(values['max-figures']) > 0)) {
+          throw new Phase2CliError('--max-figures 必须为正整数。');
         }
-        const fetched = await fetchPublicUsDesignPatentDrawings(patentId, {
-          outputDir: outDir,
-          maxFigures,
-          ...(typeof testHooks?.fetchImpl === 'function' ? { fetchImpl: testHooks.fetchImpl } : {}),
-        });
+        let fetched;
+        try {
+          fetched = await fetchPublicUsDesignPatentDrawings(patentId, {
+            outputDir: outDir,
+            ...(typeof testHooks?.fetchImpl === 'function' ? { fetchImpl: testHooks.fetchImpl } : {}),
+          });
+        } catch (error) {
+          if (!error.view_gaps?.includes('official_patent_views')) throw error;
+          const gap = { ok: false, command, patent_id: error.patent_id, canonical_id: error.canonical_id,
+            patent_url: error.patent_url, legal_status_hint: error.legal_status_hint, drawing_set_complete: false,
+            figure_count: 0, figure_urls: [], figure_sha256s: [], saved_files: [], view_gaps: error.view_gaps };
+          const json = `${stringifyCliJson(gap)}\n`;
+          if (values.output) await writeSingleFileSafe(resolve(values.output), Buffer.from(json, 'utf8'), []);
+          streams.stdout.write(json);
+          streams.stderr.write(`${sanitizeDiagnosticText(error.message)}\n`);
+          return 2;
+        }
         const manifestOut = {
           ok: true,
           command,
@@ -1340,6 +1397,9 @@ export async function runPhase2Cli(
           legal_status_hint: fetched.legal_status_hint,
           figure_count: fetched.figure_urls.length,
           figure_urls: fetched.figure_urls,
+          figure_sha256s: fetched.figure_sha256s,
+          drawing_set_complete: true,
+          ...(fetched.pdf_url ? { pdf_url: fetched.pdf_url } : {}),
           saved_files: fetched.saved_paths.map(p => sanitizeCliDisplayPath(p)),
         };
         checkOperatorPayload(manifestOut);
@@ -1370,7 +1430,16 @@ export async function runPhase2Cli(
         const inputPath = resolve(requireOption(values.input, 'input'));
         const spec = await readJsonFileSafe(inputPath, '付费 OpenAI 预检输入文件');
         checkOperatorPayload(spec);
-        const items = Array.isArray(spec?.candidates) ? spec.candidates : [spec];
+        let items = Array.isArray(spec?.candidates) ? spec.candidates : [spec];
+        if (isSelectionReceiptBatch(spec)) {
+          const profile = await readJsonFileSafe(values.profile ?? DEFAULT_R59_PROFILE_PATH, '评分配置文件');
+          const source = values.db && values.db !== ':memory:' ? openSelectionStore(resolve(values.db), { readOnly: true }) : null;
+          try {
+            items = prepareReceiptPreview(source, spec, inputPath, profile, values, testHooks).boundBatch.candidates;
+          } finally {
+            source?.close();
+          }
+        }
         const results = items.map(item => preflightCandidateForPaidOpenAi(item));
         const out = {
           ok: true,
@@ -1796,7 +1865,7 @@ export async function runPhase2Cli(
         const isOffline = values.offline === true;
         const isDryRun = values['dry-run'] === true || isOffline;
         const mockExecutor = typeof testHooks?.codexMockExecutor === 'function' ? testHooks.codexMockExecutor : null;
-        const testReceiptDir = typeof testHooks?.codexReceiptDir === 'string' ? resolve(testHooks.codexReceiptDir) : undefined;
+        const testReceiptDir = receiptDirectory(values, null, packetPath, testHooks) ?? undefined;
         const codexBin = values['codex-bin'] ? values['codex-bin'].trim() : undefined;
         const protectedCodexPaths = [];
         if (codexBin && (codexBin.includes('/') || codexBin.includes('\\') || existsSync(resolve(codexBin)))) {
@@ -1831,98 +1900,59 @@ export async function runPhase2Cli(
         let boundFormSpecSha256 = values['form-spec-sha256'] ? values['form-spec-sha256'].trim() : undefined;
         let skipNonQualifyingReason = null;
         const optDbPaths = [];
-        if (values.db === ':memory:') {
-          if (!isDryRun && values.force !== true) {
-            skipNonQualifyingReason = '指定了空内存库 (--db :memory:)，无法核实候选形态当前规格已入围；按 Gate-4 仅复核入围卡片规则自动跳过（如需强制复核请传入 --force）。';
+        const sourcePath = values.db && values.db !== ':memory:' ? resolve(values.db) : null;
+        const rawInputPath = values.input ? resolve(values.input) : null;
+        if (sourcePath) optDbPaths.push(...sqlitePaths(sourcePath));
+        if (rawInputPath) optDbPaths.push(rawInputPath);
+        if (sourcePath && !existsSync(sourcePath)) throw new Phase2CliError('复核所指定的数据库不存在。');
+        const source = sourcePath ? openSelectionStore(sourcePath, { readOnly: true }) : null;
+        try {
+          const form = boundCandidateId && source?.getCandidateForm(boundCandidateId);
+          if (form?.spec_sha256 && boundFormSpecSha256 && boundFormSpecSha256 !== form.spec_sha256) {
+            throw new Phase2CliError('--form-spec-sha256 与当前入账规格不一致。');
           }
-        } else if (!values.db && !mockExecutor && !isDryRun && values.force !== true) {
-          skipNonQualifyingReason = '真实 Gate-4 复核必须绑定 --db 数据库核实当前规格已入围（如需无库强制复核请显式传入 --force）。';
-        } else if (values.db && values.db !== ':memory:') {
-          const absDb = resolve(values.db);
-          optDbPaths.push(absDb);
-          if (!existsSync(absDb)) {
-            if (!isDryRun && values.force !== true) {
-              skipNonQualifyingReason = `指定的数据库不存在，无法核实候选形态 "${boundCandidateId ?? 'unknown'}" 当前规格已入围；按 Gate-4 仅复核入围卡片规则自动跳过（如需强制复核请传入 --force）。`;
-            }
-          } else if (!boundCandidateId) {
-            if (!isDryRun && values.force !== true) {
-              skipNonQualifyingReason = '未提供候选形态 ID（candidate.subject_id 或 --form），无法在数据库中核实入围资格；按 Gate-4 规则自动跳过（如需强制复核请传入 --force）。';
-            }
-          } else {
-            const roStore = openSelectionStore(absDb, { readOnly: true });
-            try {
-              const dbForm = roStore.getCandidateForm(boundCandidateId);
-              if (!dbForm) {
-                if (!isDryRun && values.force !== true) {
-                  skipNonQualifyingReason = `数据库中不存在候选形态 "${boundCandidateId}" 的记录，按 Gate-4 仅复核入围卡片规则自动跳过；如需强制复核请传入 --force。`;
-                }
-              } else {
-                if (dbForm.spec_sha256 && boundFormSpecSha256 && boundFormSpecSha256 !== dbForm.spec_sha256) {
-                  throw new Phase2CliError(
-                    `--form-spec-sha256 与数据库中候选形态 "${sanitizeDiagnosticText(boundCandidateId)}" 的当前 spec_sha256 不一致。`,
-                  );
-                }
-                const specMatch = doesReviewPacketMatchDbFormSpec(packet, dbForm);
-                const pktDeclaredSha = specMatch.pktDeclaredSha;
-                const packetIsStaleVsDb = !specMatch.matches;
-                if (!isDryRun && values.force !== true) {
-                  const effLifecycle = dbForm.effective_lifecycle_status ?? dbForm.lifecycle_status;
-                  const NON_QUALIFYING_LIFECYCLES = new Set([
-                    'discovered',
-                    'gate1a_rejected',
-                    'gate1b_rejected',
-                    'gate1a_needs_verification',
-                    'gate1b_needs_verification',
-                    'gate1b_queued',
-                    'gate1b_pending',
-                    'gate1b_passed',
-                    'deferred',
-                    'private_mold_reserved',
-                  ]);
-                  if (NON_QUALIFYING_LIFECYCLES.has(effLifecycle)) {
-                    skipNonQualifyingReason = `候选形态 "${boundCandidateId}" 当前状态为 ${effLifecycle}（尚未完成终审入围），按 Gate-4 仅复核入围卡片规则自动跳过；如需强制复核请传入 --force。`;
-                  } else if (packetIsStaleVsDb) {
-                    skipNonQualifyingReason = `候选形态 "${boundCandidateId}" 的复核数据包与当前库规格不一致（原因=${specMatch.reason}，数据包件数=${specMatch.pktQty ?? '未知'}/材质=${specMatch.pktMaterial ?? '未知'} vs 当前库件数=${specMatch.dbQty ?? '未知'}/材质=${specMatch.dbMaterial ?? '未知'}），拒绝将当前 spec_sha256 加盖到旧版数据包；请按当前规格重新生成复核包。`;
-                  } else {
-                    const evalRows = roStore.getEvaluationsForForm(boundCandidateId);
-                    const matchingSpecEvalRows = evalRows.filter(r => {
-                      let rec = {};
-                      try { rec = JSON.parse(r.receipt_json || '{}'); } catch { rec = {}; }
-                      if (typeof rec.form_spec_sha256 === 'string' && rec.form_spec_sha256) {
-                        return rec.form_spec_sha256 === dbForm.spec_sha256;
-                      }
-                      if ((dbForm.spec_version ?? 1) > 1 && r.created_at && dbForm.updated_at && r.created_at < dbForm.updated_at) {
-                        return false;
-                      }
-                      return (dbForm.spec_version ?? 1) === 1;
-                    });
-                    if (matchingSpecEvalRows.length === 0) {
-                      skipNonQualifyingReason = `候选形态 "${boundCandidateId}" 当前规格（v${dbForm.spec_version ?? 1}）尚无终审评估记录，按 Gate-4 仅复核入围卡片规则自动跳过；如需强制复核请传入 --force。`;
-                    } else {
-                      const latestBundleSha = matchingSpecEvalRows[matchingSpecEvalRows.length - 1].evidence_bundle_sha256;
-                      const latestRows = matchingSpecEvalRows.filter(r => r.evidence_bundle_sha256 === latestBundleSha);
-                      const parsedQuals = latestRows.map(r => {
-                        try { return JSON.parse(r.qualification_json || '{}'); } catch { return {}; }
-                      });
-                      const anyQualifying = parsedQuals.some(q => q?.counts_toward_target === true);
-                      if (!anyQualifying) {
-                        const modeStr = parsedQuals[0]?.mode ?? 'non_qualifying';
-                        skipNonQualifyingReason = `候选形态 "${boundCandidateId}" 当前规格最新评估未入围（counts_toward_target=false, mode=${modeStr}），按 Gate-4 仅复核入围卡片规则自动跳过；如需强制复核请传入 --force。`;
-                      } else if (dbForm.spec_sha256) {
-                        boundFormSpecSha256 = dbForm.spec_sha256;
-                      }
-                    }
-                  }
-                } else if (dbForm.spec_sha256 && !packetIsStaleVsDb) {
-                  boundFormSpecSha256 = dbForm.spec_sha256;
-                } else if (packetIsStaleVsDb && pktDeclaredSha) {
-                  boundFormSpecSha256 = pktDeclaredSha;
-                }
+          const specMatch = form && doesReviewPacketMatchDbFormSpec(packet, form);
+          if (specMatch && !specMatch.matches) {
+            if (!isDryRun && !values.force) skipNonQualifyingReason = '复核包与数据库当前规格不一致，请重新生成。';
+            boundFormSpecSha256 = specMatch.pktDeclaredSha ?? boundFormSpecSha256;
+          } else if (form) boundFormSpecSha256 = form.spec_sha256;
+
+          if (!isDryRun && !values.force && !skipNonQualifyingReason) {
+            const lifecycle = form?.effective_lifecycle_status ?? form?.lifecycle_status;
+            if (['deferred', 'excluded', 'private_mold_reserved', 'gate1a_rejected', 'gate1b_rejected'].includes(lifecycle)) {
+              skipNonQualifyingReason = `当前入账规格处于 ${lifecycle}，跳过终审。`;
+            } else if (rawInputPath) {
+              const origin = await readJsonFileSafe(rawInputPath, '当前单卡证据包');
+              if (!isSelectionReceiptBatch(origin)) throw new Phase2CliError('--input 必须使用含原始回执的选品包。');
+              const profile = await readJsonFileSafe(values.profile ?? DEFAULT_R59_PROFILE_PATH, '评分配置文件');
+              const { boundBatch } = prepareReceiptPreview(source, origin, rawInputPath, profile, values, testHooks,
+                { deferReview: true });
+              const current = boundBatch.candidates.find(candidate => candidate.id === boundCandidateId);
+              if (!current || (form?.spec_sha256 && form.spec_sha256 !== current.spec_sha256) ||
+                  !doesReviewPacketMatchDbFormSpec(packet, current).matches) {
+                throw new Phase2CliError('--input 的规格与当前终审数据包不一致。');
               }
-            } finally {
-              roStore.close();
+              boundFormSpecSha256 = current.spec_sha256;
+              const scored = scoreBatch({ ...boundBatch, candidates: [current] }, profile).candidates[0];
+              if (!scored.qualification?.counts_toward_target) {
+                skipNonQualifyingReason = `当前原件重算后未入围，状态为 ${scored.effective_disposition}。`;
+              }
+            } else if (source || values.db || !mockExecutor) {
+              const rows = form ? source.getEvaluationsForForm(form.form_id).filter(row => {
+                const binding = JSON.parse(row.receipt_json || '{}').form_spec_sha256;
+                return binding ? binding === form.spec_sha256 : form.spec_version === 1;
+              }) : [];
+              if (!rows.length) {
+                throw new Phase2CliError('当前规格尚无可核实的入围评估。请用 --input 提供当批原始回执，按单卡规则计算本次资格。');
+              }
+              const latestBundle = rows.at(-1).evidence_bundle_sha256;
+              const qualifies = rows.some(row => row.evidence_bundle_sha256 === latestBundle &&
+                JSON.parse(row.qualification_json).counts_toward_target === true);
+              if (!qualifies) skipNonQualifyingReason = '当前规格的最新评估未入围，跳过终审。';
             }
           }
+        } finally {
+          source?.close();
         }
         const serviceTier = values['service-tier']?.trim() || DEFAULT_CODEX_SERVICE_TIER;
         const skippedForNonQualifying = Boolean(skipNonQualifyingReason);
@@ -1938,7 +1968,7 @@ export async function runPhase2Cli(
         let outSha;
         try {
           reviewEnvelope = await runCodexEvidenceReview(packet, {
-            ...(values.model ? { model: values.model.trim() } : {}),
+            model: values.model?.trim() || DEFAULT_CODEX_MODEL,
             reasoningEffort: effort,
             ...(serviceTier ? { serviceTier } : {}),
             ...(boundCandidateId ? { candidateId: boundCandidateId } : {}),
@@ -1974,6 +2004,7 @@ export async function runPhase2Cli(
           ...(reviewEnvelope.execution_provenance ? { execution_provenance: reviewEnvelope.execution_provenance } : {}),
           ...(reviewEnvelope.private_receipt_ref ? { private_receipt_ref: reviewEnvelope.private_receipt_ref } : {}),
           reviewer_label: reviewEnvelope.reviewer_label,
+          service_tier: reviewEnvelope.effective_service_tier ?? serviceTier,
           disposition_counts: reviewEnvelope.disposition_counts,
           output_path: sanitizeCliDisplayPath(outputPath),
           output_sha256: outSha,
@@ -2247,7 +2278,8 @@ export async function runPhase2Cli(
     const openReadOnly = (isReadOnlyCmd || (command === 'export-report' && existsSync(dbPath))) && dbPath !== ':memory:';
     const reconcileOnOpen = command === 'init' && values['reconcile-crashed'] === true;
 
-    let store = openSelectionStore(dbPath, {
+    const storePath = command === 'export-report' && !existsSync(dbPath) ? ':memory:' : dbPath;
+    let store = openSelectionStore(storePath, {
       readOnly: openReadOnly,
       reconcileOnOpen,
     });
@@ -2390,13 +2422,26 @@ export async function runPhase2Cli(
         }
         const discoveryBundle = discoveryPath ? await readJsonFileSafe(discoveryPath, '发现记录文件') : null;
         const manifest = discoveryBundle ? prepareDiscovery(discoveryBundle.pool, discoveryBundle.decisions) : null;
-        const withManifest = manifest ? attachDiscovery(batch, manifest) : structuredClone(batch);
+        const prepared = isSelectionReceiptBatch(batch) ? prepareReceiptPreview(store, batch, batchPath, profile, values, testHooks) : null;
+        if (!prepared) {
+          for (const card of batch.candidates ?? []) {
+            const saved = store._hasTable('evaluations') && card.id
+              ? store.getEvaluationsForForm(card.id).map(row => JSON.parse(row.receipt_json)) : [];
+            const receipts = saved.flatMap(receipt => [receipt, ...(receipt.batch_receipts ?? [])])
+              .filter(receipt => receipt.adjudicated_card_sha256);
+            if (!card.selection_checks && !batch.selection_ledger && !receipts.length) continue;
+            const digest = sha256Hex(canonicalJson(card));
+            if (!receipts.some(receipt => receipt.adjudicated_card_sha256 === digest)) {
+              throw new Phase2CliError('单卡与已入账的裁决不符，请用当版原始回执清单重新导出。');
+            }
+          }
+        }
+        const sourceBatch = prepared?.boundBatch ?? batch;
+        const withManifest = manifest ? attachDiscovery(sourceBatch, manifest) : structuredClone(sourceBatch);
         const { attachmentShasByCandidateId, exportImagePaths } = readExportReviewImages(withManifest, batchPath, values.image ?? []);
         const boundBatch = store._hasTable('raw_leads') && store._hasTable('lead_form_links')
           ? attachStoreDiscoveryProvenance(withManifest, store) : withManifest;
-        const testReceiptStoreDir = typeof testHooks?.codexReceiptDir === 'string'
-          ? resolve(testHooks.codexReceiptDir)
-          : (typeof testHooks?.reportOptions?.receiptStoreDir === 'string' ? resolve(testHooks.reportOptions.receiptStoreDir) : null);
+        const testReceiptStoreDir = receiptDirectory(values, batch, batchPath, testHooks);
         const allowTestDoubleReceipts = Boolean(
           testHooks?.allowTestDoubleReceipts === true || testHooks?.reportOptions?.allowTestDoubleReceipts === true,
         );
@@ -2417,7 +2462,7 @@ export async function runPhase2Cli(
           profile,
           manifest,
           expectedHtmlSha256: values['verify-html'] ?? null,
-          attachmentShasByCandidateId,
+          attachmentShasByCandidateId: prepared?.attachmentShasByCandidateId ?? attachmentShasByCandidateId,
           verifyReceiptFn: typeof testHooks?.verifyReceiptFn === 'function' ? testHooks.verifyReceiptFn : defaultVerifyReceiptFn,
         });
         const scoredResult = scoreBatch(boundBatch, profile);
@@ -2438,7 +2483,7 @@ export async function runPhase2Cli(
         const exported = await writeReportArtifacts(outputDir, {
           resultBytes,
           htmlBytes,
-          presentationSpecs: qualifyingPresentationSpecs(store, batch.candidates, scoredResult),
+          presentationSpecs: qualifyingPresentationSpecs(store, boundBatch.candidates, scoredResult),
           resultSha,
           htmlSha,
           summary: scoredResult.summary,
@@ -2769,7 +2814,8 @@ export async function runPhase2Cli(
           resumeSurface: values['resume-surface'],
           enrichBatchFn: enrichBatchAndResultFromStore,
           providers: testHooks?.selectionProviders,
-          receiptStoreDir: manifest.receipt_store_dir,
+          testHooks,
+          receiptStoreDir: receiptDirectory(values, manifest, inputPath, testHooks),
         });
         checkOperatorPayload(result);
         streams.stdout.write(stringifyCliJson(result) + '\n');
@@ -2800,6 +2846,7 @@ export async function runPhase2Cli(
           batchOutPath,
           batchId: values['batch-id'] ? values['batch-id'].trim() : null,
           asOfDate: values['as-of'] ? values['as-of'].trim() : null,
+          receiptStoreDir: receiptDirectory(values, spec, inputPath, testHooks), testHooks,
           enrichBatchFn: enrichBatchAndResultFromStore,
         });
         const out = {
@@ -2844,6 +2891,7 @@ export async function runPhase2Cli(
             writeReportArtifacts,
             enrichBatchAndResultFromStore,
             checkOperatorPayload,
+            sanitizeCliDisplayPath,
             stringifyCliJson,
             sqlitePaths,
           },

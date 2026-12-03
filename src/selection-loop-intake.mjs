@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { bindDiscoverySourceReceipts } from './live-assembly.mjs';
-import { parseStage1DecisionsResponses } from './openai/workflow-tasks.mjs';
+import { containsCompanionQuery } from './discovery.mjs';
+import { resolveChannelMeta } from './discovery-channels.mjs';
 import { boundContactSheets, readSelectionWorkflowLine } from './selection-evidence.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 
@@ -47,9 +48,6 @@ function observedRows(result, data) {
 }
 
 function readGate0Triage(packet, candidates, waveId, baseDir) {
-  if (Array.isArray(packet) || Array.isArray(packet.responses)) {
-    return parseStage1DecisionsResponses(candidates, packet.responses ?? packet);
-  }
   const input = readHandoff(packet.input_file ?? packet.input, baseDir, 'Luna Gate-0 输入');
   const receipt = readHandoff(packet.receipt_file ?? packet.receipt, baseDir, 'Luna Gate-0 回执');
   const listings = Array.isArray(input) ? input : (input.listings ?? input.candidates ?? input.items);
@@ -98,8 +96,9 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
     bindDiscoverySourceReceipts(store, sources, specBaseDir);
     const planInput = { wave_id: cursor.waveId, sources: wave.sources };
     for (const source of planInput.sources ?? []) {
-      const { data } = sourceArtifact(store, source.receipt_ref, sources, specBaseDir);
-      if (!containsLiteral(data, source.value))
+      const { data, row } = sourceArtifact(store, source.receipt_ref, sources, specBaseDir);
+      const flagship = resolveChannelMeta(source.channel_id).channel_id === 'flagship_companion_accessories';
+      if (row.provider !== source.provider || (flagship ? !containsCompanionQuery(data, source.value) : !containsLiteral(data, source.value)))
         throw new Error('Planner seed is absent from the recorded source: ' + source.source_id);
     }
     const packet = readHandoff(
@@ -215,17 +214,9 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
       for (const lead of leads)
         store.upsertRawLead({ ...lead, disposition: lead.gate0_status === 'allowed' ? 'product' : 'context' });
       for (const item of items) {
-        // New forms get registered when the current investigation supplies their physical specification.
-        if (item.form_id && !store.getCandidateForm(item.form_id)) {
-          const { form_id, target_spec_version, ...unlinked } = item;
-          store.reservoir.upsertReservoirItem({
-            ...unlinked,
-            proposed_form_id: form_id,
-            proposed_spec_version: target_spec_version,
-          });
-        } else {
-          store.reservoir.upsertReservoirItem(item);
-        }
+        // A source can suggest a form, but only an investigation can bind a saleable specification.
+        const { form_id, target_spec_version, ...lead } = item;
+        store.reservoir.upsertReservoirItem(lead);
       }
       journal.saveWave(cursor.waveId, exhausted ? 'exhausted' : 'complete', { plans, outcomes, plannerAttempt });
     });

@@ -16,11 +16,7 @@ import {
   isStructuredHeadhaulSpec,
   solveMinPriceForMargin2027,
 } from '../fba-calculator.mjs';
-import { replayBatchIntoStore } from '../history-import.mjs';
-import { qualifyingPresentationSpecs } from '../candidate-specification.mjs';
 import {
-  applyPeerComparabilityRulings,
-  attachGate1APriceCliffStress,
   buildAutoEarlyScreenScenariosFromGate1A,
   runPhase2Batch,
 } from '../pipeline.mjs';
@@ -28,12 +24,8 @@ import {
   auditDiscoveryCoverage,
   planDiscoveryBatch,
 } from '../discovery-channels.mjs';
-import { attachStoreDiscoveryProvenance } from '../discovery.mjs';
-import { scoreBatch } from '../scoring.mjs';
-import { renderReport } from '../report.mjs';
-import { attachAssemblyLedger } from '../selection-ledger.mjs';
-import { sanitizeWorkflowEvidence, serializeRedactedResultBytes } from '../contracts.mjs';
-import { ingestTrialSpecification } from '../raw-ingest.mjs';
+import { sanitizeWorkflowEvidence } from '../contracts.mjs';
+import { assembleAndCommitLiveBatch, isSelectionReceiptBatch, normalizeCanonical1688QuoteInput } from '../live-assembly.mjs';
 import { readOfferRankReceipt } from '../adapters/task-receipt.mjs';
 import {
   batchWorkflowTask, findBatchAttempt, workflowRequestsFromManifest,
@@ -382,7 +374,7 @@ export async function runDailyWorkflowBatchCommand({
     requireOption,
     readJsonFileSafe,
     writeSingleFileSafe,
-    writeReportArtifacts,
+    sanitizeCliDisplayPath,
     enrichBatchAndResultFromStore,
     checkOperatorPayload,
     stringifyCliJson,
@@ -511,42 +503,21 @@ export async function runDailyWorkflowBatchCommand({
     ? resolve(values['report-dir'])
     : (typeof spec.report_dir === 'string' && spec.report_dir.trim() ? resolve(dirname(inputPath), spec.report_dir.trim()) : null);
 
-  // Support raw-receipt trial specs directly in `single-product` (`ingest-trial -> replayBatchIntoStore -> V4 HTML report`)!
-  if ((command === 'single-product' || command === 'single-dive') && Array.isArray(spec.raw_receipt_files) && Array.isArray(spec.candidates)) {
-    if (spec.candidates.length !== 1) {
-      throw new Phase2CliError(`${command} 原始回执模式每次仅支持 1 个候选（当前 ${spec.candidates.length} 个）。`);
-    }
-    const ingestedOut = ingestTrialSpecification(spec, profile, {
-      baseDir: dirname(inputPath),
-      ledgerDbPath: dbPath !== ':memory:' ? dbPath : null,
-      allowSyntheticIds: values['allow-synthetic'] === true,
-    });
-    const ingestedBatch = ingestedOut.batch;
-    const replayOut = replayBatchIntoStore(store, { batch: ingestedBatch, profile });
-    let exported = null;
-    if (requestedReportDir) {
-      exported = await writeReportArtifacts(requestedReportDir, {
-        resultBytes: replayOut.result_bytes,
-        htmlBytes: replayOut.html_bytes,
-        presentationSpecs: replayOut.presentation_specs,
-        resultSha: replayOut.result_sha256,
-        htmlSha: replayOut.html_sha256,
-        summary: replayOut.summary,
-        profileRevision: profile.revision,
-        protectedInputPaths: [inputPath, profilePath, dbPath],
-      });
-    }
-    const outIngest = {
-      ok: true,
-      command,
-      mode: 'ingested_and_scored',
-      candidate_id: ingestedBatch.candidates[0]?.id ?? null,
-      result_sha256: replayOut.result_sha256,
-      html_sha256: replayOut.html_sha256,
-      evaluations_recorded: replayOut.evaluations_recorded,
-      summary: replayOut.summary,
-      ...(exported ? { exported } : {}),
-    };
+  const receiptBatch = isSelectionReceiptBatch(spec) ? spec : (spec.selection_evidence || spec.form?.form_id && spec.demand_pages)
+    ? { as_of_date: asOfDate, candidates: [spec] } : null;
+  if (receiptBatch && ['daily-batch', 'single-product', 'single-dive'].includes(command)) {
+    if (command !== 'daily-batch' && receiptBatch.candidates.length !== 1) throw new Phase2CliError('单品原始回执模式每次仅支持 1 个候选。');
+    const sourceBatch = command === 'daily-batch' && explicitLimit !== undefined
+      ? { ...receiptBatch, candidates: receiptBatch.candidates.slice(0, explicitLimit) } : receiptBatch;
+    const assembled = await assembleAndCommitLiveBatch({ store, dbPath, profile, specBaseDir: dirname(inputPath),
+      spec: sourceBatch, asOfDate, batchId: values['batch-id'] ?? spec.batch_id, reportDir: requestedReportDir,
+      receiptStoreDir: values['receipt-store-dir'] ? resolve(values['receipt-store-dir'])
+        : spec.receipt_store_dir ? resolve(dirname(inputPath), spec.receipt_store_dir)
+        : testHooks?.codexReceiptDir ?? testHooks?.receiptStoreDir, testHooks, enrichBatchFn: enrichBatchAndResultFromStore });
+    const outIngest = { ok: true, command, mode: 'ingested_and_scored', candidate_id: assembled.batch.candidates[0]?.id,
+      result_sha256: assembled.result_sha256, html_sha256: assembled.html_sha256, summary: assembled.scored.summary,
+      evaluations_recorded: assembled.scored.candidates.reduce((sum, card) => sum + (card.operating_periods?.length || 1), 0),
+      ...(requestedReportDir ? { exported: { report_dir: sanitizeCliDisplayPath(requestedReportDir), result_sha256: assembled.result_sha256, html_sha256: assembled.html_sha256 } } : {}) };
     checkOperatorPayload(outIngest);
     const jsonIngest = `${stringifyCliJson(outIngest)}\n`;
     if (values.output) {
@@ -554,6 +525,9 @@ export async function runDailyWorkflowBatchCommand({
     }
     streams.stdout.write(jsonIngest);
     return 0;
+  }
+  if (values.rescan) {
+    throw new Phase2CliError('--rescan 需要 --input 提供当前规格的原始回执清单，才能重新核验报价、同行、毛利和终审。');
   }
 
   const deriveFallbackFormId = rawItem => {
@@ -693,12 +667,13 @@ export async function runDailyWorkflowBatchCommand({
       return true;
     });
     if (quoteList.length > 0) {
-      store.recordSourcingQuotesBatch1688(quoteList.map(qObj => ({
-        ...qObj,
-        ...((profile.revision ?? 59) >= 59 ? { require_ui_readback: true } : {}),
-        form_id: upsertedForm.form_id,
-        spec_version: upsertedForm.spec_version,
-      })));
+      const normalized = quoteList.map(quote => ({
+        ...normalizeCanonical1688QuoteInput({ ...quote, form_id: upsertedForm.form_id,
+          expected_components: JSON.parse(upsertedForm.saleable_set_composition_json) },
+        { form: upsertedForm, baseDir: dirname(inputPath) }),
+        require_ui_readback: true, spec_version: upsertedForm.spec_version,
+      }));
+      store.recordSourcingQuotesBatch1688(normalized);
     }
 
     const resolvedG1aScenarios = Array.isArray(rawItem.gate1a_scenarios) && rawItem.gate1a_scenarios.length > 0
@@ -716,7 +691,6 @@ export async function runDailyWorkflowBatchCommand({
                   strong_date_dependency: rawItem.strong_date_dependency === true ? true : false,
                 })
               : null));
-    const researchPayload = rawItem.research_out ?? (rawItem.scored_batch ? { batch: rawItem.scored_batch } : null);
     const simCaptcha = rawItem.simulate_1688_captcha === true;
 
     return {
@@ -729,9 +703,6 @@ export async function runDailyWorkflowBatchCommand({
       ...(earlyScens && !rawItem.early_screen_builder ? { early_screen_builder: () => earlyScens } : {}),
       ...(simCaptcha && !rawItem.sourcing_executor
         ? { sourcing_executor: async () => ({ status: 'captcha_triggered', reason: rawItem.captcha_reason ?? '1688 slider verification appeared' }) }
-        : {}),
-      ...(researchPayload && !rawItem.deep_research_executor
-        ? { deep_research_executor: async () => researchPayload }
         : {}),
     };
   };
@@ -955,13 +926,21 @@ export async function runDailyWorkflowBatchCommand({
   const selectedRawItems = command === 'daily-batch' && explicitLimit !== undefined
     ? rawItems.slice(0, explicitLimit)
     : rawItems;
+  if (selectedRawItems.some(item => item?.scored_batch != null || item?.research_out != null ||
+      item?.objective_candidate != null || item?.deep_research_executor != null)) {
+    throw new Phase2CliError('当前规格评分和研究结论需要原始回执。请用 --input 提供选品原件清单。');
+  }
+  if (requestedReportDir) {
+    throw new Phase2CliError('生成本规格报告需要原始回执清单，请通过 --input 指定。');
+  }
   const hydratedItems = selectedRawItems.map(hydrateWorkflowItem);
 
   // Bare seed registration mode on `single-product` (e.g. `{"asin":"B0SYNV400D"}` before SP-API/SellerSprite Gate 1A scenarios are attached):
   if (
     (command === 'single-product' || command === 'single-dive') &&
     !Array.isArray(hydratedItems[0].gate1a_scenarios) &&
-    !hydratedItems[0].deep_research_executor &&
+    !hydratedItems[0].deep_research_executor && !testHooks?.deepResearchExecutor &&
+    !values.rescan && !hydratedItems[0].existing_quotes?.length &&
     !store.getCandidateForm(hydratedItems[0].form.form_id)?.gate1a_result_json
   ) {
     const seedItem = hydratedItems[0];
@@ -1017,208 +996,11 @@ export async function runDailyWorkflowBatchCommand({
     as_of_date: asOfDate,
     sourcing_executor: testHooks?.sourcingExecutor ?? null,
     deep_research_executor: testHooks?.deepResearchExecutor ?? null,
+    preliminary_only: typeof testHooks?.deepResearchExecutor !== 'function',
     openai_hooks: testHooks?.openaiHooks ?? null,
-    resume_skip_completed: spec.resume_skip_completed !== false,
+    resume_skip_completed: !values.rescan && spec.resume_skip_completed !== false,
     batch_id: batchIdOpt,
   });
-  let singleExportedReport = null;
-  if ((command === 'single-product' || command === 'single-dive') && requestedReportDir) {
-    const singleBatchSrc = hydratedItems[0]?.scored_batch ?? hydratedItems[0]?.research_out?.batch ?? null;
-    if (singleBatchSrc && Array.isArray(singleBatchSrc.candidates) && singleBatchSrc.candidates.length > 0) {
-      const exportBatch = structuredClone(singleBatchSrc);
-      const singleFormId = hydratedItems[0]?.form?.form_id ?? null;
-      const singleFormRow = singleFormId ? store.getCandidateForm(singleFormId) : null;
-      const singleGate1a = singleFormRow?.gate1a_result_json ? JSON.parse(singleFormRow.gate1a_result_json) : null;
-      const singleGate1b = singleFormRow?.gate1b_result_json ? JSON.parse(singleFormRow.gate1b_result_json) : null;
-      const batchGate1a = Array.isArray(batchReport?.gate1a)
-        ? batchReport.gate1a.find(g => g?.form_id === singleFormId) ?? null
-        : null;
-      const effLifecycle = singleFormRow?.effective_lifecycle_status ?? singleFormRow?.lifecycle_status ?? null;
-      const workflowStoppedNonEvaluated = Boolean(
-        singleFormRow && effLifecycle && effLifecycle !== 'evaluated',
-      );
-      if (singleFormRow) {
-        const cIdx = exportBatch.candidates.findIndex(c => c?.id === singleFormId);
-        if (cIdx >= 0) {
-          let cObj = exportBatch.candidates[cIdx];
-          attachGate1APriceCliffStress(cObj, singleGate1a);
-          if (singleFormRow.spec_sha256) cObj.spec_sha256 = singleFormRow.spec_sha256;
-          if (Number.isInteger(singleFormRow.spec_version) && singleFormRow.spec_version > 0) {
-            cObj.spec_version = singleFormRow.spec_version;
-          }
-          if (workflowStoppedNonEvaluated) {
-            if (!Array.isArray(cObj.evidence) || cObj.evidence.length === 0) {
-              cObj.evidence = [{
-                id: 'sqlite-workflow-ruling',
-                source: 'SQLite candidate_forms workflow ruling',
-                observed_at: (singleFormRow.updated_at ?? asOfDate).slice(0, 10),
-              }];
-            }
-            const evId = cObj.evidence[0].id;
-            if (singleGate1a?.specific_rights_conflict_proven === true || batchGate1a?.specific_rights_conflict_proven === true) {
-              cObj.judgments = {
-                ...(cObj.judgments && typeof cObj.judgments === 'object' ? cObj.judgments : {}),
-                specific_design_rights: {
-                  ...(cObj.judgments?.specific_design_rights && typeof cObj.judgments.specific_design_rights === 'object'
-                    ? cObj.judgments.specific_design_rights
-                    : {}),
-                  proven_conflict: true,
-                  reason: singleGate1a?.reason ?? batchGate1a?.reason ?? 'Confirmed specific rights conflict in Gate 1A workflow ruling.',
-                },
-              };
-            } else if (effLifecycle === 'deferred') {
-              cObj.screening = {
-                ...(cObj.screening && typeof cObj.screening === 'object' ? cObj.screening : {}),
-                strong_date_dependency: {
-                  value: true,
-                  unit: 'boolean',
-                  evidence: [evId],
-                  reason: 'Deferred in workflow ruling.',
-                },
-              };
-            } else if (singleGate1a?.prohibited === true || batchGate1a?.prohibited === true) {
-              cObj.judgments = {
-                ...(cObj.judgments && typeof cObj.judgments === 'object' ? cObj.judgments : {}),
-                applicable_public_requirements: {
-                  ...(cObj.judgments?.applicable_public_requirements && typeof cObj.judgments.applicable_public_requirements === 'object'
-                    ? cObj.judgments.applicable_public_requirements
-                    : {}),
-                  proven_conflict: true,
-                  reason: singleGate1a?.reason ?? 'Stopped by Gate 1A statutory/category prohibition.',
-                  evidence: [evId],
-                },
-              };
-            }
-            exportBatch.candidates[cIdx] = cObj;
-          }
-          if (Array.isArray(hydratedItems[0]?.peer_comparability_rulings) && hydratedItems[0].peer_comparability_rulings.length > 0) {
-            cObj = applyPeerComparabilityRulings(cObj, hydratedItems[0].peer_comparability_rulings, {
-              currentSpecSha: singleFormRow.spec_sha256,
-              currentSpecVersion: singleFormRow.spec_version,
-            });
-            exportBatch.candidates[cIdx] = cObj;
-          }
-        }
-      }
-      const boundSingleBatch = attachStoreDiscoveryProvenance(exportBatch, store);
-      const { notesByFormId, storedPackagingShortlist } = enrichBatchAndResultFromStore(boundSingleBatch, store, {
-        profileRevision: profile.revision,
-        profile,
-      });
-      const scoredSingle = scoreBatch(boundSingleBatch, profile);
-      if (workflowStoppedNonEvaluated && Array.isArray(scoredSingle.candidates)) {
-        const targetQueue = effLifecycle === 'private_mold_reserved'
-          ? 'pending'
-          : (['gate1a_rejected', 'gate1b_rejected', 'excluded'].includes(effLifecycle)
-            ? 'excluded'
-            : (effLifecycle === 'deferred' ? 'deferred' : 'pending'));
-        const targetDisposition = effLifecycle === 'private_mold_reserved'
-          ? 'private_mold_reserved'
-          : (targetQueue === 'excluded'
-            ? 'hard_excluded'
-            : (targetQueue === 'deferred' ? 'deferred' : 'pending_evidence'));
-        let mutated = false;
-        for (const sc of scoredSingle.candidates) {
-          const needsWorkflowOverride =
-            (sc.candidate_id ?? sc.id) === singleFormId &&
-            (sc.qualification?.counts_toward_target === true || sc.queue !== targetQueue || sc.effective_disposition !== targetDisposition);
-          if (needsWorkflowOverride) {
-            sc.queue = targetQueue;
-            sc.effective_disposition = targetDisposition;
-            sc.qualification = {
-              ...(sc.qualification ?? {}),
-              counts_toward_target: false,
-              mode: effLifecycle === 'private_mold_reserved' ? 'private_mold_reserved' : 'workflow_stopped_non_qualifying',
-              blocked_by_workflow_lifecycle: effLifecycle,
-              workflow_stop_reason: singleGate1b?.reason ?? singleGate1a?.reason ?? `Workflow lifecycle is "${effLifecycle}" (not evaluated).`,
-            };
-            mutated = true;
-          }
-        }
-        if (mutated) {
-          const cands = scoredSingle.candidates;
-          const comparableCands = cands.filter(c => c.queue === 'comparable');
-          const pendingCands = cands.filter(c => c.queue === 'pending');
-          const deferredCands = cands.filter(c => c.queue === 'deferred');
-          const excludedCands = cands.filter(c => c.queue === 'excluded');
-          const seasonalCands = cands.filter(c => c.queue === 'seasonal_review');
-          const seasonalEligibleCands = seasonalCands.filter(c => c.qualification?.counts_toward_target === true);
-          const allSamplePendingCount = cands.filter(
-            r => r.qualification?.counts_toward_target === true &&
-              (r.qualification?.mode === 'sample_pending_qualifying' || r.qualification?.mode === 'seasonal_sample_pending_qualifying'),
-          ).length;
-          const prevSummary = scoredSingle.summary && typeof scoredSingle.summary === 'object' ? scoredSingle.summary : {};
-          const {
-            sample_pending_qualifying: _dropSamplePending,
-            seasonal_review: _dropSeasonalReview,
-            seasonal_eligible: _dropSeasonalEligible,
-            ...restPrevSummary
-          } = prevSummary;
-          scoredSingle.summary = {
-            ...restPrevSummary,
-            candidates: cands.length,
-            complete: comparableCands.length,
-            complete_points: comparableCands.filter(r => r.total !== null).length,
-            complete_ranges: comparableCands.filter(r => r.total === null).length,
-            all_items_supported: cands.filter(r => r.scoring_complete).length,
-            partial: cands.filter(r => r.queue !== 'seasonal_review' && !r.scoring_complete).length,
-            pending: pendingCands.length,
-            deferred: deferredCands.length,
-            excluded: excludedCands.length,
-            ...(seasonalCands.length > 0 || Object.hasOwn(prevSummary, 'seasonal_review')
-              ? { seasonal_review: seasonalCands.length, seasonal_eligible: seasonalEligibleCands.length }
-              : {}),
-            qualifying: cands.filter(r => r.qualification?.counts_toward_target === true).length,
-            ...(allSamplePendingCount > 0 ? { sample_pending_qualifying: allSamplePendingCount } : {}),
-            dispositions: {
-              full_annual_qualifying: cands.filter(c => c.effective_disposition === 'full_annual_qualifying').length,
-              seasonal_off_peak_qualifying: cands.filter(c => c.effective_disposition === 'seasonal_off_peak_qualifying').length,
-              crossing_30pct_interval: cands.filter(c => c.effective_disposition === 'crossing_30pct_interval').length,
-              pending_evidence: cands.filter(c => c.effective_disposition === 'pending_evidence').length,
-              private_mold_reserved: cands.filter(c => c.effective_disposition === 'private_mold_reserved').length,
-              deferred: cands.filter(c => c.effective_disposition === 'deferred').length,
-              hard_excluded: cands.filter(c => c.effective_disposition === 'hard_excluded').length,
-            },
-          };
-          scoredSingle.queues = {
-            comparable: comparableCands,
-            pending: pendingCands,
-            deferred: deferredCands,
-            excluded: excludedCands,
-            ...(seasonalCands.length > 0 || scoredSingle.queues?.seasonal_review ? { seasonal_review: seasonalCands } : {}),
-          };
-          scoredSingle.qualifying_order = cands.filter(c => c.qualification?.counts_toward_target === true).map(c => c.candidate_id);
-          scoredSingle.order = Object.fromEntries(Object.entries(scoredSingle.queues).map(([k, v]) => [k, v.map(c => c.candidate_id)]));
-          const nextLeader = comparableCands[0] ?? null;
-          scoredSingle.comparable_leader = nextLeader
-            ? { candidate_id: nextLeader.candidate_id, total_range: nextLeader.total_range, conservative_score: nextLeader.total_range?.[0] ?? null }
-            : null;
-        }
-      }
-      if (notesByFormId.size > 0 && Array.isArray(scoredSingle.candidates)) {
-        for (const sc of scoredSingle.candidates) {
-          const notes = notesByFormId.get(sc.candidate_id || sc.id);
-          if (notes && notes.length > 0) sc.review_notes = notes;
-        }
-      }
-      if (Array.isArray(storedPackagingShortlist) && storedPackagingShortlist.length > 0) {
-        scoredSingle.packaging_redesign_shortlist = storedPackagingShortlist;
-      }
-      attachAssemblyLedger(scoredSingle, { store, batch: boundSingleBatch });
-      const resBytes = serializeRedactedResultBytes(scoredSingle);
-      const htmBytes = Buffer.from(renderReport(scoredSingle, boundSingleBatch), 'utf8');
-      singleExportedReport = await writeReportArtifacts(requestedReportDir, {
-        resultBytes: resBytes,
-        htmlBytes: htmBytes,
-        presentationSpecs: qualifyingPresentationSpecs(store, singleBatchSrc.candidates, scoredSingle),
-        resultSha: sha256Hex(resBytes),
-        htmlSha: sha256Hex(htmBytes),
-        summary: scoredSingle.summary,
-        profileRevision: profile.revision,
-        protectedInputPaths: [inputPath, profilePath, dbPath],
-      });
-    }
-  }
   const coverageAudit = command === 'daily-batch'
     ? auditDiscoveryCoverage(store, { profile_revision: profile.revision })
     : null;
@@ -1235,7 +1017,6 @@ export async function runDailyWorkflowBatchCommand({
     ...(discoveryPlan ? { discovery_plan: discoveryPlan } : {}),
     ...(coverageAudit ? { coverage_audit: coverageAudit } : {}),
     ...(reverseSolution ? { reverse_1688: reverseSolution } : {}),
-    ...(singleExportedReport ? { exported: singleExportedReport } : {}),
     batch_report: batchReport,
   };
   checkOperatorPayload(out);

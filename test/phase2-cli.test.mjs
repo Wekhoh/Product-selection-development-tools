@@ -6,7 +6,8 @@ import { createHash } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { runPhase2Batch, runGate1AForForm, runGate1BForForm, applyPeerComparabilityRulings } from '../src/pipeline.mjs';
+import { applyPeerComparabilityRulings } from '../src/peer-comparability-rulings.mjs';
+import { runPhase2Batch, runGate1AForForm, runGate1BForForm } from '../src/pipeline.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { replayBatchIntoStore } from '../src/history-import.mjs';
 import { estimateGate1A2027, getFba2027RateTableSnapshot } from '../src/fba-calculator.mjs';
@@ -15,6 +16,7 @@ import { buildWorkflowTaskRequest, openOpenAiBudgetLedger, OpenAiClient } from '
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { renderReport } from '../src/report.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
+import { specificationSha256 } from '../src/candidate-specification.mjs';
 import { buildEvergreen2027OffPeakEconomics } from '../src/raw-ingest.mjs';
 import {
   DEFAULT_R59_UI_READBACK,
@@ -33,7 +35,8 @@ import {
 } from './helpers/test-fixtures.mjs';
 import { resolveCanonicalRepoBudgetDbPath, runPhase2Cli } from '../src/phase2-cli.mjs';
 
-import { selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+import { completedInvestigation, day, deepReceipts, investigation, observedFactoryPrice, reviewed } from './helpers/card-receipts.mjs';
+import { bindQuoteEvidence } from './helpers/selection-evidence.mjs';
 
 const r59Profile = loadR59Profile();
 const syntheticFixture = loadSyntheticBatch();
@@ -326,19 +329,15 @@ test('assemble-live-batch writes a redacted receipt that can atomically deliver 
       const original = { form_id: candidate.id, label: candidate.label, buyer_task: 'Synthetic task',
         saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }], grade_or_material: 'A' };
       store.upsertCandidateForm(original);
-      const { form } = store.upsertCandidateForm({ ...original, grade_or_material: 'B' });
-      writeFileSync(join(dir, 'kit.png'), Buffer.from(TINY_PNG_B64, 'base64'));
-      const quote = { quote_id: 'syn-quote', factory_id: 'syn-factory', unit_price_cny: 8.317 * 7.2, fx_cny_per_usd: 7.2,
-        redacted_screenshot_path: 'kit.png',
-        pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1 }, raw_readback_ref: 'syn-readback',
-        ui_readback: DEFAULT_R59_UI_READBACK, vision_inspection: { spec_match_verdict: 'match', component_gaps: [] } };
-      const evidence = selectionEvidenceFixture({ dir, form, candidate });
-      const scenario = candidate.economics.scenarios[0];
-      scenario.quote_id = quote.quote_id;
-      scenario.price_anchor = { ...candidate.screening.reference_price_usd };
-      writeFileSync(input, JSON.stringify({ batch_id: 'syn-live', as_of_date: '2026-11-28',
-        candidates: [{ ...evidence, candidate, quotes_1688: [quote] }] }));
-      const result = await runCliMem(['assemble-live-batch', '--db', db, '--spec', input, '--allow-synthetic', '--report-dir', output]);
+      const entry = investigation(store, dir, candidate.id, { formOverrides: { ...original, grade_or_material: 'B' } });
+      const form = store.getCandidateForm(candidate.id);
+      const audit = await reviewed(form, dir, entry.candidate.screening.reference_price_usd.target_variant_asin, 'included');
+      writeFileSync(input, JSON.stringify({ batch_id: 'syn-live', as_of_date: day, receipt_store_dir: '.',
+        candidates: [{ ...entry, step5_receipts: deepReceipts(form), evidence_review_packet: audit.packet, gate4_receipt: audit.envelope }] }));
+      const batchOut = join(dir, 'assembled.json');
+      const args = ['assemble-live-batch', '--db', db, '--spec', input, '--report-dir', output, '--batch-out', batchOut];
+      const hooks = { allowTestDoubleReceipt: true, allowTestDoubleReceipts: true };
+      const result = await runCliMem(args, hooks);
       assert.equal(result.code, 0, result.stderr);
       const bytes = name => readFileSync(join(output, name));
       const digest = name => createHash('sha256').update(bytes(name)).digest('hex');
@@ -347,7 +346,10 @@ test('assemble-live-batch writes a redacted receipt that can atomically deliver 
       for (const name of ['index.html', 'result.json']) {
         assert.deepEqual(receipt.outputs[name], { sha256: digest(name), bytes: bytes(name).length });
       }
-      assert.deepEqual(JSON.parse(bytes('result.json')).qualifying_order, [candidate.id]);
+      const scored = JSON.parse(bytes('result.json'));
+      const assembled = JSON.parse(readFileSync(batchOut)).candidates[0];
+      assert.deepEqual(scored.qualifying_order, [candidate.id], JSON.stringify({ proof: assembled.selection_checks,
+        hold: assembled.selection_hold, review: assembled.evidence_review?.reason }));
       assert.deepEqual(receipt.presentation_specs, [{ candidate_id: candidate.id, form_id: form.form_id,
         spec_version: 2, spec_sha256: form.spec_sha256 }]);
       const evaluations = store.getEvaluationsForForm(candidate.id);
@@ -358,11 +360,11 @@ test('assemble-live-batch writes a redacted receipt that can atomically deliver 
         assert.equal(binding.form_spec_sha256, form.spec_sha256);
       }
       const delivered = store.reservoir.commitVerifiedReportPresentation({ report_dir: output, forms: receipt.presentation_specs,
-        astra_review_id: 'synthetic-review', report_html_sha256: digest('index.html'),
+        astra_review_id: audit.envelope.review_id, report_html_sha256: digest('index.html'),
         result_json_sha256: digest('result.json'), receipt_json_sha256: digest('receipt.json') });
       assert.equal(delivered.updated_count, 1);
       store.updateFormLifecycle(form.form_id, 'deferred');
-      const deferred = await runCliMem(['assemble-live-batch', '--db', db, '--spec', input, '--allow-synthetic', '--report-dir', output]);
+      const deferred = await runCliMem(args, hooks);
       assert.equal(deferred.code, 0, deferred.stderr);
       assert.equal(JSON.parse(deferred.stdout).summary.deferred, 1);
       store.upsertCandidateForm({ ...original, grade_or_material: 'C' });
@@ -516,7 +518,7 @@ test('Issue #8 (4C) SQLite E2E: runPhase2Batch binds DB spec_sha256 pre-score (e
                 schema_version: 'evidence-review-draft-v1',
                 review_id: frozenPkt.review_id,
                 packet_sha256: frozenPkt.packet_sha256,
-                subjects: [{ subject_id: 'peer-B0SYN8LOW1', disposition: 'excluded', criterion_ids: ['c1'], evidence_ids: ['ev-1'], reason: '仅含主盒无托盘' }],
+                subjects: [{ subject_id: 'peer-B0SYN8LOW1', disposition: 'excluded', finding_kind: 'missing_accessory', criterion_ids: ['c1'], evidence_ids: ['ev-1'], reason: '仅含主盒无托盘' }],
                 answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['ev-1'], explanation: '目录无托盘' }],
                 contradictions: [], gaps: [], conclusion: '低价对标疑无托盘。',
               }));
@@ -2722,93 +2724,34 @@ test('Batch A3.5: Round 1 Pipeline/CLI resume, Keepa precomputed, single-product
       await runCliMem(['init', '--db', cliDbPath]);
 
       const stPre = openSelectionStore(cliDbPath);
-      const spFormDef = {
-        form_id: 'form-sp-a3',
-        label: 'Single Product Ruling Test',
-        buyer_task: 'Organize desk items',
-        saleable_set_composition: [{ component_id: 'kit', qty_per_saleable_set: 1 }],
-      };
-      const { form: spForm } = stPre.upsertCandidateForm(spFormDef);
-      stPre.close();
-
-      const salesWin = { from: '2027-02-01', through: '2027-10-14' };
-      const storageWin = { from: '2027-02-01', through: '2027-09-30' };
-      const inboundWin = { from: '2027-01-20', through: '2027-02-01' };
-      const spCand = makeStage4OrganizerTrayCandidate(syntheticFixture.candidates[0], {
-        id: spFormDef.form_id,
-        specSha256: spForm.spec_sha256,
-        specVersion: spForm.spec_version,
-      });
-      const fx = 7.0;
-      const hhUsd = spCand.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'headhaul')?.amount_usd ?? 2.0;
-      const spG1a = spCand.economics.scenarios.map(s => ({
-        id: s.id, price_usd: s.cost_ledger.price_usd, pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
-        fx_cny_per_usd: fx, refund_fraction: 0.02, physical_return_fraction: 0.02, fee_category: 'Home and Kitchen',
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-        headhaul_usd: hhUsd, collection_rate: 0.006, sales_window: salesWin, storage_window: storageWin, inbound_window: inboundWin,
-        is_apparel: false, is_dangerous_goods: false, is_sipp: false,
-      }));
-      const spEst = estimateGate1A2027(spG1a[0]);
-      for (const s of spCand.economics.scenarios) {
-        s.quote_id = 'q-sp-1';
-        s.cost_ledger.fee_context = { ...s.cost_ledger.fee_context, sales: salesWin, storage: storageWin, inbound: inboundWin };
-        s.cost_ledger.source_inputs = { ...(s.cost_ledger.source_inputs ?? {}), quote_id: 'q-sp-1', fx_cny_per_usd: fx };
-        for (const l of s.cost_ledger.lines) {
-          if (l.id === 'procurement') { l.fx_cny_per_usd = fx; l.order_units = 100; l.amount_usd = Number((63 / fx).toFixed(6)); }
-          if (l.id === 'domestic_freight') { l.fx_cny_per_usd = fx; l.order_units = 100; l.amount_usd = Number((1 / fx).toFixed(6)); }
-          if (l.id === 'fulfillment') l.amount_usd = spEst.components.fulfillment.total_usd;
-          if (l.id === 'placement') l.amount_usd = spEst.components.placement.selected_usd;
-          if (l.id === 'storage') l.amount_usd = Math.max(l.amount_usd, spEst.components.storage.per_unit_usd);
-        }
-        const r = s.cost_ledger.refund_fraction ?? 0.04;
-        const nonCol = ['referral', 'fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition']
-          .reduce((sum, lid) => sum + (s.cost_ledger.lines.find(l => l.id === lid)?.amount_usd ?? 0), 0);
-        const colLine = s.cost_ledger.lines.find(l => l.id === 'collection');
-        if (colLine) colLine.amount_usd = Number((Math.max(0, s.cost_ledger.price_usd * (1 - r) - nonCol) * (s.cost_ledger.collection_rate ?? 0.005)).toFixed(6));
+      let entry, form;
+      try {
+        entry = investigation(stPre, dir, 'form-sp-a3');
+        form = stPre.getCandidateForm(entry.form.form_id);
+        entry.step5_receipts = deepReceipts(form);
+      } finally {
+        stPre.close();
       }
-      const spBaseSpec = {
-        as_of_date: '2026-11-27',
-        form: spFormDef,
-        leads: [{ lead_id: 'lead-sp-1', source_channel: 'reddit', source_ref: 'https://example.com/r/sp', phrase_or_title: 'tray', observed_at: '2026-11-27', disposition: 'product' }],
-        gate1a_scenarios: spG1a,
-        quotes: [{
-          quote_id: 'q-sp-1',
-          factory_id: 'fac-sp-1',
-          spec_variant_key: 'kit-std',
-          observed_at: '2026-11-27',
-          redacted_destination: '广东深圳',
-          raw_readback_ref: 'rb-sp-1',
-          ui_readback: DEFAULT_R59_UI_READBACK,
-          require_ui_readback: true,
-          goods_first_order_promotion: false,
-          freight_first_order_promotion: false,
-          sku_lines: [{ offer_id: 'o-sp-1', sku_id: 'kit', component_id: 'kit', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 63, regular_goods_promo_false: true }],
-          goods_cny_total: 6300,
-          domestic_freight_cny_total: 100,
-        }],
-        peer_comparability_rulings: [
-          { peer_asin: 'B0SYN8LOW1', status: 'confirmed_excluded', source: 'owner_audit', reason: '缺托盘' },
-          { peer_asin: 'B0SYN8HIG2', status: 'pending_evidence', source: 'owner_audit', reason: '清单待核' },
-        ],
-        scored_batch: { schema_version: 1, profile_revision: 59, candidates: [spCand] },
-      };
-      writeFileSync(specPath, JSON.stringify(spBaseSpec, null, 2));
-      const spRes = await runCliMem(['single-product', '--db', cliDbPath, '--input', specPath, '--profile', profilePath, '--report-dir', reportDir]);
+      const subject = entry.candidate.screening.reference_price_usd.target_variant_asin;
+      const ruling = await reviewed(form, dir, subject, 'excluded', { findingKind: 'missing_accessory' });
+      entry.gate4_receipt = ruling.envelope;
+      entry.evidence_review_packet = ruling.packet;
+      const origin = { as_of_date: day, receipt_store_dir: '.', candidates: [entry] };
+      writeFileSync(specPath, JSON.stringify(origin));
+      const hooks = { allowTestDoubleReceipt: true, allowTestDoubleReceipts: true };
+      const spRes = await runCliMem(['single-product', '--db', cliDbPath, '--input', specPath, '--profile', profilePath,
+        '--report-dir', reportDir], hooks);
       assert.equal(spRes.code, 0, spRes.stderr);
-      const spOut = JSON.parse(spRes.stdout);
-      assert.equal(spOut.batch_report.gate2_3[0].qualification.counts_toward_target, false);
       const exportedResult = JSON.parse(readFileSync(join(reportDir, 'result.json'), 'utf8'));
-      assert.equal(
-        exportedResult.candidates[0].qualification.counts_toward_target,
-        false,
-        'single-product --report-dir must apply peer_comparability_rulings consistently with batch_report',
-      );
-
-      const conflictSpec = structuredClone(spBaseSpec);
-      conflictSpec.quotes[0].goods_cny_total = 4200;
-      conflictSpec.quotes[0].sku_lines[0].unit_price_cny = 42;
-      writeFileSync(conflictSpecPath, JSON.stringify(conflictSpec, null, 2));
-      const conflictRes = await runCliMem(['single-product', '--db', cliDbPath, '--input', conflictSpecPath, '--profile', profilePath]);
+      assert.equal(JSON.parse(spRes.stdout).summary.qualifying, 0, JSON.stringify({ review: ruling.envelope.review?.subjects,
+        qualification: exportedResult.candidates[0].qualification }));
+      assert.equal(exportedResult.candidates[0].qualification.counts_toward_target, false);
+      const base = entry.quotes_1688[0];
+      const changed = { ...base, unit_price_cny: 42, goods_cny_total: 4200,
+        sku_lines: base.sku_lines.map(line => ({ ...line, unit_price_cny: 42 })) };
+      entry.quotes_1688[0] = bindQuoteEvidence(changed, form, { baseDir: dir });
+      writeFileSync(conflictSpecPath, JSON.stringify(origin));
+      const conflictRes = await runCliMem(['single-product', '--db', cliDbPath, '--input', conflictSpecPath, '--profile', profilePath], hooks);
       assert.notEqual(conflictRes.code, 0, 'Conflicting price under same quote_id must fail instead of silently reusing old quote');
     }
   });
@@ -3023,6 +2966,9 @@ test('Step 3.2: daily-batch, single-dive, reverse-1688, calibration-track, Gate 
     const cand2 = makeStep3ScoringCandidateMatchingForm('form-daily-2', 45.00, 48.00, 1.50, 7.20);
     const makeQuote = (fid, goodsTotal = 5000) => ({
       quote_id: `q-${fid}`,
+      offer_id: `off-${fid}`, sku_label: '合成整套', redacted_screenshot_path: 'checkout.png',
+      unit_price_cny: goodsTotal / 100, order_units: 100,
+      pricing_basis: 'landed_domestic_explicit', bare_goods_screening: false,
       factory_id: `fac-${fid}`,
       sku_lines: [{
         component_id: 'main',
@@ -3046,6 +2992,15 @@ test('Step 3.2: daily-batch, single-dive, reverse-1688, calibration-track, Gate 
       observed_at: '2026-11-24',
       ui_readback: DEFAULT_R59_UI_READBACK,
     });
+    writeFileSync(join(dir, 'checkout.png'), Buffer.from(TINY_PNG_B64, 'base64'));
+    const checkout = (fid, goodsTotal, label, buyerTask) => {
+      const form = { form_id: fid, label, buyer_task: buyerTask,
+        saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] };
+      return bindQuoteEvidence(makeQuote(fid, goodsTotal), { ...form, spec_version: 1, spec_sha256: specificationSha256(form) }, { baseDir: dir });
+    };
+    const research = { deepResearchExecutor: async ({ form }) => ({
+      batch: { schema_version: 1, profile_revision: 59, candidates: [structuredClone(form.form_id === cand1.id ? cand1 : cand2)] },
+    }) };
     const g1aScen = {
       id: 'sc-c1',
       price_usd: 45.00,
@@ -3067,8 +3022,7 @@ test('Step 3.2: daily-batch, single-dive, reverse-1688, calibration-track, Gate 
           form: { form_id: 'form-daily-1', label: 'Daily 1', buyer_task: 'Task 1', saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] },
           asin: 'B0SYNDAIL1',
           gate1a_scenarios: [g1aScen],
-          quote: makeQuote('form-daily-1', 5000),
-          scored_batch: { schema_version: 1, profile_revision: 59, candidates: [cand1] },
+          quote: checkout('form-daily-1', 5000, 'Daily 1', 'Task 1'),
         },
         {
           form: { form_id: 'form-daily-2', label: 'Daily 2', buyer_task: 'Task 2', saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] },
@@ -3080,7 +3034,7 @@ test('Step 3.2: daily-batch, single-dive, reverse-1688, calibration-track, Gate 
       ],
     }, null, 2));
 
-    const rPause = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyPausedPath]);
+    const rPause = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyPausedPath], research);
     assert.equal(rPause.code, 0, rPause.stderr);
     const parsedPause = JSON.parse(rPause.stdout);
     assert.equal(parsedPause.batch_report.batch_paused, true);
@@ -3109,27 +3063,25 @@ test('Step 3.2: daily-batch, single-dive, reverse-1688, calibration-track, Gate 
           form: { form_id: 'form-daily-1', label: 'Daily 1', buyer_task: 'Task 1', saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] },
           asin: 'B0SYNDAIL1',
           gate1a_scenarios: [g1aScen],
-          scored_batch: { schema_version: 1, profile_revision: 59, candidates: [cand1] },
         },
         {
           form: { form_id: 'form-daily-2', label: 'Daily 2', buyer_task: 'Task 2', saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] },
           post_url: 'https://www.reddit.com/r/synth/comments/1/post/',
           source_channel: 'reddit',
           gate1a_scenarios: [g1aScen],
-          quote: makeQuote('form-daily-2', 4800),
-          scored_batch: { schema_version: 1, profile_revision: 59, candidates: [cand2] },
+          quote: checkout('form-daily-2', 4800, 'Daily 2', 'Task 2'),
         },
       ],
     }, null, 2));
 
-    const rResumed = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyResumedPath]);
+    const rResumed = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyResumedPath], research);
     assert.equal(rResumed.code, 0, rResumed.stderr);
     const parsedResumed = JSON.parse(rResumed.stdout);
     assert.equal(parsedResumed.batch_report.gate2_3.length, 2);
     assert.equal(parsedResumed.batch_report.gate2_3[0].review_visible_state, '业务入围、当前规格待复核', JSON.stringify(parsedResumed.batch_report.gate2_3[0]));
     assert.equal(parsedResumed.batch_report.gate2_3[0].current_spec_review_verified, false);
 
-    const rSkip = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyResumedPath]);
+    const rSkip = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyResumedPath], research);
     assert.equal(rSkip.code, 0, rSkip.stderr);
     const parsedSkip = JSON.parse(rSkip.stdout);
     assert.equal(parsedSkip.batch_report.gate2_3[0].reused_completed_evaluation, true);
@@ -3395,22 +3347,23 @@ test('Step 4 Sign-Off (#10-#12, R2-B, R3 CLI): pre-write r58 guard, single-produ
     delete sc.contribution_usd;
 
     const singleProdPath = join(dir, 'single-product-in.json');
-    writeFileSync(singleProdPath, JSON.stringify({
-      as_of_date: '2026-11-24',
-      form: { form_id: 'form-single-prod-1', label: 'Single Product CLI Test', buyer_task: 'Organize desk', saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] },
-      asin: 'B0SYNSING1',
-      gate1a_scenarios: [{ id: 'sc-sp1', price_usd: 45.00, pkg: pkgObj, fx_cny_per_usd: 7.20, refund_fraction: 0, physical_return_fraction: 0, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, minimum_referral_fee_usd: 0.30, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.00 }, headhaul_usd: 1.80, collection_rate: 0.006 }],
-      quote: { quote_id: 'q-sp1', factory_id: 'fac-sp1', observed_at: '2026-11-24', redacted_destination: '广东省深圳市', raw_readback_ref: 'ref-sp1', fx_cny_per_usd: 7.20, pkg: pkgObj, goods_first_order_promotion: false, freight_first_order_promotion: false, ui_readback: DEFAULT_R59_UI_READBACK, sku_lines: [{ component_id: 'main', offer_id: 'off-sp1', sku_id: 'sku-sp1', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 50, regular_goods_promo_false: true }], goods_cny_total: 5000, domestic_freight_cny_total: 150 },
-      scored_batch: { schema_version: 1, profile_revision: 59, candidates: [cand] },
-    }, null, 2));
-    const rSingle = await runCliMem(['single-product', '--db', dbPath, '--input', singleProdPath]);
+    const inputs = openSelectionStore(dbPath);
+    let source;
+    try {
+      source = await completedInvestigation(inputs, dir, 'form-single-prod-1');
+    } finally {
+      inputs.close();
+    }
+    writeFileSync(singleProdPath, JSON.stringify({ as_of_date: day, receipt_store_dir: '.', candidates: [source] }));
+    const rSingle = await runCliMem(['single-product', '--db', dbPath, '--input', singleProdPath], { allowTestDoubleReceipt: true });
     assert.equal(rSingle.code, 0, rSingle.stderr);
-    assert.equal(JSON.parse(rSingle.stdout).batch_report.evaluations.length, 1);
+    assert.equal(JSON.parse(rSingle.stdout).summary.qualifying, 1);
+    assert.equal(JSON.parse(rSingle.stdout).evaluations_recorded, 1);
 
-    const batchJsonPath = join(dir, 'single-batch.json');
-    writeFileSync(batchJsonPath, JSON.stringify({ schema_version: 1, profile_revision: 59, candidates: [cand] }, null, 2));
     const reportOutDir = join(dir, 'single-report');
-    const rExport = await runCliMem(['export-report', '--db', dbPath, '--batch', batchJsonPath, '--profile', join(REPO_ROOT, 'docs', 'design', 'reference-profile.r59.draft.json'), '--output', reportOutDir]);
+    const rExport = await runCliMem(['export-report', '--db', dbPath, '--batch', singleProdPath,
+      '--profile', join(REPO_ROOT, 'docs', 'design', 'reference-profile.r59.draft.json'),
+      '--output', reportOutDir], { allowTestDoubleReceipt: true });
     assert.equal(rExport.code, 0, rExport.stderr);
     assert.equal(JSON.parse(readFileSync(join(reportOutDir, 'result.json'), 'utf8')).candidates[0].candidate_id, 'form-single-prod-1');
     assert.ok(readFileSync(join(reportOutDir, 'index.html'), 'utf8').length > 10_000);
@@ -3567,7 +3520,22 @@ test('Step 4 Sign-Off (#10-#12, R2-B, R3 CLI): pre-write r58 guard, single-produ
     const spRawSpecPath = join(dir, 'sp-raw-spec.json');
     writeFileSync(spRawSpecPath, JSON.stringify({ profile_revision: 59, raw_receipt_files: ['sp-raw-r1.json'], candidates: [{ candidate: spRawCand, raw_receipt_files: ['sp-raw-r1.json'] }] }), 'utf8');
     const spRawRepDir = join(dir, 'sp-raw-report');
-    const spRawRes = await runCliMem(['single-product', '--db', cliDb, '--input', spRawSpecPath, '--report-dir', spRawRepDir]);
+    const rawArgs = ['single-product', '--db', cliDb, '--input', spRawSpecPath, '--report-dir', spRawRepDir];
+    const incomplete = await runCliMem(rawArgs);
+    assert.equal(incomplete.code, 0, incomplete.stderr);
+    assert.equal(JSON.parse(incomplete.stdout).summary.qualifying, 0);
+    assert.equal(JSON.parse(readFileSync(join(spRawRepDir, 'result.json'))).candidates[0].effective_disposition, 'pending_evidence');
+    const sources = openSelectionStore(cliDb);
+    try {
+      const entry = investigation(sources, dir, spRawCand.id);
+      const form = sources.getCandidateForm(spRawCand.id);
+      const audit = await reviewed(form, dir, entry.candidate.screening.reference_price_usd.target_variant_asin, 'included');
+      writeFileSync(spRawSpecPath, JSON.stringify({ profile_revision: 59, as_of_date: day, receipt_store_dir: '.',
+        candidates: [{ ...entry, step5_receipts: deepReceipts(form), evidence_review_packet: audit.packet, gate4_receipt: audit.envelope }] }));
+    } finally {
+      sources.close();
+    }
+    const spRawRes = await runCliMem(rawArgs, { allowTestDoubleReceipt: true });
     assert.equal(spRawRes.code, 0, spRawRes.stderr);
     assert.equal(JSON.parse(spRawRes.stdout).summary.qualifying, 1);
     assert.equal(existsSync(join(spRawRepDir, 'index.html')), true);
@@ -3575,10 +3543,10 @@ test('Step 4 Sign-Off (#10-#12, R2-B, R3 CLI): pre-write r58 guard, single-produ
     const stDefer = openSelectionStore(cliDb);
     stDefer.updateFormLifecycle('form-sp-raw-1', 'deferred', {});
     stDefer.close();
-    const batchForDefPath = join(dir, 'batch-def.json');
-    writeFileSync(batchForDefPath, JSON.stringify({ schema_version: 1, profile_revision: 59, candidates: [spRawCand] }), 'utf8');
     const defRepDir = join(dir, 'def-report');
-    const defExpRes = await runCliMem(['export-report', '--db', cliDb, '--batch', batchForDefPath, '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json'), '--output', defRepDir]);
+    const defExpRes = await runCliMem(['export-report', '--db', cliDb, '--batch', spRawSpecPath,
+      '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json'),
+      '--output', defRepDir], { allowTestDoubleReceipt: true });
     assert.equal(defExpRes.code, 0, defExpRes.stderr);
     const defExpJson = JSON.parse(defExpRes.stdout);
     assert.equal(defExpJson.summary.qualifying, 0, 'Deferred SQLite form must NOT export as qualifying');
@@ -3991,72 +3959,20 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
       ...(baseCand.evidence ?? []),
       { id: 'ev-email-pii', source: `Supplier contact ${syntheticEmail} quote sheet`, observed_at: '2026-11-27' },
     ];
-    const mkQuote900 = n => ({
-      quote_id: `q13-${n}`,
-      form_id: 'form-sp13-highcost',
-      factory_id: `fac-13-${n}`,
-      supplier_name: `Factory ${n}`,
-      pricing_basis: 'bare_goods_1688',
-      bare_goods_screening: true,
-      require_ui_readback: true,
-      ui_readback: {
-        logged_in: true,
-        viewport_width_px: 1600,
-        selected_sku_row_visible: true,
-        settlement_bar_visible: true,
-        applied_quantity_confirmed: true,
-      },
-      pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 2.0 },
-      fx_cny_per_usd: 7.0,
-      pack_multiple: 1,
-      moq_sets: 100,
-      actual_sets: 100,
-      actual_complete_sets: 100,
-      goods_cny_total: 90000,
-      domestic_freight_cny_total: null,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      lead_time_days: 7,
-      redacted_destination: '广东深圳',
-      raw_readback_ref: `readback-syn-13-${n}`,
-      observed_at: '2026-11-27',
-      expires_at: null,
-      quote_status: 'verified',
-      sku_lines: [{ offer_id: `off-13-${n}`, sku_id: `sku-${n}`, component_id: 'unit', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 900, regular_goods_promo_false: true }],
-    });
-    const spSpecPath = join(dir, 'sp13-input.json');
-    writeFileSync(spSpecPath, JSON.stringify({
-      as_of_date: '2026-11-27',
-      form: {
-        form_id: 'form-sp13-highcost',
-        product_family_key: 'sp13-highcost',
-        label: 'High Cost Rejected Press',
-        buyer_task: 'Press paper',
-        saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-      },
-      asin: 'B0SYN13001',
-      gate1a_scenarios: [{
-        id: 'sc-40',
-        price_usd: 40,
-        available_date: '2025-05-01',
-        pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 2.0 },
-        fx_cny_per_usd: 7.0,
-        refund_fraction: 0.04,
-        physical_return_fraction: 0.04,
-        fee_category: 'Home and Kitchen',
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-        headhaul_usd: 2.0,
-        collection_rate: 0.005,
-        other_applicable_usd: 0,
-        sales_window: { from: '2027-02-01', through: '2027-10-14' },
-        storage_window: { from: '2027-02-01', through: '2027-09-30' },
-        inbound_window: { from: '2027-01-15', through: '2027-10-14' },
-      }],
-      quotes_1688: [mkQuote900(1), mkQuote900(2), mkQuote900(3)],
-      scored_batch: { schema_version: 1, profile_revision: 59, candidates: [baseCand] },
-    }, null, 2));
-
-    const spReportDir = join(dir, 'sp13-report');
+    const sourcingDb = openSelectionStore(spDbPath);
+    let cost;
+    try {
+      cost = investigation(sourcingDb, dir, baseCand.id);
+      const form = sourcingDb.getCandidateForm(baseCand.id);
+      const base = cost.quotes_1688[0];
+      cost.quotes_1688 = ['expensive-source-one', 'expensive-source-two', 'expensive-source-three']
+        .map(factory => observedFactoryPrice(base, form, dir, factory, 900));
+      cost.candidate.evidence = structuredClone(baseCand.evidence);
+    } finally {
+      sourcingDb.close();
+    }
+    const spSpecPath = join(dir, 'highcost.json'), spReportDir = join(dir, 'sp13-report');
+    writeFileSync(spSpecPath, JSON.stringify({ as_of_date: day, candidates: [cost] }));
     const rSp13 = await runCliMem(['single-product', '--db', spDbPath, '--input', spSpecPath, '--report-dir', spReportDir]);
     assert.equal(rSp13.code, 0, rSp13.stderr);
     const sp13ResRaw = readFileSync(join(spReportDir, 'result.json'), 'utf8');
@@ -4074,7 +3990,7 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
     // Write point 2: phase2-cli export-report
     const expReportDir = join(dir, 'exp-report');
     const rExp = await runCliMem([
-      'export-report', '--db', spDbPath, '--batch', piiBatchPath,
+      'export-report', '--db', ':memory:', '--batch', piiBatchPath,
       '--profile', resolve('docs/design/reference-profile.r59.draft.json'),
       '--output', expReportDir,
     ]);
@@ -4108,78 +4024,19 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
 
     // Write point 5: src/pipeline.mjs runPhase2Batch (evaluations.result_sha256 matches redacted resultBytes)
     const pipeDbPath = join(dir, 'pipe-exp.sqlite');
-    const okCand = structuredClone(synBatch.candidates[0]);
-    okCand.id = 'form-pipe-pii';
-    okCand.evidence = [
-      ...(okCand.evidence ?? []),
-      { id: 'ev-pipe-email', source: `Factory email ${syntheticEmail}`, observed_at: '2026-11-27' },
-    ];
-    const okSc = okCand.economics.scenarios[0];
-    const okPrice = okSc.cost_ledger.price_usd;
-    const okHh = okSc.cost_ledger.lines.find(l => l.id === 'headhaul').amount_usd;
-    const pipeG1aSc = {
-      id: okSc.id,
-      price_usd: okPrice,
-      available_date: '2025-05-01',
-      pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
-      fx_cny_per_usd: 7.0,
-      refund_fraction: okSc.cost_ledger.refund_fraction ?? 0.04,
-      physical_return_fraction: okSc.cost_ledger.refund_fraction ?? 0.04,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-      headhaul_usd: okHh,
-      collection_rate: okSc.cost_ledger.collection_rate ?? 0.005,
-      other_applicable_usd: 0,
-      sales_window: { from: '2027-02-01', through: '2027-10-14' },
-      storage_window: { from: '2027-02-01', through: '2027-09-30' },
-      inbound_window: { from: '2027-01-15', through: '2027-10-14' },
-    };
-    const pipeRawEst = estimateGate1A2027(pipeG1aSc);
-    okSc.quote_id = 'q-pipe-ok';
-    okSc.cost_ledger.fee_context = {
-      ...okSc.cost_ledger.fee_context,
-      sales: pipeG1aSc.sales_window,
-      storage: pipeG1aSc.storage_window,
-      inbound: pipeG1aSc.inbound_window,
-    };
-    okSc.cost_ledger.source_inputs = { ...(okSc.cost_ledger.source_inputs ?? {}), quote_id: 'q-pipe-ok', fx_cny_per_usd: 7.0 };
-    for (const l of okSc.cost_ledger.lines) {
-      if (l.id === 'procurement') { l.fx_cny_per_usd = 7.0; l.order_units = 100; l.amount_usd = Number((40 / 7.0).toFixed(6)); }
-      if (l.id === 'domestic_freight') { l.status = 'deferred'; l.amount_usd = null; delete l.fx_cny_per_usd; }
-      if (l.id === 'fulfillment') l.amount_usd = pipeRawEst.components.fulfillment.total_usd;
-      if (l.id === 'placement') l.amount_usd = pipeRawEst.components.placement.selected_usd;
-      if (l.id === 'storage') l.amount_usd = Math.max(l.amount_usd, pipeRawEst.components.storage.per_unit_usd);
-    }
-    const nonColPipe = ['referral', 'fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition']
-      .reduce((sum, lid) => sum + (okSc.cost_ledger.lines.find(l => l.id === lid)?.amount_usd ?? 0), 0);
-    const colLinePipe = okSc.cost_ledger.lines.find(l => l.id === 'collection');
-    if (colLinePipe) {
-      colLinePipe.amount_usd = Number((Math.max(0, okPrice * (1 - (okSc.cost_ledger.refund_fraction ?? 0.04)) - nonColPipe) * (okSc.cost_ledger.collection_rate ?? 0.005)).toFixed(6));
+    const sourceStore = openSelectionStore(pipeDbPath);
+    let verified;
+    try {
+      verified = await completedInvestigation(sourceStore, dir, 'form-pipe-pii');
+      verified.candidate.evidence.push({ id: 'ev-pipe-email', source: `Factory email ${syntheticEmail}`, observed_at: day });
+    } finally {
+      sourceStore.close();
     }
     const pipeSpecPath = join(dir, 'pipe-input.json');
-    writeFileSync(pipeSpecPath, JSON.stringify({
-      as_of_date: '2026-11-27',
-      form: {
-        form_id: 'form-pipe-pii',
-        product_family_key: 'pipe-pii',
-        label: 'Pipe PII Test',
-        buyer_task: 'Test',
-        saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-      },
-      asin: 'B0SYN14001',
-      gate1a_scenarios: [pipeG1aSc],
-      quotes_1688: [{
-        ...mkQuote900(1),
-        quote_id: 'q-pipe-ok',
-        form_id: 'form-pipe-pii',
-        pkg: pipeG1aSc.pkg,
-        goods_cny_total: 4000,
-        sku_lines: [{ offer_id: 'off-p', sku_id: 'sku-p', component_id: 'unit', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 40, regular_goods_promo_false: true }],
-      }],
-      scored_batch: { schema_version: 1, profile_revision: 59, candidates: [okCand] },
-    }, null, 2));
+    writeFileSync(pipeSpecPath, JSON.stringify({ as_of_date: day, receipt_store_dir: '.', candidates: [verified] }));
     const pipeRepDir = join(dir, 'pipe-check');
-    const rPipe = await runCliMem(['single-product', '--db', pipeDbPath, '--input', pipeSpecPath, '--report-dir', pipeRepDir]);
+    const rPipe = await runCliMem(['single-product', '--db', pipeDbPath, '--input', pipeSpecPath, '--report-dir', pipeRepDir],
+      { allowTestDoubleReceipt: true });
     assert.equal(rPipe.code, 0, rPipe.stderr);
     const pipeReadStore = openSelectionStore(pipeDbPath, { readOnly: true });
     const evalRow = pipeReadStore.db.prepare('SELECT receipt_json FROM evaluations WHERE form_id = ?').get('form-pipe-pii');

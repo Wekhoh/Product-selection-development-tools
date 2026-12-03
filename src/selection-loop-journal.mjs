@@ -1,21 +1,43 @@
 import { resolve } from 'node:path';
 import { sanitizeDiagnosticText } from './contracts.mjs';
+import { selectionObservationWindow } from './observations.mjs';
 import { canonicalJson } from './utils/objects.mjs';
 
 export class SelectionRunJournal {
-  constructor(store, batchId, day, limit, reportDir) {
+  constructor(store, batchId, day, limit, reportDir, { startedAt, completedAt } = {}) {
     this.store = store;
     this.batchId = batchId;
     this.db = store.db;
     const directory = resolve(reportDir);
-    this.db
-      .prepare(`INSERT INTO selection_runs(batch_id, as_of_date, target, report_dir, status, updated_at)
-      VALUES(?, ?, ?, ?, 'active', ?) ON CONFLICT(batch_id) DO NOTHING`)
-      .run(batchId, day, limit, directory, store._now());
-    this.run = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id = ?').get(batchId);
-    if (this.run.as_of_date !== day || this.run.target !== limit || this.run.report_dir !== directory) {
+    const now = store._now();
+    const previous = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id = ?').get(batchId);
+    if (previous && (previous.as_of_date !== day || previous.target !== limit || previous.report_dir !== directory)) {
       throw new Error('The existing batch_id has a different as_of_date, limit or report directory.');
     }
+    if ((previous?.batch_started_at && startedAt && Date.parse(previous.batch_started_at) !== Date.parse(startedAt)) ||
+        (previous?.batch_completed_at && completedAt && Date.parse(previous.batch_completed_at) !== Date.parse(completedAt))) {
+      throw new Error('The resumed batch has a different observation window.');
+    }
+    const start = previous?.batch_started_at ?? startedAt ?? (day === now.slice(0, 10) ? now : day + 'T00:00:00Z');
+    // Only historical manifests without timestamps use their declared observation day.
+    // A paused live run keeps its open end even when resumed on a later calendar date.
+    const historicalDayOnly = !previous?.batch_started_at && startedAt == null && day < now.slice(0, 10);
+    const end = previous?.batch_completed_at ?? completedAt ?? (historicalDayOnly ? day + 'T23:59:59.999Z' : null);
+    selectionObservationWindow({ startedAt: start, completedAt: end ?? now, now });
+    this.db
+      .prepare(`INSERT INTO selection_runs(batch_id, as_of_date, target, report_dir, status, updated_at, batch_started_at, batch_completed_at)
+      VALUES(?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(batch_id) DO UPDATE SET
+        batch_started_at=COALESCE(selection_runs.batch_started_at, excluded.batch_started_at),
+        batch_completed_at=COALESCE(selection_runs.batch_completed_at, excluded.batch_completed_at)`)
+      .run(batchId, day, limit, directory, now, start, end);
+    this.run = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id = ?').get(batchId);
+    this.startedAt = this.run.batch_started_at;
+    this.completedAt = this.run.batch_completed_at;
+  }
+
+  observationWindow() {
+    const now = this.store._now();
+    return selectionObservationWindow({ startedAt: this.startedAt, completedAt: this.completedAt ?? now, now });
   }
 
   claims() {
@@ -24,21 +46,23 @@ export class SelectionRunJournal {
       .all(this.batchId);
   }
 
-  bindForm(claim, form) {
+  bindForm(claim, form, cardAsOfDate) {
     if (
       (claim.form_id != null && claim.form_id !== form.form_id) ||
-      (claim.target_spec_version != null && claim.target_spec_version !== form.spec_version)
+      (claim.target_spec_version != null && claim.target_spec_version !== form.spec_version) ||
+      (claim.inspected_spec_sha256 != null && claim.inspected_spec_sha256 !== form.spec_sha256)
     ) {
       throw new Error('Investigation and claimed reservoir specification differ.');
     }
     this.db
-      .prepare(`UPDATE reservoir_items SET form_id = ?, target_spec_version = ?, inspected_spec_sha256 = ?
+      .prepare(`UPDATE reservoir_items SET form_id = ?, target_spec_version = ?, inspected_spec_sha256 = ?, card_as_of_date = ?
       WHERE reservoir_id = ? AND claim_batch_id = ?`)
-      .run(form.form_id, form.spec_version, form.spec_sha256, claim.reservoir_id, this.batchId);
+      .run(form.form_id, form.spec_version, form.spec_sha256, cardAsOfDate, claim.reservoir_id, this.batchId);
     Object.assign(claim, {
       form_id: form.form_id,
       target_spec_version: form.spec_version,
       inspected_spec_sha256: form.spec_sha256,
+      card_as_of_date: cardAsOfDate,
     });
   }
 
@@ -141,8 +165,8 @@ export class SelectionRunJournal {
   complete(outcome) {
     this.db
       .prepare(
-        'UPDATE selection_runs SET status=?, checkpoint_json=NULL, delivery_json=?, updated_at=? WHERE batch_id=?',
+        'UPDATE selection_runs SET status=?, checkpoint_json=NULL, delivery_json=?, updated_at=?, batch_completed_at=COALESCE(batch_completed_at, ?) WHERE batch_id=?',
       )
-      .run(outcome.status, canonicalJson(outcome), this.store._now(), this.batchId);
+      .run(outcome.status, canonicalJson(outcome), this.store._now(), this.store._now(), this.batchId);
   }
 }

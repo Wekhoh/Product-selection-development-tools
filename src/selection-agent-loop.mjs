@@ -75,9 +75,11 @@ export async function runSelectionAgentLoop({
   limit = BUSINESS_THRESHOLDS.default_qualifying_card_limit,
   maxWaves = null,
   manifest = {},
+  batchStartedAt = manifest.batch_started_at,
+  batchCompletedAt = manifest.batch_completed_at,
   providers = {},
   testHooks = {},
-  receiptStoreDir = null,
+  receiptStoreDir = manifest.receipt_store_dir ?? null,
   batchOutPath = null,
   enrichBatchFn = null,
   resumeSurface = manifest.resume_surface,
@@ -87,7 +89,9 @@ export async function runSelectionAgentLoop({
   if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError('limit must be a positive integer >= 1.');
   if (maxWaves != null && (!Number.isSafeInteger(maxWaves) || maxWaves < 0))
     throw new TypeError('maxWaves must be a nonnegative integer.');
-  const journal = new SelectionRunJournal(store, batchId, asOfDate, limit, reportDir);
+  const journal = new SelectionRunJournal(store, batchId, asOfDate, limit, reportDir, {
+    startedAt: batchStartedAt, completedAt: batchCompletedAt,
+  });
   if (journal.run.delivery_json) {
     const saved = JSON.parse(journal.run.delivery_json);
     for (const [name, hash] of Object.entries(saved.outputs)) {

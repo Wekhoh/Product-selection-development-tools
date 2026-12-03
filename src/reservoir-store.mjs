@@ -180,7 +180,11 @@ export class ReservoirStore {
         FROM candidate_forms WHERE last_presented_at IS NOT NULL
         ON CONFLICT(form_id, spec_version) DO NOTHING;
     `);
-    for (const [table, column] of [['reservoir_items', 'claim_batch_id'], ['discovery_waves', 'batch_id']]) {
+    for (const [table, column] of [
+      ['reservoir_items', 'claim_batch_id'], ['reservoir_items', 'origin_reservoir_id'],
+      ['reservoir_items', 'card_as_of_date'], ['selection_runs', 'batch_started_at'],
+      ['selection_runs', 'batch_completed_at'], ['discovery_waves', 'batch_id'],
+    ]) {
       if (!this.store.db.prepare('PRAGMA table_info(' + table + ')').all().some(row => row.name === column)) {
         this.store.db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' TEXT');
       }
@@ -235,8 +239,8 @@ export class ReservoirStore {
     if (containsSecretToken(input)) throw new TypeError('Reservoir lead contains a credential or token.');
     const key = assertNonemptyString(input.synonym_cluster_key, 'synonym_cluster_key');
     const label = assertNonemptyString(input.canonical_label, 'canonical_label');
-    const identity = reservoirPhysicalIdentity(input.physical_spec);
-    const color = input.physical_spec.color;
+    const identity = input.physical_spec == null ? '{}' : reservoirPhysicalIdentity(input.physical_spec);
+    const color = input.physical_spec?.color;
     const hit = {
       wave_id: assertNonemptyString(input.wave_id, 'wave_id'), lead_id: assertNonemptyString(input.lead_id, 'lead_id'),
       source_channel: assertNonemptyString(input.source_channel, 'source_channel'), label, color: color ?? null,
@@ -253,7 +257,8 @@ export class ReservoirStore {
     const db = this.store.db;
     return this.store.runInTransaction(() => {
       const old = db.prepare('SELECT * FROM reservoir_items WHERE synonym_cluster_key = ?').get(key);
-      if (old && (old.physical_spec_json !== identity || (old.form_id && input.form_id && old.form_id !== input.form_id))) {
+      if (old && ((identity !== '{}' && old.physical_spec_json !== '{}' && old.physical_spec_json !== identity) ||
+          (old.form_id && input.form_id && old.form_id !== input.form_id))) {
         throw new Error('Conflicting physical specification or form in synonym cluster; use a separate cluster key.');
       }
       const formId = old?.form_id ?? input.form_id ?? null;
@@ -277,6 +282,7 @@ export class ReservoirStore {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
         ON CONFLICT(synonym_cluster_key) DO UPDATE SET merge_provenance_json = excluded.merge_provenance_json,
           source_channels_json = excluded.source_channels_json, corroboration_count = excluded.corroboration_count,
+          physical_spec_json = CASE WHEN physical_spec_json = '{}' THEN excluded.physical_spec_json ELSE physical_spec_json END,
           promotion_track = excluded.promotion_track, form_id = excluded.form_id, target_spec_version = excluded.target_spec_version,
           potential_rank = excluded.potential_rank, potential_rationale_zh = excluded.potential_rationale_zh,
           ranker_attempt_id = excluded.ranker_attempt_id, updated_at = excluded.updated_at RETURNING *`)
@@ -323,6 +329,57 @@ export class ReservoirStore {
       }
       return null;
     });
+  }
+
+  // One observed lead can reveal several distinct sale units. Reuse the existing queue
+  // for each child so target limits, scratches and retry checkpoints still apply per form.
+  expandInvestigatedLead(claim, entries) {
+    if (!Array.isArray(entries) || !entries.length) throw new Error('A lead investigation needs at least one specification.');
+    const ids = entries.map(entry => assertNonemptyString(entry.form?.form_id, 'investigated form_id'));
+    if (new Set(ids).size !== ids.length) throw new Error('Each investigated sale unit needs a distinct form_id.');
+    const primaryId = claim.form_id ?? ids[0];
+    const primary = entries[ids.indexOf(primaryId)];
+    if (!primary) throw new Error('The resumed investigation omits its bound form.');
+    if (claim.origin_reservoir_id) return primary;
+
+    const boundPrimary = this.store.runInTransaction(() => {
+      const now = this.store._now();
+      const siblings = this.store.db.prepare('SELECT * FROM reservoir_items WHERE origin_reservoir_id = ?').all(claim.reservoir_id);
+      const recorded = new Map(siblings.map(row => [row.form_id, row]));
+      if (siblings.some(row => !ids.includes(row.form_id))) throw new Error('The resumed investigation omits a derived specification.');
+      let first;
+      for (const entry of entries) {
+        const { form } = this.store.upsertCandidateForm(entry.form);
+        const identity = entry.physical_spec == null ? '{}' : reservoirPhysicalIdentity(entry.physical_spec);
+        const previous = form.form_id === primaryId ? claim : recorded.get(form.form_id);
+        if ((previous?.inspected_spec_sha256 && previous.inspected_spec_sha256 !== form.spec_sha256) ||
+            (previous?.target_spec_version && previous.target_spec_version !== form.spec_version)) {
+          throw new Error('The previously investigated specification changed during this batch.');
+        }
+        if (form.form_id === primaryId) {
+          this.store.db.prepare(`UPDATE reservoir_items SET form_id=?, target_spec_version=?, inspected_spec_sha256=?,
+            card_as_of_date=?, physical_spec_json=CASE WHEN physical_spec_json='{}' THEN ? ELSE physical_spec_json END WHERE reservoir_id=?`)
+            .run(form.form_id, form.spec_version, form.spec_sha256, entry.card_as_of_date, identity, claim.reservoir_id);
+          first = { form_id: form.form_id, target_spec_version: form.spec_version, inspected_spec_sha256: form.spec_sha256,
+            card_as_of_date: entry.card_as_of_date };
+          continue;
+        }
+        if (previous) continue;
+        const key = canonicalJson(['derived_spec', claim.reservoir_id, form.form_id, form.spec_version]);
+        this.store.db.prepare(`INSERT INTO reservoir_items(
+          reservoir_id, origin_reservoir_id, synonym_cluster_key, canonical_label, primary_direction, source_channels_json,
+          corroboration_count, physical_spec_json, merge_provenance_json, promotion_track, potential_rank,
+          form_id, target_spec_version, inspected_spec_sha256, card_as_of_date, status, created_at, updated_at)
+          SELECT ?, reservoir_id, ?, ?, primary_direction, source_channels_json, corroboration_count, ?, merge_provenance_json,
+            promotion_track, potential_rank, ?, ?, ?, ?, 'queued', ?, ? FROM reservoir_items WHERE reservoir_id=?
+          ON CONFLICT(synonym_cluster_key) DO NOTHING`)
+          .run(randomUUID(), key, form.label, identity, form.form_id, form.spec_version, form.spec_sha256,
+            entry.card_as_of_date, now, now, claim.reservoir_id);
+      }
+      return first;
+    });
+    Object.assign(claim, boundPrimary);
+    return primary;
   }
 
   scratchReservoirItem(id, { scratch_scope: scope, scratch_reason_code: reason, form_id, spec_version, spec_sha256 }) {

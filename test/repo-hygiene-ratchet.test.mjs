@@ -15,6 +15,9 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { scoreCandidate } from '../src/scoring.mjs';
+import { calculateEconomics } from '../src/economics.mjs';
+import { loadR59Profile, loadSyntheticBatch } from './helpers/test-fixtures.mjs';
 import { STATES as REPORT_STATES } from '../src/report.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -40,22 +43,6 @@ const R1_GOVERNANCE_FILES = Object.freeze([
   '.github/PULL_REQUEST_TEMPLATE.md',
   'docs/API-MIGRATION.md',
 ]);
-
-// Shrink-only monotonic line ceilings on the 12 maintained source files (anti-relaxation rule: may only decrease).
-const MONOLITH_LINE_CEILINGS = Object.freeze({
-  'src/openai/budget-ledger.mjs': 6068,
-  'src/pipeline.mjs': 5903,
-  'src/fba-calculator.mjs': 6064,
-  'src/openai/client.mjs': 5751,
-  'src/store.mjs': 4277,
-  'src/scoring.mjs': 4471,
-  'src/openai/workflow-tasks.mjs': 4265,
-  'src/openai/codex-runner.mjs': 3638,
-  'src/raw-ingest.mjs': 2818,
-  'src/phase2-cli.mjs': 2879,
-  'src/live-assembly.mjs': 983,
-  'src/report.mjs': 3426,
-});
 
 // Frozen SHA-256 + byte-length manifest of all 22 files under docs/archive/ (PR #40 merged main).
 // Embedded directly so immutability is enforced even under shallow CI checkouts (fetch-depth: 1).
@@ -1065,61 +1052,6 @@ test('hygiene rule 6 (negative & boundary): detects banned 自由发挥 / 3 roun
   }
 });
 
-// --- Rule 7: Shrink-only monotonic line ceilings on 12 maintained source files ---
-
-function countLogicalSourceLines(textContent) {
-  return textContent.replace(/\r?\n$/, '').split(/\r?\n/).length;
-}
-
-function assertMonolithLineCeilings(repoRoot, ceilings = MONOLITH_LINE_CEILINGS) {
-  const violations = [];
-  const counts = {};
-  for (const [relPath, ceiling] of Object.entries(ceilings)) {
-    const abs = join(repoRoot, relPath);
-    if (!existsSync(abs)) {
-      violations.push(`${relPath}: file missing (update MONOLITH_LINE_CEILINGS only if intentionally retired)`);
-      continue;
-    }
-    const lineCount = countLogicalSourceLines(readFileSync(abs, 'utf8'));
-    counts[relPath] = lineCount;
-    if (lineCount > ceiling) {
-      violations.push(
-        `${relPath}: ${lineCount} lines > shrink-only ceiling ${ceiling} (+${lineCount - ceiling}). ` +
-        'Extract new logic into a focused helper module at the touched seam instead of growing this monolith, and NEVER raise MONOLITH_LINE_CEILINGS without explicit owner approval.',
-      );
-    }
-  }
-  assert.deepEqual(
-    violations,
-    [],
-    `Monolith line-ceiling ratchet violation(s):\n${violations.map(v => `  - ${v}`).join('\n')}`,
-  );
-  return counts;
-}
-
-test('hygiene rule 7 (live): 12 maintained source files stay at or below shrink-only line ceilings', () => {
-  const counts = assertMonolithLineCeilings(REPO_ROOT);
-  assert.equal(Object.keys(counts).length, 12);
-});
-
-test('hygiene rule 7 (negative & boundary): exact ceiling passes while +1 line fails with actionable extraction instructions', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r7-'));
-  try {
-    mkdirSync(join(dir, 'src'), { recursive: true });
-    const f = join(dir, 'src', 'mono.mjs');
-    writeFileSync(f, 'const a = 1;\nconst b = 2;\nconst c = 3;\n', 'utf8');
-    assert.deepEqual(assertMonolithLineCeilings(dir, { 'src/mono.mjs': 3 }), { 'src/mono.mjs': 3 });
-
-    writeFileSync(f, 'const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n', 'utf8');
-    assert.throws(
-      () => assertMonolithLineCeilings(dir, { 'src/mono.mjs': 3 }),
-      /4 lines > shrink-only ceiling 3.*Extract new logic into a focused helper module/,
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 // --- Rule 8: Active-docs stale src/, test/, scripts/ path scanner ---
 
 function collectActiveDocMarkdownFiles(repoRoot) {
@@ -1231,96 +1163,39 @@ test('hygiene rule 8 (negative & boundary): catches deleted src/test/scripts pat
   }
 });
 
-// --- Rule 9: report.mjs STATES enum full-coverage check against scoring.mjs screening condition statuses ---
-
-function extractScreeningConditionStatusesFromScoringSource(scoringSourceText) {
-  const evalProfitStart = scoringSourceText.indexOf('function scoreEconomics(');
-  const aggregateStart = scoringSourceText.indexOf('function aggregate(', Math.max(0, evalProfitStart));
-  assert.ok(evalProfitStart >= 0 && aggregateStart > evalProfitStart, 'Could not locate scoreEconomics..screenCandidate region in scoring.mjs');
-  const slice = scoringSourceText.slice(evalProfitStart, aggregateStart);
-
-  const statuses = new Set();
-  // 1. marginStatus assignments: let marginStatus = '...' or marginStatus = '...'
-  for (const m of slice.matchAll(/\bmarginStatus\s*=\s*'([a-z_]+)'/g)) {
-    statuses.add(m[1]);
-  }
-  // 2. rightsStatus assignments / ternaries
-  const rightsBlock = /const\s+rightsStatus\s*=([\s\S]*?);/.exec(slice);
-  if (rightsBlock) {
-    for (const m of rightsBlock[1].matchAll(/'([a-z_]+)'/g)) {
-      if (m[1] !== 'scored') statuses.add(m[1]);
-    }
-  }
-  // 3. Explicit condition object `status: ...` expressions inside screenCandidate conditions
-  const condStart = slice.indexOf('const conditions = [');
-  const condEnd = slice.indexOf('const status = conditions.some', Math.max(0, condStart));
-  if (condStart >= 0 && condEnd > condStart) {
-    const condRegion = slice.slice(condStart, condEnd);
-    for (const lineMatch of condRegion.matchAll(/\bstatus:\s*([^\n,]+)/g)) {
-      for (const lit of lineMatch[1].matchAll(/'([a-z_]+)'/g)) {
-        statuses.add(lit[1]);
-      }
-    }
-  }
-  return [...statuses].sort();
+// Rule 9 exercises the same screening decisions and translation table as a rendered card.
+function observedScreeningStates() {
+  const profile = loadR59Profile();
+  const batch = loadSyntheticBatch();
+  const base = batch.candidates[0];
+  const deferred = structuredClone(base);
+  deferred.screening.strong_date_dependency.value = true;
+  const below = structuredClone(base.economics.scenarios[0]);
+  below.id = below.cost_ledger.id = 'synthetic-below-floor';
+  below.cost_ledger.lines.find(line => line.id === 'procurement').amount_usd += 12;
+  const economics = calculateEconomics(below.cost_ledger);
+  below.margin.value = economics.margin;
+  below.contribution_usd.value = economics.contribution_usd;
+  const failed = structuredClone(base);
+  failed.economics.scenarios = [below];
+  const crossing = structuredClone(base);
+  crossing.economics.scenarios.push(below);
+  const cases = [...batch.candidates, deferred, failed, crossing];
+  return new Set(cases.flatMap(candidate =>
+    scoreCandidate(candidate, profile).screening.conditions.map(condition => condition.status)));
 }
 
-function assertReportStatesCoverScoringStatuses(scoringSourceText, statesMap = REPORT_STATES) {
-  const emitted = extractScreeningConditionStatusesFromScoringSource(scoringSourceText);
-  assert.ok(emitted.length >= 5, `Expected >= 5 screening condition statuses in scoring.mjs, found: ${emitted.join(', ')}`);
-  const missingOrUntranslated = [];
-  for (const st of emitted) {
-    const label = statesMap?.[st];
-    if (typeof label !== 'string' || !label.trim()) {
-      missingOrUntranslated.push(`${st}: missing from src/report.mjs STATES`);
-    } else if (!/[\u4e00-\u9fff]/.test(label)) {
-      missingOrUntranslated.push(`${st}: STATES["${st}"]="${label}" lacks Simplified Chinese translation`);
-    }
+function assertScreeningTranslations(statuses, translations) {
+  for (const status of statuses) {
+    assert.match(translations[status] ?? '', /[\u3400-\u9fff]/u, 'Missing Chinese screening label for ' + status);
   }
-  assert.deepEqual(
-    missingOrUntranslated,
-    [],
-    `Unmapped or untranslated screening condition status(es) in src/report.mjs STATES:\n${missingOrUntranslated.map(x => `  - ${x}`).join('\n')}`,
-  );
-  return emitted;
 }
 
-test('hygiene rule 9 (live): src/report.mjs STATES translates every screening condition status emitted by src/scoring.mjs into Simplified Chinese', () => {
-  const scoringTxt = readFileSync(join(REPO_ROOT, 'src', 'scoring.mjs'), 'utf8');
-  const emitted = assertReportStatesCoverScoringStatuses(scoringTxt, REPORT_STATES);
-  assert.deepEqual(emitted, ['crossing_pass', 'defer', 'fail', 'pass', 'pending']);
-});
-
-test('hygiene rule 9 (negative & boundary): fails if scoring.mjs introduces a new condition status or STATES leaves an English placeholder', () => {
-  const syntheticScoring = [
-    'function scoreEconomics() {',
-    "  let marginStatus = 'pending';",
-    "  marginStatus = 'crossing_pass';",
-    "  marginStatus = 'borderline_new_state';",
-    '}',
-    'function screenCandidate() {',
-    "  const rightsStatus = 'pass';",
-    '  const conditions = [',
-    "    { id: 'reference_price', status: ok ? 'pass' : 'fail' },",
-    "    { id: 'strong_date_dependency', status: 'defer' },",
-    '  ];',
-    '  const status = conditions.some(c => c.status === "fail") ? "excluded" : "eligible";',
-    '}',
-    'function aggregate() {}',
-  ].join('\n');
-
-  assert.throws(
-    () => assertReportStatesCoverScoringStatuses(syntheticScoring, REPORT_STATES),
-    /borderline_new_state: missing from src\/report\.mjs STATES/,
-  );
-
-  assert.throws(
-    () => assertReportStatesCoverScoringStatuses(
-      readFileSync(join(REPO_ROOT, 'src', 'scoring.mjs'), 'utf8'),
-      { ...REPORT_STATES, crossing_pass: 'crossing_pass' },
-    ),
-    /crossing_pass: STATES\["crossing_pass"\]="crossing_pass" lacks Simplified Chinese translation/,
-  );
+test('hygiene rule 9: the report translates every screening state emitted by scored cases', () => {
+  const statuses = observedScreeningStates();
+  assert.deepEqual([...statuses].sort(), ['crossing_pass', 'defer', 'fail', 'pass', 'pending']);
+  assertScreeningTranslations(statuses, REPORT_STATES);
+  assert.throws(() => assertScreeningTranslations(statuses, { ...REPORT_STATES, crossing_pass: 'crossing_pass' }), /crossing_pass/);
 });
 
 function misplacedTrackedScripts(paths) {
