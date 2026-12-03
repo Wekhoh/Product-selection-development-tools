@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
-import { selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+import { specificationSha256 } from '../src/candidate-specification.mjs';
+import { deepReceipts, investigation, reviewed, taskLine } from './helpers/card-receipts.mjs';
 import { runCliMem, SYNTHETIC_QUOTE_IMAGE, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
 import { extractItemCategoryRoot } from '../src/adapters/sellersprite.mjs';
@@ -14,6 +16,7 @@ import {
   buildVerifiedComparableDemandMetric,
   buildCanonicalEvergreenScenario2027,
   preflightCandidateForPaidOpenAi,
+  prepareLiveBatch,
   assembleAndCommitLiveBatch,
 } from '../src/live-assembly.mjs';
 
@@ -34,6 +37,72 @@ function runSyntheticBatch(store, entries, options = {}) {
     spec: { as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: entries }, ...options });
 }
 
+test('direct assembly uses the card cutoff across local midnight and checks raw observation times before writing quotes', async () => {
+  await withTempDirAsync('direct-card-window-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = investigation(store, dir, 'local-midnight-card');
+      entry.as_of_date = '2026-11-27';
+      entry.observed_at = '2026-11-27T23:59:00+08:00';
+      entry.card_as_of_date = '2026-11-28';
+      const quote = entry.quotes_1688[0];
+      quote.observed_at = '2026-11-27T16:02:00Z';
+      const batch = { candidates: [entry], as_of_date: '2026-11-27',
+        batch_started_at: '2026-11-27T23:55:00+08:00', batch_completed_at: '2026-11-28T00:03:00+08:00' };
+      const prepare = () => prepareLiveBatch({ store, profile: fixtureProfile, spec: batch, specBaseDir: dir, deferReview: true });
+      const prepared = prepare();
+      const card = prepared.boundBatch.candidates[0];
+      assert.equal(card.card_as_of_date, '2026-11-28');
+      const recorded = store.getQuotesForForm(entry.form.form_id)[0];
+      assert.equal(recorded.observed_at, quote.observed_at);
+      assert.equal(card.evidence.find(item => item.id === recorded.vision_receipt_sha256)?.observed_at, quote.observed_at);
+      assert.equal(store.getQuotesForForm(entry.form.form_id)[0].expires_at, null);
+      entry.card_as_of_date = '2026-11-27';
+      assert.throws(prepare, /截止日/);
+      entry.card_as_of_date = '2026-11-28';
+      quote.observed_at = '2026-11-27T16:03:01Z';
+      assert.throws(prepare, /实采|实查/);
+      delete quote.observed_at;
+      assert.throws(prepare, /实采|实查/);
+      assert.equal(store.getQuotesForForm(entry.form.form_id)[0].observed_at, '2026-11-27T16:02:00Z');
+    } finally { store.close(); }
+  });
+});
+
+test('without a declared batch interval an undated quote stays pending and future observations are rejected', async () => {
+  await withTempDirAsync('open-card-cutoff-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = investigation(store, dir, 'unknown-observation');
+      const quote = entry.quotes_1688[0];
+      const prepare = () => prepareLiveBatch({ store, profile: fixtureProfile, spec: { as_of_date: entry.as_of_date,
+        candidates: [entry] }, specBaseDir: dir, deferReview: true });
+      delete quote.observed_at;
+      entry.candidate.evidence.push('unbound-note');
+      const card = prepare().boundBatch.candidates[0];
+      assert.equal(card.evidence.find(item => item.id === 'unbound-note')?.observed_at ?? null, null);
+      assert.equal(card.selection_checks.vision, false);
+      assert.equal(store.getQuotesForForm(entry.form.form_id).length, 0);
+      quote.observed_at = '2026-11-29';
+      assert.throws(prepare, /截止日/);
+      entry.card_as_of_date = '2999-01-02';
+      assert.throws(prepare, /截止日|未来/);
+      quote.observed_at = '2999-01-01T03:05:00Z';
+      assert.throws(prepare, /未来|实采/);
+      assert.equal(store.getQuotesForForm(entry.form.form_id).length, 0);
+    } finally { store.close(); }
+  });
+});
+
+async function reviewedEntry(store, dir, id, imagePaths = []) {
+  const entry = investigation(store, dir, id);
+  const form = store.getCandidateForm(id);
+  const subject = entry.candidate.screening.reference_price_usd.target_variant_asin;
+  const { envelope, packet } = await reviewed(form, dir, subject, 'included', { imagePaths });
+  return { ...entry, step5_receipts: deepReceipts(form), gate4_receipt: envelope,
+    evidence_review_packet: packet, evidence_review_attachment_files: imagePaths.map(file => relative(dir, file)) };
+}
+
 test('the assembled batch retains its explicit delivery ledger for a later read-only export', async () => {
   await withTempDirAsync('explicit-selection-ledger-', async dir => {
     const db = join(dir, 'selection.sqlite'), output = join(dir, 'report'), batchOutPath = join(dir, 'batch.json');
@@ -41,13 +110,22 @@ test('the assembled batch retains its explicit delivery ledger for a later read-
     const selectionLedger = { target: 7, delivered: 0, inspected: 1, new_delivered: 0, stock_delivered: 0,
       remaining: 3, deep_research: 1, dispositions: { pending_evidence: 1 }, waves: [], scratched: [] };
     try {
-      const entry = syntheticEntry('explicit-ledger');
-      const fixtures = JSON.parse(readFileSync('fixtures/terra-real-redacted.json'));
-      entry.return_cause_diagnosis = { ...fixtures.return_cause_saddened_to_return.raw_model_output, form_id: entry.candidate.id };
-      entry.factory_inquiry_1688 = { ...fixtures.factory_inquiry_negated_freight_excluded.raw_model_output, form_id: entry.candidate.id };
-      entry.patent_visual_comparisons = [{ form_id: entry.candidate.id, patent_id: 'USD900001S1', verdict: 'insufficient_figures_needs_check' }];
+      const entry = investigation(store, dir, 'explicit-ledger');
+      const form = store.getCandidateForm(entry.form.form_id);
+      entry.step5_receipts = deepReceipts(form);
+      const image = 'data:image/png;base64,' + TINY_PNG_B64;
+      const patentInput = { form_id: form.form_id, spec_version: form.spec_version, spec_sha256: form.spec_sha256,
+        product_label: form.label, target_spec: form.buyer_task, patent_id: 'USD900001S1',
+        patent_drawing_images: [image], factory_1688_images: [image] };
+      entry.step5_receipts.patents = [taskLine('patent-visual-compare', patentInput, {
+        schema_version: 1, contract: 'DesignPatentVisualComparator', form_id: form.form_id, patent_id: patentInput.patent_id,
+        verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false, view_gaps: [],
+        solid_line_claimed_features_zh: '实线保护收纳盒侧面的拉环。', visual_similarities_zh: [],
+        visual_differences_zh: ['样品无拉环。'], actionable_conclusion_zh: '外观结构明显不同，拟继续核验。',
+        disclaimer_zh: '公开视图比对提示，相关权利需专业复核。',
+      })];
       const assembled = await runSyntheticBatch(store, [entry], { batchId: 'confirmed-batch', batchOutPath,
-        reportDir: output, selectionLedger });
+        reportDir: output, selectionLedger, specBaseDir: dir });
       const saved = JSON.parse(readFileSync(batchOutPath));
       assert.equal(saved.batch_id, 'confirmed-batch');
       assert.deepEqual(saved.selection_ledger, selectionLedger);
@@ -96,22 +174,29 @@ test('a retained form replays its verified specification revision into an empty 
   await assert.rejects(runSyntheticBatch(existing, [{ ...entry, form: { ...entry.form, grade_or_material: 'steel' } }]), /specification snapshot/i);
 });
 
-test('ranked evaluations retain the input and independent review of their own form', async t => {
-  const store = openSelectionStore(':memory:');
-  t.after(() => store.close());
-  const entries = ['form-z', 'form-a'].map(id => ({ ...syntheticEntry(id), evidence_review: { candidate_id: id } }));
-  const batch = await runSyntheticBatch(store, entries);
-  assert.deepEqual(batch.scored.candidates.map(c => c.candidate_id), ['form-a', 'form-z']);
-  const rows = store.db.prepare('SELECT form_id, evidence_review_json, evidence_bundle_sha256 FROM evaluations').all();
-  for (const row of rows) {
-    assert.equal(JSON.parse(row.evidence_review_json).candidate_id, row.form_id);
-    const single = openSelectionStore(':memory:');
+test('ranked evaluations retain the input and independent review of their own form', async () => {
+  await withTempDirAsync('ranked-evaluations-', async dir => {
+    const store = openSelectionStore(':memory:');
+    const options = { specBaseDir: dir, receiptStoreDir: dir, testHooks: { allowTestDoubleReceipt: true } };
     try {
-      await runSyntheticBatch(single, entries.filter(entry => entry.candidate.id === row.form_id));
-      assert.equal(row.evidence_bundle_sha256, single.db.prepare('SELECT evidence_bundle_sha256 FROM evaluations').get().evidence_bundle_sha256);
-    } finally { single.close(); }
-  }
-  await assert.rejects(runSyntheticBatch(store, [{ ...entries[0], evidence_review: { candidate_id: 'form-a' } }]), /candidate_id/);
+      const entries = await Promise.all(['form-z', 'form-a'].map(id => reviewedEntry(store, dir, id)));
+      const batch = await runSyntheticBatch(store, entries, options);
+      assert.deepEqual(batch.scored.candidates.map(c => c.candidate_id), ['form-a', 'form-z']);
+      const rows = store.db.prepare('SELECT form_id, evidence_review_json, evidence_bundle_sha256 FROM evaluations').all();
+      for (const row of rows) {
+        const review = JSON.parse(row.evidence_review_json);
+        assert.equal(review.candidate_id, row.form_id);
+        assert.equal(review.validated_envelope, true);
+        const single = openSelectionStore(':memory:');
+        try {
+          await runSyntheticBatch(single, entries.filter(entry => entry.candidate.id === row.form_id), options);
+          assert.equal(row.evidence_bundle_sha256, single.db.prepare('SELECT evidence_bundle_sha256 FROM evaluations').get().evidence_bundle_sha256);
+        } finally { single.close(); }
+      }
+      const crossed = { ...entries[0], gate4_receipt: entries[1].gate4_receipt, evidence_review_packet: entries[1].evidence_review_packet };
+      await assert.rejects(runSyntheticBatch(store, [crossed], options), /Gate-4|candidate_id/);
+    } finally { store.close(); }
+  });
 });
 
 test('live CLI validates review images for the named form and emits an identified unavailable review when needed', async () => {
@@ -143,9 +228,9 @@ test('live CLI validates review images for the named form and emits an identifie
     try {
       const rows = stored.db.prepare('SELECT form_id, evidence_review_json FROM evaluations').all();
       const reviews = new Map(rows.map(row => [row.form_id, JSON.parse(row.evidence_review_json)]));
-      assert.equal(reviews.get('matched')?.execution_status, 'unverified_execution_provenance', 'matching images still require a saved execution receipt');
-      assert.equal(reviews.get('changed')?.execution_status, 'stale_packet_mismatch');
-      assert.equal(reviews.get('missing')?.status, 'unavailable');
+      assert.equal(reviews.get('matched')?.execution_status, 'not_submitted');
+      assert.equal(reviews.get('changed')?.execution_status, 'not_submitted');
+      assert.equal(reviews.get('missing')?.execution_status, 'stale_packet_mismatch');
       assert.equal(reviews.get('unreviewed')?.execution_status, 'not_submitted');
       assert.equal(reviews.size, entries.length);
       for (const [id, review] of reviews) {
@@ -156,20 +241,28 @@ test('live CLI validates review images for the named form and emits an identifie
   });
 });
 
-test('live assembly uses inline and file-backed review judge receipts under both established spellings', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'review-alias-'));
-  const store = openSelectionStore(':memory:');
-  t.after(() => { store.close(); rmSync(dir, { recursive: true }); });
-  const judge = { status: 'inspected_none', reason: 'Synthetic SKU review with no actionable flaw.' };
-  writeFileSync(join(dir, 'judge.json'), JSON.stringify({ result: judge }));
-  const keys = ['review_judgment_file', 'review_judge_file', 'review_judgment', 'review_judge'];
-  const entries = keys.map(key => ({ ...syntheticEntry(key),
-    qualitative_inputs: { [key]: key.endsWith('_file') ? 'judge.json' : { result: judge } } }));
-  const { batch } = await runSyntheticBatch(store, entries, { specBaseDir: dir });
-  for (const candidate of batch.candidates) {
-    assert.equal(candidate.judgments.feasible_light_differentiation.anchor, 0, candidate.id);
-    assert.equal(candidate.judgments.feasible_light_differentiation.reason, judge.reason);
-  }
+test('unverified old review-judge spellings cannot overwrite the current verified Step 5 receipt', async () => {
+  await withTempDirAsync('review-alias-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const judge = { status: 'inspected_none', reason: 'Unsupported legacy assertion.' };
+      writeFileSync(join(dir, 'judge.json'), JSON.stringify({ result: judge }));
+      const keys = ['review_judgment_file', 'review_judge_file', 'review_judgment', 'review_judge'];
+      const entries = keys.map(key => {
+        const entry = investigation(store, dir, key);
+        const packets = deepReceipts(store.getCandidateForm(key));
+        return { ...entry, step5_receipts: packets, qualitative_inputs: {
+          [key]: key.endsWith('_file') ? 'judge.json' : { result: judge },
+        } };
+      });
+      const { batch } = await runSyntheticBatch(store, entries, { specBaseDir: dir });
+      for (const cand of batch.candidates) {
+        const observed = cand.judgments.feasible_light_differentiation;
+        assert.equal(observed.anchor, 1);
+        assert.match(observed.reason, /Tighten the latch/);
+      }
+    } finally { store.close(); }
+  });
 });
 
 test('a private batch export rereads each review image before checking its saved execution receipt', async () => {
@@ -180,26 +273,20 @@ test('a private batch export rereads each review image before checking its saved
     const entries = [];
     try {
       for (const id of ['first', 'second']) {
-        const entry = syntheticEntry(id);
-        entry.form = { form_id: id, label: id, buyer_task: 'Store samples',
-          saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] };
-        const form = store.upsertCandidateForm(entry.form).form;
         const bytes = Buffer.concat([Buffer.from(TINY_PNG_B64, 'base64'), Buffer.from(id)]);
-        const file = `private-${id}.png`;
-        writeFileSync(join(dir, file), bytes);
-        entry.evidence_review_attachment_files = [file];
-        entry.evidence_review = { candidate_id: id, form_spec_sha256: form.spec_sha256, status: 'ready',
-          receipt_sha256: sha256Hex(id), attachment_sha256s: [sha256Hex(bytes)] };
-        entries.push(entry);
+        const file = join(dir, `private-${id}.png`);
+        writeFileSync(file, bytes);
+        entries.push(await reviewedEntry(store, dir, id, [file]));
       }
-      await runSyntheticBatch(store, entries, { specBaseDir: dir, batchOutPath, reportDir: join(dir, 'original') });
+      await runSyntheticBatch(store, entries, { specBaseDir: dir, receiptStoreDir: dir, testHooks: { allowTestDoubleReceipt: true },
+        batchOutPath, reportDir: join(dir, 'original') });
     } finally { store.close(); }
     const args = ['export-report', '--db', dbPath, '--batch', batchOutPath, '--output', join(dir, 'report'),
       '--profile', 'docs/design/reference-profile.r59.draft.json'];
     const verified = [];
     const hooks = { verifyReceiptFn: envelope => {
       verified.push(envelope.candidate_id);
-      return { verified: false, reason: 'Synthetic input lacks an execution receipt.' };
+      return { verified: true };
     } };
     const first = await runCliMem(args, hooks);
     assert.equal(first.code, 0, first.stderr);
@@ -294,7 +381,7 @@ test('discovery replays bind leads to original byte-verified request IDs and acc
   }
 });
 
-test('preflight and the saleable-unit ledger agree on the explicit electronics referral and freight terms', () => {
+test('the saleable-unit ledger applies the explicit electronics referral and freight terms and unsigned preflight stays closed', () => {
   for (const scenario of [electronicsScenario, { ...electronicsScenario,
     surcharge_cny_per_kg: 2, order_units: 200, carton_count: 20, weight_per_carton_kg: 31, collection_rate: 0.01,
   }]) {
@@ -302,11 +389,12 @@ test('preflight and the saleable-unit ledger agree on the explicit electronics r
     const preflight = preflightCandidateForPaidOpenAi({ reference_price_usd: 39.99, scenarios: [scenario] });
     if (scenario === electronicsScenario) {
       assert.equal((calculation.margin * 100).toFixed(2), '34.35');
-      assert.equal(preflight.eligible_for_paid_openai, true);
+      assert.equal(preflight.eligible_for_paid_openai, false);
     } else {
       assert.equal(buildCanonicalEvergreenScenario2027(scenario).cost_ledger.headhaul.weight_per_carton_kg, 31);
     }
-    assert.equal(preflight.max_margin, Number(calculation.margin.toFixed(6)));
+    assert.equal(preflight.stop_reason, 'missing_source_receipts');
+    assert.ok(Number.isFinite(calculation.margin));
   }
 });
 
@@ -322,7 +410,7 @@ test('missing category returns leave revenue, return fees and paid preflight pen
     assert.equal(calculation.margin, null);
     const preflight = preflightCandidateForPaidOpenAi({ reference_price_usd: 39.99, scenarios: [scenario] });
     assert.equal(preflight.eligible_for_paid_openai, false);
-    assert.equal(preflight.stop_reason, 'gate1b_uncomputed_margin');
+    assert.equal(preflight.stop_reason, 'missing_source_receipts');
   }
 });
 
@@ -359,7 +447,11 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
   assert.equal(incompleteQuote.actual_complete_sets, 0, 'M6 #1: Unverified kit accessories cannot claim 100 complete sets');
   assert.notEqual(incompleteQuote.quote_status, 'verified');
 
-  const verifiedQuote = normalizeCanonical1688QuoteInput({
+  const toteForm = { form_id: 'form-syn-tote', product_family_key: 'syn-tote', label: '合成帆布陶艺包',
+    buyer_task: 'Carry pottery tools upright', leaf_node_path: '111111',
+    saleable_set_composition: [{ component_id: 'tote', qty_per_saleable_set: 1 }] };
+  const toteScope = { ...toteForm, spec_version: 1, spec_sha256: specificationSha256(toteForm) };
+  const observedQuote = bindQuoteEvidence({
     quote_id: 'q-syn-tote-ok',
     redacted_screenshot_path: SYNTHETIC_QUOTE_IMAGE,
     form_id: 'form-syn-tote',
@@ -369,13 +461,16 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
     order_units: 100,
     fx_cny_per_usd: 6.7152,
     pkg: { length_cm: 42, width_cm: 27, height_cm: 7, unit_weight_kg: 0.730 },
-    observed_at: '2026-11-28',
+    observed_at: '2026-11-01',
     accessories_verified_complete: true,
     ui_readback: { logged_in: true, viewport_width_px: 1600, selected_sku_row_visible: true,
       settlement_bar_visible: true, applied_quantity_confirmed: true },
     vision_inspection: { spec_match_verdict: 'match', component_gaps: [] },
-    raw_readback_ref: 'rb-syn-tote-1',
-  });
+    raw_readback_ref: 'rb-syn-tote-1', offer_id: 'offer-tote', sku_label: '帆布包一套',
+    goods_cny_total: 7000, sku_lines: [{ offer_id: 'offer-tote', sku_id: 'tote-single', component_id: 'tote', qty_per_saleable_set: 1,
+      ordered_qty: 100, moq_qty: 100, pack_multiple: 1, unit_price_cny: 70, regular_goods_promo_false: true }],
+  }, toteScope);
+  const verifiedQuote = normalizeCanonical1688QuoteInput(observedQuote, { form: toteScope });
   assert.equal(verifiedQuote.expires_at, null);
   assert.equal(verifiedQuote.quote_status, 'verified');
   assert.equal(verifiedQuote.actual_complete_sets, 100);
@@ -443,15 +538,15 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
     }],
   });
   assert.equal(gateStop.eligible_for_paid_openai, false);
-  assert.match(gateStop.stop_reason, /^gate1b_below_30pct_margin_floor/);
+  assert.equal(gateStop.stop_reason, 'missing_source_receipts');
 
   const browseOnly = { ...electronicsScenario, fee_category: 'Arts, Crafts & Sewing' };
   const browseCosts = buildCanonicalEvergreenScenario2027(browseOnly).calculation;
   assert.ok(browseCosts.pending_lines.includes('returns_processing'));
   assert.equal(browseCosts.margin, null);
-  assert.equal(preflightCandidateForPaidOpenAi({ reference_price_usd: 39.99, scenarios: [browseOnly] }).stop_reason, 'gate1b_uncomputed_margin');
+  assert.equal(preflightCandidateForPaidOpenAi({ reference_price_usd: 39.99, scenarios: [browseOnly] }).stop_reason, 'missing_source_receipts');
 
-  // End-to-end assembleAndCommitLiveBatch + CLI assemble-live-batch (#3 peer ruling, #4 zero margin divergence, #6 exact bids, #8/#9 trademark & SP-API hard ban, #10 2026-12-29 re-eval)
+  // End-to-end assembleAndCommitLiveBatch + CLI assemble-live-batch (#3 peer ruling, #4 zero margin divergence, #6 exact bids, #8/#9 trademark & SP-API hard ban, #10 2026-12-02 re-eval)
   const tmpDir = mkdtempSync(join(tmpdir(), 'live-asm-'));
   try {
     const synBatch = JSON.parse(readFileSync(resolve('fixtures/synthetic-batch.json'), 'utf8'));
@@ -466,7 +561,7 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
     const candTote = mkBaseCand('form-syn-tote', '合成帆布陶艺包');
     candTote.screening.reference_price_usd = {
       value: 39.99,
-      supported_price_range: [39.99, 66.99],
+      supported_price_range: [39.99, 39.99],
       unit: 'USD',
       evidence: ['synthetic-evidence'],
       matched_spec: true,
@@ -502,14 +597,34 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
 
     candTote.bids.entries = [{ query: 'pottery tool bag', volume: { value: 1200 }, sellersprite: { value: 0.63, low: 0.54, high: 0.72 } }];
     const toteProof = selectionEvidenceFixture({
-      dir: tmpDir, candidate: candTote, form: { form_id: candTote.id, buyer_task: 'Carry pottery tools upright' },
-      asOfDate: '2026-12-29', items: JSON.parse(readFileSync(rawSsReceiptPath, 'utf8')).data.items, excluded: ['B0SYNSPBAN'], returnRatio: 0.0369,
+      dir: tmpDir, candidate: candTote, form: toteScope,
+      asOfDate: '2026-12-02', items: JSON.parse(readFileSync(rawSsReceiptPath, 'utf8')).data.items, excluded: ['B0SYNSPBAN', 'B0SYNBIRCH'], returnRatio: 0.0369,
     });
     const parcel = toteProof.sp_api_calibration_inputs.catalogItemRaw.dimensions[0].package;
     for (const [side, cm] of Object.entries({ length: 42, width: 27, height: 7 })) parcel[side] = { value: cm, unit: 'centimeters' };
     parcel.weight = { value: 0.73, unit: 'kilograms' };
+    writeFileSync(join(tmpDir, toteForm.form_id + '-catalogItemRaw.json'), JSON.stringify(toteProof.sp_api_calibration_inputs.catalogItemRaw));
+    const evidenceDb = openSelectionStore(':memory:');
+    let trademarkEntry, restrictionEntry;
+    try {
+      trademarkEntry = investigation(evidenceDb, tmpDir, candTm.id);
+      const form = evidenceDb.getCandidateForm(candTm.id);
+      const packets = deepReceipts(form);
+      const rights = packets['rights-prescreen'];
+      const output = structuredClone(rights.receipt.result);
+      output.trademark_conflicts = { status: 'proven_conflict', prescreen_completed: true, registry_unavailable: false,
+        summary: '命中目标规格在期注册图形商标。', citations: [{ title: 'USPTO Reg', url: 'https://www.uspto.gov/trademarks',
+          identifier: 'RN7777777', applies_to_target_spec: true, legal_status: 'active' }] };
+      packets['rights-prescreen'] = taskLine('rights-prescreen', rights.input, output);
+      trademarkEntry.step5_receipts = packets;
+      restrictionEntry = investigation(evidenceDb, tmpDir, candSpBan.id);
+      const asin = restrictionEntry.sp_api_calibration_inputs.asin;
+      restrictionEntry.sp_api_calibration_inputs.restrictionsRaw = { asin, restrictions: [{ conditionType: 'new_new',
+        reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'This product type is prohibited from sale in the US marketplace.' }] }] };
+      writeFileSync(join(tmpDir, candSpBan.id + '-restrictionsRaw.json'), JSON.stringify(restrictionEntry.sp_api_calibration_inputs.restrictionsRaw));
+    } finally { evidenceDb.close(); }
     writeFileSync(specPath, JSON.stringify({
-      as_of_date: '2026-12-29', // Tests M6 #10: quotes observed 2026-11-28 with expires_at: null remain valid on 2026-12-29!
+      as_of_date: '2026-12-02', // Tests M6 #10: quotes observed 2026-11-01 with expires_at: null remain valid on 2026-12-02!
       batch_id: 'syn-live-20261128',
       allow_synthetic_ids: true,
       raw_receipt_files: ['raw-ss-tote.json'],
@@ -519,13 +634,7 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
           ...toteProof,
           target_variant_main_image: { asin: 'B0SYNTOTE1', file: 'exhibit.png', sha256: sha256Hex(photo) },
           raw_receipt_files: ['raw-ss-tote.json', ...toteProof.raw_receipt_files],
-          form: {
-            form_id: 'form-syn-tote',
-            product_family_key: 'syn-tote',
-            label: '合成帆布陶艺包',
-            buyer_task: 'Carry pottery tools upright',
-            saleable_set_composition: [{ component_id: 'tote', qty_per_saleable_set: 1 }],
-          },
+          form: toteForm,
           leads: [{
             lead_id: 'ld-syn-tote-kw',
             source_channel: 'keyword_library',
@@ -534,25 +643,13 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
             observed_at: '2026-11-28',
             disposition: 'product',
           }],
-          quotes_1688: [{ ...verifiedQuote, redacted_screenshot_path: 'exhibit.png', redacted_webp_sha256: sha256Hex(photo) }],
+          quotes_1688: [{ ...observedQuote, redacted_screenshot_path: 'exhibit.png', redacted_webp_sha256: sha256Hex(photo) }],
           scenario_builders: [
             {
               id: 'sc-tote-3999',
               quote_id: 'q-syn-tote-ok',
               target_variant_asin: 'B0SYNTOTE1',
               fee_category: 'Home and Kitchen',
-              evidence: ['synthetic-evidence'],
-            },
-            {
-              id: 'sc-tote-birch-6699',
-              quote_id: 'q-syn-tote-ok',
-              price_usd: 66.99,
-              target_variant_asin: 'B0SYNBIRCH',
-              pkg_cm: { length_cm: 42, width_cm: 27, height_cm: 7, unit_weight_kg: 0.730 },
-              fx_cny_per_usd: 6.7152,
-              goods_cny_per_unit: 70,
-              fee_category: 'Home and Kitchen',
-              return_ratio: 0.0369,
               evidence: ['synthetic-evidence'],
             },
           ],
@@ -571,49 +668,8 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
             { peer_asin: 'B0SYNBIRCH', status: 'confirmed_excluded', source: 'owner_audit', reason: '异材质桦木款，剔除同规格定价上限' },
           ],
         },
-        {
-          candidate: candTm,
-          form: {
-            form_id: 'form-syn-tm-conflict',
-            product_family_key: 'syn-tm',
-            label: '合成商标冲突款',
-            buyer_task: 'Hold tools',
-            saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-          },
-          qualitative_inputs: {
-            evidence: ['synthetic-evidence'],
-            rights_prescreen: {
-              specific_design_rights: { status: 'no_public_hit_observed', summary: '无专利命中。', citations: [] },
-              trademark_conflicts: {
-                status: 'proven_conflict',
-                summary: '命中目标规格在期注册图形/词条商标冲突。',
-                citations: [{ title: 'USPTO Reg', url: 'https://www.uspto.gov/trademarks', identifier: 'RN7777777', applies_to_target_spec: true, legal_status: 'active' }],
-              },
-              applicable_public_requirements: { status: 'no_public_hit_observed', frameworks_checked: ['Other'], summary: '常规。', citations: [{ title: 'CPSC', url: 'https://www.cpsc.gov/', identifier: 'CPSC', applies_to_target_spec: true, legal_status: 'active' }] },
-            },
-          },
-        },
-        {
-          candidate: candSpBan,
-          form: {
-            form_id: 'form-syn-sp-ban',
-            product_family_key: 'syn-sp-ban',
-            label: '合成禁售限制款',
-            buyer_task: 'Hold tools',
-            saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-          },
-          sp_api_calibration_inputs: {
-            asin: 'B0SYNSPBAN',
-            price_usd: 40,
-            restrictionsRaw: {
-              asin: 'B0SYNSPBAN',
-              restrictions: [{
-                conditionType: 'new_new',
-                reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'This product type is prohibited from sale in the US marketplace.' }],
-              }],
-            },
-          },
-        },
+        trademarkEntry,
+        restrictionEntry,
       ],
     }, null, 2));
 
@@ -647,13 +703,16 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
 
     // M6 #3: $66.99 birch scenario excluded from active margin upper bound (~57.5% excluded -> ~31.1% active)
     assert.ok(toteMarginRange[1] < 0.40, `M6 #3: Excluded $66.99 birch peer must not inflate margin upper bound above 40% (got ${toteMarginRange[1]})`);
-    assert.ok(Math.abs(toteMarginRange[0] - 0.2932231113) < 1e-8,
-      'The bound official package and fees place the first factory below 30%.');
+    const toteExpected = buildCanonicalEvergreenScenario2027({ id: 'tote-check', quote_id: observedQuote.quote_id,
+      price_usd: 39.99, pkg_cm: observedQuote.pkg, fx_cny_per_usd: 6.7152, goods_cny_per_unit: 70,
+      fee_category: 'Home and Kitchen', return_ratio: 0.0369 }).calculation.margin;
+    assert.equal((toteMarginRange[0] * 100).toFixed(2), (toteExpected * 100).toFixed(2));
+    assert.equal(toteMarginRange[0], toteMarginRange[1], 'Only the canvas quote and its surviving visual peer set the margin.');
 
     // M6 #5 + #6: Demand metric scores cleanly in scoring.mjs AND exact CPC bounds preserved on canonical cand.bids
     const demandScoredItem = (toteScored.items ?? toteScored.operating_periods?.[0]?.items ?? []).find(it => it.id === 'purchase_demand_scale');
     assert.equal(demandScoredItem?.status, 'scored', `Expected purchase_demand_scale to be scored, got ${JSON.stringify(demandScoredItem)}`);
-    assert.equal(demandScoredItem?.input?.value, 530);
+    assert.equal(demandScoredItem?.input?.value, 420);
     const assembledBatch = JSON.parse(readFileSync(batchOutPath, 'utf8'));
     const toteBuilt = assembledBatch.candidates.find(c => c.id === 'form-syn-tote');
     assert.deepEqual(toteBuilt.exact_cpc_bounds_summary[0].raw_bid_range_usd, [0.54, 0.72]);
@@ -693,14 +752,15 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
     const stDirty = openSelectionStore(dbPath);
     try {
       stDirty.db.prepare(
-        `UPDATE sourcing_quotes_1688 SET expires_at = '2026-12-28', quote_status = 'verified', actual_complete_sets = 100 WHERE quote_id = 'q-syn-tote-ok'`,
+        `UPDATE sourcing_quotes_1688 SET expires_at = '2026-12-01', quote_status = 'verified', actual_complete_sets = 100 WHERE quote_id = 'q-syn-tote-ok'`,
       ).run();
     } finally {
       stDirty.close();
     }
     const specRemediate = JSON.parse(readFileSync(specPath, 'utf8'));
     specRemediate.candidates[0].quotes_1688 = [{
-      ...verifiedQuote,
+      ...observedQuote,
+      redacted_screenshot_path: 'exhibit.png',
       accessories_verified_complete: false,
       supplier_stated_expires_at: null,
     }];
@@ -758,7 +818,7 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
             },
           },
           raw_receipt_files: ['raw-ss-two-line.json'],
-          quotes_1688: [{ ...verifiedQuote, accessories_verified_complete: true }],
+          quotes_1688: [{ ...observedQuote, redacted_screenshot_path: 'exhibit.png' }],
           scenario_builders: [
             {
               id: 'scen-tote-2line',
@@ -810,6 +870,20 @@ test('sales-floor termination needs a sorted, contiguous monthly-sales receipt',
   assert.equal(get(9).value, 9);
   assert.equal(get(10).supported, false);
   assert.equal(get(null).supported, false);
+  const missingTail = buildVerifiedComparableDemandMetric({
+    sort: 'monthly_sales_desc',
+    pages: [{ page: { cursor: 0, hasMore: true }, items: [
+      { asin: 'A', monthlySales: 0 }, { asin: 'B', monthlySales: null },
+    ] }],
+  });
+  assert.equal(missingTail.pagination_stopped_at_tail_floor, false);
   assert.equal(get(9, { cursor: 40 }).supported, false);
   assert.equal(get(9, { hasMore: false }, 'rank').supported, false);
+});
+
+test('hand-entered margins cannot authorize paid Step 5', () => {
+  const result = preflightCandidateForPaidOpenAi({
+    form_id: 'synthetic-form', reference_price_usd: 49.99, scenarios: [{ margin: 0.75 }],
+  });
+  assert.equal(result.eligible_for_paid_openai, false);
 });

@@ -11,6 +11,7 @@ import {
   validateRedactedDestination,
 } from '../src/contracts.mjs';
 import {
+  openSelectionStore,
   computeEvidenceBundleHash,
   canonicalJson,
   stripAdvisoryAttachmentsForBundleHash,
@@ -29,7 +30,7 @@ import {
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
 import { FBA_2027_METADATA, getFba2027RateTableSnapshot } from '../src/fba-calculator.mjs';
 import {
-  openSelectionStoreWithDefaultUiReadback as openSelectionStore,
+  DEFAULT_R59_UI_READBACK,
   withTempDir as _withTempDir,
   withTempDirAsync as _withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
@@ -39,6 +40,35 @@ const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.jso
 
 const withTempDir = fn => _withTempDir('phase2-test-', fn);
 const withTempDirAsync = fn => _withTempDirAsync('phase2-test-', fn);
+
+test('redteam-review on a new current spec reports missing eligibility evidence without a successful skip receipt', async () => {
+  await withTempDirAsync(async dir => {
+    const dbPath = join(dir, 'new-card.sqlite');
+    const store = openSelectionStore(dbPath);
+    const { form } = store.upsertCandidateForm({ form_id: 'fresh-glass', label: 'Glass jar',
+      buyer_task: 'Store tea', saleable_set_composition: { pcs: 1 }, grade_or_material: 'Glass' });
+    store.close();
+    const packetPath = join(dir, 'packet.json');
+    const outputPath = join(dir, 'review.json');
+    writeFileSync(packetPath, JSON.stringify({
+      review_id: 'fresh-review', candidate: { subject_id: form.form_id, intended_use: 'Store tea',
+        saleable_spec: { pcs: 1 }, form_spec_sha256: form.spec_sha256 },
+      subjects: [{ subject_id: 'peer', spec: 'Glass' }],
+      criteria: { criteria_version: 'current', rules: [{ id: 'fit', description: 'Comparable sale unit' }] },
+      questions: [{ id: 'q', text: 'Match?', subject_ids: ['peer'], criterion_ids: ['fit'] }], evidence: [],
+    }));
+    let diagnostic = '';
+    let invoked = false;
+    const sink = { write: text => { diagnostic += text; } };
+    const code = await runPhase2Cli(['redteam-review', '--db', dbPath, '--packet', packetPath, '--output', outputPath,
+      '--service-tier', 'ultrafast'], { stdout: sink, stderr: sink },
+    { codexReceiptDir: join(dir, 'receipts'), codexMockExecutor: async () => { invoked = true; } });
+    assert.notEqual(code, 0);
+    assert.match(diagnostic, /--input/);
+    assert.equal(invoked, false);
+    assert.equal(existsSync(outputPath), false);
+  });
+});
 
 test('repair-evaluation-bindings authenticates historical reports, relinks sorted inputs atomically and preserves provenance', async () => {
   await withTempDirAsync(async dir => {
@@ -535,6 +565,7 @@ test('Phase 2 Contracts & PII Redaction: rejects raw PII, promo quotes, carton/M
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-carton-check',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ ...validSkuLines[0], ordered_qty: 125 }],
@@ -552,6 +583,7 @@ test('Phase 2 Contracts & PII Redaction: rejects raw PII, promo quotes, carton/M
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-promo-check',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: true,
     sku_lines: validSkuLines,
@@ -763,6 +795,7 @@ test('Phase 2 End-to-End Pipeline: non-Amazon lead package watch, Gate 1B CAPTCH
       observed_at: '2026-11-19',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:synth-prequoted',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [{ offer_id: 'o1', sku_id: 's1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
@@ -788,6 +821,7 @@ test('Phase 2 End-to-End Pipeline: non-Amazon lead package watch, Gate 1B CAPTCH
               observed_at: '2026-11-19',
               redacted_destination: '广东深圳',
               raw_readback_ref: 'readback:synth-g1b-reject',
+              ui_readback: DEFAULT_R59_UI_READBACK,
               goods_first_order_promotion: false,
               freight_first_order_promotion: false,
               sku_lines: [{ offer_id: 'o-hi', sku_id: 's-hi', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 220, regular_goods_promo_false: true }],
@@ -1048,45 +1082,55 @@ test('Phase 2 CLI real entry point: init, replay synthetic r58 batch, status, tr
   });
 });
 
-test('Phase 2 Local Historical Recovery & Ledger Import (when local .local/ trials exist)', () => {
-  const recoveryPath = new URL('../.local/trials/20261115-next-cards/request-recovery.json', import.meta.url);
-  const ledger20261116 = new URL('../.local/trials/20261116-next-cards/request-ledger.json', import.meta.url);
-  if (!existsSync(recoveryPath)) return; // Clean CI clone without .local/
-
-  withTempDir(dir => {
-    const dbPath = join(dir, 'local-replay.sqlite');
-    const store = openSelectionStore(dbPath);
-
-    // 1. Import real request-recovery.json and confirm 101 lock survives restart + alias + wrapper swap!
-    const rec = importRecoveryLockFile(store, recoveryPath);
-    assert.equal(rec.status, 'permanently_locked');
-    assert.equal(rec.unknown_reserved_sif_units, 2);
-
-    if (existsSync(ledger20261116)) {
-      const ledRes = importRequestLedgerFile(store, ledger20261116);
-      assert.ok(ledRes.total_entries >= 100);
-      // Re-import is strictly idempotent.
-      const ledRes2 = importRequestLedgerFile(store, ledger20261116);
-      assert.equal(ledRes2.inserted, 0);
-    }
+function verifyRecoveryAfterRestart(dir, recoveryPath, ledgerPath, minimumEntries) {
+  const raw = JSON.parse(readFileSync(recoveryPath, 'utf8'));
+  const dbPath = join(dir, 'recovery.sqlite');
+  const store = openSelectionStore(dbPath);
+  try {
+    const lock = importRecoveryLockFile(store, recoveryPath);
+    assert.equal(lock.status, 'permanently_locked');
+    assert.equal(lock.unknown_reserved_sif_units, 2);
+    assert.ok(importRequestLedgerFile(store, ledgerPath).total_entries >= minimumEntries);
+    assert.equal(importRequestLedgerFile(store, ledgerPath).inserted, 0);
+  } finally {
     store.close();
-
-    // 2. Reopen after restart and confirm real 101 lock still blocks alternative wrapper & alias!
-    const recoveryRaw = JSON.parse(readFileSync(recoveryPath, 'utf8'));
-    const reopened = openSelectionStore(dbPath);
+  }
+  const reopened = openSelectionStore(dbPath);
+  try {
     const blocked = reopened.reserveRequestAttempt({
-      account_scope: 'alt-account-alias',
-      provider: 'sif',
+      account_scope: 'alt-account-alias', provider: 'sif',
       tool_name: 'mcp__codex_apps__sif_mcp_ops_get_listing_keyword_distribution',
       observation_cutoff_date: '2026-11-19',
-      params: { ...recoveryRaw.original_request.args, country: undefined, pageSize: 20 },
+      params: { ...raw.original_request.args, country: undefined, pageSize: 20 },
     });
     assert.equal(blocked.allowed, false);
     assert.equal(blocked.reason, 'permanently_locked');
-    assert.equal(blocked.blocking_attempt_id, recoveryRaw.original_request.id);
+    assert.equal(blocked.blocking_attempt_id, raw.original_request.id);
+  } finally {
     reopened.close();
+  }
+}
+
+test('a synthetic recovery file survives ledger re-import, restart, wrapper and account changes', () => {
+  withTempDir(dir => {
+    const original = { id: 'synthetic-recovery', tool: 'mcp__sif__ops_get_listing_keyword_distribution',
+      started_at: '2026-11-15T08:00:00Z',
+      args: { asin: 'B9SYNTEST1', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', pageNum: 1 } };
+    const recoveryPath = join(dir, 'recovery.json');
+    const ledgerPath = join(dir, 'ledger.json');
+    writeFileSync(recoveryPath, JSON.stringify({ original_request: original, provider: 'sif',
+      repeat_submission_allowed: false, execution_outcome: 'unknown', billing_outcome: 'unknown',
+      distinct_batch_reconciliation_20261116: { extra_unknown_reservation_points: 2 } }));
+    writeFileSync(ledgerPath, JSON.stringify({ requests: [{ ...original, status: 'unknown' }] }));
+    verifyRecoveryAfterRestart(dir, recoveryPath, ledgerPath, 1);
   });
 });
+
+const privateRecovery = new URL('../.local/trials/20261115-next-cards/request-recovery.json', import.meta.url);
+const privateLedger = new URL('../.local/trials/20261116-next-cards/request-ledger.json', import.meta.url);
+test('the private historical recovery and request ledger survive restart', {
+  skip: existsSync(privateRecovery) && existsSync(privateLedger) ? false : 'Private historical recovery or ledger unavailable',
+}, () => withTempDir(dir => verifyRecoveryAfterRestart(dir, privateRecovery, privateLedger, 100)));
 
 test('Phase 2 Gate 1A never zero-browser rejects when fee lookup returns needs_calculator_verification', () => {
   const store = openSelectionStore(':memory:');
@@ -1256,6 +1300,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-forge',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'o1', sku_id: 's1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 222, regular_goods_promo_false: true }],
@@ -1307,6 +1352,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-multi',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'o2', sku_id: 's2', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
@@ -1357,6 +1403,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-multi-allpass',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'o2p', sku_id: 's2p', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
@@ -1396,6 +1443,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-def',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'o3', sku_id: 's3', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
@@ -1431,6 +1479,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-two-comp',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'oA', sku_id: 'comp-A', component_id: 'comp-A', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 2, regular_goods_promo_false: true }],
@@ -1448,6 +1497,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-parity',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'oA', sku_id: 'sA', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 2, regular_goods_promo_false: true }],
@@ -1548,6 +1598,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
         observed_at: '2026-11-19',
         redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:synth-deliv',
+        ui_readback: DEFAULT_R59_UI_READBACK,
         goods_first_order_promotion: false,
         freight_first_order_promotion: false,
         sku_lines: [{ offer_id: 'oD', sku_id: 'sD', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
@@ -1583,6 +1634,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
         observed_at: '2026-11-19',
         redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:synth-mismatch',
+        ui_readback: DEFAULT_R59_UI_READBACK,
         goods_first_order_promotion: false,
         freight_first_order_promotion: false,
         sku_lines: [{ offer_id: 'oM', sku_id: 'sM', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
@@ -1666,6 +1718,7 @@ test('Round-1 Codex Regressions #13, #14, #15: live FBA table hash, single-vs-ba
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-pii',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'o1', sku_id: 's1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 10, regular_goods_promo_false: true }],
@@ -1999,6 +2052,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
             observed_at: '2026-11-19',
             redacted_destination: '广东深圳',
             raw_readback_ref: 'readback:v1-stale',
+            ui_readback: DEFAULT_R59_UI_READBACK,
             goods_first_order_promotion: false,
             freight_first_order_promotion: false,
             sku_lines: [{ offer_id: 'oR', sku_id: 'sR', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
@@ -2035,6 +2089,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       observed_at: '2026-11-19',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:q102',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [{ offer_id: 'o102', sku_id: 's102', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
@@ -2068,6 +2123,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       observed_at: '2026-11-19',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:q152',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [{ offer_id: 'o152', sku_id: 's152', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 150, regular_goods_promo_false: true }],
@@ -2104,6 +2160,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       observed_at: '2026-11-19',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:qneg',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [{ offer_id: 'oN', sku_id: 'sN', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 120, regular_goods_promo_false: true }],
@@ -2146,6 +2203,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       observed_at: '2026-11-19',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:arr-missing',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [{ offer_id: 'oA', sku_id: 'part-A', component_id: 'part-A', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 10, regular_goods_promo_false: true }],
@@ -2161,6 +2219,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       observed_at: '2026-11-19',
       redacted_destination: '上海',
       raw_readback_ref: 'readback:shanghai',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [
@@ -2198,6 +2257,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       observed_at: '2026-11-19',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:rem-120-100',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [
@@ -2326,6 +2386,7 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
         observed_at: '2026-11-19',
         redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:corrob',
+        ui_readback: DEFAULT_R59_UI_READBACK,
         goods_first_order_promotion: false,
         freight_first_order_promotion: false,
         sku_lines: [{ offer_id: 'oC', sku_id: 'sC', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
@@ -2604,6 +2665,7 @@ test('Step 2 auto-wiring & store queue: runPhase2Batch upserts calibration_track
         expires_at: null,
         redacted_destination: '广东深圳',
         raw_readback_ref: `rb-${qid}`,
+        ui_readback: DEFAULT_R59_UI_READBACK,
         goods_first_order_promotion: false,
         freight_first_order_promotion: false,
         fx_cny_per_usd: fx,

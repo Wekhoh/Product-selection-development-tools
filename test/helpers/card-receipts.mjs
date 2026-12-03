@@ -1,0 +1,244 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { runCodexEvidenceReview } from '../../src/openai/codex-runner.mjs';
+import { freezeEvidenceReviewPacket } from '../../src/openai/evidence-review.mjs';
+import { canonicalJson, sha256Hex } from '../../src/utils/objects.mjs';
+import { DEFAULT_R59_UI_READBACK, TINY_PNG_B64, loadSyntheticBatch } from './test-fixtures.mjs';
+import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './selection-evidence.mjs';
+
+export const day = '2026-11-28';
+export const physical = { material: 'wood', structure: 'rigid', size: 'S', bundle: [1] };
+export const recorded = JSON.parse(readFileSync(new URL('../../fixtures/terra-real-redacted.json', import.meta.url)));
+
+export function investigation(store, dir, id, { formOverrides = {}, ...evidenceOptions } = {}) {
+  const candidate = loadSyntheticBatch().candidates[0];
+  candidate.id = id;
+  candidate.judgments.existing_solution_fit.complete_set_verified = true;
+  const form = {
+    form_id: id,
+    label: id,
+    buyer_task: 'Store small parts',
+    leaf_node_path: '111111',
+    saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+    ...formOverrides,
+  };
+  const saved = store.upsertCandidateForm(form).form;
+  const proof = selectionEvidenceFixture({ dir, form: saved, candidate, asOfDate: day, ...evidenceOptions });
+  writeFileSync(join(dir, 'kit.png'), Buffer.from(TINY_PNG_B64, 'base64'));
+  const quote = {
+    quote_id: 'quote-' + id,
+    redacted_screenshot_path: 'kit.png',
+    factory_id: 'factory-' + id,
+    spec_variant_key: 'synthetic-rigid-kit',
+    unit_price_cny: 59.8824,
+    fx_cny_per_usd: 7.2,
+    pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1 },
+    raw_readback_ref: 'syn-readback',
+    ui_readback: DEFAULT_R59_UI_READBACK,
+    offer_id: 'offer-' + id,
+    sku_id: 'kit',
+    sku_label: '合成齐套',
+    order_units: 100,
+    goods_cny_total: 5988.24,
+    sku_lines: [{ offer_id: 'offer-' + id, sku_id: 'kit', component_id: 'unit', qty_per_saleable_set: 1,
+      pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 59.8824, regular_goods_promo_false: true }],
+    observed_at: day,
+  };
+  const scenario = candidate.economics.scenarios[0];
+  scenario.quote_id = quote.quote_id;
+  scenario.price_anchor = { ...candidate.screening.reference_price_usd };
+  return { ...proof, form, candidate, physical_spec: physical, quotes_1688: [bindQuoteEvidence(quote, saved, { baseDir: dir })], as_of_date: day };
+}
+
+export function taskLine(task, input, output) {
+  const receipt = selectionTaskReceipt(task, input, output);
+  return { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+}
+
+export async function completedInvestigation(store, dir, id, options) {
+  const entry = investigation(store, dir, id, options);
+  const form = store.getCandidateForm(id);
+  const audit = await reviewed(form, dir, entry.candidate.screening.reference_price_usd.target_variant_asin, 'included');
+  if (audit.envelope.status !== 'ready') throw new Error(audit.envelope.reason);
+  return { ...entry, gate4_receipt: audit.envelope, evidence_review_packet: audit.packet, step5_receipts: deepReceipts(form) };
+}
+
+export function observedFactoryPrice(base, form, dir, factory, unitPrice) {
+  const offer = factory + '-offer';
+  return bindQuoteEvidence({ ...base, factory_id: factory, quote_id: factory, offer_id: offer,
+    unit_price_cny: unitPrice, goods_cny_total: unitPrice * base.order_units,
+    sku_lines: base.sku_lines.map(line => ({ ...line, offer_id: offer, unit_price_cny: unitPrice })) },
+  form, { baseDir: dir });
+}
+
+export function storeLead(store, id) {
+  return store.reservoir.upsertReservoirItem({
+    wave_id: 'earlier-wave',
+    lead_id: id,
+    ...(store.getCandidateForm(id) ? { form_id: id } : {}),
+    synonym_cluster_key: id,
+    source_channel: 'keyword_library',
+    primary_direction: 1,
+    physical_spec: physical,
+    canonical_label: id,
+  });
+}
+
+export function deepReceipts(form) {
+  const identity = { form_id: form.form_id, spec_version: form.spec_version, spec_sha256: form.spec_sha256 };
+  const rebased = (task, name) => {
+    const sample = recorded[name];
+    return taskLine(
+      task,
+      { ...structuredClone(sample.task_input), ...identity },
+      { ...structuredClone(sample.raw_model_output), form_id: form.form_id },
+    );
+  };
+  const reference = {
+    title: 'Synthetic register',
+    url: 'https://www.uspto.gov/',
+    identifier: 'Synthetic registry',
+    applies_to_target_spec: true,
+    legal_status: 'active',
+  };
+  const clean = {
+    status: 'no_public_hit_observed',
+    prescreen_completed: true,
+    registry_unavailable: false,
+    summary: 'Completed a synthetic registry search.',
+    citations: [reference],
+  };
+  const rights = {
+    schema_version: 1,
+    contract: 'RightsAndCompliancePreScreener',
+    specific_design_rights: clean,
+    trademark_conflicts: clean,
+    applicable_public_requirements: { ...clean, frameworks_checked: ['CPSC'] },
+    trade_duty_alerts: { ...clean },
+    disclaimer: recorded.rights_prescreen_u0002f_slash_escape.raw_model_output.disclaimer,
+  };
+  const review = {
+    review_id: 'synthetic-review',
+    text: 'The latch wiggles',
+    variant_sku: 'SKU-1',
+    sku_verified: true,
+    stars: 2,
+  };
+  const judge = {
+    schema_version: 1,
+    contract: 'PainPointAndRubricJudge',
+    item_id: 'feasible_light_differentiation',
+    status: 'supported',
+    support_level: 'strong',
+    reason: 'Tighten the latch',
+    evidence_refs: [review.review_id],
+    counter_evidence: [],
+    review_citations: [
+      { review_id: review.review_id, sku_verified: true, variant_sku: review.variant_sku, excerpt: review.text },
+    ],
+  };
+  return {
+    evidence: ['synthetic-evidence'],
+    'review-judge': taskLine(
+      'review-judge',
+      {
+        ...identity,
+        item_id: judge.item_id,
+        target_variant_sku: review.variant_sku,
+        candidate_spec: form.label,
+        evidence_refs: [review.review_id],
+        reviews: [review],
+      },
+      judge,
+    ),
+    'rights-prescreen': taskLine(
+      'rights-prescreen',
+      { ...identity, label: form.label, buyer_task: form.buyer_task },
+      rights,
+    ),
+    'return-cause-diagnosis': rebased('return-cause-diagnosis', 'return_cause_saddened_to_return'),
+    'factory-inquiry-1688': rebased('factory-inquiry-1688', 'factory_inquiry_negated_freight_excluded'),
+  };
+}
+
+export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6.2-astra', stderr = '', findingKind = 'none', imagePaths = [] } = {}) {
+  const id = 'audit-' + form.form_id + '-' + subject;
+  const packet = {
+    schema_version: 'evidence-review-draft-v1',
+    review_id: id,
+    ...(imagePaths.length ? { attachment_sha256s: imagePaths.map(path => sha256Hex(readFileSync(path))) } : {}),
+    candidate: {
+      subject_id: form.form_id,
+      intended_use: form.buyer_task,
+      saleable_spec: { pieces: 1 },
+      unknown_fields: [],
+    },
+    subjects: [{ subject_id: subject, spec: { pieces: 1 } }],
+    criteria: {
+      criteria_version: 'synthetic',
+      rules: [{ criterion_id: 'pieces', description: 'Match kit', required: true }],
+    },
+    questions: [
+      { question_id: 'match', question: 'Are kits alike?', subject_ids: [subject], criterion_ids: ['pieces'] },
+    ],
+    evidence: [
+      {
+        evidence_id: 'photo',
+        subject_ids: [subject],
+        summary: 'Photographed set',
+        kind: 'fact',
+        source_ref: 'fixture',
+        observed_at: day,
+        window: day,
+        grain: 'sku',
+        units: 'piece',
+        limitations: null,
+      },
+    ],
+  };
+  const hash = freezeEvidenceReviewPacket(packet).packet_sha256;
+  const envelope = await runCodexEvidenceReview(packet, {
+    enabled: true,
+    testMode: true,
+    ...(model !== null ? { model } : {}),
+    reasoningEffort: 'max',
+    imagePaths,
+    candidateId: form.form_id,
+    formSpecSha256: form.spec_sha256,
+    receiptDir: dir,
+    mockExecutor: async ({ outputFilePath }) => {
+      writeFileSync(
+        outputFilePath,
+        JSON.stringify({
+          schema_version: packet.schema_version,
+          review_id: id,
+          packet_sha256: hash,
+          subjects: [
+            {
+              subject_id: subject,
+              disposition,
+              finding_kind: findingKind,
+              criterion_ids: ['pieces'],
+              evidence_ids: ['photo'],
+              reason: 'Checked photo',
+            },
+          ],
+          answers: [
+            {
+              question_id: 'match',
+              status: 'answered',
+              basis: 'fact',
+              evidence_ids: ['photo'],
+              explanation: 'Compared both kits',
+            },
+          ],
+          gaps: [],
+          contradictions: [],
+          conclusion: 'Recorded the comparison.',
+        }),
+      );
+      return { exitCode: 0, stderr };
+    },
+  });
+  return { packet, envelope };
+}

@@ -1,20 +1,23 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { readComparablePages, buildVerifiedComparableDemandMetric, monthlySales } from './comparable-demand.mjs';
+import { buildVerifiedComparableDemandMetric, monthlySales } from './comparable-demand.mjs';
 import { resolveTargetChildSalesObservation } from './observations.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
 import { listingDiscountTerms } from './price-band.mjs';
-import { resolveScenarioComparabilityLinkage } from './scoring.mjs';
+import { checkSelectionPriceCoverage, scenarioAsins } from './peer-comparability-rulings.mjs';
 import { isFailedOrEmptyRawReceipt, parseMcpReceiptText, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
-import { extractSifThreeTierBidPlan, normalizeQueryKey } from './adapters/sif.mjs';
+import { ingestSellerSpriteMonthlyArchiveMarket } from './adapters/sellersprite.mjs';
+import { extractSifThreeTierBidPlan } from './adapters/sif.mjs';
 import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
   workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import {
   buildStage1DecisionsRequests, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
   prepareWorkflowTaskRequest, WORKFLOW_RESPONSES_TASKS,
 } from './openai/workflow-tasks.mjs';
-import { finite } from './utils/objects.mjs';
+import { canonicalJson, sha256Hex, isPlainObject, normalizeQueryKey, finite } from './utils/objects.mjs';
+
+import { PASSED_1688_VISION_VERDICTS } from './sourcing-factories.mjs';
 
 const asinOf = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
 
@@ -23,6 +26,25 @@ function artifact(packet, key, baseDir) {
   return packet[key + '_file']
     ? JSON.parse(readFileSync(resolve(baseDir, packet[key + '_file']), 'utf8'))
     : packet[key];
+}
+
+function verifiedWorkflowReceipt(packet, receipt, baseDir) {
+  if (!receipt || (!packet?.receipt_file && !packet?.receipt_sha256)) return null;
+  const digest = sha256Hex(canonicalJson(receipt));
+  if (packet.receipt_sha256 && packet.receipt_sha256 !== digest &&
+      (!packet.receipt_file || sha256Hex(readFileSync(resolve(baseDir, packet.receipt_file))) !== packet.receipt_sha256)) return null;
+  return digest;
+}
+
+function readComparablePages({ pages = [], page_files = [] } = {}, baseDir, registered) {
+  const files = page_files.map(file => parseMcpReceiptText(readFileSync(resolve(baseDir, file), 'utf8'), file));
+  if (registered && pages.some(page => !registered.has(sha256Hex(canonicalJson(page))))) return [];
+  const records = [...files, ...pages];
+  return records.map(raw => {
+    if (isFailedOrEmptyRawReceipt(raw)) throw new Error('Comparable search page is unavailable.');
+    const body = unwrapMcpEnvelope(raw) ?? raw;
+    return isPlainObject(body?.data) && Array.isArray(body.data.items) ? body.data : body;
+  });
 }
 
 function matchesForm(input, form) {
@@ -44,7 +66,8 @@ function wireFields(value, schema) {
 // mixed Batch receipts where some items were fulfilled locally before submission.
 export function readSelectionWorkflowLine(packet, task, { form = null, waveId = null, baseDir = process.cwd() } = {}) {
   const receipt = artifact(packet, 'receipt', baseDir);
-  if (!receipt) return null;
+  const outputSha = verifiedWorkflowReceipt(packet, receipt, baseDir);
+  if (!outputSha) return null;
   let input, result, requestId, options;
   if (packet.custom_id != null) {
     const id = packet.custom_id;
@@ -75,10 +98,12 @@ export function readSelectionWorkflowLine(packet, task, { form = null, waveId = 
   // These receipts contain derived provenance fields. Recompute them from the
   // original input; only the actual provider schema belongs in the parser.
   const wire = result.output ?? wireFields(result, WORKFLOW_RESPONSES_TASKS[task].schema);
-  return { input, result: parseWorkflowTaskResult(task, wire, input) };
+  const model = receipt.receipt?.model ?? receipt.model ?? prepared.request.model;
+  return { input, result: parseWorkflowTaskResult(task, wire, input), receipt_sha256: outputSha, model };
 }
 
 export function boundContactSheets(packet, input, listings, receipt, baseDir, { allowMetadata = false } = {}) {
+  if (!verifiedWorkflowReceipt(packet, receipt, baseDir)) return false;
   const images = packet.sheet_files?.map(file =>
     'data:image/png;base64,' + readFileSync(resolve(baseDir, file)).toString('base64')) ?? packet.sheet_images ?? [];
   if (!Array.isArray(images) || (!images.length && !allowMetadata) ||
@@ -153,7 +178,8 @@ function matchPeerCohort(proof, rows, form, baseDir) {
     }
     matched.add(asin);
     if (line.result.verdict === 'mismatch' || line.result.comparable_for_q31 === false) excluded.add(asin);
-    else if (line.result.verdict === 'exact_match' && line.result.comparable_for_q31 === true) selected.add(asin);
+    else if (line.result.verdict === 'unknown' || line.result.comparable_for_q31 === 'unknown') continue;
+    else if (['exact_match', 'approximate_match'].includes(line.result.verdict) && line.result.comparable_for_q31 === true) selected.add(asin);
     else complete = false;
   }
   return { selected, excluded, complete: complete && inspected.size === rows.length && matched.size === zoom.size };
@@ -170,121 +196,112 @@ function selectedBids(line, entry) {
   return plan;
 }
 
-export function readSelectionEvidence(entry, form, baseDir) {
+export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_of_date ?? new Date().toISOString().slice(0, 10), registered = null) {
   const proof = entry.selection_evidence ?? {};
   const main = readSelectionWorkflowLine(proof.main_purchase_entry, 'main-purchase-entry', { form, baseDir });
-  const pages = readComparablePages(entry.demand_pages, baseDir);
+  const pages = readComparablePages(entry.demand_pages, baseDir, registered);
   const rows = pages.flatMap(page => page.items ?? []);
   const peers = matchPeerCohort(proof, rows, form, baseDir);
-  const demand = buildVerifiedComparableDemandMetric({ ...entry.demand_pages, pages, page_files: [],
-    excluded_asins: rows.filter(row => !peers.selected.has(asinOf(row.asin))).map(row => row.asin), baseDir });
-  return { main, bids: selectedBids(main, entry), demand, peers, q31: completeLeafPage(entry, baseDir),
-    target_child_asin: form.target_child_asin ?? (entry.candidate ?? entry).target_child_asin,
-    listings: rows.filter(row => peers.selected.has(asinOf(row.asin))) };
+  const pageEvidence = [...(entry.demand_pages?.page_files ?? []),
+    ...(entry.demand_pages?.pages ?? []).map(page => sha256Hex(canonicalJson(page)))];
+  const demand = buildVerifiedComparableDemandMetric({ ...entry.demand_pages, pages, evidence: pageEvidence,
+    excluded_asins: rows.filter(row => !peers.selected.has(asinOf(row.asin))).map(row => row.asin) });
+  const listings = rows.filter(row => peers.selected.has(asinOf(row.asin)));
+  const target = asinOf(form.target_child_asin ?? entry.sp_api_calibration_inputs?.asin ??
+    (entry.candidate ?? entry).screening?.reference_price_usd?.target_variant_asin ?? listings[0]?.asin);
+  const leafPath = leafPathForPeer(target, listings, entry.sp_api_calibration_inputs?.catalogItemRaw);
+  const ranking = readLeafRanking(entry, leafPath.at(-1), baseDir, registered);
+  return { main, bids: selectedBids(main, entry), demand, peers, listings, target_child_asin: target, leafPath,
+    q31: Boolean(ranking), complete_leaf_count: ranking?.complete_count ?? null,
+    cohort: leafCohort(entry, ranking, peers, asOfDate), ranking };
 }
 
-// Q31's leaf BSR Top 100 has its own sampling frame. Never apply the comparable
-// search's monthly-sales tail to this page (its lowest sellers contribute to T).
-function completeLeafPage(entry, baseDir) {
-  const cohort = (entry.candidate ?? entry).newcomer_cohort;
-  if (cohort?.scope !== 'current_relevant_bsr_top100') return null;
+
+function leafPathForPeer(target, listings, catalogRaw) {
+  const exact = listings.find(row => asinOf(row.asin) === target);
+  const pathOf = row => String(row?.nodeIdPath ?? row?.leaf_node_id ?? '').split(/[:/>]/).map(value => value.trim()).filter(Boolean);
+  const peerPath = pathOf(exact);
+  const catalog = catalogRaw && unwrapMcpEnvelope(catalogRaw);
+  const us = row => row.marketplaceId === 'ATVPDKIKX0DER';
+  let official = null;
+  if (target && catalog && asinOf(catalog.asin) === target) {
+    const summary = catalog?.summaries?.find(us);
+    const classification = catalog.classifications?.find(us)?.classifications?.[0] ?? summary?.browseClassification;
+    official = classification?.classificationId ?? summary?.browseNode?.id ?? summary?.browseNode;
+    if (official != null && typeof official !== 'object') official = String(official);
+    else official = null;
+  }
+  if (official) return peerPath.at(-1) === official ? peerPath : [official];
+  if (peerPath.length) return peerPath;
+  const paths = listings.map(pathOf).filter(path => path.length);
+  return paths.length && paths.length === listings.length && paths.every(path => path.at(-1) === paths[0].at(-1))
+    ? paths[0] : [];
+}
+
+function readLeafRanking(entry, node, baseDir, registered) {
   const raw = entry.q31_page_file
     ? parseMcpReceiptText(readFileSync(resolve(baseDir, entry.q31_page_file), 'utf8'), entry.q31_page_file)
     : entry.q31_page;
-  if (!raw || isFailedOrEmptyRawReceipt(raw)) return false;
+  if (!node || !raw || isFailedOrEmptyRawReceipt(raw)) return null;
+  if (!entry.q31_page_file && registered && !registered.has(sha256Hex(canonicalJson(raw)))) return null;
   const body = unwrapMcpEnvelope(raw);
-  const request = entry.q31_request ?? raw.request ?? body.request ?? body;
-  const items = body.items;
-  if (request.filterSub !== 'Y' || (request.pageSize ?? request.page_size) !== 100 ||
-      (request.pageNum ?? request.page) !== 1 || !Array.isArray(items) || items.length !== 100 ||
-      (request.node ?? request.nodeId) !== cohort.relevant_bsr_node || body.page?.truncated === true) return false;
-  const asins = new Map(items.map(row => [asinOf(row.asin), row]));
-  if (asins.size !== 100 || asins.has('')) return false;
-  const families = Map.groupBy(items, row => asinOf(row.parent_asin ?? row.parentAsin ?? row.parent ?? row.asin));
-  return [...(cohort.members ?? []), ...(cohort.market_reference?.families ?? [])].every(row => {
-    const exact = asins.get(asinOf(row.asin));
-    const observed = exact ? [exact] : families.get(asinOf(row.family_id ?? row.parent_asin));
-    if (!observed?.length) return false;
-    if (row.units_30d == null && row.comparability_verdict === 'excluded_different_task') return true;
-    const range = row.units_30d?.value_range;
-    const units = row.units_30d?.value ?? row.units_30d;
-    return observed.every(item => {
-      const child = cohort.grain === 'target_child_units' ? resolveTargetChildSalesObservation(item) : null;
-      const sourceRange = child?.value_range ?? item.units_30d?.value_range;
-      const sourceValue = child?.value ?? monthlySales(item);
-      if (range != null) {
-        const bounds = sourceRange ?? [sourceValue, sourceValue];
-        return Array.isArray(range) && range.length === 2 && Array.isArray(bounds) && bounds.length === 2 &&
-          bounds.every((value, index) => finite(value) && value === range[index]);
-      }
-      return sourceRange == null && finite(sourceValue) && units === sourceValue;
-    });
-  });
+  const request = raw.request ?? body?.request ?? body;
+  const page = body?.page;
+  const items = body?.items;
+  if (!Array.isArray(items) || !items.length || items.length > 100 || request.filterSub !== 'Y' ||
+      (request.pageSize ?? request.page_size ?? request.size ?? page?.size) !== 100 ||
+      (request.pageNum ?? request.page_number ?? (Number.isInteger(request.page) ? request.page : undefined)) !== 1 ||
+      String(request.node ?? request.nodeId) !== node || page?.truncated === true ||
+      (items.length < 100 && page?.hasMore !== false)) return null;
+  const orders = [raw, request, body].filter(Boolean).flatMap(data =>
+    [data.order?.field, data.orderField, data.order_field].filter(field => field != null));
+  if (!orders.length || orders.some(field => !['bsr', 'bsr_rank', 'rank', 'sub_bsr'].includes(field)) ||
+      [request.order, body.order].some(order => order?.desc === true || String(order?.direction).toLowerCase() === 'desc')) return null;
+  const rankOf = row => row.subcategories?.find(category => String(category.code) === node)?.rank ??
+    (String(row.current_bsr_node ?? row.leaf_node_id) === node ? row.current_bsr_rank ?? row.leaf_bsr_rank : null);
+  const ranked = items.map(row => ({ row, rank: rankOf(row) }));
+  if (ranked.some(({ rank }, index) => !Number.isInteger(rank) || rank < 1 ||
+      (index > 0 && rank < ranked[index - 1].rank))) return null;
+  const asins = new Set(items.map(row => asinOf(row.asin)));
+  const families = Map.groupBy(ranked, ({ row }) => asinOf(row.parent_asin ?? row.parentAsin ?? row.parent ?? row.asin));
+  if (asins.has('') || asins.size !== items.length || (page?.hasMore !== false && families.size < 100)) return null;
+  return { node, families, complete_count: page?.hasMore === false && families.size < 100 ? families.size : null };
 }
 
-function isCompanionHolidayPeakOnlyPeriod(p) {
-  return Array.isArray(p?.months) &&
-    p.months.length > 0 &&
-    p.months.length <= 4 &&
-    [10, 11, 12].every(m => p.months.includes(m)) &&
-    p.months.every(m => m === 10 || m === 11 || m === 12 || m === 1);
-}
-
-export function collectPrimaryContainersForChecks(cand) {
-  const econ = cand?.economics;
-  if (!econ || typeof econ !== 'object') return [];
-  if (Array.isArray(econ.operating_periods) && econ.operating_periods.length > 0) {
-    // Identify primary vs companion holiday peak periods strictly by months (matching scoring.mjs), NEVER by p.id === 'peak'!
-    const nonHolidayPeriods = econ.operating_periods.filter(p => !isCompanionHolidayPeakOnlyPeriod(p));
-    const selectedPeriods = nonHolidayPeriods.length > 0 ? nonHolidayPeriods : econ.operating_periods;
-    return selectedPeriods.map(p => ({
-      container_id: p?.id ?? 'operating_period',
-      scenarios: Array.isArray(p?.scenarios) ? p.scenarios : [],
-    }));
+function leafCohort(entry, ranking, peers, date) {
+  const template = (entry.candidate ?? entry).newcomer_cohort ?? {};
+  const evidence = ranking ? [entry.q31_page_file ?? sha256Hex(canonicalJson(entry.q31_page))] : [];
+  const dateEnd = date.slice(0, 10);
+  const from = new Date(dateEnd + 'T00:00:00Z');
+  from.setUTCDate(from.getUTCDate() - 29);
+  const period = from.toISOString().slice(0, 10) + '/' + dateEnd;
+  const current = { scope: 'current_relevant_bsr_top100', observation_basis: 'current_latest_30_days',
+    observation_date: dateEnd, period, grain: template.grain === 'target_child_units' ? 'target_child_units' : 'family',
+    niche: template.niche ?? (entry.form?.buyer_task ?? 'Target specification'), relevant_bsr_node: ranking?.node ?? null,
+    query_complete: Boolean(ranking), reference_supported: Boolean(ranking), evidence, members: [] };
+  const families = [];
+  for (const [family, records] of ranking?.families ?? []) {
+    const chosen = records.find(({ row }) => peers.selected.has(asinOf(row.asin))) ?? records[0];
+    const row = chosen.row;
+    const asin = asinOf(row.asin);
+    const comparable = peers.selected.has(asin);
+    const excluded = records.every(({ row: sibling }) => peers.excluded.has(asinOf(sibling.asin)));
+    const status = comparable ? 'comparable' : excluded ? 'excluded_different_task' : 'unknown';
+    const value = current.grain === 'target_child_units' ? resolveTargetChildSalesObservation(row) : { value: monthlySales(row) };
+    const base = { asin, family_id: family, comparability_verdict: status, evidence,
+      units_30d: { ...value, unit: 'units', grain: current.grain, period, evidence } };
+    families.push(base);
+    const launch = row.availableDate ?? row.launch_date;
+    const age = typeof launch === 'string' ? (Date.parse(dateEnd) - Date.parse(launch.slice(0, 10))) / 86400000 : NaN;
+    if (Number.isFinite(age) && (age > BUSINESS_THRESHOLDS.newcomer_max_age_days || age < 0)) continue;
+    current.members.push({ ...base, status: excluded ? 'excluded' : comparable ? 'qualified' : 'pending',
+      reason: comparable ? '同规格比对回执已绑定。' : excluded ? '该规格有图像排除依据。' : '榜内新品尚无可绑定的规格比对回执。',
+      launch_date: launch ?? null, current_bsr_node: ranking.node, current_bsr_rank: chosen.rank,
+      ratings: { value: row.reviewCount ?? row.rating_count ?? null, unit: 'count', evidence } });
   }
-  return Array.isArray(econ.scenarios)
-    ? [{ container_id: 'annual', scenarios: econ.scenarios }]
-    : [];
-}
-
-function scenarioAsins(scenario) {
-  return [scenario.target_variant_asin, scenario.price_anchor?.target_variant_asin, scenario.peer_asin,
-    scenario.cost_ledger?.source_inputs?.peer_asin, scenario.cost_ledger?.source_inputs?.target_variant_asin]
-    .map(asinOf).filter(Boolean);
-}
-
-function currentPricingScenarios(candidate, period) {
-  const periodId = candidate.economics.operating_periods?.length
-    ? period.container_id : candidate.economics.operating_period_id;
-  return period.scenarios.filter(sc => {
-    const ruling = resolveScenarioComparabilityLinkage(sc, candidate, {
-      includeAdvisoryReview: false, periodId,
-    });
-    return ruling?.status !== 'confirmed_excluded' && ruling?.status !== 'pending_evidence';
-  });
-}
-
-export function primaryPricingAsins(candidate) {
-  const periods = collectPrimaryContainersForChecks(candidate);
-  return new Set([asinOf(candidate.screening?.reference_price_usd?.target_variant_asin),
-    ...periods.flatMap(period => currentPricingScenarios(candidate, period).flatMap(scenarioAsins))].filter(Boolean));
-}
-
-export function checkSelectionPriceCoverage(candidate, hasPricing = candidate.selection_checks?.price_band) {
-  delete candidate.selection_checks?.uncovered_band_low_usd;
-  if (!hasPricing) return;
-  const ref = candidate.screening?.reference_price_usd;
-  const bounds = [candidate.price_band_analysis?.band?.p25_usd, ref?.value,
-    ref?.value_range?.[0], ref?.supported_price_range?.[0]].filter(finite);
-  if (!bounds.length) return;
-  const low = Math.min(...bounds);
-  const periods = collectPrimaryContainersForChecks(candidate);
-  const coversLow = period => currentPricingScenarios(candidate, period).some(sc =>
-    sc.coherent === true && finite(sc.cost_ledger?.price_usd) && sc.cost_ledger.price_usd <= low);
-  if (!periods.length || !periods.every(coversLow)) {
-    candidate.selection_checks.uncovered_band_low_usd = low;
-    candidate.selection_hold = 'pending_evidence';
-  }
+  current.market_reference = { scope: 'current_relevant_bsr_top100_all_ages', node: current.relevant_bsr_node,
+    period, grain: current.grain, deduplicated: true, coverage_supported: Boolean(ranking), evidence, families };
+  return current;
 }
 
 export function assertNoVisuallyExcludedScenarios(candidate, entry, excluded) {
@@ -336,21 +353,24 @@ export function deriveSelectionReference(candidate, proof, target) {
   const band = proof.pricing.band;
   if (!proof.peers.complete || !proof.demand.pagination_stopped_at_tail_floor || !band) return;
   const existing = candidate.screening?.reference_price_usd ?? {};
-  const wanted = asinOf(existing.target_variant_asin ?? target);
+  const wanted = asinOf(target ?? existing.target_variant_asin);
   const peer = wanted ? band.mainstream_pool.find(row => asinOf(row.asin) === wanted)
     : band.mainstream_pool.find(row => row.net_price_usd === band.band?.p50_usd);
   if (peer?.fulfillment !== 'FBA' || !proof.pricing.history.get(asinOf(peer.asin))?.has_timestamps) return;
   candidate.screening ??= {};
-  candidate.screening.reference_price_usd = { ...existing, target_variant_asin: peer.asin, unit: 'USD',
+  const anchors = [band.band?.p25_usd, peer.net_price_usd, band.band?.p75_usd].filter(finite);
+  candidate.screening.reference_price_usd = { target_variant_asin: peer.asin, unit: 'USD',
+    supported_price_range: [Math.min(...anchors), Math.max(...anchors)],
     matched_spec: true, fulfillment_channel: 'FBA', sales_history_supported: true,
-    value: existing.value ?? peer.net_price_usd, evidence: existing.evidence ?? proof.demand.evidence };
+    value: peer.net_price_usd, evidence: proof.demand.evidence };
 }
 
 export function verifiedSelectionQuote(quote) {
   const vision = quote?.vision_inspection;
   return quote?.quote_status === 'verified' && quote.actual_complete_sets >= BUSINESS_THRESHOLDS.min_order_units &&
     !invalid1688ReadbackField(quote.ui_readback, { allowQuantityAlias: true }) &&
-    ['match', 'exact_match', 'comparable'].includes(vision?.spec_match_verdict) &&
+    Boolean(quote.redacted_webp_sha256 && quote.vision_receipt_sha256) &&
+    PASSED_1688_VISION_VERDICTS.includes(vision?.spec_match_verdict) &&
     Array.isArray(vision.component_gaps) && vision.component_gaps.length === 0;
 }
 
@@ -432,7 +452,7 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
     throw new TypeError('Reference price is not derived from the retained Keepa peer ' + refAsin + '.');
   }
   for (const point of ranges.flat()) {
-    if (hasPricing && !bandPoints.has(point)) throw new TypeError('Price interval is not derived from the retained Keepa peers.');
+    if (referenceMatched && !bandPoints.has(point)) throw new TypeError('Price interval is not derived from the retained Keepa peers.');
   }
   const periods = [candidate.economics, ...(candidate.economics?.operating_periods ?? [])].filter(Boolean);
   const unpriced = new Set();
@@ -469,16 +489,16 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
     return id ? quoteIds.has(id) : quoteIds.size === 1;
   };
   const allQuotesBound = quoteIds.size > 0 && periods.every(period => (period.scenarios ?? []).every(quoteBound));
-  if (!referenceBound || unpriced.size || !calibrated || !allQuotesBound || !hasReturnReceipt) {
+  if (!referenceBound || unpriced.size || !allQuotesBound || !hasReturnReceipt) {
     const priceGap = straddlesFloor ? '同规格价格区间跨过售价门槛，需拆分或复核价格。' : '缺少同款验图和原始价格依据。';
     if (!referenceBound && !lowPrice && ref) {
-      candidate.screening.reference_price_usd = { ...ref, value: null, value_range: null, matched_spec: false, reason: priceGap };
+      candidate.screening.reference_price_usd = { ...ref, value: null, value_range: null, supported_price_range: null, matched_spec: false, reason: priceGap };
     }
     for (const period of periods) {
       for (const sc of period.scenarios ?? []) {
-        if (referenceBound && !unpriced.has(sc) && calibrated && hasReturnReceipt && quoteBound(sc)) continue;
-        const reason = !referenceBound || unpriced.has(sc) ? priceGap : (!calibrated ? '缺少同款 SP-API 终审校准。' :
-          (!quoteBound(sc) ? '缺少已核的同厂齐套百套报价。' : '缺少类目退货率原始回执。'));
+        if (referenceBound && !unpriced.has(sc) && hasReturnReceipt && quoteBound(sc)) continue;
+        const reason = !referenceBound || unpriced.has(sc) ? priceGap :
+          (!quoteBound(sc) ? '缺少已核的同厂齐套百套报价。' : '缺少类目退货率原始回执。');
         sc.coherent = false;
         sc.assumptions = [...new Set([...(sc.assumptions ?? []), reason])];
         delete sc.margin;
@@ -486,9 +506,70 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
       }
     }
   }
+  checks.finalist_calibrated = calibrated;
   if (!checks.main_entry || !checks.pagination || !checks.visual_peers || checks.q31_leaf_page === false ||
-      !referenceBound || unpriced.size || !calibrated || !allQuotesBound || !hasReturnReceipt) {
+      !referenceBound || unpriced.size || !allQuotesBound || !hasReturnReceipt) {
     candidate.selection_hold = 'pending_evidence';
   }
   checkSelectionPriceCoverage(candidate, hasPricing);
+}
+
+export function bindMarketFacts(candidate, proof, payloads, { form, baseDir, profile }) {
+  const allowed = new Set(payloads.map(item => item.source_id));
+  const excerpt = payloads.map(item => ({ ...item, body: unwrapMcpEnvelope(item.payload) }));
+  const leaf = proof.leafPath.at(-1);
+  const reports = excerpt.flatMap(({ body, source_id }) => {
+    const records = Array.isArray(body?.items) ? body.items : [body?.stat ?? body?.detail ?? body];
+    return records.filter(row => row && typeof row === 'object' && leaf &&
+      String(row.nodeIdPath ?? row.nodePath ?? row.node ?? row.categoryId ?? '').split(/[:/>]/).at(-1) === leaf &&
+      ['commodityConcentration', 'brandConcentration', 'sellerConcentration',
+        'top10ProductSalesRatio', 'top10BrandSalesRatio', 'top10SellerSalesRatio'].some(key => finite(row[key])))
+      .map(row => ({ row, source_id }));
+  });
+  const report = reports.length === 1 ? reports[0] : null;
+  const rows = proof.ranking ? [...proof.ranking.families.values()].flat().map(record => record.row) : [];
+  candidate.market = report ? ingestSellerSpriteMonthlyArchiveMarket(report.row, {
+    evidence: [report.source_id], report_id: report.source_id,
+  }) : null;
+  if (candidate.market && (!rows.length || rows.some(row => !(row.sellerId ?? row.seller ?? row.sellerName)))) {
+    candidate.market.concentrations = { ...candidate.market.concentrations, seller: null };
+    delete candidate.market.seller_concentration_top10;
+  }
+  const judgments = candidate.judgments ??= {};
+  const assessments = new Map();
+  for (const item of excerpt) {
+    if (item.body?.receipt?.task !== 'review-judge') continue;
+    const line = readSelectionWorkflowLine(item.body, 'review-judge', { form, baseDir });
+    const output = line?.result.output ?? line?.result;
+    if (!output || !['supported_opportunity', 'purchase_entry_match'].includes(output.item_id) ||
+        !output.evidence_refs.length || !output.evidence_refs.every(ref => allowed.has(ref))) continue;
+    const options = profile.group_budgets.flatMap(group => group.items).find(item => item.id === output.item_id);
+    const anchors = options.mapping.anchors.map(anchor => anchor.score);
+    const level = ['none', 'weak', 'moderate', 'strong'].indexOf(output.support_level);
+    const previous = assessments.get(output.item_id);
+    const assessment = { anchor: level < 0 ? null : anchors[level], reason: output.reason,
+      route: line.input.candidate_spec?.route ?? null, evidence: [...output.evidence_refs, item.source_id] };
+    if (previous && canonicalJson(previous) !== canonicalJson(assessment)) {
+      throw new TypeError('Conflicting rubric receipts for ' + form.form_id + ' ' + output.item_id);
+    }
+    assessments.set(output.item_id, assessment);
+  }
+  for (const id of ['supported_opportunity', 'purchase_entry_match']) {
+    judgments[id] = proof.main && proof.peers.selected.size && assessments.has(id) ? assessments.get(id)
+      : { anchor: null, reason: '缺少绑定当前规格和实际来源的判断回执。', evidence: [] };
+  }
+}
+
+export function observedScenarioRecipes(proof, quotes, candidate) {
+  const band = proof.pricing?.band;
+  const pool = [...(band?.mainstream_pool ?? [])].sort((a, b) => a.net_price_usd - b.net_price_usd || a.asin.localeCompare(b.asin));
+  const ref = candidate.screening?.reference_price_usd?.target_variant_asin;
+  const wanted = [pool.find(row => row.net_price_usd === band?.band?.p25_usd),
+    pool.find(row => row.asin === ref), pool.find(row => row.net_price_usd === band?.band?.p75_usd)].filter(Boolean);
+  const peers = [...new Map(wanted.map(row => [row.asin, row])).values()];
+  return quotes.filter(verifiedSelectionQuote).flatMap(quote => peers.map(peer => ({
+    id: quote.quote_id + '-' + peer.asin, quote_id: quote.quote_id, target_variant_asin: peer.asin,
+    package_source: 'factory_quote', saleable_unit: candidate.economics?.saleable_unit ?? '1 complete set',
+    evidence: proof.demand.evidence,
+  })));
 }

@@ -73,6 +73,14 @@ export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inqui
   const checks = candidate.selection_checks ?? {};
   const gaps = [];
   const skips = [];
+  const patentGaps = candidate.patent_view_gaps ?? [];
+  if (patentGaps.includes('official_patent_views')) gaps.push('缺官方专利视图，待补同一专利的官方附图。');
+  if (patentGaps.includes('factory_1688_views')) gaps.push('缺 1688 工厂实物侧面／背面／拆件图，待核当前 SKU。');
+  if (Number.isSafeInteger(checks.complete_leaf_count)) skips.push('该小类全榜共 ' + checks.complete_leaf_count + ' 款');
+  for (const item of candidate.gate4_sample_confirmation_items ?? []) {
+    const reason = String(item.reason ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    if (reason) skips.push('拿样问厂确认项 · ' + reason);
+  }
   if (checks.main_entry !== true) gaps.push('缺少主买词回执，需求与精准竞价待核。');
   if (checks.pagination !== true) gaps.push('缺少连续翻页见底回执，同款总销量待核。');
   if (checks.visual_peers !== true) gaps.push('同款拼图或逐款规格比对缺回执，价格带待核。');

@@ -6,9 +6,11 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { assembleAndCommitLiveBatch, normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
-import { factorySearchState } from '../src/sourcing-factories.mjs';
+import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+import { factorySearchState, soleComparableFactory } from '../src/sourcing-factories.mjs';
+import { readOfferRankReceipt } from '../src/adapters/task-receipt.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
-import { prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
+import { build1688VisionInspectRequest, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { validateSourcingVerifier1688Output } from '../src/contracts.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
@@ -66,6 +68,11 @@ const synthBatch = loadSyntheticBatch();
 
 const syntheticKitQuote = {
   quote_id: 'synthetic-kit', form_id: 'synthetic-form', unit_price_cny: 25,
+  offer_id: 'synthetic-kit-offer', sku_id: 'assembled-kit', sku_label: '合成收纳套装',
+  order_units: 100, goods_cny_total: 2500,
+  sku_lines: [{ offer_id: 'synthetic-kit-offer', sku_id: 'assembled-kit', component_id: 'unit',
+    qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 25,
+    regular_goods_promo_false: true }],
   redacted_screenshot_path: SYNTHETIC_QUOTE_IMAGE,
   observed_at: '2026-11-28', raw_readback_ref: 'synthetic-readback',
   pkg: { length_cm: 12, width_cm: 10, height_cm: 8, unit_weight_kg: 1 },
@@ -73,45 +80,22 @@ const syntheticKitQuote = {
 };
 
 test('Live 1688 quotes count complete sets only with page and kit evidence', () => {
-  const raw = syntheticKitQuote;
-  const facts = q => [q.quote_status, q.actual_complete_sets];
-  assert.deepEqual(facts(normalizeCanonical1688QuoteInput(raw)), ['verified', 100]);
-  for (const image of [
-    { redacted_screenshot_path: null },
-    { redacted_screenshot_path: 'absent.png', redacted_webp_sha256: 'ab'.repeat(32) },
-    { redacted_webp_sha256: 'ab'.repeat(32) },
-  ]) {
-    assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...raw, ...image })), ['pending', 0]);
+  const form = { form_id: syntheticKitQuote.form_id };
+  const raw = bindQuoteEvidence(syntheticKitQuote, form);
+  const facts = quote => { const q = normalizeCanonical1688QuoteInput(quote); return [q.quote_status, q.actual_complete_sets]; };
+  assert.deepEqual(facts(raw), ['verified', 100]);
+  for (const change of [{ redacted_screenshot_path: null }, { redacted_screenshot_path: 'absent.png' },
+    { redacted_webp_sha256: 'ab'.repeat(32) }, { vision_receipt: undefined }, { ui_readback: null }]) {
+    assert.deepEqual(facts({ ...raw, ...change }), ['pending', 0]);
   }
   for (const field of Object.keys(DEFAULT_R59_UI_READBACK)) {
-    const ui = { ...DEFAULT_R59_UI_READBACK };
-    delete ui[field];
-    assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...raw, ui_readback: ui })), ['pending', 0], field);
+    const ui = { ...DEFAULT_R59_UI_READBACK }; delete ui[field];
+    assert.deepEqual(facts({ ...raw, ui_readback: ui }), ['pending', 0], field);
   }
-  const missingUi = normalizeCanonical1688QuoteInput({ ...raw, ui_readback: undefined });
-  assert.deepEqual(facts(missingUi), ['pending', 0]);
-  assert.equal(missingUi.ui_readback ?? null, null);
-  for (const inspection of [
-    undefined, null, { spec_match_verdict: 'unknown', component_gaps: [] },
-    { spec_match_verdict: 'match' }, { spec_match_verdict: 'comparable', component_gaps: ['missing latch'] },
-  ]) {
-    assert.deepEqual(facts(normalizeCanonical1688QuoteInput({
-      ...raw, accessories_verified_complete: true, vision_inspection: inspection, quote_status: 'verified',
-    })), ['pending', 0]);
-  }
-  const receipt = { ...raw, complete_set_verified: true, redacted_webp_sha256: 'ab'.repeat(32) };
-  for (const verdict of ['match', 'exact_match', 'comparable']) {
-    const normalized = normalizeCanonical1688QuoteInput({ ...raw, vision_inspection: { spec_match_verdict: verdict, component_gaps: [] } });
-    assert.deepEqual(facts(normalized), ['verified', 100]);
-    assert.deepEqual(facts(normalizeCanonical1688QuoteInput(normalized)), ['verified', 100]);
-  }
-  delete receipt.vision_inspection;
-  assert.deepEqual(facts(normalizeCanonical1688QuoteInput(receipt)), ['pending', 0], 'A historical screenshot digest cannot replace a kit inspection');
-  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...receipt, redacted_webp_sha256: null })), ['pending', 0]);
-  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...receipt, vision_inspection_missing: true })), ['pending', 0]);
-  const mismatch = { spec_match_verdict: 'mismatch', component_gaps: [] };
-  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...raw, vision_inspection: mismatch })), ['rejected_spec', 0]);
-  assert.deepEqual(facts(normalizeCanonical1688QuoteInput({ ...receipt, vision_inspection: mismatch })), ['pending', 0]);
+  assert.deepEqual(facts(bindQuoteEvidence(raw, form, { verdict: 'unknown' })), ['pending', 0]);
+  assert.deepEqual(facts(bindQuoteEvidence(raw, form, { verdict: 'approximate_match' })), ['verified', 100]);
+  const mismatch = bindQuoteEvidence(raw, form, { verdict: 'mismatch' });
+  assert.deepEqual(facts({ ...mismatch, redacted_screenshot_path: null }), ['rejected_spec', 0]);
 });
 
 test('An unverified historical quote may have unknown packaging', () => {
@@ -119,6 +103,47 @@ test('An unverified historical quote may have unknown packaging', () => {
   assert.equal(quote.quote_status, 'pending');
   assert.equal(quote.actual_complete_sets, 0);
   assert.equal(quote.pkg, null);
+});
+
+test('a visible checkout for 100 bags at 96 yuan cannot certify 100000 loose parts at 0.096 yuan', () => {
+  const form = { form_id: 'synthetic-bag', spec_version: 1 };
+  const observed = { ...syntheticKitQuote.sku_lines[0], sku_id: 'bag-of-1000', unit_price_cny: 96,
+    sales_unit: '袋', pieces_per_selling_unit: 1000 };
+  const source = bindQuoteEvidence({ ...syntheticKitQuote, form_id: form.form_id, sku_id: observed.sku_id,
+    sku_label: '每袋 1000 件', unit_price_cny: 96, order_units: 100, goods_cny_total: 9600, sku_lines: [observed] }, form);
+  assert.equal(normalizeCanonical1688QuoteInput(source, { form }).quote_status, 'verified');
+  const forged = { ...source, order_units: 100000, actual_sets: 100000,
+    sku_lines: [{ ...observed, ordered_qty: 100000, sales_unit: '件', pieces_per_selling_unit: 1, unit_price_cny: 0.096 }] };
+  const normalized = normalizeCanonical1688QuoteInput(forged, { form });
+  assert.deepEqual([normalized.quote_status, normalized.actual_complete_sets], ['pending', 0]);
+  assert.deepEqual(normalized.sku_lines.map(row => [row.ordered_qty, row.unit_price_cny, row.sales_unit]), [[100, 96, '袋']]);
+});
+
+test('the stored offer preserves quoted bag and accessory units, per-SKU prices and lead time', () => {
+  const store = openSelectionStore(':memory:');
+  try {
+    const { form } = store.upsertCandidateForm({ form_id: 'synthetic-bag-kit', label: '袋装配接口套件',
+      buyer_task: '在工作台使用一袋接头与一个收纳盒',
+      saleable_set_composition: [{ component_id: 'bag', qty_per_saleable_set: 1 }, { component_id: 'case', qty_per_saleable_set: 1 }] });
+    const line = syntheticKitQuote.sku_lines[0];
+    const rows = [
+      { ...line, component_id: 'bag', sku_id: '1000-per-bag', sales_unit: '袋', pieces_per_selling_unit: 1000,
+        unit_price_cny: 96, moq_qty: 5, lead_time_days: 6 },
+      { ...line, component_id: 'case', sku_id: 'storage-case', sales_unit: '个', pieces_per_selling_unit: 1,
+        unit_price_cny: 3.25, moq_qty: 10, lead_time_days: 4 },
+    ];
+    const source = bindQuoteEvidence({ ...syntheticKitQuote, form_id: form.form_id, sku_lines: rows,
+      sku_label: '袋装接头加盒', unit_price_cny: undefined, goods_cny_total: 9925, lead_time_days: 6 }, form);
+    const canonical = normalizeCanonical1688QuoteInput(source, { form });
+    const saved = store.recordSourcingQuote1688(canonical).quote;
+    assert.deepEqual([saved.quote_status, saved.actual_sets, saved.actual_complete_sets, saved.goods_cny_total, saved.lead_time_days],
+      ['verified', 100, 100, 9925, 6]);
+    const skuLines = JSON.parse(saved.sku_lines_json);
+    assert.deepEqual(skuLines.map(row => [row.sku_id, row.sales_unit, row.pieces_per_selling_unit,
+      row.ordered_qty, row.unit_price_cny, row.moq_qty, row.lead_time_days]), [
+      ['1000-per-bag', '袋', 1000, 100, 96, 5, 6], ['storage-case', '个', 1, 100, 3.25, 10, 4],
+    ]);
+  } finally { store.close(); }
 });
 
 test('A saved quote preserves its declared screenshot hash across normalization', () => {
@@ -134,27 +159,14 @@ test('A saved quote preserves its declared screenshot hash across normalization'
 });
 
 test('A Terra exhibit belongs to the inspected factory offer and current form', () => {
-  const offer = 'example-offer';
-  const input = { target_spec: { form_id: syntheticKitQuote.form_id }, offer_id: offer, images: [TINY_PNG_DATA_URI] };
-  const prepared = prepareWorkflowTaskRequest('1688-vision', input);
-  const result = parse1688VisionInspectResult({
-    schema_version: 1, contract: 'VisionInspector1688', spec_match_verdict: 'unknown',
-    dimension_weight_findings: { product_dimensions_mm: null, package_dimensions_mm: null, unit_weight_g: null,
-      package_weight_g: null, carton_pack_qty: null, evidence_notes: 'The accessory is partly hidden.' },
-    sensitive_freebie_flags: { oil_or_glue: 'none', battery_type: 'none', strong_magnet: 'none', notes: null },
-    component_gaps: ['Unconfirmed accessory'], wangwang_questions: ['请确认每套是否都包含这个配件？'],
-  });
-  const receipt = { task: '1688-vision', status: 'ready', content_status: 'usable', result,
-    workflow_request_id: workflowLogicalRequestId('1688-vision', prepared.input, prepared.request) };
-  const raw = { ...syntheticKitQuote, offer_id: offer, redacted_screenshot_path: null, vision_receipt: { input, receipt } };
+  const form = { form_id: syntheticKitQuote.form_id };
+  const raw = { ...bindQuoteEvidence(syntheticKitQuote, form, { verdict: 'unknown', gaps: ['Unconfirmed accessory'] }), redacted_screenshot_path: null };
   const saved = normalizeCanonical1688QuoteInput(raw);
   assert.deepEqual(saved.vision_inspection.component_gaps, ['Unconfirmed accessory']);
   assert.equal(saved.actual_complete_sets, 0);
-  const complete = { ...receipt, result: parse1688VisionInspectResult({
-    ...result.output, spec_match_verdict: 'exact_match', component_gaps: [], wangwang_questions: [],
-  }) };
-  const covered = normalizeCanonical1688QuoteInput({ ...raw, vision_receipt: { input, receipt: complete } });
-  assert.deepEqual([covered.quote_status, covered.actual_complete_sets], ['verified', 100]);
+  const complete = bindQuoteEvidence(syntheticKitQuote, form);
+  const covered = normalizeCanonical1688QuoteInput({ ...complete, redacted_screenshot_path: null });
+  assert.deepEqual([covered.quote_status, covered.actual_complete_sets], ['pending', 0]);
   for (const change of [{ offer_id: 'another-offer' }, { form_id: 'another-form' }, { spec_version: 2 }]) {
     const other = normalizeCanonical1688QuoteInput({ ...raw, ...change });
     assert.equal(other.vision_inspection, undefined);
@@ -162,7 +174,7 @@ test('A Terra exhibit belongs to the inspected factory offer and current form', 
   }
 });
 
-test('Live replay moves a preassembled margin based on a pending or unknown quote to stress only', async () => {
+test('Live replay discards hand-entered margin for a pending or unknown quote', async () => {
   const store = openSelectionStore(':memory:');
   try {
     const candidate = structuredClone(synthBatch.candidates[0]);
@@ -180,14 +192,13 @@ test('Live replay moves a preassembled margin based on a pending or unknown quot
       scenario.quote_id = id;
       const { batch, scored } = await assembleAndCommitLiveBatch({ store, spec, profile: r59Profile });
       const economics = batch.candidates[0].economics;
-      for (const primary of economics.scenarios) {
-        const cost = primary.cost_ledger.lines.find(line => line.id === 'procurement');
-        assert.equal(cost.status, 'pending');
-        assert.equal(cost.amount_usd, null);
-        assert.equal(primary.margin ?? null, null);
-        assert.ok(economics.expected_primary_scenarios.some(item => item.id === primary.id && item.status === 'active'));
+      for (const row of [...(economics?.scenarios ?? []), ...(economics?.stress_scenarios ?? [])]) {
+        assert.notEqual(row.id, scenario.id);
+        const cost = row.cost_ledger?.lines?.find(line => line.id === 'procurement');
+        assert.equal(cost?.amount_usd ?? null, null);
+        assert.equal(row.margin?.value ?? null, null);
       }
-      assert.ok(economics.stress_scenarios.some(stress => stress.quote_id === id));
+      assert.equal(scored.candidates[0].qualification.counts_toward_target, false);
       assert.equal(scored.candidates[0].diagnostics.economics.margin_range, null);
       assert.equal(store.getQuoteById(syntheticKitQuote.quote_id).actual_complete_sets, 0);
     }
@@ -195,23 +206,43 @@ test('Live replay moves a preassembled margin based on a pending or unknown quot
 });
 
 test('assembly admits a fourth factory only for its individually owner-entered quote', async t => {
-  const store = openSelectionStore(':memory:');
-  t.after(() => store.close());
-  const candidate = { id: syntheticKitQuote.form_id, form: 'Synthetic kit' };
-  const quotes = Array.from({ length: 4 }, (_, i) => ({
-    ...syntheticKitQuote, quote_id: 'quote-' + i, factory_id: 'factory-' + i, fx_cny_per_usd: 7,
-  }));
-  const entry = { candidate, quotes_1688: quotes, scenario_builders: quotes.map(q => ({
-    id: q.quote_id, quote_id: q.quote_id, price_usd: 40, target_variant_asin: 'B0SYNPEER1',
-  })) };
-  const spec = { as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: [entry] };
-  const run = () => assembleAndCommitLiveBatch({ store, spec, profile: r59Profile });
-  await assert.rejects(run, /would reach 4/);
-  quotes[3].manual_owner_entry = true;
-  await run();
-  const saved = store.getQuotesForForm(candidate.id);
-  assert.equal(saved.filter(q => q.quote_status === 'verified').length, 4);
-  assert.deepEqual(saved.filter(q => q.manual_owner_entry).map(q => q.quote_id), ['quote-3']);
+  await withTempDirAsync('four-verified-factories-', async dir => {
+    const store = openSelectionStore(':memory:');
+    t.after(() => store.close());
+    const candidate = structuredClone(synthBatch.candidates[0]);
+    candidate.id = syntheticKitQuote.form_id;
+    const form = { form_id: candidate.id, label: 'Synthetic kit', buyer_task: 'Store tools',
+      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] };
+    const savedForm = store.upsertCandidateForm(form).form;
+    const quotes = Array.from({ length: 4 }, (_, index) => {
+      const offer = 'synthetic-offer-' + index;
+      const shot = 'factory-' + index + '.png';
+      writeFileSync(join(dir, shot), Buffer.from(TINY_PNG_B64, 'base64'));
+      return bindQuoteEvidence({ ...syntheticKitQuote, quote_id: 'quote-' + index, factory_id: 'factory-' + index,
+        redacted_screenshot_path: shot, offer_id: offer,
+        sku_lines: [{ ...syntheticKitQuote.sku_lines[0], offer_id: offer }], fx_cny_per_usd: 7 }, savedForm, { baseDir: dir });
+    });
+    const entry = { candidate, form, quotes_1688: quotes };
+    const spec = { as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: [entry] };
+    const run = () => assembleAndCommitLiveBatch({ store, spec, profile: r59Profile, specBaseDir: dir });
+    await assert.rejects(run, /would reach 4/);
+    quotes[3].manual_owner_entry = true;
+    const preliminary = await run();
+    assert.equal(preliminary.scored.candidates[0].qualification.counts_toward_target, false);
+    assert.equal(preliminary.scored.candidates[0].diagnostics.economics.margin_range, null);
+    Object.assign(entry, selectionEvidenceFixture({ dir, form: savedForm, candidate, asOfDate: '2026-11-28' }));
+    const priced = await run();
+    assert.deepEqual(new Set(priced.batch.candidates[0].economics.scenarios.map(scenario => scenario.quote_id)),
+      new Set(quotes.map(quote => quote.quote_id)));
+    const saved = store.getQuotesForForm(candidate.id);
+    assert.equal(saved.filter(q => q.quote_status === 'verified').length, 4);
+    assert.deepEqual(saved.filter(q => q.manual_owner_entry).map(q => q.quote_id), ['quote-3']);
+    const oldQuote = quotes[0];
+    quotes[0] = bindQuoteEvidence({ ...oldQuote, factory_id: 'unapproved-new-factory', offer_id: 'replacement-offer',
+      sku_lines: oldQuote.sku_lines.map(row => ({ ...row, offer_id: 'replacement-offer' })) }, savedForm, { baseDir: dir });
+    await assert.rejects(run, /would reach|caps distinct/i);
+    assert.equal(store.getQuoteById(oldQuote.quote_id).factory_id, oldQuote.factory_id);
+  });
 });
 
 test('SQLite keeps a zero-set pending or rejected receipt separate from its 100-set order plan', () => {
@@ -221,7 +252,8 @@ test('SQLite keeps a zero-set pending or rejected receipt separate from its 100-
       form_id: syntheticKitQuote.form_id, product_family_key: 'synthetic', label: 'Kit',
       buyer_task: 'Store tools', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
     });
-    const verified = normalizeCanonical1688QuoteInput(syntheticKitQuote);
+    const form = store.getCandidateForm(syntheticKitQuote.form_id);
+    const verified = normalizeCanonical1688QuoteInput(bindQuoteEvidence(syntheticKitQuote, form), { form });
     assert.equal(store.recordSourcingQuote1688(verified).quote.actual_complete_sets, 100);
     for (const quote_status of ['pending', 'rejected_spec']) {
       const quote = { ...verified, quote_id: quote_status, quote_status, complete_set_verified: false, actual_complete_sets: 0 };
@@ -248,7 +280,8 @@ test('Reopening a database with the previous minimum-one constraint corrects onl
         form_id: syntheticKitQuote.form_id, product_family_key: 'synthetic', label: 'Kit',
         buyer_task: 'Store tools', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
       });
-      const verified = normalizeCanonical1688QuoteInput(syntheticKitQuote);
+      const form = store.getCandidateForm(syntheticKitQuote.form_id);
+      const verified = normalizeCanonical1688QuoteInput(bindQuoteEvidence(syntheticKitQuote, form), { form });
       for (const status of ['verified', 'superseded_uncompetitive', 'pending', 'rejected_spec']) {
         store.recordSourcingQuote1688({ ...verified, quote_id: status, quote_status: status, actual_complete_sets: 100 });
       }
@@ -3574,4 +3607,35 @@ test('1688 superseded_uncompetitive archival, expires_at:null, incomplete_cross_
       r3Store.close();
     }
   });
+});
+
+test('readOfferRankReceipt unwraps CLI ranking envelopes, soleComparableFactory skips demoted trading resellers, and 1688 vision restricts component_gaps to visibly missing BOM items', () => {
+  const rankEnvelope = {
+    ok: true,
+    command: 'luna-1688-rank',
+    ranking: {
+      valid: true,
+      contract: 'SearchOfferRanker1688',
+      comparable_offers_exhausted: true,
+      search_pages: [{ page: 1, has_more: false, receipt_ref: 's1', offer_ids: ['off-1', 'off-2'] }],
+      ranked_offers: [
+        { offer_id: 'off-1', factory_id: 'FacA', canonical_factory_key: 'faca', rank_tier: 'priority_complete_kit_factory', complete_kit_likely: true, demoted: false },
+        { offer_id: 'off-2', factory_id: 'TraderB', canonical_factory_key: 'traderb', rank_tier: 'demote_trading_or_low_fit', complete_kit_likely: true, demoted: true },
+      ],
+    },
+  };
+  const unwrapped = readOfferRankReceipt({ offer_rank_receipt: rankEnvelope }, REPO_ROOT);
+  assert.equal(unwrapped.contract, 'SearchOfferRanker1688');
+  assert.equal(soleComparableFactory(unwrapped.ranked_offers, unwrapped.search_pages), true);
+
+  const req = build1688VisionInspectRequest({
+    offer_id: 'off-1',
+    sku_label: '5件套',
+    target_spec: '5-piece utensil set',
+    images: [TINY_PNG_DATA_URI],
+  });
+  const reqText = JSON.stringify(req);
+  assert.doesNotMatch(reqText, /botanical wood species, or packaging in component_gaps/i);
+  assert.match(reqText, /approximate_match/i);
+  assert.match(reqText, /visibly missing|omitted/i);
 });

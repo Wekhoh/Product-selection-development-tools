@@ -8,6 +8,51 @@ export function validEvidenceDate(value) {
   return Number.isFinite(Date.parse(value)) && Number.isFinite(parsedDay) && new Date(parsedDay).toISOString().slice(0, 10) === day;
 }
 
+/** Bind timestamped observations to a batch interval and date-only receipts to their recorded calendar day. */
+export function selectionObservationWindow({ startedAt = null, completedAt = null, now } = {}) {
+  if (![now, startedAt, completedAt].filter(value => value !== null).every(validEvidenceDate) || !validEvidenceDate(now)) {
+    throw new TypeError('无效实采时段。');
+  }
+  const bounded = startedAt !== null && completedAt !== null;
+  const zone = [startedAt, completedAt, now].find(value => value?.length > 10);
+  const offsetMs = zone ? Date.parse(zone.replace(/(?:Z|[+-]\d\d:\d\d)$/, 'Z')) - Date.parse(zone) : 0;
+  const millis = value => Date.parse(value) - (value.length === 10 ? offsetMs : 0);
+  const nowMs = millis(now);
+  const startMs = startedAt === null ? -Infinity : millis(startedAt);
+  const completionMs = completedAt === null ? nowMs : millis(completedAt);
+  const endMs = completedAt?.length === 10 ? Math.min(nowMs, completionMs + 86_400_000 - 1) : completionMs;
+  if (startMs > nowMs || completionMs > nowMs || endMs < startMs) throw new TypeError('实采时段倒置或指向未来。');
+
+  function observationDay(value) {
+    if (value.length === 10 || !bounded) return value.slice(0, 10);
+    return new Date(Date.parse(value) + offsetMs).toISOString().slice(0, 10);
+  }
+
+  function containsObservation(value, cutoffDay = null) {
+    if (!validEvidenceDate(value) || (cutoffDay && observationDay(value) > cutoffDay)) return false;
+    const time = millis(value);
+    if (time > (bounded ? endMs : nowMs)) return false;
+    if (!bounded) return true;
+    // Date-only material has no observed hour. Its day must overlap the actual batch interval.
+    return value.length === 10 ? time + 86_400_000 > startMs : time >= startMs;
+  }
+
+  function cardAsOfDate(entry, fallbackDay) {
+    const marketObservation = entry.observed_at ?? (bounded ? entry.as_of_date : null);
+    const observations = [marketObservation, ...(entry.quotes_1688 ?? entry.quotes ?? []).map(quote => quote.observed_at)];
+    const observed = bounded ? observations : observations.filter(value => value != null);
+    if (observed.some(value => !containsObservation(value))) throw new Error('美亚或 1688 实采时间缺失、越过本批实查时段或指向未来。');
+    const latestDay = observed.map(observationDay).sort().at(-1);
+    const cutoff = entry.card_as_of_date ?? entry.candidate?.card_as_of_date ??
+      (bounded ? latestDay : entry.as_of_date ?? fallbackDay);
+    if (cutoff?.length !== 10 || !containsObservation(cutoff) ||
+        (latestDay && latestDay > cutoff)) throw new Error('单卡截止日与实采证据不符。');
+    return cutoff;
+  }
+
+  return { observationDay, containsObservation, cardAsOfDate };
+}
+
 export function categoryReturnObservation(ratioComparison) {
   const valid = n => finite(n) && n >= 0 && n <= 100;
   const average = ratioComparison?.avgReturnRatio;

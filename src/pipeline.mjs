@@ -1,7 +1,6 @@
 import { crossingObjectiveInputs } from './selection-holds.mjs';
 import { factorySearchState, isQuoteBareGoods } from './sourcing-factories.mjs';
 import { applyPeerComparabilityRulings } from './peer-comparability-rulings.mjs';
-export { applyPeerComparabilityRulings };
 import {
   BARE_GOODS_DISCLOSURE_ZH,
   BUSINESS_THRESHOLDS,
@@ -45,7 +44,7 @@ import {
   assertNoRawPii,
   containsSecretToken,
   detectRawPii,
-  sanitizeDiagnosticText, serializeRedactedResultBytes,
+  sanitizeDiagnosticText, scrubLocalUserPaths, serializeRedactedResultBytes,
   validateSpecMatcherOutput,
   validatePainPointAndRubricJudgeOutput,
 } from './contracts.mjs';
@@ -4159,7 +4158,7 @@ export function attachCandidateEvidenceReview(
 
   let validated;
   try {
-    validated = validateEvidenceReviewOutput(frozen, reviewEnvelope.review ?? reviewEnvelope);
+    validated = scrubLocalUserPaths(validateEvidenceReviewOutput(frozen, reviewEnvelope.review ?? reviewEnvelope));
   } catch (valErr) {
     const invalidMarker = {
       status: 'unavailable',
@@ -4259,6 +4258,7 @@ export function attachCandidateEvidenceReview(
     ...(expectedSpecSha ? { form_spec_sha256: expectedSpecSha } : {}),
     reviewer_label: receiptCheck.reviewer_label,
     model: receiptCheck.model,
+    effective_model: receiptCheck.effective_model,
     reasoning_effort: receiptCheck.reasoning_effort,
     disposition_counts: validated.disposition_counts,
     review: validated.review,
@@ -4565,6 +4565,7 @@ export async function runPhase2Batch(store, {
   profile,
   sourcing_executor = null,
   deep_research_executor = null,
+  preliminary_only = false,
   fee_table_snapshot = null,
   as_of_date = new Date().toISOString().slice(0, 10),
   openai_hooks = null,
@@ -4760,6 +4761,7 @@ export async function runPhase2Batch(store, {
       const decision = store.getCalibrationTrackingForForm(formId, entry.expected_spec_version);
       const ownerSelected = decision?.owner_decision_source === 'owner_confirmed' &&
         ['keep', 'sample_check'].includes(decision.owner_decision) && decision.system_verdict === 'crossing_30pct_interval';
+      entry.ownerSelectedCrossing = ownerSelected;
       g1b = await runGate1BForForm(store, {
         form_id: formId,
         sourcing_executor: item.sourcing_executor ?? sourcing_executor,
@@ -4851,6 +4853,7 @@ export async function runPhase2Batch(store, {
     const objectiveOnly = !g1b.proceed_to_gate2_3 && g1b.objective_score_ready === true;
     if (g1b.proceed_to_gate2_3 || objectiveOnly) {
       readyForGate23.push({
+        ownerSelectedCrossing: entry.ownerSelectedCrossing === true,
         objectiveGate: objectiveOnly ? g1b : null,
         item,
         form_id: formId,
@@ -4867,6 +4870,11 @@ export async function runPhase2Batch(store, {
 
   // Stage 3: Gate 2/3 guarded deep research + scoring + immutable evaluations (isolated per form!).
   for (const entry of readyForGate23) {
+    if (preliminary_only) {
+      report.gate2_3.push({ form_id: entry.form_id, status: 'awaiting_source_receipts',
+        reason: '初筛完成，等待当前规格的原始回执包再计算正式选品结果。', attempt_ids: [] });
+      continue;
+    }
     const { item, form_id: formId, quote_id: quoteId, quote_ids: requiredQuoteIds = [], expected_spec_version: expectedSpecVersion } = entry;
     const form = store.getCandidateForm(formId);
     const quote = quoteId ? store.getQuoteById(quoteId) : null;
@@ -5294,10 +5302,11 @@ export async function runPhase2Batch(store, {
       const rawInquiryInput = researchOut.factory_inquiry_input ?? item.factory_inquiry_input ?? null;
       const shouldAttemptFactoryInquiry = Boolean(
         rawInquiryInput ||
-        (inqHookOpts.enabled === true && (qualification?.counts_toward_target === true || item.allow_on_demand_pending === true)),
+        (inqHookOpts.enabled === true && (qualification?.counts_toward_target === true || entry.ownerSelectedCrossing === true)),
       );
       if (!objectiveOnly && shouldAttemptFactoryInquiry) {
         const inqInput = {
+          ...(rawInquiryInput && typeof rawInquiryInput === 'object' ? rawInquiryInput : {}),
           form_id: formId,
           product_label: scoredCand.label ?? inputCand.label ?? formId,
           target_spec: scoredCand.form ?? inputCand.form ?? latestForm.spec_summary ?? formId,
@@ -5308,8 +5317,7 @@ export async function runPhase2Batch(store, {
           sample_check_items: Array.isArray(scoredCand.sample_check_items) ? scoredCand.sample_check_items : [],
           packaging_redesign_shortlist: scoredResult.packaging_redesign_shortlist ?? inputCand.packaging_redesign_shortlist ?? null,
           ...(inputCand.return_cause_diagnosis ? { return_cause_diagnosis: inputCand.return_cause_diagnosis } : {}),
-          ...(item.allow_on_demand_pending === true ? { allow_on_demand_pending: true } : {}),
-          ...(rawInquiryInput && typeof rawInquiryInput === 'object' ? rawInquiryInput : {}),
+          allow_on_demand_pending: entry.ownerSelectedCrossing === true,
         };
         const inqEligibility = resolveFactoryInquiryEligibility(inqInput);
         if (inqEligibility.eligible) {

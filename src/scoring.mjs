@@ -2,8 +2,8 @@ import { canonicalJson as canonicalJsonStable } from './utils/objects.mjs';
 import { applySelectionHold, factoryMarginScreen } from './selection-holds.mjs';
 // Offline trial calculations, with revision-50 replay. Importing performs no I/O.
 import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews } from './observations.mjs';
-import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { normalizeQueryKey } from './adapters/sif.mjs';
+import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
+import { normalizeQueryKey } from './utils/objects.mjs';
 import { calculateEconomics, ledgerMeetsMarginFloor, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
 import {
   resolveEffectivePricing,
@@ -157,7 +157,8 @@ function context(candidate) {
     if (!text(entry?.id)) continue;
     if (seen.has(entry.id)) duplicates.add(entry.id);
     seen.add(entry.id);
-    if (!text(entry.source) || !validDate(entry.observed_at)) continue;
+    const datedReceipt = entry.observed_at == null && /^[a-f0-9]{64}$/.test(entry.receipt_sha256) && validDate(entry.verified_on);
+    if (!text(entry.source) || (!validDate(entry.observed_at) && !datedReceipt)) continue;
     evidence.set(entry.id, entry);
   }
   for (const id of duplicates) evidence.delete(id);
@@ -2326,6 +2327,7 @@ export function resolveScenarioComparabilityLinkage(
             matchedAi = {
               subject_id: sId,
               disposition: disp,
+              action: gate4SubjectAction(subj),
               reason: text(subj.reason) ? subj.reason.trim() : '',
               review_id: text(ev.review_id ?? ev.review?.review_id) ? String(ev.review_id ?? ev.review?.review_id).trim() : null,
               evidence_ids: Array.isArray(subj.evidence_ids) ? subj.evidence_ids.filter(text) : [],
@@ -2352,7 +2354,7 @@ export function resolveScenarioComparabilityLinkage(
     };
   }
 
-  if (matchedAi && (matchedAi.disposition === 'excluded' || matchedAi.disposition === 'pending')) {
+  if (matchedAi?.action === 'recompute') {
     return {
       status: matchedAi.disposition === 'excluded' ? 'ai_dispute_pending_ruling' : 'ai_pending_evidence',
       needs_ruling: true,
@@ -3432,7 +3434,6 @@ function evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, scre
   const aprItem = itemById.get('applicable_public_requirements');
   const aprInput = candidate?.judgments?.applicable_public_requirements;
   const sdrInput = candidate?.judgments?.specific_design_rights;
-  const REGISTRY_ACCESS_FAILURE_RE = /(?:registry\s+unavailable|access\s+failed|connection\s+failed|unreachable|search\s+(?:failed|unavailable|not\s+completed|incomplete)|http\s+[45]\d\d|\b(?:429|500|502|503|504)\b|rate[- ]?limit\w*|too\s+many\s+requests|quota\s*exceeded|throttl\w*|could\s+not\s+(?:access|reach|query|search|verify)|timeout|(?:查询|检索|公开初筛|初查)?未完成|连接失败|访问失败|检索失败|返回\s*(?:429|5\d\d)|限流|频率限制|请求过多|稍后重试|无法(?:访问|连接|查询|查验|核实)|未能(?:查验|查询|访问|检索)|查询失败|暂[时]?不可用|登记库.*不可用|超时)/i;
   if (
     aprInput?.proven_conflict === true ||
     aprInput?.hard_ban === true ||
@@ -3442,8 +3443,6 @@ function evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, scre
     sdrInput?.prescreen_completed === false ||
     aprInput?.registry_unavailable === true ||
     sdrInput?.registry_unavailable === true ||
-    REGISTRY_ACCESS_FAILURE_RE.test(String(aprInput?.reason ?? '')) ||
-    REGISTRY_ACCESS_FAILURE_RE.test(String(sdrInput?.reason ?? '')) ||
     (aprItem?.status === 'scored' && aprItem.score === 0 && aprInput?.hard_ban === true)
   ) {
     return { eligible: false, items: [] };
@@ -3985,7 +3984,14 @@ function buildOperationalDisclosuresR58(candidate, scenarios = []) {
 
 export function scoreCandidate(candidate, profile, internal = null) {
   const score = evaluateCandidate(candidate, profile, internal);
-  return internal ? score : applySelectionHold(score, candidate);
+  if (internal) return score;
+  const result = applySelectionHold(score, candidate);
+  if (candidate.selection_checks) {
+    result.target_leaf_node = candidate.selection_checks.target_leaf_node ?? null;
+    result.complete_leaf_count = candidate.selection_checks.complete_leaf_count ?? null;
+    result.patent_view_gaps = candidate.patent_view_gaps ?? [];
+  }
+  return result;
 }
 
 function evaluateCandidate(candidate, profile, internal) {

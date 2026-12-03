@@ -2,6 +2,8 @@ import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
 import { evaluateSingleFactoryCompleteKit, resolveVerifiedFactoryKey } from './fba-calculator.mjs';
 
+export const PASSED_1688_VISION_VERDICTS = Object.freeze(['match', 'exact_match', 'approximate_match', 'comparable']);
+
 export function sourcingQuoteFromRow(row) {
   const { pkg_json, fx_cny_per_usd, ...quote } = row;
   if (pkg_json != null) quote.pkg = JSON.parse(pkg_json);
@@ -13,6 +15,7 @@ export function sourcingQuoteFromRow(row) {
         quote.carton_pack_unverified_stage1 = true;
         quote.carton_verification_tag = parsedPlan.carton_verification_tag ?? '整箱装箱率待向客服核实';
       }
+      if (parsedPlan?.vision_receipt_sha256) quote.vision_receipt_sha256 = parsedPlan.vision_receipt_sha256;
       if (parsedPlan?.vision_inspection) quote.vision_inspection = parsedPlan.vision_inspection;
       if (parsedPlan?.ui_readback && typeof parsedPlan.ui_readback === 'object') {
         quote.ui_readback = parsedPlan.ui_readback;
@@ -56,8 +59,9 @@ export function soleComparableFactory(rankedOffers, pages) {
   let matched = false;
   for (const row of rankedOffers) {
     if (row.predicate_refused || row.choice_refused) return false;
+    if (row.demoted === true && row.rank_tier !== 'priority_complete_kit_factory') continue;
     if (row.complete_kit_likely === false &&
-        ['demote_bare_part_or_incomplete', 'demote_wrong_spec_or_material'].includes(row.rank_tier)) continue;
+        ['demote_bare_part_or_incomplete', 'demote_wrong_spec_or_material', 'demote_trading_or_low_fit'].includes(row.rank_tier)) continue;
     if (!row.canonical_factory_key) return false;
     comparable.push(row);
     if (row.rank_tier === 'priority_complete_kit_factory' && row.complete_kit_likely === true) matched = true;

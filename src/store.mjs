@@ -2699,7 +2699,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       const prospectiveSpecVer = quote.spec_version ?? form.spec_version;
       const existingNonPromo = this.getQuotesForForm(form.form_id).filter(
         eq => eq.spec_version === prospectiveSpecVer &&
-          eq.quote_id !== prospectiveQuoteId &&
+          (eq.quote_id !== prospectiveQuoteId || resolveVerifiedFactoryKey(eq) === normalizedFactoryKey) &&
           eq.goods_first_order_promotion === 0 &&
           (eq.pricing_basis === 'bare_goods_1688' || eq.domestic_freight_cny_total == null || eq.freight_first_order_promotion === 0) &&
           (eq.quote_status === 'verified' || eq.quote_status === 'superseded_uncompetitive'),
@@ -2757,6 +2757,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     if (pricingInputs.issue) throw new TypeError(pricingInputs.issue);
     const orderPlan = verified.order_plan ? { ...verified.order_plan } : null;
     if (orderPlan) {
+      if (quote.vision_receipt_sha256) orderPlan.vision_receipt_sha256 = quote.vision_receipt_sha256;
       if (quote.vision_inspection) {
         const { spec_match_verdict, component_gaps } = quote.vision_inspection;
         orderPlan.vision_inspection = { spec_match_verdict, component_gaps };
@@ -2794,7 +2795,14 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     const specVersion = quote.spec_version ?? form.spec_version;
     const prior = reconcile && this.getQuoteById(quoteId);
     if (prior && (prior.form_id !== form.form_id || prior.spec_version !== specVersion)) throw new TypeError(`1688 quote "${quoteId}" belongs to a different form or spec version.`);
-    const refreshFields = 'sku_lines_json order_plan_json pack_multiple moq_sets actual_sets actual_complete_sets goods_cny_total domestic_freight_cny_total pkg_json fx_cny_per_usd quote_status expires_at redacted_screenshot_path redacted_webp_sha256 raw_readback_ref'.split(' ');
+    if (prior && verifiedKitStatus && ['verified', 'superseded_uncompetitive'].includes(prior.quote_status)) {
+      const changedTerms = prior.goods_cny_total !== quote.goods_cny_total ||
+        (finite(prior.domestic_freight_cny_total) && finite(quote.domestic_freight_cny_total) &&
+          prior.domestic_freight_cny_total !== quote.domestic_freight_cny_total) ||
+        (resolveVerifiedFactoryKey(prior) && normalizedFactoryKey && resolveVerifiedFactoryKey(prior) !== normalizedFactoryKey);
+      if (changedTerms) throw new TypeError('报价 ID 已存在，价格或工厂与已存记录冲突。请使用新的 quote_id 录入变更后的报价。');
+    }
+    const refreshFields = 'sku_lines_json order_plan_json pack_multiple moq_sets actual_sets actual_complete_sets goods_cny_total domestic_freight_cny_total pkg_json fx_cny_per_usd quote_status lead_time_days observed_at expires_at redacted_screenshot_path redacted_webp_sha256 raw_readback_ref'.split(' ');
     const onConflict = reconcile ? `ON CONFLICT(quote_id) DO UPDATE SET ${refreshFields.map(c => `${c} = excluded.${c}`).join(', ')}` : '';
     const now = this._now();
 
@@ -3054,6 +3062,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         if (prevReceipt.batch_result_sha256 && batchReceipts.length === 0) {
           batchReceipts.push({
             batch_result_sha256: prevReceipt.batch_result_sha256,
+            ...(prevReceipt.adjudicated_card_sha256 ? { adjudicated_card_sha256: prevReceipt.adjudicated_card_sha256 } : {}),
             batch_html_sha256: prevReceipt.batch_html_sha256 ?? existing.html_sha256 ?? null,
             evidence_review_json: existing.evidence_review_json ?? null,
           });
@@ -3067,11 +3076,13 @@ ${SOURCING_QUOTES_V2_COLUMNS}
             b =>
               b.batch_result_sha256 === incomingBatchSha &&
               b.batch_html_sha256 === incomingHtmlSha &&
+              (b.adjudicated_card_sha256 ?? null) === (binding.adjudicated_card_sha256 ?? null) &&
               (b.evidence_review_json ?? null) === (incomingEvidenceReviewJson ?? null),
           )
         ) {
           batchReceipts.push({
             batch_result_sha256: incomingBatchSha,
+            ...(binding.adjudicated_card_sha256 ? { adjudicated_card_sha256: binding.adjudicated_card_sha256 } : {}),
             batch_html_sha256: incomingHtmlSha,
             evidence_review_json: incomingEvidenceReviewJson ?? null,
           });
@@ -3136,6 +3147,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       if (initialReceipt.batch_result_sha256) {
         initialReceipt.batch_receipts = [{
           batch_result_sha256: initialReceipt.batch_result_sha256,
+          ...(initialReceipt.adjudicated_card_sha256 ? { adjudicated_card_sha256: initialReceipt.adjudicated_card_sha256 } : {}),
           batch_html_sha256: initialReceipt.batch_html_sha256 ?? ev.html_sha256 ?? null,
           evidence_review_json: incomingEvidenceReviewJson ?? null,
         }];

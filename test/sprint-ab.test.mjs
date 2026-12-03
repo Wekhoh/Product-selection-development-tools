@@ -1,3 +1,4 @@
+import { openSelectionStore } from '../src/store.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
@@ -46,7 +47,6 @@ import { renderReport } from '../src/report.mjs';
 import {
   DEFAULT_R59_UI_READBACK,
   makeDatedKeepaReceipt,
-  openSelectionStoreWithDefaultUiReadback as openSelectionStore,
   withTempDir as _withTempDir,
   withTempDirAsync as _withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
@@ -149,6 +149,7 @@ test('P0-1: Gate 1B 30%-crossing interval, FBA tier parity, Stage 3 quote/price 
   store.upsertCandidateForm({ form_id: 'f-parity', label: 'Parity Form', buyer_task: 'Task', saleable_set_composition: { qty: 1 } });
   runGate1AForForm(store, { form_id: 'f-parity', scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
   const qParity = store.recordSourcingQuote1688({
+    ui_readback: DEFAULT_R59_UI_READBACK,
     form_id: 'f-parity',
     observed_at: '2026-11-20',
     redacted_destination: '广东深圳',
@@ -183,6 +184,7 @@ test('P0-1: Gate 1B 30%-crossing interval, FBA tier parity, Stage 3 quote/price 
   store.upsertCandidateForm({ form_id: 'f-rights-block', label: 'Rights Block', buyer_task: 'Task', saleable_set_composition: { qty: 1 } });
   runGate1AForForm(store, { form_id: 'f-rights-block', profile_revision: 59, scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
   const qRights = store.recordSourcingQuote1688({
+    ui_readback: DEFAULT_R59_UI_READBACK,
     form_id: 'f-rights-block',
     observed_at: '2026-11-20',
     redacted_destination: '广东深圳',
@@ -236,6 +238,7 @@ test('P0-1: Gate 1B 30%-crossing interval, FBA tier parity, Stage 3 quote/price 
     sourcing_executor: async () => ({
       status: 'quoted',
       quote: {
+        ui_readback: DEFAULT_R59_UI_READBACK,
         observed_at: '2026-11-20',
         redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:p01-stage3-forged',
@@ -279,6 +282,7 @@ test('P0-1: Gate 1B 30%-crossing interval, FBA tier parity, Stage 3 quote/price 
     sourcing_executor: async () => ({
       status: 'quoted',
       quote: {
+        ui_readback: DEFAULT_R59_UI_READBACK,
         observed_at: '2026-11-20',
         redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:p01-cliff',
@@ -897,6 +901,7 @@ test('P1-1: Real subprocess CLI tests for phase2-cli (init, price-band, gate1a, 
       form_id: 'cli-form-1',
       profile_revision: 59,
       quote: {
+        ui_readback: DEFAULT_R59_UI_READBACK,
         observed_at: '2026-11-20',
         redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:cli-1',
@@ -976,6 +981,7 @@ test('GPT Review Regressions C1-C3: scenario-ID preservation, authoritative quot
   assert.equal(g1aDual.gate_status, 'gate1a_passed');
   assert.equal(g1aDual.declared_scenarios.length, 2);
   const qDual = store.recordSourcingQuote1688({
+    ui_readback: DEFAULT_R59_UI_READBACK,
     form_id: 'f-c1-sameprice',
     observed_at: '2026-11-20',
     redacted_destination: '广东深圳',
@@ -1030,6 +1036,7 @@ test('GPT Review Regressions C1-C3: scenario-ID preservation, authoritative quot
     sourcing_executor: async () => ({
       status: 'quoted',
       quote: {
+        ui_readback: DEFAULT_R59_UI_READBACK,
         observed_at: '2026-11-20',
         redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:c1-override',
@@ -1100,6 +1107,7 @@ test('GPT Review Regressions C1-C3: scenario-ID preservation, authoritative quot
     sourcing_executor: async () => ({
       status: 'quoted',
       quote: {
+        ui_readback: DEFAULT_R59_UI_READBACK,
         observed_at: '2026-11-20',
         redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:c2-fx',
@@ -1130,6 +1138,7 @@ test('GPT Review Regressions C1-C3: scenario-ID preservation, authoritative quot
     sourcing_executor: async () => ({
       status: 'quoted',
       quote: {
+        ui_readback: DEFAULT_R59_UI_READBACK,
         observed_at: '2026-11-20',
         redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:c3-rights',
@@ -1187,6 +1196,7 @@ test('GPT Review Regressions C1-C3: scenario-ID preservation, authoritative quot
       return {
         status: 'quoted',
         quote: {
+          ui_readback: DEFAULT_R59_UI_READBACK,
           observed_at: '2026-11-20',
           redacted_destination: '广东深圳',
           raw_readback_ref: 'readback:c3-defer',
@@ -1263,6 +1273,7 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
     sTight.upsertCandidateForm({ form_id: 'f-tight-fba', label: 'Tight FBA', buyer_task: 'Task', saleable_set_composition: { qty: 1 } });
     runGate1AForForm(sTight, { form_id: 'f-tight-fba', scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
     const qTight = sTight.recordSourcingQuote1688({
+    ui_readback: DEFAULT_R59_UI_READBACK,
       form_id: 'f-tight-fba',
       observed_at: '2026-11-20',
       redacted_destination: '广东深圳',
@@ -1354,6 +1365,7 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
       sourcing_executor: async () => ({
         status: 'quoted',
         quote: {
+          ui_readback: DEFAULT_R59_UI_READBACK,
           observed_at: '2026-11-20',
           redacted_destination: '广东深圳',
           raw_readback_ref: 'readback:judge',
@@ -1738,6 +1750,7 @@ test('Post-Remediation Audit Regressions (B1-B18): Gate-0 red-ocean, low-peer gu
   const mkQuote = () => ({
     status: 'quoted',
     quote: {
+      ui_readback: DEFAULT_R59_UI_READBACK,
       observed_at: '2026-11-20',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:audit-ok',

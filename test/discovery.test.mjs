@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { bindDiscoverySourceReceipts } from '../src/live-assembly.mjs';
+import { openSelectionStore, sha256Hex } from '../src/store.mjs';
 import { attachDiscovery, prepareDiscovery } from '../src/discovery.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
 import { DISCOVERY_CHANNELS, resolveChannelMeta } from '../src/discovery-channels.mjs';
@@ -254,4 +258,17 @@ test('persisted manifests are revalidated rather than trusting edited counts or 
     breakManifest(manifest);
     assert.throws(() => attachDiscovery(batchFixture, manifest), { name: 'TypeError', message });
   }
+});
+
+test('an unfinished discovery page cannot claim exhaustion from a null tail', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'discovery-pagination-'));
+  const store = openSelectionStore(':memory:');
+  t.after(() => { store.close(); rmSync(dir, { recursive: true }); });
+  const bytes = JSON.stringify({ page: { cursor: 0, hasMore: true }, items: [{ units: 0 }, { units: null }] });
+  writeFileSync(join(dir, 'page.json'), bytes);
+  const source = { attempt_id: 'original', raw_artifact_path: 'page.json', payload_sha256: sha256Hex(bytes),
+    provider: 'sellersprite', tool_name: 'product_research', account_scope: 'synthetic',
+    params: { order: { field: 'total_units', desc: true } }, observation_cutoff_date: '2026-11-28', pagination_complete: true };
+  bindDiscoverySourceReceipts(store, [source], dir);
+  assert.equal(store.getAttempt('original').pagination_complete, 0);
 });

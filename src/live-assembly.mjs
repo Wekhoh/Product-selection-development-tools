@@ -11,36 +11,49 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { inspectMcpReceiptBilling, parseMcpReceiptText, unwrapMcpEnvelope } from './adapters/index.mjs';
-import { assertNoRawPii, containsSecretToken, invalid1688ReadbackField, serializeRedactedResultBytes } from './contracts.mjs';
+import { assertNoRawPii, isShenzhenDestination, containsSecretToken, invalid1688ReadbackField, serializeRedactedResultBytes } from './contracts.mjs';
 import { loadJsonRelative, unwrapCliTaskPayload } from './adapters/task-receipt.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
-import { attachStoreDiscoveryProvenance } from './discovery.mjs';
+import { attachStoreDiscoveryProvenance, containsCompanionQuery } from './discovery.mjs';
 import { evaluationSpecification, qualifyingPresentationSpecs } from './candidate-specification.mjs';
 import { calculateEconomics } from './economics.mjs';
+import { selectionObservationWindow } from './observations.mjs';
 import { buildCanonicalEvergreenScenario2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
 export { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
 import { classifySizeTier2027, getFba2027RateTableSnapshot } from './fba-calculator.mjs';
-import { applyPeerComparabilityRulings } from './pipeline.mjs';
-import { deriveSelectionPricing, ingestTrialSpecification, resolveCandidateReferenceAsOfDate } from './raw-ingest.mjs';
-import { observedCategoryReturn } from './adapters/category-return.mjs';
-import { assertNoVisuallyExcludedScenarios, deriveSelectionReference, readSelectionEvidence, readSelectionWorkflowLine, selectionScenarioInputs, verifiedSelectionQuote } from './selection-evidence.mjs';
-import { recordSelectionLifecycle } from './selection-holds.mjs';
+import { deriveSelectionPricing, ingestTrialSpecification, resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
+import { categoryReturnForLeaf } from './adapters/category-return.mjs';
+import { assertNoVisuallyExcludedScenarios, bindMarketFacts, observedScenarioRecipes, deriveSelectionReference, readSelectionEvidence, readSelectionWorkflowLine, selectionScenarioInputs, verifiedSelectionQuote } from './selection-evidence.mjs';
+import { PASSED_1688_VISION_VERDICTS, factorySearchState } from './sourcing-factories.mjs';
+import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
+import { applyCardReview, readCardStep5Receipts } from './selection-review.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
 import { attachSelectionPresentation, readSelectionImage } from './selection-presentation.mjs';
 import { renderReport } from './report.mjs';
-import { scoreBatch } from './scoring.mjs';
+import { scoreBatch, scoreCandidate } from './scoring.mjs';
 import { canonicalJson, computeEvidenceBundleHash, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
+import { addBigRat, mulBigRat, roundBigRat, toBigRat } from './utils/rational.mjs';
 import { assertPlainObject, finite, isPlainObject, nonemptyStr } from './utils/objects.mjs';
 
-const round6 = v => Number(v.toFixed(6));
 
-function quoteInspection(quote, form, baseDir, screenshot) {
-  if (!quote.vision_receipt) return screenshot && isPlainObject(quote.vision_inspection) ? quote.vision_inspection : null;
-  const line = readSelectionWorkflowLine(quote.vision_receipt, '1688-vision', { form, baseDir });
-  if (!line || quote.offer_id == null || String(line.input.offer_id) !== String(quote.offer_id) ||
-      (quote.sku_label != null && quote.sku_label !== line.input.sku_label)) return null;
-  return line.result;
+export function isSelectionReceiptBatch(spec) {
+  return Array.isArray(spec?.candidates) && (Array.isArray(spec.raw_receipt_files) ||
+    Array.isArray(spec.discovery_source_receipts) || spec.candidates.some(entry =>
+      entry?.selection_evidence || entry?.demand_pages || entry?.candidate || entry?.form?.form_id));
+}
+
+function quoteInspection(quote, form, baseDir) {
+  const packet = quote.vision_receipt;
+  if (!packet || (!packet.receipt_file && !packet.receipt_sha256)) return null;
+  const line = readSelectionWorkflowLine(packet, '1688-vision', { form, baseDir });
+  if (!line || line.model !== 'gpt-6.1-terra' || !quote.offer_id ||
+      String(line.input.offer_id) !== String(quote.offer_id) || !quote.sku_label ||
+      line.input.sku_label !== quote.sku_label) return null;
+  const attributes = line.input.listing_attributes ?? {};
+  if ((attributes.factory_id && attributes.factory_id !== quote.factory_id) ||
+      (attributes.supplier_name && attributes.supplier_name !== quote.supplier_name)) return null;
+  return { ...line, attributes };
 }
 
 /**
@@ -58,31 +71,44 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   }
   const rawPkg = rawQuote.pkg ?? rawQuote.pkg_cm;
   const pkg = rawPkg == null ? null : normalizePackageImperialAndMetric(rawPkg).pkg;
-  const orderUnits = Number.isSafeInteger(rawQuote.actual_sets ?? rawQuote.order_units)
-    ? (rawQuote.actual_sets ?? rawQuote.order_units)
-    : BUSINESS_THRESHOLDS.min_order_units;
-  const unitPriceCny = finite(rawQuote.unit_price_cny)
-    ? rawQuote.unit_price_cny
-    : (finite(rawQuote.goods_cny_total) && orderUnits > 0 ? rawQuote.goods_cny_total / orderUnits : null);
-  if (!finite(unitPriceCny) || unitPriceCny <= 0) {
-    throw new TypeError(`1688 quote "${quoteId}" requires positive unit_price_cny or goods_cny_total.`);
-  }
-  const goodsTotal = finite(rawQuote.goods_cny_total)
-    ? rawQuote.goods_cny_total
-    : Number((unitPriceCny * orderUnits).toFixed(2));
-
+  const inspection = quoteInspection(rawQuote, form ?? { ...rawQuote, form_id: formId, spec_version: rawQuote.spec_version ?? 1 }, baseDir);
+  const attributes = inspection?.attributes ?? {};
+  const orderUnits = attributes.order_units_sets ?? rawQuote.actual_sets ?? rawQuote.order_units;
+  const unitPriceCny = attributes.unit_price_cny ?? rawQuote.unit_price_cny;
+  const signedLines = Array.isArray(attributes.sku_lines) && attributes.sku_lines.length ? attributes.sku_lines : null;
+  const suppliedLines = Array.isArray(rawQuote.sku_lines) && rawQuote.sku_lines.length ? rawQuote.sku_lines : null;
+  const observedSingle = suppliedLines?.length === 1 && suppliedLines[0].ordered_qty === attributes.order_units_sets &&
+    suppliedLines[0].unit_price_cny === attributes.unit_price_cny &&
+    String(suppliedLines[0].offer_id) === String(rawQuote.offer_id);
+  const observedLines = signedLines ?? (observedSingle ? suppliedLines : null);
+  const validLines = observedLines?.every(row => Number.isSafeInteger(row.ordered_qty) && row.ordered_qty > 0 &&
+    finite(row.unit_price_cny) && row.unit_price_cny > 0 && String(row.offer_id) === String(rawQuote.offer_id));
+  const exactTotal = validLines
+    ? observedLines.reduce((total, row) => addBigRat(total, mulBigRat(toBigRat(row.ordered_qty), toBigRat(row.unit_price_cny))), toBigRat(0))
+    : finite(unitPriceCny) && Number.isSafeInteger(orderUnits) ? mulBigRat(toBigRat(unitPriceCny), toBigRat(orderUnits)) : null;
+  const goodsTotal = exactTotal ? roundBigRat(exactTotal.n, exactTotal.d, 4) : rawQuote.goods_cny_total ?? null;
+  const priceBound = signedLines ? validLines : finite(attributes.unit_price_cny) && Number.isSafeInteger(attributes.order_units_sets);
+  const quantityAgrees = [rawQuote.actual_sets, rawQuote.order_units].every(qty => qty == null || qty === orderUnits);
+  const rowsAgree = !suppliedLines || (signedLines ? canonicalJson(signedLines) === canonicalJson(suppliedLines) : observedSingle);
+  const amountAgrees = priceBound && rowsAgree && quantityAgrees && goodsTotal > 0 &&
+    (rawQuote.goods_cny_total == null || (exactTotal && [goodsTotal, roundBigRat(exactTotal.n, exactTotal.d, 2)].includes(rawQuote.goods_cny_total))) &&
+    (attributes.unit_price_cny == null || rawQuote.unit_price_cny == null || attributes.unit_price_cny === rawQuote.unit_price_cny);
   const screenshot = readSelectionImage(rawQuote.redacted_screenshot_path, baseDir, rawQuote.redacted_webp_sha256);
-  const vis = quoteInspection(rawQuote, form ?? { ...rawQuote, form_id: formId, spec_version: rawQuote.spec_version ?? 1 }, baseDir, screenshot);
-  const visionPassed = ['match', 'exact_match', 'comparable'].includes(vis?.spec_match_verdict) &&
-    Array.isArray(vis.component_gaps) && vis.component_gaps.length === 0;
   const screenshotHash = rawQuote.redacted_webp_sha256 ?? screenshot?.sha256;
+  const sameImage = screenshot && (inspection?.input.images ?? inspection?.input.image_urls ?? []).some(url => {
+    if (typeof url !== 'string' || !url.startsWith('data:image/')) return false;
+    return sha256Hex(Buffer.from(url.slice(url.indexOf(',') + 1), 'base64')) === screenshot.sha256;
+  });
+  const vis = inspection?.result;
+  const destination = attributes.destination_city ?? rawQuote.redacted_destination;
+  const visionPassed = PASSED_1688_VISION_VERDICTS.includes(vis?.spec_match_verdict) && vis.component_gaps?.length === 0;
   const kitVerified = visionPassed && rawQuote.complete_set_verified !== false && rawQuote.accessories_verified_complete !== false;
   let quoteStatus = rawQuote.quote_status ?? 'verified';
-  if (!screenshot && !vis) quoteStatus = 'pending';
-  else if (vis?.spec_match_verdict === 'mismatch' || quoteStatus === 'rejected_spec') quoteStatus = 'rejected_spec';
-  else if (invalid1688ReadbackField(rawQuote.ui_readback) || !kitVerified) quoteStatus = 'pending';
-  const actualCompleteSets = quoteStatus === 'verified' || quoteStatus === 'superseded_uncompetitive'
-    ? (rawQuote.actual_complete_sets ?? orderUnits) : 0;
+  if (vis?.spec_match_verdict === 'mismatch' || quoteStatus === 'rejected_spec') quoteStatus = 'rejected_spec';
+  else if (!sameImage || !kitVerified || !amountAgrees || !isShenzhenDestination(destination) ||
+      !Number.isSafeInteger(orderUnits) || orderUnits < BUSINESS_THRESHOLDS.min_order_units || invalid1688ReadbackField(rawQuote.ui_readback)) quoteStatus = 'pending';
+  const actualCompleteSets = ['verified', 'superseded_uncompetitive'].includes(quoteStatus)
+    ? Math.min(orderUnits, rawQuote.actual_complete_sets ?? orderUnits) : 0;
 
   // M6 #10: Never invent a 30-day expiry date; keep expires_at strictly null unless supplier explicitly stated one.
   const expiresAt = rawQuote.supplier_stated_expiry === true && nonemptyStr(rawQuote.expires_at)
@@ -93,22 +119,19 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   const singleExpectedCompId = expComps && expComps.length === 1 && expComps[0]?.qty_per_saleable_set === 1 && nonemptyStr(expComps[0]?.component_id)
     ? expComps[0].component_id.trim()
     : null;
-  const rawSkuLines = Array.isArray(rawQuote.sku_lines) && rawQuote.sku_lines.length > 0 ? rawQuote.sku_lines : null;
-  const skuLines = rawSkuLines
-    ? (singleExpectedCompId && rawSkuLines.length === 1 && rawSkuLines[0]?.component_id === 'unit' && rawSkuLines[0]?.sku_id === 'default-complete-set'
-      ? [{ ...rawSkuLines[0], component_id: singleExpectedCompId }]
-      : rawSkuLines)
-    : [{
-        offer_id: String(rawQuote.offer_id ?? quoteId),
-        sku_id: String(rawQuote.sku_id ?? 'default-complete-set'),
-        component_id: String(rawQuote.component_id ?? singleExpectedCompId ?? 'unit'),
-        qty_per_saleable_set: 1,
-        pack_multiple: 1,
-        moq_qty: rawQuote.moq_sets ?? orderUnits,
-        ordered_qty: orderUnits,
-        unit_price_cny: unitPriceCny,
-        regular_goods_promo_false: true,
-      }];
+  // A single checkout SKU describes the unit the factory sells. A BOM cannot turn a bag price into a price per piece.
+  const skuLines = observedLines ?? (finite(unitPriceCny) && Number.isSafeInteger(orderUnits) && orderUnits > 0 ? [{
+    offer_id: String(rawQuote.offer_id ?? quoteId),
+    sku_id: String(rawQuote.sku_id ?? rawQuote.sku_label ?? quoteId),
+    component_id: String(rawQuote.component_id ?? singleExpectedCompId ?? 'unit'),
+    sales_unit: attributes.sales_unit ?? rawQuote.sales_unit ?? rawQuote.sku_label ?? null,
+    qty_per_saleable_set: 1,
+    pack_multiple: attributes.pack_multiple ?? rawQuote.pack_multiple ?? 1,
+    moq_qty: attributes.moq_qty ?? rawQuote.moq_sets ?? orderUnits,
+    ordered_qty: orderUnits,
+    unit_price_cny: unitPriceCny,
+    regular_goods_promo_false: rawQuote.goods_first_order_promotion !== true,
+  }] : []);
 
   return {
     quote_id: quoteId,
@@ -123,7 +146,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     bare_goods_screening: rawQuote.bare_goods_screening !== false,
     require_ui_readback: true,
     ui_readback: isPlainObject(rawQuote.ui_readback) ? rawQuote.ui_readback : null,
-    ...(vis ? { vision_inspection: vis } : {}),
+    ...(vis ? { vision_inspection: vis, vision_receipt_sha256: inspection.receipt_sha256 } : {}),
     pkg,
     fx_cny_per_usd: rawQuote.fx_cny_per_usd,
     pack_multiple: rawQuote.pack_multiple ?? 1,
@@ -135,8 +158,8 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     domestic_freight_cny_total: finite(rawQuote.domestic_freight_cny_total) ? rawQuote.domestic_freight_cny_total : null,
     goods_first_order_promotion: Boolean(rawQuote.goods_first_order_promotion),
     freight_first_order_promotion: Boolean(rawQuote.freight_first_order_promotion),
-    lead_time_days: rawQuote.lead_time_days ?? 7,
-    redacted_destination: rawQuote.redacted_destination ?? '广东深圳',
+    lead_time_days: attributes.lead_time_days ?? rawQuote.lead_time_days ?? null,
+    redacted_destination: destination ?? '待核实',
     ...(nonemptyStr(rawQuote.raw_readback_ref) ? { raw_readback_ref: rawQuote.raw_readback_ref.trim() } : {}),
     ...(nonemptyStr(rawQuote.redacted_screenshot_path) ? { redacted_screenshot_path: rawQuote.redacted_screenshot_path.trim() } : {}),
     ...(screenshotHash ? { redacted_webp_sha256: screenshotHash } : {}),
@@ -144,6 +167,33 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     expires_at: expiresAt,
     quote_status: quoteStatus,
     sku_lines: skuLines,
+  };
+}
+
+function setFactoryChecks(candidate, entry, form, quotes, baseDir) {
+  const passed = quotes.some(verifiedSelectionQuote);
+  const inspected = quotes.filter(quote => quote.vision_receipt_sha256 && quote.vision_inspection);
+  const matched = inspected.some(quote => PASSED_1688_VISION_VERDICTS.includes(quote.vision_inspection.spec_match_verdict) &&
+    quote.vision_inspection.component_gaps?.length === 0);
+  const mismatch = inspected.some(quote => quote.vision_inspection.spec_match_verdict === 'mismatch');
+  const gaps = inspected.some(quote => quote.vision_inspection.component_gaps?.length > 0);
+  const search = factorySearchState(quotes, form, readOfferRankReceipt(entry, baseDir));
+  const gate = form.gate1b_result_json ? JSON.parse(form.gate1b_result_json) : null;
+  const firstFactoryPassed = gate?.spec_sha256 === form.spec_sha256 && gate?.spec_version === form.spec_version &&
+    gate.margin_interval_verdict === 'all_ge_30pct' && gate.second_factory_quote_needed === false &&
+    search.checked_factory_quotes_count === 1;
+  const kit = quotes.find(verifiedSelectionQuote);
+  candidate.judgments ??= {};
+  candidate.judgments.existing_solution_fit = kit
+    ? { complete_set_verified: true, anchor: kit.vision_inspection.spec_match_verdict === 'exact_match' ? 4 : null,
+        sample_check_required: kit.vision_inspection.spec_match_verdict !== 'exact_match',
+        reason: '同厂同规格的齐套回执与百套结算截图均已核对。', evidence: [kit.vision_receipt_sha256] }
+    : { complete_set_verified: false, anchor: null, reason: '当前规格尚缺齐套报价实证。', evidence: [] };
+  candidate.selection_checks = {
+    vision_status: matched ? 'passed' : mismatch ? 'mismatch' : gaps ? 'gaps_found' : 'missing', vision: matched, readback: passed,
+    checked_factories: search.checked_factory_quotes_count,
+    needs_another_before_cost_kill: search.needs_another_before_cost_kill,
+    first_factory_passed: firstFactoryPassed,
   };
 }
 
@@ -210,61 +260,35 @@ function bind1688ScenarioEvidence(container, key, quotes, excludedPeers) {
  * `rights-prescreen`, `patent-visual-compare`, `factory-inquiry-1688`) whenever a candidate is
  * below the `$29.99` price floor or below the `30%` Gate-1B margin floor (M6 #7).
  */
-export function preflightCandidateForPaidOpenAi({
-  form_id,
-  reference_price_usd,
-  scenarios = [],
-  sp_api_hard_ban = false,
-  gate0_excluded = false,
-} = {}) {
-  if (gate0_excluded) {
-    return { form_id, eligible_for_paid_openai: false, stop_reason: 'gate0_prohibited_category' };
-  }
-  if (sp_api_hard_ban) {
-    return { form_id, eligible_for_paid_openai: false, stop_reason: 'sp_api_hard_category_ban' };
-  }
-  if (!finite(reference_price_usd) || reference_price_usd < BUSINESS_THRESHOLDS.minimum_reference_price_usd) {
-    return { form_id, eligible_for_paid_openai: false, stop_reason: 'gate1a_below_29_99_price_floor' };
-  }
-  if (!Array.isArray(scenarios) || scenarios.length === 0) {
-    return { form_id, eligible_for_paid_openai: false, stop_reason: 'gate1b_missing_scenarios' };
-  }
-  const margins = scenarios.map((sc, idx) => {
-    if (finite(sc?.margin)) return sc.margin;
-    if (finite(sc?.calculation?.margin)) return sc.calculation.margin;
-    const built = buildCanonicalEvergreenScenario2027({
-      ...sc,
-      id: sc.id ?? `pf-${idx + 1}`,
-      quote_id: sc.quote_id ?? 'pf-quote',
-      price_usd: sc.price_usd ?? reference_price_usd,
-      target_variant_asin: sc.target_variant_asin ?? 'B0SYNPF001',
-      fx_cny_per_usd: sc.fx_cny_per_usd ?? 7.0,
-      evidence: ['preflight'],
-    });
-    return built.calculation.margin;
-  });
 
-  if (!margins.every(finite)) {
-    return { form_id, eligible_for_paid_openai: false, stop_reason: 'gate1b_uncomputed_margin' };
-  }
-  const maxMargin = Math.max(...margins);
-  if (Math.min(...margins) < BUSINESS_THRESHOLDS.pre_ad_margin_floor && maxMargin >= BUSINESS_THRESHOLDS.pre_ad_margin_floor) {
-    return { form_id, eligible_for_paid_openai: false, max_margin: round6(maxMargin), stop_reason: 'crossing_30pct_interval' };
-  }
-  if (maxMargin < BUSINESS_THRESHOLDS.pre_ad_margin_floor) {
-    return {
-      form_id,
-      eligible_for_paid_openai: false,
-      max_margin: round6(maxMargin),
-      stop_reason: `gate1b_below_30pct_margin_floor (max_margin=${(maxMargin * 100).toFixed(2)}% < 30.00%)`,
-    };
-  }
-  return {
-    form_id,
-    eligible_for_paid_openai: true,
-    max_margin: round6(maxMargin),
-    stop_reason: null,
-  };
+const paidPreflight = new WeakMap();
+
+function verifiedPreflight(candidate, profile) {
+  const scored = scoreCandidate(candidate, profile);
+  const period = scored.operating_periods?.find(row => row.id ===
+    (scored.qualification?.primary_period_id ?? scored.qualification?.display_period_id)) ?? scored;
+  const range = period.diagnostics?.economics?.margin_range;
+  const checks = candidate.selection_checks;
+  let reason = null;
+  if (candidate.sp_api_calibration?.restrictions?.hard_category_ban) reason = 'sp_api_hard_category_ban';
+  else if (!checks?.price_band || !checks.visual_peers || !checks.main_entry || !checks.pagination || !checks.q31_leaf_page) reason = 'missing_source_receipts';
+  else if (period.screening?.conditions?.some(condition => condition.id !== 'margin' && ['fail', 'defer'].includes(condition.status))) reason = 'non_cost_screen_failed';
+  else if (!range?.every(finite) || !checks.vision || !checks.readback) reason = 'gate1b_uncomputed_margin';
+  else if (range[1] < BUSINESS_THRESHOLDS.pre_ad_margin_floor) reason = 'gate1b_below_30pct_margin_floor';
+  else if (range[0] < BUSINESS_THRESHOLDS.pre_ad_margin_floor) reason = 'crossing_30pct_interval';
+  else if (!checks.finalist_calibrated) reason = 'sp_api_finalist_calibration_required';
+  return { form_id: candidate.id, eligible_for_paid_openai: reason == null, max_margin: range?.[1] ?? null, stop_reason: reason };
+}
+
+export function preflightCandidateForPaidOpenAi(candidate = {}) {
+  const decision = paidPreflight.get(candidate);
+  if (decision) return { ...decision };
+  let reason = 'missing_source_receipts';
+  if (candidate.gate0_excluded) reason = 'gate0_prohibited_category';
+  else if (candidate.sp_api_hard_ban) reason = 'sp_api_hard_category_ban';
+  else if (finite(candidate.reference_price_usd) && candidate.reference_price_usd < BUSINESS_THRESHOLDS.minimum_reference_price_usd)
+    reason = 'gate1a_below_29_99_price_floor';
+  return { form_id: candidate.form_id ?? candidate.id, eligible_for_paid_openai: false, stop_reason: reason };
 }
 
 function normalizeExactCpcEntries(entries) {
@@ -364,7 +388,23 @@ export function bindDiscoverySourceReceipts(store, sources, specBaseDir) {
         throw new Error(`Discovery receipt SHA256 or completed request does not match ${source.attempt_id}.`);
       }
       claimedHashes.add(rawFileSha);
-      if (existing) continue;
+      const body = unwrapMcpEnvelope(payload);
+      const page = body?.page ?? body?.data?.page ?? body;
+      let complete = source.pagination_complete;
+      if (page?.hasMore === true && complete === true) {
+        const request = payload.request ?? body.request ?? source.params;
+        const order = request?.order;
+        const sort = request?.sort ?? body.sort ?? (order?.field === 'total_units' &&
+          (order.desc === true || order.direction === 'desc') ? 'monthly_sales_desc' : null);
+        const items = body.items ?? body.data?.items;
+        const metric = buildVerifiedComparableDemandMetric({ sort, pages: [{ page, items }] });
+        complete = metric.pagination_stopped_at_tail_floor === true;
+      }
+      if (existing) {
+        if (existing.pagination_complete === 1 && complete === false)
+          store.db.prepare('UPDATE api_request_ledger SET pagination_complete=0 WHERE attempt_id=?').run(existing.attempt_id);
+        continue;
+      }
       const { sif, ss_mcp } = inspectMcpReceiptBilling(payload);
       const exposed = { sif_units: sif, ss_mcp_units: ss_mcp, ss_web_realtime_tasks: null, exa_calls: null };
       const previous = billedRows.all(rawFileSha, canonicalSha);
@@ -380,7 +420,7 @@ export function bindDiscoverySourceReceipts(store, sources, specBaseDir) {
       store.recordHistoricalAttempt({
         attempt_id: source.attempt_id, account_scope: source.account_scope, provider: source.provider, tool_name: source.tool_name,
         tool_version: source.tool_version, marketplace: source.marketplace, params: source.params, stage: 'discovery',
-        observation_cutoff_date: source.observation_cutoff_date, pagination_complete: source.pagination_complete,
+        observation_cutoff_date: source.observation_cutoff_date, pagination_complete: complete,
         created_at: source.created_at, finished_at: source.finished_at, raw_artifact_path: source.raw_artifact_path,
         payload_sha256: rawFileSha, billing_status: source.billing_status ??
           (Object.keys(units).some(field => source[field] != null || exposed[field] != null) ? 'known' : 'unknown_not_exposed'),
@@ -392,6 +432,7 @@ export function bindDiscoverySourceReceipts(store, sources, specBaseDir) {
 }
 
 function ensureRawReceiptsLedgered(store, rawFiles, specBaseDir, effectiveAsOf, discoverySourceHashes) {
+  const originals = new Map();
   const current = new Set(rawFiles.filter(nonemptyStr).map(path => path.trim()));
   const completedRows = store.db.prepare(
     "SELECT account_scope, payload_sha256, raw_artifact_path FROM api_request_ledger WHERE status='completed' AND payload_sha256 IS NOT NULL",
@@ -416,6 +457,7 @@ function ensureRawReceiptsLedgered(store, rawFiles, specBaseDir, effectiveAsOf, 
       continue;
     }
     const { rawFileSha, canonicalSha, payload: parsedPayload } = receipt;
+    if (current.has(fp)) originals.set(fp, { source_id: fp, ...receipt });
     if (discoverySourceHashes.has(rawFileSha)) continue;
     const { provider, toolName, billingStatus, ssMcpUnits, sifUnits } = inferReceiptProviderAndBilling(fp, parsedPayload);
     if (existingHashes.has(canonicalSha) || existingHashes.has(rawFileSha)) {
@@ -433,43 +475,36 @@ function ensureRawReceiptsLedgered(store, rawFiles, specBaseDir, effectiveAsOf, 
       existingHashes.add(canonicalSha);
     }
   }
+  return originals;
 }
 
-function ensureCandidateEvidenceRegistry(cand, effectiveAsOf) {
-  if (!isPlainObject(cand)) return;
+function ensureCandidateEvidenceRegistry(candidate, sources) {
   const registry = new Map();
-  if (Array.isArray(cand.evidence)) {
-    for (const item of cand.evidence) {
-      if (typeof item === 'string' && item.trim()) {
-        const s = item.trim();
-        registry.set(s, { id: s, source: s, observed_at: effectiveAsOf });
-      } else if (isPlainObject(item) && nonemptyStr(item.id)) {
-        registry.set(item.id.trim(), item);
-      }
+  function register(id, original) {
+    if (!nonemptyStr(id)) return;
+    const key = id.trim();
+    const source = sources.get(key);
+    if (source) {
+      registry.set(key, { ...original, ...source, id: key });
+    } else if (!registry.has(key)) {
+      registry.set(key, { id: key, source: original?.source ?? key, observed_at: null });
     }
   }
-  const collectRefs = node => {
-    if (!node || typeof node !== 'object') return;
-    if (Array.isArray(node)) {
-      for (const el of node) collectRefs(el);
-      return;
+  for (const item of candidate.evidence ?? []) {
+    if (typeof item === 'string') register(item);
+    else if (isPlainObject(item)) register(item.id, item);
+  }
+  function collect(value) {
+    if (!value || typeof value !== 'object') return;
+    for (const [key, nested] of Object.entries(value)) {
+      if (key === 'evidence' && Array.isArray(nested)) {
+        for (const id of nested) if (typeof id === 'string') register(id);
+      } else if (typeof nested === 'object') collect(nested);
     }
-    for (const [k, v] of Object.entries(node)) {
-      if (k === 'evidence' && Array.isArray(v)) {
-        for (const ev of v) {
-          if (typeof ev === 'string' && ev.trim() && !registry.has(ev.trim())) {
-            const id = ev.trim();
-            registry.set(id, { id, source: id, observed_at: effectiveAsOf });
-          }
-        }
-      } else if (v && typeof v === 'object') {
-        collectRefs(v);
-      }
-    }
-  };
-  const { evidence: _topEv, ...restCand } = cand;
-  collectRefs(restCand);
-  cand.evidence = [...registry.values()];
+  }
+  const { evidence, ...facts } = candidate;
+  collect(facts);
+  candidate.evidence = [...registry.values()];
 }
 
 function unavailableEvidenceReview(candidateId, specSha, executionStatus, reason) {
@@ -482,6 +517,48 @@ function unavailableEvidenceReview(candidateId, specSha, executionStatus, reason
  * run `ingestTrialSpecification` + `applyPeerComparabilityRulings`, execute ONE `scoreBatch`,
  * and write both `report/{result.json, index.html, receipt.json}` AND SQLite `evaluations` + `calibration_tracking`.
  */
+
+function applySavedCardResearch(candidate, entry, {
+  store, profile, specBaseDir, receiptStoreDir, testHooks, deferReview, attachmentShas, review, reviewPacket, sources,
+}) {
+  const form = store.getCandidateForm(candidate.id);
+  const decision = verifiedPreflight(candidate, profile);
+  const calibration = store.getCalibrationTrackingForForm(candidate.id, form.spec_version);
+  const ownerCrossing = decision.stop_reason === 'crossing_30pct_interval' &&
+    calibration?.owner_decision_source === 'owner_confirmed' && ['keep', 'sample_check'].includes(calibration.owner_decision);
+  const supplied = entry.step5_receipts;
+  if (supplied && (decision.eligible_for_paid_openai || ownerCrossing)) {
+    const packets = typeof supplied === 'string' ? JSON.parse(readFileSync(resolve(specBaseDir, supplied), 'utf8')) : supplied;
+    const { attachments } = readCardStep5Receipts(packets, form, specBaseDir);
+    const facts = resolveStage1QualitativeJudgments({
+      ...attachments.qualitative_inputs, default_target_variant_asin: candidate.screening?.reference_price_usd?.target_variant_asin,
+      spec_verification: candidate.judgments?.existing_solution_fit, patent_visual_comparisons: attachments.patent_visual_comparisons,
+    });
+    candidate.judgments = { ...candidate.judgments, ...facts.judgments };
+    candidate.patent_visual_comparisons = attachments.patent_visual_comparisons;
+    candidate.patent_view_gaps = facts.patent_view_gaps;
+    candidate.design_figures_rule_skipped = facts.design_figures_rule_skipped;
+    candidate.return_cause_diagnosis = attachments.return_cause_diagnosis;
+    candidate.factory_inquiry_1688 = attachments.factory_inquiry_1688;
+    for (const digest of attachments.qualitative_inputs.evidence) {
+      sources.set(digest, { source: digest, receipt_sha256: digest, observed_at: null, verified_on: candidate.card_as_of_date });
+    }
+    ensureCandidateEvidenceRegistry(candidate, sources);
+  }
+  if (ownerCrossing) candidate.selection_hold = 'crossing_30pct_interval';
+  if (!deferReview) {
+    const load = value => typeof value === 'string' ? JSON.parse(readFileSync(resolve(specBaseDir, value), 'utf8')) : value;
+    if (review && reviewPacket && decision.eligible_for_paid_openai && supplied) {
+      candidate = applyCardReview(candidate, load(review), load(reviewPacket), attachmentShas,
+        { receiptStoreDir, testHooks }).candidate;
+    } else if (decision.eligible_for_paid_openai) {
+      candidate.selection_hold = 'pending_evidence';
+    }
+  }
+  paidPreflight.set(candidate, decision);
+  return candidate;
+}
+
 export function prepareLiveBatch({
   store,
   dbPath = null,
@@ -490,7 +567,7 @@ export function prepareLiveBatch({
   profile,
   batchId = null,
   asOfDate = null,
-  enrichBatchFn = null,
+  enrichBatchFn = null, receiptStoreDir = null, testHooks = {}, deferReview = false,
 } = {}) {
   assertPlainObject(spec, 'live-batch spec');
   assertNoRawPii(spec, 'live-batch spec');
@@ -504,10 +581,22 @@ export function prepareLiveBatch({
   if (rawEntries.length === 0) {
     throw new TypeError('live-batch spec requires a nonempty candidates array.');
   }
+  const observationWindow = selectionObservationWindow({
+    startedAt: spec.batch_started_at,
+    completedAt: spec.batch_completed_at,
+    now: store._now(),
+  });
+  const cardDays = rawEntries.map(entry => observationWindow.cardAsOfDate(entry, effectiveAsOf));
   const discoverySourceHashes = bindDiscoverySourceReceipts(store, spec.discovery_source_receipts ?? [], specBaseDir);
 
   // Step 1: Upsert forms, leads, and normalized 1688 quotes (`expires_at: null`, complete-kit verified) in SQLite
-  const rulingsByCandId = new Map();
+  const cardFiles = rawEntries.map(entry => [...new Set([
+    ...(entry.raw_receipt_files?.length ? entry.raw_receipt_files : rawEntries.length === 1 ? spec.raw_receipt_files ?? [] : []),
+    ...(entry.demand_pages?.page_files ?? []), ...(entry.q31_page_file ? [entry.q31_page_file] : []),
+  ].filter(nonemptyStr))]);
+  const mergedRawReceiptFiles = [...new Set([...(spec.raw_receipt_files ?? []), ...cardFiles.flat()])];
+  const originalsByFile = ensureRawReceiptsLedgered(store, mergedRawReceiptFiles, specBaseDir, effectiveAsOf, discoverySourceHashes);
+
   const cpcBoundsByCandId = new Map();
   const selectionById = new Map();
   const reviewFilesByCandidateId = new Map();
@@ -518,60 +607,20 @@ export function prepareLiveBatch({
     const candId = String(cand.id ?? entry.form?.form_id ?? `cand-${idx + 1}`).trim();
     cand.id = candId;
 
-    if (nonemptyStr(entry.return_cause_diagnosis_file)) {
-      cand.return_cause_diagnosis = loadJsonRelative(specBaseDir, entry.return_cause_diagnosis_file);
-      delete entry.return_cause_diagnosis_file;
-    } else if (entry.return_cause_diagnosis || cand.return_cause_diagnosis) {
-      cand.return_cause_diagnosis = unwrapCliTaskPayload(entry.return_cause_diagnosis ?? cand.return_cause_diagnosis);
-      delete entry.return_cause_diagnosis;
+    for (const key of ['return_cause_diagnosis', 'factory_inquiry_1688', 'patent_visual_comparisons', 'evidence_review']) {
+      delete cand[key]; delete entry[key];
     }
-
-    if (nonemptyStr(entry.factory_inquiry_1688_file)) {
-      cand.factory_inquiry_1688 = loadJsonRelative(specBaseDir, entry.factory_inquiry_1688_file);
-      delete entry.factory_inquiry_1688_file;
-    } else if (entry.factory_inquiry_1688 || cand.factory_inquiry_1688) {
-      cand.factory_inquiry_1688 = unwrapCliTaskPayload(entry.factory_inquiry_1688 ?? cand.factory_inquiry_1688);
-      delete entry.factory_inquiry_1688;
-    }
-
-    const patFiles = Array.isArray(entry.patent_visual_comparison_files)
-      ? entry.patent_visual_comparison_files.filter(nonemptyStr).map(fp => loadJsonRelative(specBaseDir, fp))
-      : [];
-    const patInline = [
-      ...(Array.isArray(entry.patent_visual_comparisons) ? entry.patent_visual_comparisons : []),
-      ...(Array.isArray(cand.patent_visual_comparisons) ? cand.patent_visual_comparisons : []),
-    ].map(x => unwrapCliTaskPayload(x));
-    const mergedPatComps = [...patFiles, ...patInline].filter(isPlainObject);
-    if (mergedPatComps.length > 0) {
-      entry.patent_visual_comparisons = mergedPatComps;
-      cand.patent_visual_comparisons = mergedPatComps;
-    }
+    delete entry.return_cause_diagnosis_file;
+    delete entry.factory_inquiry_1688_file;
     delete entry.patent_visual_comparison_files;
-
-    if (nonemptyStr(entry.evidence_review_file)) {
-      cand.evidence_review = loadJsonRelative(specBaseDir, entry.evidence_review_file, { preserveEvidenceReviewEnvelope: true });
-      delete entry.evidence_review_file;
-    } else if (entry.evidence_review || cand.evidence_review) {
-      cand.evidence_review = unwrapCliTaskPayload(entry.evidence_review ?? cand.evidence_review, { preserveEvidenceReviewEnvelope: true });
-      delete entry.evidence_review;
-    }
-
-    if (isPlainObject(entry.qualitative_inputs)) {
-      if (nonemptyStr(entry.qualitative_inputs.rights_prescreen_file)) {
-        entry.qualitative_inputs.rights_prescreen = loadJsonRelative(specBaseDir, entry.qualitative_inputs.rights_prescreen_file);
-        delete entry.qualitative_inputs.rights_prescreen_file;
-      } else if (isPlainObject(entry.qualitative_inputs.rights_prescreen)) {
-        entry.qualitative_inputs.rights_prescreen = unwrapCliTaskPayload(entry.qualitative_inputs.rights_prescreen);
-      }
-      const qual = entry.qualitative_inputs;
-      const judgeFile = qual.review_judge_file ?? qual.review_judgment_file;
-      const judge = qual.review_judge ?? qual.review_judgment;
-      if (nonemptyStr(judgeFile)) qual.review_judge = loadJsonRelative(specBaseDir, judgeFile);
-      else if (isPlainObject(judge)) qual.review_judge = unwrapCliTaskPayload(judge);
-      delete qual.review_judge_file;
-      delete qual.review_judgment_file;
-      delete qual.review_judgment;
-    }
+    delete entry.evidence_review_file;
+    delete entry.qualitative_inputs;
+    delete entry.monthly_archive_market_raw;
+    delete entry.peer_comparability_rulings;
+    delete cand.selection_checks;
+    delete cand.selection_hold;
+    const cardDay = cardDays[idx];
+    cand.card_as_of_date = cardDay;
 
     const formInput = isPlainObject(entry.form) ? entry.form : {
       form_id: candId,
@@ -587,11 +636,37 @@ export function prepareLiveBatch({
       preserveExisting: Boolean(existingForm && !entry.force_form_update),
       restoreSpecification: formInput.spec_sha256 != null,
     });
-    const proof = readSelectionEvidence(entry, savedForm, specBaseDir);
+    const payloads = cardFiles[idx].map(file => originalsByFile.get(file));
+    const registered = new Set(payloads.map(record => record.canonicalSha));
+    for (const { payload } of payloads) {
+      const body = unwrapMcpEnvelope(payload);
+      if (body != null && body !== payload) registered.add(sha256Hex(canonicalJson(body)));
+    }
+    if (entry.sp_api_calibration_inputs) {
+      for (const key of ['catalogItemRaw', 'feesEstimateRaw', 'restrictionsRaw']) {
+        const observation = entry.sp_api_calibration_inputs[key];
+        if (observation && !registered.has(sha256Hex(canonicalJson(observation)))) delete entry.sp_api_calibration_inputs[key];
+      }
+    }
+    const proof = readSelectionEvidence(entry, savedForm, specBaseDir, cardDay, registered);
+    const sources = new Map();
+    for (const { source_id, payload, canonicalSha, rawFileSha } of payloads) {
+      const capture = payload.observed_at ?? unwrapMcpEnvelope(payload)?.observed_at ?? null;
+      const evidence = { source: source_id, receipt_sha256: canonicalSha, verified_on: cardDay,
+        observed_at: observationWindow.containsObservation(capture, cardDay) ? capture : null };
+      for (const key of [source_id, canonicalSha, rawFileSha]) sources.set(key, evidence);
+    }
+    if (proof.main) {
+      const digest = proof.main.receipt_sha256;
+      const mainEvidence = { source: 'main-purchase-entry', receipt_sha256: digest, observed_at: null, verified_on: cardDay };
+      for (const key of [digest, ...(proof.main.result.evidence_refs ?? [])]) {
+        if (!sources.has(key)) sources.set(key, mainEvidence);
+      }
+    }
+    proof.sources = sources;
     assertNoVisuallyExcludedScenarios(cand, entry, proof.peers.excluded);
     selectionById.set(candId, proof);
-    const pageFiles = [...(entry.demand_pages?.page_files ?? []), ...(entry.q31_page_file ? [entry.q31_page_file] : [])];
-    if (pageFiles.length) entry.raw_receipt_files = [...new Set([...(entry.raw_receipt_files ?? []), ...pageFiles])];
+    entry.raw_receipt_files = cardFiles[idx];
     if (entry.evidence_review_attachment_files !== undefined) {
       const files = readAssemblyReviewImages(entry.evidence_review_attachment_files, specBaseDir);
       if (files) reviewFilesByCandidateId.set(candId, files);
@@ -601,6 +676,15 @@ export function prepareLiveBatch({
 
     for (const leadSpec of entry.leads ?? []) {
       if (!leadSpec || typeof leadSpec !== 'object') continue;
+      if ((leadSpec.source_channel ?? leadSpec.channel_id) === 'flagship_companion_accessories') {
+        const attempt = leadSpec.source_attempt_id ? store.getAttempt(leadSpec.source_attempt_id) : null;
+        const original = attempt?.status === 'completed' && attempt.raw_artifact_path
+          ? readRawReceipt(attempt.raw_artifact_path, specBaseDir) : null;
+        if (!original || ![original.rawFileSha, original.canonicalSha].includes(attempt.payload_sha256) ||
+            !containsCompanionQuery(original.payload, leadSpec.query_or_url ?? leadSpec.phrase_or_title)) {
+          throw new TypeError('Flagship companion discovery requires a matching original query-table entry.');
+        }
+      }
       const normLinkRole = leadSpec.link_role === 'auxiliary_discovery'
         ? 'corroboration'
         : (leadSpec.link_role ?? (leadSpec.social_bridge_file || leadSpec.social_bridge ? 'corroboration' : 'primary_discovery'));
@@ -623,7 +707,7 @@ export function prepareLiveBatch({
           ...leadSpec,
           phrase_or_title: leadSpec.phrase_or_title ?? leadSpec.title ?? leadSpec.query_or_url ?? savedForm.label,
           source_channel: leadSpec.source_channel ?? leadSpec.channel_id,
-          observed_at: leadSpec.observed_at ?? effectiveAsOf,
+          observed_at: leadSpec.observed_at ?? entry.observed_at ?? cardDay,
         });
         store.linkLeadToForm({
           lead_id: lead.lead_id,
@@ -640,47 +724,61 @@ export function prepareLiveBatch({
       : (typeof savedForm.saleable_set_composition_json === 'string'
         ? JSON.parse(savedForm.saleable_set_composition_json)
         : formInput.saleable_set_composition);
-    const normalizedQuotes = rawQuotes.map(q => normalizeCanonical1688QuoteInput({
-      ...q,
-      form_id: savedForm.form_id,
-      expected_components: parsedSavedComp,
-      observed_at: q.observed_at ?? effectiveAsOf,
-    }, { baseDir: specBaseDir, form: savedForm }));
+    const normalizedQuotes = rawQuotes
+      .filter(q => observationWindow.containsObservation(q.observed_at, cardDay))
+      .map(q => normalizeCanonical1688QuoteInput({
+        ...q,
+        form_id: savedForm.form_id,
+        expected_components: parsedSavedComp,
+      }, { baseDir: specBaseDir, form: savedForm }));
     if (normalizedQuotes.length > 0) {
       store.recordSourcingQuotesBatch1688(normalizedQuotes.map(q => ({ ...q, spec_version: savedForm.spec_version })), { reconcile: true });
     }
 
     const quotesForSpec = store.getQuotesForForm(savedForm.form_id).filter(q =>
-      q.spec_version === savedForm.spec_version && (!q.expires_at || q.expires_at.slice(0, 10) >= effectiveAsOf.slice(0, 10))).map(q => {
+      q.spec_version === savedForm.spec_version && observationWindow.containsObservation(q.observed_at, cardDay) &&
+      (!q.expires_at || observationWindow.observationDay(q.expires_at) >= cardDay)).map(q => {
       const live = normalizedQuotes.find(row => row.quote_id === q.quote_id);
-      const quote = { ...q, vision_inspection: live ? live.vision_inspection : q.vision_inspection };
-      return quote.quote_status === 'verified' && !verifiedSelectionQuote(quote) ? { ...quote, quote_status: 'pending' } : quote;
+      const quote = { ...q, vision_inspection: live?.vision_inspection ?? q.vision_inspection };
+      if (quote.quote_status !== 'verified') return quote;
+      const image = live || readSelectionImage(q.redacted_screenshot_path, specBaseDir, q.redacted_webp_sha256);
+      return image && verifiedSelectionQuote(quote) ? quote : { ...quote, quote_status: 'pending', actual_complete_sets: 0 };
     });
-    proof.verifiedQuoteIds = new Set(quotesForSpec.filter(verifiedSelectionQuote).map(row => row.quote_id));
-    if (entry.scenario_builders?.length) {
-      const files = entry.raw_receipt_files?.length ? entry.raw_receipt_files : (rawEntries.length === 1 ? spec.raw_receipt_files ?? [] : []);
-      const payloads = files.map(file => ({ source_id: file, payload: parseMcpReceiptText(readFileSync(resolve(specBaseDir, file), 'utf8'), file) }));
-      const asOf = resolveCandidateReferenceAsOfDate(cand, entry.as_of_date ?? effectiveAsOf);
-      proof.pricing = deriveSelectionPricing(proof.listings, payloads, asOf);
-      deriveSelectionReference(cand, proof, savedForm.target_child_asin ?? entry.sp_api_calibration_inputs?.asin);
-      proof.observedReturn = observedCategoryReturn(cand, payloads);
-      const scenarios = entry.scenario_builders.map(recipe => selectionScenarioInputs(recipe, cand, proof, quotesForSpec))
-        .filter(Boolean).map(buildCanonicalEvergreenScenario2027);
-      if (scenarios.length) {
-        const firstPkg = scenarios[0].cost_ledger.pkg;
-        entry.evergreen_2027 = {
-          saleable_unit: cand.economics?.saleable_unit ?? scenarios[0].saleable_unit,
-          cubic_feet_per_unit: Number(((firstPkg.length_in * firstPkg.width_in * firstPkg.height_in) / 1728).toFixed(6)),
-          size_tier: classifySizeTier2027(firstPkg).size_tier,
-          off_peak_scenarios: scenarios,
-          ...(cand.economics?.stress_scenarios ? { stress_scenarios: cand.economics.stress_scenarios } : {}),
-        };
-        delete cand.economics;
-      }
-      delete entry.scenario_builders;
+    const verifiedQuotes = quotesForSpec.filter(verifiedSelectionQuote);
+    proof.verifiedQuoteIds = new Set(verifiedQuotes.map(row => row.quote_id));
+    for (const quote of verifiedQuotes) {
+      sources.set(quote.vision_receipt_sha256, { source: quote.quote_id, observed_at: quote.observed_at,
+        verified_on: cardDay, receipt_sha256: quote.vision_receipt_sha256 });
     }
-    const excludedPeers = new Set((entry.peer_comparability_rulings ?? [])
-      .filter(r => r?.status === 'confirmed_excluded' && nonemptyStr(r.peer_asin)).map(r => r.peer_asin.trim().toUpperCase()));
+    proof.pricing = deriveSelectionPricing(proof.listings, payloads, cardDay);
+    deriveSelectionReference(cand, proof, proof.target_child_asin);
+    proof.categoryReturn = categoryReturnForLeaf(proof.leafPath, payloads);
+    proof.observedReturn = proof.categoryReturn?.value ?? null;
+    bindMarketFacts(cand, proof, payloads, { form: savedForm, baseDir: specBaseDir, profile });
+    delete cand.newcomer_cohort;
+    if (cand.metrics) delete cand.metrics.low_return_preference;
+    const declaredSeasonality = entry.product_seasonality ?? cand.product_seasonality ?? cand.seasonality;
+    const seasonal = declaredSeasonality === 'seasonal' || cand.is_seasonal === true ||
+      (declaredSeasonality !== 'evergreen' && !cand.is_evergreen && !entry.is_evergreen &&
+        !entry.evergreen_2027 && Boolean(entry.paired_seasonal));
+    delete entry.evergreen_2027;
+    delete entry.paired_seasonal;
+    const scenarios = observedScenarioRecipes(proof, quotesForSpec, cand)
+      .map(recipe => selectionScenarioInputs(recipe, cand, proof, quotesForSpec))
+      .filter(Boolean).map(buildCanonicalEvergreenScenario2027);
+    delete cand.economics;
+    if (scenarios.length) {
+      const pkg = scenarios[0].cost_ledger.pkg;
+      cand.product_seasonality = seasonal ? 'seasonal' : 'evergreen';
+      entry[seasonal ? 'paired_seasonal' : 'evergreen_2027'] = {
+        saleable_unit: scenarios[0].saleable_unit,
+        cubic_feet_per_unit: Number(((pkg.length_in * pkg.width_in * pkg.height_in) / 1728).toFixed(6)),
+        size_tier: classifySizeTier2027(pkg).size_tier,
+        off_peak_scenarios: scenarios,
+      };
+    }
+    delete entry.scenario_builders;
+    const excludedPeers = proof.peers.excluded;
     const containers = [entry.evergreen_2027, entry.paired_seasonal, cand.economics, ...(cand.economics?.operating_periods ?? [])]
       .filter(c => c && (c.off_peak_scenarios?.length || c.scenarios?.length));
     const pendingKits = containers.map(c => bind1688ScenarioEvidence(
@@ -709,24 +807,10 @@ export function prepareLiveBatch({
       if (sourced.length) cpcBoundsByCandId.set(candId, sourced);
     }
 
-    let finalCand = cand;
-    if (Array.isArray(entry.peer_comparability_rulings) && entry.peer_comparability_rulings.length > 0) {
-      if (isPlainObject(finalCand.economics) && !entry.evergreen_2027) {
-        finalCand = applyPeerComparabilityRulings(finalCand, entry.peer_comparability_rulings, {
-          currentSpecSha: savedForm.spec_sha256,
-          currentSpecVersion: savedForm.spec_version,
-        });
-      } else {
-        rulingsByCandId.set(candId, {
-          rulings: entry.peer_comparability_rulings,
-          specSha: savedForm.spec_sha256,
-          specVersion: savedForm.spec_version,
-        });
-      }
-    }
-
+    const finalCand = cand;
+    setFactoryChecks(finalCand, entry, savedForm, quotesForSpec, specBaseDir);
     attachSelectionPresentation(finalCand, { entry, form: savedForm, quotes: quotesForSpec, baseDir: specBaseDir });
-    ensureCandidateEvidenceRegistry(finalCand, effectiveAsOf);
+    ensureCandidateEvidenceRegistry(finalCand, sources);
 
     return {
       ...entry,
@@ -735,18 +819,6 @@ export function prepareLiveBatch({
   });
 
   // Step 2: Union top-level & per-candidate raw_receipt_files, ensure ledgered in SQLite, then run ingestTrialSpecification
-  const mergedRawReceiptSet = new Set(
-    Array.isArray(spec.raw_receipt_files) ? spec.raw_receipt_files.filter(nonemptyStr).map(s => String(s).trim()) : [],
-  );
-  for (const ent of ingestEntries) {
-    if (Array.isArray(ent.raw_receipt_files)) {
-      for (const fp of ent.raw_receipt_files) {
-        if (nonemptyStr(fp)) mergedRawReceiptSet.add(String(fp).trim());
-      }
-    }
-  }
-  const mergedRawReceiptFiles = [...mergedRawReceiptSet];
-  ensureRawReceiptsLedgered(store, mergedRawReceiptFiles, specBaseDir, effectiveAsOf, discoverySourceHashes);
   const {
     allow_synthetic_ids: _allowSynIds,
     allow_synthetic_without_receipts: _allowSynNoRec,
@@ -783,14 +855,7 @@ export function prepareLiveBatch({
     if (cpcSummary) {
       cObj.exact_cpc_bounds_summary = cpcSummary;
     }
-    const rInfo = rulingsByCandId.get(cId);
-    if (rInfo) {
-      cObj = applyPeerComparabilityRulings(cObj, rInfo.rulings, {
-        currentSpecSha: rInfo.specSha,
-        currentSpecVersion: rInfo.specVersion,
-      });
-    }
-    ensureCandidateEvidenceRegistry(cObj, effectiveAsOf);
+    ensureCandidateEvidenceRegistry(cObj, selectionById.get(cId).sources);
     ingested.batch.candidates[i] = cObj;
   }
 
@@ -809,13 +874,47 @@ export function prepareLiveBatch({
     storedPackagingShortlist = enr?.storedPackagingShortlist ?? [];
   }
 
-  for (const cand of boundBatch.candidates) {
+  const originals = new Map(rawEntries.map(entry => [entry.candidate?.id ?? entry.form?.form_id ?? entry.id, entry]));
+  for (const [index, initial] of boundBatch.candidates.entries()) {
+    const entry = originals.get(initial.id);
+    if (!entry) throw new TypeError('Missing original receipts for adjudicated form ' + initial.id);
+    const cand = applySavedCardResearch(initial, entry, { store, profile, specBaseDir, receiptStoreDir, testHooks, deferReview,
+      sources: selectionById.get(initial.id).sources, attachmentShas: attachmentShasByCandidateId.get(initial.id) ?? [],
+      review: entry.gate4_receipt ?? spec.reviews?.[initial.id],
+      reviewPacket: entry.evidence_review_packet ?? spec.review_packets?.[initial.id] ?? entry.evidence_review_packet_file,
+    });
+    boundBatch.candidates[index] = cand;
     cand.evidence_review ??= unavailableEvidenceReview(cand.id, cand.spec_sha256, 'not_submitted', '未提供本卡独立审核回执。');
   }
   return {
     boundBatch, storedNotesByFormId, storedPackagingShortlist, attachmentShasByCandidateId, reviewFilesByCandidateId,
     effectiveBatchId, effectiveAsOf, verifiedRawAsinCount: ingested.verified_raw_asin_count,
   };
+}
+
+function recordSelectionLifecycle(store, form, candidate, score, period, margins) {
+  const needsFactory = (period ?? score).screening?.conditions?.some(c => c.second_factory_quote_needed);
+  const rescue = score.effective_disposition === 'packaging_redesign_shortlist' && score.packaging_redesign_shortlist;
+  if ((needsFactory || rescue) && !['excluded', 'deferred'].includes(score.queue)) {
+    const prior = JSON.parse(form.gate1b_result_json ?? 'null');
+    store.updateFormLifecycle(form.form_id, 'gate1b_pending', {
+      gate1b_result: {
+        ...(prior?.spec_sha256 === form.spec_sha256 ? prior : {}),
+        status: 'gate1b_pending',
+        disposition: rescue ? 'packaging_redesign_shortlist' : 'pending_evidence',
+        spec_version: form.spec_version,
+        spec_sha256: form.spec_sha256,
+        checked_factory_quotes_count: candidate.selection_checks.checked_factories,
+        second_factory_quote_needed: !rescue,
+        margin_interval_verdict: margins?.[1] < BUSINESS_THRESHOLDS.pre_ad_margin_floor ? 'all_below_30pct' : 'crosses_30pct',
+        margin_range: margins,
+        reason: rescue ? '已核报价的原包装毛利低于 30%，单边压盒跨档可达标。' : '继续查同规格的独立整套源头厂。',
+      },
+      packaging_redesign_shortlist: rescue || null,
+    });
+    return;
+  }
+  store.updateFormLifecycle(form.form_id, ['excluded', 'deferred'].includes(score.queue) ? score.queue : 'evaluated');
 }
 
 export async function publishPreparedLiveBatch({
@@ -891,6 +990,10 @@ export async function publishPreparedLiveBatch({
           receipt: {
             profile_revision: profile.revision ?? 59,
             ...evaluationSpecification(formRow, sc),
+            target_leaf_node: inputCand.selection_checks?.target_leaf_node ?? null,
+            patent_view_gaps: inputCand.patent_view_gaps ?? [],
+            card_as_of_date: inputCand.card_as_of_date,
+            adjudicated_card_sha256: sha256Hex(canonicalJson(inputCand)),
             batch_result_sha256: resultSha,
             batch_html_sha256: htmlSha,
             summary: scoredResult.summary,

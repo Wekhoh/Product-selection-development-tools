@@ -1,5 +1,7 @@
-import { nonemptyStr } from './utils/objects.mjs';
-import { checkSelectionPriceCoverage } from './selection-evidence.mjs';
+import { finite, nonemptyStr } from './utils/objects.mjs';
+import { resolveScenarioComparabilityLinkage } from './scoring.mjs';
+
+const asinOf = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
 
 const VALID_PEER_COMPARABILITY_RULING_STATUSES = new Set([
   'confirmed_excluded',
@@ -130,4 +132,69 @@ export function applyPeerComparabilityRulings(candidate, rulings, { currentSpecS
   out.peer_comparability_rulings = merged;
   checkSelectionPriceCoverage(out);
   return out;
+}
+
+function isCompanionHolidayPeakOnlyPeriod(p) {
+  return Array.isArray(p?.months) &&
+    p.months.length > 0 &&
+    p.months.length <= 4 &&
+    [10, 11, 12].every(m => p.months.includes(m)) &&
+    p.months.every(m => m === 10 || m === 11 || m === 12 || m === 1);
+}
+
+export function collectPrimaryContainersForChecks(cand) {
+  const econ = cand?.economics;
+  if (!econ || typeof econ !== 'object') return [];
+  if (Array.isArray(econ.operating_periods) && econ.operating_periods.length > 0) {
+    // Identify primary vs companion holiday peak periods strictly by months (matching scoring.mjs), NEVER by p.id === 'peak'!
+    const nonHolidayPeriods = econ.operating_periods.filter(p => !isCompanionHolidayPeakOnlyPeriod(p));
+    const selectedPeriods = nonHolidayPeriods.length > 0 ? nonHolidayPeriods : econ.operating_periods;
+    return selectedPeriods.map(p => ({
+      container_id: p?.id ?? 'operating_period',
+      scenarios: Array.isArray(p?.scenarios) ? p.scenarios : [],
+    }));
+  }
+  return Array.isArray(econ.scenarios)
+    ? [{ container_id: 'annual', scenarios: econ.scenarios }]
+    : [];
+}
+
+export function scenarioAsins(scenario) {
+  return [scenario.target_variant_asin, scenario.price_anchor?.target_variant_asin, scenario.peer_asin,
+    scenario.cost_ledger?.source_inputs?.peer_asin, scenario.cost_ledger?.source_inputs?.target_variant_asin]
+    .map(asinOf).filter(Boolean);
+}
+
+function currentPricingScenarios(candidate, period) {
+  const periodId = candidate.economics.operating_periods?.length
+    ? period.container_id : candidate.economics.operating_period_id;
+  return period.scenarios.filter(sc => {
+    const ruling = resolveScenarioComparabilityLinkage(sc, candidate, {
+      includeAdvisoryReview: false, periodId,
+    });
+    return ruling?.status !== 'confirmed_excluded' && ruling?.status !== 'pending_evidence';
+  });
+}
+
+export function primaryPricingAsins(candidate) {
+  const periods = collectPrimaryContainersForChecks(candidate);
+  return new Set([asinOf(candidate.screening?.reference_price_usd?.target_variant_asin),
+    ...periods.flatMap(period => currentPricingScenarios(candidate, period).flatMap(scenarioAsins))].filter(Boolean));
+}
+
+export function checkSelectionPriceCoverage(candidate, hasPricing = candidate.selection_checks?.price_band) {
+  delete candidate.selection_checks?.uncovered_band_low_usd;
+  if (!hasPricing) return;
+  const ref = candidate.screening?.reference_price_usd;
+  const bounds = [candidate.price_band_analysis?.band?.p25_usd, ref?.value,
+    ref?.value_range?.[0], ref?.supported_price_range?.[0]].filter(finite);
+  if (!bounds.length) return;
+  const low = Math.min(...bounds);
+  const periods = collectPrimaryContainersForChecks(candidate);
+  const coversLow = period => currentPricingScenarios(candidate, period).some(sc =>
+    sc.coherent === true && finite(sc.cost_ledger?.price_usd) && sc.cost_ledger.price_usd <= low);
+  if (!periods.length || !periods.every(coversLow)) {
+    candidate.selection_checks.uncovered_band_low_usd = low;
+    candidate.selection_hold = 'pending_evidence';
+  }
 }

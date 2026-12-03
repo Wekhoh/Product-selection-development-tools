@@ -13,7 +13,8 @@ import { calculateEconomics, netReferral } from './economics.mjs';
 import { assertNoRawPii, containsSecretToken } from './contracts.mjs';
 import { analyzeMainstreamPriceBand } from './price-band.mjs';
 import { observedCategoryReturn } from './adapters/category-return.mjs';
-import { collectPrimaryContainersForChecks, assertNoVisuallyExcludedScenarios, deriveSelectionReference, finalizeSelectionEvidence, readSelectionEvidence, verifiedSelectionQuote } from './selection-evidence.mjs';
+import { collectPrimaryContainersForChecks } from './peer-comparability-rulings.mjs';
+import { assertNoVisuallyExcludedScenarios, deriveSelectionReference, finalizeSelectionEvidence, readSelectionEvidence, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { PATENT_VISUAL_VERDICTS } from './openai/patent-visual-compare.mjs';
 import {
@@ -176,7 +177,7 @@ export function resolveStage1QualitativeJudgments({
   const reviewsInspected = review_judge?.reviews_inspected !== false &&
     (reviewDecided || (review_judge?.status === 'unknown' && hasSkuVerifiedReview));
   const deferLightDiffToSample = Boolean(
-    review_judge?.sample_check_required === true || review_judge?.defer_to_sample === true,
+    review_judge?.sample_check_required === true || review_judge?.defer_to_sample === true || (reviewsInspected && review_judge?.status === 'unknown' && !hasConflictingSkuReview),
   );
   const supportLevel = typeof review_judge?.support_level === 'string'
     ? review_judge.support_level.trim().toLowerCase()
@@ -231,19 +232,11 @@ export function resolveStage1QualitativeJudgments({
     };
   }
 
-  const PRESCREEN_ACCESS_FAILURE_RE = /(?:registry\s+unavailable|access\s+failed|connection\s+failed|unreachable|search\s+(?:failed|unavailable|not\s+completed|incomplete)|not\s+yet\s+searched|(?:further|additional)\s+(?:register|registry|official)\s+search|(?:listed\s+goods|goods\s+coverage)[^\r\n]{0,40}require\s+(?:follow[- ]?up|further\s+search)|http\s+[45]\d\d|\b(?:429|500|502|503|504)\b|rate[- ]?limit\w*|too\s+many\s+requests|quota\s*exceeded|throttl\w*|could\s+not\s+(?:access|reach|query|search|verify)|timeout|(?:查询|检索|公开初筛|初查)?未完成|尚未检索|未检索|未返回|须补查|待补查|进一步检索|状态未知|连接失败|访问失败|检索失败|返回\s*(?:429|5\d\d)|限流|频率限制|请求过多|稍后重试|无法(?:访问|连接|查询|查验|核实)|未能(?:查验|查询|访问|检索)|查询失败|暂[时]?不可用|登记库.*不可用|超时)/i;
   const NON_ENFORCEABLE_RIGHTS_TEXT_RE = /\b(?:expired|abandoned|lapsed|invalidated|inactive)\b|(?:已过期|已失效|权利终止|放弃专利)/i;
   const UNKNOWN_RIGHTS_SCOPE_RE = /\b(?:unknown|unclear|unverified|possible\s+match|may\s+match)\b|(?:未知|未明|待核|可能命中|尚未核实)/i;
   const isPrescreenCompletedCleanly = sec => {
     if (!sec || sec.prescreen_completed === false || sec.registry_unavailable === true) return false;
     if (sec.status !== 'no_public_hit_observed' && sec.status !== 'needs_sample_comparison' && sec.status !== 'needs_verification') {
-      return false;
-    }
-    const summaryText = String(sec.summary ?? '');
-    if (PRESCREEN_ACCESS_FAILURE_RE.test(summaryText)) return false;
-    const noCitations = !Array.isArray(sec.citations) || sec.citations.length === 0;
-    if (noCitations && sec.status === 'needs_verification' &&
-      /(?:failed|unavailable|unreachable|incomplete|error|timeout|retry|429|5\d\d|失败|不可用|未完成|无法|未能|重试|限流)/i.test(summaryText)) {
       return false;
     }
     return true;
@@ -425,6 +418,8 @@ export function resolveStage1QualitativeJudgments({
       specific_design_rights: specificRights,
       applicable_public_requirements: publicReq,
     },
+    patent_view_gaps: [...new Set([...(missingIds.length ? ['official_patent_views'] : []),
+      ...visualCompareList.flatMap(result => result.view_gaps ?? [])])],
     design_figures_rule_skipped: isPrescreenCompletedCleanly(sdrSec) && sdrStatus === 'no_public_hit_observed' && requiredIds.size === 0,
     objective_tags: [...new Set(objectiveTags)],
   };
@@ -1373,7 +1368,8 @@ function enforceCandidateContainerMatrixAndDbParity(cand, {
   let expiredIsolatedReason = null;
 
   for (const container of containers) {
-    const scens = container.scenarios;
+    const scens = container.scenarios.filter(sc => !(sc?.coherent === false && !sc.cost_ledger && !sc.quote_id && !sc.price_anchor));
+    if (!scens.length) continue;
     const obsPrices = [...new Set(scens.map(readScenarioPrice).filter(finite))];
     if (dbDeclaredPrices.length > 0) {
       const missingDbPrices = dbDeclaredPrices.filter(dp => !obsPrices.some(op => Math.abs(op - dp) <= 0.02));
@@ -1714,7 +1710,8 @@ export function ingestTrialSpecification(spec, profile, {
             if (g1aFxs.length > 0) declaredFxCnyPerUsd = g1aFxs[0];
           }
         } catch { /* ignore malformed json */ }
-        const candAsOf = resolveCandidateReferenceAsOfDate(rawCand, entry?.as_of_date ?? spec.as_of_date ?? null) ??
+        const candAsOf = (selectionById?.has(cid) ? rawCand.card_as_of_date : null) ??
+          resolveCandidateReferenceAsOfDate(rawCand, entry?.as_of_date ?? spec.as_of_date ?? null) ??
           new Date().toISOString().slice(0, 10);
         const allVerifiedQuotesForSpec = roStore.getQuotesForForm(cid)
           .filter(q => q.quote_status === 'verified' && q.spec_version === dbForm.spec_version);
@@ -2098,6 +2095,10 @@ export function ingestTrialSpecification(spec, profile, {
       assertNoVisuallyExcludedScenarios(cand, entry, proof.peers.excluded);
       const pagination = proof.demand.pagination_stopped_at_tail_floor === true;
       cand.selection_checks = { ...cand.selection_checks, main_entry: Boolean(proof.main), pagination, visual_peers: proof.peers.complete };
+      cand.selection_checks.target_leaf_node = proof.leafPath.at(-1) ?? null;
+      cand.selection_checks.complete_leaf_count = proof.complete_leaf_count;
+      cand.selection_checks.category_return_source = proof.categoryReturn ?? null;
+      cand.newcomer_cohort = proof.cohort;
       if (proof.q31 !== null) cand.selection_checks.q31_leaf_page = proof.q31;
       if (proof.q31 === false) {
         cand.newcomer_cohort.query_complete = false;
@@ -2106,6 +2107,13 @@ export function ingestTrialSpecification(spec, profile, {
       cand.metrics = { ...cand.metrics, purchase_demand_scale: proof.main && proof.peers.complete
         ? proof.demand : { ...proof.demand, value: null, supported: false, coverage_supported: false,
           reason: '主买词或同款视觉回执待补。' } };
+      if (selectionById) {
+        cand.metrics.low_return_preference = { value: proof.observedReturn, unit: 'fraction',
+          category: proof.leafPath.at(-1) ?? null, applicable: Boolean(proof.categoryReturn),
+          period: proof.categoryReturn?.period != null ? String(proof.categoryReturn.period) : 'as observed on ' + cand.card_as_of_date,
+          evidence: proof.categoryReturn ? [proof.categoryReturn.source_id] : [],
+          source_field: proof.categoryReturn?.source_field ?? null, fallback_label: proof.categoryReturn?.tag ?? null };
+      }
       cand.bids = proof.bids;
     }
 
@@ -2248,6 +2256,7 @@ export function ingestTrialSpecification(spec, profile, {
         cand.judgments = { ...cand.judgments, specific_design_rights: qual.judgments.specific_design_rights };
       }
       cand.design_figures_rule_skipped = qual.design_figures_rule_skipped;
+      cand.patent_view_gaps = qual.patent_view_gaps;
       if (qual.objective_tags.length > 0) {
         cand.presentation = {
           ...(cand.presentation ?? {}),
@@ -2267,7 +2276,7 @@ export function ingestTrialSpecification(spec, profile, {
       }
     }
 
-    if (entry.monthly_archive_market_raw) {
+    if (!proof && entry.monthly_archive_market_raw) {
       try {
         cand.market = {
           ...(cand.market ?? {}),
@@ -2286,7 +2295,8 @@ export function ingestTrialSpecification(spec, profile, {
         ? entry.raw_receipt_files.map(fp => rawPayloadByResolvedPath.get(resolve(baseDir, String(fp)))).filter(Boolean)
         : (proof && rawCandidateEntries.length > 1 ? [] : rawPayloads))
       : [];
-    const entryAsOfDate = resolveCandidateReferenceAsOfDate(cand, entry?.as_of_date ?? spec.as_of_date ?? null);
+    const entryAsOfDate = selectionById?.has(cand.id) ? cand.card_as_of_date
+      : resolveCandidateReferenceAsOfDate(cand, entry?.as_of_date ?? spec.as_of_date ?? null);
     const entryKeepaByAsin = proof?.pricing?.history ?? (entryCandPayloads.length > 0
       ? extractKeepaFactsByAsinFromPayloads(entryCandPayloads, { asOfDate: entryAsOfDate })
       : new Map());
@@ -2709,7 +2719,7 @@ export function ingestTrialSpecification(spec, profile, {
     if (parityCheck.isolatedReason) {
       isolatedCandidates.push({ candidate_id: cand.id, reason: parityCheck.isolatedReason });
     }
-    const expectedReturn = effectiveRev >= 59 ? (proof?.observedReturn ?? observedCategoryReturn(cand, entryCandPayloads)) : null;
+    const expectedReturn = effectiveRev >= 59 ? (proof ? proof.observedReturn ?? null : observedCategoryReturn(cand, entryCandPayloads)) : null;
     if (proof) {
       if (proof.pendingBuilders?.length) {
         const period = cand.economics.scenarios ? cand.economics : cand.economics.operating_periods[0];
@@ -2753,7 +2763,7 @@ export function ingestTrialSpecification(spec, profile, {
             extraVerifiedAsins: entry.verified_asins ?? [],
             allowSyntheticIds: allowSynthetic,
             effectiveRev,
-            fallbackAsOfDate: entry?.as_of_date ?? spec.as_of_date ?? null,
+            fallbackAsOfDate: entryAsOfDate,
           });
       if (expectedReturn !== null) {
         const suppliedPref = cand?.metrics?.low_return_preference?.value;

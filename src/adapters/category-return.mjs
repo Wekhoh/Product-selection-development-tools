@@ -107,3 +107,41 @@ export function observedCategoryReturn(cand, candPayloads) {
   }
   return expectedReturn;
 }
+
+// Bind the rate to the exact marketplace leaf observed for the pricing peer.
+// A report on a sibling node cannot establish a missing-leaf fallback.
+export function categoryReturnForLeaf(path, payloads) {
+  if (!path?.length) return null;
+  const leaf = path.at(-1);
+  const reports = [];
+  for (const { payload, source_id } of payloads) {
+    const body = unwrapMcpEnvelope(payload);
+    if (!body || typeof body !== 'object' || !('ratioComparison' in body || body.dataStatus === 'NO_DATA')) continue;
+    const reportPath = String(body.nodePath ?? body.categoryId ?? payload.request?.node ?? '');
+    const node = reportPath.split(/[:/>]/).map(value => value.trim()).filter(Boolean).at(-1);
+    if (!path.includes(node)) continue;
+    if (isPayloadUpstreamFailure(payload)) throw new TypeError('Failed category_demand_report cannot supply a return rate.');
+    reports.push({ node, id: source_id, comparison: body.ratioComparison, status: body.dataStatus, period: body.dataMonth ?? body.period ?? null });
+  }
+  const leafReports = reports.filter(report => report.node === leaf);
+  if (!leafReports.length) return null;
+  const resolved = leafReports.flatMap(report => {
+    const result = resolveCategoryReturnWithFallback(report.comparison);
+    return result.value == null ? [] : [{ ...result, period: report.period, source_id: report.id, source_node: leaf, target_leaf_node: leaf }];
+  });
+  const primary = resolved.filter(result => !result.fallback_used);
+  let choices = primary.length ? primary : resolved;
+  if (!choices.length && leafReports.some(report => report.status === 'NO_DATA' ||
+      report.comparison === null || report.comparison?.returnRatio === null)) {
+    for (const node of path.slice(0, -1).reverse()) {
+      choices = reports.filter(report => report.node === node && finite(report.comparison?.avgReturnRatio))
+        .map(report => ({
+          ...resolveCategoryReturnWithFallback(null, { avgReturnRatio: report.comparison.avgReturnRatio, category_label: node }),
+          period: report.period, source_id: report.id, missing_leaf_receipt: leafReports[0].id, source_node: node, target_leaf_node: leaf,
+        })).filter(result => finite(result.value));
+      if (choices.length) break;
+    }
+  }
+  if (choices.some(result => result.value !== choices[0].value)) throw new TypeError('Conflicting category return rates for the same node.');
+  return choices[0] ?? null;
+}

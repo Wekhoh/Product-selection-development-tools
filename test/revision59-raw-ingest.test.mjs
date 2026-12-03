@@ -41,10 +41,47 @@ test('a SKU-verified review can be inspected while the feasibility of an improve
   const inspected = judge([citation]);
   assert.equal(inspected.reviews_inspected, true);
   assert.equal(inspected.anchor, null);
+  assert.equal(inspected.sample_check_required, true);
   assert.doesNotMatch(inspected.reason, /尚未完成.*差评抽检/);
   assert.equal(judge([]).reviews_inspected, false);
+  assert.equal(judge([]).sample_check_required, undefined);
   assert.equal(judge([{ ...citation, variant_sku: 'other' }]).reviews_inspected, false);
   assert.equal(judge([citation], { reviews_inspected: false }).reviews_inspected, false);
+
+  for (const caveatSummary of [
+    '初筛已完成。此前登记库访问失败的查询已经重查，采购前仍需核对。',
+    '产品标题看似描述性，但未完成近似词检索；应进一步检索近似词、普通法使用及包装装潢。',
+    '公开网页初检未发现整段标题文字商标命中，但未完成 USPTO 全库、近似词、商品类别及产品外观检索；应在确定品牌和包装后进一步检索。',
+    '长产品标题按描述性词组检索未见完全相同注册命中；外观商业装潢及近似词检索亦未完成。',
+  ]) {
+    const tmWithCaveat = resolveStage1QualitativeJudgments({
+      evidence: ['ev-1'],
+      rights_prescreen: {
+        specific_design_rights: { status: 'no_public_hit_observed', summary: 'Checked.' },
+        trademark_conflicts: {
+          status: 'needs_verification',
+          prescreen_completed: true, registry_unavailable: false, summary: caveatSummary,
+          citations: [{ title: 'USPTO Reg', url: 'https://tmsearch.uspto.gov/search/1', identifier: '6533757', applies_to_target_spec: null, legal_status: 'active' }],
+        },
+        applicable_public_requirements: { status: 'needs_verification', frameworks_checked: ['FDA'], summary: 'FDA 食品接触合规材料待核。' },
+      },
+    });
+    assert.equal(tmWithCaveat.judgments.specific_design_rights.prescreen_completed, true);
+    assert.equal(tmWithCaveat.judgments.specific_design_rights.sample_check_required, true);
+    const sampleCand = structuredClone(fixture.candidates[0]);
+    const evId = sampleCand.evidence[0].id;
+    sampleCand.judgments.specific_design_rights = {
+      ...tmWithCaveat.judgments.specific_design_rights,
+      evidence: [evId],
+    };
+    sampleCand.judgments.applicable_public_requirements = {
+      ...tmWithCaveat.judgments.applicable_public_requirements,
+      evidence: [evId],
+    };
+    const scoredSample = scoreCandidate(sampleCand, r59Profile);
+    assert.equal(scoredSample.qualification.counts_toward_target, true);
+    assert.equal(scoredSample.qualification.mode, 'sample_pending_qualifying');
+  }
 });
 
 test('assembled candidates bind combined SP-API catalog, fees and US category bans to the matching ASIN', () => {

@@ -1,14 +1,11 @@
 /**
  * SIF adapter: 3-Tier Progressive Suggested Bid plan extraction & long-tail opportunistic routing.
  */
+import { normalizeQueryKey } from '../utils/objects.mjs';
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const bidPoint = value => finite(value) && value >= 0;
-
-export function normalizeQueryKey(query) {
-  return typeof query === 'string' ? query.trim().replace(/\s+/g, ' ').toLowerCase() : '';
-}
 
 function sellerSpritePoint(row) {
   const ss = row.ss_row ?? row;
