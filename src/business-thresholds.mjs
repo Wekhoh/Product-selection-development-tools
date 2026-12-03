@@ -82,6 +82,26 @@ export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
     confirmed_at: '2026-11-23',
     provenance: 'AGENTS.md >= 1440 px CSS viewport required for 1688 SKU + regular settlement bar readback',
   },
+  min_1688_viewport_height_px: {
+    value: 900, unit: 'px', confirmed_at: '2026-12-03',
+    provenance: 'Owner Step 3 browser brief §1.3.2 requires a settlement readback at 1440 × 900 or larger.',
+  },
+  min_1688_slider_width_px: {
+    value: 120, unit: 'px', confirmed_at: '2026-12-03',
+    provenance: 'Owner Step 3 browser brief §1.3.2 specifies a visible slider at least 120 CSS px wide.',
+  },
+  min_1688_slider_height_px: {
+    value: 40, unit: 'px', confirmed_at: '2026-12-03',
+    provenance: 'Owner Step 3 browser brief §1.3.2 specifies a visible slider at least 40 CSS px high.',
+  },
+  max_1688_search_reframes: {
+    value: 1, unit: 'image_reframes', confirmed_at: '2026-12-03',
+    provenance: 'Owner Step 3 browser brief §1.3.2 permits one reframe per image investigation.',
+  },
+  max_1688_supplementary_terms: {
+    value: 1, unit: 'search_terms', confirmed_at: '2026-12-03',
+    provenance: 'Owner Step 3 browser brief §1.3.2 permits one supplementary term per investigation.',
+  },
   max_1688_factories_to_check: {
     value: 3,
     unit: 'factories',

@@ -152,7 +152,7 @@ const USAGE = [
   '  openai-preflight   --input <candidate-spec.json> [--output <out.json>]  (无状态，调用付费 OpenAI 前硬拦截 <30% 毛利与禁售冲突)',
   '  ingest-trial       --input <spec.json> --profile <profile.json> [--output <out.batch.json>]  (无状态，校验原始回执 ASIN 溯源并生成 r59 双季批次)',
   '  selection-agent-loop --db <sqlite> --input <回执清单.json> --report-dir <dir> [--batch-id <id>] [--limit <N>] [--max-waves <N>] [--profile <profile.json>]  (从蓄水池查到净 N 张新卡，断点可续跑)',
-  '  prune-local [--dry-run] | --apply --allow-path <repo-relative-file>...  (核对 SQLite 和文档引用后列出清理清单)',
+  '  prune-local [--scratch-dir <dir>]... [--dry-run] | --apply --allow-path <file>...  (按具体文件核对引用)',
   '  assemble-live-batch --db <sqlite> --spec <live-spec.json> (alias --input) [--profile <profile.json>] [--report-dir <dir>] [--batch-out <batch.json>] [--batch-id <id>] [--as-of <YYYY-MM-DD>] [--output <summary.json>]  (正式实时组装入库、单次同源评分导出与校准落账)',
   '  repair-evaluation-bindings --db <sqlite> --input <historical-report-index.json> [--profile <profile.json>] [--dry-run]  (按原始发布回执校正历史评估绑定)',
   '  sp-api-calibrate   --input <sp-api-bundle.json> [--output <out.json>]  (无状态，从只读 SP-API 终审回执提取官方包装尺寸、佣金比例与限售状态)',
@@ -1285,7 +1285,7 @@ export async function runPhase2Cli(
           'form-spec-sha256': { type: 'string' },
           image: { type: 'string', multiple: true },
           ...(command === 'prune-local' ? {
-            apply: { type: 'boolean' }, 'allow-path': { type: 'string', multiple: true },
+            apply: { type: 'boolean' }, 'allow-path': { type: 'string', multiple: true }, 'scratch-dir': { type: 'string', multiple: true },
           } : {}),
           'dry-run': { type: 'boolean' },
           'allow-synthetic': { type: 'boolean' },
@@ -1331,7 +1331,7 @@ export async function runPhase2Cli(
 
     if (command === 'prune-local') {
       const result = pruneLocal(testHooks?.repoRoot ?? resolve(THIS_DIR, '..'), {
-        apply: values.apply, dryRun: values['dry-run'], allowPaths: values['allow-path'],
+        apply: values.apply, dryRun: values['dry-run'], allowPaths: values['allow-path'], scratchDirs: values['scratch-dir'],
       });
       streams.stdout.write(JSON.stringify(result, null, 2) + '\n');
       return 0;

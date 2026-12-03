@@ -4075,7 +4075,7 @@ test('prune-local protects state, historical receipts, linked evidence and the l
       save('secrets/one'), save('state/CANDIDATE-PROGRESS.md'), save('state/OWNER-OPERATING-NOTES.md'),
       save('trials/20261118-r57-closure/proof'), save('trials/20261116-next-cards/new-request-log.json'),
       save('trials/20261115-next-cards/request-recovery.json'), save('trials/demo/raw/with spaces.png'),
-      save('trials/demo/cited.txt'), save('trials/last/report/index.html'),
+      save('trials/demo/cited.txt'), save('trials/last/report/index.html', '<img src="attachment.png">'),
       save('trials/last/report/result.json', JSON.stringify({ candidates: [{ image: productImage, evidence_review: { receipt_sha256: reported.hash } }] })),
       save('trials/last/report/receipt.json', JSON.stringify({ image: quoteImage, private_retained_ref: 'codex-retained:' + retainedId })),
       save('trials/last/report/attachment.png'), stored.path, reported.path,
@@ -4108,6 +4108,112 @@ test('prune-local protects state, historical receipts, linked evidence and the l
     assert.equal((await run(['--apply', '--allow-path', temp])).code, 0);
     assert.equal(existsSync(join(root, temp)), false);
     assert.equal(existsSync(join(root, history)), true);
+  });
+});
+
+test('prune-local verifies individual files across a trial and explicitly named session scratch directories', async () => {
+  await withTempDirAsync('prune-references-', async workspace => {
+    const root = join(workspace, 'repo');
+    function save(path, content) {
+      mkdirSync(join(path, '..'), { recursive: true });
+      writeFileSync(path, content);
+      return path;
+    }
+    const stored = '.local/trials/example';
+    const scratch = join(workspace, 'brain', 'session a', 'scratch');
+    const secondScratch = join(workspace, 'brain', 'session b', 'scratch');
+    const oldFile = save(join(scratch, 'assemble-once.mjs'), 'export {};');
+    const secondFile = save(join(secondScratch, 'capture-once.ps1'), 'Write-Output 1');
+    const keptScript = save(join(scratch, 'keep.py'), '# evidence');
+    const abandonedDraft = save(join(scratch, 'early.md'), '---\nstatus: superseded\nsuperseded_by: ../final.md\n---');
+    const replacedByFinal = save(join(scratch, 'prior-design.md'), '# Earlier layout');
+    save(join(scratch, '..', 'final.md'), '---\nsupersedes: scratch/prior-design.md\n---\n# Approved handoff');
+    const unresolvedDraft = save(join(secondScratch, 'draft.md'), '# An early draft with no replacement decision');
+    const visited = stored + '/step_12.png';
+    const foreground = stored + '/captured image.png';
+    const retainedByDb = stored + '/step_7.txt';
+    const retainedByNote = stored + '/step_8.txt';
+    const temporary = stored + '/partial.tmp';
+    const duplicate = stored + '/input.copy.json';
+    for (const name of [visited, foreground, retainedByDb, retainedByNote, temporary, stored + '/report/step_1.png']) {
+      save(join(root, name), name);
+    }
+    for (const name of [duplicate, stored + '/input.json']) save(join(root, name), '{"value":17}');
+    const receipt = { status: 'complete', completed_primary_outputs_at: '2026-12-02T12:00:00Z' };
+    save(join(root, stored, 'report', 'receipt.json'), JSON.stringify(receipt));
+    save(join(root, stored, 'report', 'result.json'), '{"cards":[]}');
+    save(join(root, stored, 'report', 'index.html'), "<img src='../captured%20image.png?view=original'>");
+    save(join(root, stored, 'newer-incomplete', 'receipt.json'), '{"status":"writing","as_of_date":"2026-12-03"}');
+    save(join(root, stored, 'newer-incomplete', 'index.html'), 'partial');
+    save(join(root, stored, 'newer-incomplete', 'result.json'), '{}');
+    save(join(root, 'docs', 'work.md'), 'Inspect the trial folder: `' + stored + '/`');
+    save(join(root, '.local/state/OWNER-OPERATING-NOTES.md'), 'Keep `' + retainedByNote + '`');
+    const db = new DatabaseSync(join(root, '.local/state/selection.sqlite'));
+    db.exec('CREATE TABLE unknown_to_pruner (nested BLOB, saved_script TEXT)');
+    db.prepare('INSERT INTO unknown_to_pruner VALUES (?, ?)').run(
+      Buffer.from(JSON.stringify({ sources: [retainedByDb, { path: stored + '/input.json', sha256: sha256Hex('{"value":17}') }] })), keptScript,
+    );
+    db.close();
+    const run = args => runCliMem(['prune-local', ...args], { repoRoot: root });
+    const parentOnly = await run(['--dry-run']);
+    assert.equal(parentOnly.code, 0, parentOnly.stderr);
+    assert.ok(JSON.parse(parentOnly.stdout).confirmed.files.some(file => file.path === visited),
+      'a parent directory mentioned in Markdown is not a reference to an unreferenced walk-through capture');
+    const scratchArgs = ['--scratch-dir', scratch, '--scratch-dir', secondScratch];
+    const dry = await run([...scratchArgs, '--dry-run']);
+    assert.equal(dry.code, 0, dry.stderr);
+    const manifest = JSON.parse(dry.stdout);
+    const names = group => group.files.map(item => item.path.replaceAll('\\', '/')).sort();
+    const normalized = paths => paths.map(item => item.replaceAll('\\', '/')).sort();
+    assert.deepEqual(names(manifest.confirmed), normalized([
+      visited, temporary, duplicate, stored + '/report/step_1.png', oldFile, secondFile, abandonedDraft, replacedByFinal,
+    ]));
+    assert.ok(names(manifest.uncertain).includes(normalized([unresolvedDraft])[0]));
+    assert.equal(manifest.deleted, 0);
+    assert.ok(manifest.confirmed.files.every(item => item.mb > 0));
+    for (const name of [foreground, retainedByDb, retainedByNote, keptScript, stored + '/report/receipt.json']) {
+      assert.notEqual((await run([...scratchArgs, '--apply', '--allow-path', oldFile, '--allow-path', name])).code, 0);
+      assert.ok(existsSync(oldFile), 'validate every allow-list item before any deletion');
+    }
+    assert.notEqual((await run(['--apply', '--allow-path', oldFile])).code, 0);
+    const applied = await run([...scratchArgs, '--apply', '--allow-path', oldFile]);
+    assert.equal(applied.code, 0, applied.stderr);
+    assert.equal(JSON.parse(applied.stdout).deleted, 1);
+    assert.ok(existsSync(secondFile));
+  });
+});
+
+test('a dry prune leaves a WAL-mode source directory untouched and includes committed evidence still in the WAL', async () => {
+  await withTempDirAsync('prune-wal-', async root => {
+    const state = join(root, '.local', 'state');
+    mkdirSync(state, { recursive: true });
+    const path = join(state, 'selection.sqlite');
+    let writer = new DatabaseSync(path);
+    writer.exec('PRAGMA journal_mode=WAL; CREATE TABLE notes (evidence TEXT)');
+    writer.close();
+    assert.equal(existsSync(path + '-wal'), false);
+    assert.equal(existsSync(path + '-shm'), false);
+    const image = '.local/step_9.png';
+    writeFileSync(join(root, image), 'synthetic capture');
+    const run = async () => {
+      const receipt = await runCliMem(['prune-local', '--dry-run'], { repoRoot: root });
+      assert.equal(receipt.code, 0, receipt.stderr);
+      return JSON.parse(receipt.stdout);
+    };
+    const before = readFileSync(path);
+    assert.deepEqual((await run()).confirmed.files.map(file => file.path), [image]);
+    assert.deepEqual(readFileSync(path), before);
+    assert.equal(existsSync(path + '-wal'), false, 'a read-only SQLite open can create this zero-byte companion');
+    assert.equal(existsSync(path + '-shm'), false, 'the source must acquire no SHM read marks');
+    writer = new DatabaseSync(path);
+    try {
+      writer.exec('PRAGMA wal_autocheckpoint=0');
+      writer.prepare('INSERT INTO notes VALUES(?)').run(image);
+      assert.ok(readFileSync(path + '-wal').length > 0);
+      const original = ['','-wal','-shm'].map(suffix => readFileSync(path + suffix));
+      assert.equal((await run()).confirmed.files.length, 0, 'the uncheckpointed reference protects the file');
+      for (const [index, suffix] of ['','-wal','-shm'].entries()) assert.deepEqual(readFileSync(path + suffix), original[index]);
+    } finally { writer.close(); }
   });
 });
 

@@ -67,6 +67,103 @@ const CLI_PATH = join(REPO_ROOT, 'src', 'phase2-cli.mjs');
 const r59Profile = loadR59Profile();
 const synthBatch = loadSyntheticBatch();
 
+test('the signed-in 1688 tab accepts native image sourcing and checkout captures only for the bound variant and page', async () => {
+  const { prepare1688BrowserAction } = await import('../src/sourcing-browser.mjs');
+  withTempDir('browser-1688-', tempDir => {
+    const bytes = Buffer.from(TINY_PNG_B64, 'base64');
+    const imagePath = join(tempDir, 'variant.png');
+    const session = {
+      browser: 'chrome-devtools', active_page_ids: [12], page_id: 12, url: 'https://www.1688.com/',
+      temp_dir: tempDir, target_asin: 'B01TEST123', image_sha256: sha256Hex(bytes), known_offer_ids: ['101'],
+    };
+    const image = { asin: session.target_asin, path: imagePath, bytes };
+    const upload = { tool: 'upload_file', target_kind: 'native_file_input', image, params: { uid: '2_1', filePaths: [imagePath] } };
+    const verified = prepare1688BrowserAction(session, upload);
+    assert.deepEqual(verified.params, { pageId: 12, uid: '2_1', filePaths: [imagePath], includeSnapshot: false });
+    assert.equal(verified.page_id, 12);
+    assert.doesNotMatch(JSON.stringify(verified), /base64|TINY_PNG/);
+    for (const change of [{ asin: 'B02TEST123' }, { bytes: Buffer.from('different') }, { path: join(tempDir, 'wrong.jpg') }]) {
+      assert.throws(() => prepare1688BrowserAction(session, { ...upload, image: { ...image, ...change } }));
+    }
+    for (const changed of [{ browser: 'webview_browser' }, { active_page_ids: [12, 13] }, { page_id: 22 }]) {
+      assert.throws(() => prepare1688BrowserAction({ ...session, ...changed }, upload));
+    }
+    const resultsUrl = 'https://air.1688.com/kapp/1688-search/pc-image-search/index.html';
+    const checkedResults = prepare1688BrowserAction(session, { tool: 'navigate_page', params: { url: resultsUrl } });
+    assert.equal(checkedResults.params.url, resultsUrl);
+    const results = { ...session, url: resultsUrl };
+    const offerUrl = 'https://detail.1688.com/offer/101.html';
+    assert.equal(prepare1688BrowserAction(results, { tool: 'navigate_page', params: { url: offerUrl } }).params.url, offerUrl);
+    const view = prepare1688BrowserAction(results, { tool: 'emulate', params: { viewport: '1440x900x1' } });
+    assert.deepEqual(view.params, { pageId: 12, viewport: '1440x900x1' });
+    const probe = prepare1688BrowserAction(results, { tool: 'evaluate_script', probe: 'slider_geometry', uid: '3_6' });
+    assert.deepEqual(probe.params.args, ['3_6']);
+    assert.equal(probe.params.pageId, 12);
+    for (const action of [
+      { tool: 'new_page', params: { url: session.url } }, { tool: 'resize_page' }, { tool: 'select_page' },
+      { tool: 'navigate_page', params: { url: 'https://s.1688.com/selloffer/offer_search.htm' } },
+      { tool: 'navigate_page', params: { url: 'https://detail.1688.com/offer/999.html' } },
+      { tool: 'click', target_label: '(0/6)', params: { uid: '1_2' } },
+      { tool: 'evaluate_script', params: { function: 'el => el.click()' } },
+      { tool: 'evaluate_script', params: { function: 'el => el.dispatchEvent(new Event("click"))' } },
+      { tool: 'take_snapshot', params: {} },
+      { tool: 'take_snapshot', params: { filePath: join(tempDir, '..', 'escaped.txt') } },
+      { tool: 'take_screenshot', params: { filePath: join(tempDir, 'step_12.png') } },
+    ]) assert.throws(() => prepare1688BrowserAction(results, action), undefined, action.tool);
+    const snapshot = join(tempDir, 'offers.txt');
+    assert.equal(prepare1688BrowserAction(results, { tool: 'take_snapshot', params: { filePath: snapshot } }).params.filePath, snapshot);
+    const opened = prepare1688BrowserAction({ ...session, active_page_ids: [], page_id: null }, {
+      tool: 'new_page', params: { url: session.url },
+    });
+    assert.equal(opened.params.background, true);
+    const recapture = prepare1688BrowserAction({ ...session, search_progress: verified.search_progress }, upload);
+    const refined = prepare1688BrowserAction({ ...results, search_progress: recapture.search_progress }, {
+      tool: 'fill', target_kind: 'search_keyword', params: { uid: '3_1', value: '合成品' },
+    });
+    assert.deepEqual(refined.search_progress, { uploaded_sha256: session.image_sha256, reframe_count: 1, supplementary_term: '合成品' });
+    assert.throws(() => prepare1688BrowserAction({ ...session, search_progress: refined.search_progress }, upload));
+    assert.throws(() => prepare1688BrowserAction({ ...results, search_progress: refined.search_progress }, {
+      tool: 'fill', target_kind: 'search_keyword', params: { uid: '3_1', value: '其他' },
+    }));
+  });
+});
+
+test('1688 waits for current visible challenge evidence and checks each blurred checkout quantity in the same viewport', async () => {
+  const { inspect1688Challenge, prepare1688SettlementQuantities, verify1688SettlementReadback, next1688SearchAction } =
+    await import('../src/sourcing-browser.mjs');
+  const bytes = Buffer.from(TINY_PNG_B64, 'base64');
+  const observation = { page_id: 12, observation_id: 'current', url: 'https://detail.1688.com/offer/101.html',
+    slider: { display: 'block', visibility: 'visible', width: 120, height: 40 },
+    screenshot: { page_id: 12, observation_id: 'current', path: 'settlement.png', bytes } };
+  assert.equal(inspect1688Challenge(observation), 'CAPTCHA_PAUSED');
+  for (const override of [{ display: 'none' }, { visibility: 'hidden' }, { width: 0, height: 0 }, { width: 119 }, { height: 39 }]) {
+    assert.equal(inspect1688Challenge({ ...observation, slider: { ...observation.slider, ...override } }), null);
+  }
+  assert.equal(inspect1688Challenge({ ...observation, screenshot: null }), null);
+  assert.equal(inspect1688Challenge({ ...observation, screenshot: { ...observation.screenshot, observation_id: 'previous' } }), null);
+  assert.equal(inspect1688Challenge({ ...observation, slider: null, comment: 'captcha', last_status: 'CAPTCHA_PAUSED' }), null);
+  const capped = { reframe_count: 1, supplementary_term: '合成品' };
+  assert.equal(next1688SearchAction(capped, { target_correctly_framed: false }), 'pending_evidence');
+  assert.equal(next1688SearchAction(capped, { target_correctly_framed: true, public_mold_count: 0, search_complete: false }), 'pending_evidence');
+  assert.equal(next1688SearchAction(capped, { target_correctly_framed: true, public_mold_count: 0, search_complete: true,
+    receipt_sha256: sha256Hex('{}') }), 'private_mold_reserved');
+  const unit = { sku_id: 'individual', qty_per_saleable_set: 10, order_unit: '支', unit_price_cny: 2 };
+  const singly = prepare1688SettlementQuantities([unit]);
+  assert.equal(singly.sku_lines[0].ordered_qty, 1000);
+  assert.equal(singly.total_pieces, 1000);
+  const bags = prepare1688SettlementQuantities([{ ...unit, qty_per_saleable_set: 1, order_unit: '袋', units_per_order_pack: 10 }]);
+  assert.equal(bags.sku_lines[0].ordered_qty, 100);
+  assert.equal(bags.total_pieces, 1000);
+  const ui = { ...DEFAULT_R59_UI_READBACK, viewport_height_px: 900, quantity_field_blurred: true,
+    redacted_destination: '广东深圳', regular_goods_cny_total: 2000, applied_sku_quantities: [{ sku_id: 'individual', ordered_qty: 1000 }] };
+  const verify = changes => verify1688SettlementReadback(singly, { ...observation, slider: null, ui_readback: { ...ui, ...changes } });
+  assert.equal(verify({}).ok, true);
+  for (const changes of [{ quantity_field_blurred: false }, { viewport_height_px: 899 }, { redacted_destination: '北京' },
+    { selected_sku_row_visible: false }, { applied_sku_quantities: [{ sku_id: 'individual', ordered_qty: 100 }] }]) {
+    assert.equal(verify(changes).ok, false);
+  }
+});
+
 const syntheticKitQuote = {
   quote_id: 'synthetic-kit', form_id: 'synthetic-form', unit_price_cny: 25,
   offer_id: 'synthetic-kit-offer', sku_id: 'assembled-kit', sku_label: '合成收纳套装',
