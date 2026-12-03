@@ -3,7 +3,8 @@ import { resolve } from 'node:path';
 import { bindDiscoverySourceReceipts } from './live-assembly.mjs';
 import { containsCompanionQuery } from './discovery.mjs';
 import { resolveChannelMeta } from './discovery-channels.mjs';
-import { terminalReceiptPage } from './adapters/mcp-envelope.mjs';
+import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { terminalReceiptPage, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
 import { boundContactSheets, readSelectionWorkflowLine } from './selection-evidence.mjs';
 import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
@@ -40,7 +41,7 @@ function sourceArtifact(store, ref, sources, baseDir) {
 
 function containsLiteral(row, value) {
   if (typeof row === 'string') return row === value;
-  if (!row || typeof row !== 'object') return false;
+  if (!row || typeof row !== 'object' || row.resultStatus === 'no_data') return false;
   return Object.values(row).some(child => containsLiteral(child, value));
 }
 
@@ -52,7 +53,32 @@ function observedRows(result, data) {
       .split('/')
       .reduce((node, key) => node?.[key.replaceAll('~1', '/').replaceAll('~0', '~')], data);
   }
-  return Array.isArray(data) ? data : (data.leads ?? data.items);
+  const body = unwrapMcpEnvelope(data);
+  return Array.isArray(body) ? body : body?.leads ?? body?.items ?? body?.rows ?? body?.records ?? body?.queries ?? body?.keywords;
+}
+
+function eligibleChannelRow(channelId, raw) {
+  if (!raw || raw.resultStatus === 'no_data') return false;
+  const row = raw.data ?? raw;
+  const price = row.price ?? row.reference_price_usd ?? row.price_usd;
+  switch (channelId) {
+    case 'ss_supply_gap_low_rating': {
+      const stars = row.rating ?? row.stars ?? row.star_rating;
+      return Number.isFinite(stars) && stars >= BUSINESS_THRESHOLDS.supply_gap_low_rating_min_stars &&
+        stars <= BUSINESS_THRESHOLDS.supply_gap_low_rating_max_stars &&
+        Number.isFinite(price) && price >= BUSINESS_THRESHOLDS.minimum_reference_price_usd;
+    }
+    case 'etsy':
+      return Number.isFinite(price) && price >= BUSINESS_THRESHOLDS.etsy_handmade_reference_min_usd &&
+        price <= BUSINESS_THRESHOLDS.etsy_handmade_reference_max_usd;
+    case 'ss_us_seller_high_ticket':
+      return Number.isFinite(price) && price >= BUSINESS_THRESHOLDS.minimum_reference_price_usd &&
+        String(row.sellerNation ?? row.sellerCountry ?? row.seller_country ?? '').trim().toUpperCase() === 'US';
+    case 'flagship_companion_accessories':
+      return Number.isFinite(price) && price >= BUSINESS_THRESHOLDS.minimum_reference_price_usd;
+    default:
+      return true;
+  }
 }
 
 function readGate0Triage(packet, candidates, waveId, baseDir) {
@@ -156,8 +182,16 @@ function verifiedSources(store, wave, waveId, baseDir) {
   if (!Array.isArray(wave.sources) || !wave.sources.length) throw new Error('Discovery wave requires verified source observations.');
   for (const source of wave.sources) {
     const { data, row } = sourceArtifact(store, source.receipt_ref, bindings, baseDir);
-    const flagship = resolveChannelMeta(source.channel_id).channel_id === 'flagship_companion_accessories';
-    const matches = flagship ? containsCompanionQuery(data, source.value) : containsLiteral(data, source.value);
+    const channelId = resolveChannelMeta(source.channel_id).channel_id;
+    const listedRows = observedRows(source, data);
+    let matches;
+    if (channelId === 'flagship_companion_accessories') {
+      matches = containsCompanionQuery(listedRows?.filter(item => item.resultStatus !== 'no_data'), source.value);
+    } else if (Array.isArray(listedRows) && ['ranking_entry', 'listing', 'product_listing'].includes(source.kind)) {
+      matches = listedRows.some(item => eligibleChannelRow(channelId, item) && containsLiteral(item, source.value));
+    } else {
+      matches = containsLiteral(data, source.value);
+    }
     if (row.provider !== source.provider || !matches) throw new Error('Planner seed is absent from the recorded source: ' + source.source_id);
     if (!bindings.some(binding => binding.attempt_id === row.attempt_id)) {
       bindings.push({ attempt_id: row.attempt_id, raw_artifact_path: row.raw_artifact_path,
@@ -175,12 +209,14 @@ function verifiedChannel(store, plan, result, bindings, seen, baseDir, day) {
     throw new Error('Channel result is bound to a different provider or plan.');
   }
   const rows = observedRows(result, data);
-  if (!Array.isArray(rows) || (result.leads && result.leads.length !== rows.length)) {
+  if (!Array.isArray(rows)) throw new Error('The channel receipt needs an observed row array.');
+  const eligible = rows.map((raw, index) => ({ raw, index })).filter(({ raw }) => eligibleChannelRow(plan.channel_id, raw));
+  if (result.leads && result.leads.length !== rows.length && result.leads.length !== eligible.length) {
     throw new Error('Every channel row must be accounted for in its source receipt.');
   }
   const localIds = new Set();
-  const leads = rows.map((raw, index) => {
-    const lead = result.leads?.[index] ?? raw;
+  const leads = eligible.map(({ raw, index }, position) => {
+    const lead = result.leads?.[result.leads.length === rows.length ? index : position] ?? raw;
     const title = lead.phrase_or_title ?? lead.title;
     if (!title || !containsLiteral(raw, title) || !lead.lead_id || seen.has(lead.lead_id) || localIds.has(lead.lead_id)) {
       throw new Error('Channel lead must have a unique ID and the title observed on its source row.');

@@ -4268,6 +4268,7 @@ export function attachCandidateEvidenceReview(
     schema_version: EVIDENCE_REVIEW_SCHEMA_VERSION,
     review_id: frozen.review_id,
     packet_sha256: frozen.packet_sha256,
+    ...(frozen.economics_sha256 ? { economics_sha256: frozen.economics_sha256 } : {}),
     attachment_sha256s: [...receiptCheck.attachment_sha256s],
     candidate_id: expectedCandId,
     ...(expectedSpecSha ? { form_spec_sha256: expectedSpecSha } : {}),

@@ -10,7 +10,7 @@ const bidPoint = value => finite(value) && value >= 0;
 function sellerSpritePoint(row) {
   const ss = row.ss_row ?? row;
   return [ss.exactPpc, ss.ppc?.exact?.value, row.ss_exact_usd,
-    row.provider === 'sellersprite' ? row.exact_bid_usd : null].find(bidPoint) ?? null;
+    row.provider !== 'sif' ? ss.exact_bid_usd : null].find(bidPoint) ?? null;
 }
 
 function sifSignals(row) {
@@ -105,8 +105,8 @@ export function extractSifThreeTierBidPlan({
       ?? rows.find(row => sellerSpritePoint(row) !== null) ?? {};
     const ssExact = sellerSpritePoint(ssRow);
     const ss = ssRow.ss_row ?? ssRow;
-    const ssLow = finite(ss.minExactPpc) ? ss.minExactPpc : null;
-    const ssHigh = finite(ss.maxExactPpc) ? ss.maxExactPpc : null;
+    const ssLow = [ss.minExactPpc, ss.ppc?.exact?.min].find(bidPoint) ?? null;
+    const ssHigh = [ss.maxExactPpc, ss.ppc?.exact?.max].find(bidPoint) ?? null;
     const ssStrategy = ssRow.ss_strategy ?? 'unspecified';
 
     const fixedRow = rows.find(row => sifFixedPoint(row) !== null) ?? {};

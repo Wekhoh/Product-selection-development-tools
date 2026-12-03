@@ -15,11 +15,12 @@ const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profil
 const tasks = ['review-judge', 'return-cause-diagnosis', 'rights-prescreen', 'factory-inquiry-1688'];
 const image = 'data:image/png;base64,' + TINY_PNG_B64;
 
-async function withCard(fn) {
+async function withCard(fn, { savedCoreRubrics = true } = {}) {
   return withTempDirAsync('card-research-', async dir => {
     const store = openSelectionStore(':memory:');
     try {
       const entry = investigation(store, dir, 'synthetic-research');
+      if (!savedCoreRubrics) entry.raw_receipt_files = entry.raw_receipt_files.filter(file => !file.startsWith('rubric-'));
       const form = store.getCandidateForm(entry.form.form_id);
       const originals = deepReceipts(form);
       entry.review_judge_input = originals['review-judge'].input;
@@ -63,7 +64,8 @@ test('independent Step 5 calls persist verified successes immediately and resume
     firstRun.catch(() => {});
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual([...started].sort(), tasks.slice(0, 3).sort());
-    assert.deepEqual(store.getCardWorkflowReceipts(args.form).map(row => row.task).sort(), tasks.slice(1, 3).sort());
+    assert.deepEqual(store.getCardWorkflowReceipts(args.form).map(row => row.task).sort(),
+      [...tasks.slice(1, 3), 'review-judge:supported_opportunity', 'review-judge:purchase_entry_match'].sort());
     waiting.resolve();
     await assert.rejects(firstRun, /review connection interrupted/);
     first = false;
@@ -72,6 +74,32 @@ test('independent Step 5 calls persist verified successes immediately and resume
     assert.deepEqual(started, ['review-judge', 'factory-inquiry-1688']);
     assert.deepEqual(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing, []);
   });
+});
+
+test('Step 5 dispatches each grounded core rubric, saves its distinct receipt and restores the scored judgments', async () => {
+  await withCard(async ({ store, args, outputs, executor }) => {
+    const calls = [];
+    const { executeTasks } = executor({ workflowTask: async ({ task, input, policy }) => {
+      calls.push(policy.selectionTask);
+      if (task !== 'review-judge' || input.item_id === 'feasible_light_differentiation') return taskLine(task, input, outputs[task]);
+      assert.ok(input.evidence_refs.length);
+      assert.ok(input.candidate_spec);
+      return taskLine(task, input, { schema_version: 1, contract: 'PainPointAndRubricJudge', item_id: input.item_id,
+        status: 'supported', support_level: 'strong', reason: '按已核原件归档。', evidence_refs: input.evidence_refs,
+        review_citations: [], counter_evidence: [] });
+    } });
+    args.candidate = args.reassess().candidate;
+    await executeTasks(args);
+    const updated = args.reassess().candidate;
+    for (const key of ['supported_opportunity', 'purchase_entry_match']) {
+      assert.ok(calls.includes('review-judge:' + key));
+      assert.equal(updated.judgments[key].anchor, 6);
+    }
+    assert.equal(updated.judgments.feasible_light_differentiation.anchor, 1);
+    calls.length = 0;
+    await executeTasks(args);
+    assert.deepEqual(calls, []);
+  }, { savedCoreRubrics: false });
 });
 
 test('confirmed design requires all official figures and current factory photos before comparing, then a hard exclusion stops inquiry', async () => {
@@ -255,6 +283,23 @@ test('default Astra max Gate-4 submits a reproducible packet with source-bound p
     assert.ok(source.includes(args.entry.quotes_1688[0].redacted_webp_sha256));
     assert.ok(source.includes('59.8824'));
     assert.ok(source.includes('referral_fraction'));
+    assert.match(recorded.economics_sha256, /^[a-f0-9]{64}$/);
+    for (const edit of [
+      scenario => { scenario.cost_ledger.price_usd += 1; },
+      scenario => { scenario.cost_ledger.lines.find(line => line.id === 'procurement').amount_usd += 1; },
+      scenario => { scenario.cost_ledger.pkg = { ...scenario.cost_ledger.pkg, weight_lb: 11 }; },
+      scenario => { scenario.quote_id += '-replacement'; },
+      scenario => { scenario.cost_ledger.refund_fraction = 0.2; },
+      scenario => { scenario.cost_ledger.referral_terms.referral_fraction = 0.11; },
+      scenario => { scenario.cost_ledger.lines.find(line => line.id === 'fulfillment').amount_usd += 1; },
+    ]) {
+      const changed = structuredClone(args.candidate);
+      edit((changed.economics.operating_periods?.[0] ?? changed.economics).scenarios[0]);
+      assert.throws(() => applyCardReview(changed, checked, checked.packet, recorded.attachment_sha256s, {
+        allowTestDoubleReceipt: true, receiptStoreDir: dir,
+      }), /economics|经济|成本|毛利/);
+      assert.notEqual(changed.evidence_review?.validated_envelope, true);
+    }
     assert.equal(recorded.criteria.rules.length, 5);
     assert.ok(checked.attachmentFiles.length);
     assert.deepEqual(checked.attachmentFiles.map(file => file.sha256), recorded.attachment_sha256s);
@@ -296,6 +341,54 @@ test('patent comparison reuses the current factory vision receipt gallery and ex
     });
     await executeTasks(args);
     assert.deepEqual(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing, []);
+  });
+});
+
+test('enabled single-product rescan runs its missing workflow and signs current economics through the configured executors', async () => {
+  await withCard(async ({ dir, args, originals, outputs }) => {
+    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const entry = { ...args.entry, step5_receipts: { ...originals } };
+    delete entry.step5_receipts['factory-inquiry-1688'];
+    const manifest = join(dir, 'rescan.json');
+    writeFileSync(manifest, JSON.stringify({ as_of_date: day, candidates: [entry] }));
+    let posted = 0, reviews = 0;
+    const hooks = { testLedgerOptions: ledgerOpts, allowTestDoubleReceipt: true, openAiClientOptions: { testMode: true, fetchImpl: async (_, init) => {
+      assert.equal(init.method, 'POST');
+      assert.equal(JSON.parse(init.body).text.format.name, 'factory_inquiry_checklist_1688_v1');
+      posted++;
+      return Response.json({ id: 'resp_synthetic_inquiry', status: 'completed', model: 'gpt-6.1-terra',
+        usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: 'message', content: [{ type: 'output_text',
+          text: JSON.stringify(outputs['factory-inquiry-1688']) }] }] });
+    } }, mockCodexExecutor({ readSandboxedArtifact, outputFilePath }) {
+      const packet = JSON.parse(readSandboxedArtifact('packet.json'));
+      reviews++;
+      assert.match(packet.economics_sha256, /^[a-f0-9]{64}$/);
+      writeFileSync(outputFilePath, JSON.stringify({ schema_version: packet.schema_version, review_id: packet.review_id,
+        packet_sha256: packet.packet_sha256, subjects: packet.subjects.map(subject => ({ subject_id: subject.subject_id,
+          disposition: 'included', finding_kind: 'none', criterion_ids: packet.criteria.rules.map(rule => rule.criterion_id),
+          evidence_ids: [packet.evidence[0].evidence_id], reason: '已核对规格。' })),
+        answers: packet.questions.map(question => ({ question_id: question.question_id, status: 'answered', basis: 'fact',
+          evidence_ids: [packet.evidence[0].evidence_id], explanation: '已核算成本。' })), gaps: [], contradictions: [], conclusion: '通过。' }));
+      return { exitCode: 0 };
+    } };
+    const command = ['single-product', '--rescan', '--enable', '--credential-file', credPath,
+      '--db', dbPath, '--input', manifest, '--receipt-store-dir', dir];
+    const state = openSelectionStore(dbPath);
+    try {
+      const journal = new SelectionRunJournal(state, 'owner-stop', day, 1, dir);
+      journal.acquire({ limit: 1, context: {} });
+      const form = state.upsertCandidateForm(entry.form).form;
+      storeLead(state, form.form_id);
+      journal.bindForm(journal.nextClaim(new Set()), form, day);
+      state.db.prepare('UPDATE selection_runs SET dispatch_frozen=1 WHERE batch_id=?').run(journal.batchId);
+      const stopped = await runCliMem(command, hooks);
+      assert.deepEqual([posted, reviews], [0, 0], 'A rescan inherits the stop on its current claim.');
+      assert.match(stopped.stderr, /已停止新请求/);
+      state.db.prepare('UPDATE selection_runs SET dispatch_frozen=0 WHERE batch_id=?').run(journal.batchId);
+    } finally { state.close(); }
+    const cli = await runCliMem(command, hooks);
+    assert.equal(cli.code, 0, cli.stderr);
+    assert.deepEqual([posted, reviews, JSON.parse(cli.stdout).step5.status], [1, 1, 'complete']);
   });
 });
 

@@ -6,6 +6,7 @@ import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 import { DEFAULT_TERRA_MAX_OUTPUT_TOKENS } from './pricing.mjs';
 import { DiscoveryWavePlanner, MainPurchaseEntrySelector, ReservoirCurator } from './selection-agent-tasks.mjs';
 import { workflowScope } from './idempotent-executor.mjs';
+import { bindNativeReviewVariant } from '../provider-guards.mjs';
 /**
  * Six first-principles OpenAI workflow task builders, strict deep-frozen JSON Schemas, and post-validators.
  *
@@ -24,6 +25,7 @@ import {
   assertNoRawPii,
   containsRawEmail,
   containsSecretToken,
+  sanitizeDiagnosticText,
   sanitizeWorkflowEvidence,
   validatePainPointAndRubricJudgeOutput,
   validateSocialBridgeOutput,
@@ -52,6 +54,7 @@ import {
   RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA,
   FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA,
   normalizeReturnCauseInput,
+  redactThirdPartyTextPii,
   buildReturnCauseDiagnosisRequest,
   parseReturnCauseDiagnosisResult,
   resolveFactoryInquiryEligibility,
@@ -2970,8 +2973,8 @@ const rightsOutputSchema = (section, requiredFrameworkFields) => deepFreeze({
 const ARCHIVED_RIGHTS_OUTPUT_SCHEMA = rightsOutputSchema(RIGHTS_SECTION_V1, ['status', 'frameworks_checked', 'summary', 'citations']);
 export const RIGHTS_PRESCREEN_JSON_SCHEMA = rightsOutputSchema(RIGHTS_SECTION_SCHEMA, [...RIGHTS_SECTION_SCHEMA.required, 'frameworks_checked']);
 
-const WOOD_PLANT_RE = /\b(wood|wooden|walnut|oak|pine|bamboo|basswood|birch|maple|acacia|mahogany|teak|mdf|plywood|cork|rattan|wicker)\b|实木|胡桃木|相思木|松木|竹|椴木|胶合板|密度板|木质|木盒|木架/i;
-const COMPOSITE_WOOD_RE = /\b(mdf|plywood|particle\s*board|basswood\s*plywood|fiberboard)\b|密度板|胶合板|多层板|刨花板/i;
+const WOOD_PLANT_RE = /\b(wood|wooden|olivewood|walnut|oak|pine|bamboo|basswood|birch|maple|acacia|mahogany|teak|mdf|plywood|cork|rattan|wicker)\b|实木|原木|橄榄木|胡桃木|相思木|松木|竹|椴木|胶合板|密度板|木质|木盒|木架/i;
+const COMPOSITE_WOOD_RE = /\b(mdf|plywood|particle[\s-]*board|composite[\s-]+wood|fiberboard)\b|复合木|密度板|胶合板|多层板|刨花板/i;
 const EPA_FIFRA_RE = /\b(antimicrobial|antibacterial|antifungal|antiviral|anti[- ]?mold|mildew[- ]?resistant|mold[- ]?inhibiting|disinfect\w*|germ[- ]?kill\w*|pest\s*(?:control|repellent)|insect\s*repellent|mosquito|rodent\s*repel\w*|ultrasonic\s*repeller|algicide|fifra|pesticid\w*)\b|抗菌|抑菌|杀菌|防霉|除霉|消毒|驱虫|驱蚊|驱鼠|灭蚊/i;
 const FOOD_CONTACT_RE = /\b(food|beverage|bread|slicer|coffee|espresso|tea|kitchen|utensil|cutlery|mug|cup|tumbler|bottle|thermos|bowl|plate|tray|straw|lunch|cutting\s*board|drinkware|bakeware|cookware|feeding\s*bowl|water\s*fountain|pet\s*bowl)\b|食品接触|面包|咖啡|茶|餐具|厨具|砧板|水杯|保温杯|食盆|饮水/i;
 const FDA_NON_FOOD_RE = /\b(cosmetic\w*|skincare|skin\s*care|lotion|cream|balm|serum|soap|shampoo|conditioner|makeup|topical|essential\s*oil|toothbrush|floss|oral|dental|mouthguard|medical|therapeutic|orthopedic|brace|splint|acupressure|red\s*light|infrared|laser|uv[- ]?c?\b|steriliz\w*|sanitiz\w*|thermometer|oximeter|supplement\w*|vitamin\w*|pet\s*(?:treat|grooming\s*balm|ear\s*drop))\b|化妆品|护肤|乳液|药膏|洗发|精油|牙刷|口腔|医疗|理疗|护具|红光|激光|紫外线|消毒器|体温计|保健品/i;
@@ -3030,7 +3033,7 @@ export function resolveRelevantRegulatoryFrameworks(input = {}) {
   ));
 
   const hasWoodOrPlant = input?.has_wood_or_plant === true || WOOD_PLANT_RE.test(blob);
-  const hasCompositeWood = input?.has_composite_wood === true || COMPOSITE_WOOD_RE.test(blob) || hasWoodOrPlant;
+  const hasCompositeWood = input.has_composite_wood === true || input.is_composite_wood === true || COMPOSITE_WOOD_RE.test(blob);
   const hasEpaFifraClaim = input?.has_fifra_claim === true || (input?.has_fifra_claim !== false && EPA_FIFRA_RE.test(blob));
   const hasFoodContact = input?.food_contact === true || (input?.food_contact !== false && FOOD_CONTACT_RE.test(blob));
   const hasNonFoodFdaScope = input?.fda_applicable === true || (input?.fda_applicable !== false && FDA_NON_FOOD_RE.test(blob));
@@ -3373,9 +3376,8 @@ export const REVIEW_JUDGE_JSON_SCHEMA = deepFreeze({
   },
 });
 
-export function buildReviewJudgeRequest(input, options = {}) {
-  assertPlainObject(input, 'PainPointAndRubricJudge input');
-  assertSafeInput(input, 'PainPointAndRubricJudge input');
+export function buildReviewJudgeRequest(rawInput, options = {}) {
+  const input = freezeWorkflowTaskContext('review-judge', rawInput);
 
   const itemId = assertNonemptyString(input.item_id, 'input.item_id', { maxLength: 128 });
   if (!input.candidate_spec && !input.form_spec) {
@@ -4004,7 +4006,8 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
       `peer_observations[${idx}].qualitative_judgment`,
       ['bucket', 'include_in_primary_band', 'keep_in_observation_bar', 'reason_zh'],
     );
-    if (!MARKET_OBSERVATION_BUCKETS.includes(qual.bucket)) {
+    const bucket = qual.bucket === 'temporary_event_promo' ? 'temporary_promo' : qual.bucket;
+    if (!MARKET_OBSERVATION_BUCKETS.includes(bucket)) {
       throw new TypeError(`peer_observations[${idx}].qualitative_judgment.bucket must be one of ${MARKET_OBSERVATION_BUCKETS.join(', ')}.`);
     }
     if (typeof qual.include_in_primary_band !== 'boolean' || typeof qual.keep_in_observation_bar !== 'boolean') {
@@ -4039,7 +4042,7 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
         key_appearance_and_dims: keyAppearanceAndDims,
       },
       qualitative_judgment: {
-        bucket: qual.bucket,
+        bucket,
         include_in_primary_band: qual.include_in_primary_band,
         keep_in_observation_bar: qual.keep_in_observation_bar,
         reason_zh: reasonZh,
@@ -4089,6 +4092,7 @@ const WORKFLOW_TASK_ALIASES = Object.freeze({
   'review-judge': 'review-judge',
   PainPointAndRubricJudge: 'review-judge',
   'market-observation': 'market-observation',
+  'market-observation-judge': 'market-observation',
   MarketObservationJudge: 'market-observation',
   'return-cause-diagnosis': 'return-cause-diagnosis',
   ReturnCauseDiagnosis: 'return-cause-diagnosis',
@@ -4098,6 +4102,10 @@ const WORKFLOW_TASK_ALIASES = Object.freeze({
   'design-patent-visual-compare': 'patent-visual-compare',
   DesignPatentVisualComparator: 'patent-visual-compare',
 });
+
+export function canonicalWorkflowTaskName(task) {
+  return Object.hasOwn(WORKFLOW_TASK_ALIASES, task) ? WORKFLOW_TASK_ALIASES[task] : null;
+}
 
 function normalizeEvidenceRefsForContext(rawRefs) {
   if (rawRefs === undefined || rawRefs === null) return [];
@@ -4109,6 +4117,34 @@ function normalizeEvidenceRefsForContext(rawRefs) {
   );
 }
 
+const REVIEW_TEXT_FIELDS = new Set(['title', 'text', 'body', 'content', 'excerpt', 'reviewTitle', 'reviewText']);
+const REVIEW_FACT_FIELDS = new Set([
+  'asin', 'parentAsin', 'parent_asin', 'variant_asin',
+  'variant_sku', 'sku_verified', 'skus', 'observed_skus', 'matched_skus', 'sku_verification_basis',
+  'date', 'observed_at', 'reviewDate', 'stars', 'star', 'rating', 'helpful', 'purchased', 'vine', 'verified_purchase',
+]);
+
+function reviewJudgeEvidence({ reviews, evidence_items, ...context }) {
+  const rows = reviews ?? evidence_items ?? [];
+  if (!Array.isArray(rows)) throw new TypeError('PainPointAndRubricJudge reviews must be an array.');
+  const cleanRows = rows.map((row, index) => {
+    assertPlainObject(row, `taskInput.reviews[${index}]`);
+    const identities = [row.author?.name ?? row.author, row.reviewerName, row.customerName, row.nickname,
+      row.profileUrl, row.reviewerId].filter(value => typeof value === 'string' && value.trim());
+    const clean = { review_id: row.reviewId ?? row.review_id ?? row.id };
+    for (const [key, value] of Object.entries(row)) {
+      if (REVIEW_FACT_FIELDS.has(key)) clean[key] = value;
+      if (!REVIEW_TEXT_FIELDS.has(key) || typeof value !== 'string') continue;
+      if (containsSecretToken(value)) throw new TypeError('Review text contains a credential or secret token.');
+      let text = sanitizeDiagnosticText(redactThirdPartyTextPii(value));
+      for (const identity of identities) text = text.replaceAll(identity, '[REDACTED_IDENTITY]');
+      clean[key] = text;
+    }
+    return clean;
+  });
+  return { ...context, reviews: cleanRows };
+}
+
 /**
  * Deep-clone, normalize, and freeze task provenance context BEFORE dispatching an OpenAI workflow task,
  * preventing post-dispatch caller mutation and normalizing optional/aliased fields (`evidence_refs` -> `[]`,
@@ -4116,9 +4152,7 @@ function normalizeEvidenceRefsForContext(rawRefs) {
  * `reviews ?? evidence_items ?? []` -> `reviews`, null/omitted `SocialBridge` source fields -> `null`).
  */
 export function freezeWorkflowTaskContext(taskName, rawInput) {
-  const canonicalTask = Object.hasOwn(WORKFLOW_TASK_ALIASES, taskName)
-    ? WORKFLOW_TASK_ALIASES[taskName]
-    : null;
+  const canonicalTask = canonicalWorkflowTaskName(taskName);
   if (!canonicalTask) {
     throw new TypeError(
       `Unknown workflow task "${String(taskName)}"; supported tasks: ${Object.keys(WORKFLOW_RESPONSES_TASKS).join(', ')}.`,
@@ -4126,7 +4160,8 @@ export function freezeWorkflowTaskContext(taskName, rawInput) {
   }
   assertPlainObject(rawInput, `${canonicalTask} taskInput`);
   const snapshot = clonePlainDataDeep(rawInput, `${canonicalTask} taskInput`);
-  const cloned = sanitizeWorkflowEvidence(snapshot, `${canonicalTask} taskInput`);
+  const evidence = canonicalTask === 'review-judge' ? reviewJudgeEvidence(snapshot) : snapshot;
+  const cloned = sanitizeWorkflowEvidence(evidence, `${canonicalTask} taskInput`);
 
   if (canonicalTask === 'social-bridge') {
     const platform = cloned.platform !== undefined && cloned.platform !== null
@@ -4189,10 +4224,11 @@ export function freezeWorkflowTaskContext(taskName, rawInput) {
       throw new TypeError('PainPointAndRubricJudge taskInput.reviews (or evidence_items) must be an array.');
     }
     const seenReviewIds = new Set();
-    const normalizedReviews = rawReviews.map((rev, rIdx) => {
-      assertPlainObject(rev, `taskInput.reviews[${rIdx}]`);
+    const normalizedReviews = rawReviews.map((raw, rIdx) => {
+      assertPlainObject(raw, `taskInput.reviews[${rIdx}]`);
+      const rev = bindNativeReviewVariant(raw, targetVariantSku, cloned.target_variant_asin, cloned.target_sku_tokens);
       const rid = assertNonemptyString(
-        rev.review_id ?? rev.id,
+        rev.reviewId ?? rev.review_id ?? rev.id,
         `taskInput.reviews[${rIdx}].review_id`,
         { maxLength: 128 },
       );
@@ -4317,9 +4353,7 @@ export const WORKFLOW_RESPONSES_TASKS = deepFreeze({
 });
 
 export function buildWorkflowTaskRequest(taskName, itemInput, options = {}) {
-  const entry = Object.hasOwn(WORKFLOW_TASK_ALIASES, taskName)
-    ? WORKFLOW_RESPONSES_TASKS[WORKFLOW_TASK_ALIASES[taskName]]
-    : null;
+  const entry = WORKFLOW_RESPONSES_TASKS[canonicalWorkflowTaskName(taskName)];
   if (!entry) {
     throw new TypeError(
       `Unknown workflow task "${String(taskName)}"; supported tasks: ${Object.keys(WORKFLOW_RESPONSES_TASKS).join(', ')}.`,
@@ -4330,14 +4364,12 @@ export function buildWorkflowTaskRequest(taskName, itemInput, options = {}) {
 
 export function prepareWorkflowTaskRequest(taskName, rawInput, options) {
   const input = freezeWorkflowTaskContext(taskName, rawInput);
-  const task = WORKFLOW_TASK_ALIASES[taskName];
+  const task = canonicalWorkflowTaskName(taskName);
   return { task, input, request: buildWorkflowTaskRequest(task, input, options) };
 }
 
 export function parseWorkflowTaskResult(taskName, rawResponse, taskInput = null) {
-  const entry = Object.hasOwn(WORKFLOW_TASK_ALIASES, taskName)
-    ? WORKFLOW_RESPONSES_TASKS[WORKFLOW_TASK_ALIASES[taskName]]
-    : null;
+  const entry = WORKFLOW_RESPONSES_TASKS[canonicalWorkflowTaskName(taskName)];
   if (!entry) {
     throw new TypeError(
       `Unknown workflow task "${String(taskName)}"; supported tasks: ${Object.keys(WORKFLOW_RESPONSES_TASKS).join(', ')}.`,

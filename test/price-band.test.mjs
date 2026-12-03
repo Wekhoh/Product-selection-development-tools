@@ -196,6 +196,7 @@ test('Issue #11: isolated registry mutation of min_veterans_before_growth_supple
     cpSync(join(REPO_ROOT, 'src', 'business-thresholds.mjs'), join(tmpSrc, 'business-thresholds.mjs'));
     cpSync(join(REPO_ROOT, 'src', 'fba-calculator.mjs'), join(tmpSrc, 'fba-calculator.mjs'));
     cpSync(join(REPO_ROOT, 'src', 'price-band.mjs'), join(tmpSrc, 'price-band.mjs'));
+    cpSync(join(REPO_ROOT, 'src', 'observations.mjs'), join(tmpSrc, 'observations.mjs'));
 
     const thresholdsPath = join(tmpSrc, 'business-thresholds.mjs');
     const orig = (await import('node:fs')).readFileSync(thresholdsPath, 'utf8');
@@ -1263,6 +1264,10 @@ test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smugg
     const bandHeavy50 = analyzeMainstreamPriceBand(mergedHeavy50Peers, { as_of_date: '2026-10-29' });
     assert.equal(bandHeavy50.mainstream_pool.length, 0);
     assert.equal(mergedHeavy50Peers[0].ongoing_coupon_pct, 0.5);
+    const judgedHeavy50 = analyzeMainstreamPriceBand(mergedHeavy50Peers, { as_of_date: '2026-10-29',
+      market_observation_result: { peer_observations: [{ asin: keepaHeavy50.asin,
+        qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true } }] } });
+    assert.equal(judgedHeavy50.mainstream_pool.length, 0, 'a 90-day coupon leaves no dated regular-price median to admit');
 
     // R3 Final Closure Keepa/coupon/range cliff
     writeFileSync(join(dir, 'r3-ss-new.json'), JSON.stringify({ code: 'OK', items: [{ asin: 'B0SYNR3N14', price: 40.00, coupon: '$13.01', availableDate: '2026-11-10', monthlySales: 150 }] }), 'utf8');
@@ -1428,8 +1433,9 @@ test('3-tier age priority, qualitative Keepa clearance, >=20% heavy coupon, <10 
   assert.equal(pb.mature_regular_band.veteran_cutoff_days, 365);
   assert.equal(pb.mature_regular_band.basis, 'veteran_ge_365d_plus_steady_growth_91_364d_supplement');
   assert.equal(pb.mature_regular_band.growth_supplement_used, true);
-  assert.equal(pb.mature_regular_band.peer_count, 3, 'Includes 400d veteran ($60) + 2 steady growth supplements (150d $41, 240d $68)');
+  assert.equal(pb.mature_regular_band.peer_count, 3, 'Includes the veteran and both dated growth-stage peers');
   assert.equal(pb.mature_regular_band.min_usd, 41.00);
+  assert.equal(pb.mainstream_pool.find(peer => peer.asin === 'B0SYN100D1').observed_checkout_net_price_usd, 41.00);
   assert.equal(pb.mature_regular_band.max_usd, 68.00);
   assert.equal(pb.veteran_clearance_watch.length, 1);
   assert.equal(pb.veteran_clearance_watch[0].asin, 'B0SYNVETWR');

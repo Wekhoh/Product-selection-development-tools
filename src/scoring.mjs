@@ -1,7 +1,7 @@
 import { canonicalJson as canonicalJsonStable } from './utils/objects.mjs';
 import { applySelectionHold, factoryMarginScreen } from './selection-holds.mjs';
 // Offline trial calculations, with revision-50 replay. Importing performs no I/O.
-import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews } from './observations.mjs';
+import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews, toUsSiteCalendarDate, calendarDayDiff } from './observations.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
 import { normalizeQueryKey } from './utils/objects.mjs';
 import { calculateEconomics, ledgerMeetsMarginFloor, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
@@ -98,17 +98,6 @@ function medianRat(values) {
   return sorted.length % 2 ? sorted[mid] : ratDiv(ratAdd(sorted[mid - 1], sorted[mid]), rat(2n, 1n));
 }
 
-const US_SITE_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
-});
-function toUsSiteCalendarDate(value) {
-  if (!validDate(value)) return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
-  return US_SITE_DATE_FORMATTER.format(new Date(value));
-}
-function calendarDayDiff(laterCal, earlierCal) {
-  return Math.round((Date.parse(`${laterCal}T00:00:00Z`) - Date.parse(`${earlierCal}T00:00:00Z`)) / 86_400_000);
-}
 function ninetyCalendarDaysEarlier(isoCalDate) {
   return new Date(Date.parse(`${isoCalDate}T00:00:00Z`) - 90 * 86_400_000).toISOString().slice(0, 10);
 }
@@ -1089,12 +1078,14 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
 
   const validGrains = new Set([...R58_VALID_NEWCOMER_GRAINS, 'target_child_units']);
   const validObservationBases = new Set(['current_latest_30_days', 'sellersprite_near_30_days', 'NEAR_30_DAYS']);
-  const validCohortScopes = new Set(['current_relevant_bsr_top100', 'sellersprite_near_30_days', 'sellersprite_near_30_days_leaf']);
+  const vertical = cohort?.scope === 'matched_spec_search_peers';
+  const validCohortScopes = new Set(['matched_spec_search_peers', 'current_relevant_bsr_top100', 'sellersprite_near_30_days', 'sellersprite_near_30_days_leaf']);
   const validRefScopes = new Set([
     'current_relevant_bsr_top100_all_ages',
     'current_relevant_bsr_top100_mature_only',
     'sellersprite_near_30_days_all_ages',
     'sellersprite_near_30_days_mature_only',
+    ...(vertical ? ['category_report_all_ages', 'matched_spec_search_all_ages'] : []),
   ]);
 
   if (!cohort || cohort.reference_supported !== true || !validObservationBases.has(cohort.observation_basis) ||
@@ -1208,8 +1199,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       launchCal &&
       launchCal >= earliestCal &&
       launchCal <= obsCal &&
-      nodeMatchesOrOmittedNear30 &&
-      rankMatchesOrOptionalNear30,
+      (vertical || (nodeMatchesOrOmittedNear30 && rankMatchesOrOptionalNear30)),
     );
     if (launchCal && launchCal <= obsCal) {
       record.launch_calendar_date = launchCal;
@@ -1665,7 +1655,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     return null;
   };
 
-  if (Array.isArray(cohort.market_reference?.families) && cohort.market_reference.families.length > 0) {
+  if (!vertical && Array.isArray(cohort.market_reference?.families) && cohort.market_reference.families.length > 0) {
     const crossErr = checkCrossTableRef(cohort.market_reference.families);
     if (crossErr) return pending(crossErr);
   }
@@ -1689,12 +1679,13 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
 
   // Verified non-empty all-age (or r59 mature-only) market reference T (missing/empty/all-excluded T stays pending, never defaults to 10).
   const reference = cohort.market_reference;
+  const categoryBenchmark = vertical && reference?.scope === 'category_report_all_ages' ? reference.benchmark : null;
   if (!validRefScopes.has(reference?.scope) || reference.node !== cohort.relevant_bsr_node ||
     reference.period !== cohort.period || reference.grain !== cohort.grain ||
     (reference.window_days !== undefined && reference.window_days !== 30) ||
     !validGrains.has(reference.grain) || reference.deduplicated !== true ||
     reference.coverage_supported !== true || !hasEvidence(reference.evidence, ctx) ||
-    !Array.isArray(reference.families) || reference.families.length === 0) {
+    !Array.isArray(reference.families) || (!categoryBenchmark && reference.families.length === 0)) {
     return pending('A verified non-empty all-age sales reference T is required; missing T cannot default to 10.');
   }
   const allRefIds = reference.families.map(row => (text(row?.family_id) ? row.family_id.trim() : ''));
@@ -1719,12 +1710,12 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
   if (duplicateRefIdentity) {
     return pending('All-age reference families need unique family/ASIN identities and supported sales, including real zeros; missing T stays pending.');
   }
-  if (reference.families.some(row => !R58_VALID_COMPARABILITY.has(row?.comparability_verdict))) {
+  if (!vertical && reference.families.some(row => !R58_VALID_COMPARABILITY.has(row?.comparability_verdict))) {
     return pending('All-age reference families require explicit buyer-task comparability_verdict ("comparable"/"same_task" or "excluded_different_task"); missing/unknown T stays pending.');
   }
   const comparableRefFamilies = [];
   for (const row of reference.families) {
-    if (row?.comparability_verdict === 'excluded_different_task') {
+    if (!vertical && row?.comparability_verdict === 'excluded_different_task') {
       if (!text(row.reason) || !hasEvidence(row.evidence, ctx)) {
         return pending('Excluded all-age reference families require a reason and valid evidence.');
       }
@@ -1732,7 +1723,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     }
     comparableRefFamilies.push(row);
   }
-  if (comparableRefFamilies.length === 0) {
+  if (!categoryBenchmark && comparableRefFamilies.length === 0) {
     return pending('All-age reference contains zero buyer-task-comparable families; missing T cannot default to 10.');
   }
   for (const row of comparableRefFamilies) {
@@ -1746,7 +1737,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       return pending('All-age reference units_30d observations must cover the aligned 30-day cohort window and match cohort.grain.');
     }
   }
-  const refSales = comparableRefFamilies.map(row => readUnitsObservation(row?.units_30d));
+  const refSales = categoryBenchmark ? [readUnitsObservation(categoryBenchmark)] : comparableRefFamilies.map(row => readUnitsObservation(row?.units_30d));
   if (refSales.some(row => row.value === null)) {
     return pending('All-age reference families need unique identities and supported sales, including real zeros; missing T stays pending.');
   }
@@ -1759,7 +1750,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     sales_median: ratToNumber(tLoRat),
     effective_sales_median: ratToNumber(tEffLoRat),
     floor_applied: ratCmp(tLoRat, rat(10n, 1n)) < 0,
-    family_count: comparableRefFamilies.length,
+    family_count: categoryBenchmark ? reference.sample_count : comparableRefFamilies.length,
     grain: reference.grain,
     scope: reference.scope,
     task_filter_signature: reference.task_filter_signature ?? null,

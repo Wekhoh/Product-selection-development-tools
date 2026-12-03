@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { inspectMcpReceiptBilling, parseMcpReceiptText, terminalReceiptPage, unwrapMcpEnvelope } from './adapters/index.mjs';
+import { inspectMcpReceiptBilling, parseMcpReceiptText, resolveReceiptFile, terminalReceiptPage, unwrapMcpEnvelope } from './adapters/index.mjs';
 import { assertNoRawPii, isShenzhenDestination, containsSecretToken, invalid1688ReadbackField, serializeRedactedResultBytes } from './contracts.mjs';
 import { loadJsonRelative, unwrapCliTaskPayload } from './adapters/task-receipt.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
@@ -20,13 +20,15 @@ import { calculateEconomics } from './economics.mjs';
 import { selectionObservationWindow } from './observations.mjs';
 import { buildCanonicalEvergreenScenario2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
 export { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
-import { classifySizeTier2027, getFba2027RateTableSnapshot } from './fba-calculator.mjs';
+import { classifySizeTier2027, computeOrderPlan, getFba2027RateTableSnapshot, saleableSetCoverageIssues } from './fba-calculator.mjs';
 import { deriveSelectionPricing, ingestTrialSpecification, resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
 import { categoryReturnForLeaf } from './adapters/category-return.mjs';
 import { assertNoVisuallyExcludedScenarios, bindMarketFacts, observedScenarioRecipes, deriveSelectionReference, readSelectionEvidence, readSelectionWorkflowLine, selectionScenarioInputs, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { PASSED_1688_VISION_VERDICTS, factorySearchState } from './sourcing-factories.mjs';
 import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
-import { applyCardReview, dispatchMissingCardStep5, readCardStep5Receipts } from './selection-review.mjs';
+import { applyCardReview, createSelectionExecutors, dispatchMissingCardStep5, readCardStep5Receipts } from './selection-review.mjs';
+import { activeSelectionClaim, assertBatchDispatchOpen } from './selection-loop-journal.mjs';
+import { cardEconomicsSha256 } from './card-review-packet.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
 import { attachSelectionPresentation, readSelectionImage } from './selection-presentation.mjs';
@@ -69,7 +71,8 @@ function purchaseLineFromSetReadback(inspection, quote, observedSingle) {
       !Number.isSafeInteger(sets) || sets < 1 || !finite(setPrice) || setPrice <= 0) return null;
 
   const label = inspection.input.sku_label;
-  const equation = /[×*x]\s*(\d+)\s*([\p{L}]+)\s*[（(]\s*=\s*(\d+)\s*套/u.exec(label);
+  const equation = /[×*x]\s*(\d+)\s*([\p{L}]+)\s*[（(]\s*=\s*(\d+)\s*套/u.exec(label) ??
+    /(\d+)\s*(pcs?|pieces?)\s*=\s*(\d+)\s+\d+[- ]pack\s+sets?/iu.exec(label);
   if (equation && Number(equation[3]) !== sets) return null;
   const orderedQty = attributes.ordered_qty ?? (equation ? Number(equation[1]) : sets);
   const packsPerSet = orderedQty / sets;
@@ -85,6 +88,8 @@ function purchaseLineFromSetReadback(inspection, quote, observedSingle) {
   // Read the literal unit from a seller's count expression ("每袋 1000只", "1000pcs袋装", "5件套").
   const labelUnit = label.match(/每([\p{Script=Han}])\s*\d+/u)?.[1] ??
     label.match(/\d+\s*(?:pcs|件|只|个)\s*([\p{Script=Han}])(?:装)?$/iu)?.[1];
+  if (quote.sku_lines?.length && !observedSingle && !labelUnit && !equation && !attributes.sales_unit &&
+      attributes.ordered_qty == null && attributes.covers_full_saleable_set !== true) return null;
   return {
     offer_id: inspection.input.offer_id, sku_id: quote.sku_id ?? label,
     component_id: component.component_id ?? component.id,
@@ -96,6 +101,43 @@ function purchaseLineFromSetReadback(inspection, quote, observedSingle) {
     ordered_qty: orderedQty, unit_price_cny: unitPrice,
     regular_goods_promo_false: quote.goods_first_order_promotion !== true,
   };
+}
+
+function agreesWithSetCheckout(lines, attributes) {
+  if (!lines || !finite(attributes.unit_price_cny) || !Array.isArray(attributes.saleable_set_composition)) return false;
+  if (saleableSetCoverageIssues(lines, attributes.saleable_set_composition).length) return false;
+  try {
+    const plan = computeOrderPlan({ sku_lines: lines, target_sets: attributes.order_units_sets });
+    return plan.actual_complete_sets === attributes.order_units_sets &&
+      plan.per_complete_set_goods_cny === attributes.unit_price_cny &&
+      plan.sku_lines.every((row, index) => row.ordered_qty === lines[index].ordered_qty);
+  } catch { return false; }
+}
+
+function resolveFactoryPackage(quote, findings) {
+  const reportedDimensions = findings?.package_dimensions_mm;
+  const weightGrams = findings?.package_weight_g;
+  const parts = reportedDimensions?.trim().split(/\s*[×x*]\s*/i) ?? [];
+  const sidesCm = parts.map(part => Number(part.replace(/\s*(?:mm|毫米)$/i, '')) / 10);
+  const hasSides = sidesCm.length === 3 && sidesCm.every(side => finite(side) && side > 0);
+  const [length_cm, width_cm, height_cm] = sidesCm;
+  const measured = { ...(hasSides ? { length_cm, width_cm, height_cm } : {}),
+    ...(weightGrams == null ? {} : { unit_weight_kg: weightGrams / 1000 }) };
+  if (hasSides && weightGrams != null) {
+    return { pkg: normalizePackageImperialAndMetric(measured).pkg, pkg_confirmed_by_factory: true };
+  }
+
+  const draft = quote.pkg ?? quote.pkg_cm;
+  if (!draft) return { pkg: null, pkg_confirmed_by_factory: false };
+  const { pkg, pkg_cm } = normalizePackageImperialAndMetric(draft);
+  if (quote.pkg_confirmed_by_factory !== true) return { pkg, pkg_confirmed_by_factory: false };
+  const confirmed = normalizePackageImperialAndMetric({ ...pkg_cm, ...measured }).pkg;
+  const sortedSides = box => [box.length_in, box.width_in, box.height_in].sort((a, b) => a - b);
+  const draftSides = sortedSides(pkg);
+  const dimensionsAgree = reportedDimensions == null || (hasSides && sortedSides(confirmed)
+    .every((side, index) => side === Number(draftSides[index].toFixed(4))));
+  const weightAgrees = weightGrams == null || confirmed.unit_weight_lb === Number(pkg.unit_weight_lb.toFixed(4));
+  return { pkg, pkg_confirmed_by_factory: dimensionsAgree && weightAgrees };
 }
 
 /**
@@ -111,8 +153,6 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   if (!quoteId || !formId) {
     throw new TypeError('1688 quote input requires nonempty quote_id and form_id.');
   }
-  const rawPkg = rawQuote.pkg ?? rawQuote.pkg_cm;
-  const pkg = rawPkg == null ? null : normalizePackageImperialAndMetric(rawPkg).pkg;
   const inspection = quoteInspection(rawQuote, form ?? { ...rawQuote, form_id: formId, spec_version: rawQuote.spec_version ?? 1 }, baseDir);
   const attributes = inspection?.attributes ?? {};
   const orderUnits = attributes.order_units_sets ?? rawQuote.actual_sets ?? rawQuote.order_units;
@@ -125,9 +165,13 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     String(suppliedLines[0].offer_id) === String(rawQuote.offer_id);
   const setPriceReadback = !signedLines && Array.isArray(attributes.saleable_set_composition) &&
     attributes.saleable_set_composition.length > 0;
+  const reconciledLines = !signedLines && setPriceReadback && !observedSingle && agreesWithSetCheckout(suppliedLines, attributes)
+    ? suppliedLines : null;
   const setReadbackLine = setPriceReadback && (!suppliedLines || suppliedLines.length === 1)
     ? purchaseLineFromSetReadback(inspection, rawQuote, observedSingle) : null;
-  const receiptLines = signedLines ?? (setReadbackLine ? [setReadbackLine] : null);
+  const purchaseUnitsAgree = reconciledLines && setReadbackLine && reconciledLines[0].ordered_qty === setReadbackLine.ordered_qty &&
+    reconciledLines[0].unit_price_cny === setReadbackLine.unit_price_cny;
+  const receiptLines = signedLines ?? (setReadbackLine && !purchaseUnitsAgree ? [setReadbackLine] : reconciledLines);
   const observedLines = receiptLines ?? (!setPriceReadback && observedSingle ? suppliedLines : null);
   const validLines = observedLines?.every(row => Number.isSafeInteger(row.ordered_qty) && row.ordered_qty > 0 &&
     finite(row.unit_price_cny) && row.unit_price_cny > 0 && String(row.offer_id) === String(rawQuote.offer_id));
@@ -139,10 +183,11 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     ? validLines : finite(attributes.unit_price_cny) && Number.isSafeInteger(attributes.order_units_sets);
   const quantityAgrees = [rawQuote.actual_sets, rawQuote.order_units].every(qty => qty == null || qty === orderUnits);
   const rowsAgree = !suppliedLines || (signedLines ? canonicalJson(signedLines) === canonicalJson(suppliedLines) :
-    Boolean(setReadbackLine) || observedSingle);
+    Boolean(setReadbackLine || reconciledLines) || observedSingle);
   const amountAgrees = priceBound && rowsAgree && quantityAgrees && goodsTotal > 0 &&
     (rawQuote.goods_cny_total == null || (exactTotal && [goodsTotal, roundBigRat(exactTotal.n, exactTotal.d, 2)].includes(rawQuote.goods_cny_total))) &&
-    (attributes.unit_price_cny == null || rawQuote.unit_price_cny == null || attributes.unit_price_cny === rawQuote.unit_price_cny);
+    (attributes.unit_price_cny == null || rawQuote.unit_price_cny == null || attributes.unit_price_cny === rawQuote.unit_price_cny ||
+      (receiptLines?.length === 1 && receiptLines[0].unit_price_cny === rawQuote.unit_price_cny));
   const screenshot = readSelectionImage(rawQuote.redacted_screenshot_path, baseDir, rawQuote.redacted_webp_sha256);
   const screenshotHash = rawQuote.redacted_webp_sha256 ?? screenshot?.sha256;
   const sameImage = screenshot && (inspection?.input.images ?? inspection?.input.image_urls ?? []).some(url => {
@@ -197,7 +242,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     require_ui_readback: true,
     ui_readback: isPlainObject(rawQuote.ui_readback) ? rawQuote.ui_readback : null,
     ...(vis ? { vision_inspection: vis, vision_receipt_sha256: inspection.receipt_sha256 } : {}),
-    pkg,
+    ...resolveFactoryPackage(rawQuote, vis?.dimension_weight_findings),
     fx_cny_per_usd: rawQuote.fx_cny_per_usd,
     pack_multiple: rawQuote.pack_multiple ?? 1,
     moq_sets: rawQuote.moq_sets ?? orderUnits,
@@ -323,7 +368,7 @@ function verifiedPreflight(candidate, profile) {
   const checks = candidate.selection_checks;
   let reason = null;
   if (candidate.sp_api_calibration?.restrictions?.hard_category_ban) reason = 'sp_api_hard_category_ban';
-  else if (!checks?.price_band || !checks.visual_peers || !checks.main_entry || !checks.pagination || !checks.q31_leaf_page) reason = 'missing_source_receipts';
+  else if (!checks?.price_band || !checks.visual_peers || !checks.main_entry || !checks.pagination) reason = 'missing_source_receipts';
   else if (period.screening?.conditions?.some(condition => condition.id !== 'margin' && ['fail', 'defer'].includes(condition.status))) reason = 'non_cost_screen_failed';
   else if (!range?.every(finite) || !checks.vision || !checks.readback) reason = 'gate1b_uncomputed_margin';
   else if (range[1] < BUSINESS_THRESHOLDS.pre_ad_margin_floor) reason = 'gate1b_below_30pct_margin_floor';
@@ -418,7 +463,7 @@ function inferReceiptProviderAndBilling(filePath, parsedPayload) {
 }
 
 function readRawReceipt(file, baseDir) {
-  const path = resolve(/^[.]local[/\\]/.test(file) ? process.cwd() : baseDir, file);
+  const path = resolveReceiptFile(baseDir, file);
   const bytes = readFileSync(path);
   const payload = parseMcpReceiptText(bytes.toString('utf8'), file);
   return { payload, rawFileSha: sha256Hex(bytes), canonicalSha: sha256Hex(canonicalJson(payload)) };
@@ -571,13 +616,27 @@ function unavailableEvidenceReview(candidateId, specSha, executionStatus, reason
  */
 
 function applySavedCardResearch(candidate, entry, {
-  store, receiptLedger, profile, specBaseDir, receiptStoreDir, testHooks, deferReview, attachmentShas, review, reviewPacket, sources,
+  store, receiptLedger, profile, specBaseDir, receiptStoreDir, testHooks, deferReview, attachmentShas, review, reviewPacket, proof,
 }) {
+  const sources = proof.sources;
   const form = store.getCandidateForm(candidate.id);
   const load = value => typeof value === 'string' ? JSON.parse(readFileSync(resolve(specBaseDir, value), 'utf8')) : value;
   const packets = load(entry.step5_receipts);
-  const { attachments, missing } = readCardStep5Receipts(packets, form, specBaseDir,
-    { store, receiptLedger, publicDesignPatents: candidate.public_design_patents });
+  const { attachments, missing } = readCardStep5Receipts({ ...proof.rubricPackets, ...packets }, form, specBaseDir,
+    { store, receiptLedger, sources, publicDesignPatents: candidate.public_design_patents });
+  const judgments = candidate.judgments ??= {};
+  for (const id of ['supported_opportunity', 'purchase_entry_match']) {
+    const rubric = attachments.rubrics.find(fact => fact.output.item_id === id);
+    if (!proof.main || !proof.peers.selected.size || !rubric) {
+      judgments[id] = { anchor: null, reason: '缺少绑定当前规格和实际来源的判断回执。', evidence: [] };
+      continue;
+    }
+    sources.set(rubric.sha, { source: rubric.task, receipt_sha256: rubric.sha, observed_at: null, verified_on: candidate.card_as_of_date });
+    const item = profile.group_budgets.flatMap(group => group.items).find(row => row.id === id);
+    const level = ['none', 'weak', 'moderate', 'strong'].indexOf(rubric.output.support_level);
+    judgments[id] = { anchor: item.mapping.anchors[level]?.score ?? null, reason: rubric.output.reason,
+      route: rubric.route ?? null, evidence: [...rubric.output.evidence_refs, rubric.sha] };
+  }
   const evidence = attachments.qualitative_inputs.evidence;
   if (evidence.length) {
     const facts = resolveStage1QualitativeJudgments({
@@ -595,8 +654,8 @@ function applySavedCardResearch(candidate, entry, {
     for (const digest of evidence) {
       sources.set(digest, { source: digest, receipt_sha256: digest, observed_at: null, verified_on: candidate.card_as_of_date });
     }
-    ensureCandidateEvidenceRegistry(candidate, sources);
   }
+  ensureCandidateEvidenceRegistry(candidate, sources);
   if (review && reviewPacket) {
     try {
       if (attachmentShas.length !== (entry.evidence_review_attachment_files ?? []).length) {
@@ -605,9 +664,15 @@ function applySavedCardResearch(candidate, entry, {
       candidate = applyCardReview(candidate, load(review), load(reviewPacket), attachmentShas,
         { receiptStoreDir, testHooks }).candidate;
     } catch (error) {
-      error.step_id = 'Gate4';
-      throw error;
+      if (error.code !== 'STALE_ECONOMICS_REVIEW') {
+        error.step_id = 'Gate4';
+        throw error;
+      }
+      candidate.evidence_review = unavailableEvidenceReview(candidate.id, form.spec_sha256, 'stale_economics', error.message);
     }
+  } else if (candidate.evidence_review?.validated_envelope &&
+      (!candidate.evidence_review.economics_sha256 || candidate.evidence_review.economics_sha256 !== cardEconomicsSha256(candidate))) {
+    candidate.evidence_review = unavailableEvidenceReview(candidate.id, form.spec_sha256, 'stale_economics', '当前成本场景需重新复核。');
   }
   const decision = verifiedPreflight(candidate, profile);
   const calibration = store.getCalibrationTrackingForForm(candidate.id, form.spec_version);
@@ -619,7 +684,7 @@ function applySavedCardResearch(candidate, entry, {
     owner_requested: ownerCrossing,
   };
   if (ownerCrossing) candidate.selection_hold = 'crossing_30pct_interval';
-  if (!deferReview && decision.eligible_for_paid_openai && (missing.length || !review || !reviewPacket)) {
+  if (!deferReview && decision.eligible_for_paid_openai && (missing.length || !candidate.evidence_review?.validated_envelope)) {
     candidate.selection_hold = 'pending_evidence';
   }
   paidPreflight.set(candidate, decision);
@@ -630,6 +695,7 @@ export function prepareLiveBatch({
   store,
   dbPath = null,
   receiptLedger = store,
+  readGate4FeeAmendments = null,
   spec,
   specBaseDir = process.cwd(),
   profile,
@@ -661,6 +727,7 @@ export function prepareLiveBatch({
   const cardFiles = rawEntries.map(entry => [...new Set([
     ...(entry.raw_receipt_files?.length ? entry.raw_receipt_files : rawEntries.length === 1 ? spec.raw_receipt_files ?? [] : []),
     ...(entry.demand_pages?.page_files ?? []), ...(entry.q31_page_file ? [entry.q31_page_file] : []),
+    ...(entry.q31_page_files ?? []), ...(entry.q31_companion_files ?? []),
   ].filter(nonemptyStr))]);
   const mergedRawReceiptFiles = [...new Set([...(spec.raw_receipt_files ?? []), ...cardFiles.flat()])];
   const originalsByFile = ensureRawReceiptsLedgered(store, mergedRawReceiptFiles, specBaseDir, effectiveAsOf, discoverySourceHashes);
@@ -717,7 +784,10 @@ export function prepareLiveBatch({
         if (observation && !registered.has(sha256Hex(canonicalJson(observation)))) delete entry.sp_api_calibration_inputs[key];
       }
     }
-    const proof = readSelectionEvidence(entry, savedForm, specBaseDir, cardDay, registered, receiptLedger);
+    const proof = readSelectionEvidence(entry, savedForm, specBaseDir, cardDay, registered, receiptLedger, {
+      payloads, observationWindow: spec.batch_started_at && spec.batch_completed_at ? observationWindow : null,
+    });
+    if (readGate4FeeAmendments) proof.feeAmendments = readGate4FeeAmendments(savedForm);
     if (proof.public_design_patents.length) cand.public_design_patents = proof.public_design_patents;
     const sources = new Map();
     for (const { source_id, payload, canonicalSha, rawFileSha } of payloads) {
@@ -820,7 +890,7 @@ export function prepareLiveBatch({
       sources.set(quote.vision_receipt_sha256, { source: quote.quote_id, observed_at: quote.observed_at,
         verified_on: cardDay, receipt_sha256: quote.vision_receipt_sha256 });
     }
-    proof.pricing = deriveSelectionPricing(proof.listings, payloads, cardDay);
+    proof.pricing = deriveSelectionPricing(proof.listings, payloads, cardDay, proof.keepaHistory, proof.marketObservationResult);
     deriveSelectionReference(cand, proof, proof.target_child_asin);
     proof.categoryReturn = categoryReturnForLeaf(proof.leafPath, payloads);
     proof.observedReturn = proof.categoryReturn?.value ?? null;
@@ -923,6 +993,7 @@ export function prepareLiveBatch({
       baseDir: specBaseDir,
       ledgerDbPath: dbPath && dbPath !== ':memory:' ? dbPath : null,
       selectionStore: store,
+      receiptLedger,
       selectionById,
       score: false,
       allowSyntheticWithoutReceipts: spec.allow_synthetic_without_receipts === true || spec.allow_synthetic_ids === true,
@@ -966,7 +1037,7 @@ export function prepareLiveBatch({
     const entry = originals.get(initial.id);
     if (!entry) throw new TypeError('Missing original receipts for adjudicated form ' + initial.id);
     const cand = applySavedCardResearch(initial, entry, { store, receiptLedger, profile, specBaseDir, receiptStoreDir, testHooks, deferReview,
-      sources: selectionById.get(initial.id).sources, attachmentShas: attachmentShasByCandidateId.get(initial.id) ?? [],
+      proof: selectionById.get(initial.id), attachmentShas: attachmentShasByCandidateId.get(initial.id) ?? [],
       review: entry.gate4_receipt ?? spec.reviews?.[initial.id],
       reviewPacket: entry.evidence_review_packet ?? spec.review_packets?.[initial.id] ?? entry.evidence_review_packet_file,
     });
@@ -1168,16 +1239,38 @@ export async function publishPreparedLiveBatch({
 }
 
 export async function assembleAndCommitLiveBatch(options) {
-  let prepared = prepareLiveBatch(options);
-  const candidate = prepared.boundBatch.candidates[0];
-  if (options.singleProduct && candidate.step5_research.owner_requested && candidate.step5_research.missing_tasks.length) {
-    const entry = options.spec.candidates[0];
-    const packets = await dispatchMissingCardStep5({ form: options.store.getCandidateForm(candidate.id),
-      candidate, score: scoreCandidate(candidate, options.profile), entry,
-      step5: options.providers?.step5, inquiryHook: options.openaiHooks?.factory_inquiry_1688 });
-    if (packets) {
-      prepared = prepareLiveBatch({ ...options, spec: { ...options.spec, candidates: [{ ...entry, step5_receipts: packets }] } });
-    }
+  if (!options.singleProduct || (!options.openaiHooks && !options.providers?.step5 && !options.providers?.workflowTask)) {
+    return publishPreparedLiveBatch({ ...options, prepared: prepareLiveBatch(options) });
   }
+  let entry = options.spec.candidates[0];
+  const prepare = deferReview => prepareLiveBatch({ ...options, deferReview, spec: { ...options.spec, candidates: [entry] } });
+  const reassess = () => {
+    const candidate = prepare(true).boundBatch.candidates[0];
+    return { candidate, score: scoreCandidate(candidate, options.profile) };
+  };
+  let { candidate, score } = reassess();
+  const form = options.store.getCandidateForm(candidate.id);
+  const eligible = paidPreflight.get(candidate)?.eligible_for_paid_openai === true;
+  const claim = activeSelectionClaim(options.store, form);
+  const batchId = claim?.claim_batch_id ?? options.dispatchBatchId;
+  const journal = { batchId, beforeDispatch: () => assertBatchDispatchOpen(options.store, batchId) };
+  const executors = createSelectionExecutors({ ...options, journal, providers: options.providers ?? {}, serviceTier: options.serviceTier ?? 'default' });
+  if ((candidate.step5_research.owner_requested || (options.rescan && eligible)) && candidate.step5_research.missing_tasks.length) {
+    if (executors.executeTasks || options.providers?.step5 || options.openaiHooks?.factory_inquiry_1688?.enabled) journal.beforeDispatch();
+    const packets = await dispatchMissingCardStep5({ form, candidate, score, entry, claim,
+      step5: options.providers?.step5, inquiryHook: options.openaiHooks?.factory_inquiry_1688,
+      executeTasks: executors.executeTasks && (args => executors.executeTasks({ ...args, claim, specBaseDir: options.specBaseDir, reassess })) });
+    if (packets) entry = { ...entry, step5_receipts: { ...entry.step5_receipts, ...packets } };
+    ({ candidate, score } = reassess());
+  }
+  if (options.rescan && eligible && executors.reviewCard && !candidate.evidence_review?.validated_envelope &&
+      !candidate.selection_hold && !candidate.step5_research.missing_tasks.length && score.qualification.counts_toward_target) {
+    journal.beforeDispatch();
+    const review = await executors.reviewCard({ form, candidate, entry: candidate.evidence_review?.execution_status === 'stale_economics'
+      ? { ...entry, evidence_review_packet: null, evidence_review_packet_file: null } : entry, specBaseDir: options.specBaseDir });
+    entry = { ...entry, gate4_receipt: review.envelope, evidence_review_packet: review.packet,
+      evidence_review_attachment_files: review.attachmentFiles?.map(attachment => attachment.file) ?? entry.evidence_review_attachment_files };
+  }
+  const prepared = prepare(false);
   return publishPreparedLiveBatch({ ...options, prepared });
 }

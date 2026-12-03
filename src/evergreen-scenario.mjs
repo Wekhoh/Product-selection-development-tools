@@ -17,6 +17,17 @@ const LB_TO_KG = 0.45359237;
 const round4 = v => Number(v.toFixed(4));
 const round6 = v => Number(v.toFixed(6));
 
+function nearFbaTierLimit(pkg, tier, fee, feeInput) {
+  // A package exactly one inch or a quarter pound below a published limit also needs a sample check.
+  for (const [field, allowance] of [['length_in', 1], ['width_in', 1], ['height_in', 1], ['unit_weight_lb', 0.25]]) {
+    const limit = pkg[field] + allowance;
+    const larger = { ...pkg, [field]: limit + Number.EPSILON * limit };
+    if (classifySizeTier2027(larger).size_tier !== tier) return true;
+    if (field === 'unit_weight_lb' && lookupUnifiedFulfillmentFee2027({ ...feeInput, pkg: larger }).total_usd > fee.total_usd) return true;
+  }
+  return false;
+}
+
 /**
  * Normalize package dimensions & unit weight across imperial (`pkg`) and metric (`pkg_cm`),
  * returning both `{ pkg, pkg_cm }`.
@@ -144,7 +155,8 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     pkg = null,
     pkg_cm = null,
     package_source,
-    pkg_ref = package_source === 'factory_quote' ? 'factory-quote-pkg' : 'sp-api-verified-pkg',
+    pkg_ref = package_source === 'factory_quote' ? 'factory-quote-pkg' :
+      package_source === 'matched_peer_median' ? 'matched-peer-median-pkg' : 'sp-api-verified-pkg',
     fx_cny_per_usd,
     goods_cny_per_unit,
     order_units = BUSINESS_THRESHOLDS.min_order_units,
@@ -183,7 +195,7 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     surcharge_cny_per_kg, weight_per_carton_kg, carton_count, bond_cny_per_kg,
   });
   const cls = classifySizeTier2027(hh.pkg);
-  const fee = lookupUnifiedFulfillmentFee2027({
+  const feeInput = {
     pkg: hh.pkg,
     price_usd,
     list_price_usd: pricing.list_price_usd,
@@ -193,7 +205,8 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
     include_fuel_surcharge: true,
     is_sipp: false,
-  });
+  };
+  const fee = lookupUnifiedFulfillmentFee2027(feeInput);
   const storage = lookupUnifiedStorageFee2027({ pkg: hh.pkg, storage_window: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
     average_inventory_days: BUSINESS_THRESHOLDS.average_inventory_days });
   const returns = lookupUnifiedReturnsProcessing2027({ pkg: hh.pkg, fee_category, physical_return_fraction: return_ratio,
@@ -227,6 +240,8 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     referral_terms: referralTerms,
     collection_rate,
     assumptions: [
+      ...(['sp_api_catalog', 'matched_peer_median'].includes(package_source) && nearFbaTierLimit(hh.pkg, cls.size_tier, fee, feeInput)
+        ? ['按同行包规估算，距 FBA 尺寸或重量分档边界很近，请拿样或问厂核对带包装尺寸和重量。'] : []),
       `包装规格 ${pkg_ref}（${hh.pkg_cm.length_cm}×${hh.pkg_cm.width_cm}×${hh.pkg_cm.height_cm} cm，实重 ${hh.actual_kg_per_unit} kg / 材积重 ${hh.volumetric_kg_per_unit} kg -> 计费重 ${hh.chargeable_kg_per_unit} kg，2027 ${cls.size_tier}）。`,
       `稳态补货（>=5箱）凯琦全国多仓海卡 ¥${hh.rate_cny_per_kg_all_in}/kg（含 Bond）＋ 2027 Amazon-Optimized $0 入库配置费。`,
     ],

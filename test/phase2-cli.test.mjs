@@ -331,7 +331,7 @@ test('assemble-live-batch writes a redacted receipt that can atomically deliver 
       store.upsertCandidateForm(original);
       const entry = investigation(store, dir, candidate.id, { formOverrides: { ...original, grade_or_material: 'B' } });
       const form = store.getCandidateForm(candidate.id);
-      const audit = await reviewed(form, dir, entry.candidate.screening.reference_price_usd.target_variant_asin, 'included');
+      const audit = await reviewed(form, dir, entry.candidate.screening.reference_price_usd.target_variant_asin, 'included', { entry });
       writeFileSync(input, JSON.stringify({ batch_id: 'syn-live', as_of_date: day, receipt_store_dir: '.',
         candidates: [{ ...entry, step5_receipts: deepReceipts(form), evidence_review_packet: audit.packet, gate4_receipt: audit.envelope }] }));
       const batchOut = join(dir, 'assembled.json');
@@ -2733,7 +2733,7 @@ test('Batch A3.5: Round 1 Pipeline/CLI resume, Keepa precomputed, single-product
         stPre.close();
       }
       const subject = entry.candidate.screening.reference_price_usd.target_variant_asin;
-      const ruling = await reviewed(form, dir, subject, 'excluded', { findingKind: 'missing_accessory' });
+      const ruling = await reviewed(form, dir, subject, 'excluded', { entry, findingKind: 'missing_accessory' });
       entry.gate4_receipt = ruling.envelope;
       entry.evidence_review_packet = ruling.packet;
       const origin = { as_of_date: day, receipt_store_dir: '.', candidates: [entry] };
@@ -3529,7 +3529,7 @@ test('Step 4 Sign-Off (#10-#12, R2-B, R3 CLI): pre-write r58 guard, single-produ
     try {
       const entry = investigation(sources, dir, spRawCand.id);
       const form = sources.getCandidateForm(spRawCand.id);
-      const audit = await reviewed(form, dir, entry.candidate.screening.reference_price_usd.target_variant_asin, 'included');
+      const audit = await reviewed(form, dir, entry.candidate.screening.reference_price_usd.target_variant_asin, 'included', { entry });
       writeFileSync(spRawSpecPath, JSON.stringify({ profile_revision: 59, as_of_date: day, receipt_store_dir: '.',
         candidates: [{ ...entry, step5_receipts: deepReceipts(form), evidence_review_packet: audit.packet, gate4_receipt: audit.envelope }] }));
     } finally {

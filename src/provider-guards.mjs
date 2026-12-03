@@ -217,7 +217,13 @@ export function validateSifCall(toolName, rawParams = {}, options = {}) {
     }
   }
 
-  if (canonical === 'market_assess_keyword_promotion') {
+  if (canonical === 'market_get_asin_keyword_signals' &&
+      (p.time_type !== 'lately' || String(p.time_value) !== '30')) {
+    add('sif_window_must_be_30_days', 'Keyword signals require time_type lately and time_value 30.');
+  }
+  const keywordsOnly = Array.isArray(p.keywords) && p.keywords.length > 0 && p.keywords.every(nonemptyStr) &&
+    (p.own_price ?? p.ownPrice) == null && (p.own_margin ?? p.ownMargin) == null;
+  if (canonical === 'market_assess_keyword_promotion' && !keywordsOnly) {
     const ownPrice = p.own_price ?? p.ownPrice;
     const ownMargin = p.own_margin ?? p.ownMargin;
     if (!finite(ownPrice) || ownPrice <= 0) {
@@ -455,8 +461,10 @@ export function verifyReviewVariantOwnership(reviews, {
   const excludedOtherVariant = [];
   const unverifiedMissingSku = [];
 
-  for (const rev of reviews) {
-    if (!rev || typeof rev !== 'object') continue;
+  for (const raw of reviews) {
+    if (!raw || typeof raw !== 'object') continue;
+    const reviewId = raw.reviewId ?? raw.review_id ?? raw.id;
+    const rev = reviewId == null ? raw : { ...raw, review_id: reviewId };
     const rawSkus = Array.isArray(rev.skus)
       ? rev.skus
       : (typeof rev.sku === 'string' && rev.sku.trim() ? [rev.sku] : []);
@@ -480,7 +488,7 @@ export function verifyReviewVariantOwnership(reviews, {
     const explicitChildAsin = nonemptyStr(rev.childAsin) ? String(rev.childAsin).trim().toUpperCase() : null;
     const parentAsin = nonemptyStr(rev.parentAsin) ? String(rev.parentAsin).trim().toUpperCase() : null;
     const asinInSkus = normAsin !== null && skuStrings.some(s => tokenBoundMatch(s.toUpperCase(), normAsin));
-    const tokenMatch = normTokens.length > 0 && skuStrings.some(s => normTokens.every(tok => tokenBoundMatch(s, tok)));
+    const tokenMatch = normTokens.length > 0 && normTokens.every(token => skuStrings.some(sku => tokenBoundMatch(sku, token)));
     // When target_sku_tokens[] AND skus[] are both present, never let a parent-echoed rev.asin override contradicting skus[]!
     const hasConflictingSkuTokens = normTokens.length > 0 && skuStrings.length > 0 && !tokenMatch && !asinInSkus;
     const asinMatch = !hasConflictingSkuTokens && normAsin !== null && (
@@ -512,4 +520,12 @@ export function verifyReviewVariantOwnership(reviews, {
     excluded_other_variant: excludedOtherVariant,
     unverified_missing_sku: unverifiedMissingSku,
   };
+}
+
+export function bindNativeReviewVariant(review, targetVariantSku, targetAsin, skuTokens) {
+  if (!Array.isArray(review.skus) || (!targetVariantSku && !targetAsin && !skuTokens?.length)) return review;
+  const tokens = skuTokens?.length ? skuTokens : (targetVariantSku ? [targetVariantSku] : []);
+  const result = verifyReviewVariantOwnership([review], { target_asin: targetAsin, target_sku_tokens: tokens });
+  const row = result.verified_reviews[0] ?? result.excluded_other_variant[0] ?? result.unverified_missing_sku[0];
+  return { ...row, variant_sku: row.sku_verified === true ? targetVariantSku : (row.observed_skus?.join(', ') || null) };
 }

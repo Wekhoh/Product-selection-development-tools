@@ -375,7 +375,7 @@ export function buildPatentVisualCompareRequest(input, options = {}) {
 }
 
 export function archivedPatentVisualCompareRequest(input, options = {}) {
-  return patentVisualWire(input, options, ARCHIVED_PATENT_OUTPUT_SCHEMA);
+  return patentVisualWire({ patent_legal_status: 'active', ...input }, options, ARCHIVED_PATENT_OUTPUT_SCHEMA);
 }
 
 function patentVisualWire(input, options, outputSchema) {
@@ -390,7 +390,7 @@ function patentVisualWire(input, options, outputSchema) {
   }
 
   const normPat = normalizeUsDesignPatentId(input.patent_id);
-  const rawLegalStatus = input.patent_legal_status ?? 'active';
+  const rawLegalStatus = input.patent_legal_status ?? 'unknown';
   if (rawLegalStatus === 'expired' || rawLegalStatus === 'abandoned') {
     throw new TypeError(
       `PatentVisualCompare refuses to spend paid vision tokens on ${rawLegalStatus} design patent "${normPat.display_id}".`,
@@ -533,9 +533,7 @@ export function parsePatentVisualCompareResult(rawResponse, taskInput = null) {
   if (typeof payload.applies_to_target_spec !== 'boolean') {
     throw new TypeError('DesignPatentVisualComparator.applies_to_target_spec must be boolean.');
   }
-  const effectiveApplies = payload.verdict === 'high_similarity_eliminate'
-    ? true
-    : (payload.verdict === 'distinct_appearance_low_risk' ? false : payload.applies_to_target_spec);
+  const effectiveApplies = payload.verdict !== 'distinct_appearance_low_risk' && payload.applies_to_target_spec;
 
   const solidLineZh = sanitizeEmDashZh(assertNonemptyString(payload.solid_line_claimed_features_zh, 'solid_line_claimed_features_zh', { maxLength: 1200 }));
   const conclusionZh = sanitizeEmDashZh(assertNonemptyString(payload.actionable_conclusion_zh, 'actionable_conclusion_zh', { maxLength: 1200 }));

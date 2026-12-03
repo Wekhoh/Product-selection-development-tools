@@ -8,6 +8,18 @@ export function validEvidenceDate(value) {
   return Number.isFinite(Date.parse(value)) && Number.isFinite(parsedDay) && new Date(parsedDay).toISOString().slice(0, 10) === day;
 }
 
+const US_SITE_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+export function toUsSiteCalendarDate(value) {
+  if (!validEvidenceDate(value)) return null;
+  if (value.length === 10) return value;
+  return US_SITE_DATE_FORMATTER.format(new Date(value));
+}
+export function calendarDayDiff(laterCal, earlierCal) {
+  return Math.round((Date.parse(`${laterCal}T00:00:00Z`) - Date.parse(`${earlierCal}T00:00:00Z`)) / 86_400_000);
+}
+
 /** Bind timestamped observations to a batch interval and date-only receipts to their recorded calendar day. */
 export function selectionObservationWindow({ startedAt = null, completedAt = null, now } = {}) {
   if (![now, startedAt, completedAt].filter(value => value !== null).every(validEvidenceDate) || !validEvidenceDate(now)) {
@@ -613,7 +625,7 @@ function extractRawReviewRows(source, depth = 0) {
   return { hasRawArray: false, rows: null, failed: false };
 }
 
-function isWrittenReviewRow(row) {
+export function isWrittenReviewRow(row) {
   if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
   if (
     row.star_only === true ||

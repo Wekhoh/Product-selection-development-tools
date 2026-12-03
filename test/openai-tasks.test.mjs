@@ -81,6 +81,7 @@ import {
   parseSpecMatcherResult,
   parseStage1DecisionsResponses,
   parseWorkflowTaskResult,
+  prepareWorkflowTaskRequest,
   resolveRelevantRegulatoryFrameworks,
 } from '../src/openai/workflow-tasks.mjs';
 import {
@@ -104,6 +105,31 @@ const SYNTH_WEBP_BYTES = Buffer.concat([
 ]);
 
 const withTempDirAsync = fn => _withTempDirAsync('openai-tasks-test-', fn);
+
+test('review-judge sends attributed review evidence with buyer identities and contact details removed', () => {
+  const row = {
+    reviewId: 'SYN-REVIEW-1', skus: ['Size: 25 Pack'], star: 2, helpful: 3, vine: false,
+    author: 'Synthetic Reviewer', reviewerName: 'Synthetic Reviewer', customerName: 'Synthetic Buyer',
+    nickname: 'synthetic-handle', profileUrl: 'https://example.invalid/member/private-handle', reviewerId: 'SYN-BUYER-ID', id: 'SYN-BUYER-ID',
+    title: 'Synthetic Reviewer: loose handle (202) 555-0147',
+    content: 'The latch slips. Call 202-555-0154 or write to buyer@example.invalid.',
+  };
+  for (const field of ['reviews', 'evidence_items']) {
+    const input = { item_id: 'feasible_light_differentiation', candidate_spec: { label: 'Synthetic latch' },
+      target_variant_sku: '25 Pack', [field]: [row] };
+    const prepared = prepareWorkflowTaskRequest('review-judge', input);
+    for (const request of [prepared.request, buildReviewJudgeRequest(input)]) {
+      const { reviews } = JSON.parse(request.input[1].content[0].text);
+      const text = JSON.stringify(reviews);
+      assert.doesNotMatch(text, /Synthetic Reviewer|Synthetic Buyer|synthetic-handle|private-handle|SYN-BUYER-ID|555-01|buyer@example/);
+      assert.match(text, /loose handle/);
+      assert.match(text, /The latch slips/);
+      assert.equal(reviews[0].helpful, 3);
+    }
+    assert.doesNotMatch(JSON.stringify(prepared.input), /Synthetic Reviewer|Synthetic Buyer|synthetic-handle|private-handle|SYN-BUYER-ID|555-01|buyer@example/);
+    assert.deepEqual(prepared.input.reviews.map(review => [review.review_id, review.sku_verified]), [['SYN-REVIEW-1', true]]);
+  }
+});
 
 function assertStrictAndDeepFrozenSchema(node, path = 'root') {
   assert.ok(node && typeof node === 'object', `${path} must be an object`);
@@ -3735,7 +3761,7 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
         },
       }],
     });
-    assert.equal(batchRes.evaluations[0].queue_bucket, 'excluded', 'Terra rights_prescreen ran before scoreBatch and vetoed proven conflict');
+    assert.equal(batchRes.evaluations[0].queue_bucket, 'pending', 'A cited active design still needs the signed official-figure and product comparison.');
   } finally {
     store.close();
   }
@@ -4170,6 +4196,11 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
   assert.equal(jNulls.judgments.specific_design_rights.anchor, null);
   assert.equal(jNulls.judgments.applicable_public_requirements.anchor, null);
 
+  for (const material of ['solid walnut', 'olivewood', '实木', '原木', 'MDF', 'plywood']) {
+    const regs = resolveRelevantRegulatoryFrameworks({ materials: material });
+    assert.ok(regs.applicable.includes('Lacey_Act'), material);
+    assert.equal(regs.applicable.includes('EPA'), ['MDF', 'plywood'].includes(material), material);
+  }
   const buttonCellRegs = resolveRelevantRegulatoryFrameworks({
     label: 'LED Magnifier Desk Stand (includes CR2032 coin cell battery)',
   });

@@ -604,7 +604,25 @@ export function ingestRawCategoryAndDemandMetrics({
   };
 }
 
-/**
+/** Validate the category population before using aggregate metrics from either connector tool. */
+export function categoryMarketSample(raw, body, row, ledgerParams = []) {
+  const layers = [...new Set([row, body, raw])].filter(Boolean);
+  const params = layers.flatMap(layer => [layer, layer.query, layer.request, layer.request?.params,
+    layer.request?.query, layer.query?.params]).concat(ledgerParams).filter(Boolean);
+  const hasFilter = value => Array.isArray(value) ? value.length > 0 : value != null && String(value).trim() !== '';
+  for (const query of params) {
+    if (hasFilter(query.asin) || hasFilter(query.asins)) return null;
+    const settings = [[query.sampleCount ?? query.samplecount, 100], [query.newReleaseNum ?? query.newreleasenum, 3],
+      [query.topN ?? query.topn, 10]];
+    if (settings.some(([actual, required]) => actual != null && Number(actual) !== required)) return null;
+  }
+  const sampleProducts = layers.map(layer => layer.sampleProducts ?? layer.topProducts).find(finite);
+  const productCount = layers.map(layer => layer.productCount).find(finite);
+  const hasMore = layers.map(layer => layer.page?.hasMore ?? layer.hasMore).find(value => typeof value === 'boolean');
+  if (sampleProducts <= 0 || (sampleProducts < 100 &&
+      (productCount > sampleProducts || (productCount !== sampleProducts && hasMore !== false)))) return null;
+  return { sampleProducts, productCount, hasMore };
+}
 
 /**
  * Normalize SellerSprite latest monthly archive macro metrics (`category_report_detail` / `category_stats_list`)
@@ -613,8 +631,8 @@ export function ingestRawCategoryAndDemandMetrics({
 export function ingestSellerSpriteMonthlyArchiveMarket(archiveRaw, {
   evidence = [],
   report_id = 'sellersprite-monthly-archive',
-  population = '卖家精灵最新月度归档类目宏观样本',
-  family_basis = '卖家精灵月度归档父体/Listing 口径',
+  population = '卖家精灵叶类目宏观样本',
+  family_basis = '卖家精灵类目报告父体/Listing 口径',
 } = {}) {
   if (!archiveRaw || isPayloadUpstreamFailure(archiveRaw)) {
     throw new TypeError('Valid SellerSprite monthly archive receipt is required.');
@@ -636,11 +654,20 @@ export function ingestSellerSpriteMonthlyArchiveMarket(archiveRaw, {
     ? `${rawMonth.slice(0, 4)}-${rawMonth.slice(4, 6)}`
     : (nonemptyStr(rawMonth) ? rawMonth : null);
 
-  const countShare = normFrac(row.newProductRatio ?? row.newProductsRatio ?? row.newcomer_count_share);
-  const salesShare = normFrac(row.newProductSalesRatio ?? row.newProductsSalesRatio ?? row.newcomer_sales_share);
-  const prodConc = normFrac(row.commodityConcentration ?? row.top10ProductSalesRatio ?? row.product_concentration_top10);
-  const brandConc = normFrac(row.brandConcentration ?? row.top10BrandSalesRatio ?? row.brand_concentration_top10);
-  const sellerConc = normFrac(row.sellerConcentration ?? row.top10SellerSalesRatio ?? row.seller_concentration_top10);
+  const start = row.periodStart ?? body.periodStart;
+  const end = row.periodEnd ?? body.periodEnd;
+  const rolling = (row.dataRange ?? body.dataRange) === 'LAST_30_DAYS' && start && end;
+  const window = rolling ? 'latest_30_days' : 'latest_monthly_archive';
+  const sample = categoryMarketSample(archiveRaw, body, row);
+  if (!sample) throw new TypeError('Filtered or incomplete SellerSprite category sample.');
+  const sampleProducts = sample.sampleProducts;
+  const countRatio = finite(row.newCount) && finite(sampleProducts) && sampleProducts > 0 &&
+    row.newCount >= 0 && row.newCount <= sampleProducts ? row.newCount / sampleProducts : null;
+  const countShare = normFrac(row.newRatio ?? row.newProductRatio ?? row.newProductsRatio ?? row.newcomer_count_share ?? countRatio);
+  const salesShare = normFrac(row.newSalesRatio ?? row.newProductSalesRatio ?? row.newProductsSalesRatio ?? row.newcomer_sales_share);
+  const prodConc = normFrac(row.competition ?? row.top10ProductCrn ?? row.commodityConcentration ?? row.top10ProductSalesRatio ?? row.product_concentration_top10);
+  const brandConc = normFrac(row.brandConcentration ?? row.top10BrandCrn ?? row.top10BrandSalesRatio ?? row.brand_concentration_top10);
+  const sellerConc = normFrac(row.sellerConcentration ?? row.top10SellerCrn ?? row.top10SellerSalesRatio ?? row.seller_concentration_top10);
   const amzSalesShare = normFrac(row.amzSalesRatio ?? row.amzUnitRatio ?? row.amz_sales_share ?? body?.stat?.amzSalesRatio);
   const rawSellerCount = row.sellers ?? row.sellerCount ?? row.seller_count ?? body?.stat?.sellers;
   const sellerCount = finite(rawSellerCount) && rawSellerCount >= 0 ? Math.round(rawSellerCount) : null;
@@ -689,20 +716,21 @@ export function ingestSellerSpriteMonthlyArchiveMarket(archiveRaw, {
   if (mkMetric(salesShare)) {
     newcomer.unit_sales_share = {
       ...mkMetric(salesShare),
-      window: 'latest_monthly_archive',
+      window,
     };
   }
   return {
     provider: 'sellersprite',
     report_id,
     relevant: true,
-    archive_basis: 'sellersprite_latest_monthly_archive',
+    archive_basis: rolling ? 'sellersprite_latest_30_days' : 'sellersprite_latest_monthly_archive',
     ...(archiveMonth ? { period: archiveMonth, archive_month: archiveMonth } : {}),
+    ...(rolling ? { period: `${start}/${end}`, periodStart: start, periodEnd: end } : {}),
     population,
     family_basis,
     head_group: 'top10',
     newcomer_age_months: 3,
-    newcomer_sales_window: 'latest_monthly_archive',
+    newcomer_sales_window: window,
     evidence,
     ...(Object.keys(concentrations).length > 0 ? { concentrations } : {}),
     ...(Object.keys(newcomer).length > 0 ? { newcomer } : {}),
@@ -710,7 +738,7 @@ export function ingestSellerSpriteMonthlyArchiveMarket(archiveRaw, {
     ...(mkMetric(salesShare) ? {
       newcomer_sales_share: {
         ...mkMetric(salesShare),
-        window: 'latest_monthly_archive',
+        window,
       },
     } : {}),
     ...(mkMetric(prodConc) ? { product_concentration_top10: mkMetric(prodConc) } : {}),

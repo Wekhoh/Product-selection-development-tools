@@ -2885,6 +2885,7 @@ export async function runPhase2Cli(
           dbPath,
           testHooks,
           helpers: {
+            assertLiveBudgetPath,
             Phase2CliError,
             requireOption,
             readJsonFileSafe,

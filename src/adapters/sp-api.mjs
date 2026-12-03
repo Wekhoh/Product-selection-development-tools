@@ -208,6 +208,15 @@ function normalizeArchivedFeeEstimateRows(feesBody, defaultMkt = 'ATVPDKIKX0DER'
     });
 }
 
+export function spApiFeeEstimateRows(body, marketplace = 'ATVPDKIKX0DER', currency = 'USD') {
+  if (!body || typeof body !== 'object') return [];
+  const archived = normalizeArchivedFeeEstimateRows(body, marketplace, currency);
+  const native = body.FeesEstimateResultList ?? body.payload?.FeesEstimateResultList ??
+    body.payload?.FeesEstimateResult ?? body.FeesEstimateResult ?? body.payload ?? body;
+  const rows = archived ?? (Array.isArray(native) ? native : [native]);
+  return rows.map(row => row?.FeesEstimateResult ?? row).filter(row => row && typeof row === 'object');
+}
+
 function extractCatalogPackageQuantity(catNode, targetMkt) {
   const pickPositiveInt = list => {
     if (!Array.isArray(list)) return null;
@@ -357,19 +366,7 @@ export function extractSpApiFinalistCalibration({
   let feeCalibration = null;
   let feeCalibrationStatus = null;
   if (feesBody && typeof feesBody === 'object') {
-    const archivedRows = normalizeArchivedFeeEstimateRows(feesBody, targetMkt, targetCur);
-    const rawList = archivedRows ?? (Array.isArray(feesBody)
-      ? feesBody
-      : (Array.isArray(feesBody.FeesEstimateResultList)
-        ? feesBody.FeesEstimateResultList
-        : (Array.isArray(feesBody.payload?.FeesEstimateResultList)
-          ? feesBody.payload.FeesEstimateResultList
-          : (Array.isArray(feesBody.payload)
-            ? feesBody.payload
-            : [feesBody.FeesEstimateResult ?? feesBody.payload?.FeesEstimateResult ?? feesBody]))));
-    const candidateNodes = rawList
-      .map(n => (n && typeof n === 'object' ? (n.FeesEstimateResult ?? n) : null))
-      .filter(Boolean);
+    const candidateNodes = spApiFeeEstimateRows(feesBody, targetMkt, targetCur);
 
     const hasRealErrorObj = errObj => Boolean(
       errObj && typeof errObj === 'object' && (
@@ -505,6 +502,7 @@ export function extractSpApiFinalistCalibration({
 
   let restrictions = null;
   let restrictionsStatus = null;
+  if (restrictionsRaw && restBody === null) throw new TypeError('Invalid SP-API listingsRestrictions response body.');
   if (restBody !== null) {
     const isArchivedMultiAsinRestrictions = Array.isArray(restBody?.listings_restrictions);
     const resolvedRestArr = Array.isArray(restBody?.restrictions)

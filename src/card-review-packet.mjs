@@ -106,6 +106,32 @@ function calibrationSources(entry, store, specBaseDir) {
   return [...sources].sort();
 }
 
+function scenarioReviewFacts(period, scenario) {
+  const ledger = scenario.cost_ledger ?? {};
+  const inputs = Object.fromEntries(['price_usd', 'fx_cny_per_usd', 'pkg', 'headhaul', 'goods_cny_total', 'procurement_usd',
+    'refund_fraction', 'physical_return_fraction', 'referral_terms', 'referral_fraction', 'fee_category'].filter(key => ledger[key] != null)
+    .map(key => [key, ledger[key]]));
+  const costs = lines => lines?.map(({ id, status, amount_usd }) => ({ id, status, amount_usd })).sort((a, b) => a.id.localeCompare(b.id));
+  return { period, scenario_id: scenario.id, quote_id: scenario.quote_id, peer_asins: [...new Set(scenarioAsins(scenario))].sort(),
+    anchor_price: scenario.price_anchor?.value, inputs, ledger_lines: costs(ledger.lines), cost_lines: costs(scenario.calculation?.lines),
+    net_revenue_usd: scenario.calculation?.net_revenue_usd, net_cost_usd: scenario.calculation?.net_cost_usd,
+    contribution_usd: scenario.contribution_usd, margin_fraction: scenario.margin };
+}
+
+function activeReviewScenarios(candidate) {
+  const surviving = primaryPricingAsins(candidate);
+  return collectPrimaryContainersForChecks(candidate).flatMap(period => period.scenarios
+    .filter(scenario => scenario.coherent === true && scenarioAsins(scenario).some(id => surviving.has(id)))
+    .map(scenario => ({ period: period.container_id, scenario })));
+}
+
+export function cardEconomicsSha256(candidate) {
+  const scenarios = activeReviewScenarios(candidate).map(({ period, scenario }) => scenarioReviewFacts(period, scenario));
+  if (!scenarios.length) return null;
+  scenarios.sort((a, b) => a.period.localeCompare(b.period) || a.scenario_id.localeCompare(b.scenario_id));
+  return sha256Hex(canonicalJson(scenarios));
+}
+
 export function buildCardReviewPacket({ form, candidate, entry, store, specBaseDir, receiptDir }) {
   const surviving = primaryPricingAsins(candidate);
   const images = new Map();
@@ -131,9 +157,7 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
       'Keepa SHA-256 ' + source.receipt_sha256, 'ASIN', 'USD', source.observed_at, '90d');
     }
   }
-  const scenarios = collectPrimaryContainersForChecks(candidate).flatMap(period => period.scenarios
-    .filter(scenario => scenario.coherent === true && scenarioAsins(scenario).some(id => surviving.has(id)))
-    .map(scenario => ({ period: period.container_id, scenario })));
+  const scenarios = activeReviewScenarios(candidate);
   const quotes = store.getQuotesForForm(form.form_id).filter(quote =>
     quote.spec_version === form.spec_version && verifiedSelectionQuote(quote));
   const byQuote = new Map(quotes.map(quote => [quote.quote_id, quote]));
@@ -161,19 +185,11 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
     referral_observations: calibration.referral_observations, restrictions: calibration.restrictions },
   'SP-API ' + [...new Set(sources)].sort().join(', '), 'ASIN', 'USD / lb / in', null);
   for (const { period, scenario } of scenarios) {
-    const ledger = scenario.cost_ledger;
-    const inputs = Object.fromEntries(['price_usd', 'fx_cny_per_usd', 'pkg', 'headhaul', 'goods_cny_total', 'procurement_usd',
-      'refund_fraction', 'physical_return_fraction', 'referral_terms', 'referral_fraction'].filter(key => ledger[key] != null)
-      .map(key => [key, ledger[key]]));
-    const calc = scenario.calculation;
-    const costs = calc?.lines?.map(line => ({ id: line.id, status: line.status, amount_usd: line.amount_usd }));
-    add([...new Set(scenarioAsins(scenario))].filter(id => surviving.has(id)), 'inference', { period, scenario_id: scenario.id,
-      quote_id: scenario.quote_id, inputs, cost_lines: costs, net_revenue_usd: calc?.net_revenue_usd, net_cost_usd: calc?.net_cost_usd,
-      contribution_usd: scenario.contribution_usd, margin_fraction: scenario.margin },
+    add([...new Set(scenarioAsins(scenario))].filter(id => surviving.has(id)), 'inference', scenarioReviewFacts(period, scenario),
     '场景 ' + scenario.id + ' / 价格依据 ' + (scenario.price_anchor.evidence ?? []).join(', '), '可售套 / 经营期', 'USD / 比例', candidate.card_as_of_date, period);
   }
   const revision = form.spec_sha256;
-  const packet = { schema_version: 'evidence-review-draft-v1', form_spec_sha256: revision,
+  const packet = { schema_version: 'evidence-review-draft-v1', form_spec_sha256: revision, economics_sha256: cardEconomicsSha256(candidate),
     candidate: { subject_id: form.form_id, intended_use: form.buyer_task,
       saleable_spec: { components: candidate.saleable_set_composition, material: form.grade_or_material, ...entry.physical_spec },
       unknown_fields: form.grade_or_material ? [] : ['规格未登记具体材质牌号'] },

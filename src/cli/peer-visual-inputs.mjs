@@ -4,7 +4,7 @@ import { isFailedOrEmptyRawReceipt, unwrapMcpEnvelope } from '../adapters/mcp-en
 import { MAX_CONTACT_SHEET_TILES } from '../openai/workflow-tasks.mjs';
 import { canonicalJson, isPlainObject, sha256Hex } from '../utils/objects.mjs';
 import { runOptionalSpecMatcher } from '../pipeline.mjs';
-import { assertBatchDispatchOpen } from '../selection-loop-journal.mjs';
+import { activeSelectionClaim, assertBatchDispatchOpen } from '../selection-loop-journal.mjs';
 import { workflowScope } from '../openai/idempotent-executor.mjs';
 
 // Keep the original HD inputs once. Each result carries the exact slice and
@@ -12,10 +12,7 @@ import { workflowScope } from '../openai/idempotent-executor.mjs';
 export async function runPeerMatchPacks(inputs, { inputPath, output, readSpend, store, batchId, sharedLedger, ...options }) {
   if (store?.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='selection_runs'").get()) {
     const spec = workflowScope(inputs[0]);
-    batchId ??= store.db.prepare(`SELECT claim_batch_id FROM reservoir_items
-      WHERE form_id=? AND (target_spec_version IS NULL OR target_spec_version=?)
-        AND (inspected_spec_sha256 IS NULL OR inspected_spec_sha256=?) AND status IN ('investigating','paused_external')`)
-      .get(spec.form_id ?? null, spec.spec_version ?? null, spec.spec_sha256 ?? null)?.claim_batch_id;
+    batchId ??= activeSelectionClaim(store, spec)?.claim_batch_id;
     options.beforeDispatch = () => assertBatchDispatchOpen(store, batchId);
     if (batchId && sharedLedger) options.policy = { ...options.policy, selectionBatchId: batchId };
   } else if (batchId) {

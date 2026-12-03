@@ -237,10 +237,20 @@ test('Stage 5A ② ReturnCauseDiagnosis: strict variant binding, honest complain
   const badReturnClaim = structuredClone(validOutput);
   badReturnClaim.causes[1].claim_basis = 'explicit_buyer_return';
   badReturnClaim.causes[1].citations[0].mentions_return_explicitly = true;
+  for (const task of ['review-judge', 'return-cause-diagnosis']) {
+    const native = freezeWorkflowTaskContext(task, { ...taskInput, item_id: 'feasible_light_differentiation',
+      target_variant_sku: '25 Pack', reviews: [
+        { reviewId: 'native-yes', skus: ['Style: 25 Pack'], content: 'The latch slipped.', stars: 2 },
+        { reviewId: 'native-no', skus: ['Style: 12 Pack'], content: 'Wrong sibling.', stars: 1 },
+      ] });
+    assert.deepEqual(native.reviews.map(r => [r.review_id, r.sku_verified]), [['native-yes', true], ['native-no', false]]);
+    assert.equal(native.reviews[0].variant_sku, '25 Pack');
+  }
   const downgradedClaim = parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(badReturnClaim), taskInput);
   assert.equal(downgradedClaim.valid, true);
   assert.equal(downgradedClaim.causes[1].citations[0].mentions_return_explicitly, false);
   assert.equal(downgradedClaim.causes[1].claim_basis, 'buyer_complaint_possible_return');
+  assert.equal(downgradedClaim.output.causes[1].claim_basis, downgradedClaim.causes[1].claim_basis);
   assert.equal(downgradedClaim.causes[1].claim_basis_label_zh, '买家抱怨／可能导致退货');
 
   // Guard 3: Citing 5-star review as a return cause rejected
@@ -655,17 +665,17 @@ test('Stage 5A Round 1 Astra Regressions (STD-1..3, SPEC-2..5): provider normali
   assert.equal(wireUserPayload.qa_count_only, true);
   assert.equal(wireUserPayload.reviews[0].review_id, 'r-ss-1');
   assert.equal(wireUserPayload.reviews[0].stars, 2);
-  assert.equal(wireUserPayload.reviews[0].sku_verified, 'unknown');
-  assert.equal(wireUserPayload.reviews[0].variant_sku, null);
+  assert.equal(wireUserPayload.reviews[0].sku_verified, true);
+  assert.equal(wireUserPayload.reviews[0].variant_sku, 'WOOD');
 
-  // Provider review parses cleanly as partial_or_unverified_variant with missing_qa_body_text & missing_sku_matched_review_text
+  // The native SKU is matched. Only the requested Q&A body is missing.
   const providerOut = {
     schema_version: 1,
     contract: 'ReturnCauseDiagnosis',
     form_id: ctx.form_id,
     target_variant_sku: 'WOOD',
-    evidence_status: 'partial_or_unverified_variant',
-    missing_evidence_flags: ['missing_qa_body_text', 'missing_sku_matched_review_text'],
+    evidence_status: 'verified_variant_quotes',
+    missing_evidence_flags: ['missing_qa_body_text'],
     missing_evidence_notes_zh: ['缺可核 Q&A 正文（仅返回 12 条计数）。'],
     causes: [
       {
@@ -673,7 +683,7 @@ test('Stage 5A Round 1 Astra Regressions (STD-1..3, SPEC-2..5): provider normali
         category: 'packaging_or_transit_damage',
         actionability: 'needs_factory_verification',
         claim_basis: 'buyer_complaint_possible_return',
-        summary_zh: '外盒破损抱怨，变体未核实。',
+        summary_zh: '已核实木款买家反映外盒破损。',
         purchased_spec_note: null,
         counter_evidence_zh: null,
         factory_verification_hook_zh: '核查外箱防摔。',
@@ -682,15 +692,15 @@ test('Stage 5A Round 1 Astra Regressions (STD-1..3, SPEC-2..5): provider normali
             source_type: 'review',
             source_id: 'r-ss-1',
             stars: 2,
-            variant_sku: null,
-            sku_verified: 'unknown',
+            variant_sku: 'WOOD',
+            sku_verified: true,
             mentions_return_explicitly: false,
             excerpt: 'Outer box split.',
           },
         ],
       },
     ],
-    summary_zh: '外盒存在运输破损抱怨，尚缺同变体核验。',
+    summary_zh: '木款买家抱怨外盒运输破损，尚缺问答正文。',
     disclaimer_zh: '不从差评反推退款率，不改动评分。',
   };
   const parsedProvider = parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(providerOut), {
@@ -832,6 +842,24 @@ test('Stage 5A Round 1 Astra Regressions (STD-1..3, SPEC-2..5): provider normali
   );
 });
 
+test('the Shenzhen factory question accepts 出厂 as lead time and requires a freight-inclusive quote', () => {
+  const { task_input, raw_model_output } = JSON.parse(readFileSync(
+    new URL('../fixtures/terra-real-redacted.json', import.meta.url), 'utf8')).factory_inquiry_negated_freight_excluded;
+  function accepts(question) {
+    const output = structuredClone(raw_model_output);
+    output.wangwang_questions[1] = question;
+    output.structured_items[1].question_zh = question;
+    try { return parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(output), task_input).valid; }
+    catch (error) {
+      if (!/第 2 句/.test(error.message)) throw error;
+      return false;
+    }
+  }
+  const withFreight = '按常规返单，100套和300套到深圳含国内运费各多少钱，收到定金后各需几天才能出厂？';
+  const destinationOnly = '按常规返单，100套和300套到深圳各多少钱，收到定金后几天发货？';
+  assert.deepEqual([accepts(withFreight), accepts(destinationOnly)], [true, false]);
+});
+
 test('Stage 5A Round 1 Astra Regressions (SPEC-6..10c): threshold SSOT, slot 1-5 & copy-block SSOT, eligibility/cross-card/vision/scored-card guards, and HTML legacy wording & unvalidated attachment rejection', () => {
   const ctx = {
     form_id: 'form-syn-r1-inq',
@@ -899,12 +927,17 @@ test('Stage 5A Round 1 Astra Regressions (SPEC-6..10c): threshold SSOT, slot 1-5
   );
   const naturalQuestions = [
     '随货有哪几样？木条是什么树种？',
-    '照日常返单，壹佰组与叁佰组送抵深圳仓各付多少，哪天能齐货？',
+    '照日常返单，壹佰组与叁佰组送抵深圳仓连运费各付多少，哪天能齐货？',
     '每份包好以后有多大、多重？一箱有几份？能用贵厂的箱子直接送仓吗？',
     '边角怎么验？',
     '先寄一份，批货会照着这份做吗？',
   ];
   assert.deepEqual(parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(makeInquiry(naturalQuestions)), ctx).inquiry_bullets_zh, naturalQuestions);
+  for (const promo of ['首单优惠不用', '首单立减不算']) {
+    const questions = baseBullets.with(1, promo + '，请报常规100套和300套含运到深圳各多少钱、多久发货？');
+    assert.deepEqual(parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(makeInquiry(questions)), ctx).inquiry_bullets_zh, questions);
+  }
+  assert.throws(() => parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(makeInquiry(baseBullets.with(1, '如何报价？'))), ctx));
   assert.throws(
     () => parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(makeInquiry(baseBullets.with(4, '   '))), ctx),
     /nonempty/i,
@@ -915,7 +948,7 @@ test('Stage 5A Round 1 Astra Regressions (SPEC-6..10c): threshold SSOT, slot 1-5
 
   const naturalParaphraseBullets = [
     '请确认整套用料、零件结构参数，并提供全套实物合照。',
-    '按日常复购，一百套和三百套发到深圳包物流各自批价多少、生产周期几天？',
+    '按日常复购，一百套和三百套发到深圳包运费各自批价多少、生产周期几天？',
     '单品独立包装与大箱长宽高、毛重是多少？多少套一箱，是否支持原厂箱直发？',
     '针对实木件易变形松动的问题，大货品控如何把关？',
     '寄样确认后，大货与样板保持同工艺对照验货，请配合核对。',

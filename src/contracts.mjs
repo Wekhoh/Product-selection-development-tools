@@ -58,6 +58,7 @@ const SENSITIVE_PII_KEYS = new Set([
   'detailed_address',
 ]);
 
+const BROWSE_NODE_PATH_RE = /^\d+(?::\d+)+$/;
 const NUMERIC_ID_FIELDS = new Set([
   'node', 'nodeid', 'nodeids', 'nodepath', 'nodepaths', 'nodeidpath', 'nodeidpaths', 'leafnodeid', 'browsenodeid', 'browsenodeids',
   'categoryid', 'categoryids', 'rootcategoryid', 'subcategoryid', 'productid', 'itemid', 'offerid',
@@ -586,7 +587,8 @@ export function assertNoRawPii(value, label = 'payload', seen = new Set(), field
     for (let i = 0; i < value.length; i++) assertNoRawPii(value[i], `${label}[${i}]`, seen, field);
   } else {
     for (const [key, entry] of Object.entries(value)) {
-      if (detectRawPii(key)) throw new TypeError(`${label} contains an unredacted PII field name.`);
+      const categoryKey = (field === 'leafcategories' || field === 'categorycounts') && BROWSE_NODE_PATH_RE.test(key);
+      if (!categoryKey && detectRawPii(key)) throw new TypeError(`${label} contains an unredacted PII field name.`);
       const keyLower = key.toLowerCase();
       if (SENSITIVE_PII_KEYS.has(keyLower) && entry !== null && entry !== undefined && String(entry).trim() !== '') {
         throw new TypeError(`${label}.${key} carries unredacted PII field (${keyLower}); remove or redact before persisting.`);

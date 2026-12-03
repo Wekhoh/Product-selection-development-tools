@@ -43,7 +43,7 @@ test('recording the foreground form leaves a concurrent Step 5 worker and its ba
         manifest: { investigations: { researching: first } }, providers: {
           step5: async ({ form }) => { background.resolve(); await release.promise; return deepReceipts(form); },
           investigate: async () => { foreground.resolve(); await release.promise; throw new Error('waiting for field receipts'); },
-          review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included'),
+          review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate }),
         } });
       await Promise.all([background.promise, foreground.promise]);
       const batch = () => operator.db.prepare('SELECT worker_token,status,checkpoint_json FROM selection_runs WHERE batch_id=?').get(batchId);
@@ -328,7 +328,7 @@ test('a fast Gate-4 releases a rejected slot while a slow Step 5 remains in flig
             const asin = candidate.screening.reference_price_usd.target_variant_asin;
             const excluded = form.form_id === 'hard-finding';
             const answer = await reviewed(form, dir, asin, excluded ? 'excluded' : 'pending',
-              { findingKind: excluded ? 'wrong_dimensions' : 'sample_confirmation' });
+              { candidate, findingKind: excluded ? 'wrong_dimensions' : 'sample_confirmation' });
             seen.push(form.form_id);
             if (form.form_id === 'spare') replacement.resolve();
             return answer;
@@ -469,7 +469,7 @@ test('Gate 4 sends an unlisted material grade to the sample checklist and only a
         const form = store.getCandidateForm(id);
         Object.assign(candidate, { spec_version: form.spec_version, spec_sha256: form.spec_sha256 });
         const asin = candidate.screening.reference_price_usd.target_variant_asin;
-        const bundle = await reviewed(form, dir, 'peer-' + asin, 'pending', { findingKind: kind });
+        const bundle = await reviewed(form, dir, 'peer-' + asin, 'pending', { candidate, findingKind: kind });
         bundle.rulings = [{ peer_asin: asin, status: 'confirmed_comparable', source: 'unverified-inline', reason: 'Claimed without evidence' }];
         const { candidate: result } = applyCardReview(candidate, bundle, bundle.packet, [], { receiptStoreDir: dir, testHooks: { allowTestDoubleReceipt: true } });
         if (kind === 'sample_confirmation') {
@@ -564,7 +564,7 @@ test('one unspecified reservoir lead derives two saleable specifications across 
       assert.equal(paused.checkpoint.step_id, 'Step5', JSON.stringify(paused));
       const resumed = await runSelectionAgentLoop({ ...options, providers: {
         step5: ({ form }) => deepReceipts(form),
-        review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included'),
+        review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate }),
       } });
       assert.equal(resumed.status, 'complete', JSON.stringify(resumed));
       assert.deepEqual(store.db.prepare('SELECT form_id, card_as_of_date FROM reservoir_items ORDER BY form_id').all().map(r => [r.form_id,r.card_as_of_date]),
@@ -664,7 +664,7 @@ test('a patent collision and an unresolved Astra dispute leave the delivery slot
             if (form.form_id !== 'collision') return deepReceipts(form);
             const image = 'data:image/png;base64,' + TINY_PNG_B64;
             const input = { form_id: form.form_id, spec_sha256: form.spec_sha256, spec_version: form.spec_version,
-              product_label: form.label, target_spec: form.buyer_task, patent_id: 'USD123456S1',
+              product_label: form.label, target_spec: form.buyer_task, patent_id: 'USD123456S1', patent_legal_status: 'active',
               patent_drawing_images: [image], factory_1688_images: [image] };
             return { patents: [taskLine('patent-visual-compare', input, {
               schema_version: 1, contract: 'DesignPatentVisualComparator', form_id: form.form_id,
@@ -678,7 +678,7 @@ test('a patent collision and an unresolved Astra dispute leave the delivery slot
             reviews.push(form.form_id);
             const asin = candidate.screening.reference_price_usd.target_variant_asin;
             return reviewed(form, dir, 'peer-' + asin, 'pending', {
-              findingKind: form.form_id === 'first' ? 'missing_accessory' : 'sample_confirmation',
+              candidate, findingKind: form.form_id === 'first' ? 'missing_accessory' : 'sample_confirmation',
             });
           },
         },
@@ -721,7 +721,7 @@ test('a named recheck of a presented owner drop survives a pause and records the
         manifest: { investigations: { [id]: entry } }, testHooks: { allowTestDoubleReceipt: true },
         providers: {
           step5: ({ form }) => deepReceipts(form),
-          review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included'),
+          review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate }),
         },
       };
       const first = await runSelectionAgentLoop(options);
@@ -948,7 +948,7 @@ test('missing category returns leave the estimate pending and allow the next cla
         testHooks: { allowTestDoubleReceipt: true }, manifest: { investigations: { 'missing-return': gap, 'next-card': next } },
         providers: {
           step5: ({ form }) => { dispatches.push(form.form_id); return deepReceipts(form); },
-          review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included'),
+          review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate }),
         } });
       assert.equal(result.status, 'complete', JSON.stringify(result.checkpoint));
       assert.equal(result.selection_ledger.dispositions.pending_evidence, 1);
@@ -1013,7 +1013,7 @@ test('a low first quote requests a second factory and a missing finalist calibra
         providers: {
           step5: ({ form }) => deepReceipts(form),
           review: ({ form, candidate }) =>
-            reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included'),
+            reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate }),
         },
       });
       assert.equal(resume.status, 'complete', JSON.stringify(resume));
@@ -1261,7 +1261,7 @@ test('Gate-4 accepts inherited-config redteam-review receipts when codex banner 
           step5: ({ form }) => deepReceipts(form),
           review: ({ form, candidate }) =>
             reviewed(form, dir, 'peer-' + candidate.screening.reference_price_usd.target_variant_asin, 'included', {
-              model: null,
+              candidate, model: null,
               stderr: 'OpenAI Codex v0.172.0\n--------\nmodel: gpt-5-mini\nreasoning effort: max\n--------\n',
             }),
         },
@@ -1292,7 +1292,7 @@ test('Gate-4 accepts inherited-config redteam-review receipts when codex banner 
           step5: ({ form }) => deepReceipts(form),
           review: ({ form, candidate }) =>
             reviewed(form, dir, 'peer-' + candidate.screening.reference_price_usd.target_variant_asin, 'included', {
-              model: null,
+              candidate, model: null,
               stderr: 'OpenAI Codex v0.172.0\n--------\nmodel: gpt-6.2-astra\nreasoning effort: max\n--------\n',
             }),
         },

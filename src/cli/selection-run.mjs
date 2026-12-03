@@ -102,6 +102,18 @@ export function formatSelectionBoard(command, board) {
   return '{\n' + fields.join(',\n') + '\n}\n';
 }
 
+export async function withSelectionWorkflowHooks(values, { store, dbPath, assertLiveBudgetPath, testHooks }, execute) {
+  if (!values.enable || values.offline || values['dry-run']) return execute(testHooks?.openaiHooks);
+  assertLiveBudgetPath(dbPath, testHooks);
+  if (!values['credential-file']) throw new Error('启用付费工作流需要 --credential-file。');
+  const ledger = openOpenAiBudgetLedger(store, testHooks?.testLedgerOptions);
+  try {
+    const client = new OpenAiClient({ ...testHooks?.openAiClientOptions, ledger, credentialFile: resolve(values['credential-file']) });
+    return await execute({ workflow: { enabled: true, client, policy: { accountScope: values['account-scope'] } },
+      gate4: { enabled: true, ...(values['codex-bin'] ? { codexBin: values['codex-bin'] } : {}) } });
+  } finally { ledger.close(); }
+}
+
 export async function executeSelectionRun(command, values, { store, dbPath, defaultProfile, receiptDirectory,
   readJsonFileSafe, checkOperatorPayload, assertLiveBudgetPath, enrichBatchFn, testHooks = {} }) {
   const inputPath = values.input && resolve(values.input);
@@ -117,24 +129,14 @@ export async function executeSelectionRun(command, values, { store, dbPath, defa
   }
   const profile = values.profile || !prior?.context_json ? await readJsonFileSafe(values.profile ?? defaultProfile, '评分配置文件') : undefined;
   const frozen = Boolean(values.stop || prior?.dispatch_frozen || (prior && values.limit != null && Number(values.limit) < prior.target));
-  let ledger;
-  try {
-    let hooks = testHooks?.openaiHooks;
-    if (values.enable && !values.offline && !frozen && !prior?.delivery_json) {
-      assertLiveBudgetPath(dbPath, testHooks);
-      if (!values['credential-file']) throw new Error('启用后台付费工作流需要 --credential-file。');
-      ledger = openOpenAiBudgetLedger(store, testHooks?.testLedgerOptions);
-      const client = new OpenAiClient({ ...testHooks?.openAiClientOptions, ledger, credentialFile: resolve(values['credential-file']) });
-      hooks = { workflow: { enabled: true, client, policy: { accountScope: values['account-scope'] } },
-        gate4: { enabled: true, ...(values['codex-bin'] ? { codexBin: values['codex-bin'] } : {}) } };
-    }
-    return await runSelectionAgentLoop({ store, dbPath, profile, manifest, batchId, specBaseDir: inputPath ? dirname(inputPath) : process.cwd(),
+  return withSelectionWorkflowHooks({ ...values, enable: values.enable && !frozen && !prior?.delivery_json },
+    { store, dbPath, assertLiveBudgetPath, testHooks }, hooks =>
+    runSelectionAgentLoop({ store, dbPath, profile, manifest, batchId, specBaseDir: inputPath ? dirname(inputPath) : process.cwd(),
       asOfDate: values['as-of'] ?? manifest.as_of_date, reportDir: values['report-dir'], stopRequested: values.stop,
       takeover: command === 'resume' && (values.run || values['reconcile-crashed']), limit: values.limit == null ? undefined : Number(values.limit),
       maxWaves: values['max-waves'] == null ? undefined : Number(values['max-waves']),
       step5Concurrency: values['step5-concurrency'] == null ? undefined : Number(values['step5-concurrency']),
       serviceTier: values['service-tier'], resumeSurface: values['resume-surface'], enrichBatchFn,
       providers: testHooks?.selectionProviders, openaiHooks: hooks, testHooks,
-      receiptStoreDir: receiptDirectory(values, manifest, inputPath, testHooks) });
-  } finally { ledger?.close(); }
+      receiptStoreDir: receiptDirectory(values, manifest, inputPath, testHooks) }));
 }

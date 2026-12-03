@@ -2,6 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assertNoRawPii, detectRawPii, sanitizeDiagnosticText, scrubLocalUserPaths } from '../src/contracts.mjs';
 
+test('numeric browse-node paths can identify leaf coverage while phone fields and free text stay protected', () => {
+  const digits = ['176', '1234', '5678'].join('');
+  const path = '201:302:' + digits;
+  const audit = { coverage_audit: { leaf_categories: { [path]: 2 }, category_counts: { [path]: 3 } } };
+  assert.doesNotThrow(() => assertNoRawPii(audit));
+  assert.doesNotThrow(() => assertNoRawPii(JSON.stringify(audit)));
+  for (const contact of [{ [digits]: 2 }, { phone: path }, { note: digits }, { note: 'Call ' + path },
+    { supplier_contact: { ['86:' + digits]: 'call' } }, { misc: { [path]: 1 } }, { misc: path }]) {
+    assert.throws(() => assertNoRawPii(contact), /unredacted PII/);
+  }
+});
+
 test('OpenAI resource identifiers survive redaction while a phone in the same message is masked', () => {
   const phone = ['138', '1234', '5678'].join('');
   for (const prefix of ['resp_', 'msg_', 'ws_', 'rs_', 'batch_', 'file_', 'dec_', 'call_', 'req_', 'file-']) {

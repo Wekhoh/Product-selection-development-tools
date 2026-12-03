@@ -474,6 +474,10 @@ function buildCanonicalPacketContent(packet) {
   if (packet.attachment_sha256s !== undefined && packet.attachment_sha256s !== null) {
     content.attachment_sha256s = packet.attachment_sha256s;
   }
+  if (packet.economics_sha256 != null) {
+    if (!HEX_SHA256_RE.test(packet.economics_sha256)) throw new TypeError('Invalid economics_sha256.');
+    content.economics_sha256 = packet.economics_sha256;
+  }
   return content;
 }
 
@@ -721,6 +725,7 @@ export function freezeEvidenceReviewPacket(input) {
   });
 
   const canonicalContent = buildCanonicalPacketContent({
+    economics_sha256: input.economics_sha256,
     schema_version: SCHEMA_VERSION,
     review_id: reviewId,
     instructions,
@@ -762,6 +767,7 @@ export function freezeEvidenceReviewPacket(input) {
   }
 
   const frozenPacket = {
+    ...(canonicalContent.economics_sha256 ? { economics_sha256: canonicalContent.economics_sha256 } : {}),
     schema_version: SCHEMA_VERSION,
     review_id: reviewId,
     packet_sha256: packetSha256,

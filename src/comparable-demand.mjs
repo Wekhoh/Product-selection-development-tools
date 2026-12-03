@@ -6,6 +6,37 @@ export function monthlySales(row) {
   return finite(value) && value >= 0 ? value : null;
 }
 
+function demandPeriod(pages, cardDay) {
+  const windows = new Set(pages.map(page => {
+    const start = page.periodStart ?? page.page?.periodStart;
+    const end = page.periodEnd ?? page.page?.periodEnd;
+    return start && end ? `${start}/${end}` : null;
+  }).filter(Boolean));
+  if (windows.size) return windows.size === 1 ? [...windows][0] : null;
+  if (!cardDay) return null;
+  const end = new Date(`${cardDay}T00:00:00Z`);
+  if (!Number.isFinite(end.getTime())) return null;
+  end.setUTCDate(end.getUTCDate() - 29);
+  return `${end.toISOString().slice(0, 10)}/${cardDay}`;
+}
+
+function archivedSearchWindow(page) {
+  const rows = page.items ?? [];
+  const months = new Set([page.dataMonth, ...rows.map(row => row.dataMonth)].filter(Boolean)
+    .map(month => String(month).replace('-', '')));
+  if (!months.size && ![page, ...rows].some(row => row.dataMode === 'MONTHLY')) return null;
+  const month = [...months][0];
+  let calendarWindow = null;
+  if (months.size === 1 && /^\d{4}(0[1-9]|1[0-2])$/.test(month)) {
+    const start = `${month.slice(0, 4)}-${month.slice(4)}-01`;
+    const end = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(4)), 0)).toISOString().slice(0, 10);
+    calendarWindow = `${start}/${end}`;
+  }
+  const observed = demandPeriod([page], null);
+  const consistent = !months.size || (calendarWindow && (!observed || observed === calendarWindow));
+  return { period: consistent ? observed ?? calendarWindow : null, month };
+}
+
 /**
  * Build a verified comparable demand metric (`#4 purchase_demand_scale`), enforcing:
  *  - `supported: false` when the final page still has `hasMore === true` or intermediate cursors skip a page (M6 #5);
@@ -15,25 +46,31 @@ export function buildVerifiedComparableDemandMetric({
   sort = null,
   pages = [],
   excluded_asins = [],
+  uncertain_asins = [],
   niche = 'Comparable Niche Cohort',
-  period = '2026-10-30/2026-11-28',
+  cardDay = null,
+  period = demandPeriod(pages, cardDay),
   evidence = [],
 } = {}) {
   const normalizedPages = pages;
-  if (normalizedPages.length === 0) {
+  const archivedWindows = pages.map(archivedSearchWindow).filter(Boolean);
+  const currentWindow = demandPeriod([], cardDay);
+  const archived = archivedWindows.find(window => !window.period || window.period !== currentWindow);
+  if (archivedWindows.length && !archived) period = currentWindow;
+  if (normalizedPages.length === 0 || archived) {
     return {
       value: null,
       unit: 'units',
       grain: 'parent_units',
-      window_days: 30,
-      window_basis: 'latest_30_days',
+      window_days: archived ? null : 30,
+      window_basis: archived ? 'monthly_archive' : 'latest_30_days',
       niche: String(niche || 'Comparable Niche Cohort').trim(),
-      period,
+      period: archived ? archived.period ?? archived.month ?? null : period,
       marketplace: 'US',
       coverage_supported: false,
       deduplicated: false,
       supported: false,
-      reason: '缺少类目或主词销量回执。',
+      reason: archived ? '月度归档记录未覆盖本卡的最近 30 天销量。' : '缺少类目或主词销量回执。',
       evidence,
     };
   }
@@ -64,6 +101,8 @@ export function buildVerifiedComparableDemandMetric({
     (meta.hasMore === false || (tail != null && tail < BUSINESS_THRESHOLDS.comparable_demand_tail_stop_monthly_sales));
 
   const excludedSet = new Set(excluded_asins.map(a => String(a || '').trim().toUpperCase()).filter(Boolean));
+  const uncertainSet = new Set(uncertain_asins.map(asin => String(asin).trim().toUpperCase()));
+  const uncertainParents = new Set();
   const bestByParent = new Map();
   const excludedParents = new Set();
   const comparableAsinsByParent = new Map();
@@ -79,12 +118,13 @@ export function buildVerifiedComparableDemandMetric({
       if (!asin) continue;
       const parentKey = String(row?.parent ?? row?.parentAsin ?? row?.parent_asin ?? asin).trim().toUpperCase() || asin;
       const units = monthlySales(row);
-      if (units == null) unmeasuredParents.add(parentKey);
       if (excludedSet.has(asin)) {
         excludedParents.add(parentKey);
         excludedUnits = units != null && excludedUnits != null ? excludedUnits + units : null;
         continue;
       }
+      if (units == null) unmeasuredParents.add(parentKey);
+      if (uncertainSet.has(asin)) uncertainParents.add(parentKey);
       if (row?.monthlySalesScope === 'representative_variant' && parentKey !== asin) {
         repScopeMultiParents.add(parentKey);
       }
@@ -110,7 +150,7 @@ export function buildVerifiedComparableDemandMetric({
     const isRepMulti = repScopeMultiParents.has(parentKey);
     const totalVars = variationsByParent.get(parentKey) ?? null;
     const compCount = comparableAsinsByParent.get(parentKey)?.size ?? 0;
-    const allVariantsComparable = !hasExcludedSibling &&
+    const allVariantsComparable = !hasExcludedSibling && !uncertainParents.has(parentKey) &&
       (!isRepMulti || (Number.isInteger(totalVars) && totalVars >= 1 && compCount >= totalVars));
     if (allVariantsComparable) {
       lowSum += units;

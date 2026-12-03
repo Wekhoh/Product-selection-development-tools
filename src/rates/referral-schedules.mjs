@@ -56,6 +56,12 @@ export function buildOutOfTableLookupDirective({ reason = '', fee_category = nul
 }
 
 const SUPPLEMENTAL_OUT_OF_TABLE_RULES_2027 = new Map();
+// Amazon US published flat categories used in normal selection. Other categories can carry
+// a dated, SP-API-verified flat or tiered rule from the existing rate-lookup workflow.
+export const PUBLISHED_SELECTION_REFERRALS = Object.freeze({
+  'Tools and Home Improvement': 0.15,
+  'Home and Kitchen': 0.15,
+});
 const OFFICIAL_AMAZON_SOURCE_RE = /^https:\/\/(?:[a-z0-9-]+\.)?(?:sellercentral|sell|advertising|developer-docs)\.amazon\.[a-z.]+\/\S+/i;
 
 export function referralAtPublishedPrice(schedule, price) {

@@ -28,6 +28,9 @@ import {
   runPhase2Batch,
 } from '../src/pipeline.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
+import { ingestTrialSpecification } from '../src/raw-ingest.mjs';
+import { buildCanonicalEvergreenScenario2027 } from '../src/evergreen-scenario.mjs';
+import { makeSpApiCatalogItem, makeSpApiFeesEstimate } from './helpers/stage4-fixtures.mjs';
 import { FBA_2027_METADATA, getFba2027RateTableSnapshot } from '../src/fba-calculator.mjs';
 import {
   DEFAULT_R59_UI_READBACK,
@@ -40,6 +43,84 @@ const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.jso
 
 const withTempDir = fn => _withTempDir('phase2-test-', fn);
 const withTempDirAsync = fn => _withTempDirAsync('phase2-test-', fn);
+
+function readCalibrationTrial(dir, originals, { inline, store, discoveryReceipts, feeCategory = 'Home and Kitchen' } = {}) {
+  const asin = 'B0SYNFEES1';
+  const files = { 'peer.json': { items: [{ asin, price: 40 }] }, ...originals };
+  for (const [name, row] of Object.entries(files)) writeFileSync(join(dir, name), JSON.stringify(row));
+  const quote = buildCanonicalEvergreenScenario2027({ id: 'test-set', price_usd: 40, target_variant_asin: asin,
+    pkg: { length_in: 9, width_in: 6, height_in: 2, unit_weight_lb: 1 }, quote_id: 'supplier', fee_category: feeCategory,
+    goods_cny_per_unit: 24, fx_cny_per_usd: 7, return_ratio: 0.03 });
+  const candidate = { id: 'fee-calibration-trial', form: 'Test fixture', label: 'Test fixture',
+    screening: { reference_price_usd: { value: 40, target_variant_asin: asin } },
+    economics: { saleable_unit: quote.saleable_unit, scenarios: [quote] } };
+  return ingestTrialSpecification({ profile_revision: 59, as_of_date: '2026-12-03', raw_receipt_files: Object.keys(files),
+    discovery_source_receipts: discoveryReceipts, candidates: [{ candidate, sp_api_calibration_inputs: inline }] },
+  profile, { baseDir: dir, selectionStore: store, allowSyntheticWithoutReceipts: true, score: false }).batch.candidates[0];
+}
+
+test('a standalone empty restriction response needs the target ASIN in the receipt or original request', () => {
+  withTempDir(dir => {
+    const asin = 'B0SYNFEES1';
+    const original = { restrictions: [] };
+    const files = { 'restricted.json': original };
+    const fee = makeSpApiFeesEstimate({ asin, priceUsd: 40, referralUsd: 3.2, fbaUsd: 4 });
+    files['fees.json'] = fee;
+    const scope = result => result.sp_api_calibration?.restrictions?.restriction_scope ?? null;
+    assert.equal(scope(readCalibrationTrial(dir, files)), null);
+    assert.equal(scope(readCalibrationTrial(dir, files, { inline: { restrictionsRaw: original } })), null);
+    assert.equal(scope(readCalibrationTrial(dir, files, { inline: { asin: 'B0SYNOTHER', restrictionsRaw: original } })), null);
+    assert.equal(scope(readCalibrationTrial(dir, files, { inline: { asin, restrictionsRaw: original } })), 'clear');
+    const request = { provider: 'sp_api', marketplace: 'US', tool_name: 'sp_api_read_only', attempt_id: 'sp-original',
+      raw_artifact_path: 'restricted.json', payload_sha256: sha256Hex(JSON.stringify(original)), observation_cutoff_date: '2026-12-03',
+      params: { endpoint: 'listingsRestrictions_getListingsRestrictions', parameters: { asin } } };
+    assert.equal(scope(readCalibrationTrial(dir, files, { discoveryReceipts: [request] })), 'clear');
+    assert.equal(scope(readCalibrationTrial(dir, files, { discoveryReceipts: [{ ...request, payload_sha256: '0'.repeat(64) }] })), null);
+    const store = openSelectionStore(':memory:');
+    try {
+      store.recordHistoricalAttempt({ ...request, status: 'completed' });
+      assert.equal(scope(readCalibrationTrial(dir, files, { store })), 'clear');
+    } finally { store.close(); }
+  });
+});
+
+test('target-bound native Catalog, Fees and Restrictions originals supersede stale inline calibration', () => {
+  withTempDir(dir => {
+    const asin = 'B0SYNFEES1';
+    const catalog = weight => makeSpApiCatalogItem({ asin, length: 9, width: 6, height: 2, weight });
+    const fees = referralUsd => makeSpApiFeesEstimate({ asin, priceUsd: 40, referralUsd, fbaUsd: 4 });
+    const rest = { asin, restrictions: [{ reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'This product is prohibited.' }] }] };
+    const result = readCalibrationTrial(dir, { 'cat.json': catalog(3), 'fees.json': fees(6), 'rest.json': rest }, {
+      inline: { asin, catalogItemRaw: catalog(1), feesEstimateRaw: fees(3.2), restrictionsRaw: { restrictions: [] } },
+    }).sp_api_calibration;
+    assert.equal(result.restrictions.restriction_scope, 'hard_category_ban');
+    assert.equal(result.official_pkg.unit_weight_lb, 3);
+    assert.equal(result.fee_calibration.referral_fee_usd, 6);
+  });
+});
+
+test('white-label referral rules follow the scenario fee category even for the same comparable ASIN', () => {
+  withTempDir(dir => {
+    const asin = 'B0SYNFEES1';
+    const fee = makeSpApiFeesEstimate({ asin, priceUsd: 40, referralUsd: 3.2, fbaUsd: 4 });
+    const registration = feeCategory => ({ ok: true, command: 'rate-lookup', mode: 'verified_rule_registered',
+      rule: { fee_category: feeCategory, comparable_asin: asin, sp_api_verified: true,
+        official_source_url: 'https://sell.amazon.com/pricing', effective_from: '2027-02-01',
+        referral_schedule: { type: 'flat', rate: 0.08, minimum_fee_usd: 0.30 } } });
+    const files = { 'fees.json': fee, 'rule.json': registration('Consumer Electronics') };
+    const rate = (feeCategory, records) => {
+      const result = readCalibrationTrial(dir, records, { feeCategory });
+      const scenario = result.economics.scenarios[0];
+      assert.ok(scenario.cost_ledger, JSON.stringify(scenario));
+      return scenario.cost_ledger.referral_terms.referral_fraction;
+    };
+    assert.equal(rate('Home & Kitchen', files), 0.15);
+    assert.equal(rate('Consumer Electronics', files), 0.08);
+    files['rule.json'] = registration('Home and Kitchen');
+    files['rule.json'].rule.referral_schedule.rate = 0.16;
+    assert.equal(rate('Home & Kitchen', files), 0.16);
+  });
+});
 
 test('redteam-review on a new current spec reports missing eligibility evidence without a successful skip receipt', async () => {
   await withTempDirAsync(async dir => {

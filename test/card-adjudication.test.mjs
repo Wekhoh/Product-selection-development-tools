@@ -3,12 +3,110 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { openSelectionStore } from '../src/store.mjs';
+import { prepareLiveBatch } from '../src/live-assembly.mjs';
+import { readSelectionEvidence } from '../src/selection-evidence.mjs';
+import { scoreCandidate } from '../src/scoring.mjs';
 import { completedInvestigation, day, deepReceipts, investigation, observedFactoryPrice, storeLead, taskLine } from './helpers/card-receipts.mjs';
 import { bindQuoteEvidence } from './helpers/selection-evidence.mjs';
-import { runCliMem, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { loadR59Profile, runCliMem, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const id = 'synthetic-parity-card';
 const profile = 'docs/design/reference-profile.r59.draft.json';
+
+test('a routine coupon stays in the realized price band and the pre-coupon FBA price survives raw card assembly', async () => {
+  await withTempDirAsync('routine-keepa-coupon-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const asin = 'B0SYNPEER1';
+      for (const price of [50, 52]) {
+        const net = Number((price * 0.9).toFixed(2));
+        const entry = investigation(store, dir, 'regular-' + price, { items: [
+          { asin, price, coupon: '10%', monthlySales: 100, availableDate: '2023-01-01' },
+        ] });
+        const keepaFile = join(dir, 'keepa-' + asin + '.json');
+        const keepa = JSON.parse(readFileSync(keepaFile));
+        keepa.keepa_trend.series.couponHistory = keepa.keepa_trend.ts.map(() => '10%');
+        writeFileSync(keepaFile, JSON.stringify(keepa));
+        const result = prepareLiveBatch({ store, spec: { as_of_date: day, candidates: [entry] },
+          specBaseDir: dir, profile: loadR59Profile(), deferReview: true });
+        const card = result.boundBatch.candidates[0];
+        const peer = card.price_band_analysis.mainstream_pool[0];
+        assert.deepEqual([peer.list_price_usd, peer.net_price_usd, card.screening.reference_price_usd.value],
+          [price, net, net]);
+        const ledger = card.economics.scenarios[0].cost_ledger;
+        assert.deepEqual([ledger.list_price_usd, ledger.net_effective_price_usd], [price, net]);
+        assert.equal(card.selection_checks.price_band, true);
+      }
+    } finally { store.close(); }
+  });
+});
+
+test('a signed review anomaly excludes a young peer only while the current review count still agrees', async () => {
+  await withTempDirAsync('current-review-judgment-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const asin = 'B0SYNPEER1';
+      const entry = investigation(store, dir, 'current-reviews', { items: [
+        { asin, price: 40, reviewCount: 120, monthlySales: 100, availableDate: '2026-11-01' },
+      ] });
+      const form = store.getCandidateForm('current-reviews');
+      function read(reviewCount) {
+        const facts = { observed_price_usd: 40, keepa_high_usd: 40, keepa_low_usd: 40, review_count: reviewCount,
+          keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: null };
+        entry.selection_evidence.market_observation = taskLine('market-observation', { form_id: form.form_id,
+          buyer_task: form.buyer_task, spec_version: form.spec_version, spec_sha256: form.spec_sha256, peers: [{ asin, ...facts }] }, {
+          contract: 'MarketObservationJudge', schema_version: 1, form_id: form.form_id, market_summary_zh: '评数有拆并迹象。',
+          peer_observations: [{ asin, mandatory_facts: facts, qualitative_judgment: {
+            bucket: 'review_anomaly_watch', include_in_primary_band: false, keep_in_observation_bar: true,
+            reason_zh: '经核实有老评合并迹象。' } }] });
+        return readSelectionEvidence(entry, form, dir, day);
+      }
+      const current = read(120);
+      assert.equal(current.marketObservationResult.observed_out_of_band_peers[0].bucket, 'review_anomaly_watch');
+      const old = read(12);
+      assert.deepEqual([current.cohort.members[0].status, old.marketObservationResult !== null, old.cohort.members[0].status],
+        ['excluded', false, 'qualified']);
+    } finally { store.close(); }
+  });
+});
+
+test('only attributed written reviews can establish that a young matched variant carries pre-launch reviews', async () => {
+  await withTempDirAsync('variant-prelaunch-reviews-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const asin = 'B0SYNPEER1', sibling = 'B0SYNSIB01', parent = 'B0SYNFAM01';
+      const entry = investigation(store, dir, 'dated-reviews', { items: [
+        { asin, parent, price: 40, reviewCount: 12, monthlySales: 100, availableDate: '2026-11-01', target_sku_tokens: ['blue'] },
+      ] });
+      const form = store.getCandidateForm('dated-reviews');
+      entry.raw_receipt_files.push('written.json');
+      const read = extra => {
+        const rows = [
+          { reviewId: 'sister', childAsin: sibling, skus: ['red'], date: '2026-10-15', content: 'Works well.' },
+          { reviewId: 'other', asin: sibling, sku_verified: true, skus: ['blue'], date: '2026-10-15', content: 'Different pack.' },
+          { reviewId: 'unknown', date: '2026-10-15', content: 'Parent review.' },
+          { reviewId: 'stars', skus: ['blue'], date: '2026-10-12', star: 5 },
+          { reviewId: 'new', skus: ['blue'], date: '2026-11-01', content: 'Matches the description.' }, ...extra,
+        ];
+        writeFileSync(join(dir, 'written.json'), JSON.stringify({ asin, parentAsin: parent, reviews: rows }));
+        return readSelectionEvidence(entry, form, dir, day).cohort;
+      };
+      assert.equal(read([]).members[0].status, 'qualified');
+      for (const attribution of [{ childAsin: asin }, { skus: ['blue'] }, { variant_sku: 'blue', sku_verified: true }]) {
+        const cohort = read([{ reviewId: 'old', date: '2026-10-15', content: 'Sturdy.', ...attribution }]);
+        assert.equal(cohort.members[0].status, 'excluded');
+        assert.ok(cohort.members[0].evidence.includes('written.json'));
+        const profile = loadR59Profile();
+        const card = prepareLiveBatch({ store, spec: { as_of_date: day, candidates: [entry] },
+          specBaseDir: dir, profile, deferReview: true }).boundBatch.candidates[0];
+        const score = scoreCandidate(card, profile);
+        for (const id of ['low_rating_sales_performance', 'natural_visibility_development']) {
+          assert.equal(score.items.find(item => item.id === id).score, 0);
+        }
+      }
+    } finally { store.close(); }
+  });
+});
 
 async function makeInput(dir, evidenceOptions = {}) {
   const setup = openSelectionStore(':memory:');
@@ -71,6 +169,7 @@ async function runEntrypoints(dir, entry, originalQuery = null) {
     const path = join(report, 'result.json');
     outcomes.set(command, {
       candidate: existsSync(path) ? JSON.parse(readFileSync(path)).candidates.find(candidate => candidate.candidate_id === id) : null,
+      state,
       failure: run.code === 0 ? state.checkpoint?.reason : run.stderr,
     });
   }
@@ -94,7 +193,7 @@ function facts(candidate) {
 function patentComparison(entry, verdict, offer) {
   const { form_id, spec_version, spec_sha256 } = entry.step5_receipts['rights-prescreen'].input;
   const image = 'data:image/png;base64,' + TINY_PNG_B64;
-  const input = { form_id, spec_version, spec_sha256, patent_id: 'USD123456S1', target_spec: entry.form.buyer_task,
+  const input = { form_id, spec_version, spec_sha256, patent_id: 'USD123456S1', patent_legal_status: 'active', target_spec: entry.form.buyer_task,
     product_label: entry.form.label, patent_drawing_images: [image], factory_1688_images: [image], factory_offer_id: offer };
   const collision = verdict === 'high_similarity_eliminate';
   return taskLine('patent-visual-compare', input, {
@@ -169,7 +268,7 @@ test('a published private batch cannot re-export a changed fact using its origin
   });
 });
 
-test('all four entrypoints hold an unrelated return rate, a sales-ranked small category and a quote missing its checkout image', async () => {
+test('the four entrypoints reject foreign returns and incomplete quotes and use vertical evidence independently of a sales-ranked table', async () => {
   await withTempDirAsync('card-holds-', async root => {
     for (const [reason, options] of [
       ['foreign-category', { returnLeafNode: '999999' }],
@@ -180,16 +279,23 @@ test('all four entrypoints hold an unrelated return rate, a sales-ranked small c
       mkdirSync(dir);
       const entry = await makeInput(dir, options);
       if (reason === 'missing-settlement') delete entry.quotes_1688[0].redacted_screenshot_path;
-      for (const [name, { candidate, failure }] of await runEntrypoints(dir, entry)) {
+      for (const [name, { candidate, failure, state }] of await runEntrypoints(dir, entry)) {
         const label = name + ' for ' + reason;
+        if (reason === 'missing-settlement' && name === 'selection-agent-loop') {
+          assert.equal(candidate, null, label);
+          assert.equal(state.status, 'paused', label);
+          assert.equal(state.checkpoint.step_id, 'next_complete_factory', label);
+          continue;
+        }
         assert.ok(candidate, label + ': ' + failure);
-        assert.equal(candidate.qualification.counts_toward_target, false, label);
-        assert.equal(candidate.effective_disposition, 'pending_evidence', label);
         assert.equal(candidate.target_leaf_node, '111111', label);
         if (reason === 'sales-ranking') {
           assert.equal(candidate.complete_leaf_count, null, label);
+          assert.equal(candidate.qualification.counts_toward_target, true, label);
           assert.ok(facts(candidate).margin?.[0] >= 0.30, label);
         } else {
+          assert.equal(candidate.qualification.counts_toward_target, false, label);
+          assert.equal(candidate.effective_disposition, 'pending_evidence', label);
           assert.equal(candidate.complete_leaf_count, 1, label);
           assert.equal(facts(candidate).margin, null, label);
         }

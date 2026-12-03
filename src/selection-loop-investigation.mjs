@@ -3,21 +3,23 @@ import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
 import { reservoirPhysicalIdentity, sameSpecification, specificationSha256 } from './candidate-specification.mjs';
 import { prepareLiveBatch } from './live-assembly.mjs';
 import { scoreCandidate } from './scoring.mjs';
-import { applyCardReview, dispatchMissingCardStep5 } from './selection-review.mjs';
+import { applyCardReview, dispatchMissingCardStep5, historicalPhysicalRulings } from './selection-review.mjs';
 import { readHandoff } from './selection-loop-intake.mjs';
 import { factorySearchState } from './sourcing-factories.mjs';
-import { canonicalJson } from './utils/objects.mjs';
+import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { readSelectionWorkflowLine } from './selection-evidence.mjs';
 import { SelectionRunJournal } from './selection-loop-journal.mjs';
 import { applyPeerComparabilityRulings } from './peer-comparability-rulings.mjs';
 
-export function mergeCardObservation(entry, incoming) {
+export function mergeCardObservation(entry, incoming, { replaceLeafRanking = false } = {}) {
   if (!entry) return incoming;
   const next = { ...entry, ...incoming };
   for (const key of ['selection_evidence','demand_pages','step5_receipts']) {
     if (incoming[key] && typeof incoming[key] === 'object') next[key] = { ...entry[key], ...incoming[key] };
   }
-  for (const key of ['raw_receipt_files','discovery_source_receipts','quotes_1688']) {
+  const collections = ['raw_receipt_files', 'discovery_source_receipts', 'quotes_1688'];
+  if (!replaceLeafRanking) collections.push('q31_page_files', 'q31_companion_files');
+  for (const key of collections) {
     if (!incoming[key]) continue;
     const values = new Map();
     for (const value of [...(entry[key] ?? []), ...incoming[key]]) {
@@ -50,16 +52,32 @@ function selectedPeriod(score) {
   );
 }
 
-function needsNextFactory({ margins, factories, score }) {
-  return margins?.[0] < BUSINESS_THRESHOLDS.pre_ad_margin_floor && factories.needs_another_before_cost_kill &&
+function needsNextFactory({ margins, factories, score, quotes }) {
+  if (!factories.needs_another_before_cost_kill || score.effective_disposition === 'private_mold_reserved') return false;
+  const attemptedWithoutCompleteQuote = quotes.length > 0 && factories.checked_factory_quotes_count === 0;
+  return (attemptedWithoutCompleteQuote || margins?.[0] < BUSINESS_THRESHOLDS.pre_ad_margin_floor) &&
     !selectedPeriod(score).screening?.conditions?.some(condition =>
       condition.id !== 'margin' && ['fail', 'defer'].includes(condition.status));
 }
 
 function makePrepared(entry, context) {
+  const history = entry.gate4_history ?? [];
+  const rulings = [];
   const prepared = prepareLiveBatch({
     ...context,
     deferReview: true,
+    readGate4FeeAmendments(form) {
+      const identity = { id: form.form_id, spec_version: form.spec_version, spec_sha256: form.spec_sha256 };
+      const amendments = [];
+      for (const prior of history) {
+        rulings.push(...historicalPhysicalRulings(identity, prior, context));
+        if (prior.fee_amendment && prior.envelope.review.subjects.some(subject =>
+          subject.finding_kind === 'incorrect_price_or_margin' && gate4SubjectAction(subject) === 'recompute')) {
+          amendments.push(prior.fee_amendment);
+        }
+      }
+      return amendments;
+    },
     spec: {
       candidates: [entry],
       discovery_source_receipts: entry.discovery_source_receipts ?? [],
@@ -71,7 +89,8 @@ function makePrepared(entry, context) {
       batch_completed_at: context.journal.completedAt ?? context.store._now(),
     },
   });
-  return replayGate4Findings(prepared, entry, context);
+  if (rulings.length) prepared.boundBatch.candidates[0] = applyPeerComparabilityRulings(prepared.boundBatch.candidates[0], rulings);
+  return prepared;
 }
 
 function validateClaimEntry(entry, claim) {
@@ -123,7 +142,8 @@ function decidedForm(entry, claim, { store, journal, asOfDate }, saved) {
 }
 
 function earlyObservation(entry, claim, context) {
-  if (entry.raw_receipt_files?.length || entry.demand_pages?.page_files?.length || entry.q31_page_file) return null;
+  if (entry.raw_receipt_files?.length || entry.demand_pages?.page_files?.length ||
+      entry.q31_page_file || entry.q31_page_files?.length) return null;
   const { formId, links } = validateClaimEntry(entry, claim);
   const form = entry.form ? context.store.upsertCandidateForm(entry.form, { preserveExisting: true }).form :
     context.store.getCandidateForm(formId);
@@ -344,12 +364,13 @@ export async function investigate(claim, options, cursor) {
     const addition = providers.nextFactory
       ? await providers.nextFactory({ ...providerContext, claim, form, entry: observed.entry, factories: observed.factories })
       : providers.observe ? await observe(cursor.stepId, observed.entry) : followups.shift();
-    if (!addition) throw new Error('首家未稳过 30%，等待下一家齐套源头厂或已核实的孤品穷尽回执。');
+    if (!addition) throw new Error('等待下一家齐套源头厂的完整报价或已核实的穷尽回执。');
     journal.assertOwner();
     const received = readHandoff(addition, specBaseDir, cursor.stepId);
     const updated = inspectEvidence(mergeNextFactory(observed.entry, received), claim, options);
-    journal.progress(claim, 'adjudicate', { entry: updated.entry, sourceDir: specBaseDir });
-    if (updated.factories.needs_another_before_cost_kill &&
+    journal.progress(claim, needsNextFactory(updated) ? 'next_complete_factory' : 'adjudicate',
+      { entry: updated.entry, sourceDir: specBaseDir });
+    if (needsNextFactory(updated) && updated.quotes.length <= observed.quotes.length &&
         updated.factories.checked_factory_quotes_count <= observed.factories.checked_factory_quotes_count) {
       throw new Error('下一家工厂回执缺少新的有效报价或已核实的穷尽证据。');
     }
@@ -397,30 +418,13 @@ export async function investigate(claim, options, cursor) {
   return completeResearch(claim, options, cursor, observed);
 }
 
-// An old review can establish a physical mismatch for a specific peer. It
-// cannot certify the new cost ledger or remove that peer for an arithmetic error.
-function replayGate4Findings(prepared, entry, options) {
-  let candidate = prepared.boundBatch.candidates[0];
-  for (const prior of entry.gate4_history ?? []) {
-    const identity = { id: candidate.id, spec_version: candidate.spec_version, spec_sha256: candidate.spec_sha256 };
-    const verified = applyCardReview(identity, prior.envelope, prior.packet, prior.attachment_sha256s, options).candidate;
-    const physicalSubjects = new Set(verified.evidence_review.review.subjects.filter(subject =>
-      gate4SubjectAction(subject) === 'recompute' && subject.finding_kind !== 'incorrect_price_or_margin'
-    ).map(subject => subject.subject_id));
-    const rulings = verified.peer_comparability_rulings?.filter(ruling => physicalSubjects.has(ruling.subject_id));
-    if (rulings?.length) candidate = applyPeerComparabilityRulings(candidate, rulings);
-  }
-  prepared.boundBatch.candidates[0] = candidate;
-  return prepared;
-}
-
 function correctedOriginals(entry, form, corrections) {
   if (corrections?.form_id !== form.form_id || corrections.spec_version !== form.spec_version ||
       corrections.spec_sha256 !== form.spec_sha256) return null;
   // Only inputs that the original card verifier consumes can amend a finding.
   const originals = {};
   for (const field of ['raw_receipt_files', 'quotes_1688', 'selection_evidence', 'demand_pages',
-    'q31_page_file', 'sp_api_calibration_inputs']) {
+    'q31_page_file', 'q31_page_files', 'q31_companion_files', 'sp_api_calibration_inputs']) {
     if (corrections[field] != null) originals[field] = corrections[field];
   }
   if (originals.sp_api_calibration_inputs) {
@@ -440,13 +444,18 @@ function routeGate4Finding({ reviewed, review, claim, observed, options, already
   const { gate4_receipt, evidence_review_packet, evidence_review_packet_file, evidence_review_attachment_files, ...source } = entry;
   const original = { ...source, gate4_history: history };
   const corrections = correctedOriginals(entry, form, reviewed.receipt.corrections);
-  const amended = corrections ? mergeCardObservation(original, corrections) : original;
+  const amended = corrections ? mergeCardObservation(original, corrections, { replaceLeafRanking: true }) : original;
   const findings = review.candidate.evidence_review.review.subjects.filter(subject => gate4SubjectAction(subject) === 'recompute');
   const priceFinding = findings.some(subject => subject.finding_kind === 'incorrect_price_or_margin');
   // Attaching an arithmetic finding may suspend its ASIN. The comparison needs
   // the original invoice/fee basis before that suspension, on the same peers.
   const originalMargin = priceFinding && corrections && (alreadyAttached || findings.length > 1)
     ? inspectEvidence(original, claim, options).margins : observed.margins;
+  const proposed = corrections?.sp_api_calibration_inputs?.feesEstimateRaw;
+  const superseded = observed.candidate.sp_api_calibration?.fee_receipt_sha256s;
+  if (priceFinding && proposed && corrections.raw_receipt_files?.length && superseded?.length) {
+    archive.fee_amendment = { superseded, replacement: sha256Hex(canonicalJson(proposed)), files: corrections.raw_receipt_files };
+  }
   const rebuilt = inspectEvidence(amended, claim, options);
   const { candidate, factories, margins } = rebuilt;
   let score = rebuilt.score;

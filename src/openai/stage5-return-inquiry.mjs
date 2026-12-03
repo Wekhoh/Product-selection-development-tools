@@ -16,6 +16,7 @@ import { deepFreeze, isPlainObject, assertPlainObject } from '../utils/objects.m
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 import { assertNonemptyString, assertNoRawPii, containsRawEmail, containsSecretToken } from '../contracts.mjs';
 import { extractStructuredResponsePayload } from './response-envelope.mjs';
+import { bindNativeReviewVariant } from '../provider-guards.mjs';
 
 const MAX_PACKAGE_RESCUE_MM = BUSINESS_THRESHOLDS.borderline_package_rescue_max_mm;
 const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
@@ -98,7 +99,7 @@ const FORBIDDEN_STAGE5_MATH_KEYS = new Set([
   'cause_probability',
 ]);
 
-function redactThirdPartyTextPii(raw) {
+export function redactThirdPartyTextPii(raw) {
   if (typeof raw !== 'string' || !raw) return '';
   return raw
     .replace(US_PHONE_GLOBAL_RE, '[REDACTED_PHONE]')
@@ -355,9 +356,10 @@ export function normalizeReturnCauseInput(input, { requireSpec = false } = {}) {
 
   const reviews = [];
   for (let i = 0; i < rawReviews.length; i += 1) {
-    const r = rawReviews[i];
-    if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
-    const reviewId = String(r.review_id ?? r.reviewId ?? r.id ?? '').trim();
+    const raw = rawReviews[i];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const r = bindNativeReviewVariant(raw, targetVariantSku, targetVariantAsin, input.target_sku_tokens);
+    const reviewId = String(r.reviewId ?? r.review_id ?? r.id ?? '').trim();
     const stars = firstValidStarRating(r.stars, r.star, r.rating);
     const variantSku = typeof r.variant_sku === 'string' && r.variant_sku.trim()
       ? r.variant_sku.trim()
@@ -956,6 +958,7 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null) {
       summary_zh: finalSummaryZh,
       causes: payload.causes.map((c, idx) => ({
         ...c,
+        claim_basis: normalizedCauses[idx].claim_basis,
         citations: normalizedCauses[idx].citations,
       })),
     },
@@ -1100,7 +1103,8 @@ export function resolvePackageCompressionTriggered(input) {
 function mentionsUnnegatedFirstOrder(text) {
   for (const m of text.matchAll(FIRST_ORDER_TOKEN_RE)) {
     const prefix = text.slice(Math.max(0, m.index - 18), m.index);
-    if (!NEGATED_PREFIX_RE.test(prefix)) return true;
+    const remainder = text.slice(m.index + m[0].length);
+    if (!NEGATED_PREFIX_RE.test(prefix) && !/^(?:优惠(?:价)?|立减|折扣|价)?\s*(?:不用|不算|不要|不计|不采用|不考虑)/.test(remainder)) return true;
   }
   return false;
 }
@@ -1316,6 +1320,10 @@ export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null
   }
   if (mentionsUnnegatedFreightExcluded(quoteQuestion)) {
     throw new TypeError('FactoryInquiryChecklist1688 slot 2 must request freight-included Shenzhen pricing, NOT freight-excluded quotes ("运费另算/不含运").');
+  }
+  if (![/\b100\b|一百|壹佰/, /\b300\b|三百|叁佰/, /深圳/, /含运|包邮|包运|连运费|带运费|含国内运费/,
+    /交期|发货|工期|交货|货期|齐货|交付|生产周期|出厂/].every(requirement => requirement.test(quoteQuestion))) {
+    throw new TypeError('1688 问厂第 2 句需要明确 100 套和 300 套到深圳的含运报价及交期。');
   }
 
   const slot4Compression = normalizedItems[3].includes_package_compression_check;

@@ -8,7 +8,7 @@ import { readCardArtifact } from '../src/selection-artifacts.mjs';
 import { recordSelectionCardStep } from '../src/selection-loop-investigation.mjs';
 import { completedInvestigation, day, deepReceipts, investigation, observedFactoryPrice, reviewed, storeLead } from './helpers/card-receipts.mjs';
 import { loadR59Profile, makeSpApiFeesEstimate, runCliMem, withTempDirAsync } from './helpers/test-fixtures.mjs';
-import { selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
 
 test('lowering a batch limit carries a signed unshown card into the next delivery without another lookup', async () => {
   await withTempDirAsync('selection-unshown-', async dir => {
@@ -54,6 +54,44 @@ test('lowering a batch limit carries a signed unshown card into the next deliver
       assert.deepEqual(signatures.map(row => row.presentation_count), [1, 1, 1]);
       assert.equal(signatures.find(row => row.form_id === ids[2]).astra_review_id, investigations[ids[2]].evidence_review_packet.review_id);
     } finally { store.close(); }
+  });
+});
+
+test('manual observations and automatic investigation both continue past an unverified factory', async () => {
+  await withTempDirAsync('factory-progress-', async dir => {
+    for (const [route, status] of [['manual', 'pending'], ['automatic', 'rejected_spec']]) {
+      const store = openSelectionStore(':memory:');
+      try {
+        const id = 'unverified-' + route;
+        const entry = investigation(store, dir, id);
+        const form = store.getCandidateForm(id);
+        const first = entry.quotes_1688[0];
+        entry.quotes_1688 = [status === 'pending' ? { ...first, redacted_screenshot_path: null } :
+          bindQuoteEvidence(first, form, { baseDir: dir, verdict: 'mismatch', gaps: ['规格尺寸不符'] })];
+        const { reservoir_id: reservoirId } = storeLead(store, id);
+        const options = { store, batchId: id, reportDir: join(dir, id), asOfDate: day, specBaseDir: dir,
+          profile: loadR59Profile(), limit: 1, maxWaves: 0 };
+        if (route === 'manual') {
+          await runSelectionAgentLoop(options);
+          assert.equal(recordSelectionCardStep(store, { batchId: id, reservoirId, sourceDir: dir,
+            step: 'investigate', fragment: entry }).next_action, 'next_complete_factory');
+        } else {
+          await runSelectionAgentLoop({ ...options, manifest: { investigations: { [id]: entry } } });
+        }
+        const card = () => store.db.prepare('SELECT next_action,disposition FROM selection_run_cards WHERE batch_id=?').get(id);
+        assert.equal(store.getQuotesForForm(id)[0].quote_status, status);
+        assert.equal(card().next_action, 'next_complete_factory');
+        assert.equal(card().disposition, null);
+        let calls = 0;
+        await runSelectionAgentLoop({ ...options, providers: { nextFactory() {
+          calls++;
+          return { quotes_1688: [observedFactoryPrice(first, form, dir, 'complete-' + route, first.unit_price_cny)] };
+        } } });
+        assert.equal(calls, 1);
+        assert.ok(store.getQuotesForForm(id).some(row => row.quote_status === 'verified'));
+        assert.equal(card().next_action, 'Step5');
+      } finally { store.close(); }
+    }
   });
 });
 
@@ -103,7 +141,7 @@ async function runCorrection(dir, { secondPrice, feeRate, secondInFile = false, 
     let factoryCalls = 0;
     const reviews = [];
     if (savedReview) {
-      const signed = await reviewed(form, dir, old.asin, 'pending', { findingKind: 'incorrect_price_or_margin' });
+      const signed = await reviewed(form, dir, old.asin, 'pending', { entry, findingKind: 'incorrect_price_or_margin' });
       entry.gate4_receipt = { envelope: signed.envelope, corrections };
       entry.evidence_review_packet = signed.packet;
       reviews.push({ sha: signed.envelope.receipt_sha256 });
@@ -129,7 +167,7 @@ async function runCorrection(dir, { secondPrice, feeRate, secondInFile = false, 
           const first = !reviews.length;
           const disposition = first ? (findingKind === 'wrong_dimensions' ? 'excluded' : 'pending') : 'included';
           const answer = await reviewed(form, dir, first ? old.asin : 'peer-' + old.asin,
-            disposition, { findingKind: first ? findingKind : 'none' });
+            disposition, { candidate, findingKind: first ? findingKind : 'none' });
           assert.ok(candidate.sp_api_calibration?.finalist_calibration_complete);
           reviews.push({ sha: answer.envelope.receipt_sha256, margin: score.diagnostics.economics.margin_range });
           return first ? { ...answer, corrections } : answer;
@@ -237,7 +275,7 @@ test('operator-recorded Gate-4 amendments use the same second-factory checkpoint
         testHooks, manifest: { investigations: { [id]: entry } } });
       assert.equal(paused.checkpoint?.step_id, 'Gate4');
       const { asin, price_usd } = entry.sp_api_calibration_inputs;
-      const signed = await reviewed(form, dir, asin, 'pending', { findingKind: 'incorrect_price_or_margin' });
+      const signed = await reviewed(form, dir, asin, 'pending', { entry, findingKind: 'incorrect_price_or_margin' });
       const amendedFee = makeSpApiFeesEstimate({ asin, priceUsd: price_usd, referralUsd: price_usd * 0.4, fbaUsd: 4 });
       writeFileSync(join(dir, 'amended.json'), JSON.stringify(amendedFee));
       const corrections = { form_id: id, spec_version: form.spec_version, spec_sha256: form.spec_sha256,

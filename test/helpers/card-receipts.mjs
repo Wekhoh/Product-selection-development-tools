@@ -3,7 +3,10 @@ import { join } from 'node:path';
 import { runCodexEvidenceReview } from '../../src/openai/codex-runner.mjs';
 import { freezeEvidenceReviewPacket } from '../../src/openai/evidence-review.mjs';
 import { canonicalJson, sha256Hex } from '../../src/utils/objects.mjs';
-import { DEFAULT_R59_UI_READBACK, TINY_PNG_B64, loadSyntheticBatch } from './test-fixtures.mjs';
+import { DEFAULT_R59_UI_READBACK, TINY_PNG_B64, loadSyntheticBatch, loadR59Profile } from './test-fixtures.mjs';
+import { openSelectionStore } from '../../src/store.mjs';
+import { prepareLiveBatch } from '../../src/live-assembly.mjs';
+import { cardEconomicsSha256 } from '../../src/card-review-packet.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './selection-evidence.mjs';
 
 export const day = '2026-11-28';
@@ -33,6 +36,7 @@ export function investigation(store, dir, id, { formOverrides = {}, ...evidenceO
     unit_price_cny: 59.8824,
     fx_cny_per_usd: 7.2,
     pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1 },
+    pkg_confirmed_by_factory: true,
     raw_readback_ref: 'syn-readback',
     ui_readback: DEFAULT_R59_UI_READBACK,
     offer_id: 'offer-' + id,
@@ -58,7 +62,7 @@ export function taskLine(task, input, output) {
 export async function completedInvestigation(store, dir, id, options) {
   const entry = investigation(store, dir, id, options);
   const form = store.getCandidateForm(id);
-  const audit = await reviewed(form, dir, entry.candidate.screening.reference_price_usd.target_variant_asin, 'included');
+  const audit = await reviewed(form, dir, entry.candidate.screening.reference_price_usd.target_variant_asin, 'included', { entry });
   if (audit.envelope.status !== 'ready') throw new Error(audit.envelope.reason);
   return { ...entry, gate4_receipt: audit.envelope, evidence_review_packet: audit.packet, step5_receipts: deepReceipts(form) };
 }
@@ -161,11 +165,20 @@ export function deepReceipts(form) {
   };
 }
 
-export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6.2-astra', stderr = '', findingKind = 'none', imagePaths = [] } = {}) {
+export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6.2-astra', stderr = '', findingKind = 'none', imagePaths = [], candidate, entry } = {}) {
+  if (entry) {
+    const preview = openSelectionStore(':memory:');
+    try {
+      const source = { ...entry, form: { ...entry.form, spec_version: form.spec_version, spec_sha256: form.spec_sha256 } };
+      candidate = prepareLiveBatch({ store: preview, specBaseDir: dir, profile: loadR59Profile(), deferReview: true,
+        spec: { as_of_date: day, candidates: [source] } }).boundBatch.candidates[0];
+    } finally { preview.close(); }
+  }
   const id = 'audit-' + form.form_id + '-' + subject;
   const packet = {
     schema_version: 'evidence-review-draft-v1',
     review_id: id,
+    ...(candidate ? { economics_sha256: cardEconomicsSha256(candidate) } : {}),
     ...(imagePaths.length ? { attachment_sha256s: imagePaths.map(path => sha256Hex(readFileSync(path))) } : {}),
     candidate: {
       subject_id: form.form_id,

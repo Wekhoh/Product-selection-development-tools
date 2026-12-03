@@ -16,6 +16,7 @@
  *     veteran sustained drop / clearance watch hints, and review drop/jump facts for Terra & Q31.
  */
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
+import { validEvidenceDate } from '../observations.mjs';
 import { calendarDaysBetweenIso, validIsoDate } from '../utils/dates.mjs';
 import { isFailedOrEmptyRawReceipt, unwrapMcpEnvelope } from './mcp-envelope.mjs';
 
@@ -45,12 +46,15 @@ export const KEEPA_METRIC_SERIES_KEYS = Object.freeze([
   'monthlySoldHistory',
 ]);
 
+export function utcObservationDay(value) {
+  return validEvidenceDate(value) ? new Date(value).toISOString().slice(0, 10) : null;
+}
+
 function normalizeKeepaTimestampToIsoDate(rawTs) {
   if (typeof rawTs === 'string') {
     const trimmed = rawTs.trim();
     if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
-      const d = trimmed.slice(0, 10);
-      return validIsoDate(d) ? d : null;
+      return utcObservationDay(trimmed);
     }
     if (/^\d{8}$/.test(trimmed)) {
       const d = `${trimmed.slice(0, 4)}-${trimmed.slice(4, 6)}-${trimmed.slice(6, 8)}`;
@@ -370,7 +374,10 @@ function detectReviewTrajectoryEvents(reviewsSummary, { age_days = null, asin = 
 /**
  * Parse a raw SellerSprite Keepa MCP payload or unwrapped Keepa object into verified factual statistics.
  */
-export function parseSellerSpriteKeepaPayload(rawPayload, { age_days = null, as_of_date = null } = {}) {
+export function parseSellerSpriteKeepaPayload(rawPayload, {
+  age_days = null, as_of_date = null, liveActiveAtCutoff = false, liveObservedPriceUsd = null,
+  liveObservedNetPriceUsd = null,
+} = {}) {
   if (isFailedOrEmptyRawReceipt(rawPayload)) {
     return { status: 'failed_or_empty_receipt', ok: false };
   }
@@ -400,9 +407,7 @@ export function parseSellerSpriteKeepaPayload(rawPayload, { age_days = null, as_
     ? trendNode.ts
     : (Array.isArray(root.ts) ? root.ts : null);
   const tsDatesFull = rawTsFull ? rawTsFull.map(normalizeKeepaTimestampToIsoDate) : null;
-  const cutoffIso = typeof as_of_date === 'string' && validIsoDate(as_of_date.trim().slice(0, 10))
-    ? as_of_date.trim().slice(0, 10)
-    : new Date().toISOString().slice(0, 10);
+  const cutoffIso = utcObservationDay(as_of_date) ?? new Date().toISOString().slice(0, 10);
 
   let rawTs = rawTsFull;
   let tsDates = tsDatesFull;
@@ -545,54 +550,44 @@ export function parseSellerSpriteKeepaPayload(rawPayload, { age_days = null, as_
     const startMs = endMs - (windowDays - 1) * 86_400_000;
     const windowStartIso = new Date(startMs).toISOString().slice(0, 10);
     const lastTrackingDate = validDates.at(-1);
-    // The cutoff day can still be open. Only the preceding completed calendar day
-    // can support it; older series stop at their last actual tracking event.
+    // A dated live offer corroborates the quiet tail only if the series covers the
+    // window opening and its last dated event was in stock.
+    const lastTrackedPrice = normalizeObservationValue(rawPrimaryArr[tsDates.lastIndexOf(lastTrackingDate)], { allowZero: false });
+    const liveTail = liveActiveAtCutoff === true && finite(liveObservedPriceUsd) && liveObservedPriceUsd > 0 &&
+      validDates[0] <= windowStartIso && lastTrackedPrice !== null;
     const lastTrackingMs = Date.parse(`${lastTrackingDate}T00:00:00Z`);
-    const coveredEndMs = lastTrackingMs === endMs - 86_400_000 ? endMs : lastTrackingMs;
+    const coveredEndMs = liveTail || lastTrackingMs === endMs - 86_400_000 ? endMs : lastTrackingMs;
     const slicedVals = [];
     const slicedDates = [];
     const observedPriceDates = [];
-    if (lastTrackingDate >= windowStartIso) {
+    if (coveredEndMs >= startMs) {
       const eventsByDate = new Map();
-      const preWindowEvents = [];
       for (let i = 0; i < rawPrimaryArr.length; i++) {
         const d = tsDates[i];
-        if (!d || d > windowEndIso) continue;
-        if (d < windowStartIso) {
-          preWindowEvents.push({ d, i });
-        } else {
-          const list = eventsByDate.get(d);
-          if (list) list.push(i);
-          else eventsByDate.set(d, [i]);
-        }
+        if (d && d <= windowEndIso) eventsByDate.set(d, i);
       }
-      preWindowEvents.sort((a, b) => (a.d < b.d ? -1 : a.d > b.d ? 1 : a.i - b.i));
-      let activeIdx = preWindowEvents.length > 0 ? preWindowEvents.at(-1).i : null;
-      const recordSample = (rawVal, idx, d) => {
+      let activeIdx = eventsByDate.get(validDates.findLast(d => d < windowStartIso));
+      for (let curMs = startMs; curMs <= coveredEndMs; curMs += 86_400_000) {
+        const d = new Date(curMs).toISOString().slice(0, 10);
+        activeIdx = eventsByDate.get(d) ?? activeIdx;
+        if (activeIdx == null) continue;
+        // Keepa's final event owns this day's sample. A current FBA offer can fill a silent cutoff day.
+        const useLiveOffer = liveTail && d === windowEndIso && !eventsByDate.has(d);
+        const rawVal = useLiveOffer ? liveObservedPriceUsd : rawPrimaryArr[activeIdx];
         slicedVals.push(rawVal);
         slicedDates.push(d);
         const pv = normalizeObservationValue(rawVal, { allowZero: false });
         if (pv !== null) {
           observedPriceDates.push(d);
-          const cf = idx !== null ? couponFractionAtIndex(idx, pv) : 0;
-          realizedNet90dVals.push(round2(pv * (1 - cf)));
+          const cf = couponFractionAtIndex(activeIdx, pv);
+          const net = useLiveOffer && finite(liveObservedNetPriceUsd) && liveObservedNetPriceUsd > 0
+            ? liveObservedNetPriceUsd : round2(pv * (1 - cf));
+          realizedNet90dVals.push(net);
           if (cf >= BUSINESS_THRESHOLDS.heavy_single_coupon_pct_threshold) {
             heavyCouponDays90d += 1;
           } else {
             nonHeavyDays90dCount += 1;
           }
-        }
-      };
-      for (let curMs = startMs; curMs <= coveredEndMs; curMs += 86_400_000) {
-        const d = new Date(curMs).toISOString().slice(0, 10);
-        const dayIdxs = eventsByDate.get(d);
-        if (dayIdxs?.length) {
-          for (const idx of dayIdxs) {
-            activeIdx = idx;
-            recordSample(rawPrimaryArr[idx], idx, d);
-          }
-        } else if (activeIdx !== null) {
-          recordSample(rawPrimaryArr[activeIdx], activeIdx, d);
         }
       }
     }

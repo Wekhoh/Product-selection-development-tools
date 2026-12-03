@@ -55,6 +55,46 @@ function curated(input) {
   return taskLine('reservoir-curator', input, { contract: 'ReservoirCurator', items });
 }
 
+for (const [channel, sampleRows] of [
+  ['ss_supply_gap_low_rating', [
+    { lead_id: 'good', title: 'Matched row', price: 29.99, rating: 4.1 },
+    { lead_id: 'high-star', title: 'High star', price: 39, rating: 4.8 },
+    { lead_id: 'low-price', title: 'Low price', price: 20, rating: 3.5 },
+    { lead_id: 'missing', title: 'Missing row', price: 39, rating: 3.5, resultStatus: 'no_data' },
+  ]],
+  ['ss_us_seller_high_ticket', [
+    { lead_id: 'good', title: 'Verified US row', price: 29.99, sellerNation: 'US' },
+    { lead_id: 'foreign', title: 'Foreign seller', price: 39, sellerNation: 'CA' },
+    { lead_id: 'low-price', title: 'Low price', price: 20, sellerNation: 'US' },
+    { lead_id: 'unknown', title: 'Unknown country', price: 39 },
+  ]],
+]) test(channel + ' admits only qualifying original rows of a discovery page', async () => {
+  await withTempDirAsync('row-scoped-intake-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const rows = sampleRows;
+      const payload = JSON.stringify({ data: { items: rows, page: { hasMore: false } } });
+      writeFileSync(join(dir, 'intake.json'), payload);
+      const wave = { wave_id: 'row-check', sources_exhausted: true,
+        sources: [{ source_id: 'registered', provider: 'sellersprite', channel_id: channel,
+          kind: 'ranking_entry', value: rows[0].title, receipt_ref: 'intake' }],
+        discovery_source_receipts: [{ attempt_id: 'intake', raw_artifact_path: 'intake.json', payload_sha256: sha256Hex(payload),
+          account_scope: 'synthetic', provider: 'sellersprite', tool_name: 'asin_list', observation_cutoff_date: day }],
+        channel_results: [{ source_id: 'registered', attempt_id: 'intake',
+          leads: rows.map(row => ({ ...row, price: 39, rating: 3.5, physical_spec: physical })) }] };
+      const admitted = [];
+      await runSelectionAgentLoop({ store, batchId: 'row-check', reportDir: join(dir, 'report'), asOfDate: day,
+        specBaseDir: dir, profile: loadR59Profile(), limit: 1, maxWaves: 1, manifest: { waves: [wave] },
+        providers: { plan: planWave, curate: curated, gate0(candidates) {
+          admitted.push(...candidates.map(row => row.candidate_id));
+          return gate0Receipt(wave.wave_id, candidates);
+        } } });
+      assert.deepEqual(admitted, ['good']);
+      assert.deepEqual(store.db.prepare('SELECT lead_id FROM raw_leads').all().map(row => row.lead_id), ['good']);
+    } finally { store.close(); }
+  });
+});
+
 test('a resumed discovery wave advances only its missing query and curator after the handoff is removed', async () => {
   await withTempDirAsync('discovery-resume-', async dir => {
     const file = join(dir, 'state.sqlite');

@@ -5,6 +5,13 @@ import { sanitizeDiagnosticText } from './contracts.mjs';
 import { selectionObservationWindow } from './observations.mjs';
 import { canonicalJson } from './utils/objects.mjs';
 
+export function activeSelectionClaim(store, { form_id, spec_version, spec_sha256 }) {
+  return store.db.prepare(`SELECT claim_batch_id, reservoir_id FROM reservoir_items
+    WHERE form_id=? AND (target_spec_version IS NULL OR target_spec_version=?)
+      AND (inspected_spec_sha256 IS NULL OR inspected_spec_sha256=?) AND status IN ('investigating','paused_external')`)
+    .get(form_id ?? null, spec_version ?? null, spec_sha256 ?? null);
+}
+
 export function assertBatchDispatchOpen(store, batchId) {
   if (batchId != null) {
     const run = store.db.prepare(`SELECT dispatch_frozen, delivery_json, target,

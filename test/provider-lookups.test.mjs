@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as spApi from '../src/adapters/sp-api.mjs';
+import { parseMcpReceiptText } from '../src/adapters/mcp-envelope.mjs';
 import { validateProviderCall } from '../src/provider-guards.mjs';
 import { executeProviderLookup } from '../src/provider-lookups.mjs';
 import { assertNoRawPii } from '../src/contracts.mjs';
@@ -14,6 +15,45 @@ import { sha256Hex } from '../src/utils/objects.mjs';
 import { makeActivatedTestBudgetDb, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const scope = { account_scope: 'offline', observation_cutoff_date: '2026-12-03', marketplace: 'US' };
+
+test('SP-API Markdown receipts expose the JSON in the Response Body section', () => {
+  const body = { payload: { FeesEstimateResult: { Status: 'Success', TotalFeesEstimate: { Amount: 4.25 } } } };
+  const text = [
+    '## SP-API response', '### Request Body', '```json', '{"request":true}', '```',
+    '### Response Body', '```json', JSON.stringify(body, null, 2), '```', '### Response Headers',
+  ].join('\r\n');
+  assert.deepEqual(parseMcpReceiptText(text, 'fees.md'), body);
+  for (const invalid of [
+    text.replace('### Response Body', '### Request Example'),
+    text.replace(JSON.stringify(body, null, 2), '{"payload":}'),
+    text.slice(0, text.lastIndexOf('```')),
+  ]) {
+    assert.throws(() => parseMcpReceiptText(invalid, 'fees.md'), /Invalid JSON receipt fees\.md/);
+  }
+});
+
+test('wrapped listingsRestrictions Markdown retains the requested ASIN and the NOT_ELIGIBLE reason', () => {
+  const asin = 'B0SYNBOUND';
+  const markdown = [
+    'GET /listings/2021-08-01/restrictions?asin=' + asin + '&marketplaceIds=ATVPDKIKX0DER',
+    '### Response Body', '```json', JSON.stringify({ restrictions: [{ marketplaceId: 'ATVPDKIKX0DER',
+      reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'Approval to list this product is required.' }] }] }), '```',
+  ].join('\n');
+  const blocks = [{ type: 'text', text: markdown }];
+  for (const original of [blocks, { content: blocks }, { content: blocks, asin }]) {
+    const parsed = parseMcpReceiptText(JSON.stringify(original), 'restrictions.json');
+    assert.equal(spApi.extractSpApiFinalistCalibration({ asin, restrictionsRaw: parsed }).restrictions.restriction_scope,
+      'category_or_product_approval');
+    assert.throws(() => spApi.extractSpApiFinalistCalibration({ asin: 'B0SYNOTHER', restrictionsRaw: original }), /ASIN/);
+  }
+  assert.throws(() => spApi.extractSpApiFinalistCalibration({ asin, restrictionsRaw: { asin: 'B0SYNOTHER', content: blocks } }), /ASIN/);
+  const rows = { restrictions: [] };
+  for (const wrapper of [{ asin: 'B0SYNOTHER', data: rows }, { asin: 'B0SYNOTHER', structuredContent: { data: rows } },
+    { asin, content: [{ type: 'text', text: JSON.stringify({ ...rows, asin: 'B0SYNOTHER' }) }] }]) {
+    assert.throws(() => spApi.extractSpApiFinalistCalibration({ asin, restrictionsRaw: wrapper }), /ASIN/);
+  }
+  assert.throws(() => spApi.extractSpApiFinalistCalibration({ asin, restrictionsRaw: [{ type: 'text', text: 'Not a response body' }] }), /restrictions|JSON/i);
+});
 
 test('catalogue IDs survive the SellerSprite cache while contact fields and free text stay private', async t => {
   const store = openSelectionStore(':memory:');

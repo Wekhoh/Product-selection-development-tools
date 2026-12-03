@@ -4,7 +4,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
-import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
+import { canonicalJson } from '../src/utils/objects.mjs';
+import { resolveReceiptFile } from '../src/adapters/mcp-envelope.mjs';
+import { makeSpApiCatalogItem, makeSpApiFeesEstimate } from './helpers/stage4-fixtures.mjs';
 import { specificationSha256 } from '../src/candidate-specification.mjs';
 import { deepReceipts, investigation, reviewed, taskLine } from './helpers/card-receipts.mjs';
 import { runCliMem, SYNTHETIC_QUOTE_IMAGE, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
@@ -36,6 +39,130 @@ function runSyntheticBatch(store, entries, options = {}) {
   return assembleAndCommitLiveBatch({ store, profile: fixtureProfile,
     spec: { as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: entries }, ...options });
 }
+
+function marketObservationCard(store, dir) {
+  const entry = investigation(store, dir, 'market-observation-card');
+  const form = store.getCandidateForm(entry.form.form_id);
+  const { value: spot, target_variant_asin: asin } = entry.candidate.screening.reference_price_usd;
+  const median = spot + 8;
+  const high = spot + 12;
+  const file = join(dir, 'keepa-' + asin + '.json');
+  const keepa = JSON.parse(readFileSync(file, 'utf8'));
+  function setPrices(prices) {
+    Object.assign(keepa.keepa_trend.series, { buybox: prices, price: prices });
+    writeFileSync(file, JSON.stringify(keepa));
+  }
+  setPrices(keepa.keepa_trend.ts.map((_, day) => day < 20 ? high : day < 80 ? median : spot));
+  function judge({ changes = {}, bucket = 'primary_comparable', task = 'market-observation' } = {}) {
+    const facts = { observed_price_usd: spot, keepa_low_usd: spot, keepa_high_usd: high,
+      keepa_90d_trend: null, coupon_status: null, review_count: null, review_curve_change: null,
+      key_appearance_and_dims: null, ...changes };
+    return taskLine(task, {
+      form_id: form.form_id, spec_version: form.spec_version, spec_sha256: form.spec_sha256,
+      buyer_task: form.buyer_task, peers: [{ asin, ...facts }],
+    }, {
+      schema_version: 1, contract: 'MarketObservationJudge', form_id: form.form_id,
+      market_summary_zh: '按实际价格曲线核验。',
+      peer_observations: [{ asin, mandatory_facts: facts, qualitative_judgment: {
+        bucket, include_in_primary_band: bucket === 'primary_comparable',
+        keep_in_observation_bar: bucket !== 'primary_comparable', reason_zh: '已核对该同行的历史价格。',
+      } }],
+    });
+  }
+  function prepare(packet) {
+    entry.selection_evidence.market_observation = packet;
+    return prepareLiveBatch({ store, profile: fixtureProfile, specBaseDir: dir, deferReview: true,
+      spec: { as_of_date: entry.as_of_date, candidates: [entry] } }).boundBatch.candidates[0];
+  }
+  return { entry, asin, spot, high, median, judge, prepare, setPrices };
+}
+
+test('verified MarketObservationJudge admits a multi-run peer at its dated median and preserves the observed checkout', async () => {
+  await withTempDirAsync('market-observation-pricing-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const { asin, spot, high, median, judge, prepare } = marketObservationCard(store, dir);
+      const watch = card => card.price_band_analysis.spiral_watch.find(row => row.asin === asin);
+      assert.equal(watch(prepare(null)).keepa_dated_90d_verified, false);
+      assert.equal(watch(prepare({ ...judge(), receipt_sha256: '0'.repeat(64) })).keepa_dated_90d_verified, false);
+      assert.equal(watch(prepare(judge({ bucket: 'veteran_clearance_or_war' }))).keepa_dated_90d_verified, false);
+      for (const [task, bucket] of [['market-observation', 'primary_comparable'],
+        ['market-observation-judge', 'temporary_promo'], ['market-observation', 'temporary_event_promo']]) {
+        const card = prepare(judge({ task, bucket }));
+        const peer = card.price_band_analysis.mainstream_pool.find(row => row.asin === asin);
+        assert.ok(peer?.keepa_dated_90d_verified, task);
+        assert.deepEqual(peer.keepa_steady_reference, { price_usd: median, source: 'keepa_90d_median_usd', dated_verified: true });
+        assert.equal(peer.keepa_steady_provenance, 'dated_90d_keepa');
+        assert.deepEqual([peer.net_price_usd, peer.observed_checkout_net_price_usd], [median, spot]);
+        assert.deepEqual([peer.observed_price_min_usd, peer.observed_price_max_usd], [spot, high]);
+        assert.equal(card.market_observation.peer_observations[0].asin, asin);
+      }
+    } finally { store.close(); }
+  });
+});
+
+test('stale MarketObservationJudge facts leave fresh steady and multi-run evidence intact', async () => {
+  await withTempDirAsync('market-observation-facts-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const { asin, spot, high, judge, prepare, setPrices } = marketObservationCard(store, dir);
+      for (const [key, changed] of Object.entries({ observed_price_usd: spot + 1, keepa_low_usd: spot - 1, keepa_high_usd: high + 1 })) {
+        const card = prepare(judge({ changes: { [key]: changed } }));
+        assert.equal(card.market_observation ?? null, null);
+        assert.equal(card.price_band_analysis.mainstream_pool.length, 0);
+      }
+      setPrices(Array(90).fill(spot));
+      const stale = prepare(judge({ bucket: 'veteran_clearance_or_war' }));
+      assert.equal(stale.market_observation ?? null, null);
+      assert.equal(stale.price_band_analysis.mainstream_pool[0]?.asin, asin);
+      const current = prepare(judge({ bucket: 'review_anomaly_watch', changes: { keepa_high_usd: spot } }));
+      assert.equal(current.price_band_analysis.mainstream_pool.length, 0);
+      assert.equal(current.price_band_analysis.spiral_watch[0].ai_qualitative_bucket, 'review_anomaly_watch');
+    } finally { store.close(); }
+  });
+});
+
+test('a dated median below the floor survives a last-day spike through card assembly', async () => {
+  await withTempDirAsync('dated-median-spike-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const { spot, judge, prepare, setPrices } = marketObservationCard(store, dir);
+      setPrices([...Array(89).fill(24), spot]);
+      const card = prepare(judge({ changes: { keepa_low_usd: 24, keepa_high_usd: spot } }));
+      const peer = card.price_band_analysis.mainstream_pool[0];
+      assert.equal(peer.net_price_usd, 24);
+      assert.deepEqual([peer.observed_checkout_net_price_usd, peer.observed_price_min_usd, peer.observed_price_max_usd], [spot, 24, spot]);
+      assert.equal(card.screening.reference_price_usd.value, 24);
+      assert.equal(card.selection_checks.price_band, true);
+    } finally { store.close(); }
+  });
+});
+
+test('monthly metadata on a search page cannot corroborate a quiet Keepa tail for its rows', async () => {
+  await withTempDirAsync('price-observation-window-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const { entry, asin, spot, prepare } = marketObservationCard(store, dir);
+      const keepaFile = join(dir, 'keepa-' + asin + '.json');
+      const raw = JSON.parse(readFileSync(keepaFile));
+      raw.keepa_trend.ts = raw.keepa_trend.ts.slice(0, -4);
+      raw.keepa_trend.series = { price: raw.keepa_trend.ts.map(() => spot) };
+      writeFileSync(keepaFile, JSON.stringify(raw));
+      const searchFile = entry.raw_receipt_files.find(file => file.startsWith('search-page-'));
+      const page = entry.demand_pages.pages[0];
+      entry.demand_pages.pages = [];
+      entry.demand_pages.page_files = [searchFile];
+      for (const [metadata, expected] of [
+        [{ dataMode: 'MONTHLY', dataMonth: '202610' }, false],
+        [{ dataMode: 'NEAR_30_DAYS', observed_at: entry.as_of_date }, true],
+      ]) {
+        writeFileSync(join(dir, searchFile), JSON.stringify({ ...page, ...metadata }));
+        const peers = prepare(null).price_band_analysis.mainstream_pool;
+        assert.equal(peers.some(peer => peer.asin === asin && peer.keepa_dated_90d_verified), expected);
+      }
+    } finally { store.close(); }
+  });
+});
 
 test('direct assembly uses the card cutoff across local midnight and checks raw observation times before writing quotes', async () => {
   await withTempDirAsync('direct-card-window-', async dir => {
@@ -69,6 +196,160 @@ test('direct assembly uses the card cutoff across local midnight and checks raw 
   });
 });
 
+test('1688 checkout records pieces when a signed set-price readback reconciles to the piece order', async () => {
+  await withTempDirAsync('piece-checkout-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const composition = [{ component_id: 'unit', qty_per_saleable_set: 25 }];
+      const entry = investigation(store, dir, 'pieces', { formOverrides: { saleable_set_composition: composition } });
+      const form = store.getCandidateForm('pieces');
+      const quote = entry.quotes_1688[0];
+      Object.assign(quote, { form_id: 'pieces', goods_cny_total: 11500, unit_price_cny: 115 });
+      Object.assign(quote.sku_lines[0], { qty_per_saleable_set: 25, ordered_qty: 2500, unit_price_cny: 4.60, sales_unit: '支' });
+      const packet = quote.vision_receipt;
+      delete packet.input.listing_attributes.sku_lines;
+      Object.assign(packet.input.listing_attributes, { unit_price_cny: 115, saleable_set_composition: composition });
+      packet.receipt = selectionTaskReceipt('1688-vision', packet.input, packet.receipt.result);
+      packet.receipt.receipt.model = 'gpt-6.1-terra';
+      packet.receipt_sha256 = sha256Hex(canonicalJson(packet.receipt));
+      const read = () => normalizeCanonical1688QuoteInput(quote, { baseDir: dir, form });
+      const good = read();
+      assert.equal(good.quote_status, 'verified');
+      assert.deepEqual(good.sku_lines, quote.sku_lines);
+      assert.equal(good.actual_complete_sets, 100);
+      quote.unit_price_cny = quote.sku_lines[0].unit_price_cny;
+      assert.equal(read().quote_status, 'verified');
+      quote.sku_lines[0].ordered_qty = 2499;
+      assert.equal(read().quote_status, 'pending');
+    } finally { store.close(); }
+  });
+});
+
+test('a factory package uses measured sides and weight together or an explicit whole-package confirmation', async () => {
+  await withTempDirAsync('measured-package-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = investigation(store, dir, 'package-evidence');
+      const quote = entry.quotes_1688[0];
+      const form = store.getCandidateForm(entry.form.form_id);
+      quote.form_id = form.form_id;
+      delete quote.pkg_confirmed_by_factory;
+      function quoteWith(dimensions, weight) {
+        const packet = quote.vision_receipt;
+        Object.assign(packet.receipt.result.output.dimension_weight_findings,
+          { package_dimensions_mm: dimensions, package_weight_g: weight });
+        packet.receipt_sha256 = sha256Hex(canonicalJson(packet.receipt));
+        return normalizeCanonical1688QuoteInput(quote, { form, baseDir: dir });
+      }
+      assert.equal(quoteWith(null, 1000).pkg_confirmed_by_factory, false);
+      const card = prepareLiveBatch({ store, profile: fixtureProfile, specBaseDir: dir, deferReview: true,
+        spec: { as_of_date: entry.as_of_date, candidates: [entry] } }).boundBatch.candidates[0];
+      const scenarios = card.economics.operating_periods?.[0]?.scenarios ?? card.economics.scenarios;
+      assert.equal(scenarios[0].package_source, 'sp_api_catalog');
+      quote.pkg_confirmed_by_factory = true;
+      assert.equal(quoteWith(null, 1000).pkg_confirmed_by_factory, false, 'the draft weight conflicts with the factory readback');
+      assert.equal(quoteWith(null, null).pkg_confirmed_by_factory, true);
+      quote.pkg = { length_in: 10.2362, width_in: 9.8425, height_in: 4.3307, unit_weight_lb: 1 };
+      assert.equal(quoteWith('260 × 250 × 110 mm', null).pkg_confirmed_by_factory, true, 'the same dimensions in the normalized imperial units');
+      delete quote.pkg_confirmed_by_factory;
+      for (const draft of [quote.pkg, null]) {
+        quote.pkg = draft;
+        const verified = quoteWith('254 × 127 × 50.8 mm', 1000);
+        assert.equal(verified.pkg_confirmed_by_factory, true);
+        assert.deepEqual(verified.pkg, { length_in: 10, width_in: 5, height_in: 2, unit_weight_lb: 2.2046 });
+      }
+    } finally { store.close(); }
+  });
+});
+
+test('listing leaf, peer leaf and fee category independently bind the catalogue package and white-label rate', async () => {
+  await withTempDirAsync('category-economics-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const name = 'economics-identities';
+      const asin = 'B0SYNPEER1';
+      const price = fixtureProduct.screening.reference_price_usd.value;
+      const entry = investigation(store, dir, name, { items: [{ asin, price, monthlySales: 1000,
+        nodeLabelPath: 'Tools & Home Improvement:Cabinet Hardware:Pulls', nodeIdPath: '90000:111111',
+        pkgDimensions: '12 x 8 x 4 inches', pkgWeight: '5 pounds' }], returnLeafNode: '222222', returnRatio: 0.06 });
+      const calibration = entry.sp_api_calibration_inputs;
+      const catalog = makeSpApiCatalogItem({ asin, length: 17.5, width: 8, height: 4, weight: 5 });
+      catalog.summaries = [{ marketplaceId: 'ATVPDKIKX0DER', browseNode: '111111' }];
+      const fees = makeSpApiFeesEstimate({ asin, priceUsd: price, referralUsd: Number((price * 0.1125).toFixed(2)), fbaUsd: 4 });
+      Object.assign(calibration, { catalogItemRaw: catalog, feesEstimateRaw: fees });
+      writeFileSync(join(dir, name + '-catalogItemRaw.json'), JSON.stringify(catalog));
+      writeFileSync(join(dir, name + '-feesEstimateRaw.json'), JSON.stringify(fees));
+      entry.target_leaf_node = '222222';
+      const quote = entry.quotes_1688[0];
+      delete quote.pkg_confirmed_by_factory;
+      const read = () => prepareLiveBatch({ store, profile: fixtureProfile, specBaseDir: dir, deferReview: true,
+        spec: { as_of_date: entry.as_of_date, candidates: [entry] } }).boundBatch.candidates[0];
+      const scenario = card => (card.economics.operating_periods?.[0]?.scenarios ?? card.economics.scenarios)[0];
+      const card = read();
+      const result = scenario(card);
+      assert.equal(card.selection_checks.target_leaf_node, '222222');
+      assert.equal(card.selection_checks.peer_leaf_node, '111111');
+      assert.equal(card.metrics.low_return_preference?.value, 0.06);
+      assert.match(result.cost_ledger.fee_category, /Tools (and|&) Home Improvement/i);
+      assert.equal(result.cost_ledger.referral_terms.referral_fraction, 0.15);
+      assert.equal(result.package_source, 'sp_api_catalog');
+      assert.equal(result.cost_ledger.pkg.length_in, 17.5);
+      assert.match(result.assumptions.join(' '), /拿样|问厂/);
+      entry.target_is_own_white_label = false;
+      assert.equal(scenario(read()).cost_ledger.referral_terms.referral_fraction, 0.1125);
+      delete entry.target_is_own_white_label;
+      quote.pkg_confirmed_by_factory = true;
+      const factoryScenario = scenario(read());
+      assert.equal(factoryScenario.package_source, 'factory_quote');
+      assert.equal(factoryScenario.cost_ledger.pkg.length_in, quote.pkg.length_in);
+      assert.equal(store.getQuotesForForm(name)[0].pkg_confirmed_by_factory, true);
+      delete quote.pkg_confirmed_by_factory;
+      delete quote.pkg;
+      delete calibration.catalogItemRaw;
+      entry.raw_receipt_files = entry.raw_receipt_files.filter(file => !file.endsWith('-catalogItemRaw.json'));
+      const medianScenario = scenario(read());
+      assert.equal(medianScenario.package_source, 'matched_peer_median');
+      assert.equal(medianScenario.cost_ledger.pkg.length_in, 12);
+    } finally { store.close(); }
+  });
+});
+
+test('a row-only restrictions receipt inherits the ASIN recorded in the request ledger', async () => {
+  await withTempDirAsync('restriction-identity-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = investigation(store, dir, 'restrictions-identity');
+      const registered = { restrictions: [] };
+      const lookup = asin => store.recordHistoricalAttempt({ provider: 'sp_api', tool_name: 'sp_api_read_only',
+        observation_cutoff_date: entry.as_of_date, params: { endpoint: 'listingsRestrictions_getListingsRestrictions',
+          parameters: { asin } }, payload_sha256: sha256Hex(canonicalJson(registered)), status: 'completed' });
+      const read = () => prepareLiveBatch({ store, profile: fixtureProfile, specBaseDir: dir, deferReview: true,
+        spec: { as_of_date: entry.as_of_date, candidates: [entry] } }).boundBatch.candidates[0];
+      lookup('B0SYNOTHER');
+      assert.throws(read, /ASIN/);
+      lookup(entry.sp_api_calibration_inputs.asin);
+      assert.equal(read().sp_api_calibration.restrictions.restriction_scope, 'clear');
+    } finally { store.close(); }
+  });
+});
+
+test('a workspace-relative ranking receipt inside the spec base directory is resolved once', async () => {
+  assert.equal(resolveReceiptFile('..', 'plain.json'), resolve('..', 'plain.json'));
+  await withTempDirAsync('root-relative-ranking-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = investigation(store, dir, 'qualified-path');
+      const name = entry.raw_receipt_files.find(file => file.startsWith('leaf-ranking-'));
+      entry.q31_page_file = relative(process.cwd(), join(dir, name));
+      entry.raw_receipt_files = entry.raw_receipt_files.map(file => file === name ? entry.q31_page_file : file);
+      delete entry.q31_page;
+      const result = prepareLiveBatch({ store, profile: fixtureProfile, deferReview: true, specBaseDir: dir,
+        spec: { as_of_date: entry.as_of_date, candidates: [entry] } }).boundBatch.candidates[0];
+      assert.equal(result.selection_checks.q31_leaf_page, true);
+    } finally { store.close(); }
+  });
+});
+
 test('without a declared batch interval an undated quote stays pending and future observations are rejected', async () => {
   await withTempDirAsync('open-card-cutoff-', async dir => {
     const store = openSelectionStore(':memory:');
@@ -98,7 +379,7 @@ async function reviewedEntry(store, dir, id, imagePaths = []) {
   const entry = investigation(store, dir, id);
   const form = store.getCandidateForm(id);
   const subject = entry.candidate.screening.reference_price_usd.target_variant_asin;
-  const { envelope, packet } = await reviewed(form, dir, subject, 'included', { imagePaths });
+  const { envelope, packet } = await reviewed(form, dir, subject, 'included', { entry, imagePaths });
   return { ...entry, step5_receipts: deepReceipts(form), gate4_receipt: envelope,
     evidence_review_packet: packet, evidence_review_attachment_files: imagePaths.map(file => relative(dir, file)) };
 }
@@ -461,6 +742,7 @@ test('Canonical src/live-assembly.mjs & CLI assemble-live-batch close M6 #1-#10 
     order_units: 100,
     fx_cny_per_usd: 6.7152,
     pkg: { length_cm: 42, width_cm: 27, height_cm: 7, unit_weight_kg: 0.730 },
+    pkg_confirmed_by_factory: true,
     observed_at: '2026-11-01',
     accessories_verified_complete: true,
     ui_readback: { logged_in: true, viewport_width_px: 1600, selected_sku_row_visible: true,

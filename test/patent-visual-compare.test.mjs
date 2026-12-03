@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import { containsSecretToken } from '../src/contracts.mjs';
+import { designPatentScope } from '../src/design-patent-scope.mjs';
 import {
   PATENT_VISUAL_VERDICTS,
   PATENT_VISUAL_COMPARE_JSON_SCHEMA,
@@ -247,7 +248,7 @@ test('an applicable patent collision independently excludes the card while prese
   const { batch, scored } = ingestTrialSpecification({
     allow_synthetic_without_receipts: true,
     candidates: [{ candidate, patent_visual_comparisons: [{
-      patent_id: 'USD123456S1', form_id: candidate.id, verdict: 'high_similarity_eliminate', applies_to_target_spec: true,
+      patent_id: 'USD123456S1', patent_legal_status: 'active', form_id: candidate.id, verdict: 'high_similarity_eliminate', applies_to_target_spec: true,
     }] }],
   }, r59Profile);
   const judgments = batch.candidates[0].judgments;
@@ -255,6 +256,49 @@ test('an applicable patent collision independently excludes the card while prese
   assert.equal(judgments.specific_design_rights.proven_conflict, true);
   assert.equal(scored.candidates[0].screening.status, 'excluded');
   assert.deepEqual(judgments.applicable_public_requirements, candidate.judgments.applicable_public_requirements);
+});
+
+test('a US design grant requires active status, target scope and a completed visual comparison to eliminate', () => {
+  const collision = { patent_id: 'USD123456S1', verdict: 'high_similarity_eliminate', applies_to_target_spec: true, view_gaps: [] };
+  const evaluate = (status, comparisons) => resolveStage1QualitativeJudgments({
+    evidence: ['public-grant'], patent_visual_comparisons: comparisons,
+    rights_prescreen: { specific_design_rights: { status: 'proven_conflict', summary: 'Target design cited.',
+      citations: [{ identifier: collision.patent_id, legal_status: status, applies_to_target_spec: true }] },
+      applicable_public_requirements: { status: 'no_public_hit_observed', frameworks_checked: ['CPSC'], summary: 'No applicable filing.' } },
+  }).judgments;
+  for (const [status, comparisons] of [['active', []], ['unknown', [collision]], ['active', [{ ...collision, view_gaps: ['factory_1688_views'] }]]]) {
+    const rights = evaluate(status, comparisons).specific_design_rights;
+    assert.equal(rights.anchor, null);
+    assert.equal(rights.prescreen_completed, false);
+  }
+  const confirmed = evaluate('active', [collision]);
+  assert.equal(confirmed.specific_design_rights.proven_conflict, true);
+  assert.equal(confirmed.applicable_public_requirements.anchor, 2);
+  const cleared = evaluate('active', [{ ...collision, verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false }]);
+  assert.equal(cleared.specific_design_rights.anchor, 3);
+});
+
+test('a publicly verified inactive US design grant supersedes its earlier active prescreen and visual collision', () => {
+  const id = 'USD123456S1';
+  const other = 'USD123457S1';
+  const section = { status: 'needs_verification', citations: [id, other].map(identifier => ({
+    identifier, legal_status: 'active', applies_to_target_spec: true,
+  })) };
+  const collision = { patent_id: id, patent_legal_status: 'active', verdict: 'high_similarity_eliminate',
+    applies_to_target_spec: true, view_gaps: [] };
+  const decide = (grants, comparison = collision) => resolveStage1QualitativeJudgments({
+    rights_prescreen: { specific_design_rights: section }, public_design_patents: grants,
+    patent_visual_comparisons: [comparison], evidence: ['signed-prescreen', 'public-grant'],
+  }).judgments.specific_design_rights;
+  for (const grant of [{ legal_status_hint: 'expired' }, { legal_status_hint: 'abandoned' }, { next_action: 'record_inactive_grant' }]) {
+    const grants = [{ patent_id: 'US D123,456 S1', ...grant }];
+    const scope = designPatentScope(section, grants);
+    assert.deepEqual([...scope.applicable.keys()], [other]);
+    assert.deepEqual([...scope.outOfScopeIds], [id]);
+    assert.notEqual(decide(grants).proven_conflict, true);
+  }
+  assert.notEqual(decide([], { ...collision, patent_legal_status: 'expired' }).proven_conflict, true);
+  assert.equal(decide([]).proven_conflict, true);
 });
 
 test('rights prescreen requires every applicable live US design patent; unreadable drawings cannot be deferred to samples', () => {

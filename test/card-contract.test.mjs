@@ -141,8 +141,8 @@ test('a documented rights conflict on this specification replaces stale qualifyi
     const card = await exportWithEvidence(dir, entry => {
       const record = entry.step5_receipts['rights-prescreen'];
       const output = structuredClone(record.receipt.result);
-      output.specific_design_rights.status = 'proven_conflict';
-      output.specific_design_rights.summary = 'The cited active registration covers the target specification.';
+      output.trademark_conflicts.status = 'proven_conflict';
+      output.trademark_conflicts.summary = 'The cited active trademark registration covers the target specification.';
       entry.step5_receipts['rights-prescreen'] = taskLine('rights-prescreen', record.input, output);
     });
     assert.equal(card.screening.conditions.find(row => row.id === 'specific_form_rights').status, 'fail');
