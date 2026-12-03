@@ -762,8 +762,15 @@ test('Batch A1 Round-1 Astra Regressions (Gate-0 & Keepa): caregiver/0-2 range, 
     asin: 'B0SYNGAP01',
     keepa_trend: { ts: ['2026-08-30', '2026-11-27'], series: { price: [49.00, 49.00] } },
   }, { as_of_date: STAGE4_AS_OF_DATE });
-  assert.equal(twoEndpointParsed.keepa_90d_steady, false);
-  assert.equal(twoEndpointParsed.regular_median_usd, null);
+  assert.equal(twoEndpointParsed.keepa_90d_steady, true);
+  assert.equal(twoEndpointParsed.regular_median_usd, 49.00);
+
+  const stockoutGapParsed = parseSellerSpriteKeepaPayload({
+    asin: 'B0SYNGAP02',
+    keepa_trend: { ts: ['2026-08-30', '2026-09-15', '2026-11-27'], series: { price: [49.00, null, 49.00] } },
+  }, { as_of_date: STAGE4_AS_OF_DATE });
+  assert.equal(stockoutGapParsed.keepa_90d_steady, false);
+  assert.equal(stockoutGapParsed.regular_median_usd, null);
 
   const missingPriceOlder = analyzeMainstreamPriceBand([
     { asin: 'B0SYNNW30A', parent_asin: 'P0SYNNW30A', title: 'Desk Tray New', fulfillment: 'FBA', price_usd: 49.00, monthly_units: 80, age_days: 30 },
@@ -777,6 +784,7 @@ test('Batch A1 Round-1 Astra Regressions (Gate-0 & Keepa): caregiver/0-2 range, 
 test('Issue #28 (Gate-0 anti-false-kill & furniture default): adult/horticulture/musical/studio/pet/automotive phrases pass while real <=12y child items stay hard-excluded, and furniture is not default-blocked', () => {
   const adultFalseKillCases = [
     { title: 'Baby Grand Piano Cover Waterproof Velvet Dust Protector', root_category: 'Musical Instruments' },
+    { title: 'Thickened Grand Piano Cover, Waterproof Baby Piano Cover', root_category: 'Musical Instruments' },
     { title: 'Nursery Plant Pots 50 Pack 4 Inch Plastic Seedling Containers', root_category: 'Patio, Lawn & Garden' },
     { title: 'Plastic Plant Nursery Trays & Seedling Grow Bags with Drainage', root_category: 'Patio, Lawn & Garden' },
     { title: 'Tree Nursery Grafting Stakes & Plant Labels 200 Pack', root_category: 'Patio, Lawn & Garden' },
@@ -798,6 +806,9 @@ test('Issue #28 (Gate-0 anti-false-kill & furniture default): adult/horticulture
 
   const realChildCases = [
     { title: 'Baby Grand Piano Toy for Toddlers Ages 1-3 with Lights' },
+    { title: 'Baby Piano Toy', root_category: 'Toys & Games' },
+    { title: 'Baby Piano Musical Keyboard', root_category: 'Toys & Games' },
+    { title: 'Baby Piano' },
     { title: 'Nursery Plant Pot Kids Gardening Toy Set for Ages 3-6' },
     { title: 'Montessori Toddler Wooden Climbing Arch' },
     { title: 'Silicone Baby Teether Toy BPA Free' },
@@ -1238,12 +1249,12 @@ test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smugg
     assert.ok(bandPkgOnly.observed_out_of_band_peers.some(p => p.asin === 'B0SYNVETPK' && p.reason_code === 'veteran_missing_keepa_steady_evidence'));
 
     const ts90 = Array.from({ length: 90 }, (_, i) => new Date(Date.UTC(2026, 7, 1 + i)).toISOString().slice(0, 10));
-    const parsed89_1 = parseSellerSpriteKeepaPayload({ asin: 'B0SYNDIP40', keepa_trend: { ts: ts90, series: { price: [...Array(89).fill(50.00), 40.00], couponHistory: Array(90).fill(null) } } }, { age_days: 450 });
+    const parsed89_1 = parseSellerSpriteKeepaPayload({ asin: 'B0SYNDIP40', keepa_trend: { ts: ts90, series: { price: [...Array(89).fill(50.00), 40.00], couponHistory: Array(90).fill(null) } } }, { as_of_date: ts90.at(-1), age_days: 450 });
     assert.equal(parsed89_1.sustained_drop_or_clearance_watch, false);
     assert.equal(parsed89_1.keepa_90d_steady, false);
 
     const keepaHeavy50 = { asin: 'B0SYNHVY50', keepa_trend: { ts: ts90, series: { price: Array(90).fill(59.00), couponHistory: Array(90).fill('50%') } } };
-    const parsedHeavy50 = parseSellerSpriteKeepaPayload(keepaHeavy50, { age_days: 450 });
+    const parsedHeavy50 = parseSellerSpriteKeepaPayload(keepaHeavy50, { as_of_date: ts90.at(-1), age_days: 450 });
     assert.equal(parsedHeavy50.continuous_heavy_coupon_90d, true);
     assert.equal(parsedHeavy50.keepa_90d_steady, false);
     assert.equal(parsedHeavy50.keepa_90d_median_usd, null);
@@ -1292,7 +1303,7 @@ test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smugg
       /do not match|price-binding violation/i,
     );
 
-    const parsed2Day = parseSellerSpriteKeepaPayload({ asin: 'B0SYNR32DY', keepa_trend: { ts: ['2026-03-30', '2026-03-31'], series: { price: [59.00, 59.00] } } }, { age_days: 450 });
+    const parsed2Day = parseSellerSpriteKeepaPayload({ asin: 'B0SYNR32DY', keepa_trend: { ts: ['2026-03-30', '2026-03-31'], series: { price: [59.00, 59.00] } } }, { as_of_date: '2026-03-31', age_days: 450 });
     assert.equal(parsed2Day.keepa_90d_steady, false);
     assert.equal(parsed2Day.keepa_90d_median_usd, null);
 
@@ -1308,7 +1319,7 @@ test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smugg
       /pre-coupon list price|price-binding violation/i,
     );
 
-    const parsedBare50Usd = parseSellerSpriteKeepaPayload({ asin: 'B0SYNBARE5', keepa_trend: { ts: ts90, series: { price: Array(90).fill(59.00), couponHistory: Array(90).fill(50) } } }, { age_days: 400 });
+    const parsedBare50Usd = parseSellerSpriteKeepaPayload({ asin: 'B0SYNBARE5', keepa_trend: { ts: ts90, series: { price: Array(90).fill(59.00), couponHistory: Array(90).fill(50) } } }, { as_of_date: ts90.at(-1), age_days: 400 });
     assert.equal(parsedBare50Usd.realized_net_90d_median_usd, 9.00);
   });
 });

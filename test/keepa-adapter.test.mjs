@@ -80,7 +80,7 @@ test('keepa adapter: timestamped 1-year & 90d curves preserve ts/missing calenda
       ts: ts360,
       series: { price: prices360 },
     },
-  }, { age_days: 400 });
+  }, { age_days: 400, as_of_date: ts360.at(-1) });
   assert.equal(parsed360.keepa_90d_median_usd, 59.00, '90-day median must slice trailing 90 calendar days ($59), not full 360-day median ($39)');
   assert.equal(parsed360.full_window_median_usd, 39.00);
   assert.equal(parsed360.keepa_90d_steady, true);
@@ -198,4 +198,76 @@ test('keepa adapter: classifies <20% routine vs >=20% heavy coupons, review drop
   };
   const parsedRoutine = parseSellerSpriteKeepaPayload(routineCouponPayload, { age_days: 200 });
   assert.equal(parsedRoutine.coupon_status, 'routine_under_20pct');
+});
+
+test('keepa adapter: step-function carry-forward fills quiet calendar days on steady veterans without backfilling newcomers or masking stockouts', () => {
+  // Sparse event timestamps (every 2-3 days from 2026-08-30 to 2026-11-29) at flat $79.99 evaluated at 2026-11-30
+  const sparseSteadyTs = [];
+  for (let i = 0; i <= 91; i += 2) {
+    const d = new Date(Date.UTC(2026, 7, 30 + i));
+    sparseSteadyTs.push(d.toISOString().slice(0, 10));
+  }
+  sparseSteadyTs.push('2026-11-29');
+  const parsedSteady = parseSellerSpriteKeepaPayload({
+    asin: 'B0SYNSPRS1',
+    keepa_trend: {
+      ts: sparseSteadyTs,
+      series: { price: Array(sparseSteadyTs.length).fill(79.99) },
+    },
+  }, { age_days: 730, as_of_date: '2026-11-30' });
+  assert.equal(parsedSteady.date_window.sampled_days, new Set(sparseSteadyTs).size);
+  assert.equal(parsedSteady.window_90d.from, '2026-09-02');
+  assert.equal(parsedSteady.window_90d.through, '2026-11-30');
+  assert.equal(parsedSteady.window_90d.calendar_span_days, 90);
+  assert.equal(parsedSteady.window_90d.sampled_days, 90);
+  assert.equal(parsedSteady.keepa_90d_steady, true);
+  assert.equal(parsedSteady.regular_median_usd, 79.99);
+
+  // Stockout event (null) inside the 90d window breaks carried in-stock coverage
+  const parsedStockout = parseSellerSpriteKeepaPayload({
+    asin: 'B0SYNSPRS2',
+    keepa_trend: {
+      ts: ['2026-08-30', '2026-09-15', '2026-11-29'],
+      series: { price: [79.99, null, 79.99] },
+    },
+  }, { age_days: 730, as_of_date: '2026-11-30' });
+  assert.equal(parsedStockout.keepa_90d_steady, false);
+  assert.equal(parsedStockout.regular_median_usd, null);
+
+  // Stale curve with zero timestamps inside the trailing 90d window is never extrapolated
+  const parsedDead = parseSellerSpriteKeepaPayload({
+    asin: 'B0SYNSPRS3',
+    keepa_trend: {
+      ts: ['2026-01-01', '2026-03-31'],
+      series: { price: [79.99, 79.99] },
+    },
+  }, { age_days: 730, as_of_date: '2026-11-30' });
+  assert.equal(parsedDead.keepa_90d_steady, false);
+  assert.equal(parsedDead.regular_median_usd, null);
+});
+
+test('Keepa cannot extend a lone opening price through an untracked 90-day window', () => {
+  const parsed = parseSellerSpriteKeepaPayload({
+    asin: 'B0SYNSTALE',
+    keepa_trend: { ts: ['2026-09-02'], series: { price: [79.99] } },
+  }, { as_of_date: '2026-11-30' });
+  assert.equal(parsed.keepa_90d_steady, false);
+  assert.equal(parsed.regular_median_usd, null);
+  assert.equal(parsed.window_90d?.sampled_days, 1);
+  assert.equal(parsed.window_90d?.through, '2026-09-02');
+});
+
+test('Keepa without a replay date measures freshness against today', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-30T12:00:00Z') });
+  const stale = parseSellerSpriteKeepaPayload({
+    asin: 'B0SYNSTALE',
+    keepa_trend: { ts: ['2026-01-01', '2026-03-31'], series: { price: [79.99, 79.99] } },
+  });
+  assert.equal(stale.keepa_90d_steady, false);
+  assert.equal(stale.regular_median_usd, null);
+  const current = parseSellerSpriteKeepaPayload({
+    asin: 'B0SYNCURNT',
+    keepa_trend: { ts: ['2026-09-01', '2026-11-30'], series: { price: [79.99, 79.99] } },
+  });
+  assert.equal(current.keepa_90d_steady, true);
 });

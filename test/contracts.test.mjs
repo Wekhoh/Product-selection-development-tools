@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assertNoRawPii, detectRawPii, sanitizeDiagnosticText } from '../src/contracts.mjs';
+import { assertNoRawPii, detectRawPii, sanitizeDiagnosticText, scrubLocalUserPaths } from '../src/contracts.mjs';
 
 test('OpenAI resource identifiers survive redaction while a phone in the same message is masked', () => {
   const phone = ['138', '1234', '5678'].join('');
@@ -46,4 +46,39 @@ test('Chinese address evidence redacts the whole contiguous building and unit nu
     assert.equal(detectRawPii(scrubbed), null);
   }
   assert.equal(detectRawPii('广东深圳'), null);
+});
+
+test('scrubLocalUserPaths and sanitizeDiagnosticText redact Windows forward/backslash and POSIX user paths cleanly', () => {
+  const winForward = 'C:/Users/alice/.gemini/antigravity/brain/session-1/browser_sandbox/outputs/step_1184.json';
+  const winBack = 'C:\\Users\\alice\\AppData\\Local\\Temp\\step_1.json';
+  const posixPath = '/Users/alice/.codex/sessions/review.json';
+  const homePath = '/home/ubuntu/work/step_2.json';
+  const fileUri = 'file:///C:/Users/alice/Desktop/snap.png';
+  const dataUri = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+  for (const rawPath of [winForward, winBack, posixPath, homePath, fileUri]) {
+    assert.notEqual(detectRawPii(rawPath), null, rawPath);
+    const diag = sanitizeDiagnosticText(rawPath);
+    assert.equal(diag, '[REDACTED_PATH]', rawPath);
+    assert.equal(detectRawPii(diag), null, rawPath);
+  }
+
+  const scrubbed = scrubLocalUserPaths({
+    answers: [{ evidence_ids: ['ev-peer-01', winForward, winBack, posixPath, homePath, fileUri] }],
+    image_data_uri: dataUri,
+    source_url: 'https://www.amazon.com/dp/B000000001',
+    note: '广东深圳 100套裸货价',
+  });
+  assert.deepEqual(scrubbed.answers[0].evidence_ids, [
+    'ev-peer-01',
+    '[REDACTED_PATH]',
+    '[REDACTED_PATH]',
+    '[REDACTED_PATH]',
+    '[REDACTED_PATH]',
+    '[REDACTED_PATH]',
+  ]);
+  assert.equal(scrubbed.image_data_uri, dataUri);
+  assert.equal(scrubbed.source_url, 'https://www.amazon.com/dp/B000000001');
+  assert.equal(scrubbed.note, '广东深圳 100套裸货价');
+  assert.doesNotThrow(() => assertNoRawPii(scrubbed, 'scrubbed_review'));
 });

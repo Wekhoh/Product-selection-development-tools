@@ -9,7 +9,7 @@ export function unwrapCliTaskPayload(raw, { preserveEvidenceReviewEnvelope = fal
   if (preserveEvidenceReviewEnvelope && (scrubbed.review_id || isPlainObject(scrubbed.review))) {
     return scrubbed;
   }
-  return scrubbed?.result ?? scrubbed?.output?.parsed ?? scrubbed?.output?.result ?? scrubbed?.parsed ?? scrubbed;
+  return scrubbed?.result ?? scrubbed?.ranking ?? scrubbed?.output?.parsed ?? scrubbed?.output?.result ?? scrubbed?.parsed ?? scrubbed;
 }
 
 export function loadJsonRelative(baseDir, relPath, opts = {}) {

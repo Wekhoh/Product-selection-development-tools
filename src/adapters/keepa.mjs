@@ -402,12 +402,12 @@ export function parseSellerSpriteKeepaPayload(rawPayload, { age_days = null, as_
   const tsDatesFull = rawTsFull ? rawTsFull.map(normalizeKeepaTimestampToIsoDate) : null;
   const cutoffIso = typeof as_of_date === 'string' && validIsoDate(as_of_date.trim().slice(0, 10))
     ? as_of_date.trim().slice(0, 10)
-    : null;
+    : new Date().toISOString().slice(0, 10);
 
   let rawTs = rawTsFull;
   let tsDates = tsDatesFull;
   let effectiveSeriesObj = seriesObj;
-  if (cutoffIso && rawTsFull && tsDatesFull && seriesObj) {
+  if (rawTsFull && tsDatesFull && seriesObj) {
     const keptIdx = [];
     for (let i = 0; i < tsDatesFull.length; i++) {
       if (!tsDatesFull[i] || tsDatesFull[i] <= cutoffIso) keptIdx.push(i);
@@ -539,29 +539,60 @@ export function parseSellerSpriteKeepaPayload(rawPayload, { age_days = null, as_
     }
   }
   if (hasTimestamps && Array.isArray(tsDates) && tsDates.length === rawPrimaryArr.length) {
-    const windowEndIso = cutoffIso && cutoffIso >= validDates[validDates.length - 1]
-      ? cutoffIso
-      : validDates[validDates.length - 1];
+    const windowEndIso = cutoffIso;
+    const windowDays = BUSINESS_THRESHOLDS.newcomer_max_age_days;
+    const endMs = Date.parse(`${windowEndIso}T00:00:00Z`);
+    const startMs = endMs - (windowDays - 1) * 86_400_000;
+    const windowStartIso = new Date(startMs).toISOString().slice(0, 10);
+    const lastTrackingDate = validDates.at(-1);
+    // The cutoff day can still be open. Only the preceding completed calendar day
+    // can support it; older series stop at their last actual tracking event.
+    const lastTrackingMs = Date.parse(`${lastTrackingDate}T00:00:00Z`);
+    const coveredEndMs = lastTrackingMs === endMs - 86_400_000 ? endMs : lastTrackingMs;
     const slicedVals = [];
     const slicedDates = [];
     const observedPriceDates = [];
-    for (let i = 0; i < rawPrimaryArr.length; i++) {
-      const d = tsDates[i];
-      if (!d) continue;
-      const ageFromEnd = calendarDaysBetweenIso(d, windowEndIso);
-      if (ageFromEnd >= 0 && ageFromEnd < BUSINESS_THRESHOLDS.newcomer_max_age_days) {
-        slicedVals.push(rawPrimaryArr[i]);
+    if (lastTrackingDate >= windowStartIso) {
+      const eventsByDate = new Map();
+      const preWindowEvents = [];
+      for (let i = 0; i < rawPrimaryArr.length; i++) {
+        const d = tsDates[i];
+        if (!d || d > windowEndIso) continue;
+        if (d < windowStartIso) {
+          preWindowEvents.push({ d, i });
+        } else {
+          const list = eventsByDate.get(d);
+          if (list) list.push(i);
+          else eventsByDate.set(d, [i]);
+        }
+      }
+      preWindowEvents.sort((a, b) => (a.d < b.d ? -1 : a.d > b.d ? 1 : a.i - b.i));
+      let activeIdx = preWindowEvents.length > 0 ? preWindowEvents.at(-1).i : null;
+      const recordSample = (rawVal, idx, d) => {
+        slicedVals.push(rawVal);
         slicedDates.push(d);
-        const pv = normalizeObservationValue(rawPrimaryArr[i], { allowZero: false });
+        const pv = normalizeObservationValue(rawVal, { allowZero: false });
         if (pv !== null) {
           observedPriceDates.push(d);
-          const cf = couponFractionAtIndex(i, pv);
+          const cf = idx !== null ? couponFractionAtIndex(idx, pv) : 0;
           realizedNet90dVals.push(round2(pv * (1 - cf)));
           if (cf >= BUSINESS_THRESHOLDS.heavy_single_coupon_pct_threshold) {
             heavyCouponDays90d += 1;
           } else {
             nonHeavyDays90dCount += 1;
           }
+        }
+      };
+      for (let curMs = startMs; curMs <= coveredEndMs; curMs += 86_400_000) {
+        const d = new Date(curMs).toISOString().slice(0, 10);
+        const dayIdxs = eventsByDate.get(d);
+        if (dayIdxs?.length) {
+          for (const idx of dayIdxs) {
+            activeIdx = idx;
+            recordSample(rawPrimaryArr[idx], idx, d);
+          }
+        } else if (activeIdx !== null) {
+          recordSample(rawPrimaryArr[activeIdx], activeIdx, d);
         }
       }
     }

@@ -17,8 +17,8 @@ const finite = v => typeof v === 'number' && Number.isFinite(v);
 const round = (v, digits = 4) => Math.round((v + Number.EPSILON) * (10 ** digits)) / (10 ** digits);
 const isoDate = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v);
 
-const CHILDRENS_RE = /\b(baby|babies|toddler|infant|newborn|kids?|children|child's|childrens|nursery|stroller|crib|pacifier|teether|diaper|onesie|playpen|sippy|car\s+seat|booster\s+seat|toys?\s+for\s+(?:ages?|boys?|girls?)|musical\s+toy|montessori|plush\s+toy|baby\s+monitor|ages?\s*(?:1[0-2]|[0-9])(?!\d))\b|(?:婴童|母婴|婴儿|儿童|宝宝|幼儿|童装|儿童玩具|奶瓶|安全座椅)/i;
-const STRICT_CHILD_USE_ITEM_RE = /\b(toddler\s+(?:toy|bed|cup|fork|spoon|plate|bowl|seat|bike|scooter|shoes?|apparel|dress|learning\s+tower|step\s+stool)|infant\s+(?:toy|bath\s+tub|bathtub|lounger|carrier|swaddle)|newborn\s+(?:swaddle|bath\s+tub|bathtub|lounger|clothes?)|musical\s+toy|baby\s+(?:plate|bowl|spoon|fork|bib|feeding\s+set|suction\s+plate|high\s*chair|walker|bouncer|swing|bath\s+tub|bathtub|play\s*mat|crawling\s+mat|lounger|swaddle)|bassinet|pacifier|teether|crib|onesie|playpen|sippy|car\s+seat|booster\s+seat|toys?\s+for\s+(?:ages?|boys?|girls?|kids?|toddlers?|babies)|ages?\s*(?:1[0-2]|[0-9])(?!\d)|plush\s+toy|montessori\s+toy)\b|(?:儿童玩具|婴儿玩具|牙胶|安抚奶嘴|奶瓶|安全座椅|童装)/i;
+const CHILDRENS_RE = /\b(baby|babies|toddler|infant|newborn|kids?|children|child's|childrens|nursery|stroller|crib|pacifier|teether|diaper|onesie|playpen|sippy|car\s+seat|booster\s+seat|toys?\s+for\s+(?:ages?|boys?|girls?)|(?:baby|toddler|infant|kids?)\s+(?:[\w-]+\s+){0,2}toys?|musical\s+toy|montessori|plush\s+toy|baby\s+monitor|ages?\s*(?:1[0-2]|[0-9])(?!\d))\b|(?:婴童|母婴|婴儿|儿童|宝宝|幼儿|童装|儿童玩具|奶瓶|安全座椅)/i;
+const STRICT_CHILD_USE_ITEM_RE = /\b(toddler\s+(?:toy|bed|cup|fork|spoon|plate|bowl|seat|bike|scooter|shoes?|apparel|dress|learning\s+tower|step\s+stool)|infant\s+(?:toy|bath\s+tub|bathtub|lounger|carrier|swaddle)|newborn\s+(?:swaddle|bath\s+tub|bathtub|lounger|clothes?)|(?:baby|toddler|infant|kids?)\s+(?:[\w-]+\s+){0,2}toys?|musical\s+toy|baby\s+(?:plate|bowl|spoon|fork|bib|feeding\s+set|suction\s+plate|high\s*chair|walker|bouncer|swing|bath\s+tub|bathtub|play\s*mat|crawling\s+mat|lounger|swaddle)|bassinet|pacifier|teether|crib|onesie|playpen|sippy|car\s+seat|booster\s+seat|toys?\s+for\s+(?:ages?|boys?|girls?|kids?|toddlers?|babies)|ages?\s*(?:1[0-2]|[0-9])(?!\d)|plush\s+toy|montessori\s+toy)\b|(?:儿童玩具|婴儿玩具|牙胶|安抚奶嘴|奶瓶|安全座椅|童装)/i;
 const STATUTORY_CHILD_AGE_RANGE_RE = /\b(?:ages?\s*(?:1[0-2]|[0-9])(?!\d)|(?:1[0-2]|[0-9])\s*(?:-|to|–)\s*(?:1[0-2]|[0-9])\s*(?:years?\s*olds?|yr\s*olds?|yrs?\s*olds?|months?\s*olds?))\b/i;
 const CAREGIVER_AGE_RANGE_SUPPLIES_RE = /\b(?:for\s+)?(?:storing\s+)?(?:1[0-2]|[0-9])\s*(?:-|to|–)\s*(?:1[0-2]|[0-9])\s*(?:years?\s*olds?|yr\s*olds?|yrs?\s*olds?|months?\s*olds?)\s+(?:clothes?|clothing|bedding|linens?|blankets?|towels?|wipes?|diapers?|bottles?|laundry|supplies|essentials|items?|gear)\b/gi;
 const HOUSEHOLD_CONTAINER_CONTENT_RE = /\b(?:pockets?|compartments?|bags?|pouches?|shelves|shelf|shelving|racks?|baskets?|hampers?|bins?|drawers?|organizers?|caddies|caddy|hooks?|sorters?|cabinets?|closets?|storage|holds?|fits?|stores?|storing)\s+(?:for\s+)?(?:storing\s+)?(?:baby|babies|infant|toddler|newborn|kids?|children(?:'s)?|nursery|linens?|bedding)\s*(?:clothes?|clothing|bedding|linens?|blankets?|towels?|wipes?|diapers?|bottles?|laundry|supplies|essentials|items?|gear)?\b/gi;
@@ -28,8 +28,8 @@ const ADULT_AUDIENCE_PHRASE_RE = /\b(?:for|designed\s+for|used\s+by|operated\s+b
 const CHILDRENS_BENIGN_COLOR_OR_MATERIAL_RE = /\b(?:baby(?:'s|’s)?\s+(?:blue|pink|breath|greens?|spinach|corn|carrots?|potatoes?|back\s+ribs?|oil|powder\s+scent|alpaca|goat|lock\s+(?:sewing|serger|overlock|embroidery|quilting))|kid\s+(?:leather|skin|gloves?|suede)|child[- ]?(?:resistant|proof|lock\w*))\b/gi;
 const NON_CHILD_DOMAIN_EXEMPTION_RE = new RegExp(
   [
-    // Musical instruments (e.g. "Baby Grand Piano Cover", "Baby Taylor Guitar")
-    String.raw`\bbaby\s+grand(?:\s+piano(?:\s+(?:cover|covers|bench|caster|cups?|lamp|mat|pad|protector|dust\s+cover))?)?\b`,
+    // Musical instruments (e.g. "Baby Grand Piano Cover", "Waterproof Baby Piano Cover", "Baby Taylor Guitar"; never bare "Baby Piano" or toys)
+    String.raw`\bbaby\s+grand(?:\s+piano(?:\s+(?:cover|covers|bench|caster|cups?|lamp|mat|pad|protector|dust\s+cover))?)?(?!\s+toys?\b)\b|\bbaby\s+piano\s+(?:cover|covers|dust\s+cover|protector)(?!\s+toys?\b)\b`,
     String.raw`\bbaby\s+taylor(?:\s+guitar)?\b`,
     // Horticulture / plant / garden / tree nursery supplies:
     // (a) Unambiguously horticultural nursery nouns ("Nursery Pots", "Nursery Grow Bags", "Nursery Planters", "Nursery Grafting Tape")
@@ -95,6 +95,10 @@ function scrubChildBoundaryText(textBlob) {
 function evaluateChildrensStatutoryBoundary(item, textBlob, { profileRevision = 59 } = {}) {
   assertActiveRevision59(profileRevision, 'evaluateGate0CategoryBoundary');
   if (item?.is_childrens_product === true || item?.is_children_product === true || item?.cpc_required === true) {
+    return { isChildrens: true, adultExemptionApplied: false, exemptionReason: null };
+  }
+  const catBlob = [item?.root_category, item?.category, item?.department].filter(Boolean).join(' ');
+  if (/\btoys?\s*(?:&|and)\s*games?\b/i.test(catBlob) && /\bbaby(?:\s+grand)?\s+piano\b/i.test(String(textBlob ?? ''))) {
     return { isChildrens: true, adultExemptionApplied: false, exemptionReason: null };
   }
   const ageGroup = String(item?.age_group || '').trim().toLowerCase();

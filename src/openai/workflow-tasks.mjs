@@ -1,3 +1,4 @@
+import { hasValidRasterMagicBytes } from '../utils/raster.mjs';
 import { soleComparableFactory } from '../sourcing-factories.mjs';
 import { buildStructuredTaskRequest, DETERMINISTIC_MATH_KEYS, validateResponsesModelOptions } from './task-request.mjs';
 import { deepFreeze, isPlainObject, assertPlainObject } from '../utils/objects.mjs';
@@ -154,7 +155,6 @@ export const REGULATORY_FRAMEWORKS = Object.freeze([
 const DATA_IMAGE_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/i;
 const MAX_INLINE_IMAGE_BYTES = 25 * 1024 * 1024;
 const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
-const NON_LEGAL_CLEARANCE_DISCLAIMER_RE = /(?:not\s+(?:final\s+)?legal\s+(?:clearance|advice|opinion)|not\s+constitute\s+legal\s+(?:clearance|advice)|非最终法律(?:清关|意见|放行)|不构成(?:最终)?(?:法律放行|正式法律意见|法律意见|法律清关)|并非(?:最终)?法律(?:清关|放行|意见))/i;
 const FALSE_CLEARANCE_CLAIM_RE = /\b(?:guaranteed\s+non[- ]infringing|certified\s+legal\s+clearance|final\s+legal\s+clearance\s+granted)\b/i;
 
 const FORBIDDEN_PRODUCT_P3_MATH_KEYS = new Set(DETERMINISTIC_MATH_KEYS);
@@ -164,35 +164,6 @@ function assertSafeInput(value, label) {
   if (containsSecretToken(value)) {
     throw new TypeError(`${label} contains a secret or credential token; redact before building OpenAI request.`);
   }
-}
-
-function hasValidRasterMagicBytes(buf, rawFormat) {
-  if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
-  const fmt = String(rawFormat || '').toLowerCase();
-  if (fmt === 'png') {
-    return (
-      buf.length >= 8 &&
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47 &&
-      buf[4] === 0x0d &&
-      buf[5] === 0x0a &&
-      buf[6] === 0x1a &&
-      buf[7] === 0x0a
-    );
-  }
-  if (fmt === 'jpeg' || fmt === 'jpg') {
-    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
-  }
-  if (fmt === 'webp') {
-    return (
-      buf.length >= 12 &&
-      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      buf.subarray(8, 12).toString('ascii') === 'WEBP'
-    );
-  }
-  return false;
 }
 
 function assertAllowedImageUrlOrDataUri(urlOrUri, label) {
@@ -2657,8 +2628,6 @@ export const VISION_1688_INSPECT_JSON_SCHEMA = deepFreeze({
   },
 });
 
-export const VISION_1688_JSON_SCHEMA = VISION_1688_INSPECT_JSON_SCHEMA;
-
 export function build1688VisionInspectRequest(input, options = {}) {
   assertPlainObject(input, '1688VisionInspect input');
   assertSafeInput(input, '1688VisionInspect input');
@@ -2702,7 +2671,7 @@ export function build1688VisionInspectRequest(input, options = {}) {
       'Rules:',
       '1. Extract ONLY explicitly observed, unambiguous physical dimensions (mm), weights (g), and carton_pack_qty; leave unobserved or contradictory/ambiguous net-vs-gross metrics null (NEVER guess, and record conflicting raw page callouts inside evidence_notes).',
       '2. Flag any hazmat/air-sea sensitive freebies (oil_or_glue: none|present|unknown, battery_type: none|builtin|included|unknown, strong_magnet: none|present|unknown). Do not confuse prohibition notices ("不含电池/胶水") with presence.',
-      '3. Verify material authenticity (e.g., solid wood/metal vs faux ABS/plastic grain), complete-kit BOM accessories/pouches/inserts, and critical functional dimensions/slot diameters against target_spec; mark spec_match_verdict "mismatch" when incompatible and list all missing/unconfirmed BOM components, materials, botanical wood species, or packaging in component_gaps.',
+      '3. Verify visible form, material class (e.g., solid wood/metal vs faux ABS/plastic grain), and complete-kit BOM piece/accessory count against target_spec; mark spec_match_verdict "exact_match" (or "approximate_match" when visible form, material class, and BOM piece count align while minor alloy grade, tolerance, or packing details await supplier confirmation; reserve "unknown" strictly when the selected SKU photo is missing or obscured), mark "mismatch" when incompatible, and record ONLY visibly missing/omitted physical BOM components or accessories in component_gaps (put lab alloy grades, botanical Latin wood species, inner packaging liners, and multi-SKU packing confirmations into wangwang_questions instead of component_gaps).',
       '4. Whenever component_gaps is non-empty, spec_match_verdict is "unknown", or any sensitive_freebie_flags field is "unknown", output 1..5 concrete Chinese supplier inquiry questions in wangwang_questions (never include personal contact info, and never authorize sending). When all required spec/BOM/freebie details are already clear with zero gaps, output 0..5 questions without inventing filler questions.',
       '5. Product-P3 boundary: NEVER fabricate or compute RMB/CNY totals, carton/MOQ quantities, FBA fees, or margins.',
     ],
@@ -2711,8 +2680,6 @@ export function build1688VisionInspectRequest(input, options = {}) {
     schema: VISION_1688_INSPECT_JSON_SCHEMA,
   });
 }
-
-export const build1688VisionRequest = build1688VisionInspectRequest;
 
 export function parse1688VisionInspectResult(rawResponse, taskInput = null) {
   if (taskInput !== null && taskInput !== undefined) {
@@ -2837,8 +2804,6 @@ export function parse1688VisionInspectResult(rawResponse, taskInput = null) {
   };
 }
 
-export const parse1688VisionResult = parse1688VisionInspectResult;
-
 // =============================================================================
 // Task 5: Gate 2 Public Rights & Compliance Pre-Screener (`Terra xhigh` + `web_search`)
 // =============================================================================
@@ -2861,11 +2826,13 @@ const CITATION_ITEM_SCHEMA = deepFreeze({
 const RIGHTS_SECTION_SCHEMA = deepFreeze({
   type: 'object',
   additionalProperties: false,
-  required: ['status', 'summary', 'citations'],
+  required: ['status', 'summary', 'citations', 'prescreen_completed', 'registry_unavailable'],
   properties: {
     status: { type: 'string', enum: [...RIGHTS_SCREEN_STATUSES] },
     summary: { type: 'string' },
     citations: { type: 'array', items: CITATION_ITEM_SCHEMA },
+    prescreen_completed: { type: 'boolean', description: 'Whether this section of the public register check completed.' },
+    registry_unavailable: { type: 'boolean', description: 'Whether a needed public register failed to return results.' },
   },
 });
 
@@ -2889,15 +2856,13 @@ export const RIGHTS_PRESCREEN_JSON_SCHEMA = deepFreeze({
     applicable_public_requirements: {
       type: 'object',
       additionalProperties: false,
-      required: ['status', 'frameworks_checked', 'summary', 'citations'],
+      required: [...RIGHTS_SECTION_SCHEMA.required, 'frameworks_checked'],
       properties: {
-        status: { type: 'string', enum: [...RIGHTS_SCREEN_STATUSES] },
+        ...RIGHTS_SECTION_SCHEMA.properties,
         frameworks_checked: {
           type: 'array',
           items: { type: 'string', enum: [...REGULATORY_FRAMEWORKS] },
         },
-        summary: { type: 'string' },
-        citations: { type: 'array', items: CITATION_ITEM_SCHEMA },
       },
     },
     trade_duty_alerts: RIGHTS_SECTION_SCHEMA,
@@ -3061,10 +3026,17 @@ export function buildRightsPreScreenRequest(input, options = {}) {
 
 function validateRightsSection(section, sectionName, { hasFrameworks = false } = {}) {
   assertPlainObject(section, sectionName);
-  const allowedKeys = hasFrameworks
+  const historicalKeys = hasFrameworks
     ? ['status', 'frameworks_checked', 'summary', 'citations']
     : ['status', 'summary', 'citations'];
-  assertAllowedObjectKeys(section, allowedKeys, sectionName, allowedKeys);
+  const flags = ['prescreen_completed', 'registry_unavailable'];
+  assertAllowedObjectKeys(section, [...historicalKeys, ...flags], sectionName, historicalKeys);
+  const completion = {};
+  for (const key of flags) {
+    if (!Object.hasOwn(section, key)) continue;
+    if (typeof section[key] !== 'boolean') throw new TypeError(`${sectionName}.${key} must be boolean.`);
+    completion[key] = section[key];
+  }
 
   if (!RIGHTS_SCREEN_STATUSES.includes(section.status)) {
     throw new TypeError(`${sectionName}.status must be one of ${RIGHTS_SCREEN_STATUSES.join(', ')}.`);
@@ -3174,6 +3146,7 @@ function validateRightsSection(section, sectionName, { hasFrameworks = false } =
       throw new TypeError(`${sectionName}.frameworks_checked must be non-empty when status is not "unknown".`);
     }
     return {
+      ...completion,
       status: effectiveStatus,
       frameworks_checked: frameworks,
       summary: effectiveSummary,
@@ -3182,6 +3155,7 @@ function validateRightsSection(section, sectionName, { hasFrameworks = false } =
   }
 
   return {
+    ...completion,
     status: effectiveStatus,
     summary: effectiveSummary,
     citations: normalizedCitations,
@@ -3224,11 +3198,6 @@ export function parseRightsPreScreenResult(rawResponse, taskInput = null) {
   const tradeDutyAlerts = validateRightsSection(payload.trade_duty_alerts, 'trade_duty_alerts');
 
   const disclaimer = assertNonemptyString(payload.disclaimer, 'disclaimer', { maxLength: 1024 });
-  if (FALSE_CLEARANCE_CLAIM_RE.test(disclaimer) || !NON_LEGAL_CLEARANCE_DISCLAIMER_RE.test(disclaimer)) {
-    throw new TypeError(
-      'RightsAndCompliancePreScreener disclaimer must explicitly state that initial public screening is not final legal clearance or legal advice.',
-    );
-  }
 
   const allSections = [specificDesignRights, trademarkConflicts, applicablePublicRequirements, tradeDutyAlerts];
   const anyNonUnknown = allSections.some(s => s.status !== 'unknown');

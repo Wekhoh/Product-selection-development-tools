@@ -21,7 +21,7 @@ export const ALLOWED_DISPOSITIONS = Object.freeze([
 ]);
 
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
-const NON_PHONE_MACHINE_TOKEN_RE = /\b(?:resp|msg|ws|rs|batch|file|dec|call|req)_[A-Za-z0-9_-]{16,128}\b|\bfile-[A-Za-z0-9_-]{16,128}\b|\b(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b|\bdata:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+/gi;
+const NON_PHONE_MACHINE_TOKEN_RE = /\b(?:resp|msg|ws|rs|batch|file|dec|call|req)_[A-Za-z0-9_-]{16,128}\b|\bfile-[A-Za-z0-9_-]{16,128}\b|\bgAAAAAB[A-Za-z0-9_-]{32,}={0,2}\b|\b(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b|\bdata:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+/gi;
 
 // A room, size or numbered tier in a product description is not a street address.
 // Match a named locality/street/building and its contiguous door, block, floor and room details together.
@@ -82,6 +82,44 @@ const RAW_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 const RAW_EMAIL_GLOBAL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const STRICT_EMAIL_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
 const DATA_IMAGE_URI_PREFIX_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i;
+const LOCAL_WINDOWS_USER_PATH_GLOBAL_RE = /(?:file:\/\/\/)?[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'<>)]+(?:[\\/][^\s"'<>)]*)*/gi;
+const LOCAL_POSIX_USER_PATH_GLOBAL_RE = /(?:file:\/\/\/|(?<![A-Za-z0-9._:-])\/|(?<=^|[\s"'(=]))(?:Users|home)\/[^/\s"'<>)]+(?:\/[^\s"'<>)]*)*/gi;
+
+function scrubLocalUserPathString(text) {
+  return text
+    .replace(LOCAL_WINDOWS_USER_PATH_GLOBAL_RE, '[REDACTED_PATH]')
+    .replace(LOCAL_POSIX_USER_PATH_GLOBAL_RE, '[REDACTED_PATH]');
+}
+
+function scrubLocalUserPathValue(value, maxDepth, seen, depth) {
+  if (value === null || value === undefined || depth > maxDepth) return value;
+  if (typeof value === 'string') {
+    return DATA_IMAGE_URI_PREFIX_RE.test(value) ? value : scrubLocalUserPathString(value);
+  }
+  if (typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const outArr = [];
+    seen.set(value, outArr);
+    for (const item of value) {
+      outArr.push(scrubLocalUserPathValue(item, maxDepth, seen, depth + 1));
+    }
+    return outArr;
+  }
+  const out = {};
+  seen.set(value, out);
+  for (const [k, v] of Object.entries(value)) {
+    const cleanKey = DATA_IMAGE_URI_PREFIX_RE.test(k) ? k : scrubLocalUserPathString(k);
+    Object.defineProperty(out, cleanKey, {
+      value: scrubLocalUserPathValue(v, maxDepth, seen, depth + 1), enumerable: true, configurable: true, writable: true,
+    });
+  }
+  return out;
+}
+
+export function scrubLocalUserPaths(value, maxDepth = 64) {
+  return scrubLocalUserPathValue(value, maxDepth, new Map(), 0);
+}
 
 function scanRawEmailValue(value, re, skipDataImageUri, maxDepth, seen, depth) {
   if (value === null || value === undefined || depth > maxDepth) return false;
@@ -194,10 +232,6 @@ export function detectRawPii(value) {
   return null;
 }
 
-export function containsRawPii(value) {
-  return detectRawPii(value) !== null;
-}
-
 /**
  * Scrub PII and credential/token patterns from diagnostic/error strings before recording them into ledger or form notes.
  */
@@ -226,9 +260,16 @@ export function sanitizeDiagnosticText(text) {
     (_, qk, bk) => (qk ? `"${qk}":"[REDACTED_NAME]"` : `${bk}=[REDACTED_NAME]`),
   );
   out = out.replace(CHINESE_BUILDING_UNIT_GLOBAL_RE, '[REDACTED_UNIT]');
-  out = out.replace(/[A-Za-z]:\\Users\\[^\\\s"'<>]+(?:\\[^\s"'<>]*)*/gi, '[REDACTED_PATH]');
-  out = out.replace(/(?:file:\/\/\/|(?<![A-Za-z0-9._-])\/|(?<![A-Za-z0-9._/-]))(?:Users|home)\/[^/\s"'<>]+(?:\/[^\s"'<>]*)*/gi, '[REDACTED_PATH]');
-  out = out.replace(/\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[bpas]-[A-Za-z0-9-]{6,}|pk_live_[A-Za-z0-9_-]{6,}|rk_live_[A-Za-z0-9_-]{6,}|ya29\.[A-Za-z0-9._-]{8,}|1\/\/[0-9A-Za-z_-]{12,}|oauth_[A-Za-z0-9._-]{8,}|AIza[A-Za-z0-9_-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]{6,})/g, '[REDACTED_TOKEN]');
+  out = scrubLocalUserPathString(out);
+  out = out.replace(
+    /\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[bpas]-[A-Za-z0-9-]{6,}|pk_live_[A-Za-z0-9_-]{6,}|rk_live_[A-Za-z0-9_-]{6,}|ya29\.[A-Za-z0-9._-]{8,}|1\/\/[0-9A-Za-z_-]{12,}|oauth_[A-Za-z0-9._-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]{6,})/gi,
+    (match, offset) => (
+      machineSpans.some(([start, end]) => offset >= start && offset + match.length <= end)
+        ? match
+        : '[REDACTED_TOKEN]'
+    ),
+  );
+  out = out.replace(/\b(?:AIza[A-Za-z0-9_-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{10,})/g, '[REDACTED_TOKEN]');
   out = out.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED_TOKEN]');
   out = out.replace(
     /(\\+)"(api[_-]?key|access[_-]?token|refresh[_-]?token|oauth[_-]?token|client[_-]?secret|id[_-]?token|secret[_-]?key|token|authorization|cookie|set-cookie|password)\1"\s*:\s*\1"[\s\S]*?\1"/gi,
@@ -271,7 +312,7 @@ const DEDICATED_RASTER_IMAGE_KEYS = new Set([
   'product_photos',
 ]);
 const SAFE_PNG_CHUNKS = new Set([
-  'IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'pHYs', 'sBIT', 'bKGD',
+  'IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'pHYs', 'sBIT', 'bKGD', 'orNT',
 ]);
 
 function pngBytesPerPixelBits(colorType, bitDepth) {
@@ -332,6 +373,8 @@ function isDecodedValidPng(buf) {
       sawIhdr = true;
     } else if (type === 'IHDR') {
       return false;
+    } else if (type === 'orNT') {
+      if (len !== 1 || data[0] > 8) return false;
     } else if (type === 'IDAT') {
       if (len === 0) return false;
       idatParts.push(data);
@@ -448,15 +491,20 @@ const SECRET_CASE_EXACT_RE = /\b(?:(?:AKIA|ASIA)[0-9A-Z]{10,}|AIza[0-9A-Za-z_-]{
 const SENSITIVE_SECRET_KEYS = new Set([
   'api_key', 'apikey', 'access_token', 'refresh_token', 'oauth_token', 'client_secret', 'id_token', 'secret_key', 'authorization', 'cookie', 'password',
 ]);
+const DEDICATED_FERNET_CIPHERTEXT_KEYS = new Set(['encrypted_content']);
+const FERNET_CIPHERTEXT_RE = /^gAAAAAB[A-Za-z0-9_-]{32,}={0,2}$/;
 
 function matchesSecretText(text) {
   return SECRET_CASE_INSENSITIVE_RE.test(text) || SECRET_CASE_EXACT_RE.test(text);
 }
 
-export function containsSecretToken(value, seen = new Set(), depth = 0, inDedicatedImageField = false) {
+export function containsSecretToken(value, seen = new Set(), depth = 0, dedicatedFieldKind = false) {
   if (value === null || value === undefined || depth > 8) return false;
   if (typeof value === 'string') {
-    if (inDedicatedImageField && isVerifiedDedicatedRasterDataUri(value)) {
+    if ((dedicatedFieldKind === true || dedicatedFieldKind === 'image') && isVerifiedDedicatedRasterDataUri(value)) {
+      return false;
+    }
+    if (dedicatedFieldKind === 'fernet' && FERNET_CIPHERTEXT_RE.test(value.trim())) {
       return false;
     }
     const s = value.trim();
@@ -484,15 +532,17 @@ export function containsSecretToken(value, seen = new Set(), depth = 0, inDedica
   if (seen.has(value)) return false;
   seen.add(value);
   if (Array.isArray(value)) {
-    return value.some(item => containsSecretToken(item, seen, depth + 1, inDedicatedImageField));
+    return value.some(item => containsSecretToken(item, seen, depth + 1, dedicatedFieldKind));
   }
   for (const [k, v] of Object.entries(value)) {
     const kl = k.toLowerCase();
     if (SENSITIVE_SECRET_KEYS.has(kl) && v !== null && v !== undefined && String(v).trim() !== '') {
       return true;
     }
-    const isImageKey = DEDICATED_RASTER_IMAGE_KEYS.has(kl);
-    if (containsSecretToken(v, seen, depth + 1, isImageKey)) return true;
+    const childKind = DEDICATED_RASTER_IMAGE_KEYS.has(kl)
+      ? 'image'
+      : (DEDICATED_FERNET_CIPHERTEXT_KEYS.has(kl) ? 'fernet' : false);
+    if (containsSecretToken(v, seen, depth + 1, childKind)) return true;
   }
   return false;
 }
