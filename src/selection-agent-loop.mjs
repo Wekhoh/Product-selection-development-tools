@@ -90,14 +90,18 @@ export async function runSelectionAgentLoop({
   let cursor = { stepId: 'reservoir', waveId: null, claim: null };
   const working = new Map();
   let backgroundFailure;
-  const finish = (result, next) => {
-    try { if (!result.continueForeground) journal.finishCard(result); }
-    catch (error) { backgroundFailure ??= { cursor: next, error }; }
+  let surfacePause;
+  const stopSurface = (at, error) => {
+    if (error.surface_id && journal.isOwner()) surfacePause = journal.pause(at, error);
   };
   const launch = (callback, next) => {
     const id = next.claim.reservoir_id;
-    const task = Promise.resolve().then(callback).then(result => finish(result, next))
-      .catch(error => { backgroundFailure ??= { cursor: next, error }; })
+    const task = Promise.resolve().then(callback)
+      .then(result => { if (!result.continueForeground) journal.finishCard(result); })
+      .catch(error => {
+        stopSurface(next, error);
+        backgroundFailure ??= { cursor: next, error };
+      })
       .finally(() => working.delete(id));
     working.set(id, task);
   };
@@ -130,6 +134,7 @@ export async function runSelectionAgentLoop({
         continue;
       }
       cursor = { claim, stepId: 'investigate', waveId: null };
+      if (journal.useUnpresentedApproval(claim)) continue;
       const result = await investigate(claim, options, cursor);
       journal.assertOwner();
       if (result.background) {
@@ -145,7 +150,9 @@ export async function runSelectionAgentLoop({
     cursor = { stepId: 'publish_report', publishOutcome: stop, waveId: null, claim: null };
     return await publishSelectionRun(journal, { store, profile, asOfDate, batchId, reportDir, limit, stop, batchOutPath });
   } catch (error) {
+    stopSurface(cursor, error);
     if (working.size) await Promise.allSettled(working.values());
+    if (surfacePause) return surfacePause;
     if (!journal.isOwner()) return { status: 'superseded', batch_id: batchId };
     return journal.pause(cursor, error);
   }
@@ -156,9 +163,13 @@ async function publishSelectionRun(journal, { store, profile, asOfDate, batchId,
     WHERE batch_id=? AND worker_token=?`).run(JSON.stringify({ step_id: 'publish_report', publish_outcome: stop }), batchId, journal.token);
   if (locked.changes !== 1) throw new Error('报告发布已由接管进程负责。');
   const finished = journal.sealedCards();
-  const delivered = finished.filter(card => card.score.qualification.counts_toward_target).slice(0, limit);
+  const approved = finished.filter(card => card.score.qualification.counts_toward_target);
+  const delivered = approved.slice(0, limit);
+  const unshown = approved.slice(limit);
   const cards = finished.filter(card => !card.score.qualification.counts_toward_target || delivered.includes(card));
   const ledger = buildRunLedger(journal, cards, limit);
+  ledger.inspected = finished.length;
+  ledger.remaining += unshown.length;
   if (stop === 'owner_stopped') {
     ledger.unfinished_at_stop = journal.unfinishedAtStop();
     for (const row of ledger.unfinished_at_stop) {
@@ -194,7 +205,7 @@ async function publishSelectionRun(journal, { store, profile, asOfDate, batchId,
       sha256Hex(canonicalJson(delivered.map(card => [card.form.form_id,card.review.receiptSha]))),
   }, () => {
     journal.assertOwner();
-    journal.complete(recorded);
+    journal.complete(recorded, unshown);
   });
   return recorded;
 }

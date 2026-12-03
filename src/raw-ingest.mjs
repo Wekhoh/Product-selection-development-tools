@@ -126,6 +126,8 @@ export function resolveStage1QualitativeJudgments({
   review_judge = null,
   rights_prescreen = null,
   patent_visual_comparisons = null,
+  public_design_patents = [],
+  patent_view_gaps = [],
   market_seller_count = null,
   reference_price_usd = null,
   default_target_variant_asin = null,
@@ -297,7 +299,7 @@ export function resolveStage1QualitativeJudgments({
     }
     return !UNKNOWN_RIGHTS_SCOPE_RE.test(secSummary);
   };
-  const { applicable: requiredIds, outOfScopeIds } = designPatentScope(sdrSec);
+  const { applicable: requiredIds, outOfScopeIds } = designPatentScope(sdrSec, public_design_patents);
   const visualCompareList = [patent_visual_comparisons].flat().filter(v => {
     const [id] = designPatentIds(v?.patent_id);
     return id && PATENT_VISUAL_VERDICTS.includes(v.verdict) && (!outOfScopeIds.has(id) || requiredIds.has(id));
@@ -436,7 +438,8 @@ export function resolveStage1QualitativeJudgments({
       specific_design_rights: specificRights,
       applicable_public_requirements: publicReq,
     },
-    patent_view_gaps: [...new Set([...(missingIds.length ? ['official_patent_views'] : []),
+    awaiting_patent_views: (missingIds.length > 0 && patent_view_gaps.length > 0) || unclearFigures.length > 0,
+    patent_view_gaps: [...new Set([...(missingIds.length ? (patent_view_gaps.length ? patent_view_gaps : ['official_patent_views']) : []),
       ...visualCompareList.flatMap(result => result.view_gaps ?? [])])],
     design_figures_rule_skipped: isPrescreenCompletedCleanly(sdrSec) && sdrStatus === 'no_public_hit_observed' && requiredIds.size === 0,
     objective_tags: [...new Set(objectiveTags)],

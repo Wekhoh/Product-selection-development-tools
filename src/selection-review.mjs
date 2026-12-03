@@ -19,7 +19,7 @@ const STEP5_FIELDS = {
   'factory-inquiry-1688': 'factory_inquiry_1688',
 };
 
-export function readCardStep5Receipts(packets, form, baseDir, { store, receiptLedger = store } = {}) {
+export function readCardStep5Receipts(packets, form, baseDir, { store, receiptLedger = store, publicDesignPatents } = {}) {
   const facts = new Map();
   const records = [];
   const read = (task, packet, sourceDir, stored = null) => {
@@ -55,8 +55,10 @@ export function readCardStep5Receipts(packets, form, baseDir, { store, receiptLe
     target[STEP5_FIELDS[task]] = output;
   }
   const missing = Object.keys(STEP5_FIELDS).filter(task => !facts.has(task + ':' + form.form_id));
-  const cited = designPatentScope(attachments.qualitative_inputs.rights_prescreen?.specific_design_rights).applicable;
-  const compared = new Set(attachments.patent_visual_comparisons.flatMap(row => designPatentIds(row.patent_id)));
+  const cited = designPatentScope(attachments.qualitative_inputs.rights_prescreen?.specific_design_rights, publicDesignPatents).applicable;
+  const compared = new Set(attachments.patent_visual_comparisons
+    .filter(row => !row.view_gaps?.length && row.verdict !== 'insufficient_figures_needs_check')
+    .flatMap(row => designPatentIds(row.patent_id)));
   const missingPatents = [...cited].filter(([id]) => !compared.has(id));
   if (missingPatents.length) missing.push('patent-visual-compare');
   return { attachments, missing, missingPatents };
@@ -120,22 +122,33 @@ async function patentInput(id, citation, args) {
   const { entry, form, providers, openaiHooks, specBaseDir } = args;
   const source = (entry.patent_visual_inputs ?? []).find(row => designPatentIds(row.patent_id).includes(id)) ?? {};
   const views = factoryViews(source, args);
-  if (!views) throw new Error(id + ' 缺同厂同规格的 1688 工厂实物侧面、背面或拆件图。');
+  if (!views) return { view_gap: 'factory_1688_views' };
   const input = { form_id: form.form_id, spec_version: form.spec_version, spec_sha256: form.spec_sha256,
     product_label: form.label, target_spec: source.target_spec ?? { buyer_task: form.buyer_task, components: JSON.parse(form.saleable_set_composition_json) },
     patent_id: id, patent_title: citation.title, patent_legal_status: citation.legal_status ?? 'unknown', patent_url: citation.url,
     ...views };
   if (source.patent_drawing_manifest_file) {
     const file = resolve(specBaseDir, source.patent_drawing_manifest_file);
-    return bindPatentDrawingManifest(input, JSON.parse(readFileSync(file, 'utf8')), file).input;
+    try {
+      return bindPatentDrawingManifest(input, JSON.parse(readFileSync(file, 'utf8')), file).input;
+    } catch (error) {
+      if (error.code === 'ENOENT' || error instanceof TypeError || error instanceof SyntaxError) return { view_gap: 'official_patent_views' };
+      throw error;
+    }
   }
   const fetchDrawings = providers.fetchPatentDrawings ?? (openaiHooks?.workflow?.client ? fetchPublicUsDesignPatentDrawings : null);
-  if (!fetchDrawings) throw new Error(id + ' 缺官方专利视图，待提供专利全图清单或公开检索通道。');
-  const drawing = await fetchDrawings(id);
+  if (!fetchDrawings) return { view_gap: 'official_patent_views' };
+  let drawing;
+  try {
+    drawing = await fetchDrawings(id);
+  } catch (error) {
+    if (error.view_gaps?.includes('official_patent_views')) return { view_gap: 'official_patent_views' };
+    throw error;
+  }
   if (!drawing?.drawing_set_complete || !designPatentIds(drawing.canonical_id).includes(id) ||
     !drawing.data_uris?.length || drawing.data_uris.length !== drawing.figure_sha256s?.length ||
     drawing.data_uris.some((uri, index) => sha256Hex(Buffer.from(uri.split(',')[1], 'base64')) !== drawing.figure_sha256s[index])) {
-    throw new Error(id + ' 缺官方专利视图，当前附图不完整或哈希不符。');
+    return { view_gap: 'official_patent_views' };
   }
   if (['expired', 'abandoned'].includes(drawing.legal_status_hint)) throw new Error(id + ' 官方法律状态与初筛不一致，待核对。');
   return { ...input, patent_url: drawing.patent_url, patent_drawing_images: drawing.data_uris };
@@ -143,7 +156,7 @@ async function patentInput(id, citation, args) {
 
 async function runCardResearchTasks(args) {
   const { form, store, entry, specBaseDir, providers, openaiHooks, claim, journal, reassess } = args;
-  const load = packets => readCardStep5Receipts(packets, form, specBaseDir, { store });
+  const load = packets => readCardStep5Receipts(packets, form, specBaseDir, { store, publicDesignPatents: args.candidate.public_design_patents });
   const dispatch = async (task, input) => {
     const hook = openaiHooks?.workflow ?? {};
     const policy = { ...hook.policy, selectionBatchId: journal.batchId, selectionReservoirId: claim?.reservoir_id, selectionTask: task };
@@ -170,14 +183,21 @@ async function runCardResearchTasks(args) {
   if (failure) throw failure.reason;
 
   const read = load(null);
+  const viewGaps = new Set();
   for (const [id, citation] of read.missingPatents) {
     journal.beforeDispatch();
-    await dispatch('patent-visual-compare', await patentInput(id, citation, args));
+    const input = await patentInput(id, citation, args);
+    if (input.view_gap) {
+      viewGaps.add(input.view_gap);
+      continue;
+    }
+    await dispatch('patent-visual-compare', input);
     current = reassess();
     if (['excluded', 'deferred'].includes(current.score.queue) ||
         current.candidate.patent_visual_comparisons?.some(row => row.verdict === 'high_similarity_eliminate' &&
           row.applies_to_target_spec === true && !row.view_gaps?.length)) return {};
   }
+  if (viewGaps.size) return { patent_view_gaps: [...viewGaps] };
   if (read.missing.includes('factory-inquiry-1688')) {
     const input = researchInput('factory-inquiry-1688', { ...args, ...current });
     if (resolveFactoryInquiryEligibility(input).eligible) await dispatch('factory-inquiry-1688', input);

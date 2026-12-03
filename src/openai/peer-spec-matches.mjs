@@ -32,7 +32,7 @@ export function packSpecMatcherInputs(inputs) {
 }
 
 /** Pack the surviving peers of one candidate. Individual signed receipts remain resumable. */
-export async function runPackedSpecMatches(inputs, runTask, { packSize = 8, concurrency = 4, ...options } = {}) {
+export async function runPackedSpecMatches(inputs, runTask, { packSize = 8, concurrency = 4, beforeDispatch, ...options } = {}) {
   if (!Number.isSafeInteger(packSize) || packSize < 1 || !Number.isSafeInteger(concurrency) || concurrency < 1) {
     throw new RangeError('SpecMatcher packSize and concurrency must be positive integers.');
   }
@@ -54,6 +54,7 @@ export async function runPackedSpecMatches(inputs, runTask, { packSize = 8, conc
     while (nextIndex < packets.length) {
       const index = nextIndex++;
       const input = packSpecMatcherInputs(inputs.slice(index * packSize, (index + 1) * packSize));
+      beforeDispatch?.();
       const receipt = await runTask('spec-matcher-pack', input, options);
       packets[index] = { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
     }

@@ -1,14 +1,61 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openSelectionStore } from '../src/store.mjs';
 import { runSelectionAgentLoop } from '../src/selection-agent-loop.mjs';
 import { readCardArtifact } from '../src/selection-artifacts.mjs';
 import { recordSelectionCardStep } from '../src/selection-loop-investigation.mjs';
-import { day, deepReceipts, investigation, observedFactoryPrice, reviewed, storeLead } from './helpers/card-receipts.mjs';
-import { loadR59Profile, makeSpApiFeesEstimate, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { completedInvestigation, day, deepReceipts, investigation, observedFactoryPrice, reviewed, storeLead } from './helpers/card-receipts.mjs';
+import { loadR59Profile, makeSpApiFeesEstimate, runCliMem, withTempDirAsync } from './helpers/test-fixtures.mjs';
 import { selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+
+test('lowering a batch limit carries a signed unshown card into the next delivery without another lookup', async () => {
+  await withTempDirAsync('selection-unshown-', async dir => {
+    const db = join(dir, 'ledger.sqlite');
+    const store = openSelectionStore(db);
+    try {
+      const ids = ['kit-one', 'kit-two', 'kit-three'];
+      const investigations = {};
+      for (const id of ids) {
+        investigations[id] = await completedInvestigation(store, dir, id);
+        storeLead(store, id);
+      }
+      const initial = { store, batchId: 'first', reportDir: join(dir, 'first'), asOfDate: day,
+        specBaseDir: dir, receiptStoreDir: dir, profile: loadR59Profile(), testHooks: { allowTestDoubleReceipt: true } };
+      const waiting = await runSelectionAgentLoop({ ...initial, limit: 4, manifest: { investigations } });
+      assert.equal(waiting.status, 'paused');
+      const stop = await runCliMem(['resume', '--db', db, '--batch-id', 'first', '--limit', '2']);
+      assert.equal(stop.code, 0, stop.stderr);
+      const first = JSON.parse(readFileSync(join(dir, 'first', 'result.json')));
+      assert.deepEqual(first.qualifying_order.toSorted(), ids.slice(0, 2));
+      const ledger = JSON.parse(stop.stdout).selection_ledger;
+      assert.deepEqual([ledger.inspected, ledger.delivered, ledger.remaining], [3, 2, 1]);
+      const counts = async batchId => {
+        const response = await runCliMem(['status', '--db', db, '--batch-id', batchId]);
+        assert.equal(response.code, 0, response.stderr);
+        return JSON.parse(response.stdout).counts;
+      };
+      assert.deepEqual(await counts('first'), { sourcing_passed: 3, step5_prequalified: 3, gate4_delivered: 2 });
+
+      // The fresh queued lead should wait while one already-reviewed specification is available.
+      storeLead(store, 'unseen-lead');
+      let calls = 0;
+      const unexpected = () => { calls++; throw new Error('another provider call was attempted'); };
+      const saved = await runCliMem(['selection-agent-loop', '--db', db, '--batch-id', 'next',
+        '--report-dir', join(dir, 'next'), '--limit', '1'], { selectionProviders: {
+        observe: unexpected, investigate: unexpected, step5: unexpected, review: unexpected, wave: unexpected } });
+      assert.equal(saved.code, 0, saved.stderr);
+      assert.equal(JSON.parse(saved.stdout).status, 'complete', saved.stdout);
+      assert.deepEqual(await counts('next'), { sourcing_passed: 1, step5_prequalified: 1, gate4_delivered: 1 });
+      assert.equal(calls, 0);
+      assert.deepEqual(JSON.parse(readFileSync(join(dir, 'next', 'result.json'))).qualifying_order, ['kit-three']);
+      const signatures = store.db.prepare('SELECT form_id,presentation_count,astra_review_id FROM candidate_presentations ORDER BY form_id').all();
+      assert.deepEqual(signatures.map(row => row.presentation_count), [1, 1, 1]);
+      assert.equal(signatures.find(row => row.form_id === ids[2]).astra_review_id, investigations[ids[2]].evidence_review_packet.review_id);
+    } finally { store.close(); }
+  });
+});
 
 // The original SP-API response, corrected response, factory readbacks and Gate-4
 // envelopes all take the production validators. All transports here are offline.

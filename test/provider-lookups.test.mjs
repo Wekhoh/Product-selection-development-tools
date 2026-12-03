@@ -6,10 +6,57 @@ import { join } from 'node:path';
 import * as spApi from '../src/adapters/sp-api.mjs';
 import { validateProviderCall } from '../src/provider-guards.mjs';
 import { executeProviderLookup } from '../src/provider-lookups.mjs';
+import { assertNoRawPii } from '../src/contracts.mjs';
+import { selectionRunStatus } from '../src/cli/selection-run.mjs';
+import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { sha256Hex } from '../src/utils/objects.mjs';
+import { makeActivatedTestBudgetDb, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const scope = { account_scope: 'offline', observation_cutoff_date: '2026-12-03', marketplace: 'US' };
+
+test('catalogue IDs survive the SellerSprite cache while contact fields and free text stay private', async t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  const id = '13861693011';
+  const item = { nodeIdPath: '101:' + id, categoryId: Number(id), subcategories: [{ code: id }],
+    productId: id, id, order_id: id, timestamp: Number(id) };
+  const wrap = (row, truncated = false) => ({ content: [{ type: 'text',
+    text: JSON.stringify({ items: [row], page: { hasMore: false, truncated }, billing: { chargedUnits: 1 } }) }] });
+  const spec = { ...scope, provider: 'sellersprite', tool_name: 'asin_list', params: { keyword: 'synthetic kit' } };
+  let requests = 0;
+  const fetch = async () => { requests++; return wrap(item); };
+  const first = await executeProviderLookup(store, spec, fetch);
+  const repeat = await executeProviderLookup(store, spec, fetch);
+  assert.equal(repeat.reused, true);
+  assert.deepEqual(repeat.payload, first.payload);
+  assert.equal(requests, 1);
+  assert.equal(store.getAttempt(first.attempt_id).ss_mcp_units, 1);
+  assert.equal(store.getAttempt(first.attempt_id).pagination_complete, 1);
+  const partial = await executeProviderLookup(store, { ...spec, params: { keyword: 'partial kit' } }, async () => wrap(item, true));
+  assert.equal(store.getAttempt(partial.attempt_id).pagination_complete, 0);
+  for (const row of [{ ...item, phone: id }, { ...item, title: '联系人 ' + id }, { code: id }, { [id]: 'free text key' }]) {
+    assert.throws(() => assertNoRawPii(wrap(row)), /unredacted PII/);
+  }
+});
+
+test('selection status counts active requests in the current budget month', async () => {
+  await withTempDirAsync('status-budget-', async dir => {
+    const { dbPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const store = openSelectionStore(dbPath);
+    try {
+      const ledger = openOpenAiBudgetLedger(store, ledgerOpts);
+      const reserve = logicalRequestId => ledger.reserveBillableRequest({ endpoint: '/v1/responses', model: 'gpt-6.1-terra',
+        reservedCents: 1, payloadSha256: sha256Hex(logicalRequestId), logicalRequestId });
+      reserve('in-progress');
+      const outstanding = reserve('awaiting-recovery');
+      ledger.markPendingRecovery(outstanding.attempt_id, { diagnosticReason: 'offline transport interruption' });
+      const prior = reserve('previous-month');
+      store.db.prepare("UPDATE openai_request_ledger SET month_utc='2020-01' WHERE attempt_id=?").run(prior.attempt_id);
+      assert.equal(selectionRunStatus(store).openai.pending, 2);
+    } finally { store.close(); }
+  });
+});
 
 test('native SP-API calibration permits the five host operation IDs and caches a successful observation', async t => {
   const store = openSelectionStore(':memory:');

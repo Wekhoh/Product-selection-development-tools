@@ -15,13 +15,13 @@ function sourceWave(dir) {
   for (const id of ['first', 'second']) {
     const title = 'Synthetic ' + id + ' kit';
     const file = id + '.json';
-    const bytes = JSON.stringify({ items: [{ lead_id: id, phrase_or_title: title, physical_spec: physical }] });
+    const bytes = JSON.stringify({ items: [{ lead_id: id, phrase_or_title: title, physical_spec: physical }],
+      page: { hasMore: false, truncated: false } });
     writeFileSync(join(dir, file), bytes);
     sources.push({ source_id: id, channel_id: 'keyword_library', provider: 'sellersprite',
       kind: 'ranking_entry', value: title, receipt_ref: 'receipt-' + id });
     receipts.push({ attempt_id: 'receipt-' + id, raw_artifact_path: file, payload_sha256: sha256Hex(bytes),
-      account_scope: 'synthetic-wave', provider: 'sellersprite', tool_name: 'ranking', observation_cutoff_date: day,
-      pagination_complete: true });
+      account_scope: 'synthetic-wave', provider: 'sellersprite', tool_name: 'ranking', observation_cutoff_date: day });
   }
   return { wave_id: 'owner-wave-id', sources, sources_exhausted: true, discovery_source_receipts: receipts };
 }
@@ -65,6 +65,10 @@ test('a resumed discovery wave advances only its missing query and curator after
     const charged = [];
     let store = openSelectionStore(file);
     try {
+      // The second page was recorded before native pagination flags were persisted.
+      const historical = wave.discovery_source_receipts.pop();
+      store.recordHistoricalAttempt(historical);
+      assert.equal(store.getAttempt(historical.attempt_id).pagination_complete, null);
       const initial = await runSelectionAgentLoop({ store, ...options, manifest: { waves: [wave] },
         providers: { plan(input) { charged.push('plan'); return planWave(input); } } });
       assert.equal(initial.checkpoint.step_id, 'channel_intake', JSON.stringify(initial));
@@ -88,6 +92,7 @@ test('a resumed discovery wave advances only its missing query and curator after
       assert.equal(completed.checkpoint.wave_id, null);
       assert.deepEqual(charged, ['plan', 'second', 'gate0', 'curator']);
       assert.equal(store.db.prepare('SELECT status FROM discovery_waves WHERE wave_id=?').get(wave.wave_id).status, 'exhausted');
+      assert.deepEqual(wave.sources.map(source => store.getAttempt(source.receipt_ref).pagination_complete), [1, 1]);
       assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM reservoir_items').get().n, 2);
     } finally { store.close(); }
   });

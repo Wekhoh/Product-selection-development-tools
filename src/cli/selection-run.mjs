@@ -31,7 +31,7 @@ export function selectionRunStatus(store, batchId, accountScope) {
         pending_evidence: 0, packaging_redesign_shortlist: 0 },
       reservoir_remaining: store._hasTable('reservoir_items') ? db.prepare("SELECT COUNT(*) AS n FROM reservoir_items WHERE status='queued'").get().n : 0,
       openai: { enabled: policy.enabled, month: monthly.month_utc, monthly_limit_cents: policy.monthly_limit_cents,
-        committed_cents: monthly.current_month_committed_cents ?? monthly.committed_cents, pending: monthly.blocking_attempt_ids?.length ?? 0 },
+        committed_cents: monthly.current_month_committed_cents ?? monthly.committed_cents, pending: monthly.active_attempt_count },
       third_party: quota.by_lane, summary };
     if (!run) return board;
     const hasCards = store._hasTable('selection_run_cards');

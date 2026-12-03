@@ -1024,6 +1024,7 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
   }
   if (input) checkOperatorPayload(input);
   const ledger = openOpenAiBudgetLedger(budgetDbPath, testHooks?.testLedgerOptions);
+  let selectionStore;
   let stage;
   try {
     const protectedPaths = [...allProtectedSqlitePaths, ...sqlitePaths(ledger._effectiveRegistryPath), ...inputs];
@@ -1076,8 +1077,9 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       ok = ['completed','failed_known'].includes(receipt?.status);
     } else if (command === 'openai-task' && values.task === 'spec-matcher' && Array.isArray(input)) {
       if (progress) throw new Phase2CliError('打包同行比对通过 SQLite 跟踪各笔单号。');
+      selectionStore = openSelectionStore(dbPath, { readOnly: true });
       result = await runPeerMatchPacks(input, {
-        inputPath, output, enabled: true, client,
+        inputPath, output, enabled: true, client, store: selectionStore, batchId: values['batch-id'], sharedLedger: dbPath === budgetDbPath,
         policy: { ...policy, background: values.background !== false, deleteAfterPersist: values['delete-after'] === true },
         readSpend: attempt => spendReceipt(ledger, attempt, accountScope),
         packSize: values['pack-size'] == null ? undefined : Number(values['pack-size']),
@@ -1208,6 +1210,7 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
     return ok ? 0 : 2;
   } finally {
     await cleanupStagedSingleFile(stage);
+    selectionStore?.close();
     ledger.close();
   }
 }

@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { bindDiscoverySourceReceipts } from './live-assembly.mjs';
 import { containsCompanionQuery } from './discovery.mjs';
 import { resolveChannelMeta } from './discovery-channels.mjs';
+import { terminalReceiptPage } from './adapters/mcp-envelope.mjs';
 import { boundContactSheets, readSelectionWorkflowLine } from './selection-evidence.mjs';
 import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
@@ -188,7 +189,8 @@ function verifiedChannel(store, plan, result, bindings, seen, baseDir, day) {
     return { ...lead, title, phrase_or_title: title, source_channel: plan.channel_id, source_attempt_id: row.attempt_id,
       source_ref: 'request:' + row.attempt_id, observed_at: row.observation_cutoff_date ?? day };
   });
-  return { facts: { leads, pagination_complete: row.pagination_complete === 1 },
+  const paginationComplete = store.recordObservedPagination(row, terminalReceiptPage(data));
+  return { facts: { leads, pagination_complete: paginationComplete },
     receipt: { attempt_id: row.attempt_id, payload_sha256: row.payload_sha256, rows_pointer: result.rows_pointer ?? null } };
 }
 

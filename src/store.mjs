@@ -33,7 +33,7 @@ import {
   resolveChannelMeta,
 } from './discovery-channels.mjs';
 import { canonicalizeConnectorToolName, spApiObservationSpec, validateProviderCall } from './provider-guards.mjs';
-import { inspectMcpReceiptBilling, isPayloadUpstreamFailure } from './adapters/mcp-envelope.mjs';
+import { inspectMcpReceiptBilling, isPayloadUpstreamFailure, terminalReceiptPage } from './adapters/mcp-envelope.mjs';
 import { reuseReservedProviderLookup } from './provider-lookups.mjs';
 import {
   bindSourcingQuotePricingInputs,
@@ -1346,7 +1346,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       }
 
       // Check 4: Reserve synchronously before dispatch (persisting 4-way estimated units for crash safety).
-      assertBatchDispatchOpen(this, spec.batch_id);
+      if (spec.batch_id != null || lane != null) assertBatchDispatchOpen(this, spec.batch_id);
       this.db.prepare(`
         INSERT INTO api_request_ledger (
           attempt_id, logical_request_key, semantic_lock_key, account_scope,
@@ -1405,6 +1405,14 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     if (res.changes !== 1) throw new Error(`Cannot mark attempt ${attemptId} in_flight (not in reserved state).`);
   }
 
+  recordObservedPagination(row, complete) {
+    if (complete != null && row.pagination_complete !== Number(complete)) {
+      this.db.prepare('UPDATE api_request_ledger SET pagination_complete=? WHERE attempt_id=?')
+        .run(Number(complete), row.attempt_id);
+    }
+    return complete ?? (row.pagination_complete === 1);
+  }
+
   completeAttempt(attemptId, {
     payload = undefined,
     payload_sha256 = null,
@@ -1450,7 +1458,8 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       .filter(Boolean).join(' | ') || null;
     const keepReserve = billing_status === 'unknown_not_exposed' ? 1 : 0;
     const now = this._now();
-    const pagVal = pagination_complete === null || pagination_complete === undefined ? null : (pagination_complete ? 1 : 0);
+    const observedPage = terminalReceiptPage(payload) ?? pagination_complete;
+    const pagVal = observedPage == null ? null : (observedPage ? 1 : 0);
 
     const res = this.db.prepare(`
       UPDATE api_request_ledger

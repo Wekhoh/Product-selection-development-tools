@@ -13,6 +13,8 @@ import { buildVerifiedComparableDemandMetric } from '../src/comparable-demand.mj
 import { preparePeerSheets } from '../src/cli/peer-visual-inputs.mjs';
 import { buildStage1DecisionsRequests, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
+import { buildBatchJsonl, parseBatchOutputJsonl } from '../src/openai/client.mjs';
+import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { readSelectionWorkflowLine, readSelectionEvidence } from '../src/selection-evidence.mjs';
 
@@ -167,7 +169,7 @@ function trial(t, items, excluded = [], referencePrice = template.screening.refe
   for (const packet of [packets.main_purchase_entry, ...packets.spec_matches, ...packets.stage1_sheets]) {
     packet.receipt_sha256 = sha256Hex(canonicalJson(packet.receipt));
   }
-  async function run() {
+  async function run(targetStore = store) {
     const source = structuredClone(entry);
     source.demand_pages.page_files = source.demand_pages.pages.map((page, index) => {
       const name = `search-page-${index + 1}.json`;
@@ -179,7 +181,7 @@ function trial(t, items, excluded = [], referencePrice = template.screening.refe
     writeFileSync(join(dir, source.q31_page_file), JSON.stringify(source.q31_page));
     delete source.q31_page;
     source.raw_receipt_files = [...new Set([...source.raw_receipt_files, ...source.demand_pages.page_files, source.q31_page_file])];
-    return assembleAndCommitLiveBatch({ store, profile, specBaseDir: dir, receiptStoreDir: dir,
+    return assembleAndCommitLiveBatch({ store: targetStore, profile, specBaseDir: dir, receiptStoreDir: dir,
       testHooks: { allowTestDoubleReceipt: true },
       spec: { as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: [source] } });
   }
@@ -191,6 +193,39 @@ function trial(t, items, excluded = [], referencePrice = template.screening.refe
   }
   return { entry, run, dir, recordReview, savedForm, store };
 }
+
+test('a settled Batch image comparison binds its original peer and images during formal card assembly', async t => {
+  const { entry, run, dir } = trial(t);
+  const { input, receipt: original } = entry.selection_evidence.spec_matches[0];
+  const task = 'spec-matcher', custom_id = 'confirmed-peer';
+  const { request } = prepareWorkflowTaskRequest(task, input);
+  const batch = buildBatchJsonl([{ custom_id, body: request, workflow_context: { task, input } }]);
+  const { dbPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+  const store = openSelectionStore(dbPath);
+  try {
+    const ledger = openOpenAiBudgetLedger(store, ledgerOpts);
+    const attempt = ledger.reserveBillableRequest({ logicalRequestId: 'settled-batch', endpoint: '/v1/batches',
+      model: request.model, reservedCents: batch.estimated_reservation_cents, payloadSha256: batch.jsonl_sha256,
+      batchManifest: batch.batch_manifest });
+    const response = { status_code: 200, body: { id: 'resp_offline_peer', model: request.model, status: 'completed',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(original.result.output) }] }],
+      usage: { input_tokens: 20, output_tokens: 30 } } };
+    const reconciliation = parseBatchOutputJsonl(JSON.stringify({ custom_id, response }), { lineSpecs: batch.line_specs });
+    assert.equal(reconciliation.usable_count, 1);
+    const receipt = { attempt_id: attempt.attempt_id, reconciliation };
+    ledger.recordTerminalOutcome(attempt.attempt_id, { status: 'completed', contentStatus: reconciliation.content_status,
+      usageCostMicros: reconciliation.total_usage_cost_micros, rawReceipt: receipt });
+    const manifest = { task, items: [{ custom_id, input: structuredClone(input) }] };
+    entry.selection_evidence.spec_matches[0] = { manifest, custom_id, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+    assert.equal((await run(store)).batch.candidates[0].selection_checks.visual_peers, true);
+    const supplied = manifest.items[0].input;
+    supplied.images[1] = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+    assert.equal((await run(store)).batch.candidates[0].selection_checks.visual_peers, false);
+    supplied.images[1] = input.images[1];
+    supplied.peer_listing.asin = 'B0SYNPEER3';
+    assert.equal((await run(store)).batch.candidates[0].selection_checks.visual_peers, false);
+  } finally { store.close(); }
+});
 
 function pricedTrial(t, items, excluded = []) {
   const setup = trial(t, items, excluded, items[0].price);

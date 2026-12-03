@@ -3,7 +3,7 @@ export function designPatentIds(text) {
   return Array.from(matches, ([, digits]) => 'USD' + Number(digits.replaceAll(',', '')) + 'S1');
 }
 
-export function designPatentScope(section) {
+export function designPatentScope(section, publicDesignPatents = []) {
   const applicable = new Map();
   const outOfScopeIds = new Set();
   for (const citation of section?.citations ?? []) {
@@ -14,6 +14,12 @@ export function designPatentScope(section) {
       } else {
         applicable.set(id, citation);
       }
+    }
+  }
+  for (const grant of publicDesignPatents) {
+    if (grant.next_action !== 'compare_official_views') continue;
+    for (const id of designPatentIds(grant.patent_id)) {
+      if (!applicable.has(id)) applicable.set(id, { title: id, url: grant.patent_url, legal_status: grant.legal_status_hint });
     }
   }
   return { applicable, outOfScopeIds };

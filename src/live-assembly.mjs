@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { inspectMcpReceiptBilling, parseMcpReceiptText, unwrapMcpEnvelope } from './adapters/index.mjs';
+import { inspectMcpReceiptBilling, parseMcpReceiptText, terminalReceiptPage, unwrapMcpEnvelope } from './adapters/index.mjs';
 import { assertNoRawPii, isShenzhenDestination, containsSecretToken, invalid1688ReadbackField, serializeRedactedResultBytes } from './contracts.mjs';
 import { loadJsonRelative, unwrapCliTaskPayload } from './adapters/task-receipt.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
@@ -442,7 +442,8 @@ export function bindDiscoverySourceReceipts(store, sources, specBaseDir) {
       claimedHashes.add(rawFileSha);
       const body = unwrapMcpEnvelope(payload);
       const page = body?.page ?? body?.data?.page ?? body;
-      let complete = source.pagination_complete;
+      const terminal = terminalReceiptPage(body);
+      let complete = terminal ?? source.pagination_complete;
       if (page?.hasMore === true && complete === true) {
         const request = payload.request ?? body.request ?? source.params;
         const order = request?.order;
@@ -453,8 +454,7 @@ export function bindDiscoverySourceReceipts(store, sources, specBaseDir) {
         complete = metric.pagination_stopped_at_tail_floor === true;
       }
       if (existing) {
-        if (existing.pagination_complete === 1 && complete === false)
-          store.db.prepare('UPDATE api_request_ledger SET pagination_complete=0 WHERE attempt_id=?').run(existing.attempt_id);
+        store.recordObservedPagination(existing, terminal ?? (complete === false ? false : null));
         continue;
       }
       const { sif, ss_mcp } = inspectMcpReceiptBilling(payload);
@@ -575,16 +575,20 @@ function applySavedCardResearch(candidate, entry, {
 }) {
   const form = store.getCandidateForm(candidate.id);
   const load = value => typeof value === 'string' ? JSON.parse(readFileSync(resolve(specBaseDir, value), 'utf8')) : value;
-  const { attachments, missing } = readCardStep5Receipts(load(entry.step5_receipts), form, specBaseDir, { store, receiptLedger });
+  const packets = load(entry.step5_receipts);
+  const { attachments, missing } = readCardStep5Receipts(packets, form, specBaseDir,
+    { store, receiptLedger, publicDesignPatents: candidate.public_design_patents });
   const evidence = attachments.qualitative_inputs.evidence;
   if (evidence.length) {
     const facts = resolveStage1QualitativeJudgments({
       ...attachments.qualitative_inputs, default_target_variant_asin: candidate.screening?.reference_price_usd?.target_variant_asin,
       spec_verification: candidate.judgments?.existing_solution_fit, patent_visual_comparisons: attachments.patent_visual_comparisons,
+      public_design_patents: candidate.public_design_patents, patent_view_gaps: packets?.patent_view_gaps,
     });
     candidate.judgments = { ...candidate.judgments, ...facts.judgments };
     candidate.patent_visual_comparisons = attachments.patent_visual_comparisons;
     candidate.patent_view_gaps = facts.patent_view_gaps;
+    if (facts.awaiting_patent_views) candidate.selection_hold = 'pending_evidence';
     candidate.design_figures_rule_skipped = facts.design_figures_rule_skipped;
     candidate.return_cause_diagnosis = attachments.return_cause_diagnosis;
     candidate.factory_inquiry_1688 = attachments.factory_inquiry_1688;

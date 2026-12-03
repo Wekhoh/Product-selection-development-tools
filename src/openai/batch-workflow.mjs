@@ -14,7 +14,7 @@ export function batchWorkflowTask(schema) {
   return tasksByContract.get(schema?.properties?.contract?.enum?.[0]) ?? null;
 }
 
-function batchValidationInput(input, wire) {
+export function batchValidationInput(input, wire) {
   const photoRefs = new Map();
   for (const message of wire.input) {
     if (!Array.isArray(message?.content)) continue;

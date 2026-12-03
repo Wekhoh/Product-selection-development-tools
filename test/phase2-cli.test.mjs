@@ -4183,6 +4183,42 @@ test('prune-local verifies individual files across a trial and explicitly named 
   });
 });
 
+test('prune follows SQLite and report manifests through relative files, digests and cycles', async () => {
+  await withTempDirAsync('prune-manifest-chain-', async root => {
+    const trial = join(root, '.local', 'trials', 'source');
+    const report = join(trial, 'report');
+    const inputs = join(trial, 'inputs');
+    mkdirSync(report, { recursive: true });
+    mkdirSync(inputs);
+    mkdirSync(join(root, '.local', 'state'));
+    const database = new DatabaseSync(join(root, '.local', 'state', 'selection.sqlite'));
+    database.exec('CREATE TABLE saved_receipt(path TEXT)');
+    database.prepare('INSERT INTO saved_receipt VALUES(?)').run('.local/trials/source/pack-results.json');
+    database.close();
+    writeFileSync(join(trial, 'pack-results.json'), JSON.stringify({ input_file: 'inputs/pack.json' }));
+    writeFileSync(join(inputs, 'pack.json'), JSON.stringify({ receipt_file: '../pack-results.json', screenshot: 'step_2.png' }));
+    writeFileSync(join(inputs, 'step_2.png'), 'SQLite evidence');
+    const workflow = JSON.stringify({ screenshot: 'step_3.png' });
+    writeFileSync(join(inputs, 'workflow.json'), workflow);
+    writeFileSync(join(inputs, 'step_3.png'), 'report evidence');
+    writeFileSync(join(trial, 'batch-companion.json'), JSON.stringify({ workflow_sha256: sha256Hex(workflow) }));
+    writeFileSync(join(report, 'receipt.json'), '{"status":"complete"}');
+    writeFileSync(join(report, 'result.json'), '{"receipt_file":"../batch-companion.json"}');
+    writeFileSync(join(report, 'index.html'), '<main>Batch result</main>');
+    writeFileSync(join(inputs, 'step_4.png'), 'unreferenced');
+
+    const dry = await runCliMem(['prune-local', '--dry-run'], { repoRoot: root });
+    assert.equal(dry.code, 0, dry.stderr);
+    const inventory = JSON.parse(dry.stdout);
+    assert.deepEqual(inventory.confirmed.files.map(row => row.path), ['.local/trials/source/inputs/step_4.png']);
+    assert.deepEqual(inventory.uncertain.files, []);
+    assert.equal(inventory.deleted, 0);
+    const erase = await runCliMem(['prune-local', '--apply', '--allow-path', join(inputs, 'step_3.png')], { repoRoot: root });
+    assert.notEqual(erase.code, 0);
+    assert.ok(existsSync(join(inputs, 'step_3.png')));
+  });
+});
+
 test('a dry prune leaves a WAL-mode source directory untouched and includes committed evidence still in the WAL', async () => {
   await withTempDirAsync('prune-wal-', async root => {
     const state = join(root, '.local', 'state');

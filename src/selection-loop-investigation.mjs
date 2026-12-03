@@ -1,6 +1,6 @@
 import { BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
 import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
-import { reservoirPhysicalIdentity } from './candidate-specification.mjs';
+import { reservoirPhysicalIdentity, sameSpecification, specificationSha256 } from './candidate-specification.mjs';
 import { prepareLiveBatch } from './live-assembly.mjs';
 import { scoreCandidate } from './scoring.mjs';
 import { applyCardReview, dispatchMissingCardStep5 } from './selection-review.mjs';
@@ -32,11 +32,8 @@ export function mergeCardObservation(entry, incoming) {
 }
 
 function mergeNextFactory(entry, incoming) {
-  if (!entry?.gate4_history?.length) {
-    return incoming.form && incoming.candidate ? incoming : mergeCardObservation(entry, incoming);
-  }
-  // Older collectors return the entire original card. For a recheck, only the
-  // newly collected sourcing facts belong to this action.
+  // Collectors may return a whole card. This observation updates sourcing;
+  // the calibrated fee and any signed review already belong to the saved card.
   const sourcing = {};
   for (const field of ['quotes_1688', 'raw_receipt_files', 'sourcing_search_receipt', 'offer_rank_receipt',
     'offer_rank_receipt_file', 'search_offer_rank_receipt', 'search_offer_rank_receipt_file']) {
@@ -51,6 +48,12 @@ function selectedPeriod(score) {
       p => p.id === (score.qualification?.primary_period_id ?? score.qualification?.display_period_id),
     ) ?? score
   );
+}
+
+function needsNextFactory({ margins, factories, score }) {
+  return margins?.[0] < BUSINESS_THRESHOLDS.pre_ad_margin_floor && factories.needs_another_before_cost_kill &&
+    !selectedPeriod(score).screening?.conditions?.some(condition =>
+      condition.id !== 'margin' && ['fail', 'defer'].includes(condition.status));
 }
 
 function makePrepared(entry, context) {
@@ -86,6 +89,37 @@ function validateClaimEntry(entry, claim) {
     throw new Error('实查卡与入池线索指定的 form_id 不符。');
   }
   return { formId, links };
+}
+
+function decidedForm(entry, claim, { store, journal, asOfDate }, saved) {
+  const { formId, links } = validateClaimEntry(entry, claim);
+  const form = store.getCandidateForm(formId);
+  if (!form || (entry.force_form_update && entry.form && specificationSha256(entry.form) !== form.spec_sha256)) return null;
+  if (entry.form?.spec_sha256 && !sameSpecification(form, entry.form.spec_version, entry.form.spec_sha256)) return null;
+  const owner = store.getCalibrationTrackingForForm(formId, form.spec_version);
+  const earlierClaim = journal.claims().some(other => other.claim_sequence < claim.claim_sequence &&
+    other.form_id === formId && other.target_spec_version === form.spec_version);
+  const reserved = ['keep', 'sample_check'].includes(owner?.owner_decision) || owner?.owner_decision_source === 'script_demo_excluded';
+  if (!reserved && !earlierClaim) {
+    if (claim.recheck_requested) return null;
+    const presented = store.db.prepare(`SELECT 1 FROM candidate_presentations
+      WHERE form_id=? AND spec_version=? AND delivery_kind='report_verified'`).get(formId, form.spec_version);
+    const sealed = store.db.prepare(`SELECT 1 FROM reservoir_items r JOIN selection_run_cards c
+      ON c.reservoir_id=r.reservoir_id AND c.batch_id=r.claim_batch_id
+      WHERE r.form_id=? AND r.target_spec_version=? AND r.inspected_spec_sha256=? AND c.next_action='sealed'
+        AND c.disposition IN ('hard_excluded','deferred','private_mold_reserved')`).get(formId, form.spec_version, form.spec_sha256);
+    // A low first quote can temporarily reject the gate of a card still in progress.
+    // Only a newly identified specification inherits that stored gate as a prior decision.
+    const priorDecision = (!saved?.entry_json || saved.next_action === 'investigate') &&
+      store.reservoir.specificationDecisionReason(form);
+    if (!presented && !sealed && !priorDecision && owner?.owner_decision_source !== 'owner_confirmed' &&
+        owner?.system_verdict !== 'private_mold_reserved' && !store.reservoir.isProductPermanentlyExcluded(formId)) return null;
+  }
+  if (links.some(hit => hit.proposed_spec_version != null && hit.proposed_spec_version !== form.spec_version)) {
+    throw new Error('实查规格版本与入池线索不符。');
+  }
+  journal.bindForm(claim, form, journal.observationWindow().cardAsOfDate(entry, asOfDate));
+  return form;
 }
 
 function earlyObservation(entry, claim, context) {
@@ -155,8 +189,8 @@ function advanceRecordedObservation(claim, observed, options, submittedReview) {
   const sourced = factories.checked_factory_quotes_count > 0 && margins?.[0] >= floor;
   let next = nextMarketObservation(observed);
   const terminal = ['excluded','deferred'].includes(score.queue) || score.effective_disposition === 'private_mold_reserved';
-  if (terminal) next = 'sealed';
-  else if (!next && margins?.[0] < floor && factories.needs_another_before_cost_kill) next = 'next_complete_factory';
+  if (!next && needsNextFactory(observed)) next = 'next_complete_factory';
+  else if (terminal) next = 'sealed';
   else if (!next && sourced && !candidate.sp_api_calibration?.finalist_calibration_complete) next = 'sp_api_finalist';
   else if (!next && sourced && !candidate.selection_hold && candidate.step5_research.missing_tasks.length) next = 'Step5';
   else if (!next && score.qualification.counts_toward_target && !review) next = 'Gate4';
@@ -174,20 +208,20 @@ function advanceRecordedObservation(claim, observed, options, submittedReview) {
 // Host/operator intake uses the same evidence verifier as automatic collection.
 // One call records one observed fragment; no provider or background executor is opened.
 export function recordSelectionCardStep(store, { batchId, reservoirId, step, fragment, sourceDir, testHooks, enrichBatchFn }) {
-  const run = store.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(batchId);
-  if (!run?.context_json || run.delivery_json || run.dispatch_frozen) throw new Error('批次未开始实查或已收口。');
-  const claim = store.db.prepare(`SELECT *,manual_recheck_requested AS recheck_requested FROM reservoir_items
-    WHERE reservoir_id=? AND claim_batch_id=? AND status IN ('investigating','paused_external')`).get(reservoirId,batchId);
-  if (!claim) throw new Error('该规格没有本批在途领卡。');
-  const journal = new SelectionRunJournal(store,batchId,run.as_of_date,run.target,run.report_dir);
-  const card = journal.card(claim);
-  if (step !== (card?.next_action ?? 'investigate')) throw new Error('当前唯一下一步为 ' + (card?.next_action ?? 'investigate'));
-  const context = JSON.parse(run.context_json);
-  const specBaseDir = card?.source_dir ?? sourceDir;
-  const options = { store, journal, profile: context.profile, batchId, asOfDate: run.as_of_date, dbPath: store.dbPath,
-    specBaseDir, manifest: {}, receiptStoreDir: context.receiptStoreDir, testHooks, enrichBatchFn };
-  journal.acquire({ limit: run.target, context });
-  try {
+  return store.runInTransaction(() => {
+    const run = store.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(batchId);
+    if (!run?.context_json || run.delivery_json || run.dispatch_frozen) throw new Error('批次未开始实查或已收口。');
+    const claim = store.db.prepare(`SELECT *,manual_recheck_requested AS recheck_requested FROM reservoir_items
+      WHERE reservoir_id=? AND claim_batch_id=? AND status IN ('investigating','paused_external')`).get(reservoirId, batchId);
+    if (!claim) throw new Error('该规格没有本批在途领卡。');
+    const journal = new SelectionRunJournal(store, batchId, run.as_of_date, run.target, run.report_dir);
+    const card = journal.card(claim);
+    const expected = card?.next_action ?? 'investigate';
+    if (step !== expected) throw new Error('当前唯一下一步为 ' + expected);
+    const context = JSON.parse(run.context_json);
+    const specBaseDir = card?.source_dir ?? sourceDir;
+    const options = { store, journal, profile: context.profile, batchId, asOfDate: run.as_of_date, dbPath: store.dbPath,
+      specBaseDir, manifest: {}, receiptStoreDir: context.receiptStoreDir, testHooks, enrichBatchFn };
     let entry = journal.savedEntry(card);
     if (step === 'Step5') entry = mergeCardObservation(entry,{ step5_receipts: fragment });
     else if (step === 'Gate4') entry = { ...entry, gate4_receipt: fragment.envelope ?? fragment,
@@ -195,6 +229,11 @@ export function recordSelectionCardStep(store, { batchId, reservoirId, step, fra
       ...(fragment.attachmentFiles ? { evidence_review_attachment_files: fragment.attachmentFiles.map(attachment => attachment.file) } : {}) };
     else if (step === 'next_complete_factory') entry = mergeNextFactory(entry, fragment);
     else entry = mergeCardObservation(entry,fragment);
+    const decided = decidedForm(entry, claim, options, card);
+    if (decided) {
+      journal.finishCard({ claim, form: decided, duplicate: true });
+      return { batch_id: batchId, reservoir_id: reservoirId, form_id: claim.form_id, next_action: 'sealed' };
+    }
     let next = earlyObservation(entry,claim,options);
     if (!next) {
       const observed = inspectEvidence(entry,claim,options);
@@ -202,13 +241,8 @@ export function recordSelectionCardStep(store, { batchId, reservoirId, step, fra
     } else {
       journal.progress(claim,next,{entry,sourceDir:specBaseDir});
     }
-    const checkpoint = { reservoir_id: reservoirId, form_id: claim.form_id, spec_version: claim.target_spec_version, step_id: next };
-    store.db.prepare('UPDATE selection_runs SET checkpoint_json=?,updated_at=? WHERE batch_id=? AND worker_token=?')
-      .run(JSON.stringify(checkpoint),store._now(),batchId,journal.token);
     return { batch_id: batchId, reservoir_id: reservoirId, form_id: claim.form_id, next_action: next };
-  } finally {
-    store.db.prepare("UPDATE selection_runs SET worker_token=NULL,status='paused' WHERE batch_id=? AND worker_token=?").run(batchId,journal.token);
-  }
+  });
 }
 
 export async function investigate(claim, options, cursor) {
@@ -247,6 +281,10 @@ export async function investigate(claim, options, cursor) {
     return combined;
   };
   if (!record) {
+    if (claim.form_id) {
+      const decided = decidedForm({ id: claim.form_id, card_as_of_date: claim.card_as_of_date }, claim, options, saved);
+      if (decided) return { claim, form: decided, duplicate: true };
+    }
     journal.beforeDispatch();
     if (providers.observe) record = await observe('investigate', null);
     else if (providers.investigate) record = await providers.investigate(claim, providerContext);
@@ -274,6 +312,9 @@ export async function investigate(claim, options, cursor) {
       return primary;
     });
   }
+  const decided = decidedForm(selected, inspectedClaim, options, saved);
+  Object.assign(claim, inspectedClaim);
+  if (decided) return { claim, form: decided, duplicate: true };
   let early;
   while ((early = earlyObservation(selected,inspectedClaim,options)) != null) {
     Object.assign(claim,inspectedClaim);
@@ -290,36 +331,13 @@ export async function investigate(claim, options, cursor) {
       store.linkLeadToForm({ lead_id: hit.lead_id, form_id: formId, link_role: 'primary_discovery' });
     }
   }
-  const otherCopy = journal
-    .claims()
-    .some(
-      other =>
-        other.claim_sequence < claim.claim_sequence &&
-        other.form_id === formId &&
-        other.target_spec_version === form.spec_version,
-    );
-  const owner = store.getCalibrationTrackingForForm(formId, form.spec_version);
-  const protectedDecision = ['keep', 'sample_check'].includes(owner?.owner_decision) ||
-    owner?.owner_decision_source === 'script_demo_excluded';
-  const alreadyDecided = owner?.owner_decision_source === 'owner_confirmed' || store.db
-    .prepare("SELECT 1 FROM candidate_presentations WHERE form_id=? AND spec_version=? AND delivery_kind='report_verified'")
-    .get(formId, form.spec_version);
-  if (otherCopy || protectedDecision || (claim.recheck_requested !== 1 && alreadyDecided))
-    return { claim, form, duplicate: true };
-
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
   let next;
-  while (providers.observe && (next = nextMarketObservation(observed)) != null) {
+  while ((next = nextMarketObservation(observed)) != null) {
     observed = inspectEvidence(await observe(next, observed.entry, observed), claim, options);
   }
   const followups = [...(observed.entry.followup_factories ?? manifest.followup_factories?.[formId] ?? [])];
-  while (
-    observed.margins?.[0] < floor &&
-    observed.factories.needs_another_before_cost_kill &&
-    !selectedPeriod(observed.score).screening?.conditions?.some(
-      c => c.id !== 'margin' && ['fail', 'defer'].includes(c.status),
-    )
-  ) {
+  while (needsNextFactory(observed)) {
     cursor.stepId = 'next_complete_factory';
     journal.progress(claim, cursor.stepId, { entry: observed.entry, sourceDir: specBaseDir });
     journal.beforeDispatch();
@@ -367,6 +385,10 @@ export async function investigate(claim, options, cursor) {
       code: 'SP_API_UNAVAILABLE_PAUSED',
       surface_id: 'sp_api',
     });
+    if (needsNextFactory(observed)) {
+      journal.progress(claim, 'next_complete_factory', { entry: observed.entry, sourceDir: specBaseDir, sourced: false });
+      return { claim, continueForeground: true };
+    }
   }
   const ready = observed.factories.checked_factory_quotes_count > 0 && observed.margins?.[0] >= floor &&
     !['excluded','deferred'].includes(observed.score.queue) && !observed.candidate.selection_hold;
@@ -437,9 +459,7 @@ function routeGate4Finding({ reviewed, review, claim, observed, options, already
     score = scoreCandidate(candidate, profile);
   }
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
-  const otherHardStop = selectedPeriod(score).screening?.conditions?.some(condition =>
-    condition.id !== 'margin' && ['fail', 'defer'].includes(condition.status));
-  const needsFactory = !stillPending && !otherHardStop && margins[0] < floor && factories.needs_another_before_cost_kill;
+  const needsFactory = !stillPending && needsNextFactory(rebuilt);
   const needsReview = !stillPending && margins[0] >= floor && score.qualification.counts_toward_target;
   const reviewCheckpoint = { entry: amended, sourceDir: options.specBaseDir, sourced: !stillPending && margins[0] >= floor,
     prequalified: needsReview, reviewId: review.reviewId, receiptSha: review.receiptSha };
@@ -491,7 +511,8 @@ async function completeResearch(claim, options, cursor, observed) {
     journal.progress(claim, 'adjudicate', { entry, sourceDir: specBaseDir });
     const awaitingInquiry = candidate.step5_research.missing_tasks.every(task => task === 'factory-inquiry-1688') &&
       !score.qualification.counts_toward_target;
-    if (candidate.step5_research.missing_tasks.length && !awaitingInquiry && !['excluded','deferred'].includes(score.queue)) {
+    const awaitingViews = candidate.selection_hold === 'pending_evidence' && candidate.step5_research.missing_tasks.includes('patent-visual-compare');
+    if (candidate.step5_research.missing_tasks.length && !awaitingInquiry && !awaitingViews && !['excluded','deferred'].includes(score.queue)) {
       throw new Error('Step 5 缺少回执：' + candidate.step5_research.missing_tasks.join('、'));
     }
   }

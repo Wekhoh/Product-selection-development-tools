@@ -7,19 +7,153 @@ import { buildStage1DecisionsRequests, parseStage1DecisionsResponses } from '../
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { runSelectionAgentLoop } from '../src/selection-agent-loop.mjs';
-import { SelectionRunJournal } from '../src/selection-loop-journal.mjs';
+import { assertBatchDispatchOpen, SelectionRunJournal } from '../src/selection-loop-journal.mjs';
+import { recordSelectionCardStep } from '../src/selection-loop-investigation.mjs';
 import { applyCardReview } from '../src/selection-review.mjs';
 import { canonicalJson } from '../src/utils/objects.mjs';
 import {
   TINY_PNG_B64,
   loadR59Profile,
   makeActivatedTestBudgetDb,
+  makeSpApiFeesEstimate,
   runCliMem,
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
 
-import { completedInvestigation, day, physical, investigation, taskLine, storeLead, deepReceipts, reviewed } from './helpers/card-receipts.mjs';
+import { completedInvestigation, day, physical, investigation, observedFactoryPrice, taskLine, storeLead, deepReceipts, reviewed } from './helpers/card-receipts.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+
+test('recording the foreground form leaves a concurrent Step 5 worker and its batch status intact', async () => {
+  await withTempDirAsync('card-observation-', async dir => {
+    const path = join(dir, 'selection.sqlite');
+    const store = openSelectionStore(path);
+    const operator = openSelectionStore(path);
+    const background = Promise.withResolvers();
+    const foreground = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let run;
+    try {
+      const first = investigation(store, dir, 'researching');
+      const second = await completedInvestigation(store, dir, 'recording');
+      storeLead(store, 'researching');
+      const claim = storeLead(store, 'recording');
+      const batchId = 'simultaneous';
+      run = runSelectionAgentLoop({ store, batchId, asOfDate: day, limit: 2, profile: loadR59Profile(),
+        reportDir: join(dir, 'report'), specBaseDir: dir, receiptStoreDir: dir, testHooks: { allowTestDoubleReceipt: true },
+        manifest: { investigations: { researching: first } }, providers: {
+          step5: async ({ form }) => { background.resolve(); await release.promise; return deepReceipts(form); },
+          investigate: async () => { foreground.resolve(); await release.promise; throw new Error('waiting for field receipts'); },
+          review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included'),
+        } });
+      await Promise.all([background.promise, foreground.promise]);
+      const batch = () => operator.db.prepare('SELECT worker_token,status,checkpoint_json FROM selection_runs WHERE batch_id=?').get(batchId);
+      const before = batch();
+      const saved = recordSelectionCardStep(operator, { batchId, reservoirId: claim.reservoir_id,
+        step: 'investigate', fragment: { form: second.form, physical_spec: physical, as_of_date: day }, sourceDir: dir });
+      assert.equal(saved.next_action, 'main_entry');
+      assert.deepEqual(batch(), before);
+      release.resolve();
+      assert.equal((await run).checkpoint.step_id, 'main_entry');
+      const resumed = await runSelectionAgentLoop({ store, batchId, manifest: { investigations: { recording: second } },
+        testHooks: { allowTestDoubleReceipt: true } });
+      assert.equal(resumed.selection_ledger.delivered, 2);
+    } finally { release.resolve(); await run; operator.close(); store.close(); }
+  });
+});
+
+test('dispatch checks the current delivered count and the current sourcing pause', t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  const journal = new SelectionRunJournal(store, 'gate', day, 1, 'unused-report');
+  journal.acquire({ limit: 1, context: {} });
+  storeLead(store, 'counted');
+  journal.nextClaim(new Map());
+  store.db.prepare('UPDATE selection_run_cards SET gate4_delivered=1 WHERE batch_id=?').run('gate');
+  assert.throws(() => assertBatchDispatchOpen(store, 'gate'), { code: 'SELECTION_TARGET_REACHED' });
+  store.db.prepare('UPDATE selection_run_cards SET gate4_delivered=0 WHERE batch_id=?').run('gate');
+  store.db.prepare("INSERT INTO surface_pause_state(surface_id,status,updated_at) VALUES('1688','CAPTCHA_PAUSED',?)").run(store._now());
+  assert.throws(() => assertBatchDispatchOpen(store, 'gate'), { code: 'CAPTCHA_PAUSED' });
+});
+
+test('a true foreground sourcing pause is durable before outstanding background work can dispatch its next task', async () => {
+  await withTempDirAsync('foreground-challenge-', async dir => {
+    const store = openSelectionStore(':memory:');
+    const inResearch = Promise.withResolvers();
+    const challenged = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let run;
+    try {
+      const kit = investigation(store, dir, 'under-review');
+      storeLead(store, 'under-review');
+      storeLead(store, 'challenge');
+      let reviewCalls = 0;
+      run = runSelectionAgentLoop({ store, batchId: 'challenge-stop', asOfDate: day, limit: 2, profile: loadR59Profile(),
+        specBaseDir: dir, receiptStoreDir: dir, reportDir: join(dir, 'report'), manifest: { investigations: { 'under-review': kit } },
+        testHooks: { allowTestDoubleReceipt: true }, providers: {
+          step5: async ({ form }) => { inResearch.resolve(); await release.promise; return deepReceipts(form); },
+          investigate: async () => { await inResearch.promise; challenged.resolve(); return { pause: { status: 'CAPTCHA_PAUSED', surface_id: '1688' } }; },
+          review: () => { reviewCalls++; throw new Error('unexpected review'); },
+        } });
+      await challenged.promise;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(store.reservoir.getActivePause()?.status, 'CAPTCHA_PAUSED');
+      release.resolve();
+      assert.equal((await run).checkpoint.code, 'CAPTCHA_PAUSED');
+      assert.equal(reviewCalls, 0);
+    } finally { release.resolve(); await run; store.close(); }
+  });
+});
+
+test('calibrated fees below the floor send one checked factory back for a second quote', async () => {
+  await withTempDirAsync('calibrated-factory-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const id = 'calibrated-kit';
+      const entry = investigation(store, dir, id);
+      storeLead(store, id);
+      const calibration = entry.sp_api_calibration_inputs;
+      delete entry.sp_api_calibration_inputs;
+      const files = entry.raw_receipt_files.filter(name => Object.keys(calibration).some(key => name.endsWith('-' + key + '.json')));
+      entry.raw_receipt_files = entry.raw_receipt_files.filter(name => !files.includes(name));
+      calibration.feesEstimateRaw = makeSpApiFeesEstimate({ asin: calibration.asin, priceUsd: calibration.price_usd,
+        referralUsd: calibration.price_usd * 0.4, fbaUsd: 4 });
+      writeFileSync(join(dir, id + '-feesEstimateRaw.json'), JSON.stringify(calibration.feesEstimateRaw));
+      const batchId = 'calibration';
+      let calibrations = 0;
+      const paused = await runSelectionAgentLoop({ store, batchId, asOfDate: day, limit: 1, maxWaves: 0,
+        specBaseDir: dir, reportDir: join(dir, 'report'), profile: loadR59Profile(), manifest: { investigations: { [id]: entry } },
+        providers: { calibrate() { calibrations++; return { sp_api_calibration_inputs: calibration, raw_receipt_files: files }; } } });
+      assert.equal(calibrations, 1);
+      assert.equal(paused.checkpoint?.step_id, 'next_complete_factory');
+      const second = observedFactoryPrice(entry.quotes_1688[0], store.getCandidateForm(id), dir, 'another-factory', 65);
+      const outcome = await runSelectionAgentLoop({ store, batchId, maxWaves: 0, providers: { nextFactory: () => ({ quotes_1688: [second] }) } });
+      assert.equal(outcome.selection_ledger.dispositions.hard_excluded, 1);
+      assert.equal(store.getQuotesForForm(id).length, 2);
+    } finally { store.close(); }
+  });
+});
+
+test('resuming without a collector holds the next market observation open for its original receipt', async () => {
+  await withTempDirAsync('wait-for-peer-', async dir => {
+    const path = join(dir, 'state.sqlite');
+    const store = openSelectionStore(path);
+    try {
+      const entry = investigation(store, dir, 'await-peers');
+      entry.selection_evidence.stage1_sheets = [];
+      entry.selection_evidence.spec_matches = [];
+      storeLead(store, 'await-peers');
+      const first = await runSelectionAgentLoop({ store, batchId: 'observing', asOfDate: day, profile: loadR59Profile(), limit: 1,
+        reportDir: join(dir, 'report'), specBaseDir: dir, manifest: { investigations: { 'await-peers': entry } },
+        providers: { observe() { throw new Error('awaiting original peer evidence'); } } });
+      assert.equal(first.checkpoint?.step_id, 'visual_peers');
+      const resumed = await runCliMem(['resume', '--db', path, '--batch-id', 'observing', '--run', '--max-waves', '0']);
+      assert.equal(resumed.code, 0, resumed.stderr);
+      assert.equal(JSON.parse(resumed.stdout).checkpoint?.step_id, 'visual_peers');
+      const saved = store.db.prepare('SELECT next_action,decision_json FROM selection_run_cards').get();
+      assert.deepEqual([saved.next_action, saved.decision_json], ['visual_peers', null]);
+    } finally { store.close(); }
+  });
+});
 
 test('enabling research on a selection run requires the account budget database', async () => {
   await withTempDirAsync('selection-budget-binding-', async dir => {
@@ -258,6 +392,28 @@ test('a restarted batch resumes the second factory at its target and skips seale
       assert.deepEqual(calls, ['factory-followup']);
       assert.equal(store.getQuotesForForm(form.form_id).length, 2);
       assert.equal(store.db.prepare('SELECT status FROM reservoir_items WHERE form_id=?').get(form.form_id).status, 'scratched_spec');
+
+      // A fresh, unbound lead can resolve to a specification sealed in the earlier batch.
+      const aliases = new Map();
+      for (const [id, entry] of Object.entries(entries)) {
+        aliases.set(storeLead(store, 'alias-' + id).reservoir_id, entry);
+      }
+      const searches = [];
+      const later = await runSelectionAgentLoop({ ...base, store, batchId: 'later', reportDir: join(dir, 'later'),
+        providers: { observe({ claim, action }) {
+          searches.push(action);
+          assert.equal(action, 'investigate', 'market research restarted after the sealed specification was identified');
+          return { form: aliases.get(claim.reservoir_id).form, physical_spec: physical, as_of_date: day };
+        } } });
+      assert.deepEqual(searches, ['investigate', 'investigate']);
+      assert.equal(later.selection_ledger.inspected, 0);
+
+      const manual = storeLead(store, 'reported-alias');
+      const recording = await runSelectionAgentLoop({ ...base, store, batchId: 'record-alias', reportDir: join(dir, 'manual') });
+      assert.equal(recording.checkpoint?.step_id, 'investigate');
+      const recorded = recordSelectionCardStep(store, { batchId: 'record-alias', reservoirId: manual.reservoir_id,
+        step: 'investigate', sourceDir: dir, fragment: { form: privateKit.form, physical_spec: physical, as_of_date: day } });
+      assert.equal(recorded.next_action, 'sealed');
     } finally { store.close(); }
   });
 });
@@ -580,7 +736,13 @@ test('a named recheck of a presented owner drop survives a pause and records the
       const retry = { ...options, batchId: 'named-recheck', reportDir: join(dir, 'second'), providers: {} };
       const paused = await runSelectionAgentLoop(retry);
       assert.equal(paused.checkpoint?.step_id, 'Gate4', 'The same specification already has all four Step 5 receipts.');
+      const purchaseReceipt = entry.selection_evidence.main_purchase_entry;
       delete entry.selection_evidence.main_purchase_entry;
+      const awaitingReceipt = await runSelectionAgentLoop(retry);
+      assert.equal(awaitingReceipt.checkpoint?.step_id, 'main_entry');
+      assert.deepEqual(presentations(), originalPresentation);
+      entry.selection_evidence.main_purchase_entry = purchaseReceipt;
+      entry.raw_receipt_files = entry.raw_receipt_files.filter(file => !file.startsWith('category-demand-'));
       const result = await runSelectionAgentLoop(retry);
       assert.equal(result.selection_ledger?.inspected, 1, JSON.stringify(result));
       assert.equal(result.selection_ledger.dispositions.pending_evidence, 1);
@@ -735,7 +897,7 @@ test('a genuine ranking wave runs planner, channel, Luna and curator before cons
       assert.equal(see.status, 'exhausted');
       assert.equal(JSON.parse(see.channel_outcomes_json).directions['1'], 'has_leads');
       const held = investigation(store, dir, 'fresh-form');
-      delete held.selection_evidence.main_purchase_entry;
+      held.raw_receipt_files = held.raw_receipt_files.filter(file => !file.startsWith('category-demand-'));
       const resume = await runSelectionAgentLoop({
         store,
         profile: loadR59Profile(),
@@ -819,6 +981,8 @@ test('a low first quote requests a second factory and a missing finalist calibra
       delete uncalibrated.sp_api_calibration_inputs;
       uncalibrated.raw_receipt_files = uncalibrated.raw_receipt_files.filter(name =>
         !['catalogItemRaw', 'feesEstimateRaw', 'restrictionsRaw'].some(key => name.endsWith('-' + key + '.json')));
+      delete initial.sp_api_calibration_inputs;
+      initial.raw_receipt_files = uncalibrated.raw_receipt_files;
       const options = {
         store,
         profile: loadR59Profile(),

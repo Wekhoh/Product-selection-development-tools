@@ -158,9 +158,6 @@ function referenceIndex(root, rows) {
     }
     for (const url of source.matchAll(/url\(\s*['"]?([^)'"]+)['"]?\s*\)/gi)) match(url[1], docDir);
   }
-  function isReferenced(path) {
-    return refs.has(path) || (hashes.size > 0 && hashes.has(contentDigest(rows.get(path))));
-  }
   function bindContentReferences() {
     if (!hashes.size) return;
     // When the source already identifies the actual file, its SHA verifies that
@@ -172,7 +169,7 @@ function referenceIndex(root, rows) {
       if (hashes.has(digest) && !located.has(digest)) refs.add(path);
     }
   }
-  return { scan, refs, isReferenced, bindContentReferences, superseded: new Set() };
+  return { scan, refs, bindContentReferences, superseded: new Set() };
 }
 
 function databaseFiles(path) {
@@ -286,20 +283,26 @@ function reportIndex(rows, index) {
     latest = report.time;
     for (const file of files) index.refs.add(key(file.name));
   }
-  // A persisted delivery can be older than the latest report. Follow its exact
-  // attachments too, including files cited by HTML and other report triplets.
-  let remaining = reports;
-  while (remaining.length) {
-    const active = remaining.filter(report => report.files.some(file => index.isReferenced(key(file.name))));
-    if (!active.length) break;
-    const processed = new Set(active);
-    for (const report of active) {
-      for (const file of report.files) {
-        index.refs.add(key(file.name));
+  const reportByFile = new Map();
+  for (const report of reports) {
+    for (const file of report.files) reportByFile.set(key(file.name), report);
+  }
+  const visited = new Set();
+  for (;;) {
+    // Set iteration also visits newly found relative paths. Scan each manifest once, even in a cycle.
+    for (const path of index.refs) {
+      if (visited.has(path)) continue;
+      visited.add(path);
+      const report = reportByFile.get(path);
+      if (report) for (const sibling of report.files) index.refs.add(key(sibling.name));
+      if (report || /\.json$/i.test(path)) {
+        const file = rows.get(path);
         index.scan(readFileSync(file.path, 'utf8'), dirname(file.path));
       }
     }
-    remaining = remaining.filter(report => !processed.has(report));
+    const count = index.refs.size;
+    index.bindContentReferences();
+    if (index.refs.size === count) break;
   }
 }
 
@@ -346,7 +349,6 @@ export function pruneLocal(rootPath, { apply = false, dryRun = false, allowPaths
   const assertCurrentDatabase = collectReferences(root, index, scratch);
   const verified = Boolean(assertCurrentDatabase);
   reportIndex(rows, index);
-  index.bindContentReferences();
   const rowsBySize = new Map();
   for (const row of rows.values()) {
     if (!rowsBySize.has(row.size)) rowsBySize.set(row.size, []);

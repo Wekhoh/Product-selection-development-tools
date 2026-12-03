@@ -229,6 +229,10 @@ export class ReservoirStore {
     return this.store.db.prepare(`SELECT ${EVALUATION_COLUMNS} FROM evaluations WHERE form_id = ? ${EVALUATION_ORDER}`).all(formId);
   }
 
+  specificationDecisionReason(form) {
+    return specificationDecision(form, this.#evaluationsFor(form.form_id)).reason;
+  }
+
   getCandidateForm(formId) {
     const form = this.store.db.prepare('SELECT * FROM candidate_forms WHERE form_id = ?').get(formId);
     if (!form) return null;
@@ -350,12 +354,14 @@ export class ReservoirStore {
                 OR c.system_verdict = 'private_mold_reserved'))))
           AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM reservoir_items s WHERE s.form_id = r.form_id
             AND s.target_spec_version = f.spec_version AND s.inspected_spec_sha256 = f.spec_sha256 AND s.scratch_scope = 'spec_version_only'))
-        ORDER BY r.manual_recheck_requested DESC, ((r.promotion_track IS ?) = ?) DESC,
+        ORDER BY r.manual_recheck_requested DESC, EXISTS (SELECT 1 FROM selection_run_cards ready
+          WHERE ready.reservoir_id=r.reservoir_id AND ready.next_action='ready_for_delivery') DESC,
+          ((r.promotion_track IS ?) = ?) DESC,
           CASE WHEN r.promotion_track = ? THEN r.rowid END, r.potential_rank ASC NULLS LAST,
           r.corroboration_count DESC, r.rowid`);
       for (const candidate of candidates.iterate(batchId, STEADY, protectSteady, STEADY)) {
         if (candidate.form_id && !candidate.manual_recheck_requested &&
-          specificationDecision(candidate, this.#evaluationsFor(candidate.form_id)).reason) continue;
+          this.specificationDecisionReason(candidate)) continue;
         const item = db.prepare(`UPDATE reservoir_items SET status = 'investigating', claim_sequence = ?, claim_batch_id = ?,
           updated_at = ? WHERE reservoir_id = ? RETURNING *, manual_recheck_requested AS recheck_requested`)
           .get((last?.claim_sequence ?? 0) + 1, batchId, this.store._now(), candidate.reservoir_id);
@@ -452,7 +458,7 @@ export class ReservoirStore {
       }
       if (row.manual_recheck_requested) return row;
       if (row.scratch_scope !== 'spec_version_only' && !['drop', 'hold'].includes(calibration?.owner_decision) &&
-        !specificationDecision(form, this.#evaluationsFor(row.form_id)).reason) {
+        !this.specificationDecisionReason(form)) {
         throw new Error('Only a scratched or excluded specification can be requeued for recheck.');
       }
       if (dryRun) return row;

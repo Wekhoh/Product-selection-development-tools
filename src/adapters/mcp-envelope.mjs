@@ -145,3 +145,11 @@ export function isFailedUnwrappedBody(unwrapped) {
   return false;
 }
 
+export function terminalReceiptPage(raw) {
+  const body = unwrapMcpEnvelope(raw);
+  const page = body?.page ?? body?.data?.page ?? body;
+  if (page?.truncated === true || body?.truncated === true) return false;
+  // Pages with more rows may still have a separately verified sales-floor stop.
+  return page?.hasMore === false ? true : null;
+}
+

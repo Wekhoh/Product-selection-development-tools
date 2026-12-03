@@ -11,6 +11,7 @@ import { ingestSellerSpriteMonthlyArchiveMarket } from './adapters/sellersprite.
 import { extractSifThreeTierBidPlan } from './adapters/sif.mjs';
 import { workflowFactDigest } from './adapters/task-receipt.mjs';
 import { packSpecMatcherInputs } from './openai/peer-spec-matches.mjs';
+import { batchValidationInput } from './openai/batch-workflow.mjs';
 import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
   workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import {
@@ -159,8 +160,11 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
     const expected = workflowFactDigest({ task, accountScope, inputSha256: sha256Hex(canonicalJson(input)), requestId, model, result });
     if (expected !== source.workflow_fact_sha256) return null;
   } else if (savedContext) {
-    if (savedContext.task !== task || savedContext.logical_request_id !== requestId ||
-        canonicalJson(savedContext.input) !== canonicalJson(freezeWorkflowTaskContext(task, input))) return null;
+    if (savedContext.task !== task || savedContext.logical_request_id !== requestId) return null;
+    const frozen = freezeWorkflowTaskContext(task, input);
+    const saved = canonicalJson(savedContext.input);
+    if (saved !== canonicalJson(frozen) &&
+        saved !== canonicalJson(batchValidationInput(frozen, WORKFLOW_RESPONSES_TASKS[task].buildRequest(frozen, options)))) return null;
   } else if (!hasAdmittedCardReceipt(receiptLedger, form, task, input, outputSha, accountScope)) {
     const matchedModel = historicSubmissionModel(task, input, options, requestId, accountScope, packet.custom_id == null);
     if (!matchedModel) return null;

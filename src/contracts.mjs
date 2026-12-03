@@ -58,6 +58,12 @@ const SENSITIVE_PII_KEYS = new Set([
   'detailed_address',
 ]);
 
+const NUMERIC_ID_FIELDS = new Set([
+  'node', 'nodeid', 'nodeids', 'nodepath', 'nodepaths', 'nodeidpath', 'nodeidpaths', 'leafnodeid', 'browsenodeid', 'browsenodeids',
+  'categoryid', 'categoryids', 'rootcategoryid', 'subcategoryid', 'productid', 'itemid', 'offerid',
+  'skuid', 'orderid', 'amazonorderid', 'timestamp', 'createdat', 'updatedat',
+]);
+
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
 
@@ -557,37 +563,41 @@ export function containsSecretToken(value, seen = new Set(), depth = 0, dedicate
  * Recursively assert that no string, JSON-encoded MCP text block, number, or dedicated PII field
  * inside value contains raw PII. Never echoes the offending PII value in the error message.
  */
-export function assertNoRawPii(value, label = 'payload', seen = new Set(), depth = 0) {
-  if (value === null || value === undefined || depth > 6) return;
+export function assertNoRawPii(value, label = 'payload', seen = new Set(), field = '') {
+  if (value === null || value === undefined) return;
   if (typeof value === 'string' || typeof value === 'number') {
-    const match = detectRawPii(value);
-    if (match) {
-      throw new TypeError(`${label} contains unredacted PII or local user path (${match}); redact before persisting.`);
-    }
     if (typeof value === 'string') {
       const s = value.trim();
       if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
-        try { assertNoRawPii(JSON.parse(s), `${label}<json>`, seen, depth + 1); } catch (e) {
-          if (e instanceof TypeError && /unredacted PII/i.test(e.message)) throw e;
-        }
+        let parsed;
+        try { parsed = JSON.parse(s); } catch { /* Inspect malformed text below. */ }
+        if (parsed) return assertNoRawPii(parsed, `${label}<json>`, seen, field);
       }
     }
+    if (NUMERIC_ID_FIELDS.has(field) && /^\d+(?:[:/>]\d+)*$/.test(String(value))) return;
+    const match = detectRawPii(value);
+    if (match) throw new TypeError(`${label} contains unredacted PII or local user path (${match}); redact before persisting.`);
     return;
   }
   if (typeof value !== 'object') return;
   if (seen.has(value)) return;
   seen.add(value);
   if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) assertNoRawPii(value[i], `${label}[${i}]`, seen, depth + 1);
-    return;
-  }
-  for (const [key, entry] of Object.entries(value)) {
-    const keyLower = key.toLowerCase();
-    if (SENSITIVE_PII_KEYS.has(keyLower) && entry !== null && entry !== undefined && String(entry).trim() !== '') {
-      throw new TypeError(`${label}.${key} carries unredacted PII field (${keyLower}); remove or redact before persisting.`);
+    for (let i = 0; i < value.length; i++) assertNoRawPii(value[i], `${label}[${i}]`, seen, field);
+  } else {
+    for (const [key, entry] of Object.entries(value)) {
+      if (detectRawPii(key)) throw new TypeError(`${label} contains an unredacted PII field name.`);
+      const keyLower = key.toLowerCase();
+      if (SENSITIVE_PII_KEYS.has(keyLower) && entry !== null && entry !== undefined && String(entry).trim() !== '') {
+        throw new TypeError(`${label}.${key} carries unredacted PII field (${keyLower}); remove or redact before persisting.`);
+      }
+      const categoryCode = keyLower === 'code' && ['categories', 'subcategories'].includes(field);
+      const itemId = keyLower === 'id' && ['items', 'products', 'orders', 'offers', 'categories', 'subcategories'].includes(field);
+      const childField = categoryCode || itemId ? 'itemid' : keyLower.replaceAll('_', '');
+      assertNoRawPii(entry, `${label}.${key}`, seen, childField);
     }
-    assertNoRawPii(entry, `${label}.${key}`, seen, depth + 1);
   }
+  seen.delete(value);
 }
 
 export function isShenzhenDestination(dest) {
