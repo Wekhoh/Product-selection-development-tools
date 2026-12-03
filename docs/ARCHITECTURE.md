@@ -1,0 +1,55 @@
+# Architecture Overview (`Revision 59+`)
+
+Updated: 2026-12-03. Single-page architectural map for the zero-dependency Node.js 24 ESM US Amazon FBA product-selection engine. Business rules, 2027 FBA schedules, 21-item scoring weights, and permanent Non-Goals live in [SPEC.md](SPEC.md); waiting-reservoir and anti-skip gates live in [SELECTION-AGENT-UPGRADE.md](SELECTION-AGENT-UPGRADE.md); day-to-day commands and recovery procedures live in [RUNBOOK.md](RUNBOOK.md); engineering discipline lives in [DEVELOPMENT.md](DEVELOPMENT.md).
+
+## 1. Core Architectural Invariants
+
+1. **100% local orchestration & single SQLite source of truth:** All workflow orchestration, persistent browser sessions, connector reservations, and state transitions run locally on the operator's machine. `.local/state/selection.sqlite` (WAL mode) is the sole authoritative ledger for waiting-reservoir progress, candidate specifications, 1688 quotes, third-party connector reservations (`api_request_ledger`), and OpenAI spend/recovery (`openai_request_ledger`). Parallel out-of-band `handoff.json` assembly rituals and secondary `spool/` state files are prohibited.
+2. **Deterministic code owns arithmetic and gates; bounded models own semantic/visual judgment:** 100% of 2027 FBA fulfillment/storage/oversize fees, Kaiqi `¥10.0/kg` (+`¥1/kg` bond and material surcharges) nationwide sea-truck headhaul, 4 hard kill lines, category/BSR/SKU attribution checks, and PII/path scrubbing execute in deterministic functions. Models emit strict JSON-Schema-validated receipts (`text.format`), and brittle post-hoc synonym/disclaimer regex vetoes on paid model outputs are prohibited.
+3. **Receipt-only production adjudication (`Single Legal Kernel`):** Production entrypoints (`single-product`, `daily-batch`, `selection-agent-loop`, `resume`, and `export-report`) share one receipt-backed single-card adjudication kernel. Unverified caller-supplied derived scores, cross-category return overrides, synthetic comparable cohorts, and unverified quote flags are rejected or held at `pending_evidence`. Legacy pre-assembled batch ingestion remains isolated in `src/raw-ingest.mjs` strictly to preserve byte-identical historical archive replay (`r57`).
+
+---
+
+## 2. Five-Layer Unidirectional Module Map
+
+Upper layers call strictly downward (`L5 -> L4 -> L3 -> L2 -> L1`); reverse imports, L1 file/network I/O, and presentation-layer score mutations are forbidden.
+
+```mermaid
+flowchart TD
+    L5["Layer 5: Read-Only Curatorial Studio Report & Thin CLI Dispatch"]
+    L4["Layer 4: SQLite Real-Time State Machine & Async Foreground/Background Pipeline"]
+    L3["Layer 3: Single-Card Receipt Adjudication, Attribution Locks & 1688 Sourcing"]
+    L2["Layer 2: Provider Adapters, Reservation Cache Gate, OpenAI Background & Budget Ledger"]
+    L1["Layer 1: Pure Domain Arithmetic, 2027 Rate Tables, Thresholds & Contracts"]
+
+    L5 --> L4
+    L5 --> L3
+    L5 --> L1
+    L4 --> L3
+    L4 --> L2
+    L4 --> L1
+    L3 --> L2
+    L3 --> L1
+    L2 --> L1
+```
+
+| Layer | Maintained Modules | Responsibility & Boundary |
+| --- | --- | --- |
+| **Layer 1 — Pure Domain Kernel** | `src/business-thresholds.mjs`, `src/contracts.mjs`, `src/candidate-specification.mjs`, `src/observations.mjs`, `src/discovery-channels.mjs`, `src/design-patent-scope.mjs`, `src/sourcing-factories.mjs`, `src/rates/{index,fba-2027-tables,referral-schedules}.mjs`, `src/fba-calculator.mjs`, `src/economics.mjs`, `src/price-band.mjs`, `src/comparable-demand.mjs`, `src/selection-packaging.mjs`, `src/scoring.mjs`, `src/peer-comparability-rulings.mjs`, `src/utils/{index,rational,objects,dates,json-schema,raster}.mjs` | Audited business thresholds (`confirmed_at` + `provenance`, including the 5-category Gate-4 recalculation rule), 2027 off-peak sales (`02-01..10-14`) vs. storage (`02-01..09-30`) schedules, leaf-first return-rate fallback, 6-state 1688 factory stop/kill matrix, 3-tier listing-age price band, and 21-item `BigInt` (`10n**18n`) scoring. **Zero filesystem, SQLite, or network I/O.** |
+| **Layer 2 — Connectors, Models & Ledgers** | `src/adapters/{index,mcp-envelope,keepa,sp-api,sellersprite,sif,category-return,task-receipt}.mjs`, `src/provider-guards.mjs`, `src/provider-lookups.mjs`, `src/store.mjs`, `src/reservoir-store.mjs`, `src/receipt-verifier.mjs`, `src/openai/{index,background,batch-reconciliation,batch-workflow,budget-ledger,client,codex-runner,decision-answers,evidence-review,idempotent-executor,ledger-privacy,patent-visual-compare,peer-spec-matches,pricing,response-envelope,selection-agent-tasks,stage5-return-inquiry,task-request,workflow-tasks}.mjs`, `scripts/{render_contact_sheet,extract_patent_drawings}.py` | SellerSprite/SIF/SP-API `api_request_ledger` reservation + same-day/same-param `$0` cache reuse, locked read-only SP-API operation IDs, OpenAI `<=$200/month` realized-spend ledger (`reconcileOnOpen = false` by default, zero billable retries), `/v1/responses` default `background: true` polling with immediate `provider_response_id` persistence and `$0` zero-token `cancelled` settlement, packed `SpecMatcher` (`8–10` peers/pack), uncapped US design-patent drawing fetch + official PDF extraction (`scripts/extract_patent_drawings.py`), and pre-hash local-path scrubbing (`codex-runner.mjs`). |
+| **Layer 3 — Single-Card Adjudication & Sourcing** | `src/selection-evidence.mjs`, `src/selection-review.mjs`, `src/selection-holds.mjs`, `src/selection-artifacts.mjs`, `src/card-review-packet.mjs`, `src/sourcing-browser.mjs`, `src/live-assembly.mjs`, `src/pipeline.mjs`, `src/discovery.mjs`, `src/evergreen-scenario.mjs`, `src/review-attachments.mjs`, `src/history-import.mjs`, `src/raw-ingest.mjs` (legacy archive edge) | Verifies hashes and derives market dispersion (honest `null` seller share when `sellerId` is absent), BSR-sorted Q31 cohorts (supporting `< 100` exhaustive leaves with `"该小类全榜共 N 款"`), target-leaf return attribution, dual-locked 1688 quotes (`Terra` `1688-vision` receipt + `>= 1440×900` blurred Shenzhen settlement screenshot + real sales unit vs. in-pack piece count), 5-rule 1688 anti-slider browser guards, decoupled pre-finalist SP-API calibration, and Step 5 / Gate-4 attachment & 5-defect ruling recomputation. |
+| **Layer 4 — SQLite State Machine & Async Pipeline** | `src/selection-agent-loop.mjs`, `src/selection-loop-intake.mjs`, `src/selection-loop-investigation.mjs`, `src/selection-loop-journal.mjs`, `src/selection-ledger.mjs`, `src/funnel-ledger.mjs` | Per-step micro-transaction persistence in SQLite; immediate spec-scoped sealing of `< $29.99`, `2–3`-factory `< 30%`, `private_mold_reserved`, and proven `USD` collisions; non-deadlocking continuation of claimed cards before new claims; background Step 5 (`--step5-concurrency`, default `2`) streaming directly into per-card `GPT-6.2 Astra` Gate-4 audit; and `$0` zero-dispatch early closeout when `--limit` is lowered mid-batch (preserving surplus Gate-4 cards for future pulls). |
+| **Layer 5 — Read-Only Presentation & Thin CLI** | `src/cli.mjs`, `src/phase2-cli.mjs`, `src/cli/{selection-run,batch-commands,gate1b,peer-visual-inputs,prune-local,repair-evaluation-bindings}.mjs`, `src/selection-presentation.mjs`, `src/report.mjs`, `src/report-selection.mjs`, `src/report-studio-css.mjs`, `src/report-fonts.mjs` | Sub-second `< 80`-line `status` / `resume` board reporting the three counts (`1688 稳过 / Step 5 预入围 / Gate-4 实过交付`), per-step `record-card-step`, reference-verified `prune-local` (covering `.local/` and `--scratch-dir`), loopback HTTP preview (`serve-report`), and script-free offline Chinese Curatorial Studio (`01 视觉策展室`) HTML rendering (strictly read-only). |
+
+---
+
+## 3. Asynchronous Foreground / Background Execution & Gate-4 Filtering
+
+1. **Foreground single-tab 1688 pacing overlapped with background Step 5 + Gate-4:**
+   - Foreground reuses one background tab in the operator's signed-in Chrome session (`www.1688.com` native `input[type=file]` upload -> `air.1688.com/kapp/1688-search/pc-image-search/` or known `detail.1688.com`, blocking `s.1688.com` and `(0/6)` plugin overlays), recording each step directly to SQLite without holding a batch-wide lock.
+   - As soon as a card clears full-interval `>= 30%` complete-kit margin and read-only SP-API calibration, foreground immediately advances to the next candidate while background workers (`<= 2` concurrent cards) run `review-judge`, `return-cause-diagnosis`, and `rights-prescreen` -> full-view/PDF `patent-visual-compare` -> `factory-inquiry-1688` -> immediate per-card `Codex CLI` (`gpt-6.2-astra`, `service_tier="default"`, `max` reasoning, `$0` API spend) Gate-4 audit.
+2. **Owner-confirmed 5-defect Gate-4 recalculation boundary (`gate4_recalculation_findings`):**
+   - Gate-4 triggers peer removal / margin recalculation **solely** on 5 material defects: (1) missing functional accessories, (2) mismatched size tier, (3) major material class falsification (e.g., claiming borosilicate when official catalog states soda-lime glass, or plastic vs. solid wood), (4) different structure/buyer task, or (5) miscalculated price/margin.
+   - Unspecified sub-grades on web pages (e.g., exact steel/glass sub-number) or inconsistent competitor Seller Central attribute fields route to the card's post-sample `"拿样／1688 问厂待核清单"` without rejecting the card.
+3. **Shared batch stop & surface pause gate:**
+   - Every billable dispatch (including packed `SpecMatcher` chunks and background Step 5 sub-tasks) checks `dispatch_frozen`, lowered `--limit`, and active surface pauses (`CAPTCHA_PAUSED` / `LOGIN_EXPIRED_PAUSED` / `SP_API_UNAVAILABLE_PAUSED`) before sending any new request. Single-card missing views (`official_patent_views` or `factory_1688_views`) hold only that card in `pending_evidence` without stalling sibling cards.

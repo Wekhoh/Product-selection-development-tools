@@ -9,6 +9,8 @@ Status: development process, updated 2026-11-28. The bounded native-research, of
 | [AGENTS.md](../AGENTS.md) | Ownership, independence, privacy and engineering constraints |
 | [SPEC.md](SPEC.md) | Single active business specification, five-step workflow, model boundaries, and permanent Non-Goals |
 | [SELECTION-AGENT-UPGRADE.md](SELECTION-AGENT-UPGRADE.md) | Waiting reservoir, five evidence gates, model tasks, card delivery and disk hygiene |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Five-layer unidirectional module map, single-SQLite real-time state machine, and Gate-4 5-defect audit boundary |
+| [RUNBOOK.md](RUNBOOK.md) | Minute-0 `$0` preflight, CLI commands (`status`, `resume`, `record-card-step`, `prune-local`), and 5 browser anti-slider rules |
 | [Architecture decision records](adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md) (`ADR-0001..0005`) | Hard-to-reverse choices and their consequences, including [ADR-0005](adr/0005-waiting-reservoir-and-five-step-anti-skip-gates.md) on reservoir and presentation boundaries |
 | [Archived PRODUCT.md](archive/PRODUCT.md) | Frozen historical product requirements baseline (superseded by `SPEC.md`) |
 | [Archived DECISIONS.md](archive/DECISIONS.md) | Frozen dated decision chronology, Q1–Q32 history, and superseded proposals (superseded by `SPEC.md` + `adr/`) |
