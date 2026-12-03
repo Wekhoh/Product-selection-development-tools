@@ -41,6 +41,13 @@ export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
     confirmed_at: '2026-11-24',
     provenance: 'Evergreen-first scope; holiday/year/event-dated products deferred',
   },
+  gate4_recalculation_findings: {
+    value: ['missing_accessory', 'wrong_dimensions', 'false_material_claim',
+      'different_structure_or_function', 'incorrect_price_or_margin'],
+    unit: 'evidence_review_finding_kinds',
+    confirmed_at: '2026-12-03T08:33:19+08:00',
+    provenance: 'Owner Step 2 final-review decision, 2026-12-03 08:33:19 Asia/Shanghai. Unlisted grades and inconsistent seller attributes go to sample confirmation.',
+  },
 
   // ---------------------------------------------------------------------------
   // 2. Sourcing, Inventory, Advertising Sensitivity & Package Rescue
@@ -469,6 +476,14 @@ export const BUSINESS_THRESHOLDS = deepFreeze(
     Object.entries(BUSINESS_THRESHOLD_AUDIT_REGISTRY).map(([k, entry]) => [k, entry.value]),
   ),
 );
+
+/** Apply the owner's five-category rule without altering the signed reviewer output. */
+export function gate4SubjectAction(subject) {
+  if (subject?.finding_kind === 'sample_confirmation') return 'sample_confirmation';
+  if (BUSINESS_THRESHOLDS.gate4_recalculation_findings.includes(subject?.finding_kind) &&
+      Array.isArray(subject.evidence_ids) && subject.evidence_ids.length > 0) return 'recompute';
+  return subject?.disposition === 'included' ? 'accept' : 'sample_confirmation';
+}
 
 export const BARE_GOODS_DISCLOSURE_ZH =
   '当前按 1688 裸货价算，未含国内到深圳运费（常规约占 0.5%～1.5%，超大超重抛货拿样下单前实询）';

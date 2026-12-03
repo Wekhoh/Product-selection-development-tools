@@ -7,6 +7,7 @@
  *    flexible packet/file/URL/MCP citation references, and rejection of score/weight/price/action fields)
  */
 import { assertNonemptyString, containsSecretToken } from '../contracts.mjs';
+import { BUSINESS_THRESHOLDS, gate4SubjectAction } from '../business-thresholds.mjs';
 import { validEvidenceDate } from '../observations.mjs';
 import { canonicalJson, sha256Hex } from '../store.mjs';
 import { assertPlainObject, deepFreeze, isPlainObject } from '../utils/objects.mjs';
@@ -26,6 +27,7 @@ export const EVIDENCE_REVIEW_LIMITS = Object.freeze({
 const ALLOWED_EVIDENCE_KINDS = Object.freeze(['fact', 'inference', 'unknown']);
 const ALLOWED_CRITERION_STATUSES = Object.freeze(['active', 'accepted', 'draft', 'unresolved']);
 const ALLOWED_SUBJECT_DISPOSITIONS = Object.freeze(['included', 'excluded', 'pending']);
+const FINDING_KINDS = [...BUSINESS_THRESHOLDS.gate4_recalculation_findings, 'sample_confirmation', 'none'];
 const ALLOWED_ANSWER_STATUSES = Object.freeze(['answered', 'pending']);
 const ALLOWED_ANSWER_BASES = Object.freeze(['fact', 'inference', 'mixed']);
 
@@ -103,10 +105,11 @@ export const EVIDENCE_REVIEW_JSON_SCHEMA = deepFreeze({
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['subject_id', 'disposition', 'criterion_ids', 'evidence_ids', 'reason'],
+        required: ['subject_id', 'disposition', 'finding_kind', 'criterion_ids', 'evidence_ids', 'reason'],
         properties: {
           subject_id: { type: 'string' },
           disposition: { type: 'string', enum: [...ALLOWED_SUBJECT_DISPOSITIONS] },
+          finding_kind: { type: 'string', enum: FINDING_KINDS },
           criterion_ids: { type: 'array', items: { type: 'string' } },
           evidence_ids: { type: 'array', items: { type: 'string' } },
           reason: { type: 'string' },
@@ -860,9 +863,11 @@ export function validateEvidenceReviewOutput(frozenPacket, rawOutput) {
   const seenSubjects = new Set();
   const counts = { included: 0, excluded: 0, pending: 0 };
   const normalizedSubjects = parsed.subjects.map((item, idx) => {
+    // Reading a signed historical receipt must preserve its original shape and digest.
+    const hasFindingKind = Object.hasOwn(item, 'finding_kind');
     assertExactKeys(
       item,
-      ['subject_id', 'disposition', 'criterion_ids', 'evidence_ids', 'reason'],
+      ['subject_id', 'disposition', ...(hasFindingKind ? ['finding_kind'] : []), 'criterion_ids', 'evidence_ids', 'reason'],
       `subjects[${idx}]`,
     );
     const sid = assertSafeIdentifier(item.subject_id, `subjects[${idx}].subject_id`);
@@ -877,11 +882,15 @@ export function validateEvidenceReviewOutput(frozenPacket, rawOutput) {
     if (!ALLOWED_SUBJECT_DISPOSITIONS.includes(item.disposition)) {
       throw new TypeError(`subjects[${idx}].disposition must be one of ${ALLOWED_SUBJECT_DISPOSITIONS.join(', ')}.`);
     }
+    if (hasFindingKind && !FINDING_KINDS.includes(item.finding_kind)) {
+      throw new TypeError(`subjects[${idx}].finding_kind must classify the review against the approved Gate-4 contract.`);
+    }
     const cids = normalizeUniqueIdList(item.criterion_ids, `subjects[${idx}].criterion_ids`, criterionSet);
     const eids = normalizeCitationRefList(item.evidence_ids, `subjects[${idx}].evidence_ids`);
     const reason = assertSafeReviewProse(item.reason, `subjects[${idx}].reason`, { maxLength: 65536 });
 
-    if (item.disposition === 'included' || item.disposition === 'excluded') {
+    if (item.disposition === 'included' ||
+        (item.disposition === 'excluded' && (!hasFindingKind || gate4SubjectAction(item) === 'recompute'))) {
       if (eids.length === 0) {
         throw new TypeError(
           `subjects[${idx}] ("${sid}") cannot be marked "${item.disposition}" with empty evidence_ids; unsupported dispositions must stay "pending".`,
@@ -915,6 +924,7 @@ export function validateEvidenceReviewOutput(frozenPacket, rawOutput) {
     return {
       subject_id: sid,
       disposition: item.disposition,
+      ...(hasFindingKind ? { finding_kind: item.finding_kind } : {}),
       criterion_ids: cids,
       evidence_ids: eids,
       reason,
@@ -1150,6 +1160,8 @@ export function buildEvidenceReviewPrompt(frozenPacket) {
     `1. Output valid JSON matching schema "${SCHEMA_VERSION}" with exact review_id "${packet.review_id}" and packet_sha256 "${packet.packet_sha256}".`,
     '2. Product-P3 division of authority: deterministic Node.js code owns all 2027 FBA fees, >=30% margin arithmetic, carton/MOQ plans, and 21-item scoring. NEVER output scores, item weights, price estimates, margins, or external action commands.',
     '3. Verify every comparison subject and review question against raw evidence: mark a comparison subject "included" when all required criterion_ids and cited evidence establish comparability, "excluded" when cited evidence proves exclusion, and "pending" when deciding evidence is missing. In evidence_ids[], you may cite packet evidence_id values, local repository/raw receipt file paths, official HTTP/HTTPS source URLs, or read-only MCP query references.',
+    '4. Send a card back for deterministic recalculation only for a documented missing accessory (missing_accessory), wrong dimensions (wrong_dimensions), a materially false material claim (false_material_claim), a different construction or function (different_structure_or_function), or a mistaken price or margin (incorrect_price_or_margin). Identify the affected sale unit and cite the source showing the actual contradiction. Use finding_kind "none" on a clean subject.',
+    '5. Claiming borosilicate glass without evidence for an ordinary soda-lime glass product, or selling plastic as solid wood, is a false material claim. An unlisted glass or stainless steel grade, or contradictory Amazon seller-entered backend attributes alone, belongs on the sample/factory confirmation list (finding_kind "sample_confirmation"). Preserve the qualifying comparison and describe what to verify when sampling.',
     '',
     'TWO MANDATORY OPERATING BOUNDARIES:',
     '1. No Concurrent Workspace / Ledger Writes: NEVER modify, overwrite, or write into the primary repository source tree, test files, tracked docs, or `.local/` state/SQLite ledgers (to prevent collisions with active workers; if temporary reproduction scripts are needed, use only an isolated OS temp directory and clean up before finishing).',

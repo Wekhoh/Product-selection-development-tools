@@ -8,12 +8,18 @@
  *    and enforces Hard Kill Line ③ (`proven_conflict: true`, `anchor: 0`) when verdict is `high_similarity_eliminate`.
  *  - Initial visual screening alert only; never constitutes final non-infringement legal opinion.
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { buildStructuredTaskRequest, DETERMINISTIC_MATH_KEYS, validateResponsesModelOptions } from './task-request.mjs';
 import { deepFreeze, isPlainObject, assertPlainObject } from '../utils/objects.mjs';
 import { assertNonemptyString, assertNoRawPii, containsRawEmail, containsSecretToken } from '../contracts.mjs';
 import { extractStructuredResponsePayload } from './response-envelope.mjs';
+import { hasValidRasterMagicBytes } from '../utils/raster.mjs';
 
 export const PATENT_VISUAL_VERDICTS = Object.freeze([
   'high_similarity_eliminate',
@@ -35,11 +41,13 @@ export const PATENT_LEGAL_STATUS_INPUTS = Object.freeze([
   'pending',
   'unknown',
 ]);
+const VIEW_GAPS = ['official_patent_views', 'factory_1688_views'];
 
 const DATA_IMAGE_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/i;
 const MAX_INLINE_IMAGE_BYTES = 25 * 1024 * 1024;
+const PDF_EXTRACTOR = fileURLToPath(new URL('../../scripts/extract_patent_drawings.py', import.meta.url));
+const runFile = promisify(execFile);
 const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
-const NON_CLEARANCE_ZH_RE = /(?:不构成(?:最终)?(?:不侵权)?(?:法律意见|法律放行|法律清关)|非最终法律(?:意见|放行|清关)|律师复核)/;
 const FORBIDDEN_MATH_KEYS = new Set([
   ...DETERMINISTIC_MATH_KEYS,
   'weight',
@@ -54,6 +62,7 @@ export const PATENT_VISUAL_COMPARE_JSON_SCHEMA = deepFreeze({
     'form_id',
     'patent_id',
     'verdict',
+    'view_gaps',
     'applies_to_target_spec',
     'solid_line_claimed_features_zh',
     'visual_similarities_zh',
@@ -67,6 +76,7 @@ export const PATENT_VISUAL_COMPARE_JSON_SCHEMA = deepFreeze({
     form_id: { type: 'string', minLength: 1, maxLength: 128 },
     patent_id: { type: 'string', minLength: 4, maxLength: 64 },
     verdict: { type: 'string', enum: [...PATENT_VISUAL_VERDICTS] },
+    view_gaps: { type: 'array', items: { type: 'string', enum: VIEW_GAPS }, maxItems: 2 },
     applies_to_target_spec: { type: 'boolean' },
     solid_line_claimed_features_zh: { type: 'string', minLength: 6, maxLength: 1200 },
     visual_similarities_zh: {
@@ -83,35 +93,6 @@ export const PATENT_VISUAL_COMPARE_JSON_SCHEMA = deepFreeze({
     disclaimer_zh: { type: 'string', minLength: 10, maxLength: 600 },
   },
 });
-
-function hasValidRasterMagicBytes(buf, rawFormat) {
-  if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
-  const fmt = String(rawFormat || '').toLowerCase();
-  if (fmt === 'png') {
-    return (
-      buf.length >= 8 &&
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47 &&
-      buf[4] === 0x0d &&
-      buf[5] === 0x0a &&
-      buf[6] === 0x1a &&
-      buf[7] === 0x0a
-    );
-  }
-  if (fmt === 'jpeg' || fmt === 'jpg') {
-    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
-  }
-  if (fmt === 'webp') {
-    return (
-      buf.length >= 12 &&
-      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      buf.subarray(8, 12).toString('ascii') === 'WEBP'
-    );
-  }
-  return false;
-}
 
 function detectRasterMimeFromBuffer(buf) {
   if (hasValidRasterMagicBytes(buf, 'png')) return { mime: 'image/png', ext: 'png' };
@@ -180,6 +161,29 @@ export function normalizeUsDesignPatentId(rawPatentId) {
   };
 }
 
+async function extractOfficialPdf(bytes, url, sheetCount, indexedSheets) {
+  const directory = mkdtempSync(join(tmpdir(), 'patent-drawings-'));
+  try {
+    const pdf = join(directory, 'source.pdf');
+    writeFileSync(pdf, bytes);
+    const args = [PDF_EXTRACTOR, pdf, directory];
+    if (sheetCount) args.push('--sheet-count', String(sheetCount));
+    if (indexedSheets) args.push('--indexed-sheets', String(indexedSheets));
+    const { stdout } = await runFile(process.platform === 'win32' ? 'python' : 'python3', args, {
+      windowsHide: true, env: { ...process.env, PYTHONUTF8: '1' },
+    });
+    return JSON.parse(stdout).map(({ page, file }) => {
+      const image = readFileSync(join(directory, file));
+      if (!hasValidRasterMagicBytes(image, 'png') || image.length > MAX_INLINE_IMAGE_BYTES) {
+        throw new Error(`Invalid extracted image on patent PDF page ${page}.`);
+      }
+      return { bytes: image, mime: 'image/png', ext: 'png', url: `${url}#page=${page}` };
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 /**
  * Fetch official public line-drawing figures for a US design patent (`USD...`) from Google Patents /
  * `patentimages.storage.googleapis.com`, verify raster magic bytes, optionally save local copies,
@@ -187,35 +191,32 @@ export function normalizeUsDesignPatentId(rawPatentId) {
  */
 export async function fetchPublicUsDesignPatentDrawings(rawPatentId, {
   outputDir = null,
-  maxFigures = 3,
   fetchImpl = globalThis.fetch,
 } = {}) {
   if (typeof fetchImpl !== 'function') {
     throw new TypeError('fetchPublicUsDesignPatentDrawings requires a fetch implementation.');
   }
-  if (!Number.isInteger(maxFigures) || maxFigures < 1 || maxFigures > 6) {
-    throw new RangeError('maxFigures must be an integer between 1 and 6.');
-  }
   const norm = normalizeUsDesignPatentId(rawPatentId);
   let html = null;
   let canonicalId = norm.display_id;
   let patentUrl = null;
+  const headers = { 'user-agent': 'Mozilla/5.0 (compatible; ProductSelectionPatentFigureCheck/1.0)' };
 
   for (const candId of norm.google_candidates) {
     const tryUrl = `https://patents.google.com/patent/${candId}/en`;
-    const res = await fetchImpl(tryUrl, {
-      headers: { 'user-agent': 'Mozilla/5.0 (compatible; ProductSelectionPatentFigureCheck/1.0)' },
-    });
-    if (res && res.ok) {
+    try {
+      const res = await fetchImpl(tryUrl, { headers });
+      if (!res?.ok) continue;
       html = await res.text();
       canonicalId = candId;
       patentUrl = tryUrl;
       break;
+    } catch {
+      // The alternate publication ID and the official USPTO PDF remain available.
     }
   }
-  if (!html) {
-    throw new Error(`Unable to fetch public US design patent page for ${norm.display_id} on Google Patents.`);
-  }
+  html ??= '';
+  patentUrl ??= `https://patents.google.com/patent/${canonicalId}/en`;
 
   let legalStatusHint = 'unknown';
   const statusMatch = /itemprop=["']status["'][^>]*>([^<]+)</i.exec(html);
@@ -230,13 +231,21 @@ export async function fetchPublicUsDesignPatentDrawings(rawPatentId, {
   const full = new Set();
   const thumbnails = new Set();
   const fallback = new Set();
+  const pdfUrls = new Set([`https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/D${norm.patent_number_digits}`]);
   let hasFullTag = false;
-  for (const [tag] of html.matchAll(/<[a-z][^<>]*\sitemprop\s*=[^<>]*>/gi)) {
+  for (const [tag] of html.matchAll(/<(?:meta|a|link|img)\b[^<>]*>/gi)) {
     const attrs = new Map();
     for (const [, name, double, single, bare] of tag.matchAll(/\s+([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))/g)) {
       attrs.set(name.toLowerCase(), double ?? single ?? bare);
     }
     const prop = attrs.get('itemprop')?.toLowerCase();
+    for (const name of ['content', 'href', 'src']) {
+      const url = attrs.get(name);
+      if (!/^https:\/\/patentimages\.storage\.googleapis\.com\/[\w/.-]+\.pdf$/i.test(url)) continue;
+      const grantNumber = /\/(?:US)?D(\d+)(?:S1?)?\.pdf$/i.exec(url)?.[1];
+      const publicationLink = prop === 'pdflink' || attrs.get('name')?.toLowerCase() === 'citation_pdf_url';
+      if (grantNumber ? Number(grantNumber) === Number(norm.patent_number_digits) : publicationLink) pdfUrls.add(url);
+    }
     if (prop === 'full') hasFullTag = true;
     const urls = prop === 'full' ? full : prop === 'thumbnail' ? thumbnails
       : prop === 'image' && /^<meta\b/i.test(tag) ? fallback : null;
@@ -248,39 +257,58 @@ export async function fetchPublicUsDesignPatentDrawings(rawPatentId, {
   }
   const drawingOrder = url => Number(/-D(\d+)\./i.exec(url)?.[1]) || Infinity;
   const prioritizedUrls = [...(hasFullTag ? full : fallback)].filter(url => !thumbnails.has(url))
-    .sort((a, b) => drawingOrder(a) - drawingOrder(b)).slice(0, maxFigures);
-  if (prioritizedUrls.length === 0) {
-    throw new Error(`No public patent drawing image URLs found on ${patentUrl}.`);
-  }
-
-  if (outputDir) {
-    mkdirSync(resolve(outputDir), { recursive: true });
-  }
-
-  const figureUrls = [];
-  const dataUris = [];
-  const savedPaths = [];
-  for (let i = 0; i < prioritizedUrls.length; i += 1) {
-    const figUrl = prioritizedUrls[i];
-    const figRes = await fetchImpl(figUrl, {
-      headers: { 'user-agent': 'Mozilla/5.0 (compatible; ProductSelectionPatentFigureCheck/1.0)' },
-    });
-    if (!figRes || !figRes.ok) continue;
-    const arrBuf = await figRes.arrayBuffer();
-    const buf = Buffer.from(arrBuf);
-    const raster = detectRasterMimeFromBuffer(buf);
-    if (!raster || buf.length === 0 || buf.length > MAX_INLINE_IMAGE_BYTES) continue;
-    figureUrls.push(figUrl);
-    dataUris.push(`data:${raster.mime};base64,${buf.toString('base64')}`);
-    if (outputDir) {
-      const filePath = join(resolve(outputDir), `${canonicalId}-fig${i + 1}.${raster.ext}`);
-      writeFileSync(filePath, buf);
-      savedPaths.push(filePath);
+    .sort((a, b) => drawingOrder(a) - drawingOrder(b));
+  const sheetNumbers = prioritizedUrls.map(drawingOrder).filter(Number.isFinite);
+  const indexedSheets = hasFullTag && sheetNumbers.every((number, index) => number === index + 1)
+    ? sheetNumbers.length : null;
+  let figures = [];
+  const sheetCount = Number(/\b(\d+)\s+drawing sheets?\b/i.exec(html)?.[1]) || null;
+  for (const figUrl of prioritizedUrls) {
+    try {
+      const response = await fetchImpl(figUrl, { headers });
+      if (!response?.ok) break;
+      const bytes = Buffer.from(await response.arrayBuffer());
+      const raster = detectRasterMimeFromBuffer(bytes);
+      if (!raster || bytes.length > MAX_INLINE_IMAGE_BYTES) break;
+      figures.push({ ...raster, bytes, url: figUrl });
+    } catch {
+      break;
     }
   }
 
-  if (dataUris.length === 0) {
-    throw new Error(`Downloaded 0 valid raster patent figures for ${canonicalId}.`);
+  let usedPdf = null;
+  if (!figures.length || figures.length < prioritizedUrls.length || (sheetCount && figures.length < sheetCount)) {
+    let failure = 'No official PDF contained an identifiable complete drawing set.';
+    for (const url of pdfUrls) {
+      try {
+        const response = await fetchImpl(url);
+        if (!response?.ok) continue;
+        const bytes = Buffer.from(await response.arrayBuffer());
+        if (bytes.subarray(0, 5).toString('ascii') !== '%PDF-') continue;
+        figures = await extractOfficialPdf(bytes, url, sheetCount, indexedSheets);
+        usedPdf = { url, bytes };
+        break;
+      } catch (error) {
+        failure = error.message.split(/\r?\n/).filter(Boolean).at(-1);
+      }
+    }
+    if (!usedPdf) {
+      throw Object.assign(new Error(`No public patent drawing set available for ${canonicalId} (缺官方专利视图). ${failure}`),
+        { view_gaps: ['official_patent_views'], patent_id: rawPatentId, canonical_id: canonicalId,
+          patent_url: patentUrl, legal_status_hint: legalStatusHint });
+    }
+  }
+
+  const savedPaths = [];
+  if (outputDir) {
+    const directory = resolve(outputDir);
+    mkdirSync(directory, { recursive: true });
+    if (usedPdf) writeFileSync(join(directory, canonicalId + '.pdf'), usedPdf.bytes);
+    for (const [index, figure] of figures.entries()) {
+      const path = join(directory, `${canonicalId}-fig${index + 1}.${figure.ext}`);
+      writeFileSync(path, figure.bytes);
+      savedPaths.push(path);
+    }
   }
 
   return {
@@ -288,13 +316,15 @@ export async function fetchPublicUsDesignPatentDrawings(rawPatentId, {
     canonical_id: canonicalId,
     patent_url: patentUrl,
     legal_status_hint: legalStatusHint,
-    figure_urls: figureUrls,
-    data_uris: dataUris,
+    ...(usedPdf ? { pdf_url: usedPdf.url } : {}),
+    figure_urls: figures.map(figure => figure.url),
+    figure_sha256s: figures.map(figure => createHash('sha256').update(figure.bytes).digest('hex')),
+    data_uris: figures.map(figure => `data:${figure.mime};base64,${figure.bytes.toString('base64')}`),
     saved_paths: savedPaths,
   };
 }
 
-export function bindPatentDrawingManifest(input, manifest, manifestPath) {
+export function bindPatentDrawingManifest(input, manifest, manifestPath, { historicalRecovery = false } = {}) {
   const canonical = normalizeUsDesignPatentId(manifest.canonical_id);
   if (canonical.patent_number_digits !== normalizeUsDesignPatentId(input.patent_id).patent_number_digits) {
     throw new TypeError('Drawing manifest patent ID differs from task patent ID.');
@@ -302,18 +332,26 @@ export function bindPatentDrawingManifest(input, manifest, manifestPath) {
   if (manifest.ok !== true || manifest.command !== 'fetch-patent-drawings' ||
       !Array.isArray(manifest.saved_files) || manifest.saved_files.length !== manifest.figure_count ||
       !Array.isArray(manifest.figure_urls) || manifest.figure_urls.length !== manifest.figure_count ||
-      manifest.figure_count < 1 || manifest.figure_count > 6) {
+      !Number.isSafeInteger(manifest.figure_count) || manifest.figure_count < 1) {
     throw new TypeError('Incomplete fetch-patent-drawings manifest.');
+  }
+  const hasDigests = Array.isArray(manifest.figure_sha256s) && manifest.figure_sha256s.length === manifest.figure_count;
+  if ((!historicalRecovery || manifest.figure_sha256s !== undefined) &&
+      (manifest.drawing_set_complete !== true || !hasDigests)) {
+    throw new TypeError('Full official drawing manifest requires SHA-256 for every figure.');
   }
   const files = manifest.saved_files.map(p => {
     if (typeof p !== 'string' || !basename(p).startsWith(canonical.display_id + '-fig') ||
         !/-fig\d+\.(?:png|jpe?g|webp)$/i.test(basename(p))) throw new TypeError('Unexpected patent figure filename in manifest.');
     return p.startsWith('[REDACTED_PATH]/') ? join(dirname(manifestPath), basename(p)) : resolve(p);
   });
-  const images = files.map(file => {
+  const images = files.map((file, index) => {
     const bytes = readFileSync(file);
     const raster = detectRasterMimeFromBuffer(bytes);
     if (!raster || bytes.length > MAX_INLINE_IMAGE_BYTES) throw new TypeError('Invalid raster in patent drawing manifest.');
+    if (hasDigests && createHash('sha256').update(bytes).digest('hex') !== manifest.figure_sha256s[index]) {
+      throw new TypeError(`Patent drawing ${index + 1} failed its SHA-256 binding.`);
+    }
     return `data:${raster.mime};base64,${bytes.toString('base64')}`;
   });
   return { files, input: { ...input, patent_drawing_images: images,
@@ -346,11 +384,12 @@ export function buildPatentVisualCompareRequest(input, options = {}) {
 
   const rawPatImgs = input.patent_drawing_images ?? [];
   const rawFacImgs = input.factory_1688_images ?? [];
-  if (!Array.isArray(rawPatImgs) || rawPatImgs.length === 0 || rawPatImgs.length > 6) {
-    throw new TypeError('PatentVisualCompare requires 1..6 inline patent_drawing_images.');
-  }
-  if (!Array.isArray(rawFacImgs) || rawFacImgs.length === 0 || rawFacImgs.length > 6) {
-    throw new TypeError('PatentVisualCompare requires 1..6 inline factory_1688_images.');
+  const missingViews = [];
+  if (!Array.isArray(rawPatImgs) || !rawPatImgs.length) missingViews.push('official_patent_views');
+  if (!Array.isArray(rawFacImgs) || !rawFacImgs.length) missingViews.push('factory_1688_views');
+  if (missingViews.length) {
+    throw Object.assign(new TypeError('PatentVisualCompare requires both official drawings and factory photos.'),
+      { view_gaps: missingViews });
   }
   const patentImages = rawPatImgs.map((u, idx) => assertInlineDataImageUri(u, `input.patent_drawing_images[${idx}]`));
   const factoryImages = rawFacImgs.map((u, idx) => assertInlineDataImageUri(u, `input.factory_1688_images[${idx}]`));
@@ -399,6 +438,7 @@ export function buildPatentVisualCompareRequest(input, options = {}) {
       '   - 若整体或局部存在相似特征、需要确认实物细节或做外观改款避让，verdict 填 "partial_similarity_verify_diff"（对应中文“局部相似（需确认改款点）”）；',
       '   - 若整体结构轮廓、核心装饰特征与专利实线主张明显不同，verdict 填 "distinct_appearance_low_risk"（对应中文“外观结构明显不同（低风险可跟进）”，applies_to_target_spec = false）；',
       '   - 若附图或实物图遮挡严重无法判断关键面，verdict 填 "insufficient_figures_needs_check"（对应中文“附图不全（待补图核对）”）。',
+      '在 view_gaps 中分别标识实际缺口：缺官方专利视图填 official_patent_views；缺 1688 工厂实物侧面、背面或拆件图填 factory_1688_views。两项可并存，视图完整填空数组。',
       '2. solid_line_claimed_features_zh 说明专利附图实线部分主张的核心外观特征；visual_similarities_zh 与 visual_differences_zh 用简明大白话列出具体相同点与不同点；actionable_conclusion_zh 以对应中文结论词开头给出给卖家的明确操作建议。',
       '3. disclaimer_zh 必须使用简体中文写明：“本结论仅为公开专利附图初步视觉比对提示，不构成最终不侵权法律意见；大货下单前须由专业知识产权律师复核。”',
       '4. Product-P3 边界：严禁输出任何分数、权重、FBA 费用或毛利率字段。',
@@ -442,6 +482,8 @@ export function parsePatentVisualCompareResult(rawResponse, taskInput = null) {
     }
   }
   for (const reqKey of PATENT_VISUAL_COMPARE_JSON_SCHEMA.required) {
+    // Old saved model receipts predate attribution of the missing views.
+    if (reqKey === 'view_gaps' && !Object.hasOwn(payload, reqKey)) continue;
     if (!Object.hasOwn(payload, reqKey) || payload[reqKey] === undefined) {
       throw new TypeError(`DesignPatentVisualComparator is missing required property "${reqKey}".`);
     }
@@ -488,8 +530,11 @@ export function parsePatentVisualCompareResult(rawResponse, taskInput = null) {
       throw new TypeError(`DesignPatentVisualComparator.${field} must be written in Simplified Chinese.`);
     }
   }
-  if (!NON_CLEARANCE_ZH_RE.test(disclaimerZh)) {
-    throw new TypeError('DesignPatentVisualComparator.disclaimer_zh must state that initial visual comparison is not final legal opinion.');
+  const gaps = payload.view_gaps;
+  if (gaps !== undefined && (!Array.isArray(gaps) || new Set(gaps).size !== gaps.length ||
+      !gaps.every(gap => VIEW_GAPS.includes(gap)) ||
+      (payload.verdict === 'insufficient_figures_needs_check' && !gaps.length))) {
+    throw new TypeError('DesignPatentVisualComparator.view_gaps must identify the missing view sources.');
   }
 
   if (!Array.isArray(payload.visual_similarities_zh) || !Array.isArray(payload.visual_differences_zh)) {
@@ -510,6 +555,7 @@ export function parsePatentVisualCompareResult(rawResponse, taskInput = null) {
     ...(taskInput?.patent_url ? { patent_url: String(taskInput.patent_url) } : {}),
     ...(taskInput?.factory_offer_id ? { factory_offer_id: String(taskInput.factory_offer_id) } : {}),
     verdict: payload.verdict,
+    ...(gaps !== undefined ? { view_gaps: [...gaps] } : {}),
     verdict_label_zh: labelZh,
     applies_to_target_spec: effectiveApplies,
     solid_line_claimed_features_zh: solidLineZh,
