@@ -27,15 +27,13 @@ import { assertNoVisuallyExcludedScenarios, bindMarketFacts, observedScenarioRec
 import { PASSED_1688_VISION_VERDICTS, factorySearchState } from './sourcing-factories.mjs';
 import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
 import { applyCardReview, createSelectionExecutors, dispatchMissingCardStep5, readCardStep5Receipts } from './selection-review.mjs';
-import { activeSelectionClaim, assertBatchDispatchOpen } from './selection-loop-journal.mjs';
 import { cardEconomicsSha256 } from './card-review-packet.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
 import { attachSelectionPresentation, readSelectionImage } from './selection-presentation.mjs';
 import { next1688SearchAction } from './sourcing-browser.mjs';
-import { renderReport } from './report.mjs';
 import { scoreBatch, scoreCandidate } from './scoring.mjs';
-import { canonicalJson, computeEvidenceBundleHash, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
+import { activeSelectionClaim, assertBatchDispatchOpen, canonicalJson, computeEvidenceBundleHash, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
 import { addBigRat, divBigRat, mulBigRat, ratCmp, roundBigRat, toBigRat } from './utils/rational.mjs';
 import { assertPlainObject, finite, isPlainObject, nonemptyStr } from './utils/objects.mjs';
 
@@ -1088,6 +1086,7 @@ export async function publishPreparedLiveBatch({
   });
   Object.assign(boundBatch, { batch_id: effectiveBatchId, selection_ledger: scoredResult.selection_ledger });
 
+  const { renderReport } = await import('./report.mjs');
   const resultBytes = serializeRedactedResultBytes(scoredResult);
   const htmlBytes = Buffer.from(renderReport(scoredResult, boundBatch), 'utf8');
   const resultSha = sha256Hex(resultBytes);

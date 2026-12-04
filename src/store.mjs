@@ -1,5 +1,4 @@
 import { sourcingQuoteFromRow } from './sourcing-factories.mjs';
-import { assertBatchDispatchOpen } from './selection-loop-journal.mjs';
 import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.mjs';
 /**
  * Phase 2 SQLite persistence store (Core 5 business objects + lead_form_links + queue_state).
@@ -466,6 +465,7 @@ CREATE INDEX IF NOT EXISTS idx_ledger_logical_key ON api_request_ledger(logical_
 CREATE INDEX IF NOT EXISTS idx_ledger_semantic_lock ON api_request_ledger(semantic_lock_key, status);
 CREATE INDEX IF NOT EXISTS idx_ledger_form_stage ON api_request_ledger(form_id, stage);
 CREATE INDEX IF NOT EXISTS idx_ledger_status ON api_request_ledger(status);
+CREATE INDEX IF NOT EXISTS idx_ledger_payload_sha ON api_request_ledger(payload_sha256, status, provider);
 
 CREATE TABLE IF NOT EXISTS raw_leads (
   lead_id TEXT PRIMARY KEY,
@@ -757,6 +757,33 @@ function sleepSyncMs(ms) {
   Atomics.wait(view, 0, 0, Math.max(1, Math.trunc(ms)));
 }
 
+export function activeSelectionClaim(store, { form_id, spec_version, spec_sha256 }) {
+  return store.db.prepare(`SELECT claim_batch_id, reservoir_id FROM reservoir_items
+    WHERE form_id=? AND (target_spec_version IS NULL OR target_spec_version=?)
+      AND (inspected_spec_sha256 IS NULL OR inspected_spec_sha256=?) AND status IN ('investigating','paused_external')`)
+    .get(form_id ?? null, spec_version ?? null, spec_sha256 ?? null);
+}
+
+export function assertBatchDispatchOpen(store, batchId) {
+  if (batchId != null) {
+    const run = store.db.prepare(`SELECT dispatch_frozen, delivery_json, target,
+      (SELECT COUNT(*) FROM selection_run_cards WHERE batch_id=r.batch_id AND gate4_delivered=1) AS approved
+      FROM selection_runs r WHERE batch_id=?`).get(batchId);
+    if (!run || run.dispatch_frozen || run.delivery_json) {
+      throw Object.assign(new Error('本批次已停止新请求。'), { code: 'SELECTION_DISPATCH_FROZEN' });
+    }
+    if (run.approved >= run.target) {
+      throw Object.assign(new Error('本批次已达到终审交付目标。'), { code: 'SELECTION_TARGET_REACHED' });
+    }
+  }
+  const pause = store.reservoir.getActivePause();
+  if (pause) {
+    throw Object.assign(new Error(pause.pause_reason ?? '实查通道已暂停。'), {
+      code: pause.status, surface_id: pause.surface_id ?? '1688',
+    });
+  }
+}
+
 export class SelectionStore {
   /**
    * reconcileOnOpen defaults to false so secondary writable helpers cannot hijack active
@@ -1030,6 +1057,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     // 'legacy_unknown' (never 'owner_confirmed'), while leaving unknown historical suggestion/measurement
     // timestamps strictly NULL rather than fabricating them from row created_at/updated_at.
     this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_ledger_payload_sha ON api_request_ledger(payload_sha256, status, provider);
       UPDATE calibration_tracking
       SET owner_decision_source = 'legacy_unknown'
       WHERE owner_decision IS NOT NULL AND owner_decision_source IS NULL;

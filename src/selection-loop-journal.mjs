@@ -3,34 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.mjs';
 import { sanitizeDiagnosticText } from './contracts.mjs';
 import { selectionObservationWindow } from './observations.mjs';
+import { activeSelectionClaim, assertBatchDispatchOpen } from './store.mjs';
 import { canonicalJson } from './utils/objects.mjs';
 
-export function activeSelectionClaim(store, { form_id, spec_version, spec_sha256 }) {
-  return store.db.prepare(`SELECT claim_batch_id, reservoir_id FROM reservoir_items
-    WHERE form_id=? AND (target_spec_version IS NULL OR target_spec_version=?)
-      AND (inspected_spec_sha256 IS NULL OR inspected_spec_sha256=?) AND status IN ('investigating','paused_external')`)
-    .get(form_id ?? null, spec_version ?? null, spec_sha256 ?? null);
-}
-
-export function assertBatchDispatchOpen(store, batchId) {
-  if (batchId != null) {
-    const run = store.db.prepare(`SELECT dispatch_frozen, delivery_json, target,
-      (SELECT COUNT(*) FROM selection_run_cards WHERE batch_id=r.batch_id AND gate4_delivered=1) AS approved
-      FROM selection_runs r WHERE batch_id=?`).get(batchId);
-    if (!run || run.dispatch_frozen || run.delivery_json) {
-      throw Object.assign(new Error('本批次已停止新请求。'), { code: 'SELECTION_DISPATCH_FROZEN' });
-    }
-    if (run.approved >= run.target) {
-      throw Object.assign(new Error('本批次已达到终审交付目标。'), { code: 'SELECTION_TARGET_REACHED' });
-    }
-  }
-  const pause = store.reservoir.getActivePause();
-  if (pause) {
-    throw Object.assign(new Error(pause.pause_reason ?? '实查通道已暂停。'), {
-      code: pause.status, surface_id: pause.surface_id ?? '1688',
-    });
-  }
-}
+export { activeSelectionClaim, assertBatchDispatchOpen };
 
 export class SelectionRunJournal {
   constructor(store, batchId, day, limit, reportDir, { startedAt, completedAt } = {}) {

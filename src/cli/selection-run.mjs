@@ -1,8 +1,5 @@
 import { dirname, resolve } from 'node:path';
-import { runSelectionAgentLoop } from '../selection-agent-loop.mjs';
-import { recordSelectionCardStep } from '../selection-loop-investigation.mjs';
 import { openOpenAiBudgetLedger } from '../openai/budget-ledger.mjs';
-import { OpenAiClient } from '../openai/client.mjs';
 
 const actionNames = {
   investigate: '定型并绑定主买词', main_entry: '核主买词', pagination: '核搜索停页',
@@ -106,6 +103,7 @@ export async function withSelectionWorkflowHooks(values, { store, dbPath, assert
   if (!values.enable || values.offline || values['dry-run']) return execute(testHooks?.openaiHooks);
   assertLiveBudgetPath(dbPath, testHooks);
   if (!values['credential-file']) throw new Error('启用付费工作流需要 --credential-file。');
+  const { OpenAiClient } = await import('../openai/client.mjs');
   const ledger = openOpenAiBudgetLedger(store, testHooks?.testLedgerOptions);
   try {
     const client = new OpenAiClient({ ...testHooks?.openAiClientOptions, ledger, credentialFile: resolve(values['credential-file']) });
@@ -130,9 +128,11 @@ export async function executeSelectionRun(command, values, { store, dbPath, defa
   }
   if (command === 'record-card-step') {
     if (!inputPath || !batchId || !values['reservoir-id'] || !values.step) throw new Error('逐步入账需要批次、线索、当前步骤和本步原件。');
+    const { recordSelectionCardStep } = await import('../selection-loop-investigation.mjs');
     return recordSelectionCardStep(store,{ batchId, reservoirId: values['reservoir-id'],step:values.step,
       fragment:manifest,sourceDir:dirname(inputPath),testHooks,enrichBatchFn });
   }
+  const { runSelectionAgentLoop } = await import('../selection-agent-loop.mjs');
   const profile = values.profile || !prior?.context_json ? await readJsonFileSafe(values.profile ?? defaultProfile, '评分配置文件') : undefined;
   const frozen = Boolean(values.stop || prior?.dispatch_frozen || (prior && values.limit != null && Number(values.limit) < prior.target));
   return withSelectionWorkflowHooks({ ...values, enable: values.enable && !frozen && !prior?.delivery_json },

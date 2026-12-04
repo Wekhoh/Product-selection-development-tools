@@ -690,15 +690,35 @@ function leafReceipt(file, inline, baseDir, registered) {
   return { raw, body, canonicalSha: digest, rawFileSha: bytes && sha256Hex(bytes), ref: file ?? digest };
 }
 
+const REQUEST_BINDINGS_STMT_CACHE = new WeakMap();
+function getRequestBindingsStmt(db) {
+  let stmt = REQUEST_BINDINGS_STMT_CACHE.get(db);
+  if (!stmt) {
+    stmt = db.prepare(`
+      SELECT normalized_params_json, canonical_tool, observation_cutoff_date
+        FROM api_request_ledger
+       WHERE payload_sha256 IN (?, ?, ?)
+         AND status = 'completed'
+         AND provider = ?
+         AND marketplace = 'US'
+         AND mode IN ('fresh_observation', 'historical_replay')
+    `);
+    REQUEST_BINDINGS_STMT_CACHE.set(db, stmt);
+  }
+  return stmt;
+}
+
 // Row-only responses need the actual parameters paired with their payload hash.
 function requestBindings({ raw, body, canonicalSha = sha256Hex(canonicalJson(raw)), rawFileSha }, provider, tools, ledger) {
-  const saved = ledger?._hasTable('api_request_ledger') ? ledger.db.prepare(`
-    SELECT normalized_params_json, observation_cutoff_date FROM api_request_ledger
-    WHERE provider = ? AND canonical_tool IN (SELECT value FROM json_each(?)) AND marketplace = 'US'
-      AND mode IN ('fresh_observation', 'historical_replay') AND status = 'completed'
-      AND payload_sha256 IN (?, ?, ?)
-  `).all(provider, JSON.stringify(tools), canonicalSha, rawFileSha ?? canonicalSha,
-    body === raw ? canonicalSha : sha256Hex(canonicalJson(body))) : [];
+  const toolSet = new Set(tools);
+  const saved = ledger?._hasTable('api_request_ledger')
+    ? getRequestBindingsStmt(ledger.db).all(
+      canonicalSha,
+      rawFileSha ?? canonicalSha,
+      body === raw ? canonicalSha : sha256Hex(canonicalJson(body)),
+      provider,
+    ).filter(row => toolSet.has(row.canonical_tool))
+    : [];
   const inline = [...new Set([raw.request, body.request].filter(Boolean))];
   return [...inline.map(request => ({ params: request.params ?? request, tool: request.tool ?? request.tool_name })),
     ...saved.map(row => ({ params: JSON.parse(row.normalized_params_json), day: row.observation_cutoff_date }))];

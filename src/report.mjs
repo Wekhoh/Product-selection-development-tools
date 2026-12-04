@@ -128,14 +128,29 @@ const safeText = value => {
   if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
   try { return String(value); } catch { try { return JSON.stringify(value) ?? ''; } catch { return ''; } }
 };
+const DATA_IMAGE_ESCAPE_RE = /^data:image\/(?:png|jpeg|webp);base64,/i;
+const HTML_ESCAPE_CHARS = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const HTML_ESCAPE_RE = /[&<>"']/g;
+const ESCAPE_MEMO_CACHE = new Map();
+const ZH_NUMBER_FMT = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
+
 const escape = value => {
+  if (typeof value === 'string' && value.length <= 256) {
+    const cached = ESCAPE_MEMO_CACHE.get(value);
+    if (cached !== undefined) return cached;
+    const rawClean = value && !DATA_IMAGE_ESCAPE_RE.test(value) ? scrubShareableText(value, false) : value;
+    const escaped = rawClean.replace(HTML_ESCAPE_RE, char => HTML_ESCAPE_CHARS[char]);
+    if (ESCAPE_MEMO_CACHE.size >= 8192) ESCAPE_MEMO_CACHE.clear();
+    ESCAPE_MEMO_CACHE.set(value, escaped);
+    return escaped;
+  }
   const raw = safeText(value);
-  const clean = raw && !/^data:image\/(?:png|jpeg|webp);base64,/i.test(raw)
+  const clean = raw && !DATA_IMAGE_ESCAPE_RE.test(raw)
     ? scrubShareableText(raw, false)
     : raw;
-  return clean.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+  return clean.replace(HTML_ESCAPE_RE, char => HTML_ESCAPE_CHARS[char]);
 };
-const numberText = value => finite(value) ? new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(value) : '未知';
+const numberText = value => finite(value) ? ZH_NUMBER_FMT.format(value) : '未知';
 const rangeText = range => Array.isArray(range) && range.length === 2 && range.every(finite) ?
   range[0] === range[1] ? numberText(range[0]) : `${numberText(range[0])}–${numberText(range[1])}` : '未知';
 const CROSSING_FLOOR_RE = /^Supported scenarios cross the 30% floor \(passing:\s*([^;]+);\s*below floor:\s*([^)]+)\)/;
@@ -223,17 +238,34 @@ function sanitizeHttpUrlParams(urlStr) {
   }
 }
 
+const USER_PREFIX_RE = /^(?:file:\/+(?:[^/\s\r\n"<>]+\/){0,5}|(?:(?:\\\\|\/\/)\?[\\/]UNC[\\/]+[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?|(?:(?:\\\\|\/\/)[?.][\\/]+)?[A-Za-z]:[\\/]+|(?:\\\\|\/\/)[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?)|\/(?:mnt\/[a-z]\/)?)(?:Users|Documents and Settings|home)[\\/]+/i;
+const QUOTED_DOUBLE_RE = /"([^"\r\n]+)"/g;
+const WIN_USER_ROOT_PAT = String.raw`(?:(?:\\\\|\/\/)\?[\\/]UNC[\\/]+[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?|(?:(?:\\\\|\/\/)[?.][\\/]+)?[A-Za-z]:[\\/]+|(?<!https?:)(?:\\\\|\/\/)[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?)`;
+const USER_SEG_BEFORE_SLASH_PAT = String.raw`[^\\/:;\r\n"|?*<>]+`;
+const USER_SEG_NO_SLASH_PAT = String.raw`(?:[^\\/\s:;\r\n"|?*<>)']|'(?=\S))+`;
+const RE_FILE_USER = new RegExp(String.raw`file:\/+(?:[^/\s\r\n"<>]+\/){0,5}(?:Users|Documents and Settings|home)\/${USER_SEG_BEFORE_SLASH_PAT}(?=\/)`, 'gi');
+const RE_FILE_GENERIC = /file:\/\/(?:[^\s;)"<>']|'(?!\s|[，。；,;)）\]}]))+/gi;
+const RE_WIN_SLASH = new RegExp(String.raw`${WIN_USER_ROOT_PAT}(?:Users|Documents and Settings)[\\/]+${USER_SEG_BEFORE_SLASH_PAT}(?=[\\/])`, 'gi');
+const RE_UNIX_SLASH = new RegExp(String.raw`(?<![A-Za-z0-9._-])\/(?:mnt\/[a-z]\/)?(?:Users|home)\/${USER_SEG_BEFORE_SLASH_PAT}(?=\/)`, 'gi');
+const RE_WIN_NO_SLASH = new RegExp(String.raw`${WIN_USER_ROOT_PAT}(?:Users|Documents and Settings)[\\/]+${USER_SEG_NO_SLASH_PAT}`, 'gi');
+const RE_UNIX_NO_SLASH = new RegExp(String.raw`(?<![A-Za-z0-9._-])\/(?:mnt\/[a-z]\/)?(?:Users|home)\/${USER_SEG_NO_SLASH_PAT}`, 'gi');
+const RE_BARE_PATH_START = /^(?:file:\/|[A-Za-z]:[\\/]|\\\\|\/\/|\/(?:Users|Documents and Settings|home|mnt)\/)/i;
+const RE_HTTP_URL_TOKEN = /https?:\/\/[^\s"<>]+/gi;
+const RE_PATH_TRIGGER_CHARS = /[\\/:]/;
+
 function redactQuotedUserPaths(str) {
-  const userPrefixRe = /^(?:file:\/+(?:[^/\s\r\n"<>]+\/){0,5}|(?:(?:\\\\|\/\/)\?[\\/]UNC[\\/]+[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?|(?:(?:\\\\|\/\/)[?.][\\/]+)?[A-Za-z]:[\\/]+|(?:\\\\|\/\/)[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?)|\/(?:mnt\/[a-z]\/)?)(?:Users|Documents and Settings|home)[\\/]+/i;
-  const out = str.replace(/"([^"\r\n]+)"/g, (full, inner) => (
-    userPrefixRe.test(inner) ? `"${sanitizeLocalPath(inner)}"` : full
-  ));
+  const out = str.includes('"')
+    ? str.replace(QUOTED_DOUBLE_RE, (full, inner) => (
+      USER_PREFIX_RE.test(inner) ? `"${sanitizeLocalPath(inner)}"` : full
+    ))
+    : str;
+  if (!out.includes("'")) return out;
   let result = '';
   let i = 0;
   while (i < out.length) {
     if (out[i] === "'") {
       const rest = out.slice(i + 1);
-      if (userPrefixRe.test(rest)) {
+      if (USER_PREFIX_RE.test(rest)) {
         let j = i + 1;
         let closeIdx = -1;
         while (j < out.length && out[j] !== '\r' && out[j] !== '\n') {
@@ -275,30 +307,23 @@ function redactQuotedUserPaths(str) {
 
 function sanitizeTextPaths(value) {
   if (typeof value !== 'string' || !value) return '';
+  if (!RE_PATH_TRIGGER_CHARS.test(value)) return value;
   const trimmed = value.trim();
-  if (/^(?:file:\/|[A-Za-z]:[\\/]|\\\\|\/\/|\/(?:Users|Documents and Settings|home|mnt)\/)/i.test(trimmed) && !/\s/.test(trimmed)) {
+  if (RE_BARE_PATH_START.test(trimmed) && !/\s/.test(trimmed)) {
     return sanitizeLocalPath(trimmed);
   }
-  const winUserRoot = String.raw`(?:(?:\\\\|\/\/)\?[\\/]UNC[\\/]+[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?|(?:(?:\\\\|\/\/)[?.][\\/]+)?[A-Za-z]:[\\/]+|(?<!https?:)(?:\\\\|\/\/)[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?)`;
-  const userSegBeforeSlash = String.raw`[^\\/:;\r\n"|?*<>]+`;
-  const userSegNoSlash = String.raw`(?:[^\\/\s:;\r\n"|?*<>)']|'(?=\S))+`;
-  const reFileUser = new RegExp(String.raw`file:\/+(?:[^/\s\r\n"<>]+\/){0,5}(?:Users|Documents and Settings|home)\/${userSegBeforeSlash}(?=\/)`, 'gi');
-  const reWinSlash = new RegExp(String.raw`${winUserRoot}(?:Users|Documents and Settings)[\\/]+${userSegBeforeSlash}(?=[\\/])`, 'gi');
-  const reUnixSlash = new RegExp(String.raw`(?<![A-Za-z0-9._-])\/(?:mnt\/[a-z]\/)?(?:Users|home)\/${userSegBeforeSlash}(?=\/)`, 'gi');
-  const reWinNoSlash = new RegExp(String.raw`${winUserRoot}(?:Users|Documents and Settings)[\\/]+${userSegNoSlash}`, 'gi');
-  const reUnixNoSlash = new RegExp(String.raw`(?<![A-Za-z0-9._-])\/(?:mnt\/[a-z]\/)?(?:Users|home)\/${userSegNoSlash}`, 'gi');
   return redactQuotedUserPaths(
-    value.replace(/https?:\/\/[^\s"<>]+/gi, match => {
+    value.replace(RE_HTTP_URL_TOKEN, match => {
       const m = match.match(/^(.*?)([',;。)）\]]*)$/);
       return sanitizeHttpUrlParams(m[1]) + m[2];
     }),
   )
-    .replace(reFileUser, match => sanitizeLocalPath(match))
-    .replace(/file:\/\/(?:[^\s;)"<>']|'(?!\s|[，。；,;)）\]}]))+/gi, match => sanitizeLocalPath(match))
-    .replace(reWinSlash, match => sanitizeLocalPath(match))
-    .replace(reUnixSlash, match => sanitizeLocalPath(match))
-    .replace(reWinNoSlash, match => sanitizeLocalPath(match))
-    .replace(reUnixNoSlash, match => sanitizeLocalPath(match));
+    .replace(RE_FILE_USER, match => sanitizeLocalPath(match))
+    .replace(RE_FILE_GENERIC, match => sanitizeLocalPath(match))
+    .replace(RE_WIN_SLASH, match => sanitizeLocalPath(match))
+    .replace(RE_UNIX_SLASH, match => sanitizeLocalPath(match))
+    .replace(RE_WIN_NO_SLASH, match => sanitizeLocalPath(match))
+    .replace(RE_UNIX_NO_SLASH, match => sanitizeLocalPath(match));
 }
 
 function isAllowedRootImageKey(keyName) {
@@ -375,15 +400,22 @@ function unifyFactoryInquiryLabel(val) {
   return val.replace(LEGACY_INQUIRY_CHANNEL_RE, '1688 问厂');
 }
 
+const RE_SCRUB_WIN_BS = /(?:(?<![A-Za-z0-9_])[A-Za-z]:\\|\\\\[^\\/\s]+\\[^\\/\s]+\\)[^\s"'<>；;，,）)\]。]+/g;
+const RE_SCRUB_WIN_FS = /(?<![A-Za-z0-9_])[A-Za-z]:\/[^\s"'<>；;，,）)\]。]+/g;
+const RE_SCRUB_DOT_LOCAL = /(?<![A-Za-z0-9_-])\.local[\\/][^\s"'<>；;，,）)\]。]+/gi;
+const RE_SCRUB_PHONE = /(?<!\d)(?:\+?1[-.\s]?)?(?:\([2-9]\d{2}\)[-.\s]?|[2-9]\d{2}[-.\s])\d{3}[-.\s]\d{4}(?!\d)/g;
+
 function scrubShareableText(val, trimResult = true) {
   const raw = typeof val === 'string' ? (trimResult ? val.trim() : val) : '';
   if (!raw) return '';
-  const pathStripped = sanitizeTextPaths(raw)
-    .replace(/(?:(?<![A-Za-z0-9_])[A-Za-z]:\\|\\\\[^\\/\s]+\\[^\\/\s]+\\)[^\s"'<>；;，,）)\]。]+/g, '[REDACTED_LOCAL_PATH]')
-    .replace(/(?<![A-Za-z0-9_])[A-Za-z]:\/[^\s"'<>；;，,）)\]。]+/g, '[REDACTED_LOCAL_PATH]')
-    .replace(/(?<![A-Za-z0-9_-])\.local[\\/][^\s"'<>；;，,）)\]。]+/gi, '[REDACTED_LOCAL_PATH]')
-    .replace(/(?<!\d)(?:\+?1[-.\s]?)?(?:\([2-9]\d{2}\)[-.\s]?|[2-9]\d{2}[-.\s])\d{3}[-.\s]\d{4}(?!\d)/g, '[REDACTED_PHONE]');
-  return r58CleanCopy(redactShareableReviewTree(pathStripped));
+  const pathStripped = RE_PATH_TRIGGER_CHARS.test(raw)
+    ? sanitizeTextPaths(raw)
+      .replace(RE_SCRUB_WIN_BS, '[REDACTED_LOCAL_PATH]')
+      .replace(RE_SCRUB_WIN_FS, '[REDACTED_LOCAL_PATH]')
+      .replace(RE_SCRUB_DOT_LOCAL, '[REDACTED_LOCAL_PATH]')
+    : raw;
+  const phoneStripped = /\d{3}/.test(pathStripped) ? pathStripped.replace(RE_SCRUB_PHONE, '[REDACTED_PHONE]') : pathStripped;
+  return r58CleanCopy(redactShareableReviewTree(phoneStripped));
 }
 
 function parseJpegExifOrientation(bytes, segStart, segLen) {
@@ -2263,26 +2295,41 @@ const SHAREABLE_PII_KEY_RE = /^(?:(?:recipient|receiver|contact|consignee|buyer|
 const SHAREABLE_REVIEWER_KEY_RE = /^(?:reviewer|reviewer_name|author|auditor|operator)$/i;
 const SAFE_SYSTEM_REVIEWER_RE = /^(?:gpt-[0-9a-z.-]+|codex(?:\s+cli)?|claude-(?:3|4|sonnet|opus|haiku)[0-9a-z.-]*|gemini-[0-9a-z.-]+|terra|luna|astra|system|automated|synthetic\s+test\s+double)(?:\s*·\s*[0-9a-z_-]+)?$/i;
 
+const RE_PII_PHONE_PAREN = /(?:\+?1[-.\s]?)?\(\d{3}\)\s*\d{3}[-.\s]\d{4}\b/g;
+const RE_PII_PHONE_LABEL = /(?:\+1[-.\s]|\b(?:tel|telephone|phone|mobile|cell|fax)\s*[:=]?\s*\+?1?[-.\s]?)\b[2-9]\d{2}[-.\s]\d{3}[-.\s]\d{4}\b/gi;
+const RE_PII_PHONE_INTL = /(?<![A-Za-z0-9.])(?:\+\d{1,3}[-.\s]?(?:\(\d{1,4}\)[-.\s]?)?(?:\d[-.\s]?){6,13}\d|\b(?:tel|telephone|phone|mobile|cell|fax)\s*[:=]?\s*\+?\d[\d\s().-]{6,18}\d)(?!(?:\.\d|[A-Za-z0-9]))/gi;
+const RE_PII_PHONE_DOT = /(?<![A-Za-z0-9.])(?:\+?1[-.\s]?)?[2-9]\d{2}[.-]\d{3}[.-]\d{4}(?!(?:\.\d|[A-Za-z0-9]))/g;
+const RE_PII_NAME_EN = /\b((?:contact|recipient|receiver|registrant|consignee|buyer|customer)(?:[\s_]+name)?|attn|ship\s*to)\s*[:=]\s*[^\r\n;；|]+/gi;
+const RE_PII_REGISTRANT = /\b([Rr]egistrant|REGISTRANT)\s+[A-Z][A-Za-z.'-]+(?:,\s*[A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,2}|(?:\s+[A-Z][A-Za-z.'-]+){0,3})/g;
+const RE_PII_NAME_ZH = /(收件人|联系人|注册人)\s*[:：]\s*[^\r\n;；|]+/g;
+const RE_PII_ADDR_EN = /\b(address|street\s*address|ship(?:ping)?\s*address)\s*[:=]\s*[^\r\n;；|]+/gi;
+const RE_PII_STREET = /\b\d{1,6}(?:-[A-Za-z0-9]{1,4})?\s+(?:[NSEW]\.?\s+)?[A-Za-z0-9][A-Za-z0-9.\-\s]{0,35}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Court|Ct|Place|Pl|Way|Parkway|Pkwy|Circle|Cir|Terrace|Ter|Highway|Hwy)\b\.?(?:\s*,?\s*(?:Suite|Ste\.?|Apt\.?|Unit|#)\s*[A-Za-z0-9-]+)?(?:\s*,\s*[A-Za-z.\s]{2,25}\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?)?/gi;
+const RE_PII_ADDR_ZH = /(收货地址|联系地址|详细地址)\s*[:：]\s*[^\r\n;；]+/g;
+const RE_PII_FAST_CHECK = /[@:：=0-9]|registrant/i;
+
 function redactShareableReviewTree(value, parentKey = '') {
   const normKey = String(parentKey || '').trim();
-  if (SHAREABLE_PII_KEY_RE.test(normKey) && typeof value === 'string' && value.trim()) {
-    return '[REDACTED_PII]';
-  }
-  if (SHAREABLE_REVIEWER_KEY_RE.test(normKey) && typeof value === 'string' && value.trim()) {
-    return SAFE_SYSTEM_REVIEWER_RE.test(value.trim()) ? value : '[REDACTED_PII]';
+  if (normKey) {
+    if (SHAREABLE_PII_KEY_RE.test(normKey) && typeof value === 'string' && value.trim()) {
+      return '[REDACTED_PII]';
+    }
+    if (SHAREABLE_REVIEWER_KEY_RE.test(normKey) && typeof value === 'string' && value.trim()) {
+      return SAFE_SYSTEM_REVIEWER_RE.test(value.trim()) ? value : '[REDACTED_PII]';
+    }
   }
   if (typeof value === 'string') {
+    if (!RE_PII_FAST_CHECK.test(value)) return sanitizeDiagnosticText(value);
     const preScrubbed = redactRawEmails(value)
-      .replace(/(?:\+?1[-.\s]?)?\(\d{3}\)\s*\d{3}[-.\s]\d{4}\b/g, '[REDACTED_PHONE]')
-      .replace(/(?:\+1[-.\s]|\b(?:tel|telephone|phone|mobile|cell|fax)\s*[:=]?\s*\+?1?[-.\s]?)\b[2-9]\d{2}[-.\s]\d{3}[-.\s]\d{4}\b/gi, '[REDACTED_PHONE]')
-      .replace(/(?<![A-Za-z0-9.])(?:\+\d{1,3}[-.\s]?(?:\(\d{1,4}\)[-.\s]?)?(?:\d[-.\s]?){6,13}\d|\b(?:tel|telephone|phone|mobile|cell|fax)\s*[:=]?\s*\+?\d[\d\s().-]{6,18}\d)(?!(?:\.\d|[A-Za-z0-9]))/gi, '[REDACTED_PHONE]')
-      .replace(/(?<![A-Za-z0-9.])(?:\+?1[-.\s]?)?[2-9]\d{2}[.-]\d{3}[.-]\d{4}(?!(?:\.\d|[A-Za-z0-9]))/g, '[REDACTED_PHONE]')
-      .replace(/\b((?:contact|recipient|receiver|registrant|consignee|buyer|customer)(?:[\s_]+name)?|attn|ship\s*to)\s*[:=]\s*[^\r\n;；|]+/gi, '$1:[REDACTED_NAME]')
-      .replace(/\b([Rr]egistrant|REGISTRANT)\s+[A-Z][A-Za-z.'-]+(?:,\s*[A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,2}|(?:\s+[A-Z][A-Za-z.'-]+){0,3})/g, '$1 [REDACTED_NAME]')
-      .replace(/(收件人|联系人|注册人)\s*[:：]\s*[^\r\n;；|]+/g, '$1:[REDACTED_NAME]')
-      .replace(/\b(address|street\s*address|ship(?:ping)?\s*address)\s*[:=]\s*[^\r\n;；|]+/gi, '$1:[REDACTED_ADDRESS]')
-      .replace(/\b\d{1,6}(?:-[A-Za-z0-9]{1,4})?\s+(?:[NSEW]\.?\s+)?[A-Za-z0-9][A-Za-z0-9.\-\s]{0,35}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Court|Ct|Place|Pl|Way|Parkway|Pkwy|Circle|Cir|Terrace|Ter|Highway|Hwy)\b\.?(?:\s*,?\s*(?:Suite|Ste\.?|Apt\.?|Unit|#)\s*[A-Za-z0-9-]+)?(?:\s*,\s*[A-Za-z.\s]{2,25}\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?)?/gi, '[REDACTED_ADDRESS]')
-      .replace(/(收货地址|联系地址|详细地址)\s*[:：]\s*[^\r\n;；]+/g, '$1:[REDACTED_ADDRESS]');
+      .replace(RE_PII_PHONE_PAREN, '[REDACTED_PHONE]')
+      .replace(RE_PII_PHONE_LABEL, '[REDACTED_PHONE]')
+      .replace(RE_PII_PHONE_INTL, '[REDACTED_PHONE]')
+      .replace(RE_PII_PHONE_DOT, '[REDACTED_PHONE]')
+      .replace(RE_PII_NAME_EN, '$1:[REDACTED_NAME]')
+      .replace(RE_PII_REGISTRANT, '$1 [REDACTED_NAME]')
+      .replace(RE_PII_NAME_ZH, '$1:[REDACTED_NAME]')
+      .replace(RE_PII_ADDR_EN, '$1:[REDACTED_ADDRESS]')
+      .replace(RE_PII_STREET, '[REDACTED_ADDRESS]')
+      .replace(RE_PII_ADDR_ZH, '$1:[REDACTED_ADDRESS]');
     return sanitizeDiagnosticText(preScrubbed);
   }
   if (Array.isArray(value)) return value.map(item => redactShareableReviewTree(item, parentKey));

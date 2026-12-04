@@ -58,7 +58,6 @@ import {
 } from './price-band.mjs';
 import { scoreBatch } from './scoring.mjs';
 import { evaluationSpecification, hasProvenRightsConflictOnCurrentSpec } from './candidate-specification.mjs';
-import { renderReport } from './report.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
 import { prepareDiscovery, attachDiscovery, attachStoreDiscoveryProvenance } from './discovery.mjs';
@@ -5353,6 +5352,7 @@ export async function runPhase2Batch(store, {
       }
 
       attachAssemblyLedger(scoredResult, { store, batch: boundBatch });
+      const { renderReport } = await import('./report.mjs');
       const resultBytes = serializeRedactedResultBytes(scoredResult);
       const htmlBytes = Buffer.from(
         renderReport(scoredResult, boundBatch, {

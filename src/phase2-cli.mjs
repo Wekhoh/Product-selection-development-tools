@@ -16,8 +16,6 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { readExportReviewImages } from './review-attachments.mjs';
-import { runGate1BInput } from './cli/gate1b.mjs';
-import { pruneLocal } from './cli/prune-local.mjs';
 import { parseArgs } from 'node:util';
 import { BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from './business-thresholds.mjs';
 import { canonicalJson, computeEvidenceBundleHash, openSelectionPreviewStore, openSelectionStore, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
@@ -28,13 +26,6 @@ import {
   solveMinPriceForMargin2027,
 } from './fba-calculator.mjs';
 import { buildFunnelLedger, checkFormDuplicates } from './funnel-ledger.mjs';
-import { repairEvaluationBindings } from './cli/repair-evaluation-bindings.mjs';
-import {
-  importRecoveryLockFile,
-  importRequestLedgerFile,
-  importRetainedAssetsManifest,
-  replayBatchIntoStore,
-} from './history-import.mjs';
 import {
   attachGate1APriceCliffStress,
   doesReviewPacketMatchDbFormSpec,
@@ -54,7 +45,6 @@ import {
 } from './discovery-channels.mjs';
 import { attachDiscovery, attachStoreDiscoveryProvenance, prepareDiscovery } from './discovery.mjs';
 import { scoreBatch } from './scoring.mjs';
-import { renderReport } from './report.mjs';
 import { extractSpApiFinalistCalibration, ingestTrialSpecification, mergeKeepaPayloadsIntoPeerListings } from './raw-ingest.mjs';
 import { assertNoRawPii, containsSecretToken, sanitizeDiagnosticText, serializeRedactedResultBytes } from './contracts.mjs';
 import { LIFECYCLE_DEFERRAL_REASON, qualifyingPresentationSpecs } from './candidate-specification.mjs';
@@ -80,12 +70,6 @@ import {
   runCodexEvidenceReview,
 } from './openai/index.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
-import { runPeerMatchPacks, runPreparePeerInputsCommand } from './cli/peer-visual-inputs.mjs';
-import {
-  runDailyWorkflowBatchCommand,
-  runOpenAiBatchBuildCommand,
-  runOpenAiBatchPollCommand,
-} from './cli/batch-commands.mjs';
 import {
   assembleAndCommitLiveBatch,
   isSelectionReceiptBatch,
@@ -1050,6 +1034,7 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       };
       ok = recovered.recovered === true && ['completed', 'failed_known', 'rejected'].includes(receipt?.status ?? recovered.status);
     } else if (command === 'openai-batch-poll') {
+      const { runOpenAiBatchPollCommand } = await import('./cli/batch-commands.mjs');
       const batchOutcome = await runOpenAiBatchPollCommand({
         values,
         accountScope,
@@ -1078,6 +1063,7 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
     } else if (command === 'openai-task' && values.task === 'spec-matcher' && Array.isArray(input)) {
       if (progress) throw new Phase2CliError('打包同行比对通过 SQLite 跟踪各笔单号。');
       selectionStore = openSelectionStore(dbPath, { readOnly: true });
+      const { runPeerMatchPacks } = await import('./cli/peer-visual-inputs.mjs');
       result = await runPeerMatchPacks(input, {
         inputPath, output, enabled: true, client, store: selectionStore, batchId: values['batch-id'], sharedLedger: dbPath === budgetDbPath,
         policy: { ...policy, background: values.background !== false, deleteAfterPersist: values['delete-after'] === true },
@@ -1359,6 +1345,7 @@ export async function runPhase2Cli(
     const { values } = parsed;
 
     if (command === 'prune-local') {
+      const { pruneLocal } = await import('./cli/prune-local.mjs');
       const result = pruneLocal(testHooks?.repoRoot ?? resolve(THIS_DIR, '..'), {
         apply: values.apply, dryRun: values['dry-run'], allowPaths: values['allow-path'], scratchDirs: values['scratch-dir'],
       });
@@ -1369,6 +1356,7 @@ export async function runPhase2Cli(
     // Stateless commands that do not require SQLite.
     if (STATELESS_COMMANDS.has(command)) {
       if (command === 'prepare-peer-sheets' || command === 'prepare-peer-spec-match') {
+        const { runPreparePeerInputsCommand } = await import('./cli/peer-visual-inputs.mjs');
         const result = await runPreparePeerInputsCommand(command, values, { requireOption, readJsonFileSafe, writeSingleFileSafe, checkOperatorPayload });
         streams.stdout.write(`${stringifyCliJson({ ok: true, command, ...result })}\n`);
         return 0;
@@ -1850,6 +1838,7 @@ export async function runPhase2Cli(
       }
 
       if (command === 'openai-batch-build') {
+        const { runOpenAiBatchBuildCommand } = await import('./cli/batch-commands.mjs');
         return await runOpenAiBatchBuildCommand({
           values,
           streams,
@@ -2306,6 +2295,7 @@ export async function runPhase2Cli(
         store = openSelectionStore(':memory:');
       }
       if (command === 'repair-evaluation-bindings') {
+        const { repairEvaluationBindings } = await import('./cli/repair-evaluation-bindings.mjs');
         const profile = await readJsonFileSafe(values.profile ?? DEFAULT_R59_PROFILE_PATH, '评分配置文件');
         const summary = repairEvaluationBindings(store.db, resolve(requireOption(values.input, 'input')), profile, { dryRun: !!values['dry-run'] });
         streams.stdout.write(`${JSON.stringify({ ok: true, command, ...summary }, null, 2)}\n`);
@@ -2359,6 +2349,7 @@ export async function runPhase2Cli(
       }
 
       if (command === 'import-history') {
+        const { importRecoveryLockFile, importRequestLedgerFile, importRetainedAssetsManifest } = await import('./history-import.mjs');
         const imported = { recovery: [], ledgers: [], assets: null };
         for (const recFile of values.recovery ?? []) {
           imported.recovery.push(importRecoveryLockFile(store, resolve(recFile)));
@@ -2390,6 +2381,7 @@ export async function runPhase2Cli(
           throw new Phase2CliError('当前主线仅运行 Revision 59+（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
         }
         const discovery = discoveryPath ? await readJsonFileSafe(discoveryPath, '发现记录文件') : null;
+        const { replayBatchIntoStore } = await import('./history-import.mjs');
         const out = replayBatchIntoStore(store, {
           batch,
           profile,
@@ -2488,6 +2480,7 @@ export async function runPhase2Cli(
         attachAssemblyLedger(scoredResult, { store, batch: boundBatch, batchId: values['batch-id'] ?? batch.batch_id,
           storedPackagingShortlist, storedNotesByFormId: notesByFormId });
 
+        const { renderReport } = await import('./report.mjs');
         const resultBytes = serializeRedactedResultBytes(scoredResult);
         const htmlBytes = Buffer.from(renderReport(scoredResult, boundBatch, reportRenderOpts), 'utf8');
         const resultSha = sha256Hex(resultBytes);
@@ -2587,6 +2580,7 @@ export async function runPhase2Cli(
       }
 
       if (command === 'gate1b') {
+        const { runGate1BInput } = await import('./cli/gate1b.mjs');
         const specPath = resolve(requireOption(values.input, 'input'));
         const spec = await readJsonFileSafe(specPath, 'Gate 1B 输入文件');
         const result = await runGate1BInput(store, spec, {
@@ -2880,6 +2874,7 @@ export async function runPhase2Cli(
       }
 
       if (command === 'daily-batch' || command === 'single-product' || command === 'single-dive' || command === 'reverse-1688') {
+        const { runDailyWorkflowBatchCommand } = await import('./cli/batch-commands.mjs');
         return await runDailyWorkflowBatchCommand({
           command,
           values,

@@ -1220,3 +1220,120 @@ test('tracked executable scripts live only in maintained code, test and script d
   assert.deepEqual(misplacedTrackedScripts(['test/helpers/fixture.mjs', 'scripts/contact_sheet.py', 'notes/probe.ps1', 'once.sh']),
     ['notes/probe.ps1', 'once.sh']);
 });
+
+// --- Rule 10: Five-Layer Unidirectional Architecture (L5 -> L4 -> L3 -> L2 -> L1) & Zero Layer-1 I/O ---
+
+const EXPLICIT_MODULE_LAYERS = new Map([
+  ['business-thresholds.mjs', 1],
+  ['contracts.mjs', 1],
+  ['candidate-specification.mjs', 1],
+  ['observations.mjs', 1],
+  ['discovery-channels.mjs', 1],
+  ['design-patent-scope.mjs', 1],
+  ['sourcing-factories.mjs', 1],
+  ['fba-calculator.mjs', 1],
+  ['economics.mjs', 1],
+  ['price-band.mjs', 1],
+  ['comparable-demand.mjs', 1],
+  ['selection-packaging.mjs', 1],
+  ['selection-holds.mjs', 1],
+  ['scoring.mjs', 1],
+  ['peer-comparability-rulings.mjs', 1],
+  ['adapters/keepa.mjs', 1],
+  ['adapters/mcp-envelope.mjs', 1],
+  ['provider-guards.mjs', 2],
+  ['provider-lookups.mjs', 2],
+  ['selection-artifacts.mjs', 2],
+  ['store.mjs', 2],
+  ['reservoir-store.mjs', 2],
+  ['receipt-verifier.mjs', 2],
+  ['selection-evidence.mjs', 3],
+  ['selection-review.mjs', 3],
+  ['selection-presentation.mjs', 3],
+  ['selection-ledger.mjs', 3],
+  ['card-review-packet.mjs', 3],
+  ['sourcing-browser.mjs', 3],
+  ['live-assembly.mjs', 3],
+  ['pipeline.mjs', 3],
+  ['discovery.mjs', 3],
+  ['evergreen-scenario.mjs', 3],
+  ['review-attachments.mjs', 3],
+  ['raw-ingest.mjs', 3],
+  ['report.mjs', 3],
+  ['report-selection.mjs', 3],
+  ['report-studio-css.mjs', 3],
+  ['report-fonts.mjs', 3],
+  ['selection-agent-loop.mjs', 4],
+  ['selection-loop-intake.mjs', 4],
+  ['selection-loop-investigation.mjs', 4],
+  ['selection-loop-journal.mjs', 4],
+  ['history-import.mjs', 4],
+  ['funnel-ledger.mjs', 4],
+  ['cli.mjs', 5],
+  ['phase2-cli.mjs', 5],
+]);
+
+function resolveModuleLayer(relPosix) {
+  if (EXPLICIT_MODULE_LAYERS.has(relPosix)) return EXPLICIT_MODULE_LAYERS.get(relPosix);
+  if (relPosix.startsWith('rates/') || relPosix.startsWith('utils/')) return 1;
+  if (relPosix.startsWith('adapters/') || relPosix.startsWith('openai/')) return 2;
+  if (relPosix.startsWith('cli/')) return 5;
+  return null;
+}
+
+function scanModuleLayerViolations(srcRoot, layerResolver = resolveModuleLayer) {
+  const files = walkFiles(srcRoot, (_full, name) => name.endsWith('.mjs'));
+  const unmapped = [];
+  const upwardImports = [];
+  const layer1Io = [];
+  const importRe = /(?:^|\n)\s*(?:import|export)\s+(?:[^'"\n]*?\s+from\s+)?['"](\.[^'"]+)['"]|\bimport\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+  const ioRe = /(?:from|import)\s+['"]node:(?:fs|fs\/promises|sqlite|http|https|net|tls|child_process)['"]|\bfetch\s*\(/;
+
+  for (const absFile of files) {
+    const relFrom = toPosixRel(srcRoot, absFile);
+    const fromLayer = layerResolver(relFrom);
+    if (fromLayer == null) {
+      unmapped.push(relFrom);
+      continue;
+    }
+    const code = readFileSync(absFile, 'utf8');
+    if (fromLayer === 1 && ioRe.test(code)) {
+      layer1Io.push(relFrom);
+    }
+    importRe.lastIndex = 0;
+    let m;
+    while ((m = importRe.exec(code)) !== null) {
+      const spec = m[1] ?? m[2];
+      const targetAbs = resolve(dirname(absFile), spec);
+      const relTo = toPosixRel(srcRoot, targetAbs);
+      const toLayer = layerResolver(relTo);
+      if (toLayer != null && toLayer > fromLayer) {
+        upwardImports.push(`${relFrom} (L${fromLayer}) -> ${relTo} (L${toLayer})`);
+      }
+    }
+  }
+  return { fileCount: files.length, unmapped, upwardImports, layer1Io };
+}
+
+test('hygiene rule 10 (live): all src/ modules strictly obey unidirectional L5 -> L4 -> L3 -> L2 -> L1 layering with zero Layer-1 I/O', () => {
+  const res = scanModuleLayerViolations(join(REPO_ROOT, 'src'));
+  assert.deepEqual(res.unmapped, [], `Assign every new src/ module to a layer in docs/ARCHITECTURE.md & Rule 10: ${res.unmapped.join(', ')}`);
+  assert.deepEqual(res.layer1Io, [], `Layer-1 pure domain modules must not perform filesystem/SQLite/network/process I/O: ${res.layer1Io.join(', ')}`);
+  assert.deepEqual(res.upwardImports, [], `Forbidden upward cross-layer import(s) (move shared primitive downward): ${res.upwardImports.join('; ')}`);
+});
+
+test('hygiene rule 10 (negative & boundary): catches upward imports, Layer-1 I/O, and unmapped modules', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r10-'));
+  try {
+    writeFileSync(join(dir, 'contracts.mjs'), "import fs from 'node:fs';\nexport const x = fs;\n", 'utf8');
+    writeFileSync(join(dir, 'store.mjs'), "import { x } from './selection-loop-journal.mjs';\nexport const s = x;\n", 'utf8');
+    writeFileSync(join(dir, 'selection-loop-journal.mjs'), 'export const x = 1;\n', 'utf8');
+    writeFileSync(join(dir, 'mystery.mjs'), 'export const m = 2;\n', 'utf8');
+    const bad = scanModuleLayerViolations(dir);
+    assert.deepEqual(bad.layer1Io, ['contracts.mjs']);
+    assert.deepEqual(bad.upwardImports, ['store.mjs (L2) -> selection-loop-journal.mjs (L4)']);
+    assert.deepEqual(bad.unmapped, ['mystery.mjs']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
