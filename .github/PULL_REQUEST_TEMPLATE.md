@@ -16,7 +16,7 @@ Closes #<issue_number>
 
 <!-- R1 Review Rules:
      - Strict 1-round hard cap on ALL GPT reviews (no multi-round retries).
-     - Prompt uses "目标 + 验收标准 + 两条边界" (no nitpick triggers, no GPT pre-labeling).
+     - Prompt uses the official GPT-6.2 Review Mode template in docs/DEVELOPMENT.md (self-contained Chinese output, no nitpick triggers, no GPT pre-labeling).
      - Strictly ZERO code edits after ANY GPT review (even routine engineering findings — no maintainer/agent bypass) until the primary agent presents a plain Simplified Chinese two-bucket summary (`桶 A: 真问题·建议修` / `桶 B: 过度防御·建议驳回`, `大白话`) to `主人` and edits ONLY items approved by `主人`. -->
 
 ### Review Tier, Exemption & Mandatory Trigger

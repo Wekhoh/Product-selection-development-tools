@@ -10,8 +10,8 @@
  *  - Resolves Windows `.exe` / npm `.cmd` entrypoints safely from filtered absolute `PATH` directories with `realpathSync`
  *    containment checks on BOTH the shim AND the final entrypoint AND any `where.exe` fallback hit.
  *  - Enforces mandatory PII/secret guards on BOTH `prompt` and `schema`, rejects unsupported JSON Schema keywords upfront
- *    (`UNSUPPORTED_JSON_SCHEMA_KEYWORD`), and executes closed-evidence `runCodexEvidenceReview` inside a `0o700` temp sandbox
- *    with shell/exec/filesystem/network/MCP tools explicitly disabled.
+ *    (`UNSUPPORTED_JSON_SCHEMA_KEYWORD`), stages bound attachments in a temporary directory, and allows open read-only
+ *    evidence verification (`closedEvidenceOnly: false` by default) while prohibiting workspace/ledger/store writes.
  *  - Publishes atomic, readback-verified private execution receipts (`wx` temp + link/rename + SHA-256 readback) storing
  *    exact untrimmed `raw_output_original_base64` + `raw_output_sha256` and `execution_provenance`, verified by
  *    `verifySavedCodexReceipt`.
