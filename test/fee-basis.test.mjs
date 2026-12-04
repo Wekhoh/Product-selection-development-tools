@@ -43,6 +43,7 @@ import { resolveTargetChildSalesObservation } from '../src/observations.mjs';
 import { buildPairedSeasonalOperatingPeriods, ingestTrialSpecification } from '../src/raw-ingest.mjs';
 import { runFastProfitHealthcheck2027 } from '../src/pipeline.mjs';
 import { scoreCandidate } from '../src/scoring.mjs';
+import { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from '../src/evergreen-scenario.mjs';
 import { renderReport } from '../src/report.mjs';
 import { loadR59Profile, loadSyntheticBatch, withTempDir } from './helpers/test-fixtures.mjs';
 
@@ -1895,4 +1896,39 @@ test('Coupon list-price FBA tier + $5+2.5% fee parity across Gate 1A/early-scree
     collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
   }, { profileRevision: 59 });
   assert.equal(volMissingCntEv.ledger.margin, null, 'Volumetric carton_cm without carton_count holds headhaul pending instead of silently assuming 100 cartons');
+});
+
+test('evergreen-scenario rejects conflicting imperial/metric package inputs and applies 2027 dangerous-goods & apparel schedules', () => {
+  assert.throws(
+    () => normalizePackageImperialAndMetric({ length_in: 10, width_in: 8, height_in: 4, unit_weight_lb: 1.0, unit_weight_kg: 2.0 }),
+    /Conflicting imperial and metric package weight/i,
+  );
+  assert.throws(
+    () => computeSteadyStateVolumetricHeadhaul2027({
+      pkg: { length_in: 10, width_in: 8, height_in: 4, unit_weight_lb: 1.0 },
+      pkg_cm: { length_cm: 25.4, width_cm: 20.32, height_cm: 10.16, unit_weight_kg: 2.0 },
+      fx_cny_per_usd: 7.2,
+    }),
+    /Conflicting imperial and metric package weight/i,
+  );
+
+  const baseInput = {
+    id: 'sc-dg-check',
+    quote_id: 'q-dg-1',
+    target_variant_asin: 'B0SYNDG001',
+    pkg: { length_in: 10, width_in: 6, height_in: 2, unit_weight_lb: 0.8 },
+    package_source: 'sp_api_catalog',
+    fx_cny_per_usd: 7.2,
+    goods_cny_per_unit: 36,
+    price_usd: 39.99,
+    return_ratio: 0.04,
+  };
+  const regularSc = buildCanonicalEvergreenScenario2027(baseInput);
+  const dgSc = buildCanonicalEvergreenScenario2027({ ...baseInput, id: 'sc-dg-yes', is_dangerous_goods: true });
+  const regFul = regularSc.cost_ledger.lines.find(l => l.id === 'fulfillment').amount_usd;
+  const dgFul = dgSc.cost_ledger.lines.find(l => l.id === 'fulfillment').amount_usd;
+  const regSto = regularSc.cost_ledger.lines.find(l => l.id === 'storage').amount_usd;
+  const dgSto = dgSc.cost_ledger.lines.find(l => l.id === 'storage').amount_usd;
+  assert.ok(dgFul > regFul, `Expected 2027 DG fulfillment (${dgFul}) > standard (${regFul})`);
+  assert.ok(dgSto > regSto, `Expected 2027 DG storage (${dgSto}) > standard (${regSto})`);
 });

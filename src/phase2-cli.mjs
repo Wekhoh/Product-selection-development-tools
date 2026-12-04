@@ -1746,7 +1746,7 @@ export async function runPhase2Cli(
       }
 
       if (command === 'serve-report') {
-        const rawDir = values.dir ?? values.input;
+        const rawDir = values.dir ?? values['report-dir'] ?? values.input;
         const rootDir = resolve(requireOption(rawDir, 'dir'));
         let rootReal;
         try {

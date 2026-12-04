@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
 import { buildStage1DecisionsRequests, parseStage1DecisionsResponses } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
@@ -1374,5 +1374,93 @@ test('Gate-4 accepts inherited-config redteam-review receipts when codex banner 
     } finally {
       storeOk.close();
     }
+  });
+});
+
+test('cross-day unshown Gate-4 cards require fresh price verification, resume --limit >= target requires --run, serve-report accepts --report-dir, and status leaves zero WAL side files on closed DBs', async () => {
+  await withTempDirAsync('step1-guards-', async dir => {
+    const dbFile = join(dir, 'clean.sqlite');
+    const store = openSelectionStore(dbFile);
+    try {
+      const inv1 = await completedInvestigation(store, dir, 'card-d1-a');
+      const inv2 = await completedInvestigation(store, dir, 'card-d1-b');
+      storeLead(store, 'card-d1-a', { potential_rank: 1 });
+      const secondLead = storeLead(store, 'card-d1-b', { potential_rank: 2 });
+
+      const firstRun = await runSelectionAgentLoop({
+        store,
+        profile: loadR59Profile(),
+        batchId: 'day1-batch',
+        reportDir: join(dir, 'rep-day1'),
+        asOfDate: day,
+        limit: 2,
+        specBaseDir: dir,
+        receiptStoreDir: dir,
+        manifest: { investigations: { 'card-d1-a': inv1, 'card-d1-b': inv2 } },
+        testHooks: { allowTestDoubleReceipt: true },
+        providers: {
+          step5: ({ form }) => deepReceipts(form),
+          review: ({ form, candidate }) =>
+            reviewed(form, dir, 'peer-' + candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate }),
+          investigate: () => { throw new Error('pause after first two'); },
+        },
+      });
+      assert.equal(firstRun.status, 'complete');
+
+      // Simulate an unshown ready_for_delivery card from day 1 (`2026-11-28`) being claimed on a later day (`2026-12-04`)
+      store.db.prepare("DELETE FROM candidate_presentations WHERE form_id='card-d1-b'").run();
+      store.db.prepare("UPDATE selection_run_cards SET next_action='ready_for_delivery', gate4_delivered=0 WHERE batch_id='day1-batch' AND reservoir_id=?")
+        .run(secondLead.reservoir_id);
+      store.db.prepare("UPDATE reservoir_items SET status='queued', claim_batch_id=NULL, claim_sequence=NULL WHERE reservoir_id=?")
+        .run(secondLead.reservoir_id);
+
+      const journalDay2 = new SelectionRunJournal(store, 'day2-batch', '2026-12-04', 1, join(dir, 'rep-day2'), {
+        startedAt: '2026-12-04T01:00:00Z',
+        completedAt: '2026-12-04T02:00:00Z',
+      });
+      journalDay2.acquire({ limit: 1, stop: false, takeover: false, context: { profile: loadR59Profile() } });
+      const claimedOnDay2 = journalDay2.nextClaim(new Map());
+      assert.equal(claimedOnDay2.reservoir_id, secondLead.reservoir_id);
+      assert.equal(journalDay2.useUnpresentedApproval(claimedOnDay2), false, 'Cross-day unshown card must NOT skip live price re-verification');
+
+      // Pause a batch at target=2 and verify `resume --limit 2` WITHOUT `--run` refuses to launch live execution
+      const pausedStorePath = join(dir, 'paused.sqlite');
+      const pStore = openSelectionStore(pausedStorePath);
+      try {
+        storeLead(pStore, 'paused-lead');
+        const pausedRes = await runSelectionAgentLoop({
+          store: pStore,
+          profile: loadR59Profile(),
+          batchId: 'paused-b1',
+          reportDir: join(dir, 'rep-paused'),
+          asOfDate: day,
+          limit: 2,
+          specBaseDir: dir,
+          manifest: {},
+          providers: { investigate: () => { throw new Error('network pause'); } },
+        });
+        assert.equal(pausedRes.status, 'paused');
+      } finally {
+        pStore.close();
+      }
+
+      const badResume = await runCliMem(['resume', '--db', pausedStorePath, '--batch-id', 'paused-b1', '--limit', '2']);
+      assert.notEqual(badResume.code, 0);
+      assert.match(badResume.stderr, /--run/);
+
+      // `serve-report --report-dir` alias works identically to `--dir`
+      const serveAlias = await runCliMem(['serve-report', '--report-dir', join(dir, 'rep-day1'), '--check']);
+      assert.equal(serveAlias.code, 0, serveAlias.stderr);
+    } finally {
+      store.close();
+    }
+
+    // `status` on a cleanly closed SQLite DB leaves zero `-wal` / `-shm` companion files
+    assert.equal(existsSync(dbFile + '-wal'), false);
+    assert.equal(existsSync(dbFile + '-shm'), false);
+    const statusRes = await runCliMem(['status', '--db', dbFile]);
+    assert.equal(statusRes.code, 0, statusRes.stderr);
+    assert.equal(existsSync(dbFile + '-wal'), false, 'status on closed DB must not create -wal side file');
+    assert.equal(existsSync(dbFile + '-shm'), false, 'status on closed DB must not create -shm side file');
   });
 });

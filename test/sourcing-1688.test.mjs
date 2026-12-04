@@ -8,6 +8,7 @@ import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { assembleAndCommitLiveBatch, normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
 import { factorySearchState, soleComparableFactory } from '../src/sourcing-factories.mjs';
+import { next1688SearchAction, prepare1688BrowserAction } from '../src/sourcing-browser.mjs';
 import { readOfferRankReceipt } from '../src/adapters/task-receipt.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { build1688VisionInspectRequest, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
@@ -3846,4 +3847,32 @@ test('readOfferRankReceipt unwraps CLI ranking envelopes, soleComparableFactory 
   assert.doesNotMatch(reqText, /botanical wood species, or packaging in component_gaps/i);
   assert.match(reqText, /approximate_match/i);
   assert.match(reqText, /visibly missing|omitted/i);
+});
+
+test('1688 image_results reframe click increments reframe_count and advances next1688SearchAction to supplement_keyword', () => {
+  const session = {
+    browser: 'chrome-devtools',
+    active_page_ids: [7],
+    page_id: 7,
+    url: 'https://air.1688.com/kapp/1688-search/pc-image-search/results',
+    search_progress: { uploaded_sha256: 'a'.repeat(64), reframe_count: 0, supplementary_term: null },
+  };
+  assert.equal(next1688SearchAction(session.search_progress, { target_correctly_framed: false }), 'reframe_image');
+  const cmd = prepare1688BrowserAction(session, {
+    tool: 'click',
+    reframe: true,
+    target_kind: 'reframe',
+    params: { uid: 'crop-handle-1' },
+  });
+  assert.equal(cmd.search_progress.reframe_count, 1);
+  assert.equal(next1688SearchAction(cmd.search_progress, { target_correctly_framed: false }), 'supplement_keyword');
+  assert.throws(
+    () => prepare1688BrowserAction({ ...session, search_progress: cmd.search_progress }, {
+      tool: 'click',
+      reframe: true,
+      target_kind: 'reframe',
+      params: { uid: 'crop-handle-1' },
+    }),
+    /Image reframe already used/i,
+  );
 });

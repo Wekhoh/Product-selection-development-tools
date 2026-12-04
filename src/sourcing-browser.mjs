@@ -120,6 +120,10 @@ export function prepare1688BrowserAction(session, action) {
   }
   if (typeof params.uid !== 'string' || !params.uid.trim()) throw new TypeError('Use a native target from the current snapshot.');
   if (tool === 'upload_file') return bound(uploadParams(session, action, current, progress));
+  if (current === 'image_results' && (action.reframe === true || action.target_kind === 'reframe')) {
+    if (progress.reframe_count >= BUSINESS_THRESHOLDS.max_1688_search_reframes) throw new TypeError('Image reframe already used.');
+    progress.reframe_count++;
+  }
   if (tool === 'fill' && current === 'image_results') {
     if (action.target_kind !== 'search_keyword' || typeof params.value !== 'string' || !params.value.trim() ||
         Number(progress.supplementary_term !== null) >= BUSINESS_THRESHOLDS.max_1688_supplementary_terms) {

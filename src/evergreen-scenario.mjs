@@ -39,6 +39,17 @@ export function normalizePackageImperialAndMetric(rawPkgInput) {
   if (!hasImperial && !hasMetric) {
     throw new TypeError('Package input requires { length_in, width_in, height_in } or { length_cm, width_cm, height_cm }.');
   }
+  if (hasImperial && hasMetric) {
+    for (const [axisIn, axisCm, axisName] of [
+      [rawPkgInput.length_in, rawPkgInput.length_cm, 'length'],
+      [rawPkgInput.width_in, rawPkgInput.width_cm, 'width'],
+      [rawPkgInput.height_in, rawPkgInput.height_cm, 'height'],
+    ]) {
+      if (Math.abs(axisCm - axisIn * IN_TO_CM) > 0.05) {
+        throw new RangeError(`Conflicting imperial and metric package dimensions on ${axisName}: ${axisIn} in vs ${axisCm} cm.`);
+      }
+    }
+  }
   const lengthCm = hasMetric ? rawPkgInput.length_cm : rawPkgInput.length_in * IN_TO_CM;
   const widthCm = hasMetric ? rawPkgInput.width_cm : rawPkgInput.width_in * IN_TO_CM;
   const heightCm = hasMetric ? rawPkgInput.height_cm : rawPkgInput.height_in * IN_TO_CM;
@@ -50,6 +61,9 @@ export function normalizePackageImperialAndMetric(rawPkgInput) {
   const rawKg = rawPkgInput.unit_weight_kg ?? rawPkgInput.weight_kg;
   if (!finite(rawLb) && !finite(rawKg)) {
     throw new TypeError('Package input requires unit_weight_lb (or weight_lb) or unit_weight_kg.');
+  }
+  if (finite(rawLb) && finite(rawKg) && Math.abs(rawKg - rawLb * LB_TO_KG) > 0.02) {
+    throw new RangeError(`Conflicting imperial and metric package weight: ${rawLb} lb vs ${rawKg} kg.`);
   }
   const unitWeightKg = finite(rawKg) ? rawKg : rawLb * LB_TO_KG;
   const unitWeightLb = finite(rawLb) ? rawLb : round4(rawKg / LB_TO_KG);
@@ -94,7 +108,8 @@ export function computeSteadyStateVolumetricHeadhaul2027({
   if (!Number.isSafeInteger(order_units) || order_units < 1) {
     throw new RangeError('order_units must be a positive safe integer.');
   }
-  const norm = normalizePackageImperialAndMetric(pkg_cm ?? pkg ?? {});
+  const combinedPkgInput = pkg && pkg_cm ? { ...pkg, ...pkg_cm } : (pkg_cm ?? pkg ?? {});
+  const norm = normalizePackageImperialAndMetric(combinedPkgInput);
   const volDivisor = BUSINESS_THRESHOLDS.freight_a4_volumetric_divisor;
   const volKgPerUnit = (norm.pkg_cm.length_cm * norm.pkg_cm.width_cm * norm.pkg_cm.height_cm) / volDivisor;
   const actualKgPerUnit = finite(weight_per_carton_kg) && Number.isInteger(carton_count) && carton_count > 0
@@ -161,6 +176,9 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     goods_cny_per_unit,
     order_units = BUSINESS_THRESHOLDS.min_order_units,
     is_wood_or_magnetic = false,
+    is_dangerous_goods,
+    is_apparel,
+    is_shoes,
     fee_category = 'Everything Else',
     referral_fraction = 0.15,
     return_ratio = null,
@@ -194,7 +212,8 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     is_wood_or_magnetic,
     surcharge_cny_per_kg, weight_per_carton_kg, carton_count, bond_cny_per_kg,
   });
-  const cls = classifySizeTier2027(hh.pkg);
+  const effDangerousGoods = Boolean(is_dangerous_goods ?? pkg?.is_dangerous_goods ?? pkg_cm?.is_dangerous_goods);
+  const cls = classifySizeTier2027(hh.pkg, { is_apparel, is_dangerous_goods: effDangerousGoods });
   const feeInput = {
     pkg: hh.pkg,
     price_usd,
@@ -205,12 +224,27 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
     include_fuel_surcharge: true,
     is_sipp: false,
+    ...(is_apparel !== undefined ? { is_apparel } : {}),
+    ...(is_shoes !== undefined ? { is_shoes } : {}),
+    ...(effDangerousGoods ? { is_dangerous_goods: true } : {}),
   };
   const fee = lookupUnifiedFulfillmentFee2027(feeInput);
-  const storage = lookupUnifiedStorageFee2027({ pkg: hh.pkg, storage_window: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
-    average_inventory_days: BUSINESS_THRESHOLDS.average_inventory_days });
-  const returns = lookupUnifiedReturnsProcessing2027({ pkg: hh.pkg, fee_category, physical_return_fraction: return_ratio,
-    sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW });
+  const storage = lookupUnifiedStorageFee2027({
+    pkg: hh.pkg,
+    storage_window: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
+    average_inventory_days: BUSINESS_THRESHOLDS.average_inventory_days,
+    ...(is_apparel !== undefined ? { is_apparel } : {}),
+    ...(effDangerousGoods ? { is_dangerous_goods: true } : {}),
+  });
+  const returns = lookupUnifiedReturnsProcessing2027({
+    pkg: hh.pkg,
+    fee_category,
+    physical_return_fraction: return_ratio,
+    sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
+    ...(is_apparel !== undefined ? { is_apparel } : {}),
+    ...(is_shoes !== undefined ? { is_shoes } : {}),
+    ...(effDangerousGoods ? { is_dangerous_goods: true } : {}),
+  });
   const thr = returns.return_threshold ?? null;
   const retPerUnit = returns.per_return_fee_usd ?? null;
   const excessRetUsd = returns.expected_fee_per_shipped_unit_usd ?? null;

@@ -16,7 +16,7 @@ import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs'
 import { buildBatchJsonl, parseBatchOutputJsonl } from '../src/openai/client.mjs';
 import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
-import { readSelectionWorkflowLine, readSelectionEvidence } from '../src/selection-evidence.mjs';
+import { extractKeepaFactsByAsinFromPayloads, readSelectionWorkflowLine, readSelectionEvidence } from '../src/selection-evidence.mjs';
 import { designPatentScope } from '../src/design-patent-scope.mjs';
 import { mergeCardObservation } from '../src/selection-loop-investigation.mjs';
 import { validateSifCall } from '../src/provider-guards.mjs';
@@ -1444,4 +1444,58 @@ test('selectedBids prefers newer dated period 2026-12-01 over 202610 and undated
   const bids = readSelectionEvidence(entry, savedForm, dir, '2026-12-03').bids;
   assert.equal(bids.volume_period, '2026-12-01');
   assert.equal(bids.entries[0].sellersprite.value, 2.4);
+});
+
+test('demand rejects 7-day partial slices and missing-ASIN rows, Keepa breaks same-day ties by ISO timestamp, and wood species trigger Kaiqi surcharge', t => {
+  const shortSlice = buildVerifiedComparableDemandMetric({
+    cardDay: '2026-11-28',
+    sort: 'monthly_sales_desc',
+    pages: [{
+      periodStart: '2026-11-22',
+      periodEnd: '2026-11-28',
+      page: { cursor: 0, hasMore: false, sort: 'monthly_sales_desc' },
+      items: [{ asin: 'B0SYNPEER1', monthlySales: 120 }],
+    }],
+  });
+  assert.equal(shortSlice.supported, false);
+
+  const missingAsin = buildVerifiedComparableDemandMetric({
+    cardDay: '2026-11-28',
+    sort: 'monthly_sales_desc',
+    pages: [{
+      periodStart: '2026-10-30',
+      periodEnd: '2026-11-28',
+      page: { cursor: 0, hasMore: false, sort: 'monthly_sales_desc' },
+      items: [
+        { asin: '', monthlySales: 500 },
+        { asin: 'B0SYNPEER2', monthlySales: 40 },
+      ],
+    }],
+  });
+  assert.equal(missingAsin.coverage_supported, false);
+  assert.equal(missingAsin.supported, false);
+
+  const ts90 = Array.from({ length: 90 }, (_, idx) => new Date(Date.UTC(2026, 8, 5 + idx)).toISOString().slice(0, 10));
+  const eveningCrash = {
+    observed_at: '2026-12-03T20:30:00Z',
+    payload: { asin: 'B0SYNTIE01', keepa_trend: { ts: ts90, series: { price: [...Array(89).fill(59.99), 24.99] } } },
+  };
+  const morningHighPlacedLaterInArray = {
+    observed_at: '2026-12-03T08:15:00Z',
+    payload: { asin: 'B0SYNTIE01', keepa_trend: { ts: ts90, series: { price: Array(90).fill(59.99) } } },
+  };
+  const keepaMap = extractKeepaFactsByAsinFromPayloads([eveningCrash, morningHighPlacedLaterInArray], { asOfDate: '2026-12-03' });
+  assert.equal(keepaMap.get('B0SYNTIE01').current_price_usd, 24.99);
+
+  const { entry, dir, savedForm } = trial(t);
+  for (const specMaterial of ['acacia', 'bamboo', 'oak', '胡桃木', '竹木']) {
+    const e = structuredClone(entry);
+    e.physical_spec = { material: specMaterial };
+    assert.equal(readSelectionEvidence(e, { ...savedForm, grade_or_material: specMaterial }, dir, '2026-11-28').is_wood_or_magnetic, true, specMaterial);
+  }
+  for (const nonWood of ['ABS 仿木纹', '竹纤维毛巾']) {
+    const e = structuredClone(entry);
+    e.physical_spec = { material: nonWood };
+    assert.equal(readSelectionEvidence(e, { ...savedForm, grade_or_material: nonWood }, dir, '2026-11-28').is_wood_or_magnetic, false, nonWood);
+  }
 });

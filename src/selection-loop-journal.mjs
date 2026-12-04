@@ -173,13 +173,16 @@ export class SelectionRunJournal {
   useUnpresentedApproval(claim) {
     if (!claim.form_id || claim.recheck_requested) return false;
     return this.store.runInTransaction(() => {
-      const source = this.db.prepare(`SELECT c.batch_id, r.context_json
+      const source = this.db.prepare(`SELECT c.batch_id, r.context_json, r.as_of_date,
+          json_extract(c.decision_json,'$.candidate.card_as_of_date') AS card_day
         FROM selection_run_cards c JOIN selection_runs r USING(batch_id)
         WHERE c.reservoir_id=? AND c.next_action='ready_for_delivery'
           AND json_extract(c.decision_json,'$.candidate.spec_version')=?
           AND json_extract(c.decision_json,'$.candidate.spec_sha256')=?`)
         .get(claim.reservoir_id, claim.target_spec_version, claim.inspected_spec_sha256);
-      if (!source || canonicalJson(JSON.parse(source.context_json).profile) !== canonicalJson(JSON.parse(this.run.context_json).profile)) {
+      const approvalDay = source?.card_day ?? source?.as_of_date ?? null;
+      if (!source || approvalDay !== this.run.as_of_date ||
+          canonicalJson(JSON.parse(source.context_json).profile) !== canonicalJson(JSON.parse(this.run.context_json).profile)) {
         return false;
       }
       this.assertOwner();

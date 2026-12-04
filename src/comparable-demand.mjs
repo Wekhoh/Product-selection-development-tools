@@ -1,5 +1,5 @@
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { calendarMonthWindow, trailing30DayWindow } from './observations.mjs';
+import { calendarDayDiff, calendarMonthWindow, toUsSiteCalendarDate, trailing30DayWindow } from './observations.mjs';
 import { finite } from './utils/objects.mjs';
 
 export function monthlySales(row) {
@@ -22,7 +22,19 @@ export function comparablePageObservation(page, current) {
   if (!start && !end && !cutoffs.length && observed) cutoffs.push(observed);
   // An individual badge can predate the current estimates. Only a whole page of old badge dates dates the page.
   const badgeDays = items.map(row => row.amzUnitDate);
-  const datesCurrent = !current || ((!start && !end || current.includes(start ?? end, end ?? start)) &&
+  const startDay = start ? toUsSiteCalendarDate(start) : null;
+  const endDay = end ? toUsSiteCalendarDate(end) : null;
+  const explicitFullSpan = !start && !end
+    ? true
+    : Boolean(
+      startDay &&
+      endDay &&
+      (
+        calendarDayDiff(endDay, startDay) + 1 === BUSINESS_THRESHOLDS.monthly_sales_days_basis ||
+        calendarMonthWindow(startDay.slice(0, 7))?.period === `${startDay}/${endDay}`
+      ),
+    );
+  const datesCurrent = !current || (explicitFullSpan && (!start && !end || current.includes(start ?? end, end ?? start)) &&
     cutoffs.every(day => current.includes(day)) &&
     (!badgeDays.length || badgeDays.some(day => day == null || current.includes(day))));
   if (monthly) {
@@ -118,13 +130,17 @@ function summarizeDemand(normalizedPages, observedPeriod, rejected, {
   const variationsByParent = new Map();
   const repScopeMultiParents = new Set();
   const unmeasuredParents = new Set();
+  let missingAsinRow = false;
   let excludedUnits = 0;
 
   for (const p of normalizedPages) {
     const items = Array.isArray(p?.items) ? p.items : [];
     for (const row of items) {
       const asin = String(row?.asin ?? '').trim().toUpperCase();
-      if (!asin) continue;
+      if (!asin) {
+        missingAsinRow = true;
+        continue;
+      }
       const parentKey = String(row?.parent ?? row?.parentAsin ?? row?.parent_asin ?? asin).trim().toUpperCase() || asin;
       const units = monthlySales(row);
       if (excludedSet.has(asin)) {
@@ -167,7 +183,7 @@ function summarizeDemand(normalizedPages, observedPeriod, rejected, {
   }
   const cleanNiche = String(niche || 'Comparable Niche Cohort').trim();
   const missingFamilySales = [...unmeasuredParents].some(parent => comparableAsinsByParent.has(parent));
-  const complete = paginationComplete && !missingFamilySales;
+  const complete = paginationComplete && !missingFamilySales && !missingAsinRow;
   if (!complete) {
     return {
       value: null,
@@ -185,8 +201,11 @@ function summarizeDemand(normalizedPages, observedPeriod, rejected, {
       coverage_supported: false,
       deduplicated: true,
       supported: false,
-      reason: missingFamilySales ? '存活同款父体缺少销量，当前只记录已核实的销量下限。'
-        : '缺少完整的月销降序分页回执，当前只记录已核实的销量下限。',
+      reason: missingAsinRow
+        ? '搜索回执存在缺失 ASIN 的商品行，当前只记录已核实的销量下限。'
+        : missingFamilySales
+          ? '存活同款父体缺少销量，当前只记录已核实的销量下限。'
+          : '缺少完整的月销降序分页回执，当前只记录已核实的销量下限。',
       evidence,
     };
   }

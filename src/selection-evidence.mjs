@@ -7,7 +7,7 @@ import { latestPublicDesignGrants, patentObservationDay } from './design-patent-
 import { verifyReviewVariantOwnership } from './provider-guards.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
-import { resolveFulfillment, resolveListingNetPrice, searchListingPackage } from './price-band.mjs';
+import { resolveFulfillment, resolveListingNetPrice, searchListingPackage, splitSearchPageSubForms } from './price-band.mjs';
 import { collectCatalogItemNodes, extractSpApiPeerPackagesFromRawPayloads } from './adapters/sp-api.mjs';
 import { computeMatchedPeerMedianPackage, lookupVerified2027ReturnThreshold } from './fba-calculator.mjs';
 import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
@@ -99,7 +99,21 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
     if (offer.valid && offer.list_price_usd > 0) currentOffers.set(asinOf(row.asin), offer);
   }
   const byAsin = new Map();
-  const considerNode = (node) => {
+  const keepaObservedMillis = (candidateMeta, parsedRecord) => {
+    for (const ts of [
+      candidateMeta?.observed_at,
+      parsedRecord?.observed_at,
+      parsedRecord?.window_90d?.through,
+      parsedRecord?.latest_date,
+    ]) {
+      if (typeof ts === 'string' && validEvidenceDate(ts)) {
+        const ms = Date.parse(ts.length === 10 ? `${ts}T00:00:00Z` : ts);
+        if (Number.isFinite(ms)) return ms;
+      }
+    }
+    return -Infinity;
+  };
+  const considerNode = (node, entryObservedAt = null) => {
     if (!node || typeof node !== 'object' || hasEnvelopeFailureMarkers(node)) return;
     const looksKeepa = Boolean(
       node.keepa_trend ||
@@ -111,14 +125,16 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
     if (!looksKeepa) return;
     const asin = node.asin ?? node.keepa_trend?.asin ?? node.keepa?.asin;
     const offer = currentOffers.get(asinOf(asin));
-    const parsed = parseSellerSpriteKeepaPayload(node, {
+    const parsedBase = parseSellerSpriteKeepaPayload(node, {
       as_of_date: asOfDate, liveActiveAtCutoff: offer != null,
       liveObservedPriceUsd: offer?.list_price_usd, liveObservedNetPriceUsd: offer?.net_price_usd,
     });
-    if (!parsed?.ok || !parsed.asin) return;
+    if (!parsedBase?.ok || !parsedBase.asin) return;
+    const observedTs = node.observed_at ?? entryObservedAt ?? null;
+    const parsed = observedTs && !parsedBase.observed_at ? { ...parsedBase, observed_at: observedTs } : parsedBase;
     const prev = byAsin.get(parsed.asin);
-    // Prefer full timestamped curves over undated curves, and curves over package-only snapshots,
-    // while preserving observed review_trajectory & package_snapshot across equal-ASIN receipts regardless of read order.
+    // Prefer full timestamped curves over undated curves, newer ISO observation timestamps on same-day ties,
+    // and richer series, while preserving observed review_trajectory & package_snapshot regardless of read order.
     const rank = p => (p.status === 'parsed' ? (p.has_timestamps ? 3 : 2) : 1);
     const priceRichness = p => (p.window_90d?.sampled_days ?? 0) * 1000 + (p.price_series?.price?.observed_count ?? 0);
     const hasObservedReviews = p => p?.review_trajectory?.review_series_status === 'observed_values';
@@ -126,9 +142,14 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
     if (!prev) {
       byAsin.set(parsed.asin, parsed);
     } else {
+      const parsedMs = keepaObservedMillis(node, parsed);
+      const prevMs = keepaObservedMillis(null, prev);
       const parsedWinsPrimary =
         rank(parsed) > rank(prev) ||
-        (rank(parsed) === rank(prev) && priceRichness(parsed) >= priceRichness(prev));
+        (rank(parsed) === rank(prev) && (
+          parsedMs > prevMs ||
+          (parsedMs === prevMs && priceRichness(parsed) >= priceRichness(prev))
+        ));
       const primary = parsedWinsPrimary ? parsed : prev;
       const secondary = parsedWinsPrimary ? prev : parsed;
       const keepSecondaryReviews =
@@ -152,13 +173,14 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
     if (isFailedOrEmptyRawReceipt(raw)) continue;
     const unwrapped = unwrapMcpEnvelope(raw);
     if (!unwrapped || typeof unwrapped !== 'object' || isFailedUnwrappedBody(unwrapped)) continue;
-    considerNode(unwrapped);
-    if (unwrapped.data && typeof unwrapped.data === 'object') considerNode(unwrapped.data);
+    const entryObs = entry?.observed_at ?? raw?.observed_at ?? unwrapped?.observed_at ?? null;
+    considerNode(unwrapped, entryObs);
+    if (unwrapped.data && typeof unwrapped.data === 'object') considerNode(unwrapped.data, entryObs);
     const items = Array.isArray(unwrapped.items)
       ? unwrapped.items
       : (Array.isArray(unwrapped.data?.items) ? unwrapped.data.items : null);
     if (items) {
-      for (const it of items) considerNode(it);
+      for (const it of items) considerNode(it, entryObs);
     }
   }
   return byAsin;
@@ -506,9 +528,10 @@ function woodOrMagneticFreight(entry, form) {
   // These are material and construction fields of the specification, independent of peer pricing.
   const material = [physical.material, form?.grade_or_material].filter(Boolean).join(' ');
   const construction = [material, physical.structure].filter(Boolean).join(' ').toLowerCase().replace(/[_-]+/g, ' ');
-  const actual = construction.replace(/\b(?:non\s*|without\s+)(?:magnets?|magnetic)\b|无磁|非磁性/g, '')
-    .replace(/\b(?:faux wood|wood (?:look|effect|grain))\b|仿木纹?/g, '');
-  return /\b(?:magnets?|magnetic|wood|wooden|hardwood|softwood|olivewood|walnut|solid (?:oak|maple|beech|pine|teak))\b|磁吸|磁铁|磁石|实木|原木/.test(actual);
+  const actual = construction
+    .replace(/\b(?:non\s*|without\s+)(?:magnets?|magnetic)\b|无磁|非磁性/g, '')
+    .replace(/\b(?:faux (?:wood|bamboo)|bamboo fib(?:er|re)|wood (?:look|effect|grain))\b|仿木纹?|木纹(?:转印|贴皮)|竹纤维/g, '');
+  return /\b(?:magnets?|magnetic|neodymium|ndfeb|wood|wooden|hardwood|softwood|olivewood|walnut|acacia|bamboo|oak|maple|beech|pine|teak|birch|cherry|ash|mahogany|rosewood|hickory|cedar|rubberwood|paulownia|basswood|poplar|ebony|plywood|mdf)\b|磁吸|磁铁|磁石|强磁|钕铁硼|实木|原木|胡桃木|黑胡桃|橡木|白橡|红橡|榉木|松木|柚木|相思木|竹木|楠竹|毛竹|竹制|竹质|樱桃木|桦木|白蜡木|水曲柳|花梨木|乌檀木|桐木|椴木|杨木|胶合板|木质|木制/.test(actual);
 }
 
 export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_of_date ?? new Date().toISOString().slice(0, 10),
@@ -520,7 +543,11 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
   const window = trailing30DayWindow(asOfDate);
   const pages = readComparablePages(entry.demand_pages, baseDir, registered, receiptLedger, window);
   const search = comparableSearchAt(pages, window);
-  const rows = search.pages.flatMap(page => page.items ?? []);
+  const rawRows = search.pages.flatMap(page => page.items ?? []);
+  const subFormDefs = entry.sub_form_definitions ?? entry.demand_pages?.sub_form_definitions;
+  const rows = Array.isArray(subFormDefs) && subFormDefs.length > 0 && form?.form_id
+    ? (splitSearchPageSubForms(rawRows, subFormDefs).sub_forms.find(sf => sf.sub_form_id === form.form_id)?.items ?? rawRows)
+    : rawRows;
   const rawPayloads = payloads?.map(row => ({ ...row, rawFileSha: row.rawFileSha ?? row.source_sha256,
     canonicalSha: row.canonicalSha ?? row.canonical_payload_sha256 })) ?? (entry.raw_receipt_files ?? []).map(file => {
     const bytes = readFileSync(resolveReceiptFile(baseDir, file));

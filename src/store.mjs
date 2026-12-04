@@ -7,8 +7,9 @@ import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.m
  */
 import { backup, DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { validEvidenceDate } from './observations.mjs';
 import {
@@ -767,8 +768,10 @@ export class SelectionStore {
     this.reservoir = new ReservoirStore(this);
     this.readOnly = Boolean(readOnly);
     if (this.readOnly) {
-      this.db = new DatabaseSync(dbPath, { readOnly: true });
-      this.db.exec('PRAGMA busy_timeout = 5000;');
+      const noWalOrJournal = dbPath !== ':memory:' && !existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-journal`);
+      const target = noWalOrJournal ? `${pathToFileURL(resolve(dbPath)).href}?immutable=1` : dbPath;
+      this.db = new DatabaseSync(target, { open: true, readOnly: true });
+      if (!noWalOrJournal) this.db.exec('PRAGMA busy_timeout = 5000;');
       this.startup_reconciled_attempts = [];
       return;
     }
