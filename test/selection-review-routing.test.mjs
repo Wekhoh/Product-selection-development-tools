@@ -43,7 +43,7 @@ test('lowering a batch limit carries a signed unshown card into the next deliver
       let calls = 0;
       const unexpected = () => { calls++; throw new Error('another provider call was attempted'); };
       const saved = await runCliMem(['selection-agent-loop', '--db', db, '--batch-id', 'next',
-        '--report-dir', join(dir, 'next'), '--limit', '1'], { selectionProviders: {
+        '--report-dir', join(dir, 'next'), '--as-of', day, '--limit', '1'], { selectionProviders: {
         observe: unexpected, investigate: unexpected, step5: unexpected, review: unexpected, wave: unexpected } });
       assert.equal(saved.code, 0, saved.stderr);
       assert.equal(JSON.parse(saved.stdout).status, 'complete', saved.stdout);

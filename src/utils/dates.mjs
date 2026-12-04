@@ -1,38 +1,55 @@
 /**
  * Shared ISO-8601 date and calendar-month window helpers.
  */
+function hasIsoDateShape(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
 export function validIsoDate(value) {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  if (!hasIsoDateShape(value)) return false;
   const ms = Date.parse(`${value}T00:00:00Z`);
   return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
 }
 
+function orderedWindow(win, acceptsDate) {
+  return Boolean(win && acceptsDate(win.from) && acceptsDate(win.through) && win.from <= win.through);
+}
+
 export function validIsoWindow(win) {
-  return Boolean(win && validIsoDate(win.from) && validIsoDate(win.through) && win.from <= win.through);
+  return orderedWindow(win, validIsoDate);
 }
 
 export function monthsIn(fromOrWindow, through) {
-  const from = typeof fromOrWindow === 'object' && fromOrWindow !== null ? fromOrWindow.from : fromOrWindow;
-  const end = typeof fromOrWindow === 'object' && fromOrWindow !== null ? fromOrWindow.through : through;
-  if (!validIsoDate(from) || !validIsoDate(end) || from > end) return [];
-  const months = new Set();
-  let y = Number(from.slice(0, 4));
-  let m = Number(from.slice(5, 7));
-  const endY = Number(end.slice(0, 4));
-  const endM = Number(end.slice(5, 7));
-  while (y < endY || (y === endY && m <= endM)) {
-    months.add(m);
-    if (++m > 12) {
-      m = 1;
-      y++;
-    }
-    if (months.size === 12) break;
-  }
-  return [...months];
+  const window = typeof fromOrWindow === 'string' ? { from: fromOrWindow, through } : fromOrWindow;
+  return monthsInIsoWindow(window);
 }
 
 export function monthsInIsoWindow(win) {
-  return validIsoWindow(win) ? monthsIn(win.from, win.through) : [];
+  return validIsoWindow(win) ? enumerateMonths(win) : [];
+}
+
+// The historical storage floor reads month labels even when a ledger contains an invalid day.
+// Exact fee schedules continue to require valid calendar dates.
+export function storageMonthsForLedger(win, fallbackMonths) {
+  return orderedWindow(win, hasIsoDateShape) ? enumerateMonths(win) : fallbackMonths;
+}
+
+function enumerateMonths(win) {
+  const months = [];
+  let year = Number(win.from.slice(0, 4));
+  let month = Number(win.from.slice(5, 7));
+  const endYear = Number(win.through.slice(0, 4));
+  const endMonth = Number(win.through.slice(5, 7));
+  while (year < endYear || (year === endYear && month <= endMonth)) {
+    months.push(month);
+    if (months.length === 12) break;
+    month++;
+    if (month > 12) {
+      month = 1;
+      year++;
+    }
+  }
+  return months;
 }
 
 export function calendarDaysBetweenIso(earlierIso, laterIso) {

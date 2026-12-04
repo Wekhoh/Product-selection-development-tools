@@ -75,6 +75,15 @@ export function ratMax(a, b) {
   return ratCmp(a, b) >= 0 ? a : b;
 }
 
+/** Convert a score for display, retaining the 18-decimal truncation used for large fractions. */
+export function ratToNumber({ n, d }) {
+  if (n === 0n) return 0;
+  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+  if (n >= -maxSafe && n <= maxSafe && d <= maxSafe) return Number(n) / Number(d);
+  const scaled = (n * 10n ** 18n) / d;
+  return Number(scaled) / 1e18;
+}
+
 export function roundBigRat(n, d, decimals = 10) {
   if (d === 0n) throw new RangeError('Zero denominator');
   const sign = (n < 0n) !== (d < 0n) ? -1n : 1n;

@@ -5,9 +5,8 @@ import {
   FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
   classifySizeTier2027,
   computeHeadhaulWithA4Rules,
+  lookupScenarioFees2027,
   lookupUnifiedFulfillmentFee2027,
-  lookupUnifiedReturnsProcessing2027,
-  lookupUnifiedStorageFee2027,
   resolveEffectivePricing,
 } from './fba-calculator.mjs';
 import { assertPlainObject, finite } from './utils/objects.mjs';
@@ -40,13 +39,11 @@ export function normalizePackageImperialAndMetric(rawPkgInput) {
     throw new TypeError('Package input requires { length_in, width_in, height_in } or { length_cm, width_cm, height_cm }.');
   }
   if (hasImperial && hasMetric) {
-    for (const [axisIn, axisCm, axisName] of [
-      [rawPkgInput.length_in, rawPkgInput.length_cm, 'length'],
-      [rawPkgInput.width_in, rawPkgInput.width_cm, 'width'],
-      [rawPkgInput.height_in, rawPkgInput.height_cm, 'height'],
-    ]) {
-      if (Math.abs(axisCm - axisIn * IN_TO_CM) > 0.05) {
-        throw new RangeError(`Conflicting imperial and metric package dimensions on ${axisName}: ${axisIn} in vs ${axisCm} cm.`);
+    for (const axis of ['length', 'width', 'height']) {
+      const inches = rawPkgInput[`${axis}_in`];
+      const centimeters = rawPkgInput[`${axis}_cm`];
+      if (Math.abs(centimeters - inches * IN_TO_CM) > 0.05) {
+        throw new RangeError(`Conflicting imperial and metric package dimensions on ${axis}: ${inches} in vs ${centimeters} cm.`);
       }
     }
   }
@@ -136,7 +133,6 @@ export function computeSteadyStateVolumetricHeadhaul2027({
   };
 
   const a4 = computeHeadhaulWithA4Rules(headhaulInput, fx_cny_per_usd, order_units, {
-    isR58: true,
     isR59: true,
     steadyStateReplenishment: true,
   });
@@ -228,22 +224,11 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     ...(is_shoes !== undefined ? { is_shoes } : {}),
     ...(effDangerousGoods ? { is_dangerous_goods: true } : {}),
   };
-  const fee = lookupUnifiedFulfillmentFee2027(feeInput);
-  const storage = lookupUnifiedStorageFee2027({
-    pkg: hh.pkg,
+  const { fulfillment: fee, storage, returns } = lookupScenarioFees2027({
+    ...feeInput,
     storage_window: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
     average_inventory_days: BUSINESS_THRESHOLDS.average_inventory_days,
-    ...(is_apparel !== undefined ? { is_apparel } : {}),
-    ...(effDangerousGoods ? { is_dangerous_goods: true } : {}),
-  });
-  const returns = lookupUnifiedReturnsProcessing2027({
-    pkg: hh.pkg,
-    fee_category,
     physical_return_fraction: return_ratio,
-    sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
-    ...(is_apparel !== undefined ? { is_apparel } : {}),
-    ...(is_shoes !== undefined ? { is_shoes } : {}),
-    ...(effDangerousGoods ? { is_dangerous_goods: true } : {}),
   });
   const thr = returns.return_threshold ?? null;
   const retPerUnit = returns.per_return_fee_usd ?? null;
@@ -257,6 +242,13 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     net_revenue_usd: price_usd * (1 - return_ratio), amazon_deductions_usd: deductions, rate: collection_rate,
   }).collection_usd : null;
 
+  const publishedFee = {
+    status: 'published',
+    version: fee.version,
+    marketplace: 'US',
+    currency: 'USD',
+  };
+  const fullYearFeeDates = { effective_from: '2027-02-01', effective_through: '2027-12-31', evidence };
   const costLedger = {
     id,
     saleable_unit,
@@ -334,14 +326,10 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         evidence,
         components: ['referral_after_refunds', 'refund_administration'],
         fee_basis: {
-          status: 'published',
+          ...publishedFee,
           version: 'Amazon US referral & refund admin rule',
-          marketplace: 'US',
-          currency: 'USD',
           package_ref: pkg_ref,
-          effective_from: '2027-02-01',
-          effective_through: '2027-12-31',
-          evidence,
+          ...fullYearFeeDates,
         },
       },
       {
@@ -355,13 +343,10 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         evidence,
         components: ['outbound_fulfillment', 'fuel_surcharge', ...(nonSippUsd > 0 ? ['other_conditional_fees'] : [])],
         fee_basis: {
-          status: 'published',
-          version: fee.version,
-          marketplace: 'US',
-          currency: 'USD',
+          ...publishedFee,
           package_ref: pkg_ref,
-          effective_from: '2027-02-01',
-          effective_through: '2027-10-14',
+          effective_from: FBA_2027_DEFAULT_OFF_PEAK_WINDOW.from,
+          effective_through: FBA_2027_DEFAULT_OFF_PEAK_WINDOW.through,
           evidence,
         },
       },
@@ -374,15 +359,10 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         evidence,
         components: ['inbound_placement'],
         fee_basis: {
-          status: 'published',
-          version: fee.version,
-          marketplace: 'US',
-          currency: 'USD',
+          ...publishedFee,
           placement_mode: 'amazon_optimized',
           package_ref: pkg_ref,
-          effective_from: '2027-02-01',
-          effective_through: '2027-12-31',
-          evidence,
+          ...fullYearFeeDates,
         },
       },
       {
@@ -394,13 +374,10 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         evidence,
         components: ['monthly_storage'],
         fee_basis: {
-          status: 'published',
-          version: fee.version,
-          marketplace: 'US',
-          currency: 'USD',
+          ...publishedFee,
           package_ref: pkg_ref,
-          effective_from: '2027-02-01',
-          effective_through: '2027-09-30',
+          effective_from: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW.from,
+          effective_through: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW.through,
           months: [1, 2, 3, 4, 5, 6, 7, 8, 9],
           evidence,
         },
@@ -416,17 +393,12 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         evidence,
         components: ['excess_return_processing'],
         fee_basis: {
-          status: 'published',
-          version: fee.version,
-          marketplace: 'US',
-          currency: 'USD',
+          ...publishedFee,
           package_ref: pkg_ref,
           fee_category,
           return_threshold: thr,
           ...(retPerUnit > 0 ? { per_return_fee_usd: retPerUnit } : {}),
-          effective_from: '2027-02-01',
-          effective_through: '2027-12-31',
-          evidence,
+          ...fullYearFeeDates,
         },
       },
       {
@@ -458,14 +430,9 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         evidence,
         components: ['other_conditional_fees'],
         fee_basis: {
-          status: 'published',
-          version: fee.version,
-          marketplace: 'US',
-          currency: 'USD',
+          ...publishedFee,
           package_ref: pkg_ref,
-          effective_from: '2027-02-01',
-          effective_through: '2027-12-31',
-          evidence,
+          ...fullYearFeeDates,
         },
       },
       {

@@ -1898,7 +1898,7 @@ test('Coupon list-price FBA tier + $5+2.5% fee parity across Gate 1A/early-scree
   assert.equal(volMissingCntEv.ledger.margin, null, 'Volumetric carton_cm without carton_count holds headhaul pending instead of silently assuming 100 cartons');
 });
 
-test('evergreen-scenario rejects conflicting imperial/metric package inputs and applies 2027 dangerous-goods & apparel schedules', () => {
+test('evergreen scenarios reject conflicting package units and forward dangerous-goods, apparel and shoe flags', () => {
   assert.throws(
     () => normalizePackageImperialAndMetric({ length_in: 10, width_in: 8, height_in: 4, unit_weight_lb: 1.0, unit_weight_kg: 2.0 }),
     /Conflicting imperial and metric package weight/i,
@@ -1923,6 +1923,13 @@ test('evergreen-scenario rejects conflicting imperial/metric package inputs and 
     price_usd: 39.99,
     return_ratio: 0.04,
   };
+  assert.throws(
+    () => buildCanonicalEvergreenScenario2027({
+      ...baseInput,
+      pkg_cm: { length_cm: 26, width_cm: 15.24, height_cm: 5.08 },
+    }),
+    /Conflicting imperial and metric package dimensions on length/,
+  );
   const regularSc = buildCanonicalEvergreenScenario2027(baseInput);
   const dgSc = buildCanonicalEvergreenScenario2027({ ...baseInput, id: 'sc-dg-yes', is_dangerous_goods: true });
   const regFul = regularSc.cost_ledger.lines.find(l => l.id === 'fulfillment').amount_usd;
@@ -1931,4 +1938,9 @@ test('evergreen-scenario rejects conflicting imperial/metric package inputs and 
   const dgSto = dgSc.cost_ledger.lines.find(l => l.id === 'storage').amount_usd;
   assert.ok(dgFul > regFul, `Expected 2027 DG fulfillment (${dgFul}) > standard (${regFul})`);
   assert.ok(dgSto > regSto, `Expected 2027 DG storage (${dgSto}) > standard (${regSto})`);
+  for (const [flags, expectedFulfillment] of [[{ is_apparel: true }, 5.43375], [{ is_shoes: true }, 4.83345]]) {
+    const { lines } = buildCanonicalEvergreenScenario2027({ ...baseInput, ...flags }).cost_ledger;
+    assert.equal(lines.find(line => line.id === 'fulfillment').amount_usd, expectedFulfillment);
+    assert.equal(lines.find(line => line.id === 'returns_processing').amount_usd, 0.0908);
+  }
 });

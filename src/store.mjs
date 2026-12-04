@@ -382,7 +382,59 @@ export function canonicalizeSourceRef(sourceRef) {
   return trimmed.replace(/\\/g, '/').toLowerCase();
 }
 
-// The rebuild migrations and new databases share the same ordered columns and constraints.
+// Keep legacy append order here and fresh column order in the CREATE TABLE statements.
+const ADDITIVE_COLUMNS = {
+  api_request_ledger: {
+    estimated_ss_mcp_units: 'REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_mcp_units >= 0)',
+    estimated_ss_web_realtime_tasks: 'REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_web_realtime_tasks >= 0)',
+    estimated_exa_calls: 'REAL NOT NULL DEFAULT 0 CHECK(estimated_exa_calls >= 0)',
+    unknown_reserved_ss_mcp_units: 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_mcp_units >= 0)',
+    unknown_reserved_ss_web_realtime_tasks: 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_web_realtime_tasks >= 0)',
+    unknown_reserved_exa_calls: 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_exa_calls >= 0)',
+  },
+  raw_leads: {
+    route: 'TEXT',
+    opportunity_type: "TEXT NOT NULL DEFAULT 'unclassified'",
+    promotion_track: 'TEXT',
+  },
+  candidate_forms: {
+    cooldown_until: 'TEXT',
+    cooldown_reason: 'TEXT',
+    promotion_track: 'TEXT',
+    sourcing_disposition: 'TEXT',
+    lifecycle_spec_version: 'INTEGER',
+    packaging_redesign_shortlist_json: 'TEXT',
+    last_presented_at: 'TEXT',
+    presentation_count: 'INTEGER NOT NULL DEFAULT 0 CHECK(presentation_count >= 0)',
+  },
+  lead_form_links: {
+    verification_subrole: 'TEXT',
+  },
+  sourcing_quotes_1688: {
+    pkg_json: 'TEXT',
+    fx_cny_per_usd: 'REAL CHECK(fx_cny_per_usd > 0)',
+    factory_id: 'TEXT',
+    spec_variant_key: 'TEXT',
+    kit_note: 'TEXT',
+  },
+  evaluations: {
+    review_notes_json: 'TEXT',
+    evidence_review_json: 'TEXT',
+  },
+  calibration_tracking: {
+    system_suggested_at: 'TEXT',
+    owner_decision_source: "TEXT CHECK(owner_decision_source IS NULL OR owner_decision_source IN ('owner_confirmed', 'legacy_unknown', 'script_demo_excluded'))",
+    owner_decision_confirmed_at: 'TEXT',
+    owner_decision_system_verdict: 'TEXT',
+    sample_measured_at: 'TEXT',
+    sample_spec_ref: 'TEXT',
+  },
+};
+
+function additiveColumnSql(table, column) {
+  return `${column} ${ADDITIVE_COLUMNS[table][column]}`;
+}
+
 const API_REQUEST_LEDGER_V2_COLUMNS = `
   attempt_id TEXT PRIMARY KEY,
   logical_request_key TEXT NOT NULL,
@@ -406,14 +458,14 @@ const API_REQUEST_LEDGER_V2_COLUMNS = `
   ss_web_realtime_tasks REAL NOT NULL DEFAULT 0 CHECK(ss_web_realtime_tasks >= 0),
   sif_units REAL NOT NULL DEFAULT 0 CHECK(sif_units >= 0),
   exa_calls REAL NOT NULL DEFAULT 0 CHECK(exa_calls >= 0),
-  estimated_ss_mcp_units REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_mcp_units >= 0),
-  estimated_ss_web_realtime_tasks REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_web_realtime_tasks >= 0),
+  ${additiveColumnSql('api_request_ledger', 'estimated_ss_mcp_units')},
+  ${additiveColumnSql('api_request_ledger', 'estimated_ss_web_realtime_tasks')},
   estimated_sif_units REAL NOT NULL DEFAULT 0 CHECK(estimated_sif_units >= 0),
-  estimated_exa_calls REAL NOT NULL DEFAULT 0 CHECK(estimated_exa_calls >= 0),
-  unknown_reserved_ss_mcp_units REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_mcp_units >= 0),
-  unknown_reserved_ss_web_realtime_tasks REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_web_realtime_tasks >= 0),
+  ${additiveColumnSql('api_request_ledger', 'estimated_exa_calls')},
+  ${additiveColumnSql('api_request_ledger', 'unknown_reserved_ss_mcp_units')},
+  ${additiveColumnSql('api_request_ledger', 'unknown_reserved_ss_web_realtime_tasks')},
   unknown_reserved_sif_units REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_sif_units >= 0),
-  unknown_reserved_exa_calls REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_exa_calls >= 0),
+  ${additiveColumnSql('api_request_ledger', 'unknown_reserved_exa_calls')},
   payload_sha256 TEXT,
   response_payload_json TEXT,
   raw_artifact_path TEXT,
@@ -437,11 +489,11 @@ const SOURCING_QUOTES_V2_COLUMNS = `
   actual_complete_sets INTEGER NOT NULL CHECK((quote_status IN ('verified', 'superseded_uncompetitive') AND actual_complete_sets >= 1) OR (quote_status NOT IN ('verified', 'superseded_uncompetitive') AND actual_complete_sets >= 0)),
   goods_cny_total REAL CHECK((quote_status IN ('pending', 'incomplete_cross_factory_kit') AND (goods_cny_total IS NULL OR goods_cny_total > 0)) OR (quote_status NOT IN ('pending', 'incomplete_cross_factory_kit') AND goods_cny_total IS NOT NULL AND goods_cny_total > 0)),
   domestic_freight_cny_total REAL CHECK(domestic_freight_cny_total IS NULL OR domestic_freight_cny_total >= 0),
-  pkg_json TEXT,
-  fx_cny_per_usd REAL CHECK(fx_cny_per_usd > 0),
-  factory_id TEXT,
-  spec_variant_key TEXT,
-  kit_note TEXT,
+  ${additiveColumnSql('sourcing_quotes_1688', 'pkg_json')},
+  ${additiveColumnSql('sourcing_quotes_1688', 'fx_cny_per_usd')},
+  ${additiveColumnSql('sourcing_quotes_1688', 'factory_id')},
+  ${additiveColumnSql('sourcing_quotes_1688', 'spec_variant_key')},
+  ${additiveColumnSql('sourcing_quotes_1688', 'kit_note')},
   goods_first_order_promotion INTEGER NOT NULL CHECK(goods_first_order_promotion IN (0, 1)),
   freight_first_order_promotion INTEGER NOT NULL CHECK(freight_first_order_promotion IN (0, 1)),
   lead_time_days INTEGER CHECK(lead_time_days IS NULL OR lead_time_days >= 0),
@@ -456,15 +508,22 @@ const SOURCING_QUOTES_V2_COLUMNS = `
   created_at TEXT NOT NULL
 `;
 
-const SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS api_request_ledger (
-${API_REQUEST_LEDGER_V2_COLUMNS}
-);
-
+const API_REQUEST_LEDGER_BASE_INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_ledger_logical_key ON api_request_ledger(logical_request_key);
 CREATE INDEX IF NOT EXISTS idx_ledger_semantic_lock ON api_request_ledger(semantic_lock_key, status);
 CREATE INDEX IF NOT EXISTS idx_ledger_form_stage ON api_request_ledger(form_id, stage);
 CREATE INDEX IF NOT EXISTS idx_ledger_status ON api_request_ledger(status);
+`;
+
+const SOURCING_QUOTES_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_quotes_form ON sourcing_quotes_1688(form_id, quote_status);
+`;
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS api_request_ledger (
+${API_REQUEST_LEDGER_V2_COLUMNS}
+);
+${API_REQUEST_LEDGER_BASE_INDEXES}
 CREATE INDEX IF NOT EXISTS idx_ledger_payload_sha ON api_request_ledger(payload_sha256, status, provider);
 
 CREATE TABLE IF NOT EXISTS raw_leads (
@@ -473,10 +532,10 @@ CREATE TABLE IF NOT EXISTS raw_leads (
   event_dedup_key TEXT NOT NULL,
   source_ref_hash TEXT NOT NULL,
   source_channel TEXT NOT NULL,
-  route TEXT,
+  ${additiveColumnSql('raw_leads', 'route')},
   entry_group TEXT NOT NULL DEFAULT 'in_site',
-  opportunity_type TEXT NOT NULL DEFAULT 'unclassified',
-  promotion_track TEXT,
+  ${additiveColumnSql('raw_leads', 'opportunity_type')},
+  ${additiveColumnSql('raw_leads', 'promotion_track')},
   source_ref TEXT NOT NULL,
   phrase_or_title TEXT NOT NULL,
   raw_excerpt TEXT,
@@ -510,18 +569,18 @@ CREATE TABLE IF NOT EXISTS candidate_forms (
     'gate1b_queued', 'gate1b_passed', 'gate1b_rejected', 'gate1b_pending', 'private_mold_reserved',
     'gate2_3_in_progress', 'evaluated', 'deferred', 'excluded'
   )),
-  sourcing_disposition TEXT,
-  lifecycle_spec_version INTEGER,
+  ${additiveColumnSql('candidate_forms', 'sourcing_disposition')},
+  ${additiveColumnSql('candidate_forms', 'lifecycle_spec_version')},
   gate1a_result_json TEXT,
   gate1b_result_json TEXT,
   negotiation_shortlist_json TEXT,
-  packaging_redesign_shortlist_json TEXT,
+  ${additiveColumnSql('candidate_forms', 'packaging_redesign_shortlist_json')},
   landed_domestic_cap_cny REAL,
-  cooldown_until TEXT,
-  cooldown_reason TEXT,
-  promotion_track TEXT,
-  last_presented_at TEXT,
-  presentation_count INTEGER NOT NULL DEFAULT 0 CHECK(presentation_count >= 0),
+  ${additiveColumnSql('candidate_forms', 'cooldown_until')},
+  ${additiveColumnSql('candidate_forms', 'cooldown_reason')},
+  ${additiveColumnSql('candidate_forms', 'promotion_track')},
+  ${additiveColumnSql('candidate_forms', 'last_presented_at')},
+  ${additiveColumnSql('candidate_forms', 'presentation_count')},
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -533,7 +592,7 @@ CREATE TABLE IF NOT EXISTS lead_form_links (
   lead_id TEXT NOT NULL REFERENCES raw_leads(lead_id),
   form_id TEXT NOT NULL REFERENCES candidate_forms(form_id),
   link_role TEXT NOT NULL CHECK(link_role IN ('primary_discovery', 'corroboration', 'station_verification')),
-  verification_subrole TEXT,
+  ${additiveColumnSql('lead_form_links', 'verification_subrole')},
   event_dedup_key TEXT NOT NULL,
   source_ref_hash TEXT NOT NULL,
   linked_at TEXT NOT NULL,
@@ -546,8 +605,7 @@ CREATE INDEX IF NOT EXISTS idx_links_form ON lead_form_links(form_id, link_role)
 CREATE TABLE IF NOT EXISTS sourcing_quotes_1688 (
 ${SOURCING_QUOTES_V2_COLUMNS}
 );
-
-CREATE INDEX IF NOT EXISTS idx_quotes_form ON sourcing_quotes_1688(form_id, quote_status);
+${SOURCING_QUOTES_INDEXES}
 
 CREATE TABLE IF NOT EXISTS card_workflow_receipts (
   form_id TEXT NOT NULL REFERENCES candidate_forms(form_id),
@@ -578,8 +636,8 @@ CREATE TABLE IF NOT EXISTS evaluations (
   html_sha256 TEXT,
   receipt_json TEXT NOT NULL,
   source_attempt_ids_json TEXT NOT NULL DEFAULT '[]',
-  review_notes_json TEXT,
-  evidence_review_json TEXT,
+  ${additiveColumnSql('evaluations', 'review_notes_json')},
+  ${additiveColumnSql('evaluations', 'evidence_review_json')},
   created_at TEXT NOT NULL,
   UNIQUE(form_id, period_id, profile_revision, evidence_bundle_sha256)
 );
@@ -609,18 +667,18 @@ CREATE TABLE IF NOT EXISTS calibration_tracking (
   form_spec_sha256 TEXT,
   batch_id TEXT,
   system_verdict TEXT NOT NULL,
-  system_suggested_at TEXT,
+  ${additiveColumnSql('calibration_tracking', 'system_suggested_at')},
   core_85_range_json TEXT,
   supported_range_json TEXT,
   pre_ad_margin_range_json TEXT,
   owner_decision TEXT CHECK(owner_decision IS NULL OR owner_decision IN ('keep', 'drop', 'sample_check', 'hold', 'pending_owner_review')),
-  owner_decision_source TEXT CHECK(owner_decision_source IS NULL OR owner_decision_source IN ('owner_confirmed', 'legacy_unknown', 'script_demo_excluded')),
-  owner_decision_confirmed_at TEXT,
-  owner_decision_system_verdict TEXT,
+  ${additiveColumnSql('calibration_tracking', 'owner_decision_source')},
+  ${additiveColumnSql('calibration_tracking', 'owner_decision_confirmed_at')},
+  ${additiveColumnSql('calibration_tracking', 'owner_decision_system_verdict')},
   owner_reason TEXT,
   sample_measured_pkg_json TEXT,
-  sample_measured_at TEXT,
-  sample_spec_ref TEXT,
+  ${additiveColumnSql('calibration_tracking', 'sample_measured_at')},
+  ${additiveColumnSql('calibration_tracking', 'sample_spec_ref')},
   recalculated_margin_json TEXT,
   calibration_note TEXT,
   near_miss_spot_check_json TEXT,
@@ -847,118 +905,78 @@ export class SelectionStore {
     return new Set(this.db.prepare(`PRAGMA table_info(${tableName})`).all().map(c => c.name));
   }
 
-  _migrateApiLedgerProviderCheckIfNeeded() {
-    const master = this.db.prepare(
-      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_request_ledger'",
-    ).get();
-    if (!master?.sql || master.sql.includes("'sp_api'")) return;
+  _addMissingColumns(table) {
+    const existing = this._tableColumns(table);
+    for (const column of Object.keys(ADDITIVE_COLUMNS[table])) {
+      if (!existing.has(column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${additiveColumnSql(table, column)};`);
+      }
+    }
+  }
+
+  _rebuildLegacyTable(table, { columns, indexes, needsRebuild, updateCopiedRows, afterReplace }) {
+    const ddl = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?");
+    const previous = ddl.get(table)?.sql;
+    if (!previous || !needsRebuild(previous)) return;
     this.db.exec('PRAGMA foreign_keys = OFF;');
     try {
       this._withImmediateTx(() => {
-        const existing = this._tableColumns('api_request_ledger');
-        for (const [colName, colDef] of [
-          ['estimated_ss_mcp_units', 'REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_mcp_units >= 0)'],
-          ['estimated_ss_web_realtime_tasks', 'REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_web_realtime_tasks >= 0)'],
-          ['estimated_exa_calls', 'REAL NOT NULL DEFAULT 0 CHECK(estimated_exa_calls >= 0)'],
-          ['unknown_reserved_ss_mcp_units', 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_mcp_units >= 0)'],
-          ['unknown_reserved_ss_web_realtime_tasks', 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_web_realtime_tasks >= 0)'],
-          ['unknown_reserved_exa_calls', 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_exa_calls >= 0)'],
-        ]) {
-          if (!existing.has(colName)) {
-            this.db.exec(`ALTER TABLE api_request_ledger ADD COLUMN ${colName} ${colDef};`);
-          }
-        }
-        const cols = [
-          'attempt_id', 'logical_request_key', 'semantic_lock_key', 'account_scope', 'provider',
-          'tool_name', 'canonical_tool', 'tool_version', 'marketplace', 'mode', 'observation_cutoff_date',
-          'page_or_cursor', 'normalized_params_json', 'form_id', 'stage', 'status', 'repeat_submission_allowed',
-          'billing_status', 'ss_mcp_units', 'ss_web_realtime_tasks', 'sif_units', 'exa_calls',
-          'estimated_ss_mcp_units', 'estimated_ss_web_realtime_tasks', 'estimated_sif_units', 'estimated_exa_calls',
-          'unknown_reserved_ss_mcp_units', 'unknown_reserved_ss_web_realtime_tasks',
-          'unknown_reserved_sif_units', 'unknown_reserved_exa_calls',
-          'payload_sha256', 'response_payload_json', 'raw_artifact_path', 'pagination_complete',
-          'source_ledger_ref', 'reconciliation_note', 'created_at', 'updated_at', 'finished_at',
-        ];
-        const colList = cols.join(', ');
+        if (ddl.get(table)?.sql !== previous) return;
+        this._addMissingColumns(table);
+        const replacement = `${table}_v2`;
         this.db.exec(`
-          CREATE TABLE api_request_ledger_v2 (
-${API_REQUEST_LEDGER_V2_COLUMNS}
+          CREATE TABLE ${replacement} (
+${columns}
           );
-          INSERT INTO api_request_ledger_v2 (${colList}) SELECT ${colList} FROM api_request_ledger;
-          DROP TABLE api_request_ledger;
-          ALTER TABLE api_request_ledger_v2 RENAME TO api_request_ledger;
-          CREATE INDEX IF NOT EXISTS idx_ledger_logical_key ON api_request_ledger(logical_request_key);
-          CREATE INDEX IF NOT EXISTS idx_ledger_semantic_lock ON api_request_ledger(semantic_lock_key, status);
-          CREATE INDEX IF NOT EXISTS idx_ledger_form_stage ON api_request_ledger(form_id, stage);
-          CREATE INDEX IF NOT EXISTS idx_ledger_status ON api_request_ledger(status);
         `);
+        const columnList = [...this._tableColumns(replacement)].join(', ');
+        this.db.exec(`INSERT INTO ${replacement} (${columnList}) SELECT ${columnList} FROM ${table};`);
+        updateCopiedRows?.(replacement);
+        this.db.exec(`
+          DROP TABLE ${table};
+          ALTER TABLE ${replacement} RENAME TO ${table};
+          ${indexes}
+        `);
+        afterReplace?.(previous);
       });
     } finally {
       this.db.exec('PRAGMA foreign_keys = ON;');
     }
   }
 
+  _migrateApiLedgerProviderCheckIfNeeded() {
+    this._rebuildLegacyTable('api_request_ledger', {
+      columns: API_REQUEST_LEDGER_V2_COLUMNS,
+      indexes: API_REQUEST_LEDGER_BASE_INDEXES,
+      needsRebuild: sql => !sql.includes("'sp_api'"),
+    });
+  }
+
   _migrateSourcingQuotesCheckIfNeeded() {
-    const ddl = this.db.prepare(
-      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sourcing_quotes_1688'",
-    );
-    const previous = ddl.get()?.sql;
-    if (!previous) return;
-    const hadNotNullFreightConstraint = previous.includes('domestic_freight_cny_total IS NOT NULL');
-    const oldCompleteSetsCheck = /actual_complete_sets\s*>=\s*1\s*\)/i.test(previous) && !/actual_complete_sets\s*>=\s*0\b/i.test(previous);
-    if (previous.includes("'superseded_uncompetitive'") && !hadNotNullFreightConstraint && !oldCompleteSetsCheck) return;
-    this.db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      this._withImmediateTx(() => {
-        if (ddl.get()?.sql !== previous) return;
-        const existing = this._tableColumns('sourcing_quotes_1688');
-        for (const [colName, colDef] of [
-          ['pkg_json', 'TEXT'],
-          ['fx_cny_per_usd', 'REAL CHECK(fx_cny_per_usd > 0)'],
-          ['factory_id', 'TEXT'],
-          ['spec_variant_key', 'TEXT'],
-          ['kit_note', 'TEXT'],
-        ]) {
-          if (!existing.has(colName)) {
-            this.db.exec(`ALTER TABLE sourcing_quotes_1688 ADD COLUMN ${colName} ${colDef};`);
-          }
+    const hadNotNullFreightConstraint = sql => sql.includes('domestic_freight_cny_total IS NOT NULL');
+    this._rebuildLegacyTable('sourcing_quotes_1688', {
+      columns: SOURCING_QUOTES_V2_COLUMNS,
+      indexes: SOURCING_QUOTES_INDEXES,
+      needsRebuild: sql => {
+        const oldCompleteSetsCheck = /actual_complete_sets\s*>=\s*1\s*\)/i.test(sql) && !/actual_complete_sets\s*>=\s*0\b/i.test(sql);
+        return !sql.includes("'superseded_uncompetitive'") || hadNotNullFreightConstraint(sql) || oldCompleteSetsCheck;
+      },
+      updateCopiedRows: replacement => this.db.exec(`
+        UPDATE ${replacement} SET actual_complete_sets = 0
+          WHERE quote_status NOT IN ('verified', 'superseded_uncompetitive') AND (actual_complete_sets = ${BUSINESS_THRESHOLDS.min_order_units}
+            OR (json_valid(order_plan_json) AND actual_complete_sets = json_extract(order_plan_json, '$.actual_complete_sets')));
+      `),
+      afterReplace: previous => {
+        if (!hadNotNullFreightConstraint(previous)) return;
+        // ADR-0002: re-rank same-spec quotes to correct legacy freight-distorted rankings.
+        const legacyForms = this.db.prepare(
+          "SELECT DISTINCT form_id FROM sourcing_quotes_1688 WHERE quote_status = 'superseded_uncompetitive'",
+        ).all();
+        for (const row of legacyForms) {
+          this._rerankSameSpecBareGoodsLocked(row.form_id);
         }
-        const cols = [
-          'quote_id', 'form_id', 'spec_version', 'sku_lines_json', 'order_plan_json',
-          'pack_multiple', 'moq_sets', 'actual_sets', 'actual_complete_sets',
-          'goods_cny_total', 'domestic_freight_cny_total', 'pkg_json', 'fx_cny_per_usd',
-          'factory_id', 'spec_variant_key', 'kit_note',
-          'goods_first_order_promotion', 'freight_first_order_promotion', 'lead_time_days',
-          'sensitive_freebie_flags_json', 'redacted_destination', 'redacted_screenshot_path',
-          'redacted_webp_sha256', 'raw_readback_ref', 'observed_at', 'expires_at', 'quote_status', 'created_at',
-        ];
-        const colList = cols.join(', ');
-        this.db.exec(`
-          CREATE TABLE sourcing_quotes_1688_v2 (
-${SOURCING_QUOTES_V2_COLUMNS}
-          );
-          INSERT INTO sourcing_quotes_1688_v2 (${colList}) SELECT ${colList} FROM sourcing_quotes_1688;
-          UPDATE sourcing_quotes_1688_v2 SET actual_complete_sets = 0
-            WHERE quote_status NOT IN ('verified', 'superseded_uncompetitive') AND (actual_complete_sets = ${BUSINESS_THRESHOLDS.min_order_units}
-              OR (json_valid(order_plan_json) AND actual_complete_sets = json_extract(order_plan_json, '$.actual_complete_sets')));
-          DROP TABLE sourcing_quotes_1688;
-          ALTER TABLE sourcing_quotes_1688_v2 RENAME TO sourcing_quotes_1688;
-          CREATE INDEX IF NOT EXISTS idx_quotes_form ON sourcing_quotes_1688(form_id, quote_status);
-        `);
-        if (hadNotNullFreightConstraint) {
-          // ADR-0002 migration: re-rank existing non-promo same-spec ('verified', 'superseded_uncompetitive') groups
-          // strictly by bare-goods unit price so legacy freight-distorted winners do not stay inverted.
-          const legacyForms = this.db.prepare(
-            "SELECT DISTINCT form_id FROM sourcing_quotes_1688 WHERE quote_status = 'superseded_uncompetitive'",
-          ).all();
-          for (const row of legacyForms) {
-            this._rerankSameSpecBareGoodsLocked(row.form_id);
-          }
-        }
-      });
-    } finally {
-      this.db.exec('PRAGMA foreign_keys = ON;');
-    }
+      },
+    });
   }
 
   _rerankSameSpecBareGoodsLocked(formId, { spec_version = null, spec_variant_key = undefined, as_of_date = null } = {}) {
@@ -1000,64 +1018,13 @@ ${SOURCING_QUOTES_V2_COLUMNS}
   }
 
   _migrateSchema() {
-    const ensureColumns = (tableName, specs) => {
-      const existing = this._tableColumns(tableName);
-      for (const [colName, colDef] of specs) {
-        if (!existing.has(colName)) {
-          this.db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef};`);
-        }
-      }
-    };
-    ensureColumns('api_request_ledger', [
-      ['estimated_ss_mcp_units', 'REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_mcp_units >= 0)'],
-      ['estimated_ss_web_realtime_tasks', 'REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_web_realtime_tasks >= 0)'],
-      ['estimated_exa_calls', 'REAL NOT NULL DEFAULT 0 CHECK(estimated_exa_calls >= 0)'],
-      ['unknown_reserved_ss_mcp_units', 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_mcp_units >= 0)'],
-      ['unknown_reserved_ss_web_realtime_tasks', 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_web_realtime_tasks >= 0)'],
-      ['unknown_reserved_exa_calls', 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_exa_calls >= 0)'],
-    ]);
-    ensureColumns('raw_leads', [
-      ['route', 'TEXT'],
-      ['opportunity_type', "TEXT NOT NULL DEFAULT 'unclassified'"],
-      ['promotion_track', 'TEXT'],
-    ]);
-    ensureColumns('candidate_forms', [
-      ['cooldown_until', 'TEXT'],
-      ['cooldown_reason', 'TEXT'],
-      ['promotion_track', 'TEXT'],
-      ['sourcing_disposition', 'TEXT'],
-      ['lifecycle_spec_version', 'INTEGER'],
-      ['packaging_redesign_shortlist_json', 'TEXT'],
-      ['last_presented_at', 'TEXT'],
-      ['presentation_count', 'INTEGER NOT NULL DEFAULT 0 CHECK(presentation_count >= 0)'],
-    ]);
-    ensureColumns('lead_form_links', [
-      ['verification_subrole', 'TEXT'],
-    ]);
-    ensureColumns('sourcing_quotes_1688', [
-      ['pkg_json', 'TEXT'],
-      ['fx_cny_per_usd', 'REAL CHECK(fx_cny_per_usd > 0)'],
-      ['factory_id', 'TEXT'],
-      ['spec_variant_key', 'TEXT'],
-      ['kit_note', 'TEXT'],
-    ]);
-    ensureColumns('evaluations', [
-      ['review_notes_json', 'TEXT'],
-      ['evidence_review_json', 'TEXT'],
-    ]);
-    ensureColumns('calibration_tracking', [
-      ['system_suggested_at', 'TEXT'],
-      ['owner_decision_source', "TEXT CHECK(owner_decision_source IS NULL OR owner_decision_source IN ('owner_confirmed', 'legacy_unknown', 'script_demo_excluded'))"],
-      ['owner_decision_confirmed_at', 'TEXT'],
-      ['owner_decision_system_verdict', 'TEXT'],
-      ['sample_measured_at', 'TEXT'],
-      ['sample_spec_ref', 'TEXT'],
-    ]);
+    for (const table of Object.keys(ADDITIVE_COLUMNS)) {
+      this._addMissingColumns(table);
+    }
     // Idempotent backfill for pre-Issue-#9 rows: classify unattributed legacy owner_decision rows as
     // 'legacy_unknown' (never 'owner_confirmed'), while leaving unknown historical suggestion/measurement
     // timestamps strictly NULL rather than fabricating them from row created_at/updated_at.
     this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_ledger_payload_sha ON api_request_ledger(payload_sha256, status, provider);
       UPDATE calibration_tracking
       SET owner_decision_source = 'legacy_unknown'
       WHERE owner_decision IS NOT NULL AND owner_decision_source IS NULL;

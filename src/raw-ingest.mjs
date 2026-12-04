@@ -34,12 +34,15 @@ import {
   lookupUnifiedPlacementFee2027,
   lookupUnifiedReturnsProcessing2027,
   lookupVerified2027ReturnThreshold,
+  storageRates2027,
   computeMatchedPeerMedianPackage,
   resolveEffectivePricing,
   isStructuredHeadhaulSpec,
   computeHeadhaulWithA4Rules,
 } from './fba-calculator.mjs';
 import { canonicalJson, openSelectionStore, sha256Hex } from './store.mjs';
+import { monthsInIsoWindow } from './utils/dates.mjs';
+import { finite, nonemptyStr } from './utils/objects.mjs';
 import {
   ASIN_EXACT_RE,
   parseMcpReceiptText,
@@ -66,33 +69,22 @@ import {
   ingestSellerSpriteMonthlyArchiveMarket,
   extractNicheAverageStarReference,
   extractQ31DualSourceKeywordCounts,
-  parseSellerSpriteKeepaPayload,
   buildKeepaPeerFactsForMarketJudge,
 } from './adapters/index.mjs';
 
 export {
-  extractKeepaFactsByAsinFromPayloads,
-  isFailedOrEmptyRawReceipt,
   unwrapMcpEnvelope,
   extractVerifiedAsinCatalogFromRawPayloads,
   extractVerifiedAsinSetFromRawPayloads,
-  extractAllCandidateAsins,
   assertRawAsinProvenance,
   ingestRawCategoryAndDemandMetrics,
   extractSifThreeTierBidPlan,
   classifySpApiRestrictionReasons,
-  collectCatalogItemNodes,
   extractSpApiFinalistCalibration,
-  extractSpApiPeerPackagesFromRawPayloads,
   ingestSellerSpriteMonthlyArchiveMarket,
   extractNicheAverageStarReference,
   extractQ31DualSourceKeywordCounts,
-  parseSellerSpriteKeepaPayload,
-  buildKeepaPeerFactsForMarketJudge,
 };
-
-const finite = v => typeof v === 'number' && Number.isFinite(v);
-const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
 
 function canonicalFeeCategory(category) {
   return lookupVerified2027ReturnThreshold(category)?.canonical ?? String(category ?? '').trim().toLowerCase();
@@ -487,13 +479,17 @@ export function resolveStage1QualitativeJudgments({
  *  - Defaults under `r59+` to the unified 2027 off-peak fulfillment window (`2027-02-01` through `2027-10-14`),
  *    while keeping off-peak monthly storage independently at `2027-02-01..2027-09-30` (`[2..9]`) and companion
  *    peak monthly storage at `2027-10-01..2027-12-31` (`[10..12]`), never mixing Oct 1–14 into Jan–Sep storage!
- *  - Preserves `r58` `2027-02-01..2027-09-30` (`[2..9]`) replay when `profile_revision < 59` or `off_peak_window` is explicitly set.
+ *  - Preserves historical replay when explicitly given a February–September sales window.
  *  - Keeps `expected_primary_scenarios` strictly period-scoped (NEVER placed on root `economics` where off-peak IDs would break `peak`!).
  *  - Leaves 2027 Q4 peak margin blank (`null`) with explicit `UNPUBLISHED_2027_PEAK_MARGIN_NOTE` (`"待亚马逊公布 2027 旺季费率后补充"`),
  *    forbidding 2026 peak uplift extrapolation.
  *  - Enforces strict uniqueness on `stress_scenarios[].id`.
  */
-export function buildPairedSeasonalOperatingPeriods({
+export function buildPairedSeasonalOperatingPeriods(input = {}) {
+  return buildOperatingPeriods(input, { includePeak: true });
+}
+
+function buildOperatingPeriods({
   saleable_unit,
   off_peak_scenarios,
   declared_off_peak_scenario_ids = null,
@@ -506,14 +502,13 @@ export function buildPairedSeasonalOperatingPeriods({
   is_dangerous_goods = false,
   storage_evidence = [],
   stress_scenarios = undefined,
-  profile_revision = 59,
   off_peak_window = null,
-} = {}) {
+}, { includePeak }) {
   if (!nonemptyStr(saleable_unit)) throw new TypeError('saleable_unit is required.');
   if (!Array.isArray(off_peak_scenarios) || off_peak_scenarios.length === 0) {
     throw new TypeError('off_peak_scenarios must be a nonempty array.');
   }
-  if (!finite(cubic_feet_per_unit) || cubic_feet_per_unit <= 0) {
+  if (includePeak && (!finite(cubic_feet_per_unit) || cubic_feet_per_unit <= 0)) {
     throw new TypeError('cubic_feet_per_unit must be a positive finite number.');
   }
 
@@ -535,14 +530,7 @@ export function buildPairedSeasonalOperatingPeriods({
   const activeOffPeakSalesWin = useLegacyR58Window
     ? { from: '2027-02-01', through: '2027-09-30' }
     : (off_peak_window ?? FBA_2027_DEFAULT_OFF_PEAK_WINDOW);
-  const activeOffPeakStorageWin = { ...FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW };
-  const activeOffPeakMonths = [2, 3, 4, 5, 6, 7, 8, 9];
-
-  const isBulkyOrOversize = /(?:bulky|oversize)/i.test(String(size_tier || ''));
-  const peakStorageRate = is_dangerous_goods
-    ? (isBulkyOrOversize ? 2.43 : 3.63)
-    : (isBulkyOrOversize ? 1.40 : 2.40);
-  const peakStorageUsd = Number((cubic_feet_per_unit * peakStorageRate * (average_inventory_days / 30)).toFixed(6));
+  const activeOffPeakStorageWin = FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW;
 
   const normalizedOffPeak = off_peak_scenarios.map(sc => {
     const clone = structuredClone(sc);
@@ -651,6 +639,25 @@ export function buildPairedSeasonalOperatingPeriods({
     }
   }
 
+  const periods = {
+    saleable_unit,
+    ...(Array.isArray(stress_scenarios) && stress_scenarios.length > 0 ? { stress_scenarios } : {}),
+    operating_periods: [{
+      id: 'off_peak',
+      label: useLegacyR58Window ? '2027年2–9月主营淡季' : '2027年2月1日–10月14日主营淡季',
+      months: monthsInIsoWindow(activeOffPeakStorageWin),
+      expected_primary_scenarios: offPeakExpectedPrimary,
+      scenarios: normalizedOffPeak,
+    }],
+  };
+  if (!includePeak) return periods;
+
+  const peakStorageWindow = FBA_2027_COMPANION_PEAK_STORAGE_WINDOW;
+  const peakSalesWindow = useLegacyR58Window ? peakStorageWindow : FBA_2027_UNPUBLISHED_PEAK_WINDOW;
+  const peakMonths = monthsInIsoWindow(peakSalesWindow);
+  const isBulkyOrOversize = /(?:bulky|oversize)/i.test(String(size_tier || ''));
+  const { peak: peakStorageRate } = storageRates2027(isBulkyOrOversize, is_dangerous_goods);
+  const peakStorageUsd = Number((cubic_feet_per_unit * peakStorageRate * (average_inventory_days / 30)).toFixed(6));
   const peakScenarios = normalizedOffPeak.map(offSc => {
     const pk = structuredClone(offSc);
     delete pk.margin;
@@ -664,10 +671,8 @@ export function buildPairedSeasonalOperatingPeriods({
       ? `${offSc.label ?? offSc.id}（10–12月旺季伴随面板）`
       : `${offSc.label ?? offSc.id}（${UNPUBLISHED_2027_PEAK_MARGIN_NOTE}）`;
     pk.cost_ledger.id = pkId;
-    pk.cost_ledger.fee_context.sales = useLegacyR58Window
-      ? { from: '2027-10-01', through: '2027-12-31' }
-      : { ...FBA_2027_UNPUBLISHED_PEAK_WINDOW };
-    pk.cost_ledger.fee_context.storage = { ...FBA_2027_COMPANION_PEAK_STORAGE_WINDOW };
+    pk.cost_ledger.fee_context.sales = { ...peakSalesWindow };
+    pk.cost_ledger.fee_context.storage = { ...peakStorageWindow };
     pk.cost_ledger.fee_context.inbound = useLegacyR58Window
       ? { from: '2027-09-01', through: '2027-10-01' }
       : { from: '2027-09-15', through: '2027-10-15' };
@@ -699,7 +704,7 @@ export function buildPairedSeasonalOperatingPeriods({
         currency: 'USD',
         package_ref: pk.cost_ledger.fee_context.package_ref,
         year: 2027,
-        months: useLegacyR58Window ? [10, 11, 12] : [10, 11, 12, 1],
+        months: [...peakMonths],
       };
     }
 
@@ -718,9 +723,9 @@ export function buildPairedSeasonalOperatingPeriods({
           rate_usd_per_cuft_month: peakStorageRate,
           cubic_feet_per_unit,
           average_inventory_days,
-          effective_from: '2027-10-01',
-          effective_through: '2027-12-31',
-          months: [10, 11, 12],
+          effective_from: peakStorageWindow.from,
+          effective_through: peakStorageWindow.through,
+          months: monthsInIsoWindow(peakStorageWindow),
         };
       }
     }
@@ -735,77 +740,34 @@ export function buildPairedSeasonalOperatingPeriods({
     return pk;
   });
 
-  const peakExpectedPrimary = offPeakExpectedPrimary.map(exp => ({
-    ...exp,
-    id: `${exp.id}-peak`,
-  }));
-
-  return {
-    saleable_unit,
-    ...(Array.isArray(stress_scenarios) && stress_scenarios.length > 0 ? { stress_scenarios } : {}),
-    operating_periods: [
-      {
-        id: 'off_peak',
-        label: useLegacyR58Window ? '2027年2–9月主营淡季' : '2027年2月1日–10月14日主营淡季',
-        months: activeOffPeakMonths,
-        expected_primary_scenarios: offPeakExpectedPrimary,
-        scenarios: normalizedOffPeak,
-      },
-      {
-        id: 'peak',
-        label: useLegacyR58Window ? '2027年10–12月假日旺季' : `2027年Q4旺季（${UNPUBLISHED_2027_PEAK_MARGIN_NOTE}）`,
-        months: useLegacyR58Window ? [10, 11, 12] : [10, 11, 12, 1],
-        ...(!useLegacyR58Window ? { unpublished_peak_note: UNPUBLISHED_2027_PEAK_MARGIN_NOTE } : {}),
-        expected_primary_scenarios: peakExpectedPrimary,
-        scenarios: peakScenarios,
-      },
-    ],
-  };
+  periods.operating_periods.push({
+    id: 'peak',
+    label: useLegacyR58Window ? '2027年10–12月假日旺季' : `2027年Q4旺季（${UNPUBLISHED_2027_PEAK_MARGIN_NOTE}）`,
+    months: peakMonths,
+    ...(!useLegacyR58Window ? { unpublished_peak_note: UNPUBLISHED_2027_PEAK_MARGIN_NOTE } : {}),
+    expected_primary_scenarios: offPeakExpectedPrimary.map(exp => ({ ...exp, id: `${exp.id}-peak` })),
+    scenarios: peakScenarios,
+  });
+  return periods;
 }
 
 export function buildEvergreen2027OffPeakEconomics({
-  saleable_unit,
   off_peak_scenarios = null,
   scenarios = null,
-  declared_off_peak_scenario_ids = null,
-  required_quote_ids = null,
-  required_prices_usd = null,
-  strict_declared_completeness = true,
-  cubic_feet_per_unit = 0.1,
-  average_inventory_days = 45,
-  size_tier = 'large_standard',
-  is_dangerous_goods = false,
-  stress_scenarios = undefined,
-  profile_revision = 59,
-  off_peak_window = null,
   unpublished_2027_q4_peak_note = '2027 Q4 旺季费率待亚马逊公布',
+  ...input
 } = {}) {
-  const inputScenarios = Array.isArray(off_peak_scenarios) ? off_peak_scenarios : scenarios;
-  const paired = buildPairedSeasonalOperatingPeriods({
-    saleable_unit,
-    off_peak_scenarios: inputScenarios,
-    declared_off_peak_scenario_ids,
-    required_quote_ids,
-    required_prices_usd,
-    strict_declared_completeness,
-    cubic_feet_per_unit: finite(cubic_feet_per_unit) && cubic_feet_per_unit > 0 ? cubic_feet_per_unit : 0.1,
-    average_inventory_days,
-    size_tier,
-    is_dangerous_goods,
-    stress_scenarios,
-    profile_revision,
-    off_peak_window,
-  });
-  const offPeakPeriod = paired.operating_periods.find(p => p.id === 'off_peak') ?? paired.operating_periods[0];
+  const { saleable_unit, stress_scenarios, operating_periods: [offPeakPeriod] } = buildOperatingPeriods({
+    ...input,
+    off_peak_scenarios: Array.isArray(off_peak_scenarios) ? off_peak_scenarios : scenarios,
+  }, { includePeak: false });
   return {
-    saleable_unit: paired.saleable_unit,
+    saleable_unit,
     product_seasonality: 'evergreen',
     unpublished_2027_q4_peak_note,
     expected_primary_scenarios: offPeakPeriod.expected_primary_scenarios,
     scenarios: offPeakPeriod.scenarios,
-    ...(Array.isArray(paired.stress_scenarios) && paired.stress_scenarios.length > 0
-      ? { stress_scenarios: paired.stress_scenarios }
-      : {}),
+    ...(stress_scenarios ? { stress_scenarios } : {}),
   };
 }
 
@@ -1034,22 +996,11 @@ function collectPrimaryScenariosForPriceCheck(cand) {
 }
 
 export function resolveCandidateReferenceAsOfDate(cand, fallbackDate = null) {
-  const observedDates = [];
-  const pushIsoDate = raw => {
-    if (!nonemptyStr(raw)) return;
-    const trimmed = raw.trim();
-    if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
-      observedDates.push(trimmed.slice(0, 10));
-    }
-  };
-  pushIsoDate(fallbackDate);
-  pushIsoDate(cand?.newcomer_cohort?.observation_date);
-  if (Array.isArray(cand?.evidence)) {
-    for (const e of cand.evidence) {
-      pushIsoDate(e?.observed_at);
-    }
-  }
-  return observedDates.length > 0 ? observedDates.sort().at(-1) : null;
+  const evidence = Array.isArray(cand?.evidence) ? cand.evidence : [];
+  const dates = [fallbackDate, cand?.newcomer_cohort?.observation_date, ...evidence.map(row => row?.observed_at)];
+  // Imported receipts may append a time component. Keep their recorded date prefix.
+  return dates.filter(nonemptyStr).map(value => value.trim().slice(0, 10))
+    .filter(value => /^\d{4}-\d{2}-\d{2}$/.test(value)).sort().at(-1) ?? null;
 }
 
 function pricesMatchWithHardBoundaries(observedUsd, declaredUsd, tol = 0.05) {
@@ -2013,7 +1964,6 @@ export function ingestTrialSpecification(spec, profile, {
           const effFx = rawHh.fx ?? rawHh.fx_cny_per_usd ?? ledger.fx_cny_per_usd ?? ledger.source_inputs?.fx_cny_per_usd ?? ledger.source_inputs?.fx_usdcny ?? procLine?.fx_cny_per_usd;
           const effUnits = ledger.order_units ?? procLine?.order_units ?? rawHh.order_units ?? 100;
           const priorHhCalc = computeHeadhaulWithA4Rules(rawHh, effFx, effUnits, {
-            isR58: true,
             isR59: effectiveRev >= 59,
             steadyStateReplenishment: ledger.steady_state_replenishment,
           });
@@ -2035,7 +1985,6 @@ export function ingestTrialSpecification(spec, profile, {
               chargeable_kg_per_unit: Math.max(priorBilledPerUnit, rawHh.chargeable_kg_per_unit ?? 0, actualKg, volKg),
             };
             const hhCalc = computeHeadhaulWithA4Rules(updatedHh, effFx, effUnits, {
-              isR58: true,
               isR59: effectiveRev >= 59,
               steadyStateReplenishment: ledger.steady_state_replenishment,
             });
@@ -2641,49 +2590,31 @@ export function ingestTrialSpecification(spec, profile, {
       if (cand.leaf_node_path === undefined && s.leaf_node_path !== null) cand.leaf_node_path = s.leaf_node_path;
       if (cand.spec_sha256 === undefined && s.spec_sha256) cand.spec_sha256 = s.spec_sha256;
     }
-    if (activeEvergreen2027) {
+    const activePeriodInput = activeEvergreen2027 || activePairedSeasonal;
+    if (activePeriodInput) {
       const mergedReqQuotes = [
-        ...(Array.isArray(activeEvergreen2027.required_quote_ids) ? activeEvergreen2027.required_quote_ids : []),
+        ...(Array.isArray(activePeriodInput.required_quote_ids) ? activePeriodInput.required_quote_ids : []),
         ...((dbConstraints?.verifiedQuoteIds?.length ?? 0) > 1 ? dbConstraints.verifiedQuoteIds : []),
       ];
       const mergedReqPrices = [
-        ...(Array.isArray(activeEvergreen2027.required_prices_usd) ? activeEvergreen2027.required_prices_usd : []),
+        ...(Array.isArray(activePeriodInput.required_prices_usd) ? activePeriodInput.required_prices_usd : []),
         ...(dbConstraints?.declaredPricesUsd ?? []),
       ];
+      const buildPeriods = activeEvergreen2027 ? buildEvergreen2027OffPeakEconomics : buildPairedSeasonalOperatingPeriods;
       try {
-        cand.economics = buildEvergreen2027OffPeakEconomics({
-          profile_revision: effectiveRev,
-          ...activeEvergreen2027,
+        cand.economics = buildPeriods({
+          ...activePeriodInput,
           ...(mergedReqQuotes.length > 0 ? { required_quote_ids: mergedReqQuotes } : {}),
           ...(mergedReqPrices.length > 0 ? { required_prices_usd: mergedReqPrices } : {}),
         });
-        cand.product_seasonality = 'evergreen';
-        cand.unpublished_2027_q4_peak_note = cand.economics.unpublished_2027_q4_peak_note;
+        if (activeEvergreen2027) {
+          cand.product_seasonality = 'evergreen';
+          cand.unpublished_2027_q4_peak_note = cand.economics.unpublished_2027_q4_peak_note;
+        }
       } catch (err) {
         if (!isMissingFieldIngestError(err)) throw err;
-        const reason = `Candidate "${cand.id}" evergreen_2027 missing required field (${err.message}); isolated to pending.`;
-        ensureCandidatePendingShellOnMissingFields(cand, reason);
-        isolatedCandidates.push({ candidate_id: cand.id, reason });
-      }
-    } else if (activePairedSeasonal) {
-      const mergedReqQuotes = [
-        ...(Array.isArray(activePairedSeasonal.required_quote_ids) ? activePairedSeasonal.required_quote_ids : []),
-        ...((dbConstraints?.verifiedQuoteIds?.length ?? 0) > 1 ? dbConstraints.verifiedQuoteIds : []),
-      ];
-      const mergedReqPrices = [
-        ...(Array.isArray(activePairedSeasonal.required_prices_usd) ? activePairedSeasonal.required_prices_usd : []),
-        ...(dbConstraints?.declaredPricesUsd ?? []),
-      ];
-      try {
-        cand.economics = buildPairedSeasonalOperatingPeriods({
-          profile_revision: effectiveRev,
-          ...activePairedSeasonal,
-          ...(mergedReqQuotes.length > 0 ? { required_quote_ids: mergedReqQuotes } : {}),
-          ...(mergedReqPrices.length > 0 ? { required_prices_usd: mergedReqPrices } : {}),
-        });
-      } catch (err) {
-        if (!isMissingFieldIngestError(err)) throw err;
-        const reason = `Candidate "${cand.id}" paired_seasonal missing required field (${err.message}); isolated to pending.`;
+        const inputField = activeEvergreen2027 ? 'evergreen_2027' : 'paired_seasonal';
+        const reason = `Candidate "${cand.id}" ${inputField} missing required field (${err.message}); isolated to pending.`;
         ensureCandidatePendingShellOnMissingFields(cand, reason);
         isolatedCandidates.push({ candidate_id: cand.id, reason });
       }

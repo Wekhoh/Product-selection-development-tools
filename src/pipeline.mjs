@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { evaluateEarlyScreen } from './economics.mjs';
-import { stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
+import { toBigRat, divBigRat, roundBigRat } from './utils/rational.mjs';
 import {
   FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
   FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
@@ -34,11 +34,6 @@ import {
   isAmazonOptimizedPlacementVerified2027,
   lookupFulfillmentFee2027,
   lookupBulkyFulfillmentFee2027,
-} from './fba-calculator.mjs';
-import {
-  toBigRat,
-  divBigRat,
-  roundBigRat,
   resolveEffectivePricing,
 } from './fba-calculator.mjs';
 import {
@@ -61,7 +56,9 @@ import { evaluationSpecification, hasProvenRightsConflictOnCurrentSpec } from '.
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
 import { prepareDiscovery, attachDiscovery, attachStoreDiscoveryProvenance } from './discovery.mjs';
-import { canonicalJson, computeEvidenceBundleHash, isSocialBridgeAlignedWithForm, sha256Hex } from './store.mjs';
+import {
+  canonicalJson, computeEvidenceBundleHash, isSocialBridgeAlignedWithForm, sha256Hex, stripAdvisoryAttachmentsForBundleHash,
+} from './store.mjs';
 import {
   OpenAiAmbiguousOutcomeError,
   SCHEMA_VERSION as EVIDENCE_REVIEW_SCHEMA_VERSION,
@@ -3481,10 +3478,6 @@ export function runOptionalRightsPreScreen(input, options = {}) {
   return runOptionalTerraWorkflowTask('rights-prescreen', input, options);
 }
 
-export function runOptionalSocialBridge(input, options = {}) {
-  return runOptionalTerraWorkflowTask('social-bridge', input, options);
-}
-
 export function runOptionalSpecMatcher(input, options = {}) {
   if (Array.isArray(input)) return runPackedSpecMatches(input, runOptionalTerraWorkflowTask, options);
   return runOptionalTerraWorkflowTask('spec-matcher', input, options);
@@ -5145,24 +5138,20 @@ export async function runPhase2Batch(store, {
           default_target_variant_sku: rawInputCand.screening?.reference_price_usd?.target_variant_sku ?? null,
         });
         rawInputCand.judgments = { ...(rawInputCand.judgments ?? {}) };
+        const updatedJudgmentKeys = [];
         if (rightsPreScreenOut?.status === 'ready') {
-          for (const key of ['specific_design_rights', 'applicable_public_requirements']) {
-            const incomingJ = preScoreQual.judgments[key];
-            const existingJ = rawInputCand.judgments[key];
-            rawInputCand.judgments[key] = {
-              ...(existingJ ?? {}),
-              ...incomingJ,
-              evidence: existingJ?.evidence?.length ? existingJ.evidence : incomingJ.evidence,
-            };
-          }
+          updatedJudgmentKeys.push('specific_design_rights', 'applicable_public_requirements');
         }
         if (reviewJudgeOut?.status === 'ready') {
-          const incomingDiff = preScoreQual.judgments.feasible_light_differentiation;
-          const existingDiff = rawInputCand.judgments.feasible_light_differentiation;
-          rawInputCand.judgments.feasible_light_differentiation = {
-            ...(existingDiff ?? {}),
-            ...incomingDiff,
-            evidence: existingDiff?.evidence?.length ? existingDiff.evidence : incomingDiff.evidence,
+          updatedJudgmentKeys.push('feasible_light_differentiation');
+        }
+        for (const key of updatedJudgmentKeys) {
+          const incoming = preScoreQual.judgments[key];
+          const existing = rawInputCand.judgments[key];
+          rawInputCand.judgments[key] = {
+            ...(existing ?? {}),
+            ...incoming,
+            evidence: existing?.evidence?.length ? existing.evidence : incoming.evidence,
           };
         }
         if (preScoreQual.objective_tags.length > 0) {
@@ -5295,14 +5284,17 @@ export async function runPhase2Batch(store, {
 
       // Optional Stage 5A Embedded Points ② (ReturnCauseDiagnosis) & ③ (FactoryInquiryChecklist1688):
       // Strictly non-scoring, post-bundleHash, manual-handoff-only, and disabled unless hooks are enabled.
+      const advisoryForm = {
+        form_id: formId,
+        product_label: scoredCand.label ?? inputCand.label ?? formId,
+        target_spec: scoredCand.form ?? inputCand.form ?? latestForm.spec_summary ?? formId,
+      };
       let returnCauseOut = null;
       const returnCauseInputRaw = researchOut.return_cause_diagnosis_input ?? item.return_cause_diagnosis_input ?? null;
       if (!objectiveOnly && returnCauseInputRaw && typeof returnCauseInputRaw === 'object') {
         const rcHookOpts = openai_hooks?.return_cause_diagnosis ?? {};
         const rcInput = {
-          form_id: formId,
-          product_label: scoredCand.label ?? inputCand.label ?? formId,
-          target_spec: scoredCand.form ?? inputCand.form ?? latestForm.spec_summary ?? formId,
+          ...advisoryForm,
           ...returnCauseInputRaw,
         };
         returnCauseOut = await runOptionalReturnCauseDiagnosis(rcInput, rcHookOpts);
@@ -5322,9 +5314,7 @@ export async function runPhase2Batch(store, {
       if (!objectiveOnly && shouldAttemptFactoryInquiry) {
         const inqInput = {
           ...(rawInquiryInput && typeof rawInquiryInput === 'object' ? rawInquiryInput : {}),
-          form_id: formId,
-          product_label: scoredCand.label ?? inputCand.label ?? formId,
-          target_spec: scoredCand.form ?? inputCand.form ?? latestForm.spec_summary ?? formId,
+          ...advisoryForm,
           qualification,
           queue: scoredCand.queue,
           effective_disposition: scoredCand.effective_disposition,

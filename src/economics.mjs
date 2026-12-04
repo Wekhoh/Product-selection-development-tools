@@ -3,18 +3,9 @@
  * Imports ONLY src/utils/, src/business-thresholds.mjs, src/rates/index.mjs, and src/fba-calculator.mjs.
  */
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import {
-  gcdBig,
-  toBigRat,
-  addBigRat,
-  mulBigRat,
-  divBigRat,
-  ratCmp,
-  roundBigRat,
-  monthsIn,
-  validIsoDate,
-  validIsoWindow,
-} from './utils/index.mjs';
+import { addBigRat, divBigRat, mulBigRat, ratCmp, roundBigRat, subBigRat, toBigRat } from './utils/rational.mjs';
+import { monthsInIsoWindow, storageMonthsForLedger, validIsoDate, validIsoWindow } from './utils/dates.mjs';
+import { finite, nonemptyStr as text } from './utils/objects.mjs';
 import {
   isCanonical2027OffPeakWin,
   isCanonical2027OffPeakStorageWin,
@@ -43,6 +34,7 @@ import {
   isOfficial2027ScheduleWindowValid,
   lookupVerified2027PerReturnFee,
   storageMeets2027Floor,
+  storageRates2027,
   isStructuredHeadhaulSpec,
   collectStructuredHeadhaulSpecs,
   computeHeadhaulWithA4Rules,
@@ -63,7 +55,6 @@ export const REQUIRED_COSTS = Object.freeze([
   'placement', 'storage', 'returns_processing', 'returns_disposal',
   'collection', 'other_applicable', 'recovery_credit',
 ]);
-const finite = (n) => typeof n === 'number' && Number.isFinite(n);
 const round = (n) => Math.round((n + Number.EPSILON) * 1e10) / 1e10;
 const VERIFIED_LINE_RATIONALS = new WeakMap();
 
@@ -118,85 +109,83 @@ export function resolveSharedLedgerPackage(ledger, { preferredLine = null, exter
   return { pkg: chosen, conflict: false };
 }
 
-function toDecimalParts(n) {
-  if (!finite(n)) throw new TypeError('Finite number required');
-  const [mantissa, expPart = '0'] = n.toString().toLowerCase().split('e');
-  const sign = mantissa.startsWith('-') ? -1n : 1n;
-  const [intPart, fracPart = ''] = mantissa.replace(/^[+-]/, '').split('.');
-  const digits = BigInt(intPart + fracPart);
-  const exp = Number(expPart) - fracPart.length;
-  return exp >= 0 ? { num: sign * digits * (10n ** BigInt(exp)), scale: 0 } : { num: sign * digits, scale: -exp };
-}
-
-
 /** Exact rational comparison of (net_revenue - total_cost) / net_revenue >= floor without IEEE-754 or 10-decimal drift. */
 export function ledgerMeetsMarginFloor(ledger, floor) {
   if (!ledger || ledger.margin === null || !finite(floor)) return false;
-  const p = toDecimalParts(ledger.price_usd);
-  const r = toDecimalParts(ledger.refund_fraction);
-  const f = toDecimalParts(floor);
-  const netNum = p.num * ((10n ** BigInt(r.scale)) - r.num);
-  if (netNum <= 0n) return false;
-  const lhsNum = netNum * ((10n ** BigInt(f.scale)) - f.num);
-  const lhsDen = 10n ** BigInt(p.scale + r.scale + f.scale);
+  const one = toBigRat(1);
+  const netRevenue = mulBigRat(toBigRat(ledger.price_usd), subBigRat(one, toBigRat(ledger.refund_fraction)));
+  if (netRevenue.n <= 0n) return false;
+  const maximumCost = mulBigRat(netRevenue, subBigRat(one, toBigRat(floor)));
   const excluded = new Set([...(ledger.pending_lines ?? []), ...(ledger.deferred_lines ?? [])]);
-  let costNum = 0n;
-  let costDen = 1n;
-  for (const l of (ledger.lines ?? [])) {
-    if (excluded.has(l.id)) continue;
-    const sign = l.id === 'recovery_credit' ? -1n : 1n;
-    const parts = toDecimalParts(l.amount_usd);
-    const scalePow = 10n ** BigInt(parts.scale);
-    let lNum = parts.num, lDen = scalePow;
-    // Only trust rationals verified inside calculateEconomics via the module-private WeakMap.
-    const verifiedRat = VERIFIED_LINE_RATIONALS.get(l);
-    if (verifiedRat) {
-      lNum = verifiedRat.n;
-      lDen = verifiedRat.d;
-    }
-    const n = costNum * lDen + sign * lNum * costDen;
-    const d = costDen * lDen;
-    const g = gcdBig(n, d);
-    costNum = n / g;
-    costDen = d / g;
+  let cost = toBigRat(0);
+  for (const line of ledger.lines ?? []) {
+    if (excluded.has(line.id)) continue;
+    // A serialized cost line cannot supply its own verified rational.
+    const amount = VERIFIED_LINE_RATIONALS.get(line) ?? toBigRat(line.amount_usd);
+    cost = line.id === 'recovery_credit' ? subBigRat(cost, amount) : addBigRat(cost, amount);
   }
-  return lhsNum * costDen >= costNum * lhsDen;
+  return ratCmp(cost, maximumCost) <= 0;
 }
 
-function deriveExactCnyLineRat(lineId, deriv, isR59 = false) {
+function deriveExactCnyLineRat(lineId, deriv) {
   if (!deriv || typeof deriv !== 'object' || !finite(deriv.fx) || deriv.fx <= 0) return null;
   const fxR = toBigRat(deriv.fx);
-  if (lineId === 'procurement' && finite(deriv.cny_per_unit) && deriv.cny_per_unit >= 0) {
+  if (['procurement', 'domestic_freight'].includes(lineId) && finite(deriv.cny_per_unit) && deriv.cny_per_unit >= 0) {
     return divBigRat(toBigRat(deriv.cny_per_unit), fxR);
   }
-  if (lineId === 'domestic_freight') {
-    if (finite(deriv.cny_per_unit) && deriv.cny_per_unit >= 0) {
-      return divBigRat(toBigRat(deriv.cny_per_unit), fxR);
-    }
-    if (finite(deriv.cny_total) && deriv.cny_total >= 0 && Number.isSafeInteger(deriv.order_units) && deriv.order_units >= 100) {
-      return divBigRat(toBigRat(deriv.cny_total), mulBigRat(toBigRat(deriv.order_units), fxR));
-    }
+  if (lineId === 'domestic_freight' && finite(deriv.cny_total) && deriv.cny_total >= 0 &&
+      Number.isSafeInteger(deriv.order_units) && deriv.order_units >= 100) {
+    return divBigRat(toBigRat(deriv.cny_total), mulBigRat(toBigRat(deriv.order_units), fxR));
   }
   if (lineId === 'headhaul') {
-    const hh = computeHeadhaulWithA4Rules(deriv, deriv.fx, deriv.order_units ?? null, { isR58: true, isR59 });
+    const hh = computeHeadhaulWithA4Rules(deriv, deriv.fx, deriv.order_units ?? null);
     return hh.exact_usd_rational;
   }
   return null;
 }
 
+function ledgerCouponFee(input, priceUsd, enabled = true) {
+  const campaignUnits = Number.isSafeInteger(input.coupon_campaign_units) && input.coupon_campaign_units > 0
+    ? input.coupon_campaign_units
+    : 100;
+  const includeFlatFee = input.include_coupon_campaign_flat !== false;
+  const basis = includeFlatFee
+    ? `Amazon ongoing coupon redemption fee ($5/${campaignUnits} + 2.5%)`
+    : 'Amazon ongoing coupon redemption fee (2.5% variable; $5 campaign flat excluded)';
+  const empty = { applicable: false, per_unit_usd: 0, exact_usd_rational: toBigRat(0) };
+  if (!enabled) return { campaignUnits, includeFlatFee, basis, fee: empty };
+
+  const computed = computeAmazonCouponRedemptionFee2027({
+    net_effective_price_usd: priceUsd,
+    ongoing_coupon_usd: input.ongoing_coupon_usd,
+    ongoing_coupon_pct: input.ongoing_coupon_pct,
+    coupon_redemption_share: input.coupon_redemption_share ?? 1,
+    coupon_campaign_units: campaignUnits,
+    include_campaign_flat_usd: includeFlatFee,
+  });
+  const explicit = finite(input.coupon_redemption_fee_usd) && input.coupon_redemption_fee_usd > 0
+    ? round(input.coupon_redemption_fee_usd)
+    : 0;
+  let fee = empty;
+  if (computed.applicable && computed.per_unit_usd >= explicit) {
+    fee = computed;
+  } else if (explicit > 0) {
+    fee = { applicable: true, per_unit_usd: explicit, exact_usd_rational: toBigRat(explicit) };
+  }
+  return { campaignUnits, includeFlatFee, basis, fee };
+}
+
 export function calculateEconomics(input, options = {}) {
-  const isR57Plus = true;
-  const isR58Plus = true;
   const isR59Plus = (options.profileRevision ?? 59) >= 59;
-  const pricing = isR58Plus ? resolveEffectivePricing(input) : null;
-  if (isR58Plus && !pricing.valid && (input?.list_price_usd !== undefined || input?.net_effective_price_usd !== undefined ||
+  const pricing = resolveEffectivePricing(input);
+  if (!pricing.valid && (input?.list_price_usd !== undefined || input?.net_effective_price_usd !== undefined ||
     input?.ongoing_coupon_usd !== undefined || input?.ongoing_coupon_pct !== undefined ||
     input?.prime_exclusive_discount_usd !== undefined || input?.prime_exclusive_discount_pct !== undefined ||
     input?.promo_basis_already_net === true)) {
     throw new TypeError(pricing.reason);
   }
   const { id, saleable_unit, refund_fraction: r, assumptions } = input;
-  const p = isR58Plus && pricing?.valid ? pricing.net_effective_price_usd : input.price_usd;
+  const p = pricing.valid ? pricing.net_effective_price_usd : input.price_usd;
   if (!id || !saleable_unit || !finite(p) || p <= 0 || !Array.isArray(input.lines) ||
     !Array.isArray(assumptions) || !assumptions.length) throw new TypeError('A coherent named saleable-unit scenario is required');
   const cnyDerivations = new Map();
@@ -251,15 +240,6 @@ export function calculateEconomics(input, options = {}) {
   let r58StorageInvalid = false;
   let r58FulfillmentInvalid = false;
   let r59PlacementInvalid = false;
-  const consistentNum = (values, predicate) => {
-    const present = values.filter(v => v !== undefined && v !== null);
-    if (present.length === 0) return { present: false, valid: true, value: null };
-    if (present.some(v => !predicate(v))) return { present: true, valid: false, value: null };
-    for (let i = 1; i < present.length; i++) {
-      if (present[i] !== present[0]) return { present: true, valid: false, value: null };
-    }
-    return { present: true, valid: true, value: present[0] };
-  };
   const procLineAny = map.get('procurement');
   const kitCheckAny = evaluateSingleFactoryCompleteKit({
     cost_ledger: input,
@@ -270,7 +250,8 @@ export function calculateEconomics(input, options = {}) {
     r58ProcInvalid = true;
   }
   r59KitCheck = isR59Plus || kitCheckAny.is_cross_factory_or_incomplete ? kitCheckAny : null;
-  if (isR58Plus) {
+  // Check the procurement, freight, package and FBA evidence used by this ledger.
+  {
     const procLine = procLineAny;
     const skuRes = resolveConsistentSkuLines(input, procLine);
     if (skuRes.conflict) {
@@ -296,7 +277,7 @@ export function calculateEconomics(input, options = {}) {
         if (lineId === 'headhaul' && isR59Plus) continue;
         const targetLine = map.get(lineId);
         if (!targetLine || targetLine.status === 'pending' || VERIFIED_LINE_RATIONALS.has(targetLine)) continue;
-        const derivedRat = deriveExactCnyLineRat(lineId, deriv, isR59Plus);
+        const derivedRat = deriveExactCnyLineRat(lineId, deriv);
         if (derivedRat) {
           targetLine.amount_usd = roundBigRat(derivedRat.n, derivedRat.d, 10);
           targetLine.exact_usd_rational = { num: derivedRat.n.toString(), den: derivedRat.d.toString() };
@@ -321,7 +302,6 @@ export function calculateEconomics(input, options = {}) {
           const effFx = rawHhSpec.fx ?? rawHhSpec.fx_cny_per_usd ?? input.fx_cny_per_usd ?? input.source_inputs?.fx_cny_per_usd;
           const effUnits = input.order_units ?? procLine?.order_units ?? rawHhSpec.order_units ?? null;
           const hhCalc = computeHeadhaulWithA4Rules(rawHhSpec, effFx, effUnits, {
-            isR58: true,
             isR59: true,
             steadyStateReplenishment: input.steady_state_replenishment,
           });
@@ -373,19 +353,7 @@ export function calculateEconomics(input, options = {}) {
     }
 
     const storageLine = map.get('storage');
-    const sw = input.fee_context?.storage;
-    let storageMonths = Array.isArray(options.operatingMonths) ? options.operatingMonths : [];
-    if (sw && typeof sw.from === 'string' && typeof sw.through === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(sw.from) && /^\d{4}-\d{2}-\d{2}$/.test(sw.through) && sw.from <= sw.through) {
-      const mSet = new Set();
-      let y = Number(sw.from.slice(0, 4)), m = Number(sw.from.slice(5, 7));
-      const ly = Number(sw.through.slice(0, 4)), lm = Number(sw.through.slice(5, 7));
-      while (y < ly || (y === ly && m <= lm)) {
-        mSet.add(m);
-        if (++m > 12) { m = 1; y++; }
-        if (mSet.size === 12) break;
-      }
-      storageMonths = [...mSet];
-    }
+    const storageMonths = storageMonthsForLedger(input.fee_context?.storage, options.operatingMonths);
     if (storageLine && !storageMeets2027Floor(input, storageLine, storageMonths)) {
       r58StorageInvalid = true;
     }
@@ -537,11 +505,11 @@ export function calculateEconomics(input, options = {}) {
       : null;
     const catCheck = resolveConsistentFeeCategory([retLine?.fee_basis?.fee_category, retLine?.fee_category, input.fee_category]);
     const verifiedCat = catCheck.valid && catCheck.present ? lookupVerified2027ReturnThreshold(catCheck.value) : null;
-    const threshCheck = consistentNum(
+    const threshCheck = resolveConsistentNumeric(
       [retLine?.fee_basis?.return_threshold, retLine?.return_threshold, input.return_threshold],
       v => finite(v) && v >= 0 && v < 1,
     );
-    const perRetCheck = consistentNum(
+    const perRetCheck = resolveConsistentNumeric(
       [retLine?.fee_basis?.per_return_fee_usd, retLine?.per_return_fee_usd, input.per_return_fee_usd],
       v => finite(v) && v > 0,
     );
@@ -618,31 +586,8 @@ export function calculateEconomics(input, options = {}) {
     }
   }
 
-  const couponCampaignUnits = Number.isSafeInteger(input.coupon_campaign_units) && input.coupon_campaign_units > 0
-    ? input.coupon_campaign_units
-    : 100;
-  const includeCouponCampaignFlat = input.include_coupon_campaign_flat !== false;
-  const couponBasisLabel = includeCouponCampaignFlat
-    ? `Amazon ongoing coupon redemption fee ($5/${couponCampaignUnits} + 2.5%)`
-    : 'Amazon ongoing coupon redemption fee (2.5% variable; $5 campaign flat excluded)';
-  const computedCouponFeeR59 = isR59Plus
-    ? computeAmazonCouponRedemptionFee2027({
-      net_effective_price_usd: p,
-      ongoing_coupon_usd: input.ongoing_coupon_usd,
-      ongoing_coupon_pct: input.ongoing_coupon_pct,
-      coupon_redemption_share: input.coupon_redemption_share ?? 1,
-      coupon_campaign_units: couponCampaignUnits,
-      include_campaign_flat_usd: includeCouponCampaignFlat,
-    })
-    : { applicable: false, per_unit_usd: 0, exact_usd_rational: { n: 0n, d: 1n } };
-  const explicitCouponFeeUsd = isR59Plus && finite(input.coupon_redemption_fee_usd) && input.coupon_redemption_fee_usd > 0
-    ? round(input.coupon_redemption_fee_usd)
-    : 0;
-  const couponFeeR59 = computedCouponFeeR59.applicable && computedCouponFeeR59.per_unit_usd >= explicitCouponFeeUsd
-    ? computedCouponFeeR59
-    : (explicitCouponFeeUsd > 0
-      ? { applicable: true, per_unit_usd: explicitCouponFeeUsd, exact_usd_rational: toBigRat(explicitCouponFeeUsd) }
-      : { applicable: false, per_unit_usd: 0, exact_usd_rational: { n: 0n, d: 1n } });
+  const { campaignUnits: couponCampaignUnits, includeFlatFee: includeCouponCampaignFlat,
+    basis: couponBasisLabel, fee: couponFeeR59 } = ledgerCouponFee(input, p, isR59Plus);
   let extraCouponAmazonDeductionUsd = 0;
   if (couponFeeR59.applicable && couponFeeR59.per_unit_usd > 0) {
     const otherLine = map.get('other_applicable');
@@ -718,7 +663,6 @@ export function calculateEconomics(input, options = {}) {
 
   if (options.requireFeeBasis && r != null) {
     refundComponents = netReferral({ ...input.referral_terms,
-      minimum_referral_usd: isR57Plus ? input.referral_terms?.minimum_referral_usd : 0,
       price_usd: p, refund_fraction: r });
     fraction(input.collection_rate, 'collection_rate');
     const referral = map.get('referral');
@@ -754,15 +698,13 @@ export function calculateEconomics(input, options = {}) {
     const collection = map.get('collection');
     if (collection.status === 'not_applicable' && payoutComponents.collection_usd !== 0) throw new TypeError('Collection rate contradicts a not-applicable collection line.');
     collection.amount_usd = payoutComponents.collection_usd;
-    if (isR57Plus) {
-      collection.components = [...new Set([...(Array.isArray(collection.components) ? collection.components : []), 'payment_collection'])];
-    }
+    collection.components = [...new Set([...(Array.isArray(collection.components) ? collection.components : []), 'payment_collection'])];
   }
   const validationLines = isR59Plus && cnyDerivations.has('headhaul')
     ? lines.map(l => l.id === 'headhaul' ? { ...l, cny_derivation: cnyDerivations.get('headhaul') } : l)
     : lines;
   const validation = options.requireFeeBasis
-    ? validateFeeBasis({ ...input, lines: validationLines }, { ...options, requireRegularRepeatOrder: Boolean(options.requireRegularRepeatOrder || isR57Plus) })
+    ? validateFeeBasis({ ...input, lines: validationLines }, { ...options, requireRegularRepeatOrder: true })
     : null;
   if (validation && r59PlacementInvalid && !validation.issues.some(iss => iss.line === 'placement')) {
     validation.valid = false;
@@ -785,7 +727,7 @@ export function calculateEconomics(input, options = {}) {
     if (invalid.has(key) && !pending.includes(key)) pending.push(key);
   }
   // Payout-based collection cannot remain confirmed when an Amazon deduction is unknown.
-  if ((validation || isR58Plus) && (invalid.has('context') || [...amazonDeductions, 'other_applicable'].some(key => pending.includes(key))) &&
+  if ((invalid.has('context') || [...amazonDeductions, 'other_applicable'].some(key => pending.includes(key))) &&
     !pending.includes('collection')) pending.push('collection');
   if (validation && pending.includes('collection')) payoutComponents = null;
   let known = 0;
@@ -796,11 +738,11 @@ export function calculateEconomics(input, options = {}) {
   const complete = net !== null && pending.length === 0 && !invalid.has('context');
   if ((net !== null && (!finite(net) || net <= 0)) || !finite(known)) throw new TypeError('Economic totals must remain finite with positive net revenue.');
   const cost = complete ? known : null, contribution = complete ? net - cost : null;
-  const sensitivityInvalid = isR58Plus && input.sensitivity_only !== undefined && typeof input.sensitivity_only !== 'boolean';
+  const sensitivityInvalid = input.sensitivity_only !== undefined && typeof input.sensitivity_only !== 'boolean';
   const supported = complete && input.sensitivity_only !== true && !sensitivityInvalid;
   let landedDomesticCap = null;
   let landedDomesticCapCny = null;
-  if (isR58Plus && !invalid.has('context')) {
+  if (!invalid.has('context')) {
     const nonDomesticPending = pending.filter(k => k !== 'procurement' && k !== 'domestic_freight');
     if (nonDomesticPending.length === 0) {
       let nonDomesticCost = 0;
@@ -809,7 +751,7 @@ export function calculateEconomics(input, options = {}) {
         nonDomesticCost += (key === 'recovery_credit' ? -1 : 1) * line.amount_usd;
       }
       landedDomesticCap = round(net * 0.7 - nonDomesticCost);
-      const fxCheck = consistentNum(
+      const fxCheck = resolveConsistentNumeric(
         [map.get('procurement')?.fx_cny_per_usd, input.fx_cny_per_usd, input.source_inputs?.fx_cny_per_usd],
         v => finite(v) && v > 0,
       );
@@ -820,11 +762,8 @@ export function calculateEconomics(input, options = {}) {
   }
   const domLineFinal = map.get('domestic_freight');
   const isBareGoodsLedger = Boolean(isR59Plus && domLineFinal && domLineFinal.status === 'not_applicable' && domLineFinal.amount_usd === 0);
-  const hasPricingDetails = Boolean(isR58Plus && pricing && (
-    pricing.has_ongoing_discount ||
-    input.list_price_usd !== undefined ||
-    input.net_effective_price_usd !== undefined
-  ));
+  const hasPricingDetails = pricing.has_ongoing_discount || input.list_price_usd !== undefined ||
+    input.net_effective_price_usd !== undefined;
   return { id, saleable_unit, assumptions, lines, price_usd: p, refund_fraction: r,
     ...(hasPricingDetails ? {
       list_price_usd: pricing.list_price_usd,
@@ -833,21 +772,19 @@ export function calculateEconomics(input, options = {}) {
     } : {}),
     ...(validation ? { fee_validation: validation } : {}),
     ...(options.requireFeeBasis ? { refund_components: refundComponents, payout_components: payoutComponents } : {}),
-    ...(isR58Plus ? {
-      returns_processing_components: returnsComponents,
-      landed_domestic_cap_at_30pct_usd: landedDomesticCap,
-      ...(landedDomesticCapCny !== null ? { landed_domestic_cap_at_30pct_cny: landedDomesticCapCny } : {}),
-      ...(headhaulConflictReason ? { headhaul_conflict_reason: headhaulConflictReason } : {}),
-      ...(headhaulA4Applied ? { headhaul_a4_applied: headhaulA4Applied } : {}),
-      ...(headhaulAdvisoryReplenishmentNote ? { advisory_replenishment_note: headhaulAdvisoryReplenishmentNote } : {}),
-      ...(isBareGoodsLedger ? {
-        cost_basis: 'bare_goods_1688',
-        bare_goods_disclosure: BARE_GOODS_DISCLOSURE_ZH,
-      } : {}),
-      ...(couponFeeR59.applicable && couponFeeR59.per_unit_usd > 0 ? {
-        coupon_campaign_units: couponCampaignUnits,
-        include_coupon_campaign_flat: includeCouponCampaignFlat,
-      } : {}),
+    returns_processing_components: returnsComponents,
+    landed_domestic_cap_at_30pct_usd: landedDomesticCap,
+    ...(landedDomesticCapCny !== null ? { landed_domestic_cap_at_30pct_cny: landedDomesticCapCny } : {}),
+    ...(headhaulConflictReason ? { headhaul_conflict_reason: headhaulConflictReason } : {}),
+    ...(headhaulA4Applied ? { headhaul_a4_applied: headhaulA4Applied } : {}),
+    ...(headhaulAdvisoryReplenishmentNote ? { advisory_replenishment_note: headhaulAdvisoryReplenishmentNote } : {}),
+    ...(isBareGoodsLedger ? {
+      cost_basis: 'bare_goods_1688',
+      bare_goods_disclosure: BARE_GOODS_DISCLOSURE_ZH,
+    } : {}),
+    ...(couponFeeR59.applicable && couponFeeR59.per_unit_usd > 0 ? {
+      coupon_campaign_units: couponCampaignUnits,
+      include_coupon_campaign_flat: includeCouponCampaignFlat,
     } : {}),
     ...(r59KitCheck ? { single_factory_complete_kit: r59KitCheck } : {}),
     expected_refund_usd: r == null ? null : round(p * r), net_revenue_usd: net === null ? null : round(net),
@@ -868,19 +805,14 @@ export function calculateEconomics(input, options = {}) {
 }
 
 
-const text = value => typeof value === 'string' && value.trim().length > 0;
-const isoDate = validIsoDate;
-const validWindow = validIsoWindow;
-
 function ratMatchesSupply(suppliedNum, exactRat) {
   const sRat = toBigRat(suppliedNum);
   if (ratCmp(sRat, exactRat) === 0) return true;
   // Allow only exact 10-decimal rounding or IEEE-754 double representation (|supplied - exact| <= 5e-11) when exactRat is not representable in <=10 decimals.
   const rounded10 = roundBigRat(exactRat.n, exactRat.d, 10);
   if (ratCmp(toBigRat(rounded10), exactRat) === 0) return false;
-  const diffNum = sRat.n * exactRat.d - exactRat.n * sRat.d;
-  const absDiff = diffNum < 0n ? -diffNum : diffNum;
-  return absDiff * 100000000000n <= 5n * sRat.d * exactRat.d;
+  const diff = subBigRat(sRat, exactRat);
+  return ratCmp({ n: diff.n < 0n ? -diff.n : diff.n, d: diff.d }, toBigRat(5e-11)) <= 0;
 }
 
 const STORAGE_CALC_KEYS = ['cubic_feet_per_unit', 'rate_usd_per_cuft_month', 'average_inventory_days'];
@@ -900,7 +832,6 @@ function resolveHeadhaul(headhaul, fx, orderUnits, steadyStateReplenishment = un
       : { amount_usd: null, cny_derivation: null, a4_applied: null };
   }
   return computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
-    isR58: true,
     isR59: true,
     steadyStateReplenishment,
   });
@@ -957,11 +888,11 @@ function resolveDateContextR58({ operating_period, operating_months, sales_windo
     !text(fee_context.package_ref) ||
     (fee_context.marketplace !== undefined && fee_context.marketplace !== 'US') ||
     (fee_context.currency !== undefined && fee_context.currency !== 'USD') ||
-    !['sales', 'storage', 'inbound'].every(key => validWindow(fee_context[key]))) {
+    !['sales', 'storage', 'inbound'].every(key => validIsoWindow(fee_context[key]))) {
     return { valid: false, reason: 'Revision 59 requires US/USD, package_ref, and explicit valid ISO date windows for fee_context.sales, storage, and inbound.' };
   }
   if (sales_window !== undefined && sales_window !== null) {
-    if (!validWindow(sales_window) ||
+    if (!validIsoWindow(sales_window) ||
       sales_window.from !== fee_context.sales.from || sales_window.through !== fee_context.sales.through) {
       return { valid: false, reason: 'Supplied sales_window contradicts fee_context.sales.' };
     }
@@ -977,8 +908,8 @@ function resolveDateContextR58({ operating_period, operating_months, sales_windo
   if (!canonicalR59Peak && (salesWin.through.slice(0, 4) !== year || storageWin.from.slice(0, 4) !== year || storageWin.through.slice(0, 4) !== year)) {
     return { valid: false, reason: 'Sales and storage windows must fall within one target calendar year.' };
   }
-  const salesMonths = monthsIn(salesWin);
-  const storageMonths = monthsIn(storageWin);
+  const salesMonths = monthsInIsoWindow(salesWin);
+  const storageMonths = monthsInIsoWindow(storageWin);
   const required = periodSpec.months;
   const r59OffPeakMonthsOk = Boolean(periodSpec.canonicalR59OffPeak &&
     [2, 3, 4, 5, 6, 7, 8, 9].every(m => required.includes(m)) &&
@@ -1016,10 +947,10 @@ function basisCoversWindow(basis, win, requireBoundedThrough = false, registered
     !Array.isArray(basis.evidence) || basis.evidence.length === 0 ||
     !basis.evidence.every(id => text(id) && (!registeredIds || registeredIds.has(id))) ||
     basis.marketplace !== 'US' || basis.currency !== 'USD' ||
-    !isoDate(basis.effective_from)) return false;
+    !validIsoDate(basis.effective_from)) return false;
   if (!text(expectedPackageRef) || basis.package_ref !== expectedPackageRef) return false;
-  if (!(basis.effective_through === null || isoDate(basis.effective_through))) return false;
-  if (requireBoundedThrough && !isoDate(basis.effective_through)) return false;
+  if (!(basis.effective_through === null || validIsoDate(basis.effective_through))) return false;
+  if (requireBoundedThrough && !validIsoDate(basis.effective_through)) return false;
   if (basis.effective_through && basis.effective_through < basis.effective_from) return false;
   if (lineId !== null && !isOfficial2027ScheduleWindowValid(lineId, basis, isApparel)) return false;
   if (win.from < basis.effective_from) return false;
@@ -1027,7 +958,7 @@ function basisCoversWindow(basis, win, requireBoundedThrough = false, registered
   if (basis.months !== undefined) {
     if (!Array.isArray(basis.months) || !basis.months.length ||
       basis.months.some(m => !Number.isInteger(m) || m < 1 || m > 12)) return false;
-    const effectiveMonths = monthsIn(win);
+    const effectiveMonths = monthsInIsoWindow(win);
     if (effectiveMonths.some(m => !basis.months.includes(m))) return false;
   }
   return true;
@@ -1044,9 +975,6 @@ function pkgCubicFeet(pkg) {
 }
 
 function resolveStorageUsd(storage, dateCtxR58, storageFeeBasis, registeredIds = null, expectedPackageRef = null, pkg = null, rootFlags = {}) {
-  let amount = null;
-  let ratePerCuft = null;
-  let suppliedCuft = null;
   const overCheck = rootFlags.overCheck ?? resolveConsistentBoolean([rootFlags.is_oversize, storage && typeof storage === 'object' ? storage.is_oversize : undefined, pkg?.is_oversize]);
   const dgCheck = rootFlags.dgCheck ?? resolveConsistentBoolean([rootFlags.is_dangerous_goods, storage && typeof storage === 'object' ? storage.is_dangerous_goods : undefined, pkg?.is_dangerous_goods]);
   const wtCheck = resolveConsistentPkgWeightLb(pkg);
@@ -1056,31 +984,18 @@ function resolveStorageUsd(storage, dateCtxR58, storageFeeBasis, registeredIds =
     (storage && typeof storage === 'object' && (storage.status === 'not_applicable' || storage.amount_usd === 0));
   const claimedOversize = overCheck.value === true;
   const isDg = dgCheck.value === true;
-  if (finite(storage)) {
-    amount = storage > 0 ? round(storage) : null;
-  } else if (storage && typeof storage === 'object') {
-    const hasCalcField = STORAGE_CALC_KEYS.some(key => Object.hasOwn(storage, key));
-    if (!hasCalcField) {
-      amount = finite(storage.usd_per_unit) && storage.usd_per_unit > 0 ? round(storage.usd_per_unit) : null;
-    } else if (!Object.hasOwn(storage, 'usd_per_unit')) {
-      const { cubic_feet_per_unit: cuft, rate_usd_per_cuft_month: rate, average_inventory_days: days = 45 } = storage;
-      if (finite(cuft) && cuft > 0 && finite(rate) && rate > 0 && finite(days) && days >= 45) {
-        suppliedCuft = cuft;
-        ratePerCuft = rate;
-        amount = round(cuft * rate * (days / 30));
-      }
-    }
-  }
-  if (amount === null) return null;
-  if (!dateCtxR58?.valid || badBoolFlag) return null;
-  // Revision 58 rejects unverified pre-computed scalar/usd_per_unit storage so Q4 $2.40 / off-peak $0.78 floors cannot be bypassed.
-  if (ratePerCuft === null) return null;
+  // Storage requires a package volume and an applicable published rate.
+  if (!dateCtxR58?.valid || badBoolFlag || !storage || typeof storage !== 'object' ||
+      !STORAGE_CALC_KEYS.some(key => Object.hasOwn(storage, key)) || Object.hasOwn(storage, 'usd_per_unit')) return null;
+  const { cubic_feet_per_unit: suppliedCuft, rate_usd_per_cuft_month: ratePerCuft, average_inventory_days: days = 45 } = storage;
+  if (!finite(suppliedCuft) || suppliedCuft <= 0 || !finite(ratePerCuft) || ratePerCuft <= 0 ||
+      !finite(days) || days < 45) return null;
   const computedPkgCuft = pkgCubicFeet(pkg);
-  if (computedPkgCuft !== null && suppliedCuft !== null && Math.abs(suppliedCuft - computedPkgCuft) > 1e-4) return null;
+  if (computedPkgCuft !== null && Math.abs(suppliedCuft - computedPkgCuft) > 1e-4) return null;
   const provenOversize = isProvenOversizePkg(pkg);
   if (claimedOversize && !provenOversize) return null;
   const win = dateCtxR58.storageWin;
-  const winMonths = monthsIn(win);
+  const winMonths = monthsInIsoWindow(win);
   const hasOffPeak = winMonths.some(m => m <= 9);
   const hasPeak = winMonths.some(m => m >= 10);
   if (storageFeeBasis !== undefined) {
@@ -1090,12 +1005,10 @@ function resolveStorageUsd(storage, dateCtxR58, storageFeeBasis, registeredIds =
     if (win.from < '2027-02-01') return null;
   }
   if (hasOffPeak && hasPeak) return null; // Single scalar rate cannot mix off-peak ($0.78) and peak ($2.40).
-  // Dangerous goods storage is strictly HIGHER than non-DG ($0.99/$3.63 standard, $0.78/$2.43 oversize); never bypass floor downward.
-  const peakFloor = isDg ? (provenOversize ? 2.43 : 3.63) : (provenOversize ? 1.40 : 2.40);
-  const offFloor = isDg ? (provenOversize ? 0.78 : 0.99) : (provenOversize ? 0.56 : 0.78);
+  const { off_peak: offFloor, peak: peakFloor } = storageRates2027(provenOversize, isDg);
   if (hasPeak && ratePerCuft < peakFloor) return null;
   if (hasOffPeak && ratePerCuft < offFloor) return null;
-  return amount;
+  return round(suppliedCuft * ratePerCuft * (days / 30));
 }
 
 function resolvePlacementUsd(placementUsd, dateCtxR58, placementFeeBasis, registeredIds = null, expectedPackageRef = null) {
@@ -1609,16 +1522,17 @@ export function evaluateEarlyScreen(input, options = {}) {
 
   const rightsCheck = rightsState === true ? 'fail' : rightsState === false ? 'pass' : 'rights_unsearched';
   const dateCheck = dateState === true ? 'defer' : dateState === false ? 'pass' : 'date_unverified';
+  const reasons = [];
+  if (!pricePass) reasons.push(`Matched-spec reference price USD ${price_usd} is below minimum USD ${minimum_price_usd}.`);
+  if (rightsState === true) reasons.push('Confirmed specific-design rights conflict excludes this concrete form.');
+  if (dateState === true) reasons.push('Strong holiday/date dependency is deferred in this profile.');
+  if (dateState === 'unknown') reasons.push('Strong holiday/date dependency has not been verified.');
+  if (!dateCtxR58.valid) reasons.push(dateCtxR58.reason);
 
   if (refundMissing) {
-    const reasons = [];
-    if (!pricePass) reasons.push(`Matched-spec reference price USD ${price_usd} is below minimum USD ${minimum_price_usd}.`);
-    if (rightsState === true) reasons.push('Confirmed specific-design rights conflict excludes this concrete form.');
-    if (dateState === true) reasons.push('Strong holiday/date dependency is deferred in this profile.');
-    if (dateState === 'unknown') reasons.push('Strong holiday/date dependency has not been verified.');
-    if (!dateCtxR58.valid) reasons.push(dateCtxR58.reason);
     reasons.push('Category return/refund proxy (refund_fraction) is missing.');
     const gateStatus = (!pricePass || rightsState === true) ? 'fail' : dateState === true ? 'deferred' : 'pending';
+    const freightAdvisory = buildDomesticFreightAdvisory(null, null);
     return {
       gate_status: gateStatus,
       proceed_to_21_items: false,
@@ -1628,7 +1542,7 @@ export function evaluateEarlyScreen(input, options = {}) {
       cost_basis: bareGoodsMode ? 'bare_goods_1688' : 'landed_domestic_explicit',
       ...(bareGoodsMode ? { bare_goods_disclosure: BARE_GOODS_DISCLOSURE_ZH } : {}),
       ...(advisoryDomesticFreightCny !== null ? { domestic_freight_advisory_cny_total: advisoryDomesticFreightCny } : {}),
-      ...(buildDomesticFreightAdvisory(null, null) ? { domestic_freight_advisory: buildDomesticFreightAdvisory(null, null) } : {}),
+      ...(freightAdvisory ? { domestic_freight_advisory: freightAdvisory } : {}),
       ...(headhaulRes.advisory_replenishment_note ? { advisory_replenishment_note: headhaulRes.advisory_replenishment_note } : {}),
       reasons,
       checks: {
@@ -1805,28 +1719,9 @@ export function evaluateEarlyScreen(input, options = {}) {
     }
   }
 
-  const couponCampaignUnits = Number.isSafeInteger(input.coupon_campaign_units) && input.coupon_campaign_units > 0
-    ? input.coupon_campaign_units
-    : 100;
-  const includeCouponCampaignFlat = input.include_coupon_campaign_flat !== false;
-  const couponBasisLabel = includeCouponCampaignFlat
-    ? `Amazon ongoing coupon redemption fee ($5/${couponCampaignUnits} + 2.5%)`
-    : 'Amazon ongoing coupon redemption fee (2.5% variable; $5 campaign flat excluded)';
-  const computedCouponFeeR59 = computeAmazonCouponRedemptionFee2027({
-    net_effective_price_usd: price_usd,
-    ongoing_coupon_usd,
-    ongoing_coupon_pct,
-    coupon_redemption_share: input.coupon_redemption_share ?? 1,
-    coupon_campaign_units: couponCampaignUnits,
-    include_campaign_flat_usd: includeCouponCampaignFlat,
-  });
-  const explicitCouponFeeUsd = finite(input.coupon_redemption_fee_usd) && input.coupon_redemption_fee_usd > 0
-    ? round(input.coupon_redemption_fee_usd)
-    : 0;
-  const requiredCouponFeeUsd = Math.max(
-    computedCouponFeeR59.applicable && computedCouponFeeR59.per_unit_usd > 0 ? computedCouponFeeR59.per_unit_usd : 0,
-    explicitCouponFeeUsd,
-  );
+  const { campaignUnits: couponCampaignUnits, includeFlatFee: includeCouponCampaignFlat,
+    basis: couponBasisLabel, fee: couponFee } = ledgerCouponFee(input, price_usd);
+  const requiredCouponFeeUsd = couponFee.per_unit_usd;
   const couponAlreadyInOther = Boolean(
     input.coupon_fee_already_in_other === true &&
     resolvedOtherApplicable !== null &&
@@ -1947,12 +1842,6 @@ export function evaluateEarlyScreen(input, options = {}) {
   const marginComplete = ledger.margin !== null && dateCtxR58.valid;
   const marginPass = marginComplete && ledgerMeetsMarginFloor(ledger, margin_floor);
 
-  const reasons = [];
-  if (!pricePass) reasons.push(`Matched-spec reference price USD ${price_usd} is below minimum USD ${minimum_price_usd}.`);
-  if (rightsState === true) reasons.push('Confirmed specific-design rights conflict excludes this concrete form.');
-  if (dateState === true) reasons.push('Strong holiday/date dependency is deferred in this profile.');
-  if (dateState === 'unknown') reasons.push('Strong holiday/date dependency has not been verified.');
-  if (!dateCtxR58.valid) reasons.push(dateCtxR58.reason);
   if ((!freightOnlyPromoIgnored && first_order_promotion === true) || goods_first_order_promotion === true) {
     reasons.push('First-order promotion on goods or domestic shipping cannot support repeat-order economics.');
   } else if (!goodsPromoClear || (!bareGoodsMode && !freightPromoClear)) {

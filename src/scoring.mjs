@@ -1,9 +1,13 @@
-import { canonicalJson as canonicalJsonStable } from './utils/objects.mjs';
+import { canonicalJson as canonicalJsonStable, finite as number, nonemptyStr as text, normalizeQueryKey } from './utils/objects.mjs';
+import { monthsInIsoWindow, validIsoWindow } from './utils/dates.mjs';
+import {
+  addBigRat as ratAdd, divBigRat as ratDiv, mulBigRat as ratMul, normBigRat as rat,
+  ratCmp, ratMax, ratMin, ratToNumber, subBigRat as ratSub, toBigRat as ratFromNumber,
+} from './utils/rational.mjs';
 import { applySelectionHold, factoryMarginScreen } from './selection-holds.mjs';
 // Offline trial calculations, with revision-50 replay. Importing performs no I/O.
 import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews, toUsSiteCalendarDate, calendarDayDiff } from './observations.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
-import { normalizeQueryKey } from './utils/objects.mjs';
 import { calculateEconomics, ledgerMeetsMarginFloor, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
 import {
   resolveEffectivePricing,
@@ -29,8 +33,6 @@ const EXPECTED_ITEMS = [
 const EXPECTED_GROUPS = ['profit', 'suggested_bid_pressure', 'niche_demand', 'market_entry',
   'normal_newcomer', 'need_fit', 'product_risk_and_operations', 'rights_and_requirements'];
 
-const text = value => typeof value === 'string' && value.trim().length > 0;
-const number = value => typeof value === 'number' && Number.isFinite(value);
 const addRanges = (a, b) => [a[0] + b[0], a[1] + b[1]];
 const span = values => [Math.min(...values), Math.max(...values)];
 const point = range => range[0] === range[1] ? range[0] : null;
@@ -46,52 +48,6 @@ const median = values => {
   return sorted.length % 2 ? sorted[middle] : sorted[middle - 1] / 2 + sorted[middle] / 2;
 };
 
-// Exact BigInt rational arithmetic for Revision 58 Q31 (zero IEEE-754 drift in sorting, ties, and greedy F(S)).
-function gcdBig(a, b) {
-  let x = a < 0n ? -a : a;
-  let y = b < 0n ? -b : b;
-  while (y !== 0n) { const t = x % y; x = y; y = t; }
-  return x;
-}
-function rat(n, d = 1n) {
-  if (d === 0n) throw new RangeError('Zero denominator in rational arithmetic.');
-  if (n === 0n) return { n: 0n, d: 1n };
-  const sign = d < 0n ? -1n : 1n;
-  const nn = sign * n;
-  const dd = sign * d;
-  const g = gcdBig(nn, dd);
-  return { n: nn / g, d: dd / g };
-}
-function ratFromNumber(value) {
-  if (!number(value)) throw new TypeError('Finite number required for rational conversion.');
-  const [mantissa, expPart = '0'] = value.toString().toLowerCase().split('e');
-  const sign = mantissa.startsWith('-') ? -1n : 1n;
-  const [intPart, fracPart = ''] = mantissa.replace(/^[+-]/, '').split('.');
-  const digits = BigInt(intPart + fracPart);
-  const exp = Number(expPart) - fracPart.length;
-  return exp >= 0 ? rat(sign * digits * (10n ** BigInt(exp)), 1n) : rat(sign * digits, 10n ** BigInt(-exp));
-}
-const ratAdd = (a, b) => rat(a.n * b.d + b.n * a.d, a.d * b.d);
-const ratSub = (a, b) => rat(a.n * b.d - b.n * a.d, a.d * b.d);
-const ratMul = (a, b) => rat(a.n * b.n, a.d * b.d);
-const ratDiv = (a, b) => rat(a.n * b.d, a.d * b.n);
-const ratCmp = (a, b) => {
-  const lhs = a.n * b.d;
-  const rhs = b.n * a.d;
-  return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
-};
-const ratMin = (a, b) => ratCmp(a, b) <= 0 ? a : b;
-const ratMax = (a, b) => ratCmp(a, b) >= 0 ? a : b;
-function ratToNumber(r) {
-  if (r.n === 0n) return 0;
-  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
-  const absN = r.n < 0n ? -r.n : r.n;
-  if (absN <= maxSafe && r.d <= maxSafe) return Number(r.n) / Number(r.d);
-  // Scale to 18 decimal places before converting to IEEE-754 double to avoid BigInt overflow truncation.
-  const scale = 10n ** 18n;
-  const scaled = (r.n * scale) / r.d;
-  return Number(scaled) / 1e18;
-}
 function medianRat(values) {
   const sorted = values.map(ratFromNumber).sort(ratCmp);
   const mid = Math.floor(sorted.length / 2);
@@ -3010,23 +2966,6 @@ function isPrimaryOffPeakMonthsList(months) {
     return true;
   }
   return months.length === PRIMARY_OFF_PEAK_MONTHS_R59.length && PRIMARY_OFF_PEAK_MONTHS_R59.every(m => months.includes(m));
-}
-
-function validIsoWindow(w) {
-  return Boolean(w && validDate(w.from) && validDate(w.through) && w.from <= w.through);
-}
-
-function monthsInIsoWindow(w) {
-  if (!validIsoWindow(w)) return [];
-  const res = new Set();
-  let y = Number(w.from.slice(0, 4)), m = Number(w.from.slice(5, 7));
-  const ly = Number(w.through.slice(0, 4)), lm = Number(w.through.slice(5, 7));
-  while (y < ly || (y === ly && m <= lm)) {
-    res.add(m);
-    if (++m > 12) { m = 1; y++; }
-    if (res.size === 12) break;
-  }
-  return [...res].sort((a, b) => a - b);
 }
 
 function coversPrimaryOffPeakScenario(scenario) {

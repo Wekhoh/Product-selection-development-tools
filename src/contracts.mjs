@@ -8,7 +8,7 @@ import { sha256Hex } from './utils/objects.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { validEvidenceDate } from './observations.mjs';
 import { computeOrderPlan, saleableSetCoverageIssues } from './fba-calculator.mjs';
-import { toBigRat, addBigRat, mulBigRat, roundBigRat, ratCmp } from './fba-calculator.mjs';
+import { toBigRat, addBigRat, mulBigRat, roundBigRat, ratCmp } from './utils/rational.mjs';
 
 export const ALLOWED_DISPOSITIONS = Object.freeze([
   'product',

@@ -30,7 +30,7 @@ const RESIDUAL_R50_R58_MAX = 0;
 // Ratchet rule: new issue-*/batch-*/stage*/r59-* files anywhere under test/ are forbidden.
 const CHRONICLE_TEST_ALLOWLIST = new Set();
 
-// Duplicate utility declarations in src/ outside src/utils/ (and src/contracts.mjs for assertNonemptyString): 0 allowed.
+// Shared utility declarations belong in their canonical modules; no duplicate declarations are grandfathered.
 const DUPLICATE_UTIL_ALLOWLIST = new Set();
 
 // Per-file ceiling of duplicate email redaction regexes in src/ outside src/contracts.mjs: 0 allowed.
@@ -599,7 +599,13 @@ test('hygiene rule 4 (negative & boundary): forbids new issue-/batch-/stage/r59-
 // --- Rule 5: Duplicate utility definitions & email regex ratchets in src/ ---
 
 const DUPLICATE_UTIL_DECL_RE =
-  /\b(?:function|const|let|var)\s+(isPlainObject|assertPlainObject|assertNonemptyString|deepFreeze|generatePiiSafeUuid|canonicalJson|sha256Hex)\b/g;
+  /\b(?:function|const|let|var)\s+(isPlainObject|assertPlainObject|assertNonemptyString|deepFreeze|generatePiiSafeUuid|canonicalJson|sha256Hex|gcdBig|validIsoWindow|monthsInIsoWindow)\b/g;
+
+const MATH_AND_DATE_HOMES = {
+  gcdBig: 'utils/rational.mjs',
+  validIsoWindow: 'utils/dates.mjs',
+  monthsInIsoWindow: 'utils/dates.mjs',
+};
 
 const REGEX_PREV_KEYWORDS = new Set([
   'return', 'case', 'throw', 'in', 'of', 'typeof', 'delete', 'void', 'await', 'yield', 'else',
@@ -794,10 +800,11 @@ function scanDuplicateUtils(srcDir) {
   const pairs = [];
   for (const file of files) {
     const rel = toPosixRel(srcDir, file);
-    if (rel.startsWith('utils/')) continue;
     const { codeWithoutCommentsOrStrings } = scanJsLexical(readFileSync(file, 'utf8'));
     for (const match of codeWithoutCommentsOrStrings.matchAll(DUPLICATE_UTIL_DECL_RE)) {
       const symbol = match[1];
+      const canonicalHome = MATH_AND_DATE_HOMES[symbol];
+      if (rel.startsWith('utils/') && (!canonicalHome || rel === canonicalHome)) continue;
       if (rel === 'contracts.mjs' && symbol === 'assertNonemptyString') continue;
       pairs.push(`${rel}:${symbol}`);
     }
@@ -814,7 +821,7 @@ function assertDuplicateUtilsRatchet(srcDir, allowlist = DUPLICATE_UTIL_ALLOWLIS
   assert.deepEqual(
     unexpected,
     [],
-    `Unexpected duplicate utility declaration(s) outside src/utils/ (import shared helpers instead): ${unexpected.join(', ')}`,
+    `Unexpected duplicate utility declaration(s) outside their canonical modules: ${unexpected.join(', ')}`,
   );
   assert.deepEqual(
     stale,
@@ -929,6 +936,13 @@ test('hygiene rule 5 (negative & boundary): catches new duplicate utils and emai
       /Unexpected duplicate utility declaration.*bad-util\.mjs:isPlainObject/,
     );
     rmSync(badUtil);
+
+    const duplicateMath = join(dir, 'utils', 'duplicate.mjs');
+    writeFileSync(duplicateMath, 'function gcdBig() {}\nconst validIsoWindow = () => true;\nfunction monthsInIsoWindow() {}\n');
+    assert.deepEqual(scanDuplicateUtils(dir), [
+      'utils/duplicate.mjs:gcdBig', 'utils/duplicate.mjs:monthsInIsoWindow', 'utils/duplicate.mjs:validIsoWindow',
+    ]);
+    rmSync(duplicateMath);
 
     const badStr = join(dir, 'bad-str.mjs');
     writeFileSync(badStr, 'const assertNonemptyString = v => v;\n', 'utf8');

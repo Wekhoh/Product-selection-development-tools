@@ -17,7 +17,6 @@ import {
   lookupBulkyPackagingServiceFee2027,
   validateGuestRevcalReadback,
   computeMatchedPeerMedianPackage,
-  checkMatureBandMarginFeasibility2027,
   estimateGate1A2027,
   solveMinPriceForMargin2027,
 } from '../src/fba-calculator.mjs';
@@ -46,7 +45,7 @@ import {
 } from '../src/openai/workflow-tasks.mjs';
 import { DEFAULT_SYNC_TIMEOUT_MS } from '../src/openai/client.mjs';
 
-test('Seam 1: all 36 official US FBA return thresholds, 2027 Bulky 4 tiers, Guest revcalpublic anti-429 guard, peer median pkg, and $50.00 interior cliff check', () => {
+test('Seam 1: all 36 official US FBA return thresholds, 2027 Bulky 4 tiers, Guest revcalpublic anti-429 guard, and peer median pkg', () => {
   // 1) All 36 official US FBA return categories + common aliases
   const requiredOfficial = {
     '3D Printers': 0.06,
@@ -228,36 +227,6 @@ test('Seam 1: all 36 official US FBA return thresholds, 2027 Bulky 4 tiers, Gues
   assert.equal(peerMedian.median_pkg.unit_weight_lb, 4.2);
   assert.equal(peerMedian.supplier_cliff_crossed, true);
   assert.equal(peerMedian.sample_warning_tag, '拿样必测彩盒压线预警');
-
-  // 5) $50.00 FBA cliff interior feasibility: [$49.99, $50.01] where $49.99 and $50.01 both < 30% but $50.00 >= 30%
-  const cliffBase = {
-    pkg: { length_in: 14, width_in: 10, height_in: 4, unit_weight_lb: 2.0 },
-    fx_cny_per_usd: 7.2,
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-    headhaul_usd: 2.5,
-    collection_rate: 0.005,
-    other_applicable_usd: 0,
-    sales_window: { from: '2027-02-01', through: '2027-09-30' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-15', through: '2027-01-15' },
-  };
-  const capAt50 = estimateGate1A2027({ ...cliffBase, price_usd: 50.00 }).landed_domestic_cap_usd;
-  const capAt4999 = estimateGate1A2027({ ...cliffBase, price_usd: 49.99 }).landed_domestic_cap_usd;
-  const capAt5001 = estimateGate1A2027({ ...cliffBase, price_usd: 50.01 }).landed_domestic_cap_usd;
-  // Pick landed cost strictly below $50.00 cap, but strictly above $49.99 and $50.01 caps!
-  const midLandedUsd = (Math.max(capAt4999, capAt5001) + capAt50) / 2;
-  assert.ok(capAt50 > capAt4999 && capAt50 > capAt5001);
-  const check = checkMatureBandMarginFeasibility2027({
-    ...cliffBase,
-    min_mature_price_usd: 49.99,
-    max_mature_price_usd: 50.01,
-    landed_domestic_usd: midLandedUsd,
-  });
-  assert.equal(check.any_ge_floor, true);
-  assert.equal(check.best_price_usd, 50.00);
 });
 
 test('Seam 2: 3-tier target_child_units, parent sales dedup, category return fallback, Google Trends weekly check, sub-form split, dual price bands, and keyword-primary + social-auxiliary discovery', () => {

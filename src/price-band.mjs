@@ -10,7 +10,8 @@
  */
 import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { classifySizeTier2027, estimateGate1A2027, toBigRat } from './fba-calculator.mjs';
+import { classifySizeTier2027, estimateGate1A2027 } from './fba-calculator.mjs';
+import { toBigRat } from './utils/rational.mjs';
 import { calendarDaysBetweenIso, validIsoDate } from './utils/dates.mjs';
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
