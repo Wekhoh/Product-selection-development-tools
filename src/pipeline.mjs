@@ -1,7 +1,7 @@
 import { crossingObjectiveInputs } from './selection-holds.mjs';
+import { runPackedSpecMatches } from './openai/peer-spec-matches.mjs';
 import { factorySearchState, isQuoteBareGoods } from './sourcing-factories.mjs';
 import { applyPeerComparabilityRulings } from './peer-comparability-rulings.mjs';
-export { applyPeerComparabilityRulings };
 import {
   BARE_GOODS_DISCLOSURE_ZH,
   BUSINESS_THRESHOLDS,
@@ -45,7 +45,7 @@ import {
   assertNoRawPii,
   containsSecretToken,
   detectRawPii,
-  sanitizeDiagnosticText, serializeRedactedResultBytes,
+  sanitizeDiagnosticText, scrubLocalUserPaths, serializeRedactedResultBytes,
   validateSpecMatcherOutput,
   validatePainPointAndRubricJudgeOutput,
 } from './contracts.mjs';
@@ -80,6 +80,8 @@ import {
 } from './openai/index.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { workflowProgressDiagnostic } from './openai/background.mjs';
+import { workflowLogicalRequestId } from './openai/idempotent-executor.mjs';
+import { workflowFactDigest } from './adapters/task-receipt.mjs';
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
@@ -3364,6 +3366,7 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
     };
   }
 
+  const sourceInputSha = sha256Hex(canonicalJson(taskInput));
   let resp;
   try {
     resp = typeof responseExecutor === 'function'
@@ -3431,11 +3434,19 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
 
   try {
     const parsed = parseWorkflowTaskResult(taskName, resp, prepared.input);
+    const accountScope = policy.accountScope ?? policy.account_scope ?? client?.defaultAccountScope ?? 'openai-default';
+    const requestId = resp.logical_request_id ?? workflowLogicalRequestId(prepared.task, prepared.input, builtRequest, accountScope);
     return {
       status: 'ready',
       execution_status: 'completed',
       content_status: 'usable',
       task: taskName,
+      workflow_request_id: requestId,
+      account_scope: accountScope,
+      workflow_fact_sha256: workflowFactDigest({
+        task: prepared.task, accountScope, inputSha256: sourceInputSha, requestId, model: builtRequest.model, result: parsed,
+      }),
+      model: builtRequest.model,
       attempt_id: resp?.attempt_id ?? null,
       usage_cost_micros: resp?.usage_cost_micros ?? null,
       ...workflowProgressDiagnostic(resp),
@@ -3476,6 +3487,7 @@ export function runOptionalSocialBridge(input, options = {}) {
 }
 
 export function runOptionalSpecMatcher(input, options = {}) {
+  if (Array.isArray(input)) return runPackedSpecMatches(input, runOptionalTerraWorkflowTask, options);
   return runOptionalTerraWorkflowTask('spec-matcher', input, options);
 }
 
@@ -4157,9 +4169,21 @@ export function attachCandidateEvidenceReview(
     return staleMarker;
   }
 
+  // The signed original contains every citation even when a historical public
+  // envelope collapsed multiple private source paths to the same placeholder.
+  const receiptCheck = expectedCandId ? verifySavedCodexReceipt(reviewEnvelope, {
+    receiptStoreDir,
+    allowTestDouble: allowTestDoubleReceipt === true,
+    expectedCandidateId: expectedCandId,
+    expectedFormSpecSha256: expectedSpecSha,
+    expectedPacketSha256: frozen.packet_sha256,
+    expectedAttachmentSha256s: Array.isArray(effectiveAttachmentShas) ? effectiveAttachmentShas : boundAttShas,
+  }) : null;
+
   let validated;
   try {
-    validated = validateEvidenceReviewOutput(frozen, reviewEnvelope.review ?? reviewEnvelope);
+    const review = receiptCheck?.verified ? receiptCheck.raw_review : (reviewEnvelope.review ?? reviewEnvelope);
+    validated = scrubLocalUserPaths(validateEvidenceReviewOutput(frozen, review));
   } catch (valErr) {
     const invalidMarker = {
       status: 'unavailable',
@@ -4195,16 +4219,6 @@ export function attachCandidateEvidenceReview(
     candidate.evidence_review = missingCandMarker;
     return missingCandMarker;
   }
-
-  // P1-16: Verify saved Codex execution receipt on disk before granting `validated_envelope: true` (`已复核`)!
-  const receiptCheck = verifySavedCodexReceipt(reviewEnvelope, {
-    receiptStoreDir,
-    allowTestDouble: allowTestDoubleReceipt === true,
-    expectedCandidateId: expectedCandId,
-    expectedFormSpecSha256: expectedSpecSha,
-    expectedPacketSha256: frozen.packet_sha256,
-    expectedAttachmentSha256s: Array.isArray(effectiveAttachmentShas) ? effectiveAttachmentShas : boundAttShas,
-  });
 
   if (!receiptCheck.verified) {
     const effortStr = typeof (reviewEnvelope.reasoning_effort ?? reviewEnvelope.effort) === 'string'
@@ -4254,11 +4268,13 @@ export function attachCandidateEvidenceReview(
     schema_version: EVIDENCE_REVIEW_SCHEMA_VERSION,
     review_id: frozen.review_id,
     packet_sha256: frozen.packet_sha256,
+    ...(frozen.economics_sha256 ? { economics_sha256: frozen.economics_sha256 } : {}),
     attachment_sha256s: [...receiptCheck.attachment_sha256s],
     candidate_id: expectedCandId,
     ...(expectedSpecSha ? { form_spec_sha256: expectedSpecSha } : {}),
     reviewer_label: receiptCheck.reviewer_label,
     model: receiptCheck.model,
+    effective_model: receiptCheck.effective_model,
     reasoning_effort: receiptCheck.reasoning_effort,
     disposition_counts: validated.disposition_counts,
     review: validated.review,
@@ -4565,6 +4581,7 @@ export async function runPhase2Batch(store, {
   profile,
   sourcing_executor = null,
   deep_research_executor = null,
+  preliminary_only = false,
   fee_table_snapshot = null,
   as_of_date = new Date().toISOString().slice(0, 10),
   openai_hooks = null,
@@ -4760,6 +4777,7 @@ export async function runPhase2Batch(store, {
       const decision = store.getCalibrationTrackingForForm(formId, entry.expected_spec_version);
       const ownerSelected = decision?.owner_decision_source === 'owner_confirmed' &&
         ['keep', 'sample_check'].includes(decision.owner_decision) && decision.system_verdict === 'crossing_30pct_interval';
+      entry.ownerSelectedCrossing = ownerSelected;
       g1b = await runGate1BForForm(store, {
         form_id: formId,
         sourcing_executor: item.sourcing_executor ?? sourcing_executor,
@@ -4851,6 +4869,7 @@ export async function runPhase2Batch(store, {
     const objectiveOnly = !g1b.proceed_to_gate2_3 && g1b.objective_score_ready === true;
     if (g1b.proceed_to_gate2_3 || objectiveOnly) {
       readyForGate23.push({
+        ownerSelectedCrossing: entry.ownerSelectedCrossing === true,
         objectiveGate: objectiveOnly ? g1b : null,
         item,
         form_id: formId,
@@ -4867,6 +4886,11 @@ export async function runPhase2Batch(store, {
 
   // Stage 3: Gate 2/3 guarded deep research + scoring + immutable evaluations (isolated per form!).
   for (const entry of readyForGate23) {
+    if (preliminary_only) {
+      report.gate2_3.push({ form_id: entry.form_id, status: 'awaiting_source_receipts',
+        reason: '初筛完成，等待当前规格的原始回执包再计算正式选品结果。', attempt_ids: [] });
+      continue;
+    }
     const { item, form_id: formId, quote_id: quoteId, quote_ids: requiredQuoteIds = [], expected_spec_version: expectedSpecVersion } = entry;
     const form = store.getCandidateForm(formId);
     const quote = quoteId ? store.getQuoteById(quoteId) : null;
@@ -5294,10 +5318,11 @@ export async function runPhase2Batch(store, {
       const rawInquiryInput = researchOut.factory_inquiry_input ?? item.factory_inquiry_input ?? null;
       const shouldAttemptFactoryInquiry = Boolean(
         rawInquiryInput ||
-        (inqHookOpts.enabled === true && (qualification?.counts_toward_target === true || item.allow_on_demand_pending === true)),
+        (inqHookOpts.enabled === true && (qualification?.counts_toward_target === true || entry.ownerSelectedCrossing === true)),
       );
       if (!objectiveOnly && shouldAttemptFactoryInquiry) {
         const inqInput = {
+          ...(rawInquiryInput && typeof rawInquiryInput === 'object' ? rawInquiryInput : {}),
           form_id: formId,
           product_label: scoredCand.label ?? inputCand.label ?? formId,
           target_spec: scoredCand.form ?? inputCand.form ?? latestForm.spec_summary ?? formId,
@@ -5308,8 +5333,7 @@ export async function runPhase2Batch(store, {
           sample_check_items: Array.isArray(scoredCand.sample_check_items) ? scoredCand.sample_check_items : [],
           packaging_redesign_shortlist: scoredResult.packaging_redesign_shortlist ?? inputCand.packaging_redesign_shortlist ?? null,
           ...(inputCand.return_cause_diagnosis ? { return_cause_diagnosis: inputCand.return_cause_diagnosis } : {}),
-          ...(item.allow_on_demand_pending === true ? { allow_on_demand_pending: true } : {}),
-          ...(rawInquiryInput && typeof rawInquiryInput === 'object' ? rawInquiryInput : {}),
+          allow_on_demand_pending: entry.ownerSelectedCrossing === true,
         };
         const inqEligibility = resolveFactoryInquiryEligibility(inqInput);
         if (inqEligibility.eligible) {

@@ -52,6 +52,30 @@ import {
 const r59Profile = loadR59Profile();
 const syntheticFixture = loadSyntheticBatch();
 
+test('a discounted checkout cannot supply an unobserved routine coupon price to raw provenance', () => {
+  withTempDir('mixed-spot-offer-', dir => {
+    const asin = 'B0SYNPEER1';
+    const listing = { asin, price: 60, coupon: '10%', net_price_usd: 30,
+      availableDate: '2023-01-01', monthlySales: 100, fulfillment: 'FBA' };
+    const history = makeDatedKeepaReceipt({ asin, priceUsd: 52 });
+    delete history.keepa_trend.series.couponHistory;
+    const day = history.keepa_trend.ts.at(-1);
+    const [peer] = analyzeMainstreamPriceBand([{ ...listing, ...history }], { as_of_date: day }).mainstream_pool;
+    assert.deepEqual([peer.observed_checkout_net_price_usd, peer.net_price_usd], [30, 52]);
+
+    const files = ['offer.json', 'history.json'];
+    writeFileSync(join(dir, files[0]), JSON.stringify(listing));
+    writeFileSync(join(dir, files[1]), JSON.stringify(history));
+    const candidate = loadSyntheticBatch().candidates[0];
+    candidate.screening.reference_price_usd = { value: 46.8, matched_spec: true, target_variant_asin: asin };
+    const scenario = candidate.economics.scenarios[0];
+    scenario.price_anchor = { value: 46.8, target_variant_asin: asin };
+    scenario.cost_ledger.price_usd = 46.8;
+    assert.throws(() => ingestTrialSpecification({ profile_revision: 59, as_of_date: day, raw_receipt_files: files,
+      candidates: [{ candidate, raw_receipt_files: files }] }, r59Profile, { baseDir: dir }), /Raw ASIN price-binding violation/);
+  });
+});
+
 test('peer sheets cover every row of a SellerSprite page and bind model tile numbers to the rendered product', async () => {
   const { preparePeerSheets } = await import('../src/cli/peer-visual-inputs.mjs');
   const items = Array.from({ length: 30 }, (_, i) => ({
@@ -196,6 +220,7 @@ test('Issue #11: isolated registry mutation of min_veterans_before_growth_supple
     cpSync(join(REPO_ROOT, 'src', 'business-thresholds.mjs'), join(tmpSrc, 'business-thresholds.mjs'));
     cpSync(join(REPO_ROOT, 'src', 'fba-calculator.mjs'), join(tmpSrc, 'fba-calculator.mjs'));
     cpSync(join(REPO_ROOT, 'src', 'price-band.mjs'), join(tmpSrc, 'price-band.mjs'));
+    cpSync(join(REPO_ROOT, 'src', 'observations.mjs'), join(tmpSrc, 'observations.mjs'));
 
     const thresholdsPath = join(tmpSrc, 'business-thresholds.mjs');
     const orig = (await import('node:fs')).readFileSync(thresholdsPath, 'utf8');
@@ -762,8 +787,15 @@ test('Batch A1 Round-1 Astra Regressions (Gate-0 & Keepa): caregiver/0-2 range, 
     asin: 'B0SYNGAP01',
     keepa_trend: { ts: ['2026-08-30', '2026-11-27'], series: { price: [49.00, 49.00] } },
   }, { as_of_date: STAGE4_AS_OF_DATE });
-  assert.equal(twoEndpointParsed.keepa_90d_steady, false);
-  assert.equal(twoEndpointParsed.regular_median_usd, null);
+  assert.equal(twoEndpointParsed.keepa_90d_steady, true);
+  assert.equal(twoEndpointParsed.regular_median_usd, 49.00);
+
+  const stockoutGapParsed = parseSellerSpriteKeepaPayload({
+    asin: 'B0SYNGAP02',
+    keepa_trend: { ts: ['2026-08-30', '2026-09-15', '2026-11-27'], series: { price: [49.00, null, 49.00] } },
+  }, { as_of_date: STAGE4_AS_OF_DATE });
+  assert.equal(stockoutGapParsed.keepa_90d_steady, false);
+  assert.equal(stockoutGapParsed.regular_median_usd, null);
 
   const missingPriceOlder = analyzeMainstreamPriceBand([
     { asin: 'B0SYNNW30A', parent_asin: 'P0SYNNW30A', title: 'Desk Tray New', fulfillment: 'FBA', price_usd: 49.00, monthly_units: 80, age_days: 30 },
@@ -777,6 +809,7 @@ test('Batch A1 Round-1 Astra Regressions (Gate-0 & Keepa): caregiver/0-2 range, 
 test('Issue #28 (Gate-0 anti-false-kill & furniture default): adult/horticulture/musical/studio/pet/automotive phrases pass while real <=12y child items stay hard-excluded, and furniture is not default-blocked', () => {
   const adultFalseKillCases = [
     { title: 'Baby Grand Piano Cover Waterproof Velvet Dust Protector', root_category: 'Musical Instruments' },
+    { title: 'Thickened Grand Piano Cover, Waterproof Baby Piano Cover', root_category: 'Musical Instruments' },
     { title: 'Nursery Plant Pots 50 Pack 4 Inch Plastic Seedling Containers', root_category: 'Patio, Lawn & Garden' },
     { title: 'Plastic Plant Nursery Trays & Seedling Grow Bags with Drainage', root_category: 'Patio, Lawn & Garden' },
     { title: 'Tree Nursery Grafting Stakes & Plant Labels 200 Pack', root_category: 'Patio, Lawn & Garden' },
@@ -798,6 +831,9 @@ test('Issue #28 (Gate-0 anti-false-kill & furniture default): adult/horticulture
 
   const realChildCases = [
     { title: 'Baby Grand Piano Toy for Toddlers Ages 1-3 with Lights' },
+    { title: 'Baby Piano Toy', root_category: 'Toys & Games' },
+    { title: 'Baby Piano Musical Keyboard', root_category: 'Toys & Games' },
+    { title: 'Baby Piano' },
     { title: 'Nursery Plant Pot Kids Gardening Toy Set for Ages 3-6' },
     { title: 'Montessori Toddler Wooden Climbing Arch' },
     { title: 'Silicone Baby Teether Toy BPA Free' },
@@ -1238,12 +1274,12 @@ test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smugg
     assert.ok(bandPkgOnly.observed_out_of_band_peers.some(p => p.asin === 'B0SYNVETPK' && p.reason_code === 'veteran_missing_keepa_steady_evidence'));
 
     const ts90 = Array.from({ length: 90 }, (_, i) => new Date(Date.UTC(2026, 7, 1 + i)).toISOString().slice(0, 10));
-    const parsed89_1 = parseSellerSpriteKeepaPayload({ asin: 'B0SYNDIP40', keepa_trend: { ts: ts90, series: { price: [...Array(89).fill(50.00), 40.00], couponHistory: Array(90).fill(null) } } }, { age_days: 450 });
+    const parsed89_1 = parseSellerSpriteKeepaPayload({ asin: 'B0SYNDIP40', keepa_trend: { ts: ts90, series: { price: [...Array(89).fill(50.00), 40.00], couponHistory: Array(90).fill(null) } } }, { as_of_date: ts90.at(-1), age_days: 450 });
     assert.equal(parsed89_1.sustained_drop_or_clearance_watch, false);
     assert.equal(parsed89_1.keepa_90d_steady, false);
 
     const keepaHeavy50 = { asin: 'B0SYNHVY50', keepa_trend: { ts: ts90, series: { price: Array(90).fill(59.00), couponHistory: Array(90).fill('50%') } } };
-    const parsedHeavy50 = parseSellerSpriteKeepaPayload(keepaHeavy50, { age_days: 450 });
+    const parsedHeavy50 = parseSellerSpriteKeepaPayload(keepaHeavy50, { as_of_date: ts90.at(-1), age_days: 450 });
     assert.equal(parsedHeavy50.continuous_heavy_coupon_90d, true);
     assert.equal(parsedHeavy50.keepa_90d_steady, false);
     assert.equal(parsedHeavy50.keepa_90d_median_usd, null);
@@ -1252,6 +1288,10 @@ test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smugg
     const bandHeavy50 = analyzeMainstreamPriceBand(mergedHeavy50Peers, { as_of_date: '2026-10-29' });
     assert.equal(bandHeavy50.mainstream_pool.length, 0);
     assert.equal(mergedHeavy50Peers[0].ongoing_coupon_pct, 0.5);
+    const judgedHeavy50 = analyzeMainstreamPriceBand(mergedHeavy50Peers, { as_of_date: '2026-10-29',
+      market_observation_result: { peer_observations: [{ asin: keepaHeavy50.asin,
+        qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true } }] } });
+    assert.equal(judgedHeavy50.mainstream_pool.length, 0, 'a 90-day coupon leaves no dated regular-price median to admit');
 
     // R3 Final Closure Keepa/coupon/range cliff
     writeFileSync(join(dir, 'r3-ss-new.json'), JSON.stringify({ code: 'OK', items: [{ asin: 'B0SYNR3N14', price: 40.00, coupon: '$13.01', availableDate: '2026-11-10', monthlySales: 150 }] }), 'utf8');
@@ -1292,7 +1332,7 @@ test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smugg
       /do not match|price-binding violation/i,
     );
 
-    const parsed2Day = parseSellerSpriteKeepaPayload({ asin: 'B0SYNR32DY', keepa_trend: { ts: ['2026-03-30', '2026-03-31'], series: { price: [59.00, 59.00] } } }, { age_days: 450 });
+    const parsed2Day = parseSellerSpriteKeepaPayload({ asin: 'B0SYNR32DY', keepa_trend: { ts: ['2026-03-30', '2026-03-31'], series: { price: [59.00, 59.00] } } }, { as_of_date: '2026-03-31', age_days: 450 });
     assert.equal(parsed2Day.keepa_90d_steady, false);
     assert.equal(parsed2Day.keepa_90d_median_usd, null);
 
@@ -1308,7 +1348,7 @@ test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smugg
       /pre-coupon list price|price-binding violation/i,
     );
 
-    const parsedBare50Usd = parseSellerSpriteKeepaPayload({ asin: 'B0SYNBARE5', keepa_trend: { ts: ts90, series: { price: Array(90).fill(59.00), couponHistory: Array(90).fill(50) } } }, { age_days: 400 });
+    const parsedBare50Usd = parseSellerSpriteKeepaPayload({ asin: 'B0SYNBARE5', keepa_trend: { ts: ts90, series: { price: Array(90).fill(59.00), couponHistory: Array(90).fill(50) } } }, { as_of_date: ts90.at(-1), age_days: 400 });
     assert.equal(parsedBare50Usd.realized_net_90d_median_usd, 9.00);
   });
 });
@@ -1417,8 +1457,9 @@ test('3-tier age priority, qualitative Keepa clearance, >=20% heavy coupon, <10 
   assert.equal(pb.mature_regular_band.veteran_cutoff_days, 365);
   assert.equal(pb.mature_regular_band.basis, 'veteran_ge_365d_plus_steady_growth_91_364d_supplement');
   assert.equal(pb.mature_regular_band.growth_supplement_used, true);
-  assert.equal(pb.mature_regular_band.peer_count, 3, 'Includes 400d veteran ($60) + 2 steady growth supplements (150d $41, 240d $68)');
+  assert.equal(pb.mature_regular_band.peer_count, 3, 'Includes the veteran and both dated growth-stage peers');
   assert.equal(pb.mature_regular_band.min_usd, 41.00);
+  assert.equal(pb.mainstream_pool.find(peer => peer.asin === 'B0SYN100D1').observed_checkout_net_price_usd, 41.00);
   assert.equal(pb.mature_regular_band.max_usd, 68.00);
   assert.equal(pb.veteran_clearance_watch.length, 1);
   assert.equal(pb.veteran_clearance_watch[0].asin, 'B0SYNVETWR');
@@ -1687,7 +1728,8 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
     },
   });
   assert.equal(emptyErrOkCal.fee_calibration_status, 'verified');
-  assert.equal(emptyErrOkCal.restrictions.hard_category_ban, false);
+  assert.equal(emptyErrOkCal.restrictions, null);
+  assert.equal(emptyErrOkCal.finalist_calibration_complete, false);
 
   const adjCentCal = extractSpApiFinalistCalibration({
     asin: 'B0SYNR3SP1',

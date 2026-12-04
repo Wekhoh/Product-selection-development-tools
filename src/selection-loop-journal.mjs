@@ -1,21 +1,221 @@
 import { resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.mjs';
 import { sanitizeDiagnosticText } from './contracts.mjs';
+import { selectionObservationWindow } from './observations.mjs';
 import { canonicalJson } from './utils/objects.mjs';
 
+export function activeSelectionClaim(store, { form_id, spec_version, spec_sha256 }) {
+  return store.db.prepare(`SELECT claim_batch_id, reservoir_id FROM reservoir_items
+    WHERE form_id=? AND (target_spec_version IS NULL OR target_spec_version=?)
+      AND (inspected_spec_sha256 IS NULL OR inspected_spec_sha256=?) AND status IN ('investigating','paused_external')`)
+    .get(form_id ?? null, spec_version ?? null, spec_sha256 ?? null);
+}
+
+export function assertBatchDispatchOpen(store, batchId) {
+  if (batchId != null) {
+    const run = store.db.prepare(`SELECT dispatch_frozen, delivery_json, target,
+      (SELECT COUNT(*) FROM selection_run_cards WHERE batch_id=r.batch_id AND gate4_delivered=1) AS approved
+      FROM selection_runs r WHERE batch_id=?`).get(batchId);
+    if (!run || run.dispatch_frozen || run.delivery_json) {
+      throw Object.assign(new Error('本批次已停止新请求。'), { code: 'SELECTION_DISPATCH_FROZEN' });
+    }
+    if (run.approved >= run.target) {
+      throw Object.assign(new Error('本批次已达到终审交付目标。'), { code: 'SELECTION_TARGET_REACHED' });
+    }
+  }
+  const pause = store.reservoir.getActivePause();
+  if (pause) {
+    throw Object.assign(new Error(pause.pause_reason ?? '实查通道已暂停。'), {
+      code: pause.status, surface_id: pause.surface_id ?? '1688',
+    });
+  }
+}
+
 export class SelectionRunJournal {
-  constructor(store, batchId, day, limit, reportDir) {
+  constructor(store, batchId, day, limit, reportDir, { startedAt, completedAt } = {}) {
     this.store = store;
     this.batchId = batchId;
     this.db = store.db;
     const directory = resolve(reportDir);
-    this.db
-      .prepare(`INSERT INTO selection_runs(batch_id, as_of_date, target, report_dir, status, updated_at)
-      VALUES(?, ?, ?, ?, 'active', ?) ON CONFLICT(batch_id) DO NOTHING`)
-      .run(batchId, day, limit, directory, store._now());
-    this.run = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id = ?').get(batchId);
-    if (this.run.as_of_date !== day || this.run.target !== limit || this.run.report_dir !== directory) {
-      throw new Error('The existing batch_id has a different as_of_date, limit or report directory.');
+    const now = store._now();
+    const previous = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id = ?').get(batchId);
+    if (previous && (previous.as_of_date !== day || previous.report_dir !== directory || limit > previous.target)) {
+      throw new Error('The existing batch has a different observation day, report directory or a lower agreed target.');
     }
+    if ((previous?.batch_started_at && startedAt && Date.parse(previous.batch_started_at) !== Date.parse(startedAt)) ||
+        (previous?.batch_completed_at && completedAt && Date.parse(previous.batch_completed_at) !== Date.parse(completedAt))) {
+      throw new Error('The resumed batch has a different observation window.');
+    }
+    const start = previous?.batch_started_at ?? startedAt ?? (day === now.slice(0, 10) ? now : day + 'T00:00:00Z');
+    // Only historical manifests without timestamps use their declared observation day.
+    // A paused live run keeps its open end even when resumed on a later calendar date.
+    const historicalDayOnly = !previous?.batch_started_at && startedAt == null && day < now.slice(0, 10);
+    const end = previous?.batch_completed_at ?? completedAt ?? (historicalDayOnly ? day + 'T23:59:59.999Z' : null);
+    selectionObservationWindow({ startedAt: start, completedAt: end ?? now, now });
+    if (!previous?.batch_started_at || (!previous.batch_completed_at && end != null)) {
+      this.db.prepare(`INSERT INTO selection_runs(batch_id, as_of_date, target, report_dir, status, updated_at, batch_started_at, batch_completed_at)
+        VALUES(?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(batch_id) DO UPDATE SET
+          batch_started_at=COALESCE(selection_runs.batch_started_at, excluded.batch_started_at),
+          batch_completed_at=COALESCE(selection_runs.batch_completed_at, excluded.batch_completed_at)`)
+        .run(batchId, day, limit, directory, now, start, end);
+    }
+    this.run = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id = ?').get(batchId);
+    this.startedAt = this.run.batch_started_at;
+    this.completedAt = this.run.batch_completed_at;
+  }
+
+  acquire({ limit, stop, takeover, context }) {
+    return this.store.runInTransaction(() => {
+      const run = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(this.batchId);
+      if (run.delivery_json || (run.status === 'publishing' && run.worker_token && !takeover)) return run;
+      const frozen = !!(run.dispatch_frozen || stop || limit < run.target);
+      if (limit > run.target) throw new Error('The batch target has already been reduced.');
+      if (run.worker_token && !takeover && !frozen) throw new Error('此批次已有人续办；status 可直读在途动作。');
+      this.token = randomUUID();
+      this.db.prepare(`UPDATE selection_runs SET target=?,dispatch_frozen=?,worker_token=?,context_json=COALESCE(context_json,?),
+        status=?,updated_at=? WHERE batch_id=?`)
+        .run(limit, Number(frozen), this.token, JSON.stringify(context), frozen ? 'closing' : 'active', this.store._now(), this.batchId);
+      this.run = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(this.batchId);
+      return this.run;
+    });
+  }
+
+  isOwner() {
+    return this.db.prepare('SELECT worker_token FROM selection_runs WHERE batch_id=?').get(this.batchId)?.worker_token === this.token;
+  }
+
+  assertOwner() {
+    if (!this.isOwner()) throw Object.assign(new Error('批次已交接给收口或恢复进程。'), { code: 'BATCH_TAKEN_OVER' });
+  }
+
+  beforeDispatch() {
+    this.assertOwner();
+    assertBatchDispatchOpen(this.store, this.batchId);
+  }
+
+  card(claim) {
+    return this.db.prepare('SELECT * FROM selection_run_cards WHERE batch_id=? AND reservoir_id=?')
+      .get(this.batchId, claim.reservoir_id);
+  }
+
+  progress(claim, nextAction, { entry, sourceDir, sourced, prequalified } = {}) {
+    if (this.token) this.assertOwner();
+    const encoded = entry == null ? null : serializeCardArtifact(this.db, entry);
+    this.store.runInTransaction(() => {
+      if (this.token) this.assertOwner();
+      this.db.prepare(`INSERT INTO selection_run_cards(batch_id,reservoir_id,next_action,entry_json,source_dir,
+        sourcing_passed,step5_prequalified,updated_at) VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(batch_id,reservoir_id) DO UPDATE SET next_action=excluded.next_action,
+        entry_json=COALESCE(excluded.entry_json,selection_run_cards.entry_json),
+        source_dir=COALESCE(excluded.source_dir,selection_run_cards.source_dir),
+        sourcing_passed=COALESCE(?,selection_run_cards.sourcing_passed),
+        step5_prequalified=COALESCE(?,selection_run_cards.step5_prequalified), updated_at=excluded.updated_at`)
+      .run(this.batchId, claim.reservoir_id, nextAction, encoded, sourceDir ?? null, Number(!!sourced),
+        Number(!!prequalified), this.store._now(), sourced == null ? null : Number(sourced),
+        prequalified == null ? null : Number(prequalified));
+    });
+  }
+
+  savedEntry(card) {
+    return card?.entry_json ? readCardArtifact(this.db, card.entry_json) : null;
+  }
+
+  nextClaim(working) {
+    return this.store.runInTransaction(() => {
+      this.assertOwner();
+      const claims = this.claims();
+      const active = claims.filter(item => ['investigating','paused_external'].includes(item.status));
+      const resume = active.find(item => !working.has(item.reservoir_id));
+      if (resume) return resume;
+      const claim = this.store.reservoir.claimNextReservoirItem(this.batchId);
+      if (claim) this.progress(claim, 'investigate');
+      return claim;
+    });
+  }
+
+  finishCard(result) {
+    if (this.token) this.assertOwner();
+    const { claim, form, review, score, gate, prepared, duplicate } = result;
+    const disposition = duplicate ? 'already_decided' : (score.effective_disposition ?? score.qualification?.mode ?? 'pending_evidence');
+    const qualifying = !duplicate && score.qualification.counts_toward_target;
+    if (qualifying && !review) throw new Error('交付名额需要本规格已核 Gate-4 回执。');
+    const publishedCard = duplicate ? { duplicate: true } : {
+      candidate: prepared.boundBatch.candidates[0],
+      notes: prepared.storedNotesByFormId.get(form.form_id) ?? [],
+      reviewFiles: prepared.reviewFilesByCandidateId.get(form.form_id) ?? [],
+      packaging: prepared.storedPackagingShortlist, rawAsins: prepared.verifiedRawAsinCount,
+      score, gate, review: review ? { reviewId: review.reviewId, receiptSha: review.receiptSha } : null,
+    };
+    const decision = serializeCardArtifact(this.db, publishedCard);
+    this.store.runInTransaction(() => {
+      if (this.token) this.assertOwner();
+      this.progress(claim, 'sealed', result.reviewCheckpoint ?? result.checkpoint);
+      if (result.reviewCheckpoint) {
+        const { reviewId, receiptSha } = result.reviewCheckpoint;
+        this.step(claim, 'Gate4', 'recalculation_required', { ref: reviewId, sha256: receiptSha });
+      } else if (review) {
+        this.step(claim, 'Gate4', 'complete', { ref: review.reviewId, sha256: review.receiptSha });
+      }
+      this.db.prepare(`UPDATE selection_run_cards SET decision_json=?,disposition=?,gate4_delivered=?
+        WHERE batch_id=? AND reservoir_id=?`).run(decision, disposition, Number(qualifying), this.batchId, claim.reservoir_id);
+      if (!duplicate && ['hard_excluded','deferred'].includes(disposition)) {
+        const ban = this.store.reservoir.productExclusionReason(form.form_id);
+        this.store.reservoir.scratchReservoirItem(claim.reservoir_id, { ...form,
+          scratch_scope: ban ? 'product_permanent' : 'spec_version_only', scratch_reason_code: ban ?? disposition });
+      } else {
+        this.db.prepare('UPDATE reservoir_items SET status=?,manual_recheck_requested=0,updated_at=? WHERE reservoir_id=?')
+          .run(qualifying ? 'promoted_qualifying' : 'parked_pending_pool', this.store._now(), claim.reservoir_id);
+      }
+    });
+  }
+
+  useUnpresentedApproval(claim) {
+    if (!claim.form_id || claim.recheck_requested) return false;
+    return this.store.runInTransaction(() => {
+      const source = this.db.prepare(`SELECT c.batch_id, r.context_json
+        FROM selection_run_cards c JOIN selection_runs r USING(batch_id)
+        WHERE c.reservoir_id=? AND c.next_action='ready_for_delivery'
+          AND json_extract(c.decision_json,'$.candidate.spec_version')=?
+          AND json_extract(c.decision_json,'$.candidate.spec_sha256')=?`)
+        .get(claim.reservoir_id, claim.target_spec_version, claim.inspected_spec_sha256);
+      if (!source || canonicalJson(JSON.parse(source.context_json).profile) !== canonicalJson(JSON.parse(this.run.context_json).profile)) {
+        return false;
+      }
+      this.assertOwner();
+      const now = this.store._now();
+      this.db.prepare(`UPDATE selection_run_cards AS current SET decision_json=prior.decision_json,
+        disposition=prior.disposition, next_action='sealed', sourcing_passed=1, step5_prequalified=1,
+        gate4_delivered=1, updated_at=? FROM selection_run_cards AS prior
+        WHERE current.batch_id=? AND current.reservoir_id=? AND prior.batch_id=? AND prior.reservoir_id=current.reservoir_id`)
+        .run(now, this.batchId, claim.reservoir_id, source.batch_id);
+      this.db.prepare("UPDATE selection_run_cards SET next_action='carried_forward',updated_at=? WHERE batch_id=? AND reservoir_id=?")
+        .run(now, source.batch_id, claim.reservoir_id);
+      this.db.prepare("UPDATE reservoir_items SET status='promoted_qualifying',updated_at=? WHERE reservoir_id=? AND claim_batch_id=?")
+        .run(now, claim.reservoir_id, this.batchId);
+      return true;
+    });
+  }
+
+  sealedCards() {
+    const outcomes = [];
+    for (const row of this.db.prepare(`SELECT r.*,c.decision_json FROM selection_run_cards c JOIN reservoir_items r USING(reservoir_id)
+      WHERE c.batch_id=? AND c.next_action='sealed' ORDER BY r.claim_sequence`).iterate(this.batchId)) {
+      const { decision_json, ...claim } = row;
+      const decision = readCardArtifact(this.db, decision_json);
+      if (decision.duplicate) continue;
+      const form = this.store.getCandidateForm(claim.form_id);
+      if (form?.spec_version !== claim.target_spec_version || form.spec_sha256 !== claim.inspected_spec_sha256) {
+        throw new Error('封存规格已变更，不能沿用原终审交付。');
+      }
+      outcomes.push({ ...decision, claim, form });
+    }
+    return outcomes;
+  }
+
+  observationWindow() {
+    const now = this.store._now();
+    return selectionObservationWindow({ startedAt: this.startedAt, completedAt: this.completedAt ?? now, now });
   }
 
   claims() {
@@ -24,21 +224,23 @@ export class SelectionRunJournal {
       .all(this.batchId);
   }
 
-  bindForm(claim, form) {
+  bindForm(claim, form, cardAsOfDate) {
     if (
       (claim.form_id != null && claim.form_id !== form.form_id) ||
-      (claim.target_spec_version != null && claim.target_spec_version !== form.spec_version)
+      (claim.target_spec_version != null && claim.target_spec_version !== form.spec_version) ||
+      (claim.inspected_spec_sha256 != null && claim.inspected_spec_sha256 !== form.spec_sha256)
     ) {
       throw new Error('Investigation and claimed reservoir specification differ.');
     }
     this.db
-      .prepare(`UPDATE reservoir_items SET form_id = ?, target_spec_version = ?, inspected_spec_sha256 = ?
+      .prepare(`UPDATE reservoir_items SET form_id = ?, target_spec_version = ?, inspected_spec_sha256 = ?, card_as_of_date = ?
       WHERE reservoir_id = ? AND claim_batch_id = ?`)
-      .run(form.form_id, form.spec_version, form.spec_sha256, claim.reservoir_id, this.batchId);
+      .run(form.form_id, form.spec_version, form.spec_sha256, cardAsOfDate, claim.reservoir_id, this.batchId);
     Object.assign(claim, {
       form_id: form.form_id,
       target_spec_version: form.spec_version,
       inspected_spec_sha256: form.spec_sha256,
+      card_as_of_date: cardAsOfDate,
     });
   }
 
@@ -72,14 +274,14 @@ export class SelectionRunJournal {
         .run(waveId, pending.wave_id, this.batchId);
     }
     const prior = this.db.prepare('SELECT batch_id,status FROM discovery_waves WHERE wave_id=?').get(waveId);
-    if (prior && (prior.batch_id !== this.batchId || prior.status !== 'paused_error')) {
+    if (prior && (prior.batch_id !== this.batchId || !['active','paused_error'].includes(prior.status))) {
       throw new Error('The next discovery wave must use a fresh wave_id.');
     }
   }
 
   saveWave(waveId, status, { plans = [], outcomes = {}, plannerAttempt = null } = {}) {
     const previous = this.db.prepare('SELECT batch_id,status FROM discovery_waves WHERE wave_id = ?').get(waveId);
-    if (previous && (previous.batch_id !== this.batchId || previous.status !== 'paused_error')) {
+    if (previous && (previous.batch_id !== this.batchId || !['active','paused_error'].includes(previous.status))) {
       throw new Error('A completed discovery wave or a wave from another batch cannot be overwritten.');
     }
     const now = this.store._now();
@@ -97,29 +299,37 @@ export class SelectionRunJournal {
         canonicalJson(outcomes),
         status,
         now,
-        status === 'paused_error' ? null : now,
+        ['active','paused_error'].includes(status) ? null : now,
       );
   }
 
-  pause({ claim, stepId, waveId }, error) {
+  pause({ claim, stepId: activeStep, waveId, publishOutcome }, error) {
     const surface = error.surface_id;
     const isSurfacePause =
       surface === 'sp_api'
         ? error.code === 'SP_API_UNAVAILABLE_PAUSED'
         : ['1688', 'reddit', 'pinterest', 'etsy'].includes(surface) &&
           ['CAPTCHA_PAUSED', 'LOGIN_EXPIRED_PAUSED'].includes(error.code);
-    const checkpoint = {
-      step_id: stepId,
-      form_id: claim?.form_id ?? null,
-      spec_version: claim?.target_spec_version ?? null,
-      reservoir_id: claim?.reservoir_id ?? null,
-      wave_id: waveId ?? null,
-      code: isSurfacePause ? error.code : 'EVIDENCE_OR_TOOL_ERROR',
-      reason: sanitizeDiagnosticText(String(error.message || error)),
-      ...(isSurfacePause ? { surface_id: surface } : {}),
-    };
-    this.store.runInTransaction(() => {
-      this.step(claim, stepId, 'paused');
+    return this.store.runInTransaction(() => {
+      if (this.token) this.assertOwner();
+      const current = claim && this.db.prepare(`SELECT r.form_id,r.target_spec_version,r.status,c.next_action
+        FROM reservoir_items r LEFT JOIN selection_run_cards c ON c.reservoir_id=r.reservoir_id AND c.batch_id=r.claim_batch_id
+        WHERE r.reservoir_id=? AND r.claim_batch_id=?`).get(claim.reservoir_id, this.batchId);
+      const stepId = error.step_id ?? current?.next_action ?? activeStep;
+      const checkpoint = {
+        step_id: stepId, form_id: current?.form_id ?? null, spec_version: current?.target_spec_version ?? null,
+        reservoir_id: claim?.reservoir_id ?? null, wave_id: waveId ?? null,
+        code: isSurfacePause ? error.code : 'EVIDENCE_OR_TOOL_ERROR',
+        reason: sanitizeDiagnosticText(String(error.message || error)),
+        ...(isSurfacePause ? { surface_id: surface } : {}),
+        ...(publishOutcome ? { publish_outcome: publishOutcome } : {}),
+      };
+      if (current && ['investigating', 'paused_external'].includes(current.status)) {
+        this.step(current, stepId, 'paused');
+        if (current.next_action !== stepId) this.progress(claim, stepId);
+        this.db.prepare("UPDATE reservoir_items SET status='paused_external' WHERE reservoir_id=? AND claim_batch_id=?")
+          .run(claim.reservoir_id, this.batchId);
+      }
       if (isSurfacePause) {
         this.db
           .prepare(`INSERT INTO surface_pause_state(surface_id,status,paused_form_id,pause_reason,updated_at)
@@ -127,22 +337,48 @@ export class SelectionRunJournal {
           pause_reason=excluded.pause_reason, updated_at=excluded.updated_at`)
           .run(surface, error.code, checkpoint.form_id, checkpoint.reason, this.store._now());
       }
-      if (claim)
-        this.db
-          .prepare("UPDATE reservoir_items SET status='paused_external' WHERE reservoir_id=? AND claim_batch_id=?")
-          .run(claim.reservoir_id, this.batchId);
       this.db
-        .prepare("UPDATE selection_runs SET status='paused', checkpoint_json=?, updated_at=? WHERE batch_id=?")
+        .prepare("UPDATE selection_runs SET status='paused', worker_token=NULL, checkpoint_json=?, updated_at=? WHERE batch_id=?")
         .run(canonicalJson(checkpoint), this.store._now(), this.batchId);
+      return { status: 'paused', batch_id: this.batchId, checkpoint };
     });
-    return { status: 'paused', batch_id: this.batchId, checkpoint };
   }
 
-  complete(outcome) {
+  unfinishedAtStop() {
+    return this.db.prepare(`SELECT r.reservoir_id, r.form_id, r.target_spec_version AS spec_version,
+      COALESCE(c.next_action,'investigate') AS next_action,
+      CASE WHEN r.form_id IS NOT NULL OR EXISTS
+        (SELECT 1 FROM selection_card_attempts a WHERE a.batch_id=r.claim_batch_id AND a.reservoir_id=r.reservoir_id)
+        THEN 'parked_pending_pool' ELSE 'queued' END AS destination
+      FROM reservoir_items r LEFT JOIN selection_run_cards c ON c.batch_id=r.claim_batch_id AND c.reservoir_id=r.reservoir_id
+      WHERE r.claim_batch_id=? AND r.status IN ('investigating','paused_external') ORDER BY r.claim_sequence`).all(this.batchId);
+  }
+
+  complete(outcome, unshown = []) {
+    for (const card of unshown) {
+      const now = this.store._now();
+      this.db.prepare("UPDATE selection_run_cards SET next_action='ready_for_delivery',gate4_delivered=0,updated_at=? WHERE batch_id=? AND reservoir_id=?")
+        .run(now, this.batchId, card.claim.reservoir_id);
+      this.db.prepare("UPDATE reservoir_items SET status='queued',claim_batch_id=NULL,updated_at=? WHERE reservoir_id=? AND claim_batch_id=?")
+        .run(now, card.claim.reservoir_id, this.batchId);
+    }
+    const unfinished = outcome.selection_ledger?.unfinished_at_stop ?? [];
+    if (unfinished.length) {
+      const putBack = this.db.prepare(`UPDATE reservoir_items SET status=?, claim_batch_id=?, updated_at=?
+        WHERE reservoir_id=? AND claim_batch_id=? AND status IN ('investigating','paused_external')`);
+      const hold = this.db.prepare(`UPDATE selection_run_cards SET disposition='pending_evidence', updated_at=?
+        WHERE batch_id=? AND reservoir_id=? AND decision_json IS NULL`);
+      const now = this.store._now();
+      for (const row of unfinished) {
+        const pending = row.destination === 'parked_pending_pool';
+        putBack.run(row.destination, pending ? this.batchId : null, now, row.reservoir_id, this.batchId);
+        if (pending) hold.run(now, this.batchId, row.reservoir_id);
+      }
+    }
     this.db
       .prepare(
-        'UPDATE selection_runs SET status=?, checkpoint_json=NULL, delivery_json=?, updated_at=? WHERE batch_id=?',
+        'UPDATE selection_runs SET status=?, dispatch_frozen=1, worker_token=NULL, checkpoint_json=NULL, delivery_json=?, updated_at=?, batch_completed_at=COALESCE(batch_completed_at, ?) WHERE batch_id=?',
       )
-      .run(outcome.status, canonicalJson(outcome), this.store._now(), this.batchId);
+      .run(outcome.status, canonicalJson(outcome), this.store._now(), this.store._now(), this.batchId);
   }
 }

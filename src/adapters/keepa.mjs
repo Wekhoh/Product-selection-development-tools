@@ -16,6 +16,7 @@
  *     veteran sustained drop / clearance watch hints, and review drop/jump facts for Terra & Q31.
  */
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
+import { validEvidenceDate } from '../observations.mjs';
 import { calendarDaysBetweenIso, validIsoDate } from '../utils/dates.mjs';
 import { isFailedOrEmptyRawReceipt, unwrapMcpEnvelope } from './mcp-envelope.mjs';
 
@@ -45,12 +46,15 @@ export const KEEPA_METRIC_SERIES_KEYS = Object.freeze([
   'monthlySoldHistory',
 ]);
 
+export function utcObservationDay(value) {
+  return validEvidenceDate(value) ? new Date(value).toISOString().slice(0, 10) : null;
+}
+
 function normalizeKeepaTimestampToIsoDate(rawTs) {
   if (typeof rawTs === 'string') {
     const trimmed = rawTs.trim();
     if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
-      const d = trimmed.slice(0, 10);
-      return validIsoDate(d) ? d : null;
+      return utcObservationDay(trimmed);
     }
     if (/^\d{8}$/.test(trimmed)) {
       const d = `${trimmed.slice(0, 4)}-${trimmed.slice(4, 6)}-${trimmed.slice(6, 8)}`;
@@ -370,7 +374,10 @@ function detectReviewTrajectoryEvents(reviewsSummary, { age_days = null, asin = 
 /**
  * Parse a raw SellerSprite Keepa MCP payload or unwrapped Keepa object into verified factual statistics.
  */
-export function parseSellerSpriteKeepaPayload(rawPayload, { age_days = null, as_of_date = null } = {}) {
+export function parseSellerSpriteKeepaPayload(rawPayload, {
+  age_days = null, as_of_date = null, liveActiveAtCutoff = false, liveObservedPriceUsd = null,
+  liveObservedNetPriceUsd = null,
+} = {}) {
   if (isFailedOrEmptyRawReceipt(rawPayload)) {
     return { status: 'failed_or_empty_receipt', ok: false };
   }
@@ -400,14 +407,12 @@ export function parseSellerSpriteKeepaPayload(rawPayload, { age_days = null, as_
     ? trendNode.ts
     : (Array.isArray(root.ts) ? root.ts : null);
   const tsDatesFull = rawTsFull ? rawTsFull.map(normalizeKeepaTimestampToIsoDate) : null;
-  const cutoffIso = typeof as_of_date === 'string' && validIsoDate(as_of_date.trim().slice(0, 10))
-    ? as_of_date.trim().slice(0, 10)
-    : null;
+  const cutoffIso = utcObservationDay(as_of_date) ?? new Date().toISOString().slice(0, 10);
 
   let rawTs = rawTsFull;
   let tsDates = tsDatesFull;
   let effectiveSeriesObj = seriesObj;
-  if (cutoffIso && rawTsFull && tsDatesFull && seriesObj) {
+  if (rawTsFull && tsDatesFull && seriesObj) {
     const keptIdx = [];
     for (let i = 0; i < tsDatesFull.length; i++) {
       if (!tsDatesFull[i] || tsDatesFull[i] <= cutoffIso) keptIdx.push(i);
@@ -539,24 +544,45 @@ export function parseSellerSpriteKeepaPayload(rawPayload, { age_days = null, as_
     }
   }
   if (hasTimestamps && Array.isArray(tsDates) && tsDates.length === rawPrimaryArr.length) {
-    const windowEndIso = cutoffIso && cutoffIso >= validDates[validDates.length - 1]
-      ? cutoffIso
-      : validDates[validDates.length - 1];
+    const windowEndIso = cutoffIso;
+    const windowDays = BUSINESS_THRESHOLDS.newcomer_max_age_days;
+    const endMs = Date.parse(`${windowEndIso}T00:00:00Z`);
+    const startMs = endMs - (windowDays - 1) * 86_400_000;
+    const windowStartIso = new Date(startMs).toISOString().slice(0, 10);
+    const lastTrackingDate = validDates.at(-1);
+    // A dated live offer corroborates the quiet tail only if the series covers the
+    // window opening and its last dated event was in stock.
+    const lastTrackedPrice = normalizeObservationValue(rawPrimaryArr[tsDates.lastIndexOf(lastTrackingDate)], { allowZero: false });
+    const liveTail = liveActiveAtCutoff === true && finite(liveObservedPriceUsd) && liveObservedPriceUsd > 0 &&
+      validDates[0] <= windowStartIso && lastTrackedPrice !== null;
+    const lastTrackingMs = Date.parse(`${lastTrackingDate}T00:00:00Z`);
+    const coveredEndMs = liveTail || lastTrackingMs === endMs - 86_400_000 ? endMs : lastTrackingMs;
     const slicedVals = [];
     const slicedDates = [];
     const observedPriceDates = [];
-    for (let i = 0; i < rawPrimaryArr.length; i++) {
-      const d = tsDates[i];
-      if (!d) continue;
-      const ageFromEnd = calendarDaysBetweenIso(d, windowEndIso);
-      if (ageFromEnd >= 0 && ageFromEnd < BUSINESS_THRESHOLDS.newcomer_max_age_days) {
-        slicedVals.push(rawPrimaryArr[i]);
+    if (coveredEndMs >= startMs) {
+      const eventsByDate = new Map();
+      for (let i = 0; i < rawPrimaryArr.length; i++) {
+        const d = tsDates[i];
+        if (d && d <= windowEndIso) eventsByDate.set(d, i);
+      }
+      let activeIdx = eventsByDate.get(validDates.findLast(d => d < windowStartIso));
+      for (let curMs = startMs; curMs <= coveredEndMs; curMs += 86_400_000) {
+        const d = new Date(curMs).toISOString().slice(0, 10);
+        activeIdx = eventsByDate.get(d) ?? activeIdx;
+        if (activeIdx == null) continue;
+        // Keepa's final event owns this day's sample. A current FBA offer can fill a silent cutoff day.
+        const useLiveOffer = liveTail && d === windowEndIso && !eventsByDate.has(d);
+        const rawVal = useLiveOffer ? liveObservedPriceUsd : rawPrimaryArr[activeIdx];
+        slicedVals.push(rawVal);
         slicedDates.push(d);
-        const pv = normalizeObservationValue(rawPrimaryArr[i], { allowZero: false });
+        const pv = normalizeObservationValue(rawVal, { allowZero: false });
         if (pv !== null) {
           observedPriceDates.push(d);
-          const cf = couponFractionAtIndex(i, pv);
-          realizedNet90dVals.push(round2(pv * (1 - cf)));
+          const cf = couponFractionAtIndex(activeIdx, pv);
+          const net = useLiveOffer && finite(liveObservedNetPriceUsd) && liveObservedNetPriceUsd > 0
+            ? liveObservedNetPriceUsd : round2(pv * (1 - cf));
+          realizedNet90dVals.push(net);
           if (cf >= BUSINESS_THRESHOLDS.heavy_single_coupon_pct_threshold) {
             heavyCouponDays90d += 1;
           } else {

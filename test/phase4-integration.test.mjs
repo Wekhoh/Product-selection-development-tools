@@ -139,6 +139,7 @@ function buildValidReviewForPacket(frozenPacket) {
       {
         subject_id: 'peer-synth-01',
         disposition: 'included',
+        finding_kind: 'none',
         criterion_ids: ['crit-task-material'],
         evidence_ids: ['ev-peer-01'],
         reason: 'Matches 2-piece powder-coated steel organizer task.',
@@ -146,6 +147,7 @@ function buildValidReviewForPacket(frozenPacket) {
       {
         subject_id: 'peer-synth-02',
         disposition: 'excluded',
+        finding_kind: 'different_structure_or_function',
         criterion_ids: ['crit-task-material'],
         evidence_ids: ['ev-peer-02'],
         reason: 'Single-piece acrylic tray lacks dual-shelf metal structure.',
@@ -153,6 +155,7 @@ function buildValidReviewForPacket(frozenPacket) {
       {
         subject_id: 'peer-synth-03',
         disposition: 'pending',
+        finding_kind: 'sample_confirmation',
         criterion_ids: ['crit-task-material'],
         evidence_ids: ['ev-peer-03-a'],
         reason: 'Bullet text and specification table conflict on set count.',
@@ -684,7 +687,7 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
       assert.equal(drySummary.dry_run, true);
       assert.equal(drySummary.status, 'unavailable');
       assert.equal(drySummary.execution_status, 'not_submitted');
-      assert.equal(drySummary.reviewer_label, 'Codex CLI · max');
+      assert.equal(drySummary.reviewer_label, 'GPT-6.2 Astra · max');
       assert.equal(detectRawPii(sDry.getOut()), null);
 
       const dryFile = JSON.parse(readFileSync(dryOutPath, 'utf8'));
@@ -780,6 +783,8 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
       mkdirSync(testReceiptStore, { recursive: true });
       const frozen = freezeEvidenceReviewPacket(packet);
       const validReview = buildValidReviewForPacket(frozen);
+      validReview.answers[0].evidence_ids.push('C:/Users/alice/.gemini/antigravity/brain/sandbox/outputs/step_1.json');
+      validReview.contradictions[0].evidence_ids.push('C:\\Users\\alice\\AppData\\Local\\Temp\\step_2.json');
 
       const sLive = makeCapturingStreams();
       const liveCode = await runPhase2Cli([
@@ -833,6 +838,8 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
         receiptStoreDir: testReceiptStore,
         allowTestDoubleReceipt: true,
       });
+      assert.equal(enrichedBatch.candidates[0].evidence_review.validated_envelope, true);
+      assert.doesNotThrow(() => assertNoRawPii(enrichedBatch.candidates[0].evidence_review, 'evaluation.evidence_review'));
       enrichedBatch.candidates[0].concept_images = [
         {
           data_uri: `data:image/png;base64,${ONE_PIXEL_PNG_B64}`,

@@ -73,11 +73,21 @@ export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inqui
   const checks = candidate.selection_checks ?? {};
   const gaps = [];
   const skips = [];
+  const patentGaps = candidate.patent_view_gaps ?? [];
+  if (patentGaps.includes('official_patent_views')) gaps.push('缺官方专利视图，待补同一专利的官方附图。');
+  if (patentGaps.includes('factory_1688_views')) gaps.push('缺 1688 工厂实物侧面／背面／拆件图，待核当前 SKU。');
+  if (Number.isSafeInteger(checks.complete_leaf_count)) skips.push('该小类全榜共 ' + checks.complete_leaf_count + ' 款');
+  for (const item of candidate.gate4_sample_confirmation_items ?? []) {
+    const reason = String(item.reason ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    if (reason) skips.push('拿样问厂确认项 · ' + reason);
+  }
   if (checks.main_entry !== true) gaps.push('缺少主买词回执，需求与精准竞价待核。');
   if (checks.pagination !== true) gaps.push('缺少连续翻页见底回执，同款总销量待核。');
   if (checks.visual_peers !== true) gaps.push('同款拼图或逐款规格比对缺回执，价格带待核。');
   if (checks.price_band === false) gaps.push('同款售价缺少可核对的价格历史，价格带待核。');
-  if (checks.q31_leaf_page === false) gaps.push('小类前 100 名单页、样本身份或月销量待核，新品起步样板待补证。');
+  if (candidate.newcomer_cohort?.query_complete === false || candidate.newcomer_cohort?.reference_supported === false) {
+    gaps.push('同规格同行搜索、上架时间或全龄销量基准待核，新品起步样板待补证。');
+  }
   const vision = checks.vision_status ?? (checks.vision ? 'passed' : 'missing');
   if (Object.hasOwn(visionBanners, vision)) gaps.push(visionBanners[vision]);
   if (checks.readback !== true) gaps.push('缺少 1688 页面五项回读，百套结算数量或所选规格待核。');
@@ -96,8 +106,9 @@ export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inqui
 
   const crossing = candidate.selection_hold === 'crossing_30pct_interval' ||
     scored.effective_disposition === 'crossing_30pct_interval';
-  if (candidate.selection_hold === 'crossing_30pct_interval' ||
-      (crossing && !diagnosis && !inquiry && !candidate.design_figures_rule_skipped)) {
+  if (candidate.step5_research?.owner_requested && !inquiry) {
+    gaps.push('主人已点名深究，1688 问厂清单待生成。');
+  } else if (crossing && !diagnosis && !inquiry && !candidate.design_figures_rule_skipped) {
     skips.push('毛利跨 30% 待核 · 暂未跑差评/专利付费深挖');
   } else if (scored.qualification?.counts_toward_target || diagnosis || inquiry) {
     if (!diagnosis) gaps.push('缺少差评与退货原因核对。');

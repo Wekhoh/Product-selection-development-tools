@@ -42,33 +42,6 @@ export const CLIENT_EXTRA_JSON_SCHEMA_KEYWORDS = new Set([
   'strict',
 ]);
 
-export const UNSUPPORTED_JSON_SCHEMA_KEYWORDS = new Set([
-  '$ref',
-  '$dynamicRef',
-  '$recursiveRef',
-  '$defs',
-  'definitions',
-  'oneOf',
-  'allOf',
-  'not',
-  'if',
-  'then',
-  'else',
-  'dependentRequired',
-  'dependentSchemas',
-  'dependencies',
-  'patternProperties',
-  'propertyNames',
-  'unevaluatedProperties',
-  'unevaluatedItems',
-  'prefixItems',
-  'contains',
-  'minContains',
-  'maxContains',
-  'additionalItems',
-  'format',
-]);
-
 function unsupportedSchemaError(message, ErrorClass) {
   const err = new ErrorClass(message);
   err.code = 'UNSUPPORTED_JSON_SCHEMA_KEYWORD';

@@ -4,9 +4,10 @@
  * quantities, sets, component coverage, SKU-level review provenance, and PII boundaries.
  */
 import { crc32, inflateSync } from 'node:zlib';
+import { sha256Hex } from './utils/objects.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { validEvidenceDate } from './observations.mjs';
-import { computeOrderPlan } from './fba-calculator.mjs';
+import { computeOrderPlan, saleableSetCoverageIssues } from './fba-calculator.mjs';
 import { toBigRat, addBigRat, mulBigRat, roundBigRat, ratCmp } from './fba-calculator.mjs';
 
 export const ALLOWED_DISPOSITIONS = Object.freeze([
@@ -21,7 +22,7 @@ export const ALLOWED_DISPOSITIONS = Object.freeze([
 ]);
 
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
-const NON_PHONE_MACHINE_TOKEN_RE = /\b(?:resp|msg|ws|rs|batch|file|dec|call|req)_[A-Za-z0-9_-]{16,128}\b|\bfile-[A-Za-z0-9_-]{16,128}\b|\b(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b|\bdata:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+/gi;
+const NON_PHONE_MACHINE_TOKEN_RE = /\b(?:resp|msg|ws|rs|batch|file|dec|call|req)_[A-Za-z0-9_-]{16,128}\b|\bfile-[A-Za-z0-9_-]{16,128}\b|\bgAAAAAB[A-Za-z0-9_-]{32,}={0,2}\b|\b(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b|\bdata:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+/gi;
 
 // A room, size or numbered tier in a product description is not a street address.
 // Match a named locality/street/building and its contiguous door, block, floor and room details together.
@@ -57,6 +58,13 @@ const SENSITIVE_PII_KEYS = new Set([
   'detailed_address',
 ]);
 
+const BROWSE_NODE_PATH_RE = /^\d+(?::\d+)+$/;
+const NUMERIC_ID_FIELDS = new Set([
+  'node', 'nodeid', 'nodeids', 'nodepath', 'nodepaths', 'nodeidpath', 'nodeidpaths', 'leafnodeid', 'browsenodeid', 'browsenodeids',
+  'categoryid', 'categoryids', 'rootcategoryid', 'subcategoryid', 'productid', 'itemid', 'offerid',
+  'skuid', 'orderid', 'amazonorderid', 'timestamp', 'createdat', 'updatedat',
+]);
+
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
 
@@ -82,6 +90,49 @@ const RAW_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 const RAW_EMAIL_GLOBAL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const STRICT_EMAIL_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
 const DATA_IMAGE_URI_PREFIX_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i;
+const USER_PATH_PREFIX = String.raw`(?:file:\/\/\/)?[a-z]:[\\/]+Users[\\/]+|(?:file:\/\/\/|(?<![a-z0-9._:/-])\/|(?<=^|[\s"'(=]))(?:Users|home)\/`;
+// A space can be part of a Windows account, folder or filename. Quotes, list
+// separators and the start of a second absolute path delimit source references.
+const USER_PATH_TAIL = String.raw`(?:(?![a-z]:[\\/]|[ \t]+(?:[a-z]:[\\/]|file:\/\/\/|\/(?:Users|home)\/))[^"'<>()[\]{},，;；\r\n])+`;
+const LOCAL_USER_PATH_RE = new RegExp('(?:' + USER_PATH_PREFIX + ')' + USER_PATH_TAIL, 'gi');
+
+function scrubLocalUserPathString(text) {
+  return text.replace(LOCAL_USER_PATH_RE, match => {
+    const path = match.trimEnd();
+    const identifier = sha256Hex(path);
+    return '[REDACTED_PATH:' + identifier + ']' + match.slice(path.length);
+  });
+}
+
+function scrubLocalUserPathValue(value, maxDepth, seen, depth) {
+  if (value === null || value === undefined || depth > maxDepth) return value;
+  if (typeof value === 'string') {
+    return DATA_IMAGE_URI_PREFIX_RE.test(value) ? value : scrubLocalUserPathString(value);
+  }
+  if (typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const outArr = [];
+    seen.set(value, outArr);
+    for (const item of value) {
+      outArr.push(scrubLocalUserPathValue(item, maxDepth, seen, depth + 1));
+    }
+    return outArr;
+  }
+  const out = {};
+  seen.set(value, out);
+  for (const [k, v] of Object.entries(value)) {
+    const cleanKey = DATA_IMAGE_URI_PREFIX_RE.test(k) ? k : scrubLocalUserPathString(k);
+    Object.defineProperty(out, cleanKey, {
+      value: scrubLocalUserPathValue(v, maxDepth, seen, depth + 1), enumerable: true, configurable: true, writable: true,
+    });
+  }
+  return out;
+}
+
+export function scrubLocalUserPaths(value, maxDepth = 64) {
+  return scrubLocalUserPathValue(value, maxDepth, new Map(), 0);
+}
 
 function scanRawEmailValue(value, re, skipDataImageUri, maxDepth, seen, depth) {
   if (value === null || value === undefined || depth > maxDepth) return false;
@@ -194,10 +245,6 @@ export function detectRawPii(value) {
   return null;
 }
 
-export function containsRawPii(value) {
-  return detectRawPii(value) !== null;
-}
-
 /**
  * Scrub PII and credential/token patterns from diagnostic/error strings before recording them into ledger or form notes.
  */
@@ -226,9 +273,16 @@ export function sanitizeDiagnosticText(text) {
     (_, qk, bk) => (qk ? `"${qk}":"[REDACTED_NAME]"` : `${bk}=[REDACTED_NAME]`),
   );
   out = out.replace(CHINESE_BUILDING_UNIT_GLOBAL_RE, '[REDACTED_UNIT]');
-  out = out.replace(/[A-Za-z]:\\Users\\[^\\\s"'<>]+(?:\\[^\s"'<>]*)*/gi, '[REDACTED_PATH]');
-  out = out.replace(/(?:file:\/\/\/|(?<![A-Za-z0-9._-])\/|(?<![A-Za-z0-9._/-]))(?:Users|home)\/[^/\s"'<>]+(?:\/[^\s"'<>]*)*/gi, '[REDACTED_PATH]');
-  out = out.replace(/\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[bpas]-[A-Za-z0-9-]{6,}|pk_live_[A-Za-z0-9_-]{6,}|rk_live_[A-Za-z0-9_-]{6,}|ya29\.[A-Za-z0-9._-]{8,}|1\/\/[0-9A-Za-z_-]{12,}|oauth_[A-Za-z0-9._-]{8,}|AIza[A-Za-z0-9_-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]{6,})/g, '[REDACTED_TOKEN]');
+  out = scrubLocalUserPathString(out);
+  out = out.replace(
+    /\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[bpas]-[A-Za-z0-9-]{6,}|pk_live_[A-Za-z0-9_-]{6,}|rk_live_[A-Za-z0-9_-]{6,}|ya29\.[A-Za-z0-9._-]{8,}|1\/\/[0-9A-Za-z_-]{12,}|oauth_[A-Za-z0-9._-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]{6,})/gi,
+    (match, offset) => (
+      machineSpans.some(([start, end]) => offset >= start && offset + match.length <= end)
+        ? match
+        : '[REDACTED_TOKEN]'
+    ),
+  );
+  out = out.replace(/\b(?:AIza[A-Za-z0-9_-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{10,})/g, '[REDACTED_TOKEN]');
   out = out.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED_TOKEN]');
   out = out.replace(
     /(\\+)"(api[_-]?key|access[_-]?token|refresh[_-]?token|oauth[_-]?token|client[_-]?secret|id[_-]?token|secret[_-]?key|token|authorization|cookie|set-cookie|password)\1"\s*:\s*\1"[\s\S]*?\1"/gi,
@@ -271,7 +325,7 @@ const DEDICATED_RASTER_IMAGE_KEYS = new Set([
   'product_photos',
 ]);
 const SAFE_PNG_CHUNKS = new Set([
-  'IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'pHYs', 'sBIT', 'bKGD',
+  'IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'pHYs', 'sBIT', 'bKGD', 'orNT',
 ]);
 
 function pngBytesPerPixelBits(colorType, bitDepth) {
@@ -332,6 +386,8 @@ function isDecodedValidPng(buf) {
       sawIhdr = true;
     } else if (type === 'IHDR') {
       return false;
+    } else if (type === 'orNT') {
+      if (len !== 1 || data[0] > 8) return false;
     } else if (type === 'IDAT') {
       if (len === 0) return false;
       idatParts.push(data);
@@ -448,15 +504,20 @@ const SECRET_CASE_EXACT_RE = /\b(?:(?:AKIA|ASIA)[0-9A-Z]{10,}|AIza[0-9A-Za-z_-]{
 const SENSITIVE_SECRET_KEYS = new Set([
   'api_key', 'apikey', 'access_token', 'refresh_token', 'oauth_token', 'client_secret', 'id_token', 'secret_key', 'authorization', 'cookie', 'password',
 ]);
+const DEDICATED_FERNET_CIPHERTEXT_KEYS = new Set(['encrypted_content']);
+const FERNET_CIPHERTEXT_RE = /^gAAAAAB[A-Za-z0-9_-]{32,}={0,2}$/;
 
 function matchesSecretText(text) {
   return SECRET_CASE_INSENSITIVE_RE.test(text) || SECRET_CASE_EXACT_RE.test(text);
 }
 
-export function containsSecretToken(value, seen = new Set(), depth = 0, inDedicatedImageField = false) {
+export function containsSecretToken(value, seen = new Set(), depth = 0, dedicatedFieldKind = false) {
   if (value === null || value === undefined || depth > 8) return false;
   if (typeof value === 'string') {
-    if (inDedicatedImageField && isVerifiedDedicatedRasterDataUri(value)) {
+    if ((dedicatedFieldKind === true || dedicatedFieldKind === 'image') && isVerifiedDedicatedRasterDataUri(value)) {
+      return false;
+    }
+    if (dedicatedFieldKind === 'fernet' && FERNET_CIPHERTEXT_RE.test(value.trim())) {
       return false;
     }
     const s = value.trim();
@@ -484,15 +545,17 @@ export function containsSecretToken(value, seen = new Set(), depth = 0, inDedica
   if (seen.has(value)) return false;
   seen.add(value);
   if (Array.isArray(value)) {
-    return value.some(item => containsSecretToken(item, seen, depth + 1, inDedicatedImageField));
+    return value.some(item => containsSecretToken(item, seen, depth + 1, dedicatedFieldKind));
   }
   for (const [k, v] of Object.entries(value)) {
     const kl = k.toLowerCase();
     if (SENSITIVE_SECRET_KEYS.has(kl) && v !== null && v !== undefined && String(v).trim() !== '') {
       return true;
     }
-    const isImageKey = DEDICATED_RASTER_IMAGE_KEYS.has(kl);
-    if (containsSecretToken(v, seen, depth + 1, isImageKey)) return true;
+    const childKind = DEDICATED_RASTER_IMAGE_KEYS.has(kl)
+      ? 'image'
+      : (DEDICATED_FERNET_CIPHERTEXT_KEYS.has(kl) ? 'fernet' : false);
+    if (containsSecretToken(v, seen, depth + 1, childKind)) return true;
   }
   return false;
 }
@@ -501,37 +564,42 @@ export function containsSecretToken(value, seen = new Set(), depth = 0, inDedica
  * Recursively assert that no string, JSON-encoded MCP text block, number, or dedicated PII field
  * inside value contains raw PII. Never echoes the offending PII value in the error message.
  */
-export function assertNoRawPii(value, label = 'payload', seen = new Set(), depth = 0) {
-  if (value === null || value === undefined || depth > 6) return;
+export function assertNoRawPii(value, label = 'payload', seen = new Set(), field = '') {
+  if (value === null || value === undefined) return;
   if (typeof value === 'string' || typeof value === 'number') {
-    const match = detectRawPii(value);
-    if (match) {
-      throw new TypeError(`${label} contains unredacted PII or local user path (${match}); redact before persisting.`);
-    }
     if (typeof value === 'string') {
       const s = value.trim();
       if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
-        try { assertNoRawPii(JSON.parse(s), `${label}<json>`, seen, depth + 1); } catch (e) {
-          if (e instanceof TypeError && /unredacted PII/i.test(e.message)) throw e;
-        }
+        let parsed;
+        try { parsed = JSON.parse(s); } catch { /* Inspect malformed text below. */ }
+        if (parsed) return assertNoRawPii(parsed, `${label}<json>`, seen, field);
       }
     }
+    if (NUMERIC_ID_FIELDS.has(field) && /^\d+(?:[:/>]\d+)*$/.test(String(value))) return;
+    const match = detectRawPii(value);
+    if (match) throw new TypeError(`${label} contains unredacted PII or local user path (${match}); redact before persisting.`);
     return;
   }
   if (typeof value !== 'object') return;
   if (seen.has(value)) return;
   seen.add(value);
   if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) assertNoRawPii(value[i], `${label}[${i}]`, seen, depth + 1);
-    return;
-  }
-  for (const [key, entry] of Object.entries(value)) {
-    const keyLower = key.toLowerCase();
-    if (SENSITIVE_PII_KEYS.has(keyLower) && entry !== null && entry !== undefined && String(entry).trim() !== '') {
-      throw new TypeError(`${label}.${key} carries unredacted PII field (${keyLower}); remove or redact before persisting.`);
+    for (let i = 0; i < value.length; i++) assertNoRawPii(value[i], `${label}[${i}]`, seen, field);
+  } else {
+    for (const [key, entry] of Object.entries(value)) {
+      const categoryKey = (field === 'leafcategories' || field === 'categorycounts') && BROWSE_NODE_PATH_RE.test(key);
+      if (!categoryKey && detectRawPii(key)) throw new TypeError(`${label} contains an unredacted PII field name.`);
+      const keyLower = key.toLowerCase();
+      if (SENSITIVE_PII_KEYS.has(keyLower) && entry !== null && entry !== undefined && String(entry).trim() !== '') {
+        throw new TypeError(`${label}.${key} carries unredacted PII field (${keyLower}); remove or redact before persisting.`);
+      }
+      const categoryCode = keyLower === 'code' && ['categories', 'subcategories'].includes(field);
+      const itemId = keyLower === 'id' && ['items', 'products', 'orders', 'offers', 'categories', 'subcategories'].includes(field);
+      const childField = categoryCode || itemId ? 'itemid' : keyLower.replaceAll('_', '');
+      assertNoRawPii(entry, `${label}.${key}`, seen, childField);
     }
-    assertNoRawPii(entry, `${label}.${key}`, seen, depth + 1);
   }
+  seen.delete(value);
 }
 
 export function isShenzhenDestination(dest) {
@@ -824,8 +892,9 @@ export function validateSourcingVerifier1688Output(output, { expected_components
   if (output.actual_complete_sets != null && (!Number.isSafeInteger(output.actual_complete_sets) || output.actual_complete_sets < 0)) {
     throw new TypeError('actual_complete_sets must be a nonnegative integer.');
   }
-  if (output.status === 'unknown') {
-    // Pending/unknown quotes may omit goods_cny_total or domestic_freight_cny_total while keeping strict validation if supplied.
+  const rejectedWithoutPrices = output.status === 'rejected' && Array.isArray(normalizedInputSkuLines) && !normalizedInputSkuLines.length;
+  if (output.status === 'unknown' || rejectedWithoutPrices) {
+    // A visual mismatch can reject the SKU before individual purchase prices are available.
     if (output.goods_cny_total !== undefined && output.goods_cny_total !== null && (!finite(output.goods_cny_total) || output.goods_cny_total <= 0)) {
       throw new TypeError('goods_cny_total must be a positive finite number or null when pending.');
     }
@@ -845,7 +914,7 @@ export function validateSourcingVerifier1688Output(output, { expected_components
     return {
       valid: true,
       contract: 'SourcingVerifier1688',
-      status: 'unknown',
+      status: output.status,
       redacted_destination: redactedDestination,
       sensitive_freebie_flags: normalizedFlags,
       order_plan: pendingPlan,
@@ -864,21 +933,9 @@ export function validateSourcingVerifier1688Output(output, { expected_components
 
   // Enforce complete saleable-set component coverage when form.saleable_set_composition declares components.
   const requiredComponents = expected_components ?? output.expected_components ?? null;
-  if (Array.isArray(requiredComponents) && requiredComponents.length > 0 && output.status === 'verified') {
-    for (const comp of requiredComponents) {
-      const compId = assertNonemptyString(comp.component_id ?? comp.id, 'expected_component.component_id');
-      const reqQty = comp.qty_per_saleable_set;
-      if (!Number.isSafeInteger(reqQty) || reqQty < 1) {
-        throw new TypeError(`expected_component ${compId} requires positive integer qty_per_saleable_set.`);
-      }
-      const matched = normalizedInputSkuLines.filter(l => (l.component_id ?? l.sku_id) === compId);
-      const coveredQty = matched.reduce((sum, l) => sum + (Number.isSafeInteger(l.qty_per_saleable_set) ? l.qty_per_saleable_set : 0), 0);
-      if (coveredQty < reqQty) {
-        throw new TypeError(
-          `Verified 1688 quote is missing required saleable-set component "${compId}" (needs qty_per_saleable_set=${reqQty}, got ${coveredQty}).`,
-        );
-      }
-    }
+  if (output.status === 'verified') {
+    const issues = saleableSetCoverageIssues(normalizedInputSkuLines, Array.isArray(requiredComponents) ? requiredComponents : []);
+    if (issues.length > 0) throw new TypeError(`Verified 1688 quote: ${issues.join(' ')}`);
   }
 
   const allowRemainder = Boolean(output.allow_remainder ?? false);

@@ -58,6 +58,23 @@ export function readReportedWebSearchCalls(response) {
   return null;
 }
 
+function hasOnlyZeroMeters(value) {
+  if (value == null || value === 0) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.values(value).every(hasOnlyZeroMeters);
+}
+
+export function isUnbilledCancellation(response) {
+  if (response?.status !== 'cancelled') return false;
+  return [response, response.error].every(receipt => {
+    const { output_text, output, usage } = receipt ?? {};
+    // Tool calls and opaque reasoning items can represent work even without visible answer text.
+    const hasOutputItem = Array.isArray(output) && output.some(item => item && Object.keys(item).length > 0);
+    return !(typeof output_text === 'string' && output_text.length > 0) && !hasOutputItem &&
+      (usage == null || (typeof usage === 'object' && hasOnlyZeroMeters(usage)));
+  });
+}
+
 export function validateBackgroundOptions(options = {}, defaultPollIntervalMs = DEFAULT_POLL_INTERVAL_MS) {
   const pollIntervalMs = options.pollIntervalMs ?? defaultPollIntervalMs;
   if (!Number.isSafeInteger(pollIntervalMs) || pollIntervalMs < 0 || pollIntervalMs > MAX_TIMER_MS) {

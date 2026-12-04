@@ -41,6 +41,13 @@ export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
     confirmed_at: '2026-11-24',
     provenance: 'Evergreen-first scope; holiday/year/event-dated products deferred',
   },
+  gate4_recalculation_findings: {
+    value: ['missing_accessory', 'wrong_dimensions', 'false_material_claim',
+      'different_structure_or_function', 'incorrect_price_or_margin'],
+    unit: 'evidence_review_finding_kinds',
+    confirmed_at: '2026-12-03T08:33:19+08:00',
+    provenance: 'Owner Step 2 final-review decision, 2026-12-03 08:33:19 Asia/Shanghai. Unlisted grades and inconsistent seller attributes go to sample confirmation.',
+  },
 
   // ---------------------------------------------------------------------------
   // 2. Sourcing, Inventory, Advertising Sensitivity & Package Rescue
@@ -74,6 +81,26 @@ export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
     unit: 'px',
     confirmed_at: '2026-11-23',
     provenance: 'AGENTS.md >= 1440 px CSS viewport required for 1688 SKU + regular settlement bar readback',
+  },
+  min_1688_viewport_height_px: {
+    value: 900, unit: 'px', confirmed_at: '2026-12-03',
+    provenance: 'Owner Step 3 browser brief §1.3.2 requires a settlement readback at 1440 × 900 or larger.',
+  },
+  min_1688_slider_width_px: {
+    value: 120, unit: 'px', confirmed_at: '2026-12-03',
+    provenance: 'Owner Step 3 browser brief §1.3.2 specifies a visible slider at least 120 CSS px wide.',
+  },
+  min_1688_slider_height_px: {
+    value: 40, unit: 'px', confirmed_at: '2026-12-03',
+    provenance: 'Owner Step 3 browser brief §1.3.2 specifies a visible slider at least 40 CSS px high.',
+  },
+  max_1688_search_reframes: {
+    value: 1, unit: 'image_reframes', confirmed_at: '2026-12-03',
+    provenance: 'Owner Step 3 browser brief §1.3.2 permits one reframe per image investigation.',
+  },
+  max_1688_supplementary_terms: {
+    value: 1, unit: 'search_terms', confirmed_at: '2026-12-03',
+    provenance: 'Owner Step 3 browser brief §1.3.2 permits one supplementary term per investigation.',
   },
   max_1688_factories_to_check: {
     value: 3,
@@ -469,6 +496,15 @@ export const BUSINESS_THRESHOLDS = deepFreeze(
     Object.entries(BUSINESS_THRESHOLD_AUDIT_REGISTRY).map(([k, entry]) => [k, entry.value]),
   ),
 );
+
+/** Apply the owner's five-category rule without altering the signed reviewer output. */
+export function gate4SubjectAction(subject) {
+  if (subject?.finding_kind == null && subject?.disposition === 'excluded') return 'recompute';
+  if (subject?.finding_kind === 'sample_confirmation') return 'sample_confirmation';
+  if (BUSINESS_THRESHOLDS.gate4_recalculation_findings.includes(subject?.finding_kind) &&
+      Array.isArray(subject.evidence_ids) && subject.evidence_ids.length > 0) return 'recompute';
+  return subject?.disposition === 'included' ? 'accept' : 'sample_confirmation';
+}
 
 export const BARE_GOODS_DISCLOSURE_ZH =
   '当前按 1688 裸货价算，未含国内到深圳运费（常规约占 0.5%～1.5%，超大超重抛货拿样下单前实询）';

@@ -1,5 +1,4 @@
 import { selectionPackagingRescue } from './selection-packaging.mjs';
-import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 
 // A batch can score evidence already in hand without invoking any Step 5 executor.
 export function crossingObjectiveInputs(item, form, gate, profile) {
@@ -57,7 +56,9 @@ export function applySelectionHold(score, candidate) {
   }
   const period = score.operating_periods?.find(p => p.id === score.qualification?.primary_period_id) ?? score;
   const needFactory = period.screening?.conditions?.some(c => c.second_factory_quote_needed === true);
-  const hold = needFactory ? 'pending_evidence' : candidate.selection_hold;
+  const calibrate = candidate.selection_checks?.finalist_calibrated === false &&
+    period.screening?.conditions?.some(condition => condition.id === 'margin' && condition.status === 'pass');
+  const hold = needFactory || calibrate ? 'pending_evidence' : candidate.selection_hold;
   if (!['crossing_30pct_interval', 'pending_evidence'].includes(hold) || ['excluded', 'deferred'].includes(score.queue)) return score;
   const low = candidate.selection_checks?.uncovered_band_low_usd;
   const qualification = { ...score.qualification, counts_toward_target: false, mode: hold };
@@ -70,29 +71,4 @@ export function applySelectionHold(score, candidate) {
     effective_disposition: hold,
     qualification,
   };
-}
-
-export function recordSelectionLifecycle(store, form, candidate, score, period, margins) {
-  const needsFactory = (period ?? score).screening?.conditions?.some(c => c.second_factory_quote_needed);
-  const rescue = score.effective_disposition === 'packaging_redesign_shortlist' && score.packaging_redesign_shortlist;
-  if ((needsFactory || rescue) && !['excluded', 'deferred'].includes(score.queue)) {
-    const prior = JSON.parse(form.gate1b_result_json ?? 'null');
-    store.updateFormLifecycle(form.form_id, 'gate1b_pending', {
-      gate1b_result: {
-        ...(prior?.spec_sha256 === form.spec_sha256 ? prior : {}),
-        status: 'gate1b_pending',
-        disposition: rescue ? 'packaging_redesign_shortlist' : 'pending_evidence',
-        spec_version: form.spec_version,
-        spec_sha256: form.spec_sha256,
-        checked_factory_quotes_count: candidate.selection_checks.checked_factories,
-        second_factory_quote_needed: !rescue,
-        margin_interval_verdict: margins?.[1] < BUSINESS_THRESHOLDS.pre_ad_margin_floor ? 'all_below_30pct' : 'crosses_30pct',
-        margin_range: margins,
-        reason: rescue ? '已核报价的原包装毛利低于 30%，单边压盒跨档可达标。' : '继续查同规格的独立整套源头厂。',
-      },
-      packaging_redesign_shortlist: rescue || null,
-    });
-    return;
-  }
-  store.updateFormLifecycle(form.form_id, ['excluded', 'deferred'].includes(score.queue) ? score.queue : 'evaluated');
 }

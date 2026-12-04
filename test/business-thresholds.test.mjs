@@ -15,12 +15,52 @@ import {
 } from '../src/rates/index.mjs';
 import { scoreNumericValue } from '../src/scoring.mjs';
 import { validIsoDate } from '../src/utils/dates.mjs';
+import { gate4SubjectAction } from '../src/business-thresholds.mjs';
+import { buildEvidenceReviewPrompt, EVIDENCE_REVIEW_JSON_SCHEMA, freezeEvidenceReviewPacket,
+  validateEvidenceReviewOutput } from '../src/openai/evidence-review.mjs';
 
 const r59Profile = JSON.parse(
   readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url), 'utf8'),
 );
 
-test('business-thresholds: every registered cutoff is deep-frozen with verified YYYY-MM-DD confirmation date and provenance', () => {
+test('Gate-4 sends only the five documented contradictions back for recalculation', () => {
+  const entry = BUSINESS_THRESHOLD_AUDIT_REGISTRY.gate4_recalculation_findings;
+  assert.equal(entry?.confirmed_at, '2026-12-03T08:33:19+08:00');
+  const hard = ['missing_accessory', 'wrong_dimensions', 'false_material_claim',
+    'different_structure_or_function', 'incorrect_price_or_margin'];
+  assert.deepEqual(entry.value, hard);
+  const packet = freezeEvidenceReviewPacket({
+    review_id: 'synthetic-gate-four', candidate: { subject_id: 'target', intended_use: 'Store glassware', saleable_spec: 'Glass jar' },
+    subjects: [{ subject_id: 'peer', spec: 'Glass jar' }],
+    criteria: { criteria_version: 'current', rules: [{ id: 'fit', description: 'Comparable sale unit' }] },
+    questions: [{ id: 'spec', text: 'Does the sale unit match?', subject_ids: ['peer'], criterion_ids: ['fit'] }],
+    evidence: [{ id: 'listing', subject_ids: ['peer'], summary: 'Observed listing and supplier package.',
+      kind: 'fact', source_ref: 'synthetic-listing', observed_at: '2026-12-01', window: 'observed', grain: 'SKU',
+      units: 'set', limitations: null }],
+  });
+  const prompt = buildEvidenceReviewPrompt(packet);
+  assert.match(prompt, /borosilicate/i);
+  assert.match(prompt, /stainless|steel/i);
+  const kinds = EVIDENCE_REVIEW_JSON_SCHEMA.properties.subjects.items.properties.finding_kind.enum;
+  for (const [kind, action] of [...hard.map(kind => [kind, 'recompute']), ['sample_confirmation', 'sample_confirmation']]) {
+    assert.ok(kinds.includes(kind));
+    const raw = { schema_version: packet.schema_version, review_id: packet.review_id, packet_sha256: packet.packet_sha256,
+      subjects: [{ subject_id: 'peer', disposition: 'excluded', finding_kind: kind,
+        criterion_ids: ['fit'], evidence_ids: ['listing'], reason: '商品材质标签与实际可见规格需要核对。' }],
+      answers: [{ question_id: 'spec', status: 'answered', basis: 'fact', evidence_ids: ['listing'], explanation: '见商品细节。' }],
+      contradictions: [], gaps: [], conclusion: '以同规格证据作为判断依据。' };
+    const checked = validateEvidenceReviewOutput(packet, raw);
+    assert.deepEqual(checked.review, raw, 'The signed review body remains verifiable');
+    assert.equal(gate4SubjectAction(checked.subjects[0]), action);
+  }
+  assert.equal(gate4SubjectAction({ disposition: 'pending', reason: 'Listing has no stainless grade.' }), 'sample_confirmation');
+  const historical = { disposition: 'excluded', evidence_ids: ['measured-peer'], reason: 'The documented size does not fit.' };
+  assert.equal(gate4SubjectAction(historical), 'recompute');
+  assert.equal(Object.hasOwn(historical, 'finding_kind'), false);
+  assert.equal(gate4SubjectAction({ ...historical, finding_kind: 'sample_confirmation' }), 'sample_confirmation');
+});
+
+test('business-thresholds: every registered cutoff is deep-frozen with a verified confirmation date or zoned timestamp and provenance', () => {
   assert.equal(Object.isFrozen(BUSINESS_THRESHOLD_AUDIT_REGISTRY), true);
   assert.equal(Object.isFrozen(BUSINESS_THRESHOLDS), true);
 
@@ -31,7 +71,11 @@ test('business-thresholds: every registered cutoff is deep-frozen with verified 
     const entry = BUSINESS_THRESHOLD_AUDIT_REGISTRY[key];
     assert.equal(Object.isFrozen(entry), true, `Registry entry "${key}" must be frozen`);
     assert.equal(
-      validIsoDate(entry.confirmed_at),
+      validIsoDate(entry.confirmed_at) || (
+        validIsoDate(entry.confirmed_at.slice(0, 10)) &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$/.test(entry.confirmed_at) &&
+        Number.isFinite(Date.parse(entry.confirmed_at))
+      ),
       true,
       `Registry entry "${key}" requires a valid YYYY-MM-DD confirmed_at date (fix in src/business-thresholds.mjs after owner confirmation).`,
     );

@@ -7,33 +7,11 @@ import { attachStoreDiscoveryProvenance } from './discovery.mjs';
 import { publishPreparedLiveBatch } from './live-assembly.mjs';
 import { readHandoff, refillReservoir } from './selection-loop-intake.mjs';
 import { investigate } from './selection-loop-investigation.mjs';
+import { createSelectionExecutors } from './selection-review.mjs';
 import { buildRunLedger } from './selection-ledger.mjs';
 import { SelectionRunJournal } from './selection-loop-journal.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 
-function disposition({ score }) {
-  return score.effective_disposition ?? score.qualification?.mode ?? 'pending_evidence';
-}
-
-function closeClaim(store, r) {
-  const id = r.claim.reservoir_id;
-  if (!r.duplicate && !r.review && ['hard_excluded', 'deferred'].includes(disposition(r))) {
-    const ban = store.reservoir.productExclusionReason(r.form.form_id);
-    store.reservoir.scratchReservoirItem(id, {
-      ...r.form,
-      scratch_scope: ban ? 'product_permanent' : 'spec_version_only',
-      scratch_reason_code: ban ?? disposition(r),
-    });
-    return;
-  }
-  store.db
-    .prepare('UPDATE reservoir_items SET status=?, manual_recheck_requested=0, updated_at=? WHERE reservoir_id=?')
-    .run(
-      !r.duplicate && r.score.qualification.counts_toward_target ? 'promoted_qualifying' : 'parked_pending_pool',
-      store._now(),
-      id,
-    );
-}
 
 function resumeBlockedSurface(store, handoff, baseDir) {
   const previous = store.reservoir.getActivePause();
@@ -64,159 +42,170 @@ function resumeBlockedSurface(store, handoff, baseDir) {
   return store.reservoir.getActivePause();
 }
 
+// Only the foreground opens sourcing surfaces. Each admitted card owns one
+// bounded background slot from Step 5 through the single-card Gate-4 decision.
 export async function runSelectionAgentLoop({
-  store,
-  profile,
-  batchId,
-  reportDir,
-  dbPath = store.dbPath,
-  specBaseDir = process.cwd(),
-  asOfDate = store._now().slice(0, 10),
-  limit = BUSINESS_THRESHOLDS.default_qualifying_card_limit,
-  maxWaves = null,
-  manifest = {},
-  providers = {},
-  testHooks = {},
-  receiptStoreDir = null,
-  batchOutPath = null,
-  enrichBatchFn = null,
-  resumeSurface = manifest.resume_surface,
+  store, profile, batchId, reportDir, dbPath = store.dbPath, specBaseDir = process.cwd(),
+  asOfDate, limit, maxWaves = null, step5Concurrency, stopRequested = false, takeover = false,
+  manifest = {}, batchStartedAt = manifest.batch_started_at, batchCompletedAt = manifest.batch_completed_at,
+  providers = {}, testHooks = {}, receiptStoreDir = manifest.receipt_store_dir ?? null, serviceTier,
+  openaiHooks, batchOutPath = null, enrichBatchFn = null, resumeSurface = manifest.resume_surface,
 }) {
   assertNonemptyString(batchId, 'batchId');
+  const prior = store.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(batchId);
+  const storedContext = JSON.parse(prior?.context_json ?? '{}');
+  step5Concurrency = step5Concurrency ?? storedContext.step5Concurrency ?? 2;
+  serviceTier = serviceTier ?? storedContext.serviceTier ?? 'default';
+  reportDir = reportDir ?? prior?.report_dir;
   assertNonemptyString(reportDir, 'reportDir');
+  profile = profile ?? storedContext.profile;
+  if (!profile || (storedContext.profile && canonicalJson(profile) !== canonicalJson(storedContext.profile))) {
+    throw new Error('续跑必须沿用同一份评分配置。');
+  }
+  asOfDate = asOfDate ?? prior?.as_of_date ?? store._now().slice(0, 10);
+  limit = limit ?? prior?.target ?? BUSINESS_THRESHOLDS.default_qualifying_card_limit;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError('limit must be a positive integer >= 1.');
-  if (maxWaves != null && (!Number.isSafeInteger(maxWaves) || maxWaves < 0))
-    throw new TypeError('maxWaves must be a nonnegative integer.');
-  const journal = new SelectionRunJournal(store, batchId, asOfDate, limit, reportDir);
-  if (journal.run.delivery_json) {
-    const saved = JSON.parse(journal.run.delivery_json);
+  if (!Number.isSafeInteger(step5Concurrency) || step5Concurrency < 1) throw new TypeError('step5-concurrency must be a positive integer.');
+  if (maxWaves != null && (!Number.isSafeInteger(maxWaves) || maxWaves < 0)) throw new TypeError('maxWaves must be a nonnegative integer.');
+  const journal = new SelectionRunJournal(store, batchId, asOfDate, limit, reportDir, {
+    startedAt: batchStartedAt, completedAt: batchCompletedAt,
+  });
+  specBaseDir = storedContext.specBaseDir ?? resolve(specBaseDir);
+  receiptStoreDir = receiptStoreDir ? resolve(specBaseDir,receiptStoreDir) : storedContext.receiptStoreDir;
+  const run = journal.acquire({ limit, stop: stopRequested, takeover,
+    context: { profile, specBaseDir, receiptStoreDir, step5Concurrency, serviceTier } });
+  if (run.delivery_json) {
+    const saved = JSON.parse(run.delivery_json);
     for (const [name, hash] of Object.entries(saved.outputs)) {
-      if (sha256Hex(readFileSync(resolve(reportDir, name))) !== hash)
-        throw new Error('Previously delivered report changed: ' + name);
+      if (sha256Hex(readFileSync(resolve(reportDir, name))) !== hash) throw new Error('Previously delivered report changed: ' + name);
     }
     return { ...saved, replayed: true };
   }
+  if (!journal.token) return { status: run.status, batch_id: batchId };
   const options = {
-    store,
-    profile,
-    batchId,
-    asOfDate,
-    dbPath,
-    specBaseDir,
-    manifest,
-    providers,
-    testHooks,
-    journal,
-    enrichBatchFn,
-    receiptStoreDir: receiptStoreDir ? resolve(specBaseDir, receiptStoreDir) : null,
+    store, profile, batchId, asOfDate, dbPath, specBaseDir, manifest, providers, testHooks, journal,
+    enrichBatchFn, receiptStoreDir, serviceTier,
+    ...createSelectionExecutors({ store, providers, journal, testHooks, receiptStoreDir, openaiHooks, serviceTier, profile }),
   };
-  const cursor = { stepId: 'reservoir', waveId: null, claim: null };
-  const processed = [],
-    unprocessed = journal.claims();
-  let stop = 'complete';
+  let cursor = { stepId: 'reservoir', waveId: null, claim: null };
+  const working = new Map();
+  let backgroundFailure;
+  let surfacePause;
+  const stopSurface = (at, error) => {
+    if (error.surface_id && journal.isOwner()) surfacePause = journal.pause(at, error);
+  };
+  const launch = (callback, next) => {
+    const id = next.claim.reservoir_id;
+    const task = Promise.resolve().then(callback)
+      .then(result => { if (!result.continueForeground) journal.finishCard(result); })
+      .catch(error => {
+        stopSurface(next, error);
+        backgroundFailure ??= { cursor: next, error };
+      })
+      .finally(() => working.delete(id));
+    working.set(id, task);
+  };
+  const savedPublication = JSON.parse(run.checkpoint_json ?? 'null')?.publish_outcome;
+  let stop = run.dispatch_frozen ? (savedPublication ?? 'owner_stopped') : 'complete';
+  if (stopRequested || (prior && limit < prior.target)) stop = 'owner_stopped';
   try {
-    const blocked = resumeBlockedSurface(store, resumeSurface, specBaseDir);
-    if (blocked)
-      return {
-        status: 'paused',
-        batch_id: batchId,
-        checkpoint: {
-          ...JSON.parse(journal.run.checkpoint_json ?? '{}'),
-          surface_id: blocked.surface_id ?? '1688',
-          code: blocked.status,
-          form_id: blocked.paused_form_id,
-          reason: blocked.pause_reason,
-        },
-      };
-    let count = 0;
-    while (count < limit) {
-      cursor.waveId = null;
-      cursor.claim = unprocessed.shift() ?? store.reservoir.claimNextReservoirItem(batchId);
-      if (!cursor.claim) {
+    const blocked = !run.dispatch_frozen && resumeBlockedSurface(store, resumeSurface, specBaseDir);
+    if (blocked) {
+      const priorCheckpoint = JSON.parse(run.checkpoint_json ?? '{}');
+      return journal.pause({ claim: journal.claims().find(item => item.reservoir_id === priorCheckpoint.reservoir_id),
+        stepId: priorCheckpoint.step_id ?? 'resume_surface' }, Object.assign(new Error(blocked.pause_reason ?? '外部通道暂停'),
+        { code: blocked.status, surface_id: blocked.surface_id ?? '1688' }));
+    }
+    while (!run.dispatch_frozen && journal.isOwner() && !backgroundFailure) {
+      const claim = journal.nextClaim(working);
+      if (!claim) {
+        if (working.size) { await Promise.race(working.values()); continue; }
+        const passed = store.db.prepare('SELECT COUNT(*) AS n FROM selection_run_cards WHERE batch_id=? AND gate4_delivered=1').get(batchId).n;
+        if (passed >= limit) break;
         const waves = journal.waves();
-        if (waves.some(w => w.status === 'exhausted')) {
-          stop = 'sources_exhausted';
-          break;
+        if (waves.some(wave => wave.status === 'exhausted')) { stop = 'sources_exhausted'; break; }
+        if (maxWaves != null && waves.filter(wave => ['complete','exhausted'].includes(wave.status)).length >= maxWaves) {
+          stop = 'max_waves'; break;
         }
-        if (maxWaves != null && waves.filter(w => w.status !== 'paused_error').length >= maxWaves) {
-          stop = 'max_waves';
-          break;
-        }
-        await refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day: asOfDate });
+        cursor = { stepId: 'reservoir', waveId: null, claim: null };
+        journal.beforeDispatch();
+        await refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day: asOfDate,
+          providerLookup: options.lookupFor?.() });
         continue;
       }
-      const result = await investigate(cursor.claim, options, cursor);
-      processed.push(result);
-      if (result.score?.qualification.counts_toward_target === true) count++;
+      cursor = { claim, stepId: 'investigate', waveId: null };
+      if (journal.useUnpresentedApproval(claim)) continue;
+      const result = await investigate(claim, options, cursor);
+      journal.assertOwner();
+      if (result.background) {
+        while (!backgroundFailure && working.size >= step5Concurrency) await Promise.race(working.values());
+        if (!backgroundFailure) launch(result.background, cursor);
+      } else {
+        if (!result.continueForeground) journal.finishCard(result);
+      }
     }
-    cursor.claim = null;
-    cursor.stepId = 'publish_report';
-    const ledger = buildRunLedger(journal, processed, limit);
-    const cards = processed.filter(r => !r.duplicate);
-    const assembled = cards.map(r => r.prepared);
-    const prepared = {
-      effectiveBatchId: batchId,
-      effectiveAsOf: asOfDate,
-      boundBatch: attachStoreDiscoveryProvenance(
-        {
-          ...(assembled[0]?.boundBatch ?? {}),
-          schema_version: 1,
-          profile_revision: profile.revision,
-          candidates: assembled.flatMap(p => p.boundBatch.candidates),
-        },
-        store,
-      ),
-      storedNotesByFormId: new Map(assembled.flatMap(p => [...p.storedNotesByFormId])),
-      reviewFilesByCandidateId: new Map(assembled.flatMap(p => [...p.reviewFilesByCandidateId])),
-      storedPackagingShortlist: assembled.flatMap(p => p.storedPackagingShortlist),
-      verifiedRawAsinCount: assembled.reduce((sum, p) => sum + p.verifiedRawAsinCount, 0),
-    };
-    const published = await publishPreparedLiveBatch({
-      store,
-      profile,
-      prepared,
-      reportDir,
-      batchOutPath,
-      selectionLedger: ledger,
-    });
-    const delivered = cards.filter(r => r.score.qualification.counts_toward_target);
-    const forms = delivered.map(r => ({
-      form_id: r.form.form_id,
-      spec_version: r.form.spec_version,
-      spec_sha256: r.form.spec_sha256,
-    }));
-    const ids = new Set(published.scored.qualifying_order);
-    if (
-      ids.size !== delivered.length ||
-      published.scored.qualifying_order.length !== ids.size ||
-      delivered.some(r => !r.review || !ids.has(r.form.form_id))
-    )
-      throw new Error('Published qualifying roster differs from the Gate-4 set.');
-    const attestation = delivered.map(r => [r.form.form_id, r.review.receiptSha]);
-    const recorded = {
-      status: stop,
-      batch_id: batchId,
-      selection_ledger: ledger,
-      outputs: {
-        'index.html': published.html_sha256,
-        'result.json': published.result_sha256,
-        'receipt.json': published.receipt_json_sha256,
-      },
-    };
-    store.runInTransaction(() => {
-      store.reservoir.commitVerifiedReportPresentation({
-        report_dir: reportDir,
-        forms,
-        report_html_sha256: published.html_sha256,
-        result_json_sha256: published.result_sha256,
-        receipt_json_sha256: published.receipt_json_sha256,
-        astra_review_id: delivered.length === 1 ? delivered[0].review.reviewId : sha256Hex(canonicalJson(attestation)),
-      });
-      for (const r of processed) closeClaim(store, r);
-      journal.complete(recorded);
-    });
-    return recorded;
+    if (working.size) await Promise.allSettled(working.values());
+    if (backgroundFailure) { cursor = backgroundFailure.cursor; throw backgroundFailure.error; }
+    journal.assertOwner();
+    cursor = { stepId: 'publish_report', publishOutcome: stop, waveId: null, claim: null };
+    return await publishSelectionRun(journal, { store, profile, asOfDate, batchId, reportDir, limit, stop, batchOutPath });
   } catch (error) {
+    stopSurface(cursor, error);
+    if (working.size) await Promise.allSettled(working.values());
+    if (surfacePause) return surfacePause;
+    if (!journal.isOwner()) return { status: 'superseded', batch_id: batchId };
     return journal.pause(cursor, error);
   }
+}
+
+async function publishSelectionRun(journal, { store, profile, asOfDate, batchId, reportDir, limit, stop, batchOutPath }) {
+  const locked = store.db.prepare(`UPDATE selection_runs SET status='publishing', dispatch_frozen=1, checkpoint_json=?
+    WHERE batch_id=? AND worker_token=?`).run(JSON.stringify({ step_id: 'publish_report', publish_outcome: stop }), batchId, journal.token);
+  if (locked.changes !== 1) throw new Error('报告发布已由接管进程负责。');
+  const finished = journal.sealedCards();
+  const approved = finished.filter(card => card.score.qualification.counts_toward_target);
+  const delivered = approved.slice(0, limit);
+  const unshown = approved.slice(limit);
+  const cards = finished.filter(card => !card.score.qualification.counts_toward_target || delivered.includes(card));
+  const ledger = buildRunLedger(journal, cards, limit);
+  ledger.inspected = finished.length;
+  ledger.remaining += unshown.length;
+  if (stop === 'owner_stopped') {
+    ledger.unfinished_at_stop = journal.unfinishedAtStop();
+    for (const row of ledger.unfinished_at_stop) {
+      if (row.destination === 'queued') ledger.remaining++;
+      else ledger.dispositions.pending_evidence++;
+    }
+  }
+  const prepared = {
+    effectiveBatchId: batchId,
+    effectiveAsOf: asOfDate,
+    boundBatch: attachStoreDiscoveryProvenance({ schema_version: 1, profile_revision: profile.revision,
+      as_of_date: asOfDate, candidates: cards.map(card => card.candidate) }, store),
+    storedNotesByFormId: new Map(cards.map(card => [card.form.form_id, card.notes])),
+    reviewFilesByCandidateId: new Map(cards.map(card => [card.form.form_id, card.reviewFiles])),
+    storedPackagingShortlist: cards.flatMap(card => card.packaging),
+    verifiedRawAsinCount: cards.reduce((sum, card) => sum + card.rawAsins, 0),
+  };
+  const published = await publishPreparedLiveBatch({ store, profile, prepared, reportDir, batchOutPath, selectionLedger: ledger });
+  journal.assertOwner();
+  const forms = delivered.map(({ form }) => ({ form_id: form.form_id, spec_version: form.spec_version, spec_sha256: form.spec_sha256 }));
+  const ids = new Set(published.scored.qualifying_order);
+  if (ids.size !== forms.length || published.scored.qualifying_order.length !== ids.size ||
+      delivered.some(card => !card.review || !ids.has(card.form.form_id))) {
+    throw new Error('Published qualifying roster differs from the Gate-4 set.');
+  }
+  const recorded = { status: stop, batch_id: batchId, selection_ledger: ledger, outputs: {
+    'index.html': published.html_sha256, 'result.json': published.result_sha256, 'receipt.json': published.receipt_json_sha256,
+  } };
+  store.reservoir.commitVerifiedReportPresentation({
+    report_dir: reportDir, forms, report_html_sha256: published.html_sha256, result_json_sha256: published.result_sha256,
+    stopped_batch_id: stop === 'owner_stopped' ? batchId : null,
+    receipt_json_sha256: published.receipt_json_sha256, astra_review_id: delivered.length === 1 ? delivered[0].review.reviewId :
+      sha256Hex(canonicalJson(delivered.map(card => [card.form.form_id,card.review.receiptSha]))),
+  }, () => {
+    journal.assertOwner();
+    journal.complete(recorded, unshown);
+  });
+  return recorded;
 }

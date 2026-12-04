@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { scrubLocalUserPaths } from './contracts.mjs';
 import { EVIDENCE_REVIEW_JSON_SCHEMA } from './openai/evidence-review.mjs';
 import { canonicalJson, isPlainObject, sha256Hex } from './utils/objects.mjs';
 import { validateJsonAgainstStrictSchema } from './utils/json-schema.mjs';
@@ -15,6 +16,16 @@ const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 export const MAX_RECEIPT_FILE_BYTES = 16 * 1024 * 1024;
 export const ALLOWED_GATE4_EFFORTS = Object.freeze(['xhigh', 'max']);
+
+// Before paths had distinct identities, saved envelopes projected this exact
+// representation. It is compared only to the hashed original; never publish it.
+function matchesArchivedPathProjection(original, envelopeJson) {
+  if (!envelopeJson?.includes('[REDACTED_PATH]')) return false;
+  const archivedJson = JSON.stringify(original, (_, value) => typeof value !== 'string' ? value : value
+    .replace(/(?:file:\/\/\/)?[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'<>)]+(?:[\\/][^\s"'<>)]*)*/gi, '[REDACTED_PATH]')
+    .replace(/(?:file:\/\/\/|(?<![A-Za-z0-9._:-])\/|(?<=^|[\s"'(=]))(?:Users|home)\/[^/\s"'<>)]+(?:\/[^\s"'<>)]*)*/gi, '[REDACTED_PATH]'));
+  return canonicalJson(JSON.parse(archivedJson)) === envelopeJson;
+}
 
 const DEFAULT_TEST_RECEIPT_STORE_DIR = join(
   tmpdir(),
@@ -137,7 +148,15 @@ export function verifySavedCodexReceipt(envelope, {
     }
 
     const parsedRawReview = JSON.parse(decodedRawBytes.toString('utf8').trim());
-    validateJsonAgainstStrictSchema(parsedRawReview, EVIDENCE_REVIEW_JSON_SCHEMA, '$');
+    // Version 1 receipts signed subjects before Gate 4 introduced finding_kind.
+    // Apply only the historical required-key list; parity below still uses the exact original.
+    let schema = EVIDENCE_REVIEW_JSON_SCHEMA;
+    if (rec.schema_version === 1) {
+      const subjects = schema.properties.subjects;
+      const items = { ...subjects.items, required: subjects.items.required.filter(key => key !== 'finding_kind') };
+      schema = { ...schema, properties: { ...schema.properties, subjects: { ...subjects, items } } };
+    }
+    validateJsonAgainstStrictSchema(parsedRawReview, schema, '$');
 
     if (typeof envelope.review_id !== 'string' || rec.review_id !== envelope.review_id || parsedRawReview.review_id !== rec.review_id) {
       return Object.freeze({ verified: false, reason: 'Saved Codex receipt review_id does not match envelope.' });
@@ -213,7 +232,14 @@ export function verifySavedCodexReceipt(envelope, {
       actualReviewedSpec = envelope.form_spec_sha256.trim();
     }
 
-    if (!isPlainObject(envelope.review) || canonicalJson(parsedRawReview) !== canonicalJson(envelope.review)) {
+    const cleanReview = scrubLocalUserPaths(parsedRawReview);
+    const envReviewJson = isPlainObject(envelope.review) ? canonicalJson(envelope.review) : null;
+    if (
+      !envReviewJson ||
+      (canonicalJson(parsedRawReview) !== envReviewJson &&
+        canonicalJson(cleanReview) !== envReviewJson &&
+        !matchesArchivedPathProjection(parsedRawReview, envReviewJson))
+    ) {
       return Object.freeze({ verified: false, reason: 'Envelope review body is missing or differs from verified receipt original output.' });
     }
 
@@ -259,7 +285,11 @@ export function verifySavedCodexReceipt(envelope, {
       });
     }
 
-    const reviewerLabel = formatReviewerLabel(resolvedRecModel, resolvedRecEffort, prov);
+    const bannerModel = resolvedRecModel === null && typeof rec.stderr_scrubbed === 'string'
+      ? (rec.stderr_scrubbed.match(/^--------\r?\n[\s\S]*?^model:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,95})\s*$/m)?.[1] ?? null)
+      : null;
+    const effectiveModel = resolvedRecModel ?? bannerModel;
+    const reviewerLabel = formatReviewerLabel(effectiveModel, resolvedRecEffort, prov);
 
     return Object.freeze({
       verified: true,
@@ -269,6 +299,7 @@ export function verifySavedCodexReceipt(envelope, {
       receipt_sha256: expectedReceiptSha,
       execution_provenance: prov,
       model: resolvedRecModel,
+      effective_model: effectiveModel,
       reasoning_effort: resolvedRecEffort,
       reviewer_label: reviewerLabel,
       review_id: rec.review_id,
@@ -278,7 +309,7 @@ export function verifySavedCodexReceipt(envelope, {
       bound_candidate_id: rec.bound_candidate_id ?? null,
       bound_form_spec_sha256: rec.bound_form_spec_sha256 ?? null,
       attachment_sha256s: [...rec.attachment_sha256s],
-      raw_review: parsedRawReview,
+      raw_review: cleanReview,
     });
   } catch (err) {
     return Object.freeze({

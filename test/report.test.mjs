@@ -7,10 +7,13 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { deflateSync } from 'node:zlib';
 import { scoreBatch, isUsableActivePricingScenario } from '../src/scoring.mjs';
-import { applyPeerComparabilityRulings, attachCandidateEvidenceReview, runOptionalGate4EvidenceReview } from '../src/pipeline.mjs';
+import { applyPeerComparabilityRulings } from '../src/peer-comparability-rulings.mjs';
+import { attachCandidateEvidenceReview, runOptionalGate4EvidenceReview } from '../src/pipeline.mjs';
 import { freezeEvidenceReviewPacket, runCodexEvidenceReview } from '../src/openai/index.mjs';
 import { renderReport, safeHttpUrl } from '../src/report.mjs';
 import { attachSelectionPresentation } from '../src/selection-presentation.mjs';
+import { normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
+import { bindQuoteEvidence } from './helpers/selection-evidence.mjs';
 import { makeSeasonalCandidate, makeStage4OrganizerTrayCandidate, withTempDir, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url), 'utf8'));
@@ -1511,7 +1514,7 @@ test('R3 closure (report PII & amber median): top-10 median 500 amber badge and 
           schema_version: frozenInh.schema_version,
           review_id: frozenInh.review_id,
           packet_sha256: frozenInh.packet_sha256,
-          subjects: [{ subject_id: 'box', disposition: 'included', criterion_ids: ['fit'], evidence_ids: ['e1'], reason: 'Registrant Name: Lumen Quillfield; REGISTRANT Zinnia Testwood; Registrant Mossvale, Elowen.' }],
+          subjects: [{ subject_id: 'box', disposition: 'included', finding_kind: 'none', criterion_ids: ['fit'], evidence_ids: ['e1'], reason: 'Registrant Name: Lumen Quillfield; REGISTRANT Zinnia Testwood; Registrant Mossvale, Elowen.' }],
           answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation: 'Ship via 84 FIXTURE-GLEN RD; phone 202.555.0148.' }],
           contradictions: [],
           gaps: [],
@@ -1586,7 +1589,7 @@ test('Report Q31 Vine/VP/直评 & compliance fee note, and shareable HTML PII sc
             schema_version: 'evidence-review-draft-v1',
             review_id: h16Packet.review_id,
             packet_sha256: h16Packet.packet_sha256,
-            subjects: [{ subject_id: 'sub-1', disposition: 'included', criterion_ids: ['c1'], evidence_ids: ['https://sellercentral.amazon.com/gp/help/G2027'], reason: `Verified at ${dynWinPath}` }],
+            subjects: [{ subject_id: 'sub-1', disposition: 'included', finding_kind: 'none', criterion_ids: ['c1'], evidence_ids: ['https://sellercentral.amazon.com/gp/help/G2027'], reason: `Verified at ${dynWinPath}` }],
             answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation: 'Confirmed.' }],
             contradictions: [],
             gaps: [],
@@ -1624,7 +1627,7 @@ test('Report Q31 Vine/VP/直评 & compliance fee note, and shareable HTML PII sc
           schema_version: 'evidence-review-draft-v1',
           review_id: h16Pkt2.review_id,
           packet_sha256: h16Pkt2.packet_sha256,
-          subjects: [{ subject_id: 'sub-1', disposition: 'included', criterion_ids: ['c1'], evidence_ids: ['e1'], reason: `Recipient: ${fullRecip}; Address: ${usStreet}` }],
+          subjects: [{ subject_id: 'sub-1', disposition: 'included', finding_kind: 'none', criterion_ids: ['c1'], evidence_ids: ['e1'], reason: `Recipient: ${fullRecip}; Address: ${usStreet}` }],
           answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation: 'Verified.' }],
           contradictions: [], gaps: [],
           conclusion: `Call ${usPhone}; see https://sellercentral.amazon.com/gp/help/G2027.`,
@@ -1663,7 +1666,7 @@ test('Report Q31 Vine/VP/直评 & compliance fee note, and shareable HTML PII sc
           schema_version: 'evidence-review-draft-v1',
           review_id: r3Pkt.review_id,
           packet_sha256: r3Pkt.packet_sha256,
-          subjects: [{ subject_id: 'sub-1', disposition: 'included', criterion_ids: ['c1'], evidence_ids: ['e1'], reason: `Contact: ${invName} at ${upperSt}` }],
+          subjects: [{ subject_id: 'sub-1', disposition: 'included', finding_kind: 'none', criterion_ids: ['c1'], evidence_ids: ['e1'], reason: `Contact: ${invName} at ${upperSt}` }],
           answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation: 'Verified.' }],
           contradictions: [], gaps: [],
           conclusion: `Tel ${dotPhone}`,
@@ -1812,6 +1815,22 @@ test('selection cards disclose missing checks, crossed margins and paired specif
   assert.doesNotMatch(html, /<script\b/i);
 });
 
+function photographedQuote(form, dir, file, quoteId, { verdict = 'exact_match', gaps = [] } = {}) {
+  const offerId = 'synthetic-offer-' + quoteId;
+  const source = {
+    form_id: form.form_id, quote_id: quoteId, factory_id: 'sample-factory', supplier_name: '合成工厂',
+    offer_id: offerId, sku_label: '合成齐套样品', order_units: 100, goods_cny_total: 3000,
+    sku_lines: [{ offer_id: offerId, sku_id: 'kit', component_id: 'unit', qty_per_saleable_set: 1,
+      pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 30, regular_goods_promo_false: true }],
+    unit_price_cny: 30, redacted_screenshot_path: file,
+    ui_readback: { logged_in: true, selected_sku_row_visible: true, settlement_bar_visible: true,
+      applied_quantity_confirmed: true, viewport_width_px: 1440 },
+  };
+  const original = verdict ? bindQuoteEvidence(source, form, { baseDir: dir, verdict, gaps }) : source;
+  const normalized = normalizeCanonical1688QuoteInput(original, { baseDir: dir, form });
+  return { ...normalized, spec_version: form.spec_version, ui_readback_verified: normalized.quote_status === 'verified' };
+}
+
 test('the displayed photos bind to the target child ASIN and the selected verified quotation', () => {
   withTempDir('selection-report-pair-', dir => {
     const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
@@ -1820,20 +1839,15 @@ test('the displayed photos bind to the target child ASIN and the selected verifi
     writeFileSync(join(dir, 'main.png'), image);
     writeFileSync(join(dir, 'selected.png'), image);
     const form = { form_id: 'form', spec_version: 2, spec_sha256: 'a'.repeat(64) };
-    const quote = {
-      ...form, quote_id: 'selected', factory_id: 'factory', quote_status: 'verified', actual_complete_sets: 100,
-      ui_readback_verified: true, goods_first_order_promotion: 0, sku_lines_json: '[]',
-      ui_readback: { logged_in: true, selected_sku_row_visible: true, settlement_bar_visible: true,
-        applied_quantity_confirmed: true, viewport_width_px: 1440 },
-      redacted_screenshot_path: 'selected.png', redacted_webp_sha256: sha256,
-    };
+    const quote = photographedQuote(form, dir, 'selected.png', 'selected');
     const entry = {
       target_variant_main_image: { asin: 'SYN-TARGET', file: 'main.png', sha256 },
       selected_quote_id: 'selected',
-      quotes_1688: [{ quote_id: 'selected', vision_inspection: { spec_match_verdict: 'match', component_gaps: [] } }],
+      quotes_1688: [{ quote_id: 'selected', redacted_webp_sha256: sha256 }],
     };
     const candidate = {
       screening: { reference_price_usd: { target_variant_asin: 'SYN-TARGET' } },
+      selection_checks: { vision: true, readback: true, vision_status: 'passed' },
       presentation: { hero_image_data_uri: uri, selected_sku_screenshot_data_uri: uri },
     };
     const bind = (changes = {}, quotes = [quote]) =>
@@ -1857,7 +1871,8 @@ test('the displayed photos bind to the target child ASIN and the selected verifi
     assert.equal(badScreenshot.selection_checks.readback, true);
     assert.equal(badScreenshot.presentation.selected_sku_screenshot_data_uri, undefined);
     const incomplete = bind({}, [{ ...quote, ui_readback: { ...quote.ui_readback, settlement_bar_visible: false } }]);
-    assert.equal(incomplete.selection_checks.readback, false);
+    assert.deepEqual(incomplete.selection_checks, candidate.selection_checks, 'presentation must preserve the admitted scoring inputs');
+    assert.equal(incomplete.presentation.selected_sku_screenshot_status, 'pending');
     assert.equal(incomplete.presentation.selected_sku_screenshot_data_uri, uri);
   });
 });
@@ -1878,18 +1893,15 @@ test('assembly cards show the real quotation photograph and the Terra verdict se
     const form = { form_id: base.id, spec_version: 2, spec_sha256: 'a'.repeat(64) };
     base.presentation = { hero_image_data_uri: hero, contact_sheet_data_uri: target };
     base.screening.reference_price_usd.target_variant_asin = 'SYN-TARGET';
-    const quote = {
-      ...form, quote_id: 'current', quote_status: 'verified', actual_complete_sets: 100, ui_readback_verified: true,
-      goods_first_order_promotion: 0, sku_lines_json: '[]', redacted_screenshot_path: 'exhibit.png',
-      ui_readback: { logged_in: true, selected_sku_row_visible: true, settlement_bar_visible: true,
-        applied_quantity_confirmed: true, viewport_width_px: 1440 },
-      vision_inspection: { spec_match_verdict: 'exact_match', component_gaps: [] },
-    };
+    const quote = photographedQuote(form, dir, 'exhibit.png', 'current');
     const entry = { selected_quote_id: 'current', target_variant_main_image: { asin: 'SYN-TARGET', file: 'target.png', sha256: targetHash } };
-    const display = (changedEntry, quotes, pres = base.presentation) => {
+    const admitted = { vision_status: 'passed', vision: true, readback: true };
+    const display = (changedEntry, quotes, pres = base.presentation, checks = admitted) => {
       const cand = structuredClone(base);
       cand.presentation = pres;
+      cand.selection_checks = structuredClone(checks);
       attachSelectionPresentation(cand, { entry: { ...entry, ...changedEntry }, quotes, form, baseDir: dir });
+      assert.deepEqual(cand.selection_checks, checks);
       const batch = { ...fixture, candidates: [cand] };
       const html = renderReport(scoreBatch(batch, profile), batch);
       const pair = html.match(/<section class="spec-pair"[^>]*>([\s\S]*?)<\/section>/)[1];
@@ -1910,10 +1922,13 @@ test('assembly cards show the real quotation photograph and the Terra verdict se
         '1688 实拍报价截图（待补五项回读或齐套核实）', '缺少 Terra 验图，工厂所选规格是否齐套待核。'],
     ];
     for (const [status, inspection, state, caption, banner] of statuses) {
-      const current = { ...quote, quote_status: status, actual_complete_sets: 0, ui_readback_verified: false, vision_inspection: inspection };
+      const current = photographedQuote(form, dir, 'exhibit.png', 'current',
+        { verdict: inspection?.spec_match_verdict ?? null, gaps: inspection?.component_gaps ?? [] });
+      assert.equal(current.quote_status, status);
       const archived = display({ selected_quote_id: undefined, target_variant_main_image: { ...entry.target_variant_main_image, asin: 'WRONG' } },
         [{ ...current, quote_id: 'absent-photo', redacted_screenshot_path: 'absent.png' }, current,
-          { ...quote, spec_version: 1, quote_id: 'wrong-version' }]);
+          { ...quote, spec_version: 1, quote_id: 'wrong-version' }], base.presentation,
+        { vision_status: state, vision: false, readback: false });
       assert.equal(archived.checks.vision_status, state);
       assert.equal(archived.checks.vision, false);
       assert.equal(archived.checks.readback, false);
@@ -1942,7 +1957,8 @@ test('assembly cards show the real quotation photograph and the Terra verdict se
       assert.equal(display(ordered, returned).presentation.selected_sku_screenshot_data_uri, shot);
     }
     const invalidReceipt = display({ quotes_1688: [{ quote_id: 'current', vision_receipt: { invalid: true },
-      vision_inspection: quote.vision_inspection }] }, [{ ...quote, vision_inspection: undefined }]);
+      vision_inspection: quote.vision_inspection }] }, [{ ...quote, vision_inspection: undefined }],
+      base.presentation, { vision: false, readback: false, vision_status: 'missing' });
     assert.equal(invalidReceipt.checks.vision_status, 'missing');
     assert.ok(invalidReceipt.figures[1].includes('待补五项回读或齐套核实'));
   });

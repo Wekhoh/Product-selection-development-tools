@@ -477,7 +477,7 @@ test('Seam 3: Luna triage preserves physical dimensions/weight/coupon, RightsPre
     food_contact: false,
   });
   assert.ok(woodFrameworks.applicable.includes('Lacey_Act'));
-  assert.ok(woodFrameworks.applicable.includes('EPA'));
+  assert.ok(!woodFrameworks.applicable.includes('EPA'));
   assert.ok(!woodFrameworks.applicable.includes('FCC'));
   assert.ok(!woodFrameworks.applicable.includes('DOT_UN38_3'));
   assert.ok(!woodFrameworks.applicable.includes('UL_ETL'));

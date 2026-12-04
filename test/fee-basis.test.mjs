@@ -16,7 +16,6 @@ import {
   classifyStandardSize2027,
   computeHeadhaulWithA4Rules,
   computeMatchedPeerMedianPackage,
-  computeNegotiationShortlist,
   computeOrderPlan,
   computePackagingRedesignShortlist2027,
   estimateGate1A2027,
@@ -439,11 +438,6 @@ test('2027 US Standard-size table, $49.99/$50.00/$50.01 cliff, landed cap, overs
   assert.equal(g1a.landed_domestic_cap_cny, Math.round(expectedLandedUsd * 7.2 * 1e10) / 1e10);
   assert.equal(g1a.bare_goods_cap_usd, Math.round((expectedLandedUsd - 0.8) * 1e10) / 1e10);
 
-  const negYes = computeNegotiationShortlist({ net_revenue_usd: 40, contribution_usd: 10.4, negotiable_cost_usd: 16 });
-  assert.equal(negYes.eligible, true);
-  assert.equal(negYes.required_discount_fraction, 0.1);
-  assert.equal(computeNegotiationShortlist({ net_revenue_usd: 40, contribution_usd: 10.4, negotiable_cost_usd: 10 }).eligible, false);
-
   const plan144 = computeOrderPlan({
     sku_lines: [{ sku_id: 'A', qty_per_saleable_set: 1, pack_multiple: 24, moq_qty: 125, unit_price_cny: 10 }],
     min_sets: 100, allow_remainder: false,
@@ -634,7 +628,6 @@ test('B09–B12 & Calibration Notes: 3-way returns_processing parity, Gate 1 bas
   assert.equal(zeroCapNoFloor.zero_browser_fail, false);
   assert.equal(estimateGate1A2027({ ...g1aBase, headhaul_usd: exactZeroHeadhaul, min_landed_domestic_usd: 0.01 }).zero_browser_fail, true);
 
-  assert.equal(computeNegotiationShortlist({ net_revenue_usd: 33.3333333334, contribution_usd: 8.8, negotiable_cost_usd: 10 }).eligible, false);
   const zeroGoodsEarly = evaluateEarlyScreen({ ...baseEarly, procurement_usd: 0, domestic_freight_usd: 10, headhaul: { usd_per_unit: 2, bond_included: true } });
   assert.equal(zeroGoodsEarly.gate_status, 'fail');
   assert.equal(zeroGoodsEarly.negotiation_shortlist, undefined);

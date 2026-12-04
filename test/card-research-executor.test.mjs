@@ -1,0 +1,428 @@
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { prepareLiveBatch } from '../src/live-assembly.mjs';
+import { runSelectionAgentLoop } from '../src/selection-agent-loop.mjs';
+import { SelectionRunJournal } from '../src/selection-loop-journal.mjs';
+import { applyCardReview, createSelectionExecutors, readCardStep5Receipts } from '../src/selection-review.mjs';
+import { openSelectionStore } from '../src/store.mjs';
+import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
+import { completedInvestigation, day, deepReceipts, investigation, storeLead, taskLine } from './helpers/card-receipts.mjs';
+import { makeActivatedTestBudgetDb, runCliMem, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
+
+const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url)));
+const tasks = ['review-judge', 'return-cause-diagnosis', 'rights-prescreen', 'factory-inquiry-1688'];
+const image = 'data:image/png;base64,' + TINY_PNG_B64;
+
+async function withCard(fn, { savedCoreRubrics = true } = {}) {
+  return withTempDirAsync('card-research-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = investigation(store, dir, 'synthetic-research');
+      if (!savedCoreRubrics) entry.raw_receipt_files = entry.raw_receipt_files.filter(file => !file.startsWith('rubric-'));
+      const form = store.getCandidateForm(entry.form.form_id);
+      const originals = deepReceipts(form);
+      entry.review_judge_input = originals['review-judge'].input;
+      entry.return_cause_diagnosis_input = originals['return-cause-diagnosis'].input;
+      entry.rights_prescreen_input = originals['rights-prescreen'].input;
+      entry.factory_inquiry_input = originals['factory-inquiry-1688'].input;
+      const prepare = () => prepareLiveBatch({ store, spec: { candidates: [entry], as_of_date: day }, specBaseDir: dir,
+        profile, deferReview: true }).boundBatch.candidates[0];
+      const journal = { batchId: 'synthetic-run', beforeDispatch() {} };
+      const score = { queue: 'qualifying', qualification: { counts_toward_target: true } };
+      const args = { candidate: prepare(), entry, form, score, claim: { reservoir_id: 'synthetic-lead' }, journal,
+        missing_tasks: tasks, specBaseDir: dir, reassess: () => ({ candidate: prepare(), score }) };
+      const outputs = Object.fromEntries(tasks.map(task => [task, originals[task].receipt.result]));
+      const executor = (providers, extra = {}) => createSelectionExecutors({ store, providers, journal,
+        receiptStoreDir: dir, serviceTier: 'ultrafast', profile, ...extra });
+      await fn({ store, dir, args, outputs, originals, executor });
+    } finally {
+      store.close();
+    }
+  });
+}
+
+test('independent Step 5 calls persist verified successes immediately and resume only the missing task plus inquiry', async () => {
+  await withCard(async ({ store, args, outputs, executor }) => {
+    const waiting = Promise.withResolvers();
+    const started = [];
+    let first = true;
+    const { executeTasks } = executor({ workflowTask: async ({ task, input, policy }) => {
+      started.push(task);
+      assert.equal(policy.selectionBatchId, args.journal.batchId);
+      assert.equal(policy.selectionReservoirId, args.claim.reservoir_id);
+      assert.equal(policy.selectionTask, task);
+      if (first && task === 'review-judge') {
+        await waiting.promise;
+        throw new Error('review connection interrupted');
+      }
+      if (task === 'factory-inquiry-1688') assert.ok(input.return_cause_diagnosis);
+      return taskLine(task, input, outputs[task]);
+    } });
+    const firstRun = executeTasks(args);
+    firstRun.catch(() => {});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([...started].sort(), tasks.slice(0, 3).sort());
+    assert.deepEqual(store.getCardWorkflowReceipts(args.form).map(row => row.task).sort(),
+      [...tasks.slice(1, 3), 'review-judge:supported_opportunity', 'review-judge:purchase_entry_match'].sort());
+    waiting.resolve();
+    await assert.rejects(firstRun, /review connection interrupted/);
+    first = false;
+    started.length = 0;
+    await executeTasks(args);
+    assert.deepEqual(started, ['review-judge', 'factory-inquiry-1688']);
+    assert.deepEqual(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing, []);
+  });
+});
+
+test('Step 5 dispatches each grounded core rubric, saves its distinct receipt and restores the scored judgments', async () => {
+  await withCard(async ({ store, args, outputs, executor }) => {
+    const calls = [];
+    const { executeTasks } = executor({ workflowTask: async ({ task, input, policy }) => {
+      calls.push(policy.selectionTask);
+      if (task !== 'review-judge' || input.item_id === 'feasible_light_differentiation') return taskLine(task, input, outputs[task]);
+      assert.ok(input.evidence_refs.length);
+      assert.ok(input.candidate_spec);
+      return taskLine(task, input, { schema_version: 1, contract: 'PainPointAndRubricJudge', item_id: input.item_id,
+        status: 'supported', support_level: 'strong', reason: '按已核原件归档。', evidence_refs: input.evidence_refs,
+        review_citations: [], counter_evidence: [] });
+    } });
+    args.candidate = args.reassess().candidate;
+    await executeTasks(args);
+    const updated = args.reassess().candidate;
+    for (const key of ['supported_opportunity', 'purchase_entry_match']) {
+      assert.ok(calls.includes('review-judge:' + key));
+      assert.equal(updated.judgments[key].anchor, 6);
+    }
+    assert.equal(updated.judgments.feasible_light_differentiation.anchor, 1);
+    calls.length = 0;
+    await executeTasks(args);
+    assert.deepEqual(calls, []);
+  }, { savedCoreRubrics: false });
+});
+
+test('confirmed design requires all official figures and current factory photos before comparing, then a hard exclusion stops inquiry', async () => {
+  await withCard(async ({ store, args, outputs, originals, executor }) => {
+    const id = 'USD123456S1';
+    const rights = structuredClone(outputs['rights-prescreen']);
+    Object.assign(rights.specific_design_rights, { status: 'needs_verification', citations: [{
+      title: 'Public grant', identifier: id, url: 'https://patents.google.com/patent/' + id + '/en',
+      applies_to_target_spec: true, legal_status: 'active',
+    }] });
+    readCardStep5Receipts({ 'review-judge': originals['review-judge'], 'return-cause-diagnosis': originals['return-cause-diagnosis'],
+      'rights-prescreen': taskLine('rights-prescreen', originals['rights-prescreen'].input, rights) }, args.form, args.specBaseDir, { store });
+    assert.ok(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing.includes('patent-visual-compare'));
+    const dispatched = [];
+    const gallery = Array.from({ length: 9 }, (_, index) =>
+      '<meta itemprop="full" content="https://patentimages.storage.googleapis.com/a/b/c/US-D0123456-D' +
+      String(index + 1).padStart(5, '0') + '.png">').join('');
+    const providers = { fetchPatentDrawings: async (_, options) => {
+      const { fetchPublicUsDesignPatentDrawings } = await import('../src/openai/patent-visual-compare.mjs');
+      return fetchPublicUsDesignPatentDrawings(id, { ...options, fetchImpl: async url =>
+        url.endsWith('/en') ? new Response(gallery) : new Response(Buffer.from(TINY_PNG_B64, 'base64')) });
+    }, workflowTask: async ({ task, input }) => {
+      dispatched.push(task);
+      assert.equal(input.patent_drawing_images.length, 9);
+      assert.deepEqual(input.factory_1688_images, [image]);
+      return taskLine(task, input, { schema_version: 1, contract: 'DesignPatentVisualComparator', form_id: args.form.form_id,
+        patent_id: id, verdict: 'high_similarity_eliminate', applies_to_target_spec: true,
+        solid_line_claimed_features_zh: '保护转轴。', visual_similarities_zh: ['转轴轮廓一致。'],
+        visual_differences_zh: [], actionable_conclusion_zh: '本规格命中专利，淘汰。', disclaimer_zh: '仅作初筛。' });
+    } };
+    assert.deepEqual(await executor(providers).executeTasks(args), { patent_view_gaps: ['factory_1688_views'] });
+    assert.deepEqual(dispatched, []);
+    args.entry.patent_visual_inputs = [{ patent_id: id, factory_offer_id: args.entry.quotes_1688[0].offer_id, factory_1688_images: [image] }];
+    await executor(providers).executeTasks(args);
+    assert.deepEqual(dispatched, ['patent-visual-compare']);
+    assert.deepEqual(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing, ['factory-inquiry-1688']);
+  });
+});
+
+test('a saved active public grant remains due after rights prescreen returned no hit', async () => {
+  await withCard(async ({ args, originals, executor }) => {
+    const id = 'USD123456S1';
+    const receipt = { canonical_id: id, patent_url: 'https://patents.google.com/patent/' + id + '/en', legal_status_hint: 'active' };
+    const { form_id, spec_version, spec_sha256 } = args.form;
+    args.entry.selection_evidence.public_design_patents = [{ input: { form_id, spec_version, spec_sha256 },
+      receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) }];
+    args.entry.step5_receipts = originals;
+    const { candidate } = args.reassess();
+    assert.deepEqual(candidate.public_design_patents.map(patent => patent.patent_id), [id]);
+    assert.deepEqual(candidate.step5_research.missing_tasks, ['patent-visual-compare']);
+    assert.equal(candidate.judgments.specific_design_rights.anchor, null);
+    assert.equal(candidate.design_figures_rule_skipped, false);
+    args.entry.patent_visual_inputs = [{ patent_id: id, factory_offer_id: args.entry.quotes_1688[0].offer_id, factory_1688_images: [image] }];
+    const { executeTasks } = executor({
+      fetchPatentDrawings: async () => ({ ...receipt, drawing_set_complete: true, data_uris: [image],
+        figure_sha256s: [sha256Hex(Buffer.from(TINY_PNG_B64, 'base64'))] }),
+      workflowTask: ({ task, input }) => {
+        assert.equal(task, 'patent-visual-compare');
+        assert.equal(input.patent_id, id);
+        return taskLine(task, input, { schema_version: 1, contract: 'DesignPatentVisualComparator', form_id,
+          patent_id: id, verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false, view_gaps: [],
+          solid_line_claimed_features_zh: '实线保护转轴。', visual_similarities_zh: [], visual_differences_zh: ['实物没有转轴。'],
+          actionable_conclusion_zh: '当前候选明显不同。', disclaimer_zh: '仅作初筛。' });
+      },
+    });
+    await executeTasks({ ...args, candidate });
+    assert.deepEqual(args.reassess().candidate.step5_research.missing_tasks, []);
+  });
+});
+
+for (const gap of ['factory_1688_views', 'official_patent_views']) {
+  test('missing ' + gap + ' parks one candidate and delivers its replacement', async () => {
+    await withCard(async ({ store, dir, args, originals, outputs }) => {
+      const id = 'USD123456S1';
+      const rights = structuredClone(outputs['rights-prescreen']);
+      Object.assign(rights.specific_design_rights, { status: 'needs_verification', citations: [{
+        title: 'Public grant', identifier: id, url: 'https://patents.google.com/patent/' + id + '/en',
+        applies_to_target_spec: true, legal_status: 'active',
+      }] });
+      args.entry.step5_receipts = { ...originals, 'rights-prescreen': taskLine('rights-prescreen', originals['rights-prescreen'].input, rights) };
+      delete args.entry.step5_receipts['factory-inquiry-1688'];
+      if (gap === 'official_patent_views') {
+        args.entry.patent_visual_inputs = [{ patent_id: id, factory_offer_id: args.entry.quotes_1688[0].offer_id, factory_1688_images: [image] }];
+      }
+      const replacement = await completedInvestigation(store, dir, 'replacement');
+      storeLead(store, args.form.form_id);
+      storeLead(store, replacement.form.form_id);
+      const run = await runSelectionAgentLoop({ store, profile, specBaseDir: dir, asOfDate: day, receiptStoreDir: dir,
+        reportDir: join(dir, 'report'), batchId: 'gap', limit: 1, maxWaves: 0, testHooks: { allowTestDoubleReceipt: true },
+        providers: { investigate: claim => claim.form_id === args.form.form_id ? args.entry : replacement,
+          fetchPatentDrawings: async () => ({ canonical_id: id, drawing_set_complete: false }),
+          workflowTask: () => assert.fail('Incomplete drawings must never be submitted.') } });
+      assert.equal(run.status, 'complete', JSON.stringify(run.checkpoint));
+      assert.equal(run.selection_ledger.dispositions.pending_evidence, 1);
+      const [decision] = store.db.prepare('SELECT decision_json FROM selection_run_cards WHERE batch_id=? AND disposition=?')
+        .all('gap', 'pending_evidence');
+      assert.deepEqual(JSON.parse(decision.decision_json).candidate.patent_view_gaps, [gap]);
+      assert.deepEqual(JSON.parse(readFileSync(join(dir, 'report', 'result.json'))).qualifying_order, ['replacement']);
+    });
+  });
+}
+
+test('a real slider paused during Step 5 stops the following factory inquiry', async () => {
+  await withCard(async ({ store, dir, args, outputs, executor }) => {
+    const journal = new SelectionRunJournal(store, 'paused-step5', day, 1, dir);
+    journal.acquire({ limit: 1, context: {} });
+    const submitted = [];
+    const { executeTasks } = executor({ workflowTask: ({ task, input }) => {
+      submitted.push(task);
+      if (task === 'rights-prescreen') store.pauseQueue('gate1b_1688_queue', 'Visible slider on checkout.');
+      return taskLine(task, input, outputs[task]);
+    } }, { journal });
+    await assert.rejects(executeTasks(args), { code: 'CAPTCHA_PAUSED' });
+    assert.deepEqual(submitted.sort(), tasks.slice(0, 3).sort());
+  });
+});
+
+test('packed SpecMatcher CLI stops before the next billable pack when its batch freezes', async () => {
+  await withCard(async ({ dir, args }) => {
+    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const store = openSelectionStore(dbPath);
+    try {
+      const batchId = 'peer-stop';
+      const journal = new SelectionRunJournal(store, batchId, day, 2, dir);
+      journal.acquire({ limit: 2, context: {} });
+      const form = store.upsertCandidateForm(args.entry.form).form;
+      storeLead(store, form.form_id);
+      journal.bindForm(journal.nextClaim(new Set()), form, day);
+      const input = join(dir, 'peers.json');
+      const peer = args.entry.selection_evidence.spec_matches[0].input;
+      writeFileSync(input, JSON.stringify([peer, { ...peer, peer_listing: { ...peer.peer_listing, asin: 'B0SYNPEER2' } }]));
+      let submitted = 0;
+      const hooks = { testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl: async (_, init) => {
+        assert.equal(init.method, 'POST');
+        submitted++;
+        store.db.prepare('UPDATE selection_runs SET dispatch_frozen=1 WHERE batch_id=?').run(batchId);
+        const { peers, buyer_task } = JSON.parse(JSON.parse(init.body).input[1].content[0].text);
+        const matches = peers.map(row => ({ asin: row.asin, scope: row.scope, buyer_task,
+          verdict: 'exact_match', comparable_for_q31: true, reason: 'Synthetic kit.', evidence_refs: row.evidence_refs }));
+        return Response.json({ id: 'resp_peer_' + submitted, status: 'completed', model: 'gpt-6.1-terra',
+          usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: 'message', content: [{ type: 'output_text',
+            text: JSON.stringify({ contract: 'SpecMatcherPack', schema_version: 1, matches }) }] }] });
+      } } };
+      const options = ['openai-task', '--task', 'spec-matcher', '--db', dbPath, '--credential-file', credPath,
+        '--input', input, '--output', join(dir, 'matches.json'), '--pack-size', '1', '--peer-concurrency', '1'];
+      for (const scope of [[], ['--batch-id', batchId]]) {
+        const cli = await runCliMem([...options, ...scope], hooks);
+        assert.equal(submitted, 1, cli.stderr);
+        assert.notEqual(cli.code, 0);
+        assert.match(cli.stderr, /本批次已停止新请求/);
+      }
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('default Astra max Gate-4 submits a reproducible packet with source-bound peer, SKU, calibration and margin facts', async () => {
+  await withCard(async ({ dir, args, executor }) => {
+    let recorded;
+    const review = executor({}, { openaiHooks: { gate4: { enabled: true } }, testHooks: {
+      mockCodexExecutor({ readSandboxedArtifact, serviceTier, outputFilePath }) {
+        assert.equal(serviceTier, 'ultrafast');
+        const packet = JSON.parse(readSandboxedArtifact('packet.json'));
+        recorded = packet;
+        writeFileSync(outputFilePath, JSON.stringify({ schema_version: packet.schema_version, review_id: packet.review_id,
+          packet_sha256: packet.packet_sha256, subjects: packet.subjects.map(subject => ({
+            subject_id: subject.subject_id, disposition: 'included', finding_kind: 'sample_confirmation',
+            criterion_ids: packet.criteria.rules.map(rule => rule.criterion_id), evidence_ids: [packet.evidence[0].evidence_id],
+            reason: '未标细分牌号，拿样确认。' })),
+          answers: packet.questions.map(question => ({ question_id: question.question_id, status: 'answered', basis: 'fact',
+            evidence_ids: [packet.evidence[0].evidence_id], explanation: '核对原回执。' })), gaps: [], contradictions: [],
+          conclusion: '已逐项复核。' }));
+        return { exitCode: 0 };
+      },
+    } }).reviewCard;
+    const checked = await review(args);
+    assert.equal(checked.envelope.status, 'ready', checked.envelope.reason);
+    const source = JSON.stringify(recorded.evidence);
+    assert.ok(source.includes(args.entry.selection_evidence.spec_matches[0].receipt_sha256));
+    assert.ok(source.includes(args.entry.quotes_1688[0].redacted_webp_sha256));
+    assert.ok(source.includes('59.8824'));
+    assert.ok(source.includes('referral_fraction'));
+    assert.match(recorded.economics_sha256, /^[a-f0-9]{64}$/);
+    for (const edit of [
+      scenario => { scenario.cost_ledger.price_usd += 1; },
+      scenario => { scenario.cost_ledger.lines.find(line => line.id === 'procurement').amount_usd += 1; },
+      scenario => { scenario.cost_ledger.pkg = { ...scenario.cost_ledger.pkg, weight_lb: 11 }; },
+      scenario => { scenario.quote_id += '-replacement'; },
+      scenario => { scenario.cost_ledger.refund_fraction = 0.2; },
+      scenario => { scenario.cost_ledger.referral_terms.referral_fraction = 0.11; },
+      scenario => { scenario.cost_ledger.lines.find(line => line.id === 'fulfillment').amount_usd += 1; },
+    ]) {
+      const changed = structuredClone(args.candidate);
+      edit((changed.economics.operating_periods?.[0] ?? changed.economics).scenarios[0]);
+      assert.throws(() => applyCardReview(changed, checked, checked.packet, recorded.attachment_sha256s, {
+        allowTestDoubleReceipt: true, receiptStoreDir: dir,
+      }), /economics|经济|成本|毛利/);
+      assert.notEqual(changed.evidence_review?.validated_envelope, true);
+    }
+    assert.equal(recorded.criteria.rules.length, 5);
+    assert.ok(checked.attachmentFiles.length);
+    assert.deepEqual(checked.attachmentFiles.map(file => file.sha256), recorded.attachment_sha256s);
+    assert.equal(applyCardReview(args.candidate, checked, checked.packet, recorded.attachment_sha256s, {
+      allowTestDoubleReceipt: true, receiptStoreDir: dir,
+    }).candidate.gate4_sample_confirmation_items.length, 1);
+  });
+});
+
+test('patent comparison reuses the current factory vision receipt gallery and excludes its checkout screenshot', async () => {
+  await withCard(async ({ store, args, originals, outputs, executor }) => {
+    const id = 'USD123456S1';
+    const factoryPhoto = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4UaEBAAN0AWnL+tDXAAAAAElFTkSuQmCC';
+    const quote = args.entry.quotes_1688[0];
+    const vision = quote.vision_receipt;
+    const wired = taskLine('1688-vision', { ...vision.input, images: [image, factoryPhoto] }, vision.receipt.result);
+    wired.receipt.receipt.model = vision.receipt.receipt.model;
+    const { canonicalJson, sha256Hex } = await import('../src/utils/objects.mjs');
+    wired.receipt_sha256 = sha256Hex(canonicalJson(wired.receipt));
+    quote.vision_receipt = wired;
+    args.reassess();
+    const rights = structuredClone(outputs['rights-prescreen']);
+    Object.assign(rights.specific_design_rights, { status: 'needs_verification', citations: [{
+      title: 'Public grant', identifier: id, url: 'https://patents.google.com/patent/' + id + '/en',
+      applies_to_target_spec: true, legal_status: 'active',
+    }] });
+    readCardStep5Receipts({ ...originals, 'rights-prescreen': taskLine('rights-prescreen', originals['rights-prescreen'].input, rights) },
+      args.form, args.specBaseDir, { store });
+    const { executeTasks } = executor({
+      fetchPatentDrawings: async () => ({ canonical_id: id, drawing_set_complete: true, patent_url: 'https://www.uspto.gov/',
+        data_uris: [image], figure_sha256s: [sha256Hex(Buffer.from(TINY_PNG_B64, 'base64'))] }),
+      workflowTask: ({ task, input }) => {
+        assert.deepEqual(input.factory_1688_images, [factoryPhoto]);
+        return taskLine(task, input, { schema_version: 1, contract: 'DesignPatentVisualComparator', form_id: args.form.form_id,
+          patent_id: id, verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false,
+          solid_line_claimed_features_zh: '实线保护转轴。', visual_similarities_zh: [], visual_differences_zh: ['实物没有转轴。'],
+          actionable_conclusion_zh: '当前候选明显不同。', disclaimer_zh: '仅作初筛。' });
+      },
+    });
+    await executeTasks(args);
+    assert.deepEqual(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing, []);
+  });
+});
+
+test('enabled single-product rescan runs its missing workflow and signs current economics through the configured executors', async () => {
+  await withCard(async ({ dir, args, originals, outputs }) => {
+    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const entry = { ...args.entry, step5_receipts: { ...originals } };
+    delete entry.step5_receipts['factory-inquiry-1688'];
+    const manifest = join(dir, 'rescan.json');
+    writeFileSync(manifest, JSON.stringify({ as_of_date: day, candidates: [entry] }));
+    let posted = 0, reviews = 0;
+    const hooks = { testLedgerOptions: ledgerOpts, allowTestDoubleReceipt: true, openAiClientOptions: { testMode: true, fetchImpl: async (_, init) => {
+      assert.equal(init.method, 'POST');
+      assert.equal(JSON.parse(init.body).text.format.name, 'factory_inquiry_checklist_1688_v1');
+      posted++;
+      return Response.json({ id: 'resp_synthetic_inquiry', status: 'completed', model: 'gpt-6.1-terra',
+        usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: 'message', content: [{ type: 'output_text',
+          text: JSON.stringify(outputs['factory-inquiry-1688']) }] }] });
+    } }, mockCodexExecutor({ readSandboxedArtifact, outputFilePath }) {
+      const packet = JSON.parse(readSandboxedArtifact('packet.json'));
+      reviews++;
+      assert.match(packet.economics_sha256, /^[a-f0-9]{64}$/);
+      writeFileSync(outputFilePath, JSON.stringify({ schema_version: packet.schema_version, review_id: packet.review_id,
+        packet_sha256: packet.packet_sha256, subjects: packet.subjects.map(subject => ({ subject_id: subject.subject_id,
+          disposition: 'included', finding_kind: 'none', criterion_ids: packet.criteria.rules.map(rule => rule.criterion_id),
+          evidence_ids: [packet.evidence[0].evidence_id], reason: '已核对规格。' })),
+        answers: packet.questions.map(question => ({ question_id: question.question_id, status: 'answered', basis: 'fact',
+          evidence_ids: [packet.evidence[0].evidence_id], explanation: '已核算成本。' })), gaps: [], contradictions: [], conclusion: '通过。' }));
+      return { exitCode: 0 };
+    } };
+    const command = ['single-product', '--rescan', '--enable', '--credential-file', credPath,
+      '--db', dbPath, '--input', manifest, '--receipt-store-dir', dir];
+    const state = openSelectionStore(dbPath);
+    try {
+      const journal = new SelectionRunJournal(state, 'owner-stop', day, 1, dir);
+      journal.acquire({ limit: 1, context: {} });
+      const form = state.upsertCandidateForm(entry.form).form;
+      storeLead(state, form.form_id);
+      journal.bindForm(journal.nextClaim(new Set()), form, day);
+      state.db.prepare('UPDATE selection_runs SET dispatch_frozen=1 WHERE batch_id=?').run(journal.batchId);
+      const stopped = await runCliMem(command, hooks);
+      assert.deepEqual([posted, reviews], [0, 0], 'A rescan inherits the stop on its current claim.');
+      assert.match(stopped.stderr, /已停止新请求/);
+      state.db.prepare('UPDATE selection_runs SET dispatch_frozen=0 WHERE batch_id=?').run(journal.batchId);
+    } finally { state.close(); }
+    const cli = await runCliMem(command, hooks);
+    assert.equal(cli.code, 0, cli.stderr);
+    assert.deepEqual([posted, reviews, JSON.parse(cli.stdout).step5.status], [1, 1, 'complete']);
+  });
+});
+
+test('selection loop runs native Terra request preparation, Gate-4 and report delivery using only SQLite and offline executors', async () => {
+  await withCard(async ({ store, dir, args, outputs }) => {
+    const lookup = { rights_and_compliance_prescreener_v1: 'rights-prescreen', pain_point_and_rubric_judge_v1: 'review-judge',
+      return_cause_diagnosis_v1: 'return-cause-diagnosis', factory_inquiry_checklist_1688_v1: 'factory-inquiry-1688' };
+    const submitted = [];
+    storeLead(store, args.form.form_id);
+    const run = await runSelectionAgentLoop({ store, profile, asOfDate: day, specBaseDir: dir, receiptStoreDir: dir,
+      reportDir: join(dir, 'report'), batchId: 'native', limit: 1, maxWaves: 0,
+      providers: { investigate: () => args.entry },
+      openaiHooks: { workflow: { enabled: true, responseExecutor: async wire => {
+        const task = lookup[wire.text.format.name];
+        assert.ok(task, wire.text.format.name);
+        submitted.push(task);
+        return outputs[task];
+      } }, gate4: { enabled: true } },
+      testHooks: { allowTestDoubleReceipt: true, mockCodexExecutor({ readSandboxedArtifact, outputFilePath, stagedImagePaths }) {
+        const packet = JSON.parse(readSandboxedArtifact('packet.json'));
+        assert.equal(stagedImagePaths.length, packet.attachment_sha256s.length);
+        writeFileSync(outputFilePath, JSON.stringify({ schema_version: packet.schema_version, review_id: packet.review_id,
+          packet_sha256: packet.packet_sha256, subjects: packet.subjects.map(subject => ({
+            subject_id: subject.subject_id, disposition: 'included', finding_kind: 'none',
+            criterion_ids: packet.criteria.rules.map(rule => rule.criterion_id), evidence_ids: [packet.evidence[0].evidence_id],
+            reason: '原件核对齐套。' })),
+          answers: packet.questions.map(question => ({ question_id: question.question_id, status: 'answered', basis: 'fact',
+            evidence_ids: [packet.evidence[0].evidence_id], explanation: '图示结构吻合。' })), gaps: [], contradictions: [],
+          conclusion: '当前规格通过。' }));
+        return { exitCode: 0 };
+      } },
+    });
+    assert.equal(run.status, 'complete', JSON.stringify(run.checkpoint));
+    assert.deepEqual([...submitted].sort(), [...tasks].sort());
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'report', 'result.json'))).qualifying_order, [args.form.form_id]);
+  });
+});

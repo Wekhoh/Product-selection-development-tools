@@ -1,8 +1,11 @@
-import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { makeDatedKeepaReceipt, makeSpApiCatalogItem, makeSpApiFeesEstimate, TINY_PNG_DATA_URI } from './test-fixtures.mjs';
 import { buildStage1DecisionsRequests, prepareWorkflowTaskRequest } from '../../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../../src/openai/idempotent-executor.mjs';
+
+import { specificationSha256 } from '../../src/candidate-specification.mjs';
+import { canonicalJson, sha256Hex } from '../../src/utils/objects.mjs';
 
 export function selectionTaskReceipt(task, input, result) {
   const prepared = prepareWorkflowTaskRequest(task, input);
@@ -10,13 +13,34 @@ export function selectionTaskReceipt(task, input, result) {
     receipt: { logical_request_id: workflowLogicalRequestId(task, prepared.input, prepared.request) } };
 }
 
+export function bindQuoteEvidence(quote, form, { baseDir = process.cwd(), verdict = 'exact_match', gaps = [], imageBytes = null } = {}) {
+  const bytes = imageBytes ?? readFileSync(resolve(baseDir, quote.redacted_screenshot_path));
+  const offer = quote.offer_id ?? 'offer-' + quote.quote_id;
+  const label = quote.sku_label ?? '合成整套';
+  const attrs = { factory_id: quote.factory_id, unit_price_cny: quote.unit_price_cny,
+    sku_lines: quote.sku_lines, destination_city: '广东深圳', order_units_sets: quote.order_units ?? quote.actual_sets ?? 100 };
+  const input = { form_id: form.form_id, spec_version: form.spec_version ?? 1, target_spec: form.buyer_task ?? form.form_id,
+    offer_id: offer, sku_label: label, listing_attributes: attrs, images: ['data:image/png;base64,' + bytes.toString('base64')] };
+  if (form.spec_sha256) input.spec_sha256 = form.spec_sha256;
+  const payload = { schema_version: 1, contract: 'VisionInspector1688', spec_match_verdict: verdict,
+    dimension_weight_findings: { product_dimensions_mm: null, package_dimensions_mm: null, unit_weight_g: null,
+      package_weight_g: null, carton_pack_qty: null, evidence_notes: '合成规格尺寸待核。' },
+    sensitive_freebie_flags: { oil_or_glue: 'none', battery_type: 'none', strong_magnet: 'none', notes: null },
+    component_gaps: gaps, wangwang_questions: gaps.length || verdict === 'unknown' ? ['请确认配件齐全吗？'] : [] };
+  const receipt = selectionTaskReceipt('1688-vision', input, { output: payload });
+  receipt.receipt.model = 'gpt-6.1-terra';
+  return { ...quote, offer_id: offer, sku_label: label, redacted_destination: attrs.destination_city,
+    redacted_webp_sha256: sha256Hex(bytes), vision_receipt: { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) } };
+}
+
 // A saved CLI receipt carries the domain result; .input is the original task input.
-export function selectionEvidenceFixture({ dir, form, candidate, asOfDate = '2026-11-28', items, excluded = [], returnRatio }) {
+export function selectionEvidenceFixture({ dir, form, candidate, asOfDate = '2026-11-28', items, excluded = [], returnRatio, returnLeafNode, bsrOrderField = 'bsr' }) {
   const priceRef = candidate.screening.reference_price_usd;
   const asin = priceRef.target_variant_asin?.startsWith('B0') ? priceRef.target_variant_asin : 'B0SYNPEER1';
   priceRef.target_variant_asin = asin;
   const price = priceRef.value;
   const rows = items ?? [{ asin, price, monthlySales: 1500, title: 'Synthetic desktop organizer' }];
+  const leafNode = String(rows[0].nodeIdPath ?? '100000:111111').split(':').at(-1);
   const source = 'synthetic-evidence';
   const target = {
     form_id: form.form_id, buyer_task: form.buyer_task, spec_version: form.spec_version ?? 1,
@@ -68,38 +92,83 @@ export function selectionEvidenceFixture({ dir, form, candidate, asOfDate = '202
         main_entries: queries.map(row => row.query), long_tail_opportunistic_terms: [], evidence_refs: [source] } },
   };
   main.receipt = selectionTaskReceipt('main-purchase-entry', main.input, main.receipt.result);
+  main.receipt_sha256 = sha256Hex(canonicalJson(main.receipt));
   for (const packet of matches) {
     packet.receipt = selectionTaskReceipt('spec-matcher', packet.input, packet.receipt.result);
+    packet.receipt_sha256 = sha256Hex(canonicalJson(packet.receipt));
   }
   for (const sheet of sheets) {
     sheet.sheet_images = [TINY_PNG_DATA_URI];
     const requests = buildStage1DecisionsRequests({ candidates: sheet.input.listings, targetSpec: target, contactSheetDataUrl: TINY_PNG_DATA_URI });
     sheet.receipt.receipts = requests.map(request => ({ status: 'completed', content_status: 'usable',
       logical_request_id: workflowLogicalRequestId('luna-triage', sheet.input, request) }));
+    sheet.receipt_sha256 = sha256Hex(canonicalJson(sheet.receipt));
   }
   const pkg = candidate.economics?.scenarios?.[0]?.cost_ledger?.pkg ?? {};
   const returns = returnRatio ?? candidate.economics?.scenarios?.[0]?.cost_ledger?.refund_fraction;
   if (Number.isFinite(returns)) {
     const file = 'category-demand-' + form.form_id + '.json';
-    writeFileSync(join(dir, file), JSON.stringify({ ratioComparison: { returnRatio: returns * 100 } }));
+    writeFileSync(join(dir, file), JSON.stringify({ nodePath: returnLeafNode ?? leafNode, ratioComparison: { returnRatio: returns * 100 } }));
     keepaFiles.push(file);
     candidate.metrics.low_return_preference.value = returns;
   }
-  const cohort = candidate.newcomer_cohort;
-  const identities = [...(cohort?.members ?? []), ...(cohort?.market_reference?.families ?? [])];
-  const bsr = identities.map(row => ({
-    asin: row.asin ?? row.family_id, parent: row.family_id, units: row.units_30d?.value ?? row.units_30d,
+  const sortedRows = rows.map((row, index) => ({
+    fulfillment: 'FBA', nodeIdPath: '100000:' + leafNode, availableDate: '2023-01-01',
+    subcategories: [{ code: leafNode, rank: index + 1 }], sellerId: 'seller-' + index, ...row,
   }));
-  for (let i = bsr.length; i < 100; i++) bsr.push({ asin: 'Q31-FIXTURE-' + i, units: 1 });
+  const families = [...new Map(sortedRows.map(row => [row.parent ?? row.asin, row])).values()];
+  const marketFile = 'market-' + form.form_id + '.json';
+  const market = structuredClone(candidate.market);
+  if (market) {
+    writeFileSync(join(dir, marketFile), JSON.stringify({
+      nodeIdPath: '100000:' + leafNode, dataMonth: asOfDate.slice(0, 7).replace('-', ''),
+      commodityConcentration: market.concentrations?.product?.value,
+      brandConcentration: market.concentrations?.brand?.value,
+      sellerConcentration: market.concentrations?.seller?.value,
+      newProductRatio: market.newcomer?.count_share?.value,
+      newProductSalesRatio: market.newcomer?.unit_sales_share?.value,
+    }));
+    keepaFiles.push(marketFile);
+  }
+  for (const id of ['supported_opportunity', 'purchase_entry_match']) {
+    const source = candidate.judgments?.[id];
+    if (!source) continue;
+    const evidence_refs = ['search-page-' + form.form_id + '.json', ...keepaFiles.filter(name => name.startsWith('keepa-'))];
+    const input = { form_id: form.form_id, spec_version: form.spec_version ?? 1,
+      spec_sha256: form.spec_sha256 ?? specificationSha256(form), item_id: id, evidence_refs,
+      candidate_spec: { buyer_task: form.buyer_task, route: source.route }, reviews: [] };
+    const level = ({ 0: 'none', 2: 'weak', 4: 'moderate', 6: 'strong' })[source.anchor] ?? 'unknown';
+    const output = { schema_version: 1, contract: 'PainPointAndRubricJudge', item_id: id,
+      status: level === 'unknown' ? 'unknown' : level === 'none' ? 'not_supported' : 'supported',
+      support_level: level, reason: source.reason, evidence_refs, counter_evidence: [], review_citations: [] };
+    const receipt = selectionTaskReceipt('review-judge', input, output);
+    const name = 'rubric-' + id + '-' + form.form_id + '.json';
+    writeFileSync(join(dir, name), JSON.stringify({ input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) }));
+    keepaFiles.push(name);
+  }
+  const catalog = makeSpApiCatalogItem({ asin, length: pkg.length_in, width: pkg.width_in, height: pkg.height_in, weight: pkg.unit_weight_lb });
+  catalog.summaries = [{ marketplaceId: 'ATVPDKIKX0DER', browseNode: leafNode }];
+  const calibration = { asin, price_usd: price, catalogItemRaw: catalog,
+    feesEstimateRaw: makeSpApiFeesEstimate({ asin, priceUsd: price, referralUsd: price * 0.15, fbaUsd: 4 }),
+    restrictionsRaw: { restrictions: [] } };
+  for (const key of ['catalogItemRaw', 'feesEstimateRaw', 'restrictionsRaw']) {
+    const name = form.form_id + '-' + key + '.json';
+    writeFileSync(join(dir, name), JSON.stringify(calibration[key]));
+    keepaFiles.push(name);
+  }
+  const demandPage = { page: { cursor: 0, hasMore: false }, items: sortedRows };
+  const ranking = { filterSub: 'Y', pageSize: 100, pageNum: 1, node: leafNode, order: { field: bsrOrderField },
+    page: { size: 100, cursor: 0, hasMore: false, truncated: false }, items: families };
+  const demandFile = 'search-page-' + form.form_id + '.json';
+  const rankingFile = 'leaf-ranking-' + form.form_id + '.json';
+  writeFileSync(join(dir, demandFile), JSON.stringify(demandPage));
+  writeFileSync(join(dir, rankingFile), JSON.stringify(ranking));
+  keepaFiles.push(demandFile, rankingFile);
   return {
     selection_evidence: { main_purchase_entry: main, stage1_sheets: sheets, spec_matches: matches },
-    demand_pages: { sort: 'monthly_sales_desc', evidence: [source], pages: [{ page: { cursor: 0, hasMore: false },
-      items: rows.map(row => ({ ...row, fulfillment: 'FBA', availableDate: '2023-01-01' })) }] },
+    demand_pages: { sort: 'monthly_sales_desc', evidence: [source], pages: [demandPage] },
     raw_receipt_files: keepaFiles,
-    q31_page: { filterSub: 'Y', pageSize: 100, pageNum: 1, node: cohort?.relevant_bsr_node, items: bsr },
-    sp_api_calibration_inputs: { asin, price_usd: price,
-      catalogItemRaw: makeSpApiCatalogItem({ asin, length: pkg.length_in, width: pkg.width_in, height: pkg.height_in, weight: pkg.unit_weight_lb }),
-      feesEstimateRaw: makeSpApiFeesEstimate({ asin, priceUsd: price, referralUsd: price * 0.15, fbaUsd: 4 }),
-      restrictionsRaw: { restrictions: [] } },
+    q31_page: ranking,
+    sp_api_calibration_inputs: calibration,
   };
 }

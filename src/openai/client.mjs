@@ -8,7 +8,7 @@
  *  - Strict `maxRetries = 0`, `redirect: 'error'`, and locked `baseOrigin` + credential on all HTTP calls
  *  - Atomic pre-dispatch SQLite reservation & `pending_recovery` cross-month fencing
  *  - `POST /v1/decisions` (`gpt-6-luna` only, zero `reasoning` keys, `1..400` questions, cumulative `<= 256 KiB` `input_json`, strict ID & answer-type validation)
- *  - `POST /v1/responses` (Terra xhigh by default, web search only, optional background polling and optional remote DELETE)
+ *  - `POST /v1/responses` (Terra xhigh, background polling by default and optional remote DELETE)
  *  - Origin- and credential-bound `recoverPendingResponse` via `GET /v1/responses/{id}`
  *  - 50%-discount Batch `.jsonl` builder/parser & durable upload-bound submission (`/v1/responses`)
  */
@@ -65,6 +65,7 @@ import {
   getBackgroundResponseWithinWait,
   getWebSearchActions,
   hasPersistedBackgroundTerminal,
+  isUnbilledCancellation,
   preflightBackgroundProgressFile,
   readReportedWebSearchCalls,
   validateBackgroundOptions,
@@ -1166,11 +1167,11 @@ function validateAndNormalizeResponsesBody(rawParams, {
   if (batch && params.background === true) {
     throw new OpenAiValidationError('Batch requests already run asynchronously and may not use Responses background mode.');
   }
-  if (background === true || params.background === true) {
-    params.background = true;
-    params.store = true;
-  } else if (batch) {
+  if (batch) {
     delete params.background;
+  } else {
+    params.background = background ?? params.background ?? (params.store !== false);
+    if (params.background) params.store = true;
   }
   const storeMode = params.store === false ? 0 : 1;
   if (storeMode === 0 && deleteAfterPersist === true) {
@@ -1198,6 +1199,7 @@ function validateAndNormalizeResponsesBody(rawParams, {
 
   const wire = stripLocalKeys(params);
 
+  if (wire.prompt_cache_options !== undefined) requirePlainObject(wire.prompt_cache_options, 'prompt_cache_options');
   // P0-15: Omitted service_tier stays omitted on wire (and reserves at 2x 'fast' on Terra/Sol);
   // explicit 'standard'/'default' transmits wire.service_tier = 'default' and caps to 1x!
   const tierInfo = validateInteractiveServiceTier(wire.service_tier, '/v1/responses');
@@ -1332,6 +1334,8 @@ function validateAndNormalizeResponsesBody(rawParams, {
     responseFormat: formatObj,
     tierInfo,
     lockedLogicalRequestId,
+    requestLogicalId: params.logical_request_id ?? params.logicalRequestId ?? null,
+    requestPacketSha: params.packet_sha256 ?? params.packetSha256 ?? null,
   };
 }
 
@@ -2436,6 +2440,11 @@ export class OpenAiClient {
       ttsMicrosPer1kChars: p.ttsMicrosPer1kChars ?? null,
       attemptId: p.attemptId ?? p.attempt_id ?? null,
       logicalRequestId: p.logicalRequestId ?? p.logical_request_id ?? null,
+      selectionWork: {
+        selectionBatchId: p.selectionBatchId ?? p.selection_batch_id ?? null,
+        selectionReservoirId: p.selectionReservoirId ?? p.selection_reservoir_id ?? null,
+        selectionTask: p.selectionTask ?? p.selection_task ?? null,
+      },
       packetSha256: p.packetSha256 ?? p.packet_sha256 ?? null,
       readOnlyRecovery: p.readOnlyRecovery === true,
     };
@@ -2507,11 +2516,14 @@ export class OpenAiClient {
       throw err;
     }
     const reason = `Post-dispatch settlement/persistence error (${scrubTextForReceipt(err?.message || 'post_dispatch_error', apiKey)}); holding attempt in pending_recovery.`;
+    let providerResponseId = null;
     try {
       const latest = ledger.getAttemptById(attempt.attempt_id);
+      providerResponseId = latest?.provider_response_id ?? null;
       if (latest && (latest.status === 'in_progress' || latest.status === 'pending_recovery')) {
         ledger.markPendingRecovery(attempt.attempt_id, {
           httpStatus,
+          providerResponseId,
           reason,
         });
       }
@@ -2520,6 +2532,7 @@ export class OpenAiClient {
       code: typeof err?.code === 'string' ? err.code : 'PENDING_RECOVERY',
       attemptId: attempt.attempt_id,
       logicalRequestId: attempt.logical_request_id,
+      providerResponseId,
       httpStatus,
       reservedCents: attempt.reserved_cents,
     });
@@ -2527,49 +2540,40 @@ export class OpenAiClient {
 
   async _readJsonResponseSafe(res, literalSecret = null, maxBytes = DEFAULT_MAX_RESPONSE_BYTES, {
     requireStreamingOrContentLength = false,
+    onParsed = null,
   } = {}) {
     const rawBytes = await readBoundedBytesResponse(res, maxBytes, { requireStreamingOrContentLength });
-    const originalBodySha256 = rawBytes.length > 0 ? sha256Hex(rawBytes) : null;
     const rawText = rawBytes.toString('utf8');
-    const scrubbedRawText = rawText ? scrubTextForReceipt(rawText, literalSecret) : null;
-    const scrubbedRawSha256 = scrubbedRawText !== null ? sha256Hex(scrubbedRawText) : null;
-    if (!rawText || !rawText.trim()) {
-      return {
-        okJson: false,
-        body: null,
-        sanitizedBody: null,
-        rawBytes,
-        rawText: '',
-        originalBodySha256,
-        scrubbedRawText: null,
-        scrubbedRawSha256: null,
-      };
-    }
+    let parsed;
     try {
-      const parsed = JSON.parse(rawText);
-      const sanitizedBody = sanitizeReceiptValue(parsed, 0, literalSecret);
-      return {
-        okJson: true,
-        body: parsed,
-        sanitizedBody,
-        rawBytes,
-        rawText,
-        originalBodySha256,
-        scrubbedRawText,
-        scrubbedRawSha256,
-      };
+      parsed = JSON.parse(rawText);
     } catch {
-      return {
-        okJson: false,
-        body: null,
-        sanitizedBody: null,
-        rawBytes,
-        rawText,
-        originalBodySha256,
-        scrubbedRawText,
-        scrubbedRawSha256,
-      };
+      // Retain the original bytes and scrubbed digest even for a non-JSON response.
     }
+    if (parsed !== undefined && onParsed) onParsed(parsed);
+    const scrubbedRawText = rawText.trim() ? scrubTextForReceipt(rawText, literalSecret) : null;
+    return {
+      okJson: parsed !== undefined,
+      body: parsed ?? null,
+      sanitizedBody: parsed !== undefined ? sanitizeReceiptValue(parsed, 0, literalSecret) : null,
+      rawBytes,
+      rawText: rawText.trim() ? rawText : '',
+      originalBodySha256: rawBytes.length ? sha256Hex(rawBytes) : null,
+      scrubbedRawText,
+      scrubbedRawSha256: scrubbedRawText !== null ? sha256Hex(scrubbedRawText) : null,
+    };
+  }
+
+  _readAdmittedPost(res, apiKey, attempt, eff) {
+    return this._readJsonResponseSafe(res, apiKey, DEFAULT_MAX_RESPONSE_BYTES, {
+      requireStreamingOrContentLength: eff.isLiveTransport,
+      onParsed: body => {
+        const providerId = extractSafeProviderId(body?.id, apiKey);
+        if (providerId) {
+          eff.ledger.recordProviderResponseId(attempt.attempt_id, providerId, { accountScope: eff.accountScope });
+        }
+      },
+    });
   }
 
   /**
@@ -2692,6 +2696,7 @@ export class OpenAiClient {
     const { apiKey, credentialFingerprintSha256 } = this._resolveApiKeyAndFingerprint(eff);
 
     const attempt = ledger.reserveBillableRequest({
+      ...eff.selectionWork,
       logicalRequestId,
       accountScope: eff.accountScope,
       monthUtc: eff.monthUtc,
@@ -2735,18 +2740,7 @@ export class OpenAiClient {
 
     try {
       const { okJson, body, sanitizedBody, rawBytes, originalBodySha256, scrubbedRawText, scrubbedRawSha256 } =
-        await this._readJsonResponseSafe(res, apiKey, DEFAULT_MAX_RESPONSE_BYTES, {
-          requireStreamingOrContentLength: eff.isLiveTransport,
-        }).catch(err => {
-          const reason = `Body stream error on POST /v1/decisions (${scrubTextForReceipt(err?.message || 'stream_error', apiKey)}).`;
-          ledger.markPendingRecovery(attempt.attempt_id, { httpStatus: res.status, reason });
-          throw new OpenAiAmbiguousOutcomeError(reason, {
-            attemptId: attempt.attempt_id,
-            logicalRequestId: attempt.logical_request_id,
-            httpStatus: res.status,
-            reservedCents: attempt.reserved_cents,
-          });
-        });
+        await this._readAdmittedPost(res, apiKey, attempt, eff);
 
       if (rawBytes && rawBytes.length > 0) {
         ledger.savePrivatePayload(attempt.attempt_id, 'decision_post', rawBytes, { literalSecret: apiKey });
@@ -3031,6 +3025,8 @@ export class OpenAiClient {
       responseFormat,
       tierInfo,
       lockedLogicalRequestId,
+      requestLogicalId,
+      requestPacketSha,
     } = validateAndNormalizeResponsesBody(rawParams, {
       allowAstraApi: eff.allowAstraApi,
       deleteAfterPersist: eff.deleteAfterPersist,
@@ -3039,8 +3035,7 @@ export class OpenAiClient {
     });
     const backgroundMode = wire.background === true;
 
-    const params = snapshotPlainValue(rawParams, 'Responses params');
-    const callerSuppliedLogicalId = eff.logicalRequestId ?? params.logical_request_id ?? params.logicalRequestId ?? null;
+    const callerSuppliedLogicalId = eff.logicalRequestId ?? requestLogicalId;
     if (lockedLogicalRequestId !== null && callerSuppliedLogicalId !== null && callerSuppliedLogicalId !== lockedLogicalRequestId) {
       throw new OpenAiPolicyError(
         `logicalRequestId ("${callerSuppliedLogicalId}") cannot override locked review logical_request_id ("${lockedLogicalRequestId}").`,
@@ -3051,7 +3046,7 @@ export class OpenAiClient {
     const serializedWire = JSON.stringify(wire);
     const payloadSha256 = computeRequestPayloadSha256('/v1/responses', serializedWire);
     const logicalRequestId = lockedLogicalRequestId ?? callerSuppliedLogicalId ?? `resp-req-${generatePiiSafeUuid()}`;
-    const packetSha256 = eff.packetSha256 ?? params.packet_sha256 ?? params.packetSha256 ?? null;
+    const packetSha256 = eff.packetSha256 ?? requestPacketSha;
 
     const estInputTokens = Number.isSafeInteger(eff.estimatedInputTokens) && eff.estimatedInputTokens >= 0
       ? Math.max(inferredInputTokens, eff.estimatedInputTokens)
@@ -3074,6 +3069,7 @@ export class OpenAiClient {
     const requestSignal = buildTimeoutSignal(eff.timeoutMs, eff.signal);
 
     const attempt = ledger.reserveBillableRequest({
+      ...eff.selectionWork,
       logicalRequestId,
       accountScope: eff.accountScope,
       monthUtc: eff.monthUtc,
@@ -3122,18 +3118,7 @@ export class OpenAiClient {
 
     try {
       const { okJson, body, sanitizedBody, rawBytes, originalBodySha256, scrubbedRawText, scrubbedRawSha256 } =
-        await this._readJsonResponseSafe(res, apiKey, DEFAULT_MAX_RESPONSE_BYTES, {
-          requireStreamingOrContentLength: eff.isLiveTransport,
-        }).catch(err => {
-          const reason = `Body stream error on POST /v1/responses (${scrubTextForReceipt(err?.message || 'stream_error', apiKey)}).`;
-          ledger.markPendingRecovery(attempt.attempt_id, { httpStatus: res.status, reason });
-          throw new OpenAiAmbiguousOutcomeError(reason, {
-            attemptId: attempt.attempt_id,
-            logicalRequestId: attempt.logical_request_id,
-            httpStatus: res.status,
-            reservedCents: attempt.reserved_cents,
-          });
-        });
+        await this._readAdmittedPost(res, apiKey, attempt, eff);
 
       const providerResponseId = extractSafeProviderId(body?.id, apiKey);
       const activeBackground = backgroundMode && res.status >= 200 && res.status < 300 &&
@@ -3928,6 +3913,11 @@ export class OpenAiClient {
 
     const canonicalModelMismatch = returnedSpec !== null && returnedSpec.canonicalModel !== expectedCanonical;
     const unexpectedAstraModel = !eff.allowAstraApi && returnedSpec !== null && returnedSpec.astraRestricted;
+    const confirmedZeroCharge = isUnbilledCancellation(sanitizedBody) &&
+      !(attempt.background_usage_floor_micros > 0 || attempt.provisional_usage_cost_micros > 0 ||
+        attempt.usage_cost_micros > 0 || attempt.posted_billed_cents > 0);
+    if (confirmedZeroCharge) usageCostMicros = 0;
+    else if (rawStatus === 'cancelled' && usageCostMicros === 0) usageCostMicros = null;
     const finalContentStatus = (modelValidationError || canonicalModelMismatch || unexpectedAstraModel)
       ? 'invalid'
       : extracted.contentStatus;
@@ -3966,7 +3956,7 @@ export class OpenAiClient {
           : `Terminal response "${extracted.responseStatus}" missing usage object; holding reservation until reconciled.`;
       }
     } else if (extracted.responseStatus === 'failed' || extracted.responseStatus === 'cancelled') {
-      if (usageCostMicros > 0) {
+      if (usageCostMicros > 0 || confirmedZeroCharge) {
         desiredTerminalStatus = 'failed_known';
         diagReason = sanitizedBody.error?.message ?? `Provider response ended with status="${extracted.responseStatus}".`;
       } else {
@@ -4002,6 +3992,7 @@ export class OpenAiClient {
       : ledger.recordTerminalOutcome(attempt.attempt_id, {
         status: alreadyFinanciallySettled ? attempt.status : desiredTerminalStatus,
         contentStatus: finalContentStatus,
+        confirmedZeroCharge,
         usageCostMicros,
         usage: isPlainObject(sanitizedBody.usage)
           ? { ...sanitizedBody.usage, web_search_calls: extracted.webSearchCalls }
@@ -4626,6 +4617,7 @@ export class OpenAiClient {
     const uploadLogicalId = eff.logicalRequestId ?? params.logical_request_id ?? params.logicalRequestId ?? `upload-req-${generatePiiSafeUuid()}`;
 
     const uploadAttempt = ledger.reserveBillableRequest({
+      ...eff.selectionWork,
       logicalRequestId: uploadLogicalId,
       accountScope: eff.accountScope,
       monthUtc: eff.monthUtc,
@@ -4975,6 +4967,7 @@ export class OpenAiClient {
     }
 
     const attempt = ledger.reserveBillableRequest({
+      ...eff.selectionWork,
       logicalRequestId,
       accountScope: eff.accountScope,
       monthUtc: eff.monthUtc,
@@ -5101,6 +5094,7 @@ export class OpenAiClient {
       const batchPostSha256 = sha256Hex(Buffer.from(serializedBatchWire, 'utf8'));
 
       ledger.claimBatchCreationStage(attempt.attempt_id, {
+        selectionBatchId: eff.selectionWork.selectionBatchId,
         accountScope: eff.accountScope,
         uploadedFileId: inputFileId,
         batchPostSha256,
@@ -5219,6 +5213,7 @@ export class OpenAiClient {
         [
           'BATCH_ATTEMPT_NO_LONGER_ACTIVE',
           'BATCH_MONTH_ROLLOVER_ABORTED',
+          'SELECTION_DISPATCH_FROZEN',
           'BUDGET_DISABLED',
           'ACCOUNT_FENCED_PENDING_RECOVERY',
           'MONTHLY_BUDGET_EXCEEDED',

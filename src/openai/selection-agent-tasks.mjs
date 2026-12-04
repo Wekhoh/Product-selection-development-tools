@@ -1,5 +1,6 @@
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
-import { aggregatePurchaseQueries, normalizeQueryKey, partitionPurchaseQueries } from '../adapters/sif.mjs';
+import { normalizeQueryKey } from '../utils/objects.mjs';
+import { aggregatePurchaseQueries, partitionPurchaseQueries } from '../adapters/sif.mjs';
 import { reservoirPhysicalIdentity } from '../candidate-specification.mjs';
 import { assertNoRawPii, assertNonemptyString, containsSecretToken } from '../contracts.mjs';
 import { DISCOVERY_CHANNELS, PROMOTION_TRACKS, resolveChannelMeta } from '../discovery-channels.mjs';
@@ -169,7 +170,7 @@ function curatorEvidence(input) {
     if (['prohibited', 'skipped_red_ocean', 'unknown'].includes(lead.gate0_status)) continue;
     if (lead.gate0_status !== 'allowed') throw new TypeError('Missing or unknown Gate-0 disposition.');
     const channel = activeChannel(lead.source_channel);
-    reservoirPhysicalIdentity(lead.physical_spec);
+    if (lead.physical_spec != null) reservoirPhysicalIdentity(lead.physical_spec);
     leads.push({ ...lead, source_channel: channel.channel_id, primary_direction: channel.direction });
   }
   return { wave_id, leads };
@@ -190,12 +191,13 @@ curatorEvidence, (output, evidence) => {
     const choice = choices.get(lead.lead_id);
     if (!choice) throw new TypeError('Curator omitted lead_id ' + lead.lead_id);
     const key = assertNonemptyString(choice.synonym_cluster_key, 'synonym_cluster_key');
-    const identity = reservoirPhysicalIdentity(lead.physical_spec);
+    const identity = lead.physical_spec == null ? null : reservoirPhysicalIdentity(lead.physical_spec);
     const previous = clusters.get(key);
-    if (previous && (previous.identity !== identity || (lead.form_id && previous.form_id && lead.form_id !== previous.form_id))) {
+    if (previous && ((previous.identity && identity && previous.identity !== identity) ||
+        (lead.form_id && previous.form_id && lead.form_id !== previous.form_id))) {
       throw new TypeError('Conflicting physical specification or form in synonym cluster ' + key);
     }
-    clusters.set(key, { identity, form_id: lead.form_id ?? previous?.form_id });
+    clusters.set(key, { identity: identity ?? previous?.identity, form_id: lead.form_id ?? previous?.form_id });
     if (!Number.isSafeInteger(choice.potential_rank)) throw new TypeError('potential_rank must be a safe integer.');
     const steady = lead.promotion_track === 'track_c_steady_sample' || lead.opportunity_type === 'steady';
     return {
@@ -206,7 +208,7 @@ curatorEvidence, (output, evidence) => {
       wave_id: evidence.wave_id,
       source_channel: lead.source_channel,
       primary_direction: lead.primary_direction,
-      physical_spec: lead.physical_spec,
+      ...(lead.physical_spec == null ? {} : { physical_spec: lead.physical_spec }),
       promotion_track: steady ? 'track_c_steady_sample' : choice.promotion_track,
       ...(lead.form_id ? { form_id: lead.form_id } : {}),
       ...(lead.target_spec_version != null ? { target_spec_version: lead.target_spec_version } : {}),

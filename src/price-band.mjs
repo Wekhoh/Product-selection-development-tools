@@ -8,7 +8,7 @@
  *  3. Stage-2 visual cluster band tightening (tightenClusterBands).
  * Pure deterministic module; performs zero I/O or network calls.
  */
-import { parseSellerSpriteKeepaPayload } from './adapters/keepa.mjs';
+import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { classifySizeTier2027, estimateGate1A2027, toBigRat } from './fba-calculator.mjs';
 import { calendarDaysBetweenIso, validIsoDate } from './utils/dates.mjs';
@@ -17,8 +17,8 @@ const finite = v => typeof v === 'number' && Number.isFinite(v);
 const round = (v, digits = 4) => Math.round((v + Number.EPSILON) * (10 ** digits)) / (10 ** digits);
 const isoDate = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v);
 
-const CHILDRENS_RE = /\b(baby|babies|toddler|infant|newborn|kids?|children|child's|childrens|nursery|stroller|crib|pacifier|teether|diaper|onesie|playpen|sippy|car\s+seat|booster\s+seat|toys?\s+for\s+(?:ages?|boys?|girls?)|musical\s+toy|montessori|plush\s+toy|baby\s+monitor|ages?\s*(?:1[0-2]|[0-9])(?!\d))\b|(?:婴童|母婴|婴儿|儿童|宝宝|幼儿|童装|儿童玩具|奶瓶|安全座椅)/i;
-const STRICT_CHILD_USE_ITEM_RE = /\b(toddler\s+(?:toy|bed|cup|fork|spoon|plate|bowl|seat|bike|scooter|shoes?|apparel|dress|learning\s+tower|step\s+stool)|infant\s+(?:toy|bath\s+tub|bathtub|lounger|carrier|swaddle)|newborn\s+(?:swaddle|bath\s+tub|bathtub|lounger|clothes?)|musical\s+toy|baby\s+(?:plate|bowl|spoon|fork|bib|feeding\s+set|suction\s+plate|high\s*chair|walker|bouncer|swing|bath\s+tub|bathtub|play\s*mat|crawling\s+mat|lounger|swaddle)|bassinet|pacifier|teether|crib|onesie|playpen|sippy|car\s+seat|booster\s+seat|toys?\s+for\s+(?:ages?|boys?|girls?|kids?|toddlers?|babies)|ages?\s*(?:1[0-2]|[0-9])(?!\d)|plush\s+toy|montessori\s+toy)\b|(?:儿童玩具|婴儿玩具|牙胶|安抚奶嘴|奶瓶|安全座椅|童装)/i;
+const CHILDRENS_RE = /\b(baby|babies|toddler|infant|newborn|kids?|children|child's|childrens|nursery|stroller|crib|pacifier|teether|diaper|onesie|playpen|sippy|car\s+seat|booster\s+seat|toys?\s+for\s+(?:ages?|boys?|girls?)|(?:baby|toddler|infant|kids?)\s+(?:[\w-]+\s+){0,2}toys?|musical\s+toy|montessori|plush\s+toy|baby\s+monitor|ages?\s*(?:1[0-2]|[0-9])(?!\d))\b|(?:婴童|母婴|婴儿|儿童|宝宝|幼儿|童装|儿童玩具|奶瓶|安全座椅)/i;
+const STRICT_CHILD_USE_ITEM_RE = /\b(toddler\s+(?:toy|bed|cup|fork|spoon|plate|bowl|seat|bike|scooter|shoes?|apparel|dress|learning\s+tower|step\s+stool)|infant\s+(?:toy|bath\s+tub|bathtub|lounger|carrier|swaddle)|newborn\s+(?:swaddle|bath\s+tub|bathtub|lounger|clothes?)|(?:baby|toddler|infant|kids?)\s+(?:[\w-]+\s+){0,2}toys?|musical\s+toy|baby\s+(?:plate|bowl|spoon|fork|bib|feeding\s+set|suction\s+plate|high\s*chair|walker|bouncer|swing|bath\s+tub|bathtub|play\s*mat|crawling\s+mat|lounger|swaddle)|bassinet|pacifier|teether|crib|onesie|playpen|sippy|car\s+seat|booster\s+seat|toys?\s+for\s+(?:ages?|boys?|girls?|kids?|toddlers?|babies)|ages?\s*(?:1[0-2]|[0-9])(?!\d)|plush\s+toy|montessori\s+toy)\b|(?:儿童玩具|婴儿玩具|牙胶|安抚奶嘴|奶瓶|安全座椅|童装)/i;
 const STATUTORY_CHILD_AGE_RANGE_RE = /\b(?:ages?\s*(?:1[0-2]|[0-9])(?!\d)|(?:1[0-2]|[0-9])\s*(?:-|to|–)\s*(?:1[0-2]|[0-9])\s*(?:years?\s*olds?|yr\s*olds?|yrs?\s*olds?|months?\s*olds?))\b/i;
 const CAREGIVER_AGE_RANGE_SUPPLIES_RE = /\b(?:for\s+)?(?:storing\s+)?(?:1[0-2]|[0-9])\s*(?:-|to|–)\s*(?:1[0-2]|[0-9])\s*(?:years?\s*olds?|yr\s*olds?|yrs?\s*olds?|months?\s*olds?)\s+(?:clothes?|clothing|bedding|linens?|blankets?|towels?|wipes?|diapers?|bottles?|laundry|supplies|essentials|items?|gear)\b/gi;
 const HOUSEHOLD_CONTAINER_CONTENT_RE = /\b(?:pockets?|compartments?|bags?|pouches?|shelves|shelf|shelving|racks?|baskets?|hampers?|bins?|drawers?|organizers?|caddies|caddy|hooks?|sorters?|cabinets?|closets?|storage|holds?|fits?|stores?|storing)\s+(?:for\s+)?(?:storing\s+)?(?:baby|babies|infant|toddler|newborn|kids?|children(?:'s)?|nursery|linens?|bedding)\s*(?:clothes?|clothing|bedding|linens?|blankets?|towels?|wipes?|diapers?|bottles?|laundry|supplies|essentials|items?|gear)?\b/gi;
@@ -28,8 +28,8 @@ const ADULT_AUDIENCE_PHRASE_RE = /\b(?:for|designed\s+for|used\s+by|operated\s+b
 const CHILDRENS_BENIGN_COLOR_OR_MATERIAL_RE = /\b(?:baby(?:'s|’s)?\s+(?:blue|pink|breath|greens?|spinach|corn|carrots?|potatoes?|back\s+ribs?|oil|powder\s+scent|alpaca|goat|lock\s+(?:sewing|serger|overlock|embroidery|quilting))|kid\s+(?:leather|skin|gloves?|suede)|child[- ]?(?:resistant|proof|lock\w*))\b/gi;
 const NON_CHILD_DOMAIN_EXEMPTION_RE = new RegExp(
   [
-    // Musical instruments (e.g. "Baby Grand Piano Cover", "Baby Taylor Guitar")
-    String.raw`\bbaby\s+grand(?:\s+piano(?:\s+(?:cover|covers|bench|caster|cups?|lamp|mat|pad|protector|dust\s+cover))?)?\b`,
+    // Musical instruments (e.g. "Baby Grand Piano Cover", "Waterproof Baby Piano Cover", "Baby Taylor Guitar"; never bare "Baby Piano" or toys)
+    String.raw`\bbaby\s+grand(?:\s+piano(?:\s+(?:cover|covers|bench|caster|cups?|lamp|mat|pad|protector|dust\s+cover))?)?(?!\s+toys?\b)\b|\bbaby\s+piano\s+(?:cover|covers|dust\s+cover|protector)(?!\s+toys?\b)\b`,
     String.raw`\bbaby\s+taylor(?:\s+guitar)?\b`,
     // Horticulture / plant / garden / tree nursery supplies:
     // (a) Unambiguously horticultural nursery nouns ("Nursery Pots", "Nursery Grow Bags", "Nursery Planters", "Nursery Grafting Tape")
@@ -95,6 +95,10 @@ function scrubChildBoundaryText(textBlob) {
 function evaluateChildrensStatutoryBoundary(item, textBlob, { profileRevision = 59 } = {}) {
   assertActiveRevision59(profileRevision, 'evaluateGate0CategoryBoundary');
   if (item?.is_childrens_product === true || item?.is_children_product === true || item?.cpc_required === true) {
+    return { isChildrens: true, adultExemptionApplied: false, exemptionReason: null };
+  }
+  const catBlob = [item?.root_category, item?.category, item?.department].filter(Boolean).join(' ');
+  if (/\btoys?\s*(?:&|and)\s*games?\b/i.test(catBlob) && /\bbaby(?:\s+grand)?\s+piano\b/i.test(String(textBlob ?? ''))) {
     return { isChildrens: true, adultExemptionApplied: false, exemptionReason: null };
   }
   const ageGroup = String(item?.age_group || '').trim().toLowerCase();
@@ -365,6 +369,14 @@ export function parseSingleUnitUsdCoupon(rawCoupon) {
   return { type: 'none', pct: null, usd: null };
 }
 
+function couponCampaignTerms(raw) {
+  const terms = {};
+  for (const key of ['coupon_campaign_units', 'coupon_redemption_share', 'include_coupon_campaign_flat']) {
+    if (raw[key] != null) terms[key] = raw[key];
+  }
+  return terms;
+}
+
 // Keep the source discount components so the scenario ledger can price the same checkout.
 export function listingDiscountTerms(raw) {
   const amount = [raw?.ongoing_coupon_usd, raw?.coupon_usd].find(value => finite(value) && value > 0);
@@ -374,9 +386,7 @@ export function listingDiscountTerms(raw) {
   if (amount || token?.usd) terms.ongoing_coupon_usd = amount ?? token.usd;
   if (percent || token?.pct) terms.ongoing_coupon_pct = percent ?? token.pct;
   if (terms.ongoing_coupon_usd || terms.ongoing_coupon_pct) {
-    for (const key of ['coupon_campaign_units', 'coupon_redemption_share', 'include_coupon_campaign_flat']) {
-      if (raw[key] != null) terms[key] = raw[key];
-    }
+    Object.assign(terms, couponCampaignTerms(raw));
   }
   if (finite(raw?.prime_exclusive_discount_usd) && raw.prime_exclusive_discount_usd > 0) {
     terms.prime_exclusive_discount_usd = raw.prime_exclusive_discount_usd;
@@ -387,7 +397,7 @@ export function listingDiscountTerms(raw) {
   return terms;
 }
 
-function resolveListingNetPrice(raw) {
+export function resolveListingNetPrice(raw) {
   const listPrice = finite(raw?.list_price_usd) && raw.list_price_usd > 0
     ? raw.list_price_usd
     : (finite(raw?.price_usd) && raw.price_usd > 0 ? raw.price_usd : (finite(raw?.price) && raw.price > 0 ? raw.price : null));
@@ -466,6 +476,14 @@ function parseRawWeightLb(wtVal) {
   return num;
 }
 
+export function searchListingPackage(row) {
+  const dimensions = row?.pkg ?? parseRawDimensionString(row?.pkgDimensions ?? row?.pkg_dimensions);
+  if (!dimensions) return null;
+  const weight = dimensions.unit_weight_lb ?? dimensions.weight_lb ?? row.weight_lb ?? row.unit_weight_lb ??
+    parseRawWeightLb(row.pkgWeight ?? row.pkg_weight);
+  return { ...dimensions, ...(weight != null ? { unit_weight_lb: weight } : {}) };
+}
+
 /**
  * Scan 100% of search-page listings WITHOUT `.slice(0, 16)` truncation, preserve `coupon`, `pkgDimensions`,
  * `pkgWeight`, `parent`, and `availableDate`, and split into distinct physical sub-forms BEFORE applying `$29.99` gate.
@@ -476,8 +494,7 @@ export function splitSearchPageSubForms(rawItems = [], subFormDefinitions = []) 
     throw new TypeError('subFormDefinitions must be a nonempty array.');
   }
   const normalizedItems = rawItems.map((raw, idx) => {
-    const parsedDims = raw?.pkg ?? parseRawDimensionString(raw?.pkgDimensions ?? raw?.pkg_dimensions);
-    const parsedWt = raw?.weight_lb ?? raw?.unit_weight_lb ?? parseRawWeightLb(raw?.pkgWeight ?? raw?.pkg_weight);
+    const pkg = searchListingPackage(raw);
     const listPrice = finite(raw?.list_price_usd) ? raw.list_price_usd
       : (finite(raw?.price_usd) ? raw.price_usd : (finite(raw?.price) ? raw.price : null));
     let ongoingCouponPct = finite(raw?.ongoing_coupon_pct) ? raw.ongoing_coupon_pct : null;
@@ -497,12 +514,7 @@ export function splitSearchPageSubForms(rawItems = [], subFormDefinitions = []) 
       list_price_usd: listPrice,
       ...(ongoingCouponPct !== null ? { ongoing_coupon_pct: ongoingCouponPct } : {}),
       ...(ongoingCouponUsd !== null ? { ongoing_coupon_usd: ongoingCouponUsd } : {}),
-      ...(parsedDims ? {
-        pkg: {
-          ...parsedDims,
-          ...(parsedWt !== null ? { unit_weight_lb: parsedWt } : {}),
-        },
-      } : {}),
+      ...(pkg ? { pkg } : {}),
     };
   });
 
@@ -544,6 +556,40 @@ export function splitSearchPageSubForms(rawItems = [], subFormDefinitions = []) 
 
 const DEFAULT_NEWCOMER_MAX_AGE_DAYS = BUSINESS_THRESHOLDS.newcomer_max_age_days;
 const DEFAULT_HEAVY_COUPON_THRESHOLD = BUSINESS_THRESHOLDS.heavy_single_coupon_pct_threshold;
+
+// Keep the historical list and its payable price together for the FBA fee tier.
+// Keepa returns a list-price median even when it did not receive a coupon series.
+export function resolveRegularBandOffer(regularListPrice, keepaFacts, listing = {}, heavyCouponThreshold = DEFAULT_HEAVY_COUPON_THRESHOLD) {
+  if (!finite(regularListPrice) || regularListPrice <= 0) return null;
+  const regular = { list_price_usd: regularListPrice, net_effective_price_usd: regularListPrice };
+  const terms = listingDiscountTerms(listing);
+  const projected = resolveListingNetPrice({ list_price_usd: regularListPrice, ...terms });
+  const realized = keepaFacts?.window_90d?.realized_net_median_usd ?? keepaFacts?.realized_net_90d_median_usd;
+  const hasCouponHistory = ['routine_under_20pct', 'heavy_ge_20pct'].includes(keepaFacts?.coupon_status);
+  if (finite(realized) && realized > 0 && (realized < regularListPrice || hasCouponHistory)) {
+    const discount = round(regularListPrice - realized, 2);
+    if (discount <= 0 || round(discount / regularListPrice, 6) >= heavyCouponThreshold) return regular;
+    if (projected.net_price_usd === realized) return { ...regular, ...terms, net_effective_price_usd: realized };
+    // A different historical coupon still pays the fee on its original gross price.
+    return { ...regular, ...couponCampaignTerms(listing), ongoing_coupon_usd: discount, net_effective_price_usd: realized };
+  }
+  const checkout = resolveListingNetPrice(listing);
+  // A receipt can explicitly show the same payable price as the Keepa series.
+  // Retain the gross price and its coupon when together they reproduce that checkout.
+  const observedCheckout = [listing.net_effective_price_usd, listing.net_price_usd, listing.price_usd,
+    listing.price, listing.buyboxPrice, listing.promo_price_usd].includes(regularListPrice);
+  if (observedCheckout && checkout.net_price_usd === regularListPrice && checkout.list_price_usd > regularListPrice &&
+      (terms.ongoing_coupon_usd || terms.ongoing_coupon_pct)) {
+    const spot = { list_price_usd: checkout.list_price_usd, ...terms };
+    const discounted = resolveListingNetPrice(spot);
+    if (discounted.net_price_usd === regularListPrice && discounted.single_coupon_fraction < heavyCouponThreshold) {
+      return { ...spot, net_effective_price_usd: regularListPrice };
+    }
+  }
+  if (!projected.valid || projected.single_coupon_fraction <= 0 || projected.single_coupon_fraction >= heavyCouponThreshold ||
+      checkout.single_coupon_fraction >= heavyCouponThreshold) return regular;
+  return { ...regular, ...terms, net_effective_price_usd: projected.net_price_usd };
+}
 
 function historicalPrices(raw) {
   return ['keepa_90d_median_usd', 'historical_regular_price_usd']
@@ -630,9 +676,7 @@ function inspectRowKeepaEvidence(raw, asOfDate) {
   const rawSpanDays = dateDerivedSpanDays !== null
     ? (reportedSpanDays !== null ? Math.min(dateDerivedSpanDays, reportedSpanDays) : dateDerivedSpanDays)
     : (facts?.window_90d === null && explicitHasTimestamps === true ? 0 : null);
-  const cutoffIso = typeof asOfDate === 'string' && validIsoDate(asOfDate.trim().slice(0, 10))
-    ? asOfDate.trim().slice(0, 10)
-    : null;
+  const cutoffIso = utcObservationDay(asOfDate);
   let effectiveSpanDays = rawSpanDays;
   if (hasValidWindowDates && cutoffIso) {
     if (w90End > cutoffIso) {
@@ -681,6 +725,9 @@ function inspectRowKeepaEvidence(raw, asOfDate) {
   ) ? facts.keepa_90d_median_usd : null;
   const datedWindowMedianUsd = (
     hasDated90dWindow &&
+    // Older receipts may omit the regular median. An explicit null excludes it,
+    // for example when the listing carried a heavy coupon throughout the window.
+    facts?.keepa_90d_median_usd !== null &&
     finite(facts?.window_90d?.median_usd) &&
     facts.window_90d.median_usd > 0
   ) ? facts.window_90d.median_usd : null;
@@ -715,6 +762,7 @@ function inspectRowKeepaEvidence(raw, asOfDate) {
     : null;
 
   return {
+    facts,
     hasKeepaPayload: Boolean(hasRawSeries || candidateFacts || explicitHasTimestamps !== null || isPackageOnly || hasUndatedOnlyMedian),
     keepaAsinMismatch,
     isUndatedKeepa,
@@ -772,13 +820,8 @@ export function resolveHolidayPromoReference(raw, netPrice, {
     return historicalPrices(raw)[0] ?? null;
   }
   const priceRes = resolveListingNetPrice(raw);
-  const hasExplicitCouponToken =
-    (finite(raw?.ongoing_coupon_usd) && raw.ongoing_coupon_usd > 0) ||
-    (finite(raw?.coupon_usd) && raw.coupon_usd > 0) ||
-    (finite(raw?.ongoing_coupon_pct) && raw.ongoing_coupon_pct > 0) ||
-    (finite(raw?.coupon_pct) && raw.coupon_pct > 0) ||
-    (raw?.coupon !== undefined && parseSingleUnitUsdCoupon(raw.coupon).type !== 'none');
-  const isRoutineSmallCoupon = hasExplicitCouponToken &&
+  const terms = listingDiscountTerms(raw);
+  const isRoutineSmallCoupon = (terms.ongoing_coupon_usd || terms.ongoing_coupon_pct) &&
     priceRes.valid &&
     priceRes.discount_fraction > 0 &&
     priceRes.discount_fraction < heavy_coupon_threshold;
@@ -799,7 +842,7 @@ export function resolveHolidayPromoReference(raw, netPrice, {
   return null;
 }
 
-function resolveFulfillment(raw) {
+export function resolveFulfillment(raw) {
   const f = String(raw?.fulfillment_channel ?? raw?.fulfillment ?? raw?.fulfillment_type ?? '').trim().toUpperCase();
   if (!f) return 'UNKNOWN';
   if (f === 'AFN' || f === 'FBA') return 'FBA';
@@ -940,6 +983,9 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       }
     }
   }
+  const temporaryPromo = bucket => bucket === 'temporary_promo' || bucket === 'temporary_event_promo';
+  const primaryBucket = peer => !peer.ai_qualitative_bucket || peer.ai_qualitative_bucket === 'primary_comparable' ||
+    (temporaryPromo(peer.ai_qualitative_bucket) && peer.keepa_dated_90d_verified);
 
   let resolvedTargetTier = typeof target_size_tier === 'string' && target_size_tier.trim()
     ? target_size_tier.trim().toLowerCase().replace(/\s+/g, '_')
@@ -1142,6 +1188,12 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
     const aiBucket = rawAiBucket;
     const aiReasonZh = rawAiReasonZh;
     const keepaInfo = inspectRowKeepaEvidence(raw, as_of_date);
+    const clearance = detectKeepaVeteranClearanceOrWar(raw) || aiBucket === 'veteran_clearance_or_war';
+    const hasDatedMedian = !keepaInfo.datedEvidenceBlocked && keepaInfo.hasDated90dWindow && keepaInfo.datedKeepaMedianUsd !== null;
+    const decision = marketJudgeByAsin.get(asin);
+    const priceWatch = clearance || aiBucket === 'review_anomaly_watch';
+    const judgeVerified = hasDatedMedian && !priceWatch &&
+      ((decision?.bucket === 'primary_comparable' && decision.include_in_primary_band === true) || temporaryPromo(decision?.bucket));
 
     const promoRawInput = keepaInfo.datedKeepaMedianUsd !== null && !keepaInfo.datedEvidenceBlocked
       ? { ...raw, keepa_90d_median_usd: keepaInfo.datedKeepaMedianUsd }
@@ -1161,7 +1213,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       (raw?.ai_qualitative_bucket === 'temporary_event_promo' || raw?.temporary_event_promo === true),
     );
     const explicitKeepaUnsteady = Boolean(
-      !keepaInfo.datedEvidenceBlocked && (
+      !keepaInfo.datedEvidenceBlocked && !judgeVerified && (
         keepaInfo.parsedUnsteady ||
         (!hasConfirmedDatedTempPromo && (
           (raw?.keepa_price_steady === false && !keepaInfo.parsedSteady) ||
@@ -1172,12 +1224,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       ),
     );
     const datedSteadyKeepaRef = (
-      !keepaInfo.datedEvidenceBlocked &&
-      keepaInfo.hasDated90dWindow &&
-      !keepaInfo.parsedUnsteady &&
-      keepaInfo.datedKeepaMedianUsd !== null &&
-      !detectKeepaVeteranClearanceOrWar(raw) &&
-      !explicitKeepaUnsteady
+      hasDatedMedian && !priceWatch && !explicitKeepaUnsteady
     )
       ? { price_usd: keepaInfo.datedKeepaMedianUsd, source: 'keepa_90d_median_usd', dated_verified: true }
       : null;
@@ -1191,15 +1238,12 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         : null);
     const isAiNewcomerRef = rawAiBucket !== null && ['newcomer_reference', 'newcomer_launch_reference', 'newcomer_le_90d_launch_ref'].includes(rawAiBucket);
     const isNewcomerR59 = (ageDays !== null && ageDays <= spiral_max_age_days) || (ageDays === null && isAiNewcomerRef);
-    const isVeteranClearanceOrWar = ageDays !== null && !isNewcomerR59 && (
-      detectKeepaVeteranClearanceOrWar(raw) || aiBucket === 'veteran_clearance_or_war'
-    );
+    const isVeteranClearanceOrWar = ageDays !== null && !isNewcomerR59 && clearance;
     const isDated90dVerified = Boolean(
       !keepaInfo.datedEvidenceBlocked &&
-      !isVeteranClearanceOrWar &&
+      !priceWatch &&
       !explicitKeepaUnsteady &&
-      !keepaInfo.parsedUnsteady &&
-      keepaInfo.parsedSteady,
+      (keepaInfo.parsedSteady || judgeVerified),
     );
     const hasLegacyUnverifiedSteadyFlag = Boolean(
       !keepaInfo.datedEvidenceBlocked &&
@@ -1245,6 +1289,9 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         ...listingDiscountTerms(raw),
         ...(regularReference ? { regular_price_reference: regularReference } : {}),
         ...(steadyKeepaRef ? { keepa_steady_reference: steadyKeepaRef } : {}),
+        ...(!isNewcomerR59 && isDated90dVerified && datedSteadyKeepaRef ? {
+          band_offer: resolveRegularBandOffer(datedSteadyKeepaRef.price_usd, keepaInfo.facts, raw, heavy_coupon_threshold),
+        } : {}),
         keepa_dated_90d_verified: isDated90dVerified,
         keepa_steady_provenance: keepaSteadyProvenance,
         ...(isDated90dVerified ? { keepa_steady_verified: true } : {}),
@@ -1331,7 +1378,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         !e.cand.keepa_price_unsteady &&
         !(poolHasKeepaEvidence && e.cand.age_days !== null && e.cand.age_days >= effectiveVeteranMinAgeDays && !e.hasExplicitKeepaSteady) &&
         !(isolate_heavy_coupon_outliers && singleCouponFrac(e) >= heavy_coupon_threshold && !e.cand.keepa_steady_reference) &&
-        (!e.cand.ai_qualitative_bucket || e.cand.ai_qualitative_bucket === 'primary_comparable');
+        primaryBucket(e.cand);
       const ageTierRank = e => {
         if (!isPrimarySteady(e)) return 0;
         if (e.cand.age_days !== null && e.cand.age_days >= effectiveVeteranMinAgeDays) return 3;
@@ -1380,7 +1427,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       if (entry.steadyKeepaRef && (!requireDatedKeepa || entry.cand.keepa_dated_90d_verified === true)) {
         historicalPeers.push({
           asin: entry.cand.asin,
-          net_price_usd: entry.steadyKeepaRef.price_usd,
+          net_price_usd: entry.cand.band_offer?.net_effective_price_usd ?? entry.steadyKeepaRef.price_usd,
           monthly_units: entry.cand.monthly_units,
           source: entry.steadyKeepaRef.source,
         });
@@ -1405,17 +1452,16 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
     c.veteran_clearance_or_war_watch === true ||
     c.seed_merged_unverified_price === true ||
     c.keepa_price_unsteady === true ||
-    (c.ai_qualitative_bucket && c.ai_qualitative_bucket !== 'primary_comparable');
+    !primaryBucket(c);
 
   const singleCouponFractionOf = c => c.single_coupon_fraction ?? c.discount_fraction;
-
-  const resolveEffectiveRegularBandPrice = c => {
-    if (c.regular_price_reference) return c.regular_price_reference.price_usd;
-    if (singleCouponFractionOf(c) >= heavy_coupon_threshold && c.keepa_steady_reference) {
-      return c.keepa_steady_reference.price_usd;
-    }
-    return c.net_price_usd;
-  };
+  function rowAtBandPrice(row, fallbackPrice = row.net_price_usd) {
+    const terms = !row.band_offer && fallbackPrice === row.net_price_usd && singleCouponFractionOf(row) < heavy_coupon_threshold
+      ? listingDiscountTerms(row) : {};
+    const offer = row.band_offer ?? { net_effective_price_usd: fallbackPrice,
+      ...(Object.keys(terms).length ? { list_price_usd: row.list_price_usd, ...terms } : {}) };
+    return { ...row, observed_checkout_net_price_usd: row.net_price_usd, net_price_usd: offer.net_effective_price_usd, band_offer: offer };
+  }
 
   for (const item of candidates) {
     const isAiNewcomerBucket = Boolean(
@@ -1552,13 +1598,13 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       continue;
     }
 
+    const pricedRow = rowAtBandPrice(item, item.regular_price_reference?.price_usd ??
+      (itemSingleCouponFrac >= heavy_coupon_threshold ? item.keepa_steady_reference?.price_usd : undefined));
     const adjustedRow = {
-      ...item,
-      observed_checkout_net_price_usd: item.net_price_usd,
-      net_price_usd: resolveEffectiveRegularBandPrice(item),
+      ...pricedRow,
       ...(hasEventPromoDrop || itemSingleCouponFrac >= heavy_coupon_threshold ? {
         advisory_promo_indicator: true,
-        advisory_promo_note_zh: `当前单券折扣 ≥${Math.round(heavy_coupon_threshold * 100)}%，已采用 Keepa 平时稳态价 $${resolveEffectiveRegularBandPrice(item)} 计入主价位带`,
+        advisory_promo_note_zh: `当前单券折扣 ≥${Math.round(heavy_coupon_threshold * 100)}%，已采用 Keepa 平时稳态价 $${pricedRow.net_price_usd} 计入主价位带`,
       } : {}),
     };
 
@@ -1670,10 +1716,8 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         : '临时参考价位带（老品波动观察期·暂取≤90天新品常规价）';
     }
     mainstreamPool = (keepaBacked.length > 0 ? keepaBacked : newcomerCandidates).map(c => ({
-      ...c,
-      net_price_usd: (singleCouponFractionOf(c) >= heavy_coupon_threshold && c.keepa_dated_90d_verified === true && c.keepa_steady_reference)
-        ? c.keepa_steady_reference.price_usd
-        : c.net_price_usd,
+      ...rowAtBandPrice(c, singleCouponFractionOf(c) >= heavy_coupon_threshold && c.keepa_dated_90d_verified
+        ? c.keepa_steady_reference?.price_usd : undefined),
       ...(allUnder90dBlueOcean ? { blue_ocean_under_90d_reference: true } : {}),
       ...(conditionalPostCouponObservation ? { conditional_post_coupon_observation: true } : {}),
     }));

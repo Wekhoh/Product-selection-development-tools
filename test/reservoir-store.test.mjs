@@ -32,6 +32,26 @@ function evaluation(store, form, qualification, revision = 59) {
   }).evaluation;
 }
 
+test('a split lead resumes each form once and rejects a conflicting sibling without revising the stored forms', t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  store.reservoir.upsertReservoirItem(lead('generic-organizer', { physical_spec: null }));
+  const claim = store.reservoir.claimNextReservoirItem('split-queue');
+  const specifications = ['single', 'pair'].map(id => ({ form: formInput(id), card_as_of_date: '2026-11-28' }));
+  assert.throws(() => store.reservoir.expandInvestigatedLead(claim, [specifications[0], specifications[0]]), /distinct form_id/);
+  assert.equal(claim.form_id, null);
+  store.reservoir.expandInvestigatedLead(claim, specifications);
+  const rows = () => store.db.prepare('SELECT reservoir_id, form_id, target_spec_version, inspected_spec_sha256, card_as_of_date FROM reservoir_items ORDER BY form_id').all();
+  const before = rows();
+  store.reservoir.expandInvestigatedLead(claim, specifications.toReversed());
+  assert.deepEqual(rows(), before);
+  assert.throws(() => store.reservoir.expandInvestigatedLead(claim, [{ ...specifications[0] }, {
+    ...specifications[1], form: formInput('pair', 'different material'),
+  }]), /specification changed/);
+  assert.deepEqual(rows(), before);
+  assert.equal(store.getCandidateForm('pair').spec_version, 1);
+});
+
 test('unseen and pending pulls follow the presented specification through a restart', () => {
   withTempDir(dir => {
     const path = join(dir, 'queue.sqlite');

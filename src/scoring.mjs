@@ -1,9 +1,9 @@
 import { canonicalJson as canonicalJsonStable } from './utils/objects.mjs';
 import { applySelectionHold, factoryMarginScreen } from './selection-holds.mjs';
 // Offline trial calculations, with revision-50 replay. Importing performs no I/O.
-import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews } from './observations.mjs';
-import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { normalizeQueryKey } from './adapters/sif.mjs';
+import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews, toUsSiteCalendarDate, calendarDayDiff } from './observations.mjs';
+import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
+import { normalizeQueryKey } from './utils/objects.mjs';
 import { calculateEconomics, ledgerMeetsMarginFloor, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
 import {
   resolveEffectivePricing,
@@ -98,17 +98,6 @@ function medianRat(values) {
   return sorted.length % 2 ? sorted[mid] : ratDiv(ratAdd(sorted[mid - 1], sorted[mid]), rat(2n, 1n));
 }
 
-const US_SITE_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
-});
-function toUsSiteCalendarDate(value) {
-  if (!validDate(value)) return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
-  return US_SITE_DATE_FORMATTER.format(new Date(value));
-}
-function calendarDayDiff(laterCal, earlierCal) {
-  return Math.round((Date.parse(`${laterCal}T00:00:00Z`) - Date.parse(`${earlierCal}T00:00:00Z`)) / 86_400_000);
-}
 function ninetyCalendarDaysEarlier(isoCalDate) {
   return new Date(Date.parse(`${isoCalDate}T00:00:00Z`) - 90 * 86_400_000).toISOString().slice(0, 10);
 }
@@ -157,7 +146,8 @@ function context(candidate) {
     if (!text(entry?.id)) continue;
     if (seen.has(entry.id)) duplicates.add(entry.id);
     seen.add(entry.id);
-    if (!text(entry.source) || !validDate(entry.observed_at)) continue;
+    const datedReceipt = entry.observed_at == null && /^[a-f0-9]{64}$/.test(entry.receipt_sha256) && validDate(entry.verified_on);
+    if (!text(entry.source) || (!validDate(entry.observed_at) && !datedReceipt)) continue;
     evidence.set(entry.id, entry);
   }
   for (const id of duplicates) evidence.delete(id);
@@ -1088,12 +1078,14 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
 
   const validGrains = new Set([...R58_VALID_NEWCOMER_GRAINS, 'target_child_units']);
   const validObservationBases = new Set(['current_latest_30_days', 'sellersprite_near_30_days', 'NEAR_30_DAYS']);
-  const validCohortScopes = new Set(['current_relevant_bsr_top100', 'sellersprite_near_30_days', 'sellersprite_near_30_days_leaf']);
+  const vertical = cohort?.scope === 'matched_spec_search_peers';
+  const validCohortScopes = new Set(['matched_spec_search_peers', 'current_relevant_bsr_top100', 'sellersprite_near_30_days', 'sellersprite_near_30_days_leaf']);
   const validRefScopes = new Set([
     'current_relevant_bsr_top100_all_ages',
     'current_relevant_bsr_top100_mature_only',
     'sellersprite_near_30_days_all_ages',
     'sellersprite_near_30_days_mature_only',
+    ...(vertical ? ['category_report_all_ages', 'matched_spec_search_all_ages'] : []),
   ]);
 
   if (!cohort || cohort.reference_supported !== true || !validObservationBases.has(cohort.observation_basis) ||
@@ -1207,8 +1199,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       launchCal &&
       launchCal >= earliestCal &&
       launchCal <= obsCal &&
-      nodeMatchesOrOmittedNear30 &&
-      rankMatchesOrOptionalNear30,
+      (vertical || (nodeMatchesOrOmittedNear30 && rankMatchesOrOptionalNear30)),
     );
     if (launchCal && launchCal <= obsCal) {
       record.launch_calendar_date = launchCal;
@@ -1664,7 +1655,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     return null;
   };
 
-  if (Array.isArray(cohort.market_reference?.families) && cohort.market_reference.families.length > 0) {
+  if (!vertical && Array.isArray(cohort.market_reference?.families) && cohort.market_reference.families.length > 0) {
     const crossErr = checkCrossTableRef(cohort.market_reference.families);
     if (crossErr) return pending(crossErr);
   }
@@ -1688,12 +1679,13 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
 
   // Verified non-empty all-age (or r59 mature-only) market reference T (missing/empty/all-excluded T stays pending, never defaults to 10).
   const reference = cohort.market_reference;
+  const categoryBenchmark = vertical && reference?.scope === 'category_report_all_ages' ? reference.benchmark : null;
   if (!validRefScopes.has(reference?.scope) || reference.node !== cohort.relevant_bsr_node ||
     reference.period !== cohort.period || reference.grain !== cohort.grain ||
     (reference.window_days !== undefined && reference.window_days !== 30) ||
     !validGrains.has(reference.grain) || reference.deduplicated !== true ||
     reference.coverage_supported !== true || !hasEvidence(reference.evidence, ctx) ||
-    !Array.isArray(reference.families) || reference.families.length === 0) {
+    !Array.isArray(reference.families) || (!categoryBenchmark && reference.families.length === 0)) {
     return pending('A verified non-empty all-age sales reference T is required; missing T cannot default to 10.');
   }
   const allRefIds = reference.families.map(row => (text(row?.family_id) ? row.family_id.trim() : ''));
@@ -1718,12 +1710,12 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
   if (duplicateRefIdentity) {
     return pending('All-age reference families need unique family/ASIN identities and supported sales, including real zeros; missing T stays pending.');
   }
-  if (reference.families.some(row => !R58_VALID_COMPARABILITY.has(row?.comparability_verdict))) {
+  if (!vertical && reference.families.some(row => !R58_VALID_COMPARABILITY.has(row?.comparability_verdict))) {
     return pending('All-age reference families require explicit buyer-task comparability_verdict ("comparable"/"same_task" or "excluded_different_task"); missing/unknown T stays pending.');
   }
   const comparableRefFamilies = [];
   for (const row of reference.families) {
-    if (row?.comparability_verdict === 'excluded_different_task') {
+    if (!vertical && row?.comparability_verdict === 'excluded_different_task') {
       if (!text(row.reason) || !hasEvidence(row.evidence, ctx)) {
         return pending('Excluded all-age reference families require a reason and valid evidence.');
       }
@@ -1731,7 +1723,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     }
     comparableRefFamilies.push(row);
   }
-  if (comparableRefFamilies.length === 0) {
+  if (!categoryBenchmark && comparableRefFamilies.length === 0) {
     return pending('All-age reference contains zero buyer-task-comparable families; missing T cannot default to 10.');
   }
   for (const row of comparableRefFamilies) {
@@ -1745,7 +1737,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       return pending('All-age reference units_30d observations must cover the aligned 30-day cohort window and match cohort.grain.');
     }
   }
-  const refSales = comparableRefFamilies.map(row => readUnitsObservation(row?.units_30d));
+  const refSales = categoryBenchmark ? [readUnitsObservation(categoryBenchmark)] : comparableRefFamilies.map(row => readUnitsObservation(row?.units_30d));
   if (refSales.some(row => row.value === null)) {
     return pending('All-age reference families need unique identities and supported sales, including real zeros; missing T stays pending.');
   }
@@ -1758,7 +1750,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     sales_median: ratToNumber(tLoRat),
     effective_sales_median: ratToNumber(tEffLoRat),
     floor_applied: ratCmp(tLoRat, rat(10n, 1n)) < 0,
-    family_count: comparableRefFamilies.length,
+    family_count: categoryBenchmark ? reference.sample_count : comparableRefFamilies.length,
     grain: reference.grain,
     scope: reference.scope,
     task_filter_signature: reference.task_filter_signature ?? null,
@@ -2326,6 +2318,7 @@ export function resolveScenarioComparabilityLinkage(
             matchedAi = {
               subject_id: sId,
               disposition: disp,
+              action: gate4SubjectAction(subj),
               reason: text(subj.reason) ? subj.reason.trim() : '',
               review_id: text(ev.review_id ?? ev.review?.review_id) ? String(ev.review_id ?? ev.review?.review_id).trim() : null,
               evidence_ids: Array.isArray(subj.evidence_ids) ? subj.evidence_ids.filter(text) : [],
@@ -2352,7 +2345,7 @@ export function resolveScenarioComparabilityLinkage(
     };
   }
 
-  if (matchedAi && (matchedAi.disposition === 'excluded' || matchedAi.disposition === 'pending')) {
+  if (matchedAi?.action === 'recompute') {
     return {
       status: matchedAi.disposition === 'excluded' ? 'ai_dispute_pending_ruling' : 'ai_pending_evidence',
       needs_ruling: true,
@@ -3432,7 +3425,6 @@ function evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, scre
   const aprItem = itemById.get('applicable_public_requirements');
   const aprInput = candidate?.judgments?.applicable_public_requirements;
   const sdrInput = candidate?.judgments?.specific_design_rights;
-  const REGISTRY_ACCESS_FAILURE_RE = /(?:registry\s+unavailable|access\s+failed|connection\s+failed|unreachable|search\s+(?:failed|unavailable|not\s+completed|incomplete)|http\s+[45]\d\d|\b(?:429|500|502|503|504)\b|rate[- ]?limit\w*|too\s+many\s+requests|quota\s*exceeded|throttl\w*|could\s+not\s+(?:access|reach|query|search|verify)|timeout|(?:查询|检索|公开初筛|初查)?未完成|连接失败|访问失败|检索失败|返回\s*(?:429|5\d\d)|限流|频率限制|请求过多|稍后重试|无法(?:访问|连接|查询|查验|核实)|未能(?:查验|查询|访问|检索)|查询失败|暂[时]?不可用|登记库.*不可用|超时)/i;
   if (
     aprInput?.proven_conflict === true ||
     aprInput?.hard_ban === true ||
@@ -3442,8 +3434,6 @@ function evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, scre
     sdrInput?.prescreen_completed === false ||
     aprInput?.registry_unavailable === true ||
     sdrInput?.registry_unavailable === true ||
-    REGISTRY_ACCESS_FAILURE_RE.test(String(aprInput?.reason ?? '')) ||
-    REGISTRY_ACCESS_FAILURE_RE.test(String(sdrInput?.reason ?? '')) ||
     (aprItem?.status === 'scored' && aprItem.score === 0 && aprInput?.hard_ban === true)
   ) {
     return { eligible: false, items: [] };
@@ -3985,7 +3975,14 @@ function buildOperationalDisclosuresR58(candidate, scenarios = []) {
 
 export function scoreCandidate(candidate, profile, internal = null) {
   const score = evaluateCandidate(candidate, profile, internal);
-  return internal ? score : applySelectionHold(score, candidate);
+  if (internal) return score;
+  const result = applySelectionHold(score, candidate);
+  if (candidate.selection_checks) {
+    result.target_leaf_node = candidate.selection_checks.target_leaf_node ?? null;
+    result.complete_leaf_count = candidate.selection_checks.complete_leaf_count ?? null;
+    result.patent_view_gaps = candidate.patent_view_gaps ?? [];
+  }
+  return result;
 }
 
 function evaluateCandidate(candidate, profile, internal) {

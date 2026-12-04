@@ -47,6 +47,48 @@ const VALID_1X1_PNG_B64 =
 
 const withTempDirAsync = fn => _withTempDirAsync('openai-core-test-', fn);
 
+test('batch wire carries the original specification photo while the persisted validation context keeps a digest', () => {
+  const image = 'data:image/png;base64,' + VALID_1X1_PNG_B64;
+  const input = {
+    scope: 'stage2_peer_comparability', buyer_task: 'Hold a fixture',
+    target_spec: { label: 'Sample' }, peer_listing: { label: 'Peer' },
+    images: [image], evidence_refs: ['catalog-image'],
+  };
+  const task = 'spec-matcher';
+  const body = openaiIndex.buildWorkflowTaskRequest(task, input);
+  const built = buildBatchJsonl([{ custom_id: 'compare', body, workflow_context: { task, input } }]);
+  assert.ok(built.jsonl.includes(image));
+  const persisted = built.batch_manifest.line_specs.compare.workflow_context;
+  assert.equal(JSON.stringify(persisted).includes(VALID_1X1_PNG_B64), false);
+  assert.ok(JSON.stringify(persisted).includes(sha256Hex(Buffer.from(VALID_1X1_PNG_B64, 'base64'))));
+  assert.deepEqual(persisted.input.evidence_refs, ['catalog-image']);
+});
+
+test('legacy inspection recognizes an intact zero-use provider cancellation without clearing unverified rows', async () => {
+  await withTempDirAsync(async directory => {
+    const path = join(directory, 'budget.sqlite3');
+    const source = new DatabaseSync(path);
+    source.exec(`CREATE TABLE requests (
+      request_id TEXT, status TEXT, month_utc TEXT, reserved_cents INTEGER, provider_response_id TEXT,
+      raw_receipt_json TEXT, raw_receipt_sha256 TEXT, background_usage_floor_micros INTEGER
+    )`);
+    const insert = source.prepare('INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    for (const [id, status, receiptId, floor] of [
+      ['good', 'pending_recovery', 'good', 0],
+      ['mismatch', 'cancelled', 'other', 0],
+      ['used', 'cancelled', 'used', 10_000],
+    ]) {
+      const raw = JSON.stringify({ id: 'resp_' + receiptId, status: 'cancelled', usage: null, output: [] });
+      insert.run(id, status, '2026-11', 0, 'resp_' + id, raw, sha256Hex(raw), floor);
+    }
+    source.close();
+    const original = sha256Hex(readFileSync(path));
+    const summary = inspectLegacyAutopilotBudget(path, { monthUtc: '2026-11' });
+    assert.equal(summary.unresolved_count, 2);
+    assert.equal(sha256Hex(readFileSync(path)), original);
+  });
+});
+
 function createActivatedMemoryLedger({
   accountScope = 'openai-default',
   monthUtc = '2026-11',

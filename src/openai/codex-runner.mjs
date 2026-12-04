@@ -16,6 +16,7 @@
  *    exact untrimmed `raw_output_original_base64` + `raw_output_sha256` and `execution_provenance`, verified by
  *    `verifySavedCodexReceipt`.
  */
+import { hasValidRasterMagicBytes } from '../utils/raster.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -56,6 +57,7 @@ import {
   containsSecretToken,
   detectRawPii,
   sanitizeDiagnosticText,
+  scrubLocalUserPaths,
 } from '../contracts.mjs';
 import { canonicalJson, sha256Hex } from '../store.mjs';
 import { generatePiiSafeUuid, isPlainObject } from '../utils/objects.mjs';
@@ -776,34 +778,6 @@ export function verifyCodexSubscriptionReady(childEnv, fsImpl = { existsSync, re
       { code: 'CODEX_SUBSCRIPTION_AUTH_REQUIRED' },
     );
   }
-}
-
-function hasValidRasterMagicBytes(buf, lowerExt) {
-  if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
-  if (lowerExt === '.png') {
-    return (
-      buf.length >= 8 &&
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47 &&
-      buf[4] === 0x0d &&
-      buf[5] === 0x0a &&
-      buf[6] === 0x1a &&
-      buf[7] === 0x0a
-    );
-  }
-  if (lowerExt === '.jpg' || lowerExt === '.jpeg') {
-    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
-  }
-  if (lowerExt === '.webp') {
-    return (
-      buf.length >= 12 &&
-      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      buf.subarray(8, 12).toString('ascii') === 'WEBP'
-    );
-  }
-  return false;
 }
 
 /**
@@ -1918,6 +1892,22 @@ function retainUnverifiedOutputArtifact({
   }
 }
 
+function scrubReceiptDiagnostic(text, secretPlaceholder) {
+  if (typeof text !== 'string' || !text) return null;
+  let diagnostic = text;
+  if (/^\s*[\[{]/.test(text)) {
+    // JSON strings can encode directory separators as Unicode escapes. Scrub their
+    // decoded values before writing the diagnostic alongside the signed original.
+    try {
+      diagnostic = JSON.stringify(scrubLocalUserPaths(JSON.parse(text)));
+    } catch {
+      // Incomplete output and command banners remain plain-text diagnostics.
+    }
+  }
+  const clean = sanitizeDiagnosticText(scrubLocalUserPaths(diagnostic));
+  return containsSecretToken(clean) ? secretPlaceholder : clean;
+}
+
 function writePrivateCodexReceipt({
   receiptPath = null,
   receiptDir = null,
@@ -1964,21 +1954,11 @@ function writePrivateCodexReceipt({
   // For private `.local/` Codex receipts, check ONLY real credential/secret tokens (`containsSecretToken`) —
   // never wipe `raw_output_original_base64` merely because local review text cites `<local-user-path>` paths or public web/patent contacts!
   const originalSafeToPersistUtf8 = untrimmedUtf8 !== null && !containsSecretToken(untrimmedUtf8);
-  let scrubbedRaw = untrimmedUtf8 !== null
-    ? sanitizeDiagnosticText(untrimmedUtf8)
-    : null;
-  if (scrubbedRaw !== null && containsSecretToken(scrubbedRaw)) {
-    scrubbedRaw = '[REDACTED_SECRET_OUTPUT]';
-  }
-  let scrubbedStderr = typeof stderrText === 'string' && stderrText.length > 0
-    ? sanitizeDiagnosticText(stderrText.slice(0, 8192))
-    : null;
-  if (scrubbedStderr !== null && containsSecretToken(scrubbedStderr)) {
-    scrubbedStderr = '[REDACTED_SECRET_STDERR]';
-  }
+  const scrubbedRaw = scrubReceiptDiagnostic(untrimmedUtf8, '[REDACTED_SECRET_OUTPUT]');
+  const scrubbedStderr = scrubReceiptDiagnostic(stderrText?.slice(0, 8192), '[REDACTED_SECRET_STDERR]');
 
   const receiptBody = {
-    schema_version: 1,
+    schema_version: 2,
     kind: 'codex_exec_receipt',
     recorded_at: new Date().toISOString(),
     receipt_nonce: generatePiiSafeUuid(),
@@ -2503,16 +2483,12 @@ export async function runCodexExecJson({
         );
       }
 
-      let scrubbedFirstStderr = sanitizeDiagnosticText(firstStderr);
-      if (containsSecretToken(scrubbedFirstStderr)) {
-        scrubbedFirstStderr = '[REDACTED_SECRET_STDERR]';
-      }
       firstAttemptDiagnostics = {
         attempt: 1,
         requested_service_tier: 'ultrafast',
         exit_code: firstRun.procRes.exitCode,
         first_attempt_receipt_sha256: firstAttemptReceiptSha256,
-        stderr_scrubbed: scrubbedFirstStderr,
+        stderr_scrubbed: scrubReceiptDiagnostic(firstStderr, '[REDACTED_SECRET_STDERR]'),
       };
       tierFallbackUsed = true;
       effectiveServiceTier = 'standard';
@@ -3547,7 +3523,7 @@ export async function runCodexEvidenceReview(packetInput, {
     }
   }
 
-  const validated = execResult.post_validated;
+  const validated = scrubLocalUserPaths(execResult.post_validated);
   const finalCandId = typeof candidateId === 'string' && candidateId.trim() ? candidateId.trim() : null;
   const finalSpecSha = typeof formSpecSha256 === 'string' && formSpecSha256.trim() ? formSpecSha256.trim() : null;
 

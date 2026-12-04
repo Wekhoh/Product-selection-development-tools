@@ -17,6 +17,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { crc32 } from 'node:zlib';
 import { assertNoRawPii, containsSecretToken, detectRawPii, sanitizeDiagnosticText } from '../src/contracts.mjs';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
 import { replayBatchIntoStore } from '../src/history-import.mjs';
@@ -59,10 +60,8 @@ import {
   SOCIAL_BRIDGE_JSON_SCHEMA,
   SPEC_MATCHER_JSON_SCHEMA,
   VISION_1688_INSPECT_JSON_SCHEMA,
-  VISION_1688_JSON_SCHEMA,
   VISUAL_CLUSTER_CHOICES,
   build1688VisionInspectRequest,
-  build1688VisionRequest,
   buildMarketObservationRequest,
   buildReviewJudgeRequest,
   buildRightsPreScreenRequest,
@@ -75,7 +74,6 @@ import {
   freezeWorkflowTaskContext,
   getStage1DecisionQuestionIds,
   parse1688VisionInspectResult,
-  parse1688VisionResult,
   parseMarketObservationResult,
   parseReviewJudgeResult,
   parseRightsPreScreenResult,
@@ -83,6 +81,7 @@ import {
   parseSpecMatcherResult,
   parseStage1DecisionsResponses,
   parseWorkflowTaskResult,
+  prepareWorkflowTaskRequest,
   resolveRelevantRegulatoryFrameworks,
 } from '../src/openai/workflow-tasks.mjs';
 import {
@@ -106,6 +105,31 @@ const SYNTH_WEBP_BYTES = Buffer.concat([
 ]);
 
 const withTempDirAsync = fn => _withTempDirAsync('openai-tasks-test-', fn);
+
+test('review-judge sends attributed review evidence with buyer identities and contact details removed', () => {
+  const row = {
+    reviewId: 'SYN-REVIEW-1', skus: ['Size: 25 Pack'], star: 2, helpful: 3, vine: false,
+    author: 'Synthetic Reviewer', reviewerName: 'Synthetic Reviewer', customerName: 'Synthetic Buyer',
+    nickname: 'synthetic-handle', profileUrl: 'https://example.invalid/member/private-handle', reviewerId: 'SYN-BUYER-ID', id: 'SYN-BUYER-ID',
+    title: 'Synthetic Reviewer: loose handle (202) 555-0147',
+    content: 'The latch slips. Call 202-555-0154 or write to buyer@example.invalid.',
+  };
+  for (const field of ['reviews', 'evidence_items']) {
+    const input = { item_id: 'feasible_light_differentiation', candidate_spec: { label: 'Synthetic latch' },
+      target_variant_sku: '25 Pack', [field]: [row] };
+    const prepared = prepareWorkflowTaskRequest('review-judge', input);
+    for (const request of [prepared.request, buildReviewJudgeRequest(input)]) {
+      const { reviews } = JSON.parse(request.input[1].content[0].text);
+      const text = JSON.stringify(reviews);
+      assert.doesNotMatch(text, /Synthetic Reviewer|Synthetic Buyer|synthetic-handle|private-handle|SYN-BUYER-ID|555-01|buyer@example/);
+      assert.match(text, /loose handle/);
+      assert.match(text, /The latch slips/);
+      assert.equal(reviews[0].helpful, 3);
+    }
+    assert.doesNotMatch(JSON.stringify(prepared.input), /Synthetic Reviewer|Synthetic Buyer|synthetic-handle|private-handle|SYN-BUYER-ID|555-01|buyer@example/);
+    assert.deepEqual(prepared.input.reviews.map(review => [review.review_id, review.sku_verified]), [['SYN-REVIEW-1', true]]);
+  }
+});
 
 function assertStrictAndDeepFrozenSchema(node, path = 'root') {
   assert.ok(node && typeof node === 'object', `${path} must be an object`);
@@ -244,6 +268,7 @@ function makeValidReviewOutput(frozenPacket, overrides = {}) {
       {
         subject_id: 'peer-synth-1',
         disposition: 'included',
+        finding_kind: 'none',
         criterion_ids: ['c-material-load', 'c-bundle-parity'],
         evidence_ids: ['ev-1'],
         reason: 'Fact evidence ev-1 confirms 2-piece 6061 aluminum pair for 3/4-in T-track.',
@@ -251,6 +276,7 @@ function makeValidReviewOutput(frozenPacket, overrides = {}) {
       {
         subject_id: 'peer-synth-2',
         disposition: 'excluded',
+        finding_kind: 'false_material_claim',
         criterion_ids: ['c-material-load', 'c-bundle-parity'],
         evidence_ids: ['ev-2'],
         reason: 'Fact evidence ev-2 shows single ABS plastic piece for proprietary rail.',
@@ -258,6 +284,7 @@ function makeValidReviewOutput(frozenPacket, overrides = {}) {
       {
         subject_id: 'peer-synth-3',
         disposition: 'pending',
+        finding_kind: 'sample_confirmation',
         criterion_ids: ['c-bundle-parity'],
         evidence_ids: ['ev-3'],
         reason: 'Alloy and rail dimensions are unverified in ev-3; kept pending.',
@@ -335,14 +362,11 @@ function createMockSpawn(handler) {
 }
 
 test('OpenAI Strict JSON Schemas (P2-05): all exported schemas are recursively deep-frozen with 100% required keys', () => {
-  assert.equal(VISION_1688_JSON_SCHEMA, VISION_1688_INSPECT_JSON_SCHEMA);
-  assert.equal(parse1688VisionResult, parse1688VisionInspectResult);
 
   const schemas = [
     ['EVIDENCE_REVIEW_JSON_SCHEMA', EVIDENCE_REVIEW_JSON_SCHEMA],
     ['SOCIAL_BRIDGE_JSON_SCHEMA', SOCIAL_BRIDGE_JSON_SCHEMA],
     ['SPEC_MATCHER_JSON_SCHEMA', SPEC_MATCHER_JSON_SCHEMA],
-    ['VISION_1688_JSON_SCHEMA', VISION_1688_JSON_SCHEMA],
     ['RIGHTS_PRESCREEN_JSON_SCHEMA', RIGHTS_PRESCREEN_JSON_SCHEMA],
     ['REVIEW_JUDGE_JSON_SCHEMA', REVIEW_JUDGE_JSON_SCHEMA],
   ];
@@ -1106,6 +1130,76 @@ test('codex-runner (P0-26, P0-27, P0-28, P2-08, P2-09): mandatory guards, allowl
   });
 });
 
+test('Codex receipts redact local paths in signed diagnostics while authenticating the original provider bytes', async () => {
+  await withTempDirAsync(async dir => {
+    const packet = makeSamplePacketInput({ execution_policy_ref: { scope: 'local-only-policy', enabled: true } });
+    const frozen = freezeEvidenceReviewPacket(packet);
+    const output = makeValidReviewOutput(frozen);
+    output.conclusion += ' Reviewed C:\\Users\\SyntheticOperator\\proof.json';
+    output.subjects[0].evidence_ids.push(
+      'C:\\Users\\Local Buyer\\First folder\\catalog.json',
+      'C:\\Users\\Local Buyer\\Second folder\\catalog.json',
+    );
+    // JSON permits escaped separators; scrubbing the serialized bytes alone misses these.
+    const providerText = JSON.stringify(output).replaceAll('\\\\', '\\u005c') + '\n';
+    const archived = await runCodexEvidenceReview(packet, {
+      enabled: true,
+      testMode: true,
+      reasoningEffort: 'max',
+      receiptStoreDir: dir,
+      mockExecutor: async ({ outputFilePath }) => {
+        writeFileSync(outputFilePath, providerText, 'utf8');
+        return { exitCode: 0, stderr: 'workdir: /home/SyntheticOperator/receipts' };
+      },
+    });
+    assert.equal(archived.status, 'ready');
+    const bytes = readFileSync(join(dir, 'receipt-' + archived.receipt_sha256 + '.json'));
+    const receipt = JSON.parse(bytes);
+    assert.doesNotMatch(receipt.raw_output_scrubbed, /SyntheticOperator/);
+    assert.doesNotMatch(receipt.stderr_scrubbed, /SyntheticOperator/);
+    assert.match(receipt.raw_output_scrubbed, /\[REDACTED_PATH:[0-9a-f]+\]/);
+    assert.doesNotMatch(receipt.raw_output_scrubbed, /Local Buyer|First folder|Second folder/);
+    assert.equal(sha256Hex(bytes), archived.receipt_sha256);
+    assert.equal(sha256Hex(Buffer.from(providerText)), archived.raw_output_sha256);
+    const verified = verifySavedCodexReceipt(archived, { receiptStoreDir: dir, allowTestDouble: true });
+    assert.equal(verified.verified, true);
+    assert.match(archived.review.conclusion, /\[REDACTED_PATH:[0-9a-f]+\]/);
+    const candidate = { id: frozen.candidate.subject_id };
+    const attached = attachCandidateEvidenceReview(candidate, archived, frozen, {
+      allowTestDoubleReceipt: true, receiptStoreDir: dir,
+    });
+    assert.equal(attached.validated_envelope, true);
+    assert.equal(new Set(attached.subjects[0].evidence_ids).size, 3);
+    assert.equal(verifySavedCodexReceipt(attached, { receiptStoreDir: dir, allowTestDouble: true }).verified, true);
+    assert.equal(verified.raw_review.conclusion, archived.review.conclusion);
+    // A historical envelope can still carry the original text; prove its byte parity first.
+    assert.equal(verifySavedCodexReceipt({ ...archived, review: output }, { receiptStoreDir: dir, allowTestDouble: true }).verified, true);
+    const historicalReview = structuredClone(output);
+    for (const subject of historicalReview.subjects) delete subject.finding_kind;
+    const historicalText = JSON.stringify(historicalReview);
+    const historicalReceipt = {
+      ...receipt, schema_version: 1, raw_output_original_utf8: historicalText,
+      raw_output_original_base64: Buffer.from(historicalText).toString('base64'), raw_output_sha256: sha256Hex(historicalText),
+    };
+    const historicalBytes = Buffer.from(JSON.stringify(historicalReceipt));
+    const historicalSha = sha256Hex(historicalBytes);
+    writeFileSync(join(dir, 'receipt-' + historicalSha + '.json'), historicalBytes);
+    const historical = { ...archived, receipt_sha256: historicalSha, private_receipt_ref: "codex-receipt:" + historicalSha, raw_output_sha256: historicalReceipt.raw_output_sha256, review: historicalReview };
+    assert.equal(verifySavedCodexReceipt(historical, { receiptStoreDir: dir, allowTestDouble: true }).verified, true);
+    // Some archived envelopes already applied the old path scrubber, including
+    // its first-space truncation. Rehydrate safe, distinct references from signed bytes.
+    const oldProjection = structuredClone(historicalReview);
+    oldProjection.conclusion = oldProjection.conclusion.replace('C:\\Users\\SyntheticOperator\\proof.json', '[REDACTED_PATH]');
+    oldProjection.subjects[0].evidence_ids = ['ev-1', '[REDACTED_PATH] Buyer\\First folder\\catalog.json', '[REDACTED_PATH] Buyer\\Second folder\\catalog.json'];
+    const historicalAttached = attachCandidateEvidenceReview(candidate, { ...historical, review: oldProjection }, frozen, {
+      allowTestDoubleReceipt: true, receiptStoreDir: dir,
+    });
+    assert.equal(historicalAttached.validated_envelope, true);
+    assert.deepEqual(historicalAttached.subjects[0].evidence_ids, attached.subjects[0].evidence_ids);
+    assert.equal(verifySavedCodexReceipt(historicalAttached, { receiptStoreDir: dir, allowTestDouble: true }).verified, true);
+  });
+});
+
 test('codex-runner (P1-06, P1-07, P0-24, P1-19): isolated empty sandbox, attachment_sha256s, receipt persistence before temp cleanup, and timeout -> pending_recovery', async () => {
   await withTempDirAsync(async (dir) => {
     const imgPath = join(dir, 'sheet.png');
@@ -1188,6 +1282,7 @@ test('codex-runner (P1-06, P1-07, P0-24, P1-19): isolated empty sandbox, attachm
       badReview.subjects[2] = {
         subject_id: 'peer-synth-3',
         disposition: 'included',
+        finding_kind: 'none',
         criterion_ids: ['c-material-load', 'c-bundle-parity'],
         evidence_ids: [],
         reason: `Unsupported inclusion with phone ${synthPhoneInReason}.`,
@@ -1544,7 +1639,6 @@ test('workflow-tasks Tasks 2-6 (P1-10, P1-11, P1-14, P2-05): full-envelope refus
     component_gaps: ['Inner tub 304 stainless vs ABS unconfirmed'],
     wangwang_questions: ['请问内胆材质是304不锈钢还是ABS塑料？'],
   };
-  assert.equal(parse1688VisionResult(valid1688Payload, { target_spec: { pieces: 1 } }).valid, true);
 
   // Task 5: RightsPreScreen + P2-05 missing required key (`identifier`) rejected before normalization
   const validRightsPayload = {
@@ -2343,7 +2437,6 @@ test('Round 2 codex-runner regressions (P0-24, P0-25, P0-26, P0-27, P0-28, P1-06
 });
 
 test('Round 2 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14, P2-New)', () => {
-  assert.equal(build1688VisionRequest, build1688VisionInspectRequest);
 
   // 1. P1-01 & P1-14: extractStructuredResponsePayload inspects `raw.raw_response` & `part.error` BEFORE `raw.parsed`
   const sampleSocialPayload = {
@@ -2619,14 +2712,14 @@ test('Round 2 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14, P2-
     /magic-byte/i,
   );
   assert.throws(
-    () => build1688VisionRequest({
+    () => build1688VisionInspectRequest({
       target_spec: { material: 'aluminum' },
       images: ['https://example.com/1688-cad.png'],
     }),
     /remote https:\/\/ image URLs are forbidden/i,
   );
   assert.throws(
-    () => build1688VisionRequest({
+    () => build1688VisionInspectRequest({
       target_spec: { material: 'aluminum' },
       images: [disguisedPngUri],
     }),
@@ -3668,7 +3761,7 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
         },
       }],
     });
-    assert.equal(batchRes.evaluations[0].queue_bucket, 'excluded', 'Terra rights_prescreen ran before scoreBatch and vetoed proven conflict');
+    assert.equal(batchRes.evaluations[0].queue_bucket, 'pending', 'A cited active design still needs the signed official-figure and product comparison.');
   } finally {
     store.close();
   }
@@ -3705,7 +3798,7 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
   const cnPublicFail = resolveStage1QualitativeJudgments({
     rights_prescreen: {
       specific_design_rights: { status: 'no_public_hit_observed', summary: 'Checked.' },
-      applicable_public_requirements: { status: 'needs_verification', frameworks_checked: ['CPSC'], summary: 'CPSC 登记库查询未完成，暂时不可用。' },
+      applicable_public_requirements: { status: 'needs_verification', frameworks_checked: ['CPSC'], registry_unavailable: true, summary: 'CPSC 登记库查询未完成，暂时不可用。' },
     },
   });
   assert.equal(cnPublicFail.judgments.applicable_public_requirements.prescreen_completed, false);
@@ -3749,7 +3842,7 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
   );
   const j429 = resolveStage1QualitativeJudgments({
     rights_prescreen: {
-      specific_design_rights: { status: 'needs_verification', summary: '公开登记库返回 429，请稍后重试。', citations: [] },
+      specific_design_rights: { status: 'needs_verification', registry_unavailable: true, summary: '公开登记库返回 429，请稍后重试。', citations: [] },
       applicable_public_requirements: { status: 'no_public_hit_observed', frameworks_checked: ['CPSC'], summary: 'Checked.' },
     },
   });
@@ -3757,7 +3850,7 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
   const jTmFail = resolveStage1QualitativeJudgments({
     rights_prescreen: {
       specific_design_rights: { status: 'no_public_hit_observed', summary: 'Checked.' },
-      trademark_conflicts: { status: 'needs_verification', summary: '公开登记库连接失败，未能查验。', citations: [] },
+      trademark_conflicts: { status: 'needs_verification', registry_unavailable: true, summary: '公开登记库连接失败，未能查验。', citations: [] },
       applicable_public_requirements: { status: 'no_public_hit_observed', frameworks_checked: ['CPSC'], summary: 'Checked.' },
     },
   });
@@ -3830,7 +3923,8 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
     rights_prescreen: parseRightsPreScreenResult({
       schema_version: 1, contract: 'RightsAndCompliancePreScreener',
       specific_design_rights: cleanSec,
-      trademark_conflicts: { status: 'needs_verification', summary: '只查到近似商标的登记索引。公开注册商品服务清单未返回，是否覆盖本款须补查官方登记页。', citations: [{ ...actCit, applies_to_target_spec: null }] },
+      trademark_conflicts: { status: 'needs_verification', prescreen_completed: false, registry_unavailable: false,
+        summary: '只查到近似商标的登记索引。公开注册商品服务清单未返回，是否覆盖本款须补查官方登记页。', citations: [{ ...actCit, applies_to_target_spec: null }] },
       applicable_public_requirements: { ...cleanSec, frameworks_checked: ['Other'] },
       trade_duty_alerts: { status: 'unknown', summary: 'N/A', citations: [] },
       disclaimer: 'Not legal advice.',
@@ -3897,7 +3991,7 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
         gate4Args = args;
         writeFileSync(outputFilePath, JSON.stringify({
           schema_version: frozenInh.schema_version, review_id: frozenInh.review_id, packet_sha256: frozenInh.packet_sha256,
-          subjects: [{ subject_id: 'box', disposition: 'included', criterion_ids: ['fit'], evidence_ids: ['e1'], reason: 'Clean.' }],
+          subjects: [{ subject_id: 'box', disposition: 'included', finding_kind: 'none', criterion_ids: ['fit'], evidence_ids: ['e1'], reason: 'Clean.' }],
           answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation: 'Clean.' }],
           contradictions: [], gaps: [], conclusion: 'Verified.',
         }), 'utf8');
@@ -4102,6 +4196,11 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
   assert.equal(jNulls.judgments.specific_design_rights.anchor, null);
   assert.equal(jNulls.judgments.applicable_public_requirements.anchor, null);
 
+  for (const material of ['solid walnut', 'olivewood', '实木', '原木', 'MDF', 'plywood']) {
+    const regs = resolveRelevantRegulatoryFrameworks({ materials: material });
+    assert.ok(regs.applicable.includes('Lacey_Act'), material);
+    assert.equal(regs.applicable.includes('EPA'), ['MDF', 'plywood'].includes(material), material);
+  }
   const buttonCellRegs = resolveRelevantRegulatoryFrameworks({
     label: 'LED Magnifier Desk Stand (includes CR2032 coin cell battery)',
   });
@@ -4237,7 +4336,7 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
 
   const regFailResolved = resolveStage1QualitativeJudgments({
     rights_prescreen: {
-      specific_design_rights: { status: 'needs_verification', summary: 'USPTO registry unavailable (HTTP 503); public search incomplete.' },
+      specific_design_rights: { status: 'needs_verification', registry_unavailable: true, summary: 'USPTO registry unavailable (HTTP 503); public search incomplete.' },
       applicable_public_requirements: { status: 'no_public_hit_observed', frameworks_checked: ['NONE_IDENTIFIED'], summary: 'Checked.' },
     },
   });
@@ -4254,7 +4353,7 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
 
   const cnFailRes = resolveStage1QualitativeJudgments({
     rights_prescreen: {
-      specific_design_rights: { status: 'needs_verification', summary: 'USPTO 专利库连接失败，暂不可用，未能查验公开外观专利。' },
+      specific_design_rights: { status: 'needs_verification', registry_unavailable: true, summary: 'USPTO 专利库连接失败，暂不可用，未能查验公开外观专利。' },
       applicable_public_requirements: { status: 'no_public_hit_observed', frameworks_checked: ['NONE_IDENTIFIED'], summary: 'Checked.' },
     },
   });
@@ -4315,7 +4414,7 @@ test('Unshackled Codex runner, stale-spec amber badge, Gate-4 skip, CODEX_API_KE
           schema_version: 'evidence-review-draft-v1',
           review_id: 'rev-stale-spec-demo',
           packet_sha256: frozenPkt.packet_sha256,
-          subjects: [{ subject_id: 'sub-peer-1', disposition: 'included', criterion_ids: ['c1'], evidence_ids: ['ev1'], reason: 'Matches spec.' }],
+          subjects: [{ subject_id: 'sub-peer-1', disposition: 'included', finding_kind: 'none', criterion_ids: ['c1'], evidence_ids: ['ev1'], reason: 'Matches spec.' }],
           answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['ev1'], explanation: 'Supported.' }],
           contradictions: [],
           gaps: [],
@@ -4496,4 +4595,80 @@ test('Unshackled Codex runner, stale-spec amber badge, Gate-4 skip, CODEX_API_KE
       assert.equal(readFileSync(join(r3SecDir, rf), 'utf8').includes(fakeSec), false);
     }
   });
+});
+
+test('contracts secret/PII scanner: OpenAI Fernet encrypted_content reasoning blobs and mixed-case token scrubbing', () => {
+  const fernetBlob = `gAAAAABrDiJXaUCUUROKi-Sk-7xY9zAbCdEf12-13812345678-${'A'.repeat(64)}`;
+  const receipt = {
+    id: 'resp_0b929624377239a6006b0e224def0487d0b6cb8ea90684083f',
+    object: 'response',
+    output: [
+      { type: 'reasoning', content: [], encrypted_content: fernetBlob },
+      { type: 'message', content: [{ type: 'output_text', text: '{"verdict":"exact_match"}' }] },
+    ],
+  };
+  assert.equal(containsSecretToken(receipt), false);
+  const rawJson = JSON.stringify(receipt);
+  assert.equal(containsSecretToken(rawJson), false);
+  assert.equal(detectRawPii(rawJson), null);
+  assert.doesNotThrow(() => assertNoRawPii(receipt, 'openai_receipt'));
+
+  // Non-Fernet strings placed under encrypted_content must still be scanned for real credentials.
+  const disguised = {
+    output: [{ encrypted_content: ['not-fernet-prefix', ['sk', 'liveSecretToken998877'].join('-')].join(' ') }],
+  };
+  assert.equal(containsSecretToken(disguised), true);
+
+  // Mixed-case prefix tokens must be scrubbed symmetrically by sanitizeDiagnosticText so post-scrub storage never trips containsSecretToken.
+  const mixedCaseToken = ['Sk', 'MixedCaseModelCode987654'].join('-');
+  const scrubbed = sanitizeDiagnosticText(`Observed label ${mixedCaseToken} in text`);
+  assert.equal(containsSecretToken(scrubbed), false);
+
+  // Google Patents 1-bit raster PNGs carry a 1-byte ImageMagick `orNT` orientation chunk (0..8);
+  // valid PNGs with `orNT` must not fall through to plain-text base64 regex scanning when pixel bytes encode token-like substrings.
+  const pngChunk = (type, dataBuf) => {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(dataBuf.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, dataBuf])) >>> 0, 0);
+    return Buffer.concat([lenBuf, typeBuf, dataBuf, crcBuf]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(32, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8; // 8-bit grayscale -> 1 filter byte + 32 pixel bytes
+  ihdr[9] = 0;
+  const tokenDecodedBytes = Buffer.from('+1//9ZxsanjiYHoynSXfVHj9', 'base64'); // 18 bytes at 3-byte boundary (offset 63)
+  const alignedScanline = Buffer.concat([Buffer.from([0x00, 0x00]), tokenDecodedBytes, Buffer.alloc(13, 0)]);
+  let a1 = 1, a2 = 0;
+  for (const b of alignedScanline) { a1 = (a1 + b) % 65521; a2 = (a2 + a1) % 65521; }
+  const adler2 = Buffer.alloc(4);
+  adler2.writeUInt32BE(((a2 << 16) | a1) >>> 0, 0);
+  const zStoredAligned = Buffer.concat([
+    Buffer.from([0x78, 0x01, 0x01, 33, 0, (~33) & 0xff, ((~33) >> 8) & 0xff]),
+    alignedScanline,
+    adler2,
+  ]);
+  const alignedPng = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('orNT', Buffer.from([0x01])),
+    pngChunk('IDAT', zStoredAligned),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const alignedDataUri = `data:image/png;base64,${alignedPng.toString('base64')}`;
+  assert.match(alignedDataUri, /\+1\/\/9ZxsanjiYHoynSXfVHj9/);
+  assert.equal(containsSecretToken({ patent_drawing_images: [alignedDataUri] }), false);
+
+  // Oversized or non-orientation `orNT` chunks (> 1 byte) must still fail raster validation and scan for secrets.
+  const smuggledOrntPng = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('orNT', Buffer.from(['sk', 'smuggledPngToken998877'].join('-'), 'ascii')),
+    pngChunk('IDAT', zStoredAligned),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const smuggledUri = `data:image/png;base64,${smuggledOrntPng.toString('base64')}`;
+  assert.equal(containsSecretToken({ patent_drawing_images: [smuggledUri] }), true);
 });

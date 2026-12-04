@@ -11,6 +11,7 @@ import {
   validateRedactedDestination,
 } from '../src/contracts.mjs';
 import {
+  openSelectionStore,
   computeEvidenceBundleHash,
   canonicalJson,
   stripAdvisoryAttachmentsForBundleHash,
@@ -27,9 +28,12 @@ import {
   runPhase2Batch,
 } from '../src/pipeline.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
+import { extractSpApiFinalistCalibration, ingestTrialSpecification } from '../src/raw-ingest.mjs';
+import { buildCanonicalEvergreenScenario2027 } from '../src/evergreen-scenario.mjs';
+import { makeSpApiCatalogItem, makeSpApiFeesEstimate } from './helpers/stage4-fixtures.mjs';
 import { FBA_2027_METADATA, getFba2027RateTableSnapshot } from '../src/fba-calculator.mjs';
 import {
-  openSelectionStoreWithDefaultUiReadback as openSelectionStore,
+  DEFAULT_R59_UI_READBACK,
   withTempDir as _withTempDir,
   withTempDirAsync as _withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
@@ -39,6 +43,187 @@ const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.jso
 
 const withTempDir = fn => _withTempDir('phase2-test-', fn);
 const withTempDirAsync = fn => _withTempDirAsync('phase2-test-', fn);
+
+function readCalibrationTrial(dir, originals, { inline, store, discoveryReceipts, candidateFiles, feeCategory = 'Home and Kitchen' } = {}) {
+  const asin = 'B0SYNFEES1';
+  const files = { 'peer.json': { items: [{ asin, price: 40 }] }, ...originals };
+  for (const [name, row] of Object.entries(files)) writeFileSync(join(dir, name), JSON.stringify(row));
+  const quote = buildCanonicalEvergreenScenario2027({ id: 'test-set', price_usd: 40, target_variant_asin: asin,
+    pkg: { length_in: 9, width_in: 6, height_in: 2, unit_weight_lb: 1 }, quote_id: 'supplier', fee_category: feeCategory,
+    goods_cny_per_unit: 24, fx_cny_per_usd: 7, return_ratio: 0.03 });
+  const candidate = { id: 'fee-calibration-trial', form: 'Test fixture', label: 'Test fixture',
+    screening: { reference_price_usd: { value: 40, target_variant_asin: asin } },
+    economics: { saleable_unit: quote.saleable_unit, scenarios: [quote] } };
+  return ingestTrialSpecification({ profile_revision: 59, as_of_date: '2026-12-03', raw_receipt_files: Object.keys(files),
+    discovery_source_receipts: discoveryReceipts, candidates: [{ candidate, raw_receipt_files: candidateFiles, sp_api_calibration_inputs: inline }] },
+  profile, { baseDir: dir, selectionStore: store, allowSyntheticWithoutReceipts: true, score: false }).batch.candidates[0];
+}
+
+test('a standalone empty restriction response needs the target ASIN in the receipt or original request', () => {
+  withTempDir(dir => {
+    const asin = 'B0SYNFEES1';
+    const original = { restrictions: [] };
+    const files = { 'restricted.json': original };
+    const fee = makeSpApiFeesEstimate({ asin, priceUsd: 40, referralUsd: 3.2, fbaUsd: 4 });
+    files['fees.json'] = fee;
+    const scope = result => result.sp_api_calibration?.restrictions?.restriction_scope ?? null;
+    assert.equal(scope(readCalibrationTrial(dir, files)), null);
+    assert.equal(scope(readCalibrationTrial(dir, files, { inline: { restrictionsRaw: original } })), null);
+    assert.equal(scope(readCalibrationTrial(dir, files, { inline: { asin: 'B0SYNOTHER', restrictionsRaw: original } })), null);
+    assert.equal(scope(readCalibrationTrial(dir, files, { inline: { asin, restrictionsRaw: original } })), 'clear');
+    const request = { provider: 'sp_api', marketplace: 'US', tool_name: 'sp_api_read_only', attempt_id: 'sp-original',
+      raw_artifact_path: 'restricted.json', payload_sha256: sha256Hex(JSON.stringify(original)), observation_cutoff_date: '2026-12-03',
+      params: { endpoint: 'listingsRestrictions_getListingsRestrictions', parameters: { asin } } };
+    assert.equal(scope(readCalibrationTrial(dir, files, { discoveryReceipts: [request] })), 'clear');
+    assert.equal(scope(readCalibrationTrial(dir, files, { discoveryReceipts: [{ ...request, payload_sha256: '0'.repeat(64) }] })), null);
+    const store = openSelectionStore(':memory:');
+    try {
+      store.recordHistoricalAttempt({ ...request, status: 'completed' });
+      assert.equal(scope(readCalibrationTrial(dir, files, { store })), 'clear');
+    } finally { store.close(); }
+  });
+});
+
+test('only restrictions covering new goods can complete finalist calibration', () => {
+  const asin = 'B0SYNFEES1';
+  const official = {
+    asin, price_usd: 40,
+    catalogItemRaw: makeSpApiCatalogItem({ asin, length: 9, width: 6, height: 2, weight: 1 }),
+    feesEstimateRaw: makeSpApiFeesEstimate({ asin, priceUsd: 40, referralUsd: 3.2, fbaUsd: 4 }),
+  };
+  const decision = body => {
+    const result = extractSpApiFinalistCalibration({ ...official, restrictionsRaw: body });
+    return [result.finalist_calibration_complete, result.restrictions?.restriction_scope ?? null];
+  };
+  const ban = { conditionType: 'New', reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'This category is prohibited.' }] };
+  const used = { conditionType: 'used_good', reasons: [] };
+  assert.deepEqual(decision({ asin, conditionType: 'new_new', restrictions: [] }), [true, 'clear']);
+  for (const rows of [[used, ban], [ban, used]]) {
+    assert.deepEqual(decision({ asin, restrictions: rows }), [true, 'hard_category_ban']);
+  }
+  for (const receipt of [
+    { asin, conditionType: 'used_good', restrictions: [] },
+    { asin, restrictions: [used] },
+    { asin, conditionType: 'refurbished_refurbished', data: { restrictions: [] } },
+    { request: { params: { parameters: { query: { asin, conditionType: 'used_good' } } } }, structuredContent: { data: { restrictions: [] } } },
+    { request: { params: { asin, conditionType: 'club_club' } }, asin, restrictions: [] },
+    { content: [{ type: 'text', text: `GET /listings/2021-08-01/restrictions?asin=${asin}&conditionType=collectible_good\n### Response Body\n\`\`\`json\n{"restrictions":[]}\n\`\`\`` }] },
+  ]) assert.deepEqual(decision(receipt), [false, null]);
+});
+
+test('the recorded request condition binds even an empty or inline restrictions receipt', () => {
+  withTempDir(dir => {
+    const asin = 'B0SYNFEES1';
+    const original = { restrictions: [] };
+    const files = {
+      'cat.json': makeSpApiCatalogItem({ asin, length: 9, width: 6, height: 2, weight: 1 }),
+      'fees.json': makeSpApiFeesEstimate({ asin, priceUsd: 40, referralUsd: 3.2, fbaUsd: 4 }),
+      'rest.json': original,
+    };
+    const request = conditionType => ({ provider: 'sp_api', marketplace: 'US', tool_name: 'sp_api_read_only',
+      params: { endpoint: 'listingsRestrictions_getListingsRestrictions', parameters: { query: { asin, conditionType } } },
+      raw_artifact_path: 'rest.json', payload_sha256: sha256Hex(JSON.stringify(original)), observation_cutoff_date: '2026-12-03' });
+    const inline = { asin, restrictionsRaw: original };
+    const complete = options => readCalibrationTrial(dir, files, { inline, ...options }).sp_api_calibration.finalist_calibration_complete;
+    const used = request('used_good'), fresh = request('new_new');
+    assert.equal(complete({ discoveryReceipts: [used] }), false);
+    for (const discoveryReceipts of [[used, fresh], [fresh, used]]) assert.equal(complete({ discoveryReceipts }), true);
+    const store = openSelectionStore(':memory:');
+    try {
+      store.recordHistoricalAttempt({ ...used, status: 'completed' });
+      assert.equal(complete({ store }), false);
+      store.recordHistoricalAttempt({ ...fresh, status: 'completed' });
+      assert.equal(complete({ store }), true);
+    } finally { store.close(); }
+  });
+});
+
+test('target-bound native Catalog, Fees and Restrictions originals supersede stale inline calibration', () => {
+  withTempDir(dir => {
+    const asin = 'B0SYNFEES1';
+    const catalog = weight => makeSpApiCatalogItem({ asin, length: 9, width: 6, height: 2, weight });
+    const fees = referralUsd => makeSpApiFeesEstimate({ asin, priceUsd: 40, referralUsd, fbaUsd: 4 });
+    const rest = { asin, restrictions: [{ reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'This product is prohibited.' }] }] };
+    const result = readCalibrationTrial(dir, { 'cat.json': catalog(3), 'fees.json': fees(6), 'rest.json': rest }, {
+      inline: { asin, catalogItemRaw: catalog(1), feesEstimateRaw: fees(3.2), restrictionsRaw: { restrictions: [] } },
+    }).sp_api_calibration;
+    assert.equal(result.restrictions.restriction_scope, 'hard_category_ban');
+    assert.equal(result.official_pkg.unit_weight_lb, 3);
+    assert.equal(result.fee_calibration.referral_fee_usd, 6);
+  });
+});
+
+test('white-label referral rules follow the scenario fee category even for the same comparable ASIN', () => {
+  withTempDir(dir => {
+    const asin = 'B0SYNFEES1';
+    const fee = makeSpApiFeesEstimate({ asin, priceUsd: 40, referralUsd: 3.2, fbaUsd: 4 });
+    const registration = feeCategory => ({ ok: true, command: 'rate-lookup', mode: 'verified_rule_registered',
+      rule: { fee_category: feeCategory, comparable_asin: asin, sp_api_verified: true,
+        official_source_url: 'https://sell.amazon.com/pricing', effective_from: '2027-02-01',
+        referral_schedule: { type: 'flat', rate: 0.08, minimum_fee_usd: 0.30 } } });
+    const files = { 'fees.json': fee, 'rule.json': registration('Consumer Electronics') };
+    const rate = (feeCategory, records) => {
+      const result = readCalibrationTrial(dir, records, { feeCategory });
+      const scenario = result.economics.scenarios[0];
+      assert.ok(scenario.cost_ledger, JSON.stringify(scenario));
+      return scenario.cost_ledger.referral_terms.referral_fraction;
+    };
+    assert.equal(rate('Home & Kitchen', files), 0.15);
+    assert.equal(rate('Consumer Electronics', files), 0.08);
+    files['rule.json'] = registration('Home and Kitchen');
+    files['rule.json'].rule.referral_schedule.rate = 0.16;
+    assert.equal(rate('Home & Kitchen', files), 0.16);
+  });
+});
+
+test('a batch shares a published white-label referral floor by fee category and retains ASIN-specific fee observations', () => {
+  withTempDir(dir => {
+    const files = {
+      'fees.json': makeSpApiFeesEstimate({ asin: 'B0SYNFEES1', priceUsd: 40, referralUsd: 3.2, fbaUsd: 4 }),
+      'published.json': { ok: true, command: 'rate-lookup', mode: 'verified_rule_registered',
+        rule: { fee_category: 'Office Products', comparable_asin: 'B0SYNOTHER', sp_api_verified: true,
+          official_source_url: 'https://sell.amazon.com/pricing', effective_from: '2027-02-01',
+          referral_schedule: { type: 'flat', rate: 0.15, minimum_fee_usd: 0.30 } } },
+    };
+    const rate = (feeCategory, candidateFiles) => readCalibrationTrial(dir, files, { feeCategory, candidateFiles })
+      .economics.scenarios[0].cost_ledger.referral_terms.referral_fraction;
+    for (const candidateFiles of [['peer.json', ...Object.keys(files)], ['peer.json', 'fees.json']]) {
+      assert.equal(rate('Office Products', candidateFiles), 0.15);
+      assert.equal(rate('Consumer Electronics', candidateFiles), 0.08);
+    }
+    files['published.json'].rule.sp_api_verified = false;
+    assert.equal(rate('Office Products', ['peer.json', 'fees.json']), 0.08);
+  });
+});
+
+test('redteam-review on a new current spec reports missing eligibility evidence without a successful skip receipt', async () => {
+  await withTempDirAsync(async dir => {
+    const dbPath = join(dir, 'new-card.sqlite');
+    const store = openSelectionStore(dbPath);
+    const { form } = store.upsertCandidateForm({ form_id: 'fresh-glass', label: 'Glass jar',
+      buyer_task: 'Store tea', saleable_set_composition: { pcs: 1 }, grade_or_material: 'Glass' });
+    store.close();
+    const packetPath = join(dir, 'packet.json');
+    const outputPath = join(dir, 'review.json');
+    writeFileSync(packetPath, JSON.stringify({
+      review_id: 'fresh-review', candidate: { subject_id: form.form_id, intended_use: 'Store tea',
+        saleable_spec: { pcs: 1 }, form_spec_sha256: form.spec_sha256 },
+      subjects: [{ subject_id: 'peer', spec: 'Glass' }],
+      criteria: { criteria_version: 'current', rules: [{ id: 'fit', description: 'Comparable sale unit' }] },
+      questions: [{ id: 'q', text: 'Match?', subject_ids: ['peer'], criterion_ids: ['fit'] }], evidence: [],
+    }));
+    let diagnostic = '';
+    let invoked = false;
+    const sink = { write: text => { diagnostic += text; } };
+    const code = await runPhase2Cli(['redteam-review', '--db', dbPath, '--packet', packetPath, '--output', outputPath,
+      '--service-tier', 'ultrafast'], { stdout: sink, stderr: sink },
+    { codexReceiptDir: join(dir, 'receipts'), codexMockExecutor: async () => { invoked = true; } });
+    assert.notEqual(code, 0);
+    assert.match(diagnostic, /--input/);
+    assert.equal(invoked, false);
+    assert.equal(existsSync(outputPath), false);
+  });
+});
 
 test('repair-evaluation-bindings authenticates historical reports, relinks sorted inputs atomically and preserves provenance', async () => {
   await withTempDirAsync(async dir => {
@@ -535,6 +720,7 @@ test('Phase 2 Contracts & PII Redaction: rejects raw PII, promo quotes, carton/M
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-carton-check',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ ...validSkuLines[0], ordered_qty: 125 }],
@@ -552,6 +738,7 @@ test('Phase 2 Contracts & PII Redaction: rejects raw PII, promo quotes, carton/M
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-promo-check',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: true,
     sku_lines: validSkuLines,
@@ -763,6 +950,7 @@ test('Phase 2 End-to-End Pipeline: non-Amazon lead package watch, Gate 1B CAPTCH
       observed_at: '2026-11-19',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:synth-prequoted',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [{ offer_id: 'o1', sku_id: 's1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
@@ -788,6 +976,7 @@ test('Phase 2 End-to-End Pipeline: non-Amazon lead package watch, Gate 1B CAPTCH
               observed_at: '2026-11-19',
               redacted_destination: '广东深圳',
               raw_readback_ref: 'readback:synth-g1b-reject',
+              ui_readback: DEFAULT_R59_UI_READBACK,
               goods_first_order_promotion: false,
               freight_first_order_promotion: false,
               sku_lines: [{ offer_id: 'o-hi', sku_id: 's-hi', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 220, regular_goods_promo_false: true }],
@@ -1048,45 +1237,55 @@ test('Phase 2 CLI real entry point: init, replay synthetic r58 batch, status, tr
   });
 });
 
-test('Phase 2 Local Historical Recovery & Ledger Import (when local .local/ trials exist)', () => {
-  const recoveryPath = new URL('../.local/trials/20261115-next-cards/request-recovery.json', import.meta.url);
-  const ledger20261116 = new URL('../.local/trials/20261116-next-cards/request-ledger.json', import.meta.url);
-  if (!existsSync(recoveryPath)) return; // Clean CI clone without .local/
-
-  withTempDir(dir => {
-    const dbPath = join(dir, 'local-replay.sqlite');
-    const store = openSelectionStore(dbPath);
-
-    // 1. Import real request-recovery.json and confirm 101 lock survives restart + alias + wrapper swap!
-    const rec = importRecoveryLockFile(store, recoveryPath);
-    assert.equal(rec.status, 'permanently_locked');
-    assert.equal(rec.unknown_reserved_sif_units, 2);
-
-    if (existsSync(ledger20261116)) {
-      const ledRes = importRequestLedgerFile(store, ledger20261116);
-      assert.ok(ledRes.total_entries >= 100);
-      // Re-import is strictly idempotent.
-      const ledRes2 = importRequestLedgerFile(store, ledger20261116);
-      assert.equal(ledRes2.inserted, 0);
-    }
+function verifyRecoveryAfterRestart(dir, recoveryPath, ledgerPath, minimumEntries) {
+  const raw = JSON.parse(readFileSync(recoveryPath, 'utf8'));
+  const dbPath = join(dir, 'recovery.sqlite');
+  const store = openSelectionStore(dbPath);
+  try {
+    const lock = importRecoveryLockFile(store, recoveryPath);
+    assert.equal(lock.status, 'permanently_locked');
+    assert.equal(lock.unknown_reserved_sif_units, 2);
+    assert.ok(importRequestLedgerFile(store, ledgerPath).total_entries >= minimumEntries);
+    assert.equal(importRequestLedgerFile(store, ledgerPath).inserted, 0);
+  } finally {
     store.close();
-
-    // 2. Reopen after restart and confirm real 101 lock still blocks alternative wrapper & alias!
-    const recoveryRaw = JSON.parse(readFileSync(recoveryPath, 'utf8'));
-    const reopened = openSelectionStore(dbPath);
+  }
+  const reopened = openSelectionStore(dbPath);
+  try {
     const blocked = reopened.reserveRequestAttempt({
-      account_scope: 'alt-account-alias',
-      provider: 'sif',
+      account_scope: 'alt-account-alias', provider: 'sif',
       tool_name: 'mcp__codex_apps__sif_mcp_ops_get_listing_keyword_distribution',
       observation_cutoff_date: '2026-11-19',
-      params: { ...recoveryRaw.original_request.args, country: undefined, pageSize: 20 },
+      params: { ...raw.original_request.args, country: undefined, pageSize: 20 },
     });
     assert.equal(blocked.allowed, false);
     assert.equal(blocked.reason, 'permanently_locked');
-    assert.equal(blocked.blocking_attempt_id, recoveryRaw.original_request.id);
+    assert.equal(blocked.blocking_attempt_id, raw.original_request.id);
+  } finally {
     reopened.close();
+  }
+}
+
+test('a synthetic recovery file survives ledger re-import, restart, wrapper and account changes', () => {
+  withTempDir(dir => {
+    const original = { id: 'synthetic-recovery', tool: 'mcp__sif__ops_get_listing_keyword_distribution',
+      started_at: '2026-11-15T08:00:00Z',
+      args: { asin: 'B9SYNTEST1', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', pageNum: 1 } };
+    const recoveryPath = join(dir, 'recovery.json');
+    const ledgerPath = join(dir, 'ledger.json');
+    writeFileSync(recoveryPath, JSON.stringify({ original_request: original, provider: 'sif',
+      repeat_submission_allowed: false, execution_outcome: 'unknown', billing_outcome: 'unknown',
+      distinct_batch_reconciliation_20261116: { extra_unknown_reservation_points: 2 } }));
+    writeFileSync(ledgerPath, JSON.stringify({ requests: [{ ...original, status: 'unknown' }] }));
+    verifyRecoveryAfterRestart(dir, recoveryPath, ledgerPath, 1);
   });
 });
+
+const privateRecovery = new URL('../.local/trials/20261115-next-cards/request-recovery.json', import.meta.url);
+const privateLedger = new URL('../.local/trials/20261116-next-cards/request-ledger.json', import.meta.url);
+test('the private historical recovery and request ledger survive restart', {
+  skip: existsSync(privateRecovery) && existsSync(privateLedger) ? false : 'Private historical recovery or ledger unavailable',
+}, () => withTempDir(dir => verifyRecoveryAfterRestart(dir, privateRecovery, privateLedger, 100)));
 
 test('Phase 2 Gate 1A never zero-browser rejects when fee lookup returns needs_calculator_verification', () => {
   const store = openSelectionStore(':memory:');
@@ -1256,6 +1455,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-forge',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'o1', sku_id: 's1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 222, regular_goods_promo_false: true }],
@@ -1307,6 +1507,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-multi',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'o2', sku_id: 's2', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
@@ -1357,6 +1558,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-multi-allpass',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'o2p', sku_id: 's2p', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
@@ -1396,6 +1598,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-def',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'o3', sku_id: 's3', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
@@ -1431,6 +1634,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-two-comp',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'oA', sku_id: 'comp-A', component_id: 'comp-A', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 2, regular_goods_promo_false: true }],
@@ -1448,6 +1652,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-parity',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'oA', sku_id: 'sA', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 2, regular_goods_promo_false: true }],
@@ -1548,6 +1753,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
         observed_at: '2026-11-19',
         redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:synth-deliv',
+        ui_readback: DEFAULT_R59_UI_READBACK,
         goods_first_order_promotion: false,
         freight_first_order_promotion: false,
         sku_lines: [{ offer_id: 'oD', sku_id: 'sD', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
@@ -1583,6 +1789,7 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
         observed_at: '2026-11-19',
         redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:synth-mismatch',
+        ui_readback: DEFAULT_R59_UI_READBACK,
         goods_first_order_promotion: false,
         freight_first_order_promotion: false,
         sku_lines: [{ offer_id: 'oM', sku_id: 'sM', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
@@ -1666,6 +1873,7 @@ test('Round-1 Codex Regressions #13, #14, #15: live FBA table hash, single-vs-ba
     observed_at: '2026-11-19',
     redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-pii',
+    ui_readback: DEFAULT_R59_UI_READBACK,
     goods_first_order_promotion: false,
     freight_first_order_promotion: false,
     sku_lines: [{ offer_id: 'o1', sku_id: 's1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 10, regular_goods_promo_false: true }],
@@ -1999,6 +2207,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
             observed_at: '2026-11-19',
             redacted_destination: '广东深圳',
             raw_readback_ref: 'readback:v1-stale',
+            ui_readback: DEFAULT_R59_UI_READBACK,
             goods_first_order_promotion: false,
             freight_first_order_promotion: false,
             sku_lines: [{ offer_id: 'oR', sku_id: 'sR', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
@@ -2035,6 +2244,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       observed_at: '2026-11-19',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:q102',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [{ offer_id: 'o102', sku_id: 's102', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
@@ -2068,6 +2278,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       observed_at: '2026-11-19',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:q152',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [{ offer_id: 'o152', sku_id: 's152', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 150, regular_goods_promo_false: true }],
@@ -2104,6 +2315,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       observed_at: '2026-11-19',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:qneg',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [{ offer_id: 'oN', sku_id: 'sN', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 120, regular_goods_promo_false: true }],
@@ -2146,6 +2358,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       observed_at: '2026-11-19',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:arr-missing',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [{ offer_id: 'oA', sku_id: 'part-A', component_id: 'part-A', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 10, regular_goods_promo_false: true }],
@@ -2161,6 +2374,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       observed_at: '2026-11-19',
       redacted_destination: '上海',
       raw_readback_ref: 'readback:shanghai',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [
@@ -2198,6 +2412,7 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       observed_at: '2026-11-19',
       redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:rem-120-100',
+      ui_readback: DEFAULT_R59_UI_READBACK,
       goods_first_order_promotion: false,
       freight_first_order_promotion: false,
       sku_lines: [
@@ -2326,6 +2541,7 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
         observed_at: '2026-11-19',
         redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:corrob',
+        ui_readback: DEFAULT_R59_UI_READBACK,
         goods_first_order_promotion: false,
         freight_first_order_promotion: false,
         sku_lines: [{ offer_id: 'oC', sku_id: 'sC', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
@@ -2604,6 +2820,7 @@ test('Step 2 auto-wiring & store queue: runPhase2Batch upserts calibration_track
         expires_at: null,
         redacted_destination: '广东深圳',
         raw_readback_ref: `rb-${qid}`,
+        ui_readback: DEFAULT_R59_UI_READBACK,
         goods_first_order_promotion: false,
         freight_first_order_promotion: false,
         fx_cny_per_usd: fx,

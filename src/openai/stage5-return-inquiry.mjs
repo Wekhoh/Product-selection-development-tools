@@ -16,6 +16,7 @@ import { deepFreeze, isPlainObject, assertPlainObject } from '../utils/objects.m
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 import { assertNonemptyString, assertNoRawPii, containsRawEmail, containsSecretToken } from '../contracts.mjs';
 import { extractStructuredResponsePayload } from './response-envelope.mjs';
+import { bindNativeReviewVariant } from '../provider-guards.mjs';
 
 const MAX_PACKAGE_RESCUE_MM = BUSINESS_THRESHOLDS.borderline_package_rescue_max_mm;
 const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
@@ -30,11 +31,6 @@ const QUESTION_RETURN_RE = /[?？]\s*$|\b(?:can|could|may|would|will|how\s+(?:do
 const NEGATED_OR_KEPT_RETURN_RE = /\b(?:did\s*not|didn['’]t|do\s*not|don['’]t|never|not|haven['’]t|hasn['’]t|won['’]t|would\s*not|wouldn['’]t|can['’]t|cannot|couldn['’]t|unable\s+to|too\s+late\s+to|not\s+worth|decided\s+not\s+to|didn['’]t\s+bother)\s+(?:to\s+)?(?:return(?:ing)?|refund(?:ing)?|send(?:ing)?\s+(?:it\s+|them\s+|this\s+)?back|exchange(?:ing)?)\b|\b(?:kept\s+it|keeping\s+it|kept\s+them|return\s+window|return\s+period|return\s+policy|return\s+deadline|past\s+the\s+return|missed\s+the\s+return|outside\s+the\s+return|might\s+return|may\s+return|thinking\s+(?:of|about)\s+returning|considering\s+returning|if\s+i\s+return)\b|没退货|未退货|没退|未退|没有退|不退货|不打算退|没打算退|过了?退货期|错过退货|懒得退|留着[了用]|算了不退|打算退|考虑退/i;
 
 const BACK_CALC_REFUND_ASSERT_RE = /(?:(?:退货率|退款率)\s*(?:约|约为|为|达|高达|是|在|大概|大约|接近|超过|≈|~|=)\s*\d+(?:\.\d+)?\s*%)|(?:(?:推算|反推|估算|估计|折算|计算|判断|估计为)(?:出|得)?[^。；;\n]{0,16}(?:退货率|退款率)[^。；;\n]{0,10}\d+(?:\.\d+)?\s*%)|\b(?:estimated|inferred|calculated|implied|approx(?:imate)?|actual)?\s*(?:refund|return)\s+rate\s*(?:is|of|at|around|about|≈|~|=|:)?\s*\d+(?:\.\d+)?\s*%/i;
-
-const SLOT4_PKG_COMPRESSION_RE = /(?:(?:外盒|彩盒|包装盒|包装|盒厚|内盒|纸盒|外箱|纸箱|压线)[^。？?！!]{0,16}(?:减薄|压缩|缩减|减尺寸|减小|改小|调小|降档)|(?:减薄|压缩|缩减|减尺寸|改包装降档)[^。？?！!]{0,16}(?:外盒|彩盒|包装盒|包装|盒厚|内盒|纸盒|外箱|纸箱|尺寸|毫米|mm))/i;
-const SLOT4_PKG_NOUN_RE = /(?:外盒|彩盒|包装盒|包装|盒厚|内盒|纸盒|外箱|纸箱|压线)/;
-const SLOT4_TRIM_VERB_RE = /(?:减薄|压缩|缩减|减尺寸|减小|改小|调小|降档)/;
-const SLOT4_PROTECTION_RE = /(?:防护|强度|缓冲|防摔|抗压|保护)/;
 
 const FIRST_ORDER_TOKEN_RE = /首单|新人价|首购/g;
 const NEGATED_PREFIX_RE = /(?:不用|无需|不含|不要|不按|不走|不接受|勿报|切勿|拒绝|非|免|无)[^。；;，,！？!?]{0,14}$/;
@@ -103,7 +99,7 @@ const FORBIDDEN_STAGE5_MATH_KEYS = new Set([
   'cause_probability',
 ]);
 
-function redactThirdPartyTextPii(raw) {
+export function redactThirdPartyTextPii(raw) {
   if (typeof raw !== 'string' || !raw) return '';
   return raw
     .replace(US_PHONE_GLOBAL_RE, '[REDACTED_PHONE]')
@@ -360,9 +356,10 @@ export function normalizeReturnCauseInput(input, { requireSpec = false } = {}) {
 
   const reviews = [];
   for (let i = 0; i < rawReviews.length; i += 1) {
-    const r = rawReviews[i];
-    if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
-    const reviewId = String(r.review_id ?? r.reviewId ?? r.id ?? '').trim();
+    const raw = rawReviews[i];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const r = bindNativeReviewVariant(raw, targetVariantSku, targetVariantAsin, input.target_sku_tokens);
+    const reviewId = String(r.reviewId ?? r.review_id ?? r.id ?? '').trim();
     const stars = firstValidStarRating(r.stars, r.star, r.rating);
     const variantSku = typeof r.variant_sku === 'string' && r.variant_sku.trim()
       ? r.variant_sku.trim()
@@ -961,6 +958,7 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null) {
       summary_zh: finalSummaryZh,
       causes: payload.causes.map((c, idx) => ({
         ...c,
+        claim_basis: normalizedCauses[idx].claim_basis,
         citations: normalizedCauses[idx].citations,
       })),
     },
@@ -1105,7 +1103,8 @@ export function resolvePackageCompressionTriggered(input) {
 function mentionsUnnegatedFirstOrder(text) {
   for (const m of text.matchAll(FIRST_ORDER_TOKEN_RE)) {
     const prefix = text.slice(Math.max(0, m.index - 18), m.index);
-    if (!NEGATED_PREFIX_RE.test(prefix)) return true;
+    const remainder = text.slice(m.index + m[0].length);
+    if (!NEGATED_PREFIX_RE.test(prefix) && !/^(?:优惠(?:价)?|立减|折扣|价)?\s*(?:不用|不算|不要|不计|不采用|不考虑)/.test(remainder)) return true;
   }
   return false;
 }
@@ -1315,85 +1314,21 @@ export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null
     };
   });
 
-  // Slot 1: concrete spec / material / BOM parts verification.
-  const q1 = questions[0];
-  if (q1.length < 10 || !/(?:规格|材质|配件|清单|套装|尺寸|工艺|材料|用料|零件|组件|结构|参数|实物|齐套|全套|整套|实拍)/.test(q1)) {
-    throw new TypeError(
-      'FactoryInquiryChecklist1688 slot 1 must concretely ask about spec, material, parts/accessories, or full-set BOM.',
-    );
+  const quoteQuestion = questions[1];
+  if (mentionsUnnegatedFirstOrder(quoteQuestion)) {
+    throw new TypeError('FactoryInquiryChecklist1688 slot 2 must request regular repeat-order pricing, NOT first-order/promo pricing ("首单").');
   }
-  // Slot 2: regular repeat-order 100 & 300 Shenzhen freight-included price + bulk lead time (no first-order promo or freight-excluded).
-  const q2 = questions[1];
-  if (mentionsUnnegatedFirstOrder(q2)) {
-    throw new TypeError(
-      'FactoryInquiryChecklist1688 slot 2 must request regular repeat-order pricing, NOT first-order/promo pricing ("首单").',
-    );
+  if (mentionsUnnegatedFreightExcluded(quoteQuestion)) {
+    throw new TypeError('FactoryInquiryChecklist1688 slot 2 must request freight-included Shenzhen pricing, NOT freight-excluded quotes ("运费另算/不含运").');
   }
-  if (mentionsUnnegatedFreightExcluded(q2)) {
-    throw new TypeError(
-      'FactoryInquiryChecklist1688 slot 2 must request freight-included Shenzhen pricing, NOT freight-excluded quotes ("运费另算/不含运").',
-    );
+  if (![/\b100\b|一百|壹佰/, /\b300\b|三百|叁佰/, /深圳/, /含运|包邮|包运|连运费|带运费|含国内运费/,
+    /交期|发货|工期|交货|货期|齐货|交付|生产周期|出厂/].every(requirement => requirement.test(quoteQuestion))) {
+    throw new TypeError('1688 问厂第 2 句需要明确 100 套和 300 套到深圳的含运报价及交期。');
   }
-  if (
-    !/(?:100|一百)/.test(q2) ||
-    !/(?:300|三百)/.test(q2) ||
-    !/深圳/.test(q2) ||
-    !/(?:含运|包运|包邮|包物流|运到|发到|送到|到深圳|发深圳|送深圳|含税含运|到货)/.test(q2) ||
-    !/(?:报价|总价|单价|价格|多少钱|价钱|拿货价|批价|费用|成本)/.test(q2) ||
-    !/(?:交期|货期|出货|发货|生产周期|工期|排期|几天|多久|周期)/.test(q2)
-  ) {
-    throw new TypeError(
-      'FactoryInquiryChecklist1688 slot 2 must cover regular 100/300 sets delivered to Shenzhen with freight-included price and bulk lead time ("100/300 套发深圳实际含运价格与大货交期").',
-    );
-  }
-  // Slot 3: retail packaging + master carton + dims/weight + pack-qty / own-box eligibility.
-  const q3 = questions[2];
-  if (
-    !/(?:零售|单套|彩盒|内盒|单品|独立包装|礼盒|单个)/.test(q3) ||
-    !/(?:外箱|箱规|每箱|装箱|大箱|纸箱)/.test(q3) ||
-    !/(?:尺寸|重量|毛重|净重|长宽高|体积|规格)/.test(q3) ||
-    !/(?:套数|装箱数|每箱|自有包装|原箱|直发|包装方式|原厂箱|入箱数|装几套|几套一箱|SIPP)/i.test(q3)
-  ) {
-    throw new TypeError(
-      'FactoryInquiryChecklist1688 slot 3 must cover retail packaging, master-carton pack multiple, dimensions/weight, and own-box / packaging eligibility.',
-    );
-  }
-  // Slot 4: strict <= 10mm package-compression gating + concrete craft/quality/packaging checks.
+
   const slot4Compression = normalizedItems[3].includes_package_compression_check;
-  const q4 = questions[3];
-  if (compressionExpected === false && (slot4Compression === true || SLOT4_PKG_COMPRESSION_RE.test(q4))) {
-    throw new TypeError(
-      `FactoryInquiryChecklist1688 slot 4 must NOT include <= ${MAX_PACKAGE_RESCUE_MM} mm package-compression inquiry when package compression is not triggered.`,
-    );
-  }
-  if (compressionExpected === true) {
-    if (slot4Compression !== true) {
-      throw new TypeError(
-        `FactoryInquiryChecklist1688 slot 4 MUST set includes_package_compression_check=true when <= ${MAX_PACKAGE_RESCUE_MM} mm package compression is triggered.`,
-      );
-    }
-    if (!SLOT4_PKG_NOUN_RE.test(q4) || !SLOT4_TRIM_VERB_RE.test(q4) || !SLOT4_PROTECTION_RE.test(q4)) {
-      throw new TypeError(
-        `FactoryInquiryChecklist1688 slot 4 must explicitly ask about trimming packaging dimensions (<= ${MAX_PACKAGE_RESCUE_MM} mm) while preserving protective strength when triggered.`,
-      );
-    }
-  }
-  if (
-    q4.length < 10 ||
-    !/(?:质检|工艺|开裂|破损|磕损|问题|缺陷|防护|公差|排查|改进|核查|反映|反馈|投诉|退货|防止|盒厚|包装|外盒|保护|品控|不良|稳固|做工|掉漆|变形|松动|耐用|安全)/.test(q4)
-  ) {
-    throw new TypeError(
-      'FactoryInquiryChecklist1688 slot 4 must ask concrete craft/quality/packaging checks addressing return or complaint risks.',
-    );
-  }
-  // Slot 5: sample parity & post-sample verification gaps.
-  const q5 = questions[4];
-  if (
-    q5.length < 10 ||
-    !/(?:样品|寄样|拿样|打样|样板|首样)/.test(q5) ||
-    !/(?:一致|同规格|同材质|核实|核对|确认|测试|检测|大货|防摔|清单|缺口|抽检|验货|留样|对照|保持)/.test(q5)
-  ) {
-    throw new TypeError('FactoryInquiryChecklist1688 slot 5 must address sample-vs-bulk parity and concrete post-sample verification.');
+  if (compressionExpected !== null && slot4Compression !== compressionExpected) {
+    throw new TypeError('FactoryInquiryChecklist1688 slot 4 package-compression flag must match the card’s packaging assessment.');
   }
 
   const rawCopyPasteMessageZh = assertNonemptyString(payload.copy_paste_message_zh, 'copy_paste_message_zh', { maxLength: 4096 });

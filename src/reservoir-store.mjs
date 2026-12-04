@@ -175,16 +175,45 @@ export class ReservoirStore {
         status TEXT NOT NULL, checkpoint_json TEXT, report_dir TEXT NOT NULL,
         delivery_json TEXT, updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS selection_run_cards (
+        batch_id TEXT NOT NULL REFERENCES selection_runs(batch_id),
+        reservoir_id TEXT NOT NULL REFERENCES reservoir_items(reservoir_id),
+        next_action TEXT NOT NULL, source_dir TEXT, entry_json TEXT, decision_json TEXT,
+        sourcing_passed INTEGER NOT NULL DEFAULT 0, step5_prequalified INTEGER NOT NULL DEFAULT 0,
+        gate4_delivered INTEGER NOT NULL DEFAULT 0, disposition TEXT, updated_at TEXT NOT NULL,
+        PRIMARY KEY(batch_id,reservoir_id)
+      );
+      CREATE TABLE IF NOT EXISTS selection_card_attempts (
+        batch_id TEXT NOT NULL REFERENCES selection_runs(batch_id),
+        reservoir_id TEXT NOT NULL REFERENCES reservoir_items(reservoir_id), attempt_id TEXT NOT NULL,
+        task TEXT NOT NULL, PRIMARY KEY(batch_id,reservoir_id,attempt_id)
+      );
+      CREATE TABLE IF NOT EXISTS selection_evidence_images (sha256 TEXT PRIMARY KEY, bytes BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS selection_wave_artifacts (
+        batch_id TEXT NOT NULL REFERENCES selection_runs(batch_id), wave_id TEXT NOT NULL,
+        step TEXT NOT NULL, subject TEXT NOT NULL, artifact_json TEXT NOT NULL,
+        PRIMARY KEY(batch_id,wave_id,step,subject)
+      );
+      CREATE INDEX IF NOT EXISTS idx_reservoir_claim_batch ON reservoir_items(status, claim_sequence);
       INSERT INTO candidate_presentations(form_id, spec_version, spec_sha256, delivery_kind, presentation_count, presented_at)
         SELECT form_id, spec_version, spec_sha256, 'legacy', MAX(1, presentation_count), last_presented_at
         FROM candidate_forms WHERE last_presented_at IS NOT NULL
         ON CONFLICT(form_id, spec_version) DO NOTHING;
     `);
-    for (const [table, column] of [['reservoir_items', 'claim_batch_id'], ['discovery_waves', 'batch_id']]) {
+    for (const [table, column] of [
+      ['reservoir_items', 'claim_batch_id'], ['reservoir_items', 'origin_reservoir_id'],
+      ['reservoir_items', 'card_as_of_date'], ['selection_runs', 'batch_started_at'],
+      ['selection_runs', 'batch_completed_at'], ['discovery_waves', 'batch_id'],
+      ['selection_runs', 'context_json'], ['selection_runs', 'worker_token'],
+    ]) {
       if (!this.store.db.prepare('PRAGMA table_info(' + table + ')').all().some(row => row.name === column)) {
         this.store.db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' TEXT');
       }
     }
+    if (!this.store._tableColumns('selection_runs').has('dispatch_frozen')) {
+      this.store.db.exec('ALTER TABLE selection_runs ADD COLUMN dispatch_frozen INTEGER NOT NULL DEFAULT 0');
+    }
+    this.store.db.exec('CREATE INDEX IF NOT EXISTS idx_reservoir_claim_owner ON reservoir_items(claim_batch_id,claim_sequence)');
   }
 
   productExclusionReason(formId) {
@@ -198,6 +227,10 @@ export class ReservoirStore {
 
   #evaluationsFor(formId) {
     return this.store.db.prepare(`SELECT ${EVALUATION_COLUMNS} FROM evaluations WHERE form_id = ? ${EVALUATION_ORDER}`).all(formId);
+  }
+
+  specificationDecisionReason(form) {
+    return specificationDecision(form, this.#evaluationsFor(form.form_id)).reason;
   }
 
   getCandidateForm(formId) {
@@ -235,8 +268,8 @@ export class ReservoirStore {
     if (containsSecretToken(input)) throw new TypeError('Reservoir lead contains a credential or token.');
     const key = assertNonemptyString(input.synonym_cluster_key, 'synonym_cluster_key');
     const label = assertNonemptyString(input.canonical_label, 'canonical_label');
-    const identity = reservoirPhysicalIdentity(input.physical_spec);
-    const color = input.physical_spec.color;
+    const identity = input.physical_spec == null ? '{}' : reservoirPhysicalIdentity(input.physical_spec);
+    const color = input.physical_spec?.color;
     const hit = {
       wave_id: assertNonemptyString(input.wave_id, 'wave_id'), lead_id: assertNonemptyString(input.lead_id, 'lead_id'),
       source_channel: assertNonemptyString(input.source_channel, 'source_channel'), label, color: color ?? null,
@@ -253,7 +286,8 @@ export class ReservoirStore {
     const db = this.store.db;
     return this.store.runInTransaction(() => {
       const old = db.prepare('SELECT * FROM reservoir_items WHERE synonym_cluster_key = ?').get(key);
-      if (old && (old.physical_spec_json !== identity || (old.form_id && input.form_id && old.form_id !== input.form_id))) {
+      if (old && ((identity !== '{}' && old.physical_spec_json !== '{}' && old.physical_spec_json !== identity) ||
+          (old.form_id && input.form_id && old.form_id !== input.form_id))) {
         throw new Error('Conflicting physical specification or form in synonym cluster; use a separate cluster key.');
       }
       const formId = old?.form_id ?? input.form_id ?? null;
@@ -277,6 +311,7 @@ export class ReservoirStore {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
         ON CONFLICT(synonym_cluster_key) DO UPDATE SET merge_provenance_json = excluded.merge_provenance_json,
           source_channels_json = excluded.source_channels_json, corroboration_count = excluded.corroboration_count,
+          physical_spec_json = CASE WHEN physical_spec_json = '{}' THEN excluded.physical_spec_json ELSE physical_spec_json END,
           promotion_track = excluded.promotion_track, form_id = excluded.form_id, target_spec_version = excluded.target_spec_version,
           potential_rank = excluded.potential_rank, potential_rationale_zh = excluded.potential_rationale_zh,
           ranker_attempt_id = excluded.ranker_attempt_id, updated_at = excluded.updated_at RETURNING *`)
@@ -291,6 +326,11 @@ export class ReservoirStore {
     const db = this.store.db;
     return this.store.runInTransaction(() => {
       if (this.getActivePause()) return null;
+      const slot = db.prepare(`SELECT dispatch_frozen, target,
+        (SELECT COUNT(*) FROM selection_run_cards WHERE batch_id=r.batch_id AND gate4_delivered=1) +
+        (SELECT COUNT(*) FROM reservoir_items WHERE claim_batch_id=r.batch_id AND status IN ('investigating','paused_external')) AS occupied
+        FROM selection_runs r WHERE batch_id=?`).get(batchId);
+      if (slot && (slot.dispatch_frozen || slot.occupied >= slot.target)) return null;
       const last = db.prepare('SELECT promotion_track, claim_sequence FROM reservoir_items WHERE claim_sequence IS NOT NULL ORDER BY claim_sequence DESC LIMIT 1').get();
       // Alternate protected and ordinary turns when both lanes have stock.
       // FIFO in the protected lane also serves older, low-ranked steady leads.
@@ -300,22 +340,28 @@ export class ReservoirStore {
         FROM reservoir_items r LEFT JOIN candidate_forms f ON f.form_id = r.form_id
         WHERE r.status = 'queued' AND (r.form_id IS NULL OR r.target_spec_version = f.spec_version)
           AND NOT EXISTS (SELECT 1 FROM product_bans b WHERE b.form_id = r.form_id)
-          AND NOT EXISTS (SELECT 1 FROM reservoir_items claimed WHERE claimed.claim_batch_id = ?
+          AND NOT EXISTS (SELECT 1 FROM reservoir_items claimed WHERE (claimed.claim_batch_id = ? OR claimed.status IN ('investigating','paused_external'))
             AND claimed.form_id = r.form_id AND claimed.target_spec_version = r.target_spec_version)
           AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM candidate_presentations p WHERE p.form_id = r.form_id
             AND p.spec_version = r.target_spec_version AND p.delivery_kind = 'report_verified'))
+          AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM selection_run_cards c
+            JOIN reservoir_items sealed ON sealed.reservoir_id=c.reservoir_id AND sealed.claim_batch_id=c.batch_id
+            WHERE c.next_action='sealed' AND sealed.form_id=r.form_id AND sealed.target_spec_version=r.target_spec_version
+              AND sealed.inspected_spec_sha256=f.spec_sha256))
           AND NOT EXISTS (SELECT 1 FROM calibration_tracking c WHERE c.form_id = r.form_id AND c.spec_version = r.target_spec_version
             AND (c.owner_decision_source = 'script_demo_excluded' OR c.owner_decision IN ('keep','sample_check')
               OR (NOT r.manual_recheck_requested AND (c.owner_decision_source = 'owner_confirmed' OR c.owner_decision IN ('drop','hold')
                 OR c.system_verdict = 'private_mold_reserved'))))
           AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM reservoir_items s WHERE s.form_id = r.form_id
             AND s.target_spec_version = f.spec_version AND s.inspected_spec_sha256 = f.spec_sha256 AND s.scratch_scope = 'spec_version_only'))
-        ORDER BY r.manual_recheck_requested DESC, ((r.promotion_track IS ?) = ?) DESC,
+        ORDER BY r.manual_recheck_requested DESC, EXISTS (SELECT 1 FROM selection_run_cards ready
+          WHERE ready.reservoir_id=r.reservoir_id AND ready.next_action='ready_for_delivery') DESC,
+          ((r.promotion_track IS ?) = ?) DESC,
           CASE WHEN r.promotion_track = ? THEN r.rowid END, r.potential_rank ASC NULLS LAST,
           r.corroboration_count DESC, r.rowid`);
       for (const candidate of candidates.iterate(batchId, STEADY, protectSteady, STEADY)) {
         if (candidate.form_id && !candidate.manual_recheck_requested &&
-          specificationDecision(candidate, this.#evaluationsFor(candidate.form_id)).reason) continue;
+          this.specificationDecisionReason(candidate)) continue;
         const item = db.prepare(`UPDATE reservoir_items SET status = 'investigating', claim_sequence = ?, claim_batch_id = ?,
           updated_at = ? WHERE reservoir_id = ? RETURNING *, manual_recheck_requested AS recheck_requested`)
           .get((last?.claim_sequence ?? 0) + 1, batchId, this.store._now(), candidate.reservoir_id);
@@ -323,6 +369,57 @@ export class ReservoirStore {
       }
       return null;
     });
+  }
+
+  // One observed lead can reveal several distinct sale units. Reuse the existing queue
+  // for each child so target limits, scratches and retry checkpoints still apply per form.
+  expandInvestigatedLead(claim, entries) {
+    if (!Array.isArray(entries) || !entries.length) throw new Error('A lead investigation needs at least one specification.');
+    const ids = entries.map(entry => assertNonemptyString(entry.form?.form_id, 'investigated form_id'));
+    if (new Set(ids).size !== ids.length) throw new Error('Each investigated sale unit needs a distinct form_id.');
+    const primaryId = claim.form_id ?? ids[0];
+    const primary = entries[ids.indexOf(primaryId)];
+    if (!primary) throw new Error('The resumed investigation omits its bound form.');
+    if (claim.origin_reservoir_id) return primary;
+
+    const boundPrimary = this.store.runInTransaction(() => {
+      const now = this.store._now();
+      const siblings = this.store.db.prepare('SELECT * FROM reservoir_items WHERE origin_reservoir_id = ?').all(claim.reservoir_id);
+      const recorded = new Map(siblings.map(row => [row.form_id, row]));
+      if (siblings.some(row => !ids.includes(row.form_id))) throw new Error('The resumed investigation omits a derived specification.');
+      let first;
+      for (const entry of entries) {
+        const { form } = this.store.upsertCandidateForm(entry.form);
+        const identity = entry.physical_spec == null ? '{}' : reservoirPhysicalIdentity(entry.physical_spec);
+        const previous = form.form_id === primaryId ? claim : recorded.get(form.form_id);
+        if ((previous?.inspected_spec_sha256 && previous.inspected_spec_sha256 !== form.spec_sha256) ||
+            (previous?.target_spec_version && previous.target_spec_version !== form.spec_version)) {
+          throw new Error('The previously investigated specification changed during this batch.');
+        }
+        if (form.form_id === primaryId) {
+          this.store.db.prepare(`UPDATE reservoir_items SET form_id=?, target_spec_version=?, inspected_spec_sha256=?,
+            card_as_of_date=?, physical_spec_json=CASE WHEN physical_spec_json='{}' THEN ? ELSE physical_spec_json END WHERE reservoir_id=?`)
+            .run(form.form_id, form.spec_version, form.spec_sha256, entry.card_as_of_date, identity, claim.reservoir_id);
+          first = { form_id: form.form_id, target_spec_version: form.spec_version, inspected_spec_sha256: form.spec_sha256,
+            card_as_of_date: entry.card_as_of_date };
+          continue;
+        }
+        if (previous) continue;
+        const key = canonicalJson(['derived_spec', claim.reservoir_id, form.form_id, form.spec_version]);
+        this.store.db.prepare(`INSERT INTO reservoir_items(
+          reservoir_id, origin_reservoir_id, synonym_cluster_key, canonical_label, primary_direction, source_channels_json,
+          corroboration_count, physical_spec_json, merge_provenance_json, promotion_track, potential_rank,
+          form_id, target_spec_version, inspected_spec_sha256, card_as_of_date, status, created_at, updated_at)
+          SELECT ?, reservoir_id, ?, ?, primary_direction, source_channels_json, corroboration_count, ?, merge_provenance_json,
+            promotion_track, potential_rank, ?, ?, ?, ?, 'queued', ?, ? FROM reservoir_items WHERE reservoir_id=?
+          ON CONFLICT(synonym_cluster_key) DO NOTHING`)
+          .run(randomUUID(), key, form.label, identity, form.form_id, form.spec_version, form.spec_sha256,
+            entry.card_as_of_date, now, now, claim.reservoir_id);
+      }
+      return first;
+    });
+    Object.assign(claim, boundPrimary);
+    return primary;
   }
 
   scratchReservoirItem(id, { scratch_scope: scope, scratch_reason_code: reason, form_id, spec_version, spec_sha256 }) {
@@ -361,7 +458,7 @@ export class ReservoirStore {
       }
       if (row.manual_recheck_requested) return row;
       if (row.scratch_scope !== 'spec_version_only' && !['drop', 'hold'].includes(calibration?.owner_decision) &&
-        !specificationDecision(form, this.#evaluationsFor(row.form_id)).reason) {
+        !this.specificationDecisionReason(form)) {
         throw new Error('Only a scratched or excluded specification can be requeued for recheck.');
       }
       if (dryRun) return row;
@@ -451,7 +548,8 @@ export class ReservoirStore {
     };
   }
 
-  commitVerifiedReportPresentation({ report_dir, forms, report_html_sha256, result_json_sha256, receipt_json_sha256, astra_review_id }) {
+  commitVerifiedReportPresentation({ report_dir, forms, report_html_sha256, result_json_sha256, receipt_json_sha256, astra_review_id,
+    stopped_batch_id = null }, completeRun) {
     if (!Array.isArray(forms)) throw new TypeError('A verified delivery needs its selected specifications.');
     if (forms.length) assertNonemptyString(astra_review_id, 'astra_review_id');
     const readVerified = (name, expected) => {
@@ -500,8 +598,15 @@ export class ReservoirStore {
           [r, ...(r.batch_receipts ?? [])].some(b => b.batch_html_sha256 === report_html_sha256 && b.batch_result_sha256 === result_json_sha256);
       })) throw new Error('Report has no binding for this specification.');
     }
-    return this.#commitPresentations(forms, this.store._now(), {
-      report_html_path: resolve(report_dir, 'index.html'), report_html_sha256, result_json_sha256, receipt_json_sha256, astra_review_id,
+    return this.store.runInTransaction(() => {
+      const committed = this.#commitPresentations(forms, this.store._now(), {
+        report_html_path: resolve(report_dir, 'index.html'), report_html_sha256, result_json_sha256, receipt_json_sha256, astra_review_id,
+        allow_paused_delivery: stopped_batch_id != null && receipt.batch_id === stopped_batch_id &&
+          !!this.store.db.prepare("SELECT 1 FROM selection_runs WHERE batch_id=? AND report_dir=? AND dispatch_frozen=1 AND status='publishing'")
+            .get(stopped_batch_id,resolve(report_dir)),
+      });
+      if (completeRun) completeRun();
+      return committed;
     });
   }
 
@@ -513,7 +618,7 @@ export class ReservoirStore {
     if (!Array.isArray(forms)) throw new TypeError('formIds must be an array.');
     const ts = this.store._normalizeOptionalIsoTimestamp(presentedAt, 'presentedAt') ?? this.store._now();
     const recordBatch = () => {
-      if (this.getActivePause()) throw new Error('Presentation paused before delivery could be recorded.');
+      if (!report?.allow_paused_delivery && this.getActivePause()) throw new Error('Presentation paused before delivery could be recorded.');
       const record = this.store.db.prepare(`INSERT INTO candidate_presentations
         (form_id, spec_version, spec_sha256, presented_at, delivery_kind, report_html_path, report_html_sha256,
          result_json_sha256, receipt_json_sha256, astra_review_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

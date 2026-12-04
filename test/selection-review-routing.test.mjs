@@ -1,0 +1,298 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { openSelectionStore } from '../src/store.mjs';
+import { runSelectionAgentLoop } from '../src/selection-agent-loop.mjs';
+import { readCardArtifact } from '../src/selection-artifacts.mjs';
+import { recordSelectionCardStep } from '../src/selection-loop-investigation.mjs';
+import { completedInvestigation, day, deepReceipts, investigation, observedFactoryPrice, reviewed, storeLead } from './helpers/card-receipts.mjs';
+import { loadR59Profile, makeSpApiFeesEstimate, runCliMem, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+
+test('lowering a batch limit carries a signed unshown card into the next delivery without another lookup', async () => {
+  await withTempDirAsync('selection-unshown-', async dir => {
+    const db = join(dir, 'ledger.sqlite');
+    const store = openSelectionStore(db);
+    try {
+      const ids = ['kit-one', 'kit-two', 'kit-three'];
+      const investigations = {};
+      for (const id of ids) {
+        investigations[id] = await completedInvestigation(store, dir, id);
+        storeLead(store, id);
+      }
+      const initial = { store, batchId: 'first', reportDir: join(dir, 'first'), asOfDate: day,
+        specBaseDir: dir, receiptStoreDir: dir, profile: loadR59Profile(), testHooks: { allowTestDoubleReceipt: true } };
+      const waiting = await runSelectionAgentLoop({ ...initial, limit: 4, manifest: { investigations } });
+      assert.equal(waiting.status, 'paused');
+      const stop = await runCliMem(['resume', '--db', db, '--batch-id', 'first', '--limit', '2']);
+      assert.equal(stop.code, 0, stop.stderr);
+      const first = JSON.parse(readFileSync(join(dir, 'first', 'result.json')));
+      assert.deepEqual(first.qualifying_order.toSorted(), ids.slice(0, 2));
+      const ledger = JSON.parse(stop.stdout).selection_ledger;
+      assert.deepEqual([ledger.inspected, ledger.delivered, ledger.remaining], [3, 2, 1]);
+      const counts = async batchId => {
+        const response = await runCliMem(['status', '--db', db, '--batch-id', batchId]);
+        assert.equal(response.code, 0, response.stderr);
+        return JSON.parse(response.stdout).counts;
+      };
+      assert.deepEqual(await counts('first'), { sourcing_passed: 3, step5_prequalified: 3, gate4_delivered: 2 });
+
+      // The fresh queued lead should wait while one already-reviewed specification is available.
+      storeLead(store, 'unseen-lead');
+      let calls = 0;
+      const unexpected = () => { calls++; throw new Error('another provider call was attempted'); };
+      const saved = await runCliMem(['selection-agent-loop', '--db', db, '--batch-id', 'next',
+        '--report-dir', join(dir, 'next'), '--limit', '1'], { selectionProviders: {
+        observe: unexpected, investigate: unexpected, step5: unexpected, review: unexpected, wave: unexpected } });
+      assert.equal(saved.code, 0, saved.stderr);
+      assert.equal(JSON.parse(saved.stdout).status, 'complete', saved.stdout);
+      assert.deepEqual(await counts('next'), { sourcing_passed: 1, step5_prequalified: 1, gate4_delivered: 1 });
+      assert.equal(calls, 0);
+      assert.deepEqual(JSON.parse(readFileSync(join(dir, 'next', 'result.json'))).qualifying_order, ['kit-three']);
+      const signatures = store.db.prepare('SELECT form_id,presentation_count,astra_review_id FROM candidate_presentations ORDER BY form_id').all();
+      assert.deepEqual(signatures.map(row => row.presentation_count), [1, 1, 1]);
+      assert.equal(signatures.find(row => row.form_id === ids[2]).astra_review_id, investigations[ids[2]].evidence_review_packet.review_id);
+    } finally { store.close(); }
+  });
+});
+
+test('manual observations and automatic investigation both continue past an unverified factory', async () => {
+  await withTempDirAsync('factory-progress-', async dir => {
+    for (const [route, status] of [['manual', 'pending'], ['automatic', 'rejected_spec']]) {
+      const store = openSelectionStore(':memory:');
+      try {
+        const id = 'unverified-' + route;
+        const entry = investigation(store, dir, id);
+        const form = store.getCandidateForm(id);
+        const first = entry.quotes_1688[0];
+        entry.quotes_1688 = [status === 'pending' ? { ...first, redacted_screenshot_path: null } :
+          bindQuoteEvidence(first, form, { baseDir: dir, verdict: 'mismatch', gaps: ['规格尺寸不符'] })];
+        const { reservoir_id: reservoirId } = storeLead(store, id);
+        const options = { store, batchId: id, reportDir: join(dir, id), asOfDate: day, specBaseDir: dir,
+          profile: loadR59Profile(), limit: 1, maxWaves: 0 };
+        if (route === 'manual') {
+          await runSelectionAgentLoop(options);
+          assert.equal(recordSelectionCardStep(store, { batchId: id, reservoirId, sourceDir: dir,
+            step: 'investigate', fragment: entry }).next_action, 'next_complete_factory');
+        } else {
+          await runSelectionAgentLoop({ ...options, manifest: { investigations: { [id]: entry } } });
+        }
+        const card = () => store.db.prepare('SELECT next_action,disposition FROM selection_run_cards WHERE batch_id=?').get(id);
+        assert.equal(store.getQuotesForForm(id)[0].quote_status, status);
+        assert.equal(card().next_action, 'next_complete_factory');
+        assert.equal(card().disposition, null);
+        let calls = 0;
+        await runSelectionAgentLoop({ ...options, providers: { nextFactory() {
+          calls++;
+          return { quotes_1688: [observedFactoryPrice(first, form, dir, 'complete-' + route, first.unit_price_cny)] };
+        } } });
+        assert.equal(calls, 1);
+        assert.ok(store.getQuotesForForm(id).some(row => row.quote_status === 'verified'));
+        assert.equal(card().next_action, 'Step5');
+      } finally { store.close(); }
+    }
+  });
+});
+
+// The original SP-API response, corrected response, factory readbacks and Gate-4
+// envelopes all take the production validators. All transports here are offline.
+async function runCorrection(dir, { secondPrice, feeRate, secondInFile = false, unbound = false,
+  missingRaw = false, rescue = false, savedReview = false, exhausted = false, findingKind = 'incorrect_price_or_margin' }) {
+  const store = openSelectionStore(':memory:');
+  try {
+    const id = 'fee-recheck';
+    const entry = investigation(store, dir, id);
+    const form = store.getCandidateForm(id);
+    if (rescue) {
+      const pkg = { length_in: 16.5, width_in: 12, height_in: 8.3, unit_weight_lb: 4.2 };
+      entry.candidate.economics.scenarios[0].cost_ledger.pkg = pkg;
+      entry.candidate.screening.reference_price_usd.value = 49.99;
+      Object.assign(entry, selectionEvidenceFixture({ dir, form, candidate: entry.candidate, asOfDate: day, returnRatio: 0.04 }));
+      const original = entry.sp_api_calibration_inputs;
+      original.feesEstimateRaw = makeSpApiFeesEstimate({ asin: original.asin, priceUsd: 49.99, referralUsd: 3, fbaUsd: 4 });
+      writeFileSync(join(dir, id + '-feesEstimateRaw.json'), JSON.stringify(original.feesEstimateRaw));
+      entry.quotes_1688 = [50, 52].map((unitPrice, index) =>
+        observedFactoryPrice({ ...entry.quotes_1688[0], pkg, keep_parallel_spec: true }, form, dir, 'carton-' + index, unitPrice));
+    }
+    storeLead(store, id);
+    entry.step5_receipts = deepReceipts(form);
+    const old = entry.sp_api_calibration_inputs;
+    const fees = makeSpApiFeesEstimate({ asin: old.asin, priceUsd: old.price_usd,
+      referralUsd: old.price_usd * feeRate, fbaUsd: 4 });
+    const file = 'corrected-fees.json';
+    writeFileSync(join(dir, file), JSON.stringify(fees));
+    const corrections = { form_id: id, spec_sha256: unbound ? 'f'.repeat(64) : form.spec_sha256,
+      spec_version: form.spec_version, raw_receipt_files: missingRaw ? [] : [file],
+      sp_api_calibration_inputs: { ...old, feesEstimateRaw: fees } };
+    const second = secondPrice == null ? null : observedFactoryPrice(entry.quotes_1688[0], form, dir, 'second-factory', secondPrice);
+    if (secondInFile) entry.quotes_1688.push({ ...second, spec_variant_key: 'alternative-finish' });
+    if (exhausted) {
+      const { offer_id, factory_id } = entry.quotes_1688[0];
+      entry.offer_rank_receipt_file = 'exhausted-offers.json';
+      writeFileSync(join(dir, entry.offer_rank_receipt_file), JSON.stringify({ result: {
+        contract: 'SearchOfferRanker1688', valid: true, comparable_offers_exhausted: true,
+        target_scope: { form_id: id, spec_version: form.spec_version, spec_sha256: form.spec_sha256 },
+        ranked_offers: [{ offer_id, factory_id, canonical_factory_key: factory_id,
+          rank_tier: 'priority_complete_kit_factory', complete_kit_likely: true }],
+        search_pages: [{ page: 1, has_more: false, receipt_ref: 'last-page', offer_ids: [offer_id] }],
+      } }));
+    }
+    let factoryCalls = 0;
+    const reviews = [];
+    if (savedReview) {
+      const signed = await reviewed(form, dir, old.asin, 'pending', { entry, findingKind: 'incorrect_price_or_margin' });
+      entry.gate4_receipt = { envelope: signed.envelope, corrections };
+      entry.evidence_review_packet = signed.packet;
+      reviews.push({ sha: signed.envelope.receipt_sha256 });
+    }
+    const result = await runSelectionAgentLoop({
+      store, profile: loadR59Profile(), batchId: 'review-routing', asOfDate: day, limit: 1, maxWaves: 0,
+      specBaseDir: dir, receiptStoreDir: dir, reportDir: join(dir, 'report'), testHooks: { allowTestDoubleReceipt: true },
+      manifest: { investigations: { [id]: entry } },
+      providers: {
+        nextFactory: ({ entry: saved }) => {
+          factoryCalls++;
+          assert.equal(saved.gate4_history.length, 1);
+          assert.ok(saved.gate4_history[0].envelope.receipt_sha256);
+          assert.equal(saved.gate4_receipt, undefined);
+          assert.equal(saved.sp_api_calibration_inputs.feesEstimateRaw.FeesEstimateResult.FeesEstimate.FeeDetailList[0].FinalFee.Amount,
+            fees.FeesEstimateResult.FeesEstimate.FeeDetailList[0].FinalFee.Amount);
+          assert.ok(second, 'no new factory lookup was expected');
+          // An existing operator adapter may return the whole old handoff along
+          // with the newly observed factory. Its old fee estimate is superseded.
+          return { ...entry, quotes_1688: [second] };
+        },
+        review: async ({ candidate, score }) => {
+          const first = !reviews.length;
+          const disposition = first ? (findingKind === 'wrong_dimensions' ? 'excluded' : 'pending') : 'included';
+          const answer = await reviewed(form, dir, first ? old.asin : 'peer-' + old.asin,
+            disposition, { candidate, findingKind: first ? findingKind : 'none' });
+          assert.ok(candidate.sp_api_calibration?.finalist_calibration_complete);
+          reviews.push({ sha: answer.envelope.receipt_sha256, margin: score.diagnostics.economics.margin_range });
+          return first ? { ...answer, corrections } : answer;
+        },
+      },
+    });
+    const row = store.db.prepare('SELECT * FROM selection_run_cards WHERE batch_id=?').get('review-routing');
+    assert.equal(row.next_action, 'sealed', JSON.stringify(result.checkpoint));
+    const card = readCardArtifact(store.db, row.decision_json);
+    const saved = readCardArtifact(store.db, row.entry_json);
+    const status = store.db.prepare('SELECT status FROM reservoir_items WHERE form_id=?').get(id).status;
+    return { card, saved, disposition: row.disposition, status, reviews, factoryCalls, gate4: row.gate4_delivered };
+  } finally { store.close(); }
+}
+
+test('Gate-4 cost correction below the floor checks a second actual factory and seals the recalculated outcome', async () => {
+  await withTempDirAsync('review-factory-', async dir => {
+    const actual = await runCorrection(dir, { feeRate: 0.4, secondPrice: 65 });
+    assert.equal(actual.factoryCalls, 1);
+    assert.equal(actual.reviews.length, 1);
+    assert.equal(actual.gate4, 0);
+    assert.equal(actual.disposition, 'hard_excluded');
+    assert.equal(actual.status, 'scratched_spec');
+    assert.ok(actual.card.score.diagnostics.economics.margin_range[1] < 0.3);
+  });
+});
+
+test('a Gate-4 recalculation crossing 30 percent after two verified factories enters the crossing pool', async () => {
+  await withTempDirAsync('review-crossing-', async dir => {
+    const actual = await runCorrection(dir, { feeRate: 0.4, secondPrice: 20, secondInFile: true });
+    assert.equal(actual.disposition, 'crossing_30pct_interval', JSON.stringify({
+      reviews: actual.reviews, margins: actual.card.score.diagnostics.economics.margin_range,
+      screening: actual.card.score.screening.conditions.map(condition => [condition.id,condition.status]) }));
+    assert.equal(actual.status, 'parked_pending_pool');
+    assert.deepEqual([actual.factoryCalls, actual.reviews.length, actual.gate4], [0, 1, 0]);
+    const [low, high] = actual.card.score.diagnostics.economics.margin_range;
+    assert.ok(low < 0.3 && high >= 0.3);
+  });
+});
+
+test('recalculation retains verified sole-factory exhaustion and a signed physical peer mismatch', async () => {
+  await withTempDirAsync('review-exhausted-', async dir => {
+    const actual = await runCorrection(dir, { feeRate: 0.4, exhausted: true });
+    assert.deepEqual([actual.disposition, actual.status, actual.reviews.length, actual.factoryCalls],
+      ['hard_excluded', 'scratched_spec', 1, 0]);
+  });
+  await withTempDirAsync('review-size-', async dir => {
+    const actual = await runCorrection(dir, { feeRate: 0.25, findingKind: 'wrong_dimensions' });
+    assert.equal(actual.disposition, 'pending_evidence');
+    assert.deepEqual([actual.reviews.length, actual.factoryCalls, actual.gate4], [1, 0, 0]);
+    assert.ok(actual.card.candidate.peer_comparability_rulings.some(ruling => ruling.status === 'confirmed_excluded' &&
+      ruling.subject_id === 'B0SYNPEER1'));
+  });
+});
+
+test('verified corrected margins still over the floor need a fresh Gate-4 receipt before delivery', async () => {
+  await withTempDirAsync('review-repriced-', async dir => {
+    const actual = await runCorrection(dir, { feeRate: 0.25 });
+    assert.equal(actual.reviews.length, 2);
+    assert.equal(actual.gate4, 1);
+    assert.ok(actual.reviews[1].margin[0] >= 0.3 && actual.reviews[1].margin[0] < actual.reviews[0].margin[0]);
+    assert.equal(actual.saved.gate4_history[0].envelope.receipt_sha256, actual.reviews[0].sha);
+    assert.equal(actual.card.review.receiptSha, actual.reviews[1].sha);
+    assert.notEqual(actual.reviews[0].sha, actual.reviews[1].sha);
+  });
+});
+
+test('a corrected Gate-4 cost with a measured 7.62 mm carton rescue enters packaging redesign', async () => {
+  await withTempDirAsync('review-carton-', async dir => {
+    const actual = await runCorrection(dir, { rescue: true, feeRate: 0.15 });
+    assert.equal(actual.disposition, 'packaging_redesign_shortlist', JSON.stringify({ reviews: actual.reviews,
+      margins: actual.card.score.diagnostics.economics.margin_range, rescue: actual.card.score.packaging_redesign_shortlist }));
+    assert.equal(actual.status, 'parked_pending_pool');
+    assert.deepEqual([actual.factoryCalls, actual.reviews.length, actual.gate4], [0, 1, 0]);
+    assert.ok(actual.card.score.diagnostics.economics.margin_range[1] < 0.3);
+    assert.ok(actual.card.score.packaging_redesign_shortlist);
+  });
+});
+
+test('a foreign, missing or unchanged economic original leaves the signed finding pending without resubmission', async () => {
+  for (const variant of [{ unbound: true, feeRate: 0.4 }, { missingRaw: true, feeRate: 0.4 }, { feeRate: 0.15 },
+    { savedReview: true, feeRate: 0.15 }]) {
+    await withTempDirAsync('review-pending-', async dir => {
+      const actual = await runCorrection(dir, variant);
+      assert.equal(actual.disposition, 'pending_evidence');
+      assert.deepEqual([actual.factoryCalls, actual.reviews.length, actual.gate4], [0, 1, 0]);
+      assert.equal(actual.saved.gate4_history[0].envelope.receipt_sha256, actual.reviews[0].sha);
+    });
+  }
+});
+
+test('operator-recorded Gate-4 amendments use the same second-factory checkpoint as the asynchronous reviewer', async () => {
+  await withTempDirAsync('record-review-correction-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const id = 'recorded-review';
+      const entry = investigation(store, dir, id);
+      const form = store.getCandidateForm(id);
+      const claim = storeLead(store, id);
+      entry.step5_receipts = deepReceipts(form);
+      const batchId = 'manual-review';
+      const testHooks = { allowTestDoubleReceipt: true };
+      const paused = await runSelectionAgentLoop({ store, profile: loadR59Profile(), batchId, limit: 1, maxWaves: 0,
+        asOfDate: day, specBaseDir: dir, receiptStoreDir: dir, reportDir: join(dir, 'report'),
+        testHooks, manifest: { investigations: { [id]: entry } } });
+      assert.equal(paused.checkpoint?.step_id, 'Gate4');
+      const { asin, price_usd } = entry.sp_api_calibration_inputs;
+      const signed = await reviewed(form, dir, asin, 'pending', { entry, findingKind: 'incorrect_price_or_margin' });
+      const amendedFee = makeSpApiFeesEstimate({ asin, priceUsd: price_usd, referralUsd: price_usd * 0.4, fbaUsd: 4 });
+      writeFileSync(join(dir, 'amended.json'), JSON.stringify(amendedFee));
+      const corrections = { form_id: id, spec_version: form.spec_version, spec_sha256: form.spec_sha256,
+        raw_receipt_files: ['amended.json'], sp_api_calibration_inputs: { feesEstimateRaw: amendedFee } };
+      const receipt = (step, fragment) => recordSelectionCardStep(store, {
+        batchId, reservoirId: claim.reservoir_id, step, fragment, sourceDir: dir, testHooks });
+      assert.equal(receipt('Gate4', { ...signed, corrections }).next_action, 'next_complete_factory');
+      const second = observedFactoryPrice(entry.quotes_1688[0], form, dir, 'second-manual', 65);
+      store.db.exec(`CREATE TEMP TRIGGER interrupted_seal BEFORE UPDATE OF decision_json ON selection_run_cards
+        BEGIN SELECT RAISE(ABORT,'simulated interruption'); END`);
+      assert.throws(() => receipt('next_complete_factory', { ...entry, quotes_1688: [second] }), /simulated interruption/);
+      assert.equal(store.db.prepare('SELECT next_action FROM selection_run_cards').get().next_action, 'next_complete_factory');
+      store.db.exec('DROP TRIGGER interrupted_seal');
+      assert.equal(receipt('next_complete_factory', { ...entry, quotes_1688: [second] }).next_action, 'sealed');
+      const saved = store.db.prepare('SELECT gate4_delivered,disposition,entry_json FROM selection_run_cards').get();
+      assert.deepEqual([saved.gate4_delivered, saved.disposition], [0, 'hard_excluded']);
+      assert.equal(readCardArtifact(store.db, saved.entry_json).gate4_history[0].envelope.receipt_sha256, signed.envelope.receipt_sha256);
+    } finally { store.close(); }
+  });
+});

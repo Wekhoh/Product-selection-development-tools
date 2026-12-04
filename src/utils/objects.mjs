@@ -59,3 +59,7 @@ export function sha256Hex(input) {
     : (input instanceof ArrayBuffer ? new Uint8Array(input) : Buffer.from(String(input), 'utf8'));
   return createHash('sha256').update(bytes).digest('hex');
 }
+
+export function normalizeQueryKey(query) {
+  return typeof query === 'string' ? query.trim().replace(/\s+/g, ' ').toLowerCase() : '';
+}

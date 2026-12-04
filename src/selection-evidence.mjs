@@ -1,20 +1,33 @@
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { readComparablePages, buildVerifiedComparableDemandMetric, monthlySales } from './comparable-demand.mjs';
-import { resolveTargetChildSalesObservation } from './observations.mjs';
+import { dirname, resolve } from 'node:path';
+import { comparablePageObservation, comparableSearchAt, monthlySales } from './comparable-demand.mjs';
+import { resolveTargetChildSalesObservation, validEvidenceDate, toUsSiteCalendarDate, calendarDayDiff, isWrittenReviewRow,
+  trailing30DayWindow, calendarMonthWindow, latestObservations } from './observations.mjs';
+import { latestPublicDesignGrants, patentObservationDay } from './design-patent-scope.mjs';
+import { verifyReviewVariantOwnership } from './provider-guards.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
-import { listingDiscountTerms } from './price-band.mjs';
-import { resolveScenarioComparabilityLinkage } from './scoring.mjs';
-import { isFailedOrEmptyRawReceipt, parseMcpReceiptText, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
-import { extractSifThreeTierBidPlan, normalizeQueryKey } from './adapters/sif.mjs';
+import { resolveFulfillment, resolveListingNetPrice, searchListingPackage } from './price-band.mjs';
+import { collectCatalogItemNodes, extractSpApiPeerPackagesFromRawPayloads } from './adapters/sp-api.mjs';
+import { computeMatchedPeerMedianPackage, lookupVerified2027ReturnThreshold } from './fba-calculator.mjs';
+import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
+import { checkSelectionPriceCoverage, scenarioAsins } from './peer-comparability-rulings.mjs';
+import { hasEnvelopeFailureMarkers, isFailedOrEmptyRawReceipt, isFailedUnwrappedBody,
+  parseMcpReceiptText, resolveReceiptFile, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
+import { categoryMarketSample, ingestSellerSpriteMonthlyArchiveMarket } from './adapters/sellersprite.mjs';
+import { extractSifThreeTierBidPlan } from './adapters/sif.mjs';
+import { workflowFactDigest } from './adapters/task-receipt.mjs';
+import { packSpecMatcherInputs } from './openai/peer-spec-matches.mjs';
+import { batchValidationInput } from './openai/batch-workflow.mjs';
 import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
   workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import {
-  buildStage1DecisionsRequests, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
-  prepareWorkflowTaskRequest, WORKFLOW_RESPONSES_TASKS,
+  buildStage1DecisionsRequests, canonicalWorkflowTaskName, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
+  freezeWorkflowTaskContext, normalizeUsDesignPatentId, WORKFLOW_RESPONSES_TASKS,
 } from './openai/workflow-tasks.mjs';
-import { finite } from './utils/objects.mjs';
+import { canonicalJson, sha256Hex, isPlainObject, normalizeQueryKey, finite } from './utils/objects.mjs';
+
+import { PASSED_1688_VISION_VERDICTS } from './sourcing-factories.mjs';
 
 const asinOf = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
 
@@ -24,6 +37,150 @@ function artifact(packet, key, baseDir) {
     ? JSON.parse(readFileSync(resolve(baseDir, packet[key + '_file']), 'utf8'))
     : packet[key];
 }
+
+function verifiedWorkflowReceipt(packet, receipt, baseDir) {
+  if (!receipt || (!packet?.receipt_file && !packet?.receipt_sha256)) return null;
+  const digest = sha256Hex(canonicalJson(receipt));
+  if (packet.receipt_sha256 && packet.receipt_sha256 !== digest &&
+      (!packet.receipt_file || sha256Hex(readFileSync(resolve(baseDir, packet.receipt_file))) !== packet.receipt_sha256)) return null;
+  return digest;
+}
+
+function boundAsinPage(receipt, ledger, window) {
+  const { raw, body, ref } = receipt;
+  const page = isPlainObject(body?.data) && Array.isArray(body.data.items) ? body.data : body;
+  if (!Array.isArray(page?.items)) return { ...page, evidence_ref: ref, items: undefined };
+  const bindings = requestBindings(receipt, 'sellersprite', ['asin_list', 'product_research', 'sellersprite_mcp_receipt'], ledger);
+  const admitted = currentRequestBindings(bindings, window);
+  const applicable = admitted.length ? admitted : bindings;
+  const ledgerDay = latestObservations(applicable, binding => binding.day)[0]?.day;
+  const params = [page, page.page, body, raw, page.query, body.query, raw.query, ...applicable.map(binding => binding.params)].filter(isPlainObject);
+  const field = key => params.find(row => row[key] != null)?.[key];
+  const modes = params.map(row => row.dataMode ?? row.datamode).filter(Boolean);
+  const dataMode = modes.includes('MONTHLY') ? 'MONTHLY' : modes[0];
+  const dataMonth = field('dataMonth') ?? field('datamonth');
+  const observedAt = field('observed_at') ?? field('as_of_date') ?? ledgerDay;
+  return { ...page, evidence_ref: ref, periodStart: field('periodStart'), periodEnd: field('periodEnd'),
+    amzUnitDate: field('amzUnitDate'), observation_cutoff_date: field('observation_cutoff_date'), ledger_cutoff_date: ledgerDay,
+    observed_at: observedAt, dataMode, dataMonth, items: page.items.map(row => ({
+      ...row, ...(dataMode && (!row.dataMode || dataMode === 'MONTHLY') ? { dataMode } : {}),
+      ...(dataMonth && { dataMonth }), ...(observedAt && !row.observed_at && !row.as_of_date && { observed_at: observedAt }),
+    })) };
+}
+
+function readComparablePages({ pages = [], page_files = [] } = {}, baseDir, registered, receiptLedger, window) {
+  const files = page_files.map(file => {
+    const bytes = readFileSync(resolveReceiptFile(baseDir, file));
+    return { raw: parseMcpReceiptText(bytes.toString('utf8'), file), fileHash: sha256Hex(bytes), file };
+  });
+  if (registered && pages.some(page => !registered.has(sha256Hex(canonicalJson(page))))) return [];
+  return [...files, ...pages.map(raw => ({ raw }))].map(({ raw, fileHash, file }) => {
+    if (isFailedOrEmptyRawReceipt(raw)) throw new Error('Comparable search page is unavailable.');
+    const body = unwrapMcpEnvelope(raw) ?? raw;
+    const digest = sha256Hex(canonicalJson(raw));
+    return boundAsinPage({ raw, body, canonicalSha: digest, rawFileSha: fileHash, ref: file ?? digest }, receiptLedger, window);
+  });
+}
+
+export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
+  asOfDate = null, listings = [], observationWindow = null,
+} = {}) {
+  const currentOffers = new Map();
+  const cutoffDay = utcObservationDay(asOfDate);
+  for (const row of listings) {
+    if (!cutoffDay || !asinOf(row?.asin) || resolveFulfillment(row) !== 'FBA' ||
+        (row.dataMode && row.dataMode !== 'NEAR_30_DAYS') || row.dataMonth) continue;
+    const observed = row.observed_at ?? row.as_of_date;
+    const observedDay = utcObservationDay(observed);
+    if (!observedDay || observedDay > cutoffDay) continue;
+    const current = observationWindow ? observationWindow.containsObservation(observed) : observedDay === cutoffDay;
+    if (!current) continue;
+    const offer = resolveListingNetPrice(row);
+    if (offer.valid && offer.list_price_usd > 0) currentOffers.set(asinOf(row.asin), offer);
+  }
+  const byAsin = new Map();
+  const considerNode = (node) => {
+    if (!node || typeof node !== 'object' || hasEnvelopeFailureMarkers(node)) return;
+    const looksKeepa = Boolean(
+      node.keepa_trend ||
+      node.keepa ||
+      node.series ||
+      node.pkgDimensionsSize !== undefined ||
+      node.pkgWeightGram !== undefined,
+    );
+    if (!looksKeepa) return;
+    const asin = node.asin ?? node.keepa_trend?.asin ?? node.keepa?.asin;
+    const offer = currentOffers.get(asinOf(asin));
+    const parsed = parseSellerSpriteKeepaPayload(node, {
+      as_of_date: asOfDate, liveActiveAtCutoff: offer != null,
+      liveObservedPriceUsd: offer?.list_price_usd, liveObservedNetPriceUsd: offer?.net_price_usd,
+    });
+    if (!parsed?.ok || !parsed.asin) return;
+    const prev = byAsin.get(parsed.asin);
+    // Prefer full timestamped curves over undated curves, and curves over package-only snapshots,
+    // while preserving observed review_trajectory & package_snapshot across equal-ASIN receipts regardless of read order.
+    const rank = p => (p.status === 'parsed' ? (p.has_timestamps ? 3 : 2) : 1);
+    const priceRichness = p => (p.window_90d?.sampled_days ?? 0) * 1000 + (p.price_series?.price?.observed_count ?? 0);
+    const hasObservedReviews = p => p?.review_trajectory?.review_series_status === 'observed_values';
+    const reviewEventCount = p => Array.isArray(p?.review_trajectory?.events) ? p.review_trajectory.events.length : 0;
+    if (!prev) {
+      byAsin.set(parsed.asin, parsed);
+    } else {
+      const parsedWinsPrimary =
+        rank(parsed) > rank(prev) ||
+        (rank(parsed) === rank(prev) && priceRichness(parsed) >= priceRichness(prev));
+      const primary = parsedWinsPrimary ? parsed : prev;
+      const secondary = parsedWinsPrimary ? prev : parsed;
+      const keepSecondaryReviews =
+        hasObservedReviews(secondary) &&
+        (!hasObservedReviews(primary) || reviewEventCount(secondary) > reviewEventCount(primary));
+      const keepSecondaryPkg = !primary.package_snapshot && Boolean(secondary.package_snapshot);
+      byAsin.set(
+        parsed.asin,
+        (keepSecondaryReviews || keepSecondaryPkg)
+          ? {
+            ...primary,
+            ...(keepSecondaryReviews ? { review_trajectory: secondary.review_trajectory } : {}),
+            ...(keepSecondaryPkg ? { package_snapshot: secondary.package_snapshot } : {}),
+          }
+          : primary,
+      );
+    }
+  };
+  for (const entry of rawPayloads) {
+    const raw = entry?.payload ?? entry;
+    if (isFailedOrEmptyRawReceipt(raw)) continue;
+    const unwrapped = unwrapMcpEnvelope(raw);
+    if (!unwrapped || typeof unwrapped !== 'object' || isFailedUnwrappedBody(unwrapped)) continue;
+    considerNode(unwrapped);
+    if (unwrapped.data && typeof unwrapped.data === 'object') considerNode(unwrapped.data);
+    const items = Array.isArray(unwrapped.items)
+      ? unwrapped.items
+      : (Array.isArray(unwrapped.data?.items) ? unwrapped.data.items : null);
+    if (items) {
+      for (const it of items) considerNode(it);
+    }
+  }
+  return byAsin;
+}
+
+function currentMarketObservation(result, listings, history) {
+  if (!result?.peer_observations) return null;
+  const byAsin = new Map(listings.map(row => [asinOf(row.asin), row]));
+  const agrees = result.peer_observations.every(({ asin, mandatory_facts: facts }) => {
+    const row = byAsin.get(asinOf(asin));
+    if (!row) return false;
+    const price = resolveListingNetPrice(row);
+    const window = history.get(asinOf(asin))?.window_90d;
+    const reviewCount = [row.reviewCount, row.review_count, row.reviews, row.rating_count, row.ratings]
+      .find(Number.isSafeInteger) ?? null;
+    return price.valid && [price.list_price_usd, price.net_price_usd].includes(facts.observed_price_usd) &&
+      facts.keepa_high_usd === (window?.high_usd ?? null) && facts.keepa_low_usd === (window?.low_usd ?? null) &&
+      facts.review_count === reviewCount;
+  });
+  return agrees ? result : null;
+}
+
 
 function matchesForm(input, form) {
   const scope = workflowScope(input);
@@ -40,45 +197,128 @@ function wireFields(value, schema) {
     .map(([key, field]) => [key, wireFields(value[key], field)]));
 }
 
+function readSavedWorkflowAttempt(ledger, attemptId) {
+  if (!attemptId || !ledger?._hasTable('openai_request_ledger')) return null;
+  return ledger.db.prepare(`
+    SELECT account_scope, logical_request_id, status, content_status, model,
+           raw_receipt_json, raw_receipt_sha256, batch_manifest_json
+      FROM openai_request_ledger WHERE attempt_id = ?
+  `).get(attemptId) ?? null;
+}
+
+function hasAdmittedCardReceipt(ledger, form, task, input, receiptSha, accountScope) {
+  if (!form || !ledger?._hasTable('card_workflow_receipts')) return false;
+  const storedTask = task === 'review-judge' && ['supported_opportunity', 'purchase_entry_match'].includes(input.item_id)
+    ? task + ':' + input.item_id : task;
+  return Boolean(ledger.db.prepare(`
+    SELECT 1 FROM card_workflow_receipts
+     WHERE form_id = ? AND spec_version = ? AND spec_sha256 = ? AND task = ?
+       AND input_sha256 = ? AND receipt_sha256 = ?
+       AND COALESCE(json_extract(packet_json, '$.account_scope'), 'openai-default') = ?
+  `).get(form.form_id, form.spec_version, form.spec_sha256, storedTask, sha256Hex(canonicalJson(input)), receiptSha, accountScope));
+}
+
+function historicSubmissionModel(task, input, options, requestId, accountScope, allowLegacyId) {
+  const descriptor = WORKFLOW_RESPONSES_TASKS[canonicalWorkflowTaskName(task)];
+  const admitted = freezeWorkflowTaskContext(task, input);
+  // The first generation saved only the admission ID. Reproduce the signed
+  // protocol, including candidate revision and any image/ASIN/patent binding.
+  for (const build of [descriptor.archivedRequest, descriptor.buildRequest].filter(Boolean)) {
+    const request = build(admitted, options);
+    if (requestId === workflowLogicalRequestId(task, admitted, request, accountScope) ||
+        (allowLegacyId && requestId.startsWith('cli-task-') &&
+          legacyResponseRequestIds(task, admitted, request, accountScope).includes(requestId))) return request.model;
+  }
+  return null;
+}
+
 // Validate each line against the input actually paired with its custom_id, including
 // mixed Batch receipts where some items were fulfilled locally before submission.
-export function readSelectionWorkflowLine(packet, task, { form = null, waveId = null, baseDir = process.cwd() } = {}) {
+export function readSelectionWorkflowLine(packet, expectedTask, { form = null, waveId = null, baseDir = process.cwd(), receiptLedger = null } = {}) {
   const receipt = artifact(packet, 'receipt', baseDir);
-  if (!receipt) return null;
-  let input, result, requestId, options;
+  const outputSha = verifiedWorkflowReceipt(packet, receipt, baseDir);
+  if (!outputSha) return null;
+  const manifest = packet.custom_id != null ? artifact(packet, 'manifest', baseDir) : null;
+  const task = packet.custom_id != null ? manifest?.task : receipt.task;
+  if (Array.isArray(expectedTask) ? !expectedTask.includes(task) : expectedTask !== task) return null;
+  const canonicalTask = canonicalWorkflowTaskName(task);
+  const accountScope = packet.account_scope ?? receipt.account_scope ?? 'openai-default';
+  let input, result, requestId, options, source, savedContext;
+  let native = null;
   if (packet.custom_id != null) {
     const id = packet.custom_id;
-    const manifest = artifact(packet, 'manifest', baseDir);
     const sources = manifest?.items?.filter(line => line.custom_id === id) ?? [];
-    if (manifest?.task !== task || sources.length !== 1) return null;
+    if (sources.length !== 1) return null;
     input = sources[0].input;
     options = manifest.options;
     const cached = receipt.reused_workflow_lines?.[id];
     const remote = receipt.reconciliation?.items?.filter(row => row.custom_id === id) ??
       [receipt.reconciliation?.by_custom_id?.[id]].filter(Boolean);
     if ((cached ? 1 : 0) + remote.length !== 1) return null;
-    requestId = (cached ?? remote[0]).workflow_request_id;
+    source = cached ?? remote[0];
+    requestId = source.workflow_request_id;
     result = cached?.reused_from_ledger === true ? cached.workflow_result :
       remote[0]?.usable === true ? remote[0].workflow_result : null;
+    const batch = readSavedWorkflowAttempt(receiptLedger, receipt.attempt_id);
+    if (batch?.batch_manifest_json) {
+      if (batch.account_scope !== accountScope) return null;
+      savedContext = JSON.parse(batch.batch_manifest_json).line_specs?.[id]?.workflow_context;
+    }
   } else {
-    if (receipt.task !== task || receipt.status !== 'ready' || receipt.content_status !== 'usable') return null;
+    if (receipt.status !== 'ready' || receipt.content_status !== 'usable') return null;
     input = artifact(packet, 'input', baseDir);
+    if (task === 'spec-matcher-pack' && packet.peer_input_range != null) {
+      const { offset, count } = packet.peer_input_range;
+      if (!Array.isArray(input) || !Number.isSafeInteger(offset) || offset < 0 ||
+          !Number.isSafeInteger(count) || count < 1 || offset + count > input.length) return null;
+      input = packSpecMatcherInputs(input.slice(offset, offset + count));
+    }
+    source = receipt;
     result = receipt.result;
     requestId = receipt.workflow_request_id ?? receipt.receipt?.logical_request_id;
     options = packet.options;
+    const spend = receipt.receipt;
+    if (spend?.logical_request_id && spend.logical_request_id !== requestId) return null;
+    if (receipt.attempt_id && spend?.attempt_id && receipt.attempt_id !== spend.attempt_id) return null;
+    native = readSavedWorkflowAttempt(receiptLedger, receipt.attempt_id ?? spend?.attempt_id);
+    if (native && (native.account_scope !== accountScope || native.logical_request_id !== requestId ||
+        native.status !== 'completed' || native.content_status !== 'usable' ||
+        !native.raw_receipt_json || sha256Hex(native.raw_receipt_json) !== native.raw_receipt_sha256)) return null;
   }
-  if (!input || !result || (form && !matchesForm(input, form)) || (waveId && input.wave_id !== waveId)) return null;
-  const prepared = prepareWorkflowTaskRequest(task, input, options);
-  if (requestId !== workflowLogicalRequestId(task, prepared.input, prepared.request, packet.account_scope) &&
-      (packet.custom_id != null || typeof requestId !== 'string' || !requestId.startsWith('cli-task-') ||
-       !legacyResponseRequestIds(task, prepared.input, prepared.request, packet.account_scope).includes(requestId))) return null;
+  if (!input || !result || typeof requestId !== 'string' || (form && !matchesForm(input, form)) ||
+      (waveId && input.wave_id !== waveId)) return null;
+  const requestTask = requestId.startsWith('wf:' + canonicalTask + ':') ? canonicalTask : task;
+  const idPrefix = requestId.startsWith('cli-task-') && packet.custom_id == null ? 'cli-task-' : 'wf:' + requestTask + ':';
+  if (!requestId.startsWith(idPrefix) || !/^[0-9a-f]{64}$/.test(requestId.slice(idPrefix.length))) return null;
+
+  let model = native?.model ?? receipt.receipt?.model ?? receipt.model;
+  if (source.workflow_fact_sha256 != null) {
+    const expected = workflowFactDigest({ task, accountScope, inputSha256: sha256Hex(canonicalJson(input)), requestId, model, result });
+    if (expected !== source.workflow_fact_sha256) return null;
+  } else if (savedContext) {
+    if (canonicalWorkflowTaskName(savedContext.task) !== canonicalTask || savedContext.logical_request_id !== requestId) return null;
+    const frozen = freezeWorkflowTaskContext(task, input);
+    const saved = canonicalJson(savedContext.input);
+    if (saved !== canonicalJson(frozen) &&
+        saved !== canonicalJson(batchValidationInput(frozen, WORKFLOW_RESPONSES_TASKS[canonicalTask].buildRequest(frozen, options)))) return null;
+  } else if (!hasAdmittedCardReceipt(receiptLedger, form, task, input, outputSha, accountScope)) {
+    const matchedModel = historicSubmissionModel(requestTask, input, options, requestId, accountScope, packet.custom_id == null);
+    if (!matchedModel) return null;
+    model ??= matchedModel;
+  }
   // These receipts contain derived provenance fields. Recompute them from the
   // original input; only the actual provider schema belongs in the parser.
-  const wire = result.output ?? wireFields(result, WORKFLOW_RESPONSES_TASKS[task].schema);
-  return { input, result: parseWorkflowTaskResult(task, wire, input) };
+  const wire = result.output ?? wireFields(result, WORKFLOW_RESPONSES_TASKS[canonicalTask].schema);
+  const parsed = parseWorkflowTaskResult(task, wire, input);
+  if (native) {
+    const recorded = parseWorkflowTaskResult(task, JSON.parse(native.raw_receipt_json), input);
+    if (canonicalJson(recorded) !== canonicalJson(parsed)) return null;
+  }
+  return { input, result: parsed, receipt_sha256: outputSha, model };
 }
 
 export function boundContactSheets(packet, input, listings, receipt, baseDir, { allowMetadata = false } = {}) {
+  if (!verifiedWorkflowReceipt(packet, receipt, baseDir)) return false;
   const images = packet.sheet_files?.map(file =>
     'data:image/png;base64,' + readFileSync(resolve(baseDir, file)).toString('base64')) ?? packet.sheet_images ?? [];
   if (!Array.isArray(images) || (!images.length && !allowMetadata) ||
@@ -101,8 +341,27 @@ export function boundContactSheets(packet, input, listings, receipt, baseDir, { 
   });
 }
 
-function matchPeerCohort(proof, rows, form, baseDir) {
-  const selected = new Set(), excluded = new Set(), inspected = new Set(), zoom = new Set();
+export function* peerMatchPackets(proof, baseDir) {
+  for (const packet of proof.spec_matches ?? []) {
+    if (!packet.pack_file) {
+      yield { packet, directory: baseDir };
+      continue;
+    }
+    const file = resolve(baseDir, packet.pack_file);
+    const directory = dirname(file);
+    const bundle = JSON.parse(readFileSync(file, 'utf8'));
+    const inputFiles = new Map();
+    for (const item of bundle.packets ?? []) {
+      const inputFile = resolve(directory, item.input_file);
+      if (!inputFiles.has(inputFile)) inputFiles.set(inputFile, JSON.parse(readFileSync(inputFile, 'utf8')));
+      const { input_file, ...rest } = item;
+      yield { packet: { ...rest, input: inputFiles.get(inputFile) }, directory };
+    }
+  }
+}
+
+function matchPeerCohort(proof, rows, form, baseDir, receiptLedger) {
+  const selected = new Set(), excluded = new Set(), uncertain = new Set(), inspected = new Set(), zoom = new Set();
   let offset = 0;
   let complete = rows.length > 0;
   for (const packet of proof.stage1_sheets ?? []) {
@@ -141,150 +400,612 @@ function matchPeerCohort(proof, rows, form, baseDir) {
     if (offset < rows.length && offset % MAX_CONTACT_SHEET_TILES !== 0) complete = false;
   }
   const matched = new Set();
-  for (const packet of proof.spec_matches ?? []) {
-    const line = readSelectionWorkflowLine(packet, 'spec-matcher', { form, baseDir });
-    if (!line) { complete = false; continue; }
-    const asin = asinOf((line.input.peer_listing ?? line.input.subject_spec)?.asin);
-    const photos = line.input.images ?? line.input.image_urls;
+  const admitMatch = (asin, photos, result) => {
     if (!zoom.has(asin) || matched.has(asin) || !Array.isArray(photos) || photos.length < 2 ||
         photos.some(photo => typeof photo !== 'string' || !photo.startsWith('data:image/'))) {
       complete = false;
-      continue;
+      return;
     }
     matched.add(asin);
-    if (line.result.verdict === 'mismatch' || line.result.comparable_for_q31 === false) excluded.add(asin);
-    else if (line.result.verdict === 'exact_match' && line.result.comparable_for_q31 === true) selected.add(asin);
+    if (result.verdict === 'unknown' || result.comparable_for_q31 === 'unknown') uncertain.add(asin);
+    else if (result.verdict === 'mismatch' || result.comparable_for_q31 === false) excluded.add(asin);
+    else if (['exact_match', 'approximate_match'].includes(result.verdict) && result.comparable_for_q31 === true) selected.add(asin);
     else complete = false;
+  };
+  for (const { packet, directory } of peerMatchPackets(proof, baseDir)) {
+    const line = readSelectionWorkflowLine(packet, ['spec-matcher', 'spec-matcher-pack'], { form, baseDir: directory, receiptLedger });
+    if (!line) { complete = false; continue; }
+    if (line.result.contract === 'SpecMatcherPack') {
+      const byAsin = new Map(line.result.matches.map(row => [row.asin, row]));
+      for (const peer of line.input.peers) {
+        admitMatch(peer.asin, peer.image_indices.map(index => line.input.images[index]), byAsin.get(peer.asin));
+      }
+    } else {
+      admitMatch(asinOf((line.input.peer_listing ?? line.input.subject_spec)?.asin),
+        line.input.images ?? line.input.image_urls, line.result);
+    }
   }
-  return { selected, excluded, complete: complete && inspected.size === rows.length && matched.size === zoom.size };
+  return { selected, excluded, uncertain, complete: complete && inspected.size === rows.length && matched.size === zoom.size };
 }
 
-function selectedBids(line, entry) {
+function selectedBids(line, entry, payloads, baseDir) {
   if (!line) return null;
   const { main_entries, long_tail_opportunistic_terms, evidence_refs, ...scope } = line.result;
-  const observed = line.input.reverse_receipts.flatMap(source =>
-    source.terms.map(row => ({ ...row, provider: source.provider })));
-  const queries = main_entries.flatMap(term => observed.filter(row => normalizeQueryKey(row.query) === normalizeQueryKey(term)));
-  const plan = extractSifThreeTierBidPlan({ ...scope, queries, evidence: evidence_refs, volume_period: entry.cpc_common_period });
+  const observed = line.input.reverse_receipts.flatMap(source => {
+    const bound = payloads.find(record => [record.canonicalSha, record.rawFileSha].includes(source.receipt_ref) ||
+      resolveReceiptFile(baseDir, record.source_id) === resolveReceiptFile(baseDir, source.receipt_ref));
+    const raw = bound && unwrapMcpEnvelope(bound.payload);
+    const period = raw?.dataMonth ?? raw?.month ?? source.dataMonth ?? raw?.periodEnd ?? source.periodEnd ?? 'latest_30_days';
+    const observed = new Map((raw?.items ?? []).filter(row => row.resultStatus !== 'no_data').map(row =>
+      [normalizeQueryKey(row.keyword ?? row.query), row]));
+    return source.terms.map(row => {
+      const original = observed.get(normalizeQueryKey(row.query));
+      const volume = [original?.searchVolume, original?.monthly_searches, original?.searches,
+        row.searchVolume, row.monthly_searches, row.searches].find(value => finite(value) && value >= 0);
+      return { ...row, monthly_searches: volume ?? null, provider: source.provider, volume_period: String(period).split('T')[0] };
+    });
+  });
+  const periodKey = value => calendarMonthWindow(value)?.key ?? value;
+  const periodRank = value => {
+    const month = calendarMonthWindow(value);
+    if (month) return `1:${month.end}`;
+    const day = toUsSiteCalendarDate(value);
+    if (day) return `1:${day}`;
+    return `0:${String(value ?? '')}`;
+  };
+  const groups = main_entries.map(term => observed.filter(row => normalizeQueryKey(row.query) === normalizeQueryKey(term)));
+  const measured = groups.map(rows => rows.filter(row => finite(row.monthly_searches)).map(row => periodKey(row.volume_period)));
+  const periods = [...new Set(measured.flat())];
+  const common = latestObservations(periods.filter(period => measured.every(group => group.includes(period))), periodRank)[0] ??
+    (periods.length === 1 ? periods[0] : null);
+  const volumePeriod = entry.cpc_common_period == null && common == null ? null : periodKey(entry.cpc_common_period ?? common);
+  const weighted = groups.flatMap((rows, index) => {
+    const matches = volumePeriod == null ? latestObservations(rows, row => periodRank(row.volume_period)) :
+      rows.filter(row => periodKey(row.volume_period) === volumePeriod);
+    return matches.length ? matches : [{ query: main_entries[index] }];
+  });
+  const plan = extractSifThreeTierBidPlan({ ...scope, queries: weighted, evidence: evidence_refs, volume_period: volumePeriod });
   plan.long_tail_opportunistic_terms = long_tail_opportunistic_terms.map(query => ({ query }));
   return plan;
 }
 
-export function readSelectionEvidence(entry, form, baseDir) {
+// A public grant number is a lead for this specification. Only the existing
+// signed visual comparison can establish that the grant covers its design.
+export function readPublicDesignPrescreen(entry, form, baseDir) {
+  const patents = [];
+  for (const packet of entry.selection_evidence?.public_design_patents ?? []) {
+    const input = artifact(packet, 'input', baseDir);
+    if (!input || !matchesForm(input, form)) continue;
+    const receipt = artifact(packet, 'receipt', baseDir);
+    const digest = verifiedWorkflowReceipt(packet, receipt, baseDir);
+    if (!digest || !URL.canParse(receipt.patent_url)) continue;
+    const url = new URL(receipt.patent_url);
+    if (url.protocol !== 'https:' || url.username || url.password) continue;
+    let publication;
+    if (url.hostname === 'patents.google.com') publication = /^\/patent\/(USD\d{5,8}S1?)(?:\/[^/]+)?\/?$/i.exec(url.pathname)?.[1];
+    if (url.hostname === 'image-ppubs.uspto.gov') publication = /^\/dirsearch-public\/print\/downloadPdf\/(D\d{5,8})$/i.exec(url.pathname)?.[1];
+    if (!publication) continue;
+    const sourceId = normalizeUsDesignPatentId(publication);
+    const claimedId = receipt.canonical_id ?? receipt.patent_id;
+    if (!sourceId.google_candidates.includes(claimedId)) continue;
+    const status = receipt.legal_status_hint ?? 'unknown';
+    const next = ['expired', 'abandoned'].includes(status) ? 'record_inactive_grant' :
+      status === 'active' ? 'compare_official_views' : 'verify_grant_status';
+    const observed = patentObservationDay(receipt);
+    patents.push({ patent_id: claimedId, patent_url: url.origin + url.pathname, ...(observed && { observed_at: observed }),
+      legal_status_hint: status, receipt_sha256: digest, next_action: next });
+  }
+  return latestPublicDesignGrants(patents);
+}
+
+function woodOrMagneticFreight(entry, form) {
+  const candidate = entry.candidate ?? entry;
+  const physical = entry.form?.physical_spec ?? entry.physical_spec ?? candidate.physical_spec ?? {};
+  if ([entry, candidate, candidate.operations, form, physical].some(source =>
+    source?.is_wood_or_magnetic === true || source?.contains_magnets === true || source?.is_solid_wood === true)) return true;
+  // These are material and construction fields of the specification, independent of peer pricing.
+  const material = [physical.material, form?.grade_or_material].filter(Boolean).join(' ');
+  const construction = [material, physical.structure].filter(Boolean).join(' ').toLowerCase().replace(/[_-]+/g, ' ');
+  const actual = construction.replace(/\b(?:non\s*|without\s+)(?:magnets?|magnetic)\b|无磁|非磁性/g, '')
+    .replace(/\b(?:faux wood|wood (?:look|effect|grain))\b|仿木纹?/g, '');
+  return /\b(?:magnets?|magnetic|wood|wooden|hardwood|softwood|olivewood|walnut|solid (?:oak|maple|beech|pine|teak))\b|磁吸|磁铁|磁石|实木|原木/.test(actual);
+}
+
+export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_of_date ?? new Date().toISOString().slice(0, 10),
+  registered = null, receiptLedger = null, { payloads, observationWindow = null } = {}) {
   const proof = entry.selection_evidence ?? {};
   const main = readSelectionWorkflowLine(proof.main_purchase_entry, 'main-purchase-entry', { form, baseDir });
-  const pages = readComparablePages(entry.demand_pages, baseDir);
-  const rows = pages.flatMap(page => page.items ?? []);
-  const peers = matchPeerCohort(proof, rows, form, baseDir);
-  const demand = buildVerifiedComparableDemandMetric({ ...entry.demand_pages, pages, page_files: [],
-    excluded_asins: rows.filter(row => !peers.selected.has(asinOf(row.asin))).map(row => row.asin), baseDir });
-  return { main, bids: selectedBids(main, entry), demand, peers, q31: completeLeafPage(entry, baseDir),
-    target_child_asin: form.target_child_asin ?? (entry.candidate ?? entry).target_child_asin,
-    listings: rows.filter(row => peers.selected.has(asinOf(row.asin))) };
+  const marketObservation = readSelectionWorkflowLine(proof.market_observation,
+    ['market-observation', 'market-observation-judge'], { form, baseDir, receiptLedger });
+  const window = trailing30DayWindow(asOfDate);
+  const pages = readComparablePages(entry.demand_pages, baseDir, registered, receiptLedger, window);
+  const search = comparableSearchAt(pages, window);
+  const rows = search.pages.flatMap(page => page.items ?? []);
+  const rawPayloads = payloads?.map(row => ({ ...row, rawFileSha: row.rawFileSha ?? row.source_sha256,
+    canonicalSha: row.canonicalSha ?? row.canonical_payload_sha256 })) ?? (entry.raw_receipt_files ?? []).map(file => {
+    const bytes = readFileSync(resolveReceiptFile(baseDir, file));
+    return { source_id: file, rawFileSha: sha256Hex(bytes), payload: parseMcpReceiptText(bytes.toString('utf8'), file) };
+  });
+  const keepaHistory = extractKeepaFactsByAsinFromPayloads(rawPayloads, { asOfDate, listings: rows, observationWindow });
+  const marketObservationResult = currentMarketObservation(marketObservation?.result, rows, keepaHistory);
+  const peers = matchPeerCohort(proof, rows, form, baseDir, receiptLedger);
+  const demand = search.demand({ ...entry.demand_pages, evidence: search.pages.map(page => page.evidence_ref),
+    excluded_asins: [...peers.excluded],
+    uncertain_asins: rows.map(row => asinOf(row.asin)).filter(asin => !peers.selected.has(asin) && !peers.excluded.has(asin)) });
+  const listings = rows.filter(row => peers.selected.has(asinOf(row.asin)));
+  const target = asinOf(form.target_child_asin ?? entry.sp_api_calibration_inputs?.asin ??
+    (entry.candidate ?? entry).screening?.reference_price_usd?.target_variant_asin ?? listings[0]?.asin);
+  const catalogRaw = entry.sp_api_calibration_inputs?.catalogItemRaw ?? rawPayloads.flatMap(record =>
+    collectCatalogItemNodes(unwrapMcpEnvelope(record.payload))).find(row => asinOf(row.asin) === target);
+  const { leafPath, peerLeafPath, feeCategory } = selectionCategories(entry, form, listings, target, catalogRaw);
+  const packages = selectionPackages(listings, target, keepaHistory, rawPayloads, catalogRaw, entry.sp_api_calibration_inputs);
+  const ranking = readLeafRanking(entry, leafPath.at(-1), peers.selected, baseDir, registered, receiptLedger, window);
+  const categoryReport = findCategoryReport(rawPayloads, leafPath.at(-1), receiptLedger, window);
+  const cohort = verticalNewcomerCohort(entry, { ranking, categoryReport, listings, rows, marketObservationResult,
+    node: leafPath.at(-1), date: asOfDate, window, demand, peers, rawPayloads, ledger: receiptLedger });
+  return { main, bids: selectedBids(main, entry, rawPayloads, baseDir), demand, peers, listings, target_child_asin: target, leafPath, peerLeafPath,
+    feeCategory, ...packages,
+    keepaHistory, marketObservationResult,
+    public_design_patents: readPublicDesignPrescreen(entry, form, baseDir),
+    is_wood_or_magnetic: woodOrMagneticFreight(entry, form),
+    q31: Boolean(ranking), complete_leaf_count: ranking?.complete_count ?? null,
+    categoryReport, cohort, ranking };
 }
 
-// Q31's leaf BSR Top 100 has its own sampling frame. Never apply the comparable
-// search's monthly-sales tail to this page (its lowest sellers contribute to T).
-function completeLeafPage(entry, baseDir) {
-  const cohort = (entry.candidate ?? entry).newcomer_cohort;
-  if (cohort?.scope !== 'current_relevant_bsr_top100') return null;
-  const raw = entry.q31_page_file
-    ? parseMcpReceiptText(readFileSync(resolve(baseDir, entry.q31_page_file), 'utf8'), entry.q31_page_file)
-    : entry.q31_page;
-  if (!raw || isFailedOrEmptyRawReceipt(raw)) return false;
+
+function categoryPath(value) {
+  const parts = Array.isArray(value) ? value : String(value ?? '').split(/[:/>]/);
+  return parts.map(part => String(part).trim()).filter(Boolean);
+}
+
+function selectionCategories(entry, form, listings, target, catalogRaw) {
+  const peerLeafPath = leafPathForPeer(target, listings, catalogRaw);
+  const declaredPath = categoryPath(entry.target_category_path ?? form.target_category_path ?? entry.form?.target_category_path ??
+    form.leaf_node_path ?? entry.form?.leaf_node_path);
+  const intended = categoryPath(entry.target_leaf_node ?? form.target_leaf_node ?? entry.form?.target_leaf_node);
+  let leafPath = declaredPath.length ? declaredPath : peerLeafPath;
+  if (intended.length && leafPath.at(-1) !== intended.at(-1)) {
+    leafPath = peerLeafPath.at(-1) === intended.at(-1) ? peerLeafPath : intended;
+  }
+  const peer = listings.find(row => asinOf(row.asin) === target);
+  const catalog = unwrapMcpEnvelope(catalogRaw);
+  const us = row => row.marketplaceId === 'ATVPDKIKX0DER';
+  const productType = catalog?.productTypes?.find(us)?.productType ?? catalog?.summaries?.find(us)?.productType;
+  const labels = [entry.fee_category, form.fee_category, entry.sp_api_calibration_inputs?.fee_category,
+    declaredPath[0], entry.rootCategoryLabel, form.rootCategoryLabel, peer?.rootCategoryLabel,
+    categoryPath(peer?.nodeLabelPath ?? peer?.categoryPath)[0], catalog?.salesRanks?.find(us)?.ranks?.[0]?.title,
+    productType === 'HARDWARE_HANDLE' ? 'Tools and Home Improvement' : productType];
+  const feeCategory = labels.map(label => lookupVerified2027ReturnThreshold(
+    /^kitchen$/i.test(label) ? 'Home and Kitchen' : label)?.canonical).find(Boolean);
+  return { leafPath, peerLeafPath, feeCategory };
+}
+
+function selectionPackages(listings, target, keepaHistory, rawPayloads, catalogRaw, calibration) {
+  const catalogPackages = extractSpApiPeerPackagesFromRawPayloads(catalogRaw ? [{ payload: catalogRaw }, ...rawPayloads] : rawPayloads, {
+    expected_package_quantity: calibration?.expected_package_quantity,
+  });
+  const catalogByAsin = new Map(catalogPackages.map(pkg => [pkg.asin, pkg]));
+  const peers = new Map();
+  for (const row of listings) {
+    const asin = asinOf(row.asin);
+    if (!asin || peers.has(asin) || resolveFulfillment(row) !== 'FBA') continue;
+    const candidates = [catalogByAsin.get(asin), searchListingPackage(row), keepaHistory.get(asin)?.package_snapshot];
+    const pkg = candidates.find(pkg => pkg &&
+      [pkg.length_in, pkg.width_in, pkg.height_in, pkg.unit_weight_lb].every(value => finite(value) && value > 0));
+    if (pkg) peers.set(asin, { asin, ...pkg });
+  }
+  return { catalogPackage: catalogByAsin.get(target) ?? null,
+    matchedPeerPackage: peers.size ? computeMatchedPeerMedianPackage([...peers.values()]).median_pkg : null };
+}
+
+function leafPathForPeer(target, listings, catalogRaw) {
+  const exact = listings.find(row => asinOf(row.asin) === target);
+  const pathOf = row => categoryPath(row?.nodeIdPath ?? row?.leaf_node_id);
+  const peerPath = pathOf(exact);
+  const catalog = catalogRaw && unwrapMcpEnvelope(catalogRaw);
+  const us = row => row.marketplaceId === 'ATVPDKIKX0DER';
+  let official = null;
+  if (target && catalog && asinOf(catalog.asin) === target) {
+    const summary = catalog?.summaries?.find(us);
+    const classification = catalog.classifications?.find(us)?.classifications?.[0] ?? summary?.browseClassification;
+    official = classification?.classificationId ?? summary?.browseNode?.id ?? summary?.browseNode;
+    if (official != null && typeof official !== 'object') official = String(official);
+    else official = null;
+  }
+  if (official) return peerPath.at(-1) === official ? peerPath : [official];
+  if (peerPath.length) return peerPath;
+  const paths = listings.map(pathOf).filter(path => path.length);
+  return paths.length && paths.length === listings.length && paths.every(path => path.at(-1) === paths[0].at(-1))
+    ? paths[0] : [];
+}
+
+// SellerSprite parameters that identify a leaf, shape its rows or project its response.
+// A populated condition outside this set narrows the sample and cannot establish full-leaf coverage.
+const LEAF_RANKING_FIELDS = new Set([
+  'node', 'nodeid', 'nodepath', 'nodepaths', 'nodeidpath', 'nodeidpaths', 'categoryid', 'categoryidexact',
+  'filtersub', 'page', 'pagenum', 'pagenumber', 'pagesize', 'size', 'order', 'orderfield', 'desc',
+  'marketplace', 'country', 'bestsellingvariant', 'listingsearch', 'islistingsearch', 'matchtype',
+  'searchtype', 'weightunit', 'datamode', 'datamonth', 'includefields', 'returnfields', 'showtype',
+  'requestid', 'billing', 'items',
+]);
+
+function populatedQueryCondition(value) {
+  if (Array.isArray(value)) return value.some(populatedQueryCondition);
+  if (isPlainObject(value)) return Object.values(value).some(populatedQueryCondition);
+  return value != null && (typeof value !== 'string' || value.trim() !== '');
+}
+
+function requestedLeaf(request) {
+  const paths = request.node_paths ?? request.nodePaths ?? request.nodeIdPaths;
+  if (paths != null && (!Array.isArray(paths) || paths.length !== 1)) return null;
+  const path = request.node ?? request.nodeId ?? request.categoryId ?? request.nodeIdPath ?? paths?.[0];
+  return path == null ? undefined : String(path).split(/[:/>]/).at(-1);
+}
+
+function matchesLeafPage(request, node, index, page) {
+  if (!isPlainObject(request) || Object.entries(request).some(([key, value]) =>
+    !LEAF_RANKING_FIELDS.has(key.toLowerCase().replaceAll('_', '')) && populatedQueryCondition(value))) return false;
+  const number = request.pageNum ?? request.page_num ?? request.page_number ?? (Number.isInteger(request.page) ? request.page : null);
+  const cursor = request.page?.cursor ?? page?.cursor;
+  const requestSize = request.pageSize ?? request.page_size ?? request.size ?? request.page?.size ?? page?.size;
+  return ['Y', true].includes(request.filterSub ?? request.filtersub) && requestedLeaf(request) === node &&
+    requestSize === 100 && (number != null || cursor != null) &&
+    (number == null || number === index + 1) && (cursor == null || String(cursor) === String(index * 100));
+}
+
+function leafReceipt(file, inline, baseDir, registered) {
+  const bytes = file ? readFileSync(resolveReceiptFile(baseDir, file)) : null;
+  const raw = bytes ? parseMcpReceiptText(bytes.toString('utf8'), file) : inline;
   const body = unwrapMcpEnvelope(raw);
-  const request = entry.q31_request ?? raw.request ?? body.request ?? body;
-  const items = body.items;
-  if (request.filterSub !== 'Y' || (request.pageSize ?? request.page_size) !== 100 ||
-      (request.pageNum ?? request.page) !== 1 || !Array.isArray(items) || items.length !== 100 ||
-      (request.node ?? request.nodeId) !== cohort.relevant_bsr_node || body.page?.truncated === true) return false;
-  const asins = new Map(items.map(row => [asinOf(row.asin), row]));
-  if (asins.size !== 100 || asins.has('')) return false;
-  const families = Map.groupBy(items, row => asinOf(row.parent_asin ?? row.parentAsin ?? row.parent ?? row.asin));
-  return [...(cohort.members ?? []), ...(cohort.market_reference?.families ?? [])].every(row => {
-    const exact = asins.get(asinOf(row.asin));
-    const observed = exact ? [exact] : families.get(asinOf(row.family_id ?? row.parent_asin));
-    if (!observed?.length) return false;
-    if (row.units_30d == null && row.comparability_verdict === 'excluded_different_task') return true;
-    const range = row.units_30d?.value_range;
-    const units = row.units_30d?.value ?? row.units_30d;
-    return observed.every(item => {
-      const child = cohort.grain === 'target_child_units' ? resolveTargetChildSalesObservation(item) : null;
-      const sourceRange = child?.value_range ?? item.units_30d?.value_range;
-      const sourceValue = child?.value ?? monthlySales(item);
-      if (range != null) {
-        const bounds = sourceRange ?? [sourceValue, sourceValue];
-        return Array.isArray(range) && range.length === 2 && Array.isArray(bounds) && bounds.length === 2 &&
-          bounds.every((value, index) => finite(value) && value === range[index]);
+  if (!Array.isArray(body?.items)) return null;
+  const digest = sha256Hex(canonicalJson(raw));
+  if (registered && !registered.has(digest)) return null;
+  return { raw, body, canonicalSha: digest, rawFileSha: bytes && sha256Hex(bytes), ref: file ?? digest };
+}
+
+// Row-only responses need the actual parameters paired with their payload hash.
+function requestBindings({ raw, body, canonicalSha = sha256Hex(canonicalJson(raw)), rawFileSha }, provider, tools, ledger) {
+  const saved = ledger?._hasTable('api_request_ledger') ? ledger.db.prepare(`
+    SELECT normalized_params_json, observation_cutoff_date FROM api_request_ledger
+    WHERE provider = ? AND canonical_tool IN (SELECT value FROM json_each(?)) AND marketplace = 'US'
+      AND mode IN ('fresh_observation', 'historical_replay') AND status = 'completed'
+      AND payload_sha256 IN (?, ?, ?)
+  `).all(provider, JSON.stringify(tools), canonicalSha, rawFileSha ?? canonicalSha,
+    body === raw ? canonicalSha : sha256Hex(canonicalJson(body))) : [];
+  const inline = [...new Set([raw.request, body.request].filter(Boolean))];
+  return [...inline.map(request => ({ params: request.params ?? request, tool: request.tool ?? request.tool_name })),
+    ...saved.map(row => ({ params: JSON.parse(row.normalized_params_json), day: row.observation_cutoff_date }))];
+}
+
+function providerReceiptRequests(receipt, provider, tool, ledger) {
+  return requestBindings(receipt, provider, [tool], ledger).map(binding => binding.params);
+}
+
+function currentRequestBindings(bindings, window) {
+  const dated = bindings.filter(binding => binding.day);
+  return dated.length ? dated.filter(binding => window?.includes(binding.day)) : bindings;
+}
+
+function leafRank(row, node) {
+  return row.subcategories?.find(category => String(category.code) === node)?.rank ??
+    (String(row.current_bsr_node ?? row.leaf_node_id) === node ? row.current_bsr_rank ?? row.leaf_bsr_rank : null);
+}
+
+function rankedFamilies(ranked, { node, selected, evidence, ended }) {
+  const asins = new Set(ranked.map(({ row }) => asinOf(row.asin)));
+  if (asins.has('') || asins.size !== ranked.length) return null;
+  const families = Map.groupBy(ranked, ({ row }) => asinOf(row.parent_asin ?? row.parentAsin ?? row.parent ?? row.asin));
+  if (families.has('') || (families.size < 100 && !ended)) return null;
+  for (const siblings of families.values()) {
+    siblings.sort((a, b) => a.rank - b.rank || Number(selected.has(asinOf(b.row.asin))) - Number(selected.has(asinOf(a.row.asin))));
+  }
+  const sample = [...families].sort(([, left], [, right]) => left[0].rank - right[0].rank).slice(0, 100);
+  if (sample.some(([, [{ row }]]) => !validEvidenceDate(row.availableDate ?? row.launch_date))) return null;
+  return { node, evidence, families: new Map(sample), complete_count: ended && families.size < 100 ? families.size : null };
+}
+
+function rankAsinPages(receipts, node, selected, ledger) {
+  const ranked = [];
+  let lastDepartmentRank = null;
+  for (const [index, receipt] of receipts.entries()) {
+    if (!receipt) return null;
+    const { raw, body } = receipt;
+    const { items, page } = body;
+    if (!items.length || items.length > 100 || body.truncated === true || page?.truncated === true ||
+        (items.length < 100 && page?.hasMore !== false) || (page?.size != null && page.size !== 100) ||
+        (page?.cursor != null && String(page.cursor) !== String(index * 100))) return null;
+    if (index < receipts.length - 1 && (page?.hasMore === false ||
+        (page?.nextCursor != null && String(page.nextCursor) !== String((index + 1) * 100)))) return null;
+    const requests = providerReceiptRequests(receipt, 'sellersprite', 'asin_list', ledger);
+    if (!requests.length) requests.push(body);
+    if (!requests.every(request => matchesLeafPage(request, node, index, page))) return null;
+    const metadata = [raw, body, ...requests];
+    const fields = metadata.flatMap(query => [query.order?.field, query.orderField, query.order_field, query.orderfield].filter(field => field != null));
+    if (!fields.length || fields.some(field => !['bsr', 'bsr_rank', 'rank', 'sub_bsr'].includes(field)) ||
+        metadata.some(query => query.desc === true || query.order?.desc === true || String(query.order?.direction).toLowerCase() === 'desc')) return null;
+    for (const row of items) {
+      const rank = leafRank(row, node);
+      if (!Number.isInteger(rank) || rank < 1) return null;
+      if (fields.includes('sub_bsr') && rank < ranked.at(-1)?.rank) return null;
+      if (fields.includes('bsr') && row.bsr != null) {
+        if (!Number.isInteger(row.bsr) || row.bsr < 1 || (lastDepartmentRank != null && row.bsr < lastDepartmentRank)) return null;
+        lastDepartmentRank = row.bsr;
       }
-      return sourceRange == null && finite(sourceValue) && units === sourceValue;
-    });
+      ranked.push({ row, rank });
+    }
+  }
+  return rankedFamilies(ranked, { node, selected, evidence: receipts.map(receipt => receipt.ref),
+    ended: receipts.at(-1).body.page?.hasMore === false });
+}
+
+function rankCategoryProducts(receipt, companions, node, selected, ledger) {
+  const { body, ref } = receipt;
+  const { items } = body;
+  if (!items.length || items.length > 100 || body.truncated === true || body.page?.truncated === true ||
+      (items.length < 100 && body.page?.hasMore === true) ||
+      items.some((row, index) => row.ranking !== index + 1)) return null;
+  const metadata = [receipt.raw, body, ...providerReceiptRequests(receipt, 'sellersprite', 'category_top_list', ledger)];
+  const fullSmallLeaf = items.length < 100 && (body.page?.hasMore ?? body.hasMore) === false;
+  const caps = metadata.map(request => request.topN ?? request.topn ?? request.top_n).filter(value => value != null);
+  if (!fullSmallLeaf && (caps.some(value => Number(value) !== 100) || (items.length < 100 && !caps.length))) return null;
+  const nodes = metadata.map(requestedLeaf).filter(value => value !== undefined);
+  if (nodes.some(value => value !== node)) return null;
+  const rankedAsins = new Set(items.map(row => asinOf(row.asin)));
+  const details = new Map();
+  const launchesByFamily = new Map();
+  const inLeaf = new Set();
+  const evidence = new Set([ref]);
+  for (const companion of companions) {
+    if (!companion || companion.body.dimension != null) continue;
+    for (const row of companion.body.items) {
+      const asin = asinOf(row.asin);
+      const family = familyOf(row);
+      const launch = earliestLaunch([row]);
+      if (family && launch && (!launchesByFamily.has(family) || launch < launchesByFamily.get(family).date)) {
+        launchesByFamily.set(family, { date: launch, ref: companion.ref });
+      }
+      if (!rankedAsins.has(asin)) continue;
+      const prior = details.get(asin) ?? {};
+      for (const [key, value] of Object.entries(row)) if (value != null) prior[key] ??= value;
+      details.set(asin, prior);
+      if (row.subcategories?.some(category => String(category.code) === node)) inLeaf.add(asin);
+      evidence.add(companion.ref);
+    }
+  }
+  const ranked = [];
+  for (const item of items) {
+    const asin = asinOf(item.asin);
+    const detail = details.get(asin) ?? {};
+    const availableDate = detail.availableDate ?? detail.launch_date ?? item.availableDate ?? item.launch_date;
+    if (!validEvidenceDate(availableDate) || (!nodes.length && !inLeaf.has(asin))) return null;
+    const row = { ...item, ...detail, availableDate,
+      monthlySales: detail.monthlySales ?? detail.sales ?? item.monthlySales ?? item.sales,
+      reviewCount: detail.reviewCount ?? detail.reviews ?? item.reviewCount ?? item.reviews };
+    const earliest = launchesByFamily.get(familyOf(row));
+    if (earliest) {
+      row.family_launch_date = earliest.date;
+      evidence.add(earliest.ref);
+    }
+    ranked.push({ row, rank: item.ranking });
+  }
+  return rankedFamilies(ranked, { node, selected, evidence: [...evidence], ended: items.length < 100 });
+}
+
+function readLeafRanking(entry, node, selected, baseDir, registered, ledger, window) {
+  if (!node) return null;
+  const load = (file, inline = null) => {
+    const receipt = leafReceipt(file, inline, baseDir, registered);
+    return receipt && comparablePageObservation(boundAsinPage(receipt, ledger, window), window).current ? receipt : null;
+  };
+  const primary = load(entry.q31_page_file, entry.q31_page);
+  if (primary?.body.dimension === 'product') {
+    const files = entry.q31_companion_files ?? entry.q31_page_files ?? entry.raw_receipt_files ?? [];
+    const companions = [...new Set(files)].filter(file => file !== primary.ref).map(file => load(file));
+    return rankCategoryProducts(primary, companions, node, selected, ledger);
+  }
+  const pages = entry.q31_page_files?.length
+    ? entry.q31_page_files.map(file => file === primary?.ref ? primary : load(file)) : [primary];
+  return rankAsinPages(pages, node, selected, ledger);
+}
+
+function reportObservation(row, admitted, window) {
+  const { periodStart: start, periodEnd: end, dataMonth } = row;
+  const archive = calendarMonthWindow(dataMonth);
+  if (dataMonth != null && !archive) return null;
+  if ((start || end) && !window.includes(start ?? end, end ?? start)) return null;
+  // A monthly archive remains a monthly measurement. Its last available day must be current.
+  const archiveDay = archive && (archive.end < window.end ? archive.end : window.end);
+  if (archive && (archive.start > window.end || !window.includes(archiveDay))) return null;
+  const cutoff = row.observation_cutoff_date ?? row.observed_at ?? row.as_of_date;
+  if (cutoff && !window.includes(cutoff)) return null;
+  const ledgerDay = latestObservations(admitted, binding => binding.day)[0]?.day;
+  const day = end ?? archiveDay ?? cutoff ?? ledgerDay ?? start ?? null;
+  return { day: toUsSiteCalendarDate(day), period: start && end ? `${start}/${end}` : archive?.key ?? day ?? '' };
+}
+
+function findCategoryReport(payloads, leaf, ledger, window) {
+  if (!leaf || !window) return null;
+  const reports = [];
+  for (const { payload, source_id, canonicalSha, rawFileSha } of payloads) {
+    const body = unwrapMcpEnvelope(payload);
+    const records = body?.items ?? [body?.stat ?? body?.detail ?? body];
+    if (!Array.isArray(records)) continue;
+    const matches = records.filter(row => String(row?.categoryId ?? row?.nodeIdPath ?? row?.node ?? '').split(/[:/>]/).at(-1) === leaf);
+    if (!matches.length) continue;
+    const bindings = requestBindings({ raw: payload, body, canonicalSha, rawFileSha },
+      'sellersprite', ['category_report_detail', 'category_stats_list'], ledger);
+    const admitted = currentRequestBindings(bindings, window);
+    if (bindings.length && !admitted.length) continue;
+    const params = admitted.map(binding => binding.params);
+    for (const row of matches) {
+      const sample = categoryMarketSample(payload, body, row, params);
+      if (!sample) continue;
+      const layers = [row, body, payload, ...params];
+      const field = key => layers.find(layer => layer[key] != null)?.[key];
+      const measured = { ...row, ...sample, dataRange: field('dataRange'), periodStart: field('periodStart'),
+        periodEnd: field('periodEnd'), dataMonth: field('dataMonth') ?? field('currentMonth') ?? field('month'),
+        observation_cutoff_date: field('observation_cutoff_date') ?? field('observed_at') ?? field('as_of_date') };
+      if (measured.dataRange === 'LAST_24_MONTHS') continue;
+      const observation = reportObservation(measured, admitted, window);
+      if (!observation) continue;
+      const market = ingestSellerSpriteMonthlyArchiveMarket(measured, { evidence: [source_id], report_id: source_id });
+      if (!market.concentrations) continue;
+      const figures = { ...Object.fromEntries(Object.entries(market).map(([key, metric]) => [key, metric?.value ?? metric])),
+        avgSales: row.avgSales, sampleProducts: sample.sampleProducts, productCount: sample.productCount };
+      reports.push({ row: measured, market, source_id, ...observation,
+        figures: Object.entries(figures).filter(([, value]) => finite(value)) });
+    }
+  }
+  const latest = latestObservations(reports, report => report.day).sort((a, b) =>
+    Number(Boolean(b.row.periodEnd)) - Number(Boolean(a.row.periodEnd)) || b.period.localeCompare(a.period) ||
+    b.figures.length - a.figures.length || a.source_id.localeCompare(b.source_id));
+  if (!latest.length) return null;
+  const values = new Map();
+  for (const report of latest.filter(report => report.period === latest[0].period)) {
+    for (const [key, value] of report.figures) {
+      if (values.has(key) && values.get(key) !== value) return null;
+      values.set(key, value);
+    }
+  }
+  const { row, market, source_id } = latest[0];
+  return { row, market, source_id };
+}
+
+function organicShares(payloads, cardWindow, relevantEvidence, ledger) {
+  if (!cardWindow) return new Map();
+  const observations = [];
+  for (const { source_id, payload, canonicalSha, rawFileSha } of payloads) {
+    const body = unwrapMcpEnvelope(payload);
+    const overview = body?.overview;
+    const value = Array.isArray(overview) ? overview.find(row => row.name === '自然流量')?.ratio : overview?.nf?.ratio;
+    if (!finite(value) || value < 0 || value > 1) continue;
+    const requests = requestBindings({ raw: payload, body, canonicalSha, rawFileSha },
+      'sif', ['ops_get_listing_traffic_overview'], ledger);
+    const notice = body.data_notice ?? payload.data_notice;
+    const dataDay = typeof notice === 'string' ? notice.match(/\b\d{4}-\d{2}-\d{2}\b/g)?.at(-1) : notice?.data_date;
+    for (const { params, day, tool } of currentRequestBindings(requests, cardWindow)) {
+      const observationDay = toUsSiteCalendarDate(dataDay ?? day);
+      if (!cardWindow.includes(observationDay)) continue;
+      const window = params.timePieceType ?? params.window_type;
+      const days = params.timePieceValue ?? params.window_value;
+      const listing = params.isListingSearch ?? params.listing_search;
+      const country = params.country ?? params.marketplace ?? 'US';
+      if ((tool && tool !== 'ops_get_listing_traffic_overview') || window?.toLowerCase() !== 'latelyday' ||
+          days !== '30' || typeof listing !== 'boolean' || country !== 'US') continue;
+      const asin = asinOf(params.asin);
+      if (!asin || (body.asin && asinOf(body.asin) !== asin)) continue;
+      observations.push({ value, unit: 'fraction', scope: 'overall', provider: 'sif', tool: 'ops_get_listing_traffic_overview',
+        period: cardWindow.period, observed_at: observationDay, subject: asin, request: { timePieceType: 'latelyDay', timePieceValue: days, isListingSearch: listing },
+        evidence: [source_id], relevant_entries_evidence: relevantEvidence });
+    }
+  }
+  const shares = new Map();
+  for (const [asin, rows] of Map.groupBy(observations, row => row.subject)) {
+    const latest = latestObservations(rows, row => row.observed_at).sort((a, b) => a.evidence[0].localeCompare(b.evidence[0]));
+    if (latest.every(row => row.value === latest[0].value)) shares.set(asin, latest[0]);
+  }
+  return shares;
+}
+
+function familyOf(row) {
+  return asinOf(row.parent_asin ?? row.parentAsin ?? row.parent ?? row.asin);
+}
+
+function earliestLaunch(rows, cutoff) {
+  const dates = rows.flatMap(row => [row.parent_available_date, row.parentAvailableDate, row.family_launch_date,
+    row.availableDate, row.launch_date].map(toUsSiteCalendarDate).filter(Boolean));
+  if (dates.length) return dates.sort()[0];
+  const ages = rows.map(row => row.age_days).filter(value => Number.isInteger(value) && value >= 0);
+  if (!ages.length || !cutoff) return null;
+  return new Date(Date.parse(cutoff) - Math.max(...ages) * 86_400_000).toISOString().slice(0, 10);
+}
+
+function writtenReviewSources(rawPayloads) {
+  return rawPayloads.flatMap(({ source_id, payload }) => {
+    const body = unwrapMcpEnvelope(payload);
+    const rows = body?.reviews ?? body?.reviews_list ?? body?.verified_reviews;
+    if (!Array.isArray(rows)) return [];
+    const reviews = rows.filter(isWrittenReviewRow).filter(review => review.sku_verified !== false)
+      .map(review => ({ ...review, childAsin: review.childAsin ?? review.child_asin ?? review.variant_asin,
+        sku: review.sku ?? (review.sku_verified === true ? review.variant_sku : null),
+        parentAsin: review.parentAsin ?? body.parentAsin,
+        day: toUsSiteCalendarDate(review.date ?? review.reviewDate ?? review.review_date) }))
+      .filter(review => review.day);
+    return reviews.length ? [{ source_id, asin: asinOf(body.asin ?? body.target_asin), parent: asinOf(body.parentAsin), reviews }] : [];
   });
 }
 
-function isCompanionHolidayPeakOnlyPeriod(p) {
-  return Array.isArray(p?.months) &&
-    p.months.length > 0 &&
-    p.months.length <= 4 &&
-    [10, 11, 12].every(m => p.months.includes(m)) &&
-    p.months.every(m => m === 10 || m === 11 || m === 12 || m === 1);
-}
-
-export function collectPrimaryContainersForChecks(cand) {
-  const econ = cand?.economics;
-  if (!econ || typeof econ !== 'object') return [];
-  if (Array.isArray(econ.operating_periods) && econ.operating_periods.length > 0) {
-    // Identify primary vs companion holiday peak periods strictly by months (matching scoring.mjs), NEVER by p.id === 'peak'!
-    const nonHolidayPeriods = econ.operating_periods.filter(p => !isCompanionHolidayPeakOnlyPeriod(p));
-    const selectedPeriods = nonHolidayPeriods.length > 0 ? nonHolidayPeriods : econ.operating_periods;
-    return selectedPeriods.map(p => ({
-      container_id: p?.id ?? 'operating_period',
-      scenarios: Array.isArray(p?.scenarios) ? p.scenarios : [],
-    }));
-  }
-  return Array.isArray(econ.scenarios)
-    ? [{ container_id: 'annual', scenarios: econ.scenarios }]
-    : [];
-}
-
-function scenarioAsins(scenario) {
-  return [scenario.target_variant_asin, scenario.price_anchor?.target_variant_asin, scenario.peer_asin,
-    scenario.cost_ledger?.source_inputs?.peer_asin, scenario.cost_ledger?.source_inputs?.target_variant_asin]
-    .map(asinOf).filter(Boolean);
-}
-
-function currentPricingScenarios(candidate, period) {
-  const periodId = candidate.economics.operating_periods?.length
-    ? period.container_id : candidate.economics.operating_period_id;
-  return period.scenarios.filter(sc => {
-    const ruling = resolveScenarioComparabilityLinkage(sc, candidate, {
-      includeAdvisoryReview: false, periodId,
+function prelaunchReviewEvidence(row, launch, sources) {
+  const asin = asinOf(row.asin);
+  const family = familyOf(row);
+  const tokens = row.target_sku_tokens ?? row.skus ?? [row.variant_sku ?? row.sku].filter(Boolean);
+  for (const source of sources) {
+    const sameListing = source.asin === asin || source.asin === family || source.parent === family;
+    if ((source.asin || source.parent) && !sameListing) continue;
+    const prelaunch = source.reviews.filter(review => {
+      const childAsin = asinOf(review.childAsin ?? review.asin);
+      return review.day < launch && (!childAsin || childAsin === asin || (childAsin === family && !review.childAsin));
     });
-    return ruling?.status !== 'confirmed_excluded' && ruling?.status !== 'pending_evidence';
-  });
-}
-
-export function primaryPricingAsins(candidate) {
-  const periods = collectPrimaryContainersForChecks(candidate);
-  return new Set([asinOf(candidate.screening?.reference_price_usd?.target_variant_asin),
-    ...periods.flatMap(period => currentPricingScenarios(candidate, period).flatMap(scenarioAsins))].filter(Boolean));
-}
-
-export function checkSelectionPriceCoverage(candidate, hasPricing = candidate.selection_checks?.price_band) {
-  delete candidate.selection_checks?.uncovered_band_low_usd;
-  if (!hasPricing) return;
-  const ref = candidate.screening?.reference_price_usd;
-  const bounds = [candidate.price_band_analysis?.band?.p25_usd, ref?.value,
-    ref?.value_range?.[0], ref?.supported_price_range?.[0]].filter(finite);
-  if (!bounds.length) return;
-  const low = Math.min(...bounds);
-  const periods = collectPrimaryContainersForChecks(candidate);
-  const coversLow = period => currentPricingScenarios(candidate, period).some(sc =>
-    sc.coherent === true && finite(sc.cost_ledger?.price_usd) && sc.cost_ledger.price_usd <= low);
-  if (!periods.length || !periods.every(coversLow)) {
-    candidate.selection_checks.uncovered_band_low_usd = low;
-    candidate.selection_hold = 'pending_evidence';
+    const { verified_reviews } = verifyReviewVariantOwnership(prelaunch, { target_asin: asin, target_sku_tokens: sameListing ? tokens : [] });
+    if (verified_reviews.length) return source.source_id;
   }
+  return null;
+}
+
+function verticalNewcomerCohort(entry, { ranking, categoryReport, listings, rows, marketObservationResult, node, date, window, demand, peers, rawPayloads, ledger }) {
+  const template = (entry.candidate ?? entry).newcomer_cohort ?? {};
+  const grain = template.grain === 'target_child_units' ? 'target_child_units' : 'family';
+  const observationDate = toUsSiteCalendarDate(date);
+  const { period, evidence } = demand;
+  const familyRows = Map.groupBy(rows, familyOf);
+  const organic = organicShares(rawPayloads, window, evidence, ledger);
+  const reviewSources = writtenReviewSources(rawPayloads);
+  const judgments = [...(marketObservationResult?.peer_observations ?? []), ...(marketObservationResult?.observed_out_of_band_peers ?? [])];
+  const reviewWatch = new Set(judgments.filter(row =>
+    (row.qualitative_judgment?.bucket ?? row.bucket) === 'review_anomaly_watch').map(row => asinOf(row.asin)));
+  const units = (row, refs) => ({ ...(grain === 'target_child_units' ? resolveTargetChildSalesObservation(row) : { value: monthlySales(row) }),
+    unit: 'units', grain, period, evidence: refs });
+  const identity = (row, refs) => ({ asin: asinOf(row.asin), family_id: familyOf(row), evidence: refs, units_30d: units(row, refs) });
+  const members = [];
+  let complete = peers.complete && demand.pagination_stopped_at_tail_floor === true;
+  for (const row of listings) {
+    const family = familyOf(row);
+    const siblings = [...(familyRows.get(family) ?? []), ...(ranking?.families.get(family) ?? []).map(record => record.row)];
+    const launch = earliestLaunch(siblings, observationDate);
+    if (!launch || !observationDate || launch > observationDate) { complete = false; continue; }
+    if (calendarDayDiff(observationDate, launch) > BUSINESS_THRESHOLDS.newcomer_max_age_days) continue;
+    const oldReview = prelaunchReviewEvidence(row, launch, reviewSources);
+    const base = identity(row, oldReview ? [...evidence, oldReview] : evidence);
+    const merged = row.old_reviews_predate_launch === true || row.seed_merged_reviews === true || reviewWatch.has(base.asin) || oldReview != null;
+    members.push({ ...base, launch_date: launch, comparability_verdict: 'comparable',
+      status: merged ? 'excluded' : 'qualified', reason: merged ? '已有合并或旧评证据，排除正常起步样板。' : '同规格视觉比对已确认。',
+      ratings: { value: row.reviewCount ?? row.reviews ?? row.rating_count ?? null, unit: 'count', evidence },
+      ...(organic.has(base.asin) ? { natural: organic.get(base.asin) } : {}) });
+  }
+  let reference;
+  const report = categoryReport?.row;
+  if (grain === 'family' && finite(report?.avgSales) && report.avgSales >= 0 &&
+      finite(report.sampleProducts) &&
+      (!report.periodEnd || period?.endsWith('/' + report.periodEnd))) {
+    const refs = [categoryReport.source_id];
+    reference = { scope: 'category_report_all_ages', evidence: refs, sample_count: report.sampleProducts ?? null,
+      benchmark: { value: report.avgSales, unit: 'units', evidence: refs }, families: [] };
+  } else if (ranking) {
+    reference = { scope: 'current_relevant_bsr_top100_all_ages', evidence: ranking.evidence,
+      families: [...ranking.families.values()].map(([best]) => identity(best.row, ranking.evidence)) };
+  } else {
+    const groups = Map.groupBy(listings, familyOf);
+    reference = { scope: 'matched_spec_search_all_ages', evidence, families: [...groups.values()].map(siblings => {
+      const representative = siblings.reduce((best, row) => (monthlySales(row) ?? -1) > (monthlySales(best) ?? -1) ? row : best);
+      return identity(representative, evidence);
+    }) };
+  }
+  const supported = Boolean(reference.benchmark) || (reference.families.length > 0 &&
+    reference.families.every(row => row.units_30d.value != null || row.units_30d.value_range));
+  return { scope: 'matched_spec_search_peers', observation_basis: 'current_latest_30_days', observation_date: observationDate,
+    period, grain, niche: template.niche ?? (entry.form?.buyer_task ?? 'Target specification'), relevant_bsr_node: node,
+    query_complete: complete, reference_supported: complete && (members.every(member => member.status === 'excluded') || supported),
+    evidence, members, market_reference: { node, period, grain, deduplicated: true, coverage_supported: complete && supported, ...reference } };
 }
 
 export function assertNoVisuallyExcludedScenarios(candidate, entry, excluded) {
@@ -302,7 +1023,7 @@ export function assertNoVisuallyExcludedScenarios(candidate, entry, excluded) {
 
 function matchesObservedPrice(peer, price) {
   if (!peer || !finite(price)) return false;
-  return [peer.keepa_steady_reference?.price_usd, peer.net_price_usd].some(value =>
+  return [peer.keepa_steady_reference?.price_usd, peer.net_price_usd, peer.observed_checkout_net_price_usd].some(value =>
     finite(value) && Math.round(value * 100) === Math.round(price * 100));
 }
 
@@ -336,21 +1057,24 @@ export function deriveSelectionReference(candidate, proof, target) {
   const band = proof.pricing.band;
   if (!proof.peers.complete || !proof.demand.pagination_stopped_at_tail_floor || !band) return;
   const existing = candidate.screening?.reference_price_usd ?? {};
-  const wanted = asinOf(existing.target_variant_asin ?? target);
+  const wanted = asinOf(target ?? existing.target_variant_asin);
   const peer = wanted ? band.mainstream_pool.find(row => asinOf(row.asin) === wanted)
     : band.mainstream_pool.find(row => row.net_price_usd === band.band?.p50_usd);
   if (peer?.fulfillment !== 'FBA' || !proof.pricing.history.get(asinOf(peer.asin))?.has_timestamps) return;
   candidate.screening ??= {};
-  candidate.screening.reference_price_usd = { ...existing, target_variant_asin: peer.asin, unit: 'USD',
+  const anchors = [band.band?.p25_usd, peer.net_price_usd, band.band?.p75_usd].filter(finite);
+  candidate.screening.reference_price_usd = { target_variant_asin: peer.asin, unit: 'USD',
+    supported_price_range: [Math.min(...anchors), Math.max(...anchors)],
     matched_spec: true, fulfillment_channel: 'FBA', sales_history_supported: true,
-    value: existing.value ?? peer.net_price_usd, evidence: existing.evidence ?? proof.demand.evidence };
+    value: peer.net_price_usd, evidence: proof.demand.evidence };
 }
 
 export function verifiedSelectionQuote(quote) {
   const vision = quote?.vision_inspection;
   return quote?.quote_status === 'verified' && quote.actual_complete_sets >= BUSINESS_THRESHOLDS.min_order_units &&
     !invalid1688ReadbackField(quote.ui_readback, { allowQuantityAlias: true }) &&
-    ['match', 'exact_match', 'comparable'].includes(vision?.spec_match_verdict) &&
+    Boolean(quote.redacted_webp_sha256 && quote.vision_receipt_sha256) &&
+    PASSED_1688_VISION_VERDICTS.includes(vision?.spec_match_verdict) &&
     Array.isArray(vision.component_gaps) && vision.component_gaps.length === 0;
 }
 
@@ -377,17 +1101,15 @@ export function selectionScenarioInputs(recipe, candidate, proof, quotes) {
       throw new TypeError('Scenario ' + recipe.id + ' ' + name + ' disagrees with the source receipt.');
     }
   }
-  const peerTerms = peer && (peer.single_coupon_fraction ?? peer.discount_fraction) < BUSINESS_THRESHOLDS.heavy_single_coupon_pct_threshold &&
-    (peer.observed_checkout_net_price_usd == null || peer.net_price_usd === peer.observed_checkout_net_price_usd)
-    ? listingDiscountTerms(peer) : {};
-  const inputs = { ...recipe,
-    ...(Object.keys(peerTerms).length ? { list_price_usd: peer.list_price_usd, ...peerTerms } : {}),
-    ...(peer ? { net_effective_price_usd: peer.net_price_usd } : {}),
+  const factoryPackage = quote?.pkg_confirmed_by_factory === true ? quote.pkg : null;
+  const pkg = factoryPackage ?? proof.catalogPackage ?? proof.matchedPeerPackage;
+  const packageSource = factoryPackage ? 'factory_quote' : proof.catalogPackage ? 'sp_api_catalog' : 'matched_peer_median';
+  const inputs = { ...recipe, ...peer?.band_offer,
     target_variant_asin: target, quote_id: quote?.quote_id ?? recipe.quote_id,
     saleable_unit: recipe.saleable_unit ?? candidate.economics?.saleable_unit ?? '1 complete set',
     evidence: recipe.evidence ?? proof.demand.evidence,
     price_usd: peer?.net_price_usd ?? recipe.price_usd,
-    pkg: quote?.pkg ?? recipe.pkg, pkg_cm: quote?.pkg ? null : recipe.pkg_cm,
+    pkg, pkg_cm: null, package_source: pkg ? packageSource : null, fee_category: proof.feeCategory,
     goods_cny_per_unit: goods ?? recipe.goods_cny_per_unit, order_units: quote?.actual_sets ?? recipe.order_units,
     fx_cny_per_usd: quote?.fx_cny_per_usd ?? recipe.fx_cny_per_usd, return_ratio: proof.observedReturn,
   };
@@ -406,11 +1128,12 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
   const ref = candidate.screening?.reference_price_usd;
   const refAsin = asinOf(ref?.target_variant_asin);
   const refPeer = peers.get(refAsin);
-  const hasObservedHistory = peers.size > 0 && [...peers.keys()].every(asin => {
-    const history = keepaByAsin.get(asin);
+  const matchedFbaPeers = proof.listings.filter(row => resolveFulfillment(row) === 'FBA');
+  checks.keepa_peers_observed = checks.pagination && proof.peers.complete && matchedFbaPeers.every(row => {
+    const history = keepaByAsin.get(asinOf(row.asin));
     return history?.has_timestamps === true && history.window_90d?.sampled_days > 0;
   });
-  const hasPricing = checks.pagination && proof.peers.complete && hasObservedHistory &&
+  const hasPricing = checks.keepa_peers_observed && peers.size > 0 &&
     (band?.keepa_dated_90d_verified === true || band?.all_under_90d_blue_ocean === true);
   const bandPoints = new Set([...peers.values()].map(row => row.net_price_usd));
   for (const name of ['p25_usd', 'p50_usd', 'p75_usd']) bandPoints.add(band?.band?.[name]);
@@ -432,7 +1155,7 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
     throw new TypeError('Reference price is not derived from the retained Keepa peer ' + refAsin + '.');
   }
   for (const point of ranges.flat()) {
-    if (hasPricing && !bandPoints.has(point)) throw new TypeError('Price interval is not derived from the retained Keepa peers.');
+    if (referenceMatched && !bandPoints.has(point)) throw new TypeError('Price interval is not derived from the retained Keepa peers.');
   }
   const periods = [candidate.economics, ...(candidate.economics?.operating_periods ?? [])].filter(Boolean);
   const unpriced = new Set();
@@ -469,16 +1192,16 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
     return id ? quoteIds.has(id) : quoteIds.size === 1;
   };
   const allQuotesBound = quoteIds.size > 0 && periods.every(period => (period.scenarios ?? []).every(quoteBound));
-  if (!referenceBound || unpriced.size || !calibrated || !allQuotesBound || !hasReturnReceipt) {
+  if (!referenceBound || unpriced.size || !allQuotesBound || !hasReturnReceipt) {
     const priceGap = straddlesFloor ? '同规格价格区间跨过售价门槛，需拆分或复核价格。' : '缺少同款验图和原始价格依据。';
     if (!referenceBound && !lowPrice && ref) {
-      candidate.screening.reference_price_usd = { ...ref, value: null, value_range: null, matched_spec: false, reason: priceGap };
+      candidate.screening.reference_price_usd = { ...ref, value: null, value_range: null, supported_price_range: null, matched_spec: false, reason: priceGap };
     }
     for (const period of periods) {
       for (const sc of period.scenarios ?? []) {
-        if (referenceBound && !unpriced.has(sc) && calibrated && hasReturnReceipt && quoteBound(sc)) continue;
-        const reason = !referenceBound || unpriced.has(sc) ? priceGap : (!calibrated ? '缺少同款 SP-API 终审校准。' :
-          (!quoteBound(sc) ? '缺少已核的同厂齐套百套报价。' : '缺少类目退货率原始回执。'));
+        if (referenceBound && !unpriced.has(sc) && hasReturnReceipt && quoteBound(sc)) continue;
+        const reason = !referenceBound || unpriced.has(sc) ? priceGap :
+          (!quoteBound(sc) ? '缺少已核的同厂齐套百套报价。' : '缺少类目退货率原始回执。');
         sc.coherent = false;
         sc.assumptions = [...new Set([...(sc.assumptions ?? []), reason])];
         delete sc.margin;
@@ -486,9 +1209,44 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
       }
     }
   }
-  if (!checks.main_entry || !checks.pagination || !checks.visual_peers || checks.q31_leaf_page === false ||
-      !referenceBound || unpriced.size || !calibrated || !allQuotesBound || !hasReturnReceipt) {
+  checks.finalist_calibrated = calibrated;
+  if (!checks.main_entry || !checks.pagination || !checks.visual_peers ||
+      !referenceBound || unpriced.size || !allQuotesBound || !hasReturnReceipt) {
     candidate.selection_hold = 'pending_evidence';
   }
   checkSelectionPriceCoverage(candidate, hasPricing);
+}
+
+export function bindMarketFacts(candidate, proof, payloads, { form, baseDir, profile }) {
+  const allowed = new Set(payloads.map(item => item.source_id));
+  const excerpt = payloads.map(item => ({ ...item, body: unwrapMcpEnvelope(item.payload) }));
+  candidate.market = proof.categoryReport?.market ?? null;
+  proof.rubricPackets = {};
+  for (const item of excerpt) {
+    if (item.body?.receipt?.task !== 'review-judge') continue;
+    const line = readSelectionWorkflowLine(item.body, 'review-judge', { form, baseDir });
+    const output = line?.result.output ?? line?.result;
+    if (!output || !['supported_opportunity', 'purchase_entry_match'].includes(output.item_id) ||
+        !output.evidence_refs.length || !output.evidence_refs.every(ref => allowed.has(ref))) continue;
+    const key = 'review-judge:' + output.item_id;
+    if (proof.rubricPackets[key] && proof.rubricPackets[key].receipt_sha256 !== line.receipt_sha256) {
+      throw new TypeError('Conflicting rubric receipts for ' + form.form_id + ' ' + output.item_id);
+    }
+    proof.rubricPackets[key] = item.body;
+  }
+}
+
+export function observedScenarioRecipes(proof, quotes, candidate) {
+  const band = proof.pricing?.band;
+  const pool = [...(band?.mainstream_pool ?? [])].sort((a, b) => a.net_price_usd - b.net_price_usd || a.asin.localeCompare(b.asin));
+  const ref = candidate.screening?.reference_price_usd?.target_variant_asin;
+  const wanted = [pool.find(row => row.net_price_usd === band?.band?.p25_usd),
+    pool.find(row => row.asin === ref), pool.find(row => row.net_price_usd === band?.band?.p75_usd)].filter(Boolean);
+  const peers = [...new Map(wanted.map(row => [row.asin, row])).values()];
+  return quotes.filter(verifiedSelectionQuote).flatMap(quote => peers.map(peer => ({
+    id: quote.quote_id + '-' + peer.asin, quote_id: quote.quote_id, target_variant_asin: peer.asin,
+    is_wood_or_magnetic: proof.is_wood_or_magnetic,
+    saleable_unit: candidate.economics?.saleable_unit ?? '1 complete set',
+    evidence: proof.demand.evidence,
+  })));
 }

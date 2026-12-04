@@ -14,6 +14,21 @@ export function batchWorkflowTask(schema) {
   return tasksByContract.get(schema?.properties?.contract?.enum?.[0]) ?? null;
 }
 
+export function batchValidationInput(input, wire) {
+  const photoRefs = new Map();
+  for (const message of wire.input) {
+    if (!Array.isArray(message?.content)) continue;
+    for (const part of message.content) {
+      if (part.type !== 'input_image' || !part.image_url?.startsWith('data:image/') || photoRefs.has(part.image_url)) continue;
+      const encoded = part.image_url.slice(part.image_url.indexOf(',') + 1);
+      photoRefs.set(part.image_url, 'sha256:' + sha256Hex(Buffer.from(encoded, 'base64')));
+    }
+  }
+  if (!photoRefs.size) return input;
+  // Output parsers need the photo slots and original evidence refs. The wire holds the image bytes.
+  return JSON.parse(JSON.stringify(input, (_key, value) => photoRefs.get(value) ?? value));
+}
+
 export function bindBatchWorkflowContext(context, wire, normalizeBody, accountScope) {
   const task = batchWorkflowTask(wire.text?.format?.schema);
   if (!task || context.task !== task) throw new TypeError('Workflow Batch source input does not match the wire task.');
@@ -22,7 +37,7 @@ export function bindBatchWorkflowContext(context, wire, normalizeBody, accountSc
   if (canonicalJson(wire) !== canonicalJson(expectedWire)) {
     throw new TypeError('Workflow Batch source input does not reproduce the submitted request.');
   }
-  return { task, input, logical_request_id: workflowLogicalRequestId(task, input, request, accountScope) };
+  return { task, input: batchValidationInput(input, wire), logical_request_id: workflowLogicalRequestId(task, input, request, accountScope) };
 }
 
 export function validateBatchWorkflowResult(lineSpec, body, outputText) {
@@ -145,7 +160,8 @@ export function planWorkflowBatch(requests, built, client, policy, endpoint, req
     const id = row.custom_id ?? row.customId;
     const context = built.line_specs[id.trim()].workflow_context;
     if (context) {
-      const { task, input } = context;
+      const { task } = context;
+      const input = row.workflow_context.input;
       const { request } = prepareWorkflowTaskRequest(task, input, row.workflow_context.options);
       const { prior } = findWorkflowAttempt({ ledger: policy.ledger, accountScope: policy.accountScope, task, input, request });
       if (prior) {

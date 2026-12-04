@@ -1,5 +1,6 @@
 import { DEFAULT_TERRA_MAX_OUTPUT_TOKENS } from './pricing.mjs';
-import { assertNonemptyString } from '../contracts.mjs';
+import { assertNonemptyString, sanitizeWorkflowEvidence } from '../contracts.mjs';
+import { assertPlainObject } from '../utils/objects.mjs';
 
 export const DEFAULT_RESPONSES_MODEL = 'gpt-6.1-terra';
 
@@ -53,7 +54,14 @@ export function validateResponsesModelOptions(options, taskLabel = 'Responses ta
   if (reasoningEffort === 'xhigh' && maxOutputTokens < 4096) {
     throw new RangeError('reasoningEffort "xhigh" requires maxOutputTokens >= 4096 so reasoning tokens do not starve JSON output.');
   }
-  return { model: trimmedModel, reasoningEffort, maxOutputTokens };
+  const promptCacheOptions = options.promptCacheOptions ?? options.prompt_cache_options;
+  if (promptCacheOptions != null) assertPlainObject(promptCacheOptions, 'prompt_cache_options');
+  return {
+    model: trimmedModel,
+    reasoningEffort,
+    maxOutputTokens,
+    ...(promptCacheOptions == null ? {} : { promptCacheOptions: sanitizeWorkflowEvidence(promptCacheOptions, 'prompt_cache_options') }),
+  };
 }
 
 export function buildStructuredTaskRequest(settings, {
@@ -64,6 +72,7 @@ export function buildStructuredTaskRequest(settings, {
     reasoning: { effort: settings.reasoningEffort },
     max_output_tokens: settings.maxOutputTokens,
     tools,
+    ...(settings.promptCacheOptions ? { prompt_cache_options: settings.promptCacheOptions } : {}),
     ...(maxToolCalls == null ? {} : { max_tool_calls: maxToolCalls }),
     input: [
       { role: 'developer', content: [{ type: 'input_text', text: instructions.join('\n') }] },

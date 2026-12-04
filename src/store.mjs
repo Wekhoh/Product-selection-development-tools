@@ -1,9 +1,11 @@
 import { sourcingQuoteFromRow } from './sourcing-factories.mjs';
+import { assertBatchDispatchOpen } from './selection-loop-journal.mjs';
+import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.mjs';
 /**
  * Phase 2 SQLite persistence store (Core 5 business objects + lead_form_links + queue_state).
  * Uses Node built-in node:sqlite (DatabaseSync) in WAL mode with short atomic transactions.
  */
-import { DatabaseSync } from 'node:sqlite';
+import { backup, DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
@@ -30,7 +32,9 @@ import {
   PROMOTION_TRACKS,
   resolveChannelMeta,
 } from './discovery-channels.mjs';
-import { canonicalizeConnectorToolName, validateProviderCall } from './provider-guards.mjs';
+import { canonicalizeConnectorToolName, spApiObservationSpec, validateProviderCall } from './provider-guards.mjs';
+import { inspectMcpReceiptBilling, isPayloadUpstreamFailure, terminalReceiptPage } from './adapters/mcp-envelope.mjs';
+import { reuseReservedProviderLookup } from './provider-lookups.mjs';
 import {
   bindSourcingQuotePricingInputs,
   evaluateSingleFactoryCompleteKit,
@@ -543,6 +547,19 @@ ${SOURCING_QUOTES_V2_COLUMNS}
 );
 
 CREATE INDEX IF NOT EXISTS idx_quotes_form ON sourcing_quotes_1688(form_id, quote_status);
+
+CREATE TABLE IF NOT EXISTS card_workflow_receipts (
+  form_id TEXT NOT NULL REFERENCES candidate_forms(form_id),
+  spec_version INTEGER NOT NULL,
+  spec_sha256 TEXT NOT NULL,
+  task TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  input_sha256 TEXT NOT NULL,
+  receipt_sha256 TEXT NOT NULL,
+  packet_json TEXT NOT NULL,
+  source_dir TEXT,
+  PRIMARY KEY(form_id, spec_version, spec_sha256, task, subject_id)
+);
 
 CREATE TABLE IF NOT EXISTS evaluations (
   evaluation_id TEXT PRIMARY KEY,
@@ -1329,6 +1346,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       }
 
       // Check 4: Reserve synchronously before dispatch (persisting 4-way estimated units for crash safety).
+      if (spec.batch_id != null || lane != null) assertBatchDispatchOpen(this, spec.batch_id);
       this.db.prepare(`
         INSERT INTO api_request_ledger (
           attempt_id, logical_request_key, semantic_lock_key, account_scope,
@@ -1361,6 +1379,10 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         now,
       );
 
+      if (spec.batch_id && spec.reservoir_id) {
+        this.db.prepare('INSERT INTO selection_card_attempts(batch_id,reservoir_id,attempt_id,task) VALUES(?,?,?,?)')
+          .run(spec.batch_id, spec.reservoir_id, attemptId, stage);
+      }
       return {
         allowed: true,
         reused: false,
@@ -1381,6 +1403,14 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       WHERE attempt_id = ? AND status = 'reserved'
     `).run(now, attemptId);
     if (res.changes !== 1) throw new Error(`Cannot mark attempt ${attemptId} in_flight (not in reserved state).`);
+  }
+
+  recordObservedPagination(row, complete) {
+    if (complete != null && row.pagination_complete !== Number(complete)) {
+      this.db.prepare('UPDATE api_request_ledger SET pagination_complete=? WHERE attempt_id=?')
+        .run(Number(complete), row.attempt_id);
+    }
+    return complete ?? (row.pagination_complete === 1);
   }
 
   completeAttempt(attemptId, {
@@ -1428,7 +1458,8 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       .filter(Boolean).join(' | ') || null;
     const keepReserve = billing_status === 'unknown_not_exposed' ? 1 : 0;
     const now = this._now();
-    const pagVal = pagination_complete === null || pagination_complete === undefined ? null : (pagination_complete ? 1 : 0);
+    const observedPage = terminalReceiptPage(payload) ?? pagination_complete;
+    const pagVal = observedPage == null ? null : (observedPage ? 1 : 0);
 
     const res = this.db.prepare(`
       UPDATE api_request_ledger
@@ -1874,21 +1905,17 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     }
 
     if (typeof executor !== 'function') throw new TypeError('executor function is required.');
-    // Enforce SellerSprite/SIF/SP-API connector guards BEFORE reservation by default on every dispatch.
-    if (spec.enforce_provider_guards !== false) {
-      const rawProv = String(spec.provider || '').trim().toLowerCase();
-      const isSpApi = rawProv === 'sp_api' || rawProv === 'sp-api' || rawProv === 'amazon_sp_api' ||
-        /^(?:sp_api_|catalogitems_|productfees_|listingsrestrictions_|listingsitems_|definitionsproducttypes_)/i.test(String(spec.tool_name || '').trim());
-      const prov = isSpApi ? 'sp_api' : normalizeProvider(spec.provider, spec.tool_name);
-      if (prov === 'sellersprite' || prov === 'sif' || prov === 'sp_api') {
-        validateProviderCall(prov, spec.tool_name, spec.params ?? {}, {
-          ...(spec.provider_guard_context ?? {}),
-          throwOnError: true,
-        });
-      }
+    const namedTool = canonicalizeConnectorToolName(spec.tool_name);
+    const spTool = /^(?:sp_api_|catalogitems_|productfees_|listingsrestrictions_|listingsitems_|definitionsproducttypes_)/.test(namedTool);
+    const prov = spTool ? 'sp_api' : normalizeProvider(spec.provider, spec.tool_name);
+    if (prov === 'sp_api' || (spec.enforce_provider_guards !== false && ['sellersprite', 'sif'].includes(prov))) {
+      validateProviderCall(prov, spec.tool_name, spec.params ?? {}, {
+        ...(spec.provider_guard_context ?? {}),
+        throwOnError: true,
+      });
     }
-    const reservation = this.reserveRequestAttempt(spec);
-    if (!reservation.allowed) return reservation;
+    const reservation = this.reserveRequestAttempt(prov === 'sp_api' ? spApiObservationSpec(spec) : spec);
+    if (!reservation.allowed) return reuseReservedProviderLookup(this, reservation, spec.artifact_base_dir);
 
     const attemptId = reservation.attempt_id;
     this.markAttemptInFlight(attemptId);
@@ -1942,47 +1969,16 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         nonemptyStr(outcome.payload_sha256) ||
         nonemptyStr(outcome.raw_artifact_path);
 
-      const isReturnedError = Boolean(
-        outcome.isError === true ||
-        outcome.is_error === true ||
-        outcome.error ||
-        outcome.status === 'error' ||
-        outcome.status === 'returned_error' ||
-        outcome.payload?.isError === true ||
-        outcome.payload?.is_error === true,
-      );
-
-      // Auto-extract real provider charges from payload when executor omitted explicit unit counts.
-      const extractPayloadCharge = payloadObj => {
-        let sif = 0;
-        let ss = 0;
-        const visit = (v, d = 0) => {
-          if (v === null || v === undefined || d > 5) return;
-          if (typeof v === 'string') {
-            const s = v.trim();
-            if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
-              try { visit(JSON.parse(s), d + 1); } catch { /* ignore */ }
-            }
-            return;
-          }
-          if (typeof v !== 'object') return;
-          if (Array.isArray(v)) { for (const it of v) visit(it, d + 1); return; }
-          if (typeof v._quota?.costThisCall === 'number' && Number.isFinite(v._quota.costThisCall)) sif = Math.max(sif, v._quota.costThisCall);
-          if (typeof v.billing?.chargedUnits === 'number' && Number.isFinite(v.billing.chargedUnits)) ss = Math.max(ss, v.billing.chargedUnits);
-          for (const k of ['structuredContent', 'content', 'response', 'result', 'data', 'text']) {
-            if (v[k] !== undefined) visit(v[k], d + 1);
-          }
-        };
-        visit(payloadObj, 0);
-        return { sif, ss };
-      };
-      const inferredCharge = outcome.payload !== undefined && outcome.payload !== null
-        ? extractPayloadCharge(outcome.payload)
-        : { sif: 0, ss: 0 };
-      const normProv = normalizeProvider(spec.provider, spec.tool_name);
-      const effectiveSifUnits = Math.max(outcome.sif_units ?? 0, normProv === 'sif' ? inferredCharge.sif : 0);
-      const effectiveSsUnits = Math.max(outcome.ss_mcp_units ?? 0, normProv === 'sellersprite' ? inferredCharge.ss : 0);
-      const effectiveExaCalls = Math.max(outcome.exa_calls ?? 0, (normProv === 'exa' && !isReturnedError && hasReceiptContent) ? 1 : 0);
+      const measured = inspectMcpReceiptBilling(outcome.payload, {
+        remainingUnitsBefore: outcome.remaining_units_before,
+      });
+      const isReturnedError = Boolean(outcome.isError || outcome.is_error || outcome.error ||
+        ['error', 'returned_error'].includes(outcome.status) || isPayloadUpstreamFailure(outcome.payload));
+      const effectiveSifUnits = Math.max(outcome.sif_units ?? 0, prov === 'sif' ? measured.sif ?? 0 : 0);
+      const effectiveSsUnits = Math.max(outcome.ss_mcp_units ?? 0, prov === 'sellersprite' ? measured.ss_mcp ?? 0 : 0);
+      const effectiveExaCalls = Math.max(outcome.exa_calls ?? 0, (prov === 'exa' && !isReturnedError && hasReceiptContent) ? 1 : 0);
+      const billingUnknown = (prov === 'sif' && outcome.sif_units == null && measured.sif == null) ||
+        (prov === 'sellersprite' && outcome.ss_mcp_units == null && outcome.ss_web_realtime_tasks == null && measured.ss_mcp == null);
 
       if (isReturnedError || !hasReceiptContent) {
         const errDetail = isReturnedError
@@ -2028,7 +2024,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         ss_web_realtime_tasks: outcome.ss_web_realtime_tasks ?? 0,
         sif_units: effectiveSifUnits,
         exa_calls: effectiveExaCalls,
-        billing_status: outcome.billing_status ?? 'known',
+        billing_status: outcome.billing_status ?? (billingUnknown ? 'unknown_not_exposed' : 'known'),
         reconciliation_note: outcome.reconciliation_note ?? null,
       });
       return {
@@ -2699,7 +2695,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       const prospectiveSpecVer = quote.spec_version ?? form.spec_version;
       const existingNonPromo = this.getQuotesForForm(form.form_id).filter(
         eq => eq.spec_version === prospectiveSpecVer &&
-          eq.quote_id !== prospectiveQuoteId &&
+          (eq.quote_id !== prospectiveQuoteId || resolveVerifiedFactoryKey(eq) === normalizedFactoryKey) &&
           eq.goods_first_order_promotion === 0 &&
           (eq.pricing_basis === 'bare_goods_1688' || eq.domestic_freight_cny_total == null || eq.freight_first_order_promotion === 0) &&
           (eq.quote_status === 'verified' || eq.quote_status === 'superseded_uncompetitive'),
@@ -2755,12 +2751,16 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     }
     const pricingInputs = bindSourcingQuotePricingInputs(quote);
     if (pricingInputs.issue) throw new TypeError(pricingInputs.issue);
-    const orderPlan = verified.order_plan ? { ...verified.order_plan } : null;
+    // Keep the receipt and checkout observations even when this page cannot price a complete BOM.
+    const hasCheckoutEvidence = quote.vision_receipt_sha256 || quote.ui_readback;
+    const orderPlan = verified.order_plan || hasCheckoutEvidence ? { ...verified.order_plan } : null;
     if (orderPlan) {
+      if (quote.vision_receipt_sha256) orderPlan.vision_receipt_sha256 = quote.vision_receipt_sha256;
       if (quote.vision_inspection) {
         const { spec_match_verdict, component_gaps } = quote.vision_inspection;
         orderPlan.vision_inspection = { spec_match_verdict, component_gaps };
       }
+      if (quote.pkg_confirmed_by_factory === true) orderPlan.pkg_confirmed_by_factory = true;
       orderPlan.pricing_basis = verified.pricing_basis ?? (prospectiveIsBareGoods ? 'bare_goods_1688' : 'landed_domestic_explicit');
       if (verified.domestic_freight_advisory_cny_total !== null && verified.domestic_freight_advisory_cny_total !== undefined) {
         orderPlan.domestic_freight_advisory_cny_total = verified.domestic_freight_advisory_cny_total;
@@ -2788,13 +2788,20 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     const moqSets = quote.moq_sets ?? (skuLines.length > 0
       ? Math.max(100, ...skuLines.map(l => Math.ceil((l.moq_qty ?? 1) / l.qty_per_saleable_set)))
       : 100);
-    const actualSets = orderPlan ? orderPlan.allocated_sets : (quote.actual_sets ?? 100);
+    const actualSets = verified.order_plan?.allocated_sets ?? quote.actual_sets ?? 100;
     const actualCompleteSets = verifiedKitStatus ? orderPlan.actual_complete_sets : (quote.actual_complete_sets ?? 0);
     const quoteId = nonemptyStr(quote.quote_id) ? quote.quote_id.trim() : randomUUID();
     const specVersion = quote.spec_version ?? form.spec_version;
     const prior = reconcile && this.getQuoteById(quoteId);
     if (prior && (prior.form_id !== form.form_id || prior.spec_version !== specVersion)) throw new TypeError(`1688 quote "${quoteId}" belongs to a different form or spec version.`);
-    const refreshFields = 'sku_lines_json order_plan_json pack_multiple moq_sets actual_sets actual_complete_sets goods_cny_total domestic_freight_cny_total pkg_json fx_cny_per_usd quote_status expires_at redacted_screenshot_path redacted_webp_sha256 raw_readback_ref'.split(' ');
+    if (prior && verifiedKitStatus && ['verified', 'superseded_uncompetitive'].includes(prior.quote_status)) {
+      const changedTerms = prior.goods_cny_total !== quote.goods_cny_total ||
+        (finite(prior.domestic_freight_cny_total) && finite(quote.domestic_freight_cny_total) &&
+          prior.domestic_freight_cny_total !== quote.domestic_freight_cny_total) ||
+        (resolveVerifiedFactoryKey(prior) && normalizedFactoryKey && resolveVerifiedFactoryKey(prior) !== normalizedFactoryKey);
+      if (changedTerms) throw new TypeError('报价 ID 已存在，价格或工厂与已存记录冲突。请使用新的 quote_id 录入变更后的报价。');
+    }
+    const refreshFields = 'sku_lines_json order_plan_json pack_multiple moq_sets actual_sets actual_complete_sets goods_cny_total domestic_freight_cny_total pkg_json fx_cny_per_usd quote_status lead_time_days observed_at expires_at redacted_screenshot_path redacted_webp_sha256 raw_readback_ref'.split(' ');
     const onConflict = reconcile ? `ON CONFLICT(quote_id) DO UPDATE SET ${refreshFields.map(c => `${c} = excluded.${c}`).join(', ')}` : '';
     const now = this._now();
 
@@ -3054,6 +3061,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         if (prevReceipt.batch_result_sha256 && batchReceipts.length === 0) {
           batchReceipts.push({
             batch_result_sha256: prevReceipt.batch_result_sha256,
+            ...(prevReceipt.adjudicated_card_sha256 ? { adjudicated_card_sha256: prevReceipt.adjudicated_card_sha256 } : {}),
             batch_html_sha256: prevReceipt.batch_html_sha256 ?? existing.html_sha256 ?? null,
             evidence_review_json: existing.evidence_review_json ?? null,
           });
@@ -3067,11 +3075,13 @@ ${SOURCING_QUOTES_V2_COLUMNS}
             b =>
               b.batch_result_sha256 === incomingBatchSha &&
               b.batch_html_sha256 === incomingHtmlSha &&
+              (b.adjudicated_card_sha256 ?? null) === (binding.adjudicated_card_sha256 ?? null) &&
               (b.evidence_review_json ?? null) === (incomingEvidenceReviewJson ?? null),
           )
         ) {
           batchReceipts.push({
             batch_result_sha256: incomingBatchSha,
+            ...(binding.adjudicated_card_sha256 ? { adjudicated_card_sha256: binding.adjudicated_card_sha256 } : {}),
             batch_html_sha256: incomingHtmlSha,
             evidence_review_json: incomingEvidenceReviewJson ?? null,
           });
@@ -3136,6 +3146,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       if (initialReceipt.batch_result_sha256) {
         initialReceipt.batch_receipts = [{
           batch_result_sha256: initialReceipt.batch_result_sha256,
+          ...(initialReceipt.adjudicated_card_sha256 ? { adjudicated_card_sha256: initialReceipt.adjudicated_card_sha256 } : {}),
           batch_html_sha256: initialReceipt.batch_html_sha256 ?? ev.html_sha256 ?? null,
           evidence_review_json: incomingEvidenceReviewJson ?? null,
         }];
@@ -3192,6 +3203,29 @@ ${SOURCING_QUOTES_V2_COLUMNS}
 
   getEvaluationsForForm(formId) {
     return this.db.prepare('SELECT * FROM evaluations WHERE form_id = ? ORDER BY created_at ASC').all(formId).map(r => ({ ...r }));
+  }
+
+  getCardWorkflowReceipts(form) {
+    if (!this._hasTable('card_workflow_receipts')) return [];
+    return this.db.prepare(`SELECT task, subject_id, input_sha256, receipt_sha256, packet_json, source_dir
+      FROM card_workflow_receipts WHERE form_id=? AND spec_version=? AND spec_sha256=? ORDER BY task, subject_id`)
+      .all(form.form_id, form.spec_version, form.spec_sha256).map(({ packet_json, ...row }) => ({ ...row, packet: readCardArtifact(this.db, packet_json) }));
+  }
+
+  recordCardWorkflowReceipts(form, records) {
+    this._withImmediateTx(() => {
+      const save = this.db.prepare(`INSERT INTO card_workflow_receipts
+        (form_id, spec_version, spec_sha256, task, subject_id, input_sha256, receipt_sha256, packet_json, source_dir)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(form_id, spec_version, spec_sha256, task, subject_id) DO UPDATE SET
+          input_sha256=excluded.input_sha256, receipt_sha256=excluded.receipt_sha256,
+          packet_json=excluded.packet_json, source_dir=excluded.source_dir`);
+      for (const record of records) {
+        const sourceDir = record.source_dir == null ? null : relative(process.cwd(), resolve(record.source_dir)) || '.';
+        save.run(form.form_id, form.spec_version, form.spec_sha256, record.task, record.subject_id,
+          record.input_sha256, record.receipt_sha256, serializeCardArtifact(this.db, record.packet), sourceDir);
+      }
+    });
   }
 
   appendEvaluationReviewNotes(evaluationId, notes) {
@@ -4274,4 +4308,18 @@ ${SOURCING_QUOTES_V2_COLUMNS}
 
 export function openSelectionStore(dbPath = ':memory:', options = {}) {
   return new SelectionStore(dbPath, options);
+}
+
+// Keep the named in-memory database alive while SQLite snapshots every committed
+// table, including data in the source WAL. Migrate only the private snapshot.
+export async function openSelectionPreviewStore(source) {
+  if (!source) return openSelectionStore(':memory:');
+  const address = 'file:selection-preview-' + randomUUID() + '?mode=memory&cache=shared';
+  const anchor = new DatabaseSync(address);
+  try {
+    await backup(source.db, address);
+    return openSelectionStore(address);
+  } finally {
+    anchor.close();
+  }
 }

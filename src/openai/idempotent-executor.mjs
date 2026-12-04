@@ -1,4 +1,6 @@
 import { canonicalJson, sha256Hex } from '../utils/objects.mjs';
+import { reuseReservedProviderLookup } from '../provider-lookups.mjs';
+import { spApiObservationSpec, validateSpApiCall } from '../provider-guards.mjs';
 
 function normalizedUserContent(message) {
   if (message?.role !== 'user' || !Array.isArray(message.content)) return message;
@@ -64,6 +66,7 @@ export function batchNeverDispatched(row, manifest = row?.batch_manifest) {
 // retain their order because changing image tiles changes the question.
 export function workflowLogicalRequestId(task, input, request, accountScope = 'openai-default') {
   const { background, ...content } = request;
+  if (!Array.isArray(content.questions)) delete content.prompt_cache_options;
   if (Array.isArray(content.input)) content.input = content.input.map(normalizedUserContent);
   return 'wf:' + task + ':' + sha256Hex(canonicalJson([accountScope, workflowScope(input), content]));
 }
@@ -158,11 +161,8 @@ export async function executeIdempotentTask({
 // Reserve in the existing api_request_ledger. Only an allowed reservation can
 // dispatch. Reusing a withheld result requires its referenced local artifact.
 export function reserveExternalLookup(store, spec) {
-  if (!['sellersprite', 'sif'].includes(spec.provider)) throw new TypeError('Expected SellerSprite or SIF.');
-  const reservation = store.reserveRequestAttempt({ ...spec, reuse_completed: true });
-  if (reservation.reused && reservation.payload == null) {
-    const reason = reservation.raw_artifact_path ? 'local_artifact_required' : 'completed_payload_unavailable';
-    return { ...reservation, reused: false, reason };
-  }
-  return reservation;
+  if (!['sellersprite', 'sif', 'sp_api', 'sp-api', 'exa'].includes(spec.provider)) throw new TypeError('Unknown external lookup provider.');
+  if (spec.provider === 'sp_api' || spec.provider === 'sp-api') validateSpApiCall(spec.tool_name, spec.params, { throwOnError: true });
+  const reservation = store.reserveRequestAttempt({ ...spApiObservationSpec(spec), reuse_completed: true });
+  return reuseReservedProviderLookup(store, reservation, spec.artifact_base_dir);
 }

@@ -1,8 +1,35 @@
 import { readFile } from 'node:fs/promises';
-import { basename, extname, join, resolve } from 'node:path';
+import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import { isFailedOrEmptyRawReceipt, unwrapMcpEnvelope } from '../adapters/mcp-envelope.mjs';
 import { MAX_CONTACT_SHEET_TILES } from '../openai/workflow-tasks.mjs';
-import { isPlainObject } from '../utils/objects.mjs';
+import { canonicalJson, isPlainObject, sha256Hex } from '../utils/objects.mjs';
+import { runOptionalSpecMatcher } from '../pipeline.mjs';
+import { activeSelectionClaim, assertBatchDispatchOpen } from '../selection-loop-journal.mjs';
+import { workflowScope } from '../openai/idempotent-executor.mjs';
+
+// Keep the original HD inputs once. Each result carries the exact slice and
+// signed workflow receipt needed by assembly or by a later ledger replay.
+export async function runPeerMatchPacks(inputs, { inputPath, output, readSpend, store, batchId, sharedLedger, ...options }) {
+  if (store?.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='selection_runs'").get()) {
+    const spec = workflowScope(inputs[0]);
+    batchId ??= activeSelectionClaim(store, spec)?.claim_batch_id;
+    options.beforeDispatch = () => assertBatchDispatchOpen(store, batchId);
+    if (batchId && sharedLedger) options.policy = { ...options.policy, selectionBatchId: batchId };
+  } else if (batchId) {
+    throw new Error('同行比对需要 --db 指向该批次的选品数据库。');
+  }
+  const result = await runOptionalSpecMatcher(inputs, options);
+  const inputFile = relative(dirname(resolve(output)), inputPath);
+  let offset = 0;
+  const packets = result.packets.map(packet => {
+    const count = packet.input.peers.length;
+    const receipt = { ...packet.receipt, receipt: packet.receipt.attempt_id ? readSpend(packet.receipt.attempt_id) : null };
+    const ref = { input_file: inputFile, peer_input_range: { offset, count }, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+    offset += count;
+    return ref;
+  });
+  return { ...result, packets };
+}
 
 // A renderer and a Luna request must consume the same ordered rows, including the last short sheet.
 export function preparePeerSheets(receipt, { target_spec, options = {} }) {

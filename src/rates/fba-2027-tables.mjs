@@ -13,11 +13,11 @@ export const FEE_WINDOWS = Object.freeze({ referral: 'sales', fulfillment: 'sale
   storage: 'storage', returns_processing: 'sales', other_applicable: 'sales' });
 
 export function isCanonical2027OffPeakWin(w) {
-  return Boolean(windowValid(w) && w.from === '2027-02-01' && w.through === '2027-10-14');
+  return isCanonical2027OffPeakWindow(w);
 }
 
 export function isCanonical2027OffPeakStorageWin(w) {
-  return Boolean(windowValid(w) && w.from === '2027-02-01' && w.through === '2027-09-30');
+  return isCanonical2027OffPeakStorageWindow(w);
 }
 
 export function isCanonical2027PeakWin(w) {

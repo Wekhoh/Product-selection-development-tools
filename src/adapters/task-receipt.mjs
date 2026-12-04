@@ -1,7 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { redactRawEmails } from '../contracts.mjs';
-import { isPlainObject } from '../utils/objects.mjs';
+import { canonicalJson, isPlainObject, sha256Hex } from '../utils/objects.mjs';
+
+// This receipt identity survives request template changes. It binds the
+// original paid attempt to its source input and accepted structured result.
+export function workflowFactDigest({ task, accountScope, inputSha256, requestId, model, result }) {
+  return sha256Hex(canonicalJson([task, accountScope, inputSha256, requestId, model, result]));
+}
 
 export function unwrapCliTaskPayload(raw, { preserveEvidenceReviewEnvelope = false } = {}) {
   if (!isPlainObject(raw)) return raw;
@@ -9,7 +15,7 @@ export function unwrapCliTaskPayload(raw, { preserveEvidenceReviewEnvelope = fal
   if (preserveEvidenceReviewEnvelope && (scrubbed.review_id || isPlainObject(scrubbed.review))) {
     return scrubbed;
   }
-  return scrubbed?.result ?? scrubbed?.output?.parsed ?? scrubbed?.output?.result ?? scrubbed?.parsed ?? scrubbed;
+  return scrubbed?.result ?? scrubbed?.ranking ?? scrubbed?.output?.parsed ?? scrubbed?.output?.result ?? scrubbed?.parsed ?? scrubbed;
 }
 
 export function loadJsonRelative(baseDir, relPath, opts = {}) {

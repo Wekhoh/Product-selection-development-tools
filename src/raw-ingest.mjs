@@ -13,9 +13,13 @@ import { calculateEconomics, netReferral } from './economics.mjs';
 import { assertNoRawPii, containsSecretToken } from './contracts.mjs';
 import { analyzeMainstreamPriceBand } from './price-band.mjs';
 import { observedCategoryReturn } from './adapters/category-return.mjs';
-import { collectPrimaryContainersForChecks, assertNoVisuallyExcludedScenarios, deriveSelectionReference, finalizeSelectionEvidence, readSelectionEvidence, verifiedSelectionQuote } from './selection-evidence.mjs';
+import { PUBLISHED_SELECTION_REFERRALS, referralAtPublishedPrice, validateAndComputeOutOfTableRule2027 } from './rates/referral-schedules.mjs';
+import { collectPrimaryContainersForChecks } from './peer-comparability-rulings.mjs';
+import { assertNoVisuallyExcludedScenarios, deriveSelectionReference, extractKeepaFactsByAsinFromPayloads,
+  finalizeSelectionEvidence, readSelectionEvidence, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { PATENT_VISUAL_VERDICTS } from './openai/patent-visual-compare.mjs';
+import { designPatentIds, designPatentScope, isInactiveDesignGrant } from './design-patent-scope.mjs';
 import {
   FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
   FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
@@ -29,6 +33,7 @@ import {
   lookupUnifiedStorageFee2027,
   lookupUnifiedPlacementFee2027,
   lookupUnifiedReturnsProcessing2027,
+  lookupVerified2027ReturnThreshold,
   computeMatchedPeerMedianPackage,
   resolveEffectivePricing,
   isStructuredHeadhaulSpec,
@@ -38,6 +43,8 @@ import { canonicalJson, openSelectionStore, sha256Hex } from './store.mjs';
 import {
   ASIN_EXACT_RE,
   parseMcpReceiptText,
+  resolveReceiptFile,
+  listingRestrictionRequestScope,
   hasEnvelopeFailureMarkers,
   isFailedOrEmptyRawReceipt,
   unwrapMcpEnvelope,
@@ -52,6 +59,8 @@ import {
   extractSifThreeTierBidPlan,
   classifySpApiRestrictionReasons,
   collectCatalogItemNodes,
+  newListingRestrictionRows,
+  spApiFeeEstimateRows,
   extractSpApiFinalistCalibration,
   extractSpApiPeerPackagesFromRawPayloads,
   ingestSellerSpriteMonthlyArchiveMarket,
@@ -62,6 +71,7 @@ import {
 } from './adapters/index.mjs';
 
 export {
+  extractKeepaFactsByAsinFromPayloads,
   isFailedOrEmptyRawReceipt,
   unwrapMcpEnvelope,
   extractVerifiedAsinCatalogFromRawPayloads,
@@ -83,6 +93,67 @@ export {
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
+
+function canonicalFeeCategory(category) {
+  return lookupVerified2027ReturnThreshold(category)?.canonical ?? String(category ?? '').trim().toLowerCase();
+}
+
+function feeRequestIdentity(row) {
+  const identifier = row.FeesEstimateIdentifier ?? row.feesEstimateIdentifier;
+  const price = identifier?.PriceToEstimateFees;
+  if (!finite(price?.ListingPrice?.Amount)) return null;
+  return canonicalJson([identifier.IdValue?.toUpperCase(), identifier.MarketplaceId ?? 'ATVPDKIKX0DER',
+    identifier.IsAmazonFulfilled ?? true, price.ListingPrice.CurrencyCode ?? 'USD',
+    Math.round(price.ListingPrice.Amount * 100), Math.round((price.Shipping?.Amount ?? 0) * 100)]);
+}
+
+function activeFeeRecords(records, amendments, baseDir) {
+  let active = records;
+  for (const amendment of amendments) {
+    const files = new Set(amendment.files.map(file => resolveReceiptFile(baseDir, file)));
+    const replacements = records.filter(record => files.has(resolveReceiptFile(baseDir, record.source.source_id)) &&
+      (record.source.canonical_payload_sha256 === amendment.replacement || sha256Hex(canonicalJson(record.body)) === amendment.replacement));
+    const identities = new Set(replacements.map(record => feeRequestIdentity(record.row)).filter(Boolean));
+    if (!identities.size) continue;
+    const superseded = new Set(amendment.superseded);
+    active = active.filter(record => replacements.includes(record) || !superseded.has(record.source.canonical_payload_sha256) ||
+      !identities.has(feeRequestIdentity(record.row)));
+  }
+  return active;
+}
+
+function categoryReferralAtPrice(calibration, rules, price, salesWindow, feeCategory, ownWhiteLabel) {
+  const observations = calibration.referral_observations ?? [];
+  const cents = amount => Math.round(amount * 100);
+  const exactFees = new Set(observations.filter(row => cents(row.price_usd) === cents(price)).map(row => row.referral_fee_usd));
+  if (exactFees.size > 1) return { pending: true };
+  const reference = calibration.fee_calibration;
+  if (!finite(reference?.referral_fraction)) return null;
+  const category = canonicalFeeCategory(feeCategory);
+  const rule = (rules.get(category) ?? []).find(record => record.effective_from <= salesWindow?.from &&
+    (!record.effective_through || record.effective_through >= salesWindow.through));
+  const schedule = rule?.referral_schedule;
+  const scheduled = schedule ? (schedule.type === 'flat' ? schedule.rate : referralAtPublishedPrice(schedule, price).effective_rate)
+    : PUBLISHED_SELECTION_REFERRALS[category];
+  const floor = ownWhiteLabel && finite(scheduled) ? scheduled : 0;
+  const result = fraction => ({ fraction: Math.max(fraction, floor), ...(schedule ? { minimum: schedule.minimum_fee_usd } : {}) });
+  if (exactFees.size === 1) {
+    const observed = [...exactFees][0];
+    return result(floor && cents(observed) === cents(price * floor) ? floor : Number((observed / price).toFixed(6)));
+  }
+  if (schedule) {
+    const consistent = observations.every(row => {
+      const expectedFee = cents(referralAtPublishedPrice(schedule, row.price_usd).referral_fee_usd);
+      return ownWhiteLabel ? cents(row.referral_fee_usd) <= expectedFee : cents(row.referral_fee_usd) === expectedFee;
+    });
+    return consistent ? result(scheduled) : { pending: true };
+  }
+  const fraction = reference.referral_fraction;
+  if (observations.every(row => cents(row.price_usd * fraction) === cents(row.referral_fee_usd))) return result(fraction);
+  if (floor && observations.every(row => cents(row.referral_fee_usd) <= cents(row.price_usd * floor))) return result(floor);
+  // Different observed rates establish tiers, but do not establish an unpublished breakpoint.
+  return { pending: true };
+}
 const round2 = v => Number(v.toFixed(2));
 
 function readScenarioPrice(sc) {
@@ -100,6 +171,8 @@ export function resolveStage1QualitativeJudgments({
   review_judge = null,
   rights_prescreen = null,
   patent_visual_comparisons = null,
+  public_design_patents = [],
+  patent_view_gaps = [],
   market_seller_count = null,
   reference_price_usd = null,
   default_target_variant_asin = null,
@@ -176,7 +249,7 @@ export function resolveStage1QualitativeJudgments({
   const reviewsInspected = review_judge?.reviews_inspected !== false &&
     (reviewDecided || (review_judge?.status === 'unknown' && hasSkuVerifiedReview));
   const deferLightDiffToSample = Boolean(
-    review_judge?.sample_check_required === true || review_judge?.defer_to_sample === true,
+    review_judge?.sample_check_required === true || review_judge?.defer_to_sample === true || (reviewsInspected && review_judge?.status === 'unknown' && !hasConflictingSkuReview),
   );
   const supportLevel = typeof review_judge?.support_level === 'string'
     ? review_judge.support_level.trim().toLowerCase()
@@ -231,30 +304,17 @@ export function resolveStage1QualitativeJudgments({
     };
   }
 
-  const PRESCREEN_ACCESS_FAILURE_RE = /(?:registry\s+unavailable|access\s+failed|connection\s+failed|unreachable|search\s+(?:failed|unavailable|not\s+completed|incomplete)|not\s+yet\s+searched|(?:further|additional)\s+(?:register|registry|official)\s+search|(?:listed\s+goods|goods\s+coverage)[^\r\n]{0,40}require\s+(?:follow[- ]?up|further\s+search)|http\s+[45]\d\d|\b(?:429|500|502|503|504)\b|rate[- ]?limit\w*|too\s+many\s+requests|quota\s*exceeded|throttl\w*|could\s+not\s+(?:access|reach|query|search|verify)|timeout|(?:查询|检索|公开初筛|初查)?未完成|尚未检索|未检索|未返回|须补查|待补查|进一步检索|状态未知|连接失败|访问失败|检索失败|返回\s*(?:429|5\d\d)|限流|频率限制|请求过多|稍后重试|无法(?:访问|连接|查询|查验|核实)|未能(?:查验|查询|访问|检索)|查询失败|暂[时]?不可用|登记库.*不可用|超时)/i;
   const NON_ENFORCEABLE_RIGHTS_TEXT_RE = /\b(?:expired|abandoned|lapsed|invalidated|inactive)\b|(?:已过期|已失效|权利终止|放弃专利)/i;
   const UNKNOWN_RIGHTS_SCOPE_RE = /\b(?:unknown|unclear|unverified|possible\s+match|may\s+match)\b|(?:未知|未明|待核|可能命中|尚未核实)/i;
-  const isPrescreenCompletedCleanly = sec => {
-    if (!sec || sec.prescreen_completed === false || sec.registry_unavailable === true) return false;
-    if (sec.status !== 'no_public_hit_observed' && sec.status !== 'needs_sample_comparison' && sec.status !== 'needs_verification') {
-      return false;
-    }
-    const summaryText = String(sec.summary ?? '');
-    if (PRESCREEN_ACCESS_FAILURE_RE.test(summaryText)) return false;
-    const noCitations = !Array.isArray(sec.citations) || sec.citations.length === 0;
-    if (noCitations && sec.status === 'needs_verification' &&
-      /(?:failed|unavailable|unreachable|incomplete|error|timeout|retry|429|5\d\d|失败|不可用|未完成|无法|未能|重试|限流)/i.test(summaryText)) {
-      return false;
-    }
-    return true;
-  };
+  const isPrescreenCompletedCleanly = sec => sec?.prescreen_completed !== false && sec?.registry_unavailable !== true &&
+    ['no_public_hit_observed', 'needs_sample_comparison', 'needs_verification', 'proven_conflict'].includes(sec?.status);
 
   // #20 specific_design_rights (0..3) (+ target-spec trademark conflict & completion check)
   let specificRights;
   const sdrSec = rights_prescreen?.specific_design_rights;
   const tmSec = rights_prescreen?.trademark_conflicts;
   const sdrStatus = sdrSec?.status ?? 'unknown';
-  const tmClean = !tmSec || isPrescreenCompletedCleanly(tmSec);
+  const tmClean = !tmSec || (tmSec.status !== 'proven_conflict' && isPrescreenCompletedCleanly(tmSec));
   const tmNeedsSampleOrVerification = Boolean(
     tmSec && (tmSec.status === 'needs_verification' || tmSec.status === 'needs_sample_comparison'),
   );
@@ -279,57 +339,50 @@ export function resolveStage1QualitativeJudgments({
     }
     return !UNKNOWN_RIGHTS_SCOPE_RE.test(secSummary);
   };
-  const designIds = text => Array.from(String(text ?? '').matchAll(/\b(?:US[\s.-]*)?D[\s-]*(\d{1,3}(?:,\d{3})+|\d{5,8})(?:\s*S1?)?\b/gi),
-    ([, digits]) => `USD${Number(digits.replaceAll(',', ''))}S1`);
-  const requiredIds = new Set();
-  const outOfScopeIds = new Set();
-  for (const citation of sdrSec?.citations ?? []) {
-    const ids = designIds([citation?.identifier, citation?.patent_id, citation?.url, citation?.title].join(' '));
-    const applicable = citation?.applies_to_target_spec !== false && !['expired', 'abandoned'].includes(citation?.legal_status);
-    for (const id of ids) (applicable ? requiredIds : outOfScopeIds).add(id);
-  }
+  const { applicable: requiredIds, outOfScopeIds } = designPatentScope(sdrSec, public_design_patents);
   const visualCompareList = [patent_visual_comparisons].flat().filter(v => {
-    const [id] = designIds(v?.patent_id);
+    const [id] = designPatentIds(v?.patent_id);
     return id && PATENT_VISUAL_VERDICTS.includes(v.verdict) && (!outOfScopeIds.has(id) || requiredIds.has(id));
   });
-  const comparedIds = new Set(visualCompareList.flatMap(v => designIds(v.patent_id)));
-  const missingIds = [...requiredIds].filter(id => !comparedIds.has(id));
-  const visualCollisionHit = visualCompareList.find(v => v.verdict === 'high_similarity_eliminate' && v.applies_to_target_spec === true);
-  const unclearFigures = visualCompareList.filter(v => v.verdict === 'insufficient_figures_needs_check');
+  const comparedIds = new Set(visualCompareList.flatMap(v => designPatentIds(v.patent_id)));
+  const missingIds = [...requiredIds.keys()].filter(id => !comparedIds.has(id));
+  const unclearFigures = visualCompareList.filter(v => v.verdict === 'insufficient_figures_needs_check' || v.view_gaps?.length);
+  const legalStatus = comparison => isInactiveDesignGrant(comparison.patent_legal_status) ? comparison.patent_legal_status :
+    requiredIds.get(designPatentIds(comparison.patent_id)[0])?.legal_status ?? comparison.patent_legal_status;
+  const uncertainGrants = visualCompareList.filter(v => !legalStatus(v) || legalStatus(v) === 'unknown' ||
+    (v.verdict === 'high_similarity_eliminate' && (legalStatus(v) !== 'active' || v.applies_to_target_spec !== true)));
+  const visualCollisionHit = visualCompareList.find(v => legalStatus(v) === 'active' && !v.view_gaps?.length &&
+    v.verdict === 'high_similarity_eliminate' && v.applies_to_target_spec === true);
   const visualPartialHits = visualCompareList.filter(v => v.verdict === 'partial_similarity_verify_diff');
   const visualDistinctHits = visualCompareList.filter(v => v.verdict === 'distinct_appearance_low_risk');
   const formatVisualSummarySuffix = () => {
     if (visualCompareList.length === 0) return '';
     return ` 【外观专利附图视觉比对：${visualCompareList.map(v => `${v.patent_id} -> ${v.verdict_label_zh || v.verdict}（${v.actionable_conclusion_zh || ''}）`).join('；')}】`;
   };
-  const sdrProvenTargetConflict = Boolean(
-    visualCollisionHit ||
-    (sdrStatus === 'proven_conflict' && sectionHasEnforceableTargetHit(sdrSec)),
-  );
   const tmProvenTargetConflict = Boolean(
     tmSec?.status === 'proven_conflict' && sectionHasEnforceableTargetHit(tmSec),
   );
-  if (sdrProvenTargetConflict || tmProvenTargetConflict) {
+  if (visualCollisionHit || tmProvenTargetConflict) {
     specificRights = {
       anchor: 0,
       proven_conflict: true,
       applies_to_target_spec: true,
-      legal_status: sdrProvenTargetConflict ? (sdrSec?.legal_status ?? 'active') : (tmSec?.legal_status ?? 'active'),
+      legal_status: visualCollisionHit ? 'active' : (tmSec?.legal_status ?? 'active'),
       reason: visualCollisionHit
         ? `外观专利附图视觉比对命中高危撞脸（${visualCollisionHit.patent_id}：${visualCollisionHit.actionable_conclusion_zh || '高度撞脸直接淘汰'}）。`
-        : (sdrProvenTargetConflict
-            ? (sdrSec.summary || '公开专利检索命中具体外观／结构冲突，直接一票否决。')
-            : (tmSec.summary || '公开商标检索命中目标规格／词条冲突，直接一票否决。')),
+        : (tmSec.summary || '公开商标检索命中目标规格／词条冲突，直接一票否决。'),
       evidence,
     };
-  } else if (missingIds.length || unclearFigures.length) {
+  } else if (missingIds.length || unclearFigures.length || uncertainGrants.length) {
     const gaps = [
+      ...(uncertainGrants.length ? ['尚待核实专利状态或目标规格归属：' + uncertainGrants.map(v => v.patent_id).join('、')] : []),
       ...(missingIds.length ? [`尚缺附图比对：${missingIds.join('、')}`] : []),
-      ...(unclearFigures.length ? [`附图不全或看不清：${unclearFigures.map(v => v.patent_id).join('、')}`] : []),
+      ...(unclearFigures.length ? [`专利附图或工厂实物视角待补：${unclearFigures.map(v => v.patent_id).join('、')}`] : []),
     ];
     specificRights = { anchor: null, prescreen_completed: false, sample_check_required: false, reason: gaps.join('；'), evidence };
   } else if (
-    (sdrStatus === 'no_public_hit_observed' || (sdrStatus === 'needs_verification' && requiredIds.size > 0 && visualDistinctHits.length > 0)) &&
+    (sdrStatus === 'no_public_hit_observed' || (['needs_verification', 'proven_conflict'].includes(sdrStatus) &&
+      requiredIds.size > 0 && visualDistinctHits.length > 0)) &&
     isPrescreenCompletedCleanly(sdrSec) &&
     tmClean &&
     !tmNeedsSampleOrVerification &&
@@ -347,7 +400,8 @@ export function resolveStage1QualitativeJudgments({
       evidence,
     };
   } else if (
-    (sdrStatus === 'needs_sample_comparison' || sdrStatus === 'needs_verification' || (sdrStatus === 'no_public_hit_observed' && (tmNeedsSampleOrVerification || visualPartialHits.length > 0))) &&
+    (sdrStatus === 'needs_sample_comparison' || sdrStatus === 'needs_verification' || visualPartialHits.length > 0 ||
+      (sdrStatus === 'no_public_hit_observed' && tmNeedsSampleOrVerification)) &&
     isPrescreenCompletedCleanly(sdrSec) &&
     tmClean
   ) {
@@ -397,16 +451,11 @@ export function resolveStage1QualitativeJudgments({
       evidence,
     };
   } else if (apr?.status === 'no_public_hit_observed' && isPrescreenCompletedCleanly(apr)) {
-    const nonRoutineOnly = fws.length === 0;
-    if (!nonRoutineOnly) {
-      for (const fw of fws) objectiveTags.push(`合规路径标签:${fw}`);
-    }
+    for (const fw of fws) objectiveTags.push(`合规路径标签:${fw}`);
     publicReq = {
-      anchor: nonRoutineOnly ? 2 : 1,
+      anchor: 2,
       prescreen_completed: true,
-      reason: nonRoutineOnly
-        ? (apr.summary || '普通非带电非食品现货，初查无特殊法规认证门槛。')
-        : `${apr.summary || '识别到适用常规合规路径（如 Lacey Act / 16 CFR 1262 / TSCA / 食品接触检测）且可常规办理。'}（初筛记 1/2 并挂合规标签）。`,
+      reason: apr.summary || '公开初查完成，已核对适用的强制认证与申报要求。',
       evidence,
     };
   } else {
@@ -425,6 +474,9 @@ export function resolveStage1QualitativeJudgments({
       specific_design_rights: specificRights,
       applicable_public_requirements: publicReq,
     },
+    awaiting_patent_views: (missingIds.length > 0 && patent_view_gaps.length > 0) || unclearFigures.length > 0 || uncertainGrants.length > 0,
+    patent_view_gaps: [...new Set([...(missingIds.length ? (patent_view_gaps.length ? patent_view_gaps : ['official_patent_views']) : []),
+      ...visualCompareList.flatMap(result => result.view_gaps ?? [])])],
     design_figures_rule_skipped: isPrescreenCompletedCleanly(sdrSec) && sdrStatus === 'no_public_hit_observed' && requiredIds.size === 0,
     objective_tags: [...new Set(objectiveTags)],
   };
@@ -757,68 +809,6 @@ export function buildEvergreen2027OffPeakEconomics({
   };
 }
 
-export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], { asOfDate = null } = {}) {
-  const byAsin = new Map();
-  const considerNode = (node) => {
-    if (!node || typeof node !== 'object' || hasEnvelopeFailureMarkers(node)) return;
-    const looksKeepa = Boolean(
-      node.keepa_trend ||
-      node.keepa ||
-      node.series ||
-      node.pkgDimensionsSize !== undefined ||
-      node.pkgWeightGram !== undefined,
-    );
-    if (!looksKeepa) return;
-    const parsed = parseSellerSpriteKeepaPayload(node, { as_of_date: asOfDate });
-    if (!parsed?.ok || !nonemptyStr(parsed.asin)) return;
-    const prev = byAsin.get(parsed.asin);
-    // Prefer full timestamped curves over undated curves, and curves over package-only snapshots,
-    // while preserving observed review_trajectory & package_snapshot across equal-ASIN receipts regardless of read order.
-    const rank = p => (p.status === 'parsed' ? (p.has_timestamps ? 3 : 2) : 1);
-    const priceRichness = p => (p.window_90d?.sampled_days ?? 0) * 1000 + (p.price_series?.price?.observed_count ?? 0);
-    const hasObservedReviews = p => p?.review_trajectory?.review_series_status === 'observed_values';
-    const reviewEventCount = p => Array.isArray(p?.review_trajectory?.events) ? p.review_trajectory.events.length : 0;
-    if (!prev) {
-      byAsin.set(parsed.asin, parsed);
-    } else {
-      const parsedWinsPrimary =
-        rank(parsed) > rank(prev) ||
-        (rank(parsed) === rank(prev) && priceRichness(parsed) >= priceRichness(prev));
-      const primary = parsedWinsPrimary ? parsed : prev;
-      const secondary = parsedWinsPrimary ? prev : parsed;
-      const keepSecondaryReviews =
-        hasObservedReviews(secondary) &&
-        (!hasObservedReviews(primary) || reviewEventCount(secondary) > reviewEventCount(primary));
-      const keepSecondaryPkg = !primary.package_snapshot && Boolean(secondary.package_snapshot);
-      byAsin.set(
-        parsed.asin,
-        (keepSecondaryReviews || keepSecondaryPkg)
-          ? {
-            ...primary,
-            ...(keepSecondaryReviews ? { review_trajectory: secondary.review_trajectory } : {}),
-            ...(keepSecondaryPkg ? { package_snapshot: secondary.package_snapshot } : {}),
-          }
-          : primary,
-      );
-    }
-  };
-  for (const entry of rawPayloads) {
-    const raw = entry?.payload ?? entry;
-    if (isFailedOrEmptyRawReceipt(raw)) continue;
-    const unwrapped = unwrapMcpEnvelope(raw);
-    if (!unwrapped || typeof unwrapped !== 'object' || isFailedUnwrappedBody(unwrapped)) continue;
-    considerNode(unwrapped);
-    if (unwrapped.data && typeof unwrapped.data === 'object') considerNode(unwrapped.data);
-    const items = Array.isArray(unwrapped.items)
-      ? unwrapped.items
-      : (Array.isArray(unwrapped.data?.items) ? unwrapped.data.items : null);
-    if (items) {
-      for (const it of items) considerNode(it);
-    }
-  }
-  return byAsin;
-}
-
 export function mergeKeepaReceiptIntoListingRow(row, parsedKeepa) {
   if (!row || typeof row !== 'object' || !parsedKeepa?.ok) return row;
   const merged = { ...row };
@@ -884,7 +874,7 @@ export function mergeKeepaReceiptIntoListingRow(row, parsedKeepa) {
 
 export function mergeKeepaPayloadsIntoPeerListings(listings = [], rawPayloads = [], { as_of_date = null } = {}) {
   if (!Array.isArray(listings) || listings.length === 0) return [];
-  const keepaByAsin = extractKeepaFactsByAsinFromPayloads(rawPayloads, { asOfDate: as_of_date });
+  const keepaByAsin = extractKeepaFactsByAsinFromPayloads(rawPayloads, { asOfDate: as_of_date, listings });
   if (keepaByAsin.size === 0) return listings.map(r => ({ ...r }));
   return listings.map(row => {
     const asin = typeof row?.asin === 'string' && row.asin.trim() ? row.asin.trim().toUpperCase() : null;
@@ -895,16 +885,20 @@ export function mergeKeepaPayloadsIntoPeerListings(listings = [], rawPayloads = 
 
 // Preserve age and the observed listing when history is missing. Only parsed
 // raw Keepa series may supply dates, medians or steadiness on a selection run.
-export function deriveSelectionPricing(listings, payloads, asOfDate, history = extractKeepaFactsByAsinFromPayloads(payloads, { asOfDate })) {
+export function deriveSelectionPricing(listings, payloads, asOfDate,
+  history = extractKeepaFactsByAsinFromPayloads(payloads, { asOfDate, listings }), marketObservationResult = null) {
   const peers = listings.map(row => {
+    const asin = row.asin?.toUpperCase();
+    const keepa = history.get(asin);
     const observed = { ...row };
     for (const name of Object.keys(observed)) {
       if (/^(?:keepa|historical_regular_price|series$|price_history)/.test(name)) delete observed[name];
     }
-    return mergeKeepaReceiptIntoListingRow(observed, history.get(row.asin?.toUpperCase()));
+    return mergeKeepaReceiptIntoListingRow(observed, keepa);
   });
   return { history, band: peers.length ? analyzeMainstreamPriceBand(peers, {
     ...(asOfDate ? { as_of_date: asOfDate } : {}), strict_mature_only: true, require_keepa_steady_evidence: true,
+    market_observation_result: marketObservationResult,
   }) : null };
 }
 
@@ -1066,12 +1060,16 @@ function pricesMatchWithHardBoundaries(observedUsd, declaredUsd, tol = 0.05) {
 
 function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
   candPayloads = [],
+  keepaByAsin,
   verifiedLowRegularPrice = null,
   extraVerifiedAsins = [],
   allowSyntheticIds = false,
   effectiveRev = 59,
-  fallbackAsOfDate = null,
+  asOfDate = null,
 } = {}) {
+  const pricesFor = asin => reconcileAsinPriceProvenance(candCatalog.get(asin) ?? [], {
+    asOfDate, keepaFacts: keepaByAsin.get(asin), newcomerMaxAgeDays: BUSINESS_THRESHOLDS.newcomer_max_age_days,
+  });
   const allCandAsins = extractAllCandidateAsins(cand);
   for (const extraAsin of extraVerifiedAsins) {
     if (nonemptyStr(extraAsin)) {
@@ -1113,11 +1111,7 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
         `Raw ASIN provenance violation on candidate "${cand.id}": target_variant_asin "${targetAsin}" is absent from candidate's verified structured receipts.`,
       );
     }
-    const candObsDateForRef = resolveCandidateReferenceAsOfDate(cand, fallbackAsOfDate);
-    const reconciledRef = reconcileAsinPriceProvenance(obsRecords, {
-      asOfDate: candObsDateForRef,
-      newcomerMaxAgeDays: BUSINESS_THRESHOLDS.newcomer_max_age_days,
-    });
+    const reconciledRef = pricesFor(targetAsin);
     const observedPrices = reconciledRef.observed_prices_usd;
     const listOnlyPrices = reconciledRef.list_prices_usd;
     const hasAnyPriceProvenance = observedPrices.length > 0 || listOnlyPrices.length > 0;
@@ -1149,9 +1143,8 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
         ? (candCatalog.get(targetAsinNorm) ?? []).map(r => r.category_root).filter(Boolean)
         : [],
     );
-    const candObsDate = resolveCandidateReferenceAsOfDate(cand, fallbackAsOfDate);
     const { quantilePrices, mainstreamMedians, rowFloorPrices } = extractQuantileSupportedPricesFromPayloads(candPayloads, {
-      asOfDate: candObsDate,
+      asOfDate,
       excludedAsins,
       targetCategoryRoots,
       strictMatureOnly: effectiveRev >= 59,
@@ -1179,11 +1172,7 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
     );
     const referencedPeerPrices = [
       ...new Set(
-        [...referencedComparableAsins]
-          .flatMap(a => reconcileAsinPriceProvenance(candCatalog.get(a) ?? [], {
-            asOfDate: candObsDate,
-            newcomerMaxAgeDays: BUSINESS_THRESHOLDS.newcomer_max_age_days,
-          }).observed_prices_usd),
+        [...referencedComparableAsins].flatMap(asin => pricesFor(asin).observed_prices_usd),
       ),
     ];
     const allowedScenarioPrices = [...new Set([...referencedPeerPrices, ...quantilePrices])];
@@ -1299,10 +1288,7 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
             `Scenario price provenance violation on candidate "${cand.id}": scenario "${sc?.id ?? 'unknown'}" target_variant_asin "${scenTargetAsin}" belongs to category [${scenCats.join(', ')}], disjoint from candidate category [${[...targetCategoryRoots].join(', ')}].`,
           );
         }
-        const reconciledScen = reconcileAsinPriceProvenance(scenRecs, {
-          asOfDate: candObsDate,
-          newcomerMaxAgeDays: BUSINESS_THRESHOLDS.newcomer_max_age_days,
-        });
+        const reconciledScen = pricesFor(scenTargetAsin);
         const scenObsPrices = reconciledScen.observed_prices_usd;
         const scenListPrices = reconciledScen.list_prices_usd;
         if (!scenObsPrices.some(p => pricesMatchWithHardBoundaries(p, effectiveScPrice))) {
@@ -1373,7 +1359,8 @@ function enforceCandidateContainerMatrixAndDbParity(cand, {
   let expiredIsolatedReason = null;
 
   for (const container of containers) {
-    const scens = container.scenarios;
+    const scens = container.scenarios.filter(sc => !(sc?.coherent === false && !sc.cost_ledger && !sc.quote_id && !sc.price_anchor));
+    if (!scens.length) continue;
     const obsPrices = [...new Set(scens.map(readScenarioPrice).filter(finite))];
     if (dbDeclaredPrices.length > 0) {
       const missingDbPrices = dbDeclaredPrices.filter(dp => !obsPrices.some(op => Math.abs(op - dp) <= 0.02));
@@ -1605,6 +1592,7 @@ export function ingestTrialSpecification(spec, profile, {
   allowSyntheticWithoutReceipts = false,
   ledgerDbPath = null,
   selectionStore = null,
+  receiptLedger = selectionStore,
   selectionById = null,
   score = true,
 } = {}) {
@@ -1640,7 +1628,7 @@ export function ingestTrialSpecification(spec, profile, {
   const verifiedReceiptSha256s = {};
   const rawPayloadByResolvedPath = new Map();
   const rawPayloads = rawFiles.map(fp => {
-    const absPath = resolve(baseDir, String(fp));
+    const absPath = resolveReceiptFile(baseDir, String(fp));
     const rawBytes = readFileSync(absPath);
     const rawFileSha = sha256Hex(rawBytes);
     const parsedPayload = parseMcpReceiptText(rawBytes.toString('utf8'), fp);
@@ -1673,6 +1661,21 @@ export function ingestTrialSpecification(spec, profile, {
 
   const resolvedLedgerDb = ledgerDbPath ?? (nonemptyStr(specLedgerDbField) ? resolve(baseDir, String(specLedgerDbField)) : null);
   const dbFormConstraintsById = new Map();
+  const restrictionRequests = new Map();
+  const bindRestrictionRequest = (digest, params, tool) => {
+    if (!digest || (params?.endpoint ?? tool) !== 'listingsRestrictions_getListingsRestrictions') return;
+    const { asin, conditionType } = listingRestrictionRequestScope(params);
+    if (!nonemptyStr(asin)) return;
+    if (!restrictionRequests.has(digest)) restrictionRequests.set(digest, []);
+    restrictionRequests.get(digest).push({ asin: asin.trim().toUpperCase(), conditionType });
+  };
+  for (const source of spec.discovery_source_receipts ?? []) {
+    if (source.provider !== 'sp_api' || (source.marketplace && source.marketplace !== 'US') || !source.raw_artifact_path) continue;
+    const original = rawPayloadByResolvedPath.get(resolveReceiptFile(baseDir, source.raw_artifact_path));
+    if (original && original.source_sha256 === source.payload_sha256) {
+      bindRestrictionRequest(original.source_sha256, source.params, source.tool_name);
+    }
+  }
   const unmatchedLedgerReceiptFiles = [];
   if (resolvedLedgerDb || selectionStore) {
     if (!selectionStore && !existsSync(resolvedLedgerDb)) {
@@ -1685,8 +1688,14 @@ export function ingestTrialSpecification(spec, profile, {
           "SELECT payload_sha256, raw_artifact_path FROM api_request_ledger WHERE status = 'completed'",
         ).all();
         const completedHashes = new Set(completedRows.map(r => r.payload_sha256).filter(Boolean));
+        const restrictions = (receiptLedger ?? roStore).db.prepare(
+          "SELECT payload_sha256, normalized_params_json, canonical_tool FROM api_request_ledger WHERE provider='sp_api' AND marketplace='US' AND status='completed'",
+        ).all();
+        for (const row of restrictions) {
+          bindRestrictionRequest(row.payload_sha256, JSON.parse(row.normalized_params_json), row.canonical_tool);
+        }
         for (const fp of rawFiles) {
-          const absPath = resolve(baseDir, String(fp));
+          const absPath = resolveReceiptFile(baseDir, String(fp));
           const item = rawPayloadByResolvedPath.get(absPath);
           const matched = completedHashes.has(item.canonical_payload_sha256) || completedHashes.has(item.source_sha256);
           verifiedReceiptSha256s[String(fp)].ledger_provenance_verified = matched;
@@ -1714,7 +1723,8 @@ export function ingestTrialSpecification(spec, profile, {
             if (g1aFxs.length > 0) declaredFxCnyPerUsd = g1aFxs[0];
           }
         } catch { /* ignore malformed json */ }
-        const candAsOf = resolveCandidateReferenceAsOfDate(rawCand, entry?.as_of_date ?? spec.as_of_date ?? null) ??
+        const candAsOf = (selectionById?.has(cid) ? rawCand.card_as_of_date : null) ??
+          resolveCandidateReferenceAsOfDate(rawCand, entry?.as_of_date ?? spec.as_of_date ?? null) ??
           new Date().toISOString().slice(0, 10);
         const allVerifiedQuotesForSpec = roStore.getQuotesForForm(cid)
           .filter(q => q.quote_status === 'verified' && q.spec_version === dbForm.spec_version);
@@ -1753,6 +1763,12 @@ export function ingestTrialSpecification(spec, profile, {
   }
 
   const globalCatalog = extractVerifiedAsinCatalogFromRawPayloads(rawPayloads);
+  const publishedRules = rawPayloads.map(item => unwrapMcpEnvelope(item.payload))
+    .filter(original => original?.ok === true && original.command === 'rate-lookup' &&
+      original.mode === 'verified_rule_registered' && original.rule?.sp_api_verified === true && original.rule.referral_schedule)
+    .map(original => validateAndComputeOutOfTableRule2027(original.rule).rule)
+    .sort((a, b) => b.effective_from.localeCompare(a.effective_from));
+  const referralRules = Map.groupBy(publishedRules, rule => canonicalFeeCategory(rule.fee_category));
   const perCandidateVerifiedAsinCounts = {};
   const unverifiedUiQuoteCandidateIds = new Set();
   const isolatedCandidates = [];
@@ -1764,7 +1780,7 @@ export function ingestTrialSpecification(spec, profile, {
       !/(?:provenance|disagrees|conflicts|mismatch|smuggl|ui_readback|Cartesian|omitted|excluded_different_task|disjoint|Duplicate|unknown or expired quote_id|failed category_demand_report)/i.test(msg);
   };
 
-  const applySpApiCalibrationToScenario = (sc, spCal, rawFeesForLookup = null) => {
+  const applySpApiCalibrationToScenario = (sc, spCal, referralRules, ownWhiteLabel) => {
     if (!sc || typeof sc !== 'object' || !sc.cost_ledger || typeof sc.cost_ledger !== 'object') return;
     const isFactoryPkg = sc.package_source === 'factory_quote';
     const ledger = sc.cost_ledger;
@@ -1775,33 +1791,23 @@ export function ingestTrialSpecification(spec, profile, {
     if (!finite(netP) || netP <= 0) return;
 
     let mutated = false;
-    let effectiveFeeCal = spCal?.fee_calibration ?? null;
-    const initialCalBasePrice = finite(effectiveFeeCal?.total_price_usd)
-      ? effectiveFeeCal.total_price_usd
-      : effectiveFeeCal?.listing_price_usd;
-    if (rawFeesForLookup && (!effectiveFeeCal || !finite(initialCalBasePrice) || Math.round(netP * 100) !== Math.round(initialCalBasePrice * 100))) {
-      try {
-        const perScCal = extractSpApiFinalistCalibration({
-          asin: spCal?.asin ?? null,
-          price_usd: netP,
-          feesEstimateRaw: rawFeesForLookup,
-        });
-        if (perScCal.fee_calibration_status === 'verified' && perScCal.fee_calibration) {
-          effectiveFeeCal = perScCal.fee_calibration;
-        }
-      } catch { /* ignore */ }
-    }
-    const refFrac = effectiveFeeCal?.referral_fraction;
-    const calPrice = finite(effectiveFeeCal?.total_price_usd)
-      ? effectiveFeeCal.total_price_usd
-      : effectiveFeeCal?.listing_price_usd;
-    const priceMatchesCalibratedTier = !finite(calPrice) || Math.round(netP * 100) === Math.round(calPrice * 100);
-    if (finite(refFrac) && refFrac > 0 && refFrac < 1 && priceMatchesCalibratedTier) {
+    const referral = categoryReferralAtPrice(spCal, referralRules, netP, ledger.fee_context?.sales, ledger.fee_category, ownWhiteLabel);
+    const refFrac = referral?.fraction;
+    if (referral?.pending) {
+      ledger.referral_terms = { ...ledger.referral_terms, referral_fraction: null };
+      for (const line of lines.filter(row => row.id === 'referral' || row.id === 'collection')) {
+        line.status = 'pending';
+        line.amount_usd = null;
+        line.basis = '已观察到不同档位佣金，尚缺本售价的官方费率。';
+      }
+      mutated = true;
+    } else if (finite(refFrac) && refFrac > 0 && refFrac < 1) {
       ledger.referral_terms = {
         refund_admin_fraction: 0.20,
         refund_admin_cap_usd: 5.00,
         minimum_referral_usd: 0.30,
         ...(ledger.referral_terms ?? {}),
+        ...(referral.minimum != null ? { minimum_referral_usd: referral.minimum } : {}),
         referral_fraction: refFrac,
       };
       const refLine = lines.find(l => l?.id === 'referral');
@@ -1812,12 +1818,14 @@ export function ingestTrialSpecification(spec, profile, {
           refund_fraction: finite(ledger.refund_fraction) ? ledger.refund_fraction : 0,
         });
         refLine.amount_usd = netRef.net_usd;
+        refLine.basis = `${Number((refFrac * 100).toFixed(4))}% 已核类目佣金，扣退款返还并计退款管理费。`;
         mutated = true;
       }
     }
 
     const officialPkg = !isFactoryPkg ? spCal?.official_pkg : null;
     if (officialPkg && typeof officialPkg === 'object') {
+      sc.package_source = 'sp_api_catalog';
       ledger.pkg = { ...officialPkg };
       if (Array.isArray(ledger.packages) && ledger.fee_context?.package_ref) {
         for (let pi = 0; pi < ledger.packages.length; pi++) {
@@ -2064,13 +2072,15 @@ export function ingestTrialSpecification(spec, profile, {
       }
       try {
         const recalc = calculateEconomics(ledger, { requireFeeBasis: false, profileRevision: effectiveRev });
-        if (recalc.margin !== null && sc.margin && typeof sc.margin === 'object') {
+        if (sc.calculation) sc.calculation = recalc;
+        if (sc.margin && typeof sc.margin === 'object') {
           sc.margin = { ...sc.margin, value: recalc.margin };
         }
-        if (recalc.contribution_usd !== null && sc.contribution_usd && typeof sc.contribution_usd === 'object') {
+        if (sc.contribution_usd && typeof sc.contribution_usd === 'object') {
           sc.contribution_usd = { ...sc.contribution_usd, value: recalc.contribution_usd };
         }
       } catch {
+        delete sc.calculation;
         delete sc.margin;
         delete sc.contribution_usd;
       }
@@ -2081,10 +2091,16 @@ export function ingestTrialSpecification(spec, profile, {
     const cand = structuredClone(entry.candidate ?? entry);
     if (!nonemptyStr(cand?.id)) throw new TypeError(`Candidate #${idx + 1} requires a nonempty id.`);
     const storedConstraints = dbFormConstraintsById.get(cand.id) ?? null;
-    const proof = selectionById?.get(cand.id) ?? (entry.selection_evidence
+    const savedProof = selectionById?.get(cand.id);
+    const entryCandPayloads = entry.raw_receipt_files?.length
+      ? entry.raw_receipt_files.map(file => rawPayloadByResolvedPath.get(resolveReceiptFile(baseDir, file))).filter(Boolean)
+      : ((savedProof || entry.selection_evidence) && rawCandidateEntries.length > 1 ? [] : rawPayloads);
+    const entryAsOfDate = savedProof ? cand.card_as_of_date
+      : resolveCandidateReferenceAsOfDate(cand, entry.as_of_date ?? spec.as_of_date ?? null);
+    const proof = savedProof ?? (entry.selection_evidence
       ? readSelectionEvidence(entry, storedConstraints?.dbFormSpec ?? entry.form ?? {
         form_id: cand.id, spec_version: cand.spec_version ?? 1, spec_sha256: cand.spec_sha256,
-      }, baseDir) : null);
+      }, baseDir, entryAsOfDate ?? undefined, null, receiptLedger, { payloads: entryCandPayloads }) : null);
     const dbConstraints = storedConstraints && proof ? { ...storedConstraints } : storedConstraints;
     if (proof) {
       if (dbConstraints) {
@@ -2094,18 +2110,27 @@ export function ingestTrialSpecification(spec, profile, {
       }
       delete cand.selection_evidence;
       delete cand.price_band_analysis;
+      delete cand.market_observation;
       delete cand.sp_api_calibration;
       assertNoVisuallyExcludedScenarios(cand, entry, proof.peers.excluded);
       const pagination = proof.demand.pagination_stopped_at_tail_floor === true;
       cand.selection_checks = { ...cand.selection_checks, main_entry: Boolean(proof.main), pagination, visual_peers: proof.peers.complete };
+      cand.selection_checks.target_leaf_node = proof.leafPath.at(-1) ?? null;
+      cand.selection_checks.peer_leaf_node = proof.peerLeafPath?.at(-1) ?? null;
+      cand.selection_checks.complete_leaf_count = proof.complete_leaf_count;
+      cand.selection_checks.category_return_source = proof.categoryReturn ?? null;
+      cand.newcomer_cohort = proof.cohort;
       if (proof.q31 !== null) cand.selection_checks.q31_leaf_page = proof.q31;
-      if (proof.q31 === false) {
-        cand.newcomer_cohort.query_complete = false;
-        cand.newcomer_cohort.reason = 'Q31 小类前 100 名单页、样本身份或月销量未核实。';
-      }
       cand.metrics = { ...cand.metrics, purchase_demand_scale: proof.main && proof.peers.complete
         ? proof.demand : { ...proof.demand, value: null, supported: false, coverage_supported: false,
           reason: '主买词或同款视觉回执待补。' } };
+      if (selectionById) {
+        cand.metrics.low_return_preference = { value: proof.observedReturn, unit: 'fraction',
+          category: proof.leafPath.at(-1) ?? null, applicable: Boolean(proof.categoryReturn),
+          period: proof.categoryReturn?.period != null ? String(proof.categoryReturn.period) : 'as observed on ' + cand.card_as_of_date,
+          evidence: proof.categoryReturn ? [proof.categoryReturn.source_id] : [],
+          source_field: proof.categoryReturn?.source_field ?? null, fallback_label: proof.categoryReturn?.tag ?? null };
+      }
       cand.bids = proof.bids;
     }
 
@@ -2248,6 +2273,7 @@ export function ingestTrialSpecification(spec, profile, {
         cand.judgments = { ...cand.judgments, specific_design_rights: qual.judgments.specific_design_rights };
       }
       cand.design_figures_rule_skipped = qual.design_figures_rule_skipped;
+      cand.patent_view_gaps = qual.patent_view_gaps;
       if (qual.objective_tags.length > 0) {
         cand.presentation = {
           ...(cand.presentation ?? {}),
@@ -2267,7 +2293,7 @@ export function ingestTrialSpecification(spec, profile, {
       }
     }
 
-    if (entry.monthly_archive_market_raw) {
+    if (!proof && entry.monthly_archive_market_raw) {
       try {
         cand.market = {
           ...(cand.market ?? {}),
@@ -2281,14 +2307,8 @@ export function ingestTrialSpecification(spec, profile, {
       }
     }
 
-    const entryCandPayloads = rawPayloads.length > 0
-      ? (Array.isArray(entry.raw_receipt_files) && entry.raw_receipt_files.length > 0
-        ? entry.raw_receipt_files.map(fp => rawPayloadByResolvedPath.get(resolve(baseDir, String(fp)))).filter(Boolean)
-        : (proof && rawCandidateEntries.length > 1 ? [] : rawPayloads))
-      : [];
-    const entryAsOfDate = resolveCandidateReferenceAsOfDate(cand, entry?.as_of_date ?? spec.as_of_date ?? null);
-    const entryKeepaByAsin = proof?.pricing?.history ?? (entryCandPayloads.length > 0
-      ? extractKeepaFactsByAsinFromPayloads(entryCandPayloads, { asOfDate: entryAsOfDate })
+    const entryKeepaByAsin = proof?.pricing?.history ?? proof?.keepaHistory ?? (entryCandPayloads.length > 0
+      ? extractKeepaFactsByAsinFromPayloads(entryCandPayloads, { asOfDate: entryAsOfDate, listings: proof?.listings })
       : new Map());
     if (entryKeepaByAsin.size > 0) {
       const keepaPeerFacts = {};
@@ -2365,7 +2385,8 @@ export function ingestTrialSpecification(spec, profile, {
       }
     }
     if (proof) {
-      proof.pricing ??= deriveSelectionPricing(proof.listings, entryCandPayloads, entryAsOfDate, entryKeepaByAsin);
+      proof.pricing ??= deriveSelectionPricing(proof.listings, entryCandPayloads, entryAsOfDate, entryKeepaByAsin, proof.marketObservationResult);
+      if (proof.marketObservationResult) cand.market_observation = proof.marketObservationResult;
       if (proof.pricing.band) cand.price_band_analysis = proof.pricing.band;
       deriveSelectionReference(cand, proof, entry.form?.target_child_asin ?? entry.sp_api_calibration_inputs?.asin);
     } else if (Array.isArray(entry.peer_listings) && entry.peer_listings.length > 0) {
@@ -2378,14 +2399,18 @@ export function ingestTrialSpecification(spec, profile, {
         require_keepa_steady_evidence: true,
       });
     }
-    const targetVariantAsin = nonemptyStr(entry.sp_api_calibration_inputs?.asin)
-      ? entry.sp_api_calibration_inputs.asin.trim().toUpperCase()
-      : (nonemptyStr(cand?.screening?.reference_price_usd?.target_variant_asin)
-        ? cand.screening.reference_price_usd.target_variant_asin.trim().toUpperCase()
-        : null);
+    const declaredSp = entry.sp_api_calibration_inputs;
+    const declaredAsin = String(declaredSp?.asin ?? '').trim().toUpperCase();
+    const cardAsin = String(entry.form?.target_child_asin ?? cand.screening?.reference_price_usd?.target_variant_asin ?? '').trim().toUpperCase();
+    const targetVariantAsin = ASIN_EXACT_RE.test(cardAsin) ? cardAsin : declaredAsin || cardAsin || null;
+    const declaredForTarget = Boolean(declaredAsin && declaredAsin === targetVariantAsin);
     const autoSpCatalogNodes = [];
-    const autoSpFeesCandidates = [];
+    const autoSpFeeRows = [];
     const matchedRestrictions = [];
+    const declaredRestriction = declaredForTarget && declaredSp.restrictionsRaw ? unwrapMcpEnvelope(declaredSp.restrictionsRaw) : null;
+    const declaredRestrictionKey = declaredRestriction ? canonicalJson(declaredRestriction) : null;
+    let sawDeclaredRestriction = false;
+    let declaredRestrictionBoundElsewhere = false;
     const findSpApiErrorsDeep = (obj, depth = 0) => {
       if (!obj || typeof obj !== 'object' || depth > 5) return null;
       if (Array.isArray(obj.errors) && obj.errors.length > 0 &&
@@ -2438,15 +2463,24 @@ export function ingestTrialSpecification(spec, profile, {
           );
           if (candidateCatNodes.length > 0) autoSpCatalogNodes.push(...candidateCatNodes);
           const fees = isBundle ? unwrapMcpEnvelope(unw.feesEstimateRaw) : unw;
-          const isNativeFeesArray = Array.isArray(fees) && fees.some(x => x?.FeesEstimateResult || x?.FeesEstimateIdentifier || x?.FeesEstimate);
-          if (isNativeFeesArray || fees?.fees_estimates?.length || fees?.FeesEstimateResult || fees?.FeesEstimateResultList ||
-              fees?.payload?.FeesEstimateResult || fees?.payload?.FeesEstimateResultList) {
-            autoSpFeesCandidates.push(fees);
+          for (const row of spApiFeeEstimateRows(fees)) {
+            const identifier = row.FeesEstimateIdentifier ?? row.feesEstimateIdentifier;
+            if (identifier && (!identifier.IdType || identifier.IdType.toUpperCase() === 'ASIN') &&
+                (String(identifier.IdValue ?? '').trim().toUpperCase() === targetVariantAsin || (isBundle && !identifier.IdValue))) {
+              autoSpFeeRows.push({ row, body: fees, source: item });
+            }
           }
           const rest = isBundle ? unwrapMcpEnvelope(unw.restrictionsRaw) : unw;
-          if ((Array.isArray(rest?.restrictions) || Array.isArray(rest?.listings_restrictions) || (isBundle && Array.isArray(rest))) &&
-              (!nonemptyStr(rest.asin) || rest.asin.trim().toUpperCase() === targetVariantAsin)) {
-            matchedRestrictions.push(rest);
+          if (Array.isArray(rest?.restrictions) || Array.isArray(rest?.listings_restrictions) || (isBundle && Array.isArray(rest))) {
+            const isDeclared = declaredRestrictionKey !== null && canonicalJson(rest) === declaredRestrictionKey;
+            sawDeclaredRestriction ||= isDeclared;
+            const requests = [...(restrictionRequests.get(item.canonical_payload_sha256) ?? []),
+              ...(restrictionRequests.get(item.source_sha256) ?? [])];
+            const match = newListingRestrictionRows(rest, { asin: targetVariantAsin,
+              marketplaceId: declaredSp?.marketplace_id, bound: isBundle || isDeclared, requests,
+              conditionType: isBundle ? unw.conditionType : isDeclared ? declaredSp.conditionType : null });
+            if (match.status === 'verified') matchedRestrictions.push(match.rows);
+            else if (isDeclared && match.status === 'request_asin_conflict') declaredRestrictionBoundElsewhere = true;
           }
         }
       }
@@ -2454,60 +2488,21 @@ export function ingestTrialSpecification(spec, profile, {
     const autoSpCatalogRaw = autoSpCatalogNodes.length === 0
       ? null
       : (autoSpCatalogNodes.length === 1 ? autoSpCatalogNodes[0] : { items: autoSpCatalogNodes });
-    const autoSpRestrictionsRaw = matchedRestrictions.length > 1
-      ? { restrictions: matchedRestrictions.flatMap(body => body.restrictions ?? body.listings_restrictions ?? body) }
-      : matchedRestrictions[0];
-    const autoSpFeesRaw = autoSpFeesCandidates.length === 0
-      ? null
-      : (autoSpFeesCandidates.length === 1
-        ? autoSpFeesCandidates[0]
-        : {
-            FeesEstimateResultList: autoSpFeesCandidates.flatMap(fp => {
-              const u = unwrapMcpEnvelope(fp);
-              if (Array.isArray(u)) return u;
-              if (Array.isArray(u?.FeesEstimateResultList)) return u.FeesEstimateResultList;
-              if (Array.isArray(u?.payload?.FeesEstimateResultList)) return u.payload.FeesEstimateResultList;
-              if (Array.isArray(u?.fees_estimates)) {
-                const mkt = nonemptyStr(u.marketplace_id) ? u.marketplace_id.trim() : 'ATVPDKIKX0DER';
-                return u.fees_estimates.filter(r => r && typeof r === 'object').map(r => ({
-                  Status: 'Success',
-                  FeesEstimateIdentifier: {
-                    MarketplaceId: nonemptyStr(r.marketplace_id) ? r.marketplace_id.trim() : mkt,
-                    IdType: 'ASIN',
-                    ...(nonemptyStr(r.reference_asin ?? r.asin) ? { IdValue: String(r.reference_asin ?? r.asin).trim().toUpperCase() } : {}),
-                    IsAmazonFulfilled: r.is_amazon_fulfilled !== false,
-                    ...(finite(r.price_usd) ? { PriceToEstimateFees: { ListingPrice: { CurrencyCode: 'USD', Amount: r.price_usd } } } : {}),
-                  },
-                  FeesEstimate: {
-                    ...(finite(r.total_fees_usd) ? { TotalFeesEstimate: { CurrencyCode: 'USD', Amount: r.total_fees_usd } } : {}),
-                    FeeDetailList: [
-                      ...(finite(r.referral_fee_usd) ? [{ FeeType: 'ReferralFee', FinalFee: { CurrencyCode: 'USD', Amount: r.referral_fee_usd } }] : []),
-                      ...(finite(r.fba_pick_and_pack_usd ?? r.fba_fee_usd) ? [{ FeeType: 'FBAFees', FinalFee: { CurrencyCode: 'USD', Amount: r.fba_pick_and_pack_usd ?? r.fba_fee_usd } }] : []),
-                    ],
-                  },
-                }));
-              }
-              return [u?.FeesEstimateResult ?? u?.payload?.FeesEstimateResult ?? u];
-            }),
-          });
-    const mergedSpInputs = (entry.sp_api_calibration_inputs && typeof entry.sp_api_calibration_inputs === 'object')
-      ? {
-          asin: targetVariantAsin,
-          price_usd: cand?.screening?.reference_price_usd?.value ?? null,
-          ...(autoSpCatalogRaw ? { catalogItemRaw: autoSpCatalogRaw } : {}),
-          ...(autoSpFeesRaw ? { feesEstimateRaw: autoSpFeesRaw } : {}),
-          ...(autoSpRestrictionsRaw ? { restrictionsRaw: autoSpRestrictionsRaw } : {}),
-          ...entry.sp_api_calibration_inputs,
-        }
-      : ((autoSpCatalogRaw || autoSpFeesRaw || autoSpRestrictionsRaw)
-        ? {
-            asin: targetVariantAsin,
-            price_usd: cand?.screening?.reference_price_usd?.value ?? null,
-            catalogItemRaw: autoSpCatalogRaw,
-            feesEstimateRaw: autoSpFeesRaw,
-            restrictionsRaw: autoSpRestrictionsRaw,
-          }
-        : null);
+    const autoSpRestrictionsRaw = matchedRestrictions.length ? { restrictions: matchedRestrictions.flat() } : null;
+    if (!autoSpRestrictionsRaw && declaredRestrictionBoundElsewhere) {
+      throw new TypeError('SP-API listingsRestrictions request ASIN conflicts with the candidate ASIN.');
+    }
+    const activeFees = activeFeeRecords(autoSpFeeRows, proof?.feeAmendments ?? [], baseDir);
+    const autoSpFeesRaw = activeFees.length ? { FeesEstimateResultList: activeFees.map(record => record.row) } : null;
+    const mergedSpInputs = declaredSp || autoSpCatalogRaw || autoSpFeesRaw || autoSpRestrictionsRaw ? {
+      ...declaredSp,
+      asin: targetVariantAsin,
+      price_usd: declaredSp?.price_usd ?? cand.screening?.reference_price_usd?.value ?? null,
+      catalogItemRaw: autoSpCatalogRaw ?? declaredSp?.catalogItemRaw,
+      feesEstimateRaw: autoSpFeesRaw ?? declaredSp?.feesEstimateRaw,
+      restrictionsRaw: autoSpRestrictionsRaw ?? (!sawDeclaredRestriction && declaredForTarget ? declaredSp.restrictionsRaw : null),
+      conditionType: autoSpRestrictionsRaw ? null : declaredSp?.conditionType,
+    } : null;
 
     const wantsEvergreen2027 = effectiveRev >= 59 && Boolean(
       entry.evergreen_2027 ||
@@ -2533,6 +2528,9 @@ export function ingestTrialSpecification(spec, profile, {
         isolatedCandidates.push({ candidate_id: cand.id, reason });
       }
       if (spCal) {
+        if (proof && activeFees.length) {
+          spCal.fee_receipt_sha256s = [...new Set(activeFees.map(record => record.source.canonical_payload_sha256))];
+        }
         cand.sp_api_calibration = spCal;
       if (spCal.package_calibration_status && spCal.package_calibration_status !== 'verified') {
         const gapNote = `SP-API 终审校准缺口：缺少 ${spCal.asin ?? '目标对标'} 的 CatalogItems 官方包装尺寸／重量（${spCal.package_calibration_status}），当前未完成官方包规校准。`;
@@ -2566,33 +2564,33 @@ export function ingestTrialSpecification(spec, profile, {
       }
 
       if (spCal.official_pkg || spCal.fee_calibration?.referral_fraction || mergedSpInputs.feesEstimateRaw) {
-        const rawFeesForLookup = mergedSpInputs.feesEstimateRaw ?? null;
+        const ownWhiteLabel = (entry.target_is_own_white_label ?? cand.target_is_own_white_label ?? mergedSpInputs.target_is_own_white_label) !== false;
         for (const builderObj of [activeEvergreen2027, activePairedSeasonal]) {
           if (!builderObj) continue;
-          if (spCal.official_pkg) {
+          const bScens = Array.isArray(builderObj.off_peak_scenarios) ? builderObj.off_peak_scenarios : builderObj.scenarios;
+          if (spCal.official_pkg && !bScens?.some(sc => sc.package_source === 'factory_quote')) {
             builderObj.cubic_feet_per_unit = Number(
               ((spCal.official_pkg.length_in * spCal.official_pkg.width_in * spCal.official_pkg.height_in) / 1728).toFixed(6),
             );
             const offTier = spCal.local_2027_off_peak_fulfillment?.size_tier ?? classifySizeTier2027(spCal.official_pkg)?.size_tier;
             if (offTier) builderObj.size_tier = offTier;
           }
-          const bScens = Array.isArray(builderObj.off_peak_scenarios) ? builderObj.off_peak_scenarios : builderObj.scenarios;
           if (Array.isArray(bScens)) {
             for (const sc of bScens) {
-              applySpApiCalibrationToScenario(sc, spCal, rawFeesForLookup);
+              applySpApiCalibrationToScenario(sc, spCal, referralRules, ownWhiteLabel);
             }
           }
         }
         if (Array.isArray(cand?.economics?.scenarios)) {
           for (const sc of cand.economics.scenarios) {
-            applySpApiCalibrationToScenario(sc, spCal, rawFeesForLookup);
+            applySpApiCalibrationToScenario(sc, spCal, referralRules, ownWhiteLabel);
           }
         }
         if (Array.isArray(cand?.economics?.operating_periods)) {
           for (const op of cand.economics.operating_periods) {
             if (Array.isArray(op?.scenarios)) {
               for (const sc of op.scenarios) {
-                applySpApiCalibrationToScenario(sc, spCal, rawFeesForLookup);
+                applySpApiCalibrationToScenario(sc, spCal, referralRules, ownWhiteLabel);
               }
             }
           }
@@ -2709,7 +2707,7 @@ export function ingestTrialSpecification(spec, profile, {
     if (parityCheck.isolatedReason) {
       isolatedCandidates.push({ candidate_id: cand.id, reason: parityCheck.isolatedReason });
     }
-    const expectedReturn = effectiveRev >= 59 ? (proof?.observedReturn ?? observedCategoryReturn(cand, entryCandPayloads)) : null;
+    const expectedReturn = effectiveRev >= 59 ? (proof ? proof.observedReturn ?? null : observedCategoryReturn(cand, entryCandPayloads)) : null;
     if (proof) {
       if (proof.pendingBuilders?.length) {
         const period = cand.economics.scenarios ? cand.economics : cand.economics.operating_periods[0];
@@ -2723,7 +2721,7 @@ export function ingestTrialSpecification(spec, profile, {
       let candPayloads = rawPayloads;
       if (Array.isArray(entry.raw_receipt_files) && entry.raw_receipt_files.length > 0) {
         candPayloads = entry.raw_receipt_files.map(fp => {
-          const absPath = resolve(baseDir, String(fp));
+          const absPath = resolveReceiptFile(baseDir, String(fp));
           const found = rawPayloadByResolvedPath.get(absPath);
           if (!found) {
             throw new TypeError(
@@ -2753,7 +2751,7 @@ export function ingestTrialSpecification(spec, profile, {
             extraVerifiedAsins: entry.verified_asins ?? [],
             allowSyntheticIds: allowSynthetic,
             effectiveRev,
-            fallbackAsOfDate: entry?.as_of_date ?? spec.as_of_date ?? null,
+            asOfDate: entryAsOfDate, keepaByAsin: entryKeepaByAsin,
           });
       if (expectedReturn !== null) {
         const suppliedPref = cand?.metrics?.low_return_preference?.value;

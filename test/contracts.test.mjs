@@ -1,6 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assertNoRawPii, detectRawPii, sanitizeDiagnosticText } from '../src/contracts.mjs';
+import { assertNoRawPii, detectRawPii, sanitizeDiagnosticText, scrubLocalUserPaths } from '../src/contracts.mjs';
+
+test('numeric browse-node paths can identify leaf coverage while phone fields and free text stay protected', () => {
+  const digits = ['176', '1234', '5678'].join('');
+  const path = '201:302:' + digits;
+  const audit = { coverage_audit: { leaf_categories: { [path]: 2 }, category_counts: { [path]: 3 } } };
+  assert.doesNotThrow(() => assertNoRawPii(audit));
+  assert.doesNotThrow(() => assertNoRawPii(JSON.stringify(audit)));
+  for (const contact of [{ [digits]: 2 }, { phone: path }, { note: digits }, { note: 'Call ' + path },
+    { supplier_contact: { ['86:' + digits]: 'call' } }, { misc: { [path]: 1 } }, { misc: path }]) {
+    assert.throws(() => assertNoRawPii(contact), /unredacted PII/);
+  }
+});
 
 test('OpenAI resource identifiers survive redaction while a phone in the same message is masked', () => {
   const phone = ['138', '1234', '5678'].join('');
@@ -46,4 +58,49 @@ test('Chinese address evidence redacts the whole contiguous building and unit nu
     assert.equal(detectRawPii(scrubbed), null);
   }
   assert.equal(detectRawPii('广东深圳'), null);
+});
+
+test('scrubLocalUserPaths and sanitizeDiagnosticText redact Windows forward/backslash and POSIX user paths cleanly', () => {
+  const winForward = 'C:/Users/alice/.gemini/antigravity/brain/session-1/browser_sandbox/outputs/step_1184.json';
+  const winBack = 'C:\\Users\\alice\\AppData\\Local\\Temp\\step_1.json';
+  const posixPath = '/Users/alice/.codex/sessions/review.json';
+  const homePath = '/home/ubuntu/work/step_2.json';
+  const fileUri = 'file:///C:/Users/alice/Desktop/snap.png';
+  const dataUri = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+  for (const rawPath of [winForward, winBack, posixPath, homePath, fileUri]) {
+    assert.notEqual(detectRawPii(rawPath), null, rawPath);
+    const diag = sanitizeDiagnosticText(rawPath);
+    assert.match(diag, /^\[REDACTED_PATH:[0-9a-f]+\]$/, rawPath);
+    assert.equal(detectRawPii(diag), null, rawPath);
+  }
+
+  const scrubbed = scrubLocalUserPaths({
+    answers: [{ evidence_ids: ['ev-peer-01', winForward, winBack, posixPath, homePath, fileUri] }],
+    image_data_uri: dataUri,
+    source_url: 'https://www.amazon.com/dp/B000000001',
+    note: '广东深圳 100套裸货价',
+  });
+  assert.deepEqual(scrubbed.answers[0].evidence_ids,
+    ['ev-peer-01', ...[winForward, winBack, posixPath, homePath, fileUri].map(path => scrubLocalUserPaths(path))]);
+  assert.equal(scrubbed.image_data_uri, dataUri);
+  assert.equal(scrubbed.source_url, 'https://www.amazon.com/dp/B000000001');
+  assert.equal(scrubbed.note, '广东深圳 100套裸货价');
+  assert.doesNotThrow(() => assertNoRawPii(scrubbed, 'scrubbed_review'));
+});
+
+test('private source references with spaces stay distinct and stable across receipt replay', () => {
+  const paths = [
+    'C:\\Users\\Local Buyer\\FBA quotes\\catalog.json',
+    'C:\\Users\\Local Buyer\\FBA backup\\catalog.json',
+    '/home/Local Buyer/FBA quotes/catalog.json',
+    '/Users/Local Buyer/FBA backup/catalog.json',
+  ];
+  const refs = scrubLocalUserPaths(paths);
+  assert.equal(new Set(refs).size, paths.length);
+  for (const ref of refs) assert.match(ref, /^\[REDACTED_PATH:[0-9a-f]+\]$/);
+  assert.deepEqual(scrubLocalUserPaths(refs), refs);
+  const separate = '("' + paths[0] + '"; ' + paths[1] + ')\n' + paths[2] + '; ' + paths[3];
+  assert.equal(scrubLocalUserPaths(separate), '("' + refs[0] + '"; ' + refs[1] + ')\n' + refs[2] + '; ' + refs[3]);
+  assert.equal(scrubLocalUserPaths(paths[0] + ' ' + paths[1]), refs[0] + ' ' + refs[1]);
 });

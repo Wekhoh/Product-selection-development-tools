@@ -62,7 +62,7 @@ export function selectionPackagingRescue(candidate, score) {
   const checks = candidate.selection_checks;
   if (!checks || checks.needs_another_before_cost_kill !== false || !(checks.checked_factories > 0) ||
       !checks.price_band || !checks.visual_peers || !checks.pagination || !checks.main_entry ||
-      candidate.selection_hold === 'pending_evidence' || !candidate.sp_api_calibration?.finalist_calibration_complete) return null;
+      candidate.selection_hold === 'pending_evidence') return null;
   const periods = score.operating_periods ?? [score];
   const period = periods.find(row => row.id === 'off_peak') ??
     periods.find(row => row.id === (score.qualification?.primary_period_id ?? score.qualification?.display_period_id)) ??

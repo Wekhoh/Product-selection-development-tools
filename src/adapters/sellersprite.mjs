@@ -7,7 +7,7 @@ import {
   deduplicateParentSalesRows,
   resolveCategoryReturnWithFallback,
 } from '../observations.mjs';
-import { parseSingleUnitUsdCoupon } from '../price-band.mjs';
+import { listingDiscountTerms, parseSingleUnitUsdCoupon, resolveListingNetPrice, resolveRegularBandOffer } from '../price-band.mjs';
 import {
   hasEnvelopeFailureMarkers,
   hasUpstreamErrorMarkers,
@@ -21,16 +21,6 @@ export const ASIN_EXACT_RE = /^B0[A-Z0-9]{8}$/;
 export const ASIN_TOKEN_RE = /\bB0[A-Z0-9]{8}\b/g;
 const STRUCTURED_ASIN_KEY_RE = /^(?:asin|parent|parent_asin|parentAsin|child_asin|target_asin|variation_asin|IdValue)$/i;
 const STRUCTURED_ASIN_ARRAY_KEY_RE = /^(?:asins|asinList|top_asins|topAsins|variationAsins|childAsins)$/i;
-const DIRECT_PRICE_KEYS = [
-  'price',
-  'price_usd',
-  'list_price_usd',
-  'net_price_usd',
-  'keepa_90d_median_usd',
-  'historical_regular_price_usd',
-  'buyboxPrice',
-  'salePrice',
-];
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
 const round2 = v => Number(v.toFixed(2));
@@ -82,54 +72,16 @@ export function extractStructuredPricesFromObject(obj) {
     addTo(listPrices, obj.list_price_usd);
   }
 
-  const baseListPrice = finite(obj?.list_price_usd) && obj.list_price_usd > 0
-    ? obj.list_price_usd
-    : (finite(obj?.price_usd) && obj.price_usd > 0
-      ? obj.price_usd
-      : (finite(obj?.price) && obj.price > 0
-        ? obj.price
-        : (finite(obj?.buyboxPrice) && obj.buyboxPrice > 0 ? obj.buyboxPrice : null)));
-
-  let discountedNetFromRow = null;
-  const explicitNet = finite(obj?.net_effective_price_usd) && obj.net_effective_price_usd > 0
-    ? obj.net_effective_price_usd
-    : (finite(obj?.net_price_usd) && obj.net_price_usd > 0 ? obj.net_price_usd : null);
-  if (explicitNet !== null) {
-    discountedNetFromRow = explicitNet;
-  } else if (finite(obj?.promo_price_usd) && obj.promo_price_usd > 0 && (baseListPrice === null || obj.promo_price_usd < baseListPrice)) {
-    discountedNetFromRow = obj.promo_price_usd;
-  } else if (baseListPrice !== null) {
-    let couponDiscUsd = 0;
-    let primeDiscUsd = 0;
-    const hasExplicitCouponUsd = (finite(obj?.ongoing_coupon_usd) && obj.ongoing_coupon_usd > 0) ||
-      (finite(obj?.coupon_usd) && obj.coupon_usd > 0);
-    const hasExplicitCouponPct = (finite(obj?.ongoing_coupon_pct) && obj.ongoing_coupon_pct > 0 && obj.ongoing_coupon_pct < 1) ||
-      (finite(obj?.coupon_pct) && obj.coupon_pct > 0 && obj.coupon_pct < 1);
-    if (finite(obj?.ongoing_coupon_usd) && obj.ongoing_coupon_usd > 0) couponDiscUsd += obj.ongoing_coupon_usd;
-    else if (finite(obj?.coupon_usd) && obj.coupon_usd > 0) couponDiscUsd += obj.coupon_usd;
-    if (finite(obj?.ongoing_coupon_pct) && obj.ongoing_coupon_pct > 0 && obj.ongoing_coupon_pct < 1) {
-      couponDiscUsd += baseListPrice * obj.ongoing_coupon_pct;
-    } else if (finite(obj?.coupon_pct) && obj.coupon_pct > 0 && obj.coupon_pct < 1) {
-      couponDiscUsd += baseListPrice * obj.coupon_pct;
-    } else if (!hasExplicitCouponUsd && !hasExplicitCouponPct && obj?.coupon !== undefined && obj?.coupon !== null) {
-      const parsedCoupon = parseSingleUnitUsdCoupon(obj.coupon);
-      if (parsedCoupon.type === 'pct') {
-        couponDiscUsd += baseListPrice * parsedCoupon.pct;
-      } else if (parsedCoupon.type === 'usd') {
-        couponDiscUsd += parsedCoupon.usd;
-      }
-    }
-    if (finite(obj?.prime_exclusive_discount_usd) && obj.prime_exclusive_discount_usd > 0) {
-      primeDiscUsd += obj.prime_exclusive_discount_usd;
-    }
-    if (finite(obj?.prime_exclusive_discount_pct) && obj.prime_exclusive_discount_pct > 0 && obj.prime_exclusive_discount_pct < 1) {
-      primeDiscUsd += baseListPrice * obj.prime_exclusive_discount_pct;
-    }
-    const totalDiscUsd = couponDiscUsd + primeDiscUsd;
-    if (totalDiscUsd > 0 && totalDiscUsd < baseListPrice) {
-      discountedNetFromRow = round2(baseListPrice - totalDiscUsd);
-    }
-  }
+  const positive = value => finite(value) && value > 0;
+  const displayedPrice = [obj?.price_usd, obj?.price, obj?.buyboxPrice].find(positive) ?? null;
+  const baseListPrice = positive(obj?.list_price_usd) ? obj.list_price_usd : displayedPrice;
+  const explicitNet = [obj?.net_effective_price_usd, obj?.net_price_usd].find(positive) ??
+    (baseListPrice === null && positive(obj?.promo_price_usd) ? obj.promo_price_usd : null);
+  const terms = listingDiscountTerms(obj);
+  const listing = { list_price_usd: baseListPrice, price_usd: displayedPrice, net_price_usd: explicitNet,
+    promo_price_usd: obj?.promo_price_usd, ...terms };
+  const checkout = resolveListingNetPrice(listing);
+  const discountedNetFromRow = explicitNet ?? (checkout.discount_fraction > 0 ? checkout.net_price_usd : null);
 
   const hasActiveDiscount = Boolean(
     discountedNetFromRow !== null &&
@@ -311,6 +263,8 @@ export function extractStructuredPricesFromObject(obj) {
     has_active_discount: effectiveHasActiveDiscount,
     coupon_blind_snapshot: couponBlindSnapshot,
     age_hint: ageHint,
+    ...(checkout.valid && (terms.ongoing_coupon_usd || terms.ongoing_coupon_pct)
+      ? { coupon_offer: listing } : {}),
   };
 }
 
@@ -320,7 +274,7 @@ export function extractStructuredPricesFromObject(obj) {
  * when no dated un-couponed regular-price curve certifies `$40` (or when the ASIN is a `<= 90d` newcomer),
  * and strictly truncate dated Keepa points to `<= asOfDate` so future prices never leak into historical evaluations.
  */
-export function reconcileAsinPriceProvenance(obsRecords = [], { asOfDate = null, newcomerMaxAgeDays = 90 } = {}) {
+export function reconcileAsinPriceProvenance(obsRecords = [], { asOfDate = null, newcomerMaxAgeDays = 90, keepaFacts = null } = {}) {
   if (!Array.isArray(obsRecords) || obsRecords.length === 0) {
     return { observed_prices_usd: [], list_prices_usd: [], verified_regular_prices_usd: [] };
   }
@@ -363,8 +317,6 @@ export function reconcileAsinPriceProvenance(obsRecords = [], { asOfDate = null,
           allListPrices.add(round2(pt.price_usd));
           discountedListPrices.add(round2(pt.price_usd));
           keepaRealizedNets.add(round2(pt.price_usd - pt.coupon_disc_usd));
-        } else if (!isYoungNewcomer && r?.has_active_discount !== true) {
-          verifiedRegular.add(round2(pt.price_usd));
         } else if (!isYoungNewcomer) {
           verifiedRegular.add(round2(pt.price_usd));
         } else {
@@ -384,6 +336,19 @@ export function reconcileAsinPriceProvenance(obsRecords = [], { asOfDate = null,
     }
   }
 
+  // A 90-day median can fall between two daily checkouts. Reconcile the same
+  // historical offer that the price band derives from these ASIN-bound receipts.
+  if (!isYoungNewcomer && keepaFacts?.has_timestamps && finite(keepaFacts.keepa_90d_median_usd)) {
+    const couponOffers = obsRecords.map(row => row.coupon_offer).filter(Boolean);
+    for (const listing of couponOffers.length ? couponOffers : [{}]) {
+      const offer = resolveRegularBandOffer(keepaFacts.keepa_90d_median_usd, keepaFacts, listing);
+      if (offer && offer.net_effective_price_usd < offer.list_price_usd) {
+        keepaRealizedNets.add(offer.net_effective_price_usd);
+        allListPrices.add(offer.list_price_usd);
+        discountedListPrices.add(offer.list_price_usd);
+      }
+    }
+  }
   const observed = new Set([...verifiedRegular, ...keepaRealizedNets]);
   for (const r of obsRecords) {
     const hasDatedPts = Array.isArray(r?.dated_keepa_points) && r.dated_keepa_points.length > 0;
@@ -482,6 +447,7 @@ export function extractVerifiedAsinCatalogFromRawPayloads(rawPayloads = []) {
               has_active_discount: isPrimaryRowAsin ? priceInfo.has_active_discount : false,
               coupon_blind_snapshot: isPrimaryRowAsin ? priceInfo.coupon_blind_snapshot : false,
               age_hint: isPrimaryRowAsin ? priceInfo.age_hint : null,
+              ...(isPrimaryRowAsin && priceInfo.coupon_offer ? { coupon_offer: priceInfo.coupon_offer } : {}),
             });
           }
         } else if (STRUCTURED_ASIN_ARRAY_KEY_RE.test(k) && Array.isArray(v)) {
@@ -614,7 +580,26 @@ export function ingestRawCategoryAndDemandMetrics({
   };
 }
 
-/**
+/** Validate the category population before using aggregate metrics from either connector tool. */
+export function categoryMarketSample(raw, body, row, ledgerParams = []) {
+  const layers = [...new Set([row, body, raw])].filter(Boolean);
+  const params = layers.flatMap(layer => [layer, layer.query, layer.request, layer.request?.params,
+    layer.request?.query, layer.query?.params]).concat(ledgerParams).filter(Boolean);
+  const hasFilter = value => Array.isArray(value) ? value.length > 0 : value != null && String(value).trim() !== '';
+  for (const query of params) {
+    if (hasFilter(query.asin) || hasFilter(query.asins)) return null;
+    const settings = [[query.sampleCount ?? query.samplecount, 100], [query.newReleaseNum ?? query.newreleasenum, 3],
+      [query.topN ?? query.topn, 10]];
+    if (settings.some(([actual, required]) => actual != null && Number(actual) !== required)) return null;
+  }
+  const sampleProducts = layers.map(layer => layer.sampleProducts ?? layer.topProducts).find(finite);
+  const productCount = layers.map(layer => layer.productCount ?? layer.totalProducts).find(finite);
+  const hasMore = layers.map(layer => layer.page?.hasMore ?? layer.hasMore).find(value => typeof value === 'boolean');
+  // Pagination of category rows says nothing about the products sampled within each row.
+  const fullSmallLeaf = productCount != null ? productCount === sampleProducts : !Array.isArray(body.items) && hasMore === false;
+  if (sampleProducts <= 0 || (sampleProducts < 100 && !fullSmallLeaf)) return null;
+  return { sampleProducts, productCount, hasMore };
+}
 
 /**
  * Normalize SellerSprite latest monthly archive macro metrics (`category_report_detail` / `category_stats_list`)
@@ -623,8 +608,8 @@ export function ingestRawCategoryAndDemandMetrics({
 export function ingestSellerSpriteMonthlyArchiveMarket(archiveRaw, {
   evidence = [],
   report_id = 'sellersprite-monthly-archive',
-  population = '卖家精灵最新月度归档类目宏观样本',
-  family_basis = '卖家精灵月度归档父体/Listing 口径',
+  population = '卖家精灵叶类目宏观样本',
+  family_basis = '卖家精灵类目报告父体/Listing 口径',
 } = {}) {
   if (!archiveRaw || isPayloadUpstreamFailure(archiveRaw)) {
     throw new TypeError('Valid SellerSprite monthly archive receipt is required.');
@@ -646,11 +631,20 @@ export function ingestSellerSpriteMonthlyArchiveMarket(archiveRaw, {
     ? `${rawMonth.slice(0, 4)}-${rawMonth.slice(4, 6)}`
     : (nonemptyStr(rawMonth) ? rawMonth : null);
 
-  const countShare = normFrac(row.newProductRatio ?? row.newProductsRatio ?? row.newcomer_count_share);
-  const salesShare = normFrac(row.newProductSalesRatio ?? row.newProductsSalesRatio ?? row.newcomer_sales_share);
-  const prodConc = normFrac(row.commodityConcentration ?? row.top10ProductSalesRatio ?? row.product_concentration_top10);
-  const brandConc = normFrac(row.brandConcentration ?? row.top10BrandSalesRatio ?? row.brand_concentration_top10);
-  const sellerConc = normFrac(row.sellerConcentration ?? row.top10SellerSalesRatio ?? row.seller_concentration_top10);
+  const start = row.periodStart ?? body.periodStart;
+  const end = row.periodEnd ?? body.periodEnd;
+  const rolling = (row.dataRange ?? body.dataRange) === 'LAST_30_DAYS' && start && end;
+  const window = rolling ? 'latest_30_days' : 'latest_monthly_archive';
+  const sample = categoryMarketSample(archiveRaw, body, row);
+  if (!sample) throw new TypeError('Filtered or incomplete SellerSprite category sample.');
+  const sampleProducts = sample.sampleProducts;
+  const countRatio = finite(row.newCount) && finite(sampleProducts) && sampleProducts > 0 &&
+    row.newCount >= 0 && row.newCount <= sampleProducts ? row.newCount / sampleProducts : null;
+  const countShare = normFrac(row.newRatio ?? row.newProductRatio ?? row.newProductsRatio ?? row.newcomer_count_share ?? countRatio);
+  const salesShare = normFrac(row.newSalesRatio ?? row.newProductSalesRatio ?? row.newProductsSalesRatio ?? row.newcomer_sales_share);
+  const prodConc = normFrac(row.competition ?? row.top10ProductCrn ?? row.commodityConcentration ?? row.top10ProductSalesRatio ?? row.product_concentration_top10);
+  const brandConc = normFrac(row.brandConcentration ?? row.top10BrandCrn ?? row.top10BrandSalesRatio ?? row.brand_concentration_top10);
+  const sellerConc = normFrac(row.sellerConcentration ?? row.top10SellerCrn ?? row.top10SellerSalesRatio ?? row.seller_concentration_top10);
   const amzSalesShare = normFrac(row.amzSalesRatio ?? row.amzUnitRatio ?? row.amz_sales_share ?? body?.stat?.amzSalesRatio);
   const rawSellerCount = row.sellers ?? row.sellerCount ?? row.seller_count ?? body?.stat?.sellers;
   const sellerCount = finite(rawSellerCount) && rawSellerCount >= 0 ? Math.round(rawSellerCount) : null;
@@ -699,20 +693,21 @@ export function ingestSellerSpriteMonthlyArchiveMarket(archiveRaw, {
   if (mkMetric(salesShare)) {
     newcomer.unit_sales_share = {
       ...mkMetric(salesShare),
-      window: 'latest_monthly_archive',
+      window,
     };
   }
   return {
     provider: 'sellersprite',
     report_id,
     relevant: true,
-    archive_basis: 'sellersprite_latest_monthly_archive',
+    archive_basis: rolling ? 'sellersprite_latest_30_days' : 'sellersprite_latest_monthly_archive',
     ...(archiveMonth ? { period: archiveMonth, archive_month: archiveMonth } : {}),
+    ...(rolling ? { period: `${start}/${end}`, periodStart: start, periodEnd: end } : {}),
     population,
     family_basis,
     head_group: 'top10',
     newcomer_age_months: 3,
-    newcomer_sales_window: 'latest_monthly_archive',
+    newcomer_sales_window: window,
     evidence,
     ...(Object.keys(concentrations).length > 0 ? { concentrations } : {}),
     ...(Object.keys(newcomer).length > 0 ? { newcomer } : {}),
@@ -720,7 +715,7 @@ export function ingestSellerSpriteMonthlyArchiveMarket(archiveRaw, {
     ...(mkMetric(salesShare) ? {
       newcomer_sales_share: {
         ...mkMetric(salesShare),
-        window: 'latest_monthly_archive',
+        window,
       },
     } : {}),
     ...(mkMetric(prodConc) ? { product_concentration_top10: mkMetric(prodConc) } : {}),

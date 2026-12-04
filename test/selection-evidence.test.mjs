@@ -3,18 +3,163 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
-import { assembleAndCommitLiveBatch } from '../src/live-assembly.mjs';
+import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
+import { deepReceipts, reviewed } from './helpers/card-receipts.mjs';
+import { assembleAndCommitLiveBatch, preflightCandidateForPaidOpenAi } from '../src/live-assembly.mjs';
+import { runOptionalSpecMatcher } from '../src/pipeline.mjs';
 import { openSelectionStore } from '../src/store.mjs';
-import { DEFAULT_R59_UI_READBACK, makeDatedKeepaReceipt, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
+import { DEFAULT_R59_UI_READBACK, makeActivatedTestBudgetDb, makeDatedKeepaReceipt, makeSpApiFeesEstimate, runCliMem, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
+import { buildVerifiedComparableDemandMetric } from '../src/comparable-demand.mjs';
 import { preparePeerSheets } from '../src/cli/peer-visual-inputs.mjs';
 import { buildStage1DecisionsRequests, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
+import { buildBatchJsonl, parseBatchOutputJsonl } from '../src/openai/client.mjs';
+import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
-import { readSelectionWorkflowLine } from '../src/selection-evidence.mjs';
+import { readSelectionWorkflowLine, readSelectionEvidence } from '../src/selection-evidence.mjs';
+import { designPatentScope } from '../src/design-patent-scope.mjs';
+import { mergeCardObservation } from '../src/selection-loop-investigation.mjs';
+import { validateSifCall } from '../src/provider-guards.mjs';
+import { renderCardChecks } from '../src/report-selection.mjs';
+import { extractSifThreeTierBidPlan } from '../src/adapters/sif.mjs';
+import { ingestSellerSpriteMonthlyArchiveMarket } from '../src/adapters/sellersprite.mjs';
 
 const profile = JSON.parse(readFileSync('docs/design/reference-profile.r59.draft.json'));
 const template = JSON.parse(readFileSync('fixtures/synthetic-batch.json')).candidates[0];
+
+test('a free public design grant attaches before the first factory and requests comparison against this specification', async t => {
+  const { entry, savedForm, dir, run } = trial(t);
+  const receipt = {
+    command: 'fetch-patent-drawings', canonical_id: 'USD1234567S1',
+    patent_url: 'https://patents.google.com/patent/USD1234567S1/en', legal_status_hint: 'active',
+  };
+  const input = { form_id: savedForm.form_id, spec_version: savedForm.spec_version, spec_sha256: savedForm.spec_sha256 };
+  const packet = { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+  entry.selection_evidence.public_design_patents = [packet];
+  const read = () => readSelectionEvidence(entry, savedForm, dir, '2026-11-28').public_design_patents;
+  assert.deepEqual(read(), [{ patent_id: 'USD1234567S1', patent_url: receipt.patent_url,
+    legal_status_hint: 'active', receipt_sha256: packet.receipt_sha256, next_action: 'compare_official_views' }]);
+  entry.candidate.public_design_patents = [{ patent_id: 'unverified manual input' }];
+  assert.deepEqual((await run()).batch.candidates[0].public_design_patents, read());
+  receipt.canonical_id = 'USD7654321S1';
+  assert.deepEqual(read(), []);
+  receipt.canonical_id = 'USD1234567S1';
+  input.spec_version += 1;
+  assert.deepEqual(read(), []);
+  assert.equal((await run()).batch.candidates[0].public_design_patents, undefined);
+});
+
+test('nine visual peers share one request while the price band and Q31 retain each individual verdict', async t => {
+  const rows = Array.from({ length: 10 }, (_, index) => ({
+    asin: index === 0 ? 'B0SYNPEER1' : 'B0SYNX' + String(index).padStart(4, '0'),
+    availableDate: '2026-11-11', price: 40 + index, monthlySales: 150 - index,
+  }));
+  const { entry, run } = trial(t, rows, [], 40);
+  const singles = entry.selection_evidence.spec_matches;
+  for (const packet of singles.slice(0, 9)) packet.input.evidence_refs = ['photo-' + packet.input.peer_listing.asin];
+  let requests = 0;
+  const outputRows = peers => peers.map(({ asin, scope, evidence_refs }) => ({
+    asin, scope, buyer_task: entry.form.buyer_task,
+    verdict: asin === rows[8].asin ? 'mismatch' : 'exact_match',
+    comparable_for_q31: asin !== rows[8].asin, reason: 'Synthetic comparison of the kit.', evidence_refs,
+  })).reverse();
+  const matched = await runOptionalSpecMatcher(singles.slice(0, 9).map(row => row.input), {
+    enabled: true, packSize: 10, concurrency: 4,
+    responseExecutor: async request => {
+      requests++;
+      const content = request.input.find(message => message.role === 'user').content;
+      assert.equal(content.filter(part => part.type === 'input_image').length, 1, 'shared photo supplied once');
+      const { peers } = JSON.parse(content[0].text);
+      return { contract: 'SpecMatcherPack', schema_version: 1, matches: outputRows(peers) };
+    },
+  });
+  assert.equal(requests, 1);
+  assert.equal(matched.status, 'ready');
+  entry.selection_evidence.spec_matches = [...matched.packets, singles[9]];
+  const card = (await run()).batch.candidates[0];
+  assert.equal(card.selection_checks.visual_peers, true);
+  assert.equal(card.price_band_analysis.input_count, 9);
+  assert.ok(!card.newcomer_cohort.members.some(peer => peer.asin === rows[8].asin));
+  assert.equal(card.newcomer_cohort.members.find(peer => peer.asin === rows[9].asin).status, 'qualified');
+  const corrupt = await runOptionalSpecMatcher(singles.slice(0, 9).map(row => row.input), {
+    enabled: true, packSize: 10,
+    responseExecutor: async request => {
+      const result = outputRows(JSON.parse(request.input[1].content[0].text).peers);
+      result[0].evidence_refs = result[1].evidence_refs;
+      return { contract: 'SpecMatcherPack', schema_version: 1, matches: result };
+    },
+  });
+  assert.equal(corrupt.packets[0].receipt.content_status, 'invalid');
+});
+
+test('packed SpecMatcher limits active calls to four and isolates a failed group until recovery', async t => {
+  const { entry } = trial(t);
+  const target = entry.selection_evidence.spec_matches[0].input;
+  const peers = Array.from({ length: 41 }, (_, index) => ({
+    ...target, peer_listing: { asin: 'B0SYNX' + String(index).padStart(4, '0') },
+  }));
+  let finishFirstWave;
+  const gate = new Promise(resolve => { finishFirstWave = resolve; });
+  const sizes = [];
+  let active = 0;
+  let maximum = 0;
+  const running = runOptionalSpecMatcher(peers, { enabled: true, responseExecutor: async request => {
+    const { peers: subjects } = JSON.parse(request.input[1].content[0].text);
+    const callIndex = sizes.length;
+    sizes.push(subjects.length);
+    maximum = Math.max(maximum, ++active);
+    await gate;
+    --active;
+    if (callIndex === 2) throw new Error('offline dropped receipt');
+    return { contract: 'SpecMatcherPack', schema_version: 1, matches: subjects.map(subject => ({
+      asin: subject.asin, scope: subject.scope, buyer_task: target.buyer_task, verdict: 'exact_match',
+      comparable_for_q31: true, reason: 'Synthetic kit.', evidence_refs: subject.evidence_refs,
+    })) };
+  } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(active, 4);
+  finishFirstWave();
+  const result = await running;
+  assert.deepEqual(sizes, [8, 8, 8, 8, 8, 1]);
+  assert.equal(maximum, 4);
+  assert.equal(result.status, 'pending_evidence');
+  assert.equal(result.packets.filter(packet => packet.receipt.status === 'ready').length, 5);
+  assert.equal(result.packets[2].receipt.status, 'unavailable');
+});
+
+test('openai-task groups peer inputs on the CLI and replays the signed groups without copying their HD images', async t => {
+  const rows = Array.from({ length: 9 }, (_, index) => ({
+    asin: index ? 'B0SYNE' + String(index).padStart(4, '0') : 'B0SYNPEER1', price: 40, monthlySales: 100 - index,
+  }));
+  const { dir, entry, run } = trial(t, rows);
+  const input = join(dir, 'ordered-inputs.json');
+  const output = join(dir, 'pack-results.json');
+  writeFileSync(input, JSON.stringify(entry.selection_evidence.spec_matches.map(packet => packet.input)));
+  const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+  const sizes = [];
+  const hooks = { testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl: async (_, init) => {
+    assert.equal(init.method, 'POST');
+    const { peers, buyer_task } = JSON.parse(JSON.parse(init.body).input[1].content[0].text);
+    sizes.push(peers.length);
+    const matches = peers.map(peer => ({ asin: peer.asin, scope: peer.scope, buyer_task,
+      verdict: 'exact_match', comparable_for_q31: true, reason: 'Matched synthetic kit.', evidence_refs: peer.evidence_refs }));
+    return Response.json({ id: 'resp_syn_pack_' + sizes.length, status: 'completed', model: 'gpt-6.1-terra',
+      usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: 'message', content: [{ type: 'output_text',
+        text: JSON.stringify({ contract: 'SpecMatcherPack', schema_version: 1, matches }) }] }] });
+  } } };
+  const args = ['openai-task', '--task', 'spec-matcher', '--db', dbPath, '--credential-file', credPath,
+    '--input', input, '--output', output, '--pack-size', '8', '--peer-concurrency', '2'];
+  for (const expectedReuse of [false, true]) {
+    const cli = await runCliMem(args, hooks);
+    assert.equal(cli.code, 0, cli.stderr);
+    const bytes = readFileSync(output, 'utf8');
+    assert.equal(bytes.includes('data:image/'), false);
+    assert.equal(JSON.parse(bytes).reused_from_ledger, expectedReuse);
+  }
+  assert.deepEqual(sizes, [8, 1]);
+  entry.selection_evidence.spec_matches = [{ pack_file: 'pack-results.json' }];
+  assert.equal((await run()).batch.candidates[0].price_band_analysis.input_count, 9);
+});
 
 function trial(t, items, excluded = [], referencePrice = template.screening.reference_price_usd.value) {
   const dir = mkdtempSync(join(tmpdir(), 'selection-receipts-'));
@@ -24,30 +169,546 @@ function trial(t, items, excluded = [], referencePrice = template.screening.refe
   candidate.screening.reference_price_usd.value = referencePrice;
   const form = { form_id: candidate.id, buyer_task: 'Organize synthetic tiles', label: 'Synthetic kit',
     saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] };
-  const entry = { candidate, form, ...selectionEvidenceFixture({ dir, candidate, form, items, excluded }) };
-  const run = async () => assembleAndCommitLiveBatch({ store, profile, specBaseDir: dir,
-    spec: { as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: [entry] } });
-  return { entry, run, dir };
+  const savedForm = store.upsertCandidateForm(form).form;
+  const entry = { candidate, form, ...selectionEvidenceFixture({ dir, candidate, form: savedForm, items, excluded }) };
+  const packets = entry.selection_evidence;
+  for (const packet of [packets.main_purchase_entry, ...packets.spec_matches, ...packets.stage1_sheets]) {
+    packet.receipt_sha256 = sha256Hex(canonicalJson(packet.receipt));
+  }
+  async function run(targetStore = store) {
+    const source = structuredClone(entry);
+    source.demand_pages.page_files = source.demand_pages.pages.map((page, index) => {
+      const name = `search-page-${index + 1}.json`;
+      writeFileSync(join(dir, name), JSON.stringify(page));
+      return name;
+    });
+    delete source.demand_pages.pages;
+    if (source.q31_page) {
+      source.q31_page_file = 'leaf-ranking.json';
+      writeFileSync(join(dir, source.q31_page_file), JSON.stringify(source.q31_page));
+      delete source.q31_page;
+    }
+    source.raw_receipt_files = [...new Set([...source.raw_receipt_files, ...source.demand_pages.page_files])];
+    return assembleAndCommitLiveBatch({ store: targetStore, profile, specBaseDir: dir, receiptStoreDir: dir,
+      testHooks: { allowTestDoubleReceipt: true },
+      spec: { as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: [source] } });
+  }
+  async function recordReview(asin) {
+    entry.step5_receipts = deepReceipts(savedForm);
+    const preview = openSelectionStore(':memory:');
+    let candidate;
+    try { candidate = (await run(preview)).batch.candidates[0]; }
+    finally { preview.close(); }
+    const { packet, envelope } = await reviewed(savedForm, dir, asin, 'included', { candidate });
+    entry.evidence_review_packet = packet;
+    entry.gate4_receipt = envelope;
+  }
+  return { entry, run, dir, recordReview, savedForm, store };
 }
 
-function pricedTrial(t, items, referencePrice = items[0].price) {
-  const setup = trial(t, items, [], referencePrice);
+test('a settled Batch image comparison binds its original peer and images during formal card assembly', async t => {
+  const { entry, run, dir } = trial(t);
+  const { input, receipt: original } = entry.selection_evidence.spec_matches[0];
+  const task = 'spec-matcher', custom_id = 'confirmed-peer';
+  const { request } = prepareWorkflowTaskRequest(task, input);
+  const batch = buildBatchJsonl([{ custom_id, body: request, workflow_context: { task, input } }]);
+  const { dbPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+  const store = openSelectionStore(dbPath);
+  try {
+    const ledger = openOpenAiBudgetLedger(store, ledgerOpts);
+    const attempt = ledger.reserveBillableRequest({ logicalRequestId: 'settled-batch', endpoint: '/v1/batches',
+      model: request.model, reservedCents: batch.estimated_reservation_cents, payloadSha256: batch.jsonl_sha256,
+      batchManifest: batch.batch_manifest });
+    const response = { status_code: 200, body: { id: 'resp_offline_peer', model: request.model, status: 'completed',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(original.result.output) }] }],
+      usage: { input_tokens: 20, output_tokens: 30 } } };
+    const reconciliation = parseBatchOutputJsonl(JSON.stringify({ custom_id, response }), { lineSpecs: batch.line_specs });
+    assert.equal(reconciliation.usable_count, 1);
+    const receipt = { attempt_id: attempt.attempt_id, reconciliation };
+    ledger.recordTerminalOutcome(attempt.attempt_id, { status: 'completed', contentStatus: reconciliation.content_status,
+      usageCostMicros: reconciliation.total_usage_cost_micros, rawReceipt: receipt });
+    const manifest = { task, items: [{ custom_id, input: structuredClone(input) }] };
+    entry.selection_evidence.spec_matches[0] = { manifest, custom_id, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+    assert.equal((await run(store)).batch.candidates[0].selection_checks.visual_peers, true);
+    const supplied = manifest.items[0].input;
+    supplied.images[1] = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+    assert.equal((await run(store)).batch.candidates[0].selection_checks.visual_peers, false);
+    supplied.images[1] = input.images[1];
+    supplied.peer_listing.asin = 'B0SYNPEER3';
+    assert.equal((await run(store)).batch.candidates[0].selection_checks.visual_peers, false);
+  } finally { store.close(); }
+});
+
+function pricedTrial(t, items, excluded = []) {
+  const setup = trial(t, items, excluded, items[0].price);
   const { dir, entry } = setup;
   writeFileSync(join(dir, 'kit.png'), Buffer.from(TINY_PNG_DATA_URI.split(',')[1], 'base64'));
-  entry.quotes_1688 = [{
-    quote_id: 'complete-kit', factory_id: 'kit-factory', fx_cny_per_usd: 7.2, unit_price_cny: 54,
+  entry.quotes_1688 = [bindQuoteEvidence({
+    quote_id: 'complete-kit', factory_id: 'kit-factory', observed_at: '2026-11-28', fx_cny_per_usd: 7.2, unit_price_cny: 54,
     pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 2 },
     ui_readback: DEFAULT_R59_UI_READBACK, redacted_screenshot_path: 'kit.png',
-    vision_inspection: { spec_match_verdict: 'match', component_gaps: [] },
-  }];
+    offer_id: 'sample-kit', sku_id: 'kit', order_units: 100, goods_cny_total: 5400,
+    sku_lines: [{ offer_id: 'sample-kit', sku_id: 'kit', component_id: 'unit', qty_per_saleable_set: 1,
+      pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 54, regular_goods_promo_false: true }],
+  }, setup.savedForm, { baseDir: dir })];
   entry.scenario_builders = [{ id: 'regular', target_variant_asin: items[0].asin, quote_id: 'complete-kit' }];
   return setup;
 }
+
+function attachMacroReport(entry, dir, overrides = {}) {
+  const file = entry.raw_receipt_files.find(name => name.startsWith('market-'));
+  const row = { categoryId: '100000:111111', nodePath: ['Tools', 'Organizers'], dataRange: 'LAST_30_DAYS',
+    periodStart: '2026-10-30', periodEnd: '2026-11-28', sampleProducts: 100, newCount: 19,
+    competition: 0.28, brandConcentration: 0.35, sellerConcentration: 0.31, newSalesRatio: 0.12, avgSales: 163,
+    ...overrides };
+  writeFileSync(join(dir, file), JSON.stringify(row));
+  return file;
+}
+
+test('native exact CPC volume follows the specified month and its bound keyword row', async t => {
+  const { entry, dir, run } = trial(t);
+  const main = entry.selection_evidence.main_purchase_entry;
+  const terms = [{ query: 'storage boxes', exact_bid_usd: 2.5 }, { query: 'storage trays', exact_bid_usd: 1.5 }];
+  const sources = [{ provider: 'sellersprite', dataMonth: '202610', receipt_ref: 'oct.json',
+    terms: terms.map((term, i) => ({ ...term, exact_bid_usd: 0.5, monthly_searches: i ? 9000 : 1000 })) },
+  { provider: 'sellersprite', receipt_ref: 'nov.json', terms: [terms[0], { ...terms[1], searches: 1000 }] }];
+  const result = { ...main.receipt.result, main_entries: terms.map(term => term.query), evidence_refs: sources.map(source => source.receipt_ref) };
+  main.input.reverse_receipts = sources;
+  main.receipt = selectionTaskReceipt('main-purchase-entry', main.input, result);
+  main.receipt_sha256 = sha256Hex(canonicalJson(main.receipt));
+  for (const source of sources) entry.raw_receipt_files.push(source.receipt_ref);
+  writeFileSync(join(dir, 'oct.json'), JSON.stringify({ month: '202610', items: [{ keyword: 'storage boxes', searchVolume: 1000 }] }));
+  writeFileSync(join(dir, 'nov.json'), JSON.stringify({ month: '202611', items: [
+    { keyword: 'other box', searchVolume: 1 }, { keyword: 'Storage Boxes', searchVolume: 9000 }, { keyword: 'storage trays' },
+  ] }));
+  for (const order of [sources, sources.toReversed()]) {
+    main.input.reverse_receipts = order;
+    main.receipt = selectionTaskReceipt('main-purchase-entry', main.input, result);
+    main.receipt_sha256 = sha256Hex(canonicalJson(main.receipt));
+    for (const period of ['202611', 202611]) {
+      entry.cpc_common_period = period;
+      const { batch, scored } = await run();
+      assert.deepEqual(batch.candidates[0].bids.entries.map(row => row.volume?.value), [9000, 1000]);
+      assert.equal(scored.candidates[0].items.find(row => row.id === 'relevant_purchase_entry_bid').reference_bid_usd, 2.4);
+    }
+  }
+  entry.cpc_common_period = '202609';
+  const unmatched = (await run()).batch.candidates[0].bids.entries;
+  assert.deepEqual(unmatched.map(row => row.query), terms.map(row => row.query));
+  assert.ok(unmatched.every(row => row.volume == null && row.sellersprite == null));
+});
+
+test('a patent’s latest verified status survives receipt permutation at prescreen and scope', t => {
+  const { entry, savedForm, dir } = trial(t);
+  const id = 'USD1234567S1';
+  const input = { form_id: savedForm.form_id, spec_version: savedForm.spec_version, spec_sha256: savedForm.spec_sha256 };
+  const packet = (status, day) => {
+    const receipt = { canonical_id: id, patent_url: 'https://patents.google.com/patent/' + id,
+      legal_status_hint: status, ...(day && { observed_at: day }) };
+    return { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+  };
+  for (const [active, inactive, expected] of [
+    ['2026-11-04', '2026-11-28', 'expired'], ['2026-11-28', '2026-11-04', 'active'],
+    ['2026-11-28', '2026-11-28', 'expired'], [null, null, 'expired'],
+    ['2026-11-28', null, 'active'], [null, '2026-11-28', 'expired'],
+  ]) {
+    const packets = [packet('active', active), packet('expired', inactive)];
+    for (const order of [packets, packets.toReversed()]) {
+      entry.selection_evidence.public_design_patents = order;
+      const led = readSelectionEvidence(entry, savedForm, dir, '2026-11-28').public_design_patents;
+      assert.deepEqual(led.map(grant => grant.legal_status_hint), [expected]);
+      const grants = order.map(({ receipt }) => ({ ...receipt, patent_id: id }));
+      const scope = designPatentScope({ citations: [{ identifier: id, legal_status: 'active' }] }, grants);
+      assert.equal(scope.applicable.has(id), expected === 'active');
+      assert.equal(scope.outOfScopeIds.has(id), expected === 'expired');
+    }
+  }
+});
+
+test('a dated category report survives older and identical reports but conflicting current figures are unknown', t => {
+  const { entry, savedForm, dir } = trial(t);
+  const file = attachMacroReport(entry, dir);
+  const row = JSON.parse(readFileSync(join(dir, file)));
+  const others = entry.raw_receipt_files.filter(name => name !== file);
+  const read = files => {
+    entry.raw_receipt_files = [...others, ...files];
+    return readSelectionEvidence(entry, savedForm, dir, '2026-11-28').categoryReport;
+  };
+  const old = 'january.json', copy = 'november-copy.json';
+  writeFileSync(join(dir, old), JSON.stringify({ ...row, competition: 0.8, periodStart: '2026-01-02', periodEnd: '2026-01-31' }));
+  writeFileSync(join(dir, copy), JSON.stringify({ ...row, label: 'second download' }));
+  assert.equal(read([old]), null);
+  for (const order of [[old, file, copy], [copy, file, old]]) assert.equal(read(order)?.row.competition, 0.28);
+  writeFileSync(join(dir, copy), JSON.stringify({ ...row, competition: 0.7 }));
+  for (const order of [[file, copy], [copy, file]]) assert.equal(read(order), null);
+});
+
+test('a completed category_stats_list page must still contain a complete leaf sample', t => {
+  const { entry, savedForm, dir } = trial(t);
+  const file = attachMacroReport(entry, dir);
+  for (const [totalProducts, complete] of [[1050, false], [12, true]]) {
+    const raw = { dataMonth: '202611', page: { hasMore: false }, items: [
+      { categoryId: '100000:111111', topProducts: 12, totalProducts, top10ProductCrn: 31 },
+    ] };
+    writeFileSync(join(dir, file), JSON.stringify(raw));
+    const proof = readSelectionEvidence(entry, savedForm, dir, '2026-11-28');
+    assert.equal(proof.categoryReport !== null, complete);
+    if (complete) assert.equal(ingestSellerSpriteMonthlyArchiveMarket(raw).concentrations.product.value, 0.31);
+    else assert.throws(() => ingestSellerSpriteMonthlyArchiveMarket(raw), /sample/i);
+  }
+});
+
+test('an explicit rolling window or page-wide sales cutoff must belong to the card’s current demand window', t => {
+  const { entry, savedForm, dir } = trial(t, [{ asin: 'B0SYNPEER1', monthlySales: 75 }]);
+  const base = entry.demand_pages.pages[0];
+  for (const [start, end, current] of [
+    ['2026-09-02', '2026-10-01', false], ['2026-10-30', '2026-11-28', true],
+  ]) {
+    for (const dates of [{ periodStart: start, periodEnd: end }, { amzUnitDate: end },
+      { items: base.items.map(row => ({ ...row, amzUnitDate: end })) }]) {
+      entry.demand_pages.pages = [{ ...base, ...dates, dataMode: 'NEAR_30_DAYS', observed_at: '2026-11-28' }];
+      const { demand } = readSelectionEvidence(entry, savedForm, dir, '2026-11-28');
+      assert.deepEqual([demand.supported, demand.value], [current, current ? 75 : null]);
+    }
+  }
+});
+
+test('mixed per-listing purchase-badge dates do not date the entire SellerSprite sales page', () => {
+  const pages = [{ dataMode: 'NEAR_30_DAYS', page: { cursor: 0, hasMore: false }, items: [
+    { asin: 'B0SYNPEER1', monthlySales: 75, amzUnitDate: '2026-10-01' },
+    { asin: 'B0SYNPEER2', monthlySales: 50, amzUnitDate: '2026-11-28' },
+  ] }];
+  const read = () => buildVerifiedComparableDemandMetric({ sort: 'monthly_sales_desc', cardDay: '2026-11-28', pages });
+  assert.equal(read().value, 125);
+  pages[0].items[1].amzUnitDate = '2026-09-28';
+  assert.equal(read().supported, false);
+});
+
+test('natural exposure uses the latest in-window SIF receipt even when comparable demand carries an old window', t => {
+  const asin = 'B0SYNPEER1';
+  const { entry, savedForm, dir } = trial(t, [{ asin, monthlySales: 75, availableDate: '2026-10-05' }]);
+  const others = entry.raw_receipt_files;
+  const request = { tool: 'ops_get_listing_traffic_overview', params: { asin, timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true } };
+  for (const [file, day, ratio] of [['old.json', '2026-10-01', 0.2], ['mid.json', '2026-11-04', 0.4], ['new.json', '2026-11-27', 0.7]]) {
+    writeFileSync(join(dir, file), JSON.stringify({ request, data: { overview: { nf: { ratio } }, data_notice: 'Through ' + day } }));
+  }
+  const share = files => {
+    entry.raw_receipt_files = [...others, ...files];
+    return readSelectionEvidence(entry, savedForm, dir, '2026-11-28').cohort.members[0]?.natural?.value;
+  };
+  for (const files of [['old.json', 'mid.json', 'new.json'], ['new.json', 'mid.json', 'old.json']]) assert.equal(share(files), 0.7);
+  Object.assign(entry.demand_pages.pages[0], { dataMode: 'NEAR_30_DAYS', periodStart: '2026-09-02', periodEnd: '2026-10-01' });
+  assert.equal(share(['old.json']), undefined);
+});
+
+test('replaying historical search pages cannot change current peer coverage or the demand evidence list', t => {
+  const { entry, savedForm, dir } = trial(t, [{ asin: 'B0SYNPEER1', monthlySales: 75, availableDate: '2026-10-05' }]);
+  const current = entry.demand_pages.pages[0];
+  const stale = { ...current, periodStart: '2026-09-02', periodEnd: '2026-10-01',
+    items: current.items.map(row => ({ ...row, monthlySales: 400 })) };
+  for (const pages of [[current, stale], [stale, current]]) {
+    entry.demand_pages.pages = pages;
+    const proof = readSelectionEvidence(entry, savedForm, dir, '2026-11-28');
+    assert.equal(proof.peers.complete, true);
+    assert.deepEqual(proof.listings.map(row => row.monthlySales), [75]);
+    assert.deepEqual(proof.cohort.members.map(row => row.units_30d.value), [75]);
+    assert.deepEqual(proof.demand.evidence, [sha256Hex(canonicalJson(current))]);
+  }
+});
+
+test('a stale bound cutoff cannot be refreshed by copying a current date into SIF or category data', t => {
+  const asin = 'B0SYNPEER1';
+  const { entry, savedForm, dir, store } = trial(t, [{ asin, monthlySales: 75, availableDate: '2026-10-05' }]);
+  const market = attachMacroReport(entry, dir);
+  const params = { asin, country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true };
+  const tool = 'ops_get_listing_traffic_overview', file = 'bound-traffic.json';
+  writeFileSync(join(dir, file), JSON.stringify({ request: { tool, params },
+    data: { overview: { nf: { ratio: 0.8 } }, data_notice: 'Through 2026-11-28' } }));
+  entry.raw_receipt_files.push(file);
+  for (const [provider, tool_name, request, source] of [['sif', tool, params, file],
+    ['sellersprite', 'category_report_detail', { categoryId: '100000:111111' }, market]]) {
+    const path = join(dir, source);
+    writeFileSync(path, JSON.stringify(JSON.parse(readFileSync(path)), null, 2) + '\n');
+    store.recordHistoricalAttempt({ provider, tool_name, params: request, account_scope: 'synthetic',
+      raw_artifact_path: source, payload_sha256: sha256Hex(readFileSync(path)), observation_cutoff_date: '2026-10-01' });
+  }
+  const payloads = entry.raw_receipt_files.map(source_id => {
+    const bytes = readFileSync(join(dir, source_id));
+    const payload = JSON.parse(bytes);
+    return { source_id, payload, source_sha256: sha256Hex(bytes), canonical_payload_sha256: sha256Hex(canonicalJson(payload)) };
+  });
+  for (const inputs of [{}, { payloads }]) {
+    const proof = readSelectionEvidence(entry, savedForm, dir, '2026-11-28', null, store, inputs);
+    assert.deepEqual([proof.cohort.members[0].natural?.value, proof.categoryReport?.row.competition], [undefined, undefined]);
+  }
+  const page = entry.demand_pages.pages[0];
+  for (const [native, ledger] of [['2026-10-01', '2026-11-28'], ['2026-11-28', '2026-10-01']]) {
+    page.observation_cutoff_date = native;
+    const bytes = JSON.stringify(page);
+    const source = 'window-' + native + '.json';
+    writeFileSync(join(dir, source), bytes);
+    entry.demand_pages = { sort: 'monthly_sales_desc', page_files: [source] };
+    store.recordHistoricalAttempt({ provider: 'sellersprite', tool_name: 'asin_list', params: {}, account_scope: 'synthetic',
+      raw_artifact_path: source, payload_sha256: sha256Hex(bytes), observation_cutoff_date: ledger });
+    assert.equal(readSelectionEvidence(entry, savedForm, dir, '2026-11-28', null, store).demand.supported, false);
+  }
+});
+
+test('a historical ASIN ranking cannot benchmark current newcomer sales', t => {
+  const { entry, savedForm, dir } = trial(t, [{ asin: 'B0SYNPEER1', monthlySales: 75, availableDate: '2026-10-05' }]);
+  const { filterSub, pageSize, pageNum, node, order } = entry.q31_page;
+  entry.q31_page.request = { tool: 'asin_list', params: { filterSub, pageSize, pageNum, node, order } };
+  assert.equal(readSelectionEvidence(entry, savedForm, dir, '2026-11-28').q31, true);
+  Object.assign(entry.q31_page, { dataMode: 'NEAR_30_DAYS', periodStart: '2026-09-02', periodEnd: '2026-10-01' });
+  const proof = readSelectionEvidence(entry, savedForm, dir, '2026-11-28');
+  assert.equal(proof.q31, false);
+  assert.equal(proof.cohort.market_reference.scope, 'matched_spec_search_all_ages');
+});
+
+test('the registered form leaf identifies its category even when the peer lists elsewhere', t => {
+  const { entry, savedForm, dir } = trial(t);
+  const read = form => readSelectionEvidence(entry, form, dir, '2026-11-28');
+  assert.deepEqual(read({ ...savedForm, leaf_node_path: '100000:222222' }).leafPath, ['100000', '222222']);
+  entry.form.leaf_node_path = '100000:222222';
+  assert.deepEqual(read(savedForm).leafPath, ['100000', '222222']);
+});
+
+test('partial or ASIN-filtered category reports cannot supply the macro scores', async t => {
+  const { entry, savedForm, dir, store } = trial(t);
+  const file = attachMacroReport(entry, dir);
+  const row = JSON.parse(readFileSync(join(dir, file), 'utf8'));
+  const read = () => readSelectionEvidence(entry, savedForm, dir, '2026-11-28', null, store);
+  for (const payload of [
+    { ...row, request: { asins: ['B0SYNPEER1'] } },
+    { ...row, request: { asin: 'B0SYNPEER1' } },
+    { ...row, sampleProducts: 1, productCount: 1050 },
+  ]) {
+    writeFileSync(join(dir, file), JSON.stringify(payload));
+    assert.equal(read().categoryReport, null);
+  }
+  const body = JSON.stringify(row);
+  writeFileSync(join(dir, file), body);
+  store.recordHistoricalAttempt({ provider: 'sellersprite', tool_name: 'category_report_detail', account_scope: 'synthetic',
+    params: { categoryId: row.categoryId, asins: ['B0SYNPEER1'] }, observation_cutoff_date: '2026-11-28',
+    raw_artifact_path: file, payload_sha256: sha256Hex(body) });
+  assert.equal(read().categoryReport, null);
+  writeFileSync(join(dir, file), JSON.stringify({ ...row, sampleProducts: 4, productCount: 4, page: { hasMore: false } }));
+  assert.ok(read().categoryReport);
+});
+
+test('direct SellerSprite archive import enforces the same category sample as card assembly', t => {
+  const { entry, dir, savedForm } = trial(t);
+  const file = attachMacroReport(entry, dir);
+  const row = JSON.parse(readFileSync(join(dir, file), 'utf8'));
+  for (const raw of [
+    { query: { asins: ['B0SYNPEER1'] }, data: { stat: row } },
+    { data: { request: { params: { asin: 'B0SYNPEER1' } }, stat: row } },
+    { productCount: 2000, data: { stat: { ...row, sampleProducts: 1 } } },
+  ]) {
+    assert.throws(() => ingestSellerSpriteMonthlyArchiveMarket(raw), /sample|样本/i);
+    writeFileSync(join(dir, file), JSON.stringify(raw));
+    assert.equal(readSelectionEvidence(entry, savedForm, dir, '2026-11-28').categoryReport, null);
+  }
+  const valid = { data: { page: { hasMore: false }, stat: { ...row, sampleProducts: 4, productCount: 4 } } };
+  assert.equal(ingestSellerSpriteMonthlyArchiveMarket(valid).concentrations.product.value, 0.28);
+});
+
+test('a monthly search covering exactly the card’s trailing 30 days supplies demand without live Keepa corroboration', t => {
+  const asin = 'B0SYNPEER1';
+  const { entry, dir, savedForm } = trial(t, [{ asin, price: 48, monthlySales: 75 }]);
+  const page = entry.demand_pages.pages[0];
+  Object.assign(page, { dataMode: 'MONTHLY', dataMonth: '202611', periodStart: '2026-11-01', periodEnd: '2026-11-30',
+    observed_at: '2026-11-30' });
+  writeFileSync(join(dir, 'keepa-' + asin + '.json'), JSON.stringify({ asin, ts: ['2026-06-01', '2026-11-24'], series: { price: [60, 60] } }));
+  const read = day => readSelectionEvidence(entry, savedForm, dir, day);
+  const november = read('2026-11-30');
+  assert.equal(november.demand.value, 75);
+  assert.equal(november.demand.period, '2026-11-01/2026-11-30');
+  assert.equal(november.keepaHistory.get(asin).window_90d.through, '2026-11-24');
+  assert.equal(read('2026-12-01').demand.supported, false);
+  page.observation_cutoff_date = '2026-10-01';
+  assert.equal(read('2026-11-30').demand.supported, false);
+});
+
+test('native category_stats_list supplies all five macro measurements and the family sample count', async t => {
+  const { entry, dir, run } = trial(t);
+  const file = entry.raw_receipt_files.find(name => name.startsWith('market-'));
+  writeFileSync(join(dir, file), JSON.stringify({ dataMonth: '202610', items: [{ categoryId: '100000:111111', topProducts: 100,
+    top10ProductCrn: 31, top10BrandCrn: 42, top10SellerCrn: 50, newRatio: 18, newSalesRatio: 12 }] }));
+  const market = (await run()).batch.candidates[0].market;
+  assert.deepEqual([market?.concentrations?.product?.value, market?.concentrations?.brand?.value, market?.concentrations?.seller?.value,
+    market?.newcomer?.count_share?.value, market?.newcomer?.unit_sales_share?.value], [0.31, 0.42, 0.50, 0.18, 0.12]);
+});
+
+test('retrieving a monthly ASIN query today preserves its historical grain for demand and Keepa', t => {
+  const asin = 'B0SYNPEER1';
+  const { entry, savedForm, dir, store } = trial(t, [{ asin, price: 40, monthlySales: 90 }]);
+  const pageFile = 'monthly-search.json';
+  const page = { items: entry.demand_pages.pages[0].items, page: { cursor: 0, hasMore: false } };
+  const keepaFile = 'keepa-' + asin + '.json';
+  writeFileSync(join(dir, keepaFile), JSON.stringify({ asin, ts: ['2026-06-01', '2026-11-24'], series: { price: [60, 60] } }));
+  entry.raw_receipt_files = [pageFile, keepaFile];
+  entry.demand_pages = { sort: 'monthly_sales_desc', page_files: [pageFile] };
+  for (const [index, params] of [{ dataMode: 'MONTHLY' }, { dataMonth: '202601' }].entries()) {
+    const body = JSON.stringify({ ...page, observed_at: '2026-11-28', case_id: index });
+    writeFileSync(join(dir, pageFile), body);
+    store.recordHistoricalAttempt({ provider: 'sellersprite', tool_name: 'asin_list', account_scope: 'synthetic',
+      params, observation_cutoff_date: '2026-11-28', raw_artifact_path: pageFile, payload_sha256: sha256Hex(body) });
+    const proof = readSelectionEvidence(entry, savedForm, dir, '2026-11-28', null, store);
+    assert.equal(proof.demand.supported, false);
+    assert.equal(proof.keepaHistory.get(asin).window_90d.through, '2026-11-24');
+  }
+});
+
+test('SIF natural exposure must have a data or ledger date inside the card observation window', t => {
+  const asin = 'B0SYNPEER1';
+  const { entry, savedForm, dir, store } = trial(t, [{ asin, price: 40, monthlySales: 90, availableDate: '2026-10-05', reviewCount: 5 }]);
+  const file = 'traffic-dated.json';
+  entry.raw_receipt_files.push(file);
+  const params = { asin, country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true };
+  const tool = 'ops_get_listing_traffic_overview';
+  const share = () => readSelectionEvidence(entry, savedForm, dir, '2026-11-28', null, store).cohort.members[0].natural?.value;
+  const write = (data, request) => writeFileSync(join(dir, file), JSON.stringify({ data, ...(request ? { request } : {}) }));
+  const body = { overview: { nf: { ratio: 0.65 } } };
+  write({ ...body, data_notice: 'Data updated through 2026-10-25' }, { tool, params });
+  assert.equal(share(), undefined);
+  write({ ...body, data_notice: 'Data updated through 2026-11-27' }, { tool, params });
+  assert.equal(share(), 0.65);
+  write(body);
+  store.recordHistoricalAttempt({ provider: 'sif', tool_name: tool, account_scope: 'synthetic', params, observation_cutoff_date: '2026-10-25',
+    raw_artifact_path: file, payload_sha256: sha256Hex(readFileSync(join(dir, file))) });
+  assert.equal(share(), undefined);
+});
+
+test('a native macro report scores its five items while a completed vertical search with no newcomers scores zero', async t => {
+  const { entry, dir, run, recordReview } = pricedTrial(t, [{ asin: 'B0SYNPEER1', price: 49.99, monthlySales: 173 }]);
+  delete entry.q31_page;
+  const file = attachMacroReport(entry, dir);
+  await recordReview('B0SYNPEER1');
+  const { batch, scored } = await run();
+  const card = batch.candidates[0], items = scored.candidates[0].items;
+  assert.equal(card.market?.report_id, file);
+  assert.deepEqual([card.market.period, card.market.newcomer_sales_window], ['2026-10-30/2026-11-28', 'latest_30_days']);
+  assert.deepEqual([card.market.concentrations.product.value, card.market.concentrations.brand.value,
+    card.market.concentrations.seller.value, card.market.newcomer.count_share.value, card.market.newcomer.unit_sales_share.value],
+    [0.28, 0.35, 0.31, 0.19, 0.12]);
+  for (const id of ['product_dispersion', 'brand_dispersion', 'seller_dispersion', 'new_product_count_share', 'new_product_sales_share']) {
+    assert.equal(items.find(row => row.id === id).status, 'scored', id);
+  }
+  assert.deepEqual(card.newcomer_cohort.members, []);
+  assert.equal(card.newcomer_cohort.query_complete, true);
+  assert.equal(card.newcomer_cohort.reference_supported, true);
+  assert.notEqual(card.selection_hold, 'pending_evidence');
+  assert.equal(preflightCandidateForPaidOpenAi(card).eligible_for_paid_openai, true);
+  assert.doesNotMatch(renderCardChecks(scored.candidates[0], card, {}, {}), /新品起步样板待补证/);
+  for (const id of ['low_rating_sales_performance', 'natural_visibility_development']) {
+    assert.equal(items.find(row => row.id === id).score, 0, id);
+  }
+});
+
+test('vertical newcomers use the observed benchmark and their own 30-day SIF overview', async t => {
+  const { entry, dir, run, store } = trial(t, [
+    { asin: 'B0SYNPEER1', price: 49.99, monthlySales: 200, availableDate: '2026-10-05', reviewCount: 10 },
+    { asin: 'B0SYNSEED1', price: 49.99, monthlySales: 180, availableDate: '2026-10-10', seed_merged_reviews: true },
+    { asin: 'B0SYNOTHER', price: 49.99, monthlySales: 40, availableDate: '2026-10-01' },
+  ], ['B0SYNOTHER']);
+  delete entry.q31_page;
+  attachMacroReport(entry, dir, { avgSales: 0 });
+  const file = 'sif-overview.json';
+  entry.raw_receipt_files.push(file);
+  const request = { tool: 'ops_get_listing_traffic_overview', params: { country: 'US', asin: 'B0SYNPEER1',
+    timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true } };
+  for (const overview of [{ nf: { ratio: 0.75 } }, [{ name: '自然流量', ratio: 0.75 }]]) {
+    writeFileSync(join(dir, file), JSON.stringify({ request, data: { overview, data_notice: 'Data updated through 2026-11-27' } }));
+    const { batch, scored } = await run();
+    const cohort = batch.candidates[0].newcomer_cohort;
+    assert.deepEqual(cohort.members.filter(row => row.status === 'qualified').map(row => row.asin), ['B0SYNPEER1']);
+    assert.equal(cohort.members.find(row => row.asin === 'B0SYNPEER1').natural.value, 0.75);
+    const score = scored.candidates[0];
+    assert.ok(score.items.find(item => item.id === 'natural_visibility_development').score > 0);
+    assert.deepEqual([score.diagnostics.newcomers.references.sales_median, score.diagnostics.newcomers.references.effective_sales_median], [0, 10]);
+  }
+  request.params.timePieceValue = '7';
+  writeFileSync(join(dir, file), JSON.stringify({ request, data: { overview: { nf: { ratio: 0.75 } } } }));
+  const weekly = (await run()).batch.candidates[0].newcomer_cohort;
+  assert.equal(weekly.members.find(row => row.asin === 'B0SYNPEER1').natural?.value ?? null, null);
+  const body = { data: { overview: { nf: { ratio: 0.55 } } } };
+  const bytes = JSON.stringify(body);
+  writeFileSync(join(dir, file), bytes);
+  store.recordHistoricalAttempt({ provider: 'sif', account_scope: 'synthetic', tool_name: request.tool,
+    observation_cutoff_date: '2026-11-28', params: { ...request.params, timePieceValue: '30' },
+    payload_sha256: sha256Hex(bytes), raw_artifact_path: file });
+  const restored = (await run()).batch.candidates[0].newcomer_cohort;
+  assert.equal(restored.members.find(row => row.asin === 'B0SYNPEER1').natural?.value, 0.55);
+});
+
+test('re-exporting a row-only SellerSprite page binds the Keepa spot to its ledger observation day', t => {
+  const asin = 'B0SYNPEER1';
+  const { entry, dir, savedForm, store } = trial(t, [{ asin, price: 48, fulfillment: 'FBA', monthlySales: 90 }]);
+  const page = { dataMode: 'NEAR_30_DAYS', items: [{ asin, price: 48, fulfillment: 'FBA', monthlySales: 90 }], page: { hasMore: false } };
+  const pageFile = 'ss-search-page.json';
+  const bytes = JSON.stringify(page, null, 2);
+  writeFileSync(join(dir, pageFile), bytes);
+  entry.demand_pages = { page_files: [pageFile], sort: 'monthly_sales_desc' };
+  const keepaFile = 'keepa-' + asin + '.json';
+  writeFileSync(join(dir, keepaFile), JSON.stringify({ asin, ts: ['2026-06-01', '2026-11-24'], series: { price: [60, 60] } }));
+  entry.raw_receipt_files = [keepaFile, pageFile];
+  const window = day => readSelectionEvidence(entry, savedForm, dir, day, null, store).keepaHistory.get(asin).window_90d;
+  for (const [tool, day, nextDay] of [['asin_list', '2026-11-27', '2026-11-28'],
+    ['sellersprite_mcp_receipt', '2026-11-28', '2026-11-29']]) {
+    store.recordHistoricalAttempt({ account_scope: 'offline', provider: 'sellersprite', tool_name: tool,
+      observation_cutoff_date: day, params: { dataMode: 'NEAR_30_DAYS' }, raw_artifact_path: pageFile, payload_sha256: sha256Hex(bytes) });
+    assert.equal(window(day).through, day);
+    assert.equal(window(nextDay).through, '2026-11-24');
+  }
+});
+
+test('visually uncertain peers contribute only to the upper comparable demand bound at the observed cutoff', t => {
+  const { entry, dir, savedForm } = trial(t, [
+    { asin: 'B0SYNPEER1', price: 40, monthlySales: 90 }, { asin: 'B0SYNPEER2', price: 40, monthlySales: 60 },
+  ]);
+  const packet = entry.selection_evidence.spec_matches[1];
+  Object.assign(packet.receipt.result.output, { verdict: 'unknown', comparable_for_q31: 'unknown' });
+  packet.receipt_sha256 = sha256Hex(canonicalJson(packet.receipt));
+  const proof = readSelectionEvidence(entry, savedForm, dir, '2026-12-03');
+  assert.deepEqual(proof.demand.value_range, [90, 150]);
+  assert.equal(proof.demand.period, '2026-11-04/2026-12-03');
+  assert.ok(proof.peers.uncertain.has('B0SYNPEER2'));
+});
+
+test('bound exact bids keep their common observation period and nested exact range; SIF signals enforce a month', t => {
+  const { entry, dir, savedForm } = trial(t);
+  const main = entry.selection_evidence.main_purchase_entry;
+  main.input.reverse_receipts[0].dataMonth = '202610';
+  main.receipt = selectionTaskReceipt('main-purchase-entry', main.input, main.receipt.result);
+  main.receipt_sha256 = sha256Hex(canonicalJson(main.receipt));
+  const bids = readSelectionEvidence(entry, savedForm, dir, '2026-11-28').bids;
+  assert.ok(bids.entries.every(row => row.volume?.period === '202610' && row.volume.value > 0));
+  delete main.input.reverse_receipts[0].dataMonth;
+  const reverseRef = 'reverse-monthly.json';
+  main.input.reverse_receipts[0].receipt_ref = reverseRef;
+  main.receipt = selectionTaskReceipt('main-purchase-entry', main.input, { ...main.receipt.result, evidence_refs: [reverseRef] });
+  main.receipt_sha256 = sha256Hex(canonicalJson(main.receipt));
+  entry.raw_receipt_files.push(reverseRef);
+  writeFileSync(join(dir, reverseRef), JSON.stringify({ data: { dataMonth: '202611', items: [{ query: 'synthetic box' }] } }));
+  assert.equal(readSelectionEvidence(entry, savedForm, dir, '2026-11-28').bids.volume_period, '202611');
+  const plan = extractSifThreeTierBidPlan({ queries: [
+    { query: 'synthetic box', ss_row: { ppc: { exact: { min: 0.4, value: 0.6, max: 0.9 } } } },
+    { query: 'synthetic broad', ss_row: { bid: { value: 3 } } },
+  ] });
+  const exact = plan.entries[0].sellersprite;
+  assert.deepEqual([exact.low, exact.value, exact.high], [0.4, 0.6, 0.9]);
+  assert.equal(plan.entries[1].sellersprite, null);
+  assert.equal(validateSifCall('market_get_asin_keyword_signals', { time_type: 'lately', time_value: '7' }).valid, false);
+  assert.equal(validateSifCall('market_get_asin_keyword_signals', { time_type: 'lately', time_value: '30' }).valid, true);
+  assert.equal(validateSifCall('market_assess_keyword_promotion', { keywords: ['synthetic box'] }).valid, true);
+});
 
 test('a factory-sized scenario keeps its package while the comparable ASIN supplies the official referral rate', async t => {
   const { entry, run } = pricedTrial(t, [{ asin: 'B0SYNPEER1', price: 49.99, monthlySales: 100 }]);
   const pkg = { length_in: 20, width_in: 13, height_in: 8, unit_weight_lb: 4.2 };
   entry.quotes_1688[0].pkg = pkg;
+  entry.quotes_1688[0].pkg_confirmed_by_factory = true;
   Object.assign(entry.scenario_builders[0], { package_source: 'factory_quote', referral_fraction: 0.08 });
   const card = (await run()).batch.candidates[0];
   const [scenario] = card.economics.scenarios;
@@ -55,6 +716,123 @@ test('a factory-sized scenario keeps its package while the comparable ASIN suppl
   assert.deepEqual(scenario.cost_ledger.pkg, pkg);
   assert.equal(scenario.cost_ledger.lines.find(row => row.id === 'fulfillment').amount_usd.toFixed(2), '15.39');
   assert.equal(scenario.cost_ledger.referral_terms.referral_fraction, 0.15);
+});
+
+test('seasonal cards build both operating periods from observed prices and quotes', async t => {
+  const { entry, run } = pricedTrial(t, [{ asin: 'B0SYNPEER1', price: 49.99, monthlySales: 100 }]);
+  entry.candidate.product_seasonality = 'seasonal';
+  entry.paired_seasonal = { off_peak_scenarios: [{ price_usd: 999 }] };
+  const card = (await run()).batch.candidates[0];
+  assert.equal(card.product_seasonality, 'seasonal');
+  assert.deepEqual(card.economics.operating_periods.map(period => period.id), ['off_peak', 'peak']);
+  for (const period of card.economics.operating_periods) {
+    assert.deepEqual(period.scenarios.map(scenario => scenario.price_anchor.value), [49.99]);
+  }
+});
+
+test('every price scenario carries wood and magnetic freight from the card specification', async t => {
+  const peers = [{ asin: 'B0SYNPEER1', price: 50, monthlySales: 100 }, { asin: 'B0SYNPEER2', price: 30, monthlySales: 90 }];
+  for (const [physicalSpec, surcharge] of [
+    [{ material: 'aluminum_alloy', structure: 'grinder_with_magnetic_catch_cup' }, 1],
+    [{ material: 'solid_olivewood' }, 1],
+    [{ material: 'steel', is_wood_or_magnetic: true }, 1],
+    [{ material: 'stainless_steel', structure: 'non_magnetic_lid' }, 0],
+  ]) {
+    const { entry, run } = pricedTrial(t, peers);
+    entry.form.physical_spec = physicalSpec;
+    const scenarios = (await run()).batch.candidates[0].economics.scenarios;
+    assert.equal(scenarios.length, 2);
+    for (const { cost_ledger } of scenarios) {
+      const freight = cost_ledger.lines.find(line => line.id === 'headhaul');
+      assert.equal(cost_ledger.headhaul.surcharge_cny_per_kg, surcharge, JSON.stringify(physicalSpec));
+      assert.equal(freight.components.includes('wood_surcharge'), Boolean(surcharge));
+    }
+  }
+});
+
+test('a verified category referral rule prices every peer using the single rate or its applicable tier', async t => {
+  const peers = [{ asin: 'B0SYNPEER1', price: 50, monthlySales: 100 }, { asin: 'B0SYNPEER2', price: 30, monthlySales: 90 }];
+  const { entry, run, dir } = pricedTrial(t, peers);
+  const estimate = (price, rate) => makeSpApiFeesEstimate({ asin: peers[0].asin, priceUsd: price, referralUsd: price * rate, fbaUsd: 4 });
+  for (const [fees, expectedLow] of [
+    [estimate(50, 0.08), 0.08],
+    [{ FeesEstimateResultList: [estimate(50, 0.08).FeesEstimateResult, estimate(30, 0.12).FeesEstimateResult] }, 0.12],
+  ]) {
+    entry.sp_api_calibration_inputs.feesEstimateRaw = fees;
+    writeFileSync(join(dir, entry.raw_receipt_files.find(name => name.endsWith('-feesEstimateRaw.json'))), JSON.stringify(fees));
+    const card = (await run()).batch.candidates[0];
+    assert.equal(card.sp_api_calibration.fee_calibration_status, 'verified');
+    assert.deepEqual(card.economics.scenarios.map(({ cost_ledger }) => [cost_ledger.price_usd, cost_ledger.referral_terms.referral_fraction]),
+      [[30, expectedLow], [50, 0.08]]);
+    for (const scenario of card.economics.scenarios) {
+      const referral = scenario.cost_ledger.lines.find(row => row.id === 'referral');
+      assert.equal(scenario.calculation.lines.find(row => row.id === 'referral').amount_usd, referral.amount_usd);
+      assert.equal(scenario.margin.value, scenario.calculation.margin);
+    }
+  }
+  // At the reference price, the first $30 costs 5% and the remaining $20 costs 12.5% ($4 in total).
+  // At $30, the same published schedule charges only the first tier.
+  const fees = estimate(50, 0.08);
+  entry.sp_api_calibration_inputs.feesEstimateRaw = fees;
+  writeFileSync(join(dir, entry.raw_receipt_files.find(name => name.endsWith('-feesEstimateRaw.json'))), JSON.stringify(fees));
+  const name = 'verified-category-rate.json';
+  const rule = { fee_category: 'Everything Else', comparable_asin: peers[0].asin, sp_api_verified: true,
+    official_source_url: 'https://sell.amazon.com/pricing', effective_from: '2027-02-01',
+    referral_schedule: { type: 'tiered', tiers: [{ up_to_usd: 30, rate: 0.05 }, { up_to_usd: null, rate: 0.125 }] } };
+  writeFileSync(join(dir, name), JSON.stringify({ ok: true, command: 'rate-lookup', mode: 'verified_rule_registered', rule }));
+  entry.raw_receipt_files.push(name);
+  assert.deepEqual((await run()).batch.candidates[0].economics.scenarios.map(({ cost_ledger }) => cost_ledger.referral_terms.referral_fraction),
+    [0.05, 0.08]);
+  entry.raw_receipt_files.pop();
+  const sparse = { FeesEstimateResultList: [estimate(50, 0.08).FeesEstimateResult, estimate(20, 0.12).FeesEstimateResult] };
+  entry.sp_api_calibration_inputs.feesEstimateRaw = sparse;
+  writeFileSync(join(dir, entry.raw_receipt_files.find(file => file.endsWith('-feesEstimateRaw.json'))), JSON.stringify(sparse));
+  const unmatched = (await run()).batch.candidates[0].economics.scenarios.find(scenario => scenario.cost_ledger.price_usd === 30);
+  assert.equal(unmatched.cost_ledger.lines.find(row => row.id === 'referral').status, 'pending');
+  assert.equal(unmatched.margin.value, null);
+});
+
+test('Q31 requires the unfiltered leaf in both the captured request and its native request ledger', async t => {
+  for (const filter of [{ launchDateStart: '2026-09-01' }, { maxPrice: 50 }, { includeKeywords: ['organizer'] },
+    { filters: { ratingMin: 4, reviewsMax: 50 } }]) {
+    for (const native of [false, true]) {
+      const { entry, store, run } = trial(t);
+      const { items, page, ...query } = entry.q31_page;
+      Object.assign(query, filter);
+      if (native) {
+        const response = { items, page };
+        entry.q31_page = { structuredContent: { data: response } };
+        const attempt = store.reserveRequestAttempt({ account_scope: 'test-filter', provider: 'sellersprite',
+          tool_name: 'asin_list', observation_cutoff_date: '2026-11-28', params: query });
+        store.markAttemptInFlight(attempt.attempt_id);
+        store.completeAttempt(attempt.attempt_id, { payload: response });
+      } else {
+        Object.assign(entry.q31_page, filter);
+      }
+      const checks = (await run()).batch.candidates[0].selection_checks;
+      assert.deepEqual([checks.q31_leaf_page, checks.complete_leaf_count], [false, null], JSON.stringify(filter));
+    }
+  }
+});
+
+test('truncation on an earlier page and unknown sales on a surviving family each leave demand incomplete', () => {
+  const pages = [
+    { page: { cursor: 0, nextCursor: 2, hasMore: true }, items: [{ asin: 'A', monthlySales: 12 }, { asin: 'B', monthlySales: 0 }] },
+    { page: { cursor: 2, hasMore: false }, items: [{ asin: 'C', monthlySales: 0 }] },
+  ];
+  const metric = (records, excluded = []) => buildVerifiedComparableDemandMetric({ sort: 'monthly_sales_desc', pages: records, excluded_asins: excluded });
+  assert.equal(metric(pages).value, 12);
+  for (const change of [
+    records => { records[0].page.truncated = true; },
+    records => { records[1].items[0].monthlySales = null; },
+  ]) {
+    const records = structuredClone(pages);
+    change(records);
+    const demand = metric(records);
+    assert.deepEqual([demand.value, demand.supported, demand.coverage_supported, demand.observed_partial_floor_units], [null, false, false, 12]);
+  }
+  pages[1].items[0].monthlySales = null;
+  assert.equal(metric(pages, ['C']).value, 12);
 });
 
 test('routine coupons preserve the list-price FBA tier and redemption fee through assembly and scoring', async t => {
@@ -65,6 +843,13 @@ test('routine coupons preserve the list-price FBA tier and redemption fee throug
     if (source === 'recipe') Object.assign(entry.scenario_builders[0], terms, { package_source: 'factory_quote' });
     const { batch, scored } = await run();
     const [sc] = batch.candidates[0].economics.scenarios;
+    if (source === 'recipe') {
+      assert.notEqual(sc.cost_ledger.list_price_usd, terms.list_price_usd);
+      assert.notEqual(sc.cost_ledger.ongoing_coupon_usd, terms.ongoing_coupon_usd);
+      assert.equal(sc.price_anchor.value, peer.price);
+      assert.ok(Number.isFinite(sc.calculation.margin));
+      continue;
+    }
     for (const record of [sc, sc.cost_ledger]) {
       assert.equal(record.list_price_usd, 52, source);
       assert.equal(record.ongoing_coupon_usd, 4, source);
@@ -74,38 +859,27 @@ test('routine coupons preserve the list-price FBA tier and redemption fee throug
       assert.equal(lines.find(row => row.id === 'fulfillment').amount_usd.toFixed(2), '7.67');
       assert.equal(lines.find(row => row.id === 'other_applicable').amount_usd, 1.25);
     }
-    if (source === 'peer') {
-      entry.demand_pages.pages[0].items[0].coupon_campaign_units = 50;
-      const updated = (await run()).batch.candidates[0].economics.scenarios[0].cost_ledger;
-      assert.equal(updated.coupon_campaign_units, 50);
-      assert.equal(updated.lines.find(row => row.id === 'other_applicable').amount_usd, 1.30);
-    }
+    entry.demand_pages.pages[0].items[0].coupon_campaign_units = 50;
+    const updated = (await run()).batch.candidates[0].economics.scenarios[0].cost_ledger;
+    assert.equal(updated.coupon_campaign_units, 50);
+    assert.equal(updated.lines.find(row => row.id === 'other_applicable').amount_usd, 1.30);
   }
 });
 
-test('the primary operating margin must cover the evidenced lower price even when the high-price kit qualifies', async t => {
+test('lower and upper scenario margins derive from both surviving peers even when only the high-priced recipe is supplied', async t => {
   const high = { asin: 'B0SYNPEER1', price: 49.99, monthlySales: 100 };
   const low = { asin: 'B0SYNPEER2', price: 29.99, monthlySales: 90 };
   const { entry, run } = pricedTrial(t, [high, low]);
-  const lowRecipe = { id: 'lower', target_variant_asin: low.asin, quote_id: 'complete-kit' };
-  for (const range of [undefined, [29.99, 49.99]]) {
-    entry.candidate.screening.reference_price_usd.supported_price_range = range;
+  for (const recipes of [[entry.scenario_builders[0]], [], [{ id: 'invented', price_usd: 95, quote_id: 'complete-kit' }]]) {
+    entry.scenario_builders = recipes;
     const { batch, scored } = await run();
     assert.equal(batch.candidates[0].selection_checks.price_band, true);
-    assert.equal(batch.candidates[0].selection_hold, 'pending_evidence');
+    const scenarios = batch.candidates[0].economics.scenarios;
+    assert.deepEqual(scenarios.map(row => row.price_anchor.value).sort((a, b) => a - b), [29.99, 49.99]);
+    const margins = scored.candidates[0].diagnostics.economics.margin_range;
+    assert.ok(margins[0] < 0.30 && margins[1] > 0.30);
     assert.equal(scored.candidates[0].qualification.counts_toward_target, false);
-    assert.match(scored.candidates[0].qualification.reasons.join(' '), /未覆盖.*价格带下沿/);
   }
-  entry.scenario_builders.push(lowRecipe);
-  const covered = await run();
-  assert.notEqual(covered.batch.candidates[0].selection_hold, 'pending_evidence');
-  const margins = covered.scored.candidates[0].diagnostics.economics.margin_range;
-  assert.ok(margins[0] < 0.30 && margins[1] > 0.30);
-  entry.peer_comparability_rulings = [{ scenario_id: 'lower', status: 'confirmed_excluded',
-    source: 'kit-photo', reason: 'This scenario pairs the price with a different kit.' }];
-  const invalidLow = await run();
-  assert.equal(invalidLow.batch.candidates[0].selection_hold, 'pending_evidence');
-  assert.equal(invalidLow.scored.candidates[0].qualification.counts_toward_target, false);
 });
 
 test('official assembly selects comparable ASINs from the full visual cohort and resolves mixed Batch lines by custom_id', async t => {
@@ -121,7 +895,8 @@ test('official assembly selects comparable ASINs from the full visual cohort and
     workflow_request_id: first.receipt.receipt.logical_request_id, workflow_result: first.receipt.result } },
     reconciliation: { items: [{ custom_id: 'fresh', usable: true, workflow_request_id: last.receipt.receipt.logical_request_id,
       workflow_result: last.receipt.result }] } };
-  proof.spec_matches = ['fresh', 'cached'].map(custom_id => ({ manifest, receipt, custom_id }));
+  proof.spec_matches = ['fresh', 'cached'].map(custom_id => ({ manifest, receipt, custom_id,
+    receipt_sha256: sha256Hex(canonicalJson(receipt)) }));
   const result = await run();
   const card = result.batch.candidates[0];
   assert.equal(card.selection_checks.visual_peers, true);
@@ -146,32 +921,58 @@ test('Q31 keeps the whole leaf Top 100 when comparable search legitimately stops
   entry.q31_page.items.pop();
   const skipped = (await run()).batch.candidates[0];
   assert.equal(skipped.selection_checks.q31_leaf_page, false);
-  assert.equal(skipped.newcomer_cohort.query_complete, false);
+  assert.equal(skipped.newcomer_cohort.query_complete, true);
 });
 
-test('Q31 verifies both newcomer sales and the family sales underlying the market median against the leaf page', async t => {
-  const { entry, run } = trial(t);
-  const cohort = entry.candidate.newcomer_cohort;
-  for (const source of [cohort.members[0], cohort.market_reference.families[0]]) {
-    const row = entry.q31_page.items.find(item => item.asin === (source.asin ?? source.family_id));
-    row.units = 1000;
-    const { batch, scored } = await run();
-    assert.equal(batch.candidates[0].selection_checks.q31_leaf_page, false);
-    assert.equal(scored.candidates[0].diagnostics.newcomers.references.sales_median, null);
-    row.units = source.units_30d.value;
-  }
-  assert.equal((await run()).batch.candidates[0].selection_checks.q31_leaf_page, true);
+test('a complete leaf supplies all-age sales while vertical newcomer membership requires a visual match', async t => {
+  const { entry, run } = trial(t, [{ asin: 'B0SYNPEER1', price: 40, monthlySales: 175, availableDate: '2026-10-01' }]);
+  entry.q31_page.items[0].bsr = 10;
+  const extra = { ...entry.q31_page.items[0], asin: 'B0SYNQ3101', units: 80, bsr: 20, subcategories: [{ code: '111111', rank: 2 }] };
+  entry.q31_page.items.push(extra);
+  entry.candidate.newcomer_cohort.members = [{ asin: extra.asin, comparability_verdict: 'excluded_different_task', units_30d: { value: 9999 } }];
+  const { batch } = await run();
+  const card = batch.candidates[0];
+  assert.equal(card.selection_checks.q31_leaf_page, true);
+  assert.equal(card.selection_checks.complete_leaf_count, 2);
+  const cohort = card.newcomer_cohort;
+  assert.deepEqual(cohort.members.map(row => [row.asin, row.comparability_verdict, row.units_30d.value]), [
+    ['B0SYNPEER1', 'comparable', 175],
+  ]);
+  assert.deepEqual(cohort.market_reference.families.map(row => row.units_30d.value), [175, 80]);
+  entry.q31_page.items.reverse();
+  const reversed = (await run()).batch.candidates[0];
+  assert.equal(reversed.selection_checks.q31_leaf_page, false);
+  assert.equal(reversed.newcomer_cohort.query_complete, true);
 });
 
-test('complete representative-variant pages retain the verified price and margin while parent demand stays unknown', async t => {
+test('complete representative-variant pages score bounded demand range when uninspected or excluded siblings exist and exact demand when all variants match', async t => {
   const { entry, run } = pricedTrial(t, [{ asin: 'B0SYNPEER1', parent: 'B0SYNPAR01',
     price: 49.99, monthlySales: 100, monthlySalesScope: 'representative_variant' }]);
   const { batch, scored } = await run();
   const card = batch.candidates[0];
   assert.equal(card.selection_checks.pagination, true);
   assert.equal(card.metrics.purchase_demand_scale.value, null);
+  assert.deepEqual(card.metrics.purchase_demand_scale.value_range, [0, 100]);
+  assert.equal(card.metrics.purchase_demand_scale.supported, true);
+  assert.equal((scored.candidates[0].items ?? scored.candidates[0].operating_periods[0].items)
+    .find(item => item.id === 'purchase_demand_scale').status, 'scored');
   assert.equal(card.screening.reference_price_usd.value, 49.99);
   assert.ok(scored.candidates[0].diagnostics.economics.margin_range[0] > 0);
+
+  // Pure comparable variants (all 2 variations observed & comparable) + trailing null-after-0 row + full small leaf (<100 items, hasMore: false)
+  const { entry: pureEntry, run: runPure } = pricedTrial(t, [
+    { asin: 'B0SYNPEER1', parent: 'B0SYNPAR02', variations: 2, price: 49.99, monthlySales: 120, monthlySalesScope: 'representative_variant' },
+    { asin: 'B0SYNPEER2', parent: 'B0SYNPAR02', variations: 2, price: 49.99, monthlySales: 120, monthlySalesScope: 'representative_variant' },
+    { asin: 'B0SYNZERO1', parent: 'B0SYNZERO1', variations: 1, price: 49.99, monthlySales: 0, monthlySalesScope: 'representative_variant' },
+    { asin: 'B0SYNNULL1', parent: 'B0SYNNULL1', variations: 1, price: 49.99, monthlySales: null, monthlySalesScope: 'representative_variant' },
+  ], ['B0SYNNULL1', 'B0SYNZERO1']);
+  pureEntry.q31_page.page = { cursor: 0, size: 100, hasMore: false, truncated: false };
+  const pureRes = await runPure();
+  assert.equal(pureRes.batch.candidates[0].selection_checks.pagination, true);
+  assert.equal(pureRes.batch.candidates[0].selection_checks.q31_leaf_page, true);
+  assert.equal(pureRes.batch.candidates[0].selection_checks.complete_leaf_count, 3);
+  assert.equal(pureRes.batch.candidates[0].metrics.purchase_demand_scale.value, 120);
+
   entry.demand_pages.pages[0].page.hasMore = true;
   assert.equal((await run()).batch.candidates[0].selection_checks.pagination, false);
 });
@@ -207,7 +1008,7 @@ test('native multi-sheet Luna input preserves tile order across two raw pages an
   const receipt = { status: 'ready', content_status: 'usable', triage: { items }, receipts: requests.map(request => ({
     status: 'completed', content_status: 'usable', logical_request_id: workflowLogicalRequestId('luna-triage', input, request),
   })) };
-  entry.selection_evidence.stage1_sheets = [{ input, receipt, sheet_images }];
+  entry.selection_evidence.stage1_sheets = [{ input, receipt, sheet_images, receipt_sha256: sha256Hex(canonicalJson(receipt)) }];
   assert.equal((await run()).batch.candidates[0].selection_checks.visual_peers, true);
   receipt.triage.items.at(-1).sheet_index = 1;
   assert.equal((await run()).batch.candidates[0].selection_checks.visual_peers, false);
@@ -238,7 +1039,8 @@ test('a missing reference value is derived from the surviving ASIN and an unveri
   const card = (await run()).batch.candidates[0];
   assert.equal(card.screening.reference_price_usd.value, 40);
   assert.equal(card.selection_checks.price_band, true);
-  assert.equal(card.economics.scenarios.find(row => row.id === 'pending-factory').coherent, false);
+  assert.ok((card.economics?.scenarios ?? []).every(row => row.id !== 'pending-factory'));
+  assert.ok((card.economics?.scenarios ?? []).every(row => row.margin?.value == null));
   assert.equal(card.selection_hold, 'pending_evidence');
 });
 
@@ -316,6 +1118,8 @@ test('original single CLI image and Terra receipt hashes bind their exact input,
   const prepared = prepareWorkflowTaskRequest('spec-matcher', terra.input);
   const id = 'cli-task-' + sha256Hex(canonicalJson(['openai-default', 'spec-matcher', prepared.request, false, true]));
   terra.receipt.receipt.logical_request_id = id;
+  luna.receipt_sha256 = sha256Hex(canonicalJson(luna.receipt));
+  terra.receipt_sha256 = sha256Hex(canonicalJson(terra.receipt));
   assert.equal((await run()).batch.candidates[0].selection_checks.visual_peers, true);
   assert.equal(readSelectionWorkflowLine(terra, 'spec-matcher', { form: { ...entry.form, spec_version: 2 } }), null);
   assert.equal(readSelectionWorkflowLine({ ...terra, account_scope: 'different' }, 'spec-matcher'), null);
@@ -328,4 +1132,316 @@ test('original single CLI image and Terra receipt hashes bind their exact input,
   assert.equal(readSelectionWorkflowLine(batch, 'spec-matcher'), null);
   luna.sheet_images[0] = 'data:image/png;base64,' + Buffer.concat([imageBytes, Buffer.from([1])]).toString('base64');
   assert.equal((await run()).batch.candidates[0].selection_checks.visual_peers, false);
+});
+
+test('real SPEC_MATCH_VERDICTS approximate_match with comparable_for_q31=true and zero component_gaps passes peer and 1688 vision gates', async t => {
+  const { entry, run, dir, recordReview, savedForm } = pricedTrial(t, [{ asin: 'B0SYNPEER1', variations: 1, price: 49.99, monthlySales: 100 }]);
+  const match = entry.selection_evidence.spec_matches[0];
+  const approxOut = { ...match.receipt.result.output, verdict: 'approximate_match', comparable_for_q31: true };
+  match.receipt = { ...match.receipt, result: { output: approxOut } };
+  const prepared = prepareWorkflowTaskRequest('spec-matcher', match.input);
+  match.receipt.receipt = { logical_request_id: workflowLogicalRequestId('spec-matcher', prepared.input, prepared.request) };
+  match.receipt_sha256 = sha256Hex(canonicalJson(match.receipt));
+  entry.quotes_1688[0] = bindQuoteEvidence(entry.quotes_1688[0], savedForm, { baseDir: dir, verdict: 'approximate_match' });
+  await recordReview('B0SYNPEER1');
+  const res = await run();
+  assert.equal(res.batch.candidates[0].selection_checks.visual_peers, true);
+  assert.equal(res.batch.candidates[0].selection_hold, undefined);
+  const score = res.scored.candidates[0];
+  assert.equal(score.qualification.counts_toward_target, true, score.qualification.reasons.join(' '));
+});
+
+test('a completed visual triage keeps an unknown peer out of pricing and vertical examples while bounding demand', async t => {
+  const { entry, run, recordReview } = pricedTrial(t, [
+    { asin: 'B0SYNPEER1', variations: 1, price: 49.99, monthlySales: 100 },
+    { asin: 'B0SYNTAIL2', variations: 1, price: 39.99, monthlySales: 15 },
+  ]);
+  const tailMatch = entry.selection_evidence.spec_matches[1];
+  const unkOut = { ...tailMatch.receipt.result.output, verdict: 'unknown', comparable_for_q31: 'unknown' };
+  tailMatch.receipt = { ...tailMatch.receipt, result: { output: unkOut } };
+  const prepared = prepareWorkflowTaskRequest('spec-matcher', tailMatch.input);
+  tailMatch.receipt.receipt = { logical_request_id: workflowLogicalRequestId('spec-matcher', prepared.input, prepared.request) };
+  tailMatch.receipt_sha256 = sha256Hex(canonicalJson(tailMatch.receipt));
+  await recordReview('B0SYNPEER1');
+  const res = await run();
+  assert.equal(res.batch.candidates[0].selection_checks.visual_peers, true);
+  assert.deepEqual(res.batch.candidates[0].price_band_analysis.mainstream_pool.map(peer => peer.asin), ['B0SYNPEER1']);
+  assert.ok(!res.batch.candidates[0].newcomer_cohort.members.some(peer => peer.asin === 'B0SYNTAIL2'));
+  assert.deepEqual(res.batch.candidates[0].metrics.purchase_demand_scale.value_range, [100, 115]);
+  const score = res.scored.candidates[0];
+  assert.equal(score.qualification.counts_toward_target, true, score.qualification.reasons.join(' '));
+});
+
+test('an inline SpecMatcher decision without a receipt hash or original file cannot supply a comparable peer', async t => {
+  const { entry, run } = trial(t);
+  const match = entry.selection_evidence.spec_matches[0];
+  const signed = (await run()).batch.candidates[0];
+  assert.equal(signed.selection_checks.visual_peers, true);
+  delete match.receipt_sha256;
+  const unsigned = (await run()).batch.candidates[0];
+  assert.equal(unsigned.selection_checks.visual_peers, false);
+  assert.equal(unsigned.selection_hold, 'pending_evidence');
+});
+
+test('sales-order receipts cannot certify a complete BSR leaf even when the page ends', async t => {
+  const { entry, run } = trial(t);
+  entry.q31_page.order = { field: 'total_units', desc: true };
+  entry.q31_page.page = { cursor: 0, size: 100, hasMore: false };
+  assert.equal((await run()).batch.candidates[0].selection_checks.q31_leaf_page, false);
+});
+
+test('a full first page of variants belonging to one parent with more pages is not a 100-family leaf ranking', async t => {
+  const { entry, run } = trial(t);
+  const source = entry.q31_page.items[0];
+  entry.q31_page.items = Array.from({ length: 100 }, (_, index) => ({
+    ...source, asin: 'B0SYN' + String(index).padStart(5, '0'), parent: 'B0SYNFAM01',
+    subcategories: [{ code: entry.q31_page.node, rank: index + 1 }],
+  }));
+  entry.q31_page.page.hasMore = true;
+  const { batch } = await run();
+  assert.equal(batch.candidates[0].selection_checks.q31_leaf_page, false);
+  assert.equal(batch.candidates[0].selection_checks.complete_leaf_count, null);
+});
+
+test('Q31 follows consecutive department BSR pages and returns the best 100 distinct leaf families', async t => {
+  const { entry, savedForm, dir, store, run } = trial(t);
+  const node = '111111';
+  const files = ['first.json', 'second.json'];
+  const rows = Array.from({ length: 200 }, (_, index) => {
+    const family = index < 100 ? Math.floor(index / 2) : index - 50;
+    const rank = family === 2 ? 1 : family === 0 ? 3 : family + 1;
+    return { asin: index === 1 ? 'B0SYNPEER1' : 'B0SYN' + String(index).padStart(5, '0'),
+      parent: 'FAMILY' + family, availableDate: '2026-11-01', monthlySales: 15, reviewCount: 7,
+      bsr: 10 + index, subcategories: [{ code: node, rank: index === 2 ? 10 : rank }] };
+  });
+  const pages = files.map((file, index) => {
+    const cursor = index * 100;
+    const request = { filterSub: true, nodeIdPaths: ['100000:' + node], orderField: 'bsr',
+      desc: false, bestSellingVariant: true, page: { cursor, size: 100 } };
+    const result = { page: { cursor, size: 100, nextCursor: cursor + 100, hasMore: true, truncated: false },
+      items: rows.slice(cursor, cursor + 100) };
+    const bytes = JSON.stringify(result);
+    writeFileSync(join(dir, file), bytes);
+    store.recordHistoricalAttempt({ account_scope: 'offline', provider: 'sellersprite', tool_name: 'asin_list',
+      observation_cutoff_date: '2026-11-28', params: request, raw_artifact_path: file, payload_sha256: sha256Hex(bytes) });
+    return { request, ...result };
+  });
+  delete entry.q31_page;
+    const firstStep = { q31_page_files: [files[0]], q31_companion_files: ['peers-a.json'] };
+    const secondStep = { q31_page_files: [files[1]], q31_companion_files: ['peers-b.json'] };
+    const recorded = mergeCardObservation(firstStep, secondStep);
+    assert.deepEqual(recorded.q31_page_files, files);
+    assert.deepEqual(recorded.q31_companion_files, ['peers-a.json', 'peers-b.json']);
+    const corrected = mergeCardObservation(recorded, firstStep, { replaceLeafRanking: true });
+    assert.deepEqual(corrected.q31_page_files, firstStep.q31_page_files);
+    entry.q31_page_files = recorded.q31_page_files;
+  const read = () => readSelectionEvidence(entry, savedForm, dir, '2026-11-28', null, store);
+  const proof = read();
+  assert.equal(proof.q31, true);
+  const families = proof.cohort.market_reference.families;
+  assert.equal(families.length, 100);
+  assert.deepEqual(families.slice(0, 3).map(row => [row.family_id, row.asin]),
+    [['FAMILY2', 'B0SYN00004'], ['FAMILY1', 'B0SYN00003'], ['FAMILY0', 'B0SYNPEER1']]);
+  assert.equal(families.at(-1).family_id, 'FAMILY99');
+  assert.deepEqual(proof.cohort.market_reference.evidence, files);
+  assert.equal(proof.complete_leaf_count, null);
+  const card = (await run()).batch.candidates[0];
+  assert.deepEqual(card.newcomer_cohort.market_reference.families.map(row => row.asin), families.map(row => row.asin));
+  assert.ok(files.every(file => card.evidence.some(source => source.id === file && source.receipt_sha256)));
+  const outside = structuredClone(pages[1]);
+  delete outside.items.at(-1).availableDate;
+  writeFileSync(join(dir, files[1]), JSON.stringify(outside));
+  assert.equal(read().q31, true, 'a date missing below the ranked 100 families does not invalidate the actual sample');
+  writeFileSync(join(dir, files[1]), JSON.stringify(pages[1]));
+  entry.q31_page_files = [files[0]];
+  assert.equal(read().q31, false, 'a nonterminal page contains only 50 families');
+  entry.q31_page_files = files;
+  const withResponseCursor = structuredClone(pages[1]);
+  delete withResponseCursor.request.page.cursor;
+  writeFileSync(join(dir, files[1]), JSON.stringify(withResponseCursor));
+  assert.equal(read().q31, true, 'the response itself identifies the cursor of the verified request');
+  for (const change of [
+    page => { page.page.cursor = 200; },
+    page => { page.items[0].bsr = 1; },
+    page => { page.request.orderField = 'total_units'; },
+    page => { page.request.maxPrice = 50; },
+    page => { page.page.truncated = true; },
+  ]) {
+    const next = structuredClone(pages[1]);
+    change(next);
+    writeFileSync(join(dir, files[1]), JSON.stringify(next));
+    assert.equal(read().q31, false);
+  }
+});
+
+test('a native product top list binds leaf and launch dates for its benchmark independently of the search cohort', t => {
+  const { entry, savedForm, dir, store } = trial(t);
+  const node = '111111';
+  const list = { dimension: 'product', topN: 100, items: [
+    { ranking: 1, asin: 'B0SYNPEER1', sales: 60, reviews: 5, avgPrice: 50 },
+    { ranking: 2, asin: 'B0SYNCHLD2', sales: 20, reviews: 3, avgPrice: 49 },
+  ] };
+  const companion = { items: list.items.map((row, index) => ({ asin: row.asin, parentAsin: 'FAMILY' + index,
+    availableDate: index ? '2024-11-01' : '2026-11-01', sellerName: 'Synthetic seller', subcategories: [{ code: node, rank: index + 8 }] })) };
+  const path = join(dir, 'companion.json');
+  const saveCompanion = value => writeFileSync(path, JSON.stringify(value));
+  saveCompanion(companion);
+  delete entry.q31_page;
+  entry.q31_page_file = 'native-top.json';
+  entry.q31_companion_files = ['companion.json'];
+  const saveList = value => writeFileSync(join(dir, entry.q31_page_file), JSON.stringify(value));
+  saveList(list);
+  const read = () => readSelectionEvidence(entry, savedForm, dir, '2026-11-28', null, store);
+  const observed = read();
+  assert.equal(observed.q31, true);
+  assert.equal(observed.complete_leaf_count, 2);
+  assert.deepEqual(observed.cohort.members, []);
+  assert.deepEqual(observed.cohort.market_reference.families.map(row => [row.asin, row.family_id, row.units_30d.value]),
+    [['B0SYNPEER1', 'FAMILY0', 60], ['B0SYNCHLD2', 'FAMILY1', 20]]);
+  assert.deepEqual(observed.cohort.market_reference.evidence, [entry.q31_page_file, 'companion.json']);
+  const { topN, ...unbounded } = list;
+  saveList(unbounded);
+  assert.equal(read().q31, false, 'a short native page requires an observed 100-product request or explicit end of leaf');
+  saveList({ ...unbounded, page: { hasMore: false } });
+  assert.equal(read().q31, true);
+  for (const capped of [
+    { ...list, topN: 2 },
+    { ...list, request: { categoryId: node, topN: 2 } },
+    { request: { categoryId: node, topN: 2 }, structuredContent: { data: list } },
+  ]) {
+    saveList(capped);
+    assert.equal(read().q31, false, 'reaching a requested head-count cap does not exhaust the leaf');
+  }
+  const cappedReceipt = { ...list, dataMonth: '202611' };
+  saveList(cappedReceipt);
+  store.recordHistoricalAttempt({ account_scope: 'offline-capped', provider: 'sellersprite', tool_name: 'category_top_list',
+    observation_cutoff_date: '2026-11-28', params: { categoryId: node, dimension: 'product', topN: 2 },
+    raw_artifact_path: entry.q31_page_file, payload_sha256: sha256Hex(JSON.stringify(cappedReceipt)) });
+  assert.equal(read().q31, false, 'a historical request can disclose the same cap');
+  saveList({ ...list, request: { categoryId: node, topN: 100 } });
+  assert.equal(read().complete_leaf_count, 2);
+  saveList(list);
+  saveCompanion({ items: companion.items.slice(0, 1) });
+  assert.equal(read().q31, false, 'a missing launch date cannot be inferred from the ranked row');
+  saveCompanion({ items: companion.items.map(({ subcategories, ...row }) => row) });
+  assert.equal(read().q31, false, 'without request metadata the companions must identify the target leaf');
+  store.recordHistoricalAttempt({ account_scope: 'offline-top', provider: 'sellersprite', tool_name: 'category_top_list',
+    observation_cutoff_date: '2026-11-28', params: { dimension: 'product', categoryId: '100000:' + node },
+    raw_artifact_path: entry.q31_page_file, payload_sha256: sha256Hex(JSON.stringify(list)) });
+  assert.equal(read().q31, true, 'the completed request can establish the leaf');
+  saveCompanion(companion);
+  saveList({ ...list, request: { categoryId: '100000:999999' } });
+  assert.equal(read().q31, false);
+  saveList({ ...list, items: [list.items[1], list.items[0]] });
+  assert.equal(read().q31, false);
+  const fullList = Array.from({ length: 100 }, (_, index) => ({
+    ...list.items[0], ranking: index + 1, asin: 'B0SYN' + String(index).padStart(5, '0'),
+  }));
+  saveList({ ...list, items: fullList });
+  saveCompanion({ items: fullList.map(row => ({ ...companion.items[0], asin: row.asin, parentAsin: row.asin })) });
+  assert.equal(read().cohort.market_reference.families.length, 100);
+  saveCompanion({ items: fullList.map(row => ({ ...companion.items[0], asin: row.asin })) });
+  assert.equal(read().q31, false, '100 ranked variants of a single family cannot certify 100 families');
+});
+
+test('an older sibling in a leaf companion anchors the family launch, and every ranked listing needs a date', t => {
+  const asin = 'B0SYNPEER1';
+  const { entry, savedForm, dir } = trial(t, [{ asin, parent: 'B0SYNPAREN', price: 48, monthlySales: 100,
+    availableDate: '2026-11-01', reviewCount: 7 }]);
+  const read = () => readSelectionEvidence(entry, savedForm, dir, '2026-11-28');
+  const list = { dimension: 'product', page: { hasMore: false }, request: { categoryId: '111111', topN: 100 },
+    items: [{ asin, ranking: 1, sales: 100, reviews: 7 }] };
+  entry.q31_page = list;
+  entry.q31_companion_files = ['family-launches.json'];
+  const siblings = [{ asin, parent: 'B0SYNPAREN', availableDate: '2026-11-01' },
+    { asin: 'B0SYNOLDER', parent: 'B0SYNPAREN', availableDate: '2023-05-01' }];
+  writeFileSync(join(dir, entry.q31_companion_files[0]), JSON.stringify({ items: siblings }));
+  assert.equal(read().q31, true);
+  assert.deepEqual(read().cohort.members, []);
+  entry.q31_page = { filterSub: true, page: { cursor: 0, size: 100, hasMore: false },
+    node: '111111', orderField: 'bsr', items: [{ asin, parent: 'B0SYNPAREN',
+      subcategories: [{ code: '111111', rank: 1 }] }] };
+  assert.equal(read().q31, false);
+});
+
+test('the macro report supplies seller concentration independently of leaf rows and unbound rubrics supply no points', async t => {
+  const { entry, run } = trial(t);
+  const firstStore = openSelectionStore(':memory:');
+  t.after(() => firstStore.close());
+  const native = (await run(firstStore)).batch.candidates[0];
+  assert.ok(Number.isFinite(native.market.concentrations.seller.value));
+  const family = entry.q31_page.items[0];
+  delete family.sellerId;
+  family.brand = 'Synthetic brand used by different sellers';
+  entry.raw_receipt_files = entry.raw_receipt_files.filter(path => !path.startsWith('rubric-'));
+  for (const item of ['supported_opportunity', 'purchase_entry_match']) {
+    entry.candidate.judgments[item] = { anchor: 6, reason: 'Unsupported full points.', evidence: ['synthetic-evidence'] };
+  }
+  const { batch, scored } = await run();
+  assert.deepEqual(batch.candidates[0].market.concentrations.seller, native.market.concentrations.seller);
+  for (const item of ['supported_opportunity', 'purchase_entry_match']) {
+    assert.equal(batch.candidates[0].judgments[item].anchor, null);
+    assert.equal(scored.candidates[0].items.find(row => row.id === item).score, null);
+  }
+});
+
+test('a hand-entered BSR request cannot certify a page with no original sort evidence', async t => {
+  const setup = trial(t, [{ asin: 'B0SYNPEER1', price: 49.99, monthlySales: 100 }]);
+  const { entry } = setup;
+  entry.q31_request = { ...entry.q31_page };
+  delete entry.q31_request.items;
+  delete entry.q31_page.order;
+  const card = (await setup.run()).batch.candidates[0];
+  assert.equal(card.selection_checks.q31_leaf_page, false);
+  assert.equal(card.newcomer_cohort.query_complete, true);
+});
+
+test('a response-only ranking uses the sort and node of its completed native request', async t => {
+  for (const [sort, accepted] of [['bsr', true], ['total_units', false]]) {
+    const { entry, run, store } = trial(t, [{ asin: 'B0SYNPEER1', price: 49.99, monthlySales: 100 }]);
+    const { items, page } = entry.q31_page;
+    const response = { dataMode: 'NEAR_30_DAYS', items, page };
+    entry.q31_page = { structuredContent: { data: response } };
+    entry.q31_request = { filterSub: 'Y', pageSize: 100, pageNum: 1, node: '111111', order: { field: 'bsr' } };
+    const attempt = store.reserveRequestAttempt({ account_scope: 'test-native', provider: 'sellersprite',
+      tool_name: 'asin_list', observation_cutoff_date: '2026-11-28',
+      params: { marketplace: 'US', filtersub: true, node_paths: ['100000:111111'],
+        page: { cursor: '0', size: 100 }, orderfield: sort } });
+    store.markAttemptInFlight(attempt.attempt_id);
+    store.completeAttempt(attempt.attempt_id, { payload: response });
+    const card = (await run()).batch.candidates[0];
+    assert.equal(card.selection_checks.q31_leaf_page, accepted, sort);
+    assert.equal(card.selection_checks.complete_leaf_count, accepted ? 1 : null);
+  }
+});
+
+test('a different leaf cannot supply returns by changing the card label or its requested BSR node', async t => {
+  const { entry, run, dir } = pricedTrial(t, [{ asin: 'B0SYNPEER1', price: 49.99, monthlySales: 100, nodeIdPath: '100000:111111' }]);
+  entry.sp_api_calibration_inputs.catalogItemRaw.summaries = [{ marketplaceId: 'ATVPDKIKX0DER', browseNode: '111111' }];
+  entry.candidate.newcomer_cohort.relevant_bsr_node = '222222';
+  entry.candidate.metrics.low_return_preference.category = 'Skillets leaf 222222';
+  entry.candidate.metrics.low_return_preference.value = 0.04;
+  const file = entry.raw_receipt_files.find(name => name.startsWith('category-demand'));
+  writeFileSync(join(dir, file), JSON.stringify({ nodePath: '100000:222222', ratioComparison: { returnRatio: 4 } }));
+  const result = await run();
+  assert.equal(result.batch.candidates[0].selection_checks.target_leaf_node, '111111');
+  assert.equal(result.scored.candidates[0].diagnostics.economics.margin_range, null);
+});
+
+test('selectedBids prefers newer dated period 2026-12-01 over 202610 and undated rolling labels', t => {
+  const { entry, dir, savedForm } = trial(t);
+  const main = entry.selection_evidence.main_purchase_entry;
+  const term = main.input.reverse_receipts[0].terms[0].query;
+  main.input.reverse_receipts = [
+    { provider: 'sellersprite', receipt_ref: 'oct', dataMonth: '2026-10', terms: [{ query: term, exact_bid_usd: 0.5, monthly_searches: 9000 }] },
+    { provider: 'sellersprite', receipt_ref: 'dec', periodEnd: '2026-12-01', terms: [{ query: term, exact_bid_usd: 2.4, monthly_searches: 1200 }] },
+    { provider: 'sellersprite', receipt_ref: 'rolling', dataMonth: 'NEAR_30_DAYS', terms: [{ query: term, exact_bid_usd: 0.2, monthly_searches: 5000 }] },
+  ];
+  main.receipt = selectionTaskReceipt('main-purchase-entry', main.input, {
+    ...main.receipt.result, main_entries: [term], long_tail_opportunistic_terms: [], evidence_refs: ['oct', 'dec', 'rolling'],
+  });
+  main.receipt_sha256 = sha256Hex(canonicalJson(main.receipt));
+  const bids = readSelectionEvidence(entry, savedForm, dir, '2026-12-03').bids;
+  assert.equal(bids.volume_period, '2026-12-01');
+  assert.equal(bids.entries[0].sellersprite.value, 2.4);
 });

@@ -15,7 +15,6 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openOpenAiBudgetLedger } from '../../src/openai/budget-ledger.mjs';
-import { openSelectionStore as rawOpenSelectionStore } from '../../src/store.mjs';
 import { runPhase2Cli } from '../../src/phase2-cli.mjs';
 
 export {
@@ -213,14 +212,6 @@ export const DEFAULT_R59_UI_READBACK = Object.freeze({
   settlement_bar_visible: true,
   applied_quantity_confirmed: true,
 });
-
-export function openSelectionStoreWithDefaultUiReadback(dbPath, opts) {
-  const s = rawOpenSelectionStore(dbPath, opts);
-  const orig = s.recordSourcingQuote1688.bind(s);
-  s.recordSourcingQuote1688 = q =>
-    orig(q && typeof q === 'object' && q.ui_readback === undefined ? { ...q, ui_readback: DEFAULT_R59_UI_READBACK } : q);
-  return s;
-}
 
 export function makeOffPeakDeclaredScreenInputs(scenario) {
   return {

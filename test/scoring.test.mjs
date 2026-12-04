@@ -10,7 +10,7 @@ import {
   resolveScenarioComparabilityLinkage,
   UNPUBLISHED_2027_Q4_PEAK_METADATA_NOTE,
 } from '../src/scoring.mjs';
-import { applyPeerComparabilityRulings } from '../src/pipeline.mjs';
+import { applyPeerComparabilityRulings } from '../src/peer-comparability-rulings.mjs';
 import {
   buildPairedSeasonalOperatingPeriods,
   buildEvergreen2027OffPeakEconomics,
@@ -1770,6 +1770,7 @@ function i8AttachSyntheticAiReview(cand, { specSha256 = I8_SPEC_SHA_V1, lowDispo
         {
           subject_id: 'peer-B0SYN8LOW1',
           disposition: lowDisposition,
+          finding_kind: 'missing_accessory',
           criterion_ids: ['same-buyer-task-and-bundle'],
           evidence_ids: ['ev-catalog-low'],
           reason: '低价对标仅含收纳盒主体，明确不含可拆托盘，与整套规格不符。',
@@ -1777,6 +1778,7 @@ function i8AttachSyntheticAiReview(cand, { specSha256 = I8_SPEC_SHA_V1, lowDispo
         {
           subject_id: 'peer-B0SYN8HIG2',
           disposition: highDisposition,
+          finding_kind: 'missing_accessory',
           criterion_ids: ['same-buyer-task-and-bundle'],
           evidence_ids: ['ev-catalog-high'],
           reason: '高价对标主图可见托盘，但同箱部件清单尚未核实。',
@@ -2023,7 +2025,7 @@ test('Issue #8 (4C) Astra audit regressions: unified anchors, AND/subject_id/per
   dualIdCand.evidence_review = {
     status: 'ready', execution_status: 'completed', content_status: 'usable',
     candidate_id: dualIdCand.id, form_spec_sha256: I8_SPEC_SHA_V1,
-    review: { subjects: [{ subject_id: 'peer-drawer-custom', disposition: 'excluded', reason: '缺抽屉' }] },
+    review: { subjects: [{ subject_id: 'peer-drawer-custom', disposition: 'excluded', finding_kind: 'missing_accessory', evidence_ids: ['ev-catalog-low'], reason: '缺抽屉' }] },
   };
   assert.equal(resolveScenarioComparabilityLinkage(dualIdCand.economics.scenarios[0], dualIdCand).status, 'ai_dispute_pending_ruling');
   dualIdCand.evidence_review.execution_status = 'failed_known';

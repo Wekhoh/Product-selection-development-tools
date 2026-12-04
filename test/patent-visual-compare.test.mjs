@@ -5,10 +5,12 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import { containsSecretToken } from '../src/contracts.mjs';
+import { designPatentScope } from '../src/design-patent-scope.mjs';
 import {
   PATENT_VISUAL_VERDICTS,
   PATENT_VISUAL_COMPARE_JSON_SCHEMA,
   normalizeUsDesignPatentId,
+  bindPatentDrawingManifest,
   fetchPublicUsDesignPatentDrawings,
   buildPatentVisualCompareRequest,
   parsePatentVisualCompareResult,
@@ -45,13 +47,180 @@ function wrapResponsesEnvelope(parsedObj) {
   };
 }
 
+test('all 16 official drawings reach the saved manifest and the high-detail comparison request', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'patent-all-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const urls = Array.from({ length: 16 }, (_, i) =>
+    `https://patentimages.storage.googleapis.com/aa/bb/SYN-D${String(i + 1).padStart(5, '0')}.png`);
+  const png = Buffer.from(TINY_PNG_DATA_URI.split(',')[1], 'base64');
+  const fetchImpl = async url => url.startsWith('https://patents.google.com/')
+    ? new Response(urls.map(view => `<meta itemprop="full" content="${view}">`).join(''))
+    : new Response(png);
+  const manifestPath = join(dir, 'manifest.json');
+  let log = '';
+  const sink = { write: text => { log += text; } };
+  assert.equal(await runPhase2Cli(['fetch-patent-drawings', '--patent', 'D123456', '--dir', dir,
+    '--output', manifestPath], { stdout: sink, stderr: sink }, { fetchImpl }), 0, log);
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  assert.ok(Number.isFinite(Date.parse(manifest.observed_at)), 'Public verification needs its own observation date.');
+  assert.deepEqual(manifest.figure_urls, urls);
+  const { input } = bindPatentDrawingManifest({
+    form_id: 'syn-all', product_label: '测试器具', target_spec: '测试手柄', patent_id: 'D123456',
+    factory_1688_images: [TINY_PNG_DATA_URI],
+  }, manifest, manifestPath);
+  const user = buildPatentVisualCompareRequest(input).input.find(message => message.role === 'user');
+  const images = user.content.filter(part => part.type === 'input_image');
+  assert.equal(images.length, 17);
+  assert.ok(images.every(part => part.detail === 'high'));
+  writeFileSync(join(dir, 'USD123456S1-fig11.png'), Buffer.concat([png, Buffer.from('changed')]));
+  assert.throws(() => bindPatentDrawingManifest(input, manifest, manifestPath), /SHA-256/);
+});
+
+// Each drawing has a distinct original width. The text cover contains a raster too.
+function fixtureDrawingPdf({ scanOnly = false } = {}) {
+  const objects = [];
+  const add = data => objects.push(Buffer.isBuffer(data) ? data : Buffer.from(data));
+  add('<< /Type /Catalog /Pages 2 0 R >>');
+  add('');
+  add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+  const pages = [];
+  for (let index = 0; index <= 16; index++) {
+    const page = objects.length + 1;
+    pages.push(page);
+    const header = index ? `Sheet ${index} of 16` : 'Design Patent Claim - 16 Drawing Sheets';
+    const width = 10 + index;
+    add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800]
+      /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 ${page + 2} 0 R >> >>
+      /Contents ${page + 1} 0 R >>`);
+    const content = (scanOnly ? '' : `BT /F1 12 Tf 20 790 Td (${header}) Tj ET\n`) + 'q 200 0 0 160 0 0 cm /Im1 Do Q';
+    add(`<< /Length ${Buffer.byteLength(content)} >>\nstream\n${content}\nendstream`);
+    const samples = Buffer.alloc(width * 8, index);
+    add(Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${width} /Height 8
+      /ColorSpace /DeviceGray /BitsPerComponent 8 /Length ${samples.length} >>\nstream\n`),
+    samples, Buffer.from('\nendstream')]));
+  }
+  objects[1] = Buffer.from(`<< /Type /Pages /Count ${pages.length} /Kids [${pages.map(page => `${page} 0 R`).join(' ')}] >>`);
+  const chunks = [Buffer.from('%PDF-1.5\n')];
+  const offsets = [0];
+  let offset = chunks[0].length;
+  for (const [index, object] of objects.entries()) {
+    offsets.push(offset);
+    const chunk = Buffer.concat([Buffer.from(`${index + 1} 0 obj\n`), object, Buffer.from('\nendobj\n')]);
+    chunks.push(chunk);
+    offset += chunk.length;
+  }
+  chunks.push(Buffer.from(`xref\n0 ${offsets.length}\n0000000000 65535 f \n` +
+    offsets.slice(1).map(position => `${String(position).padStart(10, '0')} 00000 n \n`).join('') +
+    `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${offset}\n%%EOF`));
+  return Buffer.concat(chunks);
+}
+
+test('missing PNG falls back to all official PDF drawing sheets at original resolution, excluding the cover', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'patent-pdf-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pdfUrl = 'https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/D123456';
+  for (const scanOnly of [false, true]) {
+    const pdf = fixtureDrawingPdf({ scanOnly });
+    const result = await fetchPublicUsDesignPatentDrawings('D123456', {
+      outputDir: dir,
+      fetchImpl: async url => {
+        if (url.startsWith('https://patents.google.com/')) {
+          return new Response('<meta itemprop="full" content="https://patentimages.storage.googleapis.com/a/SYN-D00001.png">' +
+            (scanOnly ? '<dd>16 Drawing Sheets</dd>' : ''));
+        }
+        return url === pdfUrl ? new Response(pdf) : new Response('', { status: 404 });
+      },
+    });
+    assert.equal(result.pdf_url, pdfUrl);
+    assert.equal(result.saved_paths.length, 16);
+    assert.deepEqual(result.saved_paths.map(file => readFileSync(file).readUInt32BE(16)),
+      Array.from({ length: 16 }, (_, index) => index + 11));
+    assert.ok(result.figure_urls.every((url, index) => url === pdfUrl + '#page=' + (index + 2)));
+  }
+});
+
+test('PDF fallback selects the requested grant and can run when the Google publication page is unavailable', async () => {
+  const references = 'https://patentimages.storage.googleapis.com/aa/USD999999S1.pdf';
+  const publication = 'https://patentimages.storage.googleapis.com/bb/USD123456S1.pdf';
+  const uspto = 'https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/D123456';
+  const pdf = fixtureDrawingPdf();
+  const requested = [];
+  const fromGoogle = await fetchPublicUsDesignPatentDrawings('D123456', { fetchImpl: async url => {
+    requested.push(url);
+    if (url.startsWith('https://patents.google.com/')) {
+      return new Response(`<a href="${references}">Cited grant</a><meta name="citation_pdf_url" content="${publication}">`);
+    }
+    return url === uspto ? new Response('', { status: 404 }) : new Response(pdf);
+  } });
+  assert.equal(fromGoogle.pdf_url, publication);
+  assert.ok(!requested.includes(references));
+  const fromUspto = await fetchPublicUsDesignPatentDrawings('D123456', { fetchImpl: async url => {
+    if (url.startsWith('https://patents.google.com/')) throw new Error('synthetic outage');
+    assert.equal(url, uspto);
+    return new Response(pdf);
+  } });
+  assert.equal(fromUspto.figure_urls.length, 16);
+});
+
+test('a gap in numbered PNGs requires the official PDF even when every listed image loads', async () => {
+  const root = 'https://patentimages.storage.googleapis.com/aa/D';
+  const html = [1, 3, 4].map(n => '<meta itemprop="full" content="' + root + String(n).padStart(5, '0') + '.png">').join('');
+  const source = { fetchImpl: async url => {
+    if (url.startsWith('https://patents.google.com/')) return new Response(html);
+    if (url.startsWith(root)) return new Response(Buffer.from(TINY_PNG_DATA_URI.split(',')[1], 'base64'));
+    return new Response('', { status: 404 });
+  } };
+  await assert.rejects(fetchPublicUsDesignPatentDrawings('D123456', source), error =>
+    error.drawing_set_complete === false && error.view_gaps?.includes('official_patent_views'));
+  const pdf = fixtureDrawingPdf();
+  const recovered = await fetchPublicUsDesignPatentDrawings('D123456', {
+    fetchImpl: url => url.startsWith('https://image-ppubs.uspto.gov/') ? new Response(pdf) : source.fetchImpl(url),
+  });
+  assert.equal(recovered.figure_urls.length, 16);
+  assert.ok(recovered.figure_urls.every(url => url.startsWith(recovered.pdf_url + '#page=')));
+});
+
+test('a scan-only grant uses the publication’s complete numbered drawing index and PDF page count to separate the cover', async () => {
+  const base = 'https://patentimages.storage.googleapis.com/aa/bb/USD123456S1-D';
+  const full = number => `<meta itemprop="full" content="${base}${String(number).padStart(5, '0')}.png">`;
+  const pdf = fixtureDrawingPdf({ scanOnly: true });
+  const extract = html => fetchPublicUsDesignPatentDrawings('D123456', { fetchImpl: async url => {
+    if (url.startsWith('https://patents.google.com/')) return new Response(html);
+    if (url.startsWith('https://image-ppubs.uspto.gov/')) return new Response(pdf);
+    return new Response('', { status: 404 });
+  } });
+  const drawings = await extract(Array.from({ length: 16 }, (_, index) => full(index + 1)).join(''));
+  assert.equal(drawings.figure_urls.length, 16);
+  assert.ok(drawings.figure_urls.every((url, index) => url.endsWith('#page=' + (index + 2))));
+  await assert.rejects(extract(full(1)), error => error.view_gaps?.includes('official_patent_views'));
+});
+
+test('an exhausted official drawing fetch records the official source gap in its CLI manifest', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'patent-gap-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const manifestPath = join(dir, 'result.json');
+  let stdout = '', stderr = '';
+  const exitCode = await runPhase2Cli(['fetch-patent-drawings', '--patent', 'D123456', '--dir', dir,
+    '--output', manifestPath], { stdout: { write(value) { stdout += value; } }, stderr: { write(value) { stderr += value; } } },
+  { fetchImpl: async () => new Response('', { status: 404 }) });
+  assert.equal(exitCode, 2);
+  assert.match(stderr, /缺官方专利视图/);
+  const manifest = JSON.parse(readFileSync(manifestPath));
+  assert.deepEqual(JSON.parse(stdout), manifest);
+  assert.ok(Number.isFinite(Date.parse(manifest.observed_at)), 'Retain the public lookup date even when drawings are missing.');
+  assert.equal(manifest.ok, false);
+  assert.equal(manifest.canonical_id, 'USD123456S1');
+  assert.equal(manifest.drawing_set_complete, false);
+  assert.deepEqual(manifest.view_gaps, ['official_patent_views']);
+});
+
 test('drawing download uses full-size page links in figure order and never sends thumbnail URLs', async () => {
   const root = 'https://patentimages.storage.googleapis.com/';
   const cover = root + 'a/SYN-D00000.png';
   const one = root + 'b/SYN-D00001.png';
   const two = root + 'c/SYN-D00002.png';
   const thumbnail = root + 'd/SYN-D00001.png';
-  const fallback = root + 'e/SYN-D00003.png';
+  const fallback = root + 'e/SYN-D00001.png';
   const shared = `<meta itemprop="image" content="${fallback}">
     <img src='${thumbnail}' itemprop='thumbnail'>
     <meta itemprop="image" content="${thumbnail}">`;
@@ -81,7 +250,7 @@ test('an applicable patent collision independently excludes the card while prese
   const { batch, scored } = ingestTrialSpecification({
     allow_synthetic_without_receipts: true,
     candidates: [{ candidate, patent_visual_comparisons: [{
-      patent_id: 'USD123456S1', form_id: candidate.id, verdict: 'high_similarity_eliminate', applies_to_target_spec: true,
+      patent_id: 'USD123456S1', patent_legal_status: 'active', form_id: candidate.id, verdict: 'high_similarity_eliminate', applies_to_target_spec: true,
     }] }],
   }, r59Profile);
   const judgments = batch.candidates[0].judgments;
@@ -89,6 +258,49 @@ test('an applicable patent collision independently excludes the card while prese
   assert.equal(judgments.specific_design_rights.proven_conflict, true);
   assert.equal(scored.candidates[0].screening.status, 'excluded');
   assert.deepEqual(judgments.applicable_public_requirements, candidate.judgments.applicable_public_requirements);
+});
+
+test('a US design grant requires active status, target scope and a completed visual comparison to eliminate', () => {
+  const collision = { patent_id: 'USD123456S1', verdict: 'high_similarity_eliminate', applies_to_target_spec: true, view_gaps: [] };
+  const evaluate = (status, comparisons) => resolveStage1QualitativeJudgments({
+    evidence: ['public-grant'], patent_visual_comparisons: comparisons,
+    rights_prescreen: { specific_design_rights: { status: 'proven_conflict', summary: 'Target design cited.',
+      citations: [{ identifier: collision.patent_id, legal_status: status, applies_to_target_spec: true }] },
+      applicable_public_requirements: { status: 'no_public_hit_observed', frameworks_checked: ['CPSC'], summary: 'No applicable filing.' } },
+  }).judgments;
+  for (const [status, comparisons] of [['active', []], ['unknown', [collision]], ['active', [{ ...collision, view_gaps: ['factory_1688_views'] }]]]) {
+    const rights = evaluate(status, comparisons).specific_design_rights;
+    assert.equal(rights.anchor, null);
+    assert.equal(rights.prescreen_completed, false);
+  }
+  const confirmed = evaluate('active', [collision]);
+  assert.equal(confirmed.specific_design_rights.proven_conflict, true);
+  assert.equal(confirmed.applicable_public_requirements.anchor, 2);
+  const cleared = evaluate('active', [{ ...collision, verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false }]);
+  assert.equal(cleared.specific_design_rights.anchor, 3);
+});
+
+test('a publicly verified inactive US design grant supersedes its earlier active prescreen and visual collision', () => {
+  const id = 'USD123456S1';
+  const other = 'USD123457S1';
+  const section = { status: 'needs_verification', citations: [id, other].map(identifier => ({
+    identifier, legal_status: 'active', applies_to_target_spec: true,
+  })) };
+  const collision = { patent_id: id, patent_legal_status: 'active', verdict: 'high_similarity_eliminate',
+    applies_to_target_spec: true, view_gaps: [] };
+  const decide = (grants, comparison = collision) => resolveStage1QualitativeJudgments({
+    rights_prescreen: { specific_design_rights: section }, public_design_patents: grants,
+    patent_visual_comparisons: [comparison], evidence: ['signed-prescreen', 'public-grant'],
+  }).judgments.specific_design_rights;
+  for (const grant of [{ legal_status_hint: 'expired' }, { legal_status_hint: 'abandoned' }, { next_action: 'record_inactive_grant' }]) {
+    const grants = [{ patent_id: 'US D123,456 S1', ...grant }];
+    const scope = designPatentScope(section, grants);
+    assert.deepEqual([...scope.applicable.keys()], [other]);
+    assert.deepEqual([...scope.outOfScopeIds], [id]);
+    assert.notEqual(decide(grants).proven_conflict, true);
+  }
+  assert.notEqual(decide([], { ...collision, patent_legal_status: 'expired' }).proven_conflict, true);
+  assert.equal(decide([]).proven_conflict, true);
 });
 
 test('rights prescreen requires every applicable live US design patent; unreadable drawings cannot be deferred to samples', () => {
@@ -115,6 +327,12 @@ test('rights prescreen requires every applicable live US design patent; unreadab
   assert.equal(missing.prescreen_completed, false);
   assert.match(missing.reason, /123457/);
   assert.equal(check(clear, second).anchor, 3);
+  for (const gap of ['official_patent_views', 'factory_1688_views']) {
+    const result = resolveStage1QualitativeJudgments({ rights_prescreen, evidence,
+      patent_visual_comparisons: [clear, { ...second, view_gaps: [gap] }] });
+    const rights = result.judgments.specific_design_rights;
+    assert.deepEqual([rights.anchor, rights.prescreen_completed, result.patent_view_gaps], [null, false, [gap]]);
+  }
   const partial = check(clear, { ...second, verdict: 'partial_similarity_verify_diff' });
   assert.deepEqual([partial.anchor, partial.prescreen_completed, partial.sample_check_required], [null, true, true]);
   const unreadable = check(clear, { ...second, verdict: 'insufficient_figures_needs_check' });
@@ -222,6 +440,7 @@ test('Embedded Point ④ (DesignPatentVisualComparator): patent ID normalization
       form_id: 'form-syn-pottery-tote',
       patent_id: 'USD1081148S1',
       verdict: 'distinct_appearance_low_risk',
+      view_gaps: [],
       applies_to_target_spec: false,
       solid_line_claimed_features_zh: '专利实线主张箱式硬壳翻盖包体、顶部一体成型塑胶提手握把与前侧双卡扣对称几何轮廓。',
       visual_similarities_zh: ['均为竖立敞口手提式工具收纳包。'],
@@ -235,6 +454,11 @@ test('Embedded Point ④ (DesignPatentVisualComparator): patent ID normalization
     const parsedDistinct = parseWorkflowTaskResult('patent-visual-compare', wrapResponsesEnvelope(distinctRaw), taskInput);
     assert.equal(parsedDistinct.valid, true);
     assert.equal(parsedDistinct.verdict_label_zh, '外观结构明显不同（低风险可跟进）');
+    for (const viewGaps of [['official_patent_views'], ['factory_1688_views'], ['official_patent_views', 'factory_1688_views']]) {
+      const incomplete = { ...distinctRaw, verdict: 'insufficient_figures_needs_check', view_gaps: viewGaps,
+        disclaimer_zh: '这里只做公开图样的初筛，最终权利判断请另行确认。' };
+      assert.deepEqual(parsePatentVisualCompareResult(wrapResponsesEnvelope(incomplete), taskInput).view_gaps, viewGaps);
+    }
 
     const collisionRaw = {
       ...distinctRaw,
@@ -281,6 +505,7 @@ test('Embedded Point ④ (DesignPatentVisualComparator): patent ID normalization
     writeFileSync(manifestPath, JSON.stringify({
       ok: true, command: 'fetch-patent-drawings', canonical_id: fetched.canonical_id,
       legal_status_hint: 'active', figure_urls: fetched.figure_urls, figure_count: fetched.saved_paths.length,
+      drawing_set_complete: true, figure_sha256s: fetched.figure_sha256s,
       saved_files: fetched.saved_paths.map(p => '[REDACTED_PATH]/' + p.split(/[\\/]/).at(-1)),
     }));
     const compareInput = join(tmpDir, 'compare.json');
@@ -417,4 +642,13 @@ test('containsSecretToken exempts verified raster data URIs under images and pat
     patent_drawing_data_uris: [craftedUri],
     product_photo_data_uris: [craftedUri],
   }), false);
+});
+
+test('undated inactive grant hint never overrides a dated active design patent verification', () => {
+  const scope = designPatentScope(
+    { citations: [{ identifier: 'USD879584S1', legal_status: 'active', verified_at: '2026-12-04' }] },
+    [{ patent_id: 'USD879584S1', legal_status_hint: 'abandoned', next_action: 'record_inactive_grant' }],
+  );
+  assert.equal(scope.applicable.has('USD879584S1'), true);
+  assert.equal(scope.outOfScopeIds.has('USD879584S1'), false);
 });

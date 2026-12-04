@@ -1,5 +1,16 @@
 import { isDeepStrictEqual } from 'node:util';
 import { validEvidenceDate } from './observations.mjs';
+import { unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
+
+export function containsCompanionQuery(receipt, query) {
+  if (typeof query !== 'string' || !/\b(?:compatible with|stand for|organizer for|holder for|case for)\s+\S/i.test(query)) return false;
+  const body = unwrapMcpEnvelope(receipt);
+  const table = body?.data ?? body;
+  const rows = Array.isArray(table) ? table : table?.queries ?? table?.keywords ?? table?.items ?? table?.records ?? table?.rows;
+  // The phrase must be in a search-query column. A product title or echoed request is not a query table.
+  return Array.isArray(rows) && rows.some(row =>
+    [row?.query, row?.keyword, row?.searchTerm, row?.search_term].some(term => term === query));
+}
 
 const normalizeKeyword = value => value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 const dispositions = ['product', 'context', 'brand_specific', 'promotion_only', 'delivery_only', 'seasonal_deferred', 'needs_context'];

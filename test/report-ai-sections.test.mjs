@@ -111,10 +111,10 @@ test('r58 renders Red-Team Audit (evidence_review) across statuses and Concept P
         review_id: 'rev-synth-001',
         packet_sha256: cand0Packet.packet_sha256,
         subjects: [
-          { subject_id: 'sub-peer-1', disposition: 'included', criterion_ids: ['crit-spec'], evidence_ids: ['ev-dim-01'], reason: 'Matched core dimensions.' },
-          { subject_id: 'sub-peer-2', disposition: 'included', criterion_ids: ['crit-spec'], evidence_ids: ['ev-dim-02'], reason: 'Matched bundle count.' },
-          { subject_id: 'sub-decoy-3', disposition: 'excluded', criterion_ids: ['crit-bundle'], evidence_ids: ['ev-acc-03'], reason: 'Replacement spare part only.' },
-          { subject_id: 'sub-ambig-4', disposition: 'pending', criterion_ids: ['crit-mat'], evidence_ids: ['ev-cad-04', 'ev-table-05'], reason: 'Liner material unconfirmed.' },
+          { subject_id: 'sub-peer-1', disposition: 'included', finding_kind: 'none', criterion_ids: ['crit-spec'], evidence_ids: ['ev-dim-01'], reason: 'Matched core dimensions.' },
+          { subject_id: 'sub-peer-2', disposition: 'included', finding_kind: 'none', criterion_ids: ['crit-spec'], evidence_ids: ['ev-dim-02'], reason: 'Matched bundle count.' },
+          { subject_id: 'sub-decoy-3', disposition: 'excluded', finding_kind: 'missing_accessory', criterion_ids: ['crit-bundle'], evidence_ids: ['ev-acc-03'], reason: 'Replacement spare part only.' },
+          { subject_id: 'sub-ambig-4', disposition: 'pending', finding_kind: 'sample_confirmation', criterion_ids: ['crit-mat'], evidence_ids: ['ev-cad-04', 'ev-table-05'], reason: 'Liner material unconfirmed.' },
         ],
         answers: [
           { question_id: 'q-liner-grade', status: 'pending', basis: 'fact', evidence_ids: ['ev-cad-04', 'ev-table-05'], explanation: 'Conflicting dimensions and missing mill certificate.' },
@@ -215,7 +215,7 @@ test('r58 renders Red-Team Audit (evidence_review) across statuses and Concept P
         schema_version: 'evidence-review-draft-v1',
         review_id: 'rev-seasonal-002',
         packet_sha256: seasonalPacket.packet_sha256,
-        subjects: [{ subject_id: 'sub-s1', disposition: 'included', criterion_ids: ['c1'], evidence_ids: ['e1'], reason: 'Matched.' }],
+        subjects: [{ subject_id: 'sub-s1', disposition: 'included', finding_kind: 'none', criterion_ids: ['c1'], evidence_ids: ['e1'], reason: 'Matched.' }],
         answers: [{ question_id: 'q-s1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation: 'Confirmed.' }],
         contradictions: [],
         gaps: [],

@@ -133,6 +133,7 @@ test('rights-prescreen CLI uses uncapped background, stores validated results, a
   const f = fixture(t);
   const input = f.file('rights-input.json', { form_id: 'SYNTH-FORM-A', label: 'Compass jig', buyer_task: 'Mark drill points' });
   const section = { status: 'needs_verification', summary: 'Synthetic review needs source confirmation.',
+    prescreen_completed: true, registry_unavailable: false,
     citations: [{ title: 'Synthetic public record', url: 'https://example.org/fixture', identifier: null, applies_to_target_spec: null, legal_status: null }] };
   const parsed = { schema_version: 1, contract: 'RightsAndCompliancePreScreener', specific_design_rights: section,
     trademark_conflicts: section, trade_duty_alerts: section, applicable_public_requirements: { ...section, frameworks_checked: ['CPSC'] },
@@ -154,7 +155,10 @@ test('rights-prescreen CLI uses uncapped background, stores validated results, a
   const run = await f.run('openai-task', ...f.live, '--task', 'rights-prescreen', '--input', input, '--progress-file', progress, '--output', output);
   assert.equal(run.rc, 0, run.stderr + JSON.stringify(run.out));
   assert.equal(JSON.parse(readFileSync(progress)).status, 'completed');
-  assert.equal(JSON.parse(readFileSync(output)).result.valid, true);
+  const saved = JSON.parse(readFileSync(output)).result;
+  assert.equal(saved.valid, true);
+  assert.equal(saved.specific_design_rights.prescreen_completed, true);
+  assert.equal(saved.specific_design_rights.registry_unavailable, false);
   assert.equal(run.out.receipt.usage_cost_micros, 100);
   id = 'resp_fixture_active';
   const ledger = openOpenAiBudgetLedger(f.db, f.opts);

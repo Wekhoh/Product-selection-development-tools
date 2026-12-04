@@ -1,26 +1,51 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { parseMcpReceiptText, unwrapMcpEnvelope, isFailedOrEmptyRawReceipt } from './adapters/index.mjs';
-import { finite, isPlainObject, nonemptyStr } from './utils/objects.mjs';
+import { calendarMonthWindow, trailing30DayWindow } from './observations.mjs';
+import { finite } from './utils/objects.mjs';
 
 export function monthlySales(row) {
   const value = row?.units ?? row?.monthlySales ?? row?.sales ?? row?.units_30d?.value ?? row?.units_30d;
   return finite(value) && value >= 0 ? value : null;
 }
 
-export function readComparablePages({ pages = [], page_files = [] } = {}, baseDir) {
-  const records = [...page_files.map(file => parseRawReceiptJsonFile(resolve(baseDir, file))), ...pages];
-  return records.map(raw => {
-    if (isFailedOrEmptyRawReceipt(raw)) throw new Error('Comparable search page is unavailable.');
-    const body = unwrapMcpEnvelope(raw) ?? raw;
-    return isPlainObject(body?.data) && Array.isArray(body.data.items) ? body.data : body;
-  });
+export function comparablePageObservation(page, current) {
+  const items = Array.isArray(page.items) ? page.items : [];
+  const layers = [page, page.page, ...items].filter(Boolean);
+  const start = page.periodStart ?? page.page?.periodStart;
+  const end = page.periodEnd ?? page.page?.periodEnd;
+  const explicit = start && end ? `${start}/${end}` : null;
+  const months = new Set(layers.map(row => row.dataMonth).filter(Boolean).map(month => String(month).replace('-', '')));
+  const monthly = months.size > 0 || layers.some(row => row.dataMode === 'MONTHLY');
+  const month = months.size === 1 ? calendarMonthWindow([...months][0]) : null;
+  const cutoffs = [page.amzUnitDate, page.page?.amzUnitDate, page.observation_cutoff_date, page.ledger_cutoff_date]
+    .filter(value => value != null);
+  const observed = page.observed_at ?? page.as_of_date;
+  if (!start && !end && !cutoffs.length && observed) cutoffs.push(observed);
+  // An individual badge can predate the current estimates. Only a whole page of old badge dates dates the page.
+  const badgeDays = items.map(row => row.amzUnitDate);
+  const datesCurrent = !current || ((!start && !end || current.includes(start ?? end, end ?? start)) &&
+    cutoffs.every(day => current.includes(day)) &&
+    (!badgeDays.length || badgeDays.some(day => day == null || current.includes(day))));
+  if (monthly) {
+    const calendarPeriod = explicit ?? month?.period ?? null;
+    const consistent = !months.size || (month && (!explicit || month.period === explicit));
+    return { current: datesCurrent && consistent && calendarPeriod != null && calendarPeriod === current?.period,
+      period: calendarPeriod, basis: 'monthly_archive' };
+  }
+  const staleDay = datesCurrent ? null : end ?? [...cutoffs, ...badgeDays].filter(day => day && !current.includes(day)).sort().at(-1);
+  const period = explicit ?? (datesCurrent ? current?.period : trailing30DayWindow(staleDay)?.period) ?? null;
+  return { current: datesCurrent, period, basis: 'rolling_30_days' };
 }
 
-function parseRawReceiptJsonFile(filePath) {
-  const payload = parseMcpReceiptText(readFileSync(filePath, 'utf8'), filePath);
-  return unwrapMcpEnvelope(payload) ?? payload;
+/** Select pages once, before visual coverage, newcomer cohorts and parent-deduplicated totals diverge. */
+export function comparableSearchAt(pages, window) {
+  const inspected = pages.map(page => ({ page, observation: comparablePageObservation(page, window) }));
+  const admitted = inspected.filter(record => record.observation.current);
+  const periods = new Set(admitted.map(record => record.observation.period).filter(Boolean));
+  const currentPages = periods.size > 1 ? [] : admitted.map(record => record.page);
+  const period = periods.size === 1 ? [...periods][0] : window?.period;
+  const rejected = !currentPages.length && inspected.map(record => record.observation)
+    .sort((a, b) => String(b.period ?? '').localeCompare(String(a.period ?? '')))[0];
+  return { pages: currentPages, demand: options => summarizeDemand(currentPages, period, rejected, options) };
 }
 
 /**
@@ -28,31 +53,33 @@ function parseRawReceiptJsonFile(filePath) {
  *  - `supported: false` when the final page still has `hasMore === true` or intermediate cursors skip a page (M6 #5);
  *  - Parent-deduplicated aggregation (`row.parent` / `row.parentAsin`) excluding `excluded_asins` (M6 #5).
  */
-export function buildVerifiedComparableDemandMetric({
+export function buildVerifiedComparableDemandMetric({ pages = [], cardDay = null, ...options } = {}) {
+  return comparableSearchAt(pages, trailing30DayWindow(cardDay)).demand(options);
+}
+
+function summarizeDemand(normalizedPages, observedPeriod, rejected, {
   sort = null,
-  pages = [],
-  page_files = [],
-  baseDir = process.cwd(),
   excluded_asins = [],
+  uncertain_asins = [],
   niche = 'Comparable Niche Cohort',
-  period = '2026-10-30/2026-11-28',
+  period = null,
   evidence = [],
-} = {}) {
-  const normalizedPages = readComparablePages({ page_files, pages }, baseDir);
-  if (normalizedPages.length === 0) {
+}) {
+  period = observedPeriod ?? period;
+  if (!normalizedPages.length) {
     return {
       value: null,
       unit: 'units',
       grain: 'parent_units',
-      window_days: 30,
-      window_basis: 'latest_30_days',
+      window_days: rejected ? null : 30,
+      window_basis: rejected?.basis ?? 'latest_30_days',
       niche: String(niche || 'Comparable Niche Cohort').trim(),
-      period,
+      period: rejected ? rejected.period : period,
       marketplace: 'US',
       coverage_supported: false,
       deduplicated: false,
       supported: false,
-      reason: '缺少类目或主词销量回执。',
+      reason: rejected ? '销量回执的观测期未覆盖本卡的最近 30 天。' : '缺少类目或主词销量回执。',
       evidence,
     };
   }
@@ -62,12 +89,14 @@ export function buildVerifiedComparableDemandMetric({
   let expectedCursor = 0;
   for (const [i, page] of normalizedPages.entries()) {
     const meta = page.page ?? page;
+    if (page.truncated === true || meta.truncated === true || !Array.isArray(page.items)) contiguous = false;
     const pageSort = meta.sort ?? page.sort ?? sort;
     if (pageSort !== 'monthly_sales_desc') descending = false;
     if (!Number.isSafeInteger(meta.cursor) || meta.cursor !== expectedCursor) contiguous = false;
     for (const row of page.items ?? []) {
       const sales = monthlySales(row);
-      if (sales == null || sales > previousSales) descending = false;
+      if (sales == null) continue;
+      if (sales > previousSales) descending = false;
       previousSales = sales;
     }
     if (i < normalizedPages.length - 1 &&
@@ -77,45 +106,75 @@ export function buildVerifiedComparableDemandMetric({
   const last = normalizedPages.at(-1);
   const meta = last.page ?? last;
   const tail = monthlySales(last.items?.at(-1));
-  const complete = contiguous && descending && meta.truncated !== true && Array.isArray(last.items) &&
+  const paginationComplete = contiguous && descending &&
     (meta.hasMore === false || (tail != null && tail < BUSINESS_THRESHOLDS.comparable_demand_tail_stop_monthly_sales));
-  const hasUnfetchedMore = !complete;
 
   const excludedSet = new Set(excluded_asins.map(a => String(a || '').trim().toUpperCase()).filter(Boolean));
+  const uncertainSet = new Set(uncertain_asins.map(asin => String(asin).trim().toUpperCase()));
+  const uncertainParents = new Set();
   const bestByParent = new Map();
+  const excludedParents = new Set();
+  const comparableAsinsByParent = new Map();
+  const variationsByParent = new Map();
+  const repScopeMultiParents = new Set();
+  const unmeasuredParents = new Set();
   let excludedUnits = 0;
-  let hasUnverifiedMultiVariantParent = false;
 
   for (const p of normalizedPages) {
     const items = Array.isArray(p?.items) ? p.items : [];
     for (const row of items) {
       const asin = String(row?.asin ?? '').trim().toUpperCase();
       if (!asin) continue;
+      const parentKey = String(row?.parent ?? row?.parentAsin ?? row?.parent_asin ?? asin).trim().toUpperCase() || asin;
       const units = monthlySales(row);
-      if (!finite(units) || units < 0) continue;
       if (excludedSet.has(asin)) {
-        excludedUnits += units;
+        excludedParents.add(parentKey);
+        excludedUnits = units != null && excludedUnits != null ? excludedUnits + units : null;
         continue;
       }
-      const parentKey = String(row?.parent ?? row?.parentAsin ?? row?.parent_asin ?? asin).trim().toUpperCase() || asin;
+      if (units == null) unmeasuredParents.add(parentKey);
+      if (uncertainSet.has(asin)) uncertainParents.add(parentKey);
       if (row?.monthlySalesScope === 'representative_variant' && parentKey !== asin) {
-        hasUnverifiedMultiVariantParent = true;
+        repScopeMultiParents.add(parentKey);
       }
-      const prev = bestByParent.get(parentKey) ?? 0;
-      if (units > prev) bestByParent.set(parentKey, units);
+      let compSet = comparableAsinsByParent.get(parentKey);
+      if (!compSet) {
+        compSet = new Set();
+        comparableAsinsByParent.set(parentKey, compSet);
+      }
+      compSet.add(asin);
+      if (Number.isInteger(row?.variations) && row.variations >= 1) {
+        const prevVars = variationsByParent.get(parentKey) ?? 0;
+        if (row.variations > prevVars) variationsByParent.set(parentKey, row.variations);
+      }
+      if (units != null) bestByParent.set(parentKey, Math.max(bestByParent.get(parentKey) ?? 0, units));
     }
   }
 
-  const comparableSum = [...bestByParent.values()].reduce((acc, v) => acc + v, 0);
+  let lowSum = 0;
+  let highSum = 0;
+  for (const [parentKey, units] of bestByParent.entries()) {
+    highSum += units;
+    const hasExcludedSibling = excludedParents.has(parentKey);
+    const isRepMulti = repScopeMultiParents.has(parentKey);
+    const totalVars = variationsByParent.get(parentKey) ?? null;
+    const compCount = comparableAsinsByParent.get(parentKey)?.size ?? 0;
+    const allVariantsComparable = !hasExcludedSibling && !uncertainParents.has(parentKey) &&
+      (!isRepMulti || (Number.isInteger(totalVars) && totalVars >= 1 && compCount >= totalVars));
+    if (allVariantsComparable) {
+      lowSum += units;
+    }
+  }
   const cleanNiche = String(niche || 'Comparable Niche Cohort').trim();
-  if (hasUnfetchedMore || hasUnverifiedMultiVariantParent) {
+  const missingFamilySales = [...unmeasuredParents].some(parent => comparableAsinsByParent.has(parent));
+  const complete = paginationComplete && !missingFamilySales;
+  if (!complete) {
     return {
       value: null,
-      observed_partial_floor_units: comparableSum,
+      observed_partial_floor_units: lowSum,
       pagination_stopped_at_tail_floor: complete,
       excluded_non_comparable_units: excludedUnits,
-      incomplete_pagination: hasUnfetchedMore,
-      representative_variant_only: hasUnverifiedMultiVariantParent,
+      incomplete_pagination: !paginationComplete,
       unit: 'units',
       grain: 'parent_units',
       window_days: 30,
@@ -126,16 +185,40 @@ export function buildVerifiedComparableDemandMetric({
       coverage_supported: false,
       deduplicated: true,
       supported: false,
-      reason: hasUnfetchedMore
-        ? '缺少按月销降序、连续游标或合法末页的回执，当前只记录已查销量。'
-        : '原始销量回执口径为 representative_variant 且含多变体父体，仅记录可比代表变体保底销量下界，不冒充完整父体总销量计分。',
+      reason: missingFamilySales ? '存活同款父体缺少销量，当前只记录已核实的销量下限。'
+        : '缺少完整的月销降序分页回执，当前只记录已核实的销量下限。',
+      evidence,
+    };
+  }
+
+  if (lowSum < highSum) {
+    return {
+      pagination_stopped_at_tail_floor: complete,
+      value: null,
+      value_range: [lowSum, highSum],
+      coherent: true,
+      range_basis: '已核纯同款父体销量下界至含混规或未全展开多变体父体总销量上界',
+      observed_partial_floor_units: lowSum,
+      parent_upper_bound_units: highSum,
+      comparable_family_count: bestByParent.size,
+      excluded_non_comparable_units: excludedUnits,
+      unit: 'units',
+      grain: 'parent_units',
+      window_days: 30,
+      window_basis: 'latest_30_days',
+      niche: cleanNiche,
+      marketplace: 'US',
+      period,
+      coverage_supported: true,
+      deduplicated: true,
+      supported: true,
       evidence,
     };
   }
 
   return {
     pagination_stopped_at_tail_floor: complete,
-    value: comparableSum,
+    value: highSum,
     comparable_family_count: bestByParent.size,
     excluded_non_comparable_units: excludedUnits,
     unit: 'units',

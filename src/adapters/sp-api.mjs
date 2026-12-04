@@ -8,6 +8,7 @@ import {
   lookupUnifiedFulfillmentFee2027,
 } from '../fba-calculator.mjs';
 import {
+  coversNewListingCondition,
   hasEnvelopeFailureMarkers,
   hasUpstreamErrorMarkers,
   isFailedOrEmptyRawReceipt,
@@ -15,6 +16,25 @@ import {
   isPayloadUpstreamFailure,
   unwrapMcpEnvelope,
 } from './mcp-envelope.mjs';
+import { SP_API_CALIBRATION_ENDPOINTS } from '../provider-guards.mjs';
+
+/** Native MCP call arguments and their versioned SQLite observation scope. */
+export function buildSpApiReadOnlyLookup(endpoint, parameters, scope) {
+  if (!Object.hasOwn(SP_API_CALIBRATION_ENDPOINTS, endpoint)) {
+    throw new TypeError('Unknown read-only SP-API endpoint: ' + endpoint);
+  }
+  if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) {
+    throw new TypeError('Native SP-API parameters must be an object.');
+  }
+  const { method, version } = SP_API_CALIBRATION_ENDPOINTS[endpoint];
+  return {
+    ...scope,
+    provider: 'sp_api',
+    tool_name: 'sp_api_read_only',
+    tool_version: version,
+    params: { endpoint, method, parameters },
+  };
+}
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
@@ -189,6 +209,15 @@ function normalizeArchivedFeeEstimateRows(feesBody, defaultMkt = 'ATVPDKIKX0DER'
     });
 }
 
+export function spApiFeeEstimateRows(body, marketplace = 'ATVPDKIKX0DER', currency = 'USD') {
+  if (!body || typeof body !== 'object') return [];
+  const archived = normalizeArchivedFeeEstimateRows(body, marketplace, currency);
+  const native = body.FeesEstimateResultList ?? body.payload?.FeesEstimateResultList ??
+    body.payload?.FeesEstimateResult ?? body.FeesEstimateResult ?? body.payload ?? body;
+  const rows = archived ?? (Array.isArray(native) ? native : [native]);
+  return rows.map(row => row?.FeesEstimateResult ?? row).filter(row => row && typeof row === 'object');
+}
+
 function extractCatalogPackageQuantity(catNode, targetMkt) {
   const pickPositiveInt = list => {
     if (!Array.isArray(list)) return null;
@@ -209,6 +238,30 @@ function extractCatalogPackageQuantity(catNode, targetMkt) {
     null;
 }
 
+// An empty native response covers the requested ASIN only when its request, envelope or caller binds it.
+export function newListingRestrictionRows(body, { asin, marketplaceId = 'ATVPDKIKX0DER', conditionType, requests = [], bound = false }) {
+  const archive = Array.isArray(body?.listings_restrictions);
+  const rows = Array.isArray(body?.restrictions) ? body.restrictions : (archive ? body.listings_restrictions : body);
+  if (!Array.isArray(rows)) return null;
+  const asinOf = value => nonemptyStr(value) ? value.trim().toUpperCase() : null;
+  if (asin && body.asin && asinOf(body.asin) !== asin) return { status: 'receipt_asin_conflict' };
+  const targetRequests = requests.filter(request => request.asin === asin);
+  if (requests.length && !targetRequests.length) return { status: 'request_asin_conflict' };
+  const targetRows = rows.filter(row => !asin || !asinOf(row?.asin) || asinOf(row.asin) === asin);
+  const namesTarget = rows.some(row => asin && asinOf(row?.asin) === asin);
+  if ((archive && asin && !rows.length) || (asin && rows.some(row => asinOf(row?.asin)) && !namesTarget)) {
+    return { status: 'asin_not_found_in_listings_restrictions' };
+  }
+  if (!bound && !body.asin && !namesTarget && !targetRequests.length) return { status: 'unbound' };
+  const marketRows = targetRows.filter(row => !nonemptyStr(row?.marketplaceId) || row.marketplaceId.trim() === marketplaceId);
+  if (targetRows.length && !marketRows.length) return { status: 'marketplace_mismatch' };
+  const newRows = marketRows.filter(row => coversNewListingCondition(row?.conditionType));
+  if (![body.conditionType, conditionType].every(coversNewListingCondition) ||
+      (targetRequests.length && !targetRequests.some(request => coversNewListingCondition(request.conditionType))) ||
+      (marketRows.length && !newRows.length)) return { status: 'condition_mismatch' };
+  return { status: 'verified', rows: newRows };
+}
+
 /**
  * Extract official Amazon packaged dimensions/weight, exact category referral rate, real-time FBA fee calibration,
  * and listing restriction status from read-only SP-API finalist receipts (`catalogItems_getCatalogItem`,
@@ -222,6 +275,7 @@ export function extractSpApiFinalistCalibration({
   catalogItemRaw = null,
   feesEstimateRaw = null,
   restrictionsRaw = null,
+  conditionType = null,
   sellerSpriteCachedRow = null,
   price_usd = null,
   expected_package_quantity = null,
@@ -334,22 +388,11 @@ export function extractSpApiFinalistCalibration({
     }
   }
 
+  const referralObservations = [];
   let feeCalibration = null;
   let feeCalibrationStatus = null;
   if (feesBody && typeof feesBody === 'object') {
-    const archivedRows = normalizeArchivedFeeEstimateRows(feesBody, targetMkt, targetCur);
-    const rawList = archivedRows ?? (Array.isArray(feesBody)
-      ? feesBody
-      : (Array.isArray(feesBody.FeesEstimateResultList)
-        ? feesBody.FeesEstimateResultList
-        : (Array.isArray(feesBody.payload?.FeesEstimateResultList)
-          ? feesBody.payload.FeesEstimateResultList
-          : (Array.isArray(feesBody.payload)
-            ? feesBody.payload
-            : [feesBody.FeesEstimateResult ?? feesBody.payload?.FeesEstimateResult ?? feesBody]))));
-    const candidateNodes = rawList
-      .map(n => (n && typeof n === 'object' ? (n.FeesEstimateResult ?? n) : null))
-      .filter(Boolean);
+    const candidateNodes = spApiFeeEstimateRows(feesBody, targetMkt, targetCur);
 
     const hasRealErrorObj = errObj => Boolean(
       errObj && typeof errObj === 'object' && (
@@ -357,7 +400,7 @@ export function extractSpApiFinalistCalibration({
         nonemptyStr(errObj.code) || nonemptyStr(errObj.message)
       ),
     );
-    const asinScopedNodes = candidateNodes.filter(node => {
+    const nodesForTarget = candidateNodes.filter(node => {
       const ident = node?.FeesEstimateIdentifier ?? node?.feesEstimateIdentifier ?? null;
       const idType = nonemptyStr(ident?.IdType) ? ident.IdType.trim().toUpperCase() : null;
       const idVal = nonemptyStr(ident?.IdValue) ? ident.IdValue.trim().toUpperCase() : null;
@@ -366,11 +409,6 @@ export function extractSpApiFinalistCalibration({
         ? ident.PriceToEstimateFees.ListingPrice.CurrencyCode.trim().toUpperCase()
         : null;
       const isFba = ident?.IsAmazonFulfilled;
-      const lp = ident?.PriceToEstimateFees?.ListingPrice?.Amount;
-      const shipAmt = finite(ident?.PriceToEstimateFees?.Shipping?.Amount)
-        ? ident.PriceToEstimateFees.Shipping.Amount
-        : 0;
-      const totalInputPrice = finite(lp) ? lp + shipAmt : null;
       if ((asin || finite(price_usd)) && !ident) return false;
       if (asin && idType && idType !== 'ASIN') return false;
       if (asin && idVal && idVal !== asin) return false;
@@ -379,7 +417,6 @@ export function extractSpApiFinalistCalibration({
       if (mktId && mktId !== targetMkt) return false;
       if (curCode && curCode !== targetCur) return false;
       if (isFba === false) return false;
-      if (finite(price_usd) && price_usd > 0 && finite(totalInputPrice) && Math.round(totalInputPrice * 100) !== Math.round(price_usd * 100)) return false;
       const est = node?.FeesEstimate ?? node?.feesEstimate ?? null;
       if (est && typeof est === 'object') {
         const totalCur = nonemptyStr(est.TotalFeesEstimate?.CurrencyCode) ? est.TotalFeesEstimate.CurrencyCode.trim().toUpperCase() : null;
@@ -393,6 +430,24 @@ export function extractSpApiFinalistCalibration({
       }
       return true;
     });
+    const asinScopedNodes = [];
+    for (const node of nodesForTarget) {
+      const identifier = node.FeesEstimateIdentifier ?? node.feesEstimateIdentifier;
+      const amounts = identifier?.PriceToEstimateFees;
+      const shipping = finite(amounts?.Shipping?.Amount) ? amounts.Shipping.Amount : 0;
+      const price = finite(amounts?.ListingPrice?.Amount) ? amounts.ListingPrice.Amount + shipping : null;
+      const estimate = node.FeesEstimate ?? node.feesEstimate;
+      const details = Array.isArray(estimate?.FeeDetailList) ? estimate.FeeDetailList : [];
+      const referral = details.find(row => String(row?.FeeType ?? '').toLowerCase() === 'referralfee');
+      const fee = referral?.FinalFee?.Amount ?? referral?.FeeAmount?.Amount;
+      if (price > 0 && finite(fee) && fee > 0 && fee < price &&
+          (!node.Status || String(node.Status).toLowerCase() === 'success') && !hasRealErrorObj(node.Error ?? node.error)) {
+        referralObservations.push({ price_usd: price, referral_fee_usd: fee });
+      }
+      if (!finite(price_usd) || price_usd <= 0 || !finite(price) || Math.round(price * 100) === Math.round(price_usd * 100)) {
+        asinScopedNodes.push(node);
+      }
+    }
 
     for (const node of asinScopedNodes) {
       const st = nonemptyStr(node?.Status) ? node.Status.trim().toLowerCase() : null;
@@ -473,38 +528,22 @@ export function extractSpApiFinalistCalibration({
 
   let restrictions = null;
   let restrictionsStatus = null;
+  if (restrictionsRaw && restBody === null) throw new TypeError('Invalid SP-API listingsRestrictions response body.');
   if (restBody !== null) {
-    const isArchivedMultiAsinRestrictions = Array.isArray(restBody?.listings_restrictions);
-    const resolvedRestArr = Array.isArray(restBody?.restrictions)
-      ? restBody.restrictions
-      : (isArchivedMultiAsinRestrictions
-        ? restBody.listings_restrictions
-        : (Array.isArray(restBody) ? restBody : null));
-    if (!restBody || typeof restBody !== 'object' || !resolvedRestArr) {
+    const match = newListingRestrictionRows(restBody, { asin, marketplaceId: targetMkt, conditionType, bound: true });
+    if (!match) {
       throw new TypeError('SP-API listingsRestrictions payload is missing a valid restrictions[] array.');
     }
-    if (asin && nonemptyStr(restBody.asin) && restBody.asin.trim().toUpperCase() !== asin) {
+    if (match.status === 'receipt_asin_conflict') {
       throw new TypeError(`SP-API listingsRestrictions ASIN ("${restBody.asin.trim().toUpperCase()}") conflicts with target ASIN ("${asin}").`);
     }
-    const restArr = resolvedRestArr;
-    const rowsHaveExplicitAsin = restArr.length > 0 && restArr.some(r => nonemptyStr(r?.asin));
-    const asinMatchedInMultiList = !asin || !rowsHaveExplicitAsin ||
-      restArr.some(r => nonemptyStr(r?.asin) && r.asin.trim().toUpperCase() === asin);
-    if (!asinMatchedInMultiList || (isArchivedMultiAsinRestrictions && asin && restArr.length === 0)) {
-      restrictionsStatus = 'asin_not_found_in_listings_restrictions';
-    } else {
-      const asinFilteredRest = restArr.filter(r => {
-        if (asin && nonemptyStr(r?.asin) && r.asin.trim().toUpperCase() !== asin) return false;
-        if (nonemptyStr(r?.marketplaceId) && r.marketplaceId.trim() !== targetMkt) return false;
-        if (nonemptyStr(r?.conditionType) && r.conditionType.trim().toLowerCase() !== 'new_new') return false;
-        return true;
-      });
-      const allReasons = asinFilteredRest.flatMap(r => Array.isArray(r?.reasons) ? r.reasons : []);
+    restrictionsStatus = match.status;
+    if (restrictionsStatus === 'verified') {
+      const allReasons = match.rows.flatMap(r => Array.isArray(r?.reasons) ? r.reasons : []);
       restrictions = {
-        restriction_count: asinFilteredRest.length,
+        restriction_count: match.rows.length,
         ...classifySpApiRestrictionReasons(allReasons, { target_is_own_white_label }),
       };
-      restrictionsStatus = 'verified';
     }
   }
 
@@ -589,6 +628,7 @@ export function extractSpApiFinalistCalibration({
     official_pkg: officialPkg,
     local_2027_off_peak_fulfillment: local2027?.status === 'verified' ? local2027 : null,
     fee_calibration: feeCalibration,
+    ...(referralObservations.length ? { referral_observations: referralObservations } : {}),
     ...(feeCalibrationStatus ? { fee_calibration_status: feeCalibrationStatus } : {}),
     restrictions,
     ...(restrictionsStatus && restrictionsStatus !== 'verified' ? { restrictions_status: restrictionsStatus } : {}),

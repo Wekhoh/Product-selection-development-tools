@@ -1,9 +1,8 @@
 import { resolve } from 'node:path';
-import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
 import { validateImageAttachments } from './openai/codex-runner.mjs';
 import { verifiedSelectionQuote } from './selection-evidence.mjs';
-import { factorySearchState } from './sourcing-factories.mjs';
+import { PASSED_1688_VISION_VERDICTS } from './sourcing-factories.mjs';
 
 const mime = { '.jpeg': 'image/jpeg', '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' };
 
@@ -12,15 +11,17 @@ const mime = { '.jpeg': 'image/jpeg', '.jpg': 'image/jpeg', '.png': 'image/png',
 export function readSelectionImage(file, baseDir = process.cwd(), ...expectedHashes) {
   if (typeof file !== 'string' || !file.trim()) return null;
   const name = file.trim();
-  const path = resolve(/^[.]local[/\\]/.test(name) ? process.cwd() : baseDir, name);
-  try {
-    const [image] = validateImageAttachments([path]);
-    if (!mime[image.ext] || expectedHashes.some(hash => hash != null && image.sha256 !== hash)) return null;
-    return image;
-  } catch {
-    // A missing or unreadable exhibit must still leave the card and its other evidence visible.
-    return null;
+  const paths = new Set([resolve(/^[.]local[/\\]/.test(name) ? process.cwd() : baseDir, name)]);
+  if (expectedHashes.some(Boolean)) paths.add(resolve(name));
+  for (const path of paths) {
+    try {
+      const [image] = validateImageAttachments([path]);
+      if (mime[image.ext] && expectedHashes.every(hash => hash == null || image.sha256 === hash)) return image;
+    } catch {
+      // A stored quote's original image can live outside the current handoff directory.
+    }
   }
+  return null;
 }
 
 function verifiedPicture(file, baseDir, ...expectedHashes) {
@@ -50,7 +51,7 @@ function quotationExhibit(entry, candidate, quotes, baseDir) {
       (q.form_id == null || q.form_id === quote.form_id) && (q.spec_version == null || q.spec_version === quote.spec_version));
     const uri = verifiedPicture(quote.redacted_screenshot_path ?? raw?.redacted_screenshot_path, baseDir,
       quote.redacted_webp_sha256, raw?.redacted_webp_sha256);
-    const inspection = quote.vision_inspection ?? (uri && raw?.vision_receipt == null ? raw?.vision_inspection : null);
+    const inspection = quote.vision_inspection;
     const exhibit = { quote, uri, inspection };
     first ??= exhibit;
     if (uri) return exhibit;
@@ -61,7 +62,7 @@ function quotationExhibit(entry, candidate, quotes, baseDir) {
 function visionStatus(inspection) {
   if (!inspection?.spec_match_verdict) return 'missing';
   if (inspection.spec_match_verdict === 'mismatch') return 'mismatch';
-  if (['match', 'exact_match', 'comparable'].includes(inspection.spec_match_verdict) &&
+  if (PASSED_1688_VISION_VERDICTS.includes(inspection.spec_match_verdict) &&
       Array.isArray(inspection.component_gaps) && inspection.component_gaps.length === 0) return 'passed';
   return 'gaps_found';
 }
@@ -95,20 +96,9 @@ export function attachSelectionPresentation(candidate, { entry, form, quotes, ba
   if (selected) {
     const verified = checkedUi && verifiedSelectionQuote({ ...selected, vision_inspection: inspection });
     presentation.selected_sku_screenshot_status = selected.quote_status === 'rejected_spec' || vision === 'mismatch'
-      ? 'mismatch' : verified ? 'verified' : 'pending';
+      ? 'mismatch' : verified && uri ? 'verified' : 'pending';
     if (uri) presentation.selected_sku_screenshot_data_uri = uri;
   }
-  const search = factorySearchState(current, form, readOfferRankReceipt(entry, baseDir));
-  const gate = form.gate1b_result_json ? JSON.parse(form.gate1b_result_json) : null;
-  const firstFactoryPassed = gate?.spec_sha256 === form.spec_sha256 && gate?.spec_version === form.spec_version &&
-    gate.margin_interval_verdict === 'all_ge_30pct' && gate.second_factory_quote_needed === false &&
-    search.checked_factory_quotes_count === 1;
-  candidate.selection_checks = {
-    ...candidate.selection_checks, vision_status: vision, vision: vision === 'passed', readback: checkedUi,
-    checked_factories: search.checked_factory_quotes_count,
-    needs_another_before_cost_kill: search.needs_another_before_cost_kill,
-    first_factory_passed: firstFactoryPassed,
-  };
   candidate.presentation = presentation;
   return candidate;
 }

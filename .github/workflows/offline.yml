@@ -17,8 +17,8 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
-      - name: Provision Pillow 12.0.0 for Stage-2 offline contact-sheet checks
-        run: python3 -m pip install --no-cache-dir Pillow==12.0.0
+      - name: Provision image and patent PDF readers for offline checks
+        run: python3 -m pip install --no-cache-dir Pillow==12.0.0 pypdf==6.6.2
       - run: node --test
       - name: Render the synthetic batch without provider access
         run: node src/cli.mjs --input fixtures/synthetic-batch.json --profile docs/design/reference-profile.r59.draft.json --output outputs/ci-example
