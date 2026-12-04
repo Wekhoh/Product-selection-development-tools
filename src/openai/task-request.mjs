@@ -4,6 +4,16 @@ import { assertPlainObject } from '../utils/objects.mjs';
 
 export const DEFAULT_RESPONSES_MODEL = 'gpt-6.1-terra';
 
+// The field order is part of the wire contract for previously submitted requests.
+export function strictObjectSchema(properties) {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: Object.keys(properties),
+    properties,
+  };
+}
+
 export const DETERMINISTIC_MATH_KEYS = Object.freeze([
   'fba_fee',
   'fba_fee_usd',
@@ -86,5 +96,27 @@ export function buildStructuredTaskRequest(settings, {
         schema,
       },
     },
+  };
+}
+
+export function defineResponsesTask({
+  schemaName, schema, archivedSchema, instructions, prepareInput, parseResult,
+}) {
+  const builder = outputSchema => (input, options = {}) => {
+    const { settings, userContent, tools, maxToolCalls, instructionContext } = prepareInput(input, options);
+    return buildStructuredTaskRequest(settings, {
+      instructions: typeof instructions === 'function' ? instructions(instructionContext) : instructions,
+      userContent,
+      schemaName,
+      schema: outputSchema,
+      tools,
+      maxToolCalls,
+    });
+  };
+  return {
+    buildRequest: builder(schema),
+    ...(archivedSchema ? { archivedRequest: builder(archivedSchema) } : {}),
+    parseResult,
+    schema,
   };
 }

@@ -1,23 +1,9 @@
 /**
- * Subscription-backed local `Codex CLI` (`codex exec`) adapter ($0 OpenAI API credit spend).
- * Used for Gate 4 Hostile Red-Team Card Audit (`evidence-review-draft-v1`) and Gate 2 Finalist Deep Review.
- *
- * Security & Isolation Invariants:
- *  - Spawns `codex` directly via `node:child_process.spawn` (`shell: false`, `windowsHide: true`); NEVER interpolates shell strings.
- *  - Strictly separates `testMode === true` (requiring an explicit in-process `mockExecutor` or test `spawnImpl !== spawn`,
- *    NEVER launching real OS processes) from `testMode === false` (forbidding `mockExecutor`/`spawnImpl` overrides and
- *    requiring `$CODEX_HOME/auth.json` OAuth readiness + narrow approved installation root resolution on every spawn).
- *  - Resolves Windows `.exe` / npm `.cmd` entrypoints safely from filtered absolute `PATH` directories with `realpathSync`
- *    containment checks on BOTH the shim AND the final entrypoint AND any `where.exe` fallback hit.
- *  - Enforces mandatory PII/secret guards on BOTH `prompt` and `schema`, rejects unsupported JSON Schema keywords upfront
- *    (`UNSUPPORTED_JSON_SCHEMA_KEYWORD`), stages bound attachments in a temporary directory, and allows open read-only
- *    evidence verification (`closedEvidenceOnly: false` by default) while prohibiting workspace/ledger/store writes.
- *  - Publishes atomic, readback-verified private execution receipts (`wx` temp + link/rename + SHA-256 readback) storing
- *    exact untrimmed `raw_output_original_base64` + `raw_output_sha256` and `execution_provenance`, verified by
- *    `verifySavedCodexReceipt`.
+ * Run a local subscription-backed Codex review and publish its private receipt.
+ * A durable review claim binds the packet and attachments across retries.
  */
 import { hasValidRasterMagicBytes } from '../utils/raster.mjs';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
@@ -25,7 +11,6 @@ import {
   copyFileSync,
   existsSync,
   fsyncSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -37,9 +22,8 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import {
   basename,
   dirname,
@@ -48,14 +32,13 @@ import {
   join,
   posix as pathPosix,
   relative,
+  sep,
   resolve,
   win32 as pathWin32,
 } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   assertNoRawPii,
   containsSecretToken,
-  detectRawPii,
   sanitizeDiagnosticText,
   scrubLocalUserPaths,
 } from '../contracts.mjs';
@@ -63,7 +46,6 @@ import { canonicalJson, sha256Hex } from '../store.mjs';
 import { generatePiiSafeUuid, isPlainObject } from '../utils/objects.mjs';
 import {
   ALLOWED_GATE4_EFFORTS,
-  MAX_RECEIPT_FILE_BYTES,
   formatReviewerLabel,
   getDefaultTestReceiptStoreDir,
   verifySavedCodexReceipt,
@@ -90,12 +72,10 @@ export const ALLOWED_CODEX_SERVICE_TIERS = Object.freeze(['default', 'standard',
 export const ALLOWED_CODEX_IMAGE_EXTS = Object.freeze(['.png', '.jpg', '.jpeg', '.webp']);
 
 const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
-const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 export const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_AUTH_FILE_BYTES = 1024 * 1024;
 const MAX_ENTITLEMENT_STDERR_CHARS = 2048;
-const MODULE_WORKSPACE_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 
 const ULTRAFAST_ENTITLEMENT_ERROR_RE =
   /\b(?:service[_ -]?tier|tier)\b[^\r\n]{0,80}\b(?:not\s+(?:supported|allowed|available|enabled|entitled)|unsupported|invalid_value|requires\s+pro(?:-?500)?)/i;
@@ -163,517 +143,95 @@ export class CodexRunnerError extends Error {
   }
 }
 
-function isTrustedAbsolutePath(candidatePath, platform = process.platform) {
-  if (typeof candidatePath !== 'string') return false;
-  const trimmed = candidatePath.trim();
-  if (!trimmed || /[\0\r\n]/.test(trimmed)) return false;
-  if (platform === 'win32') {
-    if (/^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\[^\\/?*]+\\[^\\/?*]+/.test(trimmed)) {
-      return true;
-    }
-    if (process.platform !== 'win32' && pathPosix.isAbsolute(trimmed)) {
-      return true;
-    }
-    return false;
-  }
-  return pathPosix.isAbsolute(trimmed);
+// Tests can exercise Windows npm layouts on POSIX using a native temporary directory.
+function commandPath(path, platform) {
+  return platform === 'win32' && !path.startsWith('/') ? pathWin32 : pathPosix;
 }
 
-function isWinStylePath(p) {
-  return typeof p === 'string' && (/^[A-Za-z]:[\\/]/.test(p) || /^\\\\/.test(p));
+function absoluteCommandPath(path, platform) {
+  if (platform === 'win32' && process.platform === 'win32') {
+    return /^[A-Za-z]:[\\/]|^\\\\[^\\/]+[\\/][^\\/]+/.test(path);
+  }
+  return commandPath(path, platform).isAbsolute(path);
 }
 
-function isInsideDirectory(parentDir, candidatePath, platform = process.platform) {
-  const parentWin = isWinStylePath(parentDir);
-  const candWin = isWinStylePath(candidatePath);
-  if (parentWin !== candWin) return false;
-  if (parentWin) {
-    const rel = pathWin32.relative(pathWin32.resolve(parentDir).toLowerCase(), pathWin32.resolve(candidatePath).toLowerCase());
-    return Boolean(rel) && rel !== '.' && !rel.startsWith('..') && !pathWin32.isAbsolute(rel);
-  }
-  if (platform !== 'win32' || (typeof parentDir === 'string' && parentDir.startsWith('/'))) {
-    const rel = pathPosix.relative(pathPosix.resolve(parentDir), pathPosix.resolve(candidatePath));
-    return Boolean(rel) && rel !== '.' && !rel.startsWith('..') && !pathPosix.isAbsolute(rel);
-  }
-  const rel = relative(resolve(parentDir), resolve(candidatePath));
-  return Boolean(rel) && rel !== '.' && !rel.startsWith('..') && !isAbsolute(rel);
-}
-
-function isSameDirectory(dirA, dirB, platform = process.platform) {
-  const aWin = isWinStylePath(dirA);
-  const bWin = isWinStylePath(dirB);
-  if (aWin !== bWin) return false;
-  if (aWin) {
-    return pathWin32.resolve(dirA).toLowerCase() === pathWin32.resolve(dirB).toLowerCase();
-  }
-  if (platform !== 'win32' || (typeof dirA === 'string' && dirA.startsWith('/'))) {
-    return pathPosix.resolve(dirA) === pathPosix.resolve(dirB);
-  }
-  return resolve(dirA) === resolve(dirB);
-}
-
-function isSameOrInsideDirectory(parentDir, candidatePath, platform = process.platform) {
-  return isSameDirectory(parentDir, candidatePath, platform) || isInsideDirectory(parentDir, candidatePath, platform);
-}
-
-function joinForPlatform(platform, ...segments) {
-  if (isWinStylePath(segments[0])) {
-    return pathWin32.join(...segments);
-  }
-  if (platform !== 'win32' || (typeof segments[0] === 'string' && segments[0].startsWith('/'))) {
-    return pathPosix.join(...segments);
-  }
-  return join(...segments);
-}
-
-function resolveForPlatform(platform, ...segments) {
-  if (isWinStylePath(segments[0])) {
-    return pathWin32.resolve(...segments);
-  }
-  if (platform !== 'win32' || (typeof segments[0] === 'string' && segments[0].startsWith('/'))) {
-    return pathPosix.resolve(...segments);
-  }
-  return resolve(...segments);
-}
-
-function dirnameForPlatform(platform, p) {
-  if (isWinStylePath(p)) {
-    return pathWin32.dirname(p);
-  }
-  if (platform !== 'win32' || (typeof p === 'string' && p.startsWith('/'))) {
-    return pathPosix.dirname(p);
-  }
-  return dirname(p);
-}
-
-function resolveVendorExeUnderDir(shimDir, arch, fsImpl, platform = 'win32') {
-  const winTarget = arch === 'arm64'
-    ? { pkg: '@openai/codex-win32-arm64', triple: 'aarch64-pc-windows-msvc' }
-    : { pkg: '@openai/codex-win32-x64', triple: 'x86_64-pc-windows-msvc' };
-  const directVendorExe = joinForPlatform(
-    platform,
-    shimDir,
-    'node_modules',
-    ...winTarget.pkg.split('/'),
-    'vendor',
-    winTarget.triple,
-    'bin',
-    'codex.exe',
-  );
-  if (fsImpl.existsSync(directVendorExe)) return directVendorExe;
-
-  const nestedVendorExe = joinForPlatform(
-    platform,
-    shimDir,
-    'node_modules',
-    '@openai',
-    'codex',
-    'node_modules',
-    ...winTarget.pkg.split('/'),
-    'vendor',
-    winTarget.triple,
-    'bin',
-    'codex.exe',
-  );
-  if (fsImpl.existsSync(nestedVendorExe)) return nestedVendorExe;
-  return null;
-}
-
-function safeResolveRealOrLexical(candidatePath, realpathFn, platform) {
-  const lexical = resolveForPlatform(platform, candidatePath);
-  try {
-    return realpathFn(lexical);
-  } catch {
-    return lexical;
-  }
-}
-
-
-function resolveNpmCmdShimTarget(cmdPath, {
-  arch = process.arch,
-  execPath = process.execPath,
-  fsImpl = { existsSync, readFileSync, realpathSync },
-  platform = 'win32',
-} = {}) {
-  const realpathFn = typeof fsImpl.realpathSync === 'function'
-    ? fsImpl.realpathSync.bind(fsImpl)
-    : realpathSync;
-
-  let realShimPath;
-  try {
-    realShimPath = realpathFn(resolveForPlatform(platform, cmdPath));
-  } catch {
-    throw new CodexRunnerError(
-      'Refusing to execute Windows .cmd/.bat shim: unable to resolve realpath of shim file.',
-      { code: 'CODEX_UNSAFE_SHIM' },
-    );
-  }
-
-  const lexicalShimDir = dirnameForPlatform(platform, resolveForPlatform(platform, cmdPath));
-  let realShimDir;
-  try {
-    realShimDir = realpathFn(lexicalShimDir);
-  } catch {
-    throw new CodexRunnerError(
-      'Refusing to execute Windows .cmd/.bat shim: unable to resolve realpath of shim directory.',
-      { code: 'CODEX_UNSAFE_SHIM' },
-    );
-  }
-
-  if (!isSameDirectory(dirnameForPlatform(platform, realShimPath), realShimDir, platform)) {
-    throw new CodexRunnerError(
-      'Refusing to execute Windows .cmd/.bat shim: shim file escapes shim directory via symlink.',
-      { code: 'CODEX_UNSAFE_SHIM' },
-    );
-  }
-
-  const verifyContainedRealTarget = (targetPath) => {
-    let realTarget;
-    try {
-      realTarget = realpathFn(targetPath);
-    } catch {
-      throw new CodexRunnerError(
-        'Refusing to execute Windows .cmd/.bat shim: unable to resolve target realpath.',
-        { code: 'CODEX_UNSAFE_SHIM' },
-      );
-    }
-    if (!isInsideDirectory(realShimDir, realTarget, platform)) {
-      throw new CodexRunnerError(
-        'Refusing to execute Windows .cmd/.bat shim: resolved target escapes shim directory via junction or symlink.',
-        { code: 'CODEX_UNSAFE_SHIM' },
-      );
-    }
-    return realTarget;
-  };
-
-  const vendorExe = resolveVendorExeUnderDir(lexicalShimDir, arch, fsImpl, platform);
-  if (vendorExe) {
-    const realVendorExe = verifyContainedRealTarget(vendorExe);
-    return {
-      command: realVendorExe,
-      prefixArgs: [],
-      resolvedShimPath: realShimPath,
-      resolvedTargetPath: realVendorExe,
-    };
-  }
-
-  const standardCodexJs = joinForPlatform(platform, lexicalShimDir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
-  if (fsImpl.existsSync(standardCodexJs)) {
-    const realStandardJs = verifyContainedRealTarget(standardCodexJs);
-    return {
-      command: execPath,
-      prefixArgs: [realStandardJs],
-      resolvedShimPath: realShimPath,
-      resolvedTargetPath: realStandardJs,
-    };
-  }
-
-  let shimText = null;
-  try {
-    shimText = fsImpl.readFileSync(cmdPath, 'utf8');
-  } catch {
-    shimText = null;
-  }
-
-  if (typeof shimText === 'string') {
-    const match = shimText.match(/"%dp0%[\\/]([^"\r\n]+?\.(?:m?js|cjs))"/i);
-    if (match) {
-      const candidateJs = resolveForPlatform(platform, lexicalShimDir, match[1]);
-      if (!isInsideDirectory(lexicalShimDir, candidateJs, platform)) {
-        throw new CodexRunnerError(
-          'Refusing to execute Windows .cmd/.bat shim: %dp0% script reference escapes shim directory.',
-          { code: 'CODEX_UNSAFE_SHIM' },
-        );
-      }
-      if (fsImpl.existsSync(candidateJs)) {
-        const realCandidateJs = verifyContainedRealTarget(candidateJs);
-        return {
-          command: execPath,
-          prefixArgs: [realCandidateJs],
-          resolvedShimPath: realShimPath,
-          resolvedTargetPath: realCandidateJs,
-        };
-      }
-    }
-  }
-
-  throw new CodexRunnerError(
-    'Refusing to execute Windows .cmd/.bat shim via shell=true; no safe .exe or Node .js entrypoint found.',
-    { code: 'CODEX_UNSAFE_SHIM' },
-  );
-}
-
-/**
- * Safely resolve `codex` executable from trusted absolute paths without `shell: true` or relative/CWD fallback.
- * When `testMode !== true`, resolves `realpathSync` on EVERY candidate (BOTH shim AND final entrypoint) and enforces
- * narrow approved installation root containment + `pathDirs` membership on `where.exe` fallback hits.
- */
 export function resolveCodexCommand(codexBin = 'codex', {
   platform = process.platform,
   arch = process.arch,
   env = process.env,
   execPath = process.execPath,
-  fsImpl = { existsSync, readFileSync, realpathSync },
-  whereLookup = null,
-  testMode = false,
-  cwd = process.cwd(),
-  tempDirRoot = tmpdir(),
+  fsImpl = { existsSync, readFileSync },
 } = {}) {
-  if (typeof testMode !== 'boolean') {
-    throw new TypeError('testMode must be a boolean.');
-  }
-  const effectiveBinInput =
-    (codexBin === undefined || codexBin === null || codexBin === 'codex') &&
-    typeof env?.CODEX_BIN === 'string' &&
-    env.CODEX_BIN.trim()
-      ? env.CODEX_BIN
-      : codexBin;
-  if (typeof effectiveBinInput !== 'string' || !effectiveBinInput.trim() || /[\0\r\n]/.test(effectiveBinInput)) {
+  const name = ((codexBin == null || codexBin === 'codex') && env.CODEX_BIN?.trim())
+    ? env.CODEX_BIN.trim()
+    : codexBin;
+  if (typeof name !== 'string' || !name.trim() || /[\0\r\n]/.test(name)) {
     throw new TypeError('codexBin must be a nonempty single-line executable name or path.');
   }
-  const realpathFn = typeof fsImpl.realpathSync === 'function'
-    ? fsImpl.realpathSync.bind(fsImpl)
-    : realpathSync;
 
-  const requireCandidateRealpath = (candidatePath) => {
-    try {
-      return realpathFn(candidatePath);
-    } catch {
-      throw new CodexRunnerError(
-        'Unable to resolve realpath of Codex executable candidate.',
-        { code: 'CODEX_BIN_NOT_FOUND' },
-      );
-    }
-  };
-
-  const finalizeResolved = ({ command, prefixArgs, resolvedShimPath = null, resolvedTargetPath }) => {
-    if (testMode !== true && typeof cwd === 'string' && isTrustedAbsolutePath(cwd, platform)) {
-      const realCwd = safeResolveRealOrLexical(cwd.trim(), realpathFn, platform);
-      if (isSameOrInsideDirectory(realCwd, resolvedTargetPath, platform)) {
-        throw new CodexRunnerError('Refusing to execute Codex binary directly from current working directory.', {
-          code: 'CODEX_BIN_NOT_FOUND',
-        });
-      }
-    }
-    const protectedPaths = [];
-    for (const p of [resolvedShimPath, resolvedTargetPath, command]) {
-      if (typeof p === 'string' && p.trim() && !protectedPaths.includes(p)) {
-        protectedPaths.push(p);
-      }
-    }
-    return {
-      command,
-      prefixArgs,
-      resolvedShimPath,
-      resolvedTargetPath,
-      protectedPaths,
-    };
-  };
-
-  const trimmed = effectiveBinInput.trim();
-  const lowerExt = extname(trimmed).toLowerCase();
-  const hasPathSep = trimmed.includes('\\') || trimmed.includes('/');
-  const hasExplicitExt = ['.exe', '.cmd', '.bat', '.js', '.mjs', '.cjs'].includes(lowerExt);
-
-  if (hasPathSep || hasExplicitExt) {
-    if (!isTrustedAbsolutePath(trimmed, platform)) {
-      throw new CodexRunnerError(
-        `Refusing relative codexBin "${trimmed}"; provide an absolute executable path or bare binary name.`,
-        { code: 'CODEX_BIN_NOT_FOUND' },
-      );
-    }
-
-    if (platform !== 'win32') {
-      if (!fsImpl.existsSync(trimmed)) {
-        throw new CodexRunnerError('Explicit Codex binary was not found on disk.', {
-          code: 'CODEX_BIN_NOT_FOUND',
-        });
-      }
-      const realTarget = requireCandidateRealpath(trimmed);
-      if (lowerExt === '.js' || lowerExt === '.mjs' || lowerExt === '.cjs') {
-        return finalizeResolved({ command: execPath, prefixArgs: [realTarget], resolvedTargetPath: realTarget });
-      }
-      return finalizeResolved({ command: realTarget, prefixArgs: [], resolvedTargetPath: realTarget });
-    }
-
-    if (lowerExt === '.cmd' || lowerExt === '.bat') {
-      if (!fsImpl.existsSync(trimmed)) {
-        throw new CodexRunnerError('Explicit Windows Codex .cmd/.bat shim does not exist.', {
-          code: 'CODEX_BIN_NOT_FOUND',
-        });
-      }
-      return finalizeResolved(resolveNpmCmdShimTarget(trimmed, { arch, execPath, fsImpl, platform }));
-    }
-    if (lowerExt === '.js' || lowerExt === '.mjs' || lowerExt === '.cjs') {
-      if (!fsImpl.existsSync(trimmed)) {
-        throw new CodexRunnerError('Explicit Codex Node entrypoint script does not exist.', {
-          code: 'CODEX_BIN_NOT_FOUND',
-        });
-      }
-      const realTarget = requireCandidateRealpath(trimmed);
-      return finalizeResolved({ command: execPath, prefixArgs: [realTarget], resolvedTargetPath: realTarget });
-    }
-    if (lowerExt === '.exe') {
-      if (!fsImpl.existsSync(trimmed)) {
-        throw new CodexRunnerError('Explicit Windows Codex .exe binary does not exist.', {
-          code: 'CODEX_BIN_NOT_FOUND',
-        });
-      }
-      const realTarget = requireCandidateRealpath(trimmed);
-      return finalizeResolved({ command: realTarget, prefixArgs: [], resolvedTargetPath: realTarget });
-    }
-
-    if (fsImpl.existsSync(`${trimmed}.exe`)) {
-      const realTarget = requireCandidateRealpath(`${trimmed}.exe`);
-      return finalizeResolved({ command: realTarget, prefixArgs: [], resolvedTargetPath: realTarget });
-    }
-    if (fsImpl.existsSync(`${trimmed}.cmd`)) {
-      return finalizeResolved(resolveNpmCmdShimTarget(`${trimmed}.cmd`, { arch, execPath, fsImpl, platform }));
-    }
-    if (fsImpl.existsSync(trimmed)) {
-      const realTarget = requireCandidateRealpath(trimmed);
-      return finalizeResolved({ command: realTarget, prefixArgs: [], resolvedTargetPath: realTarget });
-    }
-    throw new CodexRunnerError('Explicit Codex executable path does not exist.', {
+  const bin = name.trim();
+  const windows = platform === 'win32';
+  const paths = commandPath(bin, platform);
+  const explicit = /[\\/]/.test(bin) || /\.(exe|cmd|bat|[cm]?js)$/i.test(bin);
+  if (explicit && !absoluteCommandPath(bin, platform)) {
+    throw new CodexRunnerError('Provide an absolute Codex executable path or bare binary name.', {
       code: 'CODEX_BIN_NOT_FOUND',
     });
   }
+  const pathValue = env.PATH ?? env.Path ?? env.path ?? '';
+  const directories = pathValue.split(windows ? ';' : ':')
+    .map(dir => dir.trim().replace(/^"|"$/g, ''))
+    .filter(dir => absoluteCommandPath(dir, platform));
+  const bases = explicit ? [bin] : directories.map(dir => commandPath(dir, platform).join(dir, bin));
+  const extensions = windows && !paths.extname(bin) ? ['.exe', '.cmd', '.bat'] : [''];
 
-  const rawPath = env?.PATH ?? env?.Path ?? env?.path ?? '';
-  const pathSep = platform === 'win32'
-    ? (String(rawPath).includes(';') ? ';' : (process.platform === 'win32' ? ';' : ':'))
-    : ':';
-  const pathDirs = String(rawPath)
-    .split(pathSep)
-    .map(p => p.trim().replace(/^"+|"+$/g, ''))
-    .filter(p => Boolean(p) && isTrustedAbsolutePath(p, platform));
-
-  if (platform !== 'win32') {
-    for (const dir of pathDirs) {
-      const candidate = pathPosix.join(dir, trimmed);
-      if (fsImpl.existsSync(candidate)) {
-        const realTarget = requireCandidateRealpath(candidate);
-        return finalizeResolved({
-          command: realTarget,
-          prefixArgs: [],
-          resolvedShimPath: pathPosix.resolve(candidate),
-          resolvedTargetPath: realTarget,
-        });
+  for (const base of bases) {
+    for (const extension of extensions) {
+      const executable = base + extension;
+      if (!fsImpl.existsSync(executable)) continue;
+      const path = commandPath(executable, platform);
+      const shim = windows && /\.(cmd|bat)$/i.test(executable);
+      let target = executable;
+      if (shim) {
+        const dir = path.dirname(executable);
+        const modules = path.join(dir, 'node_modules', '@openai');
+        const triple = arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc';
+        const vendor = [`codex-win32-${arch}`, 'vendor', triple, 'bin', 'codex.exe'];
+        const candidates = [
+          path.join(modules, ...vendor),
+          path.join(modules, 'codex', 'node_modules', '@openai', ...vendor),
+          path.join(modules, 'codex', 'bin', 'codex.js'),
+        ];
+        target = candidates.find(candidate => fsImpl.existsSync(candidate));
+        if (!target) {
+          const match = fsImpl.readFileSync(executable, 'utf8').match(/"%dp0%[\\/]([^"\r\n]+?\.[cm]?js)"/i);
+          if (match && fsImpl.existsSync(path.resolve(dir, match[1]))) target = path.resolve(dir, match[1]);
+        }
+        if (!target) {
+          throw new CodexRunnerError('Refusing to execute Windows .cmd/.bat via a shell. No Codex entry point found.', {
+            code: 'CODEX_UNSAFE_SHIM',
+          });
+        }
       }
-    }
-    throw new CodexRunnerError(
-      `Unable to find "${trimmed}" in any trusted absolute PATH directory.`,
-      { code: 'CODEX_BIN_NOT_FOUND' },
-    );
-  }
-
-  for (const dir of pathDirs) {
-    const exeCandidate = joinForPlatform('win32', dir, `${trimmed}.exe`);
-    if (fsImpl.existsSync(exeCandidate)) {
-      const realTarget = requireCandidateRealpath(exeCandidate);
-      return finalizeResolved({
-        command: realTarget,
-        prefixArgs: [],
-        resolvedShimPath: realTarget,
-        resolvedTargetPath: realTarget,
-      });
-    }
-    const cmdCandidate = joinForPlatform('win32', dir, `${trimmed}.cmd`);
-    if (fsImpl.existsSync(cmdCandidate)) {
-      return finalizeResolved(resolveNpmCmdShimTarget(cmdCandidate, { arch, execPath, fsImpl, platform: 'win32' }));
+      const nodeScript = /\.[cm]?js$/i.test(target);
+      return {
+        command: nodeScript ? execPath : target,
+        prefixArgs: nodeScript ? [target] : [],
+        resolvedShimPath: shim ? executable : null,
+        resolvedTargetPath: target,
+      };
     }
   }
-
-  const resolvedAllowedPathDirs = [];
-  for (const dir of pathDirs) {
-    const lexDir = resolveForPlatform('win32', dir);
-    resolvedAllowedPathDirs.push(lexDir);
-    const realDir = safeResolveRealOrLexical(dir, realpathFn, 'win32');
-    if (!isSameDirectory(lexDir, realDir, 'win32')) {
-      resolvedAllowedPathDirs.push(realDir);
-    }
-  }
-  const belongsToFilteredPathDirs = (hitPath) => {
-    const hitParentLex = dirnameForPlatform('win32', resolveForPlatform('win32', hitPath));
-    const hitParentReal = dirnameForPlatform('win32', safeResolveRealOrLexical(hitPath, realpathFn, 'win32'));
-    return resolvedAllowedPathDirs.some(
-      allowedDir =>
-        isSameDirectory(allowedDir, hitParentLex, 'win32') ||
-        isSameDirectory(allowedDir, hitParentReal, 'win32'),
-    );
-  };
-
-  const sanitizedWhereEnv = buildAllowlistedChildEnv(env);
-  sanitizedWhereEnv.PATH = pathDirs.join(';');
-  const rawSysRoot = sanitizedWhereEnv.SystemRoot || sanitizedWhereEnv.SYSTEMROOT || 'C:\\Windows';
-  const safeSysRoot = isTrustedAbsolutePath(rawSysRoot, 'win32') ? rawSysRoot.trim() : 'C:\\Windows';
-  const whereExe = joinForPlatform('win32', safeSysRoot, 'System32', 'where.exe');
-
-  if (pathDirs.length > 0 && (typeof whereLookup === 'function' || fsImpl.existsSync(whereExe))) {
-    const lookupFn = whereLookup ?? ((binName, lookupEnv) => execFileSync(whereExe, [`$PATH:${binName}`], {
-      encoding: 'utf8',
-      windowsHide: true,
-      shell: false,
-      timeout: 3000,
-      env: lookupEnv,
-    }));
-    let lines = [];
-    try {
-      lines = String(lookupFn(trimmed, sanitizedWhereEnv) || '')
-        .split(/\r?\n/)
-        .map(l => l.trim())
-        .filter(l =>
-          Boolean(l) &&
-          isTrustedAbsolutePath(l, 'win32') &&
-          fsImpl.existsSync(l) &&
-          belongsToFilteredPathDirs(l),
-        );
-    } catch {
-      lines = [];
-    }
-    const exeHit = lines.find(l => l.toLowerCase().endsWith('.exe'));
-    if (exeHit) {
-      const realTarget = requireCandidateRealpath(exeHit);
-      if (!belongsToFilteredPathDirs(realTarget)) {
-        throw new CodexRunnerError(
-          'where.exe fallback resolved outside filtered PATH directories.',
-          { code: 'CODEX_BIN_NOT_FOUND' },
-        );
-      }
-      return finalizeResolved({
-        command: realTarget,
-        prefixArgs: [],
-        resolvedShimPath: realTarget,
-        resolvedTargetPath: realTarget,
-      });
-    }
-    const cmdHit = lines.find(l => l.toLowerCase().endsWith('.cmd') || l.toLowerCase().endsWith('.bat'));
-    if (cmdHit) {
-      const resolvedShim = resolveNpmCmdShimTarget(cmdHit, { arch, execPath, fsImpl, platform: 'win32' });
-      if (!belongsToFilteredPathDirs(resolvedShim.resolvedShimPath)) {
-        throw new CodexRunnerError(
-          'where.exe shim fallback resolved outside filtered PATH directories.',
-          { code: 'CODEX_BIN_NOT_FOUND' },
-        );
-      }
-      return finalizeResolved(resolvedShim);
-    }
-  }
-
-  throw new CodexRunnerError(
-    `Unable to locate verified absolute Windows executable for "${trimmed}" in trusted PATH.`,
-    { code: 'CODEX_BIN_NOT_FOUND' },
-  );
+  throw new CodexRunnerError('Codex executable was not found in the configured path.', { code: 'CODEX_BIN_NOT_FOUND' });
 }
 
-const OPENAI_PAID_BILLING_ENV_RE = /^(?:OPENAI_(?:API_KEY|BASE_URL|ORG_ID|PROJECT_ID|API_BASE)|CODEX_API_KEY)$/i;
+const OPENAI_PAID_BILLING_ENV_RE = /^(?:OPENAI_.*|CODEX_API_KEY)$/i;
 
-function buildAllowlistedChildEnv(sourceEnv) {
+function subscriptionChildEnv(sourceEnv) {
   const out = {};
   if (!sourceEnv || typeof sourceEnv !== 'object') return out;
 
-  // Inherit full host process.env (preserving proxies incl. ALL_PROXY, Windows env, and all non-OpenAI MCP configs),
-  // stripping ONLY OpenAI/Codex paid API billing variables (incl. CODEX_API_KEY) so `codex exec` strictly uses local subscription OAuth ($0 API spend).
+  // Preserve the host toolchain and proxies. Subscription execution excludes all OpenAI API settings.
   for (const [rawKey, rawVal] of Object.entries(sourceEnv)) {
     if (rawVal === undefined || rawVal === null) continue;
     if (OPENAI_PAID_BILLING_ENV_RE.test(rawKey)) continue;
@@ -845,15 +403,7 @@ export function validateImageAttachments(imagePaths) {
   return attachments;
 }
 
-/**
- * Shared raster admission & immutable staging routine (`P1-07`) used across Codex CLI,
- * injected `reviewExecutor`, and `attachCandidateEvidenceReview`.
- */
-export function stageAndHashReviewAttachments(imagePaths = [], {
-  stageDir = null,
-  expectedSha256s = undefined,
-} = {}) {
-  const validated = validateImageAttachments(imagePaths);
+function reviewAttachmentHashes(validated, expectedSha256s) {
   const attachmentSha256s = validated.map(a => a.sha256);
 
   if (expectedSha256s !== undefined && expectedSha256s !== null) {
@@ -870,27 +420,35 @@ export function stageAndHashReviewAttachments(imagePaths = [], {
     }
   }
 
-  const stagedPaths = [];
-  if (stageDir !== null && stageDir !== undefined) {
-    if (typeof stageDir !== 'string' || !stageDir.trim() || /[\0\r\n]/.test(stageDir)) {
-      throw new TypeError('stageDir must be a nonempty directory path string when provided.');
-    }
-    const absStageDir = resolve(stageDir.trim());
-    mkdirSync(absStageDir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(absStageDir, 0o700);
-    } catch {
-      // Best-effort on Windows NTFS ACLs.
-    }
-    for (let i = 0; i < validated.length; i++) {
-      const att = validated[i];
-      const stagedPath = join(absStageDir, `attachment-${i + 1}${att.ext}`);
-      writeAtomicExclusiveBytes(stagedPath, att.bytesBuffer);
-      stagedPaths.push(stagedPath);
-    }
-  }
+  return attachmentSha256s;
+}
 
-  const buffers = validated.map(a => Buffer.from(a.bytesBuffer));
+function stageReviewAttachments(attachments, directory) {
+  if (typeof directory !== 'string' || !directory.trim() || /[\0\r\n]/.test(directory)) {
+    throw new TypeError('stageDir must be a nonempty directory path string.');
+  }
+  const dir = resolve(directory.trim());
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return attachments.map((attachment, index) => {
+    const path = join(dir, `attachment-${index + 1}${attachment.ext}`);
+    writeExclusiveBytes(path, attachment.bytesBuffer);
+    return path;
+  });
+}
+
+/**
+ * Shared raster admission & immutable staging routine (`P1-07`) used across Codex CLI,
+ * injected `reviewExecutor`, and `attachCandidateEvidenceReview`.
+ */
+export function stageAndHashReviewAttachments(imagePaths = [], {
+  stageDir = null,
+  expectedSha256s = undefined,
+} = {}) {
+  const validated = validateImageAttachments(imagePaths);
+  const attachmentSha256s = reviewAttachmentHashes(validated, expectedSha256s);
+  const stagedPaths = stageDir == null ? [] : stageReviewAttachments(validated, stageDir);
+
+  const buffers = validated.map(attachment => attachment.bytesBuffer);
   const safeDescriptors = validated.map((a, idx) => Object.freeze({
     index: idx,
     ext: a.ext,
@@ -907,6 +465,11 @@ export function stageAndHashReviewAttachments(imagePaths = [], {
     attachments: Object.freeze(safeDescriptors),
     originalPaths: Object.freeze(validated.map(a => a.originalPath)),
   });
+}
+
+function isInsideDirectory(directory, candidate) {
+  const path = relative(directory, candidate);
+  return path !== '' && path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path);
 }
 
 function createSandboxedArtifactReader(sandboxDir) {
@@ -1065,8 +628,8 @@ function defaultQueryWinDescendants(rootPid, env = process.env) {
     return { verified: false, survivingPids: [] };
   }
   const rawSysRoot = env?.SystemRoot || env?.SYSTEMROOT || process.env.SystemRoot || 'C:\\Windows';
-  const safeSysRoot = isTrustedAbsolutePath(rawSysRoot, 'win32') ? rawSysRoot.trim() : 'C:\\Windows';
-  const psExe = joinForPlatform('win32', safeSysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const safeSysRoot = absoluteCommandPath(rawSysRoot, 'win32') ? rawSysRoot.trim() : 'C:\\Windows';
+  const psExe = pathWin32.join(safeSysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const filterExpr = `ProcessId = ${rootPid} OR ParentProcessId = ${rootPid}`;
   try {
     const res = spawnSync(
@@ -1268,8 +831,8 @@ function spawnOnce({
 
     const getTaskkillExePath = () => {
       const rawSysRoot = env?.SystemRoot || env?.SYSTEMROOT || process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows';
-      const safeSysRoot = isTrustedAbsolutePath(rawSysRoot, 'win32') ? rawSysRoot.trim() : 'C:\\Windows';
-      return joinForPlatform('win32', safeSysRoot, 'System32', 'taskkill.exe');
+      const safeSysRoot = absoluteCommandPath(rawSysRoot, 'win32') ? rawSysRoot.trim() : 'C:\\Windows';
+      return pathWin32.join(safeSysRoot, 'System32', 'taskkill.exe');
     };
 
     const runWinTaskkillForPid = (targetPid) => {
@@ -1622,220 +1185,49 @@ function normalizePathForCompare(p) {
   return process.platform === 'win32' ? p.toLowerCase() : p;
 }
 
-function findNearestExistingAncestor(targetPath) {
-  let curr = resolve(targetPath);
-  while (true) {
-    try {
-      const lst = lstatSync(curr);
-      return { path: curr, lstat: lst };
-    } catch {
-      const parent = dirname(curr);
-      if (parent === curr) return null;
-      curr = parent;
+function preflightPrivateReceiptDestination({ receiptPath, receiptDir }) {
+  for (const [label, path] of Object.entries({ receiptPath, receiptDir })) {
+    if (path == null) continue;
+    if (typeof path !== 'string' || !path.trim() || /[\0\r\n]/.test(path)) {
+      throw new TypeError(`${label} must be a nonempty path string.`);
     }
+  }
+  if (receiptPath && existsSync(receiptPath.trim())) {
+    throw new TypeError('receiptPath already exists; refusing to overwrite an existing file or directory.');
+  }
+  if (receiptDir && existsSync(receiptDir.trim()) && !statSync(receiptDir.trim()).isDirectory()) {
+    throw new TypeError('receiptDir points to an existing non-directory file.');
   }
 }
 
-function preflightPrivateReceiptDestination({
-  receiptPath = null,
-  receiptDir = null,
-  protectedPaths = [],
-}) {
-  const protectedEntries = [];
-  for (const rawProt of protectedPaths) {
-    if (typeof rawProt !== 'string' || !rawProt.trim()) continue;
-    const absProt = resolve(rawProt.trim());
-    let realProt = absProt;
-    try {
-      realProt = realpathSync(absProt);
-    } catch {
-      realProt = absProt;
-    }
-    protectedEntries.push({
-      absPath: absProt,
-      realPath: realProt,
-      normReal: normalizePathForCompare(realProt),
-      normAbs: normalizePathForCompare(absProt),
-    });
-  }
-
-  const collidesWithProtected = (candidateAbs, candidateReal = null) => {
-    const normAbs = normalizePathForCompare(candidateAbs);
-    const normReal = candidateReal ? normalizePathForCompare(candidateReal) : normAbs;
-    return protectedEntries.some(entry => entry.normAbs === normAbs || entry.normReal === normReal || entry.normReal === normAbs);
-  };
-
-  if (receiptPath !== null && receiptPath !== undefined) {
-    if (typeof receiptPath !== 'string' || !receiptPath.trim() || /[\0\r\n]/.test(receiptPath)) {
-      throw new TypeError('receiptPath must be a nonempty file path string when provided.');
-    }
-    const absReceipt = resolve(receiptPath.trim());
-    let existingLstat = null;
-    try {
-      existingLstat = lstatSync(absReceipt);
-    } catch {
-      existingLstat = null;
-    }
-
-    if (existingLstat !== null) {
-      if (existingLstat.isSymbolicLink()) {
-        throw new TypeError('receiptPath must not point to an existing symlink or file alias.');
-      }
-      let realRec = absReceipt;
-      try {
-        realRec = realpathSync(absReceipt);
-      } catch {
-        realRec = absReceipt;
-      }
-      if (existingLstat.isDirectory()) {
-        throw new TypeError('receiptPath points to an existing directory; supply a new receipt file path or receiptDir.');
-      }
-      if (!existingLstat.isFile()) {
-        throw new TypeError('receiptPath points to an existing special/non-regular file.');
-      }
-      if (collidesWithProtected(absReceipt, realRec)) {
-        throw new TypeError('receiptPath must not overwrite or alias a protected input or executable file.');
-      }
-      throw new TypeError('receiptPath already exists; refusing to truncate or overwrite an existing receipt file.');
-    }
-
-    const ancestor = findNearestExistingAncestor(dirname(absReceipt));
-    if (ancestor) {
-      const ancStat = statSync(ancestor.path, { bigint: true });
-      if (!ancStat.isDirectory()) {
-        throw new TypeError('receiptPath parent ancestor is not a directory.');
-      }
-      const realAnc = realpathSync(ancestor.path);
-      const projectedRealReceipt = resolve(realAnc, relative(ancestor.path, absReceipt));
-      if (collidesWithProtected(absReceipt, projectedRealReceipt)) {
-        throw new TypeError('receiptPath resolves via directory alias to a protected input or executable file.');
-      }
-    }
-  }
-
-  if (receiptDir !== null && receiptDir !== undefined) {
-    if (typeof receiptDir !== 'string' || !receiptDir.trim() || /[\0\r\n]/.test(receiptDir)) {
-      throw new TypeError('receiptDir must be a nonempty directory path string when provided.');
-    }
-    const absDir = resolve(receiptDir.trim());
-    let dirLstat = null;
-    try {
-      dirLstat = lstatSync(absDir);
-    } catch {
-      dirLstat = null;
-    }
-
-    if (dirLstat !== null) {
-      if (dirLstat.isSymbolicLink()) {
-        throw new TypeError('receiptDir must not be a symlink or alias.');
-      }
-      if (!dirLstat.isDirectory()) {
-        throw new TypeError('receiptDir points to an existing non-directory file.');
-      }
-      const realDir = realpathSync(absDir);
-      if (collidesWithProtected(absDir, realDir)) {
-        throw new TypeError('receiptDir must not collide with a protected input or executable file.');
-      }
-    } else {
-      const ancestor = findNearestExistingAncestor(absDir);
-      if (ancestor) {
-        const ancStat = statSync(ancestor.path, { bigint: true });
-        const realAnc = realpathSync(ancestor.path);
-        if (collidesWithProtected(ancestor.path, realAnc) || !ancStat.isDirectory()) {
-          throw new TypeError('receiptDir ancestor is not a valid directory or collides with a protected file.');
-        }
-      }
-    }
-  }
+function writeExclusiveBytes(path, bytes) {
+  writeFileSync(path, bytes, { flag: 'wx', mode: 0o600, flush: true });
 }
 
-function writeAtomicExclusiveBytes(targetPath, bytes) {
-  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(String(bytes), 'utf8');
-  const fd = openSync(targetPath, 'wx', 0o600);
+function publishReceipt(target, bytes, digest, { allowIdenticalContentAddressedExisting = false } = {}) {
+  const path = resolve(target);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  // Writers of the same explicit filename share its staging name. Readers see a complete receipt on rename.
+  const part = path + '.part';
+  const fd = openSync(part, 'wx', 0o600);
   try {
-    let offset = 0;
-    while (offset < buf.length) {
-      offset += writeSync(fd, buf, offset, buf.length - offset);
-    }
     try {
+      if (existsSync(path)) {
+        if (allowIdenticalContentAddressedExisting && sha256Hex(readFileSync(path)) === digest) return path;
+        throw new Error('Refusing to overwrite an existing receipt.');
+      }
+      writeFileSync(fd, bytes);
       fsyncSync(fd);
-    } catch {
-      // Ignore fsync unsupported on virtualized tmpfs.
+    } finally {
+      closeSync(fd);
     }
+    renameSync(part, path);
+    return path;
   } finally {
-    closeSync(fd);
+    rmSync(part, { force: true });
   }
 }
 
-/**
- * Atomically publish `receiptBytes` via exclusive `.part` temp file + non-overwriting link/rename +
- * readback SHA-256 verification so partial writes are NEVER visible at `targetPath` and existing files
- * are NEVER overwritten (`P0-24`, `P2-receipt-gap`).
- */
-function publishVerifiedReceiptBytesAtomically(targetPath, receiptBytes, expectedSha256, {
-  allowIdenticalContentAddressedExisting = false,
-} = {}) {
-  const absTarget = resolve(targetPath);
-  const parentDir = dirname(absTarget);
-  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-  const parentLstat = lstatSync(parentDir);
-  if (parentLstat.isSymbolicLink() || !parentLstat.isDirectory()) {
-    throw new Error('Receipt parent path must be a real directory (not a symlink).');
-  }
-
-  let existingLstat = null;
-  try {
-    existingLstat = lstatSync(absTarget);
-  } catch {
-    existingLstat = null;
-  }
-  if (existingLstat !== null) {
-    if (
-      allowIdenticalContentAddressedExisting === true &&
-      !existingLstat.isSymbolicLink() &&
-      existingLstat.isFile()
-    ) {
-      const existingBytes = readFileSync(absTarget);
-      if (sha256Hex(existingBytes) === expectedSha256) {
-        return absTarget;
-      }
-    }
-    const existErr = new Error(`Refusing to overwrite existing receipt file "${ basename(absTarget) }".`);
-    existErr.code = 'EEXIST';
-    throw existErr;
-  }
-
-  const tempPartPath = join(parentDir, `.tmp-receipt-${generatePiiSafeUuid()}.part`);
-  writeAtomicExclusiveBytes(tempPartPath, receiptBytes);
-
-  try {
-    try {
-      linkSync(tempPartPath, absTarget);
-      unlinkSync(tempPartPath);
-    } catch (linkErr) {
-      if (linkErr?.code === 'EEXIST') {
-        throw linkErr;
-      }
-      // Fallback for filesystems that disallow hardlinks: COPYFILE_EXCL guarantees O_CREAT|O_EXCL no-overwrite!
-      copyFileSync(tempPartPath, absTarget, fsConstants.COPYFILE_EXCL);
-      unlinkSync(tempPartPath);
-    }
-  } finally {
-    if (existsSync(tempPartPath)) {
-      try { unlinkSync(tempPartPath); } catch { /* ignore */ }
-    }
-  }
-
-  const readbackLstat = lstatSync(absTarget);
-  if (readbackLstat.isSymbolicLink() || !readbackLstat.isFile()) {
-    throw new Error('Published receipt failed regular-file lstat verification.');
-  }
-  const readbackBytes = readFileSync(absTarget);
-  if (sha256Hex(readbackBytes) !== expectedSha256) {
-    throw new Error('Published receipt failed readback SHA-256 verification.');
-  }
-  return absTarget;
-}
 
 function retainUnverifiedOutputArtifact({
   tempOutputPath,
@@ -1880,7 +1272,7 @@ function retainUnverifiedOutputArtifact({
       exit_code: exitCode ?? null,
       timed_out: Boolean(timedOut),
     }, null, 2)}\n`, 'utf8');
-    publishVerifiedReceiptBytesAtomically(retainedMetaPath, metaBytes, sha256Hex(metaBytes));
+    publishReceipt(retainedMetaPath, metaBytes, sha256Hex(metaBytes));
     return {
       retainId,
       privateRetainedRef: `codex-retained:${retainId}`,
@@ -2001,7 +1393,7 @@ function writePrivateCodexReceipt({
       throw new TypeError('receiptPath must be a nonempty file path string when provided.');
     }
     const absReceiptPath = resolve(receiptPath.trim());
-    savedPrimaryPath = publishVerifiedReceiptBytesAtomically(absReceiptPath, receiptBytes, receiptSha256);
+    savedPrimaryPath = publishReceipt(absReceiptPath, receiptBytes, receiptSha256);
   }
 
   if (effectiveDir !== null && effectiveDir !== undefined) {
@@ -2017,7 +1409,7 @@ function writePrivateCodexReceipt({
       dirFilePath = join(absStoreDir, `${filenamePrefix}-${safeLabel}-${receiptSha256.slice(0, 12)}.json`);
     }
     if (!savedPrimaryPath || normalizePathForCompare(savedPrimaryPath) !== normalizePathForCompare(dirFilePath)) {
-      savedStorePath = publishVerifiedReceiptBytesAtomically(dirFilePath, receiptBytes, receiptSha256, {
+      savedStorePath = publishReceipt(dirFilePath, receiptBytes, receiptSha256, {
         allowIdenticalContentAddressedExisting: useContentAddressedFilename === true,
       });
     } else {
@@ -2032,63 +1424,6 @@ function writePrivateCodexReceipt({
     privateReceiptRef: `codex-receipt:${receiptSha256}`,
     recordedAt: receiptBody.recorded_at,
   };
-}
-
-/**
- * Verify a saved private Codex Gate-4 execution receipt on disk (`P1-16`):
- *  - Locates `receipt-${envelope.receipt_sha256}.json` in `receiptStoreDir` (or default live store;
- *    also checks the process-scoped test store ONLY when `allowTestDouble === true`).
- *  - Verifies receipt file SHA-256, untrimmed `raw_output_original_base64` SHA-256, parsed review JSON
- *    parity against `envelope.review`, `review_id`, `packet_sha256`, candidate/spec bindings, `attachment_sha256s`,
- *    `gpt-6.2-astra`, `['xhigh', 'max']` effort, and `execution_provenance` (`live_subscription_codex` unless `allowTestDouble === true`).
- *  - Never throws; returns `{ verified: true, ... }` or `{ verified: false, reason }`.
- */
-function snapshotSchemaOnce(node, label = 'codex_schema', depth = 0, seen = new Set()) {
-  if (depth > 64) {
-    throw new RangeError(`${label} exceeds maximum JSON Schema nesting depth.`);
-  }
-  if (node === null || typeof node === 'boolean' || typeof node === 'string') {
-    return node;
-  }
-  if (typeof node === 'number') {
-    if (!Number.isFinite(node)) {
-      throw new TypeError(`${label} cannot contain NaN or Infinity.`);
-    }
-    return node;
-  }
-  if (typeof node !== 'object') {
-    throw new TypeError(`${label} contains unsupported JSON Schema value type (${typeof node}).`);
-  }
-  if (seen.has(node)) {
-    throw new TypeError(`${label} contains a circular reference.`);
-  }
-  seen.add(node);
-  try {
-    if (Array.isArray(node)) {
-      const arr = [];
-      for (let i = 0; i < node.length; i++) {
-        arr.push(snapshotSchemaOnce(node[i], `${label}[${i}]`, depth + 1, seen));
-      }
-      return Object.freeze(arr);
-    }
-    const proto = Object.getPrototypeOf(node);
-    if (proto !== Object.prototype && proto !== null) {
-      throw new TypeError(`${label} must be a plain JSON Schema object.`);
-    }
-    const out = {};
-    for (const key of Object.keys(node)) {
-      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
-        throw new TypeError(`${label} contains forbidden property key "${key}".`);
-      }
-      const val = node[key];
-      if (val !== undefined) {
-        out[key] = snapshotSchemaOnce(val, `${label}.${key}`, depth + 1, seen);
-      }
-    }
-    return Object.freeze(out);
-  } finally {
-    seen.delete(node);
-  }
 }
 
 function assertSafeSchemaDeep(node, label = 'codex_schema', depth = 0, seen = new Set()) {
@@ -2123,21 +1458,53 @@ function assertSafeSchemaDeep(node, label = 'codex_schema', depth = 0, seen = ne
   }
 }
 
-/**
- * Validate upfront that a snapshotted JSON Schema uses ONLY keywords supported by
- * `validateJsonAgainstStrictSchema`, rejecting `$ref`, `oneOf`, `allOf`, `not`, `patternProperties`,
- * `if`/`then`/`else`, boolean `false` root schemas, or unknown keywords (`UNSUPPORTED_JSON_SCHEMA_KEYWORD`)
- * BEFORE spawning `codex` (`P2-schema`).
- */
+function codexPayloadHash({ model, reasoningEffort, webSearch, serviceTier, prompt, schemaJson, attachmentSha256s }) {
+  return sha256Hex(canonicalJson({
+    runner: 'codex_exec_v1',
+    model: model ?? 'inherited_config',
+    reasoning_effort: reasoningEffort ?? 'inherited_config',
+    web_search: webSearch ?? 'live',
+    requested_service_tier: serviceTier ?? 'inherited_config',
+    prompt_sha256: sha256Hex(prompt),
+    schema_sha256: sha256Hex(schemaJson),
+    image_sha256s: attachmentSha256s,
+  }));
+}
 
-/**
- * Execute `codex exec` in a fresh stateless read-only sandbox with a strict `--output-schema`,
- * returning validated parsed JSON, verified execution provenance, and atomic receipt metadata.
- */
+function assertExecutionMode(testMode, mockExecutor, spawnImpl) {
+  if (testMode === true) {
+    if (spawnImpl !== undefined && (typeof spawnImpl !== 'function' || spawnImpl === spawn)) {
+      throw new CodexRunnerError(
+        'testMode forbids invoking real OS child_process.spawn; supply an in-process mockExecutor or test spawnImpl double.',
+        { code: 'TEST_MODE_REQUIRES_IN_PROCESS_DOUBLE' },
+      );
+    }
+    if (typeof mockExecutor !== 'function' && typeof spawnImpl !== 'function') {
+      throw new CodexRunnerError(
+        'testMode requires an explicit in-process mockExecutor or test spawnImpl double; real OS spawn is forbidden.',
+        { code: 'TEST_MODE_REQUIRES_IN_PROCESS_DOUBLE' },
+      );
+    }
+  } else {
+    if (mockExecutor !== null && mockExecutor !== undefined) {
+      throw new CodexRunnerError(
+        'mockExecutor is forbidden outside testMode.',
+        { code: 'CODEX_GUARD_BYPASS_FORBIDDEN' },
+      );
+    }
+    if (spawnImpl !== undefined) {
+      throw new CodexRunnerError(
+        'Custom spawnImpl is forbidden in production (testMode=false); live execution requires verified OS spawn.',
+        { code: 'CODEX_GUARD_BYPASS_FORBIDDEN' },
+      );
+    }
+  }
+}
+
+/** Run Codex with a structured output schema and persist the signed output bytes. */
 export async function runCodexExecJson({
   prompt,
   schema = null,
-  outputFormat = undefined,
   model = null,
   reasoningEffort = DEFAULT_CODEX_REASONING_EFFORT,
   webSearch = 'live',
@@ -2145,7 +1512,6 @@ export async function runCodexExecJson({
   allowStandardTierFallback = true,
   allowTierFallback = undefined,
   imagePaths = [],
-  protectedInputPaths = [],
   timeoutMs = null,
   cwd = null,
   skipGitRepoCheck = false,
@@ -2193,44 +1559,17 @@ export async function runCodexExecJson({
     throw new TypeError('mockExecutor must be a function when provided.');
   }
 
-  // P0-26: Strict test-double vs live OS spawn separation!
-  if (testMode === true) {
-    if (spawnImpl !== undefined && (typeof spawnImpl !== 'function' || spawnImpl === spawn)) {
-      throw new CodexRunnerError(
-        'testMode forbids invoking real OS child_process.spawn; supply an in-process mockExecutor or test spawnImpl double.',
-        { code: 'TEST_MODE_REQUIRES_IN_PROCESS_DOUBLE' },
-      );
-    }
-    if (typeof mockExecutor !== 'function' && typeof spawnImpl !== 'function') {
-      throw new CodexRunnerError(
-        'testMode requires an explicit in-process mockExecutor or test spawnImpl double; real OS spawn is forbidden.',
-        { code: 'TEST_MODE_REQUIRES_IN_PROCESS_DOUBLE' },
-      );
-    }
-  } else {
-    if (mockExecutor !== null && mockExecutor !== undefined) {
-      throw new CodexRunnerError(
-        'mockExecutor is forbidden outside testMode.',
-        { code: 'CODEX_GUARD_BYPASS_FORBIDDEN' },
-      );
-    }
-    if (spawnImpl !== undefined) {
-      throw new CodexRunnerError(
-        'Custom spawnImpl is forbidden in production (testMode=false); live execution requires verified OS spawn.',
-        { code: 'CODEX_GUARD_BYPASS_FORBIDDEN' },
-      );
-    }
-    if (
-      resolveWindowsBin === false ||
-      taskkillImpl !== spawnSync ||
-      killProcessGroupImpl !== null ||
-      winDescendantCheckImpl !== null
-    ) {
-      throw new CodexRunnerError(
-        'Bypassing executable resolution or process-tree termination controls outside testMode is forbidden.',
-        { code: 'CODEX_GUARD_BYPASS_FORBIDDEN' },
-      );
-    }
+  assertExecutionMode(testMode, mockExecutor, spawnImpl);
+  if (!testMode && (
+    resolveWindowsBin === false ||
+    taskkillImpl !== spawnSync ||
+    killProcessGroupImpl !== null ||
+    winDescendantCheckImpl !== null
+  )) {
+    throw new CodexRunnerError(
+      'Bypassing executable resolution or process-tree termination controls outside testMode is forbidden.',
+      { code: 'CODEX_GUARD_BYPASS_FORBIDDEN' },
+    );
   }
 
   const effectiveAllowFallback = allowTierFallback !== undefined ? allowTierFallback : allowStandardTierFallback;
@@ -2240,43 +1579,27 @@ export async function runCodexExecJson({
   if (typeof prompt !== 'string' || !prompt.trim()) {
     throw new TypeError('prompt must be a nonempty string.');
   }
-  const isMarkdownMode = outputFormat === 'markdown' || schema === null || schema === undefined;
-  if (!isMarkdownMode) {
-    if (schema === false) {
-      throw new CodexRunnerError(
-        'codex_schema is boolean false and rejects all values.',
-        { code: 'UNSUPPORTED_JSON_SCHEMA_KEYWORD' },
-      );
-    }
-    if (typeof schema !== 'object' || Array.isArray(schema)) {
-      throw new TypeError('schema must be a JSON Schema object or null (for free-form Markdown review).');
-    }
+  if (schema === false) {
+    throw new CodexRunnerError('codex_schema is boolean false and rejects all values.', {
+      code: 'UNSUPPORTED_JSON_SCHEMA_KEYWORD',
+    });
   }
-  if (timeoutMs !== null && timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 50)) {
+  if (!isPlainObject(schema)) throw new TypeError('schema must be a JSON Schema object.');
+  if (timeoutMs != null && (!Number.isInteger(timeoutMs) || timeoutMs < 50)) {
     throw new RangeError('timeoutMs must be null or an integer >= 50.');
   }
 
   const executionProvenance = testMode === true ? 'synthetic_test_double' : 'live_subscription_codex';
 
-  // Snapshot `schema` ONCE into an immutable plain tree and single canonical JSON string when in JSON mode.
-  const frozenSchema = isMarkdownMode ? null : snapshotSchemaOnce(schema, 'codex_schema');
-  const schemaJson = isMarkdownMode ? 'null' : canonicalJson(frozenSchema);
-
-  // Local `.local/` Codex prompts & schemas check ONLY real credential/secret tokens (`containsSecretToken`),
-  // never false-rejecting local repository paths (<local-workspace-path>) or public web/patent text.
   if (containsSecretToken(prompt)) {
     throw new TypeError('codex_prompt contains a secret or credential token; redact before invoking Codex CLI.');
   }
-  if (!isMarkdownMode) {
-    if (containsSecretToken(frozenSchema) || containsSecretToken(schemaJson)) {
-      throw new TypeError('codex_schema contains a secret or credential token; redact before invoking Codex CLI.');
-    }
-    assertSafeSchemaDeep(frozenSchema, 'codex_schema');
-    assertSupportedStrictJsonSchema(frozenSchema, 'codex_schema', { ErrorClass: CodexRunnerError });
-  }
+  assertSafeSchemaDeep(schema);
+  assertSupportedStrictJsonSchema(schema, 'codex_schema', { ErrorClass: CodexRunnerError });
+  const schemaJson = canonicalJson(schema);
 
   const resolvedCwd = resolveValidatedCwd(cwd);
-  const childEnv = buildAllowlistedChildEnv(env);
+  const childEnv = subscriptionChildEnv(env);
 
   if (testMode !== true) {
     verifyCodexSubscriptionReady(childEnv, fsImpl);
@@ -2284,49 +1607,20 @@ export async function runCodexExecJson({
 
   const preStaged = _preStagedAttachments ?? null;
   const validatedAttachments = preStaged ? null : validateImageAttachments(imagePaths);
-  const originalAttachmentPaths = preStaged
-    ? [...preStaged.originalPaths]
-    : validatedAttachments.map(a => a.originalPath);
   const attachmentSha256s = preStaged
     ? [...preStaged.attachmentSha256s]
     : validatedAttachments.map(a => a.sha256);
 
-  // Resolve command BEFORE preflight so resolved shim + script/binary entrypoint are protected (`P2-11`).
-  const shouldResolveBin = testMode !== true
-    ? true
-    : resolveWindowsBin === true;
-  const resolvedCmd = shouldResolveBin
-    ? resolveCodexCommand(codexBin, {
-      platform,
-      env: childEnv,
-      fsImpl,
-      testMode,
-      cwd: resolvedCwd ?? process.cwd(),
-    })
-    : { command: codexBin, prefixArgs: [], protectedPaths: [] };
+  const resolvedCmd = !testMode || resolveWindowsBin
+    ? resolveCodexCommand(codexBin, { platform, env: childEnv, fsImpl })
+    : { command: codexBin, prefixArgs: [] };
 
-  preflightPrivateReceiptDestination({
-    receiptPath,
-    receiptDir: receiptStoreDir ?? receiptDir,
-    protectedPaths: [
-      ...protectedInputPaths,
-      ...originalAttachmentPaths,
-      ...(resolvedCmd.protectedPaths || []),
-    ],
-  });
+  preflightPrivateReceiptDestination({ receiptPath, receiptDir: receiptStoreDir ?? receiptDir });
 
   const explicitModel = typeof model === 'string' && model.trim() ? model.trim() : null;
-  const effectiveModelName = explicitModel ?? DEFAULT_CODEX_MODEL;
-  const payloadSha256 = sha256Hex(canonicalJson({
-    runner: 'codex_exec_v1',
-    model: explicitModel ?? 'inherited_config',
-    reasoning_effort: reasoningEffort ?? 'inherited_config',
-    web_search: webSearch ?? 'live',
-    requested_service_tier: serviceTier ?? 'inherited_config',
-    prompt_sha256: sha256Hex(prompt),
-    schema_sha256: sha256Hex(schemaJson),
-    image_sha256s: attachmentSha256s,
-  }));
+  const payloadSha256 = codexPayloadHash({
+    model: explicitModel, reasoningEffort, webSearch, serviceTier, prompt, schemaJson, attachmentSha256s,
+  });
 
   const tempDir = mkdtempSync(join(tmpdir(), 'codex-exec-'));
   try {
@@ -2338,28 +1632,16 @@ export async function runCodexExecJson({
   const startMs = Date.now();
 
   try {
-    const tempSchemaPath = isMarkdownMode ? null : join(tempDir, 'output-schema.json');
-    if (tempSchemaPath) {
-      writeFileSync(tempSchemaPath, schemaJson, { encoding: 'utf8', mode: 0o600 });
-    }
+    const tempSchemaPath = join(tempDir, 'output-schema.json');
+    writeFileSync(tempSchemaPath, schemaJson, { encoding: 'utf8', mode: 0o600 });
 
-    // P1-07: Stage immutable copies of `imagePaths` inside `0o700` temp subdir so child NEVER receives original mutable paths!
-    let stagedImagePaths = [];
-    if (preStaged) {
-      stagedImagePaths = [...preStaged.stagedPaths];
-    } else if (validatedAttachments.length > 0) {
-      const stageImgDir = join(tempDir, 'staged-attachments');
-      mkdirSync(stageImgDir, { recursive: true, mode: 0o700 });
-      try { chmodSync(stageImgDir, 0o700); } catch { /* ignore */ }
-      stagedImagePaths = validatedAttachments.map((att, idx) => {
-        const dst = join(stageImgDir, `attachment-${idx + 1}${att.ext}`);
-        writeAtomicExclusiveBytes(dst, att.bytesBuffer);
-        return dst;
-      });
-    }
+    const stagedImagePaths = preStaged?.stagedPaths ?? stageReviewAttachments(
+      validatedAttachments,
+      join(tempDir, 'staged-attachments'),
+    );
 
     const runAttempt = async (attemptNumber, activeServiceTier) => {
-      const tempOutputPath = join(tempDir, `last-message-${attemptNumber}.${isMarkdownMode ? 'md' : 'json'}`);
+      const tempOutputPath = join(tempDir, `last-message-${attemptNumber}.json`);
       const codexArgs = buildCodexExecArgs({
         model,
         reasoningEffort,
@@ -2496,7 +1778,7 @@ export async function runCodexExecJson({
     }
 
     const { procRes, outputInfo, codexArgs, tempOutputPath } = attempt;
-    if (procRes.terminationUncertain) {
+    if (procRes.terminationUncertain && !testMode) {
       retainTempArtifactOnExit = true;
     }
     const redactedArgs = redactArgsForReceipt(codexArgs);
@@ -2511,7 +1793,7 @@ export async function runCodexExecJson({
       rawUntrimmedUtf8 = procRes.stdout;
       trimmedJsonText = procRes.stdout.trim();
     }
-    let rawOutputSha256 = rawBytes ? sha256Hex(rawBytes) : null;
+    const rawOutputSha256 = rawBytes ? sha256Hex(rawBytes) : null;
 
     const effectiveRetainBaseDir =
       receiptStoreDir ??
@@ -2661,20 +1943,6 @@ export async function runCodexExecJson({
       });
     }
 
-    if (!trimmedJsonText && isMarkdownMode && outputInfo.outputReadError === null && procRes.stdout.trim()) {
-      if ((procRes.stdoutBytes ?? 0) > MAX_CAPTURE_BYTES) {
-        throwWithReceipt(`Codex CLI stdout Markdown output (${procRes.stdoutBytes} bytes) exceeded ${MAX_CAPTURE_BYTES}-byte capture limit.`, {
-          status: 'pending_recovery',
-          code: 'CODEX_OUTPUT_TOO_LARGE',
-          exitCode: procRes.exitCode,
-          retainOutput: false,
-        });
-      }
-      rawBytes = Buffer.from(procRes.stdout, 'utf8');
-      rawUntrimmedUtf8 = procRes.stdout;
-      trimmedJsonText = procRes.stdout.trim();
-      rawOutputSha256 = sha256Hex(rawBytes);
-    }
     if (containsSecretToken(rawUntrimmedUtf8 ?? trimmedJsonText)) {
       throwWithReceipt('Codex CLI output contained a secret token or credential; refusing to return raw secret output.', {
         status: 'failed_known',
@@ -2683,52 +1951,13 @@ export async function runCodexExecJson({
         retainOutput: false,
       });
     }
-    if (!trimmedJsonText || rawOutputSha256 === null) {
-      const effectiveRawSha = rawBytes ? sha256Hex(rawBytes) : rawOutputSha256;
-      if (!trimmedJsonText || effectiveRawSha === null) {
-        throwWithReceipt(
-          isMarkdownMode ? 'Codex CLI exited 0 without writing Markdown review output.' : 'Codex CLI exited 0 without writing structured JSON output.',
-          {
-            status: 'pending_recovery',
-            code: 'CODEX_EMPTY_OUTPUT',
-            exitCode: 0,
-            retainOutput: true,
-          },
-        );
-      }
-    }
-
-    if (isMarkdownMode) {
-      const finalRawSha = rawBytes ? sha256Hex(rawBytes) : rawOutputSha256;
-      let postValidatedMd = null;
-      if (typeof postValidate === 'function') {
-        postValidatedMd = postValidate(trimmedJsonText);
-      }
-      const savedReceipt = persistReceiptOrThrow('completed', null, null, null);
-      return {
-        data: trimmedJsonText,
-        output: trimmedJsonText,
-        markdown: trimmedJsonText,
-        post_validated: postValidatedMd,
-        raw_text: trimmedJsonText,
-        raw_output_sha256: finalRawSha,
-        attachment_sha256s: attachmentSha256s,
-        execution_provenance: executionProvenance,
-        receipt_persisted: Boolean(savedReceipt?.receiptPath),
-        receipt_sha256: savedReceipt?.receiptSha256 ?? null,
-        private_receipt_ref: savedReceipt?.privateReceiptRef ?? null,
-        recorded_at: savedReceipt?.recordedAt ?? new Date().toISOString(),
-        ...(firstAttemptReceiptSha256 ? { first_attempt_receipt_sha256: firstAttemptReceiptSha256 } : {}),
-        model: explicitModel,
-        reasoning_effort: reasoningEffort ?? null,
-        web_search: webSearch,
-        requested_service_tier: serviceTier ?? null,
-        effective_service_tier: effectiveServiceTier,
-        tier_fallback_used: tierFallbackUsed,
-        payload_sha256: payloadSha256,
-        duration_ms: Math.max(0, Date.now() - startMs),
-        cli_args_redacted: redactedArgs,
-      };
+    if (!trimmedJsonText || !rawOutputSha256) {
+      throwWithReceipt('Codex CLI exited 0 without writing structured JSON output.', {
+        status: 'pending_recovery',
+        code: 'CODEX_EMPTY_OUTPUT',
+        exitCode: 0,
+        retainOutput: true,
+      });
     }
 
     let parsed;
@@ -2751,7 +1980,7 @@ export async function runCodexExecJson({
     }
 
     try {
-      validateJsonAgainstStrictSchema(parsed, frozenSchema, '$', { ErrorClass: CodexRunnerError });
+      validateJsonAgainstStrictSchema(parsed, JSON.parse(schemaJson), '$', { ErrorClass: CodexRunnerError });
     } catch (schemaErr) {
       const cleanSchemaReason = sanitizeDiagnosticText(
         `JSON Schema validation rejected Codex output: ${String(schemaErr?.message || schemaErr)}`,
@@ -2815,12 +2044,29 @@ export async function runCodexExecJson({
   }
 }
 
-
-export async function runCodexExecMarkdown(options = {}) {
-  return runCodexExecJson({
-    ...options,
-    schema: null,
-    outputFormat: 'markdown',
+function emptyReviewResult(identity, fields) {
+  return Object.freeze({
+    status: 'unavailable',
+    execution_status: 'not_submitted',
+    content_status: null,
+    advisory_only: true,
+    receipt_sha256: null,
+    private_receipt_ref: null,
+    schema_version: SCHEMA_VERSION,
+    packet_sha256: null,
+    payload_sha256: null,
+    attachment_sha256s: Object.freeze([]),
+    raw_output_sha256: null,
+    tier_fallback_used: false,
+    disposition_counts: null,
+    review: null,
+    subjects: Object.freeze([]),
+    answers: Object.freeze([]),
+    contradictions: Object.freeze([]),
+    gaps: Object.freeze([]),
+    conclusion: null,
+    ...identity,
+    ...fields,
   });
 }
 
@@ -2903,6 +2149,12 @@ export async function runCodexEvidenceReview(packetInput, {
 
   const executionProvenance = testMode === true ? 'synthetic_test_double' : 'live_subscription_codex';
   const reviewerLabel = formatReviewerLabel(normalizedModel, reasoningEffort, executionProvenance);
+  const reviewer = {
+    execution_provenance: executionProvenance,
+    reviewer_label: reviewerLabel,
+    model: normalizedModel,
+    reasoning_effort: reasoningEffort,
+  };
   const pktDeclaredSha = typeof packetInput?.form_spec_sha256 === 'string' && packetInput.form_spec_sha256.trim()
     ? packetInput.form_spec_sha256.trim()
     : (typeof packetInput?.candidate?.form_spec_sha256 === 'string' && packetInput.candidate.form_spec_sha256.trim()
@@ -2916,52 +2168,24 @@ export async function runCodexEvidenceReview(packetInput, {
     if (throwOnFailure) {
       throw new CodexRunnerError(mismatchMsg, { code: 'PACKET_FORM_SPEC_MISMATCH' });
     }
-    return Object.freeze({
-      status: 'unavailable',
-      execution_status: 'not_submitted',
-      content_status: null,
+    return emptyReviewResult(reviewer, {
       dry_run: Boolean(dryRun),
-      advisory_only: true,
-      execution_provenance: executionProvenance,
-      receipt_sha256: null,
-      private_receipt_ref: null,
-      schema_version: SCHEMA_VERSION,
       review_id: typeof packetInput?.review_id === 'string' ? packetInput.review_id : null,
-      packet_sha256: null,
-      payload_sha256: null,
-      attachment_sha256s: Object.freeze([]),
-      raw_output_sha256: null,
-      reviewer_label: reviewerLabel,
-      model: normalizedModel,
-      reasoning_effort: reasoningEffort,
       error_code: 'PACKET_FORM_SPEC_MISMATCH',
-      tier_fallback_used: false,
-      disposition_counts: null,
-      review: null,
-      subjects: Object.freeze([]),
-      answers: Object.freeze([]),
-      contradictions: Object.freeze([]),
-      gaps: Object.freeze([]),
-      conclusion: null,
       reason: sanitizeDiagnosticText(mismatchMsg),
     });
   }
-  const hasSuppliedImages = Array.isArray(imagePaths) && imagePaths.length > 0;
   const frozenPacket = freezeEvidenceReviewPacket(packetInput);
   const prompt = buildEvidenceReviewPrompt(frozenPacket);
-  const admittedAttachments = stageAndHashReviewAttachments(imagePaths, {
-    stageDir: null,
-    expectedSha256s: frozenPacket.attachment_sha256s,
-  });
-  const originalAttachmentPaths = admittedAttachments.originalPaths;
-  const attachmentSha256s = admittedAttachments.attachmentSha256s;
+  const admittedAttachments = validateImageAttachments(imagePaths);
+  const attachmentSha256s = Object.freeze(reviewAttachmentHashes(admittedAttachments, frozenPacket.attachment_sha256s));
 
   const previewArgs = buildCodexExecArgs({
     model: explicitGateModel,
     reasoningEffort,
     webSearch,
     serviceTier,
-    imagePaths: admittedAttachments.attachments.map((att, i) => `<sandbox>/attachment-${i + 1}${att.ext}`),
+    imagePaths: admittedAttachments.map((attachment, index) => `<sandbox>/attachment-${index + 1}${attachment.ext}`),
     cwd: '<workspace_read_only_dir>',
     skipGitRepoCheck: true,
     closedEvidenceOnly: false,
@@ -2969,46 +2193,25 @@ export async function runCodexEvidenceReview(packetInput, {
     outputPath: '<temp_output_json>',
   });
 
-  const payloadSha256 = sha256Hex(canonicalJson({
-    runner: 'codex_exec_v1',
-    model: explicitGateModel ?? 'inherited_config',
-    reasoning_effort: reasoningEffort ?? 'inherited_config',
-    web_search: webSearch,
-    requested_service_tier: serviceTier ?? 'inherited_config',
-    prompt_sha256: sha256Hex(prompt),
-    schema_sha256: sha256Hex(canonicalJson(EVIDENCE_REVIEW_JSON_SCHEMA)),
-    image_sha256s: attachmentSha256s,
-  }));
+  const payloadSha256 = codexPayloadHash({
+    model: explicitGateModel, reasoningEffort, webSearch, serviceTier, prompt,
+    schemaJson: canonicalJson(EVIDENCE_REVIEW_JSON_SCHEMA), attachmentSha256s,
+  });
+
+  const reviewIdentity = {
+    ...reviewer,
+    review_id: frozenPacket.review_id,
+    packet_sha256: frozenPacket.packet_sha256,
+    payload_sha256: payloadSha256,
+    attachment_sha256s: attachmentSha256s,
+  };
 
   if (!enabled || dryRun) {
-    return Object.freeze({
-      status: 'unavailable',
-      execution_status: 'not_submitted',
-      content_status: null,
+    return emptyReviewResult(reviewIdentity, {
       dry_run: Boolean(dryRun),
-      advisory_only: true,
-      execution_provenance: executionProvenance,
-      receipt_sha256: null,
-      private_receipt_ref: null,
-      schema_version: SCHEMA_VERSION,
-      review_id: frozenPacket.review_id,
-      packet_sha256: frozenPacket.packet_sha256,
-      payload_sha256: payloadSha256,
-      attachment_sha256s: attachmentSha256s,
-      raw_output_sha256: null,
       reviewer_label: formatReviewerLabel(normalizedModel, reasoningEffort, 'live_subscription_codex'),
-      model: normalizedModel,
-      reasoning_effort: reasoningEffort,
-      tier_fallback_used: false,
       cli_args_preview: redactArgsForReceipt(previewArgs),
       frozen_packet: frozenPacket,
-      disposition_counts: null,
-      review: null,
-      subjects: Object.freeze([]),
-      answers: Object.freeze([]),
-      contradictions: Object.freeze([]),
-      gaps: Object.freeze([]),
-      conclusion: null,
       reason: dryRun
         ? 'Dry-run validation completed; Codex CLI was not invoked.'
         : (typeof disabledReason === 'string' && disabledReason.trim()
@@ -3017,49 +2220,14 @@ export async function runCodexEvidenceReview(packetInput, {
     });
   }
 
-  // Validate P0-26 test-mode double requirement BEFORE claiming `review_id` so invalid test setups leave no stale claims!
-  if (testMode === true) {
-    if (spawnImpl !== undefined && (typeof spawnImpl !== 'function' || spawnImpl === spawn)) {
-      throw new CodexRunnerError(
-        'testMode forbids invoking real OS child_process.spawn; supply an in-process mockExecutor or test spawnImpl double.',
-        { code: 'TEST_MODE_REQUIRES_IN_PROCESS_DOUBLE' },
-      );
-    }
-    if (typeof mockExecutor !== 'function' && typeof spawnImpl !== 'function') {
-      throw new CodexRunnerError(
-        'testMode requires an explicit in-process mockExecutor or test spawnImpl double; real OS spawn is forbidden.',
-        { code: 'TEST_MODE_REQUIRES_IN_PROCESS_DOUBLE' },
-      );
-    }
-  } else if (mockExecutor !== null && mockExecutor !== undefined) {
-    throw new CodexRunnerError('mockExecutor is forbidden outside testMode.', {
-      code: 'CODEX_GUARD_BYPASS_FORBIDDEN',
-    });
-  } else if (spawnImpl !== undefined) {
-    throw new CodexRunnerError('Custom spawnImpl is forbidden in production (testMode=false).', {
-      code: 'CODEX_GUARD_BYPASS_FORBIDDEN',
-    });
-  }
+  assertExecutionMode(testMode, mockExecutor, spawnImpl);
 
   const defaultReceiptDir = testMode === true
     ? getDefaultTestReceiptStoreDir()
     : resolve(process.cwd(), '.local', 'receipts', 'codex-evidence-review');
-  const effectiveReceiptStoreDir = receiptStoreDir
-    ? resolve(receiptStoreDir.trim())
-    : (receiptDir ? resolve(receiptDir.trim()) : defaultReceiptDir);
-
-  // P1-02: Default `claimsDir` to `<effectiveReceiptStoreDir>/claims` EVEN when caller supplies ONLY `receiptPath`!
-  const claimsBaseDir = receiptStoreDir
-    ? resolve(receiptStoreDir.trim())
-    : (receiptDir ? resolve(receiptDir.trim()) : defaultReceiptDir);
-  const claimsDir = join(claimsBaseDir, 'claims');
-
-  // Preflight BOTH `receiptPath` and `effectiveReceiptStoreDir` against ALL original `imagePaths` BEFORE claiming or staging!
-  preflightPrivateReceiptDestination({
-    receiptPath,
-    receiptDir: effectiveReceiptStoreDir,
-    protectedPaths: originalAttachmentPaths,
-  });
+  const effectiveReceiptStoreDir = resolve(receiptStoreDir ?? receiptDir ?? defaultReceiptDir);
+  const claimsDir = join(effectiveReceiptStoreDir, 'claims');
+  preflightPrivateReceiptDestination({ receiptPath, receiptDir: effectiveReceiptStoreDir });
 
   mkdirSync(claimsDir, { recursive: true, mode: 0o700 });
   if (!statSync(claimsDir).isDirectory()) {
@@ -3087,7 +2255,7 @@ export async function runCodexEvidenceReview(packetInput, {
   let activeClaimPath = null;
   let claimedFresh = false;
   try {
-    writeAtomicExclusiveBytes(claimFilePath, `${JSON.stringify(initialClaimRecord, null, 2)}\n`);
+    writeExclusiveBytes(claimFilePath, `${JSON.stringify(initialClaimRecord, null, 2)}\n`);
     claimedFresh = true;
     activeClaimPath = claimFilePath;
   } catch (claimErr) {
@@ -3111,32 +2279,10 @@ export async function runCodexEvidenceReview(packetInput, {
       if (throwOnFailure) {
         throw new CodexRunnerError(corruptMsg, { code: 'REVIEW_CLAIM_CORRUPT' });
       }
-      return Object.freeze({
+      return emptyReviewResult(reviewIdentity, {
         status: 'pending_recovery',
         execution_status: 'pending_recovery',
-        content_status: null,
-        advisory_only: true,
-        execution_provenance: executionProvenance,
-        receipt_sha256: null,
-        private_receipt_ref: null,
-        schema_version: SCHEMA_VERSION,
-        review_id: frozenPacket.review_id,
-        packet_sha256: frozenPacket.packet_sha256,
-        payload_sha256: payloadSha256,
-        attachment_sha256s: attachmentSha256s,
-        raw_output_sha256: null,
-        reviewer_label: reviewerLabel,
-        model: normalizedModel,
-        reasoning_effort: reasoningEffort,
-        tier_fallback_used: false,
         error_code: 'REVIEW_CLAIM_CORRUPT',
-        disposition_counts: null,
-        review: null,
-        subjects: Object.freeze([]),
-        answers: Object.freeze([]),
-        contradictions: Object.freeze([]),
-        gaps: Object.freeze([]),
-        conclusion: null,
         reason: sanitizeDiagnosticText(corruptMsg),
       });
     }
@@ -3155,32 +2301,8 @@ export async function runCodexEvidenceReview(packetInput, {
       if (throwOnFailure) {
         throw new CodexRunnerError(conflictMsg, { code: 'REVIEW_ID_CONFLICT' });
       }
-      return Object.freeze({
-        status: 'unavailable',
-        execution_status: 'not_submitted',
-        content_status: null,
-        advisory_only: true,
-        execution_provenance: executionProvenance,
-        receipt_sha256: null,
-        private_receipt_ref: null,
-        schema_version: SCHEMA_VERSION,
-        review_id: frozenPacket.review_id,
-        packet_sha256: frozenPacket.packet_sha256,
-        payload_sha256: payloadSha256,
-        attachment_sha256s: attachmentSha256s,
-        raw_output_sha256: null,
-        reviewer_label: reviewerLabel,
-        model: normalizedModel,
-        reasoning_effort: reasoningEffort,
-        tier_fallback_used: false,
+      return emptyReviewResult(reviewIdentity, {
         error_code: 'REVIEW_ID_CONFLICT',
-        disposition_counts: null,
-        review: null,
-        subjects: Object.freeze([]),
-        answers: Object.freeze([]),
-        contradictions: Object.freeze([]),
-        gaps: Object.freeze([]),
-        conclusion: null,
         reason: sanitizeDiagnosticText(conflictMsg),
       });
     }
@@ -3196,34 +2318,17 @@ export async function runCodexEvidenceReview(packetInput, {
         if (throwOnFailure) {
           throw new CodexRunnerError(failMsg, { code: 'REVIEW_RECEIPT_VERIFICATION_FAILED' });
         }
-        return Object.freeze({
+        return emptyReviewResult(reviewIdentity, {
           status: 'pending_recovery',
           execution_status: 'pending_recovery',
-          content_status: null,
           replayed: true,
           receipt_persisted: false,
-          advisory_only: true,
           execution_provenance: existingClaim.envelope?.execution_provenance ?? executionProvenance,
           receipt_sha256: existingClaim.envelope?.receipt_sha256 ?? null,
           private_receipt_ref: existingClaim.envelope?.private_receipt_ref ?? null,
-          schema_version: SCHEMA_VERSION,
-          review_id: frozenPacket.review_id,
-          packet_sha256: frozenPacket.packet_sha256,
-          payload_sha256: payloadSha256,
-          attachment_sha256s: attachmentSha256s,
           raw_output_sha256: existingClaim.envelope?.raw_output_sha256 ?? null,
-          reviewer_label: reviewerLabel,
-          model: normalizedModel,
-          reasoning_effort: reasoningEffort,
           tier_fallback_used: Boolean(existingClaim.envelope?.tier_fallback_used),
           error_code: 'REVIEW_RECEIPT_VERIFICATION_FAILED',
-          disposition_counts: null,
-          review: null,
-          subjects: Object.freeze([]),
-          answers: Object.freeze([]),
-          contradictions: Object.freeze([]),
-          gaps: Object.freeze([]),
-          conclusion: null,
           reason: sanitizeDiagnosticText(failMsg),
         });
       }
@@ -3283,34 +2388,17 @@ export async function runCodexEvidenceReview(packetInput, {
     if (throwOnFailure) {
       throw new CodexRunnerError(pendingMsg, { code: 'REVIEW_ID_PENDING_RECOVERY' });
     }
-    return Object.freeze({
+    return emptyReviewResult(reviewIdentity, {
       status: 'pending_recovery',
       execution_status: 'pending_recovery',
-      content_status: null,
       replayed: true,
-      advisory_only: true,
       execution_provenance: existingClaim.envelope?.execution_provenance ?? executionProvenance,
       receipt_sha256: existingClaim.envelope?.receipt_sha256 ?? null,
       private_receipt_ref: existingClaim.envelope?.private_receipt_ref ?? null,
       ...(existingClaim.envelope?.private_retained_ref ? { private_retained_ref: existingClaim.envelope.private_retained_ref } : {}),
-      schema_version: SCHEMA_VERSION,
-      review_id: frozenPacket.review_id,
-      packet_sha256: frozenPacket.packet_sha256,
-      payload_sha256: payloadSha256,
-      attachment_sha256s: attachmentSha256s,
       raw_output_sha256: existingClaim.envelope?.raw_output_sha256 ?? null,
-      reviewer_label: reviewerLabel,
-      model: normalizedModel,
-      reasoning_effort: reasoningEffort,
       tier_fallback_used: Boolean(existingClaim.envelope?.tier_fallback_used),
       error_code: existingClaim.envelope?.error_code ?? 'REVIEW_ID_PENDING_RECOVERY',
-      disposition_counts: null,
-      review: null,
-      subjects: Object.freeze([]),
-      answers: Object.freeze([]),
-      contradictions: Object.freeze([]),
-      gaps: Object.freeze([]),
-      conclusion: null,
       reason: sanitizeDiagnosticText(existingClaim.envelope?.reason || pendingMsg),
     });
   }
@@ -3325,10 +2413,11 @@ export async function runCodexEvidenceReview(packetInput, {
       envelope: finalEnvelope,
     };
     const claimBytes = Buffer.from(`${JSON.stringify(updatedRecord, null, 2)}\n`, 'utf8');
-    writeAtomicExclusiveBytes(tmpClaimPath, claimBytes);
-    renameSync(tmpClaimPath, activeClaimPath);
-    if (sha256Hex(readFileSync(activeClaimPath)) !== sha256Hex(claimBytes)) {
-      throw new Error('Claim update readback SHA-256 verification failed.');
+    writeExclusiveBytes(tmpClaimPath, claimBytes);
+    try {
+      renameSync(tmpClaimPath, activeClaimPath);
+    } finally {
+      rmSync(tmpClaimPath, { force: true });
     }
   };
 
@@ -3367,10 +2456,10 @@ export async function runCodexEvidenceReview(packetInput, {
     const stagedPacketPath = join(sandboxDir, 'packet.json');
     writeFileSync(stagedPacketPath, canonicalJson(frozenPacket), { encoding: 'utf8', mode: 0o600 });
 
-    const stagedBundle = stageAndHashReviewAttachments(imagePaths, {
-      stageDir: sandboxDir,
-      expectedSha256s: frozenPacket.attachment_sha256s,
-    });
+    const stagedBundle = {
+      attachmentSha256s,
+      stagedPaths: stageReviewAttachments(admittedAttachments, sandboxDir),
+    };
 
     const boundCand = typeof candidateId === 'string' && candidateId.trim() ? candidateId.trim() : null;
     const boundSpec = typeof formSpecSha256 === 'string' && formSpecSha256.trim() ? formSpecSha256.trim() : null;
@@ -3383,7 +2472,6 @@ export async function runCodexEvidenceReview(packetInput, {
       serviceTier,
       allowStandardTierFallback: allowTierFallback !== undefined ? allowTierFallback : allowStandardTierFallback,
       imagePaths: stagedBundle.stagedPaths,
-      protectedInputPaths: originalAttachmentPaths,
       timeoutMs,
       cwd: cwd ?? (testMode ? sandboxDir : process.cwd()),
       skipGitRepoCheck: true,
@@ -3434,35 +2522,17 @@ export async function runCodexEvidenceReview(packetInput, {
       const safeReason = err?.code === 'CODEX_RECEIPT_PERSISTENCE_FAILED'
         ? 'Private receipt persistence failed.'
         : sanitizeDiagnosticText(String(err?.message || err));
-      errEnvelope = Object.freeze({
+      errEnvelope = emptyReviewResult(reviewIdentity, {
         status: 'pending_recovery',
         execution_status: 'pending_recovery',
-        content_status: null,
         termination_uncertain: Boolean(err?.terminationUncertain),
         retained_output_available: Boolean(err?.retainedOutputPath || errPrivateRetainedRef),
-        advisory_only: true,
-        execution_provenance: executionProvenance,
         receipt_sha256: errReceiptSha,
         private_receipt_ref: errPrivateReceiptRef,
         ...(errPrivateRetainedRef ? { private_retained_ref: errPrivateRetainedRef } : {}),
-        schema_version: SCHEMA_VERSION,
-        review_id: frozenPacket.review_id,
-        packet_sha256: frozenPacket.packet_sha256,
-        payload_sha256: payloadSha256,
-        attachment_sha256s: attachmentSha256s,
         raw_output_sha256: err?.rawOutputSha256 ?? null,
-        reviewer_label: reviewerLabel,
-        model: normalizedModel,
-        reasoning_effort: reasoningEffort,
         tier_fallback_used: Boolean(err?.tierFallbackUsed),
         error_code: err?.code ?? 'CODEX_RECOVERY_REQUIRED',
-        disposition_counts: null,
-        review: null,
-        subjects: Object.freeze([]),
-        answers: Object.freeze([]),
-        contradictions: Object.freeze([]),
-        gaps: Object.freeze([]),
-        conclusion: null,
         reason: safeReason,
       });
     } else {
@@ -3472,33 +2542,15 @@ export async function runCodexEvidenceReview(packetInput, {
         err?.code === 'CODEX_SCHEMA_VALIDATION_FAILED' ||
         err?.code === 'EVIDENCE_REVIEW_VALIDATION_FAILED';
 
-      errEnvelope = Object.freeze({
-        status: 'unavailable',
+      errEnvelope = emptyReviewResult(reviewIdentity, {
         execution_status: isInvalidContent ? 'completed' : (releasedPreSpawn ? 'not_submitted' : 'failed_known'),
         content_status: isInvalidContent ? 'invalid' : null,
-        advisory_only: true,
-        execution_provenance: executionProvenance,
         receipt_sha256: errReceiptSha,
         private_receipt_ref: errPrivateReceiptRef,
         ...(errPrivateRetainedRef ? { private_retained_ref: errPrivateRetainedRef } : {}),
-        schema_version: SCHEMA_VERSION,
-        review_id: frozenPacket.review_id,
-        packet_sha256: frozenPacket.packet_sha256,
-        payload_sha256: payloadSha256,
-        attachment_sha256s: attachmentSha256s,
         raw_output_sha256: err?.rawOutputSha256 ?? null,
-        reviewer_label: reviewerLabel,
-        model: normalizedModel,
-        reasoning_effort: reasoningEffort,
         tier_fallback_used: Boolean(err?.tierFallbackUsed),
         error_code: err?.code ?? 'CODEX_EXEC_ERROR',
-        disposition_counts: null,
-        review: null,
-        subjects: Object.freeze([]),
-        answers: Object.freeze([]),
-        contradictions: Object.freeze([]),
-        gaps: Object.freeze([]),
-        conclusion: null,
         reason: sanitizeDiagnosticText(String(err?.message || err)),
       });
     }
@@ -3563,6 +2615,25 @@ export async function runCodexEvidenceReview(packetInput, {
     reason: null,
   });
 
+  const verified = verifySavedCodexReceipt(readyEnvelope, {
+    receiptStoreDir: effectiveReceiptStoreDir,
+    allowTestDouble: testMode,
+  });
+  if (!verified.verified) {
+    if (throwOnFailure) {
+      throw new CodexRunnerError(verified.reason, { code: 'REVIEW_RECEIPT_VERIFICATION_FAILED' });
+    }
+    return emptyReviewResult(reviewIdentity, {
+      status: 'pending_recovery',
+      execution_status: 'pending_recovery',
+      receipt_persisted: false,
+      receipt_sha256: execResult.receipt_sha256,
+      private_receipt_ref: execResult.private_receipt_ref,
+      raw_output_sha256: execResult.raw_output_sha256,
+      error_code: 'REVIEW_RECEIPT_VERIFICATION_FAILED',
+      reason: sanitizeDiagnosticText(verified.reason),
+    });
+  }
   try {
     persistClaimOutcome(readyEnvelope);
   } catch (claimPersistErr) {
@@ -3578,32 +2649,16 @@ export async function runCodexEvidenceReview(packetInput, {
         },
       );
     }
-    return Object.freeze({
+    return emptyReviewResult(reviewIdentity, {
       status: 'pending_recovery',
       execution_status: 'pending_recovery',
-      content_status: null,
-      advisory_only: true,
       execution_provenance: execResult.execution_provenance,
       receipt_sha256: execResult.receipt_sha256,
       private_receipt_ref: execResult.private_receipt_ref,
-      schema_version: SCHEMA_VERSION,
-      review_id: frozenPacket.review_id,
-      packet_sha256: frozenPacket.packet_sha256,
       payload_sha256: execResult.payload_sha256,
-      attachment_sha256s: attachmentSha256s,
       raw_output_sha256: execResult.raw_output_sha256,
-      reviewer_label: reviewerLabel,
-      model: normalizedModel,
-      reasoning_effort: reasoningEffort,
       tier_fallback_used: execResult.tier_fallback_used,
       error_code: 'CODEX_RECEIPT_PERSISTENCE_FAILED',
-      disposition_counts: null,
-      review: null,
-      subjects: Object.freeze([]),
-      answers: Object.freeze([]),
-      contradictions: Object.freeze([]),
-      gaps: Object.freeze([]),
-      conclusion: null,
       reason: 'Private receipt persistence failed.',
     });
   }

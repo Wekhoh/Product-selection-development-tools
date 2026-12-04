@@ -24,6 +24,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   assertNoRawPii,
+  containsRawEmail,
   containsSecretToken,
   detectRawPii,
   sanitizeWorkflowEvidence,
@@ -92,6 +93,7 @@ const SECRET_LIKE_RE = /(?:bearer\s+\S+|api[_-]?key\s*=|authorization\s*:|cookie
 const SAFE_SQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 let lastInspectionStampMs = 0;
+const inspectedLegacySources = new WeakMap();
 
 function nextInspectionStampMs() {
   const now = Date.now();
@@ -100,24 +102,8 @@ function nextInspectionStampMs() {
 }
 
 
-function incrementHistogramCount(map, key, delta = 1) {
-  const prev = Object.hasOwn(map, key) ? map[key] : 0;
-  Object.defineProperty(map, key, {
-    value: prev + delta,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
-}
-
-function setNullProtoProp(map, key, value) {
-  Object.defineProperty(map, key, {
-    value,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
-  return map;
+function incrementHistogramCount(map, key, delta) {
+  map[key] = (map[key] ?? 0) + delta;
 }
 
 export class OpenAiBudgetError extends OpenAiError {
@@ -337,58 +323,23 @@ function normalizeFilesystemPathInput(rawPath) {
   return resolve(trimmed);
 }
 
-function realpathNativeSafe(p) {
-  return typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
-}
-
-function resolveCanonicalFileOrAncestorPath(absPath) {
+function canonicalPathKey(path) {
+  let canonical = path;
   try {
-    return realpathNativeSafe(absPath);
-  } catch {
-    const parts = [];
-    let cur = absPath;
-    while (true) {
-      const parent = dirname(cur);
-      if (parent === cur) {
-        return absPath;
-      }
-      parts.unshift(basename(cur));
-      cur = parent;
-      try {
-        const realParent = realpathNativeSafe(cur);
-        return resolve(realParent, ...parts);
-      } catch {
-        // Continue climbing.
-      }
-    }
+    canonical = realpathSync.native(path);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
   }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
 /**
- * Determine whether two SQLite file paths resolve to the same physical file,
- * catching relative segments, symlinks, NTFS directory junctions, AND hard links (`dev` + `ino`).
+ * Compare SQLite paths after resolving existing filesystem aliases.
  */
 export function areSamePhysicalSqliteFile(pathA, pathB) {
   const absA = normalizeFilesystemPathInput(pathA);
   const absB = normalizeFilesystemPathInput(pathB);
-  if (!absA || !absB) return false;
-
-  const canonA = resolveCanonicalFileOrAncestorPath(absA);
-  const canonB = resolveCanonicalFileOrAncestorPath(absB);
-  const keyA = process.platform === 'win32' ? canonA.toLowerCase() : canonA;
-  const keyB = process.platform === 'win32' ? canonB.toLowerCase() : canonB;
-  if (keyA === keyB) return true;
-
-  try {
-    const stA = statSync(absA, { bigint: true });
-    const stB = statSync(absB, { bigint: true });
-    if (stA.isFile() && stB.isFile() && stA.ino > 0n && stA.dev === stB.dev && stA.ino === stB.ino) {
-      return true;
-    }
-  } catch {
-    // Either path does not exist yet or cannot be stat'd; canonical ancestor path comparison already ran above.
-  }
-  return false;
+  return Boolean(absA && absB && canonicalPathKey(absA) === canonicalPathKey(absB));
 }
 
 function queryMainFileFromDatabaseSync(db) {
@@ -397,6 +348,71 @@ function queryMainFileFromDatabaseSync(db) {
   const rawFile = typeof mainRow?.file === 'string' ? mainRow.file.trim() : '';
   if (!rawFile) return '';
   return normalizeFilesystemPathInput(rawFile) ?? rawFile;
+}
+
+function assertBorrowedPathHint(mainFile, hint) {
+  const claimedFile = typeof hint === 'string' ? hint.trim() : '';
+  if (!mainFile && claimedFile && claimedFile !== ':memory:' && claimedFile !== ':borrowed:') {
+    throw new OpenAiPolicyError(
+      'Borrowed DatabaseSync is in-memory according to PRAGMA database_list, contradicting caller-supplied file dbPath.',
+      { code: 'IN_MEMORY_LEDGER_FORBIDDEN_ON_LIVE', notDispatched: true },
+    );
+  }
+}
+
+function closeOwnedSqlite(db, directory) {
+  try {
+    db?.close();
+  } finally {
+    if (directory) rmSync(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 20 });
+  }
+}
+
+function openReadOnlySqlite(file, { fingerprint = false } = {}) {
+  const walPath = `${file}-wal`;
+  const journalPath = `${file}-journal`;
+  const hasWal = existsSync(walPath);
+  const hasJournal = existsSync(journalPath);
+  const needsSnapshot = hasWal || hasJournal;
+  const mainBytes = needsSnapshot || fingerprint ? readFileSync(file) : null;
+  const walBytes = hasWal ? readFileSync(walPath) : null;
+  const journalBytes = hasJournal ? readFileSync(journalPath) : null;
+
+  let source = null;
+  if (fingerprint) {
+    const fileSha256 = sha256Hex(mainBytes);
+    source = {
+      fileSha256,
+      fileBytes: mainBytes.length,
+      walPresent: hasWal,
+      snapshotSha256: sha256Hex(canonicalJson({
+        main_sha256: fileSha256,
+        wal_sha256: walBytes ? sha256Hex(walBytes) : null,
+        journal_sha256: journalBytes ? sha256Hex(journalBytes) : null,
+      })),
+    };
+  }
+
+  let db;
+  let directory;
+  try {
+    if (needsSnapshot) {
+      // Let SQLite read and recover any sidecars on a private copy of the database.
+      directory = mkdtempSync(join(tmpdir(), 'openai-sqlite-readonly-'));
+      const snapshot = join(directory, 'snapshot.sqlite3');
+      writeFileSync(snapshot, mainBytes, { mode: 0o600 });
+      if (walBytes) writeFileSync(`${snapshot}-wal`, walBytes, { mode: 0o600 });
+      if (journalBytes) writeFileSync(`${snapshot}-journal`, journalBytes, { mode: 0o600 });
+      db = new DatabaseSync(snapshot);
+    } else {
+      db = new DatabaseSync(`${pathToFileURL(file).href}?immutable=1`, { readOnly: true });
+    }
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;');
+    return { db, directory, source };
+  } catch (error) {
+    closeOwnedSqlite(db, directory);
+    throw error;
+  }
 }
 
 function assertSha256Hex(hash, label = 'sha256') {
@@ -454,6 +470,37 @@ function resolveSameMonthPendingBufferOverride(buffer, maxRecovery) {
   return buffer ?? maxRecovery;
 }
 
+function resolveBillingPolicy(scope, existing, {
+  enabled,
+  monthlyLimitCents,
+  pendingBufferOverride,
+  autoRechargeOffConfirmed,
+  hardMonthlyLimitConfirmed,
+}) {
+  const nextEnabled = enabled ?? (existing?.enabled === 1);
+  const monthlyLimit = validateMonthlyLimitCents(
+    monthlyLimitCents ?? (existing ? existing.monthly_limit_cents : DEFAULT_MONTHLY_LIMIT_CENTS),
+  );
+  const pendingBuffer = validateSameMonthPendingBuffer(
+    pendingBufferOverride ?? existing?.same_month_pending_buffer_cents ?? 0,
+  );
+  const autoRechargeOff = autoRechargeOffConfirmed ?? (existing?.auto_recharge_off_confirmed === 1);
+  const hardMonthlyLimit = hardMonthlyLimitConfirmed ?? (existing?.hard_monthly_limit_confirmed === 1);
+  if (nextEnabled && (!autoRechargeOff || !hardMonthlyLimit)) {
+    throw new OpenAiPolicyError(
+      `Enabling OpenAI budget policy for "${scope}" requires autoRechargeOffConfirmed: true and hardMonthlyLimitConfirmed: true.`,
+      { code: 'PLATFORM_BILLING_CONTROLS_UNVERIFIED' },
+    );
+  }
+  return {
+    enabled: Number(nextEnabled),
+    monthlyLimit,
+    pendingBuffer,
+    autoRechargeOff: Number(autoRechargeOff),
+    hardMonthlyLimit: Number(hardMonthlyLimit),
+  };
+}
+
 function assertSafeProviderResourceId(value) {
   if (typeof value !== 'string' || !SAFE_RESOURCE_ID_RE.test(value.trim())) {
     throw new OpenAiValidationError('providerResponseId must be a safe resource identifier.');
@@ -496,8 +543,6 @@ CREATE TABLE IF NOT EXISTS openai_budget_policy (
   legacy_source_sha256 TEXT,
   legacy_budget_sha256 TEXT,
   legacy_source_path_sha256 TEXT,
-  legacy_source_dev TEXT,
-  legacy_source_ino TEXT,
   legacy_all_months_complete INTEGER NOT NULL DEFAULT 0 CHECK(legacy_all_months_complete IN (0, 1)),
   legacy_inspected_at_ms INTEGER,
   legacy_summary_json TEXT,
@@ -635,51 +680,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_openai_ledger_unique_endpoint_resp
   WHERE provider_response_id IS NOT NULL;
 `;
 
-const COMPAT_SUMMARY_COLUMN_DEFAULTS = Object.freeze([
-  ['attempt_id', 'NULL'],
-  ['logical_request_id', 'NULL'],
-  ['account_scope', 'NULL'],
-  ['month_utc', 'NULL'],
-  ['endpoint', 'NULL'],
-  ['model', 'NULL'],
-  ['service_tier', "'standard'"],
-  ['origin', 'NULL'],
-  ['api_base_url', 'NULL'],
-  ['credential_fingerprint_sha256', 'NULL'],
-  ['store_mode', '1'],
-  ['background_mode', '0'],
-  ['background_cancel_dispatched_at', 'NULL'],
-  ['background_delete_dispatched_at', 'NULL'],
-  ['response_format_json', 'NULL'],
-  ['payload_sha256', 'NULL'],
-  ['packet_sha256', 'NULL'],
-  ['status', 'NULL'],
-  ['content_status', 'NULL'],
-  ['reserved_cents', '0'],
-  ['estimated_input_tokens', 'NULL'],
-  ['max_output_tokens', 'NULL'],
-  ['max_web_search_calls', '0'],
-  ['usage_cost_micros', 'NULL'],
-  ['provisional_usage_cost_micros', 'NULL'],
-  ['background_usage_floor_micros', 'NULL'],
-  ['posted_billed_cents', 'NULL'],
-  ['confirmed_zero_charge', '0'],
-  ['confirmed_not_created_remotely', '0'],
-  ['provider_response_id', 'NULL'],
-  ['provider_model', 'NULL'],
-  ['http_status', 'NULL'],
-  ['cleanup_status', 'NULL'],
-  ['terminal_outcome_status', 'NULL'],
-  ['delete_ack_at', 'NULL'],
-  ['raw_receipt_sha256', 'NULL'],
-  ['original_body_sha256', 'NULL'],
-  ['raw_body_sha256', 'NULL'],
-  ['diagnostic_reason', 'NULL'],
-  ['reconciliation_note', 'NULL'],
-  ['created_at', 'NULL'],
-  ['updated_at', 'NULL'],
-  ['finished_at', 'NULL'],
-]);
+// Keep raw response bodies and private payloads out of spend and recovery listings.
+const SPEND_ROW_COLUMNS = `
+  attempt_id logical_request_id account_scope month_utc endpoint model service_tier origin
+  api_base_url credential_fingerprint_sha256 store_mode background_mode
+  background_cancel_dispatched_at background_delete_dispatched_at response_format_json
+  payload_sha256 packet_sha256 status content_status reserved_cents estimated_input_tokens
+  max_output_tokens max_web_search_calls usage_cost_micros provisional_usage_cost_micros
+  background_usage_floor_micros posted_billed_cents confirmed_zero_charge confirmed_not_created_remotely
+  provider_response_id provider_model http_status cleanup_status terminal_outcome_status delete_ack_at
+  raw_receipt_sha256 original_body_sha256 raw_body_sha256 diagnostic_reason reconciliation_note
+  created_at updated_at finished_at cleanup_required
+`.trim().split(/\s+/);
+
+const LEGACY_SPEND_ROW_DEFAULTS = {
+  service_tier: "'standard'",
+  store_mode: '1',
+  background_mode: '0',
+  reserved_cents: '0',
+  max_web_search_calls: '0',
+  confirmed_zero_charge: '0',
+  confirmed_not_created_remotely: '0',
+};
 
 // -----------------------------------------------------------------------------
 // Legacy Autopilot budget.sqlite3 Strictly Read-Only Inspector & Reconciler
@@ -724,54 +746,6 @@ const PUBLIC_KNOWN_LEGACY_STATUS_LABELS = new Set([
   'released_lock',
   'unknown',
 ]);
-
-function computeCanonicalPathSha256(absOrCanonicalPath) {
-  const canon = resolveCanonicalFileOrAncestorPath(resolve(absOrCanonicalPath));
-  const key = process.platform === 'win32' ? canon.toLowerCase() : canon;
-  return {
-    canonicalPath: canon,
-    normPathKey: key,
-    pathSha256: sha256Hex(key),
-  };
-}
-
-function reverifyLegacySnapshotUnchanged(verified) {
-  if (!verified || !verified.canonicalRealPath) return;
-  let st;
-  try {
-    st = statSync(verified.canonicalRealPath);
-  } catch {
-    throw new OpenAiBudgetError(
-      'Legacy budget SQLite file disappeared or became unreadable before reconciliation.',
-      { code: 'STALE_LEGACY_SNAPSHOT_CHANGED', notDispatched: true },
-    );
-  }
-  if (!st.isFile()) {
-    throw new OpenAiBudgetError(
-      'Legacy budget SQLite file type changed before reconciliation.',
-      { code: 'STALE_LEGACY_SNAPSHOT_CHANGED', notDispatched: true },
-    );
-  }
-  const walPath = `${verified.canonicalRealPath}-wal`;
-  const journalPath = `${verified.canonicalRealPath}-journal`;
-  const mainNow = readFileSync(verified.canonicalRealPath);
-  const walNow = existsSync(walPath) ? readFileSync(walPath) : null;
-  const journalNow = existsSync(journalPath) ? readFileSync(journalPath) : null;
-
-  const currentSnapshotSha256 = sha256Hex(
-    canonicalJson({
-      main_sha256: sha256Hex(mainNow),
-      wal_sha256: walNow ? sha256Hex(walNow) : null,
-      journal_sha256: journalNow ? sha256Hex(journalNow) : null,
-    }),
-  );
-  if (currentSnapshotSha256 !== verified.snapshotSha256) {
-    throw new OpenAiBudgetError(
-      'Legacy budget SQLite snapshot mutated on disk after inspectLegacyAutopilotBudget ran; re-run inspection on current state.',
-      { code: 'STALE_LEGACY_SNAPSHOT_CHANGED', notDispatched: true },
-    );
-  }
-}
 
 function extractLegacyRowMonthInfo(row, monthColumns) {
   let sawNonEmpty = false;
@@ -1012,12 +986,6 @@ function inspectSnapshotDatabase(db, {
   snapshotSha256,
   maxRows = MAX_LEGACY_INSPECT_ROWS,
 }) {
-  try {
-    db.exec('PRAGMA query_only = ON;');
-  } catch {
-    // Ignore on immutable URI connections where query_only is already enforced.
-  }
-
   db.exec('BEGIN DEFERRED');
   try {
     const rawTables = db.prepare(`
@@ -1438,7 +1406,7 @@ function inspectSnapshotDatabase(db, {
         Object.hasOwn(summaryTablesByMonth, m) ? summaryTablesByMonth[m] : 0,
         m === targetMonth ? sameMonthReservedCents : 0,
       );
-      setNullProtoProp(monthlyReservedCentsByMonth, m, mCents);
+      monthlyReservedCentsByMonth[m] = mCents;
       maxSumAcrossObservedMonths += mCents;
     }
 
@@ -1480,191 +1448,58 @@ export function inspectLegacyAutopilotBudget(
   legacySqlitePath,
   { monthUtc = currentMonthUtc(), maxRows = MAX_LEGACY_INSPECT_ROWS } = {},
 ) {
-  if (typeof legacySqlitePath !== 'string' || !legacySqlitePath.trim()) {
+  const resolvedPath = normalizeFilesystemPathInput(legacySqlitePath);
+  if (!resolvedPath) {
     throw new OpenAiValidationError('legacySqlitePath must be a nonempty file path string.');
   }
   assertPositiveInt(maxRows, 'maxRows');
   const targetMonth = assertValidMonthUtc(monthUtc, 'monthUtc');
-  const resolvedPath = resolve(legacySqlitePath.trim());
   const displayPath = sanitizeDisplayPath(resolvedPath);
 
-  let st;
+  let fileStat;
   try {
-    st = statSync(resolvedPath, { bigint: true });
-  } catch (err) {
-    const code = typeof err?.code === 'string' ? err.code : 'ENOENT';
+    fileStat = statSync(resolvedPath);
+  } catch (error) {
     throw new OpenAiBudgetError(
-      `Legacy budget SQLite file cannot be opened read-only (${code}: ${displayPath}).`,
+      `Legacy budget SQLite file cannot be opened read-only (${error.code ?? 'open_failed'}: ${displayPath}).`,
       { code: 'LEGACY_DB_UNREADABLE', notDispatched: true },
     );
   }
-  if (!st.isFile()) {
+  if (!fileStat.isFile()) {
     throw new OpenAiBudgetError(
       `Legacy budget SQLite path is not a regular file (${displayPath}).`,
       { code: 'LEGACY_DB_NOT_FILE', notDispatched: true },
     );
   }
-  const canonicalRealPath = realpathNativeSafe(resolvedPath);
-  const sourcePathSha256 = sha256Hex(
-    process.platform === 'win32' ? canonicalRealPath.toLowerCase() : canonicalRealPath,
-  );
 
-  const walPath = `${canonicalRealPath}-wal`;
-  const journalPath = `${canonicalRealPath}-journal`;
-  const shmPath = `${canonicalRealPath}-shm`;
-  const aliasWalPath = `${resolvedPath}-wal`;
-  const aliasJournalPath = `${resolvedPath}-journal`;
-  const hadWal = existsSync(walPath) || existsSync(aliasWalPath);
-  const hadJournal = existsSync(journalPath) || existsSync(aliasJournalPath);
-  const hadShm = existsSync(shmPath);
-
-  if (!hadWal && !hadJournal) {
-    const bytesBefore = readFileSync(canonicalRealPath);
-    const fileSha256 = sha256Hex(bytesBefore);
-    const snapshotSha256 = sha256Hex(
-      canonicalJson({
-        main_sha256: fileSha256,
-        wal_sha256: null,
-        journal_sha256: null,
-      }),
-    );
-    const immutableUri = `${pathToFileURL(canonicalRealPath).href}?immutable=1`;
-
-    let db;
-    try {
-      db = new DatabaseSync(immutableUri, { open: true, readOnly: true });
-    } catch (err) {
-      throw new OpenAiBudgetError(
-        `Legacy budget SQLite file could not be opened in immutable read-only mode (${sanitizeDiagnosticText(err?.message || 'open_failed')}).`,
-        { code: 'LEGACY_DB_UNREADABLE', notDispatched: true },
-      );
-    }
-
-    let summary;
-    try {
-      summary = inspectSnapshotDatabase(db, {
-        targetMonth,
-        displayPath,
-        fileSha256,
-        fileBytes: bytesBefore.length,
-        walPresent: false,
-        snapshotSha256,
-        maxRows,
-      });
-    } finally {
-      db.close();
-    }
-
-    if (existsSync(walPath) || existsSync(journalPath) || (!hadShm && existsSync(shmPath))) {
-      throw new OpenAiBudgetError(
-        `Concurrent sidecar appeared on legacy budget SQLite during read-only inspection (${displayPath}).`,
-        { code: 'LEGACY_DB_CONCURRENT_WRITE', notDispatched: true },
-      );
-    }
-    const bytesAfter = readFileSync(canonicalRealPath);
-    if (sha256Hex(bytesAfter) !== fileSha256) {
-      throw new OpenAiBudgetError(
-        `Legacy budget SQLite file changed concurrently during read-only inspection (${displayPath}).`,
-        { code: 'LEGACY_DB_CONCURRENT_WRITE', notDispatched: true },
-      );
-    }
-
-    const inspectedAtMs = nextInspectionStampMs();
-    Object.defineProperty(summary, '_verifiedMeta', {
-      value: Object.freeze({
-        canonicalRealPath,
-        sourcePathSha256,
-        fileSha256: summary.file_sha256,
-        snapshotSha256,
-        inspectedAtMs,
-      }),
-      enumerable: false,
-    });
-    return deepFreeze(summary);
-  }
-
-  // Live -wal or -journal sidecar exists: capture coherent private snapshot in mkdtempSync
-  // without opening or creating -shm in the original directory!
-  const mainBefore = readFileSync(canonicalRealPath);
-  const walBefore = existsSync(walPath) ? readFileSync(walPath) : null;
-  const journalBefore = existsSync(journalPath) ? readFileSync(journalPath) : null;
-
-  const mainShaBefore = sha256Hex(mainBefore);
-  const walShaBefore = walBefore ? sha256Hex(walBefore) : null;
-  const journalShaBefore = journalBefore ? sha256Hex(journalBefore) : null;
-
-  const mainAfter = readFileSync(canonicalRealPath);
-  const walAfter = existsSync(walPath) ? readFileSync(walPath) : null;
-  const journalAfter = existsSync(journalPath) ? readFileSync(journalPath) : null;
-
-  if (
-    sha256Hex(mainAfter) !== mainShaBefore ||
-    (walAfter ? sha256Hex(walAfter) : null) !== walShaBefore ||
-    (journalAfter ? sha256Hex(journalAfter) : null) !== journalShaBefore
-  ) {
-    throw new OpenAiBudgetError(
-      `Concurrent write detected on legacy budget SQLite/WAL while capturing read-only snapshot (${displayPath}).`,
-      { code: 'LEGACY_DB_CONCURRENT_WRITE', notDispatched: true },
-    );
-  }
-
-  const snapshotSha256 = sha256Hex(
-    canonicalJson({
-      main_sha256: mainShaBefore,
-      wal_sha256: walShaBefore,
-      journal_sha256: journalShaBefore,
-    }),
-  );
-
-  const tempDir = mkdtempSync(join(tmpdir(), 'openai-legacy-ro-'));
+  let canonicalRealPath;
+  let connection;
   try {
-    const snapDbPath = join(tempDir, 'snapshot.sqlite3');
-    writeFileSync(snapDbPath, mainBefore, { mode: 0o600 });
-    if (walBefore) {
-      writeFileSync(`${snapDbPath}-wal`, walBefore, { mode: 0o600 });
-    }
-    if (journalBefore) {
-      writeFileSync(`${snapDbPath}-journal`, journalBefore, { mode: 0o600 });
-    }
+    canonicalRealPath = realpathSync.native(resolvedPath);
+    connection = openReadOnlySqlite(canonicalRealPath, { fingerprint: true });
+  } catch (error) {
+    throw new OpenAiBudgetError(
+      `Legacy budget SQLite file could not be opened read-only (${error.code ?? 'open_failed'}: ${displayPath}).`,
+      { code: 'LEGACY_DB_UNREADABLE', notDispatched: true },
+    );
+  }
 
-    const db = new DatabaseSync(snapDbPath, { open: true });
-    let summary;
-    try {
-      db.exec('PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;');
-      summary = inspectSnapshotDatabase(db, {
-        targetMonth,
-        displayPath,
-        fileSha256: mainShaBefore,
-        fileBytes: mainBefore.length,
-        walPresent: Boolean(walBefore),
-        snapshotSha256,
-        maxRows,
-      });
-    } finally {
-      db.close();
-    }
-
-    if (!hadShm && existsSync(shmPath)) {
-      throw new OpenAiBudgetError(
-        `Unexpected -shm sidecar appeared in legacy directory during inspection (${displayPath}).`,
-        { code: 'LEGACY_DB_CONCURRENT_WRITE', notDispatched: true },
-      );
-    }
-
-    const inspectedAtMs = nextInspectionStampMs();
-    Object.defineProperty(summary, '_verifiedMeta', {
-      value: Object.freeze({
-        canonicalRealPath,
-        sourcePathSha256,
-        fileSha256: summary.file_sha256,
-        snapshotSha256,
-        inspectedAtMs,
-      }),
-      enumerable: false,
+  const { db, directory, source } = connection;
+  try {
+    const summary = inspectSnapshotDatabase(db, {
+      targetMonth,
+      displayPath,
+      maxRows,
+      ...source,
+    });
+    inspectedLegacySources.set(summary, {
+      canonicalRealPath,
+      sourcePathSha256: sha256Hex(canonicalPathKey(canonicalRealPath)),
+      inspectedAtMs: nextInspectionStampMs(),
     });
     return deepFreeze(summary);
   } finally {
-    rmSync(tempDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 20 });
+    closeOwnedSqlite(db, directory);
   }
 }
 
@@ -1690,305 +1525,132 @@ export class OpenAiBudgetLedger {
     this._readOnlyTempDir = null;
     this._mainFile = '';
 
-    if (dbOrPath instanceof DatabaseSync) {
-      this.db = dbOrPath;
+    const directConnection = dbOrPath instanceof DatabaseSync;
+    const borrowedDb = directConnection ? dbOrPath : dbOrPath?.db;
+    if (borrowedDb instanceof DatabaseSync) {
       this._ownsDb = false;
+      this.readOnly = Boolean(readOnly || (!directConnection && dbOrPath.readOnly));
+      this.db = borrowedDb;
+      this._assertNoOuterTransaction('OpenAiBudgetLedger construction');
+      this._mainFile = queryMainFileFromDatabaseSync(borrowedDb);
+      if (!directConnection) {
+        assertBorrowedPathHint(this._mainFile, dbOrPath.dbPath);
+      }
+      this.dbPath = this._mainFile || ':memory:';
+      if (!this.readOnly) {
+        this._assertNoPinnedLegacySourceCollision();
+        this._initializeSchema();
+      }
+    } else {
+      if (typeof dbOrPath !== 'string' || !dbOrPath.trim()) {
+        throw new OpenAiValidationError('dbOrPath must be a file path string, ":memory:", DatabaseSync, or SelectionStore.');
+      }
+      this.dbPath = dbOrPath.trim();
+      this._ownsDb = true;
       this.readOnly = Boolean(readOnly);
-      if (this.db.isTransaction) {
-        throw new OpenAiBudgetError(
-          'Cannot construct OpenAiBudgetLedger inside an active outer SQLite transaction.',
-          { code: 'LEDGER_OUTER_TRANSACTION_FORBIDDEN', notDispatched: true },
-        );
-      }
-      this._mainFile = queryMainFileFromDatabaseSync(this.db);
-      this.dbPath = this._mainFile || ':memory:';
-      if (!this.readOnly) {
-        this._withImmediateTx(() => {
-          if (this._hasTable('openai_budget_policy')) {
-            this._assertNoPinnedLegacySourceCollision();
-          }
-          this.db.exec(OPENAI_LEDGER_TABLES_SQL);
-          this._migrateSchema();
-          this.db.exec(OPENAI_LEDGER_INDEXES_SQL);
-          this._assertNoPinnedLegacySourceCollision();
-        });
-      }
-      this.startup_reconciled_attempts = (!this.readOnly && reconcileOnOpen)
-        ? this.markInterruptedAsPendingRecovery()
-        : [];
-      return;
-    }
-
-    if (dbOrPath && typeof dbOrPath === 'object' && dbOrPath.db instanceof DatabaseSync) {
-      this.db = dbOrPath.db;
-      this._ownsDb = false;
-      this.readOnly = Boolean(readOnly || dbOrPath.readOnly);
-      if (this.db.isTransaction) {
-        throw new OpenAiBudgetError(
-          'Cannot construct OpenAiBudgetLedger inside an active outer SQLite transaction.',
-          { code: 'LEDGER_OUTER_TRANSACTION_FORBIDDEN', notDispatched: true },
-        );
-      }
-      this._mainFile = queryMainFileFromDatabaseSync(this.db);
-      const callerPathHint = typeof dbOrPath.dbPath === 'string' ? dbOrPath.dbPath.trim() : '';
-      if (
-        this._mainFile === '' &&
-        callerPathHint &&
-        callerPathHint !== ':memory:' &&
-        callerPathHint !== ':borrowed:'
-      ) {
-        throw new OpenAiPolicyError(
-          'Borrowed DatabaseSync is in-memory according to PRAGMA database_list, contradicting caller-supplied file dbPath.',
-          { code: 'IN_MEMORY_LEDGER_FORBIDDEN_ON_LIVE', notDispatched: true },
-        );
-      }
-      this.dbPath = this._mainFile || ':memory:';
-      if (!this.readOnly) {
-        this._withImmediateTx(() => {
-          if (this._hasTable('openai_budget_policy')) {
-            this._assertNoPinnedLegacySourceCollision();
-          }
-          this.db.exec(OPENAI_LEDGER_TABLES_SQL);
-          this._migrateSchema();
-          this.db.exec(OPENAI_LEDGER_INDEXES_SQL);
-          this._assertNoPinnedLegacySourceCollision();
-        });
-      }
-      this.startup_reconciled_attempts = (!this.readOnly && reconcileOnOpen)
-        ? this.markInterruptedAsPendingRecovery()
-        : [];
-      return;
-    }
-
-    if (typeof dbOrPath !== 'string' || !dbOrPath.trim()) {
-      throw new OpenAiValidationError('dbOrPath must be a file path string, ":memory:", DatabaseSync, or SelectionStore.');
-    }
-
-    this.dbPath = dbOrPath.trim();
-    this._ownsDb = true;
-    this.readOnly = Boolean(readOnly);
-
-    if (this.readOnly) {
-      if (this.dbPath !== ':memory:') {
-        const resolved = resolve(this.dbPath);
-        const displayResolved = sanitizeDisplayPath(resolved);
-        let st;
-        try {
-          st = statSync(resolved);
-        } catch (err) {
-          const code = typeof err?.code === 'string' ? err.code : 'ENOENT';
-          throw new OpenAiBudgetError(
-            `SQLite database cannot be opened read-only (${code}: ${displayResolved}).`,
-            { code: 'DB_OPEN_READONLY_FAILED', notDispatched: true },
-          );
-        }
-        if (!st.isFile()) {
-          throw new OpenAiBudgetError(`SQLite path is not a regular file (${displayResolved}).`);
-        }
-        if (typeof st.nlink === 'number' && st.nlink > 1) {
-          throw new OpenAiBudgetError(
-            `SQLite path has multiple hard links (nlink=${st.nlink}); inspect the canonical unaliased SQLite file (${displayResolved}).`,
-            { code: 'LEDGER_HARDLINK_ALIAS_FORBIDDEN', notDispatched: true },
-          );
-        }
-        const realResolved = realpathNativeSafe(resolved);
-        const canonSt = statSync(realResolved);
-        if (typeof canonSt.nlink === 'number' && canonSt.nlink > 1) {
-          throw new OpenAiBudgetError(
-            `Canonical SQLite file has multiple hard links (nlink=${canonSt.nlink}); hard-link aliases are forbidden (${displayResolved}).`,
-            { code: 'LEDGER_HARDLINK_ALIAS_FORBIDDEN', notDispatched: true },
-          );
-        }
-        const aliasWalPath = `${resolved}-wal`;
-        const aliasJournalPath = `${resolved}-journal`;
-        if (realResolved !== resolved && (existsSync(aliasWalPath) || existsSync(aliasJournalPath))) {
-          throw new OpenAiBudgetError(
-            `Symlinked SQLite path has ambiguous sidecar files (${displayResolved}); open the canonical path directly.`,
-            { code: 'LEDGER_HARDLINK_ALIAS_FORBIDDEN', notDispatched: true },
-          );
-        }
-        this._mainFile = realResolved;
-        const walPath = `${realResolved}-wal`;
-        const journalPath = `${realResolved}-journal`;
-        if (!existsSync(walPath) && !existsSync(journalPath)) {
-          const immutableTarget = `${pathToFileURL(realResolved).href}?immutable=1`;
-          this.db = new DatabaseSync(immutableTarget, { open: true, readOnly: true });
-          if (existsSync(walPath) || existsSync(journalPath)) {
-            try { this.db.close(); } catch { /* ignore */ }
-            throw new OpenAiBudgetError('SQLite sidecar appeared concurrently during read-only open.', {
-              code: 'DB_OPEN_READONLY_FAILED',
-              notDispatched: true,
-            });
-          }
-        } else {
-          const mainBuf = readFileSync(realResolved);
-          const walBuf = existsSync(walPath) ? readFileSync(walPath) : null;
-          const journalBuf = existsSync(journalPath) ? readFileSync(journalPath) : null;
-          if (
-            sha256Hex(readFileSync(realResolved)) !== sha256Hex(mainBuf) ||
-            (existsSync(walPath) ? sha256Hex(readFileSync(walPath)) : null) !== (walBuf ? sha256Hex(walBuf) : null) ||
-            (existsSync(journalPath) ? sha256Hex(readFileSync(journalPath)) : null) !== (journalBuf ? sha256Hex(journalBuf) : null)
-          ) {
-            throw new OpenAiBudgetError('SQLite database changed concurrently during read-only snapshot open.', {
-              code: 'DB_OPEN_READONLY_FAILED',
-              notDispatched: true,
-            });
-          }
-          const roDir = mkdtempSync(join(tmpdir(), 'openai-ledger-ro-'));
-          this._readOnlyTempDir = roDir;
-          try {
-            const snapFile = join(roDir, 'ledger.sqlite3');
-            writeFileSync(snapFile, mainBuf, { mode: 0o600 });
-            if (walBuf) writeFileSync(`${snapFile}-wal`, walBuf, { mode: 0o600 });
-            if (journalBuf) writeFileSync(`${snapFile}-journal`, journalBuf, { mode: 0o600 });
-            this.db = new DatabaseSync(snapFile, { open: true });
-          } catch (snapErr) {
-            try {
-              rmSync(roDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 20 });
-            } catch {
-              // Ignore cleanup failure while rethrowing primary error.
-            }
-            this._readOnlyTempDir = null;
-            throw snapErr;
-          }
-        }
+      if (this.readOnly) {
+        this._openReadOnlyLedger();
       } else {
-        this._mainFile = '';
-        this.db = new DatabaseSync(':memory:');
+        this._openWritableLedger();
       }
-      try {
-        this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;');
-      } catch {
-        // Ignore on immutable connections.
-      }
-      this.startup_reconciled_attempts = [];
+    }
+    this.startup_reconciled_attempts = !this.readOnly && reconcileOnOpen
+      ? this.markInterruptedAsPendingRecovery()
+      : [];
+  }
+
+  _openReadOnlyLedger() {
+    if (this.dbPath === ':memory:') {
+      this.db = new DatabaseSync(':memory:');
+      this.db.exec('PRAGMA query_only = ON;');
       return;
     }
+    const file = normalizeFilesystemPathInput(this.dbPath);
+    const displayPath = sanitizeDisplayPath(file);
+    if (!file) throw new OpenAiValidationError('dbOrPath must be a valid SQLite file path.');
+    try {
+      if (!statSync(file).isFile()) {
+        throw new OpenAiBudgetError(`SQLite path is not a regular file (${displayPath}).`);
+      }
+      this._mainFile = realpathSync.native(file);
+      const { db, directory } = openReadOnlySqlite(this._mainFile);
+      this.db = db;
+      this._readOnlyTempDir = directory;
+    } catch (error) {
+      if (error instanceof OpenAiError) throw error;
+      throw new OpenAiBudgetError(
+        `SQLite database cannot be opened read-only (${error.code ?? 'open_failed'}: ${displayPath}).`,
+        { code: 'DB_OPEN_READONLY_FAILED', notDispatched: true },
+      );
+    }
+  }
 
+  _openWritableLedger() {
     if (!this.testMode && this.dbPath === ':memory:') {
       throw new OpenAiPolicyError(
         'In-memory SQLite ledgers are forbidden when testMode is false.',
         { code: 'IN_MEMORY_LEDGER_FORBIDDEN_ON_LIVE', notDispatched: true },
       );
     }
-
     if (this.dbPath !== ':memory:') {
       mkdirSync(dirname(this.dbPath), { recursive: true });
     }
     const maxAttempts = this.dbPath === ':memory:' ? 1 : 12;
-    let lastError = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       this.db = new DatabaseSync(this.dbPath);
       try {
         this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
         this._mainFile = queryMainFileFromDatabaseSync(this.db);
-        if (this._hasTable('openai_budget_policy')) {
-          this._assertNoPinnedLegacySourceCollision();
-        }
-        if (this._mainFile !== '') {
-          const curMode = String(this.db.prepare('PRAGMA journal_mode').get()?.journal_mode || '').toLowerCase();
-          if (curMode !== 'wal') {
+        this._assertNoPinnedLegacySourceCollision();
+        if (this._mainFile) {
+          if (this.db.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') {
             this.db.exec('PRAGMA journal_mode = WAL;');
           }
           this.db.exec('PRAGMA synchronous = FULL;');
         }
-        this._withImmediateTx(() => {
-          this.db.exec(OPENAI_LEDGER_TABLES_SQL);
-          this._migrateSchema();
-          this.db.exec(OPENAI_LEDGER_INDEXES_SQL);
-          this._assertNoPinnedLegacySourceCollision();
-        });
-        lastError = null;
-        break;
-      } catch (err) {
-        lastError = err;
+        this._initializeSchema();
+        return;
+      } catch (error) {
         try { this.db.close(); } catch { /* ignore */ }
-        if (err instanceof OpenAiError) throw err;
-        if (attempt < maxAttempts && isTransientSqliteOpenContention(err)) {
-          sleepSyncMs(20 + attempt * 15);
-          continue;
+        if (error instanceof OpenAiError || attempt === maxAttempts || !isTransientSqliteOpenContention(error)) {
+          throw error;
         }
-        throw err;
+        sleepSyncMs(20 + attempt * 15);
       }
     }
-    if (lastError) throw lastError;
-    this.startup_reconciled_attempts = reconcileOnOpen ? this.markInterruptedAsPendingRecovery() : [];
+  }
+
+  _initializeSchema() {
+    this._withImmediateTx(() => {
+      this.db.exec(OPENAI_LEDGER_TABLES_SQL);
+      this._migrateSchema();
+      this.db.exec(OPENAI_LEDGER_INDEXES_SQL);
+    });
   }
 
   isMemoryDatabase() {
     return this._mainFile === '';
   }
 
-  _matchesPinnedLegacySourceRow(filePath, row) {
-    if (!filePath || !row || !row.legacy_source_path_sha256) return false;
-    const { pathSha256 } = computeCanonicalPathSha256(filePath);
-    return row.legacy_source_path_sha256 === pathSha256;
-  }
-
-  _assertPathNotPinnedLegacySource(candidatePath) {
-    if (!candidatePath || !this._hasTable('openai_budget_policy')) return;
-    const cols = new Set(
-      this.db.prepare('PRAGMA table_info("openai_budget_policy")').all().map(c => String(c.name)),
-    );
-    if (!cols.has('legacy_source_path_sha256')) return;
-    const rows = this.db.prepare(`
-      SELECT legacy_source_path_sha256
-      FROM openai_budget_policy
-      WHERE legacy_source_path_sha256 IS NOT NULL
-    `).all();
-    for (const r of rows) {
-      if (this._matchesPinnedLegacySourceRow(candidatePath, r)) {
-        throw new OpenAiBudgetError(
-          'Writable SQLite target collides with the pinned legacy budget SQLite source.',
-          { code: 'LEGACY_SOURCE_DESTINATION_COLLISION', notDispatched: true },
-        );
-      }
-    }
-  }
-
   _assertNoPinnedLegacySourceCollision() {
-    if (this._mainFile !== '') {
-      this._assertPathNotPinnedLegacySource(this._mainFile);
+    if (!this._mainFile) return;
+    const columns = this.db.prepare('PRAGMA table_info(openai_budget_policy)').all();
+    if (!columns.some(column => column.name === 'legacy_source_path_sha256')) return;
+    const pathSha256 = sha256Hex(canonicalPathKey(this._mainFile));
+    const collision = this.db.prepare(`
+      SELECT 1 FROM openai_budget_policy
+      WHERE legacy_source_path_sha256 = ?
+      LIMIT 1
+    `).get(pathSha256);
+    if (collision) {
+      throw new OpenAiBudgetError(
+        'Writable SQLite target collides with the pinned legacy budget SQLite source.',
+        { code: 'LEGACY_SOURCE_DESTINATION_COLLISION', notDispatched: true },
+      );
     }
   }
 
   _migrateSchema() {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS openai_legacy_carryover (
-        account_scope TEXT NOT NULL,
-        month_utc TEXT NOT NULL,
-        carryover_cents INTEGER NOT NULL CHECK(carryover_cents >= 0),
-        source_sha256 TEXT NOT NULL,
-        summary_json TEXT NOT NULL,
-        reconciled_at TEXT NOT NULL,
-        PRIMARY KEY (account_scope, month_utc)
-      );
-      CREATE TABLE IF NOT EXISTS openai_batch_uploads (
-        account_scope TEXT NOT NULL,
-        uploaded_file_id TEXT NOT NULL,
-        endpoint TEXT NOT NULL,
-        origin TEXT NOT NULL,
-        api_base_url TEXT,
-        credential_fingerprint_sha256 TEXT,
-        jsonl_sha256 TEXT NOT NULL,
-        line_count INTEGER NOT NULL CHECK(line_count >= 1),
-        estimated_reservation_cents INTEGER NOT NULL CHECK(estimated_reservation_cents >= 1),
-        manifest_json TEXT NOT NULL,
-        source_attempt_id TEXT,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (account_scope, uploaded_file_id)
-      );
-      CREATE TABLE IF NOT EXISTS openai_private_payloads (
-        attempt_id TEXT NOT NULL,
-        stage TEXT NOT NULL,
-        raw_bytes BLOB NOT NULL,
-        raw_sha256 TEXT NOT NULL,
-        byte_length INTEGER NOT NULL CHECK(byte_length >= 0),
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (attempt_id, stage)
-      );
-    `);
-
     // 1. Add ALL missing openai_budget_policy columns BEFORE selecting policy rows!
     const policyCols = new Set(
       this.db.prepare('PRAGMA table_info("openai_budget_policy")').all().map(c => String(c.name)),
@@ -2006,8 +1668,6 @@ export class OpenAiBudgetLedger {
       ['legacy_source_sha256', 'TEXT'],
       ['legacy_budget_sha256', 'TEXT'],
       ['legacy_source_path_sha256', 'TEXT'],
-      ['legacy_source_dev', 'TEXT'],
-      ['legacy_source_ino', 'TEXT'],
       ['legacy_all_months_complete', 'INTEGER NOT NULL DEFAULT 0 CHECK(legacy_all_months_complete IN (0, 1))'],
       ['legacy_inspected_at_ms', 'INTEGER'],
       ['legacy_summary_json', 'TEXT'],
@@ -2205,67 +1865,37 @@ export class OpenAiBudgetLedger {
     return Boolean(row?.present);
   }
 
-  _buildCompatLedgerProjection() {
-    const colSet = new Set(
-      this.db.prepare('PRAGMA table_info("openai_request_ledger")').all().map(c => String(c.name)),
+  _readSpendRows(scope, monthUtc = null) {
+    if (!this._hasTable('openai_request_ledger')) return [];
+    const columns = new Set(
+      this.db.prepare('PRAGMA table_info(openai_request_ledger)').all().map(column => column.name),
     );
-    const hasPostedCol = colSet.has('posted_billed_cents');
-    const hasSettledCol = colSet.has('settled_cents');
-    let postedValueSql = 'NULL';
-    if (hasPostedCol && hasSettledCol) {
-      postedValueSql =
-        'CASE WHEN posted_billed_cents IS NOT NULL AND settled_cents IS NOT NULL THEN MAX(posted_billed_cents, settled_cents) ELSE COALESCE(posted_billed_cents, settled_cents) END';
-    } else if (hasPostedCol) {
-      postedValueSql = 'posted_billed_cents';
-    } else if (hasSettledCol) {
-      postedValueSql = 'settled_cents';
-    }
-
-    const selectParts = [];
-    for (const [colName, fallbackSql] of COMPAT_SUMMARY_COLUMN_DEFAULTS) {
-      if (colName === 'posted_billed_cents') {
-        selectParts.push(postedValueSql === 'posted_billed_cents' ? 'posted_billed_cents' : `${postedValueSql} AS posted_billed_cents`);
-      } else if (colSet.has(colName)) {
-        selectParts.push(colName);
-      } else {
-        selectParts.push(`${fallbackSql} AS ${colName}`);
-      }
-    }
-    const hasCleanupReq = colSet.has('cleanup_required');
-    const hasCleanupStatus = colSet.has('cleanup_status');
-
-    let cleanupReqSelect;
-    let unfinishedCleanupWhere;
-    if (hasCleanupReq && hasCleanupStatus) {
-      cleanupReqSelect =
-        "CASE WHEN cleanup_required = 1 OR cleanup_status IN ('pending_cleanup', 'delete_failed') THEN 1 ELSE 0 END AS cleanup_required";
-      unfinishedCleanupWhere =
-        "(((cleanup_required = 1 AND COALESCE(cleanup_status, 'pending_cleanup') != 'deleted_verified_404') OR cleanup_status IN ('pending_cleanup', 'delete_failed')) AND status NOT IN ('not_submitted', 'rejected'))";
-    } else if (hasCleanupReq) {
-      cleanupReqSelect = 'cleanup_required';
-      unfinishedCleanupWhere = "(cleanup_required = 1 AND status NOT IN ('not_submitted', 'rejected'))";
-    } else if (hasCleanupStatus) {
-      cleanupReqSelect =
-        "CASE WHEN cleanup_status IN ('pending_cleanup', 'delete_failed') THEN 1 ELSE 0 END AS cleanup_required";
-      unfinishedCleanupWhere =
-        "(cleanup_status IN ('pending_cleanup', 'delete_failed') AND status NOT IN ('not_submitted', 'rejected'))";
-    } else {
-      cleanupReqSelect = '0 AS cleanup_required';
-      unfinishedCleanupWhere = '(0 = 1)';
-    }
-
-    const zeroColSql = colSet.has('confirmed_zero_charge') ? 'COALESCE(confirmed_zero_charge, 0)' : '0';
-    const usageColSql = colSet.has('usage_cost_micros') ? 'usage_cost_micros' : 'NULL';
-    const unconfirmedRejectedWhere =
-      `(status = 'rejected' AND ${zeroColSql} = 0 AND ${usageColSql} IS NULL AND COALESCE(${postedValueSql}, 0) <= 0)`;
-
-    selectParts.push(cleanupReqSelect);
-    return {
-      selectSql: selectParts.join(', '),
-      unfinishedCleanupWhere,
-      unconfirmedRejectedWhere,
-    };
+    const columnSql = name => columns.has(name) ? name : (LEGACY_SPEND_ROW_DEFAULTS[name] ?? 'NULL');
+    const posted = columnSql('posted_billed_cents');
+    const settled = columnSql('settled_cents');
+    const billed = columns.has('settled_cents')
+      ? `COALESCE(MAX(${posted}, ${settled}), ${posted}, ${settled})`
+      : posted;
+    const cleanup = `CASE WHEN ${columnSql('cleanup_required')} = 1
+      OR ${columnSql('cleanup_status')} IN ('pending_cleanup', 'delete_failed') THEN 1 ELSE 0 END`;
+    const expressions = { posted_billed_cents: billed, cleanup_required: cleanup };
+    const projection = SPEND_ROW_COLUMNS.map(name => `${expressions[name] ?? columnSql(name)} AS ${name}`);
+    const fenceWhere = `status IN ('in_progress', 'pending_recovery') OR (
+      status = 'rejected' AND COALESCE(${columnSql('confirmed_zero_charge')}, 0) = 0
+      AND ${columnSql('usage_cost_micros')} IS NULL AND COALESCE(${billed}, 0) <= 0
+    )`;
+    const args = [];
+    if (scope !== null) args.push(scope);
+    if (monthUtc !== null) args.push(monthUtc);
+    return this.db.prepare(`
+      SELECT ${projection.join(', ')}
+      FROM openai_request_ledger
+      WHERE ${scope !== null ? 'account_scope = ? AND ' : ''}
+        (${monthUtc !== null ? 'month_utc = ? OR ' : ''}${fenceWhere})
+      ORDER BY created_at ASC, attempt_id ASC
+    `).all(...args);
   }
+
 
   _withImmediateTx(fn) {
     this._assertWritable();
@@ -2292,14 +1922,8 @@ export class OpenAiBudgetLedger {
 
   close() {
     if (this._ownsDb && this.db) {
-      try {
-        this.db.close();
-      } finally {
-        if (this._readOnlyTempDir) {
-          rmSync(this._readOnlyTempDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 20 });
-          this._readOnlyTempDir = null;
-        }
-      }
+      closeOwnedSqlite(this.db, this._readOnlyTempDir);
+      this._readOnlyTempDir = null;
     }
   }
 
@@ -2422,7 +2046,7 @@ export class OpenAiBudgetLedger {
       legacy_carryover_cents: row.legacy_carryover_cents ?? 0,
       legacy_source_sha256: row.legacy_source_sha256 ?? null,
       legacy_budget_sha256: row.legacy_budget_sha256 ?? row.legacy_source_sha256 ?? null,
-      legacy_source_pinned: Boolean(row.legacy_source_path_sha256 || row.legacy_source_ino),
+      legacy_source_pinned: Boolean(row.legacy_source_path_sha256),
       legacy_all_months_complete: Boolean(row.legacy_all_months_complete === 1),
       legacy_summary: parsedSummary,
       legacy_reconciled_at: row.legacy_reconciled_at ?? null,
@@ -2543,120 +2167,63 @@ export class OpenAiBudgetLedger {
     if (hardMonthlyLimitConfirmed !== undefined && typeof hardMonthlyLimitConfirmed !== 'boolean') {
       throw new OpenAiValidationError('hardMonthlyLimitConfirmed must be a boolean when provided.');
     }
-    let pinnedSourceSpec = null;
+    let pinnedSourceSha = null;
     if (expectedLegacySourcePath !== undefined && expectedLegacySourcePath !== null) {
-      if (typeof expectedLegacySourcePath !== 'string' || !expectedLegacySourcePath.trim()) {
-        throw new OpenAiValidationError('expectedLegacySourcePath must be a nonempty path string when provided.');
-      }
-      const normExpected = normalizeFilesystemPathInput(expectedLegacySourcePath);
-      if (!normExpected) {
+      const expectedPath = normalizeFilesystemPathInput(expectedLegacySourcePath);
+      if (!expectedPath) {
         throw new OpenAiValidationError('expectedLegacySourcePath must be a valid filesystem path.');
       }
-      if (this._mainFile !== '' && areSamePhysicalSqliteFile(normExpected, this._mainFile)) {
+      if (areSamePhysicalSqliteFile(expectedPath, this._mainFile)) {
         throw new OpenAiBudgetError(
-          'expectedLegacySourcePath and destination ledger resolve to the same physical file.',
+          'expectedLegacySourcePath and destination ledger resolve to the same file.',
           { code: 'LEGACY_SOURCE_DESTINATION_COLLISION', notDispatched: true },
         );
       }
-      pinnedSourceSpec = computeCanonicalPathSha256(normExpected);
+      pinnedSourceSha = sha256Hex(canonicalPathKey(expectedPath));
     }
     const safeNote = note !== undefined ? sanitizeSafeNote(note, 'policy_note') : undefined;
     const now = this._nowIso();
 
     return this._withImmediateTx(() => {
       const existing = this.db.prepare('SELECT * FROM openai_budget_policy WHERE account_scope = ?').get(scope);
-      const nextLegacyReconciled = existing ? existing.legacy_reconciled === 1 : false;
-      const nextEnabled = enabled !== undefined ? enabled : (existing ? existing.enabled === 1 : false);
-      const nextLimit = monthlyLimitCents !== undefined
-        ? monthlyLimitCents
-        : (existing ? existing.monthly_limit_cents : DEFAULT_MONTHLY_LIMIT_CENTS);
-      validateMonthlyLimitCents(nextLimit, 'monthlyLimitCents');
-      const nextPendingBuffer = validateSameMonthPendingBuffer(
-        pendingBufferOverride ?? existing?.same_month_pending_buffer_cents ?? 0,
-      );
-
-      const nextAutoRechargeOff = autoRechargeOffConfirmed !== undefined
-        ? autoRechargeOffConfirmed
-        : (existing ? existing.auto_recharge_off_confirmed === 1 : false);
-      const nextHardMonthlyLimit = hardMonthlyLimitConfirmed !== undefined
-        ? hardMonthlyLimitConfirmed
-        : (existing ? existing.hard_monthly_limit_confirmed === 1 : false);
-
-      if (nextEnabled && (!nextAutoRechargeOff || !nextHardMonthlyLimit)) {
-        throw new OpenAiPolicyError(
-          `Enabling OpenAI budget policy for "${scope}" requires autoRechargeOffConfirmed: true and hardMonthlyLimitConfirmed: true.`,
-          { code: 'PLATFORM_BILLING_CONTROLS_UNVERIFIED' },
-        );
-      }
-
-      if (pinnedSourceSpec && existing?.legacy_source_path_sha256 && existing.legacy_source_path_sha256 !== pinnedSourceSpec.pathSha256) {
+      const billing = resolveBillingPolicy(scope, existing, {
+        enabled,
+        monthlyLimitCents,
+        pendingBufferOverride,
+        autoRechargeOffConfirmed,
+        hardMonthlyLimitConfirmed,
+      });
+      if (pinnedSourceSha && existing?.legacy_source_path_sha256 && existing.legacy_source_path_sha256 !== pinnedSourceSha) {
         throw new OpenAiBudgetError(
           `account_scope "${scope}" is already pinned to a different legacy budget source.`,
           { code: 'LEGACY_SOURCE_MISMATCH', notDispatched: true },
         );
       }
 
-      const nextStage4 = false;
-      const nextNote = safeNote !== undefined ? safeNote : (existing ? existing.policy_note : null);
-      const nextSrcSha = pinnedSourceSpec ? pinnedSourceSpec.pathSha256 : (existing?.legacy_source_path_sha256 ?? null);
-      const nextSrcDev = pinnedSourceSpec ? null : (existing?.legacy_source_dev ?? null);
-      const nextSrcIno = pinnedSourceSpec ? null : (existing?.legacy_source_ino ?? null);
-
-      if (!existing) {
-        this.db.prepare(`
-          INSERT INTO openai_budget_policy (
-            account_scope, enabled, monthly_limit_cents, same_month_pending_buffer_cents,
-            auto_recharge_off_confirmed, hard_monthly_limit_confirmed,
-            baseline_mode, legacy_reconciled,
-            legacy_source_path_sha256, legacy_source_dev, legacy_source_ino,
-            allow_stage4_media, policy_note, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 'unreconciled', 0, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          scope,
-          nextEnabled ? 1 : 0,
-          nextLimit,
-          nextPendingBuffer,
-          nextAutoRechargeOff ? 1 : 0,
-          nextHardMonthlyLimit ? 1 : 0,
-          nextSrcSha,
-          nextSrcDev,
-          nextSrcIno,
-          nextStage4 ? 1 : 0,
-          nextNote,
-          now,
-          now,
-        );
-      } else {
-        this.db.prepare(`
-          UPDATE openai_budget_policy
-          SET enabled = ?,
-              monthly_limit_cents = ?,
-              same_month_pending_buffer_cents = ?,
-              auto_recharge_off_confirmed = ?,
-              hard_monthly_limit_confirmed = ?,
-              legacy_source_path_sha256 = ?,
-              legacy_source_dev = ?,
-              legacy_source_ino = ?,
-              allow_stage4_media = ?,
-              policy_note = ?,
-              updated_at = ?
-          WHERE account_scope = ?
-        `).run(
-          nextEnabled ? 1 : 0,
-          nextLimit,
-          nextPendingBuffer,
-          nextAutoRechargeOff ? 1 : 0,
-          nextHardMonthlyLimit ? 1 : 0,
-          nextSrcSha,
-          nextSrcDev,
-          nextSrcIno,
-          nextStage4 ? 1 : 0,
-          nextNote,
-          now,
-          scope,
-        );
-      }
-
+      this.db.prepare(`
+        INSERT INTO openai_budget_policy (
+          account_scope, enabled, monthly_limit_cents, same_month_pending_buffer_cents,
+          auto_recharge_off_confirmed, hard_monthly_limit_confirmed, legacy_source_path_sha256,
+          allow_stage4_media, policy_note, created_at, updated_at
+        ) VALUES ($scope, $enabled, $monthlyLimit, $pendingBuffer, $autoRechargeOff, $hardMonthlyLimit,
+                  $sourceSha, 0, $note, $now, $now)
+        ON CONFLICT(account_scope) DO UPDATE SET
+          enabled = excluded.enabled,
+          monthly_limit_cents = excluded.monthly_limit_cents,
+          same_month_pending_buffer_cents = excluded.same_month_pending_buffer_cents,
+          auto_recharge_off_confirmed = excluded.auto_recharge_off_confirmed,
+          hard_monthly_limit_confirmed = excluded.hard_monthly_limit_confirmed,
+          legacy_source_path_sha256 = excluded.legacy_source_path_sha256,
+          allow_stage4_media = 0,
+          policy_note = excluded.policy_note,
+          updated_at = excluded.updated_at
+      `).run({
+        scope,
+        ...billing,
+        sourceSha: pinnedSourceSha ?? existing?.legacy_source_path_sha256 ?? null,
+        note: safeNote === undefined ? existing?.policy_note ?? null : safeNote,
+        now,
+      });
       return this.getPolicy(scope);
     });
   }
@@ -2699,35 +2266,19 @@ export class OpenAiBudgetLedger {
       );
     }
 
-    const verified = legacySummary?._verifiedMeta ?? null;
-
-    if (verified && this._mainFile !== '') {
-      if (areSamePhysicalSqliteFile(verified.canonicalRealPath, this._mainFile)) {
-        throw new OpenAiBudgetError(
-          'Legacy budget SQLite source and destination ledger resolve to the same physical file.',
-          { code: 'LEGACY_SOURCE_DESTINATION_COLLISION', notDispatched: true },
-        );
-      }
+    const verified = inspectedLegacySources.get(legacySummary);
+    if (verified && areSamePhysicalSqliteFile(verified.canonicalRealPath, this._mainFile)) {
+      throw new OpenAiBudgetError(
+        'Legacy budget SQLite source and destination ledger resolve to the same file.',
+        { code: 'LEGACY_SOURCE_DESTINATION_COLLISION', notDispatched: true },
+      );
     }
-
-    let explicitExpectedSourceIdentity = null;
-    if (expectedLegacySourcePath !== undefined && expectedLegacySourcePath !== null) {
-      if (typeof expectedLegacySourcePath !== 'string' || !expectedLegacySourcePath.trim()) {
-        throw new OpenAiValidationError('expectedLegacySourcePath must be a nonempty path string when provided.');
-      }
-      const normExp = normalizeFilesystemPathInput(expectedLegacySourcePath);
-      if (!normExp || !verified || !areSamePhysicalSqliteFile(normExp, verified.canonicalRealPath)) {
-        throw new OpenAiBudgetError(
-          'legacySummary does not match expectedLegacySourcePath.',
-          { code: 'LEGACY_SOURCE_MISMATCH', notDispatched: true },
-        );
-      }
-      explicitExpectedSourceIdentity = computeCanonicalPathSha256(normExp);
-    }
-
-    // P0-09: Re-stat and re-hash legacy source (main, -wal, -journal) at activation time!
-    if (verified) {
-      reverifyLegacySnapshotUnchanged(verified);
+    const hasExpectedSource = expectedLegacySourcePath !== undefined && expectedLegacySourcePath !== null;
+    if (hasExpectedSource && (!verified || !areSamePhysicalSqliteFile(expectedLegacySourcePath, verified.canonicalRealPath))) {
+      throw new OpenAiBudgetError(
+        'legacySummary does not match expectedLegacySourcePath.',
+        { code: 'LEGACY_SOURCE_MISMATCH', notDispatched: true },
+      );
     }
 
     const scope = assertSafeOpenAiAccountScope(accountScope);
@@ -2738,11 +2289,9 @@ export class OpenAiBudgetLedger {
       );
     }
     const fileSha = assertSha256Hex(legacySummary.file_sha256, 'legacySummary.file_sha256');
-    const snapshotSha = verified
-      ? verified.snapshotSha256
-      : (legacySummary.snapshot_sha256
-        ? assertSha256Hex(legacySummary.snapshot_sha256, 'legacySummary.snapshot_sha256')
-        : fileSha);
+    const snapshotSha = legacySummary.snapshot_sha256
+      ? assertSha256Hex(legacySummary.snapshot_sha256, 'legacySummary.snapshot_sha256')
+      : fileSha;
     const monthUtc = assertValidMonthUtc(legacySummary.month_utc, 'legacySummary.month_utc');
     const unresolvedCount = assertNonNegInt(legacySummary.unresolved_count, 'legacySummary.unresolved_count');
     const sameMonthCents = assertNonNegInt(
@@ -2780,70 +2329,32 @@ export class OpenAiBudgetLedger {
     const now = this._nowIso();
 
     if (hasHolds) {
-      // P0-09: Reject ANY active outer transaction (including _withImmediateTx) so hold revocations
-      // commit durably and can never be rolled back when LEGACY_UNRESOLVED_HOLD is thrown!
+      // Commit revocation before returning the unresolved-hold error.
       this._assertNoOuterTransaction('reconcileLegacySummary');
       this._withImmediateTx(() => {
-        const existing = this.db.prepare('SELECT * FROM openai_budget_policy WHERE account_scope = ?').get(scope);
-        if (
-          verified &&
-          existing?.legacy_inspected_at_ms !== null &&
-          existing?.legacy_inspected_at_ms !== undefined &&
-          verified.inspectedAtMs <= existing.legacy_inspected_at_ms
-        ) {
-          throw new OpenAiBudgetError(
-            `Refusing stale or replayed legacy budget summary for "${scope}" (inspectedAtMs=${verified.inspectedAtMs} <= ${existing.legacy_inspected_at_ms}).`,
-            { code: 'STALE_LEGACY_SUMMARY_REPLAY', notDispatched: true },
-          );
-        }
-        const nextStamp = verified ? verified.inspectedAtMs : (existing?.legacy_inspected_at_ms ?? null);
-        const pinnedPathSha = existing?.legacy_source_path_sha256 ?? (verified ? verified.sourcePathSha256 : null);
-        const pinnedDev = existing?.legacy_source_path_sha256 ? existing.legacy_source_dev : null;
-        const pinnedIno = existing?.legacy_source_path_sha256 ? existing.legacy_source_ino : null;
-
-        if (!existing) {
-          this.db.prepare(`
-            INSERT INTO openai_budget_policy (
-              account_scope, enabled, monthly_limit_cents,
-              auto_recharge_off_confirmed, hard_monthly_limit_confirmed,
-              baseline_mode, legacy_reconciled, legacy_budget_sha256,
-              legacy_source_path_sha256, legacy_source_dev, legacy_source_ino,
-              legacy_inspected_at_ms, allow_stage4_media, created_at, updated_at
-            ) VALUES (?, 0, ?, 0, 0, 'unreconciled', 0, ?, ?, ?, ?, ?, 0, ?, ?)
-          `).run(
-            scope,
-            DEFAULT_MONTHLY_LIMIT_CENTS,
-            snapshotSha,
-            pinnedPathSha,
-            pinnedDev,
-            pinnedIno,
-            nextStamp,
-            now,
-            now,
-          );
-        } else {
-          this.db.prepare(`
-            UPDATE openai_budget_policy
-            SET enabled = 0,
-                baseline_mode = 'unreconciled',
-                legacy_reconciled = 0,
-                legacy_budget_sha256 = ?,
-                legacy_source_path_sha256 = COALESCE(legacy_source_path_sha256, ?),
-                legacy_source_dev = CASE WHEN legacy_source_path_sha256 IS NULL THEN ? ELSE legacy_source_dev END,
-                legacy_source_ino = CASE WHEN legacy_source_path_sha256 IS NULL THEN ? ELSE legacy_source_ino END,
-                legacy_inspected_at_ms = ?,
-                updated_at = ?
-            WHERE account_scope = ?
-          `).run(
-            snapshotSha,
-            pinnedPathSha,
-            pinnedDev,
-            pinnedIno,
-            nextStamp,
-            now,
-            scope,
-          );
-        }
+        const existing = this._getPolicyForLegacyReconciliation(scope, verified);
+        this.db.prepare(`
+          INSERT INTO openai_budget_policy (
+            account_scope, enabled, monthly_limit_cents, auto_recharge_off_confirmed,
+            hard_monthly_limit_confirmed, baseline_mode, legacy_reconciled, legacy_budget_sha256,
+            legacy_source_path_sha256, legacy_inspected_at_ms, allow_stage4_media, created_at, updated_at
+          ) VALUES ($scope, 0, $limit, 0, 0, 'unreconciled', 0, $snapshotSha, $pathSha, $stamp, 0, $now, $now)
+          ON CONFLICT(account_scope) DO UPDATE SET
+            enabled = 0,
+            baseline_mode = 'unreconciled',
+            legacy_reconciled = 0,
+            legacy_budget_sha256 = excluded.legacy_budget_sha256,
+            legacy_source_path_sha256 = excluded.legacy_source_path_sha256,
+            legacy_inspected_at_ms = excluded.legacy_inspected_at_ms,
+            updated_at = excluded.updated_at
+        `).run({
+          scope,
+          limit: DEFAULT_MONTHLY_LIMIT_CENTS,
+          snapshotSha,
+          pathSha: existing?.legacy_source_path_sha256 ?? verified?.sourcePathSha256 ?? null,
+          stamp: verified?.inspectedAtMs ?? existing?.legacy_inspected_at_ms ?? null,
+          now,
+        });
       });
 
       throw new OpenAiBudgetError(
@@ -2891,77 +2402,33 @@ export class OpenAiBudgetLedger {
     const summaryJson = canonicalJson(storedSummaryObj);
 
     return this._withImmediateTx(() => {
-      if (verified) {
-        reverifyLegacySnapshotUnchanged(verified);
-      }
-      const existing = this.db.prepare('SELECT * FROM openai_budget_policy WHERE account_scope = ?').get(scope);
+      const existing = this._getPolicyForLegacyReconciliation(scope, verified);
+      const pinnedSourceSha = existing?.legacy_source_path_sha256;
       if (
-        verified &&
-        existing?.legacy_inspected_at_ms !== null &&
-        existing?.legacy_inspected_at_ms !== undefined &&
-        verified.inspectedAtMs <= existing.legacy_inspected_at_ms
+        verified && pinnedSourceSha && verified.sourcePathSha256 !== pinnedSourceSha &&
+        !(allowLegacySourceSwitch && hasExpectedSource && safeNote)
       ) {
         throw new OpenAiBudgetError(
-          `Refusing stale or replayed legacy budget summary for "${scope}" (inspectedAtMs=${verified.inspectedAtMs} <= ${existing.legacy_inspected_at_ms}); run a fresh inspectLegacyAutopilotBudget.`,
-          { code: 'STALE_LEGACY_SUMMARY_REPLAY', notDispatched: true },
+          `Inspected legacy budget source for "${scope}" does not match the pinned legacy source; switching requires allowLegacySourceSwitch: true, matching expectedLegacySourcePath, and an operator note.`,
+          { code: 'LEGACY_SOURCE_MISMATCH', notDispatched: true },
         );
       }
 
-      let nextSrcPathSha = existing?.legacy_source_path_sha256 ?? null;
-      let nextSrcDev = existing?.legacy_source_dev ?? null;
-      let nextSrcIno = existing?.legacy_source_ino ?? null;
-
-      if (verified) {
-        if (!existing || !existing.legacy_source_path_sha256) {
-          nextSrcPathSha = verified.sourcePathSha256;
-          nextSrcDev = null;
-          nextSrcIno = null;
-        } else if (existing.legacy_source_path_sha256 !== verified.sourcePathSha256) {
-          if (!allowLegacySourceSwitch || !explicitExpectedSourceIdentity || !safeNote) {
-            throw new OpenAiBudgetError(
-              `Inspected legacy budget source for "${scope}" does not match the pinned legacy source; switching requires allowLegacySourceSwitch: true, matching expectedLegacySourcePath, and an operator note.`,
-              { code: 'LEGACY_SOURCE_MISMATCH', notDispatched: true },
-            );
-          }
-          nextSrcPathSha = verified.sourcePathSha256;
-          nextSrcDev = null;
-          nextSrcIno = null;
-        }
-      }
-
-      const nextEnabled = enable !== undefined ? enable : (existing ? existing.enabled === 1 : false);
-      const nextLimit = monthlyLimitCents !== undefined
-        ? monthlyLimitCents
-        : (existing ? existing.monthly_limit_cents : DEFAULT_MONTHLY_LIMIT_CENTS);
-      validateMonthlyLimitCents(nextLimit, 'monthlyLimitCents');
-      const nextPendingBuffer = validateSameMonthPendingBuffer(
-        pendingBufferOverride ?? existing?.same_month_pending_buffer_cents ?? 0,
-      );
-
-      const nextAutoRechargeOff = autoRechargeOffConfirmed !== undefined
-        ? autoRechargeOffConfirmed
-        : (existing ? existing.auto_recharge_off_confirmed === 1 : false);
-      const nextHardMonthlyLimit = hardMonthlyLimitConfirmed !== undefined
-        ? hardMonthlyLimitConfirmed
-        : (existing ? existing.hard_monthly_limit_confirmed === 1 : false);
-
-      if (nextEnabled && !this.testMode && nextBaselineMode !== 'verified_production') {
+      if ((enable ?? (existing?.enabled === 1)) && !this.testMode && !verified) {
         throw new OpenAiPolicyError(
           `Production OpenAI budget policy for "${scope}" requires a verified_production legacy baseline.`,
           { code: 'UNVERIFIED_SYNTHETIC_BASELINE', notDispatched: true },
         );
       }
+      const billing = resolveBillingPolicy(scope, existing, {
+        enabled: enable,
+        monthlyLimitCents,
+        pendingBufferOverride,
+        autoRechargeOffConfirmed,
+        hardMonthlyLimitConfirmed,
+      });
 
-      if (nextEnabled && (!nextAutoRechargeOff || !nextHardMonthlyLimit)) {
-        throw new OpenAiPolicyError(
-          `Enabling OpenAI budget policy for "${scope}" requires autoRechargeOffConfirmed: true and hardMonthlyLimitConfirmed: true.`,
-          { code: 'PLATFORM_BILLING_CONTROLS_UNVERIFIED' },
-        );
-      }
-
-      const nextStage4 = false;
-
-      const upsertCarryoverStmt = this.db.prepare(`
+      const upsertCarryover = this.db.prepare(`
         INSERT INTO openai_legacy_carryover (
           account_scope, month_utc, carryover_cents, source_sha256, summary_json, reconciled_at
         ) VALUES (?, ?, ?, ?, ?, ?)
@@ -2970,120 +2437,82 @@ export class OpenAiBudgetLedger {
           source_sha256 = excluded.source_sha256,
           summary_json = excluded.summary_json,
           reconciled_at = excluded.reconciled_at
+        RETURNING carryover_cents
       `);
-      const selPrevCarryStmt = this.db.prepare(`
-        SELECT carryover_cents FROM openai_legacy_carryover
-        WHERE account_scope = ? AND month_utc = ?
-      `);
-
       let effectiveSnapshotMonthCarryover = sameMonthCents;
-      for (const [entryMonth, entryCents] of perMonthEntries.entries()) {
-        const prevRow = selPrevCarryStmt.get(scope, entryMonth);
-        const colFallback = (existing && existing.legacy_reconciled_month_utc === entryMonth)
+      for (const [entryMonth, entryCents] of perMonthEntries) {
+        const priorPolicyCarryover = existing?.legacy_reconciled_month_utc === entryMonth
           ? (existing.legacy_carryover_cents ?? 0)
           : 0;
-        const mergedCents = Math.max(prevRow ? prevRow.carryover_cents : 0, colFallback, entryCents);
-        upsertCarryoverStmt.run(scope, entryMonth, mergedCents, snapshotSha, summaryJson, now);
-        if (entryMonth === monthUtc) {
-          effectiveSnapshotMonthCarryover = mergedCents;
-        }
+        const row = upsertCarryover.get(
+          scope, entryMonth, Math.max(priorPolicyCarryover, entryCents), snapshotSha, summaryJson, now,
+        );
+        if (entryMonth === monthUtc) effectiveSnapshotMonthCarryover = row.carryover_cents;
       }
 
-      const mergedNote = safeNote ?? (existing ? existing.policy_note : null);
-      const nextAllMonthsComplete = allMonthsComplete || Boolean(existing?.legacy_all_months_complete === 1);
-      const nextInspectedStamp = verified ? verified.inspectedAtMs : (existing?.legacy_inspected_at_ms ?? null);
-
-      if (!existing) {
-        this.db.prepare(`
-          INSERT INTO openai_budget_policy (
-            account_scope, enabled, monthly_limit_cents, same_month_pending_buffer_cents,
-            auto_recharge_off_confirmed, hard_monthly_limit_confirmed,
-            baseline_mode, legacy_reconciled, legacy_reconciled_month_utc, reconciled_snapshot_month_utc,
-            legacy_carryover_cents, legacy_source_sha256, legacy_budget_sha256,
-            legacy_source_path_sha256, legacy_source_dev, legacy_source_ino,
-            legacy_all_months_complete, legacy_inspected_at_ms,
-            legacy_summary_json, legacy_reconciled_at,
-            allow_stage4_media, policy_note, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          scope,
-          nextEnabled ? 1 : 0,
-          nextLimit,
-          nextPendingBuffer,
-          nextAutoRechargeOff ? 1 : 0,
-          nextHardMonthlyLimit ? 1 : 0,
-          nextBaselineMode,
-          monthUtc,
-          monthUtc,
-          effectiveSnapshotMonthCarryover,
-          snapshotSha,
-          snapshotSha,
-          nextSrcPathSha,
-          nextSrcDev,
-          nextSrcIno,
-          nextAllMonthsComplete ? 1 : 0,
-          nextInspectedStamp,
-          summaryJson,
-          now,
-          nextStage4 ? 1 : 0,
-          mergedNote,
-          now,
-          now,
-        );
-      } else {
-        this.db.prepare(`
-          UPDATE openai_budget_policy
-          SET enabled = ?,
-              monthly_limit_cents = ?,
-              same_month_pending_buffer_cents = ?,
-              auto_recharge_off_confirmed = ?,
-              hard_monthly_limit_confirmed = ?,
-              baseline_mode = ?,
-              legacy_reconciled = 1,
-              legacy_reconciled_month_utc = ?,
-              reconciled_snapshot_month_utc = ?,
-              legacy_carryover_cents = ?,
-              legacy_source_sha256 = ?,
-              legacy_budget_sha256 = ?,
-              legacy_source_path_sha256 = ?,
-              legacy_source_dev = ?,
-              legacy_source_ino = ?,
-              legacy_all_months_complete = ?,
-              legacy_inspected_at_ms = ?,
-              legacy_summary_json = ?,
-              legacy_reconciled_at = ?,
-              allow_stage4_media = ?,
-              policy_note = ?,
-              updated_at = ?
-          WHERE account_scope = ?
-        `).run(
-          nextEnabled ? 1 : 0,
-          nextLimit,
-          nextPendingBuffer,
-          nextAutoRechargeOff ? 1 : 0,
-          nextHardMonthlyLimit ? 1 : 0,
-          nextBaselineMode,
-          monthUtc,
-          monthUtc,
-          effectiveSnapshotMonthCarryover,
-          snapshotSha,
-          snapshotSha,
-          nextSrcPathSha,
-          nextSrcDev,
-          nextSrcIno,
-          nextAllMonthsComplete ? 1 : 0,
-          nextInspectedStamp,
-          summaryJson,
-          now,
-          nextStage4 ? 1 : 0,
-          mergedNote,
-          now,
-          scope,
-        );
-      }
+      this.db.prepare(`
+        INSERT INTO openai_budget_policy (
+          account_scope, enabled, monthly_limit_cents, same_month_pending_buffer_cents,
+          auto_recharge_off_confirmed, hard_monthly_limit_confirmed,
+          baseline_mode, legacy_reconciled, legacy_reconciled_month_utc, reconciled_snapshot_month_utc,
+          legacy_carryover_cents, legacy_source_sha256, legacy_budget_sha256, legacy_source_path_sha256,
+          legacy_all_months_complete, legacy_inspected_at_ms, legacy_summary_json, legacy_reconciled_at,
+          allow_stage4_media, policy_note, created_at, updated_at
+        ) VALUES (
+          $scope, $enabled, $monthlyLimit, $pendingBuffer, $autoRechargeOff, $hardMonthlyLimit,
+          $baselineMode, 1, $monthUtc, $monthUtc, $carryover, $snapshotSha, $snapshotSha, $pathSha,
+          $monthsComplete, $stamp, $summaryJson, $now, 0, $note, $now, $now
+        )
+        ON CONFLICT(account_scope) DO UPDATE SET
+          enabled = excluded.enabled,
+          monthly_limit_cents = excluded.monthly_limit_cents,
+          same_month_pending_buffer_cents = excluded.same_month_pending_buffer_cents,
+          auto_recharge_off_confirmed = excluded.auto_recharge_off_confirmed,
+          hard_monthly_limit_confirmed = excluded.hard_monthly_limit_confirmed,
+          baseline_mode = excluded.baseline_mode,
+          legacy_reconciled = 1,
+          legacy_reconciled_month_utc = excluded.legacy_reconciled_month_utc,
+          reconciled_snapshot_month_utc = excluded.reconciled_snapshot_month_utc,
+          legacy_carryover_cents = excluded.legacy_carryover_cents,
+          legacy_source_sha256 = excluded.legacy_source_sha256,
+          legacy_budget_sha256 = excluded.legacy_budget_sha256,
+          legacy_source_path_sha256 = excluded.legacy_source_path_sha256,
+          legacy_all_months_complete = excluded.legacy_all_months_complete,
+          legacy_inspected_at_ms = excluded.legacy_inspected_at_ms,
+          legacy_summary_json = excluded.legacy_summary_json,
+          legacy_reconciled_at = excluded.legacy_reconciled_at,
+          allow_stage4_media = 0,
+          policy_note = excluded.policy_note,
+          updated_at = excluded.updated_at
+      `).run({
+        scope,
+        ...billing,
+        baselineMode: nextBaselineMode,
+        monthUtc,
+        carryover: effectiveSnapshotMonthCarryover,
+        snapshotSha,
+        pathSha: verified?.sourcePathSha256 ?? pinnedSourceSha ?? null,
+        monthsComplete: Number(allMonthsComplete || existing?.legacy_all_months_complete === 1),
+        stamp: verified?.inspectedAtMs ?? existing?.legacy_inspected_at_ms ?? null,
+        summaryJson,
+        now,
+        note: safeNote ?? existing?.policy_note ?? null,
+      });
 
       return this.getPolicy(scope);
     });
+  }
+
+  _getPolicyForLegacyReconciliation(scope, verified) {
+    const existing = this.db.prepare('SELECT * FROM openai_budget_policy WHERE account_scope = ?').get(scope);
+    const priorStamp = existing?.legacy_inspected_at_ms;
+    if (verified && priorStamp != null && verified.inspectedAtMs <= priorStamp) {
+      throw new OpenAiBudgetError(
+        `Refusing stale or replayed legacy budget summary for "${scope}". Run a fresh inspectLegacyAutopilotBudget.`,
+        { code: 'STALE_LEGACY_SUMMARY_REPLAY', notDispatched: true },
+      );
+    }
+    return existing;
   }
 
   // ---------------------------------------------------------------------------
@@ -3302,7 +2731,7 @@ export class OpenAiBudgetLedger {
     if (literalSecret && typeof literalSecret === 'string' && literalSecret.length >= 4 && utf8View.includes(literalSecret)) {
       return { stored: false, reason: 'literal_secret_detected', raw_sha256: sha256Hex(buf) };
     }
-    if (detectRawPii(utf8View) !== null || containsSecretToken(utf8View)) {
+    if (detectRawPii(utf8View) !== null || containsRawEmail(utf8View) || containsSecretToken(utf8View)) {
       return { stored: false, reason: 'pii_or_secret_token_detected', raw_sha256: sha256Hex(buf) };
     }
 
@@ -3585,110 +3014,30 @@ export class OpenAiBudgetLedger {
   }
 
   getAttempt(selector, { accountScope = null } = {}) {
-    if (typeof selector !== 'string' || !selector.trim()) {
-      return null;
-    }
-    if (!this._hasTable('openai_request_ledger')) return null;
-    const key = selector.trim();
-    const byId = this.db.prepare('SELECT * FROM openai_request_ledger WHERE attempt_id = ?').get(key);
-    const byLogical = this.db.prepare('SELECT * FROM openai_request_ledger WHERE logical_request_id = ?').get(key);
-    if (byId && byLogical && byId.attempt_id !== byLogical.attempt_id) {
-      throw new OpenAiBudgetError(
-        `Ambiguous selector "${sanitizeDiagnosticText(key)}" matches both an attempt_id and a logical_request_id.`,
-        { code: 'AMBIGUOUS_ATTEMPT_SELECTOR' },
-      );
-    }
-    const row = byId ?? byLogical ?? null;
-    if (!row) return null;
-    if (accountScope !== null && accountScope !== undefined) {
-      const scope = assertSafeOpenAiAccountScope(accountScope);
-      if (row.account_scope !== scope) {
-        throw new OpenAiBudgetError(
-          `Attempt "${sanitizeDiagnosticText(key)}" is not accessible under account_scope "${scope}".`,
-          { code: 'ATTEMPT_SCOPE_MISMATCH' },
-        );
-      }
-    }
-    return this._hydrateAttemptRow(row);
-  }
-
-  _assertNoCrossColumnIdCollision(attemptId, logicalRequestId) {
-    if (attemptId === logicalRequestId) {
-      throw new OpenAiValidationError(
-        'attempt_id and logical_request_id must be distinct identifiers.',
-        { code: 'ATTEMPT_LOGICAL_ID_COLLISION' },
-      );
-    }
-    const dupAttempt = this.db.prepare(
-      'SELECT 1 AS hit FROM openai_request_ledger WHERE attempt_id = ? LIMIT 1',
-    ).get(attemptId);
-    if (dupAttempt) {
-      throw new OpenAiBudgetError(
-        `attempt_id "${attemptId}" already exists in openai_request_ledger.`,
-        { code: 'DUPLICATE_ATTEMPT_ID' },
-      );
-    }
-    const attemptMatchesExistingLogical = this.db.prepare(
-      'SELECT 1 AS hit FROM openai_request_ledger WHERE logical_request_id = ? LIMIT 1',
-    ).get(attemptId);
-    if (attemptMatchesExistingLogical) {
-      throw new OpenAiBudgetError(
-        `attempt_id "${attemptId}" collides with an existing logical_request_id.`,
-        { code: 'ATTEMPT_LOGICAL_ID_COLLISION' },
-      );
-    }
-    const logicalMatchesExistingAttempt = this.db.prepare(
-      'SELECT 1 AS hit FROM openai_request_ledger WHERE attempt_id = ? LIMIT 1',
-    ).get(logicalRequestId);
-    if (logicalMatchesExistingAttempt) {
-      throw new OpenAiBudgetError(
-        `logical_request_id "${logicalRequestId}" collides with an existing attempt_id.`,
-        { code: 'ATTEMPT_LOGICAL_ID_COLLISION' },
-      );
-    }
+    const options = { accountScope };
+    return this.getAttemptById(selector, options) ?? this.getAttemptByLogicalId(selector, options);
   }
 
   getActiveFences(accountScope = null) {
-    if (!this._hasTable('openai_request_ledger')) return [];
-    const { selectSql, unconfirmedRejectedWhere } = this._buildCompatLedgerProjection();
-    const fenceWhere = `(status IN ('in_progress', 'pending_recovery') OR ${unconfirmedRejectedWhere})`;
-    if (accountScope !== null && accountScope !== undefined) {
-      const scope = assertSafeOpenAiAccountScope(accountScope);
-      return this.db.prepare(`
-        SELECT ${selectSql}
-        FROM openai_request_ledger
-        WHERE account_scope = ? AND ${fenceWhere}
-        ORDER BY created_at ASC, attempt_id ASC
-      `).all(scope).map(r => this._hydrateAttemptRow(r));
-    }
-    return this.db.prepare(`
-      SELECT ${selectSql}
-      FROM openai_request_ledger
-      WHERE ${fenceWhere}
-      ORDER BY created_at ASC, attempt_id ASC
-    `).all().map(r => this._hydrateAttemptRow(r));
+    const scope = accountScope == null ? null : assertSafeOpenAiAccountScope(accountScope);
+    return this._readSpendRows(scope).map(row => this._hydrateAttemptRow(row));
   }
 
-  _lookupMonthCarryoverInfo(scope, targetMonth, policy) {
+  _lookupMonthCarryoverCents(scope, targetMonth, policy) {
     if (this._hasTable('openai_legacy_carryover')) {
       const row = this.db.prepare(`
         SELECT carryover_cents FROM openai_legacy_carryover
         WHERE account_scope = ? AND month_utc = ?
       `).get(scope, targetMonth);
       if (row && Number.isSafeInteger(row.carryover_cents) && row.carryover_cents >= 0) {
-        return { foundExplicitMonth: true, cents: row.carryover_cents };
+        return row.carryover_cents;
       }
     }
-    if (policy.legacy_reconciled_month_utc === targetMonth) {
-      return { foundExplicitMonth: true, cents: policy.legacy_carryover_cents };
-    }
-    return { foundExplicitMonth: false, cents: 0 };
+    return policy.legacy_reconciled_month_utc === targetMonth ? policy.legacy_carryover_cents : 0;
   }
 
   /**
-   * Compute monthly reservation/spend summary for an account_scope and monthUtc.
-   * Retains `reserved_cents` from ANY prior-month `in_progress`, `pending_recovery`,
-   * unverified `cleanup_required`, or unconfirmed `rejected` hold (`P0-13`)!
+   * Sum realized spend and record older unresolved attempts for reconciliation.
    */
   getMonthlySummary({ accountScope = 'openai-default', monthUtc = currentMonthUtc(this._nowDate()) } = {}) {
     const scope = assertSafeOpenAiAccountScope(accountScope);
@@ -3701,52 +3050,9 @@ export class OpenAiBudgetLedger {
     const sameMonthPendingBufferCents = isValidSameMonthPendingBuffer(policy.same_month_pending_buffer_cents)
       ? policy.same_month_pending_buffer_cents
       : 0;
-    const { cents: legacyCarryoverCents } = this._lookupMonthCarryoverInfo(scope, targetMonth, policy);
+    const legacyCarryoverCents = this._lookupMonthCarryoverCents(scope, targetMonth, policy);
+    const relevantRows = this._readSpendRows(scope, targetMonth);
 
-    if (!this._hasTable('openai_request_ledger')) {
-      return {
-        account_scope: scope,
-        month_utc: targetMonth,
-        enabled: policy.enabled,
-        legacy_reconciled: policy.legacy_reconciled,
-        monthly_limit_cents: cappedMonthlyLimitCents,
-        same_month_pending_buffer_cents: sameMonthPendingBufferCents,
-        legacy_carryover_cents: legacyCarryoverCents,
-        prior_months_unresolved_reserved_cents: 0,
-        cross_month_fenced_cents: 0,
-        same_month_active_reserved_cents: 0,
-        same_month_pending_recovery_cents: 0,
-        same_month_unconfirmed_failure_reserved_cents: 0,
-        same_month_known_usage_micros: 0,
-        same_month_known_usage_cents_ceiling: 0,
-        same_month_posted_billed_cents: 0,
-        current_month_committed_cents: 0,
-        effective_committed_cents: legacyCarryoverCents,
-        remaining_cents: Math.max(0, cappedMonthlyLimitCents - legacyCarryoverCents),
-        fenced: false,
-        active_attempt_count: 0,
-        blocking_attempt_ids: [],
-        fencing_attempts: [],
-        archived_prior_month_timeouts: [],
-        status_counts: Object.create(null),
-      };
-    }
-
-    const { selectSql, unconfirmedRejectedWhere } = this._buildCompatLedgerProjection();
-    // Query targetMonth rows plus prior-month unresolved/timeout rows (auto-archived without locking out the new month).
-    const relevantRows = this.db.prepare(`
-      SELECT ${selectSql}
-      FROM openai_request_ledger
-      WHERE account_scope = ?
-        AND (
-          month_utc = ?
-          OR status IN ('in_progress', 'pending_recovery')
-          OR ${unconfirmedRejectedWhere}
-        )
-      ORDER BY created_at ASC, attempt_id ASC
-    `).all(scope, targetMonth);
-
-    const priorMonthsUnresolvedCents = 0;
     let sameMonthActiveReservedCents = 0;
     let sameMonthPendingRecoveryCents = 0;
     let sameMonthUnconfirmedFailureCents = 0;
@@ -3903,8 +3209,6 @@ export class OpenAiBudgetLedger {
       currentMonthCommittedCents;
     // Slimmed local budget policy: never globally lock out the entire account on a timeout or cross-month hold;
     // duplicate retries remain blocked per-request via DUPLICATE_LOGICAL_REQUEST and DUPLICATE_PENDING_PAYLOAD.
-    const blockingAttemptIds = [];
-
     return {
       account_scope: scope,
       month_utc: targetMonth,
@@ -3913,8 +3217,8 @@ export class OpenAiBudgetLedger {
       monthly_limit_cents: cappedMonthlyLimitCents,
       same_month_pending_buffer_cents: sameMonthPendingBufferCents,
       legacy_carryover_cents: legacyCarryoverCents,
-      prior_months_unresolved_reserved_cents: priorMonthsUnresolvedCents,
-      cross_month_fenced_cents: priorMonthsUnresolvedCents,
+      prior_months_unresolved_reserved_cents: 0,
+      cross_month_fenced_cents: 0,
       same_month_active_reserved_cents: sameMonthActiveReservedCents,
       same_month_pending_recovery_cents: sameMonthPendingRecoveryCents,
       same_month_unconfirmed_failure_reserved_cents: sameMonthUnconfirmedFailureCents,
@@ -3926,7 +3230,7 @@ export class OpenAiBudgetLedger {
       remaining_cents: Math.max(0, cappedMonthlyLimitCents - effectiveCommittedCents),
       fenced: false,
       active_attempt_count: fencingAttempts.length,
-      blocking_attempt_ids: blockingAttemptIds,
+      blocking_attempt_ids: [],
       fencing_attempts: fencingAttempts,
       archived_prior_month_timeouts: archivedPriorMonthTimeouts,
       status_counts: statusCounts,
@@ -4002,8 +3306,6 @@ export class OpenAiBudgetLedger {
         }
         return this._hydrateAttemptRow(existing);
       }
-      this._assertNoCrossColumnIdCollision(attemptId, cleanLogicalId);
-
       this.db.prepare(`
         INSERT INTO openai_request_ledger (
           attempt_id, logical_request_id, account_scope, month_utc,
@@ -4294,8 +3596,6 @@ export class OpenAiBudgetLedger {
         ? lockedLogicalIds
         : (Array.isArray(batchManifest?.locked_logical_ids) ? batchManifest.locked_logical_ids : null);
       this._checkLockedLogicalIdCollisionsInTx(scope, cleanLogicalId, effectiveLockedIds);
-
-      this._assertNoCrossColumnIdCollision(resolvedAttemptId, cleanLogicalId);
 
       // 3. P1-36: Enforce budget policy enablement, billing controls,
       // AND local credential compatibility BEFORE registering in the canonical registry!
@@ -5978,91 +5278,46 @@ export function openOpenAiBudgetLedger(dbOrPath = ':memory:', options = {}) {
   return new OpenAiBudgetLedger(dbOrPath, options);
 }
 
-function extractSqliteMainFileFromDbOrTarget(dbOrLedger) {
+function destinationMainFile(dbOrLedger) {
   if (typeof dbOrLedger === 'string') {
-    const trimmed = dbOrLedger.trim();
-    if (!trimmed) {
-      throw new OpenAiValidationError('dbOrLedger path must be a nonempty string.');
-    }
-    if (trimmed === ':memory:') {
-      return { isMemory: true, mainFile: '' };
-    }
-    const norm = normalizeFilesystemPathInput(trimmed);
-    if (!norm) {
-      throw new OpenAiBudgetError('Unverifiable destination SQLite path.', {
-        code: 'UNVERIFIABLE_SQLITE_IDENTITY',
-        notDispatched: true,
-      });
-    }
-    return { isMemory: false, mainFile: norm };
+    if (dbOrLedger.trim() === ':memory:') return '';
+    const file = normalizeFilesystemPathInput(dbOrLedger);
+    if (file) return file;
+    throw new OpenAiValidationError('dbOrLedger must be a valid SQLite file path.');
   }
-
-  if (dbOrLedger instanceof OpenAiBudgetLedger) {
-    return {
-      isMemory: dbOrLedger.isMemoryDatabase(),
-      mainFile: dbOrLedger._mainFile,
-    };
+  if (dbOrLedger instanceof OpenAiBudgetLedger) return dbOrLedger._mainFile;
+  if (dbOrLedger instanceof DatabaseSync) return queryMainFileFromDatabaseSync(dbOrLedger);
+  if (dbOrLedger?.db instanceof DatabaseSync) {
+    const file = queryMainFileFromDatabaseSync(dbOrLedger.db);
+    assertBorrowedPathHint(file, dbOrLedger.dbPath);
+    return file;
   }
-
-  if (dbOrLedger instanceof DatabaseSync) {
-    const mainFile = queryMainFileFromDatabaseSync(dbOrLedger);
-    return { isMemory: mainFile === '', mainFile };
-  }
-
-  if (dbOrLedger && typeof dbOrLedger === 'object' && dbOrLedger.db instanceof DatabaseSync) {
-    const mainFile = queryMainFileFromDatabaseSync(dbOrLedger.db);
-    const hint = typeof dbOrLedger.dbPath === 'string' ? dbOrLedger.dbPath.trim() : '';
-    if (mainFile === '' && hint && hint !== ':memory:' && hint !== ':borrowed:') {
-      throw new OpenAiPolicyError(
-        'Destination store wraps an in-memory SQLite connection while claiming a file dbPath.',
-        { code: 'IN_MEMORY_LEDGER_FORBIDDEN_ON_LIVE', notDispatched: true },
-      );
-    }
-    return { isMemory: mainFile === '', mainFile };
-  }
-
   throw new OpenAiValidationError(
     'dbOrLedger must be a file path string, ":memory:", OpenAiBudgetLedger, DatabaseSync, or SelectionStore.',
   );
 }
 
 /**
- * Reconcile an inspected legacy budget summary (or legacy DB path) into a target store/DB/ledger.
- * Checks physical file-identity collision against destination ledger BEFORE opening any writable store/ledger or running DDL.
+ * Reconcile an inspected legacy budget or path into the ledger.
+ * Check the source and destination before opening a writable database.
  */
 export function reconcileLegacyBudgetIntoStore(dbOrLedger, legacySummaryOrPath, options = {}) {
-  const destInfo = extractSqliteMainFileFromDbOrTarget(dbOrLedger);
-  let srcPath = null;
-  if (typeof legacySummaryOrPath === 'string') {
-    srcPath = normalizeFilesystemPathInput(legacySummaryOrPath);
-    if (!srcPath) {
-      throw new OpenAiValidationError('legacySqlitePath must be a valid filesystem path.');
-    }
-  } else if (legacySummaryOrPath && typeof legacySummaryOrPath === 'object' && !Array.isArray(legacySummaryOrPath)) {
-    const verified = legacySummaryOrPath?._verifiedMeta ?? null;
-    srcPath = verified ? verified.canonicalRealPath : null;
-  } else {
+  const destination = destinationMainFile(dbOrLedger);
+  const fromPath = typeof legacySummaryOrPath === 'string';
+  if (!fromPath && (!legacySummaryOrPath || typeof legacySummaryOrPath !== 'object' || Array.isArray(legacySummaryOrPath))) {
     throw new OpenAiValidationError('legacySummaryOrPath must be a file path string or inspected summary object.');
   }
-
-  if (srcPath) {
-    if (!destInfo.isMemory) {
-      if (!destInfo.mainFile) {
-        throw new OpenAiBudgetError(
-          'Cannot verify destination SQLite file identity before legacy reconciliation.',
-          { code: 'UNVERIFIABLE_SQLITE_IDENTITY', notDispatched: true },
-        );
-      }
-      if (areSamePhysicalSqliteFile(srcPath, destInfo.mainFile)) {
-        throw new OpenAiBudgetError(
-          'Legacy budget SQLite source and destination ledger resolve to the same physical file.',
-          { code: 'LEGACY_SOURCE_DESTINATION_COLLISION', notDispatched: true },
-        );
-      }
-    }
+  const source = fromPath
+    ? legacySummaryOrPath
+    : inspectedLegacySources.get(legacySummaryOrPath)?.canonicalRealPath;
+  if (areSamePhysicalSqliteFile(source, destination)) {
+    throw new OpenAiBudgetError(
+      'Legacy budget SQLite source and destination ledger resolve to the same file.',
+      { code: 'LEGACY_SOURCE_DESTINATION_COLLISION', notDispatched: true },
+    );
   }
 
-  const summary = typeof legacySummaryOrPath === 'string'
+  const summary = fromPath
     ? inspectLegacyAutopilotBudget(legacySummaryOrPath, { monthUtc: options.monthUtc })
     : legacySummaryOrPath;
 
