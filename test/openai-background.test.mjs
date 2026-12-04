@@ -560,6 +560,29 @@ test('a bound cancelled GET with empty or zero token usage settles only when no 
   }
 });
 
+test('cancelled receipts with generated output keep their charge unresolved until usage is known', async t => {
+  const receipts = {
+    text: { output_text: 'Partial answer.' },
+    zeroMeters: { output_text: 'Partial answer.', usage: { input_tokens: 0, output_tokens: 0 } },
+    message: { output: [{ type: 'message', content: [{ type: 'output_text', text: 'Partial answer.' }] }] },
+    reasoning: { output: [{ type: 'reasoning', summary: [{ type: 'summary_text', text: 'Partial reasoning.' }] }] },
+    tool: { output: [{ type: 'function_call', name: 'lookup', arguments: '{}' }] },
+  };
+  const settled = {};
+  for (const [kind, receipt] of Object.entries(receipts)) {
+    const id = 'resp_partial_' + kind;
+    const client = makeClient(t, path => Response.json(path === '/v1/responses'
+      ? payload(id, 'queued')
+      : { ...payload(id, 'cancelled'), ...receipt }));
+    const attempt = await client.createResponse({ input: 'Begin a fixture.' }, { waitForCompletion: false });
+    await client.cancelResponse(attempt.attempt_id);
+    const saved = client.ledger.getAttemptById(attempt.attempt_id);
+    settled[kind] = [saved.status, saved.confirmed_zero_charge, saved.usage_cost_micros];
+  }
+  const pending = ['pending_recovery', false, null];
+  assert.deepEqual(settled, { text: pending, zeroMeters: pending, message: pending, reasoning: pending, tool: pending });
+});
+
 test('an in-flight poll reuses concurrent cancellation settlement', async t => {
   const id = 'resp_concurrent_fixture';
   const enteredGet = Promise.withResolvers();

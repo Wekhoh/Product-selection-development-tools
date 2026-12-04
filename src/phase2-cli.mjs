@@ -1382,6 +1382,7 @@ export async function runPhase2Cli(
           throw new Phase2CliError('--max-figures 必须为正整数。');
         }
         let fetched;
+        const observedAt = new Date().toISOString();
         try {
           fetched = await fetchPublicUsDesignPatentDrawings(patentId, {
             outputDir: outDir,
@@ -1389,7 +1390,7 @@ export async function runPhase2Cli(
           });
         } catch (error) {
           if (!error.view_gaps?.includes('official_patent_views')) throw error;
-          const gap = { ok: false, command, patent_id: error.patent_id, canonical_id: error.canonical_id,
+          const gap = { ok: false, command, observed_at: observedAt, patent_id: error.patent_id, canonical_id: error.canonical_id,
             patent_url: error.patent_url, legal_status_hint: error.legal_status_hint, drawing_set_complete: false,
             figure_count: 0, figure_urls: [], figure_sha256s: [], saved_files: [], view_gaps: error.view_gaps };
           const json = `${stringifyCliJson(gap)}\n`;
@@ -1401,6 +1402,7 @@ export async function runPhase2Cli(
         const manifestOut = {
           ok: true,
           command,
+          observed_at: observedAt,
           patent_id: fetched.patent_id,
           canonical_id: fetched.canonical_id,
           patent_url: fetched.patent_url,
@@ -1722,6 +1724,7 @@ export async function runPhase2Cli(
           catalogItemRaw: spec.catalogItemRaw ?? spec.catalog_item ?? spec.catalogItem ?? null,
           feesEstimateRaw: spec.feesEstimateRaw ?? spec.fees_estimate ?? spec.feesEstimate ?? null,
           restrictionsRaw: spec.restrictionsRaw ?? spec.listings_restrictions ?? spec.listingsRestrictions ?? null,
+          conditionType: spec.conditionType,
           sellerSpriteCachedRow: spec.sellerSpriteCachedRow ?? spec.seller_sprite_pkg ?? spec.sellerSpritePkg ?? null,
           price_usd: spec.price_usd ?? spec.priceUsd ?? null,
           expected_package_quantity: spec.expected_package_quantity ?? spec.expectedPackageQuantity ?? null,

@@ -20,6 +20,31 @@ export function calendarDayDiff(laterCal, earlierCal) {
   return Math.round((Date.parse(`${laterCal}T00:00:00Z`) - Date.parse(`${earlierCal}T00:00:00Z`)) / 86_400_000);
 }
 
+/** The card owns the observation window. A receipt can supply a range or only its cutoff. */
+export function trailing30DayWindow(cardDay) {
+  const end = toUsSiteCalendarDate(cardDay);
+  if (!end) return null;
+  const start = new Date(Date.parse(end) - 29 * 86_400_000).toISOString().slice(0, 10);
+  return { start, end, period: `${start}/${end}`, includes(first, last = first) {
+    const from = toUsSiteCalendarDate(first), through = toUsSiteCalendarDate(last);
+    return from !== null && through !== null && start <= from && from <= through && through <= end;
+  } };
+}
+
+export function calendarMonthWindow(value) {
+  const key = String(value ?? '').replace(/^(\d{4})-(\d{2})$/, '$1$2');
+  if (!/^\d{4}(0[1-9]|1[0-2])$/.test(key)) return null;
+  const start = `${key.slice(0, 4)}-${key.slice(4)}-01`;
+  const end = new Date(Date.UTC(Number(key.slice(0, 4)), Number(key.slice(4)), 0)).toISOString().slice(0, 10);
+  return { start, end, period: `${start}/${end}`, key };
+}
+
+/** Return all observations at the newest known date; each domain resolves its own same-day ties. */
+export function latestObservations(rows, dateOf) {
+  const byDate = Map.groupBy(rows, row => dateOf(row) ?? '');
+  return byDate.get([...byDate.keys()].sort().at(-1)) ?? [];
+}
+
 /** Bind timestamped observations to a batch interval and date-only receipts to their recorded calendar day. */
 export function selectionObservationWindow({ startedAt = null, completedAt = null, now } = {}) {
   if (![now, startedAt, completedAt].filter(value => value !== null).every(validEvidenceDate) || !validEvidenceDate(now)) {

@@ -10,25 +10,44 @@ export function resolveReceiptFile(baseDir, file) {
   return resolve(baseDir, file);
 }
 
-function bindRestrictionsAsin(body, ...ids) {
-  if (!Array.isArray(body?.restrictions)) return body;
-  const asins = new Set([...ids, body.asin].filter(Boolean).map(value => String(value).trim().toUpperCase()));
-  if (asins.size > 1) throw new TypeError('Conflicting ASINs in SP-API listingsRestrictions receipt.');
-  return asins.size ? { ...body, asin: [...asins][0] } : body;
+export function coversNewListingCondition(condition) {
+  return !String(condition ?? '').trim() || /^(?:new|new_new)$/i.test(String(condition).trim());
 }
 
-function markdownResponse(text, wrapperAsin) {
+export function listingRestrictionRequestScope(request) {
+  const params = request?.params ?? request;
+  const parameters = params?.parameters ?? params;
+  const query = parameters?.query ?? parameters;
+  return { asin: query?.asin ?? parameters?.asin ?? params?.asin,
+    conditionType: query?.conditionType ?? parameters?.conditionType ?? params?.conditionType };
+}
+
+function bindRestrictionsScope(body, ...wrappers) {
+  if (!Array.isArray(body?.restrictions) && !Array.isArray(body?.listings_restrictions)) return body;
+  const scopes = [body, ...wrappers].filter(Boolean).flatMap(scope =>
+    scope.request ? [scope, listingRestrictionRequestScope(scope.request)] : [scope]);
+  const asins = new Set(scopes.map(scope => scope.asin).filter(Boolean).map(value => String(value).trim().toUpperCase()));
+  if (asins.size > 1) throw new TypeError('Conflicting ASINs in SP-API listingsRestrictions receipt.');
+  const conditions = scopes.map(scope => scope.conditionType).filter(Boolean);
+  const conditionType = conditions.find(value => !coversNewListingCondition(value)) ?? conditions[0];
+  return { ...body, ...(asins.size ? { asin: [...asins][0] } : {}), ...(conditionType ? { conditionType } : {}) };
+}
+
+function markdownResponse(text, wrapper) {
   const section = /^### Response Body\s*```json\s*([\s\S]*?)```[ \t]*\r?$/m.exec(text);
   if (!section) return null;
-  const requested = /[?&]asin=([A-Z0-9]{10})\b/i.exec(text.slice(0, section.index))?.[1];
-  return bindRestrictionsAsin(JSON.parse(section[1]), wrapperAsin, requested);
+  const request = text.slice(0, section.index);
+  return bindRestrictionsScope(JSON.parse(section[1]), wrapper, {
+    asin: /[?&]asin=([A-Z0-9]{10})\b/i.exec(request)?.[1],
+    conditionType: /[?&]conditionType=([\w-]+)/i.exec(request)?.[1],
+  });
 }
 
 function wrappedMarkdown(payload) {
   const blocks = Array.isArray(payload) ? payload : payload?.content;
   if (Array.isArray(blocks)) {
     for (const block of blocks) {
-      const body = typeof block?.text === 'string' ? markdownResponse(block.text, payload.asin) : null;
+      const body = typeof block?.text === 'string' ? markdownResponse(block.text, payload) : null;
       if (body !== null) return body;
     }
   }
@@ -155,9 +174,9 @@ export function unwrapMcpEnvelope(rawPayload) {
   const body = wrappedMarkdown(rawPayload);
   if (body !== null) return body;
   if (rawPayload.structuredContent?.data !== undefined) {
-    return bindRestrictionsAsin(rawPayload.structuredContent.data, rawPayload.asin, rawPayload.structuredContent.asin);
+    return bindRestrictionsScope(rawPayload.structuredContent.data, rawPayload, rawPayload.structuredContent);
   }
-  if (rawPayload.data !== undefined && typeof rawPayload.data === 'object') return bindRestrictionsAsin(rawPayload.data, rawPayload.asin);
+  if (rawPayload.data !== undefined && typeof rawPayload.data === 'object') return bindRestrictionsScope(rawPayload.data, rawPayload);
   const blocks = Array.isArray(rawPayload) && rawPayload.some(block => block?.type === 'text') ? rawPayload : rawPayload.content;
   if (Array.isArray(blocks)) {
     for (const block of blocks) {
@@ -168,15 +187,15 @@ export function unwrapMcpEnvelope(rawPayload) {
           try { parsed = JSON.parse(s); } catch { continue; }
           if (hasEnvelopeFailureMarkers(parsed)) return null;
           if (parsed?.data !== undefined && typeof parsed.data === 'object') {
-            return hasEnvelopeFailureMarkers(parsed.data) ? null : bindRestrictionsAsin(parsed.data, parsed.asin, rawPayload.asin);
+            return hasEnvelopeFailureMarkers(parsed.data) ? null : bindRestrictionsScope(parsed.data, parsed, rawPayload);
           }
-          return bindRestrictionsAsin(parsed, rawPayload.asin);
+          return bindRestrictionsScope(parsed, rawPayload);
         }
       }
     }
     if (Array.isArray(rawPayload)) return null;
   }
-  return rawPayload;
+  return bindRestrictionsScope(rawPayload);
 }
 
 export function isFailedUnwrappedBody(unwrapped) {

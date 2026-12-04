@@ -369,6 +369,14 @@ export function parseSingleUnitUsdCoupon(rawCoupon) {
   return { type: 'none', pct: null, usd: null };
 }
 
+function couponCampaignTerms(raw) {
+  const terms = {};
+  for (const key of ['coupon_campaign_units', 'coupon_redemption_share', 'include_coupon_campaign_flat']) {
+    if (raw[key] != null) terms[key] = raw[key];
+  }
+  return terms;
+}
+
 // Keep the source discount components so the scenario ledger can price the same checkout.
 export function listingDiscountTerms(raw) {
   const amount = [raw?.ongoing_coupon_usd, raw?.coupon_usd].find(value => finite(value) && value > 0);
@@ -378,9 +386,7 @@ export function listingDiscountTerms(raw) {
   if (amount || token?.usd) terms.ongoing_coupon_usd = amount ?? token.usd;
   if (percent || token?.pct) terms.ongoing_coupon_pct = percent ?? token.pct;
   if (terms.ongoing_coupon_usd || terms.ongoing_coupon_pct) {
-    for (const key of ['coupon_campaign_units', 'coupon_redemption_share', 'include_coupon_campaign_flat']) {
-      if (raw[key] != null) terms[key] = raw[key];
-    }
+    Object.assign(terms, couponCampaignTerms(raw));
   }
   if (finite(raw?.prime_exclusive_discount_usd) && raw.prime_exclusive_discount_usd > 0) {
     terms.prime_exclusive_discount_usd = raw.prime_exclusive_discount_usd;
@@ -550,6 +556,40 @@ export function splitSearchPageSubForms(rawItems = [], subFormDefinitions = []) 
 
 const DEFAULT_NEWCOMER_MAX_AGE_DAYS = BUSINESS_THRESHOLDS.newcomer_max_age_days;
 const DEFAULT_HEAVY_COUPON_THRESHOLD = BUSINESS_THRESHOLDS.heavy_single_coupon_pct_threshold;
+
+// Keep the historical list and its payable price together for the FBA fee tier.
+// Keepa returns a list-price median even when it did not receive a coupon series.
+export function resolveRegularBandOffer(regularListPrice, keepaFacts, listing = {}, heavyCouponThreshold = DEFAULT_HEAVY_COUPON_THRESHOLD) {
+  if (!finite(regularListPrice) || regularListPrice <= 0) return null;
+  const regular = { list_price_usd: regularListPrice, net_effective_price_usd: regularListPrice };
+  const terms = listingDiscountTerms(listing);
+  const projected = resolveListingNetPrice({ list_price_usd: regularListPrice, ...terms });
+  const realized = keepaFacts?.window_90d?.realized_net_median_usd ?? keepaFacts?.realized_net_90d_median_usd;
+  const hasCouponHistory = ['routine_under_20pct', 'heavy_ge_20pct'].includes(keepaFacts?.coupon_status);
+  if (finite(realized) && realized > 0 && (realized < regularListPrice || hasCouponHistory)) {
+    const discount = round(regularListPrice - realized, 2);
+    if (discount <= 0 || round(discount / regularListPrice, 6) >= heavyCouponThreshold) return regular;
+    if (projected.net_price_usd === realized) return { ...regular, ...terms, net_effective_price_usd: realized };
+    // A different historical coupon still pays the fee on its original gross price.
+    return { ...regular, ...couponCampaignTerms(listing), ongoing_coupon_usd: discount, net_effective_price_usd: realized };
+  }
+  const checkout = resolveListingNetPrice(listing);
+  // A receipt can explicitly show the same payable price as the Keepa series.
+  // Retain the gross price and its coupon when together they reproduce that checkout.
+  const observedCheckout = [listing.net_effective_price_usd, listing.net_price_usd, listing.price_usd,
+    listing.price, listing.buyboxPrice, listing.promo_price_usd].includes(regularListPrice);
+  if (observedCheckout && checkout.net_price_usd === regularListPrice && checkout.list_price_usd > regularListPrice &&
+      (terms.ongoing_coupon_usd || terms.ongoing_coupon_pct)) {
+    const spot = { list_price_usd: checkout.list_price_usd, ...terms };
+    const discounted = resolveListingNetPrice(spot);
+    if (discounted.net_price_usd === regularListPrice && discounted.single_coupon_fraction < heavyCouponThreshold) {
+      return { ...spot, net_effective_price_usd: regularListPrice };
+    }
+  }
+  if (!projected.valid || projected.single_coupon_fraction <= 0 || projected.single_coupon_fraction >= heavyCouponThreshold ||
+      checkout.single_coupon_fraction >= heavyCouponThreshold) return regular;
+  return { ...regular, ...terms, net_effective_price_usd: projected.net_price_usd };
+}
 
 function historicalPrices(raw) {
   return ['keepa_90d_median_usd', 'historical_regular_price_usd']
@@ -722,6 +762,7 @@ function inspectRowKeepaEvidence(raw, asOfDate) {
     : null;
 
   return {
+    facts,
     hasKeepaPayload: Boolean(hasRawSeries || candidateFacts || explicitHasTimestamps !== null || isPackageOnly || hasUndatedOnlyMedian),
     keepaAsinMismatch,
     isUndatedKeepa,
@@ -779,13 +820,8 @@ export function resolveHolidayPromoReference(raw, netPrice, {
     return historicalPrices(raw)[0] ?? null;
   }
   const priceRes = resolveListingNetPrice(raw);
-  const hasExplicitCouponToken =
-    (finite(raw?.ongoing_coupon_usd) && raw.ongoing_coupon_usd > 0) ||
-    (finite(raw?.coupon_usd) && raw.coupon_usd > 0) ||
-    (finite(raw?.ongoing_coupon_pct) && raw.ongoing_coupon_pct > 0) ||
-    (finite(raw?.coupon_pct) && raw.coupon_pct > 0) ||
-    (raw?.coupon !== undefined && parseSingleUnitUsdCoupon(raw.coupon).type !== 'none');
-  const isRoutineSmallCoupon = hasExplicitCouponToken &&
+  const terms = listingDiscountTerms(raw);
+  const isRoutineSmallCoupon = (terms.ongoing_coupon_usd || terms.ongoing_coupon_pct) &&
     priceRes.valid &&
     priceRes.discount_fraction > 0 &&
     priceRes.discount_fraction < heavy_coupon_threshold;
@@ -1253,6 +1289,9 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         ...listingDiscountTerms(raw),
         ...(regularReference ? { regular_price_reference: regularReference } : {}),
         ...(steadyKeepaRef ? { keepa_steady_reference: steadyKeepaRef } : {}),
+        ...(!isNewcomerR59 && isDated90dVerified && datedSteadyKeepaRef ? {
+          band_offer: resolveRegularBandOffer(datedSteadyKeepaRef.price_usd, keepaInfo.facts, raw, heavy_coupon_threshold),
+        } : {}),
         keepa_dated_90d_verified: isDated90dVerified,
         keepa_steady_provenance: keepaSteadyProvenance,
         ...(isDated90dVerified ? { keepa_steady_verified: true } : {}),
@@ -1388,7 +1427,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       if (entry.steadyKeepaRef && (!requireDatedKeepa || entry.cand.keepa_dated_90d_verified === true)) {
         historicalPeers.push({
           asin: entry.cand.asin,
-          net_price_usd: entry.steadyKeepaRef.price_usd,
+          net_price_usd: entry.cand.band_offer?.net_effective_price_usd ?? entry.steadyKeepaRef.price_usd,
           monthly_units: entry.cand.monthly_units,
           source: entry.steadyKeepaRef.source,
         });
@@ -1416,22 +1455,13 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
     !primaryBucket(c);
 
   const singleCouponFractionOf = c => c.single_coupon_fraction ?? c.discount_fraction;
-
-  const resolveEffectiveRegularBandPrice = c => {
-    if (c.keepa_dated_90d_verified && c.keepa_steady_reference?.dated_verified) {
-      const regularPrice = c.keepa_steady_reference.price_usd;
-      if (regularPrice === c.list_price_usd && (c.ongoing_coupon_usd || c.ongoing_coupon_pct) &&
-          singleCouponFractionOf(c) < heavy_coupon_threshold) {
-        return c.net_price_usd;
-      }
-      return regularPrice;
-    }
-    if (c.regular_price_reference) return c.regular_price_reference.price_usd;
-    if (singleCouponFractionOf(c) >= heavy_coupon_threshold && c.keepa_steady_reference) {
-      return c.keepa_steady_reference.price_usd;
-    }
-    return c.net_price_usd;
-  };
+  function rowAtBandPrice(row, fallbackPrice = row.net_price_usd) {
+    const terms = !row.band_offer && fallbackPrice === row.net_price_usd && singleCouponFractionOf(row) < heavy_coupon_threshold
+      ? listingDiscountTerms(row) : {};
+    const offer = row.band_offer ?? { net_effective_price_usd: fallbackPrice,
+      ...(Object.keys(terms).length ? { list_price_usd: row.list_price_usd, ...terms } : {}) };
+    return { ...row, observed_checkout_net_price_usd: row.net_price_usd, net_price_usd: offer.net_effective_price_usd, band_offer: offer };
+  }
 
   for (const item of candidates) {
     const isAiNewcomerBucket = Boolean(
@@ -1568,13 +1598,13 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       continue;
     }
 
+    const pricedRow = rowAtBandPrice(item, item.regular_price_reference?.price_usd ??
+      (itemSingleCouponFrac >= heavy_coupon_threshold ? item.keepa_steady_reference?.price_usd : undefined));
     const adjustedRow = {
-      ...item,
-      observed_checkout_net_price_usd: item.net_price_usd,
-      net_price_usd: resolveEffectiveRegularBandPrice(item),
+      ...pricedRow,
       ...(hasEventPromoDrop || itemSingleCouponFrac >= heavy_coupon_threshold ? {
         advisory_promo_indicator: true,
-        advisory_promo_note_zh: `当前单券折扣 ≥${Math.round(heavy_coupon_threshold * 100)}%，已采用 Keepa 平时稳态价 $${resolveEffectiveRegularBandPrice(item)} 计入主价位带`,
+        advisory_promo_note_zh: `当前单券折扣 ≥${Math.round(heavy_coupon_threshold * 100)}%，已采用 Keepa 平时稳态价 $${pricedRow.net_price_usd} 计入主价位带`,
       } : {}),
     };
 
@@ -1686,10 +1716,8 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         : '临时参考价位带（老品波动观察期·暂取≤90天新品常规价）';
     }
     mainstreamPool = (keepaBacked.length > 0 ? keepaBacked : newcomerCandidates).map(c => ({
-      ...c,
-      net_price_usd: (singleCouponFractionOf(c) >= heavy_coupon_threshold && c.keepa_dated_90d_verified === true && c.keepa_steady_reference)
-        ? c.keepa_steady_reference.price_usd
-        : c.net_price_usd,
+      ...rowAtBandPrice(c, singleCouponFractionOf(c) >= heavy_coupon_threshold && c.keepa_dated_90d_verified
+        ? c.keepa_steady_reference?.price_usd : undefined),
       ...(allUnder90dBlueOcean ? { blue_ocean_under_90d_reference: true } : {}),
       ...(conditionalPostCouponObservation ? { conditional_post_coupon_observation: true } : {}),
     }));

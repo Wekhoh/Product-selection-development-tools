@@ -961,7 +961,7 @@ test('missing category returns leave the estimate pending and allow the next cla
   });
 });
 
-test('keepa-observed niche with fewer than two steady peers parks in pending_evidence while missing keepa still pauses at price_band', async () => {
+test('Keepa coverage parks every fully inspected niche without a price band and releases the next card', async () => {
   await withTempDirAsync('selection-unsteady-niche-', async dir => {
     const store = openSelectionStore(':memory:');
     try {
@@ -971,37 +971,66 @@ test('keepa-observed niche with fewer than two steady peers parks in pending_evi
           { asin: 'B0NEWPEER1', price: 54.99, monthlySales: 30, availableDate: '2026-11-04', title: 'Recent newcomer peer' },
         ],
       });
-      delete unsteady.sp_api_calibration_inputs;
-      unsteady.quotes_1688 = [];
-      const missingKeepa = structuredClone(unsteady);
+      const low = investigation(store, dir, 'low-volume', {
+        items: [{ asin: 'B0SLOW0001', price: 49.99, monthlySales: 8, availableDate: '2023-01-01' }],
+      });
+      const unmatched = investigation(store, dir, 'no-matched-peers', {
+        items: [{ asin: 'B0OTHER001', price: 49.99, monthlySales: 120 }], excluded: ['B0OTHER001'],
+      });
+      for (const entry of [low, unmatched, unsteady]) {
+        delete entry.sp_api_calibration_inputs;
+        entry.quotes_1688 = [];
+      }
+      const missingKeepa = structuredClone(low);
       missingKeepa.raw_receipt_files = missingKeepa.raw_receipt_files.filter(name => !name.startsWith('keepa-'));
       const next = investigation(store, dir, 'next-steady-card');
-      for (const [index, entry] of [unsteady, next].entries()) {
+      const investigations = {};
+      for (const [index, entry] of [low, unmatched, unsteady, next].entries()) {
         const id = entry.form.form_id;
+        investigations[id] = entry;
         store.reservoir.upsertReservoirItem({ wave_id: 'existing-wave', lead_id: id, form_id: id, synonym_cluster_key: id,
           source_channel: 'keyword_library', primary_direction: 1, physical_spec: physical, canonical_label: id, potential_rank: index + 1 });
       }
       const paused = await runSelectionAgentLoop({ store, profile: loadR59Profile(), asOfDate: day, batchId: 'unsteady-niche',
         limit: 1, reportDir: join(dir, 'report'), receiptStoreDir: dir, specBaseDir: dir,
-        testHooks: { allowTestDoubleReceipt: true }, manifest: { investigations: { 'unsteady-growth': missingKeepa, 'next-steady-card': next } } });
+        testHooks: { allowTestDoubleReceipt: true }, manifest: { investigations: { ...investigations, 'low-volume': missingKeepa } } });
       assert.equal(paused.status, 'paused');
       assert.equal(paused.checkpoint?.step_id, 'price_band');
 
       const dispatches = [];
       const result = await runSelectionAgentLoop({ store, profile: loadR59Profile(), asOfDate: day, batchId: 'unsteady-niche',
         takeover: true, limit: 1, reportDir: join(dir, 'report'), receiptStoreDir: dir, specBaseDir: dir,
-        testHooks: { allowTestDoubleReceipt: true }, manifest: { investigations: { 'unsteady-growth': unsteady, 'next-steady-card': next } },
+        testHooks: { allowTestDoubleReceipt: true }, manifest: { investigations },
         providers: {
           step5: ({ form }) => { dispatches.push(form.form_id); return deepReceipts(form); },
           review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate }),
         } });
       assert.equal(result.status, 'complete', JSON.stringify(result.checkpoint));
-      assert.equal(result.selection_ledger.dispositions.pending_evidence, 1);
+      assert.equal(result.selection_ledger.dispositions.pending_evidence, 3);
       assert.equal(result.selection_ledger.stock_delivered, 1);
       assert.deepEqual(dispatches, ['next-steady-card']);
     } finally {
       store.close();
     }
+  });
+});
+
+test('an otherwise steady price band waits for the dated Keepa receipt of its eight-sale FBA peer', async () => {
+  await withTempDirAsync('keepa-low-peer-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const id = 'partially-inspected';
+      const low = 'B0SLOW0001';
+      const entry = investigation(store, dir, id, {
+        items: [{ asin: 'B0SYNPEER1', price: 49.99, monthlySales: 100 }, { asin: low, price: 40, monthlySales: 8 }],
+      });
+      storeLead(store, id);
+      writeFileSync(join(dir, 'keepa-' + low + '.json'), JSON.stringify({ asin: low, series: { price: [40, 40] } }));
+      const result = await runSelectionAgentLoop({ store, batchId: id, asOfDate: day, limit: 1,
+        profile: loadR59Profile(), reportDir: join(dir, 'report'), specBaseDir: dir, receiptStoreDir: dir,
+        manifest: { investigations: { [id]: entry } }, testHooks: { allowTestDoubleReceipt: true } });
+      assert.equal(result.checkpoint?.step_id, 'price_band');
+    } finally { store.close(); }
   });
 });
 

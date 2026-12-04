@@ -118,6 +118,7 @@ test('stale MarketObservationJudge facts leave fresh steady and multi-run eviden
       const current = prepare(judge({ bucket: 'review_anomaly_watch', changes: { keepa_high_usd: spot } }));
       assert.equal(current.price_band_analysis.mainstream_pool.length, 0);
       assert.equal(current.price_band_analysis.spiral_watch[0].ai_qualitative_bucket, 'review_anomaly_watch');
+      assert.deepEqual([current.selection_checks.keepa_peers_observed, current.selection_hold], [true, 'pending_evidence']);
     } finally { store.close(); }
   });
 });
@@ -152,14 +153,25 @@ test('monthly metadata on a search page cannot corroborate a quiet Keepa tail fo
       const page = entry.demand_pages.pages[0];
       entry.demand_pages.pages = [];
       entry.demand_pages.page_files = [searchFile];
-      for (const [metadata, expected] of [
-        [{ dataMode: 'MONTHLY', dataMonth: '202610' }, false],
-        [{ dataMode: 'NEAR_30_DAYS', observed_at: entry.as_of_date }, true],
-      ]) {
+      const cardWith = metadata => {
         writeFileSync(join(dir, searchFile), JSON.stringify({ ...page, ...metadata }));
-        const peers = prepare(null).price_band_analysis.mainstream_pool;
-        assert.equal(peers.some(peer => peer.asin === asin && peer.keepa_dated_90d_verified), expected);
-      }
+        return prepare(null);
+      };
+      const through = card => card.keepa_peer_facts_by_asin[asin].window_90d.through;
+      const old = cardWith({ dataMode: 'MONTHLY', dataMonth: '202610' });
+      assert.equal(old.metrics.purchase_demand_scale.supported, false);
+      assert.equal(old.price_band_analysis, undefined);
+      assert.equal(through(old), '2026-11-24');
+
+      entry.as_of_date = '2026-11-30';
+      const november = cardWith({ dataMode: 'MONTHLY', dataMonth: '202611' });
+      assert.equal(november.metrics.purchase_demand_scale.supported, true);
+      assert.equal(november.price_band_analysis.mainstream_pool.length, 0);
+      assert.equal(through(november), '2026-11-24');
+
+      const live = cardWith({ dataMode: 'NEAR_30_DAYS', observed_at: entry.as_of_date });
+      assert.ok(live.price_band_analysis.mainstream_pool.some(peer => peer.asin === asin && peer.keepa_dated_90d_verified));
+      assert.equal(through(live), entry.as_of_date);
     } finally { store.close(); }
   });
 });

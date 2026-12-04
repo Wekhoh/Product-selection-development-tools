@@ -7,7 +7,7 @@ import {
   deduplicateParentSalesRows,
   resolveCategoryReturnWithFallback,
 } from '../observations.mjs';
-import { parseSingleUnitUsdCoupon } from '../price-band.mjs';
+import { listingDiscountTerms, parseSingleUnitUsdCoupon, resolveListingNetPrice, resolveRegularBandOffer } from '../price-band.mjs';
 import {
   hasEnvelopeFailureMarkers,
   hasUpstreamErrorMarkers,
@@ -72,54 +72,16 @@ export function extractStructuredPricesFromObject(obj) {
     addTo(listPrices, obj.list_price_usd);
   }
 
-  const baseListPrice = finite(obj?.list_price_usd) && obj.list_price_usd > 0
-    ? obj.list_price_usd
-    : (finite(obj?.price_usd) && obj.price_usd > 0
-      ? obj.price_usd
-      : (finite(obj?.price) && obj.price > 0
-        ? obj.price
-        : (finite(obj?.buyboxPrice) && obj.buyboxPrice > 0 ? obj.buyboxPrice : null)));
-
-  let discountedNetFromRow = null;
-  const explicitNet = finite(obj?.net_effective_price_usd) && obj.net_effective_price_usd > 0
-    ? obj.net_effective_price_usd
-    : (finite(obj?.net_price_usd) && obj.net_price_usd > 0 ? obj.net_price_usd : null);
-  if (explicitNet !== null) {
-    discountedNetFromRow = explicitNet;
-  } else if (finite(obj?.promo_price_usd) && obj.promo_price_usd > 0 && (baseListPrice === null || obj.promo_price_usd < baseListPrice)) {
-    discountedNetFromRow = obj.promo_price_usd;
-  } else if (baseListPrice !== null) {
-    let couponDiscUsd = 0;
-    let primeDiscUsd = 0;
-    const hasExplicitCouponUsd = (finite(obj?.ongoing_coupon_usd) && obj.ongoing_coupon_usd > 0) ||
-      (finite(obj?.coupon_usd) && obj.coupon_usd > 0);
-    const hasExplicitCouponPct = (finite(obj?.ongoing_coupon_pct) && obj.ongoing_coupon_pct > 0 && obj.ongoing_coupon_pct < 1) ||
-      (finite(obj?.coupon_pct) && obj.coupon_pct > 0 && obj.coupon_pct < 1);
-    if (finite(obj?.ongoing_coupon_usd) && obj.ongoing_coupon_usd > 0) couponDiscUsd += obj.ongoing_coupon_usd;
-    else if (finite(obj?.coupon_usd) && obj.coupon_usd > 0) couponDiscUsd += obj.coupon_usd;
-    if (finite(obj?.ongoing_coupon_pct) && obj.ongoing_coupon_pct > 0 && obj.ongoing_coupon_pct < 1) {
-      couponDiscUsd += baseListPrice * obj.ongoing_coupon_pct;
-    } else if (finite(obj?.coupon_pct) && obj.coupon_pct > 0 && obj.coupon_pct < 1) {
-      couponDiscUsd += baseListPrice * obj.coupon_pct;
-    } else if (!hasExplicitCouponUsd && !hasExplicitCouponPct && obj?.coupon !== undefined && obj?.coupon !== null) {
-      const parsedCoupon = parseSingleUnitUsdCoupon(obj.coupon);
-      if (parsedCoupon.type === 'pct') {
-        couponDiscUsd += baseListPrice * parsedCoupon.pct;
-      } else if (parsedCoupon.type === 'usd') {
-        couponDiscUsd += parsedCoupon.usd;
-      }
-    }
-    if (finite(obj?.prime_exclusive_discount_usd) && obj.prime_exclusive_discount_usd > 0) {
-      primeDiscUsd += obj.prime_exclusive_discount_usd;
-    }
-    if (finite(obj?.prime_exclusive_discount_pct) && obj.prime_exclusive_discount_pct > 0 && obj.prime_exclusive_discount_pct < 1) {
-      primeDiscUsd += baseListPrice * obj.prime_exclusive_discount_pct;
-    }
-    const totalDiscUsd = couponDiscUsd + primeDiscUsd;
-    if (totalDiscUsd > 0 && totalDiscUsd < baseListPrice) {
-      discountedNetFromRow = round2(baseListPrice - totalDiscUsd);
-    }
-  }
+  const positive = value => finite(value) && value > 0;
+  const displayedPrice = [obj?.price_usd, obj?.price, obj?.buyboxPrice].find(positive) ?? null;
+  const baseListPrice = positive(obj?.list_price_usd) ? obj.list_price_usd : displayedPrice;
+  const explicitNet = [obj?.net_effective_price_usd, obj?.net_price_usd].find(positive) ??
+    (baseListPrice === null && positive(obj?.promo_price_usd) ? obj.promo_price_usd : null);
+  const terms = listingDiscountTerms(obj);
+  const listing = { list_price_usd: baseListPrice, price_usd: displayedPrice, net_price_usd: explicitNet,
+    promo_price_usd: obj?.promo_price_usd, ...terms };
+  const checkout = resolveListingNetPrice(listing);
+  const discountedNetFromRow = explicitNet ?? (checkout.discount_fraction > 0 ? checkout.net_price_usd : null);
 
   const hasActiveDiscount = Boolean(
     discountedNetFromRow !== null &&
@@ -301,6 +263,8 @@ export function extractStructuredPricesFromObject(obj) {
     has_active_discount: effectiveHasActiveDiscount,
     coupon_blind_snapshot: couponBlindSnapshot,
     age_hint: ageHint,
+    ...(checkout.valid && (terms.ongoing_coupon_usd || terms.ongoing_coupon_pct)
+      ? { coupon_offer: listing } : {}),
   };
 }
 
@@ -310,7 +274,7 @@ export function extractStructuredPricesFromObject(obj) {
  * when no dated un-couponed regular-price curve certifies `$40` (or when the ASIN is a `<= 90d` newcomer),
  * and strictly truncate dated Keepa points to `<= asOfDate` so future prices never leak into historical evaluations.
  */
-export function reconcileAsinPriceProvenance(obsRecords = [], { asOfDate = null, newcomerMaxAgeDays = 90 } = {}) {
+export function reconcileAsinPriceProvenance(obsRecords = [], { asOfDate = null, newcomerMaxAgeDays = 90, keepaFacts = null } = {}) {
   if (!Array.isArray(obsRecords) || obsRecords.length === 0) {
     return { observed_prices_usd: [], list_prices_usd: [], verified_regular_prices_usd: [] };
   }
@@ -353,8 +317,6 @@ export function reconcileAsinPriceProvenance(obsRecords = [], { asOfDate = null,
           allListPrices.add(round2(pt.price_usd));
           discountedListPrices.add(round2(pt.price_usd));
           keepaRealizedNets.add(round2(pt.price_usd - pt.coupon_disc_usd));
-        } else if (!isYoungNewcomer && r?.has_active_discount !== true) {
-          verifiedRegular.add(round2(pt.price_usd));
         } else if (!isYoungNewcomer) {
           verifiedRegular.add(round2(pt.price_usd));
         } else {
@@ -374,6 +336,19 @@ export function reconcileAsinPriceProvenance(obsRecords = [], { asOfDate = null,
     }
   }
 
+  // A 90-day median can fall between two daily checkouts. Reconcile the same
+  // historical offer that the price band derives from these ASIN-bound receipts.
+  if (!isYoungNewcomer && keepaFacts?.has_timestamps && finite(keepaFacts.keepa_90d_median_usd)) {
+    const couponOffers = obsRecords.map(row => row.coupon_offer).filter(Boolean);
+    for (const listing of couponOffers.length ? couponOffers : [{}]) {
+      const offer = resolveRegularBandOffer(keepaFacts.keepa_90d_median_usd, keepaFacts, listing);
+      if (offer && offer.net_effective_price_usd < offer.list_price_usd) {
+        keepaRealizedNets.add(offer.net_effective_price_usd);
+        allListPrices.add(offer.list_price_usd);
+        discountedListPrices.add(offer.list_price_usd);
+      }
+    }
+  }
   const observed = new Set([...verifiedRegular, ...keepaRealizedNets]);
   for (const r of obsRecords) {
     const hasDatedPts = Array.isArray(r?.dated_keepa_points) && r.dated_keepa_points.length > 0;
@@ -472,6 +447,7 @@ export function extractVerifiedAsinCatalogFromRawPayloads(rawPayloads = []) {
               has_active_discount: isPrimaryRowAsin ? priceInfo.has_active_discount : false,
               coupon_blind_snapshot: isPrimaryRowAsin ? priceInfo.coupon_blind_snapshot : false,
               age_hint: isPrimaryRowAsin ? priceInfo.age_hint : null,
+              ...(isPrimaryRowAsin && priceInfo.coupon_offer ? { coupon_offer: priceInfo.coupon_offer } : {}),
             });
           }
         } else if (STRUCTURED_ASIN_ARRAY_KEY_RE.test(k) && Array.isArray(v)) {
@@ -617,10 +593,11 @@ export function categoryMarketSample(raw, body, row, ledgerParams = []) {
     if (settings.some(([actual, required]) => actual != null && Number(actual) !== required)) return null;
   }
   const sampleProducts = layers.map(layer => layer.sampleProducts ?? layer.topProducts).find(finite);
-  const productCount = layers.map(layer => layer.productCount).find(finite);
+  const productCount = layers.map(layer => layer.productCount ?? layer.totalProducts).find(finite);
   const hasMore = layers.map(layer => layer.page?.hasMore ?? layer.hasMore).find(value => typeof value === 'boolean');
-  if (sampleProducts <= 0 || (sampleProducts < 100 &&
-      (productCount > sampleProducts || (productCount !== sampleProducts && hasMore !== false)))) return null;
+  // Pagination of category rows says nothing about the products sampled within each row.
+  const fullSmallLeaf = productCount != null ? productCount === sampleProducts : !Array.isArray(body.items) && hasMore === false;
+  if (sampleProducts <= 0 || (sampleProducts < 100 && !fullSmallLeaf)) return null;
   return { sampleProducts, productCount, hasMore };
 }
 

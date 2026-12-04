@@ -52,6 +52,30 @@ import {
 const r59Profile = loadR59Profile();
 const syntheticFixture = loadSyntheticBatch();
 
+test('a discounted checkout cannot supply an unobserved routine coupon price to raw provenance', () => {
+  withTempDir('mixed-spot-offer-', dir => {
+    const asin = 'B0SYNPEER1';
+    const listing = { asin, price: 60, coupon: '10%', net_price_usd: 30,
+      availableDate: '2023-01-01', monthlySales: 100, fulfillment: 'FBA' };
+    const history = makeDatedKeepaReceipt({ asin, priceUsd: 52 });
+    delete history.keepa_trend.series.couponHistory;
+    const day = history.keepa_trend.ts.at(-1);
+    const [peer] = analyzeMainstreamPriceBand([{ ...listing, ...history }], { as_of_date: day }).mainstream_pool;
+    assert.deepEqual([peer.observed_checkout_net_price_usd, peer.net_price_usd], [30, 52]);
+
+    const files = ['offer.json', 'history.json'];
+    writeFileSync(join(dir, files[0]), JSON.stringify(listing));
+    writeFileSync(join(dir, files[1]), JSON.stringify(history));
+    const candidate = loadSyntheticBatch().candidates[0];
+    candidate.screening.reference_price_usd = { value: 46.8, matched_spec: true, target_variant_asin: asin };
+    const scenario = candidate.economics.scenarios[0];
+    scenario.price_anchor = { value: 46.8, target_variant_asin: asin };
+    scenario.cost_ledger.price_usd = 46.8;
+    assert.throws(() => ingestTrialSpecification({ profile_revision: 59, as_of_date: day, raw_receipt_files: files,
+      candidates: [{ candidate, raw_receipt_files: files }] }, r59Profile, { baseDir: dir }), /Raw ASIN price-binding violation/);
+  });
+});
+
 test('peer sheets cover every row of a SellerSprite page and bind model tile numbers to the rendered product', async () => {
   const { preparePeerSheets } = await import('../src/cli/peer-visual-inputs.mjs');
   const items = Array.from({ length: 30 }, (_, i) => ({
@@ -1704,7 +1728,8 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
     },
   });
   assert.equal(emptyErrOkCal.fee_calibration_status, 'verified');
-  assert.equal(emptyErrOkCal.restrictions.hard_category_ban, false);
+  assert.equal(emptyErrOkCal.restrictions, null);
+  assert.equal(emptyErrOkCal.finalist_calibration_complete, false);
 
   const adjCentCal = extractSpApiFinalistCalibration({
     asin: 'B0SYNR3SP1',

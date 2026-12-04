@@ -44,6 +44,7 @@ import {
   ASIN_EXACT_RE,
   parseMcpReceiptText,
   resolveReceiptFile,
+  listingRestrictionRequestScope,
   hasEnvelopeFailureMarkers,
   isFailedOrEmptyRawReceipt,
   unwrapMcpEnvelope,
@@ -58,6 +59,7 @@ import {
   extractSifThreeTierBidPlan,
   classifySpApiRestrictionReasons,
   collectCatalogItemNodes,
+  newListingRestrictionRows,
   spApiFeeEstimateRows,
   extractSpApiFinalistCalibration,
   extractSpApiPeerPackagesFromRawPayloads,
@@ -1058,12 +1060,16 @@ function pricesMatchWithHardBoundaries(observedUsd, declaredUsd, tol = 0.05) {
 
 function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
   candPayloads = [],
+  keepaByAsin,
   verifiedLowRegularPrice = null,
   extraVerifiedAsins = [],
   allowSyntheticIds = false,
   effectiveRev = 59,
-  fallbackAsOfDate = null,
+  asOfDate = null,
 } = {}) {
+  const pricesFor = asin => reconcileAsinPriceProvenance(candCatalog.get(asin) ?? [], {
+    asOfDate, keepaFacts: keepaByAsin.get(asin), newcomerMaxAgeDays: BUSINESS_THRESHOLDS.newcomer_max_age_days,
+  });
   const allCandAsins = extractAllCandidateAsins(cand);
   for (const extraAsin of extraVerifiedAsins) {
     if (nonemptyStr(extraAsin)) {
@@ -1105,11 +1111,7 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
         `Raw ASIN provenance violation on candidate "${cand.id}": target_variant_asin "${targetAsin}" is absent from candidate's verified structured receipts.`,
       );
     }
-    const candObsDateForRef = resolveCandidateReferenceAsOfDate(cand, fallbackAsOfDate);
-    const reconciledRef = reconcileAsinPriceProvenance(obsRecords, {
-      asOfDate: candObsDateForRef,
-      newcomerMaxAgeDays: BUSINESS_THRESHOLDS.newcomer_max_age_days,
-    });
+    const reconciledRef = pricesFor(targetAsin);
     const observedPrices = reconciledRef.observed_prices_usd;
     const listOnlyPrices = reconciledRef.list_prices_usd;
     const hasAnyPriceProvenance = observedPrices.length > 0 || listOnlyPrices.length > 0;
@@ -1141,9 +1143,8 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
         ? (candCatalog.get(targetAsinNorm) ?? []).map(r => r.category_root).filter(Boolean)
         : [],
     );
-    const candObsDate = resolveCandidateReferenceAsOfDate(cand, fallbackAsOfDate);
     const { quantilePrices, mainstreamMedians, rowFloorPrices } = extractQuantileSupportedPricesFromPayloads(candPayloads, {
-      asOfDate: candObsDate,
+      asOfDate,
       excludedAsins,
       targetCategoryRoots,
       strictMatureOnly: effectiveRev >= 59,
@@ -1171,11 +1172,7 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
     );
     const referencedPeerPrices = [
       ...new Set(
-        [...referencedComparableAsins]
-          .flatMap(a => reconcileAsinPriceProvenance(candCatalog.get(a) ?? [], {
-            asOfDate: candObsDate,
-            newcomerMaxAgeDays: BUSINESS_THRESHOLDS.newcomer_max_age_days,
-          }).observed_prices_usd),
+        [...referencedComparableAsins].flatMap(asin => pricesFor(asin).observed_prices_usd),
       ),
     ];
     const allowedScenarioPrices = [...new Set([...referencedPeerPrices, ...quantilePrices])];
@@ -1291,10 +1288,7 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
             `Scenario price provenance violation on candidate "${cand.id}": scenario "${sc?.id ?? 'unknown'}" target_variant_asin "${scenTargetAsin}" belongs to category [${scenCats.join(', ')}], disjoint from candidate category [${[...targetCategoryRoots].join(', ')}].`,
           );
         }
-        const reconciledScen = reconcileAsinPriceProvenance(scenRecs, {
-          asOfDate: candObsDate,
-          newcomerMaxAgeDays: BUSINESS_THRESHOLDS.newcomer_max_age_days,
-        });
+        const reconciledScen = pricesFor(scenTargetAsin);
         const scenObsPrices = reconciledScen.observed_prices_usd;
         const scenListPrices = reconciledScen.list_prices_usd;
         if (!scenObsPrices.some(p => pricesMatchWithHardBoundaries(p, effectiveScPrice))) {
@@ -1667,13 +1661,13 @@ export function ingestTrialSpecification(spec, profile, {
 
   const resolvedLedgerDb = ledgerDbPath ?? (nonemptyStr(specLedgerDbField) ? resolve(baseDir, String(specLedgerDbField)) : null);
   const dbFormConstraintsById = new Map();
-  const restrictionTargets = new Map();
+  const restrictionRequests = new Map();
   const bindRestrictionRequest = (digest, params, tool) => {
     if (!digest || (params?.endpoint ?? tool) !== 'listingsRestrictions_getListingsRestrictions') return;
-    const asin = params.parameters?.asin ?? params.parameters?.query?.asin ?? params.asin;
+    const { asin, conditionType } = listingRestrictionRequestScope(params);
     if (!nonemptyStr(asin)) return;
-    if (!restrictionTargets.has(digest)) restrictionTargets.set(digest, new Set());
-    restrictionTargets.get(digest).add(asin.trim().toUpperCase());
+    if (!restrictionRequests.has(digest)) restrictionRequests.set(digest, []);
+    restrictionRequests.get(digest).push({ asin: asin.trim().toUpperCase(), conditionType });
   };
   for (const source of spec.discovery_source_receipts ?? []) {
     if (source.provider !== 'sp_api' || (source.marketplace && source.marketplace !== 'US') || !source.raw_artifact_path) continue;
@@ -1769,6 +1763,12 @@ export function ingestTrialSpecification(spec, profile, {
   }
 
   const globalCatalog = extractVerifiedAsinCatalogFromRawPayloads(rawPayloads);
+  const publishedRules = rawPayloads.map(item => unwrapMcpEnvelope(item.payload))
+    .filter(original => original?.ok === true && original.command === 'rate-lookup' &&
+      original.mode === 'verified_rule_registered' && original.rule?.sp_api_verified === true && original.rule.referral_schedule)
+    .map(original => validateAndComputeOutOfTableRule2027(original.rule).rule)
+    .sort((a, b) => b.effective_from.localeCompare(a.effective_from));
+  const referralRules = Map.groupBy(publishedRules, rule => canonicalFeeCategory(rule.fee_category));
   const perCandidateVerifiedAsinCounts = {};
   const unverifiedUiQuoteCandidateIds = new Set();
   const isolatedCandidates = [];
@@ -2407,6 +2407,9 @@ export function ingestTrialSpecification(spec, profile, {
     const autoSpCatalogNodes = [];
     const autoSpFeeRows = [];
     const matchedRestrictions = [];
+    const declaredRestriction = declaredForTarget && declaredSp.restrictionsRaw ? unwrapMcpEnvelope(declaredSp.restrictionsRaw) : null;
+    const declaredRestrictionKey = declaredRestriction ? canonicalJson(declaredRestriction) : null;
+    let sawDeclaredRestriction = false;
     let declaredRestrictionBoundElsewhere = false;
     const findSpApiErrorsDeep = (obj, depth = 0) => {
       if (!obj || typeof obj !== 'object' || depth > 5) return null;
@@ -2469,20 +2472,15 @@ export function ingestTrialSpecification(spec, profile, {
           }
           const rest = isBundle ? unwrapMcpEnvelope(unw.restrictionsRaw) : unw;
           if (Array.isArray(rest?.restrictions) || Array.isArray(rest?.listings_restrictions) || (isBundle && Array.isArray(rest))) {
-            const recordedAsins = new Set([...(restrictionTargets.get(item.canonical_payload_sha256) ?? []),
-              ...(restrictionTargets.get(item.source_sha256) ?? [])]);
-            if (recordedAsins.size && !recordedAsins.has(targetVariantAsin)) {
-              const declared = declaredForTarget && declaredSp.restrictionsRaw;
-              if (declared && canonicalJson(unwrapMcpEnvelope(declared)) === canonicalJson(rest)) {
-                declaredRestrictionBoundElsewhere = true;
-              }
-            } else {
-              const rows = rest.restrictions ?? rest.listings_restrictions ?? rest;
-              const hasTargetRow = rows.some(row => String(row?.asin ?? '').trim().toUpperCase() === targetVariantAsin);
-              const bound = rest.asin ? String(rest.asin).trim().toUpperCase() === targetVariantAsin
-                : isBundle || hasTargetRow || recordedAsins.has(targetVariantAsin);
-              if (bound) matchedRestrictions.push(rest);
-            }
+            const isDeclared = declaredRestrictionKey !== null && canonicalJson(rest) === declaredRestrictionKey;
+            sawDeclaredRestriction ||= isDeclared;
+            const requests = [...(restrictionRequests.get(item.canonical_payload_sha256) ?? []),
+              ...(restrictionRequests.get(item.source_sha256) ?? [])];
+            const match = newListingRestrictionRows(rest, { asin: targetVariantAsin,
+              marketplaceId: declaredSp?.marketplace_id, bound: isBundle || isDeclared, requests,
+              conditionType: isBundle ? unw.conditionType : isDeclared ? declaredSp.conditionType : null });
+            if (match.status === 'verified') matchedRestrictions.push(match.rows);
+            else if (isDeclared && match.status === 'request_asin_conflict') declaredRestrictionBoundElsewhere = true;
           }
         }
       }
@@ -2490,9 +2488,7 @@ export function ingestTrialSpecification(spec, profile, {
     const autoSpCatalogRaw = autoSpCatalogNodes.length === 0
       ? null
       : (autoSpCatalogNodes.length === 1 ? autoSpCatalogNodes[0] : { items: autoSpCatalogNodes });
-    const autoSpRestrictionsRaw = matchedRestrictions.length > 1
-      ? { restrictions: matchedRestrictions.flatMap(body => body.restrictions ?? body.listings_restrictions ?? body) }
-      : matchedRestrictions[0];
+    const autoSpRestrictionsRaw = matchedRestrictions.length ? { restrictions: matchedRestrictions.flat() } : null;
     if (!autoSpRestrictionsRaw && declaredRestrictionBoundElsewhere) {
       throw new TypeError('SP-API listingsRestrictions request ASIN conflicts with the candidate ASIN.');
     }
@@ -2504,7 +2500,8 @@ export function ingestTrialSpecification(spec, profile, {
       price_usd: declaredSp?.price_usd ?? cand.screening?.reference_price_usd?.value ?? null,
       catalogItemRaw: autoSpCatalogRaw ?? declaredSp?.catalogItemRaw,
       feesEstimateRaw: autoSpFeesRaw ?? declaredSp?.feesEstimateRaw,
-      restrictionsRaw: autoSpRestrictionsRaw ?? (declaredForTarget ? declaredSp.restrictionsRaw : null),
+      restrictionsRaw: autoSpRestrictionsRaw ?? (!sawDeclaredRestriction && declaredForTarget ? declaredSp.restrictionsRaw : null),
+      conditionType: autoSpRestrictionsRaw ? null : declaredSp?.conditionType,
     } : null;
 
     const wantsEvergreen2027 = effectiveRev >= 59 && Boolean(
@@ -2568,13 +2565,6 @@ export function ingestTrialSpecification(spec, profile, {
 
       if (spCal.official_pkg || spCal.fee_calibration?.referral_fraction || mergedSpInputs.feesEstimateRaw) {
         const ownWhiteLabel = (entry.target_is_own_white_label ?? cand.target_is_own_white_label ?? mergedSpInputs.target_is_own_white_label) !== false;
-        const publishedRules = entryCandPayloads.map(item => unwrapMcpEnvelope(item.payload ?? item))
-          .filter(original => original?.ok === true && original.command === 'rate-lookup' &&
-            original.mode === 'verified_rule_registered' && original.rule?.sp_api_verified === true &&
-            original.rule.comparable_asin === spCal.asin && original.rule.referral_schedule)
-          .map(original => validateAndComputeOutOfTableRule2027(original.rule).rule)
-          .sort((a, b) => b.effective_from.localeCompare(a.effective_from));
-        const referralRules = Map.groupBy(publishedRules, rule => canonicalFeeCategory(rule.fee_category));
         for (const builderObj of [activeEvergreen2027, activePairedSeasonal]) {
           if (!builderObj) continue;
           const bScens = Array.isArray(builderObj.off_peak_scenarios) ? builderObj.off_peak_scenarios : builderObj.scenarios;
@@ -2761,7 +2751,7 @@ export function ingestTrialSpecification(spec, profile, {
             extraVerifiedAsins: entry.verified_asins ?? [],
             allowSyntheticIds: allowSynthetic,
             effectiveRev,
-            fallbackAsOfDate: entryAsOfDate,
+            asOfDate: entryAsOfDate, keepaByAsin: entryKeepaByAsin,
           });
       if (expectedReturn !== null) {
         const suppliedPref = cand?.metrics?.low_return_preference?.value;

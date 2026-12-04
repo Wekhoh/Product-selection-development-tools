@@ -8,6 +8,7 @@ import {
   lookupUnifiedFulfillmentFee2027,
 } from '../fba-calculator.mjs';
 import {
+  coversNewListingCondition,
   hasEnvelopeFailureMarkers,
   hasUpstreamErrorMarkers,
   isFailedOrEmptyRawReceipt,
@@ -237,6 +238,30 @@ function extractCatalogPackageQuantity(catNode, targetMkt) {
     null;
 }
 
+// An empty native response covers the requested ASIN only when its request, envelope or caller binds it.
+export function newListingRestrictionRows(body, { asin, marketplaceId = 'ATVPDKIKX0DER', conditionType, requests = [], bound = false }) {
+  const archive = Array.isArray(body?.listings_restrictions);
+  const rows = Array.isArray(body?.restrictions) ? body.restrictions : (archive ? body.listings_restrictions : body);
+  if (!Array.isArray(rows)) return null;
+  const asinOf = value => nonemptyStr(value) ? value.trim().toUpperCase() : null;
+  if (asin && body.asin && asinOf(body.asin) !== asin) return { status: 'receipt_asin_conflict' };
+  const targetRequests = requests.filter(request => request.asin === asin);
+  if (requests.length && !targetRequests.length) return { status: 'request_asin_conflict' };
+  const targetRows = rows.filter(row => !asin || !asinOf(row?.asin) || asinOf(row.asin) === asin);
+  const namesTarget = rows.some(row => asin && asinOf(row?.asin) === asin);
+  if ((archive && asin && !rows.length) || (asin && rows.some(row => asinOf(row?.asin)) && !namesTarget)) {
+    return { status: 'asin_not_found_in_listings_restrictions' };
+  }
+  if (!bound && !body.asin && !namesTarget && !targetRequests.length) return { status: 'unbound' };
+  const marketRows = targetRows.filter(row => !nonemptyStr(row?.marketplaceId) || row.marketplaceId.trim() === marketplaceId);
+  if (targetRows.length && !marketRows.length) return { status: 'marketplace_mismatch' };
+  const newRows = marketRows.filter(row => coversNewListingCondition(row?.conditionType));
+  if (![body.conditionType, conditionType].every(coversNewListingCondition) ||
+      (targetRequests.length && !targetRequests.some(request => coversNewListingCondition(request.conditionType))) ||
+      (marketRows.length && !newRows.length)) return { status: 'condition_mismatch' };
+  return { status: 'verified', rows: newRows };
+}
+
 /**
  * Extract official Amazon packaged dimensions/weight, exact category referral rate, real-time FBA fee calibration,
  * and listing restriction status from read-only SP-API finalist receipts (`catalogItems_getCatalogItem`,
@@ -250,6 +275,7 @@ export function extractSpApiFinalistCalibration({
   catalogItemRaw = null,
   feesEstimateRaw = null,
   restrictionsRaw = null,
+  conditionType = null,
   sellerSpriteCachedRow = null,
   price_usd = null,
   expected_package_quantity = null,
@@ -504,37 +530,20 @@ export function extractSpApiFinalistCalibration({
   let restrictionsStatus = null;
   if (restrictionsRaw && restBody === null) throw new TypeError('Invalid SP-API listingsRestrictions response body.');
   if (restBody !== null) {
-    const isArchivedMultiAsinRestrictions = Array.isArray(restBody?.listings_restrictions);
-    const resolvedRestArr = Array.isArray(restBody?.restrictions)
-      ? restBody.restrictions
-      : (isArchivedMultiAsinRestrictions
-        ? restBody.listings_restrictions
-        : (Array.isArray(restBody) ? restBody : null));
-    if (!restBody || typeof restBody !== 'object' || !resolvedRestArr) {
+    const match = newListingRestrictionRows(restBody, { asin, marketplaceId: targetMkt, conditionType, bound: true });
+    if (!match) {
       throw new TypeError('SP-API listingsRestrictions payload is missing a valid restrictions[] array.');
     }
-    if (asin && nonemptyStr(restBody.asin) && restBody.asin.trim().toUpperCase() !== asin) {
+    if (match.status === 'receipt_asin_conflict') {
       throw new TypeError(`SP-API listingsRestrictions ASIN ("${restBody.asin.trim().toUpperCase()}") conflicts with target ASIN ("${asin}").`);
     }
-    const restArr = resolvedRestArr;
-    const rowsHaveExplicitAsin = restArr.length > 0 && restArr.some(r => nonemptyStr(r?.asin));
-    const asinMatchedInMultiList = !asin || !rowsHaveExplicitAsin ||
-      restArr.some(r => nonemptyStr(r?.asin) && r.asin.trim().toUpperCase() === asin);
-    if (!asinMatchedInMultiList || (isArchivedMultiAsinRestrictions && asin && restArr.length === 0)) {
-      restrictionsStatus = 'asin_not_found_in_listings_restrictions';
-    } else {
-      const asinFilteredRest = restArr.filter(r => {
-        if (asin && nonemptyStr(r?.asin) && r.asin.trim().toUpperCase() !== asin) return false;
-        if (nonemptyStr(r?.marketplaceId) && r.marketplaceId.trim() !== targetMkt) return false;
-        if (nonemptyStr(r?.conditionType) && r.conditionType.trim().toLowerCase() !== 'new_new') return false;
-        return true;
-      });
-      const allReasons = asinFilteredRest.flatMap(r => Array.isArray(r?.reasons) ? r.reasons : []);
+    restrictionsStatus = match.status;
+    if (restrictionsStatus === 'verified') {
+      const allReasons = match.rows.flatMap(r => Array.isArray(r?.reasons) ? r.reasons : []);
       restrictions = {
-        restriction_count: asinFilteredRest.length,
+        restriction_count: match.rows.length,
         ...classifySpApiRestrictionReasons(allReasons, { target_is_own_white_label }),
       };
-      restrictionsStatus = 'verified';
     }
   }
 

@@ -13,30 +13,45 @@ import { loadR59Profile, runCliMem, TINY_PNG_B64, withTempDirAsync } from './hel
 const id = 'synthetic-parity-card';
 const profile = 'docs/design/reference-profile.r59.draft.json';
 
-test('a routine coupon stays in the realized price band and the pre-coupon FBA price survives raw card assembly', async () => {
+test('a routine coupon stays in the realized price band and the pre-coupon FBA price survives raw card assembly', async t => {
   await withTempDirAsync('routine-keepa-coupon-', async dir => {
     const store = openSelectionStore(':memory:');
     try {
       const asin = 'B0SYNPEER1';
-      for (const price of [50, 52]) {
-        const net = Number((price * 0.9).toFixed(2));
-        const entry = investigation(store, dir, 'regular-' + price, { items: [
-          { asin, price, coupon: '10%', monthlySales: 100, availableDate: '2023-01-01' },
+      for (const [label, price, regular, historicalCoupon, net, currentCoupon = '10%'] of [
+        ['same list at the FBA boundary', 50, 50, '10%', 45],
+        ['same list above the FBA boundary', 52, 52, '10%', 46.8],
+        ['recent list increase', 60, 52, '10%', 46.8],
+        ['historical coupon differs from today', 60, 52, '15%', 44.2],
+        ['realized median between two historical coupons', 60, 52, ['5%', '13%'], 47.32],
+        ['coupon history not returned', 60, 52, null, 46.8],
+        ['today’s computed checkout only happens to equal the historical list', 60, 52, null, 44, '$8'],
+      ]) await t.test(label, () => {
+        const entry = investigation(store, dir, 'regular-' + net, { items: [
+          { asin, price, coupon: currentCoupon, monthlySales: 100, availableDate: '2023-01-01' },
         ] });
         const keepaFile = join(dir, 'keepa-' + asin + '.json');
         const keepa = JSON.parse(readFileSync(keepaFile));
-        keepa.keepa_trend.series.couponHistory = keepa.keepa_trend.ts.map(() => '10%');
+        keepa.keepa_trend.series.price.fill(regular);
+        keepa.keepa_trend.series.buybox.fill(regular);
+        if (Array.isArray(historicalCoupon)) {
+          keepa.keepa_trend.series.couponHistory = keepa.keepa_trend.ts.map((_, i, dates) =>
+            i < dates.length / 2 ? historicalCoupon[0] : historicalCoupon[1]);
+        } else if (historicalCoupon) keepa.keepa_trend.series.couponHistory.fill(historicalCoupon);
+        else delete keepa.keepa_trend.series.couponHistory;
         writeFileSync(keepaFile, JSON.stringify(keepa));
-        const result = prepareLiveBatch({ store, spec: { as_of_date: day, candidates: [entry] },
-          specBaseDir: dir, profile: loadR59Profile(), deferReview: true });
-        const card = result.boundBatch.candidates[0];
-        const peer = card.price_band_analysis.mainstream_pool[0];
-        assert.deepEqual([peer.list_price_usd, peer.net_price_usd, card.screening.reference_price_usd.value],
-          [price, net, net]);
-        const ledger = card.economics.scenarios[0].cost_ledger;
-        assert.deepEqual([ledger.list_price_usd, ledger.net_effective_price_usd], [price, net]);
-        assert.equal(card.selection_checks.price_band, true);
-      }
+        for (const files of [entry.raw_receipt_files, entry.raw_receipt_files.toReversed()]) {
+          const result = prepareLiveBatch({ store, spec: { as_of_date: day, candidates: [{ ...entry, raw_receipt_files: files }] },
+            specBaseDir: dir, profile: loadR59Profile(), deferReview: true });
+          const card = result.boundBatch.candidates[0];
+          const peer = card.price_band_analysis.mainstream_pool[0];
+          assert.deepEqual([peer.list_price_usd, peer.net_price_usd, card.screening.reference_price_usd.value],
+            [price, net, net]);
+          const ledger = card.economics.scenarios[0].cost_ledger;
+          assert.deepEqual([ledger.list_price_usd, ledger.net_effective_price_usd], [regular, net]);
+          assert.equal(card.selection_checks.price_band, true);
+        }
+      });
     } finally { store.close(); }
   });
 });

@@ -28,7 +28,7 @@ import {
   runPhase2Batch,
 } from '../src/pipeline.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
-import { ingestTrialSpecification } from '../src/raw-ingest.mjs';
+import { extractSpApiFinalistCalibration, ingestTrialSpecification } from '../src/raw-ingest.mjs';
 import { buildCanonicalEvergreenScenario2027 } from '../src/evergreen-scenario.mjs';
 import { makeSpApiCatalogItem, makeSpApiFeesEstimate } from './helpers/stage4-fixtures.mjs';
 import { FBA_2027_METADATA, getFba2027RateTableSnapshot } from '../src/fba-calculator.mjs';
@@ -44,7 +44,7 @@ const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.jso
 const withTempDir = fn => _withTempDir('phase2-test-', fn);
 const withTempDirAsync = fn => _withTempDirAsync('phase2-test-', fn);
 
-function readCalibrationTrial(dir, originals, { inline, store, discoveryReceipts, feeCategory = 'Home and Kitchen' } = {}) {
+function readCalibrationTrial(dir, originals, { inline, store, discoveryReceipts, candidateFiles, feeCategory = 'Home and Kitchen' } = {}) {
   const asin = 'B0SYNFEES1';
   const files = { 'peer.json': { items: [{ asin, price: 40 }] }, ...originals };
   for (const [name, row] of Object.entries(files)) writeFileSync(join(dir, name), JSON.stringify(row));
@@ -55,7 +55,7 @@ function readCalibrationTrial(dir, originals, { inline, store, discoveryReceipts
     screening: { reference_price_usd: { value: 40, target_variant_asin: asin } },
     economics: { saleable_unit: quote.saleable_unit, scenarios: [quote] } };
   return ingestTrialSpecification({ profile_revision: 59, as_of_date: '2026-12-03', raw_receipt_files: Object.keys(files),
-    discovery_source_receipts: discoveryReceipts, candidates: [{ candidate, sp_api_calibration_inputs: inline }] },
+    discovery_source_receipts: discoveryReceipts, candidates: [{ candidate, raw_receipt_files: candidateFiles, sp_api_calibration_inputs: inline }] },
   profile, { baseDir: dir, selectionStore: store, allowSyntheticWithoutReceipts: true, score: false }).batch.candidates[0];
 }
 
@@ -80,6 +80,60 @@ test('a standalone empty restriction response needs the target ASIN in the recei
     try {
       store.recordHistoricalAttempt({ ...request, status: 'completed' });
       assert.equal(scope(readCalibrationTrial(dir, files, { store })), 'clear');
+    } finally { store.close(); }
+  });
+});
+
+test('only restrictions covering new goods can complete finalist calibration', () => {
+  const asin = 'B0SYNFEES1';
+  const official = {
+    asin, price_usd: 40,
+    catalogItemRaw: makeSpApiCatalogItem({ asin, length: 9, width: 6, height: 2, weight: 1 }),
+    feesEstimateRaw: makeSpApiFeesEstimate({ asin, priceUsd: 40, referralUsd: 3.2, fbaUsd: 4 }),
+  };
+  const decision = body => {
+    const result = extractSpApiFinalistCalibration({ ...official, restrictionsRaw: body });
+    return [result.finalist_calibration_complete, result.restrictions?.restriction_scope ?? null];
+  };
+  const ban = { conditionType: 'New', reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'This category is prohibited.' }] };
+  const used = { conditionType: 'used_good', reasons: [] };
+  assert.deepEqual(decision({ asin, conditionType: 'new_new', restrictions: [] }), [true, 'clear']);
+  for (const rows of [[used, ban], [ban, used]]) {
+    assert.deepEqual(decision({ asin, restrictions: rows }), [true, 'hard_category_ban']);
+  }
+  for (const receipt of [
+    { asin, conditionType: 'used_good', restrictions: [] },
+    { asin, restrictions: [used] },
+    { asin, conditionType: 'refurbished_refurbished', data: { restrictions: [] } },
+    { request: { params: { parameters: { query: { asin, conditionType: 'used_good' } } } }, structuredContent: { data: { restrictions: [] } } },
+    { request: { params: { asin, conditionType: 'club_club' } }, asin, restrictions: [] },
+    { content: [{ type: 'text', text: `GET /listings/2021-08-01/restrictions?asin=${asin}&conditionType=collectible_good\n### Response Body\n\`\`\`json\n{"restrictions":[]}\n\`\`\`` }] },
+  ]) assert.deepEqual(decision(receipt), [false, null]);
+});
+
+test('the recorded request condition binds even an empty or inline restrictions receipt', () => {
+  withTempDir(dir => {
+    const asin = 'B0SYNFEES1';
+    const original = { restrictions: [] };
+    const files = {
+      'cat.json': makeSpApiCatalogItem({ asin, length: 9, width: 6, height: 2, weight: 1 }),
+      'fees.json': makeSpApiFeesEstimate({ asin, priceUsd: 40, referralUsd: 3.2, fbaUsd: 4 }),
+      'rest.json': original,
+    };
+    const request = conditionType => ({ provider: 'sp_api', marketplace: 'US', tool_name: 'sp_api_read_only',
+      params: { endpoint: 'listingsRestrictions_getListingsRestrictions', parameters: { query: { asin, conditionType } } },
+      raw_artifact_path: 'rest.json', payload_sha256: sha256Hex(JSON.stringify(original)), observation_cutoff_date: '2026-12-03' });
+    const inline = { asin, restrictionsRaw: original };
+    const complete = options => readCalibrationTrial(dir, files, { inline, ...options }).sp_api_calibration.finalist_calibration_complete;
+    const used = request('used_good'), fresh = request('new_new');
+    assert.equal(complete({ discoveryReceipts: [used] }), false);
+    for (const discoveryReceipts of [[used, fresh], [fresh, used]]) assert.equal(complete({ discoveryReceipts }), true);
+    const store = openSelectionStore(':memory:');
+    try {
+      store.recordHistoricalAttempt({ ...used, status: 'completed' });
+      assert.equal(complete({ store }), false);
+      store.recordHistoricalAttempt({ ...fresh, status: 'completed' });
+      assert.equal(complete({ store }), true);
     } finally { store.close(); }
   });
 });
@@ -119,6 +173,26 @@ test('white-label referral rules follow the scenario fee category even for the s
     files['rule.json'] = registration('Home and Kitchen');
     files['rule.json'].rule.referral_schedule.rate = 0.16;
     assert.equal(rate('Home & Kitchen', files), 0.16);
+  });
+});
+
+test('a batch shares a published white-label referral floor by fee category and retains ASIN-specific fee observations', () => {
+  withTempDir(dir => {
+    const files = {
+      'fees.json': makeSpApiFeesEstimate({ asin: 'B0SYNFEES1', priceUsd: 40, referralUsd: 3.2, fbaUsd: 4 }),
+      'published.json': { ok: true, command: 'rate-lookup', mode: 'verified_rule_registered',
+        rule: { fee_category: 'Office Products', comparable_asin: 'B0SYNOTHER', sp_api_verified: true,
+          official_source_url: 'https://sell.amazon.com/pricing', effective_from: '2027-02-01',
+          referral_schedule: { type: 'flat', rate: 0.15, minimum_fee_usd: 0.30 } } },
+    };
+    const rate = (feeCategory, candidateFiles) => readCalibrationTrial(dir, files, { feeCategory, candidateFiles })
+      .economics.scenarios[0].cost_ledger.referral_terms.referral_fraction;
+    for (const candidateFiles of [['peer.json', ...Object.keys(files)], ['peer.json', 'fees.json']]) {
+      assert.equal(rate('Office Products', candidateFiles), 0.15);
+      assert.equal(rate('Consumer Electronics', candidateFiles), 0.08);
+    }
+    files['published.json'].rule.sp_api_verified = false;
+    assert.equal(rate('Office Products', ['peer.json', 'fees.json']), 0.08);
   });
 });
 

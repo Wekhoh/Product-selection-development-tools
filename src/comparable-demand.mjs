@@ -1,4 +1,5 @@
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { calendarMonthWindow, trailing30DayWindow } from './observations.mjs';
 import { finite } from './utils/objects.mjs';
 
 export function monthlySales(row) {
@@ -6,35 +7,45 @@ export function monthlySales(row) {
   return finite(value) && value >= 0 ? value : null;
 }
 
-function demandPeriod(pages, cardDay) {
-  const windows = new Set(pages.map(page => {
-    const start = page.periodStart ?? page.page?.periodStart;
-    const end = page.periodEnd ?? page.page?.periodEnd;
-    return start && end ? `${start}/${end}` : null;
-  }).filter(Boolean));
-  if (windows.size) return windows.size === 1 ? [...windows][0] : null;
-  if (!cardDay) return null;
-  const end = new Date(`${cardDay}T00:00:00Z`);
-  if (!Number.isFinite(end.getTime())) return null;
-  end.setUTCDate(end.getUTCDate() - 29);
-  return `${end.toISOString().slice(0, 10)}/${cardDay}`;
+export function comparablePageObservation(page, current) {
+  const items = Array.isArray(page.items) ? page.items : [];
+  const layers = [page, page.page, ...items].filter(Boolean);
+  const start = page.periodStart ?? page.page?.periodStart;
+  const end = page.periodEnd ?? page.page?.periodEnd;
+  const explicit = start && end ? `${start}/${end}` : null;
+  const months = new Set(layers.map(row => row.dataMonth).filter(Boolean).map(month => String(month).replace('-', '')));
+  const monthly = months.size > 0 || layers.some(row => row.dataMode === 'MONTHLY');
+  const month = months.size === 1 ? calendarMonthWindow([...months][0]) : null;
+  const cutoffs = [page.amzUnitDate, page.page?.amzUnitDate, page.observation_cutoff_date, page.ledger_cutoff_date]
+    .filter(value => value != null);
+  const observed = page.observed_at ?? page.as_of_date;
+  if (!start && !end && !cutoffs.length && observed) cutoffs.push(observed);
+  // An individual badge can predate the current estimates. Only a whole page of old badge dates dates the page.
+  const badgeDays = items.map(row => row.amzUnitDate);
+  const datesCurrent = !current || ((!start && !end || current.includes(start ?? end, end ?? start)) &&
+    cutoffs.every(day => current.includes(day)) &&
+    (!badgeDays.length || badgeDays.some(day => day == null || current.includes(day))));
+  if (monthly) {
+    const calendarPeriod = explicit ?? month?.period ?? null;
+    const consistent = !months.size || (month && (!explicit || month.period === explicit));
+    return { current: datesCurrent && consistent && calendarPeriod != null && calendarPeriod === current?.period,
+      period: calendarPeriod, basis: 'monthly_archive' };
+  }
+  const staleDay = datesCurrent ? null : end ?? [...cutoffs, ...badgeDays].filter(day => day && !current.includes(day)).sort().at(-1);
+  const period = explicit ?? (datesCurrent ? current?.period : trailing30DayWindow(staleDay)?.period) ?? null;
+  return { current: datesCurrent, period, basis: 'rolling_30_days' };
 }
 
-function archivedSearchWindow(page) {
-  const rows = page.items ?? [];
-  const months = new Set([page.dataMonth, ...rows.map(row => row.dataMonth)].filter(Boolean)
-    .map(month => String(month).replace('-', '')));
-  if (!months.size && ![page, ...rows].some(row => row.dataMode === 'MONTHLY')) return null;
-  const month = [...months][0];
-  let calendarWindow = null;
-  if (months.size === 1 && /^\d{4}(0[1-9]|1[0-2])$/.test(month)) {
-    const start = `${month.slice(0, 4)}-${month.slice(4)}-01`;
-    const end = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(4)), 0)).toISOString().slice(0, 10);
-    calendarWindow = `${start}/${end}`;
-  }
-  const observed = demandPeriod([page], null);
-  const consistent = !months.size || (calendarWindow && (!observed || observed === calendarWindow));
-  return { period: consistent ? observed ?? calendarWindow : null, month };
+/** Select pages once, before visual coverage, newcomer cohorts and parent-deduplicated totals diverge. */
+export function comparableSearchAt(pages, window) {
+  const inspected = pages.map(page => ({ page, observation: comparablePageObservation(page, window) }));
+  const admitted = inspected.filter(record => record.observation.current);
+  const periods = new Set(admitted.map(record => record.observation.period).filter(Boolean));
+  const currentPages = periods.size > 1 ? [] : admitted.map(record => record.page);
+  const period = periods.size === 1 ? [...periods][0] : window?.period;
+  const rejected = !currentPages.length && inspected.map(record => record.observation)
+    .sort((a, b) => String(b.period ?? '').localeCompare(String(a.period ?? '')))[0];
+  return { pages: currentPages, demand: options => summarizeDemand(currentPages, period, rejected, options) };
 }
 
 /**
@@ -42,35 +53,33 @@ function archivedSearchWindow(page) {
  *  - `supported: false` when the final page still has `hasMore === true` or intermediate cursors skip a page (M6 #5);
  *  - Parent-deduplicated aggregation (`row.parent` / `row.parentAsin`) excluding `excluded_asins` (M6 #5).
  */
-export function buildVerifiedComparableDemandMetric({
+export function buildVerifiedComparableDemandMetric({ pages = [], cardDay = null, ...options } = {}) {
+  return comparableSearchAt(pages, trailing30DayWindow(cardDay)).demand(options);
+}
+
+function summarizeDemand(normalizedPages, observedPeriod, rejected, {
   sort = null,
-  pages = [],
   excluded_asins = [],
   uncertain_asins = [],
   niche = 'Comparable Niche Cohort',
-  cardDay = null,
-  period = demandPeriod(pages, cardDay),
+  period = null,
   evidence = [],
-} = {}) {
-  const normalizedPages = pages;
-  const archivedWindows = pages.map(archivedSearchWindow).filter(Boolean);
-  const currentWindow = demandPeriod([], cardDay);
-  const archived = archivedWindows.find(window => !window.period || window.period !== currentWindow);
-  if (archivedWindows.length && !archived) period = currentWindow;
-  if (normalizedPages.length === 0 || archived) {
+}) {
+  period = observedPeriod ?? period;
+  if (!normalizedPages.length) {
     return {
       value: null,
       unit: 'units',
       grain: 'parent_units',
-      window_days: archived ? null : 30,
-      window_basis: archived ? 'monthly_archive' : 'latest_30_days',
+      window_days: rejected ? null : 30,
+      window_basis: rejected?.basis ?? 'latest_30_days',
       niche: String(niche || 'Comparable Niche Cohort').trim(),
-      period: archived ? archived.period ?? archived.month ?? null : period,
+      period: rejected ? rejected.period : period,
       marketplace: 'US',
       coverage_supported: false,
       deduplicated: false,
       supported: false,
-      reason: archived ? '月度归档记录未覆盖本卡的最近 30 天销量。' : '缺少类目或主词销量回执。',
+      reason: rejected ? '销量回执的观测期未覆盖本卡的最近 30 天。' : '缺少类目或主词销量回执。',
       evidence,
     };
   }

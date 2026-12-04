@@ -62,6 +62,7 @@ test('all 16 official drawings reach the saved manifest and the high-detail comp
   assert.equal(await runPhase2Cli(['fetch-patent-drawings', '--patent', 'D123456', '--dir', dir,
     '--output', manifestPath], { stdout: sink, stderr: sink }, { fetchImpl }), 0, log);
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  assert.ok(Number.isFinite(Date.parse(manifest.observed_at)), 'Public verification needs its own observation date.');
   assert.deepEqual(manifest.figure_urls, urls);
   const { input } = bindPatentDrawingManifest({
     form_id: 'syn-all', product_label: '测试器具', target_spec: '测试手柄', patent_id: 'D123456',
@@ -206,6 +207,7 @@ test('an exhausted official drawing fetch records the official source gap in its
   assert.match(stderr, /缺官方专利视图/);
   const manifest = JSON.parse(readFileSync(manifestPath));
   assert.deepEqual(JSON.parse(stdout), manifest);
+  assert.ok(Number.isFinite(Date.parse(manifest.observed_at)), 'Retain the public lookup date even when drawings are missing.');
   assert.equal(manifest.ok, false);
   assert.equal(manifest.canonical_id, 'USD123456S1');
   assert.equal(manifest.drawing_set_complete, false);
@@ -640,4 +642,13 @@ test('containsSecretToken exempts verified raster data URIs under images and pat
     patent_drawing_data_uris: [craftedUri],
     product_photo_data_uris: [craftedUri],
   }), false);
+});
+
+test('undated inactive grant hint never overrides a dated active design patent verification', () => {
+  const scope = designPatentScope(
+    { citations: [{ identifier: 'USD879584S1', legal_status: 'active', verified_at: '2026-12-04' }] },
+    [{ patent_id: 'USD879584S1', legal_status_hint: 'abandoned', next_action: 'record_inactive_grant' }],
+  );
+  assert.equal(scope.applicable.has('USD879584S1'), true);
+  assert.equal(scope.outOfScopeIds.has('USD879584S1'), false);
 });
