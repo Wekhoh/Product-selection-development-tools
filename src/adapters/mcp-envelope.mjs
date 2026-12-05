@@ -111,14 +111,32 @@ export function inspectMcpReceiptBilling(payload, { remainingUnitsBefore = null 
   return result;
 }
 
-export function hasUpstreamErrorMarkers(obj) {
+function isBusinessItemOrPromoRecord(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  return Boolean(
+    obj.asin !== undefined ||
+    obj.rank !== undefined ||
+    obj.discount !== undefined ||
+    obj.discountPct !== undefined ||
+    obj.discountUsd !== undefined ||
+    obj.promo !== undefined ||
+    obj.coupon !== undefined ||
+    obj.keyword !== undefined ||
+    obj.offer_id !== undefined,
+  );
+}
+
+export function hasUpstreamErrorMarkers(obj, { isEnvelopeLevel = true } = {}) {
   if (!obj || typeof obj !== 'object') return false;
-  if (obj.isError === true) return true;
+  if (obj.isError === true || obj.is_error === true) return true;
   if (obj.error !== undefined && obj.error !== null && obj.error !== false && obj.error !== '') return true;
   if (Array.isArray(obj.errors) && obj.errors.length > 0) return true;
   if (obj.status === 'failed' || obj.status === 'error') return true;
-  if (obj.code !== undefined && obj.code !== null && !['OK', '0', 0, 200].includes(obj.code)) {
-    return true;
+  if (isEnvelopeLevel && !isBusinessItemOrPromoRecord(obj) && obj.code !== undefined && obj.code !== null) {
+    const normCode = typeof obj.code === 'string' ? obj.code.trim().toUpperCase() : obj.code;
+    if (!['OK', 'SUCCESS', '0', '200', 0, 200].includes(normCode)) {
+      return true;
+    }
   }
   return false;
 }
@@ -126,10 +144,10 @@ export function hasUpstreamErrorMarkers(obj) {
 export function isPayloadUpstreamFailure(rawPayload, depth = 0, seen = new Set()) {
   if (!rawPayload || typeof rawPayload !== 'object' || depth > 5 || seen.has(rawPayload)) return false;
   seen.add(rawPayload);
-  if (hasUpstreamErrorMarkers(rawPayload)) return true;
+  if (!Array.isArray(rawPayload) && hasUpstreamErrorMarkers(rawPayload, { isEnvelopeLevel: true })) return true;
   for (const key of ['structuredContent', 'data', 'result', 'response', 'payload']) {
     const child = rawPayload[key];
-    if (child && typeof child === 'object' && isPayloadUpstreamFailure(child, depth + 1, seen)) {
+    if (child && typeof child === 'object' && !Array.isArray(child) && isPayloadUpstreamFailure(child, depth + 1, seen)) {
       return true;
     }
   }
@@ -150,11 +168,26 @@ export function isPayloadUpstreamFailure(rawPayload, depth = 0, seen = new Set()
   return false;
 }
 
-export function hasEnvelopeFailureMarkers(obj) {
+export function hasEnvelopeFailureMarkers(obj, options = {}) {
   if (!obj || typeof obj !== 'object') return false;
-  if (hasUpstreamErrorMarkers(obj)) return true;
+  if (hasUpstreamErrorMarkers(obj, options)) return true;
   if (obj.dataStatus === 'NO_DATA') return true;
   return false;
+}
+
+function hasNoDataSentinel(rawPayload) {
+  if (!rawPayload || typeof rawPayload !== 'object') return false;
+  return (
+    rawPayload.dataStatus === 'NO_DATA' ||
+    rawPayload.structuredContent?.dataStatus === 'NO_DATA' ||
+    rawPayload.structuredContent?.data?.dataStatus === 'NO_DATA' ||
+    rawPayload.data?.dataStatus === 'NO_DATA'
+  );
+}
+
+function attachNoDataSentinel(body, outerNoData) {
+  if (!outerNoData || !body || typeof body !== 'object' || Array.isArray(body)) return body;
+  return body.dataStatus === 'NO_DATA' ? body : { ...body, dataStatus: 'NO_DATA' };
 }
 
 export function isFailedOrEmptyRawReceipt(rawPayload) {
@@ -170,13 +203,17 @@ export function isFailedOrEmptyRawReceipt(rawPayload) {
 export function unwrapMcpEnvelope(rawPayload) {
   if (typeof rawPayload === 'string') return markdownResponse(rawPayload);
   if (!rawPayload || typeof rawPayload !== 'object') return rawPayload;
-  if (isFailedOrEmptyRawReceipt(rawPayload)) return null;
+  if (isPayloadUpstreamFailure(rawPayload)) return null;
+  const outerNoData = hasNoDataSentinel(rawPayload);
   const body = wrappedMarkdown(rawPayload);
-  if (body !== null) return body;
+  if (body !== null) return attachNoDataSentinel(body, outerNoData);
   if (rawPayload.structuredContent?.data !== undefined) {
-    return bindRestrictionsScope(rawPayload.structuredContent.data, rawPayload, rawPayload.structuredContent);
+    const inner = bindRestrictionsScope(rawPayload.structuredContent.data, rawPayload, rawPayload.structuredContent);
+    return attachNoDataSentinel(inner, outerNoData);
   }
-  if (rawPayload.data !== undefined && typeof rawPayload.data === 'object') return bindRestrictionsScope(rawPayload.data, rawPayload);
+  if (rawPayload.data !== undefined && typeof rawPayload.data === 'object') {
+    return attachNoDataSentinel(bindRestrictionsScope(rawPayload.data, rawPayload), outerNoData);
+  }
   const blocks = Array.isArray(rawPayload) && rawPayload.some(block => block?.type === 'text') ? rawPayload : rawPayload.content;
   if (Array.isArray(blocks)) {
     for (const block of blocks) {
@@ -185,17 +222,20 @@ export function unwrapMcpEnvelope(rawPayload) {
         if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
           let parsed;
           try { parsed = JSON.parse(s); } catch { continue; }
-          if (hasEnvelopeFailureMarkers(parsed)) return null;
+          if (isPayloadUpstreamFailure(parsed)) return null;
+          const parsedNoData = outerNoData || parsed?.dataStatus === 'NO_DATA' || parsed?.data?.dataStatus === 'NO_DATA';
           if (parsed?.data !== undefined && typeof parsed.data === 'object') {
-            return hasEnvelopeFailureMarkers(parsed.data) ? null : bindRestrictionsScope(parsed.data, parsed, rawPayload);
+            return isPayloadUpstreamFailure(parsed.data)
+              ? null
+              : attachNoDataSentinel(bindRestrictionsScope(parsed.data, parsed, rawPayload), parsedNoData);
           }
-          return bindRestrictionsScope(parsed, rawPayload);
+          return attachNoDataSentinel(bindRestrictionsScope(parsed, rawPayload), parsedNoData);
         }
       }
     }
     if (Array.isArray(rawPayload)) return null;
   }
-  return bindRestrictionsScope(rawPayload);
+  return attachNoDataSentinel(bindRestrictionsScope(rawPayload), outerNoData);
 }
 
 export function isFailedUnwrappedBody(unwrapped) {
@@ -206,6 +246,7 @@ export function isFailedUnwrappedBody(unwrapped) {
 }
 
 export function terminalReceiptPage(raw) {
+  if (isFailedOrEmptyRawReceipt(raw)) return false;
   const body = unwrapMcpEnvelope(raw);
   const page = body?.page ?? body?.data?.page ?? body;
   if (page?.truncated === true || body?.truncated === true) return false;

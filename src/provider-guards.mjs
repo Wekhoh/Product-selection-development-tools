@@ -447,15 +447,37 @@ export function verifyReviewVariantOwnership(reviews, {
   target_asin = null,
   target_sku_tokens = [],
   allow_untagged_single_variant = false,
+  is_multi_variant_parent = false,
+  sku_classification_map = null,
+  target_sub_form_id = null,
 } = {}) {
   if (!Array.isArray(reviews)) throw new TypeError('reviews must be an array.');
   const normAsin = nonemptyStr(target_asin) ? target_asin.trim().toUpperCase() : null;
   const normTokens = (Array.isArray(target_sku_tokens) ? target_sku_tokens : [])
     .filter(nonemptyStr)
     .map(t => t.trim().toLowerCase());
-  if (!normAsin && normTokens.length === 0) {
-    throw new TypeError('target_asin or nonempty target_sku_tokens[] is required to verify review variant ownership.');
+  const hasSkuMap = sku_classification_map instanceof Map || (sku_classification_map && typeof sku_classification_map === 'object');
+  if (!normAsin && normTokens.length === 0 && !hasSkuMap) {
+    throw new TypeError('target_asin, nonempty target_sku_tokens[], or sku_classification_map is required to verify review variant ownership.');
   }
+
+  const lookupSkuClass = skuStr => {
+    if (!hasSkuMap) return undefined;
+    const keyExact = skuStr;
+    const keyLower = skuStr.toLowerCase();
+    const rawEntry = sku_classification_map instanceof Map
+      ? (sku_classification_map.has(keyExact) ? sku_classification_map.get(keyExact) : sku_classification_map.get(keyLower))
+      : (Object.hasOwn(sku_classification_map, keyExact) ? sku_classification_map[keyExact] : sku_classification_map[keyLower]);
+    if (rawEntry === undefined || rawEntry === null) return undefined;
+    if (typeof rawEntry === 'boolean') return rawEntry;
+    if (typeof rawEntry === 'object') {
+      if (typeof rawEntry.belongs_to_target_sub_form === 'boolean') return rawEntry.belongs_to_target_sub_form;
+      if (nonemptyStr(target_sub_form_id) && nonemptyStr(rawEntry.sub_form_id)) {
+        return rawEntry.sub_form_id.trim() === target_sub_form_id.trim();
+      }
+    }
+    return undefined;
+  };
 
   const verifiedReviews = [];
   const excludedOtherVariant = [];
@@ -469,15 +491,27 @@ export function verifyReviewVariantOwnership(reviews, {
       ? rev.skus
       : (typeof rev.sku === 'string' && rev.sku.trim() ? [rev.sku] : []);
     const skuStrings = rawSkus.map(s => String(s || '').trim()).filter(Boolean);
+    const explicitChildAsin = nonemptyStr(rev.childAsin) ? String(rev.childAsin).trim().toUpperCase() : null;
     const revChildAsin = nonemptyStr(rev.childAsin ?? rev.asin) ? String(rev.childAsin ?? rev.asin).trim().toUpperCase() : null;
+    const parentAsin = nonemptyStr(rev.parentAsin) ? String(rev.parentAsin).trim().toUpperCase() : null;
+    const multiVariantPool = is_multi_variant_parent === true ||
+      (Number.isFinite(Number(rev.variations)) && Number(rev.variations) > 1);
 
-    if (skuStrings.length === 0 && (!revChildAsin || revChildAsin === String(rev.parentAsin || '').trim().toUpperCase())) {
-      if (allow_untagged_single_variant) {
-        verifiedReviews.push({ ...rev, sku_verified: true, sku_verification_basis: 'single_variant_untagged_allowed' });
-      } else {
-        unverifiedMissingSku.push({ ...rev, sku_verified: 'unknown', reason: 'Review lacks skus[] variant metadata on parent-normalized response.' });
+    if (skuStrings.length === 0 && (!explicitChildAsin || explicitChildAsin === parentAsin)) {
+      if (multiVariantPool || !revChildAsin || revChildAsin === parentAsin) {
+        if (!multiVariantPool && allow_untagged_single_variant) {
+          verifiedReviews.push({ ...rev, sku_verified: true, sku_verification_basis: 'single_variant_untagged_allowed' });
+        } else {
+          unverifiedMissingSku.push({
+            ...rev,
+            sku_verified: 'unknown',
+            reason: multiVariantPool
+              ? 'Review lacks skus[] and childAsin on multi-variant parent listing.'
+              : 'Review lacks skus[] variant metadata on parent-normalized response.',
+          });
+        }
+        continue;
       }
-      continue;
     }
 
     const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -485,24 +519,40 @@ export function verifyReviewVariantOwnership(reviews, {
       const re = new RegExp(`(?<![A-Za-z0-9])${escapeRe(tok)}(?![A-Za-z0-9])`, 'i');
       return re.test(haystack);
     };
-    const explicitChildAsin = nonemptyStr(rev.childAsin) ? String(rev.childAsin).trim().toUpperCase() : null;
-    const parentAsin = nonemptyStr(rev.parentAsin) ? String(rev.parentAsin).trim().toUpperCase() : null;
+    const skuMapResults = skuStrings.map(lookupSkuClass);
+    const classifiedMatch = hasSkuMap && skuMapResults.some(v => v === true);
+    const classifiedMismatch = hasSkuMap && skuStrings.length > 0 && skuMapResults.every(v => v === false);
     const asinInSkus = normAsin !== null && skuStrings.some(s => tokenBoundMatch(s.toUpperCase(), normAsin));
-    const tokenMatch = normTokens.length > 0 && normTokens.every(token => skuStrings.some(sku => tokenBoundMatch(sku, token)));
-    // When target_sku_tokens[] AND skus[] are both present, never let a parent-echoed rev.asin override contradicting skus[]!
-    const hasConflictingSkuTokens = normTokens.length > 0 && skuStrings.length > 0 && !tokenMatch && !asinInSkus;
-    const asinMatch = !hasConflictingSkuTokens && normAsin !== null && (
+    // Match either within a single skus[i] string OR across a single-buyer unique-axis "Axis: Value" tuple
+    // (such as SellerSprite's ["Color: Matte Black", "Size: 10 Inch Hole Center", "Number of Items: 18"]),
+    // while strictly blocking duplicate-axis or non-keyed Franken-SKU stitching across sibling variants.
+    const singleElementTokenMatch = normTokens.length > 0 &&
+      skuStrings.some(sku => normTokens.every(token => tokenBoundMatch(sku, token)));
+    const parsedAxisPairs = skuStrings.length > 1
+      ? skuStrings.map(sku => /^([^:,;/|]+?)\s*:\s*([^:,;/|]+)$/.exec(sku))
+      : null;
+    const isUniqueAxisTuple = Boolean(
+      parsedAxisPairs &&
+      parsedAxisPairs.every(Boolean) &&
+      new Set(parsedAxisPairs.map(m => m[1].trim().toLowerCase())).size === skuStrings.length,
+    );
+    const splitAxisTupleTokenMatch = normTokens.length > 0 && isUniqueAxisTuple &&
+      normTokens.every(token => skuStrings.some(sku => tokenBoundMatch(sku, token)));
+    const tokenMatch = singleElementTokenMatch || splitAxisTupleTokenMatch;
+    // When skus[] is present and contradicts both target ASIN and target SKU tokens/classification, never let parent-echoed rev.asin override!
+    const hasConflictingSku = skuStrings.length > 0 && !asinInSkus && !tokenMatch && !classifiedMatch;
+    const asinMatch = !classifiedMismatch && !hasConflictingSku && normAsin !== null && (
       asinInSkus ||
       (explicitChildAsin !== null && explicitChildAsin === normAsin && explicitChildAsin !== parentAsin) ||
-      (normTokens.length === 0 && revChildAsin === normAsin && revChildAsin !== parentAsin)
+      (!multiVariantPool && normTokens.length === 0 && !hasSkuMap && revChildAsin === normAsin && revChildAsin !== parentAsin)
     );
 
-    if (asinMatch || tokenMatch) {
+    if (!classifiedMismatch && (classifiedMatch || asinMatch || tokenMatch)) {
       verifiedReviews.push({
         ...rev,
         sku_verified: true,
         matched_skus: skuStrings,
-        sku_verification_basis: asinMatch ? 'asin_match' : 'sku_token_match',
+        sku_verification_basis: classifiedMatch ? 'sku_classification_map' : (asinMatch ? 'asin_match' : 'sku_token_match'),
       });
     } else {
       excludedOtherVariant.push({

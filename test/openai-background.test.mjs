@@ -155,6 +155,34 @@ test('a terminal POST binds its ID before receipt storage can throw and another 
   assert.deepEqual(calls, ['POST', 'POST', 'GET']);
 });
 
+test('background Responses settle against the schema admitted with the request', async t => {
+  const schema = {
+    type: 'object',
+    properties: { verdict: { type: 'string' } },
+    required: ['verdict'],
+    additionalProperties: false,
+  };
+  const client = makeClient(t, (path, init) => {
+    assert.equal(path, '/v1/responses');
+    assert.equal(JSON.parse(init.body).text.format.schema.properties.verdict.type, 'string');
+    return Response.json(payload('resp_schema', 'completed', [{
+      type: 'message',
+      status: 'completed',
+      content: [{ type: 'output_text', text: '{"verdict":"reviewed"}' }],
+    }], usage));
+  });
+  const pending = client.createResponse({
+    input: 'Review the fixture.',
+    text: { format: { type: 'json_schema', name: 'review', strict: true, schema } },
+  });
+  schema.properties.verdict.type = 'boolean';
+
+  const receipt = await pending;
+  assert.equal(receipt.content_status, 'usable');
+  const stored = client.ledger.getAttemptById(receipt.attempt_id);
+  assert.equal(stored.response_format.schema.properties.verdict.type, 'string');
+});
+
 test('freezing a selection run blocks fresh paid admissions and keeps bound GET recovery available', async t => {
   const calls = [];
   const policy = { selectionBatchId: 'run', selectionReservoirId: 'lead', selectionTask: 'rights-prescreen' };
@@ -220,7 +248,7 @@ test('uncapped Responses and Batch reserve configurable estimates while sending 
   const rights = buildWorkflowTaskRequest('gate2_rights_prescreen', input);
   assert.equal(rights.max_output_tokens, 65_536);
   assert.equal(Object.hasOwn(rights, 'max_tool_calls'), false);
-  assert.match(rights.input[0].content[0].text, /2–3 distinct search angles.*no_public_hit_observed.*needs_verification/s);
+  assert.match(rights.input[0].content[0].text, /no_public_hit_observed.*2–3 distinct search angles.*needs_verification/s);
   assert.equal(buildWorkflowTaskRequest('rights-prescreen', input, { maxToolCalls: 9 }).max_tool_calls, 9);
 });
 

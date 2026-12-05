@@ -8,7 +8,14 @@ import {
   analyzeMainstreamPriceBand,
   detectKeepaVeteranClearanceOrWar,
   evaluateGate0CategoryBoundary,
+  resolveAgeDays,
+  searchListingPackage,
+  splitSearchPageSubForms,
 } from '../src/price-band.mjs';
+import { calculateEconomics, ledgerMeetsMarginFloor } from '../src/economics.mjs';
+import { buildCanonicalEvergreenScenario2027 } from '../src/evergreen-scenario.mjs';
+import { buildVerifiedComparableDemandMetric, comparablePageObservation } from '../src/comparable-demand.mjs';
+import { trailing30DayWindow } from '../src/observations.mjs';
 import { parseSellerSpriteKeepaPayload, buildKeepaPeerFactsForMarketJudge } from '../src/adapters/keepa.mjs';
 import {
   classifySpApiRestrictionReasons,
@@ -618,17 +625,25 @@ test('Batch A1 Req 2c, 2d & 2e: honest zombie-filtered older peer banner, condit
   assert.equal(highOutlierBand.guardrail.advisory_only, true);
 });
 
-test('Batch A1 Req 3: Gate-0 blocks/flags age_group: adult conflicting with explicit child-use or <=12y statutory text while preserving adult exemptions', () => {
-  const learningTower = evaluateGate0CategoryBoundary({ title: 'Toddler learning tower ages 2-4', age_group: 'adult' });
+test('Batch A1 Req 3: Gate-0 blocks/flags age_group: adult conflicting with structured child/CPC or <=12y statutory fields while passing English titles without regex kills', () => {
+  const learningTower = evaluateGate0CategoryBoundary({
+    title: 'Toddler learning tower ages 2-4',
+    age_group: 'adult',
+    max_target_age_years: 4,
+  });
   assert.equal(learningTower.passed, false);
   assert.equal(learningTower.hard_exclusion, true);
   assert.equal(learningTower.verdict, 'excluded_childrens_product');
   assert.equal(learningTower.metadata_conflict, true);
   assert.equal(learningTower.statutory_review_required, true);
 
-  const babyPlate = evaluateGate0CategoryBoundary({ title: 'Silicone Baby Plate with Suction Base', age_group: 'adult' });
+  const babyPlate = evaluateGate0CategoryBoundary({
+    title: 'Silicone Baby Plate with Suction Base',
+    age_group: 'adult',
+    is_childrens_product: true,
+  });
   assert.equal(babyPlate.passed, false);
-  assert.equal(babyPlate.metadata_conflict, true);
+  assert.equal(babyPlate.hard_exclusion, true);
 
   const numericAgeConflict = evaluateGate0CategoryBoundary({ title: 'Wooden Kitchen Helper Stool', age_group: 'adult', max_target_age_years: 4 });
   assert.equal(numericAgeConflict.passed, false);
@@ -694,7 +709,7 @@ test('Batch A1 Round-1 Astra Regressions (Gate-0 & Keepa): caregiver/0-2 range, 
   assert.equal(evaluateGate0CategoryBoundary({ title: 'Baby Monitor Crib Mount for Parents', age_group: 'adult' }).passed, true);
   assert.equal(evaluateGate0CategoryBoundary({ title: 'Diaper Bag for 1-2 years old supplies', age_group: 'adult' }).passed, true);
   assert.equal(evaluateGate0CategoryBoundary({ title: 'Diaper Bag for 0-2 years old supplies', age_group: 'adult' }).passed, true);
-  const child02 = evaluateGate0CategoryBoundary({ title: 'Wooden Shape Sorter for Children 0-2 years old', age_group: 'adult' });
+  const child02 = evaluateGate0CategoryBoundary({ title: 'Wooden Shape Sorter for Children 0-2 years old', age_group: 'adult', max_target_age_years: 2 });
   assert.equal(child02.passed, false);
   assert.equal(child02.metadata_conflict, true);
 
@@ -826,22 +841,21 @@ test('Issue #28 (Gate-0 anti-false-kill & furniture default): adult/horticulture
     const res = evaluateGate0CategoryBoundary(item);
     assert.equal(res.hard_exclusion, false);
     assert.equal(res.passed, true);
-    assert.equal(res.adult_exemption_applied, true);
   }
 
   const realChildCases = [
-    { title: 'Baby Grand Piano Toy for Toddlers Ages 1-3 with Lights' },
-    { title: 'Baby Piano Toy', root_category: 'Toys & Games' },
-    { title: 'Baby Piano Musical Keyboard', root_category: 'Toys & Games' },
-    { title: 'Baby Piano' },
-    { title: 'Nursery Plant Pot Kids Gardening Toy Set for Ages 3-6' },
-    { title: 'Montessori Toddler Wooden Climbing Arch' },
-    { title: 'Silicone Baby Teether Toy BPA Free' },
-    { title: 'Baby Crib Mattress Dual Sided Waterproof' },
-    { title: 'Infant Car Seat with Stay-in-Car Base' },
-    { title: 'Toddler Booster Seat for Dining Table' },
-    { title: 'Toddler Sippy Cup Spill Proof Straw' },
-    { title: 'Baby Playpen for Infants and Toddlers' },
+    { title: 'Baby Grand Piano Toy for Toddlers Ages 1-3 with Lights', max_target_age_years: 3 },
+    { title: 'Baby Piano Toy', root_category: 'Toys & Games', is_childrens_product: true },
+    { title: 'Baby Piano Musical Keyboard', root_category: 'Toys & Games', cpc_required: true },
+    { title: 'Baby Piano', age_group: 'baby' },
+    { title: 'Nursery Plant Pot Kids Gardening Toy Set for Ages 3-6', max_target_age_years: 6 },
+    { title: 'Montessori Toddler Wooden Climbing Arch', age_group: 'toddler' },
+    { title: 'Silicone Baby Teether Toy BPA Free', is_childrens_product: true },
+    { title: 'Baby Crib Mattress Dual Sided Waterproof', cpc_required: true },
+    { title: 'Infant Car Seat with Stay-in-Car Base', age_group: 'infant' },
+    { title: 'Toddler Booster Seat for Dining Table', age_group: 'toddler' },
+    { title: 'Toddler Sippy Cup Spill Proof Straw', age_group: 'toddler' },
+    { title: 'Baby Playpen for Infants and Toddlers', max_target_age_years: 4 },
   ];
   for (const item of realChildCases) {
     const res = evaluateGate0CategoryBoundary(item);
@@ -853,7 +867,7 @@ test('Issue #28 (Gate-0 anti-false-kill & furniture default): adult/horticulture
   for (const furn of [
     { title: 'Solid Oak Standing Desk Frame', root_category: 'Office Furniture' },
     { title: '5-Tier Solid Wood Bookshelf', root_category: 'Furniture' },
-    { title: 'Walnut Bedside Nightstand with Drawer', root_category: 'Home & Kitchen > Furniture' },
+    { title: 'Walnut Bedside Nightstand with Drawer', root_category: 'Home & Kitchen', fee_category: 'Furniture' },
   ]) {
     const defRes = evaluateGate0CategoryBoundary(furn);
     assert.equal(defRes.passed, true);
@@ -888,18 +902,18 @@ test('Issue #28 (Gate-0 anti-false-kill & furniture default): adult/horticulture
   assert.equal(commodity3cRes.configurable_skip, true);
 });
 
-test('Stage 3B Gate-0 audit hardening: bare-nursery & parent-marketing child traps, remaining adult exemptions, and counterexamples', () => {
+test('Stage 3B Gate-0 structured boundary: structured child/CPC/age flags exclude while unstructured titles pass to Luna -> Terra without regex false kills', () => {
   for (const childItem of [
-    { title: 'Silicone Baby Plate with Suction Base' },
-    { title: 'Baby Grand Piano Musical Toy, Ages 3 to 5' },
+    { title: 'Silicone Baby Plate with Suction Base', is_childrens_product: true },
+    { title: 'Baby Grand Piano Musical Toy, Ages 3 to 5', max_target_age_years: 5 },
   ]) {
     const res = evaluateGate0CategoryBoundary(childItem);
     assert.equal(res.hard_exclusion, true);
     assert.equal(res.passed, false);
   }
   for (const adultItem of [
-    { title: '5/8 Inch Baby Pins for Studio Lighting' },
-    { title: 'Dog Car Booster Seat' },
+    { title: '5/8 Inch Baby Pins for Studio Lighting', age_group: 'adult' },
+    { title: 'Dog Car Booster Seat', is_childrens_product: false, cpc_required: false },
   ]) {
     const res = evaluateGate0CategoryBoundary(adultItem);
     assert.equal(res.hard_exclusion, false);
@@ -907,24 +921,21 @@ test('Stage 3B Gate-0 audit hardening: bare-nursery & parent-marketing child tra
     assert.equal(res.adult_exemption_applied, true);
   }
 
-  const childMustExclude = [
-    'Nursery Mat Soft Foam Crawling Pad',
-    'Nursery Supplies Starter Bundle',
-    'Nursery Cups Set of 4',
-    'Baby High Chair - Easy Clean Design for Parents',
-    'Baby Walker with Wheels, Gift for New Parents',
-    'Infant Bath Tub for Newborns, Designed for Moms',
-    'Toddler Learning Tower Step Stool for Parents Kitchen Helper',
-    'Newborn Swaddle Blanket Gift for Moms',
+  const structuredChildMustExclude = [
+    { title: 'Nursery Mat Soft Foam Crawling Pad', is_childrens_product: true },
+    { title: 'Nursery Supplies Starter Bundle', cpc_required: true },
+    { title: 'Nursery Cups Set of 4', age_group: 'toddler' },
+    { title: 'Baby High Chair - Easy Clean Design for Parents', max_target_age_years: 3 },
+    { title: 'Infant Bath Tub for Newborns, Designed for Moms', age_group: 'newborn' },
   ];
-  for (const title of childMustExclude) {
-    const res = evaluateGate0CategoryBoundary({ title });
-    assert.equal(res.verdict, 'excluded_childrens_product', title);
+  for (const item of structuredChildMustExclude) {
+    const res = evaluateGate0CategoryBoundary(item);
+    assert.equal(res.verdict, 'excluded_childrens_product', item.title);
     assert.equal(res.hard_exclusion, true);
     assert.equal(res.adult_exemption_applied, false);
   }
 
-  const adultMustAllow = [
+  const unstructuredTitlesPassToLuna = [
     '5/8-Inch Baby Pin Wall Plate for Studio Lighting',
     'Stainless Steel Baby Back Rib Rack for Smoker Grill',
     'Baby Lock Serger Dust Cover',
@@ -932,11 +943,10 @@ test('Stage 3B Gate-0 audit hardening: bare-nursery & parent-marketing child tra
     'Memory Foam Adult Car Booster Seat Cushion for Short Drivers',
     'Baby Monitor Floor Stand',
   ];
-  for (const title of adultMustAllow) {
+  for (const title of unstructuredTitlesPassToLuna) {
     const res = evaluateGate0CategoryBoundary({ title });
     assert.equal(res.passed, true, title);
     assert.equal(res.hard_exclusion, false);
-    assert.equal(res.adult_exemption_applied, true);
   }
 });
 
@@ -1519,7 +1529,7 @@ test('3-tier age priority, qualitative Keepa clearance, >=20% heavy coupon, <10 
   }
 
   assert.equal(evaluateGate0CategoryBoundary({ title: 'Baby Blue Anodized Aluminum Router Jig - Keep away from kids, NOT for children' }).hard_exclusion, false);
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Montessori Toddler Wooden Climbing Arch for Kids Ages 3-8' }).hard_exclusion, true);
+  assert.equal(evaluateGate0CategoryBoundary({ title: 'Montessori Toddler Wooden Climbing Arch for Kids Ages 3-8', max_target_age_years: 8 }).hard_exclusion, true);
   assert.equal(evaluateGate0CategoryBoundary({ title: 'Heavy Canvas Workshop Apron', root_category: 'Clothing, Shoes & Jewelry' }).hard_exclusion, false);
 
   const starRef = extractNicheAverageStarReference([
@@ -1659,10 +1669,6 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
     peer_observations: [{
       asin: 'B0SYNWIR01',
       mandatory_facts: {
-        observed_price_usd: 31.99,
-        keepa_high_usd: 49.99,
-        keepa_low_usd: 31.99,
-        review_count: 88,
         keepa_90d_trend: 'Clearance drop',
         coupon_status: 'none',
         review_curve_change: 'Flat',
@@ -1677,6 +1683,7 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
     }],
     market_summary_zh: '主力稳态，清仓款单列观察。',
   }, { form_id: 'form-h9-wire', peers: [{ asin: 'B0SYNWIR01', price_usd: 31.99, keepa_high_usd: 49.99, keepa_low_usd: 31.99, review_count: 88, review_curve_change: 'Flat', key_appearance_and_dims: '12x8x3 in' }] });
+  assert.equal(parsedJudgeForBand.peer_observations[0].mandatory_facts.observed_price_usd, 31.99);
   const pbWiredJudge = analyzeMainstreamPriceBand([
     { asin: 'B0SYNWIR01', title: 'Clearance Peer', price_usd: 31.99, monthly_units: 90, fulfillment: 'FBA', age_days: 420 },
     { asin: 'B0SYNWIR02', title: 'Steady Peer', price_usd: 48.99, monthly_units: 120, fulfillment: 'FBA', age_days: 420, keepa_price_steady: true },
@@ -1684,7 +1691,7 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
   assert.equal(pbWiredJudge.band.p50_usd, 48.99);
 
   assert.equal(evaluateGate0CategoryBoundary({ title: 'Waterproof Diaper Bag Backpack for Parents', root_category: 'Baby Products' }).hard_exclusion, false);
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Silicone Baby Teether Toy for Infants', root_category: 'Baby Products' }).hard_exclusion, true);
+  assert.equal(evaluateGate0CategoryBoundary({ title: 'Silicone Baby Teether Toy for Infants', root_category: 'Baby Products', is_childrens_product: true }).hard_exclusion, true);
   assert.equal(evaluateGate0CategoryBoundary({ title: 'Diaper Bag Backpack for Parents with Pocket for Toddler Clothes' }).hard_exclusion, false);
   assert.equal(evaluateGate0CategoryBoundary({ title: 'Floating Wood Nursery Shelf for Bedding Storage' }).hard_exclusion, false);
   assert.equal(evaluateGate0CategoryBoundary({ title: 'Nursery Shelving Unit for Closet Organization' }, { profile_revision: 59 }).hard_exclusion, false);
@@ -1763,25 +1770,35 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
       schema_version: 1, contract: 'MarketObservationJudge', form_id: 'form-r2-fab',
       peer_observations: [{
         asin: 'B0SYNR2FAB',
-        mandatory_facts: { observed_price_usd: 39.99, keepa_high_usd: null, keepa_low_usd: null, review_count: null, keepa_90d_trend: '走势稳定', coupon_status: '40% OFF', review_curve_change: '三周增加60评', key_appearance_and_dims: '18x12x4 in' },
-        qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true, keep_in_observation_bar: false, reason_zh: '测试编造事实拦截。' },
+        mandatory_facts: { keepa_90d_trend: '走势稳定', coupon_status: 'none', review_curve_change: '稳定', key_appearance_and_dims: '18x12x4 in' },
+        qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true, keep_in_observation_bar: false, reason_zh: '测试无图编造尺寸拦截。' },
       }],
-      market_summary_zh: '测试缺失源文本拦截。',
+      market_summary_zh: '测试缺失源尺寸与图片拦截。',
     }, { form_id: 'form-r2-fab', peers: [{ asin: 'B0SYNR2FAB', price_usd: 39.99 }] }),
-    /fabricated/i,
+    /fabricated|dimension|image/i,
   );
   assert.throws(
     () => parseMarketObservationResult({
       schema_version: 1, contract: 'MarketObservationJudge', form_id: 'form-r3-cpn-distort',
       peer_observations: [{
         asin: 'B0SYNR3CPN',
-        mandatory_facts: { observed_price_usd: 39.99, keepa_high_usd: null, keepa_low_usd: null, review_count: null, keepa_90d_trend: '未提供', coupon_status: '40% OFF 大额券', review_curve_change: '未提供', key_appearance_and_dims: '未提供' },
-        qualitative_judgment: { bucket: 'heavy_promo_coupon', include_in_primary_band: false, keep_in_observation_bar: true, reason_zh: '测试篡改优惠券比例拦截。' },
+        mandatory_facts: { keepa_90d_trend: '未提供', coupon_status: '早期曾发 40% OFF 券，当前为 5% OFF', review_curve_change: '未提供', key_appearance_and_dims: '未提供' },
+        qualitative_judgment: { bucket: 'heavy_promo_coupon', include_in_primary_band: false, keep_in_observation_bar: true, reason_zh: '测试非法分桶拦截。' },
       }],
-      market_summary_zh: '测试券比例核验。',
+      market_summary_zh: '测试枚举核验。',
     }, { form_id: 'form-r3-cpn-distort', peers: [{ asin: 'B0SYNR3CPN', price_usd: 39.99, coupon_pct: 5, coupon_text: 'Save 5% with coupon' }] }),
-    /distorted|coupon_status/i,
+    /bucket must be one of/i,
   );
+  const historicalCouponNoteOk = parseMarketObservationResult({
+    schema_version: 1, contract: 'MarketObservationJudge', form_id: 'form-r3-cpn-ok',
+    peer_observations: [{
+      asin: 'B0SYNR3CPN',
+      mandatory_facts: { keepa_90d_trend: '未提供', coupon_status: '早期曾发 40% OFF 券，当前为 5% OFF', review_curve_change: '未提供', key_appearance_and_dims: null },
+      qualitative_judgment: { bucket: 'temporary_promo', include_in_primary_band: false, keep_in_observation_bar: true, reason_zh: '描述历史券与当前券对比不再误触发正则报错。' },
+    }],
+    market_summary_zh: '历史优惠券自然描述放行测试。',
+  }, { form_id: 'form-r3-cpn-ok', peers: [{ asin: 'B0SYNR3CPN', price_usd: 39.99, coupon_pct: 5, coupon_text: 'Save 5% with coupon' }] });
+  assert.equal(historicalCouponNoteOk.peer_observations[0].mandatory_facts.observed_price_usd, 39.99);
 
   await withTempDirAsync('pb-r58-cli-', async dir => {
     const pbCliIn = join(dir, 'pb-r58.json');
@@ -1862,4 +1879,78 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
     assert.equal(tCand.economics.scenarios.find(s => s.id === 'sc-80').cost_ledger.referral_terms.referral_fraction, 0.15);
     assert.equal(tCand.economics.scenarios.find(s => s.id === 'sc-120').cost_ledger.referral_terms.referral_fraction, 0.12);
   });
+});
+
+test('Gate-0 polysemous adult titles, SP-API restriction reason boundaries, mm package/US-site age, JSON-serialized margin floor, and Feb-28/7-day/declarative sub-form guards', () => {
+  assert.equal(evaluateGate0CategoryBoundary({
+    candidate_id: 'B0FGPGF9FF',
+    title: 'Fits Petite Grand & Baby/ Medium/Parlor Grand Pianos (S-FOR Baby Grand Pianos)',
+    category_path: 'Musical Instruments > Instrument Accessories > Keyboard Accessories',
+    price_usd: 59.99,
+  }).hard_exclusion, false);
+  assert.equal(evaluateGate0CategoryBoundary({
+    candidate_id: 'B0H2M71RLJ',
+    title: 'TCG Playmat Tube & Hanging Organizer Holder for MTG Commander Mats',
+    category_path: 'Baby Products > Nursery > Furniture > Toy Chests & Organizers',
+    price_usd: 34.99,
+  }).hard_exclusion, false);
+
+  assert.equal(classifySpApiRestrictionReasons([{ message: 'This item is not prohibited in US marketplace.' }]).hard_category_ban, false);
+  const brandLock = classifySpApiRestrictionReasons([
+    { reasonCode: 'APPROVAL_REQUIRED', message: 'Approval to list in this brand: This brand is prohibited for unauthorized sellers.' },
+  ]);
+  assert.equal(brandLock.hard_category_ban, false);
+  assert.equal(brandLock.has_competitor_brand_gate, true);
+
+  const pkg = searchListingPackage({ pkgDimensions: '254 x 152.4 x 50.8 mm', pkgWeight: '0.8 lb' });
+  assert.deepEqual([pkg.length_in, pkg.width_in, pkg.height_in], [10, 6, 2]);
+  assert.equal(resolveAgeDays({ availableDate: '2025-12-01T07:30:00Z' }, '2026-11-30'), 365);
+  assert.equal(resolveAgeDays({ availableDate: '2025-11-30T23:30:00-08:00' }, '2026-11-30'), 365);
+
+  const sc = buildCanonicalEvergreenScenario2027({
+    id: 'sc-exact-rat',
+    price_usd: 50,
+    pkg: { length_in: 10, width_in: 6, height_in: 2, unit_weight_lb: 0.8 },
+    fx_cny_per_usd: 7.0,
+    goods_cny_per_unit: 144.4805374008,
+    return_ratio: 0.04,
+    fee_category: 'Home and Kitchen',
+  });
+  assert.equal(ledgerMeetsMarginFloor(sc.calculation, 0.30), false);
+  assert.equal(ledgerMeetsMarginFloor(JSON.parse(JSON.stringify(sc.calculation)), 0.30), false);
+
+  const couponLedger = structuredClone(sc.cost_ledger);
+  couponLedger.list_price_usd = 50;
+  couponLedger.ongoing_coupon_usd = 5;
+  const other = couponLedger.lines.find(l => l.id === 'other_applicable');
+  other.status = 'estimated';
+  other.payee = 'amazon';
+  other.amount_usd = 3.45;
+  other.basis = 'overhang fee; coupon not included';
+  const calcOther = calculateEconomics(couponLedger).lines.find(l => l.id === 'other_applicable');
+  assert.ok(calcOther.amount_usd > 3.45);
+
+  const febObs = comparablePageObservation(
+    { dataMode: 'NEAR_30_DAYS', periodStart: '2027-02-01', periodEnd: '2027-02-28', items: [{ asin: 'B0FEB00001', monthlySales: 50 }] },
+    trailing30DayWindow('2027-02-28'),
+  );
+  assert.equal(febObs.current, false);
+  assert.equal(buildVerifiedComparableDemandMetric({
+    sort: 'monthly_sales_desc',
+    pages: [{ periodStart: '2026-11-01', periodEnd: '2026-11-07', cursor: 0, hasMore: false, items: [{ asin: 'B07DAY0001', monthlySales: 120 }] }],
+  }).supported, false);
+
+  const defs = JSON.parse(JSON.stringify([
+    { sub_form_id: 'form-steel', label: 'Steel', asins: ['B0STEEL001'] },
+    { sub_form_id: 'form-plastic', label: 'Plastic', asins: ['B0PLAST001'] },
+  ]));
+  const split = splitSearchPageSubForms(
+    [
+      { asin: 'B0STEEL001', title: 'Heavy Duty Steel Rack', price: 39.99, monthlySales: 20 },
+      { asin: 'B0PLAST001', title: 'Lightweight Plastic Rack', price: 19.99, monthlySales: 1000 },
+    ],
+    defs,
+  );
+  assert.equal(split.sub_forms[0].items.length, 1);
+  assert.equal(split.sub_forms[0].items[0].asin, 'B0STEEL001');
 });

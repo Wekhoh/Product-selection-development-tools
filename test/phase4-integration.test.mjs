@@ -219,13 +219,13 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
     const testKey = ['test', 'token', 'alpha99'].join('_');
     const candidates = [
       { candidate_id: 'SYNTH-PEER-1', title: 'Powder Coated Steel Desk Shelf 2-Pack', price_usd: 39.99 },
-      { candidate_id: 'SYNTH-BABY-2', title: 'Infant Crib Toy Organizer', price_usd: 32.00 },
+      { candidate_id: 'SYNTH-BABY-2', title: 'Infant Crib Toy Organizer', price_usd: 32.00, is_childrens_product: true },
     ];
     const decReqs = buildStage1DecisionsRequests({ candidates });
     assert.equal(decReqs.length, 1);
 
     // P1-12: Provider returns `id` (without `name`) AND swaps candidate answer order — client + parser bridge must match by verified ID, never array index!
-    const [q0Gate0, q0Vis, q1Gate0, q1Vis] = decReqs[0].questions;
+    const [q0Child, q0Holiday, q0Vis, q1Child, q1Holiday, q1Vis] = decReqs[0].questions;
     const client = new OpenAiClient({
       ledger,
       allowEnvKey: true,
@@ -237,9 +237,11 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
             id: 'dec_resp_01',
             model: 'gpt-6-luna',
             decisions: [
-              { id: q1Gate0.id, type: 'refusal', refusal: 'Ambiguous safety scope' },
+              { id: q1Child.id, type: 'refusal', refusal: 'Ambiguous safety scope' },
+              { id: q1Holiday.id, type: 'refusal', refusal: 'Ambiguous safety scope' },
               { id: q1Vis.id, type: 'refusal', refusal: 'Ambiguous thumbnail' },
-              { id: q0Gate0.id, type: 'predicate', value: false, probability: 0.02 },
+              { id: q0Child.id, type: 'predicate', value: false, probability: 0.02 },
+              { id: q0Holiday.id, type: 'predicate', value: false, probability: 0.01 },
               { id: q0Vis.id, type: 'choice', value: 'exact_peer' },
             ],
             usage: { input_tokens: 400, output_tokens: 60 },

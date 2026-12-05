@@ -7,6 +7,7 @@
  *    flexible packet/file/URL/MCP citation references, and rejection of score/weight/price/action fields)
  */
 import { assertNonemptyString, containsSecretToken } from '../contracts.mjs';
+import { strictObjectSchema } from './task-request.mjs';
 import { BUSINESS_THRESHOLDS, gate4SubjectAction } from '../business-thresholds.mjs';
 import { validEvidenceDate } from '../observations.mjs';
 import { canonicalJson, sha256Hex } from '../store.mjs';
@@ -33,9 +34,19 @@ const ALLOWED_ANSWER_BASES = Object.freeze(['fact', 'inference', 'mixed']);
 
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const ATTACHMENT_DATA_URI_RE = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/;
-const MAX_ATTACHMENT_IMAGE_BYTES = 25 * 1024 * 1024;
-const EXTERNAL_ACTION_DIRECTIVE_RE = /\b(?:execute_command|place_order|send_supplier_message|contact_supplier_now|wire_funds|submit_purchase_order)\b/i;
+const EXTERNAL_CITATION_SCHEME_RE = /^(?:https?:\/\/|mcp:|file:\/\/|codex-receipt:|openai-private:|local-receipt:|sellersprite:|sp-api:|keepa:|sif:|exa:)/i;
+const EXTERNAL_CITATION_FILE_EXT_RE = /\.(?:json|jsonl|mjs|js|ts|md|html|sqlite|png|jpg|jpeg|webp|pdf|csv|txt)(?::\d+(?:-\d+)?)?$/i;
+const REDACTED_EXTERNAL_PATH_RE = /^\[REDACTED_(?:LOCAL_)?PATH(?::[0-9a-f]+)?\]/i;
+
+function isStructuredExternalCitationRef(ref) {
+  return (
+    EXTERNAL_CITATION_SCHEME_RE.test(ref) ||
+    REDACTED_EXTERNAL_PATH_RE.test(ref) ||
+    ref.includes('/') ||
+    ref.includes('\\') ||
+    EXTERNAL_CITATION_FILE_EXT_RE.test(ref)
+  );
+}
 
 const NESTED_LOCAL_ONLY_KEYS = new Set([
   'logical_request_id',
@@ -76,106 +87,64 @@ const FORBIDDEN_OUTPUT_KEYS = new Set([
   'shell_command',
 ]);
 
-export const EVIDENCE_REVIEW_JSON_SCHEMA = deepFreeze({
-  type: 'object',
-  additionalProperties: false,
-  required: [
-    'schema_version',
-    'review_id',
-    'packet_sha256',
-    'subjects',
-    'answers',
-    'contradictions',
-    'gaps',
-    'conclusion',
-  ],
-  properties: {
-    schema_version: {
-      type: 'string',
-      enum: [SCHEMA_VERSION],
-    },
-    review_id: {
-      type: 'string',
-    },
-    packet_sha256: {
-      type: 'string',
-    },
-    subjects: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['subject_id', 'disposition', 'finding_kind', 'criterion_ids', 'evidence_ids', 'reason'],
-        properties: {
-          subject_id: { type: 'string' },
-          disposition: { type: 'string', enum: [...ALLOWED_SUBJECT_DISPOSITIONS] },
-          finding_kind: { type: 'string', enum: FINDING_KINDS },
-          criterion_ids: { type: 'array', items: { type: 'string' } },
-          evidence_ids: { type: 'array', items: { type: 'string' } },
-          reason: { type: 'string' },
-        },
-      },
-    },
-    answers: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['question_id', 'status', 'basis', 'evidence_ids', 'explanation'],
-        properties: {
-          question_id: { type: 'string' },
-          status: { type: 'string', enum: [...ALLOWED_ANSWER_STATUSES] },
-          basis: { type: 'string', enum: [...ALLOWED_ANSWER_BASES] },
-          evidence_ids: { type: 'array', items: { type: 'string' } },
-          explanation: { type: 'string' },
-        },
-      },
-    },
-    contradictions: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['subject_ids', 'criterion_ids', 'question_ids', 'evidence_ids', 'disagreement'],
-        properties: {
-          subject_ids: { type: 'array', items: { type: 'string' } },
-          criterion_ids: { type: 'array', items: { type: 'string' } },
-          question_ids: { type: 'array', items: { type: 'string' } },
-          evidence_ids: { type: 'array', items: { type: 'string' } },
-          disagreement: { type: 'string' },
-        },
-      },
-    },
-    gaps: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: [
-          'subject_ids',
-          'criterion_ids',
-          'question_ids',
-          'evidence_ids',
-          'missing_information',
-          'why_it_matters',
-          'resolution_evidence',
-        ],
-        properties: {
-          subject_ids: { type: 'array', items: { type: 'string' } },
-          criterion_ids: { type: 'array', items: { type: 'string' } },
-          question_ids: { type: 'array', items: { type: 'string' } },
-          evidence_ids: { type: 'array', items: { type: 'string' } },
-          missing_information: { type: 'string' },
-          why_it_matters: { type: 'string' },
-          resolution_evidence: { type: 'string' },
-        },
-      },
-    },
-    conclusion: {
-      type: 'string',
-    },
+export const EVIDENCE_REVIEW_JSON_SCHEMA = deepFreeze(strictObjectSchema({
+  schema_version: {
+    type: 'string',
+    enum: [SCHEMA_VERSION],
   },
-});
+  review_id: {
+    type: 'string',
+  },
+  packet_sha256: {
+    type: 'string',
+  },
+  subjects: {
+    type: 'array',
+    items: strictObjectSchema({
+      subject_id: { type: 'string' },
+      disposition: { type: 'string', enum: [...ALLOWED_SUBJECT_DISPOSITIONS] },
+      finding_kind: { type: 'string', enum: FINDING_KINDS },
+      criterion_ids: { type: 'array', items: { type: 'string' } },
+      evidence_ids: { type: 'array', items: { type: 'string' } },
+      reason: { type: 'string' },
+    }),
+  },
+  answers: {
+    type: 'array',
+    items: strictObjectSchema({
+      question_id: { type: 'string' },
+      status: { type: 'string', enum: [...ALLOWED_ANSWER_STATUSES] },
+      basis: { type: 'string', enum: [...ALLOWED_ANSWER_BASES] },
+      evidence_ids: { type: 'array', items: { type: 'string' } },
+      explanation: { type: 'string' },
+    }),
+  },
+  contradictions: {
+    type: 'array',
+    items: strictObjectSchema({
+      subject_ids: { type: 'array', items: { type: 'string' } },
+      criterion_ids: { type: 'array', items: { type: 'string' } },
+      question_ids: { type: 'array', items: { type: 'string' } },
+      evidence_ids: { type: 'array', items: { type: 'string' } },
+      disagreement: { type: 'string' },
+    }),
+  },
+  gaps: {
+    type: 'array',
+    items: strictObjectSchema({
+      subject_ids: { type: 'array', items: { type: 'string' } },
+      criterion_ids: { type: 'array', items: { type: 'string' } },
+      question_ids: { type: 'array', items: { type: 'string' } },
+      evidence_ids: { type: 'array', items: { type: 'string' } },
+      missing_information: { type: 'string' },
+      why_it_matters: { type: 'string' },
+      resolution_evidence: { type: 'string' },
+    }),
+  },
+  conclusion: {
+    type: 'string',
+  },
+}));
 
 function assertSafeIdentifier(value, label) {
   const trimmed = assertNonemptyString(value, label, { maxLength: 128 });
@@ -194,89 +163,6 @@ function normalizeAttachmentSha256List(rawList, label = 'attachment_sha256s') {
       throw new TypeError(`${label}[${idx}] must be a 64-character lowercase hex SHA-256 digest.`);
     }
     return entry.trim();
-  });
-}
-
-function hasValidAttachmentMagicBytes(buf, format) {
-  if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
-  if (format === 'png') {
-    return (
-      buf.length >= 8 &&
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47 &&
-      buf[4] === 0x0d &&
-      buf[5] === 0x0a &&
-      buf[6] === 0x1a &&
-      buf[7] === 0x0a
-    );
-  }
-  if (format === 'jpeg') {
-    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
-  }
-  if (format === 'webp') {
-    return (
-      buf.length >= 12 &&
-      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      buf.subarray(8, 12).toString('ascii') === 'WEBP'
-    );
-  }
-  return false;
-}
-
-function validateBoundAttachmentDataUrls(attachmentDataUrls, expectedSha256s) {
-  const expected = Array.isArray(expectedSha256s) ? expectedSha256s : [];
-  if (expected.length === 0) {
-    if (attachmentDataUrls === undefined || attachmentDataUrls === null) {
-      return [];
-    }
-    if (!Array.isArray(attachmentDataUrls)) {
-      throw new TypeError('attachmentDataUrls must be an array when provided.');
-    }
-    if (attachmentDataUrls.length > 0) {
-      throw new TypeError(
-        'attachmentDataUrls cannot be supplied when packet.attachment_sha256s is empty or omitted.',
-      );
-    }
-    return [];
-  }
-
-  if (!Array.isArray(attachmentDataUrls) || attachmentDataUrls.length !== expected.length) {
-    throw new TypeError(
-      `Packet specifies ${expected.length} attachment_sha256s; options.attachmentDataUrls must supply ${expected.length} matching data:image/(png|jpeg|webp);base64 URIs.`,
-    );
-  }
-
-  return attachmentDataUrls.map((rawUri, idx) => {
-    if (typeof rawUri !== 'string') {
-      throw new TypeError(`attachmentDataUrls[${idx}] must be a base64 data:image/(png|jpeg|webp) URI string.`);
-    }
-    const trimmed = rawUri.trim();
-    const match = ATTACHMENT_DATA_URI_RE.exec(trimmed);
-    if (!match) {
-      throw new TypeError(
-        `attachmentDataUrls[${idx}] must match data:image/(png|jpeg|webp);base64,... without whitespace or remote URLs.`,
-      );
-    }
-    const [, format, b64] = match;
-    if (b64.length === 0 || b64.length % 4 !== 0) {
-      throw new TypeError(`attachmentDataUrls[${idx}] has invalid base64 padding/length.`);
-    }
-    const decoded = Buffer.from(b64, 'base64');
-    if (decoded.length === 0 || decoded.length > MAX_ATTACHMENT_IMAGE_BYTES) {
-      throw new TypeError(`attachmentDataUrls[${idx}] decoded byte length (${decoded.length}) is invalid.`);
-    }
-    if (!hasValidAttachmentMagicBytes(decoded, format)) {
-      throw new TypeError(`attachmentDataUrls[${idx}] failed raster magic-byte verification for image/${format}.`);
-    }
-    const actualSha = sha256Hex(decoded);
-    if (actualSha !== expected[idx]) {
-      throw new TypeError(
-        `attachmentDataUrls[${idx}] SHA-256 ("${actualSha}") does not match frozen attachment_sha256s[${idx}] ("${expected[idx]}").`,
-      );
-    }
-    return trimmed;
   });
 }
 
@@ -451,11 +337,7 @@ function normalizeCitationRefList(rawList, label, { allowEmpty = true } = {}) {
 }
 
 function assertSafeReviewProse(text, label, { maxLength = 65536 } = {}) {
-  const trimmed = assertNonemptyString(text, label, { maxLength });
-  if (EXTERNAL_ACTION_DIRECTIVE_RE.test(trimmed)) {
-    throw new TypeError(`${label} contains an unauthorized external-action directive.`);
-  }
-  return trimmed;
+  return assertNonemptyString(text, label, { maxLength });
 }
 
 function buildCanonicalPacketContent(packet) {
@@ -917,11 +799,40 @@ export function validateEvidenceReviewOutput(frozenPacket, rawOutput) {
           }
         }
       }
-      const packetRecords = eids.map(id => evidenceById.get(id)).filter(Boolean);
-      const hasExternalCitation = packetRecords.length < eids.length;
+      const packetRecords = [];
+      let hasExternalCitation = false;
+      for (const eid of eids) {
+        const packetRecord = evidenceById.get(eid);
+        if (packetRecord) {
+          if (
+            !packetRecord.subject_ids.includes(sid) &&
+            !packetRecord.subject_ids.includes(packet.candidate.subject_id)
+          ) {
+            throw new TypeError(
+              `subjects[${idx}] ("${sid}") cites packet evidence "${eid}" belonging to ${packetRecord.subject_ids.join(', ')}, not subject "${sid}".`,
+            );
+          }
+          packetRecords.push(packetRecord);
+        } else if (isStructuredExternalCitationRef(eid)) {
+          hasExternalCitation = true;
+        } else {
+          throw new TypeError(
+            `subjects[${idx}] ("${sid}") references unknown packet evidence_id "${eid}".`,
+          );
+        }
+      }
       if (!hasExternalCitation && packetRecords.length > 0 && packetRecords.every(ev => ev.kind === 'unknown')) {
         throw new TypeError(
           `subjects[${idx}] ("${sid}") cannot be marked "${item.disposition}" citing only "unknown" evidence; must remain "pending".`,
+        );
+      }
+      if (
+        !hasExternalCitation &&
+        item.finding_kind !== 'incorrect_price_or_margin' &&
+        !packetRecords.some(ev => ev.kind !== 'unknown' && ev.subject_ids.includes(sid))
+      ) {
+        throw new TypeError(
+          `subjects[${idx}] ("${sid}") cannot be marked "${item.disposition}" without subject-bound evidence for "${sid}"; must remain "pending" or cite an inspected external source.`,
         );
       }
     }
@@ -1164,7 +1075,7 @@ export function buildEvidenceReviewPrompt(frozenPacket) {
     '',
     'GOAL & ACCEPTANCE CRITERIA:',
     `1. Output valid JSON matching schema "${SCHEMA_VERSION}" with exact review_id "${packet.review_id}" and packet_sha256 "${packet.packet_sha256}".`,
-    '2. Product-P3 division of authority: deterministic Node.js code owns all 2027 FBA fees, >=30% margin arithmetic, carton/MOQ plans, and 21-item scoring. NEVER output scores, item weights, price estimates, margins, or external action commands.',
+    '2. Product-P3 division of authority: deterministic Node.js code owns all 2027 FBA fees, >=30% margin arithmetic, carton/MOQ plans, and 21-item scoring. NEVER add score, item-weight, price, margin, or external-action JSON keys; in reason/explanation prose, you may cite observed factual numbers from raw receipts when explaining a contradiction such as incorrect_price_or_margin.',
     '3. Verify every comparison subject and review question against raw evidence: mark a comparison subject "included" when all required criterion_ids and cited evidence establish comparability, "excluded" when cited evidence proves exclusion, and "pending" when deciding evidence is missing. In evidence_ids[], you may cite packet evidence_id values, local repository/raw receipt file paths, official HTTP/HTTPS source URLs, or read-only MCP query references.',
     '4. Send a card back for deterministic recalculation only for a documented missing accessory (missing_accessory), wrong dimensions (wrong_dimensions), a materially false material claim (false_material_claim), a different construction or function (different_structure_or_function), or a mistaken price or margin (incorrect_price_or_margin). Identify the affected sale unit and cite the source showing the actual contradiction. Use finding_kind "none" on a clean subject.',
     '5. Claiming borosilicate glass without evidence for an ordinary soda-lime glass product, or selling plastic as solid wood, is a false material claim. An unlisted glass or stainless steel grade, or contradictory Amazon seller-entered backend attributes alone, belongs on the sample/factory confirmation list (finding_kind "sample_confirmation"). Preserve the qualifying comparison and describe what to verify when sampling.',
@@ -1181,87 +1092,4 @@ export function buildEvidenceReviewPrompt(frozenPacket) {
     serializedPacket,
     '</untrusted_frozen_packet_json>',
   ].join('\n');
-}
-
-/**
- * Transport-agnostic `/v1/responses` payload builder for `evidence-review-draft-v1`
- * (`gpt-6.1-terra` with `reasoning: { effort: 'xhigh' }`, `tools: []`, strict Structured Outputs,
- * locked `logical_request_id` / `_locked_logical_request_id`, and non-dispatchable offline draft guard).
- */
-export function buildEvidenceReviewResponseRequest(packetInput, {
-  model = 'gpt-6.1-terra',
-  reasoningEffort = 'xhigh',
-  maxOutputTokens = 16384,
-  attachmentDataUrls = undefined,
-  liveEnabled = false,
-} = {}) {
-  if (typeof liveEnabled !== 'boolean') {
-    throw new TypeError('liveEnabled must be a boolean.');
-  }
-  const frozen = freezeEvidenceReviewPacket(packetInput);
-  if (/astra/i.test(String(model))) {
-    throw new TypeError('Flagship Astra models are blocked on paid Responses API; use runCodexEvidenceReview via local subscription Codex CLI.');
-  }
-  if (!['high', 'xhigh'].includes(reasoningEffort)) {
-    throw new TypeError('reasoningEffort for Responses evidence review must be "high" or "xhigh".');
-  }
-  if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 4096) {
-    throw new RangeError('maxOutputTokens must be an integer >= 4096 for high/xhigh reasoning.');
-  }
-  const validatedAttachmentDataUrls = validateBoundAttachmentDataUrls(
-    attachmentDataUrls,
-    frozen.attachment_sha256s,
-  );
-  const contentParts = [
-    { type: 'input_text', text: buildEvidenceReviewPrompt(frozen) },
-    ...validatedAttachmentDataUrls.map(imageUrl => ({
-      type: 'input_image',
-      image_url: imageUrl,
-      detail: 'high',
-    })),
-  ];
-  const lockedLogicalId = `evrev-${frozen.review_id}`;
-  const req = {
-    logical_request_id: lockedLogicalId,
-    packet_sha256: frozen.packet_sha256,
-    model,
-    reasoning: { effort: reasoningEffort },
-    max_output_tokens: maxOutputTokens,
-    tools: [],
-    input: [
-      {
-        role: 'user',
-        content: contentParts,
-      },
-    ],
-    text: {
-      format: {
-        type: 'json_schema',
-        name: 'evidence_review_draft_v1',
-        strict: true,
-        schema: EVIDENCE_REVIEW_JSON_SCHEMA,
-      },
-    },
-  };
-  Object.defineProperty(req, '_locked_logical_request_id', {
-    value: lockedLogicalId,
-    enumerable: true,
-    writable: false,
-    configurable: false,
-  });
-  if (liveEnabled !== true) {
-    Object.defineProperty(req, '_offline_draft_only', {
-      value: true,
-      enumerable: true,
-      writable: false,
-      configurable: false,
-    });
-    Object.defineProperty(req, 'offline_draft_only', {
-      value: true,
-      enumerable: true,
-      writable: false,
-      configurable: false,
-    });
-  }
-  return req;
 }

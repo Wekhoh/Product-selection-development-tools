@@ -188,27 +188,6 @@ export class OpenAiAmbiguousOutcomeError extends OpenAiError {
   }
 }
 
-function defineSafeProp(obj, key, value) {
-  Object.defineProperty(obj, key, {
-    value,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
-  return obj;
-}
-
-function cloneSafeMapRecord(sourceObj) {
-  const out = Object.create(null);
-  if (!sourceObj || typeof sourceObj !== 'object') return out;
-  for (const key of Object.keys(sourceObj)) {
-    if (Object.hasOwn(sourceObj, key)) {
-      defineSafeProp(out, key, sourceObj[key]);
-    }
-  }
-  return out;
-}
-
 const requirePlainObject = (value, label) =>
   assertPlainObjectBase(value, label, OpenAiValidationError);
 
@@ -220,41 +199,26 @@ function assertOptionalBoolean(value, label) {
   return value;
 }
 
-function snapshotPlainValue(value, label = 'input', seen = new Set(), depth = 0) {
-  if (value === null || value === undefined) return value;
-  if (typeof value === 'string' || typeof value === 'boolean') return value;
+function assertRequestJsonData(value, label, depth = 0) {
+  if (value == null || typeof value === 'string' || typeof value === 'boolean') return;
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) {
       throw new OpenAiValidationError(`${label} cannot contain NaN or Infinity.`);
     }
-    return value;
+    return;
   }
   if (typeof value !== 'object') {
     throw new OpenAiValidationError(`${label} contains unsupported ${typeof value} value.`);
   }
+  // Bound recursion before walking request content or serializing it as JSON.
   if (depth > 48) {
     throw new OpenAiValidationError(`${label} exceeds maximum nesting depth.`);
   }
-  if (seen.has(value)) {
-    throw new OpenAiValidationError(`${label} contains a circular reference.`);
+  if (!Array.isArray(value) && !isPlainObject(value)) {
+    throw new OpenAiValidationError(`${label} must contain only JSON data.`);
   }
-  seen.add(value);
-  try {
-    if (Array.isArray(value)) {
-      return value.map((item, idx) => snapshotPlainValue(item, `${label}[${idx}]`, seen, depth + 1));
-    }
-    requirePlainObject(value, label);
-    const out = Object.create(null);
-    for (const key of Object.keys(value)) {
-      if (!Object.hasOwn(value, key)) continue;
-      const v = value[key];
-      if (v !== undefined) {
-        defineSafeProp(out, key, snapshotPlainValue(v, `${label}.${key}`, seen, depth + 1));
-      }
-    }
-    return out;
-  } finally {
-    seen.delete(value);
+  for (const child of Array.isArray(value) ? value : Object.values(value)) {
+    assertRequestJsonData(child, label, depth + 1);
   }
 }
 
@@ -285,7 +249,6 @@ function extractSafeProviderId(rawId, literalSecret = null) {
 }
 
 function normalizeBaseUrl(baseUrl, { allowInsecureLocalBaseUrl = false } = {}) {
-  assertOptionalBoolean(allowInsecureLocalBaseUrl, 'allowInsecureLocalBaseUrl');
   const raw = typeof baseUrl === 'string' && baseUrl.trim() ? baseUrl.trim() : DEFAULT_BASE_URL;
   let parsed;
   try {
@@ -293,23 +256,20 @@ function normalizeBaseUrl(baseUrl, { allowInsecureLocalBaseUrl = false } = {}) {
   } catch {
     throw new OpenAiValidationError('baseUrl must be a valid absolute URL.');
   }
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+  if (parsed.username || parsed.password || parsed.href.includes('?') || parsed.href.includes('#')) {
     throw new OpenAiValidationError('baseUrl must not include URL credentials, query parameters, or fragments.');
   }
-  if (parsed.protocol !== 'https:') {
-    const isLoopback = parsed.protocol === 'http:' &&
-      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1' || parsed.hostname === '[::1]');
-    if (allowInsecureLocalBaseUrl !== true || !isLoopback) {
-      throw new OpenAiPolicyError('OpenAI baseUrl must use https: protocol.', {
-        code: 'INSECURE_BASE_URL',
-      });
-    }
+  const allowLocalHttp = allowInsecureLocalBaseUrl && parsed.protocol === 'http:' &&
+    ['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname);
+  if (parsed.protocol !== 'https:' && !allowLocalHttp) {
+    throw new OpenAiPolicyError('OpenAI baseUrl must use https: protocol.', {
+      code: 'INSECURE_BASE_URL',
+    });
+  }
+  if (!parsed.hostname) {
+    throw new OpenAiValidationError('baseUrl must include a hostname.');
   }
   return raw.replace(/\/+$/, '');
-}
-
-function formatAuthHeader(apiKey) {
-  return ['Bearer', apiKey].join(' ');
 }
 
 function isAmbiguousHttpStatus(status) {
@@ -345,14 +305,9 @@ async function withBackgroundProgressResult(emitProgress, operation) {
 }
 
 function stripLocalKeys(params) {
-  const wire = Object.create(null);
-  for (const key of Object.keys(params)) {
-    if (!Object.hasOwn(params, key)) continue;
-    const v = params[key];
-    if (LOCAL_ONLY_REQUEST_KEYS.has(key) || v === undefined) continue;
-    defineSafeProp(wire, key, v);
-  }
-  return wire;
+  return Object.fromEntries(Object.entries(params).filter(([key, value]) =>
+    !LOCAL_ONLY_REQUEST_KEYS.has(key) && value !== undefined,
+  ));
 }
 
 function validateInteractiveServiceTier(rawTier, endpointLabel) {
@@ -437,10 +392,7 @@ function scrubTextForReceipt(text, literalSecret = null) {
   return s;
 }
 
-/**
- * P0-22 & P2-04: Sanitize arbitrary JSON values into `Object.create(null)` maps via `defineSafeProp`
- * WITHOUT dropping legitimate `"__proto__"`, `"constructor"`, `"toString"`, or `"valueOf"` data keys!
- */
+/** Scrub provider JSON before exposing or saving a receipt. */
 function sanitizeReceiptValue(value, depth = 0, literalSecret = null) {
   if (value === null || value === undefined) return value;
   if (depth > 64) return '[TRUNCATED_DEPTH]';
@@ -455,16 +407,12 @@ function sanitizeReceiptValue(value, depth = 0, literalSecret = null) {
   }
   if (typeof value === 'object') {
     const out = Object.create(null);
-    for (const rawKey of Object.keys(value)) {
-      if (!Object.hasOwn(value, rawKey)) continue;
-      const v = value[rawKey];
+    for (const [rawKey, v] of Object.entries(value)) {
       if (v === undefined) continue;
       const safeKey = scrubTextForReceipt(rawKey, literalSecret);
-      if (SENSITIVE_KEY_NAME_RE.test(rawKey) || SENSITIVE_KEY_NAME_RE.test(safeKey)) {
-        defineSafeProp(out, safeKey, null);
-      } else {
-        defineSafeProp(out, safeKey, sanitizeReceiptValue(v, depth + 1, literalSecret));
-      }
+      out[safeKey] = SENSITIVE_KEY_NAME_RE.test(rawKey) || SENSITIVE_KEY_NAME_RE.test(safeKey)
+        ? null
+        : sanitizeReceiptValue(v, depth + 1, literalSecret);
     }
     return out;
   }
@@ -678,24 +626,35 @@ function buildTimeoutSignal(timeoutMs, externalSignal = null) {
   return AbortSignal.timeout(ms);
 }
 
-function hasForbiddenReasoningKey(obj, seen = new Set()) {
-  if (!obj || typeof obj !== 'object' || seen.has(obj)) return null;
-  seen.add(obj);
+function sendOpenAiHttp(eff, apiKey, path, { method, body, signal }) {
+  const headers = { Authorization: `Bearer ${apiKey}` };
+  if (typeof body === 'string') headers['Content-Type'] = 'application/json';
+  return eff.fetchImpl(`${eff.baseUrl}${path}`, {
+    method,
+    redirect: 'error',
+    headers,
+    ...(body === undefined ? {} : { body }),
+    signal,
+  });
+}
+
+function hasForbiddenReasoningKey(obj) {
+  if (!obj || typeof obj !== 'object') return null;
   if (Array.isArray(obj)) {
     for (const item of obj) {
-      const found = hasForbiddenReasoningKey(item, seen);
+      const found = hasForbiddenReasoningKey(item);
       if (found) return found;
     }
     return null;
   }
-  for (const k of Object.keys(obj)) {
-    const v = obj[k];
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined) continue;
     const kl = k.toLowerCase();
     if (kl === 'reasoning' || kl === 'reasoning_effort' || kl === 'reasoningeffort') {
       return k;
     }
     if (k !== 'json' && k !== 'data' && k !== 'value' && k !== 'input_json') {
-      const nested = hasForbiddenReasoningKey(v, seen);
+      const nested = hasForbiddenReasoningKey(v);
       if (nested) return nested;
     }
   }
@@ -703,8 +662,7 @@ function hasForbiddenReasoningKey(obj, seen = new Set()) {
 }
 
 /**
- * P0-15: Validate inline `data:image/*;base64` URI, decode real raster `(width, height)`,
- * enforce `1 <= width, height <= 8192`, and compute conservative tile/patch-aware vision token bound!
+ * Require an inline raster data URI and reserve a conservative token bound for its requested detail.
  */
 function validateInlineInputImage(part, pathLabel) {
   if (part.file_id !== undefined || part.fileId !== undefined) {
@@ -760,35 +718,31 @@ function replaceValidatedInputImageNodes(inputNode) {
   }
   if (typeof inputNode === 'object') {
     if (inputNode.type === 'input_image') {
-      const cloned = cloneSafeMapRecord(inputNode);
-      if (typeof cloned.image_url === 'string') {
-        defineSafeProp(cloned, 'image_url', '[INLINE_IMAGE_DATA_URI]');
-      } else if (cloned.image_url && typeof cloned.image_url === 'object') {
-        const innerUrl = cloneSafeMapRecord(cloned.image_url);
-        defineSafeProp(innerUrl, 'url', '[INLINE_IMAGE_DATA_URI]');
-        defineSafeProp(cloned, 'image_url', innerUrl);
+      const imageUrl = inputNode.image_url;
+      if (typeof imageUrl === 'string') {
+        return { ...inputNode, image_url: '[INLINE_IMAGE_DATA_URI]' };
       }
-      return cloned;
+      if (imageUrl && typeof imageUrl === 'object') {
+        return { ...inputNode, image_url: { ...imageUrl, url: '[INLINE_IMAGE_DATA_URI]' } };
+      }
+      return inputNode;
     }
     if (Array.isArray(inputNode.content)) {
-      const cloned = cloneSafeMapRecord(inputNode);
-      defineSafeProp(cloned, 'content', inputNode.content.map(child => replaceValidatedInputImageNodes(child)));
-      return cloned;
+      return { ...inputNode, content: inputNode.content.map(replaceValidatedInputImageNodes) };
     }
   }
   return inputNode;
 }
 
 function computeWireJsonUtf8BytesWithoutImageBase64(wire) {
-  const shallowWire = cloneSafeMapRecord(wire);
-  defineSafeProp(shallowWire, 'input', replaceValidatedInputImageNodes(wire.input));
-  return utf8ByteLength(JSON.stringify(shallowWire));
+  const withoutImageBytes = { ...wire, input: replaceValidatedInputImageNodes(wire.input) };
+  return utf8ByteLength(JSON.stringify(withoutImageBytes));
 }
 
 /**
  * Validate AND normalize `/v1/decisions` `input` (`P2-input-cap`):
  *  - Requires AT MOST ONE payload key (`json`, `data`, or `value`) and no extra keys on `input_json` blocks!
- *  - Normalizes every `input_json` block to `{ type: 'input_json', json }` BEFORE measuring `<= 256 KiB` and sending!
+ *  - Normalizes every `input_json` block to `{ type: 'input_json', data }` before measuring and sending.
  */
 function validateAndNormalizeDecisionInput(input) {
   if (typeof input === 'string') {
@@ -815,13 +769,10 @@ function validateAndNormalizeDecisionInput(input) {
       if (part.content.length === 0) {
         throw new OpenAiValidationError(`${pathLabel}.content must be nonempty.`);
       }
-      const normParent = cloneSafeMapRecord(part);
-      defineSafeProp(
-        normParent,
-        'content',
-        part.content.map((inner, idx) => normalizePart(inner, `${pathLabel}.content[${idx}]`)),
-      );
-      return normParent;
+      return {
+        ...part,
+        content: part.content.map((inner, idx) => normalizePart(inner, `${pathLabel}.content[${idx}]`)),
+      };
     }
 
     const type = part.type;
@@ -868,10 +819,7 @@ function validateAndNormalizeDecisionInput(input) {
           { code: 'INPUT_JSON_TOO_LARGE' },
         );
       }
-      const normJsonPart = Object.create(null);
-      defineSafeProp(normJsonPart, 'type', 'input_json');
-      defineSafeProp(normJsonPart, 'data', jsonVal);
-      return normJsonPart;
+      return { type: 'input_json', data: jsonVal };
     }
 
     throw new OpenAiValidationError(
@@ -954,10 +902,9 @@ function validateDecisionQuestions(questions) {
           throw new OpenAiValidationError(`questions[${i}] has duplicate choice option "${key}".`);
         }
         allowedChoices.add(key);
-        const choiceObj = Object.create(null);
-        defineSafeProp(choiceObj, 'value', key);
+        const choiceObj = { value: key };
         if (opt && typeof opt === 'object' && typeof opt.description === 'string' && opt.description.trim()) {
-          defineSafeProp(choiceObj, 'description', opt.description.trim());
+          choiceObj.description = opt.description.trim();
         }
         wireChoices.push(choiceObj);
       }
@@ -1002,22 +949,19 @@ function validateDecisionQuestions(questions) {
       if (Object.hasOwn(aliasToEntry, alias)) {
         throw new OpenAiValidationError(`Duplicate question id/name "${alias}" in /v1/decisions request.`);
       }
-      defineSafeProp(aliasToEntry, alias, entry);
+      aliasToEntry[alias] = entry;
     }
     questionEntries.push(entry);
 
-    const wireQuestion = Object.create(null);
-    defineSafeProp(wireQuestion, 'type', q.type);
-    defineSafeProp(wireQuestion, 'name', canonicalName);
-    defineSafeProp(wireQuestion, 'instructions', promptText.trim());
+    const wireQuestion = { type: q.type, name: canonicalName, instructions: promptText.trim() };
     if (q.type === 'choice') {
-      defineSafeProp(wireQuestion, 'choices', wireChoices);
+      wireQuestion.choices = wireChoices;
     } else if (q.type === 'score') {
       if (Array.isArray(q.levels)) {
-        defineSafeProp(wireQuestion, 'levels', q.levels);
+        wireQuestion.levels = q.levels;
       }
-      if (scoreMin !== null) defineSafeProp(wireQuestion, 'min', scoreMin);
-      if (scoreMax !== null) defineSafeProp(wireQuestion, 'max', scoreMax);
+      if (scoreMin !== null) wireQuestion.min = scoreMin;
+      if (scoreMax !== null) wireQuestion.max = scoreMax;
     }
     normalizedQuestions.push(wireQuestion);
   }
@@ -1125,55 +1069,44 @@ function validateAndNormalizeResponsesBody(rawParams, {
   background = undefined,
   batch = false,
 } = {}) {
-  if (
-    rawParams &&
-    typeof rawParams === 'object' &&
-    (rawParams._offline_draft_only === true || rawParams.offline_draft_only === true)
-  ) {
+  const params = requirePlainObject(rawParams, 'Responses params');
+  if (params._offline_draft_only === true || params.offline_draft_only === true) {
     throw new OpenAiPolicyError(
       'Offline draft request (_offline_draft_only) was constructed without an authorized execution policy and cannot be dispatched or serialized into Batch.',
       { code: 'OFFLINE_DRAFT_NOT_DISPATCHABLE', notDispatched: true },
     );
   }
-  const lockedLogicalRequestId =
-    rawParams && typeof rawParams === 'object' && typeof rawParams._locked_logical_request_id === 'string' && rawParams._locked_logical_request_id.trim()
-      ? rawParams._locked_logical_request_id.trim()
-      : null;
-
-  const params = snapshotPlainValue(rawParams, 'Responses params');
-  requirePlainObject(params, 'Responses params');
-  if (params._offline_draft_only === true || params.offline_draft_only === true) {
-    throw new OpenAiPolicyError(
-      'Offline draft request (_offline_draft_only) cannot be dispatched or serialized into Batch.',
-      { code: 'OFFLINE_DRAFT_NOT_DISPATCHABLE', notDispatched: true },
-    );
-  }
-  if (Object.hasOwn(params, 'reasoning_effort') || Object.hasOwn(params, 'reasoningEffort')) {
+  const lockedLogicalRequestId = typeof params._locked_logical_request_id === 'string'
+    ? (params._locked_logical_request_id.trim() || null)
+    : null;
+  assertRequestJsonData(params, 'Responses params');
+  const wire = stripLocalKeys(params);
+  if (Object.hasOwn(wire, 'reasoning_effort') || Object.hasOwn(wire, 'reasoningEffort')) {
     throw new OpenAiValidationError(
       'Use structured reasoning: { effort: "..." } on /v1/responses rather than top-level reasoning_effort.',
       { code: 'LEGACY_REASONING_EFFORT_PARAM' },
     );
   }
-  if (params.stream !== undefined && params.stream !== false) {
+  if (wire.stream !== undefined && wire.stream !== false) {
     throw new OpenAiValidationError(
       '/v1/responses streaming (stream: true) is unsupported; only complete JSON responses are permitted.',
       { code: 'STREAMING_UNSUPPORTED' },
     );
   }
-  if (params.store !== undefined && typeof params.store !== 'boolean') {
+  if (wire.store !== undefined && typeof wire.store !== 'boolean') {
     throw new OpenAiValidationError('Responses store parameter must be a boolean when provided.');
   }
-  assertOptionalBoolean(params.background, 'Responses background');
-  if (batch && params.background === true) {
-    throw new OpenAiValidationError('Batch requests already run asynchronously and may not use Responses background mode.');
-  }
+  assertOptionalBoolean(wire.background, 'Responses background');
   if (batch) {
-    delete params.background;
+    if (wire.background === true) {
+      throw new OpenAiValidationError('Batch requests already run asynchronously and may not use Responses background mode.');
+    }
+    delete wire.background;
   } else {
-    params.background = background ?? params.background ?? (params.store !== false);
-    if (params.background) params.store = true;
+    wire.background = background ?? wire.background ?? (wire.store !== false);
+    if (wire.background) wire.store = true;
   }
-  const storeMode = params.store === false ? 0 : 1;
+  const storeMode = wire.store === false ? 0 : 1;
   if (storeMode === 0 && deleteAfterPersist === true) {
     throw new OpenAiValidationError(
       'Cannot combine store: false with deleteAfterPersist: true on /v1/responses.',
@@ -1189,15 +1122,13 @@ function validateAndNormalizeResponsesBody(rawParams, {
     'conversationId',
     'prompt',
   ]) {
-    if (params[unboundedKey] !== undefined && params[unboundedKey] !== null) {
+    if (wire[unboundedKey] !== undefined && wire[unboundedKey] !== null) {
       throw new OpenAiValidationError(
         `Responses parameter "${unboundedKey}" is forbidden because server-side context cannot be bounded before reservation.`,
         { code: 'UNBOUNDED_CONTEXT_REF_FORBIDDEN' },
       );
     }
   }
-
-  const wire = stripLocalKeys(params);
 
   if (wire.prompt_cache_options !== undefined) requirePlainObject(wire.prompt_cache_options, 'prompt_cache_options');
   // P0-15: Omitted service_tier stays omitted on wire (and reserves at 2x 'fast' on Terra/Sol);
@@ -1206,17 +1137,17 @@ function validateAndNormalizeResponsesBody(rawParams, {
   if (tierInfo.wireTier === undefined) {
     delete wire.service_tier;
   } else {
-    defineSafeProp(wire, 'service_tier', tierInfo.wireTier);
+    wire.service_tier = tierInfo.wireTier;
   }
 
-  defineSafeProp(wire, 'model', wire.model ?? 'gpt-6.1-terra');
+  wire.model ??= 'gpt-6.1-terra';
   const modelSpec = resolveModelPricing(wire.model, { allowAstraApi, endpoint: '/v1/responses' });
   if (modelSpec.family !== 'text') {
     throw new OpenAiValidationError(`/v1/responses requires a text/multimodal reasoning model (got "${wire.model}").`);
   }
 
-  defineSafeProp(wire, 'reasoning', wire.reasoning !== undefined ? wire.reasoning : { effort: 'xhigh' });
-  defineSafeProp(wire, 'max_output_tokens', wire.max_output_tokens ?? DEFAULT_TERRA_MAX_OUTPUT_TOKENS);
+  if (wire.reasoning === undefined) wire.reasoning = { effort: 'xhigh' };
+  wire.max_output_tokens ??= DEFAULT_TERRA_MAX_OUTPUT_TOKENS;
 
   if (!Number.isSafeInteger(wire.max_output_tokens) || wire.max_output_tokens < 1) {
     throw new OpenAiValidationError('Responses max_output_tokens must be a positive safe integer.');
@@ -1268,7 +1199,7 @@ function validateAndNormalizeResponsesBody(rawParams, {
         );
       }
       for (const k of Object.keys(rawTool)) {
-        if (!ALLOWED_WEB_SEARCH_TOOL_KEYS.has(k)) {
+        if (rawTool[k] !== undefined && !ALLOWED_WEB_SEARCH_TOOL_KEYS.has(k)) {
           throw new OpenAiValidationError(`Unsupported property "${k}" on web_search tool.`, {
             code: 'UNSUPPORTED_RESPONSES_TOOL',
           });
@@ -1294,11 +1225,11 @@ function validateAndNormalizeResponsesBody(rawParams, {
         );
       }
 
-      const cleanTool = cloneSafeMapRecord(rawTool);
+      const cleanTool = { ...rawTool };
       delete cleanTool.max_tool_calls;
-      defineSafeProp(wire, 'tools', [cleanTool]);
+      wire.tools = [cleanTool];
       if (effectiveCap == null) delete wire.max_tool_calls;
-      else defineSafeProp(wire, 'max_tool_calls', effectiveCap);
+      else wire.max_tool_calls = effectiveCap;
       maxWebSearchCalls = effectiveCap ?? uncappedWebSearchReservationCalls;
     } else if (wire.max_tool_calls != null) {
       throw new OpenAiValidationError('max_tool_calls requires tools: [{ type: "web_search" }].');
@@ -1366,26 +1297,32 @@ function extractResponsesContent(sanitizedRaw, { expectsJsonObject = false, json
 
   for (const item of outputArr) {
     if (!item || typeof item !== 'object') continue;
-    if (item.type === 'error' || (item.error !== null && item.error !== undefined)) {
-      hasInnerError = true;
-      continue;
-    }
-    if (item.status === 'failed' || item.status === 'cancelled') {
-      hasInnerError = true;
-    }
     if (item.type === 'web_search_call' || item.type === 'web_search') {
       const isCompletedSearch = item.status === undefined || item.status === null || item.status === 'completed';
       const isCapHaltedSearch =
         item.status === 'searching' &&
         sanitizedRaw?.status === 'completed' &&
         (item.incomplete_details === null || item.incomplete_details === undefined);
-      if (!isCompletedSearch && !isCapHaltedSearch && item.status !== 'failed' && item.status !== 'cancelled') {
+      const isIntermediateSearchFailure =
+        item.status === 'failed' ||
+        item.status === 'cancelled' ||
+        (item.error !== null && item.error !== undefined);
+      if (isIntermediateSearchFailure && sanitizedRaw?.status !== 'completed') {
+        hasInnerError = true;
+      } else if (!isCompletedSearch && !isCapHaltedSearch && !isIntermediateSearchFailure) {
         hasInnerIncomplete = true;
       }
       if (item.incomplete_details !== null && item.incomplete_details !== undefined) {
         hasInnerIncomplete = true;
       }
       continue;
+    }
+    if (item.type === 'error' || (item.error !== null && item.error !== undefined)) {
+      hasInnerError = true;
+      continue;
+    }
+    if (item.status === 'failed' || item.status === 'cancelled') {
+      hasInnerError = true;
     }
     if (
       (item.status !== undefined && item.status !== null && item.status !== 'completed') ||
@@ -1587,28 +1524,12 @@ export function parseBatchInputJsonl(jsonlText, {
 
 /**
  * Build validated `.jsonl` payload + cryptographic manifest for OpenAI Batch API
- * (`/v1/responses` or `/v1/images/generations`) with 50%-off conservative cent reservation.
+ * for `/v1/responses` with a 50%-discounted cost estimate.
  */
 export function buildBatchJsonl(rawRequests, options = {}) {
   if (!Array.isArray(rawRequests) || rawRequests.length < 1 || rawRequests.length > MAX_BATCH_LINES) {
     throw new OpenAiValidationError(`Batch requests must be an array of 1..${MAX_BATCH_LINES} items.`);
   }
-  // Check raw request bodies BEFORE snapshotPlainValue for _offline_draft_only / _locked_logical_request_id!
-  for (let idx = 0; idx < rawRequests.length; idx++) {
-    const rawBodyCandidate = rawRequests[idx]?.body ?? rawRequests[idx]?.request;
-    if (
-      rawBodyCandidate &&
-      typeof rawBodyCandidate === 'object' &&
-      (rawBodyCandidate._offline_draft_only === true || rawBodyCandidate.offline_draft_only === true)
-    ) {
-      throw new OpenAiPolicyError(
-        `Batch requests[${idx}].body is an offline draft (_offline_draft_only) and cannot be serialized for Batch execution.`,
-        { code: 'OFFLINE_DRAFT_NOT_DISPATCHABLE', notDispatched: true },
-      );
-    }
-  }
-
-  const requests = snapshotPlainValue(rawRequests, 'Batch requests');
   assertOptionalBoolean(options.allowAstraApi, 'allowAstraApi');
   const allowAstraApi = options.allowAstraApi === true;
   const uncappedWebSearchReservationCalls = resolveUncappedWebSearchReservationCalls(
@@ -1624,9 +1545,12 @@ export function buildBatchJsonl(rawRequests, options = {}) {
   const lineModels = Object.create(null);
   const lineSpecs = Object.create(null);
   let totalEstimatedMicrosBig = 0n;
+  const normalizeBody = body => validateAndNormalizeResponsesBody(body, {
+    allowAstraApi, batch: true, uncappedWebSearchReservationCalls,
+  });
 
-  for (let i = 0; i < requests.length; i++) {
-    const item = requirePlainObject(requests[i], `requests[${i}]`);
+  for (let i = 0; i < rawRequests.length; i++) {
+    const item = requirePlainObject(rawRequests[i], `requests[${i}]`);
     const customId = item.custom_id ?? item.customId;
     if (typeof customId !== 'string' || !customId.trim() || customId.length > 512 || /[\r\n\0]/.test(customId)) {
       throw new OpenAiValidationError(`requests[${i}].custom_id must be a nonempty single-line string (<= 512 chars).`);
@@ -1651,15 +1575,8 @@ export function buildBatchJsonl(rawRequests, options = {}) {
         `requests[${i}].url "${url}" is not supported for Batch (allowed: /v1/responses).`,
       );
     }
-    defineSafeProp(endpointCounts, url, (Object.hasOwn(endpointCounts, url) ? endpointCounts[url] : 0) + 1);
+    endpointCounts[url] = (endpointCounts[url] ?? 0) + 1;
 
-    const origBodyRef = rawRequests[i]?.body ?? rawRequests[i]?.request;
-    const rawBody = item.body ?? item.request;
-    requirePlainObject(rawBody, `requests[${i}].body`);
-
-    const normalizeBody = body => validateAndNormalizeResponsesBody(body, {
-      allowAstraApi, batch: true, uncappedWebSearchReservationCalls,
-    });
     const {
       wire,
       canonicalModel,
@@ -1668,7 +1585,7 @@ export function buildBatchJsonl(rawRequests, options = {}) {
       expectsJsonObject,
       jsonSchema,
       lockedLogicalRequestId,
-    } = normalizeBody(origBodyRef ?? rawBody);
+    } = normalizeBody(item.body ?? item.request);
     if (lockedLogicalRequestId !== null && cleanCustomId !== lockedLogicalRequestId) {
       throw new OpenAiPolicyError(
         `Batch requests[${i}].custom_id ("${cleanCustomId}") must match locked logical request ID "${lockedLogicalRequestId}".`,
@@ -1690,13 +1607,11 @@ export function buildBatchJsonl(rawRequests, options = {}) {
       seenLockedIds.add(lineLogicalId);
       lockedLogicalIds.push(lineLogicalId);
     }
-    const normalizedBody = wire;
-    const canonicalLineModel = canonicalModel;
     const lineSpecObj = {
       endpoint: '/v1/responses',
       model: canonicalModel,
       expects_json_object: expectsJsonObject,
-      schema_json: jsonSchema ?? null,
+      schema_json: jsonSchema == null ? null : structuredClone(jsonSchema),
       ...(context ? { workflow_context: context } : {}),
     };
     const explicitIn = Number.isSafeInteger(item.estimatedInputTokens) && item.estimatedInputTokens >= 0
@@ -1713,16 +1628,12 @@ export function buildBatchJsonl(rawRequests, options = {}) {
     });
     const lineEstimatedMicros = breakdown.estimated_micros;
 
-    const lineRecord = Object.create(null);
-    defineSafeProp(lineRecord, 'custom_id', cleanCustomId);
-    defineSafeProp(lineRecord, 'method', 'POST');
-    defineSafeProp(lineRecord, 'url', url);
-    defineSafeProp(lineRecord, 'body', normalizedBody);
+    const lineRecord = { custom_id: cleanCustomId, method: 'POST', url, body: wire };
     assertCleanOutgoingPayload(lineRecord, `batch_line[${i}]`);
     serializedLines.push(JSON.stringify(lineRecord));
     customIds.push(cleanCustomId);
-    defineSafeProp(lineModels, cleanCustomId, canonicalLineModel);
-    defineSafeProp(lineSpecs, cleanCustomId, lineSpecObj);
+    lineModels[cleanCustomId] = canonicalModel;
+    lineSpecs[cleanCustomId] = lineSpecObj;
     totalEstimatedMicrosBig += BigInt(lineEstimatedMicros);
   }
 
@@ -1732,18 +1643,14 @@ export function buildBatchJsonl(rawRequests, options = {}) {
   const estimatedReservationCents = microsToCeilingCents(totalEstimatedMicros, { minBillableCents: 1 });
   const endpointKeys = Object.keys(endpointCounts);
 
-  const plainEndpointCounts = cloneSafeMapRecord(endpointCounts);
-  const plainLineModels = cloneSafeMapRecord(lineModels);
-  const plainLineSpecs = cloneSafeMapRecord(lineSpecs);
-
   const batchManifest = {
     endpoint: endpointKeys.length === 1 ? endpointKeys[0] : null,
     jsonl_sha256: jsonlSha256,
     line_count: serializedLines.length,
     custom_ids: [...customIds],
     locked_logical_ids: [...lockedLogicalIds],
-    line_models: plainLineModels,
-    line_specs: plainLineSpecs,
+    line_models: lineModels,
+    line_specs: lineSpecs,
     estimated_micros: totalEstimatedMicros,
     estimated_reservation_cents: estimatedReservationCents,
   };
@@ -1753,9 +1660,9 @@ export function buildBatchJsonl(rawRequests, options = {}) {
     line_count: serializedLines.length,
     custom_ids: customIds,
     locked_logical_ids: lockedLogicalIds,
-    line_models: plainLineModels,
-    line_specs: plainLineSpecs,
-    endpoint_counts: plainEndpointCounts,
+    line_models: lineModels,
+    line_specs: lineSpecs,
+    endpoint_counts: endpointCounts,
     jsonl_sha256: jsonlSha256,
     estimated_micros: totalEstimatedMicros,
     estimated_reservation_cents: estimatedReservationCents,
@@ -1933,7 +1840,7 @@ export function parseBatchOutputJsonl(jsonlText, {
         body,
       };
       results.push(entry);
-      defineSafeProp(byCustomId, cleanId, entry);
+      byCustomId[cleanId] = entry;
       continue;
     }
 
@@ -1955,7 +1862,7 @@ export function parseBatchOutputJsonl(jsonlText, {
         body,
       };
       results.push(entry);
-      defineSafeProp(byCustomId, cleanId, entry);
+      byCustomId[cleanId] = entry;
       continue;
     }
 
@@ -2072,7 +1979,7 @@ export function parseBatchOutputJsonl(jsonlText, {
       body: domainError ? null : body,
     };
     results.push(entry);
-    defineSafeProp(byCustomId, cleanId, entry);
+    byCustomId[cleanId] = entry;
   }
   let overallContentStatus;
   if (usableCount === results.length) {
@@ -2196,7 +2103,7 @@ function validateExternalBatchManifest(rawManifest, { endpoint, allowAstraApi, e
       throw new OpenAiValidationError(`batchManifest.line_models["${trimmedId}"] must be a text/responses model.`);
     }
     cleanCustomIds.push(trimmedId);
-    defineSafeProp(cleanLineModels, trimmedId, spec.canonicalModel);
+    cleanLineModels[trimmedId] = spec.canonicalModel;
 
     const floorBreakdown = estimateCostBreakdown({
       endpoint: '/v1/responses',
@@ -2538,11 +2445,24 @@ export class OpenAiClient {
     });
   }
 
-  async _readJsonResponseSafe(res, literalSecret = null, maxBytes = DEFAULT_MAX_RESPONSE_BYTES, {
-    requireStreamingOrContentLength = false,
-    onParsed = null,
-  } = {}) {
-    const rawBytes = await readBoundedBytesResponse(res, maxBytes, { requireStreamingOrContentLength });
+  async _postAdmittedOnce(eff, apiKey, attempt, body, signal) {
+    try {
+      return await sendOpenAiHttp(eff, apiKey, attempt.endpoint, { method: 'POST', body, signal });
+    } catch (err) {
+      const reason = `Transport error/timeout/redirect on POST ${attempt.endpoint} (${scrubTextForReceipt(err?.message || 'network_error', apiKey)}); maxRetries=0.`;
+      eff.ledger.markPendingRecovery(attempt.attempt_id, { reason });
+      throw new OpenAiAmbiguousOutcomeError(reason, {
+        attemptId: attempt.attempt_id,
+        logicalRequestId: attempt.logical_request_id,
+        reservedCents: attempt.reserved_cents,
+      });
+    }
+  }
+
+  async _readJsonResponseSafe(res, literalSecret, eff, onParsed = null) {
+    const rawBytes = await readBoundedBytesResponse(res, DEFAULT_MAX_RESPONSE_BYTES, {
+      requireStreamingOrContentLength: eff.isLiveTransport,
+    });
     const rawText = rawBytes.toString('utf8');
     let parsed;
     try {
@@ -2557,7 +2477,6 @@ export class OpenAiClient {
       body: parsed ?? null,
       sanitizedBody: parsed !== undefined ? sanitizeReceiptValue(parsed, 0, literalSecret) : null,
       rawBytes,
-      rawText: rawText.trim() ? rawText : '',
       originalBodySha256: rawBytes.length ? sha256Hex(rawBytes) : null,
       scrubbedRawText,
       scrubbedRawSha256: scrubbedRawText !== null ? sha256Hex(scrubbedRawText) : null,
@@ -2565,14 +2484,11 @@ export class OpenAiClient {
   }
 
   _readAdmittedPost(res, apiKey, attempt, eff) {
-    return this._readJsonResponseSafe(res, apiKey, DEFAULT_MAX_RESPONSE_BYTES, {
-      requireStreamingOrContentLength: eff.isLiveTransport,
-      onParsed: body => {
-        const providerId = extractSafeProviderId(body?.id, apiKey);
-        if (providerId) {
-          eff.ledger.recordProviderResponseId(attempt.attempt_id, providerId, { accountScope: eff.accountScope });
-        }
-      },
+    return this._readJsonResponseSafe(res, apiKey, eff, body => {
+      const providerId = extractSafeProviderId(body?.id, apiKey);
+      if (providerId) {
+        eff.ledger.recordProviderResponseId(attempt.attempt_id, providerId, { accountScope: eff.accountScope });
+      }
     });
   }
 
@@ -2581,18 +2497,14 @@ export class OpenAiClient {
    * `1..400` questions (`predicate | choice | score`, `<= 32` choices), cumulative `<= 256 KiB` `input_json`.
    */
   async createDecision(rawParams, policy = {}) {
-    if (
-      rawParams &&
-      typeof rawParams === 'object' &&
-      (rawParams._offline_draft_only === true || rawParams.offline_draft_only === true)
-    ) {
+    const params = requirePlainObject(rawParams, 'Decision params');
+    if (params._offline_draft_only === true || params.offline_draft_only === true) {
       throw new OpenAiPolicyError(
         'Offline draft request (_offline_draft_only) cannot be dispatched to /v1/decisions.',
         { code: 'OFFLINE_DRAFT_NOT_DISPATCHABLE', notDispatched: true },
       );
     }
-    const params = snapshotPlainValue(rawParams, 'Decision params');
-    requirePlainObject(params, 'Decision params');
+    assertRequestJsonData(params, 'Decision params');
     const eff = this._resolveEffectivePolicy(policy);
     const requestSignal = buildTimeoutSignal(eff.timeoutMs, eff.signal);
 
@@ -2619,10 +2531,10 @@ export class OpenAiClient {
     if (tierInfo.wireTier === undefined) {
       delete wire.service_tier;
     } else {
-      defineSafeProp(wire, 'service_tier', tierInfo.wireTier);
+      wire.service_tier = tierInfo.wireTier;
     }
 
-    defineSafeProp(wire, 'model', wire.model ?? 'gpt-6-luna');
+    wire.model ??= 'gpt-6-luna';
     if (isAstraModel(wire.model)) {
       throw new OpenAiPolicyError(
         `Model "${wire.model}" is blocked on /v1/decisions; /v1/decisions supports only gpt-6-luna.`,
@@ -2638,8 +2550,8 @@ export class OpenAiClient {
 
     const { aliasToEntry, questionEntries, normalizedQuestions } = validateDecisionQuestions(wire.questions);
     const { normalizedInput, imageTokens } = validateAndNormalizeDecisionInput(wire.input);
-    defineSafeProp(wire, 'input', normalizedInput);
-    defineSafeProp(wire, 'questions', normalizedQuestions);
+    wire.input = normalizedInput;
+    wire.questions = normalizedQuestions;
 
     if (wire.prompt_cache_key !== undefined && (typeof wire.prompt_cache_key !== 'string' || !wire.prompt_cache_key.trim())) {
       throw new OpenAiValidationError('prompt_cache_key must be a nonempty string when provided.');
@@ -2716,27 +2628,7 @@ export class OpenAiClient {
       isLiveTransport: eff.isLiveTransport,
     });
 
-    let res;
-    try {
-      res = await eff.fetchImpl(`${eff.baseUrl}/v1/decisions`, {
-        method: 'POST',
-        redirect: 'error',
-        headers: {
-          Authorization: formatAuthHeader(apiKey),
-          'Content-Type': 'application/json',
-        },
-        body: serializedWire,
-        signal: requestSignal,
-      });
-    } catch (err) {
-      const reason = `Transport error/timeout/redirect on POST /v1/decisions (${scrubTextForReceipt(err?.message || 'network_error', apiKey)}); maxRetries=0.`;
-      ledger.markPendingRecovery(attempt.attempt_id, { reason });
-      throw new OpenAiAmbiguousOutcomeError(reason, {
-        attemptId: attempt.attempt_id,
-        logicalRequestId: attempt.logical_request_id,
-        reservedCents: attempt.reserved_cents,
-      });
-    }
+    const res = await this._postAdmittedOnce(eff, apiKey, attempt, serializedWire, requestSignal);
 
     try {
       const { okJson, body, sanitizedBody, rawBytes, originalBodySha256, scrubbedRawText, scrubbedRawSha256 } =
@@ -3021,7 +2913,6 @@ export class OpenAiClient {
       maxWebSearchCalls,
       storeMode,
       expectsJsonObject,
-      jsonSchema,
       responseFormat,
       tierInfo,
       lockedLogicalRequestId,
@@ -3047,6 +2938,8 @@ export class OpenAiClient {
     const payloadSha256 = computeRequestPayloadSha256('/v1/responses', serializedWire);
     const logicalRequestId = lockedLogicalRequestId ?? callerSuppliedLogicalId ?? `resp-req-${generatePiiSafeUuid()}`;
     const packetSha256 = eff.packetSha256 ?? requestPacketSha;
+    // Persist the schema that was serialized, even if a caller reuses its request during preflight.
+    const admittedResponseFormat = responseFormat === null ? null : structuredClone(responseFormat);
 
     const estInputTokens = Number.isSafeInteger(eff.estimatedInputTokens) && eff.estimatedInputTokens >= 0
       ? Math.max(inferredInputTokens, eff.estimatedInputTokens)
@@ -3088,33 +2981,13 @@ export class OpenAiClient {
       maxOutputTokens: wire.max_output_tokens,
       maxWebSearchCalls,
       cleanupRequired: eff.deleteAfterPersist,
-      responseFormat,
+      responseFormat: admittedResponseFormat,
       lockedLogicalIds: lockedLogicalRequestId ? [lockedLogicalRequestId] : null,
       credentialFingerprintSha256,
       isLiveTransport: eff.isLiveTransport,
     });
 
-    let res;
-    try {
-      res = await eff.fetchImpl(`${eff.baseUrl}/v1/responses`, {
-        method: 'POST',
-        redirect: 'error',
-        headers: {
-          Authorization: formatAuthHeader(apiKey),
-          'Content-Type': 'application/json',
-        },
-        body: serializedWire,
-        signal: requestSignal,
-      });
-    } catch (err) {
-      const reason = `Transport error/timeout/redirect on POST /v1/responses (${scrubTextForReceipt(err?.message || 'network_error', apiKey)}); maxRetries=0.`;
-      ledger.markPendingRecovery(attempt.attempt_id, { reason });
-      throw new OpenAiAmbiguousOutcomeError(reason, {
-        attemptId: attempt.attempt_id,
-        logicalRequestId: attempt.logical_request_id,
-        reservedCents: attempt.reserved_cents,
-      });
-    }
+    const res = await this._postAdmittedOnce(eff, apiKey, attempt, serializedWire, requestSignal);
 
     try {
       const { okJson, body, sanitizedBody, rawBytes, originalBodySha256, scrubbedRawText, scrubbedRawSha256 } =
@@ -3262,7 +3135,7 @@ export class OpenAiClient {
         requestedModel: wire.model,
         requestedServiceTier: tierInfo.ledgerTier,
         expectsJsonObject,
-        jsonSchema,
+        jsonSchema: attempt.response_format?.schema ?? null,
         expectedResponseId: null,
         httpStatus: res.status,
         originalBodySha256,
@@ -3345,6 +3218,131 @@ export class OpenAiClient {
       raw_response: rawResponse,
       ...(settled ? { already_settled: true } : {}),
     };
+  }
+
+  async recoverWorkflowBatchLine(batchAttempt, customId, request, policy = {}) {
+    const eff = this._resolveEffectivePolicy(policy);
+    const ledger = this._requireBillableLedger(eff);
+    const row = typeof batchAttempt === 'string'
+      ? ledger.getAttemptById(batchAttempt, { accountScope: eff.accountScope })
+      : ledger.getAttemptById(batchAttempt?.attempt_id, { accountScope: eff.accountScope });
+    if (!row || row.endpoint !== '/v1/batches') {
+      throw new OpenAiValidationError('recoverWorkflowBatchLine requires a recorded /v1/batches attempt.');
+    }
+    const cleanCustomId = typeof customId === 'string' ? customId.trim() : '';
+    if (!cleanCustomId) {
+      throw new OpenAiValidationError('recoverWorkflowBatchLine requires a nonempty customId.');
+    }
+    const { apiKey, credentialFingerprintSha256 } = this._resolveApiKeyAndFingerprint(eff);
+    this._assertBoundAttemptConnection(row, eff, credentialFingerprintSha256);
+
+    const manifest = row.batch_manifest ?? null;
+    const lineSpec = manifest?.line_specs?.[cleanCustomId] ?? null;
+    const buildEnvelopeFromLine = (entry) => {
+      if (!entry || entry.status !== 'completed' || !entry.body || typeof entry.body !== 'object') {
+        return {
+          ok: false,
+          usable: false,
+          status: row.status === 'completed' ? 'failed_known' : row.status,
+          content_status: entry?.content_status ?? 'invalid',
+          attempt_id: row.attempt_id,
+          logical_request_id: lineSpec?.workflow_context?.logical_request_id ?? row.logical_request_id,
+          provider_response_id: entry?.body?.id ?? row.provider_response_id,
+          batch_id: row.provider_response_id,
+          batch_custom_id: cleanCustomId,
+          usage_cost_micros: 0,
+          reused_from_ledger: true,
+        };
+      }
+      const body = entry.body;
+      const extracted = extractResponsesContent(body, {
+        expectsJsonObject: Boolean(lineSpec?.expects_json_object ?? request?.text?.format?.type === 'json_schema'),
+        jsonSchema: lineSpec?.schema_json ?? request?.text?.format?.schema ?? null,
+      });
+      const contentStatus = entry.content_status ?? extracted.contentStatus;
+      const usable = contentStatus === 'usable';
+      return {
+        ok: usable,
+        usable,
+        status: 'completed',
+        response_status: body.status ?? 'completed',
+        content_status: contentStatus,
+        attempt_id: row.attempt_id,
+        logical_request_id: lineSpec?.workflow_context?.logical_request_id ?? row.logical_request_id,
+        provider_response_id: body.id ?? row.provider_response_id,
+        batch_id: row.provider_response_id,
+        batch_custom_id: cleanCustomId,
+        model: body.model ?? lineSpec?.model ?? request?.model ?? 'gpt-6.1-terra',
+        output: body.output ?? [],
+        output_text: entry.output_text ?? extracted.outputText,
+        refusal: entry.refusal ?? extracted.refusal,
+        refusals: extracted.refusals,
+        incomplete_details: body.incomplete_details ?? null,
+        web_search_calls: extracted.webSearchCalls,
+        usage: body.usage ?? null,
+        usage_cost_micros: 0,
+        reused_from_ledger: true,
+        raw_response: body,
+      };
+    };
+
+    const savedPayload = ledger.getVerifiedPrivatePayload(row.attempt_id, 'batch_output', {
+      accountScope: eff.accountScope,
+    });
+    if (
+      savedPayload &&
+      (!manifest?.accepted_output_sha256 || savedPayload.raw_sha256 === manifest.accepted_output_sha256)
+    ) {
+      const parsedCached = parseBatchOutputJsonl(savedPayload.raw_bytes.toString('utf8'), {
+        requireWorkflowContext: false,
+        allowAstraApi: eff.allowAstraApi,
+        lineModels: manifest?.line_models ?? null,
+        lineSpecs: manifest?.line_specs ?? null,
+        expectedEndpoint: manifest?.endpoint ?? '/v1/responses',
+        literalSecret: apiKey,
+      });
+      if (Object.hasOwn(parsedCached.by_custom_id, cleanCustomId)) {
+        return buildEnvelopeFromLine(parsedCached.by_custom_id[cleanCustomId]);
+      }
+    }
+
+    if (!row.provider_response_id) {
+      return {
+        ok: false,
+        usable: false,
+        status: 'pending_recovery',
+        fenced: true,
+        attempt_id: row.attempt_id,
+        logical_request_id: lineSpec?.workflow_context?.logical_request_id ?? row.logical_request_id,
+        provider_response_id: null,
+        batch_custom_id: cleanCustomId,
+        reason: 'missing_provider_response_id',
+      };
+    }
+
+    const retrieved = await this.retrieveBatch(row.provider_response_id, {
+      ...policy,
+      attemptId: row.attempt_id,
+      downloadOutput: true,
+    });
+    const lineEntry =
+      retrieved.parsed_output?.by_custom_id?.[cleanCustomId] ??
+      retrieved.parsed_error?.by_custom_id?.[cleanCustomId] ??
+      null;
+    if (!lineEntry && (retrieved.fenced || retrieved.status === 'pending_recovery' || retrieved.status === 'in_progress')) {
+      return {
+        ok: false,
+        usable: false,
+        status: retrieved.status ?? 'pending_recovery',
+        fenced: Boolean(retrieved.fenced),
+        attempt_id: row.attempt_id,
+        logical_request_id: lineSpec?.workflow_context?.logical_request_id ?? row.logical_request_id,
+        provider_response_id: row.provider_response_id,
+        batch_id: row.provider_response_id,
+        batch_custom_id: cleanCustomId,
+      };
+    }
+    return buildEnvelopeFromLine(lineEntry);
   }
 
   replayWorkflowReceipt(attemptId, request, policy = {}) {
@@ -3616,16 +3614,12 @@ export class OpenAiClient {
     }
     let httpStatus = null;
     try {
-      const res = await eff.fetchImpl(`${eff.baseUrl}/v1/responses/${encodeURIComponent(responseId)}/cancel`, {
+      const res = await sendOpenAiHttp(eff, apiKey, `/v1/responses/${encodeURIComponent(responseId)}/cancel`, {
         method: 'POST',
-        redirect: 'error',
-        headers: { Authorization: formatAuthHeader(apiKey) },
         signal: requestSignal,
       });
       httpStatus = res.status;
-      const receipt = await this._readJsonResponseSafe(res, apiKey, DEFAULT_MAX_RESPONSE_BYTES, {
-        requireStreamingOrContentLength: eff.isLiveTransport,
-      });
+      const receipt = await this._readJsonResponseSafe(res, apiKey, eff);
       if (res.status >= 200 && res.status < 300 && receipt.okJson &&
         extractSafeProviderId(receipt.body?.id, apiKey) === responseId) {
         if (TERMINAL_RESPONSE_STATUSES.has(receipt.sanitizedBody.status) && receipt.rawBytes.length > 0) {
@@ -4129,20 +4123,14 @@ export class OpenAiClient {
       this._assertBoundAttemptConnection(boundAttempt, eff, credentialFingerprintSha256);
     }
 
-    const res = await eff.fetchImpl(`${eff.baseUrl}/v1/responses/${encodeURIComponent(safeId)}`, {
+    const res = await sendOpenAiHttp(eff, apiKey, `/v1/responses/${encodeURIComponent(safeId)}`, {
       method: 'GET',
-      redirect: 'error',
-      headers: {
-        Authorization: formatAuthHeader(apiKey),
-      },
       signal: requestSignal,
     });
     if (boundAttempt?.background_mode) requestSignal.throwIfAborted();
 
     const { okJson, body, sanitizedBody, rawBytes, originalBodySha256, scrubbedRawText, scrubbedRawSha256 } =
-      await this._readJsonResponseSafe(res, apiKey, DEFAULT_MAX_RESPONSE_BYTES, {
-        requireStreamingOrContentLength: eff.isLiveTransport,
-      });
+      await this._readJsonResponseSafe(res, apiKey, eff);
     if (boundAttempt?.background_mode) requestSignal.throwIfAborted();
 
     const observedAt = this._nowFn().toISOString();
@@ -4290,19 +4278,13 @@ export class OpenAiClient {
       return this._verifyResponseCleanupReadback(safeId, boundAttempt, eff, boundAttempt.delete_ack_receipt?.http_status ?? 200);
     }
 
-    const delRes = await eff.fetchImpl(`${eff.baseUrl}/v1/responses/${encodeURIComponent(safeId)}`, {
+    const delRes = await sendOpenAiHttp(eff, apiKey, `/v1/responses/${encodeURIComponent(safeId)}`, {
       method: 'DELETE',
-      redirect: 'error',
-      headers: {
-        Authorization: formatAuthHeader(apiKey),
-      },
       signal: requestSignal,
     });
 
     const { okJson, sanitizedBody, rawBytes: delRawBytes } =
-      await this._readJsonResponseSafe(delRes, apiKey, DEFAULT_MAX_RESPONSE_BYTES, {
-        requireStreamingOrContentLength: eff.isLiveTransport,
-      });
+      await this._readJsonResponseSafe(delRes, apiKey, eff);
 
     if ((delRes.status >= 300 && delRes.status < 400) || (delRes.status >= 400 && delRes.status !== 404)) {
       ledger.updateCleanupStatus(boundAttempt.attempt_id, {
@@ -4583,25 +4565,88 @@ export class OpenAiClient {
     };
   }
 
-  /**
-   * Upload a validated Batch `.jsonl` via `POST /v1/files` after pre-upload ledger admission,
-   * and durably bind the returned `input_file_id` via `_commitVerifiedBatchUploadReceipt` (`P0-01`).
-   */
-  async uploadBatchFile(rawParams, policy = {}) {
-    if (!isPlainObject(rawParams)) {
-      throw new OpenAiValidationError('Batch upload params must be a plain object.');
+  async _uploadBatchJsonl(eff, apiKey, credentialFingerprintSha256, attempt, jsonl, signal) {
+    const ledger = eff.ledger;
+    const standalone = attempt.endpoint === '/v1/files';
+    const stage = standalone ? 'uploadBatchFile' : 'submitBatch';
+    let res;
+    try {
+      const form = new FormData();
+      form.append('purpose', 'batch');
+      form.append('file', new Blob([jsonl], { type: 'application/jsonl' }), 'batch.jsonl');
+      res = standalone
+        ? await this._postAdmittedOnce(eff, apiKey, attempt, form, signal)
+        : await sendOpenAiHttp(eff, apiKey, '/v1/files', { method: 'POST', body: form, signal });
+
+      const { body, sanitizedBody, rawBytes, originalBodySha256, scrubbedRawText, scrubbedRawSha256 } =
+        await this._readJsonResponseSafe(res, apiKey, eff);
+      const fileId = extractSafeProviderId(body?.id, apiKey);
+      const receipt = {
+        httpStatus: res.status,
+        rawReceipt: sanitizedBody,
+        originalBodySha256,
+        rawBodyText: scrubbedRawText,
+        rawBodySha256: scrubbedRawSha256,
+      };
+      const errorDetails = {
+        attemptId: attempt.attempt_id,
+        logicalRequestId: attempt.logical_request_id,
+        httpStatus: res.status,
+      };
+      let pendingReason = null;
+      if (isAmbiguousHttpStatus(res.status)) {
+        pendingReason = `Ambiguous HTTP ${res.status} on POST /v1/files during ${stage}.`;
+      } else if (res.status >= 400) {
+        const message = sanitizedBody?.error?.message ?? `POST /v1/files rejected with HTTP ${res.status}.`;
+        ledger.recordTerminalOutcome(attempt.attempt_id, {
+          ...receipt,
+          status: 'rejected',
+          confirmedZeroCharge: true,
+          diagnosticReason: message,
+        });
+        throw new OpenAiHttpError(message, errorDetails);
+      } else if (!fileId) {
+        pendingReason = `POST /v1/files returned HTTP ${res.status} without a safe file id during ${stage}.`;
+      }
+      if (pendingReason !== null) {
+        ledger.markPendingRecovery(attempt.attempt_id, { ...receipt, reason: pendingReason });
+        throw new OpenAiAmbiguousOutcomeError(pendingReason, { ...errorDetails, reservedCents: attempt.reserved_cents });
+      }
+
+      const committed = ledger._commitVerifiedBatchUploadReceipt({
+        accountScope: eff.accountScope,
+        sourceAttemptId: attempt.attempt_id,
+        uploadedFileId: fileId,
+        apiBaseUrl: eff.baseUrl,
+        origin: this.baseOrigin,
+        credentialFingerprintSha256,
+        transportReceipt: {
+          method: 'POST',
+          httpStatus: res.status,
+          fileId,
+          bodySha256: originalBodySha256 ?? sha256Hex(rawBytes),
+        },
+      });
+      return { fileId, manifest: committed.manifest };
+    } catch (err) {
+      if (standalone) this._handlePostDispatchUnexpectedError(err, ledger, attempt, apiKey, res?.status ?? null);
+      throw err;
     }
+  }
+
+  /** Upload a validated Batch `.jsonl` and durably bind its `input_file_id`. */
+  async uploadBatchFile(params, policy = {}) {
+    requirePlainObject(params, 'Batch upload params');
     const eff = this._resolveEffectivePolicy(policy);
     const requestSignal = buildTimeoutSignal(eff.timeoutMs, eff.signal);
     const ledger = this._requireBillableLedger(eff);
 
-    const builtBatch = buildBatchJsonl(rawParams.requests, {
+    const builtBatch = buildBatchJsonl(params.requests, {
       accountScope: eff.accountScope,
-      endpoint: rawParams.endpoint ?? '/v1/responses',
+      endpoint: params.endpoint ?? '/v1/responses',
       allowAstraApi: eff.allowAstraApi,
       uncappedWebSearchReservationCalls: eff.uncappedWebSearchReservationCalls,
     });
-    const params = snapshotPlainValue(rawParams, 'Batch upload params');
     const endpointsUsed = Object.keys(builtBatch.endpoint_counts);
     if (endpointsUsed.length !== 1) {
       throw new OpenAiValidationError('A single OpenAI Batch upload must target one uniform endpoint.');
@@ -4635,134 +4680,32 @@ export class OpenAiClient {
       isLiveTransport: eff.isLiveTransport,
     });
 
-    let fileRes;
-    try {
-      const form = new FormData();
-      form.append('purpose', 'batch');
-      form.append('file', new Blob([builtBatch.jsonl], { type: 'application/jsonl' }), 'batch.jsonl');
-
-      fileRes = await eff.fetchImpl(`${eff.baseUrl}/v1/files`, {
-        method: 'POST',
-        redirect: 'error',
-        headers: { Authorization: formatAuthHeader(apiKey) },
-        body: form,
-        signal: requestSignal,
-      });
-    } catch (err) {
-      const reason = `Transport error/timeout/redirect on POST /v1/files (${scrubTextForReceipt(err?.message || 'network_error', apiKey)}).`;
-      ledger.markPendingRecovery(uploadAttempt.attempt_id, { reason });
-      throw new OpenAiAmbiguousOutcomeError(reason, {
-        attemptId: uploadAttempt.attempt_id,
-        logicalRequestId: uploadAttempt.logical_request_id,
-        reservedCents: uploadAttempt.reserved_cents,
-      });
-    }
-
-    try {
-      const { okJson, body, sanitizedBody, rawBytes: fileRawBytes, originalBodySha256, scrubbedRawText, scrubbedRawSha256 } =
-        await this._readJsonResponseSafe(fileRes, apiKey, DEFAULT_MAX_RESPONSE_BYTES, {
-          requireStreamingOrContentLength: eff.isLiveTransport,
-        });
-
-      if (isAmbiguousHttpStatus(fileRes.status)) {
-        const reason = `Ambiguous HTTP ${fileRes.status} on POST /v1/files during uploadBatchFile.`;
-        ledger.markPendingRecovery(uploadAttempt.attempt_id, {
-          httpStatus: fileRes.status,
-          rawReceipt: sanitizedBody,
-          originalBodySha256,
-          rawBodyText: scrubbedRawText,
-          rawBodySha256: scrubbedRawSha256,
-          reason,
-        });
-        throw new OpenAiAmbiguousOutcomeError(reason, {
-          attemptId: uploadAttempt.attempt_id,
-          logicalRequestId: uploadAttempt.logical_request_id,
-          httpStatus: fileRes.status,
-          reservedCents: uploadAttempt.reserved_cents,
-        });
-      }
-
-      if (fileRes.status >= 400) {
-        const msg = sanitizedBody?.error?.message ?? `POST /v1/files failed with HTTP ${fileRes.status}.`;
-        ledger.recordTerminalOutcome(uploadAttempt.attempt_id, {
-          status: 'rejected',
-          confirmedZeroCharge: true,
-          httpStatus: fileRes.status,
-          rawReceipt: sanitizedBody,
-          originalBodySha256,
-          rawBodyText: scrubbedRawText,
-          rawBodySha256: scrubbedRawSha256,
-          diagnosticReason: msg,
-        });
-        throw new OpenAiHttpError(msg, {
-          httpStatus: fileRes.status,
-          attemptId: uploadAttempt.attempt_id,
-          logicalRequestId: uploadAttempt.logical_request_id,
-        });
-      }
-
-      const uploadedFileId = okJson ? extractSafeProviderId(body?.id, apiKey) : null;
-      if (!okJson || !sanitizedBody || !uploadedFileId) {
-        const reason = 'POST /v1/files returned HTTP 200 without a safe file id; holding upload attempt in pending_recovery.';
-        ledger.markPendingRecovery(uploadAttempt.attempt_id, {
-          httpStatus: fileRes.status,
-          rawReceipt: sanitizedBody,
-          originalBodySha256,
-          rawBodyText: scrubbedRawText,
-          rawBodySha256: scrubbedRawSha256,
-          reason,
-        });
-        throw new OpenAiAmbiguousOutcomeError(reason, {
-          attemptId: uploadAttempt.attempt_id,
-          logicalRequestId: uploadAttempt.logical_request_id,
-          httpStatus: fileRes.status,
-          reservedCents: uploadAttempt.reserved_cents,
-        });
-      }
-
-      const committedUpload = ledger._commitVerifiedBatchUploadReceipt({
-        accountScope: eff.accountScope,
-        sourceAttemptId: uploadAttempt.attempt_id,
-        uploadedFileId,
-        apiBaseUrl: eff.baseUrl,
-        origin: this.baseOrigin,
-        credentialFingerprintSha256,
-        transportReceipt: {
-          method: 'POST',
-          httpStatus: fileRes.status,
-          fileId: uploadedFileId,
-          bodySha256: originalBodySha256 ?? sha256Hex(fileRawBytes ?? Buffer.alloc(0)),
-        },
-      });
-
-      return {
-        ok: true,
-        attempt_id: uploadAttempt.attempt_id,
-        logical_request_id: uploadAttempt.logical_request_id,
-        input_file_id: uploadedFileId,
-        endpoint,
-        jsonl_sha256: builtBatch.jsonl_sha256,
-        estimated_reservation_cents: builtBatch.estimated_reservation_cents,
-        batch_manifest: committedUpload.manifest,
-      };
-    } catch (err) {
-      this._handlePostDispatchUnexpectedError(err, ledger, uploadAttempt, apiKey, fileRes?.status ?? null);
-    }
+    const uploaded = await this._uploadBatchJsonl(
+      eff, apiKey, credentialFingerprintSha256, uploadAttempt, builtBatch.jsonl, requestSignal,
+    );
+    return {
+      ok: true,
+      attempt_id: uploadAttempt.attempt_id,
+      logical_request_id: uploadAttempt.logical_request_id,
+      input_file_id: uploaded.fileId,
+      endpoint,
+      jsonl_sha256: builtBatch.jsonl_sha256,
+      estimated_reservation_cents: builtBatch.estimated_reservation_cents,
+      batch_manifest: uploaded.manifest,
+    };
   }
 
   /**
    * Submit a 50%-discounted OpenAI Batch (`POST /v1/batches`, uploading `/v1/files` or verifying a durably bound `input_file_id`).
    */
-  async submitBatch(rawParams, policy = {}) {
-    if (!isPlainObject(rawParams)) {
-      throw new OpenAiValidationError('Batch params must be a plain object.');
-    }
+  async submitBatch(params, policy = {}) {
+    requirePlainObject(params, 'Batch params');
     const eff = this._resolveEffectivePolicy(policy);
     buildTimeoutSignal(eff.timeoutMs, eff.signal);
 
-    const hasRequests = rawParams.requests !== undefined && rawParams.requests !== null;
-    const hasInputFileParam = Object.hasOwn(rawParams, 'input_file_id') || Object.hasOwn(rawParams, 'inputFileId');
-    const rawInputFileId = Object.hasOwn(rawParams, 'input_file_id') ? rawParams.input_file_id : rawParams.inputFileId;
+    const hasRequests = params.requests !== undefined && params.requests !== null;
+    const hasInputFileParam = Object.hasOwn(params, 'input_file_id') || Object.hasOwn(params, 'inputFileId');
+    const rawInputFileId = Object.hasOwn(params, 'input_file_id') ? params.input_file_id : params.inputFileId;
 
     if (hasRequests && hasInputFileParam && rawInputFileId !== undefined && rawInputFileId !== null) {
       throw new OpenAiValidationError(
@@ -4776,7 +4719,7 @@ export class OpenAiClient {
 
     let inputFileId = !hasRequests ? assertSafeResourceId(rawInputFileId, 'input_file_id') : null;
 
-    let endpoint = rawParams.endpoint ?? '/v1/responses';
+    let endpoint = params.endpoint ?? '/v1/responses';
     let builtBatch = null;
     let workflowPlan;
     if (hasRequests) {
@@ -4785,23 +4728,21 @@ export class OpenAiClient {
         allowAstraApi: eff.allowAstraApi,
         uncappedWebSearchReservationCalls: eff.uncappedWebSearchReservationCalls,
       };
-      builtBatch = buildBatchJsonl(rawParams.requests, options);
+      builtBatch = buildBatchJsonl(params.requests, options);
       const endpointsUsed = Object.keys(builtBatch.endpoint_counts);
       if (endpointsUsed.length !== 1) {
         throw new OpenAiValidationError('A single OpenAI Batch submission must target one uniform endpoint.');
       }
       endpoint = endpointsUsed[0];
       if (Object.values(builtBatch.line_specs).some(spec => spec.workflow_context)) {
-        workflowPlan = planWorkflowBatch(rawParams.requests, builtBatch, this, {
+        workflowPlan = planWorkflowBatch(params.requests, builtBatch, this, {
           ...policy, ledger: this._requireBillableLedger(eff), accountScope: eff.accountScope,
-        }, endpoint, eff.logicalRequestId ?? rawParams.logical_request_id ?? rawParams.logicalRequestId);
+        }, endpoint, eff.logicalRequestId ?? params.logical_request_id ?? params.logicalRequestId);
         if (workflowPlan.reused && workflowPlan.remaining.length) {
           builtBatch = buildBatchJsonl(workflowPlan.remaining, options);
         }
       }
     }
-    const params = snapshotPlainValue(rawParams, 'Batch params');
-
     if (!ALLOWED_BATCH_ENDPOINTS.has(endpoint)) {
       throw new OpenAiValidationError(`Unsupported Batch endpoint "${String(endpoint)}".`);
     }
@@ -4911,8 +4852,6 @@ export class OpenAiClient {
       verifiedManifest = {
         ...durableUpload.manifest,
         endpoint,
-        line_models: cloneSafeMapRecord(durableUpload.manifest.line_models),
-        line_specs: cloneSafeMapRecord(durableUpload.manifest.line_specs),
         estimated_reservation_cents: reservedCents,
         input_file_id: inputFileId,
         uploaded_file_id: inputFileId,
@@ -4927,11 +4866,13 @@ export class OpenAiClient {
       throw new OpenAiValidationError('OpenAI Batch completion_window must be "24h".');
     }
 
-    let clonedMetadata = null;
+    let metadata = null;
     if (params.metadata !== undefined && params.metadata !== null) {
       requirePlainObject(params.metadata, 'metadata');
+      assertRequestJsonData(params.metadata, 'batch_metadata');
       assertCleanOutgoingPayload(params.metadata, 'batch_metadata');
-      clonedMetadata = snapshotPlainValue(params.metadata, 'metadata');
+      // Keep the admitted metadata stable while awaiting the file upload.
+      metadata = structuredClone(params.metadata);
     }
 
     const payloadIdentity = {
@@ -4941,7 +4882,7 @@ export class OpenAiClient {
       jsonl_sha256: verifiedManifest.jsonl_sha256,
       custom_ids: verifiedManifest.custom_ids,
       ...(workflowPlan ? { workflow_request_id: workflowPlan.logicalId } : {}),
-      metadata: clonedMetadata,
+      metadata,
     };
     const payloadSha256 = computeRequestPayloadSha256('/v1/batches', JSON.stringify(payloadIdentity));
     const logicalRequestId = eff.logicalRequestId ?? params.logical_request_id ?? params.logicalRequestId ??
@@ -4951,7 +4892,7 @@ export class OpenAiClient {
       this._assertBoundAttemptConnection(prior, eff, credentialFingerprintSha256);
       if (prior.provider_response_id) {
         return this.retrieveBatch(prior.provider_response_id, {
-          ...policy, attemptId: prior.attempt_id, boundWorkflowRequests: rawParams.requests,
+          ...policy, attemptId: prior.attempt_id, boundWorkflowRequests: params.requests,
         });
       }
       return {
@@ -4987,108 +4928,18 @@ export class OpenAiClient {
 
     try {
       if (!inputFileId && builtBatch) {
-        const form = new FormData();
-        form.append('purpose', 'batch');
-        form.append('file', new Blob([builtBatch.jsonl], { type: 'application/jsonl' }), 'batch.jsonl');
-
-        const fileRes = await eff.fetchImpl(`${eff.baseUrl}/v1/files`, {
-          method: 'POST',
-          redirect: 'error',
-          headers: {
-            Authorization: formatAuthHeader(apiKey),
-          },
-          body: form,
-          signal: buildTimeoutSignal(eff.timeoutMs, eff.signal),
-        });
-        const {
-          okJson: fileOk,
-          body: rawFileBody,
-          sanitizedBody: sanitizedFile,
-          rawBytes: fileRawBytes,
-          originalBodySha256: fileOrigSha,
-          scrubbedRawText: fileRawText,
-          scrubbedRawSha256: fileRawSha,
-        } = await this._readJsonResponseSafe(fileRes, apiKey, DEFAULT_MAX_RESPONSE_BYTES, {
-          requireStreamingOrContentLength: eff.isLiveTransport,
-        });
-
-        if (isAmbiguousHttpStatus(fileRes.status)) {
-          const reason = `Ambiguous HTTP ${fileRes.status} on POST /v1/files during submitBatch.`;
-          ledger.markPendingRecovery(attempt.attempt_id, {
-            httpStatus: fileRes.status,
-            rawReceipt: sanitizedFile,
-            originalBodySha256: fileOrigSha,
-            rawBodyText: fileRawText,
-            rawBodySha256: fileRawSha,
-            reason,
-          });
-          throw new OpenAiAmbiguousOutcomeError(reason, {
-            attemptId: attempt.attempt_id,
-            logicalRequestId: attempt.logical_request_id,
-            httpStatus: fileRes.status,
-            reservedCents: attempt.reserved_cents,
-          });
-        }
-        if (fileRes.status >= 400) {
-          const msg = sanitizedFile?.error?.message ?? `POST /v1/files rejected with HTTP ${fileRes.status}.`;
-          ledger.recordTerminalOutcome(attempt.attempt_id, {
-            status: 'rejected',
-            confirmedZeroCharge: true,
-            httpStatus: fileRes.status,
-            rawReceipt: sanitizedFile,
-            originalBodySha256: fileOrigSha,
-            rawBodyText: fileRawText,
-            rawBodySha256: fileRawSha,
-            diagnosticReason: msg,
-          });
-          throw new OpenAiHttpError(msg, {
-            httpStatus: fileRes.status,
-            attemptId: attempt.attempt_id,
-            logicalRequestId: attempt.logical_request_id,
-          });
-        }
-
-        const safeUploadedId = fileOk ? extractSafeProviderId(rawFileBody?.id, apiKey) : null;
-        if (!fileOk || !safeUploadedId) {
-          const reason = 'POST /v1/files returned HTTP 200 without a valid safe file JSON/id; holding in pending_recovery.';
-          ledger.markPendingRecovery(attempt.attempt_id, {
-            httpStatus: fileRes.status,
-            rawReceipt: sanitizedFile,
-            originalBodySha256: fileOrigSha,
-            rawBodyText: fileRawText,
-            rawBodySha256: fileRawSha,
-            reason,
-          });
-          throw new OpenAiAmbiguousOutcomeError(reason, {
-            attemptId: attempt.attempt_id,
-            logicalRequestId: attempt.logical_request_id,
-            httpStatus: fileRes.status,
-            reservedCents: attempt.reserved_cents,
-          });
-        }
-        inputFileId = safeUploadedId;
-
-        ledger._commitVerifiedBatchUploadReceipt({
-          accountScope: eff.accountScope,
-          sourceAttemptId: attempt.attempt_id,
-          uploadedFileId: inputFileId,
-          apiBaseUrl: eff.baseUrl,
-          origin: this.baseOrigin,
-          credentialFingerprintSha256,
-          transportReceipt: {
-            method: 'POST',
-            httpStatus: fileRes.status,
-            fileId: inputFileId,
-            bodySha256: fileOrigSha ?? sha256Hex(fileRawBytes ?? Buffer.alloc(0)),
-          },
-        });
+        const uploaded = await this._uploadBatchJsonl(
+          eff, apiKey, credentialFingerprintSha256, attempt, builtBatch.jsonl,
+          buildTimeoutSignal(eff.timeoutMs, eff.signal),
+        );
+        inputFileId = uploaded.fileId;
       }
 
       const batchWire = {
         input_file_id: inputFileId,
         endpoint,
         completion_window: '24h',
-        ...(clonedMetadata ? { metadata: clonedMetadata } : {}),
+        ...(metadata ? { metadata } : {}),
       };
       const serializedBatchWire = JSON.stringify(batchWire);
       const batchPostSha256 = sha256Hex(Buffer.from(serializedBatchWire, 'utf8'));
@@ -5102,13 +4953,8 @@ export class OpenAiClient {
         allowTestClockOverride: eff.allowTestClockOverride,
       });
 
-      const batchRes = await eff.fetchImpl(`${eff.baseUrl}/v1/batches`, {
+      const batchRes = await sendOpenAiHttp(eff, apiKey, '/v1/batches', {
         method: 'POST',
-        redirect: 'error',
-        headers: {
-          Authorization: formatAuthHeader(apiKey),
-          'Content-Type': 'application/json',
-        },
         body: serializedBatchWire,
         signal: buildTimeoutSignal(eff.timeoutMs, eff.signal),
       });
@@ -5120,9 +4966,7 @@ export class OpenAiClient {
         originalBodySha256: batchOrigSha,
         scrubbedRawText: batchRawText,
         scrubbedRawSha256: batchRawSha,
-      } = await this._readJsonResponseSafe(batchRes, apiKey, DEFAULT_MAX_RESPONSE_BYTES, {
-        requireStreamingOrContentLength: eff.isLiveTransport,
-      });
+      } = await this._readJsonResponseSafe(batchRes, apiKey, eff);
       const batchId = extractSafeProviderId(rawBatchBody?.id, apiKey);
 
       if (isAmbiguousHttpStatus(batchRes.status)) {
@@ -5307,19 +5151,13 @@ export class OpenAiClient {
       }
     }
 
-    const res = await eff.fetchImpl(`${eff.baseUrl}/v1/batches/${encodeURIComponent(safeId)}`, {
+    const res = await sendOpenAiHttp(eff, apiKey, `/v1/batches/${encodeURIComponent(safeId)}`, {
       method: 'GET',
-      redirect: 'error',
-      headers: {
-        Authorization: formatAuthHeader(apiKey),
-      },
       signal: requestSignal,
     });
 
     const { okJson, sanitizedBody: sanitized, originalBodySha256: batchGetOrigSha } =
-      await this._readJsonResponseSafe(res, apiKey, DEFAULT_MAX_RESPONSE_BYTES, {
-        requireStreamingOrContentLength: eff.isLiveTransport,
-      });
+      await this._readJsonResponseSafe(res, apiKey, eff);
     if ((res.status >= 300 && res.status < 400) || res.status >= 400 || !okJson || !sanitized) {
       throw new OpenAiHttpError(
         sanitized?.error?.message ?? `GET /v1/batches/${safeId} failed with HTTP ${res.status}.`,
@@ -5443,10 +5281,8 @@ export class OpenAiClient {
 
       const downloadBatchFileContent = async (rawFileId, label) => {
         const safeFileId = assertSafeResourceId(rawFileId, label);
-        const contentRes = await eff.fetchImpl(`${eff.baseUrl}/v1/files/${encodeURIComponent(safeFileId)}/content`, {
+        const contentRes = await sendOpenAiHttp(eff, apiKey, `/v1/files/${encodeURIComponent(safeFileId)}/content`, {
           method: 'GET',
-          redirect: 'error',
-          headers: { Authorization: formatAuthHeader(apiKey) },
           signal: buildTimeoutSignal(eff.timeoutMs, eff.signal),
         });
         if ((contentRes.status >= 300 && contentRes.status < 400) || contentRes.status >= 400) {
@@ -5480,6 +5316,15 @@ export class OpenAiClient {
             throw new OpenAiBudgetError(
               `Settled Batch "${safeId}" redownloaded output SHA-256 (${outputSha256}) does not match accepted_output_sha256 (${manifest.accepted_output_sha256}).`,
               { code: 'BATCH_OUTPUT_DIGEST_MISMATCH' },
+            );
+          }
+
+          if (boundAttempt && !eff.ledger.readOnly) {
+            eff.ledger.savePrivatePayload(
+              boundAttempt.attempt_id,
+              'batch_output',
+              Buffer.from(downloadedOut.jsonlText, 'utf8'),
+              { literalSecret: apiKey },
             );
           }
 

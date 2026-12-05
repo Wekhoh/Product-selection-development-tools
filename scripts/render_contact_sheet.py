@@ -29,7 +29,18 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MiB hard read cap before decoding
 MAX_REDIRECTS = 5
 EMAIL_PII_RE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
-CN_PHONE_PII_RE = re.compile(r"(?<!\d)1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?!\d)")
+CN_CONTACT_PREFIX_PHONE_RE = re.compile(
+    r"((?:电话|手机|微信|客服|联系|热线|tel|phone|mob|mobile|vx|wechat)\s*[:：]?\s*)1[3-9]\d(?:[\s-]?\d{4}){2}(?!\d)",
+    re.IGNORECASE,
+)
+CN_PHONE_PII_RE = re.compile(
+    r"(?<![\dA-Za-z.-])(?:"
+    r"1[3-9]\d{9}"
+    r"|1[3-9]\d\s\d{4}\s\d{4}"
+    r"|1[3-9]\d-(?!\d{2}00-\d{2}00(?![\d]))\d{4}-\d{4}"
+    r")(?![\dA-Za-z.-]|\s*(?:mm|cm|in|ft|kg|lb|ml|px|毫米|厘米)\b)",
+    re.IGNORECASE,
+)
 
 
 def _is_public_http_url(url: str) -> bool:
@@ -135,9 +146,45 @@ def scrub_pii_label(value: Any, fallback: str = "") -> str:
     raw = safe_text(value, fallback)
     if not raw or raw == fallback:
         return raw
-    if EMAIL_PII_RE.search(raw) or CN_PHONE_PII_RE.search(raw):
-        return "[REDACTED]"
-    return raw
+    scrubbed = EMAIL_PII_RE.sub("[REDACTED]", raw)
+    scrubbed = CN_CONTACT_PREFIX_PHONE_RE.sub(r"\1[REDACTED]", scrubbed)
+    scrubbed = CN_PHONE_PII_RE.sub("[REDACTED]", scrubbed)
+    return scrubbed
+
+
+def _first_finite(item: dict[str, Any], keys: tuple[str, ...]) -> float | int | None:
+    for k in keys:
+        v = item.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+            return v
+    return None
+
+
+def _format_coupon_badge(item: dict[str, Any]) -> str:
+    pct = _first_finite(item, ("ongoing_coupon_pct", "coupon_pct"))
+    if pct is not None and 0 < pct < 1:
+        return f"Coupon {round(pct * 100):g}%"
+    if pct is not None and 1 <= pct < 100:
+        return f"Coupon {pct:g}%"
+    usd = _first_finite(item, ("ongoing_coupon_usd", "coupon_usd"))
+    if usd is not None and usd > 0:
+        return f"Coupon -${usd:g}"
+    raw_cpn = item.get("coupon")
+    if isinstance(raw_cpn, (int, float)) and not isinstance(raw_cpn, bool) and math.isfinite(raw_cpn) and raw_cpn > 0:
+        return f"Coupon -${raw_cpn:g}"
+    if isinstance(raw_cpn, str) and raw_cpn.strip() and raw_cpn.strip() != "0":
+        cleaned = scrub_pii_label(raw_cpn.strip(), "")
+        if cleaned:
+            prefix = "" if cleaned.lower().startswith("coupon") else "Coupon "
+            return truncate(f"{prefix}{cleaned}", 18)
+    return ""
+
+
+def scrub_pii_id(value: Any, fallback: str = "") -> str:
+    raw = safe_text(value, fallback)
+    if not raw or raw == fallback:
+        return raw
+    return EMAIL_PII_RE.sub("[REDACTED]", raw)
 
 
 def detect_sheet_mode(raw: Any, items: list[dict[str, Any]], explicit_mode: str = "auto") -> str:
@@ -337,6 +384,15 @@ def render_contact_sheet(
     missing = 0
     resolved_base = base_dir or Path.cwd()
     manifest_rows: list[dict[str, Any]] = []
+    observed_children_by_parent: dict[str, set[str]] = {}
+    if resolved_mode == "amazon":
+        for raw_it in items:
+            if not isinstance(raw_it, dict):
+                continue
+            p_raw = safe_text(raw_it.get("parent_asin") or raw_it.get("parent") or raw_it.get("parentAsin"), "").upper()
+            a_raw = safe_text(raw_it.get("asin") or raw_it.get("candidate_id") or raw_it.get("id"), "").upper()
+            if p_raw:
+                observed_children_by_parent.setdefault(p_raw, set()).add(a_raw or p_raw)
 
     for i, item in enumerate(selected):
         r = i // cols
@@ -403,7 +459,7 @@ def render_contact_sheet(
                 draw.rectangle([badge_x0, y0 + 8, x1 - 8, y0 + 32], fill=(242, 244, 247), outline=(180, 188, 198), width=1)
                 draw.text((badge_x0 + 8, y0 + 12), badge_text, fill=(25, 45, 70), font=font_small)
 
-            offer_id = scrub_pii_label(item.get("offer_id") or item.get("id"), f"OFFER-{i + 1}")
+            offer_id = scrub_pii_id(item.get("offer_id") or item.get("id"), f"OFFER-{i + 1}")
             raw_price_cny = item.get("price_cny", item.get("unit_price_cny", item.get("price")))
             price_cny = (
                 float(raw_price_cny)
@@ -422,7 +478,7 @@ def render_contact_sheet(
             clean_full_title = scrub_pii_label(item.get("title") or item.get("offer_title"), "")
             item_title = truncate(clean_full_title, 48)
             raw_factory_id = item.get("factory_id")
-            safe_factory_id = scrub_pii_label(raw_factory_id, "") if raw_factory_id is not None else ""
+            safe_factory_id = scrub_pii_id(raw_factory_id, "") if raw_factory_id is not None else ""
             if safe_factory_id == "[REDACTED]":
                 safe_factory_id = ""
 
@@ -459,22 +515,55 @@ def render_contact_sheet(
             continue
 
         # Optional cluster badge top-right (Amazon 4x4 mode)
-        cluster = item.get("cluster")
-        if isinstance(cluster, str) and cluster.strip():
-            cl_text = truncate(cluster.strip(), 14)
+        raw_cluster = item.get("cluster")
+        cluster = scrub_pii_label(raw_cluster, "") if isinstance(raw_cluster, str) and raw_cluster.strip() else None
+        if cluster:
+            cl_text = truncate(cluster, 14)
             cl_w = max(56, len(cl_text) * 8 + 16)
             draw.rectangle([x1 - cl_w - 8, y0 + 8, x1 - 8, y0 + 32], fill=(242, 244, 247), outline=(180, 188, 198), width=1)
             draw.text((x1 - cl_w, y0 + 12), cl_text, fill=(25, 45, 70), font=font_small)
 
-        asin = safe_text(item.get("asin") or item.get("candidate_id") or item.get("id"), f"ITEM-{i + 1}")
-        list_price = item.get("list_price_usd", item.get("price_usd", item.get("price")))
-        net_price = item.get("net_price_usd", item.get("promo_price_usd", item.get("net_effective_price_usd")))
-        if list_price is None and isinstance(net_price, (int, float)) and not isinstance(net_price, bool):
+        asin = scrub_pii_id(item.get("asin") or item.get("candidate_id") or item.get("id"), f"ITEM-{i + 1}")
+        raw_parent = safe_text(item.get("parent_asin") or item.get("parent") or item.get("parentAsin"), "")
+        parent_asin = scrub_pii_id(raw_parent, "").upper() if raw_parent else ""
+        raw_vars = _first_finite(item, ("variations", "variationCount", "variant_count"))
+        total_variations = int(raw_vars) if raw_vars is not None and raw_vars >= 1 else None
+        raw_obs_children = _first_finite(item, ("observed_child_count", "observed_variant_count"))
+        observed_variant_count = (
+            int(raw_obs_children)
+            if raw_obs_children is not None and raw_obs_children >= 1
+            else (len(observed_children_by_parent.get(parent_asin, set())) if parent_asin else None)
+        )
+        parent_variant_badge = ""
+        if parent_asin and total_variations is not None:
+            parent_variant_badge = f"Parent {parent_asin} ({observed_variant_count or 1}/{total_variations} variants)"
+        elif total_variations is not None and total_variations > 1:
+            parent_variant_badge = f"Parent ({observed_variant_count or 1}/{total_variations} variants)"
+        elif parent_asin and parent_asin != asin.upper():
+            parent_variant_badge = f"Parent {parent_asin}"
+
+        coupon_badge = _format_coupon_badge(item)
+        if coupon_badge:
+            cpn_box_w = min(max(64, cell_width // 2), int(math.ceil(draw.textlength(coupon_badge, font=font_small))) + 14)
+            draw.rectangle([x0 + 8, fy - 28, x0 + 8 + cpn_box_w, fy - 4], fill=(236, 253, 243), outline=(110, 205, 145), width=1)
+            draw.text((x0 + 15, fy - 24), truncate_to_width(draw, coupon_badge, font_small, cpn_box_w - 12), fill=(15, 95, 50), font=font_small)
+
+        if parent_variant_badge:
+            pv_max_w = max(80, cell_width - (16 + (cell_width // 2 if coupon_badge else 0)))
+            pv_short = truncate_to_width(draw, parent_variant_badge, font_small, pv_max_w - 12)
+            pv_box_w = min(pv_max_w, int(math.ceil(draw.textlength(pv_short, font=font_small))) + 14)
+            pv_x0 = x1 - pv_box_w - 8
+            draw.rectangle([pv_x0, fy - 28, x1 - 8, fy - 4], fill=(254, 249, 235), outline=(230, 190, 110), width=1)
+            draw.text((pv_x0 + 7, fy - 24), pv_short, fill=(115, 70, 10), font=font_small)
+
+        list_price = _first_finite(item, ("list_price_usd", "price_usd", "price"))
+        net_price = _first_finite(item, ("net_price_usd", "promo_price_usd", "net_effective_price_usd"))
+        if list_price is None and net_price is not None:
             list_price = net_price
-        discount_usd = item.get("discount_usd")
-        if net_price is None and isinstance(list_price, (int, float)) and isinstance(discount_usd, (int, float)) and discount_usd > 0:
+        discount_usd = _first_finite(item, ("discount_usd",))
+        if net_price is None and list_price is not None and discount_usd is not None and discount_usd > 0:
             net_price = round(list_price - discount_usd, 2)
-        promo_text = safe_text(item.get("promo_text"), "")
+        promo_text = scrub_pii_label(item.get("promo_text"), "")
 
         price_str = fmt_money(list_price)
         if isinstance(net_price, (int, float)) and isinstance(list_price, (int, float)) and net_price < list_price - 0.005:
@@ -483,23 +572,39 @@ def render_contact_sheet(
             price_str = fmt_money(net_price)
         if promo_text:
             price_str = f"{price_str} [{truncate(promo_text, 14)}]"
+        elif coupon_badge:
+            price_str = f"{price_str} [{coupon_badge}]"
 
-        sales = item.get("monthly_units", item.get("monthlySales", item.get("sales_30d", item.get("units", item.get("sales")))))
-        reviews = item.get("reviews", item.get("review_count", item.get("ratings")))
-        rating = item.get("rating")
+        sales = _first_finite(item, ("monthly_units", "monthlySales", "sales_30d", "units", "sales"))
+        ratings_count = _first_finite(item, ("ratings", "rating_count"))
+        written_reviews = _first_finite(item, ("reviews", "review_count"))
+        reviews = written_reviews if written_reviews is not None else ratings_count
+        rating = _first_finite(item, ("rating",))
         rating_str = f"{rating:.1f}*" if isinstance(rating, (int, float)) else "-"
-        fulfill = safe_text(item.get("fulfillment_channel", item.get("fulfillment")), "UNKNOWN")
-        fba_fee = item.get("fba_fee_usd")
+        fulfill = scrub_pii_label(item.get("fulfillment_channel", item.get("fulfillment")), "UNKNOWN")
+        fba_fee = _first_finite(item, ("fba_fee_usd",))
         fba_str = f"FBA {fmt_money(fba_fee)}" if isinstance(fba_fee, (int, float)) else fulfill
-        raw_dims = safe_text(item.get("pkgDimensions", item.get("pkg_dimensions")), "")
-        raw_wt = safe_text(item.get("pkgWeight", item.get("pkg_weight")), "")
+        raw_dims = scrub_pii_label(item.get("pkgDimensions", item.get("pkg_dimensions")), "")
+        raw_wt = scrub_pii_label(item.get("pkgWeight", item.get("pkg_weight")), "")
         fallback_pkg = " / ".join(p for p in (raw_dims, raw_wt) if p)
-        pkg = safe_text(item.get("pkg_summary"), fallback_pkg)
-        item_title = truncate(safe_text(item.get("title"), ""), 46)
+        pkg = scrub_pii_label(item.get("pkg_summary"), fallback_pkg)
+        item_title = truncate(scrub_pii_label(item.get("title"), ""), 46)
+
+        if ratings_count is not None and written_reviews is not None and int(ratings_count) != int(written_reviews):
+            rev_summary = f"Ratings {fmt_int(ratings_count)}/Rev {fmt_int(written_reviews)} ({rating_str})"
+        elif ratings_count is not None and written_reviews is None:
+            rev_summary = f"Ratings {fmt_int(ratings_count)} ({rating_str})"
+        else:
+            rev_summary = f"Rev {fmt_int(reviews)} ({rating_str})"
 
         line1 = f"{asin} | {price_str}"
-        line2 = f"Sales {fmt_int(sales)}/mo | Rev {fmt_int(reviews)} ({rating_str})"
-        line3 = f"{fba_str}" + (f" | {truncate(pkg, 28)}" if pkg else "")
+        line2 = f"Sales {fmt_int(sales)}/mo | {rev_summary}"
+        line3_parts = [fba_str]
+        if parent_variant_badge:
+            line3_parts.append(truncate(parent_variant_badge, 24))
+        elif pkg:
+            line3_parts.append(truncate(pkg, 28))
+        line3 = " | ".join(p for p in line3_parts if p)
 
         text_max_w = max(80, cell_width - 20)
         draw.text((x0 + 10, fy + 8), truncate_to_width(draw, line1, font_meta, text_max_w), fill=(17, 17, 17), font=font_meta)
@@ -515,6 +620,11 @@ def render_contact_sheet(
                 "tile_index": tile_int,
                 "rendered_tile_label": idx_label,
                 "asin": asin,
+                "parent_asin": parent_asin or None,
+                "variations": total_variations,
+                "observed_variant_count": observed_variant_count,
+                "parent_variant_badge": parent_variant_badge or None,
+                "coupon_badge": coupon_badge or None,
                 "image_status": source_kind,
                 "list_price_usd": list_price,
                 "net_price_usd": effective_price,
@@ -523,6 +633,7 @@ def render_contact_sheet(
                 "promo_text": promo_text or None,
                 "monthly_units": sales,
                 "sales_30d": sales,
+                "ratings": ratings_count if ratings_count is not None else reviews,
                 "reviews": reviews,
                 "rating": rating,
                 "fulfillment": fulfill,

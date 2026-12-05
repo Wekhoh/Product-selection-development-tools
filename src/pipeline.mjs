@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { evaluateEarlyScreen } from './economics.mjs';
-import { stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
+import { toBigRat, divBigRat, roundBigRat } from './utils/rational.mjs';
 import {
   FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
   FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
@@ -34,11 +34,6 @@ import {
   isAmazonOptimizedPlacementVerified2027,
   lookupFulfillmentFee2027,
   lookupBulkyFulfillmentFee2027,
-} from './fba-calculator.mjs';
-import {
-  toBigRat,
-  divBigRat,
-  roundBigRat,
   resolveEffectivePricing,
 } from './fba-calculator.mjs';
 import {
@@ -58,14 +53,16 @@ import {
 } from './price-band.mjs';
 import { scoreBatch } from './scoring.mjs';
 import { evaluationSpecification, hasProvenRightsConflictOnCurrentSpec } from './candidate-specification.mjs';
-import { renderReport } from './report.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
 import { prepareDiscovery, attachDiscovery, attachStoreDiscoveryProvenance } from './discovery.mjs';
-import { canonicalJson, computeEvidenceBundleHash, isSocialBridgeAlignedWithForm, sha256Hex } from './store.mjs';
+import {
+  canonicalJson, computeEvidenceBundleHash, isSocialBridgeAlignedWithForm, sha256Hex, stripAdvisoryAttachmentsForBundleHash,
+} from './store.mjs';
 import {
   OpenAiAmbiguousOutcomeError,
   SCHEMA_VERSION as EVIDENCE_REVIEW_SCHEMA_VERSION,
+  buildArchivedStage1DecisionsRequests,
   buildStage1DecisionsRequests,
   parseStage1DecisionsResponses,
   prepareWorkflowTaskRequest,
@@ -3090,14 +3087,21 @@ export async function runOptionalStage12LunaTriage({
   }
 
   let requests;
+  let archivedRequests = [];
   try {
-    requests = buildStage1DecisionsRequests({
+    const buildParams = {
       candidates: frozenCandidates,
       targetSpec,
       contactSheetDataUrl,
       ...(contactSheetDataUrls ? { contactSheetDataUrls } : {}),
       imageDetail,
-    });
+    };
+    requests = buildStage1DecisionsRequests(buildParams);
+    try {
+      archivedRequests = buildArchivedStage1DecisionsRequests(buildParams);
+    } catch {
+      archivedRequests = [];
+    }
   } catch (admErr) {
     return {
       status: 'unavailable',
@@ -3140,6 +3144,7 @@ export async function runOptionalStage12LunaTriage({
   let activeLogicalId = null;
   try {
     const responses = [];
+    const usedRequests = [];
     for (let i = 0; i < requests.length; i++) {
       activeChunkIdx = i;
       const baseId = policy?.logicalRequestId ? `${policy.logicalRequestId}-chunk-${i + 1}` : undefined;
@@ -3160,8 +3165,9 @@ export async function runOptionalStage12LunaTriage({
         }
       }
       const chunkPolicy = baseId ? { ...policy, logicalRequestId: baseId } : policy;
+      const archivedReq = archivedRequests.length === requests.length ? archivedRequests[i] : null;
       const resp = typeof decisionExecutor === 'function'
-        ? await decisionExecutor(requests[i], i)
+        ? await decisionExecutor(requests[i], i, archivedReq)
         : await client.createDecision(requests[i], chunkPolicy);
       if (resp?.status === 'pending_recovery') {
         const currentChunk = {
@@ -3217,13 +3223,17 @@ export async function runOptionalStage12LunaTriage({
           triage: null,
         };
       }
+      const ansList = resp?.answers ?? resp?.decisions ?? resp?.response?.answers ?? resp?.response?.decisions;
+      const matchedArchived = archivedReq && Array.isArray(ansList) && ansList.length === archivedReq.questions.length &&
+        ansList.length !== requests[i].questions.length;
+      usedRequests.push(matchedArchived ? archivedReq : requests[i]);
       responses.push(resp);
     }
 
     const triage = parseStage1DecisionsResponses(frozenCandidates, responses, {
       prohibitedThreshold,
       gate0Config: frozenGate0Config,
-      requests,
+      requests: usedRequests,
       contactSheetDataUrl,
       ...(contactSheetDataUrls ? { contactSheetDataUrls } : {}),
     });
@@ -3482,10 +3492,6 @@ export function runOptionalRightsPreScreen(input, options = {}) {
   return runOptionalTerraWorkflowTask('rights-prescreen', input, options);
 }
 
-export function runOptionalSocialBridge(input, options = {}) {
-  return runOptionalTerraWorkflowTask('social-bridge', input, options);
-}
-
 export function runOptionalSpecMatcher(input, options = {}) {
   if (Array.isArray(input)) return runPackedSpecMatches(input, runOptionalTerraWorkflowTask, options);
   return runOptionalTerraWorkflowTask('spec-matcher', input, options);
@@ -3497,31 +3503,6 @@ export function runOptionalReturnCauseDiagnosis(input, options = {}) {
 
 export function runOptionalFactoryInquiryChecklist(input, options = {}) {
   return runOptionalTerraWorkflowTask('factory-inquiry-1688', input, options);
-}
-
-const ENGLISH_WORD_COUNTS = Object.freeze({
-  one: 1, single: 1, two: 2, pair: 2, three: 3, four: 4, five: 5,
-  six: 6, seven: 7, eight: 8, nine: 9, ten: 10, twelve: 12,
-});
-
-function extractPieceCountFromTextHint(rawText) {
-  if (typeof rawText !== 'string' || !rawText.trim()) return null;
-  const s = rawText.trim();
-  const digitMatch = /\b(\d{1,4})\s*[- ]?(?:pc|pcs|piece|pieces|pack|pk)\b/i.exec(s) ||
-    /\b(?:set|pack|box|kit|bundle)\s+of\s+(\d{1,4})\b/i.exec(s) ||
-    /\b(\d{1,4})\s+(?:unit|units|complete\s+set|complete\s+sets)\b/i.exec(s);
-  if (digitMatch) {
-    const n = Number(digitMatch[1]);
-    if (Number.isFinite(n) && n > 0) return n;
-  }
-  const wordMatch = /\b(one|single|two|pair|three|four|five|six|seven|eight|nine|ten|twelve)\s*[- ]?(?:pc|pcs|piece|pieces|pack|unit|units|individual)\b/i.exec(s) ||
-    /\b(?:set|pack|box|kit|bundle)\s+of\s+(one|single|two|pair|three|four|five|six|seven|eight|nine|ten|twelve)\b/i.exec(s) ||
-    /^(one|single|two|pair|three|four|five|six|seven|eight|nine|ten|twelve)\s+[a-z]{3,}\b/i.exec(s);
-  if (wordMatch) {
-    const w = wordMatch[1].toLowerCase();
-    if (Object.hasOwn(ENGLISH_WORD_COUNTS, w)) return ENGLISH_WORD_COUNTS[w];
-  }
-  return null;
 }
 
 export function doesReviewPacketMatchDbFormSpec(packet, formRow) {
@@ -3560,26 +3541,25 @@ export function doesReviewPacketMatchDbFormSpec(packet, formRow) {
     return m.size > 0 ? m : null;
   };
 
-  let pktQty = null;
-  if (typeof specObj === 'string') {
-    pktQty = extractPieceCountFromTextHint(specObj);
-  } else if (Array.isArray(specObj) && specObj.length > 0) {
-    const sum = specObj.reduce((acc, it) => acc + (Number(it?.qty_per_saleable_set ?? it?.qty ?? it?.pcs ?? 0) || 0), 0);
-    if (sum > 0) pktQty = sum;
-  } else if (Array.isArray(specObj?.components) && specObj.components.length > 0) {
-    const sum = specObj.components.reduce((acc, it) => acc + (Number(it?.qty_per_saleable_set ?? it?.qty ?? it?.pcs ?? 0) || 0), 0);
-    if (sum > 0) pktQty = sum;
-  } else if (specObj && typeof specObj === 'object') {
-    for (const k of ['pcs', 'pieces', 'pieces_per_set', 'qty', 'qty_per_saleable_set']) {
-      if (Number.isFinite(Number(specObj[k])) && Number(specObj[k]) > 0) {
-        pktQty = Number(specObj[k]);
-        break;
+  const extractStructuredPieceCount = val => {
+    if (Array.isArray(val) && val.length > 0) {
+      const sum = val.reduce((acc, it) => acc + (Number(it?.qty_per_saleable_set ?? it?.qty ?? it?.pcs ?? 0) || 0), 0);
+      return sum > 0 ? sum : null;
+    }
+    if (Array.isArray(val?.components) && val.components.length > 0) {
+      const sum = val.components.reduce((acc, it) => acc + (Number(it?.qty_per_saleable_set ?? it?.qty ?? it?.pcs ?? 0) || 0), 0);
+      return sum > 0 ? sum : null;
+    }
+    if (val && typeof val === 'object') {
+      for (const k of ['pack_piece_count', 'pcs', 'pieces', 'pieces_per_set', 'qty', 'qty_per_saleable_set']) {
+        const num = Number(val[k]);
+        if (Number.isFinite(num) && num > 0) return num;
       }
     }
-    if (pktQty === null && typeof specObj.saleable_unit === 'string') {
-      pktQty = extractPieceCountFromTextHint(specObj.saleable_unit);
-    }
-  }
+    return null;
+  };
+
+  const pktQty = extractStructuredPieceCount(specObj) ?? extractStructuredPieceCount(packet?.candidate);
   const rawPktMat = (specObj && typeof specObj === 'object' ? (specObj.material ?? specObj.grade_or_material ?? specObj.grade) : null) ??
     packet?.candidate?.grade_or_material ??
     packet?.candidate?.material ??
@@ -3591,29 +3571,7 @@ export function doesReviewPacketMatchDbFormSpec(packet, formRow) {
   if (!comp && typeof formRow.saleable_set_composition_json === 'string') {
     try { comp = JSON.parse(formRow.saleable_set_composition_json); } catch { comp = null; }
   }
-  let dbQty = null;
-  if (typeof comp === 'string') {
-    dbQty = extractPieceCountFromTextHint(comp);
-  } else if (Array.isArray(comp) && comp.length > 0) {
-    const sum = comp.reduce((acc, it) => acc + (Number(it?.qty_per_saleable_set ?? it?.qty ?? it?.pcs ?? 0) || 0), 0);
-    if (sum > 0) dbQty = sum;
-  } else if (Array.isArray(comp?.components) && comp.components.length > 0) {
-    const sum = comp.components.reduce((acc, it) => acc + (Number(it?.qty_per_saleable_set ?? it?.qty ?? it?.pcs ?? 0) || 0), 0);
-    if (sum > 0) dbQty = sum;
-  } else if (comp && typeof comp === 'object') {
-    for (const k of ['pcs', 'pieces', 'pieces_per_set', 'qty', 'qty_per_saleable_set']) {
-      if (Number.isFinite(Number(comp[k])) && Number(comp[k]) > 0) {
-        dbQty = Number(comp[k]);
-        break;
-      }
-    }
-    if (dbQty === null && typeof comp.saleable_unit === 'string') {
-      dbQty = extractPieceCountFromTextHint(comp.saleable_unit);
-    }
-  }
-  if (dbQty === null && typeof formRow.label === 'string') {
-    dbQty = extractPieceCountFromTextHint(formRow.label);
-  }
+  const dbQty = extractStructuredPieceCount(comp) ?? extractStructuredPieceCount(formRow);
   const rawDbMat = formRow.grade_or_material ??
     (comp && typeof comp === 'object' ? (comp.grade_or_material ?? comp.material) : null) ??
     null;
@@ -3635,31 +3593,19 @@ export function doesReviewPacketMatchDbFormSpec(packet, formRow) {
         return { matches: false, reason: 'component_composition_mismatch', pktQty, dbQty, pktMaterial, dbMaterial, pktDeclaredSha };
       }
     }
-  } else if (dbComponents && !pktComponents && (!pktDeclaredSha || pktDeclaredSha !== dbSpecSha)) {
-    const genericPlaceholders = new Set(['item', 'unit', 'set', 'product', 'piece', 'part']);
-    const namedComponentIds = [...dbComponents.keys()].filter(cid => !genericPlaceholders.has(cid));
-    const pktUnitText = typeof specObj === 'string'
-      ? specObj.trim().toLowerCase()
-      : (typeof specObj?.saleable_unit === 'string' ? specObj.saleable_unit.trim().toLowerCase() : '');
-    if (namedComponentIds.length > 0 && pktUnitText) {
-      const escapeRe = str => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      for (const cid of namedComponentIds) {
-        const stem = cid.replace(/[_-]+/g, '\\s*');
-        const compRe = new RegExp(`\\b${escapeRe(cid).replace(/\\[_-]+/g, '[\\s_-]*')}(?:es|s)?\\b`, 'i');
-        void stem;
-        if (!compRe.test(pktUnitText)) {
-          return { matches: false, reason: 'saleable_unit_component_mismatch', pktQty, dbQty, pktMaterial, dbMaterial, pktDeclaredSha };
-        }
-      }
-    } else if (namedComponentIds.length > 0 && pktQty === null) {
-      return { matches: false, reason: 'missing_components_for_component_bound_form', pktQty, dbQty, pktMaterial, dbMaterial, pktDeclaredSha };
-    }
+    return { matches: true, reason: null, pktQty, dbQty, pktMaterial, dbMaterial, pktDeclaredSha };
   }
-  if (dbMaterial !== null) {
+  if (dbComponents && !pktComponents && !(dbComponents.size === 1 && dbQty === 1 && pktQty === 1) &&
+      (!pktDeclaredSha || pktDeclaredSha !== dbSpecSha)) {
+    return { matches: false, reason: 'missing_components_for_component_bound_form', pktQty, dbQty, pktMaterial, dbMaterial, pktDeclaredSha };
+  }
+  // When form_spec_sha256 matches dbSpecSha, material equivalence is already cryptographically bound by specificationSha256
+  // (preventing false rejects on "304 stainless steel" vs "sus304"). Only fall back to literal material check on unbound legacy packets.
+  if ((!pktDeclaredSha || pktDeclaredSha !== dbSpecSha) && dbMaterial !== null) {
     if (pktMaterial !== null && pktMaterial !== dbMaterial) {
       return { matches: false, reason: 'material_mismatch', pktQty, dbQty, pktMaterial, dbMaterial, pktDeclaredSha };
     }
-    if (pktMaterial === null && (!pktDeclaredSha || pktDeclaredSha !== dbSpecSha)) {
+    if (pktMaterial === null) {
       return { matches: false, reason: 'missing_material_for_material_bound_form', pktQty, dbQty, pktMaterial, dbMaterial, pktDeclaredSha };
     }
   }
@@ -3935,7 +3881,7 @@ export async function runOptionalGate4EvidenceReview(packetInput, {
       enabled: true,
       testMode,
       ...(mockExecutor !== undefined ? { mockExecutor } : {}),
-      ...(receiptDir !== undefined ? { receiptDir } : {}),
+      ...(typeof receiptDir === 'string' && receiptDir.trim() ? { receiptDir: receiptDir.trim() } : {}),
       ...(candidateId !== undefined ? { candidateId } : {}),
       ...(formSpecSha256 !== undefined ? { formSpecSha256 } : {}),
       model: normalizedGate4Model,
@@ -5146,24 +5092,20 @@ export async function runPhase2Batch(store, {
           default_target_variant_sku: rawInputCand.screening?.reference_price_usd?.target_variant_sku ?? null,
         });
         rawInputCand.judgments = { ...(rawInputCand.judgments ?? {}) };
+        const updatedJudgmentKeys = [];
         if (rightsPreScreenOut?.status === 'ready') {
-          for (const key of ['specific_design_rights', 'applicable_public_requirements']) {
-            const incomingJ = preScoreQual.judgments[key];
-            const existingJ = rawInputCand.judgments[key];
-            rawInputCand.judgments[key] = {
-              ...(existingJ ?? {}),
-              ...incomingJ,
-              evidence: existingJ?.evidence?.length ? existingJ.evidence : incomingJ.evidence,
-            };
-          }
+          updatedJudgmentKeys.push('specific_design_rights', 'applicable_public_requirements');
         }
         if (reviewJudgeOut?.status === 'ready') {
-          const incomingDiff = preScoreQual.judgments.feasible_light_differentiation;
-          const existingDiff = rawInputCand.judgments.feasible_light_differentiation;
-          rawInputCand.judgments.feasible_light_differentiation = {
-            ...(existingDiff ?? {}),
-            ...incomingDiff,
-            evidence: existingDiff?.evidence?.length ? existingDiff.evidence : incomingDiff.evidence,
+          updatedJudgmentKeys.push('feasible_light_differentiation');
+        }
+        for (const key of updatedJudgmentKeys) {
+          const incoming = preScoreQual.judgments[key];
+          const existing = rawInputCand.judgments[key];
+          rawInputCand.judgments[key] = {
+            ...(existing ?? {}),
+            ...incoming,
+            evidence: existing?.evidence?.length ? existing.evidence : incoming.evidence,
           };
         }
         if (preScoreQual.objective_tags.length > 0) {
@@ -5296,14 +5238,17 @@ export async function runPhase2Batch(store, {
 
       // Optional Stage 5A Embedded Points ② (ReturnCauseDiagnosis) & ③ (FactoryInquiryChecklist1688):
       // Strictly non-scoring, post-bundleHash, manual-handoff-only, and disabled unless hooks are enabled.
+      const advisoryForm = {
+        form_id: formId,
+        product_label: scoredCand.label ?? inputCand.label ?? formId,
+        target_spec: scoredCand.form ?? inputCand.form ?? latestForm.spec_summary ?? formId,
+      };
       let returnCauseOut = null;
       const returnCauseInputRaw = researchOut.return_cause_diagnosis_input ?? item.return_cause_diagnosis_input ?? null;
       if (!objectiveOnly && returnCauseInputRaw && typeof returnCauseInputRaw === 'object') {
         const rcHookOpts = openai_hooks?.return_cause_diagnosis ?? {};
         const rcInput = {
-          form_id: formId,
-          product_label: scoredCand.label ?? inputCand.label ?? formId,
-          target_spec: scoredCand.form ?? inputCand.form ?? latestForm.spec_summary ?? formId,
+          ...advisoryForm,
           ...returnCauseInputRaw,
         };
         returnCauseOut = await runOptionalReturnCauseDiagnosis(rcInput, rcHookOpts);
@@ -5323,9 +5268,7 @@ export async function runPhase2Batch(store, {
       if (!objectiveOnly && shouldAttemptFactoryInquiry) {
         const inqInput = {
           ...(rawInquiryInput && typeof rawInquiryInput === 'object' ? rawInquiryInput : {}),
-          form_id: formId,
-          product_label: scoredCand.label ?? inputCand.label ?? formId,
-          target_spec: scoredCand.form ?? inputCand.form ?? latestForm.spec_summary ?? formId,
+          ...advisoryForm,
           qualification,
           queue: scoredCand.queue,
           effective_disposition: scoredCand.effective_disposition,
@@ -5353,6 +5296,7 @@ export async function runPhase2Batch(store, {
       }
 
       attachAssemblyLedger(scoredResult, { store, batch: boundBatch });
+      const { renderReport } = await import('./report.mjs');
       const resultBytes = serializeRedactedResultBytes(scoredResult);
       const htmlBytes = Buffer.from(
         renderReport(scoredResult, boundBatch, {

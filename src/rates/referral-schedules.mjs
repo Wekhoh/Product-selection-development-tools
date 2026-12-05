@@ -56,29 +56,232 @@ export function buildOutOfTableLookupDirective({ reason = '', fee_category = nul
 }
 
 const SUPPLEMENTAL_OUT_OF_TABLE_RULES_2027 = new Map();
-// Amazon US published flat categories used in normal selection. Other categories can carry
-// a dated, SP-API-verified flat or tiered rule from the existing rate-lookup workflow.
-export const PUBLISHED_SELECTION_REFERRALS = Object.freeze({
-  'Tools and Home Improvement': 0.15,
-  'Home and Kitchen': 0.15,
+
+function flatSchedule(rate, minimum_fee_usd = 0.30) {
+  return Object.freeze({ type: 'flat', rate, minimum_fee_usd });
+}
+
+function tieredSchedule(tiers, { minimum_fee_usd = 0.30, tier_mode = 'marginal' } = {}) {
+  return Object.freeze({
+    type: 'tiered',
+    tier_mode,
+    minimum_fee_usd,
+    tiers: Object.freeze(tiers.map(t => Object.freeze({ up_to_usd: t.up_to_usd ?? null, rate: t.rate }))),
+  });
+}
+
+/**
+ * Complete 37-category official US Amazon 2027 Referral Fee Schedule registry
+ * (Seller Central US Referral Fees G200336920 + 2027 US Referral & FBA Fee Update).
+ *  - `tier_mode: 'marginal'` charges each bracket rate on the portion of price within that bracket.
+ *  - `tier_mode: 'total_price'` charges the single bracket rate selected by total sales price.
+ */
+export const VERIFIED_2027_REFERRAL_SCHEDULES = Object.freeze({
+  '3D Printers': flatSchedule(0.12, 0.30),
+  'Amazon Device Accessories': flatSchedule(0.45, 0.30),
+  'Amazon Explore': flatSchedule(0.20, 2.00),
+  'Automotive and Powersports': flatSchedule(0.12, 0.30),
+  'Baby Products': tieredSchedule(
+    [{ up_to_usd: 10.00, rate: 0.08 }, { up_to_usd: null, rate: 0.15 }],
+    { minimum_fee_usd: 0.30, tier_mode: 'total_price' },
+  ),
+  'Backpacks, Handbags, and Luggage': flatSchedule(0.15, 0.30),
+  'Base Equipment Power Tools': flatSchedule(0.12, 0.30),
+  'Beauty, Health, and Personal Care': tieredSchedule(
+    [{ up_to_usd: 10.00, rate: 0.08 }, { up_to_usd: null, rate: 0.15 }],
+    { minimum_fee_usd: 0.30, tier_mode: 'total_price' },
+  ),
+  'Business, Industrial, and Scientific Supplies': flatSchedule(0.12, 0.30),
+  'Clothing and Accessories': tieredSchedule(
+    [
+      { up_to_usd: 15.00, rate: 0.05 },
+      { up_to_usd: 20.00, rate: 0.10 },
+      { up_to_usd: null, rate: 0.17 },
+    ],
+    { minimum_fee_usd: 0.30, tier_mode: 'total_price' },
+  ),
+  'Compact Appliances': tieredSchedule(
+    [{ up_to_usd: 300.00, rate: 0.15 }, { up_to_usd: null, rate: 0.08 }],
+    { minimum_fee_usd: 0.30, tier_mode: 'marginal' },
+  ),
+  Computers: flatSchedule(0.08, 0.30),
+  'Consumer Electronics': flatSchedule(0.08, 0.30),
+  'Electronics Accessories': tieredSchedule(
+    [{ up_to_usd: 100.00, rate: 0.15 }, { up_to_usd: null, rate: 0.08 }],
+    { minimum_fee_usd: 0.30, tier_mode: 'marginal' },
+  ),
+  'Everything Else': flatSchedule(0.15, 0.30),
+  Eyewear: flatSchedule(0.15, 0.30),
+  'Fine Art': tieredSchedule(
+    [
+      { up_to_usd: 100.00, rate: 0.20 },
+      { up_to_usd: 1000.00, rate: 0.15 },
+      { up_to_usd: 5000.00, rate: 0.10 },
+      { up_to_usd: null, rate: 0.05 },
+    ],
+    { minimum_fee_usd: 0.00, tier_mode: 'marginal' },
+  ),
+  Footwear: flatSchedule(0.15, 0.30),
+  'Full-Size Appliances': flatSchedule(0.08, 0.30),
+  Furniture: tieredSchedule(
+    [{ up_to_usd: 200.00, rate: 0.15 }, { up_to_usd: null, rate: 0.10 }],
+    { minimum_fee_usd: 0.30, tier_mode: 'marginal' },
+  ),
+  'Gift Cards': flatSchedule(0.20, 0.00),
+  'Grocery and Gourmet': tieredSchedule(
+    [{ up_to_usd: 15.00, rate: 0.08 }, { up_to_usd: null, rate: 0.15 }],
+    { minimum_fee_usd: 0.00, tier_mode: 'total_price' },
+  ),
+  'Home and Kitchen': flatSchedule(0.15, 0.30),
+  Jewelry: tieredSchedule(
+    [{ up_to_usd: 250.00, rate: 0.20 }, { up_to_usd: null, rate: 0.05 }],
+    { minimum_fee_usd: 0.30, tier_mode: 'marginal' },
+  ),
+  'Lawn and Garden': flatSchedule(0.15, 0.30),
+  'Lawn mowers and Snow Throwers': tieredSchedule(
+    [{ up_to_usd: 500.00, rate: 0.15 }, { up_to_usd: null, rate: 0.08 }],
+    { minimum_fee_usd: 0.30, tier_mode: 'total_price' },
+  ),
+  Mattresses: flatSchedule(0.15, 0.30),
+  'Media - Books, DVD, Music, Software, Video': flatSchedule(0.15, 0.00),
+  'Musical Instruments and AV Production': flatSchedule(0.15, 0.30),
+  'Office Products': flatSchedule(0.15, 0.30),
+  'Pet Products': flatSchedule(0.15, 0.30),
+  'Sports and Outdoors': flatSchedule(0.15, 0.30),
+  Tires: flatSchedule(0.10, 0.30),
+  'Tools and Home Improvement': flatSchedule(0.15, 0.30),
+  'Toys and Games': flatSchedule(0.15, 0.30),
+  'Video Game Consoles': flatSchedule(0.08, 0.00),
+  'Video Games and Gaming Accessories': flatSchedule(0.15, 0.00),
+  Watches: tieredSchedule(
+    [{ up_to_usd: 1500.00, rate: 0.16 }, { up_to_usd: null, rate: 0.03 }],
+    { minimum_fee_usd: 0.30, tier_mode: 'marginal' },
+  ),
 });
+
+const REFERRAL_CATEGORY_ALIASES = Object.freeze({
+  apparel: 'Clothing and Accessories',
+  clothing: 'Clothing and Accessories',
+  'clothing & accessories': 'Clothing and Accessories',
+  shoes: 'Footwear',
+  'shoes and footwear': 'Footwear',
+  'patio lawn and garden': 'Lawn and Garden',
+  'pet supplies': 'Pet Products',
+  automotive: 'Automotive and Powersports',
+  'musical instruments': 'Musical Instruments and AV Production',
+  'industrial and scientific': 'Business, Industrial, and Scientific Supplies',
+  'beauty and personal care': 'Beauty, Health, and Personal Care',
+  'health and personal care': 'Beauty, Health, and Personal Care',
+  'grocery and gourmet food': 'Grocery and Gourmet',
+  'video games': 'Video Games and Gaming Accessories',
+  media: 'Media - Books, DVD, Music, Software, Video',
+  kitchen: 'Home and Kitchen',
+  'kitchen and dining': 'Home and Kitchen',
+  'arts crafts and sewing': 'Home and Kitchen',
+});
+
+function normalizeReferralCategoryKey(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+const NORMALIZED_REFERRAL_SCHEDULES = new Map([
+  ...Object.entries(VERIFIED_2027_REFERRAL_SCHEDULES).map(([canonical, schedule]) => [
+    normalizeReferralCategoryKey(canonical),
+    Object.freeze({ canonical, schedule }),
+  ]),
+  ...Object.entries(REFERRAL_CATEGORY_ALIASES).map(([alias, canonical]) => [
+    normalizeReferralCategoryKey(alias),
+    Object.freeze({ canonical, schedule: VERIFIED_2027_REFERRAL_SCHEDULES[canonical] }),
+  ]),
+]);
+
+export function lookupVerified2027ReferralSchedule(category) {
+  if (typeof category !== 'string' || !category.trim()) return null;
+  const trimmed = category.trim();
+  const normKey = normalizeReferralCategoryKey(trimmed);
+  const supp = SUPPLEMENTAL_OUT_OF_TABLE_RULES_2027.get(normKey.replace(/\s+/g, '_'));
+  if (supp?.referral_schedule) {
+    return { canonical: supp.fee_category, schedule: supp.referral_schedule, supplemental: true };
+  }
+  if (Object.hasOwn(VERIFIED_2027_REFERRAL_SCHEDULES, trimmed)) {
+    return { canonical: trimmed, schedule: VERIFIED_2027_REFERRAL_SCHEDULES[trimmed], supplemental: false };
+  }
+  const hit = NORMALIZED_REFERRAL_SCHEDULES.get(normKey);
+  return hit ? { canonical: hit.canonical, schedule: hit.schedule, supplemental: false } : null;
+}
+
+// Flat-rate lookup map derived across all flat-rate official 2027 US referral categories.
+export const PUBLISHED_SELECTION_REFERRALS = Object.freeze(
+  Object.fromEntries(
+    Object.entries(VERIFIED_2027_REFERRAL_SCHEDULES)
+      .filter(([, sched]) => sched.type === 'flat')
+      .map(([cat, sched]) => [cat, sched.rate]),
+  ),
+);
 const OFFICIAL_AMAZON_SOURCE_RE = /^https:\/\/(?:[a-z0-9-]+\.)?(?:sellercentral|sell|advertising|developer-docs)\.amazon\.[a-z.]+\/\S+/i;
 
 export function referralAtPublishedPrice(schedule, price) {
   if (!schedule || !finite(price) || price <= 0) return null;
-  let fee = price * schedule.rate;
-  if (schedule.type === 'tiered') {
-    let start = 0;
-    fee = 0;
-    for (const tier of schedule.tiers) {
-      const end = Math.min(tier.up_to_usd ?? price, price);
-      fee += (end - start) * tier.rate;
-      if (end === price) break;
-      start = end;
+  let fee = 0;
+  if (schedule.type === 'flat') {
+    fee = price * schedule.rate;
+  } else if (schedule.type === 'tiered') {
+    if (schedule.tier_mode === 'total_price') {
+      const matchedTier = schedule.tiers.find(tier => tier.up_to_usd === null || price <= tier.up_to_usd) ??
+        schedule.tiers[schedule.tiers.length - 1];
+      fee = price * matchedTier.rate;
+    } else {
+      let start = 0;
+      for (const tier of schedule.tiers) {
+        const end = Math.min(tier.up_to_usd ?? price, price);
+        if (end > start) {
+          fee += (end - start) * tier.rate;
+        }
+        if (end === price) break;
+        start = end;
+      }
+    }
+  } else {
+    return null;
+  }
+  const minFee = finite(schedule.minimum_fee_usd) ? schedule.minimum_fee_usd : 0;
+  const feeUsd = Math.max(minFee, Math.round(fee * 100) / 100);
+  return { price_usd: price, referral_fee_usd: feeUsd, effective_rate: Math.round((feeUsd / price) * 1e6) / 1e6 };
+}
+
+export function lookupPublishedReferralAtPrice2027(category, priceUsd) {
+  const found = lookupVerified2027ReferralSchedule(category);
+  if (!found || !finite(priceUsd) || priceUsd <= 0) return null;
+  const computed = referralAtPublishedPrice(found.schedule, priceUsd);
+  if (!computed) return null;
+  return {
+    canonical_category: found.canonical,
+    schedule: found.schedule,
+    ...computed,
+  };
+}
+
+export function referralTierBreakpointsInBand(scheduleOrCategory, lowUsd, highUsd) {
+  if (!finite(lowUsd) || !finite(highUsd) || highUsd <= lowUsd) return [];
+  const sched = typeof scheduleOrCategory === 'string'
+    ? lookupVerified2027ReferralSchedule(scheduleOrCategory)?.schedule
+    : scheduleOrCategory;
+  if (!sched || sched.type !== 'tiered' || !Array.isArray(sched.tiers)) return [];
+  const points = new Set();
+  const roundCents = v => Math.round(v * 100) / 100;
+  for (const tier of sched.tiers) {
+    if (!finite(tier?.up_to_usd) || tier.up_to_usd <= 0) continue;
+    for (const candidate of [roundCents(tier.up_to_usd), roundCents(tier.up_to_usd + 0.01)]) {
+      if (candidate > lowUsd + 1e-9 && candidate < highUsd - 1e-9) {
+        points.add(candidate);
+      }
     }
   }
-  const feeUsd = Math.max(schedule.minimum_fee_usd, Math.round(fee * 100) / 100);
-  return { price_usd: price, referral_fee_usd: feeUsd, effective_rate: Math.round(feeUsd / price * 1e6) / 1e6 };
+  return [...points].sort((a, b) => a - b);
 }
 
 export function validateAndComputeOutOfTableRule2027(ruleRecord, { test_price_usd = null } = {}) {

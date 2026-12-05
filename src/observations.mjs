@@ -1,24 +1,9 @@
 /** Observation validation and small provider adapters. No retrieval or scoring. */
+import { calendarDayDiff, toUsSiteCalendarDate, validEvidenceDate } from './utils/dates.mjs';
+
+export { calendarDayDiff, toUsSiteCalendarDate, validEvidenceDate };
+
 const finite = n => typeof n === 'number' && Number.isFinite(n);
-
-export function validEvidenceDate(value) {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/.test(value)) return false;
-  const day = value.slice(0, 10);
-  const parsedDay = Date.parse(`${day}T00:00:00Z`);
-  return Number.isFinite(Date.parse(value)) && Number.isFinite(parsedDay) && new Date(parsedDay).toISOString().slice(0, 10) === day;
-}
-
-const US_SITE_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
-});
-export function toUsSiteCalendarDate(value) {
-  if (!validEvidenceDate(value)) return null;
-  if (value.length === 10) return value;
-  return US_SITE_DATE_FORMATTER.format(new Date(value));
-}
-export function calendarDayDiff(laterCal, earlierCal) {
-  return Math.round((Date.parse(`${laterCal}T00:00:00Z`) - Date.parse(`${earlierCal}T00:00:00Z`)) / 86_400_000);
-}
 
 /** The card owns the observation window. A receipt can supply a range or only its cutoff. */
 export function trailing30DayWindow(cardDay) {
@@ -46,48 +31,87 @@ export function latestObservations(rows, dateOf) {
 }
 
 /** Bind timestamped observations to a batch interval and date-only receipts to their recorded calendar day. */
-export function selectionObservationWindow({ startedAt = null, completedAt = null, now } = {}) {
-  if (![now, startedAt, completedAt].filter(value => value !== null).every(validEvidenceDate) || !validEvidenceDate(now)) {
+export function selectionObservationWindow({
+  startedAt = null,
+  completedAt = null,
+  earliestAt = null,
+  now,
+  allowCrossDayAdvance = false,
+} = {}) {
+  const checkedDates = [now, startedAt, completedAt, earliestAt].filter(value => value !== null);
+  if (!checkedDates.every(validEvidenceDate) || !validEvidenceDate(now)) {
     throw new TypeError('无效实采时段。');
   }
-  const bounded = startedAt !== null && completedAt !== null;
-  const zone = [startedAt, completedAt, now].find(value => value?.length > 10);
-  const offsetMs = zone ? Date.parse(zone.replace(/(?:Z|[+-]\d\d:\d\d)$/, 'Z')) - Date.parse(zone) : 0;
+  const hasStart = startedAt !== null;
+  const isOpen = completedAt === null;
+  const bounded = hasStart && !isOpen;
+  const explicitZones = [startedAt, completedAt].filter(value => value?.length > 10);
+  const zone = explicitZones[0] ?? (now?.length > 10 ? now : null);
+  const hasExplicitOffset = Boolean(zone && !zone.endsWith('Z'));
+  const offsetMs = hasExplicitOffset
+    ? Date.parse(zone.replace(/(?:Z|[+-]\d\d:\d\d)$/, 'Z')) - Date.parse(zone)
+    : 0;
   const millis = value => Date.parse(value) - (value.length === 10 ? offsetMs : 0);
   const nowMs = millis(now);
-  const startMs = startedAt === null ? -Infinity : millis(startedAt);
-  const completionMs = completedAt === null ? nowMs : millis(completedAt);
+  const effectiveFloor = startedAt ?? earliestAt;
+  const startMs = effectiveFloor === null ? -Infinity : millis(effectiveFloor);
+  const completionMs = isOpen ? nowMs : millis(completedAt);
   const endMs = completedAt?.length === 10 ? Math.min(nowMs, completionMs + 86_400_000 - 1) : completionMs;
-  if (startMs > nowMs || completionMs > nowMs || endMs < startMs) throw new TypeError('实采时段倒置或指向未来。');
+  if (startMs > nowMs || completionMs > nowMs || endMs < startMs) {
+    throw new TypeError('实采时段倒置或指向未来。');
+  }
+  const startUsDay = !hasExplicitOffset && effectiveFloor !== null ? toUsSiteCalendarDate(effectiveFloor) : null;
+  const endUsDay = !hasExplicitOffset ? toUsSiteCalendarDate(isOpen ? now : completedAt) : null;
 
   function observationDay(value) {
-    if (value.length === 10 || !bounded) return value.slice(0, 10);
-    return new Date(Date.parse(value) + offsetMs).toISOString().slice(0, 10);
+    if (value.length === 10) return value;
+    if (hasExplicitOffset) {
+      return new Date(Date.parse(value) + offsetMs).toISOString().slice(0, 10);
+    }
+    return toUsSiteCalendarDate(value) ?? value.slice(0, 10);
   }
 
   function containsObservation(value, cutoffDay = null) {
     if (!validEvidenceDate(value) || (cutoffDay && observationDay(value) > cutoffDay)) return false;
     const time = millis(value);
-    if (time > (bounded ? endMs : nowMs)) return false;
-    if (!bounded) return true;
-    // Date-only material has no observed hour. Its day must overlap the actual batch interval.
-    return value.length === 10 ? time + 86_400_000 > startMs : time >= startMs;
+    if (time > (isOpen ? nowMs : endMs)) return false;
+    if (effectiveFloor === null) return true;
+    // Date-only material has no observed hour. Its day must overlap the actual batch interval (UTC or US-site day).
+    if (value.length === 10) {
+      const utcOverlaps = time + 86_400_000 > startMs;
+      const usSiteOverlaps = startUsDay !== null && endUsDay !== null && value >= startUsDay && value <= endUsDay;
+      return utcOverlaps || usSiteOverlaps;
+    }
+    return time >= startMs;
   }
 
-  function cardAsOfDate(entry, fallbackDay) {
-    const marketObservation = entry.observed_at ?? (bounded ? entry.as_of_date : null);
+  function cardAsOfDate(entry, fallbackDay, { allowCrossDayAdvance: cardAllowAdvance = allowCrossDayAdvance } = {}) {
+    const marketObservation = entry.observed_at ?? (hasStart ? entry.as_of_date : null);
     const observations = [marketObservation, ...(entry.quotes_1688 ?? entry.quotes ?? []).map(quote => quote.observed_at)];
     const observed = bounded ? observations : observations.filter(value => value != null);
-    if (observed.some(value => !containsObservation(value))) throw new Error('美亚或 1688 实采时间缺失、越过本批实查时段或指向未来。');
+    if (observed.some(value => !containsObservation(value))) {
+      throw new Error('美亚或 1688 实采时间缺失、越过本批实查时段或指向未来。');
+    }
     const latestDay = observed.map(observationDay).sort().at(-1);
-    const cutoff = entry.card_as_of_date ?? entry.candidate?.card_as_of_date ??
-      (bounded ? latestDay : entry.as_of_date ?? fallbackDay);
-    if (cutoff?.length !== 10 || !containsObservation(cutoff) ||
-        (latestDay && latestDay > cutoff)) throw new Error('单卡截止日与实采证据不符。');
+    const explicitCardDay = entry.card_as_of_date ?? entry.candidate?.card_as_of_date ?? null;
+    let cutoff = explicitCardDay ?? (hasStart ? (latestDay ?? entry.as_of_date ?? fallbackDay) : (entry.as_of_date ?? fallbackDay));
+    if (
+      cutoff?.length === 10 &&
+      latestDay &&
+      latestDay > cutoff &&
+      ((hasStart && isOpen) || cardAllowAdvance) &&
+      containsObservation(cutoff) &&
+      containsObservation(latestDay)
+    ) {
+      cutoff = latestDay;
+    }
+    if (cutoff?.length !== 10 || !containsObservation(cutoff) || (latestDay && latestDay > cutoff)) {
+      throw new Error('单卡截止日与实采证据不符。');
+    }
     return cutoff;
   }
 
-  return { observationDay, containsObservation, cardAsOfDate };
+  return { isOpen, bounded, observationDay, containsObservation, cardAsOfDate };
 }
 
 export function categoryReturnObservation(ratioComparison) {
@@ -664,6 +688,19 @@ export function isWrittenReviewRow(row) {
   return WRITTEN_REVIEW_TEXT_KEYS.some(key => typeof row[key] === 'string' && row[key].trim().length > 0);
 }
 
+const EXACT_VINE_ORIGIN_LABELS = new Set([
+  'vine',
+  'vine voice',
+  'amazon vine',
+  'vine customer review of free product',
+]);
+
+function hasExactVineOriginLabel(value) {
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, ' ');
+  return normalized.length > 0 && EXACT_VINE_ORIGIN_LABELS.has(normalized);
+}
+
 function tallyReviewSample(rows) {
   if (!Array.isArray(rows)) return null;
   const sample = { size: 0, vine_count: 0, vp_count: 0, direct_count: 0, unknown_count: 0 };
@@ -671,8 +708,7 @@ function tallyReviewSample(rows) {
     if (!isWrittenReviewRow(row)) continue;
     sample.size++;
     const explicitNotVine = row.vine === false || row.is_vine === false;
-    const badgeOrigin = [row.badge, row.origin].filter(v => typeof v === 'string' && v.trim().length > 0).join(' ');
-    const badgeIsVine = !explicitNotVine && /vine/i.test(badgeOrigin) && !/non[-_ ]?vine/i.test(badgeOrigin);
+    const badgeIsVine = !explicitNotVine && (hasExactVineOriginLabel(row.badge) || hasExactVineOriginLabel(row.origin));
     if (row.is_vine === true || row.vine === true || badgeIsVine) {
       sample.vine_count++;
     } else if (row.purchased === true || row.verified_purchase === true || row.is_vp === true || row.vp === true) {

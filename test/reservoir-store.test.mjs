@@ -541,3 +541,71 @@ test('the phase2 report publisher supplies the digests and specifications requir
     } finally { store.close(); }
   });
 });
+
+test('Slice 3 store invariants: live readOnly sees --stop immediately, V2 candidate_forms columns persist, exact verdict Set holds, and queue_state syncs surface_pause_state', () => {
+  withTempDir('slice3-store-', dir => {
+    const dbFile = join(dir, 'live-stop.sqlite');
+    const writer = openSelectionStore(dbFile);
+    let liveReader = null;
+    try {
+      writer.db.prepare(`INSERT INTO selection_runs(batch_id,as_of_date,target,status,report_dir,dispatch_frozen,updated_at)
+        VALUES('live-run','2026-12-05',3,'running','unused-report',0,'2026-12-05T16:00:00Z')`).run();
+      liveReader = openSelectionStore(dbFile, { readOnly: true });
+      assert.equal(liveReader.db.prepare('SELECT dispatch_frozen FROM selection_runs WHERE batch_id=?').get('live-run').dispatch_frozen, 0);
+      writer.db.prepare('UPDATE selection_runs SET dispatch_frozen=1 WHERE batch_id=?').run('live-run');
+      assert.equal(
+        liveReader.db.prepare('SELECT dispatch_frozen FROM selection_runs WHERE batch_id=?').get('live-run').dispatch_frozen,
+        1,
+        'Long-running readOnly connection without useImmutableSnapshot must observe --stop (dispatch_frozen=1) immediately',
+      );
+
+      const savedForm = writer.upsertCandidateForm({
+        form_id: 'v2-struct-form',
+        label: 'Walnut Magnetic Knife Strip',
+        buyer_task: 'Hold kitchen knives on wall',
+        saleable_set_composition: [{ component_id: 'strip', qty_per_saleable_set: 1 }],
+        contains_wood_or_bamboo: 'yes',
+        contains_magnet: true,
+        fba_rate_card_family: 'standard',
+        canonical_fee_category: 'Home and Kitchen',
+        physical_dimensions_mm: { length_mm: 400, width_mm: 45, height_mm: 20 },
+      }).form;
+      assert.equal(savedForm.contains_wood_or_bamboo, 1);
+      assert.equal(savedForm.contains_magnet, 1);
+      assert.equal(savedForm.fba_rate_card_family, 'standard');
+      assert.equal(savedForm.canonical_fee_category, 'Home and Kitchen');
+      assert.match(savedForm.physical_dimensions_mm_json, /400/);
+
+      // Exact POSITIVE/NEGATIVE verdict Sets never substring-misclassify custom positive labels containing "drop" or "hold"
+      writer.upsertCalibrationTracking({
+        form_id: 'v2-struct-form',
+        spec_sha256: savedForm.spec_sha256,
+        spec_version: savedForm.spec_version,
+        system_verdict: 'qualifying',
+        owner_decision: 'keep',
+        owner_decision_source: 'owner_confirmed',
+      });
+      assert.equal(writer.getCalibrationRetrospectiveSummary().owner_accepted_count, 1);
+
+      writer.pauseQueue('gate1b_1688_queue', 'Slider verification required', {
+        paused_form_id: 'v2-struct-form',
+        paused_sku_hint: 'strip',
+      });
+      const activePause = writer.reservoir.getActivePause();
+      assert.equal(activePause?.surface_id, '1688');
+      assert.equal(activePause?.status, 'CAPTCHA_PAUSED');
+      writer.resumeQueue('gate1b_1688_queue', {
+        login_verified: true,
+        destination_city: '广东深圳',
+        quantity: 100,
+        form_id: 'v2-struct-form',
+        sku_id: 'strip',
+        quote_validity: '2026-12-31',
+      });
+      assert.equal(writer.reservoir.getActivePause(), null);
+    } finally {
+      liveReader?.close();
+      writer.close();
+    }
+  });
+});

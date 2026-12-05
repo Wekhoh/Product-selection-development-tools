@@ -116,6 +116,17 @@ const REASONS = new Map([
   ['unsampled_stratified requires reliable ratings and units_30d inputs; missing inputs remain blocking.', '分层未抽样候选必须具备可靠的评价数与 30 天销量字段；缺字段项仍阻断。'],
   ['Only verified <30-day zero-sales listings may be pre-excluded as ramp_up_zero_sales.', '仅已核未满 30 天且零销量的记录可作为起量前零销量排除。'],
   ['Flat annual mode requires every primary scenario to cover all 12 calendar months and all days of one target year (YYYY-01-01..YYYY-12-31).', '全年模式要求每个主情景覆盖同一目标年份完整 12 个自然月及全部日期（YYYY-01-01 至 YYYY-12-31）。'],
+  ['Native newcomer shares require a three-month report using latest_30_days or SellerSprite latest monthly archive.', '原生新品占比需要三个月口径报告，并使用近 30 天或卖家精灵最新月度归档窗口。'],
+  ['SellerSprite category market sample requires at least 100 sampled products or verified full-leaf coverage.', '卖家精灵类目宏观报告样本量须满 100 款商品，或已核实覆盖该小类全部在售商品。'],
+  ['All primary pricing scenarios were excluded by formal peer comparability rulings; supply matching-spec peer evidence to re-price.', '全部主定价情景均已因同款可比性裁决被排除，需补充同规格竞品证据重新核价。'],
+  ['Proven statutory/public compliance conflict or SP-API hard category ban.', '存在已证实的法定公共合规冲突或 SP-API 全类目禁售限制。'],
+  ['Required evidence has not been supplied.', '尚未提供所需证据。'],
+  ['feasible_light_differentiation cannot score when reviews_inspected is false.', '未实际核查差评原文（reviews_inspected 为 false）时，轻差异化可行性不予计分。'],
+  ['feasible_light_differentiation target_variant_asin conflicts with candidate frozen target_variant_asin.', '轻差异化引用的目标变体 ASIN 与本卡锁定的目标变体 ASIN 不一致。'],
+  ['feasible_light_differentiation target_variant_sku conflicts with candidate frozen target_variant_sku.', '轻差异化引用的目标变体 SKU 与本卡锁定的目标变体 SKU 不一致。'],
+  ['feasible_light_differentiation review_citations do not match a SKU-verified review on target_variant_asin / target_variant_sku.', '轻差异化引用的评论未对应本卡锁定变体 ASIN／SKU 的已验属性评论。'],
+  ['Every verified qualified newcomer requires supported ratings and 30-day sales.', '每条已核合格新品均须具备有据的评价数与近 30 天销量。'],
+  ['Every unsampled_stratified candidate requires supported ratings and 30-day sales.', '每条分层未抽样新品均须具备有据的评价数与近 30 天销量。'],
 ]);
 
 const array = value => Array.isArray(value) ? value : [];
@@ -128,14 +139,29 @@ const safeText = value => {
   if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
   try { return String(value); } catch { try { return JSON.stringify(value) ?? ''; } catch { return ''; } }
 };
+const DATA_IMAGE_ESCAPE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/i;
+const HTML_ESCAPE_CHARS = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const HTML_ESCAPE_RE = /[&<>"']/g;
+const ESCAPE_MEMO_CACHE = new Map();
+const ZH_NUMBER_FMT = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
+
 const escape = value => {
+  if (typeof value === 'string' && value.length <= 256) {
+    const cached = ESCAPE_MEMO_CACHE.get(value);
+    if (cached !== undefined) return cached;
+    const rawClean = value && !DATA_IMAGE_ESCAPE_RE.test(value) ? scrubShareableText(value, false) : value;
+    const escaped = rawClean.replace(HTML_ESCAPE_RE, char => HTML_ESCAPE_CHARS[char]);
+    if (ESCAPE_MEMO_CACHE.size >= 8192) ESCAPE_MEMO_CACHE.clear();
+    ESCAPE_MEMO_CACHE.set(value, escaped);
+    return escaped;
+  }
   const raw = safeText(value);
-  const clean = raw && !/^data:image\/(?:png|jpeg|webp);base64,/i.test(raw)
+  const clean = raw && !DATA_IMAGE_ESCAPE_RE.test(raw)
     ? scrubShareableText(raw, false)
     : raw;
-  return clean.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+  return clean.replace(HTML_ESCAPE_RE, char => HTML_ESCAPE_CHARS[char]);
 };
-const numberText = value => finite(value) ? new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(value) : '未知';
+const numberText = value => finite(value) ? ZH_NUMBER_FMT.format(value) : '未知';
 const rangeText = range => Array.isArray(range) && range.length === 2 && range.every(finite) ?
   range[0] === range[1] ? numberText(range[0]) : `${numberText(range[0])}–${numberText(range[1])}` : '未知';
 const CROSSING_FLOOR_RE = /^Supported scenarios cross the 30% floor \(passing:\s*([^;]+);\s*below floor:\s*([^)]+)\)/;
@@ -223,17 +249,34 @@ function sanitizeHttpUrlParams(urlStr) {
   }
 }
 
+const USER_PREFIX_RE = /^(?:file:\/+(?:[^/\s\r\n"<>]+\/){0,5}|(?:(?:\\\\|\/\/)\?[\\/]UNC[\\/]+[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?|(?:(?:\\\\|\/\/)[?.][\\/]+)?[A-Za-z]:[\\/]+|(?:\\\\|\/\/)[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?)|\/(?:mnt\/[a-z]\/)?)(?:Users|Documents and Settings|home)[\\/]+/i;
+const QUOTED_DOUBLE_RE = /"([^"\r\n]+)"/g;
+const WIN_USER_ROOT_PAT = String.raw`(?:(?:\\\\|\/\/)\?[\\/]UNC[\\/]+[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?|(?:(?:\\\\|\/\/)[?.][\\/]+)?[A-Za-z]:[\\/]+|(?<!https?:)(?:\\\\|\/\/)[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?)`;
+const USER_SEG_BEFORE_SLASH_PAT = String.raw`[^\\/:;\r\n"|?*<>]+`;
+const USER_SEG_NO_SLASH_PAT = String.raw`(?:[^\\/\s:;\r\n"|?*<>)']|'(?=\S))+`;
+const RE_FILE_USER = new RegExp(String.raw`file:\/+(?:[^/\s\r\n"<>]+\/){0,5}(?:Users|Documents and Settings|home)\/${USER_SEG_BEFORE_SLASH_PAT}(?=\/)`, 'gi');
+const RE_FILE_GENERIC = /file:\/\/(?:[^\s;)"<>']|'(?!\s|[，。；,;)）\]}]))+/gi;
+const RE_WIN_SLASH = new RegExp(String.raw`${WIN_USER_ROOT_PAT}(?:Users|Documents and Settings)[\\/]+${USER_SEG_BEFORE_SLASH_PAT}(?=[\\/])`, 'gi');
+const RE_UNIX_SLASH = new RegExp(String.raw`(?<![A-Za-z0-9._-])\/(?:mnt\/[a-z]\/)?(?:Users|home)\/${USER_SEG_BEFORE_SLASH_PAT}(?=\/)`, 'gi');
+const RE_WIN_NO_SLASH = new RegExp(String.raw`${WIN_USER_ROOT_PAT}(?:Users|Documents and Settings)[\\/]+${USER_SEG_NO_SLASH_PAT}`, 'gi');
+const RE_UNIX_NO_SLASH = new RegExp(String.raw`(?<![A-Za-z0-9._-])\/(?:mnt\/[a-z]\/)?(?:Users|home)\/${USER_SEG_NO_SLASH_PAT}`, 'gi');
+const RE_BARE_PATH_START = /^(?:file:\/|[A-Za-z]:[\\/]|\\\\|\/\/|\/(?:Users|Documents and Settings|home|mnt)\/)/i;
+const RE_HTTP_URL_TOKEN = /https?:\/\/[^\s"<>]+/gi;
+const RE_PATH_TRIGGER_CHARS = /[\\/:]/;
+
 function redactQuotedUserPaths(str) {
-  const userPrefixRe = /^(?:file:\/+(?:[^/\s\r\n"<>]+\/){0,5}|(?:(?:\\\\|\/\/)\?[\\/]UNC[\\/]+[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?|(?:(?:\\\\|\/\/)[?.][\\/]+)?[A-Za-z]:[\\/]+|(?:\\\\|\/\/)[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?)|\/(?:mnt\/[a-z]\/)?)(?:Users|Documents and Settings|home)[\\/]+/i;
-  const out = str.replace(/"([^"\r\n]+)"/g, (full, inner) => (
-    userPrefixRe.test(inner) ? `"${sanitizeLocalPath(inner)}"` : full
-  ));
+  const out = str.includes('"')
+    ? str.replace(QUOTED_DOUBLE_RE, (full, inner) => (
+      USER_PREFIX_RE.test(inner) ? `"${sanitizeLocalPath(inner)}"` : full
+    ))
+    : str;
+  if (!out.includes("'")) return out;
   let result = '';
   let i = 0;
   while (i < out.length) {
     if (out[i] === "'") {
       const rest = out.slice(i + 1);
-      if (userPrefixRe.test(rest)) {
+      if (USER_PREFIX_RE.test(rest)) {
         let j = i + 1;
         let closeIdx = -1;
         while (j < out.length && out[j] !== '\r' && out[j] !== '\n') {
@@ -275,30 +318,23 @@ function redactQuotedUserPaths(str) {
 
 function sanitizeTextPaths(value) {
   if (typeof value !== 'string' || !value) return '';
+  if (!RE_PATH_TRIGGER_CHARS.test(value)) return value;
   const trimmed = value.trim();
-  if (/^(?:file:\/|[A-Za-z]:[\\/]|\\\\|\/\/|\/(?:Users|Documents and Settings|home|mnt)\/)/i.test(trimmed) && !/\s/.test(trimmed)) {
+  if (RE_BARE_PATH_START.test(trimmed) && !/\s/.test(trimmed)) {
     return sanitizeLocalPath(trimmed);
   }
-  const winUserRoot = String.raw`(?:(?:\\\\|\/\/)\?[\\/]UNC[\\/]+[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?|(?:(?:\\\\|\/\/)[?.][\\/]+)?[A-Za-z]:[\\/]+|(?<!https?:)(?:\\\\|\/\/)[^\\/\s:;\r\n"|?*<>]+[\\/]+(?:[^\\/\s:;\r\n"|?*<>]+[\\/]+)?)`;
-  const userSegBeforeSlash = String.raw`[^\\/:;\r\n"|?*<>]+`;
-  const userSegNoSlash = String.raw`(?:[^\\/\s:;\r\n"|?*<>)']|'(?=\S))+`;
-  const reFileUser = new RegExp(String.raw`file:\/+(?:[^/\s\r\n"<>]+\/){0,5}(?:Users|Documents and Settings|home)\/${userSegBeforeSlash}(?=\/)`, 'gi');
-  const reWinSlash = new RegExp(String.raw`${winUserRoot}(?:Users|Documents and Settings)[\\/]+${userSegBeforeSlash}(?=[\\/])`, 'gi');
-  const reUnixSlash = new RegExp(String.raw`(?<![A-Za-z0-9._-])\/(?:mnt\/[a-z]\/)?(?:Users|home)\/${userSegBeforeSlash}(?=\/)`, 'gi');
-  const reWinNoSlash = new RegExp(String.raw`${winUserRoot}(?:Users|Documents and Settings)[\\/]+${userSegNoSlash}`, 'gi');
-  const reUnixNoSlash = new RegExp(String.raw`(?<![A-Za-z0-9._-])\/(?:mnt\/[a-z]\/)?(?:Users|home)\/${userSegNoSlash}`, 'gi');
   return redactQuotedUserPaths(
-    value.replace(/https?:\/\/[^\s"<>]+/gi, match => {
+    value.replace(RE_HTTP_URL_TOKEN, match => {
       const m = match.match(/^(.*?)([',;。)）\]]*)$/);
       return sanitizeHttpUrlParams(m[1]) + m[2];
     }),
   )
-    .replace(reFileUser, match => sanitizeLocalPath(match))
-    .replace(/file:\/\/(?:[^\s;)"<>']|'(?!\s|[，。；,;)）\]}]))+/gi, match => sanitizeLocalPath(match))
-    .replace(reWinSlash, match => sanitizeLocalPath(match))
-    .replace(reUnixSlash, match => sanitizeLocalPath(match))
-    .replace(reWinNoSlash, match => sanitizeLocalPath(match))
-    .replace(reUnixNoSlash, match => sanitizeLocalPath(match));
+    .replace(RE_FILE_USER, match => sanitizeLocalPath(match))
+    .replace(RE_FILE_GENERIC, match => sanitizeLocalPath(match))
+    .replace(RE_WIN_SLASH, match => sanitizeLocalPath(match))
+    .replace(RE_UNIX_SLASH, match => sanitizeLocalPath(match))
+    .replace(RE_WIN_NO_SLASH, match => sanitizeLocalPath(match))
+    .replace(RE_UNIX_NO_SLASH, match => sanitizeLocalPath(match));
 }
 
 function isAllowedRootImageKey(keyName) {
@@ -375,15 +411,22 @@ function unifyFactoryInquiryLabel(val) {
   return val.replace(LEGACY_INQUIRY_CHANNEL_RE, '1688 问厂');
 }
 
+const RE_SCRUB_WIN_BS = /(?:(?<![A-Za-z0-9_])[A-Za-z]:\\|\\\\[^\\/\s]+\\[^\\/\s]+\\)[^\s"'<>；;，,）)\]。]+/g;
+const RE_SCRUB_WIN_FS = /(?<![A-Za-z0-9_])[A-Za-z]:\/[^\s"'<>；;，,）)\]。]+/g;
+const RE_SCRUB_DOT_LOCAL = /(?<![A-Za-z0-9_-])\.local[\\/][^\s"'<>；;，,）)\]。]+/gi;
+const RE_SCRUB_PHONE = /(?<!\d)(?:\+?1[-.\s]?)?(?:\([2-9]\d{2}\)[-.\s]?|[2-9]\d{2}[-.\s])\d{3}[-.\s]\d{4}(?!\d)/g;
+
 function scrubShareableText(val, trimResult = true) {
   const raw = typeof val === 'string' ? (trimResult ? val.trim() : val) : '';
   if (!raw) return '';
-  const pathStripped = sanitizeTextPaths(raw)
-    .replace(/(?:(?<![A-Za-z0-9_])[A-Za-z]:\\|\\\\[^\\/\s]+\\[^\\/\s]+\\)[^\s"'<>；;，,）)\]。]+/g, '[REDACTED_LOCAL_PATH]')
-    .replace(/(?<![A-Za-z0-9_])[A-Za-z]:\/[^\s"'<>；;，,）)\]。]+/g, '[REDACTED_LOCAL_PATH]')
-    .replace(/(?<![A-Za-z0-9_-])\.local[\\/][^\s"'<>；;，,）)\]。]+/gi, '[REDACTED_LOCAL_PATH]')
-    .replace(/(?<!\d)(?:\+?1[-.\s]?)?(?:\([2-9]\d{2}\)[-.\s]?|[2-9]\d{2}[-.\s])\d{3}[-.\s]\d{4}(?!\d)/g, '[REDACTED_PHONE]');
-  return r58CleanCopy(redactShareableReviewTree(pathStripped));
+  const pathStripped = RE_PATH_TRIGGER_CHARS.test(raw)
+    ? sanitizeTextPaths(raw)
+      .replace(RE_SCRUB_WIN_BS, '[REDACTED_LOCAL_PATH]')
+      .replace(RE_SCRUB_WIN_FS, '[REDACTED_LOCAL_PATH]')
+      .replace(RE_SCRUB_DOT_LOCAL, '[REDACTED_LOCAL_PATH]')
+    : raw;
+  const phoneStripped = /\d{3}/.test(pathStripped) ? pathStripped.replace(RE_SCRUB_PHONE, '[REDACTED_PHONE]') : pathStripped;
+  return r58CleanCopy(redactShareableReviewTree(phoneStripped));
 }
 
 function parseJpegExifOrientation(bytes, segStart, segLen) {
@@ -1313,8 +1356,7 @@ function r57EconomicWaterfall(result, tableCaptionId, rev = result?.profile_revi
       (finite(anchor?.ongoing_coupon_pct) && anchor.ongoing_coupon_pct > 0) ||
       otherLines.some(l =>
         l.coupon_fee_included === true ||
-        array(l.components).includes('coupon_redemption') ||
-        (typeof l.basis === 'string' && /coupon|\$5\/100/i.test(l.basis)),
+        array(l.components).includes('coupon_redemption'),
       ),
     );
   };
@@ -1341,9 +1383,7 @@ function r57EconomicWaterfall(result, tableCaptionId, rev = result?.profile_revi
     let appliedUnits = explicitUnits;
     const pureCouponOther = Boolean(
       otherLine?.coupon_fee_included === true &&
-      otherLine?.payee === 'amazon' &&
-      typeof otherLine?.basis === 'string' &&
-      /^Amazon ongoing coupon redemption fee\b/i.test(otherLine.basis.trim()) &&
+      (!Array.isArray(otherLine.components) || otherLine.components.every(comp => comp === 'coupon_redemption')) &&
       finite(otherLine.amount_usd),
     );
     if (pureCouponOther && finite(calc?.price_usd) && calc.price_usd > 0) {
@@ -1360,13 +1400,6 @@ function r57EconomicWaterfall(result, tableCaptionId, rev = result?.profile_revi
         if (Number.isSafeInteger(inferred) && inferred > 0 && Math.abs((5 / inferred) - flatDelta) < 1e-4) {
           appliedUnits = inferred;
         }
-      }
-    }
-    if (flatIncluded && appliedUnits === null && typeof otherLine?.basis === 'string') {
-      const m = otherLine.basis.match(/\$5\/(\d+)/);
-      if (m) {
-        const parsed = Number.parseInt(m[1], 10);
-        if (Number.isSafeInteger(parsed) && parsed > 0) appliedUnits = parsed;
       }
     }
     if (flatIncluded && appliedUnits === null) appliedUnits = 100;
@@ -1478,6 +1511,26 @@ function r57EconomicWaterfall(result, tableCaptionId, rev = result?.profile_revi
             return `
           <tr><th scope="row">稳态补货门槛提示<span class="th-note">海卡单仓 ≥50 kg 参考，不拖累主毛利</span></th><td colspan="${scenarios.length}">${escape(replNotes.join('；'))}</td></tr>`;
           })()}${(() => {
+            const specObj = object(original?.physical_spec ?? original?.form);
+            const woodUnknown = original?.contains_wood_or_bamboo === 'unknown' || specObj.contains_wood_or_bamboo === 'unknown';
+            const magnetUnknown = original?.contains_magnet === 'unknown' || specObj.contains_magnet === 'unknown';
+            const statusUnknown = original?.wood_or_magnet_status === 'unknown' ||
+              original?.selection_checks?.wood_or_magnet_unknown === true ||
+              scenarios.some(sc =>
+                sc?.input?.wood_or_magnet_sensitivity_crosses_30pct === true ||
+                sc?.input?.cost_ledger?.wood_or_magnet_status === 'unknown' ||
+                sc?.input?.cost_ledger?.source_inputs?.wood_or_magnet_status === 'unknown',
+              );
+            const sensitivityNote = typeof original?.headhaul_surcharge_sensitivity_note === 'string' && original.headhaul_surcharge_sensitivity_note.trim()
+              ? sanitizeTextPaths(original.headhaul_surcharge_sensitivity_note.trim())
+              : null;
+            if (!woodUnknown && !magnetUnknown && !statusUnknown && !sensitivityNote) return '';
+            const crosses30 = scenarios.some(sc => sc?.input?.wood_or_magnet_sensitivity_crosses_30pct === true);
+            const noteBody = sensitivityNote ??
+              `木竹／磁吸材质属性尚未最终核实，海卡头程存在 ±¥1/kg 附加费浮动${crosses30 ? '（加收 +¥1/kg 时触及 30% 毛利底线）' : ''}，拿样与问厂阶段须实测确认是否含木竹或磁铁。`;
+            return `
+          <tr><th scope="row">木竹／磁吸头程附加费待核提示<span class="th-note">±¥1/kg 海卡浮动 · 拿样确认项</span></th><td colspan="${scenarios.length}">${escape(noteBody)}</td></tr>`;
+          })()}${(() => {
             const rawLabNote = original?.one_time_lab_fee_note ?? original?.compliance_lab_fee_note ?? original?.presentation?.one_time_lab_fee_note ?? null;
             const rawLabUsd = original?.one_time_compliance_fee_usd ?? original?.one_time_lab_fee_usd ?? null;
             if (!rawLabNote && !finite(rawLabUsd)) return '';
@@ -1507,9 +1560,14 @@ function r57EconomicWaterfall(result, tableCaptionId, rev = result?.profile_revi
           }).join('')}</tr>` : ''}`;
 
   const stressHasCoupon = stressScenarios.some(st =>
-    array(st?.calculation?.lines).some(l => l?.coupon_fee_included === true || (typeof l?.basis === 'string' && /coupon|\$5\/100/i.test(l.basis))) ||
-    /coupon|\$5\/100/i.test(string(st?.stress_type)) ||
-    array(st?.assumptions).some(a => /\$5\/100|coupon/i.test(string(a))),
+    st?.coupon_fee_included === true ||
+    st?.ongoing_coupon_fee_included === true ||
+    ['coupon', 'self_coupon', 'ongoing_coupon', 'coupon_promo'].includes(st?.stress_type) ||
+    (finite(st?.self_coupon_usd) && st.self_coupon_usd > 0) ||
+    (finite(st?.self_coupon_pct) && st.self_coupon_pct > 0) ||
+    (finite(st?.ongoing_coupon_usd) && st.ongoing_coupon_usd > 0) ||
+    (finite(st?.ongoing_coupon_pct) && st.ongoing_coupon_pct > 0) ||
+    hasCouponFeeScenario({ input: { calculation: st?.calculation, cost_ledger: st?.cost_ledger } }),
   );
   const stressSection = stressScenarios.length ? `
     <div class="quiet-surface" data-section="stress-scenarios">
@@ -2263,26 +2321,41 @@ const SHAREABLE_PII_KEY_RE = /^(?:(?:recipient|receiver|contact|consignee|buyer|
 const SHAREABLE_REVIEWER_KEY_RE = /^(?:reviewer|reviewer_name|author|auditor|operator)$/i;
 const SAFE_SYSTEM_REVIEWER_RE = /^(?:gpt-[0-9a-z.-]+|codex(?:\s+cli)?|claude-(?:3|4|sonnet|opus|haiku)[0-9a-z.-]*|gemini-[0-9a-z.-]+|terra|luna|astra|system|automated|synthetic\s+test\s+double)(?:\s*·\s*[0-9a-z_-]+)?$/i;
 
+const RE_PII_PHONE_PAREN = /(?:\+?1[-.\s]?)?\(\d{3}\)\s*\d{3}[-.\s]\d{4}\b/g;
+const RE_PII_PHONE_LABEL = /(?:\+1[-.\s]|\b(?:tel|telephone|phone|mobile|cell|fax)\s*[:=]?\s*\+?1?[-.\s]?)\b[2-9]\d{2}[-.\s]\d{3}[-.\s]\d{4}\b/gi;
+const RE_PII_PHONE_INTL = /(?<![A-Za-z0-9.])(?:\+\d{1,3}[-.\s]?(?:\(\d{1,4}\)[-.\s]?)?(?:\d[-.\s]?){6,13}\d|\b(?:tel|telephone|phone|mobile|cell|fax)\s*[:=]?\s*\+?\d[\d\s().-]{6,18}\d)(?!(?:\.\d|[A-Za-z0-9]))/gi;
+const RE_PII_PHONE_DOT = /(?<![A-Za-z0-9.])(?:\+?1[-.\s]?)?[2-9]\d{2}[.-]\d{3}[.-]\d{4}(?!(?:\.\d|[A-Za-z0-9]))/g;
+const RE_PII_NAME_EN = /\b((?:contact|recipient|receiver|registrant|consignee|buyer|customer)(?:[\s_]+name)?|attn|ship\s*to)\s*[:=]\s*[^\r\n;；|]+/gi;
+const RE_PII_REGISTRANT = /\b([Rr]egistrant|REGISTRANT)\s+[A-Z][A-Za-z.'-]+(?:,\s*[A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,2}|(?:\s+[A-Z][A-Za-z.'-]+){0,3})/g;
+const RE_PII_NAME_ZH = /(收件人|联系人|注册人)\s*[:：]\s*[^\r\n;；|]+/g;
+const RE_PII_ADDR_EN = /\b(address|street\s*address|ship(?:ping)?\s*address)\s*[:=]\s*[^\r\n;；|]+/gi;
+const RE_PII_STREET = /\b\d{1,6}(?:-[A-Za-z0-9]{1,4})?\s+(?:[NSEW]\.?\s+)?[A-Za-z0-9][A-Za-z0-9.\-\s]{0,35}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Court|Ct|Place|Pl|Way|Parkway|Pkwy|Circle|Cir|Terrace|Ter|Highway|Hwy)\b\.?(?:\s*,?\s*(?:Suite|Ste\.?|Apt\.?|Unit|#)\s*[A-Za-z0-9-]+)?(?:\s*,\s*[A-Za-z.\s]{2,25}\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?)?/gi;
+const RE_PII_ADDR_ZH = /(收货地址|联系地址|详细地址)\s*[:：]\s*[^\r\n;；]+/g;
+const RE_PII_FAST_CHECK = /[@:：=0-9]|registrant/i;
+
 function redactShareableReviewTree(value, parentKey = '') {
   const normKey = String(parentKey || '').trim();
-  if (SHAREABLE_PII_KEY_RE.test(normKey) && typeof value === 'string' && value.trim()) {
-    return '[REDACTED_PII]';
-  }
-  if (SHAREABLE_REVIEWER_KEY_RE.test(normKey) && typeof value === 'string' && value.trim()) {
-    return SAFE_SYSTEM_REVIEWER_RE.test(value.trim()) ? value : '[REDACTED_PII]';
+  if (normKey) {
+    if (SHAREABLE_PII_KEY_RE.test(normKey) && typeof value === 'string' && value.trim()) {
+      return '[REDACTED_PII]';
+    }
+    if (SHAREABLE_REVIEWER_KEY_RE.test(normKey) && typeof value === 'string' && value.trim()) {
+      return SAFE_SYSTEM_REVIEWER_RE.test(value.trim()) ? value : '[REDACTED_PII]';
+    }
   }
   if (typeof value === 'string') {
+    if (!RE_PII_FAST_CHECK.test(value)) return sanitizeDiagnosticText(value);
     const preScrubbed = redactRawEmails(value)
-      .replace(/(?:\+?1[-.\s]?)?\(\d{3}\)\s*\d{3}[-.\s]\d{4}\b/g, '[REDACTED_PHONE]')
-      .replace(/(?:\+1[-.\s]|\b(?:tel|telephone|phone|mobile|cell|fax)\s*[:=]?\s*\+?1?[-.\s]?)\b[2-9]\d{2}[-.\s]\d{3}[-.\s]\d{4}\b/gi, '[REDACTED_PHONE]')
-      .replace(/(?<![A-Za-z0-9.])(?:\+\d{1,3}[-.\s]?(?:\(\d{1,4}\)[-.\s]?)?(?:\d[-.\s]?){6,13}\d|\b(?:tel|telephone|phone|mobile|cell|fax)\s*[:=]?\s*\+?\d[\d\s().-]{6,18}\d)(?!(?:\.\d|[A-Za-z0-9]))/gi, '[REDACTED_PHONE]')
-      .replace(/(?<![A-Za-z0-9.])(?:\+?1[-.\s]?)?[2-9]\d{2}[.-]\d{3}[.-]\d{4}(?!(?:\.\d|[A-Za-z0-9]))/g, '[REDACTED_PHONE]')
-      .replace(/\b((?:contact|recipient|receiver|registrant|consignee|buyer|customer)(?:[\s_]+name)?|attn|ship\s*to)\s*[:=]\s*[^\r\n;；|]+/gi, '$1:[REDACTED_NAME]')
-      .replace(/\b([Rr]egistrant|REGISTRANT)\s+[A-Z][A-Za-z.'-]+(?:,\s*[A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,2}|(?:\s+[A-Z][A-Za-z.'-]+){0,3})/g, '$1 [REDACTED_NAME]')
-      .replace(/(收件人|联系人|注册人)\s*[:：]\s*[^\r\n;；|]+/g, '$1:[REDACTED_NAME]')
-      .replace(/\b(address|street\s*address|ship(?:ping)?\s*address)\s*[:=]\s*[^\r\n;；|]+/gi, '$1:[REDACTED_ADDRESS]')
-      .replace(/\b\d{1,6}(?:-[A-Za-z0-9]{1,4})?\s+(?:[NSEW]\.?\s+)?[A-Za-z0-9][A-Za-z0-9.\-\s]{0,35}\b(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Court|Ct|Place|Pl|Way|Parkway|Pkwy|Circle|Cir|Terrace|Ter|Highway|Hwy)\b\.?(?:\s*,?\s*(?:Suite|Ste\.?|Apt\.?|Unit|#)\s*[A-Za-z0-9-]+)?(?:\s*,\s*[A-Za-z.\s]{2,25}\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?)?/gi, '[REDACTED_ADDRESS]')
-      .replace(/(收货地址|联系地址|详细地址)\s*[:：]\s*[^\r\n;；]+/g, '$1:[REDACTED_ADDRESS]');
+      .replace(RE_PII_PHONE_PAREN, '[REDACTED_PHONE]')
+      .replace(RE_PII_PHONE_LABEL, '[REDACTED_PHONE]')
+      .replace(RE_PII_PHONE_INTL, '[REDACTED_PHONE]')
+      .replace(RE_PII_PHONE_DOT, '[REDACTED_PHONE]')
+      .replace(RE_PII_NAME_EN, '$1:[REDACTED_NAME]')
+      .replace(RE_PII_REGISTRANT, '$1 [REDACTED_NAME]')
+      .replace(RE_PII_NAME_ZH, '$1:[REDACTED_NAME]')
+      .replace(RE_PII_ADDR_EN, '$1:[REDACTED_ADDRESS]')
+      .replace(RE_PII_STREET, '[REDACTED_ADDRESS]')
+      .replace(RE_PII_ADDR_ZH, '$1:[REDACTED_ADDRESS]');
     return sanitizeDiagnosticText(preScrubbed);
   }
   if (Array.isArray(value)) return value.map(item => redactShareableReviewTree(item, parentKey));
@@ -2651,10 +2724,20 @@ const isLongEnglishBlock = text => {
   const cjkCount = (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
   return latinCount > text.length * 0.45 && cjkCount < 40;
 };
-const renderFoldableReason = (rawText, inlineSep = ' · ') => {
+const RIGHTS_OR_COMPLIANCE_FOLD_IDS = new Set([
+  'specific_design_rights',
+  'applicable_public_requirements',
+  'trademark_conflicts',
+  'specific_form_rights',
+  'public_compliance_or_category_ban',
+]);
+const renderFoldableReason = (rawText, inlineSep = ' · ', itemId = null) => {
   const cleaned = r58CleanCopy(string(rawText));
+  const summaryLabel = itemId && RIGHTS_OR_COMPLIANCE_FOLD_IDS.has(itemId)
+    ? '查看英文合规/专利原文'
+    : '查看详细核查原文';
   return isLongEnglishBlock(cleaned)
-    ? `<details class="quiet-fold"><summary>查看英文合规/专利原文</summary><div class="fold-body">${escape(cleaned)}</div></details>`
+    ? `<details class="quiet-fold"><summary>${summaryLabel}</summary><div class="fold-body">${escape(cleaned)}</div></details>`
     : `${inlineSep}<span>${escape(cleaned)}</span>`;
 };
 function r59SamplePendingBanner(snapshot, rev = 59) {
@@ -2665,7 +2748,7 @@ function r59SamplePendingBanner(snapshot, rev = 59) {
       <span class="num"><strong>已得分 ${escape(rangeText(snapshot.supportedRange))} / 已覆盖总权重 ${escape(numberText(snapshot.coveredWeight))}</strong></span>
     </div>
     <ul class="brief-list">${snapshot.sampleCheckItems.map(it =>
-      `<li><strong>${escape(string(it.label ?? it.id))}（${escape(numberText(it.weight))} 分留空）</strong>${renderFoldableReason(it.reason)}</li>`
+      `<li><strong>${escape(string(it.label ?? it.id))}（${escape(numberText(it.weight))} 分留空）</strong>${renderFoldableReason(it.reason, ' · ', it.id)}</li>`
     ).join('')}</ul>
   </section>`;
 }
@@ -2892,7 +2975,7 @@ function r59CoreAndRemainingSection(snapshot, rev = 59) {
         `<li><strong>${escape(string(it.label ?? it.id))}（已得 ${escape(rangeText(it.score_range))} / ${escape(numberText(it.weight))} 分）</strong>${it.reason ? ` · <span>${escape(r58CleanCopy(reasonText(it.reason)))}</span>` : ''}</li>`
       ),
       ...extraPendingRem.map(it =>
-        `<li><strong>${escape(string(it.label ?? it.id))}（${escape(numberText(it.weight))} 分待核）</strong>${renderFoldableReason(reasonText(it.reason))}</li>`
+        `<li><strong>${escape(string(it.label ?? it.id))}（${escape(numberText(it.weight))} 分待核）</strong>${renderFoldableReason(reasonText(it.reason), ' · ', it.id)}</li>`
       ),
     ];
     parts.push(`<details class="quiet-fold" data-section="remaining-15-breakdown"><summary>剩余 15 分已证项与待核原因明细（已证 ${scoredRem.length} 项${extraPendingRem.length > 0 ? ` · 待核 ${extraPendingRem.length} 项` : ''}）</summary><ul class="brief-list">${rows.join('')}</ul></details>`);
@@ -3061,6 +3144,7 @@ function selectionEvidence(result, original, snapshot, imagePool, prefix) {
   const checks = renderCardChecks(result, original ?? {}, snapshot, {
     diagnosis: resolveR59ReturnCauseDiagnosis(result, original),
     inquiry: resolveR59FactoryInquiryChecklist(result, original),
+    escape: val => escape(unifyFactoryInquiryLabel(val)),
   });
   return checks + renderSpecPair(original?.presentation ?? {}, imagePool, imageUri, prefix);
 }
@@ -3199,14 +3283,14 @@ function r58SingleCard(result, original, index, rev = 59, reportOptions = {}, im
         ${r59CoreAndRemainingSection(snapshot, rev)}${r59PriceBandBannersAndObservationBar(original, rev)}${r59SamplePendingBanner(snapshot, rev)}${r59ReturnCauseDiagnosisSection(result, original, rev)}${r59PatentVisualCompareSection(result, original, rev)}${r59FactoryInquiryChecklistSection(result, original, rev)}${hasBrief ? `<section class="quiet-surface brief-grid" aria-label="关键风险与缺口">
           ${r57BriefList('风险与边界提示', presentation.risks, rev)}
           ${r57BriefList('后续核查事项', presentation.next_checks, rev)}
-          ${mainGaps.length ? `<div class="brief-col"><h3>${queue === 'excluded' && gaps.length === 0 ? '排除原因与后续处理' : '需要解决的缺口'}</h3><ul class="brief-list">${mainGaps.map(row => `<li>${row.head !== undefined ? `<strong>${escape(row.head)}</strong>${renderFoldableReason(row.reason, '：')}` : `<strong>${escape(rev >= 59 ? unifyFactoryInquiryLabel(row.problem) : row.problem)}</strong>`}${typeof row.next_step === 'string' ? `<p class="muted">下一步：${escape(rev >= 59 ? unifyFactoryInquiryLabel(row.next_step) : row.next_step)}</p>` : ''}</li>`).join('')}</ul></div>` : ''}
+          ${mainGaps.length ? `<div class="brief-col"><h3>${queue === 'excluded' && gaps.length === 0 ? '排除原因与后续处理' : '需要解决的缺口'}</h3><ul class="brief-list">${mainGaps.map(row => `<li>${row.head !== undefined ? `<strong>${escape(row.head)}</strong>${renderFoldableReason(row.reason, '：', row.id)}` : `<strong>${escape(rev >= 59 ? unifyFactoryInquiryLabel(row.problem) : row.problem)}</strong>`}${typeof row.next_step === 'string' ? `<p class="muted">下一步：${escape(rev >= 59 ? unifyFactoryInquiryLabel(row.next_step) : row.next_step)}</p>` : ''}</li>`).join('')}</ul></div>` : ''}
         </section>` : ''}${renderR58EvidenceReview(result, original, reportOptions, rev)}${r57ReviewNotes(result, original, rev)}${r57OperationalDisclosures(result, rev)}
         ${screenGaps.length ? `<div class="muted coverage-line">筛选状态：${screenGaps.map(condition => {
           const condLookupId = condition.id === 'specific_form_rights' ? 'specific_design_rights' : condition.id === 'public_compliance_or_category_ban' ? 'applicable_public_requirements' : condition.id;
           const head = `${escape({ reference_price: '参考售价', margin: '毛利条件', specific_form_rights: '具体款式权利', strong_date_dependency: '日期依赖', public_compliance_or_category_ban: '公开准入／禁售合规' }[condition.id] ?? condition.id)}${escape(STATES[condition.status] ?? condition.status)}`;
           return condition.status !== 'fail' && shownLeftIds.has(condLookupId)
             ? `${head}：${sampleIds.has(condLookupId) ? '详情见上方拿样待核清单' : '详情见上方缺口说明'}`
-            : `${head}${renderFoldableReason(reasonText(condition.reason), '：')}`;
+            : `${head}${renderFoldableReason(reasonText(condition.reason), '：', condition.id)}`;
         }).join('；')}</div>` : '<p class="muted coverage-line">初筛条件已得到有据判断；这不是采购批准或供应验证。</p>'}${qualReasonNote}
       </div>
       <div class="stage-hairline" aria-hidden="true"></div>

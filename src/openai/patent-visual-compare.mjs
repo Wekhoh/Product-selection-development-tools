@@ -41,6 +41,8 @@ export const PATENT_LEGAL_STATUS_INPUTS = Object.freeze([
   'pending',
   'unknown',
 ]);
+export const DEFAULT_PATENT_VISUAL_DISCLAIMER_ZH =
+  '本结论仅为公开专利附图初步视觉比对提示，不构成最终不侵权法律意见；大货下单前须由专业知识产权律师复核。';
 const VIEW_GAPS = ['official_patent_views', 'factory_1688_views'];
 
 const DATA_IMAGE_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/i;
@@ -229,10 +231,10 @@ export async function fetchPublicUsDesignPatentDrawings(rawPatentId, {
   const statusMatch = /itemprop=["']status["'][^>]*>([^<]+)</i.exec(html);
   if (statusMatch) {
     const st = statusMatch[1].trim().toLowerCase();
-    if (st.includes('expired')) legalStatusHint = 'expired';
-    else if (st.includes('abandoned') || st.includes('lapsed')) legalStatusHint = 'abandoned';
-    else if (st.includes('active')) legalStatusHint = 'active';
-    else if (st.includes('pending')) legalStatusHint = 'pending';
+    if (/\bexpired\b/i.test(st)) legalStatusHint = 'expired';
+    else if (/\b(?:inactive|not\s+active|ceased|withdrawn|revoked|abandoned|lapsed)\b/i.test(st)) legalStatusHint = 'abandoned';
+    else if (/\bactive\b/i.test(st)) legalStatusHint = 'active';
+    else if (/\bpending\b/i.test(st)) legalStatusHint = 'pending';
   }
 
   const full = new Set();
@@ -371,14 +373,41 @@ export function bindPatentDrawingManifest(input, manifest, manifestPath, { histo
 }
 
 export function buildPatentVisualCompareRequest(input, options = {}) {
-  return patentVisualWire(input, options, PATENT_VISUAL_COMPARE_JSON_SCHEMA);
+  return patentVisualWire(input, options, PATENT_VISUAL_COMPARE_JSON_SCHEMA, {
+    interleaveLabels: true,
+    schemaName: 'design_patent_visual_comparator_v2',
+  });
+}
+
+export function archivedPatentVisualCompareV1Request(input, options = {}) {
+  return patentVisualWire(input, options, PATENT_VISUAL_COMPARE_JSON_SCHEMA, {
+    interleaveLabels: false,
+    schemaName: 'design_patent_visual_comparator_v1',
+  });
 }
 
 export function archivedPatentVisualCompareRequest(input, options = {}) {
-  return patentVisualWire({ patent_legal_status: 'active', ...input }, options, ARCHIVED_PATENT_OUTPUT_SCHEMA);
+  return patentVisualWire({ patent_legal_status: 'active', ...input }, options, ARCHIVED_PATENT_OUTPUT_SCHEMA, {
+    interleaveLabels: false,
+    schemaName: 'design_patent_visual_comparator_v1',
+  });
 }
 
-function patentVisualWire(input, options, outputSchema) {
+export function upcastPatentVisualCompareV1ToV2(rawOutput) {
+  if (!isPlainObject(rawOutput)) return rawOutput;
+  return {
+    ...rawOutput,
+    view_gaps: Array.isArray(rawOutput.view_gaps) ? rawOutput.view_gaps : [],
+    disclaimer_zh: typeof rawOutput.disclaimer_zh === 'string' && rawOutput.disclaimer_zh.trim()
+      ? rawOutput.disclaimer_zh
+      : DEFAULT_PATENT_VISUAL_DISCLAIMER_ZH,
+  };
+}
+
+function patentVisualWire(input, options, outputSchema, {
+  interleaveLabels = false,
+  schemaName = 'design_patent_visual_comparator_v1',
+} = {}) {
   assertPlainObject(input, 'PatentVisualCompare input');
   assertSafeObject(input, 'PatentVisualCompare input');
 
@@ -420,34 +449,45 @@ function patentVisualWire(input, options, outputSchema) {
   }
   const settings = validateResponsesModelOptions(options);
 
-  const userContent = [
-    {
-      type: 'input_text',
-      text: JSON.stringify({
-        form_id: formId,
-        product_label: productLabel,
-        target_spec: targetSpec,
-        patent_id: normPat.display_id,
-        patent_title: input.patent_title ?? null,
-        patent_url: input.patent_url ?? null,
-        patent_legal_status: rawLegalStatus,
-        factory_offer_id: input.factory_offer_id ?? null,
-        patent_figure_count: patentImages.length,
-        factory_photo_count: factoryImages.length,
-        image_order_note: `前 ${patentImages.length} 张图为美国外观设计专利（${normPat.display_id}）官方线条附图，随后 ${factoryImages.length} 张图为 1688 工厂候选实物图。`,
-      }),
-    },
-    ...patentImages.map(url => ({
-      type: 'input_image',
-      image_url: url,
-      detail: imageDetail,
-    })),
-    ...factoryImages.map(url => ({
-      type: 'input_image',
-      image_url: url,
-      detail: imageDetail,
-    })),
-  ];
+  const headerJson = JSON.stringify({
+    form_id: formId,
+    product_label: productLabel,
+    target_spec: targetSpec,
+    patent_id: normPat.display_id,
+    patent_title: input.patent_title ?? null,
+    patent_url: input.patent_url ?? null,
+    patent_legal_status: rawLegalStatus,
+    factory_offer_id: input.factory_offer_id ?? null,
+    patent_figure_count: patentImages.length,
+    factory_photo_count: factoryImages.length,
+    image_order_note: `前 ${patentImages.length} 张图为美国外观设计专利（${normPat.display_id}）官方线条附图，随后 ${factoryImages.length} 张图为 1688 工厂候选实物图。`,
+  });
+
+  const userContent = interleaveLabels
+    ? [
+        { type: 'input_text', text: headerJson },
+        ...patentImages.flatMap((url, idx) => [
+          { type: 'input_text', text: `[美国外观专利 ${normPat.display_id} 官方附图 #${idx + 1}/${patentImages.length}]` },
+          { type: 'input_image', image_url: url, detail: imageDetail },
+        ]),
+        ...factoryImages.flatMap((url, idx) => [
+          { type: 'input_text', text: `[1688 工厂候选实物图 #${idx + 1}/${factoryImages.length}]` },
+          { type: 'input_image', image_url: url, detail: imageDetail },
+        ]),
+      ]
+    : [
+        { type: 'input_text', text: headerJson },
+        ...patentImages.map(url => ({
+          type: 'input_image',
+          image_url: url,
+          detail: imageDetail,
+        })),
+        ...factoryImages.map(url => ({
+          type: 'input_image',
+          image_url: url,
+          detail: imageDetail,
+        })),
+      ];
 
   return buildStructuredTaskRequest(settings, {
     instructions: [
@@ -464,7 +504,7 @@ function patentVisualWire(input, options, outputSchema) {
       '4. Product-P3 边界：严禁输出任何分数、权重、FBA 费用或毛利率字段。',
     ],
     userContent,
-    schemaName: 'design_patent_visual_comparator_v1',
+    schemaName,
     schema: outputSchema,
   });
 }
@@ -537,12 +577,14 @@ export function parsePatentVisualCompareResult(rawResponse, taskInput = null) {
 
   const solidLineZh = sanitizeEmDashZh(assertNonemptyString(payload.solid_line_claimed_features_zh, 'solid_line_claimed_features_zh', { maxLength: 1200 }));
   const conclusionZh = sanitizeEmDashZh(assertNonemptyString(payload.actionable_conclusion_zh, 'actionable_conclusion_zh', { maxLength: 1200 }));
-  const disclaimerZh = sanitizeEmDashZh(assertNonemptyString(payload.disclaimer_zh, 'disclaimer_zh', { maxLength: 600 }));
+  const rawDisclaimer = typeof payload.disclaimer_zh === 'string' && payload.disclaimer_zh.trim()
+    ? sanitizeEmDashZh(payload.disclaimer_zh)
+    : '';
+  const disclaimerZh = CJK_CHAR_RE.test(rawDisclaimer) ? rawDisclaimer.slice(0, 600) : DEFAULT_PATENT_VISUAL_DISCLAIMER_ZH;
 
   for (const [field, textVal] of [
     ['solid_line_claimed_features_zh', solidLineZh],
     ['actionable_conclusion_zh', conclusionZh],
-    ['disclaimer_zh', disclaimerZh],
   ]) {
     if (!CJK_CHAR_RE.test(textVal)) {
       throw new TypeError(`DesignPatentVisualComparator.${field} must be written in Simplified Chinese.`);

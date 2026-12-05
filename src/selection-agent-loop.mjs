@@ -5,6 +5,7 @@ import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { assertNonemptyString } from './contracts.mjs';
 import { attachStoreDiscoveryProvenance } from './discovery.mjs';
 import { publishPreparedLiveBatch } from './live-assembly.mjs';
+import { toUsSiteCalendarDate } from './observations.mjs';
 import { readHandoff, refillReservoir } from './selection-loop-intake.mjs';
 import { investigate } from './selection-loop-investigation.mjs';
 import { createSelectionExecutors } from './selection-review.mjs';
@@ -37,7 +38,7 @@ function resumeBlockedSurface(store, handoff, baseDir) {
     store.resumeQueue('gate1b_1688_queue', verified);
   }
   store.db
-    .prepare("UPDATE surface_pause_state SET status='active', updated_at=? WHERE surface_id=?")
+    .prepare("UPDATE surface_pause_state SET status='active', paused_form_id=NULL, pause_reason=NULL, updated_at=? WHERE surface_id=?")
     .run(store._now(), verified.surface_id);
   return store.reservoir.getActivePause();
 }
@@ -62,7 +63,8 @@ export async function runSelectionAgentLoop({
   if (!profile || (storedContext.profile && canonicalJson(profile) !== canonicalJson(storedContext.profile))) {
     throw new Error('续跑必须沿用同一份评分配置。');
   }
-  asOfDate = asOfDate ?? prior?.as_of_date ?? store._now().slice(0, 10);
+  const nowIso = store._now();
+  asOfDate = asOfDate ?? prior?.as_of_date ?? toUsSiteCalendarDate(nowIso) ?? nowIso.slice(0, 10);
   limit = limit ?? prior?.target ?? BUSINESS_THRESHOLDS.default_qualifying_card_limit;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError('limit must be a positive integer >= 1.');
   if (!Number.isSafeInteger(step5Concurrency) || step5Concurrency < 1) throw new TypeError('step5-concurrency must be a positive integer.');

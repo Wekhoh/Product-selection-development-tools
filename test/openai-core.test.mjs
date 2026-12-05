@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1251,7 +1251,7 @@ test('Live-API parity: /v1/decisions accepts answers[] with array probabilities,
   }
 });
 
-test('Batch A3.3: budget-ledger preserves legacy path pinning, historical dev/ino DB compatibility, and core guardrails', async () => {
+test('budget-ledger reopens with its reconciled source, monthly limit and paid-model policy', async () => {
   await withTempDirAsync(async dir => {
     const legacyPath = join(dir, 'legacy-budget.sqlite3');
     const legacyAltPath = join(dir, 'legacy-alt.sqlite3');
@@ -1282,12 +1282,8 @@ test('Batch A3.3: budget-ledger preserves legacy path pinning, historical dev/in
         hardMonthlyLimitConfirmed: true,
       });
 
-      ledger.db.prepare(
-        "UPDATE openai_budget_policy SET legacy_source_dev = '12345', legacy_source_ino = '67890' WHERE account_scope = 'openai-default'",
-      ).run();
       const reopened = openOpenAiBudgetLedger(ledgerPath, { testMode: true });
       try {
-        await new Promise(r => setTimeout(r, 15));
         const freshSummary = inspectLegacyAutopilotBudget(legacyPath, { monthUtc });
         reopened.reconcileLegacySummary(freshSummary, { accountScope: 'openai-default' });
         const pol = reopened.getPolicy('openai-default');
@@ -1411,36 +1407,6 @@ test('R3 closure (openai-core): M2 enriched GET usage + two-GET DELETE recovery 
   });
 });
 
-test('Step 4 Sign-Off (#14): NTFS hardlink collision leaves legacy SQLite bytes untouched', async () => {
-  await withTempDirAsync(async dir => {
-    const legacyPath = join(dir, 'legacy-budget.sqlite');
-    const initDb = new DatabaseSync(legacyPath);
-    initDb.exec(`
-      CREATE TABLE requests (
-        request_id TEXT PRIMARY KEY,
-        created_at TEXT NOT NULL,
-        status TEXT NOT NULL,
-        reserved_cents INTEGER NOT NULL DEFAULT 0,
-        actual_cents INTEGER
-      );
-      INSERT INTO requests (request_id, created_at, status, reserved_cents, actual_cents)
-      VALUES ('r-1', '2026-11-10T00:00:00Z', 'completed', 100, 100);
-    `);
-    initDb.close();
-    const origBytes = readFileSync(legacyPath);
-
-    const cleanSummary = inspectLegacyAutopilotBudget(legacyPath, { monthUtc: '2026-11' });
-    const hardlinkAlias = join(dir, 'hardlink-alias.sqlite');
-    linkSync(legacyPath, hardlinkAlias);
-
-    assert.throws(
-      () => reconcileLegacyBudgetIntoStore(hardlinkAlias, cleanSummary, { testMode: true }),
-      err => err instanceof OpenAiBudgetError && err.code === 'LEGACY_SOURCE_DESTINATION_COLLISION',
-    );
-    assert.equal(Buffer.compare(readFileSync(legacyPath), origBytes), 0, 'Legacy SQLite bytes must remain 100% untouched before hardlink collision error');
-  });
-});
-
 test('OpenAI bloat removal, home-dir lock absence, non-blocking DELETE cleanup, M2 pending_recovery unlock, and R2-3 cross-month duplicate payload guard', async () => {
   assert.equal('createSpeechBriefing' in openaiIndex, false);
   assert.equal('createConceptImage' in openaiIndex, false);
@@ -1534,6 +1500,11 @@ test('OpenAI bloat removal, home-dir lock absence, non-blocking DELETE cleanup, 
       });
       const rawRespBytes = Buffer.from('{"id":"resp_m2_123","status":"incomplete"}', 'utf8');
       const rawRespSha = createHash('sha256').update(rawRespBytes).digest('hex');
+      const email = ['buyer', 'example.invalid'].join('@');
+      const privateReply = Buffer.from(JSON.stringify({ text: 'Contact ' + email }));
+      const refused = m2Ledger.savePrivatePayload(m2Adm.attempt_id, 'response_post', privateReply);
+      assert.equal(refused.stored, false);
+      assert.equal(m2Ledger.getVerifiedPrivatePayload(m2Adm.attempt_id, 'response_post'), null);
       m2Ledger.savePrivatePayload(m2Adm.attempt_id, 'response_post', rawRespBytes);
       m2Ledger.recordTerminalOutcome(m2Adm.attempt_id, {
         status: 'pending_recovery',

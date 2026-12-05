@@ -2,35 +2,11 @@ import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.mjs';
 import { sanitizeDiagnosticText } from './contracts.mjs';
-import { selectionObservationWindow } from './observations.mjs';
+import { selectionObservationWindow, toUsSiteCalendarDate } from './observations.mjs';
+import { activeSelectionClaim, assertBatchDispatchOpen } from './store.mjs';
 import { canonicalJson } from './utils/objects.mjs';
 
-export function activeSelectionClaim(store, { form_id, spec_version, spec_sha256 }) {
-  return store.db.prepare(`SELECT claim_batch_id, reservoir_id FROM reservoir_items
-    WHERE form_id=? AND (target_spec_version IS NULL OR target_spec_version=?)
-      AND (inspected_spec_sha256 IS NULL OR inspected_spec_sha256=?) AND status IN ('investigating','paused_external')`)
-    .get(form_id ?? null, spec_version ?? null, spec_sha256 ?? null);
-}
-
-export function assertBatchDispatchOpen(store, batchId) {
-  if (batchId != null) {
-    const run = store.db.prepare(`SELECT dispatch_frozen, delivery_json, target,
-      (SELECT COUNT(*) FROM selection_run_cards WHERE batch_id=r.batch_id AND gate4_delivered=1) AS approved
-      FROM selection_runs r WHERE batch_id=?`).get(batchId);
-    if (!run || run.dispatch_frozen || run.delivery_json) {
-      throw Object.assign(new Error('本批次已停止新请求。'), { code: 'SELECTION_DISPATCH_FROZEN' });
-    }
-    if (run.approved >= run.target) {
-      throw Object.assign(new Error('本批次已达到终审交付目标。'), { code: 'SELECTION_TARGET_REACHED' });
-    }
-  }
-  const pause = store.reservoir.getActivePause();
-  if (pause) {
-    throw Object.assign(new Error(pause.pause_reason ?? '实查通道已暂停。'), {
-      code: pause.status, surface_id: pause.surface_id ?? '1688',
-    });
-  }
-}
+export { activeSelectionClaim, assertBatchDispatchOpen };
 
 export class SelectionRunJournal {
   constructor(store, batchId, day, limit, reportDir, { startedAt, completedAt } = {}) {
@@ -47,12 +23,14 @@ export class SelectionRunJournal {
         (previous?.batch_completed_at && completedAt && Date.parse(previous.batch_completed_at) !== Date.parse(completedAt))) {
       throw new Error('The resumed batch has a different observation window.');
     }
-    const start = previous?.batch_started_at ?? startedAt ?? (day === now.slice(0, 10) ? now : day + 'T00:00:00Z');
+    const nowUsDay = toUsSiteCalendarDate(now) ?? now.slice(0, 10);
+    const isCurrentBatchDay = day === nowUsDay || day === now.slice(0, 10);
+    const start = previous?.batch_started_at ?? startedAt ?? (isCurrentBatchDay ? now : day + 'T00:00:00Z');
     // Only historical manifests without timestamps use their declared observation day.
     // A paused live run keeps its open end even when resumed on a later calendar date.
-    const historicalDayOnly = !previous?.batch_started_at && startedAt == null && day < now.slice(0, 10);
+    const historicalDayOnly = !previous?.batch_started_at && startedAt == null && day < nowUsDay && day < now.slice(0, 10);
     const end = previous?.batch_completed_at ?? completedAt ?? (historicalDayOnly ? day + 'T23:59:59.999Z' : null);
-    selectionObservationWindow({ startedAt: start, completedAt: end ?? now, now });
+    selectionObservationWindow({ startedAt: start, completedAt: end ?? now, now, allowCrossDayAdvance: end === null });
     if (!previous?.batch_started_at || (!previous.batch_completed_at && end != null)) {
       this.db.prepare(`INSERT INTO selection_runs(batch_id, as_of_date, target, report_dir, status, updated_at, batch_started_at, batch_completed_at)
         VALUES(?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(batch_id) DO UPDATE SET
@@ -173,17 +151,33 @@ export class SelectionRunJournal {
   useUnpresentedApproval(claim) {
     if (!claim.form_id || claim.recheck_requested) return false;
     return this.store.runInTransaction(() => {
-      const source = this.db.prepare(`SELECT c.batch_id, r.context_json
+      const now = this.store._now();
+      const requiredLiveDay = this.completedAt == null
+        ? (toUsSiteCalendarDate(now) ?? this.run.as_of_date)
+        : this.run.as_of_date;
+      const runProfileJson = canonicalJson(JSON.parse(this.run.context_json ?? '{}').profile);
+      const candidates = this.db.prepare(`SELECT c.batch_id, c.decision_json, r.context_json, r.as_of_date
         FROM selection_run_cards c JOIN selection_runs r USING(batch_id)
         WHERE c.reservoir_id=? AND c.next_action='ready_for_delivery'
-          AND json_extract(c.decision_json,'$.candidate.spec_version')=?
-          AND json_extract(c.decision_json,'$.candidate.spec_sha256')=?`)
-        .get(claim.reservoir_id, claim.target_spec_version, claim.inspected_spec_sha256);
-      if (!source || canonicalJson(JSON.parse(source.context_json).profile) !== canonicalJson(JSON.parse(this.run.context_json).profile)) {
-        return false;
-      }
+        ORDER BY c.updated_at DESC, c.rowid DESC`).all(claim.reservoir_id);
+      const source = candidates.find(row => {
+        const decision = readCardArtifact(this.db, row.decision_json);
+        const cand = decision?.candidate;
+        if (!cand || cand.spec_version !== claim.target_spec_version || cand.spec_sha256 !== claim.inspected_spec_sha256) {
+          return false;
+        }
+        const approvalDay = cand.card_as_of_date ?? row.as_of_date ?? null;
+        if (!approvalDay || approvalDay !== this.run.as_of_date || approvalDay !== requiredLiveDay) {
+          return false;
+        }
+        try {
+          return canonicalJson(JSON.parse(row.context_json ?? '{}').profile) === runProfileJson;
+        } catch {
+          return false;
+        }
+      });
+      if (!source) return false;
       this.assertOwner();
-      const now = this.store._now();
       this.db.prepare(`UPDATE selection_run_cards AS current SET decision_json=prior.decision_json,
         disposition=prior.disposition, next_action='sealed', sourcing_passed=1, step5_prequalified=1,
         gate4_delivered=1, updated_at=? FROM selection_run_cards AS prior
@@ -215,7 +209,12 @@ export class SelectionRunJournal {
 
   observationWindow() {
     const now = this.store._now();
-    return selectionObservationWindow({ startedAt: this.startedAt, completedAt: this.completedAt ?? now, now });
+    return selectionObservationWindow({
+      startedAt: this.startedAt,
+      completedAt: this.completedAt ?? now,
+      now,
+      allowCrossDayAdvance: this.completedAt === null,
+    });
   }
 
   claims() {
@@ -331,11 +330,20 @@ export class SelectionRunJournal {
           .run(claim.reservoir_id, this.batchId);
       }
       if (isSurfacePause) {
+        const now = this.store._now();
         this.db
           .prepare(`INSERT INTO surface_pause_state(surface_id,status,paused_form_id,pause_reason,updated_at)
           VALUES(?,?,?,?,?) ON CONFLICT(surface_id) DO UPDATE SET status=excluded.status, paused_form_id=excluded.paused_form_id,
           pause_reason=excluded.pause_reason, updated_at=excluded.updated_at`)
-          .run(surface, error.code, checkpoint.form_id, checkpoint.reason, this.store._now());
+          .run(surface, error.code, checkpoint.form_id, checkpoint.reason, now);
+        if (surface === '1688' && error.code === 'CAPTCHA_PAUSED' && this.store._hasTable('queue_state')) {
+          this.db.prepare(`INSERT INTO queue_state(queue_name,status,pause_reason,paused_form_id,paused_min_qty,paused_at,updated_at)
+            VALUES('gate1b_1688_queue','CAPTCHA_PAUSED',?,?,100,?,?)
+            ON CONFLICT(queue_name) DO UPDATE SET status='CAPTCHA_PAUSED', pause_reason=excluded.pause_reason,
+              paused_form_id=excluded.paused_form_id, paused_at=excluded.paused_at, active_lease_owner=NULL,
+              active_lease_at=NULL, updated_at=excluded.updated_at`)
+            .run(checkpoint.reason, checkpoint.form_id, now, now);
+        }
       }
       this.db
         .prepare("UPDATE selection_runs SET status='paused', worker_token=NULL, checkpoint_json=?, updated_at=? WHERE batch_id=?")

@@ -53,6 +53,12 @@ function rescueFromScenario(scenario, formId) {
     min_retail_price_usd: BUSINESS_THRESHOLDS.minimum_reference_price_usd,
     margin_floor: BUSINESS_THRESHOLDS.pre_ad_margin_floor,
     max_single_side_overshoot_mm: BUSINESS_THRESHOLDS.borderline_package_rescue_max_mm,
+    bare_product_pkg: input?.bare_product_pkg ?? ledger.bare_product_pkg ?? pkg?.bare_product_pkg ?? null,
+    bare_product_length_mm: input?.bare_product_length_mm ?? ledger.bare_product_length_mm ?? pkg?.bare_product_length_mm ?? null,
+    bare_product_width_mm: input?.bare_product_width_mm ?? ledger.bare_product_width_mm ?? pkg?.bare_product_width_mm ?? null,
+    bare_product_height_mm: input?.bare_product_height_mm ?? ledger.bare_product_height_mm ?? pkg?.bare_product_height_mm ?? null,
+    min_box_wall_clearance_mm: input?.min_box_wall_clearance_mm ?? ledger.min_box_wall_clearance_mm ?? 0,
+    packaging_trim_feasibility: input?.packaging_trim_feasibility ?? ledger.packaging_trim_feasibility,
   });
   if (!rescue.eligible) return null;
   return { ...rescue, form_id: formId, quote_id: quoteId, scenario_id: scenario.id };

@@ -8,10 +8,14 @@ import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { assembleAndCommitLiveBatch, normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
 import { factorySearchState, soleComparableFactory } from '../src/sourcing-factories.mjs';
+import { next1688SearchAction, prepare1688BrowserAction } from '../src/sourcing-browser.mjs';
 import { readOfferRankReceipt } from '../src/adapters/task-receipt.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { build1688VisionInspectRequest, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
-import { validateSourcingVerifier1688Output } from '../src/contracts.mjs';
+import { isShenzhenDestination, scrubLocalUserPaths, validateSourcingVerifier1688Output } from '../src/contracts.mjs';
+import { verifyReviewVariantOwnership } from '../src/provider-guards.mjs';
+import { ceilDivBig } from '../src/utils/rational.mjs';
+import { validateJsonAgainstStrictSchema } from '../src/utils/json-schema.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
@@ -524,7 +528,7 @@ test('Issue #28 (Luna red-line-only non-overreach): Luna never auto-excludes pow
     { candidate_id: 'C-POTS', title: 'Nursery Plant Pots 50 Pack Seedling Containers', price_usd: 32.99 },
     { candidate_id: 'C-PET', title: 'Dog Booster Car Seat for Medium Pets', price_usd: 45.99 },
     { candidate_id: 'C-APP', title: 'Merino Wool Hiking Socks 3 Pack', root_category: 'Clothing, Shoes & Jewelry', price_usd: 34.99 },
-    { candidate_id: 'C-CHILD', title: 'Silicone Baby Teether Toy BPA Free', price_usd: 31.99 },
+    { candidate_id: 'C-CHILD', title: 'Silicone Baby Teether Toy BPA Free', is_childrens_product: true, price_usd: 31.99 },
     { candidate_id: 'C-HOLIDAY', title: '2027 New Year Eve Disposable Party Glasses 24 Pack', strict_holiday_disposable: true, price_usd: 30.99 },
   ];
 
@@ -532,16 +536,16 @@ test('Issue #28 (Luna red-line-only non-overreach): Luna never auto-excludes pow
   assert.equal(reqs.length, 1);
   assert.equal(reqs[0].model, 'gpt-6-luna');
   assert.equal('reasoning' in reqs[0], false);
-  assert.equal(reqs[0].questions.length, candidates.length * 2);
-  const qText = reqs[0].questions[0].instructions;
-  assert.match(qText, /powered|electronic/i);
-  assert.match(qText, /patent|IP/i);
+  assert.equal(reqs[0].questions.length, candidates.length * 3);
+  const qText = reqs[0].questions.map(q => q.instructions).join('\n');
+  assert.match(qText, /children|CPC|CPSC/i);
   assert.match(qText, /holiday|date/i);
 
   const answers = [];
   for (const c of candidates) {
     const q = getStage1DecisionQuestionIds(c.candidate_id);
-    answers.push({ id: q.predicateId, type: 'predicate', probability: 0.92, value: true });
+    answers.push({ id: q.childPredicateId, type: 'predicate', probability: 0.92, value: true });
+    answers.push({ id: q.holidayPredicateId, type: 'predicate', probability: 0.15, value: false });
     answers.push({
       id: q.choiceId,
       type: 'choice',
@@ -682,7 +686,7 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
   assert.equal(reqs[0].model, 'gpt-6-luna');
   assert.equal('reasoning' in reqs[0], false);
   assert.equal('reasoning_effort' in reqs[0], false);
-  assert.equal(reqs[0].questions.length, 60);
+  assert.equal(reqs[0].questions.length, 120);
   assert.equal(reqs[0].questions.some(q => /gate0_prohibited|exclude_product|reject_candidate/i.test(q.id)), false);
 
   assert.throws(
@@ -707,19 +711,23 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
     offers: offers45, targetSpec, contactSheetDataUrls: [TINY_PNG_DATA_URI, TINY_PNG_DATA_URI],
   });
   assert.equal(multiReqs.length, 2);
-  assert.equal(multiReqs[0].questions.length, 80);
-  assert.equal(multiReqs[1].questions.length, 10);
+  assert.equal(multiReqs[0].questions.length, 160);
+  assert.equal(multiReqs[1].questions.length, 20);
 
+  const v2RoleAndCluster = q => [
+    { id: q.supplierRoleChoiceId, type: 'choice', value: 'source_factory' },
+    { id: q.moldClusterChoiceId, type: 'choice', value: 'unique_mold' },
+  ];
   const answers = offers30.flatMap((o, idx) => {
     const q = get1688OfferRankDecisionQuestionIds(o.offer_id);
-    if (idx === 0) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.90, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }];
-    if (idx === 1) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.95, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }];
-    if (idx === 2) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.88, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }];
-    if (idx === 3) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.82, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }];
-    if (idx === 4) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.78, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }];
-    if (idx === 5) return [{ id: q.completeKitPredicateId, type: 'refusal' }, { id: q.rankChoiceId, type: 'refusal' }];
+    if (idx === 0) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.90, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }, ...v2RoleAndCluster(q)];
+    if (idx === 1) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.95, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }, ...v2RoleAndCluster(q)];
+    if (idx === 2) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.88, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }, ...v2RoleAndCluster(q)];
+    if (idx === 3) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.82, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }, ...v2RoleAndCluster(q)];
+    if (idx === 4) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.78, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }, ...v2RoleAndCluster(q)];
+    if (idx === 5) return [{ id: q.completeKitPredicateId, type: 'refusal' }, { id: q.rankChoiceId, type: 'refusal' }, { id: q.supplierRoleChoiceId, type: 'refusal' }, { id: q.moldClusterChoiceId, type: 'refusal' }];
     const demoteTier = idx % 3 === 0 ? 'demote_bare_part_or_incomplete' : (idx % 3 === 1 ? 'demote_wrong_spec_or_material' : 'demote_trading_or_low_fit');
-    return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.12, value: false }, { id: q.rankChoiceId, type: 'choice', value: demoteTier }];
+    return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.12, value: false }, { id: q.rankChoiceId, type: 'choice', value: demoteTier }, ...v2RoleAndCluster(q)];
   });
 
   const ranked = parse1688SearchRankingDecisionsResponses(offers30, [{ answers }], { requests: reqs });
@@ -737,7 +745,7 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
 
   const allDemotedAnswers = offers30.flatMap(o => {
     const q = get1688OfferRankDecisionQuestionIds(o.offer_id);
-    return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.05, value: false }, { id: q.rankChoiceId, type: 'choice', value: 'demote_bare_part_or_incomplete' }];
+    return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.05, value: false }, { id: q.rankChoiceId, type: 'choice', value: 'demote_bare_part_or_incomplete' }, ...v2RoleAndCluster(q)];
   });
   const allDemotedRes = parse1688SearchRankingDecisionsResponses(offers30, [{ answers: allDemotedAnswers }], { requests: reqs });
   assert.equal(allDemotedRes.candidate_eliminated, false);
@@ -776,7 +784,7 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
     ['shop_url', 'https://store-a.1688.com', 'https://store-b.1688.com'],
     ['company_name', 'Synthetic Store A', 'Synthetic Store B'],
   ]) {
-    const conflicting = [{ ...single, [field]: first }, { ...onlyFactory[1], [field]: second }];
+    const conflicting = [{ ...single, factory_id: null, [field]: first }, { ...onlyFactory[1], factory_id: null, [field]: second }];
     assert.equal(rank(conflicting, pages).comparable_offers_exhausted, false, field);
     assert.equal(rank(conflicting, pages, 2).shortlist_to_open.length, 2, field);
   }
@@ -798,7 +806,7 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
   assert.equal(handoff.requests[0].offer_id, 'OFF-002');
   assert.equal(handoff.requests[0].request.model, 'gpt-6.1-terra');
   assert.equal(handoff.requests[0].request.reasoning.effort, 'xhigh');
-  assert.equal(handoff.requests[0].request.input[1].content[1].detail, 'high');
+  assert.equal(handoff.requests[0].request.input[1].content.find(c => c.type === 'input_image').detail, 'high');
   assert.deepEqual(handoff.deferred_shortlist_offer_ids, ['OFF-003', 'OFF-004']);
 
   assert.throws(
@@ -853,15 +861,21 @@ test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, p
   const sellerReqs = build1688SearchRankingDecisionsRequests({ offers: sellerOffers, targetSpec, contactSheetDataUrl: TINY_PNG_DATA_URI });
   const sellerAnswers = sellerOffers.flatMap((o, idx) => {
     const q = get1688OfferRankDecisionQuestionIds(o.offer_id);
+    const extra = [
+      { id: q.supplierRoleChoiceId, type: 'choice', value: 'source_factory' },
+      { id: q.moldClusterChoiceId, type: 'choice', value: 'unique_mold' },
+    ];
     if (idx === 0) {
       return [
         { id: q.completeKitPredicateId, type: 'predicate', probability: 0.92, value: true },
         { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory', choice_probabilities: { priority_complete_kit_factory: 0.91, plausible_needs_detail_check: 0.09 } },
+        ...extra,
       ];
     }
     return [
       { id: q.completeKitPredicateId, type: 'predicate', probability: 0.90 - idx * 0.02, value: true },
       { id: q.rankChoiceId, type: 'choice', probabilities: [{ value: 'priority_complete_kit_factory', probability: 0.88 }, { value: 'plausible_needs_detail_check', probability: 0.12 }] },
+      ...extra,
     ];
   });
 
@@ -894,7 +908,7 @@ test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, p
 
   const allRefusedAnswers = sellerOffers.flatMap(o => {
     const q = get1688OfferRankDecisionQuestionIds(o.offer_id);
-    return [{ id: q.completeKitPredicateId, type: 'refusal' }, { id: q.rankChoiceId, type: 'refusal' }];
+    return [{ id: q.completeKitPredicateId, type: 'refusal' }, { id: q.rankChoiceId, type: 'refusal' }, { id: q.supplierRoleChoiceId, type: 'refusal' }, { id: q.moldClusterChoiceId, type: 'refusal' }];
   });
   const refusedRes = parse1688SearchRankingDecisionsResponses(sellerOffers, [{ answers: allRefusedAnswers }], { requests: sellerReqs });
   assert.equal(refusedRes.candidate_eliminated, false);
@@ -915,8 +929,8 @@ test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, p
     targetSpec,
   });
   assert.equal(twoSheetReqs.length, 2);
-  const ansA = sheetA.flatMap(o => { const q = get1688OfferRankDecisionQuestionIds(o.offer_id); return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.7, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }]; });
-  const ansB = sheetB.flatMap(o => { const q = get1688OfferRankDecisionQuestionIds(o.offer_id); return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.6, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'plausible_needs_detail_check' }]; });
+  const ansA = sheetA.flatMap(o => { const q = get1688OfferRankDecisionQuestionIds(o.offer_id); return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.7, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }, { id: q.supplierRoleChoiceId, type: 'choice', value: 'source_factory' }, { id: q.moldClusterChoiceId, type: 'choice', value: 'unique_mold' }]; });
+  const ansB = sheetB.flatMap(o => { const q = get1688OfferRankDecisionQuestionIds(o.offer_id); return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.6, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'plausible_needs_detail_check' }, { id: q.supplierRoleChoiceId, type: 'choice', value: 'source_factory' }, { id: q.moldClusterChoiceId, type: 'choice', value: 'unique_mold' }]; });
   assert.throws(
     () => parse1688SearchRankingDecisionsResponses([...sheetA, ...sheetB], [{ answers: [...ansA, ...ansB] }], { requests: twoSheetReqs }),
     /must match requests length/i,
@@ -941,7 +955,7 @@ test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, p
     assert.equal(resCap.status, 0, resCap.stderr);
     const outCapJson = JSON.parse(resCap.stdout);
     assert.equal(outCapJson.rendered.items_rendered, 40);
-    assert.equal(outCapJson.rendered.title, '[REDACTED]');
+    assert.equal(outCapJson.rendered.title, 'Contact [REDACTED] Sheet');
     assert.equal(outCapJson.rendered.rows[0].moq, null);
     assert.equal(outCapJson.rendered.rows[0].image_status, 'http_blocked');
 
@@ -982,7 +996,7 @@ test('Stage 3B independent audit hardening (1688 & Luna): patent-pending Luna cl
   }));
   const metaReqs = build1688SearchRankingDecisionsRequests({ offers: offers42, targetSpec: 'Solid Wood Rack' });
   const metaResps = metaReqs.map(r => ({
-    answers: r.questions.map(q => q.type === 'predicate' ? { id: q.id, type: 'predicate', value: true, probability: 0.85 } : { id: q.id, type: 'choice', value: 'priority_complete_kit_factory' }),
+    answers: r.questions.map(q => q.type === 'predicate' ? { id: q.id, type: 'predicate', value: true, probability: 0.85 } : { id: q.id, type: 'choice', value: q.choices[0].value }),
   }));
   const metaParsed = parse1688SearchRankingDecisionsResponses(offers42, metaResps, { requests: metaReqs });
   assert.equal(metaParsed.candidate_eliminated, false);
@@ -998,7 +1012,7 @@ test('Stage 3B independent audit hardening (1688 & Luna): patent-pending Luna cl
   ];
   const cfReqs = build1688SearchRankingDecisionsRequests({ offers: crossFieldOffers, targetSpec: 'Kit' });
   const cfResps = cfReqs.map(r => ({
-    answers: r.questions.map(q => q.type === 'predicate' ? { id: q.id, type: 'predicate', value: true, probability: 0.9 } : { id: q.id, type: 'choice', value: 'priority_complete_kit_factory' }),
+    answers: r.questions.map(q => q.type === 'predicate' ? { id: q.id, type: 'predicate', value: true, probability: 0.9 } : { id: q.id, type: 'choice', value: q.choices[0].value }),
   }));
   const cfParsed = parse1688SearchRankingDecisionsResponses(crossFieldOffers, cfResps, { requests: cfReqs });
   assert.deepEqual(cfParsed.shortlist_to_open.map(o => o.offer_id), ['CF-1', 'CF-3', 'CF-4']);
@@ -1012,7 +1026,7 @@ test('Stage 3B independent audit hardening (1688 & Luna): patent-pending Luna cl
   });
   const dupImgJson = JSON.parse(JSON.stringify(dupImgReqs));
   const dupImgResps = dupImgJson.map(r => ({
-    answers: r.questions.map(q => q.type === 'predicate' ? { id: q.id, type: 'predicate', value: true, probability: 0.9 } : { id: q.id, type: 'choice', value: 'priority_complete_kit_factory' }),
+    answers: r.questions.map(q => q.type === 'predicate' ? { id: q.id, type: 'predicate', value: true, probability: 0.9 } : { id: q.id, type: 'choice', value: q.choices[0].value }),
   }));
   const dupImgParsed = parse1688SearchRankingDecisionsResponses(null, dupImgResps, { requests: dupImgJson });
   assert.equal(dupImgParsed.ranked_offers.find(o => o.offer_id === 'S1-1').sheet_index, 1);
@@ -3827,8 +3841,8 @@ test('readOfferRankReceipt unwraps CLI ranking envelopes, soleComparableFactory 
       comparable_offers_exhausted: true,
       search_pages: [{ page: 1, has_more: false, receipt_ref: 's1', offer_ids: ['off-1', 'off-2'] }],
       ranked_offers: [
-        { offer_id: 'off-1', factory_id: 'FacA', canonical_factory_key: 'faca', rank_tier: 'priority_complete_kit_factory', complete_kit_likely: true, demoted: false },
-        { offer_id: 'off-2', factory_id: 'TraderB', canonical_factory_key: 'traderb', rank_tier: 'demote_trading_or_low_fit', complete_kit_likely: true, demoted: true },
+        { offer_id: 'off-1', factory_id: 'FacA', canonical_factory_key: 'faca', rank_tier: 'priority_complete_kit_factory', complete_kit_likely: true, demoted: false, visual_mold_or_photo_cluster_id: 'mold_cluster_a' },
+        { offer_id: 'off-2', factory_id: 'TraderB', canonical_factory_key: 'traderb', rank_tier: 'demote_trading_or_low_fit', complete_kit_likely: true, demoted: true, visual_mold_or_photo_cluster_id: 'mold_cluster_a' },
       ],
     },
   };
@@ -3844,6 +3858,112 @@ test('readOfferRankReceipt unwraps CLI ranking envelopes, soleComparableFactory 
   });
   const reqText = JSON.stringify(req);
   assert.doesNotMatch(reqText, /botanical wood species, or packaging in component_gaps/i);
-  assert.match(reqText, /approximate_match/i);
-  assert.match(reqText, /visibly missing|omitted/i);
+  assert.ok(req.text.format.schema.properties.spec_match_verdict.enum.includes('approximate_match'));
+  assert.match(reqText, /complete-kit BOM piece count against target_spec/i);
+});
+
+test('1688 image_results reframe click increments reframe_count and advances next1688SearchAction to supplement_keyword', () => {
+  const session = {
+    browser: 'chrome-devtools',
+    active_page_ids: [7],
+    page_id: 7,
+    url: 'https://air.1688.com/kapp/1688-search/pc-image-search/results',
+    search_progress: { uploaded_sha256: 'a'.repeat(64), reframe_count: 0, supplementary_term: null },
+  };
+  assert.equal(next1688SearchAction(session.search_progress, { target_correctly_framed: false }), 'reframe_image');
+  const cmd = prepare1688BrowserAction(session, {
+    tool: 'click',
+    reframe: true,
+    target_kind: 'reframe',
+    params: { uid: 'crop-handle-1' },
+  });
+  assert.equal(cmd.search_progress.reframe_count, 1);
+  assert.equal(next1688SearchAction(cmd.search_progress, { target_correctly_framed: false }), 'supplement_keyword');
+  assert.throws(
+    () => prepare1688BrowserAction({ ...session, search_progress: cmd.search_progress }, {
+      tool: 'click',
+      reframe: true,
+      target_kind: 'reframe',
+      params: { uid: 'crop-handle-1' },
+    }),
+    /Image reframe already used/i,
+  );
+});
+
+test('Franken-SKU review guard, Shenzhen-to-Yiwu rejection, anchored data:image path scrub, rational/schema edge cases, and 1688 contact-sheet ID preservation', () => {
+  const frankenRes = verifyReviewVariantOwnership(
+    [
+      {
+        reviewId: 'R1',
+        asin: 'B0PARENT01',
+        parentAsin: 'B0PARENT01',
+        skus: ['Color: Black, Size: Small', 'Color: Red, Size: Large'],
+        text: 'Too small.',
+      },
+    ],
+    { target_asin: 'B0CHILD001', target_sku_tokens: ['Black', 'Large'] },
+  );
+  assert.equal(frankenRes.verified_reviews.length, 0);
+  assert.equal(frankenRes.excluded_other_variant.length, 1);
+
+  assert.equal(isShenzhenDestination('广东深圳快递到浙江义乌'), false);
+  assert.equal(isShenzhenDestination('深圳仓直发义乌'), false);
+  assert.equal(isShenzhenDestination('广东深圳'), true);
+
+  const scrubbed = scrubLocalUserPaths({
+    fakeImg: 'data:image/png;base64, C:\\Users\\alice\\Desktop\\secret.png',
+  });
+  assert.ok(!scrubbed.fakeImg.includes('Users\\alice'));
+  assert.equal(ceilDivBig(-3n, 3n), -1n);
+  assert.equal(ceilDivBig(4n, -3n), -1n);
+  assert.throws(() => canonicalJson(new Date('2026-01-01T00:00:00Z')), TypeError);
+  assert.doesNotThrow(() =>
+    validateJsonAgainstStrictSchema(10000000.03, { type: 'number', multipleOf: 0.01 }, 'cents'),
+  );
+
+  withTempDir('cs-pii-', dir => {
+    const inJson = join(dir, 'offers.json');
+    const outPng = join(dir, 'sheet.png');
+    const outMeta = join(dir, 'meta.json');
+    writeFileSync(
+      inJson,
+      JSON.stringify({
+        mode: '1688',
+        offers: [
+          {
+            offer_id: '13812345678',
+            factory_id: '13987654321',
+            title: '304不锈钢收纳架 客服13800138000 现货批发',
+            price_cny: 25.5,
+            moq: 20,
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const res = spawnSync(
+      'python',
+      [join(REPO_ROOT, 'scripts', 'render_contact_sheet.py'), '--input', inJson, '--output', outPng, '--manifest-out', outMeta, '--offline'],
+      { env: { ...process.env, PYTHONUTF8: '1' }, encoding: 'utf8' },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    const meta = JSON.parse(readFileSync(outMeta, 'utf8'));
+    assert.equal(meta.rows[0].offer_id, '13812345678');
+    assert.equal(meta.rows[0].factory_id, '13987654321');
+    assert.ok(meta.rows[0].title.includes('304不锈钢收纳架'));
+    assert.ok(!meta.rows[0].title.includes('13800138000'));
+  });
+
+  // Astra #12: SellerSprite multi-element Axis: Value skus[] array matches target variant without allowing conflicting sibling axes
+  const ssSplitRes = verifyReviewVariantOwnership(
+    [
+      { reviewId: 'R-MATCH-1', skus: ['Color: Matte Black', 'Size: 10 Inch Hole Center', 'Number of Items: 18'] },
+      { reviewId: 'R-SIB-PACK', skus: ['Color: Matte Black', 'Size: 10 Inch Hole Center', 'Number of Items: 12'] },
+      { reviewId: 'R-SIB-COL', skus: ['Color: Brushed Brass', 'Size: 10 Inch Hole Center', 'Number of Items: 18'] },
+      { reviewId: 'R-DUP-AXIS', skus: ['Color: Matte Black', 'Color: Brushed Brass', 'Size: 10 Inch Hole Center', 'Number of Items: 18'] },
+    ],
+    { target_asin: 'B09NKT27TK', parent_asin: 'B0HLKX53KM', target_sku_tokens: ['Matte Black', '10 Inch Hole Center', '18'], is_multi_variant_parent: true },
+  );
+  assert.deepEqual(ssSplitRes.verified_reviews.map(r => r.reviewId), ['R-MATCH-1']);
+  assert.equal(ssSplitRes.excluded_other_variant.length, 3);
 });

@@ -38,20 +38,35 @@ export function preparePeerSheets(receipt, { target_spec, options = {} }) {
       pages.some(page => isFailedOrEmptyRawReceipt(page) || !Array.isArray(unwrapMcpEnvelope(page)?.items))) {
     throw new TypeError('Expected a SellerSprite receipt with items and a target_spec.');
   }
-  const items = pages.flatMap(page => unwrapMcpEnvelope(page).items);
+  const items = [];
+  const seenAcrossPages = new Set();
+  for (const page of pages) {
+    const pageItems = unwrapMcpEnvelope(page).items;
+    const seenInPage = new Set();
+    for (const [idx, row] of pageItems.entries()) {
+      const asin = row?.asin?.trim().toUpperCase();
+      if (!asin || seenInPage.has(asin)) {
+        throw new TypeError(`Missing or duplicate ASIN at row ${idx + 1}.`);
+      }
+      seenInPage.add(asin);
+      // Deduplicate cross-page rank-shift repeats across multi-page crawls while strictly forbidding within-page duplicates.
+      if (pages.length > 1 && seenAcrossPages.has(asin)) continue;
+      seenAcrossPages.add(asin);
+      items.push(row);
+    }
+  }
   if (!items.length) throw new TypeError('Expected at least one listing for visual review.');
   const sheets = [];
-  const seen = new Set();
   for (const [i, row] of items.entries()) {
-    const asin = row?.asin?.trim().toUpperCase();
-    if (!asin || seen.has(asin)) throw new TypeError(`Missing or duplicate ASIN at row ${i + 1}.`);
-    seen.add(asin);
+    const asin = row.asin.trim().toUpperCase();
     const tile = i % MAX_CONTACT_SHEET_TILES + 1;
     if (tile === 1) sheets.push({ target_spec, options, listings: [] });
     sheets.at(-1).listings.push({
-      source_rank: i + 1, tile_index: tile, candidate_id: asin, asin, parent_asin: row.parent,
+      source_rank: i + 1, tile_index: tile, candidate_id: asin, asin, parent_asin: row.parent ?? row.parentAsin,
       title: row.title, brand: row.brand, category_path: row.nodeLabelPath, price_usd: row.price,
       image_url: row.imageUrl, sales_30d: row.monthlySales, review_count: row.reviewCount, rating: row.rating,
+      variations: row.variations ?? row.variationCount,
+      ratings: row.ratings ?? row.ratingCount,
       available_date: row.availableDate, fulfillment: row.fulfillment, fba_fee_usd: row.fba,
       coupon: row.coupon, pkg_dimensions: row.pkgDimensions, pkg_weight: row.pkgWeight,
     });

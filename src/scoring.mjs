@@ -1,9 +1,13 @@
-import { canonicalJson as canonicalJsonStable } from './utils/objects.mjs';
+import { canonicalJson as canonicalJsonStable, finite as number, nonemptyStr as text, normalizeQueryKey } from './utils/objects.mjs';
+import { monthsInIsoWindow, validIsoWindow } from './utils/dates.mjs';
+import {
+  addBigRat as ratAdd, divBigRat as ratDiv, mulBigRat as ratMul, normBigRat as rat,
+  ratCmp, ratMax, ratMin, ratToNumber, subBigRat as ratSub, toBigRat as ratFromNumber,
+} from './utils/rational.mjs';
 import { applySelectionHold, factoryMarginScreen } from './selection-holds.mjs';
 // Offline trial calculations, with revision-50 replay. Importing performs no I/O.
 import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews, toUsSiteCalendarDate, calendarDayDiff } from './observations.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
-import { normalizeQueryKey } from './utils/objects.mjs';
 import { calculateEconomics, ledgerMeetsMarginFloor, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
 import {
   resolveEffectivePricing,
@@ -29,8 +33,6 @@ const EXPECTED_ITEMS = [
 const EXPECTED_GROUPS = ['profit', 'suggested_bid_pressure', 'niche_demand', 'market_entry',
   'normal_newcomer', 'need_fit', 'product_risk_and_operations', 'rights_and_requirements'];
 
-const text = value => typeof value === 'string' && value.trim().length > 0;
-const number = value => typeof value === 'number' && Number.isFinite(value);
 const addRanges = (a, b) => [a[0] + b[0], a[1] + b[1]];
 const span = values => [Math.min(...values), Math.max(...values)];
 const point = range => range[0] === range[1] ? range[0] : null;
@@ -46,52 +48,6 @@ const median = values => {
   return sorted.length % 2 ? sorted[middle] : sorted[middle - 1] / 2 + sorted[middle] / 2;
 };
 
-// Exact BigInt rational arithmetic for Revision 58 Q31 (zero IEEE-754 drift in sorting, ties, and greedy F(S)).
-function gcdBig(a, b) {
-  let x = a < 0n ? -a : a;
-  let y = b < 0n ? -b : b;
-  while (y !== 0n) { const t = x % y; x = y; y = t; }
-  return x;
-}
-function rat(n, d = 1n) {
-  if (d === 0n) throw new RangeError('Zero denominator in rational arithmetic.');
-  if (n === 0n) return { n: 0n, d: 1n };
-  const sign = d < 0n ? -1n : 1n;
-  const nn = sign * n;
-  const dd = sign * d;
-  const g = gcdBig(nn, dd);
-  return { n: nn / g, d: dd / g };
-}
-function ratFromNumber(value) {
-  if (!number(value)) throw new TypeError('Finite number required for rational conversion.');
-  const [mantissa, expPart = '0'] = value.toString().toLowerCase().split('e');
-  const sign = mantissa.startsWith('-') ? -1n : 1n;
-  const [intPart, fracPart = ''] = mantissa.replace(/^[+-]/, '').split('.');
-  const digits = BigInt(intPart + fracPart);
-  const exp = Number(expPart) - fracPart.length;
-  return exp >= 0 ? rat(sign * digits * (10n ** BigInt(exp)), 1n) : rat(sign * digits, 10n ** BigInt(-exp));
-}
-const ratAdd = (a, b) => rat(a.n * b.d + b.n * a.d, a.d * b.d);
-const ratSub = (a, b) => rat(a.n * b.d - b.n * a.d, a.d * b.d);
-const ratMul = (a, b) => rat(a.n * b.n, a.d * b.d);
-const ratDiv = (a, b) => rat(a.n * b.d, a.d * b.n);
-const ratCmp = (a, b) => {
-  const lhs = a.n * b.d;
-  const rhs = b.n * a.d;
-  return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
-};
-const ratMin = (a, b) => ratCmp(a, b) <= 0 ? a : b;
-const ratMax = (a, b) => ratCmp(a, b) >= 0 ? a : b;
-function ratToNumber(r) {
-  if (r.n === 0n) return 0;
-  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
-  const absN = r.n < 0n ? -r.n : r.n;
-  if (absN <= maxSafe && r.d <= maxSafe) return Number(r.n) / Number(r.d);
-  // Scale to 18 decimal places before converting to IEEE-754 double to avoid BigInt overflow truncation.
-  const scale = 10n ** 18n;
-  const scaled = (r.n * scale) / r.d;
-  return Number(scaled) / 1e18;
-}
 function medianRat(values) {
   const sorted = values.map(ratFromNumber).sort(ratCmp);
   const mid = Math.floor(sorted.length / 2);
@@ -280,20 +236,27 @@ function scoreMetric(item, input, ctx, profile) {
   return reading.value === null ? missing(item, reading.reason, input) : scored(item, numericScore(item, reading.value), input);
 }
 
-function extractPackCountHint(str) {
+function extractNumericPackCount(str) {
   if (!text(str)) return null;
-  const s = str.trim().toLowerCase();
-  const numMatch = s.match(/(?:^|[\s\-_/|(])(\d+)\s*[-_]?(?:pc|pcs|pack|pk|piece|pieces|count|ct)(?:$|[\s\-_/|)])/i) ??
+  const s = str.trim();
+  const numMatch = s.match(/(?:^|[\s\-_/|(])(\d+)\s*[-_]?(?:pc|pcs|pack|pk|piece|pieces|count|ct|set|sets)(?:$|[\s\-_/|)])/i) ??
     s.match(/\b(?:set|pack)\s+of\s+(\d+)\b/i);
-  if (numMatch) {
-    const n = Number(numMatch[1]);
-    return Number.isInteger(n) && n >= 1 ? n : null;
-  }
-  if (/\b(?:one|single)[-_\s]?(?:pc|pack|piece|unit|set)\b/i.test(s)) return 1;
-  if (/\btwo[-_\s]?(?:pc|pack|piece|unit|set)\b/i.test(s)) return 2;
-  if (/\bthree[-_\s]?(?:pc|pack|piece|unit|set)\b/i.test(s)) return 3;
-  if (/\bfour[-_\s]?(?:pc|pack|piece|unit|set)\b/i.test(s)) return 4;
-  return null;
+  if (!numMatch) return null;
+  const n = Number(numMatch[1]);
+  return Number.isInteger(n) && n >= 1 ? n : null;
+}
+
+function resolvePackCount(record, fallbackText = null) {
+  const structured = [
+    record?.pack_count,
+    record?.pieces_per_set,
+    record?.saleable_pack_count,
+    record?.target_pack_count,
+    record?.number_of_items,
+    record?.item_package_quantity,
+  ].find(v => Number.isSafeInteger(v) && v >= 1);
+  if (structured !== undefined) return structured;
+  return extractNumericPackCount(fallbackText);
 }
 
 function scoreJudgment(item, input, ctx, profile = null, candidate = null) {
@@ -324,15 +287,16 @@ function scoreJudgment(item, input, ctx, profile = null, candidate = null) {
     if (Array.isArray(input?.review_citations) && input.review_citations.length > 0) {
       const targetAsin = candTargetAsin ?? inputTargetAsin;
       const targetSkuText = candTargetSku ?? inputTargetSku;
-      const candidatePackCount = extractPackCountHint(
+      const candidatePackCount = resolvePackCount(
+        candidate?.economics ?? candidate,
         [candidate?.economics?.saleable_unit, candidate?.saleable_unit, candidate?.form, candidate?.label].filter(text).join(' | '),
-      );
+      ) ?? resolvePackCount(input);
       const hasMatchingTargetSkuCitation = input.review_citations.some(c => {
         if (c?.sku_verified !== true || c?.sku_matches_target === false) return false;
         if (targetAsin && text(c?.asin) && c.asin.trim().toUpperCase() !== targetAsin) return false;
         if (targetSkuText && (!text(c?.variant_sku) || c.variant_sku.trim().toLowerCase() !== targetSkuText)) return false;
-        if (!targetSkuText && candidatePackCount !== null && text(c?.variant_sku)) {
-          const citPack = extractPackCountHint(c.variant_sku);
+        if (!targetSkuText && candidatePackCount !== null) {
+          const citPack = resolvePackCount(c, c?.variant_sku);
           if (citPack !== null && citPack !== candidatePackCount) return false;
         }
         return true;
@@ -378,6 +342,21 @@ function scoreMarket(item, market, ctx) {
     hasEvidence(effectiveEvidence, ctx) && (!input?.report_id || input.report_id === market.report_id);
   if (!commonValid || (concentration && !text(effectiveHeadGroup))) {
     return missing(item, input?.reason ?? 'One relevant source-native report with compatible population, period and basis is required.', input);
+  }
+  const hasExplicitSampleField = ['sample_products', 'sampleProducts', 'topProducts', 'sample_count', 'sampleCount']
+    .some(key => Object.hasOwn(market ?? {}, key));
+  const sampleProducts = [
+    market?.sample_products,
+    market?.sampleProducts,
+    market?.topProducts,
+    market?.sample_count,
+    market?.sampleCount,
+  ].find(number) ?? null;
+  const productCount = [market?.product_count, market?.productCount, market?.totalProducts].find(number) ?? null;
+  const fullSmallLeaf = market?.full_small_leaf === true ||
+    (sampleProducts !== null && productCount !== null && productCount === sampleProducts);
+  if (hasExplicitSampleField && (sampleProducts === null || sampleProducts <= 0 || (sampleProducts < 100 && !fullSmallLeaf))) {
+    return missing(item, 'SellerSprite category market sample requires at least 100 sampled products or verified full-leaf coverage.', input);
   }
   const effectiveAgeMonths = market.newcomer_age_months ?? (market.archive_basis === 'sellersprite_latest_monthly_archive' ? 3 : null);
   const effectiveSalesWin = market.newcomer_sales_window ?? input?.window ?? (market.archive_basis === 'sellersprite_latest_monthly_archive' ? 'latest_monthly_archive' : null);
@@ -2547,6 +2526,7 @@ function scoreEconomics(economics, ctx, profile, defs, priceRefR58 = null, expec
         margin_score: eligible ? numericScore(marginDef, effectiveMargin) : null,
         contribution_score: eligible && contribution.value !== null ? numericScore(contributionDef, contribution.value) : null,
       });
+      diagnostics.scenarios.sort((a, b) => compareText(a.id ?? '', b.id ?? ''));
     }
   }
   const scenarios = diagnostics.scenarios;
@@ -2670,7 +2650,7 @@ function scoreEconomics(economics, ctx, profile, defs, priceRefR58 = null, expec
         stress_issues: stressIssues,
         calculation: calc,
       };
-    });
+    }).sort((a, b) => compareText(a.id ?? '', b.id ?? ''));
   }
   const incompleteKitScenarioIds = activeScenarios
     .filter(s => s.single_factory_complete_kit?.is_cross_factory_or_incomplete)
@@ -3010,23 +2990,6 @@ function isPrimaryOffPeakMonthsList(months) {
     return true;
   }
   return months.length === PRIMARY_OFF_PEAK_MONTHS_R59.length && PRIMARY_OFF_PEAK_MONTHS_R59.every(m => months.includes(m));
-}
-
-function validIsoWindow(w) {
-  return Boolean(w && validDate(w.from) && validDate(w.through) && w.from <= w.through);
-}
-
-function monthsInIsoWindow(w) {
-  if (!validIsoWindow(w)) return [];
-  const res = new Set();
-  let y = Number(w.from.slice(0, 4)), m = Number(w.from.slice(5, 7));
-  const ly = Number(w.through.slice(0, 4)), lm = Number(w.through.slice(5, 7));
-  while (y < ly || (y === ly && m <= lm)) {
-    res.add(m);
-    if (++m > 12) { m = 1; y++; }
-    if (res.size === 12) break;
-  }
-  return [...res].sort((a, b) => a - b);
 }
 
 function coversPrimaryOffPeakScenario(scenario) {
@@ -3603,30 +3566,30 @@ function buildSeasonalQualificationR58(periods, isPrivateMoldReserved = false) {
   };
 }
 
-const SENSITIVE_FREEBIE_PATTERNS = [
-  { key: 'oil', pattern: /\b(oils?|lubricants?|grease|liquids?|resins?)\b|润滑油|机油|液体/i, label: '含油脂／液体赠品（需核查危险品／MSDS／清关）' },
-  { key: 'glue', pattern: /\b(glues?|adhesives?|epox(?:y|ies)|sealants?|solvents?)\b|胶水|粘合剂|环氧|溶剂/i, label: '含胶水／粘合剂赠品（敏感品／危险品核查）' },
-  { key: 'battery', pattern: /\b(batter(?:y|ies)|lithium|li-ion|coin\s*cells?|button\s*cells?|power\s*banks?)\b|锂电|纽扣电池|电池/i, label: '含电池／纽扣电池（需 UN38.3 / UL4200A / 危险品审）' },
-  { key: 'magnet', pattern: /\b(strong\s*magnets?|neodymium|magnets?|n52|n35)\b|强磁|钕磁|磁铁/i, label: '含磁铁／强磁件（需磁检或航空限制核查）' },
-  { key: 'powder', pattern: /\b(powders?|pastes?|creams?|chemicals?)\b|粉末|膏体|化学/i, label: '含粉末／膏体／化学品（需 MSDS 核查）' },
-];
-// Clause boundaries for freebie text: sentence punctuation and contrast words ("不含电池，但附带润滑油").
-const FREEBIE_CLAUSE_SPLIT = /[。；;!?！？\n]|\b(?:but|however|yet|though|although)\b|但是|但|然而|不过/i;
-// Prohibition cues; the last cue before a keyword negates it unless a later unnegated affirmative verb re-opens inclusion.
-const FREEBIE_NEGATION_CUE_G = /严禁|禁止|不含|不附带|不附|不带|不得|切勿|勿|排除|剔除|去除|不要|不包括|不包含|不配|无需|拒绝|避免|未附|未含|未配|\bno\b|\bnot\b|\bnever\b|\bnon[- ]|\bwithout\b|\bexclud\w*|\bforbid\w*|\bprohibit\w*|\bfree\s+(?:of|from)\b|\bmust\s+not\b/gi;
-const FREEBIE_AFFIRMATIVE_CUE_G = /(?<!严禁|禁止|不得|切勿|不要|拒绝|避免|排除|剔除|[不无免勿未])(?:附带|附送|赠送|含有|内含|包含|配有|随附|自带|另送|加送)|(?<!\b(?:not|never|without|no|forbid|forbids|forbidden|prohibit|prohibits|prohibited)\s+(?:to\s+|be\s+)?)\b(?:includes?|including|comes\s+with|supplied\s+with|packaged\s+with)\b/gi;
-const FREEBIE_NEGATION_CUE = { test: prefix => lastMatchIndex(FREEBIE_NEGATION_CUE_G, prefix) > lastMatchIndex(FREEBIE_AFFIRMATIVE_CUE_G, prefix) };
-// Waiting / pre-verification cues that prevent a tolerance note from marking packaging status as 'clear'.
-const PENDING_TOLERANCE_CUE = /待|尚缺|未核|未经|打样前|下单前|报价前|报价后|报价阶段|询盘|\b(?:waiting|pending|tbd|unverified|awaiting)\b|\bto\s+be\s+(?:verified|checked|confirmed)\b/i;
-function lastMatchIndex(re, s) {
-  let last = -1;
-  for (const m of String(s).matchAll(re)) last = m.index;
-  return last;
+const SENSITIVE_FREEBIE_CATEGORY_META = Object.freeze({
+  oil: Object.freeze({ key: 'oil', label: '含油脂／液体赠品（需核查危险品／MSDS／清关）', short: '润滑油／液体' }),
+  glue: Object.freeze({ key: 'glue', label: '含胶水／粘合剂赠品（敏感品／危险品核查）', short: '胶水' }),
+  oil_or_glue: Object.freeze({ key: 'oil_or_glue', label: '含油脂／胶水／液体赠品（需核查危险品／MSDS／清关）', short: '润滑油／胶水／液体' }),
+  battery: Object.freeze({ key: 'battery', label: '含电池／纽扣电池（需 UN38.3 / UL4200A / 危险品审）', short: '电池' }),
+  magnet: Object.freeze({ key: 'magnet', label: '含磁铁／强磁件（需磁检或航空限制核查）', short: '强磁' }),
+  powder: Object.freeze({ key: 'powder', label: '含粉末／膏体／化学品（需 MSDS 核查）', short: '粉末／化学品' }),
+});
+const SENSITIVE_FREEBIE_CATEGORY_ORDER = Object.freeze(['oil', 'glue', 'oil_or_glue', 'battery', 'magnet', 'powder']);
+const VERIFIED_TOLERANCE_STATUSES = new Set(['verified', 'clear', 'confirmed', 'passed']);
+const PENDING_TOLERANCE_STATUSES = new Set(['pending', 'unverified', 'tbc', 'tbd', 'needs_check', 'sample_pending', 'awaiting_sample']);
+
+function normalizeFreebieCategoryKey(rawKey) {
+  if (!text(rawKey)) return null;
+  const norm = rawKey.trim().toLowerCase();
+  if (norm === 'strong_magnet') return 'magnet';
+  if (norm === 'battery_type' || norm === 'button_coin' || norm === 'lithium_ion' || norm === 'alkaline_dry') return 'battery';
+  if (norm === 'powder_or_chemical' || norm === 'chemical') return 'powder';
+  return Object.hasOwn(SENSITIVE_FREEBIE_CATEGORY_META, norm) ? norm : null;
 }
 
 /**
- * Deterministic 6-point operational risk disclosure engine (Revision 58, 04 §5.4).
- * Zero-veto: purely diagnostic disclosures rendered on decision cards without altering 21-item scores.
+ * Deterministic 6-point operational risk disclosure engine (Revision 58+, 04 §5.4).
+ * Zero-veto & zero prose wordlists: consumes structured fields and closed enums only.
  */
 function buildOperationalDisclosuresR58(candidate, scenarios = []) {
   const ops = candidate?.operations && typeof candidate.operations === 'object' ? candidate.operations : {};
@@ -3679,43 +3642,26 @@ function buildOperationalDisclosuresR58(candidate, scenarios = []) {
     ? (procLine.amount_usd + effDomUsd + hhLine.amount_usd)
     : null;
   const effectiveSetsForCash = actualCompleteSets ?? (procurementQuotePending && perUnitCashUsd === null ? null : orderUnits);
-  // Purchase-to-set lineage: purchased pieces / declared purchase SKUs beyond the saleable-set count reveal a
-  // multi-piece or multi-SKU combination even when no structured sku_lines were carried (e.g. 200 pcs -> 100 sets).
   const positiveInt = v => Number.isSafeInteger(v) && v > 0;
-  const lineageTexts = [
-    procLine?.basis,
-    ops.quote?.note,
-    ...(Array.isArray(firstLedger?.assumptions) ? firstLedger.assumptions : []),
-  ].filter(text);
-  let textPurchaseUnits = null;
-  let textCompleteSets = null;
-  let textPurchaseSkus = null;
-  for (const lt of lineageTexts) {
-    const eqMatch = String(lt).match(/(\d+)\s*采购[只件个]\s*[=＝]\s*([^=＝；;。\n]+?)\s*[=＝]\s*(\d+)\s*(?:完整销售)?套/);
-    if (eqMatch) {
-      textPurchaseUnits ??= Number(eqMatch[1]);
-      textCompleteSets ??= Number(eqMatch[3]);
-      const parts = eqMatch[2].split(/[＋+]/).filter(p => /\d+\s*[只件个]/.test(p));
-      if (parts.length > 1) textPurchaseSkus ??= parts.length;
-    }
-    const slashMatch = String(lt).match(/单笔\s*(\d+)\s*[只件个]\s*[/／]\s*(\d+)\s*(?:完整销售)?套/);
-    if (slashMatch) {
-      textPurchaseUnits ??= Number(slashMatch[1]);
-      textCompleteSets ??= Number(slashMatch[2]);
-    }
-    const skuCntMatch = String(lt).match(/(\d+)\s*个?采购\s*SKU|\b(\d+)\s+purchase\s+SKUs?\b/i);
-    if (skuCntMatch) textPurchaseSkus ??= Number(skuCntMatch[1] ?? skuCntMatch[2]);
-  }
-  const purchaseUnits = [ops.purchase_units, ops.purchased_units, ops.purchased_pieces, orderPlan?.purchase_units,
-    ops.quote?.purchase_units, ops.quote?.purchased_pieces, procLine?.purchase_units, procLine?.purchased_pieces,
-    si.purchase_units, si.purchased_units, si.purchased_pieces, textPurchaseUnits]
-    .find(positiveInt) ?? null;
+  const skuLinesTotalOrdered = hasVerifiedSkuLines
+    ? skuLines.reduce((sum, l) => sum + (Number.isSafeInteger(l.ordered_qty) ? l.ordered_qty : Math.round(l.ordered_qty)), 0)
+    : null;
+  const skuLinesDistinctCount = skuLines.length > 0 ? skuLines.length : null;
+  const purchaseUnits = [
+    ops.purchase_units, ops.purchased_units, ops.purchased_pieces,
+    orderPlan?.purchase_units, orderPlan?.total_ordered_pieces,
+    ops.quote?.purchase_units, ops.quote?.purchased_pieces,
+    procLine?.purchase_units, procLine?.purchased_pieces,
+    si.purchase_units, si.purchased_units, si.purchased_pieces,
+    skuLinesTotalOrdered,
+  ].find(positiveInt) ?? null;
   const declaredSkuList = [ops.purchase_skus, orderPlan?.purchase_skus, ops.quote?.purchase_skus, procLine?.purchase_skus, si.purchase_skus]
     .find(v => Array.isArray(v) && v.length > 0) ?? null;
-  const declaredPurchaseSkuCount = [ops.purchase_sku_count, orderPlan?.purchase_sku_count, ops.quote?.purchase_sku_count,
-    procLine?.purchase_sku_count, si.purchase_sku_count, declaredSkuList?.length, textPurchaseSkus]
-    .find(positiveInt) ?? null;
-  const setsBasisForPurchase = [si.complete_saleable_sets, actualCompleteSets, orderUnits, textCompleteSets].find(positiveInt) ?? null;
+  const declaredPurchaseSkuCount = [
+    ops.purchase_sku_count, orderPlan?.purchase_sku_count, ops.quote?.purchase_sku_count,
+    procLine?.purchase_sku_count, si.purchase_sku_count, declaredSkuList?.length, skuLinesDistinctCount,
+  ].find(positiveInt) ?? null;
+  const setsBasisForPurchase = [si.complete_saleable_sets, actualCompleteSets, orderUnits].find(positiveInt) ?? null;
   const purchaseUnitsPerSet = purchaseUnits !== null && setsBasisForPurchase !== null
     ? Math.round((purchaseUnits / setsBasisForPurchase) * 1000) / 1000 : null;
   const purchaseExceedsSets = purchaseUnits !== null && setsBasisForPurchase !== null && purchaseUnits > setsBasisForPurchase;
@@ -3834,58 +3780,82 @@ function buildOperationalDisclosuresR58(candidate, scenarios = []) {
         : '尚缺整票实重/外箱尺寸参数；发运前按私密货代最新价目表核对 10 kg 起运、50 kg 阶梯、cm³/除数泡重及 <8 kg 外箱附加规则。',
   };
 
-  // (4) 1688 sensitive freebie flags (oil/glue/battery/strong magnet/powder)
-  // Clause-scoped negation: a keyword preceded in the same clause by a prohibition cue (严禁/禁止/不含/排除/no/without/...)
-  // is a procurement requirement, not an included accessory, and never raises a positive alert.
-  const rawFlags = Array.isArray(ops.sensitive_freebie_flags) ? ops.sensitive_freebie_flags.filter(text) : [];
-  const freeTexts = [
-    ...(Array.isArray(ops.included_accessories) ? ops.included_accessories.filter(text) : []),
-    ...(text(ops.freebie_notes) ? [ops.freebie_notes] : []),
-  ];
-  const classifyFreebieText = t => {
-    const affirmative = new Set();
-    const prohibited = new Set();
-    for (const clause of String(t).split(FREEBIE_CLAUSE_SPLIT)) {
-      if (!text(clause)) continue;
-      for (const pat of SENSITIVE_FREEBIE_PATTERNS) {
-        const re = new RegExp(pat.pattern.source, pat.pattern.flags.includes('g') ? pat.pattern.flags : `${pat.pattern.flags}g`);
-        for (const m of clause.matchAll(re)) {
-          const prefix = clause.slice(0, m.index);
-          const suffix = clause.slice(m.index + m[0].length);
-          if (FREEBIE_NEGATION_CUE.test(prefix) || /(?:无|免)$/.test(prefix) ||
-            /^[^，,、]{0,16}?(?:\bnot\s+included\b|\bexcluded\b|除外)/i.test(suffix)) prohibited.add(pat.key);
-          else affirmative.add(pat.key);
-        }
-      }
-    }
-    return { affirmative, prohibited };
-  };
+  // (4) 1688 sensitive freebie flags (oil/glue/battery/strong magnet/powder) via structured enums only
   const affirmativeKeys = new Set();
   const prohibitedKeys = new Set();
-  for (const t of freeTexts) {
-    const { affirmative, prohibited } = classifyFreebieText(t);
-    affirmative.forEach(k => affirmativeKeys.add(k));
-    prohibited.forEach(k => prohibitedKeys.add(k));
-  }
-  // An explicit flag stays an alert unless its wording is purely a prohibition (only negated matches).
-  const alertFlags = rawFlags.filter(t => {
-    const { affirmative, prohibited } = classifyFreebieText(t);
-    affirmative.forEach(k => affirmativeKeys.add(k));
-    if (affirmative.size === 0 && prohibited.size > 0) {
-      prohibited.forEach(k => prohibitedKeys.add(k));
-      return false;
+  const alertFlags = [];
+  const rawFlags = Array.isArray(ops.sensitive_freebie_flags) ? ops.sensitive_freebie_flags.filter(text) : [];
+  const structuredFreebieObj = [
+    !Array.isArray(ops.sensitive_freebie_flags) && ops.sensitive_freebie_flags && typeof ops.sensitive_freebie_flags === 'object'
+      ? ops.sensitive_freebie_flags : null,
+    ops.vision_sensitive_freebie_flags && typeof ops.vision_sensitive_freebie_flags === 'object'
+      ? ops.vision_sensitive_freebie_flags : null,
+    ops.quote?.sensitive_freebie_flags && typeof ops.quote.sensitive_freebie_flags === 'object'
+      ? ops.quote.sensitive_freebie_flags : null,
+  ].find(Boolean) ?? null;
+
+  let structuredAllNone = false;
+  if (structuredFreebieObj) {
+    const structFields = [
+      ['oil_or_glue', structuredFreebieObj.oil_or_glue],
+      ['oil', structuredFreebieObj.oil],
+      ['glue', structuredFreebieObj.glue],
+      ['battery', structuredFreebieObj.battery_type ?? structuredFreebieObj.battery],
+      ['magnet', structuredFreebieObj.strong_magnet ?? structuredFreebieObj.magnet],
+      ['powder', structuredFreebieObj.powder_or_chemical ?? structuredFreebieObj.powder],
+    ].filter(([, val]) => text(val));
+    for (const [catKey, rawVal] of structFields) {
+      const v = rawVal.trim().toLowerCase();
+      if (v === 'present' || v === 'button_coin' || v === 'lithium_ion' || v === 'alkaline_dry' || v === 'flagged') {
+        affirmativeKeys.add(catKey);
+      } else if (v === 'excluded' || v === 'prohibited') {
+        prohibitedKeys.add(catKey);
+      }
     }
-    return true;
-  });
-  const matchedSensitive = SENSITIVE_FREEBIE_PATTERNS.filter(p => affirmativeKeys.has(p.key)).map(p => ({ key: p.key, label: p.label }));
-  const prohibitedSensitive = SENSITIVE_FREEBIE_PATTERNS.filter(p => prohibitedKeys.has(p.key) && !affirmativeKeys.has(p.key)).map(p => ({ key: p.key, label: p.label }));
+    if (structFields.length > 0 && structFields.every(([, rawVal]) => ['none', 'excluded', 'prohibited'].includes(rawVal.trim().toLowerCase()))) {
+      structuredAllNone = true;
+    }
+  }
+
+  for (const rawItem of Array.isArray(ops.sensitive_freebie_flags) ? ops.sensitive_freebie_flags : []) {
+    if (rawItem && typeof rawItem === 'object') {
+      const catKey = normalizeFreebieCategoryKey(rawItem.category ?? rawItem.key ?? rawItem.id);
+      const st = text(rawItem.status) ? rawItem.status.trim().toLowerCase() : 'present';
+      if (catKey) {
+        if (st === 'excluded' || st === 'prohibited') prohibitedKeys.add(catKey);
+        else if (st !== 'none' && st !== 'clear' && st !== 'unknown') affirmativeKeys.add(catKey);
+      }
+      continue;
+    }
+    if (text(rawItem)) {
+      const catKey = normalizeFreebieCategoryKey(rawItem);
+      if (catKey) affirmativeKeys.add(catKey);
+      else alertFlags.push(rawItem.trim());
+    }
+  }
+  for (const rawProhibited of [
+    ...(Array.isArray(ops.prohibited_freebie_categories) ? ops.prohibited_freebie_categories : []),
+    ...(Array.isArray(ops.excluded_freebie_categories) ? ops.excluded_freebie_categories : []),
+  ]) {
+    const catKey = normalizeFreebieCategoryKey(typeof rawProhibited === 'object' ? (rawProhibited?.key ?? rawProhibited?.category) : rawProhibited);
+    if (catKey) prohibitedKeys.add(catKey);
+  }
+
+  const matchedSensitive = SENSITIVE_FREEBIE_CATEGORY_ORDER
+    .filter(k => affirmativeKeys.has(k))
+    .map(k => ({ key: k, label: SENSITIVE_FREEBIE_CATEGORY_META[k].label }));
+  const prohibitedSensitive = SENSITIVE_FREEBIE_CATEGORY_ORDER
+    .filter(k => prohibitedKeys.has(k) && !affirmativeKeys.has(k))
+    .map(k => ({ key: k, label: SENSITIVE_FREEBIE_CATEGORY_META[k].label }));
   const hasSensitiveFreebies = alertFlags.length > 0 || matchedSensitive.length > 0;
   // A packing list cannot have been checked while the procurement line is still awaiting a 1688 quote.
-  const packingListChecked = ops.sensitive_freebie_checked === true && !hasSensitiveFreebies && !procurementQuotePending;
+  const packingListChecked = (ops.sensitive_freebie_checked === true || structuredAllNone) &&
+    !hasSensitiveFreebies && !procurementQuotePending;
   const freebieNeedsEvidence = !hasSensitiveFreebies && procurementQuotePending &&
-    (ops.sensitive_freebie_checked === true || prohibitedSensitive.length > 0);
-  const FREEBIE_SHORT = { oil: '润滑油／液体', glue: '胶水', battery: '电池', magnet: '强磁', powder: '粉末／化学品' };
-  const prohibitedText = prohibitedSensitive.length ? prohibitedSensitive.map(m => FREEBIE_SHORT[m.key] ?? m.key).join('、') : '';
+    (ops.sensitive_freebie_checked === true || structuredAllNone || prohibitedSensitive.length > 0);
+  const prohibitedText = prohibitedSensitive.length
+    ? prohibitedSensitive.map(m => SENSITIVE_FREEBIE_CATEGORY_META[m.key]?.short ?? m.key).join('、')
+    : '';
   const freebieDisclosure = {
     id: 'sensitive_freebie_flags',
     label: '1688 随箱赠品／敏感配件排雷',
@@ -3933,14 +3903,24 @@ function buildOperationalDisclosuresR58(candidate, scenarios = []) {
   const bundle2027Compliant = pkgOps.fba_2027_01_11_bundle_compliant;
   const toleranceNote = text(pkgOps.tolerance_note) ? pkgOps.tolerance_note.trim()
     : (number(pkgOps.micron_tolerance) ? `公差 ±${pkgOps.micron_tolerance} μm` : number(pkgOps.tolerance_mm) ? `公差 ±${pkgOps.tolerance_mm} mm` : null);
-  const toleranceNotePending = toleranceNote !== null && PENDING_TOLERANCE_CUE.test(toleranceNote);
+  const toleranceStatus = text(pkgOps.tolerance_status) ? pkgOps.tolerance_status.trim().toLowerCase() : null;
+  const explicitToleranceVerified = pkgOps.tolerance_verified === true ||
+    pkgOps.sample_tolerance_verified === true ||
+    (toleranceStatus !== null && VERIFIED_TOLERANCE_STATUSES.has(toleranceStatus));
+  const explicitTolerancePending = pkgOps.tolerance_verified === false ||
+    pkgOps.sample_tolerance_verified === false ||
+    (toleranceStatus !== null && PENDING_TOLERANCE_STATUSES.has(toleranceStatus));
+  const hasNumericTolerance = (number(pkgOps.micron_tolerance) && pkgOps.micron_tolerance > 0) ||
+    (number(pkgOps.tolerance_mm) && pkgOps.tolerance_mm > 0);
+  const toleranceNoteUnverified = text(pkgOps.tolerance_note) && !explicitToleranceVerified && !hasNumericTolerance;
+  const tolerancePending = explicitTolerancePending || toleranceNoteUnverified;
   const bundleRisk = isMultiSkuBundle && (origMfrPkg === false || bundle2027Compliant === false);
-  const bundleVerifiedCompliant = isMultiSkuBundle && !procurementQuotePending && !toleranceNotePending &&
+  const bundleVerifiedCompliant = isMultiSkuBundle && !procurementQuotePending && !tolerancePending &&
     origMfrPkg === true && bundle2027Compliant === true;
   const bundleNeedsCheck = isMultiSkuBundle && !bundleRisk && !bundleVerifiedCompliant;
   const compatFlag = pkgOps.compatible_inner_pack === false;
-  const canClearPackaging = !procurementQuotePending && !toleranceNotePending &&
-    (bundleVerifiedCompliant || pkgOps.compatible_inner_pack === true || toleranceNote !== null);
+  const canClearPackaging = !procurementQuotePending && !tolerancePending &&
+    (bundleVerifiedCompliant || (!isMultiSkuBundle && (explicitToleranceVerified || pkgOps.compatible_inner_pack === true || hasNumericTolerance)));
   const pkgIssues = [];
   if (compatFlag) pkgIssues.push('内包装／配件接口兼容性存在冲突，需工厂打样确认');
   if (bundleRisk) pkgIssues.push('多 SKU 组合套装不满足 Amazon 2027-01-11 原厂原始包装（original manufacturer packaging）新规');

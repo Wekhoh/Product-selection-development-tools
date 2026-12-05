@@ -86,8 +86,11 @@ test('reverse receipts govern verbatim main terms, paid long queries, unknown bi
       contract: 'MainPurchaseEntrySelector', entry_scope: 'direct', main_entries, long_tail_opportunistic_terms,
     }, reverseInput);
   const plan = select(['SynthDock official store', unbidAccessory], [paidAccessory, 'small bracket']);
-  assert.deepEqual(plan.main_entries, [paidAccessory, 'small bracket']);
-  assert.deepEqual(plan.long_tail_opportunistic_terms, [unbidAccessory]);
+  assert.deepEqual(plan.main_entries, [unbidAccessory, paidAccessory, 'small bracket']);
+  assert.deepEqual(plan.long_tail_opportunistic_terms, []);
+  const splitPlan = select(['SynthDock official store', paidAccessory, 'small bracket'], [unbidAccessory]);
+  assert.deepEqual(splitPlan.main_entries, [paidAccessory, 'small bracket']);
+  assert.deepEqual(splitPlan.long_tail_opportunistic_terms, [unbidAccessory]);
   const unknown = 'adjustable desktop bracket for twin screens';
   assert.deepEqual(select([paidAccessory], [unknown]).main_entries, [paidAccessory, unknown]);
   assert.throws(() => select([paidAccessory.toLowerCase()]), /verbatim|reverse/i);

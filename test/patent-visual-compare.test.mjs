@@ -314,7 +314,7 @@ test('rights prescreen requires every applicable live US design patent; unreadab
       { identifier: 'USD123458S1', legal_status: 'expired' },
       { identifier: 'USD123459S1', legal_status: 'abandoned' },
       { identifier: 'USD123460S1', applies_to_target_spec: false, legal_status: 'active' },
-      { identifier: 'US123461B2', legal_status: 'active' },
+      { identifier: 'US123461B2', applies_to_target_spec: false, legal_status: 'active' },
     ],
   } };
   const clear = { patent_id: 'USD123456S1', verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false };
@@ -327,6 +327,22 @@ test('rights prescreen requires every applicable live US design patent; unreadab
   assert.equal(missing.prescreen_completed, false);
   assert.match(missing.reason, /123457/);
   assert.equal(check(clear, second).anchor, 3);
+  // Active applicable utility patent (US123461B2) must NEVER be wiped out to 3/3 by low-risk USD visual comparisons.
+  const withActiveUtility = resolveStage1QualitativeJudgments({
+    rights_prescreen: {
+      specific_design_rights: {
+        ...rights_prescreen.specific_design_rights,
+        citations: [
+          ...rights_prescreen.specific_design_rights.citations.slice(0, 5),
+          { identifier: 'US123461B2', legal_status: 'active' },
+        ],
+      },
+    },
+    evidence,
+    patent_visual_comparisons: [clear, second],
+  }).judgments.specific_design_rights;
+  assert.equal(withActiveUtility.anchor, null);
+  assert.equal(withActiveUtility.sample_check_required, true);
   for (const gap of ['official_patent_views', 'factory_1688_views']) {
     const result = resolveStage1QualitativeJudgments({ rights_prescreen, evidence,
       patent_visual_comparisons: [clear, { ...second, view_gaps: [gap] }] });
@@ -576,8 +592,12 @@ test('Embedded Point ④ (DesignPatentVisualComparator): patent ID normalization
               answers: [
                 { id: 'offer1688_complete_kit_900101', type: 'predicate', value: true, probability: 0.94 },
                 { id: 'offer1688_rank_900101', type: 'choice', value: 'priority_complete_kit_factory' },
+                { id: 'offer1688_supplier_role_900101', type: 'choice', value: 'source_factory' },
+                { id: 'offer1688_mold_cluster_900101', type: 'choice', value: 'unique_mold' },
                 { id: 'offer1688_complete_kit_900102', type: 'predicate', value: false, probability: 0.05 },
                 { id: 'offer1688_rank_900102', type: 'choice', value: 'demote_bare_part_or_incomplete' },
+                { id: 'offer1688_supplier_role_900102', type: 'choice', value: 'uncertain' },
+                { id: 'offer1688_mold_cluster_900102', type: 'choice', value: 'unique_mold' },
               ],
             }), { status: 200, headers: { 'content-type': 'application/json' } });
           },
@@ -651,4 +671,39 @@ test('undated inactive grant hint never overrides a dated active design patent v
   );
   assert.equal(scope.applicable.has('USD879584S1'), true);
   assert.equal(scope.outOfScopeIds.has('USD879584S1'), false);
+});
+
+test('Google Patents "Inactive" status maps to abandoned (never substring "active") and designPatentScope ignores model numbers like "Model D-10500"', async () => {
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64',
+  );
+  const res = await fetchPublicUsDesignPatentDrawings('USD879584S1', {
+    fetchImpl: async url => {
+      if (String(url).includes('patents.google.com')) {
+        return {
+          ok: true,
+          text: async () =>
+            '<span itemprop="status">Inactive</span>' +
+            '<meta itemprop="full" content="https://patentimages.storage.googleapis.com/aa/USD879584-D00001.png">',
+        };
+      }
+      return { ok: true, arrayBuffer: async () => png1x1 };
+    },
+  });
+  assert.notEqual(res.legal_status_hint, 'active');
+  assert.equal(res.legal_status_hint, 'abandoned');
+
+  const scope = designPatentScope({
+    citations: [
+      {
+        identifier: 'USD987654S1',
+        title: 'Desktop Organizer Rack Model D-10500',
+        url: 'https://patents.google.com/patent/USD987654S1/en',
+        applies_to_target_spec: true,
+        legal_status: 'active',
+      },
+    ],
+  });
+  assert.deepEqual([...scope.applicable.keys()], ['USD987654S1']);
 });

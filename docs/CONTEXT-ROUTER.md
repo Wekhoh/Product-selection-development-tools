@@ -12,7 +12,9 @@ The owner expects the agent to investigate, challenge consequential assumptions,
 
 ## First reading pass
 
-1. Read [AGENTS](../AGENTS.md), [STATE](STATE.md), **[SPEC](SPEC.md)** (active business rules, model boundaries, and permanent Non-Goals), and **[SELECTION-AGENT-UPGRADE](SELECTION-AGENT-UPGRADE.md)** (5-direction waiting reservoir state machine, anti-skip evidence gates, OpenAI contracts, and anti-omission report rules); inspect branch, remote, dirty files and open GitHub Issues.
+Follow the [startup instructions in AGENTS.md](../AGENTS.md). When tracing a past decision, use the checks below as needed.
+
+1. Inspect the branch, remote, dirty files and open GitHub Issues.
 2. Read [docs/adr/](adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md) and [active profile (`r59`)](design/reference-profile.r59.draft.json) (frozen historical ledgers & drafts live under [archive/](archive/)). Later explicit decisions supersede only their stated scope. Older "pending", "not executed" or "proposal" labels are dated evidence, not reasons to reopen settled questions.
 3. Read the current card report, acceptance receipt and source audits in STATE if local evidence is available. Separate implementation success, source support, initial-card eligibility and business results.
 4. Select a topic below. Read its rule, actual source/input, implementation and focused checks together. Retrieve original dialogue when a consequential interpretation remains ambiguous.
@@ -76,7 +78,7 @@ Original external handoff locations requested by the owner are preserved in the 
 
 Discovery studies contain reusable ideas, not an all-channels-per-card requirement or new scoring bonuses. [SPEC](SPEC.md) defines the active business and workflow target (superseding archived [FIRST-RELEASE](archive/design/FIRST-RELEASE.draft.md)); [STATE](STATE.md) names actual acceptance. Useful throughput, multi-category calibration, unattended startup/recovery, final workspace interaction and owner-decision writeback remain separate subjects.
 
-For an API or `Codex CLI` change, read [API-MIGRATION](API-MIGRATION.md) (plus archived provenance in [EVIDENCE-REVIEW-CONTRACT](archive/api/EVIDENCE-REVIEW-CONTRACT.draft.md) and [OFFICIAL-OPENAI-OPTIONS](archive/api/OFFICIAL-OPENAI-OPTIONS.2026-11-14.md)). Paid HTTP API remains `enabled: false` by default in offline/CI runs, while local subscription `Codex CLI` (`gpt-6.2-astra`, normal/default speed + `max` reasoning per the `2026-11-26` owner override) runs at `$0` API spend.
+For API or `Codex CLI` changes, follow the [current API guide](API-MIGRATION.md). Consult the [archived evidence review contract](archive/api/EVIDENCE-REVIEW-CONTRACT.draft.md) or [archived OpenAI options](archive/api/OFFICIAL-OPENAI-OPTIONS.2026-11-14.md) only when reviewing an earlier batch or tracing a past decision. Paid HTTP API remains `enabled: false` by default in offline/CI runs, while local subscription `Codex CLI` (`gpt-6.2-astra`, normal/default speed + `max` reasoning per the `2026-11-26` owner override) runs at `$0` API spend.
 
 The owner is open to optimization and possible major refactoring after review. Compare proposals against the working path: evidence completeness, maintainability, recovery, changed-rule risk and measured qualifying-card yield. Distinguish access restrictions, implementation defects, business tradeoffs and acquisition throughput. Retain simple adequate behavior, explicit gaps and versioned real replay; a framework needs an evidenced gap rather than the availability of another model.
 

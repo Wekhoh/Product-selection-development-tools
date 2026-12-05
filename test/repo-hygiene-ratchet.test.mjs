@@ -30,7 +30,7 @@ const RESIDUAL_R50_R58_MAX = 0;
 // Ratchet rule: new issue-*/batch-*/stage*/r59-* files anywhere under test/ are forbidden.
 const CHRONICLE_TEST_ALLOWLIST = new Set();
 
-// Duplicate utility declarations in src/ outside src/utils/ (and src/contracts.mjs for assertNonemptyString): 0 allowed.
+// Shared utility declarations belong in their canonical modules; no duplicate declarations are grandfathered.
 const DUPLICATE_UTIL_ALLOWLIST = new Set();
 
 // Per-file ceiling of duplicate email redaction regexes in src/ outside src/contracts.mjs: 0 allowed.
@@ -599,7 +599,13 @@ test('hygiene rule 4 (negative & boundary): forbids new issue-/batch-/stage/r59-
 // --- Rule 5: Duplicate utility definitions & email regex ratchets in src/ ---
 
 const DUPLICATE_UTIL_DECL_RE =
-  /\b(?:function|const|let|var)\s+(isPlainObject|assertPlainObject|assertNonemptyString|deepFreeze|generatePiiSafeUuid|canonicalJson|sha256Hex)\b/g;
+  /\b(?:function|const|let|var)\s+(isPlainObject|assertPlainObject|assertNonemptyString|deepFreeze|generatePiiSafeUuid|canonicalJson|sha256Hex|gcdBig|validIsoWindow|monthsInIsoWindow)\b/g;
+
+const MATH_AND_DATE_HOMES = {
+  gcdBig: 'utils/rational.mjs',
+  validIsoWindow: 'utils/dates.mjs',
+  monthsInIsoWindow: 'utils/dates.mjs',
+};
 
 const REGEX_PREV_KEYWORDS = new Set([
   'return', 'case', 'throw', 'in', 'of', 'typeof', 'delete', 'void', 'await', 'yield', 'else',
@@ -794,10 +800,11 @@ function scanDuplicateUtils(srcDir) {
   const pairs = [];
   for (const file of files) {
     const rel = toPosixRel(srcDir, file);
-    if (rel.startsWith('utils/')) continue;
     const { codeWithoutCommentsOrStrings } = scanJsLexical(readFileSync(file, 'utf8'));
     for (const match of codeWithoutCommentsOrStrings.matchAll(DUPLICATE_UTIL_DECL_RE)) {
       const symbol = match[1];
+      const canonicalHome = MATH_AND_DATE_HOMES[symbol];
+      if (rel.startsWith('utils/') && (!canonicalHome || rel === canonicalHome)) continue;
       if (rel === 'contracts.mjs' && symbol === 'assertNonemptyString') continue;
       pairs.push(`${rel}:${symbol}`);
     }
@@ -814,7 +821,7 @@ function assertDuplicateUtilsRatchet(srcDir, allowlist = DUPLICATE_UTIL_ALLOWLIS
   assert.deepEqual(
     unexpected,
     [],
-    `Unexpected duplicate utility declaration(s) outside src/utils/ (import shared helpers instead): ${unexpected.join(', ')}`,
+    `Unexpected duplicate utility declaration(s) outside their canonical modules: ${unexpected.join(', ')}`,
   );
   assert.deepEqual(
     stale,
@@ -930,6 +937,13 @@ test('hygiene rule 5 (negative & boundary): catches new duplicate utils and emai
     );
     rmSync(badUtil);
 
+    const duplicateMath = join(dir, 'utils', 'duplicate.mjs');
+    writeFileSync(duplicateMath, 'function gcdBig() {}\nconst validIsoWindow = () => true;\nfunction monthsInIsoWindow() {}\n');
+    assert.deepEqual(scanDuplicateUtils(dir), [
+      'utils/duplicate.mjs:gcdBig', 'utils/duplicate.mjs:monthsInIsoWindow', 'utils/duplicate.mjs:validIsoWindow',
+    ]);
+    rmSync(duplicateMath);
+
     const badStr = join(dir, 'bad-str.mjs');
     writeFileSync(badStr, 'const assertNonemptyString = v => v;\n', 'utf8');
     assert.throws(
@@ -973,12 +987,14 @@ test('hygiene rule 5 (negative & boundary): catches new duplicate utils and emai
   }
 });
 
-// --- Rule 6 (slimmed): Single Rule-to-Enforcer table & SSOT review governance in docs/DEVELOPMENT.md ---
+// --- Rule 6 (GPT-6.2 aligned): Single Rule-to-Enforcer table, 3-mode GPT-6.2 prompting & Two-Bucket Gate in docs/DEVELOPMENT.md ---
 
 const R1_BANNED_PATTERNS = [
   { label: '自由发挥', re: /自由发挥/ },
   { label: '3 rounds / 3轮', re: /\b3\s*rounds?\b|3\s*轮/i },
   { label: '<= 2 calls', re: /<=\s*2\s*calls/i },
+  { label: 'retired 1-sentence gag (长篇改造方案)', re: /严禁[^\r\n]*长篇改造方案/ },
+  { label: 'retired %-deletion ban', re: /never\s+(?:halt\s+work\s+for[\s\S]{0,40}|impose\s+arbitrary\s+)"?%?-?deletion|delete\s+X%\s+lines/i },
 ];
 
 function assertR1GovernanceDocs(repoRoot, files = R1_GOVERNANCE_FILES, singleTableDoc = 'docs/DEVELOPMENT.md') {
@@ -987,7 +1003,7 @@ function assertR1GovernanceDocs(repoRoot, files = R1_GOVERNANCE_FILES, singleTab
     const content = readFileSync(join(repoRoot, rel), 'utf8');
     for (const { label, re } of R1_BANNED_PATTERNS) {
       if (re.test(content)) {
-        failures.push(`${rel}: contains retired multi-round/nitpick pattern (${label}); see ${singleTableDoc}`);
+        failures.push(`${rel}: contains retired multi-round/gag/anti-slimming pattern (${label}); see ${singleTableDoc}`);
       }
     }
   }
@@ -999,8 +1015,10 @@ function assertR1GovernanceDocs(repoRoot, files = R1_GOVERNANCE_FILES, singleTab
     if (!devContent.includes('| Active Rule / Invariant | Automated Enforcer | Scope & Ratchet Ceiling |')) {
       failures.push(`${singleTableDoc}: missing single Rule-to-Enforcer table header`);
     }
-    if (!devContent.includes('目标 + 验收标准 + 两条边界')) {
-      failures.push(`${singleTableDoc}: missing SSOT prompt template "目标 + 验收标准 + 两条边界"`);
+    for (const requiredMarker of ['Execution Mode', 'Review Mode', 'Brainstorming & Architecture Mode', 'code-golfing']) {
+      if (!devContent.includes(requiredMarker)) {
+        failures.push(`${singleTableDoc}: missing official GPT-6.2 standard marker "${requiredMarker}"`);
+      }
     }
     if (!/strictly\s+ZERO\s+(?:post-review\s+)?code\s+edits/i.test(devContent) || !/桶\s*A/.test(devContent) || !/桶\s*B/.test(devContent)) {
       failures.push(`${singleTableDoc}: missing Zero-Edit Owner Two-Bucket Approval Gate (桶 A / 桶 B)`);
@@ -1014,11 +1032,11 @@ function assertR1GovernanceDocs(repoRoot, files = R1_GOVERNANCE_FILES, singleTab
   return files.length;
 }
 
-test('hygiene rule 6 (live): slimmed governance check points to single Rule-to-Enforcer table in docs/DEVELOPMENT.md and blocks retired multi-round patterns', () => {
+test('hygiene rule 6 (live): slimmed governance check points to single Rule-to-Enforcer table & 3-mode GPT-6.2 prompting in docs/DEVELOPMENT.md', () => {
   assert.equal(assertR1GovernanceDocs(REPO_ROOT), 5);
 });
 
-test('hygiene rule 6 (negative & boundary): detects banned 自由发挥 / 3 rounds / <= 2 calls or missing single Rule-to-Enforcer table', () => {
+test('hygiene rule 6 (negative & boundary): detects banned retired patterns or missing 3-mode GPT-6.2 / Rule-to-Enforcer markers', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hygiene-r6-'));
   try {
     mkdirSync(join(dir, 'docs'), { recursive: true });
@@ -1026,18 +1044,24 @@ test('hygiene rule 6 (negative & boundary): detects banned 自由发挥 / 3 roun
     const peerPath = join(dir, 'AGENTS.md');
     const validDev = [
       '| Active Rule / Invariant | Automated Enforcer | Scope & Ratchet Ceiling |',
-      'Prompt template: 目标 + 验收标准 + 两条边界.',
+      'Modes: Execution Mode, Review Mode, Brainstorming & Architecture Mode; forbid code-golfing.',
       'Strictly ZERO code edits after ANY GPT review until owner approves 桶 A / 桶 B.',
     ].join('\n');
     writeFileSync(devPath, validDev, 'utf8');
     writeFileSync(peerPath, ' concise pointer to docs/DEVELOPMENT.md\n', 'utf8');
     assert.equal(assertR1GovernanceDocs(dir, ['AGENTS.md', 'docs/DEVELOPMENT.md'], 'docs/DEVELOPMENT.md'), 2);
 
-    for (const badLine of ['Add + 自由发挥', 'Max 3 rounds allowed', 'Capped at <= 2 calls']) {
+    for (const badLine of [
+      'Add + 自由发挥',
+      'Max 3 rounds allowed',
+      'Capped at <= 2 calls',
+      '严禁预先输出长篇改造方案',
+      'never impose arbitrary "delete X% lines" quotas',
+    ]) {
       writeFileSync(peerPath, `${badLine}\n`, 'utf8');
       assert.throws(
         () => assertR1GovernanceDocs(dir, ['AGENTS.md', 'docs/DEVELOPMENT.md'], 'docs/DEVELOPMENT.md'),
-        /contains retired multi-round\/nitpick pattern/,
+        /contains retired multi-round\/gag\/anti-slimming pattern/,
       );
     }
 
@@ -1209,4 +1233,244 @@ test('tracked executable scripts live only in maintained code, test and script d
   assert.deepEqual(misplacedTrackedScripts(tracked), [], 'Move the maintained script to its standard directory or untrack the scratch file.');
   assert.deepEqual(misplacedTrackedScripts(['test/helpers/fixture.mjs', 'scripts/contact_sheet.py', 'notes/probe.ps1', 'once.sh']),
     ['notes/probe.ps1', 'once.sh']);
+});
+
+// --- Rule 10: Five-Layer Unidirectional Architecture (L5 -> L4 -> L3 -> L2 -> L1) & Zero Layer-1 I/O ---
+
+const EXPLICIT_MODULE_LAYERS = new Map([
+  ['business-thresholds.mjs', 1],
+  ['contracts.mjs', 1],
+  ['candidate-specification.mjs', 1],
+  ['observations.mjs', 1],
+  ['discovery-channels.mjs', 1],
+  ['design-patent-scope.mjs', 1],
+  ['sourcing-factories.mjs', 1],
+  ['fba-calculator.mjs', 1],
+  ['economics.mjs', 1],
+  ['price-band.mjs', 1],
+  ['comparable-demand.mjs', 1],
+  ['selection-packaging.mjs', 1],
+  ['selection-holds.mjs', 1],
+  ['scoring.mjs', 1],
+  ['peer-comparability-rulings.mjs', 1],
+  ['adapters/keepa.mjs', 1],
+  ['adapters/mcp-envelope.mjs', 1],
+  ['provider-guards.mjs', 2],
+  ['provider-lookups.mjs', 2],
+  ['selection-artifacts.mjs', 2],
+  ['store.mjs', 2],
+  ['reservoir-store.mjs', 2],
+  ['receipt-verifier.mjs', 2],
+  ['selection-evidence.mjs', 3],
+  ['selection-review.mjs', 3],
+  ['selection-presentation.mjs', 3],
+  ['selection-ledger.mjs', 3],
+  ['card-review-packet.mjs', 3],
+  ['sourcing-browser.mjs', 3],
+  ['live-assembly.mjs', 3],
+  ['pipeline.mjs', 3],
+  ['discovery.mjs', 3],
+  ['evergreen-scenario.mjs', 3],
+  ['review-attachments.mjs', 3],
+  ['raw-ingest.mjs', 3],
+  ['report.mjs', 3],
+  ['report-selection.mjs', 3],
+  ['report-studio-css.mjs', 3],
+  ['report-fonts.mjs', 3],
+  ['selection-agent-loop.mjs', 4],
+  ['selection-loop-intake.mjs', 4],
+  ['selection-loop-investigation.mjs', 4],
+  ['selection-loop-journal.mjs', 4],
+  ['history-import.mjs', 4],
+  ['funnel-ledger.mjs', 4],
+  ['cli.mjs', 5],
+  ['phase2-cli.mjs', 5],
+]);
+
+function resolveModuleLayer(relPosix) {
+  if (EXPLICIT_MODULE_LAYERS.has(relPosix)) return EXPLICIT_MODULE_LAYERS.get(relPosix);
+  if (relPosix.startsWith('rates/') || relPosix.startsWith('utils/')) return 1;
+  if (relPosix.startsWith('adapters/') || relPosix.startsWith('openai/')) return 2;
+  if (relPosix.startsWith('cli/')) return 5;
+  return null;
+}
+
+function stripJsCommentsKeepStrings(source) {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && source[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) {
+        if (source[i] === '\n') out += '\n';
+        i++;
+      }
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const sc = source[i];
+        out += sc;
+        if (sc === '\\') {
+          if (i + 1 < n) out += source[i + 1];
+          i += 2;
+          continue;
+        }
+        i++;
+        if (sc === quote) break;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function scanModuleLayerViolations(srcRoot, layerResolver = resolveModuleLayer) {
+  const files = walkFiles(srcRoot, (_full, name) => name.endsWith('.mjs'));
+  const unmapped = [];
+  const upwardImports = [];
+  const layer1Io = [];
+  const staticOrReexportRe = /\b(?:import|export)\s+(?:[\s\S]*?\bfrom\s+)?['"](\.[^'"]+)['"]/g;
+  const dynamicImportRe = /\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+  const nodeIoSpecRe = /\b(?:from\s+|import\s*\(\s*|import\s+)['"]node:(?:fs|fs\/promises|sqlite|http|https|net|tls|child_process)['"]/;
+  const fetchCallRe = /\bfetch\s*\(/;
+
+  for (const absFile of files) {
+    const relFrom = toPosixRel(srcRoot, absFile);
+    const fromLayer = layerResolver(relFrom);
+    if (fromLayer == null) {
+      unmapped.push(relFrom);
+      continue;
+    }
+    const rawCode = readFileSync(absFile, 'utf8');
+    const uncommented = stripJsCommentsKeepStrings(rawCode);
+    const lex = scanJsLexical(rawCode);
+    if (fromLayer === 1 && (nodeIoSpecRe.test(uncommented) || fetchCallRe.test(lex.codeWithoutCommentsOrStrings))) {
+      layer1Io.push(relFrom);
+    }
+    const specs = [];
+    staticOrReexportRe.lastIndex = 0;
+    let m;
+    while ((m = staticOrReexportRe.exec(uncommented)) !== null) {
+      specs.push(m[1]);
+    }
+    dynamicImportRe.lastIndex = 0;
+    while ((m = dynamicImportRe.exec(uncommented)) !== null) {
+      specs.push(m[1]);
+    }
+    for (const spec of specs) {
+      const targetAbs = resolve(dirname(absFile), spec);
+      const relTo = toPosixRel(srcRoot, targetAbs);
+      const toLayer = layerResolver(relTo);
+      if (toLayer != null && toLayer > fromLayer) {
+        upwardImports.push(`${relFrom} (L${fromLayer}) -> ${relTo} (L${toLayer})`);
+      }
+    }
+  }
+  return { fileCount: files.length, unmapped, upwardImports, layer1Io };
+}
+
+test('hygiene rule 10 (live): all src/ modules strictly obey unidirectional L5 -> L4 -> L3 -> L2 -> L1 layering with zero Layer-1 I/O', () => {
+  const res = scanModuleLayerViolations(join(REPO_ROOT, 'src'));
+  assert.deepEqual(res.unmapped, [], `Assign every new src/ module to a layer in docs/ARCHITECTURE.md & Rule 10: ${res.unmapped.join(', ')}`);
+  assert.deepEqual(res.layer1Io, [], `Layer-1 pure domain modules must not perform filesystem/SQLite/network/process I/O: ${res.layer1Io.join(', ')}`);
+  assert.deepEqual(res.upwardImports, [], `Forbidden upward cross-layer import(s) (move shared primitive downward): ${res.upwardImports.join('; ')}`);
+});
+
+test('hygiene rule 10 (negative & boundary): catches single-line, multi-line, and dynamic upward imports, Layer-1 I/O, and unmapped modules', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r10-'));
+  try {
+    writeFileSync(join(dir, 'contracts.mjs'), "import {\n  readFileSync,\n} from 'node:fs';\nexport const x = readFileSync;\n", 'utf8');
+    writeFileSync(
+      join(dir, 'store.mjs'),
+      "import {\n  SelectionRunJournal,\n} from './selection-loop-journal.mjs';\nexport async function dyn() { return import(\n  './cli.mjs'\n); }\nexport const s = SelectionRunJournal;\n",
+      'utf8',
+    );
+    writeFileSync(join(dir, 'selection-loop-journal.mjs'), '// import { x } from "./cli.mjs"\nexport const SelectionRunJournal = 1;\n', 'utf8');
+    writeFileSync(join(dir, 'cli.mjs'), 'export const c = 1;\n', 'utf8');
+    writeFileSync(join(dir, 'mystery.mjs'), 'export const m = 2;\n', 'utf8');
+    const bad = scanModuleLayerViolations(dir);
+    assert.deepEqual(bad.layer1Io, ['contracts.mjs']);
+    assert.deepEqual(bad.upwardImports, [
+      'store.mjs (L2) -> selection-loop-journal.mjs (L4)',
+      'store.mjs (L2) -> cli.mjs (L5)',
+    ]);
+    assert.deepEqual(bad.unmapped, ['mystery.mjs']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Rule 11: Semantic-Wordlist & Deleted Prose-Regex Regression Ratchet ---
+
+const FORBIDDEN_SEMANTIC_IDENTIFIERS_RE =
+  /\b(?:NEGATIVE_OR_PENDING_VERDICT_RE|NON_ENFORCEABLE_RIGHTS_TEXT_RE|UNKNOWN_RIGHTS_SCOPE_RE|woodOrMagneticFreight|extractPieceCountFromTextHint|CHILD_KEYWORDS|ADULT_EXEMPTION_PHRASES|FALSE_CLEARANCE_CLAIM_RE|PENDING_TOLERANCE_CUE)\b/;
+
+const FORBIDDEN_SEMANTIC_REGEX_PATTERNS = [
+  { id: 'wood_species_prose_regex', re: /(?:olivewood|walnut|acacia)[\s\S]{0,120}(?:bamboo|mahogany|rosewood)/i },
+  { id: 'verdict_substring_regex', re: /exclude\|reject\|drop\|fail\|kill/i },
+  { id: 'rights_prose_status_regex', re: /expired\|abandoned\|lapsed\|invalidated/i },
+];
+
+function scanSemanticWordlistViolations(srcRoot) {
+  const files = walkFiles(srcRoot, (_full, name) => name.endsWith('.mjs'));
+  const violations = [];
+  for (const absFile of files) {
+    const rel = toPosixRel(srcRoot, absFile);
+    const raw = readFileSync(absFile, 'utf8');
+    const lex = scanJsLexical(raw);
+    const idMatch = FORBIDDEN_SEMANTIC_IDENTIFIERS_RE.exec(lex.codeWithoutCommentsOrStrings);
+    if (idMatch) {
+      violations.push(`${rel}: forbidden retired semantic helper/regex identifier "${idMatch[0]}"`);
+    }
+    for (const rx of lex.regexLiterals) {
+      for (const rule of FORBIDDEN_SEMANTIC_REGEX_PATTERNS) {
+        if (rule.re.test(rx.body)) {
+          violations.push(`${rel}:${rx.line}: forbidden semantic regex (${rule.id})`);
+        }
+      }
+    }
+  }
+  return violations;
+}
+
+test('hygiene rule 11 (live): retired semantic wordlists and prose-guessing regexes stay at zero in src/', () => {
+  const violations = scanSemanticWordlistViolations(join(REPO_ROOT, 'src'));
+  assert.deepEqual(
+    violations,
+    [],
+    `Do not re-introduce English/CJK semantic wordlists in deterministic code (route open-world semantics through structured v2 contracts): ${violations.join('; ')}`,
+  );
+});
+
+test('hygiene rule 11 (negative): catches re-introduced wood-species, verdict-substring, or rights-prose regexes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r11-'));
+  try {
+    writeFileSync(
+      join(dir, 'bad-wood.mjs'),
+      'export const w = /\\b(?:olivewood|walnut|acacia|bamboo)\\b/i;\nexport const NEGATIVE_OR_PENDING_VERDICT_RE = /drop/;\n',
+      'utf8',
+    );
+    const found = scanSemanticWordlistViolations(dir);
+    assert.equal(found.length, 2);
+    assert.match(found[0], /NEGATIVE_OR_PENDING_VERDICT_RE/);
+    assert.match(found[1], /wood_species_prose_regex/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

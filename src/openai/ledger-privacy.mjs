@@ -25,12 +25,7 @@ function maskHexIdsForPiiScan(value, seen = new Map(), depth = 0) {
   const copy = Object.create(null);
   seen.set(value, copy);
   for (const [k, v] of Object.entries(value)) {
-    Object.defineProperty(copy, k, {
-      value: maskHexIdsForPiiScan(v, seen, depth + 1),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+    copy[k] = maskHexIdsForPiiScan(v, seen, depth + 1);
   }
   return copy;
 }

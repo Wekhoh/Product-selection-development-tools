@@ -4,6 +4,16 @@ import { assertPlainObject } from '../utils/objects.mjs';
 
 export const DEFAULT_RESPONSES_MODEL = 'gpt-6.1-terra';
 
+// The field order is part of the wire contract for previously submitted requests.
+export function strictObjectSchema(properties) {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: Object.keys(properties),
+    properties,
+  };
+}
+
 export const DETERMINISTIC_MATH_KEYS = Object.freeze([
   'fba_fee',
   'fba_fee_usd',
@@ -86,5 +96,68 @@ export function buildStructuredTaskRequest(settings, {
         schema,
       },
     },
+  };
+}
+
+export function defineResponsesTask({
+  schemaName,
+  archivedSchemaName = null,
+  schema,
+  archivedSchema = null,
+  archivedSchemas = [],
+  archivedRequests = [],
+  instructions,
+  archivedInstructions = null,
+  prepareInput,
+  archivedPrepareInput = null,
+  parseResult,
+  upcastV1ToV2 = null,
+}) {
+  const builder = (outputSchema, targetSchemaName = schemaName, targetInstructions = instructions, targetPrepare = prepareInput) => (input, options = {}) => {
+    const { settings, userContent, tools, maxToolCalls, instructionContext } = targetPrepare(input, options);
+    return buildStructuredTaskRequest(settings, {
+      instructions: typeof targetInstructions === 'function' ? targetInstructions(instructionContext) : targetInstructions,
+      userContent,
+      schemaName: targetSchemaName,
+      schema: outputSchema,
+      tools,
+      maxToolCalls,
+    });
+  };
+  const resolvedArchivedRequests = [
+    ...archivedRequests.filter(fn => typeof fn === 'function'),
+    ...(archivedSchema
+      ? [builder(archivedSchema, archivedSchemaName ?? schemaName, archivedInstructions ?? instructions, archivedPrepareInput ?? prepareInput)]
+      : []),
+    ...archivedSchemas.map(entry => (
+      typeof entry === 'function'
+        ? entry
+        : builder(
+          entry.schema ?? entry,
+          entry.schemaName ?? archivedSchemaName ?? schemaName,
+          entry.instructions ?? archivedInstructions ?? instructions,
+          entry.prepareInput ?? archivedPrepareInput ?? prepareInput,
+        )
+    )),
+  ];
+  const resolvedArchivedSchemaObjects = [
+    ...(archivedSchema ? [archivedSchema] : []),
+    ...archivedSchemas
+      .map(entry => (typeof entry === 'function' ? null : (entry?.schema ?? entry)))
+      .filter(entry => entry && typeof entry === 'object'),
+  ];
+  return {
+    buildRequest: builder(schema, schemaName, instructions, prepareInput),
+    ...(resolvedArchivedRequests.length > 0 ? {
+      archivedRequest: resolvedArchivedRequests[0],
+      archivedRequests: Object.freeze([...resolvedArchivedRequests]),
+    } : {}),
+    ...(archivedSchema ? { archivedSchema } : {}),
+    ...(resolvedArchivedSchemaObjects.length > 0 ? {
+      archivedSchemas: Object.freeze(resolvedArchivedSchemaObjects),
+    } : {}),
+    ...(typeof upcastV1ToV2 === 'function' ? { upcastV1ToV2 } : {}),
+    parseResult,
+    schema,
   };
 }

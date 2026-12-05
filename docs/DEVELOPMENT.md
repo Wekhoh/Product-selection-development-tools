@@ -36,7 +36,7 @@ Switching from Grill Me to Grill with Docs continues the same decision history. 
 
 STATE owns the current plan, task status, dependencies, blockers, validation evidence and exact next step. When implementation can be broken into complete end-to-end tasks, add the necessary detail and links there; introduce issue records only for concrete tasks, without a second independently maintained TODO/PLAN/status board. Domain modeling uses GLOSSARY and the existing decision record. A separate ADR is appropriate for a real consequential architectural tradeoff, not every term or routine choice.
 
-Before resuming after context loss or a handoff, read STATE, inspect the current checkout, then read the requirement/decision/spec sections governing the next task. Preserve settled and withdrawn decisions; ask again only for a new conflict or a genuine remaining choice. At a milestone, update the records and actual acceptance evidence. This is a recovery procedure, not a claim that file presence guarantees automatic context loading.
+When resuming after context loss or a handoff, follow [AGENTS.md](../AGENTS.md) to determine what to read. Inspect the current checkout and verify the next step against the relevant sections of the requirements, decisions, and specifications. Preserve settled and withdrawn decisions; ask again only for a new conflict or a genuine remaining choice. At a milestone, update the records and actual acceptance evidence. This is a recovery procedure, not a claim that file presence guarantees automatic context loading.
 
 During execution, use those same governing sections before each consequential stage, not only at handoff. At a milestone, record the adopted decision, what the run actually did, any deviation and its reason, and the evidence needed to close the gap in STATE or its linked private run record. Surface consequential counterevidence and overlooked alternatives proactively; distinguish a proposed improvement from an adopted rule. Do not silently replace a settled business rule or create a second checklist that drifts from the owning records. Routine conforming tool calls need no repetitive documentation entry.
 
@@ -121,41 +121,69 @@ Keep STATE as the single maintained task/recovery record. Use existing repositor
 
 Use the relevant frontend/design workflow for usability and visual acceptance, and current official documentation for changing platform capabilities. Skills guide the work; their templates do not turn proposals, prototypes or passing tests into owner decisions or business results.
 
-## Adversarial review steering, 1-Round GPT Review, Zero-Edit Owner Approval Gate & UI preview conventions
+## `GPT-6.2 Astra` (`Codex CLI`) collaboration, 3-mode prompting standard, coding style `(a)–(d)` & Zero-Edit Owner Approval Gate
 
-- **1-Round GPT Review System (`GPT-6.2 Astra` via local subscription `Codex CLI`, `$0` API spend):**
-  - **Runtime defaults:** Every fresh-context `codex exec` review runs `-m gpt-6.2-astra -c model_reasoning_effort="max" -c service_tier="default"` at **normal/default speed** (explicitly overriding any host `~/.codex/config.toml` `ultrafast` setting per `2026-11-26 21:12 +08:00` owner override unless re-enabled later, `$0` API spend), retaining **full project context**, `web_search="live"`, and **read-only full-repo inspection permission** (passing direct raw file/log/transcript paths without second-hand compression).
-  - **Strict 1-Round Hard Cap (ALL GPT reviews):** Every GPT review — whether focused single-PR Standards + Spec dual-axis review (**mandatory** for non-exempt PRs touching **private-data handling or redaction**, **OpenAI spending / budget ledgers**, **request recovery**, or **core economics / scoring / gate logic**) or full-scope holistic audit (e.g., M6 closeout review after Step 1 & Step 2 complete) — is **strictly capped at 1 round max** (no follow-up GPT re-reviews or multi-round retries).
-  - **Primary-source pack, empirical reproduction bar & zero-findings permission:** Checkpoint/closeout audits MUST pass the **full primary-source pack** (raw conversation transcripts when auditing cross-turn closures, `.local/state/OWNER-OPERATING-NOTES.md`, `.local/state/CANDIDATE-PROGRESS.md`, raw `openai-outputs/`, execution scripts, raw test logs, and rendered HTML/JSON artifacts — never second-hand summaries). Apply Poteto's `/interrogate` empirical reproduction bar: every reported finding must be verified directly against code or artifacts with a concrete reproduction input/command; drop unverified style opinions and hypothetical risks. **`0` genuine issues is explicitly a valid passing result**, and checkpoint audits focus on **new cards and recently changed code** rather than re-litigating settled archival design. Maintain **bidirectional independent thinking**: challenge both GPT findings and owner assumptions with primary evidence whenever real-world ROI or business facts disagree, filtering every finding through real-world seller materiality.
-  - **Exemptions:** Pure docs/hygiene-only PRs and owner-approved slimming PRs are **exempt** from external GPT review (covered by offline `node --test` + verification wave), with the final 1-round full-scope GPT review running in M6 after Step 1 & Step 2 complete.
-- **GPT-6.2 Astra Review Prompt Template (SSOT, copy-pasteable):**
-  Use the standard **"目标 + 验收标准 + 两条边界"** structure for ALL GPT reviews (never include nitpick-inducing checklists or GPT pre-labeling):
+Aligned to the official OpenAI `Using GPT-6.2` and `Prompting GPT-6.2 in Codex` guides (2026-12-04). Gemini acts as Principal Lead (authoring clear, colleague-style prompts for `GPT-6.2 Astra`, running signed-in Chrome/MCP operations, verifying integration, and reporting to `主人`), while `Codex CLI` executes code slices, 1-round reviews, and architecture explorations at `$0` API spend:
 
-  ```text
-  【目标】
-  请以“单人本地亚马逊美站 FBA 选品工具”的第一性原理，对本 PR（Issue #<id> / 分支 <branch> / commit <sha>）或当前里程碑成果做 Standards + Spec 独立审查（仅此 1 轮；里程碑复核聚焦本次新卡与近期改动代码，不重复翻案已归档定论）。
-  请直接读取以下一手原始材料与 diff（保留完整项目背景与全仓只读核查权限，禁止依赖二手摘要）：
-  - 当前阶段、原始需求与原始对话记录：<current stage / milestone, ORIGINAL_REQUEST.md or raw transcript path(s)>
-  - 规格、阈值与本地运行习惯：docs/SPEC.md、AGENTS.md、src/business-thresholds.mjs、.local/state/OWNER-OPERATING-NOTES.md、.local/state/CANDIDATE-PROGRESS.md
-  - 本次改动文件与执行脚本：<exact changed file paths, execution scripts, or full repo scope>
-  - 真实产物、原始调用输出与验证日志：<raw openai-outputs/ dir, rendered result.json/index.html, raw `node --test` output or reproducible command>
+- **Runtime defaults & subagent permission:** Every `codex exec` call runs `-m gpt-6.2-astra -c model_reasoning_effort="max" -c service_tier="default" -c web_search="live"` (normal/default speed per owner override, stripping `OPENAI_*` and `CODEX_API_KEY` for `$0` API spend). Because `max` (`Ultra`) natively enables Codex to delegate independent sub-slices, prompts explicitly permit spawning subagents on parallel modules while avoiding CPU/memory oversubscription and cleaning up temporary files and background processes before exit.
+- **Authority priority hierarchy (resolving doc/test conflicts):**
+  1. **Immutable safety & business-math red lines:** [SPEC.md](SPEC.md) 4 hard kill lines, 2027 FBA/Kaiqi schedules (`src/rates/`), 21-item `r59` scoring, `src/business-thresholds.mjs` cutoffs, `$200/month` realized spend ceiling + `max_retries = 0` + PII/secret redaction, and zero unapproved store/ad writes or 1688 messages.
+  2. **`主人`'s current explicit instruction:** Supersedes prior internal module boundaries, compatibility wrappers, and obsolete over-defensive mock tests when `主人` authorizes refactoring or slimming.
+  3. **Prior engineering conventions & legacy test scaffolding.**
+- **Official `GPT-6.2` coding rules `(a)–(d)` & self-contained output:**
+  - `(a)` Reuse canonical repository logic and preserve caller-relied behavior outside the authorized change scope;
+  - `(b)` Skip redundant tests unless locking a real missed regression or public contract seam;
+  - `(c)` **Readable code over `code-golfing`:** never shorten variable names, cram nested ternaries onto one line, or trade clarity for fewer lines — code reduction comes strictly from retiring duplicate subsystems, shallow wrappers, and non-existent single-person threat theater;
+  - `(d)` Avoid unnecessary shallow wrapper/helper indirection;
+  - Write **self-contained final outputs** (lead with conclusions and concrete impact, keep related details together, and strip internal reasoning or subagent shorthand).
+- **Strict 1-Round GPT Review Hard Cap & Exemptions:** Every GPT review is **strictly capped at 1 round max** (mandatory on non-exempt changes touching private-data/PII redaction, OpenAI spending/budget ledgers, request recovery, or core economics/scoring/gates; pure docs/hygiene-only PRs and owner-approved slimming PRs are exempt and covered by offline `node --test` + verification). **`0` genuine issues is a valid passing result.**
+- **Three standard `GPT-6.2 Astra` prompt templates (SSOT):**
 
-  【验收标准】
-  1. 真实缺陷拦截与实跑复现门槛（BLOCKER / `/interrogate`）：仅报告经代码/产物直接核实并可复现的真实业务缺陷（资金/毛利算错、误杀蓝海、漏拦 IP/侵权冲突、真实外部 API 载荷崩溃、未确认业务阈值硬编码、或 PII/密钥/原评论泄露）。未复现的风格偏好、假想担忧一律丢弃；若核查后确无真实缺陷，**“0 条真问题直接通过”是完全合格的结论**，严禁为凑意见强行挑刺。
-  2. 单人本地工具与现实重要性过滤（必须跳过非本地单人工具假想威胁）：明确跳过进程内 JS 原型篡改（in-process prototype/Proxy tampering）、本地磁盘 symlink/hardlink 攻击、多租户 RBAC 鉴权、分布式锁、SSRF 过度防护、或重复平台 $200 硬上限的核弹级额度锁；双向独立思考，若发现既有假设与真实 ROI/市场事实冲突也直接摆证据指出，禁止建议堆砌防御性代码。
-  3. 极简输出格式（严禁 GPT 预先替主人贴裁决标签）：每条发现仅输出 **`位置（文件:行号） + 最小复现输入/命令 + 1 句真实业务影响`**（location + repro input + 1-sentence real-world business impact），严禁预先输出任何裁决标签或长篇改造方案。
+  1. **Execution Mode (`执行写码 / 拔病根重构` — `-m gpt-6.2-astra -c model_reasoning_effort="max" -c service_tier="default"`):**
+     ```text
+     【本次任务与主人授权】
+     <直接说明要达成的业务/架构目标；若主人已授权清理旧兼容壳、重复入口或过度防御旧测试，在此第一行明确声明其优先级高于旧测试>
 
-  【两条边界】
-  1. 严禁修改主工作区任何文件或 SQLite 账本（`.local/state/selection.sqlite` 等仅只读）。
-  2. 严禁执行任何亚马逊店铺/广告真实写操作；全程走本地订阅 `Codex CLI`（`service_tier="default"`、`max` 推理、`web_search="live"`），保持 `$0` 付费 API 消耗。
-  ```
+     【验收标尺（What we will check）】
+     1. 业务与算账等价：`src/business-thresholds.mjs`、2027 FBA/凯琦费率与 21 项评分结果零漂移（冻结 `r57` 与历史真卡回放一致）；禁改 `.local/state/selection.sqlite` 真实账本，禁触碰亚马逊店铺/广告写接口。
+     2. 编码准则 `(a)–(d)`：优先复用并收拢仓内唯一入口；保持代码清晰易读，严禁靠压缩单行表达式（code-golfing）或增加浅层包装层凑简洁；仅针对真实回归边界补齐先红后绿测试。
+
+     【推进授权】
+     在任务范围内自行做合理、可逆的工程决策并写明假设（互不干扰的独立切片可按需启用子代理并行，注意控制本机测试并发），一路推进直到调用方迁移与 `node --test` 验证全绿闭环；收尾前关停自启后台进程、清理临时文件，并输出一份脱去内部推理黑话、完全自包含的中文简报。
+     ```
+
+  2. **Review Mode (`独立审查 · 1 轮封顶` — fresh-context read-only `codex exec`):**
+     ```text
+     【审查背景与一手材料】
+     本仓库是单人本地运行的美亚 FBA 选品工具。请结合 `docs/SPEC.md`、`src/business-thresholds.mjs` 与以下一手材料（`<diff / 改动文件 / 真实产物路径>`），对本次改动做唯一 1 轮 Standards + Spec 独立审查（可按需启用子代理分头核查）。
+
+     【验收关注点】
+     顺着可疑线索深挖到底并与竞争性解释交叉印证，只报告经代码或最小输入实跑证实、会真实影响选品结果的缺陷（算错费用/毛利、误杀达标好品、漏放禁售/侵权、真实接口载荷报错、未确认业务阈值硬编码、或泄露密钥/买家隐私）。单人本机不存在的多租户 RBAC、进程内原型篡改、磁盘 symlink/hardlink 或重复平台 $200 硬上限的假想防御一律忽略；若核查确无真缺陷，直接给出“0 条真问题通过”。
+
+     【只读边界与自包含输出】
+     1. 全程只读（严禁修改主工作区文件或 `.local/state/selection.sqlite` 账本，严禁任何店铺/广告写操作，走本地订阅 `$0` API 费，结束前清理临时探针文件）。
+     2. 最终报告须完全自包含（隐去内部推理简称，不预先替主人贴准驳标签）：每条真问题写清 `文件:行号`、`最小复现输入/命令`、以及 `对选品或算账的实际影响与根因位置`。
+     ```
+
+  3. **Brainstorming & Architecture Mode (`头脑风暴 / 架构重审` — `-c model_reasoning_effort="max"` + parallel subagents):**
+     ```text
+     【探索课题】
+     <原汁原味附上主人的开放性设想与目标>
+
+     【思考空间与区分边界】
+     请跳出仓库过往的渐进修补惯性，从第一性原理重新审视方案（可按需启用子代理分头深挖实测）：
+     - 不可动真约束：单机本地 SQLite + 零第三方 npm 依赖、代码算死账与大模型做语义/视觉判断分工、以及 `docs/SPEC.md` 核心商业逻辑。
+     - 可推翻历史包袱：现有模块切分、历史遗留编排层、过度防御壳、以及旧测试对内部实现细节的耦合均可重构或退役。
+
+     【交付标准】
+     对关键方向对比至少两种竞争性方案，用实测数据（真实耗时、行数构成、依赖调用链）说话，诚实区分“哪些可直接达成、哪些受外部物理墙限制及真实上限”，给出分步落地蓝图。最终报告须重点前置、完全自包含、直白易懂。
+     ```
 
 - **Highest engineering discipline — Zero-Edit Owner Two-Bucket Approval Gate (no maintainer/agent bypass):** After ANY `GPT-6.2` review returns, the primary agent MUST perform **strictly ZERO code edits (even for routine engineering findings — no maintainer or agent bypass)** until it presents a plain, concise Simplified Chinese two-bucket summary (`大白话`, avoiding programmer jargon) to `主人` and receives `主人`'s explicit approval on which items to edit:
-  1. **`桶 A: 真问题·建议修`** — genuinely miscalculates money/margin, falsely kills blue oceans, misses IP/counterfeit conflicts, crashes on real provider payload shapes, or leaks PII/secrets -> explain in 1 plain Chinese sentence what breaks for the seller; edit ONLY after `主人` approves.
+  1. **`桶 A: 真问题·建议修`** — genuinely miscalculates money/margin, falsely kills blue oceans, misses IP/counterfeit conflicts, crashes on real provider payload shapes, or leaks PII/secrets -> explain clearly what breaks for the seller; edit ONLY after `主人` approves.
   2. **`桶 B: 过度防御·建议驳回`** — extreme hypothetical absent from a single-person local tool (in-process prototype tampering, symlink/hardlink attacks, multi-tenant RBAC, imaginary local attackers, nuclear local settlement locks duplicating platform `Auto-recharge OFF` + `$200` hard cap, heavy front-end attribution engines, or redundant tests) -> explain in plain Chinese why it does not apply to a single-person local workflow; add **zero** defensive lines unless `主人` explicitly directs otherwise.
-  - Enforce a strict **1-round hard ceiling** on all GPT reviews across the project.
-- **Global check first & sustained disciplined slimming:** Never halt delivery for a full-repo rewrite, and never impose arbitrary "delete X% lines" quotas. Instead, track verified over-defensive bloat (such as abolished lock/tamper/hardlink layers in `src/openai/` and monolithic command routing in `src/phase2-cli.mjs`) on the cleanup roadmap, verify all real callers and test dependencies before removing dead code, and keep core business behavior and `node --test` 100% green.
-- **Curatorial Studio (`01 视觉策展室`) UI invariants & local preview:** Future HTML report or workbench updates must preserve the anti-AI-slop editorial aesthetic (`0` Impeccable warnings), unboxed typographic navigation (zero pill-box tag clutter), and high-contrast CJK ink legibility (`--ink-2: #1c1d22`, `--muted: #383a42`, `>= 11:1` contrast, body weight `>= 460`). Never hand the owner a bare local `.html` file path to click in chat (which opens raw HTML source in the editor); always serve and link a rendered `http://127.0.0.1:<port>/...` local preview URL with refresh instructions.
+- **Architectural slimming without `code-golfing`:** Retire verified over-defensive bloat, duplicate calculators, and shallow pass-through layers cleanly when touched or authorized by `主人` (verifying callers and keeping core business behavior and `node --test` 100% green), never compressing readable code into unreadable one-liners.
+- **Curatorial Studio (`01 视觉策展室`) UI invariants & local preview:** Future HTML report or workbench updates must preserve the anti-AI-slop editorial aesthetic (`0` Impeccable warnings), unboxed typographic navigation (zero pill-box tag clutter), and high-contrast CJK ink legibility (`--ink-2: #1c1d22`, `--muted: #383a42`, `>= 11:1` contrast, body weight `>= 460`). Never hand the owner a bare local `.html` file path to click in chat; always serve and link a rendered `http://127.0.0.1:<port>/...` local preview URL.
 
 ## Long-term maintainability, test pragmatism & periodic signal-vs-noise hygiene
 
@@ -196,10 +224,12 @@ Prevent defect classes structurally rather than accumulating prose reminders (th
 | Frozen historical archive immutability | `test/repo-hygiene-ratchet.test.mjs` (Rule 3) | Exact 22-file SHA-256 + byte-length manifest for `docs/archive/` |
 | Domain-organized tests (no fragmented chronicle suites) | `test/repo-hygiene-ratchet.test.mjs` (Rule 4) | `CHRONICLE_TEST_ALLOWLIST` empty (`0` allowlisted files) recursively across `test/` (forbids `issue-*`, `batch-*`, `stage*`, `r59-*`) |
 | Single-source core utilities & email PII redaction regexes | `test/repo-hygiene-ratchet.test.mjs` (Rule 5) | `0` duplicate utility declarations outside `src/utils/` (plus `assertNonemptyString` in `src/contracts.mjs`) and `0` duplicate email regexes outside `src/contracts.mjs` |
-| 1-round GPT review cap, Zero-Edit Owner Two-Bucket Approval Gate (`桶 A` / `桶 B`), and SSOT prompt governance | `test/repo-hygiene-ratchet.test.mjs` (Rule 6) | Single-source Rule-to-Enforcer table + `"目标 + 验收标准 + 两条边界"` template in `docs/DEVELOPMENT.md`; blocks retired multi-round or freeform nitpick prompts across governance docs |
+| 1-round GPT review cap, Zero-Edit Owner Two-Bucket Approval Gate (`桶 A` / `桶 B`), 3-mode `GPT-6.2 Astra` prompting, and anti-`code-golfing` rule | `test/repo-hygiene-ratchet.test.mjs` (Rule 6) | Single-source Rule-to-Enforcer table + `Execution / Review / Brainstorming` `GPT-6.2` templates in `docs/DEVELOPMENT.md`; blocks retired multi-round, 1-sentence gag, or anti-slimming patterns across governance docs |
 | Single-card adjudication across single-product, daily-batch, interrupted/resumed selection-agent-loop and report export | `test/card-adjudication.test.mjs` (Rule 7 replacement) | Compare receipt-backed eligibility, total and core-85 scores, margin interval and target leaf. Dedicated script placement checks still restrict tracked scripts to standard directories. |
 | Zero stale `src/`, `test/`, `scripts/` file references in active docs | `test/repo-hygiene-ratchet.test.mjs` (Rule 8) | Scans root `.md` + `docs/**/*.md` (excluding `docs/archive/**`) without false-positiving on historical/planned `docs/` names |
 | Complete Simplified Chinese translation coverage for screening condition states | `test/repo-hygiene-ratchet.test.mjs` (Rule 9) | Verifies `src/report.mjs` `STATES` covers every screening condition `status` emitted by `src/scoring.mjs` |
+| Strict 5-layer DAG (`L5 -> L4 -> L3 -> L2 -> L1`) & zero Layer-1 I/O | `test/repo-hygiene-ratchet.test.mjs` (Rule 10) | Lexical multi-line & dynamic-import scanner enforcing `src/` layer boundaries and pure deterministic Layer-1 math/rate modules |
+| Zero retired semantic wordlists or brittle phrasing-veto regexes in `src/` | `test/repo-hygiene-ratchet.test.mjs` (Rule 11) | Blocks reintroduction of retired keyword/stemmer/regex semantic classifiers delegated to structured `v2` LLM contracts |
 
 ### 2. Deterministic Code vs. LLM Semantic Boundary & No-Shadow-Script Rule
 
@@ -222,13 +252,12 @@ Prevent defect classes structurally rather than accumulating prose reminders (th
 - **Behavioural gates at maintained module boundaries.** Four entry points must yield the same decision from the same raw observations. The former twelve per-file line limits are retired. Keep independent debt, archive, script-placement and documentation checks.
   - Orchestration calls the canonical fee, margin, price-band, ingest and scoring modules. Remove parallel calculations, field mapping and scenario-rebuilding glue as touched. Reuse the canonical calculator and assembler.
   - **Replace, don't layer.** Apply the Deep-Module Deletion Test. Remove superseded branches, forwarding wrappers and obsolete shallow tests in the same PR. Report what was removed and what was added, with deleted, added and net line counts.
-  - After Slice 3 stabilizes, measure and pin shrink-only ceilings for `src/openai/workflow-tasks.mjs`, `src/openai/codex-runner.mjs`, `src/raw-ingest.mjs`, `src/phase2-cli.mjs` and `src/live-assembly.mjs`.
 - **Anti-relaxation / anti-cheating rule (`cookout` ADR 0109 / ADR 0021):** Never tamper with audit conclusions or SQLite ledgers; and never raise a ratchet ceiling, weaken a guard or assertion, skip a failing test, or introduce third-party npm dependencies (preserving zero-dependency Node.js 24 ESM) without an explicit `Merge Danger` declaration and explicit owner approval.
 - **Environment-upgrading `retro`:** Every stage `retro` MUST land `>= 1` concrete structural, guard, ratchet, or template upgrade eliminating an observed defect class — or explicitly sign off `"0 recurring defect classes"` with verification evidence. Do not reduce `retro` to a routine `STATE.md` entry.
 - **Dated + commit-SHA anchors in [STATE.md](STATE.md):** Record milestones using dates plus commit SHAs / Git tags rather than brittle prose architecture snapshots or volatile manual test-count totals that rot across PRs.
 - **Cost-of-error Plan-vs-Prototype split:** Use Matt's living [SPEC.md](SPEC.md) + `src/business-thresholds.mjs` + vertical slices for hard-to-reverse domains (money, fees, freight, margin, scoring, compliance, spending limits); use Poteto's throwaway prototype-first loop for low-cost reversible surfaces (Chinese HTML UI redesigns, unfamiliar external APIs) before freezing specs.
 - **Pragmatic TDD & comment hygiene:** Apply strict Red->Green TDD on deterministic core seams (economics, scoring, state machines, queue/recovery); rely on redacted real-model fixtures and real rendered-artifact checks for LLM parsing, browser flows, and HTML output (rejecting brittle mock-heavy tests). Purge workaround/excuse comments by fixing root causes while retaining concise policy/year provenance comments (e.g., 2027 FBA rules and confirmed threshold sources).
-- **Smart-Zone stage continuity:** Prefer continuing within the active session (`Continue`) while inside the context Smart Zone (~`<125k–150k` tokens) to keep firsthand evidence intact; treat `/handoff` as cross-tool/session portability only; always spawn a fresh clean context for independent reviews, closeout audits, and focused refactors.
+- **Smart-Zone stage continuity:** Prefer continuing within the active session (`Continue`) while inside the context Smart Zone (~`<125k–150k` tokens) to keep firsthand evidence intact. Use `/handoff` only when moving between tools or sessions. Keep focused refactors in the current session by default. Always start a fresh context for independent reviews and closeout audits.
 - **2026-11 Superseded Anti-Patterns (Skip List):**
   - Heavy upfront multi-stage Markdown planning walls (`write-a-prd`, speculative architecture specs) and `/init` directory-tree dumps pasted into `AGENTS.md`.
   - Unattended autonomous agent factories or custom shell orchestrators (`noodle`, `/ralph-loop`, `sandcastle`, `software-factory`, Slack bots) — mismatched to a single-person seller operating under a `$200/month` cap with manual sample sign-off.

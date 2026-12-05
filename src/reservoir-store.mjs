@@ -5,7 +5,7 @@ import { assertNoRawPii, assertNonemptyString, containsRawEmail, containsSecretT
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { reservoirPhysicalIdentity, sameSpecification } from './candidate-specification.mjs';
 import { PROMOTION_TRACKS } from './discovery-channels.mjs';
-import { validEvidenceDate } from './observations.mjs';
+import { toUsSiteCalendarDate, validEvidenceDate } from './observations.mjs';
 import { assertPlainObject, canonicalJson, nonemptyStr, sha256Hex } from './utils/objects.mjs';
 
 const TERMINAL = new Set(['gate1a_rejected', 'gate1b_rejected', 'excluded', 'deferred', 'private_mold_reserved']);
@@ -213,7 +213,18 @@ export class ReservoirStore {
     if (!this.store._tableColumns('selection_runs').has('dispatch_frozen')) {
       this.store.db.exec('ALTER TABLE selection_runs ADD COLUMN dispatch_frozen INTEGER NOT NULL DEFAULT 0');
     }
-    this.store.db.exec('CREATE INDEX IF NOT EXISTS idx_reservoir_claim_owner ON reservoir_items(claim_batch_id,claim_sequence)');
+    this.store.db.exec(`
+      UPDATE selection_runs
+      SET dispatch_frozen = 1
+      WHERE dispatch_frozen = 0
+        AND (delivery_json IS NOT NULL OR status IN ('complete', 'owner_stopped', 'sources_exhausted', 'max_waves'));
+      INSERT INTO surface_pause_state(surface_id, status, paused_form_id, pause_reason, updated_at)
+      SELECT '1688', 'CAPTCHA_PAUSED', paused_form_id, pause_reason, updated_at
+      FROM queue_state
+      WHERE queue_name = 'gate1b_1688_queue' AND status = 'CAPTCHA_PAUSED'
+      ON CONFLICT(surface_id) DO NOTHING;
+      CREATE INDEX IF NOT EXISTS idx_reservoir_claim_owner ON reservoir_items(claim_batch_id,claim_sequence);
+    `);
   }
 
   productExclusionReason(formId) {
@@ -473,17 +484,25 @@ export class ReservoirStore {
   }
 
   getActivePause(queue = this.store.getQueueState('gate1b_1688_queue')) {
-    if (queue?.status === 'CAPTCHA_PAUSED') return queue;
-    return this.store.db.prepare("SELECT * FROM surface_pause_state WHERE status <> 'active' ORDER BY updated_at, surface_id LIMIT 1").get() ?? null;
+    const surfacePause = this.store.db.prepare(
+      "SELECT * FROM surface_pause_state WHERE status <> 'active' ORDER BY updated_at, surface_id LIMIT 1",
+    ).get() ?? null;
+    if (queue?.status === 'CAPTCHA_PAUSED') {
+      return { surface_id: '1688', ...surfacePause, ...queue };
+    }
+    return surfacePause;
   }
 
   selectNextStoreBatch({
     limit = BUSINESS_THRESHOLDS.default_qualifying_card_limit, pendingPool = false, includeShown = false,
-    asOfDate = this.store._now().slice(0, 10),
+    asOfDate = toUsSiteCalendarDate(this.store._now()) ?? this.store._now().slice(0, 10),
   } = {}) {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError('limit must be a positive integer >= 1.');
     if (pendingPool && includeShown) throw new TypeError('pendingPool and includeShown cannot both be true.');
-    const day = String(asOfDate ?? this.store._now()).slice(0, 10);
+    const fallbackNow = this.store._now();
+    const day = asOfDate != null
+      ? String(asOfDate).slice(0, 10)
+      : (toUsSiteCalendarDate(fallbackNow) ?? String(fallbackNow).slice(0, 10));
     if (!validEvidenceDate(day)) throw new TypeError('asOfDate must be a valid calendar date (YYYY-MM-DD).');
 
     const db = this.store.db;

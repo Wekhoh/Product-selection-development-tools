@@ -40,12 +40,24 @@ export function deepFreeze(value, seen = new WeakSet()) {
 }
 
 export function canonicalJson(value) {
+  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') {
+    throw new TypeError(`canonicalJson cannot serialize ${typeof value}.`);
+  }
   if (typeof value === 'bigint') return JSON.stringify(value.toString());
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new TypeError(`canonicalJson requires finite numbers (got ${value}).`);
+    }
+    return Object.is(value, -0) ? '0' : JSON.stringify(value);
+  }
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
     return `[${value.map(v => (v === undefined ? 'null' : canonicalJson(v))).join(',')}]`;
+  }
+  if (!isPlainObject(value)) {
+    throw new TypeError(`canonicalJson requires plain JSON objects (got ${Object.prototype.toString.call(value)}).`);
   }
   const keys = Object.keys(value)
     .filter(k => value[k] !== undefined)

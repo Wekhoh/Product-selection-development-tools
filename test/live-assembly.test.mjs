@@ -1181,3 +1181,229 @@ test('hand-entered margins cannot authorize paid Step 5', () => {
   });
   assert.equal(result.eligible_for_paid_openai, false);
 });
+
+test('per-right aggregation never lets a low-risk USD design patent wipe out an active US utility patent conflict, and 1-3 seller >=$45 surfaces Stage-2 oligopoly warning', async () => {
+  const { resolveStage1QualitativeJudgments } = await import('../src/raw-ingest.mjs');
+  // 1) Low-risk USD design comparison + active US utility patent citation -> stays proven_conflict (anchor 0, NEVER 3/3!)
+  const mixedRights = resolveStage1QualitativeJudgments({
+    evidence: ['ev-rights'],
+    rights_prescreen: {
+      specific_design_rights: {
+        status: 'proven_conflict',
+        prescreen_completed: true,
+        registry_unavailable: false,
+        summary: '同时检索到一项不相似外观专利与一项有效发明专利结构冲突。',
+        citations: [
+          { right_type: 'us_design_patent', jurisdiction: 'US', identifier: 'USD999888S1', title: 'Ornamental Tray', url: 'https://patents.google.com/patent/USD999888S1/en', applies_to_target_spec: true, legal_status: 'active' },
+          { right_type: 'us_utility_patent', jurisdiction: 'US', identifier: 'US10993532B2', title: 'Locking Cam Mechanism', url: 'https://patents.google.com/patent/US10993532B2/en', applies_to_target_spec: true, legal_status: 'active' },
+        ],
+      },
+      trademark_conflicts: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, summary: '无冲突。', citations: [] },
+      applicable_public_requirements: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, frameworks_checked: ['CPSC'], summary: '无强制认证。', citations: [] },
+    },
+    patent_visual_comparisons: [
+      { patent_id: 'USD999888S1', patent_legal_status: 'active', verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false, view_gaps: [] },
+    ],
+  });
+  assert.equal(mixedRights.judgments.specific_design_rights.anchor, 0);
+  assert.equal(mixedRights.judgments.specific_design_rights.proven_conflict, true);
+
+  // 2) Clean public rights with 1-3 sellers and >= $45 reference price emits Stage-2 oligopoly patent warning tag
+  const oligopolyClean = resolveStage1QualitativeJudgments({
+    evidence: ['ev-clean'],
+    market_seller_count: 2,
+    reference_price_usd: 49.99,
+    rights_prescreen: {
+      specific_design_rights: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, summary: '初查无命中。', citations: [] },
+      trademark_conflicts: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, summary: '无冲突。', citations: [] },
+      applicable_public_requirements: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, frameworks_checked: ['CPSC'], summary: '正常。', citations: [] },
+    },
+  });
+  assert.equal(oligopolyClean.judgments.specific_design_rights.anchor, 3);
+  assert.ok(oligopolyClean.objective_tags.includes('寡头高利·二阶段专利预警'));
+});
+
+test('Astra #4, #6, #8, #9, #13, #14: tiered referral calibration, file-quote settlement readback, foreign/URL patent guards, wood surcharge crossing, and rigid bare-product trim guard', async () => {
+  const { resolveStage1QualitativeJudgments, ingestTrialSpecification } = await import('../src/raw-ingest.mjs');
+  const { parseRightsPreScreenResult } = await import('../src/openai/workflow-tasks.mjs');
+  const { normalizeCanonical1688QuoteInput } = await import('../src/live-assembly.mjs');
+  const { applySelectionHold } = await import('../src/selection-holds.mjs');
+  const { scoreCandidate } = await import('../src/scoring.mjs');
+  const { observedFactoryPrice } = await import('./helpers/card-receipts.mjs');
+
+  // #8: Foreign EP1234567B1 patent citation alongside missing-drawing USD1081148S1 must NOT hard-eliminate US candidate
+  const epPlusUsd = resolveStage1QualitativeJudgments({
+    evidence: ['ev-ep-usd'],
+    rights_prescreen: {
+      specific_design_rights: {
+        status: 'proven_conflict',
+        prescreen_completed: true,
+        registry_unavailable: false,
+        summary: 'Found USD1081148S1 and EP1234567B1.',
+        citations: [
+          { right_type: 'us_design_patent', jurisdiction: 'US', identifier: 'USD1081148S1', title: 'Tray', url: 'https://patents.google.com/patent/USD1081148S1/en', applies_to_target_spec: true, legal_status: 'active' },
+          { right_type: 'us_utility_patent', jurisdiction: 'other', identifier: 'EP1234567B1', title: 'European Patent', url: 'https://patents.google.com/patent/EP1234567B1/en', applies_to_target_spec: true, legal_status: 'active' },
+        ],
+      },
+      trademark_conflicts: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, summary: 'Clean.', citations: [] },
+      applicable_public_requirements: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, frameworks_checked: ['CPSC'], summary: 'Clean.', citations: [] },
+    },
+  });
+  assert.notEqual(epPlusUsd.judgments.specific_design_rights.proven_conflict, true);
+  assert.equal(epPlusUsd.judgments.specific_design_rights.anchor, null);
+
+  // #9: v1 rights citation with identifier=null and USD1081148S1 in URL upcasts as us_design_patent (pending drawings, NOT utility hard-kill)
+  const parsedUrlUsd = parseRightsPreScreenResult({
+    output_text: JSON.stringify({
+      schema_version: 1,
+      contract: 'RightsAndCompliancePreScreener',
+      specific_design_rights: {
+        status: 'proven_conflict',
+        prescreen_completed: true,
+        registry_unavailable: false,
+        summary: 'Matched USD1081148S1 via URL.',
+        citations: [{
+          title: 'US Design Patent',
+          url: 'https://patents.google.com/patent/USD1081148S1/en',
+          identifier: null,
+          applies_to_target_spec: true,
+          legal_status: 'active',
+        }],
+      },
+      trademark_conflicts: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, summary: 'Clean.', citations: [] },
+      applicable_public_requirements: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, frameworks_checked: ['CPSC'], summary: 'Clean.', citations: [] },
+      trade_duty_alerts: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, summary: 'Clean.', citations: [] },
+      disclaimer: '本结论仅为公开信息初步排查提示，不构成最终法律放行或正式法律意见。',
+    }),
+  });
+  const urlUsdJudg = resolveStage1QualitativeJudgments({
+    evidence: ['ev-url-usd'],
+    rights_prescreen: parsedUrlUsd.output,
+  });
+  assert.notEqual(urlUsdJudg.judgments.specific_design_rights.proven_conflict, true);
+  assert.equal(urlUsdJudg.judgments.specific_design_rights.anchor, null);
+
+  await withTempDirAsync('astra-4-6-13-14-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      // #6: File-backed 1688 quote with complete settlement ui_readback stays verified (100 sets)
+      const q6Entry = investigation(store, dir, 'file-settlement-quote');
+      const q6Form = store.getCandidateForm('file-settlement-quote');
+      const rawQ6 = structuredClone(q6Entry.quotes_1688[0]);
+      rawQ6.form_id = 'file-settlement-quote';
+      rawQ6.ui_readback = {
+        ...rawQ6.ui_readback,
+        quantity_field_blurred: true,
+        viewport_height_px: 900,
+        regular_goods_cny_total: rawQ6.goods_cny_total,
+        applied_sku_quantities: rawQ6.sku_lines.map(l => ({ sku_id: l.sku_id, ordered_qty: l.ordered_qty })),
+      };
+      const normQ6 = normalizeCanonical1688QuoteInput(rawQ6, { baseDir: dir, form: q6Form });
+      assert.equal(normQ6.quote_status, 'verified', `Expected verified, got ${normQ6.quote_status} (${normQ6.settlement_readback_issue})`);
+      assert.equal(normQ6.actual_complete_sets, 100);
+
+      // #4: Electronics Accessories tiered referral ($200 -> $23 observed, $80 evaluated -> 15% = $12, margin < 30%)
+      const eaEntry = investigation(store, dir, 'elec-acc-80', {
+        formOverrides: { canonical_fee_category: 'Electronics Accessories' },
+        returnRatio: 0.04,
+      });
+      eaEntry.candidate.screening.reference_price_usd.value = 80;
+      eaEntry.quotes_1688[0] = observedFactoryPrice(eaEntry.quotes_1688[0], store.getCandidateForm('elec-acc-80'), dir, 'fac-ea', 260);
+      Object.assign(eaEntry.quotes_1688[0].pkg, { length_in: 10, width_in: 6, height_in: 2, weight_lb: 0.8, unit_weight_lb: 0.8 });
+      const sp200 = {
+        asin: eaEntry.sp_api_calibration_inputs.asin,
+        price_usd: 200,
+        catalogItemRaw: eaEntry.sp_api_calibration_inputs.catalogItemRaw,
+        feesEstimateRaw: makeSpApiFeesEstimate({ asin: eaEntry.sp_api_calibration_inputs.asin, priceUsd: 200, referralUsd: 23, fbaUsd: 5.41 }),
+        restrictionsRaw: { restrictions: [] },
+      };
+      writeFileSync(join(dir, 'elec-acc-80-fees200.json'), JSON.stringify(sp200.feesEstimateRaw));
+      eaEntry.sp_api_calibration_inputs = sp200;
+      eaEntry.raw_receipt_files.push('elec-acc-80-fees200.json');
+      writeFileSync(join(dir, 'keepa-' + sp200.asin + '.json'), JSON.stringify((await import('./helpers/test-fixtures.mjs')).makeDatedKeepaReceipt({
+        asin: sp200.asin, startDate: '2026-08-31', priceUsd: 80,
+      })));
+      eaEntry.demand_pages.pages[0].items[0].price = 80;
+      writeFileSync(join(dir, 'search-page-elec-acc-80.json'), JSON.stringify(eaEntry.demand_pages.pages[0]));
+      const eaPrep = prepareLiveBatch({
+        store,
+        profile: fixtureProfile,
+        specBaseDir: dir,
+        deferReview: true,
+        spec: { batch_id: 'ea-b1', as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: [eaEntry] },
+      });
+      const eaSc80 = eaPrep.boundBatch.candidates[0].economics.scenarios[0];
+      assert.ok(eaSc80.margin.value < 0.30, `Expected Electronics Accessories $80 margin < 0.30 (29.51%), got ${eaSc80.margin.value}`);
+
+      // #13: Unknown wood/magnet status with 30.07% base / 29.70% surcharge flags wood_or_magnet_sensitivity_crosses_30pct
+      const wmEntry = investigation(store, dir, 'wood-unknown-cross', {
+        formOverrides: { contains_wood_or_bamboo: undefined, contains_magnet: undefined },
+        returnRatio: 0.03,
+      });
+      wmEntry.physical_spec = { material: 'ABS 仿胡桃木纹' };
+      wmEntry.candidate.screening.reference_price_usd.value = 39.99;
+      wmEntry.demand_pages.pages[0].items[0].price = 39.99;
+      writeFileSync(join(dir, 'search-page-wood-unknown-cross.json'), JSON.stringify(wmEntry.demand_pages.pages[0]));
+      writeFileSync(join(dir, 'keepa-' + wmEntry.sp_api_calibration_inputs.asin + '.json'), JSON.stringify((await import('./helpers/test-fixtures.mjs')).makeDatedKeepaReceipt({
+        asin: wmEntry.sp_api_calibration_inputs.asin, startDate: '2026-08-31', priceUsd: 39.99,
+      })));
+      wmEntry.quotes_1688[0] = observedFactoryPrice(wmEntry.quotes_1688[0], store.getCandidateForm('wood-unknown-cross'), dir, 'fac-wm', 92);
+      wmEntry.quotes_1688[0].fx_cny_per_usd = 7.0;
+      wmEntry.quotes_1688[0].pkg = { length_cm: 20, width_cm: 16, height_cm: 8, unit_weight_kg: 1.0 };
+      const wmPrep = prepareLiveBatch({
+        store,
+        profile: fixtureProfile,
+        specBaseDir: dir,
+        deferReview: true,
+        spec: { batch_id: 'wm-b1', as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: [wmEntry] },
+      });
+      const wmSc = wmPrep.boundBatch.candidates[0].economics.scenarios[0];
+      assert.equal(wmSc.wood_or_magnet_sensitivity_crosses_30pct, true);
+      assert.ok(wmSc.cost_ledger.assumptions.some(a => a.includes('跨 30% 底线须拿样确认')));
+
+      // #14: Rigid flush bare product (416 x 303 x 210 mm) inside 16.5 x 12 x 8.3 in box cannot enter packaging_redesign_shortlist
+      const rgEntry = investigation(store, dir, 'rigid-bare-210mm', {
+        formOverrides: { canonical_fee_category: 'Home and Kitchen', contains_wood_or_bamboo: false, contains_magnet: false },
+        returnRatio: 0.04,
+      });
+      rgEntry.candidate.screening.reference_price_usd.value = 49.99;
+      rgEntry.demand_pages.pages[0].items[0].price = 49.99;
+      writeFileSync(join(dir, 'search-page-rigid-bare-210mm.json'), JSON.stringify(rgEntry.demand_pages.pages[0]));
+      writeFileSync(join(dir, 'keepa-' + rgEntry.sp_api_calibration_inputs.asin + '.json'), JSON.stringify((await import('./helpers/test-fixtures.mjs')).makeDatedKeepaReceipt({
+        asin: rgEntry.sp_api_calibration_inputs.asin, startDate: '2026-08-31', priceUsd: 49.99,
+      })));
+      const rgForm = store.getCandidateForm('rigid-bare-210mm');
+      const rgQ1 = observedFactoryPrice(rgEntry.quotes_1688[0], rgForm, dir, 'fac-rg-1', 40);
+      const rgQ2 = observedFactoryPrice(rgEntry.quotes_1688[0], rgForm, dir, 'fac-rg-2', 40);
+      for (const q of [rgQ1, rgQ2]) {
+        q.pkg = { length_in: 16.5, width_in: 12, height_in: 8.3, unit_weight_lb: 4.2 };
+        q.vision_receipt.receipt.result.output.dimension_weight_findings = {
+          ...q.vision_receipt.receipt.result.output.dimension_weight_findings,
+          bare_product_length_mm: 416,
+          bare_product_width_mm: 303,
+          bare_product_height_mm: 210,
+          packaging_trim_feasibility: 'not_feasible_bare_product_blocks',
+        };
+        q.vision_receipt.receipt = selectionTaskReceipt('1688-vision', q.vision_receipt.input, q.vision_receipt.receipt.result);
+        q.vision_receipt.receipt.receipt.model = 'gpt-6.1-terra';
+        q.vision_receipt.receipt_sha256 = sha256Hex(canonicalJson(q.vision_receipt.receipt));
+      }
+      rgEntry.quotes_1688 = [rgQ1, rgQ2];
+      rgEntry.sp_api_calibration_inputs.price_usd = 49.99;
+      const rgPrep = prepareLiveBatch({
+        store,
+        profile: fixtureProfile,
+        specBaseDir: dir,
+        deferReview: true,
+        spec: { batch_id: 'rg-b1', as_of_date: '2026-11-28', allow_synthetic_ids: true, candidates: [rgEntry] },
+      });
+      const rgCand = rgPrep.boundBatch.candidates[0];
+      const rgScore = scoreCandidate(rgCand, fixtureProfile);
+      applySelectionHold(rgCand, rgScore);
+      assert.notEqual(rgCand.selection_hold, 'packaging_redesign_shortlist');
+      assert.equal(rgCand.packaging_redesign_shortlist, undefined);
+    } finally {
+      store.close();
+    }
+  });
+});

@@ -17,7 +17,6 @@ import {
   lookupBulkyPackagingServiceFee2027,
   validateGuestRevcalReadback,
   computeMatchedPeerMedianPackage,
-  checkMatureBandMarginFeasibility2027,
   estimateGate1A2027,
   solveMinPriceForMargin2027,
 } from '../src/fba-calculator.mjs';
@@ -46,7 +45,7 @@ import {
 } from '../src/openai/workflow-tasks.mjs';
 import { DEFAULT_SYNC_TIMEOUT_MS } from '../src/openai/client.mjs';
 
-test('Seam 1: all 36 official US FBA return thresholds, 2027 Bulky 4 tiers, Guest revcalpublic anti-429 guard, peer median pkg, and $50.00 interior cliff check', () => {
+test('Seam 1: all 36 official US FBA return thresholds, 2027 Bulky 4 tiers, Guest revcalpublic anti-429 guard, and peer median pkg', () => {
   // 1) All 36 official US FBA return categories + common aliases
   const requiredOfficial = {
     '3D Printers': 0.06,
@@ -228,36 +227,6 @@ test('Seam 1: all 36 official US FBA return thresholds, 2027 Bulky 4 tiers, Gues
   assert.equal(peerMedian.median_pkg.unit_weight_lb, 4.2);
   assert.equal(peerMedian.supplier_cliff_crossed, true);
   assert.equal(peerMedian.sample_warning_tag, '拿样必测彩盒压线预警');
-
-  // 5) $50.00 FBA cliff interior feasibility: [$49.99, $50.01] where $49.99 and $50.01 both < 30% but $50.00 >= 30%
-  const cliffBase = {
-    pkg: { length_in: 14, width_in: 10, height_in: 4, unit_weight_lb: 2.0 },
-    fx_cny_per_usd: 7.2,
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-    headhaul_usd: 2.5,
-    collection_rate: 0.005,
-    other_applicable_usd: 0,
-    sales_window: { from: '2027-02-01', through: '2027-09-30' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-15', through: '2027-01-15' },
-  };
-  const capAt50 = estimateGate1A2027({ ...cliffBase, price_usd: 50.00 }).landed_domestic_cap_usd;
-  const capAt4999 = estimateGate1A2027({ ...cliffBase, price_usd: 49.99 }).landed_domestic_cap_usd;
-  const capAt5001 = estimateGate1A2027({ ...cliffBase, price_usd: 50.01 }).landed_domestic_cap_usd;
-  // Pick landed cost strictly below $50.00 cap, but strictly above $49.99 and $50.01 caps!
-  const midLandedUsd = (Math.max(capAt4999, capAt5001) + capAt50) / 2;
-  assert.ok(capAt50 > capAt4999 && capAt50 > capAt5001);
-  const check = checkMatureBandMarginFeasibility2027({
-    ...cliffBase,
-    min_mature_price_usd: 49.99,
-    max_mature_price_usd: 50.01,
-    landed_domestic_usd: midLandedUsd,
-  });
-  assert.equal(check.any_ge_floor, true);
-  assert.equal(check.best_price_usd, 50.00);
 });
 
 test('Seam 2: 3-tier target_child_units, parent sales dedup, category return fallback, Google Trends weekly check, sub-form split, dual price bands, and keyword-primary + social-auxiliary discovery', () => {
@@ -477,10 +446,9 @@ test('Seam 3: Luna triage preserves physical dimensions/weight/coupon, RightsPre
     food_contact: false,
   });
   assert.ok(woodFrameworks.applicable.includes('Lacey_Act'));
-  assert.ok(!woodFrameworks.applicable.includes('EPA'));
-  assert.ok(!woodFrameworks.applicable.includes('FCC'));
-  assert.ok(!woodFrameworks.applicable.includes('DOT_UN38_3'));
-  assert.ok(!woodFrameworks.applicable.includes('UL_ETL'));
+  assert.ok(woodFrameworks.applicable.includes('EPA'));
+  assert.ok(woodFrameworks.applicable.includes('FCC'));
+  assert.deepEqual(woodFrameworks.excluded_irrelevant, []);
 
   const rightsReq = buildRightsPreScreenRequest({
     form_id: 'form-wood-desk-shelf',
@@ -492,7 +460,7 @@ test('Seam 3: Luna triage preserves physical dimensions/weight/coupon, RightsPre
     food_contact: false,
   });
   const devPrompt = rightsReq.input[0].content[0].text;
-  assert.match(devPrompt, /Do NOT waste web searches on excluded irrelevant frameworks.*FCC.*UL_ETL.*DOT_UN38_3/i);
+  assert.match(devPrompt, /freely select every US regulatory framework.*Lacey_Act.*FCC.*DOT_UN38_3/i);
 
   assert.ok(DEFAULT_SYNC_TIMEOUT_MS >= 480_000);
 });
@@ -666,14 +634,15 @@ test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gat
   assert.equal(gtFourYearHole.unique_weeks, 104);
   assert.equal(gtFourYearHole.is_sufficient_multiyear_weekly, false, '4-year gap between 2019 and 2024 blocks must fail continuity check');
 
-  // MEDIUM 2b: Powered "USB WiFi adapter, no battery" AND Chinese "USB 无线网卡，无电池" retain FCC while pruning DOT_UN38_3
+  // MEDIUM 2b: v2 regulatory framework catalog stays complete and unpruned across English and CJK inputs (no brittle negation regex pre-pruning)
   const usbWifiFw = resolveRelevantRegulatoryFrameworks({
     label: 'USB WiFi adapter, no battery',
     buyer_task: 'Connect desktop PC to wireless network via USB',
     materials: 'ABS housing, USB-A plug, no battery',
   });
-  assert.ok(usbWifiFw.applicable.includes('FCC'), 'Powered RF USB WiFi adapter must retain FCC');
-  assert.ok(!usbWifiFw.applicable.includes('DOT_UN38_3'), 'No-battery device prunes lithium battery UN38.3');
+  assert.ok(usbWifiFw.applicable.includes('FCC'));
+  assert.ok(usbWifiFw.applicable.includes('DOT_UN38_3'));
+  assert.deepEqual(usbWifiFw.excluded_irrelevant, []);
 
   const usbWifiCjkFw = resolveRelevantRegulatoryFrameworks({
     label: 'USB 无线网卡，无电池',
@@ -682,8 +651,8 @@ test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gat
     is_powered: true,
     has_battery: false,
   });
-  assert.ok(usbWifiCjkFw.applicable.includes('FCC'), 'Chinese USB 无线网卡，无电池 must retain FCC');
-  assert.ok(!usbWifiCjkFw.applicable.includes('DOT_UN38_3'));
+  assert.ok(usbWifiCjkFw.applicable.includes('FCC'));
+  assert.deepEqual(usbWifiCjkFw.excluded_irrelevant, []);
 
   // MEDIUM 1: Pure station_verification lead is excluded, while a lead that is primary_discovery on Form A AND station_verification on Form B keeps count = 1!
   const st = openSelectionStore(':memory:');
@@ -818,7 +787,8 @@ test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gat
     buyer_task: '电脑直插 USB 接收无线信号，免电池',
   });
   assert.ok(fwNoDaiBattery.applicable.includes('FCC'), 'USB 无线网卡，不带电池 must retain FCC');
-  assert.ok(!fwNoDaiBattery.applicable.includes('DOT_UN38_3'));
+  assert.ok(fwNoDaiBattery.applicable.includes('DOT_UN38_3'));
+  assert.deepEqual(fwNoDaiBattery.excluded_irrelevant, []);
 
   // Round-3 observation_date replay lock: analyzeMainstreamPriceBand honors observation_date identically to as_of_date
   const sampleListings = [

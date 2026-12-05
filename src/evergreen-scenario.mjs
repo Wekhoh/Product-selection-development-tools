@@ -5,9 +5,8 @@ import {
   FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
   classifySizeTier2027,
   computeHeadhaulWithA4Rules,
+  lookupScenarioFees2027,
   lookupUnifiedFulfillmentFee2027,
-  lookupUnifiedReturnsProcessing2027,
-  lookupUnifiedStorageFee2027,
   resolveEffectivePricing,
 } from './fba-calculator.mjs';
 import { assertPlainObject, finite } from './utils/objects.mjs';
@@ -39,6 +38,15 @@ export function normalizePackageImperialAndMetric(rawPkgInput) {
   if (!hasImperial && !hasMetric) {
     throw new TypeError('Package input requires { length_in, width_in, height_in } or { length_cm, width_cm, height_cm }.');
   }
+  if (hasImperial && hasMetric) {
+    for (const axis of ['length', 'width', 'height']) {
+      const inches = rawPkgInput[`${axis}_in`];
+      const centimeters = rawPkgInput[`${axis}_cm`];
+      if (Math.abs(centimeters - inches * IN_TO_CM) > 0.05) {
+        throw new RangeError(`Conflicting imperial and metric package dimensions on ${axis}: ${inches} in vs ${centimeters} cm.`);
+      }
+    }
+  }
   const lengthCm = hasMetric ? rawPkgInput.length_cm : rawPkgInput.length_in * IN_TO_CM;
   const widthCm = hasMetric ? rawPkgInput.width_cm : rawPkgInput.width_in * IN_TO_CM;
   const heightCm = hasMetric ? rawPkgInput.height_cm : rawPkgInput.height_in * IN_TO_CM;
@@ -51,18 +59,29 @@ export function normalizePackageImperialAndMetric(rawPkgInput) {
   if (!finite(rawLb) && !finite(rawKg)) {
     throw new TypeError('Package input requires unit_weight_lb (or weight_lb) or unit_weight_kg.');
   }
+  if (finite(rawLb) && finite(rawKg) && Math.abs(rawKg - rawLb * LB_TO_KG) > 0.02) {
+    throw new RangeError(`Conflicting imperial and metric package weight: ${rawLb} lb vs ${rawKg} kg.`);
+  }
   const unitWeightKg = finite(rawKg) ? rawKg : rawLb * LB_TO_KG;
   const unitWeightLb = finite(rawLb) ? rawLb : round4(rawKg / LB_TO_KG);
   if (lengthIn <= 0 || widthIn <= 0 || heightIn <= 0 || unitWeightLb <= 0) {
     throw new RangeError('Package dimensions and weight must be strictly positive.');
   }
 
+  const passthroughExtras = {};
+  for (const key of ['bare_product_length_mm', 'bare_product_width_mm', 'bare_product_height_mm',
+    'bare_product_pkg', 'min_box_wall_clearance_mm', 'packaging_trim_feasibility']) {
+    if (rawPkgInput[key] !== undefined && rawPkgInput[key] !== null) {
+      passthroughExtras[key] = rawPkgInput[key];
+    }
+  }
   return {
     pkg: {
       length_in: lengthIn,
       width_in: widthIn,
       height_in: heightIn,
       unit_weight_lb: unitWeightLb,
+      ...passthroughExtras,
     },
     pkg_cm: {
       length_cm: round4(lengthCm),
@@ -94,7 +113,8 @@ export function computeSteadyStateVolumetricHeadhaul2027({
   if (!Number.isSafeInteger(order_units) || order_units < 1) {
     throw new RangeError('order_units must be a positive safe integer.');
   }
-  const norm = normalizePackageImperialAndMetric(pkg_cm ?? pkg ?? {});
+  const combinedPkgInput = pkg && pkg_cm ? { ...pkg, ...pkg_cm } : (pkg_cm ?? pkg ?? {});
+  const norm = normalizePackageImperialAndMetric(combinedPkgInput);
   const volDivisor = BUSINESS_THRESHOLDS.freight_a4_volumetric_divisor;
   const volKgPerUnit = (norm.pkg_cm.length_cm * norm.pkg_cm.width_cm * norm.pkg_cm.height_cm) / volDivisor;
   const actualKgPerUnit = finite(weight_per_carton_kg) && Number.isInteger(carton_count) && carton_count > 0
@@ -121,7 +141,6 @@ export function computeSteadyStateVolumetricHeadhaul2027({
   };
 
   const a4 = computeHeadhaulWithA4Rules(headhaulInput, fx_cny_per_usd, order_units, {
-    isR58: true,
     isR59: true,
     steadyStateReplenishment: true,
   });
@@ -161,6 +180,20 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     goods_cny_per_unit,
     order_units = BUSINESS_THRESHOLDS.min_order_units,
     is_wood_or_magnetic = false,
+    wood_or_magnet_status,
+    contains_wood_or_bamboo,
+    contains_magnet,
+    fba_rate_card_family,
+    is_dangerous_goods,
+    is_apparel,
+    is_shoes,
+    is_apparel_or_shoes,
+    bare_product_length_mm,
+    bare_product_width_mm,
+    bare_product_height_mm,
+    bare_product_pkg,
+    min_box_wall_clearance_mm,
+    packaging_trim_feasibility,
     fee_category = 'Everything Else',
     referral_fraction = 0.15,
     return_ratio = null,
@@ -186,15 +219,33 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     promotion.list_price_usd = pricing.list_price_usd;
     promotion.net_effective_price_usd = price_usd;
   }
+  const effWoodOrMagnetic = Boolean(
+    is_wood_or_magnetic ||
+    contains_wood_or_bamboo === true ||
+    contains_magnet === true,
+  );
   const hh = computeSteadyStateVolumetricHeadhaul2027({
     pkg,
     pkg_cm,
     fx_cny_per_usd,
     order_units,
-    is_wood_or_magnetic,
+    is_wood_or_magnetic: effWoodOrMagnetic,
     surcharge_cny_per_kg, weight_per_carton_kg, carton_count, bond_cny_per_kg,
   });
-  const cls = classifySizeTier2027(hh.pkg);
+  const effApparel = is_apparel === true || fba_rate_card_family === 'apparel';
+  const effShoes = is_shoes === true || fba_rate_card_family === 'shoes';
+  const effApparelOrShoes = Boolean(is_apparel_or_shoes ?? (effApparel || effShoes));
+  const effDangerousGoods = Boolean(
+    is_dangerous_goods ??
+    (fba_rate_card_family === 'dangerous_goods' ? true : undefined) ??
+    pkg?.is_dangerous_goods ??
+    pkg_cm?.is_dangerous_goods,
+  );
+  const cls = classifySizeTier2027(hh.pkg, {
+    is_apparel: effApparel,
+    is_shoes: effShoes,
+    is_dangerous_goods: effDangerousGoods,
+  });
   const feeInput = {
     pkg: hh.pkg,
     price_usd,
@@ -205,12 +256,17 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
     include_fuel_surcharge: true,
     is_sipp: false,
+    ...(is_apparel !== undefined || effApparel ? { is_apparel: effApparel } : {}),
+    ...(is_shoes !== undefined || effShoes ? { is_shoes: effShoes } : {}),
+    ...(is_apparel_or_shoes !== undefined || effApparelOrShoes ? { is_apparel_or_shoes: effApparelOrShoes } : {}),
+    ...(effDangerousGoods ? { is_dangerous_goods: true } : {}),
   };
-  const fee = lookupUnifiedFulfillmentFee2027(feeInput);
-  const storage = lookupUnifiedStorageFee2027({ pkg: hh.pkg, storage_window: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
-    average_inventory_days: BUSINESS_THRESHOLDS.average_inventory_days });
-  const returns = lookupUnifiedReturnsProcessing2027({ pkg: hh.pkg, fee_category, physical_return_fraction: return_ratio,
-    sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW });
+  const { fulfillment: fee, storage, returns } = lookupScenarioFees2027({
+    ...feeInput,
+    storage_window: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
+    average_inventory_days: BUSINESS_THRESHOLDS.average_inventory_days,
+    physical_return_fraction: return_ratio,
+  });
   const thr = returns.return_threshold ?? null;
   const retPerUnit = returns.per_return_fee_usd ?? null;
   const excessRetUsd = returns.expected_fee_per_shipped_unit_usd ?? null;
@@ -223,6 +279,19 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     net_revenue_usd: price_usd * (1 - return_ratio), amazon_deductions_usd: deductions, rate: collection_rate,
   }).collection_usd : null;
 
+  const publishedFee = {
+    status: 'published',
+    version: fee.version,
+    marketplace: 'US',
+    currency: 'USD',
+  };
+  const fullYearFeeDates = { effective_from: '2027-02-01', effective_through: '2027-12-31', evidence };
+  const effBareLengthMm = bare_product_length_mm ?? hh.pkg.bare_product_length_mm;
+  const effBareWidthMm = bare_product_width_mm ?? hh.pkg.bare_product_width_mm;
+  const effBareHeightMm = bare_product_height_mm ?? hh.pkg.bare_product_height_mm;
+  const effBarePkg = bare_product_pkg ?? hh.pkg.bare_product_pkg;
+  const effMinClearanceMm = min_box_wall_clearance_mm ?? hh.pkg.min_box_wall_clearance_mm;
+  const effTrimFeasibility = packaging_trim_feasibility ?? hh.pkg.packaging_trim_feasibility;
   const costLedger = {
     id,
     saleable_unit,
@@ -236,7 +305,21 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     refund_fraction: return_ratio,
     physical_return_fraction: return_ratio,
     return_threshold: thr,
+    ...(retPerUnit > 0 ? { per_return_fee_usd: retPerUnit } : {}),
     fee_category,
+    ...(is_apparel !== undefined || effApparel ? { is_apparel: effApparel } : {}),
+    ...(is_shoes !== undefined || effShoes ? { is_shoes: effShoes } : {}),
+    ...(is_apparel_or_shoes !== undefined || effApparelOrShoes ? { is_apparel_or_shoes: effApparelOrShoes } : {}),
+    ...(is_dangerous_goods !== undefined || effDangerousGoods ? { is_dangerous_goods: effDangerousGoods } : {}),
+    ...(contains_wood_or_bamboo !== undefined ? { contains_wood_or_bamboo } : {}),
+    ...(contains_magnet !== undefined ? { contains_magnet } : {}),
+    ...(wood_or_magnet_status !== undefined ? { wood_or_magnet_status } : {}),
+    ...(effBareLengthMm != null ? { bare_product_length_mm: effBareLengthMm } : {}),
+    ...(effBareWidthMm != null ? { bare_product_width_mm: effBareWidthMm } : {}),
+    ...(effBareHeightMm != null ? { bare_product_height_mm: effBareHeightMm } : {}),
+    ...(effBarePkg != null ? { bare_product_pkg: effBarePkg } : {}),
+    ...(effMinClearanceMm != null ? { min_box_wall_clearance_mm: effMinClearanceMm } : {}),
+    ...(effTrimFeasibility !== undefined ? { packaging_trim_feasibility: effTrimFeasibility } : {}),
     referral_terms: referralTerms,
     collection_rate,
     assumptions: [
@@ -247,7 +330,9 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     ],
     source_inputs: {
       fx_cny_per_usd,
+      goods_cny_per_unit,
       quote_id,
+      ...(wood_or_magnet_status !== undefined ? { wood_or_magnet_status } : {}),
     },
     fee_context: {
       marketplace: 'US',
@@ -289,7 +374,7 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         amount_usd: hh.amount_usd,
         basis: `计费重 ${hh.chargeable_kg_per_unit} kg（${hh.billed_by_volumetric ? '按材积重计费' : '按实重计费'}）× ¥${hh.rate_cny_per_kg_all_in}/kg ÷ ${fx_cny_per_usd}。`,
         evidence,
-        components: ['international_freight', 'carrier_bond', 'import_clearance_and_duty', ...(is_wood_or_magnetic ? ['wood_surcharge'] : [])],
+        components: ['international_freight', 'carrier_bond', 'import_clearance_and_duty', ...(effWoodOrMagnetic ? ['wood_surcharge'] : [])],
       },
       {
         id: 'referral',
@@ -300,14 +385,10 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         evidence,
         components: ['referral_after_refunds', 'refund_administration'],
         fee_basis: {
-          status: 'published',
+          ...publishedFee,
           version: 'Amazon US referral & refund admin rule',
-          marketplace: 'US',
-          currency: 'USD',
           package_ref: pkg_ref,
-          effective_from: '2027-02-01',
-          effective_through: '2027-12-31',
-          evidence,
+          ...fullYearFeeDates,
         },
       },
       {
@@ -321,13 +402,10 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         evidence,
         components: ['outbound_fulfillment', 'fuel_surcharge', ...(nonSippUsd > 0 ? ['other_conditional_fees'] : [])],
         fee_basis: {
-          status: 'published',
-          version: fee.version,
-          marketplace: 'US',
-          currency: 'USD',
+          ...publishedFee,
           package_ref: pkg_ref,
-          effective_from: '2027-02-01',
-          effective_through: '2027-10-14',
+          effective_from: FBA_2027_DEFAULT_OFF_PEAK_WINDOW.from,
+          effective_through: FBA_2027_DEFAULT_OFF_PEAK_WINDOW.through,
           evidence,
         },
       },
@@ -340,15 +418,10 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         evidence,
         components: ['inbound_placement'],
         fee_basis: {
-          status: 'published',
-          version: fee.version,
-          marketplace: 'US',
-          currency: 'USD',
+          ...publishedFee,
           placement_mode: 'amazon_optimized',
           package_ref: pkg_ref,
-          effective_from: '2027-02-01',
-          effective_through: '2027-12-31',
-          evidence,
+          ...fullYearFeeDates,
         },
       },
       {
@@ -360,13 +433,10 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         evidence,
         components: ['monthly_storage'],
         fee_basis: {
-          status: 'published',
-          version: fee.version,
-          marketplace: 'US',
-          currency: 'USD',
+          ...publishedFee,
           package_ref: pkg_ref,
-          effective_from: '2027-02-01',
-          effective_through: '2027-09-30',
+          effective_from: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW.from,
+          effective_through: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW.through,
           months: [1, 2, 3, 4, 5, 6, 7, 8, 9],
           evidence,
         },
@@ -382,15 +452,13 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         evidence,
         components: ['excess_return_processing'],
         fee_basis: {
-          status: 'published',
-          version: fee.version,
-          marketplace: 'US',
-          currency: 'USD',
+          ...publishedFee,
           package_ref: pkg_ref,
           fee_category,
           return_threshold: thr,
           ...(retPerUnit > 0 ? { per_return_fee_usd: retPerUnit } : {}),
-          effective_from: '2027-02-01',
+          ...(effApparelOrShoes ? { is_apparel_or_shoes: true } : {}),
+          effective_from: effApparelOrShoes ? '2027-01-15' : '2027-02-01',
           effective_through: '2027-12-31',
           evidence,
         },
@@ -424,14 +492,9 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         evidence,
         components: ['other_conditional_fees'],
         fee_basis: {
-          status: 'published',
-          version: fee.version,
-          marketplace: 'US',
-          currency: 'USD',
+          ...publishedFee,
           package_ref: pkg_ref,
-          effective_from: '2027-02-01',
-          effective_through: '2027-12-31',
-          evidence,
+          ...fullYearFeeDates,
         },
       },
       {

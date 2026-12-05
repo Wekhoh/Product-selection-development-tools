@@ -46,6 +46,15 @@ export const KEEPA_METRIC_SERIES_KEYS = Object.freeze([
   'monthlySoldHistory',
 ]);
 
+export const TEMPORARY_PROMO_BUCKETS = Object.freeze([
+  'temporary_promo',
+  'temporary_event_promo',
+]);
+
+export function isTemporaryPromoBucket(bucket) {
+  return typeof bucket === 'string' && TEMPORARY_PROMO_BUCKETS.includes(bucket.trim());
+}
+
 export function utcObservationDay(value) {
   return validEvidenceDate(value) ? new Date(value).toISOString().slice(0, 10) : null;
 }
@@ -92,6 +101,9 @@ function enumerateMissingCalendarDates(sortedUniqueDates) {
 function normalizeObservationValue(rawVal, { allowZero = false, isCoupon = false } = {}) {
   if (rawVal === null || rawVal === undefined) return null;
   if (isCoupon && typeof rawVal === 'string') {
+    if (/\bspend(?:\s+at\s+least)?\s*(?:US\$|\$|USD)?\s*\d+|\bminimum\s+(?:purchase|order|spend)\b|\borders?\s+(?:over|above|of)\s*\$?\s*\d+|\bbuy\s+[2-9]\d*/i.test(rawVal)) {
+      return null;
+    }
     const mPct = rawVal.match(/(\d+(?:\.\d+)?)\s*%/);
     if (mPct) return { kind: 'pct', value: Number(mPct[1]) / 100, raw: rawVal };
     const mUsd = rawVal.match(/\$?\s*(\d+(?:\.\d+)?)/);
@@ -397,7 +409,7 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
     : (root.series && typeof root.series === 'object' ? root.series : null);
 
   const asinCandidate = root.asin ?? trendNode.asin ?? unwrapped.asin ?? null;
-  const asin = typeof asinCandidate === 'string' && /^B0[A-Z0-9]{8}$/i.test(asinCandidate.trim())
+  const asin = typeof asinCandidate === 'string' && /^[A-Z0-9]{10}$/i.test(asinCandidate.trim())
     ? asinCandidate.trim().toUpperCase()
     : null;
 

@@ -10,49 +10,27 @@
  */
 import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { classifySizeTier2027, estimateGate1A2027, toBigRat } from './fba-calculator.mjs';
-import { calendarDaysBetweenIso, validIsoDate } from './utils/dates.mjs';
+import { classifySizeTier2027, estimateGate1A2027 } from './fba-calculator.mjs';
+import { toBigRat } from './utils/rational.mjs';
+import { calendarDaysBetweenIso, toUsSiteCalendarDate, validIsoDate } from './utils/dates.mjs';
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const round = (v, digits = 4) => Math.round((v + Number.EPSILON) * (10 ** digits)) / (10 ** digits);
 const isoDate = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v);
 
-const CHILDRENS_RE = /\b(baby|babies|toddler|infant|newborn|kids?|children|child's|childrens|nursery|stroller|crib|pacifier|teether|diaper|onesie|playpen|sippy|car\s+seat|booster\s+seat|toys?\s+for\s+(?:ages?|boys?|girls?)|(?:baby|toddler|infant|kids?)\s+(?:[\w-]+\s+){0,2}toys?|musical\s+toy|montessori|plush\s+toy|baby\s+monitor|ages?\s*(?:1[0-2]|[0-9])(?!\d))\b|(?:婴童|母婴|婴儿|儿童|宝宝|幼儿|童装|儿童玩具|奶瓶|安全座椅)/i;
-const STRICT_CHILD_USE_ITEM_RE = /\b(toddler\s+(?:toy|bed|cup|fork|spoon|plate|bowl|seat|bike|scooter|shoes?|apparel|dress|learning\s+tower|step\s+stool)|infant\s+(?:toy|bath\s+tub|bathtub|lounger|carrier|swaddle)|newborn\s+(?:swaddle|bath\s+tub|bathtub|lounger|clothes?)|(?:baby|toddler|infant|kids?)\s+(?:[\w-]+\s+){0,2}toys?|musical\s+toy|baby\s+(?:plate|bowl|spoon|fork|bib|feeding\s+set|suction\s+plate|high\s*chair|walker|bouncer|swing|bath\s+tub|bathtub|play\s*mat|crawling\s+mat|lounger|swaddle)|bassinet|pacifier|teether|crib|onesie|playpen|sippy|car\s+seat|booster\s+seat|toys?\s+for\s+(?:ages?|boys?|girls?|kids?|toddlers?|babies)|ages?\s*(?:1[0-2]|[0-9])(?!\d)|plush\s+toy|montessori\s+toy)\b|(?:儿童玩具|婴儿玩具|牙胶|安抚奶嘴|奶瓶|安全座椅|童装)/i;
-const STATUTORY_CHILD_AGE_RANGE_RE = /\b(?:ages?\s*(?:1[0-2]|[0-9])(?!\d)|(?:1[0-2]|[0-9])\s*(?:-|to|–)\s*(?:1[0-2]|[0-9])\s*(?:years?\s*olds?|yr\s*olds?|yrs?\s*olds?|months?\s*olds?))\b/i;
-const CAREGIVER_AGE_RANGE_SUPPLIES_RE = /\b(?:for\s+)?(?:storing\s+)?(?:1[0-2]|[0-9])\s*(?:-|to|–)\s*(?:1[0-2]|[0-9])\s*(?:years?\s*olds?|yr\s*olds?|yrs?\s*olds?|months?\s*olds?)\s+(?:clothes?|clothing|bedding|linens?|blankets?|towels?|wipes?|diapers?|bottles?|laundry|supplies|essentials|items?|gear)\b/gi;
-const HOUSEHOLD_CONTAINER_CONTENT_RE = /\b(?:pockets?|compartments?|bags?|pouches?|shelves|shelf|shelving|racks?|baskets?|hampers?|bins?|drawers?|organizers?|caddies|caddy|hooks?|sorters?|cabinets?|closets?|storage|holds?|fits?|stores?|storing)\s+(?:for\s+)?(?:storing\s+)?(?:baby|babies|infant|toddler|newborn|kids?|children(?:'s)?|nursery|linens?|bedding)\s*(?:clothes?|clothing|bedding|linens?|blankets?|towels?|wipes?|diapers?|bottles?|laundry|supplies|essentials|items?|gear)?\b/gi;
-const ADULT_CAREGIVER_PRODUCT_RE = /\b(?:diaper\s+(?:bag|backpack|tote|caddy|organizer|pouch)|stroller\s+(?:organizer|cup\s+holder|hook|hooks|caddy|bag|phone\s+mount)|baby\s+monitor\s+(?:(?:wall|floor|crib|table|shelf|clamp|clip|flexible|gooseneck|universal|adjustable)\s+)*(?:mount|stand|holder|shelf|shelving|bracket)|(?:newborn\s+)?nursery\s+(?:(?:adjustable|modular|heavy(?:-|\s+)duty|wall(?:-|\s+)mounted|wall|floating|hanging|wooden|metal|wire|bamboo|acrylic|corner|tiered|multi(?:-|\s+)tier|foldable|portable|rolling|closet|laundry|linen|bedding|storage|over(?:-|\s+)the(?:-|\s+)door)\s+)*(?:shelf|shelves|shelving|organizer|organizers|caddy|caddies|hamper|hampers|basket|baskets|storage|bin|bins|sorter|sorters|rack|racks|stand|mount|hook|hooks|bracket|rod|drawer|drawers|cabinet)|nursing\s+(?:cover|pillow\s+for\s+mom|bag)|breast\s+pump\s+bag)\b|(?:妈咪包|尿布收纳包|推车挂包|推车杯架|育婴室(?:置物架|收纳架|壁挂架|脏衣篓)|宝妈包)/gi;
-const ADULT_AUDIENCE_PHRASE_RE = /\b(?:for|designed\s+for|used\s+by|operated\s+by|intended\s+for|carried\s+by|worn\s+by)\s+(?:new\s+)?(?:parents?|moms?|dads?|mothers?|fathers?|caregivers?|adults?)\b|(?:父母用|家长用|成人收纳)/gi;
+export const VALID_VARIANT_ROLES = Object.freeze([
+  'target_complete_kit',
+  'pure_color_sibling',
+  'size_or_bundle_variant',
+  'accessory_or_refill_decoy',
+  'unrelated_hijack',
+]);
 
-const CHILDRENS_BENIGN_COLOR_OR_MATERIAL_RE = /\b(?:baby(?:'s|’s)?\s+(?:blue|pink|breath|greens?|spinach|corn|carrots?|potatoes?|back\s+ribs?|oil|powder\s+scent|alpaca|goat|lock\s+(?:sewing|serger|overlock|embroidery|quilting))|kid\s+(?:leather|skin|gloves?|suede)|child[- ]?(?:resistant|proof|lock\w*))\b/gi;
-const NON_CHILD_DOMAIN_EXEMPTION_RE = new RegExp(
-  [
-    // Musical instruments (e.g. "Baby Grand Piano Cover", "Waterproof Baby Piano Cover", "Baby Taylor Guitar"; never bare "Baby Piano" or toys)
-    String.raw`\bbaby\s+grand(?:\s+piano(?:\s+(?:cover|covers|bench|caster|cups?|lamp|mat|pad|protector|dust\s+cover))?)?(?!\s+toys?\b)\b|\bbaby\s+piano\s+(?:cover|covers|dust\s+cover|protector)(?!\s+toys?\b)\b`,
-    String.raw`\bbaby\s+taylor(?:\s+guitar)?\b`,
-    // Horticulture / plant / garden / tree nursery supplies:
-    // (a) Unambiguously horticultural nursery nouns ("Nursery Pots", "Nursery Grow Bags", "Nursery Planters", "Nursery Grafting Tape")
-    String.raw`\b(?:(?:plant|tree|garden|greenhouse|seedling|propagat(?:ing|ion)|planting|plastic|biodegradable|peat|black|fabric|gallon|inch|potting|flower|herb|succulent)\s+)*nursery\s+(?:(?:plant|seedling|grafting|planting|garden|tree)\s+)*(?:pots?|grow\s+bags?|planters?|flats?|cell\s+trays?|stakes?|greenhouses?|grafting\s+(?:tape|wax|clips?|knives?|tools?|supplies))\b`,
-    // (b) Generic nouns ("mats", "cups", "supplies", "bags", "trays", etc.) REQUIRE an explicit horticulture modifier before or after "nursery"
-    String.raw`\b(?:plant|tree|garden|greenhouse|seedling|propagat(?:ing|ion)|planting|peat|biodegradable|gallon|grafting|horticultur\w*|potting|flower|herb|succulent)\s+(?:(?:plastic|black|fabric|inch|heavy[- ]duty)\s+)*nursery\s+(?:(?:plant|seedling|grafting|planting|garden|tree)\s+)*(?:trays?|bags?|containers?|cups?|labels?|tags?|mesh|mats?|supplies|tape)\b`,
-    String.raw`\bnursery\s+(?:plant|seedling|grafting|planting|garden|tree)\s+(?:trays?|bags?|containers?|cups?|labels?|tags?|mesh|mats?|supplies|tape)\b`,
-    String.raw`\b(?:plant|tree|garden|greenhouse|seedling|horticultur\w*)\s+nursery\b`,
-    // Photography / film / studio grip 5/8" baby pin/plate hardware (requires 5/8" or explicit studio/lighting/grip context so "Baby Plate" feeding dishes are NEVER exempted!)
-    String.raw`\b5\/8(?:\s*-?\s*inch|")?\s+baby\s+(?:pins?|plates?|wall\s+plates?|receivers?|studs?|spigots?|adapters?|clamps?|grips?)\b`,
-    String.raw`\bbaby\s+(?:pins?|wall\s+plates?|receivers?|studs?|spigots?|c-?stands?|light\s+stands?)\s+(?:for\s+)?(?:studio|lighting|grip|camera|photo|photography|cinema|film|video|flash|softbox|strobe|monolight)\b`,
-    String.raw`\b(?:studio|lighting|grip|camera|photo|photography|cinema|film)\s+(?:(?:wall|mounting|heavy[- ]duty|metal|steel|aluminum)\s+)*baby\s+(?:pins?|plates?|wall\s+plates?|receivers?|studs?|spigots?|adapters?|clamps?|grips?)\b`,
-    // Pet / animal gear (dogs, cats, puppies, kittens, pets — supports both "booster car seat" and "car booster seat")
-    String.raw`\b(?:(?:dog|dogs|puppy|puppies|cat|cats|kitten|kittens|pet|pets|rabbit|bunny|guinea\s+pig|ferret|hamster|chicken|poultry)\s+)+(?:(?:foldable|collapsible|portable|heavy[- ]duty|outdoor|indoor|mesh|elevated|console|travel|waterproof|washable|disposable|reusable|male|female|4-?wheel|3-?wheel|double|twin|small|medium|large)\s+)*(?:(?:booster\s+)?car\s+seat|car\s+booster\s+seat|booster\s+seat|stroller|playpen|play\s+pen|diaper|diapers|crib|bib|bibs|carrier|wagon)\b`,
-    String.raw`\b(?:(?:booster\s+)?car\s+seat|car\s+booster\s+seat|booster\s+seat|stroller|playpen|play\s+pen|diaper|diapers)\s+for\s+(?:(?:small|medium|large|extra[- ]large)\s+)?(?:dogs?|pupp(?:y|ies)|cats?|kittens?|pets?|animals?)\b`,
-    // Adult automotive car seat accessories & explicit adult driving/office booster cushions (never child/infant safety car seats)
-    String.raw`\b(?:(?:leather|neoprene|waterproof|heated|cooling|cooled|ventilated|universal|front|rear|back|bucket|bench|automotive|auto|truck|suv|sedan|van|mesh|linen|memory\s+foam|orthopedic|lumbar)\s+)*car\s+seat\s+(?:cover|covers|protector|protectors|gap\s+filler|gap\s+fillers|gap\s+organizer|organizer|organizers|cushion|cushions|pad|pads|mat|mats|headrest|pillow|hook|hooks|storage|pocket|caddy|back\s+organizer|kick\s+mat|belt\s+cover|belt\s+pad|heater|warmer|cooler|massager)\b`,
-    String.raw`\badult\s+(?:car\s+)?booster\s+seat\s+(?:cushion|cushions|pad|pads|pillow|mat)\b`,
-    String.raw`\b(?:car\s+)?booster\s+seat\s+(?:cushion|cushions|pad|pads|pillow)\s+for\s+(?:short\s+drivers?|adults?|driving|office\s+chairs?|car\s+seats?)\b`,
-  ].join('|'),
-  'gi',
-);
-const CHILDRENS_NEGATION_OR_WARNING_RE = /\b(?:not\s+(?:for|intended\s+for|suitable\s+for|designed\s+for|a\s+toy\s+for)|keep\s+(?:away\s+from|out\s+of\s+(?:the\s+)?reach\s+of)|out\s+of\s+(?:the\s+)?reach\s+of|for\s+adults?\s+only[^.;,|]*not\s+for)\s+(?:all\s+|young\s+|small\s+)?(?:children|kids?|babies|infants?|toddlers?|minors?)(?:\s+and\s+(?:pets?|animals?|children|kids?))?\b|(?:非儿童(?:用品|玩具|产品)?|不适合儿童|勿让儿童(?:接触|触碰|玩耍)?|请勿让儿童(?:接触|触碰|使用)?|儿童勿[用近触碰]|远离儿童|放在儿童接触不到的地方|仅供成人)/gi;
+const NON_COMPARABLE_VARIANT_ROLES = new Set([
+  'size_or_bundle_variant',
+  'accessory_or_refill_decoy',
+  'unrelated_hijack',
+]);
 
 function assertActiveRevision59(rev, fnName) {
   if (rev !== undefined && rev !== null && (!Number.isInteger(rev) || rev < 59)) {
@@ -60,53 +38,17 @@ function assertActiveRevision59(rev, fnName) {
   }
 }
 
-function scrubChildBoundaryText(textBlob) {
-  let scrubbed = textBlob
-    .replace(CHILDRENS_NEGATION_OR_WARNING_RE, ' ')
-    .replace(CHILDRENS_BENIGN_COLOR_OR_MATERIAL_RE, ' ')
-    .replace(NON_CHILD_DOMAIN_EXEMPTION_RE, ' ');
-  const domainOrBenignScrubbed = scrubbed !== textBlob;
-  let caregiverScrubbed = false;
-  // Scrub explicit adult caregiver products (e.g. "Baby Monitor Crib Mount", "Diaper Bag") BEFORE testing
-  // strict child-use tokens so "Crib" inside "Baby Monitor Crib Mount" does not false-kill, while a bundled
-  // strict child item (e.g. "Diaper Bag with Silicone Baby Teether Toy") still remains and triggers exclusion.
-  const beforeCaregiver = scrubbed;
-  scrubbed = scrubbed.replace(ADULT_CAREGIVER_PRODUCT_RE, ' ');
-  const caregiverProductMatched = scrubbed !== beforeCaregiver;
-  if (caregiverProductMatched) {
-    caregiverScrubbed = true;
-    scrubbed = scrubbed.replace(CAREGIVER_AGE_RANGE_SUPPLIES_RE, ' ');
-  }
-  const beforeContainer = scrubbed;
-  scrubbed = scrubbed.replace(HOUSEHOLD_CONTAINER_CONTENT_RE, ' ');
-  if (scrubbed !== beforeContainer) {
-    caregiverScrubbed = true;
-    scrubbed = scrubbed.replace(CAREGIVER_AGE_RANGE_SUPPLIES_RE, ' ');
-  }
-  if (!STRICT_CHILD_USE_ITEM_RE.test(scrubbed) && !STATUTORY_CHILD_AGE_RANGE_RE.test(scrubbed)) {
-    if (caregiverProductMatched) {
-      scrubbed = scrubbed.replace(/\b(?:baby|babies|toddler|infant|newborn|diaper|stroller|nursery)\b/gi, ' ');
-    }
-    scrubbed = scrubbed.replace(ADULT_AUDIENCE_PHRASE_RE, ' ');
-  }
-  return { scrubbed, domainOrBenignScrubbed, caregiverScrubbed };
-}
-
-function evaluateChildrensStatutoryBoundary(item, textBlob, { profileRevision = 59 } = {}) {
+function evaluateChildrensStatutoryBoundary(item, { profileRevision = 59 } = {}) {
   assertActiveRevision59(profileRevision, 'evaluateGate0CategoryBoundary');
   if (item?.is_childrens_product === true || item?.is_children_product === true || item?.cpc_required === true) {
     return { isChildrens: true, adultExemptionApplied: false, exemptionReason: null };
   }
-  const catBlob = [item?.root_category, item?.category, item?.department].filter(Boolean).join(' ');
-  if (/\btoys?\s*(?:&|and)\s*games?\b/i.test(catBlob) && /\bbaby(?:\s+grand)?\s+piano\b/i.test(String(textBlob ?? ''))) {
-    return { isChildrens: true, adultExemptionApplied: false, exemptionReason: null };
-  }
   const ageGroup = String(item?.age_group || '').trim().toLowerCase();
-  if (['kids', 'child', 'children', 'baby', 'toddler', 'infant'].includes(ageGroup)) {
+  if (['kids', 'child', 'children', 'baby', 'toddler', 'infant', 'newborn'].includes(ageGroup)) {
     return { isChildrens: true, adultExemptionApplied: false, exemptionReason: null };
   }
   const isAdultMetaGroup = ['adult', 'adults', 'parent', 'parents', 'caregiver'].includes(ageGroup);
-  // US CPSC / CPC statutory boundary: <= 12 years of age (checked BEFORE trusting adult age_group metadata).
+  // US CPSC / CPC statutory boundary: <= 12 years of age from structured catalog fields (zero English title regex overrides).
   if (finite(item?.max_target_age_years) && item.max_target_age_years > 0 && item.max_target_age_years <= BUSINESS_THRESHOLDS.children_statutory_max_age_years) {
     return {
       isChildrens: true,
@@ -120,22 +62,6 @@ function evaluateChildrensStatutoryBoundary(item, textBlob, { profileRevision = 
     };
   }
   if (isAdultMetaGroup) {
-    if (textBlob) {
-      const { scrubbed } = scrubChildBoundaryText(textBlob);
-      const conflictMatch =
-        scrubbed.match(STRICT_CHILD_USE_ITEM_RE) ??
-        scrubbed.match(STATUTORY_CHILD_AGE_RANGE_RE);
-      if (conflictMatch) {
-        return {
-          isChildrens: true,
-          adultExemptionApplied: false,
-          exemptionReason: null,
-          metadataConflict: true,
-          conflictCode: 'age_group_adult_conflicts_with_child_use_text',
-          conflictDetail: `age_group="${ageGroup}" conflicts with explicit child-use or <=12y statutory text ("${conflictMatch[0]}")`,
-        };
-      }
-    }
     return { isChildrens: false, adultExemptionApplied: true, exemptionReason: 'explicit_adult_metadata' };
   }
   if (item?.is_childrens_product === false && item?.cpc_required === false) {
@@ -144,45 +70,46 @@ function evaluateChildrensStatutoryBoundary(item, textBlob, { profileRevision = 
   if (finite(item?.min_age_years) && item.min_age_years > BUSINESS_THRESHOLDS.children_statutory_max_age_years) {
     return { isChildrens: false, adultExemptionApplied: true, exemptionReason: 'explicit_age_gt_12' };
   }
-  if (!textBlob) {
-    return { isChildrens: false, adultExemptionApplied: false, exemptionReason: null };
-  }
-  const rawMatchedChildToken = CHILDRENS_RE.test(textBlob) || STRICT_CHILD_USE_ITEM_RE.test(textBlob) || STATUTORY_CHILD_AGE_RANGE_RE.test(textBlob);
-  const { scrubbed, domainOrBenignScrubbed, caregiverScrubbed } = scrubChildBoundaryText(textBlob);
-  const stillChildrens = CHILDRENS_RE.test(scrubbed) || STRICT_CHILD_USE_ITEM_RE.test(scrubbed) || STATUTORY_CHILD_AGE_RANGE_RE.test(scrubbed);
-  return {
-    isChildrens: stillChildrens,
-    adultExemptionApplied: !stillChildrens && (domainOrBenignScrubbed || caregiverScrubbed || rawMatchedChildToken),
-    exemptionReason: !stillChildrens
-      ? (domainOrBenignScrubbed ? 'non_child_domain_or_benign_phrase' : (caregiverScrubbed ? 'adult_caregiver_or_storage' : null))
-      : null,
-  };
+  return { isChildrens: false, adultExemptionApplied: false, exemptionReason: null };
 }
 
-const RED_OCEAN_RULES = Object.freeze({
+const RED_OCEAN_CATEGORY_EXACT = Object.freeze({
   apparel: {
-    re: /\b(t-?shirt|hoodie|jeans|leggings|dress(?:es)?|sneakers?|boots?|sandals?|jacket|coat|sweater|socks|underwear|lingerie|swimwear|bikini|pajamas|apparel|clothing|footwear|shoes)\b|(?:服装|鞋靴|鞋帽|连衣裙|卫衣|牛仔裤|内衣|睡衣)/i,
-    rootCategories: ['clothing, shoes & jewelry', 'clothing, shoes and jewelry', 'apparel', 'shoes', 'fashion'],
+    exactRoots: new Set([
+      'clothing, shoes & jewelry',
+      'clothing, shoes and jewelry',
+      'apparel',
+      'clothing & accessories',
+      'clothing and accessories',
+      'shoes',
+      'footwear',
+      'fashion',
+    ]),
     label: 'red_ocean_apparel',
   },
   consumer_electronics_3c: {
-    re: /\b(iphone\s+case|phone\s+case|screen\s+protector|earbuds?|airpods|bluetooth\s+headphones?|power\s+bank|usb-?c\s+cable|lightning\s+cable|phone\s+charger|wall\s+charger|laptop\s+stand|tablet\s+case|smartwatch|webcam|gaming\s+mouse|mechanical\s+keyboard|router\s+wifi|cell\s+phones?)\b|(?:手机壳|钢化膜|蓝牙耳机|充电宝|数据线|快充头|3c数码|消费电子)/i,
-    rootCategories: ['cell phones & accessories', 'cell phones and accessories', 'computers & accessories', 'electronics > cell phones'],
+    exactRoots: new Set([
+      'cell phones & accessories',
+      'cell phones and accessories',
+    ]),
     label: 'red_ocean_3c_electronics',
   },
   red_ocean_furniture: {
-    re: /\b(sofa|couch|sectional|mattress|bed\s+frame|wardrobe|armoire|dining\s+table|coffee\s+table|office\s+chair|gaming\s+chair|computer\s+desk|standing\s+desk|bookshelf|dresser|recliner|nightstand)\b|(?:沙发|床垫|床架|衣柜|餐桌|办公椅|电竞椅|电脑桌|书柜|大件家具)/i,
-    rootCategories: ['furniture', 'home & kitchen > furniture', 'office furniture'],
+    exactRoots: new Set([
+      'furniture',
+      'office furniture',
+    ]),
     label: 'red_ocean_furniture',
   },
   fda_ingestible_topical: {
-    re: /\b(supplement|vitamin|probiotic|gummies|protein\s+powder|capsule|tablet|serum|moisturizer|sunscreen|shampoo|lotion|lipstick|mascara|essential\s+oil\s+ingest|snack|coffee\s+beans?|tea\s+bags?|pet\s+food|dog\s+treats?)\b|(?:保健品|食品|护肤品|化妆品|涂抹美妆|宠物食品)/i,
-    rootCategories: ['grocery & gourmet food', 'health & household > vitamins & dietary supplements', 'beauty & personal care > skin care'],
+    exactRoots: new Set([
+      'grocery & gourmet food',
+      'grocery and gourmet food',
+      'vitamins & dietary supplements',
+    ]),
     label: 'fda_ingestible_topical',
   },
 });
-
-const POWERED_RE = /\b(led|rechargeable|cordless|battery\s+powered|usb\s+powered|electric|motorized|110v|120v|12v|24v|ip68|solar\s+powered|pump|heater|heated|ultrasonic|digital\s+display|smart\s+timer|adapter|plug-in)\b|(?:带电|插电|充电|锂电|电机|电动|led灯|数显|恒温)/i;
 
 const DEFAULT_GATE0_CONFIG = Object.freeze({
   exclude_childrens_products: true,
@@ -195,46 +122,30 @@ const DEFAULT_GATE0_CONFIG = Object.freeze({
   allow_low_risk_powered_non_3c: true,
 });
 
-function gatherSearchText(item) {
-  return [
-    item?.title,
-    item?.label,
-    item?.keyword,
-    item?.phrase_or_title,
-    item?.buyer_task,
-    item?.category_path,
-    item?.root_category,
-    item?.fee_category,
-    item?.description,
-    ...(Array.isArray(item?.tags) ? item.tags : []),
-  ].filter(v => typeof v === 'string' && v.trim()).join(' | ');
-}
-
-function matchesCategoryRoot(item, roots) {
-  const catText = [item?.root_category, item?.category_path, item?.fee_category]
-    .filter(v => typeof v === 'string' && v.trim())
-    .join(' > ')
-    .toLowerCase();
-  if (!catText) return false;
-  return roots.some(r => catText.includes(r));
+function matchesStructuredRootCategory(item, exactRoots) {
+  for (const field of [item?.root_category, item?.fee_category]) {
+    if (typeof field !== 'string') continue;
+    const norm = field.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (norm && exactRoots.has(norm)) return true;
+  }
+  return false;
 }
 
 /**
- * Cross-category Gate-0 boundary filter (`docs/SPEC.md`):
- * - Hard-excludes statutory <=12y US CPSC/CPC children's products (preserving adult/horticulture/musical/studio/pet/automotive exemptions).
- * - Applies configurable discovery-intake skip defaults for confirmed ordinary apparel & commodity 3C phone-case/cable leads (furniture is NOT blocked by default).
+ * Cross-category Gate-0 deterministic catalog boundary filter (`docs/SPEC.md` & Protocol 3):
+ * - Checks ONLY structured catalog child/CPC/age/holiday flags (zero title/category substring regex guessing;
+ *   semantic/visual disambiguation belongs exclusively to `Luna -> Terra`).
+ * - Applies configurable discovery-intake skip defaults ONLY when structured category/flags match.
  * - Explicitly permits low-risk powered non-3C items with required compliance/battery/freight cost disclosures.
  */
 export function evaluateGate0CategoryBoundary(item, config = {}) {
-  // Children's/baby/CPC safety exclusion is a fixed non-overridable boundary; only red-ocean avoidance is configurable.
   const avoidCfg = {
     ...DEFAULT_GATE0_CONFIG.avoid_red_ocean,
     ...(config.avoid_red_ocean && typeof config.avoid_red_ocean === 'object' ? config.avoid_red_ocean : {}),
   };
   const allowPoweredNon3c = config.allow_low_risk_powered_non_3c ?? DEFAULT_GATE0_CONFIG.allow_low_risk_powered_non_3c;
-  const textBlob = gatherSearchText(item);
 
-  const childEval = evaluateChildrensStatutoryBoundary(item, textBlob, { profileRevision: config.profile_revision ?? 59 });
+  const childEval = evaluateChildrensStatutoryBoundary(item, { profileRevision: config.profile_revision ?? 59 });
   if (childEval.isChildrens) {
     return {
       passed: false,
@@ -256,15 +167,31 @@ export function evaluateGate0CategoryBoundary(item, config = {}) {
     };
   }
 
+  if (config.exclude_holiday_dated !== false && (
+    item?.strong_date_dependency === true ||
+    item?.is_holiday_dated === true ||
+    item?.is_seasonal_dated === true
+  )) {
+    return {
+      passed: false,
+      verdict: 'excluded_holiday_dated_product',
+      hard_exclusion: true,
+      adult_exemption_applied: childEval.adultExemptionApplied,
+      reasons: ['Excluded under fixed Gate-0 strong holiday/date-dependent evergreen boundary.'],
+      powered_non_3c: false,
+      required_cost_and_compliance_items: [],
+    };
+  }
+
   const redOceanHits = [];
-  for (const [key, rule] of Object.entries(RED_OCEAN_RULES)) {
+  for (const [key, rule] of Object.entries(RED_OCEAN_CATEGORY_EXACT)) {
     if (!avoidCfg[key]) continue;
     const explicitFlag =
-      (key === 'apparel' && (item?.is_apparel === true || item?.is_apparel_or_shoes === true)) ||
+      (key === 'apparel' && (item?.is_apparel === true || item?.is_shoes === true || item?.is_apparel_or_shoes === true)) ||
       (key === 'consumer_electronics_3c' && item?.is_3c_electronics === true) ||
       (key === 'red_ocean_furniture' && item?.is_red_ocean_furniture === true) ||
       (key === 'fda_ingestible_topical' && item?.is_fda_ingestible_topical === true);
-    if (explicitFlag || matchesCategoryRoot(item, rule.rootCategories) || rule.re.test(textBlob)) {
+    if (explicitFlag || matchesStructuredRootCategory(item, rule.exactRoots)) {
       redOceanHits.push(rule.label);
     }
   }
@@ -286,8 +213,7 @@ export function evaluateGate0CategoryBoundary(item, config = {}) {
   const isPowered = Boolean(
     item?.is_powered === true ||
     item?.has_battery === true ||
-    ['builtin', 'included'].includes(String(item?.battery_type || '').toLowerCase()) ||
-    POWERED_RE.test(textBlob),
+    ['builtin', 'included', 'lithium_ion', 'lithium_metal', 'alkaline'].includes(String(item?.battery_type || '').trim().toLowerCase()),
   );
 
   if (isPowered && !allowPoweredNon3c) {
@@ -328,12 +254,13 @@ export function evaluateGate0CategoryBoundary(item, config = {}) {
 }
 
 const MULTI_UNIT_COUPON_RE = /\b(?:buy|purchase|order|get)\s*(?:[2-9]\d*|1\d+|two|three|four|five|six|seven|eight|nine|ten)\b|\b(?:on|with(?:\s+purchase\s+of)?|for|any)\s+(?:[2-9]\d*|1\d+|two|three|four|five|six|seven|eight|nine|ten)\s+(?:or\s+more\b|(?:select|qualifying|eligible)?\s*(?:items?|units?|pcs?|packs?|sets?|bottles?|boxes?)\b)|\b(?:[2-9]\d*|1\d+|two|three|four|five|six|seven|eight|nine|ten)\s*(?:\+|or\s+more)\s*(?:items?|units?|pcs?|packs?|sets?)?\b|\bwhen\s+(?:you\s+)?(?:buy(?:ing)?|purchas(?:e|ing)|order(?:ing)?|spend(?:ing)?\s+on)\s+(?:[2-9]\d*|1\d+|two|three|four|five|six|seven|eight|nine|ten)\b|买\s*[2-9二两三四五六七八九十]\d*\s*(?:件|个|套|盒)?\s*(?:送|减|立减|折|享)|满\s*[2-9二两三四五六七八九十]\d*\s*件|[2-9二两三四五六七八九十]\s*件(?:及以上|起|立减|折)|第\s*[2二两]\s*件|多件/i;
+const CONDITIONAL_SPEND_COUPON_RE = /\bspend(?:\s+at\s+least)?\s*(?:US\$|\$|USD)?\s*\d+|\bminimum\s+(?:purchase|order|spend)\b|\bmin\.?\s+(?:purchase|order|spend)\b|\borders?\s+(?:over|above|of(?:\s+at\s+least)?)\s*(?:US\$|\$|USD)?\s*\d+|\bon\s+(?:US\$|\$|USD)\s*\d+\s*\+|满\s*\d+(?:\.\d+)?\s*(?:减|元|刀|美金|美元)/i;
 const FOREIGN_CURRENCY_COUPON_RE = /(?:€|£|¥|￥|\b(?:EUR|GBP|CAD|AUD|CNY|RMB|JPY|MXN|INR|SEK|PLN|CHF|SGD|HKD)\b|(?:CA|C|A|HK|NT|SG|NZ|MX)\$)/i;
 
 /**
  * Parse a single-unit US-dollar or percentage coupon token without mistaking foreign-currency
- * coupons (`€5`, `CA$5`, `£5`, `¥20`) or multi-unit conditional promos (`Buy 2, save $10`,
- * `Save 10% on 2 or more items`) for single-unit USD checkout discounts.
+ * coupons (`€5`, `CA$5`, `£5`, `¥20`), spend-threshold promos (`Spend $50, Save $10`), or
+ * multi-unit conditional promos (`Buy 2, save $10`) for unconditional single-unit USD checkout discounts.
  */
 export function parseSingleUnitUsdCoupon(rawCoupon) {
   if (rawCoupon === null || rawCoupon === undefined || rawCoupon === '' || rawCoupon === 0) {
@@ -346,7 +273,7 @@ export function parseSingleUnitUsdCoupon(rawCoupon) {
     return { type: 'none', pct: null, usd: null };
   }
   const s = rawCoupon.trim();
-  if (!s || MULTI_UNIT_COUPON_RE.test(s) || FOREIGN_CURRENCY_COUPON_RE.test(s)) {
+  if (!s || MULTI_UNIT_COUPON_RE.test(s) || CONDITIONAL_SPEND_COUPON_RE.test(s) || FOREIGN_CURRENCY_COUPON_RE.test(s)) {
     return { type: 'none', pct: null, usd: null };
   }
   const pctMatch = s.match(/(\d+(?:\.\d+)?)\s*%/);
@@ -439,22 +366,39 @@ export function resolveListingNetPrice(raw) {
 export function resolveAgeDays(raw, asOfDate) {
   if (finite(raw?.age_days) && raw.age_days >= 0) return Math.floor(raw.age_days);
   const launch = raw?.launch_date ?? raw?.available_date ?? raw?.availableDate ?? raw?.first_available_day ?? null;
-  if (isoDate(launch) && isoDate(asOfDate)) {
-    const t0 = Date.parse(`${launch.slice(0, 10)}T00:00:00Z`);
-    const t1 = Date.parse(`${asOfDate.slice(0, 10)}T00:00:00Z`);
-    if (Number.isFinite(t0) && Number.isFinite(t1) && t1 >= t0) {
-      return Math.floor((t1 - t0) / 86400000);
-    }
+  const launchDay = launch != null ? toUsSiteCalendarDate(launch) : null;
+  const asOfDay = asOfDate != null ? toUsSiteCalendarDate(asOfDate) : null;
+  if (launchDay && asOfDay && asOfDay >= launchDay) {
+    return calendarDaysBetweenIso(launchDay, asOfDay);
   }
   return null;
 }
 
-function parseRawDimensionString(dimStr) {
+export function parseRawDimensionString(dimStr) {
   if (typeof dimStr !== 'string' || !dimStr.trim()) return null;
   const nums = [...dimStr.matchAll(/(\d+(?:\.\d+)?)/g)].map(m => Number(m[1]));
-  if (nums.length < 3 || nums.some(n => !finite(n) || n <= 0)) return null;
-  const isCm = /\bcm\b|厘米/i.test(dimStr);
-  const factor = isCm ? 1 / 2.54 : 1;
+  if (nums.length < 3 || nums.slice(0, 3).some(n => !finite(n) || n <= 0)) return null;
+  const strippedUnits = dimStr
+    .replace(/\d+(?:\.\d+)?/g, ' ')
+    .replace(/\b(?:x|by|l|w|h|d|length|width|height|depth|dimensions?|package|product|size)\b/gi, ' ')
+    .replace(/[×*:;,/()[\]\-\s]+/g, ' ')
+    .trim();
+
+  let factor = null;
+  if (!strippedUnits) {
+    factor = 1;
+  } else if (/^(?:(?:mm|millimeters?|millimetres?|毫米)\.?\s*)+$/i.test(strippedUnits)) {
+    factor = 1 / 25.4;
+  } else if (/^(?:(?:cm|centimeters?|centimetres?|厘米|公分)\.?\s*)+$/i.test(strippedUnits)) {
+    factor = 1 / 2.54;
+  } else if (/^(?:(?:m|meters?|metres?|米)\.?\s*)+$/i.test(strippedUnits)) {
+    factor = 100 / 2.54;
+  } else if (/^(?:(?:in|inch|inches|"|″|''|英寸)\.?\s*)+$/i.test(strippedUnits)) {
+    factor = 1;
+  } else if (/^(?:(?:ft|foot|feet|'|英尺)\.?\s*)+$/i.test(strippedUnits)) {
+    factor = 12;
+  }
+  if (factor === null) return null;
   return {
     length_in: round(nums[0] * factor, 4),
     width_in: round(nums[1] * factor, 4),
@@ -462,18 +406,39 @@ function parseRawDimensionString(dimStr) {
   };
 }
 
-function parseRawWeightLb(wtVal) {
+export function parseRawWeightLb(wtVal) {
   if (finite(wtVal) && wtVal > 0) return wtVal;
   if (typeof wtVal !== 'string' || !wtVal.trim()) return null;
-  const m = wtVal.match(/(\d+(?:\.\d+)?)\s*(pounds?|lbs?|ounces?|oz|kg|kilograms?|g|grams?)?/i);
-  if (!m) return null;
-  const num = Number(m[1]);
+  const cleaned = wtVal
+    .trim()
+    .replace(/^(?:(?:item|package|product|shipping|unit)\s+)?(?:weight\s*[:：]?|重量\s*[:：]?)\s*/i, '')
+    .trim();
+  if (!cleaned) return null;
+
+  const compoundMatch = cleaned.match(
+    /^(\d+(?:\.\d+)?)\s*(?:pounds?|lbs?\.?|磅)\s*(?:and\s+|[,/&\s]\s*)?(\d+(?:\.\d+)?)\s*(?:ounces?|oz\.?|盎司)$/i,
+  );
+  if (compoundMatch) {
+    const lbs = Number(compoundMatch[1]);
+    const oz = Number(compoundMatch[2]);
+    if (finite(lbs) && finite(oz) && lbs >= 0 && oz >= 0 && lbs + oz > 0) {
+      return round(lbs + oz / 16, 4);
+    }
+    return null;
+  }
+
+  const singleMatch = cleaned.match(/^(\d+(?:\.\d+)?)\s*([^\d\s].*)?$/);
+  if (!singleMatch) return null;
+  const num = Number(singleMatch[1]);
   if (!finite(num) || num <= 0) return null;
-  const unit = (m[2] || 'lb').toLowerCase();
-  if (unit.startsWith('oz') || unit.startsWith('ounce')) return round(num / 16, 4);
-  if (unit === 'kg' || unit.startsWith('kilogram')) return round(num / 0.45359237, 4);
-  if (unit === 'g' || unit.startsWith('gram')) return round(num / 453.59237, 4);
-  return num;
+  const rawUnit = (singleMatch[2] || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!rawUnit) return num;
+  if (['lb', 'lbs', 'pound', 'pounds', '磅'].includes(rawUnit)) return round(num, 4);
+  if (['oz', 'ounce', 'ounces', '盎司'].includes(rawUnit)) return round(num / 16, 4);
+  if (['kg', 'kgs', 'kilogram', 'kilograms', '千克', '公斤'].includes(rawUnit)) return round(num / 0.45359237, 4);
+  if (['g', 'gm', 'gms', 'gram', 'grams', '克'].includes(rawUnit)) return round(num / 453.59237, 4);
+  if (['mg', 'milligram', 'milligrams', '毫克'].includes(rawUnit)) return round(num / 453592.37, 6);
+  return null;
 }
 
 export function searchListingPackage(row) {
@@ -484,9 +449,37 @@ export function searchListingPackage(row) {
   return { ...dimensions, ...(weight != null ? { unit_weight_lb: weight } : {}) };
 }
 
+function matchesSubFormDefinition(item, def) {
+  if (!def || typeof def !== 'object') return false;
+  if (typeof def.match === 'function') return Boolean(def.match(item));
+  if (typeof def.sub_form_id === 'string' && typeof item?.sub_form_id === 'string' && item.sub_form_id.trim() === def.sub_form_id.trim()) {
+    return true;
+  }
+  if (Array.isArray(def.asins) && def.asins.some(a => String(a ?? '').trim().toUpperCase() === item.asin)) {
+    return true;
+  }
+  if (Array.isArray(def.variant_roles) && typeof item?.variant_role === 'string' && def.variant_roles.includes(item.variant_role)) {
+    return true;
+  }
+  const text = [item?.title, item?.label, item?.spec_summary].filter(v => typeof v === 'string' && v.trim()).join(' ').toLowerCase();
+  const excludedKw = Array.isArray(def.keywords_none) ? def.keywords_none : (Array.isArray(def.exclude_keywords) ? def.exclude_keywords : []);
+  if (excludedKw.some(kw => typeof kw === 'string' && kw.trim() && text.includes(kw.trim().toLowerCase()))) {
+    return false;
+  }
+  if (Array.isArray(def.keywords_all) && def.keywords_all.length > 0) {
+    return def.keywords_all.every(kw => typeof kw === 'string' && kw.trim() && text.includes(kw.trim().toLowerCase()));
+  }
+  if (Array.isArray(def.keywords_any) && def.keywords_any.length > 0) {
+    return def.keywords_any.some(kw => typeof kw === 'string' && kw.trim() && text.includes(kw.trim().toLowerCase()));
+  }
+  return false;
+}
+
 /**
  * Scan 100% of search-page listings WITHOUT `.slice(0, 16)` truncation, preserve `coupon`, `pkgDimensions`,
  * `pkgWeight`, `parent`, and `availableDate`, and split into distinct physical sub-forms BEFORE applying `$29.99` gate.
+ * Supports JSON-serializable declarative definitions (`sub_form_id`, `asins[]`, `variant_roles[]`, `keywords_all[]`)
+ * as well as legacy JS predicate functions (`def.match`).
  */
 export function splitSearchPageSubForms(rawItems = [], subFormDefinitions = []) {
   if (!Array.isArray(rawItems)) throw new TypeError('rawItems must be an array.');
@@ -521,8 +514,8 @@ export function splitSearchPageSubForms(rawItems = [], subFormDefinitions = []) 
   const unmatched = [];
   const buckets = new Map(subFormDefinitions.map(def => [def.sub_form_id, []]));
   for (const item of normalizedItems) {
-    const matchedDef = subFormDefinitions.find(def => typeof def?.match === 'function' && def.match(item));
-    if (matchedDef) buckets.get(matchedDef.sub_form_id).push(item);
+    const matchedDef = subFormDefinitions.find(def => matchesSubFormDefinition(item, def));
+    if (matchedDef) buckets.get(matchedDef.sub_form_id).push({ ...item, sub_form_id: item.sub_form_id ?? matchedDef.sub_form_id });
     else unmatched.push(item);
   }
 
@@ -816,7 +809,12 @@ export function resolveHolidayPromoReference(raw, netPrice, {
   const age = resolveAgeDays(raw, as_of_date);
   if (age === null || age < spiral_max_age_days + 1 || !finite(netPrice) || netPrice <= 0) return null;
   if (detectKeepaVeteranClearanceOrWar(raw)) return null;
-  if (raw?.ai_qualitative_bucket === 'temporary_event_promo' || raw?.temporary_event_promo === true) {
+  if (
+    raw?.ai_qualitative_bucket === 'temporary_event_promo' ||
+    raw?.ai_qualitative_bucket === 'temporary_promo' ||
+    raw?.temporary_event_promo === true ||
+    raw?.temporary_promo === true
+  ) {
     return historicalPrices(raw)[0] ?? null;
   }
   const priceRes = resolveListingNetPrice(raw);
@@ -869,6 +867,21 @@ function resolveMonthlyUnits(raw) {
   return null;
 }
 
+function resolveVerifiedChildUnits(raw) {
+  for (const key of ['verified_child_units', 'child_units_30d', 'child_monthly_units', 'past_month_bought_floor']) {
+    if (finite(raw?.[key]) && raw[key] >= 0) return raw[key];
+  }
+  return null;
+}
+
+function resolveReportedVariationCount(raw) {
+  for (const key of ['variations', 'variationCount', 'variant_count']) {
+    const v = raw?.[key];
+    if (Number.isInteger(v) && v >= 1) return v;
+  }
+  return null;
+}
+
 function resolveParentAsinKey(raw) {
   const p = raw?.parent_asin ?? raw?.parentAsin ?? raw?.parent ?? null;
   if (typeof p === 'string' && p.trim()) return p.trim().toUpperCase();
@@ -877,15 +890,16 @@ function resolveParentAsinKey(raw) {
 
 /**
  * Deterministic sales-weighted quantile over distinct net_price_usd levels.
- * Aggregates monthly_units across tied net prices first and uses first-passage
- * empirical quantile (never inventing untraded midpoint prices).
+ * Aggregates quantile_weight_units (or monthly_units on pure comparable parents) across tied net prices first
+ * and uses first-passage empirical quantile (never inventing untraded midpoint prices).
  */
 export function weightedQuantile(rows, q) {
   if (!Array.isArray(rows) || rows.length === 0) return null;
   const sorted = [...rows].sort((a, b) => a.net_price_usd - b.net_price_usd || String(a.asin || '').localeCompare(String(b.asin || '')));
   const grouped = [];
   for (const r of sorted) {
-    const w = finite(r.monthly_units) && r.monthly_units > 0 ? r.monthly_units : 1;
+    const rawWeight = r.quantile_weight_units !== undefined ? r.quantile_weight_units : r.monthly_units;
+    const w = finite(rawWeight) && rawWeight > 0 ? rawWeight : 1;
     const last = grouped[grouped.length - 1];
     if (last && Math.abs(last.net_price_usd - r.net_price_usd) <= 1e-9) {
       last.weight += w;
@@ -1045,9 +1059,25 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
     return !resolvedTargetTier || !st || st === resolvedTargetTier;
   };
 
+  // Pre-track reported variation counts and mixed/decoy sibling presence per parent_asin across ALL input listings
+  const reportedVariationsByParent = new Map();
+  const parentsWithExcludedSibling = new Set();
+  const targetSubFormId = typeof options.target_sub_form_id === 'string' && options.target_sub_form_id.trim()
+    ? options.target_sub_form_id.trim()
+    : null;
+  for (const { raw } of asinDeduped) {
+    const pKey = resolveParentAsinKey(raw);
+    if (!pKey) continue;
+    const repVars = resolveReportedVariationCount(raw);
+    if (repVars !== null) {
+      reportedVariationsByParent.set(pKey, Math.max(reportedVariationsByParent.get(pKey) ?? 0, repVars));
+    }
+  }
+
   // Step 2: Filter spec mismatch / FBM / zombies / CPSC children / size tier FIRST so an ineligible sibling
   // (e.g. FBM or bare accessory part) never evicts a valid FBA complete-kit sibling under the same parent_asin!
   for (const { raw, asin } of asinDeduped) {
+    const parentAsinKey = resolveParentAsinKey(raw);
     const ageDays = resolveAgeDays(raw, as_of_date);
     const fulfillment = resolveFulfillment(raw);
     const judgeEntry = marketJudgeByAsin.get(asin) ??
@@ -1058,15 +1088,33 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
     const rawAiReasonZh = typeof judgeEntry?.reason_zh === 'string' && judgeEntry.reason_zh.trim()
       ? judgeEntry.reason_zh.trim()
       : (typeof raw?.ai_reason_zh === 'string' && raw.ai_reason_zh.trim() ? raw.ai_reason_zh.trim() : null);
+    const rawVariantRole = typeof (judgeEntry?.variant_role ?? raw?.variant_role) === 'string' &&
+      VALID_VARIANT_ROLES.includes((judgeEntry?.variant_role ?? raw?.variant_role).trim())
+      ? (judgeEntry?.variant_role ?? raw?.variant_role).trim()
+      : null;
+    const rawSubFormId = typeof (judgeEntry?.sub_form_id ?? raw?.sub_form_id) === 'string' &&
+      (judgeEntry?.sub_form_id ?? raw?.sub_form_id).trim()
+      ? (judgeEntry?.sub_form_id ?? raw?.sub_form_id).trim()
+      : null;
+    const rawVisualMoldClusterId = typeof (judgeEntry?.visual_mold_cluster_id ?? raw?.visual_mold_cluster_id) === 'string' &&
+      (judgeEntry?.visual_mold_cluster_id ?? raw?.visual_mold_cluster_id).trim()
+      ? (judgeEntry?.visual_mold_cluster_id ?? raw?.visual_mold_cluster_id).trim()
+      : null;
+    const isSubFormMismatch = Boolean(targetSubFormId && rawSubFormId && rawSubFormId !== targetSubFormId);
     const isExplicitSpecMismatch = (
       raw?.spec_matched === false ||
       raw?.matched_spec === false ||
       raw?.is_bare_part === true ||
       raw?.is_accessory_only === true ||
+      (rawVariantRole !== null && NON_COMPARABLE_VARIANT_ROLES.has(rawVariantRole)) ||
+      isSubFormMismatch ||
       rawAiBucket === 'spec_mismatch_or_accessory' ||
       rawAiBucket === 'bare_part_or_different_spec' ||
       rawAiBucket === 'multi_pack_or_bundle_variant'
     );
+    if (isExplicitSpecMismatch && parentAsinKey) {
+      parentsWithExcludedSibling.add(parentAsinKey);
+    }
     const priceRes = resolveListingNetPrice(raw);
     if (!priceRes.valid) {
       excluded.push({ asin, reason_code: 'invalid_price', reason: 'Missing or non-positive price.' });
@@ -1210,7 +1258,12 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       !keepaInfo.datedEvidenceBlocked &&
       !keepaInfo.parsedUnsteady &&
       regularReference !== null &&
-      (raw?.ai_qualitative_bucket === 'temporary_event_promo' || raw?.temporary_event_promo === true),
+      (
+        temporaryPromo(raw?.ai_qualitative_bucket) ||
+        temporaryPromo(decision?.bucket) ||
+        raw?.temporary_event_promo === true ||
+        raw?.temporary_promo === true
+      ),
     );
     const explicitKeepaUnsteady = Boolean(
       !keepaInfo.datedEvidenceBlocked && !judgeVerified && (
@@ -1310,6 +1363,13 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         ...(isVeteranClearanceOrWar ? { veteran_clearance_or_war_watch: true, watch_label_zh: aiReasonZh ?? '老品清仓／恶战波动' } : {}),
         ...(aiBucket ? { ai_qualitative_bucket: aiBucket } : {}),
         ...(aiReasonZh ? { ai_reason_zh: aiReasonZh } : {}),
+        ...(rawVariantRole ? { variant_role: rawVariantRole } : {}),
+        ...(rawSubFormId ? { sub_form_id: rawSubFormId } : {}),
+        ...(rawVisualMoldClusterId ? { visual_mold_cluster_id: rawVisualMoldClusterId } : {}),
+        ...(typeof (raw?.seller_id ?? raw?.sellerId) === 'string' && (raw?.seller_id ?? raw?.sellerId).trim()
+          ? { seller_id: (raw?.seller_id ?? raw?.sellerId).trim() }
+          : {}),
+        ...(resolveVerifiedChildUnits(raw) !== null ? { verified_child_units: resolveVerifiedChildUnits(raw) } : {}),
         ...(explicitKeepaUnsteady ? { keepa_price_unsteady: true } : {}),
         ...(seedMergedUnverified ? { seed_merged_unverified_price: true } : {}),
         monthly_units: monthlyUnits,
@@ -1366,7 +1426,14 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
     const parentWinners = [];
     for (const [parentKey, group] of [...byParent.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
       if (group.length === 1) {
-        parentWinners.push(group[0]);
+        const single = group[0];
+        const repVars = reportedVariationsByParent.get(parentKey) ?? null;
+        const isMixedOrUnexpanded = parentsWithExcludedSibling.has(parentKey) || (repVars !== null && repVars > 1);
+        if (isMixedOrUnexpanded) {
+          single.cand.parent_sales_pool_mixed_or_unexpanded = true;
+          single.cand.quantile_weight_units = single.cand.verified_child_units ?? 1;
+        }
+        parentWinners.push(single);
         continue;
       }
       const singleCouponFrac = e => e.cand.single_coupon_fraction ?? e.cand.discount_fraction;
@@ -1385,22 +1452,51 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         if (e.cand.age_days !== null && e.cand.age_days > spiral_max_age_days) return 2;
         return 1;
       };
+      const variantRoleRank = e => (
+        e.cand.variant_role === 'target_complete_kit' ? 2
+          : (e.cand.variant_role === 'pure_color_sibling' ? 1 : 0)
+      );
+      const sortedGroupPrices = group.map(e => e.cand.net_price_usd).filter(finite).sort((x, y) => x - y);
+      const groupMedianPrice = sortedGroupPrices.length === 0
+        ? 0
+        : (sortedGroupPrices.length % 2 === 1
+          ? sortedGroupPrices[Math.floor(sortedGroupPrices.length / 2)]
+          : (sortedGroupPrices[sortedGroupPrices.length / 2 - 1] + sortedGroupPrices[sortedGroupPrices.length / 2]) / 2);
       const sortedGroup = [...group].sort((a, b) => {
         const aRank = ageTierRank(a);
         const bRank = ageTierRank(b);
         if (bRank !== aRank) return bRank - aRank;
+        const aRole = variantRoleRank(a);
+        const bRole = variantRoleRank(b);
+        if (bRole !== aRole) return bRole - aRole;
         const aHeavyCoupon = isolate_heavy_coupon_outliers && singleCouponFrac(a) >= heavy_coupon_threshold && !a.cand.keepa_steady_reference ? 1 : 0;
         const bHeavyCoupon = isolate_heavy_coupon_outliers && singleCouponFrac(b) >= heavy_coupon_threshold && !b.cand.keepa_steady_reference ? 1 : 0;
         if (aHeavyCoupon !== bHeavyCoupon) return aHeavyCoupon - bHeavyCoupon;
         const aBest = a.raw?.is_best_selling_variant === true || a.raw?.bestSellingVariant === true ? 1 : 0;
         const bBest = b.raw?.is_best_selling_variant === true || b.raw?.bestSellingVariant === true ? 1 : 0;
         if (bBest !== aBest) return bBest - aBest;
+        const aChildU = a.cand.verified_child_units ?? -1;
+        const bChildU = b.cand.verified_child_units ?? -1;
+        if (bChildU !== aChildU) return bChildU - aChildU;
         const aU = a.cand.monthly_units ?? -1;
         const bU = b.cand.monthly_units ?? -1;
         if (bU !== aU) return bU - aU;
+        const aDist = Math.abs((a.cand.net_price_usd ?? groupMedianPrice) - groupMedianPrice);
+        const bDist = Math.abs((b.cand.net_price_usd ?? groupMedianPrice) - groupMedianPrice);
+        if (Math.abs(aDist - bDist) > 1e-9) return aDist - bDist;
+        if (Math.abs((b.cand.net_price_usd ?? 0) - (a.cand.net_price_usd ?? 0)) > 1e-9) {
+          return (b.cand.net_price_usd ?? 0) - (a.cand.net_price_usd ?? 0);
+        }
         return a.cand.asin.localeCompare(b.cand.asin);
       });
       const winner = sortedGroup[0];
+      const repVars = reportedVariationsByParent.get(parentKey) ?? null;
+      const isMixedOrUnexpanded = parentsWithExcludedSibling.has(parentKey) || (repVars !== null && repVars > group.length);
+      if (isMixedOrUnexpanded) {
+        const sumVerifiedChildren = group.reduce((acc, g) => acc + (g.cand.verified_child_units ?? 0), 0);
+        winner.cand.parent_sales_pool_mixed_or_unexpanded = true;
+        winner.cand.quantile_weight_units = sumVerifiedChildren > 0 ? sumVerifiedChildren : 1;
+      }
       parentWinners.push(winner);
       for (const sib of sortedGroup.slice(1)) {
         const sibRecord = {
@@ -1780,8 +1876,26 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
   const impliedMarginSpreadPp = computeImpliedMarginSpreadPp(p25, p75, options);
 
   const parentAnchorKeyOf = row => row.parent_asin ?? row.asin;
+  const sellerOrMoldAnchorKeyOf = row => {
+    if (typeof row?.seller_id === 'string' && row.seller_id.trim()) {
+      return `seller:${row.seller_id.trim().toUpperCase()}`;
+    }
+    const normBrand = typeof row?.brand === 'string' ? row.brand.trim().toLowerCase().replace(/\s+/g, ' ') : '';
+    if (normBrand && !['generic', 'unbranded', 'unknown', 'n/a', 'none', '-'].includes(normBrand)) {
+      return `brand:${normBrand}`;
+    }
+    if (typeof row?.visual_mold_cluster_id === 'string' && row.visual_mold_cluster_id.trim()) {
+      return `mold:${row.visual_mold_cluster_id.trim()}`;
+    }
+    return parentAnchorKeyOf(row);
+  };
   const distinctParentAnchors = [...new Set(mainstreamPool.map(parentAnchorKeyOf))].sort();
+  const distinctSellerOrMoldAnchors = [...new Set(mainstreamPool.map(sellerOrMoldAnchorKeyOf))].sort();
   const singleParentAnchorWarning = mainstreamPool.length > 0 && distinctParentAnchors.length === 1;
+  const singleSellerOrMoldAnchorWarning = mainstreamPool.length > 0 && distinctSellerOrMoldAnchors.length === 1;
+  const singleSellerOrMoldAnchorNoteZh = singleSellerOrMoldAnchorWarning && !singleParentAnchorWarning
+    ? `跨父体同卖家／同公模锚点提醒（非阻断）：主价位带虽含 ${distinctParentAnchors.length} 个父体 ASIN，但归属同一独立卖家／品牌或公模簇（${distinctSellerOrMoldAnchors[0]}），谨防单卖家多链接克隆假象。`
+    : null;
   const singleParentAnchorNoteZh = singleParentAnchorWarning
     ? `单父体锚点提醒（非阻断）：当前主价位带仅由 1 个父体 ASIN（${distinctParentAnchors[0]}）支撑，定价空间与代表性请人工核实。`
     : null;
@@ -1839,10 +1953,15 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
     ...(topAmberBannerZh ? { top_amber_banner_zh: topAmberBannerZh } : {}),
     peer_count: mainstreamPool.length,
     distinct_parent_anchor_count: distinctParentAnchors.length,
+    distinct_seller_or_mold_anchor_count: distinctSellerOrMoldAnchors.length,
     single_parent_anchor_warning: singleParentAnchorWarning,
+    single_seller_or_mold_anchor_warning: singleSellerOrMoldAnchorWarning,
     ...(singleParentAnchorWarning ? {
       single_parent_anchor_asins: distinctParentAnchors,
       single_parent_anchor_note_zh: singleParentAnchorNoteZh,
+    } : {}),
+    ...(singleSellerOrMoldAnchorNoteZh ? {
+      single_seller_or_mold_anchor_note_zh: singleSellerOrMoldAnchorNoteZh,
     } : {}),
     high_price_single_parent_anchor_warning: highPriceSingleParentAnchorWarning,
     ...(highPriceSingleParentAnchor ? { high_price_single_parent_anchor: highPriceSingleParentAnchor } : {}),
@@ -1879,6 +1998,8 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
   }
   if (singleParentAnchorWarning) {
     alarmReasons.push(singleParentAnchorNoteZh);
+  } else if (singleSellerOrMoldAnchorNoteZh) {
+    alarmReasons.push(singleSellerOrMoldAnchorNoteZh);
   } else if (highPriceSingleParentAnchorWarning && highPriceSingleParentAnchor) {
     alarmReasons.push(highPriceSingleParentAnchor.note_zh);
   }
@@ -1941,10 +2062,15 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       low_peer_count: mainstreamPool.length < 2,
       low_peer_blocks_gate1a: false,
       distinct_parent_anchor_count: distinctParentAnchors.length,
+      distinct_seller_or_mold_anchor_count: distinctSellerOrMoldAnchors.length,
       single_parent_anchor_warning: singleParentAnchorWarning,
+      single_seller_or_mold_anchor_warning: singleSellerOrMoldAnchorWarning,
       ...(singleParentAnchorWarning ? {
         single_parent_anchor_asins: distinctParentAnchors,
         single_parent_anchor_note_zh: singleParentAnchorNoteZh,
+      } : {}),
+      ...(singleSellerOrMoldAnchorNoteZh ? {
+        single_seller_or_mold_anchor_note_zh: singleSellerOrMoldAnchorNoteZh,
       } : {}),
       high_price_single_parent_anchor_warning: highPriceSingleParentAnchorWarning,
       ...(highPriceSingleParentAnchor ? { high_price_single_parent_anchor: highPriceSingleParentAnchor } : {}),

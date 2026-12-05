@@ -8,23 +8,50 @@ function peerAsin(input) {
 }
 
 export function packSpecMatcherInputs(inputs) {
+  if (!Array.isArray(inputs) || inputs.length === 0) {
+    throw new TypeError('packSpecMatcherInputs requires a nonempty array of peer inputs.');
+  }
   const first = inputs[0];
   const images = [];
   const positions = new Map();
+  const internImage = image => {
+    if (!positions.has(image)) {
+      positions.set(image, images.length);
+      images.push(image);
+    }
+    return positions.get(image);
+  };
   const peers = inputs.map(input => {
-    const imageIndices = (input.images ?? input.image_urls ?? []).map(image => {
-      if (!positions.has(image)) {
-        positions.set(image, images.length);
-        images.push(image);
+    const asin = peerAsin(input);
+    const hasSplitTargetAndPeer =
+      Array.isArray(input.target_images) && input.target_images.length > 0 &&
+      Array.isArray(input.peer_images) && input.peer_images.length > 0;
+    let targetImageIndices = null;
+    let peerImageIndices = null;
+    let imageIndices;
+    if (hasSplitTargetAndPeer) {
+      const targetSet = new Set(input.target_images);
+      if (input.peer_images.some(img => targetSet.has(img))) {
+        throw new TypeError(`SpecMatcher self-image collision for peer ${asin}: peer_images repeats a target_images URI.`);
       }
-      return positions.get(image);
-    });
+      targetImageIndices = input.target_images.map(internImage);
+      peerImageIndices = input.peer_images.map(internImage);
+      imageIndices = [...targetImageIndices, ...peerImageIndices];
+    } else {
+      const rawImages = input.images ?? input.image_urls ?? [];
+      imageIndices = rawImages.map(internImage);
+      if (imageIndices.length >= 2 && new Set(imageIndices).size < 2) {
+        throw new TypeError(`SpecMatcher self-image collision for peer ${asin}: target and peer image indices are identical.`);
+      }
+    }
     return {
-      asin: peerAsin(input),
+      asin,
       scope: input.scope ?? input.comparison_scope ?? 'stage2_peer_comparability',
       peer_listing: input.peer_listing ?? input.subject_spec,
       evidence_refs: input.evidence_refs ?? [],
       image_indices: imageIndices,
+      ...(targetImageIndices ? { target_image_indices: targetImageIndices } : {}),
+      ...(peerImageIndices ? { peer_image_indices: peerImageIndices } : {}),
     };
   });
   const identifiers = Object.fromEntries(Object.entries(workflowScope(first)).filter(([, value]) => value != null));

@@ -9,7 +9,8 @@ import { factorySearchState } from './sourcing-factories.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { readSelectionWorkflowLine } from './selection-evidence.mjs';
 import { SelectionRunJournal } from './selection-loop-journal.mjs';
-import { applyPeerComparabilityRulings } from './peer-comparability-rulings.mjs';
+import { applyPeerComparabilityRulings, normalizeComparabilityTargetKey, scenarioAsins } from './peer-comparability-rulings.mjs';
+import { cardEconomicsSha256 } from './card-review-packet.mjs';
 
 export function mergeCardObservation(entry, incoming, { replaceLeafRanking = false } = {}) {
   if (!entry) return incoming;
@@ -63,6 +64,44 @@ function needsNextFactory({ margins, factories, score, quotes }) {
 function makePrepared(entry, context) {
   const history = entry.gate4_history ?? [];
   const rulings = [];
+  const formId = entry.candidate?.id ?? entry.id ?? entry.form?.form_id ?? null;
+  const storedForm = formId ? context.store.getCandidateForm(formId) : null;
+  const preExcludedAsins = new Set(entry.excluded_peer_asins ?? []);
+  if (history.length && formId) {
+    const preSpecSha = storedForm?.spec_sha256 ?? (entry.form ? specificationSha256(entry.form) : entry.candidate?.spec_sha256 ?? null);
+    const preSpecVer = storedForm?.spec_version ?? entry.form?.spec_version ?? entry.candidate?.spec_version ?? 1;
+    if (preSpecSha) {
+      const preIdentity = { id: formId, spec_version: preSpecVer, spec_sha256: preSpecSha };
+      for (const prior of history) {
+        for (const ruling of historicalPhysicalRulings(preIdentity, prior, context)) {
+          if (ruling.status === 'confirmed_excluded' || ruling.status === 'pending_evidence') {
+            const targetKey = normalizeComparabilityTargetKey(ruling.subject_id);
+            if (targetKey && /^[A-Z0-9]{10}$/.test(targetKey)) preExcludedAsins.add(targetKey);
+          }
+        }
+      }
+    }
+  }
+  let entryForBatch = entry;
+  if (preExcludedAsins.size > 0) {
+    entryForBatch = structuredClone(entry);
+    entryForBatch.excluded_peer_asins = [...preExcludedAsins];
+    const candTarget = entryForBatch.candidate ?? entryForBatch;
+    const refObj = candTarget.screening?.reference_price_usd;
+    const refAsin = normalizeComparabilityTargetKey(refObj?.target_variant_asin);
+    if (refAsin && preExcludedAsins.has(refAsin)) {
+      candTarget.screening.reference_price_usd = { unit: 'USD', value: null };
+    }
+    const notExcludedScenario = sc => !scenarioAsins(sc).some(a => preExcludedAsins.has(a));
+    for (const container of [entryForBatch, entryForBatch.evergreen_2027, candTarget.economics, ...(candTarget.economics?.operating_periods ?? [])]) {
+      if (!container || typeof container !== 'object') continue;
+      for (const key of ['scenario_builders', 'scenarios', 'off_peak_scenarios', 'stress_scenarios']) {
+        if (Array.isArray(container[key])) {
+          container[key] = container[key].filter(notExcludedScenario);
+        }
+      }
+    }
+  }
   const prepared = prepareLiveBatch({
     ...context,
     deferReview: true,
@@ -79,7 +118,7 @@ function makePrepared(entry, context) {
       return amendments;
     },
     spec: {
-      candidates: [entry],
+      candidates: [entryForBatch],
       discovery_source_receipts: entry.discovery_source_receipts ?? [],
       raw_receipt_files: entry.raw_receipt_files ?? [],
       reviews: entry.gate4_history?.length ? undefined : context.manifest.reviews,
@@ -87,6 +126,7 @@ function makePrepared(entry, context) {
       as_of_date: context.asOfDate,
       batch_started_at: context.journal.startedAt,
       batch_completed_at: context.journal.completedAt ?? context.store._now(),
+      allow_cross_day_advance: context.journal.completedAt == null,
     },
   });
   if (rulings.length) prepared.boundBatch.candidates[0] = applyPeerComparabilityRulings(prepared.boundBatch.candidates[0], rulings);
@@ -452,8 +492,12 @@ function routeGate4Finding({ reviewed, review, claim, observed, options, already
   const priceFinding = findings.some(subject => subject.finding_kind === 'incorrect_price_or_margin');
   // Attaching an arithmetic finding may suspend its ASIN. The comparison needs
   // the original invoice/fee basis before that suspension, on the same peers.
-  const originalMargin = priceFinding && corrections && (alreadyAttached || findings.length > 1)
-    ? inspectEvidence(original, claim, options).margins : observed.margins;
+  const baselineBeforeCorrection = priceFinding && corrections && (alreadyAttached || findings.length > 1)
+    ? inspectEvidence(original, claim, options) : observed;
+  const originalMargin = baselineBeforeCorrection.margins;
+  const originalEconomicsSha = baselineBeforeCorrection.candidate
+    ? cardEconomicsSha256(baselineBeforeCorrection.candidate)
+    : null;
   const proposed = corrections?.sp_api_calibration_inputs?.feesEstimateRaw;
   const superseded = observed.candidate.sp_api_calibration?.fee_receipt_sha256s;
   if (priceFinding && proposed && corrections.raw_receipt_files?.length && superseded?.length) {
@@ -463,9 +507,10 @@ function routeGate4Finding({ reviewed, review, claim, observed, options, already
   const { candidate, factories, margins } = rebuilt;
   let score = rebuilt.score;
   const changedMargin = margins != null && canonicalJson(margins) !== canonicalJson(originalMargin ?? null);
+  const changedEconomics = changedMargin || (originalEconomicsSha !== null && cardEconomicsSha256(candidate) !== originalEconomicsSha);
   const hasVerifiedCorrection = corrections != null &&
     (!corrections.sp_api_calibration_inputs || candidate.sp_api_calibration?.finalist_calibration_complete);
-  const stillPending = previouslyChecked || margins == null || (priceFinding && (!hasVerifiedCorrection || !changedMargin));
+  const stillPending = previouslyChecked || margins == null || (priceFinding && (!hasVerifiedCorrection || !changedEconomics));
   if (stillPending) {
     candidate.selection_hold = 'pending_evidence';
     score = scoreCandidate(candidate, profile);

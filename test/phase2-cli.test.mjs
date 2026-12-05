@@ -285,7 +285,7 @@ test('a read-only assembly ledger counts only this batch’s waves and exposes a
     assert.equal(blank.remaining, 0);
     assert.deepEqual(Object.values(blank.waves[0].directions), Array(5).fill('not_scheduled'));
     assert.equal(blank.dispositions.packaging_redesign_shortlist, 0);
-    assert.equal(blank.dispositions.hard_excluded, 2);
+    assert.equal(blank.dispositions.hard_excluded, 1);
     assert.equal(blank.dispositions.deferred, 1);
     assert.deepEqual(blank.scratched.map(row => row.form_id).sort(), [seasonal.id, lowPrice.id]);
     const store = openSelectionStore(path);
@@ -309,7 +309,8 @@ test('a read-only assembly ledger counts only this batch’s waves and exposes a
       assert.deepEqual(ledger.waves.map(row => row.wave_id), ['current']);
       assert.deepEqual(ledger.waves[0].directions, wave.directions);
       assert.equal(ledger.scratched.filter(row => row.lead_id === 'same-lead').length, 1);
-      assert.equal(ledger.dispositions.hard_excluded, blank.dispositions.hard_excluded + 1);
+      assert.equal(ledger.dispositions.hard_excluded, blank.dispositions.hard_excluded);
+      assert.equal(ledger.dispositions.gate0_channel_skipped, 1);
       store.db.exec('DROP TABLE reservoir_items; DROP TABLE discovery_waves; DROP TABLE calibration_tracking; DROP TABLE lead_form_links; DROP TABLE raw_leads');
       const legacy = await exportLedger();
       assert.equal(legacy.remaining, null);
@@ -1110,6 +1111,8 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
           event_dedup_key: 'reddit-syn-1',
           verbatim_excerpt: 'solid wood desktop paint rack organizer for 1oz bottles',
           buyer_task: 'organize paint bottles',
+          target_form_role: 'standalone_product',
+          aligned_with_buyer_task: true,
           candidate_phrases: ['wood paint rack organizer'],
           notes: 'synthetic alpha',
         });
@@ -1124,6 +1127,8 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
           event_dedup_key: 'pinterest-syn-2',
           verbatim_excerpt: 'compact bamboo drawer tray with removable dividers for craft tools',
           buyer_task: 'organize craft tools',
+          target_form_role: 'standalone_product',
+          aligned_with_buyer_task: true,
           candidate_phrases: ['bamboo drawer tray'],
           notes: 'synthetic beta',
         });
@@ -1222,7 +1227,8 @@ test('workflow Batch verifies quotes and reverse terms after the build files mov
   const extract = excerpt => ({
     schema_version: 1, contract: 'SocialBridgeExtractor', status: 'extracted', platform: social.platform,
     source_ref: social.source_ref, source_url: null, observed_at: social.observed_at, event_dedup_key: social.event_dedup_key,
-    verbatim_excerpt: excerpt, buyer_task: 'organize', candidate_phrases: ['desk tray'], notes: null,
+    verbatim_excerpt: excerpt, buyer_task: 'organize', target_form_role: 'standalone_product',
+    aligned_with_buyer_task: true, candidate_phrases: ['desk tray'], notes: null,
   });
   const rawAddress = 'fixture' + '@example.invalid';
   for (const [task, input, answer, immediate, usable = false] of [
@@ -1230,12 +1236,11 @@ test('workflow Batch verifies quotes and reverse terms after the build files mov
     ['social-bridge', { ...social, post_text: social.post_text + ' Contact ' + rawAddress },
       extract('Contact [REDACTED_EMAIL]'), false, true],
     ['main-purchase-entry', main, { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-      main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [] }, false],
+      main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] }, false],
     ['main-purchase-entry', main, { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-      main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [] }, true],
+      main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] }, true],
     ['market-observation', market, { schema_version: 1, contract: 'MarketObservationJudge', form_id: main.form_id,
       market_summary_zh: '仅记录第一款。', peer_observations: [{ asin: peers[0].asin, mandatory_facts: {
-        observed_price_usd: 40, keepa_high_usd: null, keepa_low_usd: null, review_count: null,
         keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: null,
       }, qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true,
         keep_in_observation_bar: false, reason_zh: '同款可比。' } }] }, false],
@@ -1293,7 +1298,7 @@ async function withPurchaseBatch(check, { rejectFirstUpload = false } = {}) {
     const input = { form_id: 'synthetic-tray', spec_version: 1, source_channel: 'reddit', reverse_receipts: [
       { provider: 'sif', receipt_ref: 'synthetic:reverse', terms: [{ query: 'desk tray' }] }] };
     const payload = { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-      main_entries: ['desk tray'], long_tail_opportunistic_terms: [] };
+      main_entries: ['desk tray'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] };
     const source = join(dir, 'input.json');
     const wire = join(dir, 'batch.jsonl');
     const manifest = wire + '.workflow.json';
@@ -4278,5 +4283,120 @@ test('the selection loop CLI distinguishes a missing intake receipt from an expl
     const store = openSelectionStore(db, { readOnly: true });
     try { assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM candidate_presentations').get().n, 0); }
     finally { store.close(); }
+  });
+});
+
+test('Astra #1: 1688-search-rank and luna-triage CLI replay archived v1 wf: logical request IDs at $0 without calling createDecision', async () => {
+  const { buildArchived1688SearchRankingDecisionsRequests, buildArchivedStage1DecisionsRequests } = await import('../src/openai/workflow-tasks.mjs');
+  const { workflowLogicalRequestId } = await import('../src/openai/idempotent-executor.mjs');
+
+  await withTempDirAsync('astra-1-archived-luna-cli-', async dir => {
+    const { dbPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const credPath = join(dir, 'cred.json');
+    writeFileSync(credPath, JSON.stringify({ api_key: 'sk-test-offline-replay-00000000000000000000' }));
+
+    // 1) Seed an archived v1 `wf:1688-search-rank:...` receipt (2 questions per offer)
+    const rankInput = {
+      form_id: 'form-v1-rank',
+      spec_version: 1,
+      target_spec: { form_id: 'form-v1-rank', buyer_task: 'Stainless steel cabinet pull 12-pack', spec_version: 1 },
+      offers: [{ offer_id: 'off-1001', factory_id: 'fac-1', title: '304不锈钢拉手12支装', price_cny: 36, moq: 20 }],
+    };
+    const v1RankReq = buildArchived1688SearchRankingDecisionsRequests({
+      offers: rankInput.offers,
+      targetSpec: rankInput.target_spec,
+    })[0];
+    const v1RankLogicalId = workflowLogicalRequestId('luna-1688-rank', rankInput, v1RankReq, 'openai-default');
+    const v1RankResp = {
+      id: 'dec_v1_rank_1',
+      model: 'gpt-6-luna',
+      usage: { input_tokens: 120, output_tokens: 20 },
+      decisions: v1RankReq.questions.map(q => {
+        const firstOpt = q.options?.[0] ?? q.choices?.[0];
+        return {
+          ...(q.id ? { id: q.id } : {}),
+          ...(q.name ? { name: q.name } : {}),
+          type: q.type,
+          value: q.type === 'predicate' ? true : (typeof firstOpt === 'object' ? (firstOpt.value ?? firstOpt.id) : firstOpt),
+        };
+      }),
+    };
+
+    // 2) Seed an archived v1 `wf:luna-triage:...` receipt (2 questions per candidate)
+    const sheetPath = join(dir, 'sheet.png');
+    const sheetBytes = Buffer.from(TINY_PNG_B64, 'base64');
+    writeFileSync(sheetPath, sheetBytes);
+    const sheetDataUrl = 'data:image/png;base64,' + TINY_PNG_B64;
+    const triageInput = {
+      target_spec: { form_id: 'form-v1-triage', buyer_task: 'Store kitchen utensils', spec_version: 1 },
+      listings: [{ asin: 'B0V1PEER01', candidate_id: 'B0V1PEER01', tile_index: 1, title: 'Utensil Holder', price: 39.99 }],
+    };
+    const v1TriageReq = buildArchivedStage1DecisionsRequests({
+      candidates: triageInput.listings,
+      targetSpec: triageInput.target_spec,
+      contactSheetDataUrl: sheetDataUrl,
+      imageDetail: 'high',
+    })[0];
+    const v1TriageLogicalId = workflowLogicalRequestId('luna-triage', triageInput, v1TriageReq, 'openai-default');
+    const v1TriageResp = {
+      id: 'dec_v1_triage_1',
+      model: 'gpt-6-luna',
+      usage: { input_tokens: 150, output_tokens: 20 },
+      decisions: v1TriageReq.questions.map(q => ({
+        ...(q.id ? { id: q.id } : {}),
+        ...(q.name ? { name: q.name } : {}),
+        type: q.type,
+        value: q.type === 'predicate' ? false : 'exact_peer',
+      })),
+    };
+
+    const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
+    try {
+      const seedQueue = [v1RankResp, v1TriageResp];
+      const seedClient = new OpenAiClient({
+        enabled: true,
+        testMode: true,
+        credentialFile: credPath,
+        ledger,
+        defaultAccountScope: 'openai-default',
+        fetchImpl: async () => {
+          const next = seedQueue.shift();
+          return makeJsonResponse(200, next);
+        },
+      });
+      await seedClient.createDecision(v1RankReq, { logicalRequestId: v1RankLogicalId, accountScope: 'openai-default' });
+      await seedClient.createDecision(v1TriageReq, { logicalRequestId: v1TriageLogicalId, accountScope: 'openai-default' });
+    } finally {
+      ledger.close();
+    }
+
+    let postCount = 0;
+    const failFetch = async () => { postCount++; throw new Error('Must NOT dispatch live HTTP POST when archived v1 receipt exists!'); };
+
+    const cliHooks = {
+      testLedgerOptions: ledgerOpts,
+      openAiClientOptions: { testMode: true, fetchImpl: failFetch },
+    };
+    const rankInputPath = join(dir, 'rank-in.json');
+    const rankOutPath = join(dir, 'rank-out.json');
+    writeFileSync(rankInputPath, JSON.stringify(rankInput));
+    const rankCli = await runCliMem([
+      'luna-1688-rank', '--db', dbPath, '--input', rankInputPath,
+      '--credential-file', credPath, '--output', rankOutPath,
+    ], cliHooks);
+    assert.equal(rankCli.code, 0, rankCli.stderr || rankCli.stdout);
+    assert.equal(JSON.parse(readFileSync(rankOutPath, 'utf8')).reused_from_ledger, true);
+    assert.equal(postCount, 0);
+
+    const triageInputPath = join(dir, 'triage-in.json');
+    const triageOutPath = join(dir, 'triage-out.json');
+    writeFileSync(triageInputPath, JSON.stringify(triageInput));
+    const triageCli = await runCliMem([
+      'luna-triage', '--db', dbPath, '--listings', triageInputPath,
+      '--contact-sheet', sheetPath, '--credential-file', credPath, '--output', triageOutPath,
+    ], cliHooks);
+    assert.equal(triageCli.code, 0, triageCli.stderr || triageCli.stdout);
+    assert.equal(JSON.parse(readFileSync(triageOutPath, 'utf8')).reused_from_ledger, true);
+    assert.equal(postCount, 0);
   });
 });

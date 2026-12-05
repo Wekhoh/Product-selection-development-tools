@@ -12,7 +12,11 @@ const VALID_PEER_COMPARABILITY_RULING_STATUSES = new Set([
 export function normalizeComparabilityTargetKey(raw) {
   if (!nonemptyStr(raw)) return null;
   const upper = raw.trim().toUpperCase();
-  const stripped = upper.replace(/^(?:PEER|ASIN|COMPETITOR)[-_:\s]+/, '');
+  const stripped = upper
+    .replace(/^(?:(?:PEER|TARGET|COMPETITOR|VARIANT|SUBJECT)[-_:\s]*)*(?:ASIN|PEER|ID)?[-_:\s]+/, '')
+    .trim();
+  const asinMatch = stripped.match(/^([A-Z0-9]{10})\b/);
+  if (asinMatch) return asinMatch[1];
   return stripped || upper;
 }
 

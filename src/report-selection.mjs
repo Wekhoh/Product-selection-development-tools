@@ -1,6 +1,17 @@
 import { sameRevision } from './selection-ledger.mjs';
 export { packagingRescues } from './selection-ledger.mjs';
+import { sanitizeDiagnosticText } from './contracts.mjs';
 import { nonemptyStr } from './utils/objects.mjs';
+
+const US_PHONE_FALLBACK_RE = /(?<!\d)(?:\+?1[-.\s]?)?(?:\([2-9]\d{2}\)[-.\s]?|[2-9]\d{2}[-.\s])\d{3}[-.\s]\d{4}(?!\d)/g;
+const HTML_FALLBACK_CHARS = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+function defaultEscapeCardText(value) {
+  const cleaned = sanitizeDiagnosticText(String(value ?? ''))
+    .replace(/\u65fa\u65fa/g, '1688 问厂')
+    .replace(US_PHONE_FALLBACK_RE, '[REDACTED_PHONE]');
+  return cleaned.replace(/[&<>"']/g, ch => HTML_FALLBACK_CHARS[ch]);
+}
 
 const channelLabels = ['关键词榜单', '精品店与新品店铺', '类目供给缺口', '1688 站内上升榜', '站外真实需求'];
 const channelStates = {
@@ -69,7 +80,8 @@ const visionBanners = {
   missing: '缺少 Terra 验图，工厂所选规格是否齐套待核。',
 };
 
-export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inquiry }) {
+export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inquiry, escape } = {}) {
+  const escapeItem = typeof escape === 'function' ? escape : defaultEscapeCardText;
   const checks = candidate.selection_checks ?? {};
   const gaps = [];
   const skips = [];
@@ -78,8 +90,30 @@ export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inqui
   if (patentGaps.includes('factory_1688_views')) gaps.push('缺 1688 工厂实物侧面／背面／拆件图，待核当前 SKU。');
   if (Number.isSafeInteger(checks.complete_leaf_count)) skips.push('该小类全榜共 ' + checks.complete_leaf_count + ' 款');
   for (const item of candidate.gate4_sample_confirmation_items ?? []) {
-    const reason = String(item.reason ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    const rawReason = String(item?.reason ?? '').trim();
+    if (!rawReason) continue;
+    const reason = escapeItem(rawReason);
     if (reason) skips.push('拿样问厂确认项 · ' + reason);
+  }
+  const specObj = candidate.physical_spec ?? candidate.form ?? {};
+  const allScenarios = [
+    ...(candidate.economics?.scenarios ?? []),
+    ...(candidate.economics?.operating_periods ?? []).flatMap(p => p?.scenarios ?? []),
+  ];
+  const hasUnknownWoodOrMagnet =
+    candidate.contains_wood_or_bamboo === 'unknown' ||
+    candidate.contains_magnet === 'unknown' ||
+    specObj?.contains_wood_or_bamboo === 'unknown' ||
+    specObj?.contains_magnet === 'unknown' ||
+    candidate.wood_or_magnet_status === 'unknown' ||
+    checks.wood_or_magnet_unknown === true ||
+    allScenarios.some(sc =>
+      sc?.wood_or_magnet_sensitivity_crosses_30pct === true ||
+      sc?.cost_ledger?.wood_or_magnet_status === 'unknown' ||
+      sc?.cost_ledger?.source_inputs?.wood_or_magnet_status === 'unknown',
+    );
+  if (hasUnknownWoodOrMagnet && !skips.some(line => line.includes('±¥1/kg'))) {
+    skips.push('拿样问厂确认项 · 木竹／磁吸属性待核实（海卡头程存在 ±¥1/kg 附加费浮动，拿样须实测确认是否含木竹或磁铁）');
   }
   if (checks.main_entry !== true) gaps.push('缺少主买词回执，需求与精准竞价待核。');
   if (checks.pagination !== true) gaps.push('缺少连续翻页见底回执，同款总销量待核。');

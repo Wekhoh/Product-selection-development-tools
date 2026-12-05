@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { makeDatedKeepaReceipt, makeSpApiCatalogItem, makeSpApiFeesEstimate, TINY_PNG_DATA_URI } from './test-fixtures.mjs';
+import { makeDatedKeepaReceipt, makePeerPngDataUri, makeSpApiCatalogItem, makeSpApiFeesEstimate, TINY_PNG_DATA_URI } from './test-fixtures.mjs';
 import { buildStage1DecisionsRequests, prepareWorkflowTaskRequest } from '../../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../../src/openai/idempotent-executor.mjs';
 
@@ -23,8 +23,14 @@ export function bindQuoteEvidence(quote, form, { baseDir = process.cwd(), verdic
     offer_id: offer, sku_label: label, listing_attributes: attrs, images: ['data:image/png;base64,' + bytes.toString('base64')] };
   if (form.spec_sha256) input.spec_sha256 = form.spec_sha256;
   const payload = { schema_version: 1, contract: 'VisionInspector1688', spec_match_verdict: verdict,
-    dimension_weight_findings: { product_dimensions_mm: null, package_dimensions_mm: null, unit_weight_g: null,
-      package_weight_g: null, carton_pack_qty: null, evidence_notes: '合成规格尺寸待核。' },
+    supplier_role_signal: 'source_factory', cloned_from_prior_cluster_id: null,
+    contains_wood_or_bamboo: 'unknown', contains_magnet: 'unknown', fba_rate_card_family: 'standard',
+    dimension_weight_findings: { product_dimensions_mm: null, package_dimensions_mm: null,
+      bare_product_length_mm: null, bare_product_width_mm: null, bare_product_height_mm: null,
+      pkg_length_mm: null, pkg_width_mm: null, pkg_height_mm: null,
+      packaging_trim_feasibility: 'unknown', pieces_per_checkout_unit: null,
+      destination_province: '广东省', destination_city: '深圳市',
+      unit_weight_g: null, package_weight_g: null, carton_pack_qty: null, evidence_notes: '合成规格尺寸待核。' },
     sensitive_freebie_flags: { oil_or_glue: 'none', battery_type: 'none', strong_magnet: 'none', notes: null },
     component_gaps: gaps, wangwang_questions: gaps.length || verdict === 'unknown' ? ['请确认配件齐全吗？'] : [] };
   const receipt = selectionTaskReceipt('1688-vision', input, { output: payload });
@@ -66,10 +72,13 @@ export function selectionEvidenceFixture({ dir, form, candidate, asOfDate = '202
     if (excludedPeer) continue;
     const scope = 'stage2_peer_comparability_' + row.asin;
     const output = { contract: 'SpecMatcher', schema_version: 1, scope, buyer_task: target.buyer_task,
-      verdict: 'exact_match', comparable_for_q31: true, reason: 'Observed the same synthetic kit.', evidence_refs: [source] };
+      verdict: 'exact_match', comparable_for_q31: true, variant_role: 'target_complete_kit',
+      sub_form_id: null, visual_mold_cluster_id: null, contains_wood_or_bamboo: 'unknown',
+      contains_magnet: 'unknown', fba_rate_card_family: 'standard',
+      reason: 'Observed the same synthetic kit.', evidence_refs: [source] };
     matches.push({
       input: { target_spec: target, buyer_task: target.buyer_task, peer_listing: row,
-        scope, evidence_refs: [source], images: [TINY_PNG_DATA_URI, TINY_PNG_DATA_URI] },
+        scope, evidence_refs: [source], images: [TINY_PNG_DATA_URI, makePeerPngDataUri(index)] },
       receipt: { status: 'ready', execution_status: 'completed', content_status: 'usable', task: 'spec-matcher', result: { output } },
     });
     const file = 'keepa-' + row.asin + '.json';
@@ -83,6 +92,14 @@ export function selectionEvidenceFixture({ dir, form, candidate, asOfDate = '202
     query: entry.query, exact_bid_usd: entry.sellersprite?.value ?? 0.5, monthly_searches: entry.volume?.value ?? 100,
     minExactPpc: entry.sellersprite?.low, maxExactPpc: entry.sellersprite?.high,
   }));
+  writeFileSync(join(dir, source), JSON.stringify({
+    items: queries.map(q => ({
+      keyword: q.query,
+      searchVolume: q.monthly_searches,
+      ppc: { exact: { value: q.exact_bid_usd, min: q.minExactPpc ?? q.exact_bid_usd, max: q.maxExactPpc ?? q.exact_bid_usd } },
+    })),
+  }));
+  keepaFiles.push(source);
   const main = {
     input: { ...target, source_channel: 'keyword_library', reverse_receipts: [
       { provider: 'sellersprite', receipt_ref: source, terms: queries },

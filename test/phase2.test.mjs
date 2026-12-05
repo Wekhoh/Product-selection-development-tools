@@ -183,16 +183,17 @@ test('a batch shares a published white-label referral floor by fee category and 
       'published.json': { ok: true, command: 'rate-lookup', mode: 'verified_rule_registered',
         rule: { fee_category: 'Office Products', comparable_asin: 'B0SYNOTHER', sp_api_verified: true,
           official_source_url: 'https://sell.amazon.com/pricing', effective_from: '2027-02-01',
-          referral_schedule: { type: 'flat', rate: 0.15, minimum_fee_usd: 0.30 } } },
+          referral_schedule: { type: 'flat', rate: 0.17, minimum_fee_usd: 0.30 } } },
     };
     const rate = (feeCategory, candidateFiles) => readCalibrationTrial(dir, files, { feeCategory, candidateFiles })
       .economics.scenarios[0].cost_ledger.referral_terms.referral_fraction;
     for (const candidateFiles of [['peer.json', ...Object.keys(files)], ['peer.json', 'fees.json']]) {
-      assert.equal(rate('Office Products', candidateFiles), 0.15);
+      assert.equal(rate('Office Products', candidateFiles), 0.17);
       assert.equal(rate('Consumer Electronics', candidateFiles), 0.08);
     }
     files['published.json'].rule.sp_api_verified = false;
-    assert.equal(rate('Office Products', ['peer.json', 'fees.json']), 0.08);
+    assert.equal(rate('Office Products', ['peer.json', 'fees.json']), 0.15);
+    assert.equal(rate('Custom Unmapped Category', ['peer.json', 'fees.json']), 0.08);
   });
 });
 

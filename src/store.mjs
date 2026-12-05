@@ -1,5 +1,4 @@
 import { sourcingQuoteFromRow } from './sourcing-factories.mjs';
-import { assertBatchDispatchOpen } from './selection-loop-journal.mjs';
 import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.mjs';
 /**
  * Phase 2 SQLite persistence store (Core 5 business objects + lead_form_links + queue_state).
@@ -7,10 +6,11 @@ import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.m
  */
 import { backup, DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
-import { validEvidenceDate } from './observations.mjs';
+import { toUsSiteCalendarDate, validEvidenceDate } from './observations.mjs';
 import {
   ALLOWED_DISPOSITIONS,
   assertNoRawPii,
@@ -54,7 +54,9 @@ const POSITIVE_SYSTEM_VERDICTS = new Set([
   'sample',
   'sample_check',
   'sample_pending_qualifying',
+  'seasonal_sample_pending_qualifying',
   'full_annual_qualifying',
+  'seasonal_off_peak_qualifying',
   'seasonal_qualifying',
   'qualifying',
   'keep',
@@ -63,13 +65,42 @@ const POSITIVE_SYSTEM_VERDICTS = new Set([
   'recommend_sample',
   'recommended',
 ]);
-const NEGATIVE_OR_PENDING_VERDICT_RE = /(?:exclude|reject|drop|fail|kill|defer|hold|pending_evidence|unverified|private_mold|blocked)/i;
+const NEGATIVE_OR_PENDING_VERDICTS = new Set([
+  'exclude',
+  'excluded',
+  'hard_excluded',
+  'reject',
+  'rejected',
+  'gate1a_rejected',
+  'gate1b_rejected',
+  'drop',
+  'dropped',
+  'fail',
+  'failed',
+  'kill',
+  'killed',
+  'defer',
+  'deferred',
+  'hold',
+  'pending',
+  'pending_evidence',
+  'gate1b_pending',
+  'gate1a_needs_verification',
+  'unverified',
+  'private_mold',
+  'private_mold_reserved',
+  'blocked',
+  'blocked_rights_conflict',
+  'none',
+  'not_qualifying',
+  'skipped_non_qualifying',
+]);
 
 function isPositiveSystemVerdict(verdict) {
   if (!nonemptyStr(verdict)) return false;
   const norm = verdict.trim().toLowerCase();
-  if (NEGATIVE_OR_PENDING_VERDICT_RE.test(norm)) return false;
-  return POSITIVE_SYSTEM_VERDICTS.has(norm) || norm.endsWith('_qualifying');
+  if (NEGATIVE_OR_PENDING_VERDICTS.has(norm)) return false;
+  return POSITIVE_SYSTEM_VERDICTS.has(norm);
 }
 
 const LIFECYCLE_STATUSES = Object.freeze([
@@ -382,7 +413,64 @@ export function canonicalizeSourceRef(sourceRef) {
   return trimmed.replace(/\\/g, '/').toLowerCase();
 }
 
-// The rebuild migrations and new databases share the same ordered columns and constraints.
+// Keep legacy append order here and fresh column order in the CREATE TABLE statements.
+const ADDITIVE_COLUMNS = {
+  api_request_ledger: {
+    estimated_ss_mcp_units: 'REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_mcp_units >= 0)',
+    estimated_ss_web_realtime_tasks: 'REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_web_realtime_tasks >= 0)',
+    estimated_exa_calls: 'REAL NOT NULL DEFAULT 0 CHECK(estimated_exa_calls >= 0)',
+    unknown_reserved_ss_mcp_units: 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_mcp_units >= 0)',
+    unknown_reserved_ss_web_realtime_tasks: 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_web_realtime_tasks >= 0)',
+    unknown_reserved_exa_calls: 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_exa_calls >= 0)',
+  },
+  raw_leads: {
+    route: 'TEXT',
+    opportunity_type: "TEXT NOT NULL DEFAULT 'unclassified'",
+    promotion_track: 'TEXT',
+  },
+  candidate_forms: {
+    cooldown_until: 'TEXT',
+    cooldown_reason: 'TEXT',
+    promotion_track: 'TEXT',
+    sourcing_disposition: 'TEXT',
+    lifecycle_spec_version: 'INTEGER',
+    packaging_redesign_shortlist_json: 'TEXT',
+    last_presented_at: 'TEXT',
+    presentation_count: 'INTEGER NOT NULL DEFAULT 0 CHECK(presentation_count >= 0)',
+    contains_wood_or_bamboo: 'INTEGER CHECK(contains_wood_or_bamboo IS NULL OR contains_wood_or_bamboo IN (0, 1))',
+    contains_magnet: 'INTEGER CHECK(contains_magnet IS NULL OR contains_magnet IN (0, 1))',
+    fba_rate_card_family: "TEXT CHECK(fba_rate_card_family IS NULL OR fba_rate_card_family IN ('standard', 'apparel', 'shoes', 'dangerous_goods'))",
+    canonical_fee_category: 'TEXT',
+    physical_dimensions_mm_json: 'TEXT',
+  },
+  lead_form_links: {
+    verification_subrole: 'TEXT',
+  },
+  sourcing_quotes_1688: {
+    pkg_json: 'TEXT',
+    fx_cny_per_usd: 'REAL CHECK(fx_cny_per_usd > 0)',
+    factory_id: 'TEXT',
+    spec_variant_key: 'TEXT',
+    kit_note: 'TEXT',
+  },
+  evaluations: {
+    review_notes_json: 'TEXT',
+    evidence_review_json: 'TEXT',
+  },
+  calibration_tracking: {
+    system_suggested_at: 'TEXT',
+    owner_decision_source: "TEXT CHECK(owner_decision_source IS NULL OR owner_decision_source IN ('owner_confirmed', 'legacy_unknown', 'script_demo_excluded'))",
+    owner_decision_confirmed_at: 'TEXT',
+    owner_decision_system_verdict: 'TEXT',
+    sample_measured_at: 'TEXT',
+    sample_spec_ref: 'TEXT',
+  },
+};
+
+function additiveColumnSql(table, column) {
+  return `${column} ${ADDITIVE_COLUMNS[table][column]}`;
+}
+
 const API_REQUEST_LEDGER_V2_COLUMNS = `
   attempt_id TEXT PRIMARY KEY,
   logical_request_key TEXT NOT NULL,
@@ -406,14 +494,14 @@ const API_REQUEST_LEDGER_V2_COLUMNS = `
   ss_web_realtime_tasks REAL NOT NULL DEFAULT 0 CHECK(ss_web_realtime_tasks >= 0),
   sif_units REAL NOT NULL DEFAULT 0 CHECK(sif_units >= 0),
   exa_calls REAL NOT NULL DEFAULT 0 CHECK(exa_calls >= 0),
-  estimated_ss_mcp_units REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_mcp_units >= 0),
-  estimated_ss_web_realtime_tasks REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_web_realtime_tasks >= 0),
+  ${additiveColumnSql('api_request_ledger', 'estimated_ss_mcp_units')},
+  ${additiveColumnSql('api_request_ledger', 'estimated_ss_web_realtime_tasks')},
   estimated_sif_units REAL NOT NULL DEFAULT 0 CHECK(estimated_sif_units >= 0),
-  estimated_exa_calls REAL NOT NULL DEFAULT 0 CHECK(estimated_exa_calls >= 0),
-  unknown_reserved_ss_mcp_units REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_mcp_units >= 0),
-  unknown_reserved_ss_web_realtime_tasks REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_web_realtime_tasks >= 0),
+  ${additiveColumnSql('api_request_ledger', 'estimated_exa_calls')},
+  ${additiveColumnSql('api_request_ledger', 'unknown_reserved_ss_mcp_units')},
+  ${additiveColumnSql('api_request_ledger', 'unknown_reserved_ss_web_realtime_tasks')},
   unknown_reserved_sif_units REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_sif_units >= 0),
-  unknown_reserved_exa_calls REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_exa_calls >= 0),
+  ${additiveColumnSql('api_request_ledger', 'unknown_reserved_exa_calls')},
   payload_sha256 TEXT,
   response_payload_json TEXT,
   raw_artifact_path TEXT,
@@ -437,11 +525,11 @@ const SOURCING_QUOTES_V2_COLUMNS = `
   actual_complete_sets INTEGER NOT NULL CHECK((quote_status IN ('verified', 'superseded_uncompetitive') AND actual_complete_sets >= 1) OR (quote_status NOT IN ('verified', 'superseded_uncompetitive') AND actual_complete_sets >= 0)),
   goods_cny_total REAL CHECK((quote_status IN ('pending', 'incomplete_cross_factory_kit') AND (goods_cny_total IS NULL OR goods_cny_total > 0)) OR (quote_status NOT IN ('pending', 'incomplete_cross_factory_kit') AND goods_cny_total IS NOT NULL AND goods_cny_total > 0)),
   domestic_freight_cny_total REAL CHECK(domestic_freight_cny_total IS NULL OR domestic_freight_cny_total >= 0),
-  pkg_json TEXT,
-  fx_cny_per_usd REAL CHECK(fx_cny_per_usd > 0),
-  factory_id TEXT,
-  spec_variant_key TEXT,
-  kit_note TEXT,
+  ${additiveColumnSql('sourcing_quotes_1688', 'pkg_json')},
+  ${additiveColumnSql('sourcing_quotes_1688', 'fx_cny_per_usd')},
+  ${additiveColumnSql('sourcing_quotes_1688', 'factory_id')},
+  ${additiveColumnSql('sourcing_quotes_1688', 'spec_variant_key')},
+  ${additiveColumnSql('sourcing_quotes_1688', 'kit_note')},
   goods_first_order_promotion INTEGER NOT NULL CHECK(goods_first_order_promotion IN (0, 1)),
   freight_first_order_promotion INTEGER NOT NULL CHECK(freight_first_order_promotion IN (0, 1)),
   lead_time_days INTEGER CHECK(lead_time_days IS NULL OR lead_time_days >= 0),
@@ -456,15 +544,23 @@ const SOURCING_QUOTES_V2_COLUMNS = `
   created_at TEXT NOT NULL
 `;
 
-const SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS api_request_ledger (
-${API_REQUEST_LEDGER_V2_COLUMNS}
-);
-
+const API_REQUEST_LEDGER_BASE_INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_ledger_logical_key ON api_request_ledger(logical_request_key);
 CREATE INDEX IF NOT EXISTS idx_ledger_semantic_lock ON api_request_ledger(semantic_lock_key, status);
 CREATE INDEX IF NOT EXISTS idx_ledger_form_stage ON api_request_ledger(form_id, stage);
 CREATE INDEX IF NOT EXISTS idx_ledger_status ON api_request_ledger(status);
+`;
+
+const SOURCING_QUOTES_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_quotes_form ON sourcing_quotes_1688(form_id, quote_status);
+`;
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS api_request_ledger (
+${API_REQUEST_LEDGER_V2_COLUMNS}
+);
+${API_REQUEST_LEDGER_BASE_INDEXES}
+CREATE INDEX IF NOT EXISTS idx_ledger_payload_sha ON api_request_ledger(payload_sha256, status, provider);
 
 CREATE TABLE IF NOT EXISTS raw_leads (
   lead_id TEXT PRIMARY KEY,
@@ -472,10 +568,10 @@ CREATE TABLE IF NOT EXISTS raw_leads (
   event_dedup_key TEXT NOT NULL,
   source_ref_hash TEXT NOT NULL,
   source_channel TEXT NOT NULL,
-  route TEXT,
+  ${additiveColumnSql('raw_leads', 'route')},
   entry_group TEXT NOT NULL DEFAULT 'in_site',
-  opportunity_type TEXT NOT NULL DEFAULT 'unclassified',
-  promotion_track TEXT,
+  ${additiveColumnSql('raw_leads', 'opportunity_type')},
+  ${additiveColumnSql('raw_leads', 'promotion_track')},
   source_ref TEXT NOT NULL,
   phrase_or_title TEXT NOT NULL,
   raw_excerpt TEXT,
@@ -509,18 +605,23 @@ CREATE TABLE IF NOT EXISTS candidate_forms (
     'gate1b_queued', 'gate1b_passed', 'gate1b_rejected', 'gate1b_pending', 'private_mold_reserved',
     'gate2_3_in_progress', 'evaluated', 'deferred', 'excluded'
   )),
-  sourcing_disposition TEXT,
-  lifecycle_spec_version INTEGER,
+  ${additiveColumnSql('candidate_forms', 'sourcing_disposition')},
+  ${additiveColumnSql('candidate_forms', 'lifecycle_spec_version')},
   gate1a_result_json TEXT,
   gate1b_result_json TEXT,
   negotiation_shortlist_json TEXT,
-  packaging_redesign_shortlist_json TEXT,
+  ${additiveColumnSql('candidate_forms', 'packaging_redesign_shortlist_json')},
   landed_domestic_cap_cny REAL,
-  cooldown_until TEXT,
-  cooldown_reason TEXT,
-  promotion_track TEXT,
-  last_presented_at TEXT,
-  presentation_count INTEGER NOT NULL DEFAULT 0 CHECK(presentation_count >= 0),
+  ${additiveColumnSql('candidate_forms', 'cooldown_until')},
+  ${additiveColumnSql('candidate_forms', 'cooldown_reason')},
+  ${additiveColumnSql('candidate_forms', 'promotion_track')},
+  ${additiveColumnSql('candidate_forms', 'last_presented_at')},
+  ${additiveColumnSql('candidate_forms', 'presentation_count')},
+  ${additiveColumnSql('candidate_forms', 'contains_wood_or_bamboo')},
+  ${additiveColumnSql('candidate_forms', 'contains_magnet')},
+  ${additiveColumnSql('candidate_forms', 'fba_rate_card_family')},
+  ${additiveColumnSql('candidate_forms', 'canonical_fee_category')},
+  ${additiveColumnSql('candidate_forms', 'physical_dimensions_mm_json')},
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -532,7 +633,7 @@ CREATE TABLE IF NOT EXISTS lead_form_links (
   lead_id TEXT NOT NULL REFERENCES raw_leads(lead_id),
   form_id TEXT NOT NULL REFERENCES candidate_forms(form_id),
   link_role TEXT NOT NULL CHECK(link_role IN ('primary_discovery', 'corroboration', 'station_verification')),
-  verification_subrole TEXT,
+  ${additiveColumnSql('lead_form_links', 'verification_subrole')},
   event_dedup_key TEXT NOT NULL,
   source_ref_hash TEXT NOT NULL,
   linked_at TEXT NOT NULL,
@@ -545,8 +646,7 @@ CREATE INDEX IF NOT EXISTS idx_links_form ON lead_form_links(form_id, link_role)
 CREATE TABLE IF NOT EXISTS sourcing_quotes_1688 (
 ${SOURCING_QUOTES_V2_COLUMNS}
 );
-
-CREATE INDEX IF NOT EXISTS idx_quotes_form ON sourcing_quotes_1688(form_id, quote_status);
+${SOURCING_QUOTES_INDEXES}
 
 CREATE TABLE IF NOT EXISTS card_workflow_receipts (
   form_id TEXT NOT NULL REFERENCES candidate_forms(form_id),
@@ -577,8 +677,8 @@ CREATE TABLE IF NOT EXISTS evaluations (
   html_sha256 TEXT,
   receipt_json TEXT NOT NULL,
   source_attempt_ids_json TEXT NOT NULL DEFAULT '[]',
-  review_notes_json TEXT,
-  evidence_review_json TEXT,
+  ${additiveColumnSql('evaluations', 'review_notes_json')},
+  ${additiveColumnSql('evaluations', 'evidence_review_json')},
   created_at TEXT NOT NULL,
   UNIQUE(form_id, period_id, profile_revision, evidence_bundle_sha256)
 );
@@ -608,18 +708,18 @@ CREATE TABLE IF NOT EXISTS calibration_tracking (
   form_spec_sha256 TEXT,
   batch_id TEXT,
   system_verdict TEXT NOT NULL,
-  system_suggested_at TEXT,
+  ${additiveColumnSql('calibration_tracking', 'system_suggested_at')},
   core_85_range_json TEXT,
   supported_range_json TEXT,
   pre_ad_margin_range_json TEXT,
   owner_decision TEXT CHECK(owner_decision IS NULL OR owner_decision IN ('keep', 'drop', 'sample_check', 'hold', 'pending_owner_review')),
-  owner_decision_source TEXT CHECK(owner_decision_source IS NULL OR owner_decision_source IN ('owner_confirmed', 'legacy_unknown', 'script_demo_excluded')),
-  owner_decision_confirmed_at TEXT,
-  owner_decision_system_verdict TEXT,
+  ${additiveColumnSql('calibration_tracking', 'owner_decision_source')},
+  ${additiveColumnSql('calibration_tracking', 'owner_decision_confirmed_at')},
+  ${additiveColumnSql('calibration_tracking', 'owner_decision_system_verdict')},
   owner_reason TEXT,
   sample_measured_pkg_json TEXT,
-  sample_measured_at TEXT,
-  sample_spec_ref TEXT,
+  ${additiveColumnSql('calibration_tracking', 'sample_measured_at')},
+  ${additiveColumnSql('calibration_tracking', 'sample_spec_ref')},
   recalculated_margin_json TEXT,
   calibration_note TEXT,
   near_miss_spot_check_json TEXT,
@@ -681,7 +781,7 @@ export function extractDomainTokens(text) {
   return { latin, cjk };
 }
 
-export function isSocialBridgeAlignedWithForm(socialContract, form, { linkNote = null } = {}) {
+export function isSocialBridgeAlignedWithForm(socialContract, form, { linkNote: _linkNote = null } = {}) {
   if (!socialContract || typeof socialContract !== 'object' || !form || typeof form !== 'object') {
     return { aligned: true, reason: null };
   }
@@ -691,42 +791,55 @@ export function isSocialBridgeAlignedWithForm(socialContract, form, { linkNote =
       reason: `SocialBridge status is "${socialContract.status}", not "extracted"; cannot serve as primary_discovery.`,
     };
   }
-  const leadText = [
-    socialContract.buyer_task,
-    ...(Array.isArray(socialContract.candidate_phrases) ? socialContract.candidate_phrases : []),
-  ].filter(Boolean).join(' ');
-  const formText = [
-    form.label,
-    form.buyer_task,
-    form.core_form,
-  ].filter(Boolean).join(' ');
-  const leadTok = extractDomainTokens(leadText);
-  const formTok = extractDomainTokens(formText);
-
-  const shareLatin = [...leadTok.latin].some(t => formTok.latin.has(t));
-  const shareCjk = [...leadTok.cjk].some(t => formTok.cjk.has(t));
-  if (shareLatin || shareCjk) return { aligned: true, reason: null };
-
-  // Both sides have substantive same-script domain terms yet zero overlap -> unrelated buyer task!
-  if (leadTok.latin.size >= 2 && formTok.latin.size >= 2) {
+  const declaredFormId = nonemptyStr(socialContract.target_form_id)
+    ? socialContract.target_form_id.trim()
+    : (nonemptyStr(socialContract.form_id) ? socialContract.form_id.trim() : null);
+  if (declaredFormId !== null && nonemptyStr(form.form_id) && declaredFormId !== form.form_id.trim()) {
     return {
       aligned: false,
-      reason: `SocialBridge buyer_task/phrases share zero domain terms with form "${form.form_id}" (${form.buyer_task || form.label}).`,
+      reason: `SocialBridge target_form_id "${declaredFormId}" does not match form "${form.form_id}".`,
     };
   }
-  if (leadTok.cjk.size >= 2 && formTok.cjk.size >= 2) {
+  if (socialContract.target_form_role === 'flagship_host') {
     return {
       aligned: false,
-      reason: `SocialBridge buyer_task/phrases share zero CJK domain terms with form "${form.form_id}".`,
+      reason: `SocialBridge target_form_role="flagship_host" cannot serve as primary_discovery for form "${form.form_id}".`,
     };
   }
-  // Cross-script (one purely Latin, one purely CJK): require explicit bridge alignment note.
-  const crossScript = (leadTok.latin.size >= 2 && formTok.cjk.size >= 2 && leadTok.cjk.size === 0 && formTok.latin.size === 0) ||
-    (leadTok.cjk.size >= 2 && formTok.latin.size >= 2 && leadTok.latin.size === 0 && formTok.cjk.size === 0);
-  if (crossScript && !nonemptyStr(linkNote)) {
+  if (typeof socialContract.aligned_with_buyer_task === 'boolean') {
+    return socialContract.aligned_with_buyer_task
+      ? { aligned: true, reason: null }
+      : {
+        aligned: false,
+        reason: `SocialBridge aligned_with_buyer_task=false for form "${form.form_id}".`,
+      };
+  }
+  if (typeof socialContract.aligned_with_target_form === 'boolean') {
+    return socialContract.aligned_with_target_form
+      ? { aligned: true, reason: null }
+      : {
+        aligned: false,
+        reason: `SocialBridge aligned_with_target_form=false for form "${form.form_id}".`,
+      };
+  }
+  if (typeof socialContract.buyer_task_equivalent === 'boolean') {
+    return socialContract.buyer_task_equivalent
+      ? { aligned: true, reason: null }
+      : {
+        aligned: false,
+        reason: `SocialBridge buyer_task_equivalent=false for form "${form.form_id}".`,
+      };
+  }
+  if (declaredFormId !== null && nonemptyStr(form.form_id) && declaredFormId === form.form_id.trim()) {
+    return { aligned: true, reason: null };
+  }
+  const normTask = s => (nonemptyStr(s) ? String(s).trim().replace(/\s+/g, ' ').toLowerCase() : null);
+  const sbTask = normTask(socialContract.buyer_task);
+  const formTask = normTask(form.buyer_task);
+  if (sbTask !== null && formTask !== null && sbTask !== formTask) {
     return {
       aligned: false,
-      reason: `Cross-script SocialBridge lead requires an explicit link_note confirming buyer_task equivalence with form "${form.form_id}".`,
+      reason: `Unbound SocialBridge receipt lacks explicit aligned_with_buyer_task=true and buyer_task does not match form "${form.form_id}".`,
     };
   }
   return { aligned: true, reason: null };
@@ -756,19 +869,57 @@ function sleepSyncMs(ms) {
   Atomics.wait(view, 0, 0, Math.max(1, Math.trunc(ms)));
 }
 
+export function activeSelectionClaim(store, { form_id, spec_version, spec_sha256 }) {
+  return store.db.prepare(`SELECT claim_batch_id, reservoir_id FROM reservoir_items
+    WHERE form_id=? AND (target_spec_version IS NULL OR target_spec_version=?)
+      AND (inspected_spec_sha256 IS NULL OR inspected_spec_sha256=?) AND status IN ('investigating','paused_external')`)
+    .get(form_id ?? null, spec_version ?? null, spec_sha256 ?? null);
+}
+
+export function assertBatchDispatchOpen(store, batchId) {
+  if (batchId != null) {
+    const run = store.db.prepare(`SELECT dispatch_frozen, delivery_json, target,
+      (SELECT COUNT(*) FROM selection_run_cards WHERE batch_id=r.batch_id AND gate4_delivered=1) AS approved
+      FROM selection_runs r WHERE batch_id=?`).get(batchId);
+    if (!run || run.dispatch_frozen || run.delivery_json) {
+      throw Object.assign(new Error('本批次已停止新请求。'), { code: 'SELECTION_DISPATCH_FROZEN' });
+    }
+    if (run.approved >= run.target) {
+      throw Object.assign(new Error('本批次已达到终审交付目标。'), { code: 'SELECTION_TARGET_REACHED' });
+    }
+  }
+  const pause = store.reservoir.getActivePause();
+  if (pause) {
+    throw Object.assign(new Error(pause.pause_reason ?? '实查通道已暂停。'), {
+      code: pause.status, surface_id: pause.surface_id ?? '1688',
+    });
+  }
+}
+
 export class SelectionStore {
   /**
    * reconcileOnOpen defaults to false so secondary writable helpers cannot hijack active
    * in-flight requests. Only an authoritative controller taking ownership after a crash
    * should pass { reconcileOnOpen: true } or explicitly invoke reconcileInFlightOnStartup().
    */
-  constructor(dbPath = ':memory:', { reconcileOnOpen = false, readOnly = false } = {}) {
+  constructor(dbPath = ':memory:', { reconcileOnOpen = false, readOnly = false, useImmutableSnapshot = false, now = null } = {}) {
     this.dbPath = dbPath;
+    this._clockNow = typeof now === 'function' ? now : null;
     this.reservoir = new ReservoirStore(this);
     this.readOnly = Boolean(readOnly);
     if (this.readOnly) {
-      this.db = new DatabaseSync(dbPath, { readOnly: true });
-      this.db.exec('PRAGMA busy_timeout = 5000;');
+      const hasNonEmptySidecar = sidecarPath => {
+        try { return existsSync(sidecarPath) && statSync(sidecarPath).size > 0; } catch { return false; }
+      };
+      const canUseImmutable = Boolean(useImmutableSnapshot) &&
+        dbPath !== ':memory:' &&
+        !hasNonEmptySidecar(`${dbPath}-wal`) &&
+        !hasNonEmptySidecar(`${dbPath}-journal`);
+      const target = canUseImmutable ? `${pathToFileURL(resolve(dbPath)).href}?immutable=1` : dbPath;
+      this.db = new DatabaseSync(target, { open: true, readOnly: true });
+      if (!canUseImmutable && dbPath !== ':memory:') {
+        this.db.exec('PRAGMA busy_timeout = 5000;');
+      }
       this.startup_reconciled_attempts = [];
       return;
     }
@@ -817,118 +968,78 @@ export class SelectionStore {
     return new Set(this.db.prepare(`PRAGMA table_info(${tableName})`).all().map(c => c.name));
   }
 
-  _migrateApiLedgerProviderCheckIfNeeded() {
-    const master = this.db.prepare(
-      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_request_ledger'",
-    ).get();
-    if (!master?.sql || master.sql.includes("'sp_api'")) return;
+  _addMissingColumns(table) {
+    const existing = this._tableColumns(table);
+    for (const column of Object.keys(ADDITIVE_COLUMNS[table])) {
+      if (!existing.has(column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${additiveColumnSql(table, column)};`);
+      }
+    }
+  }
+
+  _rebuildLegacyTable(table, { columns, indexes, needsRebuild, updateCopiedRows, afterReplace }) {
+    const ddl = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?");
+    const previous = ddl.get(table)?.sql;
+    if (!previous || !needsRebuild(previous)) return;
     this.db.exec('PRAGMA foreign_keys = OFF;');
     try {
       this._withImmediateTx(() => {
-        const existing = this._tableColumns('api_request_ledger');
-        for (const [colName, colDef] of [
-          ['estimated_ss_mcp_units', 'REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_mcp_units >= 0)'],
-          ['estimated_ss_web_realtime_tasks', 'REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_web_realtime_tasks >= 0)'],
-          ['estimated_exa_calls', 'REAL NOT NULL DEFAULT 0 CHECK(estimated_exa_calls >= 0)'],
-          ['unknown_reserved_ss_mcp_units', 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_mcp_units >= 0)'],
-          ['unknown_reserved_ss_web_realtime_tasks', 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_web_realtime_tasks >= 0)'],
-          ['unknown_reserved_exa_calls', 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_exa_calls >= 0)'],
-        ]) {
-          if (!existing.has(colName)) {
-            this.db.exec(`ALTER TABLE api_request_ledger ADD COLUMN ${colName} ${colDef};`);
-          }
-        }
-        const cols = [
-          'attempt_id', 'logical_request_key', 'semantic_lock_key', 'account_scope', 'provider',
-          'tool_name', 'canonical_tool', 'tool_version', 'marketplace', 'mode', 'observation_cutoff_date',
-          'page_or_cursor', 'normalized_params_json', 'form_id', 'stage', 'status', 'repeat_submission_allowed',
-          'billing_status', 'ss_mcp_units', 'ss_web_realtime_tasks', 'sif_units', 'exa_calls',
-          'estimated_ss_mcp_units', 'estimated_ss_web_realtime_tasks', 'estimated_sif_units', 'estimated_exa_calls',
-          'unknown_reserved_ss_mcp_units', 'unknown_reserved_ss_web_realtime_tasks',
-          'unknown_reserved_sif_units', 'unknown_reserved_exa_calls',
-          'payload_sha256', 'response_payload_json', 'raw_artifact_path', 'pagination_complete',
-          'source_ledger_ref', 'reconciliation_note', 'created_at', 'updated_at', 'finished_at',
-        ];
-        const colList = cols.join(', ');
+        if (ddl.get(table)?.sql !== previous) return;
+        this._addMissingColumns(table);
+        const replacement = `${table}_v2`;
         this.db.exec(`
-          CREATE TABLE api_request_ledger_v2 (
-${API_REQUEST_LEDGER_V2_COLUMNS}
+          CREATE TABLE ${replacement} (
+${columns}
           );
-          INSERT INTO api_request_ledger_v2 (${colList}) SELECT ${colList} FROM api_request_ledger;
-          DROP TABLE api_request_ledger;
-          ALTER TABLE api_request_ledger_v2 RENAME TO api_request_ledger;
-          CREATE INDEX IF NOT EXISTS idx_ledger_logical_key ON api_request_ledger(logical_request_key);
-          CREATE INDEX IF NOT EXISTS idx_ledger_semantic_lock ON api_request_ledger(semantic_lock_key, status);
-          CREATE INDEX IF NOT EXISTS idx_ledger_form_stage ON api_request_ledger(form_id, stage);
-          CREATE INDEX IF NOT EXISTS idx_ledger_status ON api_request_ledger(status);
         `);
+        const columnList = [...this._tableColumns(replacement)].join(', ');
+        this.db.exec(`INSERT INTO ${replacement} (${columnList}) SELECT ${columnList} FROM ${table};`);
+        updateCopiedRows?.(replacement);
+        this.db.exec(`
+          DROP TABLE ${table};
+          ALTER TABLE ${replacement} RENAME TO ${table};
+          ${indexes}
+        `);
+        afterReplace?.(previous);
       });
     } finally {
       this.db.exec('PRAGMA foreign_keys = ON;');
     }
   }
 
+  _migrateApiLedgerProviderCheckIfNeeded() {
+    this._rebuildLegacyTable('api_request_ledger', {
+      columns: API_REQUEST_LEDGER_V2_COLUMNS,
+      indexes: API_REQUEST_LEDGER_BASE_INDEXES,
+      needsRebuild: sql => !sql.includes("'sp_api'"),
+    });
+  }
+
   _migrateSourcingQuotesCheckIfNeeded() {
-    const ddl = this.db.prepare(
-      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sourcing_quotes_1688'",
-    );
-    const previous = ddl.get()?.sql;
-    if (!previous) return;
-    const hadNotNullFreightConstraint = previous.includes('domestic_freight_cny_total IS NOT NULL');
-    const oldCompleteSetsCheck = /actual_complete_sets\s*>=\s*1\s*\)/i.test(previous) && !/actual_complete_sets\s*>=\s*0\b/i.test(previous);
-    if (previous.includes("'superseded_uncompetitive'") && !hadNotNullFreightConstraint && !oldCompleteSetsCheck) return;
-    this.db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      this._withImmediateTx(() => {
-        if (ddl.get()?.sql !== previous) return;
-        const existing = this._tableColumns('sourcing_quotes_1688');
-        for (const [colName, colDef] of [
-          ['pkg_json', 'TEXT'],
-          ['fx_cny_per_usd', 'REAL CHECK(fx_cny_per_usd > 0)'],
-          ['factory_id', 'TEXT'],
-          ['spec_variant_key', 'TEXT'],
-          ['kit_note', 'TEXT'],
-        ]) {
-          if (!existing.has(colName)) {
-            this.db.exec(`ALTER TABLE sourcing_quotes_1688 ADD COLUMN ${colName} ${colDef};`);
-          }
+    const hadNotNullFreightConstraint = sql => sql.includes('domestic_freight_cny_total IS NOT NULL');
+    this._rebuildLegacyTable('sourcing_quotes_1688', {
+      columns: SOURCING_QUOTES_V2_COLUMNS,
+      indexes: SOURCING_QUOTES_INDEXES,
+      needsRebuild: sql => {
+        const oldCompleteSetsCheck = /actual_complete_sets\s*>=\s*1\s*\)/i.test(sql) && !/actual_complete_sets\s*>=\s*0\b/i.test(sql);
+        return !sql.includes("'superseded_uncompetitive'") || hadNotNullFreightConstraint(sql) || oldCompleteSetsCheck;
+      },
+      updateCopiedRows: replacement => this.db.exec(`
+        UPDATE ${replacement} SET actual_complete_sets = 0
+          WHERE quote_status NOT IN ('verified', 'superseded_uncompetitive') AND (actual_complete_sets = ${BUSINESS_THRESHOLDS.min_order_units}
+            OR (json_valid(order_plan_json) AND actual_complete_sets = json_extract(order_plan_json, '$.actual_complete_sets')));
+      `),
+      afterReplace: previous => {
+        if (!hadNotNullFreightConstraint(previous)) return;
+        // ADR-0002: re-rank same-spec quotes to correct legacy freight-distorted rankings.
+        const legacyForms = this.db.prepare(
+          "SELECT DISTINCT form_id FROM sourcing_quotes_1688 WHERE quote_status = 'superseded_uncompetitive'",
+        ).all();
+        for (const row of legacyForms) {
+          this._rerankSameSpecBareGoodsLocked(row.form_id);
         }
-        const cols = [
-          'quote_id', 'form_id', 'spec_version', 'sku_lines_json', 'order_plan_json',
-          'pack_multiple', 'moq_sets', 'actual_sets', 'actual_complete_sets',
-          'goods_cny_total', 'domestic_freight_cny_total', 'pkg_json', 'fx_cny_per_usd',
-          'factory_id', 'spec_variant_key', 'kit_note',
-          'goods_first_order_promotion', 'freight_first_order_promotion', 'lead_time_days',
-          'sensitive_freebie_flags_json', 'redacted_destination', 'redacted_screenshot_path',
-          'redacted_webp_sha256', 'raw_readback_ref', 'observed_at', 'expires_at', 'quote_status', 'created_at',
-        ];
-        const colList = cols.join(', ');
-        this.db.exec(`
-          CREATE TABLE sourcing_quotes_1688_v2 (
-${SOURCING_QUOTES_V2_COLUMNS}
-          );
-          INSERT INTO sourcing_quotes_1688_v2 (${colList}) SELECT ${colList} FROM sourcing_quotes_1688;
-          UPDATE sourcing_quotes_1688_v2 SET actual_complete_sets = 0
-            WHERE quote_status NOT IN ('verified', 'superseded_uncompetitive') AND (actual_complete_sets = ${BUSINESS_THRESHOLDS.min_order_units}
-              OR (json_valid(order_plan_json) AND actual_complete_sets = json_extract(order_plan_json, '$.actual_complete_sets')));
-          DROP TABLE sourcing_quotes_1688;
-          ALTER TABLE sourcing_quotes_1688_v2 RENAME TO sourcing_quotes_1688;
-          CREATE INDEX IF NOT EXISTS idx_quotes_form ON sourcing_quotes_1688(form_id, quote_status);
-        `);
-        if (hadNotNullFreightConstraint) {
-          // ADR-0002 migration: re-rank existing non-promo same-spec ('verified', 'superseded_uncompetitive') groups
-          // strictly by bare-goods unit price so legacy freight-distorted winners do not stay inverted.
-          const legacyForms = this.db.prepare(
-            "SELECT DISTINCT form_id FROM sourcing_quotes_1688 WHERE quote_status = 'superseded_uncompetitive'",
-          ).all();
-          for (const row of legacyForms) {
-            this._rerankSameSpecBareGoodsLocked(row.form_id);
-          }
-        }
-      });
-    } finally {
-      this.db.exec('PRAGMA foreign_keys = ON;');
-    }
+      },
+    });
   }
 
   _rerankSameSpecBareGoodsLocked(formId, { spec_version = null, spec_variant_key = undefined, as_of_date = null } = {}) {
@@ -970,59 +1081,9 @@ ${SOURCING_QUOTES_V2_COLUMNS}
   }
 
   _migrateSchema() {
-    const ensureColumns = (tableName, specs) => {
-      const existing = this._tableColumns(tableName);
-      for (const [colName, colDef] of specs) {
-        if (!existing.has(colName)) {
-          this.db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef};`);
-        }
-      }
-    };
-    ensureColumns('api_request_ledger', [
-      ['estimated_ss_mcp_units', 'REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_mcp_units >= 0)'],
-      ['estimated_ss_web_realtime_tasks', 'REAL NOT NULL DEFAULT 0 CHECK(estimated_ss_web_realtime_tasks >= 0)'],
-      ['estimated_exa_calls', 'REAL NOT NULL DEFAULT 0 CHECK(estimated_exa_calls >= 0)'],
-      ['unknown_reserved_ss_mcp_units', 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_mcp_units >= 0)'],
-      ['unknown_reserved_ss_web_realtime_tasks', 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_ss_web_realtime_tasks >= 0)'],
-      ['unknown_reserved_exa_calls', 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_exa_calls >= 0)'],
-    ]);
-    ensureColumns('raw_leads', [
-      ['route', 'TEXT'],
-      ['opportunity_type', "TEXT NOT NULL DEFAULT 'unclassified'"],
-      ['promotion_track', 'TEXT'],
-    ]);
-    ensureColumns('candidate_forms', [
-      ['cooldown_until', 'TEXT'],
-      ['cooldown_reason', 'TEXT'],
-      ['promotion_track', 'TEXT'],
-      ['sourcing_disposition', 'TEXT'],
-      ['lifecycle_spec_version', 'INTEGER'],
-      ['packaging_redesign_shortlist_json', 'TEXT'],
-      ['last_presented_at', 'TEXT'],
-      ['presentation_count', 'INTEGER NOT NULL DEFAULT 0 CHECK(presentation_count >= 0)'],
-    ]);
-    ensureColumns('lead_form_links', [
-      ['verification_subrole', 'TEXT'],
-    ]);
-    ensureColumns('sourcing_quotes_1688', [
-      ['pkg_json', 'TEXT'],
-      ['fx_cny_per_usd', 'REAL CHECK(fx_cny_per_usd > 0)'],
-      ['factory_id', 'TEXT'],
-      ['spec_variant_key', 'TEXT'],
-      ['kit_note', 'TEXT'],
-    ]);
-    ensureColumns('evaluations', [
-      ['review_notes_json', 'TEXT'],
-      ['evidence_review_json', 'TEXT'],
-    ]);
-    ensureColumns('calibration_tracking', [
-      ['system_suggested_at', 'TEXT'],
-      ['owner_decision_source', "TEXT CHECK(owner_decision_source IS NULL OR owner_decision_source IN ('owner_confirmed', 'legacy_unknown', 'script_demo_excluded'))"],
-      ['owner_decision_confirmed_at', 'TEXT'],
-      ['owner_decision_system_verdict', 'TEXT'],
-      ['sample_measured_at', 'TEXT'],
-      ['sample_spec_ref', 'TEXT'],
-    ]);
+    for (const table of Object.keys(ADDITIVE_COLUMNS)) {
+      this._addMissingColumns(table);
+    }
     // Idempotent backfill for pre-Issue-#9 rows: classify unattributed legacy owner_decision rows as
     // 'legacy_unknown' (never 'owner_confirmed'), while leaving unknown historical suggestion/measurement
     // timestamps strictly NULL rather than fabricating them from row created_at/updated_at.
@@ -1030,6 +1091,10 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       UPDATE calibration_tracking
       SET owner_decision_source = 'legacy_unknown'
       WHERE owner_decision IS NOT NULL AND owner_decision_source IS NULL;
+      UPDATE calibration_tracking
+      SET owner_decision_source = 'script_demo_excluded'
+      WHERE form_id IN ('squirrel-basic', 'diamond-card', 'breeze-diamond-molds')
+        AND (owner_decision_source IS NULL OR owner_decision_source = 'legacy_unknown');
     `);
     // Lane-accurate, idempotent backfill for unresolved unknown rows with zero billed AND zero reserved units.
     // Never adds an ss_mcp reserve to an ss_web row, and never changes totals when reopening the database.
@@ -1067,6 +1132,10 @@ ${SOURCING_QUOTES_V2_COLUMNS}
   }
 
   _now() {
+    if (this._clockNow) {
+      const value = this._clockNow();
+      return value instanceof Date ? value.toISOString() : String(value);
+    }
     return new Date().toISOString();
   }
 
@@ -2314,6 +2383,11 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       buyer_task: socialOutput.buyer_task ?? null,
       candidate_phrases: validated.candidate_phrases,
       form_id: nonemptyStr(socialOutput.form_id) ? socialOutput.form_id.trim() : null,
+      target_form_id: nonemptyStr(socialOutput.target_form_id) ? socialOutput.target_form_id.trim() : null,
+      target_form_role: socialOutput.target_form_role ?? null,
+      aligned_with_buyer_task: socialOutput.aligned_with_buyer_task,
+      aligned_with_target_form: socialOutput.aligned_with_target_form,
+      buyer_task_equivalent: socialOutput.buyer_task_equivalent,
     };
     const trimmedFormId = nonemptyStr(form_id) ? form_id.trim() : null;
     if (trimmedFormId) {
@@ -2472,6 +2546,23 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     if (promotionTrack !== null && !PROMOTION_TRACKS.includes(promotionTrack)) {
       throw new TypeError(`form.promotion_track must be one of ${PROMOTION_TRACKS.join(', ')} or null.`);
     }
+    const normalizeTriStateBoolInt = (value, labelName) => {
+      if (value === undefined || value === null || value === 'unknown') return null;
+      if (value === true || value === 1 || value === 'yes') return 1;
+      if (value === false || value === 0 || value === 'no') return 0;
+      throw new TypeError(`${labelName} must be a boolean, 0/1, "yes"/"no"/"unknown", or null.`);
+    };
+    const containsWoodOrBamboo = normalizeTriStateBoolInt(form.contains_wood_or_bamboo, 'form.contains_wood_or_bamboo');
+    const containsMagnet = normalizeTriStateBoolInt(form.contains_magnet, 'form.contains_magnet');
+    const allowedRateFamilies = new Set(['standard', 'apparel', 'shoes', 'dangerous_goods']);
+    const fbaRateCardFamily = nonemptyStr(form.fba_rate_card_family) ? form.fba_rate_card_family.trim() : null;
+    if (fbaRateCardFamily !== null && !allowedRateFamilies.has(fbaRateCardFamily)) {
+      throw new TypeError(`form.fba_rate_card_family must be one of ${[...allowedRateFamilies].join(', ')} or null.`);
+    }
+    const canonicalFeeCategory = nonemptyStr(form.canonical_fee_category) ? form.canonical_fee_category.trim() : null;
+    const physicalDimsJson = form.physical_dimensions_mm !== undefined && form.physical_dimensions_mm !== null
+      ? canonicalJson(form.physical_dimensions_mm)
+      : (nonemptyStr(form.physical_dimensions_mm_json) ? form.physical_dimensions_mm_json.trim() : null);
 
     const specSha = specificationSha256(form);
     const initialVersion = restoreSpecification ? form.spec_version : 1;
@@ -2509,6 +2600,11 @@ ${SOURCING_QUOTES_V2_COLUMNS}
               cooldown_until = COALESCE(?, cooldown_until),
               cooldown_reason = COALESCE(?, cooldown_reason),
               promotion_track = COALESCE(?, promotion_track),
+              contains_wood_or_bamboo = COALESCE(?, contains_wood_or_bamboo),
+              contains_magnet = COALESCE(?, contains_magnet),
+              fba_rate_card_family = COALESCE(?, fba_rate_card_family),
+              canonical_fee_category = COALESCE(?, canonical_fee_category),
+              physical_dimensions_mm_json = COALESCE(?, physical_dimensions_mm_json),
               updated_at = ?
           WHERE form_id = ?
         `).run(
@@ -2526,6 +2622,11 @@ ${SOURCING_QUOTES_V2_COLUMNS}
           cooldownUntil,
           cooldownReason,
           promotionTrack,
+          containsWoodOrBamboo,
+          containsMagnet,
+          fbaRateCardFamily,
+          canonicalFeeCategory,
+          physicalDimsJson,
           now,
           formId,
         );
@@ -2537,8 +2638,10 @@ ${SOURCING_QUOTES_V2_COLUMNS}
           form_id, product_family_key, spec_version, spec_sha256, label, buyer_task,
           saleable_set_composition_json, grade_or_material, target_child_asin, leaf_node_path,
           lifecycle_status, lifecycle_spec_version, gate1a_result_json, gate1b_result_json, negotiation_shortlist_json,
-          landed_domestic_cap_cny, cooldown_until, cooldown_reason, promotion_track, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)
+          landed_domestic_cap_cny, cooldown_until, cooldown_reason, promotion_track,
+          contains_wood_or_bamboo, contains_magnet, fba_rate_card_family, canonical_fee_category, physical_dimensions_mm_json,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         formId,
         familyKey,
@@ -2555,6 +2658,11 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         cooldownUntil,
         cooldownReason,
         promotionTrack,
+        containsWoodOrBamboo,
+        containsMagnet,
+        fbaRateCardFamily,
+        canonicalFeeCategory,
+        physicalDimsJson,
         now,
         now,
       );
@@ -2801,7 +2909,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         (resolveVerifiedFactoryKey(prior) && normalizedFactoryKey && resolveVerifiedFactoryKey(prior) !== normalizedFactoryKey);
       if (changedTerms) throw new TypeError('报价 ID 已存在，价格或工厂与已存记录冲突。请使用新的 quote_id 录入变更后的报价。');
     }
-    const refreshFields = 'sku_lines_json order_plan_json pack_multiple moq_sets actual_sets actual_complete_sets goods_cny_total domestic_freight_cny_total pkg_json fx_cny_per_usd quote_status lead_time_days observed_at expires_at redacted_screenshot_path redacted_webp_sha256 raw_readback_ref'.split(' ');
+    const refreshFields = 'sku_lines_json order_plan_json pack_multiple moq_sets actual_sets actual_complete_sets goods_cny_total domestic_freight_cny_total pkg_json fx_cny_per_usd spec_variant_key kit_note goods_first_order_promotion freight_first_order_promotion sensitive_freebie_flags_json quote_status lead_time_days observed_at expires_at redacted_screenshot_path redacted_webp_sha256 raw_readback_ref'.split(' ');
     const onConflict = reconcile ? `ON CONFLICT(quote_id) DO UPDATE SET ${refreshFields.map(c => `${c} = excluded.${c}`).join(', ')}` : '';
     const now = this._now();
 
@@ -2848,10 +2956,12 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     // 1688 "先贵后便宜" same-spec archival: when a cheaper verified complete-kit quote is found for the same
     // explicit spec_variant_key (or supersede_same_spec: true), archive earlier strictly more expensive same-spec quotes
     // as 'superseded_uncompetitive' so they remain auditable without locking Gate 1B into crosses_30pct.
+    const explicitSupersede = quote.supersede_same_spec === true || quote.supersede_expensive_same_spec === true;
+    const defaultSameNullSpecSupersede = quote.supersede_same_spec_default === true && quote.supersede_same_spec !== false;
     const shouldAutoSupersedeSameSpec = Boolean(
       quoteStatus === 'verified' &&
       quote.keep_parallel_spec !== true &&
-      (specVariantKey !== null || quote.supersede_same_spec === true || quote.supersede_expensive_same_spec === true),
+      (specVariantKey !== null || explicitSupersede || defaultSameNullSpecSupersede),
     );
     if (shouldAutoSupersedeSameSpec) {
       // ADR-0002: Rank same-spec quotes strictly by regular bare-goods unit price (`裸货价`), never domestic freight.
@@ -2869,7 +2979,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
           if (prev.expires_at && String(prev.expires_at).slice(0, 10) < refDay) continue;
           const prevSpecKey = prev.spec_variant_key ?? null;
           if (specVariantKey !== null && prevSpecKey !== null && prevSpecKey !== specVariantKey) continue;
-          if (specVariantKey !== null && prevSpecKey === null && quote.supersede_same_spec !== true) continue;
+          if ((specVariantKey !== null) !== (prevSpecKey !== null) && !explicitSupersede) continue;
           const prevUnitBareGoods = (prev.goods_cny_total ?? 0) / Math.max(1, prev.actual_sets || 100);
           if (prevUnitBareGoods > newUnitBareGoodsCny + 1e-6) {
             this.db.prepare(`
@@ -2877,7 +2987,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
               SET quote_status = 'superseded_uncompetitive'
               WHERE quote_id = ?
             `).run(prev.quote_id);
-          } else if ((quote.supersede_same_spec === true || quote.supersede_expensive_same_spec === true || specVariantKey !== null) && newUnitBareGoodsCny > prevUnitBareGoods + 1e-6) {
+          } else if ((explicitSupersede || defaultSameNullSpecSupersede || specVariantKey !== null) && newUnitBareGoodsCny > prevUnitBareGoods + 1e-6) {
             this.db.prepare(`
               UPDATE sourcing_quotes_1688
               SET quote_status = 'superseded_uncompetitive'
@@ -3313,6 +3423,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
     this._assertWritable();
     if (!nonemptyStr(reason)) throw new TypeError('A nonempty pause reason is required.');
     const now = this._now();
+    const cleanReason = sanitizeDiagnosticText(reason.trim());
     this.db.prepare(`
       INSERT INTO queue_state (
         queue_name, status, pause_reason, paused_form_id, paused_sku_hint,
@@ -3334,7 +3445,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         updated_at = excluded.updated_at
     `).run(
       queueName,
-      sanitizeDiagnosticText(reason.trim()),
+      cleanReason,
       paused_form_id,
       paused_sku_hint ? sanitizeDiagnosticText(String(paused_sku_hint).trim()) : null,
       paused_destination_hint,
@@ -3342,6 +3453,17 @@ ${SOURCING_QUOTES_V2_COLUMNS}
       now,
       now,
     );
+    if (queueName === 'gate1b_1688_queue' && this._hasTable('surface_pause_state')) {
+      this.db.prepare(`
+        INSERT INTO surface_pause_state(surface_id, status, paused_form_id, pause_reason, updated_at)
+        VALUES ('1688', 'CAPTCHA_PAUSED', ?, ?, ?)
+        ON CONFLICT(surface_id) DO UPDATE SET
+          status = 'CAPTCHA_PAUSED',
+          paused_form_id = excluded.paused_form_id,
+          pause_reason = excluded.pause_reason,
+          updated_at = excluded.updated_at
+      `).run(paused_form_id ?? null, cleanReason, now);
+    }
     return this.getQueueState(queueName);
   }
 
@@ -3354,7 +3476,7 @@ ${SOURCING_QUOTES_V2_COLUMNS}
    *  - sku_id matching paused_sku_hint OR known component/SKU of the paused form (when known)
    *  - non-expired quote_validity >= as_of_date
    */
-  resumeQueue(queueName, verification, { as_of_date = this._now().slice(0, 10) } = {}) {
+  resumeQueue(queueName, verification, { as_of_date = toUsSiteCalendarDate(this._now()) ?? this._now().slice(0, 10) } = {}) {
     this._assertWritable();
     if (!verification || typeof verification !== 'object') {
       throw new TypeError('Resume verification object is required before resuming a CAPTCHA_PAUSED queue.');
@@ -3452,6 +3574,13 @@ ${SOURCING_QUOTES_V2_COLUMNS}
         resume_verification_json = excluded.resume_verification_json,
         updated_at = excluded.updated_at
     `).run(queueName, now, canonicalJson(cleanVerification), now);
+    if (queueName === 'gate1b_1688_queue' && this._hasTable('surface_pause_state')) {
+      this.db.prepare(`
+        UPDATE surface_pause_state
+        SET status = 'active', paused_form_id = NULL, pause_reason = NULL, updated_at = ?
+        WHERE surface_id = '1688'
+      `).run(now);
+    }
     return this.getQueueState(queueName);
   }
 

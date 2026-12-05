@@ -8,7 +8,7 @@ import { sha256Hex } from './utils/objects.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { validEvidenceDate } from './observations.mjs';
 import { computeOrderPlan, saleableSetCoverageIssues } from './fba-calculator.mjs';
-import { toBigRat, addBigRat, mulBigRat, roundBigRat, ratCmp } from './fba-calculator.mjs';
+import { toBigRat, addBigRat, mulBigRat, roundBigRat, ratCmp } from './utils/rational.mjs';
 
 export const ALLOWED_DISPOSITIONS = Object.freeze([
   'product',
@@ -89,7 +89,7 @@ export function assertNonemptyString(value, label, { maxLength = 8192 } = {}) {
 const RAW_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 const RAW_EMAIL_GLOBAL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const STRICT_EMAIL_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
-const DATA_IMAGE_URI_PREFIX_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i;
+const DATA_IMAGE_URI_FULL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/i;
 const USER_PATH_PREFIX = String.raw`(?:file:\/\/\/)?[a-z]:[\\/]+Users[\\/]+|(?:file:\/\/\/|(?<![a-z0-9._:/-])\/|(?<=^|[\s"'(=]))(?:Users|home)\/`;
 // A space can be part of a Windows account, folder or filename. Quotes, list
 // separators and the start of a second absolute path delimit source references.
@@ -104,10 +104,10 @@ function scrubLocalUserPathString(text) {
   });
 }
 
-function scrubLocalUserPathValue(value, maxDepth, seen, depth) {
-  if (value === null || value === undefined || depth > maxDepth) return value;
+function scrubLocalUserPathValue(value, _maxDepth, seen, _depth) {
+  if (value === null || value === undefined) return value;
   if (typeof value === 'string') {
-    return DATA_IMAGE_URI_PREFIX_RE.test(value) ? value : scrubLocalUserPathString(value);
+    return DATA_IMAGE_URI_FULL_RE.test(value.trim()) ? value : scrubLocalUserPathString(value);
   }
   if (typeof value !== 'object') return value;
   if (seen.has(value)) return seen.get(value);
@@ -115,55 +115,55 @@ function scrubLocalUserPathValue(value, maxDepth, seen, depth) {
     const outArr = [];
     seen.set(value, outArr);
     for (const item of value) {
-      outArr.push(scrubLocalUserPathValue(item, maxDepth, seen, depth + 1));
+      outArr.push(scrubLocalUserPathValue(item, _maxDepth, seen, _depth + 1));
     }
     return outArr;
   }
   const out = {};
   seen.set(value, out);
   for (const [k, v] of Object.entries(value)) {
-    const cleanKey = DATA_IMAGE_URI_PREFIX_RE.test(k) ? k : scrubLocalUserPathString(k);
+    const cleanKey = DATA_IMAGE_URI_FULL_RE.test(k.trim()) ? k : scrubLocalUserPathString(k);
     Object.defineProperty(out, cleanKey, {
-      value: scrubLocalUserPathValue(v, maxDepth, seen, depth + 1), enumerable: true, configurable: true, writable: true,
+      value: scrubLocalUserPathValue(v, _maxDepth, seen, _depth + 1), enumerable: true, configurable: true, writable: true,
     });
   }
   return out;
 }
 
-export function scrubLocalUserPaths(value, maxDepth = 64) {
+export function scrubLocalUserPaths(value, maxDepth = 512) {
   return scrubLocalUserPathValue(value, maxDepth, new Map(), 0);
 }
 
-function scanRawEmailValue(value, re, skipDataImageUri, maxDepth, seen, depth) {
-  if (value === null || value === undefined || depth > maxDepth) return false;
+function scanRawEmailValue(value, re, skipDataImageUri, _maxDepth, seen, _depth) {
+  if (value === null || value === undefined) return false;
   if (typeof value === 'string') {
-    if (skipDataImageUri && DATA_IMAGE_URI_PREFIX_RE.test(value)) return false;
+    if (skipDataImageUri && DATA_IMAGE_URI_FULL_RE.test(value.trim())) return false;
     return re.test(value);
   }
   if (typeof value !== 'object') return false;
   if (seen.has(value)) return false;
   seen.add(value);
   if (Array.isArray(value)) {
-    return value.some(item => scanRawEmailValue(item, re, skipDataImageUri, maxDepth, seen, depth + 1));
+    return value.some(item => scanRawEmailValue(item, re, skipDataImageUri, _maxDepth, seen, _depth + 1));
   }
   for (const k of Object.keys(value)) {
-    if (scanRawEmailValue(k, re, skipDataImageUri, maxDepth, seen, depth + 1) ||
-      scanRawEmailValue(value[k], re, skipDataImageUri, maxDepth, seen, depth + 1)) {
+    if (scanRawEmailValue(k, re, skipDataImageUri, _maxDepth, seen, _depth + 1) ||
+      scanRawEmailValue(value[k], re, skipDataImageUri, _maxDepth, seen, _depth + 1)) {
       return true;
     }
   }
   return false;
 }
 
-export function containsRawEmail(value, { strict = false, skipDataImageUri = true, maxDepth = 64 } = {}) {
+export function containsRawEmail(value, { strict = false, skipDataImageUri = true, maxDepth = 512 } = {}) {
   const re = strict ? STRICT_EMAIL_RE : RAW_EMAIL_RE;
   return scanRawEmailValue(value, re, skipDataImageUri, maxDepth, new Set(), 0);
 }
 
-function scrubRawEmailValue(value, maxDepth, seen, depth) {
-  if (value === null || value === undefined || depth > maxDepth) return value;
+function scrubRawEmailValue(value, _maxDepth, seen, _depth) {
+  if (value === null || value === undefined) return value;
   if (typeof value === 'string') {
-    if (DATA_IMAGE_URI_PREFIX_RE.test(value)) return value;
+    if (DATA_IMAGE_URI_FULL_RE.test(value.trim())) return value;
     return value.replace(RAW_EMAIL_GLOBAL_RE, '[REDACTED_EMAIL]');
   }
   if (typeof value !== 'object') return value;
@@ -172,22 +172,22 @@ function scrubRawEmailValue(value, maxDepth, seen, depth) {
     const outArr = [];
     seen.set(value, outArr);
     for (const item of value) {
-      outArr.push(scrubRawEmailValue(item, maxDepth, seen, depth + 1));
+      outArr.push(scrubRawEmailValue(item, _maxDepth, seen, _depth + 1));
     }
     return outArr;
   }
   const out = {};
   seen.set(value, out);
   for (const [k, v] of Object.entries(value)) {
-    const cleanKey = DATA_IMAGE_URI_PREFIX_RE.test(k) ? k : k.replace(RAW_EMAIL_GLOBAL_RE, '[REDACTED_EMAIL]');
+    const cleanKey = DATA_IMAGE_URI_FULL_RE.test(k.trim()) ? k : k.replace(RAW_EMAIL_GLOBAL_RE, '[REDACTED_EMAIL]');
     Object.defineProperty(out, cleanKey, {
-      value: scrubRawEmailValue(v, maxDepth, seen, depth + 1), enumerable: true, configurable: true, writable: true,
+      value: scrubRawEmailValue(v, _maxDepth, seen, _depth + 1), enumerable: true, configurable: true, writable: true,
     });
   }
   return out;
 }
 
-export function redactRawEmails(value, maxDepth = 64) {
+export function redactRawEmails(value, maxDepth = 512) {
   return scrubRawEmailValue(value, maxDepth, new Map(), 0);
 }
 
@@ -602,55 +602,38 @@ export function assertNoRawPii(value, label = 'payload', seen = new Set(), field
   seen.delete(value);
 }
 
-export function isShenzhenDestination(dest) {
-  if (typeof dest !== 'string') return false;
-  const trimmed = dest.trim();
+const SHENZHEN_DISTRICT_SUFFIX_ZH =
+  '(?:(?:罗湖|福田|南山|宝安|龙岗|盐田|龙华|坪山|光明|大鹏新)区)?';
+const SHENZHEN_PLAIN_LABEL_ZH_RE = new RegExp(
+  `^(?:中国[\\s,，/]*)?(?:广东省?[\\s,，/-]*)?深圳市?(?:[\\s,，/-]*${SHENZHEN_DISTRICT_SUFFIX_ZH})?$`,
+);
+const SHENZHEN_PLAIN_LABEL_EN_RE =
+  /^(?:china[\s,/.-]*)?(?:guangdong(?:\s+province)?[\s,/.-]*)?shenzhen(?:\s+city)?(?:[\s,/.-]*guangdong(?:\s+province)?)?(?:[\s,/.-]*china)?$/i;
+const GUANGDONG_PROVINCE_COMPAT_RE =
+  /^(?:中国[\s,，/]*)?(?:广东省?|深圳市?|guangdong(?:\s+province)?|shenzhen(?:\s+city)?|gd)$/i;
+
+function isPlainShenzhenLabel(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
   if (!trimmed) return false;
+  return SHENZHEN_PLAIN_LABEL_ZH_RE.test(trimmed) || SHENZHEN_PLAIN_LABEL_EN_RE.test(trimmed);
+}
 
-  const ORIGIN_MARKER_RE = /(?:发货地|始发地|产地|发自|发出地|发货|origin|\bfrom\b)/i;
-  const DEST_MARKER_RE = /(?:收货地|收货|目的地|送至|发往|寄往|配送至|destination|\bto\b)\s*[:：]?\s*/i;
-
-  // 1) Explicit destination marker: allow province+city commas (e.g. "收货地：广东省，深圳市" or "To: Guangdong, Shenzhen")
-  //    while stopping at semicolons, newlines, or an origin marker.
-  const destMatch = trimmed.match(new RegExp(`${DEST_MARKER_RE.source}([^;；\\n]+)`, 'i'));
-  if (destMatch) {
-    let destSegment = destMatch[1].split(ORIGIN_MARKER_RE)[0].trim();
-    // Strip trailing comma left before an origin marker like "To: Shanghai, From: Shenzhen"
-    destSegment = destSegment.replace(/[,，\s]+$/, '');
-    return /深圳|shenzhen/i.test(destSegment);
-  }
-
-  // 2) Explicit arrow / directional separator (origin -> destination, or "从X发Y" / "X发货，Y").
-  const arrowParts = trimmed.split(/(?:->|=>|→|至)/);
-  if (arrowParts.length >= 2) {
-    const tail = arrowParts[arrowParts.length - 1].split(ORIGIN_MARKER_RE)[0].trim();
-    return /深圳|shenzhen/i.test(tail);
-  }
-  const congFaMatch = trimmed.match(/^从\s*([^发]+?)发\s*(.+)$/);
-  if (congFaMatch) {
-    return /深圳|shenzhen/i.test(congFaMatch[2]);
-  }
-
-  // 3) Origin marker without explicit destination marker:
-  //    - "发货地：深圳" / "From: Guangdong Shenzhen" -> false (origin-only)
-  //    - "上海 发货地：深圳" -> evaluate only prefix before origin marker (false)
-  //    - "广东深圳发货，上海" -> origin precedes "发货"; only text after delimiter could be destination (false unless Shenzhen!)
-  const originMatch = trimmed.match(ORIGIN_MARKER_RE);
-  if (originMatch) {
-    const matchedToken = originMatch[0];
-    if (matchedToken === '发货') {
-      const afterShip = trimmed.slice(originMatch.index + matchedToken.length).replace(/^[\s:：,，;；]+/, '').trim();
-      if (!afterShip) return false;
-      return /深圳|shenzhen/i.test(afterShip);
+export function isShenzhenDestination(dest) {
+  if (dest && typeof dest === 'object' && !Array.isArray(dest)) {
+    const city = String(dest.destination_city ?? dest.city ?? '').trim();
+    const province = String(dest.destination_province ?? dest.province ?? '').trim();
+    if (city || province) {
+      if (province && !GUANGDONG_PROVINCE_COMPAT_RE.test(province)) return false;
+      if (city) return isPlainShenzhenLabel(city);
+      return isPlainShenzhenLabel(province);
     }
-    const beforeOrigin = trimmed.slice(0, originMatch.index).trim();
-    if (!beforeOrigin) return false;
-    return /深圳|shenzhen/i.test(beforeOrigin);
+    if (typeof dest.redacted_destination === 'string') {
+      return isShenzhenDestination(dest.redacted_destination);
+    }
+    return false;
   }
-
-  // 4) Plain destination-only province/city string (e.g. "广东深圳", "Guangdong, Shenzhen")
-  if (/发$/.test(trimmed)) return false;
-  return /深圳|shenzhen/i.test(trimmed);
+  return isPlainShenzhenLabel(dest);
 }
 
 /**
@@ -805,9 +788,20 @@ export function validateSourcingVerifier1688Output(output, { expected_components
 
   // Enforce PII redaction across the entire sourcing payload before any persistence.
   assertNoRawPii(output, 'SourcingVerifier1688');
+  const structuredDestination = (output.destination_province !== undefined && output.destination_province !== null) ||
+    (output.destination_city !== undefined && output.destination_city !== null)
+    ? {
+        destination_province: output.destination_province ?? null,
+        destination_city: output.destination_city ?? null,
+        redacted_destination: output.redacted_destination,
+      }
+    : null;
   const redactedDestination = validateRedactedDestination(output.redacted_destination, 'redacted_destination', {
-    requireShenzhen: output.status === 'verified',
+    requireShenzhen: output.status === 'verified' && !structuredDestination,
   });
+  if (output.status === 'verified' && structuredDestination && !isShenzhenDestination(structuredDestination)) {
+    throw new TypeError('destination_province/destination_city must specify Shenzhen (深圳/Shenzhen) freight destination for verified domestic landed-cost quotes.');
+  }
 
   if (output.redacted_webp_sha256 !== undefined && output.redacted_webp_sha256 !== null) {
     if (typeof output.redacted_webp_sha256 !== 'string' || !HEX_SHA256_RE.test(output.redacted_webp_sha256)) {

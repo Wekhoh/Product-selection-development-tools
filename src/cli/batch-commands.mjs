@@ -25,6 +25,7 @@ import {
   planDiscoveryBatch,
 } from '../discovery-channels.mjs';
 import { sanitizeWorkflowEvidence } from '../contracts.mjs';
+import { toUsSiteCalendarDate } from '../observations.mjs';
 import { assembleAndCommitLiveBatch, isSelectionReceiptBatch, normalizeCanonical1688QuoteInput } from '../live-assembly.mjs';
 import { readOfferRankReceipt } from '../adapters/task-receipt.mjs';
 import { withSelectionWorkflowHooks } from './selection-run.mjs';
@@ -433,7 +434,8 @@ export async function runDailyWorkflowBatchCommand({
   }
 
   if (hasFromStore) {
-    const asOfDate = values['as-of'] ? values['as-of'].trim() : new Date().toISOString().slice(0, 10);
+    const nowIso = store._now();
+    const asOfDate = values['as-of'] ? values['as-of'].trim() : (toUsSiteCalendarDate(nowIso) ?? nowIso.slice(0, 10));
     const limit = explicitLimit ?? BUSINESS_THRESHOLDS.default_qualifying_card_limit;
     const queueState = store.getQueueState('gate1b_1688_queue');
     const selection = store.selectNextStoreBatch({
@@ -499,7 +501,10 @@ export async function runDailyWorkflowBatchCommand({
   const inputPath = resolve(requireOption(values.input, 'input'));
   const spec = await readJsonFileSafe(inputPath, `${command} 输入文件`);
   checkOperatorPayload(spec);
-  const asOfDate = values['as-of'] ? values['as-of'].trim() : (spec.as_of_date ?? new Date().toISOString().slice(0, 10));
+  const nowIso = store._now();
+  const asOfDate = values['as-of']
+    ? values['as-of'].trim()
+    : (spec.as_of_date ?? toUsSiteCalendarDate(nowIso) ?? nowIso.slice(0, 10));
   const requestedReportDir = values['report-dir']
     ? resolve(values['report-dir'])
     : (typeof spec.report_dir === 'string' && spec.report_dir.trim() ? resolve(dirname(inputPath), spec.report_dir.trim()) : null);
