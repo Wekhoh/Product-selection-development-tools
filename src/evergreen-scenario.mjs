@@ -172,9 +172,13 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     goods_cny_per_unit,
     order_units = BUSINESS_THRESHOLDS.min_order_units,
     is_wood_or_magnetic = false,
+    contains_wood_or_bamboo,
+    contains_magnet,
+    fba_rate_card_family,
     is_dangerous_goods,
     is_apparel,
     is_shoes,
+    is_apparel_or_shoes,
     fee_category = 'Everything Else',
     referral_fraction = 0.15,
     return_ratio = null,
@@ -200,16 +204,33 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     promotion.list_price_usd = pricing.list_price_usd;
     promotion.net_effective_price_usd = price_usd;
   }
+  const effWoodOrMagnetic = Boolean(
+    is_wood_or_magnetic ||
+    contains_wood_or_bamboo === true ||
+    contains_magnet === true,
+  );
   const hh = computeSteadyStateVolumetricHeadhaul2027({
     pkg,
     pkg_cm,
     fx_cny_per_usd,
     order_units,
-    is_wood_or_magnetic,
+    is_wood_or_magnetic: effWoodOrMagnetic,
     surcharge_cny_per_kg, weight_per_carton_kg, carton_count, bond_cny_per_kg,
   });
-  const effDangerousGoods = Boolean(is_dangerous_goods ?? pkg?.is_dangerous_goods ?? pkg_cm?.is_dangerous_goods);
-  const cls = classifySizeTier2027(hh.pkg, { is_apparel, is_dangerous_goods: effDangerousGoods });
+  const effApparel = is_apparel === true || fba_rate_card_family === 'apparel';
+  const effShoes = is_shoes === true || fba_rate_card_family === 'shoes';
+  const effApparelOrShoes = Boolean(is_apparel_or_shoes ?? (effApparel || effShoes));
+  const effDangerousGoods = Boolean(
+    is_dangerous_goods ??
+    (fba_rate_card_family === 'dangerous_goods' ? true : undefined) ??
+    pkg?.is_dangerous_goods ??
+    pkg_cm?.is_dangerous_goods,
+  );
+  const cls = classifySizeTier2027(hh.pkg, {
+    is_apparel: effApparel,
+    is_shoes: effShoes,
+    is_dangerous_goods: effDangerousGoods,
+  });
   const feeInput = {
     pkg: hh.pkg,
     price_usd,
@@ -220,8 +241,9 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
     include_fuel_surcharge: true,
     is_sipp: false,
-    ...(is_apparel !== undefined ? { is_apparel } : {}),
-    ...(is_shoes !== undefined ? { is_shoes } : {}),
+    ...(is_apparel !== undefined || effApparel ? { is_apparel: effApparel } : {}),
+    ...(is_shoes !== undefined || effShoes ? { is_shoes: effShoes } : {}),
+    ...(is_apparel_or_shoes !== undefined || effApparelOrShoes ? { is_apparel_or_shoes: effApparelOrShoes } : {}),
     ...(effDangerousGoods ? { is_dangerous_goods: true } : {}),
   };
   const { fulfillment: fee, storage, returns } = lookupScenarioFees2027({
@@ -262,7 +284,14 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     refund_fraction: return_ratio,
     physical_return_fraction: return_ratio,
     return_threshold: thr,
+    ...(retPerUnit > 0 ? { per_return_fee_usd: retPerUnit } : {}),
     fee_category,
+    ...(is_apparel !== undefined || effApparel ? { is_apparel: effApparel } : {}),
+    ...(is_shoes !== undefined || effShoes ? { is_shoes: effShoes } : {}),
+    ...(is_apparel_or_shoes !== undefined || effApparelOrShoes ? { is_apparel_or_shoes: effApparelOrShoes } : {}),
+    ...(is_dangerous_goods !== undefined || effDangerousGoods ? { is_dangerous_goods: effDangerousGoods } : {}),
+    ...(contains_wood_or_bamboo !== undefined ? { contains_wood_or_bamboo } : {}),
+    ...(contains_magnet !== undefined ? { contains_magnet } : {}),
     referral_terms: referralTerms,
     collection_rate,
     assumptions: [
@@ -273,6 +302,7 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     ],
     source_inputs: {
       fx_cny_per_usd,
+      goods_cny_per_unit,
       quote_id,
     },
     fee_context: {
@@ -315,7 +345,7 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
         amount_usd: hh.amount_usd,
         basis: `计费重 ${hh.chargeable_kg_per_unit} kg（${hh.billed_by_volumetric ? '按材积重计费' : '按实重计费'}）× ¥${hh.rate_cny_per_kg_all_in}/kg ÷ ${fx_cny_per_usd}。`,
         evidence,
-        components: ['international_freight', 'carrier_bond', 'import_clearance_and_duty', ...(is_wood_or_magnetic ? ['wood_surcharge'] : [])],
+        components: ['international_freight', 'carrier_bond', 'import_clearance_and_duty', ...(effWoodOrMagnetic ? ['wood_surcharge'] : [])],
       },
       {
         id: 'referral',
@@ -398,7 +428,10 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
           fee_category,
           return_threshold: thr,
           ...(retPerUnit > 0 ? { per_return_fee_usd: retPerUnit } : {}),
-          ...fullYearFeeDates,
+          ...(effApparelOrShoes ? { is_apparel_or_shoes: true } : {}),
+          effective_from: effApparelOrShoes ? '2027-01-15' : '2027-02-01',
+          effective_through: '2027-12-31',
+          evidence,
         },
       },
       {

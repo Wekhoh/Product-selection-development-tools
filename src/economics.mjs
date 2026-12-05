@@ -109,6 +109,16 @@ export function resolveSharedLedgerPackage(ledger, { preferredLine = null, exter
   return { pkg: chosen, conflict: false };
 }
 
+function verifiedSerializedRational(line) {
+  const rat = line?.exact_usd_rational;
+  if (!rat || typeof rat !== 'object' || typeof rat.num !== 'string' || typeof rat.den !== 'string') return null;
+  if (!/^\d+$/.test(rat.num) || !/^[1-9]\d*$/.test(rat.den)) return null;
+  const n = BigInt(rat.num);
+  const d = BigInt(rat.den);
+  if (!finite(line.amount_usd) || roundBigRat(n, d, 10) !== line.amount_usd) return null;
+  return { n, d };
+}
+
 /** Exact rational comparison of (net_revenue - total_cost) / net_revenue >= floor without IEEE-754 or 10-decimal drift. */
 export function ledgerMeetsMarginFloor(ledger, floor) {
   if (!ledger || ledger.margin === null || !finite(floor)) return false;
@@ -120,8 +130,7 @@ export function ledgerMeetsMarginFloor(ledger, floor) {
   let cost = toBigRat(0);
   for (const line of ledger.lines ?? []) {
     if (excluded.has(line.id)) continue;
-    // A serialized cost line cannot supply its own verified rational.
-    const amount = VERIFIED_LINE_RATIONALS.get(line) ?? toBigRat(line.amount_usd);
+    const amount = VERIFIED_LINE_RATIONALS.get(line) ?? verifiedSerializedRational(line) ?? toBigRat(line.amount_usd);
     cost = line.id === 'recovery_credit' ? subBigRat(cost, amount) : addBigRat(cost, amount);
   }
   return ratCmp(cost, maximumCost) <= 0;
@@ -270,6 +279,22 @@ export function calculateEconomics(input, options = {}) {
           n: BigInt(skuCheck.exact_usd_rational.num),
           d: BigInt(skuCheck.exact_usd_rational.den),
         });
+      }
+    }
+    if (procLine && procLine.status !== 'pending' && !VERIFIED_LINE_RATIONALS.has(procLine) &&
+        finite(input.source_inputs?.goods_cny_per_unit) && input.source_inputs.goods_cny_per_unit >= 0) {
+      const fxCheckProc = resolveConsistentNumeric(
+        [procLine.fx_cny_per_usd, input.fx_cny_per_usd, input.source_inputs?.fx_cny_per_usd],
+        v => finite(v) && v > 0,
+      );
+      if (fxCheckProc.present && fxCheckProc.valid) {
+        const derivedProcRat = divBigRat(toBigRat(input.source_inputs.goods_cny_per_unit), toBigRat(fxCheckProc.value));
+        const expectedProcUsd = roundBigRat(derivedProcRat.n, derivedProcRat.d, 10);
+        if (!options.requireFeeBasis || (finite(procLine.amount_usd) && Math.abs(procLine.amount_usd - expectedProcUsd) <= 1e-9)) {
+          procLine.amount_usd = expectedProcUsd;
+          procLine.exact_usd_rational = { num: derivedProcRat.n.toString(), den: derivedProcRat.d.toString() };
+          VERIFIED_LINE_RATIONALS.set(procLine, derivedProcRat);
+        }
       }
     }
     if (!options.requireFeeBasis) {
@@ -463,6 +488,10 @@ export function calculateEconomics(input, options = {}) {
         const usWestBlocked = isUsWestSingleWarehouseHeadhaul({
           headhaul_destination_scope: placeHeadhaulScope,
           headhaul_rate_cny_per_kg: placeHeadhaulRate,
+          multi_destination_headhaul_verified: placeLine.multi_destination_headhaul_verified ??
+            placeLine.fee_basis?.multi_destination_headhaul_verified ??
+            input.multi_destination_headhaul_verified ??
+            undefined,
           extra_headhauls: allPlacementHeadhaulObjs,
         });
         const optVerified = !usWestBlocked && isAmazonOptimizedPlacementVerified2027({
@@ -594,8 +623,7 @@ export function calculateEconomics(input, options = {}) {
     const declaredInOther = Boolean(
       input.coupon_fee_already_in_other === true ||
       otherLine?.coupon_fee_included === true ||
-      (Array.isArray(otherLine?.components) && otherLine.components.includes('coupon_redemption')) ||
-      (typeof otherLine?.basis === 'string' && /coupon/i.test(otherLine.basis)),
+      (Array.isArray(otherLine?.components) && otherLine.components.includes('coupon_redemption')),
     );
     const alreadyHasCoupon = Boolean(
       declaredInOther &&

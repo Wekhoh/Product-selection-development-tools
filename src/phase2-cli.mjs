@@ -1266,6 +1266,7 @@ export async function runPhase2Cli(
           'confirmed-zero-charge': { type: 'boolean' },
           'legacy-budget': { type: 'string' },
           enable: { type: 'boolean' },
+          gate4: { type: 'boolean' },
           disable: { type: 'boolean' },
           'confirm-auto-recharge-off': { type: 'boolean' },
           'confirm-hard-limit': { type: 'boolean' },
@@ -1433,7 +1434,9 @@ export async function runPhase2Cli(
         let items = Array.isArray(spec?.candidates) ? spec.candidates : [spec];
         if (isSelectionReceiptBatch(spec)) {
           const profile = await readJsonFileSafe(values.profile ?? DEFAULT_R59_PROFILE_PATH, '评分配置文件');
-          const source = values.db && values.db !== ':memory:' ? openSelectionStore(resolve(values.db), { readOnly: true }) : null;
+          const source = values.db && values.db !== ':memory:'
+            ? openSelectionStore(resolve(values.db), { readOnly: true, useImmutableSnapshot: true })
+            : null;
           try {
             items = (await prepareReceiptPreview(source, spec, inputPath, profile, values, testHooks)).boundBatch.candidates;
           } finally {
@@ -1907,7 +1910,7 @@ export async function runPhase2Cli(
         if (sourcePath) optDbPaths.push(...sqlitePaths(sourcePath));
         if (rawInputPath) optDbPaths.push(rawInputPath);
         if (sourcePath && !existsSync(sourcePath)) throw new Phase2CliError('复核所指定的数据库不存在。');
-        const source = sourcePath ? openSelectionStore(sourcePath, { readOnly: true }) : null;
+        const source = sourcePath ? openSelectionStore(sourcePath, { readOnly: true, useImmutableSnapshot: true }) : null;
         try {
           const form = boundCandidateId && source?.getCandidateForm(boundCandidateId);
           if (form?.spec_sha256 && boundFormSpecSha256 && boundFormSpecSha256 !== form.spec_sha256) {
@@ -2284,6 +2287,7 @@ export async function runPhase2Cli(
     const storePath = command === 'export-report' && !existsSync(dbPath) ? ':memory:' : dbPath;
     let store = openSelectionStore(storePath, {
       readOnly: openReadOnly,
+      useImmutableSnapshot: openReadOnly,
       reconcileOnOpen,
     });
     try {

@@ -106,11 +106,12 @@ async function runCorrection(dir, { secondPrice, feeRate, secondInFile = false, 
     const form = store.getCandidateForm(id);
     if (rescue) {
       const pkg = { length_in: 16.5, width_in: 12, height_in: 8.3, unit_weight_lb: 4.2 };
+      entry.canonical_fee_category = 'Consumer Electronics';
       entry.candidate.economics.scenarios[0].cost_ledger.pkg = pkg;
       entry.candidate.screening.reference_price_usd.value = 49.99;
       Object.assign(entry, selectionEvidenceFixture({ dir, form, candidate: entry.candidate, asOfDate: day, returnRatio: 0.04 }));
       const original = entry.sp_api_calibration_inputs;
-      original.feesEstimateRaw = makeSpApiFeesEstimate({ asin: original.asin, priceUsd: 49.99, referralUsd: 3, fbaUsd: 4 });
+      original.feesEstimateRaw = makeSpApiFeesEstimate({ asin: original.asin, priceUsd: 49.99, referralUsd: 4, fbaUsd: 4 });
       writeFileSync(join(dir, id + '-feesEstimateRaw.json'), JSON.stringify(original.feesEstimateRaw));
       entry.quotes_1688 = [50, 52].map((unitPrice, index) =>
         observedFactoryPrice({ ...entry.quotes_1688[0], pkg, keep_parallel_spec: true }, form, dir, 'carton-' + index, unitPrice));

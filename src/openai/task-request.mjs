@@ -100,22 +100,63 @@ export function buildStructuredTaskRequest(settings, {
 }
 
 export function defineResponsesTask({
-  schemaName, schema, archivedSchema, instructions, prepareInput, parseResult,
+  schemaName,
+  archivedSchemaName = null,
+  schema,
+  archivedSchema = null,
+  archivedSchemas = [],
+  archivedRequests = [],
+  instructions,
+  archivedInstructions = null,
+  prepareInput,
+  archivedPrepareInput = null,
+  parseResult,
+  upcastV1ToV2 = null,
 }) {
-  const builder = outputSchema => (input, options = {}) => {
-    const { settings, userContent, tools, maxToolCalls, instructionContext } = prepareInput(input, options);
+  const builder = (outputSchema, targetSchemaName = schemaName, targetInstructions = instructions, targetPrepare = prepareInput) => (input, options = {}) => {
+    const { settings, userContent, tools, maxToolCalls, instructionContext } = targetPrepare(input, options);
     return buildStructuredTaskRequest(settings, {
-      instructions: typeof instructions === 'function' ? instructions(instructionContext) : instructions,
+      instructions: typeof targetInstructions === 'function' ? targetInstructions(instructionContext) : targetInstructions,
       userContent,
-      schemaName,
+      schemaName: targetSchemaName,
       schema: outputSchema,
       tools,
       maxToolCalls,
     });
   };
+  const resolvedArchivedRequests = [
+    ...archivedRequests.filter(fn => typeof fn === 'function'),
+    ...(archivedSchema
+      ? [builder(archivedSchema, archivedSchemaName ?? schemaName, archivedInstructions ?? instructions, archivedPrepareInput ?? prepareInput)]
+      : []),
+    ...archivedSchemas.map(entry => (
+      typeof entry === 'function'
+        ? entry
+        : builder(
+          entry.schema ?? entry,
+          entry.schemaName ?? archivedSchemaName ?? schemaName,
+          entry.instructions ?? archivedInstructions ?? instructions,
+          entry.prepareInput ?? archivedPrepareInput ?? prepareInput,
+        )
+    )),
+  ];
+  const resolvedArchivedSchemaObjects = [
+    ...(archivedSchema ? [archivedSchema] : []),
+    ...archivedSchemas
+      .map(entry => (typeof entry === 'function' ? null : (entry?.schema ?? entry)))
+      .filter(entry => entry && typeof entry === 'object'),
+  ];
   return {
-    buildRequest: builder(schema),
-    ...(archivedSchema ? { archivedRequest: builder(archivedSchema) } : {}),
+    buildRequest: builder(schema, schemaName, instructions, prepareInput),
+    ...(resolvedArchivedRequests.length > 0 ? {
+      archivedRequest: resolvedArchivedRequests[0],
+      archivedRequests: Object.freeze([...resolvedArchivedRequests]),
+    } : {}),
+    ...(archivedSchema ? { archivedSchema } : {}),
+    ...(resolvedArchivedSchemaObjects.length > 0 ? {
+      archivedSchemas: Object.freeze(resolvedArchivedSchemaObjects),
+    } : {}),
+    ...(typeof upcastV1ToV2 === 'function' ? { upcastV1ToV2 } : {}),
     parseResult,
     schema,
   };

@@ -426,10 +426,9 @@ test('the owner-picked single-product rescan renders five factory questions on a
       const form = store.getCandidateForm(id);
       assert.equal(form.gate1a_result_json, null);
       const first = entry.quotes_1688[0];
-      const second = { ...first, quote_id: 'alternative-finish', factory_id: 'finishing-factory', offer_id: 'finishing-offer',
-        spec_variant_key: 'alternative-finish', unit_price_cny: 158.4, goods_cny_total: 15840 };
-      second.sku_lines = first.sku_lines.map(line => ({ ...line, offer_id: second.offer_id, unit_price_cny: second.unit_price_cny }));
-      entry.quotes_1688.push(bindQuoteEvidence(second, form, { baseDir: dir }));
+      const second = observedFactoryPrice({ ...first, spec_variant_key: 'alternative-finish' }, form, dir, 'finishing-factory', 158.4);
+      second.quote_id = 'alternative-finish';
+      entry.quotes_1688.push(second);
       entry.step5_receipts = deepReceipts(form);
       writeFileSync(input, JSON.stringify({ as_of_date: day, candidates: [entry], raw_receipt_files: entry.raw_receipt_files }));
       const questions = entry.step5_receipts['factory-inquiry-1688'].receipt.result.wangwang_questions;

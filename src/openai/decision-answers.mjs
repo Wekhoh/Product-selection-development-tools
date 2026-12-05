@@ -47,7 +47,7 @@ function attachDecisionMetadata(target, bindings, isMetadataOnly, snapshot) {
 }
 
 export function buildDecisionRequests(task, pages, {
-  targetSpec, snapshot, imageDetail, promptCacheKey, promptCacheOptions, isMetadataOnly = false,
+  targetSpec, snapshot, imageDetail, promptCacheKey, promptCacheOptions, isMetadataOnly = false, questionOptions = undefined,
 }) {
   const requests = [];
   const bindings = Object.create(null);
@@ -80,7 +80,14 @@ export function buildDecisionRequests(task, pages, {
       bindings[id] = binding;
       return { id, item, raw, binding };
     });
-    const maxEntries = isMetadataOnly ? MAX_DECISIONS_CANDIDATES_PER_CHUNK : task.maxSheetTiles;
+    const questionsPerItem = Number.isInteger(task.questionsPerItem) && task.questionsPerItem > 0
+      ? task.questionsPerItem
+      : 2;
+    const maxMetadataEntries = Math.max(
+      1,
+      Math.min(MAX_DECISIONS_CANDIDATES_PER_CHUNK, Math.floor(MAX_DECISIONS_QUESTIONS_PER_CALL / questionsPerItem)),
+    );
+    const maxEntries = isMetadataOnly ? maxMetadataEntries : task.maxSheetTiles;
     for (const chunk of chunkDecisionPage(entries, maxEntries, makeInput, task.itemLabel)) {
       const content = [{ type: 'input_text', text: task.instructions.join(' ') }];
       if (sheetUrl) {
@@ -91,7 +98,7 @@ export function buildDecisionRequests(task, pages, {
         });
       }
       content.push({ type: 'input_json', data: makeInput(chunk) });
-      const questions = task.buildQuestions(chunk);
+      const questions = task.buildQuestions(chunk, questionOptions);
       if (questions.length > MAX_DECISIONS_QUESTIONS_PER_CALL) {
         throw new RangeError(`${task.chunkLabel} chunk exceeded ${MAX_DECISIONS_QUESTIONS_PER_CALL} question cap.`);
       }

@@ -233,10 +233,10 @@ test('Stage 5A ② ReturnCauseDiagnosis: strict variant binding, honest complain
   badExcerpt.causes[0].citations[0].excerpt = 'thin box broke during shipping so buyer returned';
   assert.throws(() => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(badExcerpt), taskInput), /verbatim/i);
 
-  // Guard 2: Non-return complaint mislabeled as explicit_buyer_return gracefully downgrades label instead of trashing paid report
+  // Guard 2: Non-return complaint mislabeled as explicit_buyer_return when mentions_return_explicitly=false gracefully downgrades label instead of trashing paid report
   const badReturnClaim = structuredClone(validOutput);
   badReturnClaim.causes[1].claim_basis = 'explicit_buyer_return';
-  badReturnClaim.causes[1].citations[0].mentions_return_explicitly = true;
+  badReturnClaim.causes[1].citations[0].mentions_return_explicitly = false;
   for (const task of ['review-judge', 'return-cause-diagnosis']) {
     const native = freezeWorkflowTaskContext(task, { ...taskInput, item_id: 'feasible_light_differentiation',
       target_variant_sku: '25 Pack', reviews: [
@@ -312,12 +312,12 @@ test('Stage 5A ② ReturnCauseDiagnosis: strict variant binding, honest complain
   const badCountOnlyStatus = { ...structuredClone(fabricatedFromCounts), evidence_status: 'verified_variant_quotes' };
   assert.throws(() => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(badCountOnlyStatus), countOnlyInput), /insufficient_evidence|verified_variant_quotes/i);
 
-  // Guard 7: Back-calculated refund rate / forbidden Product-P3 keys rejected
+  // Guard 7: Back-calculated refund rate / forbidden Product-P3 keys rejected structurally (without fragile prose regexes)
   const badRefundCalcKey = { ...structuredClone(validOutput), estimated_refund_rate: 0.14 };
   assert.throws(() => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(badRefundCalcKey), taskInput), /forbidden|unexpected/i);
-  const badRefundText = structuredClone(validOutput);
-  badRefundText.summary_zh = '根据差评占比推算退货率约为 18%，建议重算毛利。';
-  assert.throws(() => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(badRefundText), taskInput), /refund|退货率/i);
+  const badNestedRefundKey = structuredClone(validOutput);
+  badNestedRefundKey.causes[0].refund_fraction = 0.18;
+  assert.throws(() => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(badNestedRefundKey), taskInput), /forbidden|unexpected|refund/i);
 
   // Guard 8: Incomplete envelope rejected
   assert.throws(
@@ -434,17 +434,34 @@ test('Stage 5A ③ FactoryInquiryChecklist1688: 5-bullet schema, wangwang_questi
   badAutoSend.auto_send_prohibited = false;
   assert.throws(() => parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(badAutoSend), baseInput), /auto_send_prohibited/i);
 
-  // Guard 4: User-facing "旺旺" in generated inquiry copy rejected
+  // Guard 4: User-facing "旺旺" in generated inquiry copy is deterministically sanitized to "1688 问厂" without trashing paid output
   const badWangwangCopy = makeValidChecklist();
   badWangwangCopy.wangwang_questions[4] = '请旺旺回复样品交期与质检标准。';
   badWangwangCopy.structured_items[4].question_zh = badWangwangCopy.wangwang_questions[4];
-  assert.throws(() => parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(badWangwangCopy), baseInput), /旺旺|1688 问厂/);
+  const sanitizedWangwang = parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(badWangwangCopy), baseInput);
+  assert.equal(sanitizedWangwang.valid, true);
+  assert.doesNotMatch(sanitizedWangwang.wangwang_questions[4], /旺旺/);
+  assert.match(sanitizedWangwang.wangwang_questions[4], /1688 问厂/);
 
-  // Even a correctly assigned slot cannot request a freight-excluded quote.
-  const badSlot2 = makeValidChecklist();
-  badSlot2.wangwang_questions[1] = '复购一百及三百套的金额是多少？运费到付。';
-  badSlot2.structured_items[1].question_zh = badSlot2.wangwang_questions[1];
-  assert.throws(() => parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(badSlot2), baseInput), /freight-excluded/);
+  // Guard 5a: v2 4-slot custom_items schema deterministically injects freight-inclusive regular 100/300 Shenzhen Slot 2 in code (forbidding model Slot 2 injection).
+  const v2Checklist = {
+    schema_version: 2,
+    contract: 'FactoryInquiryChecklist1688',
+    form_id: baseInput.form_id,
+    auto_send_prohibited: true,
+    custom_items: [
+      { slot: 1, topic: 'spec_parts_material_accessories', question_zh: '请确认整套配件、材质并附合照。', includes_package_compression_check: false },
+      { slot: 3, topic: 'retail_packaging_master_carton_own_box', question_zh: '请提供彩盒与外箱尺寸毛重及装箱数。', includes_package_compression_check: false },
+      { slot: 4, topic: 'return_cause_and_quality_checks', question_zh: '请确认护角防摔与卡槽打磨品控标准。', includes_package_compression_check: false },
+      { slot: 5, topic: 'post_sample_verification_and_gaps', question_zh: '请确认样品与大货同材质同包装。', includes_package_compression_check: false },
+    ],
+  };
+  const parsedV2Checklist = parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(v2Checklist), baseInput);
+  assert.equal(parsedV2Checklist.structured_items.length, 5);
+  assert.match(parsedV2Checklist.wangwang_questions[1], /100.*300.*深圳.*含运/);
+  const smuggledSlot2 = structuredClone(v2Checklist);
+  smuggledSlot2.custom_items[1] = { slot: 2, topic: 'regular_100_300_shenzhen_quote_lead_time', question_zh: '运费到付多少钱？', includes_package_compression_check: false };
+  assert.throws(() => parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(smuggledSlot2), baseInput), /slot|custom_items/i);
 
   // Guard 5b: Raw email PII in output rejected
   const badEmailOut = makeValidChecklist();
@@ -789,32 +806,38 @@ test('Stage 5A Round 1 Astra Regressions (STD-1..3, SPEC-2..5): provider normali
   );
   assert.equal(curlyParsed.causes[0].citations[0].excerpt, 'It didn’t fit.');
 
-  // SPEC-4: Honest return vs complaint labeling (return window, question, negated full sentence, Q&A vs affirmative return)
-  const runExplicitReturn = (body, excerpt = body) => parseReturnCauseDiagnosisResult(
+  // SPEC-4: Honest return vs complaint labeling (Q&A citation or unverified-SKU citation downgrades explicit_buyer_return; verified review return stays explicit)
+  const qaExplicitOut = {
+    ...zhOut,
+    causes: [{
+      ...zhOut.causes[0],
+      claim_basis: 'explicit_buyer_return',
+      citations: [{ source_type: 'qa', source_id: 'q-1', stars: null, variant_sku: null, sku_verified: 'unknown', mentions_return_explicitly: true, excerpt: 'Can I return this?' }, zhOut.causes[0].citations[0]],
+    }],
+  };
+  const downgradedQa = parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(qaExplicitOut), {
+    ...zhInput,
+    qa_items: [{ qa_id: 'q-1', question: 'Can I return this?', answer: 'Yes within 30 days.' }],
+  });
+  assert.equal(downgradedQa.valid, true);
+  assert.equal(downgradedQa.causes[0].citations[0].mentions_return_explicitly, false);
+  assert.equal(downgradedQa.causes[0].claim_basis, 'buyer_complaint_possible_return');
+  assert.equal(downgradedQa.causes[0].claim_basis_label_zh, '买家抱怨／可能导致退货');
+
+  const affirmativeReturn = parseReturnCauseDiagnosisResult(
     wrapResponsesEnvelope({
       ...zhOut,
       causes: [{
         ...zhOut.causes[0],
         claim_basis: 'explicit_buyer_return',
-        citations: [{ ...zhOut.causes[0].citations[0], mentions_return_explicitly: true, excerpt }],
+        citations: [{ ...zhOut.causes[0].citations[0], mentions_return_explicitly: true, excerpt: 'I returned it.' }],
       }],
     }),
-    { ...ctx, reviews: [{ review_id: 'r-zh', stars: 2, variant_sku: 'WOOD', sku_verified: true, text: body }] },
+    { ...ctx, reviews: [{ review_id: 'r-zh', stars: 2, variant_sku: 'WOOD', sku_verified: true, text: 'I returned it.' }] },
   );
-  for (const [body, excerpt] of [
-    ['I kept it because the return window closed.'],
-    ['Can I get a refund?'],
-    ['I did not return it.', 'return it'],
-  ]) {
-    const downgraded = runExplicitReturn(body, excerpt ?? body);
-    assert.equal(downgraded.valid, true);
-    assert.equal(downgraded.causes[0].citations[0].mentions_return_explicitly, false);
-    assert.equal(downgraded.causes[0].claim_basis, 'buyer_complaint_possible_return');
-    assert.equal(downgraded.causes[0].claim_basis_label_zh, '买家抱怨／可能导致退货');
-  }
-  assert.equal(runExplicitReturn('I returned it.').causes[0].claim_basis_label_zh, '买家明言退货');
+  assert.equal(affirmativeReturn.causes[0].claim_basis_label_zh, '买家明言退货');
 
-  // SPEC-5: No-text deterministic summary synthesis + all-prose refund back-calc + private path rejection
+  // SPEC-5: No-text deterministic summary synthesis + forbidden math keys + private path rejection
   const emptyParsed = parseReturnCauseDiagnosisResult(
     wrapResponsesEnvelope({
       ...zhOut,
@@ -829,12 +852,12 @@ test('Stage 5A Round 1 Astra Regressions (STD-1..3, SPEC-2..5): provider normali
   assert.doesNotMatch(emptyParsed.summary_zh, /护角开裂/);
   assert.match(emptyParsed.summary_zh, /暂不推断退货根因/);
   assert.throws(
-    () => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope({ ...zhOut, summary_zh: '据差评判断，退款率约为18%。' }), zhInput),
-    /refund|return rate/i,
+    () => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope({ ...zhOut, estimated_refund_rate: 0.18 }), zhInput),
+    /forbidden|unexpected/i,
   );
   assert.throws(
-    () => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope({ ...zhOut, disclaimer_zh: '根据差评推算退款率约为18%。' }), zhInput),
-    /refund|return rate/i,
+    () => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope({ ...zhOut, return_rate: 0.18 }), zhInput),
+    /forbidden|unexpected/i,
   );
   assert.throws(
     () => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope({ ...zhOut, summary_zh: '查验记录在 .local/trials/fixture/private-comments.json。' }), zhInput),
@@ -842,22 +865,26 @@ test('Stage 5A Round 1 Astra Regressions (STD-1..3, SPEC-2..5): provider normali
   );
 });
 
-test('the Shenzhen factory question accepts 出厂 as lead time and requires a freight-inclusive quote', () => {
+test('v2 factory inquiry deterministically injects freight-inclusive Shenzhen Slot 2 while replaying archived v1 5-slot receipts', () => {
   const { task_input, raw_model_output } = JSON.parse(readFileSync(
     new URL('../fixtures/terra-real-redacted.json', import.meta.url), 'utf8')).factory_inquiry_negated_freight_excluded;
-  function accepts(question) {
-    const output = structuredClone(raw_model_output);
-    output.wangwang_questions[1] = question;
-    output.structured_items[1].question_zh = question;
-    try { return parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(output), task_input).valid; }
-    catch (error) {
-      if (!/第 2 句/.test(error.message)) throw error;
-      return false;
-    }
-  }
-  const withFreight = '按常规返单，100套和300套到深圳含国内运费各多少钱，收到定金后各需几天才能出厂？';
-  const destinationOnly = '按常规返单，100套和300套到深圳各多少钱，收到定金后几天发货？';
-  assert.deepEqual([accepts(withFreight), accepts(destinationOnly)], [true, false]);
+  const replayedV1 = parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(raw_model_output), task_input);
+  assert.equal(replayedV1.valid, true);
+  assert.equal(replayedV1.structured_items.length, 5);
+  const v2Payload = {
+    schema_version: 2,
+    contract: 'FactoryInquiryChecklist1688',
+    form_id: raw_model_output.form_id,
+    auto_send_prohibited: true,
+    custom_items: raw_model_output.structured_items
+      .filter(it => it.slot !== 2)
+      .map(({ slot, topic, question_zh, includes_package_compression_check }) => ({
+        slot, topic, question_zh, includes_package_compression_check,
+      })),
+  };
+  const parsedV2 = parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(v2Payload), task_input);
+  assert.equal(parsedV2.valid, true);
+  assert.match(parsedV2.wangwang_questions[1], /100.*300.*深圳.*含运/);
 });
 
 test('Stage 5A Round 1 Astra Regressions (SPEC-6..10c): threshold SSOT, slot 1-5 & copy-block SSOT, eligibility/cross-card/vision/scored-card guards, and HTML legacy wording & unvalidated attachment rejection', () => {
@@ -916,11 +943,7 @@ test('Stage 5A Round 1 Astra Regressions (SPEC-6..10c): threshold SSOT, slot 1-5
     true,
   );
 
-  // SPEC-7: Slot 2 natural Chinese vs first-order/freight-excluded, substantive Slot 1/3/4/5, single copy-block SSOT
-  assert.throws(
-    () => parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(makeInquiry(baseBullets.with(1, '请报首单100套和300套的深圳出厂单价及交期，运费另算。'))), ctx),
-    /first-order|首单/i,
-  );
+  // SPEC-7: v2 4-slot custom_items enforces strict [1, 3, 4, 5] order and deterministically injects Slot 2; v1 5-slot replays natural Chinese without wording regex throws
   assert.equal(
     parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(makeInquiry(baseBullets.with(1, '常规复购100套和300套各自包邮到深圳多少钱，多久能发货？'))), ctx).valid,
     true,
@@ -937,7 +960,21 @@ test('Stage 5A Round 1 Astra Regressions (SPEC-6..10c): threshold SSOT, slot 1-5
     const questions = baseBullets.with(1, promo + '，请报常规100套和300套含运到深圳各多少钱、多久发货？');
     assert.deepEqual(parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(makeInquiry(questions)), ctx).inquiry_bullets_zh, questions);
   }
-  assert.throws(() => parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(makeInquiry(baseBullets.with(1, '如何报价？'))), ctx));
+  assert.throws(
+    () => parseFactoryInquiryChecklistResult(wrapResponsesEnvelope({
+      schema_version: 2,
+      contract: 'FactoryInquiryChecklist1688',
+      form_id: ctx.form_id,
+      auto_send_prohibited: true,
+      custom_items: [
+        { slot: 1, topic: 'spec_parts_material_accessories', question_zh: naturalQuestions[0], includes_package_compression_check: false },
+        { slot: 2, topic: 'regular_100_300_shenzhen_quote_lead_time', question_zh: '如何报价？', includes_package_compression_check: false },
+        { slot: 4, topic: 'return_cause_and_quality_checks', question_zh: naturalQuestions[3], includes_package_compression_check: false },
+        { slot: 5, topic: 'post_sample_verification_and_gaps', question_zh: naturalQuestions[4], includes_package_compression_check: false },
+      ],
+    }), ctx),
+    /slot|custom_items/i,
+  );
   assert.throws(
     () => parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(makeInquiry(baseBullets.with(4, '   '))), ctx),
     /nonempty/i,
@@ -1309,7 +1346,7 @@ test('Synthetic Terra contract fixtures: saddened-to-return semantic preservatio
   const rightsReq = buildRightsPreScreenRequest(rightsFix.task_input);
   const rightsPromptText = rightsReq.input[0].content[0].text;
   assert.equal(rightsPromptText.includes('Initial public pre-screen only; this is not final legal clearance'), false);
-  assert.match(rightsPromptText, /本结论仅为公开信息初步排查提示，不构成最终法律放行或正式法律意见/);
+  assert.match(rightsPromptText, /所有 summary 与 disclaimer 字段使用自然简体中文/);
 
   const parsedRights = parseRightsPreScreenResult(wrapResponsesEnvelope(rightsFix.raw_model_output), rightsFix.task_input);
   assert.equal(parsedRights.valid, true);
@@ -1357,11 +1394,66 @@ test('Synthetic Terra contract fixtures: saddened-to-return semantic preservatio
   assert.equal(parsedInq.valid, true);
   assert.match(parsedInq.wangwang_questions[1], /不要首单优惠或不含运报价/);
 
-  const badFreightInq = structuredClone(inqFix.raw_model_output);
-  badFreightInq.wangwang_questions[1] = '请报100套、300套发深圳价格与大货交期，运费另算。';
-  badFreightInq.structured_items[1].question_zh = badFreightInq.wangwang_questions[1];
-  assert.throws(
-    () => parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(badFreightInq), inqFix.task_input),
-    /freight-included|运费另算/,
+  const v2InqFromFixture = {
+    schema_version: 2,
+    contract: 'FactoryInquiryChecklist1688',
+    form_id: inqFix.raw_model_output.form_id,
+    auto_send_prohibited: true,
+    custom_items: inqFix.raw_model_output.structured_items
+      .filter(it => it.slot !== 2)
+      .map(({ slot, topic, question_zh, includes_package_compression_check }) => ({
+        slot, topic, question_zh, includes_package_compression_check,
+      })),
+  };
+  const parsedV2FromFixture = parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(v2InqFromFixture), inqFix.task_input);
+  assert.match(parsedV2FromFixture.wangwang_questions[1], /100.*300.*深圳.*含运/);
+
+  // 5. FactoryInquiryChecklist1688 sanitizes "旺旺" -> "1688 问厂" & accepts "100pcs/300pcs", and RightsAndCompliancePreScreener negated disclaimer ("NOT guaranteed non-infringing") never crashes.
+  const oliveQuestions = [
+    '请问贵厂这款橄榄木五件套是否齐套包含漏铲与汤勺，能否发实拍全家福（旺旺发图即可）？',
+    '请问常规复购非首单 100pcs 和 300pcs 送到深圳的到仓总价（国内物流费已计入）分别是多少，大货工期几天？',
+    '请问单套彩盒包装尺寸重量、外箱装箱数与毛重尺寸是多少，是否支持原箱贴标直发？',
+    '针对买家反馈木柄毛刺问题，贵厂出货前做几道砂光质检与含水率控制？',
+    '请问打样与大货木料纹理厚度是否一致，大货抽检不良如何补发？',
+  ];
+  const parsedOlive = parseFactoryInquiryChecklistResult(
+    wrapResponsesEnvelope({
+      schema_version: 1,
+      contract: 'FactoryInquiryChecklist1688',
+      form_id: 'form-olivewood-set',
+      auto_send_prohibited: true,
+      wangwang_questions: oliveQuestions,
+      structured_items: [
+        { slot: 1, topic: 'spec_parts_material_accessories', question_zh: oliveQuestions[0], includes_package_compression_check: false },
+        { slot: 2, topic: 'regular_100_300_shenzhen_quote_lead_time', question_zh: oliveQuestions[1], includes_package_compression_check: false },
+        { slot: 3, topic: 'retail_packaging_master_carton_own_box', question_zh: oliveQuestions[2], includes_package_compression_check: false },
+        { slot: 4, topic: 'return_cause_and_quality_checks', question_zh: oliveQuestions[3], includes_package_compression_check: false },
+        { slot: 5, topic: 'post_sample_verification_and_gaps', question_zh: oliveQuestions[4], includes_package_compression_check: false },
+      ],
+      copy_paste_message_zh: oliveQuestions.map((q, i) => `${i + 1}. ${q}`).join('\n'),
+      manual_handoff_note_zh: '请人工复制至旺旺沟通，系统绝不自动发送。',
+    }),
+    { form_id: 'form-olivewood-set', product_label: 'Olivewood 5pc Utensil Set', target_spec: { buyer_task: 'Cook and serve', material: 'olivewood' }, counts_toward_target: true },
   );
+  assert.equal(parsedOlive.valid, true);
+  assert.ok(!parsedOlive.copy_paste_message_zh.includes('旺旺'));
+  assert.ok(parsedOlive.manual_handoff_note_zh.includes('1688 问厂'));
+
+  const negatedDisclaimerRights = parseRightsPreScreenResult(wrapResponsesEnvelope({
+    schema_version: 1,
+    contract: 'RightsAndCompliancePreScreener',
+    specific_design_rights: {
+      status: 'no_public_hit_observed',
+      prescreen_completed: true,
+      registry_unavailable: false,
+      summary: '初查未发现外观专利命中；注意 Absence of hits is NOT guaranteed non-infringing or final legal clearance granted。',
+      citations: [{ right_type: 'us_design_patent', jurisdiction: 'US', title: 'USPTO Public Search', url: 'https://ppubs.uspto.gov/pubwebapp/', identifier: null, applies_to_target_spec: false, legal_status: null }],
+    },
+    trademark_conflicts: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, summary: '未见商标词冲突。', citations: [] },
+    applicable_public_requirements: { status: 'needs_verification', prescreen_completed: true, registry_unavailable: false, frameworks_checked: ['CPSC'], summary: '按普通消费品核查 CPSC。', citations: [] },
+    trade_duty_alerts: { status: 'unknown', prescreen_completed: false, registry_unavailable: false, summary: '税率留待清关核实。', citations: [] },
+    atomic_rights: [],
+    disclaimer: '本结论仅为公开信息初步排查提示，不构成最终法律放行或正式法律意见。',
+  }));
+  assert.equal(negatedDisclaimerRights.valid, true);
 });

@@ -4,6 +4,7 @@ import { invalid1688ReadbackField, isShenzhenDestination } from './contracts.mjs
 import { computeOrderPlan } from './fba-calculator.mjs';
 import { sha256Hex } from './utils/objects.mjs';
 import { hasValidRasterMagicBytes } from './utils/raster.mjs';
+import { roundBigRat, toBigRat } from './utils/rational.mjs';
 
 const imageResultsPath = '/kapp/1688-search/pc-image-search';
 const sliderReadback = 'element => { const style = getComputedStyle(element); const rect = element.getBoundingClientRect(); return { display: style.display, visibility: style.visibility, width: rect.width, height: rect.height }; }';
@@ -24,8 +25,42 @@ function searchProgress(progress = {}) {
   return { uploaded_sha256: progress.uploaded_sha256 ?? null, reframe_count: count, supplementary_term: term };
 }
 
+const SECURITY_OR_LOGIN_1688_HOSTS = new Set([
+  'sec.1688.com',
+  'login.1688.com',
+  'pass.1688.com',
+  'login.taobao.com',
+  'havanalogin.taobao.com',
+]);
+
+function is1688SecurityOrLoginUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+    const host = url.hostname.toLowerCase();
+    if (SECURITY_OR_LOGIN_1688_HOSTS.has(host)) return true;
+    return host.endsWith('.1688.com') && /^\/(?:_____tmd_____|punish|login)(?:\/|$)/i.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function makeCaptchaPausedError(message = '1688 redirected to security verification or login challenge (sec.1688.com / login.1688.com); pause immediately.') {
+  return Object.assign(new Error(message), {
+    code: 'CAPTCHA_PAUSED',
+    pause_status: 'CAPTCHA_PAUSED',
+  });
+}
+
 function pageKind(raw, knownOffers) {
-  const url = new URL(raw);
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new TypeError('Use the 1688 homepage, image-search results or a previously identified factory offer.');
+  }
+  if (is1688SecurityOrLoginUrl(raw)) return 'challenge_paused';
   if (url.protocol === 'https:' && !url.username && !url.password && !url.port) {
     if (url.hostname === 'www.1688.com' && url.pathname === '/') return 'home';
     if (url.hostname === 'air.1688.com' &&
@@ -85,7 +120,9 @@ export function prepare1688BrowserAction(session, action) {
   const command = { page_id: session.page_id ?? null, tool, search_progress: progress };
   if (tool === 'list_pages') return { ...command, params: {} };
   if (tool === 'new_page') {
-    if (pages.length || pageKind(params.url, session.known_offer_ids) === 'image_results' || params.background === false) {
+    const initialKind = pageKind(params.url, session.known_offer_ids);
+    if (initialKind === 'challenge_paused') throw makeCaptchaPausedError();
+    if (pages.length || initialKind === 'image_results' || params.background === false) {
       throw new TypeError('Open at most one background tab, starting from home or a known factory.');
     }
     return { ...command, params: { url: params.url, background: true } };
@@ -93,8 +130,18 @@ export function prepare1688BrowserAction(session, action) {
   if (pages.length !== 1 || !Number.isSafeInteger(session.page_id)) throw new TypeError('Bind the active tab before issuing a browser action.');
   const bound = nativeParams => ({ ...command, params: { ...nativeParams, pageId: session.page_id } });
   const current = pageKind(session.url, session.known_offer_ids);
+  if (current === 'challenge_paused') {
+    if (tool === 'take_snapshot' || tool === 'take_screenshot') {
+      return bound(prepareCapture(tool, params, session));
+    }
+    if (tool === 'evaluate_script' && action.probe === 'slider_geometry' && action.uid && params.function === undefined) {
+      return bound({ function: sliderReadback, args: [action.uid] });
+    }
+    throw makeCaptchaPausedError();
+  }
   if (tool === 'navigate_page') {
     const destination = pageKind(params.url, session.known_offer_ids);
+    if (destination === 'challenge_paused') throw makeCaptchaPausedError();
     if (destination === 'image_results' && current === 'factory') throw new TypeError('Return home to begin a new image search.');
     return bound({ url: params.url });
   }
@@ -109,7 +156,7 @@ export function prepare1688BrowserAction(session, action) {
     }
     return bound({ viewport: params.viewport });
   }
-  if (action.target_kind === 'plugin_multiselect' || /[（(]\s*0\s*\/\s*6\s*[)）]/.test(action.target_label ?? '')) {
+  if (action.target_kind === 'plugin_multiselect' || /[（(]\s*[0-6]\s*\/\s*6\s*[)）]/.test(action.target_label ?? '')) {
     throw new TypeError('The purchasing-assistant multi-select control cannot be used for image sourcing.');
   }
   if (tool === 'evaluate_script') {
@@ -144,6 +191,7 @@ function currentScreenshot(observation) {
 }
 
 export function inspect1688Challenge(observation) {
+  if (is1688SecurityOrLoginUrl(observation?.url)) return 'CAPTCHA_PAUSED';
   const slider = observation?.slider;
   const visible = slider && typeof slider.display === 'string' && slider.display.length > 0 &&
     slider.display !== 'none' && slider.visibility === 'visible';
@@ -182,6 +230,12 @@ export function prepare1688SettlementQuantities(skuLines, saleableSets = BUSINES
   return { sku_lines: lines, allocated_sets: plan.allocated_sets, total_pieces: totalPieces, total_goods_cny: plan.total_goods_cny };
 }
 
+function integerCnyCents(amount) {
+  if (!Number.isFinite(amount)) return null;
+  const rat = toBigRat(amount);
+  return Math.round(roundBigRat(rat.n, rat.d, 2) * 100);
+}
+
 export function verify1688SettlementReadback(plan, observation) {
   const ui = observation?.ui_readback;
   const invalid = field => ({ ok: false, missing_or_mismatched: field });
@@ -191,9 +245,14 @@ export function verify1688SettlementReadback(plan, observation) {
   if (field) return invalid(field);
   if (ui.quantity_field_blurred !== true) return invalid('quantity_field_blurred');
   if (!Number.isFinite(ui.viewport_height_px) || ui.viewport_height_px < BUSINESS_THRESHOLDS.min_1688_viewport_height_px) return invalid('viewport_height_px');
-  if (!isShenzhenDestination(ui.redacted_destination)) return invalid('redacted_destination');
+  const destCandidate = (ui.destination_city != null || ui.destination_province != null)
+    ? { destination_province: ui.destination_province, destination_city: ui.destination_city, redacted_destination: ui.redacted_destination }
+    : ui.redacted_destination;
+  if (!isShenzhenDestination(destCandidate)) return invalid('redacted_destination');
   if (!Number.isFinite(ui.regular_goods_cny_total) || ui.regular_goods_cny_total <= 0 ||
-      (plan.total_goods_cny !== null && ui.regular_goods_cny_total !== plan.total_goods_cny)) return invalid('regular_goods_cny_total');
+      (plan.total_goods_cny !== null && integerCnyCents(ui.regular_goods_cny_total) !== integerCnyCents(plan.total_goods_cny))) {
+    return invalid('regular_goods_cny_total');
+  }
   if (!Array.isArray(ui.applied_sku_quantities) || ui.applied_sku_quantities.length !== plan.sku_lines.length) {
     return invalid('applied_sku_quantities');
   }

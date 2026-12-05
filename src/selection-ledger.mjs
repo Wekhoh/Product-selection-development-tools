@@ -87,11 +87,14 @@ function decisions(records, waves, rescued) {
     hard_excluded: 0,
   };
   const scratched = new Map();
+  let hardExcludedCount = 0;
+  let gate0SkippedCount = 0;
   for (const record of records) {
     const bucket = record.score.effective_disposition ?? record.score.qualification?.mode ?? 'pending_evidence';
     if (rescued.has(record.form.form_id) || bucket === 'packaging_redesign_shortlist') continue;
     if (bucket === 'hard_excluded' || bucket === 'deferred') {
       if (bucket === 'deferred') dispositions.deferred++;
+      else if (!scratched.has(record.form.form_id)) hardExcludedCount++;
       scratched.set(record.form.form_id, scratchRecord(record));
     } else {
       dispositions[bucket] = (dispositions[bucket] ?? 0) + 1;
@@ -101,10 +104,12 @@ function decisions(records, waves, rescued) {
     for (const lead of wave.gate0_skipped ?? []) {
       const key = lead.form_id ?? lead.lead_id;
       if (!key || scratched.has(key) || rescued.has(key)) continue;
+      gate0SkippedCount++;
       scratched.set(key, { lead_id: lead.lead_id, label: lead.label, step: 'Gate 0', reason: lead.reason });
     }
   }
-  dispositions.hard_excluded = scratched.size;
+  dispositions.hard_excluded = hardExcludedCount;
+  if (gate0SkippedCount > 0) dispositions.gate0_channel_skipped = gate0SkippedCount;
   return { dispositions, scratched: [...scratched.values()] };
 }
 
@@ -292,7 +297,10 @@ export function buildRunLedger(journal, processed, target) {
   const waves = journal.waves().map(row => ({ wave_id: row.wave_id, ...JSON.parse(row.channel_outcomes_json) }));
   const waveIds = new Set(waves.map(wave => wave.wave_id));
   const passed = records.filter(row => row.score.qualification.counts_toward_target);
-  const fresh = passed.filter(row => waveIds.has(JSON.parse(row.claim.merge_provenance_json)[0].wave_id)).length;
+  const fresh = passed.filter(row => {
+    const first = JSON.parse(row.claim?.merge_provenance_json ?? '[]')[0];
+    return Boolean(first?.wave_id && waveIds.has(first.wave_id));
+  }).length;
   const rescued = new Set(
     records
       .filter(row => row.score.effective_disposition === 'packaging_redesign_shortlist')

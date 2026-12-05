@@ -15,6 +15,7 @@ import {
   TINY_PNG_B64,
   loadR59Profile,
   makeActivatedTestBudgetDb,
+  makePeerPngDataUri,
   makeSpApiFeesEstimate,
   runCliMem,
   withTempDirAsync,
@@ -449,8 +450,15 @@ test('lowering a target from ten to nine publishes the stored Gate-4 roster with
   });
 });
 
+let repricedImageSeed = 100;
 function repriceObservedQuote(quote, form, dir, overrides) {
   const observed = { ...quote, ...overrides };
+  if (overrides?.factory_id && overrides.factory_id !== quote.factory_id) {
+    const safeFile = String(overrides.factory_id).replace(/[^a-z0-9_-]/gi, '_') + '-reprice.png';
+    const distinctUri = makePeerPngDataUri(repricedImageSeed++);
+    writeFileSync(join(dir, safeFile), Buffer.from(distinctUri.split(',')[1], 'base64'));
+    observed.redacted_screenshot_path = safeFile;
+  }
   observed.sku_lines = quote.sku_lines.map(line => ({
     ...line,
     offer_id: observed.offer_id,
@@ -1462,5 +1470,94 @@ test('cross-day unshown Gate-4 cards require fresh price verification, resume --
     assert.equal(statusRes.code, 0, statusRes.stderr);
     assert.equal(existsSync(dbFile + '-wal'), false, 'status on closed DB must not create -wal side file');
     assert.equal(existsSync(dbFile + '-shm'), false, 'status on closed DB must not create -shm side file');
+  });
+});
+
+test('Beijing daytime (UTC 01:30 -> US site previous day) defaults asOfDate cleanly, cross-day unpresented approval delivers newest valid review, and --gate4 needs no OpenAI key', async () => {
+  await withTempDirAsync('beijing-daytime-loop-', async dir => {
+    const dbPath = join(dir, 'beijing.sqlite');
+    // 2026-11-29T01:30:00Z is 09:30 Beijing time, which is still 2026-11-28 on Amazon US Pacific time!
+    const store = openSelectionStore(dbPath, { now: () => new Date('2026-11-29T01:30:00Z') });
+    try {
+      const id = 'beijing-card';
+      const inv = await completedInvestigation(store, dir, id);
+      storeLead(store, id);
+      // Omit asOfDate so runSelectionAgentLoop defaults to toUsSiteCalendarDate(store._now()) === '2026-11-28'
+      const res = await runSelectionAgentLoop({
+        store,
+        profile: loadR59Profile(),
+        batchId: 'beijing-batch-1',
+        reportDir: join(dir, 'rep-1'),
+        limit: 1,
+        specBaseDir: dir,
+        receiptStoreDir: dir,
+        testHooks: { allowTestDoubleReceipt: true },
+        manifest: { investigations: { [id]: inv } },
+      });
+      assert.equal(res.status, 'complete', JSON.stringify(res.checkpoint));
+      assert.equal(
+        store.db.prepare('SELECT as_of_date FROM selection_runs WHERE batch_id=?').get('beijing-batch-1').as_of_date,
+        '2026-11-28',
+      );
+
+      // Shadowed unpresented approval on the same US-site day: older stale row FIRST + newer valid row SECOND
+      const carryId = 'carry-card';
+      const carryInv = await completedInvestigation(store, dir, carryId);
+      const carryLead = storeLead(store, carryId);
+      const sourceRun = await runSelectionAgentLoop({
+        store,
+        profile: loadR59Profile(),
+        batchId: 'source-b2',
+        reportDir: join(dir, 'rep-source'),
+        limit: 1,
+        specBaseDir: dir,
+        receiptStoreDir: dir,
+        testHooks: { allowTestDoubleReceipt: true },
+        manifest: { investigations: { [carryId]: carryInv } },
+      });
+      assert.equal(sourceRun.status, 'complete');
+      const realCardRow = store.db.prepare("SELECT * FROM selection_run_cards WHERE batch_id='source-b2' AND reservoir_id=?")
+        .get(carryLead.reservoir_id);
+      const staleDecision = JSON.parse(realCardRow.decision_json);
+      staleDecision.candidate.spec_sha256 = '0'.repeat(64);
+      store.db.prepare(`INSERT INTO selection_runs(batch_id,as_of_date,target,status,report_dir,context_json,updated_at)
+        VALUES('old-b1','2026-11-28',1,'completed','unused-rep-1',?,'2026-11-29T01:00:00Z')`)
+        .run(JSON.stringify({ profile: loadR59Profile() }));
+      store.db.prepare("DELETE FROM selection_run_cards WHERE batch_id='source-b2' AND reservoir_id=?").run(carryLead.reservoir_id);
+      // Insert older stale row FIRST (lower rowid & older updated_at) and newer valid row SECOND
+      store.db.prepare(`INSERT INTO selection_run_cards(batch_id,reservoir_id,next_action,source_dir,
+        sourcing_passed,step5_prequalified,gate4_delivered,disposition,entry_json,decision_json,updated_at)
+        VALUES('old-b1',?,'ready_for_delivery',?,1,1,0,?,?,?,'2026-11-29T01:00:00Z'),
+              ('source-b2',?,'ready_for_delivery',?,1,1,0,?,?,?,'2026-11-29T01:30:00Z')`).run(
+        carryLead.reservoir_id, realCardRow.source_dir,
+        realCardRow.disposition, realCardRow.entry_json, JSON.stringify(staleDecision),
+        carryLead.reservoir_id, realCardRow.source_dir,
+        realCardRow.disposition, realCardRow.entry_json, realCardRow.decision_json,
+      );
+      store.db.prepare('DELETE FROM candidate_presentations WHERE form_id=?').run(carryId);
+      store.db.prepare("UPDATE reservoir_items SET status='queued', claim_batch_id=NULL, claim_sequence=NULL WHERE reservoir_id=?")
+        .run(carryLead.reservoir_id);
+
+      const sameDayJournal = new SelectionRunJournal(store, 'same-day-carry', '2026-11-28', 1, join(dir, 'rep-carry'));
+      sameDayJournal.acquire({ limit: 1, stop: false, takeover: false, context: { profile: loadR59Profile() } });
+      const claimedSameDay = sameDayJournal.nextClaim(new Map());
+      assert.equal(claimedSameDay.reservoir_id, carryLead.reservoir_id);
+      assert.equal(
+        sameDayJournal.useUnpresentedApproval(claimedSameDay),
+        true,
+        'Newer valid same-US-day ready_for_delivery approval must not be shadowed by an older stale row',
+      );
+    } finally {
+      store.close();
+    }
+
+    // `--gate4` local subscription flag runs without requiring `--enable` or `--credential-file`
+    const cliGate4Only = await runCliMem([
+      'selection-agent-loop', '--db', dbPath, '--batch-id', 'gate4-only-check', '--report-dir', join(dir, 'rep-g4'),
+      '--as-of', '2026-11-28', '--limit', '1', '--max-waves', '0', '--gate4',
+    ], {
+      verifyCodexReady: async () => ({ ready: true, model: 'gpt-6.2-astra' }),
+    });
+    assert.doesNotMatch(cliGate4Only.stderr, /--credential-file|--budget-db/i);
   });
 });

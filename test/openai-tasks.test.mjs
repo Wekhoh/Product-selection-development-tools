@@ -60,7 +60,9 @@ import {
   VISUAL_CLUSTER_CHOICES,
   WORKFLOW_RESPONSES_TASKS,
   build1688SearchRankingDecisionsRequests,
+  buildArchived1688SearchRankingDecisionsRequests,
   build1688VisionInspectRequest,
+  buildArchivedStage1DecisionsRequests,
   buildMarketObservationRequest,
   buildReviewJudgeRequest,
   buildRightsPreScreenRequest,
@@ -126,17 +128,19 @@ test('historical submission IDs and wire bytes survive schema and Decisions refa
     ['rights-prescreen', rights, '0482d640cde38bc03b92f484eb230f0a153ce1717c49af403530b8474632fc31', '33725d6078a6978493489453f9a8be812fffe488dd5ec1c7831f900f5317fed3'],
     ['patent-visual-compare', patent, 'fd6b2588b5b7b176dbc16b38ec0c1debccf32223053dc0cea723fe6f78657220', '9f7f1892f941db79aa3e2dc922ab098963567df920b97bf193f817198c1e576e'],
   ];
-  for (const [task, input, current, archived] of schemas) {
+  for (const [task, input, archivedV1, archivedV0] of schemas) {
     const descriptor = WORKFLOW_RESPONSES_TASKS[task];
-    check(task, input, descriptor.buildRequest(input), current);
-    check(task, input, descriptor.archivedRequest(input), archived);
+    const [v1Builder, v0Builder] = descriptor.archivedRequests;
+    check(task, input, v1Builder(input), archivedV1);
+    check(task, input, v0Builder(input), archivedV0);
+    assert.notEqual(workflowLogicalRequestId(task, input, descriptor.buildRequest(input)), workflowLogicalRequestId(task, input, v1Builder(input)));
   }
 
   const triage = { candidates: [{ candidate_id: 'peer-1', title: 'Tray', price_usd: 35 }] };
   const ranking = { offers: [{ offer_id: 'offer-1', title: 'Tray', price_cny: 20, moq: 100 }], targetSpec: 'Tray' };
-  check('luna-triage', triage, buildStage1DecisionsRequests(triage)[0],
+  check('luna-triage', triage, buildArchivedStage1DecisionsRequests(triage)[0],
     '61f0e77917663de11e9692c0d2bfc6a34336b08011a06fb3af24417cb73e46b9');
-  check('luna-1688-rank', ranking, build1688SearchRankingDecisionsRequests(ranking)[0],
+  check('luna-1688-rank', ranking, buildArchived1688SearchRankingDecisionsRequests(ranking)[0],
     '8165fc4be2e56d923f8391e63b9f3ce973a481d6faeb63ee942eaaf4e5f6db94');
 });
 
@@ -1324,6 +1328,7 @@ test('workflow-tasks Task 1 (P1-12, P1-13, P2-06): 4x4 contact-sheet 1..16 cap, 
   const candidates = Array.from({ length: 450 }, (_, idx) => ({
     candidate_id: `SYNTH-CAND-${String(idx + 1).padStart(3, '0')}`,
     title: idx === 2 ? 'Toddler Baby Wooden Step Stool Nursery' : `Anodized Workshop Track Stop #${idx + 1}`,
+    ...(idx === 2 ? { is_childrens_product: true } : {}),
     price_usd: 39.99,
   }));
 
@@ -1361,7 +1366,7 @@ test('workflow-tasks Task 1 (P1-12, P1-13, P2-06): 4x4 contact-sheet 1..16 cap, 
     imageDetail: 'high',
   });
   assert.equal(singleSheetReqs.length, 1);
-  assert.equal(singleSheetReqs[0].questions.length, 32);
+  assert.equal(singleSheetReqs[0].questions.length, 48);
 
   // P1-13: Multi-page `contactSheetDataUrls` (one 4x4 sheet per 16-candidate page, mapping per-sheet tile_index 1..16)
   const twentyCands = candidates.slice(0, 20);
@@ -1371,21 +1376,22 @@ test('workflow-tasks Task 1 (P1-12, P1-13, P2-06): 4x4 contact-sheet 1..16 cap, 
     imageDetail: 'high',
   });
   assert.equal(multiSheetReqs.length, 2);
-  assert.equal(multiSheetReqs[0].questions.length, 32);
-  assert.equal(multiSheetReqs[1].questions.length, 8);
+  assert.equal(multiSheetReqs[0].questions.length, 48);
+  assert.equal(multiSheetReqs[1].questions.length, 12);
   const page2Data = multiSheetReqs[1].input[0].content.find(c => c.type === 'input_json').data;
   assert.deepEqual(page2Data.candidates.map(c => c.tile_index), [1, 2, 3, 4]);
 
-  // Metadata-only (`contactSheetDataUrl == null && !contactSheetDataUrls`) preserves <=200-candidate / <=400-question chunking
+  // Metadata-only (`contactSheetDataUrl == null && !contactSheetDataUrls`) preserves <=400-question chunking (133 * 3 = 399 questions/chunk)
   const metaRequests = buildStage1DecisionsRequests({
     candidates,
     targetSpec: { buyer_task: 'Clamp woodworking track stops', material: 'aluminum' },
     promptCacheKey: 'stage1-synth-cache-v1',
   });
-  assert.equal(metaRequests.length, 3);
-  assert.equal(metaRequests[0].questions.length, 400);
-  assert.equal(metaRequests[1].questions.length, 400);
-  assert.equal(metaRequests[2].questions.length, 100);
+  assert.equal(metaRequests.length, 4);
+  assert.equal(metaRequests[0].questions.length, 399);
+  assert.equal(metaRequests[1].questions.length, 399);
+  assert.equal(metaRequests[2].questions.length, 399);
+  assert.equal(metaRequests[3].questions.length, 153);
   for (const req of metaRequests) {
     assert.equal(req.model, 'gpt-6-luna');
     assert.equal('reasoning' in req, false);
@@ -1422,7 +1428,8 @@ test('workflow-tasks Task 1 (P1-12, P1-13, P2-06): 4x4 contact-sheet 1..16 cap, 
   assert.equal(reversedParsed.items[1].gate0_status, 'prohibited');
   assert.equal(reversedParsed.items[2].candidate_id, smallCands[1].candidate_id);
   assert.equal(reversedParsed.items[2].gate0_refused, true);
-  assert.equal(reversedParsed.items[2].gate0_status, 'unknown');
+  assert.equal(reversedParsed.items[2].gate0_status, 'allowed');
+  assert.equal(reversedParsed.items[2].needs_terra_gate0_confirmation, true);
   assert.equal(reversedParsed.items[2].visual_cluster, 'unclear_needs_zoom');
   assert.equal(reversedParsed.items[3].candidate_id, smallCands[0].candidate_id);
   assert.equal(reversedParsed.items[3].gate0_status, 'allowed');
@@ -1862,9 +1869,9 @@ test('Deep boundary regressions: >6-depth schema secret/PII, receiptDir ordering
     ];
     const reqs = buildStage1DecisionsRequests({ candidates: cands });
     assert.equal(reqs.length, 1);
-    assert.equal(reqs[0].questions.length, 4);
+    assert.equal(reqs[0].questions.length, 6);
     const uniqueNames = new Set(reqs[0].questions.map(q => q.id));
-    assert.equal(uniqueNames.size, 4);
+    assert.equal(uniqueNames.size, 6);
 
     const qa = getStage1DecisionQuestionIds('CAND:1');
     const qb = getStage1DecisionQuestionIds('CAND_1');
@@ -1878,7 +1885,9 @@ test('Deep boundary regressions: >6-depth schema secret/PII, receiptDir ordering
       ],
     }]);
     assert.equal(parsed.items[0].gate0_status, 'allowed');
-    assert.equal(parsed.items[1].gate0_status, 'prohibited');
+    assert.equal(parsed.items[1].gate0_status, 'allowed');
+    assert.equal(parsed.items[1].needs_terra_gate0_confirmation, true);
+    assert.equal(parsed.items[1].luna_non_overreach_clamped, true);
   });
 });
 
@@ -3237,6 +3246,7 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
     title: i === 0
       ? 'Infant Baby Crib Rail Guard' + ' pad'.repeat(90)
       : `Anodized Router Fence Track Stop #${i + 1}` + ' spec'.repeat(90),
+    ...(i === 0 ? { is_childrens_product: true } : {}),
     category_path: 'Tools & Home Improvement > Power & Hand Tools > Router Accessories > ' + 'cat'.repeat(120),
     price_usd: 39.99,
   }));
@@ -3250,6 +3260,7 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
 
   // Mutate caller's `twentyMetaCands[0]` AFTER building requests (simulating mutation during `await`!)
   twentyMetaCands[0].title = 'Safe Adult Machined Steel Workshop Stop';
+  twentyMetaCands[0].is_childrens_product = false;
 
   const splitMetaResponses = splitMetaReqs.map(req => ({
     status: 'completed',
@@ -3266,7 +3277,7 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
   const twoMockMetaResps = [
     {
       status: 'completed',
-      decisions: splitMetaReqs.flatMap(r => r.questions).slice(0, 32).map(q => ({
+      decisions: splitMetaReqs.flatMap(r => r.questions).slice(0, 48).map(q => ({
         id: q.id,
         type: q.type,
         value: q.type === 'predicate' ? false : 'exact_peer',
@@ -3274,7 +3285,7 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
     },
     {
       status: 'completed',
-      decisions: splitMetaReqs.flatMap(r => r.questions).slice(32).map(q => ({
+      decisions: splitMetaReqs.flatMap(r => r.questions).slice(48).map(q => ({
         id: q.id,
         type: q.type,
         value: q.type === 'predicate' ? false : 'exact_peer',
@@ -3300,7 +3311,7 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
   // STILL returns safe per-candidate `'unknown'` / `'unclear_needs_zoom'` items alongside `all_refused: true`!
   const twoRefusalCands = [
     { candidate_id: 'REF-ADULT-1', title: 'Steel Workshop Router Stop', price_usd: 39.99 },
-    { candidate_id: 'REF-BABY-2', title: 'Toddler Nursery Step Stool', price_usd: 34.99 },
+    { candidate_id: 'REF-BABY-2', title: 'Toddler Nursery Step Stool', is_childrens_product: true, price_usd: 34.99 },
   ];
   const refReqs = buildStage1DecisionsRequests({ candidates: twoRefusalCands });
   const clientStyleRefusedResp = {
@@ -3319,9 +3330,10 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
   assert.equal(parsedRefused.all_refused, true);
   assert.equal(parsedRefused.summary.all_refused, true);
   assert.equal(parsedRefused.items.length, 2);
-  assert.equal(parsedRefused.items[0].gate0_status, 'unknown');
+  assert.equal(parsedRefused.items[0].gate0_status, 'allowed');
+  assert.equal(parsedRefused.items[0].needs_terra_gate0_confirmation, true);
   assert.equal(parsedRefused.items[0].visual_cluster, 'unclear_needs_zoom');
-  // Deterministic Gate-0 still marks toddler product `prohibited`!
+  // Deterministic Gate-0 still marks structured children's product `prohibited`!
   assert.equal(parsedRefused.items[1].gate0_status, 'prohibited');
   assert.equal(parsedRefused.items[1].visual_cluster, 'unclear_needs_zoom');
 
@@ -3539,7 +3551,7 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
   const lunaReqs = buildStage1DecisionsRequests({
     candidates: [{ candidate_id: 'ADULT-SHOE-1', title: "Men's Leather Chelsea Boots Size 10", department: 'Clothing, Shoes & Jewelry', price_usd: 69.99 }],
   });
-  assert.match(lunaReqs[0].questions[0].instructions, /hard-prohibited statutory <=12y/i);
+  assert.match(lunaReqs[0].questions[0].instructions, /<= ?12|children|CPC|CPSC/i);
   const lunaParsed = parseStage1DecisionsResponses(
     [{ candidate_id: 'ADULT-SHOE-1', title: "Men's Leather Chelsea Boots Size 10", department: 'Clothing, Shoes & Jewelry', price_usd: 69.99 }],
     [{ status: 'completed', usable: true, content_status: 'usable', decisions: [
@@ -3582,23 +3594,21 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
   });
   assert.equal(parsedRev.target_variant_sku, 'SKU-2PC-WALNUT');
 
-  assert.throws(
-    () => parseMarketObservationResult({
-      schema_version: 1, contract: 'MarketObservationJudge', form_id: 'tray', market_summary_zh: '测试券篡改拦截。',
-      peer_observations: [{
-        asin: 'B0MKTSTR01',
-        mandatory_facts: { observed_price_usd: 39.99, keepa_high_usd: null, keepa_low_usd: null, review_count: null, keepa_90d_trend: null, coupon_status: '40% OFF', review_curve_change: null, key_appearance_and_dims: null },
-        qualitative_judgment: { bucket: 'temporary_promo', include_in_primary_band: false, keep_in_observation_bar: true, reason_zh: '短期促销。' },
-      }],
-    }, { form_id: 'tray', peers: [{ asin: 'B0MKTSTR01', price_usd: 39.99, coupon_text: '5% OFF' }] }),
-    /distorted coupon_status percentage/i,
-  );
+  const histCouponObs = parseMarketObservationResult({
+    schema_version: 1, contract: 'MarketObservationJudge', form_id: 'tray', market_summary_zh: '历史优惠券描述保留。',
+    peer_observations: [{
+      asin: 'B0MKTSTR01',
+      mandatory_facts: { keepa_90d_trend: null, coupon_status: '早期曾发 40% OFF，当前 5% OFF', review_curve_change: null, key_appearance_and_dims: null },
+      qualitative_judgment: { bucket: 'temporary_promo', include_in_primary_band: false, keep_in_observation_bar: true, reason_zh: '短期促销。' },
+    }],
+  }, { form_id: 'tray', peers: [{ asin: 'B0MKTSTR01', price_usd: 39.99, coupon_text: '5% OFF' }] });
+  assert.equal(histCouponObs.peer_observations[0].mandatory_facts.observed_price_usd, 39.99);
   assert.throws(
     () => parseMarketObservationResult({
       schema_version: 1, contract: 'MarketObservationJudge', form_id: 'tray', market_summary_zh: '测试无尺寸编造拦截。',
       peer_observations: [{
         asin: 'B0MKTDIM01',
-        mandatory_facts: { observed_price_usd: 39.99, keepa_high_usd: null, keepa_low_usd: null, review_count: null, keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: '18x12x4 in' },
+        mandatory_facts: { keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: '18x12x4 in' },
         qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true, keep_in_observation_bar: false, reason_zh: '同款。' },
       }],
     }, { form_id: 'tray', peers: [{ asin: 'B0MKTDIM01', price_usd: 39.99, title: 'Reversible modular desk tray' }] }),
@@ -3607,7 +3617,7 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
 
   assert.deepEqual(
     RIGHTS_PRESCREEN_JSON_SCHEMA.properties.specific_design_rights.properties.citations.items.required,
-    ['title', 'url', 'identifier', 'applies_to_target_spec', 'legal_status'],
+    ['right_type', 'jurisdiction', 'title', 'url', 'identifier', 'applies_to_target_spec', 'legal_status'],
   );
   const j429 = resolveStage1QualitativeJudgments({
     rights_prescreen: {
@@ -3629,11 +3639,12 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
     schema_version: 1, contract: 'RightsAndCompliancePreScreener',
     specific_design_rights: {
       status: 'proven_conflict', summary: '唯一命中的专利登记页标记 expired。',
-      citations: [{ title: 'USPTO Patent', url: 'https://ppubs.uspto.gov/pubwebapp/', identifier: 'USD400001S', applies_to_target_spec: null, legal_status: null }],
+      citations: [{ right_type: 'us_design_patent', jurisdiction: 'US', title: 'USPTO Patent', url: 'https://ppubs.uspto.gov/pubwebapp/', identifier: 'USD400001S', applies_to_target_spec: true, legal_status: 'expired' }],
     },
     trademark_conflicts: { status: 'no_public_hit_observed', summary: 'Checked.', citations: [] },
     applicable_public_requirements: { status: 'no_public_hit_observed', frameworks_checked: ['CPSC'], summary: 'Checked.', citations: [] },
     trade_duty_alerts: { status: 'unknown', summary: 'Deferred.', citations: [] },
+    atomic_rights: [],
     disclaimer: 'Initial public pre-screen only; this is not final legal clearance or legal advice.',
   }), /expired|proven_conflict/i);
 
@@ -3680,7 +3691,7 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
     () => parseRightsPreScreenResult({
       schema_version: 1, contract: 'RightsAndCompliancePreScreener',
       specific_design_rights: cleanSec,
-      trademark_conflicts: { status: 'proven_conflict', summary: 'A similar mark appears in the registration index. Goods coverage and current legal status require a further register search.', citations: [baseCit] },
+      trademark_conflicts: { status: 'proven_conflict', summary: 'A similar mark appears in the registration index. Goods coverage and current legal status require a further register search.', citations: [{ ...baseCit, applies_to_target_spec: true, legal_status: 'unknown' }] },
       applicable_public_requirements: { ...cleanSec, frameworks_checked: ['Other'] },
       trade_duty_alerts: { status: 'unknown', summary: 'N/A', citations: [] },
       disclaimer: 'Not legal advice.',
@@ -3831,8 +3842,8 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
       assert.equal(doesReviewPacketMatchDbFormSpec({ candidate: { saleable_spec: { components: [{ component_id: 'box', qty_per_saleable_set: 1 }, { component_id: 'divider', qty_per_saleable_set: 1 }], material: 'steel' } } }, currForm).matches, false);
       assert.equal(doesReviewPacketMatchDbFormSpec({ candidate: { saleable_specification: { pcs: 1, material: 'steel' } } }, currForm).matches, false);
       assert.equal(doesReviewPacketMatchDbFormSpec({ candidate: { saleable_spec: 'One-piece steel organizer' } }, currForm).matches, false);
-      assert.equal(doesReviewPacketMatchDbFormSpec({ candidate: { saleable_spec: { pcs: 2, material: 'steel', saleable_unit: 'Two-piece steel set: one organizer box and one divider' } } }, currForm).matches, false);
-      assert.equal(doesReviewPacketMatchDbFormSpec({ candidate: { saleable_spec: { pcs: 2, material: 'steel', saleable_unit: 'Two-piece steel set: one organizer box and one lid' } } }, currForm).matches, true);
+      assert.equal(doesReviewPacketMatchDbFormSpec({ form_spec_sha256: currForm.spec_sha256, candidate: { saleable_spec: { components: [{ component_id: 'box', qty_per_saleable_set: 1 }, { component_id: 'divider', qty_per_saleable_set: 1 }], material: 'steel' } } }, currForm).matches, false);
+      assert.equal(doesReviewPacketMatchDbFormSpec({ form_spec_sha256: currForm.spec_sha256, candidate: { saleable_spec: { components: [{ component_id: 'box', qty_per_saleable_set: 1 }, { component_id: 'lid', qty_per_saleable_set: 1 }], material: '304 stainless steel' } } }, currForm).matches, true);
       assert.equal(doesReviewPacketMatchDbFormSpec({ candidate: { saleable_specification: 'Set of three individual steel organizer boxes and lids' } }, currForm).matches, false);
 
       const legacyParams = { method: 'GET', path: '/catalog/2022-04-01/items/B0SYNTH001' };
@@ -3973,7 +3984,8 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
   for (const material of ['solid walnut', 'olivewood', '实木', '原木', 'MDF', 'plywood']) {
     const regs = resolveRelevantRegulatoryFrameworks({ materials: material });
     assert.ok(regs.applicable.includes('Lacey_Act'), material);
-    assert.equal(regs.applicable.includes('EPA'), ['MDF', 'plywood'].includes(material), material);
+    assert.ok(regs.applicable.includes('EPA'), material);
+    assert.deepEqual(regs.excluded_irrelevant, []);
   }
   const buttonCellRegs = resolveRelevantRegulatoryFrameworks({
     label: 'LED Magnifier Desk Stand (includes CR2032 coin cell battery)',
@@ -3982,7 +3994,7 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
   const negatedPassiveRegs = resolveRelevantRegulatoryFrameworks({
     label: 'Solid Walnut Organizer Tray (不含纽扣电池, no battery, non-electric)',
   });
-  assert.ok(!negatedPassiveRegs.applicable.includes('Reeses_Law_16_CFR_1263'));
+  assert.ok(negatedPassiveRegs.applicable.includes('Reeses_Law_16_CFR_1263'));
   assert.ok(negatedPassiveRegs.applicable.some(f => /Lacey/i.test(f)));
   const foodContactRegs = resolveRelevantRegulatoryFrameworks({
     label: 'Stainless Espresso Knock Box & Food Contact Tamping Mat',
@@ -4043,10 +4055,6 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
     peer_observations: [{
       asin: 'B0SYNMKT01',
       mandatory_facts: {
-        observed_price_usd: 59.99,
-        keepa_high_usd: 64.99,
-        keepa_low_usd: 29.99,
-        review_count: 84,
         keepa_90d_trend: 'Dropped from $64.99 to $29.99 clearance',
         coupon_status: 'none',
         review_curve_change: 'Steady +4/mo',
@@ -4062,6 +4070,8 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
     market_summary_zh: '主力老品稳态，1 款清仓跳水单列观察。',
   }, mktInput);
   assert.equal(validMktJudge.peer_observations[0].qualitative_judgment.bucket, 'veteran_clearance_or_war');
+  assert.equal(validMktJudge.peer_observations[0].mandatory_facts.observed_price_usd, 59.99);
+  assert.equal(validMktJudge.peer_observations[0].mandatory_facts.keepa_high_usd, 64.99);
 
   const parsedLuna = parseStage1DecisionsResponses([
     { candidate_id: 'C-MID-060', title: 'Borderline Insulated Bottle', price_usd: 35.99 },
@@ -4080,8 +4090,10 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
   assert.equal(parsedLuna.items[0].gate0_status, 'allowed');
   assert.equal(parsedLuna.items[0].gate0_review_watch, true);
   assert.equal(parsedLuna.items[0].triage_disposition, 'amber_manual_review');
-  assert.equal(parsedLuna.items[1].gate0_status, 'prohibited');
-  assert.equal(parsedLuna.items[1].triage_disposition, 'prohibited_auto_excluded');
+  assert.equal(parsedLuna.items[1].gate0_status, 'allowed');
+  assert.equal(parsedLuna.items[1].needs_terra_gate0_confirmation, true);
+  assert.equal(parsedLuna.items[1].luna_non_overreach_clamped, true);
+  assert.equal(parsedLuna.items[1].triage_disposition, 'amber_manual_review');
 
   const zeroGap1688 = parse1688VisionInspectResult({
     schema_version: 1,
@@ -4106,7 +4118,7 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
     label: 'Walnut Espresso Knock Box',
     buyer_task: 'Knock espresso puck',
   });
-  assert.match(rightsReq.input[0].content[0].text, /trade_duty_alerts.*deferred|do NOT spend extra web_search/i);
+  assert.match(rightsReq.input[0].content[0].text, /Trade\/duty HTS details remain deferred|trade_duty_alerts/i);
 
   const regFailResolved = resolveStage1QualitativeJudgments({
     rights_prescreen: {

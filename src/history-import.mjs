@@ -168,13 +168,24 @@ function extractHistoricalCharges(req, provider, artifactInspected = null, isCom
     else if (provider === 'exa') exaCalls = Math.max(exaCalls, reported);
   }
 
-  const hasKnownCharge = sifUnits > 0 || ssMcp > 0 || ssWeb > 0 || exaCalls > 0 ||
-    (artifactInspected && (artifactInspected.sif !== null || artifactInspected.ss_mcp !== null)) ||
-    reported !== null;
+  const hasExplicitChargeField =
+    typeof req.ss_mcp_units === 'number' ||
+    typeof req.sif_units === 'number' ||
+    typeof req.exa_calls === 'number' ||
+    typeof req.ss_web_realtime_tasks === 'number' ||
+    reported !== null ||
+    (artifactInspected && (artifactInspected.sif !== null || artifactInspected.ss_mcp !== null));
+  const hasKnownCharge = sifUnits > 0 || ssMcp > 0 || ssWeb > 0 || exaCalls > 0 || hasExplicitChargeField;
+  const isBillableConnector = provider === 'sellersprite' || provider === 'sif';
+  const explicitUnknownFlag = req.billing_status === 'unknown_not_exposed' ||
+    req.billing_status === 'not_exposed_unknown' ||
+    req.billing?.status === 'unknown' ||
+    req.billing?.billing_status === 'unknown_not_exposed' ||
+    req.billing?.outcome === 'unknown';
 
   const billingUnknown = !hasKnownCharge && (
-    req.billing_status === 'not_exposed_unknown' ||
-    (req.billing && /unknown/i.test(JSON.stringify(req.billing)))
+    explicitUnknownFlag ||
+    (isCompleted && isBillableConnector && req.billing_status !== 'known')
   );
 
   return {

@@ -32,6 +32,8 @@ import {
   FBA_2027_DEFAULT_INBOUND_WINDOW,
   FBA_2027_UNPUBLISHED_PEAK_WINDOW,
   UNPUBLISHED_2027_PEAK_MARGIN_NOTE,
+  KAIQI_SVIP_2026_HUB_RATES_CNY_PER_KG,
+  KAIQI_VERIFIED_5HUB_MIN_BLENDED_CNY_PER_KG,
   isCanonical2027OffPeakWindow,
   isCanonical2027OffPeakStorageWindow,
   isCanonical2027OffPeakWin,
@@ -76,6 +78,11 @@ import {
   validateAndComputeOutOfTableRule2027,
   registerSupplementalOutOfTableRule2027,
   listSupplementalOutOfTableRules2027,
+  VERIFIED_2027_REFERRAL_SCHEDULES,
+  PUBLISHED_SELECTION_REFERRALS,
+  lookupVerified2027ReferralSchedule,
+  lookupPublishedReferralAtPrice2027,
+  referralTierBreakpointsInBand,
 } from './rates/index.mjs';
 
 export {
@@ -99,6 +106,8 @@ export {
   FBA_2027_DEFAULT_INBOUND_WINDOW,
   FBA_2027_UNPUBLISHED_PEAK_WINDOW,
   UNPUBLISHED_2027_PEAK_MARGIN_NOTE,
+  KAIQI_SVIP_2026_HUB_RATES_CNY_PER_KG,
+  KAIQI_VERIFIED_5HUB_MIN_BLENDED_CNY_PER_KG,
   isCanonical2027OffPeakWindow,
   isCanonical2027OffPeakStorageWindow,
   isCanonical2027OffPeakWin,
@@ -134,6 +143,11 @@ export {
   validateAndComputeOutOfTableRule2027,
   registerSupplementalOutOfTableRule2027,
   listSupplementalOutOfTableRules2027,
+  VERIFIED_2027_REFERRAL_SCHEDULES,
+  PUBLISHED_SELECTION_REFERRALS,
+  lookupVerified2027ReferralSchedule,
+  lookupPublishedReferralAtPrice2027,
+  referralTierBreakpointsInBand,
 };
 
 const finite = value => typeof value === 'number' && Number.isFinite(value);
@@ -568,6 +582,7 @@ const FACTORY_IDENTITY_FIELDS = Object.freeze([
   'factory_id',
   'supplier_id',
   'seller_member_id',
+  'credit_code',
   'company_name',
   'shop_url',
 ]);
@@ -853,17 +868,35 @@ export function resolveVerifiedFactoryKey(source) {
  */
 export function extractNormalizedFactoryIdentityKeys(source) {
   if (!source || typeof source !== 'object') return [];
-  const keys = [];
-  for (const fieldName of FACTORY_IDENTITY_FIELDS) {
-    const rawVal = source[fieldName];
-    let trimmed = '';
-    if (typeof rawVal === 'string') trimmed = rawVal.trim();
-    else if (typeof rawVal === 'number' && Number.isSafeInteger(rawVal)) trimmed = String(rawVal);
-    if (!trimmed) continue;
-    const norm = fieldName === 'shop_url' ? normalizeShopUrlKey(trimmed) : trimmed.toLowerCase();
-    keys.push(`${fieldName}:${norm}`);
+  const kit = evaluateSingleFactoryCompleteKit(source);
+  if (kit.is_cross_factory_or_incomplete) return [];
+  const seen = new Set();
+  const containers = [
+    source,
+    source.quote,
+    source.scenario,
+    source.cost_ledger,
+    source.source_inputs,
+    source.cost_ledger?.source_inputs,
+  ].filter(c => c && typeof c === 'object' && !Array.isArray(c));
+  const skuLines = parseSkuLinesArray(source.sku_lines) ?? parseSkuLinesArray(source.sku_lines_json) ?? [];
+  for (const line of skuLines) {
+    if (line && typeof line === 'object' && !Array.isArray(line)) containers.push(line);
   }
-  return keys;
+  for (const container of containers) {
+    for (const fieldName of FACTORY_IDENTITY_FIELDS) {
+      const rawVal = container[fieldName];
+      let trimmed = '';
+      if (typeof rawVal === 'string') trimmed = rawVal.normalize('NFKC').trim();
+      else if (typeof rawVal === 'number' && Number.isSafeInteger(rawVal)) trimmed = String(rawVal);
+      if (!trimmed) continue;
+      const norm = fieldName === 'shop_url'
+        ? normalizeShopUrlKey(trimmed)
+        : trimmed.replace(/\s+/g, ' ').toLowerCase();
+      seen.add(`${fieldName}:${norm}`);
+    }
+  }
+  return [...seen];
 }
 
 export function resolveConsistentSkuLines(input, procLine) {
@@ -2580,11 +2613,15 @@ function lookupFulfillmentForScope2027({
     if (apparel.value && shoes.value) {
       return { status: 'needs_calculator_verification', reason: 'Conflicting is_apparel: true and is_shoes: true on the same SKU.' };
     }
-    const category = typeof fee_category === 'string' ? fee_category.trim().toLowerCase() : '';
-    const inferredShoes = !apparel.present && (category.includes('shoes') || category.includes('footwear'));
+    const category = typeof fee_category === 'string'
+      ? fee_category.trim().toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim()
+      : '';
+    const isExactShoesCategory = category === 'shoes' || category === 'footwear' || category === 'shoes and footwear';
+    const isExactApparelCategory = category === 'apparel' || category === 'clothing' || category === 'clothing and accessories';
+    const inferredShoes = !apparel.present && isExactShoesCategory;
     const isShoesSku = shoes.value || inferredShoes;
     // Shoes use the Non-Apparel fulfillment card; their returns card is shared with Apparel.
-    usesApparelFulfillmentCard = apparel.value || (!isShoesSku && apparelOrShoes.value);
+    usesApparelFulfillmentCard = apparel.value || (!isShoesSku && (apparelOrShoes.value || (!shoes.present && isExactApparelCategory)));
     isDg = dangerousGoods.value;
     isSipp = sipp.value;
     cls = classifySizeTier2027(pkg, {
@@ -3040,9 +3077,11 @@ function lookupReturnsForScope2027({
       conflictsWithCombinedApparelFlag(apparel, shoes, apparelOrShoes)) {
       return { status: 'needs_calculator_verification', reason: 'is_apparel_or_shoes / is_apparel / is_shoes / is_dangerous_goods must be strict booleans without contradiction.' };
     }
-    const category = typeof fee_category === 'string' ? fee_category.trim().toLowerCase() : '';
+    const category = typeof fee_category === 'string'
+      ? fee_category.trim().toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim()
+      : '';
     isApparelOrShoes = apparel.value || shoes.value || apparelOrShoes.value ||
-      ['apparel', 'clothing and accessories', 'shoes'].includes(category);
+      ['apparel', 'clothing', 'clothing and accessories', 'shoes', 'footwear', 'shoes and footwear'].includes(category);
     isDg = dangerousGoods.value;
   }
   if (!finite(physical_return_fraction) || physical_return_fraction < 0 || physical_return_fraction >= 1) {
@@ -3326,6 +3365,59 @@ export function priceBand2027(priceUsd) {
   return 'over_50';
 }
 
+/**
+ * Compute all official 2027 FBA fulfillment price-band cliffs ($10.00/$10.01, $50.00/$50.01)
+ * and tiered referral schedule breakpoints strictly inside `(low_usd, high_usd)` so intra-band
+ * margin cliffs (such as $50.01 jumping from `10_to_50` to `over_50`) can never be skipped.
+ */
+export function computeIntraBandFeeCliffPrices2027({
+  low_usd,
+  high_usd,
+  fee_category = null,
+  referral_schedule = null,
+  ongoing_coupon_usd = 0,
+  ongoing_coupon_pct = 0,
+  prime_exclusive_discount_usd = 0,
+  prime_exclusive_discount_pct = 0,
+} = {}) {
+  if (!finite(low_usd) || !finite(high_usd) || high_usd <= low_usd) return [];
+  const roundCents = v => Math.round(v * 100) / 100;
+  const candidatePrices = new Set();
+  const pushNet = netCandidate => {
+    if (!finite(netCandidate)) return;
+    const c = roundCents(netCandidate);
+    if (c > low_usd + 1e-9 && c < high_usd - 1e-9) {
+      candidatePrices.add(c);
+    }
+  };
+
+  const fbaTierCliffs = [
+    BUSINESS_THRESHOLDS.fba_2027_price_band_low_max_usd,
+    roundCents(BUSINESS_THRESHOLDS.fba_2027_price_band_low_max_usd + 0.01),
+    BUSINESS_THRESHOLDS.fba_2027_price_band_mid_max_usd,
+    roundCents(BUSINESS_THRESHOLDS.fba_2027_price_band_mid_max_usd + 0.01),
+  ];
+  for (const p of fbaTierCliffs) pushNet(p);
+
+  // When an ongoing coupon (without Prime discount) is active, FBA tier evaluates on list_price_usd:
+  // map list_price cliffs ($10.00/$10.01/$50.00/$50.01) into net effective prices inside (low_usd, high_usd).
+  const cUsd = finite(ongoing_coupon_usd) && ongoing_coupon_usd > 0 ? ongoing_coupon_usd : 0;
+  const cPct = finite(ongoing_coupon_pct) && ongoing_coupon_pct > 0 && ongoing_coupon_pct < 1 ? ongoing_coupon_pct : 0;
+  const hasPrime = (finite(prime_exclusive_discount_usd) && prime_exclusive_discount_usd > 0) ||
+    (finite(prime_exclusive_discount_pct) && prime_exclusive_discount_pct > 0);
+  if ((cUsd > 0 || cPct > 0) && !hasPrime) {
+    for (const listCliff of fbaTierCliffs) {
+      const netAtListCliff = roundCents(listCliff * (1 - cPct) - cUsd);
+      pushNet(netAtListCliff);
+    }
+  }
+
+  for (const refPt of referralTierBreakpointsInBand(referral_schedule ?? fee_category, low_usd, high_usd)) {
+    pushNet(refPt);
+  }
+  return [...candidatePrices].sort((a, b) => a - b);
+}
+
 const US_WEST_SINGLE_SCOPES = new Set(['us_west_single', 'single_warehouse', 'us_west_only']);
 const NATIONWIDE_MULTI_SCOPES = new Set(['nationwide_multi_warehouse', 'multi_warehouse', 'nationwide', 'kaiqi_nationwide']);
 
@@ -3333,6 +3425,7 @@ export function isUsWestSingleWarehouseHeadhaul({
   headhaul = null,
   headhaul_rate_cny_per_kg = null,
   headhaul_destination_scope = null,
+  multi_destination_headhaul_verified = undefined,
   extra_headhauls = null,
 } = {}) {
   const specs = [headhaul, ...(Array.isArray(extra_headhauls) ? extra_headhauls : [])].filter(s => s && typeof s === 'object');
@@ -3341,11 +3434,17 @@ export function isUsWestSingleWarehouseHeadhaul({
     ...specs.flatMap(s => [s.destination_scope, s.headhaul_destination_scope]),
   ].map(s => String(s ?? '').trim().toLowerCase()).filter(Boolean);
   if (scopes.some(s => US_WEST_SINGLE_SCOPES.has(s))) return true;
+  const hasExplicitVerifiedMultiDest =
+    multi_destination_headhaul_verified === true ||
+    specs.some(s => s.multi_destination_headhaul_verified === true);
+  const minNationwideFloor = hasExplicitVerifiedMultiDest
+    ? KAIQI_VERIFIED_5HUB_MIN_BLENDED_CNY_PER_KG
+    : BUSINESS_THRESHOLDS.kaiqi_nationwide_sea_truck_base_cny_per_kg;
   const rates = [
     headhaul_rate_cny_per_kg,
     ...specs.flatMap(s => [s.rate_cny_per_kg, s.headhaul_rate_cny_per_kg]),
   ].filter(v => finite(v));
-  return rates.some(r => r < BUSINESS_THRESHOLDS.kaiqi_nationwide_sea_truck_base_cny_per_kg);
+  return rates.some(r => r < minNationwideFloor);
 }
 
 export function isNationwideMultiWarehouseHeadhaul({
@@ -3356,7 +3455,13 @@ export function isNationwideMultiWarehouseHeadhaul({
   extra_headhauls = null,
 } = {}) {
   if (multi_destination_headhaul_verified === false) return false;
-  if (isUsWestSingleWarehouseHeadhaul({ headhaul, headhaul_rate_cny_per_kg, headhaul_destination_scope, extra_headhauls })) {
+  if (isUsWestSingleWarehouseHeadhaul({
+    headhaul,
+    headhaul_rate_cny_per_kg,
+    headhaul_destination_scope,
+    multi_destination_headhaul_verified,
+    extra_headhauls,
+  })) {
     return false;
   }
   if (multi_destination_headhaul_verified === true) return true;
@@ -3501,10 +3606,9 @@ function validateCalculatorVerifiedOverride(override, {
     active.extrapolated_from_2026 === true ||
     active.estimated_from_2026 === true ||
     active.peak_2026_uplift_estimate === true ||
-    (nonEmpty(active.verified_by) && /2026[-_ ]?peak|2026\s*旺季|extrapolat/i.test(active.verified_by)) ||
-    (nonEmpty(active.evidence_ref) && /2026[-_ ]?peak|2026\s*旺季|extrapolat/i.test(active.evidence_ref)) ||
-    (nonEmpty(active.fee_schedule_version) && /2026[-_ ]?peak|2026\s*旺季|extrapolat/i.test(active.fee_schedule_version)) ||
-    (nonEmpty(active.notes) && /2026[-_ ]?peak|2026\s*旺季.*估|按\s*2026/i.test(active.notes)),
+    (nonEmpty(active.verified_by) && /2026[-_ ]?peak|extrapolat/i.test(active.verified_by)) ||
+    (nonEmpty(active.evidence_ref) && /2026[-_ ]?peak|extrapolat/i.test(active.evidence_ref)) ||
+    (nonEmpty(active.fee_schedule_version) && /2026[-_ ]?peak|extrapolat/i.test(active.fee_schedule_version)),
   );
   if (has2026PeakExtrapolation) {
     return {
@@ -5024,9 +5128,18 @@ export function computePackagingRedesignShortlist2027({
   min_retail_price_usd = 29.99,
   margin_floor = 0.30,
   max_single_side_overshoot_mm = 10,
+  bare_product_pkg = null,
+  bare_product_length_mm = null,
+  bare_product_width_mm = null,
+  bare_product_height_mm = null,
+  min_box_wall_clearance_mm = 0,
+  packaging_trim_feasibility = undefined,
 } = {}) {
   if (!pkg || typeof pkg !== 'object') {
     return { eligible: false, reason: 'Valid package object is required.' };
+  }
+  if (packaging_trim_feasibility === false || packaging_trim_feasibility === 'infeasible_rigid_flush') {
+    return { eligible: false, reason: 'Bare product sits flush against outer packaging; <=10mm carton trim is physically infeasible.' };
   }
   if (!finite(max_single_side_overshoot_mm) || max_single_side_overshoot_mm <= 0 || max_single_side_overshoot_mm > 10) {
     return { eligible: false, reason: 'max_single_side_overshoot_mm must be in (0, 10] mm (hard ceiling 10 mm / 1 cm).' };
@@ -5096,6 +5209,46 @@ export function computePackagingRedesignShortlist2027({
   const mmPerInRat = { n: 127n, d: 5n }; // exact 25.4 mm/in
   const maxMmRat = toBigRat(max_single_side_overshoot_mm);
   const maxTrimInRat = divBigRat(maxMmRat, mmPerInRat); // for 10 mm: exact 50/127 in
+
+  // Optional bare-product geometry guard: outer box after single-side trim must still fit bare product + wall clearance on all 3 sorted axes.
+  let sortedBareRequiredInRats = null;
+  {
+    const clearanceMm = finite(min_box_wall_clearance_mm) && min_box_wall_clearance_mm > 0 ? min_box_wall_clearance_mm : 0;
+    const clearanceInRat = divBigRat(toBigRat(clearanceMm), mmPerInRat);
+    const bareMmSource = bare_product_pkg && typeof bare_product_pkg === 'object'
+      ? bare_product_pkg
+      : (pkg.bare_product_dimensions_mm && typeof pkg.bare_product_dimensions_mm === 'object'
+        ? pkg.bare_product_dimensions_mm
+        : null);
+    const mmTriplet = [
+      bare_product_length_mm ?? bareMmSource?.length_mm ?? bareMmSource?.bare_product_length_mm,
+      bare_product_width_mm ?? bareMmSource?.width_mm ?? bareMmSource?.bare_product_width_mm,
+      bare_product_height_mm ?? bareMmSource?.height_mm ?? bareMmSource?.bare_product_height_mm,
+    ];
+    if (mmTriplet.every(v => finite(v) && v > 0)) {
+      sortedBareRequiredInRats = mmTriplet
+        .map(mm => addBigRat(divBigRat(toBigRat(mm), mmPerInRat), clearanceInRat))
+        .sort((a, b) => ratCmp(b, a));
+    } else if (bareMmSource) {
+      const bareDims = resolvePackageDimsRat({ ...bareMmSource, unit_weight_lb: bareMmSource.unit_weight_lb ?? bareMmSource.weight_lb ?? 1 });
+      if (bareDims) {
+        sortedBareRequiredInRats = [bareDims.s1Rat, bareDims.s2Rat, bareDims.s3Rat]
+          .map(r => addBigRat(r, clearanceInRat))
+          .sort((a, b) => ratCmp(b, a));
+      }
+    }
+  }
+  let blockedByBareProductGeometry = false;
+
+  const autoRecomputeVolumetricHeadhaul =
+    typeof recompute_headhaul_fn !== 'function' &&
+    headhaul &&
+    typeof headhaul === 'object' &&
+    isStructuredHeadhaulSpec(headhaul) &&
+    headhaul.carton_cm === undefined &&
+    !Array.isArray(headhaul.cartons) &&
+    finite(headhaul.rate_cny_per_kg) &&
+    headhaul.rate_cny_per_kg > 0;
 
   const baseEvalParams = {
     price_usd,
@@ -5313,9 +5466,51 @@ export function computePackagingRedesignShortlist2027({
         continue;
       }
 
-      const candHeadhaulUsd = typeof recompute_headhaul_fn === 'function'
-        ? recompute_headhaul_fn(candPkg)
-        : headhaul_usd;
+      if (sortedBareRequiredInRats) {
+        const candDimsRat = resolvePackageDimsRat(candPkg);
+        if (!candDimsRat) continue;
+        const candSorted = [candDimsRat.s1Rat, candDimsRat.s2Rat, candDimsRat.s3Rat].sort((a, b) => ratCmp(b, a));
+        const fitsBareProduct = candSorted.every((boxSideRat, idx) => ratCmp(boxSideRat, sortedBareRequiredInRats[idx]) >= 0);
+        if (!fitsBareProduct) {
+          blockedByBareProductGeometry = true;
+          continue;
+        }
+      }
+
+      let candHeadhaulUsd = headhaul_usd;
+      if (typeof recompute_headhaul_fn === 'function') {
+        candHeadhaulUsd = recompute_headhaul_fn(candPkg);
+      } else if (autoRecomputeVolumetricHeadhaul) {
+        const candDimsRat = resolvePackageDimsRat(candPkg);
+        if (candDimsRat) {
+          const effUnits = Number.isSafeInteger(headhaul.order_units) && headhaul.order_units > 0 ? headhaul.order_units : 100;
+          const divVal = finite(headhaul.volumetric_divisor) && headhaul.volumetric_divisor > 0
+            ? headhaul.volumetric_divisor
+            : BUSINESS_THRESHOLDS.freight_a4_volumetric_divisor;
+          const c1Cm = roundBigRat(mulBigRat(candDimsRat.s1Rat, CM_PER_IN_RAT).n, mulBigRat(candDimsRat.s1Rat, CM_PER_IN_RAT).d, 6);
+          const c2Cm = roundBigRat(mulBigRat(candDimsRat.s2Rat, CM_PER_IN_RAT).n, mulBigRat(candDimsRat.s2Rat, CM_PER_IN_RAT).d, 6);
+          const c3Cm = roundBigRat(mulBigRat(candDimsRat.s3Rat, CM_PER_IN_RAT).n, mulBigRat(candDimsRat.s3Rat, CM_PER_IN_RAT).d, 6);
+          const volKgPerUnit = (c1Cm * c2Cm * c3Cm) / divVal;
+          const actualKgTotal = finite(headhaul.total_actual_weight_kg) && headhaul.total_actual_weight_kg > 0
+            ? headhaul.total_actual_weight_kg
+            : (finite(headhaul.actual_weight_kg_total) && headhaul.actual_weight_kg_total > 0
+              ? headhaul.actual_weight_kg_total
+              : roundBigRat(candDimsRat.wtLbRat.n, candDimsRat.wtLbRat.d, 6) * 0.45359237 * effUnits);
+          const actualKgPerUnit = actualKgTotal / effUnits;
+          const shrunkHh = computeHeadhaulWithA4Rules({
+            ...headhaul,
+            total_actual_weight_kg: Number(actualKgTotal.toFixed(6)),
+            total_volumetric_weight_kg: Number((volKgPerUnit * effUnits).toFixed(6)),
+            chargeable_kg_per_unit: Number(Math.max(actualKgPerUnit, volKgPerUnit).toFixed(6)),
+          }, fx_cny_per_usd, effUnits, {
+            isR59: true,
+            steadyStateReplenishment: resolvedSteadyState,
+          });
+          if (finite(shrunkHh.amount_usd) && shrunkHh.amount_usd > 0) {
+            candHeadhaulUsd = shrunkHh.amount_usd;
+          }
+        }
+      }
       const candEst = estimateGate1AWithLandedCost({
         ...baseEvalParams,
         pkg: candPkg,
@@ -5405,7 +5600,10 @@ export function computePackagingRedesignShortlist2027({
       original_size_tier: origEst.size_tier,
       original_margin: round(origMargin),
       max_allowed_overshoot_mm: max_single_side_overshoot_mm,
-      reason: `No single-side package trim <= ${max_single_side_overshoot_mm} mm drops an FBA tier/bracket into >= ${(margin_floor * 100).toFixed(0)}% 2027 off-peak margin.`,
+      ...(blockedByBareProductGeometry ? { blocked_by_bare_product_geometry: true } : {}),
+      reason: blockedByBareProductGeometry
+        ? `Bare product physical dimensions prevent trimming the outer carton within <= ${max_single_side_overshoot_mm} mm into a lower FBA bracket.`
+        : `No single-side package trim <= ${max_single_side_overshoot_mm} mm drops an FBA tier/bracket into >= ${(margin_floor * 100).toFixed(0)}% 2027 off-peak margin.`,
     };
   }
 

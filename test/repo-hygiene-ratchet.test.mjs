@@ -1295,13 +1295,60 @@ function resolveModuleLayer(relPosix) {
   return null;
 }
 
+function stripJsCommentsKeepStrings(source) {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && source[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) {
+        if (source[i] === '\n') out += '\n';
+        i++;
+      }
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const sc = source[i];
+        out += sc;
+        if (sc === '\\') {
+          if (i + 1 < n) out += source[i + 1];
+          i += 2;
+          continue;
+        }
+        i++;
+        if (sc === quote) break;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 function scanModuleLayerViolations(srcRoot, layerResolver = resolveModuleLayer) {
   const files = walkFiles(srcRoot, (_full, name) => name.endsWith('.mjs'));
   const unmapped = [];
   const upwardImports = [];
   const layer1Io = [];
-  const importRe = /(?:^|\n)\s*(?:import|export)\s+(?:[^'"\n]*?\s+from\s+)?['"](\.[^'"]+)['"]|\bimport\(\s*['"](\.[^'"]+)['"]\s*\)/g;
-  const ioRe = /(?:from|import)\s+['"]node:(?:fs|fs\/promises|sqlite|http|https|net|tls|child_process)['"]|\bfetch\s*\(/;
+  const staticOrReexportRe = /\b(?:import|export)\s+(?:[\s\S]*?\bfrom\s+)?['"](\.[^'"]+)['"]/g;
+  const dynamicImportRe = /\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+  const nodeIoSpecRe = /\b(?:from\s+|import\s*\(\s*|import\s+)['"]node:(?:fs|fs\/promises|sqlite|http|https|net|tls|child_process)['"]/;
+  const fetchCallRe = /\bfetch\s*\(/;
 
   for (const absFile of files) {
     const relFrom = toPosixRel(srcRoot, absFile);
@@ -1310,14 +1357,23 @@ function scanModuleLayerViolations(srcRoot, layerResolver = resolveModuleLayer) 
       unmapped.push(relFrom);
       continue;
     }
-    const code = readFileSync(absFile, 'utf8');
-    if (fromLayer === 1 && ioRe.test(code)) {
+    const rawCode = readFileSync(absFile, 'utf8');
+    const uncommented = stripJsCommentsKeepStrings(rawCode);
+    const lex = scanJsLexical(rawCode);
+    if (fromLayer === 1 && (nodeIoSpecRe.test(uncommented) || fetchCallRe.test(lex.codeWithoutCommentsOrStrings))) {
       layer1Io.push(relFrom);
     }
-    importRe.lastIndex = 0;
+    const specs = [];
+    staticOrReexportRe.lastIndex = 0;
     let m;
-    while ((m = importRe.exec(code)) !== null) {
-      const spec = m[1] ?? m[2];
+    while ((m = staticOrReexportRe.exec(uncommented)) !== null) {
+      specs.push(m[1]);
+    }
+    dynamicImportRe.lastIndex = 0;
+    while ((m = dynamicImportRe.exec(uncommented)) !== null) {
+      specs.push(m[1]);
+    }
+    for (const spec of specs) {
       const targetAbs = resolve(dirname(absFile), spec);
       const relTo = toPosixRel(srcRoot, targetAbs);
       const toLayer = layerResolver(relTo);
@@ -1336,17 +1392,84 @@ test('hygiene rule 10 (live): all src/ modules strictly obey unidirectional L5 -
   assert.deepEqual(res.upwardImports, [], `Forbidden upward cross-layer import(s) (move shared primitive downward): ${res.upwardImports.join('; ')}`);
 });
 
-test('hygiene rule 10 (negative & boundary): catches upward imports, Layer-1 I/O, and unmapped modules', () => {
+test('hygiene rule 10 (negative & boundary): catches single-line, multi-line, and dynamic upward imports, Layer-1 I/O, and unmapped modules', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hygiene-r10-'));
   try {
-    writeFileSync(join(dir, 'contracts.mjs'), "import fs from 'node:fs';\nexport const x = fs;\n", 'utf8');
-    writeFileSync(join(dir, 'store.mjs'), "import { x } from './selection-loop-journal.mjs';\nexport const s = x;\n", 'utf8');
-    writeFileSync(join(dir, 'selection-loop-journal.mjs'), 'export const x = 1;\n', 'utf8');
+    writeFileSync(join(dir, 'contracts.mjs'), "import {\n  readFileSync,\n} from 'node:fs';\nexport const x = readFileSync;\n", 'utf8');
+    writeFileSync(
+      join(dir, 'store.mjs'),
+      "import {\n  SelectionRunJournal,\n} from './selection-loop-journal.mjs';\nexport async function dyn() { return import(\n  './cli.mjs'\n); }\nexport const s = SelectionRunJournal;\n",
+      'utf8',
+    );
+    writeFileSync(join(dir, 'selection-loop-journal.mjs'), '// import { x } from "./cli.mjs"\nexport const SelectionRunJournal = 1;\n', 'utf8');
+    writeFileSync(join(dir, 'cli.mjs'), 'export const c = 1;\n', 'utf8');
     writeFileSync(join(dir, 'mystery.mjs'), 'export const m = 2;\n', 'utf8');
     const bad = scanModuleLayerViolations(dir);
     assert.deepEqual(bad.layer1Io, ['contracts.mjs']);
-    assert.deepEqual(bad.upwardImports, ['store.mjs (L2) -> selection-loop-journal.mjs (L4)']);
+    assert.deepEqual(bad.upwardImports, [
+      'store.mjs (L2) -> selection-loop-journal.mjs (L4)',
+      'store.mjs (L2) -> cli.mjs (L5)',
+    ]);
     assert.deepEqual(bad.unmapped, ['mystery.mjs']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Rule 11: Semantic-Wordlist & Deleted Prose-Regex Regression Ratchet ---
+
+const FORBIDDEN_SEMANTIC_IDENTIFIERS_RE =
+  /\b(?:NEGATIVE_OR_PENDING_VERDICT_RE|NON_ENFORCEABLE_RIGHTS_TEXT_RE|UNKNOWN_RIGHTS_SCOPE_RE|woodOrMagneticFreight|extractPieceCountFromTextHint|CHILD_KEYWORDS|ADULT_EXEMPTION_PHRASES|FALSE_CLEARANCE_CLAIM_RE|PENDING_TOLERANCE_CUE)\b/;
+
+const FORBIDDEN_SEMANTIC_REGEX_PATTERNS = [
+  { id: 'wood_species_prose_regex', re: /(?:olivewood|walnut|acacia)[\s\S]{0,120}(?:bamboo|mahogany|rosewood)/i },
+  { id: 'verdict_substring_regex', re: /exclude\|reject\|drop\|fail\|kill/i },
+  { id: 'rights_prose_status_regex', re: /expired\|abandoned\|lapsed\|invalidated/i },
+];
+
+function scanSemanticWordlistViolations(srcRoot) {
+  const files = walkFiles(srcRoot, (_full, name) => name.endsWith('.mjs'));
+  const violations = [];
+  for (const absFile of files) {
+    const rel = toPosixRel(srcRoot, absFile);
+    const raw = readFileSync(absFile, 'utf8');
+    const lex = scanJsLexical(raw);
+    const idMatch = FORBIDDEN_SEMANTIC_IDENTIFIERS_RE.exec(lex.codeWithoutCommentsOrStrings);
+    if (idMatch) {
+      violations.push(`${rel}: forbidden retired semantic helper/regex identifier "${idMatch[0]}"`);
+    }
+    for (const rx of lex.regexLiterals) {
+      for (const rule of FORBIDDEN_SEMANTIC_REGEX_PATTERNS) {
+        if (rule.re.test(rx.body)) {
+          violations.push(`${rel}:${rx.line}: forbidden semantic regex (${rule.id})`);
+        }
+      }
+    }
+  }
+  return violations;
+}
+
+test('hygiene rule 11 (live): retired semantic wordlists and prose-guessing regexes stay at zero in src/', () => {
+  const violations = scanSemanticWordlistViolations(join(REPO_ROOT, 'src'));
+  assert.deepEqual(
+    violations,
+    [],
+    `Do not re-introduce English/CJK semantic wordlists in deterministic code (route open-world semantics through structured v2 contracts): ${violations.join('; ')}`,
+  );
+});
+
+test('hygiene rule 11 (negative): catches re-introduced wood-species, verdict-substring, or rights-prose regexes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r11-'));
+  try {
+    writeFileSync(
+      join(dir, 'bad-wood.mjs'),
+      'export const w = /\\b(?:olivewood|walnut|acacia|bamboo)\\b/i;\nexport const NEGATIVE_OR_PENDING_VERDICT_RE = /drop/;\n',
+      'utf8',
+    );
+    const found = scanSemanticWordlistViolations(dir);
+    assert.equal(found.length, 2);
+    assert.match(found[0], /NEGATIVE_OR_PENDING_VERDICT_RE/);
+    assert.match(found[1], /wood_species_prose_regex/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -17,10 +17,10 @@ import {
   unwrapMcpEnvelope,
 } from './mcp-envelope.mjs';
 
-export const ASIN_EXACT_RE = /^B0[A-Z0-9]{8}$/;
-export const ASIN_TOKEN_RE = /\bB0[A-Z0-9]{8}\b/g;
-const STRUCTURED_ASIN_KEY_RE = /^(?:asin|parent|parent_asin|parentAsin|child_asin|target_asin|variation_asin|IdValue)$/i;
-const STRUCTURED_ASIN_ARRAY_KEY_RE = /^(?:asins|asinList|top_asins|topAsins|variationAsins|childAsins)$/i;
+export const ASIN_EXACT_RE = /^[A-Z0-9]{10}$/;
+export const ASIN_TOKEN_RE = /\bB[0-9A-Z]{9}\b/g;
+const STRUCTURED_ASIN_KEY_RE = /^(?:asin|parent|parent_asin|parentAsin|child_asin|target_asin|peer_asin|target_variant_asin|variation_asin|representative_asin|kept_representative_asin|reference_asin|IdValue)$/i;
+const STRUCTURED_ASIN_ARRAY_KEY_RE = /^(?:asins|asinList|top_asins|topAsins|variationAsins|childAsins|peer_asins|excluded_asins|uncertain_asins|spiral_watch_asins|missing_asins|single_parent_anchor_asins)$/i;
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
 const round2 = v => Number(v.toFixed(2));
@@ -421,7 +421,8 @@ export function extractVerifiedAsinCatalogFromRawPayloads(rawPayloads = []) {
         return;
       }
       // Skip failed individual sub-rows (e.g. SP-API batch error item, per-row error envelope, or failed sub-call)
-      if (hasEnvelopeFailureMarkers(val) || val.resultStatus === 'error') {
+      // while ignoring inner promo/subcategory `code` strings (`code: "SAVE10"`, `subcategories: [{ code: "111111" }]`).
+      if (hasEnvelopeFailureMarkers(val, { isEnvelopeLevel: depth === 0 }) || val.resultStatus === 'error') {
         return;
       }
 
@@ -486,39 +487,37 @@ export function extractVerifiedAsinSetFromRawPayloads(rawPayloads = []) {
 }
 
 /**
- * Extract every B0xxxxxxxx ASIN token referenced anywhere inside a candidate object tree,
- * skipping embedded raster data URIs (`data:image/...;base64,...`) and requiring uppercase `B0[A-Z0-9]{8}`
- * in prose while normalizing structured ASIN fields.
+ * Extract every structured ASIN (`^[A-Z0-9]{10}$`) referenced in structured ASIN fields of a candidate object tree.
+ * Never regex-scans free-text 1688 titles/notes/summaries (avoiding false positives on steel/model codes like "B0800MM202").
  */
 export function extractAllCandidateAsins(value) {
   const found = new Set();
   const seen = new Set();
-  const walk = (v, keyHint = '', depth = 0) => {
+  const walk = (v, keyHint = '', inAsinArray = false, depth = 0) => {
     if (v === null || v === undefined || depth > 14) return;
     if (typeof v === 'string') {
-      if (/^data:image\/[a-z0-9.+-]+;base64,/i.test(v)) return;
-      if (STRUCTURED_ASIN_KEY_RE.test(keyHint)) {
+      if (STRUCTURED_ASIN_KEY_RE.test(keyHint) || inAsinArray) {
         const norm = v.trim().toUpperCase();
         if (ASIN_EXACT_RE.test(norm)) found.add(norm);
-        return;
       }
-      for (const m of v.matchAll(ASIN_TOKEN_RE)) found.add(m[0]);
       return;
     }
     if (typeof v !== 'object' || seen.has(v)) return;
     seen.add(v);
     if (Array.isArray(v)) {
-      for (const item of v) walk(item, keyHint, depth + 1);
+      const arrayIsAsins = inAsinArray || STRUCTURED_ASIN_ARRAY_KEY_RE.test(keyHint);
+      for (const item of v) walk(item, keyHint, arrayIsAsins, depth + 1);
       return;
     }
-    for (const [k, child] of Object.entries(v)) walk(child, k, depth + 1);
+    for (const [k, child] of Object.entries(v)) walk(child, k, false, depth + 1);
   };
-  walk(value, '', 0);
+  walk(value, '', false, 0);
   return found;
 }
 
 /**
  * Hard-reject any ASIN in a candidate/SpecMatcher/cohort payload that does not exist in raw receipts.
+ * Validates against `^[A-Z0-9]{10}$` (catching `B0...`, `B1...`, and hallucinated 10-char ASINs alike).
  */
 export function assertRawAsinProvenance(asins, rawPayloads = []) {
   const verifiedSet = rawPayloads instanceof Set
@@ -530,7 +529,8 @@ export function assertRawAsinProvenance(asins, rawPayloads = []) {
   for (const rawAsin of asins ?? []) {
     if (!nonemptyStr(rawAsin)) continue;
     const norm = rawAsin.trim().toUpperCase();
-    if (ASIN_EXACT_RE.test(norm) && !verifiedSet.has(norm)) {
+    if (/^ROW-\d+$/.test(norm)) continue;
+    if (!ASIN_EXACT_RE.test(norm) || !verifiedSet.has(norm)) {
       missing.push(norm);
     }
   }
@@ -580,6 +580,22 @@ export function ingestRawCategoryAndDemandMetrics({
   };
 }
 
+export function classifyBsrNodeDepth(nodeOrEntry) {
+  if (!nodeOrEntry) return 'unknown';
+  if (typeof nodeOrEntry === 'object') {
+    if (Array.isArray(nodeOrEntry.nodePath)) {
+      return nodeOrEntry.nodePath.filter(Boolean).length >= 2 ? 'leaf_bsr' : 'department_root_bsr';
+    }
+    const rawPath = nodeOrEntry.nodeIdPath ?? nodeOrEntry.categoryId ?? nodeOrEntry.nodePath ?? nodeOrEntry.code ?? '';
+    const segments = String(rawPath).split(/[:/>]/).map(s => s.trim()).filter(Boolean);
+    if (segments.length >= 2) return 'leaf_bsr';
+    if (segments.length === 1) return 'department_root_bsr';
+    return 'unknown';
+  }
+  const segments = String(nodeOrEntry).split(/[:/>]/).map(s => s.trim()).filter(Boolean);
+  return segments.length >= 2 ? 'leaf_bsr' : (segments.length === 1 ? 'department_root_bsr' : 'unknown');
+}
+
 /** Validate the category population before using aggregate metrics from either connector tool. */
 export function categoryMarketSample(raw, body, row, ledgerParams = []) {
   const layers = [...new Set([row, body, raw])].filter(Boolean);
@@ -595,10 +611,13 @@ export function categoryMarketSample(raw, body, row, ledgerParams = []) {
   const sampleProducts = layers.map(layer => layer.sampleProducts ?? layer.topProducts).find(finite);
   const productCount = layers.map(layer => layer.productCount ?? layer.totalProducts).find(finite);
   const hasMore = layers.map(layer => layer.page?.hasMore ?? layer.hasMore).find(value => typeof value === 'boolean');
-  // Pagination of category rows says nothing about the products sampled within each row.
-  const fullSmallLeaf = productCount != null ? productCount === sampleProducts : !Array.isArray(body.items) && hasMore === false;
+  const nodeDepth = layers.map(classifyBsrNodeDepth).find(d => d !== 'unknown') ?? 'unknown';
+  // Pagination of category rows says nothing about the products sampled within each row, and a root-department partial page without productCount is never a small leaf.
+  const fullSmallLeaf = productCount != null
+    ? productCount === sampleProducts
+    : (!Array.isArray(body.items) && hasMore === false && nodeDepth !== 'department_root_bsr');
   if (sampleProducts <= 0 || (sampleProducts < 100 && !fullSmallLeaf)) return null;
-  return { sampleProducts, productCount, hasMore };
+  return { sampleProducts, productCount, hasMore, bsr_scope: nodeDepth };
 }
 
 /**
@@ -611,7 +630,7 @@ export function ingestSellerSpriteMonthlyArchiveMarket(archiveRaw, {
   population = '卖家精灵叶类目宏观样本',
   family_basis = '卖家精灵类目报告父体/Listing 口径',
 } = {}) {
-  if (!archiveRaw || isPayloadUpstreamFailure(archiveRaw)) {
+  if (!archiveRaw || isFailedOrEmptyRawReceipt(archiveRaw)) {
     throw new TypeError('Valid SellerSprite monthly archive receipt is required.');
   }
   const body = unwrapMcpEnvelope(archiveRaw);
@@ -622,7 +641,34 @@ export function ingestSellerSpriteMonthlyArchiveMarket(archiveRaw, {
   if (!row || typeof row !== 'object' || Array.isArray(row)) {
     throw new TypeError('SellerSprite monthly archive payload contains no structured category record.');
   }
-  const normFrac = v => {
+
+  // Infer row-level percentage-point (0..100) vs fraction (0..1) scale consistently across all camelCase ratio fields
+  // so small percentages like `amzSalesRatio: 0.8` (0.8%) on a percentage-point row become `0.008`, NEVER `0.8` (80%)!
+  const rawCamelRatios = [
+    row.newRatio, row.newProductRatio, row.newProductsRatio,
+    row.newSalesRatio, row.newProductSalesRatio, row.newProductsSalesRatio,
+    row.competition, row.top10ProductCrn, row.commodityConcentration, row.top10ProductSalesRatio,
+    row.brandConcentration, row.top10BrandCrn, row.top10BrandSalesRatio,
+    row.sellerConcentration, row.top10SellerCrn, row.top10SellerSalesRatio,
+    row.amzSalesRatio, row.amzUnitRatio, body?.stat?.amzSalesRatio,
+  ].filter(finite);
+  const rowUsesPercentScale =
+    row.ratio_scale === 'percent' ||
+    row.ratio_scale === 'percentage_points' ||
+    (row.ratio_scale !== 'fraction' && (
+      rawCamelRatios.some(v => v > 1) ||
+      [row.top10ProductCrn, row.top10BrandCrn, row.top10SellerCrn, row.amzUnitRatio].some(finite)
+    ));
+
+  const normCamelFrac = v => {
+    if (typeof v === 'string' && v.trim().endsWith('%')) {
+      const p = Number(v.trim().slice(0, -1));
+      return finite(p) && p >= 0 ? Number((p / 100).toFixed(6)) : null;
+    }
+    if (!finite(v) || v < 0) return null;
+    return (rowUsesPercentScale || v > 1) ? Number((v / 100).toFixed(6)) : Number(v.toFixed(6));
+  };
+  const normAlreadyFraction = v => {
     if (!finite(v) || v < 0) return null;
     return v > 1 ? Number((v / 100).toFixed(6)) : Number(v.toFixed(6));
   };
@@ -640,12 +686,30 @@ export function ingestSellerSpriteMonthlyArchiveMarket(archiveRaw, {
   const sampleProducts = sample.sampleProducts;
   const countRatio = finite(row.newCount) && finite(sampleProducts) && sampleProducts > 0 &&
     row.newCount >= 0 && row.newCount <= sampleProducts ? row.newCount / sampleProducts : null;
-  const countShare = normFrac(row.newRatio ?? row.newProductRatio ?? row.newProductsRatio ?? row.newcomer_count_share ?? countRatio);
-  const salesShare = normFrac(row.newSalesRatio ?? row.newProductSalesRatio ?? row.newProductsSalesRatio ?? row.newcomer_sales_share);
-  const prodConc = normFrac(row.competition ?? row.top10ProductCrn ?? row.commodityConcentration ?? row.top10ProductSalesRatio ?? row.product_concentration_top10);
-  const brandConc = normFrac(row.brandConcentration ?? row.top10BrandCrn ?? row.top10BrandSalesRatio ?? row.brand_concentration_top10);
-  const sellerConc = normFrac(row.sellerConcentration ?? row.top10SellerCrn ?? row.top10SellerSalesRatio ?? row.seller_concentration_top10);
-  const amzSalesShare = normFrac(row.amzSalesRatio ?? row.amzUnitRatio ?? row.amz_sales_share ?? body?.stat?.amzSalesRatio);
+  const rawCamelCount = row.newRatio ?? row.newProductRatio ?? row.newProductsRatio;
+  const countShare = rawCamelCount !== undefined
+    ? normCamelFrac(rawCamelCount)
+    : normAlreadyFraction(row.newcomer_count_share ?? countRatio);
+  const rawCamelSales = row.newSalesRatio ?? row.newProductSalesRatio ?? row.newProductsSalesRatio;
+  const salesShare = rawCamelSales !== undefined
+    ? normCamelFrac(rawCamelSales)
+    : normAlreadyFraction(row.newcomer_sales_share);
+  const rawCamelProd = row.competition ?? row.top10ProductCrn ?? row.commodityConcentration ?? row.top10ProductSalesRatio;
+  const prodConc = rawCamelProd !== undefined
+    ? normCamelFrac(rawCamelProd)
+    : normAlreadyFraction(row.product_concentration_top10);
+  const rawCamelBrand = row.brandConcentration ?? row.top10BrandCrn ?? row.top10BrandSalesRatio;
+  const brandConc = rawCamelBrand !== undefined
+    ? normCamelFrac(rawCamelBrand)
+    : normAlreadyFraction(row.brand_concentration_top10);
+  const rawCamelSeller = row.sellerConcentration ?? row.top10SellerCrn ?? row.top10SellerSalesRatio;
+  const sellerConc = rawCamelSeller !== undefined
+    ? normCamelFrac(rawCamelSeller)
+    : normAlreadyFraction(row.seller_concentration_top10);
+  const rawCamelAmz = row.amzSalesRatio ?? row.amzUnitRatio ?? body?.stat?.amzSalesRatio;
+  const amzSalesShare = rawCamelAmz !== undefined
+    ? normCamelFrac(rawCamelAmz)
+    : normAlreadyFraction(row.amz_sales_share);
   const rawSellerCount = row.sellers ?? row.sellerCount ?? row.seller_count ?? body?.stat?.sellers;
   const sellerCount = finite(rawSellerCount) && rawSellerCount >= 0 ? Math.round(rawSellerCount) : null;
 
@@ -778,7 +842,7 @@ export function extractQ31DualSourceKeywordCounts({
   sifRaw = null,
 } = {}) {
   const readCounts = (raw, isSif = false) => {
-    if (!raw || typeof raw !== 'object') return null;
+    if (!raw || typeof raw !== 'object' || isFailedOrEmptyRawReceipt(raw)) return null;
     const body = unwrapMcpEnvelope(raw);
     if (!body || typeof body !== 'object') return null;
     if (finite(body.organic) && finite(body.ad)) {

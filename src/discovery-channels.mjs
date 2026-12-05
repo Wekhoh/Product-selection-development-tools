@@ -83,7 +83,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
     provider: 'exa',
     receipt_providers: Object.freeze([...EXTERNAL_RECEIPT_PROVIDERS, 'sellersprite', 'sif']),
     minimum_reference_price_usd: BUSINESS_THRESHOLDS.minimum_reference_price_usd,
-    tool_hint: 'Real accessory query tables, with third-party marks excluded from the product and packaging',
+    tool_hint: 'Real search-query tables for companion accessories, disambiguated by LLM with third-party marks excluded from product and packaging',
     non_keyword_origin: false,
     default_opportunity_types: Object.freeze(['steady', 'supply_gap']),
   }),
@@ -338,6 +338,10 @@ const CHANNEL_ALIASES = Object.freeze({
   twitter: 'x_twitter',
   'x/twitter': 'x_twitter',
   'x-twitter': 'x_twitter',
+  x_post: 'x_twitter',
+  twitter_thread: 'x_twitter',
+  twitter_threads: 'x_twitter',
+  twitter_post: 'x_twitter',
   '1688': '1688_factory_cold_start',
   '1688_catalog': '1688_factory_cold_start',
   '1688_factory': '1688_factory_cold_start',
@@ -400,52 +404,13 @@ export function resolveChannelMeta(sourceChannel, explicitRoute = null, explicit
     };
   }
 
-  // Heuristic fallback for legacy / custom source IDs (never crashes legacy r57 discovery imports).
-  if (/reddit|pinterest|etsy|youtube|twitter|\bx_post\b|forum|social/i.test(norm)) {
-    return {
-      channel_id: norm || 'social_other',
-      route: explicitRoute && DISCOVERY_ROUTES.includes(explicitRoute) ? explicitRoute : 'social_cross_platform',
-      entry_group: explicitEntryGroup || 'social',
-      provider: 'exa',
-      non_keyword_origin: true,
-      known_channel: false,
-    };
-  }
-  if (/1688|factory|supplier/i.test(norm)) {
-    return {
-      channel_id: norm || '1688_factory_cold_start',
-      route: explicitRoute && DISCOVERY_ROUTES.includes(explicitRoute) ? explicitRoute : 'supply_factory_cold_start',
-      entry_group: explicitEntryGroup || 'factory_catalog',
-      provider: '1688_browser',
-      non_keyword_origin: true,
-      known_channel: false,
-    };
-  }
-  if (/google_trend|trend/i.test(norm)) {
-    return {
-      channel_id: norm || 'google_trends',
-      route: explicitRoute && DISCOVERY_ROUTES.includes(explicitRoute) ? explicitRoute : 'demand_signals_trends',
-      entry_group: explicitEntryGroup || 'trends',
-      provider: 'sellersprite',
-      non_keyword_origin: false,
-      known_channel: false,
-    };
-  }
-  if (/asin|bsr|category|opportunity_explorer|supply_gap|fbm|lqs/i.test(norm)) {
-    return {
-      channel_id: norm || 'ss_category_steady',
-      route: explicitRoute && DISCOVERY_ROUTES.includes(explicitRoute) ? explicitRoute : 'in_site_product_market',
-      entry_group: explicitEntryGroup || 'in_site',
-      provider: 'sellersprite',
-      non_keyword_origin: true,
-      known_channel: false,
-    };
-  }
+  // Strict enum lookup: unknown source IDs stay explicitly unclassified without substring guessing.
   return {
-    channel_id: norm || 'keyword_library',
-    route: explicitRoute && DISCOVERY_ROUTES.includes(explicitRoute) ? explicitRoute : 'competitor_keyword_expansion',
-    entry_group: explicitEntryGroup || 'in_site',
-    provider: 'sellersprite',
+    channel_id: norm || 'unknown_channel',
+    direction: null,
+    route: explicitRoute && DISCOVERY_ROUTES.includes(explicitRoute) ? explicitRoute : 'unclassified',
+    entry_group: explicitEntryGroup && String(explicitEntryGroup).trim() ? String(explicitEntryGroup).trim() : 'unclassified',
+    provider: 'unknown',
     non_keyword_origin: false,
     known_channel: false,
   };
@@ -531,12 +496,19 @@ export function auditDiscoveryCoverage(store, {
       : 'unclassified';
     leadMetaById.set(row.lead_id, { ...meta, opportunity_type: oppType });
 
-    if (meta.non_keyword_origin) nonKeywordLeadCount++;
+    const isActiveKnownChannel = meta.known_channel === true && meta.active !== false && meta.retired !== true;
+    if (isActiveKnownChannel && meta.non_keyword_origin) nonKeywordLeadCount++;
     byChannel[meta.channel_id] = (byChannel[meta.channel_id] ?? 0) + 1;
     if (!byRoute[meta.route]) byRoute[meta.route] = { leads: 0, forms: new Set(), channels: new Set() };
-    byRoute[meta.route].leads++;
-    byRoute[meta.route].channels.add(meta.channel_id);
-    byEntryGroup[meta.entry_group] = (byEntryGroup[meta.entry_group] ?? 0) + 1;
+    if (isActiveKnownChannel || DISCOVERY_ROUTES.includes(meta.route)) {
+      if (meta.active !== false && meta.retired !== true) {
+        byRoute[meta.route].leads++;
+        byRoute[meta.route].channels.add(meta.channel_id);
+      }
+    }
+    if (meta.active !== false && meta.retired !== true) {
+      byEntryGroup[meta.entry_group] = (byEntryGroup[meta.entry_group] ?? 0) + 1;
+    }
     byOpportunityType[oppType] = (byOpportunityType[oppType] ?? 0) + 1;
     byDisposition[row.disposition] = (byDisposition[row.disposition] ?? 0) + 1;
   }
@@ -559,7 +531,9 @@ export function auditDiscoveryCoverage(store, {
   const extractLeafTag = obj => {
     if (!obj || typeof obj !== 'object') return null;
     for (const k of ['leaf_node_path', 'leaf_node_id', 'leaf_category', 'node_id', 'category_id', 'category_path', 'category']) {
-      if (typeof obj[k] === 'string' && obj[k].trim().length > 0) return obj[k].trim();
+      const val = obj[k];
+      if (typeof val === 'string' && val.trim().length > 0) return val.trim();
+      if (typeof val === 'number' && Number.isSafeInteger(val)) return String(val);
     }
     return null;
   };
@@ -577,11 +551,7 @@ export function auditDiscoveryCoverage(store, {
         cooldown_reason: formCols.has('cooldown_reason') ? f.cooldown_reason : null,
       });
     }
-    let leafTag = extractLeafTag(f);
-    if (!leafTag && f.notes) {
-      const m = String(f.notes).match(/\bleaf[_-]?category[:=]\s*([^\s,;]+)/i);
-      if (m) leafTag = m[1];
-    }
+    const leafTag = extractLeafTag(f);
     if (leafTag) {
       leafByFormId.set(f.form_id, leafTag);
     }
@@ -714,34 +684,67 @@ export function planDiscoveryBatch(store, {
     primaryCountByChannel[m.channel_id] = (primaryCountByChannel[m.channel_id] ?? 0) + 1;
   }
 
-  // Prioritize third-party keyword/list/ABA/storefront channels (in_site) as primary discovery entrypoints,
-  // with off-site social/crowdfunding signals included as auxiliary — zero hardcoded percentage split.
+  // Rank purely by observed coverage facts (untested routes -> lowest observed channel leads -> station origin -> non-keyword/supply-gap tie-break) with zero magic weights.
+  const compareCoverageTuple = (a, b) => {
+    const aRouteTested = a.route_observed_leads > 0 ? 1 : 0;
+    const bRouteTested = b.route_observed_leads > 0 ? 1 : 0;
+    if (aRouteTested !== bRouteTested) return aRouteTested - bRouteTested;
+    if (a.observed_leads !== b.observed_leads) return a.observed_leads - b.observed_leads;
+    if (a.route_observed_leads !== b.route_observed_leads) return a.route_observed_leads - b.route_observed_leads;
+    const aOffSite = a.station_origin === 'in_site' ? 0 : 1;
+    const bOffSite = b.station_origin === 'in_site' ? 0 : 1;
+    if (aOffSite !== bOffSite) return aOffSite - bOffSite;
+    const aNonKw = a.non_keyword_origin ? 0 : 1;
+    const bNonKw = b.non_keyword_origin ? 0 : 1;
+    if (aNonKw !== bNonKw) return aNonKw - bNonKw;
+    const aGap = a.default_opportunity_types.includes('supply_gap') ? 0 : 1;
+    const bGap = b.default_opportunity_types.includes('supply_gap') ? 0 : 1;
+    if (aGap !== bGap) return aGap - bGap;
+    return a.channel_id.localeCompare(b.channel_id);
+  };
+
   const ranked = allChannels.map(ch => {
     const chCount = primaryCountByChannel[ch.channel_id] ?? 0;
     const routeCount = coverage.routes[ch.route]?.leads ?? 0;
-    const inSitePrimaryBoost = isStationOrigin(ch) ? 25 : 0;
-    const priority = inSitePrimaryBoost +
-      (routeCount === 0 ? 100 : 0) +
-      (chCount === 0 ? 50 : Math.max(0, 20 - chCount * 5)) +
-      (ch.non_keyword_origin ? 10 : 0) +
-      (ch.default_opportunity_types.includes('supply_gap') ? 5 : 0);
     return {
       ...ch,
       station_origin: isStationOrigin(ch) ? 'in_site' : 'off_site',
       observed_leads: chCount,
       route_observed_leads: routeCount,
-      priority,
     };
-  }).sort((a, b) => b.priority - a.priority || a.channel_id.localeCompare(b.channel_id));
+  }).sort(compareCoverageTuple);
 
   const selected = [];
   const inSitePool = ranked.filter(ch => ch.station_origin === 'in_site');
   const offSitePool = ranked.filter(ch => ch.station_origin === 'off_site');
-  // Qualitative ordering: cover primary third-party keyword/list/storefront tools first, ensure at least one auxiliary off-site channel when slots >= 2, and cycle if totalSlots exceeds distinct active channels.
-  const orderedDistinct = [...inSitePool, ...offSitePool];
-  if (totalSlots >= 2 && inSitePool.length > 0 && offSitePool.length > 0 && totalSlots <= inSitePool.length) {
-    for (let i = 0; i < totalSlots - 1; i++) selected.push(inSitePool[i]);
-    selected.push(offSitePool[0]);
+  // Cover distinct off-site routes (Direction 4 factory_catalog + Direction 5 social_cross_platform) without starving either or letting off-site exceed primary in-site tools.
+  const distinctOffSiteRepresentatives = [];
+  const seenOffSiteRoutes = new Set();
+  for (const ch of offSitePool) {
+    if (!seenOffSiteRoutes.has(ch.route)) {
+      seenOffSiteRoutes.add(ch.route);
+      distinctOffSiteRepresentatives.push(ch);
+    }
+  }
+  for (const ch of offSitePool) {
+    if (!distinctOffSiteRepresentatives.includes(ch)) distinctOffSiteRepresentatives.push(ch);
+  }
+  const orderedDistinct = [...inSitePool, ...distinctOffSiteRepresentatives];
+  if (totalSlots >= 2 && inSitePool.length > 0 && distinctOffSiteRepresentatives.length > 0 && totalSlots <= orderedDistinct.length) {
+    const maxOffSiteMajorityCap = Math.max(1, Math.floor((totalSlots - 1) / 2));
+    const desiredOffSiteCount = Math.min(
+      distinctOffSiteRepresentatives.length,
+      Math.max(1, seenOffSiteRoutes.size),
+      maxOffSiteMajorityCap,
+    );
+    const desiredInSiteCount = Math.min(inSitePool.length, totalSlots - desiredOffSiteCount);
+    for (let i = 0; i < desiredInSiteCount; i++) selected.push(inSitePool[i]);
+    for (let i = 0; i < totalSlots - selected.length && i < distinctOffSiteRepresentatives.length; i++) {
+      selected.push(distinctOffSiteRepresentatives[i]);
+    }
+    for (let i = desiredInSiteCount; selected.length < totalSlots && i < inSitePool.length; i++) {
+      selected.push(inSitePool[i]);
+    }
   } else if (orderedDistinct.length > 0) {
     for (let i = 0; i < totalSlots; i++) {
       selected.push(orderedDistinct[i % orderedDistinct.length]);

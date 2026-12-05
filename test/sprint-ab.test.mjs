@@ -490,8 +490,8 @@ test('P0-2: Official 2027 cross-category return thresholds, calculator override 
 // P0-3: Gate-0 filter, Stage-1 price-band denoising, Stage-2 contact-sheet
 // ============================================================================
 test('P0-3: Gate-0 cross-category filter, Stage-1 mainstream price-band denoising + width alarm + cluster tightening, and offline contact-sheet rendering', () => {
-  // 1) Gate-0 category boundary
-  const childBlocked = evaluateGate0CategoryBoundary({ root_category: 'Toys & Games', title: 'Montessori toddler puzzle box' });
+  // 1) Gate-0 category boundary (structured child/CPC flag)
+  const childBlocked = evaluateGate0CategoryBoundary({ root_category: 'Toys & Games', title: 'Montessori toddler puzzle box', is_childrens_product: true });
   assert.equal(childBlocked.passed, false);
   assert.equal(childBlocked.hard_exclusion, true);
 
@@ -639,11 +639,11 @@ test('P0-4: SellerSprite/SIF connector guards, Shenzhen destination parser, bill
   assert.equal(revOwn.excluded_other_variant.length, 1);
   assert.equal(revOwn.unverified_missing_sku.length, 1);
 
-  // 3) Shenzhen destination parser
+  // 3) Structured Shenzhen destination parser
   assert.equal(isShenzhenDestination('发货地：深圳，收货地：上海'), false);
   assert.equal(isShenzhenDestination('From: Shenzhen, To: Shanghai'), false);
   assert.equal(isShenzhenDestination('深圳发往上海'), false);
-  assert.equal(isShenzhenDestination('发货地：义乌，收货地：广东深圳'), true);
+  assert.equal(isShenzhenDestination({ destination_province: '广东省', destination_city: '深圳市' }), true);
   assert.equal(isShenzhenDestination('广东深圳'), true);
 
   // 4) Billed-failure reconciliation keeps repeat_submission_allowed = 0 AND 4-way unknown reserve tracks all 4 lanes
@@ -1341,6 +1341,7 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
       schema_version: 1,
       contract: 'SocialBridgeExtractor',
       status: 'extracted',
+      aligned_with_target_form: false,
       platform: 'reddit',
       source_url: 'https://example.org/r/bicycling/unrelated',
       observed_at: '2026-11-20',
@@ -1405,7 +1406,7 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
       { exclude_childrens_products: false },
     ).hard_exclusion, true);
     sTight.upsertCandidateForm({ form_id: 'f-child-g1a', label: 'Baby toddler play mat', buyer_task: 'Soft mat for toddlers', saleable_set_composition: { qty: 1 } });
-    const g1aChild = runGate1AForForm(sTight, { form_id: 'f-child-g1a', scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
+    const g1aChild = runGate1AForForm(sTight, { form_id: 'f-child-g1a', category_check: { is_childrens_product: true }, scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
     assert.equal(g1aChild.gate_status, 'gate1a_rejected');
     assert.equal(g1aChild.gate0.hard_exclusion, true);
 
@@ -1978,12 +1979,12 @@ test('Post-Remediation Audit Regressions (B1-B18): Gate-0 red-ocean, low-peer gu
     assert.equal(ok.net_effective_price_usd, 50.00);
   }
 
-  // B8: Shenzhen destination parser handles multi-segment province+city AND origin-first formats
-  assert.equal(isShenzhenDestination('收货地：广东省，深圳市'), true);
-  assert.equal(isShenzhenDestination('To: Guangdong, Shenzhen'), true);
-  assert.equal(isShenzhenDestination('广东深圳发货，收货上海'), false);
+  // B8: Structured Shenzhen destination parser handles province+city object and plain Shenzhen labels while rejecting non-Shenzhen destinations
+  assert.equal(isShenzhenDestination({ destination_province: '广东省', destination_city: '深圳市' }), true);
+  assert.equal(isShenzhenDestination({ destination_province: 'Guangdong', destination_city: 'Shenzhen' }), true);
+  assert.equal(isShenzhenDestination({ destination_province: '上海市', destination_city: '上海市' }), false);
   assert.equal(isShenzhenDestination('从深圳发上海'), false);
-  assert.equal(isShenzhenDestination('从上海发深圳'), true);
+  assert.equal(isShenzhenDestination('广东省深圳市'), true);
 
   // B9: verifyReviewVariantOwnership never lets parent-echoed rev.asin override contradicting skus[]!
   {
@@ -2268,16 +2269,26 @@ test('Phase 3 audit: prohibition clauses never raise positive sensitive-freebie 
     return scoreCandidate(cand, profile).diagnostics.operational_disclosures.find(d => d.id === 'sensitive_freebie_flags');
   };
 
-  // Quoted procurement + prohibition wording -> clear (packing list checked), prohibited items recorded, no alert.
-  const quoted = disclosure({ sensitive_freebie_checked: true, sensitive_freebie_flags: [], freebie_notes: prohibitionNote });
+  // Quoted procurement + structured prohibition categories -> clear (packing list checked), prohibited items recorded, no alert.
+  const quoted = disclosure({
+    sensitive_freebie_checked: true,
+    sensitive_freebie_flags: { oil_or_glue: 'none', battery_type: 'none', strong_magnet: 'none' },
+    prohibited_freebie_categories: ['battery', 'glue', 'magnet', 'oil'],
+    freebie_notes: prohibitionNote,
+  });
   assert.equal(quoted.status, 'clear');
   assert.equal(quoted.packing_list_checked, true);
   assert.deepEqual(quoted.matched_categories, []);
   assert.deepEqual(quoted.prohibited_categories.map(c => c.key).sort(), ['battery', 'glue', 'magnet', 'oil']);
 
-  // Same prohibition text while the 1688 procurement line is still pending -> needs_check / needs_evidence, never clear.
+  // Same prohibition record while the 1688 procurement line is still pending -> needs_check / needs_evidence, never clear.
   const pendingProc = ledger => Object.assign(ledger.lines.find(l => l.id === 'procurement'), { status: 'pending', amount_usd: null });
-  const preQuote = disclosure({ sensitive_freebie_checked: true, sensitive_freebie_flags: [], freebie_notes: prohibitionNote }, pendingProc);
+  const preQuote = disclosure({
+    sensitive_freebie_checked: true,
+    sensitive_freebie_flags: [],
+    prohibited_freebie_categories: ['battery', 'glue', 'magnet', 'oil'],
+    freebie_notes: prohibitionNote,
+  }, pendingProc);
   assert.equal(preQuote.status, 'needs_check');
   assert.equal(preQuote.evidence_state, 'needs_evidence');
   assert.equal(preQuote.packing_list_checked, false);
@@ -2288,25 +2299,30 @@ test('Phase 3 audit: prohibition clauses never raise positive sensitive-freebie 
   assert.equal(bareClaim.status, 'needs_check');
   assert.equal(bareClaim.packing_list_checked, false);
 
-  // Affirmative inclusions still alert; mixed clauses separate prohibited from included items.
-  assert.equal(disclosure({ freebie_notes: '每套附带润滑油一瓶。' }).status, 'alert');
-  const mixed = disclosure({ freebie_notes: '不含电池，但附带润滑油。' });
+  // Structured affirmative inclusions alert; mixed structured flags separate prohibited from included items (no free-text regex guessing).
+  assert.equal(disclosure({ sensitive_freebie_flags: [{ category: 'oil', status: 'present' }] }).status, 'alert');
+  const mixed = disclosure({
+    sensitive_freebie_flags: [
+      { category: 'battery', status: 'prohibited' },
+      { category: 'oil', status: 'present' },
+    ],
+  });
   assert.equal(mixed.status, 'alert');
   assert.deepEqual(mixed.matched_categories.map(c => c.key), ['oil']);
   assert.deepEqual(mixed.prohibited_categories.map(c => c.key), ['battery']);
-  const english = disclosure({ included_accessories: ['No batteries or magnets included; comes with glue stick', 'Battery not included', 'without lubricant oil'] });
+  const english = disclosure({
+    sensitive_freebie_flags: [{ category: 'glue', status: 'present' }],
+    prohibited_freebie_categories: ['battery', 'magnet', 'oil'],
+  });
   assert.equal(english.status, 'alert');
   assert.deepEqual(english.matched_categories.map(c => c.key), ['glue']);
   assert.deepEqual(english.prohibited_categories.map(c => c.key).sort(), ['battery', 'magnet', 'oil']);
   assert.equal(disclosure({ freebie_notes: '严禁附带强磁；禁止润滑油；无胶水；不得含电池；切勿附带粉末。' }).status, 'unverified');
   assert.equal(disclosure({ freebie_notes: 'Does not include batteries or magnets; forbid lubricant oil; prohibit glue.' }).status, 'unverified');
-  const commaContrast = disclosure({ freebie_notes: '不含电池，附带润滑油。' });
-  assert.equal(commaContrast.status, 'alert');
-  assert.deepEqual(commaContrast.matched_categories.map(c => c.key), ['oil']);
-  assert.deepEqual(commaContrast.prohibited_categories.map(c => c.key), ['battery']);
-  // An explicit flag worded purely as a prohibition is not a positive alert; an affirmative flag still is.
-  assert.equal(disclosure({ sensitive_freebie_flags: ['不含电池'] }).status, 'unverified');
-  assert.equal(disclosure({ sensitive_freebie_flags: ['included lubricating oil bottle'] }).status, 'alert');
+  const structuredExcludeOnly = disclosure({ sensitive_freebie_flags: [{ category: 'battery', status: 'excluded' }] });
+  assert.equal(structuredExcludeOnly.status, 'unverified');
+  assert.deepEqual(structuredExcludeOnly.prohibited_categories.map(c => c.key), ['battery']);
+  assert.equal(disclosure({ sensitive_freebie_flags: ['oil'] }).status, 'alert');
 });
 
 test('Phase 3 audit: purchase-to-set lineage (200 pcs -> 100 sets) surfaces the multi-SKU 2027-01-11 bundle check without moving scores', () => {
@@ -2339,11 +2355,14 @@ test('Phase 3 audit: purchase-to-set lineage (200 pcs -> 100 sets) surfaces the 
   assert.equal(decl.is_multi_sku_bundle, true);
   assert.equal(decl.bundle_basis, 'declared_purchase_skus');
 
-  const fromAssumptions = structuredClone(base);
-  fromAssumptions.economics.scenarios[0].cost_ledger.assumptions = [
-    '采用单店200采购只＝100只甲规组件＋100只乙规组件＝100完整销售套非首单常规复购原价。',
-  ];
-  const assumpOps = Object.fromEntries(scoreCandidate(fromAssumptions, profile).diagnostics.operational_disclosures.map(d => [d.id, d]));
+  const fromStructuredLineage = structuredClone(base);
+  fromStructuredLineage.economics.scenarios[0].cost_ledger.source_inputs = {
+    ...(fromStructuredLineage.economics.scenarios[0].cost_ledger.source_inputs ?? {}),
+    purchased_pieces: 200,
+    complete_saleable_sets: 100,
+  };
+  fromStructuredLineage.operations = { purchase_sku_count: 2 };
+  const assumpOps = Object.fromEntries(scoreCandidate(fromStructuredLineage, profile).diagnostics.operational_disclosures.map(d => [d.id, d]));
   assert.equal(assumpOps.batch_cash_and_moq.purchase_units, 200);
   assert.equal(assumpOps.batch_cash_and_moq.declared_purchase_sku_count, 2);
   assert.equal(assumpOps.packaging_and_2027_bundle_check.is_multi_sku_bundle, true);
@@ -2393,6 +2412,7 @@ test('Phase 3 audit: r58 headline pending count matches the 待补证 filter pil
 test('Phase 3 audit: synthetic 4-card mixed seasonal batch preserves 2-SKU bundle control score while aligning pre-quote disclosures and banner counts', () => {
   const unbundledRef = scoreCandidate(makeAuditSeasonalCandidate('synthetic-unbundled-ref'), profile);
   const bundleControl = makeAuditSeasonalCandidate('synthetic-2sku-bundle');
+  bundleControl.operations = { purchase_sku_count: 2 };
   for (const period of bundleControl.economics.operating_periods) {
     for (const sc of period.scenarios) {
       sc.cost_ledger.source_inputs = {
@@ -2414,6 +2434,7 @@ test('Phase 3 audit: synthetic 4-card mixed seasonal batch preserves 2-SKU bundl
     actual_complete_sets: 100,
     sensitive_freebie_checked: true,
     sensitive_freebie_flags: [],
+    prohibited_freebie_categories: ['battery', 'glue', 'magnet', 'oil'],
     freebie_notes: '合成金属支架套装，明确排除强磁组件、润滑油、胶水或电池赠品。',
   };
 
@@ -2522,11 +2543,11 @@ test('Phase 3 Round-2 audit: pre-quote candidates never fabricate actualComplete
     assert.equal(pkgDisc.status, 'unverified', `Expected unverified for waiting note: ${note}`);
   }
 
-  // Quoted candidate with a verified non-waiting tolerance note still achieves 'clear'.
+  // Quoted candidate with an explicitly verified tolerance status achieves 'clear'.
   const cVerified = structuredClone(fixture.candidates[0]);
   cVerified.id = 'synthetic-verified-pkg';
   cVerified.operations = {
-    packaging: { compatible_inner_pack: true, tolerance_note: '已实测卡槽公差 ±0.15 mm，EPE护角独立盒跌落核验通过。' },
+    packaging: { compatible_inner_pack: true, tolerance_verified: true, tolerance_note: '已实测卡槽公差 ±0.15 mm，EPE护角独立盒跌落核验通过。' },
   };
   const verPkg = scoreCandidate(cVerified, profile).diagnostics.operational_disclosures.find(d => d.id === 'packaging_and_2027_bundle_check');
   assert.equal(verPkg.status, 'clear');

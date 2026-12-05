@@ -3,6 +3,7 @@
  * Replaces duplicate hand-rolled schema walkers in codex-runner.mjs, receipt-verifier.mjs, and client.mjs.
  */
 import { canonicalJson, isPlainObject } from './objects.mjs';
+import { toBigRat } from './rational.mjs';
 
 export const SUPPORTED_JSON_SCHEMA_KEYWORDS = new Set([
   '$schema',
@@ -274,9 +275,10 @@ export function validateJsonAgainstStrictSchema(
     if (typeof schemaNode.exclusiveMaximum === 'number' && value >= schemaNode.exclusiveMaximum) {
       throw new TypeError(`${path} number (${value}) must be < exclusiveMaximum (${schemaNode.exclusiveMaximum}).`);
     }
-    if (typeof schemaNode.multipleOf === 'number' && schemaNode.multipleOf > 0) {
-      const quotient = value / schemaNode.multipleOf;
-      if (Math.abs(quotient - Math.round(quotient)) > 1e-12) {
+    if (typeof schemaNode.multipleOf === 'number' && Number.isFinite(schemaNode.multipleOf) && schemaNode.multipleOf > 0) {
+      const valueRat = toBigRat(value);
+      const stepRat = toBigRat(schemaNode.multipleOf);
+      if ((valueRat.n * stepRat.d) % (valueRat.d * stepRat.n) !== 0n) {
         throw new TypeError(`${path} number (${value}) is not a multipleOf (${schemaNode.multipleOf}).`);
       }
     }

@@ -1297,26 +1297,32 @@ function extractResponsesContent(sanitizedRaw, { expectsJsonObject = false, json
 
   for (const item of outputArr) {
     if (!item || typeof item !== 'object') continue;
-    if (item.type === 'error' || (item.error !== null && item.error !== undefined)) {
-      hasInnerError = true;
-      continue;
-    }
-    if (item.status === 'failed' || item.status === 'cancelled') {
-      hasInnerError = true;
-    }
     if (item.type === 'web_search_call' || item.type === 'web_search') {
       const isCompletedSearch = item.status === undefined || item.status === null || item.status === 'completed';
       const isCapHaltedSearch =
         item.status === 'searching' &&
         sanitizedRaw?.status === 'completed' &&
         (item.incomplete_details === null || item.incomplete_details === undefined);
-      if (!isCompletedSearch && !isCapHaltedSearch && item.status !== 'failed' && item.status !== 'cancelled') {
+      const isIntermediateSearchFailure =
+        item.status === 'failed' ||
+        item.status === 'cancelled' ||
+        (item.error !== null && item.error !== undefined);
+      if (isIntermediateSearchFailure && sanitizedRaw?.status !== 'completed') {
+        hasInnerError = true;
+      } else if (!isCompletedSearch && !isCapHaltedSearch && !isIntermediateSearchFailure) {
         hasInnerIncomplete = true;
       }
       if (item.incomplete_details !== null && item.incomplete_details !== undefined) {
         hasInnerIncomplete = true;
       }
       continue;
+    }
+    if (item.type === 'error' || (item.error !== null && item.error !== undefined)) {
+      hasInnerError = true;
+      continue;
+    }
+    if (item.status === 'failed' || item.status === 'cancelled') {
+      hasInnerError = true;
     }
     if (
       (item.status !== undefined && item.status !== null && item.status !== 'completed') ||
@@ -3212,6 +3218,131 @@ export class OpenAiClient {
       raw_response: rawResponse,
       ...(settled ? { already_settled: true } : {}),
     };
+  }
+
+  async recoverWorkflowBatchLine(batchAttempt, customId, request, policy = {}) {
+    const eff = this._resolveEffectivePolicy(policy);
+    const ledger = this._requireBillableLedger(eff);
+    const row = typeof batchAttempt === 'string'
+      ? ledger.getAttemptById(batchAttempt, { accountScope: eff.accountScope })
+      : ledger.getAttemptById(batchAttempt?.attempt_id, { accountScope: eff.accountScope });
+    if (!row || row.endpoint !== '/v1/batches') {
+      throw new OpenAiValidationError('recoverWorkflowBatchLine requires a recorded /v1/batches attempt.');
+    }
+    const cleanCustomId = typeof customId === 'string' ? customId.trim() : '';
+    if (!cleanCustomId) {
+      throw new OpenAiValidationError('recoverWorkflowBatchLine requires a nonempty customId.');
+    }
+    const { apiKey, credentialFingerprintSha256 } = this._resolveApiKeyAndFingerprint(eff);
+    this._assertBoundAttemptConnection(row, eff, credentialFingerprintSha256);
+
+    const manifest = row.batch_manifest ?? null;
+    const lineSpec = manifest?.line_specs?.[cleanCustomId] ?? null;
+    const buildEnvelopeFromLine = (entry) => {
+      if (!entry || entry.status !== 'completed' || !entry.body || typeof entry.body !== 'object') {
+        return {
+          ok: false,
+          usable: false,
+          status: row.status === 'completed' ? 'failed_known' : row.status,
+          content_status: entry?.content_status ?? 'invalid',
+          attempt_id: row.attempt_id,
+          logical_request_id: lineSpec?.workflow_context?.logical_request_id ?? row.logical_request_id,
+          provider_response_id: entry?.body?.id ?? row.provider_response_id,
+          batch_id: row.provider_response_id,
+          batch_custom_id: cleanCustomId,
+          usage_cost_micros: 0,
+          reused_from_ledger: true,
+        };
+      }
+      const body = entry.body;
+      const extracted = extractResponsesContent(body, {
+        expectsJsonObject: Boolean(lineSpec?.expects_json_object ?? request?.text?.format?.type === 'json_schema'),
+        jsonSchema: lineSpec?.schema_json ?? request?.text?.format?.schema ?? null,
+      });
+      const contentStatus = entry.content_status ?? extracted.contentStatus;
+      const usable = contentStatus === 'usable';
+      return {
+        ok: usable,
+        usable,
+        status: 'completed',
+        response_status: body.status ?? 'completed',
+        content_status: contentStatus,
+        attempt_id: row.attempt_id,
+        logical_request_id: lineSpec?.workflow_context?.logical_request_id ?? row.logical_request_id,
+        provider_response_id: body.id ?? row.provider_response_id,
+        batch_id: row.provider_response_id,
+        batch_custom_id: cleanCustomId,
+        model: body.model ?? lineSpec?.model ?? request?.model ?? 'gpt-6.1-terra',
+        output: body.output ?? [],
+        output_text: entry.output_text ?? extracted.outputText,
+        refusal: entry.refusal ?? extracted.refusal,
+        refusals: extracted.refusals,
+        incomplete_details: body.incomplete_details ?? null,
+        web_search_calls: extracted.webSearchCalls,
+        usage: body.usage ?? null,
+        usage_cost_micros: 0,
+        reused_from_ledger: true,
+        raw_response: body,
+      };
+    };
+
+    const savedPayload = ledger.getVerifiedPrivatePayload(row.attempt_id, 'batch_output', {
+      accountScope: eff.accountScope,
+    });
+    if (
+      savedPayload &&
+      (!manifest?.accepted_output_sha256 || savedPayload.raw_sha256 === manifest.accepted_output_sha256)
+    ) {
+      const parsedCached = parseBatchOutputJsonl(savedPayload.raw_bytes.toString('utf8'), {
+        requireWorkflowContext: false,
+        allowAstraApi: eff.allowAstraApi,
+        lineModels: manifest?.line_models ?? null,
+        lineSpecs: manifest?.line_specs ?? null,
+        expectedEndpoint: manifest?.endpoint ?? '/v1/responses',
+        literalSecret: apiKey,
+      });
+      if (Object.hasOwn(parsedCached.by_custom_id, cleanCustomId)) {
+        return buildEnvelopeFromLine(parsedCached.by_custom_id[cleanCustomId]);
+      }
+    }
+
+    if (!row.provider_response_id) {
+      return {
+        ok: false,
+        usable: false,
+        status: 'pending_recovery',
+        fenced: true,
+        attempt_id: row.attempt_id,
+        logical_request_id: lineSpec?.workflow_context?.logical_request_id ?? row.logical_request_id,
+        provider_response_id: null,
+        batch_custom_id: cleanCustomId,
+        reason: 'missing_provider_response_id',
+      };
+    }
+
+    const retrieved = await this.retrieveBatch(row.provider_response_id, {
+      ...policy,
+      attemptId: row.attempt_id,
+      downloadOutput: true,
+    });
+    const lineEntry =
+      retrieved.parsed_output?.by_custom_id?.[cleanCustomId] ??
+      retrieved.parsed_error?.by_custom_id?.[cleanCustomId] ??
+      null;
+    if (!lineEntry && (retrieved.fenced || retrieved.status === 'pending_recovery' || retrieved.status === 'in_progress')) {
+      return {
+        ok: false,
+        usable: false,
+        status: retrieved.status ?? 'pending_recovery',
+        fenced: Boolean(retrieved.fenced),
+        attempt_id: row.attempt_id,
+        logical_request_id: lineSpec?.workflow_context?.logical_request_id ?? row.logical_request_id,
+        provider_response_id: row.provider_response_id,
+        batch_id: row.provider_response_id,
+        batch_custom_id: cleanCustomId,
+      };
+    }
+    return buildEnvelopeFromLine(lineEntry);
   }
 
   replayWorkflowReceipt(attemptId, request, policy = {}) {
@@ -5185,6 +5316,15 @@ export class OpenAiClient {
             throw new OpenAiBudgetError(
               `Settled Batch "${safeId}" redownloaded output SHA-256 (${outputSha256}) does not match accepted_output_sha256 (${manifest.accepted_output_sha256}).`,
               { code: 'BATCH_OUTPUT_DIGEST_MISMATCH' },
+            );
+          }
+
+          if (boundAttempt && !eff.ledger.readOnly) {
+            eff.ledger.savePrivatePayload(
+              boundAttempt.attempt_id,
+              'batch_output',
+              Buffer.from(downloadedOut.jsonlText, 'utf8'),
+              { literalSecret: apiKey },
             );
           }
 

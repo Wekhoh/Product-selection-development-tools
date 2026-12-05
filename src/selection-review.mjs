@@ -21,7 +21,9 @@ const STEP5_FIELDS = {
   'factory-inquiry-1688': 'factory_inquiry_1688',
 };
 
-export function readCardStep5Receipts(packets, form, baseDir, { store, receiptLedger = store, publicDesignPatents, sources } = {}) {
+export function readCardStep5Receipts(packets, form, baseDir, {
+  store, receiptLedger = store, publicDesignPatents, sources, currentScore = null,
+} = {}) {
   const facts = new Map();
   const records = [];
   const read = (task, packet, sourceDir, stored = null) => {
@@ -30,6 +32,10 @@ export function readCardStep5Receipts(packets, form, baseDir, { store, receiptLe
     const inputSha = line && sha256Hex(canonicalJson(line.input));
     if (!line || (stored && (line.receipt_sha256 !== stored.receipt_sha256 || inputSha !== stored.input_sha256))) {
       throw new Error('Step 5 缺少当前规格的有效回执：' + task);
+    }
+    if (stored && task === 'factory-inquiry-1688' && currentScore &&
+        line.input.effective_disposition !== undefined && line.input.effective_disposition !== currentScore.effective_disposition) {
+      return;
     }
     let output = line.result.output ?? line.result;
     if (nativeTask === 'review-judge') {
@@ -44,7 +50,8 @@ export function readCardStep5Receipts(packets, form, baseDir, { store, receiptLe
       output = { ...output, patent_legal_status: line.input.patent_legal_status ?? 'unknown', view_gaps: [...viewGaps] };
     }
     const subjectId = task === 'patent-visual-compare' ? output.patent_id + ':' + inputSha : form.form_id;
-    facts.set(task + ':' + subjectId, { task, output, route: line.input.candidate_spec?.route, sha: line.receipt_sha256 });
+    const resolvedRoute = output?.route ?? line.result?.route ?? line.input.candidate_spec?.route ?? null;
+    facts.set(task + ':' + subjectId, { task, output, route: resolvedRoute, sha: line.receipt_sha256 });
     if (!stored) {
       records.push({ task, subject_id: subjectId, input_sha256: inputSha, receipt_sha256: line.receipt_sha256, packet,
         source_dir: Object.keys(packet).some(key => key.endsWith('_file')) ? resolve(sourceDir) : null });
@@ -187,7 +194,12 @@ async function runCardResearchTasks(args) {
   const { form, store, entry, specBaseDir, providers, openaiHooks, claim, journal, reassess } = args;
   const sources = new Set(args.candidate.evidence.filter(row => row.receipt_sha256)
     .flatMap(row => [row.id, row.source, row.receipt_sha256]));
-  const load = packets => readCardStep5Receipts(packets, form, specBaseDir, { store, sources, publicDesignPatents: args.candidate.public_design_patents });
+  const load = (packets, currentState = {}) => readCardStep5Receipts(packets, form, specBaseDir, {
+    store,
+    sources,
+    publicDesignPatents: (currentState.candidate ?? args.candidate).public_design_patents,
+    currentScore: currentState.score ?? args.score ?? null,
+  });
   const dispatch = async (task, input) => {
     const nativeTask = task.split(':')[0];
     const hook = openaiHooks?.workflow ?? {};
@@ -214,7 +226,7 @@ async function runCardResearchTasks(args) {
   if (['excluded', 'deferred'].includes(current.score.queue)) return {};
   if (failure) throw failure.reason;
 
-  const read = load(null);
+  let read = load(null, current);
   const viewGaps = new Set();
   for (const [id, citation] of read.missingPatents) {
     journal.beforeDispatch();
@@ -228,6 +240,7 @@ async function runCardResearchTasks(args) {
     if (['excluded', 'deferred'].includes(current.score.queue) || current.candidate.judgments?.specific_design_rights?.proven_conflict) return {};
   }
   if (viewGaps.size) return { patent_view_gaps: [...viewGaps] };
+  read = load(null, current);
   if (read.missing.includes('factory-inquiry-1688')) {
     const input = researchInput('factory-inquiry-1688', { ...args, ...current });
     if (resolveFactoryInquiryEligibility(input).eligible) await dispatch('factory-inquiry-1688', input);
@@ -242,8 +255,14 @@ export async function dispatchMissingCardStep5({ form, candidate, score, claim, 
   if (step5) return step5({ claim, form, candidate, score, missing_tasks: missing, allow_on_demand_pending: onDemand });
   if (executeTasks) return executeTasks({ form, candidate, score, entry, missing_tasks: missing, allow_on_demand_pending: onDemand });
   if (!onDemand || !missing.includes('factory-inquiry-1688') || inquiryHook?.enabled !== true) return null;
-  const input = { ...entry.factory_inquiry_input, form_id: form.form_id, spec_version: form.spec_version,
-    spec_sha256: form.spec_sha256, product_label: form.label, target_spec: form.buyer_task,
+  const saleableSpec = {
+    buyer_task: form.buyer_task,
+    components: candidate.saleable_set_composition,
+    material: form.grade_or_material,
+    ...entry?.physical_spec,
+  };
+  const input = { ...entry?.factory_inquiry_input, form_id: form.form_id, spec_version: form.spec_version,
+    spec_sha256: form.spec_sha256, product_label: form.label, target_spec: saleableSpec,
     qualification: score.qualification, queue: score.queue, effective_disposition: score.effective_disposition,
     screening: score.screening, sample_check_items: score.sample_check_items ?? [],
     packaging_redesign_shortlist: score.packaging_redesign_shortlist,

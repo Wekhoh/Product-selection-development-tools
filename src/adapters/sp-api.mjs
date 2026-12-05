@@ -40,32 +40,83 @@ const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
 const round2 = v => Number(v.toFixed(2));
 
+export const SP_API_RESTRICTION_CLASSIFICATIONS = Object.freeze([
+  'clear',
+  'competitor_brand_lock_only',
+  'category_or_compliance_approval_gate',
+  'recall_or_safety_freeze',
+  'absolute_product_type_prohibition',
+  'unknown_restriction_needs_review',
+]);
+
 /**
- * Classify SP-API getListingsRestrictions reasons so competitor brand-gating on a peer ASIN
- * is never mistaken for a category ban on a new own-brand white-label listing.
+ * Classify SP-API getListingsRestrictions reasons under `new_new` condition so:
+ *  - Competitor brand-gating (even containing "This brand is prohibited for unauthorized sellers") is NEVER mistaken for a hard category ban;
+ *  - Negated statements ("not prohibited") NEVER trigger a false ban;
+ *  - Non-empty active restrictions NEVER silently fall through to `'clear'`.
  */
-export function classifySpApiRestrictionReasons(reasons = [], { target_is_own_white_label = true } = {}) {
-  const entries = (Array.isArray(reasons) ? reasons : []).filter(r => r && typeof r === 'object');
+export function classifySpApiRestrictionReasons(reasons = [], {
+  target_is_own_white_label = true,
+  restriction_count = null,
+} = {}) {
+  const entries = (Array.isArray(reasons) ? reasons : [])
+    .filter(r => r && typeof r === 'object')
+    .filter(r => !r.conditionType || coversNewListingCondition(r.conditionType));
   let hasBrandGate = false;
   let hasCategoryOrProductApproval = false;
   let hasSingleAsinRecall = false;
   let hardBan = false;
+  let hasUnclassifiedActiveRestriction = false;
 
   for (const r of entries) {
     const m = String(r.message || '').trim();
     const code = String(r.reasonCode || r.code || '').trim().toUpperCase();
-    const isRecallMsg = /\brecalled\b|safety\s+recall/i.test(m);
-    const isBrandMsg = /approval to list in this brand|brand owner contribution/i.test(m);
-    const isHardBanMsg = !isRecallMsg && /prohibited|banned|not permitted for sale/i.test(m);
-    const isCatApprovalMsg = !isBrandMsg && !isRecallMsg && (
-      /approval to list this product|other listing limitations|toys|topical|dietary|medical|hazmat/i.test(m) ||
+    const explicitClassification = String(r.restriction_classification || '').trim();
+    if (SP_API_RESTRICTION_CLASSIFICATIONS.includes(explicitClassification)) {
+      if (explicitClassification === 'absolute_product_type_prohibition') hardBan = true;
+      else if (explicitClassification === 'recall_or_safety_freeze') hasSingleAsinRecall = true;
+      else if (explicitClassification === 'category_or_compliance_approval_gate') hasCategoryOrProductApproval = true;
+      else if (explicitClassification === 'competitor_brand_lock_only') hasBrandGate = true;
+      else if (explicitClassification === 'unknown_restriction_needs_review') hasUnclassifiedActiveRestriction = true;
+      continue;
+    }
+
+    const scrubbedNegations = m.replace(/\b(?:not|non|never|no\s+longer)\s+(?:prohibited|banned|restricted)\b/gi, ' ');
+    const isExplicitlyNegatedClear = /\b(?:not|non|never|no\s+longer)\s+(?:prohibited|banned|restricted)\b/i.test(m) &&
+      !code &&
+      !/\b(?:approval|recalled|limitation)\b/i.test(scrubbedNegations);
+    if (isExplicitlyNegatedClear) continue;
+
+    const isRecallMsg = /\brecalled\b|safety\s+recall|cpsc\s+recall|product\s+recall|safety\s+freeze/i.test(m) || code === 'RECALLED';
+    const isBrandMsg = !isRecallMsg && (
+      /\b(?:approval\s+to\s+list\s+(?:in\s+)?this\s+brand|brand\s+owner\s+contribution|brand\s+approval|brand\s+registry|this\s+brand\s+is\s+(?:prohibited|restricted|gated))\b/i.test(m) ||
+      (/\bthis\s+brand\b/i.test(m) && /\bunauthorized\s+sellers?\b/i.test(m))
+    );
+    const isHardBanMsg = !isRecallMsg && !isBrandMsg && code !== 'APPROVAL_REQUIRED' &&
+      /\b(?:prohibited|banned|not\s+permitted\s+for\s+sale|illegal\s+for\s+sale)\b/i.test(scrubbedNegations);
+    const isCatApprovalMsg = !isBrandMsg && !isRecallMsg && !isHardBanMsg && (
+      /approval\s+to\s+list\s+this\s+product|other\s+listing\s+limitations|category\s+approval|compliance|toys|topical|dietary|medical|hazmat|pesticide/i.test(m) ||
       code === 'NOT_ELIGIBLE' ||
       code === 'APPROVAL_REQUIRED'
     );
+
     if (isRecallMsg) hasSingleAsinRecall = true;
-    if (isBrandMsg) hasBrandGate = true;
-    if (isHardBanMsg) hardBan = true;
-    if (isCatApprovalMsg) hasCategoryOrProductApproval = true;
+    else if (isBrandMsg) hasBrandGate = true;
+    else if (isHardBanMsg) hardBan = true;
+    else if (isCatApprovalMsg) hasCategoryOrProductApproval = true;
+    else hasUnclassifiedActiveRestriction = true;
+  }
+
+  if (
+    !hardBan &&
+    !hasSingleAsinRecall &&
+    !hasCategoryOrProductApproval &&
+    !hasBrandGate &&
+    typeof restriction_count === 'number' &&
+    restriction_count > 0 &&
+    entries.length === 0
+  ) {
+    hasUnclassifiedActiveRestriction = true;
   }
 
   const restrictionScope = hardBan
@@ -76,12 +127,29 @@ export function classifySpApiRestrictionReasons(reasons = [], { target_is_own_wh
         ? 'category_or_product_approval'
         : hasBrandGate
           ? 'competitor_brand_only'
-          : 'clear';
+          : hasUnclassifiedActiveRestriction
+            ? 'unknown_restriction_needs_review'
+            : 'clear';
+
+  const restrictionClassification = hardBan
+    ? 'absolute_product_type_prohibition'
+    : hasSingleAsinRecall
+      ? 'recall_or_safety_freeze'
+      : hasCategoryOrProductApproval
+        ? 'category_or_compliance_approval_gate'
+        : hasBrandGate
+          ? 'competitor_brand_lock_only'
+          : hasUnclassifiedActiveRestriction
+            ? 'unknown_restriction_needs_review'
+            : 'clear';
+
   return {
     hard_category_ban: hardBan,
     has_competitor_brand_gate: hasBrandGate,
     has_category_or_product_approval_note: hasCategoryOrProductApproval,
     has_single_asin_recall_note: hasSingleAsinRecall,
+    ...(hasUnclassifiedActiveRestriction ? { needs_manual_restriction_review: true } : {}),
+    restriction_classification: restrictionClassification,
     restriction_scope: restrictionScope,
     white_label_note: hardBan
       ? 'SP-API 命中禁止销售限制，须确认适用范围后再评估。'
@@ -91,7 +159,9 @@ export function classifySpApiRestrictionReasons(reasons = [], { target_is_own_wh
           ? 'SP-API 竞品 ASIN 限制含「竞品品牌锁（approval to list in this brand）」，对自有白牌新建链接不构成品牌封锁；类目准入按自有 productType 预检核实。'
           : hasCategoryOrProductApproval
             ? 'SP-API 竞品 ASIN 含产品/类目准入或销售限制，须结合自有白牌 productType 预检核实。'
-            : '已按 SP-API 准入原因分类核对。',
+            : hasUnclassifiedActiveRestriction
+              ? 'SP-API 返回非空准入限制但未命中已知品牌锁／类目审批模式，严禁静默按 clear 放行，须人工复核原文。'
+              : '已按 SP-API 准入原因分类核对。',
   };
 }
 
@@ -218,24 +288,27 @@ export function spApiFeeEstimateRows(body, marketplace = 'ATVPDKIKX0DER', curren
   return rows.map(row => row?.FeesEstimateResult ?? row).filter(row => row && typeof row === 'object');
 }
 
-function extractCatalogPackageQuantity(catNode, targetMkt) {
-  const pickPositiveInt = list => {
-    if (!Array.isArray(list)) return null;
-    const matched = list.find(e => !e?.marketplace_id || e.marketplace_id === targetMkt) ?? null;
-    const rawVal = matched?.value ?? matched?.packageQuantity;
-    const n = typeof rawVal === 'number' ? rawVal : (typeof rawVal === 'string' && /^\d+$/.test(rawVal.trim()) ? Number(rawVal.trim()) : NaN);
-    return Number.isSafeInteger(n) && n > 0 ? n : null;
-  };
+function pickCatalogPositiveInt(list, targetMkt) {
+  if (!Array.isArray(list)) return null;
+  const matched = list.find(e => !e?.marketplace_id || e.marketplace_id === targetMkt) ?? null;
+  const rawVal = matched?.value ?? matched?.packageQuantity;
+  const n = typeof rawVal === 'number' ? rawVal : (typeof rawVal === 'string' && /^\d+$/.test(rawVal.trim()) ? Number(rawVal.trim()) : NaN);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function extractCatalogPackageCounts(catNode, targetMkt) {
   const fromSummary = Array.isArray(catNode?.summaries)
     ? (() => {
       const m = catNode.summaries.find(s => !s?.marketplaceId || s.marketplaceId === targetMkt);
       return Number.isSafeInteger(m?.packageQuantity) && m.packageQuantity > 0 ? m.packageQuantity : null;
     })()
     : null;
-  return fromSummary ??
-    pickPositiveInt(catNode?.attributes?.item_package_quantity) ??
-    pickPositiveInt(catNode?.attributes?.number_of_items) ??
-    null;
+  const itemPackageQuantity = fromSummary ?? pickCatalogPositiveInt(catNode?.attributes?.item_package_quantity, targetMkt);
+  const numberOfItems = pickCatalogPositiveInt(catNode?.attributes?.number_of_items, targetMkt);
+  return {
+    item_package_quantity: itemPackageQuantity,
+    number_of_items: numberOfItems,
+  };
 }
 
 // An empty native response covers the requested ASIN only when its request, envelope or caller binds it.
@@ -279,6 +352,7 @@ export function extractSpApiFinalistCalibration({
   sellerSpriteCachedRow = null,
   price_usd = null,
   expected_package_quantity = null,
+  expected_number_of_items = null,
   target_is_own_white_label = true,
   is_apparel = undefined,
   is_shoes = undefined,
@@ -303,6 +377,9 @@ export function extractSpApiFinalistCalibration({
   const expectedPkgQty = Number.isSafeInteger(expected_package_quantity) && expected_package_quantity > 0
     ? expected_package_quantity
     : null;
+  const expectedNumItems = Number.isSafeInteger(expected_number_of_items) && expected_number_of_items > 0
+    ? expected_number_of_items
+    : null;
 
   const catBody = catalogItemRaw ? unwrapMcpEnvelope(catalogItemRaw) : null;
   const feesBody = feesEstimateRaw ? unwrapMcpEnvelope(feesEstimateRaw) : null;
@@ -313,6 +390,8 @@ export function extractSpApiFinalistCalibration({
   let packageCalibrationStatus = catalogItemRaw ? 'incomplete_package_dimensions' : 'missing_catalog_items';
   let missingPackageFields = [];
   let observedPackageQuantity = null;
+  let observedItemPackageQuantity = null;
+  let observedNumberOfItems = null;
   if (catBody && typeof catBody === 'object') {
     const catNodes = collectCatalogItemNodes(catBody);
     const fromListEnvelope = isCatalogListEnvelope(catBody);
@@ -351,7 +430,16 @@ export function extractSpApiFinalistCalibration({
       const attrPkgWt = attrPkgWtArr.find(w => !w?.marketplace_id || w.marketplace_id === targetMkt) ?? null;
       const hasAnyMktRows = dimArr.length > 0 || attrPkgDimArr.length > 0 || attrPkgWtArr.length > 0;
       const hasAnyMatchedMktRow = Boolean(matchedDimRow || attrPkgDim || attrPkgWt);
-      observedPackageQuantity = extractCatalogPackageQuantity(selectedCatNode, targetMkt);
+      const pkgCounts = extractCatalogPackageCounts(selectedCatNode, targetMkt);
+      observedItemPackageQuantity = pkgCounts.item_package_quantity;
+      observedNumberOfItems = pkgCounts.number_of_items;
+      // Keep outer retail package quantity distinct from inner `number_of_items` (e.g. 1 retail box of 12 hooks).
+      // Only fall back to `number_of_items` when `item_package_quantity` is absent AND `expected_number_of_items` was not separately specified.
+      observedPackageQuantity = observedItemPackageQuantity !== null
+        ? observedItemPackageQuantity
+        : (expectedNumItems !== null && expectedPkgQty === 1 && observedNumberOfItems === expectedNumItems
+          ? 1
+          : observedNumberOfItems);
 
       if (hasAnyMktRows && !hasAnyMatchedMktRow) {
         packageCalibrationStatus = 'marketplace_mismatch';
@@ -365,7 +453,8 @@ export function extractSpApiFinalistCalibration({
         if (heightIn === null) missingPackageFields.push('height');
         if (weightLb === null) missingPackageFields.push('weight');
         if (missingPackageFields.length === 0) {
-          if (expectedPkgQty !== null && observedPackageQuantity !== null && observedPackageQuantity !== expectedPkgQty) {
+          const innerCountMismatch = expectedNumItems !== null && observedNumberOfItems !== null && observedNumberOfItems !== expectedNumItems;
+          if ((expectedPkgQty !== null && observedPackageQuantity !== null && observedPackageQuantity !== expectedPkgQty) || innerCountMismatch) {
             packageCalibrationStatus = 'saleable_unit_mismatch';
           } else if (expectedPkgQty !== null && observedPackageQuantity === null) {
             packageCalibrationStatus = 'unverified_package_quantity';
@@ -378,6 +467,8 @@ export function extractSpApiFinalistCalibration({
               height_in: heightIn,
               unit_weight_lb: weightLb,
               ...(observedPackageQuantity !== null ? { package_quantity: observedPackageQuantity } : {}),
+              ...(observedItemPackageQuantity !== null ? { item_package_quantity: observedItemPackageQuantity } : {}),
+              ...(observedNumberOfItems !== null ? { number_of_items: observedNumberOfItems } : {}),
               marketplace_id: targetMkt,
               is_sp_api_official: true,
               source: 'sp_api_catalog_items',
@@ -542,7 +633,10 @@ export function extractSpApiFinalistCalibration({
       const allReasons = match.rows.flatMap(r => Array.isArray(r?.reasons) ? r.reasons : []);
       restrictions = {
         restriction_count: match.rows.length,
-        ...classifySpApiRestrictionReasons(allReasons, { target_is_own_white_label }),
+        ...classifySpApiRestrictionReasons(allReasons, {
+          target_is_own_white_label,
+          restriction_count: match.rows.length,
+        }),
       };
     }
   }
@@ -550,10 +644,11 @@ export function extractSpApiFinalistCalibration({
   const calDefaultEvalPrice = finite(feeCalibration?.total_price_usd) && feeCalibration.total_price_usd > 0
     ? feeCalibration.total_price_usd
     : feeCalibration?.listing_price_usd;
+  // Never silently fabricate `$39.99` when neither `price_usd` nor `feesEstimateRaw` supplies an observed price!
   const evalPrice = finite(price_usd) && price_usd > 0
     ? price_usd
-    : (finite(calDefaultEvalPrice) && calDefaultEvalPrice > 0 ? calDefaultEvalPrice : 39.99);
-  const local2027 = officialPkg
+    : (finite(calDefaultEvalPrice) && calDefaultEvalPrice > 0 ? calDefaultEvalPrice : null);
+  const local2027 = officialPkg && evalPrice !== null
     ? lookupUnifiedFulfillmentFee2027({
       pkg: officialPkg,
       price_usd: evalPrice,
@@ -579,34 +674,38 @@ export function extractSpApiFinalistCalibration({
       height_cm: sellerSpriteCachedRow.height_cm,
       unit_weight_kg: sellerSpriteCachedRow.unit_weight_kg ?? sellerSpriteCachedRow.weight_kg,
     };
+    const officialTier = classifySizeTier2027(officialPkg);
     const ssTier = classifySizeTier2027(ssPkg);
     if (ssTier.status === 'verified') {
-      const ssFul2027 = lookupUnifiedFulfillmentFee2027({
-        pkg: ssPkg,
-        price_usd: evalPrice,
-        sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
-        is_apparel,
-        is_shoes,
-        is_apparel_or_shoes,
-        is_dangerous_goods,
-        is_sipp,
-        fee_category,
-      });
+      const ssFul2027 = evalPrice !== null
+        ? lookupUnifiedFulfillmentFee2027({
+          pkg: ssPkg,
+          price_usd: evalPrice,
+          sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
+          is_apparel,
+          is_shoes,
+          is_apparel_or_shoes,
+          is_dangerous_goods,
+          is_sipp,
+          fee_category,
+        })
+        : null;
+      const officialTierName = local2027?.size_tier ?? (officialTier.status === 'verified' ? officialTier.size_tier : null);
       const weightDeltaLb = Number((officialPkg.unit_weight_lb - ssTier.unit_weight_lb).toFixed(4));
-      const fbaDeltaUsd = (local2027?.status === 'verified' && ssFul2027.status === 'verified')
+      const fbaDeltaUsd = (local2027?.status === 'verified' && ssFul2027?.status === 'verified')
         ? Number((local2027.total_usd - ssFul2027.total_usd).toFixed(4))
         : null;
       staleCacheAudit = {
         stale_sellersprite_cache_corrected:
           Math.abs(weightDeltaLb) >= 0.05 ||
-          ssTier.size_tier !== local2027?.size_tier ||
+          ssTier.size_tier !== officialTierName ||
           (fbaDeltaUsd !== null && Math.abs(fbaDeltaUsd) >= 0.05),
         sellersprite_cached_size_tier: ssTier.size_tier,
-        sp_api_official_size_tier: local2027?.size_tier ?? null,
+        sp_api_official_size_tier: officialTierName,
         sellersprite_cached_weight_lb: ssTier.unit_weight_lb,
         sp_api_official_weight_lb: officialPkg.unit_weight_lb,
         weight_delta_lb: weightDeltaLb,
-        sellersprite_cached_fba_2027_usd: ssFul2027.status === 'verified' ? ssFul2027.total_usd : null,
+        sellersprite_cached_fba_2027_usd: ssFul2027?.status === 'verified' ? ssFul2027.total_usd : null,
         sp_api_official_fba_2027_usd: local2027?.status === 'verified' ? local2027.total_usd : null,
         fba_2027_delta_usd: fbaDeltaUsd,
       };
@@ -624,9 +723,13 @@ export function extractSpApiFinalistCalibration({
     package_calibration_status: packageCalibrationStatus,
     ...(missingPackageFields.length > 0 ? { missing_package_fields: missingPackageFields } : {}),
     ...(observedPackageQuantity !== null ? { observed_package_quantity: observedPackageQuantity } : {}),
+    ...(observedItemPackageQuantity !== null ? { observed_item_package_quantity: observedItemPackageQuantity } : {}),
+    ...(observedNumberOfItems !== null ? { observed_number_of_items: observedNumberOfItems } : {}),
     ...(expectedPkgQty !== null ? { expected_package_quantity: expectedPkgQty } : {}),
+    ...(expectedNumItems !== null ? { expected_number_of_items: expectedNumItems } : {}),
     official_pkg: officialPkg,
     local_2027_off_peak_fulfillment: local2027?.status === 'verified' ? local2027 : null,
+    ...(officialPkg && evalPrice === null ? { local_2027_fulfillment_status: 'missing_price_usd' } : {}),
     fee_calibration: feeCalibration,
     ...(referralObservations.length ? { referral_observations: referralObservations } : {}),
     ...(feeCalibrationStatus ? { fee_calibration_status: feeCalibrationStatus } : {}),

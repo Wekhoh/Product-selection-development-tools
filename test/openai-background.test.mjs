@@ -248,7 +248,7 @@ test('uncapped Responses and Batch reserve configurable estimates while sending 
   const rights = buildWorkflowTaskRequest('gate2_rights_prescreen', input);
   assert.equal(rights.max_output_tokens, 65_536);
   assert.equal(Object.hasOwn(rights, 'max_tool_calls'), false);
-  assert.match(rights.input[0].content[0].text, /2–3 distinct search angles.*no_public_hit_observed.*needs_verification/s);
+  assert.match(rights.input[0].content[0].text, /no_public_hit_observed.*2–3 distinct search angles.*needs_verification/s);
   assert.equal(buildWorkflowTaskRequest('rights-prescreen', input, { maxToolCalls: 9 }).max_tool_calls, 9);
 });
 

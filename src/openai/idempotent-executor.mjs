@@ -89,29 +89,167 @@ export function legacyLunaTriageId({ accountScope = 'openai-default', candidates
     sheetBytes.length ? sha256Hex(sheetBytes[0]) : null, detail, input.gate0_options ?? {}]));
 }
 
-export function findWorkflowAttempt({ ledger, accountScope, task, input, request, legacyIds = [], recoveryAttemptId }) {
+export function workflowCandidateRequestIds({
+  task,
+  input,
+  request,
+  archivedRequests = [],
+  legacyIds = [],
+  accountScope = 'openai-default',
+}) {
   const logicalRequestId = workflowLogicalRequestId(task, input, request, accountScope);
-  const knownIds = [logicalRequestId];
-  if (legacyIds.length && legacyWireBindsWorkflow(input, request)) knownIds.push(...legacyIds);
-  knownIds.push(...legacyResponseRequestIds(task, input, request, accountScope));
-  if (recoveryAttemptId) {
-    const prior = ledger.getAttemptById(recoveryAttemptId, { accountScope });
-    if (!prior || !knownIds.includes(prior.logical_request_id)) throw new TypeError('原请求与此任务输入不匹配，无法恢复。');
-    return { logicalRequestId, prior };
+  const seen = new Set();
+  const entries = [];
+  const pushEntry = (id, boundRequest, isArchived) => {
+    if (typeof id !== 'string' || !id.trim() || seen.has(id)) return;
+    seen.add(id);
+    entries.push({ id, request: boundRequest, isArchived });
+  };
+
+  pushEntry(logicalRequestId, request, false);
+
+  const resolvedArchived = [];
+  for (const candidate of archivedRequests ?? []) {
+    let archReq = null;
+    try {
+      archReq = typeof candidate === 'function' ? candidate(input) : candidate;
+    } catch {
+      archReq = null;
+    }
+    if (archReq && typeof archReq === 'object') {
+      resolvedArchived.push(archReq);
+      pushEntry(workflowLogicalRequestId(task, input, archReq, accountScope), archReq, true);
+      for (const legId of legacyResponseRequestIds(task, input, archReq, accountScope)) {
+        pushEntry(legId, archReq, true);
+      }
+    }
   }
-  for (const id of knownIds) {
-    const prior = ledger.getAttemptByLogicalId(id, { accountScope });
-    if (prior) return { logicalRequestId, prior };
+
+  if (Array.isArray(legacyIds) && legacyIds.length > 0) {
+    const fallbackArchRequest = resolvedArchived[0] ?? request;
+    for (const item of legacyIds) {
+      if (!item) continue;
+      if (typeof item === 'object' && typeof item.id === 'string') {
+        const itemReq = item.request ?? fallbackArchRequest;
+        if (Array.isArray(itemReq?.questions) || legacyWireBindsWorkflow(input, itemReq)) {
+          pushEntry(item.id, itemReq, true);
+        }
+      } else if (typeof item === 'string') {
+        if (Array.isArray(fallbackArchRequest?.questions) || legacyWireBindsWorkflow(input, fallbackArchRequest)) {
+          pushEntry(item, fallbackArchRequest, resolvedArchived.length > 0);
+        }
+      }
+    }
   }
-  return { logicalRequestId, prior: null };
+
+  for (const legId of legacyResponseRequestIds(task, input, request, accountScope)) {
+    pushEntry(legId, request, false);
+  }
+
+  return {
+    logicalRequestId,
+    entries,
+    knownIds: entries.map(entry => entry.id),
+  };
 }
 
-function existingOutcome(row, client, request, policy) {
+export function findWorkflowAttempt({
+  ledger,
+  accountScope,
+  task,
+  input,
+  request,
+  archivedRequests = [],
+  legacyIds = [],
+  recoveryAttemptId = null,
+  recoveryBatchId = null,
+  recoveryCustomId = null,
+}) {
+  const { logicalRequestId, entries, knownIds } = workflowCandidateRequestIds({
+    task,
+    input,
+    request,
+    archivedRequests,
+    legacyIds,
+    accountScope,
+  });
+
+  if (recoveryAttemptId) {
+    const prior = ledger.getAttemptById(recoveryAttemptId, { accountScope });
+    const matched = prior ? entries.find(entry => entry.id === prior.logical_request_id) : null;
+    if (!prior || !matched) {
+      throw new TypeError('原请求与此任务输入不匹配，无法恢复。');
+    }
+    return {
+      logicalRequestId,
+      prior,
+      matchedRequest: matched.request,
+      isArchivedMatch: matched.isArchived,
+      batchMatch: null,
+    };
+  }
+
+  for (const entry of entries) {
+    const prior = ledger.getAttemptByLogicalId(entry.id, { accountScope });
+    if (prior) {
+      return {
+        logicalRequestId,
+        prior,
+        matchedRequest: entry.request,
+        isArchivedMatch: entry.isArchived,
+        batchMatch: null,
+      };
+    }
+  }
+
+  if (typeof ledger?.findBatchLineAttemptByWorkflowId === 'function') {
+    const batchMatch = ledger.findBatchLineAttemptByWorkflowId(knownIds, {
+      accountScope,
+      batchId: recoveryBatchId,
+      customId: recoveryCustomId,
+    });
+    if (batchMatch) {
+      const matched = entries.find(entry => entry.id === batchMatch.matchedLogicalRequestId) ?? entries[0];
+      return {
+        logicalRequestId,
+        prior: batchMatch.batchAttempt,
+        matchedRequest: matched.request,
+        isArchivedMatch: matched.isArchived,
+        batchMatch,
+      };
+    }
+  }
+
+  return {
+    logicalRequestId,
+    prior: null,
+    matchedRequest: request,
+    isArchivedMatch: false,
+    batchMatch: null,
+  };
+}
+
+function existingOutcome(row, client, request, policy, batchMatch = null) {
   const ref = {
     attempt_id: row.attempt_id,
     logical_request_id: row.logical_request_id,
     provider_response_id: row.provider_response_id,
+    billing_status: row.billing_status ?? row.status,
   };
+  if (row.domain_validation_status === 'invalid') {
+    return {
+      ...ref,
+      status: row.status,
+      usable: false,
+      content_status: 'invalid',
+      domain_validation_status: 'invalid',
+      domain_validation_error: row.domain_validation_error ?? null,
+      reused_from_ledger: true,
+    };
+  }
+  if (batchMatch && typeof client?.recoverWorkflowBatchLine === 'function') {
+    return client.recoverWorkflowBatchLine(batchMatch.batchAttempt, batchMatch.customId, request, policy);
+  }
   if (row.status === 'completed' && ['usable', 'refused'].includes(row.content_status)) {
     return client.replayWorkflowReceipt(row.attempt_id, request, policy);
   }
@@ -136,25 +274,78 @@ function existingOutcome(row, client, request, policy) {
 }
 
 export async function executeIdempotentTask({
-  client, task, input, request, policy = {}, legacyIds = [], recoveryAttemptId = null,
+  client,
+  task,
+  input,
+  request,
+  archivedRequests = [],
+  validateOutput = null,
+  policy = {},
+  legacyIds = [],
+  recoveryAttemptId = null,
+  recoveryBatchId = null,
+  recoveryCustomId = null,
 }) {
   const ledger = policy.ledger ?? client.ledger;
   const accountScope = policy.accountScope ?? policy.account_scope ?? client.defaultAccountScope;
-  const { logicalRequestId, prior } = findWorkflowAttempt({
-    ledger, accountScope, task, input, request, legacyIds, recoveryAttemptId,
+  const recordDomainCheck = (outcome) => {
+    if (typeof validateOutput !== 'function' || !outcome?.usable) return outcome;
+    const targetAttemptId = outcome.attempt_id ?? null;
+    try {
+      const parsed = validateOutput(outcome);
+      if (targetAttemptId && typeof ledger?.recordDomainValidationOutcome === 'function') {
+        ledger.recordDomainValidationOutcome(targetAttemptId, { valid: true, accountScope });
+      }
+      return { ...outcome, domain_validation_status: 'valid', parsed_workflow_output: parsed };
+    } catch (err) {
+      if (targetAttemptId && typeof ledger?.recordDomainValidationOutcome === 'function') {
+        ledger.recordDomainValidationOutcome(targetAttemptId, {
+          valid: false,
+          reason: err?.message ?? String(err),
+          accountScope,
+        });
+      }
+      throw err;
+    }
+  };
+
+  const { logicalRequestId, prior, matchedRequest, batchMatch } = findWorkflowAttempt({
+    ledger,
+    accountScope,
+    task,
+    input,
+    request,
+    archivedRequests,
+    legacyIds,
+    recoveryAttemptId,
+    recoveryBatchId,
+    recoveryCustomId,
   });
-  if (prior) return existingOutcome(prior, client, request, policy);
+  if (prior) {
+    const resolved = await existingOutcome(prior, client, matchedRequest, policy, batchMatch);
+    return recordDomainCheck(resolved);
+  }
   const dispatchPolicy = { ...policy, accountScope, logicalRequestId, maxRetries: 0 };
   try {
-    return Array.isArray(request.questions)
+    const created = Array.isArray(request.questions)
       ? await client.createDecision(request, dispatchPolicy)
       : await client.createResponse(request, dispatchPolicy);
+    return recordDomainCheck(created);
   } catch (error) {
     // Two workers can both see no row before one wins the SQLite reservation.
     if (!['DUPLICATE_LOGICAL_REQUEST', 'PAYLOAD_HASH_MISMATCH'].includes(error.code)) throw error;
-    const winner = ledger.getAttemptByLogicalId(logicalRequestId, { accountScope });
-    if (!winner) throw error;
-    return existingOutcome(winner, client, request, policy);
+    const raceHit = findWorkflowAttempt({
+      ledger,
+      accountScope,
+      task,
+      input,
+      request,
+      archivedRequests,
+      legacyIds,
+    });
+    if (!raceHit.prior) throw error;
+    const resolved = await existingOutcome(raceHit.prior, client, raceHit.matchedRequest, policy, raceHit.batchMatch);
+    return recordDomainCheck(resolved);
   }
 }
 

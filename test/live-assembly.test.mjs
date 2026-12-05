@@ -1181,3 +1181,44 @@ test('hand-entered margins cannot authorize paid Step 5', () => {
   });
   assert.equal(result.eligible_for_paid_openai, false);
 });
+
+test('per-right aggregation never lets a low-risk USD design patent wipe out an active US utility patent conflict, and 1-3 seller >=$45 surfaces Stage-2 oligopoly warning', async () => {
+  const { resolveStage1QualitativeJudgments } = await import('../src/raw-ingest.mjs');
+  // 1) Low-risk USD design comparison + active US utility patent citation -> stays proven_conflict (anchor 0, NEVER 3/3!)
+  const mixedRights = resolveStage1QualitativeJudgments({
+    evidence: ['ev-rights'],
+    rights_prescreen: {
+      specific_design_rights: {
+        status: 'proven_conflict',
+        prescreen_completed: true,
+        registry_unavailable: false,
+        summary: '同时检索到一项不相似外观专利与一项有效发明专利结构冲突。',
+        citations: [
+          { right_type: 'us_design_patent', jurisdiction: 'US', identifier: 'USD999888S1', title: 'Ornamental Tray', url: 'https://patents.google.com/patent/USD999888S1/en', applies_to_target_spec: true, legal_status: 'active' },
+          { right_type: 'us_utility_patent', jurisdiction: 'US', identifier: 'US10993532B2', title: 'Locking Cam Mechanism', url: 'https://patents.google.com/patent/US10993532B2/en', applies_to_target_spec: true, legal_status: 'active' },
+        ],
+      },
+      trademark_conflicts: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, summary: '无冲突。', citations: [] },
+      applicable_public_requirements: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, frameworks_checked: ['CPSC'], summary: '无强制认证。', citations: [] },
+    },
+    patent_visual_comparisons: [
+      { patent_id: 'USD999888S1', patent_legal_status: 'active', verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false, view_gaps: [] },
+    ],
+  });
+  assert.equal(mixedRights.judgments.specific_design_rights.anchor, 0);
+  assert.equal(mixedRights.judgments.specific_design_rights.proven_conflict, true);
+
+  // 2) Clean public rights with 1-3 sellers and >= $45 reference price emits Stage-2 oligopoly patent warning tag
+  const oligopolyClean = resolveStage1QualitativeJudgments({
+    evidence: ['ev-clean'],
+    market_seller_count: 2,
+    reference_price_usd: 49.99,
+    rights_prescreen: {
+      specific_design_rights: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, summary: '初查无命中。', citations: [] },
+      trademark_conflicts: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, summary: '无冲突。', citations: [] },
+      applicable_public_requirements: { status: 'no_public_hit_observed', prescreen_completed: true, registry_unavailable: false, frameworks_checked: ['CPSC'], summary: '正常。', citations: [] },
+    },
+  });
+  assert.equal(oligopolyClean.judgments.specific_design_rights.anchor, 3);
+  assert.ok(oligopolyClean.objective_tags.includes('寡头高利·二阶段专利预警'));
+});

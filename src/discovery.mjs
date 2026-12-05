@@ -3,13 +3,24 @@ import { validEvidenceDate } from './observations.mjs';
 import { unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
 
 export function containsCompanionQuery(receipt, query) {
-  if (typeof query !== 'string' || !/\b(?:compatible with|stand for|organizer for|holder for|case for)\s+\S/i.test(query)) return false;
-  const body = unwrapMcpEnvelope(receipt);
-  const table = body?.data ?? body;
-  const rows = Array.isArray(table) ? table : table?.queries ?? table?.keywords ?? table?.items ?? table?.records ?? table?.rows;
-  // The phrase must be in a search-query column. A product title or echoed request is not a query table.
+  if (typeof query !== 'string') return false;
+  const normalizedTarget = normalizeKeyword(query);
+  if (!normalizedTarget) return false;
+  const body = Array.isArray(receipt) ? receipt : unwrapMcpEnvelope(receipt);
+  if (!body || (typeof body === 'object' && !Array.isArray(body) && body.dataStatus === 'NO_DATA')) {
+    return false;
+  }
+  const table = Array.isArray(body) ? body : (body?.data ?? body);
+  const rows = Array.isArray(table)
+    ? table
+    : (table?.queries ?? table?.keywords ?? table?.items ?? table?.records ?? table?.rows);
+  // The phrase must appear in a real search-query column; companion-accessory vs. flagship-host disambiguation belongs to the LLM.
   return Array.isArray(rows) && rows.some(row =>
-    [row?.query, row?.keyword, row?.searchTerm, row?.search_term].some(term => term === query));
+    row &&
+    typeof row === 'object' &&
+    [row.query, row.keyword, row.keywords, row.searchTerm, row.search_term].some(
+      term => typeof term === 'string' && normalizeKeyword(term) === normalizedTarget,
+    ));
 }
 
 const normalizeKeyword = value => value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();

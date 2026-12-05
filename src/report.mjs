@@ -116,6 +116,17 @@ const REASONS = new Map([
   ['unsampled_stratified requires reliable ratings and units_30d inputs; missing inputs remain blocking.', '分层未抽样候选必须具备可靠的评价数与 30 天销量字段；缺字段项仍阻断。'],
   ['Only verified <30-day zero-sales listings may be pre-excluded as ramp_up_zero_sales.', '仅已核未满 30 天且零销量的记录可作为起量前零销量排除。'],
   ['Flat annual mode requires every primary scenario to cover all 12 calendar months and all days of one target year (YYYY-01-01..YYYY-12-31).', '全年模式要求每个主情景覆盖同一目标年份完整 12 个自然月及全部日期（YYYY-01-01 至 YYYY-12-31）。'],
+  ['Native newcomer shares require a three-month report using latest_30_days or SellerSprite latest monthly archive.', '原生新品占比需要三个月口径报告，并使用近 30 天或卖家精灵最新月度归档窗口。'],
+  ['SellerSprite category market sample requires at least 100 sampled products or verified full-leaf coverage.', '卖家精灵类目宏观报告样本量须满 100 款商品，或已核实覆盖该小类全部在售商品。'],
+  ['All primary pricing scenarios were excluded by formal peer comparability rulings; supply matching-spec peer evidence to re-price.', '全部主定价情景均已因同款可比性裁决被排除，需补充同规格竞品证据重新核价。'],
+  ['Proven statutory/public compliance conflict or SP-API hard category ban.', '存在已证实的法定公共合规冲突或 SP-API 全类目禁售限制。'],
+  ['Required evidence has not been supplied.', '尚未提供所需证据。'],
+  ['feasible_light_differentiation cannot score when reviews_inspected is false.', '未实际核查差评原文（reviews_inspected 为 false）时，轻差异化可行性不予计分。'],
+  ['feasible_light_differentiation target_variant_asin conflicts with candidate frozen target_variant_asin.', '轻差异化引用的目标变体 ASIN 与本卡锁定的目标变体 ASIN 不一致。'],
+  ['feasible_light_differentiation target_variant_sku conflicts with candidate frozen target_variant_sku.', '轻差异化引用的目标变体 SKU 与本卡锁定的目标变体 SKU 不一致。'],
+  ['feasible_light_differentiation review_citations do not match a SKU-verified review on target_variant_asin / target_variant_sku.', '轻差异化引用的评论未对应本卡锁定变体 ASIN／SKU 的已验属性评论。'],
+  ['Every verified qualified newcomer requires supported ratings and 30-day sales.', '每条已核合格新品均须具备有据的评价数与近 30 天销量。'],
+  ['Every unsampled_stratified candidate requires supported ratings and 30-day sales.', '每条分层未抽样新品均须具备有据的评价数与近 30 天销量。'],
 ]);
 
 const array = value => Array.isArray(value) ? value : [];
@@ -128,7 +139,7 @@ const safeText = value => {
   if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
   try { return String(value); } catch { try { return JSON.stringify(value) ?? ''; } catch { return ''; } }
 };
-const DATA_IMAGE_ESCAPE_RE = /^data:image\/(?:png|jpeg|webp);base64,/i;
+const DATA_IMAGE_ESCAPE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/i;
 const HTML_ESCAPE_CHARS = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const HTML_ESCAPE_RE = /[&<>"']/g;
 const ESCAPE_MEMO_CACHE = new Map();
@@ -1345,8 +1356,7 @@ function r57EconomicWaterfall(result, tableCaptionId, rev = result?.profile_revi
       (finite(anchor?.ongoing_coupon_pct) && anchor.ongoing_coupon_pct > 0) ||
       otherLines.some(l =>
         l.coupon_fee_included === true ||
-        array(l.components).includes('coupon_redemption') ||
-        (typeof l.basis === 'string' && /coupon|\$5\/100/i.test(l.basis)),
+        array(l.components).includes('coupon_redemption'),
       ),
     );
   };
@@ -1373,9 +1383,7 @@ function r57EconomicWaterfall(result, tableCaptionId, rev = result?.profile_revi
     let appliedUnits = explicitUnits;
     const pureCouponOther = Boolean(
       otherLine?.coupon_fee_included === true &&
-      otherLine?.payee === 'amazon' &&
-      typeof otherLine?.basis === 'string' &&
-      /^Amazon ongoing coupon redemption fee\b/i.test(otherLine.basis.trim()) &&
+      (!Array.isArray(otherLine.components) || otherLine.components.every(comp => comp === 'coupon_redemption')) &&
       finite(otherLine.amount_usd),
     );
     if (pureCouponOther && finite(calc?.price_usd) && calc.price_usd > 0) {
@@ -1392,13 +1400,6 @@ function r57EconomicWaterfall(result, tableCaptionId, rev = result?.profile_revi
         if (Number.isSafeInteger(inferred) && inferred > 0 && Math.abs((5 / inferred) - flatDelta) < 1e-4) {
           appliedUnits = inferred;
         }
-      }
-    }
-    if (flatIncluded && appliedUnits === null && typeof otherLine?.basis === 'string') {
-      const m = otherLine.basis.match(/\$5\/(\d+)/);
-      if (m) {
-        const parsed = Number.parseInt(m[1], 10);
-        if (Number.isSafeInteger(parsed) && parsed > 0) appliedUnits = parsed;
       }
     }
     if (flatIncluded && appliedUnits === null) appliedUnits = 100;
@@ -1510,6 +1511,26 @@ function r57EconomicWaterfall(result, tableCaptionId, rev = result?.profile_revi
             return `
           <tr><th scope="row">稳态补货门槛提示<span class="th-note">海卡单仓 ≥50 kg 参考，不拖累主毛利</span></th><td colspan="${scenarios.length}">${escape(replNotes.join('；'))}</td></tr>`;
           })()}${(() => {
+            const specObj = object(original?.physical_spec ?? original?.form);
+            const woodUnknown = original?.contains_wood_or_bamboo === 'unknown' || specObj.contains_wood_or_bamboo === 'unknown';
+            const magnetUnknown = original?.contains_magnet === 'unknown' || specObj.contains_magnet === 'unknown';
+            const statusUnknown = original?.wood_or_magnet_status === 'unknown' ||
+              original?.selection_checks?.wood_or_magnet_unknown === true ||
+              scenarios.some(sc =>
+                sc?.input?.wood_or_magnet_sensitivity_crosses_30pct === true ||
+                sc?.input?.cost_ledger?.wood_or_magnet_status === 'unknown' ||
+                sc?.input?.cost_ledger?.source_inputs?.wood_or_magnet_status === 'unknown',
+              );
+            const sensitivityNote = typeof original?.headhaul_surcharge_sensitivity_note === 'string' && original.headhaul_surcharge_sensitivity_note.trim()
+              ? sanitizeTextPaths(original.headhaul_surcharge_sensitivity_note.trim())
+              : null;
+            if (!woodUnknown && !magnetUnknown && !statusUnknown && !sensitivityNote) return '';
+            const crosses30 = scenarios.some(sc => sc?.input?.wood_or_magnet_sensitivity_crosses_30pct === true);
+            const noteBody = sensitivityNote ??
+              `木竹／磁吸材质属性尚未最终核实，海卡头程存在 ±¥1/kg 附加费浮动${crosses30 ? '（加收 +¥1/kg 时触及 30% 毛利底线）' : ''}，拿样与问厂阶段须实测确认是否含木竹或磁铁。`;
+            return `
+          <tr><th scope="row">木竹／磁吸头程附加费待核提示<span class="th-note">±¥1/kg 海卡浮动 · 拿样确认项</span></th><td colspan="${scenarios.length}">${escape(noteBody)}</td></tr>`;
+          })()}${(() => {
             const rawLabNote = original?.one_time_lab_fee_note ?? original?.compliance_lab_fee_note ?? original?.presentation?.one_time_lab_fee_note ?? null;
             const rawLabUsd = original?.one_time_compliance_fee_usd ?? original?.one_time_lab_fee_usd ?? null;
             if (!rawLabNote && !finite(rawLabUsd)) return '';
@@ -1539,9 +1560,14 @@ function r57EconomicWaterfall(result, tableCaptionId, rev = result?.profile_revi
           }).join('')}</tr>` : ''}`;
 
   const stressHasCoupon = stressScenarios.some(st =>
-    array(st?.calculation?.lines).some(l => l?.coupon_fee_included === true || (typeof l?.basis === 'string' && /coupon|\$5\/100/i.test(l.basis))) ||
-    /coupon|\$5\/100/i.test(string(st?.stress_type)) ||
-    array(st?.assumptions).some(a => /\$5\/100|coupon/i.test(string(a))),
+    st?.coupon_fee_included === true ||
+    st?.ongoing_coupon_fee_included === true ||
+    ['coupon', 'self_coupon', 'ongoing_coupon', 'coupon_promo'].includes(st?.stress_type) ||
+    (finite(st?.self_coupon_usd) && st.self_coupon_usd > 0) ||
+    (finite(st?.self_coupon_pct) && st.self_coupon_pct > 0) ||
+    (finite(st?.ongoing_coupon_usd) && st.ongoing_coupon_usd > 0) ||
+    (finite(st?.ongoing_coupon_pct) && st.ongoing_coupon_pct > 0) ||
+    hasCouponFeeScenario({ input: { calculation: st?.calculation, cost_ledger: st?.cost_ledger } }),
   );
   const stressSection = stressScenarios.length ? `
     <div class="quiet-surface" data-section="stress-scenarios">
@@ -2698,10 +2724,20 @@ const isLongEnglishBlock = text => {
   const cjkCount = (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
   return latinCount > text.length * 0.45 && cjkCount < 40;
 };
-const renderFoldableReason = (rawText, inlineSep = ' · ') => {
+const RIGHTS_OR_COMPLIANCE_FOLD_IDS = new Set([
+  'specific_design_rights',
+  'applicable_public_requirements',
+  'trademark_conflicts',
+  'specific_form_rights',
+  'public_compliance_or_category_ban',
+]);
+const renderFoldableReason = (rawText, inlineSep = ' · ', itemId = null) => {
   const cleaned = r58CleanCopy(string(rawText));
+  const summaryLabel = itemId && RIGHTS_OR_COMPLIANCE_FOLD_IDS.has(itemId)
+    ? '查看英文合规/专利原文'
+    : '查看详细核查原文';
   return isLongEnglishBlock(cleaned)
-    ? `<details class="quiet-fold"><summary>查看英文合规/专利原文</summary><div class="fold-body">${escape(cleaned)}</div></details>`
+    ? `<details class="quiet-fold"><summary>${summaryLabel}</summary><div class="fold-body">${escape(cleaned)}</div></details>`
     : `${inlineSep}<span>${escape(cleaned)}</span>`;
 };
 function r59SamplePendingBanner(snapshot, rev = 59) {
@@ -2712,7 +2748,7 @@ function r59SamplePendingBanner(snapshot, rev = 59) {
       <span class="num"><strong>已得分 ${escape(rangeText(snapshot.supportedRange))} / 已覆盖总权重 ${escape(numberText(snapshot.coveredWeight))}</strong></span>
     </div>
     <ul class="brief-list">${snapshot.sampleCheckItems.map(it =>
-      `<li><strong>${escape(string(it.label ?? it.id))}（${escape(numberText(it.weight))} 分留空）</strong>${renderFoldableReason(it.reason)}</li>`
+      `<li><strong>${escape(string(it.label ?? it.id))}（${escape(numberText(it.weight))} 分留空）</strong>${renderFoldableReason(it.reason, ' · ', it.id)}</li>`
     ).join('')}</ul>
   </section>`;
 }
@@ -2939,7 +2975,7 @@ function r59CoreAndRemainingSection(snapshot, rev = 59) {
         `<li><strong>${escape(string(it.label ?? it.id))}（已得 ${escape(rangeText(it.score_range))} / ${escape(numberText(it.weight))} 分）</strong>${it.reason ? ` · <span>${escape(r58CleanCopy(reasonText(it.reason)))}</span>` : ''}</li>`
       ),
       ...extraPendingRem.map(it =>
-        `<li><strong>${escape(string(it.label ?? it.id))}（${escape(numberText(it.weight))} 分待核）</strong>${renderFoldableReason(reasonText(it.reason))}</li>`
+        `<li><strong>${escape(string(it.label ?? it.id))}（${escape(numberText(it.weight))} 分待核）</strong>${renderFoldableReason(reasonText(it.reason), ' · ', it.id)}</li>`
       ),
     ];
     parts.push(`<details class="quiet-fold" data-section="remaining-15-breakdown"><summary>剩余 15 分已证项与待核原因明细（已证 ${scoredRem.length} 项${extraPendingRem.length > 0 ? ` · 待核 ${extraPendingRem.length} 项` : ''}）</summary><ul class="brief-list">${rows.join('')}</ul></details>`);
@@ -3108,6 +3144,7 @@ function selectionEvidence(result, original, snapshot, imagePool, prefix) {
   const checks = renderCardChecks(result, original ?? {}, snapshot, {
     diagnosis: resolveR59ReturnCauseDiagnosis(result, original),
     inquiry: resolveR59FactoryInquiryChecklist(result, original),
+    escape: val => escape(unifyFactoryInquiryLabel(val)),
   });
   return checks + renderSpecPair(original?.presentation ?? {}, imagePool, imageUri, prefix);
 }
@@ -3246,14 +3283,14 @@ function r58SingleCard(result, original, index, rev = 59, reportOptions = {}, im
         ${r59CoreAndRemainingSection(snapshot, rev)}${r59PriceBandBannersAndObservationBar(original, rev)}${r59SamplePendingBanner(snapshot, rev)}${r59ReturnCauseDiagnosisSection(result, original, rev)}${r59PatentVisualCompareSection(result, original, rev)}${r59FactoryInquiryChecklistSection(result, original, rev)}${hasBrief ? `<section class="quiet-surface brief-grid" aria-label="关键风险与缺口">
           ${r57BriefList('风险与边界提示', presentation.risks, rev)}
           ${r57BriefList('后续核查事项', presentation.next_checks, rev)}
-          ${mainGaps.length ? `<div class="brief-col"><h3>${queue === 'excluded' && gaps.length === 0 ? '排除原因与后续处理' : '需要解决的缺口'}</h3><ul class="brief-list">${mainGaps.map(row => `<li>${row.head !== undefined ? `<strong>${escape(row.head)}</strong>${renderFoldableReason(row.reason, '：')}` : `<strong>${escape(rev >= 59 ? unifyFactoryInquiryLabel(row.problem) : row.problem)}</strong>`}${typeof row.next_step === 'string' ? `<p class="muted">下一步：${escape(rev >= 59 ? unifyFactoryInquiryLabel(row.next_step) : row.next_step)}</p>` : ''}</li>`).join('')}</ul></div>` : ''}
+          ${mainGaps.length ? `<div class="brief-col"><h3>${queue === 'excluded' && gaps.length === 0 ? '排除原因与后续处理' : '需要解决的缺口'}</h3><ul class="brief-list">${mainGaps.map(row => `<li>${row.head !== undefined ? `<strong>${escape(row.head)}</strong>${renderFoldableReason(row.reason, '：', row.id)}` : `<strong>${escape(rev >= 59 ? unifyFactoryInquiryLabel(row.problem) : row.problem)}</strong>`}${typeof row.next_step === 'string' ? `<p class="muted">下一步：${escape(rev >= 59 ? unifyFactoryInquiryLabel(row.next_step) : row.next_step)}</p>` : ''}</li>`).join('')}</ul></div>` : ''}
         </section>` : ''}${renderR58EvidenceReview(result, original, reportOptions, rev)}${r57ReviewNotes(result, original, rev)}${r57OperationalDisclosures(result, rev)}
         ${screenGaps.length ? `<div class="muted coverage-line">筛选状态：${screenGaps.map(condition => {
           const condLookupId = condition.id === 'specific_form_rights' ? 'specific_design_rights' : condition.id === 'public_compliance_or_category_ban' ? 'applicable_public_requirements' : condition.id;
           const head = `${escape({ reference_price: '参考售价', margin: '毛利条件', specific_form_rights: '具体款式权利', strong_date_dependency: '日期依赖', public_compliance_or_category_ban: '公开准入／禁售合规' }[condition.id] ?? condition.id)}${escape(STATES[condition.status] ?? condition.status)}`;
           return condition.status !== 'fail' && shownLeftIds.has(condLookupId)
             ? `${head}：${sampleIds.has(condLookupId) ? '详情见上方拿样待核清单' : '详情见上方缺口说明'}`
-            : `${head}${renderFoldableReason(reasonText(condition.reason), '：')}`;
+            : `${head}${renderFoldableReason(reasonText(condition.reason), '：', condition.id)}`;
         }).join('；')}</div>` : '<p class="muted coverage-line">初筛条件已得到有据判断；这不是采购批准或供应验证。</p>'}${qualReasonNote}
       </div>
       <div class="stage-hairline" aria-hidden="true"></div>

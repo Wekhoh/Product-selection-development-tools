@@ -2,9 +2,59 @@ import { resolveCategoryReturnWithFallback } from '../observations.mjs';
 import { isPayloadUpstreamFailure, unwrapMcpEnvelope } from './mcp-envelope.mjs';
 import { finite } from '../utils/objects.mjs';
 
+const DEMAND_TOOL_NAMES = new Set([
+  'category_demand_report',
+  'sellersprite_compass_category_demand_report',
+  'compass_category_demand_report',
+]);
+
+function extractTailNodeId(nodeValue) {
+  if (Array.isArray(nodeValue)) {
+    const last = nodeValue.map(v => String(v ?? '').trim()).filter(Boolean).at(-1) ?? '';
+    return /^\d{5,15}$/.test(last) ? last : (last.match(/(\d{5,15})\s*$/)?.[1] ?? last ?? null);
+  }
+  const text = String(nodeValue ?? '').trim();
+  if (!text) return null;
+  const parts = text.split(/[:/>]/).map(s => s.trim()).filter(Boolean);
+  const tail = parts.at(-1) ?? '';
+  return tail.match(/(\d{5,15})\s*$/)?.[1] ?? (tail || null);
+}
+
+function isStructuredDemandReceipt(item, rawP, rawData) {
+  const toolCandidates = [
+    item?.tool_name,
+    item?.toolName,
+    rawP?.tool_name,
+    rawP?.toolName,
+    rawP?.request?.tool_name,
+    rawP?.request?.toolName,
+    rawP?.request?.name,
+  ].filter(v => typeof v === 'string' && v.trim());
+  if (toolCandidates.some(t => DEMAND_TOOL_NAMES.has(t.trim().toLowerCase()))) {
+    return true;
+  }
+  if (!rawData || typeof rawData !== 'object' || Array.isArray(rawData)) return false;
+  if ('ratioComparison' in rawData) return true;
+  if ('goodsTrendItems' in rawData && 'popularKeywordItems' in rawData) return true;
+  if (rawData.dataStatus === 'NO_DATA' && ('nodePath' in rawData || 'categoryId' in rawData || rawP?.request?.node != null)) {
+    return true;
+  }
+  return false;
+}
+
 // Determine the leaf-first rate exclusively from the raw receipts scoped to this card.
 export function observedCategoryReturn(cand, candPayloads) {
   const candLeafNodeIds = new Set();
+  for (const directNode of [
+    cand?.leaf_node_id,
+    cand?.category_node_id,
+    cand?.newcomer_cohort?.relevant_bsr_node_id,
+    cand?.metrics?.low_return_preference?.leaf_node_id,
+  ]) {
+    if (directNode != null && /^\d{5,15}$/.test(String(directNode).trim())) {
+      candLeafNodeIds.add(String(directNode).trim());
+    }
+  }
   const rawRelBsr = String(cand?.newcomer_cohort?.relevant_bsr_node ?? '').trim();
   for (const m of rawRelBsr.matchAll(/\b\d{5,15}\b/g)) candLeafNodeIds.add(m[0]);
   const rawCatLabel = String(cand?.metrics?.low_return_preference?.category ?? '');
@@ -23,7 +73,7 @@ export function observedCategoryReturn(cand, candPayloads) {
           if (s.startsWith('{') && s.endsWith('}')) {
             try {
               const p = JSON.parse(s);
-              if (p && typeof p === 'object' && ('ratioComparison' in p || 'ratioComparison' in (p.data ?? {}))) {
+              if (p && typeof p === 'object' && ('ratioComparison' in p || 'ratioComparison' in (p.data ?? {}) || p.dataStatus === 'NO_DATA')) {
                 parsedTextObj = p.data ?? p;
                 break;
               }
@@ -33,8 +83,7 @@ export function observedCategoryReturn(cand, candPayloads) {
       }
     }
     const rawData = rawP?.structuredContent?.data ?? rawP?.structuredContent ?? rawP?.data ?? parsedTextObj ?? rawP;
-    const looksLikeDemand = /(?:demand|compass)/i.test(String(item?.source_id ?? '')) ||
-      Boolean(rawData && typeof rawData === 'object' && ('ratioComparison' in rawData || ('goodsTrendItems' in rawData && 'popularKeywordItems' in rawData)));
+    const looksLikeDemand = isStructuredDemandReceipt(item, rawP, rawData);
     if (looksLikeDemand && isPayloadUpstreamFailure(rawP)) {
       throw new TypeError(
         `Candidate "${cand.id}" binds a failed category_demand_report receipt ("${item.source_id}"); upstream errors cannot be treated as NO_DATA fallback.`,
@@ -46,12 +95,12 @@ export function observedCategoryReturn(cand, candPayloads) {
     const unw = unwrapMcpEnvelope(rawP);
     const rc = unw?.ratioComparison;
     if (rc && typeof rc === 'object' && (finite(rc.returnRatio) || finite(rc.avgReturnRatio))) {
-      const np = String(unw?.nodePath ?? unw?.categoryId ?? '').trim();
-      const tailNode = np.match(/(\d{5,15})\s*$/)?.[1] ?? null;
+      const tailNode = extractTailNodeId(unw?.nodePath ?? unw?.nodeIdPath ?? unw?.categoryId ?? rawP?.request?.node);
+      const numericTail = tailNode && /^\d{5,15}$/.test(tailNode) ? tailNode : null;
       validDemandReceipts.push({
         source_id: item?.source_id ?? 'unknown',
         rc,
-        leafNodeId: tailNode,
+        leafNodeId: numericTail,
       });
     }
   }
@@ -112,15 +161,21 @@ export function observedCategoryReturn(cand, candPayloads) {
 // A report on a sibling node cannot establish a missing-leaf fallback.
 export function categoryReturnForLeaf(path, payloads) {
   if (!path?.length) return null;
-  const leaf = path.at(-1);
+  const leaf = String(path.at(-1));
+  const normalizedPath = path.map(n => String(n));
   const reports = [];
   for (const { payload, source_id } of payloads) {
+    if (isPayloadUpstreamFailure(payload)) {
+      const rawData = payload?.structuredContent?.data ?? payload?.data ?? payload;
+      if (isStructuredDemandReceipt({ source_id }, payload, rawData)) {
+        throw new TypeError('Failed category_demand_report cannot supply a return rate.');
+      }
+      continue;
+    }
     const body = unwrapMcpEnvelope(payload);
     if (!body || typeof body !== 'object' || !('ratioComparison' in body || body.dataStatus === 'NO_DATA')) continue;
-    const reportPath = String(body.nodePath ?? body.categoryId ?? payload.request?.node ?? '');
-    const node = reportPath.split(/[:/>]/).map(value => value.trim()).filter(Boolean).at(-1);
-    if (!path.includes(node)) continue;
-    if (isPayloadUpstreamFailure(payload)) throw new TypeError('Failed category_demand_report cannot supply a return rate.');
+    const node = extractTailNodeId(body.nodePath ?? body.nodeIdPath ?? body.categoryId ?? payload?.request?.node ?? payload?.request?.parameters?.nodeIdPath);
+    if (!node || !normalizedPath.includes(node)) continue;
     reports.push({ node, id: source_id, comparison: body.ratioComparison, status: body.dataStatus, period: body.dataMonth ?? body.period ?? null });
   }
   const leafReports = reports.filter(report => report.node === leaf);
@@ -133,7 +188,7 @@ export function categoryReturnForLeaf(path, payloads) {
   let choices = primary.length ? primary : resolved;
   if (!choices.length && leafReports.some(report => report.status === 'NO_DATA' ||
       report.comparison === null || report.comparison?.returnRatio === null)) {
-    for (const node of path.slice(0, -1).reverse()) {
+    for (const node of normalizedPath.slice(0, -1).reverse()) {
       choices = reports.filter(report => report.node === node && finite(report.comparison?.avgReturnRatio))
         .map(report => ({
           ...resolveCategoryReturnWithFallback(null, { avgReturnRatio: report.comparison.avgReturnRatio, category_label: node }),

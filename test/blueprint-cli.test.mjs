@@ -134,9 +134,9 @@ test('rights-prescreen CLI uses uncapped background, stores validated results, a
   const input = f.file('rights-input.json', { form_id: 'SYNTH-FORM-A', label: 'Compass jig', buyer_task: 'Mark drill points' });
   const section = { status: 'needs_verification', summary: 'Synthetic review needs source confirmation.',
     prescreen_completed: true, registry_unavailable: false,
-    citations: [{ title: 'Synthetic public record', url: 'https://example.org/fixture', identifier: null, applies_to_target_spec: null, legal_status: null }] };
+    citations: [{ right_type: 'us_design_patent', jurisdiction: 'US', title: 'Synthetic public record', url: 'https://example.org/fixture', identifier: null, applies_to_target_spec: null, legal_status: null }] };
   const parsed = { schema_version: 1, contract: 'RightsAndCompliancePreScreener', specific_design_rights: section,
-    trademark_conflicts: section, trade_duty_alerts: section, applicable_public_requirements: { ...section, frameworks_checked: ['CPSC'] },
+    trademark_conflicts: section, trade_duty_alerts: section, applicable_public_requirements: { ...section, frameworks_checked: ['CPSC'] }, atomic_rights: [],
     disclaimer: 'Initial public pre-screen only; this is not final legal clearance or legal advice.' };
   const usage = { input_tokens: 50, output_tokens: 10 };
   let calls = [];

@@ -3,14 +3,14 @@ import { join } from 'node:path';
 import { runCodexEvidenceReview } from '../../src/openai/codex-runner.mjs';
 import { freezeEvidenceReviewPacket } from '../../src/openai/evidence-review.mjs';
 import { canonicalJson, sha256Hex } from '../../src/utils/objects.mjs';
-import { DEFAULT_R59_UI_READBACK, TINY_PNG_B64, loadSyntheticBatch, loadR59Profile } from './test-fixtures.mjs';
+import { DEFAULT_R59_UI_READBACK, TINY_PNG_B64, loadSyntheticBatch, loadR59Profile, makePeerPngDataUri } from './test-fixtures.mjs';
 import { openSelectionStore } from '../../src/store.mjs';
 import { prepareLiveBatch } from '../../src/live-assembly.mjs';
 import { cardEconomicsSha256 } from '../../src/card-review-packet.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './selection-evidence.mjs';
 
 export const day = '2026-11-28';
-export const physical = { material: 'wood', structure: 'rigid', size: 'S', bundle: [1] };
+export const physical = { material: 'wood', contains_wood_or_bamboo: false, contains_magnet: false, structure: 'rigid', size: 'S', bundle: [1] };
 export const recorded = JSON.parse(readFileSync(new URL('../../fixtures/terra-real-redacted.json', import.meta.url)));
 
 export function investigation(store, dir, id, { formOverrides = {}, ...evidenceOptions } = {}) {
@@ -67,9 +67,13 @@ export async function completedInvestigation(store, dir, id, options) {
   return { ...entry, gate4_receipt: audit.envelope, evidence_review_packet: audit.packet, step5_receipts: deepReceipts(form) };
 }
 
+let factoryImageSeed = 1;
 export function observedFactoryPrice(base, form, dir, factory, unitPrice) {
   const offer = factory + '-offer';
-  return bindQuoteEvidence({ ...base, factory_id: factory, quote_id: factory, offer_id: offer,
+  const safeFile = factory.replace(/[^a-z0-9_-]/gi, '_') + '-kit.png';
+  const distinctPngUri = makePeerPngDataUri(factoryImageSeed++);
+  writeFileSync(join(dir, safeFile), Buffer.from(distinctPngUri.split(',')[1], 'base64'));
+  return bindQuoteEvidence({ ...base, redacted_screenshot_path: safeFile, factory_id: factory, quote_id: factory, offer_id: offer,
     unit_price_cny: unitPrice, goods_cny_total: unitPrice * base.order_units,
     sku_lines: base.sku_lines.map(line => ({ ...line, offer_id: offer, unit_price_cny: unitPrice })) },
   form, { baseDir: dir });

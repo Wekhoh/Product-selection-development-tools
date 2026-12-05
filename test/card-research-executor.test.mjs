@@ -236,9 +236,17 @@ test('packed SpecMatcher CLI stops before the next billable pack when its batch 
         assert.equal(init.method, 'POST');
         submitted++;
         store.db.prepare('UPDATE selection_runs SET dispatch_frozen=1 WHERE batch_id=?').run(batchId);
-        const { peers, buyer_task } = JSON.parse(JSON.parse(init.body).input[1].content[0].text);
+        const content = JSON.parse(init.body).input[1].content;
+        const { buyer_task } = JSON.parse(content[0].text);
+        const peers = content
+          .filter(part => part.type === 'input_text' && part.text.startsWith('{'))
+          .map(part => JSON.parse(part.text))
+          .filter(obj => typeof obj.asin === 'string');
         const matches = peers.map(row => ({ asin: row.asin, scope: row.scope, buyer_task,
-          verdict: 'exact_match', comparable_for_q31: true, reason: 'Synthetic kit.', evidence_refs: row.evidence_refs }));
+          verdict: 'exact_match', comparable_for_q31: true, variant_role: 'target_complete_kit',
+          sub_form_id: null, visual_mold_cluster_id: null, contains_wood_or_bamboo: 'unknown',
+          contains_magnet: 'unknown', fba_rate_card_family: 'standard',
+          reason: 'Synthetic kit.', evidence_refs: row.evidence_refs }));
         return Response.json({ id: 'resp_peer_' + submitted, status: 'completed', model: 'gpt-6.1-terra',
           usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: 'message', content: [{ type: 'output_text',
             text: JSON.stringify({ contract: 'SpecMatcherPack', schema_version: 1, matches }) }] }] });
@@ -352,13 +360,15 @@ test('enabled single-product rescan runs its missing workflow and signs current 
     const manifest = join(dir, 'rescan.json');
     writeFileSync(manifest, JSON.stringify({ as_of_date: day, candidates: [entry] }));
     let posted = 0, reviews = 0;
+    const { upcastFactoryInquiryChecklistV1ToV2 } = await import('../src/openai/stage5-return-inquiry.mjs');
+    const v2InquiryOut = upcastFactoryInquiryChecklistV1ToV2(outputs['factory-inquiry-1688']);
     const hooks = { testLedgerOptions: ledgerOpts, allowTestDoubleReceipt: true, openAiClientOptions: { testMode: true, fetchImpl: async (_, init) => {
       assert.equal(init.method, 'POST');
-      assert.equal(JSON.parse(init.body).text.format.name, 'factory_inquiry_checklist_1688_v1');
+      assert.equal(JSON.parse(init.body).text.format.name, 'factory_inquiry_checklist_1688_v2');
       posted++;
       return Response.json({ id: 'resp_synthetic_inquiry', status: 'completed', model: 'gpt-6.1-terra',
         usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: 'message', content: [{ type: 'output_text',
-          text: JSON.stringify(outputs['factory-inquiry-1688']) }] }] });
+          text: JSON.stringify(v2InquiryOut) }] }] });
     } }, mockCodexExecutor({ readSandboxedArtifact, outputFilePath }) {
       const packet = JSON.parse(readSandboxedArtifact('packet.json'));
       reviews++;
@@ -394,8 +404,16 @@ test('enabled single-product rescan runs its missing workflow and signs current 
 
 test('selection loop runs native Terra request preparation, Gate-4 and report delivery using only SQLite and offline executors', async () => {
   await withCard(async ({ store, dir, args, outputs }) => {
-    const lookup = { rights_and_compliance_prescreener_v1: 'rights-prescreen', pain_point_and_rubric_judge_v1: 'review-judge',
-      return_cause_diagnosis_v1: 'return-cause-diagnosis', factory_inquiry_checklist_1688_v1: 'factory-inquiry-1688' };
+    const lookup = {
+      rights_and_compliance_prescreener_v1: 'rights-prescreen',
+      rights_and_compliance_prescreener_v2: 'rights-prescreen',
+      pain_point_and_rubric_judge_v1: 'review-judge',
+      pain_point_and_rubric_judge_v2: 'review-judge',
+      return_cause_diagnosis_v1: 'return-cause-diagnosis',
+      return_cause_diagnosis_v2: 'return-cause-diagnosis',
+      factory_inquiry_checklist_1688_v1: 'factory-inquiry-1688',
+      factory_inquiry_checklist_1688_v2: 'factory-inquiry-1688',
+    };
     const submitted = [];
     storeLead(store, args.form.form_id);
     const run = await runSelectionAgentLoop({ store, profile, asOfDate: day, specBaseDir: dir, receiptStoreDir: dir,

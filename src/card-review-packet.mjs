@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { parseSellerSpriteKeepaPayload } from './adapters/keepa.mjs';
 import { parseMcpReceiptText, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
 import { collectPrimaryContainersForChecks, primaryPricingAsins, scenarioAsins } from './peer-comparability-rulings.mjs';
 import { peerMatchPackets, readSelectionWorkflowLine, verifiedSelectionQuote } from './selection-evidence.mjs';
@@ -132,10 +133,69 @@ export function cardEconomicsSha256(candidate) {
   return sha256Hex(canonicalJson(scenarios));
 }
 
+function verifiedKeepaFactsByAsin(entry, candidate, store, specBaseDir) {
+  const byAsin = new Map();
+  const evidenceRows = Array.isArray(candidate?.evidence) ? candidate.evidence : [];
+  const evidenceBySha = new Map(
+    evidenceRows.filter(row => row?.receipt_sha256).map(row => [row.receipt_sha256, row]),
+  );
+  const hasLedgerRow = store?.db
+    ? store.db.prepare("SELECT 1 FROM api_request_ledger WHERE payload_sha256 IN (?,?) AND status='completed'")
+    : null;
+
+  for (const file of entry?.raw_receipt_files ?? []) {
+    const path = resolve(/^[.]local[/\\]/.test(file) ? process.cwd() : specBaseDir, file);
+    if (!existsSync(path)) continue;
+    const bytes = readFileSync(path);
+    let envelope;
+    try {
+      envelope = parseMcpReceiptText(bytes.toString('utf8'), file);
+    } catch {
+      continue;
+    }
+    const canonicalSha = sha256Hex(canonicalJson(envelope));
+    const rawSha = sha256Hex(bytes);
+    const matchedEvidence = evidenceBySha.get(canonicalSha) ?? evidenceBySha.get(rawSha) ?? null;
+    if (hasLedgerRow && !hasLedgerRow.get(canonicalSha, rawSha) && !matchedEvidence) continue;
+    const body = unwrapMcpEnvelope(envelope);
+    const candidateNodes = [
+      body,
+      body?.data,
+      ...(Array.isArray(body?.items) ? body.items : []),
+      ...(Array.isArray(body?.data?.items) ? body.data.items : []),
+    ].filter(node => node && typeof node === 'object');
+    for (const node of candidateNodes) {
+      let parsed;
+      try {
+        parsed = parseSellerSpriteKeepaPayload(node, { asOfDate: candidate?.card_as_of_date ?? null });
+      } catch {
+        parsed = null;
+      }
+      if (!parsed?.valid || typeof parsed.asin !== 'string') continue;
+      const asin = parsed.asin.trim().toUpperCase();
+      const win = parsed.window_90d;
+      byAsin.set(asin, {
+        receipt_sha256: matchedEvidence?.receipt_sha256 ?? canonicalSha,
+        observed_at: matchedEvidence?.observed_at ?? parsed.observed_at ?? win?.through ?? null,
+        facts: {
+          current_price_usd: parsed.latest_price_usd ?? win?.latest_usd ?? null,
+          keepa_90d_median_usd: win?.median_usd ?? null,
+          keepa_90d_low_usd: win?.low_usd ?? null,
+          keepa_90d_high_usd: win?.high_usd ?? null,
+          keepa_90d_steady: win?.is_steady ?? null,
+          date_window: win?.from && win?.through ? `${win.from}/${win.through}` : null,
+        },
+      });
+    }
+  }
+  return byAsin;
+}
+
 export function buildCardReviewPacket({ form, candidate, entry, store, specBaseDir, receiptDir }) {
   const surviving = primaryPricingAsins(candidate);
   const images = new Map();
   const peers = admittedPeers(entry, form, store, specBaseDir, surviving, images);
+  const keepaReceiptsByAsin = verifiedKeepaFactsByAsin(entry, candidate, store, specBaseDir);
   const evidence = [];
   const add = (subjects, kind, facts, source, grain, units, date = null, window = null) => {
     const summary = canonicalJson(facts);
@@ -148,13 +208,28 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
     const peer = peers.get(id);
     add([id], 'fact', peer.ruling, 'SpecMatcher SHA-256 ' + peer.sha, 'ASIN', '规格', null);
     const keepa = candidate.keepa_peer_facts_by_asin?.[id];
-    if (keepa) {
-      const source = candidate.evidence.find(row => row.receipt_sha256 && String(row.source).toUpperCase().includes(id) &&
-        String(row.source).toLowerCase().includes('keepa'));
-      if (source) add([id], 'fact', { current_price_usd: keepa.current_price_usd, keepa_90d_median_usd: keepa.keepa_90d_median_usd,
-        keepa_90d_low_usd: keepa.keepa_90d_low_usd, keepa_90d_high_usd: keepa.keepa_90d_high_usd,
-        keepa_90d_steady: keepa.keepa_90d_steady, date_window: keepa.date_window },
-      'Keepa SHA-256 ' + source.receipt_sha256, 'ASIN', 'USD', source.observed_at, '90d');
+    const verifiedKeepa = keepaReceiptsByAsin.get(id) ?? null;
+    const structuredEvidence = (candidate.evidence ?? []).find(row =>
+      row?.receipt_sha256 && (
+        (keepa?.receipt_sha256 && row.receipt_sha256 === keepa.receipt_sha256) ||
+        ((row.evidence_kind === 'keepa_price_history' || row.tool_name === 'keepa_price_history') &&
+          (String(row.asin ?? '').toUpperCase() === id || (Array.isArray(row.subject_ids) && row.subject_ids.includes(id))))
+      ),
+    );
+    const keepaSha = structuredEvidence?.receipt_sha256 ?? verifiedKeepa?.receipt_sha256 ?? null;
+    const keepaObservedAt = structuredEvidence?.observed_at ?? verifiedKeepa?.observed_at ?? null;
+    const keepaFacts = keepa
+      ? {
+          current_price_usd: keepa.current_price_usd,
+          keepa_90d_median_usd: keepa.keepa_90d_median_usd,
+          keepa_90d_low_usd: keepa.keepa_90d_low_usd,
+          keepa_90d_high_usd: keepa.keepa_90d_high_usd,
+          keepa_90d_steady: keepa.keepa_90d_steady,
+          date_window: keepa.date_window,
+        }
+      : verifiedKeepa?.facts ?? null;
+    if (keepaSha && keepaFacts) {
+      add([id], 'fact', keepaFacts, 'Keepa SHA-256 ' + keepaSha, 'ASIN', 'USD', keepaObservedAt, '90d');
     }
   }
   const scenarios = activeReviewScenarios(candidate);

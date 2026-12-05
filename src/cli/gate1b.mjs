@@ -1,5 +1,6 @@
 import { readOfferRankReceipt } from '../adapters/task-receipt.mjs';
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
+import { toUsSiteCalendarDate } from '../observations.mjs';
 import { runGate1BForForm } from '../pipeline.mjs';
 
 export function runGate1BInput(store, spec, { baseDir, asOfDate, profileRevision }) {
@@ -60,7 +61,7 @@ export function runGate1BInput(store, spec, { baseDir, asOfDate, profileRevision
     existing_quotes: existingQuotes,
     profile_revision: g1bProfileRev,
     early_screen_builder: scenarios ? () => scenarios : undefined,
-    as_of_date: asOfDate ? asOfDate.trim() : (spec.as_of_date ?? new Date().toISOString().slice(0, 10)),
+    as_of_date: asOfDate ? asOfDate.trim() : (spec.as_of_date ?? toUsSiteCalendarDate(store._now()) ?? store._now().slice(0, 10)),
     offer_rank_receipt: rankReceipt,
     allow_crossing_to_gate2_3: spec.allow_crossing_to_gate2_3 ?? BUSINESS_THRESHOLDS.allow_crossing_auto_paid_step5,
     manual_owner_entry: manualEntryFlag,

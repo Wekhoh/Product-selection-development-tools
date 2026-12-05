@@ -285,7 +285,7 @@ test('a read-only assembly ledger counts only this batch’s waves and exposes a
     assert.equal(blank.remaining, 0);
     assert.deepEqual(Object.values(blank.waves[0].directions), Array(5).fill('not_scheduled'));
     assert.equal(blank.dispositions.packaging_redesign_shortlist, 0);
-    assert.equal(blank.dispositions.hard_excluded, 2);
+    assert.equal(blank.dispositions.hard_excluded, 1);
     assert.equal(blank.dispositions.deferred, 1);
     assert.deepEqual(blank.scratched.map(row => row.form_id).sort(), [seasonal.id, lowPrice.id]);
     const store = openSelectionStore(path);
@@ -309,7 +309,8 @@ test('a read-only assembly ledger counts only this batch’s waves and exposes a
       assert.deepEqual(ledger.waves.map(row => row.wave_id), ['current']);
       assert.deepEqual(ledger.waves[0].directions, wave.directions);
       assert.equal(ledger.scratched.filter(row => row.lead_id === 'same-lead').length, 1);
-      assert.equal(ledger.dispositions.hard_excluded, blank.dispositions.hard_excluded + 1);
+      assert.equal(ledger.dispositions.hard_excluded, blank.dispositions.hard_excluded);
+      assert.equal(ledger.dispositions.gate0_channel_skipped, 1);
       store.db.exec('DROP TABLE reservoir_items; DROP TABLE discovery_waves; DROP TABLE calibration_tracking; DROP TABLE lead_form_links; DROP TABLE raw_leads');
       const legacy = await exportLedger();
       assert.equal(legacy.remaining, null);
@@ -1110,6 +1111,8 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
           event_dedup_key: 'reddit-syn-1',
           verbatim_excerpt: 'solid wood desktop paint rack organizer for 1oz bottles',
           buyer_task: 'organize paint bottles',
+          target_form_role: 'standalone_product',
+          aligned_with_buyer_task: true,
           candidate_phrases: ['wood paint rack organizer'],
           notes: 'synthetic alpha',
         });
@@ -1124,6 +1127,8 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
           event_dedup_key: 'pinterest-syn-2',
           verbatim_excerpt: 'compact bamboo drawer tray with removable dividers for craft tools',
           buyer_task: 'organize craft tools',
+          target_form_role: 'standalone_product',
+          aligned_with_buyer_task: true,
           candidate_phrases: ['bamboo drawer tray'],
           notes: 'synthetic beta',
         });
@@ -1222,7 +1227,8 @@ test('workflow Batch verifies quotes and reverse terms after the build files mov
   const extract = excerpt => ({
     schema_version: 1, contract: 'SocialBridgeExtractor', status: 'extracted', platform: social.platform,
     source_ref: social.source_ref, source_url: null, observed_at: social.observed_at, event_dedup_key: social.event_dedup_key,
-    verbatim_excerpt: excerpt, buyer_task: 'organize', candidate_phrases: ['desk tray'], notes: null,
+    verbatim_excerpt: excerpt, buyer_task: 'organize', target_form_role: 'standalone_product',
+    aligned_with_buyer_task: true, candidate_phrases: ['desk tray'], notes: null,
   });
   const rawAddress = 'fixture' + '@example.invalid';
   for (const [task, input, answer, immediate, usable = false] of [
@@ -1230,12 +1236,11 @@ test('workflow Batch verifies quotes and reverse terms after the build files mov
     ['social-bridge', { ...social, post_text: social.post_text + ' Contact ' + rawAddress },
       extract('Contact [REDACTED_EMAIL]'), false, true],
     ['main-purchase-entry', main, { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-      main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [] }, false],
+      main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] }, false],
     ['main-purchase-entry', main, { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-      main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [] }, true],
+      main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] }, true],
     ['market-observation', market, { schema_version: 1, contract: 'MarketObservationJudge', form_id: main.form_id,
       market_summary_zh: '仅记录第一款。', peer_observations: [{ asin: peers[0].asin, mandatory_facts: {
-        observed_price_usd: 40, keepa_high_usd: null, keepa_low_usd: null, review_count: null,
         keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: null,
       }, qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true,
         keep_in_observation_bar: false, reason_zh: '同款可比。' } }] }, false],
@@ -1293,7 +1298,7 @@ async function withPurchaseBatch(check, { rejectFirstUpload = false } = {}) {
     const input = { form_id: 'synthetic-tray', spec_version: 1, source_channel: 'reddit', reverse_receipts: [
       { provider: 'sif', receipt_ref: 'synthetic:reverse', terms: [{ query: 'desk tray' }] }] };
     const payload = { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-      main_entries: ['desk tray'], long_tail_opportunistic_terms: [] };
+      main_entries: ['desk tray'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] };
     const source = join(dir, 'input.json');
     const wire = join(dir, 'batch.jsonl');
     const manifest = wire + '.workflow.json';

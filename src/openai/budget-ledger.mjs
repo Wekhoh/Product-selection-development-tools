@@ -659,6 +659,8 @@ CREATE TABLE IF NOT EXISTS openai_request_ledger (
   raw_body_text TEXT,
   raw_body_sha256 TEXT,
   recovery_history_json TEXT,
+  domain_validation_status TEXT CHECK(domain_validation_status IS NULL OR domain_validation_status IN ('valid', 'invalid')),
+  domain_validation_error TEXT,
   diagnostic_reason TEXT,
   reconciliation_note TEXT,
   created_at TEXT NOT NULL,
@@ -689,7 +691,8 @@ const SPEND_ROW_COLUMNS = `
   max_output_tokens max_web_search_calls usage_cost_micros provisional_usage_cost_micros
   background_usage_floor_micros posted_billed_cents confirmed_zero_charge confirmed_not_created_remotely
   provider_response_id provider_model http_status cleanup_status terminal_outcome_status delete_ack_at
-  raw_receipt_sha256 original_body_sha256 raw_body_sha256 diagnostic_reason reconciliation_note
+  raw_receipt_sha256 original_body_sha256 raw_body_sha256
+  domain_validation_status domain_validation_error diagnostic_reason reconciliation_note
   created_at updated_at finished_at cleanup_required
 `.trim().split(/\s+/);
 
@@ -1742,6 +1745,8 @@ export class OpenAiBudgetLedger {
       ['raw_body_text', 'TEXT'],
       ['raw_body_sha256', 'TEXT'],
       ['recovery_history_json', 'TEXT'],
+      ['domain_validation_status', "TEXT CHECK(domain_validation_status IS NULL OR domain_validation_status IN ('valid', 'invalid'))"],
+      ['domain_validation_error', 'TEXT'],
       ['diagnostic_reason', 'TEXT'],
       ['reconciliation_note', 'TEXT'],
       ['finished_at', 'TEXT'],
@@ -2931,6 +2936,9 @@ export class OpenAiBudgetLedger {
         row.status !== 'rejected');
     return {
       ...row,
+      billing_status: row.status,
+      domain_validation_status: row.domain_validation_status ?? null,
+      domain_validation_error: row.domain_validation_error ?? null,
       store_mode: row.store_mode !== undefined && row.store_mode !== null ? Number(row.store_mode) : 1,
       background_mode: row.background_mode === 1,
       background_cancel_dispatched_at: row.background_cancel_dispatched_at ?? null,
@@ -3016,6 +3024,109 @@ export class OpenAiBudgetLedger {
   getAttempt(selector, { accountScope = null } = {}) {
     const options = { accountScope };
     return this.getAttemptById(selector, options) ?? this.getAttemptByLogicalId(selector, options);
+  }
+
+  findBatchLineAttemptByWorkflowId(workflowIds, {
+    accountScope = 'openai-default',
+    batchId = null,
+    customId = null,
+  } = {}) {
+    const scope = assertSafeOpenAiAccountScope(accountScope);
+    if (!this._hasTable('openai_request_ledger')) return null;
+    const cols = new Set(
+      this.db.prepare('PRAGMA table_info("openai_request_ledger")').all().map(c => String(c.name)),
+    );
+    if (!cols.has('batch_manifest_json')) return null;
+
+    const rawList = Array.isArray(workflowIds) ? workflowIds : (workflowIds ? [workflowIds] : []);
+    const wantedIds = rawList
+      .filter(id => typeof id === 'string' && id.trim().length > 0)
+      .map(id => id.trim());
+    const wantedSet = new Set(wantedIds);
+    const cleanBatchId = typeof batchId === 'string' && batchId.trim() ? batchId.trim() : null;
+    const cleanCustomId = typeof customId === 'string' && customId.trim() ? customId.trim() : null;
+    if (wantedSet.size === 0 && (!cleanBatchId || !cleanCustomId)) return null;
+
+    const rows = this.db.prepare(`
+      SELECT * FROM openai_request_ledger
+      WHERE endpoint = '/v1/batches'
+        AND account_scope = ?
+        AND batch_manifest_json IS NOT NULL
+        AND status != 'not_submitted'
+      ORDER BY created_at DESC, attempt_id DESC
+    `).all(scope);
+
+    for (const bRow of rows) {
+      if (cleanBatchId && bRow.provider_response_id !== cleanBatchId) continue;
+      let manifest = null;
+      try { manifest = JSON.parse(bRow.batch_manifest_json); } catch { manifest = null; }
+      if (!manifest || typeof manifest !== 'object') continue;
+      if (batchNeverDispatched(bRow, manifest)) continue;
+
+      const lineSpecs = manifest.line_specs && typeof manifest.line_specs === 'object'
+        ? manifest.line_specs
+        : {};
+      if (cleanBatchId && cleanCustomId && Object.hasOwn(lineSpecs, cleanCustomId)) {
+        const spec = lineSpecs[cleanCustomId];
+        const lineWfId = spec?.workflow_context?.logical_request_id ?? null;
+        if (wantedSet.size === 0 || (lineWfId && wantedSet.has(lineWfId))) {
+          return {
+            batchAttempt: this._hydrateAttemptRow(bRow),
+            customId: cleanCustomId,
+            lineSpec: spec,
+            matchedLogicalRequestId: lineWfId,
+          };
+        }
+      }
+      for (const [cid, spec] of Object.entries(lineSpecs)) {
+        if (cleanCustomId && cid !== cleanCustomId) continue;
+        const lineWfId = spec?.workflow_context?.logical_request_id ?? null;
+        if (lineWfId && wantedSet.has(lineWfId)) {
+          return {
+            batchAttempt: this._hydrateAttemptRow(bRow),
+            customId: cid,
+            lineSpec: spec,
+            matchedLogicalRequestId: lineWfId,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  recordDomainValidationOutcome(attemptIdOrLogicalId, {
+    valid,
+    reason = null,
+    accountScope = null,
+  } = {}) {
+    if (typeof valid !== 'boolean') {
+      throw new OpenAiValidationError('recordDomainValidationOutcome requires boolean valid.');
+    }
+    if (this.readOnly) {
+      return this.getAttempt(attemptIdOrLogicalId, { accountScope });
+    }
+    if (!this._hasTable('openai_request_ledger')) return null;
+    const cols = new Set(
+      this.db.prepare('PRAGMA table_info("openai_request_ledger")').all().map(c => String(c.name)),
+    );
+    if (!cols.has('domain_validation_status')) {
+      return this.getAttempt(attemptIdOrLogicalId, { accountScope });
+    }
+    const cleanReason = valid ? null : sanitizeSafeNote(reason, 'domain_validation_error');
+    const nextDomainStatus = valid ? 'valid' : 'invalid';
+    const now = this._nowIso();
+    return this._withImmediateTx(() => {
+      const existing = this.getAttempt(attemptIdOrLogicalId, { accountScope });
+      if (!existing) return null;
+      this.db.prepare(`
+        UPDATE openai_request_ledger
+        SET domain_validation_status = ?,
+            domain_validation_error = ?,
+            updated_at = ?
+        WHERE attempt_id = ?
+      `).run(nextDomainStatus, cleanReason, now, existing.attempt_id);
+      return this.getAttemptById(existing.attempt_id);
+    });
   }
 
   getActiveFences(accountScope = null) {
@@ -3735,9 +3846,28 @@ export class OpenAiBudgetLedger {
   }
 
   _selectionDispatchFrozen(selectionBatchId) {
-    if (selectionBatchId === null) return false;
-    const run = this.db.prepare('SELECT dispatch_frozen FROM selection_runs WHERE batch_id=?').get(selectionBatchId);
-    return run?.dispatch_frozen !== 0;
+    if (selectionBatchId === null || selectionBatchId === undefined) return false;
+    if (!this._hasTable('selection_runs')) return false;
+    const cols = new Set(
+      this.db.prepare('PRAGMA table_info("selection_runs")').all().map(c => String(c.name)),
+    );
+    const selectCols = ['dispatch_frozen', 'delivery_json', 'status'].filter(c => cols.has(c));
+    if (selectCols.length === 0) return false;
+    const run = this.db.prepare(
+      `SELECT ${selectCols.join(', ')} FROM selection_runs WHERE batch_id = ?`,
+    ).get(selectionBatchId);
+    if (!run) return true;
+    if (cols.has('dispatch_frozen') && run.dispatch_frozen !== 0) return true;
+    if (cols.has('delivery_json') && typeof run.delivery_json === 'string' && run.delivery_json.trim().length > 0) {
+      return true;
+    }
+    if (cols.has('status') && typeof run.status === 'string') {
+      const normalizedStatus = run.status.trim().toLowerCase();
+      if (normalizedStatus && !['active', 'running', 'in_progress', 'paused'].includes(normalizedStatus)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   _assertImmutableAndUniqueProviderId(existing, incomingRespId) {

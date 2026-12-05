@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
 import { deepReceipts, reviewed } from './helpers/card-receipts.mjs';
-import { assembleAndCommitLiveBatch, preflightCandidateForPaidOpenAi } from '../src/live-assembly.mjs';
+import { assembleAndCommitLiveBatch, preflightCandidateForPaidOpenAi, prepareLiveBatch } from '../src/live-assembly.mjs';
 import { runOptionalSpecMatcher } from '../src/pipeline.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { DEFAULT_R59_UI_READBACK, makeActivatedTestBudgetDb, makeDatedKeepaReceipt, makeSpApiFeesEstimate, runCliMem, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
@@ -49,6 +49,13 @@ test('a free public design grant attaches before the first factory and requests 
   assert.equal((await run()).batch.candidates[0].public_design_patents, undefined);
 });
 
+function extractPackedPeersFromUserContent(content) {
+  return content
+    .filter(part => part.type === 'input_text' && part.text.startsWith('{'))
+    .map(part => JSON.parse(part.text))
+    .filter(obj => typeof obj.asin === 'string');
+}
+
 test('nine visual peers share one request while the price band and Q31 retain each individual verdict', async t => {
   const rows = Array.from({ length: 10 }, (_, index) => ({
     asin: index === 0 ? 'B0SYNPEER1' : 'B0SYNX' + String(index).padStart(4, '0'),
@@ -56,7 +63,10 @@ test('nine visual peers share one request while the price band and Q31 retain ea
   }));
   const { entry, run } = trial(t, rows, [], 40);
   const singles = entry.selection_evidence.spec_matches;
-  for (const packet of singles.slice(0, 9)) packet.input.evidence_refs = ['photo-' + packet.input.peer_listing.asin];
+  for (const packet of singles.slice(0, 9)) {
+    packet.input.evidence_refs = ['photo-' + packet.input.peer_listing.asin];
+    packet.input.images = [singles[0].input.images[0], singles[0].input.images[1]];
+  }
   let requests = 0;
   const outputRows = peers => peers.map(({ asin, scope, evidence_refs }) => ({
     asin, scope, buyer_task: entry.form.buyer_task,
@@ -68,8 +78,12 @@ test('nine visual peers share one request while the price band and Q31 retain ea
     responseExecutor: async request => {
       requests++;
       const content = request.input.find(message => message.role === 'user').content;
-      assert.equal(content.filter(part => part.type === 'input_image').length, 1, 'shared photo supplied once');
-      const { peers } = JSON.parse(content[0].text);
+      assert.equal(
+        content.filter(part => part.type === 'input_text' && part.text.startsWith('[Target Candidate Reference Photo')).length,
+        1,
+        'shared target photo supplied once',
+      );
+      const peers = extractPackedPeersFromUserContent(content);
       return { contract: 'SpecMatcherPack', schema_version: 1, matches: outputRows(peers) };
     },
   });
@@ -84,7 +98,7 @@ test('nine visual peers share one request while the price band and Q31 retain ea
   const corrupt = await runOptionalSpecMatcher(singles.slice(0, 9).map(row => row.input), {
     enabled: true, packSize: 10,
     responseExecutor: async request => {
-      const result = outputRows(JSON.parse(request.input[1].content[0].text).peers);
+      const result = outputRows(extractPackedPeersFromUserContent(request.input[1].content));
       result[0].evidence_refs = result[1].evidence_refs;
       return { contract: 'SpecMatcherPack', schema_version: 1, matches: result };
     },
@@ -104,7 +118,7 @@ test('packed SpecMatcher limits active calls to four and isolates a failed group
   let active = 0;
   let maximum = 0;
   const running = runOptionalSpecMatcher(peers, { enabled: true, responseExecutor: async request => {
-    const { peers: subjects } = JSON.parse(request.input[1].content[0].text);
+    const subjects = extractPackedPeersFromUserContent(request.input[1].content);
     const callIndex = sizes.length;
     sizes.push(subjects.length);
     maximum = Math.max(maximum, ++active);
@@ -139,10 +153,15 @@ test('openai-task groups peer inputs on the CLI and replays the signed groups wi
   const sizes = [];
   const hooks = { testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl: async (_, init) => {
     assert.equal(init.method, 'POST');
-    const { peers, buyer_task } = JSON.parse(JSON.parse(init.body).input[1].content[0].text);
+    const content = JSON.parse(init.body).input[1].content;
+    const { buyer_task } = JSON.parse(content[0].text);
+    const peers = extractPackedPeersFromUserContent(content);
     sizes.push(peers.length);
     const matches = peers.map(peer => ({ asin: peer.asin, scope: peer.scope, buyer_task,
-      verdict: 'exact_match', comparable_for_q31: true, reason: 'Matched synthetic kit.', evidence_refs: peer.evidence_refs }));
+      verdict: 'exact_match', comparable_for_q31: true, variant_role: 'target_complete_kit',
+      sub_form_id: null, visual_mold_cluster_id: null, contains_wood_or_bamboo: 'unknown',
+      contains_magnet: 'unknown', fba_rate_card_family: 'standard',
+      reason: 'Matched synthetic kit.', evidence_refs: peer.evidence_refs }));
     return Response.json({ id: 'resp_syn_pack_' + sizes.length, status: 'completed', model: 'gpt-6.1-terra',
       usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: 'message', content: [{ type: 'output_text',
         text: JSON.stringify({ contract: 'SpecMatcherPack', schema_version: 1, matches }) }] }] });
@@ -690,7 +709,8 @@ test('bound exact bids keep their common observation period and nested exact ran
   main.receipt = selectionTaskReceipt('main-purchase-entry', main.input, { ...main.receipt.result, evidence_refs: [reverseRef] });
   main.receipt_sha256 = sha256Hex(canonicalJson(main.receipt));
   entry.raw_receipt_files.push(reverseRef);
-  writeFileSync(join(dir, reverseRef), JSON.stringify({ data: { dataMonth: '202611', items: [{ query: 'synthetic box' }] } }));
+  writeFileSync(join(dir, reverseRef), JSON.stringify({ data: { dataMonth: '202611',
+    items: main.input.reverse_receipts[0].terms.map(t => ({ query: t.query, searchVolume: t.monthly_searches })) } }));
   assert.equal(readSelectionEvidence(entry, savedForm, dir, '2026-11-28').bids.volume_period, '202611');
   const plan = extractSifThreeTierBidPlan({ queries: [
     { query: 'synthetic box', ss_row: { ppc: { exact: { min: 0.4, value: 0.6, max: 0.9 } } } },
@@ -733,10 +753,10 @@ test('seasonal cards build both operating periods from observed prices and quote
 test('every price scenario carries wood and magnetic freight from the card specification', async t => {
   const peers = [{ asin: 'B0SYNPEER1', price: 50, monthlySales: 100 }, { asin: 'B0SYNPEER2', price: 30, monthlySales: 90 }];
   for (const [physicalSpec, surcharge] of [
-    [{ material: 'aluminum_alloy', structure: 'grinder_with_magnetic_catch_cup' }, 1],
-    [{ material: 'solid_olivewood' }, 1],
+    [{ material: 'aluminum_alloy', contains_magnet: true }, 1],
+    [{ material: 'solid_olivewood', contains_wood_or_bamboo: true }, 1],
     [{ material: 'steel', is_wood_or_magnetic: true }, 1],
-    [{ material: 'stainless_steel', structure: 'non_magnetic_lid' }, 0],
+    [{ material: 'stainless_steel', contains_wood_or_bamboo: false, contains_magnet: false }, 0],
   ]) {
     const { entry, run } = pricedTrial(t, peers);
     entry.form.physical_spec = physicalSpec;
@@ -753,6 +773,7 @@ test('every price scenario carries wood and magnetic freight from the card speci
 test('a verified category referral rule prices every peer using the single rate or its applicable tier', async t => {
   const peers = [{ asin: 'B0SYNPEER1', price: 50, monthlySales: 100 }, { asin: 'B0SYNPEER2', price: 30, monthlySales: 90 }];
   const { entry, run, dir } = pricedTrial(t, peers);
+  entry.fee_category = 'Consumer Electronics';
   const estimate = (price, rate) => makeSpApiFeesEstimate({ asin: peers[0].asin, priceUsd: price, referralUsd: price * rate, fbaUsd: 4 });
   for (const [fees, expectedLow] of [
     [estimate(50, 0.08), 0.08],
@@ -772,6 +793,8 @@ test('a verified category referral rule prices every peer using the single rate 
   }
   // At the reference price, the first $30 costs 5% and the remaining $20 costs 12.5% ($4 in total).
   // At $30, the same published schedule charges only the first tier.
+  delete entry.fee_category;
+  delete entry.sp_api_calibration_inputs.catalogItemRaw.productTypes;
   const fees = estimate(50, 0.08);
   entry.sp_api_calibration_inputs.feesEstimateRaw = fees;
   writeFileSync(join(dir, entry.raw_receipt_files.find(name => name.endsWith('-feesEstimateRaw.json'))), JSON.stringify(fees));
@@ -784,7 +807,7 @@ test('a verified category referral rule prices every peer using the single rate 
   assert.deepEqual((await run()).batch.candidates[0].economics.scenarios.map(({ cost_ledger }) => cost_ledger.referral_terms.referral_fraction),
     [0.05, 0.08]);
   entry.raw_receipt_files.pop();
-  const sparse = { FeesEstimateResultList: [estimate(50, 0.08).FeesEstimateResult, estimate(20, 0.12).FeesEstimateResult] };
+  const sparse = { FeesEstimateResultList: [estimate(50, 0.16).FeesEstimateResult, estimate(20, 0.20).FeesEstimateResult] };
   entry.sp_api_calibration_inputs.feesEstimateRaw = sparse;
   writeFileSync(join(dir, entry.raw_receipt_files.find(file => file.endsWith('-feesEstimateRaw.json'))), JSON.stringify(sparse));
   const unmatched = (await run()).batch.candidates[0].economics.scenarios.find(scenario => scenario.cost_ledger.price_usd === 30);
@@ -1432,18 +1455,28 @@ test('selectedBids prefers newer dated period 2026-12-01 over 202610 and undated
   const { entry, dir, savedForm } = trial(t);
   const main = entry.selection_evidence.main_purchase_entry;
   const term = main.input.reverse_receipts[0].terms[0].query;
+  for (const [name, body] of [
+    ['oct.json', { dataMonth: '2026-10', items: [{ keyword: term, searchVolume: 9000, ppc: { exact: { value: 0.5 } } }] }],
+    ['dec.json', { periodEnd: '2026-12-01', items: [{ keyword: term, searchVolume: 1200, ppc: { exact: { value: 2.4 } } }] }],
+    ['rolling.json', { dataMonth: 'NEAR_30_DAYS', items: [{ keyword: term, searchVolume: 5000, ppc: { exact: { value: 0.2 } } }] }],
+  ]) {
+    writeFileSync(join(dir, name), JSON.stringify(body));
+    entry.raw_receipt_files.push(name);
+  }
   main.input.reverse_receipts = [
-    { provider: 'sellersprite', receipt_ref: 'oct', dataMonth: '2026-10', terms: [{ query: term, exact_bid_usd: 0.5, monthly_searches: 9000 }] },
-    { provider: 'sellersprite', receipt_ref: 'dec', periodEnd: '2026-12-01', terms: [{ query: term, exact_bid_usd: 2.4, monthly_searches: 1200 }] },
-    { provider: 'sellersprite', receipt_ref: 'rolling', dataMonth: 'NEAR_30_DAYS', terms: [{ query: term, exact_bid_usd: 0.2, monthly_searches: 5000 }] },
+    { provider: 'sellersprite', receipt_ref: 'oct.json', dataMonth: '2026-10', terms: [{ query: term, exact_bid_usd: 0.5, monthly_searches: 9000 }] },
+    { provider: 'sellersprite', receipt_ref: 'dec.json', periodEnd: '2026-12-01', terms: [{ query: term, exact_bid_usd: 2.4, monthly_searches: 1200 }] },
+    { provider: 'sellersprite', receipt_ref: 'rolling.json', dataMonth: 'NEAR_30_DAYS', terms: [{ query: term, exact_bid_usd: 0.2, monthly_searches: 5000 }] },
+    { provider: 'sellersprite', receipt_ref: 'unbound-model-input.json', periodEnd: '2026-12-15', terms: [{ query: term, exact_bid_usd: 9.9, monthly_searches: 99999 }] },
   ];
   main.receipt = selectionTaskReceipt('main-purchase-entry', main.input, {
-    ...main.receipt.result, main_entries: [term], long_tail_opportunistic_terms: [], evidence_refs: ['oct', 'dec', 'rolling'],
+    ...main.receipt.result, main_entries: [term], long_tail_opportunistic_terms: [], evidence_refs: ['oct.json', 'dec.json', 'rolling.json'],
   });
   main.receipt_sha256 = sha256Hex(canonicalJson(main.receipt));
   const bids = readSelectionEvidence(entry, savedForm, dir, '2026-12-03').bids;
   assert.equal(bids.volume_period, '2026-12-01');
   assert.equal(bids.entries[0].sellersprite.value, 2.4);
+  assert.equal(bids.entries[0].volume.value, 1200);
 });
 
 test('demand rejects 7-day partial slices and missing-ASIN rows, Keepa breaks same-day ties by ISO timestamp, and wood species trigger Kaiqi surcharge', t => {
@@ -1488,14 +1521,115 @@ test('demand rejects 7-day partial slices and missing-ASIN rows, Keepa breaks sa
   assert.equal(keepaMap.get('B0SYNTIE01').current_price_usd, 24.99);
 
   const { entry, dir, savedForm } = trial(t);
-  for (const specMaterial of ['acacia', 'bamboo', 'oak', '胡桃木', '竹木']) {
+  for (const [flags, expected] of [
+    [{ contains_wood_or_bamboo: true }, true],
+    [{ contains_magnet: true }, true],
+    [{ contains_wood_or_bamboo: 'yes' }, true],
+    [{ contains_wood_or_bamboo: false, contains_magnet: false }, false],
+    [{ contains_wood_or_bamboo: 'no', contains_magnet: 'no' }, false],
+  ]) {
     const e = structuredClone(entry);
-    e.physical_spec = { material: specMaterial };
-    assert.equal(readSelectionEvidence(e, { ...savedForm, grade_or_material: specMaterial }, dir, '2026-11-28').is_wood_or_magnetic, true, specMaterial);
+    e.physical_spec = { material: 'synthetic_composite', ...flags };
+    assert.equal(readSelectionEvidence(e, savedForm, dir, '2026-11-28').is_wood_or_magnetic, expected, JSON.stringify(flags));
   }
-  for (const nonWood of ['ABS 仿木纹', '竹纤维毛巾']) {
-    const e = structuredClone(entry);
-    e.physical_spec = { material: nonWood };
-    assert.equal(readSelectionEvidence(e, { ...savedForm, grade_or_material: nonWood }, dir, '2026-11-28').is_wood_or_magnetic, false, nonWood);
+  const unknownWood = structuredClone(entry);
+  unknownWood.physical_spec = { material: 'ABS 仿木纹' };
+  const unknownProof = readSelectionEvidence(unknownWood, savedForm, dir, '2026-11-28');
+  assert.equal(unknownProof.is_wood_or_magnetic, false);
+  assert.equal(unknownProof.wood_or_magnet_status, 'unknown');
+});
+
+test('intra-band $50.00/$50.01 fee cliff scenarios surface inside [P25, P75] and multi-variant parent untagged reviews never falsify Q31 child launch', async t => {
+  const { entry, savedForm, dir, store } = trial(t, [{
+    asin: 'B0SYNPEER1',
+    parentAsin: 'B0SYNPAR99',
+    variations: 4,
+    availableDate: '2026-10-15',
+    price: 40,
+    monthlySales: 1500,
+    title: 'Synthetic desktop organizer',
+  }]);
+  // 1) Multi-variant parent untagged review protection
+  const parentReviewsFile = 'parent-untagged-reviews.json';
+  writeFileSync(join(dir, parentReviewsFile), JSON.stringify({
+    asin: 'B0SYNPAR99',
+    parentAsin: 'B0SYNPAR99',
+    reviews: [{ reviewId: 'R-UNTAGGED-1', date: '2024-01-05', stars: 5, content: 'Great older color sibling!' }],
+  }));
+  const mvEntry = structuredClone(entry);
+  mvEntry.raw_receipt_files = [...mvEntry.raw_receipt_files, parentReviewsFile];
+  const mvProof = readSelectionEvidence(mvEntry, savedForm, dir, '2026-11-28', null, store);
+  const newcomerIds = (mvProof.cohort?.members ?? []).filter(r => r.status === 'qualified').map(r => r.asin);
+  assert.ok(newcomerIds.includes('B0SYNPEER1'), 'Untagged parent review must not falsely disqualify a young child ASIN as prelaunch review hijacking');
+
+  // 2) Intra-band $50.00 / $50.01 cliff scenarios generated when [P25, P75] spans $48..$54
+  const cliffDir = mkdtempSync(join(tmpdir(), 'cliff-band-'));
+  const cliffStore = openSelectionStore(':memory:');
+  try {
+    const cliffCand = structuredClone(template);
+    cliffCand.id = 'form-cliff-50';
+    cliffCand.screening.reference_price_usd.value = 52;
+    const cliffFormInput = {
+      form_id: 'form-cliff-50',
+      label: 'Cliff 50 Test',
+      buyer_task: 'Store small parts',
+      leaf_node_path: '111111',
+      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+      contains_wood_or_bamboo: false,
+      contains_magnet: false,
+      fba_rate_card_family: 'standard',
+      canonical_fee_category: 'Home and Kitchen',
+    };
+    const cliffForm = cliffStore.upsertCandidateForm(cliffFormInput).form;
+    const ev = selectionEvidenceFixture({
+      dir: cliffDir,
+      form: cliffForm,
+      candidate: cliffCand,
+      asOfDate: '2026-11-28',
+      items: [
+        { asin: 'B0CLIFLOW1', price: 48.00, monthlySales: 120, availableDate: '2025-05-01' },
+        { asin: 'B0SYNPEER1', price: 52.00, monthlySales: 150, availableDate: '2025-05-01' },
+        { asin: 'B0CLIFHIG2', price: 54.00, monthlySales: 120, availableDate: '2025-05-01' },
+      ],
+    });
+    writeFileSync(join(cliffDir, 'kit.png'), Buffer.from(TINY_PNG_DATA_URI.split(',')[1], 'base64'));
+    const quote = bindQuoteEvidence({
+      quote_id: 'q-cliff',
+      redacted_screenshot_path: 'kit.png',
+      factory_id: 'fac-cliff',
+      spec_variant_key: 'default',
+      unit_price_cny: 130,
+      fx_cny_per_usd: 7.2,
+      pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 },
+      pkg_confirmed_by_factory: true,
+      raw_readback_ref: 'syn-rb',
+      ui_readback: DEFAULT_R59_UI_READBACK,
+      offer_id: 'off-cliff',
+      sku_id: 's1',
+      sku_label: '齐套',
+      order_units: 100,
+      goods_cny_total: 13000,
+      sku_lines: [{ offer_id: 'off-cliff', sku_id: 's1', component_id: 'unit', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 130, regular_goods_promo_false: true }],
+      observed_at: '2026-11-28',
+    }, cliffForm, { baseDir: cliffDir });
+    const prepared = prepareLiveBatch({
+      store: cliffStore,
+      profile,
+      specBaseDir: cliffDir,
+      deferReview: true,
+      spec: {
+        batch_id: 'cliff-batch',
+        as_of_date: '2026-11-28',
+        allow_synthetic_ids: true,
+        candidates: [{ ...ev, form: cliffFormInput, candidate: cliffCand, quotes_1688: [quote] }],
+      },
+    });
+    const builtScenarios = prepared.boundBatch.candidates[0].economics.scenarios;
+    const scenarioPrices = builtScenarios.map(s => s.cost_ledger.price_usd);
+    assert.ok(scenarioPrices.includes(50.00), `Expected $50.00 cliff breakpoint in [${scenarioPrices.join(', ')}]`);
+    assert.ok(scenarioPrices.includes(50.01), `Expected $50.01 cliff breakpoint in [${scenarioPrices.join(', ')}]`);
+  } finally {
+    cliffStore.close();
+    rmSync(cliffDir, { recursive: true, force: true });
   }
 });

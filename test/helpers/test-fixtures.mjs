@@ -14,6 +14,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { crc32, deflateSync } from 'node:zlib';
 import { openOpenAiBudgetLedger } from '../../src/openai/budget-ledger.mjs';
 import { runPhase2Cli } from '../../src/phase2-cli.mjs';
 
@@ -48,6 +49,34 @@ export function loadSyntheticBatch() {
 export const SYNTHETIC_QUOTE_IMAGE = 'fixtures/synthetic-quote.png';
 export const TINY_PNG_B64 = readFileSync(join(REPO_ROOT, SYNTHETIC_QUOTE_IMAGE)).toString('base64');
 export const TINY_PNG_DATA_URI = `data:image/png;base64,${TINY_PNG_B64}`;
+
+function pngChunk(type, data) {
+  const typeBuf = Buffer.from(type, 'ascii');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])) >>> 0, 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+export function makePeerPngDataUri(seed = 0) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB color
+  const s = Number(seed) || 0;
+  const rawScanline = Buffer.from([0, (37 + s * 53) & 0xff, (129 + s * 97) & 0xff, (211 + s * 29) & 0xff]);
+  const pngBytes = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(rawScanline)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  return `data:image/png;base64,${pngBytes.toString('base64')}`;
+}
+
+export const PEER_TINY_PNG_DATA_URI = makePeerPngDataUri(0);
 
 export function removeTemporaryFixtureDirectory(dir) {
   try {

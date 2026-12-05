@@ -17,7 +17,7 @@ import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { attachStoreDiscoveryProvenance, containsCompanionQuery } from './discovery.mjs';
 import { evaluationSpecification, qualifyingPresentationSpecs } from './candidate-specification.mjs';
 import { calculateEconomics } from './economics.mjs';
-import { selectionObservationWindow } from './observations.mjs';
+import { selectionObservationWindow, toUsSiteCalendarDate } from './observations.mjs';
 import { buildCanonicalEvergreenScenario2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
 export { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
 import { classifySizeTier2027, computeOrderPlan, getFba2027RateTableSnapshot, saleableSetCoverageIssues } from './fba-calculator.mjs';
@@ -31,7 +31,7 @@ import { cardEconomicsSha256 } from './card-review-packet.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
 import { attachSelectionPresentation, readSelectionImage } from './selection-presentation.mjs';
-import { next1688SearchAction } from './sourcing-browser.mjs';
+import { next1688SearchAction, verify1688SettlementReadback } from './sourcing-browser.mjs';
 import { scoreBatch, scoreCandidate } from './scoring.mjs';
 import { activeSelectionClaim, assertBatchDispatchOpen, canonicalJson, computeEvidenceBundleHash, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
 import { addBigRat, divBigRat, mulBigRat, ratCmp, roundBigRat, toBigRat } from './utils/rational.mjs';
@@ -113,29 +113,55 @@ function agreesWithSetCheckout(lines, attributes) {
 }
 
 function resolveFactoryPackage(quote, findings) {
-  const reportedDimensions = findings?.package_dimensions_mm;
-  const weightGrams = findings?.package_weight_g;
+  const isBareProductOnly = findings?.package_basis === 'bare_product_only' || findings?.pkg_source === 'bare_product_only';
+  const structuredSidesMm = [findings?.pkg_length_mm, findings?.pkg_width_mm, findings?.pkg_height_mm];
+  const hasStructuredSides = !isBareProductOnly && structuredSidesMm.every(mm => finite(mm) && mm > 0);
+  const reportedDimensions = !isBareProductOnly ? findings?.package_dimensions_mm : null;
+  const weightGrams = !isBareProductOnly ? (findings?.pkg_weight_g ?? findings?.package_weight_g) : null;
   const parts = reportedDimensions?.trim().split(/\s*[×x*]\s*/i) ?? [];
-  const sidesCm = parts.map(part => Number(part.replace(/\s*(?:mm|毫米)$/i, '')) / 10);
+  const parsedStringSidesCm = parts.map(part => Number(part.replace(/\s*(?:mm|毫米)$/i, '')) / 10);
+  const sidesCm = hasStructuredSides
+    ? structuredSidesMm.map(mm => mm / 10)
+    : parsedStringSidesCm;
   const hasSides = sidesCm.length === 3 && sidesCm.every(side => finite(side) && side > 0);
   const [length_cm, width_cm, height_cm] = sidesCm;
   const measured = { ...(hasSides ? { length_cm, width_cm, height_cm } : {}),
     ...(weightGrams == null ? {} : { unit_weight_kg: weightGrams / 1000 }) };
+  const rawTrimFeasibility = findings?.packaging_trim_feasibility;
+  const normalizedTrimFeasibility =
+    rawTrimFeasibility === 'not_feasible_bare_product_blocks' ||
+    rawTrimFeasibility === 'no_void_cannot_trim' ||
+    rawTrimFeasibility === 'infeasible_rigid_flush' ||
+    rawTrimFeasibility === false
+      ? 'infeasible_rigid_flush'
+      : rawTrimFeasibility === 'feasible_without_structural_risk' ||
+          rawTrimFeasibility === 'trim_lte_10mm_safe' ||
+          rawTrimFeasibility === true
+        ? true
+        : undefined;
+  const bareExtras = {
+    ...(finite(findings?.bare_product_length_mm) && findings.bare_product_length_mm > 0 ? { bare_product_length_mm: findings.bare_product_length_mm } : {}),
+    ...(finite(findings?.bare_product_width_mm) && findings.bare_product_width_mm > 0 ? { bare_product_width_mm: findings.bare_product_width_mm } : {}),
+    ...(finite(findings?.bare_product_height_mm) && findings.bare_product_height_mm > 0 ? { bare_product_height_mm: findings.bare_product_height_mm } : {}),
+    ...(normalizedTrimFeasibility !== undefined ? { packaging_trim_feasibility: normalizedTrimFeasibility } : {}),
+  };
   if (hasSides && weightGrams != null) {
-    return { pkg: normalizePackageImperialAndMetric(measured).pkg, pkg_confirmed_by_factory: true };
+    return { pkg: { ...normalizePackageImperialAndMetric(measured).pkg, ...bareExtras }, pkg_confirmed_by_factory: true };
   }
 
   const draft = quote.pkg ?? quote.pkg_cm;
   if (!draft) return { pkg: null, pkg_confirmed_by_factory: false };
   const { pkg, pkg_cm } = normalizePackageImperialAndMetric(draft);
-  if (quote.pkg_confirmed_by_factory !== true) return { pkg, pkg_confirmed_by_factory: false };
+  const enrichedPkg = Object.keys(bareExtras).length > 0 ? { ...pkg, ...bareExtras } : pkg;
+  if (quote.pkg_confirmed_by_factory !== true) return { pkg: enrichedPkg, pkg_confirmed_by_factory: false };
   const confirmed = normalizePackageImperialAndMetric({ ...pkg_cm, ...measured }).pkg;
   const sortedSides = box => [box.length_in, box.width_in, box.height_in].sort((a, b) => a - b);
   const draftSides = sortedSides(pkg);
-  const dimensionsAgree = reportedDimensions == null || (hasSides && sortedSides(confirmed)
+  const hasReportedDims = hasStructuredSides || reportedDimensions != null;
+  const dimensionsAgree = !hasReportedDims || (hasSides && sortedSides(confirmed)
     .every((side, index) => side === Number(draftSides[index].toFixed(4))));
   const weightAgrees = weightGrams == null || confirmed.unit_weight_lb === Number(pkg.unit_weight_lb.toFixed(4));
-  return { pkg, pkg_confirmed_by_factory: dimensionsAgree && weightAgrees };
+  return { pkg: enrichedPkg, pkg_confirmed_by_factory: dimensionsAgree && weightAgrees };
 }
 
 /**
@@ -193,20 +219,21 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     return sha256Hex(Buffer.from(url.slice(url.indexOf(',') + 1), 'base64')) === screenshot.sha256;
   });
   const vis = inspection?.result;
-  const destination = attributes.destination_city ?? rawQuote.redacted_destination;
+  const visDims = vis?.dimension_weight_findings;
+  const visDestObj = (visDims?.destination_province || visDims?.destination_city)
+    ? { destination_province: visDims.destination_province ?? null, destination_city: visDims.destination_city ?? null }
+    : null;
+  const visDest = [visDims?.destination_province, visDims?.destination_city].filter(nonemptyStr).join('') || null;
+  const destination = attributes.destination_city ?? visDest ?? rawQuote.redacted_destination;
+  const shenzhenOk = isShenzhenDestination(destination) || Boolean(visDestObj && isShenzhenDestination(visDestObj));
   const visionPassed = PASSED_1688_VISION_VERDICTS.includes(vis?.spec_match_verdict) && vis.component_gaps?.length === 0;
   const kitVerified = visionPassed && rawQuote.complete_set_verified !== false && rawQuote.accessories_verified_complete !== false;
+  const rawGoodsPromo = attributes.goods_first_order_promotion ?? vis?.goods_first_order_promotion ?? rawQuote.goods_first_order_promotion;
+  const promoUnverified = rawGoodsPromo === 'unknown';
   let quoteStatus = rawQuote.quote_status ?? 'verified';
   if (vis?.spec_match_verdict === 'mismatch' || quoteStatus === 'rejected_spec') quoteStatus = 'rejected_spec';
-  else if (!sameImage || !kitVerified || !amountAgrees || !isShenzhenDestination(destination) ||
+  else if (!sameImage || !kitVerified || !amountAgrees || promoUnverified || !shenzhenOk ||
       !Number.isSafeInteger(orderUnits) || orderUnits < BUSINESS_THRESHOLDS.min_order_units || invalid1688ReadbackField(rawQuote.ui_readback)) quoteStatus = 'pending';
-  const actualCompleteSets = ['verified', 'superseded_uncompetitive'].includes(quoteStatus)
-    ? Math.min(orderUnits, rawQuote.actual_complete_sets ?? orderUnits) : 0;
-
-  // M6 #10: Never invent a 30-day expiry date; keep expires_at strictly null unless supplier explicitly stated one.
-  const expiresAt = rawQuote.supplier_stated_expiry === true && nonemptyStr(rawQuote.expires_at)
-    ? rawQuote.expires_at.trim()
-    : null;
 
   const expComps = Array.isArray(rawQuote.expected_components) ? rawQuote.expected_components : null;
   const singleExpectedCompId = expComps && expComps.length === 1 && expComps[0]?.qty_per_saleable_set === 1 && nonemptyStr(expComps[0]?.component_id)
@@ -223,22 +250,68 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     moq_qty: attributes.moq_qty ?? rawQuote.moq_sets ?? orderUnits,
     ordered_qty: orderUnits,
     unit_price_cny: unitPriceCny,
-    regular_goods_promo_false: rawQuote.goods_first_order_promotion !== true,
+    regular_goods_promo_false: rawGoodsPromo !== true && rawGoodsPromo !== 'unknown',
   }] : []);
+
+  const hasStructuredSettlementObs = Boolean(
+    rawQuote.settlement_observation ||
+    (isPlainObject(rawQuote.ui_readback) && (
+      rawQuote.ui_readback.quantity_field_blurred !== undefined ||
+      rawQuote.ui_readback.regular_goods_cny_total !== undefined ||
+      rawQuote.ui_readback.applied_sku_quantities !== undefined
+    )),
+  );
+  let settlementReadbackIssue = null;
+  if (hasStructuredSettlementObs && ['verified', 'superseded_uncompetitive'].includes(quoteStatus)) {
+    const settlementObs = rawQuote.settlement_observation ?? {
+      ui_readback: { redacted_destination: destination, ...rawQuote.ui_readback },
+      screenshot: screenshot ? { bytes: screenshot.bytesBuffer, captured_at: Date.now() } : null,
+    };
+    const settlementCheck = verify1688SettlementReadback(
+      { sku_lines: skuLines, allocated_sets: orderUnits, total_goods_cny: goodsTotal },
+      settlementObs,
+    );
+    if (!settlementCheck.ok) {
+      quoteStatus = 'pending';
+      settlementReadbackIssue = settlementCheck.missing_or_mismatched;
+    }
+  }
+  const actualCompleteSets = ['verified', 'superseded_uncompetitive'].includes(quoteStatus)
+    ? Math.min(orderUnits, rawQuote.actual_complete_sets ?? orderUnits) : 0;
+
+  // M6 #10: Never invent a 30-day expiry date; keep expires_at strictly null unless supplier explicitly stated one.
+  const expiresAt = rawQuote.supplier_stated_expiry === true && nonemptyStr(rawQuote.expires_at)
+    ? rawQuote.expires_at.trim()
+    : null;
+
+  const resolvedFreebieFlags = isPlainObject(vis?.sensitive_freebie_flags)
+    ? vis.sensitive_freebie_flags
+    : (isPlainObject(rawQuote.sensitive_freebie_flags) ? rawQuote.sensitive_freebie_flags : {});
 
   return {
     quote_id: quoteId,
     form_id: formId,
     spec_variant_key: nonemptyStr(rawQuote.spec_variant_key) ? rawQuote.spec_variant_key.trim() : null,
     supersede_same_spec: rawQuote.supersede_same_spec === true || rawQuote.supersede_expensive_same_spec === true,
+    supersede_same_spec_default: rawQuote.keep_parallel_spec !== true && rawQuote.supersede_same_spec !== false,
     keep_parallel_spec: rawQuote.keep_parallel_spec === true,
     ...(rawQuote.manual_owner_entry === true ? { manual_owner_entry: true } : {}),
-    factory_id: nonemptyStr(rawQuote.factory_id) ? rawQuote.factory_id.trim() : (nonemptyStr(rawQuote.supplier_name) ? rawQuote.supplier_name.trim() : null),
+    factory_id: [rawQuote.factory_id, rawQuote.supplier_id, rawQuote.seller_member_id, rawQuote.company_name, rawQuote.supplier_name]
+      .find(nonemptyStr)?.trim() ?? null,
+    ...(nonemptyStr(rawQuote.supplier_id) ? { supplier_id: rawQuote.supplier_id.trim() } : {}),
+    ...(nonemptyStr(rawQuote.seller_member_id) ? { seller_member_id: rawQuote.seller_member_id.trim() } : {}),
+    ...(nonemptyStr(rawQuote.credit_code) ? { credit_code: rawQuote.credit_code.trim() } : {}),
+    ...(nonemptyStr(rawQuote.company_name) ? { company_name: rawQuote.company_name.trim() } : {}),
+    ...(nonemptyStr(rawQuote.shop_url) ? { shop_url: rawQuote.shop_url.trim() } : {}),
+    ...(vis?.supplier_role_signal ? { supplier_role_signal: vis.supplier_role_signal } : {}),
+    ...(vis?.cloned_from_prior_cluster_id ? { cloned_from_prior_cluster_id: vis.cloned_from_prior_cluster_id } : {}),
     supplier_name: nonemptyStr(rawQuote.supplier_name) ? rawQuote.supplier_name.trim() : '1688 Source Factory',
     pricing_basis: rawQuote.pricing_basis ?? 'bare_goods_1688',
     bare_goods_screening: rawQuote.bare_goods_screening !== false,
     require_ui_readback: true,
     ui_readback: isPlainObject(rawQuote.ui_readback) ? rawQuote.ui_readback : null,
+    ...(settlementReadbackIssue ? { settlement_readback_issue: settlementReadbackIssue } : {}),
+    sensitive_freebie_flags: resolvedFreebieFlags,
     ...(vis ? { vision_inspection: vis, vision_receipt_sha256: inspection.receipt_sha256 } : {}),
     ...resolveFactoryPackage(rawQuote, vis?.dimension_weight_findings),
     fx_cny_per_usd: rawQuote.fx_cny_per_usd,
@@ -249,7 +322,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     complete_set_verified: quoteStatus === 'verified' && actualCompleteSets >= BUSINESS_THRESHOLDS.min_order_units,
     goods_cny_total: goodsTotal,
     domestic_freight_cny_total: finite(rawQuote.domestic_freight_cny_total) ? rawQuote.domestic_freight_cny_total : null,
-    goods_first_order_promotion: Boolean(rawQuote.goods_first_order_promotion),
+    goods_first_order_promotion: Boolean(rawGoodsPromo === true),
     freight_first_order_promotion: Boolean(rawQuote.freight_first_order_promotion),
     lead_time_days: attributes.lead_time_days ?? rawQuote.lead_time_days ?? null,
     redacted_destination: destination ?? '待核实',
@@ -633,16 +706,31 @@ function applySavedCardResearch(candidate, entry, {
     const item = profile.group_budgets.flatMap(group => group.items).find(row => row.id === id);
     const level = ['none', 'weak', 'moderate', 'strong'].indexOf(rubric.output.support_level);
     judgments[id] = { anchor: item.mapping.anchors[level]?.score ?? null, reason: rubric.output.reason,
-      route: rubric.route ?? null, evidence: [...rubric.output.evidence_refs, rubric.sha] };
+      route: rubric.output?.route ?? rubric.route ?? null, evidence: [...rubric.output.evidence_refs, rubric.sha] };
   }
   const evidence = attachments.qualitative_inputs.evidence;
   if (evidence.length) {
+    const fbaPeerSellers = new Set((proof.listings ?? []).map(r => r?.sellerId ?? r?.seller_id ?? r?.seller).filter(Boolean));
+    const marketSellerCount = fbaPeerSellers.size > 0
+      ? fbaPeerSellers.size
+      : (Array.isArray(proof.listings) && proof.listings.length > 0 ? proof.listings.length : null);
+    const refPriceUsd = candidate.screening?.reference_price_usd?.value ?? null;
     const facts = resolveStage1QualitativeJudgments({
       ...attachments.qualitative_inputs, default_target_variant_asin: candidate.screening?.reference_price_usd?.target_variant_asin,
       spec_verification: candidate.judgments?.existing_solution_fit, patent_visual_comparisons: attachments.patent_visual_comparisons,
       public_design_patents: candidate.public_design_patents, patent_view_gaps: packets?.patent_view_gaps,
+      market_seller_count: marketSellerCount, reference_price_usd: refPriceUsd,
     });
     candidate.judgments = { ...candidate.judgments, ...facts.judgments };
+    if (Array.isArray(facts.objective_tags) && facts.objective_tags.length > 0) {
+      candidate.objective_tags = [...new Set([...(candidate.objective_tags ?? []), ...facts.objective_tags])];
+      if (facts.objective_tags.includes('寡头高利·二阶段专利预警')) {
+        candidate.presentation = {
+          ...(candidate.presentation ?? {}),
+          risks: [...new Set([...(candidate.presentation?.risks ?? []), '寡头高利·二阶段专利预警'])],
+        };
+      }
+    }
     candidate.patent_visual_comparisons = attachments.patent_visual_comparisons;
     candidate.patent_view_gaps = facts.patent_view_gaps;
     if (facts.awaiting_patent_views) candidate.selection_hold = 'pending_evidence';
@@ -707,7 +795,10 @@ export function prepareLiveBatch({
     throw new TypeError('live-batch spec contains a secret/credential token.');
   }
 
-  const effectiveAsOf = nonemptyStr(asOfDate) ? asOfDate.trim() : (nonemptyStr(spec.as_of_date) ? spec.as_of_date.trim() : new Date().toISOString().slice(0, 10));
+  const fallbackNow = store?._now ? store._now() : new Date().toISOString();
+  const effectiveAsOf = nonemptyStr(asOfDate)
+    ? asOfDate.trim()
+    : (nonemptyStr(spec.as_of_date) ? spec.as_of_date.trim() : (toUsSiteCalendarDate(fallbackNow) ?? fallbackNow.slice(0, 10)));
   const effectiveBatchId = nonemptyStr(batchId) ? batchId.trim() : (nonemptyStr(spec.batch_id) ? spec.batch_id.trim() : `live-batch-${effectiveAsOf}`);
   const rawEntries = Array.isArray(spec.candidates) ? spec.candidates : [];
   if (rawEntries.length === 0) {
@@ -717,6 +808,7 @@ export function prepareLiveBatch({
     startedAt: spec.batch_started_at,
     completedAt: spec.batch_completed_at,
     now: store._now(),
+    allowCrossDayAdvance: (spec.batch_started_at != null && spec.batch_completed_at == null) || spec.allow_cross_day_advance === true,
   });
   const cardDays = rawEntries.map(entry => observationWindow.cardAsOfDate(entry, effectiveAsOf));
   const discoverySourceHashes = bindDiscoverySourceReceipts(store, spec.discovery_source_receipts ?? [], specBaseDir);
@@ -903,7 +995,28 @@ export function prepareLiveBatch({
     delete entry.paired_seasonal;
     const scenarios = observedScenarioRecipes(proof, quotesForSpec, cand)
       .map(recipe => selectionScenarioInputs(recipe, cand, proof, quotesForSpec))
-      .filter(Boolean).map(buildCanonicalEvergreenScenario2027);
+      .filter(Boolean).map(inp => {
+        const built = buildCanonicalEvergreenScenario2027(inp);
+        if (inp.wood_or_magnet_status === 'unknown') {
+          const withSurcharge = buildCanonicalEvergreenScenario2027({ ...inp, is_wood_or_magnetic: true });
+          const baseMargin = built.margin;
+          const surchargeMargin = withSurcharge.margin;
+          if (finite(baseMargin) && finite(surchargeMargin)) {
+            const crosses30OnSurcharge = baseMargin >= BUSINESS_THRESHOLDS.pre_ad_margin_floor &&
+              surchargeMargin < BUSINESS_THRESHOLDS.pre_ad_margin_floor;
+            built.cost_ledger.assumptions = [
+              ...(built.cost_ledger.assumptions ?? []),
+              `木竹／磁吸属性待核实（当前按 ¥11/kg 测算；若实样含木竹或磁吸按 ¥12/kg 测算毛利为 ${(surchargeMargin * 100).toFixed(2)}%${crosses30OnSurcharge ? '，跨 30% 底线须拿样确认' : ''}）。`,
+            ];
+            if (crosses30OnSurcharge) {
+              built.wood_or_magnet_sensitivity_crosses_30pct = true;
+            }
+          }
+        }
+        return inp.is_fee_cliff_breakpoint === true
+          ? { ...built, is_fee_cliff_breakpoint: true }
+          : built;
+      });
     delete cand.economics;
     if (scenarios.length) {
       const pkg = scenarios[0].cost_ledger.pkg;
@@ -993,6 +1106,7 @@ export function prepareLiveBatch({
       selectionStore: store,
       receiptLedger,
       selectionById,
+      preloadedOriginalsByFile: originalsByFile,
       score: false,
       allowSyntheticWithoutReceipts: spec.allow_synthetic_without_receipts === true || spec.allow_synthetic_ids === true,
     },

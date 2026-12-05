@@ -48,13 +48,13 @@ export function selectionRunStatus(store, batchId, accountScope) {
     for (const row of db.prepare('SELECT disposition,COUNT(*) AS n FROM selection_run_cards WHERE batch_id=? GROUP BY disposition').all(run.batch_id)) {
       if (row.disposition in board.dispositions) board.dispositions[row.disposition] = row.n;
     }
-    board.dispositions.hard_excluded = db.prepare(`SELECT COUNT(DISTINCT id) AS n FROM (
-      SELECT r.form_id AS id FROM selection_run_cards c JOIN reservoir_items r USING(reservoir_id)
-        WHERE c.batch_id=? AND c.disposition='hard_excluded'
-      UNION ALL
-      SELECT COALESCE(json_extract(lead.value,'$.form_id'), json_extract(lead.value,'$.lead_id'))
-        FROM discovery_waves w, json_each(w.channel_outcomes_json,'$.gate0_skipped') lead WHERE w.batch_id=?
-    )`).get(run.batch_id, run.batch_id).n;
+    board.dispositions.hard_excluded = db.prepare(`SELECT COUNT(DISTINCT r.form_id) AS n
+      FROM selection_run_cards c JOIN reservoir_items r USING(reservoir_id)
+      WHERE c.batch_id=? AND c.disposition='hard_excluded'`).get(run.batch_id).n;
+    const gate0SkippedCount = db.prepare(`SELECT COUNT(DISTINCT COALESCE(json_extract(lead.value,'$.form_id'), json_extract(lead.value,'$.lead_id'))) AS n
+      FROM discovery_waves w, json_each(w.channel_outcomes_json,'$.gate0_skipped') lead
+      WHERE w.batch_id=?`).get(run.batch_id).n;
+    if (gate0SkippedCount > 0) board.dispositions.gate0_channel_skipped = gate0SkippedCount;
     const rows = db.prepare(`SELECT r.reservoir_id,r.form_id,r.target_spec_version AS spec_version,r.inspected_spec_sha256 AS spec_sha256,
       r.card_as_of_date,c.next_action FROM reservoir_items r LEFT JOIN selection_run_cards c ON c.batch_id=r.claim_batch_id AND c.reservoir_id=r.reservoir_id
       WHERE r.claim_batch_id=? AND r.status IN ('investigating','paused_external') ORDER BY claim_sequence`).all(run.batch_id);
@@ -100,7 +100,17 @@ export function formatSelectionBoard(command, board) {
 }
 
 export async function withSelectionWorkflowHooks(values, { store, dbPath, assertLiveBudgetPath, testHooks }, execute) {
-  if (!values.enable || values.offline || values['dry-run']) return execute(testHooks?.openaiHooks);
+  if (values.offline || values['dry-run']) return execute(testHooks?.openaiHooks);
+  const wantPaidWorkflow = Boolean(values.enable);
+  const wantGate4 = Boolean(values.gate4 || values.enable);
+  if (!wantPaidWorkflow && !wantGate4) return execute(testHooks?.openaiHooks);
+  const gate4Hook = wantGate4
+    ? { enabled: true, ...(values['codex-bin'] ? { codexBin: values['codex-bin'] } : {}) }
+    : undefined;
+  // Local subscription Astra Gate-4 ($0 API spend) runs without requiring paid OpenAI --enable or --credential-file.
+  if (!wantPaidWorkflow) {
+    return execute({ ...(testHooks?.openaiHooks ?? {}), gate4: gate4Hook });
+  }
   assertLiveBudgetPath(dbPath, testHooks);
   if (!values['credential-file']) throw new Error('启用付费工作流需要 --credential-file。');
   const { OpenAiClient } = await import('../openai/client.mjs');
@@ -108,7 +118,7 @@ export async function withSelectionWorkflowHooks(values, { store, dbPath, assert
   try {
     const client = new OpenAiClient({ ...testHooks?.openAiClientOptions, ledger, credentialFile: resolve(values['credential-file']) });
     return await execute({ workflow: { enabled: true, client, policy: { accountScope: values['account-scope'] } },
-      gate4: { enabled: true, ...(values['codex-bin'] ? { codexBin: values['codex-bin'] } : {}) } });
+      gate4: gate4Hook });
   } finally { ledger.close(); }
 }
 
@@ -135,7 +145,11 @@ export async function executeSelectionRun(command, values, { store, dbPath, defa
   const { runSelectionAgentLoop } = await import('../selection-agent-loop.mjs');
   const profile = values.profile || !prior?.context_json ? await readJsonFileSafe(values.profile ?? defaultProfile, '评分配置文件') : undefined;
   const frozen = Boolean(values.stop || prior?.dispatch_frozen || (prior && values.limit != null && Number(values.limit) < prior.target));
-  return withSelectionWorkflowHooks({ ...values, enable: values.enable && !frozen && !prior?.delivery_json },
+  return withSelectionWorkflowHooks({
+    ...values,
+    enable: Boolean(values.enable && !frozen && !prior?.delivery_json),
+    gate4: Boolean(values.gate4 && !frozen && !prior?.delivery_json),
+  },
     { store, dbPath, assertLiveBudgetPath, testHooks }, hooks =>
     runSelectionAgentLoop({ store, dbPath, profile, manifest, batchId, specBaseDir: inputPath ? dirname(inputPath) : process.cwd(),
       asOfDate: values['as-of'] ?? manifest.as_of_date, reportDir: values['report-dir'], stopRequested: values.stop,

@@ -6,11 +6,11 @@ import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.m
  */
 import { backup, DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
-import { validEvidenceDate } from './observations.mjs';
+import { toUsSiteCalendarDate, validEvidenceDate } from './observations.mjs';
 import {
   ALLOWED_DISPOSITIONS,
   assertNoRawPii,
@@ -54,7 +54,9 @@ const POSITIVE_SYSTEM_VERDICTS = new Set([
   'sample',
   'sample_check',
   'sample_pending_qualifying',
+  'seasonal_sample_pending_qualifying',
   'full_annual_qualifying',
+  'seasonal_off_peak_qualifying',
   'seasonal_qualifying',
   'qualifying',
   'keep',
@@ -63,13 +65,42 @@ const POSITIVE_SYSTEM_VERDICTS = new Set([
   'recommend_sample',
   'recommended',
 ]);
-const NEGATIVE_OR_PENDING_VERDICT_RE = /(?:exclude|reject|drop|fail|kill|defer|hold|pending_evidence|unverified|private_mold|blocked)/i;
+const NEGATIVE_OR_PENDING_VERDICTS = new Set([
+  'exclude',
+  'excluded',
+  'hard_excluded',
+  'reject',
+  'rejected',
+  'gate1a_rejected',
+  'gate1b_rejected',
+  'drop',
+  'dropped',
+  'fail',
+  'failed',
+  'kill',
+  'killed',
+  'defer',
+  'deferred',
+  'hold',
+  'pending',
+  'pending_evidence',
+  'gate1b_pending',
+  'gate1a_needs_verification',
+  'unverified',
+  'private_mold',
+  'private_mold_reserved',
+  'blocked',
+  'blocked_rights_conflict',
+  'none',
+  'not_qualifying',
+  'skipped_non_qualifying',
+]);
 
 function isPositiveSystemVerdict(verdict) {
   if (!nonemptyStr(verdict)) return false;
   const norm = verdict.trim().toLowerCase();
-  if (NEGATIVE_OR_PENDING_VERDICT_RE.test(norm)) return false;
-  return POSITIVE_SYSTEM_VERDICTS.has(norm) || norm.endsWith('_qualifying');
+  if (NEGATIVE_OR_PENDING_VERDICTS.has(norm)) return false;
+  return POSITIVE_SYSTEM_VERDICTS.has(norm);
 }
 
 const LIFECYCLE_STATUSES = Object.freeze([
@@ -406,6 +437,11 @@ const ADDITIVE_COLUMNS = {
     packaging_redesign_shortlist_json: 'TEXT',
     last_presented_at: 'TEXT',
     presentation_count: 'INTEGER NOT NULL DEFAULT 0 CHECK(presentation_count >= 0)',
+    contains_wood_or_bamboo: 'INTEGER CHECK(contains_wood_or_bamboo IS NULL OR contains_wood_or_bamboo IN (0, 1))',
+    contains_magnet: 'INTEGER CHECK(contains_magnet IS NULL OR contains_magnet IN (0, 1))',
+    fba_rate_card_family: "TEXT CHECK(fba_rate_card_family IS NULL OR fba_rate_card_family IN ('standard', 'apparel', 'shoes', 'dangerous_goods'))",
+    canonical_fee_category: 'TEXT',
+    physical_dimensions_mm_json: 'TEXT',
   },
   lead_form_links: {
     verification_subrole: 'TEXT',
@@ -581,6 +617,11 @@ CREATE TABLE IF NOT EXISTS candidate_forms (
   ${additiveColumnSql('candidate_forms', 'promotion_track')},
   ${additiveColumnSql('candidate_forms', 'last_presented_at')},
   ${additiveColumnSql('candidate_forms', 'presentation_count')},
+  ${additiveColumnSql('candidate_forms', 'contains_wood_or_bamboo')},
+  ${additiveColumnSql('candidate_forms', 'contains_magnet')},
+  ${additiveColumnSql('candidate_forms', 'fba_rate_card_family')},
+  ${additiveColumnSql('candidate_forms', 'canonical_fee_category')},
+  ${additiveColumnSql('candidate_forms', 'physical_dimensions_mm_json')},
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -740,7 +781,7 @@ export function extractDomainTokens(text) {
   return { latin, cjk };
 }
 
-export function isSocialBridgeAlignedWithForm(socialContract, form, { linkNote = null } = {}) {
+export function isSocialBridgeAlignedWithForm(socialContract, form, { linkNote: _linkNote = null } = {}) {
   if (!socialContract || typeof socialContract !== 'object' || !form || typeof form !== 'object') {
     return { aligned: true, reason: null };
   }
@@ -750,42 +791,43 @@ export function isSocialBridgeAlignedWithForm(socialContract, form, { linkNote =
       reason: `SocialBridge status is "${socialContract.status}", not "extracted"; cannot serve as primary_discovery.`,
     };
   }
-  const leadText = [
-    socialContract.buyer_task,
-    ...(Array.isArray(socialContract.candidate_phrases) ? socialContract.candidate_phrases : []),
-  ].filter(Boolean).join(' ');
-  const formText = [
-    form.label,
-    form.buyer_task,
-    form.core_form,
-  ].filter(Boolean).join(' ');
-  const leadTok = extractDomainTokens(leadText);
-  const formTok = extractDomainTokens(formText);
-
-  const shareLatin = [...leadTok.latin].some(t => formTok.latin.has(t));
-  const shareCjk = [...leadTok.cjk].some(t => formTok.cjk.has(t));
-  if (shareLatin || shareCjk) return { aligned: true, reason: null };
-
-  // Both sides have substantive same-script domain terms yet zero overlap -> unrelated buyer task!
-  if (leadTok.latin.size >= 2 && formTok.latin.size >= 2) {
+  if (socialContract.target_form_role === 'flagship_host') {
     return {
       aligned: false,
-      reason: `SocialBridge buyer_task/phrases share zero domain terms with form "${form.form_id}" (${form.buyer_task || form.label}).`,
+      reason: `SocialBridge target_form_role="flagship_host" cannot serve as primary_discovery for form "${form.form_id}".`,
     };
   }
-  if (leadTok.cjk.size >= 2 && formTok.cjk.size >= 2) {
-    return {
-      aligned: false,
-      reason: `SocialBridge buyer_task/phrases share zero CJK domain terms with form "${form.form_id}".`,
-    };
+  if (typeof socialContract.aligned_with_buyer_task === 'boolean') {
+    return socialContract.aligned_with_buyer_task
+      ? { aligned: true, reason: null }
+      : {
+        aligned: false,
+        reason: `SocialBridge aligned_with_buyer_task=false for form "${form.form_id}".`,
+      };
   }
-  // Cross-script (one purely Latin, one purely CJK): require explicit bridge alignment note.
-  const crossScript = (leadTok.latin.size >= 2 && formTok.cjk.size >= 2 && leadTok.cjk.size === 0 && formTok.latin.size === 0) ||
-    (leadTok.cjk.size >= 2 && formTok.latin.size >= 2 && leadTok.latin.size === 0 && formTok.cjk.size === 0);
-  if (crossScript && !nonemptyStr(linkNote)) {
+  if (typeof socialContract.aligned_with_target_form === 'boolean') {
+    return socialContract.aligned_with_target_form
+      ? { aligned: true, reason: null }
+      : {
+        aligned: false,
+        reason: `SocialBridge aligned_with_target_form=false for form "${form.form_id}".`,
+      };
+  }
+  if (typeof socialContract.buyer_task_equivalent === 'boolean') {
+    return socialContract.buyer_task_equivalent
+      ? { aligned: true, reason: null }
+      : {
+        aligned: false,
+        reason: `SocialBridge buyer_task_equivalent=false for form "${form.form_id}".`,
+      };
+  }
+  const declaredFormId = nonemptyStr(socialContract.target_form_id)
+    ? socialContract.target_form_id.trim()
+    : (nonemptyStr(socialContract.form_id) ? socialContract.form_id.trim() : null);
+  if (declaredFormId !== null && nonemptyStr(form.form_id) && declaredFormId !== form.form_id.trim()) {
     return {
       aligned: false,
-      reason: `Cross-script SocialBridge lead requires an explicit link_note confirming buyer_task equivalence with form "${form.form_id}".`,
+      reason: `SocialBridge target_form_id "${declaredFormId}" does not match form "${form.form_id}".`,
     };
   }
   return { aligned: true, reason: null };
@@ -848,15 +890,24 @@ export class SelectionStore {
    * in-flight requests. Only an authoritative controller taking ownership after a crash
    * should pass { reconcileOnOpen: true } or explicitly invoke reconcileInFlightOnStartup().
    */
-  constructor(dbPath = ':memory:', { reconcileOnOpen = false, readOnly = false } = {}) {
+  constructor(dbPath = ':memory:', { reconcileOnOpen = false, readOnly = false, useImmutableSnapshot = false, now = null } = {}) {
     this.dbPath = dbPath;
+    this._clockNow = typeof now === 'function' ? now : null;
     this.reservoir = new ReservoirStore(this);
     this.readOnly = Boolean(readOnly);
     if (this.readOnly) {
-      const noWalOrJournal = dbPath !== ':memory:' && !existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-journal`);
-      const target = noWalOrJournal ? `${pathToFileURL(resolve(dbPath)).href}?immutable=1` : dbPath;
+      const hasNonEmptySidecar = sidecarPath => {
+        try { return existsSync(sidecarPath) && statSync(sidecarPath).size > 0; } catch { return false; }
+      };
+      const canUseImmutable = Boolean(useImmutableSnapshot) &&
+        dbPath !== ':memory:' &&
+        !hasNonEmptySidecar(`${dbPath}-wal`) &&
+        !hasNonEmptySidecar(`${dbPath}-journal`);
+      const target = canUseImmutable ? `${pathToFileURL(resolve(dbPath)).href}?immutable=1` : dbPath;
       this.db = new DatabaseSync(target, { open: true, readOnly: true });
-      if (!noWalOrJournal) this.db.exec('PRAGMA busy_timeout = 5000;');
+      if (!canUseImmutable && dbPath !== ':memory:') {
+        this.db.exec('PRAGMA busy_timeout = 5000;');
+      }
       this.startup_reconciled_attempts = [];
       return;
     }
@@ -1028,6 +1079,10 @@ ${columns}
       UPDATE calibration_tracking
       SET owner_decision_source = 'legacy_unknown'
       WHERE owner_decision IS NOT NULL AND owner_decision_source IS NULL;
+      UPDATE calibration_tracking
+      SET owner_decision_source = 'script_demo_excluded'
+      WHERE form_id IN ('squirrel-basic', 'diamond-card', 'breeze-diamond-molds')
+        AND (owner_decision_source IS NULL OR owner_decision_source = 'legacy_unknown');
     `);
     // Lane-accurate, idempotent backfill for unresolved unknown rows with zero billed AND zero reserved units.
     // Never adds an ss_mcp reserve to an ss_web row, and never changes totals when reopening the database.
@@ -1065,6 +1120,10 @@ ${columns}
   }
 
   _now() {
+    if (this._clockNow) {
+      const value = this._clockNow();
+      return value instanceof Date ? value.toISOString() : String(value);
+    }
     return new Date().toISOString();
   }
 
@@ -2312,6 +2371,11 @@ ${columns}
       buyer_task: socialOutput.buyer_task ?? null,
       candidate_phrases: validated.candidate_phrases,
       form_id: nonemptyStr(socialOutput.form_id) ? socialOutput.form_id.trim() : null,
+      target_form_id: nonemptyStr(socialOutput.target_form_id) ? socialOutput.target_form_id.trim() : null,
+      target_form_role: socialOutput.target_form_role ?? null,
+      aligned_with_buyer_task: socialOutput.aligned_with_buyer_task,
+      aligned_with_target_form: socialOutput.aligned_with_target_form,
+      buyer_task_equivalent: socialOutput.buyer_task_equivalent,
     };
     const trimmedFormId = nonemptyStr(form_id) ? form_id.trim() : null;
     if (trimmedFormId) {
@@ -2470,6 +2534,23 @@ ${columns}
     if (promotionTrack !== null && !PROMOTION_TRACKS.includes(promotionTrack)) {
       throw new TypeError(`form.promotion_track must be one of ${PROMOTION_TRACKS.join(', ')} or null.`);
     }
+    const normalizeTriStateBoolInt = (value, labelName) => {
+      if (value === undefined || value === null || value === 'unknown') return null;
+      if (value === true || value === 1 || value === 'yes') return 1;
+      if (value === false || value === 0 || value === 'no') return 0;
+      throw new TypeError(`${labelName} must be a boolean, 0/1, "yes"/"no"/"unknown", or null.`);
+    };
+    const containsWoodOrBamboo = normalizeTriStateBoolInt(form.contains_wood_or_bamboo, 'form.contains_wood_or_bamboo');
+    const containsMagnet = normalizeTriStateBoolInt(form.contains_magnet, 'form.contains_magnet');
+    const allowedRateFamilies = new Set(['standard', 'apparel', 'shoes', 'dangerous_goods']);
+    const fbaRateCardFamily = nonemptyStr(form.fba_rate_card_family) ? form.fba_rate_card_family.trim() : null;
+    if (fbaRateCardFamily !== null && !allowedRateFamilies.has(fbaRateCardFamily)) {
+      throw new TypeError(`form.fba_rate_card_family must be one of ${[...allowedRateFamilies].join(', ')} or null.`);
+    }
+    const canonicalFeeCategory = nonemptyStr(form.canonical_fee_category) ? form.canonical_fee_category.trim() : null;
+    const physicalDimsJson = form.physical_dimensions_mm !== undefined && form.physical_dimensions_mm !== null
+      ? canonicalJson(form.physical_dimensions_mm)
+      : (nonemptyStr(form.physical_dimensions_mm_json) ? form.physical_dimensions_mm_json.trim() : null);
 
     const specSha = specificationSha256(form);
     const initialVersion = restoreSpecification ? form.spec_version : 1;
@@ -2507,6 +2588,11 @@ ${columns}
               cooldown_until = COALESCE(?, cooldown_until),
               cooldown_reason = COALESCE(?, cooldown_reason),
               promotion_track = COALESCE(?, promotion_track),
+              contains_wood_or_bamboo = COALESCE(?, contains_wood_or_bamboo),
+              contains_magnet = COALESCE(?, contains_magnet),
+              fba_rate_card_family = COALESCE(?, fba_rate_card_family),
+              canonical_fee_category = COALESCE(?, canonical_fee_category),
+              physical_dimensions_mm_json = COALESCE(?, physical_dimensions_mm_json),
               updated_at = ?
           WHERE form_id = ?
         `).run(
@@ -2524,6 +2610,11 @@ ${columns}
           cooldownUntil,
           cooldownReason,
           promotionTrack,
+          containsWoodOrBamboo,
+          containsMagnet,
+          fbaRateCardFamily,
+          canonicalFeeCategory,
+          physicalDimsJson,
           now,
           formId,
         );
@@ -2535,8 +2626,10 @@ ${columns}
           form_id, product_family_key, spec_version, spec_sha256, label, buyer_task,
           saleable_set_composition_json, grade_or_material, target_child_asin, leaf_node_path,
           lifecycle_status, lifecycle_spec_version, gate1a_result_json, gate1b_result_json, negotiation_shortlist_json,
-          landed_domestic_cap_cny, cooldown_until, cooldown_reason, promotion_track, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?)
+          landed_domestic_cap_cny, cooldown_until, cooldown_reason, promotion_track,
+          contains_wood_or_bamboo, contains_magnet, fba_rate_card_family, canonical_fee_category, physical_dimensions_mm_json,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         formId,
         familyKey,
@@ -2553,6 +2646,11 @@ ${columns}
         cooldownUntil,
         cooldownReason,
         promotionTrack,
+        containsWoodOrBamboo,
+        containsMagnet,
+        fbaRateCardFamily,
+        canonicalFeeCategory,
+        physicalDimsJson,
         now,
         now,
       );
@@ -2799,7 +2897,7 @@ ${columns}
         (resolveVerifiedFactoryKey(prior) && normalizedFactoryKey && resolveVerifiedFactoryKey(prior) !== normalizedFactoryKey);
       if (changedTerms) throw new TypeError('报价 ID 已存在，价格或工厂与已存记录冲突。请使用新的 quote_id 录入变更后的报价。');
     }
-    const refreshFields = 'sku_lines_json order_plan_json pack_multiple moq_sets actual_sets actual_complete_sets goods_cny_total domestic_freight_cny_total pkg_json fx_cny_per_usd quote_status lead_time_days observed_at expires_at redacted_screenshot_path redacted_webp_sha256 raw_readback_ref'.split(' ');
+    const refreshFields = 'sku_lines_json order_plan_json pack_multiple moq_sets actual_sets actual_complete_sets goods_cny_total domestic_freight_cny_total pkg_json fx_cny_per_usd spec_variant_key kit_note goods_first_order_promotion freight_first_order_promotion sensitive_freebie_flags_json quote_status lead_time_days observed_at expires_at redacted_screenshot_path redacted_webp_sha256 raw_readback_ref'.split(' ');
     const onConflict = reconcile ? `ON CONFLICT(quote_id) DO UPDATE SET ${refreshFields.map(c => `${c} = excluded.${c}`).join(', ')}` : '';
     const now = this._now();
 
@@ -2846,10 +2944,12 @@ ${columns}
     // 1688 "先贵后便宜" same-spec archival: when a cheaper verified complete-kit quote is found for the same
     // explicit spec_variant_key (or supersede_same_spec: true), archive earlier strictly more expensive same-spec quotes
     // as 'superseded_uncompetitive' so they remain auditable without locking Gate 1B into crosses_30pct.
+    const explicitSupersede = quote.supersede_same_spec === true || quote.supersede_expensive_same_spec === true;
+    const defaultSameNullSpecSupersede = quote.supersede_same_spec_default === true && quote.supersede_same_spec !== false;
     const shouldAutoSupersedeSameSpec = Boolean(
       quoteStatus === 'verified' &&
       quote.keep_parallel_spec !== true &&
-      (specVariantKey !== null || quote.supersede_same_spec === true || quote.supersede_expensive_same_spec === true),
+      (specVariantKey !== null || explicitSupersede || defaultSameNullSpecSupersede),
     );
     if (shouldAutoSupersedeSameSpec) {
       // ADR-0002: Rank same-spec quotes strictly by regular bare-goods unit price (`裸货价`), never domestic freight.
@@ -2867,7 +2967,7 @@ ${columns}
           if (prev.expires_at && String(prev.expires_at).slice(0, 10) < refDay) continue;
           const prevSpecKey = prev.spec_variant_key ?? null;
           if (specVariantKey !== null && prevSpecKey !== null && prevSpecKey !== specVariantKey) continue;
-          if (specVariantKey !== null && prevSpecKey === null && quote.supersede_same_spec !== true) continue;
+          if ((specVariantKey !== null) !== (prevSpecKey !== null) && !explicitSupersede) continue;
           const prevUnitBareGoods = (prev.goods_cny_total ?? 0) / Math.max(1, prev.actual_sets || 100);
           if (prevUnitBareGoods > newUnitBareGoodsCny + 1e-6) {
             this.db.prepare(`
@@ -2875,7 +2975,7 @@ ${columns}
               SET quote_status = 'superseded_uncompetitive'
               WHERE quote_id = ?
             `).run(prev.quote_id);
-          } else if ((quote.supersede_same_spec === true || quote.supersede_expensive_same_spec === true || specVariantKey !== null) && newUnitBareGoodsCny > prevUnitBareGoods + 1e-6) {
+          } else if ((explicitSupersede || defaultSameNullSpecSupersede || specVariantKey !== null) && newUnitBareGoodsCny > prevUnitBareGoods + 1e-6) {
             this.db.prepare(`
               UPDATE sourcing_quotes_1688
               SET quote_status = 'superseded_uncompetitive'
@@ -3311,6 +3411,7 @@ ${columns}
     this._assertWritable();
     if (!nonemptyStr(reason)) throw new TypeError('A nonempty pause reason is required.');
     const now = this._now();
+    const cleanReason = sanitizeDiagnosticText(reason.trim());
     this.db.prepare(`
       INSERT INTO queue_state (
         queue_name, status, pause_reason, paused_form_id, paused_sku_hint,
@@ -3332,7 +3433,7 @@ ${columns}
         updated_at = excluded.updated_at
     `).run(
       queueName,
-      sanitizeDiagnosticText(reason.trim()),
+      cleanReason,
       paused_form_id,
       paused_sku_hint ? sanitizeDiagnosticText(String(paused_sku_hint).trim()) : null,
       paused_destination_hint,
@@ -3340,6 +3441,17 @@ ${columns}
       now,
       now,
     );
+    if (queueName === 'gate1b_1688_queue' && this._hasTable('surface_pause_state')) {
+      this.db.prepare(`
+        INSERT INTO surface_pause_state(surface_id, status, paused_form_id, pause_reason, updated_at)
+        VALUES ('1688', 'CAPTCHA_PAUSED', ?, ?, ?)
+        ON CONFLICT(surface_id) DO UPDATE SET
+          status = 'CAPTCHA_PAUSED',
+          paused_form_id = excluded.paused_form_id,
+          pause_reason = excluded.pause_reason,
+          updated_at = excluded.updated_at
+      `).run(paused_form_id ?? null, cleanReason, now);
+    }
     return this.getQueueState(queueName);
   }
 
@@ -3352,7 +3464,7 @@ ${columns}
    *  - sku_id matching paused_sku_hint OR known component/SKU of the paused form (when known)
    *  - non-expired quote_validity >= as_of_date
    */
-  resumeQueue(queueName, verification, { as_of_date = this._now().slice(0, 10) } = {}) {
+  resumeQueue(queueName, verification, { as_of_date = toUsSiteCalendarDate(this._now()) ?? this._now().slice(0, 10) } = {}) {
     this._assertWritable();
     if (!verification || typeof verification !== 'object') {
       throw new TypeError('Resume verification object is required before resuming a CAPTCHA_PAUSED queue.');
@@ -3450,6 +3562,13 @@ ${columns}
         resume_verification_json = excluded.resume_verification_json,
         updated_at = excluded.updated_at
     `).run(queueName, now, canonicalJson(cleanVerification), now);
+    if (queueName === 'gate1b_1688_queue' && this._hasTable('surface_pause_state')) {
+      this.db.prepare(`
+        UPDATE surface_pause_state
+        SET status = 'active', paused_form_id = NULL, pause_reason = NULL, updated_at = ?
+        WHERE surface_id = '1688'
+      `).run(now);
+    }
     return this.getQueueState(queueName);
   }
 

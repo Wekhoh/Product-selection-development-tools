@@ -14,7 +14,7 @@ import { makeActivatedTestBudgetDb, runCliMem, withTempDirAsync } from './helper
 const entry = { form_id: 'synthetic-bracket', spec_version: 1, source_channel: 'reddit',
   reverse_receipts: [{ provider: 'sif', receipt_ref: 'synthetic:lookup', terms: [{ query: 'desk bracket' }] }] };
 const selection = { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-  main_entries: ['desk bracket'], long_tail_opportunistic_terms: [] };
+  main_entries: ['desk bracket'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] };
 
 function completed(id) {
   return Response.json({ id, status: 'completed', model: 'gpt-6.1-terra', usage: { input_tokens: 10, output_tokens: 8 },
@@ -209,6 +209,8 @@ test('Luna CLI ranks a complete observed 1688 search and replays its question-bo
         usage: { input_tokens: 100, output_tokens: 20 }, answers: [
           { id: 'offer1688_complete_kit_101', type: 'predicate', value: true },
           { id: 'offer1688_rank_101', type: 'choice', value: 'priority_complete_kit_factory' },
+          { id: 'offer1688_supplier_role_101', type: 'choice', value: 'source_factory' },
+          { id: 'offer1688_mold_cluster_101', type: 'choice', value: 'unique_mold' },
         ] });
     };
     const run = async (expectReady = true) => {

@@ -34,12 +34,18 @@ export function crossingObjectiveInputs(item, form, gate, profile) {
 export function factoryMarginScreen(screening, candidate) {
   if (candidate.selection_checks?.needs_another_before_cost_kill !== true ||
       !['fail', 'crossing_pass'].includes(screening.status)) return screening;
-  return { ...screening, status: 'pending', second_factory_quote_needed: true,
-    reason: '首家源头厂毛利未稳过 30%，继续查第二家独立源头厂。' };
+  const checkedCount = candidate.selection_checks?.checked_factories;
+  const reason = checkedCount === 0
+    ? '尚未核出独立源头厂有效齐套报价，继续核查源头厂。'
+    : (Number.isSafeInteger(checkedCount) && checkedCount >= 2
+      ? `已查 ${checkedCount} 家独立源头厂毛利未稳过 30%，继续补查下一家独立源头厂。`
+      : '首家源头厂毛利未稳过 30%，继续查第二家独立源头厂。');
+  return { ...screening, status: 'pending', second_factory_quote_needed: true, reason };
 }
 
 export function applySelectionHold(score, candidate) {
   if (score.effective_disposition === 'private_mold_reserved') return score;
+  let baseScore = score;
   if (candidate.selection_checks) {
     const rescue = selectionPackagingRescue(candidate, score);
     if (rescue) {
@@ -51,22 +57,27 @@ export function applySelectionHold(score, candidate) {
         packaging_redesign_shortlist: rescue,
       };
     }
-    // A supplied suggestion cannot replace the calculation on the current receipts.
-    if (score.packaging_redesign_shortlist) delete score.packaging_redesign_shortlist;
+    // A supplied suggestion cannot replace the calculation on the current receipts (shallow-clone instead of mutating caller input).
+    if (score.packaging_redesign_shortlist) {
+      const { packaging_redesign_shortlist: _omitted, ...withoutShortlist } = score;
+      baseScore = withoutShortlist;
+    }
   }
-  const period = score.operating_periods?.find(p => p.id === score.qualification?.primary_period_id) ?? score;
+  const period = baseScore.operating_periods?.find(p => p.id === baseScore.qualification?.primary_period_id) ?? baseScore;
   const needFactory = period.screening?.conditions?.some(c => c.second_factory_quote_needed === true);
   const calibrate = candidate.selection_checks?.finalist_calibrated === false &&
     period.screening?.conditions?.some(condition => condition.id === 'margin' && condition.status === 'pass');
   const hold = needFactory || calibrate ? 'pending_evidence' : candidate.selection_hold;
-  if (!['crossing_30pct_interval', 'pending_evidence'].includes(hold) || ['excluded', 'deferred'].includes(score.queue)) return score;
+  if (!['crossing_30pct_interval', 'pending_evidence'].includes(hold) || ['excluded', 'deferred'].includes(baseScore.queue)) {
+    return baseScore;
+  }
   const low = candidate.selection_checks?.uncovered_band_low_usd;
-  const qualification = { ...score.qualification, counts_toward_target: false, mode: hold };
+  const qualification = { ...baseScore.qualification, counts_toward_target: false, mode: hold };
   if (Number.isFinite(low)) {
     qualification.reasons = [...(qualification.reasons ?? []), `主运营期毛利场景未覆盖已核实的价格带下沿 $${low.toFixed(2)}。`];
   }
   return {
-    ...score,
+    ...baseScore,
     queue: 'pending',
     effective_disposition: hold,
     qualification,

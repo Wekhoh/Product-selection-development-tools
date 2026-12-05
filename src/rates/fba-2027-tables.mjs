@@ -28,6 +28,12 @@ export function isCanonical2027PeakStorageWin(w) {
   return Boolean(windowValid(w) && w.from === '2027-10-01' && w.through === '2027-12-31');
 }
 
+const EXACT_2026_EXTRAPOLATED_VERSIONS = new Set([
+  'estimated-from-2026-peak-uplift',
+  '2026-peak-extrapolated',
+  'us-fba-2026-peak',
+]);
+
 export function hasProhibited2026PeakExtrapolation(line, input = null) {
   if (!line || typeof line !== 'object') return false;
   const basis = line.fee_basis;
@@ -39,17 +45,21 @@ export function hasProhibited2026PeakExtrapolation(line, input = null) {
     basis?.estimated_from_2026 === true ||
     basis?.peak_2026_uplift_estimate === true ||
     input?.extrapolated_from_2026 === true ||
-    input?.estimated_from_2026 === true
+    input?.estimated_from_2026 === true ||
+    input?.peak_2026_uplift_estimate === true ||
+    (typeof basis?.rate_schedule_year === 'number' && basis.rate_schedule_year < 2027)
   ) {
     return true;
   }
   if (line.status === 'pending' && line.amount_usd === null && basis?.status === 'unavailable') {
     return false;
   }
-  const combined = `${line.basis ?? ''} ${basis?.version ?? ''} ${basis?.notes ?? ''} ${basis?.source ?? ''}`
-    .replace(/(?:严禁|禁止|不得|切勿|不准|未|不)(?:使?用|按|拿)?\s*2026[^。；;)\n]{0,24}/gi, ' ')
-    .replace(/\b(?:never|do\s+not|must\s+not|without|forbid\w*|prohibit\w*)\s+[^.;)\n]{0,32}\b2026\b/gi, ' ');
-  return /2026[-_ ]?peak|2026\s*旺季|extrapolat.*2026|2026.*extrapolat|按\s*2026.*估算/i.test(combined);
+  const versionSlug = typeof basis?.version === 'string' ? basis.version.trim().toLowerCase() : '';
+  if (!versionSlug) return false;
+  return EXACT_2026_EXTRAPOLATED_VERSIONS.has(versionSlug) ||
+    /^us-fba-202[0-6]\b/.test(versionSlug) ||
+    versionSlug.includes('2026-peak') ||
+    versionSlug.includes('2026_peak');
 }
 
 
@@ -138,6 +148,23 @@ export const FBA_2027_COMPANION_PEAK_STORAGE_WINDOW = Object.freeze({ from: '202
 export const FBA_2027_DEFAULT_INBOUND_WINDOW = Object.freeze({ from: '2027-01-15', through: '2027-02-01' });
 export const FBA_2027_UNPUBLISHED_PEAK_WINDOW = BUSINESS_THRESHOLDS.fba_2027_unpublished_q4_peak_window;
 export const UNPUBLISHED_2027_PEAK_MARGIN_NOTE = '待亚马逊公布 2027 旺季费率后补充';
+
+// Published Kaiqi 2026-10-19 SVIP 50KG+ tax-included sea-truck hub rates (docs/SPEC.md §3.1):
+// Cheapest 5-warehouse Amazon-Optimized split (3 US-West ONT8/LGB8 @ ¥8.48 + 1 Central HOU @ ¥9.98 + 1 East TEB @ ¥9.98) = ¥9.08/kg.
+export const KAIQI_SVIP_2026_HUB_RATES_CNY_PER_KG = Object.freeze({
+  us_west_ont8_lgb8: 8.48,
+  us_central_hou: 9.98,
+  us_central_mdw2: 10.48,
+  us_central_mci4: 12.48,
+  us_east_teb: 9.98,
+  us_east_jax_clt: 10.38,
+  us_east_mco2_tpa: 12.88,
+});
+export const KAIQI_VERIFIED_5HUB_MIN_BLENDED_CNY_PER_KG = Number(
+  (((3 * KAIQI_SVIP_2026_HUB_RATES_CNY_PER_KG.us_west_ont8_lgb8) +
+    KAIQI_SVIP_2026_HUB_RATES_CNY_PER_KG.us_central_hou +
+    KAIQI_SVIP_2026_HUB_RATES_CNY_PER_KG.us_east_teb) / 5).toFixed(2),
+);
 
 export function isCanonical2027OffPeakWindow(window) {
   return Boolean(
@@ -603,11 +630,24 @@ export function getHistoricalFba2027RateTableSnapshots() {
  * Shares exact live rate objects with lookup functions so any rate-cell change alters evidence_bundle_sha256.
  * When `profileRevision <= 57` is requested, returns the Nov-19 r57 snapshot; when `profileRevision === 58`, returns the frozen r58 snapshot.
  */
+function normalizeSnapshotNumbers(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (Array.isArray(value)) return Object.freeze(value.map(normalizeSnapshotNumbers));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = normalizeSnapshotNumbers(v);
+    }
+    return Object.freeze(out);
+  }
+  return value;
+}
+
 export function getFba2027RateTableSnapshot({ profileRevision = 59 } = {}) {
   if (Number.isFinite(profileRevision) && profileRevision < 59) {
     throw new RangeError(`Profile revision ${profileRevision} is retired; only Revision 59+ is supported.`);
   }
-  return {
+  return normalizeSnapshotNumbers({
     metadata: FBA_2027_METADATA,
     small_standard_2027_oz: SMALL_STANDARD_2027_OZ,
     large_standard_2027_lb: LARGE_STANDARD_2027_LB,
@@ -632,6 +672,6 @@ export function getFba2027RateTableSnapshot({ profileRevision = 59 } = {}) {
     dg_storage_usd_per_cuft_month: DG_STORAGE_2027_RATES,
     low_price_ineligible_2027_categories: LOW_PRICE_INELIGIBLE_2027_CATEGORIES,
     verified_2027_return_thresholds: VERIFIED_2027_RETURN_THRESHOLDS,
-  };
+  });
 }
 

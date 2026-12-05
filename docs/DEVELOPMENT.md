@@ -228,6 +228,8 @@ Prevent defect classes structurally rather than accumulating prose reminders (th
 | Single-card adjudication across single-product, daily-batch, interrupted/resumed selection-agent-loop and report export | `test/card-adjudication.test.mjs` (Rule 7 replacement) | Compare receipt-backed eligibility, total and core-85 scores, margin interval and target leaf. Dedicated script placement checks still restrict tracked scripts to standard directories. |
 | Zero stale `src/`, `test/`, `scripts/` file references in active docs | `test/repo-hygiene-ratchet.test.mjs` (Rule 8) | Scans root `.md` + `docs/**/*.md` (excluding `docs/archive/**`) without false-positiving on historical/planned `docs/` names |
 | Complete Simplified Chinese translation coverage for screening condition states | `test/repo-hygiene-ratchet.test.mjs` (Rule 9) | Verifies `src/report.mjs` `STATES` covers every screening condition `status` emitted by `src/scoring.mjs` |
+| Strict 5-layer DAG (`L5 -> L4 -> L3 -> L2 -> L1`) & zero Layer-1 I/O | `test/repo-hygiene-ratchet.test.mjs` (Rule 10) | Lexical multi-line & dynamic-import scanner enforcing `src/` layer boundaries and pure deterministic Layer-1 math/rate modules |
+| Zero retired semantic wordlists or brittle phrasing-veto regexes in `src/` | `test/repo-hygiene-ratchet.test.mjs` (Rule 11) | Blocks reintroduction of retired keyword/stemmer/regex semantic classifiers delegated to structured `v2` LLM contracts |
 
 ### 2. Deterministic Code vs. LLM Semantic Boundary & No-Shadow-Script Rule
 

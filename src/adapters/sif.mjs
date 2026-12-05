@@ -5,7 +5,19 @@ import { normalizeQueryKey } from '../utils/objects.mjs';
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
-const bidPoint = value => finite(value) && value >= 0;
+// A real CPC exact bid in USD is strictly positive (`> 0`); `$0` / `0` means unbid and must never count as an active bid!
+const bidPoint = value => finite(value) && value > 0;
+
+/**
+ * Separate parent-ASIN vs child-ASIN SIF traffic lookup keys so `isListingSearch: true` (parent family)
+ * and `isListingSearch: false` (child ASIN) receipts never overwrite one another in lookup maps.
+ */
+export function buildSifTrafficLookupKey(asin, { isListingSearch = false, viewGrain = null } = {}) {
+  const cleanAsin = typeof asin === 'string' ? asin.trim().toUpperCase() : '';
+  if (!cleanAsin) return null;
+  const isParent = isListingSearch === true || viewGrain === 'parent_asin' || viewGrain === 'listing_family';
+  return `${isParent ? 'parent' : 'child'}:${cleanAsin}`;
+}
 
 function sellerSpritePoint(row) {
   const ss = row.ss_row ?? row;
@@ -124,8 +136,16 @@ export function extractSifThreeTierBidPlan({
     const effectiveSsExact = (ssRow.ss_channel === 'ss_web' && hasSifTier1Or2) ? null : ssExact;
     const hasAnyExactBid = effectiveSsExact !== null || hasSifTier1Or2;
 
-    const exhausted = rows.some(row => (row.unbid_after_all_tiers === true || row.all_tiers_exhausted === true) &&
-      (group.bid_status === 'unbid' || exactBidStatus(row) === 'bid'));
+    const rowHasPositiveBid = row => [row.exact_bid_usd, sellerSpritePoint(row), sifFixedPoint(row), sifSignals(row).cpc_raise_exact].some(bidPoint);
+    // Only mark `exhausted` when ALL rows in the group are unbid, OR when the VERY SAME row self-contradicts by declaring
+    // `all_tiers_exhausted: true` alongside a positive bid; a secondary unbid source's `all_tiers_exhausted: true` NEVER wipes a primary positive bid!
+    const selfContradictoryRow = rows.some(
+      row => (row.unbid_after_all_tiers === true || row.all_tiers_exhausted === true) && rowHasPositiveBid(row),
+    );
+    const exhausted = selfContradictoryRow || (
+      !hasAnyExactBid &&
+      rows.some(row => row.unbid_after_all_tiers === true || row.all_tiers_exhausted === true)
+    );
 
     const entry = {
       query: queryText,

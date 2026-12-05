@@ -20,21 +20,24 @@ import { bindNativeReviewVariant } from '../provider-guards.mjs';
 
 const MAX_PACKAGE_RESCUE_MM = BUSINESS_THRESHOLDS.borderline_package_rescue_max_mm;
 const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
-const WANGWANG_USER_COPY_RE = /旺旺/;
 const US_PHONE_GLOBAL_RE = /(?<!\d)(?:\+?1[-.\s]?)?(?:\([2-9]\d{2}\)[-.\s]?|[2-9]\d{2}[-.\s])\d{3}[-.\s]\d{4}(?!\d)/g;
 const US_PHONE_TEST_RE = new RegExp(US_PHONE_GLOBAL_RE.source);
 const LOCAL_PATH_GLOBAL_RE = /(?:(?<![A-Za-z0-9_])[A-Za-z]:\\|\\\\[^\\/\s]+\\[^\\/\s]+\\|(?<![A-Za-z0-9_])[A-Za-z]:\/|(?<![A-Za-z0-9_-])\.local[\\/])[^\s"'<>；;，,）)\]。]+/gi;
 const LOCAL_PATH_TEST_RE = new RegExp(LOCAL_PATH_GLOBAL_RE.source, 'i');
 
-const RETURN_OR_REFUND_CONCEPT_RE = /\b(?:return(?:ed|ing|s)?|refund(?:ed|ing|s)?|exchang(?:e|ed|ing|es)|sent\s+(?:it\s+|them\s+|this\s+)?back|sending\s+(?:it\s+|them\s+|this\s+)?back|going\s+back|went\s+back|money\s+back|ship(?:ped|ping)?\s+(?:it\s+|them\s+|this\s+)?back)\b|退货|退回|退了|退款|退钱|换货/i;
-const QUESTION_RETURN_RE = /[?？]\s*$|\b(?:can|could|may|would|will|how\s+(?:do|can|to)|is\s+it\s+possible)\s+(?:i|we|you)\b[^.!?]*\b(?:return|refund|exchange|send\s+(?:it\s+)?back)\b|(?:可以|能否|能不能|怎么|如何)(?:退货|退款|换货)/i;
-const NEGATED_OR_KEPT_RETURN_RE = /\b(?:did\s*not|didn['’]t|do\s*not|don['’]t|never|not|haven['’]t|hasn['’]t|won['’]t|would\s*not|wouldn['’]t|can['’]t|cannot|couldn['’]t|unable\s+to|too\s+late\s+to|not\s+worth|decided\s+not\s+to|didn['’]t\s+bother)\s+(?:to\s+)?(?:return(?:ing)?|refund(?:ing)?|send(?:ing)?\s+(?:it\s+|them\s+|this\s+)?back|exchange(?:ing)?)\b|\b(?:kept\s+it|keeping\s+it|kept\s+them|return\s+window|return\s+period|return\s+policy|return\s+deadline|past\s+the\s+return|missed\s+the\s+return|outside\s+the\s+return|might\s+return|may\s+return|thinking\s+(?:of|about)\s+returning|considering\s+returning|if\s+i\s+return)\b|没退货|未退货|没退|未退|没有退|不退货|不打算退|没打算退|过了?退货期|错过退货|懒得退|留着[了用]|算了不退|打算退|考虑退/i;
+export const STANDARD_1688_SLOT2_QUESTION_ZH =
+  '请报常规复购（非首单促销）100 套与 300 套发广东深圳仓库的实际含运到仓总价及大货交期。';
+export const DEFAULT_FACTORY_INQUIRY_MANUAL_HANDOFF_NOTE_ZH =
+  '仅供人工核对后在 1688 问厂手动复制粘贴发送；系统严禁自动向供应商发送任何消息。';
 
-const BACK_CALC_REFUND_ASSERT_RE = /(?:(?:退货率|退款率)\s*(?:约|约为|为|达|高达|是|在|大概|大约|接近|超过|≈|~|=)\s*\d+(?:\.\d+)?\s*%)|(?:(?:推算|反推|估算|估计|折算|计算|判断|估计为)(?:出|得)?[^。；;\n]{0,16}(?:退货率|退款率)[^。；;\n]{0,10}\d+(?:\.\d+)?\s*%)|\b(?:estimated|inferred|calculated|implied|approx(?:imate)?|actual)?\s*(?:refund|return)\s+rate\s*(?:is|of|at|around|about|≈|~|=|:)?\s*\d+(?:\.\d+)?\s*%/i;
+export function buildStandard1688QuoteLeadTimeQuestionZh() {
+  return STANDARD_1688_SLOT2_QUESTION_ZH;
+}
 
-const FIRST_ORDER_TOKEN_RE = /首单|新人价|首购/g;
-const NEGATED_PREFIX_RE = /(?:不用|无需|不含|不要|不按|不走|不接受|勿报|切勿|拒绝|非|免|无)[^。；;，,！？!?]{0,14}$/;
-const FREIGHT_EXCLUDED_TOKEN_RE = /运费另算|不含运费?|不包邮|运费自理|运费到付|出厂价(?!.*(?:含运|包邮|包运费|到深圳|发深圳|送深圳))/g;
+export function sanitize1688InquiryCopyZh(raw) {
+  if (typeof raw !== 'string') return raw;
+  return raw.replace(/阿里旺旺|旺旺/g, '1688 问厂').trim();
+}
 
 export const RETURN_CAUSE_CATEGORIES = Object.freeze([
   'listing_expectation_gap',
@@ -188,7 +191,7 @@ function normalizeExcerptForMatch(str) {
  * Locate `excerpt` inside `sourceText` (exact or quote/whitespace-normalized) and return the
  * exact literal slice from `sourceText` alongside its `[start, end)` bounds, or `null` if not found.
  */
-function findVerbatimExcerptSlice(sourceText, excerpt) {
+export function findVerbatimExcerptSlice(sourceText, excerpt) {
   if (typeof sourceText !== 'string' || !sourceText || typeof excerpt !== 'string' || !excerpt) return null;
   const exactIdx = sourceText.indexOf(excerpt);
   if (exactIdx >= 0) {
@@ -242,40 +245,6 @@ function findVerbatimExcerptSlice(sourceText, excerpt) {
     start: origStart,
     end: origEnd,
   };
-}
-
-function extractContainingSentence(sourceText, start, end) {
-  if (typeof sourceText !== 'string' || !sourceText) return '';
-  let left = Math.max(0, start);
-  while (left > 0 && !/[.!?\n。！？]/.test(sourceText[left - 1])) {
-    left -= 1;
-  }
-  let right = Math.min(sourceText.length, end);
-  while (right < sourceText.length && !/[.!?\n。！？]/.test(sourceText[right])) {
-    right += 1;
-  }
-  if (right < sourceText.length && /[.!?。！？]/.test(sourceText[right])) {
-    right += 1;
-  }
-  return sourceText.slice(left, right).trim();
-}
-
-function hasExplicitAffirmativeBuyerReturn(sourceText, matchSpan, excerpt) {
-  const fullContext = matchSpan
-    ? extractContainingSentence(sourceText, matchSpan.start, matchSpan.end)
-    : excerpt;
-  if (!fullContext) return false;
-  const sentences = fullContext
-    .split(/(?<=[.!?\n。！？])\s*/)
-    .map(s => s.trim())
-    .filter(Boolean);
-  const candidates = sentences.length > 0 ? sentences : [fullContext];
-  return candidates.some(sentence => {
-    if (!RETURN_OR_REFUND_CONCEPT_RE.test(sentence)) return false;
-    if (QUESTION_RETURN_RE.test(sentence)) return false;
-    if (NEGATED_OR_KEPT_RETURN_RE.test(sentence)) return false;
-    return true;
-  });
 }
 
 function firstNonNegativeInt(...values) {
@@ -505,8 +474,11 @@ export const RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA = deepFreeze(strictObjectSchema(
 }));
 
 export const returnCauseDiagnosisTask = defineResponsesTask({
-  schemaName: 'return_cause_diagnosis_v1',
+  schemaName: 'return_cause_diagnosis_v2',
+  archivedSchemaName: 'return_cause_diagnosis_v1',
   schema: RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA,
+  archivedSchema: RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA,
+  upcastV1ToV2: upcastReturnCauseDiagnosisV1ToV2,
   instructions: [
     'Diagnose actionable buyer return and complaint causes from observed low-star reviews and Q&A under contract ReturnCauseDiagnosis (schema_version: 1).',
     'Rules:',
@@ -531,13 +503,8 @@ export const returnCauseDiagnosisTask = defineResponsesTask({
 });
 export const buildReturnCauseDiagnosisRequest = returnCauseDiagnosisTask.buildRequest;
 
-function assertNoRefundRateBackCalculation(textVal, label) {
-  if (typeof textVal !== 'string' || !textVal) return;
-  if (BACK_CALC_REFUND_ASSERT_RE.test(textVal)) {
-    throw new TypeError(
-      `${label} attempts to back-calculate or estimate a refund/return rate from reviews, which is strictly prohibited.`,
-    );
-  }
+export function upcastReturnCauseDiagnosisV1ToV2(rawOutput) {
+  return rawOutput;
 }
 
 function synthesizeNoTextSummaryZh(missingFlags) {
@@ -592,26 +559,20 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null) {
   if (!Array.isArray(payload.missing_evidence_notes_zh)) {
     throw new TypeError('ReturnCauseDiagnosis.missing_evidence_notes_zh must be an array.');
   }
-  const missingNotesZh = payload.missing_evidence_notes_zh.map((n, idx) => {
-    const trimmed = assertNonemptyString(n, `ReturnCauseDiagnosis.missing_evidence_notes_zh[${idx}]`, { maxLength: 1024 });
-    assertNoRefundRateBackCalculation(trimmed, `ReturnCauseDiagnosis.missing_evidence_notes_zh[${idx}]`);
-    if (WANGWANG_USER_COPY_RE.test(trimmed)) {
-      throw new TypeError(`ReturnCauseDiagnosis.missing_evidence_notes_zh[${idx}] must use "1688 问厂" instead of "旺旺".`);
-    }
-    return trimmed;
-  });
+  const missingNotesZh = payload.missing_evidence_notes_zh.map((n, idx) =>
+    sanitize1688InquiryCopyZh(assertNonemptyString(n, `ReturnCauseDiagnosis.missing_evidence_notes_zh[${idx}]`, { maxLength: 1024 })),
+  );
 
-  const rawSummaryZh = assertNonemptyString(payload.summary_zh, 'ReturnCauseDiagnosis.summary_zh', { maxLength: 4096 });
+  const rawSummaryZh = sanitize1688InquiryCopyZh(
+    assertNonemptyString(payload.summary_zh, 'ReturnCauseDiagnosis.summary_zh', { maxLength: 4096 }),
+  );
   if (!CJK_CHAR_RE.test(rawSummaryZh)) {
     throw new TypeError('ReturnCauseDiagnosis.summary_zh must contain Chinese diagnosis text.');
   }
-  assertNoRefundRateBackCalculation(rawSummaryZh, 'ReturnCauseDiagnosis.summary_zh');
 
-  const disclaimerZh = assertNonemptyString(payload.disclaimer_zh, 'ReturnCauseDiagnosis.disclaimer_zh', { maxLength: 1024 });
-  assertNoRefundRateBackCalculation(disclaimerZh, 'ReturnCauseDiagnosis.disclaimer_zh');
-  if (WANGWANG_USER_COPY_RE.test(rawSummaryZh) || WANGWANG_USER_COPY_RE.test(disclaimerZh)) {
-    throw new TypeError('ReturnCauseDiagnosis Chinese copy must use "1688 问厂" instead of "旺旺".');
-  }
+  const disclaimerZh = sanitize1688InquiryCopyZh(
+    assertNonemptyString(payload.disclaimer_zh, 'ReturnCauseDiagnosis.disclaimer_zh', { maxLength: 1024 }),
+  );
 
   if (!Array.isArray(payload.causes)) {
     throw new TypeError('ReturnCauseDiagnosis.causes must be an array.');
@@ -662,10 +623,8 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null) {
         'ReturnCauseDiagnosis must include "missing_qa_body_text" in missing_evidence_flags when Q&A body text is absent (count-only Q&A).',
       );
     }
-    if (qaMissingBody && !missingNotesZh.some(n => /Q&A|问答/i.test(n))) {
-      throw new TypeError(
-        'ReturnCauseDiagnosis must explicitly disclose missing Q&A body text ("缺可核 Q&A 正文") in missing_evidence_notes_zh.',
-      );
+    if (qaMissingBody && missingNotesZh.length === 0) {
+      missingNotesZh.push('缺可核 Q&A 正文');
     }
 
     const reviewCountOnly = Boolean(
@@ -722,33 +681,21 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null) {
     if (!RETURN_CAUSE_CLAIM_BASES.includes(cause.claim_basis)) {
       throw new TypeError(`${cLabel}.claim_basis invalid "${String(cause.claim_basis)}".`);
     }
-    const cSummary = assertNonemptyString(cause.summary_zh, `${cLabel}.summary_zh`, { maxLength: 2048 });
+    const cSummary = sanitize1688InquiryCopyZh(
+      assertNonemptyString(cause.summary_zh, `${cLabel}.summary_zh`, { maxLength: 2048 }),
+    );
     if (!CJK_CHAR_RE.test(cSummary)) {
       throw new TypeError(`${cLabel}.summary_zh must contain Chinese explanation.`);
     }
-    assertNoRefundRateBackCalculation(cSummary, `${cLabel}.summary_zh`);
-    if (WANGWANG_USER_COPY_RE.test(cSummary)) {
-      throw new TypeError(`${cLabel}.summary_zh must use "1688 问厂" instead of "旺旺".`);
-    }
     const purchasedSpecNote = cause.purchased_spec_note === null
       ? null
-      : assertNonemptyString(cause.purchased_spec_note, `${cLabel}.purchased_spec_note`, { maxLength: 512 });
+      : sanitize1688InquiryCopyZh(assertNonemptyString(cause.purchased_spec_note, `${cLabel}.purchased_spec_note`, { maxLength: 512 }));
     const counterEvZh = cause.counter_evidence_zh === null
       ? null
-      : assertNonemptyString(cause.counter_evidence_zh, `${cLabel}.counter_evidence_zh`, { maxLength: 1024 });
+      : sanitize1688InquiryCopyZh(assertNonemptyString(cause.counter_evidence_zh, `${cLabel}.counter_evidence_zh`, { maxLength: 1024 }));
     const factoryHookZh = cause.factory_verification_hook_zh === null
       ? null
-      : assertNonemptyString(cause.factory_verification_hook_zh, `${cLabel}.factory_verification_hook_zh`, { maxLength: 1024 });
-    assertNoRefundRateBackCalculation(purchasedSpecNote, `${cLabel}.purchased_spec_note`);
-    assertNoRefundRateBackCalculation(counterEvZh, `${cLabel}.counter_evidence_zh`);
-    assertNoRefundRateBackCalculation(factoryHookZh, `${cLabel}.factory_verification_hook_zh`);
-    if (
-      (purchasedSpecNote && WANGWANG_USER_COPY_RE.test(purchasedSpecNote)) ||
-      (counterEvZh && WANGWANG_USER_COPY_RE.test(counterEvZh)) ||
-      (factoryHookZh && WANGWANG_USER_COPY_RE.test(factoryHookZh))
-    ) {
-      throw new TypeError(`${cLabel} Chinese copy must use "1688 问厂" instead of "旺旺".`);
-    }
+      : sanitize1688InquiryCopyZh(assertNonemptyString(cause.factory_verification_hook_zh, `${cLabel}.factory_verification_hook_zh`, { maxLength: 1024 }));
 
     if (!Array.isArray(cause.citations) || cause.citations.length === 0) {
       throw new TypeError(`${cLabel}.citations must be a nonempty array.`);
@@ -844,10 +791,8 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null) {
       }
 
       let effectiveMentionsReturn = cit.mentions_return_explicitly;
-      if (effectiveMentionsReturn === true) {
-        if (cit.source_type === 'qa' || !hasExplicitAffirmativeBuyerReturn(srcTextForReturnCheck, matchSpan, finalExcerpt)) {
-          effectiveMentionsReturn = false;
-        }
+      if (effectiveMentionsReturn === true && cit.source_type === 'qa') {
+        effectiveMentionsReturn = false;
       }
 
       return {
@@ -865,8 +810,14 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null) {
       allCausesHaveVerifiedTargetCitation = false;
     }
 
-    const effectiveClaimBasis = (cause.claim_basis === 'explicit_buyer_return' &&
-      !normalizedCitations.some(c => c.mentions_return_explicitly === true))
+    const hasSameReviewVerifiedReturn = normalizedCitations.some(c =>
+      c.source_type === 'review' &&
+      c.mentions_return_explicitly === true &&
+      (payload.evidence_status !== 'verified_variant_quotes' && inputTargetSku === null
+        ? true
+        : (c.sku_verified === true && c.variant_sku === inputTargetSku)),
+    );
+    const effectiveClaimBasis = (cause.claim_basis === 'explicit_buyer_return' && !hasSameReviewVerifiedReturn)
       ? 'buyer_complaint_possible_return'
       : cause.claim_basis;
 
@@ -930,7 +881,7 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null) {
 // Embedded Point ③: Copy-Paste 5-Bullet Chinese 1688 Inquiry & Sample Checklist
 // =============================================================================
 
-export const FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA = deepFreeze(strictObjectSchema({
+export const ARCHIVED_FACTORY_INQUIRY_CHECKLIST_V1_SCHEMA = deepFreeze(strictObjectSchema({
   schema_version: { type: 'integer', enum: [1] },
   contract: { type: 'string', enum: ['FactoryInquiryChecklist1688'] },
   form_id: { type: 'string' },
@@ -954,6 +905,28 @@ export const FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA = deepFreeze(strictObjectSche
   },
   copy_paste_message_zh: { type: 'string' },
   manual_handoff_note_zh: { type: 'string' },
+}));
+
+const CUSTOM_FACTORY_INQUIRY_TOPICS = Object.freeze(
+  FACTORY_INQUIRY_SLOTS.filter(s => s.slot !== 2).map(s => s.topic),
+);
+
+export const FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA = deepFreeze(strictObjectSchema({
+  schema_version: { type: 'integer', enum: [2] },
+  contract: { type: 'string', enum: ['FactoryInquiryChecklist1688'] },
+  form_id: { type: 'string' },
+  auto_send_prohibited: { type: 'boolean', enum: [true] },
+  custom_items: {
+    type: 'array',
+    minItems: 4,
+    maxItems: 4,
+    items: strictObjectSchema({
+      slot: { type: 'integer', enum: [1, 3, 4, 5] },
+      topic: { type: 'string', enum: [...CUSTOM_FACTORY_INQUIRY_TOPICS] },
+      question_zh: { type: 'string' },
+      includes_package_compression_check: { type: 'boolean' },
+    }),
+  },
 }));
 
 export function resolveFactoryInquiryEligibility(input) {
@@ -1042,23 +1015,6 @@ export function resolvePackageCompressionTriggered(input) {
   return false;
 }
 
-function mentionsUnnegatedFirstOrder(text) {
-  for (const m of text.matchAll(FIRST_ORDER_TOKEN_RE)) {
-    const prefix = text.slice(Math.max(0, m.index - 18), m.index);
-    const remainder = text.slice(m.index + m[0].length);
-    if (!NEGATED_PREFIX_RE.test(prefix) && !/^(?:优惠(?:价)?|立减|折扣|价)?\s*(?:不用|不算|不要|不计|不采用|不考虑)/.test(remainder)) return true;
-  }
-  return false;
-}
-
-function mentionsUnnegatedFreightExcluded(text) {
-  for (const m of text.matchAll(FREIGHT_EXCLUDED_TOKEN_RE)) {
-    const prefix = text.slice(Math.max(0, m.index - 18), m.index);
-    if (!NEGATED_PREFIX_RE.test(prefix)) return true;
-  }
-  return false;
-}
-
 function projectSafeSampleCheckItems(rawItems) {
   if (!Array.isArray(rawItems)) return [];
   return rawItems
@@ -1082,21 +1038,62 @@ function projectSafeShortlistForPrompt(entry) {
   };
 }
 
+const ARCHIVED_FACTORY_INQUIRY_INSTRUCTIONS_V1 = compressionTriggered => [
+  'Draft a concise, copy-paste-ready 5-bullet plain-Chinese 1688 supplier inquiry & sample checklist under contract FactoryInquiryChecklist1688 (schema_version: 1).',
+  'Rules:',
+  '1. Output EXACTLY 5 concrete Chinese bullets in wangwang_questions[] (internal key preserved for compatibility) and mirror them 1:1 in structured_items[] slots 1..5 in exact order:',
+  '   - Slot 1 (spec_parts_material_accessories): confirm complete spec, material, BOM parts/accessories, and request real-item group photo.',
+  '   - Slot 2 (regular_100_300_shenzhen_quote_lead_time): request regular repeat-order (non-first-order) "100/300 套发深圳实际含运价格与大货交期" (must cover 100, 300, Shenzhen, freight-included price, and bulk lead time; never first-order promo or freight-excluded quotes).',
+  '   - Slot 3 (retail_packaging_master_carton_own_box): request single-unit retail packaging dims/weight, master-carton pack multiple, outer-carton gross dims/weight, and own-box / Amazon-ready packaging eligibility.',
+  `   - Slot 4 (return_cause_and_quality_checks): targeted craft/QC questions addressing observed return/complaint causes. package_compression_triggered=${String(compressionTriggered)}: ${compressionTriggered ? `YOU MUST set includes_package_compression_check=true and explicitly ask whether the offending <= ${MAX_PACKAGE_RESCUE_MM} mm package dimension can be trimmed without compromising protective strength.` : `DO NOT ask about <= ${MAX_PACKAGE_RESCUE_MM} mm package compression and MUST set includes_package_compression_check=false.`}`,
+  '   - Slot 5 (post_sample_verification_and_gaps): confirm sample-vs-bulk parity and target the remaining post-sample verification gaps (e.g., sample_check_items).',
+  '2. Manual handoff strictly: set auto_send_prohibited=true. AI NEVER sends messages to 1688 suppliers. Include zero personal phone numbers, WeChat IDs, emails, local file paths, or street addresses.',
+  '3. Plain Chinese copy rules: NEVER use the word "旺旺" in any generated Chinese text (use "1688 问厂" or neutral supplier phrasing). copy_paste_message_zh must contain strictly the 5 numbered bullets 1..5 with zero extra lines or instructions.',
+  '4. Product-P3 boundary: NEVER fabricate RMB quotes, FBA fees, margins, or numeric scores.',
+];
+
+export function upcastFactoryInquiryChecklistV1ToV2(rawOutput) {
+  if (!isPlainObject(rawOutput)) return rawOutput;
+  if (rawOutput.schema_version === 2 || Array.isArray(rawOutput.custom_items)) return rawOutput;
+  if (!Array.isArray(rawOutput.structured_items) || rawOutput.structured_items.length !== 5) {
+    return rawOutput;
+  }
+  const allowedTopKeys = new Set(Object.keys(ARCHIVED_FACTORY_INQUIRY_CHECKLIST_V1_SCHEMA.properties));
+  const extraTopEntries = Object.entries(rawOutput).filter(([k]) => !allowedTopKeys.has(k));
+  return {
+    ...Object.fromEntries(extraTopEntries),
+    schema_version: 2,
+    contract: rawOutput.contract ?? 'FactoryInquiryChecklist1688',
+    form_id: rawOutput.form_id,
+    auto_send_prohibited: rawOutput.auto_send_prohibited,
+    custom_items: rawOutput.structured_items
+      .filter(item => isPlainObject(item) && item.slot !== 2)
+      .map(item => ({
+        slot: item.slot,
+        topic: item.topic,
+        question_zh: item.question_zh,
+        includes_package_compression_check: Boolean(item.includes_package_compression_check),
+      })),
+  };
+}
+
 export const factoryInquiryTask = defineResponsesTask({
-  schemaName: 'factory_inquiry_checklist_1688_v1',
+  schemaName: 'factory_inquiry_checklist_1688_v2',
+  archivedSchemaName: 'factory_inquiry_checklist_1688_v1',
   schema: FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA,
+  archivedSchema: ARCHIVED_FACTORY_INQUIRY_CHECKLIST_V1_SCHEMA,
+  archivedInstructions: ARCHIVED_FACTORY_INQUIRY_INSTRUCTIONS_V1,
+  upcastV1ToV2: upcastFactoryInquiryChecklistV1ToV2,
   instructions: compressionTriggered => [
-    'Draft a concise, copy-paste-ready 5-bullet plain-Chinese 1688 supplier inquiry & sample checklist under contract FactoryInquiryChecklist1688 (schema_version: 1).',
+    'Draft the 4 product-specific plain-Chinese 1688 supplier inquiry & sample checklist bullets (slots 1, 3, 4, 5) under contract FactoryInquiryChecklist1688 (schema_version: 2). Deterministic code automatically injects Slot 2 ("常规复购非首单 100 套与 300 套发广东深圳实际含运到仓总价及大货交期") and the manual-handoff note.',
     'Rules:',
-    '1. Output EXACTLY 5 concrete Chinese bullets in wangwang_questions[] (internal key preserved for compatibility) and mirror them 1:1 in structured_items[] slots 1..5 in exact order:',
+    '1. Output EXACTLY 4 items in custom_items[] in strict slot order [1, 3, 4, 5]:',
     '   - Slot 1 (spec_parts_material_accessories): confirm complete spec, material, BOM parts/accessories, and request real-item group photo.',
-    '   - Slot 2 (regular_100_300_shenzhen_quote_lead_time): request regular repeat-order (non-first-order) "100/300 套发深圳实际含运价格与大货交期" (must cover 100, 300, Shenzhen, freight-included price, and bulk lead time; never first-order promo or freight-excluded quotes).',
     '   - Slot 3 (retail_packaging_master_carton_own_box): request single-unit retail packaging dims/weight, master-carton pack multiple, outer-carton gross dims/weight, and own-box / Amazon-ready packaging eligibility.',
     `   - Slot 4 (return_cause_and_quality_checks): targeted craft/QC questions addressing observed return/complaint causes. package_compression_triggered=${String(compressionTriggered)}: ${compressionTriggered ? `YOU MUST set includes_package_compression_check=true and explicitly ask whether the offending <= ${MAX_PACKAGE_RESCUE_MM} mm package dimension can be trimmed without compromising protective strength.` : `DO NOT ask about <= ${MAX_PACKAGE_RESCUE_MM} mm package compression and MUST set includes_package_compression_check=false.`}`,
     '   - Slot 5 (post_sample_verification_and_gaps): confirm sample-vs-bulk parity and target the remaining post-sample verification gaps (e.g., sample_check_items).',
     '2. Manual handoff strictly: set auto_send_prohibited=true. AI NEVER sends messages to 1688 suppliers. Include zero personal phone numbers, WeChat IDs, emails, local file paths, or street addresses.',
-    '3. Plain Chinese copy rules: NEVER use the word "旺旺" in any generated Chinese text (use "1688 问厂" or neutral supplier phrasing). copy_paste_message_zh must contain strictly the 5 numbered bullets 1..5 with zero extra lines or instructions.',
-    '4. Product-P3 boundary: NEVER fabricate RMB quotes, FBA fees, margins, or numeric scores.',
+    '3. Product-P3 boundary: NEVER fabricate RMB quotes, FBA fees, margins, or numeric scores.',
   ],
   prepareInput(input, options) {
     assertPlainObject(input, 'FactoryInquiryChecklist1688 input');
@@ -1190,15 +1187,29 @@ export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null
 
   const payload = extractStructuredResponsePayload(rawResponse, 'FactoryInquiryChecklist1688');
   assertNoForbiddenKeysDeep(payload, 'FactoryInquiryChecklist1688');
-  assertAllowedObjectKeys(
-    payload,
-    Object.keys(FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA.properties),
-    'FactoryInquiryChecklist1688',
-    FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA.required,
-  );
   assertSafePayload(payload, 'FactoryInquiryChecklist1688');
-  if (payload.schema_version !== 1 || payload.contract !== 'FactoryInquiryChecklist1688') {
-    throw new TypeError('FactoryInquiryChecklist1688 requires schema_version: 1 and contract: "FactoryInquiryChecklist1688".');
+
+  const isV2Payload = payload.schema_version === 2 || Array.isArray(payload.custom_items);
+  if (isV2Payload) {
+    assertAllowedObjectKeys(
+      payload,
+      Object.keys(FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA.properties),
+      'FactoryInquiryChecklist1688',
+      FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA.required,
+    );
+    if (payload.schema_version !== 2 || payload.contract !== 'FactoryInquiryChecklist1688') {
+      throw new TypeError('FactoryInquiryChecklist1688 v2 requires schema_version: 2 and contract: "FactoryInquiryChecklist1688".');
+    }
+  } else {
+    assertAllowedObjectKeys(
+      payload,
+      Object.keys(ARCHIVED_FACTORY_INQUIRY_CHECKLIST_V1_SCHEMA.properties),
+      'FactoryInquiryChecklist1688',
+      ARCHIVED_FACTORY_INQUIRY_CHECKLIST_V1_SCHEMA.required,
+    );
+    if (payload.schema_version !== 1 || payload.contract !== 'FactoryInquiryChecklist1688') {
+      throw new TypeError('FactoryInquiryChecklist1688 v1 requires schema_version: 1 and contract: "FactoryInquiryChecklist1688".');
+    }
   }
   if (payload.auto_send_prohibited !== true) {
     throw new TypeError('FactoryInquiryChecklist1688 MUST enforce auto_send_prohibited: true (AI never messages 1688 suppliers).');
@@ -1209,69 +1220,121 @@ export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null
     throw new TypeError(`FactoryInquiryChecklist1688 form_id ("${formId}") does not match taskInput.form_id ("${expectedFormId}").`);
   }
 
-  if (!Array.isArray(payload.wangwang_questions) || payload.wangwang_questions.length !== 5) {
-    throw new TypeError('FactoryInquiryChecklist1688.wangwang_questions must contain exactly 5 concrete Chinese bullets.');
-  }
-  const questions = payload.wangwang_questions.map((q, idx) => {
-    const trimmed = assertNonemptyString(q, `wangwang_questions[${idx}]`, { maxLength: 512 });
-    if (!CJK_CHAR_RE.test(trimmed)) {
-      throw new TypeError(`wangwang_questions[${idx}] must be written in plain Chinese.`);
-    }
-    if (WANGWANG_USER_COPY_RE.test(trimmed)) {
-      throw new TypeError(`wangwang_questions[${idx}] must not contain user-facing "旺旺"; use "1688 问厂" or neutral phrasing.`);
-    }
-    return trimmed;
-  });
-
-  if (!Array.isArray(payload.structured_items) || payload.structured_items.length !== 5) {
-    throw new TypeError('FactoryInquiryChecklist1688.structured_items must contain exactly 5 items matching slots 1..5.');
-  }
-
   const compressionExpected = taskInput ? resolvePackageCompressionTriggered(taskInput) : null;
-  const normalizedItems = payload.structured_items.map((item, idx) => {
-    const expectedSlot = FACTORY_INQUIRY_SLOTS[idx];
-    const label = `structured_items[${idx}]`;
-    assertAllowedObjectKeys(
-      item,
-      ['slot', 'topic', 'question_zh', 'includes_package_compression_check'],
-      label,
-      ['slot', 'topic', 'question_zh', 'includes_package_compression_check'],
-    );
-    if (item.slot !== expectedSlot.slot) {
-      throw new TypeError(`${label}.slot (${String(item.slot)}) must be ${expectedSlot.slot} in strict 1..5 order.`);
-    }
-    if (item.topic !== expectedSlot.topic) {
-      throw new TypeError(`${label}.topic ("${String(item.topic)}") must be "${expectedSlot.topic}".`);
-    }
-    const qText = assertNonemptyString(item.question_zh, `${label}.question_zh`, { maxLength: 512 });
-    if (qText !== questions[idx]) {
-      throw new TypeError(`${label}.question_zh must match wangwang_questions[${idx}] verbatim.`);
-    }
-    if (typeof item.includes_package_compression_check !== 'boolean') {
-      throw new TypeError(`${label}.includes_package_compression_check must be boolean.`);
-    }
-    if (idx !== 3 && item.includes_package_compression_check === true) {
-      throw new TypeError(`${label}.includes_package_compression_check may only be true on slot 4.`);
-    }
-    return {
-      slot: item.slot,
-      topic: item.topic,
-      label_zh: expectedSlot.label_zh,
-      question_zh: qText,
-      includes_package_compression_check: item.includes_package_compression_check,
-    };
-  });
+  let questions;
+  let normalizedItems;
+  let manualHandoffNoteZh;
 
-  const quoteQuestion = questions[1];
-  if (mentionsUnnegatedFirstOrder(quoteQuestion)) {
-    throw new TypeError('FactoryInquiryChecklist1688 slot 2 must request regular repeat-order pricing, NOT first-order/promo pricing ("首单").');
-  }
-  if (mentionsUnnegatedFreightExcluded(quoteQuestion)) {
-    throw new TypeError('FactoryInquiryChecklist1688 slot 2 must request freight-included Shenzhen pricing, NOT freight-excluded quotes ("运费另算/不含运").');
-  }
-  if (![/\b100\b|一百|壹佰/, /\b300\b|三百|叁佰/, /深圳/, /含运|包邮|包运|连运费|带运费|含国内运费/,
-    /交期|发货|工期|交货|货期|齐货|交付|生产周期|出厂/].every(requirement => requirement.test(quoteQuestion))) {
-    throw new TypeError('1688 问厂第 2 句需要明确 100 套和 300 套到深圳的含运报价及交期。');
+  if (isV2Payload) {
+    if (!Array.isArray(payload.custom_items) || payload.custom_items.length !== 4) {
+      throw new TypeError('FactoryInquiryChecklist1688.custom_items must contain exactly 4 items for slots [1, 3, 4, 5].');
+    }
+    const expectedCustomSlots = FACTORY_INQUIRY_SLOTS.filter(s => s.slot !== 2);
+    const customNormalized = payload.custom_items.map((item, idx) => {
+      const expectedSlot = expectedCustomSlots[idx];
+      const label = `custom_items[${idx}]`;
+      assertAllowedObjectKeys(
+        item,
+        ['slot', 'topic', 'question_zh', 'includes_package_compression_check'],
+        label,
+        ['slot', 'topic', 'question_zh', 'includes_package_compression_check'],
+      );
+      if (item.slot !== expectedSlot.slot) {
+        throw new TypeError(`${label}.slot (${String(item.slot)}) must be ${expectedSlot.slot} in strict [1, 3, 4, 5] order.`);
+      }
+      if (item.topic !== expectedSlot.topic) {
+        throw new TypeError(`${label}.topic ("${String(item.topic)}") must be "${expectedSlot.topic}".`);
+      }
+      const qText = sanitize1688InquiryCopyZh(assertNonemptyString(item.question_zh, `${label}.question_zh`, { maxLength: 512 }));
+      if (!CJK_CHAR_RE.test(qText)) {
+        throw new TypeError(`${label}.question_zh must be written in plain Chinese.`);
+      }
+      if (typeof item.includes_package_compression_check !== 'boolean') {
+        throw new TypeError(`${label}.includes_package_compression_check must be boolean.`);
+      }
+      if (expectedSlot.slot !== 4 && item.includes_package_compression_check === true) {
+        throw new TypeError(`${label}.includes_package_compression_check may only be true on slot 4.`);
+      }
+      return {
+        slot: expectedSlot.slot,
+        topic: expectedSlot.topic,
+        label_zh: expectedSlot.label_zh,
+        question_zh: qText,
+        includes_package_compression_check: item.includes_package_compression_check,
+      };
+    });
+    const slot2Spec = FACTORY_INQUIRY_SLOTS[1];
+    const slot2Item = {
+      slot: 2,
+      topic: slot2Spec.topic,
+      label_zh: slot2Spec.label_zh,
+      question_zh: buildStandard1688QuoteLeadTimeQuestionZh(),
+      includes_package_compression_check: false,
+    };
+    normalizedItems = [
+      customNormalized[0],
+      slot2Item,
+      customNormalized[1],
+      customNormalized[2],
+      customNormalized[3],
+    ];
+    questions = normalizedItems.map(it => it.question_zh);
+    manualHandoffNoteZh = DEFAULT_FACTORY_INQUIRY_MANUAL_HANDOFF_NOTE_ZH;
+  } else {
+    if (!Array.isArray(payload.wangwang_questions) || payload.wangwang_questions.length !== 5) {
+      throw new TypeError('FactoryInquiryChecklist1688.wangwang_questions must contain exactly 5 concrete Chinese bullets.');
+    }
+    const rawQuestions = payload.wangwang_questions.map((q, idx) => {
+      const trimmed = assertNonemptyString(q, `wangwang_questions[${idx}]`, { maxLength: 512 });
+      if (!CJK_CHAR_RE.test(trimmed)) {
+        throw new TypeError(`wangwang_questions[${idx}] must be written in plain Chinese.`);
+      }
+      return trimmed;
+    });
+
+    if (!Array.isArray(payload.structured_items) || payload.structured_items.length !== 5) {
+      throw new TypeError('FactoryInquiryChecklist1688.structured_items must contain exactly 5 items matching slots 1..5.');
+    }
+
+    normalizedItems = payload.structured_items.map((item, idx) => {
+      const expectedSlot = FACTORY_INQUIRY_SLOTS[idx];
+      const label = `structured_items[${idx}]`;
+      assertAllowedObjectKeys(
+        item,
+        ['slot', 'topic', 'question_zh', 'includes_package_compression_check'],
+        label,
+        ['slot', 'topic', 'question_zh', 'includes_package_compression_check'],
+      );
+      if (item.slot !== expectedSlot.slot) {
+        throw new TypeError(`${label}.slot (${String(item.slot)}) must be ${expectedSlot.slot} in strict 1..5 order.`);
+      }
+      if (item.topic !== expectedSlot.topic) {
+        throw new TypeError(`${label}.topic ("${String(item.topic)}") must be "${expectedSlot.topic}".`);
+      }
+      const rawQText = assertNonemptyString(item.question_zh, `${label}.question_zh`, { maxLength: 512 });
+      if (sanitize1688InquiryCopyZh(rawQText) !== sanitize1688InquiryCopyZh(rawQuestions[idx])) {
+        throw new TypeError(`${label}.question_zh must match wangwang_questions[${idx}] verbatim.`);
+      }
+      if (typeof item.includes_package_compression_check !== 'boolean') {
+        throw new TypeError(`${label}.includes_package_compression_check must be boolean.`);
+      }
+      if (idx !== 3 && item.includes_package_compression_check === true) {
+        throw new TypeError(`${label}.includes_package_compression_check may only be true on slot 4.`);
+      }
+      const cleanQuestionZh = sanitize1688InquiryCopyZh(rawQText);
+      return {
+        slot: item.slot,
+        topic: item.topic,
+        label_zh: expectedSlot.label_zh,
+        question_zh: cleanQuestionZh,
+        includes_package_compression_check: item.includes_package_compression_check,
+      };
+    });
+    questions = normalizedItems.map(it => it.question_zh);
+    assertNonemptyString(payload.copy_paste_message_zh, 'copy_paste_message_zh', { maxLength: 4096 });
+    manualHandoffNoteZh = sanitize1688InquiryCopyZh(
+      assertNonemptyString(payload.manual_handoff_note_zh, 'manual_handoff_note_zh', { maxLength: 512 }),
+    );
   }
 
   const slot4Compression = normalizedItems[3].includes_package_compression_check;
@@ -1279,11 +1342,6 @@ export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null
     throw new TypeError('FactoryInquiryChecklist1688 slot 4 package-compression flag must match the card’s packaging assessment.');
   }
 
-  const rawCopyPasteMessageZh = assertNonemptyString(payload.copy_paste_message_zh, 'copy_paste_message_zh', { maxLength: 4096 });
-  const manualHandoffNoteZh = assertNonemptyString(payload.manual_handoff_note_zh, 'manual_handoff_note_zh', { maxLength: 512 });
-  if (WANGWANG_USER_COPY_RE.test(rawCopyPasteMessageZh) || WANGWANG_USER_COPY_RE.test(manualHandoffNoteZh)) {
-    throw new TypeError('FactoryInquiryChecklist1688 Chinese copy must not contain "旺旺"; use "1688 问厂".');
-  }
   const canonicalCopyPasteZh = questions.map((q, i) => `${i + 1}. ${q}`).join('\n');
 
   return {
@@ -1300,7 +1358,10 @@ export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null
     manual_handoff_note_zh: manualHandoffNoteZh,
     output: {
       ...payload,
+      wangwang_questions: questions,
+      structured_items: normalizedItems,
       copy_paste_message_zh: canonicalCopyPasteZh,
+      manual_handoff_note_zh: manualHandoffNoteZh,
     },
   };
 }

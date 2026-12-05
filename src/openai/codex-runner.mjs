@@ -2225,7 +2225,16 @@ export async function runCodexEvidenceReview(packetInput, {
   const defaultReceiptDir = testMode === true
     ? getDefaultTestReceiptStoreDir()
     : resolve(process.cwd(), '.local', 'receipts', 'codex-evidence-review');
-  const effectiveReceiptStoreDir = resolve(receiptStoreDir ?? receiptDir ?? defaultReceiptDir);
+  if ((receiptStoreDir !== undefined && receiptStoreDir !== null && (typeof receiptStoreDir !== 'string' || !receiptStoreDir.trim())) ||
+      (receiptDir !== undefined && receiptDir !== null && (typeof receiptDir !== 'string' || !receiptDir.trim()))) {
+    throw new CodexRunnerError('Evidence review receipt directory must be a non-empty path when provided.', {
+      code: 'INVALID_RECEIPT_DESTINATION',
+    });
+  }
+  const explicitReceiptDir = typeof receiptStoreDir === 'string' && receiptStoreDir.trim()
+    ? receiptStoreDir.trim()
+    : (typeof receiptDir === 'string' && receiptDir.trim() ? receiptDir.trim() : null);
+  const effectiveReceiptStoreDir = resolve(explicitReceiptDir ?? defaultReceiptDir);
   const claimsDir = join(effectiveReceiptStoreDir, 'claims');
   preflightPrivateReceiptDestination({ receiptPath, receiptDir: effectiveReceiptStoreDir });
 
@@ -2488,7 +2497,7 @@ export async function runCodexEvidenceReview(packetInput, {
       reviewId: frozenPacket.review_id,
       packetSha256: frozenPacket.packet_sha256,
       candidateSubjectId: frozenPacket.candidate.subject_id,
-      candidateSpecSha256: sha256Hex(canonicalJson(frozenPacket.candidate.spec)),
+      candidateSpecSha256: sha256Hex(canonicalJson(frozenPacket.candidate.saleable_spec ?? frozenPacket.candidate.spec ?? {})),
       boundCandidateId: boundCand,
       boundFormSpecSha256: boundSpec,
       postValidate: (parsed) => validateEvidenceReviewOutput(frozenPacket, parsed),

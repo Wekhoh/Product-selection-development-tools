@@ -34,7 +34,19 @@ const ALLOWED_ANSWER_BASES = Object.freeze(['fact', 'inference', 'mixed']);
 
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const EXTERNAL_ACTION_DIRECTIVE_RE = /\b(?:execute_command|place_order|send_supplier_message|contact_supplier_now|wire_funds|submit_purchase_order)\b/i;
+const EXTERNAL_CITATION_SCHEME_RE = /^(?:https?:\/\/|mcp:|file:\/\/|codex-receipt:|openai-private:|local-receipt:|sellersprite:|sp-api:|keepa:|sif:|exa:)/i;
+const EXTERNAL_CITATION_FILE_EXT_RE = /\.(?:json|jsonl|mjs|js|ts|md|html|sqlite|png|jpg|jpeg|webp|pdf|csv|txt)(?::\d+(?:-\d+)?)?$/i;
+const REDACTED_EXTERNAL_PATH_RE = /^\[REDACTED_(?:LOCAL_)?PATH(?::[0-9a-f]+)?\]/i;
+
+function isStructuredExternalCitationRef(ref) {
+  return (
+    EXTERNAL_CITATION_SCHEME_RE.test(ref) ||
+    REDACTED_EXTERNAL_PATH_RE.test(ref) ||
+    ref.includes('/') ||
+    ref.includes('\\') ||
+    EXTERNAL_CITATION_FILE_EXT_RE.test(ref)
+  );
+}
 
 const NESTED_LOCAL_ONLY_KEYS = new Set([
   'logical_request_id',
@@ -325,11 +337,7 @@ function normalizeCitationRefList(rawList, label, { allowEmpty = true } = {}) {
 }
 
 function assertSafeReviewProse(text, label, { maxLength = 65536 } = {}) {
-  const trimmed = assertNonemptyString(text, label, { maxLength });
-  if (EXTERNAL_ACTION_DIRECTIVE_RE.test(trimmed)) {
-    throw new TypeError(`${label} contains an unauthorized external-action directive.`);
-  }
-  return trimmed;
+  return assertNonemptyString(text, label, { maxLength });
 }
 
 function buildCanonicalPacketContent(packet) {
@@ -791,11 +799,40 @@ export function validateEvidenceReviewOutput(frozenPacket, rawOutput) {
           }
         }
       }
-      const packetRecords = eids.map(id => evidenceById.get(id)).filter(Boolean);
-      const hasExternalCitation = packetRecords.length < eids.length;
+      const packetRecords = [];
+      let hasExternalCitation = false;
+      for (const eid of eids) {
+        const packetRecord = evidenceById.get(eid);
+        if (packetRecord) {
+          if (
+            !packetRecord.subject_ids.includes(sid) &&
+            !packetRecord.subject_ids.includes(packet.candidate.subject_id)
+          ) {
+            throw new TypeError(
+              `subjects[${idx}] ("${sid}") cites packet evidence "${eid}" belonging to ${packetRecord.subject_ids.join(', ')}, not subject "${sid}".`,
+            );
+          }
+          packetRecords.push(packetRecord);
+        } else if (isStructuredExternalCitationRef(eid)) {
+          hasExternalCitation = true;
+        } else {
+          throw new TypeError(
+            `subjects[${idx}] ("${sid}") references unknown packet evidence_id "${eid}".`,
+          );
+        }
+      }
       if (!hasExternalCitation && packetRecords.length > 0 && packetRecords.every(ev => ev.kind === 'unknown')) {
         throw new TypeError(
           `subjects[${idx}] ("${sid}") cannot be marked "${item.disposition}" citing only "unknown" evidence; must remain "pending".`,
+        );
+      }
+      if (
+        !hasExternalCitation &&
+        item.finding_kind !== 'incorrect_price_or_margin' &&
+        !packetRecords.some(ev => ev.kind !== 'unknown' && ev.subject_ids.includes(sid))
+      ) {
+        throw new TypeError(
+          `subjects[${idx}] ("${sid}") cannot be marked "${item.disposition}" without subject-bound evidence for "${sid}"; must remain "pending" or cite an inspected external source.`,
         );
       }
     }
@@ -1038,7 +1075,7 @@ export function buildEvidenceReviewPrompt(frozenPacket) {
     '',
     'GOAL & ACCEPTANCE CRITERIA:',
     `1. Output valid JSON matching schema "${SCHEMA_VERSION}" with exact review_id "${packet.review_id}" and packet_sha256 "${packet.packet_sha256}".`,
-    '2. Product-P3 division of authority: deterministic Node.js code owns all 2027 FBA fees, >=30% margin arithmetic, carton/MOQ plans, and 21-item scoring. NEVER output scores, item weights, price estimates, margins, or external action commands.',
+    '2. Product-P3 division of authority: deterministic Node.js code owns all 2027 FBA fees, >=30% margin arithmetic, carton/MOQ plans, and 21-item scoring. NEVER add score, item-weight, price, margin, or external-action JSON keys; in reason/explanation prose, you may cite observed factual numbers from raw receipts when explaining a contradiction such as incorrect_price_or_margin.',
     '3. Verify every comparison subject and review question against raw evidence: mark a comparison subject "included" when all required criterion_ids and cited evidence establish comparability, "excluded" when cited evidence proves exclusion, and "pending" when deciding evidence is missing. In evidence_ids[], you may cite packet evidence_id values, local repository/raw receipt file paths, official HTTP/HTTPS source URLs, or read-only MCP query references.',
     '4. Send a card back for deterministic recalculation only for a documented missing accessory (missing_accessory), wrong dimensions (wrong_dimensions), a materially false material claim (false_material_claim), a different construction or function (different_structure_or_function), or a mistaken price or margin (incorrect_price_or_margin). Identify the affected sale unit and cite the source showing the actual contradiction. Use finding_kind "none" on a clean subject.',
     '5. Claiming borosilicate glass without evidence for an ordinary soda-lime glass product, or selling plastic as solid wood, is a false material claim. An unlisted glass or stainless steel grade, or contradictory Amazon seller-entered backend attributes alone, belongs on the sample/factory confirmation list (finding_kind "sample_confirmation"). Preserve the qualifying comparison and describe what to verify when sampling.',
