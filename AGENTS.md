@@ -12,7 +12,7 @@
   | 这次要做什么 | 读什么 |
   |---|---|
   | **选产品、算利润、改评分或淘汰规则** | 先读 [docs/SPEC.md](docs/SPEC.md) 第 1 节的业务目标和红线，再读本次涉及的成本、采购、评分或取证条款。提出新选品方向或功能前，查第 2 节「已否决事项」。 |
-  | **开始或恢复一批选品、改选品流程、改报告交付要求** | 读 [docs/SELECTION-AGENT-UPGRADE.md](docs/SELECTION-AGENT-UPGRADE.md) 中对应的步骤。跑批时看哪些产品算交付、哪些要待核、何时暂停。恢复批次看末尾的恢复章节。改报告看第 5 节的交付要求。 |
+  | **开始或恢复一批选品、改选品流程、改报告交付要求** | 读 [docs/SELECTION-AGENT-UPGRADE.md](docs/SELECTION-AGENT-UPGRADE.md) 中对应的步骤。跑批时看哪些产品算交付、哪些要待核、何时暂停。恢复批次先看[续跑步骤与证据有效期](docs/SELECTION-AGENT-UPGRADE.md#running-and-resuming-a-selection-batch)。跨日沿用旧卡时，核对美亚售价和 1688 报价是否仍在本批实查时段内，再确认[原审核对应当前规格版本](docs/SELECTION-AGENT-UPGRADE.md#21-lifecycle--cross-round-reservoir-consumption)，按[交付记账规则](docs/adr/0005-waiting-reservoir-and-five-step-anti-skip-gates.md#context--decision)在报告核验后对该版本只记一次展示。改报告看第 5 节的交付要求。 |
   | **查现在还有多少候选、哪款正在做、用了多少预算** | 从项目根目录运行只读命令 `node src/phase2-cli.mjs status --db .local/state/selection.sqlite`，以数据库里的当前状态为准。 |
   | **查以前某款为什么入选、待核或淘汰** | 按产品或批次查本机的 `.local/state/CANDIDATE-PROGRESS.md`。需要复核当时的判断时，沿笔记找到原始报价、截图或报告。 |
   | **操作 1688、核对付费回执、清理文件或进行正式评审** | 动作前查本机 `.local/state/OWNER-OPERATING-NOTES.md` 的对应条目。浏览器和命令操作查 [docs/RUNBOOK.md](docs/RUNBOOK.md)，工程评审查 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。 |
