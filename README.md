@@ -21,7 +21,7 @@ Serve and preview rendered HTML reports locally via `serve-report` (`http://127.
 node src/phase2-cli.mjs serve-report --dir outputs/example --port 4179
 ```
 
-These cards are explicitly synthetic. For genuine research use the [active specification](docs/SPEC.md), [archived input contract](docs/archive/design/TRIAL-INPUT.md), and [archived decisions](docs/archive/DECISIONS.md), keep batches, databases, ledgers, and outputs in ignored local directories (`.local/`, `data/`, `outputs/`), and retain original evidence. A missing total stays unknown; supported points are not scaled to 100.
+These cards are explicitly synthetic. For live product selection, follow the [active specification](docs/SPEC.md), keep batches, databases, ledgers, and outputs in ignored local directories (`.local/`, `data/`, `outputs/`), and retain original evidence. Consult the [archived input contract](docs/archive/design/TRIAL-INPUT.md) or [archived decisions](docs/archive/DECISIONS.md) only when reviewing an earlier batch or tracing a past decision. A missing total stays unknown; supported points are not scaled to 100.
 
 To include the reviewed source-word-to-form trail, add the optional discovery bundle:
 
@@ -91,6 +91,6 @@ For a fresh selection run from 0→1 to 10 decision cards, `node src/phase2-cli.
 | [Domain glossary](GLOSSARY.md) | Shared meanings for discovery, candidates, evidence, and scores |
 | [Historical archive](docs/archive/) | Archived `r50–r58` profile (`reference-profile.r58.archived.json`), early drafts, research, and migration notes |
 
-Use this checkout as the single primary repository (`Scheme A`). Start new chats here and read `AGENTS.md` and `docs/STATE.md` (plus `.local/state/CANDIDATE-PROGRESS.md` and `.local/state/OWNER-OPERATING-NOTES.md` when `.local/` is present). Public clones contain source, specifications, and synthetic examples; genuine cards, supplier quotations, credentials, and live SQLite ledgers stay strictly in git-ignored `.local/` storage.
+Use this checkout as the single primary repository (`Scheme A`). Start new chats here and follow the [startup instructions in AGENTS.md](AGENTS.md). Public clones contain source, specifications, and synthetic examples; genuine cards, supplier quotations, credentials, and live SQLite ledgers stay strictly in git-ignored `.local/` storage.
 
 Licensed under [Apache 2.0](LICENSE).

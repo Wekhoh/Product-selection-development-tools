@@ -2,7 +2,21 @@
 
 ## 1. Startup, continuity & owner communication
 
-- Read [docs/STATE.md](docs/STATE.md), [docs/SPEC.md](docs/SPEC.md), and [docs/SELECTION-AGENT-UPGRADE.md](docs/SELECTION-AGENT-UPGRADE.md) before any selection run, review, or code task (plus git-ignored `.local/state/CANDIDATE-PROGRESS.md` and `.local/state/OWNER-OPERATING-NOTES.md` whenever `.local/` exists). Reread them after `/compact` or context compaction. Use [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries, [docs/RUNBOOK.md](docs/RUNBOOK.md) for CLI/browser operations, and [docs/CONTEXT-ROUTER.md](docs/CONTEXT-ROUTER.md) for historical background.
+- **每次开工必读。** 开始新的项目任务，或在对话压缩后接着做时，先读两处。同一任务中连续追问，已经读过且没有变化的内容可以沿用。
+
+  1. **本文件 `AGENTS.md` 的项目规则。** 确认主人这次授权做什么，哪些动作需要等主人决定。
+  2. **[docs/STATE.md](docs/STATE.md) 的开头和「当前任务与状态」摘要。** 看清上次做到哪、是否还有待批准事项、这次从哪接。接手某项未完工作时，再读那一项的进度明细。
+
+  **遇到对应任务再读。** 一项任务涉及多行，就合并阅读对应小节。两份 `.local` 笔记仅在本机存在且任务用得上时读取。
+
+  | 这次要做什么 | 读什么 |
+  |---|---|
+  | **选产品、算利润、改评分或淘汰规则** | 先读 [docs/SPEC.md](docs/SPEC.md) 第 1 节的业务目标和红线，再读本次涉及的成本、采购、评分或取证条款。提出新选品方向或功能前，查第 2 节「已否决事项」。 |
+  | **开始或恢复一批选品、改选品流程、改报告交付要求** | 读 [docs/SELECTION-AGENT-UPGRADE.md](docs/SELECTION-AGENT-UPGRADE.md) 中对应的步骤。跑批时看哪些产品算交付、哪些要待核、何时暂停。恢复批次看末尾的恢复章节。改报告看第 5 节的交付要求。 |
+  | **查现在还有多少候选、哪款正在做、用了多少预算** | 从项目根目录运行只读命令 `node src/phase2-cli.mjs status --db .local/state/selection.sqlite`，以数据库里的当前状态为准。 |
+  | **查以前某款为什么入选、待核或淘汰** | 按产品或批次查本机的 `.local/state/CANDIDATE-PROGRESS.md`。需要复核当时的判断时，沿笔记找到原始报价、截图或报告。 |
+  | **操作 1688、核对付费回执、清理文件或进行正式评审** | 动作前查本机 `.local/state/OWNER-OPERATING-NOTES.md` 的对应条目。浏览器和命令操作查 [docs/RUNBOOK.md](docs/RUNBOOK.md)，工程评审查 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。 |
+  | **做普通代码修改、跨模块改动或追查旧决定** | 普通修改从目标代码和相关测试入手。涉及模块分工时读 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，需要查清旧决定的来由时读 [docs/CONTEXT-ROUTER.md](docs/CONTEXT-ROUTER.md)。 |
 - Keep [docs/STATE.md](docs/STATE.md) as the single maintained task and recovery record, updated at milestones.
 - Report to `主人` in clear, self-contained plain Simplified Chinese (`说人话`, conclusion and real seller/margin impact first, free of internal reasoning or subagent shorthand). Serve HTML reports via rendered `http://127.0.0.1:<port>/...` URLs (`serve-report`), never bare local `.html` paths.
 
