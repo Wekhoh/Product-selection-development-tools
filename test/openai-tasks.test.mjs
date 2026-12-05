@@ -2057,11 +2057,13 @@ test('Round 2 codex-runner regressions (P0-24, P0-25, P0-26, P0-27, P0-28, P1-06
     ));
 
     // Explicit or CODEX_BIN paths resolve cleanly across custom directories without hardcoded 6-directory install-root rejection
-    for (const customTarget of [
-      'C:\\CustomTools\\codex\\codex.exe',
-      'D:\\Portable\\OpenAI\\codex.exe',
+    for (const [customTarget, targetPlatform] of [
+      ['C:\\CustomTools\\codex\\codex.exe', 'win32'],
+      ['D:\\Portable\\OpenAI\\codex.exe', 'win32'],
+      ['/opt/custom-tools/codex/bin/codex', 'linux'],
     ]) {
       const resolvedCustom = resolveCodexCommand(customTarget, {
+        platform: targetPlatform,
         env: {},
         fsImpl: { existsSync: () => true, readFileSync: () => '', realpathSync: (p) => p },
       });
