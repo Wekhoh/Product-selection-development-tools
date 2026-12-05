@@ -1,4 +1,5 @@
 import { hasValidRasterMagicBytes } from '../utils/raster.mjs';
+import { designPatentIds } from '../design-patent-scope.mjs';
 import { soleComparableFactory } from '../sourcing-factories.mjs';
 import {
   buildDecisionRequests,
@@ -1093,7 +1094,7 @@ export function upcastSocialBridgeV1ToV2(rawOutput) {
     ),
     aligned_with_buyer_task: rawOutput.aligned_with_buyer_task !== undefined
       ? rawOutput.aligned_with_buyer_task
-      : (rawOutput.status === 'extracted' ? true : null),
+      : (rawOutput.status === 'extracted' ? null : false),
   };
 }
 
@@ -3338,13 +3339,17 @@ function inferAtomicRightTypeFromCitation(sectionName, cit) {
   if (sectionName === 'applicable_public_requirements' || sectionName === 'trade_duty_alerts') return 'regulatory_ban';
   const rawId = typeof cit?.identifier === 'string' ? cit.identifier.trim().toUpperCase().replace(/[\s,._-]+/g, '') : '';
   if (/^(?:US)?D\d{5,8}(?:S1|S)?$/.test(rawId)) return 'us_design_patent';
+  if (designPatentIds(cit?.identifier ?? cit?.patent_id ?? cit?.url ?? '').length > 0) return 'us_design_patent';
   return 'us_utility_patent';
 }
 
 function inferJurisdictionFromCitation(cit) {
   if (cit?.jurisdiction && RIGHTS_JURISDICTIONS.includes(cit.jurisdiction)) return cit.jurisdiction;
   const rawId = typeof cit?.identifier === 'string' ? cit.identifier.trim().toUpperCase() : '';
-  if (/^(?:EP|CN|WO|JP|KR|DE|GB|CA|AU)\d/.test(rawId)) return 'other';
+  if (/^(?:EP|CN|WO|JP|KR|DE|GB|CA|AU|FR|IT|ES|RU|IN|BR|TW)\d/.test(rawId)) return 'other';
+  if (typeof cit?.url === 'string' && /\/patent\/(?:EP|CN|WO|JP|KR|DE|GB|CA|AU|FR|IT|ES|RU|IN|BR|TW)\d/i.test(cit.url)) {
+    return 'other';
+  }
   return 'US';
 }
 

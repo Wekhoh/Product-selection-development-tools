@@ -791,6 +791,15 @@ export function isSocialBridgeAlignedWithForm(socialContract, form, { linkNote: 
       reason: `SocialBridge status is "${socialContract.status}", not "extracted"; cannot serve as primary_discovery.`,
     };
   }
+  const declaredFormId = nonemptyStr(socialContract.target_form_id)
+    ? socialContract.target_form_id.trim()
+    : (nonemptyStr(socialContract.form_id) ? socialContract.form_id.trim() : null);
+  if (declaredFormId !== null && nonemptyStr(form.form_id) && declaredFormId !== form.form_id.trim()) {
+    return {
+      aligned: false,
+      reason: `SocialBridge target_form_id "${declaredFormId}" does not match form "${form.form_id}".`,
+    };
+  }
   if (socialContract.target_form_role === 'flagship_host') {
     return {
       aligned: false,
@@ -821,13 +830,16 @@ export function isSocialBridgeAlignedWithForm(socialContract, form, { linkNote: 
         reason: `SocialBridge buyer_task_equivalent=false for form "${form.form_id}".`,
       };
   }
-  const declaredFormId = nonemptyStr(socialContract.target_form_id)
-    ? socialContract.target_form_id.trim()
-    : (nonemptyStr(socialContract.form_id) ? socialContract.form_id.trim() : null);
-  if (declaredFormId !== null && nonemptyStr(form.form_id) && declaredFormId !== form.form_id.trim()) {
+  if (declaredFormId !== null && nonemptyStr(form.form_id) && declaredFormId === form.form_id.trim()) {
+    return { aligned: true, reason: null };
+  }
+  const normTask = s => (nonemptyStr(s) ? String(s).trim().replace(/\s+/g, ' ').toLowerCase() : null);
+  const sbTask = normTask(socialContract.buyer_task);
+  const formTask = normTask(form.buyer_task);
+  if (sbTask !== null && formTask !== null && sbTask !== formTask) {
     return {
       aligned: false,
-      reason: `SocialBridge target_form_id "${declaredFormId}" does not match form "${form.form_id}".`,
+      reason: `Unbound SocialBridge receipt lacks explicit aligned_with_buyer_task=true and buyer_task does not match form "${form.form_id}".`,
     };
   }
   return { aligned: true, reason: null };

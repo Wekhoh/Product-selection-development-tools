@@ -43,10 +43,6 @@ export function packSpecMatcherInputs(inputs) {
       if (imageIndices.length >= 2 && new Set(imageIndices).size < 2) {
         throw new TypeError(`SpecMatcher self-image collision for peer ${asin}: target and peer image indices are identical.`);
       }
-      if (imageIndices.length >= 2) {
-        targetImageIndices = [imageIndices[0]];
-        peerImageIndices = imageIndices.slice(1);
-      }
     }
     return {
       asin,

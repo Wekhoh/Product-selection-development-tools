@@ -3953,4 +3953,17 @@ test('Franken-SKU review guard, Shenzhen-to-Yiwu rejection, anchored data:image 
     assert.ok(meta.rows[0].title.includes('304不锈钢收纳架'));
     assert.ok(!meta.rows[0].title.includes('13800138000'));
   });
+
+  // Astra #12: SellerSprite multi-element Axis: Value skus[] array matches target variant without allowing conflicting sibling axes
+  const ssSplitRes = verifyReviewVariantOwnership(
+    [
+      { reviewId: 'R-MATCH-1', skus: ['Color: Matte Black', 'Size: 10 Inch Hole Center', 'Number of Items: 18'] },
+      { reviewId: 'R-SIB-PACK', skus: ['Color: Matte Black', 'Size: 10 Inch Hole Center', 'Number of Items: 12'] },
+      { reviewId: 'R-SIB-COL', skus: ['Color: Brushed Brass', 'Size: 10 Inch Hole Center', 'Number of Items: 18'] },
+      { reviewId: 'R-DUP-AXIS', skus: ['Color: Matte Black', 'Color: Brushed Brass', 'Size: 10 Inch Hole Center', 'Number of Items: 18'] },
+    ],
+    { target_asin: 'B09NKT27TK', parent_asin: 'B0HLKX53KM', target_sku_tokens: ['Matte Black', '10 Inch Hole Center', '18'], is_multi_variant_parent: true },
+  );
+  assert.deepEqual(ssSplitRes.verified_reviews.map(r => r.reviewId), ['R-MATCH-1']);
+  assert.equal(ssSplitRes.excluded_other_variant.length, 3);
 });

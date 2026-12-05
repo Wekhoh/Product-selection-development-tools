@@ -8,7 +8,7 @@ import { deepReceipts, reviewed } from './helpers/card-receipts.mjs';
 import { assembleAndCommitLiveBatch, preflightCandidateForPaidOpenAi, prepareLiveBatch } from '../src/live-assembly.mjs';
 import { runOptionalSpecMatcher } from '../src/pipeline.mjs';
 import { openSelectionStore } from '../src/store.mjs';
-import { DEFAULT_R59_UI_READBACK, makeActivatedTestBudgetDb, makeDatedKeepaReceipt, makeSpApiFeesEstimate, runCliMem, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
+import { DEFAULT_R59_UI_READBACK, makeActivatedTestBudgetDb, makeDatedKeepaReceipt, makePeerPngDataUri, makeSpApiFeesEstimate, runCliMem, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
 import { buildVerifiedComparableDemandMetric } from '../src/comparable-demand.mjs';
 import { preparePeerSheets } from '../src/cli/peer-visual-inputs.mjs';
 import { buildStage1DecisionsRequests, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
@@ -1631,5 +1631,224 @@ test('intra-band $50.00/$50.01 fee cliff scenarios surface inside [P25, P75] and
   } finally {
     cliffStore.close();
     rmSync(cliffDir, { recursive: true, force: true });
+  }
+});
+
+test('Astra #3, #5, #7, #10, #11: coupon cliff preservation, quote fba_rate_card_family, archived sheet/pack replay, Gate-4 peer exclusion completeness, and sub-form demand isolation', async t => {
+  const { buildArchivedStage1DecisionsRequests } = await import('../src/openai/workflow-tasks.mjs');
+  const { packSpecMatcherInputs } = await import('../src/openai/peer-spec-matches.mjs');
+  const { boundContactSheets } = await import('../src/selection-evidence.mjs');
+
+  // #7a: packSpecMatcherInputs on legacy images[] array does NOT add target_image_indices or peer_image_indices
+  const packedLegacy = packSpecMatcherInputs([{
+    form_id: 'f-pack-v1',
+    spec_version: 1,
+    target_spec: { form_id: 'f-pack-v1', buyer_task: 'Pull cabinet door' },
+    buyer_task: 'Pull cabinet door',
+    peer_listing: { asin: 'B07BFVCHC7' },
+    scope: 'stage2_peer_comparability_B07BFVCHC7',
+    evidence_refs: ['amz.jpg'],
+    images: [TINY_PNG_DATA_URI, makePeerPngDataUri(1)],
+  }]);
+  assert.equal(Object.hasOwn(packedLegacy.peers[0], 'target_image_indices'), false);
+  assert.equal(Object.hasOwn(packedLegacy.peers[0], 'peer_image_indices'), false);
+
+  // #7b: boundContactSheets accepts archived v1 wf:luna-triage:... logical_request_id
+  const { entry: baseEntry, dir: baseDir } = trial(t);
+  const v1SheetPacket = structuredClone(baseEntry.selection_evidence.stage1_sheets[0]);
+  const v1SheetReqs = buildArchivedStage1DecisionsRequests({
+    candidates: v1SheetPacket.input.listings,
+    targetSpec: v1SheetPacket.input.target_spec,
+    contactSheetDataUrl: v1SheetPacket.sheet_images[0],
+  });
+  v1SheetPacket.receipt.receipts = v1SheetReqs.map(req => ({
+    status: 'completed',
+    content_status: 'usable',
+    logical_request_id: workflowLogicalRequestId('luna-triage', v1SheetPacket.input, req),
+  }));
+  v1SheetPacket.receipt_sha256 = sha256Hex(canonicalJson(v1SheetPacket.receipt));
+  assert.equal(boundContactSheets(v1SheetPacket, v1SheetPacket.input, v1SheetPacket.input.listings, v1SheetPacket.receipt, baseDir), true);
+
+  // #10: excludedPeerAsins keeps peers.complete === true and derives reference price from surviving peer B
+  const { entry: exEntry, savedForm: exForm, dir: exDir, store: exStore } = trial(t, [
+    { asin: 'B0PEERAAA1', price: 42.00, monthlySales: 140, availableDate: '2025-05-01' },
+    { asin: 'B0PEERBBB2', price: 46.00, monthlySales: 130, availableDate: '2025-05-01' },
+  ]);
+  const exProof = readSelectionEvidence(exEntry, exForm, exDir, '2026-11-28', null, exStore, { excludedPeerAsins: ['B0PEERAAA1'] });
+  assert.equal(exProof.peers.complete, true, 'peers.complete must remain true when Gate-4 excludes one peer');
+  assert.deepEqual([...exProof.peers.selected], ['B0PEERBBB2']);
+
+  // #11: sub_form_definitions excludes sibling sub-form B's 99 units from sub-form A's 100-unit demand
+  const subDir = mkdtempSync(join(tmpdir(), 'astra-11-subform-'));
+  const subStore = openSelectionStore(':memory:');
+  try {
+    const subCand = structuredClone(template);
+    subCand.id = 'sub-form-a';
+    const subFormA = subStore.upsertCandidateForm({
+      form_id: 'sub-form-a',
+      label: 'Sub Form A',
+      buyer_task: 'Store small parts A',
+      leaf_node_path: '111111',
+      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+    }).form;
+    const subEv = selectionEvidenceFixture({
+      dir: subDir,
+      form: subFormA,
+      candidate: subCand,
+      asOfDate: '2026-11-28',
+      items: [{ asin: 'B0SUBFORMA', parent: 'B0PARENTA1', price: 42, monthlySales: 100, availableDate: '2025-05-01', title: 'Form A Organizer' }],
+    });
+    // Add sibling sub-form B (99 sales) onto the same complete search page
+    subEv.demand_pages.pages[0].items.push({
+      asin: 'B0SUBFORMB', parent: 'B0PARENTB2', fulfillment: 'FBA', nodeIdPath: '100000:111111',
+      price: 55, monthlySales: 99, availableDate: '2025-05-01', title: 'Form B Organizer',
+      subcategories: [{ code: '111111', rank: 2 }], sellerId: 'seller-b',
+    });
+    subEv.sub_form_definitions = [
+      { sub_form_id: 'sub-form-a', label: 'A', asins: ['B0SUBFORMA'] },
+      { sub_form_id: 'sub-form-b', label: 'B', asins: ['B0SUBFORMB'] },
+    ];
+    const subProof = readSelectionEvidence(subEv, subFormA, subDir, '2026-11-28', null, subStore);
+    assert.equal(subProof.demand.value, 100);
+    assert.equal(subProof.demand.comparable_family_count, 1);
+  } finally {
+    subStore.close();
+    rmSync(subDir, { recursive: true, force: true });
+  }
+
+  // #3: Coupon preserved at $50.01 list ($46.01 net) cliff -> margin ~29.05% (< 30%), NEVER 33.06%!
+  const cpnDir = mkdtempSync(join(tmpdir(), 'astra-3-coupon-cliff-'));
+  const cpnStore = openSelectionStore(':memory:');
+  try {
+    const cpnCand = structuredClone(template);
+    cpnCand.id = 'form-cpn-cliff';
+    cpnCand.screening.reference_price_usd.value = 46;
+    const cpnFormIn = {
+      form_id: 'form-cpn-cliff',
+      label: 'Coupon Cliff Test',
+      buyer_task: 'Store kitchen tools',
+      leaf_node_path: '111111',
+      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+      contains_wood_or_bamboo: false,
+      contains_magnet: false,
+      fba_rate_card_family: 'standard',
+      canonical_fee_category: 'Home and Kitchen',
+    };
+    const cpnForm = cpnStore.upsertCandidateForm(cpnFormIn).form;
+    const cpnEv = selectionEvidenceFixture({
+      dir: cpnDir,
+      form: cpnForm,
+      candidate: cpnCand,
+      asOfDate: '2026-11-28',
+      returnRatio: 0.04,
+      items: [
+        { asin: 'B0CPNLOW50', price: 46.00, list_price_usd: 50.00, ongoing_coupon_usd: 4.00, monthlySales: 140, availableDate: '2025-05-01' },
+        { asin: 'B0SYNPEER1', price: 48.00, list_price_usd: 52.00, ongoing_coupon_usd: 4.00, monthlySales: 140, availableDate: '2025-05-01' },
+      ],
+    });
+    for (const [asin, netP] of [['B0CPNLOW50', 46.00], ['B0SYNPEER1', 48.00]]) {
+      writeFileSync(join(cpnDir, `keepa-${asin}.json`), JSON.stringify(makeDatedKeepaReceipt({
+        asin, startDate: '2026-08-31', priceUsd: netP,
+      })));
+    }
+    writeFileSync(join(cpnDir, 'kit.png'), Buffer.from(TINY_PNG_DATA_URI.split(',')[1], 'base64'));
+    const cpnQuote = bindQuoteEvidence({
+      quote_id: 'q-cpn-cliff',
+      redacted_screenshot_path: 'kit.png',
+      factory_id: 'fac-cpn',
+      spec_variant_key: 'default',
+      unit_price_cny: 124,
+      fx_cny_per_usd: 7.2,
+      pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 0.8 },
+      pkg_confirmed_by_factory: true,
+      raw_readback_ref: 'syn-cpn',
+      ui_readback: DEFAULT_R59_UI_READBACK,
+      offer_id: 'off-cpn',
+      sku_id: 's1',
+      sku_label: '齐套',
+      order_units: 100,
+      goods_cny_total: 12400,
+      sku_lines: [{ offer_id: 'off-cpn', sku_id: 's1', component_id: 'unit', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 124, regular_goods_promo_false: true }],
+      observed_at: '2026-11-28',
+    }, cpnForm, { baseDir: cpnDir });
+    const cpnPrepared = prepareLiveBatch({
+      store: cpnStore,
+      profile,
+      specBaseDir: cpnDir,
+      deferReview: true,
+      spec: {
+        batch_id: 'cpn-cliff-batch',
+        as_of_date: '2026-11-28',
+        allow_synthetic_ids: true,
+        candidates: [{ ...cpnEv, form: cpnFormIn, candidate: cpnCand, quotes_1688: [cpnQuote] }],
+      },
+    });
+    const cliff4601 = cpnPrepared.boundBatch.candidates[0].economics.scenarios.find(s => Math.abs(s.cost_ledger.price_usd - 46.01) < 1e-6);
+    assert.ok(cliff4601, 'Expected $46.01 ($50.01 list - $4 coupon) intra-band cliff scenario');
+    assert.ok(cliff4601.margin.value < 0.30, `Expected $46.01 coupon cliff margin < 0.30, got ${cliff4601.margin.value}`);
+
+    // #5: Verified quote vision_inspection.fba_rate_card_family = 'dangerous_goods' applies hazmat FBA & storage -> margin < 30%
+    const dgCand = structuredClone(template);
+    dgCand.id = 'form-dg-quote';
+    dgCand.screening.reference_price_usd.value = 39.99;
+    const dgFormIn = {
+      form_id: 'form-dg-quote',
+      label: 'Hazmat Quote Test',
+      buyer_task: 'Clean kitchen grill',
+      leaf_node_path: '111111',
+      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+      contains_wood_or_bamboo: false,
+      contains_magnet: false,
+      canonical_fee_category: 'Home and Kitchen',
+    };
+    const dgForm = cpnStore.upsertCandidateForm(dgFormIn).form;
+    const dgEv = selectionEvidenceFixture({
+      dir: cpnDir,
+      form: dgForm,
+      candidate: dgCand,
+      asOfDate: '2026-11-28',
+      returnRatio: 0.04,
+      items: [{ asin: 'B0SYNPEER1', price: 39.99, monthlySales: 140, availableDate: '2025-05-01' }],
+    });
+    const dgQuote = bindQuoteEvidence({
+      quote_id: 'q-dg',
+      redacted_screenshot_path: 'kit.png',
+      factory_id: 'fac-dg',
+      spec_variant_key: 'default',
+      unit_price_cny: 107,
+      fx_cny_per_usd: 7.2,
+      pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 0.8 },
+      pkg_confirmed_by_factory: true,
+      raw_readback_ref: 'syn-dg',
+      ui_readback: DEFAULT_R59_UI_READBACK,
+      offer_id: 'off-dg',
+      sku_id: 's1',
+      sku_label: '齐套',
+      order_units: 100,
+      goods_cny_total: 10700,
+      sku_lines: [{ offer_id: 'off-dg', sku_id: 's1', component_id: 'unit', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 107, regular_goods_promo_false: true }],
+      observed_at: '2026-11-28',
+    }, dgForm, { baseDir: cpnDir });
+    dgQuote.vision_receipt.receipt.result.output.fba_rate_card_family = 'dangerous_goods';
+    dgQuote.vision_receipt.receipt = selectionTaskReceipt('1688-vision', dgQuote.vision_receipt.input, dgQuote.vision_receipt.receipt.result);
+    dgQuote.vision_receipt.receipt.receipt.model = 'gpt-6.1-terra';
+    dgQuote.vision_receipt.receipt_sha256 = sha256Hex(canonicalJson(dgQuote.vision_receipt.receipt));
+    const dgPrepared = prepareLiveBatch({
+      store: cpnStore,
+      profile,
+      specBaseDir: cpnDir,
+      deferReview: true,
+      spec: {
+        batch_id: 'dg-quote-batch',
+        as_of_date: '2026-11-28',
+        allow_synthetic_ids: true,
+        candidates: [{ ...dgEv, form: dgFormIn, candidate: dgCand, quotes_1688: [dgQuote] }],
+      },
+    });
+    const dgSc = dgPrepared.boundBatch.candidates[0].economics.scenarios[0];
+    assert.ok(dgSc.margin.value < 0.30, `Expected dangerous_goods quote margin < 0.30 (29.82%), got ${dgSc.margin.value}`);
+  } finally {
+    cpnStore.close();
+    rmSync(cpnDir, { recursive: true, force: true });
   }
 });

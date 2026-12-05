@@ -68,9 +68,6 @@ export function selectionObservationWindow({
     if (hasExplicitOffset) {
       return new Date(Date.parse(value) + offsetMs).toISOString().slice(0, 10);
     }
-    if (hasStart) {
-      return new Date(Date.parse(value)).toISOString().slice(0, 10);
-    }
     return toUsSiteCalendarDate(value) ?? value.slice(0, 10);
   }
 

@@ -557,14 +557,14 @@ test('one unspecified reservoir lead derives two saleable specifications across 
       assert.equal(first.form_id, null);
       const entries = ['small-kit', 'large-kit'].map(id => {
         const entry = investigation(store, dir, id);
-        entry.observed_at = '2026-11-27T23:58:00Z';
-        entry.quotes_1688[0].observed_at = '2026-11-28T00:02:00Z';
+        entry.observed_at = '2026-11-28T07:58:00Z';
+        entry.quotes_1688[0].observed_at = '2026-11-28T08:02:00Z';
         return entry;
       });
       const options = {
         store, profile: loadR59Profile(), reportDir: join(dir, 'report'), batchId: 'split', asOfDate: '2026-11-27', limit: 2,
         specBaseDir: dir, receiptStoreDir: dir, testHooks: { allowTestDoubleReceipt: true },
-        manifest: { batch_started_at: '2026-11-27T23:55:00Z', batch_completed_at: '2026-11-28T00:03:00Z',
+        manifest: { batch_started_at: '2026-11-28T07:55:00Z', batch_completed_at: '2026-11-28T08:03:00Z',
           investigations: { [first.reservoir_id]: { specifications: entries } } },
       };
       const paused = await runSelectionAgentLoop(options);
@@ -579,7 +579,7 @@ test('one unspecified reservoir lead derives two saleable specifications across 
         [['large-kit', day], ['small-kit', day]]);
       assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM candidate_presentations').get().n, 2);
       assert.equal(store.getQuotesForForm('large-kit')[0].expires_at, null);
-      assert.equal(store.getQuotesForForm('large-kit')[0].observed_at, '2026-11-28T00:02:00Z');
+      assert.equal(store.getQuotesForForm('large-kit')[0].observed_at, '2026-11-28T08:02:00Z');
     } finally { store.close(); }
   });
 });
@@ -1560,4 +1560,26 @@ test('Beijing daytime (UTC 01:30 -> US site previous day) defaults asOfDate clea
     });
     assert.doesNotMatch(cliGate4Only.stderr, /--credential-file|--budget-db/i);
   });
+});
+
+test('Astra #15: UTC-started batch in US Pacific evening resolves observationDay and cardAsOfDate to the US-site day instead of advancing to UTC tomorrow', async () => {
+  const { selectionObservationWindow } = await import('../src/observations.mjs');
+  const win = selectionObservationWindow({
+    startedAt: '2026-12-05T03:00:00Z',
+    now: '2026-12-05T05:00:00Z',
+    allowCrossDayAdvance: true,
+  });
+  assert.equal(win.observationDay('2026-12-05T04:00:00Z'), '2026-12-04');
+  assert.equal(win.containsObservation('2026-12-05T04:00:00Z', '2026-12-04'), true);
+  assert.equal(
+    win.cardAsOfDate(
+      {
+        observed_at: '2026-12-05T04:00:00Z',
+        card_as_of_date: '2026-12-04',
+        quotes_1688: [{ observed_at: '2026-12-05T04:00:00Z' }],
+      },
+      '2026-12-04',
+    ),
+    '2026-12-04',
+  );
 });

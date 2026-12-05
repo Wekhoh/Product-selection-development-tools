@@ -13,7 +13,12 @@ import { calculateEconomics, netReferral } from './economics.mjs';
 import { assertNoRawPii, containsSecretToken } from './contracts.mjs';
 import { analyzeMainstreamPriceBand } from './price-band.mjs';
 import { observedCategoryReturn } from './adapters/category-return.mjs';
-import { PUBLISHED_SELECTION_REFERRALS, referralAtPublishedPrice, validateAndComputeOutOfTableRule2027 } from './rates/referral-schedules.mjs';
+import {
+  PUBLISHED_SELECTION_REFERRALS,
+  lookupVerified2027ReferralSchedule,
+  referralAtPublishedPrice,
+  validateAndComputeOutOfTableRule2027,
+} from './rates/referral-schedules.mjs';
 import { collectPrimaryContainersForChecks } from './peer-comparability-rulings.mjs';
 import { assertNoVisuallyExcludedScenarios, deriveSelectionReference, extractKeepaFactsByAsinFromPayloads,
   finalizeSelectionEvidence, readSelectionEvidence, verifiedSelectionQuote } from './selection-evidence.mjs';
@@ -124,7 +129,7 @@ function categoryReferralAtPrice(calibration, rules, price, salesWindow, feeCate
   const category = canonicalFeeCategory(feeCategory);
   const rule = (rules.get(category) ?? []).find(record => record.effective_from <= salesWindow?.from &&
     (!record.effective_through || record.effective_through >= salesWindow.through));
-  const schedule = rule?.referral_schedule;
+  const schedule = rule?.referral_schedule ?? lookupVerified2027ReferralSchedule(category)?.schedule ?? null;
   const scheduled = schedule ? (schedule.type === 'flat' ? schedule.rate : referralAtPublishedPrice(schedule, price).effective_rate)
     : PUBLISHED_SELECTION_REFERRALS[category];
   const floor = ownWhiteLabel && finite(scheduled) ? scheduled : 0;
@@ -328,11 +333,19 @@ export function resolveStage1QualitativeJudgments({
   const tmNeedsSampleOrVerification = Boolean(
     tmSec && (tmSec.status === 'needs_verification' || tmSec.status === 'needs_sample_comparison'),
   );
+  const isUsJurisdictionCitation = c => {
+    if (!c || typeof c !== 'object') return false;
+    if (c.jurisdiction === 'other') return false;
+    const rawId = String(c.identifier ?? c.patent_id ?? c.patent_number ?? '').trim().toUpperCase();
+    if (/^(?:EP|CN|WO|JP|KR|DE|GB|CA|AU|FR|IT|ES|RU|IN|BR|TW)\d/.test(rawId)) return false;
+    if (typeof c.url === 'string' && /\/patent\/(?:EP|CN|WO|JP|KR|DE|GB|CA|AU|FR|IT|ES|RU|IN|BR|TW)\d/i.test(c.url)) return false;
+    return true;
+  };
   const sectionHasEnforceableTargetHit = sec => {
     if (!sec || sec.applies_to_target_spec === false) return false;
     if (sec.legal_status === 'expired' || sec.legal_status === 'abandoned') return false;
     if (Array.isArray(sec.citations) && sec.citations.length > 0) {
-      return sec.citations.some(isEnforceableTargetCitation);
+      return sec.citations.filter(isUsJurisdictionCitation).some(isEnforceableTargetCitation);
     }
     return sec.legal_status !== 'unknown';
   };
@@ -344,8 +357,8 @@ export function resolveStage1QualitativeJudgments({
   const atomicUtilityRights = atomicRights.filter(r => r.right_type === 'us_utility_patent');
   const isPatentOrRightHitSection = sec => Boolean(sec && sec.status !== 'no_public_hit_observed');
   const nonDesignCitations = [
-    ...(isPatentOrRightHitSection(sdrSec) ? sdrCitations.filter(c => !isDesignPatentCitation(c)) : []),
-    ...(isPatentOrRightHitSection(utilSec) && Array.isArray(utilSec?.citations) ? utilSec.citations : []),
+    ...(isPatentOrRightHitSection(sdrSec) ? sdrCitations.filter(c => !isDesignPatentCitation(c) && isUsJurisdictionCitation(c)) : []),
+    ...(isPatentOrRightHitSection(utilSec) && Array.isArray(utilSec?.citations) ? utilSec.citations.filter(isUsJurisdictionCitation) : []),
     ...(isPatentOrRightHitSection(sdrSec) || isPatentOrRightHitSection(utilSec) ? atomicUtilityRights : []),
   ];
   const { applicable: requiredIds, outOfScopeIds } = designPatentScope(sdrSec, public_design_patents);

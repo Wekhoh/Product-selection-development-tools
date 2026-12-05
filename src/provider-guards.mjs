@@ -523,8 +523,22 @@ export function verifyReviewVariantOwnership(reviews, {
     const classifiedMatch = hasSkuMap && skuMapResults.some(v => v === true);
     const classifiedMismatch = hasSkuMap && skuStrings.length > 0 && skuMapResults.every(v => v === false);
     const asinInSkus = normAsin !== null && skuStrings.some(s => tokenBoundMatch(s.toUpperCase(), normAsin));
-    // All target_sku_tokens MUST match within the SAME single skus[i] string (never Franken-stitching across distinct elements).
-    const tokenMatch = normTokens.length > 0 && skuStrings.some(sku => normTokens.every(token => tokenBoundMatch(sku, token)));
+    // Match either within a single skus[i] string OR across a single-buyer unique-axis "Axis: Value" tuple
+    // (such as SellerSprite's ["Color: Matte Black", "Size: 10 Inch Hole Center", "Number of Items: 18"]),
+    // while strictly blocking duplicate-axis or non-keyed Franken-SKU stitching across sibling variants.
+    const singleElementTokenMatch = normTokens.length > 0 &&
+      skuStrings.some(sku => normTokens.every(token => tokenBoundMatch(sku, token)));
+    const parsedAxisPairs = skuStrings.length > 1
+      ? skuStrings.map(sku => /^([^:,;/|]+?)\s*:\s*([^:,;/|]+)$/.exec(sku))
+      : null;
+    const isUniqueAxisTuple = Boolean(
+      parsedAxisPairs &&
+      parsedAxisPairs.every(Boolean) &&
+      new Set(parsedAxisPairs.map(m => m[1].trim().toLowerCase())).size === skuStrings.length,
+    );
+    const splitAxisTupleTokenMatch = normTokens.length > 0 && isUniqueAxisTuple &&
+      normTokens.every(token => skuStrings.some(sku => tokenBoundMatch(sku, token)));
+    const tokenMatch = singleElementTokenMatch || splitAxisTupleTokenMatch;
     // When skus[] is present and contradicts both target ASIN and target SKU tokens/classification, never let parent-echoed rev.asin override!
     const hasConflictingSku = skuStrings.length > 0 && !asinInSkus && !tokenMatch && !classifiedMatch;
     const asinMatch = !classifiedMismatch && !hasConflictingSku && normAsin !== null && (

@@ -4285,3 +4285,118 @@ test('the selection loop CLI distinguishes a missing intake receipt from an expl
     finally { store.close(); }
   });
 });
+
+test('Astra #1: 1688-search-rank and luna-triage CLI replay archived v1 wf: logical request IDs at $0 without calling createDecision', async () => {
+  const { buildArchived1688SearchRankingDecisionsRequests, buildArchivedStage1DecisionsRequests } = await import('../src/openai/workflow-tasks.mjs');
+  const { workflowLogicalRequestId } = await import('../src/openai/idempotent-executor.mjs');
+
+  await withTempDirAsync('astra-1-archived-luna-cli-', async dir => {
+    const { dbPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const credPath = join(dir, 'cred.json');
+    writeFileSync(credPath, JSON.stringify({ api_key: 'sk-test-offline-replay-00000000000000000000' }));
+
+    // 1) Seed an archived v1 `wf:1688-search-rank:...` receipt (2 questions per offer)
+    const rankInput = {
+      form_id: 'form-v1-rank',
+      spec_version: 1,
+      target_spec: { form_id: 'form-v1-rank', buyer_task: 'Stainless steel cabinet pull 12-pack', spec_version: 1 },
+      offers: [{ offer_id: 'off-1001', factory_id: 'fac-1', title: '304不锈钢拉手12支装', price_cny: 36, moq: 20 }],
+    };
+    const v1RankReq = buildArchived1688SearchRankingDecisionsRequests({
+      offers: rankInput.offers,
+      targetSpec: rankInput.target_spec,
+    })[0];
+    const v1RankLogicalId = workflowLogicalRequestId('luna-1688-rank', rankInput, v1RankReq, 'openai-default');
+    const v1RankResp = {
+      id: 'dec_v1_rank_1',
+      model: 'gpt-6-luna',
+      usage: { input_tokens: 120, output_tokens: 20 },
+      decisions: v1RankReq.questions.map(q => {
+        const firstOpt = q.options?.[0] ?? q.choices?.[0];
+        return {
+          ...(q.id ? { id: q.id } : {}),
+          ...(q.name ? { name: q.name } : {}),
+          type: q.type,
+          value: q.type === 'predicate' ? true : (typeof firstOpt === 'object' ? (firstOpt.value ?? firstOpt.id) : firstOpt),
+        };
+      }),
+    };
+
+    // 2) Seed an archived v1 `wf:luna-triage:...` receipt (2 questions per candidate)
+    const sheetPath = join(dir, 'sheet.png');
+    const sheetBytes = Buffer.from(TINY_PNG_B64, 'base64');
+    writeFileSync(sheetPath, sheetBytes);
+    const sheetDataUrl = 'data:image/png;base64,' + TINY_PNG_B64;
+    const triageInput = {
+      target_spec: { form_id: 'form-v1-triage', buyer_task: 'Store kitchen utensils', spec_version: 1 },
+      listings: [{ asin: 'B0V1PEER01', candidate_id: 'B0V1PEER01', tile_index: 1, title: 'Utensil Holder', price: 39.99 }],
+    };
+    const v1TriageReq = buildArchivedStage1DecisionsRequests({
+      candidates: triageInput.listings,
+      targetSpec: triageInput.target_spec,
+      contactSheetDataUrl: sheetDataUrl,
+      imageDetail: 'high',
+    })[0];
+    const v1TriageLogicalId = workflowLogicalRequestId('luna-triage', triageInput, v1TriageReq, 'openai-default');
+    const v1TriageResp = {
+      id: 'dec_v1_triage_1',
+      model: 'gpt-6-luna',
+      usage: { input_tokens: 150, output_tokens: 20 },
+      decisions: v1TriageReq.questions.map(q => ({
+        ...(q.id ? { id: q.id } : {}),
+        ...(q.name ? { name: q.name } : {}),
+        type: q.type,
+        value: q.type === 'predicate' ? false : 'exact_peer',
+      })),
+    };
+
+    const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
+    try {
+      const seedQueue = [v1RankResp, v1TriageResp];
+      const seedClient = new OpenAiClient({
+        enabled: true,
+        testMode: true,
+        credentialFile: credPath,
+        ledger,
+        defaultAccountScope: 'openai-default',
+        fetchImpl: async () => {
+          const next = seedQueue.shift();
+          return makeJsonResponse(200, next);
+        },
+      });
+      await seedClient.createDecision(v1RankReq, { logicalRequestId: v1RankLogicalId, accountScope: 'openai-default' });
+      await seedClient.createDecision(v1TriageReq, { logicalRequestId: v1TriageLogicalId, accountScope: 'openai-default' });
+    } finally {
+      ledger.close();
+    }
+
+    let postCount = 0;
+    const failFetch = async () => { postCount++; throw new Error('Must NOT dispatch live HTTP POST when archived v1 receipt exists!'); };
+
+    const cliHooks = {
+      testLedgerOptions: ledgerOpts,
+      openAiClientOptions: { testMode: true, fetchImpl: failFetch },
+    };
+    const rankInputPath = join(dir, 'rank-in.json');
+    const rankOutPath = join(dir, 'rank-out.json');
+    writeFileSync(rankInputPath, JSON.stringify(rankInput));
+    const rankCli = await runCliMem([
+      'luna-1688-rank', '--db', dbPath, '--input', rankInputPath,
+      '--credential-file', credPath, '--output', rankOutPath,
+    ], cliHooks);
+    assert.equal(rankCli.code, 0, rankCli.stderr || rankCli.stdout);
+    assert.equal(JSON.parse(readFileSync(rankOutPath, 'utf8')).reused_from_ledger, true);
+    assert.equal(postCount, 0);
+
+    const triageInputPath = join(dir, 'triage-in.json');
+    const triageOutPath = join(dir, 'triage-out.json');
+    writeFileSync(triageInputPath, JSON.stringify(triageInput));
+    const triageCli = await runCliMem([
+      'luna-triage', '--db', dbPath, '--listings', triageInputPath,
+      '--contact-sheet', sheetPath, '--credential-file', credPath, '--output', triageOutPath,
+    ], cliHooks);
+    assert.equal(triageCli.code, 0, triageCli.stderr || triageCli.stdout);
+    assert.equal(JSON.parse(readFileSync(triageOutPath, 'utf8')).reused_from_ledger, true);
+    assert.equal(postCount, 0);
+  });
+});

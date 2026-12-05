@@ -1893,6 +1893,7 @@ test('Post-Remediation Audit Regressions (B1-B18): Gate-0 red-ocean, low-peer gu
               observed_at: '2026-11-20',
               event_dedup_key: 'reddit:b4:1',
               buyer_task: 'split outdoor garden faucet into two heavy brass valves',
+              aligned_with_buyer_task: true,
               candidate_phrases: ['heavy duty brass garden hose splitter'],
               verbatim_excerpt: 'Need a brass hose splitter that never leaks',
               evidence_refs: ['ev1'],
@@ -2690,4 +2691,43 @@ test('Phase 3 Round-3 audit: bare-goods margin upper bound < 30% with deferred/p
   const offViable = rViable.operating_periods.find(p => p.id === 'off_peak');
   assert.equal(offViable.queue, 'pending');
   assert.equal(offViable.diagnostics.economics.bare_goods_margin_upper_bounds, undefined);
+});
+
+test('Astra #2: upcast v1 SocialBridge receipt never fabricates aligned_with_buyer_task=true or bypasses target_form_id check on unrelated forms', async () => {
+  const { parseSocialBridgeResult } = await import('../src/openai/workflow-tasks.mjs');
+  const store = openSelectionStore(':memory:');
+  try {
+    store.upsertCandidateForm({
+      form_id: 'kitchen-drawer-org',
+      label: 'Kitchen Drawer Organizer',
+      buyer_task: 'Divide utensils neatly inside kitchen drawer',
+      saleable_set_composition: { qty: 1 },
+    });
+    const parsedV1 = parseSocialBridgeResult({
+      output_text: JSON.stringify({
+        schema_version: 1,
+        contract: 'SocialBridgeExtractor',
+        status: 'extracted',
+        platform: 'reddit',
+        source_url: 'https://example.org/r/bicycling/cable-snap',
+        source_ref: null,
+        observed_at: '2026-11-20',
+        event_dedup_key: 'reddit:bike-cable-v1',
+        verbatim_excerpt: 'My mountain bicycle derailleur cable snapped during uphill climb.',
+        buyer_task: 'Replace mountain bicycle derailleur shift cable',
+        candidate_phrases: ['bicycle derailleur cable'],
+        notes: null,
+      }),
+    });
+    assert.throws(
+      () => store.ingestSocialBridgeLead(parsedV1.output, { form_id: 'kitchen-drawer-org', link_role: 'primary_discovery' }),
+      /alignment failed/i,
+    );
+    assert.throws(
+      () => store.ingestSocialBridgeLead({ ...parsedV1.output, target_form_id: 'bike-cable-form', aligned_with_buyer_task: true }, { form_id: 'kitchen-drawer-org', link_role: 'primary_discovery' }),
+      /alignment failed|conflicts/i,
+    );
+  } finally {
+    store.close();
+  }
 });

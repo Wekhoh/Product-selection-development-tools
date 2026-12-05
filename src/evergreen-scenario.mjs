@@ -68,12 +68,20 @@ export function normalizePackageImperialAndMetric(rawPkgInput) {
     throw new RangeError('Package dimensions and weight must be strictly positive.');
   }
 
+  const passthroughExtras = {};
+  for (const key of ['bare_product_length_mm', 'bare_product_width_mm', 'bare_product_height_mm',
+    'bare_product_pkg', 'min_box_wall_clearance_mm', 'packaging_trim_feasibility']) {
+    if (rawPkgInput[key] !== undefined && rawPkgInput[key] !== null) {
+      passthroughExtras[key] = rawPkgInput[key];
+    }
+  }
   return {
     pkg: {
       length_in: lengthIn,
       width_in: widthIn,
       height_in: heightIn,
       unit_weight_lb: unitWeightLb,
+      ...passthroughExtras,
     },
     pkg_cm: {
       length_cm: round4(lengthCm),
@@ -172,6 +180,7 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     goods_cny_per_unit,
     order_units = BUSINESS_THRESHOLDS.min_order_units,
     is_wood_or_magnetic = false,
+    wood_or_magnet_status,
     contains_wood_or_bamboo,
     contains_magnet,
     fba_rate_card_family,
@@ -179,6 +188,12 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     is_apparel,
     is_shoes,
     is_apparel_or_shoes,
+    bare_product_length_mm,
+    bare_product_width_mm,
+    bare_product_height_mm,
+    bare_product_pkg,
+    min_box_wall_clearance_mm,
+    packaging_trim_feasibility,
     fee_category = 'Everything Else',
     referral_fraction = 0.15,
     return_ratio = null,
@@ -271,6 +286,12 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     currency: 'USD',
   };
   const fullYearFeeDates = { effective_from: '2027-02-01', effective_through: '2027-12-31', evidence };
+  const effBareLengthMm = bare_product_length_mm ?? hh.pkg.bare_product_length_mm;
+  const effBareWidthMm = bare_product_width_mm ?? hh.pkg.bare_product_width_mm;
+  const effBareHeightMm = bare_product_height_mm ?? hh.pkg.bare_product_height_mm;
+  const effBarePkg = bare_product_pkg ?? hh.pkg.bare_product_pkg;
+  const effMinClearanceMm = min_box_wall_clearance_mm ?? hh.pkg.min_box_wall_clearance_mm;
+  const effTrimFeasibility = packaging_trim_feasibility ?? hh.pkg.packaging_trim_feasibility;
   const costLedger = {
     id,
     saleable_unit,
@@ -292,6 +313,13 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     ...(is_dangerous_goods !== undefined || effDangerousGoods ? { is_dangerous_goods: effDangerousGoods } : {}),
     ...(contains_wood_or_bamboo !== undefined ? { contains_wood_or_bamboo } : {}),
     ...(contains_magnet !== undefined ? { contains_magnet } : {}),
+    ...(wood_or_magnet_status !== undefined ? { wood_or_magnet_status } : {}),
+    ...(effBareLengthMm != null ? { bare_product_length_mm: effBareLengthMm } : {}),
+    ...(effBareWidthMm != null ? { bare_product_width_mm: effBareWidthMm } : {}),
+    ...(effBareHeightMm != null ? { bare_product_height_mm: effBareHeightMm } : {}),
+    ...(effBarePkg != null ? { bare_product_pkg: effBarePkg } : {}),
+    ...(effMinClearanceMm != null ? { min_box_wall_clearance_mm: effMinClearanceMm } : {}),
+    ...(effTrimFeasibility !== undefined ? { packaging_trim_feasibility: effTrimFeasibility } : {}),
     referral_terms: referralTerms,
     collection_rate,
     assumptions: [
@@ -304,6 +332,7 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
       fx_cny_per_usd,
       goods_cny_per_unit,
       quote_id,
+      ...(wood_or_magnet_status !== undefined ? { wood_or_magnet_status } : {}),
     },
     fee_context: {
       marketplace: 'US',

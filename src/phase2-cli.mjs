@@ -58,6 +58,7 @@ import {
   assertValidMonthUtc,
   bindPatentDrawingManifest,
   build1688SearchRankingDecisionsRequests,
+  buildArchived1688SearchRankingDecisionsRequests,
   currentMonthUtc,
   executeIdempotentTask,
   legacyLunaTriageId,
@@ -1115,6 +1116,12 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
         ...(sheetDataUrl ? { contactSheetDataUrl: sheetDataUrl } : {}),
         imageDetail: detail,
       });
+      const archivedReqs = buildArchived1688SearchRankingDecisionsRequests({
+        offers,
+        targetSpec,
+        ...(sheetDataUrl ? { contactSheetDataUrl: sheetDataUrl } : {}),
+        imageDetail: detail,
+      });
       const baseLogicalId = 'luna-1688-' + sha256Hex(canonicalJson([
         accountScope,
         offers,
@@ -1123,10 +1130,18 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
         detail,
       ])).slice(0, 32);
       const rawResponses = [];
+      const usedRequests = [];
       receipts = [];
       for (let i = 0; i < reqs.length; i += 1) {
+        const archivedReq = reqs.length === archivedReqs.length ? archivedReqs[i] : null;
         const response = await executeIdempotentTask({
-          client, task: command, input, request: reqs[i], policy, legacyIds: [`${baseLogicalId}-chunk-${i + 1}`],
+          client,
+          task: command,
+          input,
+          request: reqs[i],
+          archivedRequests: archivedReq ? [archivedReq] : [],
+          policy,
+          legacyIds: [`${baseLogicalId}-chunk-${i + 1}`],
         });
         receipts.push({ ...spendReceipt(ledger, response.attempt_id, accountScope), reused_from_ledger: response.reused_from_ledger === true });
         if (response.status !== 'completed' || (response.usable === false && response.content_status !== 'refused')) {
@@ -1134,11 +1149,15 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
             comparable_offers_exhausted: false };
           break;
         }
+        const ansList = response?.answers ?? response?.decisions ?? response?.response?.answers ?? response?.response?.decisions;
+        const matchedArchived = archivedReq && Array.isArray(ansList) && ansList.length === archivedReq.questions.length &&
+          ansList.length !== reqs[i].questions.length;
+        usedRequests.push(matchedArchived ? archivedReq : reqs[i]);
         rawResponses.push(response);
       }
       if (!result) {
         const ranked = parse1688SearchRankingDecisionsResponses(offers, rawResponses, {
-          requests: reqs, contactSheetDataUrl: sheetDataUrl ?? null, searchPages: input.search_pages,
+          requests: usedRequests, contactSheetDataUrl: sheetDataUrl ?? null, searchPages: input.search_pages,
           maxFactoriesToOpen: maxFactories,
         });
         result = { ...ranked, target_scope: workflowScope(input), request_count: reqs.length, receipts };
@@ -1161,9 +1180,15 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       const legacyTriageId = legacyLunaTriageId({ accountScope, candidates, input, sheetBytes, detail });
       receipts = [];
       const triage = await runOptionalStage12LunaTriage({ enabled: true, client, policy, candidates,
-        decisionExecutor: async (request, index) => {
+        decisionExecutor: async (request, index, archivedRequest = null) => {
           const response = await executeIdempotentTask({
-            client, task: command, input, request, policy, legacyIds: sheets.length > 1 ? [] : [`${legacyTriageId}-chunk-${index + 1}`],
+            client,
+            task: command,
+            input,
+            request,
+            archivedRequests: archivedRequest ? [archivedRequest] : [],
+            policy,
+            legacyIds: sheets.length > 1 ? [] : [`${legacyTriageId}-chunk-${index + 1}`],
           });
           receipts.push({ ...spendReceipt(ledger, response.attempt_id, accountScope), reused_from_ledger: response.reused_from_ledger === true });
           return response;

@@ -62,6 +62,7 @@ import {
 import {
   OpenAiAmbiguousOutcomeError,
   SCHEMA_VERSION as EVIDENCE_REVIEW_SCHEMA_VERSION,
+  buildArchivedStage1DecisionsRequests,
   buildStage1DecisionsRequests,
   parseStage1DecisionsResponses,
   prepareWorkflowTaskRequest,
@@ -3086,14 +3087,21 @@ export async function runOptionalStage12LunaTriage({
   }
 
   let requests;
+  let archivedRequests = [];
   try {
-    requests = buildStage1DecisionsRequests({
+    const buildParams = {
       candidates: frozenCandidates,
       targetSpec,
       contactSheetDataUrl,
       ...(contactSheetDataUrls ? { contactSheetDataUrls } : {}),
       imageDetail,
-    });
+    };
+    requests = buildStage1DecisionsRequests(buildParams);
+    try {
+      archivedRequests = buildArchivedStage1DecisionsRequests(buildParams);
+    } catch {
+      archivedRequests = [];
+    }
   } catch (admErr) {
     return {
       status: 'unavailable',
@@ -3136,6 +3144,7 @@ export async function runOptionalStage12LunaTriage({
   let activeLogicalId = null;
   try {
     const responses = [];
+    const usedRequests = [];
     for (let i = 0; i < requests.length; i++) {
       activeChunkIdx = i;
       const baseId = policy?.logicalRequestId ? `${policy.logicalRequestId}-chunk-${i + 1}` : undefined;
@@ -3156,8 +3165,9 @@ export async function runOptionalStage12LunaTriage({
         }
       }
       const chunkPolicy = baseId ? { ...policy, logicalRequestId: baseId } : policy;
+      const archivedReq = archivedRequests.length === requests.length ? archivedRequests[i] : null;
       const resp = typeof decisionExecutor === 'function'
-        ? await decisionExecutor(requests[i], i)
+        ? await decisionExecutor(requests[i], i, archivedReq)
         : await client.createDecision(requests[i], chunkPolicy);
       if (resp?.status === 'pending_recovery') {
         const currentChunk = {
@@ -3213,13 +3223,17 @@ export async function runOptionalStage12LunaTriage({
           triage: null,
         };
       }
+      const ansList = resp?.answers ?? resp?.decisions ?? resp?.response?.answers ?? resp?.response?.decisions;
+      const matchedArchived = archivedReq && Array.isArray(ansList) && ansList.length === archivedReq.questions.length &&
+        ansList.length !== requests[i].questions.length;
+      usedRequests.push(matchedArchived ? archivedReq : requests[i]);
       responses.push(resp);
     }
 
     const triage = parseStage1DecisionsResponses(frozenCandidates, responses, {
       prohibitedThreshold,
       gate0Config: frozenGate0Config,
-      requests,
+      requests: usedRequests,
       contactSheetDataUrl,
       ...(contactSheetDataUrls ? { contactSheetDataUrls } : {}),
     });

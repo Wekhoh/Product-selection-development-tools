@@ -127,7 +127,8 @@ function resolveFactoryPackage(quote, findings) {
   const [length_cm, width_cm, height_cm] = sidesCm;
   const measured = { ...(hasSides ? { length_cm, width_cm, height_cm } : {}),
     ...(weightGrams == null ? {} : { unit_weight_kg: weightGrams / 1000 }) };
-  const rawTrimFeasibility = findings?.packaging_trim_feasibility;
+  const rawTrimFeasibility = findings?.packaging_trim_feasibility ?? quote.packaging_trim_feasibility ??
+    quote.pkg?.packaging_trim_feasibility ?? quote.pkg_cm?.packaging_trim_feasibility;
   const normalizedTrimFeasibility =
     rawTrimFeasibility === 'not_feasible_bare_product_blocks' ||
     rawTrimFeasibility === 'no_void_cannot_trim' ||
@@ -139,10 +140,21 @@ function resolveFactoryPackage(quote, findings) {
           rawTrimFeasibility === true
         ? true
         : undefined;
+  const pickPosMm = key => {
+    const val = findings?.[key] ?? quote[key] ?? quote.pkg?.[key] ?? quote.pkg_cm?.[key];
+    return finite(val) && val > 0 ? val : null;
+  };
+  const bareL = pickPosMm('bare_product_length_mm');
+  const bareW = pickPosMm('bare_product_width_mm');
+  const bareH = pickPosMm('bare_product_height_mm');
+  const barePkg = quote.bare_product_pkg ?? quote.pkg?.bare_product_pkg ?? quote.pkg_cm?.bare_product_pkg ?? null;
+  const minClearanceMm = quote.min_box_wall_clearance_mm ?? quote.pkg?.min_box_wall_clearance_mm ?? quote.pkg_cm?.min_box_wall_clearance_mm;
   const bareExtras = {
-    ...(finite(findings?.bare_product_length_mm) && findings.bare_product_length_mm > 0 ? { bare_product_length_mm: findings.bare_product_length_mm } : {}),
-    ...(finite(findings?.bare_product_width_mm) && findings.bare_product_width_mm > 0 ? { bare_product_width_mm: findings.bare_product_width_mm } : {}),
-    ...(finite(findings?.bare_product_height_mm) && findings.bare_product_height_mm > 0 ? { bare_product_height_mm: findings.bare_product_height_mm } : {}),
+    ...(bareL !== null ? { bare_product_length_mm: bareL } : {}),
+    ...(bareW !== null ? { bare_product_width_mm: bareW } : {}),
+    ...(bareH !== null ? { bare_product_height_mm: bareH } : {}),
+    ...(barePkg ? { bare_product_pkg: barePkg } : {}),
+    ...(finite(minClearanceMm) && minClearanceMm >= 0 ? { min_box_wall_clearance_mm: minClearanceMm } : {}),
     ...(normalizedTrimFeasibility !== undefined ? { packaging_trim_feasibility: normalizedTrimFeasibility } : {}),
   };
   if (hasSides && weightGrams != null) {
@@ -263,9 +275,19 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   );
   let settlementReadbackIssue = null;
   if (hasStructuredSettlementObs && ['verified', 'superseded_uncompetitive'].includes(quoteStatus)) {
+    const filePageId = rawQuote.page_id ?? 1;
+    const fileObsId = rawQuote.observation_id ?? (screenshot ? `file-quote-${quoteId}-${screenshot.sha256.slice(0, 16)}` : null);
     const settlementObs = rawQuote.settlement_observation ?? {
+      page_id: filePageId,
+      observation_id: fileObsId,
       ui_readback: { redacted_destination: destination, ...rawQuote.ui_readback },
-      screenshot: screenshot ? { bytes: screenshot.bytesBuffer, captured_at: Date.now() } : null,
+      screenshot: screenshot ? {
+        page_id: filePageId,
+        observation_id: fileObsId,
+        path: rawQuote.redacted_screenshot_path,
+        bytes: screenshot.bytesBuffer,
+        captured_at: Date.now(),
+      } : null,
     };
     const settlementCheck = verify1688SettlementReadback(
       { sku_lines: skuLines, allocated_sets: orderUnits, total_goods_cny: goodsTotal },
@@ -999,8 +1021,8 @@ export function prepareLiveBatch({
         const built = buildCanonicalEvergreenScenario2027(inp);
         if (inp.wood_or_magnet_status === 'unknown') {
           const withSurcharge = buildCanonicalEvergreenScenario2027({ ...inp, is_wood_or_magnetic: true });
-          const baseMargin = built.margin;
-          const surchargeMargin = withSurcharge.margin;
+          const baseMargin = typeof built.margin === 'number' ? built.margin : built.margin?.value;
+          const surchargeMargin = typeof withSurcharge.margin === 'number' ? withSurcharge.margin : withSurcharge.margin?.value;
           if (finite(baseMargin) && finite(surchargeMargin)) {
             const crosses30OnSurcharge = baseMargin >= BUSINESS_THRESHOLDS.pre_ad_margin_floor &&
               surchargeMargin < BUSINESS_THRESHOLDS.pre_ad_margin_floor;
@@ -1017,6 +1039,7 @@ export function prepareLiveBatch({
           ? { ...built, is_fee_cliff_breakpoint: true }
           : built;
       });
+    if (proof.wood_or_magnet_status) cand.wood_or_magnet_status = proof.wood_or_magnet_status;
     delete cand.economics;
     if (scenarios.length) {
       const pkg = scenarios[0].cost_ledger.pkg;

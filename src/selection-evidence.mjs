@@ -22,7 +22,7 @@ import { batchValidationInput } from './openai/batch-workflow.mjs';
 import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
   workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import {
-  buildStage1DecisionsRequests, canonicalWorkflowTaskName, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
+  buildArchivedStage1DecisionsRequests, buildStage1DecisionsRequests, canonicalWorkflowTaskName, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
   freezeWorkflowTaskContext, normalizeUsDesignPatentId, WORKFLOW_RESPONSES_TASKS,
 } from './openai/workflow-tasks.mjs';
 import { canonicalJson, sha256Hex, isPlainObject, normalizeQueryKey, finite } from './utils/objects.mjs';
@@ -401,13 +401,25 @@ export function boundContactSheets(packet, input, listings, receipt, baseDir, { 
       (images.length && images.length !== Math.ceil(listings.length / MAX_CONTACT_SHEET_TILES))) return false;
   const candidates = listings.map((row, i) => ({ ...row, candidate_id: row.candidate_id ?? row.asin ?? row.id,
     ...(images.length ? { tile_index: row.tile_index ?? row.idx ?? i % MAX_CONTACT_SHEET_TILES + 1 } : {}) }));
-  const requests = buildStage1DecisionsRequests({ candidates, targetSpec: input.target_spec,
+  const buildParams = {
+    candidates,
+    targetSpec: input.target_spec,
     imageDetail: packet.detail ?? 'high',
-    ...(images.length > 1 ? { contactSheetDataUrls: images } : { contactSheetDataUrl: images[0] ?? null }) });
+    ...(images.length > 1 ? { contactSheetDataUrls: images } : { contactSheetDataUrl: images[0] ?? null }),
+  };
+  const requests = buildStage1DecisionsRequests(buildParams);
+  let archivedRequests = [];
+  try {
+    archivedRequests = buildArchivedStage1DecisionsRequests(buildParams);
+  } catch {
+    archivedRequests = [];
+  }
   return requests.length === receipt.receipts?.length && requests.every((request, i) => {
     const row = receipt.receipts[i];
     if (row?.status !== 'completed' || row.content_status !== 'usable') return false;
     if (row.logical_request_id === workflowLogicalRequestId('luna-triage', input, request, packet.account_scope)) return true;
+    const archivedReq = archivedRequests.length === requests.length ? archivedRequests[i] : null;
+    if (archivedReq && row.logical_request_id === workflowLogicalRequestId('luna-triage', input, archivedReq, packet.account_scope)) return true;
     if (typeof row.logical_request_id !== 'string' || !row.logical_request_id.startsWith('cli-triage-') ||
         images.length > 1 || !legacyWireBindsWorkflow(input, request) ||
         (images.length && !images[0].startsWith('data:image/png;base64,'))) return false;
@@ -485,7 +497,6 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
   const targetFormId = form?.form_id ? String(form.form_id).trim() : null;
   const admitMatch = (asin, photos, result) => {
     if (preExcluded.has(asin)) {
-      matched.add(asin);
       excluded.add(asin);
       return;
     }
@@ -709,8 +720,14 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
   const marketObservationResult = currentMarketObservation(marketObservation?.result, rows, keepaHistory);
   const preExcluded = excludedPeerAsins ?? entry.excluded_peer_asins ?? null;
   const peers = matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcluded);
+  const targetSubFormAsins = rows !== rawRows
+    ? new Set(rows.map(row => asinOf(row.asin)).filter(Boolean))
+    : null;
+  const siblingSubFormAsins = targetSubFormAsins
+    ? rawRows.map(row => asinOf(row.asin)).filter(asin => asin && !targetSubFormAsins.has(asin))
+    : [];
   const demand = search.demand({ ...entry.demand_pages, evidence: search.pages.map(page => page.evidence_ref),
-    excluded_asins: [...peers.excluded],
+    excluded_asins: [...new Set([...peers.excluded, ...siblingSubFormAsins])],
     uncertain_asins: rows.map(row => asinOf(row.asin)).filter(asin => !peers.selected.has(asin) && !peers.excluded.has(asin)) });
   const listings = rows.filter(row => peers.selected.has(asinOf(row.asin)));
   const preferredTarget = asinOf(form.target_child_asin ?? entry.sp_api_calibration_inputs?.asin ??
@@ -1319,6 +1336,42 @@ function resolveQuoteWoodOrMagnetic(proof, quote) {
   return { isWoodOrMagnetic: false, status: 'unknown' };
 }
 
+function resolveQuoteRateCardFlags(proof, quote) {
+  const rawQuoteFamily = quote?.fba_rate_card_family ?? quote?.vision_inspection?.fba_rate_card_family;
+  const quoteFamily = typeof rawQuoteFamily === 'string' && rawQuoteFamily.trim() && rawQuoteFamily.trim() !== 'unknown'
+    ? rawQuoteFamily.trim()
+    : null;
+  const proofFamily = typeof proof?.fba_rate_card_family === 'string' && proof.fba_rate_card_family.trim() && proof.fba_rate_card_family.trim() !== 'unknown'
+    ? proof.fba_rate_card_family.trim()
+    : null;
+  // Prioritize non-standard special FBA rate-card families ('dangerous_goods', 'apparel', 'shoes') from either proof or verified quote inspection.
+  const specialFamilies = new Set(['dangerous_goods', 'apparel', 'shoes']);
+  const family = (specialFamilies.has(quoteFamily) ? quoteFamily : null) ??
+    (specialFamilies.has(proofFamily) ? proofFamily : null) ??
+    quoteFamily ??
+    proofFamily ??
+    null;
+  const isDangerousGoods = proof?.is_dangerous_goods === true || family === 'dangerous_goods'
+    ? true
+    : proof?.is_dangerous_goods;
+  const isApparel = proof?.is_apparel === true || family === 'apparel'
+    ? true
+    : proof?.is_apparel;
+  const isShoes = proof?.is_shoes === true || family === 'shoes'
+    ? true
+    : proof?.is_shoes;
+  const isApparelOrShoes = (isApparel === true || isShoes === true || proof?.is_apparel_or_shoes === true)
+    ? true
+    : proof?.is_apparel_or_shoes;
+  return {
+    ...(family ? { fba_rate_card_family: family } : {}),
+    ...(isDangerousGoods !== undefined ? { is_dangerous_goods: isDangerousGoods } : {}),
+    ...(isApparel !== undefined ? { is_apparel: isApparel } : {}),
+    ...(isShoes !== undefined ? { is_shoes: isShoes } : {}),
+    ...(isApparelOrShoes !== undefined ? { is_apparel_or_shoes: isApparelOrShoes } : {}),
+  };
+}
+
 export function selectionScenarioInputs(recipe, candidate, proof, quotes) {
   const target = asinOf(recipe.target_variant_asin ?? candidate.screening?.reference_price_usd?.target_variant_asin);
   const band = proof.pricing.band;
@@ -1352,26 +1405,31 @@ export function selectionScenarioInputs(recipe, candidate, proof, quotes) {
   const pkg = factoryPackage ?? proof.catalogPackage ?? proof.matchedPeerPackage;
   const packageSource = factoryPackage ? 'factory_quote' : proof.catalogPackage ? 'sp_api_catalog' : 'matched_peer_median';
   const woodMag = resolveQuoteWoodOrMagnetic(proof, quote);
-  const peerOffer = isCliffBreakpoint ? {} : (peer?.band_offer ?? {});
+  const rateFlags = resolveQuoteRateCardFlags(proof, quote);
+  const rawCliffOffer = isCliffBreakpoint && isPlainObject(recipe.cliff_offer) ? recipe.cliff_offer : {};
+  const peerOffer = isCliffBreakpoint ? rawCliffOffer : (peer?.band_offer ?? {});
+  const { cliff_offer: _omittedCliffOffer, ...cleanRecipe } = recipe;
+  const bareTrimExtras = {};
+  for (const key of ['bare_product_length_mm', 'bare_product_width_mm', 'bare_product_height_mm',
+    'bare_product_pkg', 'min_box_wall_clearance_mm', 'packaging_trim_feasibility']) {
+    const val = cleanRecipe[key] ?? pkg?.[key] ?? quote?.pkg?.[key] ?? quote?.[key];
+    if (val !== undefined && val !== null) bareTrimExtras[key] = val;
+  }
   const inputs = {
-    ...recipe,
+    ...cleanRecipe,
     ...peerOffer,
+    ...bareTrimExtras,
     ...(isCliffBreakpoint ? { is_fee_cliff_breakpoint: true } : {}),
-    is_wood_or_magnetic: recipe.is_wood_or_magnetic ?? woodMag.isWoodOrMagnetic,
+    is_wood_or_magnetic: cleanRecipe.is_wood_or_magnetic ?? woodMag.isWoodOrMagnetic,
     wood_or_magnet_status: woodMag.status,
-    ...(proof.fba_rate_card_family ? { fba_rate_card_family: proof.fba_rate_card_family } : {}),
-    ...(proof.is_dangerous_goods !== undefined ? { is_dangerous_goods: proof.is_dangerous_goods } : {}),
-    ...(proof.is_apparel !== undefined ? { is_apparel: proof.is_apparel } : {}),
-    ...(proof.is_shoes !== undefined ? { is_shoes: proof.is_shoes } : {}),
-    ...(proof.is_apparel_or_shoes !== undefined ? { is_apparel_or_shoes: proof.is_apparel_or_shoes } : {}),
-    target_variant_asin: target, quote_id: quote?.quote_id ?? recipe.quote_id,
-    saleable_unit: recipe.saleable_unit ?? candidate.economics?.saleable_unit ?? '1 complete set',
-    evidence: recipe.evidence ?? proof.demand.evidence,
-    price_usd: isCliffBreakpoint ? recipe.price_usd : (peer?.net_price_usd ?? recipe.price_usd),
-    pkg, pkg_cm: null, package_source: pkg ? packageSource : null, fee_category: recipe.fee_category ?? proof.feeCategory,
-    ...(pkg?.packaging_trim_feasibility !== undefined ? { packaging_trim_feasibility: pkg.packaging_trim_feasibility } : {}),
-    goods_cny_per_unit: goods ?? recipe.goods_cny_per_unit, order_units: quote?.actual_sets ?? recipe.order_units,
-    fx_cny_per_usd: quote?.fx_cny_per_usd ?? recipe.fx_cny_per_usd, return_ratio: proof.observedReturn,
+    ...rateFlags,
+    target_variant_asin: target, quote_id: quote?.quote_id ?? cleanRecipe.quote_id,
+    saleable_unit: cleanRecipe.saleable_unit ?? candidate.economics?.saleable_unit ?? '1 complete set',
+    evidence: cleanRecipe.evidence ?? proof.demand.evidence,
+    price_usd: isCliffBreakpoint ? cleanRecipe.price_usd : (peer?.net_price_usd ?? cleanRecipe.price_usd),
+    pkg, pkg_cm: null, package_source: pkg ? packageSource : null, fee_category: cleanRecipe.fee_category ?? proof.feeCategory,
+    goods_cny_per_unit: goods ?? cleanRecipe.goods_cny_per_unit, order_units: quote?.actual_sets ?? cleanRecipe.order_units,
+    fx_cny_per_usd: quote?.fx_cny_per_usd ?? cleanRecipe.fx_cny_per_usd, return_ratio: proof.observedReturn,
   };
   if ((inputs.pkg || inputs.pkg_cm) && finite(inputs.price_usd) && finite(inputs.goods_cny_per_unit) &&
       finite(inputs.fx_cny_per_usd)) return inputs;
@@ -1541,41 +1599,81 @@ export function observedScenarioRecipes(proof, quotes, candidate) {
   const peers = [...selectedByAsin.values()].sort((a, b) => a.net_price_usd - b.net_price_usd || a.asin.localeCompare(b.asin));
   const anchorPeer = peers.find(row => asinOf(row.asin) === ref) ?? peers[0] ?? null;
 
-  // Mandatory intra-band 2027 FBA price-band cliffs ($10.00/$10.01, $50.00/$50.01) & published tiered-referral breakpoints.
-  const breakpointCandidates = new Set(computeIntraBandFeeCliffPrices2027({
-    low_usd: p25,
-    high_usd: p75,
-    fee_category: proof.feeCategory ?? candidate.fee_category ?? null,
-    referral_schedule: proof.referralSchedule ?? candidate.referral_schedule ?? null,
-  }));
+  // Mandatory intra-band 2027 FBA price-band cliffs ($10.00/$10.01, $50.00/$50.01) & published tiered-referral breakpoints,
+  // preserving the originating peer's ongoing coupon structure when a cliff maps from list_price_usd into net [P25, P75].
+  const round2 = v => Math.round(v * 100) / 100;
+  const feeCat = proof.feeCategory ?? candidate.fee_category ?? null;
+  const refSched = proof.referralSchedule ?? candidate.referral_schedule ?? null;
+  const breakpointSpecs = new Map();
+  const hasUndiscountedPeer = peers.length === 0 || peers.some(row => {
+    const o = row.band_offer;
+    return !(o?.ongoing_coupon_usd > 0 || o?.ongoing_coupon_pct > 0 || o?.prime_exclusive_discount_usd > 0 || o?.prime_exclusive_discount_pct > 0);
+  });
+  if (hasUndiscountedPeer) {
+    for (const bp of computeIntraBandFeeCliffPrices2027({ low_usd: p25, high_usd: p75, fee_category: feeCat, referral_schedule: refSched })) {
+      const offerKey = canonicalJson([bp, null, null, null]);
+      if (seenOfferKeys.has(offerKey)) continue;
+      breakpointSpecs.set(offerKey, { price_usd: bp, cliff_offer: {}, suffix: bp.toFixed(2) });
+    }
+  }
   for (const row of peers) {
+    const offer = row.band_offer ?? {};
+    const cUsd = finite(offer.ongoing_coupon_usd) && offer.ongoing_coupon_usd > 0 ? offer.ongoing_coupon_usd : 0;
+    const cPct = finite(offer.ongoing_coupon_pct) && offer.ongoing_coupon_pct > 0 && offer.ongoing_coupon_pct < 1 ? offer.ongoing_coupon_pct : 0;
+    const pUsd = finite(offer.prime_exclusive_discount_usd) && offer.prime_exclusive_discount_usd > 0 ? offer.prime_exclusive_discount_usd : 0;
+    const pPct = finite(offer.prime_exclusive_discount_pct) && offer.prime_exclusive_discount_pct > 0 ? offer.prime_exclusive_discount_pct : 0;
+    if (cUsd === 0 && cPct === 0 && pUsd === 0 && pPct === 0) continue;
+    const plainCliffs = new Set(computeIntraBandFeeCliffPrices2027({
+      low_usd: p25, high_usd: p75, fee_category: feeCat, referral_schedule: refSched,
+    }).map(v => Math.round(v * 100)));
     for (const netCliff of computeIntraBandFeeCliffPrices2027({
       low_usd: p25,
       high_usd: p75,
-      fee_category: proof.feeCategory ?? candidate.fee_category ?? null,
-      ongoing_coupon_usd: row.band_offer?.ongoing_coupon_usd ?? 0,
-      ongoing_coupon_pct: row.band_offer?.ongoing_coupon_pct ?? 0,
+      fee_category: feeCat,
+      referral_schedule: refSched,
+      ongoing_coupon_usd: cUsd,
+      ongoing_coupon_pct: cPct,
+      prime_exclusive_discount_usd: pUsd,
+      prime_exclusive_discount_pct: pPct,
     })) {
-      breakpointCandidates.add(netCliff);
+      if ((cUsd > 0 || cPct > 0) && pUsd === 0 && pPct === 0) {
+        const listAtCliff = round2((netCliff + cUsd) / (1 - cPct));
+        const impliedNetCents = Math.round((listAtCliff * (1 - cPct) - cUsd) * 100);
+        // If netCliff came from a list_price FBA cliff ($10/$10.01/$50/$50.01) or tiered referral cliff under this coupon, retain the coupon offer!
+        if (impliedNetCents === Math.round(netCliff * 100)) {
+          const offerKey = canonicalJson([netCliff, listAtCliff, cUsd || null, cPct || null]);
+          if (seenOfferKeys.has(offerKey) || breakpointSpecs.has(offerKey)) continue;
+          breakpointSpecs.set(offerKey, {
+            price_usd: netCliff,
+            cliff_offer: {
+              ...offer,
+              list_price_usd: listAtCliff,
+              net_effective_price_usd: netCliff,
+            },
+            suffix: `${netCliff.toFixed(2)}-list-${listAtCliff.toFixed(2)}`,
+          });
+          continue;
+        }
+      }
+      if (!plainCliffs.has(Math.round(netCliff * 100))) continue;
+      const offerKey = canonicalJson([netCliff, null, null, null]);
+      if (seenOfferKeys.has(offerKey) || breakpointSpecs.has(offerKey)) continue;
+      breakpointSpecs.set(offerKey, { price_usd: netCliff, cliff_offer: {}, suffix: netCliff.toFixed(2) });
     }
   }
-  const coveredCents = new Set(peers.map(row => Math.round(row.net_price_usd * 100)));
   const intraBandBreakpoints = (finite(p25) && finite(p75) && p75 > p25 + 1e-9 && anchorPeer)
-    ? [...breakpointCandidates]
-      .filter(bp => bp > p25 + 1e-9 && bp < p75 - 1e-9 && !coveredCents.has(Math.round(bp * 100)))
-      .sort((a, b) => a - b)
+    ? [...breakpointSpecs.values()]
+      .filter(spec => spec.price_usd > p25 + 1e-9 && spec.price_usd < p75 - 1e-9)
+      .sort((a, b) => a.price_usd - b.price_usd || a.suffix.localeCompare(b.suffix))
     : [];
 
   return quotes.filter(verifiedSelectionQuote).flatMap(quote => {
     const woodMag = resolveQuoteWoodOrMagnetic(proof, quote);
+    const rateFlags = resolveQuoteRateCardFlags(proof, quote);
     const sharedFlags = {
       is_wood_or_magnetic: woodMag.isWoodOrMagnetic,
       wood_or_magnet_status: woodMag.status,
-      ...(proof.fba_rate_card_family ? { fba_rate_card_family: proof.fba_rate_card_family } : {}),
-      ...(proof.is_dangerous_goods !== undefined ? { is_dangerous_goods: proof.is_dangerous_goods } : {}),
-      ...(proof.is_apparel !== undefined ? { is_apparel: proof.is_apparel } : {}),
-      ...(proof.is_shoes !== undefined ? { is_shoes: proof.is_shoes } : {}),
-      ...(proof.is_apparel_or_shoes !== undefined ? { is_apparel_or_shoes: proof.is_apparel_or_shoes } : {}),
+      ...rateFlags,
       saleable_unit: candidate.economics?.saleable_unit ?? '1 complete set',
       evidence: proof.demand.evidence,
     };
@@ -1586,11 +1684,12 @@ export function observedScenarioRecipes(proof, quotes, candidate) {
         target_variant_asin: peer.asin,
         ...sharedFlags,
       })),
-      ...intraBandBreakpoints.map(bp => ({
-        id: `${quote.quote_id}-cliff-${bp.toFixed(2)}`,
+      ...intraBandBreakpoints.map(spec => ({
+        id: `${quote.quote_id}-cliff-${spec.suffix}`,
         quote_id: quote.quote_id,
         target_variant_asin: anchorPeer.asin,
-        price_usd: bp,
+        price_usd: spec.price_usd,
+        ...(Object.keys(spec.cliff_offer).length > 0 ? { cliff_offer: spec.cliff_offer } : {}),
         is_fee_cliff_breakpoint: true,
         ...sharedFlags,
       })),
