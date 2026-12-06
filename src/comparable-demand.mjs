@@ -1,31 +1,13 @@
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { calendarDayDiff, calendarMonthWindow, toUsSiteCalendarDate, trailing30DayWindow } from './observations.mjs';
+import {
+  calendarDayDiff, calendarMonthWindow, NON_COMPARABLE_VARIANT_ROLES, reportedVariationCount,
+  toUsSiteCalendarDate, trailing30DayWindow, verifiedChildFloorUnits,
+} from './observations.mjs';
 import { finite } from './utils/objects.mjs';
-
-const NON_COMPARABLE_VARIANT_ROLES = new Set([
-  'size_or_bundle_variant',
-  'accessory_or_refill_decoy',
-  'unrelated_hijack',
-]);
 
 export function monthlySales(row) {
   const value = row?.units ?? row?.monthlySales ?? row?.sales ?? row?.units_30d?.value ?? row?.units_30d;
   return finite(value) && value >= 0 ? value : null;
-}
-
-function verifiedChildFloorUnits(row) {
-  for (const key of ['verified_child_units', 'child_units_30d', 'child_monthly_units', 'past_month_bought_floor']) {
-    if (finite(row?.[key]) && row[key] >= 0) return row[key];
-  }
-  return null;
-}
-
-function reportedVariationCount(row) {
-  for (const key of ['variations', 'variationCount', 'variant_count']) {
-    const v = row?.[key];
-    if (Number.isInteger(v) && v >= 1) return v;
-  }
-  return null;
 }
 
 function pageStreamSignature(page) {
@@ -47,7 +29,9 @@ export function comparablePageObservation(page, current) {
   const layers = [page, page.page, ...items].filter(Boolean);
   const start = page.periodStart ?? page.page?.periodStart;
   const end = page.periodEnd ?? page.page?.periodEnd;
-  const explicit = start && end ? `${start}/${end}` : null;
+  const startDay = start ? toUsSiteCalendarDate(start) : null;
+  const endDay = end ? toUsSiteCalendarDate(end) : null;
+  const explicit = start && end ? `${startDay ?? start}/${endDay ?? end}` : null;
   const months = new Set(layers.map(row => row.dataMonth).filter(Boolean).map(month => String(month).replace('-', '')));
   const monthly = months.size > 0 || layers.some(row => row.dataMode === 'MONTHLY');
   const month = months.size === 1 ? calendarMonthWindow([...months][0]) : null;
@@ -57,8 +41,6 @@ export function comparablePageObservation(page, current) {
   if (!start && !end && !cutoffs.length && observed) cutoffs.push(observed);
   // An individual badge can predate the current estimates. Only a whole page of old badge dates dates the page.
   const badgeDays = items.map(row => row.amzUnitDate);
-  const startDay = start ? toUsSiteCalendarDate(start) : null;
-  const endDay = end ? toUsSiteCalendarDate(end) : null;
   const explicitFullSpan = !start && !end
     ? true
     : Boolean(
@@ -207,7 +189,7 @@ function summarizeDemand(normalizedPages, observedPeriod, rejected, {
       }
       const rowSubForm = typeof row?.sub_form_id === 'string' && row.sub_form_id.trim() ? row.sub_form_id.trim() : null;
       const isRoleOrSubFormExcluded =
-        (typeof row?.variant_role === 'string' && NON_COMPARABLE_VARIANT_ROLES.has(row.variant_role)) ||
+        NON_COMPARABLE_VARIANT_ROLES.includes(row?.variant_role) ||
         Boolean(cleanTargetSubForm && rowSubForm && rowSubForm !== cleanTargetSubForm);
       if (excludedSet.has(asin) || isRoleOrSubFormExcluded) {
         excludedParents.add(parentKey);
@@ -301,34 +283,17 @@ function summarizeDemand(normalizedPages, observedPeriod, rejected, {
     };
   }
 
-  if (lowSum < highSum) {
-    return {
-      pagination_stopped_at_tail_floor: complete,
-      value: null,
+  const hasRange = lowSum < highSum;
+  return {
+    pagination_stopped_at_tail_floor: complete,
+    value: hasRange ? null : highSum,
+    ...(hasRange ? {
       value_range: [lowSum, highSum],
       coherent: true,
       range_basis: '已核纯同款父体销量下界至含混规或未全展开多变体父体总销量上界',
       observed_partial_floor_units: lowSum,
       parent_upper_bound_units: highSum,
-      comparable_family_count: bestByParent.size,
-      excluded_non_comparable_units: excludedUnits,
-      unit: 'units',
-      grain: 'parent_units',
-      window_days: 30,
-      window_basis: 'latest_30_days',
-      niche: cleanNiche,
-      marketplace: 'US',
-      period,
-      coverage_supported: true,
-      deduplicated: true,
-      supported: true,
-      evidence,
-    };
-  }
-
-  return {
-    pagination_stopped_at_tail_floor: complete,
-    value: highSum,
+    } : {}),
     comparable_family_count: bestByParent.size,
     excluded_non_comparable_units: excludedUnits,
     unit: 'units',

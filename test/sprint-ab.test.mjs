@@ -1,7 +1,7 @@
 import { openSelectionStore } from '../src/store.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -45,11 +45,17 @@ import { attachStoreDiscoveryProvenance } from '../src/discovery.mjs';
 import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
 import { renderReport } from '../src/report.mjs';
 import {
-  DEFAULT_R59_UI_READBACK,
+  TINY_PNG_B64,
   makeDatedKeepaReceipt,
+  runCliMem,
   withTempDir as _withTempDir,
   withTempDirAsync as _withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
+import {
+  makeSingleSkuCheckout,
+  makeStandardEarlyScreenScenario as makeScreenScenario,
+  makeStandardGate1AScenario as makeGate1AScenario,
+} from './helpers/checkout-fixtures.mjs';
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
 const PROFILE_PATH = join(REPO_ROOT, 'docs', 'design', 'reference-profile.r59.draft.json');
@@ -61,69 +67,7 @@ const fixture = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8'));
 
 const withTempDir = fn => _withTempDir('sprint-ab-', fn);
 const withTempDirAsync = fn => _withTempDirAsync('sprint-ab-', fn);
-
-function makeGate1AScenario(overrides = {}) {
-  return {
-    profile_revision: 59,
-    id: 'std-offpeak',
-    pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
-    price_usd: 54.99,
-    fx_cny_per_usd: 7.0,
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    fee_category: 'Tools & Home Improvement',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-    headhaul_usd: 2.20,
-    collection_rate: 0.006,
-    sales_window: { from: '2027-02-01', through: '2027-09-30' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-20', through: '2027-02-01' },
-    is_apparel: false,
-    is_dangerous_goods: false,
-    is_sipp: false,
-    ...overrides,
-  };
-}
-
-function makeScreenScenario(priceUsd, overrides = {}) {
-  return {
-    profile_revision: 59,
-    id: `screen-${priceUsd}`,
-    saleable_unit: '1 complete set',
-    price_usd: priceUsd,
-    fx_cny_per_usd: 7.0,
-    order_units: 100,
-    goods_cny_per_unit: 90,
-    domestic_freight_cny_per_unit: 2,
-    first_order_promotion: false,
-    goods_first_order_promotion: false,
-    headhaul: { usd_per_unit: 2.20, bond_included: true },
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    return_threshold: 0.087,
-    returns_processing_usd: 0,
-    is_apparel_or_shoes: false,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-    fulfillment_usd: priceUsd <= 50 ? 5.76495 : 6.3549,
-    placement_usd: 0.34,
-    storage: { cubic_feet_per_unit: 0.069444, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    operating_period: 'off_peak',
-    operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
-    fee_context: {
-      marketplace: 'US',
-      currency: 'USD',
-      package_ref: 'pack-1',
-      sales: { from: '2027-02-01', through: '2027-09-30' },
-      storage: { from: '2027-02-01', through: '2027-09-30' },
-      inbound: { from: '2027-01-20', through: '2027-02-01' },
-    },
-    collection_rate: 0.006,
-    other_applicable_usd: 0,
-    specific_rights_conflict: 'unknown',
-    strong_date_dependency: false,
-    ...overrides,
-  };
-}
+const runCli = args => spawnSync(process.execPath, [CLI_PATH, ...args], { encoding: 'utf8' });
 
 // ============================================================================
 // P0-1: Gate 1B 30%-crossing, FBA parity, Stage 3 binding, rights guard, bond
@@ -148,20 +92,14 @@ test('P0-1: Gate 1B 30%-crossing interval, FBA tier parity, Stage 3 quote/price 
   // 2) Gate 1B FBA tier parity rejects fabricated fulfillment_usd
   store.upsertCandidateForm({ form_id: 'f-parity', label: 'Parity Form', buyer_task: 'Task', saleable_set_composition: { qty: 1 } });
   runGate1AForForm(store, { form_id: 'f-parity', scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
-  const qParity = store.recordSourcingQuote1688({
-    ui_readback: DEFAULT_R59_UI_READBACK,
+  const qParity = store.recordSourcingQuote1688(makeSingleSkuCheckout({
     form_id: 'f-parity',
     observed_at: '2026-11-20',
-    redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:p01-parity',
-    goods_first_order_promotion: false,
-    freight_first_order_promotion: false,
-    sku_lines: [{ offer_id: 'o1', sku_id: 's1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-    actual_sets: 100,
-    actual_complete_sets: 100,
-    goods_cny_total: 8000,
+    sku: { offer_id: 'o1', sku_id: 's1', pack_multiple: 10, unit_price_cny: 80 },
+    actual_sets: 100, actual_complete_sets: 100,
     domestic_freight_cny_total: 200,
-  }).quote;
+  })).quote;
   const badParity = await runGate1BForForm(store, {
     form_id: 'f-parity',
     profile_revision: 59,
@@ -183,20 +121,14 @@ test('P0-1: Gate 1B 30%-crossing interval, FBA tier parity, Stage 3 quote/price 
   let deepResearchDispatched = 0;
   store.upsertCandidateForm({ form_id: 'f-rights-block', label: 'Rights Block', buyer_task: 'Task', saleable_set_composition: { qty: 1 } });
   runGate1AForForm(store, { form_id: 'f-rights-block', profile_revision: 59, scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
-  const qRights = store.recordSourcingQuote1688({
-    ui_readback: DEFAULT_R59_UI_READBACK,
+  const qRights = store.recordSourcingQuote1688(makeSingleSkuCheckout({
     form_id: 'f-rights-block',
     observed_at: '2026-11-20',
-    redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:p01-rights',
-    goods_first_order_promotion: false,
-    freight_first_order_promotion: false,
-    sku_lines: [{ offer_id: 'oR', sku_id: 'sR', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-    actual_sets: 100,
-    actual_complete_sets: 100,
-    goods_cny_total: 8000,
+    sku: { offer_id: 'oR', sku_id: 'sR', pack_multiple: 10, unit_price_cny: 80 },
+    actual_sets: 100, actual_complete_sets: 100,
     domestic_freight_cny_total: 200,
-  }).quote;
+  })).quote;
   const g1bRights = await runGate1BForForm(store, {
     form_id: 'f-rights-block',
     profile_revision: 59,
@@ -237,19 +169,13 @@ test('P0-1: Gate 1B 30%-crossing interval, FBA tier parity, Stage 3 quote/price 
     profile,
     sourcing_executor: async () => ({
       status: 'quoted',
-      quote: {
-        ui_readback: DEFAULT_R59_UI_READBACK,
+      quote: makeSingleSkuCheckout({
         observed_at: '2026-11-20',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:p01-stage3-forged',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        sku_lines: [{ offer_id: 'oF', sku_id: 'sF', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-        actual_sets: 100,
-        actual_complete_sets: 100,
-        goods_cny_total: 8000,
+        sku: { offer_id: 'oF', sku_id: 'sF', pack_multiple: 10, unit_price_cny: 80 },
+        actual_sets: 100, actual_complete_sets: 100,
         domestic_freight_cny_total: 100,
-      },
+      }),
     }),
     deep_research_executor: async () => ({ batch: { ...structuredClone(fixture), candidates: [forgedStage3Cand] } }),
     items: [{
@@ -281,19 +207,13 @@ test('P0-1: Gate 1B 30%-crossing interval, FBA tier parity, Stage 3 quote/price 
     profile,
     sourcing_executor: async () => ({
       status: 'quoted',
-      quote: {
-        ui_readback: DEFAULT_R59_UI_READBACK,
+      quote: makeSingleSkuCheckout({
         observed_at: '2026-11-20',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:p01-cliff',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        sku_lines: [{ offer_id: 'oC', sku_id: 'sC', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-        actual_sets: 100,
-        actual_complete_sets: 100,
-        goods_cny_total: 8000,
+        sku: { offer_id: 'oC', sku_id: 'sC', pack_multiple: 10, unit_price_cny: 80 },
+        actual_sets: 100, actual_complete_sets: 100,
         domestic_freight_cny_total: 100,
-      },
+      }),
     }),
     deep_research_executor: async () => ({
       batch: { ...structuredClone(fixture), candidates: [cliffCand] },
@@ -535,12 +455,8 @@ test('P0-3: Gate-0 cross-category filter, Stage-1 mainstream price-band denoisin
 
   // 3) Stage-2 offline 4x4 contact-sheet script (real PNG + graceful [NO IMAGE] fallback)
   withTempDir(dir => {
-    const tinyPng = Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
-      'base64',
-    );
     const localImgPath = join(dir, 'sample.png');
-    writeFileSync(localImgPath, tinyPng);
+    writeFileSync(localImgPath, Buffer.from(TINY_PNG_B64, 'base64'));
     const itemsPath = join(dir, 'sheet-items.json');
     const outPng = join(dir, 'sheet.png');
     const outManifest = join(dir, 'sheet-manifest.json');
@@ -549,7 +465,7 @@ test('P0-3: Gate-0 cross-category filter, Stage-1 mainstream price-band denoisin
       { asin: 'SYNTH00002', price_usd: 54.99, promo_text: '10% coupon', sales_30d: 180, rating: 4.2, reviews: 45, fba_fee_usd: 6.35, cluster: 'B', image_path: join(dir, 'does-not-exist.png') },
     ]), 'utf8');
 
-    const cliRes = spawnSync('node', [
+    const cliRes = spawnSync(process.execPath, [
       CLI_PATH, 'contact-sheet',
       '--input', itemsPath,
       '--output', outPng,
@@ -856,12 +772,11 @@ test('P1-2/P1-3/P1-4: 6 deterministic operational disclosures, break_even_click_
 });
 
 // ============================================================================
-// P1-1: Real spawnSync subprocess tests for src/phase2-cli.mjs
+// P1-1: CLI entry point and persistence across fresh processes
 // ============================================================================
-test('P1-1: Real subprocess CLI tests for phase2-cli (init, price-band, gate1a, gate1b, reconcile, coverage, plan-discovery, export-report, stderr redaction)', () => {
-  withTempDir(dir => {
+test('P1-1: phase2 CLI initializes and reopens its SQLite store across processes, exports files, and redacts stderr', async () => {
+  await withTempDirAsync(async dir => {
     const dbPath = join(dir, 'cli-e2e.sqlite');
-    const runCli = args => spawnSync('node', [CLI_PATH, ...args], { encoding: 'utf8' });
 
     // 1) init
     const initRes = runCli(['init', '--db', dbPath]);
@@ -900,20 +815,13 @@ test('P1-1: Real subprocess CLI tests for phase2-cli (init, price-band, gate1a, 
     writeFileSync(g1bPath, JSON.stringify({
       form_id: 'cli-form-1',
       profile_revision: 59,
-      quote: {
-        ui_readback: DEFAULT_R59_UI_READBACK,
+      quote: makeSingleSkuCheckout({
         observed_at: '2026-11-20',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:cli-1',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        sku_lines: [{ offer_id: 'o1', sku_id: 's1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 85, regular_goods_promo_false: true }],
-        actual_sets: 100,
-        actual_complete_sets: 100,
-        goods_cny_total: 8500,
+        sku: { offer_id: 'o1', sku_id: 's1', pack_multiple: 10, unit_price_cny: 85 },
+        actual_sets: 100, actual_complete_sets: 100,
         domestic_freight_cny_total: 200,
-        ui_readback: DEFAULT_R59_UI_READBACK,
-      },
+      }),
       early_screen_scenarios: [makeScreenScenario(54.99)],
     }), 'utf8');
     const g1bRes = runCli(['gate1b', '--db', dbPath, '--input', g1bPath, '--as-of', '2026-11-20']);
@@ -921,12 +829,12 @@ test('P1-1: Real subprocess CLI tests for phase2-cli (init, price-band, gate1a, 
     assert.equal(JSON.parse(g1bRes.stdout).result.status, 'gate1b_passed');
 
     // 4) coverage & plan-discovery (read-only)
-    const covRes = runCli(['coverage', '--db', dbPath]);
-    assert.equal(covRes.status, 0, covRes.stderr);
+    const covRes = await runCliMem(['coverage', '--db', dbPath]);
+    assert.equal(covRes.code, 0, covRes.stderr);
     assert.equal(JSON.parse(covRes.stdout).audit.totals.raw_leads, 1);
 
-    const planRes = runCli(['plan-discovery', '--db', dbPath, '--budget', '4']);
-    assert.equal(planRes.status, 0, planRes.stderr);
+    const planRes = await runCliMem(['plan-discovery', '--db', dbPath, '--budget', '4']);
+    assert.equal(planRes.code, 0, planRes.stderr);
     assert.equal(JSON.parse(planRes.stdout).plan.recommended_channels.length, 4);
 
     // 5) reconcile via CLI
@@ -941,8 +849,8 @@ test('P1-1: Real subprocess CLI tests for phase2-cli (init, price-band, gate1a, 
     s.failAttemptUnknownOutcome(unk.attempt_id, 'timeout');
     s.close();
 
-    const recRes = runCli(['reconcile', '--db', dbPath, '--attempt', unk.attempt_id, '--status', 'failed', '--sif-units', '3', '--note', 'Billed on console']);
-    assert.equal(recRes.status, 0, recRes.stderr);
+    const recRes = await runCliMem(['reconcile', '--db', dbPath, '--attempt', unk.attempt_id, '--status', 'failed', '--sif-units', '3', '--note', 'Billed on console']);
+    assert.equal(recRes.code, 0, recRes.stderr);
     const recJson = JSON.parse(recRes.stdout);
     assert.equal(recJson.reconciled.repeat_submission_allowed, 0);
     assert.equal(recJson.quota_summary.unknown_attempts, 0);
@@ -980,20 +888,14 @@ test('GPT Review Regressions C1-C3: scenario-ID preservation, authoritative quot
   });
   assert.equal(g1aDual.gate_status, 'gate1a_passed');
   assert.equal(g1aDual.declared_scenarios.length, 2);
-  const qDual = store.recordSourcingQuote1688({
-    ui_readback: DEFAULT_R59_UI_READBACK,
+  const qDual = store.recordSourcingQuote1688(makeSingleSkuCheckout({
     form_id: 'f-c1-sameprice',
     observed_at: '2026-11-20',
-    redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:c1-dual',
-    goods_first_order_promotion: false,
-    freight_first_order_promotion: false,
-    sku_lines: [{ offer_id: 'oc1', sku_id: 'sc1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 70, regular_goods_promo_false: true }],
-    actual_sets: 100,
-    actual_complete_sets: 100,
-    goods_cny_total: 7000,
+    sku: { offer_id: 'oc1', sku_id: 'sc1', pack_multiple: 10, unit_price_cny: 70 },
+    actual_sets: 100, actual_complete_sets: 100,
     domestic_freight_cny_total: 100,
-  }).quote;
+  })).quote;
 
   const droppedLosing = await runGate1BForForm(store, {
     form_id: 'f-c1-sameprice',
@@ -1035,19 +937,13 @@ test('GPT Review Regressions C1-C3: scenario-ID preservation, authoritative quot
     profile,
     sourcing_executor: async () => ({
       status: 'quoted',
-      quote: {
-        ui_readback: DEFAULT_R59_UI_READBACK,
+      quote: makeSingleSkuCheckout({
         observed_at: '2026-11-20',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:c1-override',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        sku_lines: [{ offer_id: 'oc1b', sku_id: 'sc1b', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
-        actual_sets: 100,
-        actual_complete_sets: 100,
-        goods_cny_total: 10000,
+        sku: { offer_id: 'oc1b', sku_id: 'sc1b', pack_multiple: 10, unit_price_cny: 100 },
+        actual_sets: 100, actual_complete_sets: 100,
         domestic_freight_cny_total: 200,
-      },
+      }),
     }),
     deep_research_executor: async () => ({ batch: { ...structuredClone(fixture), candidates: [dropS3Cand] } }),
     items: [{
@@ -1106,19 +1002,13 @@ test('GPT Review Regressions C1-C3: scenario-ID preservation, authoritative quot
     profile,
     sourcing_executor: async () => ({
       status: 'quoted',
-      quote: {
-        ui_readback: DEFAULT_R59_UI_READBACK,
+      quote: makeSingleSkuCheckout({
         observed_at: '2026-11-20',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:c2-fx',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        sku_lines: [{ offer_id: 'oc2', sku_id: 'sc2', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-        actual_sets: 100,
-        actual_complete_sets: 100,
-        goods_cny_total: 8000,
+        sku: { offer_id: 'oc2', sku_id: 'sc2', pack_multiple: 10, unit_price_cny: 80 },
+        actual_sets: 100, actual_complete_sets: 100,
         domestic_freight_cny_total: 100,
-      },
+      }),
     }),
     deep_research_executor: async () => ({ batch: { ...structuredClone(fixture), candidates: [fxCheatCand] } }),
     items: [{
@@ -1137,19 +1027,13 @@ test('GPT Review Regressions C1-C3: scenario-ID preservation, authoritative quot
     profile,
     sourcing_executor: async () => ({
       status: 'quoted',
-      quote: {
-        ui_readback: DEFAULT_R59_UI_READBACK,
+      quote: makeSingleSkuCheckout({
         observed_at: '2026-11-20',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:c3-rights',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        sku_lines: [{ offer_id: 'oc3', sku_id: 'sc3', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-        actual_sets: 100,
-        actual_complete_sets: 100,
-        goods_cny_total: 8000,
+        sku: { offer_id: 'oc3', sku_id: 'sc3', pack_multiple: 10, unit_price_cny: 80 },
+        actual_sets: 100, actual_complete_sets: 100,
         domestic_freight_cny_total: 100,
-      },
+      }),
     }),
     deep_research_executor: async ({ form, request }) => {
       // Simulate concurrent rights conflict recorded on same spec while Stage 3 is running
@@ -1195,19 +1079,13 @@ test('GPT Review Regressions C1-C3: scenario-ID preservation, authoritative quot
       });
       return {
         status: 'quoted',
-        quote: {
-          ui_readback: DEFAULT_R59_UI_READBACK,
+        quote: makeSingleSkuCheckout({
           observed_at: '2026-11-20',
-          redacted_destination: '广东深圳',
           raw_readback_ref: 'readback:c3-defer',
-          goods_first_order_promotion: false,
-          freight_first_order_promotion: false,
-          sku_lines: [{ offer_id: 'oc3d', sku_id: 'sc3d', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-          actual_sets: 100,
-          actual_complete_sets: 100,
-          goods_cny_total: 8000,
+          sku: { offer_id: 'oc3d', sku_id: 'sc3d', pack_multiple: 10, unit_price_cny: 80 },
+          actual_sets: 100, actual_complete_sets: 100,
           domestic_freight_cny_total: 100,
-        },
+        }),
       };
     },
     deep_research_executor: async () => { deepCalledOnDeferred++; return { batch: fixture }; },
@@ -1272,20 +1150,14 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
     const sTight = openSelectionStore(':memory:');
     sTight.upsertCandidateForm({ form_id: 'f-tight-fba', label: 'Tight FBA', buyer_task: 'Task', saleable_set_composition: { qty: 1 } });
     runGate1AForForm(sTight, { form_id: 'f-tight-fba', scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
-    const qTight = sTight.recordSourcingQuote1688({
-    ui_readback: DEFAULT_R59_UI_READBACK,
+    const qTight = sTight.recordSourcingQuote1688(makeSingleSkuCheckout({
       form_id: 'f-tight-fba',
       observed_at: '2026-11-20',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:tight',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      sku_lines: [{ offer_id: 'ot1', sku_id: 'st1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-      actual_sets: 100,
-      actual_complete_sets: 100,
-      goods_cny_total: 8000,
+      sku: { offer_id: 'ot1', sku_id: 'st1', pack_multiple: 10, unit_price_cny: 80 },
+      actual_sets: 100, actual_complete_sets: 100,
       domestic_freight_cny_total: 100,
-    }).quote;
+    })).quote;
     const drift019 = await runGate1BForForm(sTight, {
       form_id: 'f-tight-fba',
       profile_revision: 59,
@@ -1365,19 +1237,13 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
       profile,
       sourcing_executor: async () => ({
         status: 'quoted',
-        quote: {
-          ui_readback: DEFAULT_R59_UI_READBACK,
+        quote: makeSingleSkuCheckout({
           observed_at: '2026-11-20',
-          redacted_destination: '广东深圳',
           raw_readback_ref: 'readback:judge',
-          goods_first_order_promotion: false,
-          freight_first_order_promotion: false,
-          sku_lines: [{ offer_id: 'oj1', sku_id: 'sj1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-          actual_sets: 100,
-          actual_complete_sets: 100,
-          goods_cny_total: 8000,
+          sku: { offer_id: 'oj1', sku_id: 'sj1', pack_multiple: 10, unit_price_cny: 80 },
+          actual_sets: 100, actual_complete_sets: 100,
           domestic_freight_cny_total: 100,
-        },
+        }),
       }),
       deep_research_executor: async () => ({
         batch: { ...structuredClone(fixture), candidates: [judgeCand] },
@@ -1623,14 +1489,12 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
 
     // HIGH #1 CLI + HIGH #9 CLI + CLI Privacy:
     const cliDb = join(dir, 'cli-priv.sqlite');
-    const runCli = args => spawnSync(process.execPath, [CLI_PATH, ...args], { encoding: 'utf8', env: { ...process.env, NODE_NO_WARNINGS: '1' } });
-    assert.equal(runCli(['init', '--db', cliDb]).status, 0);
 
     // Malformed private input MUST NOT echo raw text to stderr!
     const secretFile = join(dir, 'private-notes.md');
     writeFileSync(secretFile, '# TOP_SECRET_SUPPLIER_QUOTE_XYZ_9999\nNot valid JSON!', 'utf8');
-    const badJsonRes = runCli(['price-band', '--input', secretFile]);
-    assert.equal(badJsonRes.status, 2);
+    const badJsonRes = await runCliMem(['price-band', '--input', secretFile]);
+    assert.equal(badJsonRes.code, 2);
     assert.doesNotMatch(badJsonRes.stderr, /TOP_SECRET_SUPPLIER_QUOTE_XYZ_9999/);
 
     // Reconcile --status failed omitting charge flags & --confirmed-zero-charge MUST FAIL!
@@ -1638,16 +1502,16 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
     const uCli = sCli.reserveRequestAttempt({ account_scope: 'default-us', provider: 'exa', tool_name: 'web_search_exa', observation_cutoff_date: '2026-11-20', params: { q: 'test' } });
     sCli.failAttemptUnknownOutcome(uCli.attempt_id, { note: 'timeout' });
     sCli.close();
-    const unsafeRec = runCli(['reconcile', '--db', cliDb, '--attempt', uCli.attempt_id, '--status', 'failed', '--note', 'Forgot charge flag']);
-    assert.equal(unsafeRec.status, 2);
-    const safeRec = runCli(['reconcile', '--db', cliDb, '--attempt', uCli.attempt_id, '--status', 'failed', '--confirmed-zero-charge', '--note', 'Verified 0 charge']);
-    assert.equal(safeRec.status, 0, safeRec.stderr);
+    const unsafeRec = await runCliMem(['reconcile', '--db', cliDb, '--attempt', uCli.attempt_id, '--status', 'failed', '--note', 'Forgot charge flag']);
+    assert.equal(unsafeRec.code, 2);
+    const safeRec = await runCliMem(['reconcile', '--db', cliDb, '--attempt', uCli.attempt_id, '--status', 'failed', '--confirmed-zero-charge', '--note', 'Verified 0 charge']);
+    assert.equal(safeRec.code, 0, safeRec.stderr);
 
     // Output collision with input file MUST BE BLOCKED!
     const collDir = join(dir, 'coll');
-    writeFileSync(join(dir, 'batch-in.json'), readFileSync(FIXTURE_PATH));
     const collBatch = join(collDir, 'result.json');
-    spawnSync(process.execPath, ['-e', `require('fs').mkdirSync(${JSON.stringify(collDir)}, { recursive: true }); require('fs').copyFileSync(${JSON.stringify(FIXTURE_PATH)}, ${JSON.stringify(collBatch)});`]);
+    mkdirSync(collDir);
+    copyFileSync(FIXTURE_PATH, collBatch);
     const collRes = runCli(['export-report', '--db', cliDb, '--batch', collBatch, '--profile', PROFILE_PATH, '--output', collDir]);
     assert.equal(collRes.status, 2);
     assert.match(collRes.stderr, /覆盖/);
@@ -1750,19 +1614,13 @@ test('Post-Remediation Audit Regressions (B1-B18): Gate-0 red-ocean, low-peer gu
   });
   const mkQuote = () => ({
     status: 'quoted',
-    quote: {
-      ui_readback: DEFAULT_R59_UI_READBACK,
+    quote: makeSingleSkuCheckout({
       observed_at: '2026-11-20',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:audit-ok',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      sku_lines: [{ offer_id: 'oa1', sku_id: 'sa1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
-      actual_sets: 100,
-      actual_complete_sets: 100,
-      goods_cny_total: 10000,
+      sku: { offer_id: 'oa1', sku_id: 'sa1', pack_multiple: 10, unit_price_cny: 100 },
+      actual_sets: 100, actual_complete_sets: 100,
       domestic_freight_cny_total: 200,
-    },
+    }),
   });
 
   // B1: Under r59 (4 hard kill lines only), non-children Apparel is soft-avoid advisory (not hard-killed), while <=12y children's items are hard-rejected!
@@ -2111,8 +1969,8 @@ test('Post-Remediation Audit Regressions (B1-B18): Gate-0 red-ocean, low-peer gu
   await withTempDirAsync(async dir => {
     const badRec = join(dir, 'secret-rec.json');
     writeFileSync(badRec, 'PRIVATE_SUPPLIER_SECRET_B16', 'utf8');
-    const recRes = spawnSync(process.execPath, [CLI_PATH, 'import-history', '--db', join(dir, 'b16.sqlite'), '--recovery', badRec], { encoding: 'utf8' });
-    assert.equal(recRes.status, 2);
+    const recRes = await runCliMem(['import-history', '--db', join(dir, 'b16.sqlite'), '--recovery', badRec]);
+    assert.equal(recRes.code, 2);
     assert.equal(recRes.stderr.includes('PRIVATE_SUPPLIER_SECRET_B16'), false);
 
     const pbFile = join(dir, 'pb-b17.json');
@@ -2124,8 +1982,8 @@ test('Post-Remediation Audit Regressions (B1-B18): Gate-0 red-ocean, low-peer gu
         { asin: 'SYNTH00013', price_usd: 219, fulfillment: 'FBA', monthly_units: 90, title: 'Oak Desk B' },
       ],
     }), 'utf8');
-    const pbRes = spawnSync(process.execPath, [CLI_PATH, 'price-band', '--input', pbFile], { encoding: 'utf8' });
-    assert.equal(pbRes.status, 0);
+    const pbRes = await runCliMem(['price-band', '--input', pbFile]);
+    assert.equal(pbRes.code, 0, pbRes.stderr);
     const pbOut = JSON.parse(pbRes.stdout);
     assert.equal(pbOut.gate0.passed, true);
 
@@ -2133,8 +1991,8 @@ test('Post-Remediation Audit Regressions (B1-B18): Gate-0 red-ocean, low-peer gu
     const pbOutFile = join(dir, 'pb-out.json');
     writeFileSync(pbOutFile, pbRes.stdout, 'utf8');
     const csPng = join(dir, 'b17-sheet.png');
-    const csRes = spawnSync(process.execPath, [CLI_PATH, 'contact-sheet', '--input', pbOutFile, '--output', csPng, '--offline'], { encoding: 'utf8' });
-    assert.equal(csRes.status, 0, csRes.stderr);
+    const csRes = await runCliMem(['contact-sheet', '--input', pbOutFile, '--output', csPng, '--offline']);
+    assert.equal(csRes.code, 0, csRes.stderr);
     const csJson = JSON.parse(csRes.stdout);
     assert.equal(csJson.rendered.items_rendered, 2);
 

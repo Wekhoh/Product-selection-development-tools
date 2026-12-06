@@ -12,44 +12,27 @@ import {
   estimateCostBreakdown,
   estimateReservationCents,
   parseBatchOutputJsonl,
-  reconcileLegacyBudgetIntoStore,
 } from '../src/openai/index.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
+import { reconcileEmptyTestBudget, syntheticOpenAiEnv } from './helpers/test-fixtures.mjs';
 
 const monthUtc = '2026-11';
 const now = () => new Date(`${monthUtc}-20T15:10:00Z`);
 const model = 'gpt-6.1-terra';
 const defaultOptions = { pollIntervalMs: 0 };
-const keyName = 'SYNTHETIC_OPENAI_CREDENTIAL';
-const syntheticKey = ['synthetic', 'nonproduction', 'credential'].join('_');
+const { apiKeyEnvVar: keyName, env: fixtureEnv } = syntheticOpenAiEnv();
+const syntheticKey = fixtureEnv[keyName];
 
 function makeClient(t, fetchImpl, { ledger, ...options } = {}) {
   if (!ledger) {
     ledger = new OpenAiBudgetLedger(':memory:', { nowFn: now });
     t.after(() => ledger.close());
-    reconcileLegacyBudgetIntoStore(ledger, {
-      recognized_schema: true,
-      file_sha256: '0'.repeat(64),
-      month_utc: monthUtc,
-      total_rows: 0,
-      status_counts: {},
-      unresolved_count: 0,
-      blocking_reasons: [],
-      has_unresolved_holds: false,
-      same_month_reserved_cents: 0,
-    }, {
-      enable: true,
-      monthlyLimitCents: 20_000,
-      autoRechargeOffConfirmed: true,
-      hardMonthlyLimitConfirmed: true,
-    });
+    reconcileEmptyTestBudget(ledger, monthUtc);
   }
   return new OpenAiClient({
     ledger,
     testMode: true,
-    apiKeyEnvVar: keyName,
-    allowEnvKey: true,
-    env: { [keyName]: syntheticKey },
+    ...syntheticOpenAiEnv(),
     nowFn: now,
     ...options,
     fetchImpl: (url, init) => {

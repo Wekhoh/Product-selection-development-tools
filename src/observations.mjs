@@ -5,6 +5,27 @@ export { calendarDayDiff, toUsSiteCalendarDate, validEvidenceDate };
 
 const finite = n => typeof n === 'number' && Number.isFinite(n);
 
+export const NON_COMPARABLE_VARIANT_ROLES = Object.freeze([
+  'size_or_bundle_variant',
+  'accessory_or_refill_decoy',
+  'unrelated_hijack',
+]);
+
+export function verifiedChildFloorUnits(row) {
+  for (const key of ['verified_child_units', 'child_units_30d', 'child_monthly_units', 'past_month_bought_floor']) {
+    if (finite(row?.[key]) && row[key] >= 0) return row[key];
+  }
+  return null;
+}
+
+export function reportedVariationCount(row) {
+  for (const key of ['variations', 'variationCount', 'variant_count']) {
+    const count = row?.[key];
+    if (Number.isInteger(count) && count >= 1) return count;
+  }
+  return null;
+}
+
 /** The card owns the observation window. A receipt can supply a range or only its cutoff. */
 export function trailing30DayWindow(cardDay) {
   const end = toUsSiteCalendarDate(cardDay);

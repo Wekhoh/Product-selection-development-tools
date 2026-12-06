@@ -10,6 +10,7 @@
  */
 import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { NON_COMPARABLE_VARIANT_ROLES, reportedVariationCount, verifiedChildFloorUnits } from './observations.mjs';
 import { classifySizeTier2027, estimateGate1A2027 } from './fba-calculator.mjs';
 import { toBigRat } from './utils/rational.mjs';
 import { calendarDaysBetweenIso, toUsSiteCalendarDate, validIsoDate } from './utils/dates.mjs';
@@ -21,15 +22,7 @@ const isoDate = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v);
 export const VALID_VARIANT_ROLES = Object.freeze([
   'target_complete_kit',
   'pure_color_sibling',
-  'size_or_bundle_variant',
-  'accessory_or_refill_decoy',
-  'unrelated_hijack',
-]);
-
-const NON_COMPARABLE_VARIANT_ROLES = new Set([
-  'size_or_bundle_variant',
-  'accessory_or_refill_decoy',
-  'unrelated_hijack',
+  ...NON_COMPARABLE_VARIANT_ROLES,
 ]);
 
 function assertActiveRevision59(rev, fnName) {
@@ -867,21 +860,6 @@ function resolveMonthlyUnits(raw) {
   return null;
 }
 
-function resolveVerifiedChildUnits(raw) {
-  for (const key of ['verified_child_units', 'child_units_30d', 'child_monthly_units', 'past_month_bought_floor']) {
-    if (finite(raw?.[key]) && raw[key] >= 0) return raw[key];
-  }
-  return null;
-}
-
-function resolveReportedVariationCount(raw) {
-  for (const key of ['variations', 'variationCount', 'variant_count']) {
-    const v = raw?.[key];
-    if (Number.isInteger(v) && v >= 1) return v;
-  }
-  return null;
-}
-
 function resolveParentAsinKey(raw) {
   const p = raw?.parent_asin ?? raw?.parentAsin ?? raw?.parent ?? null;
   if (typeof p === 'string' && p.trim()) return p.trim().toUpperCase();
@@ -1068,7 +1046,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
   for (const { raw } of asinDeduped) {
     const pKey = resolveParentAsinKey(raw);
     if (!pKey) continue;
-    const repVars = resolveReportedVariationCount(raw);
+    const repVars = reportedVariationCount(raw);
     if (repVars !== null) {
       reportedVariationsByParent.set(pKey, Math.max(reportedVariationsByParent.get(pKey) ?? 0, repVars));
     }
@@ -1106,7 +1084,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       raw?.matched_spec === false ||
       raw?.is_bare_part === true ||
       raw?.is_accessory_only === true ||
-      (rawVariantRole !== null && NON_COMPARABLE_VARIANT_ROLES.has(rawVariantRole)) ||
+      NON_COMPARABLE_VARIANT_ROLES.includes(rawVariantRole) ||
       isSubFormMismatch ||
       rawAiBucket === 'spec_mismatch_or_accessory' ||
       rawAiBucket === 'bare_part_or_different_spec' ||
@@ -1326,6 +1304,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       (raw?.old_reviews_predate_launch === true || raw?.seed_merged_reviews === true) &&
       raw?.current_form_sustained_regular_price_verified !== true,
     );
+    const childFloorUnits = verifiedChildFloorUnits(raw);
     preParentDedupCandidates.push({
       raw,
       cand: {
@@ -1369,7 +1348,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         ...(typeof (raw?.seller_id ?? raw?.sellerId) === 'string' && (raw?.seller_id ?? raw?.sellerId).trim()
           ? { seller_id: (raw?.seller_id ?? raw?.sellerId).trim() }
           : {}),
-        ...(resolveVerifiedChildUnits(raw) !== null ? { verified_child_units: resolveVerifiedChildUnits(raw) } : {}),
+        ...(childFloorUnits !== null ? { verified_child_units: childFloorUnits } : {}),
         ...(explicitKeepaUnsteady ? { keepa_price_unsteady: true } : {}),
         ...(seedMergedUnverified ? { seed_merged_unverified_price: true } : {}),
         monthly_units: monthlyUnits,
@@ -1936,6 +1915,28 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
     }
     : null;
 
+  const anchorWarnings = {
+    distinct_parent_anchor_count: distinctParentAnchors.length,
+    distinct_seller_or_mold_anchor_count: distinctSellerOrMoldAnchors.length,
+    single_parent_anchor_warning: singleParentAnchorWarning,
+    single_seller_or_mold_anchor_warning: singleSellerOrMoldAnchorWarning,
+    ...(singleParentAnchorWarning ? {
+      single_parent_anchor_asins: distinctParentAnchors,
+      single_parent_anchor_note_zh: singleParentAnchorNoteZh,
+    } : {}),
+    ...(singleSellerOrMoldAnchorNoteZh ? {
+      single_seller_or_mold_anchor_note_zh: singleSellerOrMoldAnchorNoteZh,
+    } : {}),
+    high_price_single_parent_anchor_warning: highPriceSingleParentAnchorWarning,
+    ...(highPriceSingleParentAnchor ? { high_price_single_parent_anchor: highPriceSingleParentAnchor } : {}),
+  };
+  const observedPrices = {
+    p25_usd: p25,
+    p50_usd: p50,
+    p75_usd: p75,
+    min_usd: minPrice,
+    max_usd: maxPrice,
+  };
   const matureRegularBand = mainstreamPool.length > 0 ? {
     basis: primaryBandBasis,
     label_zh: primaryBandLabelZh,
@@ -1952,24 +1953,8 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
     ...(excludedOlderMatchedPeers.length > 0 ? { excluded_older_peers: excludedOlderMatchedPeers } : {}),
     ...(topAmberBannerZh ? { top_amber_banner_zh: topAmberBannerZh } : {}),
     peer_count: mainstreamPool.length,
-    distinct_parent_anchor_count: distinctParentAnchors.length,
-    distinct_seller_or_mold_anchor_count: distinctSellerOrMoldAnchors.length,
-    single_parent_anchor_warning: singleParentAnchorWarning,
-    single_seller_or_mold_anchor_warning: singleSellerOrMoldAnchorWarning,
-    ...(singleParentAnchorWarning ? {
-      single_parent_anchor_asins: distinctParentAnchors,
-      single_parent_anchor_note_zh: singleParentAnchorNoteZh,
-    } : {}),
-    ...(singleSellerOrMoldAnchorNoteZh ? {
-      single_seller_or_mold_anchor_note_zh: singleSellerOrMoldAnchorNoteZh,
-    } : {}),
-    high_price_single_parent_anchor_warning: highPriceSingleParentAnchorWarning,
-    ...(highPriceSingleParentAnchor ? { high_price_single_parent_anchor: highPriceSingleParentAnchor } : {}),
-    p25_usd: p25,
-    p50_usd: p50,
-    p75_usd: p75,
-    min_usd: minPrice,
-    max_usd: maxPrice,
+    ...anchorWarnings,
+    ...observedPrices,
   } : null;
 
   const newcomerLaunchBand = {
@@ -2006,11 +1991,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
 
   const widthAlarm = widthRatio !== null && widthRatio > max_width_ratio;
   const band = {
-    p25_usd: p25,
-    p50_usd: p50,
-    p75_usd: p75,
-    min_usd: minPrice,
-    max_usd: maxPrice,
+    ...observedPrices,
     width_ratio: widthRatio,
     implied_margin_spread_pp: impliedMarginSpreadPp,
     below_floor_warning: p75 !== null && p75 < minimum_price_floor_usd,
@@ -2061,19 +2042,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       never_triggers_elimination: true,
       low_peer_count: mainstreamPool.length < 2,
       low_peer_blocks_gate1a: false,
-      distinct_parent_anchor_count: distinctParentAnchors.length,
-      distinct_seller_or_mold_anchor_count: distinctSellerOrMoldAnchors.length,
-      single_parent_anchor_warning: singleParentAnchorWarning,
-      single_seller_or_mold_anchor_warning: singleSellerOrMoldAnchorWarning,
-      ...(singleParentAnchorWarning ? {
-        single_parent_anchor_asins: distinctParentAnchors,
-        single_parent_anchor_note_zh: singleParentAnchorNoteZh,
-      } : {}),
-      ...(singleSellerOrMoldAnchorNoteZh ? {
-        single_seller_or_mold_anchor_note_zh: singleSellerOrMoldAnchorNoteZh,
-      } : {}),
-      high_price_single_parent_anchor_warning: highPriceSingleParentAnchorWarning,
-      ...(highPriceSingleParentAnchor ? { high_price_single_parent_anchor: highPriceSingleParentAnchor } : {}),
+      ...anchorWarnings,
       reasons: alarmReasons,
     },
     mainstream_pool: mainstreamPool,

@@ -4,18 +4,32 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
-import { runPhase2Cli } from '../src/phase2-cli.mjs';
 import { containsSecretToken, detectRawPii } from '../src/contracts.mjs';
 import { OpenAiClient, openOpenAiBudgetLedger } from '../src/openai/index.mjs';
 import { openSelectionStore } from '../src/store.mjs';
+import { makeActivatedTestBudgetDb, runCliMem } from './helpers/test-fixtures.mjs';
 
-function fixture(t) {
+function inputFiles(t) {
   const dir = mkdtempSync(join(tmpdir(), 'blueprint-cli-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const db = join(dir, 'selection-fixture.sqlite');
-  const credential = join(dir, 'mock-credential.json');
-  writeFileSync(credential, JSON.stringify({ api_key: ['mock', 'fixture', 'credential'].join('-') }));
-  const opts = { testMode: true, canonicalRegistryPath: join(dir, 'mock-registry.sqlite') };
+  function file(name, payload) {
+    const path = join(dir, name);
+    writeFileSync(path, JSON.stringify(payload));
+    return path;
+  }
+  return { dir, file };
+}
+
+async function runJsonCli(args, hooks) {
+  const { code, stdout, stderr } = await runCliMem(args, hooks);
+  return { rc: code, out: stdout ? JSON.parse(stdout) : null, stderr };
+}
+
+function budgetFixture(t) {
+  const { dir, file } = inputFiles(t);
+  const { dbPath: db, credPath: credential, ledgerOpts: opts } = makeActivatedTestBudgetDb(dir, {
+    name: 'selection-fixture.sqlite', apiKey: 'mock-fixture-credential',
+  });
   const store = openSelectionStore(db);
   store.upsertCandidateForm({ form_id: 'SYNTH-FORM-A', label: 'Steel compass jig',
     buyer_task: 'Mark circles in oak', saleable_set_composition: { jig: 1 } });
@@ -23,28 +37,13 @@ function fixture(t) {
     source_ref: 'https://example.org/fixture/jig', phrase_or_title: 'Steel compass jig',
     observed_at: '2026-11-22', disposition: 'product' });
   store.close();
-  const ledger = openOpenAiBudgetLedger(db, opts);
-  ledger.reconcileLegacySummary({ recognized_schema: true, month_utc: new Date().toISOString().slice(0, 7),
-    file_sha256: 'a'.repeat(64), total_rows: 0, unresolved_count: 0, same_month_reserved_cents: 0 }, {
-    allowSyntheticSummaryForTests: true, enable: true, hardMonthlyLimitConfirmed: true, autoRechargeOffConfirmed: true });
-  ledger.close();
   const hooks = { testLedgerOptions: opts, openAiClientOptions: { testMode: true, fetchImpl: () => assert.fail('Unexpected HTTP request') } };
-  async function run(command, ...args) {
-    let stdout = '', stderr = '';
-    const rc = await runPhase2Cli([command, ...args],
-      { stdout: { write: s => stdout += s }, stderr: { write: s => stderr += s } }, hooks);
-    return { rc, out: stdout ? JSON.parse(stdout) : null, stderr };
-  }
-  function file(name, payload) {
-    const path = join(dir, name);
-    writeFileSync(path, JSON.stringify(payload));
-    return path;
-  }
+  const run = (...args) => runJsonCli(args, hooks);
   return { dir, db, credential, opts, hooks, run, file, live: ['--db', db, '--credential-file', credential] };
 }
 
 test('read-only duplicate and funnel CLI report all source kinds and use a discovery cohort', async t => {
-  const f = fixture(t);
+  const f = budgetFixture(t);
   const proposals = f.file('proposals.json', { candidates: [{ title: 'adjustable steel compass jig' }, { title: 'ceramic kiln spacer' }] });
   const out = join(f.dir, 'report.json');
   const dbBytes = readFileSync(f.db);
@@ -67,7 +66,7 @@ test('read-only duplicate and funnel CLI report all source kinds and use a disco
 });
 
 test('solve-min-price CLI uses the quoted saleable sets and compares with a mature band', async t => {
-  const f = fixture(t);
+  const { file } = inputFiles(t);
   const spec = { pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 }, refund_fraction: 0.04,
     physical_return_fraction: 0.04, fee_category: 'Tools & Home Improvement', headhaul_usd: 2.20, collection_rate: 0.006,
     referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.30 },
@@ -75,19 +74,19 @@ test('solve-min-price CLI uses the quoted saleable sets and compares with a matu
     inbound_window: { from: '2027-01-20', through: '2027-02-01' }, is_apparel: false, is_sipp: false, is_dangerous_goods: false,
     quote: { goods_cny_total: 7000, domestic_freight_cny_total: 350, actual_sets: 105, fx_cny_per_usd: 7 },
     mature_price_band: { p25_usd: 50, p75_usd: 60 } };
-  const solution = await f.run('solve-min-price', '--input', f.file('quote.json', spec));
+  const solution = await runJsonCli(['solve-min-price', '--input', file('quote.json', spec)]);
   assert.equal(solution.rc, 0, solution.stderr);
   assert.equal(solution.out.solution.landed_domestic_usd, 10);
   assert.ok(solution.out.min_retail_price_for_30pct_usd >= 29.99);
   assert.equal(solution.out.mature_band_comparison, 'below_band');
-  const historical = await f.run('solve-min-price', '--input', f.file('historical.json', {
+  const historical = await runJsonCli(['solve-min-price', '--input', file('historical.json', {
     ...spec, mature_price_band: { band: { p25_usd: null, p75_usd: null }, regular_band_reference: spec.mature_price_band },
-  }));
+  })]);
   assert.equal(historical.out.mature_band_comparison, 'below_band');
 });
 
 test('luna-triage CLI writes exact-peer prices and receipts and rejects output aliases before billing', async t => {
-  const f = fixture(t);
+  const f = budgetFixture(t);
   const input = f.file('peers.json', ['001','002','003'].map((n,i) => ({ candidate_id: 'SYNTH-PEER-' + n,
     title: 'Synthetic steel compass jig', fulfillment: 'FBA', price_usd: [40,44,10][i] })));
   let posts = 0;
@@ -130,7 +129,7 @@ test('luna-triage CLI writes exact-peer prices and receipts and rejects output a
 });
 
 test('rights-prescreen CLI uses uncapped background, stores validated results, and cancels only a bound attempt', async t => {
-  const f = fixture(t);
+  const f = budgetFixture(t);
   const input = f.file('rights-input.json', { form_id: 'SYNTH-FORM-A', label: 'Compass jig', buyer_task: 'Mark drill points' });
   const section = { status: 'needs_verification', summary: 'Synthetic review needs source confirmation.',
     prescreen_completed: true, registry_unavailable: false,

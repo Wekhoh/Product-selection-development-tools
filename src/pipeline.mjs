@@ -26,6 +26,7 @@ import {
   resolveVerifiedFactoryKey,
   computePackagingRedesignShortlist2027,
   computeMatchedPeerMedianPackage,
+  computeIntraBandFeeCliffOffers2027,
   isStructuredHeadhaulSpec,
   computeHeadhaulWithA4Rules,
   bindSourcingQuotePricingInputs,
@@ -52,7 +53,7 @@ import {
   tightenClusterBands,
 } from './price-band.mjs';
 import { scoreBatch } from './scoring.mjs';
-import { evaluationSpecification, hasProvenRightsConflictOnCurrentSpec } from './candidate-specification.mjs';
+import { evaluationSpecification, hasProvenRightsConflictOnCurrentSpec, scoredEvaluationPeriods } from './candidate-specification.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
 import { prepareDiscovery, attachDiscovery, attachStoreDiscoveryProvenance } from './discovery.mjs';
@@ -109,7 +110,7 @@ const PRICE_WATCH_REASONS = [
 ];
 const FORWARD_FEE_INPUTS = [
   'pkg', 'fx_cny_per_usd', 'order_units', 'refund_fraction', 'physical_return_fraction',
-  'fee_category', 'return_threshold', 'referral_terms', 'headhaul_usd', 'headhaul',
+  'fee_category', 'return_threshold', 'referral_terms', 'referral_schedule', 'headhaul_usd', 'headhaul',
   'headhaul_rate_cny_per_kg', 'headhaul_destination_scope', 'steady_state_replenishment',
   'collection_rate', 'other_applicable_usd', 'other_payee', 'sales_window',
   'storage_window', 'inbound_window', 'average_inventory_days', 'placement_usd',
@@ -1177,12 +1178,11 @@ export function runGate1AForForm(store, {
   if (profile_revision !== undefined && profile_revision !== null && (!Number.isInteger(profile_revision) || profile_revision < 59)) {
     throw new TypeError(`runGate1AForForm: profile_revision ${profile_revision} (< 59) is retired; use archive/r50-r58-frozen-replay-20261125 for historical replay.`);
   }
-  const isR59Gate1ADefault = true;
   const gate0 = evaluateGate0CategoryBoundary(gate0Input, {
     ...(gate0_options ?? {}),
     profile_revision: profile_revision ?? 59,
   });
-  const enforceRedOceanHardBlock = gate0_options?.enforce_red_ocean_skip === true || !isR59Gate1ADefault;
+  const enforceRedOceanHardBlock = gate0_options?.enforce_red_ocean_skip === true;
   if (permanentBan === 'children_product' || gate0.hard_exclusion === true || (gate0.passed === false && enforceRedOceanHardBlock)) {
     const payload = {
       ...baseMeta,
@@ -1207,23 +1207,21 @@ export function runGate1AForForm(store, {
   }
 
   // Stage-1 price-band guardrail check when peer listings or analysis are provided.
-  const defaultStrictMature = isR59Gate1ADefault;
-  if (defaultStrictMature && (price_band_analysis?.options?.strict_mature_only === false ||
-    (!Array.isArray(price_band_analysis?.mainstream_pool) && price_band_analysis?.strict_mature_only === false))) {
+  if (price_band_analysis?.options?.strict_mature_only === false ||
+    (!Array.isArray(price_band_analysis?.mainstream_pool) && price_band_analysis?.strict_mature_only === false)) {
     throw new TypeError('Cannot disable strict_mature_only under Revision 59.');
   }
   const requestedSpiralMaxAge = price_band_analysis?.options?.spiral_max_age_days ?? price_band_analysis?.spiral_max_age_days;
-  if (defaultStrictMature && requestedSpiralMaxAge !== undefined && (!finite(requestedSpiralMaxAge) || requestedSpiralMaxAge < 90)) {
+  if (requestedSpiralMaxAge !== undefined && (!finite(requestedSpiralMaxAge) || requestedSpiralMaxAge < 90)) {
     throw new TypeError('Revision 59 requires spiral_max_age_days >= 90 (3 months) for newcomer separation.');
   }
+  const spiralMaxAgeDays = requestedSpiralMaxAge ?? 90;
   const effectiveBandOptions = {
     ...(price_band_analysis?.options ?? {}),
     ...(profile_revision !== undefined ? { profile_revision } : {}),
-    ...(defaultStrictMature ? {
-      strict_mature_only: true,
-      spiral_max_age_days: Math.max(90, finite(requestedSpiralMaxAge) ? requestedSpiralMaxAge : 90),
-      require_keepa_steady_evidence: price_band_analysis?.options?.require_keepa_steady_evidence ?? true,
-    } : {}),
+    strict_mature_only: true,
+    spiral_max_age_days: spiralMaxAgeDays,
+    require_keepa_steady_evidence: price_band_analysis?.options?.require_keepa_steady_evidence ?? true,
   };
   let resolvedPriceBand = null;
   let resolvedClusterBands = cluster_bands ?? null;
@@ -1233,15 +1231,13 @@ export function runGate1AForForm(store, {
       : (Array.isArray(price_band_analysis.listings)
         ? analyzeMainstreamPriceBand(price_band_analysis.listings, effectiveBandOptions)
         : price_band_analysis);
-    if (defaultStrictMature &&
-        effectiveBandOptions.require_keepa_steady_evidence !== false &&
+    if (effectiveBandOptions.require_keepa_steady_evidence !== false &&
         resolvedPriceBand &&
         typeof resolvedPriceBand === 'object' &&
         !Array.isArray(price_band_analysis) &&
         !Array.isArray(price_band_analysis.listings) &&
         Array.isArray(resolvedPriceBand.mainstream_pool) &&
         resolvedPriceBand.all_under_90d_blue_ocean !== true) {
-      const preCutoff = Math.max(90, finite(requestedSpiralMaxAge) ? requestedSpiralMaxAge : 90);
       const vetCutoff = finite(resolvedPriceBand?.mature_regular_band?.veteran_cutoff_days)
         ? resolvedPriceBand.mature_regular_band.veteran_cutoff_days
         : 365;
@@ -1254,7 +1250,7 @@ export function runGate1AForForm(store, {
         facts.has_timestamps === true &&
         facts.keepa_90d_steady === true &&
         finite(facts.window_90d?.calendar_span_days) &&
-        facts.window_90d.calendar_span_days >= preCutoff,
+        facts.window_90d.calendar_span_days >= spiralMaxAgeDays,
       );
       const hasDatedKeepaSeries = r => Boolean(
         (r?.keepa_trend?.series && Array.isArray(r?.keepa_trend?.ts) && r.keepa_trend.ts.length >= 2) ||
@@ -1271,12 +1267,12 @@ export function runGate1AForForm(store, {
         return false;
       };
       const unverifiedInMainstream = resolvedPriceBand.mainstream_pool.filter(
-        r => r && (r.age_days === null || r.age_days === undefined || r.age_days > preCutoff) && !isPrecomputedRowKeepaSteady(r),
+        r => r && (r.age_days === null || r.age_days === undefined || r.age_days > spiralMaxAgeDays) && !isPrecomputedRowKeepaSteady(r),
       );
       if (unverifiedInMainstream.length > 0) {
         const cloned = structuredClone(resolvedPriceBand);
         const keptPool = cloned.mainstream_pool.filter(
-          r => !(r && (r.age_days === null || r.age_days === undefined || r.age_days > preCutoff) && !isPrecomputedRowKeepaSteady(r)),
+          r => !(r && (r.age_days === null || r.age_days === undefined || r.age_days > spiralMaxAgeDays) && !isPrecomputedRowKeepaSteady(r)),
         );
         cloned.mainstream_pool = keptPool;
         cloned.mainstream_count = keptPool.length;
@@ -1310,7 +1306,9 @@ export function runGate1AForForm(store, {
               hasDatedKeepaSeries(r);
             let synthesizedFacts = null;
             if (!alreadyHasDatedInput && r.keepa_dated_90d_verified === true) {
-              const spanDays = Math.max(preCutoff, finite(r.keepa_90d_span_days) ? Math.trunc(r.keepa_90d_span_days) : preCutoff);
+              const spanDays = finite(r.keepa_90d_span_days)
+                ? Math.max(spiralMaxAgeDays, Math.trunc(r.keepa_90d_span_days))
+                : spiralMaxAgeDays;
               const refPrice = (finite(r.keepa_steady_reference?.price_usd) && r.keepa_steady_reference.price_usd > 0)
                 ? r.keepa_steady_reference.price_usd
                 : r.net_price_usd;
@@ -1354,17 +1352,8 @@ export function runGate1AForForm(store, {
     }
   }
 
-  const strictMatureMode = Boolean(
-    effectiveBandOptions.strict_mature_only === true ||
-    resolvedPriceBand?.strict_mature_only === true,
-  );
   const effectiveAsOfDate = price_band_analysis?.options?.as_of_date ?? price_band_analysis?.options?.observation_date ?? new Date().toISOString().slice(0, 10);
-  const spiralMaxAgeDays = defaultStrictMature
-    ? Math.max(90, finite(requestedSpiralMaxAge) ? requestedSpiralMaxAge : 90)
-    : (finite(requestedSpiralMaxAge) ? requestedSpiralMaxAge : 120);
-  const regularBand = strictMatureMode
-    ? (resolvedPriceBand?.mature_regular_band ?? null)
-    : (resolvedPriceBand?.regular_band_reference ?? resolvedPriceBand?.band ?? null);
+  const regularBand = resolvedPriceBand?.mature_regular_band ?? null;
   if (regularBand) baseMeta.regular_band_reference = regularBand;
   const isAllUnder90dBlueOcean = Boolean(
     resolvedPriceBand?.all_under_90d_blue_ocean === true ||
@@ -1385,19 +1374,18 @@ export function runGate1AForForm(store, {
       baseMeta.sample_warning_tag = peerPackageCalibration.sample_warning_tag;
     }
   }
-  const isR59Gate1A = (profile_revision ?? 59) >= 59;
   const promoRowsByAsin = new Map(
     (Array.isArray(resolvedPriceBand?.spiral_watch) ? resolvedPriceBand.spiral_watch : [])
       .map(row => [row.asin, row]),
   );
-  const mainstreamAsinsR59 = isR59Gate1A && Array.isArray(resolvedPriceBand?.mainstream_pool)
+  const mainstreamAsins = Array.isArray(resolvedPriceBand?.mainstream_pool)
     ? new Set(resolvedPriceBand.mainstream_pool.map(r => String(r?.asin || '').trim().toUpperCase()).filter(Boolean))
     : null;
-  const outOfBandPeersR59 = isR59Gate1A && Array.isArray(resolvedPriceBand?.observed_out_of_band_peers)
+  const outOfBandPeers = Array.isArray(resolvedPriceBand?.observed_out_of_band_peers)
     ? resolvedPriceBand.observed_out_of_band_peers
     : [];
-  const outOfBandByAsinR59 = new Map(
-    outOfBandPeersR59
+  const outOfBandByAsin = new Map(
+    outOfBandPeers
       .filter(r => nonemptyStr(r?.asin))
       .map(r => [r.asin.trim().toUpperCase(), r]),
   );
@@ -1417,9 +1405,9 @@ export function runGate1AForForm(store, {
       ...(peerPackageCalibration && (!rawSc.pkg || rawSc.use_peer_median_pkg === true)
         ? { pkg: peerPackageCalibration.median_pkg }
         : {}),
-      ...(isR59Gate1A && rawSc.sales_window === undefined ? { sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW } : {}),
-      ...(isR59Gate1A && rawSc.storage_window === undefined ? { storage_window: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW } : {}),
-      ...(isR59Gate1A && rawSc.inbound_window === undefined ? { inbound_window: FBA_2027_DEFAULT_INBOUND_WINDOW } : {}),
+      ...(rawSc.sales_window === undefined ? { sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW } : {}),
+      ...(rawSc.storage_window === undefined ? { storage_window: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW } : {}),
+      ...(rawSc.inbound_window === undefined ? { inbound_window: FBA_2027_DEFAULT_INBOUND_WINDOW } : {}),
       ...(rawSc.profile_revision === undefined ? { profile_revision } : {}),
     };
     resolvedInputScenarios.push(sc);
@@ -1433,24 +1421,22 @@ export function runGate1AForForm(store, {
     const priceBelowFloor = finite(price) && price < minimum_price_usd;
     const scAsinUpper = nonemptyStr(sc.asin) ? sc.asin.trim().toUpperCase() : null;
     const promoPeer = scAsinUpper ? promoRowsByAsin.get(scAsinUpper) : null;
-    const outOfBandPeer = scAsinUpper && (!mainstreamAsinsR59 || !mainstreamAsinsR59.has(scAsinUpper))
-      ? outOfBandByAsinR59.get(scAsinUpper) ?? null
+    const outOfBandPeer = scAsinUpper && (!mainstreamAsins || !mainstreamAsins.has(scAsinUpper))
+      ? outOfBandByAsin.get(scAsinUpper) ?? null
       : null;
-    const matchedMainstreamPeerR59 = scAsinUpper && Array.isArray(resolvedPriceBand?.mainstream_pool)
+    const matchedMainstreamPeer = scAsinUpper && Array.isArray(resolvedPriceBand?.mainstream_pool)
       ? resolvedPriceBand.mainstream_pool.find(r => String(r?.asin || '').trim().toUpperCase() === scAsinUpper) ?? null
       : null;
-    const mainstreamAsinPriceMismatchR59 = Boolean(
-      isR59Gate1A &&
-      matchedMainstreamPeerR59 &&
+    const mainstreamAsinPriceMismatch = Boolean(
+      matchedMainstreamPeer &&
       finite(price) &&
-      finite(matchedMainstreamPeerR59.net_price_usd) &&
-      Math.abs(price - matchedMainstreamPeerR59.net_price_usd) > PARITY_TOLERANCE_USD,
+      finite(matchedMainstreamPeer.net_price_usd) &&
+      Math.abs(price - matchedMainstreamPeer.net_price_usd) > PARITY_TOLERANCE_USD,
     );
-    const trueOutOfBandPeersR59 = isR59Gate1A
-      ? outOfBandPeersR59.filter(o => !mainstreamAsinsR59 || !mainstreamAsinsR59.has(String(o?.asin || '').trim().toUpperCase()))
-      : [];
-    const matchesInBandMainstreamPriceR59 = Boolean(
-      isR59Gate1A &&
+    const trueOutOfBandPeers = outOfBandPeers.filter(
+      peer => !mainstreamAsins || !mainstreamAsins.has(String(peer?.asin || '').trim().toUpperCase()),
+    );
+    const matchesInBandMainstreamPrice = Boolean(
       finite(price) &&
       (
         resolvedPriceBand?.mainstream_pool?.some(m =>
@@ -1460,12 +1446,11 @@ export function runGate1AForForm(store, {
       ),
     );
     const matchesOnlyOutOfBandPrice = Boolean(
-      isR59Gate1A &&
       !scAsinUpper &&
       finite(price) &&
-      !matchesInBandMainstreamPriceR59 &&
+      !matchesInBandMainstreamPrice &&
       (
-        trueOutOfBandPeersR59.some(o =>
+        trueOutOfBandPeers.some(o =>
           (finite(o?.net_price_usd) && Math.abs(price - o.net_price_usd) <= PARITY_TOLERANCE_USD) ||
           (finite(o?.original_price_usd) && Math.abs(price - o.original_price_usd) <= PARITY_TOLERANCE_USD),
         ) ||
@@ -1480,13 +1465,10 @@ export function runGate1AForForm(store, {
     );
     const outOfBandWatchReason = outOfBandPeer
       ? (PRICE_WATCH_REASONS.includes(outOfBandPeer.reason_code) ? outOfBandPeer.reason_code : 'out_of_primary_band_observation_only')
-      : ((matchesOnlyOutOfBandPrice || mainstreamAsinPriceMismatchR59) ? 'out_of_primary_band_observation_only' : null);
+      : ((matchesOnlyOutOfBandPrice || mainstreamAsinPriceMismatch) ? 'out_of_primary_band_observation_only' : null);
     const scAgeDays = resolveAgeDays(sc, effectiveAsOfDate);
-    const isYoungNewcomerScenario = isR59Gate1A
-      ? ((scAgeDays !== null && scAgeDays <= spiralMaxAgeDays) ||
-        Boolean(promoPeer?.age_days !== null && promoPeer?.age_days !== undefined && promoPeer.age_days <= spiralMaxAgeDays))
-      : ((scAgeDays !== null && scAgeDays < spiralMaxAgeDays) ||
-        Boolean(promoPeer?.age_days !== null && promoPeer?.age_days !== undefined && promoPeer.age_days < spiralMaxAgeDays));
+    const isYoungNewcomerScenario = (scAgeDays !== null && scAgeDays <= spiralMaxAgeDays) ||
+      (promoPeer?.age_days != null && promoPeer.age_days <= spiralMaxAgeDays);
     const scSeedMergedUnverified = Boolean(
       (sc.old_reviews_predate_launch === true || sc.seed_merged_reviews === true) &&
       sc.current_form_sustained_regular_price_verified !== true,
@@ -1495,7 +1477,7 @@ export function runGate1AForForm(store, {
       Math.abs(price - promoPeer.net_price_usd) <= PARITY_TOLERANCE_USD
       ? PRICE_WATCH_REASONS.find(reason =>
         promoPeer.watch_reasons.includes(reason) &&
-        !(isR59Gate1A && isAllUnder90dBlueOcean && reason === 'newcomer_le_90d_launch_ref'),
+        !(isAllUnder90dBlueOcean && reason === 'newcomer_le_90d_launch_ref'),
       ) ?? null
       : null;
     const isConfirmedMainstreamPeer = Boolean(
@@ -1505,21 +1487,20 @@ export function runGate1AForForm(store, {
         r => String(r?.asin || '').trim().toUpperCase() === scAsinUpper && r?.age_days !== null && r?.age_days !== undefined,
       ),
     );
-    const strictAgeWatchReason = strictMatureMode
-      ? (scSeedMergedUnverified
-        ? 'seed_merged_unverified_regular_price'
-        : (isYoungNewcomerScenario && !(isR59Gate1A && isAllUnder90dBlueOcean)
-          ? 'young_newcomer_launch_band_only'
-          : (hasAgeContextForScenarios && scAgeDays === null && !promoPeer && !isConfirmedMainstreamPeer ? 'unknown_age_excluded_from_mature_band' : null)))
-      : (scSeedMergedUnverified ? 'seed_merged_unverified_regular_price' : null);
+    let strictAgeWatchReason = null;
+    if (scSeedMergedUnverified) {
+      strictAgeWatchReason = 'seed_merged_unverified_regular_price';
+    } else if (isYoungNewcomerScenario && !isAllUnder90dBlueOcean) {
+      strictAgeWatchReason = 'young_newcomer_launch_band_only';
+    } else if (hasAgeContextForScenarios && scAgeDays === null && !promoPeer && !isConfirmedMainstreamPeer) {
+      strictAgeWatchReason = 'unknown_age_excluded_from_mature_band';
+    }
     const priceWatchReason = PRICE_WATCH_REASONS.find(reason => sc[reason] === true || sc.price_basis === reason) ??
       (resolveHolidayPromoReference(sc, price, effectiveBandOptions)
         ? HOLIDAY_PROMO_REASON
         : (peerWatchReason ?? outOfBandWatchReason ?? strictAgeWatchReason));
 
-    const costInputs = disallow_pre1688_cost_guess_kill
-      ? { ...sc, margin_floor: 0.30, min_landed_domestic_usd: null, domestic_freight_usd: null }
-      : sc;
+    const costInputs = { ...sc, margin_floor: 0.30, min_landed_domestic_usd: null, domestic_freight_usd: null };
     const est = estimateGate1A2027(costInputs);
     const cliff = !priceWatchReason && finite(price) && price > 50.00 && price <= 51.50
       ? evaluatePriceCliff2027(costInputs, { landed_domestic_usd: costInputs.min_landed_domestic_usd ?? null })
@@ -1570,7 +1551,7 @@ export function runGate1AForForm(store, {
   const floorCheckScenarios = regularScenarios.length > 0
     ? regularScenarios
     : scenarioResults.filter(s => s.price_below_floor && MISSING_KEEPA_ONLY_REASONS.has(s.price_basis));
-  const hasUnverifiedAboveFloorPeer = outOfBandPeersR59.some(
+  const hasUnverifiedAboveFloorPeer = outOfBandPeers.some(
     p => MISSING_KEEPA_ONLY_REASONS.has(p?.reason_code) && finite(p?.net_price_usd) && p.net_price_usd >= minimum_price_usd,
   );
   const onlyYoungNewcomersObserved = resolvedPriceBand?.all_young_niche === true ||
@@ -1738,8 +1719,8 @@ export async function runGate1BForForm(store, {
   if (profile_revision !== undefined && profile_revision !== null && (!Number.isInteger(profile_revision) || profile_revision < 59)) {
     throw new TypeError(`runGate1BForForm: profile_revision ${profile_revision} (< 59) is retired; use archive/r50-r58-frozen-replay-20261125 for historical replay.`);
   }
-  const isR59 = true;
-  if (isR59 && require_ui_readback === false) {
+  const effectiveProfileRevision = profile_revision ?? 59;
+  if (require_ui_readback === false) {
     throw new TypeError('Cannot disable require_ui_readback under Revision 59.');
   }
 
@@ -1755,20 +1736,19 @@ export async function runGate1BForForm(store, {
     const op = deriveOrderPlanFromPersistedQuote(q);
     return op?.manual_owner_entry === true || q.manual_owner_entry === true;
   };
-  const suppliedListForRetry = Array.isArray(existing_quotes) && existing_quotes.length > 0
+  const suppliedQuotes = Array.isArray(existing_quotes) && existing_quotes.length > 0
     ? existing_quotes
     : (existing_quote && typeof existing_quote === 'object' ? [existing_quote] : []);
   const hasManualOwnerQuoteForCurrentSpec =
     manual_owner_entry === true ||
-    suppliedListForRetry.some(cand => {
+    suppliedQuotes.some(cand => {
       if (!cand || typeof cand !== 'object') return false;
       const stored = nonemptyStr(cand.quote_id) ? store.getQuoteById(cand.quote_id) : null;
       return stored ? isManualOwnerQuoteRow(stored) : false;
     }) ||
     store.getQuotesForForm(form_id).some(isManualOwnerQuoteRow);
 
-  const canRetrySecondFactoryR59 = isR59 &&
-    form.lifecycle_status === 'gate1b_rejected' &&
+  const canRetrySecondFactoryR59 = form.lifecycle_status === 'gate1b_rejected' &&
     !hasProvenRightsConflictOnCurrentSpec(form) &&
     (() => {
       try {
@@ -1799,17 +1779,14 @@ export async function runGate1BForForm(store, {
   const expectedSpecVersion = form.spec_version;
   // NEVER trust an unpersisted caller-supplied quote object; ALWAYS re-load by quote_id from the owning store!
   const persistedQuotes = [];
-  const suppliedList = Array.isArray(existing_quotes) && existing_quotes.length > 0
-    ? existing_quotes
-    : (existing_quote && typeof existing_quote === 'object' ? [existing_quote] : []);
-  for (const candQ of suppliedList) {
+  for (const candQ of suppliedQuotes) {
     if (!candQ || typeof candQ !== 'object') continue;
     const stored = nonemptyStr(candQ.quote_id) ? store.getQuoteById(candQ.quote_id) : null;
     if (stored && isQuoteUsableForForm(stored, form, as_of_date)) {
       if (!persistedQuotes.some(q => q.quote_id === stored.quote_id)) {
         persistedQuotes.push(stored);
       }
-    } else if (suppliedList.length === 1 && typeof sourcing_executor !== 'function') {
+    } else if (suppliedQuotes.length === 1 && typeof sourcing_executor !== 'function') {
       const g1bRes = {
         status: 'gate1b_pending',
         reason: stored
@@ -1820,10 +1797,8 @@ export async function runGate1BForForm(store, {
       return { form_id, ...g1bRes, proceed_to_gate2_3: false };
     }
   }
-  // Under r59 (or whenever multiple verified quotes exist on the current spec_version),
-  // NEVER allow callers to cherry-pick only the winning quote while ignoring other persisted usable quotes!
-  // However, if `sourcing_executor` is supplied without explicit `suppliedList`, let `sourcing_executor` record
-  // the new factory quote first before reloading active non-superseded quotes!
+  // Evaluate all usable quotes for the current specification. When another factory is needed,
+  // let the sourcing executor record its quote before reloading the active quotes.
   let prevG1bOnCurrentSpec = null;
   if (form.gate1b_result_json) {
     try {
@@ -1842,7 +1817,7 @@ export async function runGate1BForForm(store, {
   );
   const existingDistinctFactoryCount = new Set(existingNonPromoSpecRows.map(resolveVerifiedFactoryKey).filter(Boolean)).size;
   const allUsableStoreQuotes = store.getQuotesForForm(form_id).filter(q => isQuoteUsableForForm(q, form, as_of_date));
-  const shouldReuseWithoutNewSourcing = isR59 && allUsableStoreQuotes.length > 0 && (
+  const shouldReuseWithoutNewSourcing = allUsableStoreQuotes.length > 0 && (
     persistedQuotes.length > 0 ||
     typeof sourcing_executor !== 'function' ||
     (manual_owner_entry !== true && (
@@ -1871,6 +1846,47 @@ export async function runGate1BForForm(store, {
       proceed_to_gate2_3: false,
     };
   };
+
+  const declaredFeesById = new Map((gate1aRecord?.forward_pricing_scenarios ?? [])
+    .filter(scenario => nonemptyStr(scenario?.id))
+    .map(scenario => [scenario.id.trim(), scenario.fee_inputs]));
+  function* evaluateCliffOffers(input, quote, declaration, band, forwardPrices = []) {
+    const fees = declaredFeesById.get(declaration?.id);
+    const fee_category = input.fee_category ?? fees?.fee_category;
+    const offers = computeIntraBandFeeCliffOffers2027({
+      ...input, ...band, fee_category, referral_schedule: input.referral_schedule ?? fees?.referral_schedule,
+    }, { additionalPayablePrices: forwardPrices, includePrimeOnlyListPrice: true });
+    const observed = resolveEffectivePricing(input);
+    const feeInput = {
+      pkg: quote.pkg ?? input.pkg,
+      fee_category,
+      ongoing_coupon_usd: input.ongoing_coupon_usd,
+      ongoing_coupon_pct: input.ongoing_coupon_pct,
+      has_prime_discount: input.prime_exclusive_discount_usd > 0 || input.prime_exclusive_discount_pct > 0,
+      sales_window: input.fee_context?.sales ?? input.sales_window,
+      is_apparel: input.is_apparel_or_shoes,
+      is_dangerous_goods: input.is_dangerous_goods,
+      is_sipp: input.is_sipp ?? quote.pkg?.is_sipp ?? input.pkg?.is_sipp ?? fees?.is_sipp,
+      requires_amazon_packaging: [
+        quote.requires_amazon_packaging, quote.pkg?.requires_amazon_packaging,
+        input.requires_amazon_packaging, input.pkg?.requires_amazon_packaging,
+        fees?.requires_amazon_packaging, fees?.pkg?.requires_amazon_packaging, declaration?.requires_amazon_packaging,
+      ].find(value => value !== undefined),
+    };
+    const lookupFee = (input.allow_bulky_2027 ?? fees?.allow_bulky_2027) === false
+      ? lookupFulfillmentFee2027 : lookupBulkyFulfillmentFee2027;
+    for (const offer of offers) {
+      const { price_usd, list_price_usd } = offer;
+      if (price_usd === observed.net_effective_price_usd && (list_price_usd ?? price_usd) === observed.list_price_usd) continue;
+      const fee = lookupFee({ ...feeInput, ...offer });
+      if (fee.status !== 'verified') continue;
+      const screen = evaluateEarlyScreen({
+        ...input, price_usd, list_price_usd, net_effective_price_usd: price_usd,
+        promo_basis_already_net: true, fulfillment_usd: fee.total_usd,
+      }, { profileRevision: effectiveProfileRevision });
+      yield { price_usd, screen };
+    }
+  }
 
   if (!persistedQuote) {
     const queue = store.getQueueState('gate1b_1688_queue');
@@ -2075,7 +2091,7 @@ export async function runGate1BForForm(store, {
 
     const maxFactoriesToCheck = BUSINESS_THRESHOLDS.max_1688_factories_to_check;
     const doesQuoteClearEntireInterval = (candQuote) => {
-      if (!isR59 || typeof early_screen_builder !== 'function' || gate1aRecord.forward_price_discovery_only === true) {
+      if (typeof early_screen_builder !== 'function' || gate1aRecord.forward_price_discovery_only === true) {
         return false;
       }
       if (!candQuote || candQuote.ui_readback_verified !== true) return false;
@@ -2092,41 +2108,18 @@ export async function runGate1BForForm(store, {
         if (!bind.valid || bind.missingDeclared.length > 0) return false;
         const qBinds = qScens.map(raw => bindSourcingQuotePricingInputs(candQuote, raw));
         if (qBinds.some(b => Boolean(b.issue))) return false;
-        const evalRev = Math.max(59, Number.isInteger(profile_revision) ? profile_revision : 59);
-        const evs = qScens.map((raw, idx) => {
-          const authIn = applyAuthoritativeQuoteToScreenInput(raw, candQuote, plan, qBinds[idx], evalRev);
-          return evaluateEarlyScreen(authIn, { profileRevision: evalRev });
-        });
+        const inputs = qScens.map((raw, idx) =>
+          applyAuthoritativeQuoteToScreenInput(raw, candQuote, plan, qBinds[idx], effectiveProfileRevision));
+        const evs = inputs.map(input => evaluateEarlyScreen(input, { profileRevision: effectiveProfileRevision }));
         if (!evs.every(e => e.gate_status === 'pass' || e.gate_status === 'economic_pass_rights_unsearched')) {
           return false;
         }
-        // Also ensure no interior $10/$50 cliff drops below 30% between min and max evaluated price.
+        // A factory clears the interval only if every observed offer also clears its fee cliffs.
         const prices = qScens.map(resolveScenarioEffectivePrice).filter(finite);
-        const minP = prices.length > 0 ? Math.min(...prices) : null;
-        const maxP = prices.length > 0 ? Math.max(...prices) : null;
-        if (minP !== null && maxP !== null && maxP > minP + 1e-9) {
-          for (const cliffP of [9.99, 10.00, 49.99, 50.00, 50.01]) {
-            if (cliffP <= minP + 1e-9 || cliffP >= maxP - 1e-9) continue;
-            const baseRaw = qScens[0];
-            const qBind0 = qBinds[0];
-            const ful = lookupBulkyFulfillmentFee2027({
-              pkg: candQuote.pkg ?? baseRaw.pkg,
-              price_usd: cliffP,
-              sales_window: baseRaw.fee_context?.sales ?? baseRaw.sales_window,
-              is_apparel: baseRaw.is_apparel_or_shoes,
-              is_dangerous_goods: baseRaw.is_dangerous_goods,
-              is_sipp: baseRaw.is_sipp ?? candQuote.pkg?.is_sipp,
-            });
-            if (ful.status !== 'verified') continue;
-            const cliffIn = applyAuthoritativeQuoteToScreenInput(
-              { ...structuredClone(baseRaw), price_usd: cliffP, fulfillment_usd: ful.total_usd },
-              candQuote,
-              plan,
-              qBind0,
-              evalRev,
-            );
-            const cliffEv = evaluateEarlyScreen(cliffIn, { profileRevision: evalRev });
-            if (cliffEv.gate_status === 'fail') return false;
+        const band = { low_usd: Math.min(...prices), high_usd: Math.max(...prices) };
+        for (const [idx, input] of inputs.entries()) {
+          for (const { screen } of evaluateCliffOffers(input, candQuote, bind.matches[idx], band)) {
+            if (screen.gate_status === 'fail') return false;
           }
         }
         return true;
@@ -2224,7 +2217,6 @@ export async function runGate1BForForm(store, {
     // while `maxFactoriesToCheck * 4` prevents runaway loops from a broken executor.
     const maxSourcingLoopAttempts = maxFactoriesToCheck * 4;
     while (
-      isR59 &&
       !seqRes.clearedInterval &&
       sourcingOutcome.has_more_factories === true &&
       seenVerifiedFactories.size < maxFactoriesToCheck &&
@@ -2307,20 +2299,18 @@ export async function runGate1BForForm(store, {
 
   const staleBeforePricing = staleGate1AScenarios();
   if (staleBeforePricing) return staleBeforePricing;
-  if (isR59) {
-    const latestFormForQuotes = store.getCandidateForm(form_id);
-    const allCurrentUsableQuotes = store.getQuotesForForm(form_id).filter(
-      q => isQuoteUsableForForm(q, latestFormForQuotes, as_of_date),
-    );
-    for (const sq of allCurrentUsableQuotes) {
-      if (!persistedQuotes.some(q => q.quote_id === sq.quote_id)) {
-        persistedQuotes.push(sq);
-      }
+  const latestFormForQuotes = store.getCandidateForm(form_id);
+  const allCurrentUsableQuotes = store.getQuotesForForm(form_id).filter(
+    q => isQuoteUsableForForm(q, latestFormForQuotes, as_of_date),
+  );
+  for (const sq of allCurrentUsableQuotes) {
+    if (!persistedQuotes.some(q => q.quote_id === sq.quote_id)) {
+      persistedQuotes.push(sq);
     }
   }
   const quotesToEvaluate = persistedQuotes.length > 0 ? persistedQuotes : [persistedQuote];
-  if (isR59 && quotesToEvaluate.some(q => q.ui_readback_verified !== true)) {
-    const missingUiQids = quotesToEvaluate.filter(q => q.ui_readback_verified !== true).map(q => q.quote_id);
+  const missingUiQids = quotesToEvaluate.filter(q => q.ui_readback_verified !== true).map(q => q.quote_id);
+  if (missingUiQids.length > 0) {
     const g1bRes = {
       status: 'gate1b_pending',
       quote_id: persistedQuote.quote_id,
@@ -2363,12 +2353,12 @@ export async function runGate1BForForm(store, {
 
   const evaluations = [];
   const rawScenarios = [];
+  const cliffInputs = [];
   const matchedDeclList = [];
   const scenarioQuoteIds = [];
   const missingDeclaredIdsSet = new Set();
   const passingQuoteIds = [];
   const failingQuoteIds = [];
-  const effectiveRevForEval = Math.max(59, Number.isInteger(profile_revision) ? profile_revision : 59);
 
   for (const activeQuote of quotesToEvaluate) {
     const activePlan = deriveOrderPlanFromPersistedQuote(activeQuote);
@@ -2447,8 +2437,9 @@ export async function runGate1BForForm(store, {
       };
     });
     const qEvaluations = qEnrichedScenarios.map((raw, i) => {
-      const authoritativeInput = applyAuthoritativeQuoteToScreenInput(raw, activeQuote, activePlan, qQuoteBindings[i], effectiveRevForEval);
-      return evaluateEarlyScreen(authoritativeInput, { profileRevision: effectiveRevForEval, includeCostLedger: true });
+      const authoritativeInput = applyAuthoritativeQuoteToScreenInput(raw, activeQuote, activePlan, qQuoteBindings[i], effectiveProfileRevision);
+      cliffInputs.push({ input: authoritativeInput, quote: activeQuote, declaration: qBinding.matches[i] });
+      return evaluateEarlyScreen(authoritativeInput, { profileRevision: effectiveProfileRevision, includeCostLedger: true });
     });
     if (qEvaluations.some(e => e.gate_status === 'pass' || e.gate_status === 'economic_pass_rights_unsearched')) {
       passingQuoteIds.push(activeQuote.quote_id);
@@ -2477,6 +2468,7 @@ export async function runGate1BForForm(store, {
   const anyFail = evaluations.some(e => e.gate_status === 'fail');
   const anyDeferred = evaluations.some(e => e.gate_status === 'deferred' || e.gate_status === 'defer');
 
+  const earlyScreen = evaluations.length === 1 ? evaluations[0] : evaluations;
   const missingDeclared = binding.missingDeclared;
   const evaluatedScenarioSummary = evaluations.map((ev, idx) => ({
     id: quotesToEvaluate.length > 1
@@ -2503,7 +2495,7 @@ export async function runGate1BForForm(store, {
       ...g1bRes,
       quote: persistedQuote,
       order_plan: orderPlan,
-      early_screen: evaluations.length === 1 ? evaluations[0] : evaluations,
+      early_screen: earlyScreen,
       proceed_to_gate2_3: false,
     };
   }
@@ -2511,140 +2503,26 @@ export async function runGate1BForForm(store, {
   const evaluatedFinitePrices = evaluatedScenarioSummary.map(s => s.price_usd).filter(finite);
   const minEvaluatedPrice = evaluatedFinitePrices.length > 0 ? Math.min(...evaluatedFinitePrices) : null;
   const maxEvaluatedPrice = evaluatedFinitePrices.length > 0 ? Math.max(...evaluatedFinitePrices) : null;
-  const couponShiftedNetCliffCandidates = [];
-  for (const s of rawScenarios) {
-    const cUsd = finite(s?.ongoing_coupon_usd) && s.ongoing_coupon_usd > 0 ? s.ongoing_coupon_usd : 0;
-    const cPct = finite(s?.ongoing_coupon_pct) && s.ongoing_coupon_pct > 0 && s.ongoing_coupon_pct < 1 ? s.ongoing_coupon_pct : 0;
-    if (cUsd > 0 || cPct > 0) {
-      for (const listCliff of [9.99, 10.00, 49.99, 50.00, 50.01]) {
-        const netAtCliff = Number((listCliff * (1 - cPct) - cUsd).toFixed(2));
-        if (netAtCliff > 0) couponShiftedNetCliffCandidates.push(netAtCliff);
-      }
-    }
-  }
-  const interiorCliffProbePrices = !anyRightsHardFail && !anyDeferred && minEvaluatedPrice !== null && maxEvaluatedPrice !== null
-    ? [...new Set([
-        ...[9.99, 10.00, 49.99, 50.00, 50.01, ...couponShiftedNetCliffCandidates].filter(
-          c => c > minEvaluatedPrice + 1e-9 && c < maxEvaluatedPrice - 1e-9,
-        ),
-        ...(quotePricing.forward_pricing_by_quote ?? [quotePricing.forward_pricing])
-          .flatMap(fp => {
-            const srVerified = !fp?.quote_basis_issues?.length && Array.isArray(fp?.scenario_results)
-              ? fp.scenario_results.filter(sr => sr?.status === 'verified' && finite(sr.feasible_min_price_usd))
-              : [];
-            const candidates = [
-              fp?.status === 'verified' ? fp.feasible_min_price_usd : null,
-              ...srVerified.map(sr => sr.feasible_min_price_usd),
-            ];
-            if (
-              minEvaluatedPrice <= 50.00 + 1e-9 &&
-              maxEvaluatedPrice >= 50.00 - 1e-9 &&
-              candidates.some(p => finite(p) && p <= 50.00 + 1e-9)
-            ) {
-              candidates.push(50.00);
-            }
-            return candidates;
-          })
-          .filter(p => finite(p) && p >= minEvaluatedPrice - 1e-9 && p <= maxEvaluatedPrice + 1e-9),
-      ])]
-    : [];
-
   const interiorPassPrices = [];
   const interiorFailPrices = [];
   const interiorMargins = [];
-  if (interiorCliffProbePrices.length > 0 && rawScenarios.length > 0 && maxEvaluatedPrice > minEvaluatedPrice + 1e-9) {
-    const fwdById = new Map(
-      (gate1aRecord?.forward_pricing_scenarios ?? [])
-        .filter(s => nonemptyStr(s?.id))
-        .map(s => [s.id.trim(), s.fee_inputs ?? null]),
-    );
-    for (let idx = 0; idx < rawScenarios.length; idx++) {
-      const baseRaw = rawScenarios[idx];
-      const matchedDecl = matchedDeclList[idx] ?? null;
-      const declFeeInputs = matchedDecl?.id ? (fwdById.get(matchedDecl.id) ?? null) : null;
-      for (const pCliff of interiorCliffProbePrices) {
-        for (const activeQ of quotesToEvaluate) {
-          const activeP = deriveOrderPlanFromPersistedQuote(activeQ);
-          const qBind = bindSourcingQuotePricingInputs(activeQ, baseRaw);
-          if (qBind.issue) continue;
-          const effAllowBulky = baseRaw.allow_bulky_2027 ?? declFeeInputs?.allow_bulky_2027;
-          const effSipp = baseRaw.is_sipp ?? activeQ.pkg?.is_sipp ?? baseRaw.pkg?.is_sipp ?? declFeeInputs?.is_sipp;
-          const effRequiresPackaging = activeQ.requires_amazon_packaging !== undefined
-            ? activeQ.requires_amazon_packaging
-            : (activeQ.pkg?.requires_amazon_packaging !== undefined
-              ? activeQ.pkg.requires_amazon_packaging
-              : (baseRaw.requires_amazon_packaging !== undefined
-                ? baseRaw.requires_amazon_packaging
-                : (baseRaw.pkg?.requires_amazon_packaging !== undefined
-                  ? baseRaw.pkg.requires_amazon_packaging
-                  : (declFeeInputs?.requires_amazon_packaging !== undefined
-                    ? declFeeInputs.requires_amazon_packaging
-                    : (declFeeInputs?.pkg?.requires_amazon_packaging !== undefined
-                      ? declFeeInputs.pkg.requires_amazon_packaging
-                      : matchedDecl?.requires_amazon_packaging)))));
-          const cliffFul = effAllowBulky === false
-            ? lookupFulfillmentFee2027({
-              pkg: activeQ.pkg ?? baseRaw.pkg,
-              price_usd: pCliff,
-              sales_window: baseRaw.fee_context?.sales ?? baseRaw.sales_window,
-              is_apparel: baseRaw.is_apparel_or_shoes,
-              is_dangerous_goods: baseRaw.is_dangerous_goods,
-              is_sipp: effSipp,
-            })
-            : lookupBulkyFulfillmentFee2027({
-              pkg: activeQ.pkg ?? baseRaw.pkg,
-              price_usd: pCliff,
-              sales_window: baseRaw.fee_context?.sales ?? baseRaw.sales_window,
-              is_apparel: baseRaw.is_apparel_or_shoes,
-              is_dangerous_goods: baseRaw.is_dangerous_goods,
-              is_sipp: effSipp,
-              requires_amazon_packaging: effRequiresPackaging,
-            });
-          if (cliffFul.status !== 'verified') continue;
-          const cliffEvalRev = Math.max(59, Number.isInteger(profile_revision) ? profile_revision : 59);
-          const hasBaseCouponUsd = finite(baseRaw.ongoing_coupon_usd) && baseRaw.ongoing_coupon_usd > 0;
-          const hasBaseCouponPct = finite(baseRaw.ongoing_coupon_pct) && baseRaw.ongoing_coupon_pct > 0 && baseRaw.ongoing_coupon_pct < 1;
-          const cliffListPrice = hasBaseCouponUsd
-            ? Number((pCliff + baseRaw.ongoing_coupon_usd).toFixed(2))
-            : (hasBaseCouponPct ? Number((pCliff / (1 - baseRaw.ongoing_coupon_pct)).toFixed(2)) : undefined);
-          const cliffFulForEval = (cliffEvalRev >= 59 && cliffListPrice !== undefined)
-            ? (effAllowBulky === false
-              ? lookupFulfillmentFee2027({
-                pkg: activeQ.pkg ?? baseRaw.pkg,
-                price_usd: cliffListPrice,
-                sales_window: baseRaw.fee_context?.sales ?? baseRaw.sales_window,
-                is_apparel: baseRaw.is_apparel_or_shoes,
-                is_dangerous_goods: baseRaw.is_dangerous_goods,
-                is_sipp: effSipp,
-              })
-              : lookupBulkyFulfillmentFee2027({
-                pkg: activeQ.pkg ?? baseRaw.pkg,
-                price_usd: cliffListPrice,
-                sales_window: baseRaw.fee_context?.sales ?? baseRaw.sales_window,
-                is_apparel: baseRaw.is_apparel_or_shoes,
-                is_dangerous_goods: baseRaw.is_dangerous_goods,
-                is_sipp: effSipp,
-                requires_amazon_packaging: effRequiresPackaging,
-              }))
-            : cliffFul;
-          if (cliffFulForEval.status !== 'verified') continue;
-          const cliffInput = applyAuthoritativeQuoteToScreenInput({
-            ...structuredClone(baseRaw),
-            price_usd: pCliff,
-            list_price_usd: cliffListPrice,
-            net_effective_price_usd: cliffListPrice !== undefined ? pCliff : undefined,
-            ongoing_coupon_pct: hasBaseCouponPct ? baseRaw.ongoing_coupon_pct : undefined,
-            ongoing_coupon_usd: hasBaseCouponUsd ? baseRaw.ongoing_coupon_usd : undefined,
-            promo_basis_already_net: cliffListPrice !== undefined ? true : undefined,
-            fulfillment_usd: cliffFulForEval.total_usd,
-          }, activeQ, activeP, qBind, cliffEvalRev);
-          const cliffEv = evaluateEarlyScreen(cliffInput, { profileRevision: cliffEvalRev });
-          if (finite(cliffEv.ledger?.margin)) interiorMargins.push(cliffEv.ledger.margin);
-          if (cliffEv.gate_status === 'pass' || cliffEv.gate_status === 'economic_pass_rights_unsearched') {
-            if (!interiorPassPrices.includes(pCliff)) interiorPassPrices.push(pCliff);
-          } else if (cliffEv.gate_status === 'fail') {
-            if (!interiorFailPrices.includes(pCliff)) interiorFailPrices.push(pCliff);
-          }
+  if (!anyRightsHardFail && !anyDeferred && minEvaluatedPrice !== null && maxEvaluatedPrice !== null) {
+    const band = { low_usd: minEvaluatedPrice, high_usd: maxEvaluatedPrice };
+    const forwardPrices = (quotePricing.forward_pricing_by_quote ?? [quotePricing.forward_pricing]).flatMap(pricing => {
+      if (!pricing || pricing.quote_basis_issues?.length) return [];
+      const prices = (pricing.scenario_results ?? [])
+        .filter(scenario => scenario.status === 'verified')
+        .map(scenario => scenario.feasible_min_price_usd);
+      if (pricing.status === 'verified') prices.push(pricing.feasible_min_price_usd);
+      return prices.filter(finite);
+    });
+    for (const { input, quote, declaration } of cliffInputs) {
+      for (const { price_usd, screen } of evaluateCliffOffers(input, quote, declaration, band, forwardPrices)) {
+        if (finite(screen.ledger?.margin)) interiorMargins.push(screen.ledger.margin);
+        if (screen.gate_status === 'pass' || screen.gate_status === 'economic_pass_rights_unsearched') {
+          if (!interiorPassPrices.includes(price_usd)) interiorPassPrices.push(price_usd);
+        } else if (screen.gate_status === 'fail') {
+          if (!interiorFailPrices.includes(price_usd)) interiorFailPrices.push(price_usd);
         }
       }
     }
@@ -2678,7 +2556,7 @@ export async function runGate1BForForm(store, {
       };
       store.updateFormLifecycle(form_id, pending.status, { gate1b_result: pending, packaging_redesign_shortlist: null });
       return { form_id, ...pending, quote: persistedQuote, order_plan: orderPlan,
-        early_screen: evaluations.length === 1 ? evaluations[0] : evaluations, negotiation_shortlist: null, proceed_to_gate2_3: false };
+        early_screen: earlyScreen, negotiation_shortlist: null, proceed_to_gate2_3: false };
     }
     let bestPackagingRedesign = null;
     let maxTargetGoodsCnyFor30Pct = null;
@@ -2792,7 +2670,7 @@ export async function runGate1BForForm(store, {
       form_id, ...g1bRes,
       quote: persistedQuote,
       order_plan: orderPlan,
-      early_screen: evaluations.length === 1 ? evaluations[0] : evaluations,
+      early_screen: earlyScreen,
       negotiation_shortlist: null,
       packaging_redesign_shortlist: bestPackagingRedesign,
       proceed_to_gate2_3: false,
@@ -2815,7 +2693,7 @@ export async function runGate1BForForm(store, {
       ...quotePricing,
       quote: persistedQuote,
       order_plan: orderPlan,
-      early_screen: evaluations.length === 1 ? evaluations[0] : evaluations,
+      early_screen: earlyScreen,
       proceed_to_gate2_3: false,
     };
   }
@@ -2851,7 +2729,7 @@ export async function runGate1BForForm(store, {
       ...quotePricing,
       quote: persistedQuote,
       order_plan: orderPlan,
-      early_screen: evaluations.length === 1 ? evaluations[0] : evaluations,
+      early_screen: earlyScreen,
       proceed_to_gate2_3: true,
     };
   }
@@ -2918,7 +2796,7 @@ export async function runGate1BForForm(store, {
       quote: persistedQuote,
       quotes: quotesToEvaluate,
       order_plan: orderPlan,
-      early_screen: evaluations.length === 1 ? evaluations[0] : evaluations,
+      early_screen: earlyScreen,
       negotiation_shortlist: null,
       packaging_redesign_shortlist: null,
       proceed_to_gate2_3: canProceed,
@@ -2946,7 +2824,7 @@ export async function runGate1BForForm(store, {
     ...quotePricing,
     quote: persistedQuote,
     order_plan: orderPlan,
-    early_screen: evaluations.length === 1 ? evaluations[0] : evaluations,
+    early_screen: earlyScreen,
     proceed_to_gate2_3: false,
   };
 }
@@ -5308,15 +5186,7 @@ export async function runPhase2Batch(store, {
       const batchResultSha = sha256Hex(resultBytes);
       const htmlSha = sha256Hex(htmlBytes);
 
-      const periods = Array.isArray(scoredCand.operating_periods) && scoredCand.operating_periods.length > 0
-        ? scoredCand.operating_periods
-        : [{
-          id: 'annual',
-          queue: scoredCand.queue,
-          covered_weight: scoredCand.covered_weight,
-          supported_range: scoredCand.supported_range,
-          total_range: scoredCand.total_range,
-        }];
+      const periods = scoredEvaluationPeriods(scoredCand, formId);
 
       let persistedHtmlSha = htmlSha;
       let persistedEvidenceReview = attachedEvidenceReview;
@@ -5328,24 +5198,14 @@ export async function runPhase2Batch(store, {
           return;
         }
         const recheck = txCheck.form;
-        for (const p of periods) {
+        for (const { period_id, ...periodFields } of periods) {
           const evRec = store.recordEvaluation({
             form_id: formId,
-            period_id: p.id,
+            period_id,
             profile_revision: profile.revision,
             evidence_bundle_sha256: bundleHash,
             qualification,
-            sort_keys: {
-              queue: p.queue ?? scoredCand.queue,
-              total_range: p.total_range ?? null,
-              supported_range: p.supported_range ?? null,
-              covered_weight: p.covered_weight ?? 0,
-              candidate_id: formId,
-            },
-            queue_bucket: p.queue ?? scoredCand.queue,
-            covered_weight: p.covered_weight ?? 0,
-            supported_range: p.supported_range ?? [0, 0],
-            total_range: p.total_range ?? null,
+            ...periodFields,
             result_sha256: perCandidateSha,
             html_sha256: htmlSha,
             receipt: {

@@ -42,7 +42,7 @@ import {
   resolveVerifiedFactoryKey,
 } from './fba-calculator.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { ReservoirStore } from './reservoir-store.mjs';
+import { ReservoirStore, RESERVOIR_ADDITIVE_COLUMNS, RESERVOIR_CLAIM_INDEX_SQL, RESERVOIR_SCHEMA_SQL } from './reservoir-store.mjs';
 import { specificationSha256 } from './candidate-specification.mjs';
 
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -731,6 +731,34 @@ CREATE TABLE IF NOT EXISTS calibration_tracking (
 CREATE INDEX IF NOT EXISTS idx_calibration_batch ON calibration_tracking(batch_id);
 `;
 
+const UNATTRIBUTED_OWNER_DECISION = 'owner_decision IS NOT NULL AND owner_decision_source IS NULL';
+const UNATTRIBUTED_DEMO = `form_id IN ('squirrel-basic', 'diamond-card', 'breeze-diamond-molds')
+  AND (owner_decision_source IS NULL OR owner_decision_source = 'legacy_unknown')`;
+
+// The startup probe uses the names from our own CREATE statements so a new table or
+// index cannot be skipped when opening a file created by an earlier release.
+const REQUIRED_SCHEMA_OBJECTS = [...`${SCHEMA_SQL}\n${RESERVOIR_SCHEMA_SQL}\n${RESERVOIR_CLAIM_INDEX_SQL}`
+  .matchAll(/\bCREATE\s+(?:UNIQUE\s+)?(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)/gi)];
+const SQL_SCHEMA_OBJECTS = REQUIRED_SCHEMA_OBJECTS.map(([, type, name]) => `('${type.toLowerCase()}','${name}')`).join(',');
+const SCHEMA_CATALOG_SQL = `SELECT COUNT(*) AS objects,
+  COUNT(*) FILTER (WHERE (type,name) IN (${SQL_SCHEMA_OBJECTS})) AS required_objects,
+  MAX(CASE WHEN name='api_request_ledger' AND type='table' THEN sql END) AS api_ledger,
+  MAX(CASE WHEN name='sourcing_quotes_1688' AND type='table' THEN sql END) AS quotes
+  FROM sqlite_schema`;
+// SQLite resolves these names when preparing the statement. No table rows need to be read.
+const SCHEMA_COLUMN_PROBE = Object.entries({ ...ADDITIVE_COLUMNS, ...RESERVOIR_ADDITIVE_COLUMNS })
+  .map(([table, definitions]) => {
+    const columns = Object.keys(definitions).map(column => `${table}.${column} IS NULL`).join(' OR ');
+    return `SELECT ${columns} FROM ${table} WHERE 0`;
+  }).join(' UNION ALL ');
+
+const apiLedgerNeedsRebuild = sql => !sql.includes("'sp_api'");
+const legacyQuotesRequireFreight = sql => sql.includes('domestic_freight_cny_total IS NOT NULL');
+function sourcingQuotesNeedRebuild(sql) {
+  const oldCompleteSetsCheck = /actual_complete_sets\s*>=\s*1\s*\)/i.test(sql) && !/actual_complete_sets\s*>=\s*0\b/i.test(sql);
+  return !sql.includes("'superseded_uncompetitive'") || legacyQuotesRequireFreight(sql) || oldCompleteSetsCheck;
+}
+
 export function classifyBillingLane(provider, toolName = '', row = null) {
   const norm = normalizeProvider(provider, toolName);
   if (norm === 'sif') return 'sif';
@@ -923,36 +951,23 @@ export class SelectionStore {
       this.startup_reconciled_attempts = [];
       return;
     }
-    if (dbPath !== ':memory:') {
+    if (dbPath !== ':memory:' && !existsSync(dirname(dbPath))) {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
     const maxAttempts = dbPath === ':memory:' ? 1 : 12;
     let lastError = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      this.db = new DatabaseSync(dbPath);
       try {
+        this.db = new DatabaseSync(dbPath);
         // Set busy_timeout BEFORE WAL transition and DDL so concurrent openers wait instead of failing immediately.
-        this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
-        if (dbPath !== ':memory:') {
-          const curMode = String(this.db.prepare('PRAGMA journal_mode').get()?.journal_mode || '').toLowerCase();
-          if (curMode !== 'wal') {
-            this.db.exec('PRAGMA journal_mode = WAL;');
-          }
-          this.db.exec('PRAGMA synchronous = FULL;');
-        }
-        this._migrateApiLedgerProviderCheckIfNeeded();
-        this._migrateSourcingQuotesCheckIfNeeded();
-        this._withImmediateTx(() => {
-          this.db.exec(SCHEMA_SQL);
-          this._migrateSchema();
-          this.reservoir.migrate();
-          this._ensureDefaultQueues();
-        });
+        const pragmas = 'PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;';
+        this.db.exec(dbPath === ':memory:' ? pragmas : pragmas + ' PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+        this._initializeSchema(attempt > 1 ? 'BEGIN IMMEDIATE' : 'BEGIN');
         lastError = null;
         break;
       } catch (err) {
         lastError = err;
-        try { this.db.close(); } catch { /* ignore close error */ }
+        try { this.db?.close(); } catch { /* ignore close error */ }
         if (attempt < maxAttempts && isTransientSqliteOpenContention(err)) {
           sleepSyncMs(20 + attempt * 15);
           continue;
@@ -962,6 +977,50 @@ export class SelectionStore {
     }
     if (lastError) throw lastError;
     this.startup_reconciled_attempts = reconcileOnOpen ? this.reconcileInFlightOnStartup() : [];
+  }
+
+  _initializeSchema(begin) {
+    // A current connection holds only a read snapshot unless it finds rows to fix.
+    // A retry after write contention acquires the write lock before reading again.
+    const initialized = this._withTransaction(() => {
+      const catalog = this.db.prepare(SCHEMA_CATALOG_SQL).get();
+      if (!catalog.objects) {
+        this.db.exec(SCHEMA_SQL);
+        this.reservoir.migrate({ fresh: true });
+        this._ensureDefaultQueues({ fresh: true });
+        return true;
+      }
+      if (!this._hasCurrentSchema(catalog)) return false;
+      this._backfillLegacyData();
+      this.reservoir.backfillLegacyState();
+      this._ensureDefaultQueues({ fresh: false });
+      return true;
+    }, begin);
+    if (initialized) return;
+
+    // Replacing historical CHECK constraints requires disabling foreign keys before
+    // each replacement transaction. Additive repairs and backfills remain atomic.
+    this._migrateApiLedgerProviderCheckIfNeeded();
+    this._migrateSourcingQuotesCheckIfNeeded();
+    this._withImmediateTx(() => {
+      this.db.exec(SCHEMA_SQL);
+      for (const table of Object.keys(ADDITIVE_COLUMNS)) this._addMissingColumns(table);
+      this._backfillLegacyData();
+      this.reservoir.migrate();
+      this._ensureDefaultQueues({ fresh: false });
+    });
+  }
+
+  _hasCurrentSchema(catalog) {
+    if (catalog.required_objects !== REQUIRED_SCHEMA_OBJECTS.length || apiLedgerNeedsRebuild(catalog.api_ledger) ||
+        sourcingQuotesNeedRebuild(catalog.quotes)) return false;
+    try {
+      this.db.prepare(SCHEMA_COLUMN_PROBE);
+      return true;
+    } catch (error) {
+      if (error.errcode !== 1 || !error.message.startsWith('no such column:')) throw error;
+      return false;
+    }
   }
 
   _tableColumns(tableName) {
@@ -1011,26 +1070,22 @@ ${columns}
     this._rebuildLegacyTable('api_request_ledger', {
       columns: API_REQUEST_LEDGER_V2_COLUMNS,
       indexes: API_REQUEST_LEDGER_BASE_INDEXES,
-      needsRebuild: sql => !sql.includes("'sp_api'"),
+      needsRebuild: apiLedgerNeedsRebuild,
     });
   }
 
   _migrateSourcingQuotesCheckIfNeeded() {
-    const hadNotNullFreightConstraint = sql => sql.includes('domestic_freight_cny_total IS NOT NULL');
     this._rebuildLegacyTable('sourcing_quotes_1688', {
       columns: SOURCING_QUOTES_V2_COLUMNS,
       indexes: SOURCING_QUOTES_INDEXES,
-      needsRebuild: sql => {
-        const oldCompleteSetsCheck = /actual_complete_sets\s*>=\s*1\s*\)/i.test(sql) && !/actual_complete_sets\s*>=\s*0\b/i.test(sql);
-        return !sql.includes("'superseded_uncompetitive'") || hadNotNullFreightConstraint(sql) || oldCompleteSetsCheck;
-      },
+      needsRebuild: sourcingQuotesNeedRebuild,
       updateCopiedRows: replacement => this.db.exec(`
         UPDATE ${replacement} SET actual_complete_sets = 0
           WHERE quote_status NOT IN ('verified', 'superseded_uncompetitive') AND (actual_complete_sets = ${BUSINESS_THRESHOLDS.min_order_units}
             OR (json_valid(order_plan_json) AND actual_complete_sets = json_extract(order_plan_json, '$.actual_complete_sets')));
       `),
       afterReplace: previous => {
-        if (!hadNotNullFreightConstraint(previous)) return;
+        if (!legacyQuotesRequireFreight(previous)) return;
         // ADR-0002: re-rank same-spec quotes to correct legacy freight-distorted rankings.
         const legacyForms = this.db.prepare(
           "SELECT DISTINCT form_id FROM sourcing_quotes_1688 WHERE quote_status = 'superseded_uncompetitive'",
@@ -1080,22 +1135,17 @@ ${columns}
     return supersededIds;
   }
 
-  _migrateSchema() {
-    for (const table of Object.keys(ADDITIVE_COLUMNS)) {
-      this._addMissingColumns(table);
-    }
+  _backfillLegacyData() {
     // Idempotent backfill for pre-Issue-#9 rows: classify unattributed legacy owner_decision rows as
     // 'legacy_unknown' (never 'owner_confirmed'), while leaving unknown historical suggestion/measurement
     // timestamps strictly NULL rather than fabricating them from row created_at/updated_at.
-    this.db.exec(`
-      UPDATE calibration_tracking
-      SET owner_decision_source = 'legacy_unknown'
-      WHERE owner_decision IS NOT NULL AND owner_decision_source IS NULL;
-      UPDATE calibration_tracking
-      SET owner_decision_source = 'script_demo_excluded'
-      WHERE form_id IN ('squirrel-basic', 'diamond-card', 'breeze-diamond-molds')
-        AND (owner_decision_source IS NULL OR owner_decision_source = 'legacy_unknown');
-    `);
+    if (this.db.prepare(`SELECT 1 FROM calibration_tracking
+      WHERE (${UNATTRIBUTED_OWNER_DECISION}) OR (${UNATTRIBUTED_DEMO}) LIMIT 1`).get()) {
+      this.db.exec(`
+        UPDATE calibration_tracking SET owner_decision_source = 'legacy_unknown' WHERE ${UNATTRIBUTED_OWNER_DECISION};
+        UPDATE calibration_tracking SET owner_decision_source = 'script_demo_excluded' WHERE ${UNATTRIBUTED_DEMO};
+      `);
+    }
     // Lane-accurate, idempotent backfill for unresolved unknown rows with zero billed AND zero reserved units.
     // Never adds an ss_mcp reserve to an ss_web row, and never changes totals when reopening the database.
     const unreservedUnknowns = this.db.prepare(`
@@ -1109,6 +1159,7 @@ ${columns}
         AND unknown_reserved_ss_mcp_units = 0 AND unknown_reserved_ss_web_realtime_tasks = 0
         AND unknown_reserved_sif_units = 0 AND unknown_reserved_exa_calls = 0
     `).all();
+    if (!unreservedUnknowns.length) return;
     const updStmt = this.db.prepare(`
       UPDATE api_request_ledger
       SET unknown_reserved_ss_mcp_units = ?,
@@ -1144,9 +1195,13 @@ ${columns}
   }
 
   _withImmediateTx(fn) {
+    return this._withTransaction(fn, 'BEGIN IMMEDIATE');
+  }
+
+  _withTransaction(fn, begin) {
     this._assertWritable();
     if (this._inOuterTx) return fn();
-    this.db.exec('BEGIN IMMEDIATE');
+    this.db.exec(begin);
     try {
       const result = fn();
       this.db.exec('COMMIT');
@@ -1157,8 +1212,9 @@ ${columns}
     }
   }
 
-  _ensureDefaultQueues() {
+  _ensureDefaultQueues({ fresh }) {
     const now = this._now();
+    if (!fresh && this.db.prepare("SELECT 1 FROM queue_state WHERE queue_name = 'gate1b_1688_queue'").get()) return;
     this.db.prepare(`
       INSERT OR IGNORE INTO queue_state (queue_name, status, updated_at)
       VALUES ('gate1b_1688_queue', 'active', ?)

@@ -13,8 +13,9 @@ import { freezeEvidenceReviewPacket, runCodexEvidenceReview } from '../src/opena
 import { renderReport, safeHttpUrl } from '../src/report.mjs';
 import { attachSelectionPresentation } from '../src/selection-presentation.mjs';
 import { normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
+import { runCli } from '../src/cli.mjs';
 import { bindQuoteEvidence } from './helpers/selection-evidence.mjs';
-import { makeSeasonalCandidate, makeStage4OrganizerTrayCandidate, withTempDir, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { makeCapturingStreams, makeSeasonalCandidate, makeStage4OrganizerTrayCandidate, withTempDir, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url), 'utf8'));
 const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.json', import.meta.url), 'utf8'));
@@ -159,12 +160,18 @@ test('unsupported economic records never display a margin pass, including stale 
   assert.ok(renderReport(scoreBatch(fixture, profile), fixture).includes('该情景满足毛利条件。'));
 });
 
-const temporaryDirectory = run => withTempDir('selection-trial-test-', run);
+const temporaryDirectory = run => withTempDirAsync('selection-trial-test-', run);
 
 const cli = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
 const profilePath = fileURLToPath(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url));
 const fixturePath = fileURLToPath(new URL('../fixtures/synthetic-batch.json', import.meta.url));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+
+async function runTrialCli(input, output) {
+  const streams = makeCapturingStreams();
+  const code = await runCli(['--input', input, '--profile', profilePath, '--output', output], streams);
+  return { code, stderr: streams.getErr() };
+}
 
 test('the actual offline CLI writes a readable fixture report, exact score result and hashed execution receipt', () => temporaryDirectory(directory => {
   const output = join(directory, 'output with spaces');
@@ -188,42 +195,44 @@ test('the actual offline CLI writes a readable fixture report, exact score resul
   assert.equal(receipt.summary.pending, 1);
 }));
 
-test('malformed CLI input fails before creating report outputs and never echoes its content', () => temporaryDirectory(directory => {
+test('malformed CLI input fails before creating report outputs and never echoes its content', () => temporaryDirectory(async directory => {
   const input = join(directory, 'bad.json');
   const output = join(directory, 'not-created');
   writeFileSync(input, '{ synthetic-private-marker: ', 'utf8');
-  const run = spawnSync(process.execPath, [cli, '--input', input, '--profile', profilePath, '--output', output], { encoding: 'utf8' });
-  assert.equal(run.status, 2);
+  const run = await runTrialCli(input, output);
+  assert.equal(run.code, 2);
   assert.match(run.stderr, /JSON/);
   assert.doesNotMatch(run.stderr, /synthetic-private-marker/);
   assert.equal(existsSync(output), false);
 }));
 
-test('CLI reruns are deterministic for cards/results and cannot overwrite the source batch', () => temporaryDirectory(directory => {
+test('CLI reruns are deterministic for cards/results and cannot overwrite the source batch', () => temporaryDirectory(async directory => {
   const output = join(directory, 'repeat');
   const args = [cli, '--input', fixturePath, '--profile', profilePath, '--output', output];
-  assert.equal(spawnSync(process.execPath, args, { encoding: 'utf8' }).status, 0);
+  const firstRun = spawnSync(process.execPath, args, { encoding: 'utf8' });
+  assert.equal(firstRun.status, 0, firstRun.stderr);
   const firstResult = readFileSync(join(output, 'result.json'));
   const firstHtml = readFileSync(join(output, 'index.html'));
-  assert.equal(spawnSync(process.execPath, args, { encoding: 'utf8' }).status, 0);
+  const rerun = await runTrialCli(fixturePath, output);
+  assert.equal(rerun.code, 0, rerun.stderr);
   assert.deepEqual(readFileSync(join(output, 'result.json')), firstResult);
   assert.deepEqual(readFileSync(join(output, 'index.html')), firstHtml);
   const source = join(directory, 'result.json');
   const sourceBytes = readFileSync(fixturePath);
   writeFileSync(source, sourceBytes);
-  const collision = spawnSync(process.execPath, [cli, '--input', source, '--profile', profilePath, '--output', directory], { encoding: 'utf8' });
-  assert.equal(collision.status, 2);
+  const collision = await runTrialCli(source, directory);
+  assert.equal(collision.code, 2);
   assert.match(collision.stderr, /覆盖输入/);
   assert.deepEqual(readFileSync(source), sourceBytes);
 }));
 
-test('a real output publication failure records partial state instead of retaining an old success receipt', () => temporaryDirectory(directory => {
+test('a real output publication failure records partial state instead of retaining an old success receipt', () => temporaryDirectory(async directory => {
   const output = join(directory, 'partial-output');
   mkdirSync(output);
   mkdirSync(join(output, 'index.html'));
   writeFileSync(join(output, 'receipt.json'), JSON.stringify({ status: 'complete', run_id: 'synthetic-old-run' }));
-  const run = spawnSync(process.execPath, [cli, '--input', fixturePath, '--profile', profilePath, '--output', output], { encoding: 'utf8' });
-  assert.equal(run.status, 2);
+  const run = await runTrialCli(fixturePath, output);
+  assert.equal(run.code, 2);
   assert.match(run.stderr, /输出未完整写入/);
   const receipt = JSON.parse(readFileSync(join(output, 'receipt.json'), 'utf8'));
   assert.equal(receipt.status, 'failed');
@@ -1564,119 +1573,116 @@ test('Report Q31 Vine/VP/直评 & compliance fee note, and shareable HTML PII sc
   assert.match(vineHtml, /不摊入单件毛利/);
 
   await withTempDirAsync('report-h16-pii-', async dir => {
+    const makeReviewPacket = (reviewId, {
+      intendedUse = 'Storage',
+      criteriaVersion = '1.0',
+      observation = {},
+    } = {}) => freezeEvidenceReviewPacket({
+      schema_version: 'evidence-review-draft-v1',
+      review_id: reviewId,
+      candidate: { subject_id: 'synthetic-complete', intended_use: intendedUse, saleable_spec: { pcs: 1 }, unknown_fields: [] },
+      subjects: [{ subject_id: 'sub-1', spec: { pcs: 1 } }],
+      criteria: { criteria_version: criteriaVersion, rules: [{ criterion_id: 'c1', description: 'Fit', required: true }] },
+      questions: [{ question_id: 'q1', question: 'Fit?', subject_ids: ['sub-1'], criterion_ids: ['c1'] }],
+      evidence: [{
+        evidence_id: 'e1',
+        subject_ids: ['sub-1'],
+        summary: 'Valid.',
+        kind: 'fact',
+        source_ref: 's1',
+        observed_at: '2026-11-24',
+        window: '2026-10-25..2026-11-24',
+        grain: 'asin',
+        units: 'count',
+        limitations: null,
+        ...observation,
+      }],
+    });
+
+    async function renderSignedReview(receiptStoreDir, packet, {
+      reason,
+      conclusion,
+      evidenceId = 'e1',
+      explanation = 'Verified.',
+      packetInput = packet,
+      market = {},
+    }) {
+      const envelope = await runCodexEvidenceReview(packetInput, {
+        enabled: true,
+        testMode: true,
+        candidateId: 'synthetic-complete',
+        receiptStoreDir,
+        mockExecutor: async ({ outputFilePath }) => {
+          writeFileSync(outputFilePath, JSON.stringify({
+            schema_version: 'evidence-review-draft-v1',
+            review_id: packet.review_id,
+            packet_sha256: packet.packet_sha256,
+            subjects: [{
+              subject_id: 'sub-1', disposition: 'included', finding_kind: 'none',
+              criterion_ids: ['c1'], evidence_ids: [evidenceId], reason,
+            }],
+            answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation }],
+            contradictions: [],
+            gaps: [],
+            conclusion,
+          }), 'utf8');
+          return { exitCode: 0 };
+        },
+      });
+      assert.equal(envelope.status, 'ready', envelope.reason ?? '');
+      const candidate = structuredClone(fixture.candidates[0]);
+      Object.assign(candidate.market, market);
+      const batch = { ...structuredClone(fixture), profile_revision: 59, candidates: [candidate] };
+      attachCandidateEvidenceReview(candidate, envelope, packet, { receiptStoreDir, allowTestDoubleReceipt: true });
+      const html = renderReport(scoreBatch(batch, profile), batch, { receiptStoreDir, allowTestDoubleReceipts: true });
+      assert.match(html, /已复核/);
+      return html;
+    }
+
     const piiRevDir = join(dir, 'pii-ev-receipts');
     mkdirSync(piiRevDir, { recursive: true });
     const dynPhone = ['138', '1234', '5678'].join('');
     const dynWinPath = ['C:', 'Users', 'synth_op', 'secret_quote.png'].join('\\');
-    const h16Packet = freezeEvidenceReviewPacket({
-      schema_version: 'evidence-review-draft-v1',
-      review_id: 'rev-h16-redact',
-      candidate: { subject_id: 'synthetic-complete', intended_use: 'Hold items', saleable_spec: { pcs: 1 }, unknown_fields: [] },
-      subjects: [{ subject_id: 'sub-1', spec: { pcs: 1 } }],
-      criteria: { criteria_version: 'v1', rules: [{ criterion_id: 'c1', description: 'Match', required: true }] },
-      questions: [{ question_id: 'q1', question: 'Match?', subject_ids: ['sub-1'], criterion_ids: ['c1'] }],
-      evidence: [{ evidence_id: 'e1', subject_ids: ['sub-1'], summary: 'Clean', kind: 'fact', source_ref: 'https://sellercentral.amazon.com/gp/help/G2027', observed_at: '2026-11-24', window: '30d', grain: 'sku', units: 'pc', limitations: null }],
+    const sourceRef = 'https://sellercentral.amazon.com/gp/help/G2027';
+    const h16Packet = makeReviewPacket('rev-h16-redact', {
+      intendedUse: 'Hold items',
+      criteriaVersion: 'v1',
+      observation: { summary: 'Clean', source_ref: sourceRef, window: '30d', grain: 'sku', units: 'pc' },
     });
-    const h16Env = await runCodexEvidenceReview(
-      { ...h16Packet, execution_policy_ref: 'local-policy-only' },
-      {
-        enabled: true,
-        testMode: true,
-        candidateId: 'synthetic-complete',
-        receiptStoreDir: piiRevDir,
-        mockExecutor: async ({ outputFilePath }) => {
-          writeFileSync(outputFilePath, JSON.stringify({
-            schema_version: 'evidence-review-draft-v1',
-            review_id: h16Packet.review_id,
-            packet_sha256: h16Packet.packet_sha256,
-            subjects: [{ subject_id: 'sub-1', disposition: 'included', finding_kind: 'none', criterion_ids: ['c1'], evidence_ids: ['https://sellercentral.amazon.com/gp/help/G2027'], reason: `Verified at ${dynWinPath}` }],
-            answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation: 'Confirmed.' }],
-            contradictions: [],
-            gaps: [],
-            conclusion: `Factory Tel: ${dynPhone}; official fee ref https://sellercentral.amazon.com/gp/help/G2027.`,
-          }), 'utf8');
-          return { exitCode: 0 };
-        },
-      },
-    );
-    assert.equal(h16Env.status, 'ready', h16Env.reason ?? '');
-    const h16Batch = { ...structuredClone(fixture), profile_revision: 59, candidates: [structuredClone(fixture.candidates[0])] };
-    attachCandidateEvidenceReview(h16Batch.candidates[0], h16Env, h16Packet, { receiptStoreDir: piiRevDir, allowTestDoubleReceipt: true });
-    const h16Html = renderReport(scoreBatch(h16Batch, profile), h16Batch, { receiptStoreDir: piiRevDir, allowTestDoubleReceipts: true });
+    const h16Html = await renderSignedReview(piiRevDir, h16Packet, {
+      reason: `Verified at ${dynWinPath}`,
+      conclusion: `Factory Tel: ${dynPhone}; official fee ref ${sourceRef}.`,
+      evidenceId: sourceRef,
+      explanation: 'Confirmed.',
+      packetInput: { ...h16Packet, execution_policy_ref: 'local-policy-only' },
+    });
     assert.equal(h16Html.includes(dynPhone), false);
     assert.equal(h16Html.includes(dynWinPath), false);
     assert.match(h16Html, /https:\/\/sellercentral\.amazon\.com\/gp\/help\/G2027/);
 
-    const h16Pkt2 = freezeEvidenceReviewPacket({
-      schema_version: 'evidence-review-draft-v1',
-      review_id: 'rev-r2-h16',
-      candidate: { subject_id: 'synthetic-complete', intended_use: 'Storage', saleable_spec: { pcs: 1 }, unknown_fields: [] },
-      subjects: [{ subject_id: 'sub-1', spec: { pcs: 1 } }],
-      criteria: { criteria_version: '1.0', rules: [{ criterion_id: 'c1', description: 'Fit', required: true }] },
-      questions: [{ question_id: 'q1', question: 'Fit?', subject_ids: ['sub-1'], criterion_ids: ['c1'] }],
-      evidence: [{ evidence_id: 'e1', subject_ids: ['sub-1'], summary: 'Valid.', kind: 'fact', source_ref: 's1', observed_at: '2026-11-24', window: '2026-10-25..2026-11-24', grain: 'asin', units: 'count', limitations: null }],
-    });
     const r2RevDir = join(dir, 'r2-rev-receipts');
     const usPhone = ['415', '555', '0199'].join('-');
     const usStreet = ['1234', 'Maple', 'Street,', 'Suite', '200'].join(' ');
     const fullRecip = ['Jane', 'Roe'].join(' ');
-    const h16Env2 = await runCodexEvidenceReview(h16Pkt2, {
-      enabled: true, testMode: true, candidateId: 'synthetic-complete', receiptStoreDir: r2RevDir,
-      mockExecutor: async ({ outputFilePath }) => {
-        writeFileSync(outputFilePath, JSON.stringify({
-          schema_version: 'evidence-review-draft-v1',
-          review_id: h16Pkt2.review_id,
-          packet_sha256: h16Pkt2.packet_sha256,
-          subjects: [{ subject_id: 'sub-1', disposition: 'included', finding_kind: 'none', criterion_ids: ['c1'], evidence_ids: ['e1'], reason: `Recipient: ${fullRecip}; Address: ${usStreet}` }],
-          answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation: 'Verified.' }],
-          contradictions: [], gaps: [],
-          conclusion: `Call ${usPhone}; see https://sellercentral.amazon.com/gp/help/G2027.`,
-        }), 'utf8');
-        return { exitCode: 0 };
-      },
+    const r2Html = await renderSignedReview(r2RevDir, makeReviewPacket('rev-r2-h16'), {
+      reason: `Recipient: ${fullRecip}; Address: ${usStreet}`,
+      conclusion: `Call ${usPhone}; see ${sourceRef}.`,
+      market: { top10_median_reviews: 85, category_avg_reviews: 340 },
     });
-    const r2HtmlBatch = { ...structuredClone(fixture), profile_revision: 59, candidates: [structuredClone(fixture.candidates[0])] };
-    r2HtmlBatch.candidates[0].market.top10_median_reviews = 85;
-    r2HtmlBatch.candidates[0].market.category_avg_reviews = 340;
-    attachCandidateEvidenceReview(r2HtmlBatch.candidates[0], h16Env2, h16Pkt2, { receiptStoreDir: r2RevDir, allowTestDoubleReceipt: true });
-    const r2Html = renderReport(scoreBatch(r2HtmlBatch, profile), r2HtmlBatch, { receiptStoreDir: r2RevDir, allowTestDoubleReceipts: true });
     assert.equal(r2Html.includes('Roe'), false);
     assert.equal(r2Html.includes(usPhone), false);
     assert.equal(r2Html.includes('Maple Street'), false);
     assert.match(r2Html, /Top-10 评论中位数/);
     assert.match(r2Html, /类目平均评论数（参考）/);
 
-    const r3Pkt = freezeEvidenceReviewPacket({
-      schema_version: 'evidence-review-draft-v1',
-      review_id: 'rev-r3-h16',
-      candidate: { subject_id: 'synthetic-complete', intended_use: 'Storage', saleable_spec: { pcs: 1 }, unknown_fields: [] },
-      subjects: [{ subject_id: 'sub-1', spec: { pcs: 1 } }],
-      criteria: { criteria_version: '1.0', rules: [{ criterion_id: 'c1', description: 'Fit', required: true }] },
-      questions: [{ question_id: 'q1', question: 'Fit?', subject_ids: ['sub-1'], criterion_ids: ['c1'] }],
-      evidence: [{ evidence_id: 'e1', subject_ids: ['sub-1'], summary: 'Valid.', kind: 'fact', source_ref: 's1', observed_at: '2026-11-24', window: '2026-10-25..2026-11-24', grain: 'asin', units: 'count', limitations: null }],
-    });
     const r3RevDir = join(dir, 'r3-rev-receipts');
     const dotPhone = ['415', '555', '0199'].join('.');
     const invName = ['Roe,', 'Jane'].join(' ');
     const upperSt = ['1234', 'MAPLE', 'ST'].join(' ');
-    const r3Env = await runCodexEvidenceReview(r3Pkt, {
-      enabled: true, testMode: true, candidateId: 'synthetic-complete', receiptStoreDir: r3RevDir,
-      mockExecutor: async ({ outputFilePath }) => {
-        writeFileSync(outputFilePath, JSON.stringify({
-          schema_version: 'evidence-review-draft-v1',
-          review_id: r3Pkt.review_id,
-          packet_sha256: r3Pkt.packet_sha256,
-          subjects: [{ subject_id: 'sub-1', disposition: 'included', finding_kind: 'none', criterion_ids: ['c1'], evidence_ids: ['e1'], reason: `Contact: ${invName} at ${upperSt}` }],
-          answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation: 'Verified.' }],
-          contradictions: [], gaps: [],
-          conclusion: `Tel ${dotPhone}`,
-        }), 'utf8');
-        return { exitCode: 0 };
-      },
+    const r3Html = await renderSignedReview(r3RevDir, makeReviewPacket('rev-r3-h16'), {
+      reason: `Contact: ${invName} at ${upperSt}`,
+      conclusion: `Tel ${dotPhone}`,
     });
-    const r3HtmlBatch = { ...structuredClone(fixture), profile_revision: 59, candidates: [structuredClone(fixture.candidates[0])] };
-    attachCandidateEvidenceReview(r3HtmlBatch.candidates[0], r3Env, r3Pkt, { receiptStoreDir: r3RevDir, allowTestDoubleReceipt: true });
-    const r3Html = renderReport(scoreBatch(r3HtmlBatch, profile), r3HtmlBatch, { receiptStoreDir: r3RevDir, allowTestDoubleReceipts: true });
     assert.equal(r3Html.includes('Roe, Jane'), false);
     assert.equal(r3Html.includes(dotPhone), false);
     assert.equal(r3Html.includes('1234 MAPLE ST'), false);

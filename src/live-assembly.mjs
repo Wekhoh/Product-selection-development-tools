@@ -15,7 +15,7 @@ import { assertNoRawPii, isShenzhenDestination, containsSecretToken, invalid1688
 import { loadJsonRelative, unwrapCliTaskPayload } from './adapters/task-receipt.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { attachStoreDiscoveryProvenance, containsCompanionQuery } from './discovery.mjs';
-import { evaluationSpecification, qualifyingPresentationSpecs } from './candidate-specification.mjs';
+import { evaluationSpecification, qualifyingPresentationSpecs, scoredEvaluationPeriods } from './candidate-specification.mjs';
 import { calculateEconomics } from './economics.mjs';
 import { selectionObservationWindow, toUsSiteCalendarDate } from './observations.mjs';
 import { buildCanonicalEvergreenScenario2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
@@ -1251,34 +1251,13 @@ export async function publishPreparedLiveBatch({
         fee_table_snapshot: feeSnap,
       });
       const perCandSha = sha256Hex(canonicalJson(stripAdvisoryAttachmentsForBundleHash(sc)));
-      const periods = Array.isArray(sc.operating_periods) && sc.operating_periods.length > 0
-        ? sc.operating_periods
-        : [{
-            id: 'annual',
-            queue: sc.queue,
-            covered_weight: sc.covered_weight,
-            supported_range: sc.supported_range,
-            total_range: sc.total_range,
-          }];
-
-      for (const p of periods) {
+      for (const period of scoredEvaluationPeriods(sc, fId)) {
         store.recordEvaluation({
           form_id: fId,
-          period_id: p.id,
+          ...period,
           profile_revision: profile.revision ?? 59,
           evidence_bundle_sha256: bundleHash,
           qualification: sc.qualification,
-          sort_keys: {
-            queue: p.queue ?? sc.queue,
-            total_range: p.total_range ?? null,
-            supported_range: p.supported_range ?? null,
-            covered_weight: p.covered_weight ?? 0,
-            candidate_id: fId,
-          },
-          queue_bucket: p.queue ?? sc.queue,
-          covered_weight: p.covered_weight ?? 0,
-          supported_range: p.supported_range ?? [0, 0],
-          total_range: p.total_range ?? null,
           result_sha256: perCandSha,
           html_sha256: htmlSha,
           receipt: {

@@ -62,10 +62,12 @@ import {
   loadR59Profile,
   loadSyntheticBatch,
   makeDatedKeepaReceipt,
+  makeOffPeakDeclaredScreenInputs,
   runCliMem,
   withTempDir,
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
+import { makeSingleSkuCheckout } from './helpers/checkout-fixtures.mjs';
 
 const CLI_PATH = join(REPO_ROOT, 'src', 'phase2-cli.mjs');
 const r59Profile = loadR59Profile();
@@ -576,8 +578,8 @@ test('Issue #28 (Luna red-line-only non-overreach): Luna never auto-excludes pow
   assert.equal(byId['C-HOLIDAY'].luna_non_overreach_clamped, false);
 });
 
-test('Issue #28 (1688 20-40 contact sheet): render_contact_sheet.py & phase2-cli render 25 and 40 1688 offers with CNY price, MOQ, offer_id while preserving Amazon 4x4 defaults', () => {
-  withTempDir('issue28-stage3b-', dir => {
+test('contact-sheet renders 25 and 40 sourcing offers, long Chinese titles and prices, and Amazon 4×4 listings', async () => {
+  await withTempDirAsync('1688-contact-sheet-', async dir => {
     const imgPath = join(dir, 'offer.png');
     writeFileSync(imgPath, Buffer.from(TINY_PNG_B64, 'base64'));
 
@@ -591,6 +593,15 @@ test('Issue #28 (1688 20-40 contact sheet): render_contact_sheet.py & phase2-cli
       province: '广东深圳',
       image_path: i < 20 ? imgPath : join(dir, 'missing-thumb.png'),
     }));
+    offers25[24] = {
+      ...offers25[24],
+      title: '实木微缩模型颜料架98孔工作台桌面收纳架带抽屉亚马逊跨境热销工厂直销批发',
+      price_cny: 38.5,
+      price_cny_max: 45.5,
+      moq: 100,
+      factory_badge: '超级工厂·实力商家',
+      province: '山东菏泽曹县',
+    };
     const in25 = join(dir, 'offers-25.json');
     const png25 = join(dir, 'sheet-25.png');
     const man25 = join(dir, 'manifest-25.json');
@@ -614,6 +625,7 @@ test('Issue #28 (1688 20-40 contact sheet): render_contact_sheet.py & phase2-cli
     assert.equal(out25.rendered.rows[0].moq, 100);
     assert.equal(out25.rendered.rows[0].tile_index, 1);
     assert.equal(out25.rendered.rows[24].tile_index, 25);
+    assert.equal(out25.rendered.rows[24].rendered_price_label, '¥38.50-¥45.50');
     assert.equal(existsSync(png25), true);
     assert.deepEqual(readFileSync(png25).subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
 
@@ -628,10 +640,10 @@ test('Issue #28 (1688 20-40 contact sheet): render_contact_sheet.py & phase2-cli
     const png40 = join(dir, 'sheet-40.png');
     writeFileSync(in40, JSON.stringify(offers40), 'utf8');
 
-    const res40 = spawnSync(process.execPath, [
-      CLI_PATH, 'contact-sheet', '--input', in40, '--output', png40, '--mode', '1688', '--cols', '5', '--rows', '8', '--offline',
-    ], { encoding: 'utf8' });
-    assert.equal(res40.status, 0, res40.stderr);
+    const res40 = await runCliMem([
+      'contact-sheet', '--input', in40, '--output', png40, '--mode', '1688', '--cols', '5', '--rows', '8', '--offline',
+    ]);
+    assert.equal(res40.code, 0, res40.stderr);
     const out40 = JSON.parse(res40.stdout);
     assert.equal(out40.rendered.mode, '1688');
     assert.equal(out40.rendered.items_rendered, 40);
@@ -643,19 +655,43 @@ test('Issue #28 (1688 20-40 contact sheet): render_contact_sheet.py & phase2-cli
       sales_30d: 120,
       image_path: imgPath,
     }));
+    amz18[0] = { idx: 'A7', candidate_id: 'CAND-1', price_usd: 49.99, moq: 100, image_path: imgPath };
     const inAmz = join(dir, 'amz-18.json');
     const pngAmz = join(dir, 'amz-18.png');
-    writeFileSync(inAmz, JSON.stringify(amz18), 'utf8');
-    const resAmz = spawnSync(process.execPath, [
-      CLI_PATH, 'contact-sheet', '--input', inAmz, '--output', pngAmz, '--offline',
-    ], { encoding: 'utf8' });
-    assert.equal(resAmz.status, 0, resAmz.stderr);
+    writeFileSync(inAmz, JSON.stringify({ listings: amz18 }), 'utf8');
+    const resAmz = await runCliMem(['contact-sheet', '--input', inAmz, '--output', pngAmz, '--offline']);
+    assert.equal(resAmz.code, 0, resAmz.stderr);
     const outAmz = JSON.parse(resAmz.stdout);
     assert.equal(outAmz.rendered.mode, 'amazon');
     assert.equal(outAmz.rendered.cols, 4);
     assert.equal(outAmz.rendered.items_rendered, 16);
+    assert.equal(outAmz.rendered.rows[0].rendered_tile_label, '#A7');
   });
 });
+
+function makeSourceFactoryRankAnswers(offerId, { probability, rankTier = 'priority_complete_kit_factory', completeKitLikely = true }) {
+  const ids = get1688OfferRankDecisionQuestionIds(offerId);
+  return [
+    { id: ids.completeKitPredicateId, type: 'predicate', probability, value: completeKitLikely },
+    { id: ids.rankChoiceId, type: 'choice', value: rankTier },
+    { id: ids.supplierRoleChoiceId, type: 'choice', value: 'source_factory' },
+    { id: ids.moldClusterChoiceId, type: 'choice', value: 'unique_mold' },
+  ];
+}
+
+function makeOfferRankRefusals(offerId) {
+  const ids = get1688OfferRankDecisionQuestionIds(offerId);
+  return [ids.completeKitPredicateId, ids.rankChoiceId, ids.supplierRoleChoiceId, ids.moldClusterChoiceId]
+    .map(id => ({ id, type: 'refusal' }));
+}
+
+function makeFirstChoiceRankResponses(requests, probability) {
+  return requests.map(({ questions }) => ({
+    answers: questions.map(question => question.type === 'predicate'
+      ? { id: question.id, type: 'predicate', value: true, probability }
+      : { id: question.id, type: 'choice', value: question.choices[0].value }),
+  }));
+}
 
 test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ranks 30 offers in 1 call, shortlists <=3 distinct factories, NEVER eliminates product even when all offers demoted, and bridges cleanly to Terra HD vision', () => {
   assert.equal(MAX_1688_SEARCH_SHEET_TILES, 40);
@@ -714,20 +750,18 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
   assert.equal(multiReqs[0].questions.length, 160);
   assert.equal(multiReqs[1].questions.length, 20);
 
-  const v2RoleAndCluster = q => [
-    { id: q.supplierRoleChoiceId, type: 'choice', value: 'source_factory' },
-    { id: q.moldClusterChoiceId, type: 'choice', value: 'unique_mold' },
-  ];
-  const answers = offers30.flatMap((o, idx) => {
-    const q = get1688OfferRankDecisionQuestionIds(o.offer_id);
-    if (idx === 0) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.90, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }, ...v2RoleAndCluster(q)];
-    if (idx === 1) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.95, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }, ...v2RoleAndCluster(q)];
-    if (idx === 2) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.88, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }, ...v2RoleAndCluster(q)];
-    if (idx === 3) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.82, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }, ...v2RoleAndCluster(q)];
-    if (idx === 4) return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.78, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }, ...v2RoleAndCluster(q)];
-    if (idx === 5) return [{ id: q.completeKitPredicateId, type: 'refusal' }, { id: q.rankChoiceId, type: 'refusal' }, { id: q.supplierRoleChoiceId, type: 'refusal' }, { id: q.moldClusterChoiceId, type: 'refusal' }];
-    const demoteTier = idx % 3 === 0 ? 'demote_bare_part_or_incomplete' : (idx % 3 === 1 ? 'demote_wrong_spec_or_material' : 'demote_trading_or_low_fit');
-    return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.12, value: false }, { id: q.rankChoiceId, type: 'choice', value: demoteTier }, ...v2RoleAndCluster(q)];
+  const priorityProbabilities = [0.90, 0.95, 0.88, 0.82, 0.78];
+  const demoteTiers = ['demote_bare_part_or_incomplete', 'demote_wrong_spec_or_material', 'demote_trading_or_low_fit'];
+  const answers = offers30.flatMap((offer, index) => {
+    if (index < priorityProbabilities.length) {
+      return makeSourceFactoryRankAnswers(offer.offer_id, { probability: priorityProbabilities[index] });
+    }
+    if (index === priorityProbabilities.length) return makeOfferRankRefusals(offer.offer_id);
+    return makeSourceFactoryRankAnswers(offer.offer_id, {
+      probability: 0.12,
+      rankTier: demoteTiers[index % demoteTiers.length],
+      completeKitLikely: false,
+    });
   });
 
   const ranked = parse1688SearchRankingDecisionsResponses(offers30, [{ answers }], { requests: reqs });
@@ -743,10 +777,11 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
   assert.equal(refusedOffer.rank_tier, 'plausible_needs_detail_check');
   assert.equal(refusedOffer.complete_kit_likely, 'unknown');
 
-  const allDemotedAnswers = offers30.flatMap(o => {
-    const q = get1688OfferRankDecisionQuestionIds(o.offer_id);
-    return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.05, value: false }, { id: q.rankChoiceId, type: 'choice', value: 'demote_bare_part_or_incomplete' }, ...v2RoleAndCluster(q)];
-  });
+  const allDemotedAnswers = offers30.flatMap(offer => makeSourceFactoryRankAnswers(offer.offer_id, {
+    probability: 0.05,
+    rankTier: 'demote_bare_part_or_incomplete',
+    completeKitLikely: false,
+  }));
   const allDemotedRes = parse1688SearchRankingDecisionsResponses(offers30, [{ answers: allDemotedAnswers }], { requests: reqs });
   assert.equal(allDemotedRes.candidate_eliminated, false);
   assert.equal(allDemotedRes.product_status, 'retained_for_sourcing');
@@ -832,7 +867,7 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
   assert.equal(terraParsed.wangwang_questions.length, 2);
 });
 
-test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, probabilities/multi-sheet/seller-dedup/all-refused/replay/chunk/PII/bad-port', () => {
+test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, probabilities/multi-sheet/seller-dedup/all-refused/replay/chunk/PII/bad-port', async () => {
   const lowProbCands = [
     { candidate_id: 'LP-PAT', title: 'Magnetic Workshop Clamp', suspected_patent: true, price_usd: 39.99 },
     { candidate_id: 'LP-PWR', title: 'Cordless Ultrasonic Cleaner', is_powered: true, price_usd: 44.99 },
@@ -906,10 +941,7 @@ test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, p
     err => err instanceof TypeError && !String(err.message).includes('secret@supplier.cn'),
   );
 
-  const allRefusedAnswers = sellerOffers.flatMap(o => {
-    const q = get1688OfferRankDecisionQuestionIds(o.offer_id);
-    return [{ id: q.completeKitPredicateId, type: 'refusal' }, { id: q.rankChoiceId, type: 'refusal' }, { id: q.supplierRoleChoiceId, type: 'refusal' }, { id: q.moldClusterChoiceId, type: 'refusal' }];
-  });
+  const allRefusedAnswers = sellerOffers.flatMap(offer => makeOfferRankRefusals(offer.offer_id));
   const refusedRes = parse1688SearchRankingDecisionsResponses(sellerOffers, [{ answers: allRefusedAnswers }], { requests: sellerReqs });
   assert.equal(refusedRes.candidate_eliminated, false);
   assert.equal(refusedRes.product_status, 'retained_for_sourcing');
@@ -929,8 +961,11 @@ test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, p
     targetSpec,
   });
   assert.equal(twoSheetReqs.length, 2);
-  const ansA = sheetA.flatMap(o => { const q = get1688OfferRankDecisionQuestionIds(o.offer_id); return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.7, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'priority_complete_kit_factory' }, { id: q.supplierRoleChoiceId, type: 'choice', value: 'source_factory' }, { id: q.moldClusterChoiceId, type: 'choice', value: 'unique_mold' }]; });
-  const ansB = sheetB.flatMap(o => { const q = get1688OfferRankDecisionQuestionIds(o.offer_id); return [{ id: q.completeKitPredicateId, type: 'predicate', probability: 0.6, value: true }, { id: q.rankChoiceId, type: 'choice', value: 'plausible_needs_detail_check' }, { id: q.supplierRoleChoiceId, type: 'choice', value: 'source_factory' }, { id: q.moldClusterChoiceId, type: 'choice', value: 'unique_mold' }]; });
+  const ansA = sheetA.flatMap(offer => makeSourceFactoryRankAnswers(offer.offer_id, { probability: 0.7 }));
+  const ansB = sheetB.flatMap(offer => makeSourceFactoryRankAnswers(offer.offer_id, {
+    probability: 0.6,
+    rankTier: 'plausible_needs_detail_check',
+  }));
   assert.throws(
     () => parse1688SearchRankingDecisionsResponses([...sheetA, ...sheetB], [{ answers: [...ansA, ...ansB] }], { requests: twoSheetReqs }),
     /must match requests length/i,
@@ -939,7 +974,7 @@ test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, p
   assert.equal(twoSheetParsed.ranked_offers.find(o => o.offer_id === 'SB-1').sheet_index, 2);
   assert.equal(twoSheetParsed.ranked_offers.find(o => o.offer_id === 'SB-1').tile_index, 1);
 
-  withTempDir('issue28-cap45-', dir => {
+  await withTempDirAsync('issue28-cap45-', async dir => {
     const imgPath = join(dir, 'ok.png');
     writeFileSync(imgPath, Buffer.from(TINY_PNG_B64, 'base64'));
     const offers45 = Array.from({ length: 45 }, (_, i) => ({
@@ -951,26 +986,18 @@ test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, p
     const inCap = join(dir, 'cap45.json');
     const outCap = join(dir, 'cap45.png');
     writeFileSync(inCap, JSON.stringify({ title: 'Contact owner@factory.cn Sheet', offers: offers45 }), 'utf8');
-    const resCap = spawnSync(process.execPath, [CLI_PATH, 'contact-sheet', '--input', inCap, '--output', outCap, '--mode', '1688', '--cols', '6', '--rows', '7'], { encoding: 'utf8' });
-    assert.equal(resCap.status, 0, resCap.stderr);
+    const resCap = await runCliMem(['contact-sheet', '--input', inCap, '--output', outCap, '--mode', '1688', '--cols', '6', '--rows', '7']);
+    assert.equal(resCap.code, 0, resCap.stderr);
     const outCapJson = JSON.parse(resCap.stdout);
     assert.equal(outCapJson.rendered.items_rendered, 40);
     assert.equal(outCapJson.rendered.title, 'Contact [REDACTED] Sheet');
     assert.equal(outCapJson.rendered.rows[0].moq, null);
     assert.equal(outCapJson.rendered.rows[0].image_status, 'http_blocked');
 
-    const inAmzCompat = join(dir, 'amz-compat.json');
-    const outAmzCompat = join(dir, 'amz-compat.png');
-    writeFileSync(inAmzCompat, JSON.stringify({ listings: [{ idx: 'A7', candidate_id: 'CAND-1', price_usd: 49.99, moq: 100, image_path: imgPath }] }), 'utf8');
-    const resAmzCompat = spawnSync(process.execPath, [CLI_PATH, 'contact-sheet', '--input', inAmzCompat, '--output', outAmzCompat, '--offline'], { encoding: 'utf8' });
-    assert.equal(resAmzCompat.status, 0, resAmzCompat.stderr);
-    const outAmzCompatJson = JSON.parse(resAmzCompat.stdout);
-    assert.equal(outAmzCompatJson.rendered.mode, 'amazon');
-    assert.equal(outAmzCompatJson.rendered.rows[0].rendered_tile_label, '#A7');
   });
 });
 
-test('Stage 3B independent audit hardening (1688 & Luna): patent-pending Luna clamp, metadata-only >40 offers, cross-field dedup, multi-sheet same-URI replay, all-choices-refused, CJK wrapping', () => {
+test('Stage 3B independent audit hardening (1688 & Luna): patent-pending Luna clamp, metadata-only >40 offers, cross-field dedup, multi-sheet same-URI replay, and all-choices-refused', () => {
   const s1Cands = [
     { candidate_id: 'PAT-TITLE', title: 'Magnetic Mahjong Rack Patent Pending Design', price_usd: 59.99 },
     { candidate_id: 'PWR-DISABLED', title: 'Cordless Heated Espresso Cup Warmer', price_usd: 42.99 },
@@ -995,9 +1022,7 @@ test('Stage 3B independent audit hardening (1688 & Luna): patent-pending Luna cl
     offer_id: `META-${i + 1}`, tile_index: i + 1, factory_id: `MF-${i + 1}`, price_cny: 40 + i, moq: 100, title: 'Solid Wood Rack',
   }));
   const metaReqs = build1688SearchRankingDecisionsRequests({ offers: offers42, targetSpec: 'Solid Wood Rack' });
-  const metaResps = metaReqs.map(r => ({
-    answers: r.questions.map(q => q.type === 'predicate' ? { id: q.id, type: 'predicate', value: true, probability: 0.85 } : { id: q.id, type: 'choice', value: q.choices[0].value }),
-  }));
+  const metaResps = makeFirstChoiceRankResponses(metaReqs, 0.85);
   const metaParsed = parse1688SearchRankingDecisionsResponses(offers42, metaResps, { requests: metaReqs });
   assert.equal(metaParsed.candidate_eliminated, false);
   assert.equal(metaParsed.shortlist_to_open.length, 3);
@@ -1011,9 +1036,7 @@ test('Stage 3B independent audit hardening (1688 & Luna): patent-pending Luna cl
     { offer_id: 'CF-4', factory_id: 'fac-C', price_cny: 36, moq: 100, title: 'Kit 4' },
   ];
   const cfReqs = build1688SearchRankingDecisionsRequests({ offers: crossFieldOffers, targetSpec: 'Kit' });
-  const cfResps = cfReqs.map(r => ({
-    answers: r.questions.map(q => q.type === 'predicate' ? { id: q.id, type: 'predicate', value: true, probability: 0.9 } : { id: q.id, type: 'choice', value: q.choices[0].value }),
-  }));
+  const cfResps = makeFirstChoiceRankResponses(cfReqs, 0.9);
   const cfParsed = parse1688SearchRankingDecisionsResponses(crossFieldOffers, cfResps, { requests: cfReqs });
   assert.deepEqual(cfParsed.shortlist_to_open.map(o => o.offer_id), ['CF-1', 'CF-3', 'CF-4']);
 
@@ -1025,9 +1048,7 @@ test('Stage 3B independent audit hardening (1688 & Luna): patent-pending Luna cl
     targetSpec: 'Kit',
   });
   const dupImgJson = JSON.parse(JSON.stringify(dupImgReqs));
-  const dupImgResps = dupImgJson.map(r => ({
-    answers: r.questions.map(q => q.type === 'predicate' ? { id: q.id, type: 'predicate', value: true, probability: 0.9 } : { id: q.id, type: 'choice', value: q.choices[0].value }),
-  }));
+  const dupImgResps = makeFirstChoiceRankResponses(dupImgJson, 0.9);
   const dupImgParsed = parse1688SearchRankingDecisionsResponses(null, dupImgResps, { requests: dupImgJson });
   assert.equal(dupImgParsed.ranked_offers.find(o => o.offer_id === 'S1-1').sheet_index, 1);
   assert.equal(dupImgParsed.ranked_offers.find(o => o.offer_id === 'S2-1').sheet_index, 2);
@@ -1048,24 +1069,6 @@ test('Stage 3B independent audit hardening (1688 & Luna): patent-pending Luna cl
 
   assert.throws(() => prepare1688DetailVerificationHandoff({ rankingResult: cfParsed, targetSpec: '   ' }), /targetSpec/i);
 
-  withTempDir('issue28-cjk-', dir => {
-    const inCjk = join(dir, 'cjk-offers.json');
-    const outCjk = join(dir, 'cjk-sheet.png');
-    writeFileSync(inCjk, JSON.stringify({
-      title: '1688 搜索页中文长标题防溢出回归',
-      offers: [{
-        offer_id: '795289482960', price_cny: 38.5, price_cny_max: 45.5, moq: 100,
-        title: '实木微缩模型颜料架98孔工作台桌面收纳架带抽屉亚马逊跨境热销工厂直销批发',
-        factory_badge: '超级工厂·实力商家', province: '山东菏泽曹县',
-      }],
-    }), 'utf8');
-    const cjkRes = spawnSync(process.execPath, [CLI_PATH, 'contact-sheet', '--input', inCjk, '--output', outCjk, '--mode', '1688', '--offline'], { encoding: 'utf8' });
-    assert.equal(cjkRes.status, 0, cjkRes.stderr);
-    const cjkOut = JSON.parse(cjkRes.stdout);
-    assert.equal(cjkOut.rendered.mode, '1688');
-    assert.equal(cjkOut.rendered.items_rendered, 1);
-    assert.equal(cjkOut.rendered.rows[0].rendered_price_label, '¥38.50-¥45.50');
-  });
 });
 
 function buildMultiSkuCandidate({
@@ -1434,28 +1437,73 @@ test('Issue #6: unified single-factory complete-kit adjudication across store, s
   assert.doesNotMatch(html, /完整可比 1|入围 1/);
 });
 
+function makeFactoryScreeningScenario(id, { priceUsd = 44, refundFraction = 0.04, headhaulUsd = 2 } = {}) {
+  return {
+    id,
+    price_usd: priceUsd,
+    available_date: '2025-05-01',
+    pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 },
+    fx_cny_per_usd: 7.2,
+    refund_fraction: refundFraction,
+    physical_return_fraction: refundFraction,
+    fee_category: 'Home and Kitchen',
+    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
+    headhaul_usd: headhaulUsd,
+    collection_rate: 0.005,
+    other_applicable_usd: 0,
+    sales_window: { from: '2027-02-01', through: '2027-10-14' },
+    storage_window: { from: '2027-02-01', through: '2027-09-30' },
+    inbound_window: { from: '2027-01-15', through: '2027-10-14' },
+  };
+}
+
+function makeFactoryScreenInputs(scenario, declared, cubicFeet) {
+  return {
+    ...makeOffPeakDeclaredScreenInputs(declared),
+    pkg: scenario.pkg,
+    refund_fraction: scenario.refund_fraction,
+    physical_return_fraction: scenario.physical_return_fraction,
+    referral_terms: scenario.referral_terms,
+    storage: { cubic_feet_per_unit: cubicFeet, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
+    operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
+    fee_context: {
+      marketplace: 'US',
+      currency: 'USD',
+      package_ref: 'p1',
+      sales: scenario.sales_window,
+      storage: scenario.storage_window,
+      inbound: scenario.inbound_window,
+    },
+    collection_rate: scenario.collection_rate,
+  };
+}
+
+function makeBareGoodsFactoryQuote({ quoteId, formId, factoryId, priceCny, pkg, skuId = `sku-${quoteId}` }, overrides = {}) {
+  return makeSingleSkuCheckout({
+    quote_id: quoteId,
+    form_id: formId,
+    factory_id: factoryId,
+    observed_at: '2026-11-26T10:00:00Z',
+    raw_readback_ref: `ev-${quoteId}`,
+    pricing_basis: 'bare_goods_1688',
+    bare_goods_screening: true,
+    fx_cny_per_usd: 7.2,
+    pkg,
+    sku: {
+      component_id: 'unit', offer_id: `off-${quoteId}`, sku_id: skuId, factory_id: factoryId,
+      unit_price_cny: priceCny,
+    },
+    domestic_freight_cny_total: null,
+    ...overrides,
+  });
+}
+
 test('Stage 3A: r59 crosses_30pct never auto-sets owner_crossing_override:true and requires explicit allow_crossing_to_gate2_3:true before Gate 2/3 spend', async () => {
   const store = openSelectionStore(':memory:');
   try {
-    const pkg = { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 };
-    const cuFt = (12 * 8 * 4) / 1728;
-    const baseSc = {
-      id: 'sc-cross-44',
-      price_usd: 44.00,
-      available_date: '2025-05-01',
-      pkg,
-      fx_cny_per_usd: 7.2,
-      refund_fraction: 0.04,
-      physical_return_fraction: 0.04,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-      headhaul_usd: 2.0,
-      collection_rate: 0.005,
-      other_applicable_usd: 0,
-      sales_window: { from: '2027-02-01', through: '2027-10-14' },
-      storage_window: { from: '2027-02-01', through: '2027-09-30' },
-      inbound_window: { from: '2027-01-15', through: '2027-10-14' },
-    };
+    const baseSc = makeFactoryScreeningScenario('sc-cross-44');
+    const { pkg } = baseSc;
+    const cuFt = (pkg.length_in * pkg.width_in * pkg.height_in) / 1728;
     store.upsertCandidateForm({
       form_id: 'form-cross-auth',
       product_family_key: 'cross-auth',
@@ -1466,53 +1514,14 @@ test('Stage 3A: r59 crosses_30pct never auto-sets owner_crossing_override:true a
     const g1a = runGate1AForForm(store, { form_id: 'form-cross-auth', scenarios: [baseSc] });
     assert.equal(g1a.proceed_to_gate1b, true);
 
-    const mkQuote = (qid, facId, cny) => store.recordSourcingQuote1688({
-      quote_id: qid,
-      form_id: 'form-cross-auth',
-      factory_id: facId,
-      observed_at: '2026-11-26T10:00:00Z',
-      redacted_destination: '广东深圳',
-      raw_readback_ref: `ev-${qid}`,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      pricing_basis: 'bare_goods_1688',
-      bare_goods_screening: true,
-      fx_cny_per_usd: 7.2,
-      pkg,
-      ui_readback: DEFAULT_R59_UI_READBACK,
-      sku_lines: [{ component_id: 'unit', offer_id: `off-${qid}`, sku_id: `sku-${qid}`, factory_id: facId, pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: cny, regular_goods_promo_false: true }],
-      goods_cny_total: cny * 100,
-      domestic_freight_cny_total: null,
-    }).quote;
+    const mkQuote = (quoteId, factoryId, priceCny) => store.recordSourcingQuote1688(makeBareGoodsFactoryQuote({
+      quoteId, formId: 'form-cross-auth', factoryId, priceCny, pkg,
+    })).quote;
 
     const qWin = mkQuote('q-cross-win', 'fac-win', 35);
     const qLose = mkQuote('q-cross-lose', 'fac-lose', 130);
     const decl = g1a.declared_scenarios[0];
-    const esBuilder = () => ({
-      profile_revision: 59,
-      id: decl.id,
-      saleable_unit: '1 unit',
-      price_usd: decl.price_usd,
-      fx_cny_per_usd: decl.fx_cny_per_usd,
-      pkg,
-      headhaul: { usd_per_unit: decl.headhaul_usd, bond_included: true },
-      refund_fraction: 0.04,
-      physical_return_fraction: 0.04,
-      return_threshold: 0.081,
-      returns_processing_usd: 0,
-      is_apparel_or_shoes: false,
-      referral_terms: baseSc.referral_terms,
-      fulfillment_usd: decl.fulfillment_usd,
-      placement_usd: decl.placement_range_usd[1],
-      storage: { cubic_feet_per_unit: cuFt, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-      operating_period: 'off_peak',
-      operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-      fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: baseSc.sales_window, storage: baseSc.storage_window, inbound: baseSc.inbound_window },
-      collection_rate: 0.005,
-      other_applicable_usd: 0,
-      specific_rights_conflict: 'unknown',
-      strong_date_dependency: false,
-    });
+    const esBuilder = () => makeFactoryScreenInputs(baseSc, decl, cuFt);
 
     const g1bNoAuth = await runGate1BForForm(store, {
       form_id: 'form-cross-auth',
@@ -1594,25 +1603,9 @@ test('Stage 3A: r59 crosses_30pct never auto-sets owner_crossing_override:true a
 test('Stage 3A: empty historical factory_id is never miscounted via quote_id, AI 1-3 factory cap holds, and manual_owner_entry:true allows 4th+ complete-kit factories', async () => {
   const store = openSelectionStore(':memory:');
   try {
-    const pkg = { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 };
-    const cuFt = (12 * 8 * 4) / 1728;
-    const baseSc = {
-      id: 'sc-cap-44',
-      price_usd: 44.00,
-      available_date: '2025-05-01',
-      pkg,
-      fx_cny_per_usd: 7.2,
-      refund_fraction: 0.04,
-      physical_return_fraction: 0.04,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-      headhaul_usd: 2.0,
-      collection_rate: 0.005,
-      other_applicable_usd: 0,
-      sales_window: { from: '2027-02-01', through: '2027-10-14' },
-      storage_window: { from: '2027-02-01', through: '2027-09-30' },
-      inbound_window: { from: '2027-01-15', through: '2027-10-14' },
-    };
+    const baseSc = makeFactoryScreeningScenario('sc-cap-44');
+    const { pkg } = baseSc;
+    const cuFt = (pkg.length_in * pkg.width_in * pkg.height_in) / 1728;
 
     store.upsertCandidateForm({
       form_id: 'form-hist-empty-fac',
@@ -1623,23 +1616,18 @@ test('Stage 3A: empty historical factory_id is never miscounted via quote_id, AI
     });
     const g1aHist = runGate1AForForm(store, { form_id: 'form-hist-empty-fac', scenarios: [baseSc] });
     const declHist = g1aHist.declared_scenarios[0];
-    const mkHistNoFac = (qid, offerId, cny) => store.recordSourcingQuote1688({
+    const mkHistNoFac = (qid, offerId, cny) => store.recordSourcingQuote1688(makeSingleSkuCheckout({
       quote_id: qid,
       form_id: 'form-hist-empty-fac',
       observed_at: '2026-11-26T10:00:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: `ev-${qid}`,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
       pricing_basis: 'bare_goods_1688',
       bare_goods_screening: true,
       fx_cny_per_usd: 7.2,
       pkg,
-      ui_readback: DEFAULT_R59_UI_READBACK,
-      sku_lines: [{ component_id: 'unit', offer_id: offerId, sku_id: `sku-${qid}`, pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: cny, regular_goods_promo_false: true }],
-      goods_cny_total: cny * 100,
+      sku: { component_id: 'unit', offer_id: offerId, sku_id: `sku-${qid}`, unit_price_cny: cny },
       domestic_freight_cny_total: null,
-    }).quote;
+    })).quote;
     const h1 = mkHistNoFac('q-hist-1', 'off-h1', 35);
     const h2 = mkHistNoFac('q-hist-2', 'off-h2', 128);
     const h3 = mkHistNoFac('q-hist-3', 'off-h3', 132);
@@ -1650,31 +1638,7 @@ test('Stage 3A: empty historical factory_id is never miscounted via quote_id, AI
       existing_quotes: [h1, h2, h3],
       profile_revision: 59,
       as_of_date: '2026-11-26',
-      early_screen_builder: () => ({
-        profile_revision: 59,
-        id: declHist.id,
-        saleable_unit: '1 unit',
-        price_usd: declHist.price_usd,
-        fx_cny_per_usd: declHist.fx_cny_per_usd,
-        pkg,
-        headhaul: { usd_per_unit: declHist.headhaul_usd, bond_included: true },
-        refund_fraction: 0.04,
-        physical_return_fraction: 0.04,
-        return_threshold: 0.081,
-        returns_processing_usd: 0,
-        is_apparel_or_shoes: false,
-        referral_terms: baseSc.referral_terms,
-        fulfillment_usd: declHist.fulfillment_usd,
-        placement_usd: declHist.placement_range_usd[1],
-        storage: { cubic_feet_per_unit: cuFt, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-        operating_period: 'off_peak',
-        operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-        fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: baseSc.sales_window, storage: baseSc.storage_window, inbound: baseSc.inbound_window },
-        collection_rate: 0.005,
-        other_applicable_usd: 0,
-        specific_rights_conflict: 'unknown',
-        strong_date_dependency: false,
-      }),
+      early_screen_builder: () => makeFactoryScreenInputs(baseSc, declHist, cuFt),
     });
     assert.equal(g1bHistCross.margin_interval_verdict, 'crosses_30pct');
     assert.equal(g1bHistCross.checked_factory_quotes_count, 0, 'Historical quotes without factory_id must NOT be miscounted via quote_id/offer_id');
@@ -1886,70 +1850,16 @@ test('Stage 3A Astra review regressions: identity normalization, conflict/compon
 
   const store = openSelectionStore(':memory:');
   try {
-    const baseSc = {
-      id: 'sc-reg-44',
-      price_usd: 44.00,
-      available_date: '2025-05-01',
-      pkg,
-      fx_cny_per_usd: 7.2,
-      refund_fraction: 0.04,
-      physical_return_fraction: 0.04,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-      headhaul_usd: 2.0,
-      collection_rate: 0.005,
-      other_applicable_usd: 0,
-      sales_window: { from: '2027-02-01', through: '2027-10-14' },
-      storage_window: { from: '2027-02-01', through: '2027-09-30' },
-      inbound_window: { from: '2027-01-15', through: '2027-10-14' },
-    };
+    const baseSc = makeFactoryScreeningScenario('sc-reg-44');
     const mkEsBuilder = (decl, extra = {}) => ({ quote }) => ({
-      profile_revision: 59,
-      id: decl.id,
-      saleable_unit: '1 unit',
-      price_usd: decl.price_usd,
-      fx_cny_per_usd: decl.fx_cny_per_usd,
-      pkg,
-      headhaul: { usd_per_unit: decl.headhaul_usd, bond_included: true },
-      refund_fraction: 0.04,
-      physical_return_fraction: 0.04,
-      return_threshold: 0.081,
-      returns_processing_usd: 0,
-      is_apparel_or_shoes: false,
-      referral_terms: baseSc.referral_terms,
-      fulfillment_usd: decl.fulfillment_usd,
-      placement_usd: decl.placement_range_usd[1],
-      storage: { cubic_feet_per_unit: cuFt, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-      operating_period: 'off_peak',
-      operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-      fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: baseSc.sales_window, storage: baseSc.storage_window, inbound: baseSc.inbound_window },
-      collection_rate: 0.005,
-      other_applicable_usd: 0,
-      specific_rights_conflict: 'unknown',
-      strong_date_dependency: false,
+      ...makeFactoryScreenInputs(baseSc, decl, cuFt),
       ...(typeof extra === 'function' ? extra(quote) : extra),
     });
 
-    const mkSingleQ = (formId, qid, facId, cny, extra = {}) => ({
-      quote_id: qid,
-      form_id: formId,
-      factory_id: facId,
-      spec_variant_key: 'v1',
-      observed_at: '2026-11-26T10:00:00Z',
-      redacted_destination: '广东深圳',
-      raw_readback_ref: `ev-${qid}`,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      pricing_basis: 'bare_goods_1688',
-      bare_goods_screening: true,
-      fx_cny_per_usd: 7.2,
-      pkg,
-      ui_readback: DEFAULT_R59_UI_READBACK,
-      sku_lines: [{ component_id: 'unit', offer_id: `off-${qid}`, sku_id: `s-${qid}`, factory_id: facId, pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: cny, regular_goods_promo_false: true }],
-      goods_cny_total: cny * 100,
-      domestic_freight_cny_total: null,
-      ...extra,
-    });
+    const mkSingleQ = (formId, quoteId, factoryId, priceCny, extra = {}) => makeBareGoodsFactoryQuote(
+      { quoteId, formId, factoryId, priceCny, pkg, skuId: `s-${quoteId}` },
+      { spec_variant_key: 'v1', ...extra },
+    );
 
     store.upsertCandidateForm({
       form_id: 'form-reg-a',
@@ -2123,22 +2033,14 @@ test('Stage 3A independent audit hardening: evergreen Q4 peak missing kit compon
       buyer_task: 'Hold items',
       saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
     });
-    const baseQuote = extra => ({
+    const baseQuote = extra => makeSingleSkuCheckout({
       quote_id: `q-em-${Math.random().toString(36).slice(2, 8)}`,
       form_id: 'form-embed-email',
       observed_at: '2026-11-26',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-em',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
       pricing_basis: 'bare_goods_1688',
       bare_goods_screening: true,
-      ui_readback: DEFAULT_R59_UI_READBACK,
-      sku_lines: [{
-        component_id: 'unit', offer_id: 'off-1', sku_id: 'sku-1', pack_multiple: 1,
-        qty_per_saleable_set: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 35, regular_goods_promo_false: true,
-      }],
-      goods_cny_total: 3500,
+      sku: { component_id: 'unit', offer_id: 'off-1', sku_id: 'sku-1', unit_price_cny: 35 },
       ...extra,
     });
     assert.throws(
@@ -2152,25 +2054,9 @@ test('Stage 3A independent audit hardening: evergreen Q4 peak missing kit compon
       'Embedded email inside company_name must be rejected',
     );
 
-    const pkg = { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 };
+    const baseSc = makeFactoryScreeningScenario('sc-batch-man', { priceUsd: 45, refundFraction: 0.05, headhaulUsd: 1.8 });
+    const { pkg } = baseSc;
     const cuFt = Number(((pkg.length_in * pkg.width_in * pkg.height_in) / 1728).toFixed(6));
-    const baseSc = {
-      id: 'sc-batch-man',
-      price_usd: 45,
-      available_date: '2025-05-01',
-      pkg,
-      fx_cny_per_usd: 7.2,
-      refund_fraction: 0.05,
-      physical_return_fraction: 0.05,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-      headhaul_usd: 1.8,
-      collection_rate: 0.005,
-      other_applicable_usd: 0,
-      sales_window: { from: '2027-02-01', through: '2027-10-14' },
-      storage_window: { from: '2027-02-01', through: '2027-09-30' },
-      inbound_window: { from: '2027-01-15', through: '2027-10-14' },
-    };
     const formSpecM = {
       form_id: 'form-batch-man4',
       product_family_key: 'batch-man4',
@@ -2181,54 +2067,11 @@ test('Stage 3A independent audit hardening: evergreen Q4 peak missing kit compon
     store.upsertCandidateForm(formSpecM);
     const g1aM = runGate1AForForm(store, { form_id: 'form-batch-man4', scenarios: [baseSc] });
     const declM = g1aM.declared_scenarios[0];
-    const mkFailQ = (qid, fid, priceCny) => ({
-      quote_id: qid,
-      form_id: 'form-batch-man4',
-      factory_id: fid,
-      spec_variant_key: 'std-v1',
-      observed_at: '2026-11-26T10:00:00Z',
-      redacted_destination: '广东深圳',
-      raw_readback_ref: `ev-${qid}`,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      pricing_basis: 'bare_goods_1688',
-      bare_goods_screening: true,
-      fx_cny_per_usd: 7.2,
-      pkg,
-      ui_readback: DEFAULT_R59_UI_READBACK,
-      sku_lines: [{
-        component_id: 'unit', offer_id: `off-${qid}`, sku_id: `sku-${qid}`, factory_id: fid,
-        pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 100, ordered_qty: 100,
-        unit_price_cny: priceCny, regular_goods_promo_false: true,
-      }],
-      goods_cny_total: priceCny * 100,
-      domestic_freight_cny_total: null,
-    });
-    const esBuilderM = () => ({
-      profile_revision: 59,
-      id: declM.id,
-      saleable_unit: '1 unit',
-      price_usd: declM.price_usd,
-      fx_cny_per_usd: declM.fx_cny_per_usd,
-      pkg,
-      headhaul: { usd_per_unit: declM.headhaul_usd, bond_included: true },
-      refund_fraction: 0.05,
-      physical_return_fraction: 0.05,
-      return_threshold: 0.081,
-      returns_processing_usd: 0,
-      is_apparel_or_shoes: false,
-      referral_terms: baseSc.referral_terms,
-      fulfillment_usd: declM.fulfillment_usd,
-      placement_usd: declM.placement_range_usd[1],
-      storage: { cubic_feet_per_unit: cuFt, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-      operating_period: 'off_peak',
-      operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-      fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: baseSc.sales_window, storage: baseSc.storage_window, inbound: baseSc.inbound_window },
-      collection_rate: 0.005,
-      other_applicable_usd: 0,
-      specific_rights_conflict: 'unknown',
-      strong_date_dependency: false,
-    });
+    const mkFailQ = (quoteId, factoryId, priceCny) => makeBareGoodsFactoryQuote(
+      { quoteId, formId: formSpecM.form_id, factoryId, priceCny, pkg },
+      { spec_variant_key: 'std-v1' },
+    );
+    const esBuilderM = () => makeFactoryScreenInputs(baseSc, declM, cuFt);
     store.recordSourcingQuotesBatch1688([
       mkFailQ('qm-1', 'fm-1', 150),
       mkFailQ('qm-2', 'fm-2', 148),
@@ -2270,25 +2113,9 @@ test('Stage 3A independent audit hardening: evergreen Q4 peak missing kit compon
   await withTempDirAsync('stage3a-cli-man4-', async tmpDir => {
     const dbPath = join(tmpDir, 'sel.sqlite');
     const cliStore = openSelectionStore(dbPath);
-    const pkg = { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 };
+    const baseSc = makeFactoryScreeningScenario('sc-cli-man', { priceUsd: 45, refundFraction: 0.05, headhaulUsd: 1.8 });
+    const { pkg } = baseSc;
     const cuFt = Number(((pkg.length_in * pkg.width_in * pkg.height_in) / 1728).toFixed(6));
-    const baseSc = {
-      id: 'sc-cli-man',
-      price_usd: 45,
-      available_date: '2025-05-01',
-      pkg,
-      fx_cny_per_usd: 7.2,
-      refund_fraction: 0.05,
-      physical_return_fraction: 0.05,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-      headhaul_usd: 1.8,
-      collection_rate: 0.005,
-      other_applicable_usd: 0,
-      sales_window: { from: '2027-02-01', through: '2027-10-14' },
-      storage_window: { from: '2027-02-01', through: '2027-09-30' },
-      inbound_window: { from: '2027-01-15', through: '2027-10-14' },
-    };
     cliStore.upsertCandidateForm({
       form_id: 'form-cli-man4',
       product_family_key: 'cli-man4',
@@ -2298,54 +2125,11 @@ test('Stage 3A independent audit hardening: evergreen Q4 peak missing kit compon
     });
     const g1aC = runGate1AForForm(cliStore, { form_id: 'form-cli-man4', scenarios: [baseSc] });
     const declC = g1aC.declared_scenarios[0];
-    const mkCliQ = (qid, fid, priceCny) => ({
-      quote_id: qid,
-      form_id: 'form-cli-man4',
-      factory_id: fid,
-      spec_variant_key: 'std-cli',
-      observed_at: '2026-11-26T10:00:00Z',
-      redacted_destination: '广东深圳',
-      raw_readback_ref: `ev-${qid}`,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      pricing_basis: 'bare_goods_1688',
-      bare_goods_screening: true,
-      fx_cny_per_usd: 7.2,
-      pkg,
-      ui_readback: DEFAULT_R59_UI_READBACK,
-      sku_lines: [{
-        component_id: 'unit', offer_id: `off-${qid}`, sku_id: `sku-${qid}`, factory_id: fid,
-        pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 100, ordered_qty: 100,
-        unit_price_cny: priceCny, regular_goods_promo_false: true,
-      }],
-      goods_cny_total: priceCny * 100,
-      domestic_freight_cny_total: null,
-    });
-    const esSc = {
-      profile_revision: 59,
-      id: declC.id,
-      saleable_unit: '1 unit',
-      price_usd: declC.price_usd,
-      fx_cny_per_usd: declC.fx_cny_per_usd,
-      pkg,
-      headhaul: { usd_per_unit: declC.headhaul_usd, bond_included: true },
-      refund_fraction: 0.05,
-      physical_return_fraction: 0.05,
-      return_threshold: 0.081,
-      returns_processing_usd: 0,
-      is_apparel_or_shoes: false,
-      referral_terms: baseSc.referral_terms,
-      fulfillment_usd: declC.fulfillment_usd,
-      placement_usd: declC.placement_range_usd[1],
-      storage: { cubic_feet_per_unit: cuFt, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-      operating_period: 'off_peak',
-      operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-      fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: baseSc.sales_window, storage: baseSc.storage_window, inbound: baseSc.inbound_window },
-      collection_rate: 0.005,
-      other_applicable_usd: 0,
-      specific_rights_conflict: 'unknown',
-      strong_date_dependency: false,
-    };
+    const mkCliQ = (quoteId, factoryId, priceCny) => makeBareGoodsFactoryQuote(
+      { quoteId, formId: 'form-cli-man4', factoryId, priceCny, pkg },
+      { spec_variant_key: 'std-cli' },
+    );
+    const esSc = makeFactoryScreenInputs(baseSc, declC, cuFt);
     cliStore.recordSourcingQuotesBatch1688([
       mkCliQ('qc-1', 'fc-1', 150),
       mkCliQ('qc-2', 'fc-2', 148),
@@ -2481,34 +2265,21 @@ test('Issue #23 (ADR-0002): SQLite CHECK migration allows null domestic_freight_
       assert.equal(qBare.quote.domestic_freight_cny_total, null);
       assert.equal(store.getQuoteById('q-old-fac').quote_status, 'superseded_uncompetitive');
 
-      const qBareWithAdvisory = store.recordSourcingQuote1688({
+      const qBareWithAdvisory = store.recordSourcingQuote1688(makeSingleSkuCheckout({
         quote_id: 'q-bare-advisory',
         form_id: 'f-mig',
         factory_id: 'fac-bare-3',
         spec_variant_key: 'std-v1',
         observed_at: '2026-11-26T11:00:00Z',
-        redacted_destination: '广东深圳',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
         quote_status: 'verified',
-        goods_cny_total: 3800,
         domestic_freight_cny_total: 500,
         fx_cny_per_usd: 7.2,
         raw_readback_ref: 'readback://1688/offer-3',
-        ui_readback: DEFAULT_R59_UI_READBACK,
-        sku_lines: [{
-          component_id: 'unit',
-          offer_id: 'offer-3',
-          sku_id: 'sku-3',
-          factory_id: 'fac-bare-3',
-          pack_multiple: 1,
-          qty_per_saleable_set: 1,
-          moq_qty: 100,
-          ordered_qty: 100,
+        sku: {
+          component_id: 'unit', offer_id: 'offer-3', sku_id: 'sku-3', factory_id: 'fac-bare-3',
           unit_price_cny: 38,
-          regular_goods_promo_false: true,
-        }],
-      });
+        },
+      }));
       assert.equal(qBareWithAdvisory.quote.quote_status, 'verified');
       assert.equal(store.getQuoteById('q-bare-cheaper').quote_status, 'superseded_uncompetitive');
     } finally {
@@ -3242,15 +3013,16 @@ test('Issue #23 adversarial review regressions: raw-ingest SP-API calibration pr
         as_of_date: '2026-11-26',
         sourcing_executor: async () => ({
           status: 'quoted',
-          quote: {
+          quote: makeSingleSkuCheckout({
             quote_id: 'q-st3-usw', factory_id: 'fac-st3', observed_at: '2026-11-26T10:00:00Z',
-            redacted_destination: '广东深圳', raw_readback_ref: 'rb://st3',
-            goods_first_order_promotion: false, freight_first_order_promotion: false,
+            raw_readback_ref: 'rb://st3',
             fx_cny_per_usd: 7.2, pkg: ISSUE23_STD_PKG,
-            ui_readback: DEFAULT_R59_UI_READBACK,
-            sku_lines: [{ component_id: 'unit', offer_id: 'o-s3', sku_id: 's-s3', factory_id: 'fac-st3', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 42, regular_goods_promo_false: true }],
-            goods_cny_total: 4200, domestic_freight_cny_total: null,
-          },
+            sku: {
+              component_id: 'unit', offer_id: 'o-s3', sku_id: 's-s3', factory_id: 'fac-st3',
+              unit_price_cny: 42,
+            },
+            domestic_freight_cny_total: null,
+          }),
         }),
         deep_research_executor: async ({ form }) => {
           const batchCopy = structuredClone(synthBatch);
@@ -3458,36 +3230,26 @@ test('1688 superseded_uncompetitive archival, expires_at:null, incomplete_cross_
           collection_rate: 0.006,
         }],
       });
-      const qExpensive = gateDb.recordSourcingQuote1688({
+      const qExpensive = gateDb.recordSourcingQuote1688(makeSingleSkuCheckout({
         quote_id: 'q-expensive-first',
         form_id: 'form-1688-supersede',
         spec_variant_key: 'walnut-24cm-fullkit',
         observed_at: '2026-11-24',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'ev-q-exp',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        ui_readback: DEFAULT_R59_UI_READBACK,
-        sku_lines: [{ component_id: 'tray', offer_id: 'off-expensive', sku_id: 's1', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 165, regular_goods_promo_false: true }],
-        goods_cny_total: 16500,
+        sku: { component_id: 'tray', offer_id: 'off-expensive', sku_id: 's1', moq_qty: 10, unit_price_cny: 165 },
         domestic_freight_cny_total: 200,
-      }).quote;
+      })).quote;
       assert.equal(qExpensive.expires_at, null, 'Quotes keep expires_at: null with zero 30-day expiry nag');
 
-      gateDb.recordSourcingQuote1688({
+      gateDb.recordSourcingQuote1688(makeSingleSkuCheckout({
         quote_id: 'q-cheaper-second',
         form_id: 'form-1688-supersede',
         spec_variant_key: 'walnut-24cm-fullkit',
         observed_at: '2026-11-24',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'ev-q-cheap',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        ui_readback: DEFAULT_R59_UI_READBACK,
-        sku_lines: [{ component_id: 'tray', offer_id: 'off-cheaper', sku_id: 's2', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 72, regular_goods_promo_false: true }],
-        goods_cny_total: 7200,
+        sku: { component_id: 'tray', offer_id: 'off-cheaper', sku_id: 's2', moq_qty: 10, unit_price_cny: 72 },
         domestic_freight_cny_total: 180,
-      });
+      }));
       const allQuotes = gateDb.getQuotesForForm('form-1688-supersede');
       assert.equal(allQuotes.find(q => q.quote_id === 'q-expensive-first').quote_status, 'superseded_uncompetitive');
       assert.equal(allQuotes.find(q => q.quote_id === 'q-cheaper-second').quote_status, 'verified');
@@ -3585,21 +3347,16 @@ test('1688 superseded_uncompetitive archival, expires_at:null, incomplete_cross_
         early_screen_builder: seqEarlyBuilder,
         sourcing_executor: async () => ({
           status: 'quoted',
-          quote: {
+          quote: makeSingleSkuCheckout({
             quote_id: 'q-seq-1-exp',
             spec_variant_key: 'mug-rack-std',
             observed_at: '2026-11-24',
-            redacted_destination: '广东深圳',
             raw_readback_ref: 'ev-seq-1',
             fx_cny_per_usd: 7.2,
             pkg: seqPkg,
-            goods_first_order_promotion: false,
-            freight_first_order_promotion: false,
-            ui_readback: DEFAULT_R59_UI_READBACK,
-            sku_lines: [{ component_id: 'rack', offer_id: 'off-1', sku_id: 'sk-1', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 155, regular_goods_promo_false: true }],
-            goods_cny_total: 15500,
+            sku: { component_id: 'rack', offer_id: 'off-1', sku_id: 'sk-1', moq_qty: 10, unit_price_cny: 155 },
             domestic_freight_cny_total: 200,
-          },
+          }),
         }),
       });
       assert.equal(g1bFirstFail.status, 'gate1b_pending');
@@ -3612,21 +3369,16 @@ test('1688 superseded_uncompetitive archival, expires_at:null, incomplete_cross_
         early_screen_builder: seqEarlyBuilder,
         sourcing_executor: async () => ({
           status: 'quoted',
-          quote: {
+          quote: makeSingleSkuCheckout({
             quote_id: 'q-seq-2-cheap',
             spec_variant_key: 'mug-rack-std',
             observed_at: '2026-11-24',
-            redacted_destination: '广东深圳',
             raw_readback_ref: 'ev-seq-2',
             fx_cny_per_usd: 7.2,
             pkg: seqPkg,
-            goods_first_order_promotion: false,
-            freight_first_order_promotion: false,
-            ui_readback: DEFAULT_R59_UI_READBACK,
-            sku_lines: [{ component_id: 'rack', offer_id: 'off-2', sku_id: 'sk-2', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 62, regular_goods_promo_false: true }],
-            goods_cny_total: 6200,
+            sku: { component_id: 'rack', offer_id: 'off-2', sku_id: 'sk-2', moq_qty: 10, unit_price_cny: 62 },
             domestic_freight_cny_total: 180,
-          },
+          }),
         }),
       });
       assert.equal(g1bSecondPass.status, 'gate1b_passed');
@@ -3685,21 +3437,19 @@ test('1688 superseded_uncompetitive archival, expires_at:null, incomplete_cross_
           const unitCny = batchFactoryCalls === 1 ? 150 : 42;
           return {
             status: 'quoted',
-            quote: {
+            quote: makeSingleSkuCheckout({
               quote_id: `q-r2-b-${batchFactoryCalls}`,
               spec_variant_key: 'mug-rack-v1',
               observed_at: '2026-11-24',
-              redacted_destination: '广东深圳',
               raw_readback_ref: `ev-b-${batchFactoryCalls}`,
               fx_cny_per_usd: 7.2,
               pkg: stdPkg,
-              goods_first_order_promotion: false,
-              freight_first_order_promotion: false,
-              ui_readback: DEFAULT_R59_UI_READBACK,
-              sku_lines: [{ component_id: 'rack', offer_id: `ob-${batchFactoryCalls}`, sku_id: `sb-${batchFactoryCalls}`, pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: unitCny, regular_goods_promo_false: true }],
-              goods_cny_total: unitCny * 100,
+              sku: {
+                component_id: 'rack', offer_id: `ob-${batchFactoryCalls}`,
+                sku_id: `sb-${batchFactoryCalls}`, moq_qty: 10, unit_price_cny: unitCny,
+              },
               domestic_freight_cny_total: 150,
-            },
+            }),
           };
         },
       };
@@ -3768,23 +3518,22 @@ test('1688 superseded_uncompetitive archival, expires_at:null, incomplete_cross_
         }],
       });
       for (const idx of [1, 2]) {
-        r3Store.recordSourcingQuote1688({
+        r3Store.recordSourcingQuote1688(makeSingleSkuCheckout({
           quote_id: `q-samefac-${idx}`,
           form_id: 'form-r3-same-fac',
           factory_id: 'fac-1',
           spec_variant_key: `sku-var-${idx}`,
           observed_at: '2026-11-24',
-          redacted_destination: '广东深圳',
           raw_readback_ref: `ev-sf-${idx}`,
           fx_cny_per_usd: 7.2,
           pkg: stdPkg,
-          goods_first_order_promotion: false,
-          freight_first_order_promotion: false,
-          ui_readback: DEFAULT_R59_UI_READBACK,
-          sku_lines: [{ component_id: 'stand', offer_id: 'offer-same-factory-1', sku_id: `sku-${idx}`, pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 155 + idx, regular_goods_promo_false: true }],
+          sku: {
+            component_id: 'stand', offer_id: 'offer-same-factory-1', sku_id: `sku-${idx}`, moq_qty: 10,
+            unit_price_cny: 155 + idx,
+          },
           goods_cny_total: (155 + idx) * 100,
           domestic_freight_cny_total: 180,
-        });
+        }));
       }
       const g1bSameFac = await runGate1BForForm(r3Store, {
         form_id: 'form-r3-same-fac',
@@ -3792,22 +3541,20 @@ test('1688 superseded_uncompetitive archival, expires_at:null, incomplete_cross_
         as_of_date: '2026-11-24',
         sourcing_executor: async () => ({
           status: 'quoted',
-          quote: {
+          quote: makeSingleSkuCheckout({
             quote_id: 'q-fac2-fail',
             factory_id: 'fac-2',
             spec_variant_key: 'sku-var-fac2',
             observed_at: '2026-11-24',
-            redacted_destination: '广东深圳',
             raw_readback_ref: 'ev-sf-3',
             fx_cny_per_usd: 7.2,
             pkg: stdPkg,
-            goods_first_order_promotion: false,
-            freight_first_order_promotion: false,
-            ui_readback: DEFAULT_R59_UI_READBACK,
-            sku_lines: [{ component_id: 'stand', offer_id: 'offer-second-factory-2', sku_id: 'sku-f2', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 150, regular_goods_promo_false: true }],
-            goods_cny_total: 15000,
+            sku: {
+              component_id: 'stand', offer_id: 'offer-second-factory-2', sku_id: 'sku-f2', moq_qty: 10,
+              unit_price_cny: 150,
+            },
             domestic_freight_cny_total: 180,
-          },
+          }),
         }),
         early_screen_builder: ({ form }) => {
           const ds = JSON.parse(form.gate1a_result_json).declared_scenarios;

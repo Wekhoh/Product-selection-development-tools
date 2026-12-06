@@ -68,6 +68,15 @@ Review each stage when new evidence changes a consequential assumption. Requirem
 
 Write acceptance before implementation, exercise meaningful behavior and error cases during implementation, and finish with integrated workflow acceptance. Do not defer all testing until the application is built. The authorized bounded source-to-score feasibility trial informs the design before major implementation; it is not a production release or an excuse to leave required dimensions unavailable. Use the existing [archived first-release acceptance](archive/design/FIRST-RELEASE.draft.md) and [archived pretrial review](archive/reviews/20261113-scoring-pretrial.md) to distinguish unresolved business decisions, source limitations, routine engineering work and later product choices. Reuse unchanged reviewed definitions and recheck changed dependencies rather than restart the entire interview or audit.
 
+### Reproduce a generated test case
+
+The offline property tests use Node's built-in test runner. The default seed is `0x5eed1234`. A failure reports the seed, the case index, the original input and a smaller failing input. To replay the generated cases in PowerShell, set the reported seed and run the four files together.
+
+```powershell
+$env:PROPERTY_SEED = '0x5eed1234'
+node --test test/calendar-properties.test.mjs test/economics-properties.test.mjs test/workflow-properties.test.mjs test/property-runner.test.mjs
+```
+
 ## Assign work to code and AI deliberately
 
 Follow Product-P3: use ordinary code for settled deterministic transformations, arithmetic, validation and state handling; use AI for evidence interpretation, synthesis and adaptive research where it adds value. AI may call existing tools rather than reproduce their logic. Reuse a maintained implementation before writing a new script when it fits the agreed need.

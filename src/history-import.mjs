@@ -9,7 +9,7 @@ import { inspectMcpReceiptBilling, parseMcpReceiptText } from './adapters/mcp-en
 import { prepareDiscovery, attachDiscovery } from './discovery.mjs';
 import { resolveChannelMeta } from './discovery-channels.mjs';
 import { scoreBatch } from './scoring.mjs';
-import { batchSpecification, evaluationSpecification, formFromBatchCandidate, specificationSha256 } from './candidate-specification.mjs';
+import { batchSpecification, evaluationSpecification, formFromBatchCandidate, scoredEvaluationPeriods, specificationSha256 } from './candidate-specification.mjs';
 import { renderReport } from './report.mjs';
 import { serializeRedactedResultBytes } from './contracts.mjs';
 import { getFba2027RateTableSnapshot } from './fba-calculator.mjs';
@@ -569,34 +569,13 @@ export function replayBatchIntoStore(store, {
       if (qualification?.counts_toward_target && spec.spec_version != null) presentationSpecs.push(spec);
       const linkedAttempts = findMatchingAttemptIdsForCandidate(store, inputCand, source_attempt_ids, repoRoot);
 
-      const periods = Array.isArray(scored.operating_periods) && scored.operating_periods.length > 0
-        ? scored.operating_periods
-        : [{
-          id: 'annual',
-          queue: scored.queue,
-          covered_weight: scored.covered_weight,
-          supported_range: scored.supported_range,
-          total_range: scored.total_range,
-        }];
-
-      for (const p of periods) {
+      for (const period of scoredEvaluationPeriods(scored, candId)) {
         const evRes = store.recordEvaluation({
           form_id: formId,
-          period_id: p.id,
+          ...period,
           profile_revision: profile.revision,
           evidence_bundle_sha256: bundleHash,
           qualification,
-          sort_keys: {
-            queue: p.queue ?? scored.queue,
-            total_range: p.total_range ?? null,
-            supported_range: p.supported_range ?? null,
-            covered_weight: p.covered_weight ?? 0,
-            candidate_id: candId,
-          },
-          queue_bucket: p.queue ?? scored.queue,
-          covered_weight: p.covered_weight ?? 0,
-          supported_range: p.supported_range ?? [0, 0],
-          total_range: p.total_range ?? null,
           result_sha256: perCandidateSha,
           html_sha256: batchHtmlSha,
           receipt: {

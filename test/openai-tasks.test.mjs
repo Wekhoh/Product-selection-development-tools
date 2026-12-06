@@ -361,6 +361,34 @@ function makeValidReviewOutput(frozenPacket, overrides = {}) {
   };
 }
 
+function socialBridgeResult(overrides) {
+  return {
+    schema_version: 1,
+    contract: 'SocialBridgeExtractor',
+    status: 'no_buyable_product',
+    platform: 'reddit',
+    source_url: 'https://www.reddit.com/r/tools/comments/synth1/post/',
+    source_ref: null,
+    observed_at: '2026-11-20',
+    event_dedup_key: 'reddit:synth1',
+    buyer_task: null,
+    candidate_phrases: [],
+    notes: null,
+    ...overrides,
+  };
+}
+
+function supportedReviewJudgeResult(overrides) {
+  return {
+    schema_version: 1,
+    contract: 'PainPointAndRubricJudge',
+    status: 'supported',
+    support_level: 'moderate',
+    counter_evidence: [],
+    ...overrides,
+  };
+}
+
 function createMockSpawn(handler) {
   const calls = [];
   const spawnImpl = (command, args, options) => {
@@ -1296,28 +1324,28 @@ test('codex-runner (P1-06, P1-07, P0-24, P1-19): isolated empty sandbox, attachm
         }
       };
     });
-    const timeoutClosedEnv = await runCodexEvidenceReview({ ...authorizedPacket, review_id: 'rev-synth-timeout-a' }, {
+    const closingReview = runCodexEvidenceReview({ ...authorizedPacket, review_id: 'rev-synth-timeout-a' }, {
       enabled: true,
       testMode: true,
       timeoutMs: 60,
       imagePaths: [imgPath],
       spawnImpl: closingTimeoutSpawn,
     });
-    assert.equal(timeoutClosedEnv.status, 'pending_recovery');
-    assert.equal(timeoutClosedEnv.execution_status, 'pending_recovery');
-    assert.equal(timeoutClosedEnv.termination_uncertain, false);
-    assert.deepEqual(timeoutClosedEnv.attachment_sha256s, [expectedImgSha]);
-
     // Case B: Process never closes even after SIGKILL escalation -> termination_uncertain: true
     const { spawnImpl: stuckTimeoutSpawn } = createMockSpawn(() => {
       // Never emits close
     });
-    const timeoutUncertainEnv = await runCodexEvidenceReview({ ...authorizedPacket, review_id: 'rev-synth-timeout-b' }, {
+    const stuckReview = runCodexEvidenceReview({ ...authorizedPacket, review_id: 'rev-synth-timeout-b' }, {
       enabled: true,
       testMode: true,
       timeoutMs: 60,
       spawnImpl: stuckTimeoutSpawn,
     });
+    const [timeoutClosedEnv, timeoutUncertainEnv] = await Promise.all([closingReview, stuckReview]);
+    assert.equal(timeoutClosedEnv.status, 'pending_recovery');
+    assert.equal(timeoutClosedEnv.execution_status, 'pending_recovery');
+    assert.equal(timeoutClosedEnv.termination_uncertain, false);
+    assert.deepEqual(timeoutClosedEnv.attachment_sha256s, [expectedImgSha]);
     assert.equal(timeoutUncertainEnv.status, 'pending_recovery');
     assert.equal(timeoutUncertainEnv.execution_status, 'pending_recovery');
     assert.equal(timeoutUncertainEnv.termination_uncertain, true);
@@ -1501,20 +1529,14 @@ test('workflow-tasks Tasks 2-6 (P1-10, P1-11, P1-14, P2-05): full-envelope refus
   assert.equal(socialReq.model, 'gpt-6.1-terra');
   assert.deepEqual(socialReq.reasoning, { effort: 'xhigh' });
 
-  const validSocialObj = {
-    schema_version: 1,
-    contract: 'SocialBridgeExtractor',
+  const validSocialObj = socialBridgeResult({
     status: 'extracted',
-    platform: 'reddit',
     source_url: 'https://www.reddit.com/r/woodworking/comments/synth99/stop_block/',
-    source_ref: null,
-    observed_at: '2026-11-20',
     event_dedup_key: 'reddit:synth99',
     verbatim_excerpt: 'zero-deflection anodized miter track flip stop',
     buyer_task: 'Repeatable miter track flip-stop positioning',
     candidate_phrases: ['miter track flip stop', 't track stop block'],
-    notes: null,
-  };
+  });
   const fullSocialJson = JSON.stringify(validSocialObj);
   const splitPoint = Math.floor(fullSocialJson.length / 2);
 
@@ -1693,20 +1715,16 @@ test('workflow-tasks Tasks 2-6 (P1-10, P1-11, P1-14, P2-05): full-envelope refus
   // P1-11: Model emitting `proposed_score`, `score`, `item_score`, `points`, or `earned_points` MUST be rejected!
   for (const forbiddenScoreKey of ['proposed_score', 'score', 'item_score', 'points', 'earned_points']) {
     assert.throws(
-      () => parseReviewJudgeResult({
-        schema_version: 1,
-        contract: 'PainPointAndRubricJudge',
+      () => parseReviewJudgeResult(supportedReviewJudgeResult({
         item_id: 'feasible_light_differentiation',
-        status: 'supported',
         support_level: 'strong',
         [forbiddenScoreKey]: 0.5,
         reason: 'Attempted numeric AI scoring.',
         evidence_refs: ['rev-pack-1'],
-        counter_evidence: [],
         review_citations: [
           { review_id: 'R-SYNTH-1', sku_verified: true, variant_sku: 'STYLE-2PC-RED', excerpt: 'brass knob loosens' },
         ],
-      }),
+      })),
       /forbidden/i,
     );
   }
@@ -1728,12 +1746,8 @@ test('workflow-tasks Tasks 2-6 (P1-10, P1-11, P1-14, P2-05): full-envelope refus
   );
 
   // Valid qualitative ReviewJudge output returns `support_level` and `proposed_score: null`
-  const validJudgePayload = {
-    schema_version: 1,
-    contract: 'PainPointAndRubricJudge',
+  const validJudgePayload = supportedReviewJudgeResult({
     item_id: 'feasible_light_differentiation',
-    status: 'supported',
-    support_level: 'moderate',
     reason: 'Verified target-SKU complaint solved by adding nylon lock washer.',
     evidence_refs: ['rev-pack-1'],
     counter_evidence: ['Majority of verified buyers report adequate clamping on light cuts.'],
@@ -1745,7 +1759,7 @@ test('workflow-tasks Tasks 2-6 (P1-10, P1-11, P1-14, P2-05): full-envelope refus
         excerpt: 'brass knob loosens under router table vibration',
       },
     ],
-  };
+  });
   const okJudge = parseWorkflowTaskResult('review-judge', validJudgePayload, judgeInput);
   assert.equal(okJudge.valid, true);
   assert.equal(okJudge.support_level, 'moderate');
@@ -2227,7 +2241,7 @@ test('Round 2 codex-runner regressions (P0-24, P0-25, P0-26, P0-27, P0-28, P1-06
     const { spawnImpl: winChildClosesSpawn } = createMockSpawn(({ child }) => {
       child.onKill = (_sig, c) => setImmediate(() => c.emit('close', null, 'SIGKILL'));
     });
-    const winTaskkillFailedEnv = await runCodexEvidenceReview({ ...authPacket, review_id: 'rev-synth-win-tk-fail' }, {
+    const windowsReview = runCodexEvidenceReview({ ...authPacket, review_id: 'rev-synth-win-tk-fail' }, {
       enabled: true,
       testMode: true,
       platform: 'win32',
@@ -2235,15 +2249,12 @@ test('Round 2 codex-runner regressions (P0-24, P0-25, P0-26, P0-27, P0-28, P1-06
       taskkillImpl: () => ({ status: 1, error: null }),
       spawnImpl: winChildClosesSpawn,
     });
-    assert.equal(winTaskkillFailedEnv.status, 'pending_recovery');
-    assert.equal(winTaskkillFailedEnv.termination_uncertain, true);
-
     const posixGroupSignals = [];
     const { spawnImpl: posixParentClosesSpawn } = createMockSpawn(({ options, child }) => {
       assert.equal(options.detached, true);
       child.onKill = (_sig, c) => setImmediate(() => c.emit('close', null, 'SIGTERM'));
     });
-    const posixSurvivorEnv = await runCodexEvidenceReview({ ...authPacket, review_id: 'rev-synth-posix-survive' }, {
+    const posixReview = runCodexEvidenceReview({ ...authPacket, review_id: 'rev-synth-posix-survive' }, {
       enabled: true,
       testMode: true,
       platform: 'linux',
@@ -2254,6 +2265,9 @@ test('Round 2 codex-runner regressions (P0-24, P0-25, P0-26, P0-27, P0-28, P1-06
       },
       spawnImpl: posixParentClosesSpawn,
     });
+    const [winTaskkillFailedEnv, posixSurvivorEnv] = await Promise.all([windowsReview, posixReview]);
+    assert.equal(winTaskkillFailedEnv.status, 'pending_recovery');
+    assert.equal(winTaskkillFailedEnv.termination_uncertain, true);
     assert.equal(posixSurvivorEnv.status, 'pending_recovery');
     assert.equal(posixSurvivorEnv.termination_uncertain, true);
     assert.equal(posixGroupSignals.some(([pid, sig]) => pid < 0 && sig === 'SIGTERM'), true);
@@ -2264,20 +2278,9 @@ test('Round 2 codex-runner regressions (P0-24, P0-25, P0-26, P0-27, P0-28, P1-06
 test('Round 2 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14, P2-New)', () => {
 
   // 1. P1-01 & P1-14: extractStructuredResponsePayload inspects `raw.raw_response` & `part.error` BEFORE `raw.parsed`
-  const sampleSocialPayload = {
-    schema_version: 1,
-    contract: 'SocialBridgeExtractor',
-    status: 'no_buyable_product',
-    platform: 'reddit',
-    source_url: 'https://www.reddit.com/r/tools/comments/synth1/post/',
-    source_ref: null,
-    observed_at: '2026-11-20',
-    event_dedup_key: 'reddit:synth1',
+  const sampleSocialPayload = socialBridgeResult({
     verbatim_excerpt: 'funny meme about wrenches',
-    buyer_task: null,
-    candidate_phrases: [],
-    notes: null,
-  };
+  });
   assert.throws(
     () => extractStructuredResponsePayload({
       status: 'completed',
@@ -2385,15 +2388,10 @@ test('Round 2 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14, P2-
   });
   assert.equal(judgeWithEvidenceItems.reviews.length, 1);
   assert.throws(
-    () => parseReviewJudgeResult({
-      schema_version: 1,
-      contract: 'PainPointAndRubricJudge',
+    () => parseReviewJudgeResult(supportedReviewJudgeResult({
       item_id: 'clear_pain_point',
-      status: 'supported',
-      support_level: 'moderate',
       reason: 'Cited EV-REV-1 with tampered variant_sku.',
       evidence_refs: ['EV-REV-1'],
-      counter_evidence: [],
       review_citations: [
         {
           review_id: 'EV-REV-1',
@@ -2402,19 +2400,14 @@ test('Round 2 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14, P2-
           excerpt: 'Knob threads stripped',
         },
       ],
-    }, judgeWithEvidenceItems),
+    }), judgeWithEvidenceItems),
     /variant_sku.*does not match source review/i,
   );
   assert.equal(
-    parseReviewJudgeResult({
-      schema_version: 1,
-      contract: 'PainPointAndRubricJudge',
+    parseReviewJudgeResult(supportedReviewJudgeResult({
       item_id: 'clear_pain_point',
-      status: 'supported',
-      support_level: 'moderate',
       reason: 'Cited EV-REV-1 with truthful variant_sku.',
       evidence_refs: ['EV-REV-1'],
-      counter_evidence: [],
       review_citations: [
         {
           review_id: 'EV-REV-1',
@@ -2423,7 +2416,7 @@ test('Round 2 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14, P2-
           excerpt: 'Knob threads stripped',
         },
       ],
-    }, judgeWithEvidenceItems).valid,
+    }), judgeWithEvidenceItems).valid,
     true,
   );
 
@@ -2959,7 +2952,7 @@ test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06
         if (sig === 'SIGTERM') setImmediate(() => c.emit('close', null, 'SIGTERM'));
       };
     });
-    const posixKilledCleanlyEnv = await runCodexEvidenceReview(
+    const posixReview = runCodexEvidenceReview(
       makeSamplePacketInput({ review_id: 'rev-r3-posix-sigkill-clean', execution_policy_ref: 'local-authorized-policy' }),
       {
         enabled: true,
@@ -2981,10 +2974,6 @@ test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06
         spawnImpl: posixParentExitsEarly,
       },
     );
-    assert.equal(posixKilledCleanlyEnv.status, 'pending_recovery');
-    assert.equal(posixEscalationLog.some(([, sig]) => sig === 'SIGKILL'), true, 'Must escalate to group SIGKILL before resolving!');
-    assert.equal(posixKilledCleanlyEnv.termination_uncertain, false);
-
     // Windows: parent sets `exitCode = 0` BEFORE timeout fires (delaying `close` because orphan grandchild holds pipe),
     // `taskkill /T /F` MUST STILL run and `winDescendantCheckImpl` kills/verifies orphan grandchild!
     const winTaskkillPids = [];
@@ -2993,7 +2982,7 @@ test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06
       child.exitCode = 0; // Parent already exited before timeout!
       setTimeout(() => child.emit('close', 0, null), 90);
     });
-    const winOrphanCleanedEnv = await runCodexEvidenceReview(
+    const windowsReview = runCodexEvidenceReview(
       makeSamplePacketInput({ review_id: 'rev-r3-win-parent-exited', execution_policy_ref: 'local-authorized-policy' }),
       {
         enabled: true,
@@ -3017,6 +3006,10 @@ test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06
         spawnImpl: winParentAlreadyExited,
       },
     );
+    const [posixKilledCleanlyEnv, winOrphanCleanedEnv] = await Promise.all([posixReview, windowsReview]);
+    assert.equal(posixKilledCleanlyEnv.status, 'pending_recovery');
+    assert.equal(posixEscalationLog.some(([, sig]) => sig === 'SIGKILL'), true, 'Must escalate to group SIGKILL before resolving!');
+    assert.equal(posixKilledCleanlyEnv.termination_uncertain, false);
     assert.equal(winOrphanCleanedEnv.status, 'pending_recovery');
     assert.equal(winTaskkillPids.length >= 2, true, 'Must invoke taskkill on parent AND surviving descendant');
     assert.equal(winTaskkillPids.includes(99991), true);
@@ -3124,20 +3117,9 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
 
   // 1. P1-01 & P1-14: Wrapper with `status: 'failed'` (or `incomplete` / `usable: false` / `invalid` / `refused`)
   //    AND a `contract` property MUST STILL fail BEFORE checking `raw.contract` or `raw.parsed`!
-  const validSocialPayload = {
-    schema_version: 1,
-    contract: 'SocialBridgeExtractor',
-    status: 'no_buyable_product',
-    platform: 'reddit',
-    source_url: 'https://www.reddit.com/r/tools/comments/synth1/post/',
-    source_ref: null,
-    observed_at: '2026-11-20',
-    event_dedup_key: 'reddit:synth1',
+  const validSocialPayload = socialBridgeResult({
     verbatim_excerpt: 'funny meme',
-    buyer_task: null,
-    candidate_phrases: [],
-    notes: null,
-  };
+  });
   for (const badWrapperWithContract of [
     { status: 'failed', contract: 'SocialBridgeExtractor', parsed: validSocialPayload },
     { status: 'incomplete', contract: 'SocialBridgeExtractor', parsed: validSocialPayload },
@@ -3192,15 +3174,10 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
     ],
   };
   assert.throws(
-    () => parseReviewJudgeResult({
-      schema_version: 1,
-      contract: 'PainPointAndRubricJudge',
+    () => parseReviewJudgeResult(supportedReviewJudgeResult({
       item_id: 'feasible_light_differentiation',
-      status: 'supported',
-      support_level: 'moderate',
       reason: 'Claimed supported without declared target_variant_sku.',
       evidence_refs: ['rev-1'],
-      counter_evidence: [],
       review_citations: [
         {
           review_id: 'R-CHILD-1',
@@ -3209,21 +3186,17 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
           excerpt: 'Brass knob loosens',
         },
       ],
-    }, omittedTargetSkuJudgeInput),
+    }), omittedTargetSkuJudgeInput),
     /target_variant_sku/i,
   );
 
   // Even on another rubric item (`clear_pain_point`), citing a variant-specific `variant_sku` while `target_variant_sku` is null is rejected!
   assert.throws(
-    () => parseReviewJudgeResult({
-      schema_version: 1,
-      contract: 'PainPointAndRubricJudge',
+    () => parseReviewJudgeResult(supportedReviewJudgeResult({
       item_id: 'clear_pain_point',
-      status: 'supported',
       support_level: 'weak',
       reason: 'Cited child SKU without declared target_variant_sku.',
       evidence_refs: ['rev-1'],
-      counter_evidence: [],
       review_citations: [
         {
           review_id: 'R-CHILD-1',
@@ -3232,7 +3205,7 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
           excerpt: 'Brass knob loosens',
         },
       ],
-    }, {
+    }), {
       ...omittedTargetSkuJudgeInput,
       item_id: 'clear_pain_point',
       reviews: [{ review_id: 'R-CHILD-1', sku_verified: false, variant_sku: 'SKU-RED-2PC', text: 'Brass knob loosens under vibration.' }],

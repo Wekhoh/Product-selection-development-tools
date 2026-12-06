@@ -1867,16 +1867,8 @@ function r59PackagingRedesignAppendix(eligible) {
   }).join('')}</dl><p class="muted">死红线：仅收录无权利冲突、售价 ≥$29.99、单边超出 FBA 分档边界 ≤10 mm（1 cm）导致跳档且压缩后 2027 淡季毛利率 ≥30% 的款式；超出 &gt;10 mm 或压完仍 &lt;30% 的直接淘汰，交由主人看实物结构拍板。</p></div></details></section>`;
 }
 
-function renderComparisonMatrix(candidates, originals, rev = 57) {
+function renderComparisonMatrix(candidates, originals, snapshots, rev, procurementColumn) {
   if (!candidates.length) return '';
-  const snaps = candidates.map(cand => extractMetricsSnapshot(cand, rev, originals.get(cand?.candidate_id)));
-  const anyOver100 = snaps.some(s => s.orderUnitsRange && s.orderUnitsRange[1] > 100);
-  const allBareGoodsMatrix = snaps.length > 0 && snaps.every(s => s.isBareGoods);
-  const anyBareGoodsMatrix = snaps.some(s => s.isBareGoods);
-  const mixedBareGoodsMatrix = anyBareGoodsMatrix && !allBareGoodsMatrix;
-  const domesticColHeader = allBareGoodsMatrix
-    ? (anyOver100 ? '1688裸货' : '1688百套裸货')
-    : (mixedBareGoodsMatrix ? '1688货价口径' : (anyOver100 ? '1688到深含运' : '1688百套含运'));
   return `<section id="overview" class="matrix-block" aria-labelledby="matrix-heading">
     <div class="section-head">
       <h2 id="matrix-heading">横向对比总览</h2>
@@ -1889,7 +1881,7 @@ function renderComparisonMatrix(candidates, originals, rev = 57) {
             <th scope="col">候选款式</th>
             <th scope="col">结论</th>
             <th scope="col" class="num-col">美站参照价</th>
-            <th scope="col" class="num-col">${domesticColHeader}</th>
+            <th scope="col" class="num-col">${procurementColumn.label}</th>
             <th scope="col" class="num-col">广告前毛利</th>
             <th scope="col" class="num-col">扣15%广告后</th>
             <th scope="col" class="num-col">单件贡献</th>
@@ -1901,7 +1893,7 @@ function renderComparisonMatrix(candidates, originals, rev = 57) {
           ${candidates.map((cand, idx) => {
             const orig = originals.get(cand?.candidate_id);
             const pres = object(orig?.presentation);
-            const snap = snaps[idx];
+            const snap = snapshots[idx];
             const eligible = isCandidateEligible(cand, rev);
             const bucketAttr = ` data-bucket="${candidateFilterBucket(cand, rev)}"`;
             const topCheck = array(pres.next_checks)[0] ?? array(pres.risks)[0] ?? array(pres.blockers)[0]?.problem ?? '核对下方评分明细';
@@ -1918,9 +1910,9 @@ function renderComparisonMatrix(candidates, originals, rev = 57) {
             const mCls = snap.marginFloorStatus === 'pass'
               ? 'ink-pass'
               : (snap.marginFloorStatus === 'fail' ? 'ink-fail' : (snap.marginFloorStatus === 'cross' ? '' : 'ink-muted'));
-            const unitsSuffix = anyOver100 && snap.orderUnitsRange && snap.orderUnitsRange[1] > 100
+            const unitsSuffix = procurementColumn.hasLargerOrder && snap.orderUnitsRange && snap.orderUnitsRange[1] > 100
               ? `（${escape(rangeText(snap.orderUnitsRange))}套）` : '';
-            const basisSuffix = mixedBareGoodsMatrix
+            const basisSuffix = procurementColumn.mixedBasis
               ? (snap.isBareGoods ? '<span class="th-note">裸货口径</span>' : '<span class="th-note">含运口径</span>')
               : '';
             return `<tr data-eligible="${eligible ? 'true' : 'false'}"${bucketAttr}>
@@ -2084,14 +2076,14 @@ function r58ShortPlinthTitle(cand, pres) {
   return stripped || raw;
 }
 
-function renderR58ExhibitionReel(candidates, originals, rev, imagePool) {
+function renderR58ExhibitionReel(candidates, originals, snapshots, rev, imagePool) {
   if (!candidates.length) return '';
   const cols = Math.min(5, Math.max(2, candidates.length));
   return `<section class="exhibition-reel" style="--reel-cols:${cols}" aria-label="本批候选展列">
     ${candidates.map((cand, idx) => {
       const orig = originals.get(cand?.candidate_id);
       const pres = object(orig?.presentation);
-      const snap = extractMetricsSnapshot(cand, rev, orig);
+      const snap = snapshots[idx];
       const eligible = isCandidateEligible(cand, rev);
       const bucket = candidateFilterBucket(cand, rev);
       const idxPad = String(idx + 1).padStart(2, '0');
@@ -3149,7 +3141,7 @@ function selectionEvidence(result, original, snapshot, imagePool, prefix) {
   return checks + renderSpecPair(original?.presentation ?? {}, imagePool, imageUri, prefix);
 }
 
-function r58SeasonalCard(result, original, index, rev = 59, reportOptions = {}, imagePool) {
+function r58SeasonalCard(result, original, snapshot, index, rev, reportOptions, imagePool) {
   const presentation = object(original?.presentation);
   const registry = array(result.evidence);
   const prefix = `candidate-${index + 1}`;
@@ -3157,7 +3149,6 @@ function r58SeasonalCard(result, original, index, rev = 59, reportOptions = {}, 
   const blockers = array(presentation.blockers).filter(row => typeof row?.problem === 'string');
   const periods = array(result.operating_periods);
   const eligible = isCandidateEligible(result, rev);
-  const snapshot = extractMetricsSnapshot(result, rev, original);
   const defaultPeriodIdx = Math.max(0, result.qualification?.display_period_id
     ? periods.findIndex(p => p?.id === result.qualification.display_period_id)
     : 0);
@@ -3225,11 +3216,10 @@ function r58SeasonalCard(result, original, index, rev = 59, reportOptions = {}, 
   </article>`;
 }
 
-function r58SingleCard(result, original, index, rev = 59, reportOptions = {}, imagePool) {
+function r58SingleCard(result, original, snapshot, index, rev, reportOptions, imagePool) {
   const presentation = object(original?.presentation);
   const registry = array(result.evidence);
   const prefix = `candidate-${index + 1}`;
-  const snapshot = extractMetricsSnapshot(result, rev, original);
   const sampleIds = rev >= 59 ? new Set(array(snapshot.sampleCheckItems).map(it => it?.id).filter(Boolean)) : new Set();
   const extraPendingRemIds = rev >= 59 ? new Set(array(snapshot.remaining15Summary?.pending_items).map(it => it?.id).filter(id => id && !sampleIds.has(id))) : new Set();
   const blockers = array(presentation.blockers).filter(row => typeof row?.problem === 'string');
@@ -3332,7 +3322,7 @@ function r58SingleCard(result, original, index, rev = 59, reportOptions = {}, im
   </article>`;
 }
 
-function renderR58Report(result, batch = {}, reportOptions = {}) {
+export function renderReport(result, batch = {}, reportOptions = {}) {
   const rev = result?.profile_revision ?? 59;
   const rawPresentation = { ...object(batch?.presentation), discovery_summary: batch?.discovery_summary };
   const presentation = sanitizeDisplayTree(rawPresentation);
@@ -3446,6 +3436,11 @@ function renderR58Report(result, batch = {}, reportOptions = {}) {
 
   const maxPanels = Math.max(12, ...candidates.map(c => (c?.queue === 'seasonal_review' ? array(c.operating_periods).length + 2 : 4)));
   const reportSnaps = candidates.map(cand => extractMetricsSnapshot(cand, rev, originals.get(cand?.candidate_id)));
+  const renderCard = (candidate, index) => {
+    const render = candidate?.queue === 'seasonal_review' ? r58SeasonalCard : r58SingleCard;
+    const original = originals.get(candidate?.candidate_id);
+    return render(object(candidate), original, reportSnaps[index], index, rev, reportOptions, imagePool);
+  };
   const packaging = packagingRescues(candidates, originals, reportSnaps,
     [...array(result?.packaging_redesign_shortlist), ...array(batch?.packaging_redesign_shortlist)]);
   const anyOver100Report = reportSnaps.some(s => s.orderUnitsRange && s.orderUnitsRange[1] > 100);
@@ -3454,6 +3449,11 @@ function renderR58Report(result, batch = {}, reportOptions = {}) {
   const mobileDomesticHeader = allBareGoodsReport
     ? (anyOver100Report ? '1688裸货' : '1688百套裸货')
     : (anyBareGoodsReport ? '1688货价口径' : (anyOver100Report ? '1688到深含运' : null));
+  const procurementColumn = {
+    label: mobileDomesticHeader ?? '1688百套含运',
+    hasLargerOrder: anyOver100Report,
+    mixedBasis: anyBareGoodsReport && !allBareGoodsReport,
+  };
   const anyAiSections = candidates.some(cand => {
     const orig = originals.get(cand?.candidate_id);
     return resolveR58EvidenceReview(cand, orig) !== null ||
@@ -3497,14 +3497,10 @@ function renderR58Report(result, batch = {}, reportOptions = {}) {
 
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="text-scale" content="scale"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; script-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"><meta name="referrer" content="no-referrer"><title>${escape(title)}</title><style>${R58_FONT_FACE_CSS}${R58_STUDIO_CSS}\n${dynamicCss}</style></head><body><a class="skip-link" href="#cards">跳到候选卡</a>${imagePool.defsSpriteHtml()}<main class="studio-page"><header class="masthead"><div class="mh-left"><h1>${escape(title)}</h1><p class="mh-colophon"><span class="mh-en">US FBA Product Curation · 2027 Fee Architecture · Rev ${escape(result?.profile_revision ?? 59)}</span>${typeof presentation.summary === 'string' ? `<span class="mh-sep">／</span><span>${escape(presentation.summary)}</span>` : ''}</p><p class="batch-counts">本轮 ${escape(numberText(candidates.length))} 个候选；完整可比 ${escape(numberText(completeCount))} 个${flatSamplePendingHeadline}，${headlinePendingText}。${seasonalCounts}${r58OrderRule}</p></div>${candidates.length ? `<div class="mh-right" role="region" aria-label="筛选与视图控制"><div class="typo-nav" role="radiogroup" aria-label="候选筛选">${filterNavHtml}</div>${queueLinks ? `<nav class="queue-nav" aria-label="跳转候选队列">${queueLinks}</nav>` : ''}</div>` : ''}</header>
   ${renderSelectionLedger(result, numberText, escape)}
-  ${renderR58ExhibitionReel(candidates, originals, rev, imagePool)}<p class="filter-empty muted">当前筛选条件下暂无候选款式，请切换至“全部”查看完整展列。</p><section id="cards" aria-label="候选产品深度精算展台">${candidates.length ? candidates.map((candidate, index) => (candidate?.queue === 'seasonal_review' ? r58SeasonalCard(object(candidate), originals.get(candidate?.candidate_id), index, rev, reportOptions, imagePool) : r58SingleCard(object(candidate), originals.get(candidate?.candidate_id), index, rev, reportOptions, imagePool))).join('') : '<div class="empty-state"><h2>本轮没有候选卡</h2><p class="muted">保留发现与覆盖记录；没有候选不等于市场中没有机会。</p></div>'}</section>
-  ${renderComparisonMatrix(candidates, originals, rev)}
+  ${renderR58ExhibitionReel(candidates, originals, reportSnaps, rev, imagePool)}<p class="filter-empty muted">当前筛选条件下暂无候选款式，请切换至“全部”查看完整展列。</p><section id="cards" aria-label="候选产品深度精算展台">${candidates.length ? candidates.map(renderCard).join('') : '<div class="empty-state"><h2>本轮没有候选卡</h2><p class="muted">保留发现与覆盖记录；没有候选不等于市场中没有机会。</p></div>'}</section>
+  ${renderComparisonMatrix(candidates, originals, reportSnaps, rev, procurementColumn)}
   ${r59PackagingRedesignAppendix(packaging)}
   ${r57BatchContext(presentation)}
   ${renderHoldingLedger(result, reportSnaps, packaging, { escape, reasonText, rangeText })}
   <footer class="report-footer"><p>评分反映本轮证据与已确认试评规则。未知不按零计，不把已知部分折算为100分；初步评分、供应验证、主人决定与实际经营效果分别核验。</p><p>规则版本：修订 ${escape(result?.profile_revision ?? '未知')} · 离线单文件零外部请求</p></footer></main></body></html>`;
-}
-
-export function renderReport(result, batch = {}, reportOptions = {}) {
-  return renderR58Report(result, batch, reportOptions);
 }

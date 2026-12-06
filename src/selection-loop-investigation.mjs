@@ -156,10 +156,8 @@ function decidedForm(entry, claim, { store, journal, asOfDate }, saved) {
   if (!form || (entry.force_form_update && entry.form && specificationSha256(entry.form) !== form.spec_sha256)) return null;
   if (entry.form?.spec_sha256 && !sameSpecification(form, entry.form.spec_version, entry.form.spec_sha256)) return null;
   const owner = store.getCalibrationTrackingForForm(formId, form.spec_version);
-  const earlierClaim = journal.claims().some(other => other.claim_sequence < claim.claim_sequence &&
-    other.form_id === formId && other.target_spec_version === form.spec_version);
   const reserved = ['keep', 'sample_check'].includes(owner?.owner_decision) || owner?.owner_decision_source === 'script_demo_excluded';
-  if (!reserved && !earlierClaim) {
+  if (!reserved && !journal.hasEarlierClaim(claim, form)) {
     if (claim.recheck_requested) return null;
     const presented = store.db.prepare(`SELECT 1 FROM candidate_presentations
       WHERE form_id=? AND spec_version=? AND delivery_kind='report_verified'`).get(formId, form.spec_version);
@@ -277,7 +275,7 @@ export function recordSelectionCardStep(store, { batchId, reservoirId, step, fra
     const claim = store.db.prepare(`SELECT *,manual_recheck_requested AS recheck_requested FROM reservoir_items
       WHERE reservoir_id=? AND claim_batch_id=? AND status IN ('investigating','paused_external')`).get(reservoirId, batchId);
     if (!claim) throw new Error('该规格没有本批在途领卡。');
-    const journal = new SelectionRunJournal(store, batchId, run.as_of_date, run.target, run.report_dir);
+    const journal = new SelectionRunJournal(store, batchId, run.as_of_date, run.target, run.report_dir, { existingRun: run });
     const card = journal.card(claim);
     const expected = card?.next_action ?? 'investigate';
     if (step !== expected) throw new Error('当前唯一下一步为 ' + expected);

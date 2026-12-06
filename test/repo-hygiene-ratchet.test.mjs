@@ -21,6 +21,8 @@ import { loadR59Profile, loadSyntheticBatch } from './helpers/test-fixtures.mjs'
 import { STATES as REPORT_STATES } from '../src/report.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const LIVE_SRC = join(REPO_ROOT, 'src');
+let liveSourceModules;
 
 // Baseline count of residual r50-r58 dead branches/fallbacks in src/ (cleared to 0 in M2 PR A2).
 // Ratchet rule: this ceiling may only decrease (prune dead branches), never increase.
@@ -162,11 +164,10 @@ function stripSingleAndDoubleStrings(line) {
 }
 
 function scanResidualR50ToR58(srcDir) {
-  const files = walkFiles(srcDir, (_, name) => name.endsWith('.mjs'));
   const hits = [];
-  for (const file of files) {
-    const rel = toPosixRel(srcDir, file);
-    const lines = readFileSync(file, 'utf8').split(/\r?\n/);
+  for (const file of sourceModules(srcDir)) {
+    const rel = file.relativePath;
+    const lines = file.source.split(/\r?\n/);
     let inBlockComment = false;
     for (let i = 0; i < lines.length; i++) {
       const trimmed = lines[i].trim();
@@ -344,7 +345,7 @@ function verifyFrozenArchive(archiveDir, manifest = FROZEN_ARCHIVE_MANIFEST) {
 }
 
 test('hygiene rule 1 (live): src/ residual r50-r58 dead-branch count stays at or below ratchet ceiling without false-positiving on <59 guards, store compat, or domain constants', () => {
-  const hits = assertResidualR50ToR58Ratchet(join(REPO_ROOT, 'src'), RESIDUAL_R50_R58_MAX);
+  const hits = assertResidualR50ToR58Ratchet(LIVE_SRC, RESIDUAL_R50_R58_MAX);
   assert.equal(hits.length, RESIDUAL_R50_R58_MAX);
 });
 
@@ -795,12 +796,30 @@ function scanJsLexical(source) {
   return { codeWithoutCommentsOrStrings, regexLiterals };
 }
 
+function sourceModules(srcDir) {
+  // Live rules inspect the same tree. Negative fixtures keep reading afresh
+  // because their cases add and remove source files.
+  if (srcDir === LIVE_SRC && liveSourceModules) return liveSourceModules;
+  const modules = walkFiles(srcDir, (_, name) => name.endsWith('.mjs')).map(file => {
+    const source = readFileSync(file, 'utf8');
+    let lexical;
+    return {
+      absolutePath: file,
+      relativePath: toPosixRel(srcDir, file),
+      source,
+      get lexical() {
+        return lexical ??= scanJsLexical(source);
+      },
+    };
+  });
+  if (srcDir === LIVE_SRC) liveSourceModules = modules;
+  return modules;
+}
+
 function scanDuplicateUtils(srcDir) {
-  const files = walkFiles(srcDir, (_, name) => name.endsWith('.mjs'));
   const pairs = [];
-  for (const file of files) {
-    const rel = toPosixRel(srcDir, file);
-    const { codeWithoutCommentsOrStrings } = scanJsLexical(readFileSync(file, 'utf8'));
+  for (const file of sourceModules(srcDir)) {
+    const { relativePath: rel, lexical: { codeWithoutCommentsOrStrings } } = file;
     for (const match of codeWithoutCommentsOrStrings.matchAll(DUPLICATE_UTIL_DECL_RE)) {
       const symbol = match[1];
       const canonicalHome = MATH_AND_DATE_HOMES[symbol];
@@ -832,13 +851,12 @@ function assertDuplicateUtilsRatchet(srcDir, allowlist = DUPLICATE_UTIL_ALLOWLIS
 }
 
 function scanDuplicateEmailRegexes(srcDir) {
-  const files = walkFiles(srcDir, (_, name) => name.endsWith('.mjs'));
   const counts = {};
   const hits = [];
-  for (const file of files) {
-    const rel = toPosixRel(srcDir, file);
+  for (const file of sourceModules(srcDir)) {
+    const rel = file.relativePath;
     if (rel === 'contracts.mjs') continue;
-    const { regexLiterals } = scanJsLexical(readFileSync(file, 'utf8'));
+    const { regexLiterals } = file.lexical;
     for (const r of regexLiterals) {
       if (EMAIL_REGEX_BODY_RE.test(r.body)) {
         counts[rel] = (counts[rel] ?? 0) + 1;
@@ -879,10 +897,10 @@ function assertDuplicateEmailRegexesRatchet(srcDir, allowlist = DUPLICATE_EMAIL_
 }
 
 test('hygiene rule 5 (live): zero duplicate utility definitions or email regexes remain outside canonical modules', () => {
-  const utilsFound = assertDuplicateUtilsRatchet(join(REPO_ROOT, 'src'));
+  const utilsFound = assertDuplicateUtilsRatchet(LIVE_SRC);
   assert.equal(utilsFound.length, 0);
 
-  const emailRes = assertDuplicateEmailRegexesRatchet(join(REPO_ROOT, 'src'));
+  const emailRes = assertDuplicateEmailRegexesRatchet(LIVE_SRC);
   assert.equal(emailRes.hits.length, 0);
 });
 
@@ -1341,7 +1359,7 @@ function stripJsCommentsKeepStrings(source) {
 }
 
 function scanModuleLayerViolations(srcRoot, layerResolver = resolveModuleLayer) {
-  const files = walkFiles(srcRoot, (_full, name) => name.endsWith('.mjs'));
+  const files = sourceModules(srcRoot);
   const unmapped = [];
   const upwardImports = [];
   const layer1Io = [];
@@ -1350,17 +1368,15 @@ function scanModuleLayerViolations(srcRoot, layerResolver = resolveModuleLayer) 
   const nodeIoSpecRe = /\b(?:from\s+|import\s*\(\s*|import\s+)['"]node:(?:fs|fs\/promises|sqlite|http|https|net|tls|child_process)['"]/;
   const fetchCallRe = /\bfetch\s*\(/;
 
-  for (const absFile of files) {
-    const relFrom = toPosixRel(srcRoot, absFile);
+  for (const file of files) {
+    const { absolutePath: absFile, relativePath: relFrom, source } = file;
     const fromLayer = layerResolver(relFrom);
     if (fromLayer == null) {
       unmapped.push(relFrom);
       continue;
     }
-    const rawCode = readFileSync(absFile, 'utf8');
-    const uncommented = stripJsCommentsKeepStrings(rawCode);
-    const lex = scanJsLexical(rawCode);
-    if (fromLayer === 1 && (nodeIoSpecRe.test(uncommented) || fetchCallRe.test(lex.codeWithoutCommentsOrStrings))) {
+    const uncommented = stripJsCommentsKeepStrings(source);
+    if (fromLayer === 1 && (nodeIoSpecRe.test(uncommented) || fetchCallRe.test(file.lexical.codeWithoutCommentsOrStrings))) {
       layer1Io.push(relFrom);
     }
     const specs = [];
@@ -1386,7 +1402,7 @@ function scanModuleLayerViolations(srcRoot, layerResolver = resolveModuleLayer) 
 }
 
 test('hygiene rule 10 (live): all src/ modules strictly obey unidirectional L5 -> L4 -> L3 -> L2 -> L1 layering with zero Layer-1 I/O', () => {
-  const res = scanModuleLayerViolations(join(REPO_ROOT, 'src'));
+  const res = scanModuleLayerViolations(LIVE_SRC);
   assert.deepEqual(res.unmapped, [], `Assign every new src/ module to a layer in docs/ARCHITECTURE.md & Rule 10: ${res.unmapped.join(', ')}`);
   assert.deepEqual(res.layer1Io, [], `Layer-1 pure domain modules must not perform filesystem/SQLite/network/process I/O: ${res.layer1Io.join(', ')}`);
   assert.deepEqual(res.upwardImports, [], `Forbidden upward cross-layer import(s) (move shared primitive downward): ${res.upwardImports.join('; ')}`);
@@ -1428,12 +1444,9 @@ const FORBIDDEN_SEMANTIC_REGEX_PATTERNS = [
 ];
 
 function scanSemanticWordlistViolations(srcRoot) {
-  const files = walkFiles(srcRoot, (_full, name) => name.endsWith('.mjs'));
   const violations = [];
-  for (const absFile of files) {
-    const rel = toPosixRel(srcRoot, absFile);
-    const raw = readFileSync(absFile, 'utf8');
-    const lex = scanJsLexical(raw);
+  for (const file of sourceModules(srcRoot)) {
+    const { relativePath: rel, lexical: lex } = file;
     const idMatch = FORBIDDEN_SEMANTIC_IDENTIFIERS_RE.exec(lex.codeWithoutCommentsOrStrings);
     if (idMatch) {
       violations.push(`${rel}: forbidden retired semantic helper/regex identifier "${idMatch[0]}"`);
@@ -1450,7 +1463,7 @@ function scanSemanticWordlistViolations(srcRoot) {
 }
 
 test('hygiene rule 11 (live): retired semantic wordlists and prose-guessing regexes stay at zero in src/', () => {
-  const violations = scanSemanticWordlistViolations(join(REPO_ROOT, 'src'));
+  const violations = scanSemanticWordlistViolations(LIVE_SRC);
   assert.deepEqual(
     violations,
     [],

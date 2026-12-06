@@ -258,17 +258,17 @@ test('a settled Batch image comparison binds its original peer and images during
   } finally { store.close(); }
 });
 
-function pricedTrial(t, items, excluded = []) {
+function pricedTrial(t, items, excluded = [], unitPriceCny = 54) {
   const setup = trial(t, items, excluded, items[0].price);
   const { dir, entry } = setup;
   writeFileSync(join(dir, 'kit.png'), Buffer.from(TINY_PNG_DATA_URI.split(',')[1], 'base64'));
   entry.quotes_1688 = [bindQuoteEvidence({
-    quote_id: 'complete-kit', factory_id: 'kit-factory', observed_at: '2026-11-28', fx_cny_per_usd: 7.2, unit_price_cny: 54,
+    quote_id: 'complete-kit', factory_id: 'kit-factory', observed_at: '2026-11-28', fx_cny_per_usd: 7.2, unit_price_cny: unitPriceCny,
     pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 2 },
     ui_readback: DEFAULT_R59_UI_READBACK, redacted_screenshot_path: 'kit.png',
-    offer_id: 'sample-kit', sku_id: 'kit', order_units: 100, goods_cny_total: 5400,
+    offer_id: 'sample-kit', sku_id: 'kit', order_units: 100, goods_cny_total: unitPriceCny * 100,
     sku_lines: [{ offer_id: 'sample-kit', sku_id: 'kit', component_id: 'unit', qty_per_saleable_set: 1,
-      pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 54, regular_goods_promo_false: true }],
+      pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: unitPriceCny, regular_goods_promo_false: true }],
   }, setup.savedForm, { baseDir: dir })];
   entry.scenario_builders = [{ id: 'regular', target_variant_asin: items[0].asin, quote_id: 'complete-kit' }];
   return setup;
@@ -886,6 +886,54 @@ test('routine coupons preserve the list-price FBA tier and redemption fee throug
     const updated = (await run()).batch.candidates[0].economics.scenarios[0].cost_ledger;
     assert.equal(updated.coupon_campaign_units, 50);
     assert.equal(updated.lines.find(row => row.id === 'other_applicable').amount_usd, 1.30);
+  }
+});
+
+for (const example of [
+  { name: 'mixed coupon endpoint', plain: 49.01, list: 54, coupon: 1, prime: 0, cliffList: 50.01, marginPct: '28.26' },
+  { name: 'Prime plus coupon breakpoint', plain: 49.99, list: 55.99, coupon: 2, prime: 1, cliffList: 53.01, marginPct: '29.33' },
+]) {
+  test(`${example.name} includes redemption fees in the scored margin interval`, async t => {
+    const { plain, list, coupon, prime, cliffList, marginPct } = example;
+    const peers = [
+      { asin: 'B0SYNPEER1', price: plain, monthlySales: 140 },
+      { asin: 'B0SYNPEER2', price: list - coupon - prime, list_price_usd: list, monthlySales: 140,
+        ongoing_coupon_usd: coupon, prime_exclusive_discount_usd: prime },
+    ];
+    const { entry, dir, run } = pricedTrial(t, peers, [], 110.56);
+    entry.fee_category = 'Home and Kitchen';
+    entry.quotes_1688[0].pkg_confirmed_by_factory = true;
+    const category = entry.raw_receipt_files.find(name => name.startsWith('category-demand-'));
+    writeFileSync(join(dir, category), JSON.stringify({ nodePath: '111111', ratioComparison: { returnRatio: 5 } }));
+    const { batch, scored } = await run();
+    const cliff = batch.candidates[0].economics.scenarios.find(row => row.list_price_usd === cliffList);
+    assert.ok(cliff, `expected the $${cliffList} list-price scenario`);
+    const payable = cliffList - coupon - prime;
+    assert.equal(cliff.price_anchor.value, payable);
+    assert.equal(cliff.ongoing_coupon_usd, coupon);
+    assert.equal(cliff.prime_exclusive_discount_usd ?? 0, prime);
+    assert.equal(cliff.cost_ledger.lines.find(line => line.id === 'other_applicable').amount_usd,
+      Number((0.05 + payable * 0.025).toFixed(6)));
+    assert.equal((cliff.margin.value * 100).toFixed(2), marginPct);
+    const evaluated = scored.candidates[0].diagnostics.economics.scenarios.find(row => row.id === cliff.id);
+    assert.equal(evaluated.coherence_supported, true);
+    assert.equal((evaluated.margin.value * 100).toFixed(2), marginPct);
+    assert.equal(evaluated.margin_eligible, false);
+    assert.equal(scored.candidates[0].qualification.counts_toward_target, false);
+  });
+}
+
+test('seasonal scoring retains fixed and percentage coupons at the same list and payable prices', async t => {
+  const { entry, run } = pricedTrial(t, [
+    { asin: 'B0SYNPEER1', price: 43.01, list_price_usd: 48, ongoing_coupon_usd: 4.99, monthlySales: 140 },
+    { asin: 'B0SYNPEER2', price: 46.81, list_price_usd: 52, ongoing_coupon_pct: 0.0999, monthlySales: 140 },
+  ]);
+  entry.candidate.product_seasonality = 'seasonal';
+  const { batch } = await run();
+  for (const period of batch.candidates[0].economics.operating_periods) {
+    const pair = period.scenarios.filter(row => row.price_anchor.value === 45.01 && row.list_price_usd === 50);
+    assert.equal(new Set(pair.map(row => row.id)).size, 2);
+    assert.deepEqual(pair.map(row => row.ongoing_coupon_usd ?? row.ongoing_coupon_pct).sort(), [0.0999, 4.99]);
   }
 });
 
