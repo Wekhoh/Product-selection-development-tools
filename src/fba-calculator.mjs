@@ -3297,25 +3297,29 @@ export function computeIntraBandFeeCliffOffers2027({
   ongoing_coupon_pct = 0,
   prime_exclusive_discount_usd = 0,
   prime_exclusive_discount_pct = 0,
-} = {}) {
+} = {}, { additionalPayablePrices = [], includePrimeOnlyListPrice = false } = {}) {
   if (!finite(low_usd) || !finite(high_usd) || high_usd < low_usd) return [];
   const roundCents = v => Math.round(v * 100) / 100;
   const insideBand = price => price >= low_usd - 1e-9 && price <= high_usd + 1e-9;
   const low = BUSINESS_THRESHOLDS.fba_2027_price_band_low_max_usd;
   const mid = BUSINESS_THRESHOLDS.fba_2027_price_band_mid_max_usd;
   const fbaTierCliffs = [roundCents(low - 0.01), low, mid, roundCents(mid + 0.01)];
-  const referralCliffs = referralTierBreakpointsInBand(referral_schedule ?? fee_category, low_usd, high_usd);
+  const payablePrices = new Set([
+    ...referralTierBreakpointsInBand(referral_schedule ?? fee_category, low_usd, high_usd),
+    ...additionalPayablePrices.filter(price => finite(price) && insideBand(price)),
+  ]);
   const cUsd = finite(ongoing_coupon_usd) && ongoing_coupon_usd > 0 ? ongoing_coupon_usd : 0;
   const cPct = finite(ongoing_coupon_pct) && ongoing_coupon_pct > 0 && ongoing_coupon_pct < 1 ? ongoing_coupon_pct : 0;
-  if (!cUsd && !cPct) {
-    return [...new Set([...fbaTierCliffs, ...referralCliffs])]
-      .filter(insideBand)
-      .map(price_usd => ({ price_usd }));
-  }
   const primeUsd = prime_exclusive_discount_usd ?? 0;
   const primePct = prime_exclusive_discount_pct ?? 0;
   const hasPrime = primeUsd > 0 || primePct > 0;
-  function couponOffer(list_price_usd) {
+  // Card recipes use payable-only anchors for Prime alone. A Gate 1B screen carries the original Prime discount.
+  if (!cUsd && !cPct && !(hasPrime && includePrimeOnlyListPrice)) {
+    return [...new Set([...fbaTierCliffs, ...payablePrices])]
+      .filter(insideBand)
+      .map(price_usd => ({ price_usd }));
+  }
+  function discountedOffer(list_price_usd) {
     const pricing = resolveEffectivePricing({
       list_price_usd, ongoing_coupon_usd: cUsd, ongoing_coupon_pct: cPct,
       prime_exclusive_discount_usd: primeUsd, prime_exclusive_discount_pct: primePct,
@@ -3323,10 +3327,10 @@ export function computeIntraBandFeeCliffOffers2027({
     return pricing.valid ? { list_price_usd, price_usd: pricing.net_effective_price_usd } : null;
   }
   // Adjacent list-price tiers can settle to the same payable cent. Keep both original list prices.
-  const listOffers = hasPrime ? [] : fbaTierCliffs.map(couponOffer);
-  const payableCliffs = hasPrime ? new Set([...fbaTierCliffs, ...referralCliffs]) : referralCliffs;
+  const listOffers = hasPrime ? [] : fbaTierCliffs.map(discountedOffer);
+  const payableCliffs = hasPrime ? new Set([...fbaTierCliffs, ...payablePrices]) : payablePrices;
   const payableOffers = [...payableCliffs].map(price => {
-    const offer = couponOffer(roundCents((price + cUsd + primeUsd) / (1 - cPct - primePct)));
+    const offer = discountedOffer(roundCents((price + cUsd + primeUsd) / (1 - cPct - primePct)));
     return offer?.price_usd === price ? offer : null;
   });
   return [...listOffers, ...payableOffers]

@@ -21,6 +21,7 @@ const reportFiles = ['index.html', 'result.json', 'receipt.json'];
 const digestBuffer = Buffer.allocUnsafe(512 * 1024);
 const maxCachedReferenceLength = 1024;
 const maxCachedReferences = 8192;
+const proseDelimiter = String.raw`[\s"'\x60“”‘’()[\]{}<>《》【】（），。；：、！？,;:!?]`;
 
 function within(dir, file) {
   const rel = relative(dir, file);
@@ -74,13 +75,19 @@ function saveDigestCache(path, snapshot, rows, index) {
 
 function inventory(root, scratchDirs, digests) {
   const rows = new Map();
+  const frozenManifests = [];
   const visit = (path, name, scratch) => {
-    if (frozen.test(name)) return;
+    const protectedPath = frozen.test(name);
+    if (protectedPath && !/^\.local\/trials\//i.test(name)) return;
     const stat = lstatSync(path, { bigint: true });
     if (stat.isSymbolicLink()) return;
     if (stat.isDirectory()) {
       for (const entry of readdirSync(path)) visit(join(path, entry), name + '/' + entry, scratch);
     } else if (stat.isFile()) {
+      if (protectedPath) {
+        if (/\.json$/i.test(name)) frozenManifests.push({ path });
+        return;
+      }
       const metadata = metadataKey(stat);
       const cached = digests?.[name];
       const digest = cached?.[0] === metadata && /^[a-f0-9]{64}$/.test(cached[1]) ? cached[1] : null;
@@ -90,7 +97,7 @@ function inventory(root, scratchDirs, digests) {
   const local = join(root, '.local');
   if (existsSync(local)) visit(local, '.local', false);
   for (const scratch of scratchDirs) visit(scratch, displayPath(root, scratch), true);
-  return rows;
+  return { rows, frozenManifests };
 }
 
 function contentDigest(row) {
@@ -109,6 +116,7 @@ function contentDigest(row) {
 // matching suffix and protect every match when the original base is ambiguous.
 function referenceIndex(root, rows) {
   const suffixes = new Map();
+  const siblingNames = new Map();
   const receiptPaths = new Map();
   const hashes = new Set();
   const pendingHashes = new Set();
@@ -119,6 +127,7 @@ function referenceIndex(root, rows) {
   }
   for (const path of rows.keys()) {
     const parts = path.split('/');
+    add(siblingNames, path.slice(0, path.lastIndexOf('/') + 1), parts.at(-1));
     for (let i = 0; i < parts.length; i++) add(suffixes, parts.slice(i).join('/'), path);
     if (/^\.local\//i.test(path)) longestLocalPath = Math.max(longestLocalPath, path.length);
     if (path.startsWith('.local/receipts/')) {
@@ -131,6 +140,7 @@ function referenceIndex(root, rows) {
   // directory. Keep the working set small even when scanning large reports.
   let currentDir;
   let dirPrefix;
+  let noteFilenamePattern;
   const scannedValues = new Set();
   const matchedPaths = new Set();
   function seen(cache, value) {
@@ -192,7 +202,7 @@ function referenceIndex(root, rows) {
     path = path.replace(/^(?:\.{1,2}\/)+/, '');
     if (path && suffixes.has(path)) for (const item of suffixes.get(path)) refs.add(item);
   }
-  function scan(value, docDir) {
+  function scan(value, docDir, isNote = false) {
     if (typeof value !== 'string') return;
     const source = value.trim();
     if (!source || /^data:/i.test(source)) return;
@@ -200,8 +210,20 @@ function referenceIndex(root, rows) {
       currentDir = docDir;
       const base = docDir ? key(displayPath(root, docDir)) : '';
       dirPrefix = base && !base.endsWith('/') ? base + '/' : base;
+      noteFilenamePattern = null;
       scannedValues.clear();
       matchedPaths.clear();
+    }
+    if (isNote && docDir && siblingNames.has(dirPrefix)) {
+      if (!noteFilenamePattern) {
+        // Prefer a complete name containing spaces over a shorter sibling with the same prefix.
+        const names = siblingNames.get(dirPrefix).toSorted((a, b) => b.length - a.length).map(RegExp.escape);
+        noteFilenamePattern = new RegExp(`(?:^|${proseDelimiter})(${names.join('|')})(?=\\.?(?:$|${proseDelimiter}))`, 'gu');
+      }
+      const prose = isWindows ? source.toLowerCase() : source;
+      for (const [, filename] of prose.matchAll(noteFilenamePattern)) {
+        refs.add(dirPrefix + filename);
+      }
     }
     if (seen(scannedValues, source)) return;
     if (source.startsWith('{') || source.startsWith('[')) {
@@ -347,7 +369,7 @@ function referenceDocuments(root, scratchDirs) {
 function referenceSnapshot(rows, documents, database, scratchDirs) {
   const hash = createHash('sha256');
   const stamp = path => metadataKey(lstatSync(path, { bigint: true }));
-  hash.update(JSON.stringify([stamp(fileURLToPath(import.meta.url)), database, scratchDirs]));
+  hash.update(JSON.stringify(['reference-scan-v2', stamp(fileURLToPath(import.meta.url)), database, scratchDirs]));
   for (const row of rows.values()) hash.update(JSON.stringify([row.name, row.metadata]));
   for (const { path } of documents) hash.update(JSON.stringify([path, stamp(path)]));
   return hash.digest('hex');
@@ -364,7 +386,7 @@ function collectReferences(root, index, scratchDirs, documents, databasePath, da
         return '';
       });
     }
-    index.scan(contents, dir);
+    index.scan(contents, dir, /\.(?:md|txt)$/i.test(path));
   }
   return inspectDatabaseSnapshot(databasePath, database, db => {
     for (const { name } of db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all()) {
@@ -386,7 +408,7 @@ function collectReferences(root, index, scratchDirs, documents, databasePath, da
 function scanLinkedDocument(file, scan) {
   const dir = dirname(file.path);
   const contents = readFileSync(file.path, 'utf8');
-  scan(contents, dir);
+  scan(contents, dir, /\.(?:md|txt)$/i.test(file.name));
   const yaml = /\.ya?ml$/i.test(file.name);
   if (!yaml && !/\.txt$/i.test(file.name)) return;
   for (let value of contents.split(/\r?\n/)) {
@@ -499,8 +521,8 @@ export function pruneLocal(rootPath, { apply = false, dryRun = false, allowPaths
   const cachePath = !apply && lstatSync(state, { throwIfNoEntry: false })?.isDirectory()
     ? join(state, 'prune-digest-cache.json') : null;
   const cache = cachePath ? readDigestCache(cachePath) : {};
-  const rows = inventory(root, scratch, cache.digests);
-  const documents = referenceDocuments(root, scratch);
+  const { rows, frozenManifests } = inventory(root, scratch, cache.digests);
+  const documents = [...referenceDocuments(root, scratch), ...frozenManifests];
   const databasePath = join(state, 'selection.sqlite');
   const database = databaseFiles(databasePath);
   const verified = database.some(file => file.suffix === '');

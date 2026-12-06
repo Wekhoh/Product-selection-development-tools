@@ -4096,17 +4096,54 @@ test('prune follows SQLite and report manifests through relative files, digests 
   });
 });
 
+test('prune reads frozen trial JSON as reference sources and refreshes edited ledgers', async () => {
+  await withTempDirAsync('prune-frozen-', async root => {
+    const trials = join(root, '.local', 'trials');
+    const state = join(root, '.local', 'state');
+    mkdirSync(state, { recursive: true });
+    new DatabaseSync(join(state, 'selection.sqlite')).close();
+    const sources = [
+      ['20261116-next-cards/request-ledger.json', 'SET01.receipt.json'],
+      ['20261115-next-cards/request-recovery.json', 'recovered.json'],
+      ['20261118-r57-closure/nested/batch.json', 'closure.json'],
+    ];
+    const receipts = join(trials, 'receipts');
+    mkdirSync(receipts, { recursive: true });
+    for (const [source, receipt] of sources) {
+      const path = join(trials, source);
+      mkdirSync(join(path, '..'), { recursive: true });
+      writeFileSync(join(receipts, receipt), '{}');
+      writeFileSync(path, JSON.stringify({ requests: [{ receipt_path: join(receipts, receipt) }] }));
+    }
+    writeFileSync(join(receipts, 'later.json'), '{}');
+    const remaining = async () => {
+      const dry = await runCliMem(['prune-local', '--dry-run'], { repoRoot: root });
+      assert.equal(dry.code, 0, dry.stderr);
+      const { confirmed, uncertain } = JSON.parse(dry.stdout);
+      assert.deepEqual(confirmed.files, []);
+      return uncertain.files.map(row => row.path);
+    };
+    assert.deepEqual(await remaining(), ['.local/trials/receipts/later.json']);
+    writeFileSync(join(trials, sources[0][0]), JSON.stringify({ receipts: ['../receipts/SET01.receipt.json', '../receipts/later.json'] }));
+    assert.deepEqual(await remaining(), []);
+  });
+});
+
 test('prune follows a progress note through Markdown, text, YAML and HTML evidence', async () => {
   await withTempDirAsync('prune-note-chain-', async root => {
     const state = join(root, '.local', 'state');
     const trial = join(root, '.local', 'trials', 'example');
     mkdirSync(state, { recursive: true });
     mkdirSync(trial, { recursive: true });
+    mkdirSync(join(trial, 'other'));
     new DatabaseSync(join(state, 'selection.sqlite')).close();
     writeFileSync(join(state, 'CANDIDATE-PROGRESS.md'), '[Sourcing](../trials/example/sourcing-notes.md)');
     for (const [file, body] of [
-      ['sourcing-notes.md', '[Capture](step_7.png) and [details](sources.txt)'],
-      ['sources.txt', 'Capture files\ncapture.yaml'], ['capture.yaml', 'receipt: details.yml'],
+      ['sourcing-notes.md', '[Capture](step_7.png) and [details](sources.txt)\n原件见 manifest.json；另见 missing/uncited.json。'],
+      ['sources.txt', 'Capture files\ncapture.yaml\n绘图见 drawing-text-readback.json。运单（freight proof.json）。另见 old-unused.json 和 draft.json.bak。'],
+      ['manifest.json', '{}'], ['drawing-text-readback.json', '{}'], ['other/manifest.json', '{}'],
+      ['uncited.json', '{}'], ['unused.json', '{}'], ['draft.json', '{}'],
+      ['freight', 'uncited'], ['freight proof.json', '{}'], ['capture.yaml', 'receipt: details.yml'],
       ['details.yml', "view: 'view.html' # local evidence"], ['view.html', '<img src="step_8.png">'],
       ['step_7.png', 'factory'], ['step_8.png', 'offer'], ['step_9.png', 'unreferenced'],
     ]) writeFileSync(join(trial, file), body);
@@ -4114,7 +4151,9 @@ test('prune follows a progress note through Markdown, text, YAML and HTML eviden
     assert.equal(dry.code, 0, dry.stderr);
     const manifest = JSON.parse(dry.stdout);
     assert.deepEqual(manifest.confirmed.files.map(row => row.path), ['.local/trials/example/step_9.png']);
-    assert.deepEqual(manifest.uncertain.files, []);
+    assert.deepEqual(manifest.uncertain.files.map(row => row.path).sort(), [
+      'draft.json', 'freight', 'other/manifest.json', 'uncited.json', 'unused.json',
+    ].map(name => '.local/trials/example/' + name));
   });
 });
 

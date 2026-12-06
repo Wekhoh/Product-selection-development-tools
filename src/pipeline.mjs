@@ -26,6 +26,7 @@ import {
   resolveVerifiedFactoryKey,
   computePackagingRedesignShortlist2027,
   computeMatchedPeerMedianPackage,
+  computeIntraBandFeeCliffOffers2027,
   isStructuredHeadhaulSpec,
   computeHeadhaulWithA4Rules,
   bindSourcingQuotePricingInputs,
@@ -84,7 +85,6 @@ const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
 const PARITY_TOLERANCE_USD = 0.005;
 const FX_TOLERANCE = 1e-6;
-const FBA_CLIFF_PROBE_PRICES = [9.99, 10.00, 49.99, 50.00, 50.01];
 const HOLIDAY_PROMO_REASON = 'holiday_or_event_promo_outlier';
 const PRICE_WATCH_REASONS = [
   HOLIDAY_PROMO_REASON,
@@ -110,7 +110,7 @@ const PRICE_WATCH_REASONS = [
 ];
 const FORWARD_FEE_INPUTS = [
   'pkg', 'fx_cny_per_usd', 'order_units', 'refund_fraction', 'physical_return_fraction',
-  'fee_category', 'return_threshold', 'referral_terms', 'headhaul_usd', 'headhaul',
+  'fee_category', 'return_threshold', 'referral_terms', 'referral_schedule', 'headhaul_usd', 'headhaul',
   'headhaul_rate_cny_per_kg', 'headhaul_destination_scope', 'steady_state_replenishment',
   'collection_rate', 'other_applicable_usd', 'other_payee', 'sales_window',
   'storage_window', 'inbound_window', 'average_inventory_days', 'placement_usd',
@@ -1847,6 +1847,47 @@ export async function runGate1BForForm(store, {
     };
   };
 
+  const declaredFeesById = new Map((gate1aRecord?.forward_pricing_scenarios ?? [])
+    .filter(scenario => nonemptyStr(scenario?.id))
+    .map(scenario => [scenario.id.trim(), scenario.fee_inputs]));
+  function* evaluateCliffOffers(input, quote, declaration, band, forwardPrices = []) {
+    const fees = declaredFeesById.get(declaration?.id);
+    const fee_category = input.fee_category ?? fees?.fee_category;
+    const offers = computeIntraBandFeeCliffOffers2027({
+      ...input, ...band, fee_category, referral_schedule: input.referral_schedule ?? fees?.referral_schedule,
+    }, { additionalPayablePrices: forwardPrices, includePrimeOnlyListPrice: true });
+    const observed = resolveEffectivePricing(input);
+    const feeInput = {
+      pkg: quote.pkg ?? input.pkg,
+      fee_category,
+      ongoing_coupon_usd: input.ongoing_coupon_usd,
+      ongoing_coupon_pct: input.ongoing_coupon_pct,
+      has_prime_discount: input.prime_exclusive_discount_usd > 0 || input.prime_exclusive_discount_pct > 0,
+      sales_window: input.fee_context?.sales ?? input.sales_window,
+      is_apparel: input.is_apparel_or_shoes,
+      is_dangerous_goods: input.is_dangerous_goods,
+      is_sipp: input.is_sipp ?? quote.pkg?.is_sipp ?? input.pkg?.is_sipp ?? fees?.is_sipp,
+      requires_amazon_packaging: [
+        quote.requires_amazon_packaging, quote.pkg?.requires_amazon_packaging,
+        input.requires_amazon_packaging, input.pkg?.requires_amazon_packaging,
+        fees?.requires_amazon_packaging, fees?.pkg?.requires_amazon_packaging, declaration?.requires_amazon_packaging,
+      ].find(value => value !== undefined),
+    };
+    const lookupFee = (input.allow_bulky_2027 ?? fees?.allow_bulky_2027) === false
+      ? lookupFulfillmentFee2027 : lookupBulkyFulfillmentFee2027;
+    for (const offer of offers) {
+      const { price_usd, list_price_usd } = offer;
+      if (price_usd === observed.net_effective_price_usd && (list_price_usd ?? price_usd) === observed.list_price_usd) continue;
+      const fee = lookupFee({ ...feeInput, ...offer });
+      if (fee.status !== 'verified') continue;
+      const screen = evaluateEarlyScreen({
+        ...input, price_usd, list_price_usd, net_effective_price_usd: price_usd,
+        promo_basis_already_net: true, fulfillment_usd: fee.total_usd,
+      }, { profileRevision: effectiveProfileRevision });
+      yield { price_usd, screen };
+    }
+  }
+
   if (!persistedQuote) {
     const queue = store.getQueueState('gate1b_1688_queue');
     if (queue && queue.status === 'CAPTCHA_PAUSED') {
@@ -2067,40 +2108,18 @@ export async function runGate1BForForm(store, {
         if (!bind.valid || bind.missingDeclared.length > 0) return false;
         const qBinds = qScens.map(raw => bindSourcingQuotePricingInputs(candQuote, raw));
         if (qBinds.some(b => Boolean(b.issue))) return false;
-        const evs = qScens.map((raw, idx) => {
-          const authIn = applyAuthoritativeQuoteToScreenInput(raw, candQuote, plan, qBinds[idx], effectiveProfileRevision);
-          return evaluateEarlyScreen(authIn, { profileRevision: effectiveProfileRevision });
-        });
+        const inputs = qScens.map((raw, idx) =>
+          applyAuthoritativeQuoteToScreenInput(raw, candQuote, plan, qBinds[idx], effectiveProfileRevision));
+        const evs = inputs.map(input => evaluateEarlyScreen(input, { profileRevision: effectiveProfileRevision }));
         if (!evs.every(e => e.gate_status === 'pass' || e.gate_status === 'economic_pass_rights_unsearched')) {
           return false;
         }
-        // Also ensure no interior $10/$50 cliff drops below 30% between min and max evaluated price.
+        // A factory clears the interval only if every observed offer also clears its fee cliffs.
         const prices = qScens.map(resolveScenarioEffectivePrice).filter(finite);
-        const minP = prices.length > 0 ? Math.min(...prices) : null;
-        const maxP = prices.length > 0 ? Math.max(...prices) : null;
-        if (minP !== null && maxP !== null && maxP > minP + 1e-9) {
-          for (const cliffP of FBA_CLIFF_PROBE_PRICES) {
-            if (cliffP <= minP + 1e-9 || cliffP >= maxP - 1e-9) continue;
-            const baseRaw = qScens[0];
-            const qBind0 = qBinds[0];
-            const ful = lookupBulkyFulfillmentFee2027({
-              pkg: candQuote.pkg ?? baseRaw.pkg,
-              price_usd: cliffP,
-              sales_window: baseRaw.fee_context?.sales ?? baseRaw.sales_window,
-              is_apparel: baseRaw.is_apparel_or_shoes,
-              is_dangerous_goods: baseRaw.is_dangerous_goods,
-              is_sipp: baseRaw.is_sipp ?? candQuote.pkg?.is_sipp,
-            });
-            if (ful.status !== 'verified') continue;
-            const cliffIn = applyAuthoritativeQuoteToScreenInput(
-              { ...structuredClone(baseRaw), price_usd: cliffP, fulfillment_usd: ful.total_usd },
-              candQuote,
-              plan,
-              qBind0,
-              effectiveProfileRevision,
-            );
-            const cliffEv = evaluateEarlyScreen(cliffIn, { profileRevision: effectiveProfileRevision });
-            if (cliffEv.gate_status === 'fail') return false;
+        const band = { low_usd: Math.min(...prices), high_usd: Math.max(...prices) };
+        for (const [idx, input] of inputs.entries()) {
+          for (const { screen } of evaluateCliffOffers(input, candQuote, bind.matches[idx], band)) {
+            if (screen.gate_status === 'fail') return false;
           }
         }
         return true;
@@ -2334,6 +2353,7 @@ export async function runGate1BForForm(store, {
 
   const evaluations = [];
   const rawScenarios = [];
+  const cliffInputs = [];
   const matchedDeclList = [];
   const scenarioQuoteIds = [];
   const missingDeclaredIdsSet = new Set();
@@ -2418,6 +2438,7 @@ export async function runGate1BForForm(store, {
     });
     const qEvaluations = qEnrichedScenarios.map((raw, i) => {
       const authoritativeInput = applyAuthoritativeQuoteToScreenInput(raw, activeQuote, activePlan, qQuoteBindings[i], effectiveProfileRevision);
+      cliffInputs.push({ input: authoritativeInput, quote: activeQuote, declaration: qBinding.matches[i] });
       return evaluateEarlyScreen(authoritativeInput, { profileRevision: effectiveProfileRevision, includeCostLedger: true });
     });
     if (qEvaluations.some(e => e.gate_status === 'pass' || e.gate_status === 'economic_pass_rights_unsearched')) {
@@ -2482,116 +2503,26 @@ export async function runGate1BForForm(store, {
   const evaluatedFinitePrices = evaluatedScenarioSummary.map(s => s.price_usd).filter(finite);
   const minEvaluatedPrice = evaluatedFinitePrices.length > 0 ? Math.min(...evaluatedFinitePrices) : null;
   const maxEvaluatedPrice = evaluatedFinitePrices.length > 0 ? Math.max(...evaluatedFinitePrices) : null;
-  const couponShiftedNetCliffCandidates = [];
-  for (const s of rawScenarios) {
-    const cUsd = finite(s?.ongoing_coupon_usd) && s.ongoing_coupon_usd > 0 ? s.ongoing_coupon_usd : 0;
-    const cPct = finite(s?.ongoing_coupon_pct) && s.ongoing_coupon_pct > 0 && s.ongoing_coupon_pct < 1 ? s.ongoing_coupon_pct : 0;
-    if (cUsd > 0 || cPct > 0) {
-      for (const listCliff of FBA_CLIFF_PROBE_PRICES) {
-        const netAtCliff = Number((listCliff * (1 - cPct) - cUsd).toFixed(2));
-        if (netAtCliff > 0) couponShiftedNetCliffCandidates.push(netAtCliff);
-      }
-    }
-  }
-  const interiorCliffProbePrices = !anyRightsHardFail && !anyDeferred && minEvaluatedPrice !== null && maxEvaluatedPrice !== null
-    ? [...new Set([
-        ...[...FBA_CLIFF_PROBE_PRICES, ...couponShiftedNetCliffCandidates].filter(
-          c => c > minEvaluatedPrice + 1e-9 && c < maxEvaluatedPrice - 1e-9,
-        ),
-        ...(quotePricing.forward_pricing_by_quote ?? [quotePricing.forward_pricing])
-          .flatMap(fp => {
-            const srVerified = !fp?.quote_basis_issues?.length && Array.isArray(fp?.scenario_results)
-              ? fp.scenario_results.filter(sr => sr?.status === 'verified' && finite(sr.feasible_min_price_usd))
-              : [];
-            const candidates = [
-              fp?.status === 'verified' ? fp.feasible_min_price_usd : null,
-              ...srVerified.map(sr => sr.feasible_min_price_usd),
-            ];
-            if (
-              minEvaluatedPrice <= 50.00 + 1e-9 &&
-              maxEvaluatedPrice >= 50.00 - 1e-9 &&
-              candidates.some(p => finite(p) && p <= 50.00 + 1e-9)
-            ) {
-              candidates.push(50.00);
-            }
-            return candidates;
-          })
-          .filter(p => finite(p) && p >= minEvaluatedPrice - 1e-9 && p <= maxEvaluatedPrice + 1e-9),
-      ])]
-    : [];
-
   const interiorPassPrices = [];
   const interiorFailPrices = [];
   const interiorMargins = [];
-  if (interiorCliffProbePrices.length > 0 && rawScenarios.length > 0 && maxEvaluatedPrice > minEvaluatedPrice + 1e-9) {
-    const fwdById = new Map(
-      (gate1aRecord?.forward_pricing_scenarios ?? [])
-        .filter(s => nonemptyStr(s?.id))
-        .map(s => [s.id.trim(), s.fee_inputs ?? null]),
-    );
-    for (let idx = 0; idx < rawScenarios.length; idx++) {
-      const baseRaw = rawScenarios[idx];
-      const matchedDecl = matchedDeclList[idx] ?? null;
-      const declFeeInputs = matchedDecl?.id ? (fwdById.get(matchedDecl.id) ?? null) : null;
-      for (const pCliff of interiorCliffProbePrices) {
-        for (const activeQ of quotesToEvaluate) {
-          const activeP = deriveOrderPlanFromPersistedQuote(activeQ);
-          const qBind = bindSourcingQuotePricingInputs(activeQ, baseRaw);
-          if (qBind.issue) continue;
-          const effAllowBulky = baseRaw.allow_bulky_2027 ?? declFeeInputs?.allow_bulky_2027;
-          const effSipp = baseRaw.is_sipp ?? activeQ.pkg?.is_sipp ?? baseRaw.pkg?.is_sipp ?? declFeeInputs?.is_sipp;
-          const effRequiresPackaging = activeQ.requires_amazon_packaging !== undefined
-            ? activeQ.requires_amazon_packaging
-            : (activeQ.pkg?.requires_amazon_packaging !== undefined
-              ? activeQ.pkg.requires_amazon_packaging
-              : (baseRaw.requires_amazon_packaging !== undefined
-                ? baseRaw.requires_amazon_packaging
-                : (baseRaw.pkg?.requires_amazon_packaging !== undefined
-                  ? baseRaw.pkg.requires_amazon_packaging
-                  : (declFeeInputs?.requires_amazon_packaging !== undefined
-                    ? declFeeInputs.requires_amazon_packaging
-                    : (declFeeInputs?.pkg?.requires_amazon_packaging !== undefined
-                      ? declFeeInputs.pkg.requires_amazon_packaging
-                      : matchedDecl?.requires_amazon_packaging)))));
-          const lookupCliffFulfillment = price => {
-            const feeInput = {
-              pkg: activeQ.pkg ?? baseRaw.pkg,
-              price_usd: price,
-              sales_window: baseRaw.fee_context?.sales ?? baseRaw.sales_window,
-              is_apparel: baseRaw.is_apparel_or_shoes,
-              is_dangerous_goods: baseRaw.is_dangerous_goods,
-              is_sipp: effSipp,
-            };
-            return effAllowBulky === false
-              ? lookupFulfillmentFee2027(feeInput)
-              : lookupBulkyFulfillmentFee2027({ ...feeInput, requires_amazon_packaging: effRequiresPackaging });
-          };
-          const cliffFul = lookupCliffFulfillment(pCliff);
-          if (cliffFul.status !== 'verified') continue;
-          const hasBaseCouponUsd = finite(baseRaw.ongoing_coupon_usd) && baseRaw.ongoing_coupon_usd > 0;
-          const hasBaseCouponPct = finite(baseRaw.ongoing_coupon_pct) && baseRaw.ongoing_coupon_pct > 0 && baseRaw.ongoing_coupon_pct < 1;
-          const cliffListPrice = hasBaseCouponUsd
-            ? Number((pCliff + baseRaw.ongoing_coupon_usd).toFixed(2))
-            : (hasBaseCouponPct ? Number((pCliff / (1 - baseRaw.ongoing_coupon_pct)).toFixed(2)) : undefined);
-          const cliffFulForEval = cliffListPrice === undefined ? cliffFul : lookupCliffFulfillment(cliffListPrice);
-          if (cliffFulForEval.status !== 'verified') continue;
-          const cliffInput = applyAuthoritativeQuoteToScreenInput({
-            ...structuredClone(baseRaw),
-            price_usd: pCliff,
-            list_price_usd: cliffListPrice,
-            net_effective_price_usd: cliffListPrice !== undefined ? pCliff : undefined,
-            ongoing_coupon_pct: hasBaseCouponPct ? baseRaw.ongoing_coupon_pct : undefined,
-            ongoing_coupon_usd: hasBaseCouponUsd ? baseRaw.ongoing_coupon_usd : undefined,
-            promo_basis_already_net: cliffListPrice !== undefined ? true : undefined,
-            fulfillment_usd: cliffFulForEval.total_usd,
-          }, activeQ, activeP, qBind, effectiveProfileRevision);
-          const cliffEv = evaluateEarlyScreen(cliffInput, { profileRevision: effectiveProfileRevision });
-          if (finite(cliffEv.ledger?.margin)) interiorMargins.push(cliffEv.ledger.margin);
-          if (cliffEv.gate_status === 'pass' || cliffEv.gate_status === 'economic_pass_rights_unsearched') {
-            if (!interiorPassPrices.includes(pCliff)) interiorPassPrices.push(pCliff);
-          } else if (cliffEv.gate_status === 'fail') {
-            if (!interiorFailPrices.includes(pCliff)) interiorFailPrices.push(pCliff);
-          }
+  if (!anyRightsHardFail && !anyDeferred && minEvaluatedPrice !== null && maxEvaluatedPrice !== null) {
+    const band = { low_usd: minEvaluatedPrice, high_usd: maxEvaluatedPrice };
+    const forwardPrices = (quotePricing.forward_pricing_by_quote ?? [quotePricing.forward_pricing]).flatMap(pricing => {
+      if (!pricing || pricing.quote_basis_issues?.length) return [];
+      const prices = (pricing.scenario_results ?? [])
+        .filter(scenario => scenario.status === 'verified')
+        .map(scenario => scenario.feasible_min_price_usd);
+      if (pricing.status === 'verified') prices.push(pricing.feasible_min_price_usd);
+      return prices.filter(finite);
+    });
+    for (const { input, quote, declaration } of cliffInputs) {
+      for (const { price_usd, screen } of evaluateCliffOffers(input, quote, declaration, band, forwardPrices)) {
+        if (finite(screen.ledger?.margin)) interiorMargins.push(screen.ledger.margin);
+        if (screen.gate_status === 'pass' || screen.gate_status === 'economic_pass_rights_unsearched') {
+          if (!interiorPassPrices.includes(price_usd)) interiorPassPrices.push(price_usd);
+        } else if (screen.gate_status === 'fail') {
+          if (!interiorFailPrices.includes(price_usd)) interiorFailPrices.push(price_usd);
         }
       }
     }
