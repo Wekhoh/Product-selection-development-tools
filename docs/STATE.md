@@ -4,7 +4,28 @@ Updated: 2026-12-06. Single maintained task and recovery record. Active business
 
 > **Private state & live SQLite recovery:** Live candidate queue, in-flight cards, and spend status live in `.local/state/selection.sqlite` (inspect instantly via `node src/phase2-cli.mjs status --db .local/state/selection.sqlite`); concise standing habits and active card notes live in `.local/state/OWNER-OPERATING-NOTES.md` and `.local/state/CANDIDATE-PROGRESS.md`.
 
-## Current assignment and status (`refactor/gpt62-alignment-and-v3-polish` from `main` `2ba2271`)
+## Current assignment and status
+
+**Stage A, 2026-12-06 — owner-approved closeout on `feat/gpt62-autonomous-7tasks-finish` at `8cebfb6`.** Changes are in the working tree, including the owner's `AGENTS.md` link edit.
+
+- Nine properties exercise 696 generated inputs per seed. Both `0x5eed1234` and `0x12345678` passed, including counterexample reduction. See [DEVELOPMENT.md](DEVELOPMENT.md#reproduce-a-generated-test-case) for replay. US calendar-month timestamps now match equivalent Los Angeles dates. Coupon scenarios preserve both original list prices when the two FBA fees settle to the same payable cent. An interrupted card step rolls back its evidence images and progress together.
+- Before the review fixes, the complete prune dry-run manifest matched byte for byte, with 6,777 uncertain entries and none confirmed for deletion. The original scanner with an immutable database read took 52.11 s and the candidate 20.61 s. On Node 24.14.0, 40 paired synthetic samples alternated which version ran first. Median fresh open fell from 11.26 to 8.47 ms, current open from 2.88 to 2.34 ms, and a journal write with five distinct images cited twice from 2.39 to 0.79 ms. Each image was read back. The full page-evidence CLI step fell from 34.83 to 33.81 ms. Two runs of the original four-worker suite passed 728/728 in 45.13 and 45.92 s. Two runs of the pre-review candidate passed 744/744 in 39.32 and 34.54 s, with zero skips throughout. The hygiene suite passed 22/22. All 16 render and CLI smoke commands from `offline.yml` passed locally.
+- Read-only replay of the 1,639 usable paid receipts on both versions produced the same normalized results with zero provider calls and $0 additional spend. The r57 profile bound to the frozen receipt reproduced 126 item scores, 14 margin scenarios, and both archived result JSON and HTML byte for byte. On the November 30 delivery, the baseline and candidate each recomputed all 189 item scores, nine qualifications and 11 margin scenarios from the archived scoring inputs. All 20 available cost ledgers across the larger batch also matched. Full raw evidence reassembly on both active versions encounters the same historical Step 5 `review-judge` check. The December 3 sealed cards reproduced all 63 item scores, three scenario margins and their original dispositions.
+- Upgrading the same synthetic older `candidate_forms` schema with a retained form took 7.97 ms on the baseline and 7.90 ms on the candidate in 40 alternating pairs. Both restored the missing presentation columns and their defaults. The main SQLite saving is on subsequent opens.
+
+### Owner-approved Stage A closeout
+
+Items 1–4 are implemented. The mixed-peer $50.01 list / $49.01 payable coupon endpoint scores 28.26%. The $50.01 payable Prime-plus-coupon breakpoint retains its $1.30025 redemption fee and scores 29.33%. Both scenarios fall below the 30% floor. Seasonal scoring retains the distinct fixed and percentage coupons at the same list and payable prices. The owner declined items 5 and 6.
+
+The dry-run stores SHA-256 digests by path, byte length, nanosecond modification time and nanosecond change time in `.local/state/prune-digest-cache.json` via atomic rename. It reuses the reference scan only when the inventory, documents, SQLite inputs and scan implementation match. The cache is excluded from inventory. An apply request always checks the source bytes and references again.
+
+The JSON-only traversal reproduced the original 6,777 uncertain entries byte for byte. Following linked Markdown, text, YAML and HTML retained 537 additional files and every previously protected file. The corrected manifest contains 6,240 uncertain entries and zero confirmed deletions. Line 163 of the November 16 state snapshot linked above explicitly cites one of the newly protected batch files. The requested fixed count of 6,777 differs from the result of item 4.
+
+On Node 24.14.0, a fresh CLI process forced to miss the digest cache recomputed the real inventory in 33.64 s. Three ordinary fresh-process warm runs took 398, 391 and 387 ms. All 1,601,678 stdout bytes matched in each run. The hygiene suite passed 22/22 and `node --test --test-concurrency=4` passed 749/749 with zero skips. The regressions include a same-length content change with restored mtime and an edit to a reference document outside the inventory. The external `@astra-reviewer` owns the final review of the uncommitted worktree.
+
+The fixed-count acceptance decision is open. Two test logs remain in the task's `%TEMP%` directory after the host rejected their removal with `blocked by policy`.
+
+## Previous assignment (`refactor/gpt62-alignment-and-v3-polish` from `main` `2ba2271`)
 
 **December 4–6 `GPT-6.2` alignment, 5-step architecture/boundary upgrade & 1-round `GPT-6.2 Astra` `桶 A` closure complete:**
 - **Step 0 — Official `GPT-6.2` & `Codex` doc/prompt alignment (`b4f4bc9`):** Slimmed [AGENTS.md](../AGENTS.md) to `< 40` lines, purified [SPEC.md](SPEC.md) into pure business/math rules, and codified the 3-mode `GPT-6.2 Astra` prompting standard (`Execution / Review / Brainstorming`, locked to `max` reasoning + `service_tier="default"` + parallel subagents), authority priority hierarchy, and anti-`code-golfing` rule in [DEVELOPMENT.md](DEVELOPMENT.md) + `test/repo-hygiene-ratchet.test.mjs` Rule 6.

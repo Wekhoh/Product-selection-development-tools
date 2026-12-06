@@ -125,17 +125,32 @@ function comparePriority(a, b) {
     b.created_at.localeCompare(a.created_at) || a.form_id.localeCompare(b.form_id);
 }
 
-export class ReservoirStore {
-  constructor(store) {
-    this.store = store;
-  }
+export const RESERVOIR_ADDITIVE_COLUMNS = {
+  discovery_waves: { batch_id: 'TEXT' },
+  reservoir_items: { claim_batch_id: 'TEXT', origin_reservoir_id: 'TEXT', card_as_of_date: 'TEXT' },
+  selection_runs: {
+    batch_started_at: 'TEXT', batch_completed_at: 'TEXT', context_json: 'TEXT', worker_token: 'TEXT',
+    dispatch_frozen: 'INTEGER NOT NULL DEFAULT 0',
+  },
+};
 
-  migrate() {
-    this.store.db.exec(`
+const additiveColumnsSql = table => Object.entries(RESERVOIR_ADDITIVE_COLUMNS[table])
+  .map(([column, type]) => `${column} ${type}`).join(', ');
+
+const LEGACY_PRESENTATIONS = `SELECT f.form_id, f.spec_version, f.spec_sha256, 'legacy', MAX(1, f.presentation_count), f.last_presented_at
+  FROM candidate_forms f WHERE f.last_presented_at IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM candidate_presentations p WHERE p.form_id=f.form_id AND p.spec_version=f.spec_version)`;
+const LEGACY_UNFROZEN_RUN = `dispatch_frozen = 0
+  AND (delivery_json IS NOT NULL OR status IN ('complete', 'owner_stopped', 'sources_exhausted', 'max_waves'))`;
+const LEGACY_PAUSE = `SELECT '1688', 'CAPTCHA_PAUSED', paused_form_id, pause_reason, updated_at
+  FROM queue_state WHERE queue_name = 'gate1b_1688_queue' AND status = 'CAPTCHA_PAUSED'
+    AND NOT EXISTS (SELECT 1 FROM surface_pause_state WHERE surface_id='1688')`;
+
+export const RESERVOIR_SCHEMA_SQL = `
       CREATE TABLE IF NOT EXISTS discovery_waves (
         wave_id TEXT NOT NULL PRIMARY KEY, trigger_reason TEXT NOT NULL, planner_attempt_id TEXT,
         planned_queries_json TEXT, channel_outcomes_json TEXT, status TEXT NOT NULL,
-        created_at TEXT NOT NULL, completed_at TEXT
+        created_at TEXT NOT NULL, completed_at TEXT, ${additiveColumnsSql('discovery_waves')}
       );
       CREATE TABLE IF NOT EXISTS reservoir_items (
         reservoir_id TEXT NOT NULL PRIMARY KEY, synonym_cluster_key TEXT NOT NULL UNIQUE,
@@ -149,6 +164,7 @@ export class ReservoirStore {
         scratch_scope TEXT CHECK(scratch_scope IN ('product_permanent','spec_version_only') OR scratch_scope IS NULL),
         scratch_reason_code TEXT, inspected_spec_sha256 TEXT, manual_recheck_requested INTEGER NOT NULL DEFAULT 0,
         claim_sequence INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        ${additiveColumnsSql('reservoir_items')},
         CHECK(scratch_scope IS NOT 'product_permanent' OR
           (scratch_reason_code IS NOT NULL AND scratch_reason_code IN ${SQL_BAN_CODES}))
       );
@@ -173,7 +189,7 @@ export class ReservoirStore {
       CREATE TABLE IF NOT EXISTS selection_runs (
         batch_id TEXT PRIMARY KEY, as_of_date TEXT NOT NULL, target INTEGER NOT NULL,
         status TEXT NOT NULL, checkpoint_json TEXT, report_dir TEXT NOT NULL,
-        delivery_json TEXT, updated_at TEXT NOT NULL
+        delivery_json TEXT, updated_at TEXT NOT NULL, ${additiveColumnsSql('selection_runs')}
       );
       CREATE TABLE IF NOT EXISTS selection_run_cards (
         batch_id TEXT NOT NULL REFERENCES selection_runs(batch_id),
@@ -195,36 +211,46 @@ export class ReservoirStore {
         PRIMARY KEY(batch_id,wave_id,step,subject)
       );
       CREATE INDEX IF NOT EXISTS idx_reservoir_claim_batch ON reservoir_items(status, claim_sequence);
-      INSERT INTO candidate_presentations(form_id, spec_version, spec_sha256, delivery_kind, presentation_count, presented_at)
-        SELECT form_id, spec_version, spec_sha256, 'legacy', MAX(1, presentation_count), last_presented_at
-        FROM candidate_forms WHERE last_presented_at IS NOT NULL
-        ON CONFLICT(form_id, spec_version) DO NOTHING;
-    `);
-    for (const [table, column] of [
-      ['reservoir_items', 'claim_batch_id'], ['reservoir_items', 'origin_reservoir_id'],
-      ['reservoir_items', 'card_as_of_date'], ['selection_runs', 'batch_started_at'],
-      ['selection_runs', 'batch_completed_at'], ['discovery_waves', 'batch_id'],
-      ['selection_runs', 'context_json'], ['selection_runs', 'worker_token'],
-    ]) {
-      if (!this.store.db.prepare('PRAGMA table_info(' + table + ')').all().some(row => row.name === column)) {
-        this.store.db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' TEXT');
+`;
+
+export const RESERVOIR_CLAIM_INDEX_SQL = `CREATE INDEX IF NOT EXISTS idx_reservoir_claim_owner
+  ON reservoir_items(claim_batch_id,claim_sequence)`;
+
+export class ReservoirStore {
+  constructor(store) {
+    this.store = store;
+  }
+
+  migrate({ fresh = false } = {}) {
+    const { db } = this.store;
+    db.exec(RESERVOIR_SCHEMA_SQL);
+    if (!fresh) {
+      for (const [table, definitions] of Object.entries(RESERVOIR_ADDITIVE_COLUMNS)) {
+        const columns = this.store._tableColumns(table);
+        for (const [column, type] of Object.entries(definitions)) {
+          if (!columns.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+        }
       }
+      this.backfillLegacyState();
     }
-    if (!this.store._tableColumns('selection_runs').has('dispatch_frozen')) {
-      this.store.db.exec('ALTER TABLE selection_runs ADD COLUMN dispatch_frozen INTEGER NOT NULL DEFAULT 0');
+    db.exec(RESERVOIR_CLAIM_INDEX_SQL);
+  }
+
+  backfillLegacyState() {
+    const { db } = this.store;
+    const pending = db.prepare(`SELECT
+      EXISTS(${LEGACY_PRESENTATIONS}) AS presentations,
+      EXISTS(SELECT 1 FROM selection_runs WHERE ${LEGACY_UNFROZEN_RUN}) AS unfrozen_run,
+      EXISTS(${LEGACY_PAUSE}) AS sourcing_pause`).get();
+    if (pending.presentations) {
+      db.exec(`INSERT INTO candidate_presentations(form_id, spec_version, spec_sha256, delivery_kind, presentation_count, presented_at)
+        ${LEGACY_PRESENTATIONS} ON CONFLICT(form_id, spec_version) DO NOTHING`);
     }
-    this.store.db.exec(`
-      UPDATE selection_runs
-      SET dispatch_frozen = 1
-      WHERE dispatch_frozen = 0
-        AND (delivery_json IS NOT NULL OR status IN ('complete', 'owner_stopped', 'sources_exhausted', 'max_waves'));
-      INSERT INTO surface_pause_state(surface_id, status, paused_form_id, pause_reason, updated_at)
-      SELECT '1688', 'CAPTCHA_PAUSED', paused_form_id, pause_reason, updated_at
-      FROM queue_state
-      WHERE queue_name = 'gate1b_1688_queue' AND status = 'CAPTCHA_PAUSED'
-      ON CONFLICT(surface_id) DO NOTHING;
-      CREATE INDEX IF NOT EXISTS idx_reservoir_claim_owner ON reservoir_items(claim_batch_id,claim_sequence);
-    `);
+    if (pending.unfrozen_run) db.exec(`UPDATE selection_runs SET dispatch_frozen = 1 WHERE ${LEGACY_UNFROZEN_RUN}`);
+    if (pending.sourcing_pause) {
+      db.exec(`INSERT INTO surface_pause_state(surface_id, status, paused_form_id, pause_reason, updated_at)
+        ${LEGACY_PAUSE} ON CONFLICT(surface_id) DO NOTHING`);
+    }
   }
 
   productExclusionReason(formId) {

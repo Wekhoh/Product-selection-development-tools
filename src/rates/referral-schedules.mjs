@@ -266,7 +266,7 @@ export function lookupPublishedReferralAtPrice2027(category, priceUsd) {
 }
 
 export function referralTierBreakpointsInBand(scheduleOrCategory, lowUsd, highUsd) {
-  if (!finite(lowUsd) || !finite(highUsd) || highUsd <= lowUsd) return [];
+  if (!finite(lowUsd) || !finite(highUsd) || highUsd < lowUsd) return [];
   const sched = typeof scheduleOrCategory === 'string'
     ? lookupVerified2027ReferralSchedule(scheduleOrCategory)?.schedule
     : scheduleOrCategory;
@@ -276,7 +276,7 @@ export function referralTierBreakpointsInBand(scheduleOrCategory, lowUsd, highUs
   for (const tier of sched.tiers) {
     if (!finite(tier?.up_to_usd) || tier.up_to_usd <= 0) continue;
     for (const candidate of [roundCents(tier.up_to_usd), roundCents(tier.up_to_usd + 0.01)]) {
-      if (candidate > lowUsd + 1e-9 && candidate < highUsd - 1e-9) {
+      if (candidate >= lowUsd - 1e-9 && candidate <= highUsd + 1e-9) {
         points.add(candidate);
       }
     }

@@ -9,7 +9,7 @@ import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
 import { resolveFulfillment, resolveListingNetPrice, searchListingPackage, splitSearchPageSubForms } from './price-band.mjs';
 import { collectCatalogItemNodes, extractSpApiPeerPackagesFromRawPayloads } from './adapters/sp-api.mjs';
-import { computeIntraBandFeeCliffPrices2027, computeMatchedPeerMedianPackage, lookupVerified2027ReturnThreshold } from './fba-calculator.mjs';
+import { computeIntraBandFeeCliffOffers2027, computeMatchedPeerMedianPackage, lookupVerified2027ReturnThreshold } from './fba-calculator.mjs';
 import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
 import { checkSelectionPriceCoverage, scenarioAsins } from './peer-comparability-rulings.mjs';
 import { hasEnvelopeFailureMarkers, isFailedOrEmptyRawReceipt, isFailedUnwrappedBody,
@@ -1573,99 +1573,52 @@ export function observedScenarioRecipes(proof, quotes, candidate) {
     pool.find(row => row.net_price_usd === p75),
   ].filter(Boolean);
   const selectedByAsin = new Map(anchorPeers.map(row => [asinOf(row.asin), row]));
-  const seenOfferKeys = new Set(anchorPeers.map(row => canonicalJson([
-    row.net_price_usd,
-    row.band_offer?.list_price_usd ?? null,
-    row.band_offer?.ongoing_coupon_usd ?? null,
-    row.band_offer?.ongoing_coupon_pct ?? null,
-  ])));
+  function offerKey(price, offer) {
+    return canonicalJson([
+      price, offer?.list_price_usd ?? price, offer?.ongoing_coupon_usd ?? 0, offer?.ongoing_coupon_pct ?? 0,
+      offer?.prime_exclusive_discount_usd ?? 0, offer?.prime_exclusive_discount_pct ?? 0,
+      offer?.coupon_campaign_units ?? null, offer?.coupon_redemption_share ?? null, offer?.include_coupon_campaign_flat ?? null,
+    ]);
+  }
+  const seenOfferKeys = new Set(anchorPeers.map(row => offerKey(row.net_price_usd, row.band_offer)));
   // Include all distinct surviving [P25, P75] coupon/tier offers so heavy-coupon interior peers are never omitted.
   if (finite(p25) && finite(p75)) {
     for (const row of pool) {
       if (!finite(row.net_price_usd) || row.net_price_usd < p25 - 1e-9 || row.net_price_usd > p75 + 1e-9) continue;
       const asin = asinOf(row.asin);
       if (selectedByAsin.has(asin)) continue;
-      const offerKey = canonicalJson([
-        row.net_price_usd,
-        row.band_offer?.list_price_usd ?? null,
-        row.band_offer?.ongoing_coupon_usd ?? null,
-        row.band_offer?.ongoing_coupon_pct ?? null,
-      ]);
-      if (seenOfferKeys.has(offerKey)) continue;
-      seenOfferKeys.add(offerKey);
+      const key = offerKey(row.net_price_usd, row.band_offer);
+      if (seenOfferKeys.has(key)) continue;
+      seenOfferKeys.add(key);
       selectedByAsin.set(asin, row);
     }
   }
   const peers = [...selectedByAsin.values()].sort((a, b) => a.net_price_usd - b.net_price_usd || a.asin.localeCompare(b.asin));
   const anchorPeer = peers.find(row => asinOf(row.asin) === ref) ?? peers[0] ?? null;
 
-  // Mandatory intra-band 2027 FBA price-band cliffs ($10.00/$10.01, $50.00/$50.01) & published tiered-referral breakpoints,
-  // preserving the originating peer's ongoing coupon structure when a cliff maps from list_price_usd into net [P25, P75].
-  const round2 = v => Math.round(v * 100) / 100;
-  const feeCat = proof.feeCategory ?? candidate.fee_category ?? null;
-  const refSched = proof.referralSchedule ?? candidate.referral_schedule ?? null;
+  const cliffScope = {
+    low_usd: p25, high_usd: p75,
+    fee_category: proof.feeCategory ?? candidate.fee_category ?? null,
+    referral_schedule: proof.referralSchedule ?? candidate.referral_schedule ?? null,
+  };
   const breakpointSpecs = new Map();
-  const hasUndiscountedPeer = peers.length === 0 || peers.some(row => {
-    const o = row.band_offer;
-    return !(o?.ongoing_coupon_usd > 0 || o?.ongoing_coupon_pct > 0 || o?.prime_exclusive_discount_usd > 0 || o?.prime_exclusive_discount_pct > 0);
-  });
-  if (hasUndiscountedPeer) {
-    for (const bp of computeIntraBandFeeCliffPrices2027({ low_usd: p25, high_usd: p75, fee_category: feeCat, referral_schedule: refSched })) {
-      const offerKey = canonicalJson([bp, null, null, null]);
-      if (seenOfferKeys.has(offerKey)) continue;
-      breakpointSpecs.set(offerKey, { price_usd: bp, cliff_offer: {}, suffix: bp.toFixed(2) });
-    }
-  }
   for (const row of peers) {
-    const offer = row.band_offer ?? {};
-    const cUsd = finite(offer.ongoing_coupon_usd) && offer.ongoing_coupon_usd > 0 ? offer.ongoing_coupon_usd : 0;
-    const cPct = finite(offer.ongoing_coupon_pct) && offer.ongoing_coupon_pct > 0 && offer.ongoing_coupon_pct < 1 ? offer.ongoing_coupon_pct : 0;
-    const pUsd = finite(offer.prime_exclusive_discount_usd) && offer.prime_exclusive_discount_usd > 0 ? offer.prime_exclusive_discount_usd : 0;
-    const pPct = finite(offer.prime_exclusive_discount_pct) && offer.prime_exclusive_discount_pct > 0 ? offer.prime_exclusive_discount_pct : 0;
-    if (cUsd === 0 && cPct === 0 && pUsd === 0 && pPct === 0) continue;
-    const plainCliffs = new Set(computeIntraBandFeeCliffPrices2027({
-      low_usd: p25, high_usd: p75, fee_category: feeCat, referral_schedule: refSched,
-    }).map(v => Math.round(v * 100)));
-    for (const netCliff of computeIntraBandFeeCliffPrices2027({
-      low_usd: p25,
-      high_usd: p75,
-      fee_category: feeCat,
-      referral_schedule: refSched,
-      ongoing_coupon_usd: cUsd,
-      ongoing_coupon_pct: cPct,
-      prime_exclusive_discount_usd: pUsd,
-      prime_exclusive_discount_pct: pPct,
-    })) {
-      if ((cUsd > 0 || cPct > 0) && pUsd === 0 && pPct === 0) {
-        const listAtCliff = round2((netCliff + cUsd) / (1 - cPct));
-        const impliedNetCents = Math.round((listAtCliff * (1 - cPct) - cUsd) * 100);
-        // If netCliff came from a list_price FBA cliff ($10/$10.01/$50/$50.01) or tiered referral cliff under this coupon, retain the coupon offer!
-        if (impliedNetCents === Math.round(netCliff * 100)) {
-          const offerKey = canonicalJson([netCliff, listAtCliff, cUsd || null, cPct || null]);
-          if (seenOfferKeys.has(offerKey) || breakpointSpecs.has(offerKey)) continue;
-          breakpointSpecs.set(offerKey, {
-            price_usd: netCliff,
-            cliff_offer: {
-              ...offer,
-              list_price_usd: listAtCliff,
-              net_effective_price_usd: netCliff,
-            },
-            suffix: `${netCliff.toFixed(2)}-list-${listAtCliff.toFixed(2)}`,
-          });
-          continue;
-        }
-      }
-      if (!plainCliffs.has(Math.round(netCliff * 100))) continue;
-      const offerKey = canonicalJson([netCliff, null, null, null]);
-      if (seenOfferKeys.has(offerKey) || breakpointSpecs.has(offerKey)) continue;
-      breakpointSpecs.set(offerKey, { price_usd: netCliff, cliff_offer: {}, suffix: netCliff.toFixed(2) });
+    const offers = computeIntraBandFeeCliffOffers2027({ ...row.band_offer, ...cliffScope });
+    for (const { price_usd, list_price_usd } of offers) {
+      const cliff_offer = list_price_usd === undefined ? {}
+        : { ...row.band_offer, list_price_usd, net_effective_price_usd: price_usd };
+      const key = offerKey(price_usd, cliff_offer);
+      if (seenOfferKeys.has(key)) continue;
+      seenOfferKeys.add(key);
+      const priceId = list_price_usd === undefined ? price_usd.toFixed(2)
+        : `${price_usd.toFixed(2)}-list-${list_price_usd.toFixed(2)}`;
+      // Preserve existing IDs for unambiguous prices. Distinct coupons can settle to the same cent.
+      const suffix = breakpointSpecs.has(priceId) ? `${priceId}-${row.asin}` : priceId;
+      breakpointSpecs.set(suffix, { price_usd, cliff_offer, suffix });
     }
   }
-  const intraBandBreakpoints = (finite(p25) && finite(p75) && p75 > p25 + 1e-9 && anchorPeer)
-    ? [...breakpointSpecs.values()]
-      .filter(spec => spec.price_usd > p25 + 1e-9 && spec.price_usd < p75 - 1e-9)
-      .sort((a, b) => a.price_usd - b.price_usd || a.suffix.localeCompare(b.suffix))
-    : [];
+  const intraBandBreakpoints = [...breakpointSpecs.values()]
+    .sort((a, b) => a.price_usd - b.price_usd || a.suffix.localeCompare(b.suffix));
 
   return quotes.filter(verifiedSelectionQuote).flatMap(quote => {
     const woodMag = resolveQuoteWoodOrMagnetic(proof, quote);

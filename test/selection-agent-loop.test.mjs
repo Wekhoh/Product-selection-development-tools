@@ -296,6 +296,73 @@ test('the operator can record the form and an individual lookup without a batch 
   });
 });
 
+test('a failed card checkpoint rolls back the form, claim and original images, and can be retried', async () => {
+  await withTempDirAsync('card-step-rollback-', async dir => {
+    const path = join(dir, 'state.sqlite');
+    const store = openSelectionStore(path);
+    try {
+      const id = 'atomic-checkpoint';
+      const form = { form_id: id, label: id, buyer_task: 'Store small parts',
+        saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] };
+      const lead = storeLead(store, id);
+      const journal = new SelectionRunJournal(store, 'atomic', day, 1, join(dir, 'report'));
+      journal.acquire({ limit: 1, context: { profile: loadR59Profile(), receiptStoreDir: dir } });
+      const claim = journal.nextClaim(new Map());
+      assert.equal(claim.reservoir_id, lead.reservoir_id);
+      const before = journal.card(claim);
+      const originalImages = [`data:image/png;base64,${TINY_PNG_B64}`, makePeerPngDataUri(921)];
+      const photos = [originalImages[0], originalImages[1], originalImages[0]];
+      const body = { form, photos, physical_spec: physical, as_of_date: day };
+      const input = join(dir, 'fragment.json');
+      writeFileSync(input, JSON.stringify(body));
+      const record = () => runCliMem(['record-card-step', '--db', path, '--batch-id', 'atomic', '--reservoir-id',
+        claim.reservoir_id, '--step', 'investigate', '--input', input]);
+      const imageCount = () => store.db.prepare('SELECT COUNT(*) AS n FROM selection_evidence_images').get().n;
+      store.db.exec(`CREATE TRIGGER reject_card_write BEFORE UPDATE OF entry_json ON selection_run_cards
+        BEGIN SELECT RAISE(ABORT, 'synthetic progress failure'); END`);
+
+      assert.throws(() => journal.progress(claim, 'main_entry', { entry: body, sourceDir: dir }), /synthetic progress failure/);
+      assert.equal(imageCount(), 0);
+      const failed = await record();
+      assert.equal(failed.code, 2);
+      assert.match(failed.stderr, /synthetic progress failure/);
+      assert.equal(store.getCandidateForm(id), null);
+      assert.equal(journal.claims()[0].form_id, null);
+      assert.deepEqual(journal.card(claim), before);
+      assert.equal(imageCount(), 0);
+
+      store.db.exec('DROP TRIGGER reject_card_write');
+      const saved = await record();
+      assert.equal(saved.code, 0, saved.stderr);
+      assert.equal(JSON.parse(saved.stdout).next_action, 'main_entry');
+      const row = journal.card(claim);
+      assert.deepEqual(journal.savedEntry(row), body);
+      assert.equal(imageCount(), 2);
+      const stale = await record();
+      assert.equal(stale.code, 2);
+      assert.match(stale.stderr, /当前唯一下一步为 main_entry/);
+      assert.deepEqual(journal.card(claim), row);
+      assert.equal(imageCount(), 2);
+
+      store.db.exec(`CREATE TRIGGER reject_card_decision BEFORE UPDATE OF decision_json ON selection_run_cards
+        BEGIN SELECT RAISE(ABORT, 'synthetic decision failure'); END`);
+      const updatedClaim = journal.claims()[0];
+      assert.throws(() => journal.finishCard({
+        claim: updatedClaim,
+        form: store.getCandidateForm(id),
+        score: { effective_disposition: 'pending_evidence', qualification: { counts_toward_target: false } },
+        prepared: {
+          boundBatch: { candidates: [{ id, photo: makePeerPngDataUri(922) }] },
+          storedNotesByFormId: new Map(), reviewFilesByCandidateId: new Map(),
+        },
+      }), /synthetic decision failure/);
+      assert.deepEqual(journal.card(claim), row);
+      assert.deepEqual(journal.claims()[0], updatedClaim);
+      assert.equal(imageCount(), 2);
+    } finally { store.close(); }
+  });
+});
+
 test('a fast Gate-4 releases a rejected slot while a slow Step 5 remains in flight', async () => {
   await withTempDirAsync('overlap-research-', async dir => {
     const path = join(dir, 'overlap.sqlite');

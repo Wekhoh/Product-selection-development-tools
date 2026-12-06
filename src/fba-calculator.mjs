@@ -3365,12 +3365,8 @@ export function priceBand2027(priceUsd) {
   return 'over_50';
 }
 
-/**
- * Compute all official 2027 FBA fulfillment price-band cliffs ($10.00/$10.01, $50.00/$50.01)
- * and tiered referral schedule breakpoints strictly inside `(low_usd, high_usd)` so intra-band
- * margin cliffs (such as $50.01 jumping from `10_to_50` to `over_50`) can never be skipped.
- */
-export function computeIntraBandFeeCliffPrices2027({
+/** Coupon-only FBA tiers use list price. Prime FBA and referral tiers use payable price. */
+export function computeIntraBandFeeCliffOffers2027({
   low_usd,
   high_usd,
   fee_category = null,
@@ -3380,42 +3376,39 @@ export function computeIntraBandFeeCliffPrices2027({
   prime_exclusive_discount_usd = 0,
   prime_exclusive_discount_pct = 0,
 } = {}) {
-  if (!finite(low_usd) || !finite(high_usd) || high_usd <= low_usd) return [];
+  if (!finite(low_usd) || !finite(high_usd) || high_usd < low_usd) return [];
   const roundCents = v => Math.round(v * 100) / 100;
-  const candidatePrices = new Set();
-  const pushNet = netCandidate => {
-    if (!finite(netCandidate)) return;
-    const c = roundCents(netCandidate);
-    if (c > low_usd + 1e-9 && c < high_usd - 1e-9) {
-      candidatePrices.add(c);
-    }
-  };
-
-  const fbaTierCliffs = [
-    BUSINESS_THRESHOLDS.fba_2027_price_band_low_max_usd,
-    roundCents(BUSINESS_THRESHOLDS.fba_2027_price_band_low_max_usd + 0.01),
-    BUSINESS_THRESHOLDS.fba_2027_price_band_mid_max_usd,
-    roundCents(BUSINESS_THRESHOLDS.fba_2027_price_band_mid_max_usd + 0.01),
-  ];
-  for (const p of fbaTierCliffs) pushNet(p);
-
-  // When an ongoing coupon (without Prime discount) is active, FBA tier evaluates on list_price_usd:
-  // map list_price cliffs ($10.00/$10.01/$50.00/$50.01) into net effective prices inside (low_usd, high_usd).
+  const insideBand = price => price >= low_usd - 1e-9 && price <= high_usd + 1e-9;
+  const low = BUSINESS_THRESHOLDS.fba_2027_price_band_low_max_usd;
+  const mid = BUSINESS_THRESHOLDS.fba_2027_price_band_mid_max_usd;
+  const fbaTierCliffs = [roundCents(low - 0.01), low, mid, roundCents(mid + 0.01)];
+  const referralCliffs = referralTierBreakpointsInBand(referral_schedule ?? fee_category, low_usd, high_usd);
   const cUsd = finite(ongoing_coupon_usd) && ongoing_coupon_usd > 0 ? ongoing_coupon_usd : 0;
   const cPct = finite(ongoing_coupon_pct) && ongoing_coupon_pct > 0 && ongoing_coupon_pct < 1 ? ongoing_coupon_pct : 0;
-  const hasPrime = (finite(prime_exclusive_discount_usd) && prime_exclusive_discount_usd > 0) ||
-    (finite(prime_exclusive_discount_pct) && prime_exclusive_discount_pct > 0);
-  if ((cUsd > 0 || cPct > 0) && !hasPrime) {
-    for (const listCliff of fbaTierCliffs) {
-      const netAtListCliff = roundCents(listCliff * (1 - cPct) - cUsd);
-      pushNet(netAtListCliff);
-    }
+  if (!cUsd && !cPct) {
+    return [...new Set([...fbaTierCliffs, ...referralCliffs])]
+      .filter(insideBand)
+      .map(price_usd => ({ price_usd }));
   }
-
-  for (const refPt of referralTierBreakpointsInBand(referral_schedule ?? fee_category, low_usd, high_usd)) {
-    pushNet(refPt);
+  const primeUsd = prime_exclusive_discount_usd ?? 0;
+  const primePct = prime_exclusive_discount_pct ?? 0;
+  const hasPrime = primeUsd > 0 || primePct > 0;
+  function couponOffer(list_price_usd) {
+    const pricing = resolveEffectivePricing({
+      list_price_usd, ongoing_coupon_usd: cUsd, ongoing_coupon_pct: cPct,
+      prime_exclusive_discount_usd: primeUsd, prime_exclusive_discount_pct: primePct,
+    });
+    return pricing.valid ? { list_price_usd, price_usd: pricing.net_effective_price_usd } : null;
   }
-  return [...candidatePrices].sort((a, b) => a - b);
+  // Adjacent list-price tiers can settle to the same payable cent. Keep both original list prices.
+  const listOffers = hasPrime ? [] : fbaTierCliffs.map(couponOffer);
+  const payableCliffs = hasPrime ? new Set([...fbaTierCliffs, ...referralCliffs]) : referralCliffs;
+  const payableOffers = [...payableCliffs].map(price => {
+    const offer = couponOffer(roundCents((price + cUsd + primeUsd) / (1 - cPct - primePct)));
+    return offer?.price_usd === price ? offer : null;
+  });
+  return [...listOffers, ...payableOffers]
+    .filter(offer => offer && insideBand(offer.price_usd));
 }
 
 const US_WEST_SINGLE_SCOPES = new Set(['us_west_single', 'single_warehouse', 'us_west_only']);

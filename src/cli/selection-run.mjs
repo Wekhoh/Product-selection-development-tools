@@ -129,18 +129,18 @@ export async function executeSelectionRun(command, values, { store, dbPath, defa
   if (inputPath) checkOperatorPayload(manifest);
   const batchId = values['batch-id'] ?? manifest.batch_id ??
     (command === 'resume' && store.db.prepare('SELECT batch_id FROM selection_runs ORDER BY updated_at DESC,rowid DESC LIMIT 1').get()?.batch_id);
+  if (command === 'record-card-step') {
+    if (!inputPath || !batchId || !values['reservoir-id'] || !values.step) throw new Error('逐步入账需要批次、线索、当前步骤和本步原件。');
+    const { recordSelectionCardStep } = await import('../selection-loop-investigation.mjs');
+    return recordSelectionCardStep(store,{ batchId, reservoirId: values['reservoir-id'],step:values.step,
+      fragment:manifest,sourceDir:dirname(inputPath),testHooks,enrichBatchFn });
+  }
   const prior = store.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(batchId || '');
   if (command === 'resume' && !values.run && !values.stop && !values['reconcile-crashed'] && values.limit != null) {
     const requestedLimit = Number(values.limit);
     if (!prior || !Number.isSafeInteger(requestedLimit) || requestedLimit < 1 || requestedLimit >= prior.target) {
       throw new Error('不带 --run 时，resume --limit <N> 仅用于将已有批次目标缩减至小于原目标数；继续实盘执行请显式传入 --run。');
     }
-  }
-  if (command === 'record-card-step') {
-    if (!inputPath || !batchId || !values['reservoir-id'] || !values.step) throw new Error('逐步入账需要批次、线索、当前步骤和本步原件。');
-    const { recordSelectionCardStep } = await import('../selection-loop-investigation.mjs');
-    return recordSelectionCardStep(store,{ batchId, reservoirId: values['reservoir-id'],step:values.step,
-      fragment:manifest,sourceDir:dirname(inputPath),testHooks,enrichBatchFn });
   }
   const { runSelectionAgentLoop } = await import('../selection-agent-loop.mjs');
   const profile = values.profile || !prior?.context_json ? await readJsonFileSafe(values.profile ?? defaultProfile, '评分配置文件') : undefined;

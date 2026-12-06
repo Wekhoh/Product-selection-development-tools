@@ -47,7 +47,9 @@ export function comparablePageObservation(page, current) {
   const layers = [page, page.page, ...items].filter(Boolean);
   const start = page.periodStart ?? page.page?.periodStart;
   const end = page.periodEnd ?? page.page?.periodEnd;
-  const explicit = start && end ? `${start}/${end}` : null;
+  const startDay = start ? toUsSiteCalendarDate(start) : null;
+  const endDay = end ? toUsSiteCalendarDate(end) : null;
+  const explicit = start && end ? `${startDay ?? start}/${endDay ?? end}` : null;
   const months = new Set(layers.map(row => row.dataMonth).filter(Boolean).map(month => String(month).replace('-', '')));
   const monthly = months.size > 0 || layers.some(row => row.dataMode === 'MONTHLY');
   const month = months.size === 1 ? calendarMonthWindow([...months][0]) : null;
@@ -57,8 +59,6 @@ export function comparablePageObservation(page, current) {
   if (!start && !end && !cutoffs.length && observed) cutoffs.push(observed);
   // An individual badge can predate the current estimates. Only a whole page of old badge dates dates the page.
   const badgeDays = items.map(row => row.amzUnitDate);
-  const startDay = start ? toUsSiteCalendarDate(start) : null;
-  const endDay = end ? toUsSiteCalendarDate(end) : null;
   const explicitFullSpan = !start && !end
     ? true
     : Boolean(

@@ -16,7 +16,6 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
 import { openOpenAiBudgetLedger } from '../../src/openai/budget-ledger.mjs';
-import { runPhase2Cli } from '../../src/phase2-cli.mjs';
 
 export {
   STAGE4_AS_OF_DATE,
@@ -145,6 +144,7 @@ export function makeCapturingStreams() {
 }
 
 export async function runCliMem(args, testHooks = undefined) {
+  const { runPhase2Cli } = await import('../../src/phase2-cli.mjs');
   let stdout = '';
   let stderr = '';
   const code = await runPhase2Cli(

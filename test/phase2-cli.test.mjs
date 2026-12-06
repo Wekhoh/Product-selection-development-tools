@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { Writable } from 'node:stream';
@@ -4193,8 +4193,10 @@ test('prune follows SQLite and report manifests through relative files, digests 
     const trial = join(root, '.local', 'trials', 'source');
     const report = join(trial, 'report');
     const inputs = join(trial, 'inputs');
+    const alternate = join(trial, 'alternate');
     mkdirSync(report, { recursive: true });
     mkdirSync(inputs);
+    mkdirSync(alternate);
     mkdirSync(join(root, '.local', 'state'));
     const database = new DatabaseSync(join(root, '.local', 'state', 'selection.sqlite'));
     database.exec('CREATE TABLE saved_receipt(path TEXT)');
@@ -4203,9 +4205,16 @@ test('prune follows SQLite and report manifests through relative files, digests 
     writeFileSync(join(trial, 'pack-results.json'), JSON.stringify({ input_file: 'inputs/pack.json' }));
     writeFileSync(join(inputs, 'pack.json'), JSON.stringify({ receipt_file: '../pack-results.json', screenshot: 'step_2.png' }));
     writeFileSync(join(inputs, 'step_2.png'), 'SQLite evidence');
-    const workflow = JSON.stringify({ screenshot: 'step_3.png' });
+    const supplementalEvidence = 'evidence identified by a digest in a digest-linked manifest';
+    const workflow = JSON.stringify({
+      screenshot: 'step_3.png', evidence_sha256: sha256Hex(supplementalEvidence), 'step_6.png': true,
+    });
     writeFileSync(join(inputs, 'workflow.json'), workflow);
+    writeFileSync(join(alternate, 'workflow.copy.json'), workflow);
     writeFileSync(join(inputs, 'step_3.png'), 'report evidence');
+    writeFileSync(join(alternate, 'step_3.png'), 'other evidence next to the indistinguishable manifest');
+    writeFileSync(join(alternate, 'step_5.png'), supplementalEvidence);
+    writeFileSync(join(inputs, 'step_6.png'), 'evidence referenced by a JSON property name');
     writeFileSync(join(trial, 'batch-companion.json'), JSON.stringify({ workflow_sha256: sha256Hex(workflow) }));
     writeFileSync(join(report, 'receipt.json'), '{"status":"complete"}');
     writeFileSync(join(report, 'result.json'), '{"receipt_file":"../batch-companion.json"}');
@@ -4221,6 +4230,64 @@ test('prune follows SQLite and report manifests through relative files, digests 
     const erase = await runCliMem(['prune-local', '--apply', '--allow-path', join(inputs, 'step_3.png')], { repoRoot: root });
     assert.notEqual(erase.code, 0);
     assert.ok(existsSync(join(inputs, 'step_3.png')));
+  });
+});
+
+test('prune follows a progress note through Markdown, text, YAML and HTML evidence', async () => {
+  await withTempDirAsync('prune-note-chain-', async root => {
+    const state = join(root, '.local', 'state');
+    const trial = join(root, '.local', 'trials', 'example');
+    mkdirSync(state, { recursive: true });
+    mkdirSync(trial, { recursive: true });
+    new DatabaseSync(join(state, 'selection.sqlite')).close();
+    writeFileSync(join(state, 'CANDIDATE-PROGRESS.md'), '[Sourcing](../trials/example/sourcing-notes.md)');
+    for (const [file, body] of [
+      ['sourcing-notes.md', '[Capture](step_7.png) and [details](sources.txt)'],
+      ['sources.txt', 'Capture files\ncapture.yaml'], ['capture.yaml', 'receipt: details.yml'],
+      ['details.yml', "view: 'view.html' # local evidence"], ['view.html', '<img src="step_8.png">'],
+      ['step_7.png', 'factory'], ['step_8.png', 'offer'], ['step_9.png', 'unreferenced'],
+    ]) writeFileSync(join(trial, file), body);
+    const dry = await runCliMem(['prune-local', '--dry-run'], { repoRoot: root });
+    assert.equal(dry.code, 0, dry.stderr);
+    const manifest = JSON.parse(dry.stdout);
+    assert.deepEqual(manifest.confirmed.files.map(row => row.path), ['.local/trials/example/step_9.png']);
+    assert.deepEqual(manifest.uncertain.files, []);
+  });
+});
+
+test('prune digest cache invalidates same-size rewrites with restored mtime and changed reference documents', async () => {
+  await withTempDirAsync('prune-digests-', async root => {
+    const state = join(root, '.local', 'state');
+    mkdirSync(state, { recursive: true });
+    const db = new DatabaseSync(join(state, 'selection.sqlite'));
+    db.exec('CREATE TABLE evidence(digest TEXT)');
+    db.prepare('INSERT INTO evidence VALUES(?)').run(sha256Hex('kept'));
+    db.close();
+    const image = join(root, '.local', 'step_7.png');
+    const other = '.local/step_8.png';
+    writeFileSync(image, 'temp');
+    writeFileSync(join(root, other), 'else');
+    const stamp = new Date('2026-01-01T00:00:00Z');
+    utimesSync(image, stamp, stamp);
+    const original = statSync(image, { bigint: true });
+    const run = async () => {
+      const dry = await runCliMem(['prune-local', '--dry-run'], { repoRoot: root });
+      assert.equal(dry.code, 0, dry.stderr);
+      return dry.stdout;
+    };
+    const cold = await run();
+    assert.equal(JSON.parse(cold).confirmed.files.length, 2);
+    assert.equal(await run(), cold);
+    const cache = join(state, 'prune-digest-cache.json');
+    assert.ok(readFileSync(cache, 'utf8').includes(sha256Hex('temp')));
+    writeFileSync(image, 'kept');
+    utimesSync(image, stamp, stamp);
+    const changed = statSync(image, { bigint: true });
+    assert.equal(changed.mtimeNs, original.mtimeNs);
+    assert.notEqual(changed.ctimeNs, original.ctimeNs);
+    assert.deepEqual(JSON.parse(await run()).confirmed.files.map(row => row.path), [other]);
+    writeFileSync(join(root, 'AGENTS.md'), `[Retain](${other})`);
+    assert.deepEqual(JSON.parse(await run()).confirmed.files, []);
   });
 });
 

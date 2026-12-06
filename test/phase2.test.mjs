@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -509,6 +510,64 @@ test('Phase 2 Core 5 SQLite objects: WAL persistence, secret/date guards, and 4-
     const reopened = openSelectionStore(dbPath);
     assert.equal(reopened.getQuotaSummary().completed_attempts, 2);
     reopened.close();
+  });
+});
+
+test('a current SQLite store opens without disturbing a concurrent writer or unrelated schema', () => {
+  withTempDir(dir => {
+    const path = join(dir, 'other-writer.sqlite');
+    const writer = openSelectionStore(path);
+    try {
+      writer.db.exec(`PRAGMA user_version = 71;
+        CREATE TABLE extension_notes(note TEXT);
+        BEGIN IMMEDIATE;
+        INSERT INTO extension_notes VALUES ('uncommitted')`);
+      const childSource = `
+        import assert from 'node:assert/strict';
+        import { openSelectionStore } from ${JSON.stringify(new URL('../src/store.mjs', import.meta.url).href)};
+        const store = openSelectionStore(process.argv[1]);
+        try {
+          assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 71);
+          assert.equal(store.getQueueState('gate1b_1688_queue').status, 'active');
+          assert.equal(store.db.prepare('SELECT count(*) AS n FROM extension_notes').get().n, 0);
+        } finally { store.close(); }
+      `;
+      const child = spawnSync(process.execPath, ['--input-type=module', '-e', childSource, path], { encoding: 'utf8', timeout: 4000 });
+      assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+      writer.db.exec('COMMIT');
+      assert.equal(writer.db.prepare('SELECT note FROM extension_notes').get().note, 'uncommitted');
+    } finally { writer.close(); }
+  });
+});
+
+test('current schema reopening repairs new legacy-shaped state once', () => {
+  withTempDir(dir => {
+    const path = join(dir, 'backfill.sqlite');
+    const writer = openSelectionStore(path);
+    let attemptId;
+    try {
+      const request = writer.reserveRequestAttempt({ account_scope: 'default-us', provider: 'sellersprite',
+        tool_name: 'keyword_batch_info', observation_cutoff_date: '2026-11-19', params: { keywords: ['router jig'] },
+        estimated_ss_mcp_units: 0 });
+      attemptId = request.attempt_id;
+      writer.markAttemptInFlight(attemptId);
+      writer.failAttemptUnknownOutcome(attemptId);
+      assert.equal(writer.getAttempt(attemptId).unknown_reserved_ss_mcp_units, 0);
+      writer.db.exec(`DROP INDEX idx_reservoir_claim_owner;
+        INSERT INTO selection_runs(batch_id,as_of_date,target,status,report_dir,updated_at)
+          VALUES ('old-complete','2026-11-19',1,'complete','report','2026-11-19T00:00:00Z');
+        UPDATE queue_state SET status='CAPTCHA_PAUSED',pause_reason='synthetic old pause' WHERE queue_name='gate1b_1688_queue'`);
+    } finally { writer.close(); }
+
+    for (let reopen = 0; reopen < 2; reopen++) {
+      const store = openSelectionStore(path);
+      try {
+        assert.equal(store.getAttempt(attemptId).unknown_reserved_ss_mcp_units, 1);
+        assert.equal(store.db.prepare("SELECT dispatch_frozen FROM selection_runs WHERE batch_id='old-complete'").get().dispatch_frozen, 1);
+        assert.equal(store.reservoir.getActivePause()?.pause_reason, 'synthetic old pause');
+        assert.ok(store.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='idx_reservoir_claim_owner'").get());
+      } finally { store.close(); }
+    }
   });
 });
 

@@ -1,7 +1,7 @@
 import { openSelectionStore } from '../src/store.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -1645,9 +1645,9 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
 
     // Output collision with input file MUST BE BLOCKED!
     const collDir = join(dir, 'coll');
-    writeFileSync(join(dir, 'batch-in.json'), readFileSync(FIXTURE_PATH));
     const collBatch = join(collDir, 'result.json');
-    spawnSync(process.execPath, ['-e', `require('fs').mkdirSync(${JSON.stringify(collDir)}, { recursive: true }); require('fs').copyFileSync(${JSON.stringify(FIXTURE_PATH)}, ${JSON.stringify(collBatch)});`]);
+    mkdirSync(collDir);
+    copyFileSync(FIXTURE_PATH, collBatch);
     const collRes = runCli(['export-report', '--db', cliDb, '--batch', collBatch, '--profile', PROFILE_PATH, '--output', collDir]);
     assert.equal(collRes.status, 2);
     assert.match(collRes.stderr, /覆盖/);

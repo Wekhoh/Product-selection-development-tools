@@ -9,13 +9,13 @@ import { canonicalJson } from './utils/objects.mjs';
 export { activeSelectionClaim, assertBatchDispatchOpen };
 
 export class SelectionRunJournal {
-  constructor(store, batchId, day, limit, reportDir, { startedAt, completedAt } = {}) {
+  constructor(store, batchId, day, limit, reportDir, { startedAt, completedAt, existingRun } = {}) {
     this.store = store;
     this.batchId = batchId;
     this.db = store.db;
     const directory = resolve(reportDir);
     const now = store._now();
-    const previous = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id = ?').get(batchId);
+    const previous = existingRun ?? this.db.prepare('SELECT * FROM selection_runs WHERE batch_id = ?').get(batchId);
     if (previous && (previous.as_of_date !== day || previous.report_dir !== directory || limit > previous.target)) {
       throw new Error('The existing batch has a different observation day, report directory or a lower agreed target.');
     }
@@ -31,14 +31,15 @@ export class SelectionRunJournal {
     const historicalDayOnly = !previous?.batch_started_at && startedAt == null && day < nowUsDay && day < now.slice(0, 10);
     const end = previous?.batch_completed_at ?? completedAt ?? (historicalDayOnly ? day + 'T23:59:59.999Z' : null);
     selectionObservationWindow({ startedAt: start, completedAt: end ?? now, now, allowCrossDayAdvance: end === null });
+    this.run = previous;
     if (!previous?.batch_started_at || (!previous.batch_completed_at && end != null)) {
       this.db.prepare(`INSERT INTO selection_runs(batch_id, as_of_date, target, report_dir, status, updated_at, batch_started_at, batch_completed_at)
         VALUES(?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(batch_id) DO UPDATE SET
           batch_started_at=COALESCE(selection_runs.batch_started_at, excluded.batch_started_at),
           batch_completed_at=COALESCE(selection_runs.batch_completed_at, excluded.batch_completed_at)`)
         .run(batchId, day, limit, directory, now, start, end);
+      this.run = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id = ?').get(batchId);
     }
-    this.run = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id = ?').get(batchId);
     this.startedAt = this.run.batch_started_at;
     this.completedAt = this.run.batch_completed_at;
   }
@@ -78,10 +79,9 @@ export class SelectionRunJournal {
   }
 
   progress(claim, nextAction, { entry, sourceDir, sourced, prequalified } = {}) {
-    if (this.token) this.assertOwner();
-    const encoded = entry == null ? null : serializeCardArtifact(this.db, entry);
     this.store.runInTransaction(() => {
       if (this.token) this.assertOwner();
+      const encoded = entry == null ? null : serializeCardArtifact(this.db, entry);
       this.db.prepare(`INSERT INTO selection_run_cards(batch_id,reservoir_id,next_action,entry_json,source_dir,
         sourcing_passed,step5_prequalified,updated_at) VALUES(?,?,?,?,?,?,?,?)
       ON CONFLICT(batch_id,reservoir_id) DO UPDATE SET next_action=excluded.next_action,
@@ -125,9 +125,9 @@ export class SelectionRunJournal {
       packaging: prepared.storedPackagingShortlist, rawAsins: prepared.verifiedRawAsinCount,
       score, gate, review: review ? { reviewId: review.reviewId, receiptSha: review.receiptSha } : null,
     };
-    const decision = serializeCardArtifact(this.db, publishedCard);
     this.store.runInTransaction(() => {
       if (this.token) this.assertOwner();
+      const decision = serializeCardArtifact(this.db, publishedCard);
       this.progress(claim, 'sealed', result.reviewCheckpoint ?? result.checkpoint);
       if (result.reviewCheckpoint) {
         const { reviewId, receiptSha } = result.reviewCheckpoint;
@@ -221,6 +221,12 @@ export class SelectionRunJournal {
     return this.db
       .prepare('SELECT *, manual_recheck_requested AS recheck_requested FROM reservoir_items WHERE claim_batch_id = ? ORDER BY claim_sequence')
       .all(this.batchId);
+  }
+
+  hasEarlierClaim(claim, form) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM reservoir_items
+      WHERE claim_batch_id=? AND form_id=? AND target_spec_version=? AND COALESCE(claim_sequence, 0) < ? LIMIT 1`)
+      .get(this.batchId, form.form_id, form.spec_version, claim.claim_sequence ?? 0));
   }
 
   bindForm(claim, form, cardAsOfDate) {
