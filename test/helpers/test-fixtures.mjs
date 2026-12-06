@@ -158,6 +158,29 @@ export async function runCliMem(args, testHooks = undefined) {
   return { code, stdout, stderr };
 }
 
+export function reconcileEmptyTestBudget(ledger, monthUtc, { carryoverCents = 0, ...policy } = {}) {
+  return ledger.reconcileLegacySummary(
+    {
+      recognized_schema: true,
+      file_sha256: '0'.repeat(64),
+      month_utc: monthUtc,
+      total_rows: 0,
+      status_counts: {},
+      unresolved_count: 0,
+      blocking_reasons: [],
+      has_unresolved_holds: false,
+      same_month_reserved_cents: carryoverCents,
+    },
+    {
+      enable: true,
+      monthlyLimitCents: 20_000,
+      autoRechargeOffConfirmed: true,
+      hardMonthlyLimitConfirmed: true,
+      ...policy,
+    },
+  );
+}
+
 export function makeActivatedTestBudgetDb(dir, optsOrName = {}) {
   const opts = typeof optsOrName === 'string' ? { name: optsOrName } : (optsOrName ?? {});
   const {
@@ -171,29 +194,23 @@ export function makeActivatedTestBudgetDb(dir, optsOrName = {}) {
   writeFileSync(credPath, JSON.stringify({ api_key: apiKey }));
   const ledgerOpts = { testMode: true };
   const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
-  ledger.reconcileLegacySummary(
-    {
-      recognized_schema: true,
-      file_sha256: '0'.repeat(64),
-      month_utc: monthUtc,
-      total_rows: 0,
-      status_counts: {},
-      unresolved_count: 0,
-      blocking_reasons: [],
-      has_unresolved_holds: false,
-      same_month_reserved_cents: 0,
-    },
-    {
+  try {
+    reconcileEmptyTestBudget(ledger, monthUtc, {
       accountScope: 'openai-default',
       allowSyntheticSummaryForTests: true,
-      enable: true,
       monthlyLimitCents,
-      autoRechargeOffConfirmed: true,
-      hardMonthlyLimitConfirmed: true,
-    },
-  );
-  ledger.close();
+    });
+  } finally {
+    ledger.close();
+  }
   return { dbPath, credPath, ledgerOpts };
+}
+
+export function syntheticOpenAiEnv(
+  apiKeyEnvVar = 'SYNTHETIC_OPENAI_CREDENTIAL',
+  apiKey = 'synthetic_nonproduction_credential',
+) {
+  return { allowEnvKey: true, apiKeyEnvVar, env: { [apiKeyEnvVar]: apiKey } };
 }
 
 export function makeBatchOutputLine(customId, text, { inputTokens = 1000, outputTokens = 500, model = 'gpt-6.1-terra' } = {}) {
@@ -226,11 +243,15 @@ export function makeBatchErrorLine(customId, message = 'Rate limit exceeded', st
   });
 }
 
-export function makeJsonResponse(status, body) {
+export function makeJsonResponse(
+  status,
+  body,
+  contentType = typeof body === 'string' ? 'application/jsonl' : 'application/json',
+) {
   const text = typeof body === 'string' ? body : JSON.stringify(body);
   return new Response(text, {
     status,
-    headers: { 'content-type': typeof body === 'string' ? 'application/jsonl' : 'application/json' },
+    headers: { 'content-type': contentType },
   });
 }
 

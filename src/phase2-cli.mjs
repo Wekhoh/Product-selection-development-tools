@@ -365,6 +365,22 @@ async function readJsonFileSafe(absPath, label) {
   }
 }
 
+async function readScoringProfile(profilePath, revisionOverride) {
+  const profile = await readJsonFileSafe(profilePath, '评分配置文件');
+  if (revisionOverride) {
+    const revision = Number(revisionOverride);
+    if (!Number.isInteger(revision) || revision < 59) {
+      throw new Phase2CliError('--profile-revision 必须为 >= 59 的整数（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
+    }
+    profile.revision = revision;
+    if (profile.workflow?.scoring_and_ordering) profile.workflow.scoring_and_ordering.revision = revision;
+  }
+  if ((profile.revision ?? 59) < 59) {
+    throw new Phase2CliError('当前主线仅运行 Revision 59+（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
+  }
+  return profile;
+}
+
 /**
  * Collision-safe, staged publication matching src/cli.mjs:
  *  - Verifies no output file collides with any input/profile/discovery/db file.
@@ -2399,16 +2415,7 @@ export async function runPhase2Cli(
         const profilePath = resolve(requireOption(values.profile, 'profile'));
         const discoveryPath = values.discovery ? resolve(values.discovery) : null;
         const batch = await readJsonFileSafe(batchPath, '批次输入文件');
-        const profile = await readJsonFileSafe(profilePath, '评分配置文件');
-        if (values['profile-revision']) {
-          const rev = Number(values['profile-revision']);
-          if (!Number.isInteger(rev) || rev < 59) throw new Phase2CliError('--profile-revision 必须为 >= 59 的整数（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
-          profile.revision = rev;
-          if (profile.workflow?.scoring_and_ordering) profile.workflow.scoring_and_ordering.revision = rev;
-        }
-        if ((profile.revision ?? 59) < 59) {
-          throw new Phase2CliError('当前主线仅运行 Revision 59+（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
-        }
+        const profile = await readScoringProfile(profilePath, values['profile-revision']);
         const discovery = discoveryPath ? await readJsonFileSafe(discoveryPath, '发现记录文件') : null;
         const { replayBatchIntoStore } = await import('./history-import.mjs');
         const out = replayBatchIntoStore(store, {
@@ -2449,16 +2456,7 @@ export async function runPhase2Cli(
         const discoveryPath = values.discovery ? resolve(values.discovery) : null;
         const outputDir = requireOption(values.output, 'output');
         const batch = await readJsonFileSafe(batchPath, '批次输入文件');
-        const profile = await readJsonFileSafe(profilePath, '评分配置文件');
-        if (values['profile-revision']) {
-          const rev = Number(values['profile-revision']);
-          if (!Number.isInteger(rev) || rev < 59) throw new Phase2CliError('--profile-revision 必须为 >= 59 的整数（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
-          profile.revision = rev;
-          if (profile.workflow?.scoring_and_ordering) profile.workflow.scoring_and_ordering.revision = rev;
-        }
-        if ((profile.revision ?? 59) < 59) {
-          throw new Phase2CliError('当前主线仅运行 Revision 59+（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
-        }
+        const profile = await readScoringProfile(profilePath, values['profile-revision']);
         const discoveryBundle = discoveryPath ? await readJsonFileSafe(discoveryPath, '发现记录文件') : null;
         const manifest = discoveryBundle ? prepareDiscovery(discoveryBundle.pool, discoveryBundle.decisions) : null;
         const prepared = isSelectionReceiptBatch(batch) ? await prepareReceiptPreview(store, batch, batchPath, profile, values, testHooks) : null;
@@ -2854,10 +2852,7 @@ export async function runPhase2Cli(
         const inputPath = resolve(requireOption(values.spec ?? values.input, 'spec'));
         const profilePath = values.profile ? resolve(values.profile) : DEFAULT_R59_PROFILE_PATH;
         const spec = await readJsonFileSafe(inputPath, '实时批次组装规格文件');
-        const profile = await readJsonFileSafe(profilePath, '评分配置文件');
-        if ((profile.revision ?? 59) < 59) {
-          throw new Phase2CliError('当前主线仅运行 Revision 59+（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
-        }
+        const profile = await readScoringProfile(profilePath);
         const reportDir = values['report-dir'] ? resolve(values['report-dir']) : null;
         const batchOutPath = values['batch-out'] ? resolve(values['batch-out']) : null;
         const assembled = await assembleAndCommitLiveBatch({
@@ -2911,13 +2906,14 @@ export async function runPhase2Cli(
           store,
           dbPath,
           testHooks,
+          defaultProfilePath: DEFAULT_R59_PROFILE_PATH,
           helpers: {
             assertLiveBudgetPath,
             Phase2CliError,
             requireOption,
             readJsonFileSafe,
+            readScoringProfile,
             writeSingleFileSafe,
-            writeReportArtifacts,
             enrichBatchAndResultFromStore,
             checkOperatorPayload,
             sanitizeCliDisplayPath,

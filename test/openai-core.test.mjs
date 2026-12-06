@@ -38,7 +38,7 @@ import {
   loadOpenAiApiKey,
   parseBatchOutputJsonl,
 } from '../src/openai/client.mjs';
-import { makeJsonResponse, withTempDirAsync as _withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { makeJsonResponse, reconcileEmptyTestBudget, syntheticOpenAiEnv, withTempDirAsync as _withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const SYNTHETIC_API_KEY = ['s' + 'k', 'proj', 'unitTestMockCredential000001'].join('-');
 const SYNTHETIC_CUSTOM_SECRET = ['custom', 'opaque', 'secret', 'token987654'].join('_');
@@ -99,43 +99,8 @@ function createActivatedMemoryLedger({
   const ledger = new OpenAiBudgetLedger(':memory:', {
     nowFn: nowFn ?? (() => new Date(`${monthUtc}-15T12:00:00Z`)),
   });
-  reconcileLegacyBudgetIntoStore(
-    ledger,
-    {
-      recognized_schema: true,
-      file_sha256: '0'.repeat(64),
-      month_utc: monthUtc,
-      total_rows: 0,
-      status_counts: {},
-      unresolved_count: 0,
-      blocking_reasons: [],
-      has_unresolved_holds: false,
-      same_month_reserved_cents: carryoverCents,
-    },
-    {
-      accountScope,
-      enable: true,
-      monthlyLimitCents,
-      autoRechargeOffConfirmed: true,
-      hardMonthlyLimitConfirmed: true,
-    },
-  );
+  reconcileEmptyTestBudget(ledger, monthUtc, { carryoverCents, accountScope, monthlyLimitCents });
   return ledger;
-}
-
-function makeJsonFetchResponse(status, payload, headersObj = { 'content-type': 'application/json' }) {
-  const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
-  return {
-    status,
-    ok: status >= 200 && status < 300,
-    headers: new Headers(headersObj),
-    async text() {
-      return text;
-    },
-    async arrayBuffer() {
-      return Buffer.from(text, 'utf8');
-    },
-  };
 }
 
 test('pricing.mjs: exact microdollar math, cache-write ceiling, tier discounts/multipliers, and BigInt range guard', () => {
@@ -326,9 +291,7 @@ test('pricing.mjs & client.mjs: gpt-6.2-astra and gpt-6-astra are hard-blocked o
   let fetchCount = 0;
   const client = new OpenAiClient({
     ledger,
-    allowEnvKey: true,
-    apiKeyEnvVar: 'MOCK_OPENAI_KEY',
-    env: { MOCK_OPENAI_KEY: SYNTHETIC_API_KEY },
+    ...syntheticOpenAiEnv('MOCK_OPENAI_KEY', SYNTHETIC_API_KEY),
     fetchImpl: async () => {
       fetchCount++;
       throw new Error('Should not be called');
@@ -601,14 +564,12 @@ test('client.mjs: createDecision enforces cumulative <=256KiB input_json, strict
   try {
     const client = new OpenAiClient({
       ledger,
-      allowEnvKey: true,
-      apiKeyEnvVar: 'TEST_OPENAI_KEY',
-      env: { TEST_OPENAI_KEY: SYNTHETIC_API_KEY },
+      ...syntheticOpenAiEnv('TEST_OPENAI_KEY', SYNTHETIC_API_KEY),
       fetchImpl: async (url, init) => {
         fetchCalls++;
         assert.equal(url, 'https://api.openai.com/v1/decisions');
         assert.equal(init.redirect, 'error');
-        return makeJsonFetchResponse(200, mockDecisionPayload);
+        return makeJsonResponse(200, mockDecisionPayload);
       },
     });
 
@@ -719,7 +680,7 @@ test('client.mjs: Terra xhigh guards, web_search allowlist, and non-blocking DEL
           if (init.method === 'POST' && url.endsWith('/v1/responses')) {
             const wire = JSON.parse(init.body);
             if (wire.input === 'TRIGGER_BARE_DELETE_404') {
-              return makeJsonFetchResponse(200, {
+              return makeJsonResponse(200, {
                 id: 'resp_bare_404',
                 status: 'completed',
                 model: 'gpt-6.1-terra',
@@ -727,7 +688,7 @@ test('client.mjs: Terra xhigh guards, web_search allowlist, and non-blocking DEL
                 usage: { input_tokens: 1_000, output_tokens: 500 },
               });
             }
-            return makeJsonFetchResponse(200, {
+            return makeJsonResponse(200, {
               id: 'resp_clean_del_1',
               status: 'completed',
               model: 'gpt-6.1-terra',
@@ -743,13 +704,13 @@ test('client.mjs: Terra xhigh guards, web_search allowlist, and non-blocking DEL
             });
           }
           if (init.method === 'DELETE' && url.endsWith('/v1/responses/resp_bare_404')) {
-            return makeJsonFetchResponse(404, { error: { message: 'Not found' } });
+            return makeJsonResponse(404, { error: { message: 'Not found' } });
           }
           if (init.method === 'DELETE' && url.endsWith('/v1/responses/resp_clean_del_1')) {
-            return makeJsonFetchResponse(200, { id: 'resp_clean_del_1', deleted: true });
+            return makeJsonResponse(200, { id: 'resp_clean_del_1', deleted: true });
           }
           if (init.method === 'GET' && url.endsWith('/v1/responses/resp_clean_del_1')) {
-            return makeJsonFetchResponse(404, { error: { message: 'Response not found' } });
+            return makeJsonResponse(404, { error: { message: 'Response not found' } });
           }
           throw new Error(`Unexpected mock call: ${init.method} ${url}`);
         },
@@ -798,12 +759,17 @@ test('client.mjs: origin lock, secret scrubbing on corrupt JSON, bounded streams
     let mode = 'corrupt_200_json_with_secret';
     const client = new OpenAiClient({
       ledger,
-      allowEnvKey: true,
-      apiKeyEnvVar: 'TEST_OPENAI_KEY',
-      env: { TEST_OPENAI_KEY: SYNTHETIC_CUSTOM_SECRET },
+      ...syntheticOpenAiEnv('TEST_OPENAI_KEY', SYNTHETIC_CUSTOM_SECRET),
       fetchImpl: async (url, init) => {
         if (mode === 'corrupt_200_json_with_secret') {
-          return makeJsonFetchResponse(200, `<<<CORRUPT_BODY key=${SYNTHETIC_CUSTOM_SECRET}>>>`);
+          const body = `<<<CORRUPT_BODY key=${SYNTHETIC_CUSTOM_SECRET}>>>`;
+          // Keep one non-streaming fetch double for buffered error handling.
+          return {
+            status: 200,
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            arrayBuffer: async () => Buffer.from(body, 'utf8'),
+          };
         }
         if (mode === 'oversized_stream') {
           let chunksSent = 0;
@@ -821,10 +787,10 @@ test('client.mjs: origin lock, secret scrubbing on corrupt JSON, bounded streams
           return new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } });
         }
         if (mode === '502_with_known_id' && init.method === 'POST') {
-          return makeJsonFetchResponse(502, { id: 'resp_known_777', error: { message: 'Upstream gateway error' } });
+          return makeJsonResponse(502, { id: 'resp_known_777', error: { message: 'Upstream gateway error' } });
         }
         if (mode === 'recover_wrong_id' && init.method === 'GET') {
-          return makeJsonFetchResponse(200, {
+          return makeJsonResponse(200, {
             id: 'resp_SPOOFED_OTHER',
             status: 'completed',
             model: 'gpt-6.1-terra',
@@ -833,7 +799,7 @@ test('client.mjs: origin lock, secret scrubbing on corrupt JSON, bounded streams
           });
         }
         if (mode === 'recover_200_completed' && init.method === 'GET') {
-          return makeJsonFetchResponse(200, {
+          return makeJsonResponse(200, {
             id: 'resp_known_777',
             status: 'completed',
             model: 'gpt-6.1-terra',
@@ -952,27 +918,25 @@ test('client.mjs: Batch /v1/responses JSONL manifest, /v1/files durable upload b
     let batchStepMode = 'normal';
     const client = new OpenAiClient({
       ledger,
-      allowEnvKey: true,
-      apiKeyEnvVar: 'TEST_OPENAI_KEY',
-      env: { TEST_OPENAI_KEY: SYNTHETIC_API_KEY },
+      ...syntheticOpenAiEnv('TEST_OPENAI_KEY', SYNTHETIC_API_KEY),
       fetchImpl: async (url, init) => {
         if (init.method === 'POST' && url.endsWith('/v1/files')) {
           if (batchStepMode === 'files_409') {
-            return makeJsonFetchResponse(409, { error: { message: 'Conflict on file upload' } });
+            return makeJsonResponse(409, { error: { message: 'Conflict on file upload' } });
           }
           if (batchStepMode === 'batches_timeout_after_upload') {
-            return makeJsonFetchResponse(200, { id: 'file_uploaded_timeout_1' });
+            return makeJsonResponse(200, { id: 'file_uploaded_timeout_1' });
           }
-          return makeJsonFetchResponse(200, { id: 'file_uploaded_999' });
+          return makeJsonResponse(200, { id: 'file_uploaded_999' });
         }
         if (init.method === 'POST' && url.endsWith('/v1/batches')) {
           if (batchStepMode === 'batches_timeout_after_upload') {
             throw new Error('POST /v1/batches network timeout after file upload');
           }
-          return makeJsonFetchResponse(200, { id: 'batch_resp_1', status: 'validating', input_file_id: 'file_uploaded_999' });
+          return makeJsonResponse(200, { id: 'batch_resp_1', status: 'validating', input_file_id: 'file_uploaded_999' });
         }
         if (init.method === 'GET' && url.endsWith('/v1/batches/batch_resp_1')) {
-          return makeJsonFetchResponse(200, {
+          return makeJsonResponse(200, {
             id: 'batch_resp_1',
             endpoint: '/v1/responses',
             input_file_id: 'file_uploaded_999',
@@ -983,7 +947,7 @@ test('client.mjs: Batch /v1/responses JSONL manifest, /v1/files durable upload b
         }
         if (init.method === 'GET' && url.endsWith('/v1/files/file_resp_out_1/content')) {
           const cid = batchStepMode === 'wrong_custom_id' ? 'foreign-cid' : 'resp-c1';
-          return makeJsonFetchResponse(
+          return makeJsonResponse(
             200,
             `${JSON.stringify({
               id: 'br_resp_1',
@@ -1000,6 +964,7 @@ test('client.mjs: Batch /v1/responses JSONL manifest, /v1/files durable upload b
               },
               error: null,
             })}\n`,
+            'application/json',
           );
         }
         throw new Error(`Unexpected URL ${url}`);
@@ -1178,12 +1143,10 @@ test('Live-API parity: /v1/decisions accepts answers[] with array probabilities,
     const client = new OpenAiClient({
       ledger,
       timeoutMs: 360_000,
-      allowEnvKey: true,
-      apiKeyEnvVar: 'TEST_OPENAI_KEY',
-      env: { TEST_OPENAI_KEY: SYNTHETIC_API_KEY },
+      ...syntheticOpenAiEnv('TEST_OPENAI_KEY', SYNTHETIC_API_KEY),
       fetchImpl: async (_url, init) => {
         capturedWire = JSON.parse(init.body);
-        return makeJsonFetchResponse(200, {
+        return makeJsonResponse(200, {
           model: 'gpt-6-luna',
           answers: [
             { name: 'gate0_prohibited_SYNTH-PEER-001', type: 'predicate', probability: 0 },
@@ -1302,9 +1265,7 @@ test('budget-ledger reopens with its reconciled source, monthly limit and paid-m
       const client = new OpenAiClient({
         ledger,
         testMode: true,
-        allowEnvKey: true,
-        apiKeyEnvVar: 'BATCH_A3_KEY',
-        env: { BATCH_A3_KEY: SYNTHETIC_API_KEY },
+        ...syntheticOpenAiEnv('BATCH_A3_KEY', SYNTHETIC_API_KEY),
         fetchImpl: async () => makeJsonResponse(200, {}),
       });
       await assert.rejects(
@@ -1320,16 +1281,30 @@ test('budget-ledger reopens with its reconciled source, monthly limit and paid-m
 test('R3 closure (openai-core): M2 enriched GET usage + two-GET DELETE recovery and Basic/Cookie/escaped-JSON diagnostic scrubbing', async () => {
   await withTempDirAsync(async dir => {
     const clock = () => new Date('2026-11-25T02:00:00Z');
+    const emptyBaseline = {
+      recognized_schema: true,
+      month_utc: '2026-11',
+      file_sha256: 'c'.repeat(64),
+      total_rows: 0,
+      unresolved_count: 0,
+      same_month_reserved_cents: 0,
+    };
+    const recoveryPolicy = {
+      allowSyntheticSummaryForTests: true,
+      enable: true,
+      hardMonthlyLimitConfirmed: true,
+      autoRechargeOffConfirmed: true,
+      monthlyLimitCents: 3,
+    };
     const ledger = new OpenAiBudgetLedger(':memory:', { nowFn: clock, testMode: true });
     try {
-      ledger.reconcileLegacySummary(
-        { recognized_schema: true, month_utc: '2026-11', file_sha256: 'c'.repeat(64), total_rows: 0, unresolved_count: 0, same_month_reserved_cents: 0 },
-        { allowSyntheticSummaryForTests: true, enable: true, hardMonthlyLimitConfirmed: true, autoRechargeOffConfirmed: true, monthlyLimitCents: 3 },
-      );
+      ledger.reconcileLegacySummary(emptyBaseline, recoveryPolicy);
       let deleted = false;
       const client = new OpenAiClient({
-        ledger, testMode: true, nowFn: clock, allowEnvKey: true, apiKeyEnvVar: 'SYNTH_M2_KEY',
-        env: { SYNTH_M2_KEY: ['synth', 'm2', 'cred'].join('_') },
+        ledger,
+        testMode: true,
+        nowFn: clock,
+        ...syntheticOpenAiEnv('SYNTH_M2_KEY', ['synth', 'm2', 'cred'].join('_')),
         fetchImpl: async (_url, opts) => {
           if (opts.method === 'POST') {
             return Response.json({ id: 'resp_m2_1', status: 'completed', model: 'gpt-6.1-terra', usage: null, output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Done.' }] }] });
@@ -1360,14 +1335,13 @@ test('R3 closure (openai-core): M2 enriched GET usage + two-GET DELETE recovery 
     const ledgerDb = join(dir, 'two-get.sqlite');
     const ledger2 = new OpenAiBudgetLedger(ledgerDb, { nowFn: clock, testMode: true });
     try {
-      ledger2.reconcileLegacySummary({
-        recognized_schema: true, month_utc: '2026-11', file_sha256: 'c'.repeat(64),
-        total_rows: 0, unresolved_count: 0, same_month_reserved_cents: 0,
-      }, { allowSyntheticSummaryForTests: true, enable: true, hardMonthlyLimitConfirmed: true, autoRechargeOffConfirmed: true, monthlyLimitCents: 3 });
+      ledger2.reconcileLegacySummary(emptyBaseline, recoveryPolicy);
       let getCount = 0;
       let deleted2 = false;
       const client2 = new OpenAiClient({
-        ledger: ledger2, testMode: true, allowEnvKey: true, apiKeyEnvVar: 'SYNTH_KEY', env: { SYNTH_KEY: 'nonsecret-test-key' },
+        ledger: ledger2,
+        testMode: true,
+        ...syntheticOpenAiEnv('SYNTH_KEY', 'nonsecret-test-key'),
         fetchImpl: async (_url, opts) => {
           if (opts.method === 'POST') {
             return Response.json({ id: 'resp_twoget', model: 'gpt-6.1-terra', status: 'completed', usage: null, output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok' }] }] });
@@ -1424,31 +1398,8 @@ test('OpenAI bloat removal, home-dir lock absence, non-blocking DELETE cleanup, 
       assert.equal(existsSync(homeLockPath), false, 'Must NEVER create hidden home-directory inode registry SQLite');
     }
 
-    const ledger = new OpenAiBudgetLedger(':memory:', {
-      nowFn: () => new Date('2026-11-15T12:00:00Z'),
-    });
+    const ledger = createActivatedMemoryLedger();
     try {
-      reconcileLegacyBudgetIntoStore(
-        ledger,
-        {
-          recognized_schema: true,
-          file_sha256: '0'.repeat(64),
-          month_utc: '2026-11',
-          total_rows: 0,
-          status_counts: {},
-          unresolved_count: 0,
-          blocking_reasons: [],
-          has_unresolved_holds: false,
-          same_month_reserved_cents: 0,
-        },
-        {
-          accountScope: 'openai-default',
-          enable: true,
-          autoRechargeOffConfirmed: true,
-          hardMonthlyLimitConfirmed: true,
-          monthlyLimitCents: 20_000,
-        },
-      );
       const res1 = ledger.reserveBillableRequest({
         logicalRequestId: 'req-del-fail-1',
         endpoint: '/v1/responses',

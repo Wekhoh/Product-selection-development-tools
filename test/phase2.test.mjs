@@ -35,9 +35,15 @@ import { makeSpApiCatalogItem, makeSpApiFeesEstimate } from './helpers/stage4-fi
 import { FBA_2027_METADATA, getFba2027RateTableSnapshot } from '../src/fba-calculator.mjs';
 import {
   DEFAULT_R59_UI_READBACK,
+  runCliMem,
   withTempDir as _withTempDir,
   withTempDirAsync as _withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
+import {
+  makeSingleSkuCheckout,
+  makeStandardEarlyScreenScenario,
+  makeStandardGate1AScenario,
+} from './helpers/checkout-fixtures.mjs';
 
 const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url), 'utf8'));
 const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.json', import.meta.url), 'utf8'));
@@ -320,29 +326,6 @@ test('repair-evaluation-bindings authenticates historical reports, relinks sorte
   });
 });
 
-function makeStandardGate1AScenario(overrides = {}) {
-  return {
-    profile_revision: 59,
-    id: 'off-peak-standard',
-    pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
-    price_usd: 54.99,
-    fx_cny_per_usd: 7.0,
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    fee_category: 'Tools & Home Improvement',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-    headhaul_usd: 2.20,
-    collection_rate: 0.006,
-    sales_window: { from: '2027-02-01', through: '2027-09-30' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-20', through: '2027-02-01' },
-    is_apparel: false,
-    is_dangerous_goods: false,
-    is_sipp: false,
-    ...overrides,
-  };
-}
-
 function alignMockCandidateToQuote(cand, { priceUsd = 54.99, goodsCnyTotal = 10000, domesticFreightCnyTotal = 200, actualSets = 100, fx = 7.0, headhaulUsd = 4.0, fulfillmentUsd = null, placementUsd = 0.34 } = {}) {
   const clone = structuredClone(cand);
   if (clone.screening?.reference_price_usd) {
@@ -389,46 +372,13 @@ function alignMockCandidateToQuote(cand, { priceUsd = 54.99, goodsCnyTotal = 100
   return clone;
 }
 
-function makeEarlyScreenBuilder(priceUsd, goodsCnyPerUnit, domesticFreightCnyPerUnit) {
-  return () => ({
-    profile_revision: 59,
+function makeEarlyScreenBuilder(priceUsd, goodsCnyPerUnit, domesticFreightCnyPerUnit, overrides = {}) {
+  return () => makeStandardEarlyScreenScenario(priceUsd, {
     id: 'phase2-screen',
     saleable_unit: '1 complete tool set',
-    price_usd: priceUsd,
-    fx_cny_per_usd: 7.0,
-    order_units: 100,
     goods_cny_per_unit: goodsCnyPerUnit,
     domestic_freight_cny_per_unit: domesticFreightCnyPerUnit,
-    first_order_promotion: false,
-    goods_first_order_promotion: false,
-    headhaul: { usd_per_unit: 2.20, bond_included: true },
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    return_threshold: 0.087,
-    returns_processing_usd: 0,
-    is_apparel_or_shoes: false,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-    fulfillment_usd: priceUsd <= 50 ? 5.76495 : 6.3549,
-    placement_usd: 0.34,
-    storage: {
-      cubic_feet_per_unit: 0.069444,
-      rate_usd_per_cuft_month: 0.78,
-      average_inventory_days: 45,
-    },
-    operating_period: 'off_peak',
-    operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
-    fee_context: {
-      marketplace: 'US',
-      currency: 'USD',
-      package_ref: 'pack-1',
-      sales: { from: '2027-02-01', through: '2027-09-30' },
-      storage: { from: '2027-02-01', through: '2027-09-30' },
-      inbound: { from: '2027-01-20', through: '2027-02-01' },
-    },
-    collection_rate: 0.006,
-    other_applicable_usd: 0,
-    specific_rights_conflict: 'unknown',
-    strong_date_dependency: false,
+    ...overrides,
   });
 }
 
@@ -1005,20 +955,14 @@ test('Phase 2 End-to-End Pipeline: non-Amazon lead package watch, Gate 1B CAPTCH
       saleable_set_composition: { qty: 1 },
       lifecycle_status: 'gate1b_queued',
     });
-    store.recordSourcingQuote1688({
+    store.recordSourcingQuote1688(makeSingleSkuCheckout({
       form_id: 'form-already-quoted',
       observed_at: '2026-11-19',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:synth-prequoted',
-      ui_readback: DEFAULT_R59_UI_READBACK,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      sku_lines: [{ offer_id: 'o1', sku_id: 's1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
-      actual_sets: 100,
-      actual_complete_sets: 100,
-      goods_cny_total: 10000,
+      sku: { offer_id: 'o1', sku_id: 's1', pack_multiple: 10, unit_price_cny: 100 },
+      actual_sets: 100, actual_complete_sets: 100,
       domestic_freight_cny_total: 200,
-    });
+    }));
 
     const sourcingCalls = [];
     const deepResearchCalls = [];
@@ -1032,19 +976,13 @@ test('Phase 2 End-to-End Pipeline: non-Amazon lead package watch, Gate 1B CAPTCH
           // Expensive 1688 quote -> fails <30% margin in Gate 1B, triggers 0 Gate 2/3 calls!
           return {
             status: 'quoted',
-            quote: {
+            quote: makeSingleSkuCheckout({
               observed_at: '2026-11-19',
-              redacted_destination: '广东深圳',
               raw_readback_ref: 'readback:synth-g1b-reject',
-              ui_readback: DEFAULT_R59_UI_READBACK,
-              goods_first_order_promotion: false,
-              freight_first_order_promotion: false,
-              sku_lines: [{ offer_id: 'o-hi', sku_id: 's-hi', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 220, regular_goods_promo_false: true }],
-              actual_sets: 100,
-              actual_complete_sets: 100,
-              goods_cny_total: 22000,
+              sku: { offer_id: 'o-hi', sku_id: 's-hi', pack_multiple: 10, unit_price_cny: 220 },
+              actual_sets: 100, actual_complete_sets: 100,
               domestic_freight_cny_total: 500,
-            },
+            }),
           };
         }
         if (form.form_id === 'form-captcha-trigger') {
@@ -1250,21 +1188,11 @@ test('Phase 2 End-to-End Pipeline: non-Amazon lead package watch, Gate 1B CAPTCH
 test('Phase 2 CLI real entry point: init, replay synthetic r58 batch, status, trace, and resume-1688', async () => {
   await withTempDirAsync(async dir => {
     const dbPath = join(dir, 'cli.sqlite');
-    const run = async args => {
-      let stdout = '';
-      let stderr = '';
-      const code = await runPhase2Cli(args, {
-        stdout: { write: s => { stdout += s; } },
-        stderr: { write: s => { stderr += s; } },
-      });
-      return { code, stdout, stderr };
-    };
-
-    const initOut = await run(['init', '--db', dbPath]);
+    const initOut = await runCliMem(['init', '--db', dbPath]);
     assert.equal(initOut.code, 0, initOut.stderr);
     assert.equal(JSON.parse(initOut.stdout).ok, true);
 
-    const replayOut = await run([
+    const replayOut = await runCliMem([
       'replay',
       '--db', dbPath,
       '--batch', 'fixtures/synthetic-batch.json',
@@ -1274,15 +1202,15 @@ test('Phase 2 CLI real entry point: init, replay synthetic r58 batch, status, tr
     const replayJson = JSON.parse(replayOut.stdout);
     assert.equal(replayJson.evaluations_recorded, 3);
 
-    const statusOut = await run(['status', '--db', dbPath]);
+    const statusOut = await runCliMem(['status', '--db', dbPath]);
     assert.equal(statusOut.code, 0, statusOut.stderr);
     assert.equal(JSON.parse(statusOut.stdout).summary.counts.evaluations, 3);
 
-    const traceOut = await run(['trace', '--db', dbPath, '--form', fixture.candidates[0].id]);
+    const traceOut = await runCliMem(['trace', '--db', dbPath, '--form', fixture.candidates[0].id]);
     assert.equal(traceOut.code, 0, traceOut.stderr);
     assert.equal(JSON.parse(traceOut.stdout).lineage.evaluations.length, 1);
 
-    const resumeOut = await run([
+    const resumeOut = await runCliMem([
       'resume-1688',
       '--db', dbPath,
       '--login-verified',
@@ -1510,20 +1438,14 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     form_id: 'f-forge-cost',
     scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
   });
-  store.recordSourcingQuote1688({
+  store.recordSourcingQuote1688(makeSingleSkuCheckout({
     form_id: 'f-forge-cost',
     observed_at: '2026-11-19',
-    redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-forge',
-    ui_readback: DEFAULT_R59_UI_READBACK,
-    goods_first_order_promotion: false,
-    freight_first_order_promotion: false,
-    sku_lines: [{ offer_id: 'o1', sku_id: 's1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 222, regular_goods_promo_false: true }],
-    actual_sets: 100,
-    actual_complete_sets: 100,
-    goods_cny_total: 22200,
+    sku: { offer_id: 'o1', sku_id: 's1', pack_multiple: 10, unit_price_cny: 222 },
+    actual_sets: 100, actual_complete_sets: 100,
     domestic_freight_cny_total: 0,
-  });
+  }));
   const storedExpQuote = store.getQuotesForForm('f-forge-cost')[0];
   // Omitting early_screen_builder must park pending, never pass!
   const noBuilderRes = await runGate1BForForm(store, {
@@ -1562,20 +1484,14 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
       makeStandardGate1AScenario({ id: 'p60', price_usd: 60 }),
     ],
   });
-  const qMulti = store.recordSourcingQuote1688({
+  const qMulti = store.recordSourcingQuote1688(makeSingleSkuCheckout({
     form_id: 'f-multi-scen',
     observed_at: '2026-11-19',
-    redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-multi',
-    ui_readback: DEFAULT_R59_UI_READBACK,
-    goods_first_order_promotion: false,
-    freight_first_order_promotion: false,
-    sku_lines: [{ offer_id: 'o2', sku_id: 's2', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
-    actual_sets: 100,
-    actual_complete_sets: 100,
-    goods_cny_total: 10000,
+    sku: { offer_id: 'o2', sku_id: 's2', pack_multiple: 10, unit_price_cny: 100 },
+    actual_sets: 100, actual_complete_sets: 100,
     domestic_freight_cny_total: 200,
-  }).quote;
+  })).quote;
   const multiRes = await runGate1BForForm(store, {
     form_id: 'f-multi-scen',
     profile_revision: 59,
@@ -1613,20 +1529,14 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
       makeStandardGate1AScenario({ id: 'p60', price_usd: 60 }),
     ],
   });
-  const qMultiPass = store.recordSourcingQuote1688({
+  const qMultiPass = store.recordSourcingQuote1688(makeSingleSkuCheckout({
     form_id: 'f-multi-allpass',
     observed_at: '2026-11-19',
-    redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-multi-allpass',
-    ui_readback: DEFAULT_R59_UI_READBACK,
-    goods_first_order_promotion: false,
-    freight_first_order_promotion: false,
-    sku_lines: [{ offer_id: 'o2p', sku_id: 's2p', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
-    actual_sets: 100,
-    actual_complete_sets: 100,
-    goods_cny_total: 10000,
+    sku: { offer_id: 'o2p', sku_id: 's2p', pack_multiple: 10, unit_price_cny: 100 },
+    actual_sets: 100, actual_complete_sets: 100,
     domestic_freight_cny_total: 200,
-  }).quote;
+  })).quote;
   const multiAllPassRes = await runGate1BForForm(store, {
     form_id: 'f-multi-allpass',
     profile_revision: 59,
@@ -1653,25 +1563,19 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     profile_revision: 59,
     scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
   });
-  const qDef = store.recordSourcingQuote1688({
+  const qDef = store.recordSourcingQuote1688(makeSingleSkuCheckout({
     form_id: 'f-date-def',
     observed_at: '2026-11-19',
-    redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-def',
-    ui_readback: DEFAULT_R59_UI_READBACK,
-    goods_first_order_promotion: false,
-    freight_first_order_promotion: false,
-    sku_lines: [{ offer_id: 'o3', sku_id: 's3', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-    actual_sets: 100,
-    actual_complete_sets: 100,
-    goods_cny_total: 8000,
+    sku: { offer_id: 'o3', sku_id: 's3', pack_multiple: 10, unit_price_cny: 80 },
+    actual_sets: 100, actual_complete_sets: 100,
     domestic_freight_cny_total: 100,
-  }).quote;
+  })).quote;
   const defRes = await runGate1BForForm(store, {
     form_id: 'f-date-def',
     profile_revision: 59,
     existing_quote: qDef,
-    early_screen_builder: () => ({ ...makeEarlyScreenBuilder(54.99, 80, 1)(), strong_date_dependency: true }),
+    early_screen_builder: makeEarlyScreenBuilder(54.99, 80, 1, { strong_date_dependency: true }),
   });
   assert.equal(defRes.status, 'deferred');
   assert.equal(store.getCandidateForm('f-date-def').lifecycle_status, 'deferred');
@@ -1689,38 +1593,27 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
       ],
     },
   });
-  assert.throws(() => store.recordSourcingQuote1688({
+  assert.throws(() => store.recordSourcingQuote1688(makeSingleSkuCheckout({
     form_id: 'f-two-comp',
     observed_at: '2026-11-19',
-    redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-two-comp',
-    ui_readback: DEFAULT_R59_UI_READBACK,
-    goods_first_order_promotion: false,
-    freight_first_order_promotion: false,
-    sku_lines: [{ offer_id: 'oA', sku_id: 'comp-A', component_id: 'comp-A', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 2, regular_goods_promo_false: true }],
-    actual_sets: 100,
-    actual_complete_sets: 100,
-    goods_cny_total: 200,
+    sku: { offer_id: 'oA', sku_id: 'comp-A', component_id: 'comp-A', pack_multiple: 10, unit_price_cny: 2 },
+    actual_sets: 100, actual_complete_sets: 100,
     domestic_freight_cny_total: 10,
-  }), /missing required saleable-set component "comp-B"/);
+  })), /missing required saleable-set component "comp-B"/);
 
   // Rejects 199.99 when exact 100 * 2.00 = 200.00
-  assert.throws(() => validateSourcingVerifier1688Output({
+  assert.throws(() => validateSourcingVerifier1688Output(makeSingleSkuCheckout({
     schema_version: 1,
     contract: 'SourcingVerifier1688',
     status: 'verified',
     observed_at: '2026-11-19',
-    redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-parity',
-    ui_readback: DEFAULT_R59_UI_READBACK,
-    goods_first_order_promotion: false,
-    freight_first_order_promotion: false,
-    sku_lines: [{ offer_id: 'oA', sku_id: 'sA', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 2, regular_goods_promo_false: true }],
-    actual_sets: 100,
-    actual_complete_sets: 100,
+    sku: { offer_id: 'oA', sku_id: 'sA', pack_multiple: 10, unit_price_cny: 2 },
+    actual_sets: 100, actual_complete_sets: 100,
     goods_cny_total: 199.99,
     domestic_freight_cny_total: 10,
-  }), /disagrees/);
+  })), /disagrees/);
 
   // Pending quote with domestic_freight_cny_total: null succeeds cleanly!
   const pendingQ = store.recordSourcingQuote1688({
@@ -1809,19 +1702,13 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     profile,
     sourcing_executor: async () => ({
       status: 'quoted',
-      quote: {
+      quote: makeSingleSkuCheckout({
         observed_at: '2026-11-19',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:synth-deliv',
-        ui_readback: DEFAULT_R59_UI_READBACK,
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        sku_lines: [{ offer_id: 'oD', sku_id: 'sD', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-        actual_sets: 100,
-        actual_complete_sets: 100,
-        goods_cny_total: 8000,
+        sku: { offer_id: 'oD', sku_id: 'sD', pack_multiple: 10, unit_price_cny: 80 },
+        actual_sets: 100, actual_complete_sets: 100,
         domestic_freight_cny_total: 100,
-      },
+      }),
     }),
     deep_research_executor: async () => ({ batch: { ...structuredClone(fixture), candidates: [candB] } }),
     items: [{
@@ -1845,19 +1732,13 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     profile,
     sourcing_executor: async () => ({
       status: 'quoted',
-      quote: {
+      quote: makeSingleSkuCheckout({
         observed_at: '2026-11-19',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:synth-mismatch',
-        ui_readback: DEFAULT_R59_UI_READBACK,
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        sku_lines: [{ offer_id: 'oM', sku_id: 'sM', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-        actual_sets: 100,
-        actual_complete_sets: 100,
-        goods_cny_total: 8000,
+        sku: { offer_id: 'oM', sku_id: 'sM', pack_multiple: 10, unit_price_cny: 80 },
+        actual_sets: 100, actual_complete_sets: 100,
         domestic_freight_cny_total: 100,
-      },
+      }),
     }),
     deep_research_executor: async ({ form }) => ({
       batch: { ...structuredClone(fixture), candidates: [form.form_id === 'form-A-strict' ? candB : candHealthyB] },
@@ -1927,21 +1808,15 @@ test('Round-1 Codex Regressions #13, #14, #15: live FBA table hash, single-vs-ba
     buyer_task: 'Task',
     saleable_set_composition: { qty: 1 },
   });
-  assert.throws(() => store.recordSourcingQuote1688({
+  assert.throws(() => store.recordSourcingQuote1688(makeSingleSkuCheckout({
     quote_id: 'C:\\Users\\alice\\quote.json',
     form_id: 'f-pii-quote-id',
     observed_at: '2026-11-19',
-    redacted_destination: '广东深圳',
     raw_readback_ref: 'readback:synth-pii',
-    ui_readback: DEFAULT_R59_UI_READBACK,
-    goods_first_order_promotion: false,
-    freight_first_order_promotion: false,
-    sku_lines: [{ offer_id: 'o1', sku_id: 's1', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 10, regular_goods_promo_false: true }],
-    actual_sets: 100,
-    actual_complete_sets: 100,
-    goods_cny_total: 1000,
+    sku: { offer_id: 'o1', sku_id: 's1', pack_multiple: 10, unit_price_cny: 10 },
+    actual_sets: 100, actual_complete_sets: 100,
     domestic_freight_cny_total: 50,
-  }), /windows_user_path/);
+  })), /windows_user_path/);
 
   // #13a: Live FBA rate table snapshot changes hash immediately when any rate cell changes!
   const snap1 = structuredClone(getFba2027RateTableSnapshot());
@@ -2263,19 +2138,13 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
         });
         return {
           status: 'quoted',
-          quote: {
+          quote: makeSingleSkuCheckout({
             observed_at: '2026-11-19',
-            redacted_destination: '广东深圳',
             raw_readback_ref: 'readback:v1-stale',
-            ui_readback: DEFAULT_R59_UI_READBACK,
-            goods_first_order_promotion: false,
-            freight_first_order_promotion: false,
-            sku_lines: [{ offer_id: 'oR', sku_id: 'sR', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-            actual_sets: 100,
-            actual_complete_sets: 100,
-            goods_cny_total: 8000,
+            sku: { offer_id: 'oR', sku_id: 'sR', pack_multiple: 10, unit_price_cny: 80 },
+            actual_sets: 100, actual_complete_sets: 100,
             domestic_freight_cny_total: 100,
-          },
+          }),
         };
       },
       early_screen_builder: makeEarlyScreenBuilder(54.99, 80, 1),
@@ -2299,20 +2168,14 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
         makeStandardGate1AScenario({ id: 'p60', price_usd: 60 }),
       ],
     });
-    const q102 = store.recordSourcingQuote1688({
+    const q102 = store.recordSourcingQuote1688(makeSingleSkuCheckout({
       form_id: 'f-g1b-omit',
       observed_at: '2026-11-19',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:q102',
-      ui_readback: DEFAULT_R59_UI_READBACK,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      sku_lines: [{ offer_id: 'o102', sku_id: 's102', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
-      actual_sets: 100,
-      actual_complete_sets: 100,
-      goods_cny_total: 10000,
+      sku: { offer_id: 'o102', sku_id: 's102', pack_multiple: 10, unit_price_cny: 100 },
+      actual_sets: 100, actual_complete_sets: 100,
       domestic_freight_cny_total: 200,
-    }).quote;
+    })).quote;
     const omitRes = await runGate1BForForm(store, {
       form_id: 'f-g1b-omit',
       existing_quote: q102,
@@ -2333,20 +2196,14 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       form_id: 'f-g1b-invent',
       scenarios: [makeStandardGate1AScenario({ id: 'p40', price_usd: 40 })],
     });
-    const q152 = store.recordSourcingQuote1688({
+    const q152 = store.recordSourcingQuote1688(makeSingleSkuCheckout({
       form_id: 'f-g1b-invent',
       observed_at: '2026-11-19',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:q152',
-      ui_readback: DEFAULT_R59_UI_READBACK,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      sku_lines: [{ offer_id: 'o152', sku_id: 's152', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 150, regular_goods_promo_false: true }],
-      actual_sets: 100,
-      actual_complete_sets: 100,
-      goods_cny_total: 15000,
+      sku: { offer_id: 'o152', sku_id: 's152', pack_multiple: 10, unit_price_cny: 150 },
+      actual_sets: 100, actual_complete_sets: 100,
       domestic_freight_cny_total: 200,
-    }).quote;
+    })).quote;
     const inventRes = await runGate1BForForm(store, {
       form_id: 'f-g1b-invent',
       existing_quote: q152,
@@ -2370,20 +2227,14 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
         makeStandardGate1AScenario({ id: 'high', price_usd: 47 }),
       ],
     });
-    const qNeg = store.recordSourcingQuote1688({
+    const qNeg = store.recordSourcingQuote1688(makeSingleSkuCheckout({
       form_id: 'f-neg-best',
       observed_at: '2026-11-19',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:qneg',
-      ui_readback: DEFAULT_R59_UI_READBACK,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      sku_lines: [{ offer_id: 'oN', sku_id: 'sN', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 120, regular_goods_promo_false: true }],
-      actual_sets: 100,
-      actual_complete_sets: 100,
-      goods_cny_total: 12000,
+      sku: { offer_id: 'oN', sku_id: 'sN', pack_multiple: 10, unit_price_cny: 120 },
+      actual_sets: 100, actual_complete_sets: 100,
       domestic_freight_cny_total: 200,
-    }).quote;
+    })).quote;
     const negRes = await runGate1BForForm(store, {
       form_id: 'f-neg-best',
       profile_revision: 59,
@@ -2413,20 +2264,14 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       form_id: 'f-arr-comp',
       scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
     });
-    assert.throws(() => store.recordSourcingQuote1688({
+    assert.throws(() => store.recordSourcingQuote1688(makeSingleSkuCheckout({
       form_id: 'f-arr-comp',
       observed_at: '2026-11-19',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'readback:arr-missing',
-      ui_readback: DEFAULT_R59_UI_READBACK,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      sku_lines: [{ offer_id: 'oA', sku_id: 'part-A', component_id: 'part-A', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 10, regular_goods_promo_false: true }],
-      actual_sets: 100,
-      actual_complete_sets: 100,
-      goods_cny_total: 1000,
+      sku: { offer_id: 'oA', sku_id: 'part-A', component_id: 'part-A', pack_multiple: 10, unit_price_cny: 10 },
+      actual_sets: 100, actual_complete_sets: 100,
       domestic_freight_cny_total: 20,
-    }), /missing required saleable-set component "part-B"/);
+    })), /missing required saleable-set component "part-B"/);
 
     // Non-Shenzhen destination (上海) rejected on verified quote!
     assert.throws(() => store.recordSourcingQuote1688({
@@ -2597,19 +2442,13 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
     profile,
     sourcing_executor: async () => ({
       status: 'quoted',
-      quote: {
+      quote: makeSingleSkuCheckout({
         observed_at: '2026-11-19',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'readback:corrob',
-        ui_readback: DEFAULT_R59_UI_READBACK,
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        sku_lines: [{ offer_id: 'oC', sku_id: 'sC', qty_per_saleable_set: 1, pack_multiple: 10, moq_qty: 100, ordered_qty: 100, unit_price_cny: 80, regular_goods_promo_false: true }],
-        actual_sets: 100,
-        actual_complete_sets: 100,
-        goods_cny_total: 8000,
+        sku: { offer_id: 'oC', sku_id: 'sC', pack_multiple: 10, unit_price_cny: 80 },
+        actual_sets: 100, actual_complete_sets: 100,
         domestic_freight_cny_total: 100,
-      },
+      }),
     }),
     deep_research_executor: async () => ({ batch: { ...structuredClone(fixture), candidates: [candCorrob] } }),
     items: [{
@@ -2873,21 +2712,16 @@ test('Step 2 auto-wiring & store queue: runPhase2Batch upserts calibration_track
         placement_usd: rawEst.components.placement.selected_usd,
         storage_usd: rawEst.components.storage.per_unit_usd,
       };
-      const quoteForCand = (formId, qid) => ({
+      const quoteForCand = (formId, qid) => makeSingleSkuCheckout({
         quote_id: qid,
         factory_id: 'fac-step2-1',
         observed_at: '2026-11-27',
         expires_at: null,
-        redacted_destination: '广东深圳',
         raw_readback_ref: `rb-${qid}`,
-        ui_readback: DEFAULT_R59_UI_READBACK,
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
         fx_cny_per_usd: fx,
         pkg: { length_in: 10, width_in: 6, height_in: 2, unit_weight_lb: 1.5 },
-        sku_lines: [{ offer_id: 'o1', sku_id: 's1', component_id: 'item', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: unitGoodsCny, regular_goods_promo_false: true }],
-        actual_sets: 100,
-        actual_complete_sets: 100,
+        sku: { offer_id: 'o1', sku_id: 's1', component_id: 'item', unit_price_cny: unitGoodsCny },
+        actual_sets: 100, actual_complete_sets: 100,
         goods_cny_total: Math.round(unitGoodsCny * 100 * 100) / 100,
         domestic_freight_cny_total: totalDomCny,
       });

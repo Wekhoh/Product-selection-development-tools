@@ -33,6 +33,7 @@ import {
   runCliMem,
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
+import { makeSingleSkuCheckout, makeStandardEarlyScreenScenario } from './helpers/checkout-fixtures.mjs';
 import { resolveCanonicalRepoBudgetDbPath, runPhase2Cli } from '../src/phase2-cli.mjs';
 
 import { completedInvestigation, day, deepReceipts, investigation, observedFactoryPrice, reviewed } from './helpers/card-receipts.mjs';
@@ -40,6 +41,84 @@ import { bindQuoteEvidence } from './helpers/selection-evidence.mjs';
 
 const r59Profile = loadR59Profile();
 const syntheticFixture = loadSyntheticBatch();
+
+function makeTrayPipelineFixture(candidate, { fx, headhaulUsd }) {
+  const sales = { from: '2027-02-01', through: '2027-10-14' };
+  const storage = { from: '2027-02-01', through: '2027-09-30' };
+  const inbound = { from: '2027-01-20', through: '2027-02-01' };
+  const scenarios = candidate.economics.scenarios.map(scenario => ({
+    id: scenario.id,
+    price_usd: scenario.cost_ledger.price_usd,
+    pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
+    fx_cny_per_usd: fx,
+    refund_fraction: 0.02,
+    physical_return_fraction: 0.02,
+    fee_category: 'Home and Kitchen',
+    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
+    headhaul_usd: headhaulUsd,
+    collection_rate: 0.006,
+    sales_window: sales,
+    storage_window: storage,
+    inbound_window: inbound,
+    is_apparel: false,
+    is_dangerous_goods: false,
+    is_sipp: false,
+  }));
+  const { components: fees } = estimateGate1A2027(scenarios[0]);
+
+  function alignCandidateToQuote(candidateToAlign, quoteId, unitGoodsCny) {
+    for (const scenario of candidateToAlign.economics.scenarios) {
+      const ledger = scenario.cost_ledger;
+      scenario.quote_id = quoteId;
+      ledger.fee_context = { ...ledger.fee_context, sales, storage, inbound };
+      ledger.source_inputs = { ...ledger.source_inputs, quote_id: quoteId, fx_cny_per_usd: fx };
+      for (const line of ledger.lines) {
+        if (line.id === 'procurement' || line.id === 'domestic_freight') {
+          line.fx_cny_per_usd = fx;
+          line.order_units = 100;
+          if (unitGoodsCny !== undefined) {
+            const costCny = line.id === 'procurement' ? unitGoodsCny : 1;
+            line.amount_usd = Number((costCny / fx).toFixed(6));
+          }
+        }
+        if (line.id === 'fulfillment') line.amount_usd = fees.fulfillment.total_usd;
+        if (line.id === 'placement') line.amount_usd = fees.placement.selected_usd;
+        if (line.id === 'storage') line.amount_usd = Math.max(line.amount_usd, fees.storage.per_unit_usd);
+      }
+      const collectionLine = ledger.lines.find(line => line.id === 'collection');
+      if (collectionLine) {
+        const deductions = ['referral', 'fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition'];
+        const feesUsd = deductions.reduce((sum, id) => sum + (ledger.lines.find(line => line.id === id)?.amount_usd ?? 0), 0);
+        const netSalesUsd = ledger.price_usd * (1 - (ledger.refund_fraction ?? 0.04));
+        const collectionUsd = Math.max(0, netSalesUsd - feesUsd) * (ledger.collection_rate ?? 0.005);
+        collectionLine.amount_usd = Number(collectionUsd.toFixed(6));
+      }
+    }
+    return candidateToAlign;
+  }
+
+  function earlyScreenInputs(goodsCnyPerSet, { freightCnyPerSet = 1, saleableUnit = '1 complete set' } = {}) {
+    return scenarios.map(scenario => makeStandardEarlyScreenScenario(scenario.price_usd, {
+      id: scenario.id,
+      saleable_unit: saleableUnit,
+      fx_cny_per_usd: fx,
+      goods_cny_per_unit: goodsCnyPerSet,
+      domestic_freight_cny_per_unit: freightCnyPerSet,
+      headhaul: { usd_per_unit: headhaulUsd, bond_included: true },
+      refund_fraction: 0.02,
+      physical_return_fraction: 0.02,
+      return_threshold: 0.08,
+      referral_terms: scenario.referral_terms,
+      fulfillment_usd: fees.fulfillment.total_usd,
+      placement_usd: fees.placement.selected_usd,
+      storage: { cubic_feet_per_unit: (10 * 6 * 2) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
+      operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
+      fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pack-1', sales, storage, inbound },
+    }));
+  }
+
+  return { scenarios, alignCandidateToQuote, earlyScreenInputs };
+}
 
 test('queue publication waits for both the output file and stdout before recording the selected versions', async () => {
   await withTempDirAsync('queue-publish-', async dir => {
@@ -400,74 +479,22 @@ test('Issue #8 (4C) SQLite E2E: runPhase2Batch binds DB spec_sha256 pre-score (e
       const hhUsd = sc0.cost_ledger.lines.find(l => l.id === 'headhaul').amount_usd;
       const unitGoodsCny = Math.round(procUsd * fx * 10000) / 10000;
       const totalDomCny = Math.round(domUsd * fx * 100 * 100) / 100;
-      const salesWin = { from: '2027-02-01', through: '2027-10-14' };
-      const storageWin = { from: '2027-02-01', through: '2027-09-30' };
-      const inboundWin = { from: '2027-01-20', through: '2027-02-01' };
-      const g1aScens = baseCand.economics.scenarios.map(sc => ({
-        id: sc.id,
-        pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
-        price_usd: sc.cost_ledger.price_usd,
-        fx_cny_per_usd: fx, refund_fraction: 0.02, physical_return_fraction: 0.02,
-        fee_category: 'Home and Kitchen',
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-        headhaul_usd: hhUsd, collection_rate: 0.006,
-        sales_window: salesWin, storage_window: storageWin, inbound_window: inboundWin,
-        is_apparel: false, is_dangerous_goods: false, is_sipp: false,
-      }));
-      const rawEst = estimateGate1A2027(g1aScens[0]);
-      const cachedEst = {
-        fulfillment_usd: rawEst.components.fulfillment.total_usd,
-        placement_usd: rawEst.components.placement.selected_usd,
-        storage_usd: rawEst.components.storage.per_unit_usd,
-      };
-      const alignCand = (cand, qid) => {
-        for (const s of cand.economics.scenarios) {
-          s.quote_id = qid;
-          s.cost_ledger.fee_context = { ...s.cost_ledger.fee_context, sales: salesWin, storage: storageWin, inbound: inboundWin };
-          s.cost_ledger.source_inputs = { ...(s.cost_ledger.source_inputs ?? {}), quote_id: qid, fx_cny_per_usd: fx };
-          for (const l of s.cost_ledger.lines) {
-            if (l.id === 'procurement' || l.id === 'domestic_freight') { l.fx_cny_per_usd = fx; l.order_units = 100; }
-            if (l.id === 'fulfillment') l.amount_usd = cachedEst.fulfillment_usd;
-            if (l.id === 'placement') l.amount_usd = cachedEst.placement_usd;
-            if (l.id === 'storage') l.amount_usd = Math.max(l.amount_usd, cachedEst.storage_usd);
-          }
-          const r = s.cost_ledger.refund_fraction ?? 0.04;
-          const nonCol = ['referral', 'fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition']
-            .reduce((sum, lid) => sum + (s.cost_ledger.lines.find(l => l.id === lid)?.amount_usd ?? 0), 0);
-          const colLine = s.cost_ledger.lines.find(l => l.id === 'collection');
-          if (colLine) colLine.amount_usd = Number((Math.max(0, s.cost_ledger.price_usd * (1 - r) - nonCol) * (s.cost_ledger.collection_rate ?? 0.005)).toFixed(6));
-        }
-        return cand;
-      };
+      const { scenarios: g1aScens, alignCandidateToQuote: alignCand, earlyScreenInputs } =
+        makeTrayPipelineFixture(baseCand, { fx, headhaulUsd: hhUsd });
       const buildItem = (formDef, cand, qid, reviewPacket = null) => ({
         form: formDef,
         leads: [{ lead_id: 'lead-i8-1', source_channel: 'reddit', source_ref: 'https://example.com/r/i8', phrase_or_title: 'organizer tray', observed_at: '2026-11-20', disposition: 'product' }],
         gate1a_scenarios: g1aScens,
         sourcing_executor: async () => ({
           status: 'quoted',
-          quote: {
+          quote: makeSingleSkuCheckout({
             quote_id: qid, factory_id: 'factory-syn-1', observed_at: '2026-11-20', expires_at: null,
-            redacted_destination: '广东深圳', raw_readback_ref: `rb-${qid}`,
-            ui_readback: DEFAULT_R59_UI_READBACK,
-            goods_first_order_promotion: false, freight_first_order_promotion: false,
-            sku_lines: [{ offer_id: 'syn-offer-1', sku_id: 'kit', component_id: 'kit', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: unitGoodsCny, regular_goods_promo_false: true }],
+            raw_readback_ref: `rb-${qid}`,
+            sku: { offer_id: 'syn-offer-1', sku_id: 'kit', component_id: 'kit', unit_price_cny: unitGoodsCny },
             goods_cny_total: Math.round(unitGoodsCny * 100 * 100) / 100, domestic_freight_cny_total: totalDomCny,
-          },
+          }),
         }),
-        early_screen_builder: () => g1aScens.map(g => ({
-          profile_revision: 59, id: g.id, saleable_unit: '1 complete set',
-          price_usd: g.price_usd, fx_cny_per_usd: fx, order_units: 100,
-          goods_cny_per_unit: unitGoodsCny, domestic_freight_cny_per_unit: totalDomCny / 100,
-          first_order_promotion: false, goods_first_order_promotion: false,
-          headhaul: { usd_per_unit: hhUsd, bond_included: true },
-          refund_fraction: 0.02, physical_return_fraction: 0.02, return_threshold: 0.08, returns_processing_usd: 0,
-          is_apparel_or_shoes: false, referral_terms: g.referral_terms,
-          fulfillment_usd: cachedEst.fulfillment_usd, placement_usd: cachedEst.placement_usd,
-          storage: { cubic_feet_per_unit: (10 * 6 * 2) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-          operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-          fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pack-1', sales: salesWin, storage: storageWin, inbound: inboundWin },
-          collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-        })),
+        early_screen_builder: () => earlyScreenInputs(unitGoodsCny, { freightCnyPerSet: totalDomCny / 100 }),
         deep_research_executor: async () => ({
           batch: { schema_version: 1, profile_revision: 59, candidates: [structuredClone(cand)] },
           ...(reviewPacket ? { evidence_review_packet: reviewPacket } : {}),
@@ -1687,10 +1714,6 @@ test('Batch A3.2: resume_skip_completed recomputes on new quote, new #8 ruling, 
     };
     const { form: f1 } = store.upsertCandidateForm(formDef);
     const fx = 7.0;
-    const salesWin = { from: '2027-02-01', through: '2027-10-14' };
-    const storageWin = { from: '2027-02-01', through: '2027-09-30' };
-    const inboundWin = { from: '2027-01-20', through: '2027-02-01' };
-
     const baseCand = makeStage4OrganizerTrayCandidate(syntheticFixture.candidates[0], {
       id: formDef.form_id,
       specSha256: f1.spec_sha256,
@@ -1698,32 +1721,10 @@ test('Batch A3.2: resume_skip_completed recomputes on new quote, new #8 ruling, 
     });
     const hhUsd = baseCand.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'headhaul').amount_usd;
 
-    const g1aScens = baseCand.economics.scenarios.map(sc => ({
-      id: sc.id,
-      pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
-      price_usd: sc.cost_ledger.price_usd,
-      fx_cny_per_usd: fx,
-      refund_fraction: 0.02,
-      physical_return_fraction: 0.02,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-      headhaul_usd: hhUsd,
-      collection_rate: 0.006,
-      sales_window: salesWin,
-      storage_window: storageWin,
-      inbound_window: inboundWin,
-      is_apparel: false,
-      is_dangerous_goods: false,
-      is_sipp: false,
-    }));
-    const rawEst = estimateGate1A2027(g1aScens[0]);
-    const cachedEst = {
-      fulfillment_usd: rawEst.components.fulfillment.total_usd,
-      placement_usd: rawEst.components.placement.selected_usd,
-      storage_usd: rawEst.components.storage.per_unit_usd,
-    };
+    const { scenarios: g1aScens, alignCandidateToQuote, earlyScreenInputs } =
+      makeTrayPipelineFixture(baseCand, { fx, headhaulUsd: hhUsd });
 
-    const makeQuoteRow = (quoteId, factoryId, unitGoodsCny) => ({
+    const makeQuoteRow = (quoteId, factoryId, unitGoodsCny) => makeSingleSkuCheckout({
       quote_id: quoteId,
       factory_id: factoryId,
       spec_variant_key: 'kit-std',
@@ -1731,58 +1732,14 @@ test('Batch A3.2: resume_skip_completed recomputes on new quote, new #8 ruling, 
       spec_version: f1.spec_version,
       observed_at: '2026-11-27',
       expires_at: null,
-      redacted_destination: '广东深圳',
       raw_readback_ref: `rb-${quoteId}`,
-      ui_readback: DEFAULT_R59_UI_READBACK,
       require_ui_readback: true,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      sku_lines: [{
-        offer_id: `off-${quoteId}`,
-        sku_id: 'kit',
-        component_id: 'kit',
-        qty_per_saleable_set: 1,
-        pack_multiple: 1,
-        moq_qty: 100,
-        ordered_qty: 100,
-        unit_price_cny: unitGoodsCny,
-        regular_goods_promo_false: true,
-      }],
+      sku: { offer_id: `off-${quoteId}`, sku_id: 'kit', component_id: 'kit', unit_price_cny: unitGoodsCny },
       goods_cny_total: Math.round(unitGoodsCny * 100 * 100) / 100,
       domestic_freight_cny_total: 100,
     });
-
-    const buildAlignedCand = (quoteId, unitGoodsCny) => {
-      const cand = structuredClone(baseCand);
-      for (const s of cand.economics.scenarios) {
-        s.quote_id = quoteId;
-        s.cost_ledger.fee_context = { ...s.cost_ledger.fee_context, sales: salesWin, storage: storageWin, inbound: inboundWin };
-        s.cost_ledger.source_inputs = { ...(s.cost_ledger.source_inputs ?? {}), quote_id: quoteId, fx_cny_per_usd: fx };
-        for (const l of s.cost_ledger.lines) {
-          if (l.id === 'procurement') {
-            l.fx_cny_per_usd = fx;
-            l.order_units = 100;
-            l.amount_usd = Number((unitGoodsCny / fx).toFixed(6));
-          }
-          if (l.id === 'domestic_freight') {
-            l.fx_cny_per_usd = fx;
-            l.order_units = 100;
-            l.amount_usd = Number((1 / fx).toFixed(6));
-          }
-          if (l.id === 'fulfillment') l.amount_usd = cachedEst.fulfillment_usd;
-          if (l.id === 'placement') l.amount_usd = cachedEst.placement_usd;
-          if (l.id === 'storage') l.amount_usd = Math.max(l.amount_usd, cachedEst.storage_usd);
-        }
-        const r = s.cost_ledger.refund_fraction ?? 0.04;
-        const nonCol = ['referral', 'fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition']
-          .reduce((sum, lid) => sum + (s.cost_ledger.lines.find(l => l.id === lid)?.amount_usd ?? 0), 0);
-        const colLine = s.cost_ledger.lines.find(l => l.id === 'collection');
-        if (colLine) {
-          colLine.amount_usd = Number((Math.max(0, s.cost_ledger.price_usd * (1 - r) - nonCol) * (s.cost_ledger.collection_rate ?? 0.005)).toFixed(6));
-        }
-      }
-      return cand;
-    };
+    const buildAlignedCand = (quoteId, unitGoodsCny) =>
+      alignCandidateToQuote(structuredClone(baseCand), quoteId, unitGoodsCny);
 
     store.recordSourcingQuotesBatch1688([makeQuoteRow('q-a3-1', 'fac-a3-1', 63)]);
 
@@ -1803,35 +1760,7 @@ test('Batch A3.2: resume_skip_completed recomputes on new quote, new #8 ruling, 
         ...(peerRulings ? { peer_comparability_rulings: peerRulings } : {}),
         early_screen_builder: ({ quote }) => {
           const unitCny = Number(quote.goods_cny_total) / Number(quote.actual_complete_sets);
-          return g1aScens.map(g => ({
-            profile_revision: 59,
-            id: g.id,
-            saleable_unit: '1 complete set',
-            price_usd: g.price_usd,
-            fx_cny_per_usd: fx,
-            order_units: 100,
-            goods_cny_per_unit: unitCny,
-            domestic_freight_cny_per_unit: 1,
-            first_order_promotion: false,
-            goods_first_order_promotion: false,
-            headhaul: { usd_per_unit: hhUsd, bond_included: true },
-            refund_fraction: 0.02,
-            physical_return_fraction: 0.02,
-            return_threshold: 0.08,
-            returns_processing_usd: 0,
-            is_apparel_or_shoes: false,
-            referral_terms: g.referral_terms,
-            fulfillment_usd: cachedEst.fulfillment_usd,
-            placement_usd: cachedEst.placement_usd,
-            storage: { cubic_feet_per_unit: (10 * 6 * 2) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-            operating_period: 'off_peak',
-            operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-            fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pack-1', sales: salesWin, storage: storageWin, inbound: inboundWin },
-            collection_rate: 0.006,
-            other_applicable_usd: 0,
-            specific_rights_conflict: 'unknown',
-            strong_date_dependency: false,
-          }));
+          return earlyScreenInputs(unitCny);
         },
         deep_research_executor: async () => {
           deepResearchCalls += 1;
@@ -2429,22 +2358,17 @@ test('Batch A3.5: Round 1 Pipeline/CLI resume, Keepa precomputed, single-product
             collection_rate: 0.006,
           }],
         });
-        stLanded.recordSourcingQuotesBatch1688([{
+        stLanded.recordSourcingQuotesBatch1688([makeSingleSkuCheckout({
           quote_id: 'q-landed-explicit',
           factory_id: 'fac-landed-1',
           form_id: fDef.form_id,
           spec_version: fRow.spec_version,
           observed_at: '2026-11-27',
-          redacted_destination: '广东深圳',
           raw_readback_ref: 'rb-landed',
-          ui_readback: DEFAULT_R59_UI_READBACK,
           require_ui_readback: true,
-          goods_first_order_promotion: false,
-          freight_first_order_promotion: false,
-          sku_lines: [{ offer_id: 'o-l1', sku_id: 's1', component_id: 'rack', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
-          goods_cny_total: 10000,
+          sku: { offer_id: 'o-l1', sku_id: 's1', component_id: 'rack', unit_price_cny: 100 },
           domestic_freight_cny_total: 500,
-        }]);
+        })]);
         const d = g1a.declared_scenarios[0];
         const g1b = await runGate1BForForm(stLanded, {
           form_id: fDef.form_id,
@@ -2486,9 +2410,6 @@ test('Batch A3.5: Round 1 Pipeline/CLI resume, Keepa precomputed, single-product
     {
       const store = openSelectionStore(':memory:');
       try {
-        const salesWin = { from: '2027-02-01', through: '2027-10-14' };
-        const storageWin = { from: '2027-02-01', through: '2027-09-30' };
-        const inboundWin = { from: '2027-01-20', through: '2027-02-01' };
         const formDef = {
           form_id: 'form-a3-r1',
           label: 'Bamboo Organizer Tray R1',
@@ -2503,67 +2424,24 @@ test('Batch A3.5: Round 1 Pipeline/CLI resume, Keepa precomputed, single-product
         });
         const fx = 7.0;
         const hhUsd = baseCand.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'headhaul')?.amount_usd ?? 2.0;
-        const g1aScens = baseCand.economics.scenarios.map(s => ({
-          id: s.id,
-          price_usd: s.cost_ledger.price_usd,
-          pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
-          fx_cny_per_usd: fx,
-          refund_fraction: 0.02,
-          physical_return_fraction: 0.02,
-          fee_category: 'Home and Kitchen',
-          referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-          headhaul_usd: hhUsd,
-          collection_rate: 0.006,
-          sales_window: salesWin,
-          storage_window: storageWin,
-          inbound_window: inboundWin,
-          is_apparel: false,
-          is_dangerous_goods: false,
-          is_sipp: false,
-        }));
-        const rawEst = estimateGate1A2027(g1aScens[0]);
-        const cachedEst = {
-          fulfillment_usd: rawEst.components.fulfillment.total_usd,
-          placement_usd: rawEst.components.placement.selected_usd,
-          storage_usd: rawEst.components.storage.per_unit_usd,
-        };
-        const mkQuote = (qid, fid, unitCny, targetFormId = formDef.form_id, specVer = fRow.spec_version) => ({
+        const { scenarios: g1aScens, alignCandidateToQuote, earlyScreenInputs } =
+          makeTrayPipelineFixture(baseCand, { fx, headhaulUsd: hhUsd });
+        const mkQuote = (qid, fid, unitCny, targetFormId = formDef.form_id, specVer = fRow.spec_version) => makeSingleSkuCheckout({
           quote_id: qid,
           factory_id: fid,
           spec_variant_key: 'kit-std',
           form_id: targetFormId,
           spec_version: specVer,
           observed_at: '2026-11-27',
-          redacted_destination: '广东深圳',
           raw_readback_ref: `rb-${qid}`,
-          ui_readback: DEFAULT_R59_UI_READBACK,
           require_ui_readback: true,
-          goods_first_order_promotion: false,
-          freight_first_order_promotion: false,
-          sku_lines: [{ offer_id: `o-${qid}`, sku_id: 'kit', component_id: 'kit', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: unitCny, regular_goods_promo_false: true }],
+          sku: { offer_id: `o-${qid}`, sku_id: 'kit', component_id: 'kit', unit_price_cny: unitCny },
           goods_cny_total: Math.round(unitCny * 100 * 100) / 100,
           domestic_freight_cny_total: 100,
         });
         const mkCand = (qid, unitCny, candId = formDef.form_id, specSha = fRow.spec_sha256, specVer = fRow.spec_version) => {
           const c = makeStage4OrganizerTrayCandidate(syntheticFixture.candidates[0], { id: candId, specSha256: specSha, specVersion: specVer });
-          for (const s of c.economics.scenarios) {
-            s.quote_id = qid;
-            s.cost_ledger.fee_context = { ...s.cost_ledger.fee_context, sales: salesWin, storage: storageWin, inbound: inboundWin };
-            s.cost_ledger.source_inputs = { ...(s.cost_ledger.source_inputs ?? {}), quote_id: qid, fx_cny_per_usd: fx };
-            for (const l of s.cost_ledger.lines) {
-              if (l.id === 'procurement') { l.fx_cny_per_usd = fx; l.order_units = 100; l.amount_usd = Number((unitCny / fx).toFixed(6)); }
-              if (l.id === 'domestic_freight') { l.fx_cny_per_usd = fx; l.order_units = 100; l.amount_usd = Number((1 / fx).toFixed(6)); }
-              if (l.id === 'fulfillment') l.amount_usd = cachedEst.fulfillment_usd;
-              if (l.id === 'placement') l.amount_usd = cachedEst.placement_usd;
-              if (l.id === 'storage') l.amount_usd = Math.max(l.amount_usd, cachedEst.storage_usd);
-            }
-            const r = s.cost_ledger.refund_fraction ?? 0.04;
-            const nonCol = ['referral', 'fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition']
-              .reduce((sum, lid) => sum + (s.cost_ledger.lines.find(l => l.id === lid)?.amount_usd ?? 0), 0);
-            const colLine = s.cost_ledger.lines.find(l => l.id === 'collection');
-            if (colLine) colLine.amount_usd = Number((Math.max(0, s.cost_ledger.price_usd * (1 - r) - nonCol) * (s.cost_ledger.collection_rate ?? 0.005)).toFixed(6));
-          }
-          return c;
+          return alignCandidateToQuote(c, qid, unitCny);
         };
         store.recordSourcingQuotesBatch1688([mkQuote('q-r1-1', 'fac-r1-1', 63)]);
 
@@ -2599,17 +2477,7 @@ test('Batch A3.5: Round 1 Pipeline/CLI resume, Keepa precomputed, single-product
             ...(staticResearchOut ? { research_out: staticResearchOut } : {}),
             early_screen_builder: ({ quote }) => {
               const uc = Number(quote.goods_cny_total) / Number(quote.actual_complete_sets);
-              return g1aScens.map(g => ({
-                profile_revision: 59, id: g.id, saleable_unit: '1 set', price_usd: g.price_usd, fx_cny_per_usd: fx, order_units: 100,
-                goods_cny_per_unit: uc, domestic_freight_cny_per_unit: 1, first_order_promotion: false, goods_first_order_promotion: false,
-                headhaul: { usd_per_unit: hhUsd, bond_included: true }, refund_fraction: 0.02, physical_return_fraction: 0.02,
-                return_threshold: 0.08, returns_processing_usd: 0, is_apparel_or_shoes: false, referral_terms: g.referral_terms,
-                fulfillment_usd: cachedEst.fulfillment_usd, placement_usd: cachedEst.placement_usd,
-                storage: { cubic_feet_per_unit: (10 * 6 * 2) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-                operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-                fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pack-1', sales: salesWin, storage: storageWin, inbound: inboundWin },
-                collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-              }));
+              return earlyScreenInputs(uc, { saleableUnit: '1 set' });
             },
             deep_research_executor: async () => {
               calls += 1;
@@ -3658,20 +3526,15 @@ test('Phase-2 CLI & replay: serve-report --check, contact-sheet UNKNOWN default,
         as_of_date: '2026-11-24',
         sourcing_executor: async () => ({
           status: 'quoted',
-          quote: {
+          quote: makeSingleSkuCheckout({
             quote_id: 'q-cpn-1',
             observed_at: '2026-11-24',
-            redacted_destination: '广东深圳',
             raw_readback_ref: 'ev-cpn-1',
             fx_cny_per_usd: 7.2,
             pkg: stdPkg,
-            goods_first_order_promotion: false,
-            freight_first_order_promotion: false,
-            ui_readback: DEFAULT_R59_UI_READBACK,
-            sku_lines: [{ component_id: 'box', offer_id: 'oc1', sku_id: 'sc1', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 100, regular_goods_promo_false: true }],
-            goods_cny_total: 10000,
+            sku: { component_id: 'box', offer_id: 'oc1', sku_id: 'sc1', moq_qty: 10, unit_price_cny: 100 },
             domestic_freight_cny_total: 200,
-          },
+          }),
         }),
         early_screen_builder: () => [{
           id: 'sc-cpn-4499',

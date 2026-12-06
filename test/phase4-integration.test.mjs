@@ -34,7 +34,7 @@ import {
 import { renderReport } from '../src/report.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
-import { makeCapturingStreams } from './helpers/test-fixtures.mjs';
+import { makeCapturingStreams, makeJsonResponse, syntheticOpenAiEnv } from './helpers/test-fixtures.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SYNTHETIC_BATCH_PATH = join(REPO_ROOT, 'fixtures', 'synthetic-batch.json');
@@ -228,12 +228,10 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
     const [q0Child, q0Holiday, q0Vis, q1Child, q1Holiday, q1Vis] = decReqs[0].questions;
     const client = new OpenAiClient({
       ledger,
-      allowEnvKey: true,
-      apiKeyEnvVar: 'TEST_OPENAI_KEY',
-      env: { TEST_OPENAI_KEY: testKey },
+      ...syntheticOpenAiEnv('TEST_OPENAI_KEY', testKey),
       fetchImpl: async (url) => {
         if (String(url).endsWith('/v1/decisions')) {
-          return new Response(JSON.stringify({
+          return makeJsonResponse(200, {
             id: 'dec_resp_01',
             model: 'gpt-6-luna',
             decisions: [
@@ -245,7 +243,7 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
               { id: q0Vis.id, type: 'choice', value: 'exact_peer' },
             ],
             usage: { input_tokens: 400, output_tokens: 60 },
-          }), { status: 200, headers: { 'content-type': 'application/json' } });
+          });
         }
         throw new Error(`Unexpected URL: ${url}`);
       },
@@ -263,10 +261,8 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
     // is rejected by `parseWorkflowTaskResult` rather than accepted!
     const incompleteClient = new OpenAiClient({
       ledger,
-      allowEnvKey: true,
-      apiKeyEnvVar: 'TEST_OPENAI_KEY',
-      env: { TEST_OPENAI_KEY: testKey },
-      fetchImpl: async () => new Response(JSON.stringify({
+      ...syntheticOpenAiEnv('TEST_OPENAI_KEY', testKey),
+      fetchImpl: async () => makeJsonResponse(200, {
         id: 'resp_inc_01',
         object: 'response',
         status: 'incomplete',
@@ -287,7 +283,7 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
           notes: null,
         }),
         usage: { input_tokens: 500, output_tokens: 4096, output_tokens_details: { reasoning_tokens: 4000 } },
-      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+      }),
     });
 
     const sbReq = buildWorkflowTaskRequest('social-bridge', {

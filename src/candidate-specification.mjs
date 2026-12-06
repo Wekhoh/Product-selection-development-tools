@@ -119,6 +119,29 @@ export function qualifyingPresentationSpecs(store, candidates, scoredResult) {
   });
 }
 
+export function scoredEvaluationPeriods(scored, candidateId) {
+  const seasonal = Array.isArray(scored.operating_periods) && scored.operating_periods.length > 0;
+  const periods = seasonal ? scored.operating_periods : [scored];
+  return periods.map(period => {
+    const queue = period.queue ?? scored.queue;
+    const coveredWeight = period.covered_weight ?? 0;
+    return {
+      period_id: seasonal ? period.id : 'annual',
+      sort_keys: {
+        queue,
+        total_range: period.total_range ?? null,
+        supported_range: period.supported_range ?? null,
+        covered_weight: coveredWeight,
+        candidate_id: candidateId,
+      },
+      queue_bucket: queue,
+      covered_weight: coveredWeight,
+      supported_range: period.supported_range ?? [0, 0],
+      total_range: period.total_range ?? null,
+    };
+  });
+}
+
 export function evaluationSpecification(spec, scored) {
   const dateDeferrals = [scored, ...(scored.operating_periods ?? [])].flatMap(panel =>
     (panel.screening?.conditions ?? []).filter(condition => condition.id === 'strong_date_dependency' && condition.status === 'defer'));

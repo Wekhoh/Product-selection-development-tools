@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { OpenAiBudgetLedger, reconcileLegacyBudgetIntoStore } from '../src/openai/budget-ledger.mjs';
 import { OpenAiClient } from '../src/openai/client.mjs';
+import { syntheticOpenAiEnv } from './helpers/test-fixtures.mjs';
 
 const MONTH = '2026-11';
 const DIGEST = 'a'.repeat(64);
@@ -160,9 +161,7 @@ test('same-month buffer never repeats an ambiguous Responses POST with an autoge
   const client = new OpenAiClient({
     ledger,
     testMode: true,
-    allowEnvKey: true,
-    apiKeyEnvVar: 'SYNTHETIC_OPENAI_CREDENTIAL',
-    env: { SYNTHETIC_OPENAI_CREDENTIAL: 'synthetic_nonproduction_credential' },
+    ...syntheticOpenAiEnv(),
     fetchImpl: (url, init) => {
       assert.equal(new URL(url).pathname, '/v1/responses');
       assert.equal(init.method, 'POST');

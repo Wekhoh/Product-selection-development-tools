@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { makeOffPeakDeclaredScreenInputs } from './helpers/test-fixtures.mjs';
+import { DEFAULT_R59_UI_READBACK, makeOffPeakDeclaredScreenInputs } from './helpers/test-fixtures.mjs';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,6 +18,69 @@ import { runCodexEvidenceReview } from '../src/openai/codex-runner.mjs';
 const r58Profile = JSON.parse(readFileSync(new URL('../docs/archive/design/reference-profile.r58.archived.json', import.meta.url), 'utf8'));
 const r59Profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url), 'utf8'));
 const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.json', import.meta.url), 'utf8'));
+
+const homeAndKitchenReferral = { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 };
+
+function offPeakGate1AScenario(overrides) {
+  return {
+    fx_cny_per_usd: 7.2,
+    refund_fraction: 0.04,
+    physical_return_fraction: 0.04,
+    fee_category: 'Home and Kitchen',
+    referral_terms: { ...homeAndKitchenReferral },
+    headhaul_usd: 2.0,
+    collection_rate: 0.005,
+    sales_window: { from: '2027-02-01', through: '2027-09-30' },
+    storage_window: { from: '2027-02-01', through: '2027-09-30' },
+    inbound_window: { from: '2027-01-15', through: '2027-01-15' },
+    ...overrides,
+  };
+}
+
+function offPeakEarlyScreen(declared, feeScenario) {
+  const { pkg, referral_terms, sales_window, storage_window, inbound_window } = feeScenario;
+  return {
+    ...makeOffPeakDeclaredScreenInputs(declared),
+    pkg,
+    referral_terms,
+    storage: {
+      cubic_feet_per_unit: (pkg.length_in * pkg.width_in * pkg.height_in) / 1728,
+      rate_usd_per_cuft_month: 0.78,
+      average_inventory_days: 45,
+    },
+    operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
+    fee_context: {
+      marketplace: 'US',
+      currency: 'USD',
+      package_ref: 'p1',
+      sales: sales_window,
+      storage: storage_window,
+      inbound: inbound_window,
+    },
+    collection_rate: 0.005,
+  };
+}
+
+function singleSkuQuote({ sku, ...quote }) {
+  return {
+    observed_at: '2026-11-22T10:00:00Z',
+    redacted_destination: '广东深圳',
+    goods_first_order_promotion: false,
+    freight_first_order_promotion: false,
+    fx_cny_per_usd: 7.2,
+    ui_readback: { ...DEFAULT_R59_UI_READBACK },
+    sku_lines: [{
+      component_id: 'item',
+      pack_multiple: 1,
+      qty_per_saleable_set: 1,
+      moq_qty: 10,
+      ordered_qty: 100,
+      regular_goods_promo_false: true,
+      ...sku,
+    }],
+    ...quote,
+  };
+}
 
 test('Slice 2A: r59 profile & crossing-30% multi-factory interval linear slope extension (without inflating strict qualifying count)', () => {
   assert.equal(r58Profile.revision, 58, 'archived r58 profile preserves revision 58');
@@ -348,13 +411,6 @@ test('Slice 2D: 1688 Stage-1 pack_multiple=1 default, strict UI readback guards,
 
   // 2) Store: station_verification link role, shared receipt lineage across split sub-forms, private_mold_reserved, and multi-quote r59 Gate 1B
   const store = openSelectionStore(':memory:');
-  const validUiReadback = {
-    logged_in: true,
-    viewport_width_px: 1440,
-    selected_sku_row_visible: true,
-    settlement_bar_visible: true,
-    applied_quantity_confirmed: true,
-  };
   try {
     const sharedAttempt = store.reserveRequestAttempt({
       account_scope: 'synth-test',
@@ -406,22 +462,14 @@ test('Slice 2D: 1688 Stage-1 pack_multiple=1 default, strict UI readback guards,
     assert.ok(lineage.ledger_attempts.some(a => a.attempt_id === sharedAttempt.attempt_id), 'Shared receipt attempt must be linked in lineage');
 
     // Private-mold reserve routing in Gate 1B
-    const baseFeeScenario = {
+    const baseFeeScenario = offPeakGate1AScenario({
       id: 'sc-mature-1',
       price_usd: 41.00,
       pkg: { length_in: 13.5, width_in: 5.5, height_in: 3.0, unit_weight_lb: 1.8 },
-      fx_cny_per_usd: 7.2,
-      refund_fraction: 0.04,
-      physical_return_fraction: 0.04,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
+      referral_terms: { ...homeAndKitchenReferral, minimum_referral_usd: 0.3 },
       headhaul_usd: 2.2,
-      collection_rate: 0.005,
       other_applicable_usd: 0,
-      sales_window: { from: '2027-02-01', through: '2027-09-30' },
-      storage_window: { from: '2027-02-01', through: '2027-09-30' },
-      inbound_window: { from: '2027-01-15', through: '2027-01-15' },
-    };
+    });
     const g1a = runGate1AForForm(store, {
       form_id: 'form-synth-desk-caddy',
       scenarios: [baseFeeScenario],
@@ -452,37 +500,26 @@ test('Slice 2D: 1688 Stage-1 pack_multiple=1 default, strict UI readback guards,
     });
     assert.equal(g1aMulti.proceed_to_gate1b, true);
 
-    const qPass = store.recordSourcingQuote1688({
+    const qPass = store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: 'quote-factory-pass',
       form_id: 'form-multi-factory-r59',
-      observed_at: '2026-11-22T10:00:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-q-pass',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg: baseFeeScenario.pkg,
-      ui_readback: validUiReadback,
-      sku_lines: [{ component_id: 'rack-set', offer_id: 'off-a', sku_id: 'sku-a', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 35, regular_goods_promo_false: true }],
+      sku: { component_id: 'rack-set', offer_id: 'off-a', sku_id: 'sku-a', unit_price_cny: 35 },
       goods_cny_total: 3500,
       domestic_freight_cny_total: 250,
-    }).quote;
+    })).quote;
 
-    const qFail = store.recordSourcingQuote1688({
+    const qFail = store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: 'quote-factory-high',
       form_id: 'form-multi-factory-r59',
       observed_at: '2026-11-22T10:05:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-q-fail',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg: baseFeeScenario.pkg,
-      ui_readback: validUiReadback,
-      sku_lines: [{ component_id: 'rack-set', offer_id: 'off-b', sku_id: 'sku-b', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 120, regular_goods_promo_false: true }],
+      sku: { component_id: 'rack-set', offer_id: 'off-b', sku_id: 'sku-b', unit_price_cny: 120 },
       goods_cny_total: 12000,
       domestic_freight_cny_total: 600,
-    }).quote;
+    })).quote;
 
     const decl0 = g1aMulti.declared_scenarios[0];
     const cuFt = (baseFeeScenario.pkg.length_in * baseFeeScenario.pkg.width_in * baseFeeScenario.pkg.height_in) / 1728;
@@ -696,23 +733,14 @@ test('Astra Round-1 Regressions (Scoring & Pipeline): BLOCKER 3 multi-quote Stag
   // 4) HIGH 2, HIGH 3b, HIGH 4, and BLOCKER 3 end-to-end in SelectionStore + runGate1AForForm / runGate1BForForm / runPhase2Batch
   const store = openSelectionStore(':memory:');
   try {
-    const baseSc = {
+    const baseSc = offPeakGate1AScenario({
       id: 'sc-base',
       price_usd: 40.00,
       available_date: '2025-05-01',
       pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 },
-      fx_cny_per_usd: 7.2,
-      refund_fraction: 0.04,
-      physical_return_fraction: 0.04,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-      headhaul_usd: 2.0,
-      collection_rate: 0.005,
+      referral_terms: { ...homeAndKitchenReferral, minimum_referral_usd: 0.3 },
       other_applicable_usd: 0,
-      sales_window: { from: '2027-02-01', through: '2027-09-30' },
-      storage_window: { from: '2027-02-01', through: '2027-09-30' },
-      inbound_window: { from: '2027-01-15', through: '2027-01-15' },
-    };
+    });
 
     // HIGH 3b-1: Mature ceiling $28 + 50-day newcomer $31 under strict_mature_only MUST reject (cannot pass on young newcomer!)
     store.upsertCandidateForm({
@@ -770,13 +798,6 @@ test('Astra Round-1 Regressions (Scoring & Pipeline): BLOCKER 3 multi-quote Stag
       buyer_task: 'Task',
       saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
     });
-    const g1aCliff = runGate1AForForm(store, {
-      form_id: 'form-cliff-50-interior',
-      scenarios: [
-        { ...baseSc, id: 'sc-4999', price_usd: 49.99 },
-        { ...baseSc, id: 'sc-5001', price_usd: 50.01 },
-      ],
-    });
     const cap50 = runGate1AForForm(store, {
       form_id: 'form-cliff-50-interior',
       scenarios: [
@@ -796,36 +817,21 @@ test('Astra Round-1 Regressions (Scoring & Pipeline): BLOCKER 3 multi-quote Stag
     const cap4999 = g1aCliffOnly2.scenarios[0].estimate.landed_domestic_cap_cny;
     const cap5001 = g1aCliffOnly2.scenarios[1].estimate.landed_domestic_cap_cny;
     const midUnitCny = Number((((Math.max(cap4999, cap5001) + cap50) / 2)).toFixed(2));
-    const qCliff = store.recordSourcingQuote1688({
+    const qCliff = store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: 'q-cliff-50',
       form_id: 'form-cliff-50-interior',
-      observed_at: '2026-11-22T10:00:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-cliff',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg: baseSc.pkg,
-      ui_readback: { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true, applied_quantity_confirmed: true },
-      sku_lines: [{ component_id: 'item', offer_id: 'off-c', sku_id: 'sku-c', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: midUnitCny, regular_goods_promo_false: true }],
+      sku: { offer_id: 'off-c', sku_id: 'sku-c', unit_price_cny: midUnitCny },
       goods_cny_total: Number((midUnitCny * 100).toFixed(2)),
       domestic_freight_cny_total: 0,
-    }).quote;
-    const cuFtBase = (baseSc.pkg.length_in * baseSc.pkg.width_in * baseSc.pkg.height_in) / 1728;
+    })).quote;
     const g1bCliff = await runGate1BForForm(store, {
       form_id: 'form-cliff-50-interior',
       existing_quote: qCliff,
       profile_revision: 59,
       as_of_date: '2026-11-22',
-      early_screen_builder: () => g1aCliffOnly2.declared_scenarios.map(d => ({
-        ...makeOffPeakDeclaredScreenInputs(d),
-        pkg: baseSc.pkg,
-        referral_terms: baseSc.referral_terms,
-        storage: { cubic_feet_per_unit: cuFtBase, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-        operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
-        fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: baseSc.sales_window, storage: baseSc.storage_window, inbound: baseSc.inbound_window },
-        collection_rate: 0.005,
-      })),
+      early_screen_builder: () => g1aCliffOnly2.declared_scenarios.map(declared => offPeakEarlyScreen(declared, baseSc)),
     });
     assert.equal(g1bCliff.status, 'gate1b_pending', 'Interior $50.00 cliff must NOT be gate1b_rejected');
     assert.equal(g1bCliff.margin_interval_verdict, 'crosses_30pct');
@@ -860,38 +866,29 @@ test('Astra Round-1 Regressions (Scoring & Pipeline): BLOCKER 3 multi-quote Stag
       saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
     });
     assert.throws(() => store.recordSourcingQuotesBatch1688([
-      {
+      singleSkuQuote({
         quote_id: 'q-atomic-1',
         form_id: 'form-atomic-2q',
         stage: 'stage1_initial',
         observed_at: '2026-11-22T12:00:00Z',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'ev-a1',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        fx_cny_per_usd: 7.2,
         pkg: baseSc.pkg,
-        ui_readback: { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true, applied_quantity_confirmed: true },
-        sku_lines: [{ component_id: 'item', offer_id: 'off-a1', sku_id: 'sku-a1', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 36, regular_goods_promo_false: true }],
+        sku: { offer_id: 'off-a1', sku_id: 'sku-a1', unit_price_cny: 36 },
         goods_cny_total: 3600,
         domestic_freight_cny_total: 200,
-      },
-      {
+      }),
+      singleSkuQuote({
         quote_id: 'q-atomic-2-bad',
         form_id: 'form-atomic-2q',
         stage: 'stage1_initial',
         observed_at: '2026-11-22T12:00:00Z',
-        redacted_destination: '广东深圳',
         raw_readback_ref: 'ev-a2',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        fx_cny_per_usd: 7.2,
         pkg: baseSc.pkg,
         ui_readback: { logged_in: true, viewport_width_px: 1200, selected_sku_row_visible: true, settlement_bar_visible: true, applied_quantity_confirmed: true }, // narrow viewport fails!
-        sku_lines: [{ component_id: 'item', offer_id: 'off-a2', sku_id: 'sku-a2', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 110, regular_goods_promo_false: true }],
+        sku: { offer_id: 'off-a2', sku_id: 'sku-a2', unit_price_cny: 110 },
         goods_cny_total: 11000,
         domestic_freight_cny_total: 500,
-      },
+      }),
     ]), /1440/);
     assert.equal(store.getQuotesForForm('form-atomic-2q').length, 0, 'Quote #1 MUST be rolled back when Quote #2 fails validation');
 
@@ -920,65 +917,34 @@ test('Astra Round-1 Regressions (Scoring & Pipeline): BLOCKER 3 multi-quote Stag
       sourcing_executor: async () => ({
         status: 'quoted',
         quotes: [
-          {
+          singleSkuQuote({
             quote_id: `${formId}-q-win`,
-            observed_at: '2026-11-22T10:00:00Z',
-            redacted_destination: '广东深圳',
             raw_readback_ref: 'ev-qw',
-            goods_first_order_promotion: false,
-            freight_first_order_promotion: false,
-            fx_cny_per_usd: 7.2,
             pkg: baseSc.pkg,
-            ui_readback: { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true, applied_quantity_confirmed: true },
-            sku_lines: [{ component_id: 'item', offer_id: 'ow', sku_id: 'sw', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 36, regular_goods_promo_false: true }],
+            sku: { offer_id: 'ow', sku_id: 'sw', unit_price_cny: 36 },
             goods_cny_total: 3600,
             domestic_freight_cny_total: 360,
-          },
-          {
+          }),
+          singleSkuQuote({
             quote_id: `${formId}-q-lose`,
             observed_at: '2026-11-22T10:05:00Z',
-            redacted_destination: '广东深圳',
             raw_readback_ref: 'ev-ql',
-            goods_first_order_promotion: false,
-            freight_first_order_promotion: false,
-            fx_cny_per_usd: 7.2,
             pkg: baseSc.pkg,
-            ui_readback: { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true, applied_quantity_confirmed: true },
-            sku_lines: [{ component_id: 'item', offer_id: 'ol', sku_id: 'sl', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 135, regular_goods_promo_false: true }],
+            sku: { offer_id: 'ol', sku_id: 'sl', unit_price_cny: 135 },
             goods_cny_total: 13500,
             domestic_freight_cny_total: 900,
-          },
+          }),
         ],
       }),
-      early_screen_builder: () => ({
-        profile_revision: 59,
-        id: 'sc-base',
-        saleable_unit: '1 unit',
-        price_usd: 40.00,
-        fx_cny_per_usd: 7.2,
-        pkg: baseSc.pkg,
-        headhaul: { usd_per_unit: 2.0, bond_included: true },
-        refund_fraction: 0.04,
-        physical_return_fraction: 0.04,
-        return_threshold: 0.081,
-        returns_processing_usd: 0,
-        is_apparel_or_shoes: false,
-        referral_terms: baseSc.referral_terms,
-        fulfillment_usd: 5.00,
-        placement_usd: 0.68,
-        storage: { cubic_feet_per_unit: cuFtBase, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-        operating_period: 'off_peak',
-        operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
-        fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: baseSc.sales_window, storage: baseSc.storage_window, inbound: baseSc.inbound_window },
-        collection_rate: 0.005,
-        other_applicable_usd: 0,
-        specific_rights_conflict: 'unknown',
-        strong_date_dependency: false,
-      }),
+      early_screen_builder: ({ form }) => {
+        const gate1a = JSON.parse(store.getCandidateForm(form.form_id).gate1a_result_json);
+        return offPeakEarlyScreen(gate1a.declared_scenarios[0], baseSc);
+      },
+      allow_crossing_to_gate2_3: true,
       deep_research_executor: deepResearchExecutor,
     });
 
-    const makeStage3ScenarioForQuote = (formId, qObj, decl) => {
+    const makeStage3ScenarioForQuote = (qObj, decl) => {
       const sc = structuredClone(fixture.candidates[0].economics.scenarios[0]);
       sc.id = `sc-base-${qObj.quote_id}`;
       sc.quote_id = qObj.quote_id;
@@ -1013,38 +979,19 @@ test('Astra Round-1 Regressions (Scoring & Pipeline): BLOCKER 3 multi-quote Stag
       return sc;
     };
 
-    // Fix fulfillment_usd in early_screen_builder dynamically from Gate 1A declared scenario
-    const patchBuilder = item => {
-      item.early_screen_builder = ({ form: f }) => {
-        const g1aRec = JSON.parse(store.getCandidateForm(f.form_id).gate1a_result_json);
-        const d = g1aRec.declared_scenarios[0];
-        return {
-          ...makeOffPeakDeclaredScreenInputs(d),
-          pkg: baseSc.pkg,
-          referral_terms: baseSc.referral_terms,
-          storage: { cubic_feet_per_unit: cuFtBase, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-          operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
-          fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: baseSc.sales_window, storage: baseSc.storage_window, inbound: baseSc.inbound_window },
-          collection_rate: 0.005,
-        };
-      };
-      item.allow_crossing_to_gate2_3 = true;
-      return item;
-    };
-
     // (a) Omitting losing quote in Stage 3 MUST fail Stage 3!
     const repOmit = await runPhase2Batch(store, {
       profile: r59Profile,
       as_of_date: '2026-11-22',
-      items: [patchBuilder(buildBaseItem('f-omit-lose', async ({ form: f, quotes }) => {
+      items: [buildBaseItem('f-omit-lose', async ({ form: f, quotes }) => {
         const decl = JSON.parse(f.gate1a_result_json).declared_scenarios[0];
         const cand = structuredClone(fixture.candidates[0]);
         cand.id = f.form_id;
-        const onlyWin = makeStage3ScenarioForQuote(f.form_id, quotes[0], decl);
+        const onlyWin = makeStage3ScenarioForQuote(quotes[0], decl);
         cand.economics.scenarios = [onlyWin];
         cand.economics.expected_primary_scenarios = [{ id: onlyWin.id, status: 'active' }];
         return { batch: { schema_version: 1, profile_revision: 59, candidates: [cand] } };
-      }))],
+      })],
     });
     assert.equal(repOmit.gate2_3[0].status, 'gate2_3_error');
     assert.match(repOmit.gate2_3[0].error, /scenario-quote pair|losing factory/i);
@@ -1053,16 +1000,16 @@ test('Astra Round-1 Regressions (Scoring & Pipeline): BLOCKER 3 multi-quote Stag
     const repUnkQ = await runPhase2Batch(store, {
       profile: r59Profile,
       as_of_date: '2026-11-22',
-      items: [patchBuilder(buildBaseItem('f-unk-qid', async ({ form: f, quotes }) => {
+      items: [buildBaseItem('f-unk-qid', async ({ form: f, quotes }) => {
         const decl = JSON.parse(f.gate1a_result_json).declared_scenarios[0];
         const cand = structuredClone(fixture.candidates[0]);
         cand.id = f.form_id;
-        const s1 = makeStage3ScenarioForQuote(f.form_id, quotes[0], decl);
+        const s1 = makeStage3ScenarioForQuote(quotes[0], decl);
         s1.quote_id = 'nonexistent-quote-id';
         cand.economics.scenarios = [s1];
         cand.economics.expected_primary_scenarios = [{ id: s1.id, status: 'active' }];
         return { batch: { schema_version: 1, profile_revision: 59, candidates: [cand] } };
-      }))],
+      })],
     });
     assert.equal(repUnkQ.gate2_3[0].status, 'gate2_3_error');
     assert.match(repUnkQ.gate2_3[0].error, /unknown or unusable quote_id/i);
@@ -1071,12 +1018,12 @@ test('Astra Round-1 Regressions (Scoring & Pipeline): BLOCKER 3 multi-quote Stag
     const repBoth = await runPhase2Batch(store, {
       profile: r59Profile,
       as_of_date: '2026-11-22',
-      items: [patchBuilder(buildBaseItem('f-both-quotes', async ({ form: f, quotes }) => {
+      items: [buildBaseItem('f-both-quotes', async ({ form: f, quotes }) => {
         const decl = JSON.parse(f.gate1a_result_json).declared_scenarios[0];
         const cand = structuredClone(fixture.candidates[0]);
         cand.id = f.form_id;
-        const sWin = makeStage3ScenarioForQuote(f.form_id, quotes[0], decl);
-        const sLose = makeStage3ScenarioForQuote(f.form_id, quotes[1], decl);
+        const sWin = makeStage3ScenarioForQuote(quotes[0], decl);
+        const sLose = makeStage3ScenarioForQuote(quotes[1], decl);
         cand.economics = {
           saleable_unit: cand.economics.saleable_unit,
           operating_periods: [
@@ -1111,7 +1058,7 @@ test('Astra Round-1 Regressions (Scoring & Pipeline): BLOCKER 3 multi-quote Stag
           ],
         };
         return { batch: { schema_version: 1, profile_revision: 59, candidates: [cand] } };
-      }))],
+      })],
     });
     assert.equal(repBoth.gate2_3[0].status, 'evaluated');
     assert.equal(repBoth.gate2_3[0].qualification.counts_toward_target, false, 'Crossing multi-quote card must NEVER count toward qualifying target');
@@ -1125,46 +1072,35 @@ test('Astra Round-1 Regressions (Scoring & Pipeline): BLOCKER 3 multi-quote Stag
       buyer_task: 'Store desktop tools',
       saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
     });
-    const qPreWin = store.recordSourcingQuote1688({
+    const qPreWin = store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: `${preseededFormId}-q-win`,
       form_id: preseededFormId,
-      observed_at: '2026-11-22T10:00:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-pw',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg: baseSc.pkg,
-      ui_readback: { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true, applied_quantity_confirmed: true },
-      sku_lines: [{ component_id: 'item', offer_id: 'ow', sku_id: 'sw', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 36, regular_goods_promo_false: true }],
+      sku: { offer_id: 'ow', sku_id: 'sw', unit_price_cny: 36 },
       goods_cny_total: 3600,
       domestic_freight_cny_total: 360,
-    }).quote;
-    store.recordSourcingQuote1688({
+    })).quote;
+    store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: `${preseededFormId}-q-lose`,
       form_id: preseededFormId,
       observed_at: '2026-11-22T10:05:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-pl',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg: baseSc.pkg,
-      ui_readback: { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true, applied_quantity_confirmed: true },
-      sku_lines: [{ component_id: 'item', offer_id: 'ol', sku_id: 'sl', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 135, regular_goods_promo_false: true }],
+      sku: { offer_id: 'ol', sku_id: 'sl', unit_price_cny: 135 },
       goods_cny_total: 13500,
       domestic_freight_cny_total: 900,
-    });
-    const cherryPickItem = patchBuilder(buildBaseItem(preseededFormId, async ({ form: f, quotes }) => {
+    }));
+    const cherryPickItem = buildBaseItem(preseededFormId, async ({ form: f, quotes }) => {
       assert.equal(quotes.length, 2, 'Stage 3 must receive BOTH persisted quotes even when existing_quotes only passed qWin');
       const decl = JSON.parse(f.gate1a_result_json).declared_scenarios[0];
       const cand = structuredClone(fixture.candidates[0]);
       cand.id = f.form_id;
-      const onlyWin = makeStage3ScenarioForQuote(f.form_id, quotes[0], decl);
+      const onlyWin = makeStage3ScenarioForQuote(quotes[0], decl);
       cand.economics.scenarios = [onlyWin];
       cand.economics.expected_primary_scenarios = [{ id: onlyWin.id, status: 'active' }];
       return { batch: { schema_version: 1, profile_revision: 59, candidates: [cand] } };
-    }));
+    });
     delete cherryPickItem.sourcing_executor;
     cherryPickItem.existing_quotes = [qPreWin];
     const repCherry = await runPhase2Batch(store, {
@@ -1251,6 +1187,14 @@ test('Astra Round-2 CLI & Bid Contradiction Regressions: phase2-cli gate1b --pro
     assert.equal(spawnSync(process.execPath, [cliPath, 'init', '--db', dbPath], { encoding: 'utf8' }).status, 0);
 
     const pkg = { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 };
+    const cliScenario = offPeakGate1AScenario({
+      id: 'sc-cli-40',
+      price_usd: 40.00,
+      available_date: '2025-05-01',
+      pkg,
+      referral_terms: { ...homeAndKitchenReferral, minimum_referral_usd: 0.3 },
+      other_applicable_usd: 0,
+    });
     writeFileSync(g1aSpecPath, JSON.stringify({
       form: {
         form_id: 'form-cli-r59-g1b',
@@ -1259,38 +1203,13 @@ test('Astra Round-2 CLI & Bid Contradiction Regressions: phase2-cli gate1b --pro
         buyer_task: 'Task',
         saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
       },
-      scenarios: [{
-        id: 'sc-cli-40',
-        price_usd: 40.00,
-        available_date: '2025-05-01',
-        pkg,
-        fx_cny_per_usd: 7.2,
-        refund_fraction: 0.04,
-        physical_return_fraction: 0.04,
-        fee_category: 'Home and Kitchen',
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-        headhaul_usd: 2.0,
-        collection_rate: 0.005,
-        other_applicable_usd: 0,
-        sales_window: { from: '2027-02-01', through: '2027-09-30' },
-        storage_window: { from: '2027-02-01', through: '2027-09-30' },
-        inbound_window: { from: '2027-01-15', through: '2027-01-15' },
-      }],
+      scenarios: [cliScenario],
     }), 'utf8');
 
     const r1a = spawnSync(process.execPath, [cliPath, 'gate1a', '--db', dbPath, '--input', g1aSpecPath, '--profile-revision', '59'], { encoding: 'utf8' });
     assert.equal(r1a.status, 0, r1a.stderr);
     const decl = JSON.parse(r1a.stdout).result.declared_scenarios[0];
-    const cuFt = (12 * 8 * 4) / 1728;
-    const earlyScreen = {
-      ...makeOffPeakDeclaredScreenInputs(decl),
-      pkg,
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-      storage: { cubic_feet_per_unit: cuFt, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-      operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
-      fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: { from: '2027-02-01', through: '2027-09-30' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-01-15' } },
-      collection_rate: 0.005,
-    };
+    const earlyScreen = offPeakEarlyScreen(decl, cliScenario);
 
     // Quote WITHOUT ui_readback MUST be rejected by gate1b --profile-revision 59!
     writeFileSync(g1bNoUiPath, JSON.stringify({
@@ -1315,39 +1234,27 @@ test('Astra Round-2 CLI & Bid Contradiction Regressions: phase2-cli gate1b --pro
     assert.notEqual(rNoUi.status, 0, 'gate1b --profile-revision 59 must reject quote missing ui_readback');
 
     // Submitting 2 quotes (losing first, winning second!) evaluates BOTH together -> crosses_30pct (NEVER drops 2nd quote via .find()!)
-    const uiOk = { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true, applied_quantity_confirmed: true };
     writeFileSync(g1bTwoQuotesPath, JSON.stringify({
       form_id: 'form-cli-r59-g1b',
       as_of_date: '2026-11-22',
       quotes: [
-        {
+        singleSkuQuote({
           quote_id: 'q-cli-lose-first',
-          observed_at: '2026-11-22T10:00:00Z',
-          redacted_destination: '广东深圳',
           raw_readback_ref: 'ev-ql',
-          goods_first_order_promotion: false,
-          freight_first_order_promotion: false,
-          fx_cny_per_usd: 7.2,
           pkg,
-          ui_readback: uiOk,
-          sku_lines: [{ component_id: 'item', offer_id: 'ol', sku_id: 'sl', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 135, regular_goods_promo_false: true }],
+          sku: { offer_id: 'ol', sku_id: 'sl', unit_price_cny: 135 },
           goods_cny_total: 13500,
           domestic_freight_cny_total: 900,
-        },
-        {
+        }),
+        singleSkuQuote({
           quote_id: 'q-cli-win-second',
           observed_at: '2026-11-22T10:05:00Z',
-          redacted_destination: '广东深圳',
           raw_readback_ref: 'ev-qw',
-          goods_first_order_promotion: false,
-          freight_first_order_promotion: false,
-          fx_cny_per_usd: 7.2,
           pkg,
-          ui_readback: uiOk,
-          sku_lines: [{ component_id: 'item', offer_id: 'ow', sku_id: 'sw', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 35, regular_goods_promo_false: true }],
+          sku: { offer_id: 'ow', sku_id: 'sw', unit_price_cny: 35 },
           goods_cny_total: 3500,
           domestic_freight_cny_total: 250,
-        },
+        }),
       ],
       early_screen_scenarios: [earlyScreen],
     }), 'utf8');
@@ -1403,8 +1310,12 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
   const store = openSelectionStore(':memory:');
   try {
     const pkg = { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 };
-    const uiFull = { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true, applied_quantity_confirmed: true };
-
+    const standardScenario = offPeakGate1AScenario({
+      id: 'sc-40',
+      price_usd: 40,
+      available_date: '2025-05-01',
+      pkg,
+    });
     // 2) HIGH 3: Passing strict_mature_only: false under r59 MUST throw!
     store.upsertCandidateForm({
       form_id: 'f-disable-strict-r59',
@@ -1420,22 +1331,12 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
         options: { as_of_date: '2026-11-22', strict_mature_only: false },
         listings: [{ asin: 'B0MAT28001', price_usd: 28, fulfillment: 'FBA', monthlySales: 100, availableDate: '2025-05-01' }],
       },
-      scenarios: [{
+      scenarios: [offPeakGate1AScenario({
         id: 'sc-1',
         price_usd: 31,
         available_date: '2026-10-05',
         pkg,
-        fx_cny_per_usd: 7.2,
-        refund_fraction: 0.04,
-        physical_return_fraction: 0.04,
-        fee_category: 'Home and Kitchen',
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-        headhaul_usd: 2.0,
-        collection_rate: 0.005,
-        sales_window: { from: '2027-02-01', through: '2027-09-30' },
-        storage_window: { from: '2027-02-01', through: '2027-09-30' },
-        inbound_window: { from: '2027-01-15', through: '2027-01-15' },
-      }],
+      })],
     }), /Cannot disable strict_mature_only/i);
 
     // 3) HIGH 4: Quote persisted under r58 with logged_in:true but missing applied_quantity_confirmed MUST block under r59 Gate 1B!
@@ -1449,38 +1350,18 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
     const g1aPartialUi = runGate1AForForm(store, {
       form_id: 'f-r58-partial-ui',
       profile_revision: 59,
-      scenarios: [{
-        id: 'sc-40',
-        price_usd: 40,
-        available_date: '2025-05-01',
-        pkg,
-        fx_cny_per_usd: 7.2,
-        refund_fraction: 0.04,
-        physical_return_fraction: 0.04,
-        fee_category: 'Home and Kitchen',
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-        headhaul_usd: 2.0,
-        collection_rate: 0.005,
-        sales_window: { from: '2027-02-01', through: '2027-09-30' },
-        storage_window: { from: '2027-02-01', through: '2027-09-30' },
-        inbound_window: { from: '2027-01-15', through: '2027-01-15' },
-      }],
+      scenarios: [standardScenario],
     });
-    const qR58Partial = store.recordSourcingQuote1688({
+    const qR58Partial = store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: 'q-r58-no-qty-confirm',
       form_id: 'f-r58-partial-ui',
-      observed_at: '2026-11-22T10:00:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-partial',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg,
       ui_readback: { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true }, // missing applied_quantity_confirmed!
-      sku_lines: [{ component_id: 'item', offer_id: 'op', sku_id: 'sp', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 35, regular_goods_promo_false: true }],
+      sku: { offer_id: 'op', sku_id: 'sp', unit_price_cny: 35 },
       goods_cny_total: 3500,
       domestic_freight_cny_total: 200,
-    }).quote;
+    })).quote;
     assert.notEqual(qR58Partial.ui_readback_verified, true);
     const g1bReenter = await runGate1BForForm(store, {
       form_id: 'f-r58-partial-ui',
@@ -1499,13 +1380,15 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
       buyer_task: 'Task',
       saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
     });
+    const beforeCliff = { ...standardScenario, id: 'sc-4999-hi', price_usd: 49.99, headhaul_usd: 4.5 };
+    const afterCliff = { ...standardScenario, id: 'sc-5001-lo', price_usd: 50.01 };
     const probe50 = runGate1AForForm(store, {
       form_id: 'f-diff-headhaul-cliff',
       profile_revision: 59,
       scenarios: [
-        { id: 'sc-4999-hi', price_usd: 49.99, available_date: '2025-05-01', pkg, fx_cny_per_usd: 7.2, refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 4.5, collection_rate: 0.005, sales_window: { from: '2027-02-01', through: '2027-09-30' }, storage_window: { from: '2027-02-01', through: '2027-09-30' }, inbound_window: { from: '2027-01-15', through: '2027-01-15' } },
-        { id: 'sc-5000-lo', price_usd: 50.00, available_date: '2025-05-01', pkg, fx_cny_per_usd: 7.2, refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 2.0, collection_rate: 0.005, sales_window: { from: '2027-02-01', through: '2027-09-30' }, storage_window: { from: '2027-02-01', through: '2027-09-30' }, inbound_window: { from: '2027-01-15', through: '2027-01-15' } },
-        { id: 'sc-5001-lo', price_usd: 50.01, available_date: '2025-05-01', pkg, fx_cny_per_usd: 7.2, refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 2.0, collection_rate: 0.005, sales_window: { from: '2027-02-01', through: '2027-09-30' }, storage_window: { from: '2027-02-01', through: '2027-09-30' }, inbound_window: { from: '2027-01-15', through: '2027-01-15' } },
+        beforeCliff,
+        { ...standardScenario, id: 'sc-5000-lo', price_usd: 50 },
+        afterCliff,
       ],
     });
     const cap50Lo = probe50.scenarios.find(s => s.id === 'sc-5000-lo').estimate.landed_domestic_cap_cny;
@@ -1513,42 +1396,24 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
     const g1aDiffHh = runGate1AForForm(store, {
       form_id: 'f-diff-headhaul-cliff',
       profile_revision: 59,
-      scenarios: [
-        { id: 'sc-4999-hi', price_usd: 49.99, available_date: '2025-05-01', pkg, fx_cny_per_usd: 7.2, refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 4.5, collection_rate: 0.005, sales_window: { from: '2027-02-01', through: '2027-09-30' }, storage_window: { from: '2027-02-01', through: '2027-09-30' }, inbound_window: { from: '2027-01-15', through: '2027-01-15' } },
-        { id: 'sc-5001-lo', price_usd: 50.01, available_date: '2025-05-01', pkg, fx_cny_per_usd: 7.2, refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 2.0, collection_rate: 0.005, sales_window: { from: '2027-02-01', through: '2027-09-30' }, storage_window: { from: '2027-02-01', through: '2027-09-30' }, inbound_window: { from: '2027-01-15', through: '2027-01-15' } },
-      ],
+      scenarios: [beforeCliff, afterCliff],
     });
     const unitCnyDiff = Number((((cap50Lo + cap5001Lo) / 2)).toFixed(2));
-    const qDiff = store.recordSourcingQuote1688({
+    const qDiff = store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: 'q-diff-hh',
       form_id: 'f-diff-headhaul-cliff',
-      observed_at: '2026-11-22T10:00:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-dhh',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg,
-      ui_readback: uiFull,
-      sku_lines: [{ component_id: 'item', offer_id: 'od', sku_id: 'sd', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: unitCnyDiff, regular_goods_promo_false: true }],
+      sku: { offer_id: 'od', sku_id: 'sd', unit_price_cny: unitCnyDiff },
       goods_cny_total: Number((unitCnyDiff * 100).toFixed(2)),
       domestic_freight_cny_total: 0,
-    }).quote;
-    const cuFt = (12 * 8 * 4) / 1728;
+    })).quote;
     const g1bDiff = await runGate1BForForm(store, {
       form_id: 'f-diff-headhaul-cliff',
       existing_quote: qDiff,
       profile_revision: 59,
       as_of_date: '2026-11-22',
-      early_screen_builder: () => g1aDiffHh.declared_scenarios.map(d => ({
-        ...makeOffPeakDeclaredScreenInputs(d),
-        pkg,
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-        storage: { cubic_feet_per_unit: cuFt, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-        operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
-        fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: { from: '2027-02-01', through: '2027-09-30' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-01-15' } },
-        collection_rate: 0.005,
-      })),
+      early_screen_builder: () => g1aDiffHh.declared_scenarios.map(declared => offPeakEarlyScreen(declared, standardScenario)),
     });
     assert.equal(g1bDiff.margin_interval_verdict, 'crosses_30pct');
     assert.ok(g1bDiff.margin_range[1] >= 0.30, `Different-headhaul $50.00 cliff must include >=30% upper bound, got ${JSON.stringify(g1bDiff.margin_range)}`);
@@ -1561,37 +1426,27 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
       buyer_task: 'Task',
       saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
     });
-    const qExpired = store.recordSourcingQuote1688({
+    const qExpired = store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: 'q-exp-1',
       form_id: 'f-expired-resourced',
       observed_at: '2026-10-01T10:00:00Z',
       expires_at: '2026-10-15T10:00:00Z', // expired before 2026-11-22!
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-exp',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg,
-      ui_readback: uiFull,
-      sku_lines: [{ component_id: 'item', offer_id: 'oe', sku_id: 'se', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 36, regular_goods_promo_false: true }],
+      sku: { offer_id: 'oe', sku_id: 'se', unit_price_cny: 36 },
       goods_cny_total: 3600,
       domestic_freight_cny_total: 200,
-    }).quote;
-    store.recordSourcingQuote1688({
+    })).quote;
+    store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: 'q-valid-lose-2',
       form_id: 'f-expired-resourced',
       observed_at: '2026-11-20T10:00:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-vl2',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg,
-      ui_readback: uiFull,
-      sku_lines: [{ component_id: 'item', offer_id: 'ol', sku_id: 'sl', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 135, regular_goods_promo_false: true }],
+      sku: { offer_id: 'ol', sku_id: 'sl', unit_price_cny: 135 },
       goods_cny_total: 13500,
       domestic_freight_cny_total: 900,
-    });
+    }));
     const repResourced = await runPhase2Batch(store, {
       profile: r59Profile,
       as_of_date: '2026-11-22',
@@ -1612,52 +1467,23 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
           disposition: 'product',
           link_role: 'primary_discovery',
         }],
-        gate1a_scenarios: [{
-          id: 'sc-40',
-          price_usd: 40,
-          available_date: '2025-05-01',
-          pkg,
-          fx_cny_per_usd: 7.2,
-          refund_fraction: 0.04,
-          physical_return_fraction: 0.04,
-          fee_category: 'Home and Kitchen',
-          referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-          headhaul_usd: 2.0,
-          collection_rate: 0.005,
-          sales_window: { from: '2027-02-01', through: '2027-09-30' },
-          storage_window: { from: '2027-02-01', through: '2027-09-30' },
-          inbound_window: { from: '2027-01-15', through: '2027-01-15' },
-        }],
+        gate1a_scenarios: [standardScenario],
         existing_quotes: [qExpired],
         sourcing_executor: async () => ({
           status: 'quoted',
-          quote: {
+          quote: singleSkuQuote({
             quote_id: 'q-fresh-win-3',
-            observed_at: '2026-11-22T10:00:00Z',
-            redacted_destination: '广东深圳',
             raw_readback_ref: 'ev-fw3',
-            goods_first_order_promotion: false,
-            freight_first_order_promotion: false,
-            fx_cny_per_usd: 7.2,
             pkg,
-            ui_readback: uiFull,
-            sku_lines: [{ component_id: 'item', offer_id: 'ow', sku_id: 'sw', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 36, regular_goods_promo_false: true }],
+            sku: { offer_id: 'ow', sku_id: 'sw', unit_price_cny: 36 },
             goods_cny_total: 3600,
             domestic_freight_cny_total: 360,
-          },
+          }),
         }),
         allow_crossing_to_gate2_3: true,
         early_screen_builder: ({ form: f }) => {
-          const d = JSON.parse(store.getCandidateForm(f.form_id).gate1a_result_json).declared_scenarios[0];
-          return {
-            ...makeOffPeakDeclaredScreenInputs(d),
-            pkg,
-            referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-            storage: { cubic_feet_per_unit: cuFt, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-            operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
-            fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: { from: '2027-02-01', through: '2027-09-30' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-01-15' } },
-            collection_rate: 0.005,
-          };
+          const declared = JSON.parse(store.getCandidateForm(f.form_id).gate1a_result_json).declared_scenarios[0];
+          return offPeakEarlyScreen(declared, standardScenario);
         },
         deep_research_executor: async ({ form: f, quotes }) => {
           assert.equal(quotes.length, 2, 'Stage 3 must receive BOTH q-fresh-win-3 AND q-valid-lose-2');
@@ -1681,22 +1507,17 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
       buyer_task: 'Task',
       saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
     });
-    const qAlias = store.recordSourcingQuote1688({
+    const qAlias = store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: 'q-qty-alias',
       form_id: 'f-qty-alias',
       require_ui_readback: true,
-      observed_at: '2026-11-22T10:00:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-qa',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg,
       ui_readback: { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true, applied_qty_confirmed: true },
-      sku_lines: [{ component_id: 'item', offer_id: 'oa', sku_id: 'sa', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 36, regular_goods_promo_false: true }],
+      sku: { offer_id: 'oa', sku_id: 'sa', unit_price_cny: 36 },
       goods_cny_total: 3600,
       domestic_freight_cny_total: 360,
-    }).quote;
+    })).quote;
     assert.equal(qAlias.ui_readback_verified, true, 'applied_qty_confirmed: true must persist ui_readback_verified = true');
 
     // Stage 3 un-evaluated quote swap block
@@ -1707,21 +1528,15 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
       buyer_task: 'Task',
       saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
     });
-    const qEvalCross = store.recordSourcingQuote1688({
+    const qEvalCross = store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: 'q-eval-cross-1',
       form_id: 'f-stage3-swap-block',
-      observed_at: '2026-11-22T10:00:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-ec1',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg,
-      ui_readback: uiFull,
-      sku_lines: [{ component_id: 'item', offer_id: 'oc', sku_id: 'sc', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 108, regular_goods_promo_false: true }],
+      sku: { offer_id: 'oc', sku_id: 'sc', unit_price_cny: 108 },
       goods_cny_total: 10800,
       domestic_freight_cny_total: 576,
-    }).quote;
+    })).quote;
     const repSwapBlock = await runPhase2Batch(store, {
       profile: r59Profile,
       as_of_date: '2026-11-22',
@@ -1743,37 +1558,46 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
           link_role: 'primary_discovery',
         }],
         gate1a_scenarios: [
-          { id: 'sc-40', price_usd: 40, available_date: '2025-05-01', pkg, fx_cny_per_usd: 7.2, refund_fraction: 0.05, physical_return_fraction: 0.05, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 1.5, collection_rate: 0.005, sales_window: { from: '2027-02-01', through: '2027-09-30' }, storage_window: { from: '2027-02-01', through: '2027-09-30' }, inbound_window: { from: '2027-01-15', through: '2027-01-15' } },
-          { id: 'sc-55', price_usd: 55, available_date: '2025-05-01', pkg, fx_cny_per_usd: 7.2, refund_fraction: 0.05, physical_return_fraction: 0.05, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 1.5, collection_rate: 0.005, sales_window: { from: '2027-02-01', through: '2027-09-30' }, storage_window: { from: '2027-02-01', through: '2027-09-30' }, inbound_window: { from: '2027-01-15', through: '2027-01-15' } },
+          offPeakGate1AScenario({
+            id: 'sc-40',
+            price_usd: 40,
+            available_date: '2025-05-01',
+            pkg,
+            headhaul_usd: 1.5,
+            refund_fraction: 0.05,
+            physical_return_fraction: 0.05,
+          }),
+          offPeakGate1AScenario({
+            id: 'sc-55',
+            price_usd: 55,
+            available_date: '2025-05-01',
+            pkg,
+            headhaul_usd: 1.5,
+            refund_fraction: 0.05,
+            physical_return_fraction: 0.05,
+          }),
         ],
         existing_quotes: [qEvalCross],
         allow_crossing_to_gate2_3: true,
-        early_screen_builder: ({ form: f }) => JSON.parse(store.getCandidateForm(f.form_id).gate1a_result_json).declared_scenarios.map(d => ({
-          profile_revision: 59, id: d.id, saleable_unit: '1 unit', price_usd: d.price_usd, fx_cny_per_usd: 7.2, pkg,
-          headhaul: { usd_per_unit: d.headhaul_usd, bond_included: true }, refund_fraction: 0.05, physical_return_fraction: 0.05, return_threshold: 0.081, returns_processing_usd: 0,
-          is_apparel_or_shoes: false, referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-          fulfillment_usd: d.fulfillment_usd, placement_usd: d.placement_range_usd[1],
-          storage: { cubic_feet_per_unit: cuFt, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-          operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
-          fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: { from: '2027-02-01', through: '2027-09-30' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-01-15' } },
-          collection_rate: 0.005, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-        })),
+        early_screen_builder: ({ form }) => {
+          const { declared_scenarios } = JSON.parse(store.getCandidateForm(form.form_id).gate1a_result_json);
+          return declared_scenarios.map(declared => ({
+            ...offPeakEarlyScreen(declared, standardScenario),
+            refund_fraction: 0.05,
+            physical_return_fraction: 0.05,
+          }));
+        },
         deep_research_executor: async ({ form: f }) => {
-          store.recordSourcingQuote1688({
+          store.recordSourcingQuote1688(singleSkuQuote({
             quote_id: 'q-sneak-win-2',
             form_id: f.form_id,
             observed_at: '2026-11-22T11:00:00Z',
-            redacted_destination: '广东深圳',
             raw_readback_ref: 'ev-sw2',
-            goods_first_order_promotion: false,
-            freight_first_order_promotion: false,
-            fx_cny_per_usd: 7.2,
             pkg,
-            ui_readback: uiFull,
-            sku_lines: [{ component_id: 'item', offer_id: 'os', sku_id: 'ss', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 36, regular_goods_promo_false: true }],
+            sku: { offer_id: 'os', sku_id: 'ss', unit_price_cny: 36 },
             goods_cny_total: 3600,
             domestic_freight_cny_total: 576,
-          });
+          }));
           const decls = JSON.parse(store.getCandidateForm(f.form_id).gate1a_result_json).declared_scenarios;
           const cand = structuredClone(fixture.candidates[0]);
           cand.id = f.form_id;
@@ -1856,22 +1680,13 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
           { asin: 'B0YNG31001', price_usd: 31, fulfillment: 'FBA', monthlySales: 60, availableDate: '2026-10-03' },
         ],
       },
-      scenarios: [{
+      scenarios: [offPeakGate1AScenario({
         id: 'sc-31',
         price_usd: 31,
         available_date: '2025-01-01',
         pkg: pkgR4,
-        fx_cny_per_usd: 7.2,
-        refund_fraction: 0.04,
-        physical_return_fraction: 0.04,
-        fee_category: 'Home and Kitchen',
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-        headhaul_usd: 2.0,
-        collection_rate: 0.005,
-        sales_window: { from: '2027-02-01', through: '2027-09-30' },
-        storage_window: { from: '2027-02-01', through: '2027-09-30' },
         inbound_window: { from: '2027-01-15', through: '2027-01-25' },
-      }],
+      })],
     }), /spiral_max_age_days >= 90/i);
 
     // HIGH 2: [$49.99, $52.00] where both endpoints >=30% while interior $50.01 dips <30% MUST be crosses_30pct (never all_ge_30pct)!
@@ -1883,21 +1698,13 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
       buyer_task: 'Task',
       saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
     });
-    const mkG1AScen = (id, price) => ({
+    const mkG1AScen = (id, price) => offPeakGate1AScenario({
       id,
       price_usd: price,
       available_date: '2025-01-01',
       pkg: pkgR4,
-      fx_cny_per_usd: 7.2,
-      refund_fraction: 0.04,
-      physical_return_fraction: 0.04,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-      headhaul_usd: 2.0,
-      collection_rate: 0.005,
+      referral_terms: { ...homeAndKitchenReferral, minimum_referral_usd: 0.3 },
       other_applicable_usd: 0,
-      sales_window: { from: '2027-02-01', through: '2027-09-30' },
-      storage_window: { from: '2027-02-01', through: '2027-09-30' },
       inbound_window: { from: '2027-01-15', through: '2027-01-25' },
     });
     const probeDip = runGate1AForForm(store, {
@@ -1916,44 +1723,16 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
       scenarios: [mkG1AScen('sc-4999', 49.99), mkG1AScen('sc-5200', 52.00)],
     });
     assert.equal(g1aDip.proceed_to_gate1b, true);
-    const toScreenFromDecl = d => ({
-      ...makeOffPeakDeclaredScreenInputs(d),
-      pkg: pkgR4,
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-      storage: { cubic_feet_per_unit: (12 * 8 * 4) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-      operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
-      fee_context: {
-        marketplace: 'US',
-        currency: 'USD',
-        package_ref: 'p1',
-        sales: { from: '2027-02-01', through: '2027-09-30' },
-        storage: { from: '2027-02-01', through: '2027-09-30' },
-        inbound: { from: '2027-01-15', through: '2027-01-25' },
-      },
-      collection_rate: 0.005,
-    });
-    const uiFullR4 = {
-      logged_in: true,
-      viewport_width_px: 1440,
-      selected_sku_row_visible: true,
-      settlement_bar_visible: true,
-      applied_quantity_confirmed: true,
-    };
-    const qDipSaved = store.recordSourcingQuote1688({
+    const toScreenFromDecl = declared => offPeakEarlyScreen(declared, mkG1AScen(declared.id, declared.price_usd));
+    const qDipSaved = store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: 'q-dip-borderline',
       form_id: 'f-r4-cliff-dip',
-      observed_at: '2026-11-22T10:00:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-dip',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg: pkgR4,
-      ui_readback: uiFullR4,
-      sku_lines: [{ component_id: 'item', offer_id: 'od', sku_id: 'sd', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: unitCnyDip, regular_goods_promo_false: true }],
+      sku: { offer_id: 'od', sku_id: 'sd', unit_price_cny: unitCnyDip },
       goods_cny_total: Number((unitCnyDip * 100).toFixed(2)),
       domestic_freight_cny_total: 0,
-    }).quote;
+    })).quote;
     const g1bDip = await runGate1BForForm(store, {
       form_id: 'f-r4-cliff-dip',
       profile_revision: 59,
@@ -1972,11 +1751,6 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
       buyer_task: 'Task',
       saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
     });
-    const g1aPeak = runGate1AForForm(store, {
-      form_id: 'f-r4-cliff-peak',
-      profile_revision: 59,
-      scenarios: [mkG1AScen('sc-4800', 48.00), mkG1AScen('sc-5050', 50.50)],
-    });
     const g1aPeakWith50 = runGate1AForForm(store, {
       form_id: 'f-r4-cliff-peak',
       profile_revision: 59,
@@ -1985,26 +1759,20 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
     const cap5050 = g1aPeakWith50.scenarios.find(s => s.id === 'sc-5050').estimate.landed_domestic_cap_cny;
     const unitCnyPeak = Number((cap5050 - 0.50).toFixed(2)); // $50.50 barely passes (~30.1%), $48 fails, $50.00 is higher (~31.2%)!
     // Re-set g1a without explicit $50.00
-    runGate1AForForm(store, {
+    const g1aPeak = runGate1AForForm(store, {
       form_id: 'f-r4-cliff-peak',
       profile_revision: 59,
       scenarios: [mkG1AScen('sc-4800', 48.00), mkG1AScen('sc-5050', 50.50)],
     });
-    const qPeakSaved = store.recordSourcingQuote1688({
+    const qPeakSaved = store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: 'q-peak-5000',
       form_id: 'f-r4-cliff-peak',
-      observed_at: '2026-11-22T10:00:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-pk',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg: pkgR4,
-      ui_readback: uiFullR4,
-      sku_lines: [{ component_id: 'item', offer_id: 'op', sku_id: 'sp', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: unitCnyPeak, regular_goods_promo_false: true }],
+      sku: { offer_id: 'op', sku_id: 'sp', unit_price_cny: unitCnyPeak },
       goods_cny_total: Number((unitCnyPeak * 100).toFixed(2)),
       domestic_freight_cny_total: 0,
-    }).quote;
+    })).quote;
     const g1bPeak = await runGate1BForForm(store, {
       form_id: 'f-r4-cliff-peak',
       profile_revision: 59,
@@ -2029,21 +1797,15 @@ test('Astra Round-3 Regressions (Scoring & Pipeline): re-sourcing after expired 
       profile_revision: 59,
       scenarios: [mkG1AScen('sc-leg-40', 40.00)],
     });
-    store.recordSourcingQuote1688({
+    store.recordSourcingQuote1688(singleSkuQuote({
       quote_id: 'q-leg-6d80',
       form_id: 'f-r4-legacy-6d80',
-      observed_at: '2026-11-22T10:00:00Z',
-      redacted_destination: '广东深圳',
       raw_readback_ref: 'ev-leg',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
       pkg: pkgR4,
-      ui_readback: uiFullR4,
-      sku_lines: [{ component_id: 'item', offer_id: 'ol', sku_id: 'sl', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 40, regular_goods_promo_false: true }],
+      sku: { offer_id: 'ol', sku_id: 'sl', unit_price_cny: 40 },
       goods_cny_total: 4000,
       domestic_freight_cny_total: 200,
-    });
+    }));
     // Simulate 6d8069d's writer stripping order_plan_json.ui_readback while leaving bare ui_readback_verified: true!
     const rawPlanRow = store.db.prepare('SELECT order_plan_json FROM sourcing_quotes_1688 WHERE quote_id = ?').get('q-leg-6d80');
     const legacyPlan = JSON.parse(rawPlanRow.order_plan_json);

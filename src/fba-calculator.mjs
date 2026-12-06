@@ -1517,6 +1517,27 @@ function totalsConsistentWithinDecimalPrecision(unitNum, countR, totalNum, total
   return false;
 }
 
+function missingHeadhaulQuote(reason, details) {
+  return {
+    amount_usd: null,
+    exact_usd_rational: null,
+    cny_derivation: null,
+    missing_surcharge_quote: true,
+    a4_applied: { ...details, missing_surcharge_quote: reason },
+  };
+}
+
+function conflictingHeadhaulWeight(reason, details = {}) {
+  return {
+    amount_usd: null,
+    exact_usd_rational: null,
+    cny_derivation: null,
+    weight_conflict: true,
+    conflict_reason: reason,
+    a4_applied: { weight_conflict: true, ...details },
+  };
+}
+
 /**
  * Shared exact BigInt rational headhaul calculator incorporating freight-forwarder A4 rules:
  *  - Actual gross weight: `actual_weight_kg_total`, `actual_weight_kg_per_unit * order_units`,
@@ -1556,26 +1577,16 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
   } = headhaul;
 
   if (headhaul.usd_per_unit !== undefined && headhaul.usd_per_unit !== null) {
-    return {
-      amount_usd: null,
-      exact_usd_rational: null,
-      cny_derivation: null,
-      weight_conflict: true,
-      conflict_reason: 'headhaul cannot mix scalar usd_per_unit with per-kg/A4 CNY headhaul tariff fields.',
-      a4_applied: { weight_conflict: true },
-    };
+    return conflictingHeadhaulWeight(
+      'headhaul cannot mix scalar usd_per_unit with per-kg/A4 CNY headhaul tariff fields.',
+    );
   }
   if (typeof steadyStateReplenishment === 'boolean' &&
     typeof headhaul.steady_state_replenishment === 'boolean' &&
     steadyStateReplenishment !== headhaul.steady_state_replenishment) {
-    return {
-      amount_usd: null,
-      exact_usd_rational: null,
-      cny_derivation: null,
-      weight_conflict: true,
-      conflict_reason: `Conflicting top-level steady_state_replenishment (${steadyStateReplenishment}) vs headhaul.steady_state_replenishment (${headhaul.steady_state_replenishment}).`,
-      a4_applied: { weight_conflict: true },
-    };
+    return conflictingHeadhaulWeight(
+      `Conflicting top-level steady_state_replenishment (${steadyStateReplenishment}) vs headhaul.steady_state_replenishment (${headhaul.steady_state_replenishment}).`,
+    );
   }
   const resolvedSteadyStateFlag = typeof steadyStateReplenishment === 'boolean'
     ? steadyStateReplenishment
@@ -1594,14 +1605,9 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
   const hasShipmentBond = finite(bondPerShipment) && bondPerShipment >= 0;
   if (finite(orderUnits) && orderUnits > 0 && finite(headhaul.order_units) && headhaul.order_units > 0 &&
     orderUnits !== headhaul.order_units) {
-    return {
-      amount_usd: null,
-      exact_usd_rational: null,
-      cny_derivation: null,
-      weight_conflict: true,
-      conflict_reason: `Conflicting order_units (${orderUnits}) vs headhaul.order_units (${headhaul.order_units}).`,
-      a4_applied: { weight_conflict: true },
-    };
+    return conflictingHeadhaulWeight(
+      `Conflicting order_units (${orderUnits}) vs headhaul.order_units (${headhaul.order_units}).`,
+    );
   }
   const effectiveUnits = finite(orderUnits) && orderUnits > 0
     ? orderUnits
@@ -1610,16 +1616,10 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
 
   const cartonCmRes = normalizeCartonDimensionsCm(carton_cm);
   if (cartonCmRes.present && !cartonCmRes.valid) {
-    return {
-      amount_usd: null,
-      exact_usd_rational: null,
-      cny_derivation: null,
-      missing_surcharge_quote: true,
-      a4_applied: {
-        volumetric_dimensions_present: true,
-        missing_surcharge_quote: 'invalid_carton_cm_dimensions',
-      },
-    };
+    return missingHeadhaulQuote(
+      'invalid_carton_cm_dimensions',
+      { volumetric_dimensions_present: true },
+    );
   }
   const normalizedCartonCm = cartonCmRes.dims;
 
@@ -1668,18 +1668,13 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
     ? Math.ceil(effectiveUnits / headhaul.units_per_carton)
     : null;
   if (explicitCartonCount !== null && derivedCartonsFromPack !== null && explicitCartonCount !== derivedCartonsFromPack) {
-    return {
-      amount_usd: null,
-      exact_usd_rational: null,
-      cny_derivation: null,
-      weight_conflict: true,
-      conflict_reason: `carton_count (${explicitCartonCount}) conflicts with Math.ceil(order_units / units_per_carton) (${derivedCartonsFromPack}).`,
-      a4_applied: {
-        weight_conflict: true,
+    return conflictingHeadhaulWeight(
+      `carton_count (${explicitCartonCount}) conflicts with Math.ceil(order_units / units_per_carton) (${derivedCartonsFromPack}).`,
+      {
         carton_count: explicitCartonCount,
         derived_carton_count: derivedCartonsFromPack,
       },
-    };
+    );
   }
   const hasPartialLastCarton = hasUnitsPerCarton && (effectiveUnits % headhaul.units_per_carton !== 0);
 
@@ -1698,23 +1693,17 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
     let sumWtR = { n: 0n, d: 1n };
     for (const item of headhaul.cartons) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) {
-        return {
-          amount_usd: null,
-          exact_usd_rational: null,
-          cny_derivation: null,
-          missing_surcharge_quote: true,
-          a4_applied: { mixed_cartons: true, missing_surcharge_quote: 'invalid_cartons_entry' },
-        };
+        return missingHeadhaulQuote(
+          'invalid_cartons_entry',
+          { mixed_cartons: true },
+        );
       }
       const cnt = item.count === undefined || item.count === null ? 1 : item.count;
       if (!Number.isSafeInteger(cnt) || cnt <= 0) {
-        return {
-          amount_usd: null,
-          exact_usd_rational: null,
-          cny_derivation: null,
-          missing_surcharge_quote: true,
-          a4_applied: { mixed_cartons: true, missing_surcharge_quote: 'invalid_carton_entry_count' },
-        };
+        return missingHeadhaulQuote(
+          'invalid_carton_entry_count',
+          { mixed_cartons: true },
+        );
       }
       totalCnt += cnt;
       const cntR = toBigRat(cnt);
@@ -1725,13 +1714,13 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
           : null);
       const itemCm = normalizeCartonDimensionsCm(rawItemCm);
       if (itemCm.present && !itemCm.valid) {
-        return {
-          amount_usd: null,
-          exact_usd_rational: null,
-          cny_derivation: null,
-          missing_surcharge_quote: true,
-          a4_applied: { mixed_cartons: true, volumetric_dimensions_present: true, missing_surcharge_quote: 'invalid_carton_cm_dimensions' },
-        };
+        return missingHeadhaulQuote(
+          'invalid_carton_cm_dimensions',
+          {
+            mixed_cartons: true,
+            volumetric_dimensions_present: true,
+          },
+        );
       }
       if (itemCm.present) {
         anyDims = true;
@@ -1746,13 +1735,10 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
       const rawWt = item.weight_kg ?? item.weight_per_carton_kg;
       if (rawWt !== undefined && rawWt !== null) {
         if (!finite(rawWt) || rawWt <= 0) {
-          return {
-            amount_usd: null,
-            exact_usd_rational: null,
-            cny_derivation: null,
-            missing_surcharge_quote: true,
-            a4_applied: { mixed_cartons: true, missing_surcharge_quote: 'invalid_carton_entry_weight' },
-          };
+          return missingHeadhaulQuote(
+            'invalid_carton_entry_weight',
+            { mixed_cartons: true },
+          );
         }
         anyWt = true;
         const wtR = toBigRat(rawWt);
@@ -1765,32 +1751,28 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
       }
     }
     if (anyDims && !allDims) {
-      return {
-        amount_usd: null,
-        exact_usd_rational: null,
-        cny_derivation: null,
-        missing_surcharge_quote: true,
-        a4_applied: { mixed_cartons: true, volumetric_dimensions_present: true, missing_surcharge_quote: 'incomplete_cartons_dimensions' },
-      };
+      return missingHeadhaulQuote(
+        'incomplete_cartons_dimensions',
+        {
+          mixed_cartons: true,
+          volumetric_dimensions_present: true,
+        },
+      );
     }
     if (anyWt && !allWt && !hasActualTotal && !hasActualPerUnit) {
-      return {
-        amount_usd: null,
-        exact_usd_rational: null,
-        cny_derivation: null,
-        missing_surcharge_quote: true,
-        a4_applied: { mixed_cartons: true, missing_surcharge_quote: 'incomplete_cartons_weights' },
-      };
+      return missingHeadhaulQuote(
+        'incomplete_cartons_weights',
+        { mixed_cartons: true },
+      );
     }
     if (explicitCartonCount !== null && explicitCartonCount !== totalCnt) {
-      return {
-        amount_usd: null,
-        exact_usd_rational: null,
-        cny_derivation: null,
-        weight_conflict: true,
-        conflict_reason: `carton_count (${explicitCartonCount}) conflicts with cartons[] summed count (${totalCnt}).`,
-        a4_applied: { weight_conflict: true, carton_count: explicitCartonCount, derived_carton_count: totalCnt },
-      };
+      return conflictingHeadhaulWeight(
+        `carton_count (${explicitCartonCount}) conflicts with cartons[] summed count (${totalCnt}).`,
+        {
+          carton_count: explicitCartonCount,
+          derived_carton_count: totalCnt,
+        },
+      );
     }
     cartonsTotalCount = totalCnt;
     if (anyDims && allDims) cartonsVolTotalR = sumVolR;
@@ -1809,18 +1791,13 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
     !totalsConsistentWithinDecimalPrecision(actual_weight_kg_per_unit, unitsR, actual_weight_kg_total, actualTotalFromTotalR)) {
     const suppliedTotalKg = roundBigRat(actualTotalFromTotalR.n, actualTotalFromTotalR.d, 6);
     const derivedUnitTotalKg = roundBigRat(actualTotalFromPerUnitR.n, actualTotalFromPerUnitR.d, 6);
-    return {
-      amount_usd: null,
-      exact_usd_rational: null,
-      cny_derivation: null,
-      weight_conflict: true,
-      conflict_reason: `actual_weight_kg_total (${suppliedTotalKg} kg) conflicts with actual_weight_kg_per_unit * order_units (${derivedUnitTotalKg} kg).`,
-      a4_applied: {
-        weight_conflict: true,
+    return conflictingHeadhaulWeight(
+      `actual_weight_kg_total (${suppliedTotalKg} kg) conflicts with actual_weight_kg_per_unit * order_units (${derivedUnitTotalKg} kg).`,
+      {
         supplied_actual_weight_kg_total: suppliedTotalKg,
         derived_actual_weight_kg_total: derivedUnitTotalKg,
       },
-    };
+    );
   }
 
   if (cartonsActualTotalR && actualTotalFromTotalR) {
@@ -1828,18 +1805,13 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
     if (ratCmp(absRatDiff(cartonsActualTotalR, actualTotalFromTotalR), totHalfUlp) > 0) {
       const derivedKg = roundBigRat(cartonsActualTotalR.n, cartonsActualTotalR.d, 6);
       const suppliedKg = roundBigRat(actualTotalFromTotalR.n, actualTotalFromTotalR.d, 6);
-      return {
-        amount_usd: null,
-        exact_usd_rational: null,
-        cny_derivation: null,
-        weight_conflict: true,
-        conflict_reason: `cartons[] summed weight (${derivedKg} kg) conflicts with actual_weight_kg_total (${suppliedKg} kg).`,
-        a4_applied: {
-          weight_conflict: true,
+      return conflictingHeadhaulWeight(
+        `cartons[] summed weight (${derivedKg} kg) conflicts with actual_weight_kg_total (${suppliedKg} kg).`,
+        {
           derived_actual_weight_kg_total: derivedKg,
           supplied_actual_weight_kg_total: suppliedKg,
         },
-      };
+      );
     }
   }
 
@@ -1847,18 +1819,13 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
     !totalsConsistentWithinDecimalPrecision(actual_weight_kg_per_unit, unitsR, null, cartonsActualTotalR)) {
     const derivedKg = roundBigRat(cartonsActualTotalR.n, cartonsActualTotalR.d, 6);
     const suppliedKg = roundBigRat(actualTotalFromPerUnitR.n, actualTotalFromPerUnitR.d, 6);
-    return {
-      amount_usd: null,
-      exact_usd_rational: null,
-      cny_derivation: null,
-      weight_conflict: true,
-      conflict_reason: `cartons[] summed weight (${derivedKg} kg) conflicts with actual_weight_kg_per_unit * order_units (${suppliedKg} kg).`,
-      a4_applied: {
-        weight_conflict: true,
+    return conflictingHeadhaulWeight(
+      `cartons[] summed weight (${derivedKg} kg) conflicts with actual_weight_kg_per_unit * order_units (${suppliedKg} kg).`,
+      {
         derived_actual_weight_kg_total: derivedKg,
         supplied_actual_weight_kg_total: suppliedKg,
       },
-    };
+    );
   }
 
   let actualTotalR = actualTotalFromTotalR ?? actualTotalFromPerUnitR ?? cartonsActualTotalR;
@@ -1873,20 +1840,15 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
         if (!totalsConsistentWithinDecimalPrecision(weight_per_carton_kg, countR, refTotalNum, actualTotalR)) {
           const derivedKg = roundBigRat(cartonDerivedTotalR.n, cartonDerivedTotalR.d, 6);
           const suppliedKg = roundBigRat(actualTotalR.n, actualTotalR.d, 6);
-          return {
-            amount_usd: null,
-            exact_usd_rational: null,
-            cny_derivation: null,
-            weight_conflict: true,
-            conflict_reason: `weight_per_carton_kg (${weight_per_carton_kg} kg) * carton_count (${effectiveUniformCartonCount}) = ${derivedKg} kg conflicts with supplied total actual weight (${suppliedKg} kg).`,
-            a4_applied: {
-              weight_conflict: true,
+          return conflictingHeadhaulWeight(
+            `weight_per_carton_kg (${weight_per_carton_kg} kg) * carton_count (${effectiveUniformCartonCount}) = ${derivedKg} kg conflicts with supplied total actual weight (${suppliedKg} kg).`,
+            {
               weight_per_carton_kg,
               carton_count: effectiveUniformCartonCount,
               derived_actual_weight_kg_total: derivedKg,
               supplied_actual_weight_kg_total: suppliedKg,
             },
-          };
+          );
         }
       } else {
         actualTotalR = cartonDerivedTotalR;
@@ -1899,17 +1861,13 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
           : (hasPartialLastCarton
             ? 'actual_weight_kg_total_required_for_partial_carton'
             : 'carton_count_required_for_carton_weight');
-        return {
-          amount_usd: null,
-          exact_usd_rational: null,
-          cny_derivation: null,
-          missing_surcharge_quote: true,
-          a4_applied: {
+        return missingHeadhaulQuote(
+          missingReason,
+          {
             ...(isMixedCartons ? { mixed_cartons: true } : {}),
             ...(hasPartialLastCarton ? { partial_last_carton: true } : {}),
-            missing_surcharge_quote: missingReason,
           },
-        };
+        );
       }
       const minFullCartons = hasPartialLastCarton
         ? Math.max(1, Math.floor(effectiveUnits / headhaul.units_per_carton))
@@ -1918,18 +1876,13 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
       if (ratCmp(declaredChargeableTotalR, minGuaranteedActualR) < 0) {
         const minKg = roundBigRat(minGuaranteedActualR.n, minGuaranteedActualR.d, 6);
         const declKg = roundBigRat(declaredChargeableTotalR.n, declaredChargeableTotalR.d, 6);
-        return {
-          amount_usd: null,
-          exact_usd_rational: null,
-          cny_derivation: null,
-          weight_conflict: true,
-          conflict_reason: `Minimum full-carton actual weight (${minFullCartons} * ${weight_per_carton_kg} kg = ${minKg} kg) exceeds supplied chargeable_kg_per_unit * order_units (${declKg} kg).`,
-          a4_applied: {
-            weight_conflict: true,
+        return conflictingHeadhaulWeight(
+          `Minimum full-carton actual weight (${minFullCartons} * ${weight_per_carton_kg} kg = ${minKg} kg) exceeds supplied chargeable_kg_per_unit * order_units (${declKg} kg).`,
+          {
             derived_actual_weight_kg_total: minKg,
             supplied_actual_weight_kg_total: declKg,
           },
-        };
+        );
       }
     }
   }
@@ -1937,32 +1890,24 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
   let volTotalR = cartonsVolTotalR;
   if (hasValidCartonCm) {
     if (isMixedCartons) {
-      return {
-        amount_usd: null,
-        exact_usd_rational: null,
-        cny_derivation: null,
-        missing_surcharge_quote: true,
-        a4_applied: {
+      return missingHeadhaulQuote(
+        'uniform_carton_cm_invalid_for_mixed_cartons',
+        {
           mixed_cartons: true,
           volumetric_dimensions_present: true,
-          missing_surcharge_quote: 'uniform_carton_cm_invalid_for_mixed_cartons',
         },
-      };
+      );
     }
     if ((cartonCountInt === null && headhaul.single_carton_verified !== true && !(effectiveUnits === 1)) || hasPartialLastCarton) {
-      return {
-        amount_usd: null,
-        exact_usd_rational: null,
-        cny_derivation: null,
-        missing_surcharge_quote: true,
-        a4_applied: {
+      return missingHeadhaulQuote(
+        hasPartialLastCarton
+          ? 'explicit_carton_count_required_for_partial_carton_volumetric_weight'
+          : 'carton_count_required_for_volumetric_weight',
+        {
           volumetric_dimensions_present: true,
           ...(hasPartialLastCarton ? { partial_last_carton: true } : {}),
-          missing_surcharge_quote: hasPartialLastCarton
-            ? 'explicit_carton_count_required_for_partial_carton_volumetric_weight'
-            : 'carton_count_required_for_volumetric_weight',
         },
-      };
+      );
     }
     const volOneR = divBigRat(
       mulBigRat(mulBigRat(toBigRat(normalizedCartonCm[0]), toBigRat(normalizedCartonCm[1])), toBigRat(normalizedCartonCm[2])),
@@ -1976,18 +1921,13 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
     !totalsConsistentWithinDecimalPrecision(kgPerUnit, unitsR, hasActualTotal ? actual_weight_kg_total : null, actualTotalR)) {
     const actualKg = roundBigRat(actualTotalR.n, actualTotalR.d, 6);
     const declKg = roundBigRat(declaredChargeableTotalR.n, declaredChargeableTotalR.d, 6);
-    return {
-      amount_usd: null,
-      exact_usd_rational: null,
-      cny_derivation: null,
-      weight_conflict: true,
-      conflict_reason: `Actual shipment weight (${actualKg} kg) exceeds supplied chargeable_kg_per_unit * order_units (${declKg} kg).`,
-      a4_applied: {
-        weight_conflict: true,
+    return conflictingHeadhaulWeight(
+      `Actual shipment weight (${actualKg} kg) exceeds supplied chargeable_kg_per_unit * order_units (${declKg} kg).`,
+      {
         derived_actual_weight_kg_total: actualKg,
         supplied_actual_weight_kg_total: declKg,
       },
-    };
+    );
   }
 
   let rawTotalKgR = actualTotalR ?? volTotalR ?? declaredChargeableTotalR;
@@ -2045,16 +1985,10 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
     headhaul.small_shipment_surcharge_exempt !== true &&
     !(finite(small_shipment_surcharge_cny_per_kg) && small_shipment_surcharge_cny_per_kg >= 0)
   ) {
-    return {
-      amount_usd: null,
-      exact_usd_rational: null,
-      cny_derivation: null,
-      missing_surcharge_quote: true,
-      a4_applied: {
-        below_50kg_small_shipment: true,
-        missing_surcharge_quote: 'small_shipment_surcharge_cny_per_kg',
-      },
-    };
+    return missingHeadhaulQuote(
+      'small_shipment_surcharge_cny_per_kg',
+      { below_50kg_small_shipment: true },
+    );
   }
   const smallShipRateR = below50kg && finite(small_shipment_surcharge_cny_per_kg) && small_shipment_surcharge_cny_per_kg > 0
     ? toBigRat(small_shipment_surcharge_cny_per_kg)
@@ -2078,16 +2012,10 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
     (finite(small_carton_surcharge_cny_per_carton) && small_carton_surcharge_cny_per_carton >= 0) ||
     (finite(small_carton_surcharge_cny_per_kg) && small_carton_surcharge_cny_per_kg >= 0);
   if (below8kgCarton && headhaul.small_carton_surcharge_exempt !== true && !hasExplicitSmallCartonRate) {
-    return {
-      amount_usd: null,
-      exact_usd_rational: null,
-      cny_derivation: null,
-      missing_surcharge_quote: true,
-      a4_applied: {
-        below_8kg_carton: true,
-        missing_surcharge_quote: 'small_carton_surcharge_cny_per_carton_or_per_kg',
-      },
-    };
+    return missingHeadhaulQuote(
+      'small_carton_surcharge_cny_per_carton_or_per_kg',
+      { below_8kg_carton: true },
+    );
   }
   if (
     below8kgCarton &&
@@ -2096,16 +2024,10 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
     small_carton_surcharge_cny_per_carton > 0 &&
     cartonCountInt === null
   ) {
-    return {
-      amount_usd: null,
-      exact_usd_rational: null,
-      cny_derivation: null,
-      missing_surcharge_quote: true,
-      a4_applied: {
-        below_8kg_carton: true,
-        missing_surcharge_quote: 'carton_count_required_for_per_carton_surcharge',
-      },
-    };
+    return missingHeadhaulQuote(
+      'carton_count_required_for_per_carton_surcharge',
+      { below_8kg_carton: true },
+    );
   }
   const smallCartonPerCartonCnyR = below8kgCarton && cartonCountInt !== null &&
     finite(small_carton_surcharge_cny_per_carton) && small_carton_surcharge_cny_per_carton > 0

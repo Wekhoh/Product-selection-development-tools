@@ -7,7 +7,6 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { Writable } from 'node:stream';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from '../business-thresholds.mjs';
 import { sha256Hex } from '../store.mjs';
 import {
@@ -37,9 +36,6 @@ import {
   buildBatchJsonl,
   parseBatchInputJsonl,
 } from '../openai/index.mjs';
-
-const CLI_DIR = dirname(fileURLToPath(import.meta.url));
-const DEFAULT_R59_PROFILE_PATH = resolve(CLI_DIR, '..', '..', 'docs', 'design', 'reference-profile.r59.draft.json');
 
 async function publishQueueOutput(stdout, json) {
   if (!(stdout instanceof Writable)) {
@@ -369,12 +365,14 @@ export async function runDailyWorkflowBatchCommand({
   store,
   dbPath,
   testHooks,
+  defaultProfilePath,
   helpers,
 }) {
   const {
     Phase2CliError,
     requireOption,
     readJsonFileSafe,
+    readScoringProfile,
     writeSingleFileSafe,
     sanitizeCliDisplayPath,
     enrichBatchAndResultFromStore,
@@ -421,17 +419,8 @@ export async function runDailyWorkflowBatchCommand({
     throw new Phase2CliError('--pending-pool 与 --include-shown 必须与 --from-store 一起使用。');
   }
 
-  const profilePath = values.profile ? resolve(values.profile) : DEFAULT_R59_PROFILE_PATH;
-  const profile = await readJsonFileSafe(profilePath, '评分配置文件');
-  if (values['profile-revision']) {
-    const rev = Number(values['profile-revision']);
-    if (!Number.isInteger(rev) || rev < 59) throw new Phase2CliError('--profile-revision 必须为 >= 59 的整数（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
-    profile.revision = rev;
-    if (profile.workflow?.scoring_and_ordering) profile.workflow.scoring_and_ordering.revision = rev;
-  }
-  if ((profile.revision ?? 59) < 59) {
-    throw new Phase2CliError('当前主线仅运行 Revision 59+（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
-  }
+  const profilePath = values.profile ? resolve(values.profile) : defaultProfilePath;
+  const profile = await readScoringProfile(profilePath, values['profile-revision']);
 
   if (hasFromStore) {
     const nowIso = store._now();
