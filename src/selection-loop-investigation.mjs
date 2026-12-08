@@ -537,6 +537,8 @@ function routeGate4Finding({ reviewed, review, claim, observed, options }) {
     options.store.runInTransaction(() => {
       journal.progress(claim, nextAction, reviewCheckpoint);
       journal.step(claim, 'Gate4', 'recalculation_required', { ref: review.reviewId, sha256: review.receiptSha });
+      options.store.db.prepare('UPDATE reservoir_items SET manual_recheck_requested=0, updated_at=? WHERE reservoir_id=?')
+        .run(options.store._now(), claim.reservoir_id);
     });
     return { claim, continueForeground: true, nextAction };
   }
