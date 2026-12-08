@@ -147,6 +147,22 @@ function readScenarioPrice(sc) {
   return null;
 }
 
+function assertPriceQuoteCoverage(prices, quoteIds, presentCells, label) {
+  const missingCells = [];
+  for (const pr of prices) {
+    for (const qid of quoteIds) {
+      if (!presentCells.has(`${pr.toFixed(2)}::${qid}`)) {
+        missingCells.push(`$${pr.toFixed(2)}×${qid}`);
+      }
+    }
+  }
+  if (missingCells.length > 0) {
+    throw new TypeError(
+      `${label} omitted Cartesian (price × quote_id) cell(s) [${missingCells.join(', ')}]; diagonal subset submissions are prohibited.`,
+    );
+  }
+}
+
 export function resolveStage1QualitativeJudgments({
   evidence = [],
   spec_verification = null,
@@ -674,18 +690,8 @@ function buildOperatingPeriods({
       }
       if (pr !== null) presentPriceQuoteCells.add(`${pr.toFixed(2)}::${qid}`);
     }
-    const missingCells = [];
-    for (const pr of distinctPrices) {
-      for (const qid of normReqQuotes) {
-        if (!presentPriceQuoteCells.has(`${pr.toFixed(2)}::${qid}`)) {
-          missingCells.push(`$${pr.toFixed(2)}×${qid}`);
-        }
-      }
-    }
-    if (strict_declared_completeness && missingCells.length > 0) {
-      throw new TypeError(
-        `buildPairedSeasonalOperatingPeriods omitted Cartesian (price × quote_id) cell(s) [${missingCells.join(', ')}]; diagonal subset submissions are prohibited.`,
-      );
+    if (strict_declared_completeness) {
+      assertPriceQuoteCoverage(distinctPrices, normReqQuotes, presentPriceQuoteCells, 'buildPairedSeasonalOperatingPeriods');
     }
   }
 
@@ -1539,19 +1545,7 @@ function enforceCandidateContainerMatrixAndDbParity(cand, {
         }
         if (pr !== null) presentCells.add(`${pr.toFixed(2)}::${qid}`);
       }
-      const missingCells = [];
-      for (const pr of reqPrices) {
-        for (const qid of requiredQuoteIds) {
-          if (!presentCells.has(`${pr.toFixed(2)}::${qid}`)) {
-            missingCells.push(`$${pr.toFixed(2)}×${qid}`);
-          }
-        }
-      }
-      if (missingCells.length > 0) {
-        throw new TypeError(
-          `Candidate "${cand.id}" (${container.container_id}) omitted Cartesian (price × quote_id) cell(s) [${missingCells.join(', ')}]; diagonal subset submissions are prohibited.`,
-        );
-      }
+      assertPriceQuoteCoverage(reqPrices, requiredQuoteIds, presentCells, `Candidate "${cand.id}" (${container.container_id})`);
     }
   }
 
@@ -1968,22 +1962,17 @@ export function ingestTrialSpecification(spec, profile, {
         const effStorWin = isPeakStor
           ? FBA_2027_COMPANION_PEAK_STORAGE_WINDOW
           : ((storWin?.from >= '2027-02-01' && storWin?.through <= '2027-09-30') ? storWin : FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW);
-        const st = lookupUnifiedStorageFee2027({
+        const storageFee = storage_window => lookupUnifiedStorageFee2027({
           pkg: officialPkg,
-          storage_window: effStorWin,
+          storage_window,
           average_inventory_days: invDays,
           is_apparel: isApparel,
           is_dangerous_goods: isDg,
         });
+        const st = storageFee(effStorWin);
         if (st.status === 'verified') {
           if (mixesOffAndPeak) {
-            const stPeak = lookupUnifiedStorageFee2027({
-              pkg: officialPkg,
-              storage_window: FBA_2027_COMPANION_PEAK_STORAGE_WINDOW,
-              average_inventory_days: invDays,
-              is_apparel: isApparel,
-              is_dangerous_goods: isDg,
-            });
+            const stPeak = storageFee(FBA_2027_COMPANION_PEAK_STORAGE_WINDOW);
             storLine.amount_usd = stPeak.status === 'verified' ? stPeak.per_unit_usd : st.per_unit_usd;
             delete ledger.pkg;
           } else {
@@ -2054,10 +2043,11 @@ export function ingestTrialSpecification(spec, profile, {
           const procLine = lines.find(l => l?.id === 'procurement');
           const effFx = rawHh.fx ?? rawHh.fx_cny_per_usd ?? ledger.fx_cny_per_usd ?? ledger.source_inputs?.fx_cny_per_usd ?? ledger.source_inputs?.fx_usdcny ?? procLine?.fx_cny_per_usd;
           const effUnits = ledger.order_units ?? procLine?.order_units ?? rawHh.order_units ?? 100;
-          const priorHhCalc = computeHeadhaulWithA4Rules(rawHh, effFx, effUnits, {
+          const headhaulOptions = {
             isR59: effectiveRev >= 59,
             steadyStateReplenishment: ledger.steady_state_replenishment,
-          });
+          };
+          const priorHhCalc = computeHeadhaulWithA4Rules(rawHh, effFx, effUnits, headhaulOptions);
           if (!priorHhCalc.weight_conflict) {
             const actualKg = Number((officialPkg.unit_weight_lb * 0.45359237).toFixed(6));
             const volKg = Number(((officialPkg.length_in * 2.54 * officialPkg.width_in * 2.54 * officialPkg.height_in * 2.54) / (rawHh.volumetric_divisor ?? 6000)).toFixed(6));
@@ -2075,10 +2065,7 @@ export function ingestTrialSpecification(spec, profile, {
               actual_weight_kg_per_unit: actualKg,
               chargeable_kg_per_unit: Math.max(priorBilledPerUnit, rawHh.chargeable_kg_per_unit ?? 0, actualKg, volKg),
             };
-            const hhCalc = computeHeadhaulWithA4Rules(updatedHh, effFx, effUnits, {
-              isR59: effectiveRev >= 59,
-              steadyStateReplenishment: ledger.steady_state_replenishment,
-            });
+            const hhCalc = computeHeadhaulWithA4Rules(updatedHh, effFx, effUnits, headhaulOptions);
             if (hhCalc.amount_usd !== null && !hhCalc.missing_surcharge_quote && !hhCalc.weight_conflict) {
               hhLine.amount_usd = hhCalc.amount_usd;
               if (hhLine.cny_derivation) hhLine.cny_derivation = updatedHh;

@@ -38,6 +38,7 @@ import { renderReport } from '../src/report.mjs';
 import {
   TINY_PNG_B64,
   runCliMem,
+  makeSeasonalCandidate,
   withTempDir as _withTempDir,
   withTempDirAsync as _withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
@@ -474,10 +475,6 @@ test('discovery metadata, promotion tracks, workflow contracts and source attrib
   assert.equal(sbRes.lead.route, 'social_cross_platform');
   assert.equal(sbRes.lead.entry_group, 'social');
 
-  // Cooldown tracking
-  const cd = store.setFormCooldown('f-social-prov', '2027-02-20', 'Wait for Q1 restock');
-  assert.equal(cd.cooldown_until, '2027-02-20');
-
   // Invalid spec_match on upsertCandidateForm throws
   assert.throws(() => store.upsertCandidateForm({
     form_id: 'f-bad-spec',
@@ -869,11 +866,6 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
     assert.equal(provLeads.filter(l => l.link_role === 'primary_discovery').length, 1);
     assert.ok(provLeads.filter(l => l.link_role === 'corroboration').length >= 3);
 
-    // Idempotent review_notes on identical evaluation replay (never duplicates!)
-    const ev0 = sProv.getEvaluationsForForm('synthetic-rack-form')[0];
-    sProv.appendEvaluationReviewNotes(ev0.evaluation_id, [{ kind: 'CALIBRATION_NOTE', reviewer: 'qa', observed_at: '2026-11-20', note: 'Idempotent check' }]);
-    sProv.appendEvaluationReviewNotes(ev0.evaluation_id, [{ kind: 'CALIBRATION_NOTE', reviewer: 'qa', observed_at: '2026-11-20', note: 'Idempotent check' }]);
-    assert.equal(JSON.parse(sProv.getEvaluationsForForm('synthetic-rack-form')[0].review_notes_json).length, 1);
     sProv.upsertRawLead({
       lead_id: 'ld-custom-rt',
       source_channel: 'ss_category_steady',
@@ -1299,37 +1291,18 @@ print('PY_SECURITY_OK')
 // precise companion-peak reasons and r58 headline/filter pending-count parity.
 // ============================================================================
 function makeAuditSeasonalCandidate(id, { allPeriodsPending = false, peakProcurementPending = false, includePeak = true } = {}) {
-  const c = structuredClone(fixture.candidates[0]);
-  c.id = id;
-  c.label = `合成分季款 ${id}`;
-  const off = structuredClone(c.economics.scenarios[0]);
-  off.id = off.cost_ledger.id = 'sc-regular';
-  off.cost_ledger.fee_context.sales = { from: '2027-02-01', through: '2027-09-30' };
-  off.cost_ledger.fee_context.storage = { from: '2027-02-01', through: '2027-09-30' };
-  off.cost_ledger.fee_context.inbound = { from: '2027-01-15', through: '2027-01-15' };
-  for (const l of off.cost_ledger.lines.filter(x => x.fee_basis)) {
-    l.fee_basis.effective_from = '2027-01-15';
-    l.fee_basis.effective_through = l.id === 'fulfillment' ? '2027-10-14' : '2027-12-31';
-  }
-  const peak = structuredClone(off);
-  peak.id = peak.cost_ledger.id = 'sc-peak';
-  peak.cost_ledger.fee_context.sales = peak.cost_ledger.fee_context.storage = { from: '2027-10-01', through: '2027-12-31' };
-  Object.assign(peak.cost_ledger.lines.find(l => l.id === 'fulfillment'), {
-    amount_usd: null, status: 'pending', fee_basis: { status: 'unavailable', version: 'Unpublished 2027 peak fulfillment' },
-  });
-  if (allPeriodsPending) {
-    for (const sc of [off, peak]) {
-      for (const lid of ['procurement', 'domestic_freight']) {
-        Object.assign(sc.cost_ledger.lines.find(l => l.id === lid), { amount_usd: null, status: 'pending' });
-      }
+  const candidate = makeSeasonalCandidate(fixture.candidates[0], id, { includePeak });
+  candidate.label = `合成分季款 ${id}`;
+  for (const period of candidate.economics.operating_periods) {
+    const lines = period.scenarios[0].cost_ledger.lines;
+    if (allPeriodsPending || (period.id === 'peak' && peakProcurementPending)) {
+      Object.assign(lines.find(line => line.id === 'procurement'), { amount_usd: null, status: 'pending' });
     }
-  } else if (peakProcurementPending) {
-    Object.assign(peak.cost_ledger.lines.find(l => l.id === 'procurement'), { amount_usd: null, status: 'pending' });
+    if (allPeriodsPending) {
+      Object.assign(lines.find(line => line.id === 'domestic_freight'), { amount_usd: null, status: 'pending' });
+    }
   }
-  const periods = [{ id: 'off_peak', label: '2027年2–9月淡季', months: [2, 3, 4, 5, 6, 7, 8, 9], scenarios: [off] }];
-  if (includePeak) periods.push({ id: 'peak', label: '2027年10–12月旺季', months: [10, 11, 12], scenarios: [peak] });
-  c.economics = { saleable_unit: c.economics.saleable_unit, operating_periods: periods };
-  return c;
+  return candidate;
 }
 
 test('Phase 3 audit: prohibition clauses never raise positive sensitive-freebie alerts and pre-quote packing lists are never marked checked', () => {

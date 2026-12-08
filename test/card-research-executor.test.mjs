@@ -10,7 +10,7 @@ import { openSelectionStore } from '../src/store.mjs';
 import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { completedInvestigation, day, deepReceipts, investigation, storeLead, synthesisOutput, taskLine } from './helpers/card-receipts.mjs';
-import { makeActivatedTestBudgetDb, runCliMem, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { configureTestBudget, makeActivatedTestBudgetDb, runCliMem, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url)));
 const tasks = ['review-judge', 'return-cause-diagnosis', 'rights-prescreen', 'factory-inquiry-1688'];
@@ -131,9 +131,7 @@ test('a pending historical rubric fences synthesis and recovers the original sin
     journal.acquire({ limit: 1, context: {} });
     storeLead(store, args.form.form_id);
     args.claim = journal.nextClaim(new Map());
-    ledger.reconcileLegacySummary({ recognized_schema: true, month_utc: day.slice(0, 7), file_sha256: '0'.repeat(64),
-      total_rows: 0, unresolved_count: 0, same_month_reserved_cents: 0 },
-    { allowSyntheticSummaryForTests: true, enable: true, hardMonthlyLimitConfirmed: true, autoRechargeOffConfirmed: true });
+    configureTestBudget(ledger);
     const attempt = ledger.reserveBillableRequest({ logicalRequestId: 'synthetic-interrupted-rubric', model: 'gpt-6.1-terra',
       endpoint: '/v1/responses', payloadSha256: '3'.repeat(64), reservedCents: 1, selectionTask: 'review-judge',
       selectionReservoirId: args.claim.reservoir_id, selectionBatchId: journal.batchId });
@@ -320,9 +318,9 @@ test('default Astra max Gate-4 submits a reproducible packet with source-bound p
   await withCard(async ({ dir, args, executor }) => {
     let recorded;
     const review = executor({}, { openaiHooks: { gate4: { enabled: true } }, testHooks: {
-      mockCodexExecutor({ readSandboxedArtifact, serviceTier, outputFilePath }) {
+      mockCodexExecutor({ cwd, serviceTier, outputFilePath }) {
         assert.equal(serviceTier, 'ultrafast');
-        const packet = JSON.parse(readSandboxedArtifact('packet.json'));
+        const packet = JSON.parse(readFileSync(join(cwd, 'packet.json'), 'utf8'));
         recorded = packet;
         writeFileSync(outputFilePath, JSON.stringify({ schema_version: packet.schema_version, review_id: packet.review_id,
           packet_sha256: packet.packet_sha256, subjects: packet.subjects.map(subject => ({
@@ -420,8 +418,8 @@ test('enabled single-product rescan runs its missing workflow and signs current 
       return Response.json({ id: 'resp_synthetic_inquiry', status: 'completed', model: 'gpt-6.1-terra',
         usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: 'message', content: [{ type: 'output_text',
           text: JSON.stringify(v2InquiryOut) }] }] });
-    } }, mockCodexExecutor({ readSandboxedArtifact, outputFilePath }) {
-      const packet = JSON.parse(readSandboxedArtifact('packet.json'));
+    } }, mockCodexExecutor({ cwd, outputFilePath }) {
+      const packet = JSON.parse(readFileSync(join(cwd, 'packet.json'), 'utf8'));
       reviews++;
       assert.match(packet.economics_sha256, /^[a-f0-9]{64}$/);
       writeFileSync(outputFilePath, JSON.stringify({ schema_version: packet.schema_version, review_id: packet.review_id,
@@ -478,8 +476,8 @@ test('selection loop runs native Terra request preparation, Gate-4 and report de
         }
         return outputs[task];
       } }, gate4: { enabled: true } },
-      testHooks: { allowTestDoubleReceipt: true, mockCodexExecutor({ readSandboxedArtifact, outputFilePath, stagedImagePaths }) {
-        const packet = JSON.parse(readSandboxedArtifact('packet.json'));
+      testHooks: { allowTestDoubleReceipt: true, mockCodexExecutor({ cwd, outputFilePath, stagedImagePaths }) {
+        const packet = JSON.parse(readFileSync(join(cwd, 'packet.json'), 'utf8'));
         assert.equal(stagedImagePaths.length, packet.attachment_sha256s.length);
         writeFileSync(outputFilePath, JSON.stringify({ schema_version: packet.schema_version, review_id: packet.review_id,
           packet_sha256: packet.packet_sha256, subjects: packet.subjects.map(subject => ({

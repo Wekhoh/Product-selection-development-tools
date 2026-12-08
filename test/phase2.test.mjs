@@ -1403,7 +1403,6 @@ test('Round-2 Codex Regressions #1, #2, #3: receipt charge extraction, CLI forma
       params: { asin: 'B9PREFAIL' },
     });
     c1.failAttemptBeforeDispatch(rPreFail.attempt_id, 'Local validation failed before dispatch');
-    assert.equal(c1.countIncrementalRequestsForForm('f-prefail-only', ['gate2_3']), 0);
     c1.close();
   });
 });
@@ -1433,61 +1432,36 @@ test('Shenzhen checkout, remainder quantities, exclusive sourcing lease, crash r
       domestic_freight_cny_total: 20,
     })), /missing required saleable-set component "part-B"/);
 
-    // Non-Shenzhen destination (上海) rejected on verified quote!
-    assert.throws(() => store.recordSourcingQuote1688({
+    const remainderQuote = {
       form_id: 'f-arr-comp',
       observed_at: '2026-11-19',
+      redacted_destination: '广东深圳',
+
+
+      goods_first_order_promotion: false,
+      freight_first_order_promotion: false,
+      sku_lines: [
+        { offer_id: 'oA', sku_id: 'part-A', component_id: 'part-A', qty_per_saleable_set: 1, pack_multiple: 60, moq_qty: 60, ordered_qty: 120, unit_price_cny: 1, regular_goods_promo_false: true },
+        { offer_id: 'oB', sku_id: 'part-B', component_id: 'part-B', qty_per_saleable_set: 1, pack_multiple: 50, moq_qty: 50, ordered_qty: 100, unit_price_cny: 1, regular_goods_promo_false: true },
+      ],
+      allow_remainder: true,
+      actual_sets: 100,
+      actual_complete_sets: 100,
+      goods_cny_total: 220,
+      domestic_freight_cny_total: 0,
+    };
+    assert.throws(() => store.recordSourcingQuote1688({
+      ...remainderQuote,
       redacted_destination: '上海',
       raw_readback_ref: 'readback:shanghai',
       ui_readback: DEFAULT_R59_UI_READBACK,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      sku_lines: [
-        { offer_id: 'oA', sku_id: 'part-A', component_id: 'part-A', qty_per_saleable_set: 1, pack_multiple: 60, moq_qty: 60, ordered_qty: 120, unit_price_cny: 1, regular_goods_promo_false: true },
-        { offer_id: 'oB', sku_id: 'part-B', component_id: 'part-B', qty_per_saleable_set: 1, pack_multiple: 50, moq_qty: 50, ordered_qty: 100, unit_price_cny: 1, regular_goods_promo_false: true },
-      ],
-      allow_remainder: true,
-      actual_sets: 100,
-      actual_complete_sets: 100,
-      goods_cny_total: 220,
-      domestic_freight_cny_total: 0,
     }), /Shenzhen/i);
+    assert.throws(() => store.recordSourcingQuote1688(remainderQuote), /readback or redacted screenshot reference/i);
 
-    // Missing readback/screenshot proof rejected on verified quote!
-    assert.throws(() => store.recordSourcingQuote1688({
-      form_id: 'f-arr-comp',
-      observed_at: '2026-11-19',
-      redacted_destination: '广东深圳',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      sku_lines: [
-        { offer_id: 'oA', sku_id: 'part-A', component_id: 'part-A', qty_per_saleable_set: 1, pack_multiple: 60, moq_qty: 60, ordered_qty: 120, unit_price_cny: 1, regular_goods_promo_false: true },
-        { offer_id: 'oB', sku_id: 'part-B', component_id: 'part-B', qty_per_saleable_set: 1, pack_multiple: 50, moq_qty: 50, ordered_qty: 100, unit_price_cny: 1, regular_goods_promo_false: true },
-      ],
-      allow_remainder: true,
-      actual_sets: 100,
-      actual_complete_sets: 100,
-      goods_cny_total: 220,
-      domestic_freight_cny_total: 0,
-    }), /readback or redacted screenshot reference/i);
-
-    // Valid allow_remainder 120/100 quote persists order_plan_json and preserves 120/100 (NOT 200/200) on cached reuse!
     const remRec = store.recordSourcingQuote1688({
-      form_id: 'f-arr-comp',
-      observed_at: '2026-11-19',
-      redacted_destination: '广东深圳',
+      ...remainderQuote,
       raw_readback_ref: 'readback:rem-120-100',
       ui_readback: DEFAULT_R59_UI_READBACK,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      sku_lines: [
-        { offer_id: 'oA', sku_id: 'part-A', component_id: 'part-A', qty_per_saleable_set: 1, pack_multiple: 60, moq_qty: 60, ordered_qty: 120, unit_price_cny: 1, regular_goods_promo_false: true },
-        { offer_id: 'oB', sku_id: 'part-B', component_id: 'part-B', qty_per_saleable_set: 1, pack_multiple: 50, moq_qty: 50, ordered_qty: 100, unit_price_cny: 1, regular_goods_promo_false: true },
-      ],
-      allow_remainder: true,
-      actual_sets: 100,
-      actual_complete_sets: 100,
-      goods_cny_total: 220,
       domestic_freight_cny_total: 20,
     });
     const storedPlan = JSON.parse(store.getQuoteById(remRec.quote.quote_id).order_plan_json);

@@ -8,7 +8,7 @@ import { readCardArtifact, resolveWorkflowImages, serializeCardArtifact } from '
 import { packSpecMatcherInputs } from '../src/openai/peer-spec-matches.mjs';
 import { SelectionRunJournal } from '../src/selection-loop-journal.mjs';
 import { OpenAiClient, buildWorkflowTaskRequest, executeIdempotentTask, openOpenAiBudgetLedger } from '../src/openai/index.mjs';
-import { loadR59Profile, makeActivatedTestBudgetDb, makePeerPngDataUri, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { configureTestBudget, loadR59Profile, makeActivatedTestBudgetDb, makePeerPngDataUri, withTempDirAsync } from './helpers/test-fixtures.mjs';
 import { deepReceipts, investigation, reviewed, storeLead } from './helpers/card-receipts.mjs';
 import { checkProperty } from './helpers/property.mjs';
 
@@ -136,10 +136,7 @@ test('monthly spend rounds realized microdollars once and keeps unresolved retri
       payloadSha256: digest.repeat(64), reservedCents: cents,
     });
     try {
-      ledger.reconcileLegacySummary({
-        recognized_schema: true, month_utc: '2026-11', file_sha256: '0'.repeat(64), total_rows: 0,
-        unresolved_count: 0, same_month_reserved_cents: 0,
-      }, { allowSyntheticSummaryForTests: true, enable: true, hardMonthlyLimitConfirmed: true, autoRechargeOffConfirmed: true });
+      configureTestBudget(ledger);
       const completed = reserve('synthetic-done', '1', 1);
       ledger.recordTerminalOutcome(completed.attempt_id, {
         status: 'completed', contentStatus: 'usable', usageCostMicros: first,

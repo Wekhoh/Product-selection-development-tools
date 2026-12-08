@@ -3,10 +3,10 @@
  *
  * Enforces:
  *  - Explicit credential loading ONLY (`credentialFile` or `apiKeyEnvVar` when `allowEnvKey: true`)
- *  - Canonical credential-to-ledger/scope binding (`sha256Hex(apiKey)`) & cross-process registry
+ *  - Origin and credential fingerprint checks for stored requests
  *  - Explicit `testMode` vs production mode (completely independent of `fetchImpl` function identity)
  *  - Strict `maxRetries = 0`, `redirect: 'error'`, and locked `baseOrigin` + credential on all HTTP calls
- *  - Atomic pre-dispatch SQLite reservation & `pending_recovery` cross-month fencing
+ *  - Atomic pre-dispatch SQLite reservation and repeat-request fencing during recovery
  *  - `POST /v1/decisions` (`gpt-6-luna` only, zero `reasoning` keys, `1..400` questions, cumulative `<= 256 KiB` `input_json`, strict ID & answer-type validation)
  *  - `POST /v1/responses` (Terra xhigh, background polling by default and optional remote DELETE)
  *  - Origin- and credential-bound `recoverPendingResponse` via `GET /v1/responses/{id}`
@@ -24,7 +24,6 @@ import {
   assertNoRawPii,
   containsRawEmail,
   containsSecretToken,
-  detectRawPii,
   redactRawEmails,
   sanitizeDiagnosticText,
 } from '../contracts.mjs';
@@ -913,27 +912,20 @@ function validateDecisionQuestions(questions) {
     let scoreMin = null;
     let scoreMax = null;
     if (q.type === 'score') {
-      if (q.min !== undefined) {
-        if (typeof q.min !== 'number' || !Number.isFinite(q.min)) {
-          throw new OpenAiValidationError(`questions[${i}].min must be a finite number.`);
+      for (const bound of ['min', 'max']) {
+        if (q[bound] !== undefined && !Number.isFinite(q[bound])) {
+          throw new OpenAiValidationError(`questions[${i}].${bound} must be a finite number.`);
         }
-        scoreMin = q.min;
       }
-      if (q.max !== undefined) {
-        if (typeof q.max !== 'number' || !Number.isFinite(q.max)) {
-          throw new OpenAiValidationError(`questions[${i}].max must be a finite number.`);
-        }
-        scoreMax = q.max;
-      }
+      scoreMin = q.min ?? null;
+      scoreMax = q.max ?? null;
       if (scoreMin !== null && scoreMax !== null && scoreMin >= scoreMax) {
         throw new OpenAiValidationError(`questions[${i}] (type="score") requires finite min < max.`);
       }
     }
 
-    const canonicalId = (typeof q.id === 'string' && q.id.trim())
-      ? q.id.trim()
-      : ((typeof q.question_id === 'string' && q.question_id.trim()) ? q.question_id.trim() : cleanAliases[0]);
-    const canonicalName = (typeof q.name === 'string' && q.name.trim()) ? q.name.trim() : canonicalId;
+    const canonicalId = cleanAliases[0];
+    const canonicalName = q.name?.trim() ?? canonicalId;
     const entry = {
       index: i,
       canonicalId,
@@ -2158,6 +2150,51 @@ function validateExternalBatchManifest(rawManifest, { endpoint, allowAstraApi, e
 // OpenAiClient Class
 // -----------------------------------------------------------------------------
 
+function holdAmbiguousPost(ledger, attempt, evidence) {
+  ledger.markPendingRecovery(attempt.attempt_id, evidence);
+  throw new OpenAiAmbiguousOutcomeError(evidence.reason, {
+    attemptId: attempt.attempt_id,
+    logicalRequestId: attempt.logical_request_id,
+    providerResponseId: evidence.providerResponseId,
+    httpStatus: evidence.httpStatus,
+    reservedCents: attempt.reserved_cents,
+  });
+}
+
+function rejectPost(ledger, attempt, evidence) {
+  ledger.recordTerminalOutcome(attempt.attempt_id, { status: 'rejected', ...evidence });
+  throw new OpenAiHttpError(evidence.diagnosticReason, {
+    httpStatus: evidence.httpStatus,
+    attemptId: attempt.attempt_id,
+    logicalRequestId: attempt.logical_request_id,
+    errorType: evidence.rawReceipt?.error?.type ?? null,
+    errorCode: evidence.rawReceipt?.error?.code ?? null,
+  });
+}
+
+function resolveTestTransport(ledger, testMode, fetchImpl, hasExplicitFetch, inheritedTestMode = false) {
+  if (typeof fetchImpl !== 'function') {
+    throw new OpenAiValidationError('fetchImpl must be a function.');
+  }
+
+  const ledgerIsTest = ledger instanceof OpenAiBudgetLedger && Boolean(ledger.isTestLedger === true || ledger.isMemoryDatabase());
+  if (testMode === false && ledgerIsTest) {
+    throw new OpenAiPolicyError(
+      'Live OpenAI HTTP calls (testMode: false) cannot use a testMode or in-memory OpenAiBudgetLedger.',
+      { code: 'TEST_LEDGER_FORBIDDEN_ON_LIVE_CLIENT', notDispatched: true },
+    );
+  }
+
+  const effectiveTestMode = testMode !== undefined ? testMode : (inheritedTestMode || ledgerIsTest);
+  if ((effectiveTestMode === true || ledgerIsTest) && (!hasExplicitFetch || fetchImpl === globalThis.fetch)) {
+    throw new OpenAiPolicyError(
+      'Test-mode OpenAiClient or testMode OpenAiBudgetLedger forbids real globalThis.fetch; supply an explicit mock fetchImpl.',
+      { code: 'TEST_MODE_FORBIDS_LIVE_NETWORK_FETCH', notDispatched: true },
+    );
+  }
+  return effectiveTestMode;
+}
+
 export class OpenAiClient {
   constructor(options = {}) {
     const {
@@ -2178,34 +2215,15 @@ export class OpenAiClient {
       nowFn = () => new Date(),
     } = options ?? {};
 
-    if (typeof fetchImpl !== 'function') {
-      throw new OpenAiValidationError('fetchImpl must be a function.');
-    }
     assertOptionalBoolean(allowInsecureLocalBaseUrl, 'allowInsecureLocalBaseUrl');
     assertOptionalBoolean(testMode, 'testMode');
     assertOptionalBoolean(allowEnvKey, 'allowEnvKey');
 
     this._hasExplicitFetchImpl = Boolean(options && Object.hasOwn(options, 'fetchImpl') && options.fetchImpl !== undefined);
     this._explicitTestMode = testMode;
-    const ledgerIsTest = ledger instanceof OpenAiBudgetLedger && Boolean(ledger.isTestLedger === true || ledger.isMemoryDatabase());
-
-    if (testMode === false && ledgerIsTest) {
-      throw new OpenAiPolicyError(
-        'Live OpenAiClient (testMode: false) cannot bind a testMode or in-memory OpenAiBudgetLedger.',
-        { code: 'TEST_LEDGER_FORBIDDEN_ON_LIVE_CLIENT', notDispatched: true },
-      );
-    }
-
-    const resolvedTestMode = testMode !== undefined ? testMode : ledgerIsTest;
-    if ((resolvedTestMode === true || ledgerIsTest) && (!this._hasExplicitFetchImpl || fetchImpl === globalThis.fetch)) {
-      throw new OpenAiPolicyError(
-        'Test-mode OpenAiClient or testMode OpenAiBudgetLedger forbids real globalThis.fetch; supply an explicit mock fetchImpl.',
-        { code: 'TEST_MODE_FORBIDS_LIVE_NETWORK_FETCH', notDispatched: true },
-      );
-    }
+    this.testMode = resolveTestTransport(ledger, testMode, fetchImpl, this._hasExplicitFetchImpl);
 
     this.allowInsecureLocalBaseUrl = allowInsecureLocalBaseUrl === true;
-    this.testMode = resolvedTestMode === true;
     this.baseUrl = normalizeBaseUrl(baseUrl, { allowInsecureLocalBaseUrl: this.allowInsecureLocalBaseUrl });
     this.baseOrigin = new URL(this.baseUrl).origin;
     this.fetchImpl = fetchImpl;
@@ -2233,42 +2251,18 @@ export class OpenAiClient {
       );
     }
 
-    assertOptionalBoolean(p.allowInsecureLocalBaseUrl, 'allowInsecureLocalBaseUrl');
-    assertOptionalBoolean(p.testMode, 'testMode');
-    assertOptionalBoolean(p.allowAstraApi, 'allowAstraApi');
-    assertOptionalBoolean(p.allowEnvKey, 'allowEnvKey');
-    assertOptionalBoolean(p.deleteAfterPersist, 'deleteAfterPersist');
-    assertOptionalBoolean(p.cleanupAfterPersist, 'cleanupAfterPersist');
-    assertOptionalBoolean(p.verify404Readback, 'verify404Readback');
-    assertOptionalBoolean(p.downloadOutput, 'downloadOutput');
-    assertOptionalBoolean(p.allowCustomTariffForTests, 'allowCustomTariffForTests');
-    assertOptionalBoolean(p.allowTestClockOverride, 'allowTestClockOverride');
-    assertOptionalBoolean(p.allowEstimatedSpeechSettlementInTests, 'allowEstimatedSpeechSettlementInTests');
-    assertOptionalBoolean(p.background, 'background');
+    for (const key of [
+      'allowInsecureLocalBaseUrl', 'testMode', 'allowAstraApi', 'allowEnvKey', 'deleteAfterPersist',
+      'cleanupAfterPersist', 'verify404Readback', 'downloadOutput', 'allowTestClockOverride', 'background',
+    ]) {
+      assertOptionalBoolean(p[key], key);
+    }
 
     const ledger = p.ledger ?? this.ledger;
     const hasExplicitFetch = (Object.hasOwn(p, 'fetchImpl') && p.fetchImpl !== undefined) || this._hasExplicitFetchImpl;
     const fetchImpl = p.fetchImpl ?? this.fetchImpl;
-    if (typeof fetchImpl !== 'function') {
-      throw new OpenAiValidationError('fetchImpl must be a function.');
-    }
-
-    const ledgerIsTest = ledger instanceof OpenAiBudgetLedger && Boolean(ledger.isTestLedger === true || ledger.isMemoryDatabase());
-    const explicitMode = p.testMode !== undefined ? p.testMode : this._explicitTestMode;
-    if (explicitMode === false && ledgerIsTest) {
-      throw new OpenAiPolicyError(
-        'Live OpenAI HTTP calls (testMode: false) cannot use a testMode or in-memory OpenAiBudgetLedger.',
-        { code: 'TEST_LEDGER_FORBIDDEN_ON_LIVE_CLIENT', notDispatched: true },
-      );
-    }
-
-    const effectiveTestMode = explicitMode !== undefined ? explicitMode : (this.testMode || ledgerIsTest);
-    if ((effectiveTestMode === true || ledgerIsTest) && (!hasExplicitFetch || fetchImpl === globalThis.fetch)) {
-      throw new OpenAiPolicyError(
-        'Test-mode OpenAiClient or testMode OpenAiBudgetLedger forbids real globalThis.fetch; supply an explicit mock fetchImpl.',
-        { code: 'TEST_MODE_FORBIDS_LIVE_NETWORK_FETCH', notDispatched: true },
-      );
-    }
+    const explicitMode = p.testMode ?? this._explicitTestMode;
+    const effectiveTestMode = resolveTestTransport(ledger, explicitMode, fetchImpl, hasExplicitFetch, this.testMode);
     const isLiveTransport = !effectiveTestMode;
 
     let baseUrl = this.baseUrl;
@@ -2292,25 +2286,12 @@ export class OpenAiClient {
       baseUrl = candidateBaseUrl;
     }
 
-    if (isLiveTransport && p.allowCustomTariffForTests === true) {
-      throw new OpenAiPolicyError(
-        'allowCustomTariffForTests is forbidden outside explicit testMode.',
-        { code: 'CUSTOM_TARIFF_FORBIDDEN_ON_LIVE' },
-      );
-    }
     if (isLiveTransport && p.allowTestClockOverride === true) {
       throw new OpenAiPolicyError(
         'allowTestClockOverride is forbidden outside explicit testMode.',
         { code: 'CLOCK_OVERRIDE_FORBIDDEN_ON_LIVE' },
       );
     }
-    if (isLiveTransport && p.allowEstimatedSpeechSettlementInTests === true) {
-      throw new OpenAiPolicyError(
-        'allowEstimatedSpeechSettlementInTests is forbidden outside explicit testMode.',
-        { code: 'ESTIMATED_SPEECH_SETTLEMENT_FORBIDDEN_ON_LIVE' },
-      );
-    }
-
     const accountScope = p.accountScope ?? p.account_scope ?? this.defaultAccountScope;
     const explicitMonthUtc = p.monthUtc ?? p.month_utc;
     const timeoutMs = p.timeoutMs ?? this.defaultTimeoutMs;
@@ -2340,11 +2321,8 @@ export class OpenAiClient {
       deleteAfterPersist: Boolean(p.deleteAfterPersist === true || p.cleanupAfterPersist === true),
       verify404Readback: p.verify404Readback,
       downloadOutput: p.downloadOutput === true,
-      allowCustomTariffForTests: !isLiveTransport && p.allowCustomTariffForTests === true,
-      allowEstimatedSpeechSettlementInTests: !isLiveTransport && p.allowEstimatedSpeechSettlementInTests === true,
       estimatedInputTokens: p.estimatedInputTokens,
       maxOutputTokens: p.maxOutputTokens,
-      ttsMicrosPer1kChars: p.ttsMicrosPer1kChars ?? null,
       attemptId: p.attemptId ?? p.attempt_id ?? null,
       logicalRequestId: p.logicalRequestId ?? p.logical_request_id ?? null,
       selectionWork: {
@@ -2656,7 +2634,7 @@ export class OpenAiClient {
 
       if (isAmbiguousHttpStatus(res.status)) {
         const reason = `Ambiguous HTTP ${res.status} on POST /v1/decisions; retaining reservation and fencing account.`;
-        ledger.markPendingRecovery(attempt.attempt_id, {
+        holdAmbiguousPost(ledger, attempt, {
           providerResponseId: providerId,
           httpStatus: res.status,
           provisionalUsage: rawErrOrTopUsage,
@@ -2667,19 +2645,11 @@ export class OpenAiClient {
           rawBodySha256: scrubbedRawSha256,
           reason,
         });
-        throw new OpenAiAmbiguousOutcomeError(reason, {
-          attemptId: attempt.attempt_id,
-          logicalRequestId: attempt.logical_request_id,
-          providerResponseId: providerId,
-          httpStatus: res.status,
-          reservedCents: attempt.reserved_cents,
-        });
       }
 
       if (res.status >= 400) {
         const errMsg = sanitizedBody?.error?.message ?? `OpenAI /v1/decisions rejected with HTTP ${res.status}.`;
-        ledger.recordTerminalOutcome(attempt.attempt_id, {
-          status: 'rejected',
+        rejectPost(ledger, attempt, {
           httpStatus: res.status,
           providerResponseId: providerId,
           usageCostMicros: provisionalMicros,
@@ -2690,29 +2660,16 @@ export class OpenAiClient {
           rawBodySha256: scrubbedRawSha256,
           diagnosticReason: errMsg,
         });
-        throw new OpenAiHttpError(errMsg, {
-          httpStatus: res.status,
-          attemptId: attempt.attempt_id,
-          logicalRequestId: attempt.logical_request_id,
-          errorType: sanitizedBody?.error?.type ?? null,
-          errorCode: sanitizedBody?.error?.code ?? null,
-        });
       }
 
       if (!okJson || !sanitizedBody || typeof sanitizedBody !== 'object') {
         const reason = 'POST /v1/decisions returned HTTP 200 with corrupt/non-JSON body.';
-        ledger.markPendingRecovery(attempt.attempt_id, {
+        holdAmbiguousPost(ledger, attempt, {
           httpStatus: res.status,
           originalBodySha256,
           rawBodyText: scrubbedRawText,
           rawBodySha256: scrubbedRawSha256,
           reason,
-        });
-        throw new OpenAiAmbiguousOutcomeError(reason, {
-          attemptId: attempt.attempt_id,
-          logicalRequestId: attempt.logical_request_id,
-          httpStatus: res.status,
-          reservedCents: attempt.reserved_cents,
         });
       }
 
@@ -2720,11 +2677,15 @@ export class OpenAiClient {
       const rawEnvelopeStatus = sanitizedBody.status !== undefined && sanitizedBody.status !== null
         ? String(sanitizedBody.status).trim()
         : 'completed';
-      if (!KNOWN_DECISION_ENVELOPE_STATUSES.has(rawEnvelopeStatus)) {
-        const reason = `POST /v1/decisions returned unrecognized envelope status "${sanitizeDiagnosticText(rawEnvelopeStatus)}"; holding in pending_recovery.`;
+      const unknownStatus = !KNOWN_DECISION_ENVELOPE_STATUSES.has(rawEnvelopeStatus);
+      if (unknownStatus || rawEnvelopeStatus === 'in_progress' || rawEnvelopeStatus === 'queued') {
+        const contentStatus = unknownStatus ? 'invalid' : null;
+        const reason = unknownStatus
+          ? `POST /v1/decisions returned unrecognized envelope status "${sanitizeDiagnosticText(rawEnvelopeStatus)}"; holding in pending_recovery.`
+          : `POST /v1/decisions returned non-terminal status "${rawEnvelopeStatus}"; holding in pending_recovery.`;
         ledger.markPendingRecovery(attempt.attempt_id, {
           providerResponseId: providerId,
-          contentStatus: 'invalid',
+          contentStatus,
           httpStatus: res.status,
           provisionalUsage: rawErrOrTopUsage,
           provisionalUsageCostMicros: provisionalMicros,
@@ -2738,40 +2699,7 @@ export class OpenAiClient {
           ok: false,
           usable: false,
           status: 'pending_recovery',
-          content_status: 'invalid',
-          attempt_id: attempt.attempt_id,
-          logical_request_id: attempt.logical_request_id,
-          provider_response_id: providerId,
-          model: sanitizedBody.model ?? 'gpt-6-luna',
-          decisions: [],
-          by_question_id: Object.create(null),
-          refusal_count: 0,
-          usage: rawErrOrTopUsage,
-          provisional_usage_cost_micros: provisionalMicros,
-          usage_cost_micros: null,
-          reserved_cents: attempt.reserved_cents,
-          raw_response: sanitizedBody,
-        };
-      }
-
-      if (rawEnvelopeStatus === 'in_progress' || rawEnvelopeStatus === 'queued') {
-        const reason = `POST /v1/decisions returned non-terminal status "${rawEnvelopeStatus}"; holding in pending_recovery.`;
-        ledger.markPendingRecovery(attempt.attempt_id, {
-          providerResponseId: providerId,
-          httpStatus: res.status,
-          provisionalUsage: rawErrOrTopUsage,
-          provisionalUsageCostMicros: provisionalMicros,
-          rawReceipt: sanitizedBody,
-          originalBodySha256,
-          rawBodyText: scrubbedRawText,
-          rawBodySha256: scrubbedRawSha256,
-          reason,
-        });
-        return {
-          ok: false,
-          usable: false,
-          status: 'pending_recovery',
-          content_status: null,
+          content_status: contentStatus,
           attempt_id: attempt.attempt_id,
           logical_request_id: attempt.logical_request_id,
           provider_response_id: providerId,
@@ -3012,7 +2940,7 @@ export class OpenAiClient {
       if (isAmbiguousHttpStatus(res.status)) {
         const provisional = this._computeProvisionalResponsesUsage(sanitizedBody, wire.model, tierInfo.ledgerTier);
         const reason = `Ambiguous HTTP ${res.status} on POST /v1/responses; retaining reservation and fencing account.`;
-        ledger.markPendingRecovery(attempt.attempt_id, {
+        holdAmbiguousPost(ledger, attempt, {
           providerResponseId,
           httpStatus: res.status,
           provisionalUsage: provisional.usage,
@@ -3022,13 +2950,6 @@ export class OpenAiClient {
           rawBodyText: scrubbedRawText,
           rawBodySha256: scrubbedRawSha256,
           reason,
-        });
-        throw new OpenAiAmbiguousOutcomeError(reason, {
-          attemptId: attempt.attempt_id,
-          logicalRequestId: attempt.logical_request_id,
-          providerResponseId,
-          httpStatus: res.status,
-          reservedCents: attempt.reserved_cents,
         });
       }
 
@@ -3057,7 +2978,7 @@ export class OpenAiClient {
           const holdMsg = errWsUsageUncertain
             ? `POST /v1/responses returned HTTP ${res.status} with unrecognized web search actions; holding until billing is verified.`
             : `POST /v1/responses returned HTTP ${res.status} with ${errWebSearchCalls} web_search call(s) and incomplete token usage; holding in pending_recovery.`;
-          ledger.markPendingRecovery(attempt.attempt_id, {
+          holdAmbiguousPost(ledger, attempt, {
             providerResponseId,
             httpStatus: res.status,
             provisionalUsage: { web_search_calls: errWebSearchCalls },
@@ -3068,16 +2989,8 @@ export class OpenAiClient {
             rawBodySha256: scrubbedRawSha256,
             reason: holdMsg,
           });
-          throw new OpenAiAmbiguousOutcomeError(holdMsg, {
-            attemptId: attempt.attempt_id,
-            logicalRequestId: attempt.logical_request_id,
-            providerResponseId,
-            httpStatus: res.status,
-            reservedCents: attempt.reserved_cents,
-          });
         }
-        ledger.recordTerminalOutcome(attempt.attempt_id, {
-          status: 'rejected',
+        rejectPost(ledger, attempt, {
           httpStatus: res.status,
           providerResponseId,
           usageCostMicros: usageMicros,
@@ -3088,29 +3001,16 @@ export class OpenAiClient {
           rawBodySha256: scrubbedRawSha256,
           diagnosticReason: errMsg,
         });
-        throw new OpenAiHttpError(errMsg, {
-          httpStatus: res.status,
-          attemptId: attempt.attempt_id,
-          logicalRequestId: attempt.logical_request_id,
-          errorType: sanitizedBody?.error?.type ?? null,
-          errorCode: sanitizedBody?.error?.code ?? null,
-        });
       }
 
       if (!okJson || !sanitizedBody || typeof sanitizedBody !== 'object') {
         const reason = 'POST /v1/responses returned HTTP 200 with corrupt/non-JSON body.';
-        ledger.markPendingRecovery(attempt.attempt_id, {
+        holdAmbiguousPost(ledger, attempt, {
           httpStatus: res.status,
           originalBodySha256,
           rawBodyText: scrubbedRawText,
           rawBodySha256: scrubbedRawSha256,
           reason,
-        });
-        throw new OpenAiAmbiguousOutcomeError(reason, {
-          attemptId: attempt.attempt_id,
-          logicalRequestId: attempt.logical_request_id,
-          httpStatus: res.status,
-          reservedCents: attempt.reserved_cents,
         });
       }
 

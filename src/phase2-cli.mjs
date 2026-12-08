@@ -44,6 +44,7 @@ import {
   WORKFLOW_RESPONSES_TASKS,
   OpenAiClient,
   assertSafeOpenAiAccountScope,
+  areSamePhysicalSqliteFile,
   assertValidMonthUtc,
   bindPatentDrawingManifest,
   build1688SearchRankingDecisionsRequests,
@@ -53,7 +54,6 @@ import {
   legacyLunaTriageId,
   workflowScope,
   fetchPublicUsDesignPatentDrawings,
-  inspectLegacyAutopilotBudget,
   openOpenAiBudgetLedger,
   parse1688SearchRankingDecisionsResponses,
   resolveCodexCommand,
@@ -108,8 +108,8 @@ const USAGE = [
   '  resume-1688     --db <sqlite-path> --login-verified --city <city> --quantity <n> --sku <sku> --validity <YYYY-MM-DD> [--form <paused-form-id>] [--as-of <YYYY-MM-DD>]',
   '  price-band         --input <listings.json> [--output <out.json>]  (无状态，执行 Gate-0 边界 + Stage-1 主流价位带去噪)',
   '  contact-sheet      --input <items.json> --output <sheet.png> [--manifest-out <out.json>] [--title <text>] [--mode auto|amazon|1688] [--cols <n>] [--rows <n>] [--offline]',
-  '  openai-status      --db <sqlite> [--legacy-budget <sqlite>] [--account-scope <scope>] [--month <YYYY-MM>]  (只读)',
-  '  openai-reconcile   --db <sqlite> [--legacy-budget <sqlite>] [--enable --confirm-auto-recharge-off --confirm-hard-limit | --disable] [--monthly-limit-cents <0..20000>] [--same-month-pending-buffer-cents <0..2000>] [--account-scope <scope>] [--attempt <id> --status <completed|failed_known|pending_recovery> --note <text> (--usage-cost-micros <n> | --posted-billed-cents <n> | --confirmed-zero-charge)]',
+  '  openai-status      --db <sqlite> [--account-scope <scope>] [--month <YYYY-MM>]  (只读)',
+  '  openai-reconcile   --db <sqlite> [--enable --confirm-auto-recharge-off --confirm-hard-limit | --disable] [--monthly-limit-cents <0..20000>] [--same-month-pending-buffer-cents <0..2000>] [--account-scope <scope>] [--attempt <id> --status <completed|failed_known|pending_recovery> --note <text> (--usage-cost-micros <n> | --posted-billed-cents <n> | --confirmed-zero-charge)]',
   '  luna-triage        --db <sqlite> --credential-file <json> --listings <listings.json> [--contact-sheet <png> ...] [--detail <low|high|auto>] --output <out.json>',
   '  luna-1688-rank     --db <sqlite> --credential-file <json> --input <offers.json> [--contact-sheet <png>] [--detail <low|high|auto>] [--max-factories <1..3>] --output <out.json>  (1688 搜索页 20-40 家源头厂排序，绝不淘汰候选品)',
   '  fetch-patent-drawings --patent <USD...> --dir <output-dir> [--output <manifest.json>]  (拉取美国外观专利全部官方附图)',
@@ -202,35 +202,6 @@ function sanitizeCliDisplayPath(rawPath) {
   return `[REDACTED_PATH]/${sanitizeDiagnosticText(basename(abs))}`;
 }
 
-function isSamePhysicalFileCli(pathA, pathB) {
-  if (!pathA || !pathB || pathA === ':memory:' || pathB === ':memory:') return false;
-  const absA = resolve(String(pathA));
-  const absB = resolve(String(pathB));
-  if (pathKey(absA) === pathKey(absB)) return true;
-
-  const resolveExistingOrParent = p => {
-    try { return realpathSync(p); }
-    catch {
-      try { return join(realpathSync(dirname(p)), basename(p)); }
-      catch { return p; }
-    }
-  };
-  const realA = resolveExistingOrParent(absA);
-  const realB = resolveExistingOrParent(absB);
-  if (pathKey(realA) === pathKey(realB)) return true;
-
-  try {
-    if (existsSync(absA) && existsSync(absB)) {
-      const stA = statSync(absA, { bigint: true });
-      const stB = statSync(absB, { bigint: true });
-      if (stA.ino !== 0n && stA.dev === stB.dev && stA.ino === stB.ino) {
-        return true;
-      }
-    }
-  } catch { /* ignore stat errors on missing paths */ }
-  return false;
-}
-
 async function preflightSingleFileDestination(outputPath, protectedPaths = []) {
   const absOut = resolve(outputPath);
   if (existsSync(absOut)) {
@@ -263,7 +234,7 @@ async function preflightSingleFileDestination(outputPath, protectedPaths = []) {
 
   for (const p of protectedPaths) {
     if (!p || p === ':memory:') continue;
-    if (isSamePhysicalFileCli(absOut, p)) {
+    if (areSamePhysicalSqliteFile(absOut, p)) {
       throw new Phase2CliError('输出路径不能覆盖输入、数据包、可执行脚本或图片文件；请选择不同的 --output 路径。');
     }
     let pKey;
@@ -500,49 +471,6 @@ async function writeReportArtifacts(outputDir, {
       `输出未完整写入（${ioCode(error)}）。已发布：${published.join('、') || '无'}；${failedReceiptWritten ? 'receipt.json 已记录失败状态' : '失败收据未能写入，请核对输出目录'}。`,
     );
   }
-}
-
-const PUBLIC_LEGACY_STATUS_LABELS = new Set([
-  'complete',
-  'completed',
-  'failed',
-  'failed_known',
-  'rejected',
-  'cancelled',
-  'in_progress',
-  'pending',
-  'pending_recovery',
-  'unknown_needs_reconciliation',
-  'error',
-  'expired',
-  'not_submitted',
-]);
-
-function sanitizePublicStatusHistogram(rawCounts) {
-  const safe = Object.create(null);
-  if (!rawCounts || typeof rawCounts !== 'object') return safe;
-  for (const [k, v] of Object.entries(rawCounts)) {
-    const count = typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
-    if (count === 0) continue;
-    const normKey = String(k).trim().toLowerCase();
-    const bucket = PUBLIC_LEGACY_STATUS_LABELS.has(normKey) ? normKey : 'unknown';
-    safe[bucket] = (safe[bucket] ?? 0) + count;
-  }
-  return safe;
-}
-
-function formatNarrowLegacySummary(leg) {
-  if (!leg || typeof leg !== 'object') return null;
-  return {
-    recognized_schema: Boolean(leg.recognized_schema),
-    month_utc: leg.month_utc,
-    total_rows: leg.total_rows,
-    status_counts: sanitizePublicStatusHistogram(leg.status_counts),
-    unresolved_count: leg.unresolved_count,
-    has_unresolved_holds: Boolean(leg.has_unresolved_holds),
-    same_month_reserved_cents: leg.same_month_reserved_cents,
-    total_reserved_cents_all_months: leg.total_reserved_cents_all_months,
-  };
 }
 
 function formatNarrowLedgerStatus(st) {
@@ -1024,8 +952,8 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
   ].filter(Boolean);
   const inputs = [credentialFile, ...dataInputs];
   const allProtectedSqlitePaths = [...new Set([...sqlitePaths(dbPath), ...sqlitePaths(budgetDbPath)])];
-  if (inputs.some(p => allProtectedSqlitePaths.some(s => isSamePhysicalFileCli(p, s))) ||
-      dataInputs.some(p => isSamePhysicalFileCli(p, credentialFile))) throw new Phase2CliError('凭据、输入与数据库需要各自独立的路径。');
+  if (inputs.some(p => allProtectedSqlitePaths.some(s => areSamePhysicalSqliteFile(p, s))) ||
+      dataInputs.some(p => areSamePhysicalSqliteFile(p, credentialFile))) throw new Phase2CliError('凭据、输入与数据库需要各自独立的路径。');
   let input = inputPath && await readJsonFileSafe(inputPath, '任务输入文件');
   if (input && (command === 'openai-task' || recoverTask)) {
     const imagePaths = new Map();
@@ -1314,7 +1242,6 @@ export async function runPhase2Cli(
           'exa-calls': { type: 'string' },
           'exa-units': { type: 'string' },
           'confirmed-zero-charge': { type: 'boolean' },
-          'legacy-budget': { type: 'string' },
           enable: { type: 'boolean' },
           gate4: { type: 'boolean' },
           disable: { type: 'boolean' },
@@ -2070,7 +1997,6 @@ export async function runPhase2Cli(
       const monthUtc = assertValidMonthUtc(
         values.month ? values.month.trim() : currentMonthUtc(),
       );
-      const legacyPath = values['legacy-budget'] ? resolve(values['legacy-budget']) : null;
       const testLedgerOpts = testHooks?.testLedgerOptions && typeof testHooks.testLedgerOptions === 'object'
         ? testHooks.testLedgerOptions
         : {};
@@ -2081,15 +2007,11 @@ export async function runPhase2Cli(
         const ledger = openOpenAiBudgetLedger(budgetDbPath, { readOnly: true, ...testLedgerOpts });
         try {
           const status = ledger.getStatus({ accountScope, monthUtc });
-          const legacySummary = legacyPath
-            ? inspectLegacyAutopilotBudget(legacyPath, { monthUtc })
-            : null;
           streams.stdout.write(`${JSON.stringify({
             ok: true,
             command,
             private_receipt_ref: `sqlite:${sanitizeCliDisplayPath(budgetDbPath)}#scope:${accountScope}`,
             status: formatNarrowLedgerStatus(status),
-            ...(legacySummary ? { legacy_budget: formatNarrowLegacySummary(legacySummary) } : {}),
           }, null, 2)}\n`);
           return 0;
         } finally {
@@ -2101,11 +2023,6 @@ export async function runPhase2Cli(
         if (values.enable === true && values.disable === true) {
           throw new Phase2CliError('--enable 与 --disable 不能同时传入。');
         }
-        // P0-11: Physical file-identity collision check (resolving junctions, symlinks, and hard links) BEFORE writable open!
-        if (legacyPath && budgetDbPath !== ':memory:' && isSamePhysicalFileCli(legacyPath, budgetDbPath)) {
-          throw new Phase2CliError('--legacy-budget 不能与目标可写 --db 指向同一物理数据库文件（含软硬链接/目录联接）。');
-        }
-
         const enableFlag = values.enable === true ? true : (values.disable === true ? false : undefined);
         const confirmAutoRechargeOff = values['confirm-auto-recharge-off'] === true ? true : undefined;
         const confirmHardLimit = values['confirm-hard-limit'] === true ? true : undefined;
@@ -2131,7 +2048,6 @@ export async function runPhase2Cli(
         }
 
         const hasPolicyAction = Boolean(
-          legacyPath ||
           enableFlag !== undefined ||
           confirmAutoRechargeOff !== undefined ||
           confirmHardLimit !== undefined ||
@@ -2140,85 +2056,50 @@ export async function runPhase2Cli(
         );
         if (!hasPolicyAction && !attemptId) {
           throw new Phase2CliError(
-            'openai-reconcile 需要提供 --legacy-budget、策略开关（--enable / --disable / --monthly-limit-cents）或请求核销参数（--attempt --status --note）。',
+            'openai-reconcile 需要提供策略开关（--enable / --disable / --monthly-limit-cents）或请求核销参数（--attempt --status --note）。',
           );
         }
-
-        // Inspect legacy DB BEFORE opening target DB writable so unrecognized/missing legacy DB never creates/mutates target DB!
-        const legacySummary = legacyPath
-          ? inspectLegacyAutopilotBudget(legacyPath, { monthUtc })
-          : null;
 
         const ledger = openOpenAiBudgetLedger(budgetDbPath, { readOnly: false, ...testLedgerOpts });
         try {
           let reconciledAttempt = null;
-          const hasLegacyHolds = Boolean(
-            legacySummary && (legacySummary.unresolved_count > 0 || legacySummary.has_unresolved_holds === true),
-          );
-
-          if (hasLegacyHolds) {
-            // P0-09: Persist discovered legacy hold & durably revoke enabled/legacy_reconciled BEFORE any unrelated attempt validation can exit!
-            ledger.reconcileLegacySummary(legacySummary, {
-              accountScope,
-              enable: enableFlag,
-              autoRechargeOffConfirmed: confirmAutoRechargeOff,
-              hardMonthlyLimitConfirmed: confirmHardLimit,
-              monthlyLimitCents,
-              sameMonthPendingBufferCents,
-              note: !attemptId ? (noteText ?? null) : null,
-            });
-          } else {
-            // P1-05: Validate attempt ownership and execute combined policy + attempt mutation atomically in ONE transaction!
-            ledger._withImmediateTx(() => {
-              if (attemptId) {
-                const existingAttempt = typeof ledger.getAttemptById === 'function'
-                  ? ledger.getAttemptById(attemptId)
-                  : ledger.getAttempt(attemptId);
-                if (!existingAttempt) {
-                  throw new Phase2CliError(`未找到待核销请求记录 "${sanitizeDiagnosticText(attemptId)}"。`);
-                }
-                if (existingAttempt.account_scope !== accountScope) {
-                  throw new Phase2CliError(
-                    `请求 "${sanitizeDiagnosticText(attemptId)}" 归属作用域 "${sanitizeDiagnosticText(existingAttempt.account_scope)}"，与所选 --account-scope "${sanitizeDiagnosticText(accountScope)}" 不一致。`,
-                  );
-                }
+          ledger._withImmediateTx(() => {
+            if (attemptId) {
+              const existingAttempt = ledger.getAttemptById(attemptId);
+              if (!existingAttempt) {
+                throw new Phase2CliError(`未找到待核销请求记录 "${sanitizeDiagnosticText(attemptId)}"。`);
               }
-
-              if (legacySummary) {
-                ledger.reconcileLegacySummary(legacySummary, {
-                  accountScope,
-                  enable: enableFlag,
-                  autoRechargeOffConfirmed: confirmAutoRechargeOff,
-                  hardMonthlyLimitConfirmed: confirmHardLimit,
-                  monthlyLimitCents,
-                  sameMonthPendingBufferCents,
-                      note: !attemptId ? (noteText ?? null) : null,
-                });
-              } else if (hasPolicyAction) {
-                ledger.configurePolicy({
-                  accountScope,
-                  enabled: enableFlag,
-                  autoRechargeOffConfirmed: confirmAutoRechargeOff,
-                  hardMonthlyLimitConfirmed: confirmHardLimit,
-                  monthlyLimitCents,
-                  sameMonthPendingBufferCents,
-                      note: !attemptId ? noteText : undefined,
-                });
+              if (existingAttempt.account_scope !== accountScope) {
+                throw new Phase2CliError(
+                  `请求 "${sanitizeDiagnosticText(attemptId)}" 归属作用域 "${sanitizeDiagnosticText(existingAttempt.account_scope)}"，与所选 --account-scope "${sanitizeDiagnosticText(accountScope)}" 不一致。`,
+                );
               }
+            }
 
-              if (attemptId) {
-                reconciledAttempt = ledger.reconcileAttempt(attemptId, {
-                  accountScope,
-                  status: targetStatus,
-                  note: reqNote,
-                  confirmedZeroCharge: values['confirmed-zero-charge'] === true,
-                  usageCostMicros,
-                  postedBilledCents,
-                  providerResponseId: values['provider-response-id'] ? values['provider-response-id'].trim() : undefined,
-                });
-              }
-            });
-          }
+            if (hasPolicyAction) {
+              ledger.configurePolicy({
+                accountScope,
+                enabled: enableFlag,
+                autoRechargeOffConfirmed: confirmAutoRechargeOff,
+                hardMonthlyLimitConfirmed: confirmHardLimit,
+                monthlyLimitCents,
+                sameMonthPendingBufferCents,
+                note: !attemptId ? noteText : undefined,
+              });
+            }
+
+            if (attemptId) {
+              reconciledAttempt = ledger.reconcileAttempt(attemptId, {
+                accountScope,
+                status: targetStatus,
+                note: reqNote,
+                confirmedZeroCharge: values['confirmed-zero-charge'] === true,
+                usageCostMicros,
+                postedBilledCents,
+                providerResponseId: values['provider-response-id'] ? values['provider-response-id'].trim() : undefined,
+              });
+            }
+          });
 
           // P1-20: Project ENTIRE CLI response onto narrow operator fields + private receipt reference (omitting source fingerprints, unrelated row IDs, and raw receipts).
           const narrowAttemptSummary = reconciledAttempt
@@ -2245,7 +2126,6 @@ export async function runPhase2Cli(
             ok: true,
             command,
             private_receipt_ref: `sqlite:${sanitizeCliDisplayPath(budgetDbPath)}#scope:${accountScope}`,
-            ...(legacySummary ? { legacy_budget: formatNarrowLegacySummary(legacySummary) } : {}),
             ...(narrowAttemptSummary ? { reconciled_attempt: narrowAttemptSummary } : {}),
             status: formatNarrowLedgerStatus(ledger.getStatus({ accountScope, monthUtc })),
           }, null, 2)}\n`);

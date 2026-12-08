@@ -15,7 +15,7 @@ import { renderReport } from '../src/report.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
 import { specificationSha256 } from '../src/candidate-specification.mjs';
 import { buildEvergreen2027OffPeakEconomics } from '../src/raw-ingest.mjs';
-import {
+import { configureTestBudget,
   DEFAULT_R59_UI_READBACK,
   TINY_PNG_B64,
   REPO_ROOT,
@@ -2267,29 +2267,9 @@ test('Step 3.3: openai-recover & openai-batch-poll CLI commands recover GET /v1/
     const apiKey = 'sk-proj-Step3SyntheticTestKey0123456789ABCDEF';
     writeFileSync(credPath, JSON.stringify({ api_key: apiKey }));
 
-    const ledgerOpts = { testMode: true, canonicalRegistryPath: join(dir, 'mock-registry.sqlite') };
+    const ledgerOpts = { testMode: true };
     const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
-    ledger.reconcileLegacySummary(
-      {
-        recognized_schema: true,
-        file_sha256: '0'.repeat(64),
-        month_utc: new Date().toISOString().slice(0, 7),
-        total_rows: 0,
-        status_counts: {},
-        unresolved_count: 0,
-        blocking_reasons: [],
-        has_unresolved_holds: false,
-        same_month_reserved_cents: 0,
-      },
-      {
-        accountScope: 'openai-default',
-        allowSyntheticSummaryForTests: true,
-        enable: true,
-        monthlyLimitCents: 20_000,
-        autoRechargeOffConfirmed: true,
-        hardMonthlyLimitConfirmed: true,
-      },
-    );
+    configureTestBudget(ledger);
     const dropClient = new OpenAiClient({
       ledger,
       credentialFile: credPath,

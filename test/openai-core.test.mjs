@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { openSelectionStore, sha256Hex } from '../src/store.mjs';
+import { sha256Hex } from '../src/store.mjs';
 import { containsSecretToken, sanitizeDiagnosticText } from '../src/contracts.mjs';
 import * as openaiIndex from '../src/openai/index.mjs';
 import * as openaiClientMod from '../src/openai/client.mjs';
@@ -21,14 +21,9 @@ import {
   safeMicrosToNumber,
 } from '../src/openai/pricing.mjs';
 import {
-  MAX_MONTHLY_LIMIT_CENTS,
   OpenAiBudgetError,
   OpenAiBudgetLedger,
   openOpenAiBudgetLedger,
-  areSamePhysicalSqliteFile,
-  extractMonthPrefix,
-  inspectLegacyAutopilotBudget,
-  reconcileLegacyBudgetIntoStore,
 } from '../src/openai/budget-ledger.mjs';
 import {
   OpenAiAmbiguousOutcomeError,
@@ -38,7 +33,7 @@ import {
   loadOpenAiApiKey,
   parseBatchOutputJsonl,
 } from '../src/openai/client.mjs';
-import { makeJsonResponse, reconcileEmptyTestBudget, syntheticOpenAiEnv, withTempDirAsync as _withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { makeJsonResponse, configureTestBudget, syntheticOpenAiEnv, withTempDirAsync as _withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const SYNTHETIC_API_KEY = ['s' + 'k', 'proj', 'unitTestMockCredential000001'].join('-');
 const SYNTHETIC_CUSTOM_SECRET = ['custom', 'opaque', 'secret', 'token987654'].join('_');
@@ -64,31 +59,6 @@ test('batch wire carries the original specification photo while the persisted va
   assert.deepEqual(persisted.input.evidence_refs, ['catalog-image']);
 });
 
-test('legacy inspection recognizes an intact zero-use provider cancellation without clearing unverified rows', async () => {
-  await withTempDirAsync(async directory => {
-    const path = join(directory, 'budget.sqlite3');
-    const source = new DatabaseSync(path);
-    source.exec(`CREATE TABLE requests (
-      request_id TEXT, status TEXT, month_utc TEXT, reserved_cents INTEGER, provider_response_id TEXT,
-      raw_receipt_json TEXT, raw_receipt_sha256 TEXT, background_usage_floor_micros INTEGER
-    )`);
-    const insert = source.prepare('INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-    for (const [id, status, receiptId, floor] of [
-      ['good', 'pending_recovery', 'good', 0],
-      ['mismatch', 'cancelled', 'other', 0],
-      ['used', 'cancelled', 'used', 10_000],
-    ]) {
-      const raw = JSON.stringify({ id: 'resp_' + receiptId, status: 'cancelled', usage: null, output: [] });
-      insert.run(id, status, '2026-11', 0, 'resp_' + id, raw, sha256Hex(raw), floor);
-    }
-    source.close();
-    const original = sha256Hex(readFileSync(path));
-    const summary = inspectLegacyAutopilotBudget(path, { monthUtc: '2026-11' });
-    assert.equal(summary.unresolved_count, 2);
-    assert.equal(sha256Hex(readFileSync(path)), original);
-  });
-});
-
 function createActivatedMemoryLedger({
   accountScope = 'openai-default',
   monthUtc = '2026-11',
@@ -99,7 +69,7 @@ function createActivatedMemoryLedger({
   const ledger = new OpenAiBudgetLedger(':memory:', {
     nowFn: nowFn ?? (() => new Date(`${monthUtc}-15T12:00:00Z`)),
   });
-  reconcileEmptyTestBudget(ledger, monthUtc, { carryoverCents, accountScope, monthlyLimitCents });
+  configureTestBudget(ledger, { monthUtc, carryoverCents, accountScope, monthlyLimitCents });
   return ledger;
 }
 
@@ -307,151 +277,40 @@ test('pricing.mjs & client.mjs: gpt-6.2-astra and gpt-6-astra are hard-blocked o
   ledger.close();
 });
 
-test('budget-ledger.mjs: strictly read-only inspection (immutable + private WAL snapshot), collision guards, $200 ceiling, and fail-closed revocation', async () => {
-  await withTempDirAsync(async dir => {
-    const missingDir = join(dir, 'nested-missing');
-    const missingDb = join(missingDir, 'budget.sqlite3');
-    assert.throws(
-      () => inspectLegacyAutopilotBudget(missingDb, { monthUtc: '2026-11' }),
-      err => err instanceof OpenAiBudgetError && err.code === 'LEGACY_DB_UNREADABLE',
-    );
-    assert.equal(existsSync(missingDir), false);
+test('persisted monthly carryover and realized spend exhaust the configured cap', () => {
+  const writableLedger = createActivatedMemoryLedger({ carryoverCents: 200, monthlyLimitCents: 250 });
+  try {
+    const novSummary = writableLedger.getMonthlySummary({ monthUtc: '2026-11' });
+    assert.equal(novSummary.legacy_carryover_cents, 200);
+    assert.equal(novSummary.remaining_cents, 50);
 
-    const emptyDbPath = join(dir, 'empty-unrelated.sqlite3');
-    const emptyDb = new DatabaseSync(emptyDbPath);
-    emptyDb.exec('CREATE TABLE ledger_attempts (attempt_id TEXT PRIMARY KEY, status TEXT, cost_units INTEGER);');
-    emptyDb.close();
-    assert.throws(
-      () => inspectLegacyAutopilotBudget(emptyDbPath, { monthUtc: '2026-11' }),
-      err => err instanceof OpenAiBudgetError && err.code === 'UNRECOGNIZED_LEGACY_BUDGET_SCHEMA' && err.not_dispatched === true,
-    );
-
-    const subDir = join(dir, 'legacy autopilot dir');
-    mkdirSync(subDir, { recursive: true });
-    const cleanLegacyPath = join(subDir, 'budget.sqlite3');
-
-    const setupClean = new DatabaseSync(cleanLegacyPath);
-    try {
-      setupClean.exec(`
-        PRAGMA journal_mode = WAL;
-        CREATE TABLE reservations (
-          request_id TEXT PRIMARY KEY,
-          status TEXT NOT NULL,
-          reserved_cents INTEGER NOT NULL,
-          confirmed_zero_charge INTEGER NOT NULL DEFAULT 0,
-          created_at TEXT NOT NULL
-        );
-        CREATE TABLE operation_locks (
-          lock_name TEXT PRIMARY KEY,
-          is_locked INTEGER NOT NULL,
-          released_at TEXT
-        );
-      `);
-      const ins = setupClean.prepare('INSERT INTO reservations VALUES (?, ?, ?, ?, ?)');
-      ins.run('leg-oct-tz', 'completed', 45, 0, '2026-11-01T00:30:00+02:00');
-      ins.run('leg-nov-1', 'completed', 120, 0, '2026-11-04T09:00:00Z');
-      ins.run('leg-nov-2', 'settled', 80, 0, '2026-11-12 14:30:00');
-      ins.run('leg-nov-3', 'released', 30, 1, '2026-11-13T08:00:00Z');
-      setupClean.prepare('INSERT INTO operation_locks VALUES (?, ?, ?)').run('global', 0, '2026-11-12T14:31:00Z');
-    } finally {
-      setupClean.close();
-    }
-
-    assert.equal(extractMonthPrefix('2026-11-01T00:30:00+02:00'), '2026-10');
-    assert.equal(extractMonthPrefix('2026-10-31T23:30:00-02:00'), '2026-11');
-    assert.equal(extractMonthPrefix('2026-02-31'), null);
-
-    const filesBefore = readdirSync(subDir).sort();
-    const bytesBefore = readFileSync(cleanLegacyPath);
-    const shaBefore = sha256Hex(bytesBefore);
-
-    const summary = inspectLegacyAutopilotBudget(cleanLegacyPath, { monthUtc: '2026-11' });
-    assert.equal(sha256Hex(readFileSync(cleanLegacyPath)), shaBefore);
-    assert.deepEqual(readdirSync(subDir).sort(), filesBefore);
-    assert.equal(summary.same_month_reserved_cents, 200);
-
-    assert.throws(
-      () => reconcileLegacyBudgetIntoStore(cleanLegacyPath, cleanLegacyPath, {
-        enable: true,
-        autoRechargeOffConfirmed: true,
-        hardMonthlyLimitConfirmed: true,
-      }),
-      err => err instanceof OpenAiBudgetError && err.code === 'LEGACY_SOURCE_DESTINATION_COLLISION',
-    );
-
-    const junctionDir = join(dir, 'junction-alias');
-    symlinkSync(subDir, junctionDir, process.platform === 'win32' ? 'junction' : 'dir');
-    const junctionDbPath = join(junctionDir, 'budget.sqlite3');
-    assert.throws(
-      () => reconcileLegacyBudgetIntoStore(junctionDbPath, cleanLegacyPath),
-      err => err instanceof OpenAiBudgetError && err.code === 'LEGACY_SOURCE_DESTINATION_COLLISION',
-    );
-
-    const sharedDbPath = join(dir, 'selection.sqlite');
-    const selStore = openSelectionStore(sharedDbPath);
-    selStore.close();
-
-    assert.equal(MAX_MONTHLY_LIMIT_CENTS, 20_000);
-    assert.throws(
-      () => reconcileLegacyBudgetIntoStore(sharedDbPath, summary, {
-        accountScope: 'openai-default',
-        enable: true,
-        monthlyLimitCents: 20_001,
-        autoRechargeOffConfirmed: true,
-        hardMonthlyLimitConfirmed: true,
-      }),
-      err => err instanceof OpenAiPolicyError && err.code === 'MONTHLY_LIMIT_EXCEEDS_CEILING',
-    );
-
-    const reconciledPolicy = reconcileLegacyBudgetIntoStore(sharedDbPath, summary, {
-      accountScope: 'openai-default',
-      enable: true,
-      monthlyLimitCents: 250,
-      autoRechargeOffConfirmed: true,
-      hardMonthlyLimitConfirmed: true,
+    // Accumulate 50c realized spend -> hits 250c monthly limit -> next call blocked with MONTHLY_BUDGET_EXCEEDED
+    const att = writableLedger.reserveBillableRequest({
+      logicalRequestId: 'spend-50c-req',
+      endpoint: '/v1/responses',
+      model: 'gpt-6.1-terra',
+      payloadSha256: 'a'.repeat(64),
+      reservedCents: 0,
     });
-    assert.equal(reconciledPolicy.enabled, true);
-
-    const octSummary = inspectLegacyAutopilotBudget(cleanLegacyPath, { monthUtc: '2026-10' });
-    reconcileLegacyBudgetIntoStore(sharedDbPath, octSummary, { accountScope: 'openai-default' });
-
-    const writableLedger = new OpenAiBudgetLedger(sharedDbPath, {
-      testMode: true,
-      nowFn: () => new Date('2026-11-21T12:00:00Z'),
+    writableLedger.recordTerminalOutcome(att.attempt_id, {
+      status: 'completed',
+      usageCostMicros: 500_000,
+      rawReceipt: { status: 'completed' },
     });
-    try {
-      const novSummary = writableLedger.getMonthlySummary({ monthUtc: '2026-11' });
-      assert.equal(novSummary.legacy_carryover_cents, 200);
-      assert.equal(novSummary.remaining_cents, 50);
-
-      // Accumulate 50c realized spend -> hits 250c monthly limit -> next call blocked with MONTHLY_BUDGET_EXCEEDED
-      const att = writableLedger.reserveBillableRequest({
-        logicalRequestId: 'spend-50c-req',
+    assert.equal(writableLedger.getMonthlySummary({ monthUtc: '2026-11' }).remaining_cents, 0);
+    assert.throws(
+      () => writableLedger.reserveBillableRequest({
+        logicalRequestId: 'over-limit-req',
         endpoint: '/v1/responses',
         model: 'gpt-6.1-terra',
-        payloadSha256: 'a'.repeat(64),
+        payloadSha256: 'b'.repeat(64),
         reservedCents: 0,
-      });
-      writableLedger.recordTerminalOutcome(att.attempt_id, {
-        status: 'completed',
-        usageCostMicros: 500_000,
-        rawReceipt: { status: 'completed' },
-      });
-      assert.equal(writableLedger.getMonthlySummary({ monthUtc: '2026-11' }).remaining_cents, 0);
-      assert.throws(
-        () => writableLedger.reserveBillableRequest({
-          logicalRequestId: 'over-limit-req',
-          endpoint: '/v1/responses',
-          model: 'gpt-6.1-terra',
-          payloadSha256: 'b'.repeat(64),
-          reservedCents: 0,
-        }),
-        err => err instanceof OpenAiBudgetError && err.code === 'MONTHLY_BUDGET_EXCEEDED',
-      );
-    } finally {
-      writableLedger.close();
-    }
-  });
+      }),
+      err => err instanceof OpenAiBudgetError && err.code === 'MONTHLY_BUDGET_EXCEEDED',
+    );
+  } finally {
+    writableLedger.close();
+  }
 });
 
 test('budget-ledger.mjs: cross-month timeout auto-archiving (no lockout), UTC clock lock, credential binding, and outer-tx rejection', async () => {
@@ -1214,91 +1073,12 @@ test('Live-API parity: /v1/decisions accepts answers[] with array probabilities,
   }
 });
 
-test('budget-ledger reopens with its reconciled source, monthly limit and paid-model policy', async () => {
-  await withTempDirAsync(async dir => {
-    const legacyPath = join(dir, 'legacy-budget.sqlite3');
-    const legacyAltPath = join(dir, 'legacy-alt.sqlite3');
-    for (const lp of [legacyPath, legacyAltPath]) {
-      const db = new DatabaseSync(lp);
-      db.exec(`
-        CREATE TABLE reservations (
-          request_id TEXT PRIMARY KEY,
-          status TEXT NOT NULL,
-          reserved_cents INTEGER NOT NULL,
-          confirmed_zero_charge INTEGER NOT NULL DEFAULT 0,
-          created_at TEXT NOT NULL
-        );
-      `);
-      db.close();
-    }
-
-    const ledgerPath = join(dir, 'selection.sqlite');
-    const ledger = openOpenAiBudgetLedger(ledgerPath, { testMode: true });
-    try {
-      const monthUtc = new Date().toISOString().slice(0, 7);
-      const summary = inspectLegacyAutopilotBudget(legacyPath, { monthUtc });
-      ledger.reconcileLegacySummary(summary, {
-        accountScope: 'openai-default',
-        enable: true,
-        monthlyLimitCents: 20_000,
-        autoRechargeOffConfirmed: true,
-        hardMonthlyLimitConfirmed: true,
-      });
-
-      const reopened = openOpenAiBudgetLedger(ledgerPath, { testMode: true });
-      try {
-        const freshSummary = inspectLegacyAutopilotBudget(legacyPath, { monthUtc });
-        reopened.reconcileLegacySummary(freshSummary, { accountScope: 'openai-default' });
-        const pol = reopened.getPolicy('openai-default');
-        assert.equal(pol.monthly_limit_cents, 20_000);
-        assert.equal(pol.legacy_reconciled, true);
-
-        const altSummary = inspectLegacyAutopilotBudget(legacyAltPath, { monthUtc });
-        assert.throws(
-          () => reopened.reconcileLegacySummary(altSummary, { accountScope: 'openai-default' }),
-          err => err instanceof OpenAiBudgetError && err.code === 'LEGACY_SOURCE_MISMATCH',
-        );
-      } finally {
-        reopened.close();
-      }
-
-      const client = new OpenAiClient({
-        ledger,
-        testMode: true,
-        ...syntheticOpenAiEnv('BATCH_A3_KEY', SYNTHETIC_API_KEY),
-        fetchImpl: async () => makeJsonResponse(200, {}),
-      });
-      await assert.rejects(
-        () => client.createResponse({ model: 'gpt-6.2-astra', input: 'blocked' }),
-        err => err instanceof OpenAiPolicyError && err.code === 'ASTRA_API_BLOCKED',
-      );
-    } finally {
-      ledger.close();
-    }
-  });
-});
-
 test('R3 closure (openai-core): M2 enriched GET usage + two-GET DELETE recovery and Basic/Cookie/escaped-JSON diagnostic scrubbing', async () => {
   await withTempDirAsync(async dir => {
     const clock = () => new Date('2026-11-25T02:00:00Z');
-    const emptyBaseline = {
-      recognized_schema: true,
-      month_utc: '2026-11',
-      file_sha256: 'c'.repeat(64),
-      total_rows: 0,
-      unresolved_count: 0,
-      same_month_reserved_cents: 0,
-    };
-    const recoveryPolicy = {
-      allowSyntheticSummaryForTests: true,
-      enable: true,
-      hardMonthlyLimitConfirmed: true,
-      autoRechargeOffConfirmed: true,
-      monthlyLimitCents: 3,
-    };
     const ledger = new OpenAiBudgetLedger(':memory:', { nowFn: clock, testMode: true });
     try {
-      ledger.reconcileLegacySummary(emptyBaseline, recoveryPolicy);
+      configureTestBudget(ledger, { monthlyLimitCents: 3 });
       let deleted = false;
       const client = new OpenAiClient({
         ledger,
@@ -1335,7 +1115,7 @@ test('R3 closure (openai-core): M2 enriched GET usage + two-GET DELETE recovery 
     const ledgerDb = join(dir, 'two-get.sqlite');
     const ledger2 = new OpenAiBudgetLedger(ledgerDb, { nowFn: clock, testMode: true });
     try {
-      ledger2.reconcileLegacySummary(emptyBaseline, recoveryPolicy);
+      configureTestBudget(ledger2, { monthlyLimitCents: 3 });
       let getCount = 0;
       let deleted2 = false;
       const client2 = new OpenAiClient({
@@ -1430,14 +1210,10 @@ test('OpenAI bloat removal, home-dir lock absence, non-blocking DELETE cleanup, 
       ledger.close();
     }
 
-    const curMonth = new Date().toISOString().slice(0, 7);
     const m2Fp = 'd'.repeat(64);
     const m2Ledger = openOpenAiBudgetLedger(':memory:', { testMode: true });
     try {
-      m2Ledger.reconcileLegacySummary(
-        { recognized_schema: true, month_utc: curMonth, file_sha256: 'b'.repeat(64), total_rows: 0, unresolved_count: 0, same_month_reserved_cents: 0 },
-        { allowSyntheticSummaryForTests: true, enable: true, hardMonthlyLimitConfirmed: true, autoRechargeOffConfirmed: true },
-      );
+      configureTestBudget(m2Ledger);
       const m2Adm = m2Ledger.reserveBillableRequest({
         logicalRequestId: 'm2-deadlock-check',
         endpoint: '/v1/responses',
@@ -1487,10 +1263,7 @@ test('OpenAI bloat removal, home-dir lock absence, non-blocking DELETE cleanup, 
     let fakeNowIso = '2026-11-30T23:59:58.000Z';
     const rollLedger = openOpenAiBudgetLedger(':memory:', { testMode: true, nowFn: () => new Date(fakeNowIso) });
     try {
-      rollLedger.reconcileLegacySummary(
-        { recognized_schema: true, month_utc: '2026-11', file_sha256: 'e'.repeat(64), total_rows: 0, unresolved_count: 0, same_month_reserved_cents: 0 },
-        { allowSyntheticSummaryForTests: true, enable: true, hardMonthlyLimitConfirmed: true, autoRechargeOffConfirmed: true },
-      );
+      configureTestBudget(rollLedger);
       const rollAtt1 = rollLedger.reserveBillableRequest({
         logicalRequestId: 'roll-req-1', endpoint: '/v1/responses', model: 'gpt-6.1-terra', reservedCents: 5, payloadSha256: '1'.repeat(64),
       });

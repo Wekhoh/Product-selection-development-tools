@@ -235,9 +235,9 @@ test('Gate-4 keeps a comparable peer only when the sole dimension conflict is it
         const result = await runSelectionAgentLoop({ store, profile: loadR59Profile(), batchId: id, asOfDate: day, limit: 1, maxWaves: 0,
           specBaseDir: dir, receiptStoreDir: dir, reportDir: join(dir, id), manifest: { investigations: { [id]: entry } },
           openaiHooks: { gate4: { enabled: true } }, testHooks: { allowTestDoubleReceipt: true,
-            mockCodexExecutor({ readSandboxedArtifact, outputFilePath }) {
+            mockCodexExecutor({ cwd, outputFilePath }) {
               calls++;
-              const packet = JSON.parse(readSandboxedArtifact('packet.json'));
+              const packet = JSON.parse(readFileSync(join(cwd, 'packet.json'), 'utf8'));
               const peer = packet.subjects[0].subject_id;
               const sku = packet.evidence.find(row => row.source_ref.startsWith('1688 screenshot'));
               assert.equal(sku.evidence_id, 'source-2');

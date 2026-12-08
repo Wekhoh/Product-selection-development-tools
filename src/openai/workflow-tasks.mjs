@@ -20,9 +20,6 @@ import {
   DiscoveryWavePlanner,
   MainPurchaseEntrySelector,
   ReservoirCurator,
-  upcastDiscoveryWavePlannerV1ToV2,
-  upcastMainPurchaseEntryV1ToV2,
-  upcastReservoirCuratorV1ToV2,
 } from './selection-agent-tasks.mjs';
 import { workflowScope } from './idempotent-executor.mjs';
 import { bindNativeReviewVariant } from '../provider-guards.mjs';
@@ -88,7 +85,6 @@ import {
   resolvePackageCompressionTriggered,
   buildFactoryInquiryChecklistRequest,
   parseFactoryInquiryChecklistResult,
-  upcastReturnCauseDiagnosisV1ToV2,
   upcastFactoryInquiryChecklistV1ToV2,
 } from './stage5-return-inquiry.mjs';
 import {
@@ -128,7 +124,6 @@ export {
   resolvePackageCompressionTriggered,
   buildFactoryInquiryChecklistRequest,
   parseFactoryInquiryChecklistResult,
-  upcastReturnCauseDiagnosisV1ToV2,
   upcastFactoryInquiryChecklistV1ToV2,
   PATENT_VISUAL_VERDICTS,
   PATENT_VISUAL_VERDICT_LABELS_ZH,
@@ -482,69 +477,37 @@ function normalizeStage1Candidate(raw, idx, { defaultTileIndex = null, sheetMode
   return normalized;
 }
 
-function buildArchivedStage1QuestionsForChunk(chunkEntries, options = {}) {
+function buildDecisionsQuestionsForChunk(chunkEntries, options = {}, archived = false) {
   const includeSoftAvoid = options?.includeSoftAvoidQuestion === true;
   const questions = [];
   for (const { item } of chunkEntries) {
-    const { safeId, predicateId, choiceId } = getStage1DecisionQuestionIds(item.candidate_id);
+    const { safeId, predicateId, childPredicateId, holidayPredicateId, choiceId } = getStage1DecisionQuestionIds(item.candidate_id);
     const tileLabel = Number.isInteger(item.tile_index) ? ` (tile #${item.tile_index})` : '';
-    questions.push({
-      id: predicateId,
-      name: predicateId,
-      type: 'predicate',
-      instructions:
-        `Is candidate "${item.candidate_id}"${tileLabel} an undisputed hard-prohibited statutory <=12y US CPSC/CPC children/baby/infant/toddler product (excluding adult/caregiver/storage/horticulture/musical/pet/automotive exemptions) or a strict date/holiday-dependent disposable? ` +
-        'Answer FALSE for powered/electronic non-3C items, suspected patents/IP questions, uncertain niches, adult apparel/footwear, commodity 3C accessories, or furniture (route those to Terra/manual review — never overreach).',
-    });
-    if (includeSoftAvoid) {
-      const softAvoidId = `gate0_soft_avoid_${safeId}`;
+    if (archived) {
       questions.push({
-        id: softAvoidId,
-        name: softAvoidId,
+        id: predicateId,
+        name: predicateId,
         type: 'predicate',
         instructions:
-          `Does candidate "${item.candidate_id}"${tileLabel} fall into a soft-avoid red-ocean category ` +
-          '(adult apparel/footwear, commodity 3C phone/computer accessory, or bulky furniture) for advisory review?',
+          `Is candidate "${item.candidate_id}"${tileLabel} an undisputed hard-prohibited statutory <=12y US CPSC/CPC children/baby/infant/toddler product (excluding adult/caregiver/storage/horticulture/musical/pet/automotive exemptions) or a strict date/holiday-dependent disposable? ` +
+          'Answer FALSE for powered/electronic non-3C items, suspected patents/IP questions, uncertain niches, adult apparel/footwear, commodity 3C accessories, or furniture (route those to Terra/manual review — never overreach).',
+      });
+    } else {
+      questions.push({
+        id: childPredicateId,
+        name: childPredicateId,
+        type: 'predicate',
+        instructions:
+          `Is candidate "${item.candidate_id}"${tileLabel} a product primarily designed or marketed for children aged 12 years or younger requiring statutory US CPSC/CPSIA CPC certification (distinguishing real children's products from adult items whose names contain polysemous words like "baby grand piano", "crib board", or "dutch baby skillet")?`,
+      });
+      questions.push({
+        id: holidayPredicateId,
+        name: holidayPredicateId,
+        type: 'predicate',
+        instructions:
+          `Is candidate "${item.candidate_id}"${tileLabel} a strict single-holiday/dated disposable item whose demand collapses outside one calendar event (as opposed to a year-round evergreen product)?`,
       });
     }
-    questions.push({
-      id: choiceId,
-      name: choiceId,
-      type: 'choice',
-      instructions:
-        `Classify candidate "${item.candidate_id}"${tileLabel} relative to the target product mechanism, physical dimensions/weight, and saleable set. ` +
-        'Never classify a miniature/half-size item (>2x smaller/lighter) or incomplete spare part as exact_peer.',
-      choices: [
-        { value: 'exact_peer', description: 'Same buyer task, core mechanism, physical size/weight class, and comparable saleable form.' },
-        { value: 'different_mechanism', description: 'Solves task via a materially different structure, material class, size scale, or mechanism.' },
-        { value: 'accessory_or_consumable_decoy', description: 'Replacement part, add-on accessory, consumable, or incomplete decoy.' },
-        { value: 'unclear_needs_zoom', description: 'Thumbnail/title/dimensions ambiguous; requires high-resolution Stage-2 SpecMatcher inspection.' },
-      ],
-    });
-  }
-  return questions;
-}
-
-function buildDecisionsQuestionsForChunk(chunkEntries, options = {}) {
-  const includeSoftAvoid = options?.includeSoftAvoidQuestion === true;
-  const questions = [];
-  for (const { item } of chunkEntries) {
-    const { safeId, childPredicateId, holidayPredicateId, choiceId } = getStage1DecisionQuestionIds(item.candidate_id);
-    const tileLabel = Number.isInteger(item.tile_index) ? ` (tile #${item.tile_index})` : '';
-    questions.push({
-      id: childPredicateId,
-      name: childPredicateId,
-      type: 'predicate',
-      instructions:
-        `Is candidate "${item.candidate_id}"${tileLabel} a product primarily designed or marketed for children aged 12 years or younger requiring statutory US CPSC/CPSIA CPC certification (distinguishing real children's products from adult items whose names contain polysemous words like "baby grand piano", "crib board", or "dutch baby skillet")?`,
-    });
-    questions.push({
-      id: holidayPredicateId,
-      name: holidayPredicateId,
-      type: 'predicate',
-      instructions:
-        `Is candidate "${item.candidate_id}"${tileLabel} a strict single-holiday/dated disposable item whose demand collapses outside one calendar event (as opposed to a year-round evergreen product)?`,
-    });
     if (includeSoftAvoid) {
       const softAvoidId = `gate0_soft_avoid_${safeId}`;
       questions.push({
@@ -584,7 +547,7 @@ const STAGE1_DECISIONS_V1 = {
   maxSheetTiles: MAX_CONTACT_SHEET_TILES,
   normalizeItem: normalizeStage1Candidate,
   withoutTile: raw => (raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw, tile_index: null } : raw),
-  buildQuestions: buildArchivedStage1QuestionsForChunk,
+  buildQuestions: (entries, options) => buildDecisionsQuestionsForChunk(entries, options, true),
   instructions: [
     'Stage 1–2 US Amazon FBA visual & category triage.',
     'Evaluate each candidate strictly from its structured listing metadata and optional 4x4 contact sheet.',
@@ -1880,37 +1843,7 @@ function normalize1688SearchOfferV1(raw, idx, opts = {}) {
   return legacyNorm;
 }
 
-function buildArchived1688RankQuestionsForChunk(chunkEntries) {
-  const questions = [];
-  for (const { item } of chunkEntries) {
-    const { completeKitPredicateId, rankChoiceId } = get1688OfferRankDecisionQuestionIds(item.offer_id);
-    const tileLabel = Number.isInteger(item.tile_index) ? ` (tile #${item.tile_index})` : '';
-    questions.push({
-      id: completeKitPredicateId,
-      name: completeKitPredicateId,
-      type: 'predicate',
-      instructions:
-        `Does 1688 offer "${item.offer_id}"${tileLabel} (¥${item.price_cny}, MOQ ${item.moq}) appear to be a single-factory complete saleable kit matching the target product spec (not a bare part, replacement accessory, or wrong material)?`,
-    });
-    questions.push({
-      id: rankChoiceId,
-      name: rankChoiceId,
-      type: 'choice',
-      instructions:
-        `Rank 1688 offer "${item.offer_id}"${tileLabel} ONLY to prioritize which top 1–3 factories to click open next (NEVER eliminate the candidate product itself).`,
-      choices: [
-        { value: 'priority_complete_kit_factory', description: 'Likely source factory offering the complete saleable kit at competitive CNY bare-goods price and practical MOQ.' },
-        { value: 'plausible_needs_detail_check', description: 'Plausible match or ambiguous search thumbnail; keep eligible to open if top priority offers fail.' },
-        { value: 'demote_bare_part_or_incomplete', description: 'Clearly a bare part, replacement component, or incomplete split kit missing required set items.' },
-        { value: 'demote_wrong_spec_or_material', description: 'Clearly wrong core mechanism, material class, or mismatched physical scale.' },
-        { value: 'demote_trading_or_low_fit', description: 'Obvious reseller/inflated price/impractical MOQ or low-fit listing compared to peer offers.' },
-      ],
-    });
-  }
-  return questions;
-}
-
-function build1688RankQuestionsForChunk(chunkEntries) {
+function build1688RankQuestionsForChunk(chunkEntries, includeSupplierQuestions) {
   const questions = [];
   for (const { item } of chunkEntries) {
     const {
@@ -1941,6 +1874,7 @@ function build1688RankQuestionsForChunk(chunkEntries) {
         { value: 'demote_trading_or_low_fit', description: 'Obvious reseller/inflated price/impractical MOQ or low-fit listing compared to peer offers.' },
       ],
     });
+    if (!includeSupplierQuestions) continue;
     questions.push({
       id: supplierRoleChoiceId,
       name: supplierRoleChoiceId,
@@ -1985,7 +1919,7 @@ const OFFER_RANKING_DECISIONS_V1 = {
   maxSheetTiles: MAX_1688_SEARCH_SHEET_TILES,
   normalizeItem: normalize1688SearchOfferV1,
   withoutTile: raw => ({ ...raw, tile_index: null }),
-  buildQuestions: buildArchived1688RankQuestionsForChunk,
+  buildQuestions: entries => build1688RankQuestionsForChunk(entries, false),
   instructions: [
     'Gate-1B 1688 search-page offer ranking (20–40 offers per sheet).',
     'STRICT NON-OVERREACH BOUNDARY (ADR-0003): ONLY rank and demote individual 1688 offers so the workflow opens the top 1–3 complete-kit source factories first.',
@@ -2004,7 +1938,7 @@ const OFFER_RANKING_DECISIONS = {
   maxSheetTiles: MAX_1688_SEARCH_SHEET_TILES,
   normalizeItem: normalize1688SearchOffer,
   withoutTile: raw => ({ ...raw, tile_index: null }),
-  buildQuestions: build1688RankQuestionsForChunk,
+  buildQuestions: entries => build1688RankQuestionsForChunk(entries, true),
   instructions: [
     'Gate-1B 1688 search-page offer ranking & duplicate-photo/mold clustering (20–40 offers per sheet).',
     'STRICT NON-OVERREACH BOUNDARY (ADR-0003): ONLY rank, cluster shared workshop/CAD photo sets, and flag source_factory vs probable_reseller_clone so the workflow opens 1 best representative per independent factory/mold cluster first.',
@@ -4862,24 +4796,6 @@ export function prepareWorkflowTaskRequest(taskName, rawInput, options) {
     request: buildWorkflowTaskRequest(task, input, options),
     archivedRequests: archivedBuilders.map(fn => itemInput => fn(itemInput, options)),
   };
-}
-
-export function prepareArchivedWorkflowTaskRequests(taskName, rawInput, options = {}) {
-  const input = freezeWorkflowTaskContext(taskName, rawInput);
-  const task = canonicalWorkflowTaskName(taskName);
-  const entry = WORKFLOW_RESPONSES_TASKS[task];
-  const archivedBuilders = Array.isArray(entry.archivedRequests) && entry.archivedRequests.length > 0
-    ? entry.archivedRequests
-    : (typeof entry.archivedRequest === 'function' ? [entry.archivedRequest] : []);
-  const out = [];
-  for (const fn of archivedBuilders) {
-    try {
-      out.push(fn(input, options));
-    } catch {
-      // Skip archived builders incompatible with v2-only input extensions.
-    }
-  }
-  return out;
 }
 
 export function upcastV1ToV2(taskName, v1Output, taskInput = null) {

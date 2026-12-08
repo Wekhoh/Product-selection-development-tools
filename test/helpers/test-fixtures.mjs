@@ -131,27 +131,31 @@ export async function runCliMem(args, testHooks = undefined) {
   return { code, stdout, stderr };
 }
 
-export function reconcileEmptyTestBudget(ledger, monthUtc, { carryoverCents = 0, ...policy } = {}) {
-  return ledger.reconcileLegacySummary(
-    {
-      recognized_schema: true,
-      file_sha256: '0'.repeat(64),
-      month_utc: monthUtc,
-      total_rows: 0,
-      status_counts: {},
-      unresolved_count: 0,
-      blocking_reasons: [],
-      has_unresolved_holds: false,
-      same_month_reserved_cents: carryoverCents,
-    },
-    {
-      enable: true,
-      monthlyLimitCents: 20_000,
-      autoRechargeOffConfirmed: true,
-      hardMonthlyLimitConfirmed: true,
-      ...policy,
-    },
-  );
+export function configureTestBudget(ledger, {
+  accountScope = 'openai-default',
+  monthUtc,
+  carryoverCents = 0,
+  ...policy
+} = {}) {
+  ledger.configurePolicy({
+    accountScope,
+    enabled: true,
+    autoRechargeOffConfirmed: true,
+    hardMonthlyLimitConfirmed: true,
+    ...policy,
+  });
+  if (carryoverCents > 0) {
+    ledger.db.prepare(`
+      INSERT OR REPLACE INTO openai_legacy_carryover
+        (account_scope, month_utc, carryover_cents, source_sha256, summary_json, reconciled_at)
+      VALUES (?, ?, ?, ?, '{}', ?)
+    `).run(accountScope, monthUtc, carryoverCents, '0'.repeat(64), monthUtc + '-01T00:00:00Z');
+    ledger.db.prepare(`
+      UPDATE openai_budget_policy SET legacy_reconciled = 1, baseline_mode = 'synthetic_test_only',
+        legacy_reconciled_month_utc = ?, legacy_carryover_cents = ? WHERE account_scope = ?
+    `).run(monthUtc, carryoverCents, accountScope);
+  }
+  return ledger.getPolicy(accountScope);
 }
 
 export function makeActivatedTestBudgetDb(dir, optsOrName = {}) {
@@ -159,7 +163,6 @@ export function makeActivatedTestBudgetDb(dir, optsOrName = {}) {
   const {
     name = 'budget.sqlite',
     apiKey = 'sk-proj-synthetic-test-key-0123456789ABCDEF',
-    monthUtc = new Date().toISOString().slice(0, 7),
     monthlyLimitCents = 20_000,
   } = opts;
   const dbPath = join(dir, name);
@@ -168,11 +171,7 @@ export function makeActivatedTestBudgetDb(dir, optsOrName = {}) {
   const ledgerOpts = { testMode: true };
   const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
   try {
-    reconcileEmptyTestBudget(ledger, monthUtc, {
-      accountScope: 'openai-default',
-      allowSyntheticSummaryForTests: true,
-      monthlyLimitCents,
-    });
+    configureTestBudget(ledger, { monthlyLimitCents });
   } finally {
     ledger.close();
   }

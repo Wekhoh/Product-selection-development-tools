@@ -31,8 +31,6 @@ import {
   isAbsolute,
   join,
   posix as pathPosix,
-  relative,
-  sep,
   resolve,
   win32 as pathWin32,
 } from 'node:path';
@@ -470,44 +468,6 @@ export function stageAndHashReviewAttachments(imagePaths = [], {
   });
 }
 
-function isInsideDirectory(directory, candidate) {
-  const path = relative(directory, candidate);
-  return path !== '' && path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path);
-}
-
-function createSandboxedArtifactReader(sandboxDir) {
-  const realRoot = realpathSync(resolve(sandboxDir));
-  return function readSandboxedArtifact(requestedPath, encoding = null) {
-    if (typeof requestedPath !== 'string' || !requestedPath.trim() || /[\0\r\n]/.test(requestedPath)) {
-      throw new CodexRunnerError('Invalid sandbox artifact path.', { code: 'SANDBOX_OUTSIDE_READ_DENIED' });
-    }
-    const candidateAbs = isAbsolute(requestedPath.trim())
-      ? resolve(requestedPath.trim())
-      : resolve(realRoot, requestedPath.trim());
-    let realCandidate;
-    try {
-      realCandidate = realpathSync(candidateAbs);
-    } catch {
-      if (!isInsideDirectory(realRoot, candidateAbs)) {
-        throw new CodexRunnerError(
-          'Closed-evidence sandbox denied file access outside sandboxDir.',
-          { code: 'SANDBOX_OUTSIDE_READ_DENIED' },
-        );
-      }
-      throw new CodexRunnerError('Requested sandbox artifact does not exist.', {
-        code: 'SANDBOX_ARTIFACT_NOT_FOUND',
-      });
-    }
-    if (!isInsideDirectory(realRoot, realCandidate)) {
-      throw new CodexRunnerError(
-        'Closed-evidence sandbox denied file access outside sandboxDir.',
-        { code: 'SANDBOX_OUTSIDE_READ_DENIED' },
-      );
-    }
-    return encoding ? readFileSync(realCandidate, encoding) : readFileSync(realCandidate);
-  };
-}
-
 function resolveValidatedCwd(cwd) {
   if (cwd === null || cwd === undefined) return null;
   if (typeof cwd !== 'string' || !cwd.trim() || /[\0\r\n]/.test(cwd)) {
@@ -624,45 +584,6 @@ function redactArgsForReceipt(args) {
   return out;
 }
 
-function defaultQueryWinDescendants(rootPid, env = process.env) {
-  if (!Number.isInteger(rootPid) || rootPid <= 0) {
-    return { verified: false, survivingPids: [] };
-  }
-  const rawSysRoot = env?.SystemRoot || env?.SYSTEMROOT || process.env.SystemRoot || 'C:\\Windows';
-  const safeSysRoot = absoluteCommandPath(rawSysRoot, 'win32') ? rawSysRoot.trim() : 'C:\\Windows';
-  const psExe = pathWin32.join(safeSysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const filterExpr = `ProcessId = ${rootPid} OR ParentProcessId = ${rootPid}`;
-  try {
-    const res = spawnSync(
-      psExe,
-      [
-        '-NoLogo',
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `@(Get-CimInstance Win32_Process -Filter '${filterExpr}' | Select-Object -ExpandProperty ProcessId) -join ','`,
-      ],
-      {
-        encoding: 'utf8',
-        windowsHide: true,
-        shell: false,
-        timeout: 4000,
-        env,
-      },
-    );
-    if (res.error || res.status !== 0) {
-      return { verified: false, survivingPids: [] };
-    }
-    const pids = String(res.stdout || '')
-      .split(',')
-      .map(s => Number.parseInt(s.trim(), 10))
-      .filter(n => Number.isInteger(n) && n > 0);
-    return { verified: true, survivingPids: pids };
-  } catch {
-    return { verified: false, survivingPids: [] };
-  }
-}
-
 function runMockExecutorOnce({
   mockExecutor,
   args,
@@ -705,8 +626,6 @@ function runMockExecutorOnce({
       if (typeof timer.unref === 'function') timer.unref();
     }
 
-    const readArtifact = cwd && existsSync(cwd) ? createSandboxedArtifactReader(cwd) : null;
-
     Promise.resolve()
       .then(() => mockExecutor({
         args,
@@ -721,7 +640,6 @@ function runMockExecutorOnce({
         env: { ...env },
         attemptNumber,
         serviceTier: activeServiceTier ?? null,
-        readSandboxedArtifact: readArtifact,
       }))
       .then((res) => {
         if (settled) return;
@@ -792,348 +710,110 @@ function runMockExecutorOnce({
   });
 }
 
-function spawnOnce({
-  command,
-  args,
-  prompt,
-  cwd,
-  env,
-  timeoutMs,
-  spawnImpl,
-  testMode = false,
-  platform = process.platform,
-  taskkillImpl = spawnSync,
-  killProcessGroupImpl = null,
-  winDescendantCheckImpl = null,
-}) {
-  return new Promise((resolvePromise) => {
-    let settled = false;
-    let childClosed = false;
+function captureOutput(stream) {
+  const chunks = [];
+  let total = 0;
+  stream?.on('data', chunk => {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const remaining = MAX_CAPTURE_BYTES - total;
+    if (remaining > 0) chunks.push(bytes.subarray(0, remaining));
+    total += bytes.length;
+  });
+  return {
+    byteLength: () => total,
+    text: () => Buffer.concat(chunks).toString('utf8'),
+  };
+}
+
+function spawnOnce({ command, args, prompt, cwd, env, timeoutMs, spawnImpl,
+  platform = process.platform, taskkillImpl = spawnSync }) {
+  return new Promise(resolvePromise => {
+    let child;
+    let stdout;
+    let stderr;
+    let watchdog;
+    let drainTimer;
     let timedOut = false;
-    let treeKillUncertain = false;
-    let taskkillFailed = false;
-    let parentAlreadyExitedAtTimeout = false;
-    let spawnErr = null;
-    let timer = null;
-    let killEscalationTimer = null;
-    let postKillGraceTimer = null;
-    let pipeDrainTimer = null;
-    const stdoutChunks = [];
-    const stderrChunks = [];
-    let capturedStdoutBytes = 0;
-    let totalStdoutBytes = 0;
-    let capturedStderrBytes = 0;
-    let totalStderrBytes = 0;
+    let terminationUncertain = false;
+    let settled = false;
+    const realPosixGroup = platform !== 'win32' && spawnImpl === spawn;
 
-    const usePosixProcessGroup =
-      platform !== 'win32' && (testMode !== true || typeof killProcessGroupImpl === 'function');
-    const useWin32TaskkillTree =
-      platform === 'win32' && (testMode !== true || taskkillImpl !== spawnSync || typeof winDescendantCheckImpl === 'function');
-    const killGroupFn = killProcessGroupImpl ?? ((negPid, sig) => process.kill(negPid, sig));
-
-    const getTaskkillExePath = () => {
-      const rawSysRoot = env?.SystemRoot || env?.SYSTEMROOT || process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows';
-      const safeSysRoot = absoluteCommandPath(rawSysRoot, 'win32') ? rawSysRoot.trim() : 'C:\\Windows';
-      return pathWin32.join(safeSysRoot, 'System32', 'taskkill.exe');
-    };
-
-    const runWinTaskkillForPid = (targetPid) => {
-      const taskkillExe = getTaskkillExePath();
-      try {
-        const tk = taskkillImpl(taskkillExe, ['/PID', String(targetPid), '/T', '/F'], {
-          windowsHide: true,
-          stdio: 'pipe',
-          timeout: 5000,
-          env,
-        });
-        return Boolean(!tk?.error && tk?.status === 0);
-      } catch {
-        return false;
-      }
-    };
-
-    const escalateAndVerifyPosixGroup = (pid) => {
-      if (!Number.isInteger(pid) || pid <= 0) {
-        treeKillUncertain = true;
-        return;
-      }
-      let groupAlive = false;
-      try {
-        killGroupFn(-pid, 0);
-        groupAlive = true;
-      } catch (probeErr) {
-        if (probeErr?.code !== 'ESRCH') {
-          treeKillUncertain = true;
-          groupAlive = true;
-        }
-      }
-      if (!groupAlive) return;
-
-      // Immediate group SIGKILL escalation + re-probe BEFORE resolving!
-      try {
-        killGroupFn(-pid, 'SIGKILL');
-      } catch (killErr) {
-        if (killErr?.code !== 'ESRCH') {
-          treeKillUncertain = true;
-        }
-      }
-      try {
-        killGroupFn(-pid, 0);
-        // Process group member STILL alive after SIGKILL!
-        treeKillUncertain = true;
-      } catch (reprobeErr) {
-        if (reprobeErr?.code !== 'ESRCH') {
-          treeKillUncertain = true;
-        }
-      }
-    };
-
-    const verifyAndKillWinDescendants = (pid) => {
-      if (!Number.isInteger(pid) || pid <= 0) {
-        treeKillUncertain = true;
-        return;
-      }
-      const canQueryWinDescendants = typeof winDescendantCheckImpl === 'function' || testMode !== true;
-      if (!canQueryWinDescendants) {
-        if (taskkillFailed || parentAlreadyExitedAtTimeout) {
-          treeKillUncertain = true;
-        }
-        return;
-      }
-
-      const queryFn = winDescendantCheckImpl ?? ((targetPid) => defaultQueryWinDescendants(targetPid, env));
-      let check1;
-      try {
-        check1 = queryFn(pid);
-      } catch {
-        check1 = { verified: false, survivingPids: [] };
-      }
-      if (!check1 || check1.verified !== true || !Array.isArray(check1.survivingPids)) {
-        treeKillUncertain = true;
-        return;
-      }
-      if (check1.survivingPids.length > 0) {
-        for (const survPid of check1.survivingPids) {
-          if (Number.isInteger(survPid) && survPid > 0) {
-            runWinTaskkillForPid(survPid);
-          }
-        }
-        let check2;
-        try {
-          check2 = queryFn(pid);
-        } catch {
-          check2 = { verified: false, survivingPids: [] };
-        }
-        if (!check2 || check2.verified !== true || !Array.isArray(check2.survivingPids) || check2.survivingPids.length > 0) {
-          treeKillUncertain = true;
-          return;
-        }
-      }
-      if (
-        (taskkillFailed && !parentAlreadyExitedAtTimeout) ||
-        (parentAlreadyExitedAtTimeout && typeof winDescendantCheckImpl !== 'function')
-      ) {
-        treeKillUncertain = true;
-      }
-    };
-
-    const finish = (result) => {
+    function finish(exitCode, signal, error = null) {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
-      if (killEscalationTimer) clearTimeout(killEscalationTimer);
-      if (postKillGraceTimer) clearTimeout(postKillGraceTimer);
-      if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
-      resolvePromise(result);
-    };
-
-    const spawnOpts = {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: false,
-      windowsHide: true,
-      env,
-      ...(usePosixProcessGroup ? { detached: true } : {}),
-      ...(cwd ? { cwd } : {}),
-    };
-
-    let child;
-    try {
-      child = spawnImpl(command, args, spawnOpts);
-    } catch (err) {
-      finish({
-        exitCode: null,
-        signal: null,
-        timedOut: false,
-        terminationUncertain: false,
-        spawnError: err,
-        stdoutBytes: 0,
-        totalStderrBytes: 0,
-        stdout: '',
-        stderr: String(err?.message || err),
+      clearTimeout(watchdog);
+      clearTimeout(drainTimer);
+      const diagnostics = stderr?.text() ?? '';
+      resolvePromise({
+        exitCode, signal, timedOut, terminationUncertain, spawnError: error,
+        stdoutBytes: stdout?.byteLength() ?? 0,
+        totalStderrBytes: stderr?.byteLength() ?? 0,
+        stdout: stdout?.text() ?? '',
+        stderr: error ? [diagnostics, String(error.message ?? error)].filter(Boolean).join('\n') : diagnostics,
       });
+    }
+
+    try {
+      child = spawnImpl(command, args, {
+        stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true,
+        detached: realPosixGroup, cwd: cwd ?? undefined, env,
+      });
+    } catch (error) {
+      finish(null, null, error);
       return;
     }
-
-    if (Number.isInteger(timeoutMs) && timeoutMs >= 50) {
-      timer = setTimeout(() => {
-        timedOut = true;
-        parentAlreadyExitedAtTimeout =
-          childClosed ||
-          (child.exitCode !== null && child.exitCode !== undefined) ||
-          (child.signalCode !== null && child.signalCode !== undefined);
-        const hasValidPid = Number.isInteger(child.pid) && child.pid > 0;
-
-        if (useWin32TaskkillTree) {
-          if (!hasValidPid) {
-            treeKillUncertain = true;
-          } else {
-            // ALWAYS run `taskkill /T /F /PID <child.pid>` EVEN IF the direct parent already exited!
-            const okKill = runWinTaskkillForPid(child.pid);
-            if (!okKill) {
-              taskkillFailed = true;
-              if (!parentAlreadyExitedAtTimeout || (typeof winDescendantCheckImpl !== 'function' && testMode === true)) {
-                treeKillUncertain = true;
-              }
-            }
-          }
-          try { child.kill('SIGKILL'); } catch { /* ignore */ }
-        } else if (usePosixProcessGroup) {
-          if (!hasValidPid) {
-            treeKillUncertain = true;
-          } else {
-            try {
-              killGroupFn(-child.pid, 'SIGTERM');
-            } catch (killErr) {
-              if (killErr?.code !== 'ESRCH') {
-                treeKillUncertain = true;
-              }
-            }
-          }
-          try { child.kill('SIGTERM'); } catch { /* ignore */ }
-        } else {
-          if (parentAlreadyExitedAtTimeout) {
-            treeKillUncertain = true;
-          }
-          try { child.kill('SIGTERM'); } catch { /* ignore */ }
-        }
-
-        const escalationWaitMs = testMode === true ? 200 : 1500;
-        killEscalationTimer = setTimeout(() => {
-          if (settled) return;
-          if (usePosixProcessGroup) {
-            escalateAndVerifyPosixGroup(child.pid);
-          } else if (useWin32TaskkillTree) {
-            if (hasValidPid) runWinTaskkillForPid(child.pid);
-            verifyAndKillWinDescendants(child.pid);
-          }
-          try { child.kill('SIGKILL'); } catch { /* ignore */ }
-          postKillGraceTimer = setTimeout(() => {
-            finish({
-              exitCode: null,
-              signal: 'SIGKILL',
-              timedOut: true,
-              terminationUncertain: true,
-              spawnError: null,
-              stdoutBytes: totalStdoutBytes,
-              totalStderrBytes,
-              stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-              stderr: Buffer.concat(stderrChunks).toString('utf8'),
-            });
-          }, 50);
-          if (typeof postKillGraceTimer.unref === 'function') postKillGraceTimer.unref();
-        }, escalationWaitMs);
-        if (typeof killEscalationTimer.unref === 'function') killEscalationTimer.unref();
-      }, timeoutMs);
-      if (typeof timer.unref === 'function') timer.unref();
-    }
-
-    if (child.stdout) {
-      child.stdout.on('data', (chunk) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-        totalStdoutBytes += buf.length;
-        if (capturedStdoutBytes < MAX_CAPTURE_BYTES) {
-          const slice = buf.subarray(0, MAX_CAPTURE_BYTES - capturedStdoutBytes);
-          stdoutChunks.push(slice);
-          capturedStdoutBytes += slice.length;
-        }
-      });
-    }
-    if (child.stderr) {
-      child.stderr.on('data', (chunk) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-        totalStderrBytes += buf.length;
-        if (capturedStderrBytes < MAX_CAPTURE_BYTES) {
-          const slice = buf.subarray(0, MAX_CAPTURE_BYTES - capturedStderrBytes);
-          stderrChunks.push(slice);
-          capturedStderrBytes += slice.length;
-        }
-      });
-    }
-
-    child.on('error', (err) => {
-      spawnErr = err;
-      if (timedOut) {
-        if (usePosixProcessGroup) {
-          escalateAndVerifyPosixGroup(child.pid);
-        } else if (useWin32TaskkillTree) {
-          verifyAndKillWinDescendants(child.pid);
-        }
-      }
-      finish({
-        exitCode: null,
-        signal: null,
-        timedOut,
-        terminationUncertain: Boolean(timedOut && treeKillUncertain),
-        spawnError: err,
-        stdoutBytes: totalStdoutBytes,
-        totalStderrBytes,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: `${Buffer.concat(stderrChunks).toString('utf8')}\n${String(err?.message || err)}`.trim(),
-      });
-    });
-
-    const finishExit = (code, signal) => {
-      if (settled) return;
-      childClosed = true;
-      if (timedOut) {
-        if (usePosixProcessGroup) {
-          escalateAndVerifyPosixGroup(child.pid);
-        } else if (useWin32TaskkillTree) {
-          verifyAndKillWinDescendants(child.pid);
-        }
-      }
-      finish({
-        exitCode: code,
-        signal: signal ?? null,
-        timedOut,
-        terminationUncertain: Boolean(timedOut && treeKillUncertain),
-        spawnError: spawnErr,
-        stdoutBytes: totalStdoutBytes,
-        totalStderrBytes,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
-      });
-    };
-    child.on('close', finishExit);
-    child.on('exit', (code, signal) => {
-      if (platform !== 'win32' || settled) return;
-      // Descendants can keep the pipes open after Codex has written its last message.
-      clearTimeout(timer);
-      pipeDrainTimer = setTimeout(() => {
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        finishExit(code, signal);
+    stdout = captureOutput(child.stdout);
+    stderr = captureOutput(child.stderr);
+    child.on('error', error => finish(null, null, error));
+    child.on('close', finish);
+    function drainPipes(code, signal) {
+      clearTimeout(drainTimer);
+      drainTimer = setTimeout(() => {
+        child.stdout?.destroy?.();
+        child.stderr?.destroy?.();
+        finish(code, signal);
       }, EXIT_PIPE_DRAIN_MS);
+    }
+    child.on('exit', (code, signal) => {
+      if (settled) return;
+      // Codex can exit with its output complete while a descendant still holds a pipe.
+      clearTimeout(watchdog);
+      drainPipes(code, signal);
     });
 
-    if (child.stdin) {
-      child.stdin.on('error', () => {});
+    watchdog = setTimeout(() => {
+      timedOut = true;
       try {
-        child.stdin.end(prompt, 'utf8');
+        if (platform === 'win32' && (spawnImpl === spawn || taskkillImpl !== spawnSync)) {
+          const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+          const taskkill = pathWin32.join(systemRoot, 'System32', 'taskkill.exe');
+          const result = taskkillImpl(taskkill, ['/PID', String(child.pid), '/T', '/F'], {
+            windowsHide: true, stdio: 'ignore', timeout: 5000, env,
+          });
+          terminationUncertain = Boolean(result.error || result.status !== 0);
+          if (terminationUncertain) child.kill('SIGKILL');
+        } else if (realPosixGroup) {
+          process.kill(-child.pid, 'SIGKILL');
+        } else {
+          child.kill('SIGKILL');
+        }
       } catch {
-        // Handled by close/error listeners.
+        terminationUncertain = true;
+        try { child.kill('SIGKILL'); } catch { /* The process may already have exited. */ }
       }
-    }
+      if (!settled && !drainTimer) {
+        // Bound cleanup when the child never reports close or exit.
+        drainTimer = setTimeout(() => {
+          terminationUncertain = true;
+          child.stdout?.destroy?.();
+          child.stderr?.destroy?.();
+          finish(null, 'SIGKILL');
+        }, EXIT_PIPE_DRAIN_MS);
+      }
+    }, timeoutMs);
+
+    child.stdin?.on('error', () => {}); // A failed spawn can also close stdin.
+    child.stdin?.end(prompt, 'utf8');
   });
 }
 
@@ -1555,8 +1235,6 @@ export async function runCodexExecJson({
   fsImpl = { existsSync, readFileSync, realpathSync, statSync },
   platform = process.platform,
   taskkillImpl = spawnSync,
-  killProcessGroupImpl = null,
-  winDescendantCheckImpl = null,
   _preStagedAttachments = null,
 } = {}) {
   if (typeof testMode !== 'boolean') {
@@ -1576,12 +1254,7 @@ export async function runCodexExecJson({
   }
 
   assertExecutionMode(testMode, mockExecutor, spawnImpl);
-  if (!testMode && (
-    resolveWindowsBin === false ||
-    taskkillImpl !== spawnSync ||
-    killProcessGroupImpl !== null ||
-    winDescendantCheckImpl !== null
-  )) {
+  if (!testMode && (resolveWindowsBin === false || taskkillImpl !== spawnSync)) {
     throw new CodexRunnerError(
       'Bypassing executable resolution or process-tree termination controls outside testMode is forbidden.',
       { code: 'CODEX_GUARD_BYPASS_FORBIDDEN' },
@@ -1696,11 +1369,8 @@ export async function runCodexExecJson({
           env: childEnv,
           timeoutMs,
           spawnImpl: testMode === true ? spawnImpl : spawn,
-          testMode,
           platform,
           taskkillImpl,
-          killProcessGroupImpl,
-          winDescendantCheckImpl,
         });
       const outputInfo = readBoundedOutputFile(tempOutputPath, fsImpl);
       return { procRes, outputInfo, tempOutputPath, codexArgs };
@@ -2121,8 +1791,6 @@ export async function runCodexEvidenceReview(packetInput, {
   fsImpl = undefined,
   platform = process.platform,
   taskkillImpl = spawnSync,
-  killProcessGroupImpl = null,
-  winDescendantCheckImpl = null,
 } = {}) {
   if (typeof enabled !== 'boolean') {
     throw new TypeError('enabled must be a boolean.');
@@ -2518,8 +2186,6 @@ export async function runCodexEvidenceReview(packetInput, {
       postValidate: (parsed) => validateEvidenceReviewOutput(frozenPacket, parsed),
       platform,
       taskkillImpl,
-      killProcessGroupImpl,
-      winDescendantCheckImpl,
       _preStagedAttachments: stagedBundle,
       ...(fsImpl ? { fsImpl } : {}),
     });

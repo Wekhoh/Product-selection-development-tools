@@ -478,7 +478,6 @@ export const returnCauseDiagnosisTask = defineResponsesTask({
   archivedSchemaName: 'return_cause_diagnosis_v1',
   schema: RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA,
   archivedSchema: RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA,
-  upcastV1ToV2: upcastReturnCauseDiagnosisV1ToV2,
   instructions: [
     'Diagnose actionable buyer return and complaint causes from observed low-star reviews and Q&A under contract ReturnCauseDiagnosis (schema_version: 1).',
     'Rules:',
@@ -502,10 +501,6 @@ export const returnCauseDiagnosisTask = defineResponsesTask({
   parseResult: parseReturnCauseDiagnosisResult,
 });
 export const buildReturnCauseDiagnosisRequest = returnCauseDiagnosisTask.buildRequest;
-
-export function upcastReturnCauseDiagnosisV1ToV2(rawOutput) {
-  return rawOutput;
-}
 
 function synthesizeNoTextSummaryZh(missingFlags) {
   const labels = [...new Set(missingFlags.map(f => MISSING_FLAG_SUMMARY_LABELS[f]).filter(Boolean))];

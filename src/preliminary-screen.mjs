@@ -730,25 +730,34 @@ function screenMarketScenarios(store, {
     ...(gate0_options ?? {}),
     profile_revision: profile_revision ?? 59,
   });
-  const enforceRedOceanHardBlock = gate0_options?.enforce_red_ocean_skip === true;
-  if (permanentBan === 'children_product' || gate0.hard_exclusion === true || (gate0.passed === false && enforceRedOceanHardBlock)) {
+  function stopScreen(status, reason, evaluatedScenarios, details = {}) {
     const payload = {
       ...baseMeta,
-      gate_status: 'gate1a_rejected',
+      gate_status: status,
       gate0,
-      reason: permanentBan === 'children_product' ? 'Previously confirmed statutory children\'s product exclusion.' :
-        `Gate 0 category boundary rejected form: ${gate0.reasons.join(' ')}`,
+      ...details,
+      reason,
       proceed_to_gate1b: false,
       proceed_to_gate2_3: false,
-      scenarios: [],
+      scenarios: evaluatedScenarios,
     };
-    store.updateFormLifecycle(form_id, 'gate1a_rejected', {
-      gate1a_result: payload,
-      landed_domestic_cap_cny: null,
-      negotiation_shortlist: null,
-      packaging_redesign_shortlist: null,
-    });
+    const changes = { gate1a_result: payload, landed_domestic_cap_cny: null };
+    if (status === 'gate1a_rejected') {
+      changes.negotiation_shortlist = null;
+      changes.packaging_redesign_shortlist = null;
+    }
+    store.updateFormLifecycle(form_id, status, changes);
     return payload;
+  }
+
+  const enforceRedOceanHardBlock = gate0_options?.enforce_red_ocean_skip === true;
+  if (permanentBan === 'children_product' || gate0.hard_exclusion === true || (gate0.passed === false && enforceRedOceanHardBlock)) {
+    return stopScreen(
+      'gate1a_rejected',
+      permanentBan === 'children_product' ? 'Previously confirmed statutory children\'s product exclusion.' :
+        `Gate 0 category boundary rejected form: ${gate0.reasons.join(' ')}`,
+      [],
+    );
   }
   if (gate0.passed === false && !gate0.hard_exclusion) {
     baseMeta.red_ocean_soft_guidance = gate0;
@@ -1060,22 +1069,11 @@ function screenMarketScenarios(store, {
   }
 
   if (effectiveRights === true) {
-    const payload = {
-      ...baseMeta,
-      gate_status: 'gate1a_rejected',
-      gate0,
-      reason: 'Proven specific design rights conflict (specific_rights_conflict === true).',
-      proceed_to_gate1b: false,
-      proceed_to_gate2_3: false,
-      scenarios: scenarioResults,
-    };
-    store.updateFormLifecycle(form_id, 'gate1a_rejected', {
-      gate1a_result: payload,
-      landed_domestic_cap_cny: null,
-      negotiation_shortlist: null,
-      packaging_redesign_shortlist: null,
-    });
-    return payload;
+    return stopScreen(
+      'gate1a_rejected',
+      'Proven specific design rights conflict (specific_rights_conflict === true).',
+      scenarioResults,
+    );
   }
 
   const regularScenarios = scenarioResults.filter(s => !PRICE_WATCH_REASONS.includes(s.price_basis));
@@ -1098,37 +1096,20 @@ function screenMarketScenarios(store, {
     floorCheckScenarios.every(s => s.price_below_floor) &&
     !(finite(regularBand?.max_usd) && regularBand.max_usd >= minimum_price_usd);
   if (allPricesBelowFloor && !allow_forward_price_discovery) {
-    const payload = {
-      ...baseMeta,
-      gate_status: 'gate1a_rejected',
-      gate0,
-      reason_code: 'all_regular_scenario_prices_below_floor',
-      reason: `All feasible scenario net prices are below USD ${minimum_price_usd}.`,
-      proceed_to_gate1b: false,
-      proceed_to_gate2_3: false,
-      scenarios: scenarioResults,
-    };
-    store.updateFormLifecycle(form_id, 'gate1a_rejected', {
-      gate1a_result: payload,
-      landed_domestic_cap_cny: null,
-      negotiation_shortlist: null,
-      packaging_redesign_shortlist: null,
-    });
-    return payload;
+    return stopScreen(
+      'gate1a_rejected',
+      `All feasible scenario net prices are below USD ${minimum_price_usd}.`,
+      scenarioResults,
+      { reason_code: 'all_regular_scenario_prices_below_floor' },
+    );
   }
 
   if (confirmedDate) {
-    const payload = {
-      ...baseMeta,
-      gate_status: 'deferred',
-      gate0,
-      reason: 'Strong holiday/date dependency (deferred, not excluded).',
-      proceed_to_gate1b: false,
-      proceed_to_gate2_3: false,
-      scenarios: scenarioResults,
-    };
-    store.updateFormLifecycle(form_id, 'deferred', { gate1a_result: payload, landed_domestic_cap_cny: null });
-    return payload;
+    return stopScreen(
+      'deferred',
+      'Strong holiday/date dependency (deferred, not excluded).',
+      scenarioResults,
+    );
   }
 
   const priceDiscoveryOnly = allow_forward_price_discovery && (
@@ -1140,19 +1121,13 @@ function screenMarketScenarios(store, {
 
   const unverified = regularScenarios.filter(s => !s.price_below_floor && s.estimate.status !== 'verified');
   if (!priceDiscoveryOnly && (unverified.length > 0 || eligiblePriceScenarios.length === 0)) {
-    const payload = {
-      ...baseMeta,
-      gate_status: 'gate1a_needs_verification',
-      gate0,
-      reason: eligiblePriceScenarios.length === 0
+    return stopScreen(
+      'gate1a_needs_verification',
+      eligiblePriceScenarios.length === 0
         ? 'A regular matched-spec price at or above the screening floor has not been established.'
         : `Calculator verification needed on ${unverified.length} scenario(s); cannot zero-browser reject on missing fee cells.`,
-      proceed_to_gate1b: false,
-      proceed_to_gate2_3: false,
-      scenarios: scenarioResults,
-    };
-    store.updateFormLifecycle(form_id, 'gate1a_needs_verification', { gate1a_result: payload, landed_domestic_cap_cny: null });
-    return payload;
+      scenarioResults,
+    );
   }
 
   const verifiedPriceScenarios = eligiblePriceScenarios.filter(s => s.estimate.status === 'verified');

@@ -1,6 +1,6 @@
 /**
  * SQLite-backed OpenAI API natural-month spend ledger, zero-auto-retry duplicate
- * guard, and strictly read-only legacy budget.sqlite3 inspector.
+ * guard, and persisted monthly carryover.
  *
  * Uses Node.js >= 24 built-in `node:sqlite` (`DatabaseSync`) with WAL mode,
  * `busy_timeout = 5000`, and `BEGIN IMMEDIATE` transactions. Can share
@@ -22,7 +22,7 @@ import {
   sanitizeDiagnosticText,
 } from '../contracts.mjs';
 import { canonicalJson, sha256Hex } from '../store.mjs';
-import { hasPersistedBackgroundTerminal, isUnbilledCancellation } from './background.mjs';
+import { hasPersistedBackgroundTerminal } from './background.mjs';
 import {
   OpenAiError,
   OpenAiPolicyError,
@@ -31,12 +31,11 @@ import {
 } from './pricing.mjs';
 
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
-import { deepFreeze, generatePiiSafeUuid } from '../utils/objects.mjs';
+import { generatePiiSafeUuid } from '../utils/objects.mjs';
 export const MAX_MONTHLY_LIMIT_CENTS = BUSINESS_THRESHOLDS.openai_monthly_limit_cents; // Hard $200.00 / month non-rollover ceiling
 export const DEFAULT_MONTHLY_LIMIT_CENTS = MAX_MONTHLY_LIMIT_CENTS;
 export const MAX_SAME_MONTH_PENDING_BUFFER_CENTS = 2_000;
 export const MAX_PERSISTED_RAW_BODY_BYTES = 262_144; // 256 KiB bounded UTF-8 body in SQLite
-export const MAX_LEGACY_INSPECT_ROWS = 250_000; // Hard streaming row cap for legacy SQLite inspection
 
 export const OPENAI_LEDGER_STATUSES = Object.freeze([
   'not_submitted',
@@ -68,11 +67,6 @@ const CLEANUP_STATUSES = Object.freeze([
 ]);
 
 const MONTH_UTC_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
-const DATE_ONLY_UTC_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
-const STRICT_ISO_TIMESTAMP_RE =
-  /^(\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01]))T([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):?[0-5]\d)$/;
-const SQLITE_NAIVE_UTC_TIMESTAMP_RE =
-  /^(\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01]))T([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?$/;
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 const ACCOUNT_SCOPE_ALLOWLIST_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
 const SAFE_SHORT_LABEL_RE = /^[A-Za-z0-9_/][A-Za-z0-9._:/-]{0,127}$/;
@@ -81,17 +75,6 @@ const SAFE_ORIGIN_RE = /^https?:\/\/[A-Za-z0-9._:\-[\]]{1,255}$/i;
 const SAFE_API_BASE_URL_RE = /^https?:\/\/[A-Za-z0-9._:\-[\]]{1,255}(?:\/[A-Za-z0-9._~:@!$&'()*+,;=-]+)*$/i;
 const TOKEN_PREFIX_RE = /^(?:s[k]-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[bpas]-|AIza|AKIA|ASIA|eyJ|pk_live_|rk_live_)/i;
 const SECRET_LIKE_RE = /(?:bearer\s+\S+|api[_-]?key\s*=|authorization\s*:|cookie\s*=|password\s*=|token\s*=\s*\S+)/i;
-const SAFE_SQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-let lastInspectionStampMs = 0;
-const inspectedLegacySources = new WeakMap();
-
-function nextInspectionStampMs() {
-  const now = Date.now();
-  lastInspectionStampMs = now > lastInspectionStampMs ? now : lastInspectionStampMs + 1;
-  return lastInspectionStampMs;
-}
-
 
 function incrementHistogramCount(map, key, delta) {
   map[key] = (map[key] ?? 0) + delta;
@@ -116,61 +99,6 @@ export function assertValidMonthUtc(monthUtc, label = 'month_utc') {
     throw new OpenAiValidationError(`${label} must be a valid UTC month in YYYY-MM format.`);
   }
   return monthUtc.trim();
-}
-
-function isRealCalendarDateYmd(ymd) {
-  if (!DATE_ONLY_UTC_RE.test(ymd)) return false;
-  const check = new Date(`${ymd}T00:00:00Z`);
-  return !Number.isNaN(check.getTime()) && check.toISOString().slice(0, 10) === ymd;
-}
-
-/**
- * Timezone-aware UTC month extractor (`YYYY-MM`).
- *  - Direct slice `0..7` ONLY when `rawValue` is strict `YYYY-MM` or strict calendar `YYYY-MM-DD` without time/offset.
- *  - Any timestamp with time (`T` or space) is parsed as an exact UTC instant (`new Date(...)`, appending `'Z'`
- *    only when SQLite `'YYYY-MM-DD HH:MM:SS'` lacks `'Z'`/`+/-HH:MM`), so `'2026-11-01T00:30:00+02:00'` -> `'2026-10'`.
- *  - Returns `null` when unparseable or empty.
- */
-export function extractMonthPrefix(rawValue) {
-  if (rawValue === null || rawValue === undefined) return null;
-  if (typeof rawValue === 'number') {
-    if (!Number.isFinite(rawValue) || rawValue <= 946684800) return null;
-    const ms = rawValue > 1e11 ? rawValue : rawValue * 1000;
-    const d = new Date(ms);
-    return Number.isNaN(d.getTime()) ? null : d.toISOString().slice(0, 7);
-  }
-  if (typeof rawValue !== 'string') return null;
-  const trimmed = rawValue.trim();
-  if (!trimmed) return null;
-
-  if (MONTH_UTC_RE.test(trimmed)) {
-    return trimmed;
-  }
-  if (DATE_ONLY_UTC_RE.test(trimmed)) {
-    return isRealCalendarDateYmd(trimmed) ? trimmed.slice(0, 7) : null;
-  }
-
-  if (!/^\d{4}-\d{2}-\d{2}[Tt\s]/.test(trimmed)) {
-    return null;
-  }
-
-  let iso = trimmed.replace(/^(\d{4}-\d{2}-\d{2})[t\s]+/, '$1T');
-  if (/[+-](?:[01]\d|2[0-3])$/.test(iso)) {
-    iso = `${iso}:00`;
-  } else if (/[+-](?:[01]\d|2[0-3])[0-5]\d$/.test(iso)) {
-    iso = iso.replace(/([+-](?:[01]\d|2[0-3]))([0-5]\d)$/, '$1:$2');
-  } else if (SQLITE_NAIVE_UTC_TIMESTAMP_RE.test(iso)) {
-    iso = `${iso}Z`;
-  }
-
-  const m = iso.match(STRICT_ISO_TIMESTAMP_RE);
-  if (!m) return null;
-  const ymdPart = m[1];
-  if (!isRealCalendarDateYmd(ymdPart)) return null;
-
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return parsed.toISOString().slice(0, 7);
 }
 
 export function assertSafeOpenAiAccountScope(scope) {
@@ -338,10 +266,6 @@ function queryMainFileFromDatabaseSync(db) {
   if (!rawFile) return '';
   return normalizeFilesystemPathInput(rawFile) ?? rawFile;
 }
-
-// A borrowed connection stays bound to the same physical main database.
-// The policy itself is read again on every open, including after a new pin.
-const mainPathDigests = new WeakMap();
 
 function assertBorrowedPathHint(mainFile, hint) {
   const claimedFile = typeof hint === 'string' ? hint.trim() : '';
@@ -645,806 +569,6 @@ const LEGACY_SPEND_ROW_DEFAULTS = {
   confirmed_not_created_remotely: '0',
 };
 
-// -----------------------------------------------------------------------------
-// Legacy Autopilot budget.sqlite3 Strictly Read-Only Inspector & Reconciler
-// -----------------------------------------------------------------------------
-
-const LEGACY_COMPLETED_STATUSES = new Set([
-  'complete',
-  'completed',
-  'succeeded',
-  'settled',
-]);
-
-const LEGACY_UNSUBMITTED_ZERO_STATUSES = new Set([
-  'not_submitted',
-  'released',
-  'voided',
-]);
-
-const LEGACY_FAILED_OR_CANCELLED_STATUSES = new Set([
-  'cancelled',
-  'canceled',
-  'failed',
-  'error',
-  'expired',
-  'rejected',
-  'failed_known',
-]);
-
-const PUBLIC_KNOWN_LEGACY_STATUS_LABELS = new Set([
-  ...OPENAI_LEDGER_STATUSES,
-  ...LEGACY_COMPLETED_STATUSES,
-  ...LEGACY_UNSUBMITTED_ZERO_STATUSES,
-  ...LEGACY_FAILED_OR_CANCELLED_STATUSES,
-  'pending',
-  'queued',
-  'running',
-  'validating',
-  'finalizing',
-  'cancelling',
-  'unknown_needs_reconciliation',
-  'active_lock',
-  'released_lock',
-  'unknown',
-]);
-
-function extractLegacyRowMonthInfo(row, monthColumns) {
-  let sawNonEmpty = false;
-  let sawInvalid = false;
-  for (const col of monthColumns) {
-    const val = row[col];
-    if (val === null || val === undefined) continue;
-    if (typeof val === 'string' && val.trim() === '') continue;
-    sawNonEmpty = true;
-    const parsedMonth = extractMonthPrefix(val);
-    if (parsedMonth !== null) {
-      return { monthUtc: parsedMonth, hasUnparseableTimestamp: sawInvalid, hasAnyTimestamp: true };
-    }
-    sawInvalid = true;
-  }
-  return { monthUtc: null, hasUnparseableTimestamp: sawInvalid, hasAnyTimestamp: sawNonEmpty };
-}
-
-function parseStrictNonNegIntCell(raw) {
-  if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
-    return { present: false, valid: true, value: 0 };
-  }
-  if (typeof raw === 'boolean') {
-    return { present: true, valid: false, value: 0 };
-  }
-  const n = typeof raw === 'number'
-    ? raw
-    : (typeof raw === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
-  if (!Number.isSafeInteger(n) || n < 0) {
-    const fallback = Number.isFinite(n) && n > 0 ? Math.min(Number.MAX_SAFE_INTEGER, Math.ceil(n)) : 0;
-    return { present: true, valid: false, value: fallback };
-  }
-  return { present: true, valid: true, value: n };
-}
-
-function parseStrictUsdCell(raw) {
-  if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
-    return { present: false, valid: true, cents: 0, micros: 0 };
-  }
-  if (typeof raw === 'boolean') {
-    return { present: true, valid: false, cents: 0, micros: 0 };
-  }
-  const n = typeof raw === 'number'
-    ? raw
-    : (typeof raw === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
-  if (!Number.isFinite(n) || n < 0) {
-    return { present: true, valid: false, cents: 0, micros: 0 };
-  }
-  if (n === 0) return { present: true, valid: true, cents: 0, micros: 0 };
-  const ceilMicros = Math.ceil(n * 1_000_000 - 1e-9);
-  const ceilCents = Math.ceil(n * 100 - 1e-9);
-  if (!Number.isSafeInteger(ceilCents) || ceilCents < 0 || !Number.isSafeInteger(ceilMicros) || ceilMicros < 0) {
-    return { present: true, valid: false, cents: Number.MAX_SAFE_INTEGER, micros: Number.MAX_SAFE_INTEGER };
-  }
-  return { present: true, valid: true, cents: ceilCents, micros: ceilMicros };
-}
-
-function extractLegacyRowMonetary(row, {
-  reservedCols,
-  reservedMicrosCols,
-  reservedUsdCols,
-  provisionalMicrosCols,
-  postedBilledCols,
-  usageMicrosCols,
-  usageUsdCols,
-}) {
-  let hasInvalidMonetary = false;
-  let hasAnyPresentMonetary = false;
-
-  let hasReservation = false;
-  let reservationMaxCents = 0;
-
-  let hasProvisionalUsage = false;
-  let provisionalUsageMaxMicros = 0;
-  let provisionalUsageMaxCents = 0;
-
-  let hasPostedBilled = false;
-  let postedBilledMaxCents = 0;
-
-  let hasUsage = false;
-  let usageMaxMicros = 0;
-  let usageMaxCents = 0;
-
-  let maxPresentCents = 0;
-
-  for (const col of reservedCols) {
-    const p = parseStrictNonNegIntCell(row[col]);
-    if (!p.present) continue;
-    hasReservation = true;
-    if (!p.valid) {
-      hasInvalidMonetary = true;
-    } else {
-      hasAnyPresentMonetary = true;
-    }
-    reservationMaxCents = Math.max(reservationMaxCents, p.value);
-    maxPresentCents = Math.max(maxPresentCents, p.value);
-  }
-
-  for (const col of reservedMicrosCols) {
-    const p = parseStrictNonNegIntCell(row[col]);
-    if (!p.present) continue;
-    hasReservation = true;
-    const cents = Math.ceil(p.value / 10_000);
-    if (!p.valid) {
-      hasInvalidMonetary = true;
-    } else {
-      hasAnyPresentMonetary = true;
-    }
-    reservationMaxCents = Math.max(reservationMaxCents, cents);
-    maxPresentCents = Math.max(maxPresentCents, cents);
-  }
-
-  for (const col of reservedUsdCols) {
-    const p = parseStrictUsdCell(row[col]);
-    if (!p.present) continue;
-    hasReservation = true;
-    if (!p.valid) {
-      hasInvalidMonetary = true;
-    } else {
-      hasAnyPresentMonetary = true;
-    }
-    reservationMaxCents = Math.max(reservationMaxCents, p.cents);
-    maxPresentCents = Math.max(maxPresentCents, p.cents);
-  }
-
-  for (const col of provisionalMicrosCols) {
-    const p = parseStrictNonNegIntCell(row[col]);
-    if (!p.present) continue;
-    hasProvisionalUsage = true;
-    const cents = Math.ceil(p.value / 10_000);
-    if (!p.valid) {
-      hasInvalidMonetary = true;
-    } else {
-      hasAnyPresentMonetary = true;
-    }
-    provisionalUsageMaxMicros = Math.max(provisionalUsageMaxMicros, p.value);
-    provisionalUsageMaxCents = Math.max(provisionalUsageMaxCents, cents);
-    maxPresentCents = Math.max(maxPresentCents, cents);
-  }
-
-  for (const col of postedBilledCols) {
-    const p = parseStrictNonNegIntCell(row[col]);
-    if (!p.present) continue;
-    hasPostedBilled = true;
-    if (!p.valid) {
-      hasInvalidMonetary = true;
-    } else {
-      hasAnyPresentMonetary = true;
-    }
-    postedBilledMaxCents = Math.max(postedBilledMaxCents, p.value);
-    maxPresentCents = Math.max(maxPresentCents, p.value);
-  }
-
-  for (const col of usageMicrosCols) {
-    const p = parseStrictNonNegIntCell(row[col]);
-    if (!p.present) continue;
-    hasUsage = true;
-    const cents = Math.ceil(p.value / 10_000);
-    if (!p.valid) {
-      hasInvalidMonetary = true;
-    } else {
-      hasAnyPresentMonetary = true;
-    }
-    usageMaxMicros = Math.max(usageMaxMicros, p.value);
-    usageMaxCents = Math.max(usageMaxCents, cents);
-    maxPresentCents = Math.max(maxPresentCents, cents);
-  }
-
-  for (const col of usageUsdCols) {
-    const p = parseStrictUsdCell(row[col]);
-    if (!p.present) continue;
-    hasUsage = true;
-    if (!p.valid) {
-      hasInvalidMonetary = true;
-    } else {
-      hasAnyPresentMonetary = true;
-    }
-    usageMaxMicros = Math.max(usageMaxMicros, p.micros);
-    usageMaxCents = Math.max(usageMaxCents, p.cents);
-    maxPresentCents = Math.max(maxPresentCents, p.cents);
-  }
-
-  return {
-    hasInvalidMonetary,
-    hasAnyPresentMonetary,
-    hasReservation,
-    reservationCents: hasReservation ? reservationMaxCents : null,
-    hasProvisionalUsage,
-    provisionalUsageMicros: hasProvisionalUsage ? provisionalUsageMaxMicros : null,
-    provisionalUsageCentsCeiling: hasProvisionalUsage ? provisionalUsageMaxCents : null,
-    hasPostedBilled,
-    postedBilledCents: hasPostedBilled ? postedBilledMaxCents : null,
-    hasUsage,
-    usageMicros: hasUsage ? usageMaxMicros : null,
-    usageCentsCeiling: hasUsage ? usageMaxCents : null,
-    allPresentMonetaryAreZero:
-      hasAnyPresentMonetary &&
-      !hasInvalidMonetary &&
-      maxPresentCents === 0 &&
-      usageMaxMicros === 0 &&
-      provisionalUsageMaxMicros === 0,
-    conservativeCents: Math.max(
-      reservationMaxCents,
-      provisionalUsageMaxCents,
-      postedBilledMaxCents,
-      usageMaxCents,
-      maxPresentCents,
-    ),
-  };
-}
-
-function quoteIdent(name) {
-  if (!SAFE_SQL_IDENT_RE.test(name)) {
-    throw new OpenAiValidationError(`Unsafe SQLite identifier in legacy database: "${sanitizeDiagnosticText(name)}".`);
-  }
-  return `"${name}"`;
-}
-
-function hasArchivedZeroCancellation(row) {
-  if (!row.cancellation_receipt || !row.cancellation_id || !row.cancellation_sha ||
-      (row.cancellation_floor ?? 0) > 0 || sha256Hex(row.cancellation_receipt) !== row.cancellation_sha) {
-    return false;
-  }
-  try {
-    const receipt = JSON.parse(row.cancellation_receipt);
-    return receipt?.id === row.cancellation_id && isUnbilledCancellation(receipt);
-  } catch {
-    return false;
-  }
-}
-
-function inspectSnapshotDatabase(db, {
-  targetMonth,
-  displayPath,
-  fileSha256,
-  fileBytes,
-  walPresent,
-  snapshotSha256,
-  maxRows = MAX_LEGACY_INSPECT_ROWS,
-}) {
-  db.exec('BEGIN DEFERRED');
-  try {
-    const rawTables = db.prepare(`
-      SELECT name FROM sqlite_master
-      WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-      ORDER BY name ASC
-    `).all();
-
-    const tableSummaries = [];
-    const aggregateStatusCounts = Object.create(null);
-    const requestTablesByMonth = Object.create(null);
-    const summaryTablesByMonth = Object.create(null);
-    const unresolvedRows = [];
-    const blockingReasonsSet = new Set();
-    let recognizedTableCount = 0;
-    let totalLedgerRows = 0;
-    let totalDbRows = 0;
-    let unresolvedCount = 0;
-    let requestTablesSameMonthCents = 0;
-    let summaryTablesSameMonthCents = 0;
-    let totalReservedAllMonthsCents = 0;
-
-    for (const t of rawTables) {
-      const tableName = String(t.name);
-      const qTable = quoteIdent(tableName);
-      const colInfos = db.prepare(`PRAGMA table_info(${qTable})`).all();
-      const columns = colInfos.map(c => String(c.name));
-      const colLowerMap = new Map(columns.map(c => [c.toLowerCase(), c]));
-      const findCols = candidates => candidates.map(c => colLowerMap.get(c)).filter(Boolean);
-
-      const statusCol = findCols([
-        'status', 'state', 'phase', 'lifecycle_status', 'submission_state', 'outcome',
-      ])[0] ?? null;
-      const idCol = findCols([
-        'logical_request_id', 'request_id', 'reservation_id', 'attempt_id', 'operation_id', 'id',
-      ])[0] ?? null;
-      const reservedCols = findCols([
-        'reserved_cents', 'reservation_cents', 'cents', 'amount_cents', 'estimated_cents',
-        'max_cost_cents', 'cost_cents', 'usd_cents', 'carryover_cents',
-      ]);
-      const reservedMicrosCols = findCols([
-        'reserved_micros', 'estimated_micros',
-      ]);
-      const reservedUsdCols = findCols([
-        'reserved_usd', 'estimated_cost_usd', 'amount_usd',
-      ]);
-      const provisionalMicrosCols = findCols([
-        'provisional_usage_cost_micros', 'provisional_micros', 'interim_usage_micros',
-      ]);
-      const postedBilledCols = findCols([
-        'posted_billed_cents', 'billed_cents', 'settled_cents', 'final_cents', 'spent_cents', 'consumed_cents',
-      ]);
-      const usageMicrosCols = findCols([
-        'usage_cost_micros', 'actual_micros', 'cost_micros', 'spent_micros',
-      ]);
-      const usageUsdCols = findCols([
-        'cost_usd', 'actual_cost_usd', 'usage_usd',
-      ]);
-      const monthCols = findCols([
-        'month_utc', 'billing_month', 'period_month', 'year_month', 'month',
-        'created_at', 'reserved_at', 'submitted_at', 'started_at', 'ended_at', 'updated_at', 'timestamp',
-      ]);
-      const holdFlagCols = findCols([
-        'unresolved', 'needs_recovery', 'pending_recovery', 'fenced', 'is_unknown',
-      ]);
-      const confirmedZeroCols = findCols([
-        'confirmed_zero_charge', 'zero_charge_confirmed',
-      ]);
-      const cleanupReqCol = colLowerMap.get('cleanup_required') ?? null;
-      const cleanupStatusCol = colLowerMap.get('cleanup_status') ?? null;
-      const releasedAtCol = colLowerMap.get('released_at') ?? null;
-      const boolLockCol = findCols(['is_locked', 'locked', 'active', 'fenced'])[0] ?? null;
-      const holderCol = findCols(['holder', 'owner', 'owner_id', 'active_request_id', 'pending_request_id', 'request_id'])[0] ?? null;
-
-      const hasReservationSchema = reservedCols.length > 0 || reservedMicrosCols.length > 0 || reservedUsdCols.length > 0;
-      const hasProvisionalSchema = provisionalMicrosCols.length > 0;
-      const hasPostedSchema = postedBilledCols.length > 0;
-      const hasUsageSchema = usageMicrosCols.length > 0 || usageUsdCols.length > 0;
-      const hasMonetaryCols = hasReservationSchema || hasProvisionalSchema || hasPostedSchema || hasUsageSchema;
-
-      const isLockTable = /(?:lock|fence)/i.test(tableName) && !/(?:request|reservation|ledger)/i.test(tableName);
-      const isMetaOrConfigTable = /^(?:meta|metadata|config|settings|schema_version|schema_migrations|alembic_version|openai_ledger_identity|openai_budget_policy|budget_policy|openai_batch_uploads|openai_private_payloads)$/i.test(tableName);
-
-      const isCanonicalNamedLedger = /^(?:requests|reservations|openai_request_ledger|budget_reservations|budget_requests|request_ledger)$/i.test(tableName);
-      if (isCanonicalNamedLedger && (!statusCol || !hasMonetaryCols)) {
-        throw new OpenAiBudgetError(
-          `Legacy table "${sanitizeDiagnosticText(tableName)}" is missing required status or monetary columns.`,
-          { code: 'UNRECOGNIZED_LEGACY_BUDGET_SCHEMA', notDispatched: true },
-        );
-      }
-
-      const isAggregateSummaryTable = !statusCol && !idCol && !isLockTable && !isMetaOrConfigTable &&
-        hasMonetaryCols &&
-        /(?:summary|monthly|spend|budget|total|usage|carryover)/i.test(tableName);
-      const isLedgerTable = !isLockTable && !isMetaOrConfigTable && !isAggregateSummaryTable &&
-        statusCol !== null &&
-        hasMonetaryCols &&
-        (isCanonicalNamedLedger || /(?:reservation|request|ledger|attempt|submission)/i.test(tableName));
-
-      if (isLedgerTable || isAggregateSummaryTable) {
-        recognizedTableCount++;
-      }
-
-      const tableStatusCounts = Object.create(null);
-      let tableUnresolvedCount = 0;
-      let tableSameMonthCents = 0;
-      let rowCount = 0;
-
-      if (!isLockTable && !isAggregateSummaryTable && !isLedgerTable) {
-        rowCount = Number(db.prepare(`SELECT COUNT(*) AS c FROM ${qTable}`).get()?.c ?? 0);
-        totalDbRows += rowCount;
-        if (totalDbRows > maxRows) {
-          throw new OpenAiBudgetError(
-            `Legacy budget SQLite row count exceeds maximum inspectable ceiling (${maxRows}).`,
-            { code: 'LEGACY_DB_TOO_MANY_ROWS', notDispatched: true },
-          );
-        }
-      } else {
-        const neededColsSet = new Set([
-          statusCol,
-          idCol,
-          ...reservedCols,
-          ...reservedMicrosCols,
-          ...reservedUsdCols,
-          ...provisionalMicrosCols,
-          ...postedBilledCols,
-          ...usageMicrosCols,
-          ...usageUsdCols,
-          ...monthCols,
-          ...holdFlagCols,
-          ...confirmedZeroCols,
-          cleanupReqCol,
-          cleanupStatusCol,
-          releasedAtCol,
-          boolLockCol,
-          holderCol,
-        ].filter(Boolean));
-        const select = [...neededColsSet].map(quoteIdent);
-        if (isLedgerTable && ['raw_receipt_json', 'raw_receipt_sha256', 'provider_response_id'].every(col => colLowerMap.has(col))) {
-          // Completed receipts can contain large outputs. Read only candidate cancellation evidence.
-          select.push(`CASE WHEN lower(${quoteIdent(statusCol)}) IN ('cancelled', 'canceled', 'pending_recovery')
-            THEN raw_receipt_json END AS cancellation_receipt`, 'raw_receipt_sha256 AS cancellation_sha',
-            'provider_response_id AS cancellation_id');
-          if (colLowerMap.has('background_usage_floor_micros')) select.push('background_usage_floor_micros AS cancellation_floor');
-        }
-        const selectExpr = select.length ? select.join(', ') : '1 AS _present';
-        const rowIter = db.prepare(`SELECT ${selectExpr} FROM ${qTable}`).iterate();
-
-        for (const row of rowIter) {
-          const idx = rowCount;
-          rowCount++;
-          totalDbRows++;
-          if (totalDbRows > maxRows) {
-            throw new OpenAiBudgetError(
-              `Legacy budget SQLite row count exceeds maximum inspectable ceiling (${maxRows}).`,
-              { code: 'LEGACY_DB_TOO_MANY_ROWS', notDispatched: true },
-            );
-          }
-
-          if (isLockTable) {
-            let activeLock = false;
-            if (releasedAtCol && row[releasedAtCol] !== null && row[releasedAtCol] !== undefined && String(row[releasedAtCol]).trim() !== '') {
-              activeLock = false;
-            } else if (boolLockCol) {
-              const v = row[boolLockCol];
-              activeLock = v === 1 || v === true || /^(?:1|true|locked|active|held)$/i.test(String(v ?? '').trim());
-            } else if (statusCol) {
-              const s = String(row[statusCol] ?? '').trim().toLowerCase();
-              activeLock = !['released', 'unlocked', 'clear', 'idle', 'inactive', 'none', 'closed', '0', 'false'].includes(s);
-            } else if (holderCol) {
-              activeLock = row[holderCol] !== null && row[holderCol] !== undefined && String(row[holderCol]).trim() !== '';
-            } else {
-              activeLock = true;
-            }
-
-            const label = activeLock ? 'active_lock' : 'released_lock';
-            incrementHistogramCount(tableStatusCounts, label, 1);
-            if (activeLock) {
-              tableUnresolvedCount++;
-              unresolvedCount++;
-              blockingReasonsSet.add('active_legacy_lock');
-              if (unresolvedRows.length < 50) {
-                unresolvedRows.push({
-                  table: tableName,
-                  row_id: `lock_row_${idx}`,
-                  status: 'active_lock',
-                  reserved_cents: 0,
-                  month_utc: extractLegacyRowMonthInfo(row, monthCols).monthUtc,
-                });
-              }
-            }
-          } else if (isAggregateSummaryTable) {
-            const monthInfo = extractLegacyRowMonthInfo(row, monthCols);
-            const mon = extractLegacyRowMonetary(row, {
-              reservedCols,
-              reservedMicrosCols,
-              reservedUsdCols,
-              provisionalMicrosCols,
-              postedBilledCols,
-              usageMicrosCols,
-              usageUsdCols,
-            });
-            const badSummaryRow =
-              mon.hasInvalidMonetary ||
-              !mon.hasAnyPresentMonetary ||
-              ((monthInfo.hasUnparseableTimestamp || monthInfo.monthUtc === null) && !mon.allPresentMonetaryAreZero);
-            if (badSummaryRow) {
-              tableUnresolvedCount++;
-              unresolvedCount++;
-              blockingReasonsSet.add('invalid_or_undated_summary_row');
-              if (unresolvedRows.length < 50) {
-                unresolvedRows.push({
-                  table: tableName,
-                  row_id: `summary_row_${idx}`,
-                  status: 'invalid_summary',
-                  reserved_cents: mon.conservativeCents,
-                  month_utc: monthInfo.monthUtc,
-                });
-              }
-            }
-            if (monthInfo.monthUtc !== null) {
-              incrementHistogramCount(summaryTablesByMonth, monthInfo.monthUtc, mon.conservativeCents);
-            }
-            if (monthInfo.monthUtc === targetMonth || monthInfo.monthUtc === null) {
-              tableSameMonthCents += mon.conservativeCents;
-              summaryTablesSameMonthCents += mon.conservativeCents;
-            }
-          } else if (isLedgerTable) {
-            totalLedgerRows++;
-            const rawStatus = statusCol ? row[statusCol] : null;
-            const normStatus = rawStatus === null || rawStatus === undefined || String(rawStatus).trim() === ''
-              ? 'unknown'
-              : sanitizeDiagnosticText(String(rawStatus).trim().toLowerCase()).slice(0, 64);
-            const publicStatusLabel = PUBLIC_KNOWN_LEGACY_STATUS_LABELS.has(normStatus) ? normStatus : 'unknown';
-
-            incrementHistogramCount(tableStatusCounts, publicStatusLabel, 1);
-            incrementHistogramCount(aggregateStatusCounts, publicStatusLabel, 1);
-
-            const explicitHoldFlag = holdFlagCols.some(col => {
-              const v = row[col];
-              return v === 1 || v === true || /^(?:1|true|yes)$/i.test(String(v ?? '').trim());
-            });
-
-            const unfinishedCleanup =
-              ((cleanupReqCol !== null &&
-                (row[cleanupReqCol] === 1 || row[cleanupReqCol] === true) &&
-                (!cleanupStatusCol || row[cleanupStatusCol] !== 'deleted_verified_404')) ||
-                (cleanupStatusCol !== null &&
-                  (row[cleanupStatusCol] === 'pending_cleanup' || row[cleanupStatusCol] === 'delete_failed'))) &&
-              normStatus !== 'not_submitted' &&
-              normStatus !== 'rejected';
-
-            const monthInfo = extractLegacyRowMonthInfo(row, monthCols);
-            const mon = extractLegacyRowMonetary(row, {
-              reservedCols,
-              reservedMicrosCols,
-              reservedUsdCols,
-              provisionalMicrosCols,
-              postedBilledCols,
-              usageMicrosCols,
-              usageUsdCols,
-            });
-
-            const rawConfirmedZero = confirmedZeroCols.some(col => {
-              const v = row[col];
-              return v === 1 || v === true || /^(?:1|true|yes)$/i.test(String(v ?? '').trim());
-            });
-            const hasPositiveObservedConsumption =
-              (mon.postedBilledCents !== null && mon.postedBilledCents > 0) ||
-              (mon.usageMicros !== null && mon.usageMicros > 0) ||
-              (mon.provisionalUsageMicros !== null && mon.provisionalUsageMicros > 0);
-            const contradictoryZeroFlag = rawConfirmedZero && hasPositiveObservedConsumption;
-            const remoteZeroCancellation = !hasPositiveObservedConsumption && hasArchivedZeroCancellation(row);
-            const confirmedZero = (rawConfirmedZero || remoteZeroCancellation) && !hasPositiveObservedConsumption;
-
-            // P0-10 & P0-13: Promo-credit / posted-only zero mask check:
-            // ANY completed or failed row with posted_billed_cents === 0 and no verified usage (unless confirmedZero on non-completed) is held!
-            const promoZeroMaskingUnknownUsage =
-              mon.hasPostedBilled &&
-              mon.postedBilledCents === 0 &&
-              !mon.hasUsage &&
-              (LEGACY_COMPLETED_STATUSES.has(normStatus) || !confirmedZero);
-
-            // Unfinalized interim provisional consumption without final usage or positive posted bill exceeding it is unresolved!
-            const unfinalizedProvisionalConsumption =
-              mon.hasProvisionalUsage &&
-              mon.provisionalUsageMicros > 0 &&
-              !mon.hasUsage &&
-              !(mon.hasPostedBilled && mon.postedBilledCents >= mon.provisionalUsageCentsCeiling);
-
-            let isUnresolved = false;
-            let effectiveRowCents = mon.conservativeCents;
-
-            if (
-              explicitHoldFlag ||
-              mon.hasInvalidMonetary ||
-              contradictoryZeroFlag ||
-              promoZeroMaskingUnknownUsage ||
-              unfinalizedProvisionalConsumption
-            ) {
-              isUnresolved = true;
-            } else if (remoteZeroCancellation) {
-              effectiveRowCents = 0;
-            } else if (LEGACY_COMPLETED_STATUSES.has(normStatus)) {
-              if (!mon.hasAnyPresentMonetary) {
-                isUnresolved = true;
-              } else if (hasUsageSchema && !mon.hasUsage && !confirmedZero) {
-                isUnresolved = true;
-              } else if (hasPostedSchema && hasReservationSchema && !mon.hasPostedBilled && !mon.hasUsage && !confirmedZero) {
-                isUnresolved = true;
-              } else if ((monthInfo.hasUnparseableTimestamp || monthInfo.monthUtc === null) && !mon.allPresentMonetaryAreZero) {
-                isUnresolved = true;
-              } else if (mon.hasUsage) {
-                effectiveRowCents = Math.max(
-                  mon.usageCentsCeiling,
-                  mon.provisionalUsageCentsCeiling ?? 0,
-                  mon.postedBilledCents ?? 0,
-                );
-              } else if (mon.hasPostedBilled) {
-                effectiveRowCents = Math.max(mon.postedBilledCents, mon.provisionalUsageCentsCeiling ?? 0);
-              } else {
-                effectiveRowCents = mon.reservationCents ?? mon.conservativeCents;
-              }
-            } else if (LEGACY_UNSUBMITTED_ZERO_STATUSES.has(normStatus)) {
-              if (!hasPositiveObservedConsumption && (confirmedZero || mon.allPresentMonetaryAreZero)) {
-                effectiveRowCents = 0;
-              } else {
-                isUnresolved = true;
-              }
-            } else if (LEGACY_FAILED_OR_CANCELLED_STATUSES.has(normStatus)) {
-              // P0-10: failed / cancelled / error / expired WITHOUT confirmedZero or verified usage is ALWAYS unresolved even if reservationCents === 0!
-              if (confirmedZero) {
-                effectiveRowCents = 0;
-              } else if (mon.hasUsage) {
-                const settledFailCents = Math.max(
-                  mon.usageCentsCeiling,
-                  mon.provisionalUsageCentsCeiling ?? 0,
-                  mon.postedBilledCents ?? 0,
-                );
-                if ((monthInfo.hasUnparseableTimestamp || monthInfo.monthUtc === null) && settledFailCents > 0) {
-                  isUnresolved = true;
-                } else {
-                  effectiveRowCents = settledFailCents;
-                }
-              } else {
-                isUnresolved = true;
-              }
-            } else {
-              isUnresolved = true;
-            }
-
-            if (!isUnresolved && monthInfo.hasUnparseableTimestamp && effectiveRowCents > 0) {
-              isUnresolved = true;
-            }
-
-            totalReservedAllMonthsCents += effectiveRowCents;
-            if (monthInfo.monthUtc !== null) {
-              incrementHistogramCount(requestTablesByMonth, monthInfo.monthUtc, effectiveRowCents);
-            }
-            if (monthInfo.monthUtc === targetMonth || monthInfo.monthUtc === null) {
-              tableSameMonthCents += effectiveRowCents;
-              requestTablesSameMonthCents += effectiveRowCents;
-            }
-
-            if (isUnresolved) {
-              tableUnresolvedCount++;
-              unresolvedCount++;
-              blockingReasonsSet.add(`unresolved_row:${tableName}:${publicStatusLabel}`);
-              if (unresolvedRows.length < 50) {
-                const rawRowId = idCol ? row[idCol] : `row_${idx}`;
-                unresolvedRows.push({
-                  table: tableName,
-                  row_id: sanitizeDiagnosticText(String(rawRowId ?? `row_${idx}`)).slice(0, 96),
-                  status: publicStatusLabel,
-                  reserved_cents: effectiveRowCents,
-                  month_utc: monthInfo.monthUtc,
-                });
-              }
-            }
-          }
-        }
-      }
-
-      tableSummaries.push({
-        name: tableName,
-        kind: isLockTable
-          ? 'lock'
-          : (isLedgerTable ? 'ledger' : (isAggregateSummaryTable ? 'summary' : 'metadata')),
-        columns,
-        row_count: rowCount,
-        status_counts: tableStatusCounts,
-        unresolved_count: tableUnresolvedCount,
-        same_month_reserved_cents: tableSameMonthCents,
-      });
-    }
-
-    if (recognizedTableCount === 0) {
-      throw new OpenAiBudgetError(
-        `SQLite file "${displayPath}" does not contain any recognized legacy OpenAI budget ledger or summary table.`,
-        { code: 'UNRECOGNIZED_LEGACY_BUDGET_SCHEMA', notDispatched: true },
-      );
-    }
-
-    const blockingReasons = [...blockingReasonsSet];
-    const hasHolds = unresolvedCount > 0 || blockingReasons.length > 0;
-    const sameMonthReservedCents = Math.max(requestTablesSameMonthCents, summaryTablesSameMonthCents);
-
-    const observedMonths = new Set([
-      ...Object.keys(requestTablesByMonth),
-      ...Object.keys(summaryTablesByMonth),
-      targetMonth,
-    ]);
-    const monthlyReservedCentsByMonth = Object.create(null);
-    let maxSumAcrossObservedMonths = 0;
-    for (const m of [...observedMonths].sort()) {
-      const mCents = Math.max(
-        Object.hasOwn(requestTablesByMonth, m) ? requestTablesByMonth[m] : 0,
-        Object.hasOwn(summaryTablesByMonth, m) ? summaryTablesByMonth[m] : 0,
-        m === targetMonth ? sameMonthReservedCents : 0,
-      );
-      monthlyReservedCentsByMonth[m] = mCents;
-      maxSumAcrossObservedMonths += mCents;
-    }
-
-    const summary = {
-      recognized_schema: true,
-      all_months_complete: true,
-      month_utc: targetMonth,
-      db_path: displayPath,
-      file_sha256: fileSha256,
-      snapshot_sha256: snapshotSha256,
-      wal_present: walPresent,
-      file_bytes: fileBytes,
-      total_rows: totalLedgerRows,
-      total_db_rows: totalDbRows,
-      status_counts: aggregateStatusCounts,
-      unresolved_count: unresolvedCount,
-      unresolved_rows: unresolvedRows,
-      blocking_reasons: blockingReasons,
-      has_unresolved_holds: hasHolds,
-      same_month_reserved_cents: sameMonthReservedCents,
-      monthly_reserved_cents_by_month: monthlyReservedCentsByMonth,
-      total_reserved_cents_all_months: Math.max(totalReservedAllMonthsCents, sameMonthReservedCents, maxSumAcrossObservedMonths),
-      safe_to_reconcile: !hasHolds,
-      tables: tableSummaries,
-    };
-    assertSafeStoredValue(summary, 'legacy_budget_summary');
-    return summary;
-  } finally {
-    try { db.exec('COMMIT'); } catch { /* ignore */ }
-  }
-}
-
-/**
- * Open a legacy autopilot OpenAI budget SQLite file STRICTLY READ-ONLY, never creating
- * directories, files, or WAL/SHM sidecars in the original directory, and summarize its
- * rows, statuses, unresolved/unknown holds, and per-month reserved_cents.
- */
-export function inspectLegacyAutopilotBudget(
-  legacySqlitePath,
-  { monthUtc = currentMonthUtc(), maxRows = MAX_LEGACY_INSPECT_ROWS } = {},
-) {
-  const resolvedPath = normalizeFilesystemPathInput(legacySqlitePath);
-  if (!resolvedPath) {
-    throw new OpenAiValidationError('legacySqlitePath must be a nonempty file path string.');
-  }
-  assertPositiveInt(maxRows, 'maxRows');
-  const targetMonth = assertValidMonthUtc(monthUtc, 'monthUtc');
-  const displayPath = sanitizeDisplayPath(resolvedPath);
-
-  let fileStat;
-  try {
-    fileStat = statSync(resolvedPath);
-  } catch (error) {
-    throw new OpenAiBudgetError(
-      `Legacy budget SQLite file cannot be opened read-only (${error.code ?? 'open_failed'}: ${displayPath}).`,
-      { code: 'LEGACY_DB_UNREADABLE', notDispatched: true },
-    );
-  }
-  if (!fileStat.isFile()) {
-    throw new OpenAiBudgetError(
-      `Legacy budget SQLite path is not a regular file (${displayPath}).`,
-      { code: 'LEGACY_DB_NOT_FILE', notDispatched: true },
-    );
-  }
-
-  let canonicalRealPath;
-  let connection;
-  try {
-    canonicalRealPath = realpathSync.native(resolvedPath);
-    connection = openReadOnlySqlite(canonicalRealPath, { fingerprint: true });
-  } catch (error) {
-    throw new OpenAiBudgetError(
-      `Legacy budget SQLite file could not be opened read-only (${error.code ?? 'open_failed'}: ${displayPath}).`,
-      { code: 'LEGACY_DB_UNREADABLE', notDispatched: true },
-    );
-  }
-
-  const { db, directory, source } = connection;
-  try {
-    const summary = inspectSnapshotDatabase(db, {
-      targetMonth,
-      displayPath,
-      maxRows,
-      ...source,
-    });
-    inspectedLegacySources.set(summary, {
-      canonicalRealPath,
-      sourcePathSha256: sha256Hex(canonicalPathKey(canonicalRealPath)),
-      inspectedAtMs: nextInspectionStampMs(),
-    });
-    return deepFreeze(summary);
-  } finally {
-    closeOwnedSqlite(db, directory);
-  }
-}
-
 export class OpenAiBudgetLedger {
   /**
    * @param {string | DatabaseSync | { db: DatabaseSync, readOnly?: boolean, dbPath?: string }} dbOrPath
@@ -1480,7 +604,6 @@ export class OpenAiBudgetLedger {
       }
       this.dbPath = this._mainFile || ':memory:';
       if (!this.readOnly) {
-        this._assertNoPinnedLegacySourceCollision();
         this._initializeSchema();
       }
     } else {
@@ -1541,7 +664,6 @@ export class OpenAiBudgetLedger {
       this.db = new DatabaseSync(this.dbPath, { timeout: 5000, enableForeignKeyConstraints: true });
       try {
         this._mainFile = queryMainFileFromDatabaseSync(this.db);
-        this._assertNoPinnedLegacySourceCollision();
         if (this._mainFile) {
           if (this.db.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') {
             this.db.exec('PRAGMA journal_mode = WAL;');
@@ -1573,34 +695,6 @@ export class OpenAiBudgetLedger {
 
   isMemoryDatabase() {
     return this._mainFile === '';
-  }
-
-  _assertNoPinnedLegacySourceCollision() {
-    if (!this._mainFile) return;
-    // Old and standalone selection databases may predate the policy table or
-    // this binding. Current ledgers need only the actual collision lookup.
-    let pathSha256 = mainPathDigests.get(this.db);
-    if (pathSha256 === undefined) {
-      pathSha256 = sha256Hex(canonicalPathKey(this._mainFile));
-      mainPathDigests.set(this.db, pathSha256);
-    }
-    let collision;
-    try {
-      collision = this.db.prepare(`
-      SELECT 1 FROM openai_budget_policy
-      WHERE legacy_source_path_sha256 = ?
-      LIMIT 1
-    `).get(pathSha256);
-    } catch (error) {
-      if (error.errcode === 1 && /^no such (table|column): (openai_budget_policy|legacy_source_path_sha256)$/.test(error.message)) return;
-      throw error;
-    }
-    if (collision) {
-      throw new OpenAiBudgetError(
-        'Writable SQLite target collides with the pinned legacy budget SQLite source.',
-        { code: 'LEGACY_SOURCE_DESTINATION_COLLISION', notDispatched: true },
-      );
-    }
   }
 
   _migrateSchema() {
@@ -1882,74 +976,6 @@ export class OpenAiBudgetLedger {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Cross-Process Persistent Canonical Ledger Registry & Policy Management
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Evidenced operator API key rotation or note update for a ledger scope.
-   * Requires a nonempty operator `note` and a file-backed ledger.
-   */
-  rotateOrRelocateCanonicalBinding({
-    accountScope = 'openai-default',
-    newCredentialFingerprintSha256 = undefined,
-    note,
-  } = {}) {
-    this._assertWritable();
-    this._assertNoOuterTransaction('rotateOrRelocateCanonicalBinding');
-    if (this._mainFile === '') {
-      throw new OpenAiPolicyError(
-        'rotateOrRelocateCanonicalBinding requires a file-backed SQLite ledger.',
-        { code: 'IN_MEMORY_LEDGER_FORBIDDEN_ON_LIVE', notDispatched: true },
-      );
-    }
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    const cleanNote = sanitizeSafeNote(note, 'operator_note');
-    if (!cleanNote) {
-      throw new OpenAiValidationError('rotateOrRelocateCanonicalBinding requires a nonempty operator note.');
-    }
-    const nextFp = newCredentialFingerprintSha256 !== undefined && newCredentialFingerprintSha256 !== null
-      ? assertSha256Hex(newCredentialFingerprintSha256, 'newCredentialFingerprintSha256')
-      : null;
-
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const existingPolicy = this.db.prepare('SELECT * FROM openai_budget_policy WHERE account_scope = ?').get(scope);
-      if (!existingPolicy) {
-        throw new OpenAiBudgetError(
-          `Cannot rotate or relocate canonical binding for "${scope}" before budget policy initialization.`,
-          { code: 'BUDGET_POLICY_NOT_FOUND', notDispatched: true },
-        );
-      }
-      if (nextFp !== null) {
-        const otherScopeRow = this.db.prepare(`
-          SELECT account_scope FROM openai_budget_policy
-          WHERE credential_fingerprint_sha256 = ? AND account_scope != ?
-          LIMIT 1
-        `).get(nextFp, scope);
-        if (otherScopeRow) {
-          throw new OpenAiPolicyError(
-            `Credential fingerprint is already bound to account_scope "${otherScopeRow.account_scope}".`,
-            { code: 'CREDENTIAL_SCOPE_SPLIT_FORBIDDEN', notDispatched: true },
-          );
-        }
-      }
-
-      const effectiveFp = nextFp ?? existingPolicy.credential_fingerprint_sha256 ?? null;
-
-      this.db.prepare(`
-        UPDATE openai_budget_policy
-        SET credential_fingerprint_sha256 = ?,
-            policy_note = ?,
-            updated_at = ?
-        WHERE account_scope = ?
-      `).run(effectiveFp, cleanNote, now, scope);
-
-      return this.getPolicy(scope);
-    });
-  }
-
   _defaultPolicyView(accountScope = 'openai-default') {
     const scope = assertSafeOpenAiAccountScope(accountScope);
     return {
@@ -2042,7 +1068,7 @@ export class OpenAiBudgetLedger {
       existing.credential_fingerprint_sha256 !== fp
     ) {
       throw new OpenAiPolicyError(
-        `account_scope "${scope}" is already bound to a different credential fingerprint; use rotateOrRelocateCanonicalBinding with an operator note for key rotation.`,
+        `account_scope "${scope}" is already bound to a different credential fingerprint.`,
         { code: 'CREDENTIAL_SCOPE_MISMATCH', notDispatched: true },
       );
     }
@@ -2102,7 +1128,6 @@ export class OpenAiBudgetLedger {
     maxSameMonthPendingRecoveryCents = undefined,
     autoRechargeOffConfirmed = undefined,
     hardMonthlyLimitConfirmed = undefined,
-    expectedLegacySourcePath = undefined,
     note = undefined,
   } = {}) {
     this._assertWritable();
@@ -2122,20 +1147,6 @@ export class OpenAiBudgetLedger {
     if (hardMonthlyLimitConfirmed !== undefined && typeof hardMonthlyLimitConfirmed !== 'boolean') {
       throw new OpenAiValidationError('hardMonthlyLimitConfirmed must be a boolean when provided.');
     }
-    let pinnedSourceSha = null;
-    if (expectedLegacySourcePath !== undefined && expectedLegacySourcePath !== null) {
-      const expectedPath = normalizeFilesystemPathInput(expectedLegacySourcePath);
-      if (!expectedPath) {
-        throw new OpenAiValidationError('expectedLegacySourcePath must be a valid filesystem path.');
-      }
-      if (areSamePhysicalSqliteFile(expectedPath, this._mainFile)) {
-        throw new OpenAiBudgetError(
-          'expectedLegacySourcePath and destination ledger resolve to the same file.',
-          { code: 'LEGACY_SOURCE_DESTINATION_COLLISION', notDispatched: true },
-        );
-      }
-      pinnedSourceSha = sha256Hex(canonicalPathKey(expectedPath));
-    }
     const safeNote = note !== undefined ? sanitizeSafeNote(note, 'policy_note') : undefined;
     const now = this._nowIso();
 
@@ -2148,34 +1159,25 @@ export class OpenAiBudgetLedger {
         autoRechargeOffConfirmed,
         hardMonthlyLimitConfirmed,
       });
-      if (pinnedSourceSha && existing?.legacy_source_path_sha256 && existing.legacy_source_path_sha256 !== pinnedSourceSha) {
-        throw new OpenAiBudgetError(
-          `account_scope "${scope}" is already pinned to a different legacy budget source.`,
-          { code: 'LEGACY_SOURCE_MISMATCH', notDispatched: true },
-        );
-      }
-
       this.db.prepare(`
         INSERT INTO openai_budget_policy (
           account_scope, enabled, monthly_limit_cents, same_month_pending_buffer_cents,
-          auto_recharge_off_confirmed, hard_monthly_limit_confirmed, legacy_source_path_sha256,
+          auto_recharge_off_confirmed, hard_monthly_limit_confirmed,
           allow_stage4_media, policy_note, created_at, updated_at
         ) VALUES ($scope, $enabled, $monthlyLimit, $pendingBuffer, $autoRechargeOff, $hardMonthlyLimit,
-                  $sourceSha, 0, $note, $now, $now)
+                  0, $note, $now, $now)
         ON CONFLICT(account_scope) DO UPDATE SET
           enabled = excluded.enabled,
           monthly_limit_cents = excluded.monthly_limit_cents,
           same_month_pending_buffer_cents = excluded.same_month_pending_buffer_cents,
           auto_recharge_off_confirmed = excluded.auto_recharge_off_confirmed,
           hard_monthly_limit_confirmed = excluded.hard_monthly_limit_confirmed,
-          legacy_source_path_sha256 = excluded.legacy_source_path_sha256,
           allow_stage4_media = 0,
           policy_note = excluded.policy_note,
           updated_at = excluded.updated_at
       `).run({
         scope,
         ...billing,
-        sourceSha: pinnedSourceSha ?? existing?.legacy_source_path_sha256 ?? null,
         note: safeNote === undefined ? existing?.policy_note ?? null : safeNote,
         now,
       });
@@ -2183,294 +1185,6 @@ export class OpenAiBudgetLedger {
     });
   }
 
-  reconcileLegacySummary(legacySummary, {
-    accountScope = 'openai-default',
-    enable = undefined,
-    monthlyLimitCents = undefined,
-    sameMonthPendingBufferCents = undefined,
-    maxSameMonthPendingRecoveryCents = undefined,
-    autoRechargeOffConfirmed = undefined,
-    hardMonthlyLimitConfirmed = undefined,
-    allowSyntheticSummaryForTests = false,
-    expectedLegacySourcePath = undefined,
-    allowLegacySourceSwitch = false,
-    note = null,
-  } = {}) {
-    this._assertWritable();
-    if (this.db.isTransaction && !this._inTx) {
-      throw new OpenAiBudgetError(
-        'reconcileLegacySummary cannot execute inside an external SQLite transaction; state must commit independently.',
-        { code: 'LEDGER_OUTER_TRANSACTION_FORBIDDEN', notDispatched: true },
-      );
-    }
-
-    if (typeof allowSyntheticSummaryForTests !== 'boolean') {
-      throw new OpenAiValidationError('allowSyntheticSummaryForTests must be a boolean.');
-    }
-    if (typeof allowLegacySourceSwitch !== 'boolean') {
-      throw new OpenAiValidationError('allowLegacySourceSwitch must be a boolean.');
-    }
-    if (!legacySummary || typeof legacySummary !== 'object' || Array.isArray(legacySummary)) {
-      throw new OpenAiValidationError('legacySummary must be an object produced by inspectLegacyAutopilotBudget.');
-    }
-
-    if (allowSyntheticSummaryForTests === true && !this.isTestLedger) {
-      throw new OpenAiPolicyError(
-        'allowSyntheticSummaryForTests is forbidden on production ledgers (testMode: false).',
-        { code: 'UNVERIFIED_SYNTHETIC_BASELINE', notDispatched: true },
-      );
-    }
-
-    const verified = inspectedLegacySources.get(legacySummary);
-    if (verified && areSamePhysicalSqliteFile(verified.canonicalRealPath, this._mainFile)) {
-      throw new OpenAiBudgetError(
-        'Legacy budget SQLite source and destination ledger resolve to the same file.',
-        { code: 'LEGACY_SOURCE_DESTINATION_COLLISION', notDispatched: true },
-      );
-    }
-    const hasExpectedSource = expectedLegacySourcePath !== undefined && expectedLegacySourcePath !== null;
-    if (hasExpectedSource && (!verified || !areSamePhysicalSqliteFile(expectedLegacySourcePath, verified.canonicalRealPath))) {
-      throw new OpenAiBudgetError(
-        'legacySummary does not match expectedLegacySourcePath.',
-        { code: 'LEGACY_SOURCE_MISMATCH', notDispatched: true },
-      );
-    }
-
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    if (legacySummary.recognized_schema !== true) {
-      throw new OpenAiBudgetError(
-        'legacySummary must carry recognized_schema: true from inspectLegacyAutopilotBudget.',
-        { code: 'UNRECOGNIZED_LEGACY_BUDGET_SCHEMA', notDispatched: true },
-      );
-    }
-    const fileSha = assertSha256Hex(legacySummary.file_sha256, 'legacySummary.file_sha256');
-    const snapshotSha = legacySummary.snapshot_sha256
-      ? assertSha256Hex(legacySummary.snapshot_sha256, 'legacySummary.snapshot_sha256')
-      : fileSha;
-    const monthUtc = assertValidMonthUtc(legacySummary.month_utc, 'legacySummary.month_utc');
-    const unresolvedCount = assertNonNegInt(legacySummary.unresolved_count, 'legacySummary.unresolved_count');
-    const sameMonthCents = assertNonNegInt(
-      legacySummary.same_month_reserved_cents,
-      'legacySummary.same_month_reserved_cents',
-    );
-    if (legacySummary.blocking_reasons !== undefined && !Array.isArray(legacySummary.blocking_reasons)) {
-      throw new OpenAiValidationError('legacySummary.blocking_reasons must be an array when provided.');
-    }
-    const blockingReasons = Array.isArray(legacySummary.blocking_reasons)
-      ? legacySummary.blocking_reasons.map(r => sanitizeDiagnosticText(String(r)))
-      : [];
-    const hasHolds = Boolean(legacySummary.has_unresolved_holds) || unresolvedCount > 0 || blockingReasons.length > 0;
-    const allMonthsComplete = Boolean(verified || legacySummary.all_months_complete === true);
-    const nextBaselineMode = verified ? 'verified_production' : 'synthetic_test_only';
-
-    const perMonthEntries = new Map();
-    perMonthEntries.set(monthUtc, sameMonthCents);
-    if (
-      legacySummary.monthly_reserved_cents_by_month &&
-      typeof legacySummary.monthly_reserved_cents_by_month === 'object' &&
-      !Array.isArray(legacySummary.monthly_reserved_cents_by_month)
-    ) {
-      for (const mKey of Object.keys(legacySummary.monthly_reserved_cents_by_month)) {
-        const cleanM = assertValidMonthUtc(mKey, `monthly_reserved_cents_by_month["${mKey}"]`);
-        const mVal = assertNonNegInt(
-          legacySummary.monthly_reserved_cents_by_month[mKey],
-          `monthly_reserved_cents_by_month["${cleanM}"]`,
-        );
-        perMonthEntries.set(cleanM, Math.max(perMonthEntries.get(cleanM) ?? 0, mVal));
-      }
-    }
-
-    const safeNote = sanitizeSafeNote(note, 'policy_note');
-    const now = this._nowIso();
-
-    if (hasHolds) {
-      // Commit revocation before returning the unresolved-hold error.
-      this._assertNoOuterTransaction('reconcileLegacySummary');
-      this._withImmediateTx(() => {
-        const existing = this._getPolicyForLegacyReconciliation(scope, verified);
-        this.db.prepare(`
-          INSERT INTO openai_budget_policy (
-            account_scope, enabled, monthly_limit_cents, auto_recharge_off_confirmed,
-            hard_monthly_limit_confirmed, baseline_mode, legacy_reconciled, legacy_budget_sha256,
-            legacy_source_path_sha256, legacy_inspected_at_ms, allow_stage4_media, created_at, updated_at
-          ) VALUES ($scope, 0, $limit, 0, 0, 'unreconciled', 0, $snapshotSha, $pathSha, $stamp, 0, $now, $now)
-          ON CONFLICT(account_scope) DO UPDATE SET
-            enabled = 0,
-            baseline_mode = 'unreconciled',
-            legacy_reconciled = 0,
-            legacy_budget_sha256 = excluded.legacy_budget_sha256,
-            legacy_source_path_sha256 = excluded.legacy_source_path_sha256,
-            legacy_inspected_at_ms = excluded.legacy_inspected_at_ms,
-            updated_at = excluded.updated_at
-        `).run({
-          scope,
-          limit: DEFAULT_MONTHLY_LIMIT_CENTS,
-          snapshotSha,
-          pathSha: existing?.legacy_source_path_sha256 ?? verified?.sourcePathSha256 ?? null,
-          stamp: verified?.inspectedAtMs ?? existing?.legacy_inspected_at_ms ?? null,
-          now,
-        });
-      });
-
-      throw new OpenAiBudgetError(
-        `Refusing OpenAI budget activation for "${scope}": legacy budget database contains ${unresolvedCount} unresolved/unknown hold(s) that must be reconciled first.`,
-        {
-          code: 'LEGACY_UNRESOLVED_HOLD',
-          notDispatched: true,
-          details: {
-            unresolved_count: unresolvedCount,
-            blocking_reasons: blockingReasons,
-            month_utc: monthUtc,
-          },
-        },
-      );
-    }
-
-    if (monthlyLimitCents !== undefined) {
-      validateMonthlyLimitCents(monthlyLimitCents, 'monthlyLimitCents');
-    }
-    const pendingBufferOverride = resolveSameMonthPendingBufferOverride(
-      sameMonthPendingBufferCents, maxSameMonthPendingRecoveryCents,
-    );
-    if (enable !== undefined && typeof enable !== 'boolean') {
-      throw new OpenAiValidationError('enable must be a boolean when provided.');
-    }
-    if (autoRechargeOffConfirmed !== undefined && typeof autoRechargeOffConfirmed !== 'boolean') {
-      throw new OpenAiValidationError('autoRechargeOffConfirmed must be a boolean when provided.');
-    }
-    if (hardMonthlyLimitConfirmed !== undefined && typeof hardMonthlyLimitConfirmed !== 'boolean') {
-      throw new OpenAiValidationError('hardMonthlyLimitConfirmed must be a boolean when provided.');
-    }
-
-    const storedSummaryObj = {
-      recognized_schema: true,
-      all_months_complete: allMonthsComplete,
-      month_utc: monthUtc,
-      total_rows: legacySummary.total_rows ?? 0,
-      status_counts: legacySummary.status_counts ?? {},
-      unresolved_count: 0,
-      same_month_reserved_cents: sameMonthCents,
-      file_sha256: fileSha,
-      snapshot_sha256: snapshotSha,
-    };
-    assertSafeStoredValue(storedSummaryObj, 'legacySummary');
-    const summaryJson = canonicalJson(storedSummaryObj);
-
-    return this._withImmediateTx(() => {
-      const existing = this._getPolicyForLegacyReconciliation(scope, verified);
-      const pinnedSourceSha = existing?.legacy_source_path_sha256;
-      if (
-        verified && pinnedSourceSha && verified.sourcePathSha256 !== pinnedSourceSha &&
-        !(allowLegacySourceSwitch && hasExpectedSource && safeNote)
-      ) {
-        throw new OpenAiBudgetError(
-          `Inspected legacy budget source for "${scope}" does not match the pinned legacy source; switching requires allowLegacySourceSwitch: true, matching expectedLegacySourcePath, and an operator note.`,
-          { code: 'LEGACY_SOURCE_MISMATCH', notDispatched: true },
-        );
-      }
-
-      if ((enable ?? (existing?.enabled === 1)) && !this.testMode && !verified) {
-        throw new OpenAiPolicyError(
-          `Production OpenAI budget policy for "${scope}" requires a verified_production legacy baseline.`,
-          { code: 'UNVERIFIED_SYNTHETIC_BASELINE', notDispatched: true },
-        );
-      }
-      const billing = resolveBillingPolicy(scope, existing, {
-        enabled: enable,
-        monthlyLimitCents,
-        pendingBufferOverride,
-        autoRechargeOffConfirmed,
-        hardMonthlyLimitConfirmed,
-      });
-
-      const upsertCarryover = this.db.prepare(`
-        INSERT INTO openai_legacy_carryover (
-          account_scope, month_utc, carryover_cents, source_sha256, summary_json, reconciled_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(account_scope, month_utc) DO UPDATE SET
-          carryover_cents = MAX(openai_legacy_carryover.carryover_cents, excluded.carryover_cents),
-          source_sha256 = excluded.source_sha256,
-          summary_json = excluded.summary_json,
-          reconciled_at = excluded.reconciled_at
-        RETURNING carryover_cents
-      `);
-      let effectiveSnapshotMonthCarryover = sameMonthCents;
-      for (const [entryMonth, entryCents] of perMonthEntries) {
-        const priorPolicyCarryover = existing?.legacy_reconciled_month_utc === entryMonth
-          ? (existing.legacy_carryover_cents ?? 0)
-          : 0;
-        const row = upsertCarryover.get(
-          scope, entryMonth, Math.max(priorPolicyCarryover, entryCents), snapshotSha, summaryJson, now,
-        );
-        if (entryMonth === monthUtc) effectiveSnapshotMonthCarryover = row.carryover_cents;
-      }
-
-      this.db.prepare(`
-        INSERT INTO openai_budget_policy (
-          account_scope, enabled, monthly_limit_cents, same_month_pending_buffer_cents,
-          auto_recharge_off_confirmed, hard_monthly_limit_confirmed,
-          baseline_mode, legacy_reconciled, legacy_reconciled_month_utc, reconciled_snapshot_month_utc,
-          legacy_carryover_cents, legacy_source_sha256, legacy_budget_sha256, legacy_source_path_sha256,
-          legacy_all_months_complete, legacy_inspected_at_ms, legacy_summary_json, legacy_reconciled_at,
-          allow_stage4_media, policy_note, created_at, updated_at
-        ) VALUES (
-          $scope, $enabled, $monthlyLimit, $pendingBuffer, $autoRechargeOff, $hardMonthlyLimit,
-          $baselineMode, 1, $monthUtc, $monthUtc, $carryover, $snapshotSha, $snapshotSha, $pathSha,
-          $monthsComplete, $stamp, $summaryJson, $now, 0, $note, $now, $now
-        )
-        ON CONFLICT(account_scope) DO UPDATE SET
-          enabled = excluded.enabled,
-          monthly_limit_cents = excluded.monthly_limit_cents,
-          same_month_pending_buffer_cents = excluded.same_month_pending_buffer_cents,
-          auto_recharge_off_confirmed = excluded.auto_recharge_off_confirmed,
-          hard_monthly_limit_confirmed = excluded.hard_monthly_limit_confirmed,
-          baseline_mode = excluded.baseline_mode,
-          legacy_reconciled = 1,
-          legacy_reconciled_month_utc = excluded.legacy_reconciled_month_utc,
-          reconciled_snapshot_month_utc = excluded.reconciled_snapshot_month_utc,
-          legacy_carryover_cents = excluded.legacy_carryover_cents,
-          legacy_source_sha256 = excluded.legacy_source_sha256,
-          legacy_budget_sha256 = excluded.legacy_budget_sha256,
-          legacy_source_path_sha256 = excluded.legacy_source_path_sha256,
-          legacy_all_months_complete = excluded.legacy_all_months_complete,
-          legacy_inspected_at_ms = excluded.legacy_inspected_at_ms,
-          legacy_summary_json = excluded.legacy_summary_json,
-          legacy_reconciled_at = excluded.legacy_reconciled_at,
-          allow_stage4_media = 0,
-          policy_note = excluded.policy_note,
-          updated_at = excluded.updated_at
-      `).run({
-        scope,
-        ...billing,
-        baselineMode: nextBaselineMode,
-        monthUtc,
-        carryover: effectiveSnapshotMonthCarryover,
-        snapshotSha,
-        pathSha: verified?.sourcePathSha256 ?? pinnedSourceSha ?? null,
-        monthsComplete: Number(allMonthsComplete || existing?.legacy_all_months_complete === 1),
-        stamp: verified?.inspectedAtMs ?? existing?.legacy_inspected_at_ms ?? null,
-        summaryJson,
-        now,
-        note: safeNote ?? existing?.policy_note ?? null,
-      });
-
-      return this.getPolicy(scope);
-    });
-  }
-
-  _getPolicyForLegacyReconciliation(scope, verified) {
-    const existing = this.db.prepare('SELECT * FROM openai_budget_policy WHERE account_scope = ?').get(scope);
-    const priorStamp = existing?.legacy_inspected_at_ms;
-    if (verified && priorStamp != null && verified.inspectedAtMs <= priorStamp) {
-      throw new OpenAiBudgetError(
-        `Refusing stale or replayed legacy budget summary for "${scope}". Run a fresh inspectLegacyAutopilotBudget.`,
-        { code: 'STALE_LEGACY_SUMMARY_REPLAY', notDispatched: true },
-      );
-    }
-    return existing;
-  }
-
-  // ---------------------------------------------------------------------------
   // Durable Batch Upload Receipts (`openai_batch_uploads`) & Private Payloads
   // ---------------------------------------------------------------------------
 
@@ -2743,7 +1457,7 @@ export class OpenAiBudgetLedger {
       WHERE attempt_id = ? AND stage = ?
     `).get(cleanAttemptId, cleanStage);
     if (!row || row.raw_bytes === null || row.raw_bytes === undefined) return null;
-    const buf = Buffer.isBuffer(row.raw_bytes) ? Buffer.from(row.raw_bytes) : Buffer.from(row.raw_bytes);
+    const buf = Buffer.from(row.raw_bytes);
     if (sha256Hex(buf) !== row.raw_sha256) {
       throw new OpenAiBudgetError(
         `Stored private payload for attempt "${cleanAttemptId}" stage "${cleanStage}" failed SHA-256 readback verification.`,
@@ -3320,80 +2034,6 @@ export class OpenAiBudgetLedger {
   /**
    * Record a local `not_submitted` audit row (0 cents reserved) without dispatching.
    */
-  recordNotSubmitted({
-    logicalRequestId,
-    accountScope = 'openai-default',
-    monthUtc = currentMonthUtc(this._nowDate()),
-    endpoint,
-    model,
-    serviceTier = 'standard',
-    payloadSha256,
-    packetSha256 = null,
-    reason = 'Request rejected locally before submission.',
-  }) {
-    this._assertWritable();
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    const month = assertValidMonthUtc(monthUtc, 'monthUtc');
-    if (typeof logicalRequestId !== 'string' || !logicalRequestId.trim()) {
-      throw new OpenAiValidationError('logicalRequestId must be a nonempty string.');
-    }
-    const cleanLogicalId = logicalRequestId.trim();
-    assertSafeStoredValue(cleanLogicalId, 'logicalRequestId');
-    const cleanEndpoint = assertSafeShortLabel(endpoint, 'endpoint');
-    const cleanModel = assertSafeShortLabel(model, 'model');
-    const cleanTier = assertSafeShortLabel(serviceTier ?? 'standard', 'serviceTier', 32);
-    const pSha = assertSha256Hex(payloadSha256, 'payloadSha256');
-    const pktSha = packetSha256 ? assertSha256Hex(packetSha256, 'packetSha256') : null;
-    const cleanReason = sanitizeSafeNote(reason, 'diagnostic_reason');
-    const attemptId = generatePiiSafeUuid();
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const existing = this.db.prepare(
-        'SELECT * FROM openai_request_ledger WHERE logical_request_id = ?',
-      ).get(cleanLogicalId);
-      if (existing) {
-        if (existing.account_scope !== scope) {
-          throw new OpenAiBudgetError(
-            `logical_request_id "${sanitizeDiagnosticText(cleanLogicalId)}" is not accessible under account_scope "${scope}".`,
-            { code: 'ATTEMPT_SCOPE_MISMATCH' },
-          );
-        }
-        if (existing.payload_sha256 !== pSha) {
-          throw new OpenAiBudgetError(
-            `logical_request_id "${cleanLogicalId}" cannot be reused with a different payload_sha256.`,
-            { code: 'PAYLOAD_HASH_MISMATCH' },
-          );
-        }
-        return this._hydrateAttemptRow(existing);
-      }
-      this.db.prepare(`
-        INSERT INTO openai_request_ledger (
-          attempt_id, logical_request_id, account_scope, month_utc,
-          endpoint, model, service_tier, payload_sha256, packet_sha256,
-          status, reserved_cents, confirmed_zero_charge,
-          cleanup_required, cleanup_status, diagnostic_reason,
-          created_at, updated_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_submitted', 0, 1, 0, 'not_requested', ?, ?, ?, ?)
-      `).run(
-        attemptId,
-        cleanLogicalId,
-        scope,
-        month,
-        cleanEndpoint,
-        cleanModel,
-        cleanTier,
-        pSha,
-        pktSha,
-        cleanReason,
-        now,
-        now,
-        now,
-      );
-      return this.getAttemptById(attemptId);
-    });
-  }
-
   _checkLockedLogicalIdCollisionsInTx(scope, cleanLogicalId, lockedLogicalIds) {
     const checkSet = new Set([cleanLogicalId]);
     if (Array.isArray(lockedLogicalIds)) {
@@ -3658,8 +2298,7 @@ export class OpenAiBudgetLedger {
         : (Array.isArray(batchManifest?.locked_logical_ids) ? batchManifest.locked_logical_ids : null);
       this._checkLockedLogicalIdCollisionsInTx(scope, cleanLogicalId, effectiveLockedIds);
 
-      // 3. P1-36: Enforce budget policy enablement, billing controls,
-      // AND local credential compatibility BEFORE registering in the canonical registry!
+      // Recheck the committed policy and credential under the reservation lock.
       const rawPolicyRow = this.db.prepare('SELECT * FROM openai_budget_policy WHERE account_scope = ?').get(scope);
       if (!rawPolicyRow || rawPolicyRow.enabled !== 1) {
         throw new OpenAiBudgetError(
@@ -5356,60 +3995,4 @@ export class OpenAiBudgetLedger {
 
 export function openOpenAiBudgetLedger(dbOrPath = ':memory:', options = {}) {
   return new OpenAiBudgetLedger(dbOrPath, options);
-}
-
-function destinationMainFile(dbOrLedger) {
-  if (typeof dbOrLedger === 'string') {
-    if (dbOrLedger.trim() === ':memory:') return '';
-    const file = normalizeFilesystemPathInput(dbOrLedger);
-    if (file) return file;
-    throw new OpenAiValidationError('dbOrLedger must be a valid SQLite file path.');
-  }
-  if (dbOrLedger instanceof OpenAiBudgetLedger) return dbOrLedger._mainFile;
-  if (dbOrLedger instanceof DatabaseSync) return queryMainFileFromDatabaseSync(dbOrLedger);
-  if (dbOrLedger?.db instanceof DatabaseSync) {
-    const file = queryMainFileFromDatabaseSync(dbOrLedger.db);
-    assertBorrowedPathHint(file, dbOrLedger.dbPath);
-    return file;
-  }
-  throw new OpenAiValidationError(
-    'dbOrLedger must be a file path string, ":memory:", OpenAiBudgetLedger, DatabaseSync, or SelectionStore.',
-  );
-}
-
-/**
- * Reconcile an inspected legacy budget or path into the ledger.
- * Check the source and destination before opening a writable database.
- */
-export function reconcileLegacyBudgetIntoStore(dbOrLedger, legacySummaryOrPath, options = {}) {
-  const destination = destinationMainFile(dbOrLedger);
-  const fromPath = typeof legacySummaryOrPath === 'string';
-  if (!fromPath && (!legacySummaryOrPath || typeof legacySummaryOrPath !== 'object' || Array.isArray(legacySummaryOrPath))) {
-    throw new OpenAiValidationError('legacySummaryOrPath must be a file path string or inspected summary object.');
-  }
-  const source = fromPath
-    ? legacySummaryOrPath
-    : inspectedLegacySources.get(legacySummaryOrPath)?.canonicalRealPath;
-  if (areSamePhysicalSqliteFile(source, destination)) {
-    throw new OpenAiBudgetError(
-      'Legacy budget SQLite source and destination ledger resolve to the same file.',
-      { code: 'LEGACY_SOURCE_DESTINATION_COLLISION', notDispatched: true },
-    );
-  }
-
-  const summary = fromPath
-    ? inspectLegacyAutopilotBudget(legacySummaryOrPath, { monthUtc: options.monthUtc })
-    : legacySummaryOrPath;
-
-  if (dbOrLedger instanceof OpenAiBudgetLedger) {
-    return dbOrLedger.reconcileLegacySummary(summary, options);
-  }
-  const ledger = new OpenAiBudgetLedger(dbOrLedger, {
-    testMode: Boolean(options.testMode === true),
-  });
-  try {
-    return ledger.reconcileLegacySummary(summary, options);
-  } finally {
-    ledger.close();
-  }
 }

@@ -1,9 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 
 // The two stores can share a file or be initialized independently. Each owns
 // one half of SQLite's single user_version word. Zero means not yet migrated.
@@ -38,31 +37,12 @@ export function closeOwnedSqlite(db, directory) {
   }
 }
 
-export function openReadOnlySqlite(file, { fingerprint = false, immutable = false } = {}) {
+export function openReadOnlySqlite(file, { immutable = false } = {}) {
   const walPath = `${file}-wal`;
   const journalPath = `${file}-journal`;
   const hasWal = !immutable && existsSync(walPath);
   const hasJournal = !immutable && existsSync(journalPath);
   const needsSnapshot = hasWal || hasJournal;
-  const mainBytes = needsSnapshot || fingerprint ? readFileSync(file) : null;
-  const walBytes = hasWal ? readFileSync(walPath) : null;
-  const journalBytes = hasJournal ? readFileSync(journalPath) : null;
-
-  let source = null;
-  if (fingerprint) {
-    const fileSha256 = sha256Hex(mainBytes);
-    source = {
-      fileSha256,
-      fileBytes: mainBytes.length,
-      walPresent: hasWal,
-      snapshotSha256: sha256Hex(canonicalJson({
-        main_sha256: fileSha256,
-        wal_sha256: walBytes ? sha256Hex(walBytes) : null,
-        journal_sha256: journalBytes ? sha256Hex(journalBytes) : null,
-      })),
-    };
-  }
-
   let db;
   let directory;
   try {
@@ -73,9 +53,9 @@ export function openReadOnlySqlite(file, { fingerprint = false, immutable = fals
       const privateData = !isAbsolute(fromProjectData) && fromProjectData.split(sep)[0] !== '..';
       directory = mkdtempSync(join(privateData ? projectData : tmpdir(), 'sqlite-readonly-'));
       const snapshot = join(directory, 'snapshot.sqlite3');
-      writeFileSync(snapshot, mainBytes, { mode: 0o600 });
-      if (walBytes) writeFileSync(`${snapshot}-wal`, walBytes, { mode: 0o600 });
-      if (journalBytes) writeFileSync(`${snapshot}-journal`, journalBytes, { mode: 0o600 });
+      copyFileSync(file, snapshot);
+      if (hasWal) copyFileSync(walPath, `${snapshot}-wal`);
+      if (hasJournal) copyFileSync(journalPath, `${snapshot}-journal`);
       // Recover a hot rollback journal only on the private copy. All handles
       // returned to the caller are opened read-only at the SQLite level.
       if (hasJournal) {
@@ -86,7 +66,7 @@ export function openReadOnlySqlite(file, { fingerprint = false, immutable = fals
     } else {
       db = new DatabaseSync(`${pathToFileURL(file).href}?immutable=1`, { readOnly: true, timeout: 5000 });
     }
-    return { db, directory, source };
+    return { db, directory };
   } catch (error) {
     closeOwnedSqlite(db, directory);
     throw error;

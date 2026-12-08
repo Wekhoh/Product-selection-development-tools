@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -23,8 +22,8 @@ import { runPhase2Cli } from '../src/phase2-cli.mjs';
 import { attachCandidateEvidenceReview, runOptionalStage12LunaTriage, runOptionalTerraWorkflowTask } from '../src/pipeline.mjs';
 import { renderReport } from '../src/report.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
-import { openSelectionStore, sha256Hex } from '../src/store.mjs';
-import { makeCapturingStreams, makeJsonResponse, syntheticOpenAiEnv } from './helpers/test-fixtures.mjs';
+import { sha256Hex } from '../src/store.mjs';
+import { configureTestBudget, makeCapturingStreams, makeJsonResponse, syntheticOpenAiEnv } from './helpers/test-fixtures.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SYNTHETIC_BATCH_PATH = join(REPO_ROOT, 'fixtures', 'synthetic-batch.json');
@@ -190,21 +189,7 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
     assert.equal(EVIDENCE_REVIEW_JSON_SCHEMA.additionalProperties, false);
 
     const ledger = openOpenAiBudgetLedger(':memory:');
-    ledger.reconcileLegacySummary({
-      recognized_schema: true,
-      month_utc: '2026-11',
-      total_rows: 2,
-      status_counts: { complete: 2 },
-      unresolved_count: 0,
-      has_unresolved_holds: false,
-      same_month_reserved_cents: 620,
-      file_sha256: 'a'.repeat(64),
-    }, {
-      enable: true,
-      autoRechargeOffConfirmed: true,
-      hardMonthlyLimitConfirmed: true,
-      allowSyntheticSummaryForTests: true,
-    });
+    configureTestBudget(ledger, { monthUtc: '2026-11', carryoverCents: 620 });
 
     const testKey = ['test', 'token', 'alpha99'].join('_');
     const candidates = [
@@ -312,96 +297,31 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
     ledger.close();
   });
 
-  it('supports openai-status & openai-reconcile on canonical legacy requests(cents, status=complete) schema without touching legacy bytes', async () => {
+  it('reads persisted carryover and atomically reconciles budget policy and pending requests', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'p4-cli-budget-'));
     try {
-      const legacyDbPath = join(tempDir, 'legacy-budget.sqlite3');
       const targetDbPath = join(tempDir, 'selection.sqlite');
-
-      // Seed SelectionStore DB first (without openai_* tables yet)
-      const selStore = openSelectionStore(targetDbPath);
-      selStore.close();
-
-      // Build canonical legacy requests(request_id, cents, status, started_at, ended_at, evidence) SQLite DB
-      const legDb = new DatabaseSync(legacyDbPath);
-      legDb.exec(`
-        CREATE TABLE requests (
-          request_id TEXT PRIMARY KEY,
-          cents INTEGER NOT NULL,
-          status TEXT NOT NULL,
-          started_at TEXT NOT NULL,
-          ended_at TEXT,
-          evidence TEXT
-        );
-      `);
-      const ins = legDb.prepare('INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?)');
-      ins.run('selection-oct-01', 310, 'complete', '2026-10-30T05:52:20+00:00', '2026-10-30T05:52:24+00:00', '{}');
-      ins.run('selection-nov-01', 310, 'complete', '2026-11-05T10:08:38+00:00', '2026-11-05T10:08:40+00:00', '{}');
-      ins.run('selection-nov-02', 310, 'complete', '2026-11-09T02:16:06+00:00', '2026-11-09T02:16:33+00:00', '{}');
-      legDb.close();
-      // Ensure no leftover -wal/-shm sidecars
-      assert.equal(existsSync(`${legacyDbPath}-wal`), false);
-      const legacyShaBefore = sha256Hex(readFileSync(legacyDbPath));
+      const seed = openOpenAiBudgetLedger(targetDbPath, { testMode: true });
+      configureTestBudget(seed, { monthUtc: '2026-11', carryoverCents: 620, enabled: false,
+        autoRechargeOffConfirmed: false, hardMonthlyLimitConfirmed: false });
+      seed.close();
       const targetShaBefore = sha256Hex(readFileSync(targetDbPath));
 
-      // 1) Read-only `openai-status` touches ZERO bytes on BOTH targetDbPath and legacyDbPath!
       const s1 = makeCapturingStreams();
       const code1 = await runPhase2Cli([
         'openai-status',
         '--db', targetDbPath,
-        '--legacy-budget', legacyDbPath,
         '--month', '2026-11',
       ], s1);
       assert.equal(code1, 0, s1.getErr());
-      assert.equal(sha256Hex(readFileSync(legacyDbPath)), legacyShaBefore);
       assert.equal(sha256Hex(readFileSync(targetDbPath)), targetShaBefore);
-      assert.equal(existsSync(`${legacyDbPath}-wal`), false);
-      assert.equal(existsSync(`${legacyDbPath}-shm`), false);
+      for (const suffix of ['-wal', '-shm', '-journal']) assert.equal(existsSync(targetDbPath + suffix), false);
 
       const statusPayload = JSON.parse(s1.getOut());
       assert.equal(statusPayload.status.read_only, true);
       assert.equal(statusPayload.status.policy.enabled, false);
-      assert.equal(statusPayload.legacy_budget.total_rows, 3);
-      assert.equal(statusPayload.legacy_budget.unresolved_count, 0);
-      assert.equal(statusPayload.legacy_budget.same_month_reserved_cents, 620);
-      assert.equal(statusPayload.legacy_budget.total_reserved_cents_all_months, 930);
-      assert.equal(s1.getOut().includes(legacyShaBefore), false, 'CLI stdout must not leak raw legacy DB fingerprint');
+      assert.equal(statusPayload.status.monthly.legacy_carryover_cents, 620);
       assert.equal(detectRawPii(s1.getOut()), null);
-
-      // P0-11: Reject hardlink & directory-junction aliases pointing `--db` at canonical `--legacy-budget` BEFORE writable open!
-      const hardlinkAlias = join(tempDir, 'hardlink-alias.sqlite3');
-      linkSync(legacyDbPath, hardlinkAlias);
-      const junctionParent = join(tempDir, 'real-leg-dir');
-      mkdirSync(junctionParent, { recursive: true });
-      const realLegInDir = join(junctionParent, 'budget.sqlite3');
-      writeFileSync(realLegInDir, readFileSync(legacyDbPath));
-      const realLegSha = sha256Hex(readFileSync(realLegInDir));
-      const junctionAliasDir = join(tempDir, 'junction-leg-dir');
-      symlinkSync(junctionParent, junctionAliasDir, 'junction');
-
-      const sHardlink = makeCapturingStreams();
-      const codeHardlink = await runPhase2Cli([
-        'openai-reconcile',
-        '--db', hardlinkAlias,
-        '--legacy-budget', legacyDbPath,
-      ], sHardlink);
-      assert.equal(codeHardlink, 2);
-      assert.equal(sha256Hex(readFileSync(legacyDbPath)), legacyShaBefore);
-      assert.equal(existsSync(`${legacyDbPath}-wal`), false);
-      assert.equal(existsSync(`${legacyDbPath}-shm`), false);
-      // Remove temporary hardlink alias after P0-11 check so legacyDbPath returns to nlink=1 for P0-12 strict inspection!
-      rmSync(hardlinkAlias, { force: true });
-
-      const sJunction = makeCapturingStreams();
-      const codeJunction = await runPhase2Cli([
-        'openai-reconcile',
-        '--db', join(junctionAliasDir, 'budget.sqlite3'),
-        '--legacy-budget', realLegInDir,
-      ], sJunction);
-      assert.equal(codeJunction, 2);
-      assert.equal(sha256Hex(readFileSync(realLegInDir)), realLegSha);
-      assert.equal(existsSync(`${realLegInDir}-wal`), false);
-      assert.equal(existsSync(`${realLegInDir}-shm`), false);
 
       // 2) Enabling directly on a fresh blank DB succeeds once billing controls are confirmed (no legacy deadlock!)
       const blankEnableDbPath = join(tempDir, 'blank-enable.sqlite');
@@ -421,7 +341,6 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
       const codeNoBillingConfirm = await runPhase2Cli([
         'openai-reconcile',
         '--db', targetDbPath,
-        '--legacy-budget', legacyDbPath,
         '--enable',
         '--month', '2026-11',
       ], sNoBillingConfirm);
@@ -431,27 +350,24 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
       const codeOverLimit = await runPhase2Cli([
         'openai-reconcile',
         '--db', targetDbPath,
-        '--legacy-budget', legacyDbPath,
         '--monthly-limit-cents', '20001',
         '--month', '2026-11',
       ], sOverLimit);
       assert.equal(codeOverLimit, 2);
 
-      // 3) Reconcile legacy baseline + enable + set monthly limit, then settle a pending_recovery fence
+      // 3) Enable and set the monthly limit, then settle a pending_recovery fence
       const s2 = makeCapturingStreams();
       const code2 = await runPhase2Cli([
         'openai-reconcile',
         '--db', targetDbPath,
-        '--legacy-budget', legacyDbPath,
         '--enable',
         '--confirm-auto-recharge-off',
         '--confirm-hard-limit',
         '--monthly-limit-cents', '20000',
         '--month', '2026-11',
-        '--note', 'Reconciled clean historical baseline',
+        '--note', 'Confirmed platform billing controls',
       ], s2);
       assert.equal(code2, 0, s2.getErr());
-      assert.equal(sha256Hex(readFileSync(legacyDbPath)), legacyShaBefore);
       const recPayload = JSON.parse(s2.getOut());
       assert.equal(recPayload.status.policy.enabled, true);
       assert.equal(recPayload.status.policy.legacy_reconciled, true);
@@ -461,7 +377,7 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
       // Insert an ambiguous pending_recovery attempt and verify reconciliation guardrails via CLI
       const ledger = openOpenAiBudgetLedger(targetDbPath, {
         testMode: true,
-        canonicalRegistryPath: join(tempDir, 'canonical-registry.sqlite'),
+
       });
       const attempt = ledger.reserveBillableRequest({
         logicalRequestId: 'cli-test-fence-01',
@@ -548,46 +464,10 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
       assert.equal(Object.hasOwn(settledJson.status.policy, 'legacy_budget_sha256'), false);
       assert.equal(Object.hasOwn(settledJson.status.monthly, 'blocking_attempt_ids'), false);
       assert.equal(Object.hasOwn(settledJson.status, 'active_fences'), false);
-      assert.equal(sSettleOk.getOut().includes(legacyShaBefore), false);
       assert.equal(typeof settledJson.private_receipt_ref, 'string');
       assert.equal(settledJson.reconciled_attempt.attempt_id, attempt.attempt_id);
       assert.equal(settledJson.status.monthly.effective_committed_cents, 620);
 
-      // P0-09: Newly discovered legacy hold combined with nonexistent `--attempt` MUST revoke enabled policy BEFORE exiting!
-      const holdLegPath = join(tempDir, 'legacy-with-hold.sqlite3');
-      const holdLegDb = new DatabaseSync(holdLegPath);
-      holdLegDb.exec(`
-        CREATE TABLE requests (
-          request_id TEXT PRIMARY KEY,
-          cents INTEGER NOT NULL,
-          status TEXT NOT NULL,
-          started_at TEXT NOT NULL,
-          ended_at TEXT,
-          evidence TEXT
-        );
-      `);
-      holdLegDb.prepare('INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?)').run(
-        'selection-nov-hold', 400, 'pending_recovery', '2026-11-12T01:00:00+00:00', null, '{}',
-      );
-      holdLegDb.close();
-
-      const sHoldPlusMissingAttempt = makeCapturingStreams();
-      const codeHoldPlusMissing = await runPhase2Cli([
-        'openai-reconcile',
-        '--db', targetDbPath,
-        '--legacy-budget', holdLegPath,
-        '--month', '2026-11',
-        '--attempt', 'nonexistent-attempt-id',
-        '--status', 'failed_known',
-        '--confirmed-zero-charge',
-        '--note', 'Unrelated missing attempt',
-      ], sHoldPlusMissingAttempt);
-      assert.equal(codeHoldPlusMissing, 2);
-      const sCheckRevoked = makeCapturingStreams();
-      await runPhase2Cli(['openai-status', '--db', targetDbPath, '--month', '2026-11'], sCheckRevoked);
-      const revokedStatus = JSON.parse(sCheckRevoked.getOut());
-      assert.equal(revokedStatus.status.policy.enabled, false, 'discovered legacy hold must durably revoke enabled policy before exiting');
-      assert.equal(revokedStatus.status.policy.legacy_reconciled, false);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

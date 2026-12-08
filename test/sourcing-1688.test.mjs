@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { openSelectionStore } from '../src/store.mjs';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { assembleAndCommitLiveBatch, normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
@@ -15,7 +15,6 @@ import { isShenzhenDestination, scrubLocalUserPaths, validateSourcingVerifier168
 import { verifyReviewVariantOwnership } from '../src/provider-guards.mjs';
 import { ceilDivBig } from '../src/utils/rational.mjs';
 import { validateJsonAgainstStrictSchema } from '../src/utils/json-schema.mjs';
-import { openSelectionStore } from '../src/store.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
 import { renderReport } from '../src/report.mjs';
@@ -471,42 +470,6 @@ test('SQLite keeps a zero-set pending or rejected receipt separate from its 100-
     delete noCount.actual_complete_sets;
     assert.equal(store.recordSourcingQuote1688(noCount).quote.actual_complete_sets, 0);
   } finally { store.close(); }
-});
-
-test('Reopening a database with the previous minimum-one constraint corrects only unverified evidence', () => {
-  withTempDir('sourcing-previous-schema-', dir => {
-    const dbPath = join(dir, 'previous.sqlite');
-    const store = openSelectionStore(dbPath);
-    try {
-      store.upsertCandidateForm({
-        form_id: syntheticKitQuote.form_id, product_family_key: 'synthetic', label: 'Kit',
-        buyer_task: 'Store tools', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-      });
-      const form = store.getCandidateForm(syntheticKitQuote.form_id);
-      const verified = normalizeCanonical1688QuoteInput(bindQuoteEvidence(syntheticKitQuote, form), { form });
-      for (const status of ['verified', 'superseded_uncompetitive', 'pending', 'rejected_spec']) {
-        store.recordSourcingQuote1688({ ...verified, quote_id: status, quote_status: status, actual_complete_sets: 100 });
-      }
-      const currentDdl = store.db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'sourcing_quotes_1688'").get().sql;
-      const oldDdl = currentDdl.replace(/actual_complete_sets INTEGER NOT NULL[^\n]+/, 'actual_complete_sets INTEGER NOT NULL CHECK(actual_complete_sets >= 1),');
-      store.db.exec(`PRAGMA user_version=0; ALTER TABLE sourcing_quotes_1688 RENAME TO seed_quotes;
-        ${oldDdl}; INSERT INTO sourcing_quotes_1688 SELECT * FROM seed_quotes; DROP TABLE seed_quotes;`);
-    } finally { store.close(); }
-    for (let open = 0; open < 2; open++) {
-      const migrated = openSelectionStore(dbPath);
-      try {
-        for (const status of ['verified', 'superseded_uncompetitive', 'pending', 'rejected_spec']) {
-          const quoted = migrated.getQuoteById(status);
-          assert.equal(quoted.quote_status, status);
-          assert.equal(quoted.actual_sets, 100);
-          assert.equal(quoted.actual_complete_sets, ['verified', 'superseded_uncompetitive'].includes(status) ? 100 : 0, status);
-        }
-        assert.throws(() => migrated.db.prepare("UPDATE sourcing_quotes_1688 SET actual_complete_sets = 0 WHERE quote_id = 'verified'").run(), /CHECK/);
-        assert.throws(() => migrated.db.prepare("UPDATE sourcing_quotes_1688 SET actual_complete_sets = -1 WHERE quote_id = 'pending'").run(), /CHECK/);
-        assert.deepEqual(migrated.db.prepare('PRAGMA foreign_key_check').all(), []);
-      } finally { migrated.close(); }
-    }
-  });
 });
 
 test('Issue #28 (Luna red-line-only non-overreach): Luna never auto-excludes powered items, suspected patents, uncertain niches, adult exemptions, or soft-avoid items', () => {
@@ -1580,118 +1543,31 @@ const ISSUE23_WIN_2027 = {
   inbound: { from: '2027-01-15', through: '2027-10-14' },
 };
 
-test('Issue #23 (ADR-0002): SQLite CHECK migration allows null domestic_freight_cny_total on verified bare-goods quotes, preserves factory_id, and ranks superseded_uncompetitive on bare-goods price', () => {
-  withTempDir('issue23-sqlite-', dir => {
-    const dbPath = join(dir, 'legacy-check.sqlite');
-    const rawDb = new DatabaseSync(dbPath);
-    rawDb.exec(`
-      CREATE TABLE candidate_forms (
-        form_id TEXT PRIMARY KEY,
-        product_family_key TEXT NOT NULL,
-        label TEXT NOT NULL,
-        buyer_task TEXT NOT NULL,
-        saleable_set_composition_json TEXT NOT NULL,
-        spec_version INTEGER NOT NULL DEFAULT 1,
-        spec_sha256 TEXT NOT NULL,
-        lifecycle_status TEXT NOT NULL DEFAULT 'discovered',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE TABLE sourcing_quotes_1688 (
-        quote_id TEXT PRIMARY KEY,
-        form_id TEXT NOT NULL REFERENCES candidate_forms(form_id),
-        spec_version INTEGER NOT NULL CHECK(spec_version >= 1),
-        sku_lines_json TEXT NOT NULL,
-        order_plan_json TEXT,
-        pack_multiple INTEGER NOT NULL CHECK(pack_multiple >= 1),
-        moq_sets INTEGER NOT NULL CHECK(moq_sets >= 1),
-        actual_sets INTEGER NOT NULL CHECK(actual_sets >= 1),
-        actual_complete_sets INTEGER NOT NULL CHECK(actual_complete_sets >= 1),
-        goods_cny_total REAL CHECK((quote_status IN ('pending', 'incomplete_cross_factory_kit') AND (goods_cny_total IS NULL OR goods_cny_total > 0)) OR (quote_status NOT IN ('pending', 'incomplete_cross_factory_kit') AND goods_cny_total IS NOT NULL AND goods_cny_total > 0)),
-        domestic_freight_cny_total REAL CHECK((quote_status IN ('pending', 'incomplete_cross_factory_kit') AND (domestic_freight_cny_total IS NULL OR domestic_freight_cny_total >= 0)) OR (quote_status NOT IN ('pending', 'incomplete_cross_factory_kit') AND domestic_freight_cny_total IS NOT NULL AND domestic_freight_cny_total >= 0)),
-        pkg_json TEXT,
-        fx_cny_per_usd REAL CHECK(fx_cny_per_usd > 0),
-        factory_id TEXT,
-        spec_variant_key TEXT,
-        kit_note TEXT,
-        goods_first_order_promotion INTEGER NOT NULL CHECK(goods_first_order_promotion IN (0, 1)),
-        freight_first_order_promotion INTEGER NOT NULL CHECK(freight_first_order_promotion IN (0, 1)),
-        lead_time_days INTEGER CHECK(lead_time_days IS NULL OR lead_time_days >= 0),
-        sensitive_freebie_flags_json TEXT NOT NULL,
-        redacted_destination TEXT NOT NULL,
-        redacted_screenshot_path TEXT,
-        redacted_webp_sha256 TEXT,
-        raw_readback_ref TEXT,
-        observed_at TEXT NOT NULL,
-        expires_at TEXT,
-        quote_status TEXT NOT NULL CHECK(quote_status IN ('verified', 'superseded_uncompetitive', 'incomplete_cross_factory_kit', 'rejected_promo', 'rejected_spec', 'expired', 'pending')),
-        created_at TEXT NOT NULL
-      );
-      INSERT INTO candidate_forms VALUES ('f-mig', 'fam-mig', 'Mig Test', 'Task', '[{"component_id":"unit","qty_per_saleable_set":1}]', 1, 'sha1', 'gate1a_passed', '2026-11-26T00:00:00Z', '2026-11-26T00:00:00Z');
-      INSERT INTO sourcing_quotes_1688 VALUES (
-        'q-old-fac', 'f-mig', 1, '[]', NULL, 1, 100, 100, 100, 4500, 120, NULL, 7.2, 'fac-legacy-1', 'std-v1', NULL,
-        0, 0, 7, '{}', '广东深圳', NULL, NULL, NULL, '2026-11-26T00:00:00Z', NULL, 'verified', '2026-11-26T00:00:00Z'
-      );
-    `);
-    rawDb.close();
-
-    const store = openSelectionStore(dbPath);
-    try {
-      const preserved = store.getQuoteById('q-old-fac');
-      assert.equal(preserved.factory_id, 'fac-legacy-1', 'Migration must preserve existing factory_id column');
-
-      const qBare = store.recordSourcingQuote1688({
-        quote_id: 'q-bare-cheaper',
-        form_id: 'f-mig',
-        factory_id: 'fac-bare-2',
-        spec_variant_key: 'std-v1',
-        observed_at: '2026-11-26T10:00:00Z',
-        redacted_destination: '广东深圳',
-        goods_first_order_promotion: false,
-        quote_status: 'verified',
-        goods_cny_total: 4000,
-        domestic_freight_cny_total: null,
-        fx_cny_per_usd: 7.2,
-        raw_readback_ref: 'readback://1688/offer-2',
-        ui_readback: DEFAULT_R59_UI_READBACK,
-        sku_lines: [{
-          component_id: 'unit',
-          offer_id: 'offer-2',
-          sku_id: 'sku-2',
-          factory_id: 'fac-bare-2',
-          pack_multiple: 1,
-          qty_per_saleable_set: 1,
-          moq_qty: 100,
-          ordered_qty: 100,
-          unit_price_cny: 40,
-          regular_goods_promo_false: true,
-        }],
-      });
-      assert.equal(qBare.quote.quote_status, 'verified');
-      assert.equal(qBare.quote.domestic_freight_cny_total, null);
-      assert.equal(store.getQuoteById('q-old-fac').quote_status, 'superseded_uncompetitive');
-
-      const qBareWithAdvisory = store.recordSourcingQuote1688(makeSingleSkuCheckout({
-        quote_id: 'q-bare-advisory',
-        form_id: 'f-mig',
-        factory_id: 'fac-bare-3',
-        spec_variant_key: 'std-v1',
-        observed_at: '2026-11-26T11:00:00Z',
-        quote_status: 'verified',
-        domestic_freight_cny_total: 500,
-        fx_cny_per_usd: 7.2,
-        raw_readback_ref: 'readback://1688/offer-3',
-        sku: {
-          component_id: 'unit', offer_id: 'offer-3', sku_id: 'sku-3', factory_id: 'fac-bare-3',
-          unit_price_cny: 38,
-        },
-      }));
-      assert.equal(qBareWithAdvisory.quote.quote_status, 'verified');
-      assert.equal(store.getQuoteById('q-bare-cheaper').quote_status, 'superseded_uncompetitive');
-    } finally {
-      store.close();
+test('verified quotes preserve factory identity and rank by bare-goods price when freight is unknown or advisory', () => {
+  const store = openSelectionStore(':memory:');
+  try {
+    store.upsertCandidateForm({
+      form_id: 'f-mig', product_family_key: 'fam-mig', label: 'Kit', buyer_task: 'Store tools',
+      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+    });
+    function recordQuote(id, factory, price, freight) {
+      return store.recordSourcingQuote1688(makeSingleSkuCheckout({
+        quote_id: id, form_id: 'f-mig', factory_id: factory, spec_variant_key: 'std-v1',
+        observed_at: '2026-11-26T10:00:00Z', quote_status: 'verified',
+        domestic_freight_cny_total: freight, fx_cny_per_usd: 7.2, raw_readback_ref: 'readback://1688/' + id,
+        sku: { component_id: 'unit', offer_id: id, sku_id: id, factory_id: factory, unit_price_cny: price },
+      })).quote;
     }
-  });
+    assert.equal(recordQuote('first', 'factory-1', 45, 120).factory_id, 'factory-1');
+    const bare = recordQuote('bare', 'factory-2', 40, null);
+    assert.equal(bare.quote_status, 'verified');
+    assert.equal(bare.domestic_freight_cny_total, null);
+    assert.equal(store.getQuoteById('first').quote_status, 'superseded_uncompetitive');
+    assert.equal(recordQuote('advisory', 'factory-3', 38, 500).quote_status, 'verified');
+    assert.equal(store.getQuoteById('bare').quote_status, 'superseded_uncompetitive');
+  } finally {
+    store.close();
+  }
 });
 
 test('Issue #23 (ADR-0001 + ADR-0002): end-to-end Gate 1A -> Gate 1B -> solveMinPrice -> CLI reverse-1688 -> profit-check -> scoreBatch -> HTML report bare-goods screening & disclosure', async () => {
@@ -1776,7 +1652,7 @@ test('Issue #23 (ADR-0001 + ADR-0002): end-to-end Gate 1A -> Gate 1B -> solveMin
   });
 });
 
-test('Issue #23 Astra audit regressions (P1-1..P1-5 & P2-1..P2-5): advisory freight never kills, US-West cannot spoof via outer label, steady-state parity, 200-set order_units, omitted domestic_freight bare-goods card, Kaiqi default ¥10/kg, legacy migration re-rank, and advisory 50kg/dest note', async () => {
+test('Issue #23 Astra audit regressions (P1-1..P1-5 & P2-1..P2-5): advisory freight never kills, US-West cannot spoof via outer label, steady-state parity, 200-set order_units, omitted domestic_freight bare-goods card, Kaiqi default ¥10/kg, and advisory 50kg/dest note', async () => {
   await withTempDirAsync('issue23-astra-', async dir => {
 
     const usWestInner = { carton_count: 5, weight_per_carton_kg: 12, rate_cny_per_kg: 8.48, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0, destination_scope: 'us_west_single' };
@@ -1890,43 +1766,6 @@ test('Issue #23 Astra audit regressions (P1-1..P1-5 & P2-1..P2-5): advisory frei
     assert.equal(hcKaiqiDefault.realized_2027_off_peak.status, 'verified');
     assert.match(hcKaiqiDefault.advisory_replenishment_note ?? '', /50 kg/, '60 kg / 5 warehouses (<50 kg/dest) must surface replenishment note in profit-check');
 
-    const legacyRankDb = join(dir, 'legacy-rerank.sqlite');
-    const rawR = new DatabaseSync(legacyRankDb);
-    try {
-      rawR.exec(`
-        CREATE TABLE candidate_forms (
-          form_id TEXT PRIMARY KEY, product_family_key TEXT NOT NULL, spec_version INTEGER NOT NULL DEFAULT 1,
-          spec_sha256 TEXT NOT NULL, label TEXT NOT NULL, buyer_task TEXT NOT NULL,
-          saleable_set_composition_json TEXT NOT NULL, lifecycle_status TEXT NOT NULL DEFAULT 'discovered',
-          created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-        );
-        CREATE TABLE sourcing_quotes_1688 (
-          quote_id TEXT PRIMARY KEY, form_id TEXT NOT NULL REFERENCES candidate_forms(form_id),
-          spec_version INTEGER NOT NULL, sku_lines_json TEXT NOT NULL, order_plan_json TEXT,
-          pack_multiple INTEGER NOT NULL, moq_sets INTEGER NOT NULL, actual_sets INTEGER NOT NULL, actual_complete_sets INTEGER NOT NULL,
-          goods_cny_total REAL CHECK(goods_cny_total > 0),
-          domestic_freight_cny_total REAL CHECK((quote_status IN ('pending', 'incomplete_cross_factory_kit') AND (domestic_freight_cny_total IS NULL OR domestic_freight_cny_total >= 0)) OR (quote_status NOT IN ('pending', 'incomplete_cross_factory_kit') AND domestic_freight_cny_total IS NOT NULL AND domestic_freight_cny_total >= 0)),
-          pkg_json TEXT, fx_cny_per_usd REAL, factory_id TEXT, spec_variant_key TEXT, kit_note TEXT,
-          goods_first_order_promotion INTEGER NOT NULL, freight_first_order_promotion INTEGER NOT NULL,
-          lead_time_days INTEGER, sensitive_freebie_flags_json TEXT NOT NULL, redacted_destination TEXT NOT NULL,
-          redacted_screenshot_path TEXT, redacted_webp_sha256 TEXT, raw_readback_ref TEXT,
-          observed_at TEXT NOT NULL, expires_at TEXT, quote_status TEXT NOT NULL, created_at TEXT NOT NULL
-        );
-        INSERT INTO candidate_forms VALUES ('f-rank','f-rank',1,'abc','L','T','[]','discovered','2026-11-20T00:00:00Z','2026-11-20T00:00:00Z');
-        INSERT INTO sourcing_quotes_1688 VALUES
-          ('q-a-38','f-rank',1,'[]',NULL,1,100,100,100,3800,500,NULL,7.2,'fac-a','v1',NULL,0,0,7,'{}','广东深圳',NULL,NULL,'rb://a','2026-11-20T00:00:00Z',NULL,'superseded_uncompetitive','2026-11-20T00:00:00Z'),
-          ('q-b-40','f-rank',1,'[]',NULL,1,100,100,100,4000,0,NULL,7.2,'fac-b','v1',NULL,0,0,7,'{}','广东深圳',NULL,NULL,'rb://b','2026-11-20T01:00:00Z',NULL,'verified','2026-11-20T01:00:00Z');
-      `);
-    } finally {
-      rawR.close();
-    }
-    const migratedRankStore = openSelectionStore(legacyRankDb);
-    try {
-      assert.equal(migratedRankStore.getQuoteById('q-a-38').quote_status, 'verified', 'Migration must promote cheaper bare-goods quote A (¥38)');
-      assert.equal(migratedRankStore.getQuoteById('q-b-40').quote_status, 'superseded_uncompetitive', 'Migration must supersede pricier bare-goods quote B (¥40)');
-    } finally {
-      migratedRankStore.close();
-    }
   });
 });
 
@@ -2029,44 +1868,6 @@ test('Issue #23 adversarial review regressions: Kaiqi default ¥10/kg parity, us
     assert.equal(solveRes.code, 0);
     const solveCliOut = JSON.parse(solveRes.stdout);
     assert.match(solveCliOut.advisory_replenishment_note ?? '', /50 kg/);
-
-    const expDbPath = join(dir, 'expired-immunity.sqlite');
-    const rawExp = new DatabaseSync(expDbPath);
-    try {
-      rawExp.exec(`
-        CREATE TABLE candidate_forms (
-          form_id TEXT PRIMARY KEY, product_family_key TEXT NOT NULL, spec_version INTEGER NOT NULL DEFAULT 1,
-          spec_sha256 TEXT NOT NULL, label TEXT NOT NULL, buyer_task TEXT NOT NULL,
-          saleable_set_composition_json TEXT NOT NULL, lifecycle_status TEXT NOT NULL DEFAULT 'discovered',
-          created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-        );
-        CREATE TABLE sourcing_quotes_1688 (
-          quote_id TEXT PRIMARY KEY, form_id TEXT NOT NULL REFERENCES candidate_forms(form_id),
-          spec_version INTEGER NOT NULL, sku_lines_json TEXT NOT NULL, order_plan_json TEXT,
-          pack_multiple INTEGER NOT NULL, moq_sets INTEGER NOT NULL, actual_sets INTEGER NOT NULL, actual_complete_sets INTEGER NOT NULL,
-          goods_cny_total REAL CHECK(goods_cny_total > 0),
-          domestic_freight_cny_total REAL CHECK((quote_status IN ('pending', 'incomplete_cross_factory_kit') AND (domestic_freight_cny_total IS NULL OR domestic_freight_cny_total >= 0)) OR (quote_status NOT IN ('pending', 'incomplete_cross_factory_kit') AND domestic_freight_cny_total IS NOT NULL AND domestic_freight_cny_total >= 0)),
-          pkg_json TEXT, fx_cny_per_usd REAL, factory_id TEXT, spec_variant_key TEXT, kit_note TEXT,
-          goods_first_order_promotion INTEGER NOT NULL, freight_first_order_promotion INTEGER NOT NULL,
-          lead_time_days INTEGER, sensitive_freebie_flags_json TEXT NOT NULL, redacted_destination TEXT NOT NULL,
-          redacted_screenshot_path TEXT, redacted_webp_sha256 TEXT, raw_readback_ref TEXT,
-          observed_at TEXT NOT NULL, expires_at TEXT, quote_status TEXT NOT NULL, created_at TEXT NOT NULL
-        );
-        INSERT INTO candidate_forms VALUES ('f-exp','f-exp',1,'sha','Exp Test','Task','[{"component_id":"unit","qty_per_saleable_set":1}]','discovered','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-        INSERT INTO sourcing_quotes_1688 VALUES
-          ('q-expired-cheap','f-exp',1,'[]',NULL,1,100,100,100,3500,500,NULL,7.2,'fac-old','v1',NULL,0,0,7,'{}','广东深圳',NULL,NULL,'rb://old','2026-01-01T00:00:00Z','2026-02-01','superseded_uncompetitive','2026-01-01T00:00:00Z'),
-          ('q-active-cur','f-exp',1,'[]',NULL,1,100,100,100,4000,0,NULL,7.2,'fac-cur','v1',NULL,0,0,7,'{}','广东深圳',NULL,NULL,'rb://cur','2026-11-20T00:00:00Z',NULL,'verified','2026-11-20T00:00:00Z');
-      `);
-    } finally {
-      rawExp.close();
-    }
-    const expStore = openSelectionStore(expDbPath);
-    try {
-      assert.equal(expStore.getQuoteById('q-expired-cheap').quote_status, 'superseded_uncompetitive', 'Expired quote must NOT be resurrected by migration rerank');
-      assert.equal(expStore.getQuoteById('q-active-cur').quote_status, 'verified', 'Active quote must stay verified when only cheaper peer is expired');
-    } finally {
-      expStore.close();
-    }
 
     const expRecStore = openSelectionStore(join(dir, 'expired-rec.sqlite'));
     try {

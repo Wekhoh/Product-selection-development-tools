@@ -43,7 +43,7 @@ import {
   resolveVerifiedFactoryKey,
 } from './fba-calculator.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { ReservoirStore, RESERVOIR_ADDITIVE_COLUMNS, RESERVOIR_CLAIM_INDEX_SQL, RESERVOIR_SCHEMA_SQL } from './reservoir-store.mjs';
+import { ReservoirStore } from './reservoir-store.mjs';
 import { specificationSha256 } from './candidate-specification.mjs';
 
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -737,28 +737,6 @@ const UNATTRIBUTED_DEMO = `form_id IN ('squirrel-basic', 'diamond-card', 'breeze
   AND (owner_decision_source IS NULL OR owner_decision_source = 'legacy_unknown')`;
 
 // During upgrades, compare unversioned databases with our current CREATE statements.
-const REQUIRED_SCHEMA_OBJECTS = [...`${SCHEMA_SQL}\n${RESERVOIR_SCHEMA_SQL}\n${RESERVOIR_CLAIM_INDEX_SQL}`
-  .matchAll(/\bCREATE\s+(?:UNIQUE\s+)?(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)/gi)];
-const SQL_SCHEMA_OBJECTS = REQUIRED_SCHEMA_OBJECTS.map(([, type, name]) => `('${type.toLowerCase()}','${name}')`).join(',');
-const SCHEMA_CATALOG_SQL = `SELECT COUNT(*) AS objects,
-  COUNT(*) FILTER (WHERE (type,name) IN (${SQL_SCHEMA_OBJECTS})) AS required_objects,
-  MAX(CASE WHEN name='api_request_ledger' AND type='table' THEN sql END) AS api_ledger,
-  MAX(CASE WHEN name='sourcing_quotes_1688' AND type='table' THEN sql END) AS quotes
-  FROM sqlite_schema`;
-// SQLite resolves these names when preparing the statement. No table rows need to be read.
-const SCHEMA_COLUMN_PROBE = Object.entries({ ...ADDITIVE_COLUMNS, ...RESERVOIR_ADDITIVE_COLUMNS })
-  .map(([table, definitions]) => {
-    const columns = Object.keys(definitions).map(column => `${table}.${column} IS NULL`).join(' OR ');
-    return `SELECT ${columns} FROM ${table} WHERE 0`;
-  }).join(' UNION ALL ');
-
-const apiLedgerNeedsRebuild = sql => !sql.includes("'sp_api'");
-const legacyQuotesRequireFreight = sql => sql.includes('domestic_freight_cny_total IS NOT NULL');
-function sourcingQuotesNeedRebuild(sql) {
-  const oldCompleteSetsCheck = /actual_complete_sets\s*>=\s*1\s*\)/i.test(sql) && !/actual_complete_sets\s*>=\s*0\b/i.test(sql);
-  return !sql.includes("'superseded_uncompetitive'") || legacyQuotesRequireFreight(sql) || oldCompleteSetsCheck;
-}
-
 export function classifyBillingLane(provider, toolName = '', row = null) {
   const norm = normalizeProvider(provider, toolName);
   if (norm === 'sif') return 'sif';
@@ -982,49 +960,30 @@ export class SelectionStore {
   }
 
   _initializeSchema() {
-    const initialized = this._withImmediateTx(() => {
-      if (hasCurrentSchema(this.db, SELECTION_SCHEMA)) return true;
-      const catalog = this.db.prepare(SCHEMA_CATALOG_SQL).get();
-      if (!catalog.objects) {
-        this.db.exec(SCHEMA_SQL);
-        this.reservoir.migrate({ fresh: true });
-        this._ensureDefaultQueues({ fresh: true });
-        markSchemaCurrent(this.db, SELECTION_SCHEMA);
-        return true;
-      }
-      if (!this._hasCurrentSchema(catalog)) return false;
-      this._backfillLegacyData();
-      this.reservoir.backfillLegacyState();
-      this._ensureDefaultQueues({ fresh: false });
-      markSchemaCurrent(this.db, SELECTION_SCHEMA);
-      return true;
-    });
-    if (initialized) return;
-
-    // Replacing historical CHECK constraints requires disabling foreign keys before
-    // each replacement transaction. Additive repairs and backfills remain atomic.
-    this._migrateApiLedgerProviderCheckIfNeeded();
-    this._migrateSourcingQuotesCheckIfNeeded();
     this._withImmediateTx(() => {
+      if (hasCurrentSchema(this.db, SELECTION_SCHEMA)) return;
+      const existing = this.db.prepare(`
+        SELECT name, sql FROM sqlite_schema WHERE type = 'table'
+          AND name IN ('candidate_forms', 'api_request_ledger', 'sourcing_quotes_1688')
+      `).all();
+      for (const { name, sql } of existing) {
+        const oldProvider = name === 'api_request_ledger' && !sql.includes("'sp_api'");
+        const oldQuote = name === 'sourcing_quotes_1688' && (
+          !sql.includes("'superseded_uncompetitive'") || sql.includes('domestic_freight_cny_total IS NOT NULL') ||
+          !/actual_complete_sets\s*>=\s*0\b/i.test(sql) && /actual_complete_sets\s*>=\s*1\s*\)/i.test(sql)
+        );
+        if (oldProvider || oldQuote) throw new Error(`Unsupported legacy CHECK constraint on ${name}. Open a migrated selection database.`);
+      }
+      const fresh = existing.length === 0;
       this.db.exec(SCHEMA_SQL);
-      for (const table of Object.keys(ADDITIVE_COLUMNS)) this._addMissingColumns(table);
-      this._backfillLegacyData();
-      this.reservoir.migrate();
-      this._ensureDefaultQueues({ fresh: false });
+      if (!fresh) {
+        for (const table of Object.keys(ADDITIVE_COLUMNS)) this._addMissingColumns(table);
+        this._backfillLegacyData();
+      }
+      this.reservoir.migrate({ fresh });
+      this._ensureDefaultQueues({ fresh });
       markSchemaCurrent(this.db, SELECTION_SCHEMA);
     });
-  }
-
-  _hasCurrentSchema(catalog) {
-    if (catalog.required_objects !== REQUIRED_SCHEMA_OBJECTS.length || apiLedgerNeedsRebuild(catalog.api_ledger) ||
-        sourcingQuotesNeedRebuild(catalog.quotes)) return false;
-    try {
-      this.db.prepare(SCHEMA_COLUMN_PROBE);
-      return true;
-    } catch (error) {
-      if (error.errcode !== 1 || !error.message.startsWith('no such column:')) throw error;
-      return false;
-    }
   }
 
   _tableColumns(tableName) {
@@ -1038,67 +997,6 @@ export class SelectionStore {
         this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${additiveColumnSql(table, column)};`);
       }
     }
-  }
-
-  _rebuildLegacyTable(table, { columns, indexes, needsRebuild, updateCopiedRows, afterReplace }) {
-    const ddl = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?");
-    const previous = ddl.get(table)?.sql;
-    if (!previous || !needsRebuild(previous)) return;
-    this.db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      this._withImmediateTx(() => {
-        if (ddl.get(table)?.sql !== previous) return;
-        this._addMissingColumns(table);
-        const replacement = `${table}_v2`;
-        this.db.exec(`
-          CREATE TABLE ${replacement} (
-${columns}
-          );
-        `);
-        const columnList = [...this._tableColumns(replacement)].join(', ');
-        this.db.exec(`INSERT INTO ${replacement} (${columnList}) SELECT ${columnList} FROM ${table};`);
-        updateCopiedRows?.(replacement);
-        this.db.exec(`
-          DROP TABLE ${table};
-          ALTER TABLE ${replacement} RENAME TO ${table};
-          ${indexes}
-        `);
-        afterReplace?.(previous);
-      });
-    } finally {
-      this.db.exec('PRAGMA foreign_keys = ON;');
-    }
-  }
-
-  _migrateApiLedgerProviderCheckIfNeeded() {
-    this._rebuildLegacyTable('api_request_ledger', {
-      columns: API_REQUEST_LEDGER_V2_COLUMNS,
-      indexes: API_REQUEST_LEDGER_BASE_INDEXES,
-      needsRebuild: apiLedgerNeedsRebuild,
-    });
-  }
-
-  _migrateSourcingQuotesCheckIfNeeded() {
-    this._rebuildLegacyTable('sourcing_quotes_1688', {
-      columns: SOURCING_QUOTES_V2_COLUMNS,
-      indexes: SOURCING_QUOTES_INDEXES,
-      needsRebuild: sourcingQuotesNeedRebuild,
-      updateCopiedRows: replacement => this.db.exec(`
-        UPDATE ${replacement} SET actual_complete_sets = 0
-          WHERE quote_status NOT IN ('verified', 'superseded_uncompetitive') AND (actual_complete_sets = ${BUSINESS_THRESHOLDS.min_order_units}
-            OR (json_valid(order_plan_json) AND actual_complete_sets = json_extract(order_plan_json, '$.actual_complete_sets')));
-      `),
-      afterReplace: previous => {
-        if (!legacyQuotesRequireFreight(previous)) return;
-        // ADR-0002: re-rank same-spec quotes to correct legacy freight-distorted rankings.
-        const legacyForms = this.db.prepare(
-          "SELECT DISTINCT form_id FROM sourcing_quotes_1688 WHERE quote_status = 'superseded_uncompetitive'",
-        ).all();
-        for (const row of legacyForms) {
-          this._rerankSameSpecBareGoodsLocked(row.form_id);
-        }
-      },
-    });
   }
 
   _rerankSameSpecBareGoodsLocked(formId, { spec_version = null, spec_variant_key = undefined, as_of_date = null } = {}) {
@@ -2272,24 +2170,6 @@ ${columns}
     };
   }
 
-  /**
-   * Count actual dispatched/reserved/completed incremental requests for a form,
-   * excluding confirmed pre-dispatch local failures (status = 'failed').
-   */
-  countIncrementalRequestsForForm(formId, stages = ['gate1b', 'gate2_3']) {
-    if (!Array.isArray(stages) || stages.length === 0) return 0;
-    const placeholders = stages.map(() => '?').join(',');
-    const row = this.db.prepare(`
-      SELECT COUNT(*) AS cnt
-      FROM api_request_ledger
-      WHERE form_id = ?
-        AND mode = 'fresh_observation'
-        AND (status != 'failed' OR sif_units > 0 OR ss_mcp_units > 0 OR ss_web_realtime_tasks > 0 OR exa_calls > 0)
-        AND stage IN (${placeholders})
-    `).get(formId, ...stages);
-    return row.cnt;
-  }
-
   // ---------------------------------------------------------------------------
   // 2. raw_leads & lead_form_links
   // ---------------------------------------------------------------------------
@@ -2730,19 +2610,6 @@ ${columns}
     });
   }
 
-  setFormCooldown(formId, cooldownUntil, reason = null) {
-    this._assertWritable();
-    const until = cooldownUntil === null ? null : assertIsoDateOnly(cooldownUntil, 'cooldown_until');
-    const cleanReason = nonemptyStr(reason) ? sanitizeDiagnosticText(reason.trim()) : null;
-    const res = this.db.prepare(`
-      UPDATE candidate_forms
-      SET cooldown_until = ?, cooldown_reason = ?, updated_at = ?
-      WHERE form_id = ?
-    `).run(until, cleanReason, this._now(), formId);
-    if (res.changes !== 1) throw new Error(`Form ${formId} not found.`);
-    return this.getCandidateForm(formId);
-  }
-
   updateFormLifecycle(formId, lifecycleStatus, {
     gate1a_result = undefined,
     gate1b_result = undefined,
@@ -3066,11 +2933,6 @@ ${columns}
       quote: this.getQuoteById(quoteId),
       order_plan: orderPlan,
     };
-  }
-
-  supersedeUncompetitiveQuotesForForm(formId, { spec_version = null, spec_variant_key = undefined } = {}) {
-    this._assertWritable();
-    return this._rerankSameSpecBareGoodsLocked(formId, { spec_version, spec_variant_key });
   }
 
   recordSourcingQuotesBatch1688(quotes, options) {
@@ -3400,36 +3262,6 @@ ${columns}
           record.input_sha256, record.receipt_sha256, serializeCardArtifact(this.db, record.packet), sourceDir);
       }
     });
-  }
-
-  appendEvaluationReviewNotes(evaluationId, notes) {
-    this._assertWritable();
-    if (!Array.isArray(notes) || notes.length === 0) throw new TypeError('notes must be a nonempty array.');
-    const existing = this.db.prepare('SELECT * FROM evaluations WHERE evaluation_id = ?').get(evaluationId);
-    if (!existing) throw new Error(`Evaluation ${evaluationId} not found.`);
-    const clean = notes.map(n => {
-      if (typeof n === 'string') return { kind: 'CALIBRATION_NOTE', note: sanitizeDiagnosticText(n) };
-      assertNoRawPii(n, 'evaluation.review_note');
-      return {
-        kind: nonemptyStr(n.kind) ? n.kind.trim() : 'CALIBRATION_NOTE',
-        reviewer: nonemptyStr(n.reviewer) ? n.reviewer.trim() : null,
-        observed_at: nonemptyStr(n.observed_at) ? n.observed_at.trim() : this._now().slice(0, 10),
-        note: sanitizeDiagnosticText(String(n.note ?? n.message ?? '')),
-      };
-    });
-    const prev = existing.review_notes_json ? JSON.parse(existing.review_notes_json) : [];
-    const seen = new Set(prev.map(n => canonicalJson(n)));
-    const merged = [...prev];
-    for (const n of clean) {
-      const key = canonicalJson(n);
-      if (!seen.has(key)) {
-        seen.add(key);
-        merged.push(n);
-      }
-    }
-    this.db.prepare('UPDATE evaluations SET review_notes_json = ? WHERE evaluation_id = ?')
-      .run(canonicalJson(merged), evaluationId);
-    return { ...this.db.prepare('SELECT * FROM evaluations WHERE evaluation_id = ?').get(evaluationId) };
   }
 
   // ---------------------------------------------------------------------------
@@ -3917,10 +3749,6 @@ ${columns}
       numericMarginFraction: null,
       meetsFloor: false,
     };
-  }
-
-  _hasRealizedRecalcMargin(recalc) {
-    return this._inspectRecalculatedMargin(recalc).isRealized;
   }
 
   /**
