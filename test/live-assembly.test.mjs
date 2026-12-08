@@ -11,6 +11,7 @@ import { makeSpApiCatalogItem, makeSpApiFeesEstimate } from './helpers/stage4-fi
 import { specificationSha256 } from '../src/candidate-specification.mjs';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { scoreCandidate } from '../src/scoring.mjs';
+import { buildCardReviewPacket } from '../src/card-review-packet.mjs';
 import { deepReceipts, investigation, reviewed, taskLine } from './helpers/card-receipts.mjs';
 import { runCliMem, SYNTHETIC_QUOTE_IMAGE, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
@@ -406,8 +407,55 @@ test('a row-only restrictions receipt inherits the ASIN recorded in the request 
         spec: { as_of_date: entry.as_of_date, candidates: [entry] } }).boundBatch.candidates[0];
       lookup('B0SYNOTHER');
       assert.throws(read, /ASIN/);
-      lookup(entry.sp_api_calibration_inputs.asin);
+      const asin = entry.sp_api_calibration_inputs.asin;
+      lookup(asin);
       assert.equal(read().sp_api_calibration.restrictions.restriction_scope, 'clear');
+      delete entry.sp_api_calibration_inputs.restrictionsRaw;
+      assert.equal(read().sp_api_calibration.finalist_calibration_complete, false);
+      const file = entry.raw_receipt_files.find(name => name.endsWith('-restrictionsRaw.json'));
+      store.recordHistoricalAttempt({ provider: 'sp_api', tool_name: 'listingsRestrictions_getListingsRestrictions',
+        status: 'completed', observation_cutoff_date: entry.as_of_date, params: { asin },
+        payload_sha256: sha256Hex(readFileSync(join(dir, file))), raw_artifact_path: file });
+      assert.equal(read().sp_api_calibration.finalist_calibration_complete, true);
+    } finally { store.close(); }
+  });
+});
+
+test('Gate-4 carries admitted prices, separate Shenzhen freight and a linkless ASIN-scoped restrictions receipt', async () => {
+  await withTempDirAsync('review-packet-prices-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const { entry, asin, spot, median, judge } = marketObservationCard(store, dir);
+      entry.selection_evidence.market_observation = judge();
+      const form = store.getCandidateForm(entry.form.form_id);
+      delete entry.sp_api_calibration_inputs.restrictionsRaw;
+      const file = 'spapi-rest-' + asin + '.json';
+      entry.raw_receipt_files = entry.raw_receipt_files.map(name => name.endsWith('-restrictionsRaw.json') ? file : name);
+      const restrictions = JSON.stringify({ restrictions: [] });
+      writeFileSync(join(dir, file), restrictions);
+      entry.quotes_1688[0].domestic_shipping_total_cny = 203;
+      const prepare = () => prepareLiveBatch({ store, profile: fixtureProfile, specBaseDir: dir, deferReview: true,
+        spec: { as_of_date: entry.as_of_date, candidates: [entry] } });
+      const prepared = prepare();
+      const candidate = prepared.boundBatch.candidates[0];
+      assert.equal(candidate.sp_api_calibration.finalist_calibration_complete, true);
+      const { packet } = buildCardReviewPacket({ form, entry, candidate, store, specBaseDir: dir, receiptDir: dir,
+        evidenceReader: prepared.evidenceReader });
+      const peer = packet.subjects.find(row => row.subject_id === asin);
+      assert.deepEqual([peer.spec.spot_price_usd, peer.spec.keepa_90d_median_usd], [spot, median]);
+      const quote = JSON.parse(packet.evidence.find(row => row.source_ref.startsWith('1688 screenshot')).summary);
+      assert.equal(quote.domestic_freight_advisory_cny_total, 203);
+      assert.deepEqual(quote.domestic_freight, { amount_usd: 0, status: 'not_applicable' });
+      assert.match(quote.pricing_basis, /ADR-0001/);
+      assert.ok(packet.evidence.some(row => row.kind === 'inference' && JSON.parse(row.summary).price_basis === 'verified_keepa_90d_median_usd'));
+      const restriction = { conditionType: 'new_new', reasons: [{ links: [{ resource: 'https://example.test/approval?asin=B0SYNOTHER' }] }] };
+      writeFileSync(join(dir, file), JSON.stringify({ restrictions: [restriction] }));
+      assert.equal(prepare().boundBatch.candidates[0].sp_api_calibration.finalist_calibration_complete, false);
+      writeFileSync(join(dir, file), restrictions);
+      store.recordHistoricalAttempt({ provider: 'sp_api', tool_name: 'sp_api_read_only',
+        observation_cutoff_date: entry.as_of_date, params: { endpoint: 'listingsRestrictions_getListingsRestrictions', parameters: { asin: 'B0SYNOTHER' } },
+        payload_sha256: sha256Hex(restrictions), status: 'completed', raw_artifact_path: file });
+      assert.equal(prepare().boundBatch.candidates[0].sp_api_calibration.finalist_calibration_complete, false);
     } finally { store.close(); }
   });
 });

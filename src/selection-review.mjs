@@ -10,8 +10,9 @@ import { executeProviderLookup } from './provider-lookups.mjs';
 import { applyPeerComparabilityRulings, collectPrimaryContainersForChecks, normalizeComparabilityTargetKey, primaryPricingAsins } from './peer-comparability-rulings.mjs';
 import { attachCandidateEvidenceReview, runOptionalFactoryInquiryChecklist, runOptionalTerraWorkflowTask } from './pipeline.mjs';
 import { BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
-import { parseMcpReceiptText, resolveReceiptFile, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
+import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
 import { readSelectionWorkflowLine } from './selection-evidence.mjs';
+import { resolveWorkflowImages } from './selection-artifacts.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { scoreCandidate } from './scoring.mjs';
 
@@ -34,13 +35,13 @@ export function isIncompleteRightsPrescreen(output) {
 }
 
 export function readCardStep5Receipts(packets, form, baseDir, {
-  store, receiptLedger = store, publicDesignPatents, sources, currentScore = null, expectedInputShas = null,
+  store, receiptLedger = store, publicDesignPatents, sources, currentScore = null, expectedInputShas = null, evidenceReader = new CanonicalEvidenceReader(baseDir),
 } = {}) {
   const facts = new Map();
   const records = [];
   const read = (task, packet, sourceDir, stored = null) => {
     const nativeTask = task.split(':')[0];
-    const line = readSelectionWorkflowLine(packet, nativeTask, { form, baseDir: sourceDir ?? baseDir, receiptLedger });
+    const line = readSelectionWorkflowLine(packet, nativeTask, { form, baseDir: sourceDir ?? baseDir, receiptLedger, evidenceReader });
     const inputSha = line && sha256Hex(canonicalJson(line.input));
     if (!line || (stored && (line.receipt_sha256 !== stored.receipt_sha256 || inputSha !== stored.input_sha256))) {
       throw new Error('Step 5 缺少当前规格的有效回执：' + task);
@@ -173,201 +174,7 @@ function summarizeMultiMonthKeepaForRubric(keepaFactsByAsin, keepaMonthlyByAsin 
   });
 }
 
-function summarizeRawMultiMonthDemand(entry, specBaseDir, targetCatalogAsin = null, mainEntryTerms = []) {
-  const files = Array.isArray(entry?.raw_receipt_files) ? entry.raw_receipt_files : [];
-  const base = specBaseDir ?? process.cwd();
-  let categoryDemandHistory = null;
-  let categoryReport24m = null;
-  const keywordMonthlyTrends = [];
-  const asinMonthlySalesTrends = [];
-  const keepaMonthlyByAsin = new Map();
-  let spApiCatalogDetails = null;
-  const reverseKeywordPeerTraffic = [];
-  const knownAsinProducts = new Map();
-  const keywordSearchTopPeers = [];
-  const wantedCatalogAsin = typeof targetCatalogAsin === 'string' ? targetCatalogAsin.trim().toUpperCase() : '';
-  const wantedEntryKeys = new Set(
-    (mainEntryTerms ?? [])
-      .map(t => (typeof t === 'string' ? t : t?.query ?? t?.keyword ?? ''))
-      .map(t => String(t).trim().toLowerCase())
-      .filter(Boolean),
-  );
-  for (const file of files) {
-    if (typeof file !== 'string') continue;
-    let body;
-    try {
-      const resolved = resolveReceiptFile(base, file);
-      body = unwrapMcpEnvelope(parseMcpReceiptText(readFileSync(resolved, 'utf8'), file));
-    } catch {
-      continue;
-    }
-    if (!body || typeof body !== 'object') continue;
-    if (!categoryDemandHistory && (Array.isArray(body.goodsTrendItems) || Array.isArray(body.searchPerformanceItems))) {
-      const goods = (body.goodsTrendItems ?? [])
-        .filter(row => row?.date && (typeof row.unitSold === 'number' || typeof row.glanceViews === 'number'))
-        .slice(-12)
-        .map(row => ({ month: String(row.date).slice(0, 7), unit_sold: row.unitSold ?? null, glance_views: row.glanceViews ?? null }));
-      const searches = (body.searchPerformanceItems ?? [])
-        .filter(row => row?.date && (typeof row.searchVolume === 'number' || typeof row.clickCount === 'number'))
-        .slice(-12)
-        .map(row => ({ month: String(row.date).slice(0, 7), search_volume: row.searchVolume ?? null, clicks: row.clickCount ?? null }));
-      if (goods.length || searches.length) {
-        categoryDemandHistory = {
-          source_file: file,
-          ...(goods.length ? { goods_trend_monthly: goods } : {}),
-          ...(searches.length ? { search_performance_monthly: searches } : {}),
-        };
-      }
-    }
-    if (!categoryReport24m && Array.isArray(body.monthlyList) && body.monthlyList.length > 0) {
-      const months = body.monthlyList
-        .filter(row => row && (row.statMonth != null || row.month != null))
-        .slice(-24)
-        .map(row => ({
-          month: String(row.statMonth ?? row.month),
-          total_sales: row.totalSales ?? null,
-          avg_sales: row.avgSales ?? null,
-          avg_price_usd: row.avgPrice ?? null,
-        }));
-      if (months.length) categoryReport24m = { source_file: file, months };
-    }
-    if (typeof body.keyword === 'string' && Array.isArray(body.series?.searchVolume)) {
-      const sv = body.series.searchVolume.filter(row => row?.date && typeof row.value === 'number').slice(-24);
-      const pv = Array.isArray(body.series.purchaseVolume)
-        ? body.series.purchaseVolume.filter(row => row?.date && typeof row.value === 'number').slice(-24)
-        : [];
-      if (sv.length) {
-        keywordMonthlyTrends.push({
-          source_file: file,
-          keyword: body.keyword,
-          monthly_searches: sv,
-          ...(pv.length ? { monthly_purchases: pv } : {}),
-        });
-      }
-    }
-    if (typeof body.asin === 'string' && Array.isArray(body.series?.parentSales)) {
-      const ps = body.series.parentSales.filter(row => row?.date && typeof row.value === 'number').slice(-24);
-      const cs = Array.isArray(body.series.childSales)
-        ? body.series.childSales.filter(row => row?.date && typeof row.value === 'number').slice(-24)
-        : [];
-      if (ps.length) {
-        asinMonthlySalesTrends.push({
-          source_file: file,
-          asin: body.asin.trim().toUpperCase(),
-          parent_sales_monthly: ps,
-          ...(cs.length ? { child_sales_monthly: cs } : {}),
-        });
-      }
-    }
-    if (!spApiCatalogDetails && typeof body.asin === 'string' && (Array.isArray(body.summaries) || body.attributes)) {
-      const catAsin = body.asin.trim().toUpperCase();
-      if (!wantedCatalogAsin || catAsin === wantedCatalogAsin) {
-        const usSummary = (body.summaries ?? []).find(s => s?.marketplaceId === 'ATVPDKIKX0DER') ?? body.summaries?.[0] ?? null;
-        const bullets = (body.attributes?.bullet_point ?? [])
-          .map(b => (typeof b?.value === 'string' ? b.value.trim() : ''))
-          .filter(Boolean)
-          .slice(0, 6)
-          .map(b => b.slice(0, 280));
-        if (usSummary?.itemName || bullets.length) {
-          spApiCatalogDetails = {
-            source_file: file,
-            asin: catAsin,
-            ...(usSummary?.itemName ? { item_name: usSummary.itemName } : {}),
-            ...(bullets.length ? { bullet_points: bullets } : {}),
-          };
-        }
-      }
-    }
-    if (Array.isArray(body.items) && body.items.some(it => typeof it?.asin === 'string' && typeof it?.title === 'string')) {
-      const topProducts = [];
-      for (const it of body.items) {
-        const a = typeof it?.asin === 'string' ? it.asin.trim().toUpperCase() : '';
-        if (!a || typeof it.title !== 'string') continue;
-        const summary = {
-          title: it.title.trim().slice(0, 180),
-          price_usd: it.price ?? null,
-          monthly_sales: it.monthlySales ?? null,
-        };
-        if (!knownAsinProducts.has(a)) knownAsinProducts.set(a, summary);
-        if (topProducts.length < 10) topProducts.push({ asin: a, ...summary });
-      }
-      if (topProducts.length && keywordSearchTopPeers.length < 4) {
-        keywordSearchTopPeers.push({ source_file: file, top_products: topProducts });
-      }
-    }
-    if (wantedEntryKeys.size > 0 && Array.isArray(body.items) && body.items.some(it => typeof it?.keyword === 'string' && Array.isArray(it?.matchedAsins))) {
-      for (const it of body.items) {
-        const kw = typeof it?.keyword === 'string' ? it.keyword.trim() : '';
-        if (!kw || !wantedEntryKeys.has(kw.toLowerCase()) || !Array.isArray(it.matchedAsins)) continue;
-        reverseKeywordPeerTraffic.push({
-          source_file: file,
-          query: kw,
-          search_volume: it.searchVolume ?? null,
-          purchases: it.purchases ?? null,
-          avg_price_usd: typeof it.avgPrice === 'number' ? Number(it.avgPrice.toFixed(2)) : null,
-          products_count: it.products ?? null,
-          title_density: it.titleDensity ?? null,
-          matched_asins: it.matchedAsins.slice(0, 6).map(m => ({
-            asin: m.asin ?? null,
-            rank: m.rank ?? null,
-            traffic_share: m.trafficShare ?? null,
-          })),
-        });
-      }
-    }
-    const kpAsin = typeof body.asin === 'string' ? body.asin.trim().toUpperCase() : '';
-    const ts = Array.isArray(body.ts) ? body.ts : null;
-    const series = body.series;
-    if (kpAsin && ts && series && typeof series === 'object') {
-      const soldSeries = Array.isArray(series.monthlySoldHistory) ? series.monthlySoldHistory : [];
-      const bsrSeries = Array.isArray(series.bsr) ? series.bsr : [];
-      const soldByMonth = new Map();
-      const bsrByMonth = new Map();
-      for (let i = 0; i < ts.length; i += 1) {
-        const sec = Number(ts[i]);
-        if (!Number.isFinite(sec) || sec <= 0) continue;
-        const month = new Date(sec * 1000).toISOString().slice(0, 7);
-        const sold = soldSeries[i];
-        if (typeof sold === 'number' && Number.isFinite(sold) && sold >= 0) {
-          soldByMonth.set(month, Math.max(soldByMonth.get(month) ?? 0, sold));
-        }
-        const bsr = bsrSeries[i];
-        if (typeof bsr === 'number' && Number.isFinite(bsr) && bsr > 0) {
-          if (!bsrByMonth.has(month)) bsrByMonth.set(month, []);
-          bsrByMonth.get(month).push(bsr);
-        }
-      }
-      const monthly_sold_by_month = [...soldByMonth.entries()].sort(([a], [b]) => a.localeCompare(b))
-        .map(([month, monthly_sold_badge]) => ({ month, monthly_sold_badge }));
-      const bsr_median_by_month = [...bsrByMonth.entries()].sort(([a], [b]) => a.localeCompare(b))
-        .map(([month, vals]) => {
-          const sorted = [...vals].sort((a, b) => a - b);
-          return { month, median_bsr: sorted[Math.floor(sorted.length / 2)], sample_days: sorted.length };
-        });
-      if (monthly_sold_by_month.length || bsr_median_by_month.length) {
-        keepaMonthlyByAsin.set(kpAsin, { monthly_sold_by_month, bsr_median_by_month });
-      }
-    }
-  }
-  for (const row of reverseKeywordPeerTraffic) {
-    row.matched_asins = row.matched_asins.map(m => {
-      const a = typeof m.asin === 'string' ? m.asin.trim().toUpperCase() : '';
-      return a && knownAsinProducts.has(a) ? { ...m, ...knownAsinProducts.get(a) } : m;
-    });
-  }
-  return {
-    categoryDemandHistory,
-    categoryReport24m,
-    keywordMonthlyTrends,
-    asinMonthlySalesTrends,
-    keepaMonthlyByAsin,
-    spApiCatalogDetails,
-    reverseKeywordPeerTraffic,
-    keywordSearchTopPeers,
-  };
-}
-
-function researchInput(task, { entry, form, candidate, score, profile, specBaseDir, store, allow_on_demand_pending: ownerRequested }) {
+function researchInput(task, { entry, form, candidate, score, profile, specBaseDir, store, evidenceReader, allow_on_demand_pending: ownerRequested }) {
   const identity = { form_id: form.form_id, spec_version: form.spec_version, spec_sha256: form.spec_sha256 };
   const verifiedSourcing = {
     complete_set_verified: Boolean(candidate.selection_checks?.vision && candidate.selection_checks?.readback),
@@ -408,11 +215,11 @@ function researchInput(task, { entry, form, candidate, score, profile, specBaseD
     }));
     const match = candidate.screening?.reference_price_usd;
     const main = entry.selection_evidence?.main_purchase_entry && readSelectionWorkflowLine(entry.selection_evidence.main_purchase_entry,
-      'main-purchase-entry', { form, baseDir: specBaseDir, receiptLedger: store });
+      'main-purchase-entry', { form, baseDir: specBaseDir, receiptLedger: store, evidenceReader });
     const pba = candidate.price_band_analysis;
     const mainEntries = main?.result?.main_entries ?? candidate.screening?.main_entries ?? [];
     const catalogTargetAsin = candidate.sp_api_calibration?.asin ?? match?.target_variant_asin ?? null;
-    const rawContext = summarizeRawMultiMonthDemand(entry, specBaseDir, catalogTargetAsin, mainEntries);
+    const rawContext = evidenceReader.researchContext(entry.raw_receipt_files ?? [], catalogTargetAsin, mainEntries);
     const grounded = item === 'supported_opportunity'
       ? {
           discovery: entry.leads ?? form.label,
@@ -523,7 +330,7 @@ function researchInput(task, { entry, form, candidate, score, profile, specBaseD
     allow_on_demand_pending: ownerRequested === true };
 }
 
-function factoryViews(source, { entry, form, store, specBaseDir }) {
+function factoryViews(source, { entry, form, store, specBaseDir, evidenceReader }) {
   const originals = entry.quotes_1688 ?? entry.quotes ?? [];
   for (const quote of store.getQuotesForForm(form.form_id)) {
     if (quote.spec_version !== form.spec_version || quote.quote_status !== 'verified') continue;
@@ -536,7 +343,7 @@ function factoryViews(source, { entry, form, store, specBaseDir }) {
     if (!original) continue;
     if (original.factory_1688_images?.length) return { factory_offer_id: original.offer_id, factory_1688_images: original.factory_1688_images };
     const vision = original.vision_receipt && readSelectionWorkflowLine(original.vision_receipt, '1688-vision',
-      { form, baseDir: specBaseDir, receiptLedger: store });
+      { form, baseDir: specBaseDir, receiptLedger: store, evidenceReader });
     if (vision?.receipt_sha256 !== quote.vision_receipt_sha256 || vision?.input.offer_id !== original.offer_id) continue;
     const gallery = (vision.input.images ?? vision.input.image_urls ?? []).filter(uri => {
       const match = /^data:image\/[a-z]+;base64,(.+)$/i.exec(uri);
@@ -555,7 +362,7 @@ async function patentInput(id, citation, args) {
   const input = { form_id: form.form_id, spec_version: form.spec_version, spec_sha256: form.spec_sha256,
     product_label: form.label, target_spec: source.target_spec ?? { buyer_task: form.buyer_task, components: JSON.parse(form.saleable_set_composition_json) },
     patent_id: id, patent_title: citation.title, patent_legal_status: citation.legal_status ?? 'unknown', patent_url: citation.url,
-    ...views };
+    ...resolveWorkflowImages(views, specBaseDir, { db: args.store.db }) };
   if (source.patent_drawing_manifest_file) {
     const file = resolve(specBaseDir, source.patent_drawing_manifest_file);
     try {
@@ -584,19 +391,22 @@ async function patentInput(id, citation, args) {
 }
 
 export function expectedRubricInputShas(args) {
+  const evidenceReader = args.evidenceReader ?? new CanonicalEvidenceReader(args.specBaseDir);
   return new Map(
     ['review-judge:supported_opportunity', 'review-judge:purchase_entry_match', 'rights-prescreen']
-      .map(task => [task, sha256Hex(canonicalJson(researchInput(task, args)))]),
+      .map(task => [task, sha256Hex(canonicalJson(researchInput(task, { ...args, evidenceReader })))]),
   );
 }
 
 async function runCardResearchTasks(args) {
+  args = { ...args, evidenceReader: args.evidenceReader ?? new CanonicalEvidenceReader(args.specBaseDir) };
   const { form, store, entry, specBaseDir, providers, openaiHooks, claim, journal, reassess } = args;
   const sources = new Set(args.candidate.evidence.filter(row => row.receipt_sha256)
     .flatMap(row => [row.id, row.source, row.receipt_sha256]));
   const expectedInputShas = expectedRubricInputShas(args);
   const load = (packets, currentState = {}) => readCardStep5Receipts(packets, form, specBaseDir, {
     store,
+    evidenceReader: args.evidenceReader,
     sources,
     publicDesignPatents: (currentState.candidate ?? args.candidate).public_design_patents,
     currentScore: currentState.score ?? args.score ?? null,
@@ -685,11 +495,12 @@ export function createSelectionExecutors({ store, providers, journal, testHooks,
   const enabled = providers.workflowTask || openaiHooks?.workflow?.enabled === true;
   const executeTasks = enabled ? args => runCardResearchTasks({ ...args, journal, store, providers, openaiHooks, profile }) : null;
   const reviewOptions = openaiHooks?.gate4;
-  const reviewCard = reviewOptions?.enabled ? async ({ form, candidate, entry, specBaseDir }) => {
+  const reviewCard = reviewOptions?.enabled ? async ({ form, candidate, entry, specBaseDir, evidenceReader }) => {
     const provided = entry.evidence_review_packet ?? entry.evidence_review_packet_file;
     const receiptDir = receiptStoreDir ?? reviewOptions.receiptStoreDir ?? reviewOptions.receiptDir ??
       resolve(testHooks?.mockCodexExecutor ? specBaseDir : '.local/receipts', 'codex-evidence-review');
-    const built = provided ? null : buildCardReviewPacket({ form, candidate, entry, store, specBaseDir, receiptDir });
+    const built = provided ? null : buildCardReviewPacket({ form, candidate, entry, store, specBaseDir, receiptDir, evidenceReader,
+      observationWindow: journal?.observationWindow?.() });
     const packet = built?.packet ?? (typeof provided === 'string' ? JSON.parse(readFileSync(resolve(specBaseDir, provided), 'utf8')) : provided);
     const files = built?.attachmentFiles ?? entry.evidence_review_attachment_files ?? [];
     if (entry.gate4_history?.length) {

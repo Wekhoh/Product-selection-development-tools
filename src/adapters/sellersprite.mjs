@@ -409,7 +409,7 @@ export function extractVerifiedAsinCatalogFromRawPayloads(rawPayloads = []) {
     const sourceId = nonemptyStr(entry?.source_id) ? entry.source_id : null;
     const sourceSha256 = nonemptyStr(entry?.source_sha256) ? entry.source_sha256 : null;
     if (isFailedOrEmptyRawReceipt(raw)) continue;
-    const unwrapped = unwrapMcpEnvelope(raw);
+    const { body: unwrapped = unwrapMcpEnvelope(raw) } = entry;
     if (isFailedUnwrappedBody(unwrapped)) continue;
 
     const seen = new Set();

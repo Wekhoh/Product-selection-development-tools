@@ -1,11 +1,10 @@
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
-import { normalizeQueryKey } from '../utils/objects.mjs';
 import { aggregatePurchaseQueries } from '../adapters/sif.mjs';
 import { reservoirPhysicalIdentity } from '../candidate-specification.mjs';
 import { assertNoRawPii, assertNonemptyString, containsSecretToken } from '../contracts.mjs';
 import { DISCOVERY_CHANNELS, PROMOTION_TRACKS, resolveChannelMeta } from '../discovery-channels.mjs';
 import { validateJsonAgainstStrictSchema } from '../utils/json-schema.mjs';
-import { assertPlainObject, canonicalJson, deepFreeze, isPlainObject } from '../utils/objects.mjs';
+import { assertPlainObject, canonicalJson, deepFreeze, isPlainObject, normalizeQueryKey } from '../utils/objects.mjs';
 import { DEFAULT_TERRA_MAX_OUTPUT_TOKENS } from './pricing.mjs';
 import { extractStructuredResponsePayload } from './response-envelope.mjs';
 import { DEFAULT_RESPONSES_MODEL, buildStructuredTaskRequest, validateResponsesModelOptions } from './task-request.mjs';
@@ -42,6 +41,7 @@ function selectionTask({
   archivedSchemaName = null,
   archivedFields = null,
   archivedInstructions = null,
+  previousInstructions = null,
   archivedAdmit = null,
   upcastV1ToV2 = null,
 }) {
@@ -82,7 +82,9 @@ function selectionTask({
     buildRequest,
     ...(archivedRequest ? {
       archivedRequest,
-      archivedRequests: Object.freeze([archivedRequest]),
+      archivedRequests: Object.freeze([
+        archivedRequest, ...(previousInstructions ? [makeBuilder(schema, schemaName, previousInstructions, archivedAdmit ?? admit)] : []),
+      ]),
     } : {}),
     ...(typeof upcastV1ToV2 === 'function' ? { upcastV1ToV2 } : {}),
     parseResult(response, input) {
@@ -184,7 +186,8 @@ function eligibleWaveSource(channel, row) {
     default:
       if (channel.direction === 5) return row.kind === 'community_post';
       if (row.kind === 'category_node') return row.verified === true;
-      return ['ranking_entry', 'query_table'].includes(row.kind);
+      return ['ranking_entry', 'query_table'].includes(row.kind) ||
+        (channel.non_keyword_origin && ['listing', 'product_listing'].includes(row.kind));
   }
 }
 
@@ -250,20 +253,36 @@ export const DiscoveryWavePlanner = selectionTask({
       },
     })),
   },
-  instructions: 'Order the next multi-direction discovery wave. Select recorded rows, copying source_id, canonical channel_id and value (as query) verbatim. Use available complementary directions. For flagship_companion_accessories, distinguish non-infringing companion accessories (mount, dock, stand, bracket, tray, cover, holder, organizer, case -> target_form_role="companion_accessory") from flagship host devices themselves ("flagship_host_exclude"). Boutique thresholds are first-trial observations only.',
+  instructions: 'Plan US Amazon searches grounded in the supplied receipt rows. Copy source_id and canonical channel_id exactly. Copy a query-table term or category node verbatim. From an observed community post, crowdfunding project, storefront, factory or non-keyword product/ranking row, extract one to three distinct English product search phrases supported by its text or features. Emit a separate plan for each query with the same source_id. Google WEB and SHOPPING series are separate interest indices, never Amazon search volumes. Select sources on their evidence without channel quotas. Mark a flagship host as flagship_host_exclude and a non-infringing companion as companion_accessory. Boutique thresholds are first-trial observations only.',
+  previousInstructions: 'Order the next multi-direction discovery wave. Select recorded rows, copying source_id, canonical channel_id and value (as query) verbatim. Use available complementary directions. For flagship_companion_accessories, distinguish non-infringing companion accessories (mount, dock, stand, bracket, tray, cover, holder, organizer, case -> target_form_role="companion_accessory") from flagship host devices themselves ("flagship_host_exclude"). Boutique thresholds are first-trial observations only.',
   archivedSchemaName: 'discovery_wave_planner_v1',
   archivedFields: {
     plans: list(record({ source_id: string, channel_id: string, query: string })),
   },
   archivedInstructions: 'Order the next multi-direction discovery wave. Select recorded rows, copying source_id, canonical channel_id and value (as query) verbatim. Use available complementary directions. Boutique thresholds are first-trial observations only.',
   admit: waveEvidence,
+  archivedAdmit: input => waveEvidence({ ...input, sources: input.sources.map(({ observation, ...source }) => source) }),
   upcastV1ToV2: upcastDiscoveryWavePlannerV1ToV2,
   bind: (output, evidence) => {
     const sources = new Map(evidence.sources.map(row => [row.source_id, row]));
     const plans = [];
-    for (const plan of uniqueRows(output.plans, 'source_id', 'plans').values()) {
+    const bySource = Map.groupBy(output.plans, plan => plan.source_id);
+    const seen = new Set();
+    for (const plan of output.plans) {
       const source = sources.get(plan.source_id);
-      if (!source || plan.query !== source.value) throw new TypeError('Query must be verbatim from the bound source.');
+      if (!source) throw new TypeError('Unknown plan source_id.');
+      const extracted = plan.query !== source.value;
+      const canExtract = DISCOVERY_CHANNELS[source.channel_id].non_keyword_origin &&
+        !['query_table', 'category_node'].includes(source.kind);
+      if (extracted && !canExtract) throw new TypeError('Query must be verbatim from the bound source.');
+      const query = assertNonemptyString(plan.query, 'plan query');
+      if (extracted && (!/[a-z]/i.test(query) || /(?=\p{L})\P{Script=Latin}/u.test(query))) {
+        throw new TypeError('An extracted Amazon US search query must be in English.');
+      }
+      const key = canonicalJson([source.source_id, normalizeQueryKey(query)]);
+      const count = bySource.get(source.source_id).length;
+      if (seen.has(key) || count > (canExtract ? 3 : 1)) throw new TypeError('Duplicate query or too many plans for one source.');
+      seen.add(key);
       if (plan.channel_id !== source.channel_id) throw new TypeError('Plan channel differs from bound source.');
       if (plan.target_form_role === 'flagship_host_exclude') continue;
       if (source.channel_id === 'flagship_companion_accessories' && plan.target_form_role !== 'companion_accessory') {
@@ -271,6 +290,7 @@ export const DiscoveryWavePlanner = selectionTask({
       }
       plans.push({
         source_id: plan.source_id,
+        ...(extracted || count > 1 ? { plan_key: key } : {}),
         channel_id: plan.channel_id,
         query: plan.query,
         target_form_role: plan.target_form_role,

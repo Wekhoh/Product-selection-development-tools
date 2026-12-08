@@ -142,7 +142,10 @@ test('the standard CLI prepares a complete peer page and a visual comparison for
     const packet = JSON.parse(readFileSync(output));
     assert.equal(packet.peer_listing.asin, items.at(-1).asin);
     assert.deepEqual(packet.evidence_refs, ['target.jpg', 'peer.jpg']);
-    assert.equal(packet.images.length, 2);
+    assert.deepEqual(packet.images.map(photo => photo.file), ['target.jpg', 'peer.jpg']);
+    assert.match(packet.images[0].sha256, /^[a-f0-9]{64}$/);
+    assert.equal(packet.images[0].sha256, packet.images[1].sha256);
+    assert.equal(readFileSync(output, 'utf8').includes('data:image/'), false);
     assert.notEqual((await runCliMem([...args, '--output', photos[0]])).code, 0);
   });
 });

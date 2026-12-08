@@ -6,11 +6,11 @@ export { buildVerifiedComparableDemandMetric };
  * A single scoreBatch result feeds SQLite evaluations, calibration tracking and the report.
  */
 import { mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
-import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { inspectMcpReceiptBilling, parseMcpReceiptText, resolveReceiptFile, terminalReceiptPage, unwrapMcpEnvelope } from './adapters/index.mjs';
+import { CanonicalEvidenceReader, readEvidenceOriginal } from './canonical-evidence-reader.mjs';
+import { inspectMcpReceiptBilling, resolveReceiptFile, terminalReceiptPage } from './adapters/index.mjs';
 import { assertNoRawPii, isShenzhenDestination, containsSecretToken, invalid1688ReadbackField, serializeRedactedResultBytes } from './contracts.mjs';
 import { loadJsonRelative, unwrapCliTaskPayload } from './adapters/task-receipt.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
@@ -44,10 +44,10 @@ export function isSelectionReceiptBatch(spec) {
       entry?.selection_evidence || entry?.demand_pages || entry?.candidate || entry?.form?.form_id));
 }
 
-function quoteInspection(quote, form, baseDir) {
+function quoteInspection(quote, form, baseDir, receiptLedger, evidenceReader) {
   const packet = quote.vision_receipt;
   if (!packet || (!packet.receipt_file && !packet.receipt_sha256)) return null;
-  const line = readSelectionWorkflowLine(packet, '1688-vision', { form, baseDir });
+  const line = readSelectionWorkflowLine(packet, '1688-vision', { form, baseDir, receiptLedger, evidenceReader });
   if (!line || line.model !== 'gpt-6.1-terra' || !quote.offer_id ||
       String(line.input.offer_id) !== String(quote.offer_id) || !quote.sku_label ||
       line.input.sku_label !== quote.sku_label) return null;
@@ -196,14 +196,14 @@ function resolveFactoryPackage(quote, findings, physicalSpec) {
  *  - Single-factory complete-kit check against `vision_inspection` (`VisionInspector1688`):
  *    unverified accessories or `mismatch` cannot be persisted as a verified 100-set complete kit (M6 #1).
  */
-export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.cwd(), form, physicalSpec = rawQuote?.physical_spec } = {}) {
+export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.cwd(), form, physicalSpec = rawQuote?.physical_spec, receiptLedger, evidenceReader } = {}) {
   assertPlainObject(rawQuote, '1688 quote input');
   const quoteId = String(rawQuote.quote_id ?? '').trim();
   const formId = String(rawQuote.form_id ?? '').trim();
   if (!quoteId || !formId) {
     throw new TypeError('1688 quote input requires nonempty quote_id and form_id.');
   }
-  const inspection = quoteInspection(rawQuote, form ?? { ...rawQuote, form_id: formId, spec_version: rawQuote.spec_version ?? 1 }, baseDir);
+  const inspection = quoteInspection(rawQuote, form ?? { ...rawQuote, form_id: formId, spec_version: rawQuote.spec_version ?? 1 }, baseDir, receiptLedger, evidenceReader);
   const attributes = inspection?.attributes ?? {};
   const orderUnits = attributes.order_units_sets ?? rawQuote.actual_sets ?? rawQuote.order_units;
   const unitPriceCny = attributes.unit_price_cny ?? rawQuote.unit_price_cny;
@@ -542,10 +542,10 @@ async function writeAtomicFile(targetPath, bytes) {
   }
 }
 
-function inferReceiptProviderAndBilling(filePath, parsedPayload) {
+function inferReceiptProviderAndBilling(filePath, { payload, body }) {
   const name = basename(filePath).toLowerCase();
-  const unwrapped = unwrapMcpEnvelope(parsedPayload) ?? parsedPayload;
-  const { sif, ss_mcp } = inspectMcpReceiptBilling(parsedPayload);
+  const unwrapped = body ?? payload;
+  const { sif, ss_mcp } = inspectMcpReceiptBilling(payload);
   let provider = 'other';
   let toolName = 'raw_receipt';
   let cost = 0;
@@ -569,14 +569,7 @@ function inferReceiptProviderAndBilling(filePath, parsedPayload) {
   };
 }
 
-function readRawReceipt(file, baseDir) {
-  const path = resolveReceiptFile(baseDir, file);
-  const bytes = readFileSync(path);
-  const payload = parseMcpReceiptText(bytes.toString('utf8'), file);
-  return { payload, rawFileSha: sha256Hex(bytes), canonicalSha: sha256Hex(canonicalJson(payload)) };
-}
-
-export function bindDiscoverySourceReceipts(store, sources, specBaseDir) {
+export function bindDiscoverySourceReceipts(store, sources, specBaseDir, reader = new CanonicalEvidenceReader(specBaseDir)) {
   if (!Array.isArray(sources)) throw new TypeError('discovery_source_receipts must be an array.');
   const claimedHashes = new Set();
   const billedRows = store.db.prepare(`SELECT attempt_id, ss_mcp_units, ss_web_realtime_tasks, sif_units, exa_calls
@@ -586,13 +579,12 @@ export function bindDiscoverySourceReceipts(store, sources, specBaseDir) {
       if (!nonemptyStr(source?.attempt_id) || !nonemptyStr(source.raw_artifact_path)) {
         throw new TypeError('A discovery source receipt requires an attempt_id and raw_artifact_path.');
       }
-      const { payload, rawFileSha, canonicalSha } = readRawReceipt(source.raw_artifact_path, specBaseDir);
+      const { payload, body, rawFileSha, canonicalSha } = reader.read(source.raw_artifact_path);
       const existing = store.getAttempt(source.attempt_id);
       if (rawFileSha !== source.payload_sha256 || (existing && (existing.payload_sha256 !== rawFileSha || existing.status !== 'completed'))) {
         throw new Error(`Discovery receipt SHA256 or completed request does not match ${source.attempt_id}.`);
       }
       claimedHashes.add(rawFileSha);
-      const body = unwrapMcpEnvelope(payload);
       const page = body?.page ?? body?.data?.page ?? body;
       const terminal = terminalReceiptPage(body);
       let complete = terminal ?? source.pagination_complete;
@@ -635,7 +627,7 @@ export function bindDiscoverySourceReceipts(store, sources, specBaseDir) {
   return claimedHashes;
 }
 
-function ensureRawReceiptsLedgered(store, rawFiles, specBaseDir, effectiveAsOf, discoverySourceHashes) {
+function ensureRawReceiptsLedgered(store, rawFiles, reader, effectiveAsOf, discoverySourceHashes) {
   const originals = new Map();
   const current = new Set(rawFiles.filter(nonemptyStr).map(path => path.trim()));
   const completedRows = store.db.prepare(
@@ -654,16 +646,16 @@ function ensureRawReceiptsLedgered(store, rawFiles, specBaseDir, effectiveAsOf, 
   for (const fp of files) {
     let receipt;
     try {
-      receipt = readRawReceipt(fp, specBaseDir);
+      receipt = current.has(fp) ? reader.read(fp) : readEvidenceOriginal(resolveReceiptFile(reader.baseDir, fp), fp);
     } catch (error) {
       // Older batches can use the same relative filename under another spec directory.
       if (current.has(fp)) throw error;
       continue;
     }
-    const { rawFileSha, canonicalSha, payload: parsedPayload } = receipt;
-    if (current.has(fp)) originals.set(fp, { source_id: fp, ...receipt });
+    const { rawFileSha, canonicalSha } = receipt;
+    if (current.has(fp)) originals.set(fp, receipt);
     if (discoverySourceHashes.has(rawFileSha)) continue;
-    const { provider, toolName, billingStatus, ssMcpUnits, sifUnits } = inferReceiptProviderAndBilling(fp, parsedPayload);
+    const { provider, toolName, billingStatus, ssMcpUnits, sifUnits } = inferReceiptProviderAndBilling(fp, receipt);
     if (existingHashes.has(canonicalSha) || existingHashes.has(rawFileSha)) {
       if (provider === 'sif' || provider === 'sellersprite') {
         repair.run(ssMcpUnits, sifUnits, billingStatus, provider, canonicalSha, rawFileSha, ssMcpUnits, sifUnits, billingStatus);
@@ -723,14 +715,14 @@ function unavailableEvidenceReview(candidateId, specSha, executionStatus, reason
  */
 
 function applySavedCardResearch(candidate, entry, {
-  store, receiptLedger, profile, specBaseDir, receiptStoreDir, testHooks, deferReview, attachmentShas, review, reviewPacket, proof,
+  store, receiptLedger, profile, specBaseDir, receiptStoreDir, testHooks, deferReview, attachmentShas, review, reviewPacket, proof, evidenceReader,
 }) {
   const sources = proof.sources;
   const form = store.getCandidateForm(candidate.id);
-  const load = value => typeof value === 'string' ? JSON.parse(readFileSync(resolve(specBaseDir, value), 'utf8')) : value;
+  const load = value => typeof value === 'string' ? evidenceReader.readJson(resolve(specBaseDir, value)) : value;
   const packets = load(entry.step5_receipts);
   const { attachments, missing } = readCardStep5Receipts({ ...proof.rubricPackets, ...packets }, form, specBaseDir,
-    { store, receiptLedger, sources, publicDesignPatents: candidate.public_design_patents });
+    { store, receiptLedger, evidenceReader, sources, publicDesignPatents: candidate.public_design_patents });
   const judgments = candidate.judgments ??= {};
   for (const id of ['supported_opportunity', 'purchase_entry_match']) {
     const rubric = attachments.rubrics.find(fact => fact.output.item_id === id);
@@ -803,7 +795,7 @@ function applySavedCardResearch(candidate, entry, {
       ...(isIncompleteRightsPrescreen(attachments.qualitative_inputs?.rights_prescreen) ? ['rights-prescreen'] : []),
     ];
     if (staleCandidates.length) {
-      const expectedShas = expectedRubricInputShas({ entry, form, candidate, profile, specBaseDir, store: receiptLedger });
+      const expectedShas = expectedRubricInputShas({ entry, form, candidate, profile, specBaseDir, store: receiptLedger, evidenceReader });
       const storedByTask = new Map(store.getCardWorkflowReceipts(form).map(row => [row.task, row]));
       for (const task of staleCandidates) {
         const stored = storedByTask.get(task);
@@ -836,6 +828,7 @@ export function prepareLiveBatch({
   readGate4FeeAmendments = null,
   spec,
   specBaseDir = process.cwd(),
+  evidenceReader = new CanonicalEvidenceReader(specBaseDir),
   profile,
   batchId = null,
   asOfDate = null,
@@ -863,7 +856,7 @@ export function prepareLiveBatch({
     allowCrossDayAdvance: (spec.batch_started_at != null && spec.batch_completed_at == null) || spec.allow_cross_day_advance === true,
   });
   const cardDays = rawEntries.map(entry => observationWindow.cardAsOfDate(entry, effectiveAsOf));
-  const discoverySourceHashes = bindDiscoverySourceReceipts(store, spec.discovery_source_receipts ?? [], specBaseDir);
+  const discoverySourceHashes = bindDiscoverySourceReceipts(store, spec.discovery_source_receipts ?? [], specBaseDir, evidenceReader);
 
   // Step 1: Upsert forms, leads, and normalized 1688 quotes (`expires_at: null`, complete-kit verified) in SQLite
   const cardFiles = rawEntries.map(entry => [...new Set([
@@ -872,7 +865,7 @@ export function prepareLiveBatch({
     ...(entry.q31_page_files ?? []), ...(entry.q31_companion_files ?? []),
   ].filter(nonemptyStr))]);
   const mergedRawReceiptFiles = [...new Set([...(spec.raw_receipt_files ?? []), ...cardFiles.flat()])];
-  const originalsByFile = ensureRawReceiptsLedgered(store, mergedRawReceiptFiles, specBaseDir, effectiveAsOf, discoverySourceHashes);
+  const originalsByFile = ensureRawReceiptsLedgered(store, mergedRawReceiptFiles, evidenceReader, effectiveAsOf, discoverySourceHashes);
 
   const cpcBoundsByCandId = new Map();
   const selectionById = new Map();
@@ -916,10 +909,7 @@ export function prepareLiveBatch({
     });
     const payloads = cardFiles[idx].map(file => originalsByFile.get(file));
     const registered = new Set(payloads.map(record => record.canonicalSha));
-    for (const { payload } of payloads) {
-      const body = unwrapMcpEnvelope(payload);
-      if (body != null && body !== payload) registered.add(sha256Hex(canonicalJson(body)));
-    }
+    for (const { body, bodySha } of payloads) if (body != null) registered.add(bodySha);
     if (entry.sp_api_calibration_inputs) {
       for (const key of ['catalogItemRaw', 'feesEstimateRaw', 'restrictionsRaw']) {
         const observation = entry.sp_api_calibration_inputs[key];
@@ -927,13 +917,13 @@ export function prepareLiveBatch({
       }
     }
     const proof = readSelectionEvidence(entry, savedForm, specBaseDir, cardDay, registered, receiptLedger, {
-      payloads, observationWindow: spec.batch_started_at ? observationWindow : null,
+      payloads, evidenceReader, observationWindow: spec.batch_started_at ? observationWindow : null,
     });
     if (readGate4FeeAmendments) proof.feeAmendments = readGate4FeeAmendments(savedForm);
     if (proof.public_design_patents.length) cand.public_design_patents = proof.public_design_patents;
     const sources = new Map();
-    for (const { source_id, payload, canonicalSha, rawFileSha } of payloads) {
-      const capture = payload.observed_at ?? unwrapMcpEnvelope(payload)?.observed_at ?? null;
+    for (const { source_id, payload, body, canonicalSha, rawFileSha } of payloads) {
+      const capture = payload.observed_at ?? body?.observed_at ?? null;
       const evidence = { source: source_id, receipt_sha256: canonicalSha, verified_on: cardDay,
         observed_at: observationWindow.containsObservation(capture, cardDay) ? capture : null };
       for (const key of [source_id, canonicalSha, rawFileSha]) sources.set(key, evidence);
@@ -961,7 +951,7 @@ export function prepareLiveBatch({
       if ((leadSpec.source_channel ?? leadSpec.channel_id) === 'flagship_companion_accessories') {
         const attempt = leadSpec.source_attempt_id ? store.getAttempt(leadSpec.source_attempt_id) : null;
         const original = attempt?.status === 'completed' && attempt.raw_artifact_path
-          ? readRawReceipt(attempt.raw_artifact_path, specBaseDir) : null;
+          ? evidenceReader.read(attempt.raw_artifact_path) : null;
         if (!original || ![original.rawFileSha, original.canonicalSha].includes(attempt.payload_sha256) ||
             !containsCompanionQuery(original.payload, leadSpec.query_or_url ?? leadSpec.phrase_or_title)) {
           throw new TypeError('Flagship companion discovery requires a matching original query-table entry.');
@@ -1012,7 +1002,7 @@ export function prepareLiveBatch({
         ...q,
         form_id: savedForm.form_id,
         expected_components: parsedSavedComp,
-      }, { baseDir: specBaseDir, form: savedForm, physicalSpec: entry.physical_spec ?? entry.form?.physical_spec }));
+      }, { baseDir: specBaseDir, form: savedForm, receiptLedger, evidenceReader, physicalSpec: entry.physical_spec ?? entry.form?.physical_spec }));
     if (normalizedQuotes.length > 0) {
       store.recordSourcingQuotesBatch1688(normalizedQuotes.map(q => ({ ...q, spec_version: savedForm.spec_version })), { reconcile: true });
     }
@@ -1113,10 +1103,10 @@ export function prepareLiveBatch({
 
     const searchPacket = entry.sourcing_search_receipt;
     if (searchPacket?.receipt_sha256) {
-      const bytes = searchPacket.receipt_file ? readFileSync(resolve(specBaseDir, searchPacket.receipt_file)) :
-        Buffer.from(canonicalJson(searchPacket.receipt));
-      if (sha256Hex(bytes) !== searchPacket.receipt_sha256) throw new Error('1688 搜索原件哈希不符。');
-      const search = JSON.parse(bytes);
+      const original = searchPacket.receipt_file ? evidenceReader.read(searchPacket.receipt_file) : null;
+      const search = original ? original.payload : searchPacket.receipt;
+      const digest = original?.rawFileSha ?? sha256Hex(canonicalJson(search));
+      if (digest !== searchPacket.receipt_sha256) throw new Error('1688 搜索原件哈希不符。');
       if (search.form_id !== savedForm.form_id || search.spec_version !== savedForm.spec_version ||
           search.spec_sha256 !== savedForm.spec_sha256 || !observationWindow.containsObservation(search.observed_at,cardDay)) {
         throw new Error('1688 搜索原件与当前实查规格或时段不符。');
@@ -1159,7 +1149,7 @@ export function prepareLiveBatch({
       selectionStore: store,
       receiptLedger,
       selectionById,
-      preloadedOriginalsByFile: originalsByFile,
+      evidenceReader,
       score: false,
       allowSyntheticWithoutReceipts: spec.allow_synthetic_without_receipts === true || spec.allow_synthetic_ids === true,
     },
@@ -1201,7 +1191,7 @@ export function prepareLiveBatch({
   for (const [index, initial] of boundBatch.candidates.entries()) {
     const entry = originals.get(initial.id);
     if (!entry) throw new TypeError('Missing original receipts for adjudicated form ' + initial.id);
-    const cand = applySavedCardResearch(initial, entry, { store, receiptLedger, profile, specBaseDir, receiptStoreDir, testHooks, deferReview,
+    const cand = applySavedCardResearch(initial, entry, { store, receiptLedger, profile, specBaseDir, evidenceReader, receiptStoreDir, testHooks, deferReview,
       proof: selectionById.get(initial.id), attachmentShas: attachmentShasByCandidateId.get(initial.id) ?? [],
       review: entry.gate4_receipt ?? spec.reviews?.[initial.id],
       reviewPacket: entry.evidence_review_packet ?? spec.review_packets?.[initial.id] ?? entry.evidence_review_packet_file,
@@ -1211,7 +1201,7 @@ export function prepareLiveBatch({
   }
   return {
     boundBatch, storedNotesByFormId, storedPackagingShortlist, attachmentShasByCandidateId, reviewFilesByCandidateId,
-    effectiveBatchId, effectiveAsOf, verifiedRawAsinCount: ingested.verified_raw_asin_count,
+    effectiveBatchId, effectiveAsOf, evidenceReader, verifiedRawAsinCount: ingested.verified_raw_asin_count,
   };
 }
 
@@ -1387,8 +1377,9 @@ export async function assembleAndCommitLiveBatch(options) {
   if (!options.singleProduct || (!options.openaiHooks && !options.providers?.step5 && !options.providers?.workflowTask)) {
     return publishPreparedLiveBatch({ ...options, prepared: prepareLiveBatch(options) });
   }
+  const evidenceReader = new CanonicalEvidenceReader(options.specBaseDir);
   let entry = options.spec.candidates[0];
-  const prepare = deferReview => prepareLiveBatch({ ...options, deferReview, spec: { ...options.spec, candidates: [entry] } });
+  const prepare = deferReview => prepareLiveBatch({ ...options, evidenceReader, deferReview, spec: { ...options.spec, candidates: [entry] } });
   const reassess = () => {
     const candidate = prepare(true).boundBatch.candidates[0];
     return { candidate, score: scoreCandidate(candidate, options.profile) };
@@ -1404,14 +1395,14 @@ export async function assembleAndCommitLiveBatch(options) {
     if (executors.executeTasks || options.providers?.step5 || options.openaiHooks?.factory_inquiry_1688?.enabled) journal.beforeDispatch();
     const packets = await dispatchMissingCardStep5({ form, candidate, score, entry, claim,
       step5: options.providers?.step5, inquiryHook: options.openaiHooks?.factory_inquiry_1688,
-      executeTasks: executors.executeTasks && (args => executors.executeTasks({ ...args, claim, specBaseDir: options.specBaseDir, reassess })) });
+      executeTasks: executors.executeTasks && (args => executors.executeTasks({ ...args, claim, evidenceReader, specBaseDir: options.specBaseDir, reassess })) });
     if (packets) entry = { ...entry, step5_receipts: { ...entry.step5_receipts, ...packets } };
     ({ candidate, score } = reassess());
   }
   if (options.rescan && eligible && executors.reviewCard && !candidate.evidence_review?.validated_envelope &&
       !candidate.selection_hold && !candidate.step5_research.missing_tasks.length && score.qualification.counts_toward_target) {
     journal.beforeDispatch();
-    const review = await executors.reviewCard({ form, candidate, entry: candidate.evidence_review?.execution_status === 'stale_economics'
+    const review = await executors.reviewCard({ form, candidate, evidenceReader, entry: candidate.evidence_review?.execution_status === 'stale_economics'
       ? { ...entry, evidence_review_packet: null, evidence_review_packet_file: null } : entry, specBaseDir: options.specBaseDir });
     entry = { ...entry, gate4_receipt: review.envelope, evidence_review_packet: review.packet,
       evidence_review_attachment_files: review.attachmentFiles?.map(attachment => attachment.file) ?? entry.evidence_review_attachment_files };

@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
+import { resolveWorkflowImages } from './selection-artifacts.mjs';
 import { readExportReviewImages } from './review-attachments.mjs';
 import { parseArgs } from 'node:util';
 import { BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from './business-thresholds.mjs';
@@ -1017,6 +1018,11 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
   if (inputs.some(p => allProtectedSqlitePaths.some(s => isSamePhysicalFileCli(p, s))) ||
       dataInputs.some(p => isSamePhysicalFileCli(p, credentialFile))) throw new Phase2CliError('凭据、输入与数据库需要各自独立的路径。');
   let input = inputPath && await readJsonFileSafe(inputPath, '任务输入文件');
+  if (input && (command === 'openai-task' || recoverTask)) {
+    const imagePaths = new Map();
+    input = resolveWorkflowImages(input, dirname(inputPath), { paths: imagePaths, dbPath });
+    inputs.push(...new Set(imagePaths.values()));
+  }
   if (patentManifest) {
     const bound = bindPatentDrawingManifest(input, await readJsonFileSafe(patentManifest, '专利附图清单'), patentManifest,
       { historicalRecovery: Boolean(recoverTask) });

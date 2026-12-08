@@ -7,6 +7,12 @@ function peerAsin(input) {
   return asin;
 }
 
+export function specMatcherImages(input, packedPeer = null) {
+  if (packedPeer) return packedPeer.image_indices.map(index => input.images[index]);
+  if (input.target_images?.length && input.peer_images?.length) return [...input.target_images, ...input.peer_images];
+  return input.images ?? input.image_urls ?? [];
+}
+
 export function packSpecMatcherInputs(inputs) {
   if (!Array.isArray(inputs) || inputs.length === 0) {
     throw new TypeError('packSpecMatcherInputs requires a nonempty array of peer inputs.');

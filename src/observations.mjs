@@ -474,26 +474,28 @@ export function deduplicateParentSalesRows(rows = []) {
  * Validate SellerSprite `keyword_google_trend` by actual deduplicated weekly points, span, and gaps
  * rather than daily-denominator `coverageRate` (where 260 weeks / 1825 days = 14.25%).
  */
-export function evaluateGoogleTrendsSeries(rawPayload = {}) {
-  const rawProp = String(rawPayload?.googleProp ?? rawPayload?.property ?? 'web').trim();
+export function googleTrendsInterest(raw = {}) {
+  const series = [raw?.series, raw?.series?.interest, raw?.interest, raw?.points, raw?.items].find(Array.isArray) ?? [];
+  return series.map(point => {
+    let date = typeof point?.date === 'string' ? point.date.slice(0, 10) : null;
+    const time = point?.timestamp ?? point?.time;
+    if (!date && time != null && time !== '') {
+      const stamp = Number(time);
+      const utc = new Date(stamp < 1e11 ? stamp * 1000 : stamp);
+      if (Number.isFinite(utc.getTime())) date = utc.toISOString().slice(0, 10);
+    }
+    return { date, value: [point?.value, point?.interest, point?.score].find(v => finite(v) && v >= 0) ?? null };
+  });
+}
+
+export function evaluateGoogleTrendsSeries(rawPayload = {}, points = googleTrendsInterest(rawPayload)) {
+  const rawProp = String(rawPayload?.gprop ?? rawPayload?.googleProp ?? rawPayload?.property ?? 'web').trim();
   const normalizedProp = /^shopping/i.test(rawProp) ? 'shoppingCart' : 'web';
-  const rawList = Array.isArray(rawPayload?.series)
-    ? rawPayload.series
-    : Array.isArray(rawPayload?.series?.interest)
-      ? rawPayload.series.interest
-      : Array.isArray(rawPayload?.interest)
-        ? rawPayload.interest
-        : Array.isArray(rawPayload?.points)
-          ? rawPayload.points
-          : [];
   // Bucket strictly by ISO 7-day week epochs (beginning Monday 1970-01-05 UTC) so daily points inside the same week
   // never inflate `unique_weeks` (e.g., two 52-day daily blocks = ~16 distinct weeks, not 104).
   const EPOCH_MONDAY_MS = Date.parse('1970-01-05T00:00:00Z');
   const byWeekBucket = new Map();
-  for (const pt of rawList) {
-    const rawDate = typeof pt?.date === 'string' ? pt.date.slice(0, 10)
-      : (finite(pt?.timestamp) ? new Date(pt.timestamp * (pt.timestamp < 1e11 ? 1000 : 1)).toISOString().slice(0, 10) : null);
-    const val = [pt?.value, pt?.interest, pt?.score].find(v => finite(v) && v >= 0) ?? null;
+  for (const { date: rawDate, value: val } of points) {
     if (rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate) && val !== null) {
       const ms = Date.parse(`${rawDate}T00:00:00Z`);
       if (!Number.isFinite(ms)) continue;
@@ -517,8 +519,7 @@ export function evaluateGoogleTrendsSeries(rawPayload = {}) {
     : 0;
   const spanWeeks = Math.round(spanDays / 7);
   const weekDensity = spanWeeks > 0 ? sortedDates.length / (spanWeeks + 1) : 0;
-  const sufficientMultiyear = normalizedProp === 'web' &&
-    sortedDates.length >= 104 &&
+  const multiyearCoverage = sortedDates.length >= 104 &&
     spanWeeks >= 100 &&
     gapCount <= 6 &&
     maxGapDays <= 35 &&
@@ -533,8 +534,8 @@ export function evaluateGoogleTrendsSeries(rawPayload = {}) {
     span_weeks: spanWeeks,
     internal_gap_count: gapCount,
     max_gap_days: maxGapDays,
-    is_sufficient_multiyear_weekly: sufficientMultiyear,
-    note: sufficientMultiyear
+    is_sufficient_multiyear_weekly: normalizedProp === 'web' && multiyearCoverage,
+    note: multiyearCoverage
       ? `Google Trends (${normalizedProp}) 含 ${sortedDates.length} 个去重周点（跨 ${spanWeeks} 周），按周序列完整度核验通过（原生 coverageRate 按日历天分母折算属正常现象）。`
       : `Google Trends (${normalizedProp}) 仅 ${sortedDates.length} 个有效周点（跨 ${spanWeeks} 周，断档 ${gapCount} 处），不可夸大为多年长期趋势。`,
   };

@@ -89,11 +89,11 @@ export function preparePeerSpecMatch(sheet, asin, targetPhotos, peerPhotos) {
   };
 }
 
-async function loadPhotos(paths = []) {
+async function loadPhotos(paths, directory) {
   return Promise.all(paths.map(async path => {
     const mime = { '.png': 'png', '.jpg': 'jpeg', '.jpeg': 'jpeg', '.webp': 'webp' }[extname(path).toLowerCase()];
     if (!mime) throw new TypeError('Photo must be PNG, JPEG, or WebP.');
-    return { ref: basename(path), data: `data:image/${mime};base64,${await readFile(path, 'base64')}` };
+    return { ref: basename(path), data: { file: relative(directory, resolve(path)), sha256: sha256Hex(await readFile(path)) } };
   }));
 }
 
@@ -115,7 +115,11 @@ export async function runPreparePeerInputsCommand(command, values, { requireOpti
   const output = resolve(requireOption(values.output, 'output'));
   const targetPhotos = values['target-photo'] ?? [];
   const peerPhotos = values['peer-photo'] ?? [];
-  const packet = preparePeerSpecMatch(input, asin, await loadPhotos(targetPhotos), await loadPhotos(peerPhotos));
+  const directory = dirname(output);
+  const paths = [...new Set([...targetPhotos, ...peerPhotos])];
+  const photos = await loadPhotos(paths, directory);
+  const byPath = new Map(paths.map((path, i) => [path, photos[i]]));
+  const packet = preparePeerSpecMatch(input, asin, targetPhotos.map(path => byPath.get(path)), peerPhotos.map(path => byPath.get(path)));
   await save(output, packet, [inputPath, ...targetPhotos, ...peerPhotos].map(path => resolve(path)));
   return { images: packet.images.length };
 }

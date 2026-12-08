@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs';
+import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
+import { resolveWorkflowImages } from './selection-artifacts.mjs';
 import { dirname, resolve } from 'node:path';
 import { comparablePageObservation, comparableSearchAt, monthlySales } from './comparable-demand.mjs';
 import { resolveTargetChildSalesObservation, validEvidenceDate, toUsSiteCalendarDate, calendarDayDiff, isWrittenReviewRow,
@@ -13,11 +15,11 @@ import { computeIntraBandFeeCliffOffers2027, computeMatchedPeerMedianPackage, lo
 import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
 import { checkSelectionPriceCoverage, scenarioAsins } from './peer-comparability-rulings.mjs';
 import { hasEnvelopeFailureMarkers, isFailedOrEmptyRawReceipt, isFailedUnwrappedBody,
-  parseMcpReceiptText, resolveReceiptFile, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
+  resolveReceiptFile, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
 import { categoryMarketSample, ingestSellerSpriteMonthlyArchiveMarket } from './adapters/sellersprite.mjs';
 import { extractSifThreeTierBidPlan } from './adapters/sif.mjs';
 import { workflowFactDigest } from './adapters/task-receipt.mjs';
-import { packSpecMatcherInputs } from './openai/peer-spec-matches.mjs';
+import { packSpecMatcherInputs, specMatcherImages } from './openai/peer-spec-matches.mjs';
 import { batchValidationInput } from './openai/batch-workflow.mjs';
 import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
   workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
@@ -31,18 +33,18 @@ import { PASSED_1688_VISION_VERDICTS } from './sourcing-factories.mjs';
 
 const asinOf = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
 
-function artifact(packet, key, baseDir) {
+function artifact(packet, key, baseDir, reader) {
   if (!packet) return null;
   return packet[key + '_file']
-    ? JSON.parse(readFileSync(resolve(baseDir, packet[key + '_file']), 'utf8'))
+    ? reader.readJson(resolve(baseDir, packet[key + '_file']))
     : packet[key];
 }
 
-function verifiedWorkflowReceipt(packet, receipt, baseDir) {
+function verifiedWorkflowReceipt(packet, receipt, baseDir, reader) {
   if (!receipt || (!packet?.receipt_file && !packet?.receipt_sha256)) return null;
   const digest = sha256Hex(canonicalJson(receipt));
   if (packet.receipt_sha256 && packet.receipt_sha256 !== digest &&
-      (!packet.receipt_file || sha256Hex(readFileSync(resolve(baseDir, packet.receipt_file))) !== packet.receipt_sha256)) return null;
+      (!packet.receipt_file || reader.read(resolve(baseDir, packet.receipt_file)).rawFileSha !== packet.receipt_sha256)) return null;
   return digest;
 }
 
@@ -60,7 +62,7 @@ function boundAsinPage(receipt, ledger, window) {
   const dataMode = modes.includes('MONTHLY') ? 'MONTHLY' : modes[0];
   const dataMonth = field('dataMonth') ?? field('datamonth');
   const observedAt = field('observed_at') ?? field('as_of_date') ?? ledgerDay;
-  return { ...page, evidence_ref: ref, periodStart: field('periodStart'), periodEnd: field('periodEnd'),
+  return { ...page, evidence_ref: ref, receipt_sha256: receipt.canonicalSha, periodStart: field('periodStart'), periodEnd: field('periodEnd'),
     amzUnitDate: field('amzUnitDate'), observation_cutoff_date: field('observation_cutoff_date'), ledger_cutoff_date: ledgerDay,
     observed_at: observedAt, dataMode, dataMonth, items: page.items.map(row => {
       const rowMode = row.dataMode ?? row.datamode;
@@ -74,22 +76,26 @@ function boundAsinPage(receipt, ledger, window) {
     }) };
 }
 
-function readComparablePages({ pages = [], page_files = [] } = {}, baseDir, registered, receiptLedger, window) {
-  const files = page_files.map(file => {
-    const bytes = readFileSync(resolveReceiptFile(baseDir, file));
-    return { raw: parseMcpReceiptText(bytes.toString('utf8'), file), fileHash: sha256Hex(bytes), file };
-  });
-  if (registered && pages.some(page => !registered.has(sha256Hex(canonicalJson(page))))) return [];
-  return [...files, ...pages.map(raw => ({ raw }))].map(({ raw, fileHash, file }) => {
-    if (isFailedOrEmptyRawReceipt(raw)) throw new Error('Comparable search page is unavailable.');
-    const body = unwrapMcpEnvelope(raw) ?? raw;
-    const digest = sha256Hex(canonicalJson(raw));
-    return boundAsinPage({ raw, body, canonicalSha: digest, rawFileSha: fileHash, ref: file ?? digest }, receiptLedger, window);
+function pageReceipt(reader, file, inline) {
+  if (file) {
+    const { payload, body, rawFileSha, canonicalSha, bodySha } = reader.read(file);
+    return { raw: payload, body, rawFileSha, canonicalSha, bodySha, ref: file };
+  }
+  const canonicalSha = sha256Hex(canonicalJson(inline));
+  return { raw: inline, body: unwrapMcpEnvelope(inline), canonicalSha, ref: canonicalSha };
+}
+
+function readComparablePages({ pages = [], page_files = [] } = {}, reader, registered, receiptLedger, window) {
+  const receipts = [...page_files.map(file => pageReceipt(reader, file)), ...pages.map(page => pageReceipt(reader, null, page))];
+  if (registered && receipts.slice(page_files.length).some(row => !registered.has(row.canonicalSha))) return [];
+  return receipts.map(receipt => {
+    if (isFailedOrEmptyRawReceipt(receipt.raw)) throw new Error('Comparable search page is unavailable.');
+    return boundAsinPage(receipt, receiptLedger, window);
   });
 }
 
 export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
-  asOfDate = null, listings = [], observationWindow = null,
+  asOfDate = null, listings = [], observationWindow = null, priceSources = null, offerSources = null,
 } = {}) {
   const currentOffers = new Map();
   const currentOfferMeta = new Map();
@@ -115,7 +121,7 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
       const prevMeta = currentOfferMeta.get(asinKey);
       if (!prevMeta || obsMs > prevMeta.obsMs || (obsMs === prevMeta.obsMs && offerTie > prevMeta.offerTie)) {
         currentOffers.set(asinKey, offer);
-        currentOfferMeta.set(asinKey, { obsMs, offerTie });
+        currentOfferMeta.set(asinKey, { obsMs, offerTie, observed, sha: offerSources?.get(row) });
       }
     }
   }
@@ -133,7 +139,7 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
     }
     return bestMs;
   };
-  const considerNode = (node, entryObservedAt = null) => {
+  const considerNode = (node, entryObservedAt, original) => {
     if (!node || typeof node !== 'object' || hasEnvelopeFailureMarkers(node)) return;
     const looksKeepa = Boolean(
       node.keepa_trend ||
@@ -159,6 +165,7 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
     const priceRichness = p => (p.window_90d?.sampled_days ?? 0) * 1000 + (p.price_series?.price?.observed_count ?? 0);
     const hasObservedReviews = p => p?.review_trajectory?.review_series_status === 'observed_values';
     const reviewEventCount = p => Array.isArray(p?.review_trajectory?.events) ? p.review_trajectory.events.length : 0;
+    let useSource = !prev;
     if (!prev) {
       byAsin.set(parsed.asin, parsed);
     } else {
@@ -175,6 +182,7 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
             (parsedRich === prevRich && canonicalJson(parsed) >= canonicalJson(prev))
           ))
         ));
+      useSource = parsedWinsPrimary;
       const primary = parsedWinsPrimary ? parsed : prev;
       const secondary = parsedWinsPrimary ? prev : parsed;
       const keepSecondaryReviews =
@@ -192,20 +200,26 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
           : primary,
       );
     }
+    if (useSource && priceSources && original.canonicalSha) {
+      const live = currentOfferMeta.get(parsed.asin);
+      priceSources.set(parsed.asin, { receipt_sha256: original.canonicalSha,
+        spot_price_usd: offer?.list_price_usd ?? null, spot_observed_at: live?.observed ?? null,
+        spot_receipt_sha256: live?.sha ?? null, observed_at: parsed.observed_at ?? null });
+    }
   };
   for (const entry of rawPayloads) {
     const raw = entry?.payload ?? entry;
     if (isFailedOrEmptyRawReceipt(raw)) continue;
-    const unwrapped = unwrapMcpEnvelope(raw);
+    const unwrapped = Object.hasOwn(entry ?? {}, 'body') ? entry.body : unwrapMcpEnvelope(raw);
     if (!unwrapped || typeof unwrapped !== 'object' || isFailedUnwrappedBody(unwrapped)) continue;
     const entryObs = entry?.observed_at ?? raw?.observed_at ?? unwrapped?.observed_at ?? null;
-    considerNode(unwrapped, entryObs);
-    if (unwrapped.data && typeof unwrapped.data === 'object') considerNode(unwrapped.data, entryObs);
+    considerNode(unwrapped, entryObs, entry);
+    if (unwrapped.data && typeof unwrapped.data === 'object') considerNode(unwrapped.data, entryObs, entry);
     const items = Array.isArray(unwrapped.items)
       ? unwrapped.items
       : (Array.isArray(unwrapped.data?.items) ? unwrapped.data.items : null);
     if (items) {
-      for (const it of items) considerNode(it, entryObs);
+      for (const it of items) considerNode(it, entryObs, entry);
     }
   }
   return byAsin;
@@ -320,11 +334,12 @@ function historicSubmissionModel(task, input, options, requestId, accountScope, 
 
 // Validate each line against the input actually paired with its custom_id, including
 // mixed Batch receipts where some items were fulfilled locally before submission.
-export function readSelectionWorkflowLine(packet, expectedTask, { form = null, waveId = null, baseDir = process.cwd(), receiptLedger = null } = {}) {
-  const receipt = artifact(packet, 'receipt', baseDir);
-  const outputSha = verifiedWorkflowReceipt(packet, receipt, baseDir);
+export function readSelectionWorkflowLine(packet, expectedTask, { form = null, waveId = null, baseDir = process.cwd(), receiptLedger = null,
+  inputBaseDir = baseDir, imagePaths, evidenceReader = new CanonicalEvidenceReader(baseDir) } = {}) {
+  const receipt = artifact(packet, 'receipt', baseDir, evidenceReader);
+  const outputSha = verifiedWorkflowReceipt(packet, receipt, baseDir, evidenceReader);
   if (!outputSha) return null;
-  const manifest = packet.custom_id != null ? artifact(packet, 'manifest', baseDir) : null;
+  const manifest = packet.custom_id != null ? artifact(packet, 'manifest', baseDir, evidenceReader) : null;
   const task = packet.custom_id != null ? manifest?.task : receipt.task;
   if (Array.isArray(expectedTask) ? !expectedTask.includes(task) : expectedTask !== task) return null;
   const canonicalTask = canonicalWorkflowTaskName(task);
@@ -335,7 +350,8 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
     const id = packet.custom_id;
     const sources = manifest?.items?.filter(line => line.custom_id === id) ?? [];
     if (sources.length !== 1) return null;
-    input = sources[0].input;
+    const directory = packet.manifest_file ? dirname(resolve(baseDir, packet.manifest_file)) : inputBaseDir;
+    input = resolveWorkflowImages(sources[0].input, directory, { db: receiptLedger?.db, paths: imagePaths });
     options = manifest.options;
     const cached = receipt.reused_workflow_lines?.[id];
     const remote = receipt.reconciliation?.items?.filter(row => row.custom_id === id) ??
@@ -352,13 +368,15 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
     }
   } else {
     if (receipt.status !== 'ready' || receipt.content_status !== 'usable') return null;
-    input = artifact(packet, 'input', baseDir);
+    const directory = packet.input_file ? dirname(resolve(baseDir, packet.input_file)) : inputBaseDir;
+    input = artifact(packet, 'input', baseDir, evidenceReader);
     if (task === 'spec-matcher-pack' && packet.peer_input_range != null) {
       const { offset, count } = packet.peer_input_range;
       if (!Array.isArray(input) || !Number.isSafeInteger(offset) || offset < 0 ||
           !Number.isSafeInteger(count) || count < 1 || offset + count > input.length) return null;
-      input = packSpecMatcherInputs(input.slice(offset, offset + count));
-    }
+      const peers = resolveWorkflowImages(input.slice(offset, offset + count), directory, { db: receiptLedger?.db, paths: imagePaths });
+      input = packSpecMatcherInputs(peers);
+    } else input = resolveWorkflowImages(input, directory, { db: receiptLedger?.db, paths: imagePaths });
     source = receipt;
     result = receipt.result;
     requestId = receipt.workflow_request_id ?? receipt.receipt?.logical_request_id;
@@ -404,10 +422,11 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
   return { input, result: parsed, receipt_sha256: outputSha, model };
 }
 
-export function boundContactSheets(packet, input, listings, receipt, baseDir, { allowMetadata = false } = {}) {
-  if (!verifiedWorkflowReceipt(packet, receipt, baseDir)) return false;
+export function boundContactSheets(packet, input, listings, receipt, baseDir, { allowMetadata = false, evidenceReader = new CanonicalEvidenceReader(baseDir) } = {}) {
+  if (!verifiedWorkflowReceipt(packet, receipt, baseDir, evidenceReader)) return false;
   const images = packet.sheet_files?.map(file =>
-    'data:image/png;base64,' + readFileSync(resolve(baseDir, file)).toString('base64')) ?? packet.sheet_images ?? [];
+    'data:image/png;base64,' + readFileSync(resolve(baseDir, file)).toString('base64')) ??
+    resolveWorkflowImages({ sheet_images: packet.sheet_images }, baseDir).sheet_images ?? [];
   if (!Array.isArray(images) || (!images.length && !allowMetadata) ||
       (images.length && images.length !== Math.ceil(listings.length / MAX_CONTACT_SHEET_TILES))) return false;
   const candidates = listings.map((row, i) => ({ ...row, candidate_id: row.candidate_id ?? row.asin ?? row.id,
@@ -440,7 +459,7 @@ export function boundContactSheets(packet, input, listings, receipt, baseDir, { 
   });
 }
 
-export function* peerMatchPackets(proof, baseDir) {
+export function* peerMatchPackets(proof, baseDir, evidenceReader = new CanonicalEvidenceReader(baseDir)) {
   for (const packet of proof.spec_matches ?? []) {
     if (!packet.pack_file) {
       yield { packet, directory: baseDir };
@@ -448,32 +467,30 @@ export function* peerMatchPackets(proof, baseDir) {
     }
     const file = resolve(baseDir, packet.pack_file);
     const directory = dirname(file);
-    const bundle = JSON.parse(readFileSync(file, 'utf8'));
-    const inputFiles = new Map();
+    const bundle = evidenceReader.readJson(file);
     for (const item of bundle.packets ?? []) {
       const inputFile = resolve(directory, item.input_file);
-      if (!inputFiles.has(inputFile)) inputFiles.set(inputFile, JSON.parse(readFileSync(inputFile, 'utf8')));
       const { input_file, ...rest } = item;
-      yield { packet: { ...rest, input: inputFiles.get(inputFile) }, directory };
+      yield { packet: { ...rest, input: evidenceReader.readJson(inputFile) }, directory, inputBaseDir: dirname(inputFile) };
     }
   }
 }
 
-function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedAsins = null) {
+function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedAsins, evidenceReader) {
   const selected = new Set(), excluded = new Set(), uncertain = new Set(), inspected = new Set(), zoom = new Set();
   const preExcluded = new Set([...(preExcludedAsins ?? [])].map(asinOf).filter(Boolean));
   const subFormByAsin = new Map();
   let offset = 0;
   let complete = rows.length > 0;
   for (const packet of proof.stage1_sheets ?? []) {
-    const input = artifact(packet, 'input', baseDir);
-    const receipt = artifact(packet, 'receipt', baseDir);
+    const input = artifact(packet, 'input', baseDir, evidenceReader);
+    const receipt = artifact(packet, 'receipt', baseDir, evidenceReader);
     const listings = input?.listings ?? input?.candidates;
     const results = receipt?.triage?.items;
     if (!Array.isArray(listings) || !listings.length || !Array.isArray(results) ||
         results.length !== listings.length || !matchesForm(input, form) ||
         receipt.status !== 'ready' || receipt.content_status !== 'usable' ||
-        !boundContactSheets(packet, input, listings, receipt, baseDir)) {
+        !boundContactSheets(packet, input, listings, receipt, baseDir, { evidenceReader })) {
       complete = false;
       continue;
     }
@@ -535,17 +552,17 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
     else if (['exact_match', 'approximate_match'].includes(result.verdict) && result.comparable_for_q31 === true) selected.add(asin);
     else complete = false;
   };
-  for (const { packet, directory } of peerMatchPackets(proof, baseDir)) {
-    const line = readSelectionWorkflowLine(packet, ['spec-matcher', 'spec-matcher-pack'], { form, baseDir: directory, receiptLedger });
+  for (const { packet, directory, inputBaseDir } of peerMatchPackets(proof, baseDir, evidenceReader)) {
+    const line = readSelectionWorkflowLine(packet, ['spec-matcher', 'spec-matcher-pack'], { form, baseDir: directory, inputBaseDir, receiptLedger, evidenceReader });
     if (!line) { complete = false; continue; }
     if (line.result.contract === 'SpecMatcherPack') {
       const byAsin = new Map(line.result.matches.map(row => [row.asin, row]));
       for (const peer of line.input.peers) {
-        admitMatch(peer.asin, peer.image_indices.map(index => line.input.images[index]), byAsin.get(peer.asin));
+        admitMatch(peer.asin, specMatcherImages(line.input, peer), byAsin.get(peer.asin));
       }
     } else {
       admitMatch(asinOf((line.input.peer_listing ?? line.input.subject_spec)?.asin),
-        line.input.images ?? line.input.image_urls, line.result);
+        specMatcherImages(line.input), line.result);
     }
   }
   for (const asin of preExcluded) excluded.add(asin);
@@ -570,7 +587,7 @@ function selectedBids(line, entry, payloads, baseDir, { window = null, ledger = 
   const observed = line.input.reverse_receipts.flatMap(source => {
     const bound = payloads.find(record => [record.canonicalSha, record.rawFileSha].includes(source.receipt_ref) ||
       resolveReceiptFile(baseDir, record.source_id) === resolveReceiptFile(baseDir, source.receipt_ref));
-    const raw = bound && unwrapMcpEnvelope(bound.payload);
+    const raw = bound?.body;
     const rawMeta = isPlainObject(raw?.data) ? raw.data : raw;
     const rawItems = Array.isArray(raw?.items) ? raw.items : (Array.isArray(rawMeta?.items) ? rawMeta.items : null);
     const rawAssessments = source.provider === 'sif' && (raw?.currency ?? rawMeta?.currency ?? 'USD') === 'USD'
@@ -616,14 +633,13 @@ function selectedBids(line, entry, payloads, baseDir, { window = null, ledger = 
   const mainTermByKey = new Map(main_entries.map(term => [normalizeQueryKey(term), term]));
   const boundReverseRefs = new Set(line.input.reverse_receipts.map(source => source.receipt_ref));
   const extraEvidenceRefs = [];
-  for (const { source_id, payload, canonicalSha, rawFileSha } of payloads) {
+  for (const { source_id, payload, body = unwrapMcpEnvelope(payload), canonicalSha, rawFileSha, bodySha } of payloads) {
     if (boundReverseRefs.has(source_id) || boundReverseRefs.has(canonicalSha) || boundReverseRefs.has(rawFileSha)) continue;
-    const body = unwrapMcpEnvelope(payload);
     const bodyMeta = isPlainObject(body?.data) ? body.data : body;
     const assessments = Array.isArray(body?.assessments) ? body.assessments
       : (Array.isArray(bodyMeta?.assessments) ? bodyMeta.assessments : null);
     if (!assessments || (body?.currency ?? bodyMeta?.currency ?? 'USD') !== 'USD') continue;
-    const bindings = requestBindings({ raw: payload, body, canonicalSha, rawFileSha },
+    const bindings = requestBindings({ raw: payload, body, canonicalSha, rawFileSha, bodySha },
       'sif', ['market_assess_keyword_promotion'], ledger);
     const admitted = currentRequestBindings(bindings, window);
     if (bindings.length && !admitted.length) continue;
@@ -678,13 +694,13 @@ function selectedBids(line, entry, payloads, baseDir, { window = null, ledger = 
 
 // A public grant number is a lead for this specification. Only the existing
 // signed visual comparison can establish that the grant covers its design.
-export function readPublicDesignPrescreen(entry, form, baseDir) {
+export function readPublicDesignPrescreen(entry, form, baseDir, evidenceReader = new CanonicalEvidenceReader(baseDir)) {
   const patents = [];
   for (const packet of entry.selection_evidence?.public_design_patents ?? []) {
-    const input = artifact(packet, 'input', baseDir);
+    const input = artifact(packet, 'input', baseDir, evidenceReader);
     if (!input || !matchesForm(input, form)) continue;
-    const receipt = artifact(packet, 'receipt', baseDir);
-    const digest = verifiedWorkflowReceipt(packet, receipt, baseDir);
+    const receipt = artifact(packet, 'receipt', baseDir, evidenceReader);
+    const digest = verifiedWorkflowReceipt(packet, receipt, baseDir, evidenceReader);
     if (!digest || !URL.canParse(receipt.patent_url)) continue;
     const url = new URL(receipt.patent_url);
     if (url.protocol !== 'https:' || url.username || url.password) continue;
@@ -766,27 +782,29 @@ function resolveMaterialAndFeeFlags(entry, form, catalogRaw = null) {
 }
 
 export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_of_date ?? toUsSiteCalendarDate(new Date().toISOString()) ?? new Date().toISOString().slice(0, 10),
-  registered = null, receiptLedger = null, { payloads, observationWindow = null, excludedPeerAsins = null } = {}) {
+  registered = null, receiptLedger = null, { payloads, observationWindow = null, excludedPeerAsins = null, evidenceReader = new CanonicalEvidenceReader(baseDir) } = {}) {
   const proof = entry.selection_evidence ?? {};
-  const main = readSelectionWorkflowLine(proof.main_purchase_entry, 'main-purchase-entry', { form, baseDir, receiptLedger });
+  const main = readSelectionWorkflowLine(proof.main_purchase_entry, 'main-purchase-entry', { form, baseDir, receiptLedger, evidenceReader });
   const marketObservation = readSelectionWorkflowLine(proof.market_observation,
-    ['market-observation', 'market-observation-judge'], { form, baseDir, receiptLedger });
+    ['market-observation', 'market-observation-judge'], { form, baseDir, receiptLedger, evidenceReader });
   const window = trailing30DayWindow(asOfDate);
-  const pages = readComparablePages(entry.demand_pages, baseDir, registered, receiptLedger, window);
+  const pages = readComparablePages(entry.demand_pages, evidenceReader, registered, receiptLedger, window);
   const search = comparableSearchAt(pages, window);
   const rawRows = search.pages.flatMap(page => page.items ?? []);
   const subFormDefs = entry.sub_form_definitions ?? entry.demand_pages?.sub_form_definitions;
   const rows = Array.isArray(subFormDefs) && subFormDefs.length > 0 && form?.form_id
     ? (splitSearchPageSubForms(rawRows, subFormDefs).sub_forms.find(sf => sf.sub_form_id === form.form_id)?.items ?? rawRows)
     : rawRows;
-  const rawPayloads = payloads?.map(row => ({ ...row, rawFileSha: row.rawFileSha ?? row.source_sha256,
-    canonicalSha: row.canonicalSha ?? row.canonical_payload_sha256 })) ?? (entry.raw_receipt_files ?? []).map(file => {
-    const bytes = readFileSync(resolveReceiptFile(baseDir, file));
-    return { source_id: file, rawFileSha: sha256Hex(bytes), payload: parseMcpReceiptText(bytes.toString('utf8'), file) };
-  });
-  const keepaHistory = extractKeepaFactsByAsinFromPayloads(rawPayloads, { asOfDate, listings: rows, observationWindow });
+  const rawPayloads = payloads?.map(row => Object.hasOwn(row, 'body') ? row : {
+    ...row, body: unwrapMcpEnvelope(row.payload), canonicalSha: row.canonicalSha ?? row.canonical_payload_sha256,
+    rawFileSha: row.rawFileSha ?? row.source_sha256,
+  }) ?? (entry.raw_receipt_files ?? []).map(file => evidenceReader.read(file));
+  const priceSources = new Map();
+  const offerSources = new Map();
+  for (const page of search.pages) for (const row of page.items ?? []) offerSources.set(row, page.receipt_sha256);
+  const keepaHistory = extractKeepaFactsByAsinFromPayloads(rawPayloads, { asOfDate, listings: rows, observationWindow, priceSources, offerSources });
   const preExcluded = excludedPeerAsins ?? entry.excluded_peer_asins ?? null;
-  const peers = matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcluded);
+  const peers = matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcluded, evidenceReader);
   const targetSubFormAsins = rows !== rawRows
     ? new Set(rows.map(row => asinOf(row.asin)).filter(Boolean))
     : null;
@@ -805,19 +823,19 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
   ].map(asinOf).find(asin => asin && !peers.excluded.has(asin));
   const target = preferredTarget ?? asinOf(listings[0]?.asin ?? form.target_child_asin);
   const catalogRaw = entry.sp_api_calibration_inputs?.catalogItemRaw ?? rawPayloads.flatMap(record =>
-    collectCatalogItemNodes(unwrapMcpEnvelope(record.payload))).find(row => asinOf(row.asin) === target);
+    collectCatalogItemNodes(record.body)).find(row => asinOf(row.asin) === target);
   const { leafPath, peerLeafPath, feeCategory } = selectionCategories(entry, form, listings, target, catalogRaw);
   const packages = selectionPackages(listings, target, keepaHistory, rawPayloads, catalogRaw, entry.sp_api_calibration_inputs);
   const catalogLaunches = catalogSiteLaunches(rawPayloads);
-  const ranking = readLeafRanking(entry, leafPath.at(-1), peers.selected, baseDir, registered, receiptLedger, window, catalogLaunches);
+  const ranking = readLeafRanking(entry, leafPath.at(-1), peers.selected, evidenceReader, registered, receiptLedger, window, catalogLaunches);
   const categoryReport = findCategoryReport(rawPayloads, leafPath.at(-1), receiptLedger, window);
   const cohort = verticalNewcomerCohort(entry, { ranking, categoryReport, listings, rows, marketObservationResult,
     node: leafPath.at(-1), date: asOfDate, window, demand, peers, rawPayloads, ledger: receiptLedger });
   const materialAndFeeFlags = resolveMaterialAndFeeFlags(entry, form, catalogRaw);
   return { main, bids: selectedBids(main, entry, rawPayloads, baseDir, { window, ledger: receiptLedger }), demand, peers, listings, target_child_asin: target, leafPath, peerLeafPath,
     feeCategory, ...packages,
-    keepaHistory, marketObservationResult,
-    public_design_patents: readPublicDesignPrescreen(entry, form, baseDir),
+    keepaHistory, priceSources, marketObservationResult,
+    public_design_patents: readPublicDesignPrescreen(entry, form, baseDir, evidenceReader),
     ...materialAndFeeFlags,
     q31: Boolean(ranking), complete_leaf_count: ranking?.complete_count ?? null,
     categoryReport, cohort, ranking };
@@ -934,16 +952,6 @@ function matchesLeafPage(request, node, index, page) {
     (number == null || number === index + 1) && (cursor == null || String(cursor) === String(index * 100));
 }
 
-function leafReceipt(file, inline, baseDir, registered) {
-  const bytes = file ? readFileSync(resolveReceiptFile(baseDir, file)) : null;
-  const raw = bytes ? parseMcpReceiptText(bytes.toString('utf8'), file) : inline;
-  const body = unwrapMcpEnvelope(raw);
-  if (!Array.isArray(body?.items)) return null;
-  const digest = sha256Hex(canonicalJson(raw));
-  if (registered && !registered.has(digest)) return null;
-  return { raw, body, canonicalSha: digest, rawFileSha: bytes && sha256Hex(bytes), ref: file ?? digest };
-}
-
 const REQUEST_BINDINGS_STMT_CACHE = new WeakMap();
 function getRequestBindingsStmt(db) {
   let stmt = REQUEST_BINDINGS_STMT_CACHE.get(db);
@@ -963,13 +971,13 @@ function getRequestBindingsStmt(db) {
 }
 
 // Row-only responses need the actual parameters paired with their payload hash.
-function requestBindings({ raw, body, canonicalSha = sha256Hex(canonicalJson(raw)), rawFileSha }, provider, tools, ledger) {
+function requestBindings({ raw, body, canonicalSha = sha256Hex(canonicalJson(raw)), rawFileSha, bodySha }, provider, tools, ledger) {
   const toolSet = new Set(tools);
   const saved = ledger?._hasTable('api_request_ledger')
     ? getRequestBindingsStmt(ledger.db).all(
       canonicalSha,
       rawFileSha ?? canonicalSha,
-      body === raw ? canonicalSha : sha256Hex(canonicalJson(body)),
+      bodySha ?? (body === raw ? canonicalSha : sha256Hex(canonicalJson(body))),
       provider,
     ).filter(row => toolSet.has(row.canonical_tool))
     : [];
@@ -1106,11 +1114,13 @@ function rankCategoryProducts(receipt, companions, node, selected, ledger, catal
   return rankedFamilies(ranked, { node, selected, evidence: [...evidence], ended: items.length < 100, catalogLaunches });
 }
 
-function readLeafRanking(entry, node, selected, baseDir, registered, ledger, window, catalogLaunches = null) {
+function readLeafRanking(entry, node, selected, reader, registered, ledger, window, catalogLaunches = null) {
   if (!node) return null;
   const load = (file, inline = null) => {
-    const receipt = leafReceipt(file, inline, baseDir, registered);
-    return receipt && comparablePageObservation(boundAsinPage(receipt, ledger, window), window).current ? receipt : null;
+    if (!file && !inline) return null;
+    const receipt = pageReceipt(reader, file, inline);
+    if (!Array.isArray(receipt.body?.items) || (registered && !registered.has(receipt.canonicalSha))) return null;
+    return comparablePageObservation(boundAsinPage(receipt, ledger, window), window).current ? receipt : null;
   };
   const primary = load(entry.q31_page_file, entry.q31_page);
   if (primary?.body.dimension === 'product') {
@@ -1145,13 +1155,12 @@ function reportObservation(row, admitted, window) {
 function findCategoryReport(payloads, leaf, ledger, window) {
   if (!leaf || !window) return null;
   const reports = [];
-  for (const { payload, source_id, canonicalSha, rawFileSha } of payloads) {
-    const body = unwrapMcpEnvelope(payload);
+  for (const { payload, source_id, body = unwrapMcpEnvelope(payload), canonicalSha, rawFileSha, bodySha } of payloads) {
     const records = body?.items ?? [body?.stat ?? body?.detail ?? body];
     if (!Array.isArray(records)) continue;
     const matches = records.filter(row => String(row?.categoryId ?? row?.nodeIdPath ?? row?.node ?? '').split(/[:/>]/).at(-1) === leaf);
     if (!matches.length) continue;
-    const bindings = requestBindings({ raw: payload, body, canonicalSha, rawFileSha },
+    const bindings = requestBindings({ raw: payload, body, canonicalSha, rawFileSha, bodySha },
       'sellersprite', ['category_report_detail', 'category_stats_list'], ledger);
     const admitted = currentRequestBindings(bindings, window);
     if (bindings.length && !admitted.length) continue;
@@ -1193,12 +1202,11 @@ function findCategoryReport(payloads, leaf, ledger, window) {
 function organicShares(payloads, cardWindow, relevantEvidence, ledger) {
   if (!cardWindow) return new Map();
   const observations = [];
-  for (const { source_id, payload, canonicalSha, rawFileSha } of payloads) {
-    const body = unwrapMcpEnvelope(payload);
+  for (const { source_id, payload, body = unwrapMcpEnvelope(payload), canonicalSha, rawFileSha, bodySha } of payloads) {
     const overview = body?.overview;
     const value = Array.isArray(overview) ? overview.find(row => row.name === '自然流量')?.ratio : overview?.nf?.ratio;
     if (!finite(value) || value < 0 || value > 1) continue;
-    const requests = requestBindings({ raw: payload, body, canonicalSha, rawFileSha },
+    const requests = requestBindings({ raw: payload, body, canonicalSha, rawFileSha, bodySha },
       'sif', ['ops_get_listing_traffic_overview'], ledger);
     const notice = body.data_notice ?? payload.data_notice;
     const dataDay = typeof notice === 'string' ? notice.match(/\b\d{4}-\d{2}-\d{2}\b/g)?.at(-1) : notice?.data_date;
@@ -1240,8 +1248,7 @@ function earliestLaunch(rows, cutoff) {
 }
 
 function writtenReviewSources(rawPayloads) {
-  return rawPayloads.flatMap(({ source_id, payload }) => {
-    const body = unwrapMcpEnvelope(payload);
+  return rawPayloads.flatMap(({ source_id, payload, body = unwrapMcpEnvelope(payload) }) => {
     const rows = body?.reviews ?? body?.reviews_list ?? body?.verified_reviews;
     if (!Array.isArray(rows)) return [];
     const reviews = rows.filter(isWrittenReviewRow).filter(review => review.sku_verified !== false)
@@ -1278,8 +1285,8 @@ function prelaunchReviewEvidence(row, launch, sources) {
 
 function catalogSiteLaunches(rawPayloads) {
   const launches = new Map();
-  for (const { source_id, payload } of rawPayloads) {
-    for (const node of collectCatalogItemNodes(unwrapMcpEnvelope(payload))) {
+  for (const { source_id, payload, body = unwrapMcpEnvelope(payload) } of rawPayloads) {
+    for (const node of collectCatalogItemNodes(body)) {
       const asin = asinOf(node?.asin);
       const rawDate = Array.isArray(node?.attributes?.product_site_launch_date)
         ? node.attributes.product_site_launch_date.find(d => !d?.marketplace_id || d.marketplace_id === 'ATVPDKIKX0DER')?.value
@@ -1295,8 +1302,7 @@ function catalogSiteLaunches(rawPayloads) {
 
 function completeReviewCountsByAsin(rawPayloads) {
   const counts = new Map();
-  for (const { source_id, payload } of rawPayloads) {
-    const body = unwrapMcpEnvelope(payload);
+  for (const { source_id, payload, body = unwrapMcpEnvelope(payload) } of rawPayloads) {
     const asin = asinOf(body?.asin ?? body?.target_asin);
     const count = body?.totalStoredReviewCount;
     if (!asin || String(body?.collectionStatus ?? '').toUpperCase() !== 'COMPLETE' ||
@@ -1714,10 +1720,9 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
 
 export function bindMarketFacts(candidate, proof, payloads, { form, baseDir, profile }) {
   const allowed = new Set(payloads.map(item => item.source_id));
-  const excerpt = payloads.map(item => ({ ...item, body: unwrapMcpEnvelope(item.payload) }));
   candidate.market = proof.categoryReport?.market ?? null;
   proof.rubricPackets = {};
-  for (const item of excerpt) {
+  for (const item of payloads) {
     if (item.body?.receipt?.task !== 'review-judge') continue;
     const line = readSelectionWorkflowLine(item.body, 'review-judge', { form, baseDir });
     const output = line?.result.output ?? line?.result;

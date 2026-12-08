@@ -2,8 +2,9 @@
  * Deterministic zero-glue raw trial ingestion & candidate provenance verifier.
  * External provider adapters live in `src/adapters/{mcp-envelope,sellersprite,sif,sp-api,keepa}.mjs`.
  */
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
+import { basename, resolve } from 'node:path';
 import {
   extractNewcomerReviewOriginBreakdown,
   sanitizeNewcomerMemberReviews,
@@ -51,9 +52,9 @@ import { monthsInIsoWindow } from './utils/dates.mjs';
 import { finite, nonemptyStr } from './utils/objects.mjs';
 import {
   ASIN_EXACT_RE,
-  parseMcpReceiptText,
   resolveReceiptFile,
   listingRestrictionRequestScope,
+  mcpTextBlockJson,
   hasEnvelopeFailureMarkers,
   isFailedOrEmptyRawReceipt,
   unwrapMcpEnvelope,
@@ -940,6 +941,7 @@ export function deriveSelectionPricing(listings, payloads, asOfDate,
 
 function extractQuantileSupportedPricesFromPayloads(candPayloads = [], {
   asOfDate = null,
+  keepaByAsin,
   excludedAsins = new Set(),
   targetCategoryRoots = new Set(),
   strictMatureOnly = false,
@@ -947,11 +949,10 @@ function extractQuantileSupportedPricesFromPayloads(candPayloads = [], {
   const quantilePrices = new Set();
   const mainstreamMedians = [];
   const rowFloorPrices = [];
-  const keepaByAsin = extractKeepaFactsByAsinFromPayloads(candPayloads, { asOfDate });
   for (const entry of candPayloads) {
     const raw = entry?.payload ?? entry;
     if (isFailedOrEmptyRawReceipt(raw)) continue;
-    const unwrapped = unwrapMcpEnvelope(raw);
+    const { body: unwrapped = unwrapMcpEnvelope(raw) } = entry;
     if (isFailedUnwrappedBody(unwrapped)) continue;
     const rawItems = Array.isArray(unwrapped?.items) ? unwrapped.items : null;
     if (!rawItems || rawItems.length < 2) continue;
@@ -1169,7 +1170,7 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
         : [],
     );
     const { quantilePrices, mainstreamMedians, rowFloorPrices } = extractQuantileSupportedPricesFromPayloads(candPayloads, {
-      asOfDate,
+      asOfDate, keepaByAsin,
       excludedAsins,
       targetCategoryRoots,
       strictMatureOnly: effectiveRev >= 59,
@@ -1625,7 +1626,7 @@ export function ingestTrialSpecification(spec, profile, {
   selectionStore = null,
   receiptLedger = selectionStore,
   selectionById = null,
-  preloadedOriginalsByFile = null,
+  evidenceReader = new CanonicalEvidenceReader(baseDir),
   score = true,
 } = {}) {
   if (!spec || typeof spec !== 'object') throw new TypeError('Trial specification object is required.');
@@ -1661,11 +1662,8 @@ export function ingestTrialSpecification(spec, profile, {
   const rawPayloadByResolvedPath = new Map();
   const rawPayloads = rawFiles.map(fp => {
     const absPath = resolveReceiptFile(baseDir, String(fp));
-    const preloaded = preloadedOriginalsByFile?.get(String(fp).trim()) ?? null;
-    const rawBytes = preloaded ? null : readFileSync(absPath);
-    const rawFileSha = preloaded ? preloaded.rawFileSha : sha256Hex(rawBytes);
-    const parsedPayload = preloaded ? preloaded.payload : parseMcpReceiptText(rawBytes.toString('utf8'), fp);
-    const canonicalSha = preloaded ? preloaded.canonicalSha : sha256Hex(canonicalJson(parsedPayload));
+    const original = evidenceReader.read(String(fp));
+    const { rawFileSha, canonicalSha } = original;
     if (expectedRawSha256sField && typeof expectedRawSha256sField === 'object') {
       const expSha = expectedRawSha256sField[String(fp)] ?? null;
       if (!nonemptyStr(expSha)) {
@@ -1683,10 +1681,9 @@ export function ingestTrialSpecification(spec, profile, {
       canonical_payload_sha256: canonicalSha,
     };
     const item = {
-      source_id: String(fp),
+      ...original,
       source_sha256: rawFileSha,
       canonical_payload_sha256: canonicalSha,
-      payload: parsedPayload,
     };
     rawPayloadByResolvedPath.set(absPath, item);
     return item;
@@ -1695,18 +1692,18 @@ export function ingestTrialSpecification(spec, profile, {
   const resolvedLedgerDb = ledgerDbPath ?? (nonemptyStr(specLedgerDbField) ? resolve(baseDir, String(specLedgerDbField)) : null);
   const dbFormConstraintsById = new Map();
   const restrictionRequests = new Map();
-  const bindRestrictionRequest = (digest, params, tool) => {
-    if (!digest || (params?.endpoint ?? tool) !== 'listingsRestrictions_getListingsRestrictions') return;
+  const bindRestrictionRequest = (digest, params, tool, file) => {
+    if (!digest || !/^(?:listingsrestrictions_getlistingsrestrictions|sp_api_read_only|sp_api_readonly_receipt)$/i.test(params?.endpoint ?? tool)) return;
     const { asin, conditionType } = listingRestrictionRequestScope(params);
     if (!nonemptyStr(asin)) return;
     if (!restrictionRequests.has(digest)) restrictionRequests.set(digest, []);
-    restrictionRequests.get(digest).push({ asin: asin.trim().toUpperCase(), conditionType });
+    restrictionRequests.get(digest).push({ asin: asin.trim().toUpperCase(), conditionType, path: file ? resolveReceiptFile(baseDir, file) : null });
   };
   for (const source of spec.discovery_source_receipts ?? []) {
     if (source.provider !== 'sp_api' || (source.marketplace && source.marketplace !== 'US') || !source.raw_artifact_path) continue;
     const original = rawPayloadByResolvedPath.get(resolveReceiptFile(baseDir, source.raw_artifact_path));
     if (original && original.source_sha256 === source.payload_sha256) {
-      bindRestrictionRequest(original.source_sha256, source.params, source.tool_name);
+      bindRestrictionRequest(original.source_sha256, source.params, source.tool_name, source.raw_artifact_path);
     }
   }
   const unmatchedLedgerReceiptFiles = [];
@@ -1722,10 +1719,10 @@ export function ingestTrialSpecification(spec, profile, {
         ).all();
         const completedHashes = new Set(completedRows.map(r => r.payload_sha256).filter(Boolean));
         const restrictions = (receiptLedger ?? roStore).db.prepare(
-          "SELECT payload_sha256, normalized_params_json, canonical_tool FROM api_request_ledger WHERE provider='sp_api' AND marketplace='US' AND status='completed'",
+          "SELECT payload_sha256, normalized_params_json, canonical_tool, raw_artifact_path FROM api_request_ledger WHERE provider='sp_api' AND marketplace='US' AND status='completed'",
         ).all();
         for (const row of restrictions) {
-          bindRestrictionRequest(row.payload_sha256, JSON.parse(row.normalized_params_json), row.canonical_tool);
+          bindRestrictionRequest(row.payload_sha256, JSON.parse(row.normalized_params_json), row.canonical_tool, row.raw_artifact_path);
         }
         for (const fp of rawFiles) {
           const absPath = resolveReceiptFile(baseDir, String(fp));
@@ -1796,7 +1793,7 @@ export function ingestTrialSpecification(spec, profile, {
   }
 
   const globalCatalog = extractVerifiedAsinCatalogFromRawPayloads(rawPayloads);
-  const publishedRules = rawPayloads.map(item => unwrapMcpEnvelope(item.payload))
+  const publishedRules = rawPayloads.map(item => item.body)
     .filter(original => original?.ok === true && original.command === 'rate-lookup' &&
       original.mode === 'verified_rule_registered' && original.rule?.sp_api_verified === true && original.rule.referral_schedule)
     .map(original => validateAndComputeOutOfTableRule2027(original.rule).rule)
@@ -2161,7 +2158,7 @@ export function ingestTrialSpecification(spec, profile, {
     const proof = savedProof ?? (entry.selection_evidence
       ? readSelectionEvidence(entry, storedConstraints?.dbFormSpec ?? entry.form ?? {
         form_id: cand.id, spec_version: cand.spec_version ?? 1, spec_sha256: cand.spec_sha256,
-      }, baseDir, entryAsOfDate ?? undefined, null, receiptLedger, { payloads: entryCandPayloads }) : null);
+      }, baseDir, entryAsOfDate ?? undefined, null, receiptLedger, { payloads: entryCandPayloads, evidenceReader }) : null);
     const dbConstraints = storedConstraints && proof ? { ...storedConstraints } : storedConstraints;
     if (proof) {
       if (dbConstraints) {
@@ -2249,15 +2246,9 @@ export function ingestTrialSpecification(spec, profile, {
         }
         if (Array.isArray(src.content)) {
           for (const block of src.content) {
-            if (!block || block.isError === true || typeof block.text !== 'string') continue;
-            const trimmed = block.text.trim();
-            if (!trimmed.startsWith('{')) continue;
-            try {
-              const nested = extractBundleAsin(JSON.parse(trimmed), depth + 1);
-              if (nested) return nested;
-            } catch {
-              // Ignore non-JSON text blocks.
-            }
+            if (block?.isError === true) continue;
+            const nested = extractBundleAsin(mcpTextBlockJson(block), depth + 1);
+            if (nested) return nested;
           }
         }
         return null;
@@ -2374,7 +2365,7 @@ export function ingestTrialSpecification(spec, profile, {
     if (entryKeepaByAsin.size > 0) {
       const keepaPeerFacts = {};
       for (const [kAsin, kParsed] of entryKeepaByAsin.entries()) {
-        keepaPeerFacts[kAsin] = buildKeepaPeerFactsForMarketJudge(kParsed);
+        keepaPeerFacts[kAsin] = { ...buildKeepaPeerFactsForMarketJudge(kParsed), ...proof?.priceSources?.get(kAsin) };
       }
       cand.keepa_peer_facts_by_asin = keepaPeerFacts;
       if (Array.isArray(cand?.newcomer_cohort?.members)) {
@@ -2469,6 +2460,7 @@ export function ingestTrialSpecification(spec, profile, {
     const targetVariantAsin = ASIN_EXACT_RE.test(cardAsin) ? cardAsin : declaredAsin || cardAsin || null;
     const declaredForTarget = Boolean(declaredAsin && declaredAsin === targetVariantAsin);
     const autoSpCatalogNodes = [];
+    const calibrationSources = new Set();
     const autoSpFeeRows = [];
     const matchedRestrictions = [];
     const declaredRestriction = declaredForTarget && declaredSp.restrictionsRaw ? unwrapMcpEnvelope(declaredSp.restrictionsRaw) : null;
@@ -2488,15 +2480,8 @@ export function ingestTrialSpecification(spec, profile, {
       }
       if (Array.isArray(obj.content)) {
         for (const blk of obj.content) {
-          if (typeof blk?.text === 'string') {
-            const st = blk.text.trim();
-            if (st.startsWith('{') || st.startsWith('[')) {
-              try {
-                const hit = findSpApiErrorsDeep(JSON.parse(st), depth + 1);
-                if (hit) return hit;
-              } catch { /* ignore */ }
-            }
-          }
+          const hit = findSpApiErrorsDeep(mcpTextBlockJson(blk), depth + 1);
+          if (hit) return hit;
         }
       }
       return null;
@@ -2506,7 +2491,7 @@ export function ingestTrialSpecification(spec, profile, {
       for (const item of entryCandPayloads) {
         const rawP = item?.payload ?? item;
         if (!rawP || typeof rawP !== 'object') continue;
-        const unw = unwrapMcpEnvelope(rawP);
+        const unw = item.body;
         const isBundle = unw && ('catalogItemRaw' in Object(unw) || 'feesEstimateRaw' in Object(unw) || 'restrictionsRaw' in Object(unw));
         if (isBundle && (!targetVariantAsin || String(unw.asin ?? '').trim().toUpperCase() !== targetVariantAsin)) continue;
         const spErr = findSpApiErrorsDeep(rawP);
@@ -2525,7 +2510,10 @@ export function ingestTrialSpecification(spec, profile, {
             n.asin.trim().toUpperCase() === targetVariantAsin &&
             (isBundle || Array.isArray(n.dimensions) || n.attributes?.item_package_dimensions || n.attributes?.item_package_weight),
           );
-          if (candidateCatNodes.length > 0) autoSpCatalogNodes.push(...candidateCatNodes);
+          if (candidateCatNodes.length) {
+            autoSpCatalogNodes.push(...candidateCatNodes);
+            calibrationSources.add(item.canonicalSha);
+          }
           const fees = isBundle ? unwrapMcpEnvelope(unw.feesEstimateRaw) : unw;
           for (const row of spApiFeeEstimateRows(fees)) {
             const identifier = row.FeesEstimateIdentifier ?? row.feesEstimateIdentifier;
@@ -2538,13 +2526,25 @@ export function ingestTrialSpecification(spec, profile, {
           if (Array.isArray(rest?.restrictions) || Array.isArray(rest?.listings_restrictions) || (isBundle && Array.isArray(rest))) {
             const isDeclared = declaredRestrictionKey !== null && canonicalJson(rest) === declaredRestrictionKey;
             sawDeclaredRestriction ||= isDeclared;
-            const requests = [...(restrictionRequests.get(item.canonical_payload_sha256) ?? []),
-              ...(restrictionRequests.get(item.source_sha256) ?? [])];
+            const namedAsin = /^spapi-rest-([a-z0-9]{10})\.json$/i.exec(basename(item.path))?.[1].toUpperCase();
+            const requestsByHash = [...new Set([item.canonicalSha, item.rawFileSha, item.bodySha])]
+              .flatMap(sha => restrictionRequests.get(sha) ?? []);
+            const requestsForFile = requestsByHash.filter(request => request.path === item.path);
+            const requests = requestsForFile.length ? requestsForFile : requestsByHash.filter(request => !request.path);
+            const otherAsin = requests.some(request => request.asin !== targetVariantAsin);
+            if ((namedAsin && namedAsin !== targetVariantAsin) || (!isDeclared && !isBundle && otherAsin)) {
+              declaredRestrictionBoundElsewhere ||= isDeclared;
+              continue;
+            }
             const match = newListingRestrictionRows(rest, { asin: targetVariantAsin,
-              marketplaceId: declaredSp?.marketplace_id, bound: isBundle || isDeclared, requests,
+              marketplaceId: declaredSp?.marketplace_id, bound: isBundle || isDeclared || namedAsin === targetVariantAsin, requests,
               conditionType: isBundle ? unw.conditionType : isDeclared ? declaredSp.conditionType : null });
-            if (match.status === 'verified') matchedRestrictions.push(match.rows);
-            else if (isDeclared && match.status === 'request_asin_conflict') declaredRestrictionBoundElsewhere = true;
+            if (match.status === 'verified') {
+              matchedRestrictions.push(match.rows);
+              calibrationSources.add(item.canonicalSha);
+            } else if (isDeclared && ['request_asin_conflict', 'receipt_asin_conflict'].includes(match.status)) {
+              declaredRestrictionBoundElsewhere = true;
+            }
           }
         }
       }
@@ -2592,6 +2592,8 @@ export function ingestTrialSpecification(spec, profile, {
         isolatedCandidates.push({ candidate_id: cand.id, reason });
       }
       if (spCal) {
+        for (const fee of activeFees) calibrationSources.add(fee.source.canonicalSha);
+        spCal.receipt_sha256s = [...calibrationSources].sort();
         if (proof && activeFees.length) {
           spCal.fee_receipt_sha256s = [...new Set(activeFees.map(record => record.source.canonical_payload_sha256))];
         }

@@ -6,6 +6,12 @@ Updated: 2026-12-09. Single maintained task and recovery record. Active business
 
 ## Current assignment and status
 
+**December 9, V3 Step 2** (base `b2d579e`, owner review before commit). Consolidate card-scoped original receipt reads, preserve Step 5 request identity, bind SP-API restriction originals, carry verified Keepa and bare-goods terms into Gate-4, and admit grounded multi-query discovery with SellerSprite Reddit and Google Trends. Acceptance uses the December backup read-only, two saved cards and the four-worker offline suite. The production ledger and business thresholds are outside the edit scope.
+
+The two-card read-only replay matched all six original Step 5 input digests. Assembly through Gate-4 read the 38 and 40 distinct sources once each (previously 200 and 208 reads). Both cards completed SP-API calibration with the inline restrictions removed. Their packets preserved spot and Keepa prices, verified all 15 image hashes and disclosed domestic freight separately from the 100-set bare-goods cost.
+
+All six saved discovery planner requests matched their paid request IDs and accepted outputs (four v1 and two v2). Five saved Google Trends receipts yielded two WEB series and one sparse SHOPPING series. One receipt reported no data and another lacked a full series. Offline provider fixtures covered Reddit search, post detail, nested comments and same-post multi-query recovery. The four-worker offline run passed 775/775 with zero skipped in 25.13 seconds, including the property tests, four-entrypoint adjudication and layer checks. The uncommitted Step 2 changes await owner review before the five-card report.
+
 **December 9, V3 Step 1** (`refactor/v3-streamlined-architecture-and-slimming`). Gate-4 uses the read-only subscription CLI with user configuration disabled, a 500 ms Windows pipe drain and a 15-minute default timeout. It seals an unchanged unresolved finding after one review and retains the signed history when costs change. A carton-only finding becomes a sample measurement item when all primary prices clear the existing margin floor across the factory envelope and reference cartons.
 
 All 227 targeted checks and all 771 offline tests passed in an isolated checkout. The archived vision receipt reproduced the corrected carton dimensions. Rebuilding the archived handoff in memory did not establish live price coverage or finalist calibration. The live SQLite ledger was never opened. The owner retains diff review, live margin verification and commit.

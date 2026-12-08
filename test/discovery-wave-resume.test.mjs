@@ -55,6 +55,96 @@ function curated(input) {
   return taskLine('reservoir-curator', input, { contract: 'ReservoirCurator', items });
 }
 
+function waveReceipt(dir, attempt, tool, params, body, provider = 'sellersprite') {
+  const file = attempt + '.json';
+  const bytes = JSON.stringify(body);
+  writeFileSync(join(dir, file), bytes);
+  return { attempt_id: attempt, raw_artifact_path: file, payload_sha256: sha256Hex(bytes),
+    account_scope: 'synthetic-wave', provider, tool_name: tool, params, observation_cutoff_date: day };
+}
+
+test('two Amazon searches from one Reddit post resume independently and retain both receipts for a shared listing', async () => {
+  await withTempDirAsync('reddit-query-resume-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const title = 'My filter basket falls over when tamping';
+      const queries = ['wooden tamping stand', 'espresso portafilter holder'];
+      const reddit = waveReceipt(dir, 'thread', 'external_call', { api: 'social_reddit_search' },
+        { data: { items: [{ id: 'post-1', title, body: 'A notched wood stand holds the portafilter level.', score: 8, commentCount: 2 }],
+          nextCursor: null } });
+      const amazonRows = { data: { items: [{ asin: 'B0SYNPEER1', title: 'Synthetic wood stand', physical_spec: physical }], page: { hasMore: false } } };
+      const receipts = queries.map((keyword, i) => waveReceipt(dir, 'market-' + i, 'asin_list', { keyword }, amazonRows));
+      const source = { source_id: 'thread-seed', channel_id: 'reddit', provider: 'sellersprite', kind: 'community_post',
+        value: title, receipt_ref: reddit.attempt_id };
+      const wave = { wave_id: 'multi', sources_exhausted: true, sources: [source], discovery_source_receipts: [reddit, ...receipts],
+        channel_results: [{ source_id: source.source_id, query: queries[0], attempt_id: receipts[0].attempt_id }] };
+      const options = { store, batchId: 'reddit-resume', reportDir: join(dir, 'report'), specBaseDir: dir, asOfDate: day,
+        profile: loadR59Profile(), limit: 1, maxWaves: 1 };
+      const calls = [];
+      const first = await runSelectionAgentLoop({ ...options, manifest: { waves: [wave] }, providers: {
+        plan(input) {
+          assert.equal(input.sources[0].observation.metadata.score, 8);
+          calls.push('planner');
+          return taskLine('discovery-wave-planner', input, { contract: 'DiscoveryWavePlanner',
+            plans: queries.map(query => ({ source_id: source.source_id, channel_id: 'reddit', query, target_form_role: 'standalone_product' })) });
+        },
+      } });
+      assert.equal(first.checkpoint.step_id, 'channel_intake', JSON.stringify(first.checkpoint));
+      const signed = store.db.prepare("SELECT subject FROM selection_wave_artifacts WHERE step='channel_intake'").all();
+      assert.deepEqual(signed.map(x => JSON.parse(x.subject)), [[source.source_id, queries[0]]]);
+      let selected;
+      const second = await runSelectionAgentLoop({ ...options, providers: {
+        collect(plan) { calls.push(plan.query); return { source_id: plan.source_id, attempt_id: receipts[1].attempt_id }; },
+        gate0(candidates) { selected = candidates; return gate0Receipt(wave.wave_id, candidates); }, curate: curated,
+      } });
+      assert.equal(second.checkpoint.step_id, 'investigate', JSON.stringify(second.checkpoint));
+      assert.deepEqual(calls, ['planner', queries[1]]);
+      assert.equal(selected.length, 1);
+      assert.equal(selected[0].source_attempt_id, 'thread');
+      assert.deepEqual(selected[0].metadata.amazon_searches, queries.map((query, i) => ({ query, attempt_id: receipts[i].attempt_id })));
+      assert.equal(store.db.prepare('SELECT status FROM discovery_waves WHERE wave_id=?').get(wave.wave_id).status, 'exhausted');
+    } finally { store.close(); }
+  });
+});
+
+test('native SellerSprite observations retain Reddit reply ancestry and independent five-year WEB and SHOPPING series', async () => {
+  await withTempDirAsync('native-wave-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const keyword = 'coffee stand', title = 'Keeping coffee tools tidy';
+      const parent = { id: 'first', parentId: 'post', postId: 'post', body: 'The holder tips over', ups: 0,
+        replies: [{ id: 'second', body: 'A wider base helped', score: 3 }] };
+      const dates = Array.from({ length: 261 }, (_, i) => new Date(Date.UTC(2021, 0, 4) + i * 604800000));
+      const records = [
+        waveReceipt(dir, 'detail', 'external_call', { toolName: 'social_reddit_post_detail' },
+          { data: { item: { id: 'post', title, body: 'Some compact holders wobble', commentCount: 2, author: 'private-author' } } }),
+        waveReceipt(dir, 'comments', 'social_reddit_comments', {}, { data: { comments: [parent], nextCursor: 'following' } }),
+        waveReceipt(dir, 'web', 'keyword_google_trend', { keyword, gprop: 'WEB' }, { data: { keyword, gprop: 'WEB',
+          series: { interest: dates.map((d, i) => ({ date: d.toISOString().slice(0, 10), value: i === 2 ? null : 0 })) } } }),
+        waveReceipt(dir, 'shopping', 'google_trend', { keyword, googleProp: 'shoppingCart' },
+          { data: { keyword, items: dates.map(d => ({ time: d.getTime(), value: 43 })) } }),
+      ];
+      const values = [title, parent.replies[0].body, keyword, keyword];
+      const sources = records.map((record, i) => ({ source_id: record.attempt_id, receipt_ref: record.attempt_id,
+        provider: 'sellersprite', channel_id: i < 2 ? 'reddit' : 'google_trends', kind: i < 2 ? 'community_post' : 'query_table', value: values[i] }));
+      const options = { store, batchId: 'native-wave', asOfDate: day, specBaseDir: dir, reportDir: join(dir, 'report'),
+        profile: loadR59Profile(), limit: 1, maxWaves: 1 };
+      let seeds;
+      const run = await runSelectionAgentLoop({ ...options, manifest: { waves: [{ sources, discovery_source_receipts: records }] },
+        providers: { plan(input) { seeds = input.sources.map(s => s.observation); return planWave(input); } } });
+      assert.equal(run.checkpoint.step_id, 'channel_intake', JSON.stringify(run.checkpoint));
+      assert.equal(seeds[0].metadata.comment_count, 2);
+      assert.equal(JSON.stringify(seeds).includes('private-author'), false);
+      assert.deepEqual([seeds[1].metadata.post_id, seeds[1].metadata.parent_id, seeds[1].metadata.score], ['post', 'first', 3]);
+      assert.deepEqual(seeds.slice(2).map(row => [row.metadata.gprop, row.metadata.interest.length]), [['WEB', 261], ['SHOPPING', 261]]);
+      assert.deepEqual(seeds[2].metadata.interest.slice(1, 3).map(p => p.value), [0, null]);
+      assert.equal(seeds[2].metadata.coverage.unique_weeks, 260);
+      assert.equal(seeds[3].metadata.interest[0].value, 43);
+      assert.equal(store.getAttempt('comments').pagination_complete, 0);
+    } finally { store.close(); }
+  });
+});
+
 for (const [channel, sampleRows] of [
   ['ss_supply_gap_low_rating', [
     { lead_id: 'good', title: 'Matched row', price: 29.99, rating: 4.1 },

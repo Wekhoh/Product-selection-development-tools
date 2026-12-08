@@ -9,6 +9,7 @@ import { Writable } from 'node:stream';
 import { dirname, resolve } from 'node:path';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from '../business-thresholds.mjs';
 import { sha256Hex } from '../store.mjs';
+import { resolveWorkflowImages } from '../selection-artifacts.mjs';
 import {
   computeHeadhaulWithA4Rules,
   computeOrderPlan,
@@ -162,14 +163,15 @@ export async function runOpenAiBatchBuildCommand({ values, streams, helpers }) {
   });
 
   const manifest = sanitizeWorkflowEvidence({ task, options, items }, 'workflow Batch manifest');
-  const built = buildBatchJsonl(workflowRequestsFromManifest(manifest), {
+  const built = buildBatchJsonl(workflowRequestsFromManifest(resolveWorkflowImages(manifest, dirname(inputPath), { dbPath: values.db })), {
     endpoint: '/v1/responses',
     allowAstraApi: false,
   });
   const manifestPath = outputPath + '.workflow.json';
   const outputStage = await preflightSingleFileDestination(outputPath, [inputPath, manifestPath]);
   try {
-    await writeSingleFileSafe(manifestPath, Buffer.from(JSON.stringify(manifest)), [inputPath, outputPath]);
+    const portable = resolveWorkflowImages(manifest, dirname(inputPath), { relativeTo: dirname(manifestPath) });
+    await writeSingleFileSafe(manifestPath, Buffer.from(JSON.stringify(portable)), [inputPath, outputPath]);
     await commitStagedSingleFile(outputStage, Buffer.from(built.jsonl, 'utf8'));
   } finally {
     await cleanupStagedSingleFile(outputStage);
@@ -218,7 +220,7 @@ export async function runOpenAiBatchPollCommand({
 
   const manifestPath = values['workflow-manifest'] ?? (submitJsonlPath && submitJsonlPath + '.workflow.json');
   const companion = manifestPath && (values['workflow-manifest'] || existsSync(manifestPath))
-    ? await helpers.readJsonFileSafe(manifestPath, 'Batch 原始任务输入清单')
+    ? resolveWorkflowImages(await helpers.readJsonFileSafe(manifestPath, 'Batch 原始任务输入清单'), dirname(resolve(manifestPath)), { db: ledger.db })
     : null;
   if (submitJsonlPath) {
     const jsonlText = await readFile(submitJsonlPath, 'utf8');
@@ -671,7 +673,7 @@ export async function runDailyWorkflowBatchCommand({
       const normalized = quoteList.map(quote => ({
         ...normalizeCanonical1688QuoteInput({ ...quote, form_id: upsertedForm.form_id,
           expected_components: JSON.parse(upsertedForm.saleable_set_composition_json) },
-        { form: upsertedForm, baseDir: dirname(inputPath) }),
+        { form: upsertedForm, baseDir: dirname(inputPath), receiptLedger: store }),
         require_ui_readback: true, spec_version: upsertedForm.spec_version,
       }));
       store.recordSourcingQuotesBatch1688(normalized);

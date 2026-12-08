@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
@@ -17,6 +17,8 @@ import { buildBatchJsonl, parseBatchOutputJsonl } from '../src/openai/client.mjs
 import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { extractKeepaFactsByAsinFromPayloads, readSelectionWorkflowLine, readSelectionEvidence } from '../src/selection-evidence.mjs';
+import { CanonicalEvidenceReader } from '../src/canonical-evidence-reader.mjs';
+import { resolveWorkflowImages, serializeCardArtifact } from '../src/selection-artifacts.mjs';
 import { designPatentScope } from '../src/design-patent-scope.mjs';
 import { mergeCardObservation } from '../src/selection-loop-investigation.mjs';
 import { validateSifCall } from '../src/provider-guards.mjs';
@@ -146,7 +148,9 @@ test('openai-task groups peer inputs on the CLI and replays the signed groups wi
     asin: index ? 'B0SYNE' + String(index).padStart(4, '0') : 'B0SYNPEER1', price: 40, monthlySales: 100 - index,
   }));
   const { dir, entry, run } = trial(t, rows);
-  const input = join(dir, 'ordered-inputs.json');
+  const inputDir = join(dir, 'inputs');
+  mkdirSync(inputDir);
+  const input = join(inputDir, 'ordered-inputs.json');
   const output = join(dir, 'pack-results.json');
   writeFileSync(input, JSON.stringify(entry.selection_evidence.spec_matches.map(packet => packet.input)));
   const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
@@ -169,6 +173,17 @@ test('openai-task groups peer inputs on the CLI and replays the signed groups wi
   const args = ['openai-task', '--task', 'spec-matcher', '--db', dbPath, '--credential-file', credPath,
     '--input', input, '--output', output, '--pack-size', '8', '--peer-concurrency', '2'];
   for (const expectedReuse of [false, true]) {
+    if (expectedReuse) {
+      const compact = entry.selection_evidence.spec_matches.map(({ input }) => ({ ...input,
+        images: input.images.map(uri => {
+          const bytes = Buffer.from(uri.split(',')[1], 'base64');
+          const sha256 = sha256Hex(bytes), file = sha256 + '.png';
+          writeFileSync(join(inputDir, file), bytes);
+          return { file, sha256 };
+        }) }));
+      writeFileSync(input, JSON.stringify(compact));
+      assert.equal(readFileSync(input, 'utf8').includes('data:image/'), false);
+    }
     const cli = await runCliMem(args, hooks);
     assert.equal(cli.code, 0, cli.stderr);
     const bytes = readFileSync(output, 'utf8');
@@ -178,6 +193,33 @@ test('openai-task groups peer inputs on the CLI and replays the signed groups wi
   assert.deepEqual(sizes, [8, 1]);
   entry.selection_evidence.spec_matches = [{ pack_file: 'pack-results.json' }];
   assert.equal((await run()).batch.candidates[0].price_band_analysis.input_count, 9);
+  const ref = JSON.parse(readFileSync(input))[0].images[0];
+  writeFileSync(join(inputDir, ref.file), Buffer.from(makePeerPngDataUri(56).split(',')[1], 'base64'));
+  await assert.rejects(run(), /image SHA-256/i);
+});
+
+test('card-scoped original and image handles retain their byte identity across aliases', t => {
+  const { dir, store } = trial(t);
+  const path = join(dir, 'receipt.json');
+  const data = { asin: 'B0SYNPEER1', items: [{ value: 0 }] };
+  const payload = { content: [{ type: 'text', text: JSON.stringify({ data }) }] };
+  const bytes = Buffer.from(JSON.stringify(payload, null, 2));
+  writeFileSync(path, bytes);
+  const reader = new CanonicalEvidenceReader(dir);
+  const original = reader.read('receipt.json');
+  writeFileSync(path, JSON.stringify({ items: [] }));
+  assert.equal(reader.readJson(path), original.payload);
+  assert.equal(reader.read(path).bytes, original.bytes);
+  assert.equal(reader.read(path).body, original.body);
+  assert.deepEqual(original.body, data);
+  assert.equal(original.rawFileSha, sha256Hex(bytes));
+  assert.equal(original.canonicalSha, sha256Hex(canonicalJson(payload)));
+  assert.notEqual(new CanonicalEvidenceReader(dir).read(path).canonicalSha, original.canonicalSha);
+  const packed = JSON.parse(serializeCardArtifact(store.db, { images: [TINY_PNG_DATA_URI, TINY_PNG_DATA_URI] }));
+  const sha = packed.images[0].sqlite_image_sha256;
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM selection_evidence_images').get().n, 1);
+  assert.deepEqual(resolveWorkflowImages({ images: [packed.images[1], 'sha256:' + sha] }, dir, { db: store.db }).images,
+    [TINY_PNG_DATA_URI, TINY_PNG_DATA_URI]);
 });
 
 function trial(t, items, excluded = [], referencePrice = template.screening.reference_price_usd.value) {

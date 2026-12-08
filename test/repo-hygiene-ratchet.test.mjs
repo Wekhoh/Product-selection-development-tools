@@ -1275,6 +1275,7 @@ const EXPLICIT_MODULE_LAYERS = new Map([
   ['adapters/mcp-envelope.mjs', 1],
   ['provider-guards.mjs', 2],
   ['provider-lookups.mjs', 2],
+  ['canonical-evidence-reader.mjs', 2],
   ['selection-artifacts.mjs', 2],
   ['store.mjs', 2],
   ['reservoir-store.mjs', 2],

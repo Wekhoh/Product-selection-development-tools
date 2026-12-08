@@ -547,6 +547,7 @@ function routeGate4Finding({ reviewed, review, claim, observed, options }) {
 async function completeResearch(claim, options, cursor, observed) {
   const { providers, manifest, journal, specBaseDir, profile } = options;
   let { form, entry, prepared, candidate, score, margins, factories } = observed;
+  const { evidenceReader } = prepared;
   const formId = form.form_id;
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
   const sourced = factories.checked_factory_quotes_count > 0;
@@ -563,9 +564,9 @@ async function completeResearch(claim, options, cursor, observed) {
     journal.beforeDispatch();
     const packets = readHandoff(
       await dispatchMissingCardStep5({ claim, form, candidate, score, entry, step5: providers.step5,
-        executeTasks: options.executeTasks && (input => options.executeTasks({ ...input, claim, journal, specBaseDir,
+        executeTasks: options.executeTasks && (input => options.executeTasks({ ...input, claim, journal, specBaseDir, evidenceReader,
           reassess: () => {
-            const current = makePrepared(entry, { ...options, asOfDate: claim.card_as_of_date }).boundBatch.candidates[0];
+            const current = makePrepared(entry, { ...options, evidenceReader, asOfDate: claim.card_as_of_date }).boundBatch.candidates[0];
             return { candidate: current, score: scoreCandidate(current, profile) };
           } })) }),
       specBaseDir,
@@ -573,7 +574,7 @@ async function completeResearch(claim, options, cursor, observed) {
     );
     journal.assertOwner();
     entry = { ...entry, step5_receipts: packets };
-    prepared = makePrepared(entry, { ...options, asOfDate: candidate.card_as_of_date });
+    prepared = makePrepared(entry, { ...options, evidenceReader, asOfDate: candidate.card_as_of_date });
     candidate = prepared.boundBatch.candidates[0];
     candidate.card_as_of_date = claim.card_as_of_date;
     score = scoreCandidate(candidate, profile);
@@ -607,7 +608,7 @@ async function completeResearch(claim, options, cursor, observed) {
       providers.review
         ? await providers.review({ claim, form, candidate, score, entry, batchId: journal.batchId,
           lookup: options.lookupFor?.(claim), serviceTier: options.serviceTier })
-        : savedReview ?? await options.reviewCard?.({ form, candidate, score, entry, specBaseDir }),
+        : savedReview ?? await options.reviewCard?.({ form, candidate, score, entry, specBaseDir, evidenceReader }),
       specBaseDir,
       cursor.stepId,
     );

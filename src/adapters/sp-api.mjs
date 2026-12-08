@@ -329,6 +329,16 @@ export function newListingRestrictionRows(body, { asin, marketplaceId = 'ATVPDKI
   const marketRows = targetRows.filter(row => !nonemptyStr(row?.marketplaceId) || row.marketplaceId.trim() === marketplaceId);
   if (targetRows.length && !marketRows.length) return { status: 'marketplace_mismatch' };
   const newRows = marketRows.filter(row => coversNewListingCondition(row?.conditionType));
+  for (const row of newRows) {
+    for (const reason of row?.reasons ?? []) {
+      for (const link of reason?.links ?? []) {
+        const resource = link?.resource ?? link?.url;
+        if (typeof resource !== 'string' || !URL.canParse(resource)) continue;
+        const linked = new URL(resource).searchParams.get('asin');
+        if (asin && linked && asinOf(linked) !== asin) return { status: 'receipt_asin_conflict' };
+      }
+    }
+  }
   if (![body.conditionType, conditionType].every(coversNewListingCondition) ||
       (targetRequests.length && !targetRequests.some(request => coversNewListingCondition(request.conditionType))) ||
       (marketRows.length && !newRows.length)) return { status: 'condition_mismatch' };
@@ -755,7 +765,7 @@ export function extractSpApiPeerPackagesFromRawPayloads(rawPayloads = [], {
   for (const entry of rawPayloads) {
     const raw = entry?.payload ?? entry;
     if (isFailedOrEmptyRawReceipt(raw)) continue;
-    const unwrapped = unwrapMcpEnvelope(raw);
+    const { body: unwrapped = unwrapMcpEnvelope(raw) } = entry;
     const nodes = collectCatalogItemNodes(unwrapped);
     for (const node of nodes) {
       try {

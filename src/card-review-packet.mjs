@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { parseSellerSpriteKeepaPayload } from './adapters/keepa.mjs';
-import { parseMcpReceiptText, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
+import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
+import { buildKeepaPeerFactsForMarketJudge } from './adapters/keepa.mjs';
+import { specMatcherImages } from './openai/peer-spec-matches.mjs';
 import { collectPrimaryContainersForChecks, primaryPricingAsins, scenarioAsins } from './peer-comparability-rulings.mjs';
-import { peerMatchPackets, readSelectionWorkflowLine, verifiedSelectionQuote } from './selection-evidence.mjs';
+import { peerMatchPackets, readSelectionEvidence, readSelectionWorkflowLine, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { readSelectionImage } from './selection-presentation.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { hasValidRasterMagicBytes } from './utils/raster.mjs';
@@ -18,7 +19,7 @@ const criteria = {
   incorrect_price_or_margin: '复算 SKU 齐套采购单价、同行价格和各场景毛利。',
 };
 
-function bindInlineImages(images, bindings) {
+function bindInlineImages(images, bindings, imagePaths) {
   const refs = [];
   for (const image of images ?? []) {
     const match = /^data:image\/(png|jpeg|jpg|webp);base64,(.+)$/i.exec(image);
@@ -26,7 +27,7 @@ function bindInlineImages(images, bindings) {
     const bytes = Buffer.from(match[2], 'base64');
     if (!hasValidRasterMagicBytes(bytes, match[1])) throw new Error('Gate-4 原回执图片魔数不符。');
     const sha = sha256Hex(bytes);
-    if (!bindings.has(sha)) bindings.set(sha, { bytes, extension: match[1] });
+    if (!bindings.has(sha)) bindings.set(sha, { bytes, extension: match[1], path: imagePaths.get(image) });
     if (!refs.includes(sha)) refs.push(sha);
   }
   return refs;
@@ -56,11 +57,12 @@ function reviewFiles(bindings, receiptDir, specBaseDir) {
   return files;
 }
 
-function admittedPeers(entry, form, store, specBaseDir, surviving, images) {
+function admittedPeers(entry, form, store, specBaseDir, surviving, images, evidenceReader) {
   const peers = new Map();
-  for (const { packet, directory } of peerMatchPackets(entry.selection_evidence, specBaseDir)) {
+  const imagePaths = new Map();
+  for (const { packet, directory, inputBaseDir } of peerMatchPackets(entry.selection_evidence, specBaseDir, evidenceReader)) {
     const line = readSelectionWorkflowLine(packet, ['spec-matcher', 'spec-matcher-pack'],
-      { form, baseDir: directory, receiptLedger: store });
+      { form, baseDir: directory, inputBaseDir, receiptLedger: store, imagePaths, evidenceReader });
     if (!line) continue;
     const { input, result } = line;
     const packed = result.contract === 'SpecMatcherPack';
@@ -74,12 +76,13 @@ function admittedPeers(entry, form, store, specBaseDir, surviving, images) {
       // Keep the detail needed to recheck construction and material. Provider arrays of
       // unrelated keywords and traffic counters do not belong to a final-review spec.
       const observedSpec = Object.fromEntries(['asin', 'title', 'model', 'size', 'dimensions', 'material', 'color',
-        'variation', 'attributes', 'number_of_items', 'packCount', 'quantity', 'price', 'price_usd', 'coupon', 'buyer_task',
+        'variation', 'attributes', 'number_of_items', 'packCount', 'quantity', 'coupon', 'buyer_task',
         'pkg_dimensions', 'pkg_weight', 'sp_api_bullet_5', 'sp_api_title_differentiation']
         .filter(key => listing[key] != null).map(key => [key, listing[key]]));
-      const uris = packed ? peer.image_indices.map(index => input.images[index]) : input.images ?? input.image_urls;
+      observedSpec.spot_price_usd = listing.price_usd ?? listing.price ?? null;
+      const uris = specMatcherImages(input, packed ? peer : null);
       peers.set(asin, { spec: observedSpec, ruling: { verdict: ruling.verdict, scope: ruling.scope, buyer_task: ruling.buyer_task,
-        reason: ruling.reason, evidence_refs: ruling.evidence_refs, images_sha256: bindInlineImages(uris, images) },
+        reason: ruling.reason, evidence_refs: ruling.evidence_refs, images_sha256: bindInlineImages(uris, images, imagePaths) },
         sha: line.receipt_sha256 });
     }
   }
@@ -87,24 +90,10 @@ function admittedPeers(entry, form, store, specBaseDir, surviving, images) {
   return peers;
 }
 
-function calibrationSources(entry, store, specBaseDir) {
-  const explicit = new Set(Object.values(entry.sp_api_calibration_inputs ?? {}).filter(value => value && typeof value === 'object')
-    .map(value => sha256Hex(canonicalJson(value))));
+function registeredOriginals(entry, store, reader) {
   const hasReceipt = store.db.prepare("SELECT 1 FROM api_request_ledger WHERE payload_sha256 IN (?,?) AND status='completed'");
-  const sources = new Set();
-  for (const file of entry.raw_receipt_files ?? []) {
-    const path = resolve(/^[.]local[/\\]/.test(file) ? process.cwd() : specBaseDir, file);
-    const bytes = readFileSync(path);
-    const envelope = parseMcpReceiptText(bytes.toString('utf8'), file);
-    const sha = sha256Hex(canonicalJson(envelope));
-    if (!hasReceipt.get(sha, sha256Hex(bytes))) continue;
-    const body = unwrapMcpEnvelope(envelope);
-    if (explicit.has(sha) || explicit.has(sha256Hex(canonicalJson(body))) || body?.catalogItemRaw || body?.feesEstimateRaw ||
-        body?.restrictionsRaw || body?.FeesEstimateResult || body?.FeesEstimateResultList ||
-        body?.payload?.FeesEstimateResult || Array.isArray(body?.restrictions) ||
-        (body?.asin && (Array.isArray(body?.dimensions) || body?.attributes?.item_package_dimensions))) sources.add(sha);
-  }
-  return [...sources].sort();
+  return (entry.raw_receipt_files ?? []).map(file => reader.read(file))
+    .filter(row => hasReceipt.get(row.canonicalSha, row.rawFileSha));
 }
 
 function scenarioReviewFacts(period, scenario) {
@@ -133,69 +122,22 @@ export function cardEconomicsSha256(candidate) {
   return sha256Hex(canonicalJson(scenarios));
 }
 
-function verifiedKeepaFactsByAsin(entry, candidate, store, specBaseDir) {
-  const byAsin = new Map();
-  const evidenceRows = Array.isArray(candidate?.evidence) ? candidate.evidence : [];
-  const evidenceBySha = new Map(
-    evidenceRows.filter(row => row?.receipt_sha256).map(row => [row.receipt_sha256, row]),
-  );
-  const hasLedgerRow = store?.db
-    ? store.db.prepare("SELECT 1 FROM api_request_ledger WHERE payload_sha256 IN (?,?) AND status='completed'")
-    : null;
-
-  for (const file of entry?.raw_receipt_files ?? []) {
-    const path = resolve(/^[.]local[/\\]/.test(file) ? process.cwd() : specBaseDir, file);
-    if (!existsSync(path)) continue;
-    const bytes = readFileSync(path);
-    let envelope;
-    try {
-      envelope = parseMcpReceiptText(bytes.toString('utf8'), file);
-    } catch {
-      continue;
-    }
-    const canonicalSha = sha256Hex(canonicalJson(envelope));
-    const rawSha = sha256Hex(bytes);
-    const matchedEvidence = evidenceBySha.get(canonicalSha) ?? evidenceBySha.get(rawSha) ?? null;
-    if (hasLedgerRow && !hasLedgerRow.get(canonicalSha, rawSha) && !matchedEvidence) continue;
-    const body = unwrapMcpEnvelope(envelope);
-    const candidateNodes = [
-      body,
-      body?.data,
-      ...(Array.isArray(body?.items) ? body.items : []),
-      ...(Array.isArray(body?.data?.items) ? body.data.items : []),
-    ].filter(node => node && typeof node === 'object');
-    for (const node of candidateNodes) {
-      let parsed;
-      try {
-        parsed = parseSellerSpriteKeepaPayload(node, { asOfDate: candidate?.card_as_of_date ?? null });
-      } catch {
-        parsed = null;
-      }
-      if (!parsed?.valid || typeof parsed.asin !== 'string') continue;
-      const asin = parsed.asin.trim().toUpperCase();
-      const win = parsed.window_90d;
-      byAsin.set(asin, {
-        receipt_sha256: matchedEvidence?.receipt_sha256 ?? canonicalSha,
-        observed_at: matchedEvidence?.observed_at ?? parsed.observed_at ?? win?.through ?? null,
-        facts: {
-          current_price_usd: parsed.latest_price_usd ?? win?.latest_usd ?? null,
-          keepa_90d_median_usd: win?.median_usd ?? null,
-          keepa_90d_low_usd: win?.low_usd ?? null,
-          keepa_90d_high_usd: win?.high_usd ?? null,
-          keepa_90d_steady: win?.is_steady ?? null,
-          date_window: win?.from && win?.through ? `${win.from}/${win.through}` : null,
-        },
-      });
-    }
-  }
-  return byAsin;
-}
-
-export function buildCardReviewPacket({ form, candidate, entry, store, specBaseDir, receiptDir }) {
+export function buildCardReviewPacket({ form, candidate, entry, store, specBaseDir, receiptDir,
+  evidenceReader = new CanonicalEvidenceReader(specBaseDir), observationWindow = null }) {
   const surviving = primaryPricingAsins(candidate);
   const images = new Map();
-  const peers = admittedPeers(entry, form, store, specBaseDir, surviving, images);
-  const keepaReceiptsByAsin = verifiedKeepaFactsByAsin(entry, candidate, store, specBaseDir);
+  const peers = admittedPeers(entry, form, store, specBaseDir, surviving, images, evidenceReader);
+  const originals = registeredOriginals(entry, store, evidenceReader);
+  const registered = new Set(originals.flatMap(row => [row.canonicalSha, row.rawFileSha]));
+  let keepaFacts = candidate.keepa_peer_facts_by_asin ?? {};
+  // Older persisted cards predate the per-ASIN source hash. Reconstruct their binding
+  // through the same admission logic, including the dated FBA offer for a quiet tail.
+  if ([...surviving].some(asin => !registered.has(keepaFacts[asin]?.receipt_sha256))) {
+    const proof = readSelectionEvidence(entry, form, specBaseDir, candidate.card_as_of_date, registered, store,
+      { payloads: originals, evidenceReader, observationWindow });
+    keepaFacts = Object.fromEntries([...proof.keepaHistory].map(([asin, parsed]) =>
+      [asin, { ...buildKeepaPeerFactsForMarketJudge(parsed), ...proof.priceSources.get(asin) }]));
+  }
   const evidence = [];
   const cartonFacts = [];
   const add = (subjects, kind, facts, source, grain, units, date = null, window = null) => {
@@ -209,29 +151,16 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
   for (const id of ids) {
     const peer = peers.get(id);
     add([id], 'fact', peer.ruling, 'SpecMatcher SHA-256 ' + peer.sha, 'ASIN', '规格', null);
-    const keepa = candidate.keepa_peer_facts_by_asin?.[id];
-    const verifiedKeepa = keepaReceiptsByAsin.get(id) ?? null;
-    const structuredEvidence = (candidate.evidence ?? []).find(row =>
-      row?.receipt_sha256 && (
-        (keepa?.receipt_sha256 && row.receipt_sha256 === keepa.receipt_sha256) ||
-        ((row.evidence_kind === 'keepa_price_history' || row.tool_name === 'keepa_price_history') &&
-          (String(row.asin ?? '').toUpperCase() === id || (Array.isArray(row.subject_ids) && row.subject_ids.includes(id))))
-      ),
-    );
-    const keepaSha = structuredEvidence?.receipt_sha256 ?? verifiedKeepa?.receipt_sha256 ?? null;
-    const keepaObservedAt = structuredEvidence?.observed_at ?? verifiedKeepa?.observed_at ?? null;
-    const keepaFacts = keepa
-      ? {
-          current_price_usd: keepa.current_price_usd,
-          keepa_90d_median_usd: keepa.keepa_90d_median_usd,
-          keepa_90d_low_usd: keepa.keepa_90d_low_usd,
-          keepa_90d_high_usd: keepa.keepa_90d_high_usd,
-          keepa_90d_steady: keepa.keepa_90d_steady,
-          date_window: keepa.date_window,
-        }
-      : verifiedKeepa?.facts ?? null;
-    if (keepaSha && keepaFacts) {
-      add([id], 'fact', keepaFacts, 'Keepa SHA-256 ' + keepaSha, 'ASIN', 'USD', keepaObservedAt, '90d');
+    const keepa = keepaFacts[id];
+    peer.spec.spot_price_usd = keepa?.spot_price_usd ?? peer.spec.spot_price_usd;
+    if (keepa?.receipt_sha256 && registered.has(keepa.receipt_sha256) && keepa.window_90d) {
+      peer.spec.keepa_90d_median_usd = keepa.keepa_90d_median_usd;
+      const { from, through } = keepa.window_90d;
+      add([id], 'fact', { spot_price_usd: peer.spec.spot_price_usd, spot_observed_at: keepa.spot_observed_at ?? null,
+        spot_receipt_sha256: keepa.spot_receipt_sha256 ?? null, keepa_latest_event_price_usd: keepa.current_price_usd,
+        keepa_90d_median_usd: keepa.keepa_90d_median_usd, keepa_90d_low_usd: keepa.keepa_90d_low_usd,
+        keepa_90d_high_usd: keepa.keepa_90d_high_usd, keepa_90d_steady: keepa.keepa_90d_steady },
+      'Keepa SHA-256 ' + keepa.receipt_sha256, 'ASIN', 'USD', keepa.observed_at ?? through, from + '/' + through);
     }
   }
   const scenarios = activeReviewScenarios(candidate);
@@ -246,11 +175,22 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
     if (!shot) throw new Error('Gate-4 缺 1688 齐套结算截图原件。');
     images.set(shot.sha256, { path: shot.originalPath });
     const original = (entry.quotes_1688 ?? entry.quotes ?? []).find(row => row.quote_id === id);
-    const vision = original?.vision_receipt && readSelectionWorkflowLine(original.vision_receipt, '1688-vision', { form, baseDir: specBaseDir, receiptLedger: store });
+    const imagePaths = new Map();
+    const vision = original?.vision_receipt && readSelectionWorkflowLine(original.vision_receipt, '1688-vision',
+      { form, baseDir: specBaseDir, receiptLedger: store, imagePaths, evidenceReader });
     const pictureRefs = vision?.receipt_sha256 === quote.vision_receipt_sha256
-      ? bindInlineImages(vision.input.images ?? vision.input.image_urls, images) : [];
+      ? bindInlineImages(vision.input.images ?? vision.input.image_urls, images, imagePaths) : [];
+    const freight = scenarios.find(row => row.scenario.quote_id === id).scenario.cost_ledger?.lines?.find(line => line.id === 'domestic_freight');
     add([form.form_id], 'fact', { quote_id: id, factory_id: quote.factory_id, sku_lines: JSON.parse(quote.sku_lines_json),
       complete_sets: quote.actual_complete_sets, goods_cny_total: quote.goods_cny_total, package: quote.pkg,
+      regular_goods_cny_per_set: quote.goods_cny_total / quote.actual_complete_sets,
+      domestic_freight: freight && { status: freight.status, amount_usd: freight.amount_usd },
+      ...(freight?.status === 'not_applicable' && freight.amount_usd === 0 ? {
+        pricing_basis: '1688 百套常规裸货价（ADR-0001 / ADR-0002）',
+        bare_goods_disclosure: BARE_GOODS_DISCLOSURE_ZH,
+        domestic_freight_advisory_cny_total: quote.domestic_freight_advisory_cny_total ?? quote.order_plan?.domestic_freight_advisory_cny_total ??
+          quote.domestic_freight_cny_total ?? original?.domestic_shipping_total_cny ?? null,
+      } : {}),
       ...(quote.package_clamped_to_bare_envelope ? {
         pkg_confirmed_by_factory: false, package_clamped_to_bare_envelope: true, outer_dimensions_mm: quote.outer_dimensions_mm,
         factory_readback: vision?.result.dimension_weight_findings ?? null,
@@ -261,14 +201,29 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
   }
   const calibration = candidate.sp_api_calibration;
   if (!calibration?.finalist_calibration_complete) throw new Error('Gate-4 缺 SP-API 校准原件。');
-  const sources = calibrationSources(entry, store, specBaseDir);
-  if (!sources.length) throw new Error('Gate-4 缺 SP-API 当前规格原始回执的 SHA-256。');
+  let sources = calibration.receipt_sha256s;
+  if (!sources) {
+    // Older cards stored their admitted calibration inputs inline. Only cite
+    // those exact originals or the ASIN's explicitly bound calibration bundle.
+    const declared = entry.sp_api_calibration_inputs;
+    const digests = new Set(declared?.asin === calibration.asin
+      ? [declared.catalogItemRaw, declared.feesEstimateRaw, declared.restrictionsRaw].filter(Boolean).map(raw => sha256Hex(canonicalJson(raw)))
+      : []);
+    sources = originals.filter(({ body, bodySha, canonicalSha }) => digests.has(canonicalSha) || digests.has(bodySha) ||
+      (body?.asin === calibration.asin && body.catalogItemRaw && body.feesEstimateRaw && body.restrictionsRaw)).map(row => row.canonicalSha);
+  }
+  if (!sources.length || sources.some(sha => !registered.has(sha))) throw new Error('Gate-4 缺 SP-API 当前规格原始回执的 SHA-256。');
   add([form.form_id], 'fact', { asin: calibration.asin, official_pkg: calibration.official_pkg, fee_calibration: calibration.fee_calibration,
     referral_observations: calibration.referral_observations, restrictions: calibration.restrictions },
   'SP-API ' + [...new Set(sources)].sort().join(', '), 'ASIN', 'USD / lb / in', null);
   for (const { period, scenario } of scenarios) {
-    add([...new Set(scenarioAsins(scenario))].filter(id => surviving.has(id)), 'inference', scenarioReviewFacts(period, scenario),
-    '场景 ' + scenario.id + ' / 价格依据 ' + (scenario.price_anchor.evidence ?? []).join(', '), '可售套 / 经营期', 'USD / 比例', candidate.card_as_of_date, period);
+    const asin = scenario.price_anchor.target_variant_asin;
+    const median = peers.get(asin)?.spec.keepa_90d_median_usd;
+    const priceBasis = scenario.is_fee_cliff_breakpoint ? 'in_band_fee_breakpoint' :
+      (median != null && scenario.price_anchor.value === median ? 'verified_keepa_90d_median_usd' : 'admitted_peer_price');
+    add([...new Set(scenarioAsins(scenario))].filter(id => surviving.has(id)), 'inference',
+      { ...scenarioReviewFacts(period, scenario), price_basis: priceBasis },
+    '场景 ' + scenario.id + ' / ' + priceBasis, '可售套 / 经营期', 'USD / 比例', candidate.card_as_of_date, period);
   }
   const revision = form.spec_sha256;
   const rules = BUSINESS_THRESHOLDS.gate4_recalculation_findings.map(id => ({

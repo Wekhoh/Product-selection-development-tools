@@ -1,5 +1,5 @@
 import { resolveCategoryReturnWithFallback } from '../observations.mjs';
-import { isPayloadUpstreamFailure, unwrapMcpEnvelope } from './mcp-envelope.mjs';
+import { isPayloadUpstreamFailure, mcpTextBlockJson, unwrapMcpEnvelope } from './mcp-envelope.mjs';
 import { finite } from '../utils/objects.mjs';
 
 const DEMAND_TOOL_NAMES = new Set([
@@ -68,17 +68,10 @@ export function observedCategoryReturn(cand, candPayloads) {
     let parsedTextObj = null;
     if (Array.isArray(rawP?.content)) {
       for (const block of rawP.content) {
-        if (typeof block?.text === 'string') {
-          const s = block.text.trim();
-          if (s.startsWith('{') && s.endsWith('}')) {
-            try {
-              const p = JSON.parse(s);
-              if (p && typeof p === 'object' && ('ratioComparison' in p || 'ratioComparison' in (p.data ?? {}) || p.dataStatus === 'NO_DATA')) {
-                parsedTextObj = p.data ?? p;
-                break;
-              }
-            } catch { /* ignore */ }
-          }
+        const p = mcpTextBlockJson(block);
+        if (p && ('ratioComparison' in p || (p.data && typeof p.data === 'object' && 'ratioComparison' in p.data) || p.dataStatus === 'NO_DATA')) {
+          parsedTextObj = p.data ?? p;
+          break;
         }
       }
     }
@@ -92,7 +85,7 @@ export function observedCategoryReturn(cand, candPayloads) {
     if (looksLikeDemand && (rawP?.dataStatus === 'NO_DATA' || rawData?.dataStatus === 'NO_DATA' || rawData?.ratioComparison === null)) {
       hasNoDataDemandReceipt = true;
     }
-    const unw = unwrapMcpEnvelope(rawP);
+    const { body: unw = unwrapMcpEnvelope(rawP) } = item;
     const rc = unw?.ratioComparison;
     if (rc && typeof rc === 'object' && (finite(rc.returnRatio) || finite(rc.avgReturnRatio))) {
       const tailNode = extractTailNodeId(unw?.nodePath ?? unw?.nodeIdPath ?? unw?.categoryId ?? rawP?.request?.node);
@@ -164,7 +157,7 @@ export function categoryReturnForLeaf(path, payloads) {
   const leaf = String(path.at(-1));
   const normalizedPath = path.map(n => String(n));
   const reports = [];
-  for (const { payload, source_id } of payloads) {
+  for (const { payload, source_id, body = unwrapMcpEnvelope(payload) } of payloads) {
     if (isPayloadUpstreamFailure(payload)) {
       const rawData = payload?.structuredContent?.data ?? payload?.data ?? payload;
       if (isStructuredDemandReceipt({ source_id }, payload, rawData)) {
@@ -172,7 +165,6 @@ export function categoryReturnForLeaf(path, payloads) {
       }
       continue;
     }
-    const body = unwrapMcpEnvelope(payload);
     if (!body || typeof body !== 'object' || !('ratioComparison' in body || body.dataStatus === 'NO_DATA')) continue;
     const node = extractTailNodeId(body.nodePath ?? body.nodeIdPath ?? body.categoryId ?? payload?.request?.node ?? payload?.request?.parameters?.nodeIdPath);
     if (!node || !normalizedPath.includes(node)) continue;
