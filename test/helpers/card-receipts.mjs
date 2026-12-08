@@ -169,7 +169,7 @@ export function deepReceipts(form) {
   };
 }
 
-export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6.2-astra', stderr = '', findingKind = 'none', imagePaths = [], candidate, entry } = {}) {
+export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6.2-astra', stderr = '', findingKind = 'none', imagePaths = [], candidate, entry, otherFinding } = {}) {
   if (entry) {
     const preview = openSelectionStore(':memory:');
     try {
@@ -213,6 +213,11 @@ export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6
       },
     ],
   };
+  if (otherFinding) {
+    packet.subjects.push({ subject_id: otherFinding.subject_id, spec: { pieces: 1 } });
+    packet.questions[0].subject_ids.push(otherFinding.subject_id);
+    packet.evidence[0].subject_ids.push(otherFinding.subject_id);
+  }
   const hash = freezeEvidenceReviewPacket(packet).packet_sha256;
   const envelope = await runCodexEvidenceReview(packet, {
     enabled: true,
@@ -239,6 +244,7 @@ export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6
               evidence_ids: ['photo'],
               reason: 'Checked photo',
             },
+            ...(otherFinding ? [{ ...otherFinding, criterion_ids: ['pieces'], evidence_ids: ['photo'], reason: 'Unverified size.' }] : []),
           ],
           answers: [
             {

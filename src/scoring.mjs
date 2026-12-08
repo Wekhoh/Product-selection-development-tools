@@ -2294,10 +2294,12 @@ export function resolveScenarioComparabilityLinkage(
           }
           const disp = text(subj.disposition) ? subj.disposition.trim().toLowerCase() : '';
           if (['included', 'excluded', 'pending'].includes(disp)) {
+            const sample = ev.validated_envelope && candidate.gate4_sample_confirmation_items?.some(item =>
+              item.subject_id === sId && item.finding_kind === 'sample_confirmation' && item.receipt_sha256 === ev.receipt_sha256);
             matchedAi = {
               subject_id: sId,
               disposition: disp,
-              action: gate4SubjectAction(subj),
+              action: sample ? 'sample_confirmation' : gate4SubjectAction(subj),
               reason: text(subj.reason) ? subj.reason.trim() : '',
               review_id: text(ev.review_id ?? ev.review?.review_id) ? String(ev.review_id ?? ev.review?.review_id).trim() : null,
               evidence_ids: Array.isArray(subj.evidence_ids) ? subj.evidence_ids.filter(text) : [],

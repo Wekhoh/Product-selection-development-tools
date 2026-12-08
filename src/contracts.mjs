@@ -22,7 +22,7 @@ export const ALLOWED_DISPOSITIONS = Object.freeze([
 ]);
 
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
-const NON_PHONE_MACHINE_TOKEN_RE = /\b(?:resp|msg|ws|rs|batch|file|dec|call|req)_[A-Za-z0-9_-]{16,128}\b|\bfile-[A-Za-z0-9_-]{16,128}\b|\bgAAAAAB[A-Za-z0-9_-]{32,}={0,2}\b|\b(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b|\bdata:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+/gi;
+const NON_PHONE_MACHINE_TOKEN_RE = /\b(?:resp|msg|ws|rs|batch|file|dec|call|req)_[A-Za-z0-9_-]{16,128}\b|\bfile-[A-Za-z0-9_-]{16,128}\b|\bgAAAAAB[A-Za-z0-9_-]{32,}={0,2}\b|(?<=^|[^A-Za-z0-9])(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128})(?=$|[^A-Za-z0-9])|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\bdata:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+/gi;
 
 // A room, size or numbered tier in a product description is not a street address.
 // Match a named locality/street/building and its contiguous door, block, floor and room details together.

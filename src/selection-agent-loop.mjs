@@ -46,7 +46,7 @@ function resumeBlockedSurface(store, handoff, baseDir) {
 // Only the foreground opens sourcing surfaces. Each admitted card owns one
 // bounded background slot from Step 5 through the single-card Gate-4 decision.
 export async function runSelectionAgentLoop({
-  store, profile, batchId, reportDir, dbPath = store.dbPath, specBaseDir = process.cwd(),
+  store, profile, batchId, reportDir, dbPath = store.dbPath, specBaseDir,
   asOfDate, limit, maxWaves = null, step5Concurrency, stopRequested = false, takeover = false,
   manifest = {}, batchStartedAt = manifest.batch_started_at, batchCompletedAt = manifest.batch_completed_at,
   providers = {}, testHooks = {}, receiptStoreDir = manifest.receipt_store_dir ?? null, serviceTier,
@@ -72,7 +72,7 @@ export async function runSelectionAgentLoop({
   const journal = new SelectionRunJournal(store, batchId, asOfDate, limit, reportDir, {
     startedAt: batchStartedAt, completedAt: batchCompletedAt,
   });
-  specBaseDir = storedContext.specBaseDir ?? resolve(specBaseDir);
+  specBaseDir = specBaseDir != null ? resolve(specBaseDir) : (storedContext.specBaseDir ?? process.cwd());
   receiptStoreDir = receiptStoreDir ? resolve(specBaseDir,receiptStoreDir) : storedContext.receiptStoreDir;
   const run = journal.acquire({ limit, stop: stopRequested, takeover,
     context: { profile, specBaseDir, receiptStoreDir, step5Concurrency, serviceTier } });

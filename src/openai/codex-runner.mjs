@@ -64,6 +64,9 @@ import {
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 
 export const DEFAULT_CODEX_MODEL = 'gpt-6.2-astra';
+const GATE4_LAUNCH_OPTIONS = { ignoreUserConfig: true, sandboxMode: 'read-only' };
+const GATE4_TIMEOUT_MS = 15 * 60 * 1000;
+const EXIT_PIPE_DRAIN_MS = 500;
 export const DEFAULT_CODEX_SERVICE_TIER = BUSINESS_THRESHOLDS.codex_default_service_tier;
 export const DEFAULT_CODEX_REASONING_EFFORT = BUSINESS_THRESHOLDS.codex_default_reasoning_effort;
 export const ALLOWED_CODEX_EFFORTS = Object.freeze(['high', 'xhigh', 'max']);
@@ -524,6 +527,7 @@ export function buildCodexExecArgs({
   imagePaths = [],
   cwd = null,
   skipGitRepoCheck = false,
+  ignoreUserConfig = false,
   sandboxMode = null,
   schemaPath = null,
   outputPath,
@@ -555,11 +559,8 @@ export function buildCodexExecArgs({
     throw new TypeError('outputPath is required.');
   }
 
-  // Inherit host ~/.codex/config.toml & configured tools/MCPs directly; keep --ephemeral for clean context isolation.
-  const args = [
-    'exec',
-    '--ephemeral',
-  ];
+  const args = ['exec', '--ephemeral'];
+  if (ignoreUserConfig) args.push('--ignore-user-config', '-c', 'approval_policy="never"');
   if (typeof sandboxMode === 'string' && sandboxMode.trim()) {
     args.push('-s', sandboxMode.trim());
   }
@@ -816,6 +817,7 @@ function spawnOnce({
     let timer = null;
     let killEscalationTimer = null;
     let postKillGraceTimer = null;
+    let pipeDrainTimer = null;
     const stdoutChunks = [];
     const stderrChunks = [];
     let capturedStdoutBytes = 0;
@@ -941,6 +943,7 @@ function spawnOnce({
       if (timer) clearTimeout(timer);
       if (killEscalationTimer) clearTimeout(killEscalationTimer);
       if (postKillGraceTimer) clearTimeout(postKillGraceTimer);
+      if (pipeDrainTimer) clearTimeout(pipeDrainTimer);
       resolvePromise(result);
     };
 
@@ -1089,7 +1092,8 @@ function spawnOnce({
       });
     });
 
-    child.on('close', (code, signal) => {
+    const finishExit = (code, signal) => {
+      if (settled) return;
       childClosed = true;
       if (timedOut) {
         if (usePosixProcessGroup) {
@@ -1109,6 +1113,17 @@ function spawnOnce({
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
         stderr: Buffer.concat(stderrChunks).toString('utf8'),
       });
+    };
+    child.on('close', finishExit);
+    child.on('exit', (code, signal) => {
+      if (platform !== 'win32' || settled) return;
+      // Descendants can keep the pipes open after Codex has written its last message.
+      clearTimeout(timer);
+      pipeDrainTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finishExit(code, signal);
+      }, EXIT_PIPE_DRAIN_MS);
     });
 
     if (child.stdin) {
@@ -1515,6 +1530,7 @@ export async function runCodexExecJson({
   timeoutMs = null,
   cwd = null,
   skipGitRepoCheck = false,
+  ignoreUserConfig = false,
   sandboxMode = null,
   codexBin = 'codex',
   env = process.env,
@@ -1650,6 +1666,7 @@ export async function runCodexExecJson({
         imagePaths: stagedImagePaths,
         cwd: resolvedCwd,
         skipGitRepoCheck,
+        ignoreUserConfig,
         sandboxMode,
         schemaPath: tempSchemaPath,
         outputPath: tempOutputPath,
@@ -2072,7 +2089,7 @@ function emptyReviewResult(identity, fields) {
 
 /**
  * Freeze an `evidence-review-draft-v1` packet, stage immutable hashed packet + raster copies, run subscription
- * `codex exec` with full repository/tool/web inspection autonomy, atomically persist +
+ * `codex exec` read-only with live web search, atomically persist +
  * verify a content-addressed receipt, and return a sanitized advisory execution envelope.
  */
 export async function runCodexEvidenceReview(packetInput, {
@@ -2131,18 +2148,14 @@ export async function runCodexEvidenceReview(packetInput, {
     );
   }
 
-  const explicitGateModel = model === null || model === undefined
-    ? null
-    : (typeof model === 'string' ? model.trim() : String(model));
-  const explicitGateEffort = reasoningEffort === null || reasoningEffort === undefined
-    ? null
-    : (typeof reasoningEffort === 'string' ? reasoningEffort.trim() : String(reasoningEffort));
+  const explicitGateModel = String(model ?? DEFAULT_CODEX_MODEL).trim();
+  const explicitGateEffort = String(reasoningEffort ?? DEFAULT_CODEX_REASONING_EFFORT).trim();
   const normalizedModel = explicitGateModel;
   reasoningEffort = explicitGateEffort;
-  if ((explicitGateModel !== null && !SAFE_MODEL_ID_RE.test(explicitGateModel)) ||
-    (explicitGateEffort !== null && !ALLOWED_GATE4_EFFORTS.includes(explicitGateEffort))) {
+  if (!SAFE_MODEL_ID_RE.test(explicitGateModel) ||
+    !ALLOWED_GATE4_EFFORTS.includes(explicitGateEffort)) {
     throw new CodexRunnerError(
-      `Gate-4 evidence review requires a valid model identifier (or null/omitted to inherit config) and reasoningEffort in [xhigh, max, null] (got model="${String(model)}", reasoningEffort="${String(explicitGateEffort)}").`,
+      `Gate-4 evidence review requires a valid model identifier and reasoningEffort in [xhigh, max] (got model="${String(model)}", reasoningEffort="${explicitGateEffort}").`,
       { code: 'INVALID_GATE4_MODEL_OR_EFFORT' },
     );
   }
@@ -2181,6 +2194,7 @@ export async function runCodexEvidenceReview(packetInput, {
   const attachmentSha256s = Object.freeze(reviewAttachmentHashes(admittedAttachments, frozenPacket.attachment_sha256s));
 
   const previewArgs = buildCodexExecArgs({
+    ...GATE4_LAUNCH_OPTIONS,
     model: explicitGateModel,
     reasoningEffort,
     webSearch,
@@ -2473,6 +2487,7 @@ export async function runCodexEvidenceReview(packetInput, {
     const boundCand = typeof candidateId === 'string' && candidateId.trim() ? candidateId.trim() : null;
     const boundSpec = typeof formSpecSha256 === 'string' && formSpecSha256.trim() ? formSpecSha256.trim() : null;
     execResult = await runCodexExecJson({
+      ...GATE4_LAUNCH_OPTIONS,
       prompt,
       schema: EVIDENCE_REVIEW_JSON_SCHEMA,
       model: explicitGateModel,
@@ -2481,7 +2496,7 @@ export async function runCodexEvidenceReview(packetInput, {
       serviceTier,
       allowStandardTierFallback: allowTierFallback !== undefined ? allowTierFallback : allowStandardTierFallback,
       imagePaths: stagedBundle.stagedPaths,
-      timeoutMs,
+      timeoutMs: timeoutMs ?? GATE4_TIMEOUT_MS,
       cwd: cwd ?? (testMode ? sandboxDir : process.cwd()),
       skipGitRepoCheck: true,
       closedEvidenceOnly: false,

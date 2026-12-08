@@ -285,10 +285,12 @@ export function verifySavedCodexReceipt(envelope, {
       });
     }
 
-    const bannerModel = resolvedRecModel === null && typeof rec.stderr_scrubbed === 'string'
-      ? (rec.stderr_scrubbed.match(/^--------\r?\n[\s\S]*?^model:\s*([A-Za-z0-9][A-Za-z0-9._-]{0,95})\s*$/m)?.[1] ?? null)
-      : null;
-    const effectiveModel = resolvedRecModel ?? bannerModel;
+    const stderr = typeof rec.stderr_scrubbed === 'string' ? rec.stderr_scrubbed : '';
+    const banner = stderr.match(/^OpenAI Codex v[^\r\n]*\r?\n--------\r?\n([\s\S]*?)^--------\r?$/m)?.[1];
+    const bannerModel = banner?.match(/^model:[ \t]*([A-Za-z0-9][A-Za-z0-9._-]*)[ \t]*\r?$/m)?.[1];
+    // Older inherited-model receipts sometimes retained only the settings section of stderr.
+    const effectiveModel = bannerModel ?? resolvedRecModel ??
+      stderr.match(/^--------\r?\n[\s\S]*?^model:[ \t]*([A-Za-z0-9][A-Za-z0-9._-]{0,95})[ \t]*\r?$/m)?.[1] ?? null;
     const reviewerLabel = formatReviewerLabel(effectiveModel, resolvedRecEffort, prov);
 
     return Object.freeze({

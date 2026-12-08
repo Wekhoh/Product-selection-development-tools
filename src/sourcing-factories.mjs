@@ -360,6 +360,11 @@ export function sourcingQuoteFromRow(row) {
       if (parsedPlan?.vision_receipt_sha256) quote.vision_receipt_sha256 = parsedPlan.vision_receipt_sha256;
       if (parsedPlan?.vision_inspection) quote.vision_inspection = parsedPlan.vision_inspection;
       if (parsedPlan?.pkg_confirmed_by_factory === true) quote.pkg_confirmed_by_factory = true;
+      if (parsedPlan?.package_clamped_to_bare_envelope) {
+        quote.pkg_confirmed_by_factory = false;
+        quote.package_clamped_to_bare_envelope = true;
+        quote.outer_dimensions_mm = parsedPlan.outer_dimensions_mm;
+      }
       if (parsedPlan?.ui_readback && typeof parsedPlan.ui_readback === 'object') {
         quote.ui_readback = parsedPlan.ui_readback;
         quote.ui_readback_verified = !invalid1688ReadbackField(parsedPlan.ui_readback, { allowQuantityAlias: true });

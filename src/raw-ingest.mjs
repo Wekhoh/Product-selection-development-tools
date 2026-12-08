@@ -15,6 +15,7 @@ import { analyzeMainstreamPriceBand } from './price-band.mjs';
 import { observedCategoryReturn } from './adapters/category-return.mjs';
 import {
   PUBLISHED_SELECTION_REFERRALS,
+  collectionFromDisbursement,
   lookupVerified2027ReferralSchedule,
   referralAtPublishedPrice,
   validateAndComputeOutOfTableRule2027,
@@ -233,18 +234,26 @@ export function resolveStage1QualitativeJudgments({
         (!targetReviewAsin || !nonemptyStr(c?.asin) || c.asin.trim().toUpperCase() === targetReviewAsin) &&
         (!targetReviewSku || (nonemptyStr(c?.variant_sku) && c.variant_sku.trim().toLowerCase() === targetReviewSku.toLowerCase())),
     );
-  const hasConflictingSkuReview = explicitTaskTargetMismatch || (
+  const citationMismatchesTarget = c =>
+    (targetReviewAsin && nonemptyStr(c?.asin) && c.asin.trim().toUpperCase() !== targetReviewAsin) ||
+    (targetReviewSku && nonemptyStr(c?.variant_sku) && c.variant_sku.trim().toLowerCase() !== targetReviewSku.toLowerCase());
+  const hasMisattributedSkuReview = Array.isArray(review_judge?.review_citations) &&
+    review_judge.review_citations.some(c => c?.sku_verified === true && citationMismatchesTarget(c));
+  const hasConflictingSkuReview = explicitTaskTargetMismatch || hasMisattributedSkuReview || (
+    review_judge?.status !== 'unknown' &&
     Array.isArray(review_judge?.review_citations) &&
     review_judge.review_citations.length > 0 &&
     !hasSkuVerifiedReview &&
-    review_judge.review_citations.some(c =>
-      (targetReviewAsin && nonemptyStr(c?.asin) && c.asin.trim().toUpperCase() !== targetReviewAsin) ||
-      (targetReviewSku && nonemptyStr(c?.variant_sku) && c.variant_sku.trim().toLowerCase() !== targetReviewSku.toLowerCase()),
-    )
+    review_judge.review_citations.some(citationMismatchesTarget)
   );
   const reviewDecided = ['supported', 'not_supported', 'no_actionable_flaw', 'inspected_none'].includes(review_judge?.status);
+  const hasInspectedSiblingOnlyUnknown = review_judge?.status === 'unknown' &&
+    !hasConflictingSkuReview &&
+    Array.isArray(review_judge?.review_citations) &&
+    review_judge.review_citations.length > 0 &&
+    review_judge.review_citations.every(c => c?.sku_verified === false);
   const reviewsInspected = review_judge?.reviews_inspected !== false &&
-    (reviewDecided || (review_judge?.status === 'unknown' && hasSkuVerifiedReview));
+    (reviewDecided || (review_judge?.status === 'unknown' && (hasSkuVerifiedReview || hasInspectedSiblingOnlyUnknown)));
   const deferLightDiffToSample = Boolean(
     review_judge?.sample_check_required === true || review_judge?.defer_to_sample === true || (reviewsInspected && review_judge?.status === 'unknown' && !hasConflictingSkuReview),
   );
@@ -715,6 +724,7 @@ function buildOperatingPeriods({
   const isBulkyOrOversize = /(?:bulky|oversize)/i.test(String(size_tier || ''));
   const { peak: peakStorageRate } = storageRates2027(isBulkyOrOversize, is_dangerous_goods);
   const peakStorageUsd = Number((cubic_feet_per_unit * peakStorageRate * (average_inventory_days / 30)).toFixed(6));
+  const hasCartonAlternatives = normalizedOffPeak.some(sc => sc.package_source === 'bare_product_envelope');
   const peakScenarios = normalizedOffPeak.map(offSc => {
     const pk = structuredClone(offSc);
     delete pk.margin;
@@ -767,18 +777,25 @@ function buildOperatingPeriods({
 
     const storLine = pk.cost_ledger.lines.find(l => l?.id === 'storage');
     if (storLine) {
-      storLine.status = 'sourced';
-      storLine.amount_usd = peakStorageUsd;
-      storLine.basis = `2027 Oct–Dec unified peak storage $${peakStorageRate.toFixed(2)}/cu ft (${cubic_feet_per_unit.toFixed(4)} cu ft × ${average_inventory_days}d/30)`;
+      const storage = hasCartonAlternatives ? lookupUnifiedStorageFee2027({
+        pkg: pk.cost_ledger.pkg, storage_window: peakStorageWindow, average_inventory_days,
+        is_apparel: pk.cost_ledger.is_apparel, is_dangerous_goods: pk.cost_ledger.is_dangerous_goods ?? is_dangerous_goods,
+      }) : { status: 'verified', per_unit_usd: peakStorageUsd, rate_usd_per_cuft_month: peakStorageRate, cubic_feet: cubic_feet_per_unit };
+      const verified = storage.status === 'verified';
+      storLine.status = verified ? 'sourced' : 'pending';
+      storLine.amount_usd = storage.per_unit_usd ?? null;
+      storLine.basis = verified
+        ? `2027 Oct–Dec unified peak storage $${storage.rate_usd_per_cuft_month.toFixed(2)}/cu ft (${storage.cubic_feet.toFixed(4)} cu ft × ${average_inventory_days}d/30)`
+        : storage.reason;
       if (Array.isArray(storage_evidence) && storage_evidence.length > 0) {
         storLine.evidence = storage_evidence;
       }
       if (storLine.fee_basis && typeof storLine.fee_basis === 'object') {
         storLine.fee_basis = {
           ...storLine.fee_basis,
-          status: 'published',
-          rate_usd_per_cuft_month: peakStorageRate,
-          cubic_feet_per_unit,
+          status: verified ? 'published' : 'unavailable',
+          rate_usd_per_cuft_month: storage.rate_usd_per_cuft_month ?? null,
+          cubic_feet_per_unit: storage.cubic_feet ?? null,
           average_inventory_days,
           effective_from: peakStorageWindow.from,
           effective_through: peakStorageWindow.through,
@@ -1814,7 +1831,7 @@ export function ingestTrialSpecification(spec, profile, {
 
   const applySpApiCalibrationToScenario = (sc, spCal, referralRules, ownWhiteLabel) => {
     if (!sc || typeof sc !== 'object' || !sc.cost_ledger || typeof sc.cost_ledger !== 'object') return;
-    const isFactoryPkg = sc.package_source === 'factory_quote';
+    const keepScenarioPackage = ['factory_quote', 'bare_product_envelope', 'matched_peer_median_envelope'].includes(sc.package_source);
     const ledger = sc.cost_ledger;
     const lines = Array.isArray(ledger.lines) ? ledger.lines : [];
     const pricing = resolveEffectivePricing(ledger);
@@ -1855,7 +1872,7 @@ export function ingestTrialSpecification(spec, profile, {
       }
     }
 
-    const officialPkg = !isFactoryPkg ? spCal?.official_pkg : null;
+    const officialPkg = keepScenarioPackage ? null : spCal?.official_pkg;
     if (officialPkg && typeof officialPkg === 'object') {
       sc.package_source = 'sp_api_catalog';
       ledger.pkg = { ...officialPkg };
@@ -1908,7 +1925,9 @@ export function ingestTrialSpecification(spec, profile, {
         const hhLineForPlace = lines.find(l => l?.id === 'headhaul');
         const hhObjForPlace = ledger.headhaul ?? ledger.source_inputs?.headhaul ?? hhLineForPlace?.cny_derivation ?? null;
         const resolvedSplitOpt = placeLine.split_option ??
+          placeLine.placement_mode ??
           placeLine.fee_basis?.split_option ??
+          placeLine.fee_basis?.placement_mode ??
           ledger.placement_split_option ??
           'minimal_west_conservative';
         const pl = lookupUnifiedPlacementFee2027({
@@ -2014,8 +2033,16 @@ export function ingestTrialSpecification(spec, profile, {
         });
         if (ret.status === 'verified') {
           retLine.amount_usd = ret.expected_fee_per_shipped_unit_usd;
+          if (ret.expected_fee_per_shipped_unit_usd === 0) {
+            retLine.status = 'not_applicable';
+          } else if (retLine.status === 'not_applicable') {
+            retLine.status = 'sourced';
+          }
           if (ret.return_threshold !== null) {
             retLine.return_threshold = ret.return_threshold;
+            if (ledger.return_threshold !== undefined) {
+              ledger.return_threshold = ret.return_threshold;
+            }
             if (retLine.fee_basis && typeof retLine.fee_basis === 'object' && retLine.fee_basis.return_threshold !== undefined) {
               retLine.fee_basis.return_threshold = ret.return_threshold;
             }
@@ -2023,6 +2050,9 @@ export function ingestTrialSpecification(spec, profile, {
           if (ret.per_return_fee_usd !== null) {
             if (retLine.per_return_fee_usd !== undefined || ret.expected_fee_per_shipped_unit_usd > 0) {
               retLine.per_return_fee_usd = ret.per_return_fee_usd;
+            }
+            if (ledger.per_return_fee_usd !== undefined) {
+              ledger.per_return_fee_usd = ret.per_return_fee_usd;
             }
             if (retLine.fee_basis && typeof retLine.fee_basis === 'object') {
               if (retLine.fee_basis.per_return_fee_usd !== undefined || ret.expected_fee_per_shipped_unit_usd > 0) {
@@ -2085,20 +2115,21 @@ export function ingestTrialSpecification(spec, profile, {
       const colLine = lines.find(l => l?.id === 'collection');
       if (colLine && colLine.status !== 'pending' && finite(ledger.collection_rate) && ledger.collection_rate >= 0) {
         const r = finite(ledger.refund_fraction) ? ledger.refund_fraction : 0;
-        const refAmt = lines.find(l => l?.id === 'referral' && l.status !== 'pending')?.amount_usd ?? 0;
-        const adminFrac = ledger.referral_terms?.refund_admin_fraction ?? 0.20;
-        const adminCap = ledger.referral_terms?.refund_admin_cap_usd ?? 5.00;
-        const adminExpected = r * Math.min(adminCap, refAmt * adminFrac);
+        const refAmt = Math.max(0, lines.find(l => l?.id === 'referral' && l.status !== 'pending')?.amount_usd ?? 0);
         const fbaSum = ['fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition']
           .reduce((acc, k) => {
             const ln = lines.find(x => x?.id === k);
-            return (ln && ln.status !== 'pending' && ln.status !== 'deferred' && finite(ln.amount_usd)) ? acc + ln.amount_usd : acc;
+            return (ln && ln.status !== 'pending' && ln.status !== 'deferred' && finite(ln.amount_usd)) ? acc + Math.max(0, ln.amount_usd) : acc;
           }, 0);
         const otherAmz = lines
           .filter(x => x?.id === 'other_applicable' && x.payee !== 'external' && x.status !== 'pending' && finite(x.amount_usd))
-          .reduce((acc, x) => acc + x.amount_usd, 0);
-        const payout = netP * (1 - r) - refAmt * (1 - r) - adminExpected - fbaSum - otherAmz;
-        colLine.amount_usd = Number((Math.max(0, payout) * ledger.collection_rate).toFixed(6));
+          .reduce((acc, x) => acc + Math.max(0, x.amount_usd), 0);
+        const col = collectionFromDisbursement({
+          net_revenue_usd: Math.max(0, netP * (1 - r)),
+          amazon_deductions_usd: [refAmt, fbaSum, otherAmz],
+          rate: ledger.collection_rate,
+        });
+        colLine.amount_usd = Number(col.collection_usd.toFixed(6));
       }
       try {
         const recalc = calculateEconomics(ledger, { requireFeeBasis: false, profileRevision: effectiveRev });
@@ -2431,7 +2462,10 @@ export function ingestTrialSpecification(spec, profile, {
     }
     const declaredSp = entry.sp_api_calibration_inputs;
     const declaredAsin = String(declaredSp?.asin ?? '').trim().toUpperCase();
-    const cardAsin = String(entry.form?.target_child_asin ?? cand.screening?.reference_price_usd?.target_variant_asin ?? '').trim().toUpperCase();
+    const derivedRefAsin = proof && cand.screening?.reference_price_usd?.matched_spec === true
+      ? cand.screening.reference_price_usd.target_variant_asin
+      : null;
+    const cardAsin = String(derivedRefAsin ?? entry.form?.target_child_asin ?? cand.screening?.reference_price_usd?.target_variant_asin ?? '').trim().toUpperCase();
     const targetVariantAsin = ASIN_EXACT_RE.test(cardAsin) ? cardAsin : declaredAsin || cardAsin || null;
     const declaredForTarget = Boolean(declaredAsin && declaredAsin === targetVariantAsin);
     const autoSpCatalogNodes = [];

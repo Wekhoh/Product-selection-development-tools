@@ -427,6 +427,50 @@ function createMockSpawn(handler) {
   return { spawnImpl, calls };
 }
 
+function assertGate4Launch(args) {
+  assert.ok(args.includes('--ignore-user-config'));
+  assert.equal(args[args.indexOf('approval_policy="never"') - 1], '-c');
+  assert.equal(args[args.indexOf('-s') + 1], 'read-only');
+  assert.equal(args[args.indexOf('-m') + 1], 'gpt-6.2-astra');
+}
+
+test('codex-runner drains inherited Windows pipes for 500ms and times out a running Gate-4 after 15 minutes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await withTempDirAsync(async dir => {
+    for (const exited of [true, false]) {
+      const started = Promise.withResolvers();
+      const packet = makeSamplePacketInput({ review_id: 'pipe-drain-' + exited });
+      const { spawnImpl } = createMockSpawn(({ child, args }) => {
+        child.stdout.destroy = t.mock.fn();
+        child.stderr.destroy = t.mock.fn();
+        child.onKill = signal => child.emit('close', null, signal);
+        writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify(makeValidReviewOutput(freezeEvidenceReviewPacket(packet))));
+        if (exited) child.emit('exit', 0, null);
+        started.resolve(child);
+      });
+      const review = runCodexEvidenceReview(packet, { enabled: true, testMode: true, receiptDir: dir, platform: 'win32', spawnImpl });
+      const child = await started.promise;
+      try {
+        t.mock.timers.tick((exited ? 500 : 15 * 60 * 1000) - 1);
+        assert.equal(child.stdout.destroy.mock.callCount(), 0);
+        assert.equal(child.killSignals.length, 0);
+        t.mock.timers.tick(1);
+        if (exited) {
+          assert.equal(child.stdout.destroy.mock.callCount(), 1);
+          assert.equal(child.stderr.destroy.mock.callCount(), 1);
+          assert.equal((await review).status, 'ready');
+        } else {
+          assert.ok(child.killSignals.length);
+          assert.equal((await review).status, 'pending_recovery');
+        }
+      } finally {
+        child.emit('close', 0, null);
+        await review;
+      }
+    }
+  });
+});
+
 test('OpenAI Strict JSON Schemas (P2-05): all exported schemas are recursively deep-frozen with 100% required keys', () => {
 
   const schemas = [
@@ -1212,7 +1256,7 @@ test('codex-runner (P1-06, P1-07, P0-24, P1-19): isolated empty sandbox, attachm
       execution_policy_ref: { scope: 'local-only-policy', enabled: true },
     });
 
-    // Dry-run envelope includes attachment_sha256s, inherits ~/.codex/config.toml (no mcp_servers={} / -s read-only overrides), and --skip-git-repo-check preview
+    // Preview and execution must launch the same read-only subscription reviewer.
     const dryEnv = await runCodexEvidenceReview(makeSamplePacketInput(), {
       dryRun: true,
       reasoningEffort: 'max',
@@ -1224,8 +1268,7 @@ test('codex-runner (P1-06, P1-07, P0-24, P1-19): isolated empty sandbox, attachm
     assert.equal(dryEnv.raw_output_sha256, null);
     assert.equal(dryEnv.cli_args_preview.includes('--skip-git-repo-check'), true);
     assert.equal(dryEnv.cli_args_preview.includes('--ephemeral'), true);
-    assert.equal(dryEnv.cli_args_preview.includes('mcp_servers={}'), false);
-    assert.equal(dryEnv.cli_args_preview.includes('-s'), false);
+    assertGate4Launch(dryEnv.cli_args_preview);
     assertNoRawPii(dryEnv, 'dry_run_envelope');
 
     // Ready run: verify sandbox cwd is isolated from repo cwd & outside sibling, stages ONLY packet.json + attachment-1.png, and cleans up after
@@ -1237,7 +1280,7 @@ test('codex-runner (P1-06, P1-07, P0-24, P1-19): isolated empty sandbox, attachm
       assert.match(stdinText, /<untrusted_frozen_packet_json>/);
       assert.equal(args.includes('web_search="live"'), true);
       assert.equal(args.includes('--ephemeral'), true);
-      assert.equal(args.includes('-s'), false);
+      assertGate4Launch(args);
       assert.equal(args.includes('--skip-git-repo-check'), true);
       observedSandboxCwd = options.cwd;
       assert.notEqual(observedSandboxCwd, process.cwd());
@@ -2631,9 +2674,9 @@ test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06
       imagePaths: [imgPath],
       receiptStoreDir: storeDir,
       mockExecutor: async ({ args, stagedImagePaths, outputFilePath, cwd, readSandboxedArtifact }) => {
-        // Inherits ~/.codex/config.toml (--ephemeral + live web_search, no forced -s read-only or closed-evidence flags)
+        // A fresh read-only review can still use the configured live web search.
         assert.equal(args.includes('--ephemeral'), true);
-        assert.equal(args.includes('-s'), false);
+        assertGate4Launch(args);
         assert.equal(args.includes('web_search="live"'), true);
         assert.equal(args.includes('tools.read_file=false'), false);
 
@@ -2681,7 +2724,7 @@ test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06
     const okTestVerify = verifySavedCodexReceipt(readyR3, { receiptStoreDir: storeDir, allowTestDouble: true });
     assert.equal(okTestVerify.verified, true);
     assert.equal(okTestVerify.execution_provenance, 'synthetic_test_double');
-    assert.equal(okTestVerify.model, null);
+    assert.equal(okTestVerify.model, 'gpt-6.2-astra');
     assert.equal(okTestVerify.reasoning_effort, 'max');
     assert.equal(okTestVerify.reviewer_label, 'Synthetic Test Double · max');
 
@@ -3755,10 +3798,10 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
         return { exitCode: 0 };
       },
     });
-    assert.equal(gate4Args.includes('-m'), false);
+    assertGate4Launch(gate4Args);
     assert.equal(gate4Args.includes('model_reasoning_effort="max"'), true);
-    assert.equal(g4Out.model, null);
-    assert.equal(verifySavedCodexReceipt(g4Out, { receiptStoreDir: recDirInh, allowTestDouble: true }).model, null);
+    assert.equal(g4Out.model, 'gpt-6.2-astra');
+    assert.equal(verifySavedCodexReceipt(g4Out, { receiptStoreDir: recDirInh, allowTestDouble: true }).model, 'gpt-6.2-astra');
 
     // M4: Historical 1-piece replay & stale packet skip
     const dbPath = join(dir, 'm4.sqlite');
@@ -4355,4 +4398,116 @@ test('contracts secret/PII scanner: OpenAI Fernet encrypted_content reasoning bl
   ]);
   const smuggledUri = `data:image/png;base64,${smuggledOrntPng.toString('base64')}`;
   assert.equal(containsSecretToken({ patent_drawing_images: [smuggledUri] }), true);
+});
+
+test('parseMarketObservationResult accepts keepa_facts, v2 out-of-stock null Buy Box rows, quote-inch dimensions, and empty coupon_text absence notes while rejecting fabricated discounts', () => {
+  const taskInput = {
+    form_id: 'form-live-market-obs-shape',
+    peers: [
+      {
+        asin: 'B0INSTOCK1',
+        title: 'No-Pump Airplane Seat Cushion 18"L x 16"W x 1"H',
+        observed_price_usd: 54.99,
+        coupon_text: '',
+        review_count: 199,
+        keepa_facts: {
+          current_price_usd: 54.99,
+          coupon_status: 'none_observed',
+          review_trajectory: 'stable_growth',
+          metric_series: { buy_box: [[1760000000, 5499]], count_reviews: [[1760000000, 199]] },
+          package_snapshot: { length_mm: 230, width_mm: 205, height_mm: 86, weight_g: 420 },
+        },
+      },
+      {
+        asin: 'B0OOSPEER2',
+        title: 'Preglued Wood Veneer Roll 8.5\'\' x 98\'\'',
+        observed_price_usd: null,
+        coupon_text: '',
+        review_count: null,
+      },
+    ],
+  };
+
+  const makeV2Response = (inStockCouponStatus) => ({
+    output_text: JSON.stringify({
+      schema_version: 1,
+      contract: 'MarketObservationJudge',
+      form_id: 'form-live-market-obs-shape',
+      market_summary_zh: '一款在售主竞品价格稳定，另一款当前无买盒报价仅作观察。',
+      peer_observations: [
+        {
+          asin: 'B0INSTOCK1',
+          mandatory_facts: {
+            keepa_90d_trend: '90日买盒价稳定维持在54.99美元。',
+            coupon_status: inStockCouponStatus,
+            review_curve_change: '评论数稳定维持在199条。',
+            key_appearance_and_dims: '免外泵旅行坐垫，标题标注尺寸18×16×1英寸。',
+          },
+          qualitative_judgment: {
+            bucket: 'primary_comparable',
+            include_in_primary_band: true,
+            keep_in_observation_bar: true,
+            reason_zh: '在售同规格主可比款。',
+          },
+        },
+        {
+          asin: 'B0OOSPEER2',
+          mandatory_facts: {
+            keepa_90d_trend: null,
+            coupon_status: '页面优惠券文本为空，未提供历史优惠券记录。',
+            review_curve_change: null,
+            key_appearance_and_dims: '热熔胶木皮卷，标注尺寸8.5×98英寸。',
+          },
+          qualitative_judgment: {
+            bucket: 'newcomer_launch_reference',
+            include_in_primary_band: false,
+            keep_in_observation_bar: true,
+            reason_zh: '当前缺货无买盒价格，仅作观察样本。',
+          },
+        },
+      ],
+    }),
+  });
+
+  const parsed = parseMarketObservationResult(
+    makeV2Response('页面优惠券文本为空，Keepa未观察到优惠券。'),
+    taskInput,
+  );
+  assert.equal(parsed.valid, true);
+  assert.equal(parsed.peer_observations[0].mandatory_facts.observed_price_usd, 54.99);
+  assert.equal(parsed.peer_observations[1].mandatory_facts.observed_price_usd, null);
+
+  // Explicit empty coupon_text without Keepa segments must still reject fabricated numeric discounts
+  const noKeepaEmptyCouponInput = {
+    form_id: 'form-live-market-obs-shape',
+    peers: [taskInput.peers[1]],
+  };
+  assert.throws(
+    () => parseMarketObservationResult({
+      output_text: JSON.stringify({
+        schema_version: 1,
+        contract: 'MarketObservationJudge',
+        form_id: 'form-live-market-obs-shape',
+        market_summary_zh: '单样本测试。',
+        peer_observations: [
+          {
+            asin: 'B0OOSPEER2',
+            mandatory_facts: {
+              keepa_90d_trend: null,
+              coupon_status: '页面展示15%折扣优惠券。',
+              review_curve_change: null,
+              key_appearance_and_dims: '热熔胶木皮卷，8.5×98英寸。',
+            },
+            qualitative_judgment: {
+              bucket: 'newcomer_launch_reference',
+              include_in_primary_band: false,
+              keep_in_observation_bar: true,
+              reason_zh: '测试。',
+            },
+          },
+        ],
+      }),
+    }, noKeepaEmptyCouponInput),
+    /fabricated coupon_status/i,
+  );
 });

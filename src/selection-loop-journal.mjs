@@ -88,7 +88,11 @@ export class SelectionRunJournal {
         entry_json=COALESCE(excluded.entry_json,selection_run_cards.entry_json),
         source_dir=COALESCE(excluded.source_dir,selection_run_cards.source_dir),
         sourcing_passed=COALESCE(?,selection_run_cards.sourcing_passed),
-        step5_prequalified=COALESCE(?,selection_run_cards.step5_prequalified), updated_at=excluded.updated_at`)
+        step5_prequalified=COALESCE(?,selection_run_cards.step5_prequalified),
+        decision_json=CASE WHEN excluded.next_action='investigate' THEN NULL ELSE selection_run_cards.decision_json END,
+        disposition=CASE WHEN excluded.next_action='investigate' THEN NULL ELSE selection_run_cards.disposition END,
+        gate4_delivered=CASE WHEN excluded.next_action='investigate' THEN 0 ELSE selection_run_cards.gate4_delivered END,
+        updated_at=excluded.updated_at`)
       .run(this.batchId, claim.reservoir_id, nextAction, encoded, sourceDir ?? null, Number(!!sourced),
         Number(!!prequalified), this.store._now(), sourced == null ? null : Number(sourced),
         prequalified == null ? null : Number(prequalified));

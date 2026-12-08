@@ -197,9 +197,11 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
   const peers = admittedPeers(entry, form, store, specBaseDir, surviving, images);
   const keepaReceiptsByAsin = verifiedKeepaFactsByAsin(entry, candidate, store, specBaseDir);
   const evidence = [];
+  const cartonFacts = [];
   const add = (subjects, kind, facts, source, grain, units, date = null, window = null) => {
     const summary = canonicalJson(facts);
-    evidence.push({ evidence_id: 'source-' + (evidence.length + 1), subject_ids: subjects, kind, summary,
+    const rows = facts.package_clamped_to_bare_envelope ? cartonFacts : evidence;
+    rows.push({ subject_ids: subjects, kind, summary,
       source_ref: source, grain, units, observed_at: date, window,
       limitations: date && window ? null : '回执未单列此观测的日期或观察窗口。' });
   };
@@ -249,6 +251,11 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
       ? bindInlineImages(vision.input.images ?? vision.input.image_urls, images) : [];
     add([form.form_id], 'fact', { quote_id: id, factory_id: quote.factory_id, sku_lines: JSON.parse(quote.sku_lines_json),
       complete_sets: quote.actual_complete_sets, goods_cny_total: quote.goods_cny_total, package: quote.pkg,
+      ...(quote.package_clamped_to_bare_envelope ? {
+        pkg_confirmed_by_factory: false, package_clamped_to_bare_envelope: true, outer_dimensions_mm: quote.outer_dimensions_mm,
+        factory_readback: vision?.result.dimension_weight_findings ?? null,
+        package_note: '按刚性裸品下限上调了外盒尺寸；计费同时核对参考箱规，待拿样实测外盒三边和毛重。',
+      } : {}),
       ui_readback: quote.ui_readback, vision: quote.vision_inspection, images_sha256: pictureRefs },
     '1688 screenshot ' + shot.sha256 + ' / Terra ' + quote.vision_receipt_sha256, '供应商 SKU', 'CNY / 套', quote.observed_at, quote.observed_at);
   }
@@ -264,15 +271,23 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
     '场景 ' + scenario.id + ' / 价格依据 ' + (scenario.price_anchor.evidence ?? []).join(', '), '可售套 / 经营期', 'USD / 比例', candidate.card_as_of_date, period);
   }
   const revision = form.spec_sha256;
+  const rules = BUSINESS_THRESHOLDS.gate4_recalculation_findings.map(id => ({
+    criterion_id: id, description: criteria[id], required: true }));
+  if (cartonFacts.length) {
+    // Place the disputed carton directly after the first peer's specification, starting at source-2.
+    evidence.splice(1, 0, ...cartonFacts);
+    rules.push({ criterion_id: 'outer_carton_only', required: false,
+      description: '仅当同行实物尺寸、功能和配件可比，唯一尺寸疑点是工厂外盒待实测时引用，并注明对应的 1688 报价。' });
+  }
   const packet = { schema_version: 'evidence-review-draft-v1', form_spec_sha256: revision, economics_sha256: cardEconomicsSha256(candidate),
     candidate: { subject_id: form.form_id, intended_use: form.buyer_task,
       saleable_spec: { components: candidate.saleable_set_composition, material: form.grade_or_material, ...entry.physical_spec },
       unknown_fields: form.grade_or_material ? [] : ['规格未登记具体材质牌号'] },
     subjects: ids.map(id => ({ subject_id: id, spec: peers.get(id).spec })),
-    criteria: { criteria_version: 'Gate4-20261203', rules: BUSINESS_THRESHOLDS.gate4_recalculation_findings.map(id => ({
-      criterion_id: id, description: criteria[id], required: true })) },
+    criteria: { criteria_version: 'Gate4-20261203', rules },
     questions: [{ question_id: 'review', question: '逐同行核对五类问题。细分牌号缺失或卖家属性栏矛盾请列为拿样问厂确认项。',
-      subject_ids: ids, criterion_ids: BUSINESS_THRESHOLDS.gate4_recalculation_findings }], evidence,
+      subject_ids: ids, criterion_ids: rules.map(rule => rule.criterion_id) }],
+    evidence: evidence.map((row, index) => ({ ...row, evidence_id: 'source-' + (index + 1) })),
     attachment_sha256s: [...images.keys()] };
   packet.review_id = 'card-review-' + sha256Hex(canonicalJson(packet));
   return { packet, attachmentFiles: reviewFiles(images, receiptDir, specBaseDir) };

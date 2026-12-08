@@ -2863,6 +2863,10 @@ function r59FactoryInquiryChecklistSection(result, original, rev = 59) {
         compression: false,
       })).filter(b => b.text);
   if (bullets.length !== 5) return '';
+  if (original?.gate4_sample_confirmation_items?.some(item => item.quote_id && item.finding_kind === 'sample_confirmation')) {
+    const packaging = bullets.find(item => item.slot === 3);
+    if (packaging) packaging.text += ' 请实测一套成品封盒后的外盒长、宽、高和毛重，并提供带尺和称重照片。';
+  }
 
   const modeLabel = checklist.generation_mode === 'owner_on_demand_pending'
     ? '主人点选按需生成'

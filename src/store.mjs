@@ -2925,6 +2925,10 @@ ${columns}
         orderPlan.vision_inspection = { spec_match_verdict, component_gaps };
       }
       if (quote.pkg_confirmed_by_factory === true) orderPlan.pkg_confirmed_by_factory = true;
+      if (quote.package_clamped_to_bare_envelope) {
+        orderPlan.package_clamped_to_bare_envelope = true;
+        orderPlan.outer_dimensions_mm = quote.outer_dimensions_mm;
+      }
       orderPlan.pricing_basis = verified.pricing_basis ?? (prospectiveIsBareGoods ? 'bare_goods_1688' : 'landed_domestic_explicit');
       if (verified.domestic_freight_advisory_cny_total !== null && verified.domestic_freight_advisory_cny_total !== undefined) {
         orderPlan.domestic_freight_advisory_cny_total = verified.domestic_freight_advisory_cny_total;

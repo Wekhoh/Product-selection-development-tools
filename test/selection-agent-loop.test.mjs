@@ -21,7 +21,7 @@ import {
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
 
-import { completedInvestigation, day, physical, investigation, observedFactoryPrice, taskLine, storeLead, deepReceipts, reviewed } from './helpers/card-receipts.mjs';
+import { completedInvestigation, day, physical, investigation, observedFactoryPrice, taskLine, storeLead, deepReceipts, reviewed, recorded } from './helpers/card-receipts.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
 
 test('recording the foreground form leaves a concurrent Step 5 worker and its batch status intact', async () => {
@@ -1387,7 +1387,7 @@ test('two low-margin complete factories enter packaging redesign when a 7.62 mm 
   });
 });
 
-test('Gate-4 accepts inherited-config redteam-review receipts when codex banner proves gpt-6.2-astra and rejects other models', async () => {
+test('Gate-4 accepts the Astra receipt and rejects a CLI banner identifying a different effective model', async () => {
   await withTempDirAsync('selection-inherited-astra-', async dir => {
     const store = openSelectionStore(join(dir, 'inherited.sqlite'));
     try {
@@ -1649,4 +1649,661 @@ test('Astra #15: UTC-started batch in US Pacific evening resolves observationDay
     ),
     '2026-12-04',
   );
+});
+
+test('resuming a paused batch with an explicit handoff specBaseDir resolves trial-relative receipts while preserving stored specBaseDir when omitted', async () => {
+  const { mkdirSync } = await import('node:fs');
+  await withTempDirAsync('subdir-resume-', async rootDir => {
+    const trialDir = join(rootDir, 'trial-subdir');
+    mkdirSync(trialDir, { recursive: true });
+    const dbPath = join(rootDir, 'resume-subdir.sqlite');
+    const store = openSelectionStore(dbPath, { now: () => new Date('2026-11-29T01:30:00Z') });
+    try {
+      const id = 'subdir-card';
+      const inv = await completedInvestigation(store, trialDir, id);
+      storeLead(store, id);
+      // First run starts from rootDir without trial handoff and pauses waiting for receipts
+      const paused = await runSelectionAgentLoop({
+        store,
+        profile: loadR59Profile(),
+        batchId: 'subdir-resume-batch',
+        reportDir: join(trialDir, 'report'),
+        limit: 1,
+        specBaseDir: rootDir,
+        receiptStoreDir: trialDir,
+        testHooks: { allowTestDoubleReceipt: true },
+      });
+      assert.equal(paused.status, 'paused');
+
+      // Reopen the claimed card via explicit --input / specBaseDir pointing to trialDir
+      store.db.prepare("UPDATE reservoir_items SET status='queued', claim_batch_id=NULL, claim_sequence=NULL WHERE reservoir_id=?")
+        .run(paused.checkpoint.reservoir_id);
+      store.db.prepare("DELETE FROM selection_run_cards WHERE batch_id='subdir-resume-batch'").run();
+      const resumed = await runSelectionAgentLoop({
+        store,
+        profile: loadR59Profile(),
+        batchId: 'subdir-resume-batch',
+        reportDir: join(trialDir, 'report'),
+        limit: 1,
+        specBaseDir: trialDir,
+        receiptStoreDir: trialDir,
+        testHooks: { allowTestDoubleReceipt: true },
+        manifest: { investigations: { [id]: inv } },
+      });
+      assert.equal(resumed.status, 'complete', JSON.stringify(resumed.checkpoint));
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('Step 5 rubric dispatch grounds supported_opportunity and purchase_entry_match with rubric_anchors and evidence_manifest, degrades empty-ref non-differentiation rubrics without aborting the batch, and clarifies v2 rights registry availability', async () => {
+  const { buildRightsPreScreenRequest, parseReviewJudgeResult, WORKFLOW_RESPONSES_TASKS } = await import('../src/openai/workflow-tasks.mjs');
+  const { archivedPatentVisualCompareV1Request, buildPatentVisualCompareRequest } = await import('../src/openai/patent-visual-compare.mjs');
+
+  // 1) Rights v2 and PatentVisualCompare v2 clarify real-model completion/view_gaps boundaries without touching archived v1 wire bytes
+  const rightsSample = {
+    form_id: 'form-rights-v2-check',
+    label: 'Stainless Meat Tenderizer Attachment',
+    buyer_task: 'Tenderize meat cuts on a stand mixer hub',
+  };
+  const v2RightsReq = buildRightsPreScreenRequest(rightsSample);
+  assert.match(v2RightsReq.input[0].content[0].text, /prescreen_completed=true.*registry_unavailable=false/i);
+  const v1RightsReq = WORKFLOW_RESPONSES_TASKS['rights-prescreen'].archivedRequests[0](rightsSample);
+  assert.doesNotMatch(v1RightsReq.input[0].content[0].text, /prescreen_completed=true.*registry_unavailable=false/i);
+
+  const patSample = {
+    form_id: 'form-pat-v2-check',
+    product_label: 'Walnut Tamping Station',
+    target_spec: 'Flat multi-slot walnut block',
+    patent_id: 'USD1052971S1',
+    patent_legal_status: 'active',
+    patent_drawing_images: [makePeerPngDataUri(1)],
+    factory_1688_images: [makePeerPngDataUri(2)],
+  };
+  const v2PatReq = buildPatentVisualCompareRequest(patSample);
+  assert.match(v2PatReq.input[0].content[0].text, /distinct_appearance_low_risk.*切勿.*factory_1688_views/);
+  const v1PatReq = archivedPatentVisualCompareV1Request(patSample);
+  assert.doesNotMatch(v1PatReq.input[0].content[0].text, /distinct_appearance_low_risk.*切勿.*factory_1688_views/);
+
+  // 2) Real-model empty evidence_refs on purchase_entry_match degrades single item to unknown instead of throwing TypeError
+  const degraded = parseReviewJudgeResult({
+    schema_version: 1,
+    contract: 'PainPointAndRubricJudge',
+    item_id: 'purchase_entry_match',
+    status: 'supported',
+    support_level: 'moderate',
+    route: null,
+    evidence_refs: [],
+    counter_evidence: ['Contents of supplied hashes were not inline.'],
+    review_citations: [],
+    reason: 'Specification matches main purchase entries.',
+  }, {
+    item_id: 'purchase_entry_match',
+    candidate_spec: { buyer_task: 'Tamp 58mm espresso' },
+    evidence_refs: ['a'.repeat(64)],
+    reviews: [],
+  });
+  assert.equal(degraded.status, 'unknown');
+  assert.equal(degraded.support_level, 'unknown');
+  assert.deepEqual(degraded.evidence_refs, []);
+
+  // 3) Step 5 workflowTask receives rubric_anchors + evidence_manifest + Keepa/sourcing context, and an unknown empty-ref rubric routes cleanly to pending_evidence without pausing the loop
+  await withTempDirAsync('step5-rubric-grounding-', async dir => {
+    const store = openSelectionStore(join(dir, 'rubric.sqlite'));
+    try {
+      const inv = investigation(store, dir, 'grounding-card');
+      inv.raw_receipt_files = inv.raw_receipt_files.filter(file => !String(file).startsWith('rubric-'));
+      writeFileSync(join(dir, 'catdemand-grounding.json'), JSON.stringify({
+        nodePath: '100000:111111',
+        lastUpdatedTime: '2026-11-28',
+        goodsTrendItems: [
+          { date: '2026-09-01', glanceViews: 120000, unitSold: 9500 },
+          { date: '2026-10-01', glanceViews: 125000, unitSold: 9800 },
+          { date: '2026-11-01', glanceViews: 130000, unitSold: 10200 },
+        ],
+        searchPerformanceItems: [
+          { date: '2026-09-01', searchVolume: 180000, clickCount: 22000 },
+          { date: '2026-10-01', searchVolume: 185000, clickCount: 23000 },
+          { date: '2026-11-01', searchVolume: 190000, clickCount: 24000 },
+        ],
+      }));
+      inv.raw_receipt_files.push('catdemand-grounding.json');
+      inv.review_judge_input = {
+        target_variant_sku: 'SKU-1',
+        reviews: [{ review_id: 'synthetic-review', text: 'The latch wiggles', variant_sku: 'SKU-1', sku_verified: true, stars: 2 }],
+      };
+      inv.return_cause_diagnosis_input = structuredClone(recorded.return_cause_saddened_to_return.task_input);
+      storeLead(store, 'grounding-card');
+      const seenRubrics = new Map();
+      const res = await runSelectionAgentLoop({
+        store,
+        batchId: 'rubric-grounding-batch',
+        asOfDate: day,
+        limit: 1,
+        maxWaves: 0,
+        profile: loadR59Profile(),
+        reportDir: join(dir, 'report'),
+        specBaseDir: dir,
+        receiptStoreDir: dir,
+        testHooks: { allowTestDoubleReceipt: true },
+        manifest: { investigations: { 'grounding-card': inv } },
+        providers: {
+          workflowTask: async ({ task, input, form }) => {
+            if (task === 'review-judge' && ['supported_opportunity', 'purchase_entry_match'].includes(input.item_id)) {
+              seenRubrics.set(input.item_id, input);
+              if (input.item_id === 'purchase_entry_match') {
+                return taskLine(task, input, {
+                  schema_version: 1,
+                  contract: 'PainPointAndRubricJudge',
+                  item_id: 'purchase_entry_match',
+                  status: 'unknown',
+                  support_level: 'unknown',
+                  route: null,
+                  reason: 'Compatibility requires manual catalog confirmation.',
+                  evidence_refs: [],
+                  counter_evidence: [],
+                  review_citations: [],
+                });
+              }
+            }
+            const full = deepReceipts(form);
+            if (task === 'review-judge' && input.item_id === 'supported_opportunity') {
+              return taskLine(task, input, {
+                schema_version: 1,
+                contract: 'PainPointAndRubricJudge',
+                item_id: 'supported_opportunity',
+                status: 'supported',
+                support_level: 'strong',
+                route: 'stable_demand',
+                reason: 'Multi-month Keepa history supports durable demand.',
+                evidence_refs: [input.evidence_refs[0]],
+                counter_evidence: [],
+                review_citations: [],
+              });
+            }
+            if (task === 'review-judge') return taskLine(task, input, full['review-judge'].receipt.result);
+            if (task === 'return-cause-diagnosis') return taskLine(task, input, full['return-cause-diagnosis'].receipt.result);
+            if (task === 'rights-prescreen') return taskLine(task, input, full['rights-prescreen'].receipt.result);
+            if (task === 'factory-inquiry-1688') return taskLine(task, input, full['factory-inquiry-1688'].receipt.result);
+            throw new Error('Unexpected task ' + task);
+          },
+        },
+      });
+
+      const oppIn = seenRubrics.get('supported_opportunity');
+      const matchIn = seenRubrics.get('purchase_entry_match');
+      assert.ok(oppIn?.rubric_anchors?.tiers?.length === 4, 'supported_opportunity must receive qualitative rubric_anchors');
+      assert.ok(Array.isArray(oppIn?.candidate_spec?.evidence_manifest) && oppIn.candidate_spec.evidence_manifest.length > 0,
+        'supported_opportunity must receive evidence_manifest mapping receipt_sha256 to source');
+      assert.ok(oppIn?.candidate_spec?.keepa_multi_month_peer_history, 'supported_opportunity must include multi-month Keepa history');
+      assert.equal(oppIn?.candidate_spec?.category_demand_multi_month_history?.goods_trend_monthly?.length, 3);
+      assert.equal(oppIn?.candidate_spec?.pain_point_reviews_sample?.[0]?.review_id, 'synthetic-review');
+      assert.equal(oppIn?.candidate_spec?.pain_point_reviews_sample?.[0]?.sku_verified, true);
+      assert.ok(matchIn?.rubric_anchors?.tiers?.length === 4, 'purchase_entry_match must receive qualitative rubric_anchors');
+      assert.equal(matchIn?.candidate_spec?.verified_1688_sourcing?.complete_set_verified, true);
+      assert.equal(res.status, 'max_waves', `expected clean non-paused run when empty-ref unknown rubric routes to pending_evidence, got ${JSON.stringify(res)}`);
+      assert.equal(res.selection_ledger.dispositions.pending_evidence, 1);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('rechecking a card held on patent view_gaps re-enters Step5 with new factory_1688_images + 24m/SP-API grounding, and sibling-only sku_verified=false unknown reviews defer light differentiation to sample', async () => {
+  const { resolveStage1QualitativeJudgments } = await import('../src/raw-ingest.mjs');
+
+  // 1) Sibling-only sku_verified:false citations on status:'unknown' defer feasible_light_differentiation to sample
+  const deferredSibling = resolveStage1QualitativeJudgments({
+    evidence: ['a'.repeat(64)],
+    default_target_variant_asin: 'B0DJX9X93V',
+    default_target_variant_sku: 'Size: 12-3/5" Hole Center（320mm） | Style: 10 Pack | Color: Brushed Brass (B0DJX9X93V)',
+    review_judge: {
+      contract: 'PainPointAndRubricJudge',
+      item_id: 'feasible_light_differentiation',
+      status: 'unknown',
+      support_level: 'unknown',
+      reason: 'Reviews of 128mm sibling variant report screw-fit problems, none verified for 320mm target SKU.',
+      review_citations: [{
+        review_id: 'USR22YQBENPHFBFW',
+        sku_verified: false,
+        variant_sku: 'Color: Champagne Bronze, Size: 5" Hole Center（128mm）, Number of Items: 10',
+        excerpt: 'The provided screw threads are loose',
+      }],
+    },
+  });
+  assert.equal(deferredSibling.judgments.feasible_light_differentiation.anchor, null);
+  assert.equal(deferredSibling.judgments.feasible_light_differentiation.sample_check_required, true,
+    'inspected sibling-only sku_verified=false unknown review judgment must defer feasible_light_differentiation to sample check');
+
+  // Misattributed sku_verified:true on wrong variant_sku must STILL be blocked as conflicting
+  const misattributed = resolveStage1QualitativeJudgments({
+    evidence: ['a'.repeat(64)],
+    default_target_variant_asin: 'B0DJX9X93V',
+    default_target_variant_sku: 'Size: 12-3/5" Hole Center（320mm）',
+    review_judge: {
+      contract: 'PainPointAndRubricJudge',
+      item_id: 'feasible_light_differentiation',
+      status: 'unknown',
+      support_level: 'unknown',
+      reason: 'Claimed verified on wrong SKU.',
+      review_citations: [{
+        review_id: 'USR22YQBENPHFBFW',
+        sku_verified: true,
+        variant_sku: 'Size: 5" Hole Center（128mm）',
+        excerpt: 'The provided screw threads are loose',
+      }],
+    },
+  });
+  assert.notEqual(misattributed.judgments.feasible_light_differentiation.sample_check_required, true);
+
+  // 2) Rechecking a card previously parked on patent view_gaps re-enters Step5 (no awaiting_patent_views deadlock)
+  //    and passes 24m monthlyList/keyword_trend/asin_sales_trend + SP-API catalog bullet_points to rubrics
+  await withTempDirAsync('step5-patent-recheck-', async dir => {
+    const store = openSelectionStore(join(dir, 'recheck-pat.sqlite'));
+    try {
+      const inv = investigation(store, dir, 'recheck-pat-card');
+      inv.raw_receipt_files = inv.raw_receipt_files.filter(file => !String(file).startsWith('rubric-'));
+      inv.review_judge_input = {
+        target_variant_sku: 'SKU-1',
+        reviews: [{ review_id: 'synthetic-review', text: 'The latch wiggles', variant_sku: 'SKU-1', sku_verified: true, stars: 2 }],
+      };
+      inv.return_cause_diagnosis_input = structuredClone(recorded.return_cause_saddened_to_return.task_input);
+      inv.search_terms = ['GOLDENWARM square pull'];
+      // Pass 1 has only 1 partial factory image so patent-visual-compare stores view_gaps:['factory_1688_views'] in SQLite
+      // (setting facts.awaiting_patent_views = true -> candidate.selection_hold = 'pending_evidence')
+      inv.quotes_1688[0].factory_1688_images = [makePeerPngDataUri(1)];
+
+      const lead = storeLead(store, 'recheck-pat-card');
+      let patentCompareCalls = 0;
+      const activeDesignRights = {
+        schema_version: 1,
+        contract: 'RightsAndCompliancePreScreener',
+        atomic_rights: [{
+          right_type: 'us_design_patent',
+          identifier: 'USD1009575S1',
+          jurisdiction: 'US',
+          legal_status: 'active',
+          applies_to_target_spec: true,
+          proven_conflict: false,
+          url: 'https://patents.google.com/patent/USD1009575S1/en',
+          title: 'Espresso tamping station',
+          summary: 'Active US design patent requires figure comparison.',
+        }],
+        specific_design_rights: {
+          status: 'needs_verification',
+          prescreen_completed: true,
+          registry_unavailable: false,
+          legal_status: 'active',
+          applies_to_target_spec: true,
+          citations: [{
+            right_type: 'us_design_patent',
+            identifier: 'USD1009575S1',
+            jurisdiction: 'US',
+            legal_status: 'active',
+            applies_to_target_spec: true,
+            url: 'https://patents.google.com/patent/USD1009575S1/en',
+            title: 'Espresso tamping station',
+          }],
+          summary: 'Active US design patent requires figure comparison.',
+        },
+        utility_patent_conflicts: {
+          status: 'no_public_hit_observed',
+          prescreen_completed: true,
+          registry_unavailable: false,
+          legal_status: 'not_applicable',
+          applies_to_target_spec: false,
+          citations: [],
+          summary: 'No active utility conflict.',
+        },
+        trademark_conflicts: {
+          status: 'needs_verification',
+          prescreen_completed: false,
+          registry_unavailable: true,
+          legal_status: 'active',
+          applies_to_target_spec: true,
+          citations: [],
+          summary: 'USPTO TSDR temporarily unavailable for search term GOLDENWARM.',
+        },
+        trade_duty_alerts: {
+          status: 'no_public_hit_observed',
+          prescreen_completed: true,
+          registry_unavailable: false,
+          citations: [],
+          summary: 'No trade duty alert.',
+        },
+        applicable_public_requirements: {
+          status: 'no_public_hit_observed',
+          prescreen_completed: true,
+          registry_unavailable: false,
+          frameworks_checked: ['CPSC'],
+          citations: [],
+          summary: 'No blocking regulation.',
+        },
+        disclaimer: 'Public pre-screening only; not formal legal or FTO counsel.',
+      };
+
+      const pass1 = await runSelectionAgentLoop({
+        store,
+        batchId: 'recheck-pat-batch-1',
+        asOfDate: day,
+        limit: 1,
+        maxWaves: 0,
+        profile: loadR59Profile(),
+        reportDir: join(dir, 'report-1'),
+        specBaseDir: dir,
+        receiptStoreDir: dir,
+        testHooks: { allowTestDoubleReceipt: true },
+        manifest: { investigations: { 'recheck-pat-card': inv } },
+        providers: {
+          fetchPatentDrawings: async () => ({
+            canonical_id: 'USD1009575S1',
+            patent_url: 'https://patents.google.com/patent/USD1009575S1/en',
+            drawing_set_complete: true,
+            legal_status_hint: 'active',
+            data_uris: [makePeerPngDataUri(9)],
+            figure_sha256s: [sha256Hex(Buffer.from(makePeerPngDataUri(9).split(',')[1], 'base64'))],
+          }),
+          workflowTask: async ({ task, input, form }) => {
+            const full = deepReceipts(form);
+            if (task === 'rights-prescreen') return taskLine(task, input, activeDesignRights);
+            if (task === 'patent-visual-compare') {
+              patentCompareCalls += 1;
+              return taskLine(task, input, {
+                schema_version: 1,
+                contract: 'DesignPatentVisualComparator',
+                form_id: form.form_id,
+                patent_id: 'USD1009575S1',
+                verdict: 'insufficient_figures_needs_check',
+                view_gaps: ['factory_1688_views'],
+                applies_to_target_spec: true,
+                solid_line_claimed_features_zh: '实线主张整体台阶轮廓与圆孔阵列。',
+                visual_similarities_zh: [],
+                visual_differences_zh: [],
+                actionable_conclusion_zh: '需补充多角度工厂实拍图后再复核。',
+                disclaimer_zh: '仅供选品初筛参考，不构成正式法律不侵权意见（非 FTO）。',
+              });
+            }
+            if (task === 'review-judge' && input.item_id === 'supported_opportunity') {
+              return taskLine(task, input, {
+                schema_version: 1,
+                contract: 'PainPointAndRubricJudge',
+                item_id: 'supported_opportunity',
+                status: 'unknown',
+                support_level: 'unknown',
+                route: null,
+                reason: 'Multi-month history not yet supplied.',
+                evidence_refs: [input.evidence_refs[0]],
+                counter_evidence: [],
+                review_citations: [],
+              });
+            }
+            if (task === 'review-judge' && input.item_id === 'purchase_entry_match') {
+              return taskLine(task, input, {
+                schema_version: 1,
+                contract: 'PainPointAndRubricJudge',
+                item_id: 'purchase_entry_match',
+                status: 'unknown',
+                support_level: 'unknown',
+                route: null,
+                reason: 'Catalog bullet points not yet supplied.',
+                evidence_refs: [input.evidence_refs[0]],
+                counter_evidence: [],
+                review_citations: [],
+              });
+            }
+            if (task === 'review-judge') return taskLine(task, input, full['review-judge'].receipt.result);
+            if (task === 'return-cause-diagnosis') return taskLine(task, input, full['return-cause-diagnosis'].receipt.result);
+            if (task === 'factory-inquiry-1688') return taskLine(task, input, full['factory-inquiry-1688'].receipt.result);
+            throw new Error('Unexpected Pass-1 task ' + task);
+          },
+        },
+      });
+      assert.equal(pass1.status, 'max_waves', JSON.stringify(pass1));
+      assert.equal(pass1.selection_ledger.dispositions.pending_evidence, 1);
+
+      // Pass 2: Supply factory_1688_images + cleaned search_terms + 24m monthlyList + keyword_trend + asin_sales_trend + SP-API catalog bullets + reverse-kw peer titles, and recheck!
+      const inv2 = structuredClone(inv);
+      inv2.search_terms = ['square bar cabinet pull 10 inch 256mm'];
+      inv2.quotes_1688[0].factory_1688_images = [makePeerPngDataUri(2), makePeerPngDataUri(3)];
+      const mainEntryTerm = inv2.selection_evidence.main_purchase_entry.receipt.result.main_entries[0];
+      writeFileSync(join(dir, 'kwasin-reverse.json'), JSON.stringify({
+        items: [{
+          keyword: mainEntryTerm,
+          searchVolume: 2999,
+          purchases: 62,
+          avgPrice: 53.99,
+          products: 84,
+          titleDensity: 18,
+          matchedAsins: [{ asin: 'B0KWPEER99', rank: 4, trafficShare: 0.12 }],
+        }],
+      }));
+      writeFileSync(join(dir, 'asinlist-kw.json'), JSON.stringify({
+        items: [{
+          asin: 'B0KWPEER99',
+          title: '8-Inch Tri-Ply Titanium Frying Pan with Lid',
+          price: 59.99,
+          monthlySales: 310,
+        }],
+      }));
+      writeFileSync(join(dir, 'catreport-24m.json'), JSON.stringify({
+        categoryId: '100000:111111',
+        dataRange: 'LAST_24_MONTHS',
+        monthlyList: [
+          { statMonth: '202609', totalSales: 14200, avgPrice: 44.5 },
+          { statMonth: '202610', totalSales: 15100, avgPrice: 44.9 },
+        ],
+      }));
+      writeFileSync(join(dir, 'kwtrend-main.json'), JSON.stringify({
+        keyword: 'espresso tamping station',
+        granularity: 'MONTH',
+        series: {
+          searchVolume: [{ date: '2026-09', value: 10870 }, { date: '2026-10', value: 11253 }],
+          purchaseVolume: [{ date: '2026-09', value: 227 }, { date: '2026-10', value: 174 }],
+        },
+      }));
+      writeFileSync(join(dir, 'asintrend-peer.json'), JSON.stringify({
+        asin: 'B0SYNPEER1',
+        series: {
+          parentSales: [{ date: '2026-09', value: 180 }, { date: '2026-10', value: 210 }],
+        },
+      }));
+      writeFileSync(join(dir, 'spapi-cat-bullets.json'), JSON.stringify({
+        asin: 'B0SYNPEER1',
+        summaries: [{ marketplaceId: 'ATVPDKIKX0DER', itemName: 'Tri-Ply Pure Titanium Uncoated Skillet with Glass Lid' }],
+        attributes: {
+          bullet_point: [
+            { value: '3-layer pure titanium cooking interior with magnetic induction base' },
+          ],
+        },
+      }));
+      inv2.raw_receipt_files.push('catreport-24m.json', 'kwtrend-main.json', 'asintrend-peer.json', 'spapi-cat-bullets.json', 'kwasin-reverse.json', 'asinlist-kw.json');
+      store.db.prepare("UPDATE reservoir_items SET status='queued', claim_batch_id=NULL, manual_recheck_requested=1 WHERE reservoir_id=?")
+        .run(lead.reservoir_id);
+
+      let pass2OppIn = null;
+      let pass2MatchIn = null;
+      let pass2RightsCalls = 0;
+      await runSelectionAgentLoop({
+        store,
+        batchId: 'recheck-pat-batch-2',
+        asOfDate: day,
+        limit: 1,
+        maxWaves: 0,
+        profile: loadR59Profile(),
+        reportDir: join(dir, 'report-2'),
+        specBaseDir: dir,
+        receiptStoreDir: dir,
+        testHooks: { allowTestDoubleReceipt: true },
+        manifest: { investigations: { 'recheck-pat-card': inv2 } },
+        providers: {
+          fetchPatentDrawings: async () => ({
+            canonical_id: 'USD1009575S1',
+            patent_url: 'https://patents.google.com/patent/USD1009575S1/en',
+            drawing_set_complete: true,
+            legal_status_hint: 'active',
+            data_uris: [makePeerPngDataUri(9)],
+            figure_sha256s: [sha256Hex(Buffer.from(makePeerPngDataUri(9).split(',')[1], 'base64'))],
+          }),
+          workflowTask: async ({ task, input, form }) => {
+            const full = deepReceipts(form);
+            if (task === 'patent-visual-compare') {
+              patentCompareCalls += 1;
+              return taskLine(task, input, {
+                schema_version: 1,
+                contract: 'DesignPatentVisualComparator',
+                form_id: form.form_id,
+                patent_id: 'USD1009575S1',
+                verdict: 'distinct_appearance_low_risk',
+                view_gaps: [],
+                applies_to_target_spec: true,
+                solid_line_claimed_features_zh: '实线主张整体台阶轮廓与圆孔阵列。',
+                visual_similarities_zh: [],
+                visual_differences_zh: ['整体轮廓与孔位布局显著不同'],
+                actionable_conclusion_zh: '外观显著不同，可继续推进打样。',
+                disclaimer_zh: '仅供选品初筛参考，不构成正式法律不侵权意见（非 FTO）。',
+              });
+            }
+            if (task === 'review-judge' && input.item_id === 'supported_opportunity') {
+              pass2OppIn = input;
+              return taskLine(task, input, {
+                schema_version: 1,
+                contract: 'PainPointAndRubricJudge',
+                item_id: 'supported_opportunity',
+                status: 'supported',
+                support_level: 'strong',
+                route: 'stable_demand',
+                reason: '24m category + keyword + ASIN sales trends confirm recurring demand.',
+                evidence_refs: [input.evidence_refs[0]],
+                counter_evidence: [],
+                review_citations: [],
+              });
+            }
+            if (task === 'review-judge' && input.item_id === 'purchase_entry_match') {
+              pass2MatchIn = input;
+              return taskLine(task, input, {
+                schema_version: 1,
+                contract: 'PainPointAndRubricJudge',
+                item_id: 'purchase_entry_match',
+                status: 'supported',
+                support_level: 'strong',
+                route: null,
+                reason: 'SP-API catalog bullets confirm tri-ply pure titanium interior matches main entry.',
+                evidence_refs: [input.evidence_refs[0]],
+                counter_evidence: [],
+                review_citations: [],
+              });
+            }
+            if (task === 'rights-prescreen') {
+              pass2RightsCalls += 1;
+              return taskLine(task, input, {
+                ...activeDesignRights,
+                trademark_conflicts: {
+                  status: 'no_public_hit_observed',
+                  prescreen_completed: true,
+                  registry_unavailable: false,
+                  legal_status: 'not_applicable',
+                  applies_to_target_spec: false,
+                  citations: [],
+                  summary: 'No trademark conflict on cleaned descriptive search terms.',
+                },
+              });
+            }
+            if (task === 'factory-inquiry-1688') return taskLine(task, input, full['factory-inquiry-1688'].receipt.result);
+            throw new Error('Unexpected Pass-2 task ' + task);
+          },
+        },
+      });
+      assert.equal(patentCompareCalls, 2, 'rechecked card previously held on patent view_gaps must re-enter Step5 and re-run patent-visual-compare');
+      assert.equal(pass2RightsCalls, 1, 'stale incomplete rights-prescreen must re-run when search_terms changed');
+      assert.equal(pass2OppIn?.candidate_spec?.category_report_24m_monthly?.months?.length, 2);
+      assert.equal(pass2OppIn?.candidate_spec?.keyword_monthly_trends?.length, 1);
+      assert.equal(pass2OppIn?.candidate_spec?.asin_monthly_sales_trends?.length, 1);
+      assert.ok(pass2MatchIn?.candidate_spec?.sp_api_catalog_summary?.bullet_points?.length >= 1,
+        'purchase_entry_match must receive SP-API catalog bullet_points');
+      assert.equal(pass2MatchIn?.candidate_spec?.reverse_keyword_peer_traffic?.[0]?.avg_price_usd, 53.99);
+      assert.equal(pass2MatchIn?.candidate_spec?.reverse_keyword_peer_traffic?.[0]?.matched_asins?.[0]?.title,
+        '8-Inch Tri-Ply Titanium Frying Pan with Lid');
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test('daily-batch --recheck on a previously sealed card with gate4_history replaces stale entry_json after nextClaim sets next_action to investigate', async () => {
+  await withTempDirAsync('recheck-sealed-gate4-history-', async dir => {
+    const dbPath = join(dir, 'recheck.sqlite');
+    const store = openSelectionStore(dbPath);
+    try {
+      const id = 'recheck-gate4-card';
+      const initialInv = investigation(store, dir, id);
+      const savedForm = store.getCandidateForm(id);
+      initialInv.quotes_1688 = [observedFactoryPrice(initialInv.quotes_1688[0], savedForm, dir, 'expensive-fac', 165)];
+      const lead = storeLead(store, id);
+      const profile = loadR59Profile();
+
+      // Simulate a sealed card from an earlier pass that already recorded gate4_history on a stale expensive quote
+      const staleEntryWithHistory = {
+        ...initialInv,
+        gate4_history: [
+          {
+            round: 1,
+            envelope: {
+              review_id: 'card-review-stale-round-1',
+              review: { subjects: [] },
+            },
+          },
+        ],
+      };
+      const journal = new SelectionRunJournal(store, 'recheck-b1', day, 1, join(dir, 'rep-recheck'));
+      journal.acquire({ limit: 1, stop: false, takeover: false, context: { profile } });
+      journal.progress(lead, 'sealed', { entry: staleEntryWithHistory, sourceDir: dir });
+      store.db.prepare("UPDATE selection_runs SET worker_token=NULL, status='paused' WHERE batch_id='recheck-b1'").run();
+      store.db.prepare("UPDATE reservoir_items SET status='parked_pending_pool' WHERE reservoir_id=?").run(lead.reservoir_id);
+      store.close();
+
+      // Owner queues `--recheck` via canonical CLI
+      const recheckCli = await runCliMem(['daily-batch', '--db', dbPath, '--recheck', lead.reservoir_id]);
+      assert.equal(recheckCli.code, 0, recheckCli.stderr);
+
+      // Re-open store and supply a cheaper replacement quote (¥45) in manifest.investigations
+      const resumedStore = openSelectionStore(dbPath);
+      try {
+        const replacementInv = investigation(resumedStore, dir, id);
+        replacementInv.quotes_1688 = [
+          observedFactoryPrice(replacementInv.quotes_1688[0], resumedStore.getCandidateForm(id), dir, 'cheaper-fac', 45),
+        ];
+        replacementInv.step5_receipts = deepReceipts(resumedStore.getCandidateForm(id));
+        const result = await runSelectionAgentLoop({
+          store: resumedStore,
+          profile,
+          batchId: 'recheck-b1',
+          reportDir: join(dir, 'rep-recheck'),
+          asOfDate: day,
+          limit: 1,
+          specBaseDir: dir,
+          receiptStoreDir: dir,
+          testHooks: { allowTestDoubleReceipt: true },
+          manifest: { investigations: { [lead.reservoir_id]: replacementInv } },
+          providers: {
+            step5: ({ form }) => deepReceipts(form),
+            review: ({ form, candidate }) =>
+              reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate }),
+          },
+        });
+        assert.equal(result.status, 'complete', JSON.stringify(result.checkpoint));
+        assert.equal(result.selection_ledger?.stock_delivered, 1);
+        const finalRow = resumedStore.db
+          .prepare('SELECT entry_json, gate4_delivered FROM selection_run_cards WHERE batch_id=? AND reservoir_id=?')
+          .get('recheck-b1', lead.reservoir_id);
+        assert.equal(finalRow.gate4_delivered, 1);
+        const persistedQuotes = JSON.parse(finalRow.entry_json).quotes_1688 ?? [];
+        assert.equal(persistedQuotes[0]?.unit_price_cny, 45, 'recheck must load replacement handoff entry rather than stale sealed entry_json');
+      } finally {
+        resumedStore.close();
+      }
+    } finally {
+      if (store.db.isOpen) store.close();
+    }
+  });
 });

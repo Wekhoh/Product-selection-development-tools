@@ -3492,7 +3492,7 @@ export function doesReviewPacketMatchDbFormSpec(packet, formRow) {
 
 /**
  * Optional Gate 4 closed-evidence hostile red-team review (`evidence-review-draft-v1`)
- * via subscription-backed local `Codex CLI` (inheriting `~/.codex/config.toml` when model/effort are omitted) or injected executor.
+ * via the subscription-backed local Codex CLI with explicit Gate-4 settings or an injected executor.
  * Degrades gracefully to `unavailable` when disabled/offline without mutating 21-item scores.
  */
 export async function runOptionalGate4EvidenceReview(packetInput, {

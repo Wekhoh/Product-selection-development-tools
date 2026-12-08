@@ -26,7 +26,7 @@ import { categoryReturnForLeaf } from './adapters/category-return.mjs';
 import { assertNoVisuallyExcludedScenarios, bindMarketFacts, observedScenarioRecipes, deriveSelectionReference, readSelectionEvidence, readSelectionWorkflowLine, selectionScenarioInputs, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { PASSED_1688_VISION_VERDICTS, factorySearchState } from './sourcing-factories.mjs';
 import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
-import { applyCardReview, createSelectionExecutors, dispatchMissingCardStep5, readCardStep5Receipts } from './selection-review.mjs';
+import { applyCardReview, createSelectionExecutors, dispatchMissingCardStep5, expectedRubricInputShas, isIncompleteRightsPrescreen, readCardStep5Receipts } from './selection-review.mjs';
 import { cardEconomicsSha256 } from './card-review-packet.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
@@ -112,19 +112,16 @@ function agreesWithSetCheckout(lines, attributes) {
   } catch { return false; }
 }
 
-function resolveFactoryPackage(quote, findings) {
+function resolveFactoryPackage(quote, findings, physicalSpec) {
   const isBareProductOnly = findings?.package_basis === 'bare_product_only' || findings?.pkg_source === 'bare_product_only';
   const structuredSidesMm = [findings?.pkg_length_mm, findings?.pkg_width_mm, findings?.pkg_height_mm];
   const hasStructuredSides = !isBareProductOnly && structuredSidesMm.every(mm => finite(mm) && mm > 0);
   const reportedDimensions = !isBareProductOnly ? findings?.package_dimensions_mm : null;
   const weightGrams = !isBareProductOnly ? (findings?.pkg_weight_g ?? findings?.package_weight_g) : null;
   const parts = reportedDimensions?.trim().split(/\s*[×x*]\s*/i) ?? [];
-  const parsedStringSidesCm = parts.map(part => Number(part.replace(/\s*(?:mm|毫米)$/i, '')) / 10);
-  const sidesCm = hasStructuredSides
-    ? structuredSidesMm.map(mm => mm / 10)
-    : parsedStringSidesCm;
-  const hasSides = sidesCm.length === 3 && sidesCm.every(side => finite(side) && side > 0);
-  const [length_cm, width_cm, height_cm] = sidesCm;
+  const sidesMm = hasStructuredSides ? structuredSidesMm : parts.map(part => Number(part.replace(/\s*(?:mm|毫米)$/i, '')));
+  const hasSides = sidesMm.length === 3 && sidesMm.every(side => finite(side) && side > 0);
+  const [length_cm, width_cm, height_cm] = sidesMm.map(mm => mm / 10);
   const measured = { ...(hasSides ? { length_cm, width_cm, height_cm } : {}),
     ...(weightGrams == null ? {} : { unit_weight_kg: weightGrams / 1000 }) };
   const rawTrimFeasibility = findings?.packaging_trim_feasibility ?? quote.packaging_trim_feasibility ??
@@ -144,27 +141,44 @@ function resolveFactoryPackage(quote, findings) {
     const val = findings?.[key] ?? quote[key] ?? quote.pkg?.[key] ?? quote.pkg_cm?.[key];
     return finite(val) && val > 0 ? val : null;
   };
-  const bareL = pickPosMm('bare_product_length_mm');
-  const bareW = pickPosMm('bare_product_width_mm');
-  const bareH = pickPosMm('bare_product_height_mm');
   const barePkg = quote.bare_product_pkg ?? quote.pkg?.bare_product_pkg ?? quote.pkg_cm?.bare_product_pkg ?? null;
-  const minClearanceMm = quote.min_box_wall_clearance_mm ?? quote.pkg?.min_box_wall_clearance_mm ?? quote.pkg_cm?.min_box_wall_clearance_mm;
+  const bareL = pickPosMm('bare_product_length_mm') ?? barePkg?.length_mm;
+  const bareW = pickPosMm('bare_product_width_mm') ?? barePkg?.width_mm;
+  const bareH = pickPosMm('bare_product_height_mm') ?? barePkg?.height_mm;
+  const minClearanceMm = findings?.min_box_wall_clearance_mm ?? quote.min_box_wall_clearance_mm ??
+    quote.pkg?.min_box_wall_clearance_mm ?? quote.pkg_cm?.min_box_wall_clearance_mm;
   const bareExtras = {
-    ...(bareL !== null ? { bare_product_length_mm: bareL } : {}),
-    ...(bareW !== null ? { bare_product_width_mm: bareW } : {}),
-    ...(bareH !== null ? { bare_product_height_mm: bareH } : {}),
+    ...(bareL > 0 ? { bare_product_length_mm: bareL } : {}),
+    ...(bareW > 0 ? { bare_product_width_mm: bareW } : {}),
+    ...(bareH > 0 ? { bare_product_height_mm: bareH } : {}),
     ...(barePkg ? { bare_product_pkg: barePkg } : {}),
     ...(finite(minClearanceMm) && minClearanceMm >= 0 ? { min_box_wall_clearance_mm: minClearanceMm } : {}),
     ...(normalizedTrimFeasibility !== undefined ? { packaging_trim_feasibility: normalizedTrimFeasibility } : {}),
   };
-  if (hasSides && weightGrams != null) {
-    return { pkg: { ...normalizePackageImperialAndMetric(measured).pkg, ...bareExtras }, pkg_confirmed_by_factory: true };
+  const completeMeasurement = hasSides && weightGrams != null;
+  const input = completeMeasurement ? measured : quote.pkg ?? quote.pkg_cm;
+  if (!input) return { pkg: null, pkg_confirmed_by_factory: false };
+  const { pkg, pkg_cm } = normalizePackageImperialAndMetric(input);
+  let enrichedPkg = { ...pkg, ...bareExtras };
+  const bareMm = [bareL, bareW, bareH];
+  const rigid = normalizedTrimFeasibility === 'infeasible_rigid_flush' || physicalSpec?.structure === 'rigid';
+  if (rigid && bareMm.every(mm => finite(mm) && mm > 0)) {
+    if (!completeMeasurement && (hasSides || weightGrams != null)) {
+      enrichedPkg = { ...normalizePackageImperialAndMetric({ ...pkg_cm, ...measured }).pkg, ...bareExtras };
+    }
+    const descending = (a, b) => b - a;
+    const reportedMm = hasSides ? [...sidesMm]
+      : ['length', 'width', 'height'].map(axis => input[axis + '_cm'] != null ? input[axis + '_cm'] * 10 : pkg[axis + '_in'] * 25.4);
+    reportedMm.sort(descending);
+    const clearance = bareExtras.min_box_wall_clearance_mm ?? 0;
+    const outerMm = bareMm.sort(descending).map((mm, i) => Math.max(mm + clearance, reportedMm[i]));
+    if (outerMm.some((mm, i) => mm > reportedMm[i])) {
+      const [length_in, width_in, height_in] = outerMm.map(mm => mm / 25.4);
+      return { pkg: { ...enrichedPkg, length_in, width_in, height_in },
+        pkg_confirmed_by_factory: false, package_clamped_to_bare_envelope: true, outer_dimensions_mm: outerMm };
+    }
   }
-
-  const draft = quote.pkg ?? quote.pkg_cm;
-  if (!draft) return { pkg: null, pkg_confirmed_by_factory: false };
-  const { pkg, pkg_cm } = normalizePackageImperialAndMetric(draft);
-  const enrichedPkg = Object.keys(bareExtras).length > 0 ? { ...pkg, ...bareExtras } : pkg;
+  if (completeMeasurement) return { pkg: enrichedPkg, pkg_confirmed_by_factory: true };
   if (quote.pkg_confirmed_by_factory !== true) return { pkg: enrichedPkg, pkg_confirmed_by_factory: false };
   const confirmed = normalizePackageImperialAndMetric({ ...pkg_cm, ...measured }).pkg;
   const sortedSides = box => [box.length_in, box.width_in, box.height_in].sort((a, b) => a - b);
@@ -182,7 +196,7 @@ function resolveFactoryPackage(quote, findings) {
  *  - Single-factory complete-kit check against `vision_inspection` (`VisionInspector1688`):
  *    unverified accessories or `mismatch` cannot be persisted as a verified 100-set complete kit (M6 #1).
  */
-export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.cwd(), form } = {}) {
+export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.cwd(), form, physicalSpec = rawQuote?.physical_spec } = {}) {
   assertPlainObject(rawQuote, '1688 quote input');
   const quoteId = String(rawQuote.quote_id ?? '').trim();
   const formId = String(rawQuote.form_id ?? '').trim();
@@ -335,7 +349,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     ...(settlementReadbackIssue ? { settlement_readback_issue: settlementReadbackIssue } : {}),
     sensitive_freebie_flags: resolvedFreebieFlags,
     ...(vis ? { vision_inspection: vis, vision_receipt_sha256: inspection.receipt_sha256 } : {}),
-    ...resolveFactoryPackage(rawQuote, vis?.dimension_weight_findings),
+    ...resolveFactoryPackage(rawQuote, vis?.dimension_weight_findings, physicalSpec),
     fx_cny_per_usd: rawQuote.fx_cny_per_usd,
     pack_multiple: rawQuote.pack_multiple ?? 1,
     moq_sets: rawQuote.moq_sets ?? orderUnits,
@@ -770,7 +784,7 @@ function applySavedCardResearch(candidate, entry, {
         throw new Error('Gate-4 当前证据包中仍有未核实的附图。');
       }
       candidate = applyCardReview(candidate, load(review), load(reviewPacket), attachmentShas,
-        { receiptStoreDir, testHooks }).candidate;
+        { receiptStoreDir, testHooks, profile, entry }).candidate;
     } catch (error) {
       if (error.code !== 'STALE_ECONOMICS_REVIEW') {
         error.step_id = 'Gate4';
@@ -783,6 +797,22 @@ function applySavedCardResearch(candidate, entry, {
     candidate.evidence_review = unavailableEvidenceReview(candidate.id, form.spec_sha256, 'stale_economics', '当前成本场景需重新复核。');
   }
   const decision = verifiedPreflight(candidate, profile);
+  if (deferReview && proof.main && proof.peers.selected.size && store?.getCardWorkflowReceipts) {
+    const staleCandidates = [
+      ...attachments.rubrics.filter(r => r.output?.status === 'unknown').map(r => r.task),
+      ...(isIncompleteRightsPrescreen(attachments.qualitative_inputs?.rights_prescreen) ? ['rights-prescreen'] : []),
+    ];
+    if (staleCandidates.length) {
+      const expectedShas = expectedRubricInputShas({ entry, form, candidate, profile, specBaseDir, store: receiptLedger });
+      const storedByTask = new Map(store.getCardWorkflowReceipts(form).map(row => [row.task, row]));
+      for (const task of staleCandidates) {
+        const stored = storedByTask.get(task);
+        if (stored && !packets?.[task] && expectedShas.has(task) && stored.input_sha256 !== expectedShas.get(task) && !missing.includes(task)) {
+          missing.push(task);
+        }
+      }
+    }
+  }
   const calibration = store.getCalibrationTrackingForForm(candidate.id, form.spec_version);
   const ownerCrossing = decision.stop_reason === 'crossing_30pct_interval' && candidate.selection_hold !== 'pending_evidence' &&
     calibration?.owner_decision_source === 'owner_confirmed' && ['keep', 'sample_check'].includes(calibration.owner_decision);
@@ -897,7 +927,7 @@ export function prepareLiveBatch({
       }
     }
     const proof = readSelectionEvidence(entry, savedForm, specBaseDir, cardDay, registered, receiptLedger, {
-      payloads, observationWindow: spec.batch_started_at && spec.batch_completed_at ? observationWindow : null,
+      payloads, observationWindow: spec.batch_started_at ? observationWindow : null,
     });
     if (readGate4FeeAmendments) proof.feeAmendments = readGate4FeeAmendments(savedForm);
     if (proof.public_design_patents.length) cand.public_design_patents = proof.public_design_patents;
@@ -982,7 +1012,7 @@ export function prepareLiveBatch({
         ...q,
         form_id: savedForm.form_id,
         expected_components: parsedSavedComp,
-      }, { baseDir: specBaseDir, form: savedForm }));
+      }, { baseDir: specBaseDir, form: savedForm, physicalSpec: entry.physical_spec ?? entry.form?.physical_spec }));
     if (normalizedQuotes.length > 0) {
       store.recordSourcingQuotesBatch1688(normalizedQuotes.map(q => ({ ...q, spec_version: savedForm.spec_version })), { reconcile: true });
     }
@@ -1016,8 +1046,8 @@ export function prepareLiveBatch({
     delete entry.evergreen_2027;
     delete entry.paired_seasonal;
     const scenarios = observedScenarioRecipes(proof, quotesForSpec, cand)
-      .map(recipe => selectionScenarioInputs(recipe, cand, proof, quotesForSpec))
-      .filter(Boolean).map(inp => {
+      .flatMap(recipe => selectionScenarioInputs(recipe, cand, proof, quotesForSpec))
+      .map(inp => {
         const built = buildCanonicalEvergreenScenario2027(inp);
         if (inp.wood_or_magnet_status === 'unknown') {
           const withSurcharge = buildCanonicalEvergreenScenario2027({ ...inp, is_wood_or_magnetic: true });

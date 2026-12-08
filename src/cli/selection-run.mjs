@@ -117,7 +117,11 @@ export async function withSelectionWorkflowHooks(values, { store, dbPath, assert
   const ledger = openOpenAiBudgetLedger(store, testHooks?.testLedgerOptions);
   try {
     const client = new OpenAiClient({ ...testHooks?.openAiClientOptions, ledger, credentialFile: resolve(values['credential-file']) });
-    return await execute({ workflow: { enabled: true, client, policy: { accountScope: values['account-scope'] } },
+    const policy = {
+      accountScope: values['account-scope'],
+      ...(values.background === false ? { background: false } : {}),
+    };
+    return await execute({ workflow: { enabled: true, client, policy },
       gate4: gate4Hook });
   } finally { ledger.close(); }
 }
@@ -151,7 +155,8 @@ export async function executeSelectionRun(command, values, { store, dbPath, defa
     gate4: Boolean(values.gate4 && !frozen && !prior?.delivery_json),
   },
     { store, dbPath, assertLiveBudgetPath, testHooks }, hooks =>
-    runSelectionAgentLoop({ store, dbPath, profile, manifest, batchId, specBaseDir: inputPath ? dirname(inputPath) : process.cwd(),
+    runSelectionAgentLoop({ store, dbPath, profile, manifest, batchId,
+      ...(inputPath ? { specBaseDir: dirname(inputPath) } : {}),
       asOfDate: values['as-of'] ?? manifest.as_of_date, reportDir: values['report-dir'], stopRequested: values.stop,
       takeover: command === 'resume' && (values.run || values['reconcile-crashed']), limit: values.limit == null ? undefined : Number(values.limit),
       maxWaves: values['max-waves'] == null ? undefined : Number(values['max-waves']),

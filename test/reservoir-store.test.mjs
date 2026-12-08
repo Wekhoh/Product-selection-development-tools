@@ -609,3 +609,57 @@ test('Slice 3 store invariants: live readOnly sees --stop immediately, V2 candid
     }
   });
 });
+
+test('requestReservoirRecheck reopens a parked_pending_pool card for same-batch reclaim and clears stale sealed disposition on investigate', async () => {
+  const { SelectionRunJournal } = await import('../src/selection-loop-journal.mjs');
+  const store = openSelectionStore(':memory:');
+  try {
+    const rawForm = formInput('syn-pending-recheck');
+    const form = store.upsertCandidateForm(rawForm).form;
+    const item = store.reservoir.upsertReservoirItem(lead(form.form_id, { form_id: form.form_id }));
+    const journal = new SelectionRunJournal(store, 'batch-pending-recheck', '2026-12-07', 2, 'unused-report');
+    journal.acquire({ limit: 2, context: { profile: { revision: 59 } } });
+
+    const claim1 = journal.nextClaim(new Set());
+    assert.equal(claim1?.reservoir_id, item.reservoir_id);
+    store.reservoir.expandInvestigatedLead(claim1, [{ form: rawForm, card_as_of_date: '2026-12-07' }]);
+    journal.finishCard({
+      claim: claim1,
+      form,
+      review: null,
+      score: {
+        effective_disposition: 'pending_evidence',
+        qualification: { mode: 'pending_evidence', counts_toward_target: false },
+      },
+      gate: {},
+      prepared: {
+        boundBatch: { candidates: [{ id: form.form_id }] },
+        storedNotesByFormId: new Map(),
+        reviewFilesByCandidateId: new Map(),
+        storedPackagingShortlist: [],
+        verifiedRawAsinCount: 1,
+      },
+      duplicate: false,
+    });
+
+    const parked = store.db.prepare('SELECT status, claim_batch_id FROM reservoir_items WHERE reservoir_id=?').get(item.reservoir_id);
+    assert.equal(parked.status, 'parked_pending_pool');
+    assert.equal(parked.claim_batch_id, 'batch-pending-recheck');
+    assert.equal(journal.nextClaim(new Set()), null);
+
+    const reopened = store.reservoir.requestReservoirRecheck(item.reservoir_id);
+    assert.equal(reopened.status, 'queued');
+    assert.equal(reopened.claim_batch_id, null);
+    assert.equal(reopened.manual_recheck_requested, 1);
+
+    const claim2 = journal.nextClaim(new Set());
+    assert.equal(claim2?.reservoir_id, item.reservoir_id);
+    const activeRow = journal.card(claim2);
+    assert.equal(activeRow.next_action, 'investigate');
+    assert.equal(activeRow.disposition, null);
+    assert.equal(activeRow.decision_json, null);
+    assert.equal(activeRow.gate4_delivered, 0);
+  } finally {
+    store.close();
+  }
+});

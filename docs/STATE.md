@@ -1,10 +1,16 @@
 # Project state
 
-Updated: 2026-12-07. Single maintained task and recovery record. Active business rules and permanent Non-Goals live in [SPEC.md](SPEC.md) and [docs/adr/](adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md); module boundaries live in [ARCHITECTURE.md](ARCHITECTURE.md); day-to-day commands live in [RUNBOOK.md](RUNBOOK.md); causal background lives in [CONTEXT-ROUTER.md](CONTEXT-ROUTER.md). Pre-compaction snapshots (`.local/state/STATE-before-v2-upgrade-20261203.md`, `.local/state/STATE-before-r57-closure-20261118.md`, `.local/state/STATE-before-agent-handoff-20261117.md`, `.local/state/STATE-before-resumed-flow-20261116.md`) stay in git-ignored `.local/state/`.
+Updated: 2026-12-09. Single maintained task and recovery record. Active business rules and permanent Non-Goals live in [SPEC.md](SPEC.md) and [docs/adr/](adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md); module boundaries live in [ARCHITECTURE.md](ARCHITECTURE.md); day-to-day commands live in [RUNBOOK.md](RUNBOOK.md); causal background lives in [CONTEXT-ROUTER.md](CONTEXT-ROUTER.md). Pre-compaction snapshots (`.local/state/STATE-before-v2-upgrade-20261203.md`, `.local/state/STATE-before-r57-closure-20261118.md`, `.local/state/STATE-before-agent-handoff-20261117.md`, `.local/state/STATE-before-resumed-flow-20261116.md`) stay in git-ignored `.local/state/`.
 
 > **Private state & live SQLite recovery:** Live candidate queue, in-flight cards, and spend status live in `.local/state/selection.sqlite` (inspect instantly via `node src/phase2-cli.mjs status --db .local/state/selection.sqlite`); concise standing habits and active card notes live in `.local/state/OWNER-OPERATING-NOTES.md` and `.local/state/CANDIDATE-PROGRESS.md`.
 
-## Current assignment and status (`feat/gpt62-autonomous-7tasks-finish` from `main` `8cebfb6`)
+## Current assignment and status
+
+**December 9, V3 Step 1** (`refactor/v3-streamlined-architecture-and-slimming`). Gate-4 uses the read-only subscription CLI with user configuration disabled, a 500 ms Windows pipe drain and a 15-minute default timeout. It seals an unchanged unresolved finding after one review and retains the signed history when costs change. A carton-only finding becomes a sample measurement item when all primary prices clear the existing margin floor across the factory envelope and reference cartons.
+
+All 227 targeted checks and all 771 offline tests passed in an isolated checkout. The archived vision receipt reproduced the corrected carton dimensions. Rebuilding the archived handoff in memory did not establish live price coverage or finalist calibration. The live SQLite ledger was never opened. The owner retains diff review, live margin verification and commit.
+
+## December 7 assignment (`feat/gpt62-autonomous-7tasks-finish` from `main` `8cebfb6`)
 
 **December 6 two-stage upgrade and owner-approved final review closeout**
 - **Stage A (`52dc787`) — Deterministic property tests, local speedups & owner-approved `桶 A` ①–④ closure:**

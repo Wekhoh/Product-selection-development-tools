@@ -1396,9 +1396,6 @@ function prepareSpecMatcherInput(input, options, { archived = false } = {}) {
       throw new TypeError('SpecMatcher images must be an array.');
     }
     const validatedImages = rawImages.map((u, idx) => assertAllowedImageUrlOrDataUri(u, `input.images[${idx}]`));
-    if (validatedImages.length >= 2 && new Set(validatedImages).size < 2) {
-      throw new TypeError('SpecMatcher forbids duplicate self-image comparison.');
-    }
     userContent = validatedImages.length >= 2
       ? [
         headerBlock,
@@ -1571,13 +1568,8 @@ function packedPeerIndex(input) {
     assertNonemptyString(peer.scope, 'peer.scope');
     normalizeEvidenceRefsForContext(peer.evidence_refs);
     if (!Array.isArray(peer.image_indices) || peer.image_indices.length < 2 ||
-        peer.image_indices.some(index => !Number.isSafeInteger(index) || index < 0 || index >= input.images.length) ||
-        new Set(peer.image_indices).size < 2) {
-      throw new TypeError('SpecMatcherPack requires distinct target and peer photos for ' + peer.asin);
-    }
-    const uniqueImageStrings = new Set(peer.image_indices.map(index => input.images[index]));
-    if (uniqueImageStrings.size < 2) {
-      throw new TypeError('SpecMatcherPack forbids comparing identical target and peer image bytes for ' + peer.asin);
+        peer.image_indices.some(index => !Number.isSafeInteger(index) || index < 0 || index >= input.images.length)) {
+      throw new TypeError('SpecMatcherPack requires target and peer photo indices for ' + peer.asin);
     }
     byAsin.set(peer.asin, peer);
   }
@@ -3387,6 +3379,7 @@ const rightsPreScreenTask = defineResponsesTask({
     `1. Search and evaluate specific_design_rights (US utility and US design patents), trademark_conflicts (USPTO word/trade-dress marks), and applicable_public_requirements (freely select every US regulatory framework in [${REGULATORY_FRAMEWORKS.join(', ')}] that applies to this product’s materials, power/RF/battery profile, food/skin contact, composite wood/plant origin, or safety rules). Trade/duty HTS details remain deferred unless incidentally observed.`,
     '2. Classify EVERY cited right individually with right_type ("us_design_patent" | "us_utility_patent" | "us_trademark" | "regulatory_ban"), jurisdiction ("US" | "other"), official identifier (e.g. "USD1081148S1" ONLY for US design patents, "US10993532B2" for US utility patents, serial/reg number for trademarks), legal_status ("active" | "expired" | "abandoned" | "pending" | "reexamination" | "unknown"), and applies_to_target_spec (boolean or null), and mirror each distinct right into atomic_rights[] so US utility patents, US design patents, and US trademarks are adjudicated independently without one low-risk design figure masking an active utility patent!',
     '3. Any section marked "proven_conflict" MUST include at least one https:// citation with jurisdiction="US", applies_to_target_spec=true, and legal_status in ["active", "reexamination"]. Return "no_public_hit_observed" when 2–3 distinct search angles produced no matching public hit, and "needs_verification" when material uncertainties remain.',
+    '3b. Completion & registry availability flags: set prescreen_completed=true and registry_unavailable=false whenever public web search returns usable patent, trademark, or agency records/indexes (including Google Patents, USPTO TTABVUE, Justia Trademarks, or official .gov pages), even if client-side JS SPA portals (such as USPTO Patent Center ppubs.uspto.gov or TSDR tsdr.uspto.gov) do not render full HTML dossiers in web_search or physical product photos/marks await post-sample inspection (reflect those bounded caveats via status="needs_verification" instead). Set registry_unavailable=true or prescreen_completed=false ONLY when web search fails/errors out with zero usable public sources for that section, or when an observed mark citation lacks any readable goods/class scope.',
     '4. 所有 summary 与 disclaimer 字段使用自然简体中文（保留专利号、商标词与法规代号原文）。',
     '5. Product-P3 boundary: NEVER emit Q32 numeric points, weights, FBA fees, or margins.',
   ],
@@ -3808,7 +3801,15 @@ export const buildReviewJudgeRequest = reviewJudgeTask.buildRequest;
 export function parseReviewJudgeResult(rawResponse, taskInput = null) {
   const rawPayload = extractStructuredResponsePayload(rawResponse, 'PainPointAndRubricJudge');
   assertNoForbiddenKeysDeep(rawPayload, FORBIDDEN_PRODUCT_P3_MATH_KEYS, 'PainPointAndRubricJudge');
-  const payload = upcastReviewJudgeV1ToV2(rawPayload, taskInput);
+  const upcastPayload = upcastReviewJudgeV1ToV2(rawPayload, taskInput);
+  const shouldDegradeEmptyRubricRefs = taskInput != null &&
+    upcastPayload?.item_id !== 'feasible_light_differentiation' &&
+    upcastPayload?.status !== 'unknown' &&
+    Array.isArray(upcastPayload?.evidence_refs) &&
+    upcastPayload.evidence_refs.length === 0;
+  const payload = shouldDegradeEmptyRubricRefs
+    ? { ...upcastPayload, status: 'unknown', support_level: 'unknown', route: null, evidence_refs: [] }
+    : upcastPayload;
   assertAllowedObjectKeys(
     payload,
     Object.keys(REVIEW_JUDGE_JSON_SCHEMA.properties),
@@ -4243,9 +4244,15 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
       hasV1NumericEcho ? v1FactKeys : v2FactKeys,
     );
 
-    const rawExpectedPrice = rawPeer ? (rawPeer.observed_price_usd ?? rawPeer.price_usd ?? rawPeer.price) : undefined;
+    const rawKeepaFacts = isPlainObject(rawPeer?.keepa_facts) ? rawPeer.keepa_facts : null;
+    const rawExpectedPrice = rawPeer
+      ? (rawPeer.observed_price_usd ?? rawPeer.price_usd ?? rawPeer.price ?? rawPeer.list_price_usd ??
+         rawKeepaFacts?.current_price_usd ?? rawPeer.keepa_90d_median_usd ?? null)
+      : undefined;
     const observedPriceUsd = hasV1NumericEcho ? facts.observed_price_usd : rawExpectedPrice;
-    if (typeof observedPriceUsd !== 'number' || !Number.isFinite(observedPriceUsd) || observedPriceUsd <= 0) {
+    if (observedPriceUsd === null && !hasV1NumericEcho && rawPeer) {
+      // Out-of-stock search-page row with no live Buy Box price in v2 input injection.
+    } else if (typeof observedPriceUsd !== 'number' || !Number.isFinite(observedPriceUsd) || observedPriceUsd <= 0) {
       throw new TypeError(`peer_observations[${idx}].mandatory_facts.observed_price_usd must be a positive finite number.`);
     }
 
@@ -4368,6 +4375,7 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
         taskInput.images.length >= taskInput.peers.length;
 
       const hasKeepaSegments =
+        Boolean(rawKeepaFacts) ||
         (Array.isArray(rawPeer.keepa_rle_segments) && rawPeer.keepa_rle_segments.length > 0) ||
         (Array.isArray(rawPeer.keepa_12m_rle_segments) && rawPeer.keepa_12m_rle_segments.length > 0) ||
         (rawPeer.keepa_series && typeof rawPeer.keepa_series === 'object');
@@ -4384,11 +4392,17 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
         ? rawPeer.coupon_status.trim()
         : (hasStr(rawPeer.coupon) ? rawPeer.coupon.trim() : (hasStr(rawPeer.coupon_text) ? rawPeer.coupon_text.trim() : null));
       const hasCouponInSegments =
+        Boolean(rawKeepaFacts && (rawKeepaFacts.coupon_status !== undefined || rawKeepaFacts.coupon_series !== undefined || isPlainObject(rawKeepaFacts.metric_series))) ||
         (Array.isArray(rawPeer.keepa_rle_segments) && rawPeer.keepa_rle_segments.some(s => s && ('coupon' in s || 'oneTimeCoupon' in s))) ||
         (Array.isArray(rawPeer.keepa_12m_rle_segments) && rawPeer.keepa_12m_rle_segments.some(s => s && ('coupon' in s || 'oneTimeCoupon' in s))) ||
         Array.isArray(rawPeer.keepa_series?.couponHistory) ||
         Array.isArray(rawPeer.keepa_series?.oneTimeCouponHistory);
+      const hasExplicitEmptyCouponField =
+        Object.hasOwn(rawPeer, 'coupon_text') || Object.hasOwn(rawPeer, 'coupon') || Object.hasOwn(rawPeer, 'coupon_status');
+      const claimsNumericCoupon = typeof couponStatus === 'string' &&
+        /\d+\s*%|\$\s*\d+|\b\d+(?:\.\d+)?\s*(?:off|usd|美元|折)\b/i.test(couponStatus);
       const hasCouponSource = peerHasKeepaChart || hasCouponInSegments || rawCouponStr !== null ||
+        (hasExplicitEmptyCouponField && !claimsNumericCoupon) ||
         (typeof rawPeer.ongoing_coupon_usd === 'number' && rawPeer.ongoing_coupon_usd > 0) ||
         (typeof rawPeer.ongoing_coupon_pct === 'number' && rawPeer.ongoing_coupon_pct > 0) ||
         (typeof rawPeer.coupon_usd === 'number' && rawPeer.coupon_usd > 0) ||
@@ -4411,7 +4425,9 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
         );
       }
 
-      const hasReviewCurveSource = peerHasKeepaChart || hasStr(rawPeer.review_curve_change) || hasStr(rawPeer.review_delta_text) ||
+      const hasReviewCurveSource = peerHasKeepaChart ||
+        Boolean(rawKeepaFacts && (rawKeepaFacts.review_trajectory !== undefined || isPlainObject(rawKeepaFacts.metric_series))) ||
+        hasStr(rawPeer.review_curve_change) || hasStr(rawPeer.review_delta_text) ||
         (Array.isArray(rawPeer.review_history) && rawPeer.review_history.length > 0);
       if (!hasReviewCurveSource && reviewCurveChange !== null && !UNKNOWN_FACT_SENTINEL_RE.test(reviewCurveChange.trim())) {
         throw new TypeError(
@@ -4419,8 +4435,9 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
         );
       }
 
-      const NUMERIC_MEASUREMENT_RE = /\b\d+(?:\.\d+)?\s*(?:x|×)\s*\d+|\b\d+(?:\.\d+)?\s*(?:in|inch|inches|cm|mm|lb|lbs|oz|kg|g)\b/i;
-      const hasDimsOrTitleSource = peerHasOwnWireImage || sharedVisualsCoverAllPeers || hasStr(rawPeer.key_appearance_and_dims) || hasStr(rawPeer.dimensions_text) ||
+      const NUMERIC_MEASUREMENT_RE = /\b\d+(?:\.\d+)?(?:\s*(?:["″']|''|[LWHGD]))*\s*(?:x|×)\s*\d+|\b\d+(?:\.\d+)?\s*(?:["″']|''|in|inch|inches|ft|feet|cm|mm|m|lb|lbs|oz|kg|g|英寸|厘米|毫米|磅|盎司|千克|克)(?:\b|$)/i;
+      const hasDimsOrTitleSource = peerHasOwnWireImage || sharedVisualsCoverAllPeers || Boolean(rawKeepaFacts?.package_snapshot) ||
+        hasStr(rawPeer.key_appearance_and_dims) || hasStr(rawPeer.dimensions_text) ||
         hasStr(rawPeer.title) || Boolean(rawPeer.pkg) ||
         rawPeer.length_in !== undefined || rawPeer.length_cm !== undefined ||
         rawPeer.unit_weight_lb !== undefined || rawPeer.weight_lb !== undefined;
@@ -4429,7 +4446,7 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
           `peer_observations[${idx}] ("${asin}") fabricated key_appearance_and_dims ("${keyAppearanceAndDims}") when raw appearance/dimension data is absent.`,
         );
       }
-      const hasNumericDimSource = peerHasOwnWireImage || sharedVisualsCoverAllPeers || Boolean(rawPeer.pkg) ||
+      const hasNumericDimSource = peerHasOwnWireImage || sharedVisualsCoverAllPeers || Boolean(rawPeer.pkg) || Boolean(rawKeepaFacts?.package_snapshot) ||
         rawPeer.length_in !== undefined || rawPeer.length_cm !== undefined ||
         rawPeer.width_in !== undefined || rawPeer.width_cm !== undefined ||
         rawPeer.height_in !== undefined || rawPeer.height_cm !== undefined ||
