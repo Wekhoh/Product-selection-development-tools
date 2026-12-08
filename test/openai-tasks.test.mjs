@@ -5,15 +5,14 @@ import { EventEmitter } from 'node:events';
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { crc32 } from 'node:zlib';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
@@ -21,13 +20,7 @@ import { assertNoRawPii, containsSecretToken, detectRawPii, sanitizeDiagnosticTe
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
 import { replayBatchIntoStore } from '../src/history-import.mjs';
 import { resolveStage1QualitativeJudgments } from '../src/raw-ingest.mjs';
-import {
-  attachCandidateEvidenceReview,
-  doesReviewPacketMatchDbFormSpec,
-  runOptionalGate4EvidenceReview,
-  runPhase2Batch,
-} from '../src/pipeline.mjs';
-import { estimateGate1A2027 } from '../src/fba-calculator.mjs';
+import { attachCandidateEvidenceReview, doesReviewPacketMatchDbFormSpec } from '../src/pipeline.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
 import { renderReport } from '../src/report.mjs';
 import {
@@ -56,17 +49,13 @@ import {
   RIGHTS_PRESCREEN_JSON_SCHEMA,
   SOCIAL_BRIDGE_JSON_SCHEMA,
   SPEC_MATCHER_JSON_SCHEMA,
-  VISION_1688_INSPECT_JSON_SCHEMA,
-  VISUAL_CLUSTER_CHOICES,
   WORKFLOW_RESPONSES_TASKS,
-  build1688SearchRankingDecisionsRequests,
   buildArchived1688SearchRankingDecisionsRequests,
   build1688VisionInspectRequest,
   buildArchivedStage1DecisionsRequests,
   buildMarketObservationRequest,
   buildReviewJudgeRequest,
   buildRightsPreScreenRequest,
-  buildSocialBridgeRequest,
   buildSpecMatcherRequest,
   buildStage1DecisionsRequests,
   buildWorkflowTaskRequest,
@@ -86,7 +75,6 @@ import {
   resolveRelevantRegulatoryFrameworks,
 } from '../src/openai/workflow-tasks.mjs';
 import {
-  DEFAULT_R59_UI_READBACK,
   loadR59Profile,
   loadSyntheticBatch,
   runCliMem,
@@ -3459,112 +3447,6 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
   const r59Profile = loadR59Profile();
   const synthBatch = loadSyntheticBatch();
 
-  // 1) Pre-score Terra rights_prescreen hook executes BEFORE scoreBatch so proven patent conflict vetoes card!
-  const candPreTerra = structuredClone(synthBatch.candidates[0]);
-  const formIdPre = candPreTerra.id;
-  const primScen = candPreTerra.economics.scenarios[0];
-  const pricePre = primScen.cost_ledger.price_usd;
-  const fxPre = 7.0;
-  const procUsd = primScen.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd;
-  const domUsd = primScen.cost_ledger.lines.find(l => l.id === 'domestic_freight').amount_usd;
-  const hhUsd = primScen.cost_ledger.lines.find(l => l.id === 'headhaul').amount_usd;
-  const unitGoodsPre = Math.round(procUsd * fxPre * 10000) / 10000;
-  const totalDomPre = Math.round(domUsd * fxPre * 100 * 100) / 100;
-  const salesWinPre = { from: '2027-02-01', through: '2027-10-14' };
-  const storageWinPre = { from: '2027-02-01', through: '2027-09-30' };
-  const inboundWinPre = { from: '2027-01-15', through: '2027-10-14' };
-  const g1aSpecPre = {
-    id: primScen.id,
-    pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
-    price_usd: pricePre, fx_cny_per_usd: fxPre, refund_fraction: 0.02, physical_return_fraction: 0.02,
-    fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-    headhaul_usd: hhUsd, collection_rate: 0.006,
-    sales_window: salesWinPre, storage_window: storageWinPre, inbound_window: inboundWinPre,
-    is_apparel: false, is_dangerous_goods: false, is_sipp: false,
-  };
-  const estPre = estimateGate1A2027(g1aSpecPre);
-  const store = openSelectionStore(':memory:');
-  try {
-    const validRightsConflict = {
-      schema_version: 1,
-      contract: 'RightsAndCompliancePreScreener',
-      specific_design_rights: {
-        status: 'proven_conflict',
-        summary: 'Matched active ornamental design patent on identical housing.',
-        citations: [{ title: 'USPTO Design Patent', url: 'https://ppubs.uspto.gov/pubwebapp/', identifier: 'USD1000001S1', applies_to_target_spec: true, legal_status: 'active' }],
-      },
-      trademark_conflicts: { status: 'no_public_hit_observed', summary: 'Checked.', citations: [] },
-      applicable_public_requirements: { status: 'no_public_hit_observed', frameworks_checked: ['CPSC'], summary: 'Checked.', citations: [] },
-      trade_duty_alerts: { status: 'unknown', summary: 'Deferred.', citations: [] },
-      disclaimer: 'Initial public pre-screen only; this is not final legal clearance or legal advice.',
-    };
-    const batchRes = await runPhase2Batch(store, {
-      profile: r59Profile,
-      as_of_date: '2026-11-24',
-      openai_hooks: {
-        rights_prescreen: {
-          enabled: true,
-          responseExecutor: async () => ({
-            status: 'completed', usable: true, content_status: 'usable',
-            attempt_id: 'att-pre-terra-1', output_text: JSON.stringify(validRightsConflict),
-          }),
-        },
-      },
-      items: [{
-        form: { form_id: formIdPre, label: candPreTerra.label, buyer_task: 'Organize desktop items', saleable_set_composition: { components: [{ component_id: 'main', qty_per_saleable_set: 1 }] } },
-        leads: [{ lead_id: 'lead-pre-terra-1', source_channel: 'reddit', source_ref: 'https://example.com/r/synth/1', phrase_or_title: 'desktop organizer', observed_at: '2026-11-24', disposition: 'product' }],
-        gate1a_scenarios: [g1aSpecPre],
-        sourcing_executor: async () => ({
-          status: 'quoted',
-          quote: {
-            quote_id: 'q-pre-terra-1', factory_id: 'fac-pre-1', observed_at: '2026-11-24',
-            redacted_destination: '广东深圳', raw_readback_ref: 'ref-pre-1',
-            goods_first_order_promotion: false, freight_first_order_promotion: false,
-            ui_readback: DEFAULT_R59_UI_READBACK,
-            sku_lines: [{ offer_id: 'off-1', sku_id: 'main', component_id: 'main', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: unitGoodsPre, regular_goods_promo_false: true }],
-            goods_cny_total: Math.round(unitGoodsPre * 100 * 100) / 100,
-            domestic_freight_cny_total: totalDomPre,
-          },
-        }),
-        early_screen_builder: () => ([{
-          profile_revision: 59, id: primScen.id, saleable_unit: '1 complete set',
-          price_usd: pricePre, fx_cny_per_usd: fxPre, order_units: 100,
-          goods_cny_per_unit: unitGoodsPre, domestic_freight_cny_per_unit: totalDomPre / 100,
-          first_order_promotion: false, goods_first_order_promotion: false,
-          headhaul: { usd_per_unit: hhUsd, bond_included: true },
-          refund_fraction: 0.02, physical_return_fraction: 0.02, return_threshold: 0.081, returns_processing_usd: 0,
-          is_apparel_or_shoes: false,
-          referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-          fulfillment_usd: estPre.components.fulfillment.total_usd,
-          placement_usd: estPre.components.placement.selected_usd,
-          storage: { cubic_feet_per_unit: (10 * 6 * 2) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-          operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-          fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pack-1', sales: salesWinPre, storage: storageWinPre, inbound: inboundWinPre },
-          collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-        }]),
-        rights_prescreen_input: { form_id: formIdPre, label: candPreTerra.label, buyer_task: 'Organize desktop items' },
-        deep_research_executor: async () => {
-          const aligned = structuredClone(candPreTerra);
-          const led = aligned.economics.scenarios[0].cost_ledger;
-          led.fee_context.sales = salesWinPre;
-          led.fee_context.storage = storageWinPre;
-          led.fee_context.inbound = inboundWinPre;
-          for (const l of led.lines) {
-            if (l.id === 'procurement' || l.id === 'domestic_freight') { l.fx_cny_per_usd = fxPre; l.order_units = 100; }
-            if (l.id === 'fulfillment') l.amount_usd = estPre.components.fulfillment.total_usd;
-            if (l.id === 'placement' || l.id === 'inbound_placement') l.amount_usd = estPre.components.placement.selected_usd;
-            if (l.id === 'storage') l.amount_usd = Math.max(l.amount_usd, estPre.components.storage.per_unit_usd);
-          }
-          return { batch: { ...structuredClone(synthBatch), profile_revision: 59, candidates: [aligned] } };
-        },
-      }],
-    });
-    assert.equal(batchRes.evaluations[0].queue_bucket, 'pending', 'A cited active design still needs the signed official-figure and product comparison.');
-  } finally {
-    store.close();
-  }
-
   // 2) Luna adult footwear split & rights citations / #17 / MarketObservationJudge guards
   const lunaReqs = buildStage1DecisionsRequests({
     candidates: [{ candidate_id: 'ADULT-SHOE-1', title: "Men's Leather Chelsea Boots Size 10", department: 'Clothing, Shoes & Jewelry', price_usd: 69.99 }],
@@ -3769,39 +3651,6 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
     assert.equal(String(savedRec.stderr_scrubbed).includes(marker), false, 'JSON refresh_token in stderr_scrubbed is scrubbed');
     assert.equal(containsSecretToken(JSON.stringify({ refresh_token: marker })), true);
     assert.equal(sanitizeDiagnosticText(JSON.stringify({ refresh_token: marker })).includes(marker), false);
-
-    // Gate-4 omitted model inheritance
-    let gate4Args = null;
-    const pktInherit = {
-      schema_version: 'evidence-review-draft-v1',
-      review_id: 'rev-inherit-01',
-      execution_policy_ref: 'local-policy-only',
-      candidate: { subject_id: synthBatch.candidates[0].id, intended_use: 'Store tools', saleable_spec: { pcs: 2, material: 'steel' }, unknown_fields: [] },
-      subjects: [{ subject_id: 'box', spec: { pcs: 2 } }],
-      criteria: { criteria_version: '1.0', rules: [{ criterion_id: 'fit', description: 'Fit', required: true }] },
-      questions: [{ question_id: 'q1', question: 'Fit?', subject_ids: ['box'], criterion_ids: ['fit'] }],
-      evidence: [{ evidence_id: 'e1', subject_ids: ['box'], summary: 'Catalog control.', kind: 'fact', source_ref: 'r1', observed_at: '2026-11-24', window: '30d', grain: 'sku', units: 'pc', limitations: null }],
-    };
-    const frozenInh = freezeEvidenceReviewPacket(pktInherit);
-    const recDirInh = join(dir, 'inh-receipts');
-    const g4Out = await runOptionalGate4EvidenceReview(pktInherit, {
-      enabled: true, testMode: true, receiptDir: recDirInh,
-      candidateId: synthBatch.candidates[0].id, candidateQualification: { counts_toward_target: true },
-      mockExecutor: async ({ args, outputFilePath }) => {
-        gate4Args = args;
-        writeFileSync(outputFilePath, JSON.stringify({
-          schema_version: frozenInh.schema_version, review_id: frozenInh.review_id, packet_sha256: frozenInh.packet_sha256,
-          subjects: [{ subject_id: 'box', disposition: 'included', finding_kind: 'none', criterion_ids: ['fit'], evidence_ids: ['e1'], reason: 'Clean.' }],
-          answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation: 'Clean.' }],
-          contradictions: [], gaps: [], conclusion: 'Verified.',
-        }), 'utf8');
-        return { exitCode: 0 };
-      },
-    });
-    assertGate4Launch(gate4Args);
-    assert.equal(gate4Args.includes('model_reasoning_effort="max"'), true);
-    assert.equal(g4Out.model, 'gpt-6.2-astra');
-    assert.equal(verifySavedCodexReceipt(g4Out, { receiptStoreDir: recDirInh, allowTestDouble: true }).model, 'gpt-6.2-astra');
 
     // M4: Historical 1-piece replay & stale packet skip
     const dbPath = join(dir, 'm4.sqlite');
@@ -4256,17 +4105,6 @@ test('Unshackled Codex runner, stale-spec amber badge, Gate-4 skip, CODEX_API_KE
     });
     assert.match(htmlStale, /已复核 · 基于旧版参数复核/);
 
-    const nonQualSkip = await runOptionalGate4EvidenceReview(
-      { review_id: 'rev-skip-nonqual', execution_policy_ref: 'local-authorized-policy' },
-      {
-        enabled: true,
-        candidateQualification: { counts_toward_target: false },
-        testMode: true,
-        mockExecutor: async () => { throw new Error('Must NOT run Gate-4 on non-qualifying card'); },
-      },
-    );
-    assert.equal(nonQualSkip.status, 'skipped_non_qualifying');
-    assert.equal(nonQualSkip.execution_status, 'not_submitted');
 
     const promptPreview = buildEvidenceReviewPrompt(
       freezeEvidenceReviewPacket({

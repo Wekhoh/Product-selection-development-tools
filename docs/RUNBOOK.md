@@ -43,6 +43,9 @@ node src/phase2-cli.mjs single-product --db .local/state/selection.sqlite --inpu
 node src/phase2-cli.mjs daily-batch --db .local/state/selection.sqlite --recheck <reservoir-id>
 node src/phase2-cli.mjs selection-agent-loop --db .local/state/selection.sqlite --batch-id <batch-id> --report-dir .local/trials/<run>/report --rescan
 
+# Preview the stored queue without recording a presentation
+node src/phase2-cli.mjs daily-batch --db .local/state/selection.sqlite --from-store --dry-run
+
 # Recover a background OpenAI response by attempt ID via read-only GET ($0 duplicate POST risk)
 node src/phase2-cli.mjs openai-recover --db .local/state/selection.sqlite --credential-file .local/secrets/openai-credentials.json --attempt-id <attempt-uuid>
 
@@ -75,7 +78,7 @@ node src/phase2-cli.mjs serve-report --report-dir .local/trials/<run>/report --p
 node src/phase2-cli.mjs prune-local --dry-run --scratch-dir "<brain-dir>/scratch"
 
 # Run full offline regression & repository hygiene suite ($0 API spend)
-node --test --test-concurrency=2
+node --test --test-concurrency=4
 ```
 
 - **Protected assets (never deleted by `prune-local`):** `.local/secrets/**`, `.local/state/{selection.sqlite*, CANDIDATE-PROGRESS.md, OWNER-OPERATING-NOTES.md}`, frozen `.local/trials/20261118-r57-closure/**`, historical `20261116` / `20261115` request ledgers, and every file directly or transitively referenced by `selection.sqlite` or active published report triplets (`index.html`, `result.json`, `receipt.json`).

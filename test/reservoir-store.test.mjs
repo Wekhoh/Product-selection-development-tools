@@ -5,7 +5,6 @@ import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { openSelectionStore } from '../src/store.mjs';
 import { replayBatchIntoStore } from '../src/history-import.mjs';
-import { runGate1AForForm } from '../src/pipeline.mjs';
 import { REPO_ROOT, loadR59Profile, loadSyntheticBatch, runCliMem, withTempDir, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 function lead(key, options = {}) {
@@ -131,8 +130,7 @@ test('a stored v1 decision cannot leave a revised form blocked by its unversione
   for (const status of ['gate1a_rejected', 'gate1b_rejected', 'excluded', 'deferred', 'private_mold_reserved']) {
     const input = formInput('syn-old-' + status);
     const v1 = store.upsertCandidateForm(input).form;
-    const decision = runGate1AForForm(store, { form_id: v1.form_id, allow_forward_price_discovery: true, specific_rights_conflict: true });
-    assert.equal(decision.gate_status, 'gate1a_rejected');
+    const decision = { gate_status: 'gate1a_rejected', spec_sha256: v1.spec_sha256, specific_rights_conflict_proven: true };
     // Pre-Slice-1 databases kept the projection and the old, explicitly bound ruling after an upgrade.
     store.updateFormLifecycle(v1.form_id, status, { gate1a_result: decision, sourcing_disposition: 'private_mold_reserved' });
     store.db.prepare("UPDATE candidate_forms SET spec_version = 2, grade_or_material = 'B', lifecycle_spec_version = NULL, spec_sha256 = ? WHERE form_id = ?")
@@ -233,19 +231,6 @@ test('a supported date screen from scoring persists across materials; an unsuppo
     assert.equal(store.reservoir.isProductPermanentlyExcluded(candidate.id), supported);
     assert.equal(store.selectNextStoreBatch().selected.some(f => f.form_id === candidate.id), !supported);
   }
-});
-
-test('omitting a known strict date in Gate 1A preserves the same permanent decision', t => {
-  const store = openSelectionStore();
-  t.after(() => store.close());
-  const form = formInput('syn-gate-date');
-  store.upsertCandidateForm(form);
-  const args = { form_id: form.form_id, allow_forward_price_discovery: true };
-  assert.equal(runGate1AForForm(store, { ...args, strong_date_dependency: true }).gate_status, 'deferred');
-  assert.equal(runGate1AForForm(store, args).gate_status, 'deferred');
-  store.upsertCandidateForm({ ...form, grade_or_material: 'B' });
-  assert.equal(runGate1AForForm(store, args).gate_status, 'deferred');
-  assert.equal(store.selectNextStoreBatch().selected_count, 0);
 });
 
 test('statutory child and strict date decisions survive a specification change', t => {

@@ -334,10 +334,6 @@ export function cluster1688OffersByIdentityAndImage(offers = [], { maxHammingDis
   };
 }
 
-export function selectRepresentativeOffersPerCluster(offers = [], options = {}) {
-  return cluster1688OffersByIdentityAndImage(offers, options).primary_offers;
-}
-
 export function sourcingQuoteFromRow(row) {
   const { pkg_json, fx_cny_per_usd, ...quote } = row;
   if (pkg_json != null) quote.pkg = JSON.parse(pkg_json);
@@ -588,17 +584,4 @@ export function factorySearchState(quotes, form, rankReceipt = null, asOf = null
     comparable_offers_exhausted: exhausted,
     needs_another_before_cost_kill: !exhausted && factories.length < BUSINESS_THRESHOLDS.min_1688_factories_before_cost_kill,
   };
-}
-
-export function shouldSupersedeSameSpecQuote(existingQuote, incomingQuote) {
-  if (!existingQuote || !incomingQuote) return false;
-  if (existingQuote.form_id !== incomingQuote.form_id || existingQuote.spec_version !== incomingQuote.spec_version) {
-    return false;
-  }
-  if (existingQuote.quote_status !== 'verified' || incomingQuote.quote_status !== 'verified') return false;
-  const normSpecKey = v => (typeof v === 'string' && v.trim() ? v.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase() : 'default');
-  if (normSpecKey(existingQuote.spec_variant_key) !== normSpecKey(incomingQuote.spec_variant_key)) return false;
-  const existingUnit = existingQuote.goods_cny_total / Math.max(1, existingQuote.actual_complete_sets || 100);
-  const incomingUnit = incomingQuote.goods_cny_total / Math.max(1, incomingQuote.actual_complete_sets || 100);
-  return Number.isFinite(existingUnit) && Number.isFinite(incomingUnit) && incomingUnit < existingUnit - 1e-6;
 }

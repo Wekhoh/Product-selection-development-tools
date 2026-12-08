@@ -14,39 +14,25 @@ import {
   assertNoRawPii,
   validateRedactedDestination,
 } from '../src/contracts.mjs';
-import {
-  openSelectionStore,
-  computeEvidenceBundleHash,
-  canonicalJson,
-  stripAdvisoryAttachmentsForBundleHash,
-  sha256Hex,
-} from '../src/store.mjs';
+import { openSelectionStore, computeEvidenceBundleHash, sha256Hex } from '../src/store.mjs';
 import {
   importRecoveryLockFile,
   importRequestLedgerFile,
   replayBatchIntoStore,
 } from '../src/history-import.mjs';
-import {
-  runGate1AForForm,
-  runGate1BForForm,
-  runPhase2Batch,
-} from '../src/pipeline.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
-import { extractSpApiFinalistCalibration, ingestTrialSpecification } from '../src/raw-ingest.mjs';
+import { ingestTrialSpecification } from '../src/raw-ingest.mjs';
+import { extractSpApiFinalistCalibration } from '../src/adapters/index.mjs';
 import { buildCanonicalEvergreenScenario2027 } from '../src/evergreen-scenario.mjs';
 import { makeSpApiCatalogItem, makeSpApiFeesEstimate } from './helpers/stage4-fixtures.mjs';
-import { FBA_2027_METADATA, getFba2027RateTableSnapshot } from '../src/fba-calculator.mjs';
+import { getFba2027RateTableSnapshot } from '../src/fba-calculator.mjs';
 import {
   DEFAULT_R59_UI_READBACK,
   runCliMem,
   withTempDir as _withTempDir,
   withTempDirAsync as _withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
-import {
-  makeSingleSkuCheckout,
-  makeStandardEarlyScreenScenario,
-  makeStandardGate1AScenario,
-} from './helpers/checkout-fixtures.mjs';
+import { makeSingleSkuCheckout } from './helpers/checkout-fixtures.mjs';
 
 const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url), 'utf8'));
 const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.json', import.meta.url), 'utf8'));
@@ -292,155 +278,6 @@ test('redteam-review on a new current spec reports missing eligibility evidence 
     assert.equal(existsSync(outputPath), false);
   });
 });
-
-test('repair-evaluation-bindings authenticates historical reports, relinks sorted inputs atomically and preserves provenance', async () => {
-  await withTempDirAsync(async dir => {
-    const dbPath = join(dir, 'history.sqlite');
-    const store = openSelectionStore(dbPath);
-    const asOf = '2026-02-15';
-    const forms = ['fixture-left', 'fixture-right'].map(id => {
-      store.upsertCandidateForm({ form_id: id, product_family_key: id, label: id, buyer_task: 'Organize supplies',
-        saleable_set_composition: { bins: 2 }, grade_or_material: 'wood' });
-      return { id, spec_sha256: store.getCandidateForm(id).spec_sha256, evidence_review: { candidate_id: id, source: 'fixture' } };
-    });
-    const outputs = forms.map(c => ({ candidate_id: c.id })).reverse();
-    const result = JSON.stringify({ profile_revision: 59, candidates: outputs });
-    const save = (name, contents) => writeFileSync(join(dir, name), contents);
-    save('result.json', result);
-    const manifest = { reports: [] };
-    const saveInputs = (name, candidates) => save(name, JSON.stringify({ profile_revision: 59, candidates }));
-    const bundle = (form, input) => computeEvidenceBundleHash({ form_spec_sha256: form.spec_sha256,
-      candidate_input: stripAdvisoryAttachmentsForBundleHash(input), discovery_manifest: { as_of_date: asOf },
-      profile_snapshot: profile, fee_table_snapshot: getFba2027RateTableSnapshot({ profileRevision: 59 }) });
-    const publications = [forms, [{ ...forms[0], revised_source: true }, forms[1]]];
-    const expected = new Map();
-    for (const [n, inputs] of publications.entries()) {
-      const html = `<p>Historical fixture ${n}</p>`;
-      const receipt = { kind: 'canonical_live_batch_assembly', profile_revision: 59, as_of_date: asOf,
-        result_sha256: sha256Hex(result), html_sha256: sha256Hex(html), summary: {} };
-      const files = { batch: `batch-${n}.json`, html: `index-${n}.html`, receipt: `receipt-${n}.json`, result: 'result.json' };
-      save(files.html, html);
-      save(files.receipt, JSON.stringify(receipt));
-      saveInputs(files.batch, inputs);
-      manifest.reports.push(files);
-      for (const [i, output] of outputs.entries()) {
-        const form = inputs.find(c => c.id === output.candidate_id);
-        const { evaluation } = store.recordEvaluation({ form_id: form.id, period_id: 'annual', profile_revision: 59,
-          evidence_bundle_sha256: bundle(form, inputs[i]), result_sha256: sha256Hex(canonicalJson(output)),
-          qualification: {}, queue_bucket: 'pending_evidence', covered_weight: 0, supported_range: [0, 0],
-          html_sha256: receipt.html_sha256, evidence_review: inputs[i].evidence_review,
-          receipt: { batch_result_sha256: receipt.result_sha256, batch_html_sha256: receipt.html_sha256 } });
-        expected.set(form.id + receipt.html_sha256, { evaluation, correct: bundle(form, form) });
-      }
-    }
-    save('pack.json', JSON.stringify(manifest));
-    const rows = () => store.db.prepare('SELECT * FROM evaluations ORDER BY form_id, evidence_bundle_sha256').all();
-    const before = rows();
-    const invoke = async (...extra) => {
-      let message = '';
-      const sink = { write(s) { message += s; } };
-      const code = await runPhase2Cli(['repair-evaluation-bindings', '--db', dbPath, '--input', join(dir, 'pack.json'), ...extra],
-        { stdout: sink, stderr: sink });
-      return { code, message };
-    };
-    try {
-      saveInputs('batch-0.json', forms.map((c, i) => i === 0 ? { ...c, changed: true } : c));
-      assert.notEqual((await invoke()).code, 0);
-      assert.deepEqual(rows(), before);
-      saveInputs('batch-0.json', forms);
-      const dry = await invoke('--dry-run');
-      assert.equal(dry.code, 0, dry.message);
-      assert.deepEqual(rows(), before);
-      const repaired = await invoke();
-      assert.equal(repaired.code, 0, repaired.message);
-      const after = rows();
-      assert.deepEqual(before.map(r => r.form_id), [forms[0].id, forms[1].id, forms[1].id]);
-      assert.deepEqual(after.map(r => r.form_id), [forms[0].id, forms[0].id, forms[1].id]);
-      for (const row of after) {
-        assert.equal(JSON.parse(row.evidence_review_json).candidate_id, row.form_id);
-        for (const entry of JSON.parse(row.receipt_json).batch_receipts) {
-          const key = row.form_id + entry.batch_html_sha256;
-          const { evaluation, correct } = expected.get(key);
-          expected.delete(key);
-          assert.equal(row.evidence_bundle_sha256, correct);
-          assert.equal(row.result_sha256, evaluation.result_sha256);
-          assert.equal(JSON.parse(entry.evidence_review_json).candidate_id, row.form_id);
-          assert.equal(entry.previous_binding.evidence_bundle_sha256, evaluation.evidence_bundle_sha256);
-          assert.equal(entry.previous_binding.evaluation_id, evaluation.evaluation_id);
-        }
-      }
-      assert.equal(expected.size, 0);
-      assert.equal((await invoke()).code, 0);
-      assert.deepEqual(rows(), after);
-      const recent = after.at(-1);
-      const laterHtml = sha256Hex('newer verified fixture report');
-      store.recordEvaluation({ ...recent, qualification: {}, sort_keys: {}, supported_range: [0, 0],
-        html_sha256: laterHtml, evidence_review: { candidate_id: recent.form_id, source: 'later fixture' },
-        receipt: { batch_result_sha256: sha256Hex('newer result'), batch_html_sha256: laterHtml } });
-      const withLaterPublication = rows();
-      const checked = await invoke('--dry-run');
-      assert.equal(checked.code, 0, checked.message);
-      assert.equal(JSON.parse(checked.message).changed, false);
-      assert.deepEqual(rows(), withLaterPublication);
-    } finally { store.close(); }
-  });
-});
-
-function alignMockCandidateToQuote(cand, { priceUsd = 54.99, goodsCnyTotal = 10000, domesticFreightCnyTotal = 200, actualSets = 100, fx = 7.0, headhaulUsd = 4.0, fulfillmentUsd = null, placementUsd = 0.34 } = {}) {
-  const clone = structuredClone(cand);
-  if (clone.screening?.reference_price_usd) {
-    clone.screening.reference_price_usd.value = priceUsd;
-    if (Array.isArray(clone.screening.reference_price_usd.supported_price_range)) {
-      clone.screening.reference_price_usd.supported_price_range = [Math.min(clone.screening.reference_price_usd.supported_price_range[0], priceUsd), Math.max(clone.screening.reference_price_usd.supported_price_range[1], priceUsd)];
-    }
-  }
-  const procUsd = Number(((goodsCnyTotal / actualSets) / fx).toFixed(4));
-  const domUsd = Number(((domesticFreightCnyTotal / actualSets) / fx).toFixed(4));
-  const resolvedFulUsd = fulfillmentUsd ?? (priceUsd <= 50 ? 5.76495 : 6.3549);
-  const allScens = Array.isArray(clone.economics?.operating_periods)
-    ? clone.economics.operating_periods.flatMap(p => p.scenarios ?? [])
-    : (clone.economics?.scenarios ?? []);
-  for (const sc of allScens) {
-    if (!sc?.cost_ledger) continue;
-    sc.cost_ledger.price_usd = priceUsd;
-    sc.cost_ledger.fx_cny_per_usd = fx;
-    const pLine = sc.cost_ledger.lines?.find(l => l.id === 'procurement');
-    if (pLine) {
-      pLine.amount_usd = procUsd;
-      pLine.order_units = actualSets;
-      pLine.fx_cny_per_usd = fx;
-    }
-    const dLine = sc.cost_ledger.lines?.find(l => l.id === 'domestic_freight');
-    if (dLine) {
-      dLine.amount_usd = domUsd;
-      dLine.order_units = actualSets;
-      dLine.status = 'confirmed';
-    }
-    const hLine = sc.cost_ledger.lines?.find(l => l.id === 'headhaul');
-    if (hLine) {
-      hLine.amount_usd = headhaulUsd;
-    }
-    const fLine = sc.cost_ledger.lines?.find(l => l.id === 'fulfillment');
-    if (fLine) {
-      fLine.amount_usd = resolvedFulUsd;
-    }
-    const plLine = sc.cost_ledger.lines?.find(l => l.id === 'placement');
-    if (plLine) {
-      plLine.amount_usd = placementUsd;
-    }
-  }
-  return clone;
-}
-
-function makeEarlyScreenBuilder(priceUsd, goodsCnyPerUnit, domesticFreightCnyPerUnit, overrides = {}) {
-  return () => makeStandardEarlyScreenScenario(priceUsd, {
-    id: 'phase2-screen',
-    saleable_unit: '1 complete tool set',
-    goods_cny_per_unit: goodsCnyPerUnit,
-    domestic_freight_cny_per_unit: domesticFreightCnyPerUnit,
-    ...overrides,
-  });
-}
 
 test('Phase 2 Core 5 SQLite objects: WAL persistence, secret/date guards, and 4-way quota ledger', () => {
   withTempDir(dir => {
@@ -995,257 +832,6 @@ test('Phase 2 Lead Deduplication, Variant Coexistence, and Immutable Versioned E
   store.close();
 });
 
-test('Phase 2 End-to-End Pipeline: non-Amazon lead package watch, Gate 1B CAPTCHA_PAUSED non-blocking isolation, and verified resume', async () => {
-  await withTempDirAsync(async dir => {
-    const dbPath = join(dir, 'pipeline.sqlite');
-    const store = openSelectionStore(dbPath);
-
-    // Pre-seed one already-quoted form so it bypasses 1688 and MUST finish Gate 2/3 even when 1688 hits CAPTCHA!
-    const preQuotedCand = alignMockCandidateToQuote(fixture.candidates[0], {
-      priceUsd: 54.99,
-      goodsCnyTotal: 10000,
-      domesticFreightCnyTotal: 200,
-      actualSets: 100,
-      fx: 7.0,
-    });
-    preQuotedCand.id = 'form-already-quoted';
-    store.upsertCandidateForm({
-      form_id: 'form-already-quoted',
-      product_family_key: 'fam-prequoted',
-      label: 'Pre-quoted woodworking jig',
-      buyer_task: 'Repeatable router slot cutting',
-      saleable_set_composition: { qty: 1 },
-      lifecycle_status: 'gate1b_queued',
-    });
-    store.recordSourcingQuote1688(makeSingleSkuCheckout({
-      form_id: 'form-already-quoted',
-      observed_at: '2026-11-19',
-      raw_readback_ref: 'readback:synth-prequoted',
-      sku: { offer_id: 'o1', sku_id: 's1', pack_multiple: 10, unit_price_cny: 100 },
-      actual_sets: 100, actual_complete_sets: 100,
-      domestic_freight_cny_total: 200,
-    }));
-
-    const sourcingCalls = [];
-    const deepResearchCalls = [];
-
-    const batchOut = await runPhase2Batch(store, {
-      profile,
-      sourcing_executor: async ({ form }) => {
-        sourcingCalls.push(form.form_id);
-        if (form.form_id === 'form-social-g1a-dead') return { status: 'no_matched_offer' };
-        if (form.form_id === 'form-g1b-reject') {
-          // Expensive 1688 quote -> fails <30% margin in Gate 1B, triggers 0 Gate 2/3 calls!
-          return {
-            status: 'quoted',
-            quote: makeSingleSkuCheckout({
-              observed_at: '2026-11-19',
-              raw_readback_ref: 'readback:synth-g1b-reject',
-              sku: { offer_id: 'o-hi', sku_id: 's-hi', pack_multiple: 10, unit_price_cny: 220 },
-              actual_sets: 100, actual_complete_sets: 100,
-              domestic_freight_cny_total: 500,
-            }),
-          };
-        }
-        if (form.form_id === 'form-captcha-trigger') {
-          return { status: 'captcha_triggered', reason: '1688 slider verification appeared during serial check' };
-        }
-        throw new Error(`Unexpected sourcing_executor call for ${form.form_id} after CAPTCHA_PAUSED!`);
-      },
-      deep_research_executor: async ({ form, request }) => {
-        deepResearchCalls.push(form.form_id);
-        const r = await request({
-          account_scope: 'default-us',
-          provider: 'sif',
-          tool_name: 'ops_get_listing_traffic_overview',
-          observation_cutoff_date: '2026-11-19',
-          params: { asin: 'B9PREQ0001', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true },
-        }, async () => ({
-          payload: { natural_ratio: 0.72 },
-          sif_units: 3,
-          pagination_complete: true,
-        }));
-        assert.equal(r.completed, true);
-        return {
-          batch: { ...structuredClone(fixture), candidates: [preQuotedCand] },
-        };
-      },
-      items: [
-        // A heavy package still gets a real sourcing lookup.
-        {
-          leads: [{
-            lead_id: 'lead-reddit-heavy',
-            event_dedup_key: 'reddit:heavy-vise-1',
-            source_channel: 'reddit',
-            entry_group: 'social',
-            source_ref: 'https://www.reddit.com/r/DIY/comments/heavy1/',
-            phrase_or_title: 'heavy cast iron bench clamp',
-            raw_excerpt: 'Looking for a budget cast iron clamp around $31',
-            observed_at: '2026-11-19',
-            disposition: 'product',
-          }],
-          form: {
-            form_id: 'form-social-g1a-dead',
-            product_family_key: 'fam-heavy-clamp',
-            label: 'Heavy low-price cast-iron clamp',
-            buyer_task: 'Clamp heavy timber on workbench',
-            saleable_set_composition: { qty: 1 },
-          },
-          gate1a_scenarios: [makeStandardGate1AScenario({
-            price_usd: 31.99,
-            pkg: { length_in: 16, width_in: 12, height_in: 6, weight_lb: 12 },
-            headhaul_usd: 11.50,
-          })],
-        },
-        // 2. Passes Gate 1A, rejected in Gate 1B (<30% margin) -> 0 Gate 2/3 requests + negotiation shortlist!
-        {
-          leads: [{
-            lead_id: 'lead-1688-factory-1',
-            event_dedup_key: '1688:catalog-item-1',
-            source_channel: '1688_catalog',
-            entry_group: 'factory_catalog',
-            source_ref: 'https://detail.1688.com/offer/synth1.html',
-            phrase_or_title: 'cnc aluminum stop block',
-            observed_at: '2026-11-19',
-            disposition: 'product',
-          }],
-          form: {
-            form_id: 'form-g1b-reject',
-            product_family_key: 'fam-stop-block',
-            label: 'Expensive CNC stop block',
-            buyer_task: 'Fence stop positioning',
-            saleable_set_composition: { qty: 1 },
-          },
-          gate1a_scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-          early_screen_builder: makeEarlyScreenBuilder(54.99, 220, 5),
-        },
-        // 3. Triggers 1688 CAPTCHA_PAUSED!
-        {
-          leads: [{
-            lead_id: 'lead-yt-1',
-            event_dedup_key: 'youtube:vid-99',
-            source_channel: 'youtube',
-            entry_group: 'social',
-            source_ref: 'https://www.youtube.com/watch?v=synth99',
-            phrase_or_title: 'router depth gauge',
-            observed_at: '2026-11-19',
-            disposition: 'product',
-          }],
-          form: {
-            form_id: 'form-captcha-trigger',
-            product_family_key: 'fam-depth-gauge',
-            label: 'Router depth gauge',
-            buyer_task: 'Set router bit height accurately',
-            saleable_set_composition: { qty: 1 },
-          },
-          gate1a_scenarios: [makeStandardGate1AScenario({ price_usd: 50.49 })],
-          early_screen_builder: makeEarlyScreenBuilder(50.49, 100, 2),
-        },
-        // 4. Queued behind CAPTCHA -> MUST be skipped without calling sourcing_executor!
-        {
-          leads: [{
-            lead_id: 'lead-pin-1',
-            event_dedup_key: 'pinterest:pin-77',
-            source_channel: 'pinterest',
-            entry_group: 'social',
-            source_ref: 'https://www.pinterest.com/pin/synth77/',
-            phrase_or_title: 'dovetail marker jig',
-            observed_at: '2026-11-19',
-            disposition: 'product',
-          }],
-          form: {
-            form_id: 'form-behind-captcha',
-            product_family_key: 'fam-dovetail',
-            label: 'Dovetail marker jig',
-            buyer_task: 'Mark repeatable dovetail angles',
-            saleable_set_composition: { qty: 1 },
-          },
-          gate1a_scenarios: [makeStandardGate1AScenario({ price_usd: 44.99 })],
-          early_screen_builder: makeEarlyScreenBuilder(44.99, 80, 2),
-        },
-        // 5. Already quoted -> MUST NOT be blocked by 1688 CAPTCHA_PAUSED and MUST finish Stage 3!
-        {
-          skip_gate1a_already_quoted: true,
-          leads: [{
-            lead_id: 'lead-prequoted-1',
-            event_dedup_key: 'reddit:prequoted-1',
-            source_channel: 'reddit',
-            entry_group: 'social',
-            source_ref: 'https://www.reddit.com/r/woodworking/comments/prequoted1/',
-            phrase_or_title: 'prequoted router slot jig',
-            observed_at: '2026-11-19',
-            disposition: 'product',
-          }],
-          form: {
-            form_id: 'form-already-quoted',
-            product_family_key: 'fam-prequoted',
-            label: 'Pre-quoted woodworking jig',
-            buyer_task: 'Repeatable router slot cutting',
-            saleable_set_composition: { qty: 1 },
-          },
-          gate1a_scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-          early_screen_builder: makeEarlyScreenBuilder(54.99, 100, 2),
-        },
-      ],
-    });
-
-    // The fee warning preserves sourcing eligibility and Reddit provenance.
-    assert.ok(batchOut.gate1a.find(row => row.form_id === 'form-social-g1a-dead').pre1688_pkg_watch_note);
-    assert.equal(store.getCandidateForm('form-social-g1a-dead').lifecycle_status, 'gate1b_pending');
-    assert.equal(store.countIncrementalRequestsForForm('form-social-g1a-dead'), 0);
-    const deadLineage = store.traceFormLineage('form-social-g1a-dead');
-    assert.equal(deadLineage.primary_discovery_leads.length, 1);
-    assert.equal(deadLineage.primary_discovery_leads[0].source_channel, 'reddit');
-
-    // Assert Gate 1A attached $49.99/$50.00/$50.01 cliff evaluation for $50.49 item!
-    const g1aCliff = batchOut.gate1a.find(x => x.form_id === 'form-captcha-trigger');
-    assert.ok(g1aCliff.scenarios[0].price_cliff_50);
-
-    // Assert Gate 1B rejection triggered 0 Gate 2/3 requests and retired negotiation_shortlist in r59!
-    assert.equal(store.getCandidateForm('form-g1b-reject').lifecycle_status, 'gate1b_pending');
-    assert.equal(store.countIncrementalRequestsForForm('form-g1b-reject', ['gate2_3']), 0);
-    const g1bRej = batchOut.gate1b.find(x => x.form_id === 'form-g1b-reject');
-    assert.equal(g1bRej.negotiation_shortlist, null);
-
-    // Assert CAPTCHA_PAUSED immediately stops the r59 batch (Emergency Stop #1: zero calls to form-behind-captcha!)
-    assert.deepEqual(sourcingCalls, ['form-social-g1a-dead', 'form-g1b-reject', 'form-captcha-trigger']);
-    assert.deepEqual(deepResearchCalls, []);
-    assert.equal(batchOut.batch_paused, true);
-    assert.equal(batchOut.queue_state.status, 'CAPTCHA_PAUSED');
-    assert.equal(store.getCandidateForm('form-captcha-trigger').lifecycle_status, 'gate1b_queued');
-    assert.equal(store.getCandidateForm('form-behind-captcha').lifecycle_status, 'gate1b_queued');
-    store.close();
-
-    // Restart persistence check: CAPTCHA_PAUSED survives restart and requires full verification to resume!
-    const reopened = openSelectionStore(dbPath);
-    assert.equal(reopened.getQueueState('gate1b_1688_queue').status, 'CAPTCHA_PAUSED');
-    assert.throws(() => reopened.resumeQueue('gate1b_1688_queue', {
-      login_verified: false,
-      destination_city: '广东深圳',
-      quantity: 100,
-      sku_id: 's1',
-      quote_validity: '2026-12-31',
-    }), /login_verified/);
-    assert.throws(() => reopened.resumeQueue('gate1b_1688_queue', {
-      login_verified: true,
-      destination_city: '广东省深圳市科技园路88号',
-      quantity: 100,
-      sku_id: 's1',
-      quote_validity: '2026-12-31',
-    }), /detailed_street_address/);
-
-    const resumed = reopened.resumeQueue('gate1b_1688_queue', {
-      login_verified: true,
-      form_id: 'form-captcha-trigger',
-      destination_city: '广东深圳',
-      quantity: 100,
-      sku_id: 'sku-depth-gauge',
-      quote_validity: '2027-12-31',
-    }, { as_of_date: '2026-11-19' });
-    assert.equal(resumed.status, 'active');
-    reopened.close();
-  });
-});
 
 test('Phase 2 CLI real entry point: init, replay synthetic r58 batch, status, trace, and resume-1688', async () => {
   await withTempDirAsync(async dir => {
@@ -1337,28 +923,6 @@ test('the private historical recovery and request ledger survive restart', {
   skip: existsSync(privateRecovery) && existsSync(privateLedger) ? false : 'Private historical recovery or ledger unavailable',
 }, () => withTempDir(dir => verifyRecoveryAfterRestart(dir, privateRecovery, privateLedger, 100)));
 
-test('Phase 2 Gate 1A never zero-browser rejects when fee lookup returns needs_calculator_verification', () => {
-  const store = openSelectionStore(':memory:');
-  store.upsertCandidateForm({
-    form_id: 'form-bulky-unknown',
-    product_family_key: 'fam-bulky',
-    label: 'Oversize shelving unit',
-    buyer_task: 'Garage storage shelving',
-    saleable_set_composition: { qty: 1 },
-  });
-  const res = runGate1AForForm(store, {
-    form_id: 'form-bulky-unknown',
-    profile_revision: 59,
-    scenarios: [makeStandardGate1AScenario({
-      price_usd: 49.99,
-      sales_window: { from: '2027-10-15', through: '2027-12-31' },
-      pkg: { length_in: 30, width_in: 20, height_in: 10, weight_lb: 25 },
-    })],
-  });
-  assert.equal(res.gate_status, 'gate1a_needs_verification');
-  assert.equal(store.getCandidateForm('form-bulky-unknown').lifecycle_status, 'gate1a_needs_verification');
-  store.close();
-});
 
 
 test('Round-1 Codex Regressions #2, #3, #5, #6: default pagination dedup, cached payload return, error status, crash reserve preservation, read-only status, and forced fresh_observation', async () => {
@@ -1456,191 +1020,8 @@ test('Round-1 Codex Regressions #2, #3, #5, #6: default pagination dedup, cached
   });
 });
 
-test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates, authoritative quote injection, multi-scenario pass, component coverage, serial lease, negotiation persistence, and strict candidate matching', async () => {
+test('component-complete checkout, exact cent parity, queue resume and discovery URL deduplication', async () => {
   const store = openSelectionStore(':memory:');
-
-  // #7a: minimum_price_usd < 29.99 throws TypeError
-  store.upsertCandidateForm({
-    form_id: 'f-low-floor',
-    product_family_key: 'fam-low',
-    label: 'Low price test',
-    buyer_task: 'Task',
-    saleable_set_composition: { qty: 1 },
-  });
-  assert.throws(() => runGate1AForForm(store, {
-    form_id: 'f-low-floor',
-    minimum_price_usd: 0,
-    scenarios: [makeStandardGate1AScenario({ price_usd: 25 })],
-  }), /29\.99/);
-
-  // #7b: Direct runGate1BForForm on gate1a_rejected form MUST NOT browse 1688
-  runGate1AForForm(store, {
-    form_id: 'f-low-floor',
-    specific_rights_conflict: true,
-    scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-  });
-  let browsed = 0;
-  const blockedG1B = await runGate1BForForm(store, {
-    form_id: 'f-low-floor',
-    sourcing_executor: async () => { browsed++; return { status: 'no_matched_offer' }; },
-    early_screen_builder: makeEarlyScreenBuilder(54.99, 80, 2),
-  });
-  assert.equal(browsed, 0);
-  assert.equal(blockedG1B.status, 'blocked_by_gate1a');
-
-  // #8a: Forged early_screen_builder trying to pass ¥1 when persisted quote is ¥222 MUST still reject!
-  store.upsertCandidateForm({
-    form_id: 'f-forge-cost',
-    product_family_key: 'fam-forge',
-    label: 'Expensive quote form',
-    buyer_task: 'Task',
-    saleable_set_composition: { qty: 1 },
-  });
-  runGate1AForForm(store, {
-    form_id: 'f-forge-cost',
-    scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-  });
-  store.recordSourcingQuote1688(makeSingleSkuCheckout({
-    form_id: 'f-forge-cost',
-    observed_at: '2026-11-19',
-    raw_readback_ref: 'readback:synth-forge',
-    sku: { offer_id: 'o1', sku_id: 's1', pack_multiple: 10, unit_price_cny: 222 },
-    actual_sets: 100, actual_complete_sets: 100,
-    domestic_freight_cny_total: 0,
-  }));
-  const storedExpQuote = store.getQuotesForForm('f-forge-cost')[0];
-  // Omitting early_screen_builder must park pending, never pass!
-  const noBuilderRes = await runGate1BForForm(store, {
-    form_id: 'f-forge-cost',
-    existing_quote: storedExpQuote,
-  });
-  assert.equal(noBuilderRes.proceed_to_gate2_3, false);
-  assert.equal(noBuilderRes.status, 'gate1b_pending');
-
-  // Builder trying to forge goods_cny_per_unit: 1 is overridden by authoritative ¥222 persisted quote!
-  const forgedRes = await runGate1BForForm(store, {
-    form_id: 'f-forge-cost',
-    profile_revision: 59,
-    existing_quote: storedExpQuote,
-    early_screen_builder: makeEarlyScreenBuilder(54.99, 1, 0),
-  });
-  assert.equal(forgedRes.status, 'gate1b_pending');
-    assert.equal(forgedRes.second_factory_quote_needed, true);
-  assert.equal(forgedRes.proceed_to_gate2_3, false);
-  // #11a: Under r59, negotiation_shortlist is retired (null in traceFormLineage)!
-  assert.equal(store.traceFormLineage('f-forge-cost').negotiation_shortlist, null);
-
-  // #8b (P0-1 upgraded): Multi-scenario Gate 1B ($40 fail + $60 pass) crosses 30%:
-  // MUST NOT falsely reject AND MUST NOT blindly auto-pass; parks pending with owner_review_required!
-  store.upsertCandidateForm({
-    form_id: 'f-multi-scen',
-    product_family_key: 'fam-multi',
-    label: 'Multi-scenario form',
-    buyer_task: 'Task',
-    saleable_set_composition: { qty: 1 },
-  });
-  runGate1AForForm(store, {
-    form_id: 'f-multi-scen',
-    scenarios: [
-      makeStandardGate1AScenario({ id: 'p40', price_usd: 40 }),
-      makeStandardGate1AScenario({ id: 'p60', price_usd: 60 }),
-    ],
-  });
-  const qMulti = store.recordSourcingQuote1688(makeSingleSkuCheckout({
-    form_id: 'f-multi-scen',
-    observed_at: '2026-11-19',
-    raw_readback_ref: 'readback:synth-multi',
-    sku: { offer_id: 'o2', sku_id: 's2', pack_multiple: 10, unit_price_cny: 100 },
-    actual_sets: 100, actual_complete_sets: 100,
-    domestic_freight_cny_total: 200,
-  })).quote;
-  const multiRes = await runGate1BForForm(store, {
-    form_id: 'f-multi-scen',
-    profile_revision: 59,
-    existing_quote: qMulti,
-    early_screen_builder: ({ order_plan }) => {
-      // #10: Reusing cached verified quote MUST pass a recomputed non-null order_plan!
-      assert.ok(order_plan && order_plan.allocated_sets === 100);
-      return [
-        makeEarlyScreenBuilder(40, 100, 2)(),
-        makeEarlyScreenBuilder(60, 100, 2)(),
-      ];
-    },
-  });
-  assert.equal(multiRes.status, 'gate1b_pending');
-  assert.equal(multiRes.margin_interval_verdict, 'crosses_30pct');
-  assert.equal(multiRes.second_factory_quote_needed, true);
-  assert.equal(multiRes.owner_crossing_override, false);
-  assert.equal(multiRes.proceed_to_gate2_3, false);
-  assert.deepEqual(multiRes.passing_prices_usd, [60]);
-  assert.deepEqual(multiRes.failing_prices_usd, [40]);
-
-  // All-passing multi-scenario ($54.99 + $60) cleanly returns gate1b_passed with all_ge_30pct!
-  store.upsertCandidateForm({
-    form_id: 'f-multi-allpass',
-    product_family_key: 'fam-multi-allpass',
-    label: 'Multi-scenario all-pass form',
-    buyer_task: 'Task',
-    saleable_set_composition: { qty: 1 },
-  });
-  runGate1AForForm(store, {
-    form_id: 'f-multi-allpass',
-    profile_revision: 59,
-    scenarios: [
-      makeStandardGate1AScenario({ id: 'p55', price_usd: 54.99 }),
-      makeStandardGate1AScenario({ id: 'p60', price_usd: 60 }),
-    ],
-  });
-  const qMultiPass = store.recordSourcingQuote1688(makeSingleSkuCheckout({
-    form_id: 'f-multi-allpass',
-    observed_at: '2026-11-19',
-    raw_readback_ref: 'readback:synth-multi-allpass',
-    sku: { offer_id: 'o2p', sku_id: 's2p', pack_multiple: 10, unit_price_cny: 100 },
-    actual_sets: 100, actual_complete_sets: 100,
-    domestic_freight_cny_total: 200,
-  })).quote;
-  const multiAllPassRes = await runGate1BForForm(store, {
-    form_id: 'f-multi-allpass',
-    profile_revision: 59,
-    existing_quote: qMultiPass,
-    early_screen_builder: () => [
-      makeEarlyScreenBuilder(54.99, 100, 2)(),
-      makeEarlyScreenBuilder(60, 100, 2)(),
-    ],
-  });
-  assert.equal(multiAllPassRes.status, 'gate1b_passed');
-  assert.equal(multiAllPassRes.margin_interval_verdict, 'all_ge_30pct');
-  assert.equal(multiAllPassRes.proceed_to_gate2_3, true);
-
-  // #11b: Strong date dependency ('deferred' from evaluateEarlyScreen) persists as lifecycle_status = 'deferred'!
-  store.upsertCandidateForm({
-    form_id: 'f-date-def',
-    product_family_key: 'fam-def',
-    label: 'Holiday form',
-    buyer_task: 'Task',
-    saleable_set_composition: { qty: 1 },
-  });
-  runGate1AForForm(store, {
-    form_id: 'f-date-def',
-    profile_revision: 59,
-    scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-  });
-  const qDef = store.recordSourcingQuote1688(makeSingleSkuCheckout({
-    form_id: 'f-date-def',
-    observed_at: '2026-11-19',
-    raw_readback_ref: 'readback:synth-def',
-    sku: { offer_id: 'o3', sku_id: 's3', pack_multiple: 10, unit_price_cny: 80 },
-    actual_sets: 100, actual_complete_sets: 100,
-    domestic_freight_cny_total: 100,
-  })).quote;
-  const defRes = await runGate1BForForm(store, {
-    form_id: 'f-date-def',
-    profile_revision: 59,
-    existing_quote: qDef,
-    early_screen_builder: makeEarlyScreenBuilder(54.99, 80, 1, { strong_date_dependency: true }),
-  });
-  assert.equal(defRes.status, 'deferred');
-  assert.equal(store.getCandidateForm('f-date-def').lifecycle_status, 'deferred');
 
   // #9: Component completeness, exact cent parity (199.99 vs 200.00), and pending quote nullable freight
   store.upsertCandidateForm({
@@ -1692,11 +1073,11 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
   assert.equal(pendingQ.quote.quote_status, 'pending');
   assert.equal(pendingQ.quote.domestic_freight_cny_total, null);
 
-  // #10: Expired quote_validity (2001-01-01) and wrong paused_form_id rejected on resumeQueue; duplicate form_id rejected in runPhase2Batch!
-  store.pauseQueue('gate1b_1688_queue', 'captcha', { paused_form_id: 'f-multi-scen', paused_sku_hint: 's2' });
+  // A paused queue only resumes for its original form with an unexpired quote.
+  store.pauseQueue('gate1b_1688_queue', 'captcha', { paused_form_id: 'f-two-comp', paused_sku_hint: 's2' });
   assert.throws(() => store.resumeQueue('gate1b_1688_queue', {
     login_verified: true,
-    form_id: 'f-multi-scen',
+    form_id: 'f-two-comp',
     destination_city: '广东深圳',
     quantity: 100,
     sku_id: 's2',
@@ -1712,20 +1093,12 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
   }, { as_of_date: '2026-11-19' }), /paused_form_id/);
   store.resumeQueue('gate1b_1688_queue', {
     login_verified: true,
-    form_id: 'f-multi-scen',
+    form_id: 'f-two-comp',
     destination_city: '广东深圳',
     quantity: 100,
     sku_id: 's2',
     quote_validity: '2027-01-01',
   }, { as_of_date: '2026-11-19' });
-
-  await assert.rejects(() => runPhase2Batch(store, {
-    profile,
-    items: [
-      { form: { form_id: 'dup-1', label: 'A', buyer_task: 'T', saleable_set_composition: { qty: 1 } }, gate1a_scenarios: [makeStandardGate1AScenario()] },
-      { form: { form_id: 'dup-1', label: 'A', buyer_task: 'T', saleable_set_composition: { qty: 1 } }, gate1a_scenarios: [makeStandardGate1AScenario()] },
-    ],
-  }), /Duplicate form_id/);
 
   // #12: Same source_ref URL with rewritten titles deduplicates to 1 primary_discovery + 1 corroboration!
   store.upsertRawLead({
@@ -1744,105 +1117,10 @@ test('Round-1 Codex Regressions #7, #8, #9, #10, #11, #12: Gate 1A/1B hard gates
     observed_at: '2026-11-19',
     disposition: 'product',
   });
-  const lk1 = store.linkLeadToForm({ lead_id: 'url-lead-1', form_id: 'f-multi-scen', link_role: 'primary_discovery' });
-  const lk2 = store.linkLeadToForm({ lead_id: 'url-lead-2', form_id: 'f-multi-scen', link_role: 'primary_discovery' });
+  const lk1 = store.linkLeadToForm({ lead_id: 'url-lead-1', form_id: 'f-two-comp', link_role: 'primary_discovery' });
+  const lk2 = store.linkLeadToForm({ lead_id: 'url-lead-2', form_id: 'f-two-comp', link_role: 'primary_discovery' });
   assert.equal(lk1.link.link_role, 'primary_discovery');
   assert.equal(lk2.link.link_role, 'corroboration');
-
-  // #12: delivery_only lead blocked from Gate 2/3, AND mismatched candidate B under form A is isolated while sibling B completes!
-  const candB = structuredClone(fixture.candidates[0]);
-  candB.id = 'cand-B-wrong';
-  const candHealthyB = alignMockCandidateToQuote(fixture.candidates[0], {
-    priceUsd: 54.99,
-    goodsCnyTotal: 8000,
-    domesticFreightCnyTotal: 100,
-    actualSets: 100,
-    fx: 7.0,
-  });
-  candHealthyB.id = 'form-B-healthy';
-  const batchDeliveryOnly = await runPhase2Batch(store, {
-    profile,
-    sourcing_executor: async () => ({
-      status: 'quoted',
-      quote: makeSingleSkuCheckout({
-        observed_at: '2026-11-19',
-        raw_readback_ref: 'readback:synth-deliv',
-        sku: { offer_id: 'oD', sku_id: 'sD', pack_multiple: 10, unit_price_cny: 80 },
-        actual_sets: 100, actual_complete_sets: 100,
-        domestic_freight_cny_total: 100,
-      }),
-    }),
-    deep_research_executor: async () => ({ batch: { ...structuredClone(fixture), candidates: [candB] } }),
-    items: [{
-      leads: [{
-        lead_id: 'lead-deliv-only',
-        source_channel: 'reddit',
-        source_ref: 'https://www.reddit.com/r/tools/comments/deliv1/',
-        phrase_or_title: 'prime fast shipping',
-        observed_at: '2026-11-19',
-        disposition: 'delivery_only',
-      }],
-      form: { form_id: 'form-deliv-only', label: 'Deliv only', buyer_task: 'Task', saleable_set_composition: { qty: 1 } },
-      gate1a_scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-      early_screen_builder: makeEarlyScreenBuilder(54.99, 80, 1),
-    }],
-  });
-  assert.equal(batchDeliveryOnly.gate2_3[0].status, 'blocked_inadmissible_leads');
-  assert.equal(store.getEvaluationsForForm('form-deliv-only').length, 0);
-
-  const isolatedStage3 = await runPhase2Batch(store, {
-    profile,
-    sourcing_executor: async () => ({
-      status: 'quoted',
-      quote: makeSingleSkuCheckout({
-        observed_at: '2026-11-19',
-        raw_readback_ref: 'readback:synth-mismatch',
-        sku: { offer_id: 'oM', sku_id: 'sM', pack_multiple: 10, unit_price_cny: 80 },
-        actual_sets: 100, actual_complete_sets: 100,
-        domestic_freight_cny_total: 100,
-      }),
-    }),
-    deep_research_executor: async ({ form }) => ({
-      batch: { ...structuredClone(fixture), candidates: [form.form_id === 'form-A-strict' ? candB : candHealthyB] },
-    }),
-    items: [
-      {
-        leads: [{
-          lead_id: 'lead-mismatch-A',
-          source_channel: 'reddit',
-          source_ref: 'https://www.reddit.com/r/tools/comments/mismatchA/',
-          phrase_or_title: 'actual product A',
-          observed_at: '2026-11-19',
-          disposition: 'product',
-        }],
-        form: { form_id: 'form-A-strict', label: 'Form A', buyer_task: 'Task A', saleable_set_composition: { qty: 1 } },
-        gate1a_scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-        early_screen_builder: makeEarlyScreenBuilder(54.99, 80, 1),
-      },
-      {
-        leads: [{
-          lead_id: 'lead-healthy-B',
-          source_channel: 'reddit',
-          source_ref: 'https://www.reddit.com/r/tools/comments/healthyB/',
-          phrase_or_title: 'actual product B',
-          observed_at: '2026-11-19',
-          disposition: 'product',
-        }],
-        form: { form_id: 'form-B-healthy', label: 'Form B', buyer_task: 'Task B', saleable_set_composition: { qty: 1 } },
-        gate1a_scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-        early_screen_builder: makeEarlyScreenBuilder(54.99, 80, 1),
-      },
-    ],
-  });
-  const stage3A = isolatedStage3.gate2_3.find(x => x.form_id === 'form-A-strict');
-  const stage3B = isolatedStage3.gate2_3.find(x => x.form_id === 'form-B-healthy');
-  assert.equal(stage3A.status, 'gate2_3_error');
-  assert.match(stage3A.error, /matching form_id "form-A-strict"/);
-  assert.equal(store.getEvaluationsForForm('form-A-strict').length, 0);
-  assert.equal(store.getCandidateForm('form-A-strict').lifecycle_status, 'gate1b_pending');
-  assert.equal(stage3B.status, 'evaluated');
-  assert.equal(store.getEvaluationsForForm('form-B-healthy').length, 1);
-  assert.equal(store.getCandidateForm('form-B-healthy').lifecycle_status, 'evaluated');
 
   store.close();
 });
@@ -2130,186 +1408,10 @@ test('Round-2 Codex Regressions #1, #2, #3: receipt charge extraction, CLI forma
   });
 });
 
-test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/1B price alignment, 4.43% negotiation choice, array components, Shenzhen & readback proof, remainder order_plan persistence, exclusive lease, crashed lease takeover, and strict CAPTCHA resume', async () => {
+test('Shenzhen checkout, remainder quantities, exclusive sourcing lease, crash recovery and CAPTCHA resume', async () => {
   await withTempDirAsync(async dir => {
     const dbPath = join(dir, 'r2-gates.sqlite');
     const store = openSelectionStore(dbPath);
-
-    // R2-4a: Sticky proven rights conflict on the exact same spec_sha256 cannot be erased by omitting specific_rights_conflict!
-    store.upsertCandidateForm({
-      form_id: 'f-rights-sticky',
-      product_family_key: 'fam-rights',
-      label: 'Rights conflict item',
-      buyer_task: 'Task',
-      saleable_set_composition: { qty: 1 },
-    });
-    const r1 = runGate1AForForm(store, {
-      form_id: 'f-rights-sticky',
-      specific_rights_conflict: true,
-      scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-    });
-    assert.equal(r1.gate_status, 'gate1a_rejected');
-    const r2 = runGate1AForForm(store, {
-      form_id: 'f-rights-sticky',
-      // Omitted (defaults to 'unknown') on identical spec -> MUST remain rejected!
-      scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-    });
-    assert.equal(r2.gate_status, 'gate1a_rejected');
-    assert.equal(r2.proceed_to_gate1b, false);
-
-    // R2-4b: Direct runGate1BForForm on unscreened 'discovered' form MUST be blocked!
-    store.upsertCandidateForm({
-      form_id: 'f-unscreened',
-      product_family_key: 'fam-un',
-      label: 'Unscreened form',
-      buyer_task: 'Task',
-      saleable_set_composition: { qty: 1 },
-      lifecycle_status: 'discovered',
-    });
-    let unscreenedBrowse = 0;
-    const unscreenedRes = await runGate1BForForm(store, {
-      form_id: 'f-unscreened',
-      sourcing_executor: async () => { unscreenedBrowse++; return { status: 'no_matched_offer' }; },
-      early_screen_builder: makeEarlyScreenBuilder(54.99, 80, 1),
-    });
-    assert.equal(unscreenedBrowse, 0);
-    assert.equal(unscreenedRes.status, 'blocked_by_gate1a');
-
-    // R2-4c: Concurrent spec v1 -> v2 upgrade during async Gate 1B sourcing aborts stale v1 write!
-    store.upsertCandidateForm({
-      form_id: 'f-spec-race',
-      product_family_key: 'fam-race',
-      label: 'Spec race item',
-      buyer_task: 'Task v1',
-      saleable_set_composition: { qty: 1 },
-    });
-    runGate1AForForm(store, {
-      form_id: 'f-spec-race',
-      scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-    });
-    const raceRes = await runGate1BForForm(store, {
-      form_id: 'f-spec-race',
-      sourcing_executor: async () => {
-        // Overlapping batch bumps spec_version v1 -> v2 mid-flight!
-        store.upsertCandidateForm({
-          form_id: 'f-spec-race',
-          product_family_key: 'fam-race',
-          label: 'Spec race item',
-          buyer_task: 'Task v2 redesigned',
-          saleable_set_composition: { qty: 2 },
-        });
-        return {
-          status: 'quoted',
-          quote: makeSingleSkuCheckout({
-            observed_at: '2026-11-19',
-            raw_readback_ref: 'readback:v1-stale',
-            sku: { offer_id: 'oR', sku_id: 'sR', pack_multiple: 10, unit_price_cny: 80 },
-            actual_sets: 100, actual_complete_sets: 100,
-            domestic_freight_cny_total: 100,
-          }),
-        };
-      },
-      early_screen_builder: makeEarlyScreenBuilder(54.99, 80, 1),
-    });
-    assert.equal(raceRes.status, 'stale_spec_version_conflict');
-    assert.equal(raceRes.proceed_to_gate2_3, false);
-    assert.equal(store.getQuotesForForm('f-spec-race').length, 0);
-
-    // R2-5a: Declared [$40, $60], ¥102/set -> supplying ONLY $40 MUST park gate1b_pending (NOT kill the form)!
-    store.upsertCandidateForm({
-      form_id: 'f-g1b-omit',
-      product_family_key: 'fam-g1b-omit',
-      label: 'Omit scenario guard',
-      buyer_task: 'Task',
-      saleable_set_composition: { qty: 1 },
-    });
-    runGate1AForForm(store, {
-      form_id: 'f-g1b-omit',
-      scenarios: [
-        makeStandardGate1AScenario({ id: 'p40', price_usd: 40 }),
-        makeStandardGate1AScenario({ id: 'p60', price_usd: 60 }),
-      ],
-    });
-    const q102 = store.recordSourcingQuote1688(makeSingleSkuCheckout({
-      form_id: 'f-g1b-omit',
-      observed_at: '2026-11-19',
-      raw_readback_ref: 'readback:q102',
-      sku: { offer_id: 'o102', sku_id: 's102', pack_multiple: 10, unit_price_cny: 100 },
-      actual_sets: 100, actual_complete_sets: 100,
-      domestic_freight_cny_total: 200,
-    })).quote;
-    const omitRes = await runGate1BForForm(store, {
-      form_id: 'f-g1b-omit',
-      existing_quote: q102,
-      early_screen_builder: () => [makeEarlyScreenBuilder(40, 100, 2)()],
-    });
-    assert.equal(omitRes.status, 'gate1b_pending');
-    assert.equal(omitRes.proceed_to_gate2_3, false);
-
-    // R2-5b: Declared ONLY [$40], ¥152/set -> sneaking undeclared $60 MUST park gate1b_pending (NOT pass)!
-    store.upsertCandidateForm({
-      form_id: 'f-g1b-invent',
-      product_family_key: 'fam-g1b-invent',
-      label: 'Invented price guard',
-      buyer_task: 'Task',
-      saleable_set_composition: { qty: 1 },
-    });
-    runGate1AForForm(store, {
-      form_id: 'f-g1b-invent',
-      scenarios: [makeStandardGate1AScenario({ id: 'p40', price_usd: 40 })],
-    });
-    const q152 = store.recordSourcingQuote1688(makeSingleSkuCheckout({
-      form_id: 'f-g1b-invent',
-      observed_at: '2026-11-19',
-      raw_readback_ref: 'readback:q152',
-      sku: { offer_id: 'o152', sku_id: 's152', pack_multiple: 10, unit_price_cny: 150 },
-      actual_sets: 100, actual_complete_sets: 100,
-      domestic_freight_cny_total: 200,
-    })).quote;
-    const inventRes = await runGate1BForForm(store, {
-      form_id: 'f-g1b-invent',
-      existing_quote: q152,
-      early_screen_builder: () => [makeEarlyScreenBuilder(60, 150, 2)()],
-    });
-    assert.equal(inventRes.status, 'gate1b_pending');
-    assert.equal(inventRes.proceed_to_gate2_3, false);
-
-    // R2-5c: Two failed scenarios ($42 -> ~23.40%, $47 -> ~8.18% required discount) -> MUST persist the ~8.18% eligible negotiation_shortlist!
-    store.upsertCandidateForm({
-      form_id: 'f-neg-best',
-      product_family_key: 'fam-neg',
-      label: 'Best negotiation pick',
-      buyer_task: 'Task',
-      saleable_set_composition: { qty: 1 },
-    });
-    runGate1AForForm(store, {
-      form_id: 'f-neg-best',
-      scenarios: [
-        makeStandardGate1AScenario({ id: 'low', price_usd: 42 }),
-        makeStandardGate1AScenario({ id: 'high', price_usd: 47 }),
-      ],
-    });
-    const qNeg = store.recordSourcingQuote1688(makeSingleSkuCheckout({
-      form_id: 'f-neg-best',
-      observed_at: '2026-11-19',
-      raw_readback_ref: 'readback:qneg',
-      sku: { offer_id: 'oN', sku_id: 'sN', pack_multiple: 10, unit_price_cny: 120 },
-      actual_sets: 100, actual_complete_sets: 100,
-      domestic_freight_cny_total: 200,
-    })).quote;
-    const negRes = await runGate1BForForm(store, {
-      form_id: 'f-neg-best',
-      profile_revision: 59,
-      existing_quote: qNeg,
-      early_screen_builder: () => [
-        makeEarlyScreenBuilder(42, 120, 2)(),
-        makeEarlyScreenBuilder(47, 120, 2)(),
-      ],
-    });
-    assert.equal(negRes.status, 'gate1b_pending');
-    assert.equal(negRes.second_factory_quote_needed, true);
-    assert.equal(negRes.negotiation_shortlist, null);
-    assert.equal(store.traceFormLineage('f-neg-best').negotiation_shortlist, null);
 
     // R2-6: Array-form saleable_set_composition, Shanghai rejected, missing readback rejected, and allow_remainder 120/100 plan preserved verbatim!
     store.upsertCandidateForm({
@@ -2321,10 +1423,6 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
         { component_id: 'part-A', qty_per_saleable_set: 1 },
         { component_id: 'part-B', qty_per_saleable_set: 1 },
       ],
-    });
-    runGate1AForForm(store, {
-      form_id: 'f-arr-comp',
-      scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
     });
     assert.throws(() => store.recordSourcingQuote1688(makeSingleSkuCheckout({
       form_id: 'f-arr-comp',
@@ -2392,19 +1490,8 @@ test('Round-2 Codex Regressions #4, #5, #6, #7: sticky rights conflict, Gate 1A/
       goods_cny_total: 220,
       domestic_freight_cny_total: 20,
     });
-    let cachedPlanSeen = null;
-    await runGate1BForForm(store, {
-      form_id: 'f-arr-comp',
-      profile_revision: 59,
-      existing_quote: remRec.quote,
-      early_screen_builder: ({ order_plan }) => {
-        cachedPlanSeen = order_plan;
-        return makeEarlyScreenBuilder(54.99, 2.2, 0.2)();
-      },
-    });
-    assert.equal(cachedPlanSeen.allocated_sets, 100);
-    assert.equal(cachedPlanSeen.sku_lines[0].ordered_qty, 120);
-    assert.equal(cachedPlanSeen.sku_lines[1].ordered_qty, 100);
+    const storedPlan = JSON.parse(store.getQuoteById(remRec.quote.quote_id).order_plan_json);
+    assert.deepEqual(storedPlan.sku_lines.map(line => line.ordered_qty), [120, 100]);
 
     // R2-7a: Same lease_owner cannot double-acquire serial 1688 lease (max concurrent = 1)!
     const lA = store.acquireQueueLease('gate1b_1688_queue', 'shared-controller');
@@ -2497,40 +1584,6 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
   assert.equal(dl1.link.link_role, 'primary_discovery');
   assert.equal(dl2.link.link_role, 'corroboration');
 
-  // R2-8b: Form with ONLY corroboration lead (0 primary_discovery) MUST be blocked from Stage 3!
-  const candCorrob = structuredClone(fixture.candidates[0]);
-  candCorrob.id = 'f-corrob-only';
-  const corrobBatch = await runPhase2Batch(store, {
-    profile,
-    sourcing_executor: async () => ({
-      status: 'quoted',
-      quote: makeSingleSkuCheckout({
-        observed_at: '2026-11-19',
-        raw_readback_ref: 'readback:corrob',
-        sku: { offer_id: 'oC', sku_id: 'sC', pack_multiple: 10, unit_price_cny: 80 },
-        actual_sets: 100, actual_complete_sets: 100,
-        domestic_freight_cny_total: 100,
-      }),
-    }),
-    deep_research_executor: async () => ({ batch: { ...structuredClone(fixture), candidates: [candCorrob] } }),
-    items: [{
-      leads: [{
-        lead_id: 'ld-corrob-only',
-        source_channel: 'reddit',
-        source_ref: 'https://www.reddit.com/r/tools/comments/corrob1/',
-        phrase_or_title: 'Corroboration only',
-        observed_at: '2026-11-19',
-        disposition: 'product',
-        link_role: 'corroboration',
-      }],
-      form: { form_id: 'f-corrob-only', label: 'Corrob only', buyer_task: 'Task', saleable_set_composition: { qty: 1 } },
-      gate1a_scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-      early_screen_builder: makeEarlyScreenBuilder(54.99, 80, 1),
-    }],
-  });
-  assert.equal(corrobBatch.gate2_3[0].status, 'blocked_inadmissible_leads');
-  assert.equal(store.getEvaluationsForForm('f-corrob-only').length, 0);
-
   // R2-9a: Storage rate in getFba2027RateTableSnapshot is deep-frozen and computeEvidenceBundleHash tracks fee_table_snapshot changes!
   const liveSnap = getFba2027RateTableSnapshot();
   const origOffPeak = liveSnap.storage_usd_per_cuft_month.off_peak;
@@ -2573,30 +1626,6 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
   // Old batch replay MUST preserve delivery_only!
   replayBatchIntoStore(store, { batch: structuredClone(fixture), profile, discovery: synthDiscovery });
   assert.equal(store.db.prepare('SELECT disposition FROM raw_leads WHERE lead_id = ?').get(discLead.lead_id).disposition, 'delivery_only');
-
-  // R2-10: All 3 write paths scrub/withhold PII and credentials:
-  // (a) Gate 1B caught exception phone number scrubbed from gate1b_result_json
-  const piiErrBatch = await runPhase2Batch(store, {
-    profile,
-    sourcing_executor: async () => { throw new Error('1688 page failed for contact 13900001111 token=sk-live123456789'); },
-    items: [{
-      leads: [{
-        lead_id: 'ld-pii-g1b',
-        source_channel: 'reddit',
-        source_ref: 'https://www.reddit.com/r/tools/comments/piig1b/',
-        phrase_or_title: 'pii err guard',
-        observed_at: '2026-11-19',
-        disposition: 'product',
-      }],
-      form: { form_id: 'f-pii-g1b', label: 'PII G1B', buyer_task: 'Task', saleable_set_composition: { qty: 1 } },
-      gate1a_scenarios: [makeStandardGate1AScenario({ price_usd: 54.99 })],
-      early_screen_builder: makeEarlyScreenBuilder(54.99, 80, 1),
-    }],
-  });
-  const savedG1bJson = store.getCandidateForm('f-pii-g1b').gate1b_result_json;
-  assert.equal(piiErrBatch.gate1b[0].status, 'gate1b_pending');
-  assert.equal(savedG1bJson.includes('13900001111'), false);
-  assert.equal(savedG1bJson.includes('sk-live123456789'), false);
 
   // (b) Request exception credential scrubbed from reconciliation_note
   await assert.rejects(() => store.executeGuardedRequest({
@@ -2676,7 +1705,7 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
   assert.equal(mcpRow.sif_units, 6);
   assert.equal(mcpRow.response_payload_json, null);
 
-  // (4) Lead metadata PII/token rejected, paused_sku_hint PII scrubbed, and cross-form quote rejected by runGate1BForForm!
+  // (4) Lead metadata PII/token rejected, paused_sku_hint PII scrubbed.
   assert.throws(() => store.upsertRawLead({
     lead_id: 'ld-meta-secret',
     source_channel: 'reddit',
@@ -2692,7 +1721,7 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
   store.close();
 });
 
-test('Step 2 auto-wiring & store queue: runPhase2Batch upserts calibration_tracking without overwriting owner_confirmed, and selectNextStoreBatch isolates pending pool & exclusions', async () => {
+test('store migration and daily selection preserve decided exclusions, priority order and the pending pool', async () => {
   const { DatabaseSync } = await import('node:sqlite');
   await withTempDirAsync(async dir => {
     const dbPath = join(dir, 'step2.sqlite');
@@ -2745,164 +1774,6 @@ test('Step 2 auto-wiring & store queue: runPhase2Batch upserts calibration_track
       assert.equal(formCols.has('last_presented_at'), true);
       assert.equal(formCols.has('presentation_count'), true);
 
-      // 2. Test runPhase2Batch auto-wiring into calibration_tracking
-      const { estimateGate1A2027 } = await import('../src/fba-calculator.mjs');
-      const baseCand = structuredClone(fixture.candidates[0]);
-      const sc0Base = baseCand.economics.scenarios[0];
-      const fx = 7.0;
-      const procUsd = sc0Base.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd;
-      const domUsd = sc0Base.cost_ledger.lines.find(l => l.id === 'domestic_freight').amount_usd;
-      const hhUsd = sc0Base.cost_ledger.lines.find(l => l.id === 'headhaul').amount_usd;
-      const unitGoodsCny = Math.round(procUsd * fx * 10000) / 10000;
-      const totalDomCny = Math.round(domUsd * fx * 100 * 100) / 100;
-      const salesWin = { from: '2027-02-01', through: '2027-10-14' };
-      const storageWin = { from: '2027-02-01', through: '2027-09-30' };
-      const inboundWin = { from: '2027-01-20', through: '2027-02-01' };
-      const g1aScens = baseCand.economics.scenarios.map(sc => ({
-        id: sc.id,
-        pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
-        price_usd: sc.cost_ledger.price_usd,
-        fx_cny_per_usd: fx, refund_fraction: 0.02, physical_return_fraction: 0.02,
-        fee_category: 'Home and Kitchen',
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-        headhaul_usd: hhUsd, collection_rate: 0.006,
-        sales_window: salesWin, storage_window: storageWin, inbound_window: inboundWin,
-        is_apparel: false, is_dangerous_goods: false, is_sipp: false,
-      }));
-      const rawEst = estimateGate1A2027(g1aScens[0]);
-      const cachedEst = {
-        fulfillment_usd: rawEst.components.fulfillment.total_usd,
-        placement_usd: rawEst.components.placement.selected_usd,
-        storage_usd: rawEst.components.storage.per_unit_usd,
-      };
-      const quoteForCand = (formId, qid) => makeSingleSkuCheckout({
-        quote_id: qid,
-        factory_id: 'fac-step2-1',
-        observed_at: '2026-11-27',
-        expires_at: null,
-        raw_readback_ref: `rb-${qid}`,
-        fx_cny_per_usd: fx,
-        pkg: { length_in: 10, width_in: 6, height_in: 2, unit_weight_lb: 1.5 },
-        sku: { offer_id: 'o1', sku_id: 's1', component_id: 'item', unit_price_cny: unitGoodsCny },
-        actual_sets: 100, actual_complete_sets: 100,
-        goods_cny_total: Math.round(unitGoodsCny * 100 * 100) / 100,
-        domestic_freight_cny_total: totalDomCny,
-      });
-      const alignCand = (cand, id, qid) => {
-        const c = structuredClone(cand);
-        c.id = id;
-        delete c.spec_sha256;
-        delete c.spec_version;
-        for (const s of c.economics.scenarios) {
-          s.quote_id = qid;
-          s.cost_ledger.fee_context = { ...s.cost_ledger.fee_context, sales: salesWin, storage: storageWin, inbound: inboundWin };
-          s.cost_ledger.source_inputs = { ...(s.cost_ledger.source_inputs ?? {}), quote_id: qid, fx_cny_per_usd: fx };
-          for (const l of s.cost_ledger.lines) {
-            if (l.id === 'procurement' || l.id === 'domestic_freight') { l.fx_cny_per_usd = fx; l.order_units = 100; }
-            if (l.id === 'fulfillment') l.amount_usd = cachedEst.fulfillment_usd;
-            if (l.id === 'placement') l.amount_usd = cachedEst.placement_usd;
-            if (l.id === 'storage') l.amount_usd = Math.max(l.amount_usd, cachedEst.storage_usd);
-          }
-          const r = s.cost_ledger.refund_fraction ?? 0.04;
-          const nonCol = ['referral', 'fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition']
-            .reduce((sum, lid) => sum + (s.cost_ledger.lines.find(l => l.id === lid)?.amount_usd ?? 0), 0);
-          const colLine = s.cost_ledger.lines.find(l => l.id === 'collection');
-          if (colLine) colLine.amount_usd = Number((Math.max(0, s.cost_ledger.price_usd * (1 - r) - nonCol) * (s.cost_ledger.collection_rate ?? 0.005)).toFixed(6));
-        }
-        return c;
-      };
-      const mkBatchItem = (formId, qid) => ({
-        form: {
-          form_id: formId,
-          product_family_key: formId,
-          label: `AutoCal ${formId}`,
-          buyer_task: 'Organize bench parts',
-          saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
-        },
-        leads: [{
-          lead_id: `ld-${formId}`,
-          source_channel: 'reddit',
-          source_ref: `https://example.com/${formId}`,
-          phrase_or_title: formId,
-          observed_at: '2026-11-27',
-          disposition: 'product',
-        }],
-        gate1a_scenarios: g1aScens,
-        sourcing_executor: async () => ({ status: 'quoted', quote: quoteForCand(formId, qid) }),
-        early_screen_builder: () => g1aScens.map(g => ({
-          profile_revision: 59, id: g.id, saleable_unit: '1 complete set', price_usd: g.price_usd, fx_cny_per_usd: fx,
-          order_units: 100, goods_cny_per_unit: unitGoodsCny, domestic_freight_cny_per_unit: totalDomCny / 100,
-          first_order_promotion: false, goods_first_order_promotion: false,
-          pkg: { length_in: 10, width_in: 6, height_in: 2, unit_weight_lb: 1.5 },
-          headhaul: { usd_per_unit: hhUsd, bond_included: true },
-          refund_fraction: 0.02, physical_return_fraction: 0.02, return_threshold: 0.08, returns_processing_usd: 0,
-          is_apparel_or_shoes: false,
-          referral_terms: g.referral_terms,
-          fulfillment_usd: cachedEst.fulfillment_usd, placement_usd: cachedEst.placement_usd,
-          storage: { cubic_feet_per_unit: (10 * 6 * 2) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-          operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-          fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pack-1', sales: salesWin, storage: storageWin, inbound: inboundWin },
-          collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-        })),
-        deep_research_executor: async () => ({
-          batch: { schema_version: 1, profile_revision: 59, candidates: [alignCand(baseCand, formId, qid)] },
-        }),
-      });
-
-      // Pre-seed form-auto-cal-b with owner_confirmed decision BEFORE runPhase2Batch
-      store.upsertCalibrationTracking({
-        form_id: 'form-auto-cal-b',
-        spec_version: 1,
-        system_verdict: 'pending_evidence',
-        owner_decision: 'keep',
-        owner_decision_source: 'owner_confirmed',
-        owner_reason: '主人已确认保留',
-      });
-      // Pre-seed form-auto-cal-c with legacy_unknown sample_check
-      store.upsertCalibrationTracking({
-        form_id: 'form-auto-cal-c',
-        spec_version: 1,
-        system_verdict: 'pending_evidence',
-        owner_decision: 'sample_check',
-        owner_reason: '旧脚本已定',
-      });
-
-      const autoOut = await runPhase2Batch(store, {
-        items: [
-          mkBatchItem('form-auto-cal-a', 'q-auto-a'),
-          mkBatchItem('form-auto-cal-b', 'q-auto-b'),
-          mkBatchItem('form-auto-cal-c', 'q-auto-c'),
-        ],
-        profile,
-        as_of_date: '2026-11-27',
-        batch_id: 'batch-step2-auto',
-      });
-      assert.equal(autoOut.gate2_3.filter(x => x.status === 'evaluated').length, 3);
-
-      const calA = store.getCalibrationTrackingForForm('form-auto-cal-a', 1);
-      assert.ok(calA);
-      assert.equal(calA.batch_id, 'batch-step2-auto');
-      assert.ok(Array.isArray(calA.core_85_range));
-      assert.ok(Array.isArray(calA.supported_range));
-      assert.ok(Array.isArray(calA.pre_ad_margin_range));
-      assert.equal(calA.owner_decision, null);
-      assert.equal(calA.owner_decision_source, null);
-
-      const calB = store.getCalibrationTrackingForForm('form-auto-cal-b', 1);
-      assert.equal(calB.owner_decision, 'keep');
-      assert.equal(calB.owner_decision_source, 'owner_confirmed');
-      assert.equal(calB.owner_reason, '主人已确认保留');
-      assert.equal(calB.batch_id, 'batch-step2-auto');
-
-      const calC = store.getCalibrationTrackingForForm('form-auto-cal-c', 1);
-      assert.equal(calC.owner_decision, 'sample_check');
-      assert.equal(calC.owner_decision_source, 'legacy_unknown');
-
-      const calSummary = store.getCalibrationRetrospectiveSummary({ batch_id: 'batch-step2-auto' });
-      assert.equal(calSummary.awaiting_owner_decision_count, 1);
-      assert.equal(calSummary.owner_confirmed_count, 1);
-      assert.equal(calSummary.legacy_unknown_source_count, 1);
-
       // 3. Seed exclusion buckets + 3 priority tiers for selectNextStoreBatch
       const addForm = (id, status, opts = {}) => {
         store.upsertCandidateForm({
@@ -2923,6 +1794,15 @@ test('Step 2 auto-wiring & store queue: runPhase2Batch upserts calibration_track
           });
         }
       };
+
+      for (const [formId, decision, source] of [
+        ['owner-kept', 'keep', 'owner_confirmed'],
+        ['legacy-sample', 'sample_check', 'legacy_unknown'],
+      ]) {
+        addForm(formId, 'evaluated');
+        store.upsertCalibrationTracking({ form_id: formId, spec_version: 1,
+          system_verdict: 'pending_evidence', owner_decision: decision, owner_decision_source: source });
+      }
 
       // Exclusions
       addForm('squirrel-basic', 'discovered');
@@ -2996,7 +1876,6 @@ test('Step 2 auto-wiring & store queue: runPhase2Batch upserts calibration_track
           'form-elig-t1-g1b',
           'form-elig-t1-disc',
           'form-elig-t2-uneval',
-          'form-auto-cal-a',
           'form-elig-t3-pending-rev',
         ],
       );
@@ -3011,7 +1890,7 @@ test('Step 2 auto-wiring & store queue: runPhase2Batch upserts calibration_track
       // Pending-pool isolation ("待拍板池")
       store.markFormsPresented(['form-elig-t1-g1b', 'form-elig-t1-disc'], '2026-11-27T10:00:00Z');
       const pull2 = store.selectNextStoreBatch({ limit: 10, asOfDate: '2026-11-27' });
-      assert.deepEqual(pull2.selected.map(x => x.form_id), ['form-elig-t2-uneval', 'form-auto-cal-a', 'form-elig-t3-pending-rev']);
+      assert.deepEqual(pull2.selected.map(x => x.form_id), ['form-elig-t2-uneval', 'form-elig-t3-pending-rev']);
       assert.equal(pull2.pending_pool_skipped_count, 2);
       assert.deepEqual(pull2.pending_pool_form_ids, ['form-elig-t1-g1b', 'form-elig-t1-disc']);
 
@@ -3021,7 +1900,7 @@ test('Step 2 auto-wiring & store queue: runPhase2Batch upserts calibration_track
       const pullInclude = store.selectNextStoreBatch({ limit: 5, includeShown: true, asOfDate: '2026-11-27' });
       assert.deepEqual(
         pullInclude.selected.map(x => x.form_id),
-        ['form-elig-t2-uneval', 'form-auto-cal-a', 'form-elig-t3-pending-rev', 'form-elig-t1-g1b', 'form-elig-t1-disc'],
+        ['form-elig-t2-uneval', 'form-elig-t3-pending-rev', 'form-elig-t1-g1b', 'form-elig-t1-disc'],
       );
       assert.equal(pullInclude.pending_pool_skipped_count, 0);
     } finally {

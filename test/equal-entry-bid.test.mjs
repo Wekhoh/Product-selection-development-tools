@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scoreCandidate } from '../src/scoring.mjs';
-import { runCli } from '../src/cli.mjs';
+import { runPhase2Cli } from '../src/phase2-cli.mjs';
 
 const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url), 'utf8'));
 const reading = (value, unit, extra = {}) => ({ value, unit, evidence: ['synthetic-entry'], ...extra });
@@ -115,7 +115,7 @@ test('the CLI and Chinese card disclose equal weighting and preserve unknown mon
     writeFileSync(join(directory, 'profile.json'), JSON.stringify(profile));
     const output = join(directory, 'report');
     let stderr = '';
-    assert.equal(await runCli(['--input', join(directory, 'batch.json'), '--profile', join(directory, 'profile.json'), '--output', output],
+    assert.equal(await runPhase2Cli(['export-report', '--db', ':memory:', '--batch', join(directory, 'batch.json'), '--profile', join(directory, 'profile.json'), '--output', output],
       { stdout: { write() {} }, stderr: { write(value) { stderr += value; } } }), 0, stderr);
     const result = JSON.parse(readFileSync(join(output, 'result.json'), 'utf8'));
     assert.equal(result.candidates[0].items.find(row => row.id === 'relevant_purchase_entry_bid').score, 9);

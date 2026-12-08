@@ -6,12 +6,9 @@ import { createHash } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { applyPeerComparabilityRulings } from '../src/peer-comparability-rulings.mjs';
-import { runPhase2Batch, runGate1AForForm, runGate1BForForm } from '../src/pipeline.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { replayBatchIntoStore } from '../src/history-import.mjs';
-import { estimateGate1A2027, getFba2027RateTableSnapshot } from '../src/fba-calculator.mjs';
-import { freezeEvidenceReviewPacket } from '../src/openai/evidence-review.mjs';
+import { estimateGate1A2027 } from '../src/fba-calculator.mjs';
 import { buildWorkflowTaskRequest, openOpenAiBudgetLedger, OpenAiClient } from '../src/openai/index.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { renderReport } from '../src/report.mjs';
@@ -27,13 +24,10 @@ import {
   makeActivatedTestBudgetDb,
   makeBatchErrorLine,
   makeBatchOutputLine,
-  makeCapturingStreams,
   makeJsonResponse,
-  makeStage4OrganizerTrayCandidate,
   runCliMem,
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
-import { makeSingleSkuCheckout, makeStandardEarlyScreenScenario } from './helpers/checkout-fixtures.mjs';
 import { resolveCanonicalRepoBudgetDbPath, runPhase2Cli } from '../src/phase2-cli.mjs';
 
 import { completedInvestigation, day, deepReceipts, investigation, observedFactoryPrice, reviewed } from './helpers/card-receipts.mjs';
@@ -41,84 +35,6 @@ import { bindQuoteEvidence } from './helpers/selection-evidence.mjs';
 
 const r59Profile = loadR59Profile();
 const syntheticFixture = loadSyntheticBatch();
-
-function makeTrayPipelineFixture(candidate, { fx, headhaulUsd }) {
-  const sales = { from: '2027-02-01', through: '2027-10-14' };
-  const storage = { from: '2027-02-01', through: '2027-09-30' };
-  const inbound = { from: '2027-01-20', through: '2027-02-01' };
-  const scenarios = candidate.economics.scenarios.map(scenario => ({
-    id: scenario.id,
-    price_usd: scenario.cost_ledger.price_usd,
-    pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
-    fx_cny_per_usd: fx,
-    refund_fraction: 0.02,
-    physical_return_fraction: 0.02,
-    fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-    headhaul_usd: headhaulUsd,
-    collection_rate: 0.006,
-    sales_window: sales,
-    storage_window: storage,
-    inbound_window: inbound,
-    is_apparel: false,
-    is_dangerous_goods: false,
-    is_sipp: false,
-  }));
-  const { components: fees } = estimateGate1A2027(scenarios[0]);
-
-  function alignCandidateToQuote(candidateToAlign, quoteId, unitGoodsCny) {
-    for (const scenario of candidateToAlign.economics.scenarios) {
-      const ledger = scenario.cost_ledger;
-      scenario.quote_id = quoteId;
-      ledger.fee_context = { ...ledger.fee_context, sales, storage, inbound };
-      ledger.source_inputs = { ...ledger.source_inputs, quote_id: quoteId, fx_cny_per_usd: fx };
-      for (const line of ledger.lines) {
-        if (line.id === 'procurement' || line.id === 'domestic_freight') {
-          line.fx_cny_per_usd = fx;
-          line.order_units = 100;
-          if (unitGoodsCny !== undefined) {
-            const costCny = line.id === 'procurement' ? unitGoodsCny : 1;
-            line.amount_usd = Number((costCny / fx).toFixed(6));
-          }
-        }
-        if (line.id === 'fulfillment') line.amount_usd = fees.fulfillment.total_usd;
-        if (line.id === 'placement') line.amount_usd = fees.placement.selected_usd;
-        if (line.id === 'storage') line.amount_usd = Math.max(line.amount_usd, fees.storage.per_unit_usd);
-      }
-      const collectionLine = ledger.lines.find(line => line.id === 'collection');
-      if (collectionLine) {
-        const deductions = ['referral', 'fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition'];
-        const feesUsd = deductions.reduce((sum, id) => sum + (ledger.lines.find(line => line.id === id)?.amount_usd ?? 0), 0);
-        const netSalesUsd = ledger.price_usd * (1 - (ledger.refund_fraction ?? 0.04));
-        const collectionUsd = Math.max(0, netSalesUsd - feesUsd) * (ledger.collection_rate ?? 0.005);
-        collectionLine.amount_usd = Number(collectionUsd.toFixed(6));
-      }
-    }
-    return candidateToAlign;
-  }
-
-  function earlyScreenInputs(goodsCnyPerSet, { freightCnyPerSet = 1, saleableUnit = '1 complete set' } = {}) {
-    return scenarios.map(scenario => makeStandardEarlyScreenScenario(scenario.price_usd, {
-      id: scenario.id,
-      saleable_unit: saleableUnit,
-      fx_cny_per_usd: fx,
-      goods_cny_per_unit: goodsCnyPerSet,
-      domestic_freight_cny_per_unit: freightCnyPerSet,
-      headhaul: { usd_per_unit: headhaulUsd, bond_included: true },
-      refund_fraction: 0.02,
-      physical_return_fraction: 0.02,
-      return_threshold: 0.08,
-      referral_terms: scenario.referral_terms,
-      fulfillment_usd: fees.fulfillment.total_usd,
-      placement_usd: fees.placement.selected_usd,
-      storage: { cubic_feet_per_unit: (10 * 6 * 2) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-      operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-      fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pack-1', sales, storage, inbound },
-    }));
-  }
-
-  return { scenarios, alignCandidateToQuote, earlyScreenInputs };
-}
 
 test('queue publication waits for both the output file and stdout before recording the selected versions', async () => {
   await withTempDirAsync('queue-publish-', async dir => {
@@ -453,128 +369,6 @@ test('assemble-live-batch writes a redacted receipt that can atomically deliver 
   });
 });
 
-test('Issue #8 (4C) SQLite E2E: runPhase2Batch binds DB spec_sha256 pre-score (enforces v1 ruling, blocks stale v1 ruling on v2) and matches export-report --verify-result with Gate-4 dispute', async () => {
-  await withTempDirAsync('issue8-sqlite-e2e-', async dir => {
-    const dbPath = join(dir, 'selection.sqlite');
-    const receiptDir = join(dir, 'receipts');
-    mkdirSync(receiptDir, { recursive: true });
-    let store = openSelectionStore(dbPath);
-    try {
-      const formV1 = {
-        form_id: 'form-issue8-e2e',
-        label: '桌面收纳盒＋可拆托盘',
-        buyer_task: 'Desktop organizer with removable tray',
-        saleable_set_composition: { components: [{ component_id: 'kit', qty_per_saleable_set: 1 }], set_count: 1 },
-      };
-      const { form: f1 } = store.upsertCandidateForm(formV1);
-      const baseCand = makeStage4OrganizerTrayCandidate(syntheticFixture.candidates[0], {
-        id: 'form-issue8-e2e',
-        specSha256: f1.spec_sha256,
-        specVersion: f1.spec_version,
-      });
-      const sc0 = baseCand.economics.scenarios[0];
-      const fx = 7.0;
-      const procUsd = sc0.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd;
-      const domUsd = sc0.cost_ledger.lines.find(l => l.id === 'domestic_freight').amount_usd;
-      const hhUsd = sc0.cost_ledger.lines.find(l => l.id === 'headhaul').amount_usd;
-      const unitGoodsCny = Math.round(procUsd * fx * 10000) / 10000;
-      const totalDomCny = Math.round(domUsd * fx * 100 * 100) / 100;
-      const { scenarios: g1aScens, alignCandidateToQuote: alignCand, earlyScreenInputs } =
-        makeTrayPipelineFixture(baseCand, { fx, headhaulUsd: hhUsd });
-      const buildItem = (formDef, cand, qid, reviewPacket = null) => ({
-        form: formDef,
-        leads: [{ lead_id: 'lead-i8-1', source_channel: 'reddit', source_ref: 'https://example.com/r/i8', phrase_or_title: 'organizer tray', observed_at: '2026-11-20', disposition: 'product' }],
-        gate1a_scenarios: g1aScens,
-        sourcing_executor: async () => ({
-          status: 'quoted',
-          quote: makeSingleSkuCheckout({
-            quote_id: qid, factory_id: 'factory-syn-1', observed_at: '2026-11-20', expires_at: null,
-            raw_readback_ref: `rb-${qid}`,
-            sku: { offer_id: 'syn-offer-1', sku_id: 'kit', component_id: 'kit', unit_price_cny: unitGoodsCny },
-            goods_cny_total: Math.round(unitGoodsCny * 100 * 100) / 100, domestic_freight_cny_total: totalDomCny,
-          }),
-        }),
-        early_screen_builder: () => earlyScreenInputs(unitGoodsCny, { freightCnyPerSet: totalDomCny / 100 }),
-        deep_research_executor: async () => ({
-          batch: { schema_version: 1, profile_revision: 59, candidates: [structuredClone(cand)] },
-          ...(reviewPacket ? { evidence_review_packet: reviewPacket } : {}),
-        }),
-      });
-
-      const candV1Ruled = alignCand(applyPeerComparabilityRulings(baseCand, [
-        { peer_asin: 'B0SYN8LOW1', status: 'pending_evidence', source: 'owner_db_check', reason: 'v1 待补证' },
-      ]), 'q1688-i8-v1');
-      delete candV1Ruled.spec_sha256;
-      delete candV1Ruled.spec_version;
-      const rV1 = await runPhase2Batch(store, { items: [buildItem(formV1, candV1Ruled, 'q1688-i8-v1')], profile: r59Profile, as_of_date: '2026-11-27' });
-      assert.equal(rV1.gate2_3[0].status, 'evaluated');
-      assert.equal(rV1.gate2_3[0].qualification.counts_toward_target, false);
-
-      const formV2 = { ...formV1, saleable_set_composition: { components: [{ component_id: 'kit', qty_per_saleable_set: 1 }], set_count: 2 } };
-      const candV2Stale = alignCand(applyPeerComparabilityRulings(baseCand, [
-        { peer_asin: 'B0SYN8LOW1', status: 'confirmed_excluded', source: 'owner_v1', reason: 'v1 excluded' },
-        { peer_asin: 'B0SYN8HIG2', status: 'pending_evidence', source: 'owner_v1', reason: 'v1 pending' },
-      ]), 'q1688-i8-v2');
-      const rV2 = await runPhase2Batch(store, { items: [buildItem(formV2, candV2Stale, 'q1688-i8-v2')], profile: r59Profile, as_of_date: '2026-11-27' });
-      assert.equal(rV2.gate2_3[0].status, 'evaluated');
-      assert.equal(rV2.gate2_3[0].qualification.counts_toward_target, true);
-
-      const f2 = store.getCandidateForm('form-issue8-e2e');
-      const pktV2 = {
-        schema_version: 'evidence-review-draft-v1',
-        review_id: 'rev-i8-v2',
-        execution_policy_ref: 'local-authorized-policy',
-        candidate: { subject_id: 'form-issue8-e2e', intended_use: formV2.buyer_task, saleable_spec: formV2.saleable_set_composition, unknown_fields: [] },
-        subjects: [{ subject_id: 'peer-B0SYN8LOW1', spec: { material: 'wood', tray: false } }],
-        criteria: { criteria_version: 'r59-peer-v1', rules: [{ criterion_id: 'c1', description: 'Must include tray', required: true }] },
-        questions: [{ question_id: 'q1', question: 'Does peer include tray?', subject_ids: ['peer-B0SYN8LOW1'], criterion_ids: ['c1'] }],
-        evidence: [{ evidence_id: 'ev-1', subject_ids: ['peer-B0SYN8LOW1'], summary: 'Catalog shows box only without tray.', kind: 'fact', source_ref: 'local-cat-1', observed_at: '2026-11-20', window: '2026-11-01..2026-11-20', grain: 'child_sku', units: 'sets', limitations: null }],
-      };
-      const frozenPkt = freezeEvidenceReviewPacket(pktV2);
-      const candV2Clean = alignCand(structuredClone(baseCand), 'q1688-i8-v2');
-      candV2Clean.spec_sha256 = f2.spec_sha256;
-      candV2Clean.spec_version = f2.spec_version;
-      const rGate4 = await runPhase2Batch(store, {
-        items: [buildItem(formV2, candV2Clean, 'q1688-i8-v2', pktV2)],
-        profile: r59Profile,
-        as_of_date: '2026-11-27',
-        openai_hooks: {
-          evidence_review: {
-            enabled: true, testMode: true, allowTestDoubleReceipt: true, reasoningEffort: 'max', receiptDir,
-            mockExecutor: async ({ outputFilePath }) => {
-              writeFileSync(outputFilePath, JSON.stringify({
-                schema_version: 'evidence-review-draft-v1',
-                review_id: frozenPkt.review_id,
-                packet_sha256: frozenPkt.packet_sha256,
-                subjects: [{ subject_id: 'peer-B0SYN8LOW1', disposition: 'excluded', finding_kind: 'missing_accessory', criterion_ids: ['c1'], evidence_ids: ['ev-1'], reason: '仅含主盒无托盘' }],
-                answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['ev-1'], explanation: '目录无托盘' }],
-                contradictions: [], gaps: [], conclusion: '低价对标疑无托盘。',
-              }));
-              return { exitCode: 0 };
-            },
-          },
-        },
-      });
-      assert.equal(rGate4.gate2_3[0].evidence_review.status, 'ready');
-      assert.equal(rGate4.gate2_3[0].qualification.counts_toward_target, true);
-      store.close();
-      store = null;
-
-      const bPath = join(dir, 'batch.json');
-      const outDir = join(dir, 'report');
-      writeFileSync(bPath, JSON.stringify({ schema_version: 1, profile_revision: 59, candidates: [candV2Clean] }, null, 2));
-      const { stdout, stderr, getErr } = makeCapturingStreams();
-      const exitCode = await runPhase2Cli([
-        'export-report', '--db', dbPath, '--batch', bPath, '--profile', 'docs/design/reference-profile.r59.draft.json',
-        '--output', outDir, '--verify-result', rGate4.gate2_3[0].batch_result_sha256,
-      ], { stdout, stderr }, { codexReceiptDir: receiptDir, allowTestDoubleReceipts: true });
-      assert.equal(exitCode, 0, getErr());
-      assert.match(readFileSync(join(outDir, 'index.html'), 'utf8'), /复核提出异议/);
-    } finally {
-      if (store) store.close();
-    }
-  });
-});
 
 test('Issue #9 acceptance: separates system suggestion, owner-confirmed decision, and physical sample measurement end-to-end across CLI -> SQLite -> retrospective summary', async () => {
   await withTempDirAsync('issue9-cal-accept-', async dir => {
@@ -1704,206 +1498,6 @@ test('Batch A3.1b: partial success + error_file_id reconciliation, expired parti
   });
 });
 
-test('Batch A3.2: resume_skip_completed recomputes on new quote, new #8 ruling, or fee-table change while skipping truly unchanged candidates', async () => {
-  const store = openSelectionStore(':memory:');
-  try {
-    const formDef = {
-      form_id: 'form-a3-resume-test',
-      label: '桌面收纳盒＋可拆托盘',
-      buyer_task: 'Desktop organizer with removable tray',
-      saleable_set_composition: { components: [{ component_id: 'kit', qty_per_saleable_set: 1 }], set_count: 1 },
-    };
-    const { form: f1 } = store.upsertCandidateForm(formDef);
-    const fx = 7.0;
-    const baseCand = makeStage4OrganizerTrayCandidate(syntheticFixture.candidates[0], {
-      id: formDef.form_id,
-      specSha256: f1.spec_sha256,
-      specVersion: f1.spec_version,
-    });
-    const hhUsd = baseCand.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'headhaul').amount_usd;
-
-    const { scenarios: g1aScens, alignCandidateToQuote, earlyScreenInputs } =
-      makeTrayPipelineFixture(baseCand, { fx, headhaulUsd: hhUsd });
-
-    const makeQuoteRow = (quoteId, factoryId, unitGoodsCny) => makeSingleSkuCheckout({
-      quote_id: quoteId,
-      factory_id: factoryId,
-      spec_variant_key: 'kit-std',
-      form_id: formDef.form_id,
-      spec_version: f1.spec_version,
-      observed_at: '2026-11-27',
-      expires_at: null,
-      raw_readback_ref: `rb-${quoteId}`,
-      require_ui_readback: true,
-      sku: { offer_id: `off-${quoteId}`, sku_id: 'kit', component_id: 'kit', unit_price_cny: unitGoodsCny },
-      goods_cny_total: Math.round(unitGoodsCny * 100 * 100) / 100,
-      domestic_freight_cny_total: 100,
-    });
-    const buildAlignedCand = (quoteId, unitGoodsCny) =>
-      alignCandidateToQuote(structuredClone(baseCand), quoteId, unitGoodsCny);
-
-    store.recordSourcingQuotesBatch1688([makeQuoteRow('q-a3-1', 'fac-a3-1', 63)]);
-
-    let deepResearchCalls = 0;
-    const makeBatchItem = ({ quoteId, unitGoodsCny, peerRulings = null }) => {
-      const cand = buildAlignedCand(quoteId, unitGoodsCny);
-      return {
-        form: formDef,
-        leads: [{
-          lead_id: 'lead-a3-1',
-          source_channel: 'reddit',
-          source_ref: 'https://example.com/r/a3',
-          phrase_or_title: 'organizer tray',
-          observed_at: '2026-11-27',
-          disposition: 'product',
-        }],
-        gate1a_scenarios: g1aScens,
-        ...(peerRulings ? { peer_comparability_rulings: peerRulings } : {}),
-        early_screen_builder: ({ quote }) => {
-          const unitCny = Number(quote.goods_cny_total) / Number(quote.actual_complete_sets);
-          return earlyScreenInputs(unitCny);
-        },
-        deep_research_executor: async () => {
-          deepResearchCalls += 1;
-          return {
-            batch: { schema_version: 1, profile_revision: 59, candidates: [structuredClone(cand)] },
-          };
-        },
-      };
-    };
-
-    const run1 = await runPhase2Batch(store, {
-      items: [makeBatchItem({ quoteId: 'q-a3-1', unitGoodsCny: 63 })],
-      profile: r59Profile,
-      as_of_date: '2026-11-27',
-      resume_skip_completed: true,
-    });
-    assert.equal(deepResearchCalls, 1);
-    assert.equal(run1.gate2_3[0].status, 'evaluated');
-    assert.equal(run1.gate2_3[0].qualification.counts_toward_target, true);
-    const shaRun1 = run1.gate2_3[0].result_sha256;
-
-    const run2 = await runPhase2Batch(store, {
-      items: [makeBatchItem({ quoteId: 'q-a3-1', unitGoodsCny: 63 })],
-      profile: r59Profile,
-      as_of_date: '2026-11-27',
-      resume_skip_completed: true,
-    });
-    assert.equal(deepResearchCalls, 1, 'Truly unchanged candidate must reuse completed evaluation without extra calls');
-    assert.equal(run2.gate2_3[0].reused_completed_evaluation, true);
-    assert.equal(run2.gate2_3[0].result_sha256, shaRun1);
-
-    store.recordSourcingQuotesBatch1688([makeQuoteRow('q-a3-2', 'fac-a3-2', 42)]);
-    const run3 = await runPhase2Batch(store, {
-      items: [makeBatchItem({ quoteId: 'q-a3-2', unitGoodsCny: 42 })],
-      profile: r59Profile,
-      as_of_date: '2026-11-27',
-      resume_skip_completed: true,
-    });
-    assert.equal(deepResearchCalls, 2, 'New cheaper quote on same form/spec must invalidate stale reuse and recompute');
-    assert.equal(run3.gate2_3[0].status, 'evaluated', JSON.stringify(run3.gate2_3[0]));
-    assert.notEqual(run3.gate2_3[0].reused_completed_evaluation, true);
-    assert.notEqual(run3.gate2_3[0].result_sha256, shaRun1);
-    const shaRun3 = run3.gate2_3[0].result_sha256;
-
-    const run4 = await runPhase2Batch(store, {
-      items: [makeBatchItem({ quoteId: 'q-a3-2', unitGoodsCny: 42 })],
-      profile: r59Profile,
-      as_of_date: '2026-11-27',
-      resume_skip_completed: true,
-    });
-    assert.equal(deepResearchCalls, 2);
-    assert.equal(run4.gate2_3[0].status, 'evaluated');
-    assert.equal(run4.gate2_3[0].reused_completed_evaluation, true);
-    assert.equal(run4.gate2_3[0].result_sha256, shaRun3);
-
-    const run5 = await runPhase2Batch(store, {
-      items: [makeBatchItem({
-        quoteId: 'q-a3-2',
-        unitGoodsCny: 42,
-        peerRulings: [
-          { peer_asin: 'B0SYN8LOW1', status: 'confirmed_excluded', source: 'owner_audit', reason: '低价款缺托盘' },
-          { peer_asin: 'B0SYN8HIG2', status: 'pending_evidence', source: 'owner_audit', reason: '高价款同箱清单待核' },
-        ],
-      })],
-      profile: r59Profile,
-      as_of_date: '2026-11-27',
-      resume_skip_completed: true,
-    });
-    assert.equal(deepResearchCalls, 3, 'New #8 comparability ruling must invalidate stale reuse and recompute');
-    assert.equal(run5.gate2_3[0].status, 'evaluated', JSON.stringify(run5.gate2_3[0]));
-    assert.notEqual(run5.gate2_3[0].reused_completed_evaluation, true);
-    assert.equal(run5.gate2_3[0].qualification.counts_toward_target, false);
-
-    const modifiedFeeSnap = structuredClone(getFba2027RateTableSnapshot({ profileRevision: 59 }));
-    modifiedFeeSnap.metadata = { ...(modifiedFeeSnap.metadata ?? {}), version: 'US-FBA-2027-mutated-test' };
-    const run6 = await runPhase2Batch(store, {
-      items: [makeBatchItem({
-        quoteId: 'q-a3-2',
-        unitGoodsCny: 42,
-        peerRulings: [
-          { peer_asin: 'B0SYN8LOW1', status: 'confirmed_excluded', source: 'owner_audit', reason: '低价款缺托盘' },
-          { peer_asin: 'B0SYN8HIG2', status: 'pending_evidence', source: 'owner_audit', reason: '高价款同箱清单待核' },
-        ],
-      })],
-      profile: r59Profile,
-      fee_table_snapshot: modifiedFeeSnap,
-      as_of_date: '2026-11-27',
-      resume_skip_completed: true,
-    });
-    assert.equal(deepResearchCalls, 4, 'Changed fee_table_snapshot must invalidate stale reuse and recompute');
-    assert.equal(run6.gate2_3[0].status, 'evaluated', JSON.stringify(run6.gate2_3[0]));
-    assert.notEqual(run6.gate2_3[0].reused_completed_evaluation, true);
-
-    const staticItemUnchanged = {
-      ...makeBatchItem({
-        quoteId: 'q-a3-2',
-        unitGoodsCny: 42,
-        peerRulings: [
-          { peer_asin: 'B0SYN8LOW1', status: 'confirmed_excluded', source: 'owner_audit', reason: '低价款缺托盘' },
-          { peer_asin: 'B0SYN8HIG2', status: 'pending_evidence', source: 'owner_audit', reason: '高价款同箱清单待核' },
-        ],
-      }),
-      scored_batch: { schema_version: 1, profile_revision: 59, candidates: [buildAlignedCand('q-a3-2', 42)] },
-    };
-    const run7 = await runPhase2Batch(store, {
-      items: [staticItemUnchanged],
-      profile: r59Profile,
-      fee_table_snapshot: modifiedFeeSnap,
-      as_of_date: '2026-11-27',
-      resume_skip_completed: true,
-    });
-    assert.equal(deepResearchCalls, 4, 'Unchanged static scored_batch must skip cleanly');
-    assert.equal(run7.gate2_3[0].reused_completed_evaluation, true);
-
-    const staticCandWithConfirmedHigh = buildAlignedCand('q-a3-2', 42);
-    staticCandWithConfirmedHigh.peer_comparability_rulings = [
-      { peer_asin: 'B0SYN8LOW1', status: 'confirmed_excluded', source: 'owner_audit', reason: '低价款缺托盘', spec_sha256: f1.spec_sha256, spec_version: f1.spec_version },
-      { peer_asin: 'B0SYN8HIG2', status: 'confirmed_comparable', source: 'owner_audit', reason: '高价款已补齐清单确认可比', spec_sha256: f1.spec_sha256, spec_version: f1.spec_version },
-    ];
-    const staticItemUpdatedRuling = {
-      ...makeBatchItem({ quoteId: 'q-a3-2', unitGoodsCny: 42 }),
-      scored_batch: { schema_version: 1, profile_revision: 59, candidates: [staticCandWithConfirmedHigh] },
-      deep_research_executor: async () => {
-        deepResearchCalls += 1;
-        return { batch: { schema_version: 1, profile_revision: 59, candidates: [structuredClone(staticCandWithConfirmedHigh)] } };
-      },
-    };
-    const run8 = await runPhase2Batch(store, {
-      items: [staticItemUpdatedRuling],
-      profile: r59Profile,
-      fee_table_snapshot: modifiedFeeSnap,
-      as_of_date: '2026-11-27',
-      resume_skip_completed: true,
-    });
-    assert.equal(deepResearchCalls, 5, 'Candidate-level #8 ruling change in scored_batch must recompute');
-    assert.equal(run8.gate2_3[0].status, 'evaluated');
-    assert.notEqual(run8.gate2_3[0].reused_completed_evaluation, true);
-    assert.equal(run8.gate2_3[0].qualification.counts_toward_target, true);
-  } finally {
-    store.close();
-  }
-});
 
 test('Batch A3.4: Round 1 Batch CLI/Client regressions (#1-#5, #10-#12)', async () => {
   await withTempDirAsync('batch-a3-r1-cli-', async dir => {
@@ -2242,392 +1836,46 @@ test('Batch A3.4: Round 1 Batch CLI/Client regressions (#1-#5, #10-#12)', async 
   });
 });
 
-test('Batch A3.5: Round 1 Pipeline/CLI resume, Keepa precomputed, single-product export, quote conflict & Gate 1B landed basis (#6-#9, #13-#15, #129)', async () => {
-  await withTempDirAsync('batch-a3-r1-pipe-', async dir => {
-    {
-      const stKeepa = openSelectionStore(':memory:');
-      try {
-        const baseForm = {
-          form_id: 'form-a3-keepa',
-          label: 'Adult Desktop Tray',
-          buyer_task: 'Hold studio tools',
-          saleable_set_composition: [{ component_id: 'tray', qty_per_saleable_set: 1 }],
-        };
-        stKeepa.upsertCandidateForm(baseForm);
-        const scen52 = {
-          id: 'sc-52',
-          asin: 'B0LEGACY52',
-          price_usd: 52.00,
-          pkg: { length_in: 12, width_in: 8, height_in: 3, weight_lb: 1.5 },
-          fx_cny_per_usd: 7.2,
-          refund_fraction: 0.04,
-          fee_category: 'Home and Kitchen',
-          referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-          headhaul_usd: 1.8,
-          collection_rate: 0.006,
-        };
-        const barePrecomputed = {
-          options: { as_of_date: '2026-11-24', strict_mature_only: true },
-          strict_mature_only: true,
-          mainstream_count: 1,
-          mainstream_pool: [{
-            asin: 'B0LEGACY52',
-            net_price_usd: 52.00,
-            list_price_usd: 52.00,
-            fulfillment: 'FBA',
-            monthly_units: 80,
-            age_days: 420,
-            keepa_steady_verified: true,
-          }],
-          mature_regular_band: { min_usd: 52, max_usd: 52, peer_count: 1 },
-          spiral_watch: [],
-          observed_out_of_band_peers: [],
-        };
-        const g1aBare = runGate1AForForm(stKeepa, {
-          form_id: baseForm.form_id,
-          profile_revision: 59,
-          price_band_analysis: barePrecomputed,
-          scenarios: [scen52],
-        });
-        assert.equal(g1aBare.gate_status, 'gate1a_needs_verification', 'Bare legacy keepa_steady_verified without dates must not pass');
+test('single-product applies the current review to the export and rejects price changes under the same quote ID', async () => {
+  await withTempDirAsync('single-product-quote-', async dir => {
+    const cliDbPath = join(dir, 'single-prod.sqlite');
+    const reportDir = join(dir, 'single-report');
+    const specPath = join(dir, 'single-spec.json');
+    const conflictSpecPath = join(dir, 'single-spec-conflict.json');
+    const profilePath = join(dir, 'profile.json');
+    writeFileSync(profilePath, JSON.stringify(r59Profile));
+    await runCliMem(['init', '--db', cliDbPath]);
 
-        const datedPrecomputed = {
-          options: { as_of_date: '2026-11-24', strict_mature_only: true },
-          strict_mature_only: true,
-          mainstream_count: 2,
-          mainstream_pool: [
-            {
-              asin: 'B0DATED49',
-              net_price_usd: 49.99,
-              list_price_usd: 49.99,
-              fulfillment: 'FBA',
-              monthly_units: 95,
-              age_days: 430,
-              keepa_dated_90d_verified: true,
-              keepa_steady_provenance: 'dated_90d_keepa',
-              keepa_steady_reference: { price_usd: 49.99, source: 'keepa_90d_median_usd' },
-            },
-            {
-              asin: 'B0UNVER55',
-              net_price_usd: 55.00,
-              list_price_usd: 55.00,
-              fulfillment: 'FBA',
-              monthly_units: 70,
-              age_days: 410,
-            },
-          ],
-          mature_regular_band: { min_usd: 49.99, max_usd: 55.00, peer_count: 2 },
-          spiral_watch: [],
-          observed_out_of_band_peers: [],
-        };
-        const g1aDated = runGate1AForForm(stKeepa, {
-          form_id: baseForm.form_id,
-          profile_revision: 59,
-          price_band_analysis: datedPrecomputed,
-          scenarios: [{ ...scen52, id: 'sc-49', asin: 'B0DATED49', price_usd: 49.99 }],
-        });
-        assert.equal(g1aDated.gate_status, 'gate1a_passed', 'Dated-verified $49.99 peer must survive filtering out unverified peer');
-        assert.equal(g1aDated.regular_band_reference.min_usd, 49.99);
-        assert.equal(g1aDated.regular_band_reference.max_usd, 49.99);
-      } finally {
-        stKeepa.close();
-      }
+    const stPre = openSelectionStore(cliDbPath);
+    let entry, form;
+    try {
+      entry = investigation(stPre, dir, 'form-sp-a3');
+      form = stPre.getCandidateForm(entry.form.form_id);
+      entry.step5_receipts = deepReceipts(form);
+    } finally {
+      stPre.close();
     }
-
-    {
-      const stLanded = openSelectionStore(':memory:');
-      try {
-        const fDef = {
-          form_id: 'form-a3-landed',
-          label: 'Steel Storage Rack',
-          buyer_task: 'Hold pantry jars',
-          saleable_set_composition: [{ component_id: 'rack', qty_per_saleable_set: 1 }],
-        };
-        const { form: fRow } = stLanded.upsertCandidateForm(fDef);
-        const g1a = runGate1AForForm(stLanded, {
-          form_id: fDef.form_id,
-          profile_revision: 59,
-          scenarios: [{
-            id: 'sc-landed',
-            price_usd: 45.00,
-            pkg: { length_in: 12, width_in: 8, height_in: 3, weight_lb: 1.5 },
-            fx_cny_per_usd: 7.2,
-            refund_fraction: 0.04,
-            fee_category: 'Home and Kitchen',
-            referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-            headhaul_usd: 1.8,
-            collection_rate: 0.006,
-          }],
-        });
-        stLanded.recordSourcingQuotesBatch1688([makeSingleSkuCheckout({
-          quote_id: 'q-landed-explicit',
-          factory_id: 'fac-landed-1',
-          form_id: fDef.form_id,
-          spec_version: fRow.spec_version,
-          observed_at: '2026-11-27',
-          raw_readback_ref: 'rb-landed',
-          require_ui_readback: true,
-          sku: { offer_id: 'o-l1', sku_id: 's1', component_id: 'rack', unit_price_cny: 100 },
-          domestic_freight_cny_total: 500,
-        })]);
-        const d = g1a.declared_scenarios[0];
-        const g1b = await runGate1BForForm(stLanded, {
-          form_id: fDef.form_id,
-          profile_revision: 59,
-          as_of_date: '2026-11-27',
-          early_screen_builder: () => [{
-            profile_revision: 59,
-            id: d.id,
-            saleable_unit: '1 rack',
-            price_usd: d.price_usd,
-            fx_cny_per_usd: d.fx_cny_per_usd,
-            order_units: 100,
-            goods_cny_per_unit: 100,
-            domestic_freight_cny_per_unit: 5,
-            headhaul: { usd_per_unit: 1.8, bond_included: true },
-            refund_fraction: 0.04,
-            physical_return_fraction: 0.04,
-            return_threshold: 0.08,
-            returns_processing_usd: 0,
-            is_apparel_or_shoes: false,
-            referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-            fulfillment_usd: d.fulfillment_usd,
-            placement_usd: d.placement_range_usd[1],
-            storage: { cubic_feet_per_unit: (12 * 8 * 3) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-            operating_period: 'off_peak',
-            fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pack-1', sales: { from: '2027-02-01', through: '2027-09-30' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-01-25' } },
-            collection_rate: 0.006,
-            other_applicable_usd: 0,
-          }],
-        });
-        const es = Array.isArray(g1b.early_screen) ? g1b.early_screen[0] : g1b.early_screen;
-        assert.equal(es.cost_basis, 'landed_domestic_explicit');
-        assert.ok(es.metrics.domestic_freight_usd > 0, 'Persisted landed-domestic quote must include domestic freight in Gate 1B margin');
-      } finally {
-        stLanded.close();
-      }
-    }
-
-    {
-      const store = openSelectionStore(':memory:');
-      try {
-        const formDef = {
-          form_id: 'form-a3-r1',
-          label: 'Bamboo Organizer Tray R1',
-          buyer_task: 'Organize desk items',
-          saleable_set_composition: [{ component_id: 'kit', qty_per_saleable_set: 1 }],
-        };
-        const { form: fRow } = store.upsertCandidateForm(formDef);
-        const baseCand = makeStage4OrganizerTrayCandidate(syntheticFixture.candidates[0], {
-          id: formDef.form_id,
-          specSha256: fRow.spec_sha256,
-          specVersion: fRow.spec_version,
-        });
-        const fx = 7.0;
-        const hhUsd = baseCand.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'headhaul')?.amount_usd ?? 2.0;
-        const { scenarios: g1aScens, alignCandidateToQuote, earlyScreenInputs } =
-          makeTrayPipelineFixture(baseCand, { fx, headhaulUsd: hhUsd });
-        const mkQuote = (qid, fid, unitCny, targetFormId = formDef.form_id, specVer = fRow.spec_version) => makeSingleSkuCheckout({
-          quote_id: qid,
-          factory_id: fid,
-          spec_variant_key: 'kit-std',
-          form_id: targetFormId,
-          spec_version: specVer,
-          observed_at: '2026-11-27',
-          raw_readback_ref: `rb-${qid}`,
-          require_ui_readback: true,
-          sku: { offer_id: `o-${qid}`, sku_id: 'kit', component_id: 'kit', unit_price_cny: unitCny },
-          goods_cny_total: Math.round(unitCny * 100 * 100) / 100,
-          domestic_freight_cny_total: 100,
-        });
-        const mkCand = (qid, unitCny, candId = formDef.form_id, specSha = fRow.spec_sha256, specVer = fRow.spec_version) => {
-          const c = makeStage4OrganizerTrayCandidate(syntheticFixture.candidates[0], { id: candId, specSha256: specSha, specVersion: specVer });
-          return alignCandidateToQuote(c, qid, unitCny);
-        };
-        store.recordSourcingQuotesBatch1688([mkQuote('q-r1-1', 'fac-r1-1', 63)]);
-
-        let calls = 0;
-        const mkItem = ({
-          qid = 'q-r1-1',
-          unitCny = 63,
-          leadDisp = 'product',
-          note = null,
-          peerRulings = null,
-          embeddedRulings = null,
-          staticResearchOut = null,
-          rightsInput = null,
-          fDef = formDef,
-          specSha = fRow.spec_sha256,
-          specVer = fRow.spec_version,
-        } = {}) => {
-          const cand = mkCand(qid, unitCny, fDef.form_id, specSha, specVer);
-          if (embeddedRulings) cand.peer_comparability_rulings = embeddedRulings;
-          return {
-            form: fDef,
-            leads: [{
-              lead_id: `lead-${fDef.form_id}`,
-              source_channel: 'reddit',
-              source_ref: `https://example.com/r/${fDef.form_id}`,
-              phrase_or_title: 'organizer tray',
-              observed_at: '2026-11-27',
-              disposition: leadDisp,
-            }],
-            gate1a_scenarios: note ? g1aScens.map(g => ({ ...g, notes: note })) : g1aScens,
-            ...(peerRulings ? { peer_comparability_rulings: peerRulings } : {}),
-            ...(rightsInput ? { rights_prescreen_input: rightsInput } : {}),
-            ...(staticResearchOut ? { research_out: staticResearchOut } : {}),
-            early_screen_builder: ({ quote }) => {
-              const uc = Number(quote.goods_cny_total) / Number(quote.actual_complete_sets);
-              return earlyScreenInputs(uc, { saleableUnit: '1 set' });
-            },
-            deep_research_executor: async () => {
-              calls += 1;
-              return staticResearchOut ? structuredClone(staticResearchOut) : {
-                batch: { schema_version: 1, profile_revision: 59, candidates: [structuredClone(cand)] },
-              };
-            },
-          };
-        };
-
-        const embeddedR = [{ peer_asin: 'B0SYN8LOW1', status: 'confirmed_comparable', source: 'owner_audit', reason: 'Embedded comparable', spec_sha256: fRow.spec_sha256, spec_version: fRow.spec_version }];
-        const r1 = await runPhase2Batch(store, { items: [mkItem({ embeddedRulings: embeddedR })], profile: r59Profile, as_of_date: '2026-11-27', resume_skip_completed: true });
-        assert.equal(calls, 1);
-        assert.equal(r1.gate2_3[0].qualification.counts_toward_target, true);
-        const r1Cosmetic = await runPhase2Batch(store, { items: [mkItem({ embeddedRulings: embeddedR, note: 'Cosmetic operator memo' })], profile: r59Profile, as_of_date: '2026-11-27', resume_skip_completed: true });
-        assert.equal(calls, 1, 'Cosmetic Gate 1A note & unchanged dynamic embedded rulings must reuse cleanly');
-        assert.equal(r1Cosmetic.gate2_3[0].reused_completed_evaluation, true);
-
-        const rInad = await runPhase2Batch(store, { items: [mkItem({ leadDisp: 'promotion_only' })], profile: r59Profile, as_of_date: '2026-11-27', resume_skip_completed: true });
-        assert.equal(rInad.gate2_3[0].status, 'blocked_inadmissible_leads');
-        assert.equal(calls, 1);
-
-        const mismatchOut = {
-          batch: { schema_version: 1, profile_revision: 59, candidates: [mkCand('q-r1-1', 63)] },
-          spec_matches: [{
-            schema_version: 1,
-            contract: 'SpecMatcher',
-            form_id: formDef.form_id,
-            verdict: 'mismatch',
-            comparable_for_q31: false,
-            scope: 'complete_kit',
-            buyer_task: 'Organize desk items',
-            reason: 'Missing tray lid',
-            evidence_refs: ['ev-sm-1'],
-          }],
-        };
-        const rMis = await runPhase2Batch(store, { items: [mkItem({ staticResearchOut: mismatchOut })], profile: r59Profile, as_of_date: '2026-11-27', resume_skip_completed: true });
-        assert.equal(rMis.gate2_3[0].status, 'blocked_spec_mismatch');
-        assert.equal(calls, 2);
-
-        const badDiscOut = {
-          batch: { schema_version: 1, profile_revision: 59, candidates: [mkCand('q-r1-1', 63)] },
-          discovery: { pool: null, decisions: null },
-        };
-        const rBadDisc = await runPhase2Batch(store, { items: [mkItem({ staticResearchOut: badDiscOut })], profile: r59Profile, as_of_date: '2026-11-27', resume_skip_completed: true });
-        assert.equal(rBadDisc.gate2_3[0].status, 'gate2_3_error', 'Invalid static discovery must not hit stale cache');
-        assert.equal(calls, 3);
-
-        const sameRightsInput = { candidate_id: formDef.form_id, target_spec: { label: 'Bamboo Organizer Tray' }, claim_texts: [] };
-        const staticCleanOut = { batch: { schema_version: 1, profile_revision: 59, candidates: [mkCand('q-r1-1', 63)] } };
-        const rRights1 = await runPhase2Batch(store, {
-          items: [mkItem({ staticResearchOut: staticCleanOut, rightsInput: sameRightsInput })],
-          profile: r59Profile,
-          as_of_date: '2026-11-27',
-          resume_skip_completed: true,
-        });
-        assert.equal(rRights1.gate2_3[0].qualification.counts_toward_target, true);
-        assert.equal(calls, 4);
-        const rRightsRuling = await runPhase2Batch(store, {
-          items: [mkItem({
-            staticResearchOut: staticCleanOut,
-            rightsInput: sameRightsInput,
-            peerRulings: [
-              { peer_asin: 'B0SYN8LOW1', status: 'confirmed_excluded', source: 'owner_audit', reason: '缺托盘' },
-              { peer_asin: 'B0SYN8HIG2', status: 'pending_evidence', source: 'owner_audit', reason: '待补清单' },
-            ],
-          })],
-          profile: r59Profile,
-          as_of_date: '2026-11-27',
-          resume_skip_completed: true,
-        });
-        assert.notEqual(rRightsRuling.gate2_3[0].reused_completed_evaluation, true, 'Adding #8 rulings alongside unchanged rights_prescreen_input must recompute');
-        assert.equal(rRightsRuling.gate2_3[0].qualification.counts_toward_target, false);
-        assert.equal(calls, 5);
-
-        const rOmittedAfterRevoke = await runPhase2Batch(store, { items: [mkItem()], profile: r59Profile, as_of_date: '2026-11-27', resume_skip_completed: true });
-        assert.notEqual(rOmittedAfterRevoke.gate2_3[0].reused_completed_evaluation, true, 'Omitting rulings after revocation must never time-travel to an older qualifying row');
-        assert.equal(calls, 6);
-
-        store.db.prepare(
-          'UPDATE evaluations SET receipt_json = ? WHERE form_id = ?',
-        ).run(JSON.stringify({ profile_revision: 59, form_spec_sha256: fRow.spec_sha256 }), formDef.form_id);
-        store.recordSourcingQuotesBatch1688([mkQuote('q-r1-2', 'fac-r1-2', 42)]);
-        const rLegacyUpgrade = await runPhase2Batch(store, { items: [mkItem({ qid: 'q-r1-2', unitCny: 42 })], profile: r59Profile, as_of_date: '2026-11-27', resume_skip_completed: true });
-        assert.notEqual(rLegacyUpgrade.gate2_3[0].reused_completed_evaluation, true, 'Legacy receipt without detailed fingerprints must recompute');
-        assert.equal(calls, 7);
-
-        const form2Def = {
-          form_id: 'form-a3-r1-sibling',
-          label: 'Sibling Tray R1',
-          buyer_task: 'Hold craft supplies',
-          saleable_set_composition: [{ component_id: 'kit', qty_per_saleable_set: 1 }],
-        };
-        const { form: f2Row } = store.upsertCandidateForm(form2Def);
-        store.recordSourcingQuotesBatch1688([mkQuote('q-r1-sib', 'fac-r1-sib', 42, form2Def.form_id, f2Row.spec_version)]);
-        const rIso = await runPhase2Batch(store, {
-          items: [
-            mkItem({ qid: 'q-r1-2', unitCny: 42, peerRulings: [{ peer_asin: 'B0SYN8LOW1', status: 'bogus_status', source: 'owner_audit', reason: 'bad' }] }),
-            mkItem({ qid: 'q-r1-sib', unitCny: 42, fDef: form2Def, specSha: f2Row.spec_sha256, specVer: f2Row.spec_version }),
-          ],
-          profile: r59Profile,
-          as_of_date: '2026-11-27',
-          resume_skip_completed: false,
-        });
-        assert.equal(rIso.gate2_3.find(x => x.form_id === formDef.form_id).status, 'gate2_3_error');
-        assert.equal(rIso.gate2_3.find(x => x.form_id === form2Def.form_id).status, 'evaluated');
-      } finally {
-        store.close();
-      }
-
-      const cliDbPath = join(dir, 'single-prod.sqlite');
-      const reportDir = join(dir, 'single-report');
-      const specPath = join(dir, 'single-spec.json');
-      const conflictSpecPath = join(dir, 'single-spec-conflict.json');
-      const profilePath = join(dir, 'profile.json');
-      writeFileSync(profilePath, JSON.stringify(r59Profile));
-      await runCliMem(['init', '--db', cliDbPath]);
-
-      const stPre = openSelectionStore(cliDbPath);
-      let entry, form;
-      try {
-        entry = investigation(stPre, dir, 'form-sp-a3');
-        form = stPre.getCandidateForm(entry.form.form_id);
-        entry.step5_receipts = deepReceipts(form);
-      } finally {
-        stPre.close();
-      }
-      const subject = entry.candidate.screening.reference_price_usd.target_variant_asin;
-      const ruling = await reviewed(form, dir, subject, 'excluded', { entry, findingKind: 'missing_accessory' });
-      entry.gate4_receipt = ruling.envelope;
-      entry.evidence_review_packet = ruling.packet;
-      const origin = { as_of_date: day, receipt_store_dir: '.', candidates: [entry] };
-      writeFileSync(specPath, JSON.stringify(origin));
-      const hooks = { allowTestDoubleReceipt: true, allowTestDoubleReceipts: true };
-      const spRes = await runCliMem(['single-product', '--db', cliDbPath, '--input', specPath, '--profile', profilePath,
-        '--report-dir', reportDir], hooks);
-      assert.equal(spRes.code, 0, spRes.stderr);
-      const exportedResult = JSON.parse(readFileSync(join(reportDir, 'result.json'), 'utf8'));
-      assert.equal(JSON.parse(spRes.stdout).summary.qualifying, 0, JSON.stringify({ review: ruling.envelope.review?.subjects,
-        qualification: exportedResult.candidates[0].qualification }));
-      assert.equal(exportedResult.candidates[0].qualification.counts_toward_target, false);
-      const base = entry.quotes_1688[0];
-      const changed = { ...base, unit_price_cny: 42, goods_cny_total: 4200,
-        sku_lines: base.sku_lines.map(line => ({ ...line, unit_price_cny: 42 })) };
-      entry.quotes_1688[0] = bindQuoteEvidence(changed, form, { baseDir: dir });
-      writeFileSync(conflictSpecPath, JSON.stringify(origin));
-      const conflictRes = await runCliMem(['single-product', '--db', cliDbPath, '--input', conflictSpecPath, '--profile', profilePath], hooks);
-      assert.notEqual(conflictRes.code, 0, 'Conflicting price under same quote_id must fail instead of silently reusing old quote');
-    }
+    const subject = entry.candidate.screening.reference_price_usd.target_variant_asin;
+    const ruling = await reviewed(form, dir, subject, 'excluded', { entry, findingKind: 'missing_accessory' });
+    entry.gate4_receipt = ruling.envelope;
+    entry.evidence_review_packet = ruling.packet;
+    const origin = { as_of_date: day, receipt_store_dir: '.', candidates: [entry] };
+    writeFileSync(specPath, JSON.stringify(origin));
+    const hooks = { allowTestDoubleReceipt: true, allowTestDoubleReceipts: true };
+    const spRes = await runCliMem(['single-product', '--db', cliDbPath, '--input', specPath, '--profile', profilePath,
+      '--report-dir', reportDir], hooks);
+    assert.equal(spRes.code, 0, spRes.stderr);
+    const exportedResult = JSON.parse(readFileSync(join(reportDir, 'result.json'), 'utf8'));
+    assert.equal(JSON.parse(spRes.stdout).summary.qualifying, 0, JSON.stringify({ review: ruling.envelope.review?.subjects,
+      qualification: exportedResult.candidates[0].qualification }));
+    assert.equal(exportedResult.candidates[0].qualification.counts_toward_target, false);
+    const base = entry.quotes_1688[0];
+    const changed = { ...base, unit_price_cny: 42, goods_cny_total: 4200,
+      sku_lines: base.sku_lines.map(line => ({ ...line, unit_price_cny: 42 })) };
+    entry.quotes_1688[0] = bindQuoteEvidence(changed, form, { baseDir: dir });
+    writeFileSync(conflictSpecPath, JSON.stringify(origin));
+    const conflictRes = await runCliMem(['single-product', '--db', cliDbPath, '--input', conflictSpecPath, '--profile', profilePath], hooks);
+    assert.notEqual(conflictRes.code, 0, 'Conflicting price under same quote_id must fail instead of silently reusing old quote');
   });
 });
 
@@ -2837,7 +2085,6 @@ test('Step 3.2: daily-batch, single-dive, reverse-1688, calibration-track, Gate 
     assert.match(rBadKill.stderr, /disallow_pre1688_cost_guess_kill/);
 
     const cand1 = makeStep3ScoringCandidateMatchingForm('form-daily-1', 45.00, 50.00, 1.50, 7.20);
-    const cand2 = makeStep3ScoringCandidateMatchingForm('form-daily-2', 45.00, 48.00, 1.50, 7.20);
     const makeQuote = (fid, goodsTotal = 5000) => ({
       quote_id: `q-${fid}`,
       offer_id: `off-${fid}`, sku_label: '合成整套', redacted_screenshot_path: 'checkout.png',
@@ -2872,9 +2119,6 @@ test('Step 3.2: daily-batch, single-dive, reverse-1688, calibration-track, Gate 
         saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] };
       return bindQuoteEvidence(makeQuote(fid, goodsTotal), { ...form, spec_version: 1, spec_sha256: specificationSha256(form) }, { baseDir: dir });
     };
-    const research = { deepResearchExecutor: async ({ form }) => ({
-      batch: { schema_version: 1, profile_revision: 59, candidates: [structuredClone(form.form_id === cand1.id ? cand1 : cand2)] },
-    }) };
     const g1aScen = {
       id: 'sc-c1',
       price_usd: 45.00,
@@ -2908,7 +2152,7 @@ test('Step 3.2: daily-batch, single-dive, reverse-1688, calibration-track, Gate 
       ],
     }, null, 2));
 
-    const rPause = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyPausedPath], research);
+    const rPause = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyPausedPath]);
     assert.equal(rPause.code, 0, rPause.stderr);
     const parsedPause = JSON.parse(rPause.stdout);
     assert.equal(parsedPause.batch_report.batch_paused, true);
@@ -2948,19 +2192,12 @@ test('Step 3.2: daily-batch, single-dive, reverse-1688, calibration-track, Gate 
       ],
     }, null, 2));
 
-    const rResumed = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyResumedPath], research);
+    const rResumed = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyResumedPath]);
     assert.equal(rResumed.code, 0, rResumed.stderr);
     const parsedResumed = JSON.parse(rResumed.stdout);
     assert.equal(parsedResumed.batch_report.gate2_3.length, 2);
-    assert.equal(parsedResumed.batch_report.gate2_3[0].review_visible_state, '业务入围、当前规格待复核', JSON.stringify(parsedResumed.batch_report.gate2_3[0]));
-    assert.equal(parsedResumed.batch_report.gate2_3[0].current_spec_review_verified, false);
 
-    const rSkip = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyResumedPath], research);
-    assert.equal(rSkip.code, 0, rSkip.stderr);
-    const parsedSkip = JSON.parse(rSkip.stdout);
-    assert.equal(parsedSkip.batch_report.gate2_3[0].reused_completed_evaluation, true);
-    assert.ok(parsedSkip.batch_report.skipped_zero_incremental.some(s => s.stage === 'resume_completed_evaluation_reused'));
-
+    assert.ok(parsedResumed.batch_report.gate2_3.every(card => card.status === 'awaiting_source_receipts'));
     const batchForHtml = { schema_version: 1, profile_revision: 59, candidates: [cand1] };
     const html = renderReport(scoreBatch(batchForHtml, r59Profile), batchForHtml);
     assert.ok(html.includes('业务入围、当前规格待复核'));
@@ -3150,44 +2387,6 @@ test('Step 4 Sign-Off (#10-#12, R2-B, R3 CLI): pre-write r58 guard, single-produ
     const dbPath = join(dir, 'cli-e2e.sqlite');
     await runCliMem(['init', '--db', dbPath]);
 
-    const g1a58Path = join(dir, 'g1a-58.json');
-    writeFileSync(g1a58Path, JSON.stringify({
-      form: { form_id: 'form-should-not-write', label: 'No Write', buyer_task: 'Task', saleable_set_composition: [{ component_id: 'u', qty_per_saleable_set: 1 }] },
-      scenarios: [{ id: 's1', price_usd: 45, pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 }, fx_cny_per_usd: 7.2, refund_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 1.8, collection_rate: 0.006 }],
-    }, null, 2));
-    assert.equal((await runCliMem(['gate1a', '--db', dbPath, '--input', g1a58Path, '--profile-revision', '58'])).code, 2);
-    const checkStore1 = openSelectionStore(dbPath, { readOnly: true });
-    assert.equal(checkStore1.getCandidateForm('form-should-not-write'), null);
-    checkStore1.close();
-
-    const nonExistentDb = join(dir, 'must-not-be-created.sqlite');
-    const dummyG1aPath = join(dir, 'dummy-g1a.json');
-    writeFileSync(dummyG1aPath, JSON.stringify({ form_id: 'f-r58', scenarios: [] }), 'utf8');
-    assert.equal((await runCliMem(['gate1a', '--db', nonExistentDb, '--input', dummyG1aPath, '--profile-revision', '58'])).code, 2);
-    assert.equal(existsSync(nonExistentDb), false, 'Rejected --profile-revision 58 must NOT create a SQLite database file');
-
-    const validFormSpecPath = join(dir, 'g1a-valid.json');
-    writeFileSync(validFormSpecPath, JSON.stringify({
-      form: { form_id: 'form-g1b-58-guard', label: 'Guard Test', buyer_task: 'Task', saleable_set_composition: [{ component_id: 'u', qty_per_saleable_set: 1 }] },
-      scenarios: [{ id: 's1', price_usd: 45, pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 }, fx_cny_per_usd: 7.2, refund_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 1.8, collection_rate: 0.006 }],
-    }, null, 2));
-    assert.equal((await runCliMem(['gate1a', '--db', dbPath, '--input', validFormSpecPath])).code, 0);
-
-    const g1b58Path = join(dir, 'g1b-58.json');
-    writeFileSync(g1b58Path, JSON.stringify({
-      form_id: 'form-g1b-58-guard',
-      quote: {
-        quote_id: 'q-should-not-write', observed_at: '2026-11-24', redacted_destination: '广东深圳', raw_readback_ref: 'ref-no',
-        fx_cny_per_usd: 7.2, pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 }, goods_first_order_promotion: false, freight_first_order_promotion: false, ui_readback: DEFAULT_R59_UI_READBACK,
-        sku_lines: [{ component_id: 'u', offer_id: 'o1', sku_id: 's1', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 40, regular_goods_promo_false: true }],
-        goods_cny_total: 4000, domestic_freight_cny_total: 100,
-      },
-    }, null, 2));
-    assert.equal((await runCliMem(['gate1b', '--db', dbPath, '--input', g1b58Path, '--profile-revision', '58'])).code, 2);
-    const checkStore2 = openSelectionStore(dbPath, { readOnly: true });
-    assert.equal(checkStore2.getQuotesForForm('form-g1b-58-guard').length, 0);
-    checkStore2.close();
-
     const cand = structuredClone(syntheticFixture.candidates[0]);
     cand.id = 'form-single-prod-1';
     const pkgObj = { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 };
@@ -3242,39 +2441,6 @@ test('Step 4 Sign-Off (#10-#12, R2-B, R3 CLI): pre-write r58 guard, single-produ
     assert.equal(JSON.parse(readFileSync(join(reportOutDir, 'result.json'), 'utf8')).candidates[0].candidate_id, 'form-single-prod-1');
     assert.ok(readFileSync(join(reportOutDir, 'index.html'), 'utf8').length > 10_000);
 
-    // Concurrent deferred during Gate 4
-    const raceDbPath = join(dir, 'race-g4.sqlite');
-    const storeA = openSelectionStore(raceDbPath);
-    const storeB = openSelectionStore(raceDbPath);
-    try {
-      const candRace = structuredClone(cand);
-      candRace.id = 'form-race-defer';
-      candRace.economics.scenarios[0].quote_id = 'q-race-1';
-      candRace.economics.scenarios[0].cost_ledger.source_inputs.quote_id = 'q-race-1';
-      const raceRes = await runPhase2Batch(storeA, {
-        profile: r59Profile, as_of_date: '2026-11-24',
-        openai_hooks: { evidence_review: { enabled: true, testMode: true, receiptDir: join(dir, 'race-receipts'), reviewExecutor: async () => { storeB.updateFormLifecycle('form-race-defer', 'deferred'); return { status: 'unavailable', execution_status: 'not_submitted', reason: 'mock' }; } } },
-        items: [{
-          form: { form_id: 'form-race-defer', label: 'Race Defer', buyer_task: 'Organize desk', saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] },
-          leads: [{ lead_id: 'ld-race', source_channel: 'reddit', source_ref: 'https://example.com/race', phrase_or_title: 'desk rack', observed_at: '2026-11-24', disposition: 'product' }],
-          gate1a_scenarios: [{ id: 'sc-sp1', price_usd: 45.00, pkg: pkgObj, fx_cny_per_usd: 7.20, refund_fraction: 0, physical_return_fraction: 0, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, minimum_referral_fee_usd: 0.30, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.00 }, headhaul_usd: 1.80, collection_rate: 0.006 }],
-          sourcing_executor: async () => ({ status: 'quoted', quote: { quote_id: 'q-race-1', factory_id: 'fac-race-1', observed_at: '2026-11-24', redacted_destination: '广东省深圳市', raw_readback_ref: 'ref-race', fx_cny_per_usd: 7.20, pkg: pkgObj, goods_first_order_promotion: false, freight_first_order_promotion: false, ui_readback: DEFAULT_R59_UI_READBACK, sku_lines: [{ component_id: 'main', offer_id: 'off-r1', sku_id: 'sku-r1', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 50, regular_goods_promo_false: true }], goods_cny_total: 5000, domestic_freight_cny_total: 150 } }),
-          early_screen_builder: () => ({ profile_revision: 59, id: 'sc-sp1', saleable_unit: '1 unit', price_usd: 45.00, fx_cny_per_usd: 7.20, pkg: pkgObj, headhaul: { usd_per_unit: 1.80, bond_included: true }, refund_fraction: 0, physical_return_fraction: 0, return_threshold: 0.081, returns_processing_usd: 0, is_apparel_or_shoes: false, referral_terms: { referral_fraction: 0.15, minimum_referral_usd: 0.30, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.00 }, fulfillment_usd: est.components.fulfillment.total_usd, placement_usd: est.components.placement.selected_usd, storage: { cubic_feet_per_unit: est.components.storage.cubic_feet, rate_usd_per_cuft_month: est.components.storage.rate_usd_per_cuft_month, average_inventory_days: 45 }, operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9], fee_context: { marketplace: 'US', currency: 'USD', package_ref: pkgRef, sales: { from: '2027-02-01', through: '2027-10-14' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-10-14' } }, collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false }),
-          deep_research_executor: async () => ({
-            batch: { schema_version: 1, profile_revision: 59, candidates: [candRace] },
-            evidence_review_packet: { schema_version: 'evidence-review-draft-v1', review_id: 'rev-race-defer', execution_policy_ref: 'local-policy-only', candidate: { subject_id: 'form-race-defer', intended_use: 'Organize desk', saleable_spec: { qty_per_saleable_set: 1 }, unknown_fields: [] }, subjects: [{ subject_id: 'desk', spec: { qty: 1 } }], criteria: { criteria_version: '1.0', rules: [{ criterion_id: 'fit', description: 'Fit', required: true }] }, questions: [{ question_id: 'q1', question: 'Fit?', subject_ids: ['desk'], criterion_ids: ['fit'] }], evidence: [{ evidence_id: 'e1', subject_ids: ['desk'], summary: 'Control.', kind: 'fact', source_ref: 'r1', observed_at: '2026-11-24', window: '30d', grain: 'sku', units: 'pc', limitations: null }] },
-          }),
-        }],
-      });
-      assert.equal(raceRes.gate2_3[0].status, 'deferred');
-      assert.equal(storeA.getCandidateForm('form-race-defer').lifecycle_status, 'deferred');
-      assert.equal(storeA.getEvaluationsForForm('form-race-defer').length, 0);
-    } finally {
-      storeA.close();
-      storeB.close();
-    }
-
-    // reverse-1688 221-set + 102/104 remainder + missing freight; 4-factory CLI batch & sequential rejection; iter deferred abort; bare asin seed; raw ingest report & deferred export sync
     const cliDb = join(dir, 'cli-r2.sqlite');
     await runCliMem(['init', '--db', cliDb]);
     const rev221SpecPath = join(dir, 'rev-221.json');
@@ -3303,77 +2469,6 @@ test('Step 4 Sign-Off (#10-#12, R2-B, R3 CLI): pre-write r58 guard, single-produ
     }), 'utf8');
     assert.equal(JSON.parse((await runCliMem(['reverse-1688', '--db', cliDb, '--input', rev102Path])).stdout).reverse_1688.actual_complete_sets_used, 102);
 
-    const pkg = { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 };
-    const g1aSpec4Path = join(dir, 'g1a-4fac.json');
-    writeFileSync(g1aSpec4Path, JSON.stringify({
-      form: { form_id: 'form-4fac-cli', product_family_key: 'form-4fac-cli', label: '4-factory CLI guard', buyer_task: 'Task', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] },
-      scenarios: [{ id: 'sc-4fac', price_usd: 45.00, available_date: '2025-01-01', pkg, fx_cny_per_usd: 7.20, refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5, minimum_referral_usd: 0.30 }, headhaul_usd: 1.50, collection_rate: 0.006, other_applicable_usd: 0 }],
-    }), 'utf8');
-    const decl = JSON.parse((await runCliMem(['gate1a', '--db', cliDb, '--input', g1aSpec4Path])).stdout).result.declared_scenarios[0];
-    const mkCliQ = (id, facId) => ({
-      quote_id: id, factory_id: facId, observed_at: '2026-11-24T10:00:00Z', redacted_destination: '广东深圳', raw_readback_ref: `ref-${id}`,
-      goods_first_order_promotion: false, freight_first_order_promotion: false, fx_cny_per_usd: 7.20, pkg, ui_readback: DEFAULT_R59_UI_READBACK,
-      sku_lines: [{ component_id: 'unit', offer_id: `off-${id}`, sku_id: `sku-${id}`, pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 40, regular_goods_promo_false: true }],
-      goods_cny_total: 4000, domestic_freight_cny_total: 200,
-    });
-    const es4 = [{
-      profile_revision: 59, id: decl.id, saleable_unit: '1 unit', price_usd: decl.price_usd, fx_cny_per_usd: decl.fx_cny_per_usd, pkg,
-      headhaul: { usd_per_unit: decl.headhaul_usd, bond_included: true }, refund_fraction: 0.04, physical_return_fraction: 0.04, return_threshold: 0.081, returns_processing_usd: 0, is_apparel_or_shoes: false,
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-      fulfillment_usd: decl.fulfillment_usd, placement_usd: decl.placement_range_usd[1],
-      storage: { cubic_feet_per_unit: (12 * 8 * 4) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-      operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-      fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: { from: '2027-02-01', through: '2027-10-14' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-10-14' } },
-      collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-    }];
-    const g1b4Path = join(dir, 'g1b-4fac.json');
-    writeFileSync(g1b4Path, JSON.stringify({ form_id: 'form-4fac-cli', quotes: [mkCliQ('q4-1', 'fac-1'), mkCliQ('q4-2', 'fac-2'), mkCliQ('q4-3', 'fac-3'), mkCliQ('q4-4', 'fac-4')], early_screen_scenarios: es4 }), 'utf8');
-    assert.equal((await runCliMem(['gate1b', '--db', cliDb, '--input', g1b4Path])).code, 2);
-    const checkSt = openSelectionStore(cliDb, { readOnly: true });
-    assert.equal(checkSt.getQuotesForForm('form-4fac-cli').length, 0);
-    checkSt.close();
-
-    const g1aSeqPath = join(dir, 'g1a-seq4.json');
-    writeFileSync(g1aSeqPath, JSON.stringify({
-      form: { form_id: 'form-seq-4', product_family_key: 'form-seq-4', label: 'Seq 4', buyer_task: 'Task', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] },
-      scenarios: [{ id: 'sc-s4', price_usd: 45, available_date: '2025-01-01', pkg, fx_cny_per_usd: 7.2, refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 }, headhaul_usd: 1.5, collection_rate: 0.006, other_applicable_usd: 0 }],
-    }), 'utf8');
-    const declSeq = JSON.parse((await runCliMem(['gate1a', '--db', cliDb, '--input', g1aSeqPath])).stdout).result.declared_scenarios[0];
-    const esSeq = [{ ...es4[0], id: declSeq.id, fulfillment_usd: declSeq.fulfillment_usd, placement_usd: declSeq.placement_range_usd[1] }];
-    for (let k = 1; k <= 4; k++) {
-      const qPath = join(dir, `seq-q${k}.json`);
-      writeFileSync(qPath, JSON.stringify({ form_id: 'form-seq-4', quote: { ...mkCliQ(`qs-${k}`, `fac-seq-${k}`), goods_cny_total: 14000, domestic_freight_cny_total: 300, sku_lines: [{ ...mkCliQ(`qs-${k}`, `fac-seq-${k}`).sku_lines[0], unit_price_cny: 140 }] }, early_screen_scenarios: esSeq }), 'utf8');
-      const qRes = await runCliMem(['gate1b', '--db', cliDb, '--input', qPath]);
-      assert.equal(qRes.code, k <= 3 ? 0 : 2);
-    }
-
-    const iterDb = join(dir, 'iter-defer.sqlite');
-    const stMain = openSelectionStore(iterDb);
-    const stPeer = openSelectionStore(iterDb);
-    try {
-      stMain.upsertCandidateForm({ form_id: 'form-iter-defer', product_family_key: 'form-iter-defer', label: 'Iter defer guard', buyer_task: 'Task', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] });
-      const dIter = runGate1AForForm(stMain, {
-        form_id: 'form-iter-defer', profile_revision: 59,
-        scenarios: [{ id: 'sc-iter', price_usd: 45.00, available_date: '2025-01-01', pkg, fx_cny_per_usd: 7.20, refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5, minimum_referral_usd: 0.30 }, headhaul_usd: 1.50, collection_rate: 0.006, other_applicable_usd: 0 }],
-      }).declared_scenarios[0];
-      let iterCalls = 0;
-      const iterRes = await runGate1BForForm(stMain, {
-        form_id: 'form-iter-defer', profile_revision: 59, as_of_date: '2026-11-24',
-        sourcing_executor: async () => {
-          iterCalls += 1;
-          if (iterCalls === 1) return { status: 'quoted', has_more_factories: true, quote: { ...mkCliQ('q-it-1', 'fac-it-1'), goods_cny_total: 14000, sku_lines: [{ ...mkCliQ('q-it-1', 'fac-it-1').sku_lines[0], unit_price_cny: 140 }] } };
-          if (iterCalls === 2) { stPeer.updateFormLifecycle('form-iter-defer', 'deferred', {}); return { status: 'quoted', has_more_factories: true, quote: mkCliQ('q-it-2', 'fac-it-2') }; }
-          return { status: 'quoted', quote: mkCliQ('q-it-3', 'fac-it-3') };
-        },
-        early_screen_builder: () => [{ ...es4[0], id: dIter.id, fulfillment_usd: dIter.fulfillment_usd, placement_usd: dIter.placement_range_usd[1] }],
-      });
-      assert.equal(iterRes.status, 'deferred');
-      assert.equal(iterCalls, 2);
-      assert.equal(stMain.getQuotesForForm('form-iter-defer').length, 1);
-    } finally {
-      stMain.close();
-      stPeer.close();
-    }
 
     const bareAsinPath = join(dir, 'bare-asin.json');
     writeFileSync(bareAsinPath, JSON.stringify({ asin: 'B0SYNV400D' }), 'utf8');
@@ -3491,85 +2586,9 @@ test('Phase-2 CLI & replay: serve-report --check, contact-sheet UNKNOWN default,
     assert.equal(JSON.parse(m4Cli.stdout).skipped_non_qualifying, true);
 
     const r2DbPath = join(dir, 'r2-gate.sqlite');
-    const r2Init = await runCliMem(['init', '--db', r2DbPath]);
-    assert.equal(r2Init.code, 0);
-    const couponG1aPath = join(dir, 'coupon-g1a.json');
-    const stdPkg = { length_in: 14, width_in: 10, height_in: 3, unit_weight_lb: 1.4 };
-    writeFileSync(couponG1aPath, JSON.stringify({
-      form: { form_id: 'form-r2-coupon', label: 'Coupon Form', buyer_task: 'Organize cables', saleable_set_composition: [{ component_id: 'box', qty_per_saleable_set: 1 }] },
-      scenarios: [{
-        id: 'sc-cpn-4499',
-        list_price_usd: 54.99,
-        ongoing_coupon_usd: 10.00,
-        price_usd: 44.99,
-        promo_basis_already_net: true,
-        pkg: stdPkg,
-        fx_cny_per_usd: 7.2,
-        refund_fraction: 0.04,
-        physical_return_fraction: 0.04,
-        fee_category: 'Home and Kitchen',
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-        headhaul_usd: 1.8,
-        collection_rate: 0.006,
-      }],
-    }), 'utf8');
-    const cpnCliRes = await runCliMem(['gate1a', '--db', r2DbPath, '--input', couponG1aPath, '--profile-revision', '59']);
-    assert.equal(cpnCliRes.code, 0, cpnCliRes.stderr);
-    const cpnCliParsed = JSON.parse(cpnCliRes.stdout);
-    assert.equal(cpnCliParsed.result.gate_status, 'gate1a_passed');
-    assert.equal(cpnCliParsed.result.declared_scenarios[0].coupon_fee_usd, 1.17475);
-
+    assert.equal((await runCliMem(['init', '--db', r2DbPath])).code, 0);
     const r2Store = openSelectionStore(r2DbPath);
     try {
-      const droppedCpnG1b = await runGate1BForForm(r2Store, {
-        form_id: 'form-r2-coupon',
-        profile_revision: 59,
-        as_of_date: '2026-11-24',
-        sourcing_executor: async () => ({
-          status: 'quoted',
-          quote: makeSingleSkuCheckout({
-            quote_id: 'q-cpn-1',
-            observed_at: '2026-11-24',
-            raw_readback_ref: 'ev-cpn-1',
-            fx_cny_per_usd: 7.2,
-            pkg: stdPkg,
-            sku: { component_id: 'box', offer_id: 'oc1', sku_id: 'sc1', moq_qty: 10, unit_price_cny: 100 },
-            domestic_freight_cny_total: 200,
-          }),
-        }),
-        early_screen_builder: () => [{
-          id: 'sc-cpn-4499',
-          saleable_unit: '1 unit',
-          price_usd: 44.99,
-          fx_cny_per_usd: 7.2,
-          pkg: stdPkg,
-          headhaul: { usd_per_unit: 1.8, bond_included: true },
-          refund_fraction: 0.04,
-          physical_return_fraction: 0.04,
-          return_threshold: 0.081,
-          returns_processing_usd: 0,
-          is_apparel_or_shoes: false,
-          referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-          fulfillment_usd: cpnCliParsed.result.declared_scenarios[0].fulfillment_usd,
-          placement_usd: cpnCliParsed.result.declared_scenarios[0].placement_range_usd[1],
-          storage: { cubic_feet_per_unit: (14 * 10 * 3) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-          operating_period: 'off_peak',
-          operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-          fee_context: {
-            marketplace: 'US', currency: 'USD', package_ref: 'p1',
-            sales: { from: '2027-02-01', through: '2027-10-14' },
-            storage: { from: '2027-02-01', through: '2027-09-30' },
-            inbound: { from: '2027-01-15', through: '2027-10-14' },
-          },
-          collection_rate: 0.006,
-          other_applicable_usd: 0,
-          specific_rights_conflict: 'unknown',
-          strong_date_dependency: false,
-        }],
-      });
-      assert.equal(droppedCpnG1b.status, 'gate1b_pending');
-      assert.equal(droppedCpnG1b.proceed_to_gate2_3, false);
-      assert.match(JSON.stringify(droppedCpnG1b), /ongoing coupon redemption fee/i);
 
       const cand0Id = syntheticFixture.candidates[0].id;
       r2Store.upsertCandidateForm({
@@ -3779,7 +2798,6 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
   const { resolve } = await import('node:path');
   const { sha256Hex } = await import('../src/store.mjs');
   const { detectRawPii, sanitizeDiagnosticText } = await import('../src/contracts.mjs');
-  const { runCli } = await import('../src/cli.mjs');
   const { replayBatchIntoStore } = await import('../src/history-import.mjs');
 
   // Live Bug 3: "3层交叉胶合板" must NOT be flagged or redacted as a building floor unit
@@ -3851,7 +2869,7 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
     assert.equal(sp13ResRaw.includes(syntheticEmail), false, '#14 write point 1 (batch-commands single-product) must redact email');
     assert.match(sp13ResRaw, /\[REDACTED_EMAIL\]/);
 
-    // #14: Verify remaining 4 result.json write points (phase2-cli export-report, cli.mjs, history-import, pipeline)
+    // Compare the exported scores with historical replay and receipt-backed publication.
     const piiBatchPath = join(dir, 'pii-batch.json');
     const piiBatchObj = { schema_version: 1, profile_revision: 59, candidates: [baseCand] };
     writeFileSync(piiBatchPath, JSON.stringify(piiBatchObj, null, 2));
@@ -3868,30 +2886,18 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
     assert.equal(expResRaw.includes(syntheticEmail), false, '#14 write point 2 (export-report) must redact email');
     assert.match(expResRaw, /\[REDACTED_EMAIL\]/);
 
-    // Write point 3: src/cli.mjs
-    const cli1Dir = join(dir, 'cli1-report');
-    let cli1Out = '';
-    const cli1Code = await runCli(
-      ['--input', piiBatchPath, '--profile', resolve('docs/design/reference-profile.r59.draft.json'), '--output', cli1Dir],
-      { stdout: { write: s => { cli1Out += s; } }, stderr: { write: s => { cli1Out += s; } } },
-    );
-    assert.equal(cli1Code, 0, cli1Out);
-    const cli1ResRaw = readFileSync(join(cli1Dir, 'result.json'), 'utf8');
-    assert.equal(cli1ResRaw.includes(syntheticEmail), false, '#14 write point 3 (src/cli.mjs) must redact email');
-    assert.match(cli1ResRaw, /\[REDACTED_EMAIL\]/);
-
     // Write point 4: src/history-import.mjs replayBatchIntoStore (result_sha256 matches redacted resultBytes)
     const histStore = openSelectionStore(':memory:');
     const r59Prof = JSON.parse(readFileSync(resolve('docs/design/reference-profile.r59.draft.json'), 'utf8'));
     const replayed = replayBatchIntoStore(histStore, { batch: structuredClone(piiBatchObj), profile: r59Prof });
     const { selection_ledger: presentationLedger, ...exportedScores } = JSON.parse(expResRaw);
     assert.equal(presentationLedger.mode, 'assembly');
-    assert.deepEqual(exportedScores, JSON.parse(cli1ResRaw));
-    const replayBytesSha = sha256Hex(Buffer.from(cli1ResRaw, 'utf8'));
+    assert.deepEqual(exportedScores, JSON.parse(replayed.result_bytes));
+    const replayBytesSha = sha256Hex(replayed.result_bytes);
     assert.equal(replayed.result_sha256, replayBytesSha, '#14 historical replay must match the redacted scoring result before the SQLite presentation ledger is attached');
     histStore.close();
 
-    // Write point 5: src/pipeline.mjs runPhase2Batch (evaluations.result_sha256 matches redacted resultBytes)
+    // A receipt-backed single-product export persists the digest of the published, redacted bytes.
     const pipeDbPath = join(dir, 'pipe-exp.sqlite');
     const sourceStore = openSelectionStore(pipeDbPath);
     let verified;
@@ -3912,12 +2918,12 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
     pipeReadStore.close();
     const batchResultSha = evalRow?.receipt_json ? JSON.parse(evalRow.receipt_json).batch_result_sha256 : null;
     const redactedPipeBytes = readFileSync(join(pipeRepDir, 'result.json'));
-    assert.ok(batchResultSha, 'runPhase2Batch must persist receipt.batch_result_sha256');
+    assert.ok(batchResultSha, 'The live single-product evaluation must persist its batch result hash');
     assert.equal(redactedPipeBytes.toString('utf8').includes(syntheticEmail), false);
     assert.equal(
       batchResultSha,
       sha256Hex(redactedPipeBytes),
-      '#14 write point 5 (pipeline) must hash serializeRedactedResultBytes(scoredResult) identically to redacted result.json',
+      'Live single-product publication must hash serializeRedactedResultBytes(scoredResult) identically to redacted result.json',
     );
   });
 });

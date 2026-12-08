@@ -41,7 +41,7 @@ import {
 import { extractSpApiFinalistCalibration } from '../src/adapters/sp-api.mjs';
 import { resolveTargetChildSalesObservation } from '../src/observations.mjs';
 import { buildPairedSeasonalOperatingPeriods, ingestTrialSpecification } from '../src/raw-ingest.mjs';
-import { runFastProfitHealthcheck2027 } from '../src/pipeline.mjs';
+import { calculateProfitHealthcheck2027 } from '../src/fba-calculator.mjs';
 import { scoreCandidate } from '../src/scoring.mjs';
 import { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from '../src/evergreen-scenario.mjs';
 import { renderReport } from '../src/report.mjs';
@@ -1326,7 +1326,7 @@ test('Step 4 Sign-Off (#4, #5, R2-B, R3 fees): structured A4 headhaul in Gate 1A
   assert.equal(calculateEconomics(pkgLessLedger, { profileRevision: 59 }).status, 'pending_costs');
   assert.equal(evaluateEarlyScreen({ ...earlyBase, id: 'es-pkgless-std', pkg: undefined, placement_fee_basis: { size_tier: 'large_standard', calculator_verified: true } }, { profileRevision: 59 }).gate_status, 'pending');
 
-  const hcBareGoods = runFastProfitHealthcheck2027({
+  const hcBareGoods = calculateProfitHealthcheck2027({
     pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 }, price_usd: 45.00, fx_cny_per_usd: 7.20, order_units: 100, goods_cny_total: 10480, headhaul_usd: 1.50,
   });
   assert.equal(hcBareGoods.cost_basis, 'bare_goods_1688');
@@ -1334,18 +1334,18 @@ test('Step 4 Sign-Off (#4, #5, R2-B, R3 fees): structured A4 headhaul in Gate 1A
   assert.equal(hcBareGoods.realized_2027_off_peak.status, 'verified');
   assert.ok(Number.isFinite(hcBareGoods.realized_2027_off_peak.margin));
 
-  const hcScalarA4 = runFastProfitHealthcheck2027({
+  const hcScalarA4 = calculateProfitHealthcheck2027({
     pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 }, price_usd: 45.00, fx_cny_per_usd: 7.20,
     order_units: 100, goods_cny_total: 6000, domestic_freight_cny_total: 280, headhaul_usd: 660 / 100 / 7.20, multi_destination_headhaul_verified: true,
   });
-  const hcStructA4 = runFastProfitHealthcheck2027({
+  const hcStructA4 = calculateProfitHealthcheck2027({
     pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 }, price_usd: 45.00, fx_cny_per_usd: 7.20,
     order_units: 100, goods_cny_total: 6000, domestic_freight_cny_total: 280, headhaul: { rate_cny_per_kg: 10, bond_cny_per_kg: 1, chargeable_kg_per_unit: 0.60 },
   });
   assert.equal(hcStructA4.realized_2027_off_peak.status, 'verified');
   assert.equal(hcStructA4.realized_2027_off_peak.margin, hcScalarA4.realized_2027_off_peak.margin);
 
-  const hcNoBond = runFastProfitHealthcheck2027({
+  const hcNoBond = calculateProfitHealthcheck2027({
     pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 }, price_usd: 45.00, fx_cny_per_usd: 7.20,
     goods_cny_total: 6000, domestic_freight_cny_total: 200, headhaul: { usd_per_unit: 1.50, bond_included: false },
   });

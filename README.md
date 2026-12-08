@@ -12,7 +12,7 @@ For live contact-sheet rendering (`scripts/render_contact_sheet.py`), install `P
 
 ```sh
 node --test
-node src/cli.mjs --input fixtures/synthetic-batch.json --profile docs/design/reference-profile.r59.draft.json --output outputs/example
+node src/phase2-cli.mjs export-report --db :memory: --batch fixtures/synthetic-batch.json --profile docs/design/reference-profile.r59.draft.json --output outputs/example
 ```
 
 Serve and preview rendered HTML reports locally via `serve-report` (`http://127.0.0.1:<port>/...`) rather than opening raw `.html` source in an editor:
@@ -26,7 +26,7 @@ These cards are explicitly synthetic. For live product selection, follow the [ac
 To include the reviewed source-word-to-form trail, add the optional discovery bundle:
 
 ```sh
-node src/cli.mjs --input fixtures/synthetic-batch.json --profile docs/design/reference-profile.r59.draft.json --discovery fixtures/synthetic-discovery.json --output outputs/example-linked
+node src/phase2-cli.mjs export-report --db :memory: --batch fixtures/synthetic-batch.json --profile docs/design/reference-profile.r59.draft.json --discovery fixtures/synthetic-discovery.json --output outputs/example-linked
 ```
 
 To inspect the SQLite store, daily single-product / batch workflows, OpenAI budget status, offline Terra `xhigh` Batch `.jsonl` builder, and dry-run Gate-4 red-team packet validator on synthetic fixtures (without touching live provider accounts or spending credits):
@@ -38,7 +38,7 @@ node src/phase2-cli.mjs status --db outputs/example-phase2.sqlite
 node src/phase2-cli.mjs openai-status --db outputs/example-phase2.sqlite
 ```
 
-Minimal offline `daily-batch` smoke example (clean checkout, `:memory:` SQLite, synthetic input, zero network; `gate1a_scenarios` and `asin` are pre-supplied, while 1688 sourcing / deep research executors are omitted so `batch_report.gate1b` reports `"gate1b_pending"` and `batch_report.evaluations` stays `[]`; also shows `--from-store --limit 10` on-demand store queue pull):
+This offline example screens a synthetic form. Without a verified factory quote, its status is `gate1b_pending`. The second command pulls the next forms from the local store.
 
 ```sh
 node --input-type=module -e "import { mkdirSync, writeFileSync } from 'node:fs'; mkdirSync('outputs', { recursive: true }); writeFileSync('outputs/example-daily-batch.json', JSON.stringify({ as_of_date: '2026-11-27', items: [{ form: { form_id: 'example-desk-tray', product_family_key: 'example-desk-tray', label: 'Synthetic Desk Tray', buyer_task: 'Sort desk tools', saleable_set_composition: [{ component_id: 'tray', qty_per_saleable_set: 1 }] }, asin: 'B0SYNTRAY1', gate1a_scenarios: [{ id: 'sc-40', price_usd: 40, available_date: '2025-05-01', pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 }, fx_cny_per_usd: 7.2, refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 }, headhaul_usd: 2.0, collection_rate: 0.005, other_applicable_usd: 0, sales_window: { from: '2027-02-01', through: '2027-10-14' }, storage_window: { from: '2027-02-01', through: '2027-09-30' }, inbound_window: { from: '2027-01-15', through: '2027-10-14' } }] }] }, null, 2));"
@@ -59,11 +59,10 @@ node src/phase2-cli.mjs redteam-review --packet outputs/packet.json --output out
 For a fresh selection run from 0→1 to 10 decision cards, `node src/phase2-cli.mjs --help` lists all canonical operator commands (all live assembly, preflight, scoring, and redaction run inside tested `src/` entrypoints—never untracked ad-hoc scripts):
 
 1. **Discovery (keyword & third-party selection tools as primary, social media as auxiliary):**
-   - `plan-discovery --db .local/state/selection.sqlite` & `coverage --db .local/state/selection.sqlite` audit multi-channel discovery coverage (prioritizing SellerSprite / SIF keyword research, ABA modes, niche/low-star/FBM lists, and `5–50` parent boutique storefront mining as primary channels, with Reddit / Pinterest / Etsy / Crowdfunding as auxiliary channels).
    - `openai-task --task social-bridge` extracts native English buyer pain points, idiomatic search queries, and companion accessory ideas from auxiliary social/crowdfunding posts before SellerSprite/SIF keyword verification.
    - `dedupe-forms` checks proposed titles, keywords, buyer tasks, and identifiers against persisted leads and forms.
 2. **Stage 1–2 visual peer filtering, Keepa steadiness, SP-API calibration & 1688 factory screening:**
-   - `prepare-peer-sheets --input <receipt.json> --target <target.json> --dir <dir>` splits the full peer page into groups of up to 16, including the last partial group. Render each with `contact-sheet --mode amazon`. Use `prepare-peer-spec-match` to bind the target and peer photos for a finalist. `price-band` computes Gate-0 boundaries and the three listing-age price bands.
+   - `price-band` computes category boundaries and the three listing-age price bands. `openai-task --task spec-matcher` accepts ordered peer inputs, including a final partial pack.
    - `sp-api-calibrate` extracts read-only SP-API `catalogItems`, `productFees`, and `listingsRestrictions` calibration before finalist profit evaluation (distinguishing peer brand-gating from white-label category sale bans).
    - `contact-sheet --mode 1688` + `luna-1688-rank` rank 20–40 1688 search-page offers so the operator opens only the top `1–3` source factories; `openai-task --task 1688-vision` checks HD gallery/carton specs and single-factory complete-kit parity.
    - `solve-min-price`, `reverse-1688`, `profit-check`, and `openai-preflight` evaluate 2027 FBA off-peak margins (`max(actual, L×W×H/6000)` volumetric Kaiqi `¥10.0/kg` steady-state headhaul + `>= 5` cartons `$0` placement) and hard-block `< 30%` eliminated items before paid post-Gate-1B OpenAI calls.

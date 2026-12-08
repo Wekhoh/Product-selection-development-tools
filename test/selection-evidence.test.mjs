@@ -6,11 +6,11 @@ import { join } from 'node:path';
 import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
 import { deepReceipts, reviewed } from './helpers/card-receipts.mjs';
 import { assembleAndCommitLiveBatch, preflightCandidateForPaidOpenAi, prepareLiveBatch } from '../src/live-assembly.mjs';
-import { runOptionalSpecMatcher } from '../src/pipeline.mjs';
+import { runOptionalTerraWorkflowTask } from '../src/pipeline.mjs';
+import { runPackedSpecMatches } from '../src/openai/peer-spec-matches.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { DEFAULT_R59_UI_READBACK, makeActivatedTestBudgetDb, makeDatedKeepaReceipt, makePeerPngDataUri, makeSpApiFeesEstimate, runCliMem, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
 import { buildVerifiedComparableDemandMetric } from '../src/comparable-demand.mjs';
-import { preparePeerSheets } from '../src/cli/peer-visual-inputs.mjs';
 import { buildStage1DecisionsRequests, parseWorkflowTaskResult, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { buildBatchJsonl, parseBatchOutputJsonl } from '../src/openai/client.mjs';
@@ -75,7 +75,7 @@ test('nine visual peers share one request while the price band and Q31 retain ea
     verdict: asin === rows[8].asin ? 'mismatch' : 'exact_match',
     comparable_for_q31: asin !== rows[8].asin, reason: 'Synthetic comparison of the kit.', evidence_refs,
   })).reverse();
-  const matched = await runOptionalSpecMatcher(singles.slice(0, 9).map(row => row.input), {
+  const matched = await runPackedSpecMatches(singles.slice(0, 9).map(row => row.input), runOptionalTerraWorkflowTask, {
     enabled: true, packSize: 10, concurrency: 4,
     responseExecutor: async request => {
       requests++;
@@ -97,7 +97,7 @@ test('nine visual peers share one request while the price band and Q31 retain ea
   assert.equal(card.price_band_analysis.input_count, 9);
   assert.ok(!card.newcomer_cohort.members.some(peer => peer.asin === rows[8].asin));
   assert.equal(card.newcomer_cohort.members.find(peer => peer.asin === rows[9].asin).status, 'qualified');
-  const corrupt = await runOptionalSpecMatcher(singles.slice(0, 9).map(row => row.input), {
+  const corrupt = await runPackedSpecMatches(singles.slice(0, 9).map(row => row.input), runOptionalTerraWorkflowTask, {
     enabled: true, packSize: 10,
     responseExecutor: async request => {
       const result = outputRows(extractPackedPeersFromUserContent(request.input[1].content));
@@ -119,7 +119,7 @@ test('packed SpecMatcher limits active calls to four and isolates a failed group
   const sizes = [];
   let active = 0;
   let maximum = 0;
-  const running = runOptionalSpecMatcher(peers, { enabled: true, responseExecutor: async request => {
+  const running = runPackedSpecMatches(peers, runOptionalTerraWorkflowTask, { enabled: true, responseExecutor: async request => {
     const subjects = extractPackedPeersFromUserContent(request.input[1].content);
     const callIndex = sizes.length;
     sizes.push(subjects.length);
@@ -1111,10 +1111,8 @@ test('native multi-sheet Luna input preserves tile order across two raw pages an
   const { entry, run } = trial(t, rows, rows.slice(1).map(row => row.asin));
   const packets = entry.selection_evidence.stage1_sheets;
   const target = packets[0].input.target_spec;
-  const split = rows.slice(0, 6);
-  const sheets = preparePeerSheets({ pages: [{ items: split }, { items: rows.slice(split.length) }] }, { target_spec: target });
-  assert.deepEqual(sheets.map(sheet => sheet.listings.length), [16, 1]);
-  const input = { target_spec: target, listings: sheets.flatMap(sheet => sheet.listings) };
+  assert.deepEqual(packets.map(packet => packet.input.listings.length), [16, 1]);
+  const input = { target_spec: target, listings: packets.flatMap(packet => packet.input.listings) };
   const sheet_images = [TINY_PNG_DATA_URI, TINY_PNG_DATA_URI];
   const requests = buildStage1DecisionsRequests({ candidates: input.listings, targetSpec: target, contactSheetDataUrls: sheet_images });
   const items = packets.flatMap((packet, idx) => packet.receipt.triage.items.map(row => ({ ...row, sheet_index: idx + 1 })));

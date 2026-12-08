@@ -1,8 +1,7 @@
 import { openSelectionStore } from '../src/store.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 
@@ -17,8 +16,6 @@ import {
   solveMinPriceForMargin2027,
   lookupReturnsProcessing2027,
 } from '../src/fba-calculator.mjs';
-import { calculateEconomics } from '../src/economics.mjs';
-import { evaluateEarlyScreen } from '../src/economics.mjs';
 import {
   evaluateGate0CategoryBoundary,
   analyzeMainstreamPriceBand,
@@ -32,30 +29,19 @@ import {
   verifyReviewVariantOwnership,
 } from '../src/provider-guards.mjs';
 import { isShenzhenDestination } from '../src/contracts.mjs';
-import {
-  DISCOVERY_CHANNELS,
-  resolveChannelMeta,
-  classifyPromotionTrack,
-  auditDiscoveryCoverage,
-  planDiscoveryBatch,
-} from '../src/discovery-channels.mjs';
+import { DISCOVERY_CHANNELS, resolveChannelMeta, classifyPromotionTrack } from '../src/discovery-channels.mjs';
 import { replayBatchIntoStore } from '../src/history-import.mjs';
-import { attachGate1APriceCliffStress, runGate1AForForm, runGate1BForForm, runPhase2Batch } from '../src/pipeline.mjs';
+import { attachGate1APriceCliffStress } from '../src/preliminary-screen.mjs';
 import { attachStoreDiscoveryProvenance } from '../src/discovery.mjs';
 import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
 import { renderReport } from '../src/report.mjs';
 import {
   TINY_PNG_B64,
-  makeDatedKeepaReceipt,
   runCliMem,
   withTempDir as _withTempDir,
   withTempDirAsync as _withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
-import {
-  makeSingleSkuCheckout,
-  makeStandardEarlyScreenScenario as makeScreenScenario,
-  makeStandardGate1AScenario as makeGate1AScenario,
-} from './helpers/checkout-fixtures.mjs';
+import { makeStandardGate1AScenario as makeGate1AScenario } from './helpers/checkout-fixtures.mjs';
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
 const PROFILE_PATH = join(REPO_ROOT, 'docs', 'design', 'reference-profile.r59.draft.json');
@@ -69,12 +55,7 @@ const withTempDir = fn => _withTempDir('sprint-ab-', fn);
 const withTempDirAsync = fn => _withTempDirAsync('sprint-ab-', fn);
 const runCli = args => spawnSync(process.execPath, [CLI_PATH, ...args], { encoding: 'utf8' });
 
-// ============================================================================
-// P0-1: Gate 1B 30%-crossing, FBA parity, Stage 3 binding, rights guard, bond
-// ============================================================================
-test('P0-1: Gate 1B 30%-crossing interval, FBA tier parity, Stage 3 quote/price binding, rights guard, and r58 carrier_bond check', async () => {
-  const store = openSelectionStore(':memory:');
-
+test('the headhaul fee basis requires a carrier bond or a documented exemption', () => {
   // 1) r58 carrier_bond requirement in validateFeeBasis
   const baseCand = structuredClone(fixture.candidates[0]);
   const ledgerNoBond = structuredClone(baseCand.economics.scenarios[0].cost_ledger);
@@ -89,151 +70,6 @@ test('P0-1: Gate 1B 30%-crossing interval, FBA tier parity, Stage 3 quote/price 
   const vExempt = validateFeeBasis(ledgerNoBond, { profileRevision: 59, evidenceIds: baseCand.evidence.map(e => e.id) });
   assert.equal(vExempt.issues.some(i => i.code === 'missing_carrier_bond'), false);
 
-  // 2) Gate 1B FBA tier parity rejects fabricated fulfillment_usd
-  store.upsertCandidateForm({ form_id: 'f-parity', label: 'Parity Form', buyer_task: 'Task', saleable_set_composition: { qty: 1 } });
-  runGate1AForForm(store, { form_id: 'f-parity', scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
-  const qParity = store.recordSourcingQuote1688(makeSingleSkuCheckout({
-    form_id: 'f-parity',
-    observed_at: '2026-11-20',
-    raw_readback_ref: 'readback:p01-parity',
-    sku: { offer_id: 'o1', sku_id: 's1', pack_multiple: 10, unit_price_cny: 80 },
-    actual_sets: 100, actual_complete_sets: 100,
-    domestic_freight_cny_total: 200,
-  })).quote;
-  const badParity = await runGate1BForForm(store, {
-    form_id: 'f-parity',
-    profile_revision: 59,
-    existing_quote: qParity,
-    early_screen_builder: () => makeScreenScenario(54.99, { fulfillment_usd: 3.10 }), // fabricated cheap FBA fee!
-  });
-  assert.equal(badParity.status, 'gate1b_pending');
-  assert.equal(badParity.proceed_to_gate2_3, false);
-  assert.match(badParity.reason, /FBA tier parity/);
-
-  // 3) Rights conflict & low price block Stage 3 BEFORE dispatch (0 deep-research calls; negotiation_shortlist retired in r59)
-  const rightsEv = evaluateEarlyScreen(makeScreenScenario(42, { goods_cny_per_unit: 120, specific_rights_conflict: true }), { profileRevision: 59 });
-  assert.equal(rightsEv.gate_status, 'fail');
-  assert.equal(rightsEv.negotiation_shortlist, undefined);
-  const lowPriceEv = evaluateEarlyScreen(makeScreenScenario(28.99, { goods_cny_per_unit: 60 }), { profileRevision: 59 });
-  assert.equal(lowPriceEv.gate_status, 'fail');
-  assert.equal(lowPriceEv.negotiation_shortlist, undefined);
-
-  let deepResearchDispatched = 0;
-  store.upsertCandidateForm({ form_id: 'f-rights-block', label: 'Rights Block', buyer_task: 'Task', saleable_set_composition: { qty: 1 } });
-  runGate1AForForm(store, { form_id: 'f-rights-block', profile_revision: 59, scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
-  const qRights = store.recordSourcingQuote1688(makeSingleSkuCheckout({
-    form_id: 'f-rights-block',
-    observed_at: '2026-11-20',
-    raw_readback_ref: 'readback:p01-rights',
-    sku: { offer_id: 'oR', sku_id: 'sR', pack_multiple: 10, unit_price_cny: 80 },
-    actual_sets: 100, actual_complete_sets: 100,
-    domestic_freight_cny_total: 200,
-  })).quote;
-  const g1bRights = await runGate1BForForm(store, {
-    form_id: 'f-rights-block',
-    profile_revision: 59,
-    existing_quote: qRights,
-    early_screen_builder: () => makeScreenScenario(54.99, { specific_rights_conflict: true }),
-  });
-  assert.equal(g1bRights.status, 'gate1b_rejected');
-  assert.equal(g1bRights.negotiation_shortlist, null);
-  assert.equal(g1bRights.proceed_to_gate2_3, false);
-
-  // Even re-running batch with specific_rights_conflict omitted ('unknown') carries forward Gate 1B proven rights conflict -> 0 deep-research calls!
-  const rightsBatch = await runPhase2Batch(store, {
-    profile,
-    deep_research_executor: async () => {
-      deepResearchDispatched++;
-      throw new Error('Should never dispatch deep research on proven rights conflict');
-    },
-    items: [{
-      leads: [{ lead_id: 'ld-r1', source_channel: 'reddit', source_ref: 'https://example.com/community/diy/r1', phrase_or_title: 'rights item', observed_at: '2026-11-20', disposition: 'product' }],
-      form: { form_id: 'f-rights-block', label: 'Rights Block', buyer_task: 'Task', saleable_set_composition: { qty: 1 } },
-      gate1a_scenarios: [makeGate1AScenario({ price_usd: 54.99 })],
-      early_screen_builder: () => makeScreenScenario(54.99),
-    }],
-  });
-  assert.equal(deepResearchDispatched, 0);
-  assert.equal(rightsBatch.gate1a[0].gate_status, 'gate1a_rejected');
-
-  // 4) Stage 3 rejects forged lower procurement cost & undeclared prices, AND propagates Gate 1A $50 cliff into stress_scenarios[]!
-  const forgedStage3Cand = structuredClone(fixture.candidates[0]);
-  forgedStage3Cand.id = 'f-forged-stage3';
-  forgedStage3Cand.screening.reference_price_usd.value = 50.99;
-  forgedStage3Cand.economics.scenarios[0].cost_ledger.price_usd = 50.99;
-  forgedStage3Cand.economics.scenarios[0].cost_ledger.fx_cny_per_usd = 7.0;
-  forgedStage3Cand.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'headhaul').amount_usd = 2.2;
-  forgedStage3Cand.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = 1.00; // forged low vs ¥80 ($11.43)!
-
-  const forgedRun = await runPhase2Batch(store, {
-    profile,
-    sourcing_executor: async () => ({
-      status: 'quoted',
-      quote: makeSingleSkuCheckout({
-        observed_at: '2026-11-20',
-        raw_readback_ref: 'readback:p01-stage3-forged',
-        sku: { offer_id: 'oF', sku_id: 'sF', pack_multiple: 10, unit_price_cny: 80 },
-        actual_sets: 100, actual_complete_sets: 100,
-        domestic_freight_cny_total: 100,
-      }),
-    }),
-    deep_research_executor: async () => ({ batch: { ...structuredClone(fixture), candidates: [forgedStage3Cand] } }),
-    items: [{
-      leads: [{ lead_id: 'ld-f3', source_channel: 'reddit', source_ref: 'https://example.com/community/tools/f3', phrase_or_title: 'forged stage3', observed_at: '2026-11-20', disposition: 'product' }],
-      form: { form_id: 'f-forged-stage3', label: 'Forged S3', buyer_task: 'Task', saleable_set_composition: { qty: 1 } },
-      gate1a_scenarios: [makeGate1AScenario({ price_usd: 50.99 })],
-      early_screen_builder: () => makeScreenScenario(50.99),
-    }],
-  });
-  assert.equal(forgedRun.gate2_3[0].status, 'gate2_3_error');
-  assert.match(forgedRun.gate2_3[0].error, /disagrees with persisted 1688 quote/);
-
-  // Aligned Stage 3 at $50.99 succeeds AND auto-propagates Gate 1A $50 cliff stress scenario!
-  const cliffCand = structuredClone(fixture.candidates[0]);
-  cliffCand.id = 'f-cliff-prop';
-  cliffCand.screening.reference_price_usd.value = 50.99;
-  const sc0 = cliffCand.economics.scenarios[0].cost_ledger;
-  sc0.price_usd = 50.99;
-  sc0.fx_cny_per_usd = 7.0;
-  sc0.lines.find(l => l.id === 'headhaul').amount_usd = 2.2;
-  sc0.lines.find(l => l.id === 'fulfillment').amount_usd = 6.3549;
-  sc0.lines.find(l => l.id === 'placement').amount_usd = 0.34;
-  sc0.lines.find(l => l.id === 'procurement').amount_usd = Number((80 / 7).toFixed(4));
-  sc0.lines.find(l => l.id === 'domestic_freight').amount_usd = Number((1 / 7).toFixed(4));
-  sc0.lines.find(l => l.id === 'domestic_freight').status = 'confirmed';
-
-  let observedHtml = null;
-  const cliffRun = await runPhase2Batch(store, {
-    profile,
-    sourcing_executor: async () => ({
-      status: 'quoted',
-      quote: makeSingleSkuCheckout({
-        observed_at: '2026-11-20',
-        raw_readback_ref: 'readback:p01-cliff',
-        sku: { offer_id: 'oC', sku_id: 'sC', pack_multiple: 10, unit_price_cny: 80 },
-        actual_sets: 100, actual_complete_sets: 100,
-        domestic_freight_cny_total: 100,
-      }),
-    }),
-    deep_research_executor: async () => ({
-      batch: { ...structuredClone(fixture), candidates: [cliffCand] },
-      review_notes: [{ tag: 'CALIBRATION_NOTE', reviewer: 'independent', date: '2026-11-20', note: 'Verified $50 cliff stress.' }],
-    }),
-    items: [{
-      leads: [{ lead_id: 'ld-c50', source_channel: 'pinterest', source_ref: 'https://example.com/boards/pin/12345', phrase_or_title: 'cliff pin item', observed_at: '2026-11-20', disposition: 'product' }],
-      form: { form_id: 'f-cliff-prop', label: 'Cliff Form', buyer_task: 'Task', saleable_set_composition: { qty: 1 } },
-      gate1a_scenarios: [makeGate1AScenario({ price_usd: 50.99 })],
-      early_screen_builder: () => makeScreenScenario(50.99),
-    }],
-  });
-  assert.equal(cliffRun.gate2_3[0].status, 'evaluated');
-  assert.ok(cliffRun.gate1a[0].scenarios[0].price_cliff_50.status === 'verified');
-  const savedEv = store.getEvaluationsForForm('f-cliff-prop')[0];
-  assert.equal(JSON.parse(savedEv.review_notes_json)[0].kind, 'CALIBRATION_NOTE');
-  // Verify original caller cliffCand wasn't mutated
-  assert.equal(cliffCand.economics.stress_scenarios, undefined);
-  void observedHtml;
-  store.close();
 });
 
 // ============================================================================
@@ -606,7 +442,7 @@ test('P0-4: SellerSprite/SIF connector guards, Shenzhen destination parser, bill
 // ============================================================================
 // P0-5: Multi-channel discovery registry, Track A/B/C, cooldown, validators, SQLite provenance
 // ============================================================================
-test('P0-5: Multi-channel anti-convergence registry, coverage audit, batch planner, SocialBridge/SpecMatcher/RubricJudge validators, and non-keyword HTML provenance', async () => {
+test('discovery metadata, promotion tracks, workflow contracts and source attribution', async () => {
   assert.ok(Object.keys(DISCOVERY_CHANNELS).length >= 15);
   assert.equal(resolveChannelMeta('reddit').route, 'social_cross_platform');
   assert.equal(resolveChannelMeta('1688_factory_cold_start').route, 'supply_factory_cold_start');
@@ -650,33 +486,6 @@ test('P0-5: Multi-channel anti-convergence registry, coverage audit, batch plann
     saleable_set_composition: { qty: 1 },
     spec_match: { candidate_url: 'not-a-url', matched: true },
   }), /SpecMatcher|url|dimensions|match/i);
-
-  // A productive channel can supply most leads while untested routes remain visible.
-  for (let i = 1; i <= 6; i++) {
-    store.upsertRawLead({
-      lead_id: `ld-amz-${i}`,
-      source_channel: 'ss_category_steady',
-      source_ref: `ss:cat:row-${i}`,
-      phrase_or_title: `in site keyword ${i}`,
-      observed_at: '2026-11-20',
-      disposition: 'product',
-    });
-  }
-  const audit = auditDiscoveryCoverage(store);
-  assert.equal(audit.anti_convergence_alerts.some(a => a.code === 'single_channel_concentration'), false);
-  assert.ok(audit.available_untested_channels.includes('1688_factory_cold_start'));
-  assert.equal(DISCOVERY_CHANNELS.x_twitter.active, false);
-  assert.equal(resolveChannelMeta('x').channel_id, 'x_twitter');
-  assert.ok(audit.deferred_channels.includes('x_twitter'));
-  assert.ok(!audit.available_untested_channels.includes('x_twitter'));
-
-  const plan = planDiscoveryBatch(store, { max_channels: 5 });
-  assert.equal(plan.recommended_channels.length, 5);
-  assert.ok(plan.recommended_channels.some(a => a.route === 'supply_factory_cold_start'));
-  assert.ok(plan.recommended_channels.some(a => a.route === 'demand_signals_trends'));
-  const fullPlan = planDiscoveryBatch(store, { max_channels: 20 });
-  assert.ok(!fullPlan.recommended_channels.some(a => a.channel_id === 'x_twitter'));
-  assert.ok(fullPlan.deferred_channels.includes('x_twitter'));
 
   // SQLite non-keyword discovery provenance attaches & renders cleanly into r58 HTML!
   const candSocial = structuredClone(fixture.candidates[0]);
@@ -800,43 +609,6 @@ test('P1-1: phase2 CLI initializes and reopens its SQLite store across processes
     assert.equal(JSON.parse(pbRes.stdout).analysis.mainstream_count, 2);
     assert.equal(existsSync(pbOut), true);
 
-    // 3) gate1a + gate1b via CLI
-    const g1aPath = join(dir, 'g1a.json');
-    writeFileSync(g1aPath, JSON.stringify({
-      form: { form_id: 'cli-form-1', label: 'CLI Jig', buyer_task: 'Drill holes', saleable_set_composition: { qty: 1 } },
-      leads: [{ lead_id: 'cli-ld-1', source_channel: '1688_factory_cold_start', source_ref: 'https://example.com/supplier/offer/1', phrase_or_title: 'cli jig', observed_at: '2026-11-20', disposition: 'product' }],
-      scenarios: [makeGate1AScenario({ price_usd: 54.99 })],
-    }), 'utf8');
-    const g1aRes = runCli(['gate1a', '--db', dbPath, '--input', g1aPath]);
-    assert.equal(g1aRes.status, 0, g1aRes.stderr);
-    assert.equal(JSON.parse(g1aRes.stdout).result.gate_status, 'gate1a_passed');
-
-    const g1bPath = join(dir, 'g1b.json');
-    writeFileSync(g1bPath, JSON.stringify({
-      form_id: 'cli-form-1',
-      profile_revision: 59,
-      quote: makeSingleSkuCheckout({
-        observed_at: '2026-11-20',
-        raw_readback_ref: 'readback:cli-1',
-        sku: { offer_id: 'o1', sku_id: 's1', pack_multiple: 10, unit_price_cny: 85 },
-        actual_sets: 100, actual_complete_sets: 100,
-        domestic_freight_cny_total: 200,
-      }),
-      early_screen_scenarios: [makeScreenScenario(54.99)],
-    }), 'utf8');
-    const g1bRes = runCli(['gate1b', '--db', dbPath, '--input', g1bPath, '--as-of', '2026-11-20']);
-    assert.equal(g1bRes.status, 0, g1bRes.stderr);
-    assert.equal(JSON.parse(g1bRes.stdout).result.status, 'gate1b_passed');
-
-    // 4) coverage & plan-discovery (read-only)
-    const covRes = await runCliMem(['coverage', '--db', dbPath]);
-    assert.equal(covRes.code, 0, covRes.stderr);
-    assert.equal(JSON.parse(covRes.stdout).audit.totals.raw_leads, 1);
-
-    const planRes = await runCliMem(['plan-discovery', '--db', dbPath, '--budget', '4']);
-    assert.equal(planRes.code, 0, planRes.stderr);
-    assert.equal(JSON.parse(planRes.stdout).plan.recommended_channels.length, 4);
-
     // 5) reconcile via CLI
     const s = openSelectionStore(dbPath);
     const unk = s.reserveRequestAttempt({
@@ -863,245 +635,12 @@ test('P1-1: phase2 CLI initializes and reopens its SQLite store across processes
     assert.equal(existsSync(join(outDir, 'index.html')), true);
     assert.equal(existsSync(join(outDir, 'receipt.json')), true);
 
-    // 7) stderr sanitization never leaks raw local user home path
-    const synthWinUserPath = ['C:', 'Users', 'placeholderacct', 'missing-secret-file.json'].join('\\');
-    const errRes = runCli(['gate1a', '--db', dbPath, '--input', synthWinUserPath]);
-    assert.equal(errRes.status, 2);
-    assert.doesNotMatch(errRes.stderr, /placeholderacct/i);
   });
 });
 
 // ============================================================================
 // Independent GPT-6.2 Astra Review Regressions (CRITICAL #1-#3, HIGH #1-#10, MEDIUM #1-#9, LOW #1-#2, Privacy & Harness)
 // ============================================================================
-test('GPT Review Regressions C1-C3: scenario-ID preservation, authoritative quote/FX binding, and concurrent rights/deferral protection', async () => {
-  const store = openSelectionStore(':memory:');
-
-  // CRITICAL #1a: Two declared $40 scenarios with different headhaul ($2.00 vs $8.50) -> submitting ONLY the winning one MUST NOT pass!
-  store.upsertCandidateForm({ form_id: 'f-c1-sameprice', label: 'Same-Price Dual Headhaul', buyer_task: 'Task', saleable_set_composition: { qty: 1 } });
-  const g1aDual = runGate1AForForm(store, {
-    form_id: 'f-c1-sameprice',
-    scenarios: [
-      makeGate1AScenario({ id: 'h-low', price_usd: 40.00, headhaul_usd: 2.00 }),
-      makeGate1AScenario({ id: 'h-high', price_usd: 40.00, headhaul_usd: 8.50 }),
-    ],
-  });
-  assert.equal(g1aDual.gate_status, 'gate1a_passed');
-  assert.equal(g1aDual.declared_scenarios.length, 2);
-  const qDual = store.recordSourcingQuote1688(makeSingleSkuCheckout({
-    form_id: 'f-c1-sameprice',
-    observed_at: '2026-11-20',
-    raw_readback_ref: 'readback:c1-dual',
-    sku: { offer_id: 'oc1', sku_id: 'sc1', pack_multiple: 10, unit_price_cny: 70 },
-    actual_sets: 100, actual_complete_sets: 100,
-    domestic_freight_cny_total: 100,
-  })).quote;
-
-  const droppedLosing = await runGate1BForForm(store, {
-    form_id: 'f-c1-sameprice',
-    profile_revision: 59,
-    existing_quote: qDual,
-    early_screen_builder: () => [makeScreenScenario(40.00, { id: 'h-low', headhaul: { usd_per_unit: 2.00, bond_included: true } })],
-  });
-  assert.equal(droppedLosing.status, 'gate1b_pending');
-  assert.equal(droppedLosing.proceed_to_gate2_3, false);
-
-  // Submitting BOTH shows crossing 30% interval cleanly (pending, owner_review_required)
-  const bothDual = await runGate1BForForm(store, {
-    form_id: 'f-c1-sameprice',
-    profile_revision: 59,
-    existing_quote: qDual,
-    early_screen_builder: () => [
-      makeScreenScenario(40.00, { id: 'h-low', headhaul: { usd_per_unit: 2.00, bond_included: true } }),
-      makeScreenScenario(40.00, { id: 'h-high', headhaul: { usd_per_unit: 8.50, bond_included: true } }),
-    ],
-  });
-  assert.equal(bothDual.status, 'gate1b_pending');
-  assert.equal(bothDual.margin_interval_verdict, 'crosses_30pct');
-
-  // CRITICAL #1b: Owner override on crossing ($40 fail + $60 pass) MUST NOT let Stage 3 drop the losing $40 scenario!
-  const dropS3Cand = structuredClone(fixture.candidates[0]);
-  dropS3Cand.id = 'f-c1-override-drop';
-  dropS3Cand.screening.reference_price_usd.value = 60.00;
-  const dLed = dropS3Cand.economics.scenarios[0].cost_ledger;
-  dLed.price_usd = 60.00;
-  dLed.fx_cny_per_usd = 7.0;
-  dLed.lines.find(l => l.id === 'headhaul').amount_usd = 2.2;
-  dLed.lines.find(l => l.id === 'fulfillment').amount_usd = 6.3549;
-  dLed.lines.find(l => l.id === 'placement').amount_usd = 0.34;
-  dLed.lines.find(l => l.id === 'procurement').amount_usd = Number((100 / 7).toFixed(4));
-  dLed.lines.find(l => l.id === 'domestic_freight').amount_usd = Number((2 / 7).toFixed(4));
-  dLed.lines.find(l => l.id === 'domestic_freight').status = 'confirmed';
-
-  const overrideDropRun = await runPhase2Batch(store, {
-    profile,
-    sourcing_executor: async () => ({
-      status: 'quoted',
-      quote: makeSingleSkuCheckout({
-        observed_at: '2026-11-20',
-        raw_readback_ref: 'readback:c1-override',
-        sku: { offer_id: 'oc1b', sku_id: 'sc1b', pack_multiple: 10, unit_price_cny: 100 },
-        actual_sets: 100, actual_complete_sets: 100,
-        domestic_freight_cny_total: 200,
-      }),
-    }),
-    deep_research_executor: async () => ({ batch: { ...structuredClone(fixture), candidates: [dropS3Cand] } }),
-    items: [{
-      leads: [{ lead_id: 'ld-c1b', source_channel: 'reddit', source_ref: 'https://example.com/c1b', phrase_or_title: 'override item', observed_at: '2026-11-20', disposition: 'product' }],
-      form: { form_id: 'f-c1-override-drop', label: 'Override Drop', buyer_task: 'Task', saleable_set_composition: { qty: 1 } },
-      gate1a_scenarios: [
-        makeGate1AScenario({ id: 'p40', price_usd: 40.00 }),
-        makeGate1AScenario({ id: 'p60', price_usd: 60.00 }),
-      ],
-      early_screen_builder: () => [
-        makeScreenScenario(40.00, { id: 'p40' }),
-        makeScreenScenario(60.00, { id: 'p60' }),
-      ],
-      allow_crossing_to_gate2_3: true,
-    }],
-  });
-  assert.equal(overrideDropRun.gate2_3[0].status, 'gate2_3_error');
-  assert.match(overrideDropRun.gate2_3[0].error, /omitted active Gate 1A declared scenario/);
-  assert.equal(store.getEvaluationsForForm('f-c1-override-drop').length, 0);
-
-  // CRITICAL #2a: Unpersisted caller-supplied existing_quote object (0 quotes in store) MUST NOT pass Gate 1B!
-  store.upsertCandidateForm({ form_id: 'f-c2-unpersisted', label: 'Unpersisted Quote Form', buyer_task: 'Task', saleable_set_composition: { qty: 1 } });
-  runGate1AForForm(store, { form_id: 'f-c2-unpersisted', scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
-  const fakeUnpersistedQuote = {
-    quote_id: 'fake-never-inserted',
-    form_id: 'f-c2-unpersisted',
-    spec_version: 1,
-    quote_status: 'verified',
-    goods_first_order_promotion: 0,
-    freight_first_order_promotion: 0,
-    goods_cny_total: 5000,
-    domestic_freight_cny_total: 100,
-    actual_sets: 100,
-    sku_lines_json: '[]',
-  };
-  const unpersistedRes = await runGate1BForForm(store, {
-    form_id: 'f-c2-unpersisted',
-    existing_quote: fakeUnpersistedQuote,
-    early_screen_builder: () => makeScreenScenario(54.99),
-  });
-  assert.equal(unpersistedRes.status, 'gate1b_pending');
-  assert.match(unpersistedRes.reason, /not persisted/i);
-
-  // CRITICAL #2b: Stage 3 FX manipulation (inflating FX to 9.62 to shrink CNY 80 into $8.317) MUST fail!
-  const fxCheatCand = structuredClone(fixture.candidates[0]);
-  fxCheatCand.id = 'f-c2-fx-cheat';
-  fxCheatCand.screening.reference_price_usd.value = 54.99;
-  const fxLed = fxCheatCand.economics.scenarios[0].cost_ledger;
-  fxLed.price_usd = 54.99;
-  fxLed.fx_cny_per_usd = 9.6188;
-  fxLed.lines.find(l => l.id === 'headhaul').amount_usd = 2.2;
-  fxLed.lines.find(l => l.id === 'procurement').amount_usd = 8.317;
-  fxLed.lines.find(l => l.id === 'domestic_freight').amount_usd = Number((1 / 9.6188).toFixed(4));
-  fxLed.lines.find(l => l.id === 'domestic_freight').status = 'confirmed';
-  const fxRun = await runPhase2Batch(store, {
-    profile,
-    sourcing_executor: async () => ({
-      status: 'quoted',
-      quote: makeSingleSkuCheckout({
-        observed_at: '2026-11-20',
-        raw_readback_ref: 'readback:c2-fx',
-        sku: { offer_id: 'oc2', sku_id: 'sc2', pack_multiple: 10, unit_price_cny: 80 },
-        actual_sets: 100, actual_complete_sets: 100,
-        domestic_freight_cny_total: 100,
-      }),
-    }),
-    deep_research_executor: async () => ({ batch: { ...structuredClone(fixture), candidates: [fxCheatCand] } }),
-    items: [{
-      leads: [{ lead_id: 'ld-c2fx', source_channel: 'reddit', source_ref: 'https://example.com/c2fx', phrase_or_title: 'fx cheat', observed_at: '2026-11-20', disposition: 'product' }],
-      form: { form_id: 'f-c2-fx-cheat', label: 'FX Cheat', buyer_task: 'Task', saleable_set_composition: { qty: 1 } },
-      gate1a_scenarios: [makeGate1AScenario({ price_usd: 54.99, fx_cny_per_usd: 7.0 })],
-      early_screen_builder: () => makeScreenScenario(54.99),
-    }],
-  });
-  assert.equal(fxRun.gate2_3[0].status, 'gate2_3_error');
-  assert.match(fxRun.gate2_3[0].error, /conflicts with Gate 1A accepted FX/);
-
-  // CRITICAL #3a: Concurrent same-spec rights rejection during Stage 3 + callback throw MUST NOT overwrite rights rejection & blocks subsequent paid dispatches!
-  let paidDispatchesAfterRights = 0;
-  const c3Run = await runPhase2Batch(store, {
-    profile,
-    sourcing_executor: async () => ({
-      status: 'quoted',
-      quote: makeSingleSkuCheckout({
-        observed_at: '2026-11-20',
-        raw_readback_ref: 'readback:c3-rights',
-        sku: { offer_id: 'oc3', sku_id: 'sc3', pack_multiple: 10, unit_price_cny: 80 },
-        actual_sets: 100, actual_complete_sets: 100,
-        domestic_freight_cny_total: 100,
-      }),
-    }),
-    deep_research_executor: async ({ form, request }) => {
-      // Simulate concurrent rights conflict recorded on same spec while Stage 3 is running
-      store.updateFormLifecycle(form.form_id, 'gate1b_rejected', {
-        gate1b_result: { status: 'gate1b_rejected', spec_sha256: form.spec_sha256, specific_rights_conflict_proven: true },
-        negotiation_shortlist: null,
-      });
-      // Attempting a paid dispatch MUST throw BEFORE calling executor!
-      await request({
-        account_scope: 'default-us',
-        provider: 'sif',
-        tool_name: 'ops_get_listing_traffic_overview',
-        observation_cutoff_date: '2026-11-20',
-        params: { asin: 'B9RIGHTS01', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true },
-      }, async () => {
-        paidDispatchesAfterRights++;
-        return { payload: { ok: true }, sif_units: 3 };
-      });
-      return { batch: fixture };
-    },
-    items: [{
-      leads: [{ lead_id: 'ld-c3r', source_channel: 'reddit', source_ref: 'https://example.com/c3r', phrase_or_title: 'concurrent rights', observed_at: '2026-11-20', disposition: 'product' }],
-      form: { form_id: 'f-c3-rights', label: 'Concurrent Rights', buyer_task: 'Task', saleable_set_composition: { qty: 1 } },
-      gate1a_scenarios: [makeGate1AScenario({ price_usd: 54.99 })],
-      early_screen_builder: () => makeScreenScenario(54.99),
-    }],
-  });
-  assert.equal(paidDispatchesAfterRights, 0);
-  assert.equal(c3Run.gate2_3[0].status, 'blocked_rights_conflict');
-  const fC3 = store.getCandidateForm('f-c3-rights');
-  assert.equal(fC3.lifecycle_status, 'gate1b_rejected');
-  assert.equal(JSON.parse(fC3.gate1b_result_json).specific_rights_conflict_proven, true);
-
-  // CRITICAL #3b: Concurrent Gate 1A deferral during async 1688 sourcing MUST NOT proceed to Gate 2/3!
-  let deepCalledOnDeferred = 0;
-  const deferRun = await runPhase2Batch(store, {
-    profile,
-    sourcing_executor: async ({ form }) => {
-      runGate1AForForm(store, {
-        form_id: form.form_id,
-        scenarios: [makeGate1AScenario({ price_usd: 54.99 })],
-        strong_date_dependency: true,
-      });
-      return {
-        status: 'quoted',
-        quote: makeSingleSkuCheckout({
-          observed_at: '2026-11-20',
-          raw_readback_ref: 'readback:c3-defer',
-          sku: { offer_id: 'oc3d', sku_id: 'sc3d', pack_multiple: 10, unit_price_cny: 80 },
-          actual_sets: 100, actual_complete_sets: 100,
-          domestic_freight_cny_total: 100,
-        }),
-      };
-    },
-    deep_research_executor: async () => { deepCalledOnDeferred++; return { batch: fixture }; },
-    items: [{
-      leads: [{ lead_id: 'ld-c3d', source_channel: 'reddit', source_ref: 'https://example.com/c3d', phrase_or_title: 'concurrent defer', observed_at: '2026-11-20', disposition: 'product' }],
-      form: { form_id: 'f-c3-defer', label: 'Concurrent Defer', buyer_task: 'Task', saleable_set_composition: { qty: 1 } },
-      gate1a_scenarios: [makeGate1AScenario({ price_usd: 54.99 })],
-      early_screen_builder: () => makeScreenScenario(54.99),
-    }],
-  });
-  assert.equal(deferRun.gate1b[0].status, 'deferred');
-  assert.equal(deferRun.gate1b[0].proceed_to_gate2_3, false);
-  assert.equal(deepCalledOnDeferred, 0);
-
-  store.close();
-});
 
 test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-lane reopen, disclosures, contact-sheet & CLI privacy', async () => {
   await withTempDirAsync(async dir => {
@@ -1148,25 +687,6 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
     assert.equal(estAt50.price_band, 'over_50');
 
     const sTight = openSelectionStore(':memory:');
-    sTight.upsertCandidateForm({ form_id: 'f-tight-fba', label: 'Tight FBA', buyer_task: 'Task', saleable_set_composition: { qty: 1 } });
-    runGate1AForForm(sTight, { form_id: 'f-tight-fba', scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
-    const qTight = sTight.recordSourcingQuote1688(makeSingleSkuCheckout({
-      form_id: 'f-tight-fba',
-      observed_at: '2026-11-20',
-      raw_readback_ref: 'readback:tight',
-      sku: { offer_id: 'ot1', sku_id: 'st1', pack_multiple: 10, unit_price_cny: 80 },
-      actual_sets: 100, actual_complete_sets: 100,
-      domestic_freight_cny_total: 100,
-    })).quote;
-    const drift019 = await runGate1BForForm(sTight, {
-      form_id: 'f-tight-fba',
-      profile_revision: 59,
-      existing_quote: qTight,
-      early_screen_builder: () => makeScreenScenario(54.99, { fulfillment_usd: 6.3359 }), // $0.019 below $6.3549!
-    });
-    assert.equal(drift019.status, 'gate1b_pending');
-    assert.match(drift019.reason, /FBA tier/);
-
     // HIGH #4: carrier_bond ONLY on negative recovery credit MUST NOT satisfy positive headhaul Bond check!
     const creditBondLedger = structuredClone(fixture.candidates[0].economics.scenarios[0].cost_ledger);
     creditBondLedger.lines.find(l => l.id === 'headhaul').components = ['headhaul'];
@@ -1207,90 +727,11 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
     assert.equal(sku18vs8.verified_reviews.length, 1);
     assert.equal(sku18vs8.verified_reviews[0].reviewId, 'R2');
 
-    // HIGH #6: Unrelated SocialBridge primary rejected + SpecMatcher mismatch / RubricJudge not_supported blocks Stage 3!
-    sTight.upsertCandidateForm({ form_id: 'f-sb-align', label: 'Kitchen Drawer Organizer', buyer_task: 'Divide utensils neatly inside kitchen drawer', saleable_set_composition: { qty: 1 } });
-    assert.throws(() => sTight.ingestSocialBridgeLead({
-      schema_version: 1,
-      contract: 'SocialBridgeExtractor',
-      status: 'extracted',
-      aligned_with_target_form: false,
-      platform: 'reddit',
-      source_url: 'https://example.org/r/bicycling/unrelated',
-      observed_at: '2026-11-20',
-      event_dedup_key: 'reddit:unrelated-bike',
-      verbatim_excerpt: 'My mountain bicycle derailleur cable snapped during uphill climb.',
-      buyer_task: 'Replace mountain bicycle derailleur shift cable',
-      candidate_phrases: ['bicycle derailleur cable'],
-    }, { form_id: 'f-sb-align', link_role: 'primary_discovery' }), /alignment failed/i);
-
-    const judgeCand = structuredClone(fixture.candidates[0]);
-    judgeCand.id = 'f-judge-block';
-    judgeCand.screening.reference_price_usd.value = 54.99;
-    const jLed = judgeCand.economics.scenarios[0].cost_ledger;
-    jLed.price_usd = 54.99;
-    jLed.fx_cny_per_usd = 7.0;
-    jLed.lines.find(l => l.id === 'headhaul').amount_usd = 2.2;
-    jLed.lines.find(l => l.id === 'procurement').amount_usd = Number((80 / 7).toFixed(4));
-    jLed.lines.find(l => l.id === 'domestic_freight').amount_usd = Number((1 / 7).toFixed(4));
-    jLed.lines.find(l => l.id === 'domestic_freight').status = 'confirmed';
-    const judgeRun = await runPhase2Batch(sTight, {
-      profile,
-      sourcing_executor: async () => ({
-        status: 'quoted',
-        quote: makeSingleSkuCheckout({
-          observed_at: '2026-11-20',
-          raw_readback_ref: 'readback:judge',
-          sku: { offer_id: 'oj1', sku_id: 'sj1', pack_multiple: 10, unit_price_cny: 80 },
-          actual_sets: 100, actual_complete_sets: 100,
-          domestic_freight_cny_total: 100,
-        }),
-      }),
-      deep_research_executor: async () => ({
-        batch: { ...structuredClone(fixture), candidates: [judgeCand] },
-        rubric_judgments: [{
-          schema_version: 1,
-          contract: 'PainPointAndRubricJudge',
-          item_id: 'supported_opportunity',
-          status: 'not_supported',
-          evidence_refs: ['synthetic-evidence'],
-          counter_evidence: ['Demand unproven in primary channel'],
-        }],
-      }),
-      items: [{
-        leads: [{ lead_id: 'ld-jb1', source_channel: 'reddit', source_ref: 'https://example.com/jb1', phrase_or_title: 'judge block', observed_at: '2026-11-20', disposition: 'product' }],
-        form: { form_id: 'f-judge-block', label: 'Judge Block', buyer_task: 'Task', saleable_set_composition: { qty: 1 } },
-        gate1a_scenarios: [makeGate1AScenario({ price_usd: 54.99 })],
-        early_screen_builder: () => makeScreenScenario(54.99),
-      }],
-    });
-    assert.equal(judgeRun.gate2_3[0].status, 'blocked_contradictory_rubric_judgment');
-    assert.equal(sTight.getEvaluationsForForm('f-judge-block').length, 0);
-
     // HIGH #7: Fixed non-overridable children's exclusion + operational Gate 1A price-band guardrail!
     assert.equal(evaluateGate0CategoryBoundary(
       { root_category: 'Home & Kitchen', title: 'Kids toddler step stool', is_children_product: true },
       { exclude_childrens_products: false },
     ).hard_exclusion, true);
-    sTight.upsertCandidateForm({ form_id: 'f-child-g1a', label: 'Baby toddler play mat', buyer_task: 'Soft mat for toddlers', saleable_set_composition: { qty: 1 } });
-    const g1aChild = runGate1AForForm(sTight, { form_id: 'f-child-g1a', category_check: { is_childrens_product: true }, scenarios: [makeGate1AScenario({ price_usd: 54.99 })] });
-    assert.equal(g1aChild.gate_status, 'gate1a_rejected');
-    assert.equal(g1aChild.gate0.hard_exclusion, true);
-
-    sTight.upsertCandidateForm({ form_id: 'f-wide-g1a', label: 'Desk Shelf', buyer_task: 'Organize desk', saleable_set_composition: { qty: 1 } });
-    const wideStart = new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10);
-    const g1aWide = runGate1AForForm(sTight, {
-      form_id: 'f-wide-g1a',
-      profile_revision: 59,
-      scenarios: [makeGate1AScenario({ price_usd: 54.99 })],
-      price_band_analysis: [
-        { asin: 'W1', price_usd: 25, units_30d: 300, fulfillment_channel: 'FBA', age_days: 400, keepa_trend: makeDatedKeepaReceipt({ asin: 'W1', startDate: wideStart, days: 91, priceUsd: 25 }).keepa_trend },
-        { asin: 'W2', price_usd: 75, units_30d: 300, fulfillment_channel: 'FBA', age_days: 400, keepa_trend: makeDatedKeepaReceipt({ asin: 'W2', startDate: wideStart, days: 91, priceUsd: 75 }).keepa_trend },
-      ],
-    });
-    assert.equal(g1aWide.gate_status, 'gate1a_passed');
-    assert.equal(g1aWide.price_band_guardrail.width_alarm, true);
-    assert.equal(g1aWide.price_band_guardrail.advisory_only, true);
-
     // HIGH #1 + HIGH #8 + Harness-to-Ledger: 4-lane reopen invariance, no_retry lock preservation, stale reimport protection, and trusted not_dispatched preflight!
     const db4Lane = join(dir, 'lanes.sqlite');
     const s1 = openSelectionStore(db4Lane);
@@ -1413,7 +854,7 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
     assert.match(byId.packaging_and_2027_bundle_check.note, /尚缺两项显式确认/);
 
     // MEDIUM #5 & #7: Replay preserves ALL provenance events for a lead, partial lead update preserves custom route,
-    // funnel_by_route counts primary origins only, single_leaf_concentration alert, and idempotent review_notes!
+    // funnel_by_route counts primary origins only, and idempotent review_notes!
     const sProv = openSelectionStore(':memory:');
     const synthDiscovery = JSON.parse(readFileSync(join(REPO_ROOT, 'fixtures', 'synthetic-discovery.json'), 'utf8'));
     replayBatchIntoStore(sProv, {
@@ -1453,19 +894,6 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
       metadata: { leaf_node_id: 'leaf-A' },
     });
     assert.equal(sProv.db.prepare("SELECT route FROM raw_leads WHERE lead_id = 'ld-custom-rt'").get().route, 'demand_signals_trends');
-    for (let k = 2; k <= 4; k++) {
-      sProv.upsertRawLead({
-        lead_id: `ld-leaf-${k}`,
-        source_channel: k === 2 ? 'reddit' : (k === 3 ? 'etsy' : '1688_factory_cold_start'),
-        source_ref: `https://example.org/leaf/${k}`,
-        phrase_or_title: `leaf item ${k}`,
-        observed_at: '2026-11-20',
-        disposition: 'product',
-        metadata: { leaf_node_id: 'leaf-A' },
-      });
-    }
-    const leafAudit = auditDiscoveryCoverage(sProv, { profile_revision: 59 });
-    assert.equal(leafAudit.anti_convergence_alerts.some(a => a.code === 'single_leaf_concentration'), false);
     sProv.close();
 
     // MEDIUM #8 & #9: Contact sheet renders price-band rows cleanly AND blocks loopback HTTP URLs!
@@ -1569,7 +997,7 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
 // ============================================================================
 // Post-Remediation Audit Regressions (B1-B18)
 // ============================================================================
-test('Post-Remediation Audit Regressions (B1-B18): Gate-0 red-ocean, low-peer guardrail, seasonal & FBA Stage-3 binding, cross-script link_note, partial-override solver, Shenzhen/SKU/coverage/HTML/CLI & concurrent SQLite hardening', async () => {
+test('calculator overrides, checkout evidence, price cliff reports, billing reconciliation and concurrent SQLite imports', async () => {
   const pkg = { length_in: 10, width_in: 6, height_in: 3, weight_lb: 1.5 };
   const baseG1A = {
     profile_revision: 59,
@@ -1586,206 +1014,6 @@ test('Post-Remediation Audit Regressions (B1-B18): Gate-0 red-ocean, low-peer gu
     storage_window: { from: '2027-02-01', through: '2027-09-30' },
     inbound_window: { from: '2027-01-15', through: '2027-09-30' },
   };
-  const est40 = estimateGate1A2027({ ...baseG1A, price_usd: 40 });
-  const est55 = estimateGate1A2027({ ...baseG1A, price_usd: 54.99 });
-  const est60 = estimateGate1A2027({ ...baseG1A, price_usd: 60 });
-  const mkEs = (id, p, est) => ({
-    id,
-    saleable_unit: '1 unit',
-    price_usd: p,
-    fx_cny_per_usd: 7.0,
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    fee_category: 'Home and Kitchen',
-    return_threshold: 0.081,
-    returns_processing_usd: 0,
-    is_apparel_or_shoes: false,
-    referral_terms: baseG1A.referral_terms,
-    fulfillment_usd: est.components.fulfillment.total_usd,
-    placement_usd: est.components.placement.selected_usd,
-    storage: { cubic_feet_per_unit: est.components.storage.cubic_feet, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    headhaul: { usd_per_unit: 4.0, bond_included: true },
-    other_applicable_usd: 0,
-    collection_rate: 0.008,
-    operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
-    fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pkg-1', sales: baseG1A.sales_window, storage: baseG1A.storage_window, inbound: baseG1A.inbound_window },
-    specific_rights_conflict: false,
-    strong_date_dependency: false,
-  });
-  const mkQuote = () => ({
-    status: 'quoted',
-    quote: makeSingleSkuCheckout({
-      observed_at: '2026-11-20',
-      raw_readback_ref: 'readback:audit-ok',
-      sku: { offer_id: 'oa1', sku_id: 'sa1', pack_multiple: 10, unit_price_cny: 100 },
-      actual_sets: 100, actual_complete_sets: 100,
-      domestic_freight_cny_total: 200,
-    }),
-  });
-
-  // B1: Under r59 (4 hard kill lines only), non-children Apparel is soft-avoid advisory (not hard-killed), while <=12y children's items are hard-rejected!
-  {
-    const s = openSelectionStore(':memory:');
-    s.upsertCandidateForm({ form_id: 'f-b1-apparel', label: 'Cotton T-Shirt Hoodie', buyer_task: 'Everyday clothing', saleable_set_composition: { qty: 1 } });
-    const softAvoid = runGate1AForForm(s, {
-      form_id: 'f-b1-apparel',
-      profile_revision: 59,
-      scenarios: [{ id: 'p55', ...baseG1A }],
-      category_check: { title: 'Cotton T-Shirt Hoodie', root_category: 'Clothing, Shoes & Jewelry' },
-    });
-    assert.equal(softAvoid.gate_status, 'gate1a_passed');
-    assert.equal(softAvoid.proceed_to_gate1b, true);
-    assert.equal(softAvoid.gate0.hard_exclusion, false);
-    s.close();
-  }
-
-  // B2: Under r59, low_peer_count is advisory non-blocking when an explicit regular scenario >= $29.99 is supplied
-  {
-    const s = openSelectionStore(':memory:');
-    s.upsertCandidateForm({ form_id: 'f-b2-lowpeer', label: 'Garden Bracket', buyer_task: 'Mount hose bracket', saleable_set_composition: { qty: 1 } });
-    const pb = analyzeMainstreamPriceBand([
-      { asin: 'SYNTH00008', price_usd: 45, fulfillment: 'FBM', monthly_units: 50 },
-      { asin: 'SYNTH00009', price_usd: 48, fulfillment: 'FBA', monthly_units: 3 },
-    ], { profile_revision: 59 });
-    assert.equal(pb.mainstream_count, 0);
-    const nonBlocking = runGate1AForForm(s, {
-      form_id: 'f-b2-lowpeer',
-      profile_revision: 59,
-      scenarios: [{ id: 'p55', ...baseG1A }],
-      price_band_analysis: pb,
-    });
-    assert.equal(nonBlocking.price_band_guardrail.low_peer_blocks_gate1a, false);
-    s.close();
-  }
-
-  // B3: Seasonal candidate dropping losing p40 from off_peak (hiding p40 only in peak) MUST be blocked at Stage 3!
-  {
-    const s = openSelectionStore(':memory:');
-    const baseCand = structuredClone(fixture.candidates[0]);
-    baseCand.id = 'f-b3-seasonal';
-    const sc60 = structuredClone(baseCand.economics.scenarios[0]);
-    sc60.id = 'p60';
-    sc60.cost_ledger.id = 'p60';
-    sc60.cost_ledger.price_usd = 60;
-    sc60.cost_ledger.fx_cny_per_usd = 7.0;
-    sc60.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = Number((100 / 7).toFixed(4));
-    sc60.cost_ledger.lines.find(l => l.id === 'procurement').order_units = 100;
-    sc60.cost_ledger.lines.find(l => l.id === 'procurement').fx_cny_per_usd = 7.0;
-    sc60.cost_ledger.lines.find(l => l.id === 'domestic_freight').amount_usd = Number((2 / 7).toFixed(4));
-    sc60.cost_ledger.lines.find(l => l.id === 'domestic_freight').order_units = 100;
-    sc60.cost_ledger.lines.find(l => l.id === 'headhaul').amount_usd = 4.0;
-    sc60.cost_ledger.lines.find(l => l.id === 'fulfillment').amount_usd = est60.components.fulfillment.total_usd;
-    sc60.cost_ledger.lines.find(l => l.id === 'placement').amount_usd = est60.components.placement.selected_usd;
-    const sc40Peak = structuredClone(sc60);
-    sc40Peak.id = 'p40';
-    sc40Peak.cost_ledger.id = 'p40';
-    sc40Peak.cost_ledger.price_usd = 40;
-    sc40Peak.cost_ledger.lines.find(l => l.id === 'fulfillment').status = 'pending';
-    sc40Peak.cost_ledger.lines.find(l => l.id === 'fulfillment').amount_usd = null;
-    baseCand.screening.reference_price_usd.value = 60;
-    baseCand.economics = {
-      saleable_unit: baseCand.economics.saleable_unit,
-      operating_periods: [
-        { id: 'off_peak', label: 'Off-Peak', months: [2, 3, 4, 5, 6, 7, 8, 9], scenarios: [sc60] },
-        { id: 'peak', label: 'Peak', months: [10, 11, 12], scenarios: [sc40Peak] },
-      ],
-    };
-    const out = await runPhase2Batch(s, {
-      profile,
-      items: [{
-        form: { form_id: 'f-b3-seasonal', label: 'Garden Bracket', buyer_task: 'Mount hose bracket', saleable_set_composition: { qty: 1 } },
-        leads: [{ lead_id: 'l-b3', source_channel: 'reddit', source_ref: 'https://example.com/r/b3', phrase_or_title: 'garden hose bracket', observed_at: '2026-11-20', disposition: 'product' }],
-        gate1a_scenarios: [{ id: 'p40', ...baseG1A, price_usd: 40 }, { id: 'p60', ...baseG1A, price_usd: 60 }],
-        allow_crossing_to_gate2_3: true,
-        sourcing_executor: async () => mkQuote(),
-        early_screen_builder: () => [mkEs('p40', 40, est40), mkEs('p60', 60, est60)],
-        deep_research_executor: async () => ({ batch: { schema_version: 1, profile_revision: 59, candidates: [baseCand] } }),
-      }],
-    });
-    assert.equal(out.gate2_3[0].status, 'gate2_3_error');
-    assert.match(out.gate2_3[0].error, /period "off_peak" omitted active Gate 1A declared scenario/);
-    assert.equal(s.getEvaluationsForForm('f-b3-seasonal').length, 0);
-    s.close();
-  }
-
-  // B4 + B13 + B14: Cross-script SocialBridge link_note succeeds through Stage 3; forged $1 FBA fee is blocked; Stage-3 error preserves gate1b_passed & funnel!
-  {
-    const s = openSelectionStore(':memory:');
-    const validCand = structuredClone(fixture.candidates[0]);
-    validCand.id = 'f-b4-xscript';
-    const vsc = validCand.economics.scenarios[0];
-    vsc.id = 'p55';
-    vsc.cost_ledger.id = 'p55';
-    vsc.cost_ledger.price_usd = 54.99;
-    vsc.cost_ledger.fx_cny_per_usd = 7.0;
-    vsc.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = Number((100 / 7).toFixed(4));
-    vsc.cost_ledger.lines.find(l => l.id === 'procurement').order_units = 100;
-    vsc.cost_ledger.lines.find(l => l.id === 'procurement').fx_cny_per_usd = 7.0;
-    vsc.cost_ledger.lines.find(l => l.id === 'domestic_freight').amount_usd = Number((2 / 7).toFixed(4));
-    vsc.cost_ledger.lines.find(l => l.id === 'domestic_freight').order_units = 100;
-    vsc.cost_ledger.lines.find(l => l.id === 'headhaul').amount_usd = 4.0;
-    vsc.cost_ledger.lines.find(l => l.id === 'fulfillment').amount_usd = est55.components.fulfillment.total_usd;
-    vsc.cost_ledger.lines.find(l => l.id === 'placement').amount_usd = est55.components.placement.selected_usd;
-    validCand.screening.reference_price_usd.value = 54.99;
-    validCand.screening.reference_price_usd.supported_price_range = [54.99, 54.99];
-
-    const forgedFbaCand = structuredClone(validCand);
-    forgedFbaCand.id = 'f-b13-fba';
-    forgedFbaCand.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'fulfillment').amount_usd = 1.00;
-
-    const out = await runPhase2Batch(s, {
-      profile,
-      items: [
-        {
-          form: { form_id: 'f-b4-xscript', label: '重型黄铜双通园艺分水器', buyer_task: '户外园艺水管分流接驳', saleable_set_composition: { qty: 1 } },
-          leads: [{
-            lead_id: 'l-b4',
-            link_role: 'primary_discovery',
-            link_note: '英文园艺黄铜双通分水器对应本形态',
-            social_bridge: {
-              schema_version: 1,
-              contract: 'SocialBridgeExtractor',
-              status: 'extracted',
-              platform: 'reddit',
-              source_url: 'https://example.com/r/gardening/b4',
-              observed_at: '2026-11-20',
-              event_dedup_key: 'reddit:b4:1',
-              buyer_task: 'split outdoor garden faucet into two heavy brass valves',
-              aligned_with_buyer_task: true,
-              candidate_phrases: ['heavy duty brass garden hose splitter'],
-              verbatim_excerpt: 'Need a brass hose splitter that never leaks',
-              evidence_refs: ['ev1'],
-            },
-          }],
-          gate1a_scenarios: [{ id: 'p55', ...baseG1A }],
-          sourcing_executor: async () => mkQuote(),
-          early_screen_builder: () => mkEs('p55', 54.99, est55),
-          deep_research_executor: async () => ({ batch: { schema_version: 1, profile_revision: 59, candidates: [validCand] } }),
-        },
-        {
-          form: { form_id: 'f-b13-fba', label: 'Garden Bracket Forged FBA', buyer_task: 'Mount hose bracket', saleable_set_composition: { qty: 1 } },
-          leads: [{ lead_id: 'l-b13', source_channel: 'pinterest', source_ref: 'https://example.com/pin/b13', phrase_or_title: 'garden hose bracket', observed_at: '2026-11-20', disposition: 'product' }],
-          gate1a_scenarios: [{ id: 'p55', ...baseG1A }],
-          sourcing_executor: async () => mkQuote(),
-          early_screen_builder: () => mkEs('p55', 54.99, est55),
-          deep_research_executor: async () => ({ batch: { schema_version: 1, profile_revision: 59, candidates: [forgedFbaCand] } }),
-        },
-      ],
-    });
-    assert.equal(out.gate2_3.find(x => x.form_id === 'f-b4-xscript').status, 'evaluated');
-    const b13Res = out.gate2_3.find(x => x.form_id === 'f-b13-fba');
-    assert.equal(b13Res.status, 'gate2_3_error');
-    assert.match(b13Res.error, /conflicts with Gate 1A verified 2027 FBA tier/);
-    // B14: Stage 3 failure preserved Gate 1B pass metadata & funnel count!
-    const b13Form = s.getCandidateForm('f-b13-fba');
-    const b13G1b = JSON.parse(b13Form.gate1b_result_json);
-    assert.equal(b13G1b.status, 'gate1b_passed');
-    assert.ok(b13G1b.quote_id);
-    assert.equal(b13G1b.stage3_status, 'gate2_3_error');
-    assert.equal(s.getSummary().funnel_by_route.social_cross_platform.gate1b_passed_or_beyond, 2);
-    s.close();
-  }
-
   // B5 & B6: Partial calculator override in solveMinPriceForMargin2027 + pkg-level DG/cm matching
   {
     const ov10To50 = {
@@ -1857,20 +1085,6 @@ test('Post-Remediation Audit Regressions (B1-B18): Gate-0 red-ocean, low-peer gu
     assert.equal(res.verified_reviews.length, 1);
     assert.equal(res.verified_reviews[0].reviewId, 'R2');
     assert.equal(res.excluded_other_variant.length, 1);
-  }
-
-  // B10: auditDiscoveryCoverage detects cross-channel single-leaf concentration via candidate_forms.leaf_node_path!
-  {
-    const s = openSelectionStore(':memory:');
-    for (let i = 1; i <= 4; i++) {
-      s.upsertRawLead({ lead_id: `lb10-${i}`, source_channel: i <= 2 ? 'reddit' : 'pinterest', source_ref: `https://example.com/b10/${i}`, phrase_or_title: `item ${i}`, observed_at: '2026-11-20', disposition: 'product' });
-      s.upsertCandidateForm({ form_id: `fb10-${i}`, label: `Form ${i}`, buyer_task: `Task ${i}`, saleable_set_composition: { qty: 1 }, leaf_node_path: '100:200:300' });
-      s.linkLeadToForm({ lead_id: `lb10-${i}`, form_id: `fb10-${i}`, link_role: 'primary_discovery' });
-    }
-    const cov = auditDiscoveryCoverage(s, { profile_revision: 59 });
-    assert.equal(cov.leaf_categories['100:200:300'], 4);
-    assert.equal(cov.anti_convergence_alerts.some(a => a.code === 'single_leaf_concentration'), false);
-    s.close();
   }
 
   // B11: HTML report renders SQLite store_leads raw_excerpt!

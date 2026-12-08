@@ -18,12 +18,8 @@ import {
 } from '../fba-calculator.mjs';
 import {
   buildAutoEarlyScreenScenariosFromGate1A,
-  runPhase2Batch,
-} from '../pipeline.mjs';
-import {
-  auditDiscoveryCoverage,
-  planDiscoveryBatch,
-} from '../discovery-channels.mjs';
+  screenPreliminaryBatch,
+} from '../preliminary-screen.mjs';
 import { sanitizeWorkflowEvidence } from '../contracts.mjs';
 import { toUsSiteCalendarDate } from '../observations.mjs';
 import { assembleAndCommitLiveBatch, isSelectionReceiptBatch, normalizeCanonical1688QuoteInput } from '../live-assembly.mjs';
@@ -435,10 +431,6 @@ export async function runDailyWorkflowBatchCommand({
       includeShown: hasIncludeShown,
       asOfDate,
     });
-    const discoveryPlan = planDiscoveryBatch(store, {
-      task_slots: Math.max(5, selection.selected_count),
-    });
-    const coverageAudit = auditDiscoveryCoverage(store, { profile_revision: profile.revision });
     const pause = store.reservoir.getActivePause(queueState);
     const shouldMarkPresented = !hasDryRun && !pause && selection.selected.some(f => !f.last_presented_at);
     if (shouldMarkPresented) store._assertWritable();
@@ -472,8 +464,6 @@ export async function runDailyWorkflowBatchCommand({
       presented_at: plannedPresentedAt,
       ...selectionMeta,
       selected_forms: selectedForms,
-      discovery_plan: discoveryPlan,
-      coverage_audit: coverageAudit,
     };
     checkOperatorPayload(outStore);
     const jsonStore = `${stringifyCliJson(outStore)}\n`;
@@ -628,7 +618,7 @@ export async function runDailyWorkflowBatchCommand({
       }
     }
 
-    // Pre-register form & any supplied verified 1688 quotes so runPhase2Batch reuses them cleanly without bumping spec_version on existing forms.
+    // Bind supplied quotes to the current specification before preliminary screening.
     const { form: upsertedForm } = store.upsertCandidateForm(formObj, {
       preserveExisting: Boolean(existingDbForm && !hasExplicitFormSpec),
     });
@@ -694,7 +684,6 @@ export async function runDailyWorkflowBatchCommand({
                   strong_date_dependency: rawItem.strong_date_dependency === true ? true : false,
                 })
               : null));
-    const simCaptcha = rawItem.simulate_1688_captcha === true;
 
     return {
       ...rawItem,
@@ -702,11 +691,7 @@ export async function runDailyWorkflowBatchCommand({
       offer_rank_receipt: readOfferRankReceipt(rawItem, dirname(inputPath)),
       leads,
       ...(resolvedG1aScenarios && !rawItem.gate1a_scenarios ? { gate1a_scenarios: resolvedG1aScenarios } : {}),
-      disallow_pre1688_cost_guess_kill: true,
-      ...(earlyScens && !rawItem.early_screen_builder ? { early_screen_builder: () => earlyScens } : {}),
-      ...(simCaptcha && !rawItem.sourcing_executor
-        ? { sourcing_executor: async () => ({ status: 'captcha_triggered', reason: rawItem.captcha_reason ?? '1688 slider verification appeared' }) }
-        : {}),
+      early_screen_scenarios: earlyScens,
     };
   };
 
@@ -942,7 +927,6 @@ export async function runDailyWorkflowBatchCommand({
   if (
     (command === 'single-product' || command === 'single-dive') &&
     !Array.isArray(hydratedItems[0].gate1a_scenarios) &&
-    !hydratedItems[0].deep_research_executor && !testHooks?.deepResearchExecutor &&
     !values.rescan && !hydratedItems[0].existing_quotes?.length &&
     !store.getCandidateForm(hydratedItems[0].form.form_id)?.gate1a_result_json
   ) {
@@ -986,27 +970,12 @@ export async function runDailyWorkflowBatchCommand({
     return 0;
   }
 
-  const discoveryPlan = command === 'daily-batch'
-    ? planDiscoveryBatch(store, {
-        max_channels: Math.max(5, hydratedItems.length),
-        task_slots: Math.max(5, hydratedItems.length),
-      })
-    : null;
-  const batchIdOpt = values['batch-id']?.trim() || (typeof spec?.batch_id === 'string' && spec.batch_id.trim() ? spec.batch_id.trim() : null);
-  const batchReport = await runPhase2Batch(store, {
+  const batchReport = await screenPreliminaryBatch(store, {
     items: hydratedItems,
     profile,
     as_of_date: asOfDate,
-    sourcing_executor: testHooks?.sourcingExecutor ?? null,
-    deep_research_executor: testHooks?.deepResearchExecutor ?? null,
-    preliminary_only: typeof testHooks?.deepResearchExecutor !== 'function',
-    openai_hooks: testHooks?.openaiHooks ?? null,
     resume_skip_completed: !values.rescan && spec.resume_skip_completed !== false,
-    batch_id: batchIdOpt,
   });
-  const coverageAudit = command === 'daily-batch'
-    ? auditDiscoveryCoverage(store, { profile_revision: profile.revision })
-    : null;
   const out = {
     ok: true,
     command,
@@ -1017,8 +986,6 @@ export async function runDailyWorkflowBatchCommand({
       selected_count: selectedRawItems.length,
       truncated_by_limit: explicitLimit !== undefined && inputItemCount > explicitLimit,
     } : {}),
-    ...(discoveryPlan ? { discovery_plan: discoveryPlan } : {}),
-    ...(coverageAudit ? { coverage_audit: coverageAudit } : {}),
     ...(reverseSolution ? { reverse_1688: reverseSolution } : {}),
     batch_report: batchReport,
   };

@@ -62,12 +62,9 @@ import {
   extractItemCategoryRoot,
   reconcileAsinPriceProvenance,
   extractVerifiedAsinCatalogFromRawPayloads,
-  extractVerifiedAsinSetFromRawPayloads,
   extractAllCandidateAsins,
   assertRawAsinProvenance,
-  ingestRawCategoryAndDemandMetrics,
   extractSifThreeTierBidPlan,
-  classifySpApiRestrictionReasons,
   collectCatalogItemNodes,
   newListingRestrictionRows,
   spApiFeeEstimateRows,
@@ -78,20 +75,6 @@ import {
   extractQ31DualSourceKeywordCounts,
   buildKeepaPeerFactsForMarketJudge,
 } from './adapters/index.mjs';
-
-export {
-  unwrapMcpEnvelope,
-  extractVerifiedAsinCatalogFromRawPayloads,
-  extractVerifiedAsinSetFromRawPayloads,
-  assertRawAsinProvenance,
-  ingestRawCategoryAndDemandMetrics,
-  extractSifThreeTierBidPlan,
-  classifySpApiRestrictionReasons,
-  extractSpApiFinalistCalibration,
-  ingestSellerSpriteMonthlyArchiveMarket,
-  extractNicheAverageStarReference,
-  extractQ31DualSourceKeywordCounts,
-};
 
 function canonicalFeeCategory(category) {
   return lookupVerified2027ReturnThreshold(category)?.canonical ?? String(category ?? '').trim().toLowerCase();
@@ -2150,9 +2133,15 @@ export function ingestTrialSpecification(spec, profile, {
     if (!nonemptyStr(cand?.id)) throw new TypeError(`Candidate #${idx + 1} requires a nonempty id.`);
     const storedConstraints = dbFormConstraintsById.get(cand.id) ?? null;
     const savedProof = selectionById?.get(cand.id);
-    const entryCandPayloads = entry.raw_receipt_files?.length
-      ? entry.raw_receipt_files.map(file => rawPayloadByResolvedPath.get(resolveReceiptFile(baseDir, file))).filter(Boolean)
-      : ((savedProof || entry.selection_evidence) && rawCandidateEntries.length > 1 ? [] : rawPayloads);
+    const hasReceiptList = Array.isArray(entry.raw_receipt_files) && entry.raw_receipt_files.length > 0;
+    const declaredPayloads = hasReceiptList ? entry.raw_receipt_files.map(file => {
+      const payload = rawPayloadByResolvedPath.get(resolveReceiptFile(baseDir, String(file)));
+      if (!payload && rawPayloads.length > 0) {
+        throw new TypeError(`Candidate "${cand.id}" references raw_receipt_files entry "${file}" that is not declared in top-level raw_receipt_files.`);
+      }
+      return payload;
+    }).filter(Boolean) : null;
+    const entryCandPayloads = declaredPayloads ?? ((savedProof || entry.selection_evidence) && rawCandidateEntries.length > 1 ? [] : rawPayloads);
     const entryAsOfDate = savedProof ? cand.card_as_of_date
       : resolveCandidateReferenceAsOfDate(cand, entry.as_of_date ?? spec.as_of_date ?? null);
     const proof = savedProof ?? (entry.selection_evidence
@@ -2575,12 +2564,13 @@ export function ingestTrialSpecification(spec, profile, {
       entry.is_evergreen === true ||
       cand.is_evergreen === true,
     );
-    let activeEvergreen2027 = entry.evergreen_2027
+    const activeEvergreen2027 = entry.evergreen_2027
       ? structuredClone(entry.evergreen_2027)
       : (wantsEvergreen2027 && entry.paired_seasonal ? structuredClone(entry.paired_seasonal) : null);
-    let activePairedSeasonal = !activeEvergreen2027 && entry.paired_seasonal
+    const activePairedSeasonal = !activeEvergreen2027 && entry.paired_seasonal
       ? structuredClone(entry.paired_seasonal)
       : null;
+    const activePeriodInput = activeEvergreen2027 ?? activePairedSeasonal;
     if (mergedSpInputs && !hasUpstreamSpApiError) {
       let spCal = null;
       try {
@@ -2598,70 +2588,61 @@ export function ingestTrialSpecification(spec, profile, {
           spCal.fee_receipt_sha256s = [...new Set(activeFees.map(record => record.source.canonical_payload_sha256))];
         }
         cand.sp_api_calibration = spCal;
-      if (spCal.package_calibration_status && spCal.package_calibration_status !== 'verified') {
-        const gapNote = `SP-API 终审校准缺口：缺少 ${spCal.asin ?? '目标对标'} 的 CatalogItems 官方包装尺寸／重量（${spCal.package_calibration_status}），当前未完成官方包规校准。`;
-        cand.review_notes = [...new Set([...(Array.isArray(cand.review_notes) ? cand.review_notes : []), gapNote])];
-      }
-      if (spCal.stale_sellersprite_audit?.stale_sellersprite_cache_corrected === true) {
-        const noteStr = `SP-API 官方包装尺寸纠偏：${spCal.asin ? `${spCal.asin} ` : ''}卖家精灵旧缓存重 ${spCal.stale_sellersprite_audit.sellersprite_cached_weight_lb} lb（2027 FBA $${spCal.stale_sellersprite_audit.sellersprite_cached_fba_2027_usd}），SP-API 官方库实测为 ${spCal.stale_sellersprite_audit.sp_api_official_weight_lb} lb（2027 FBA $${spCal.stale_sellersprite_audit.sp_api_official_fba_2027_usd}）。`;
-        cand.review_notes = [...(Array.isArray(cand.review_notes) ? cand.review_notes : []), noteStr];
-      }
-      if (spCal.restrictions?.hard_category_ban === true) {
-        cand.presentation = {
-          ...(cand.presentation ?? {}),
-          risks: [...new Set([...(cand.presentation?.risks ?? []), 'SP-API 命中强制禁售限制'])],
-        };
-        const fallbackEv = cand.judgments?.applicable_public_requirements?.evidence
-          ?? cand?.screening?.reference_price_usd?.evidence
-          ?? [];
-        cand.judgments = {
-          ...(cand.judgments ?? {}),
-          applicable_public_requirements: {
-            ...(cand.judgments?.applicable_public_requirements ?? {}),
-            anchor: 0,
-            proven_conflict: true,
-            hard_ban: true,
-            reason: 'SP-API listingsRestrictions 命中我方自有白牌强制类目/法规禁售限制。',
-            evidence: fallbackEv,
-          },
-        };
-      } else if (spCal.restrictions?.white_label_note) {
-        cand.review_notes = [...(Array.isArray(cand.review_notes) ? cand.review_notes : []), spCal.restrictions.white_label_note];
-      }
+        if (spCal.package_calibration_status && spCal.package_calibration_status !== 'verified') {
+          const gapNote = `SP-API 终审校准缺口：缺少 ${spCal.asin ?? '目标对标'} 的 CatalogItems 官方包装尺寸／重量（${spCal.package_calibration_status}），当前未完成官方包规校准。`;
+          cand.review_notes = [...new Set([...(Array.isArray(cand.review_notes) ? cand.review_notes : []), gapNote])];
+        }
+        if (spCal.stale_sellersprite_audit?.stale_sellersprite_cache_corrected === true) {
+          const noteStr = `SP-API 官方包装尺寸纠偏：${spCal.asin ? `${spCal.asin} ` : ''}卖家精灵旧缓存重 ${spCal.stale_sellersprite_audit.sellersprite_cached_weight_lb} lb（2027 FBA $${spCal.stale_sellersprite_audit.sellersprite_cached_fba_2027_usd}），SP-API 官方库实测为 ${spCal.stale_sellersprite_audit.sp_api_official_weight_lb} lb（2027 FBA $${spCal.stale_sellersprite_audit.sp_api_official_fba_2027_usd}）。`;
+          cand.review_notes = [...(Array.isArray(cand.review_notes) ? cand.review_notes : []), noteStr];
+        }
+        if (spCal.restrictions?.hard_category_ban === true) {
+          cand.presentation = {
+            ...(cand.presentation ?? {}),
+            risks: [...new Set([...(cand.presentation?.risks ?? []), 'SP-API 命中强制禁售限制'])],
+          };
+          const fallbackEv = cand.judgments?.applicable_public_requirements?.evidence
+            ?? cand?.screening?.reference_price_usd?.evidence
+            ?? [];
+          cand.judgments = {
+            ...(cand.judgments ?? {}),
+            applicable_public_requirements: {
+              ...(cand.judgments?.applicable_public_requirements ?? {}),
+              anchor: 0,
+              proven_conflict: true,
+              hard_ban: true,
+              reason: 'SP-API listingsRestrictions 命中我方自有白牌强制类目/法规禁售限制。',
+              evidence: fallbackEv,
+            },
+          };
+        } else if (spCal.restrictions?.white_label_note) {
+          cand.review_notes = [...(Array.isArray(cand.review_notes) ? cand.review_notes : []), spCal.restrictions.white_label_note];
+        }
 
-      if (spCal.official_pkg || spCal.fee_calibration?.referral_fraction || mergedSpInputs.feesEstimateRaw) {
-        const ownWhiteLabel = (entry.target_is_own_white_label ?? cand.target_is_own_white_label ?? mergedSpInputs.target_is_own_white_label) !== false;
-        for (const builderObj of [activeEvergreen2027, activePairedSeasonal]) {
-          if (!builderObj) continue;
-          const bScens = Array.isArray(builderObj.off_peak_scenarios) ? builderObj.off_peak_scenarios : builderObj.scenarios;
-          if (spCal.official_pkg && !bScens?.some(sc => sc.package_source === 'factory_quote')) {
-            builderObj.cubic_feet_per_unit = Number(
-              ((spCal.official_pkg.length_in * spCal.official_pkg.width_in * spCal.official_pkg.height_in) / 1728).toFixed(6),
-            );
-            const offTier = spCal.local_2027_off_peak_fulfillment?.size_tier ?? classifySizeTier2027(spCal.official_pkg)?.size_tier;
-            if (offTier) builderObj.size_tier = offTier;
-          }
-          if (Array.isArray(bScens)) {
-            for (const sc of bScens) {
-              applySpApiCalibrationToScenario(sc, spCal, referralRules, ownWhiteLabel);
+        if (spCal.official_pkg || spCal.fee_calibration?.referral_fraction || mergedSpInputs.feesEstimateRaw) {
+          const ownWhiteLabel = (entry.target_is_own_white_label ?? cand.target_is_own_white_label ?? mergedSpInputs.target_is_own_white_label) !== false;
+          if (activePeriodInput) {
+            const bScens = Array.isArray(activePeriodInput.off_peak_scenarios) ? activePeriodInput.off_peak_scenarios : activePeriodInput.scenarios;
+            if (spCal.official_pkg && !bScens?.some(sc => sc.package_source === 'factory_quote')) {
+              activePeriodInput.cubic_feet_per_unit = Number(
+                ((spCal.official_pkg.length_in * spCal.official_pkg.width_in * spCal.official_pkg.height_in) / 1728).toFixed(6),
+              );
+              const offTier = spCal.local_2027_off_peak_fulfillment?.size_tier ?? classifySizeTier2027(spCal.official_pkg)?.size_tier;
+              if (offTier) activePeriodInput.size_tier = offTier;
             }
-          }
-        }
-        if (Array.isArray(cand?.economics?.scenarios)) {
-          for (const sc of cand.economics.scenarios) {
-            applySpApiCalibrationToScenario(sc, spCal, referralRules, ownWhiteLabel);
-          }
-        }
-        if (Array.isArray(cand?.economics?.operating_periods)) {
-          for (const op of cand.economics.operating_periods) {
-            if (Array.isArray(op?.scenarios)) {
-              for (const sc of op.scenarios) {
+            if (Array.isArray(bScens)) {
+              for (const sc of bScens) {
                 applySpApiCalibrationToScenario(sc, spCal, referralRules, ownWhiteLabel);
               }
             }
           }
+          const periods = Array.isArray(cand.economics?.operating_periods) ? cand.economics.operating_periods : [];
+          for (const period of [cand.economics, ...periods]) {
+            if (Array.isArray(period?.scenarios)) {
+              for (const scenario of period.scenarios) applySpApiCalibrationToScenario(scenario, spCal, referralRules, ownWhiteLabel);
+            }
+          }
         }
-      }
       }
     }
 
@@ -2707,7 +2688,6 @@ export function ingestTrialSpecification(spec, profile, {
       if (cand.leaf_node_path === undefined && s.leaf_node_path !== null) cand.leaf_node_path = s.leaf_node_path;
       if (cand.spec_sha256 === undefined && s.spec_sha256) cand.spec_sha256 = s.spec_sha256;
     }
-    const activePeriodInput = activeEvergreen2027 || activePairedSeasonal;
     if (activePeriodInput) {
       const mergedReqQuotes = [
         ...(Array.isArray(activePeriodInput.required_quote_ids) ? activePeriodInput.required_quote_ids : []),
@@ -2766,19 +2746,8 @@ export function ingestTrialSpecification(spec, profile, {
     }
 
     if (rawPayloads.length > 0) {
-      let candPayloads = rawPayloads;
-      if (Array.isArray(entry.raw_receipt_files) && entry.raw_receipt_files.length > 0) {
-        candPayloads = entry.raw_receipt_files.map(fp => {
-          const absPath = resolveReceiptFile(baseDir, String(fp));
-          const found = rawPayloadByResolvedPath.get(absPath);
-          if (!found) {
-            throw new TypeError(
-              `Candidate "${cand.id}" references raw_receipt_files entry "${fp}" that is not declared in top-level raw_receipt_files.`,
-            );
-          }
-          return found;
-        });
-      } else if (!allowSynthetic && rawCandidateEntries.length > 1) {
+      let candPayloads = declaredPayloads ?? rawPayloads;
+      if (!declaredPayloads && !allowSynthetic && rawCandidateEntries.length > 1) {
         const reason = `Candidate "${cand.id}" is missing per-candidate raw_receipt_files in multi-candidate batch; isolated to pending.`;
         ensureCandidatePendingShellOnMissingFields(cand, reason);
         isolatedCandidates.push({ candidate_id: cand.id, reason });
@@ -2861,4 +2830,3 @@ export function ingestTrialSpecification(spec, profile, {
     isolated_candidates: isolatedCandidates,
   };
 }
-

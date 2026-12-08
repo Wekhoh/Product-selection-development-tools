@@ -11,7 +11,6 @@ import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, gate4SubjectAction } fro
 import { calculateEconomics, ledgerMeetsMarginFloor, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
 import {
   resolveEffectivePricing,
-  resolveUniquePackageByRef,
   hasProhibited2026PeakExtrapolation,
   lookupUnifiedFulfillmentFee2027,
   priceBand2027,
@@ -42,11 +41,6 @@ const compareIdentity = (a, b) => compareText(a.family_id, b.family_id) || compa
 const compareIdentityTrimmed = (a, b) =>
   compareText(text(a?.family_id) ? a.family_id.trim() : '', text(b?.family_id) ? b.family_id.trim() : '') ||
   compareText(text(a?.asin) ? a.asin.trim() : '', text(b?.asin) ? b.asin.trim() : '');
-const median = values => {
-  const sorted = [...values].sort((a, b) => a - b);
-  const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[middle] : sorted[middle - 1] / 2 + sorted[middle] / 2;
-};
 
 function medianRat(values) {
   const sorted = values.map(ratFromNumber).sort(ratCmp);

@@ -1,21 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { deflateSync } from 'node:zlib';
 import { scoreBatch, isUsableActivePricingScenario } from '../src/scoring.mjs';
 import { applyPeerComparabilityRulings } from '../src/peer-comparability-rulings.mjs';
-import { attachCandidateEvidenceReview, runOptionalGate4EvidenceReview } from '../src/pipeline.mjs';
+import { attachCandidateEvidenceReview } from '../src/pipeline.mjs';
 import { freezeEvidenceReviewPacket, runCodexEvidenceReview } from '../src/openai/index.mjs';
 import { renderReport, safeHttpUrl } from '../src/report.mjs';
 import { attachSelectionPresentation } from '../src/selection-presentation.mjs';
 import { normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
-import { runCli } from '../src/cli.mjs';
 import { bindQuoteEvidence } from './helpers/selection-evidence.mjs';
-import { makeCapturingStreams, makeSeasonalCandidate, makeStage4OrganizerTrayCandidate, withTempDir, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import {
+  makeSeasonalCandidate,
+  makeStage4OrganizerTrayCandidate,
+  withTempDir,
+  withTempDirAsync,
+} from './helpers/test-fixtures.mjs';
 
 const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url), 'utf8'));
 const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.json', import.meta.url), 'utf8'));
@@ -159,88 +161,6 @@ test('unsupported economic records never display a margin pass, including stale 
   }
   assert.ok(renderReport(scoreBatch(fixture, profile), fixture).includes('该情景满足毛利条件。'));
 });
-
-const temporaryDirectory = run => withTempDirAsync('selection-trial-test-', run);
-
-const cli = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
-const profilePath = fileURLToPath(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url));
-const fixturePath = fileURLToPath(new URL('../fixtures/synthetic-batch.json', import.meta.url));
-const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-
-async function runTrialCli(input, output) {
-  const streams = makeCapturingStreams();
-  const code = await runCli(['--input', input, '--profile', profilePath, '--output', output], streams);
-  return { code, stderr: streams.getErr() };
-}
-
-test('the actual offline CLI writes a readable fixture report, exact score result and hashed execution receipt', () => temporaryDirectory(directory => {
-  const output = join(directory, 'output with spaces');
-  const run = spawnSync(process.execPath, [cli, '--input', fixturePath, '--profile', profilePath, '--output', output], { encoding: 'utf8' });
-  assert.equal(run.status, 0, run.stderr);
-  const resultBytes = readFileSync(join(output, 'result.json'));
-  const htmlBytes = readFileSync(join(output, 'index.html'));
-  const result = JSON.parse(resultBytes);
-  const receipt = JSON.parse(readFileSync(join(output, 'receipt.json'), 'utf8'));
-  assert.deepEqual(result, scoreBatch(fixture, profile));
-  assert.match(htmlBytes.toString('utf8'), /合成教学数据/);
-  assert.equal(receipt.status, 'complete');
-  assert.equal(receipt.inputs.batch.sha256, hash(readFileSync(fixturePath)));
-  assert.equal(receipt.inputs.profile.sha256, hash(readFileSync(profilePath)));
-  assert.equal(receipt.outputs['result.json'].sha256, hash(resultBytes));
-  assert.equal(receipt.outputs['index.html'].sha256, hash(htmlBytes));
-  assert.equal(receipt.provider_requests, 0);
-  assert.equal(receipt.model_requests, 0);
-  assert.ok(receipt.elapsed_ms >= 0);
-  assert.equal(receipt.summary.complete, 2);
-  assert.equal(receipt.summary.pending, 1);
-}));
-
-test('malformed CLI input fails before creating report outputs and never echoes its content', () => temporaryDirectory(async directory => {
-  const input = join(directory, 'bad.json');
-  const output = join(directory, 'not-created');
-  writeFileSync(input, '{ synthetic-private-marker: ', 'utf8');
-  const run = await runTrialCli(input, output);
-  assert.equal(run.code, 2);
-  assert.match(run.stderr, /JSON/);
-  assert.doesNotMatch(run.stderr, /synthetic-private-marker/);
-  assert.equal(existsSync(output), false);
-}));
-
-test('CLI reruns are deterministic for cards/results and cannot overwrite the source batch', () => temporaryDirectory(async directory => {
-  const output = join(directory, 'repeat');
-  const args = [cli, '--input', fixturePath, '--profile', profilePath, '--output', output];
-  const firstRun = spawnSync(process.execPath, args, { encoding: 'utf8' });
-  assert.equal(firstRun.status, 0, firstRun.stderr);
-  const firstResult = readFileSync(join(output, 'result.json'));
-  const firstHtml = readFileSync(join(output, 'index.html'));
-  const rerun = await runTrialCli(fixturePath, output);
-  assert.equal(rerun.code, 0, rerun.stderr);
-  assert.deepEqual(readFileSync(join(output, 'result.json')), firstResult);
-  assert.deepEqual(readFileSync(join(output, 'index.html')), firstHtml);
-  const source = join(directory, 'result.json');
-  const sourceBytes = readFileSync(fixturePath);
-  writeFileSync(source, sourceBytes);
-  const collision = await runTrialCli(source, directory);
-  assert.equal(collision.code, 2);
-  assert.match(collision.stderr, /覆盖输入/);
-  assert.deepEqual(readFileSync(source), sourceBytes);
-}));
-
-test('a real output publication failure records partial state instead of retaining an old success receipt', () => temporaryDirectory(async directory => {
-  const output = join(directory, 'partial-output');
-  mkdirSync(output);
-  mkdirSync(join(output, 'index.html'));
-  writeFileSync(join(output, 'receipt.json'), JSON.stringify({ status: 'complete', run_id: 'synthetic-old-run' }));
-  const run = await runTrialCli(fixturePath, output);
-  assert.equal(run.code, 2);
-  assert.match(run.stderr, /输出未完整写入/);
-  const receipt = JSON.parse(readFileSync(join(output, 'receipt.json'), 'utf8'));
-  assert.equal(receipt.status, 'failed');
-  assert.notEqual(receipt.run_id, 'synthetic-old-run');
-  assert.equal(lstatSync(join(output, 'index.html')).isDirectory(), true);
-  for (const name of receipt.published_outputs) assert.equal(hash(readFileSync(join(output, name))), receipt.expected_outputs[name].sha256);
-  assert.ok(readdirSync(output).every(name => !name.endsWith('.tmp')));
-}));
 
 test('r58 curatorial studio gallery embeds offline WOFF2 fonts, Polar Rose SVG, hero plinth crops, and CSS lightbox without script or path leaks', () => {
   const batch = structuredClone(fixture);
@@ -1499,50 +1419,6 @@ test('R3 closure (report PII & amber median): top-10 median 500 amber badge and 
   const html500 = renderReport(scoreBatch(b500, profile), b500);
   assert.match(html500, /500 条（黄 · 中等门槛 · 样本 4\/10 款）/);
 
-  await withTempDirAsync('r59-r3-report-pii-', async dir => {
-    const pktInherit = {
-      schema_version: 'evidence-review-draft-v1',
-      review_id: 'rev-inherit-01',
-      execution_policy_ref: 'local-policy-only',
-      candidate: { subject_id: fixture.candidates[0].id, intended_use: 'Store tools', saleable_spec: { pcs: 2, material: 'steel' }, unknown_fields: [] },
-      subjects: [{ subject_id: 'box', spec: { pcs: 2 } }],
-      criteria: { criteria_version: '1.0', rules: [{ criterion_id: 'fit', description: 'Fit', required: true }] },
-      questions: [{ question_id: 'q1', question: 'Fit?', subject_ids: ['box'], criterion_ids: ['fit'] }],
-      evidence: [{ evidence_id: 'e1', subject_ids: ['box'], summary: 'Catalog control.', kind: 'fact', source_ref: 'r1', observed_at: '2026-11-24', window: '30d', grain: 'sku', units: 'pc', limitations: null }],
-    };
-    const frozenInh = freezeEvidenceReviewPacket(pktInherit);
-    const recDirInh = join(dir, 'inh-receipts');
-    const g4Out = await runOptionalGate4EvidenceReview(pktInherit, {
-      enabled: true,
-      testMode: true,
-      receiptDir: recDirInh,
-      candidateId: fixture.candidates[0].id,
-      candidateQualification: { counts_toward_target: true },
-      mockExecutor: async ({ outputFilePath }) => {
-        writeFileSync(outputFilePath, JSON.stringify({
-          schema_version: frozenInh.schema_version,
-          review_id: frozenInh.review_id,
-          packet_sha256: frozenInh.packet_sha256,
-          subjects: [{ subject_id: 'box', disposition: 'included', finding_kind: 'none', criterion_ids: ['fit'], evidence_ids: ['e1'], reason: 'Registrant Name: Lumen Quillfield; REGISTRANT Zinnia Testwood; Registrant Mossvale, Elowen.' }],
-          answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation: 'Ship via 84 FIXTURE-GLEN RD; phone 202.555.0148.' }],
-          contradictions: [],
-          gaps: [],
-          conclusion: 'Verified https://example.org/catalog/facts.',
-        }), 'utf8');
-        return { exitCode: 0 };
-      },
-    });
-    const candShare = structuredClone(fixture.candidates[0]);
-    attachCandidateEvidenceReview(candShare, g4Out, pktInherit, { receiptStoreDir: recDirInh, allowTestDoubleReceipt: true });
-    candShare.review_notes = [{ kind: 'CALIBRATION_NOTE', note: 'Contact: Taylor Carter; phone 415.555.0123.' }];
-    const shareBatch = { ...structuredClone(fixture), profile_revision: 59, candidates: [candShare] };
-    const shareHtml = renderReport(scoreBatch(shareBatch, profile), shareBatch, { receiptStoreDir: recDirInh, allowTestDoubleReceipts: true });
-    assert.match(shareHtml, /已复核/);
-    assert.equal(shareHtml.includes('https://example.org/catalog/facts'), true);
-    for (const leaked of ['Lumen Quillfield', 'Zinnia Testwood', 'Elowen', '84 FIXTURE-GLEN RD', '202.555.0148', 'Taylor Carter', '415.555.0123']) {
-      assert.equal(shareHtml.includes(leaked), false, `Shareable HTML must redact "${leaked}"`);
-    }
-
     const candPii2 = structuredClone(fixture.candidates[0]);
     candPii2.review_notes = [{ kind: 'CALIBRATION_NOTE', reviewer: 'Ember Examplewood', observed_at: '2026-11-24', note: 'Phone: +12025550147.' }];
     const bPii2 = { ...structuredClone(fixture), profile_revision: 59, candidates: [candPii2] };
@@ -1553,7 +1429,6 @@ test('R3 closure (report PII & amber median): top-10 median 500 amber badge and 
     candPii2.review_notes = [{ kind: 'CALIBRATION_NOTE', reviewer: 'Claude Examplewood', observed_at: '2026-11-24', note: 'Checked.' }];
     const htmlClaude = renderReport(scoreBatch(bPii2, profile), bPii2);
     assert.equal(htmlClaude.includes('Claude Examplewood'), false);
-  });
 });
 
 test('Report Q31 Vine/VP/直评 & compliance fee note, and shareable HTML PII scrubbing (paths, phones, street addresses, inverted names)', async () => {

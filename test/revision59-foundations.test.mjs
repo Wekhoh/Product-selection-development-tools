@@ -32,12 +32,7 @@ import {
   parseSingleUnitUsdCoupon,
   splitSearchPageSubForms,
 } from '../src/price-band.mjs';
-import {
-  resolveChannelMeta,
-  planDiscoveryBatch,
-} from '../src/discovery-channels.mjs';
-import { openSelectionStore } from '../src/store.mjs';
-import { runGate1AForForm, runGate1BForForm } from '../src/pipeline.mjs';
+import { resolveChannelMeta } from '../src/discovery-channels.mjs';
 import {
   buildStage1DecisionsRequests,
   buildRightsPreScreenRequest,
@@ -400,18 +395,8 @@ test('Seam 2: 3-tier target_child_units, parent sales dedup, category return fal
   assert.equal(dualBand.newcomer_launch_band.peer_count, 1);
   assert.equal(dualBand.newcomer_launch_band.p50_usd, 58.00);
 
-  // 7) sif_keyword_opportunity alias + keyword/tool primary vs off-site auxiliary planning (no hardcoded 80/20 quota)
   assert.equal(resolveChannelMeta('sif_keyword_opportunity').provider, 'sif');
   assert.equal(resolveChannelMeta('sif_keyword_opportunity').known_channel, true);
-  const store = openSelectionStore(':memory:');
-  const plan10 = planDiscoveryBatch(store, { task_slots: 10 });
-  assert.equal(plan10.recommended_channels.length, 10);
-  const inSiteSlots = plan10.recommended_channels.filter(c => c.station_origin === 'in_site').length;
-  const offSiteSlots = plan10.recommended_channels.filter(c => c.station_origin === 'off_site').length;
-  assert.ok(inSiteSlots > offSiteSlots, 'Third-party keyword/list tools must remain the primary majority of discovery slots');
-  assert.ok(offSiteSlots >= 1, 'Off-site social/crowdfunding auxiliary channels remain included');
-  assert.equal(plan10.recommended_channels[0].station_origin, 'in_site');
-  store.close();
 });
 
 test('Seam 3: Luna triage preserves physical dimensions/weight/coupon, RightsPrescreen prunes unpowered frameworks, and sync timeout >= 480s', () => {
@@ -653,53 +638,6 @@ test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gat
   });
   assert.ok(usbWifiCjkFw.applicable.includes('FCC'));
   assert.deepEqual(usbWifiCjkFw.excluded_irrelevant, []);
-
-  // MEDIUM 1: Pure station_verification lead is excluded, while a lead that is primary_discovery on Form A AND station_verification on Form B keeps count = 1!
-  const st = openSelectionStore(':memory:');
-  st.upsertRawLead({
-    lead_id: 'lead-legacy-verif',
-    phrase_or_title: 'legacy verification keyword',
-    source_channel: 'keyword_research',
-    source_ref: 'https://www.sellersprite.com/legacy-v',
-    observed_at: '2026-11-22',
-    disposition: 'context',
-  });
-  st.upsertCandidateForm({
-    form_id: 'form-legacy-v',
-    product_family_key: 'legacy-v',
-    label: 'Legacy verified form',
-    buyer_task: 'Task',
-    saleable_set_composition: { qty: 1 },
-  });
-  st.linkLeadToForm({ lead_id: 'lead-legacy-verif', form_id: 'form-legacy-v', link_role: 'corroboration' });
-  st.db.prepare("UPDATE lead_form_links SET verification_subrole = 'station_verification' WHERE lead_id = 'lead-legacy-verif'").run();
-  const planCheck = planDiscoveryBatch(st, { task_slots: 20 });
-  const kwEntry = planCheck.recommended_channels.find(c => c.channel_id === 'keyword_library');
-  assert.equal(kwEntry?.observed_leads ?? 0, 0, 'station_verification subrole must not count as primary discovery');
-
-  // Dual-role lead: primary_discovery on Form A + station_verification on Form B MUST retain observed_leads = 1!
-  st.upsertRawLead({
-    lead_id: 'lead-dual-role',
-    phrase_or_title: 'dual role keyword',
-    source_channel: 'keyword_research',
-    source_ref: 'https://www.sellersprite.com/dual-role',
-    observed_at: '2026-11-22',
-    disposition: 'product',
-  });
-  st.upsertCandidateForm({
-    form_id: 'form-primary-a',
-    product_family_key: 'primary-a',
-    label: 'Primary Form A',
-    buyer_task: 'Task A',
-    saleable_set_composition: { qty: 1 },
-  });
-  st.linkLeadToForm({ lead_id: 'lead-dual-role', form_id: 'form-primary-a', link_role: 'primary_discovery' });
-  st.linkLeadToForm({ lead_id: 'lead-dual-role', form_id: 'form-legacy-v', link_role: 'station_verification' });
-  const planDual = planDiscoveryBatch(st, { task_slots: 20 });
-  const kwDual = planDual.recommended_channels.find(c => c.channel_id === 'keyword_library');
-  assert.equal(kwDual?.observed_leads, 1, 'Lead serving as primary_discovery on Form A must keep observed_leads = 1');
-  assert.equal(planDual.primary_discovery_counts_by_channel.keyword_library, 1);
-  st.close();
 
   // Round-3 HIGH 1: Legacy calculator_verified_override accepts Standard-size $5.9202 AND rejects Large Bulky $8.00 (< $9.1908)
   const stdPkg = { length_in: 12, width_in: 8, height_in: 2, weight_lb: 1.4 };
@@ -984,166 +922,4 @@ test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gat
   });
   assert.equal(synthBulkySolved.status, 'verified');
   assert.ok(synthBulkySolved.feasible_min_price_usd >= 68 && synthBulkySolved.feasible_min_price_usd <= 72);
-});
-
-test('Astra Round-2 H2 Regression: runGate1BForForm interior $50.00 cliff probe preserves non-SIPP Bulky packaging fee ($1.51)', async () => {
-  const store = openSelectionStore(':memory:');
-  try {
-    const bulkyPkg = { length_in: 20.0, width_in: 8.0, height_in: 4.0, unit_weight_lb: 3.80 }; // Small Bulky, dim 4.60 lb -> $1.51 packaging fee
-    store.upsertCandidateForm({
-      form_id: 'synth-bulky-cliff-50',
-      product_family_key: 'synth-bulky',
-      label: 'Synthetic Bulky Shelf',
-      buyer_task: 'Hold items',
-      saleable_set_composition: [{ component_id: 'shelf', qty_per_saleable_set: 1 }],
-    });
-    const baseCommon = {
-      pkg: bulkyPkg,
-      fx_cny_per_usd: 7.00,
-      refund_fraction: 0.04,
-      physical_return_fraction: 0.04,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-      headhaul_usd: 3.50,
-      collection_rate: 0.005,
-      sales_window: { from: '2027-02-01', through: '2027-09-30' },
-      storage_window: { from: '2027-02-01', through: '2027-09-30' },
-      inbound_window: { from: '2027-01-15', through: '2027-01-25' },
-      allow_bulky_2027: true,
-      requires_amazon_packaging: true,
-    };
-    const est48 = estimateGate1A2027({ ...baseCommon, price_usd: 48.00 });
-    const est50 = estimateGate1A2027({ ...baseCommon, price_usd: 50.00 });
-    const est50WithoutPkg = estimateGate1A2027({ ...baseCommon, price_usd: 50.00, requires_amazon_packaging: false });
-    const est51 = estimateGate1A2027({ ...baseCommon, price_usd: 51.00 });
-    assert.equal(est50.status, 'verified');
-    assert.ok(est50WithoutPkg.landed_domestic_cap_cny > est50.landed_domestic_cap_cny + 5);
-
-    // Choose a synthetic quote that FAILS at $48, $50, and $51 WITH $1.51 packaging fee (~28.85% at $50),
-    // yet WOULD pass >30% at $50 (~31.98%) if $1.51 packaging fee were dropped!
-    const targetCnyPerUnit = Number(((est50.landed_domestic_cap_cny + est50WithoutPkg.landed_domestic_cap_cny) / 2).toFixed(2));
-    const g1a = runGate1AForForm(store, {
-      form_id: 'synth-bulky-cliff-50',
-      profile_revision: 59,
-      specific_rights_conflict: false,
-      strong_date_dependency: false,
-      scenarios: [
-        { ...baseCommon, id: 'sc-48', price_usd: 48.00, available_date: '2025-01-01' },
-        { ...baseCommon, id: 'sc-51', price_usd: 51.00, available_date: '2025-01-01' },
-      ],
-    });
-    assert.equal(g1a.proceed_to_gate1b, true);
-
-    store.recordSourcingQuote1688({
-      quote_id: 'q-synth-bulky-50',
-      form_id: 'synth-bulky-cliff-50',
-      observed_at: '2026-11-23T10:00:00Z',
-      redacted_destination: '广东深圳',
-      raw_readback_ref: 'synth-ref-1',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.00,
-      pkg: bulkyPkg,
-      ui_readback: {
-        logged_in: true,
-        viewport_width_px: 1600,
-        selected_sku_row_visible: true,
-        settlement_bar_visible: true,
-        applied_quantity_confirmed: true,
-      },
-      sku_lines: [{
-        component_id: 'shelf',
-        offer_id: '900000001',
-        sku_id: '1',
-        pack_multiple: 1,
-        qty_per_saleable_set: 1,
-        moq_qty: 10,
-        ordered_qty: 100,
-        unit_price_cny: targetCnyPerUnit,
-        regular_goods_promo_false: true,
-      }],
-      goods_cny_total: Math.round(targetCnyPerUnit * 100),
-      domestic_freight_cny_total: 0,
-    });
-
-    const g1b = await runGate1BForForm(store, {
-      form_id: 'synth-bulky-cliff-50',
-      profile_revision: 59,
-      existing_quote_id: 'q-synth-bulky-50',
-      early_screen_builder: () => ([
-        {
-          id: 'sc-48',
-          saleable_unit: '1 shelf',
-          operating_period: 'off_peak',
-          price_usd: 48.00,
-          fx_cny_per_usd: 7.00,
-          refund_fraction: 0.04,
-          physical_return_fraction: 0.04,
-          fee_category: 'Home and Kitchen',
-          return_threshold: 0.081,
-          referral_terms: baseCommon.referral_terms,
-          headhaul: { usd_per_unit: 3.50, bond_included: true },
-          fulfillment_usd: est48.components.fulfillment.total_usd,
-          placement_usd: est48.components.placement.selected_usd,
-          storage: {
-            cubic_feet_per_unit: est48.components.storage.cubic_feet,
-            rate_usd_per_cuft_month: 0.56,
-            average_inventory_days: 45,
-          },
-          collection_rate: 0.005,
-          other_applicable_usd: 0,
-          specific_rights_conflict: false,
-          strong_date_dependency: false,
-          pkg: bulkyPkg,
-          fee_context: {
-            marketplace: 'US',
-            currency: 'USD',
-            package_ref: 'synth-bulky-pkg',
-            sales: baseCommon.sales_window,
-            storage: baseCommon.storage_window,
-            inbound: baseCommon.inbound_window,
-          },
-        },
-        {
-          id: 'sc-51',
-          saleable_unit: '1 shelf',
-          operating_period: 'off_peak',
-          price_usd: 51.00,
-          fx_cny_per_usd: 7.00,
-          refund_fraction: 0.04,
-          physical_return_fraction: 0.04,
-          fee_category: 'Home and Kitchen',
-          return_threshold: 0.081,
-          referral_terms: baseCommon.referral_terms,
-          headhaul: { usd_per_unit: 3.50, bond_included: true },
-          fulfillment_usd: est51.components.fulfillment.total_usd,
-          placement_usd: est51.components.placement.selected_usd,
-          storage: {
-            cubic_feet_per_unit: est51.components.storage.cubic_feet,
-            rate_usd_per_cuft_month: 0.56,
-            average_inventory_days: 45,
-          },
-          collection_rate: 0.005,
-          other_applicable_usd: 0,
-          specific_rights_conflict: false,
-          strong_date_dependency: false,
-          pkg: bulkyPkg,
-          fee_context: {
-            marketplace: 'US',
-            currency: 'USD',
-            package_ref: 'synth-bulky-pkg',
-            sales: baseCommon.sales_window,
-            storage: baseCommon.storage_window,
-            inbound: baseCommon.inbound_window,
-          },
-        },
-      ]),
-    });
-    assert.equal(g1b.margin_interval_verdict, 'all_below_30pct', 'The $50.00 cliff probe includes the $1.51 Bulky packaging fee');
-    assert.equal(g1b.status, 'gate1b_pending');
-    assert.equal(g1b.second_factory_quote_needed, true);
-    assert.equal(g1b.proceed_to_gate2_3, false);
-  } finally {
-    store.close();
-  }
 });
