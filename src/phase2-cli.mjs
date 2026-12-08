@@ -140,7 +140,7 @@ const USAGE = [
   `  openai-batch-build --task <${Object.keys(WORKFLOW_RESPONSES_TASKS).join('|')}> --input <items.json> --output <batch.jsonl> [--max-tool-calls <n>]`,
   '  openai-preflight   --input <candidate-spec.json> [--output <out.json>]  (无状态，调用付费 OpenAI 前硬拦截 <30% 毛利与禁售冲突)',
   '  ingest-trial       --input <spec.json> --profile <profile.json> [--output <out.batch.json>]  (无状态，校验原始回执 ASIN 溯源并生成 r59 双季批次)',
-  '  selection-agent-loop --db <sqlite> --batch-id <id> --report-dir <dir> [--limit <N>] [--step5-concurrency <N>] [--input <历史回执清单.json>] [--max-waves <N>] [--profile <profile.json>]',
+  '  selection-agent-loop --db <sqlite> --batch-id <id> --report-dir <dir> [--limit <N>] [--api-concurrency <N>] [--step5-concurrency <N>] [--evidence-dir <dir>] [--input <历史回执清单.json>] [--max-waves <N>] [--profile <profile.json>]',
   '  prune-local [--scratch-dir <dir>]... [--dry-run] | --apply --allow-path <file>...  (按具体文件核对引用)',
   '  assemble-live-batch --db <sqlite> --spec <live-spec.json> (alias --input) [--profile <profile.json>] [--report-dir <dir>] [--batch-out <batch.json>] [--batch-id <id>] [--as-of <YYYY-MM-DD>] [--output <summary.json>]  (正式实时组装入库、单次同源评分导出与校准落账)',
   '  repair-evaluation-bindings --db <sqlite> --input <historical-report-index.json> [--profile <profile.json>] [--dry-run]  (按原始发布回执校正历史评估绑定)',
@@ -1375,6 +1375,7 @@ export async function runPhase2Cli(
           ...(['selection-agent-loop','resume','record-card-step'].includes(command) ? {
             'max-waves': { type: 'string' },
             'resume-surface': { type: 'string' },
+            'api-concurrency': { type: 'string' }, 'evidence-dir': { type: 'string' },
             'step5-concurrency': { type: 'string' }, stop: { type: 'boolean' }, run: { type: 'boolean' },
             'reservoir-id': { type: 'string' }, step: { type: 'string' },
           } : {}),

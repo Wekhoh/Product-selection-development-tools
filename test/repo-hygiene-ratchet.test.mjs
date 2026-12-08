@@ -1278,6 +1278,7 @@ const EXPLICIT_MODULE_LAYERS = new Map([
   ['canonical-evidence-reader.mjs', 2],
   ['selection-artifacts.mjs', 2],
   ['store.mjs', 2],
+  ['sqlite-connection.mjs', 2],
   ['reservoir-store.mjs', 2],
   ['receipt-verifier.mjs', 2],
   ['selection-evidence.mjs', 3],

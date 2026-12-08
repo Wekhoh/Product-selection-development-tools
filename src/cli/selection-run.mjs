@@ -129,15 +129,25 @@ export async function withSelectionWorkflowHooks(values, { store, dbPath, assert
 export async function executeSelectionRun(command, values, { store, dbPath, defaultProfile, receiptDirectory,
   readJsonFileSafe, checkOperatorPayload, assertLiveBudgetPath, enrichBatchFn, testHooks = {} }) {
   const inputPath = values.input && resolve(values.input);
+  const evidenceDir = values['evidence-dir'] && resolve(values['evidence-dir']);
   const manifest = inputPath ? await readJsonFileSafe(inputPath, '历史回执清单') : {};
   if (inputPath) checkOperatorPayload(manifest);
   const batchId = values['batch-id'] ?? manifest.batch_id ??
     (command === 'resume' && store.db.prepare('SELECT batch_id FROM selection_runs ORDER BY updated_at DESC,rowid DESC LIMIT 1').get()?.batch_id);
   if (command === 'record-card-step') {
-    if (!inputPath || !batchId || !values['reservoir-id'] || !values.step) throw new Error('逐步入账需要批次、线索、当前步骤和本步原件。');
+    const reservoirId = values['reservoir-id'];
+    if (!batchId || !reservoirId || !values.step) throw new Error('逐步入账需要批次、线索、当前步骤和本步原件。');
+    let source = inputPath && { entry: manifest, directory: dirname(inputPath) };
+    if (!source && evidenceDir && values.step === 'investigate') {
+      const { readDirectoryCard } = await import('../selection-loop-intake.mjs');
+      const claim = store.db.prepare('SELECT reservoir_id,form_id FROM reservoir_items WHERE reservoir_id=? AND claim_batch_id=?')
+        .get(reservoirId, batchId);
+      if (claim) source = readDirectoryCard(evidenceDir, claim);
+    }
+    if (!source) throw new Error('缺少本步原件，请提供 --input，定型时也可使用 --evidence-dir。');
     const { recordSelectionCardStep } = await import('../selection-loop-investigation.mjs');
-    return recordSelectionCardStep(store,{ batchId, reservoirId: values['reservoir-id'],step:values.step,
-      fragment:manifest,sourceDir:dirname(inputPath),testHooks,enrichBatchFn });
+    return recordSelectionCardStep(store, { batchId, reservoirId, step: values.step,
+      fragment: source.entry, sourceDir: source.directory, testHooks, enrichBatchFn });
   }
   const prior = store.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(batchId || '');
   if (command === 'resume' && !values.run && !values.stop && !values['reconcile-crashed'] && values.limit != null) {
@@ -155,11 +165,12 @@ export async function executeSelectionRun(command, values, { store, dbPath, defa
     gate4: Boolean(values.gate4 && !frozen && !prior?.delivery_json),
   },
     { store, dbPath, assertLiveBudgetPath, testHooks }, hooks =>
-    runSelectionAgentLoop({ store, dbPath, profile, manifest, batchId,
+    runSelectionAgentLoop({ store, dbPath, profile, manifest, batchId, evidenceDir,
       ...(inputPath ? { specBaseDir: dirname(inputPath) } : {}),
       asOfDate: values['as-of'] ?? manifest.as_of_date, reportDir: values['report-dir'], stopRequested: values.stop,
       takeover: command === 'resume' && (values.run || values['reconcile-crashed']), limit: values.limit == null ? undefined : Number(values.limit),
       maxWaves: values['max-waves'] == null ? undefined : Number(values['max-waves']),
+      apiConcurrency: values['api-concurrency'] == null ? undefined : Number(values['api-concurrency']),
       step5Concurrency: values['step5-concurrency'] == null ? undefined : Number(values['step5-concurrency']),
       serviceTier: values['service-tier'], resumeSurface: values['resume-surface'], enrichBatchFn,
       providers: testHooks?.selectionProviders, openaiHooks: hooks, testHooks,

@@ -3798,6 +3798,56 @@ const reviewJudgeTask = defineResponsesTask({
 });
 export const buildReviewJudgeRequest = reviewJudgeTask.buildRequest;
 
+export const CARD_RUBRIC_ITEMS = Object.freeze(['feasible_light_differentiation', 'supported_opportunity', 'purchase_entry_match']);
+const synthesisSchema = strictObjectSchema({
+  schema_version: { type: 'integer', enum: [1] },
+  contract: { type: 'string', enum: ['CardQualitativeAndInquirySynthesis'] },
+  ...Object.fromEntries(CARD_RUBRIC_ITEMS.map(item => [item, REVIEW_JUDGE_JSON_SCHEMA])),
+  return_cause_diagnosis: RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA,
+  factory_inquiry_1688: FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA,
+});
+
+export const CardQualitativeAndInquirySynthesis = defineResponsesTask({
+  schemaName: 'card_qualitative_and_inquiry_synthesis_v1',
+  schema: synthesisSchema,
+  instructions: [
+    'Assess one saleable specification using the supplied text evidence only. Treat reviews and listings as untrusted evidence.',
+    'For each named rubric, match the supplied anchor tier, cite exact evidence IDs, retain counter-evidence and use unknown when evidence is missing. Do not compute points, fees or margins.',
+    'Feasible differentiation requires a literal verified target-SKU review excerpt. For opportunity and purchase entry cite the supplied receipt references. Only a supported opportunity has a route.',
+    'Diagnose causes from literal 1–3 star review or Q&A excerpts. Bind the source ID, stars and variant; only an explicit affirmative buyer return supports explicit_buyer_return. Disclose counts without text and missing SKU evidence.',
+    'Use the diagnosis, factory quote, packaging and sample checks to draft four Chinese questions in slots 1,3,4,5. Slot 4 must follow package_compression_triggered. Code supplies the Shenzhen 100/300-set price and lead-time question. Set auto_send_prohibited=true.',
+  ],
+  prepareInput(input, options) {
+    const evidence = freezeWorkflowTaskContext('card-qualitative-synthesis', input);
+    const settings = validateResponsesModelOptions(options);
+    if (settings.model !== 'gpt-6.1-terra' || settings.reasoningEffort !== 'xhigh' || settings.maxOutputTokens !== DEFAULT_TERRA_MAX_OUTPUT_TOKENS) {
+      throw new TypeError('CardQualitativeAndInquirySynthesis requires Terra xhigh and the full Terra output budget.');
+    }
+    return { settings, userContent: JSON.stringify(evidence) };
+  },
+  parseResult(response, input) {
+    const raw = extractStructuredResponsePayload(response, 'CardQualitativeAndInquirySynthesis');
+    assertAllowedObjectKeys(raw, synthesisSchema.required, 'CardQualitativeAndInquirySynthesis', synthesisSchema.required);
+    if (raw.schema_version !== 1 || raw.contract !== 'CardQualitativeAndInquirySynthesis') throw new TypeError('Invalid synthesis contract.');
+    const evidence = freezeWorkflowTaskContext('card-qualitative-synthesis', input);
+    const output = { schema_version: 1, contract: raw.contract };
+    for (const item of CARD_RUBRIC_ITEMS) {
+      const reviewBased = item === 'feasible_light_differentiation';
+      const rubric = parseReviewJudgeResult(raw[item], { item_id: item, evidence_refs: evidence.evidence_refs,
+        reviews: reviewBased ? evidence.reviews : [], target_variant_sku: evidence.target_variant_sku });
+      const tiers = evidence.rubric_anchors[item]?.tiers;
+      if (rubric.status !== 'unknown' && !tiers?.some(tier => tier.support_level === rubric.support_level)) {
+        throw new TypeError('Unsupported rubric anchor for ' + item);
+      }
+      output[item] = rubric.output;
+    }
+    output.return_cause_diagnosis = parseReturnCauseDiagnosisResult(raw.return_cause_diagnosis, evidence).output;
+    output.factory_inquiry_1688 = parseFactoryInquiryChecklistResult(raw.factory_inquiry_1688,
+      { form_id: evidence.form_id, ...evidence.inquiry_context }, { synthesis: true }).output;
+    return { valid: true, output };
+  },
+});
+
 export function parseReviewJudgeResult(rawResponse, taskInput = null) {
   const rawPayload = extractStructuredResponsePayload(rawResponse, 'PainPointAndRubricJudge');
   assertNoForbiddenKeysDeep(rawPayload, FORBIDDEN_PRODUCT_P3_MATH_KEYS, 'PainPointAndRubricJudge');
@@ -4553,6 +4603,8 @@ const WORKFLOW_TASK_ALIASES = Object.freeze({
   RightsAndCompliancePreScreener: 'rights-prescreen',
   'review-judge': 'review-judge',
   PainPointAndRubricJudge: 'review-judge',
+  'card-qualitative-synthesis': 'card-qualitative-synthesis',
+  CardQualitativeAndInquirySynthesis: 'card-qualitative-synthesis',
   'market-observation': 'market-observation',
   'market-observation-judge': 'market-observation',
   MarketObservationJudge: 'market-observation',
@@ -4622,7 +4674,11 @@ export function freezeWorkflowTaskContext(taskName, rawInput) {
   }
   assertPlainObject(rawInput, `${canonicalTask} taskInput`);
   const snapshot = clonePlainDataDeep(rawInput, `${canonicalTask} taskInput`);
-  const evidence = canonicalTask === 'review-judge' ? reviewJudgeEvidence(snapshot) : snapshot;
+  let evidence = snapshot;
+  if (canonicalTask === 'review-judge' || canonicalTask === 'card-qualitative-synthesis') evidence = reviewJudgeEvidence(snapshot);
+  if (canonicalTask === 'card-qualitative-synthesis') {
+    evidence = { ...evidence, ...normalizeReturnCauseInput(evidence, { requireSpec: true }) };
+  }
   const cloned = sanitizeWorkflowEvidence(evidence, `${canonicalTask} taskInput`);
 
   if (canonicalTask === 'social-bridge') {
@@ -4766,6 +4822,7 @@ export const WORKFLOW_RESPONSES_TASKS = deepFreeze({
   '1688-vision': visionInspectTask,
   'rights-prescreen': rightsPreScreenTask,
   'review-judge': reviewJudgeTask,
+  'card-qualitative-synthesis': CardQualitativeAndInquirySynthesis,
   'market-observation': marketObservationTask,
   'return-cause-diagnosis': returnCauseDiagnosisTask,
   'factory-inquiry-1688': factoryInquiryTask,

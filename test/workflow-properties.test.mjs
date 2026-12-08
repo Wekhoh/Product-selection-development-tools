@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { openSelectionStore } from '../src/store.mjs';
+import { runSelectionAgentLoop } from '../src/selection-agent-loop.mjs';
+import { readCardArtifact, resolveWorkflowImages, serializeCardArtifact } from '../src/selection-artifacts.mjs';
+import { packSpecMatcherInputs } from '../src/openai/peer-spec-matches.mjs';
 import { SelectionRunJournal } from '../src/selection-loop-journal.mjs';
 import { OpenAiClient, buildWorkflowTaskRequest, executeIdempotentTask, openOpenAiBudgetLedger } from '../src/openai/index.mjs';
-import { makeActivatedTestBudgetDb, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { loadR59Profile, makeActivatedTestBudgetDb, makePeerPngDataUri, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { deepReceipts, investigation, reviewed, storeLead } from './helpers/card-receipts.mjs';
 import { checkProperty } from './helpers/property.mjs';
 
 function* shorterTrace(trace) {
@@ -16,6 +22,106 @@ function* shorterTrace(trace) {
 
 const day = '2026-11-28';
 const now = () => new Date(day + 'T18:00:00Z');
+
+test('independently scheduled market, 1688 and audit stages agree with fully serial adjudication', () =>
+  withTempDirAsync('selection-schedule-', root => checkProperty({
+    name: 'serial and concurrent card adjudication', cases: 5,
+    generate: rng => ({ held: rng.int(0, 2), marketWait: rng.int(2, 6), browserWait: rng.int(1, 4) }),
+    async check({ held, marketWait, browserWait }) {
+      async function run(serial) {
+        const store = openSelectionStore();
+        const dir = join(root, serial ? 'serial' : 'pooled');
+        mkdirSync(dir, { recursive: true });
+        const active = { api: 0, browser: 0, audit: 0 }, peak = { ...active };
+        const ids = ['form-a', 'form-b', 'form-c'];
+        const decisions = [];
+        const enter = track => { active[track]++; peak[track] = Math.max(peak[track], active[track]); };
+        const waitTurns = async count => {
+          assert.equal(store.db.isTransaction, false);
+          for (let turn = 0; turn < count; turn++) await new Promise(resolve => setImmediate(resolve));
+        };
+        try {
+          const entries = ids.map((id, index) => {
+            const entry = investigation(store, dir, id);
+            if (index === held) entry.raw_receipt_files = entry.raw_receipt_files.filter(name => !name.startsWith('category-demand-'));
+            return entry;
+          });
+          const groups = serial ? ids.map(id => [id]) : [ids];
+          for (const [index, group] of groups.entries()) {
+            for (const id of group) storeLead(store, id);
+            const batchId = 'property-' + index;
+            const reportDir = join(dir, batchId);
+            const result = await runSelectionAgentLoop({ store, batchId, asOfDate: day, profile: loadR59Profile(), specBaseDir: dir,
+              receiptStoreDir: dir, reportDir, limit: group.length, maxWaves: 0, apiConcurrency: 2, step5Concurrency: 2,
+              testHooks: { allowTestDoubleReceipt: true }, providers: {
+                async observe({ claim, action }) {
+                  const entry = entries[ids.indexOf(claim.form_id)];
+                  if (action === 'investigate') {
+                    enter('api');
+                    await waitTurns(marketWait + ids.indexOf(claim.form_id));
+                    active.api--;
+                    return { ...entry, quotes_1688: [] };
+                  }
+                  assert.equal(action, 'first_factory');
+                  enter('browser');
+                  await waitTurns(browserWait);
+                  active.browser--;
+                  return { quotes_1688: entry.quotes_1688 };
+                },
+                async step5({ form }) {
+                  enter('audit');
+                  await waitTurns(10);
+                  return deepReceipts(form);
+                },
+                async review({ form, candidate }) {
+                  const receipt = await reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate });
+                  active.audit--;
+                  return receipt;
+                },
+              } });
+            assert.ok(['complete', 'max_waves'].includes(result.status), JSON.stringify(result.checkpoint));
+            const report = JSON.parse(readFileSync(join(reportDir, 'result.json')));
+            for (const card of report.candidates) {
+              decisions.push([card.candidate_id, card.effective_disposition, card.qualification.counts_toward_target,
+                card.core_85_range, card.diagnostics.economics.margin_range, card.items.map(item => [item.id, item.status, item.score_range])]);
+            }
+          }
+          assert.equal(peak.api, serial ? 1 : 2);
+          assert.equal(peak.browser, 1);
+          assert.equal(peak.audit, serial ? 1 : 2);
+          assert.equal(decisions.length, ids.length);
+          assert.equal(decisions.filter(row => row[2]).length, 2);
+          return decisions.sort(([a], [b]) => a.localeCompare(b));
+        } finally { store.close(); }
+      }
+      assert.deepEqual(await run(false), await run(true));
+    },
+  })));
+
+test('identical physical photos retain independent ASIN specifications and image bindings through SQLite replay', () => checkProperty({
+  name: 'shared photo and independent ASIN specifications', cases: 32,
+  generate: rng => ({ count: rng.int(2, 8), image: rng.int(1, 250), length: rng.int(10, 200), reverse: rng.int(0, 1) }),
+  check({ count, image, length, reverse }) {
+    const store = openSelectionStore();
+    try {
+      const photo = makePeerPngDataUri(image);
+      const rows = Array.from({ length: count }, (_, index) => ({
+        form_id: 'rack', spec_version: 1, buyer_task: 'Organize a shelf', target_spec: { length },
+        peer_listing: { asin: 'B0' + String(index).padStart(8, '0'), length: length + index, pieces: index + 1 },
+        target_images: [photo], peer_images: [photo],
+      }));
+      if (reverse) rows.reverse();
+      const packed = packSpecMatcherInputs(rows);
+      const saved = serializeCardArtifact(store.db, packed);
+      serializeCardArtifact(store.db, rows);
+      assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM selection_evidence_images').get().n, 1);
+      const replay = resolveWorkflowImages(readCardArtifact(store.db, saved), '.', { db: store.db });
+      assert.deepEqual(replay.images, [photo]);
+      assert.deepEqual(replay.peers.map(row => row.peer_listing), rows.map(row => row.peer_listing));
+      assert.ok(replay.peers.every(row => row.peer_image_indices.length === 1 && row.peer_image_indices[0] === 0));
+    } finally { store.close(); }
+  },
+}));
 
 test('monthly spend rounds realized microdollars once and keeps unresolved retries fenced across UTC midnight', () => checkProperty({
   name: 'realized-monthly-spend',

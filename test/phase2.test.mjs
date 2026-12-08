@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import {
   validateSocialBridgeOutput,
   validateSpecMatcherOutput,
@@ -50,6 +53,63 @@ const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.jso
 
 const withTempDir = fn => _withTempDir('phase2-test-', fn);
 const withTempDirAsync = fn => _withTempDirAsync('phase2-test-', fn);
+
+test('each component migrates its own legacy indexes in either order and stamps once', () => withTempDir(dir => {
+  for (const [index, openers] of [[openSelectionStore, openOpenAiBudgetLedger], [openOpenAiBudgetLedger, openSelectionStore]].entries()) {
+    const file = join(dir, 'shared-' + index + '.sqlite');
+    for (const open of openers) {
+      const connection = open(file);
+      assert.equal(connection.db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
+      assert.equal(connection.db.prepare('PRAGMA busy_timeout').get().timeout, 5000);
+      connection.close();
+    }
+    const raw = new DatabaseSync(file);
+    const version = () => raw.prepare('PRAGMA user_version').get().user_version;
+    const fullVersion = version();
+    const tableIndexes = ['reservoir_items', 'openai_request_ledger'].map(table => raw.prepare(
+      "SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name=? AND name NOT LIKE 'sqlite_%' LIMIT 1").get(table).name);
+    const present = name => Boolean(raw.prepare('SELECT 1 FROM sqlite_schema WHERE name=?').get(name));
+    try {
+      for (const name of tableIndexes) raw.exec('DROP INDEX ' + name);
+      raw.exec('PRAGMA user_version=0');
+      openers[0](file).close();
+      assert.ok(version() > 0 && version() !== fullVersion);
+      openers[1](file).close();
+      assert.equal(version(), fullVersion);
+      assert.ok(tableIndexes.every(present));
+      const ledger = openOpenAiBudgetLedger(raw);
+      assert.equal(raw.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+      ledger.close();
+    } finally { raw.close(); }
+    for (const open of openers) {
+      const immutable = open(pathToFileURL(file).href + '?immutable=1');
+      try {
+        assert.equal(immutable.readOnly, true);
+        assert.equal(immutable.db.prepare('PRAGMA user_version').get().user_version, fullVersion);
+        assert.throws(() => immutable.db.exec('CREATE TABLE should_fail(n)'), /readonly/i);
+      } finally { immutable.close(); }
+    }
+    assert.ok(!existsSync(file + '-wal') && !existsSync(file + '-shm'));
+  }
+}));
+
+test('read-only opening of a detached WAL sees its rows and leaves the source without SHM', () => withTempDir(dir => {
+  const path = join(dir, 'active.sqlite');
+  const detached = join(dir, 'detached.sqlite');
+  const writer = openSelectionStore(path);
+  try {
+    writer.db.exec('PRAGMA wal_checkpoint(TRUNCATE); CREATE TABLE wal_only(n); INSERT INTO wal_only VALUES(7)');
+    copyFileSync(path, detached);
+    copyFileSync(path + '-wal', detached + '-wal');
+  } finally { writer.close(); }
+  for (const open of [openSelectionStore, openOpenAiBudgetLedger]) {
+    const reader = open(detached, { readOnly: true });
+    try {
+      assert.equal(reader.db.prepare('SELECT n FROM wal_only').get().n, 7);
+      assert.equal(existsSync(detached + '-shm'), false);
+    } finally { reader.close(); }
+  }
+}));
 
 function readCalibrationTrial(dir, originals, { inline, store, discoveryReceipts, candidateFiles, feeCategory = 'Home and Kitchen' } = {}) {
   const asin = 'B0SYNFEES1';
@@ -468,8 +528,9 @@ test('a current SQLite store opens without disturbing a concurrent writer or unr
     const path = join(dir, 'other-writer.sqlite');
     const writer = openSelectionStore(path);
     try {
-      writer.db.exec(`PRAGMA user_version = 71;
-        CREATE TABLE extension_notes(note TEXT);
+      const version = writer.db.prepare('PRAGMA user_version').get().user_version;
+      assert.ok(version > 0);
+      writer.db.exec(`CREATE TABLE extension_notes(note TEXT);
         BEGIN IMMEDIATE;
         INSERT INTO extension_notes VALUES ('uncommitted')`);
       const childSource = `
@@ -477,7 +538,7 @@ test('a current SQLite store opens without disturbing a concurrent writer or unr
         import { openSelectionStore } from ${JSON.stringify(new URL('../src/store.mjs', import.meta.url).href)};
         const store = openSelectionStore(process.argv[1]);
         try {
-          assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 71);
+          assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, ${version});
           assert.equal(store.getQueueState('gate1b_1688_queue').status, 'active');
           assert.equal(store.db.prepare('SELECT count(*) AS n FROM extension_notes').get().n, 0);
         } finally { store.close(); }
@@ -490,7 +551,7 @@ test('a current SQLite store opens without disturbing a concurrent writer or unr
   });
 });
 
-test('current schema reopening repairs new legacy-shaped state once', () => {
+test('opening an unversioned legacy store repairs its index, queue state and reservation once', () => {
   withTempDir(dir => {
     const path = join(dir, 'backfill.sqlite');
     const writer = openSelectionStore(path);
@@ -503,7 +564,8 @@ test('current schema reopening repairs new legacy-shaped state once', () => {
       writer.markAttemptInFlight(attemptId);
       writer.failAttemptUnknownOutcome(attemptId);
       assert.equal(writer.getAttempt(attemptId).unknown_reserved_ss_mcp_units, 0);
-      writer.db.exec(`DROP INDEX idx_reservoir_claim_owner;
+      writer.db.exec(`PRAGMA user_version=0;
+        DROP INDEX idx_reservoir_claim_owner;
         INSERT INTO selection_runs(batch_id,as_of_date,target,status,report_dir,updated_at)
           VALUES ('old-complete','2026-11-19',1,'complete','report','2026-11-19T00:00:00Z');
         UPDATE queue_state SET status='CAPTCHA_PAUSED',pause_reason='synthetic old pause' WHERE queue_name='gate1b_1688_queue'`);
@@ -2640,6 +2702,7 @@ test('Step 2 auto-wiring & store queue: runPhase2Batch upserts calibration_track
     seedStore.close();
     const raw = new DatabaseSync(dbPath);
     raw.exec(`
+      PRAGMA user_version=0;
       CREATE TABLE candidate_forms_old AS SELECT
         form_id, product_family_key, spec_version, spec_sha256, label, buyer_task,
         saleable_set_composition_json, grade_or_material, target_child_asin, leaf_node_path,

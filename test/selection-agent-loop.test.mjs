@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
 import { buildStage1DecisionsRequests, parseStage1DecisionsResponses } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
@@ -21,8 +21,100 @@ import {
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
 
-import { completedInvestigation, day, physical, investigation, observedFactoryPrice, taskLine, storeLead, deepReceipts, reviewed, recorded } from './helpers/card-receipts.mjs';
+import { completedInvestigation, day, physical, investigation, observedFactoryPrice, taskLine, storeLead, deepReceipts, synthesisOutput, reviewed, recorded } from './helpers/card-receipts.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+
+test('the CLI lazily loads form and reservoir card directories and resumes a separately recorded card', async () => {
+  await withTempDirAsync('directory-intake-', async dir => {
+    const path = join(dir, 'batch.sqlite');
+    const store = openSelectionStore(path);
+    try {
+      const broken = join(dir, 'cards', 'unclaimed');
+      mkdirSync(broken, { recursive: true });
+      writeFileSync(join(broken, 'card.json'), '{unfinished');
+      for (const [index, id] of ['by-form', 'by-reservoir'].entries()) {
+        const report = join(dir, 'report-' + id);
+        const formDir = join(dir, 'cards', id);
+        mkdirSync(formDir, { recursive: true });
+        const entry = await completedInvestigation(store, formDir, id);
+        const claim = storeLead(store, id);
+        let sourceDir = formDir;
+        if (index) {
+          sourceDir = join(dir, 'cards', claim.reservoir_id);
+          mkdirSync(sourceDir, { recursive: true });
+          const own = await completedInvestigation(store, sourceDir, id);
+          writeFileSync(join(sourceDir, 'card.json'), JSON.stringify(own));
+        } else writeFileSync(join(sourceDir, 'card.json'), JSON.stringify(entry));
+        const options = { allowTestDoubleReceipt: true, codexReceiptDir: sourceDir };
+        const args = ['--db', path, '--batch-id', id];
+        const start = ['selection-agent-loop', ...args, '--report-dir', report, '--as-of', day,
+          '--limit', '1', '--max-waves', '0', '--api-concurrency', '3'];
+        let result;
+        if (index) {
+          const paused = await runCliMem(start, options);
+          assert.equal(JSON.parse(paused.stdout).status, 'paused', paused.stderr);
+          const stored = await runCliMem(['record-card-step', ...args, '--reservoir-id', claim.reservoir_id,
+            '--step', 'investigate', '--evidence-dir', dir], options);
+          assert.equal(stored.code, 0, stored.stderr);
+          result = await runCliMem(['resume', ...args, '--run'], options);
+        } else result = await runCliMem([...start, '--evidence-dir', dir], options);
+        assert.equal(result.code, 0, result.stderr);
+        assert.equal(JSON.parse(result.stdout).status, 'complete', result.stdout);
+        assert.deepEqual(JSON.parse(readFileSync(join(report, 'result.json'))).qualifying_order, [id]);
+        assert.equal(store.db.prepare('SELECT source_dir FROM selection_run_cards WHERE batch_id=?').get(id).source_dir, sourceDir);
+      }
+    } finally { store.close(); }
+  });
+});
+
+test('in-flight cards reserve delivery slots and a pending result releases one for the next wave immediately', async () => {
+  await withTempDirAsync('wave-reservation-', async dir => {
+    const store = openSelectionStore();
+    const letPendingFinish = Promise.withResolvers();
+    const letAuditFinish = Promise.withResolvers();
+    const auditStarted = Promise.withResolvers();
+    const plannerStarted = Promise.withResolvers();
+    let waves = 0;
+    let run;
+    try {
+      const entries = new Map(['held', 'ready'].map(id => [id, investigation(store, dir, id)]));
+      const held = entries.get('held');
+      held.raw_receipt_files = held.raw_receipt_files.filter(name => !name.startsWith('category-demand-'));
+      for (const id of entries.keys()) storeLead(store, id);
+      run = runSelectionAgentLoop({ store, profile: loadR59Profile(), batchId: 'slot-refill', asOfDate: day,
+        specBaseDir: dir, receiptStoreDir: dir, reportDir: join(dir, 'report'), limit: 2,
+        testHooks: { allowTestDoubleReceipt: true }, providers: {
+          async investigate(claim) {
+            if (claim.form_id === 'held') await letPendingFinish.promise;
+            return entries.get(claim.form_id);
+          },
+          async step5({ form }) {
+            auditStarted.resolve();
+            await letAuditFinish.promise;
+            return deepReceipts(form);
+          },
+          review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate }),
+          wave() {
+            waves++;
+            plannerStarted.resolve();
+            throw new Error('synthetic wave needs source receipts');
+          },
+        } });
+      assert.equal(await Promise.race([auditStarted.promise.then(() => 'audit'), run.then(() => 'finished')]), 'audit');
+      assert.equal(waves, 0);
+      letPendingFinish.resolve();
+      await plannerStarted.promise;
+      assert.equal(waves, 1);
+      letAuditFinish.resolve();
+      assert.equal((await run).status, 'paused');
+    } finally {
+      letPendingFinish.resolve();
+      letAuditFinish.resolve();
+      await run;
+      store.close();
+    }
+  });
+});
 
 test('recording the foreground form leaves a concurrent Step 5 worker and its batch status intact', async () => {
   await withTempDirAsync('card-observation-', async dir => {
@@ -1770,12 +1862,14 @@ test('Step 5 rubric dispatch grounds supported_opportunity and purchase_entry_ma
       }));
       inv.raw_receipt_files.push('catdemand-grounding.json');
       inv.review_judge_input = {
-        target_variant_sku: 'SKU-1',
-        reviews: [{ review_id: 'synthetic-review', text: 'The latch wiggles', variant_sku: 'SKU-1', sku_verified: true, stars: 2 }],
+        target_variant_sku: recorded.return_cause_saddened_to_return.task_input.target_variant_sku,
+        reviews: [{ review_id: 'synthetic-review', text: 'The latch wiggles',
+          variant_sku: recorded.return_cause_saddened_to_return.task_input.target_variant_sku, sku_verified: true, stars: 2 }],
       };
       inv.return_cause_diagnosis_input = structuredClone(recorded.return_cause_saddened_to_return.task_input);
       storeLead(store, 'grounding-card');
-      const seenRubrics = new Map();
+      const dispatched = [];
+      let synthesis;
       const res = await runSelectionAgentLoop({
         store,
         batchId: 'rubric-grounding-batch',
@@ -1790,58 +1884,27 @@ test('Step 5 rubric dispatch grounds supported_opportunity and purchase_entry_ma
         manifest: { investigations: { 'grounding-card': inv } },
         providers: {
           workflowTask: async ({ task, input, form }) => {
-            if (task === 'review-judge' && ['supported_opportunity', 'purchase_entry_match'].includes(input.item_id)) {
-              seenRubrics.set(input.item_id, input);
-              if (input.item_id === 'purchase_entry_match') {
-                return taskLine(task, input, {
-                  schema_version: 1,
-                  contract: 'PainPointAndRubricJudge',
-                  item_id: 'purchase_entry_match',
-                  status: 'unknown',
-                  support_level: 'unknown',
-                  route: null,
-                  reason: 'Compatibility requires manual catalog confirmation.',
-                  evidence_refs: [],
-                  counter_evidence: [],
-                  review_citations: [],
-                });
-              }
+            dispatched.push(task);
+            if (task === 'card-qualitative-synthesis') {
+              synthesis = input;
+              return taskLine(task, input, synthesisOutput(input, { purchase: false }));
             }
-            const full = deepReceipts(form);
-            if (task === 'review-judge' && input.item_id === 'supported_opportunity') {
-              return taskLine(task, input, {
-                schema_version: 1,
-                contract: 'PainPointAndRubricJudge',
-                item_id: 'supported_opportunity',
-                status: 'supported',
-                support_level: 'strong',
-                route: 'stable_demand',
-                reason: 'Multi-month Keepa history supports durable demand.',
-                evidence_refs: [input.evidence_refs[0]],
-                counter_evidence: [],
-                review_citations: [],
-              });
-            }
-            if (task === 'review-judge') return taskLine(task, input, full['review-judge'].receipt.result);
-            if (task === 'return-cause-diagnosis') return taskLine(task, input, full['return-cause-diagnosis'].receipt.result);
-            if (task === 'rights-prescreen') return taskLine(task, input, full['rights-prescreen'].receipt.result);
-            if (task === 'factory-inquiry-1688') return taskLine(task, input, full['factory-inquiry-1688'].receipt.result);
+            if (task === 'rights-prescreen') return taskLine(task, input, deepReceipts(form)[task].receipt.result);
             throw new Error('Unexpected task ' + task);
           },
         },
       });
 
-      const oppIn = seenRubrics.get('supported_opportunity');
-      const matchIn = seenRubrics.get('purchase_entry_match');
-      assert.ok(oppIn?.rubric_anchors?.tiers?.length === 4, 'supported_opportunity must receive qualitative rubric_anchors');
-      assert.ok(Array.isArray(oppIn?.candidate_spec?.evidence_manifest) && oppIn.candidate_spec.evidence_manifest.length > 0,
-        'supported_opportunity must receive evidence_manifest mapping receipt_sha256 to source');
-      assert.ok(oppIn?.candidate_spec?.keepa_multi_month_peer_history, 'supported_opportunity must include multi-month Keepa history');
-      assert.equal(oppIn?.candidate_spec?.category_demand_multi_month_history?.goods_trend_monthly?.length, 3);
-      assert.equal(oppIn?.candidate_spec?.pain_point_reviews_sample?.[0]?.review_id, 'synthetic-review');
-      assert.equal(oppIn?.candidate_spec?.pain_point_reviews_sample?.[0]?.sku_verified, true);
-      assert.ok(matchIn?.rubric_anchors?.tiers?.length === 4, 'purchase_entry_match must receive qualitative rubric_anchors');
-      assert.equal(matchIn?.candidate_spec?.verified_1688_sourcing?.complete_set_verified, true);
+      assert.deepEqual(dispatched.sort(), ['card-qualitative-synthesis', 'rights-prescreen'], JSON.stringify(res.checkpoint));
+      assert.equal(synthesis.rubric_anchors.supported_opportunity.tiers.length, 4);
+      assert.equal(synthesis.rubric_anchors.purchase_entry_match.tiers.length, 4);
+      assert.ok(synthesis.market_evidence.evidence_manifest.length);
+      assert.ok(synthesis.market_evidence.keepa_multi_month_peer_history);
+      assert.equal(synthesis.market_evidence.category_demand_multi_month_history.goods_trend_monthly.length, 3);
+      assert.equal(synthesis.reviews.find(row => row.review_id === 'synthetic-review').sku_verified, true);
+      assert.equal(synthesis.target_spec.verified_1688_sourcing.complete_set_verified, true);
+      assert.ok(synthesis.quotes_1688[0].goods_cny_total > 0);
+      assert.ok(synthesis.quotes_1688[0].package);
       assert.equal(res.status, 'max_waves', `expected clean non-paused run when empty-ref unknown rubric routes to pending_evidence, got ${JSON.stringify(res)}`);
       assert.equal(res.selection_ledger.dispositions.pending_evidence, 1);
     } finally {
@@ -1905,8 +1968,9 @@ test('rechecking a card held on patent view_gaps re-enters Step5 with new factor
       const inv = investigation(store, dir, 'recheck-pat-card');
       inv.raw_receipt_files = inv.raw_receipt_files.filter(file => !String(file).startsWith('rubric-'));
       inv.review_judge_input = {
-        target_variant_sku: 'SKU-1',
-        reviews: [{ review_id: 'synthetic-review', text: 'The latch wiggles', variant_sku: 'SKU-1', sku_verified: true, stars: 2 }],
+        target_variant_sku: recorded.return_cause_saddened_to_return.task_input.target_variant_sku,
+        reviews: [{ review_id: 'synthetic-review', text: 'The latch wiggles',
+          variant_sku: recorded.return_cause_saddened_to_return.task_input.target_variant_sku, sku_verified: true, stars: 2 }],
       };
       inv.return_cause_diagnosis_input = structuredClone(recorded.return_cause_saddened_to_return.task_input);
       inv.search_terms = ['GOLDENWARM square pull'];
@@ -2024,37 +2088,9 @@ test('rechecking a card held on patent view_gaps re-enters Step5 with new factor
                 disclaimer_zh: '仅供选品初筛参考，不构成正式法律不侵权意见（非 FTO）。',
               });
             }
-            if (task === 'review-judge' && input.item_id === 'supported_opportunity') {
-              return taskLine(task, input, {
-                schema_version: 1,
-                contract: 'PainPointAndRubricJudge',
-                item_id: 'supported_opportunity',
-                status: 'unknown',
-                support_level: 'unknown',
-                route: null,
-                reason: 'Multi-month history not yet supplied.',
-                evidence_refs: [input.evidence_refs[0]],
-                counter_evidence: [],
-                review_citations: [],
-              });
+            if (task === 'card-qualitative-synthesis') {
+              return taskLine(task, input, synthesisOutput(input, { opportunity: false, purchase: false }));
             }
-            if (task === 'review-judge' && input.item_id === 'purchase_entry_match') {
-              return taskLine(task, input, {
-                schema_version: 1,
-                contract: 'PainPointAndRubricJudge',
-                item_id: 'purchase_entry_match',
-                status: 'unknown',
-                support_level: 'unknown',
-                route: null,
-                reason: 'Catalog bullet points not yet supplied.',
-                evidence_refs: [input.evidence_refs[0]],
-                counter_evidence: [],
-                review_citations: [],
-              });
-            }
-            if (task === 'review-judge') return taskLine(task, input, full['review-judge'].receipt.result);
-            if (task === 'return-cause-diagnosis') return taskLine(task, input, full['return-cause-diagnosis'].receipt.result);
-            if (task === 'factory-inquiry-1688') return taskLine(task, input, full['factory-inquiry-1688'].receipt.result);
             throw new Error('Unexpected Pass-1 task ' + task);
           },
         },
@@ -2121,8 +2157,7 @@ test('rechecking a card held on patent view_gaps re-enters Step5 with new factor
       store.db.prepare("UPDATE reservoir_items SET status='queued', claim_batch_id=NULL, manual_recheck_requested=1 WHERE reservoir_id=?")
         .run(lead.reservoir_id);
 
-      let pass2OppIn = null;
-      let pass2MatchIn = null;
+      let refreshed = null;
       let pass2RightsCalls = 0;
       await runSelectionAgentLoop({
         store,
@@ -2164,35 +2199,9 @@ test('rechecking a card held on patent view_gaps re-enters Step5 with new factor
                 disclaimer_zh: '仅供选品初筛参考，不构成正式法律不侵权意见（非 FTO）。',
               });
             }
-            if (task === 'review-judge' && input.item_id === 'supported_opportunity') {
-              pass2OppIn = input;
-              return taskLine(task, input, {
-                schema_version: 1,
-                contract: 'PainPointAndRubricJudge',
-                item_id: 'supported_opportunity',
-                status: 'supported',
-                support_level: 'strong',
-                route: 'stable_demand',
-                reason: '24m category + keyword + ASIN sales trends confirm recurring demand.',
-                evidence_refs: [input.evidence_refs[0]],
-                counter_evidence: [],
-                review_citations: [],
-              });
-            }
-            if (task === 'review-judge' && input.item_id === 'purchase_entry_match') {
-              pass2MatchIn = input;
-              return taskLine(task, input, {
-                schema_version: 1,
-                contract: 'PainPointAndRubricJudge',
-                item_id: 'purchase_entry_match',
-                status: 'supported',
-                support_level: 'strong',
-                route: null,
-                reason: 'SP-API catalog bullets confirm tri-ply pure titanium interior matches main entry.',
-                evidence_refs: [input.evidence_refs[0]],
-                counter_evidence: [],
-                review_citations: [],
-              });
+            if (task === 'card-qualitative-synthesis') {
+              refreshed = input.market_evidence;
+              return taskLine(task, input, synthesisOutput(input));
             }
             if (task === 'rights-prescreen') {
               pass2RightsCalls += 1;
@@ -2216,13 +2225,13 @@ test('rechecking a card held on patent view_gaps re-enters Step5 with new factor
       });
       assert.equal(patentCompareCalls, 2, 'rechecked card previously held on patent view_gaps must re-enter Step5 and re-run patent-visual-compare');
       assert.equal(pass2RightsCalls, 1, 'stale incomplete rights-prescreen must re-run when search_terms changed');
-      assert.equal(pass2OppIn?.candidate_spec?.category_report_24m_monthly?.months?.length, 2);
-      assert.equal(pass2OppIn?.candidate_spec?.keyword_monthly_trends?.length, 1);
-      assert.equal(pass2OppIn?.candidate_spec?.asin_monthly_sales_trends?.length, 1);
-      assert.ok(pass2MatchIn?.candidate_spec?.sp_api_catalog_summary?.bullet_points?.length >= 1,
+      assert.equal(refreshed?.category_report_24m_monthly?.months?.length, 2);
+      assert.equal(refreshed?.keyword_monthly_trends?.length, 1);
+      assert.equal(refreshed?.asin_monthly_sales_trends?.length, 1);
+      assert.ok(refreshed?.sp_api_catalog_summary?.bullet_points?.length >= 1,
         'purchase_entry_match must receive SP-API catalog bullet_points');
-      assert.equal(pass2MatchIn?.candidate_spec?.reverse_keyword_peer_traffic?.[0]?.avg_price_usd, 53.99);
-      assert.equal(pass2MatchIn?.candidate_spec?.reverse_keyword_peer_traffic?.[0]?.matched_asins?.[0]?.title,
+      assert.equal(refreshed?.reverse_keyword_peer_traffic?.[0]?.avg_price_usd, 53.99);
+      assert.equal(refreshed?.reverse_keyword_peer_traffic?.[0]?.matched_asins?.[0]?.title,
         '8-Inch Tri-Ply Titanium Frying Pan with Lid');
     } finally {
       store.close();

@@ -43,11 +43,24 @@ function resumeBlockedSurface(store, handoff, baseDir) {
   return store.reservoir.getActivePause();
 }
 
-// Only the foreground opens sourcing surfaces. Each admitted card owns one
-// bounded background slot from Step 5 through the single-card Gate-4 decision.
+function resourcePool(slots) {
+  const waiting = [];
+  return async work => {
+    if (slots > 0) slots--;
+    else await new Promise(resolve => waiting.push(resolve));
+    try {
+      return await work();
+    } finally {
+      if (waiting.length) waiting.shift()();
+      else slots++;
+    }
+  };
+}
+
 export async function runSelectionAgentLoop({
   store, profile, batchId, reportDir, dbPath = store.dbPath, specBaseDir,
-  asOfDate, limit, maxWaves = null, step5Concurrency, stopRequested = false, takeover = false,
+  asOfDate, limit, maxWaves = null, apiConcurrency, step5Concurrency, stopRequested = false, takeover = false,
+  evidenceDir,
   manifest = {}, batchStartedAt = manifest.batch_started_at, batchCompletedAt = manifest.batch_completed_at,
   providers = {}, testHooks = {}, receiptStoreDir = manifest.receipt_store_dir ?? null, serviceTier,
   openaiHooks, batchOutPath = null, enrichBatchFn = null, resumeSurface = manifest.resume_surface,
@@ -55,6 +68,8 @@ export async function runSelectionAgentLoop({
   assertNonemptyString(batchId, 'batchId');
   const prior = store.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(batchId);
   const storedContext = JSON.parse(prior?.context_json ?? '{}');
+  apiConcurrency = apiConcurrency ?? storedContext.apiConcurrency ?? 4;
+  evidenceDir = evidenceDir ? resolve(evidenceDir) : storedContext.evidenceDir;
   step5Concurrency = step5Concurrency ?? storedContext.step5Concurrency ?? 2;
   serviceTier = serviceTier ?? storedContext.serviceTier ?? 'default';
   reportDir = reportDir ?? prior?.report_dir;
@@ -68,14 +83,15 @@ export async function runSelectionAgentLoop({
   limit = limit ?? prior?.target ?? BUSINESS_THRESHOLDS.default_qualifying_card_limit;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError('limit must be a positive integer >= 1.');
   if (!Number.isSafeInteger(step5Concurrency) || step5Concurrency < 1) throw new TypeError('step5-concurrency must be a positive integer.');
+  if (!Number.isSafeInteger(apiConcurrency) || apiConcurrency < 1) throw new TypeError('api-concurrency must be a positive integer.');
   if (maxWaves != null && (!Number.isSafeInteger(maxWaves) || maxWaves < 0)) throw new TypeError('maxWaves must be a nonnegative integer.');
   const journal = new SelectionRunJournal(store, batchId, asOfDate, limit, reportDir, {
     startedAt: batchStartedAt, completedAt: batchCompletedAt,
   });
   specBaseDir = specBaseDir != null ? resolve(specBaseDir) : (storedContext.specBaseDir ?? process.cwd());
   receiptStoreDir = receiptStoreDir ? resolve(specBaseDir,receiptStoreDir) : storedContext.receiptStoreDir;
-  const run = journal.acquire({ limit, stop: stopRequested, takeover,
-    context: { profile, specBaseDir, receiptStoreDir, step5Concurrency, serviceTier } });
+  const run = prior?.delivery_json ? prior : journal.acquire({ limit, stop: stopRequested, takeover,
+    context: { profile, specBaseDir, evidenceDir, receiptStoreDir, apiConcurrency, step5Concurrency, serviceTier } });
   if (run.delivery_json) {
     const saved = JSON.parse(run.delivery_json);
     for (const [name, hash] of Object.entries(saved.outputs)) {
@@ -86,7 +102,7 @@ export async function runSelectionAgentLoop({
   if (!journal.token) return { status: run.status, batch_id: batchId };
   const options = {
     store, profile, batchId, asOfDate, dbPath, specBaseDir, manifest, providers, testHooks, journal,
-    enrichBatchFn, receiptStoreDir, serviceTier,
+    enrichBatchFn, receiptStoreDir, serviceTier, evidenceDir,
     ...createSelectionExecutors({ store, providers, journal, testHooks, receiptStoreDir, openaiHooks, serviceTier, profile }),
   };
   let cursor = { stepId: 'reservoir', waveId: null, claim: null };
@@ -96,10 +112,27 @@ export async function runSelectionAgentLoop({
   const stopSurface = (at, error) => {
     if (error.surface_id && journal.isOwner()) surfacePause = journal.pause(at, error);
   };
-  const launch = (callback, next) => {
-    const id = next.claim.reservoir_id;
-    const task = Promise.resolve().then(callback)
-      .then(result => { if (!result.continueForeground) journal.finishCard(result); })
+  const apiPool = resourcePool(apiConcurrency);
+  const browser1688Pool = resourcePool(1);
+  const deepAuditPool = resourcePool(step5Concurrency);
+  const runStage = (pool, at, work) => pool(async () => {
+    journal.beforeDispatch();
+    try {
+      return await work();
+    } catch (error) {
+      stopSurface(at, error);
+      throw error;
+    }
+  });
+  const launch = claim => {
+    const next = { claim, stepId: 'investigate', waveId: null };
+    const id = claim.reservoir_id;
+    const runObservation = (usesBrowser, work) => runStage(usesBrowser ? browser1688Pool : apiPool, next, work);
+    const task = investigate(claim, { ...options, runObservation }, next)
+      .then(async result => {
+        if (result.background) result = await runStage(deepAuditPool, next, result.background);
+        if (!result.continueForeground) journal.finishCard(result);
+      })
       .catch(error => {
         stopSurface(next, error);
         backgroundFailure ??= { cursor: next, error };
@@ -119,32 +152,32 @@ export async function runSelectionAgentLoop({
         { code: blocked.status, surface_id: blocked.surface_id ?? '1688' }));
     }
     while (!run.dispatch_frozen && journal.isOwner() && !backgroundFailure) {
+      if (working.size >= apiConcurrency + 1 + step5Concurrency) {
+        await Promise.race(working.values());
+        continue;
+      }
       const claim = journal.nextClaim(working);
       if (!claim) {
-        if (working.size) { await Promise.race(working.values()); continue; }
         const passed = store.db.prepare('SELECT COUNT(*) AS n FROM selection_run_cards WHERE batch_id=? AND gate4_delivered=1').get(batchId).n;
         if (passed >= limit) break;
         const waves = journal.waves();
-        if (waves.some(wave => wave.status === 'exhausted')) { stop = 'sources_exhausted'; break; }
-        if (maxWaves != null && waves.filter(wave => ['complete','exhausted'].includes(wave.status)).length >= maxWaves) {
-          stop = 'max_waves'; break;
+        const exhausted = waves.some(wave => wave.status === 'exhausted');
+        const completedWaves = waves.filter(wave => ['complete','exhausted'].includes(wave.status)).length;
+        const atMaxWaves = maxWaves != null && completedWaves >= maxWaves;
+        const refillReady = providers.wave || manifest.waves?.[completedWaves] || waves.some(wave => ['active','paused_error'].includes(wave.status));
+        if (working.size && (passed + working.size >= limit || exhausted || atMaxWaves || !refillReady)) {
+          await Promise.race(working.values());
+          continue;
         }
+        if (exhausted || atMaxWaves) { stop = exhausted ? 'sources_exhausted' : 'max_waves'; break; }
         cursor = { stepId: 'reservoir', waveId: null, claim: null };
-        journal.beforeDispatch();
-        await refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day: asOfDate,
-          providerLookup: options.lookupFor?.() });
+        await runStage(apiPool, cursor, () => refillReservoir({ store, manifest, providers, journal, cursor,
+          specBaseDir, day: asOfDate, providerLookup: options.lookupFor?.() }));
         continue;
       }
       cursor = { claim, stepId: 'investigate', waveId: null };
       if (journal.useUnpresentedApproval(claim)) continue;
-      const result = await investigate(claim, options, cursor);
-      journal.assertOwner();
-      if (result.background) {
-        while (!backgroundFailure && working.size >= step5Concurrency) await Promise.race(working.values());
-        if (!backgroundFailure) launch(result.background, cursor);
-      } else {
-        if (!result.continueForeground) journal.finishCard(result);
-      }
+      launch(claim);
     }
     if (working.size) await Promise.allSettled(working.values());
     if (backgroundFailure) { cursor = backgroundFailure.cursor; throw backgroundFailure.error; }

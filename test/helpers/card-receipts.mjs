@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runCodexEvidenceReview } from '../../src/openai/codex-runner.mjs';
+import { upcastFactoryInquiryChecklistV1ToV2 } from '../../src/openai/stage5-return-inquiry.mjs';
 import { freezeEvidenceReviewPacket } from '../../src/openai/evidence-review.mjs';
 import { canonicalJson, sha256Hex } from '../../src/utils/objects.mjs';
 import { DEFAULT_R59_UI_READBACK, TINY_PNG_B64, loadSyntheticBatch, loadR59Profile, makePeerPngDataUri } from './test-fixtures.mjs';
@@ -57,6 +58,30 @@ export function investigation(store, dir, id, { formOverrides = {}, ...evidenceO
 export function taskLine(task, input, output) {
   const receipt = selectionTaskReceipt(task, input, output);
   return { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+}
+
+export function synthesisOutput(input, { opportunity = true, purchase = true } = {}) {
+  const judged = (item, supported) => ({
+    schema_version: 1, contract: 'PainPointAndRubricJudge', item_id: item,
+    status: supported ? 'supported' : 'unknown', support_level: supported ? 'strong' : 'unknown',
+    route: supported && item === 'supported_opportunity' ? 'stable_demand' : null,
+    reason: supported ? 'Supported by observed market evidence.' : 'Missing current specification evidence.',
+    evidence_refs: supported ? [input.evidence_refs[0]] : [], counter_evidence: [], review_citations: [],
+  });
+  const review = input.reviews.find(row => row.review_id === 'synthetic-review');
+  const feasible = judged('feasible_light_differentiation', true);
+  feasible.evidence_refs = [review.review_id];
+  feasible.review_citations = [{ review_id: review.review_id, sku_verified: review.sku_verified, variant_sku: review.variant_sku, excerpt: review.text }];
+  const inquiry = upcastFactoryInquiryChecklistV1ToV2(recorded.factory_inquiry_negated_freight_excluded.raw_model_output);
+  inquiry.form_id = input.form_id;
+  inquiry.custom_items[0].question_zh = '请通过旺旺确认整套配件和用料。';
+  return {
+    contract: 'CardQualitativeAndInquirySynthesis', schema_version: 1,
+    feasible_light_differentiation: feasible, supported_opportunity: judged('supported_opportunity', opportunity),
+    purchase_entry_match: judged('purchase_entry_match', purchase),
+    return_cause_diagnosis: { ...recorded.return_cause_saddened_to_return.raw_model_output, form_id: input.form_id },
+    factory_inquiry_1688: inquiry,
+  };
 }
 
 export async function completedInvestigation(store, dir, id, options) {

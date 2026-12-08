@@ -721,7 +721,7 @@ function applySavedCardResearch(candidate, entry, {
   const form = store.getCandidateForm(candidate.id);
   const load = value => typeof value === 'string' ? evidenceReader.readJson(resolve(specBaseDir, value)) : value;
   const packets = load(entry.step5_receipts);
-  const { attachments, missing } = readCardStep5Receipts({ ...proof.rubricPackets, ...packets }, form, specBaseDir,
+  const { attachments, missing, rubricInputShas } = readCardStep5Receipts({ ...proof.rubricPackets, ...packets }, form, specBaseDir,
     { store, receiptLedger, evidenceReader, sources, publicDesignPatents: candidate.public_design_patents });
   const judgments = candidate.judgments ??= {};
   for (const id of ['supported_opportunity', 'purchase_entry_match']) {
@@ -796,10 +796,10 @@ function applySavedCardResearch(candidate, entry, {
     ];
     if (staleCandidates.length) {
       const expectedShas = expectedRubricInputShas({ entry, form, candidate, profile, specBaseDir, store: receiptLedger, evidenceReader });
-      const storedByTask = new Map(store.getCardWorkflowReceipts(form).map(row => [row.task, row]));
       for (const task of staleCandidates) {
-        const stored = storedByTask.get(task);
-        if (stored && !packets?.[task] && expectedShas.has(task) && stored.input_sha256 !== expectedShas.get(task) && !missing.includes(task)) {
+        const digest = rubricInputShas.get(task);
+        if (digest && !packets?.[task] && !(task.startsWith('review-judge:') && packets?.['card-qualitative-synthesis']) && expectedShas.has(task) &&
+            digest !== expectedShas.get(task) && !missing.includes(task)) {
           missing.push(task);
         }
       }

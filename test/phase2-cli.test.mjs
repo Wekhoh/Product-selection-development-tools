@@ -834,6 +834,7 @@ test('Issue #9 migration: pre-PR SQLite DB reads safely read-only and migrates i
 
     const rawDb = new DatabaseSync(dbPath);
     rawDb.exec(`
+      PRAGMA user_version=0;
       DROP TABLE calibration_tracking;
       CREATE TABLE calibration_tracking (
         tracking_id TEXT PRIMARY KEY,

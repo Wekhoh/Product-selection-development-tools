@@ -6,6 +6,12 @@ Updated: 2026-12-09. Single maintained task and recovery record. Active business
 
 ## Current assignment and status
 
+**December 9, V3 Step 3** (base `21cbc6d`, uncommitted). Both SQLite components have independent version fields in `user_version`. A fresh qualifying card uses a local five-part synthesis and rights screening, with an additional visual comparison per applicable patent. Legacy receipts and individual top-ups retain their original task identities. Market investigation, single-tab 1688 pricing and deep review have separate concurrency limits. The CLI can read per-card manifests through `--evidence-dir`.
+
+The four-worker offline suite passed 784/784 in 28.84 s with zero skipped. On the unmodified read-only copy of the sealed batch, 2,115 request rows matched the old reader, including 2,071 usable receipts. All 2,082 stored raw-response digests and 84 card-workflow receipts checked out. The five Gate-4 decisions, scoring items and three published file hashes matched at zero spend. The read-only copy retained its original version and had zero sidecars.
+
+On a separate 160,071,680-byte writable copy, the median of 101 alternating constructor timings per version after ten warmups was 1.952 → 1.518 ms for an independent SelectionStore (1.29×), 11.015 → 2.028 ms for an independent budget ledger (5.43×), and 8.498 → 0.061 ms for a budget ledger using an open store connection (139.8×). Closing the connection was outside each timing interval. Opening a bare SQLite file handle alone took 0.302 ms. The 50× objective remains unmet for independent file opens.
+
 **December 9, V3 Step 2** (base `b2d579e`, owner review before commit). Consolidate card-scoped original receipt reads, preserve Step 5 request identity, bind SP-API restriction originals, carry verified Keepa and bare-goods terms into Gate-4, and admit grounded multi-query discovery with SellerSprite Reddit and Google Trends. Acceptance uses the December backup read-only, two saved cards and the four-worker offline suite. The production ledger and business thresholds are outside the edit scope.
 
 The two-card read-only replay matched all six original Step 5 input digests. Assembly through Gate-4 read the 38 and 40 distinct sources once each (previously 200 and 208 reads). Both cards completed SP-API calibration with the inline restrictions removed. Their packets preserved spot and Keepa prices, verified all 15 image hashes and disclosed domestic freight separately from the 100-set bare-goods cost.

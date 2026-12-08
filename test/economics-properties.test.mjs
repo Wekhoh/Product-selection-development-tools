@@ -3,9 +3,66 @@ import test from 'node:test';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { calculateEconomics, ledgerMeetsMarginFloor } from '../src/economics.mjs';
 import { computeIntraBandFeeCliffOffers2027, lookupFulfillmentFee2027 } from '../src/fba-calculator.mjs';
-import { computeStratifiedBoundsRat } from '../src/scoring.mjs';
+import { computeStratifiedBoundsRat, scoreCandidate } from '../src/scoring.mjs';
+import { prepareLiveBatch } from '../src/live-assembly.mjs';
+import { openSelectionStore } from '../src/store.mjs';
+import { day, investigation } from './helpers/card-receipts.mjs';
+import { setQuoteDimensions } from './helpers/selection-evidence.mjs';
+import { loadR59Profile, loadSyntheticBatch, withTempDirAsync } from './helpers/test-fixtures.mjs';
 import { observedScenarioRecipes } from '../src/selection-evidence.mjs';
 import { checkProperty } from './helpers/property.mjs';
+
+test('a rigid carton envelope cannot raise margin and the lowest package outcome governs the card', async () => {
+  const profile = loadR59Profile();
+  const price = loadSyntheticBatch().candidates[0].screening.reference_price_usd.value;
+  const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
+  await withTempDirAsync('carton-property-', dir => checkProperty({
+    name: 'rigid carton margin and worst package', cases: 24,
+    generate: rng => ({
+      sides: [rng.int(180, 1100), rng.int(80, 300), rng.int(30, 140)],
+      extra: [rng.int(1, 80), rng.int(0, 40), rng.int(0, 35)], clearance: rng.int(0, 8), grams: rng.int(400, 5300),
+    }),
+    check({ sides, extra, clearance, grams }) {
+      function evaluate(withBareMeasurements) {
+        const store = openSelectionStore();
+        try {
+          const entry = investigation(store, dir, 'rigid-property', { items: [
+            { asin: 'B0SYNPEER1', price, monthlySales: 1500 },
+            { asin: 'B0SYNPEER2', price, monthlySales: 1500, pkgDimensions: '15 x 8 x 4 inches', pkgWeight: '4 pounds' },
+          ] });
+          entry.product_seasonality = 'seasonal';
+          const quote = entry.quotes_1688[0];
+          quote.min_box_wall_clearance_mm = clearance;
+          setQuoteDimensions(quote, { pkg_length_mm: sides[0], pkg_width_mm: sides[1], pkg_height_mm: sides[2],
+            package_weight_g: grams, packaging_trim_feasibility: 'not_feasible_bare_product_blocks',
+            ...(withBareMeasurements && { bare_product_width_mm: sides[0] + extra[0],
+              bare_product_height_mm: sides[1] + extra[1], bare_product_length_mm: sides[2] + extra[2] }) });
+          const card = prepareLiveBatch({ store, profile, specBaseDir: dir, deferReview: true,
+            spec: { as_of_date: day, candidates: [entry] } }).boundBatch.candidates[0];
+          return { card, score: scoreCandidate(card, profile) };
+        } finally { store.close(); }
+      }
+      const declared = evaluate(false);
+      const corrected = evaluate(true);
+      const period = corrected.card.economics.operating_periods.find(row => row.id === 'off_peak');
+      const costing = { requireFeeBasis: true, requireRegularRepeatOrder: true, profileRevision: profile.revision,
+        evidenceIds: corrected.card.evidence.map(row => row.id), operatingMonths: period.months, externalPackages: corrected.card.economics.packages };
+      const sourceMargins = period.scenarios.map(row => calculateEconomics(row.cost_ledger, costing).margin);
+      assert.ok(sourceMargins.every(Number.isFinite));
+      assert.ok(new Set(period.scenarios.map(row => row.package_source)).size >= 2);
+      const envelope = period.scenarios.find(row => row.package_source === 'bare_product_envelope');
+      const reported = declared.card.economics.operating_periods.find(row => row.id === period.id).scenarios[0];
+      const declaredCosting = { ...costing, evidenceIds: declared.card.evidence.map(row => row.id), externalPackages: declared.card.economics.packages };
+      assert.ok(calculateEconomics(envelope.cost_ledger, costing).margin <= calculateEconomics(reported.cost_ledger, declaredCosting).margin);
+      const expected = Math.min(...sourceMargins);
+      const scored = corrected.score.operating_periods.find(row => row.id === period.id);
+      assert.equal(scored.diagnostics.economics.margin_range[0], expected);
+      const declaredLowest = declared.score.operating_periods.find(row => row.id === period.id).diagnostics.economics.margin_range[0];
+      assert.ok(expected <= declaredLowest);
+      if (expected < floor) assert.equal(corrected.score.qualification.counts_toward_target, false);
+    },
+  }));
+});
 
 test('the economics ledger compares the exact CNY quote against its 30 percent USD cap', async () => {
   await checkProperty({

@@ -5,10 +5,11 @@ import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.m
  * Uses Node built-in node:sqlite (DatabaseSync) in WAL mode with short atomic transactions.
  */
 import { backup, DatabaseSync } from 'node:sqlite';
+import { closeOwnedSqlite, hasCurrentSchema, isImmutableSqliteUri, markSchemaCurrent, openReadOnlySqlite, SELECTION_SCHEMA } from './sqlite-connection.mjs';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { toUsSiteCalendarDate, validEvidenceDate } from './observations.mjs';
 import {
@@ -735,8 +736,7 @@ const UNATTRIBUTED_OWNER_DECISION = 'owner_decision IS NOT NULL AND owner_decisi
 const UNATTRIBUTED_DEMO = `form_id IN ('squirrel-basic', 'diamond-card', 'breeze-diamond-molds')
   AND (owner_decision_source IS NULL OR owner_decision_source = 'legacy_unknown')`;
 
-// The startup probe uses the names from our own CREATE statements so a new table or
-// index cannot be skipped when opening a file created by an earlier release.
+// During upgrades, compare unversioned databases with our current CREATE statements.
 const REQUIRED_SCHEMA_OBJECTS = [...`${SCHEMA_SQL}\n${RESERVOIR_SCHEMA_SQL}\n${RESERVOIR_CLAIM_INDEX_SQL}`
   .matchAll(/\bCREATE\s+(?:UNIQUE\s+)?(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)/gi)];
 const SQL_SCHEMA_OBJECTS = REQUIRED_SCHEMA_OBJECTS.map(([, type, name]) => `('${type.toLowerCase()}','${name}')`).join(',');
@@ -934,20 +934,24 @@ export class SelectionStore {
     this.dbPath = dbPath;
     this._clockNow = typeof now === 'function' ? now : null;
     this.reservoir = new ReservoirStore(this);
-    this.readOnly = Boolean(readOnly);
+    const immutableUri = isImmutableSqliteUri(dbPath);
+    this.readOnly = Boolean(readOnly || immutableUri);
     if (this.readOnly) {
-      const hasNonEmptySidecar = sidecarPath => {
-        try { return existsSync(sidecarPath) && statSync(sidecarPath).size > 0; } catch { return false; }
-      };
-      const canUseImmutable = Boolean(useImmutableSnapshot) &&
-        dbPath !== ':memory:' &&
-        !hasNonEmptySidecar(`${dbPath}-wal`) &&
-        !hasNonEmptySidecar(`${dbPath}-journal`);
-      const target = canUseImmutable ? `${pathToFileURL(resolve(dbPath)).href}?immutable=1` : dbPath;
-      this.db = new DatabaseSync(target, { open: true, readOnly: true });
-      if (!canUseImmutable && dbPath !== ':memory:') {
-        this.db.exec('PRAGMA busy_timeout = 5000;');
+      const hasNonEmptySidecar = path => (statSync(path, { throwIfNoEntry: false })?.size ?? 0) > 0;
+      let target = dbPath;
+      if (!immutableUri && dbPath !== ':memory:') {
+        const file = dbPath.startsWith('file:') ? fileURLToPath(dbPath) : resolve(dbPath);
+        const hasShm = existsSync(`${file}-shm`);
+        const hasWal = hasNonEmptySidecar(`${file}-wal`);
+        if ((!hasShm && hasWal) || hasNonEmptySidecar(`${file}-journal`)) {
+          const snapshot = openReadOnlySqlite(file);
+          this.db = snapshot.db;
+          this._readOnlyTempDir = snapshot.directory;
+        } else if (!hasShm || (useImmutableSnapshot && !hasWal)) {
+          target = `${pathToFileURL(file).href}?immutable=1`;
+        }
       }
+      this.db ??= new DatabaseSync(target, { readOnly: true, timeout: 5000 });
       this.startup_reconciled_attempts = [];
       return;
     }
@@ -958,11 +962,9 @@ export class SelectionStore {
     let lastError = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        this.db = new DatabaseSync(dbPath);
-        // Set busy_timeout BEFORE WAL transition and DDL so concurrent openers wait instead of failing immediately.
-        const pragmas = 'PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;';
-        this.db.exec(dbPath === ':memory:' ? pragmas : pragmas + ' PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-        this._initializeSchema(attempt > 1 ? 'BEGIN IMMEDIATE' : 'BEGIN');
+        this.db = new DatabaseSync(dbPath, { timeout: 5000, enableForeignKeyConstraints: true });
+        if (dbPath !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+        if (!hasCurrentSchema(this.db, SELECTION_SCHEMA)) this._initializeSchema();
         lastError = null;
         break;
       } catch (err) {
@@ -979,23 +981,24 @@ export class SelectionStore {
     this.startup_reconciled_attempts = reconcileOnOpen ? this.reconcileInFlightOnStartup() : [];
   }
 
-  _initializeSchema(begin) {
-    // A current connection holds only a read snapshot unless it finds rows to fix.
-    // A retry after write contention acquires the write lock before reading again.
-    const initialized = this._withTransaction(() => {
+  _initializeSchema() {
+    const initialized = this._withImmediateTx(() => {
+      if (hasCurrentSchema(this.db, SELECTION_SCHEMA)) return true;
       const catalog = this.db.prepare(SCHEMA_CATALOG_SQL).get();
       if (!catalog.objects) {
         this.db.exec(SCHEMA_SQL);
         this.reservoir.migrate({ fresh: true });
         this._ensureDefaultQueues({ fresh: true });
+        markSchemaCurrent(this.db, SELECTION_SCHEMA);
         return true;
       }
       if (!this._hasCurrentSchema(catalog)) return false;
       this._backfillLegacyData();
       this.reservoir.backfillLegacyState();
       this._ensureDefaultQueues({ fresh: false });
+      markSchemaCurrent(this.db, SELECTION_SCHEMA);
       return true;
-    }, begin);
+    });
     if (initialized) return;
 
     // Replacing historical CHECK constraints requires disabling foreign keys before
@@ -1008,6 +1011,7 @@ export class SelectionStore {
       this._backfillLegacyData();
       this.reservoir.migrate();
       this._ensureDefaultQueues({ fresh: false });
+      markSchemaCurrent(this.db, SELECTION_SCHEMA);
     });
   }
 
@@ -1222,7 +1226,7 @@ ${columns}
   }
 
   close() {
-    this.db.close();
+    closeOwnedSqlite(this.db, this._readOnlyTempDir);
   }
 
   // ---------------------------------------------------------------------------

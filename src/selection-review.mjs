@@ -5,7 +5,9 @@ import { readFileSync } from 'node:fs';
 import { designPatentIds, designPatentScope } from './design-patent-scope.mjs';
 import { buildCardReviewPacket, cardEconomicsSha256 } from './card-review-packet.mjs';
 import { bindPatentDrawingManifest, fetchPublicUsDesignPatentDrawings } from './openai/patent-visual-compare.mjs';
-import { resolveFactoryInquiryEligibility } from './openai/stage5-return-inquiry.mjs';
+import { resolveFactoryInquiryEligibility, resolvePackageCompressionTriggered } from './openai/stage5-return-inquiry.mjs';
+import { CARD_RUBRIC_ITEMS, freezeWorkflowTaskContext, prepareWorkflowTaskRequest } from './openai/workflow-tasks.mjs';
+import { findWorkflowAttempt } from './openai/idempotent-executor.mjs';
 import { executeProviderLookup } from './provider-lookups.mjs';
 import { applyPeerComparabilityRulings, collectPrimaryContainersForChecks, normalizeComparabilityTargetKey, primaryPricingAsins } from './peer-comparability-rulings.mjs';
 import { attachCandidateEvidenceReview, runOptionalFactoryInquiryChecklist, runOptionalTerraWorkflowTask } from './pipeline.mjs';
@@ -24,6 +26,8 @@ const STEP5_FIELDS = {
   'rights-prescreen': 'rights_prescreen',
   'factory-inquiry-1688': 'factory_inquiry_1688',
 };
+const SYNTHESIS = 'card-qualitative-synthesis';
+const LOCAL_STEP5_TASKS = Object.keys(STEP5_FIELDS).filter(task => task !== 'rights-prescreen');
 
 export function isIncompleteRightsPrescreen(output) {
   if (!output || typeof output !== 'object') return false;
@@ -38,6 +42,7 @@ export function readCardStep5Receipts(packets, form, baseDir, {
   store, receiptLedger = store, publicDesignPatents, sources, currentScore = null, expectedInputShas = null, evidenceReader = new CanonicalEvidenceReader(baseDir),
 } = {}) {
   const facts = new Map();
+  const rubricInputShas = new Map();
   const records = [];
   const read = (task, packet, sourceDir, stored = null) => {
     const nativeTask = task.split(':')[0];
@@ -70,7 +75,27 @@ export function readCardStep5Receipts(packets, form, baseDir, {
     }
     const subjectId = task === 'patent-visual-compare' ? output.patent_id + ':' + inputSha : form.form_id;
     const resolvedRoute = output?.route ?? line.result?.route ?? line.input.candidate_spec?.route ?? null;
-    facts.set(task + ':' + subjectId, { task, output, route: resolvedRoute, sha: line.receipt_sha256 });
+    if (task === SYNTHESIS) {
+      for (const part of LOCAL_STEP5_TASKS) {
+        const key = part + ':' + subjectId;
+        const field = part === 'review-judge' ? 'feasible_light_differentiation' : STEP5_FIELDS[part];
+        const value = output[field];
+        const previous = facts.get(key);
+        const rubricSha = line.input.rubric_input_shas?.[field];
+        if (previous && !(previous.output.status === 'unknown' && rubricSha &&
+            rubricInputShas.get(part) !== rubricSha && !packets?.[part])) continue;
+        if (part.startsWith('review-judge:')) {
+          if (sources && value.evidence_refs.some(ref => !sources.has(ref))) continue;
+          if (stored && value.status === 'unknown' && expectedInputShas?.has(part) &&
+              expectedInputShas.get(part) !== rubricSha) continue;
+          rubricInputShas.set(part, rubricSha);
+        }
+        facts.set(key, { task: part, output: value, route: value.route ?? null, sha: line.receipt_sha256 });
+      }
+    } else {
+      facts.set(task + ':' + subjectId, { task, output, route: resolvedRoute, sha: line.receipt_sha256 });
+      if (task.startsWith('review-judge:') || task === 'rights-prescreen') rubricInputShas.set(task, inputSha);
+    }
     if (!stored) {
       records.push({ task, subject_id: subjectId, input_sha256: inputSha, receipt_sha256: line.receipt_sha256, packet,
         source_dir: Object.keys(packet).some(key => key.endsWith('_file')) ? resolve(sourceDir) : null });
@@ -80,10 +105,15 @@ export function readCardStep5Receipts(packets, form, baseDir, {
     if (packets?.[task]) read(task, packets[task], baseDir);
   }
   for (const packet of packets?.patents ?? []) read('patent-visual-compare', packet, baseDir);
-  for (const stored of store?.getCardWorkflowReceipts(form) ?? []) {
+  const storedReceipts = store?.getCardWorkflowReceipts(form) ?? [];
+  for (const stored of storedReceipts) {
+    if (stored.task === SYNTHESIS) continue;
     if (!facts.has(stored.task + ':' + stored.subject_id)) read(stored.task, stored.packet, stored.source_dir, stored);
   }
-  if (records.length && store) store.recordCardWorkflowReceipts(form, records);
+  const combined = storedReceipts.find(row => row.task === SYNTHESIS);
+  if (packets?.[SYNTHESIS]) read(SYNTHESIS, packets[SYNTHESIS], baseDir);
+  else if (combined) read(SYNTHESIS, combined.packet, combined.source_dir, combined);
+  if (records.length && store && !store.readOnly) store.recordCardWorkflowReceipts(form, records);
   const entries = [...facts.keys()].sort().map(key => facts.get(key));
   const rawPatComparisons = entries.filter(fact => fact.task === 'patent-visual-compare').map(fact => fact.output);
   const completePatentOfferKeys = new Set(
@@ -98,7 +128,7 @@ export function readCardStep5Receipts(packets, form, baseDir, {
     return !designPatentIds(row.patent_id).some(id => completePatentOfferKeys.has(`${id}:${row.factory_offer_id ?? ''}`));
   });
   const attachments = {
-    qualitative_inputs: { evidence: entries.filter(fact => !fact.task.includes(':')).map(fact => fact.sha) },
+    qualitative_inputs: { evidence: [...new Set(entries.filter(fact => !fact.task.includes(':')).map(fact => fact.sha))] },
     rubrics: entries.filter(fact => fact.task.startsWith('review-judge:')),
     patent_visual_comparisons: dedupedPatComparisons,
   };
@@ -114,7 +144,7 @@ export function readCardStep5Receipts(packets, form, baseDir, {
     .flatMap(row => designPatentIds(row.patent_id)));
   const missingPatents = [...cited].filter(([id]) => !compared.has(id));
   if (missingPatents.length) missing.push('patent-visual-compare');
-  return { attachments, missing, missingPatents };
+  return { attachments, missing, missingPatents, rubricInputShas };
 }
 
 function qualitativeRubricAnchors(profile, itemId) {
@@ -398,6 +428,46 @@ export function expectedRubricInputShas(args) {
   );
 }
 
+function synthesisInput(args, localInput) {
+  const judge = localInput('review-judge');
+  const returns = localInput('return-cause-diagnosis');
+  const inquiry = localInput('factory-inquiry-1688');
+  const market = {};
+  const anchors = { feasible_light_differentiation: judge.rubric_anchors };
+  const rubricInputShas = {};
+  const refs = new Set();
+  for (const item of CARD_RUBRIC_ITEMS.slice(1)) {
+    const rubric = localInput('review-judge:' + item);
+    anchors[item] = rubric.rubric_anchors;
+    rubricInputShas[item] = sha256Hex(canonicalJson(rubric));
+    for (const ref of rubric.evidence_refs) refs.add(ref);
+    for (const [key, value] of Object.entries(rubric.candidate_spec)) {
+      if (!Object.hasOwn(inquiry.target_spec, key) && !['pain_point_reviews_sample','buyer_usage_reviews_sample'].includes(key)) market[key] = value;
+    }
+  }
+  const reviews = new Map();
+  for (const row of [...(judge.reviews ?? []), ...(returns.reviews ?? [])]) {
+    const id = row.review_id ?? row.reviewId ?? row.id;
+    if (!reviews.has(id)) reviews.set(id, row);
+  }
+  const admittedQuotes = new Map(args.candidate.evidence.filter(row => row.receipt_sha256).map(row => [row.source, row.receipt_sha256]));
+  const quotes = args.store.getQuotesForForm(args.form.form_id)
+    .filter(row => row.spec_version === args.form.spec_version && row.quote_status === 'verified' &&
+      row.vision_receipt_sha256 && admittedQuotes.get(row.quote_id) === row.vision_receipt_sha256)
+    .map(row => ({ quote_id: row.quote_id, receipt_sha256: row.vision_receipt_sha256, observed_at: row.observed_at, actual_complete_sets: row.actual_complete_sets,
+      goods_cny_total: row.goods_cny_total, domestic_freight_cny_total: row.domestic_freight_cny_total,
+      pack_multiple: row.pack_multiple, package: row.pkg ?? null, lead_time_days: row.lead_time_days }));
+  return freezeWorkflowTaskContext(SYNTHESIS, { form_id: args.form.form_id, spec_version: args.form.spec_version, spec_sha256: args.form.spec_sha256,
+    product_label: args.form.label, target_spec: inquiry.target_spec, target_variant_sku: judge.target_variant_sku,
+    target_variant_asin: returns.target_variant_asin, reviews: [...reviews.values()], qa_items: returns.qa_items ?? args.entry.qa_items ?? [],
+    qa_total_count: returns.qa_total_count ?? returns.questions, total_review_count: returns.total_review_count ?? returns.reviews_count,
+    qa_count_only: returns.qa_count_only, review_count_only: returns.review_count_only,
+    rubric_anchors: anchors, rubric_input_shas: rubricInputShas, evidence_refs: [...refs], market_evidence: market, quotes_1688: quotes,
+    inquiry_context: { sample_check_items: inquiry.sample_check_items, vision_component_gaps: inquiry.vision_component_gaps,
+      packaging_redesign_shortlist: inquiry.packaging_redesign_shortlist, borderline_overshoot_mm: inquiry.borderline_overshoot_mm,
+      package_compression_triggered: resolvePackageCompressionTriggered(inquiry) } });
+}
+
 async function runCardResearchTasks(args) {
   args = { ...args, evidenceReader: args.evidenceReader ?? new CanonicalEvidenceReader(args.specBaseDir) };
   const { form, store, entry, specBaseDir, providers, openaiHooks, claim, journal, reassess } = args;
@@ -412,10 +482,13 @@ async function runCardResearchTasks(args) {
     currentScore: currentState.score ?? args.score ?? null,
     expectedInputShas,
   });
-  const dispatch = async (task, input) => {
+  const hook = openaiHooks?.workflow ?? {};
+  const ledger = hook.policy?.ledger ?? hook.client?.ledger;
+  const recovery = new Map();
+  const dispatch = async (task, input, attemptId = recovery.get(task)) => {
     const nativeTask = task.split(':')[0];
-    const hook = openaiHooks?.workflow ?? {};
-    const policy = { ...hook.policy, selectionBatchId: journal.batchId, selectionReservoirId: claim?.reservoir_id, selectionTask: task };
+    const policy = { ...hook.policy, selectionBatchId: journal.batchId, selectionReservoirId: claim?.reservoir_id, selectionTask: task,
+      ...(attemptId && { recoveryAttemptId: attemptId }) };
     journal.beforeDispatch();
     let packet;
     if (providers.workflowTask) {
@@ -431,28 +504,69 @@ async function runCardResearchTasks(args) {
     load(task === 'patent-visual-compare' ? { patents: [packet] } : { [task]: packet });
   };
   const facts = load(entry.step5_receipts);
-  const tasks = facts.missing.filter(task => Object.hasOwn(STEP5_FIELDS, task) && task !== 'factory-inquiry-1688');
-  const settled = await Promise.allSettled(tasks.map(async task => dispatch(task, researchInput(task, args))));
-  const failure = settled.find(result => result.status === 'rejected');
-  let current = reassess();
-  if (['excluded', 'deferred'].includes(current.score.queue)) return {};
-  if (failure) throw failure.reason;
-
-  let read = load(null, current);
-  const viewGaps = new Set();
-  for (const [id, citation] of read.missingPatents) {
-    journal.beforeDispatch();
-    const input = await patentInput(id, citation, args);
-    if (input.view_gap) {
-      viewGaps.add(input.view_gap);
-      continue;
+  let local = facts.missing.filter(task => LOCAL_STEP5_TASKS.includes(task));
+  const inputs = new Map();
+  const localInput = task => {
+    if (!inputs.has(task)) inputs.set(task, researchInput(task, args));
+    return inputs.get(task);
+  };
+  if (store._hasTable('openai_request_ledger')) {
+    const attempts = store.db.prepare(`SELECT a.task, a.attempt_id FROM selection_card_attempts a
+      JOIN openai_request_ledger paid USING(attempt_id) JOIN reservoir_items r USING(reservoir_id)
+      WHERE (a.reservoir_id=? OR (r.form_id=? AND r.target_spec_version=? AND r.inspected_spec_sha256=?))
+        AND paid.status IN ('in_progress','pending_recovery')`).all(claim?.reservoir_id ?? null, form.form_id, form.spec_version, form.spec_sha256);
+    for (const row of attempts) {
+      if (LOCAL_STEP5_TASKS.includes(row.task) || row.task === SYNTHESIS) recovery.set(row.task, row.attempt_id);
     }
-    await dispatch('patent-visual-compare', input);
-    current = reassess();
-    if (['excluded', 'deferred'].includes(current.score.queue) || current.candidate.judgments?.specific_design_rights?.proven_conflict) return {};
   }
+  let legacyInFlight = [...recovery.keys()].some(task => task !== SYNTHESIS);
+  // Standalone and Batch receipts can predate selection_card_attempts. Give
+  // their exact original request IDs first claim on recovery or free replay.
+  if (local.length >= 2 && ledger && !recovery.size) {
+    const accountScope = hook.policy?.accountScope ?? hook.policy?.account_scope ?? hook.client?.defaultAccountScope;
+    for (const task of local) {
+      const input = localInput(task);
+      if (task === 'factory-inquiry-1688' && !resolveFactoryInquiryEligibility(input).eligible) continue;
+      const { prior, batchMatch } = findWorkflowAttempt({ ledger, accountScope,
+        ...prepareWorkflowTaskRequest(task.split(':')[0], input, hook.requestOptions) });
+      if (prior?.status === 'completed') await dispatch(task, input, batchMatch ? null : prior.attempt_id);
+      if (['in_progress','pending_recovery'].includes(prior?.status)) legacyInFlight = true;
+    }
+    local = load(null).missing.filter(task => LOCAL_STEP5_TASKS.includes(task));
+  }
+  const useSynthesis = local.length > 0 && (recovery.has(SYNTHESIS) || (local.length >= 2 && !legacyInFlight));
+  const viewGaps = new Set();
+  const examined = new Set();
+  const compare = async missingPatents => {
+    for (const [id, citation] of missingPatents) {
+      if (examined.has(id)) continue;
+      examined.add(id);
+      journal.beforeDispatch();
+      const input = await patentInput(id, citation, args);
+      if (input.view_gap) {
+        viewGaps.add(input.view_gap);
+        continue;
+      }
+      await dispatch('patent-visual-compare', input);
+      const current = reassess();
+      if (['excluded','deferred'].includes(current.score.queue) || current.candidate.judgments?.specific_design_rights?.proven_conflict) return;
+    }
+  };
+  const tasks = useSynthesis ? [dispatch(SYNTHESIS, synthesisInput(args, localInput))] :
+    local.filter(task => task !== 'factory-inquiry-1688').map(async task => dispatch(task, localInput(task)));
+  tasks.push(compare(facts.missingPatents));
+  if (facts.missing.includes('rights-prescreen')) tasks.push((async () => {
+    await dispatch('rights-prescreen', researchInput('rights-prescreen', args));
+    const current = reassess();
+    if (!['excluded','deferred'].includes(current.score.queue)) await compare(load(null, current).missingPatents);
+  })());
+  const settled = await Promise.allSettled(tasks);
+  const current = reassess();
+  if (['excluded', 'deferred'].includes(current.score.queue) || current.candidate.judgments?.specific_design_rights?.proven_conflict) return {};
+  const failure = settled.find(result => result.status === 'rejected');
+  if (failure) throw failure.reason;
   if (viewGaps.size) return { patent_view_gaps: [...viewGaps] };
-  read = load(null, current);
+  const read = load(null, current);
   if (read.missing.includes('factory-inquiry-1688')) {
     const input = researchInput('factory-inquiry-1688', { ...args, ...current });
     if (resolveFactoryInquiryEligibility(input).eligible) await dispatch('factory-inquiry-1688', input);

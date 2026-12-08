@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
+import { assertNoRawPii, containsSecretToken } from './contracts.mjs';
 import { bindDiscoverySourceReceipts } from './live-assembly.mjs';
 import { containsCompanionQuery } from './discovery.mjs';
 import { resolveChannelMeta } from './discovery-channels.mjs';
@@ -22,6 +23,24 @@ export function readHandoff(value, baseDir, step) {
     });
   }
   return data;
+}
+
+export function readDirectoryCard(root, claim) {
+  for (const key of new Set([claim.reservoir_id, claim.form_id])) {
+    if (!key || basename(key) !== key || key === '.' || key === '..') continue;
+    const directory = resolve(root, 'cards', key);
+    let entry;
+    try {
+      entry = readHandoff('card.json', directory, 'investigate');
+    } catch (error) {
+      if (error.code === 'ENOENT') continue;
+      throw error;
+    }
+    if (containsSecretToken(entry)) throw new Error('单卡清单含有凭据标记，请使用已脱敏的数据。');
+    assertNoRawPii(entry, 'card.json');
+    return { entry, directory };
+  }
+  return null;
 }
 
 function sourceArtifact(store, ref, sources, reader) {

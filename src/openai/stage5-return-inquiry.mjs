@@ -1170,12 +1170,12 @@ export const factoryInquiryTask = defineResponsesTask({
 });
 export const buildFactoryInquiryChecklistRequest = factoryInquiryTask.buildRequest;
 
-export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null) {
+export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null, { synthesis = false } = {}) {
   let eligibility = { eligible: true, generation_mode: 'qualifying_auto', reason: null };
   let expectedFormId = null;
   if (taskInput !== null && taskInput !== undefined) {
     assertPlainObject(taskInput, 'FactoryInquiryChecklist1688 taskInput');
-    eligibility = resolveFactoryInquiryEligibility(taskInput);
+    eligibility = synthesis ? { eligible: true, generation_mode: 'step5_prequalified' } : resolveFactoryInquiryEligibility(taskInput);
     if (!eligibility.eligible) {
       throw new TypeError(eligibility.reason);
     }
@@ -1358,6 +1358,9 @@ export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null
     manual_handoff_note_zh: manualHandoffNoteZh,
     output: {
       ...payload,
+      ...(isV2Payload && synthesis ? { custom_items: payload.custom_items.map(item => ({
+        ...item, question_zh: sanitize1688InquiryCopyZh(item.question_zh),
+      })) } : {}),
       wangwang_questions: questions,
       structured_items: normalizedItems,
       copy_paste_message_zh: canonicalCopyPasteZh,

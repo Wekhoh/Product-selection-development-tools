@@ -52,9 +52,10 @@ export class SelectionRunJournal {
       if (limit > run.target) throw new Error('The batch target has already been reduced.');
       if (run.worker_token && !takeover && !frozen) throw new Error('此批次已有人续办；status 可直读在途动作。');
       this.token = randomUUID();
-      this.db.prepare(`UPDATE selection_runs SET target=?,dispatch_frozen=?,worker_token=?,context_json=COALESCE(context_json,?),
+      this.db.prepare(`UPDATE selection_runs SET target=?,dispatch_frozen=?,worker_token=?,context_json=?,
         status=?,updated_at=? WHERE batch_id=?`)
-        .run(limit, Number(frozen), this.token, JSON.stringify(context), frozen ? 'closing' : 'active', this.store._now(), this.batchId);
+        .run(limit, Number(frozen), this.token, JSON.stringify({ ...JSON.parse(run.context_json ?? '{}'), ...context }),
+          frozen ? 'closing' : 'active', this.store._now(), this.batchId);
       this.run = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(this.batchId);
       return this.run;
     });

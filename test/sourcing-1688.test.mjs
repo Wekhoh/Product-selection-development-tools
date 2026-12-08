@@ -501,7 +501,7 @@ test('Reopening a database with the previous minimum-one constraint corrects onl
       }
       const currentDdl = store.db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'sourcing_quotes_1688'").get().sql;
       const oldDdl = currentDdl.replace(/actual_complete_sets INTEGER NOT NULL[^\n]+/, 'actual_complete_sets INTEGER NOT NULL CHECK(actual_complete_sets >= 1),');
-      store.db.exec(`ALTER TABLE sourcing_quotes_1688 RENAME TO seed_quotes;
+      store.db.exec(`PRAGMA user_version=0; ALTER TABLE sourcing_quotes_1688 RENAME TO seed_quotes;
         ${oldDdl}; INSERT INTO sourcing_quotes_1688 SELECT * FROM seed_quotes; DROP TABLE seed_quotes;`);
     } finally { store.close(); }
     for (let open = 0; open < 2; open++) {

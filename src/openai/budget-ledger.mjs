@@ -7,21 +7,12 @@
  * `.local/state/selection.sqlite` alongside `SelectionStore` or run standalone.
  */
 import { DatabaseSync } from 'node:sqlite';
+import { BUDGET_SCHEMA, closeOwnedSqlite, hasCurrentSchema, isImmutableSqliteUri, markSchemaCurrent, openReadOnlySqlite } from '../sqlite-connection.mjs';
 import { assertSafeStoredValue, sanitizeSafeNote, serializeBatchManifest } from './ledger-privacy.mjs';
 import { batchNeverDispatched } from './idempotent-executor.mjs';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { mkdirSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   assertNoRawPii,
   containsRawEmail,
@@ -343,12 +334,14 @@ export function areSamePhysicalSqliteFile(pathA, pathB) {
 }
 
 function queryMainFileFromDatabaseSync(db) {
-  const rows = db.prepare('PRAGMA database_list').all();
-  const mainRow = rows.find(r => String(r?.name) === 'main');
-  const rawFile = typeof mainRow?.file === 'string' ? mainRow.file.trim() : '';
+  const rawFile = db.location('main');
   if (!rawFile) return '';
   return normalizeFilesystemPathInput(rawFile) ?? rawFile;
 }
+
+// A borrowed connection stays bound to the same physical main database.
+// The policy itself is read again on every open, including after a new pin.
+const mainPathDigests = new WeakMap();
 
 function assertBorrowedPathHint(mainFile, hint) {
   const claimedFile = typeof hint === 'string' ? hint.trim() : '';
@@ -360,60 +353,6 @@ function assertBorrowedPathHint(mainFile, hint) {
   }
 }
 
-function closeOwnedSqlite(db, directory) {
-  try {
-    db?.close();
-  } finally {
-    if (directory) rmSync(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 20 });
-  }
-}
-
-function openReadOnlySqlite(file, { fingerprint = false } = {}) {
-  const walPath = `${file}-wal`;
-  const journalPath = `${file}-journal`;
-  const hasWal = existsSync(walPath);
-  const hasJournal = existsSync(journalPath);
-  const needsSnapshot = hasWal || hasJournal;
-  const mainBytes = needsSnapshot || fingerprint ? readFileSync(file) : null;
-  const walBytes = hasWal ? readFileSync(walPath) : null;
-  const journalBytes = hasJournal ? readFileSync(journalPath) : null;
-
-  let source = null;
-  if (fingerprint) {
-    const fileSha256 = sha256Hex(mainBytes);
-    source = {
-      fileSha256,
-      fileBytes: mainBytes.length,
-      walPresent: hasWal,
-      snapshotSha256: sha256Hex(canonicalJson({
-        main_sha256: fileSha256,
-        wal_sha256: walBytes ? sha256Hex(walBytes) : null,
-        journal_sha256: journalBytes ? sha256Hex(journalBytes) : null,
-      })),
-    };
-  }
-
-  let db;
-  let directory;
-  try {
-    if (needsSnapshot) {
-      // Let SQLite read and recover any sidecars on a private copy of the database.
-      directory = mkdtempSync(join(tmpdir(), 'openai-sqlite-readonly-'));
-      const snapshot = join(directory, 'snapshot.sqlite3');
-      writeFileSync(snapshot, mainBytes, { mode: 0o600 });
-      if (walBytes) writeFileSync(`${snapshot}-wal`, walBytes, { mode: 0o600 });
-      if (journalBytes) writeFileSync(`${snapshot}-journal`, journalBytes, { mode: 0o600 });
-      db = new DatabaseSync(snapshot);
-    } else {
-      db = new DatabaseSync(`${pathToFileURL(file).href}?immutable=1`, { readOnly: true });
-    }
-    db.exec('PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;');
-    return { db, directory, source };
-  } catch (error) {
-    closeOwnedSqlite(db, directory);
-    throw error;
-  }
-}
 
 function assertSha256Hex(hash, label = 'sha256') {
   if (typeof hash !== 'string' || !HEX_SHA256_RE.test(hash)) {
@@ -1550,7 +1489,7 @@ export class OpenAiBudgetLedger {
       }
       this.dbPath = dbOrPath.trim();
       this._ownsDb = true;
-      this.readOnly = Boolean(readOnly);
+      this.readOnly = Boolean(readOnly || isImmutableSqliteUri(this.dbPath));
       if (this.readOnly) {
         this._openReadOnlyLedger();
       } else {
@@ -1564,8 +1503,7 @@ export class OpenAiBudgetLedger {
 
   _openReadOnlyLedger() {
     if (this.dbPath === ':memory:') {
-      this.db = new DatabaseSync(':memory:');
-      this.db.exec('PRAGMA query_only = ON;');
+      this.db = new DatabaseSync(':memory:', { readOnly: true });
       return;
     }
     const file = normalizeFilesystemPathInput(this.dbPath);
@@ -1576,7 +1514,7 @@ export class OpenAiBudgetLedger {
         throw new OpenAiBudgetError(`SQLite path is not a regular file (${displayPath}).`);
       }
       this._mainFile = realpathSync.native(file);
-      const { db, directory } = openReadOnlySqlite(this._mainFile);
+      const { db, directory } = openReadOnlySqlite(this._mainFile, { immutable: isImmutableSqliteUri(this.dbPath) });
       this.db = db;
       this._readOnlyTempDir = directory;
     } catch (error) {
@@ -1600,9 +1538,8 @@ export class OpenAiBudgetLedger {
     }
     const maxAttempts = this.dbPath === ':memory:' ? 1 : 12;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      this.db = new DatabaseSync(this.dbPath);
+      this.db = new DatabaseSync(this.dbPath, { timeout: 5000, enableForeignKeyConstraints: true });
       try {
-        this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
         this._mainFile = queryMainFileFromDatabaseSync(this.db);
         this._assertNoPinnedLegacySourceCollision();
         if (this._mainFile) {
@@ -1624,10 +1561,13 @@ export class OpenAiBudgetLedger {
   }
 
   _initializeSchema() {
+    if (hasCurrentSchema(this.db, BUDGET_SCHEMA)) return;
     this._withImmediateTx(() => {
+      if (hasCurrentSchema(this.db, BUDGET_SCHEMA)) return;
       this.db.exec(OPENAI_LEDGER_TABLES_SQL);
       this._migrateSchema();
       this.db.exec(OPENAI_LEDGER_INDEXES_SQL);
+      markSchemaCurrent(this.db, BUDGET_SCHEMA);
     });
   }
 
@@ -1637,14 +1577,24 @@ export class OpenAiBudgetLedger {
 
   _assertNoPinnedLegacySourceCollision() {
     if (!this._mainFile) return;
-    const columns = this.db.prepare('PRAGMA table_info(openai_budget_policy)').all();
-    if (!columns.some(column => column.name === 'legacy_source_path_sha256')) return;
-    const pathSha256 = sha256Hex(canonicalPathKey(this._mainFile));
-    const collision = this.db.prepare(`
+    // Old and standalone selection databases may predate the policy table or
+    // this binding. Current ledgers need only the actual collision lookup.
+    let pathSha256 = mainPathDigests.get(this.db);
+    if (pathSha256 === undefined) {
+      pathSha256 = sha256Hex(canonicalPathKey(this._mainFile));
+      mainPathDigests.set(this.db, pathSha256);
+    }
+    let collision;
+    try {
+      collision = this.db.prepare(`
       SELECT 1 FROM openai_budget_policy
       WHERE legacy_source_path_sha256 = ?
       LIMIT 1
     `).get(pathSha256);
+    } catch (error) {
+      if (error.errcode === 1 && /^no such (table|column): (openai_budget_policy|legacy_source_path_sha256)$/.test(error.message)) return;
+      throw error;
+    }
     if (collision) {
       throw new OpenAiBudgetError(
         'Writable SQLite target collides with the pinned legacy budget SQLite source.',

@@ -4,7 +4,7 @@ import { reservoirPhysicalIdentity, sameSpecification, specificationSha256 } fro
 import { prepareLiveBatch } from './live-assembly.mjs';
 import { scoreCandidate } from './scoring.mjs';
 import { applyCardReview, dispatchMissingCardStep5, gate4CorrectedOriginals, gate4RecalculationFindings, historicalPhysicalRulings } from './selection-review.mjs';
-import { readHandoff } from './selection-loop-intake.mjs';
+import { readDirectoryCard, readHandoff } from './selection-loop-intake.mjs';
 import { factorySearchState } from './sourcing-factories.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { readSelectionWorkflowLine } from './selection-evidence.mjs';
@@ -255,6 +255,7 @@ function inspectEvidence(entry, claim, context) {
 }
 
 function canEnterStep5(candidate) {
+  if (!candidate.sp_api_calibration?.finalist_calibration_complete) return false;
   if (!candidate.selection_hold) return true;
   const checks = candidate.selection_checks ?? {};
   return candidate.selection_hold === 'pending_evidence' &&
@@ -346,13 +347,16 @@ export function recordSelectionCardStep(store, { batchId, reservoirId, step, fra
 export async function investigate(claim, options, cursor) {
   const { providers, manifest, journal, store, asOfDate } = options;
   const saved = journal.card(claim);
-  const specBaseDir = saved?.source_dir ?? options.specBaseDir;
-  options = { ...options, specBaseDir };
   cursor.stepId = 'investigate';
   const records = manifest.investigations ?? {};
-  const imported = records[claim.reservoir_id] ?? records[claim.form_id] ?? records[claim.synonym_cluster_key] ??
+  const manifestCard = records[claim.reservoir_id] ?? records[claim.form_id] ?? records[claim.synonym_cluster_key] ??
       records[claim.origin_reservoir_id] ?? (claim.origin_reservoir_id &&
         records[store.db.prepare('SELECT synonym_cluster_key FROM reservoir_items WHERE reservoir_id=?').get(claim.origin_reservoir_id)?.synonym_cluster_key]);
+  const localCard = manifestCard == null && options.evidenceDir ?
+    readDirectoryCard(options.evidenceDir, claim) : null;
+  const specBaseDir = saved?.source_dir ?? localCard?.directory ?? options.specBaseDir;
+  const imported = manifestCard ?? localCard?.entry;
+  options = { ...options, specBaseDir };
   const savedEntry = journal.savedEntry(saved);
   let record = savedEntry ?? imported;
   const isOwnerRecheck = claim.recheck_requested === 1 || claim.manual_recheck_requested === 1;
@@ -366,13 +370,14 @@ export async function investigate(claim, options, cursor) {
   }
   const providerContext = { asOfDate, batchId: journal.batchId, reservoirId: claim.reservoir_id,
     lookup: options.lookupFor?.(claim), beforeDispatch: () => journal.beforeDispatch() };
-  const observe = async (action, entry, observed) => {
+  const observe = async (action, entry, observed, usesBrowser = false) => {
     cursor.stepId = action;
     journal.progress(claim, action);
     journal.beforeDispatch();
     if (!providers.observe) throw new Error('等待本步实查原件：' + action);
-    const fragment = readHandoff(await providers.observe({ ...providerContext, claim, action, entry,
-      public_design_patents: observed?.candidate.public_design_patents ?? [] }), specBaseDir, action);
+    const fragment = await options.runObservation(usesBrowser, async () =>
+      readHandoff(await providers.observe({ ...providerContext, claim, action, entry,
+        public_design_patents: observed?.candidate.public_design_patents ?? [] }), specBaseDir, action));
     journal.assertOwner();
     const combined = action === 'next_complete_factory' ? mergeNextFactory(entry, fragment) : mergeCardObservation(entry, fragment);
     if (entry && canonicalJson(combined) === canonicalJson(entry)) throw new Error('本次实查未提供新的原始回执。');
@@ -386,7 +391,8 @@ export async function investigate(claim, options, cursor) {
     }
     journal.beforeDispatch();
     if (providers.observe) record = await observe('investigate', null);
-    else if (providers.investigate) record = await providers.investigate(claim, providerContext);
+    else if (providers.investigate) record = await options.runObservation(false, async () =>
+      readHandoff(await providers.investigate(claim, providerContext), specBaseDir, cursor.stepId));
   }
   const handoff = readHandoff(record, specBaseDir, cursor.stepId);
   const specs = Array.isArray(handoff) ? handoff : handoff.specifications;
@@ -433,7 +439,8 @@ export async function investigate(claim, options, cursor) {
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
   let next;
   while ((next = nextMarketObservation(observed)) != null) {
-    observed = inspectEvidence(await observe(next, observed.entry, observed), claim, options);
+    const usesBrowser = !['main_entry', 'pagination', 'visual_peers', 'price_band'].includes(next);
+    observed = inspectEvidence(await observe(next, observed.entry, observed, usesBrowser), claim, options);
   }
   const followups = [...(observed.entry.followup_factories ?? manifest.followup_factories?.[formId] ?? [])];
   while (needsNextFactory(observed)) {
@@ -441,8 +448,10 @@ export async function investigate(claim, options, cursor) {
     journal.progress(claim, cursor.stepId, { entry: observed.entry, sourceDir: specBaseDir });
     journal.beforeDispatch();
     const addition = providers.nextFactory
-      ? await providers.nextFactory({ ...providerContext, claim, form, entry: observed.entry, factories: observed.factories })
-      : providers.observe ? await observe(cursor.stepId, observed.entry) : followups.shift();
+      ? await options.runObservation(true, async () => readHandoff(await providers.nextFactory({
+        ...providerContext, claim, form, entry: observed.entry, factories: observed.factories,
+      }), specBaseDir, cursor.stepId))
+      : providers.observe ? await observe(cursor.stepId, observed.entry, observed, true) : followups.shift();
     if (!addition) throw new Error('等待下一家齐套源头厂的完整报价或已核实的穷尽回执。');
     journal.assertOwner();
     const received = readHandoff(addition, specBaseDir, cursor.stepId);
@@ -470,20 +479,17 @@ export async function investigate(claim, options, cursor) {
   if (needsCalibration) {
     cursor.stepId = 'sp_api_finalist';
     journal.progress(claim, cursor.stepId, { sourced: true });
-    if (providers.calibrate || providers.observe) {
-      journal.beforeDispatch();
-      const additional = providers.calibrate
-        ? await providers.calibrate({ ...providerContext, claim, form, entry: observed.entry })
-        : await observe(cursor.stepId, observed.entry);
+    await options.runObservation(false, async () => {
+      const context = { ...providerContext, claim, form, entry: observed.entry };
+      const additional = providers.calibrate ? await providers.calibrate(context) :
+        await providers.observe?.({ ...context, action: cursor.stepId, public_design_patents: observed.candidate.public_design_patents ?? [] });
       journal.assertOwner();
       if (additional) {
         observed = inspectEvidence(mergeCardObservation(observed.entry, readHandoff(additional, specBaseDir, cursor.stepId)), claim, options);
         journal.progress(claim, 'adjudicate', { entry: observed.entry, sourceDir: specBaseDir });
       }
-    }
-    if (!observed.candidate.sp_api_calibration?.finalist_calibration_complete) throw Object.assign(new Error('终审缺同款只读 SP-API 包规、费率或可售限制回执。'), {
-      code: 'SP_API_UNAVAILABLE_PAUSED',
-      surface_id: 'sp_api',
+      if (!observed.candidate.sp_api_calibration?.finalist_calibration_complete) throw Object.assign(
+        new Error('终审缺同款只读 SP-API 包规、费率或可售限制回执。'), { code: 'SP_API_UNAVAILABLE_PAUSED', surface_id: 'sp_api' });
     });
     if (needsNextFactory(observed)) {
       journal.progress(claim, 'next_complete_factory', { entry: observed.entry, sourceDir: specBaseDir, sourced: false });
