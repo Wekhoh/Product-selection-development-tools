@@ -5,6 +5,7 @@ import { prepareLiveBatch } from './live-assembly.mjs';
 import { scoreCandidate } from './scoring.mjs';
 import { applyCardReview, dispatchMissingCardStep5, gate4CorrectedOriginals, gate4RecalculationFindings, historicalPhysicalRulings } from './selection-review.mjs';
 import { readDirectoryCard, readHandoff } from './selection-loop-intake.mjs';
+import { rebaseCardEvidence } from './selection-artifacts.mjs';
 import { factorySearchState } from './sourcing-factories.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { readSelectionWorkflowLine } from './selection-evidence.mjs';
@@ -15,7 +16,7 @@ import { cardEconomicsSha256 } from './card-review-packet.mjs';
 export function mergeCardObservation(entry, incoming, { replaceLeafRanking = false } = {}) {
   if (!entry) return incoming;
   const next = { ...entry, ...incoming };
-  for (const key of ['selection_evidence','demand_pages','step5_receipts']) {
+  for (const key of ['selection_evidence','demand_pages','step5_receipts','raw_receipt_dirs']) {
     if (incoming[key] && typeof incoming[key] === 'object') next[key] = { ...entry[key], ...incoming[key] };
   }
   const collections = ['raw_receipt_files', 'discovery_source_receipts', 'quotes_1688'];
@@ -151,13 +152,23 @@ function validateClaimEntry(entry, claim) {
 }
 
 function decidedForm(entry, claim, { store, journal, asOfDate }, saved) {
-  const { formId, links } = validateClaimEntry(entry, claim);
+  const { formId, links } = validateClaimEntry(entry ?? { id: claim.form_id }, claim);
   const form = store.getCandidateForm(formId);
-  if (!form || (entry.force_form_update && entry.form && specificationSha256(entry.form) !== form.spec_sha256)) return null;
-  if (entry.form?.spec_sha256 && !sameSpecification(form, entry.form.spec_version, entry.form.spec_sha256)) return null;
+  if (!form || (entry?.force_form_update && entry.form && specificationSha256(entry.form) !== form.spec_sha256)) return null;
+  if (entry?.form?.spec_sha256 && !sameSpecification(form, entry.form.spec_version, entry.form.spec_sha256)) return null;
+  if (links.some(hit => hit.proposed_spec_version != null && hit.proposed_spec_version !== form.spec_version)) {
+    throw new Error('实查规格版本与入池线索不符。');
+  }
+  if (entry) {
+    const cardDay = journal.observationWindow().cardAsOfDate(entry, asOfDate);
+    if (!journal.bindFirstForm(claim, form, cardDay)) {
+      claim.card_as_of_date = cardDay;
+      return form;
+    }
+  }
   const owner = store.getCalibrationTrackingForForm(formId, form.spec_version);
   const reserved = ['keep', 'sample_check'].includes(owner?.owner_decision) || owner?.owner_decision_source === 'script_demo_excluded';
-  if (!reserved && !journal.hasEarlierClaim(claim, form)) {
+  if (!reserved) {
     if (claim.recheck_requested) return null;
     const presented = store.db.prepare(`SELECT 1 FROM candidate_presentations
       WHERE form_id=? AND spec_version=? AND delivery_kind='report_verified'`).get(formId, form.spec_version);
@@ -172,10 +183,6 @@ function decidedForm(entry, claim, { store, journal, asOfDate }, saved) {
     if (!presented && !sealed && !priorDecision && owner?.owner_decision_source !== 'owner_confirmed' &&
         owner?.system_verdict !== 'private_mold_reserved' && !store.reservoir.isProductPermanentlyExcluded(formId)) return null;
   }
-  if (links.some(hit => hit.proposed_spec_version != null && hit.proposed_spec_version !== form.spec_version)) {
-    throw new Error('实查规格版本与入池线索不符。');
-  }
-  journal.bindForm(claim, form, journal.observationWindow().cardAsOfDate(entry, asOfDate));
   return form;
 }
 
@@ -318,6 +325,7 @@ export function recordSelectionCardStep(store, { batchId, reservoirId, step, fra
     if (step !== expected) throw new Error('当前唯一下一步为 ' + expected);
     const context = JSON.parse(run.context_json);
     const specBaseDir = card?.source_dir ?? sourceDir;
+    fragment = rebaseCardEvidence(fragment, sourceDir, specBaseDir);
     const options = { store, journal, profile: context.profile, batchId, asOfDate: run.as_of_date, dbPath: store.dbPath,
       specBaseDir, manifest: {}, receiptStoreDir: context.receiptStoreDir, testHooks, enrichBatchFn };
     let entry = journal.savedEntry(card);
@@ -354,19 +362,20 @@ export async function investigate(claim, options, cursor) {
         records[store.db.prepare('SELECT synonym_cluster_key FROM reservoir_items WHERE reservoir_id=?').get(claim.origin_reservoir_id)?.synonym_cluster_key]);
   const localCard = manifestCard == null && options.evidenceDir ?
     readDirectoryCard(options.evidenceDir, claim) : null;
-  const specBaseDir = saved?.source_dir ?? localCard?.directory ?? options.specBaseDir;
   const imported = manifestCard ?? localCard?.entry;
-  options = { ...options, specBaseDir };
   const savedEntry = journal.savedEntry(saved);
   let record = savedEntry ?? imported;
   const isOwnerRecheck = claim.recheck_requested === 1 || claim.manual_recheck_requested === 1;
+  const importedDir = localCard?.directory ?? options.specBaseDir;
+  const specBaseDir = (isOwnerRecheck && imported ? importedDir : saved?.source_dir) ?? importedDir;
+  options = { ...options, specBaseDir };
   if (savedEntry && imported && (isOwnerRecheck || (!savedEntry.gate4_history?.length && saved.next_action !== 'next_complete_factory'))) {
-    const source = readHandoff(imported, specBaseDir, 'investigate');
+    const source = readHandoff(imported, importedDir, 'investigate');
     const forms = Array.isArray(source) ? source : source.specifications;
     const supplement = forms ? forms.find(entry => entry.form?.form_id === claim.form_id) : source;
     // An owner-named recheck supplies a replacement evidence set for this version.
     // Ordinary replay can fill gaps in the stored record while preserving observations already made.
-    if (supplement) record = isOwnerRecheck ? supplement : mergeCardObservation(supplement, savedEntry);
+    if (supplement) record = isOwnerRecheck ? supplement : mergeCardObservation(rebaseCardEvidence(supplement, importedDir, specBaseDir), savedEntry);
   }
   const providerContext = { asOfDate, batchId: journal.batchId, reservoirId: claim.reservoir_id,
     lookup: options.lookupFor?.(claim), beforeDispatch: () => journal.beforeDispatch() };
@@ -386,7 +395,7 @@ export async function investigate(claim, options, cursor) {
   };
   if (!record) {
     if (claim.form_id) {
-      const decided = decidedForm({ id: claim.form_id, card_as_of_date: claim.card_as_of_date }, claim, options, saved);
+      const decided = decidedForm(null, claim, options, saved);
       if (decided) return { claim, form: decided, duplicate: true };
     }
     journal.beforeDispatch();

@@ -171,8 +171,9 @@ export async function runSelectionAgentLoop({
         }
         if (exhausted || atMaxWaves) { stop = exhausted ? 'sources_exhausted' : 'max_waves'; break; }
         cursor = { stepId: 'reservoir', waveId: null, claim: null };
-        await runStage(apiPool, cursor, () => refillReservoir({ store, manifest, providers, journal, cursor,
-          specBaseDir, day: asOfDate, providerLookup: options.lookupFor?.() }));
+        await refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day: asOfDate,
+          providerLookup: options.lookupFor?.(),
+          runProvider: (provider, work) => runStage(provider === '1688_browser' ? browser1688Pool : apiPool, cursor, work) });
         continue;
       }
       cursor = { claim, stepId: 'investigate', waveId: null };

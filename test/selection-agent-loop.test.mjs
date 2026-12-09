@@ -67,6 +67,70 @@ test('the CLI lazily loads form and reservoir card directories and resumes a sep
   });
 });
 
+test('resume resolves a supplemental receipt beside its new card manifest and retains the old market originals', async () => {
+  await withTempDirAsync('two-evidence-dirs-', async dir => {
+    const dbPath = join(dir, 'selection.sqlite');
+    const store = openSelectionStore(dbPath);
+    try {
+      const id = 'supplemented';
+      const oldDir = join(dir, 'original', 'cards', id);
+      const newDir = join(dir, 'supplement', 'cards', id);
+      for (const path of [oldDir, newDir]) mkdirSync(path, { recursive: true });
+      const entry = await completedInvestigation(store, oldDir, id);
+      const rights = entry.step5_receipts['rights-prescreen'];
+      delete entry.step5_receipts['rights-prescreen'];
+      writeFileSync(join(oldDir, 'card.json'), JSON.stringify(entry));
+      storeLead(store, id);
+      const cli = ['--db', dbPath, '--batch-id', id];
+      const hooks = { allowTestDoubleReceipt: true, codexReceiptDir: oldDir };
+      const start = await runCliMem(['selection-agent-loop', ...cli, '--as-of', day, '--limit', '1', '--max-waves', '0',
+        '--report-dir', join(dir, 'report'), '--evidence-dir', join(dir, 'original')], hooks);
+      assert.equal(JSON.parse(start.stdout).checkpoint.step_id, 'Step5');
+      writeFileSync(join(newDir, 'rights.json'), JSON.stringify(rights.receipt));
+      writeFileSync(join(oldDir, 'rights.json'), 'null');
+      writeFileSync(join(newDir, 'card.json'), JSON.stringify({ step5_receipts: { 'rights-prescreen': {
+        input: rights.input, receipt_file: 'rights.json', receipt_sha256: rights.receipt_sha256,
+      } } }));
+      const finish = await runCliMem(['resume', ...cli, '--run', '--evidence-dir', join(dir, 'supplement')], hooks);
+      assert.equal(JSON.parse(finish.stdout).status, 'complete', finish.stdout);
+    } finally { store.close(); }
+  });
+});
+
+test('the first alias to bind a specification owns Step 5 in either claim order', async () => {
+  await withTempDirAsync('asynchronous-alias-', async dir => {
+    for (const winningSequence of [1, 2]) {
+      const store = openSelectionStore(':memory:');
+      try {
+        const id = 'common-spec';
+        const entry = investigation(store, dir, id);
+        for (const alias of ['alias-one', 'alias-two']) storeLead(store, alias);
+        const inAudit = Promise.withResolvers();
+        const calls = [];
+        const run = await runSelectionAgentLoop({ store, batchId: 'aliases', asOfDate: day, limit: 2, maxWaves: 0,
+          profile: loadR59Profile(), reportDir: join(dir, 'out-' + winningSequence), specBaseDir: dir, receiptStoreDir: dir,
+          testHooks: { allowTestDoubleReceipt: true }, providers: {
+            async investigate(claim) {
+              if (claim.claim_sequence !== winningSequence) await inAudit.promise;
+              return entry;
+            },
+            async step5({ claim, form }) {
+              calls.push(claim.claim_sequence);
+              inAudit.resolve();
+              await new Promise(resolve => setImmediate(resolve));
+              return deepReceipts(form);
+            },
+            review: ({ form, candidate }) => reviewed(form, dir, 'B0SYNPEER1', 'included', { candidate }),
+          } });
+        assert.deepEqual(calls, [winningSequence]);
+        assert.equal(run.selection_ledger.delivered, 1);
+        const duplicate = store.db.prepare("SELECT decision_json FROM selection_run_cards WHERE disposition='already_decided'").get();
+        assert.deepEqual(JSON.parse(duplicate.decision_json), { duplicate: true });
+      } finally { store.close(); }
+    }
+  });
+});
+
 test('in-flight cards reserve delivery slots and a pending result releases one for the next wave immediately', async () => {
   await withTempDirAsync('wave-reservation-', async dir => {
     const store = openSelectionStore();
@@ -2199,9 +2263,11 @@ test('rechecking a card held on patent view_gaps re-enters Step5 with new factor
                 disclaimer_zh: '仅供选品初筛参考，不构成正式法律不侵权意见（非 FTO）。',
               });
             }
-            if (task === 'card-qualitative-synthesis') {
-              refreshed = input.market_evidence;
-              return taskLine(task, input, synthesisOutput(input));
+            if (task === 'review-judge') {
+              refreshed = { ...refreshed, ...input.candidate_spec };
+              return taskLine(task, input, { schema_version: 1, contract: 'PainPointAndRubricJudge', item_id: input.item_id,
+                status: 'supported', support_level: 'strong', route: input.item_id === 'supported_opportunity' ? 'stable_demand' : null,
+                reason: 'New source confirms this assessment.', evidence_refs: [input.evidence_refs[0]], counter_evidence: [], review_citations: [] });
             }
             if (task === 'rights-prescreen') {
               pass2RightsCalls += 1;

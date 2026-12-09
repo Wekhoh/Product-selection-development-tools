@@ -132,6 +132,7 @@ export class SelectionRunJournal {
     };
     this.store.runInTransaction(() => {
       if (this.token) this.assertOwner();
+      if (duplicate) this.bindForm(claim, form, claim.card_as_of_date);
       const decision = serializeCardArtifact(this.db, publishedCard);
       this.progress(claim, 'sealed', result.reviewCheckpoint ?? result.checkpoint);
       if (result.reviewCheckpoint) {
@@ -228,10 +229,18 @@ export class SelectionRunJournal {
       .all(this.batchId);
   }
 
-  hasEarlierClaim(claim, form) {
-    return Boolean(this.db.prepare(`SELECT 1 FROM reservoir_items
-      WHERE claim_batch_id=? AND form_id=? AND target_spec_version=? AND COALESCE(claim_sequence, 0) < ? LIMIT 1`)
-      .get(this.batchId, form.form_id, form.spec_version, claim.claim_sequence ?? 0));
+  bindFirstForm(claim, form, cardDay) {
+    return this.store.runInTransaction(() => {
+      if (this.token) this.assertOwner();
+      const owner = this.db.prepare(`SELECT 1 FROM reservoir_items r JOIN selection_run_cards c
+        ON c.batch_id=r.claim_batch_id AND c.reservoir_id=r.reservoir_id
+        WHERE c.batch_id=? AND r.form_id=? AND r.target_spec_version=? AND r.inspected_spec_sha256=?
+          AND r.reservoir_id<>? AND c.disposition IS NOT 'already_decided' LIMIT 1`)
+        .get(this.batchId, form.form_id, form.spec_version, form.spec_sha256, claim.reservoir_id);
+      if (owner) return false;
+      this.bindForm(claim, form, cardDay);
+      return true;
+    });
   }
 
   bindForm(claim, form, cardAsOfDate) {

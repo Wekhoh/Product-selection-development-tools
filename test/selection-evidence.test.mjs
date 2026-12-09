@@ -18,7 +18,7 @@ import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { extractKeepaFactsByAsinFromPayloads, readSelectionWorkflowLine, readSelectionEvidence } from '../src/selection-evidence.mjs';
 import { CanonicalEvidenceReader } from '../src/canonical-evidence-reader.mjs';
-import { resolveWorkflowImages, serializeCardArtifact } from '../src/selection-artifacts.mjs';
+import { rebaseCardEvidence, resolveWorkflowImages, serializeCardArtifact } from '../src/selection-artifacts.mjs';
 import { designPatentScope } from '../src/design-patent-scope.mjs';
 import { mergeCardObservation } from '../src/selection-loop-investigation.mjs';
 import { validateSifCall } from '../src/provider-guards.mjs';
@@ -222,6 +222,26 @@ test('card-scoped original and image handles retain their byte identity across a
     [TINY_PNG_DATA_URI, TINY_PNG_DATA_URI]);
 });
 
+test('ASIN-keyed photo and Keepa dictionaries resolve files and SQLite references with their original MIME and hash', t => {
+  const { dir, store } = trial(t);
+  const bytes = Buffer.from(TINY_PNG_DATA_URI.split(',')[1], 'base64');
+  writeFileSync(join(dir, 'peer.png'), bytes);
+  const stored = JSON.parse(serializeCardArtifact(store.db, TINY_PNG_DATA_URI));
+  const file = { file: 'peer.png', sha256: sha256Hex(bytes) };
+  const resolve = input => resolveWorkflowImages(input, dir, { db: store.db });
+  assert.deepEqual(resolve({ peer_images: { B0SYNPEER1: file }, keepa_images: { B0SYNPEER1: stored } }),
+    { peer_images: { B0SYNPEER1: TINY_PNG_DATA_URI }, keepa_images: { B0SYNPEER1: TINY_PNG_DATA_URI } });
+  assert.throws(() => resolve({ peer_images: { B0SYNPEER1: { ...file, sha256: '0'.repeat(64) } } }), /SHA-256 mismatch/);
+  assert.throws(() => resolve({ keepa_images: { B0SYNPEER1: { ...stored, data_uri_prefix: 'data:image/jpeg;base64,' } } }), /MIME mismatch/);
+});
+
+test('a SQLite-backed contact sheet verifies in the peer cohort', async t => {
+  const { entry, store, run } = trial(t);
+  const sheet = entry.selection_evidence.stage1_sheets[0];
+  sheet.sheet_images = JSON.parse(serializeCardArtifact(store.db, sheet.sheet_images));
+  assert.equal((await run()).batch.candidates[0].selection_checks.visual_peers, true);
+});
+
 function trial(t, items, excluded = [], referencePrice = template.screening.reference_price_usd.value) {
   const dir = mkdtempSync(join(tmpdir(), 'selection-receipts-'));
   const store = openSelectionStore(':memory:');
@@ -357,6 +377,23 @@ test('native exact CPC volume follows the specified month and its bound keyword 
   const unmatched = (await run()).batch.candidates[0].bids.entries;
   assert.deepEqual(unmatched.map(row => row.query), terms.map(row => row.query));
   assert.ok(unmatched.every(row => row.volume == null && row.sellersprite == null));
+});
+
+test('a relocated manifest still binds source filenames inside signed bid and rubric receipts', t => {
+  const { entry, savedForm, dir, store } = trial(t);
+  const workingDir = join(dir, 'saved');
+  mkdirSync(workingDir);
+  const assemble = (card, directory) => prepareLiveBatch({ store, profile, specBaseDir: directory, deferReview: true,
+    spec: { as_of_date: '2026-11-28', candidates: [card] } }).boundBatch.candidates[0];
+  const original = assemble(entry, dir);
+  const moved = rebaseCardEvidence(entry, dir, workingDir);
+  const rebuilt = assemble(moved, workingDir);
+  assert.deepEqual(rebuilt.bids.entries.map(row => row.volume), original.bids.entries.map(row => row.volume));
+  assert.equal(rebuilt.id, savedForm.form_id);
+  for (const item of ['supported_opportunity', 'purchase_entry_match']) {
+    assert.ok(original.judgments[item].anchor != null);
+    assert.equal(rebuilt.judgments[item].anchor, original.judgments[item].anchor);
+  }
 });
 
 test('a patent’s latest verified status survives receipt permutation at prescreen and scope', t => {

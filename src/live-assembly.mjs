@@ -141,7 +141,7 @@ function resolveFactoryPackage(quote, findings, physicalSpec) {
     const val = findings?.[key] ?? quote[key] ?? quote.pkg?.[key] ?? quote.pkg_cm?.[key];
     return finite(val) && val > 0 ? val : null;
   };
-  const barePkg = quote.bare_product_pkg ?? quote.pkg?.bare_product_pkg ?? quote.pkg_cm?.bare_product_pkg ?? null;
+  const barePkg = findings?.bare_product_pkg ?? quote.bare_product_pkg ?? quote.pkg?.bare_product_pkg ?? quote.pkg_cm?.bare_product_pkg ?? null;
   const bareL = pickPosMm('bare_product_length_mm') ?? barePkg?.length_mm;
   const bareW = pickPosMm('bare_product_width_mm') ?? barePkg?.width_mm;
   const bareH = pickPosMm('bare_product_height_mm') ?? barePkg?.height_mm;
@@ -157,13 +157,12 @@ function resolveFactoryPackage(quote, findings, physicalSpec) {
   };
   const completeMeasurement = hasSides && weightGrams != null;
   const input = completeMeasurement ? measured : quote.pkg ?? quote.pkg_cm;
-  if (!input) return { pkg: null, pkg_confirmed_by_factory: false };
-  const { pkg, pkg_cm } = normalizePackageImperialAndMetric(input);
-  let enrichedPkg = { ...pkg, ...bareExtras };
-  const bareMm = [bareL, bareW, bareH];
+  const { pkg, pkg_cm } = input ? normalizePackageImperialAndMetric(input) : {};
+  let enrichedPkg = pkg ? { ...pkg, ...bareExtras } : null;
+  const bareMm = [bareL, bareW, bareH].filter(mm => finite(mm) && mm > 0).sort((a, b) => b - a);
   const rigid = normalizedTrimFeasibility === 'infeasible_rigid_flush' || physicalSpec?.structure === 'rigid';
-  if (rigid && bareMm.every(mm => finite(mm) && mm > 0)) {
-    if (!completeMeasurement && (hasSides || weightGrams != null)) {
+  if (rigid && bareMm.length && (hasSides || pkg)) {
+    if (pkg && !completeMeasurement && (hasSides || weightGrams != null)) {
       enrichedPkg = { ...normalizePackageImperialAndMetric({ ...pkg_cm, ...measured }).pkg, ...bareExtras };
     }
     const descending = (a, b) => b - a;
@@ -171,13 +170,14 @@ function resolveFactoryPackage(quote, findings, physicalSpec) {
       : ['length', 'width', 'height'].map(axis => input[axis + '_cm'] != null ? input[axis + '_cm'] * 10 : pkg[axis + '_in'] * 25.4);
     reportedMm.sort(descending);
     const clearance = bareExtras.min_box_wall_clearance_mm ?? 0;
-    const outerMm = bareMm.sort(descending).map((mm, i) => Math.max(mm + clearance, reportedMm[i]));
+    const outerMm = reportedMm.map((mm, i) => i < bareMm.length ? Math.max(mm, bareMm[i] + clearance) : mm);
     if (outerMm.some((mm, i) => mm > reportedMm[i])) {
       const [length_in, width_in, height_in] = outerMm.map(mm => mm / 25.4);
-      return { pkg: { ...enrichedPkg, length_in, width_in, height_in },
+      return { pkg: enrichedPkg && { ...enrichedPkg, length_in, width_in, height_in },
         pkg_confirmed_by_factory: false, package_clamped_to_bare_envelope: true, outer_dimensions_mm: outerMm };
     }
   }
+  if (!pkg) return { pkg: null, pkg_confirmed_by_factory: false };
   if (completeMeasurement) return { pkg: enrichedPkg, pkg_confirmed_by_factory: true };
   if (quote.pkg_confirmed_by_factory !== true) return { pkg: enrichedPkg, pkg_confirmed_by_factory: false };
   const confirmed = normalizePackageImperialAndMetric({ ...pkg_cm, ...measured }).pkg;
@@ -314,6 +314,10 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   }
   const actualCompleteSets = ['verified', 'superseded_uncompetitive'].includes(quoteStatus)
     ? Math.min(orderUnits, rawQuote.actual_complete_sets ?? orderUnits) : 0;
+  // The observed net weight applies to the selected checkout SKU. A mixed-SKU kit needs a weight for each line.
+  const unitsPerSet = skuLines.length === 1 ? skuLines[0].qty_per_saleable_set : null;
+  const hasNetWeight = actualCompleteSets > 0 && visDims?.pkg_weight_g == null && visDims?.package_weight_g == null &&
+    finite(visDims?.unit_weight_g) && visDims.unit_weight_g > 0 && Number.isSafeInteger(unitsPerSet) && unitsPerSet > 0;
 
   // M6 #10: Never invent a 30-day expiry date; keep expires_at strictly null unless supplier explicitly stated one.
   const expiresAt = rawQuote.supplier_stated_expiry === true && nonemptyStr(rawQuote.expires_at)
@@ -350,6 +354,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     sensitive_freebie_flags: resolvedFreebieFlags,
     ...(vis ? { vision_inspection: vis, vision_receipt_sha256: inspection.receipt_sha256 } : {}),
     ...resolveFactoryPackage(rawQuote, vis?.dimension_weight_findings, physicalSpec),
+    ...(hasNetWeight ? { bare_product_set_weight_g: visDims.unit_weight_g * unitsPerSet } : {}),
     fx_cny_per_usd: rawQuote.fx_cny_per_usd,
     pack_multiple: rawQuote.pack_multiple ?? 1,
     moq_sets: rawQuote.moq_sets ?? orderUnits,
@@ -1026,7 +1031,7 @@ export function prepareLiveBatch({
     deriveSelectionReference(cand, proof, proof.target_child_asin);
     proof.categoryReturn = categoryReturnForLeaf(proof.leafPath, payloads);
     proof.observedReturn = proof.categoryReturn?.value ?? null;
-    bindMarketFacts(cand, proof, payloads, { form: savedForm, baseDir: specBaseDir, profile });
+    bindMarketFacts(cand, proof, payloads, { form: savedForm, baseDir: specBaseDir, rawReceiptDirs: entry.raw_receipt_dirs });
     delete cand.newcomer_cohort;
     if (cand.metrics) delete cand.metrics.low_return_preference;
     const declaredSeasonality = entry.product_seasonality ?? cand.product_seasonality ?? cand.seasonality;

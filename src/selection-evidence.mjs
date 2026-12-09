@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
-import { resolveWorkflowImages } from './selection-artifacts.mjs';
+import { rebaseCardEvidence, resolveWorkflowImages } from './selection-artifacts.mjs';
 import { dirname, resolve } from 'node:path';
 import { comparablePageObservation, comparableSearchAt, monthlySales } from './comparable-demand.mjs';
 import { resolveTargetChildSalesObservation, validEvidenceDate, toUsSiteCalendarDate, calendarDayDiff, isWrittenReviewRow,
@@ -8,6 +8,7 @@ import { resolveTargetChildSalesObservation, validEvidenceDate, toUsSiteCalendar
 import { latestPublicDesignGrants, patentObservationDay } from './design-patent-scope.mjs';
 import { verifyReviewVariantOwnership } from './provider-guards.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { packageWithBareWeightFloor } from './evergreen-scenario.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
 import { resolveFulfillment, resolveListingNetPrice, searchListingPackage, splitSearchPageSubForms } from './price-band.mjs';
 import { collectCatalogItemNodes, extractSpApiPeerPackagesFromRawPayloads } from './adapters/sp-api.mjs';
@@ -422,11 +423,11 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
   return { input, result: parsed, receipt_sha256: outputSha, model };
 }
 
-export function boundContactSheets(packet, input, listings, receipt, baseDir, { allowMetadata = false, evidenceReader = new CanonicalEvidenceReader(baseDir) } = {}) {
+export function boundContactSheets(packet, input, listings, receipt, baseDir, { db, allowMetadata = false, evidenceReader = new CanonicalEvidenceReader(baseDir) } = {}) {
   if (!verifiedWorkflowReceipt(packet, receipt, baseDir, evidenceReader)) return false;
   const images = packet.sheet_files?.map(file =>
     'data:image/png;base64,' + readFileSync(resolve(baseDir, file)).toString('base64')) ??
-    resolveWorkflowImages({ sheet_images: packet.sheet_images }, baseDir).sheet_images ?? [];
+    resolveWorkflowImages({ sheet_images: packet.sheet_images }, baseDir, { db }).sheet_images ?? [];
   if (!Array.isArray(images) || (!images.length && !allowMetadata) ||
       (images.length && images.length !== Math.ceil(listings.length / MAX_CONTACT_SHEET_TILES))) return false;
   const candidates = listings.map((row, i) => ({ ...row, candidate_id: row.candidate_id ?? row.asin ?? row.id,
@@ -490,7 +491,7 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
     if (!Array.isArray(listings) || !listings.length || !Array.isArray(results) ||
         results.length !== listings.length || !matchesForm(input, form) ||
         receipt.status !== 'ready' || receipt.content_status !== 'usable' ||
-        !boundContactSheets(packet, input, listings, receipt, baseDir, { evidenceReader })) {
+        !boundContactSheets(packet, input, listings, receipt, baseDir, { evidenceReader, db: receiptLedger?.db })) {
       complete = false;
       continue;
     }
@@ -584,9 +585,12 @@ function extractDataNoticeDate(raw, rawMeta = null) {
 function selectedBids(line, entry, payloads, baseDir, { window = null, ledger = null } = {}) {
   if (!line) return null;
   const { main_entries, long_tail_opportunistic_terms, evidence_refs, ...scope } = line.result;
+  const refDir = resolve(baseDir, entry.selection_evidence.main_purchase_entry.receipt_ref_dir ?? '.');
+  const boundOriginals = new Set();
   const observed = line.input.reverse_receipts.flatMap(source => {
     const bound = payloads.find(record => [record.canonicalSha, record.rawFileSha].includes(source.receipt_ref) ||
-      resolveReceiptFile(baseDir, record.source_id) === resolveReceiptFile(baseDir, source.receipt_ref));
+      resolveReceiptFile(baseDir, record.source_id) === resolveReceiptFile(refDir, source.receipt_ref));
+    if (bound) boundOriginals.add(bound);
     const raw = bound?.body;
     const rawMeta = isPlainObject(raw?.data) ? raw.data : raw;
     const rawItems = Array.isArray(raw?.items) ? raw.items : (Array.isArray(rawMeta?.items) ? rawMeta.items : null);
@@ -631,10 +635,10 @@ function selectedBids(line, entry, payloads, baseDir, { window = null, ledger = 
   });
 
   const mainTermByKey = new Map(main_entries.map(term => [normalizeQueryKey(term), term]));
-  const boundReverseRefs = new Set(line.input.reverse_receipts.map(source => source.receipt_ref));
   const extraEvidenceRefs = [];
-  for (const { source_id, payload, body = unwrapMcpEnvelope(payload), canonicalSha, rawFileSha, bodySha } of payloads) {
-    if (boundReverseRefs.has(source_id) || boundReverseRefs.has(canonicalSha) || boundReverseRefs.has(rawFileSha)) continue;
+  for (const record of payloads) {
+    if (boundOriginals.has(record)) continue;
+    const { source_id, payload, body = unwrapMcpEnvelope(payload), canonicalSha, rawFileSha, bodySha } = record;
     const bodyMeta = isPlainObject(body?.data) ? body.data : body;
     const assessments = Array.isArray(body?.assessments) ? body.assessments
       : (Array.isArray(bodyMeta?.assessments) ? bodyMeta.assessments : null);
@@ -1558,7 +1562,9 @@ export function selectionScenarioInputs(recipe, candidate, proof, quotes) {
     }
   }
   const factoryPackage = quote?.pkg_confirmed_by_factory === true ? quote.pkg : null;
-  const pkg = factoryPackage ?? proof.catalogPackage ?? proof.matchedPeerPackage;
+  const fallback = proof.catalogPackage ?? proof.matchedPeerPackage;
+  const withWeightFloor = box => packageWithBareWeightFloor(box, quote?.bare_product_set_weight_g);
+  const pkg = factoryPackage ?? withWeightFloor(fallback);
   const packageSource = factoryPackage ? 'factory_quote' : proof.catalogPackage ? 'sp_api_catalog' : 'matched_peer_median';
   const woodMag = resolveQuoteWoodOrMagnetic(proof, quote);
   const rateFlags = resolveQuoteRateCardFlags(proof, quote);
@@ -1575,6 +1581,7 @@ export function selectionScenarioInputs(recipe, candidate, proof, quotes) {
     ...cleanRecipe,
     ...peerOffer,
     ...bareTrimExtras,
+    ...(!factoryPackage && pkg !== fallback ? { bare_product_set_weight_g: quote.bare_product_set_weight_g } : {}),
     ...(isCliffBreakpoint ? { is_fee_cliff_breakpoint: true } : {}),
     is_wood_or_magnetic: cleanRecipe.is_wood_or_magnetic ?? woodMag.isWoodOrMagnetic,
     wood_or_magnet_status: woodMag.status,
@@ -1590,13 +1597,18 @@ export function selectionScenarioInputs(recipe, candidate, proof, quotes) {
   if (inputs.pkg && finite(inputs.price_usd) && finite(inputs.goods_cny_per_unit) && finite(inputs.fx_cny_per_usd)) {
     if (!quote?.package_clamped_to_bare_envelope) return [inputs];
     // Price each package at this offer. Size-tier changes affect more than just the outbound fee.
-    const alternatives = [inputs, { ...inputs, id: inputs.id + '-bare-envelope', pkg: quote.pkg,
+    let envelope = withWeightFloor(quote.pkg);
+    if (!envelope) {
+      const [length_in, width_in, height_in] = quote.outer_dimensions_mm.map(mm => mm / 25.4);
+      envelope = { length_in, width_in, height_in, unit_weight_lb: pkg.unit_weight_lb };
+    }
+    const alternatives = [inputs, { ...inputs, id: inputs.id + '-bare-envelope', pkg: envelope,
       pkg_ref: 'bare-product-envelope', package_source: 'bare_product_envelope' }];
-    const median = proof.matchedPeerPackage;
+    const median = withWeightFloor(proof.matchedPeerPackage);
     if (proof.catalogPackage && median) {
       const sides = box => [box.length_in, box.width_in, box.height_in].sort((a, b) => b - a);
-      const catalogSides = sides(proof.catalogPackage);
-      if (median.unit_weight_lb !== proof.catalogPackage.unit_weight_lb ||
+      const catalogSides = sides(pkg);
+      if (median.unit_weight_lb !== pkg.unit_weight_lb ||
           sides(median).some((side, i) => side !== catalogSides[i])) {
         alternatives.push({ ...inputs, id: inputs.id + '-peer-carton', pkg: median,
           pkg_ref: 'matched-peer-median-pkg', package_source: 'matched_peer_median_envelope' });
@@ -1718,21 +1730,26 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
   checkSelectionPriceCoverage(candidate, hasPricing);
 }
 
-export function bindMarketFacts(candidate, proof, payloads, { form, baseDir, profile }) {
-  const allowed = new Set(payloads.map(item => item.source_id));
+export function bindMarketFacts(candidate, proof, payloads, { form, baseDir, rawReceiptDirs }) {
+  const allowed = new Map(payloads.map(item => [resolveReceiptFile(baseDir, item.source_id), item.source_id]));
   candidate.market = proof.categoryReport?.market ?? null;
   proof.rubricPackets = {};
   for (const item of payloads) {
     if (item.body?.receipt?.task !== 'review-judge') continue;
-    const line = readSelectionWorkflowLine(item.body, 'review-judge', { form, baseDir });
+    const sourceDir = resolve(baseDir, rawReceiptDirs?.[item.source_id] ?? '.');
+    const line = readSelectionWorkflowLine(item.body, 'review-judge', { form, baseDir: sourceDir });
     const output = line?.result.output ?? line?.result;
     if (!output || !['supported_opportunity', 'purchase_entry_match'].includes(output.item_id) ||
-        !output.evidence_refs.length || !output.evidence_refs.every(ref => allowed.has(ref))) continue;
+        !output.evidence_refs.length || !output.evidence_refs.every(ref => allowed.has(resolveReceiptFile(sourceDir, ref)))) continue;
+    for (const ref of output.evidence_refs) {
+      const source = allowed.get(resolveReceiptFile(sourceDir, ref));
+      if (ref !== source) proof.sources.set(ref, proof.sources.get(source));
+    }
     const key = 'review-judge:' + output.item_id;
     if (proof.rubricPackets[key] && proof.rubricPackets[key].receipt_sha256 !== line.receipt_sha256) {
       throw new TypeError('Conflicting rubric receipts for ' + form.form_id + ' ' + output.item_id);
     }
-    proof.rubricPackets[key] = item.body;
+    proof.rubricPackets[key] = rebaseCardEvidence(item.body, sourceDir, baseDir);
   }
 }
 

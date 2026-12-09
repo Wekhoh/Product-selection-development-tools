@@ -212,12 +212,14 @@ test('a Gate-4 finding on a non-pricing peer seals unchanged economics after one
 
 test('Gate-4 keeps a comparable peer only when the sole dimension conflict is its factory carton and all priced packages pass', async () => {
   await withTempDirAsync('carton-review-', async dir => {
-    for (const scope of ['carton', 'archived-carton', 'product']) {
+    for (const scope of ['carton', 'archived-carton', 'two-peers', 'product']) {
       const store = openSelectionStore(':memory:');
       try {
         const cartonOnly = scope !== 'product';
         const id = 'carton-scope-' + scope;
-        const entry = investigation(store, dir, id);
+        const items = scope === 'two-peers' ? ['B0SYNPEER1', 'B0SYNPEER2'].map((asin, i) =>
+          ({ asin, price: 40 + i, monthlySales: 1500, title: 'Synthetic desktop organizer' })) : undefined;
+        const entry = investigation(store, dir, id, { items });
         const form = store.getCandidateForm(id);
         entry.step5_receipts = deepReceipts(form);
         if (scope === 'archived-carton') {
@@ -240,16 +242,18 @@ test('Gate-4 keeps a comparable peer only when the sole dimension conflict is it
               const packet = JSON.parse(readFileSync(join(cwd, 'packet.json'), 'utf8'));
               const peer = packet.subjects[0].subject_id;
               const sku = packet.evidence.find(row => row.source_ref.startsWith('1688 screenshot'));
-              assert.equal(sku.evidence_id, 'source-2');
               quoteFact = JSON.parse(sku.summary);
               const reason = cartonOnly ? '两款用途可比，裸品 238 × 100 × 75 mm，工厂填报外盒 230 × 110 × 80 mm。' : '同行的孔径与目标手柄不符。';
-              const cited = { criterion_ids: scope === 'carton' ? ['wrong_dimensions', 'outer_carton_only'] : ['wrong_dimensions'],
+              const explicit = ['carton', 'two-peers'].includes(scope);
+              const cited = { criterion_ids: explicit ? ['wrong_dimensions', 'outer_carton_only'] : ['wrong_dimensions'],
                 evidence_ids: [sku.evidence_id] };
               writeFileSync(outputFilePath, JSON.stringify({ schema_version: packet.schema_version, review_id: packet.review_id,
-                packet_sha256: packet.packet_sha256, subjects: [{ subject_id: peer, disposition: 'pending',
-                  finding_kind: 'wrong_dimensions', ...cited, reason }],
+                packet_sha256: packet.packet_sha256, subjects: packet.subjects.map(({ subject_id }) => ({ subject_id, disposition: 'pending',
+                  finding_kind: 'wrong_dimensions', ...cited, reason })),
                 answers: [{ question_id: 'review', status: 'pending', basis: 'fact', evidence_ids: cited.evidence_ids, explanation: reason }],
-                contradictions: scope === 'carton' ? [] : [{ subject_ids: [cartonOnly ? id : peer], ...cited, question_ids: ['review'], disagreement: reason }],
+                contradictions: scope === 'carton' ? [] : [{ subject_ids: [cartonOnly ? id : peer], ...cited,
+                  criterion_ids: ['wrong_dimensions'], question_ids: ['review'],
+                  disagreement: explicit ? '多个对标引用了同一报价的外箱标注。' : reason }],
                 gaps: [], conclusion: reason }));
               return { exitCode: 0 };
             } },
@@ -269,6 +273,8 @@ test('Gate-4 keeps a comparable peer only when the sole dimension conflict is it
           assert.deepEqual(quoteFact.outer_dimensions_mm, [238, 110, 80]);
           assert.match(quoteFact.package_note, /待拿样实测外盒/);
           assert.match(card.candidate.gate4_sample_confirmation_items[0].reason, /拿样实测/);
+          if (scope === 'two-peers') assert.deepEqual(card.candidate.gate4_sample_confirmation_items.map(row => row.subject_id).sort(),
+            ['B0SYNPEER1', 'B0SYNPEER2']);
           assert.ok(card.review.receiptSha);
           const html = readFileSync(join(dir, id, 'index.html'), 'utf8');
           assert.match(html, /待拿样实测外盒/);

@@ -3,6 +3,7 @@
  * External provider adapters live in `src/adapters/{mcp-envelope,sellersprite,sif,sp-api,keepa}.mjs`.
  */
 import { existsSync } from 'node:fs';
+import { packageWithBareWeightFloor } from './evergreen-scenario.mjs';
 import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
 import { basename, resolve } from 'node:path';
 import {
@@ -1846,7 +1847,7 @@ export function ingestTrialSpecification(spec, profile, {
       }
     }
 
-    const officialPkg = keepScenarioPackage ? null : spCal?.official_pkg;
+    const officialPkg = keepScenarioPackage ? null : packageWithBareWeightFloor(spCal?.official_pkg, sc.bare_product_set_weight_g);
     if (officialPkg && typeof officialPkg === 'object') {
       sc.package_source = 'sp_api_catalog';
       ledger.pkg = { ...officialPkg };
@@ -2610,7 +2611,7 @@ export function ingestTrialSpecification(spec, profile, {
           const ownWhiteLabel = (entry.target_is_own_white_label ?? cand.target_is_own_white_label ?? mergedSpInputs.target_is_own_white_label) !== false;
           if (activePeriodInput) {
             const bScens = Array.isArray(activePeriodInput.off_peak_scenarios) ? activePeriodInput.off_peak_scenarios : activePeriodInput.scenarios;
-            if (spCal.official_pkg && !bScens?.some(sc => sc.package_source === 'factory_quote')) {
+            if (spCal.official_pkg && !bScens?.some(sc => sc.package_source === 'factory_quote' || sc.bare_product_set_weight_g > 0)) {
               activePeriodInput.cubic_feet_per_unit = Number(
                 ((spCal.official_pkg.length_in * spCal.official_pkg.width_in * spCal.official_pkg.height_in) / 1728).toFixed(6),
               );

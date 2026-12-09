@@ -2796,6 +2796,7 @@ export class SelectionStore {
         orderPlan.vision_inspection = { spec_match_verdict, component_gaps };
       }
       if (quote.pkg_confirmed_by_factory === true) orderPlan.pkg_confirmed_by_factory = true;
+      if (quote.bare_product_set_weight_g > 0) orderPlan.bare_product_set_weight_g = quote.bare_product_set_weight_g;
       if (quote.package_clamped_to_bare_envelope) {
         orderPlan.package_clamped_to_bare_envelope = true;
         orderPlan.outer_dimensions_mm = quote.outer_dimensions_mm;

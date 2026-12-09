@@ -431,6 +431,7 @@ export function expectedRubricInputShas(args) {
 function synthesisInput(args, localInput) {
   const judge = localInput('review-judge');
   const returns = localInput('return-cause-diagnosis');
+  const skuTokens = judge.target_sku_tokens ?? returns.target_sku_tokens;
   const inquiry = localInput('factory-inquiry-1688');
   const market = {};
   const anchors = { feasible_light_differentiation: judge.rubric_anchors };
@@ -459,6 +460,7 @@ function synthesisInput(args, localInput) {
       pack_multiple: row.pack_multiple, package: row.pkg ?? null, lead_time_days: row.lead_time_days }));
   return freezeWorkflowTaskContext(SYNTHESIS, { form_id: args.form.form_id, spec_version: args.form.spec_version, spec_sha256: args.form.spec_sha256,
     product_label: args.form.label, target_spec: inquiry.target_spec, target_variant_sku: judge.target_variant_sku,
+    ...(skuTokens == null ? {} : { target_sku_tokens: skuTokens }),
     target_variant_asin: returns.target_variant_asin, reviews: [...reviews.values()], qa_items: returns.qa_items ?? args.entry.qa_items ?? [],
     qa_total_count: returns.qa_total_count ?? returns.questions, total_review_count: returns.total_review_count ?? returns.reviews_count,
     qa_count_only: returns.qa_count_only, review_count_only: returns.review_count_only,
@@ -534,7 +536,8 @@ async function runCardResearchTasks(args) {
     }
     local = load(null).missing.filter(task => LOCAL_STEP5_TASKS.includes(task));
   }
-  const useSynthesis = local.length > 0 && (recovery.has(SYNTHESIS) || (local.length >= 2 && !legacyInFlight));
+  const useSynthesis = local.length > 0 && (recovery.has(SYNTHESIS) ||
+    (local.length === LOCAL_STEP5_TASKS.length && !legacyInFlight));
   const viewGaps = new Set();
   const examined = new Set();
   const compare = async missingPatents => {
@@ -687,27 +690,42 @@ function describesCartonConflict(text, sku) {
   return box && triples.some(bare => bare.some((mm, i) => mm > box[i]));
 }
 
-function factoryCartonFinding(review, packet) {
+function factoryCartonFindings(review, packet) {
   const findings = review.subjects.filter(subject => gate4SubjectAction(subject) === 'recompute');
-  if (findings.length !== 1 || review.subjects.some(subject => subject.disposition === 'excluded')) return null;
-  const [finding] = findings;
-  if (finding.disposition !== 'pending' || finding.finding_kind !== 'wrong_dimensions') return null;
+  if (!findings.length || review.subjects.some(subject => subject.disposition === 'excluded') ||
+      findings.some(finding => finding.disposition !== 'pending' || finding.finding_kind !== 'wrong_dimensions')) return null;
 
-  // Older signed reviews located the carton conflict on the candidate; a peer-side fit dispute remains material.
+  const screenshots = (packet.evidence ?? []).filter(row => row.source_ref.startsWith('1688 screenshot '));
+  let quoteId;
+  function citedCarton(ids) {
+    const cited = screenshots.filter(row => ids.includes(row.evidence_id));
+    if (!cited.length) return null;
+    let sku;
+    for (const row of cited) {
+      try { sku = JSON.parse(row.summary); } catch { return null; }
+      if (!sku?.quote_id || (quoteId && quoteId !== sku.quote_id)) return null;
+      quoteId = sku.quote_id;
+    }
+    return sku;
+  }
+  // Older signed reviews express the same carton conflict on the candidate rather than on each peer.
   const conflicts = review.contradictions ?? [];
-  const cartonConflict = conflicts.length === 1 && conflicts[0].subject_ids.length === 1 &&
-    conflicts[0].subject_ids[0] === packet.candidate.subject_id && conflicts[0].criterion_ids.includes('wrong_dimensions') &&
-    conflicts[0].criterion_ids.every(id => ['wrong_dimensions', 'incorrect_price_or_margin', 'outer_carton_only'].includes(id));
-  const explicit = finding.criterion_ids.includes('outer_carton_only');
-  if (conflicts.length && !cartonConflict) return null;
-  if (!explicit && !cartonConflict) return null;
-  const cited = (packet.evidence ?? []).filter(row => row.source_ref.startsWith('1688 screenshot ') &&
-    finding.evidence_ids.includes(row.evidence_id) && (!cartonConflict || conflicts[0].evidence_ids.includes(row.evidence_id)));
-  if (cited.length !== 1) return null;
-  let sku;
-  try { sku = JSON.parse(cited[0].summary); } catch { return null; }
-  if (!sku?.quote_id || (!explicit && !describesCartonConflict(conflicts[0].disagreement, sku))) return null;
-  return { subject: finding, quoteId: sku.quote_id };
+  const covered = new Set();
+  const relevant = new Set([packet.candidate.subject_id, ...findings.map(row => row.subject_id)]);
+  const allCartonOnly = findings.every(finding => finding.criterion_ids.includes('outer_carton_only'));
+  for (const conflict of conflicts) {
+    const sku = citedCarton(conflict.evidence_ids);
+    const candidateCarton = allCartonOnly && conflict.subject_ids.every(id => id === packet.candidate.subject_id);
+    if (!sku || !conflict.subject_ids.every(id => relevant.has(id)) || !conflict.criterion_ids.includes('wrong_dimensions') ||
+        !conflict.criterion_ids.every(id => ['wrong_dimensions', 'incorrect_price_or_margin', 'outer_carton_only'].includes(id)) ||
+        (!candidateCarton && !conflict.criterion_ids.includes('outer_carton_only') && !describesCartonConflict(conflict.disagreement, sku))) return null;
+    for (const id of conflict.subject_ids) covered.add(id);
+  }
+  for (const finding of findings) {
+    if (!citedCarton(finding.evidence_ids) || (!finding.criterion_ids.includes('outer_carton_only') &&
+        !covered.has(packet.candidate.subject_id) && !covered.has(finding.subject_id))) return null;
+  }
+  return { subjects: new Set(findings), quoteId };
 }
 
 function passesWithBothCartons(candidate, quoteId, { score, profile }) {
@@ -734,9 +752,9 @@ export function gate4RecalculationFindings(candidate) {
 export function historicalPhysicalRulings(candidate, prior, options) {
   const identity = { id: candidate.id, spec_version: candidate.spec_version, spec_sha256: candidate.spec_sha256 };
   const checked = verifiedCardReview(identity, prior.envelope, prior.packet, prior.attachment_sha256s, options);
-  const carton = factoryCartonFinding(checked.review, prior.packet);
+  const carton = factoryCartonFindings(checked.review, prior.packet);
   return checked.review.subjects.filter(subject => gate4SubjectAction(subject) === 'recompute' &&
-    subject !== carton?.subject && subject.finding_kind !== 'incorrect_price_or_margin').map(subject => reviewRuling(subject, checked.review_id));
+    !carton?.subjects.has(subject) && subject.finding_kind !== 'incorrect_price_or_margin').map(subject => reviewRuling(subject, checked.review_id));
 }
 
 export function applyCardReview(candidate, receipt, packet, attachmentDigests, options) {
@@ -750,14 +768,14 @@ export function applyCardReview(candidate, receipt, packet, attachmentDigests, o
     throw Object.assign(new Error('Gate-4 终审回执与当前报价、成本及毛利场景不符，需按当前原件复核。'), { code: 'STALE_ECONOMICS_REVIEW' });
   }
   candidate.evidence_review = checked;
-  const carton = factoryCartonFinding(checked.review, packet);
-  const sample = carton && !gate4CorrectedOriginals(options.entry, candidate, receipt.corrections) &&
-    passesWithBothCartons(candidate, carton.quoteId, options) ? carton.subject : null;
+  const carton = factoryCartonFindings(checked.review, packet);
+  const samples = carton && !gate4CorrectedOriginals(options.entry, candidate, receipt.corrections) &&
+    passesWithBothCartons(candidate, carton.quoteId, options) ? carton.subjects : new Set();
   candidate.gate4_sample_confirmation_items = subjects
-    .filter(subject => subject === sample || gate4SubjectAction(subject) === 'sample_confirmation')
+    .filter(subject => samples.has(subject) || gate4SubjectAction(subject) === 'sample_confirmation')
     .map(subject => ({ subject_id: subject.subject_id, evidence: subject.evidence_ids,
-      ...(subject === sample ? { finding_kind: 'sample_confirmation', quote_id: carton.quoteId, receipt_sha256: checked.receipt_sha256 } : {}),
-      reason: subject === sample ? '待拿样实测外盒三边和毛重。' + subject.reason : subject.reason }));
+      ...(samples.has(subject) ? { finding_kind: 'sample_confirmation', quote_id: carton.quoteId, receipt_sha256: checked.receipt_sha256 } : {}),
+      reason: samples.has(subject) ? '待拿样实测外盒三边和毛重。' + subject.reason : subject.reason }));
   const findings = gate4RecalculationFindings(candidate);
   const updated = findings.length
     ? applyPeerComparabilityRulings(candidate, findings.map(subject => reviewRuling(subject, checked.review_id)),

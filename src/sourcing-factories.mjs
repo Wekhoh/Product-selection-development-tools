@@ -356,6 +356,7 @@ export function sourcingQuoteFromRow(row) {
       if (parsedPlan?.vision_receipt_sha256) quote.vision_receipt_sha256 = parsedPlan.vision_receipt_sha256;
       if (parsedPlan?.vision_inspection) quote.vision_inspection = parsedPlan.vision_inspection;
       if (parsedPlan?.pkg_confirmed_by_factory === true) quote.pkg_confirmed_by_factory = true;
+      if (parsedPlan?.bare_product_set_weight_g > 0) quote.bare_product_set_weight_g = parsedPlan.bare_product_set_weight_g;
       if (parsedPlan?.package_clamped_to_bare_envelope) {
         quote.pkg_confirmed_by_factory = false;
         quote.package_clamped_to_bare_envelope = true;

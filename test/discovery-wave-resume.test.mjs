@@ -7,7 +7,7 @@ import { runSelectionAgentLoop } from '../src/selection-agent-loop.mjs';
 import { buildStage1DecisionsRequests, parseStage1DecisionsResponses } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
-import { day, physical, taskLine } from './helpers/card-receipts.mjs';
+import { day, physical, taskLine, storeLead, investigation } from './helpers/card-receipts.mjs';
 import { loadR59Profile, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 function sourceWave(dir) {
@@ -73,7 +73,10 @@ test('two Amazon searches from one Reddit post resume independently and retain b
         { data: { items: [{ id: 'post-1', title, body: 'A notched wood stand holds the portafilter level.', score: 8, commentCount: 2 }],
           nextCursor: null } });
       const amazonRows = { data: { items: [{ asin: 'B0SYNPEER1', title: 'Synthetic wood stand', physical_spec: physical }], page: { hasMore: false } } };
-      const receipts = queries.map((keyword, i) => waveReceipt(dir, 'market-' + i, 'asin_list', { keyword }, amazonRows));
+      const receipts = [
+        waveReceipt(dir, 'market-0', 'asin_list', { keyword: queries[0] }, amazonRows),
+        waveReceipt(dir, 'market-1', 'market_screen_keyword_opportunities', { keyword_root: [queries[1]] }, amazonRows, 'sif'),
+      ];
       const source = { source_id: 'thread-seed', channel_id: 'reddit', provider: 'sellersprite', kind: 'community_post',
         value: title, receipt_ref: reddit.attempt_id };
       const wave = { wave_id: 'multi', sources_exhausted: true, sources: [source], discovery_source_receipts: [reddit, ...receipts],
@@ -103,6 +106,64 @@ test('two Amazon searches from one Reddit post resume independently and retain b
       assert.equal(selected[0].source_attempt_id, 'thread');
       assert.deepEqual(selected[0].metadata.amazon_searches, queries.map((query, i) => ({ query, attempt_id: receipts[i].attempt_id })));
       assert.equal(store.db.prepare('SELECT status FROM discovery_waves WHERE wave_id=?').get(wave.wave_id).status, 'exhausted');
+    } finally { store.close(); }
+  });
+});
+
+test('verbatim five-year WEB and SHOPPING queries bind US search receipts and merge independent sources of one ASIN', async () => {
+  await withTempDirAsync('trend-search-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const asin = 'B0SYNPEER1', sources = [], receipts = [], results = [];
+      const points = Array.from({ length: 261 }, (_, i) => ({ date: new Date(Date.UTC(2021, 0, 4 + 7 * i)).toISOString().slice(0, 10), value: 32 }));
+      for (const [i, gprop] of ['WEB', 'SHOPPING'].entries()) {
+        const keyword = ['coffee stand', 'espresso holder'][i], source = 'origin-' + i, search = 'market-' + i;
+        receipts.push(waveReceipt(dir, source, 'google_trend', { keyword, gprop }, { keyword, gprop, series: { interest: points } }));
+        sources.push({ source_id: source, receipt_ref: source, provider: 'sellersprite', channel_id: 'google_trends', kind: 'query_table', value: keyword });
+        receipts.push(waveReceipt(dir, search, i ? 'market_screen_keyword_opportunities' : 'asin_list',
+          i ? { keyword_root: keyword } : { keyword }, { items: [{ asin, title: 'Wood stand ' + i, physical_spec: physical }] }, i ? 'sif' : 'sellersprite'));
+        results.push({ source_id: source, attempt_id: search, ...(i ? { leads: [{ asin, title: 'Wood stand ' + i }] } : {}) });
+      }
+      let candidates;
+      const wave = { wave_id: 'trends', sources, discovery_source_receipts: receipts, channel_results: results };
+      await runSelectionAgentLoop({ store, batchId: 'trends', asOfDate: day, maxWaves: 1, limit: 1,
+        profile: loadR59Profile(), specBaseDir: dir, reportDir: join(dir, 'report'), manifest: { waves: [wave] },
+        providers: { plan: planWave, curate: curated, gate0(rows) { candidates = rows; return gate0Receipt('trends', rows); } } });
+      assert.deepEqual(candidates?.map(row => [row.lead_id, row.title, row.source_attempt_id]), [[asin, 'Wood stand 0', 'origin-0']]);
+      assert.deepEqual(candidates[0].metadata.amazon_searches.map(row => row.attempt_id), ['market-0', 'market-1']);
+      assert.deepEqual(candidates[0].metadata.source_refs.map(row => row.source_attempt_id), ['origin-0', 'origin-1']);
+      const saved = store.db.prepare('SELECT lead_id,metadata_json FROM raw_leads').all();
+      assert.deepEqual(saved.map(row => row.lead_id), [asin]);
+      const metadata = JSON.parse(saved[0].metadata_json);
+      assert.deepEqual(metadata.amazon_searches, candidates[0].metadata.amazon_searches);
+      assert.deepEqual(metadata.source_refs, candidates[0].metadata.source_refs);
+    } finally { store.close(); }
+  });
+});
+
+test('1688 discovery waits for factory sourcing while API planning can proceed with one API slot', async () => {
+  await withTempDirAsync('one-login-tab-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = investigation(store, dir, 'factory');
+      const [quote] = entry.quotes_1688;
+      entry.quotes_1688 = [];
+      storeLead(store, 'factory');
+      const events = [];
+      const factoryStarted = Promise.withResolvers(), release = Promise.withResolvers();
+      const source = { source_id: 'rising', channel_id: '1688_rising_potential_lists', provider: '1688_browser',
+        kind: 'ranking_entry', ranking_kind: 'new_arrival', value: 'wood stand', receipt_ref: 'chart' };
+      const chart = waveReceipt(dir, 'chart', 'ranking', {}, { items: [{ lead_id: 'stand', title: 'wood stand' }] }, '1688_browser');
+      const run = await runSelectionAgentLoop({ store, batchId: 'refill', limit: 2, apiConcurrency: 1, maxWaves: 1,
+        asOfDate: day, profile: loadR59Profile(), specBaseDir: dir, reportDir: join(dir, 'report'),
+        manifest: { investigations: { factory: entry }, waves: [{ wave_id: 'rising', sources: [source], discovery_source_receipts: [chart] }] },
+        providers: {
+          async observe() { events.push('factory starts'); factoryStarted.resolve(); await release.promise;
+            events.push('factory finishes'); return { quotes_1688: [quote] }; },
+          async plan(input) { await factoryStarted.promise; events.push('plan'); setImmediate(release.resolve); return planWave(input); },
+          collect() { events.push('chart'); return { source_id: 'rising', attempt_id: 'chart' }; },
+        } });
+      assert.deepEqual(events, ['factory starts', 'plan', 'factory finishes', 'chart'], JSON.stringify(run.checkpoint));
     } finally { store.close(); }
   });
 });

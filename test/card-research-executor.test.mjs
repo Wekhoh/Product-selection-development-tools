@@ -66,8 +66,7 @@ test('a successful rights receipt survives an interrupted synthesis and resume s
     firstRun.catch(() => {});
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual([...started].sort(), ['card-qualitative-synthesis', 'rights-prescreen']);
-    assert.deepEqual(store.getCardWorkflowReceipts(args.form).map(row => row.task).sort(),
-      ['rights-prescreen', 'review-judge:supported_opportunity', 'review-judge:purchase_entry_match'].sort());
+    assert.deepEqual(store.getCardWorkflowReceipts(args.form).map(row => row.task), ['rights-prescreen']);
     waiting.resolve();
     await assert.rejects(firstRun, /review connection interrupted/);
     first = false;
@@ -75,15 +74,22 @@ test('a successful rights receipt survives an interrupted synthesis and resume s
     await executeTasks(args);
     assert.deepEqual(started, ['card-qualitative-synthesis']);
     assert.deepEqual(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing, []);
-  });
+  }, { savedCoreRubrics: false });
 });
 
 test('one synthesis restores all grounded judgments, target-variant returns and five manual inquiry questions', async () => {
   await withCard(async ({ store, args, outputs, executor }) => {
+    args.entry.return_cause_diagnosis_input.target_sku_tokens = ['Black', 'Square'];
+    const [review] = args.entry.review_judge_input.reviews;
+    review.skus = ['Color: Black', 'Shape: Square'];
+    args.entry.review_judge_input.reviews.push({ ...review, review_id: 'round-sibling', skus: ['Color: Black', 'Shape: Round'] });
     const calls = [];
     const { executeTasks } = executor({ workflowTask: async ({ task, input, policy }) => {
       calls.push(policy.selectionTask);
       if (task === 'card-qualitative-synthesis') {
+        assert.deepEqual(input.target_sku_tokens, ['Black', 'Square']);
+        assert.equal(input.reviews.find(row => row.review_id === 'synthetic-review').sku_verified, true);
+        assert.equal(input.reviews.find(row => row.review_id === 'round-sibling').sku_verified, false);
         assert.equal(input.quotes_1688.length, 1);
         assert.match(input.quotes_1688[0].receipt_sha256, /^[a-f0-9]{64}$/);
         assert.ok(input.quotes_1688[0].package);
@@ -109,8 +115,9 @@ test('one synthesis restores all grounded judgments, target-variant returns and 
   }, { savedCoreRubrics: false });
 });
 
-test('a completed standalone return receipt replays before combining the remaining local assessments', async () => {
-  await withCard(async ({ args, outputs, executor }) => {
+test('a completed standalone return receipt replays and only the missing individual assessments run', async () => {
+  await withCard(async ({ args, originals, outputs, executor }) => {
+    args.entry.review_judge_input = originals['review-judge'].input;
     const calls = [];
     const ledger = { getAttemptByLogicalId: id => id.startsWith('wf:return-cause-diagnosis:') ?
       { status: 'completed', attempt_id: 'old-return' } : null };
@@ -120,8 +127,30 @@ test('a completed standalone return receipt replays before combining the remaini
     } }, { openaiHooks: { workflow: { policy: { ledger } } } });
     await executeTasks(args);
     assert.deepEqual(calls[0], ['return-cause-diagnosis', 'old-return']);
-    assert.deepEqual(calls.slice(1).map(([task]) => task).sort(), ['card-qualitative-synthesis', 'rights-prescreen']);
+    assert.deepEqual(calls.slice(1).map(([task]) => task).sort(), ['factory-inquiry-1688', 'review-judge', 'rights-prescreen']);
   });
+});
+
+test('partial historical Step 5 receipts survive resume without their original top-level inputs', async () => {
+  await withCard(async ({ store, args, originals, outputs, executor }) => {
+    const completed = Object.fromEntries(['review-judge', 'return-cause-diagnosis'].map(task => [task, originals[task]]));
+    readCardStep5Receipts(completed, args.form, args.specBaseDir, { store });
+    delete args.entry.review_judge_input;
+    delete args.entry.return_cause_diagnosis_input;
+    const calls = [];
+    await executor({ workflowTask({ task, input, policy }) {
+      calls.push(policy.selectionTask);
+      const result = task === 'review-judge' ? { contract: 'PainPointAndRubricJudge',
+        schema_version: 1, item_id: input.item_id, status: 'unknown', support_level: 'unknown', route: null,
+        reason: 'Fixture has insufficient evidence.', evidence_refs: [], counter_evidence: [], review_citations: [] } : outputs[task];
+      return taskLine(task, input, result);
+    } }).executeTasks(args);
+    assert.deepEqual(calls.sort(), ['factory-inquiry-1688', 'review-judge:purchase_entry_match',
+      'review-judge:supported_opportunity', 'rights-prescreen']);
+    for (const [task, packet] of Object.entries(completed)) {
+      assert.equal(store.getCardWorkflowReceipts(args.form).find(row => row.task === task).receipt_sha256, packet.receipt_sha256);
+    }
+  }, { savedCoreRubrics: false });
 });
 
 test('a pending historical rubric fences synthesis and recovers the original single request', async () => {
@@ -493,5 +522,5 @@ test('selection loop runs native Terra request preparation, Gate-4 and report de
     assert.equal(run.status, 'complete', JSON.stringify(run.checkpoint));
     assert.deepEqual([...submitted].sort(), ['card-qualitative-synthesis', 'rights-prescreen']);
     assert.deepEqual(JSON.parse(readFileSync(join(dir, 'report', 'result.json'))).qualifying_order, [args.form.form_id]);
-  });
+  }, { savedCoreRubrics: false });
 });

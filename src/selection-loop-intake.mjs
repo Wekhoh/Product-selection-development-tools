@@ -174,7 +174,7 @@ function eligibleChannelRow(channelId, raw) {
   }
 }
 
-function readGate0Triage(packet, candidates, waveId, baseDir) {
+function readGate0Triage(packet, candidates, waveId, baseDir, db) {
   const input = readHandoff(packet.input_file ?? packet.input, baseDir, 'Luna Gate-0 输入');
   const receipt = readHandoff(packet.receipt_file ?? packet.receipt, baseDir, 'Luna Gate-0 回执');
   const listings = Array.isArray(input) ? input : (input.listings ?? input.candidates ?? input.items);
@@ -184,7 +184,7 @@ function readGate0Triage(packet, candidates, waveId, baseDir) {
     receipt.status !== 'ready' ||
     receipt.content_status !== 'usable' ||
     receipt.triage?.items?.length !== candidates.length ||
-    !boundContactSheets(packet, input, listings, receipt, baseDir, { allowMetadata: true })
+    !boundContactSheets(packet, input, listings, receipt, baseDir, { allowMetadata: true, db })
   ) {
     throw new Error('Luna Gate-0 回执与本波渠道实查线索或原图不符。');
   }
@@ -203,8 +203,8 @@ function readGate0Triage(packet, candidates, waveId, baseDir) {
 // before starting a provider. A resumed owner can attach a reconciled receipt;
 // the mere absence of its response never authorizes a second submission.
 class WaveArtifacts {
-  constructor({ store, journal, cursor, specBaseDir, day, providerLookup, providers, mark }) {
-    Object.assign(this, { store, journal, cursor, specBaseDir, day, providerLookup, providers, mark });
+  constructor({ store, journal, cursor, specBaseDir, day, providerLookup, providers, runProvider, mark }) {
+    Object.assign(this, { store, journal, cursor, specBaseDir, day, providerLookup, providers, runProvider, mark });
   }
 
   write(step, subject, record) {
@@ -215,7 +215,7 @@ class WaveArtifacts {
       .run(this.journal.batchId, this.cursor.waveId, step, subject, payload);
   }
 
-  async observe({ step, subject = '', supplied, execute, verify, publish, priorAttemptId }) {
+  async observe({ step, subject = '', supplied, execute, verify, publish, priorAttemptId, provider }) {
     const { store, journal, cursor, specBaseDir } = this;
     journal.assertOwner();
     const row = store.db.prepare('SELECT artifact_json FROM selection_wave_artifacts ' +
@@ -232,13 +232,10 @@ class WaveArtifacts {
       if (!this.providers.recoverWaveStep) {
         throw new Error('此波已有在途请求，请挂载已核对的回执后续办：' + step + ' ' + subject);
       }
-      result = await this.providers.recoverWaveStep({ ...context, attempt_id: saved.attempt_id ?? null, read_only: true });
+      result = await this.runProvider(provider, () => this.providers.recoverWaveStep({
+        ...context, attempt_id: saved.attempt_id ?? null, read_only: true }));
     } else if (result == null && execute) {
       const pending = { status: 'dispatched', attempt_id: null };
-      store.runInTransaction(() => {
-        journal.beforeDispatch();
-        this.write(step, subject, pending);
-      });
       const recordAttempt = attemptId => {
         if (typeof attemptId !== 'string' || !attemptId.trim()) throw new TypeError('A wave request requires its actual attempt ID.');
         if (pending.attempt_id === attemptId) return;
@@ -251,7 +248,13 @@ class WaveArtifacts {
         if (response?.attempt_id) recordAttempt(response.attempt_id);
         return response;
       });
-      result = await execute({ ...context, lookup, recordAttempt, beforeDispatch: () => journal.beforeDispatch() });
+      result = await this.runProvider(provider, () => {
+        store.runInTransaction(() => {
+          journal.beforeDispatch();
+          this.write(step, subject, pending);
+        });
+        return execute({ ...context, lookup, recordAttempt, beforeDispatch: () => journal.beforeDispatch() });
+      });
     }
     journal.assertOwner();
     const original = readHandoff(result, specBaseDir, cursor.stepId);
@@ -323,7 +326,10 @@ function verifiedChannel(store, plan, result, header, reader, day) {
   const params = JSON.parse(row.normalized_params_json);
   const tool = sellerSpriteMethod(row, params);
   const reddit = plan.channel_id === 'reddit' && row.provider === 'sellersprite' && redditMethods.has(tool);
-  const amazonValidation = plan.plan_key && origin && row.attempt_id !== origin.attempt_id &&
+  const source = header.sources.find(item => item.source_id === plan.source_id);
+  const searchFromSource = plan.plan_key || source?.kind === 'query_table' ||
+    ['google_trends', 'reddit'].includes(plan.channel_id) || !['sellersprite', 'sif'].includes(plan.provider);
+  const amazonValidation = searchFromSource && origin && row.attempt_id !== origin.attempt_id &&
     ['sellersprite', 'sif'].includes(row.provider) && !reddit;
   if ((!amazonValidation && row.provider !== plan.provider) || result.source_id !== plan.source_id ||
       (result.plan_key && result.plan_key !== plan.plan_key) ||
@@ -331,8 +337,8 @@ function verifiedChannel(store, plan, result, header, reader, day) {
     throw new Error('Channel result is bound to a different provider or plan.');
   }
   if (amazonValidation) {
-    const terms = [params.keyword, params.query, params.searchterm, params.search_term, params.searchterms, params.keywords].flat();
-    if (['keyword_google_trend', 'google_trend'].includes(tool) || row.marketplace !== 'US' ||
+    const terms = [params.keyword, params.query, params.searchterm, params.search_term, params.searchterms, params.keywords, params.keyword_root].flat();
+    if (redditMethods.has(tool) || ['keyword_google_trend', 'google_trend'].includes(tool) || row.marketplace !== 'US' ||
         !terms.some(term => typeof term === 'string' && normalizeQueryKey(term) === normalizeQueryKey(plan.query))) {
       throw new Error('Amazon search receipt does not bind the planned US query.');
     }
@@ -340,7 +346,7 @@ function verifiedChannel(store, plan, result, header, reader, day) {
   const rows = observedRows(result, data, row, amazonValidation ? null : plan.channel_id);
   if (!Array.isArray(rows)) throw new Error('The channel receipt needs an observed row array.');
   if (reddit && origin && origin.attempt_id !== row.attempt_id) {
-    const post = header.sources.find(source => source.source_id === plan.source_id)?.observation?.metadata?.post_id;
+    const post = source?.observation?.metadata?.post_id;
     if (post && rows.some(item => String(item.metadata.post_id).replace(/^t3_/, '') !== String(post).replace(/^t3_/, ''))) {
       throw new Error('Reddit detail or comments belong to a different source post.');
     }
@@ -352,8 +358,9 @@ function verifiedChannel(store, plan, result, header, reader, day) {
   const localIds = new Set();
   const leads = eligible.map(({ raw, index }, position) => {
     const supplied = result.leads?.[result.leads.length === rows.length ? index : position];
-    const lead = supplied ?? (amazonValidation && !raw.lead_id && /^[A-Z0-9]{10}$/.test(raw.asin)
-      ? { ...raw, lead_id: raw.asin } : raw);
+    const listing = supplied ?? raw;
+    const lead = amazonValidation && !listing.lead_id && /^[A-Z0-9]{10}$/.test(raw.asin)
+      ? { ...listing, lead_id: raw.asin } : listing;
     const title = lead.phrase_or_title ?? lead.title;
     if (!title || !containsLiteral(raw, title) || !lead.lead_id || localIds.has(lead.lead_id) ||
         (['post', 'comment'].includes(raw.metadata?.kind) && raw.lead_id !== lead.lead_id)) {
@@ -363,7 +370,7 @@ function verifiedChannel(store, plan, result, header, reader, day) {
     const attempt = amazonValidation ? origin.attempt_id : row.attempt_id;
     return { ...lead, ...(raw.metadata && { metadata: raw.metadata }), title, phrase_or_title: title,
       source_channel: plan.channel_id, source_attempt_id: attempt, source_ref: 'request:' + attempt,
-      ...(plan.plan_key && { metadata: { ...(raw.metadata ?? lead.metadata),
+      ...((plan.plan_key || amazonValidation) && { metadata: { ...(raw.metadata ?? lead.metadata),
         amazon_searches: [{ query: plan.query, attempt_id: amazonValidation ? row.attempt_id : null }] } }),
       observed_at: row.observation_cutoff_date ?? day };
   });
@@ -389,7 +396,7 @@ function verifiedCurator(store, packet, input, baseDir) {
   return { facts: line.result.items, receipt: packet };
 }
 
-export async function refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day, providerLookup }) {
+export async function refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day, providerLookup, runProvider }) {
   const reader = new CanonicalEvidenceReader(specBaseDir);
   const waves = journal.waves();
   const waveNumber = waves.filter(wave => ['complete', 'exhausted'].includes(wave.status)).length;
@@ -408,7 +415,7 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
       journal.saveWave(cursor.waveId, 'active', { plans, outcomes, plannerAttempt });
     });
   };
-  const artifacts = new WaveArtifacts({ store, journal, cursor, specBaseDir, day, providerLookup, providers, mark });
+  const artifacts = new WaveArtifacts({ store, journal, cursor, specBaseDir, day, providerLookup, providers, runProvider, mark });
   try {
     store.runInTransaction(() => {
       journal.assertOwner();
@@ -418,6 +425,8 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
     if (handoff != null) handoff = readHandoff(handoff, specBaseDir, cursor.stepId);
     const header = await artifacts.observe({
       step: 'wave_sources', supplied: handoff,
+      // A mixed source collector can visit the signed-in tab before it returns its list of channels.
+      provider: providers.wave?.provider ?? '1688_browser',
       priorAttemptId: plannerAttempt,
       execute: providers.wave && (context => providers.wave({ ...context, index: waveNumber }, context)),
       verify(wave) {
@@ -469,7 +478,7 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
         if (directions[plan.direction] !== 'has_leads') directions[plan.direction] = channel.leads.length ? 'has_leads' : 'checked_zero';
       };
       const channel = await artifacts.observe({
-        step: cursor.stepId, subject: plan.plan_key ?? plan.source_id,
+        step: cursor.stepId, subject: plan.plan_key ?? plan.source_id, provider: plan.provider,
         supplied: handoff?.channel_results?.find(result => result.source_id === plan.source_id &&
           (!plan.plan_key || result.plan_key === plan.plan_key || (result.query && normalizeQueryKey(result.query) === normalizeQueryKey(plan.query)) ||
            (!result.plan_key && !result.query && plansBySource.get(plan.source_id).length === 1))),
@@ -485,16 +494,23 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
       markDirection(channel);
       exhaustive &&= channel.pagination_complete;
       for (const lead of channel.leads) {
-        const prior = seen.get(lead.lead_id);
-        if (!prior) {
-          seen.set(lead.lead_id, lead);
+        const hit = { source_id: plan.source_id, source_channel: lead.source_channel, source_attempt_id: lead.source_attempt_id,
+          receipt_ref: plan.receipt_ref, query: plan.query };
+        const first = seen.get(lead.lead_id);
+        if (!first) {
+          seen.set(lead.lead_id, { lead, hit });
           observedLeads.push(lead);
-        } else if (plan.plan_key && prior.source_attempt_id === lead.source_attempt_id && prior.title === lead.title &&
-            prior.metadata?.amazon_searches && lead.metadata?.amazon_searches) {
-          prior.metadata.amazon_searches.push(...lead.metadata.amazon_searches);
-        } else {
+          continue;
+        }
+        const prior = first.lead;
+        const sameSource = first.hit.source_id === hit.source_id && prior.source_attempt_id === lead.source_attempt_id;
+        if (!/^[A-Z0-9]{10}$/.test(lead.lead_id) && !(sameSource && prior.title === lead.title &&
+            prior.metadata?.amazon_searches && lead.metadata?.amazon_searches)) {
           throw new Error('Channel lead must have a unique ID across observed source rows.');
         }
+        prior.metadata ??= {};
+        if (lead.metadata?.amazon_searches) (prior.metadata.amazon_searches ??= []).push(...lead.metadata.amazon_searches);
+        if (!sameSource) (prior.metadata.source_refs ??= [first.hit]).push(hit);
       }
     }
     activeDirection = null;
@@ -506,7 +522,7 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
         step: cursor.stepId, supplied: handoff?.gate0_receipt,
         execute: providers.gate0 && (context => providers.gate0(candidates, context)),
         verify(packet) {
-          const triage = readGate0Triage(packet, candidates, cursor.waveId, specBaseDir);
+          const triage = readGate0Triage(packet, candidates, cursor.waveId, specBaseDir, store.db);
           if (triage.items.some(item => item.gate0_status === 'unknown')) throw new Error('Gate 0 对本波线索缺少有效判断。');
           return { facts: triage.items, receipt: packet };
         },
