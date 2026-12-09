@@ -5,10 +5,11 @@ import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.m
  * Uses Node built-in node:sqlite (DatabaseSync) in WAL mode with short atomic transactions.
  */
 import { backup, DatabaseSync } from 'node:sqlite';
+import { closeOwnedSqlite, hasCurrentSchema, isImmutableSqliteUri, markSchemaCurrent, openReadOnlySqlite, SELECTION_SCHEMA } from './sqlite-connection.mjs';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { toUsSiteCalendarDate, validEvidenceDate } from './observations.mjs';
 import {
@@ -42,7 +43,7 @@ import {
   resolveVerifiedFactoryKey,
 } from './fba-calculator.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { ReservoirStore, RESERVOIR_ADDITIVE_COLUMNS, RESERVOIR_CLAIM_INDEX_SQL, RESERVOIR_SCHEMA_SQL } from './reservoir-store.mjs';
+import { ReservoirStore } from './reservoir-store.mjs';
 import { specificationSha256 } from './candidate-specification.mjs';
 
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -735,30 +736,7 @@ const UNATTRIBUTED_OWNER_DECISION = 'owner_decision IS NOT NULL AND owner_decisi
 const UNATTRIBUTED_DEMO = `form_id IN ('squirrel-basic', 'diamond-card', 'breeze-diamond-molds')
   AND (owner_decision_source IS NULL OR owner_decision_source = 'legacy_unknown')`;
 
-// The startup probe uses the names from our own CREATE statements so a new table or
-// index cannot be skipped when opening a file created by an earlier release.
-const REQUIRED_SCHEMA_OBJECTS = [...`${SCHEMA_SQL}\n${RESERVOIR_SCHEMA_SQL}\n${RESERVOIR_CLAIM_INDEX_SQL}`
-  .matchAll(/\bCREATE\s+(?:UNIQUE\s+)?(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+(\w+)/gi)];
-const SQL_SCHEMA_OBJECTS = REQUIRED_SCHEMA_OBJECTS.map(([, type, name]) => `('${type.toLowerCase()}','${name}')`).join(',');
-const SCHEMA_CATALOG_SQL = `SELECT COUNT(*) AS objects,
-  COUNT(*) FILTER (WHERE (type,name) IN (${SQL_SCHEMA_OBJECTS})) AS required_objects,
-  MAX(CASE WHEN name='api_request_ledger' AND type='table' THEN sql END) AS api_ledger,
-  MAX(CASE WHEN name='sourcing_quotes_1688' AND type='table' THEN sql END) AS quotes
-  FROM sqlite_schema`;
-// SQLite resolves these names when preparing the statement. No table rows need to be read.
-const SCHEMA_COLUMN_PROBE = Object.entries({ ...ADDITIVE_COLUMNS, ...RESERVOIR_ADDITIVE_COLUMNS })
-  .map(([table, definitions]) => {
-    const columns = Object.keys(definitions).map(column => `${table}.${column} IS NULL`).join(' OR ');
-    return `SELECT ${columns} FROM ${table} WHERE 0`;
-  }).join(' UNION ALL ');
-
-const apiLedgerNeedsRebuild = sql => !sql.includes("'sp_api'");
-const legacyQuotesRequireFreight = sql => sql.includes('domestic_freight_cny_total IS NOT NULL');
-function sourcingQuotesNeedRebuild(sql) {
-  const oldCompleteSetsCheck = /actual_complete_sets\s*>=\s*1\s*\)/i.test(sql) && !/actual_complete_sets\s*>=\s*0\b/i.test(sql);
-  return !sql.includes("'superseded_uncompetitive'") || legacyQuotesRequireFreight(sql) || oldCompleteSetsCheck;
-}
-
+// During upgrades, compare unversioned databases with our current CREATE statements.
 export function classifyBillingLane(provider, toolName = '', row = null) {
   const norm = normalizeProvider(provider, toolName);
   if (norm === 'sif') return 'sif';
@@ -934,20 +912,24 @@ export class SelectionStore {
     this.dbPath = dbPath;
     this._clockNow = typeof now === 'function' ? now : null;
     this.reservoir = new ReservoirStore(this);
-    this.readOnly = Boolean(readOnly);
+    const immutableUri = isImmutableSqliteUri(dbPath);
+    this.readOnly = Boolean(readOnly || immutableUri);
     if (this.readOnly) {
-      const hasNonEmptySidecar = sidecarPath => {
-        try { return existsSync(sidecarPath) && statSync(sidecarPath).size > 0; } catch { return false; }
-      };
-      const canUseImmutable = Boolean(useImmutableSnapshot) &&
-        dbPath !== ':memory:' &&
-        !hasNonEmptySidecar(`${dbPath}-wal`) &&
-        !hasNonEmptySidecar(`${dbPath}-journal`);
-      const target = canUseImmutable ? `${pathToFileURL(resolve(dbPath)).href}?immutable=1` : dbPath;
-      this.db = new DatabaseSync(target, { open: true, readOnly: true });
-      if (!canUseImmutable && dbPath !== ':memory:') {
-        this.db.exec('PRAGMA busy_timeout = 5000;');
+      const hasNonEmptySidecar = path => (statSync(path, { throwIfNoEntry: false })?.size ?? 0) > 0;
+      let target = dbPath;
+      if (!immutableUri && dbPath !== ':memory:') {
+        const file = dbPath.startsWith('file:') ? fileURLToPath(dbPath) : resolve(dbPath);
+        const hasShm = existsSync(`${file}-shm`);
+        const hasWal = hasNonEmptySidecar(`${file}-wal`);
+        if ((!hasShm && hasWal) || hasNonEmptySidecar(`${file}-journal`)) {
+          const snapshot = openReadOnlySqlite(file);
+          this.db = snapshot.db;
+          this._readOnlyTempDir = snapshot.directory;
+        } else if (!hasShm || (useImmutableSnapshot && !hasWal)) {
+          target = `${pathToFileURL(file).href}?immutable=1`;
+        }
       }
+      this.db ??= new DatabaseSync(target, { readOnly: true, timeout: 5000 });
       this.startup_reconciled_attempts = [];
       return;
     }
@@ -958,11 +940,9 @@ export class SelectionStore {
     let lastError = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        this.db = new DatabaseSync(dbPath);
-        // Set busy_timeout BEFORE WAL transition and DDL so concurrent openers wait instead of failing immediately.
-        const pragmas = 'PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;';
-        this.db.exec(dbPath === ':memory:' ? pragmas : pragmas + ' PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-        this._initializeSchema(attempt > 1 ? 'BEGIN IMMEDIATE' : 'BEGIN');
+        this.db = new DatabaseSync(dbPath, { timeout: 5000, enableForeignKeyConstraints: true });
+        if (dbPath !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+        if (!hasCurrentSchema(this.db, SELECTION_SCHEMA)) this._initializeSchema();
         lastError = null;
         break;
       } catch (err) {
@@ -979,48 +959,31 @@ export class SelectionStore {
     this.startup_reconciled_attempts = reconcileOnOpen ? this.reconcileInFlightOnStartup() : [];
   }
 
-  _initializeSchema(begin) {
-    // A current connection holds only a read snapshot unless it finds rows to fix.
-    // A retry after write contention acquires the write lock before reading again.
-    const initialized = this._withTransaction(() => {
-      const catalog = this.db.prepare(SCHEMA_CATALOG_SQL).get();
-      if (!catalog.objects) {
-        this.db.exec(SCHEMA_SQL);
-        this.reservoir.migrate({ fresh: true });
-        this._ensureDefaultQueues({ fresh: true });
-        return true;
-      }
-      if (!this._hasCurrentSchema(catalog)) return false;
-      this._backfillLegacyData();
-      this.reservoir.backfillLegacyState();
-      this._ensureDefaultQueues({ fresh: false });
-      return true;
-    }, begin);
-    if (initialized) return;
-
-    // Replacing historical CHECK constraints requires disabling foreign keys before
-    // each replacement transaction. Additive repairs and backfills remain atomic.
-    this._migrateApiLedgerProviderCheckIfNeeded();
-    this._migrateSourcingQuotesCheckIfNeeded();
+  _initializeSchema() {
     this._withImmediateTx(() => {
+      if (hasCurrentSchema(this.db, SELECTION_SCHEMA)) return;
+      const existing = this.db.prepare(`
+        SELECT name, sql FROM sqlite_schema WHERE type = 'table'
+          AND name IN ('candidate_forms', 'api_request_ledger', 'sourcing_quotes_1688')
+      `).all();
+      for (const { name, sql } of existing) {
+        const oldProvider = name === 'api_request_ledger' && !sql.includes("'sp_api'");
+        const oldQuote = name === 'sourcing_quotes_1688' && (
+          !sql.includes("'superseded_uncompetitive'") || sql.includes('domestic_freight_cny_total IS NOT NULL') ||
+          !/actual_complete_sets\s*>=\s*0\b/i.test(sql) && /actual_complete_sets\s*>=\s*1\s*\)/i.test(sql)
+        );
+        if (oldProvider || oldQuote) throw new Error(`Unsupported legacy CHECK constraint on ${name}. Open a migrated selection database.`);
+      }
+      const fresh = existing.length === 0;
       this.db.exec(SCHEMA_SQL);
-      for (const table of Object.keys(ADDITIVE_COLUMNS)) this._addMissingColumns(table);
-      this._backfillLegacyData();
-      this.reservoir.migrate();
-      this._ensureDefaultQueues({ fresh: false });
+      if (!fresh) {
+        for (const table of Object.keys(ADDITIVE_COLUMNS)) this._addMissingColumns(table);
+        this._backfillLegacyData();
+      }
+      this.reservoir.migrate({ fresh });
+      this._ensureDefaultQueues({ fresh });
+      markSchemaCurrent(this.db, SELECTION_SCHEMA);
     });
-  }
-
-  _hasCurrentSchema(catalog) {
-    if (catalog.required_objects !== REQUIRED_SCHEMA_OBJECTS.length || apiLedgerNeedsRebuild(catalog.api_ledger) ||
-        sourcingQuotesNeedRebuild(catalog.quotes)) return false;
-    try {
-      this.db.prepare(SCHEMA_COLUMN_PROBE);
-      return true;
-    } catch (error) {
-      if (error.errcode !== 1 || !error.message.startsWith('no such column:')) throw error;
-      return false;
-    }
   }
 
   _tableColumns(tableName) {
@@ -1034,67 +997,6 @@ export class SelectionStore {
         this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${additiveColumnSql(table, column)};`);
       }
     }
-  }
-
-  _rebuildLegacyTable(table, { columns, indexes, needsRebuild, updateCopiedRows, afterReplace }) {
-    const ddl = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?");
-    const previous = ddl.get(table)?.sql;
-    if (!previous || !needsRebuild(previous)) return;
-    this.db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      this._withImmediateTx(() => {
-        if (ddl.get(table)?.sql !== previous) return;
-        this._addMissingColumns(table);
-        const replacement = `${table}_v2`;
-        this.db.exec(`
-          CREATE TABLE ${replacement} (
-${columns}
-          );
-        `);
-        const columnList = [...this._tableColumns(replacement)].join(', ');
-        this.db.exec(`INSERT INTO ${replacement} (${columnList}) SELECT ${columnList} FROM ${table};`);
-        updateCopiedRows?.(replacement);
-        this.db.exec(`
-          DROP TABLE ${table};
-          ALTER TABLE ${replacement} RENAME TO ${table};
-          ${indexes}
-        `);
-        afterReplace?.(previous);
-      });
-    } finally {
-      this.db.exec('PRAGMA foreign_keys = ON;');
-    }
-  }
-
-  _migrateApiLedgerProviderCheckIfNeeded() {
-    this._rebuildLegacyTable('api_request_ledger', {
-      columns: API_REQUEST_LEDGER_V2_COLUMNS,
-      indexes: API_REQUEST_LEDGER_BASE_INDEXES,
-      needsRebuild: apiLedgerNeedsRebuild,
-    });
-  }
-
-  _migrateSourcingQuotesCheckIfNeeded() {
-    this._rebuildLegacyTable('sourcing_quotes_1688', {
-      columns: SOURCING_QUOTES_V2_COLUMNS,
-      indexes: SOURCING_QUOTES_INDEXES,
-      needsRebuild: sourcingQuotesNeedRebuild,
-      updateCopiedRows: replacement => this.db.exec(`
-        UPDATE ${replacement} SET actual_complete_sets = 0
-          WHERE quote_status NOT IN ('verified', 'superseded_uncompetitive') AND (actual_complete_sets = ${BUSINESS_THRESHOLDS.min_order_units}
-            OR (json_valid(order_plan_json) AND actual_complete_sets = json_extract(order_plan_json, '$.actual_complete_sets')));
-      `),
-      afterReplace: previous => {
-        if (!legacyQuotesRequireFreight(previous)) return;
-        // ADR-0002: re-rank same-spec quotes to correct legacy freight-distorted rankings.
-        const legacyForms = this.db.prepare(
-          "SELECT DISTINCT form_id FROM sourcing_quotes_1688 WHERE quote_status = 'superseded_uncompetitive'",
-        ).all();
-        for (const row of legacyForms) {
-          this._rerankSameSpecBareGoodsLocked(row.form_id);
-        }
-      },
-    });
   }
 
   _rerankSameSpecBareGoodsLocked(formId, { spec_version = null, spec_variant_key = undefined, as_of_date = null } = {}) {
@@ -1222,7 +1124,7 @@ ${columns}
   }
 
   close() {
-    this.db.close();
+    closeOwnedSqlite(this.db, this._readOnlyTempDir);
   }
 
   // ---------------------------------------------------------------------------
@@ -2268,24 +2170,6 @@ ${columns}
     };
   }
 
-  /**
-   * Count actual dispatched/reserved/completed incremental requests for a form,
-   * excluding confirmed pre-dispatch local failures (status = 'failed').
-   */
-  countIncrementalRequestsForForm(formId, stages = ['gate1b', 'gate2_3']) {
-    if (!Array.isArray(stages) || stages.length === 0) return 0;
-    const placeholders = stages.map(() => '?').join(',');
-    const row = this.db.prepare(`
-      SELECT COUNT(*) AS cnt
-      FROM api_request_ledger
-      WHERE form_id = ?
-        AND mode = 'fresh_observation'
-        AND (status != 'failed' OR sif_units > 0 OR ss_mcp_units > 0 OR ss_web_realtime_tasks > 0 OR exa_calls > 0)
-        AND stage IN (${placeholders})
-    `).get(formId, ...stages);
-    return row.cnt;
-  }
-
   // ---------------------------------------------------------------------------
   // 2. raw_leads & lead_form_links
   // ---------------------------------------------------------------------------
@@ -2726,19 +2610,6 @@ ${columns}
     });
   }
 
-  setFormCooldown(formId, cooldownUntil, reason = null) {
-    this._assertWritable();
-    const until = cooldownUntil === null ? null : assertIsoDateOnly(cooldownUntil, 'cooldown_until');
-    const cleanReason = nonemptyStr(reason) ? sanitizeDiagnosticText(reason.trim()) : null;
-    const res = this.db.prepare(`
-      UPDATE candidate_forms
-      SET cooldown_until = ?, cooldown_reason = ?, updated_at = ?
-      WHERE form_id = ?
-    `).run(until, cleanReason, this._now(), formId);
-    if (res.changes !== 1) throw new Error(`Form ${formId} not found.`);
-    return this.getCandidateForm(formId);
-  }
-
   updateFormLifecycle(formId, lifecycleStatus, {
     gate1a_result = undefined,
     gate1b_result = undefined,
@@ -2925,6 +2796,11 @@ ${columns}
         orderPlan.vision_inspection = { spec_match_verdict, component_gaps };
       }
       if (quote.pkg_confirmed_by_factory === true) orderPlan.pkg_confirmed_by_factory = true;
+      if (quote.bare_product_set_weight_g > 0) orderPlan.bare_product_set_weight_g = quote.bare_product_set_weight_g;
+      if (quote.package_clamped_to_bare_envelope) {
+        orderPlan.package_clamped_to_bare_envelope = true;
+        orderPlan.outer_dimensions_mm = quote.outer_dimensions_mm;
+      }
       orderPlan.pricing_basis = verified.pricing_basis ?? (prospectiveIsBareGoods ? 'bare_goods_1688' : 'landed_domestic_explicit');
       if (verified.domestic_freight_advisory_cny_total !== null && verified.domestic_freight_advisory_cny_total !== undefined) {
         orderPlan.domestic_freight_advisory_cny_total = verified.domestic_freight_advisory_cny_total;
@@ -3058,11 +2934,6 @@ ${columns}
       quote: this.getQuoteById(quoteId),
       order_plan: orderPlan,
     };
-  }
-
-  supersedeUncompetitiveQuotesForForm(formId, { spec_version = null, spec_variant_key = undefined } = {}) {
-    this._assertWritable();
-    return this._rerankSameSpecBareGoodsLocked(formId, { spec_version, spec_variant_key });
   }
 
   recordSourcingQuotesBatch1688(quotes, options) {
@@ -3392,36 +3263,6 @@ ${columns}
           record.input_sha256, record.receipt_sha256, serializeCardArtifact(this.db, record.packet), sourceDir);
       }
     });
-  }
-
-  appendEvaluationReviewNotes(evaluationId, notes) {
-    this._assertWritable();
-    if (!Array.isArray(notes) || notes.length === 0) throw new TypeError('notes must be a nonempty array.');
-    const existing = this.db.prepare('SELECT * FROM evaluations WHERE evaluation_id = ?').get(evaluationId);
-    if (!existing) throw new Error(`Evaluation ${evaluationId} not found.`);
-    const clean = notes.map(n => {
-      if (typeof n === 'string') return { kind: 'CALIBRATION_NOTE', note: sanitizeDiagnosticText(n) };
-      assertNoRawPii(n, 'evaluation.review_note');
-      return {
-        kind: nonemptyStr(n.kind) ? n.kind.trim() : 'CALIBRATION_NOTE',
-        reviewer: nonemptyStr(n.reviewer) ? n.reviewer.trim() : null,
-        observed_at: nonemptyStr(n.observed_at) ? n.observed_at.trim() : this._now().slice(0, 10),
-        note: sanitizeDiagnosticText(String(n.note ?? n.message ?? '')),
-      };
-    });
-    const prev = existing.review_notes_json ? JSON.parse(existing.review_notes_json) : [];
-    const seen = new Set(prev.map(n => canonicalJson(n)));
-    const merged = [...prev];
-    for (const n of clean) {
-      const key = canonicalJson(n);
-      if (!seen.has(key)) {
-        seen.add(key);
-        merged.push(n);
-      }
-    }
-    this.db.prepare('UPDATE evaluations SET review_notes_json = ? WHERE evaluation_id = ?')
-      .run(canonicalJson(merged), evaluationId);
-    return { ...this.db.prepare('SELECT * FROM evaluations WHERE evaluation_id = ?').get(evaluationId) };
   }
 
   // ---------------------------------------------------------------------------
@@ -3909,10 +3750,6 @@ ${columns}
       numericMarginFraction: null,
       meetsFloor: false,
     };
-  }
-
-  _hasRealizedRecalcMargin(recalc) {
-    return this._inspectRecalculatedMargin(recalc).isRealized;
   }
 
   /**

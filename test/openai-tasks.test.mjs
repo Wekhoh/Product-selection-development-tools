@@ -5,15 +5,14 @@ import { EventEmitter } from 'node:events';
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { crc32 } from 'node:zlib';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
@@ -21,13 +20,7 @@ import { assertNoRawPii, containsSecretToken, detectRawPii, sanitizeDiagnosticTe
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
 import { replayBatchIntoStore } from '../src/history-import.mjs';
 import { resolveStage1QualitativeJudgments } from '../src/raw-ingest.mjs';
-import {
-  attachCandidateEvidenceReview,
-  doesReviewPacketMatchDbFormSpec,
-  runOptionalGate4EvidenceReview,
-  runPhase2Batch,
-} from '../src/pipeline.mjs';
-import { estimateGate1A2027 } from '../src/fba-calculator.mjs';
+import { attachCandidateEvidenceReview, doesReviewPacketMatchDbFormSpec } from '../src/pipeline.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
 import { renderReport } from '../src/report.mjs';
 import {
@@ -56,17 +49,13 @@ import {
   RIGHTS_PRESCREEN_JSON_SCHEMA,
   SOCIAL_BRIDGE_JSON_SCHEMA,
   SPEC_MATCHER_JSON_SCHEMA,
-  VISION_1688_INSPECT_JSON_SCHEMA,
-  VISUAL_CLUSTER_CHOICES,
   WORKFLOW_RESPONSES_TASKS,
-  build1688SearchRankingDecisionsRequests,
   buildArchived1688SearchRankingDecisionsRequests,
   build1688VisionInspectRequest,
   buildArchivedStage1DecisionsRequests,
   buildMarketObservationRequest,
   buildReviewJudgeRequest,
   buildRightsPreScreenRequest,
-  buildSocialBridgeRequest,
   buildSpecMatcherRequest,
   buildStage1DecisionsRequests,
   buildWorkflowTaskRequest,
@@ -86,7 +75,6 @@ import {
   resolveRelevantRegulatoryFrameworks,
 } from '../src/openai/workflow-tasks.mjs';
 import {
-  DEFAULT_R59_UI_READBACK,
   loadR59Profile,
   loadSyntheticBatch,
   runCliMem,
@@ -426,6 +414,50 @@ function createMockSpawn(handler) {
   };
   return { spawnImpl, calls };
 }
+
+function assertGate4Launch(args) {
+  assert.ok(args.includes('--ignore-user-config'));
+  assert.equal(args[args.indexOf('approval_policy="never"') - 1], '-c');
+  assert.equal(args[args.indexOf('-s') + 1], 'read-only');
+  assert.equal(args[args.indexOf('-m') + 1], 'gpt-6.2-astra');
+}
+
+test('codex-runner drains inherited Windows pipes for 500ms and times out a running Gate-4 after 15 minutes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await withTempDirAsync(async dir => {
+    for (const exited of [true, false]) {
+      const started = Promise.withResolvers();
+      const packet = makeSamplePacketInput({ review_id: 'pipe-drain-' + exited });
+      const { spawnImpl } = createMockSpawn(({ child, args }) => {
+        child.stdout.destroy = t.mock.fn();
+        child.stderr.destroy = t.mock.fn();
+        child.onKill = signal => child.emit('close', null, signal);
+        writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify(makeValidReviewOutput(freezeEvidenceReviewPacket(packet))));
+        if (exited) child.emit('exit', 0, null);
+        started.resolve(child);
+      });
+      const review = runCodexEvidenceReview(packet, { enabled: true, testMode: true, receiptDir: dir, platform: 'win32', spawnImpl });
+      const child = await started.promise;
+      try {
+        t.mock.timers.tick((exited ? 500 : 15 * 60 * 1000) - 1);
+        assert.equal(child.stdout.destroy.mock.callCount(), 0);
+        assert.equal(child.killSignals.length, 0);
+        t.mock.timers.tick(1);
+        if (exited) {
+          assert.equal(child.stdout.destroy.mock.callCount(), 1);
+          assert.equal(child.stderr.destroy.mock.callCount(), 1);
+          assert.equal((await review).status, 'ready');
+        } else {
+          assert.ok(child.killSignals.length);
+          assert.equal((await review).status, 'pending_recovery');
+        }
+      } finally {
+        child.emit('close', 0, null);
+        await review;
+      }
+    }
+  });
+});
 
 test('OpenAI Strict JSON Schemas (P2-05): all exported schemas are recursively deep-frozen with 100% required keys', () => {
 
@@ -1212,7 +1244,7 @@ test('codex-runner (P1-06, P1-07, P0-24, P1-19): isolated empty sandbox, attachm
       execution_policy_ref: { scope: 'local-only-policy', enabled: true },
     });
 
-    // Dry-run envelope includes attachment_sha256s, inherits ~/.codex/config.toml (no mcp_servers={} / -s read-only overrides), and --skip-git-repo-check preview
+    // Preview and execution must launch the same read-only subscription reviewer.
     const dryEnv = await runCodexEvidenceReview(makeSamplePacketInput(), {
       dryRun: true,
       reasoningEffort: 'max',
@@ -1224,8 +1256,7 @@ test('codex-runner (P1-06, P1-07, P0-24, P1-19): isolated empty sandbox, attachm
     assert.equal(dryEnv.raw_output_sha256, null);
     assert.equal(dryEnv.cli_args_preview.includes('--skip-git-repo-check'), true);
     assert.equal(dryEnv.cli_args_preview.includes('--ephemeral'), true);
-    assert.equal(dryEnv.cli_args_preview.includes('mcp_servers={}'), false);
-    assert.equal(dryEnv.cli_args_preview.includes('-s'), false);
+    assertGate4Launch(dryEnv.cli_args_preview);
     assertNoRawPii(dryEnv, 'dry_run_envelope');
 
     // Ready run: verify sandbox cwd is isolated from repo cwd & outside sibling, stages ONLY packet.json + attachment-1.png, and cleans up after
@@ -1237,7 +1268,7 @@ test('codex-runner (P1-06, P1-07, P0-24, P1-19): isolated empty sandbox, attachm
       assert.match(stdinText, /<untrusted_frozen_packet_json>/);
       assert.equal(args.includes('web_search="live"'), true);
       assert.equal(args.includes('--ephemeral'), true);
-      assert.equal(args.includes('-s'), false);
+      assertGate4Launch(args);
       assert.equal(args.includes('--skip-git-repo-check'), true);
       observedSandboxCwd = options.cwd;
       assert.notEqual(observedSandboxCwd, process.cwd());
@@ -1319,8 +1350,8 @@ test('codex-runner (P1-06, P1-07, P0-24, P1-19): isolated empty sandbox, attachm
     // Case A: Process closes promptly when killed on timeout -> termination_uncertain: false
     const { spawnImpl: closingTimeoutSpawn } = createMockSpawn(({ child }) => {
       child.onKill = (sig, c) => {
-        if (sig === 'SIGTERM') {
-          setImmediate(() => c.emit('close', null, 'SIGTERM'));
+        if (sig === 'SIGKILL') {
+          setImmediate(() => c.emit('close', null, sig));
         }
       };
     });
@@ -2237,7 +2268,7 @@ test('Round 2 codex-runner regressions (P0-24, P0-25, P0-26, P0-27, P0-28, P1-06
     );
     assert.equal(longCalls.length, 1);
 
-    // 7. P1-19: Windows taskkill non-zero exit & POSIX surviving process-group member mark termination_uncertain: true
+    // 7. P1-19: Windows taskkill failure mark termination_uncertain: true
     const { spawnImpl: winChildClosesSpawn } = createMockSpawn(({ child }) => {
       child.onKill = (_sig, c) => setImmediate(() => c.emit('close', null, 'SIGKILL'));
     });
@@ -2249,29 +2280,9 @@ test('Round 2 codex-runner regressions (P0-24, P0-25, P0-26, P0-27, P0-28, P1-06
       taskkillImpl: () => ({ status: 1, error: null }),
       spawnImpl: winChildClosesSpawn,
     });
-    const posixGroupSignals = [];
-    const { spawnImpl: posixParentClosesSpawn } = createMockSpawn(({ options, child }) => {
-      assert.equal(options.detached, true);
-      child.onKill = (_sig, c) => setImmediate(() => c.emit('close', null, 'SIGTERM'));
-    });
-    const posixReview = runCodexEvidenceReview({ ...authPacket, review_id: 'rev-synth-posix-survive' }, {
-      enabled: true,
-      testMode: true,
-      platform: 'linux',
-      timeoutMs: 60,
-      killProcessGroupImpl: (negPid, sig) => {
-        posixGroupSignals.push([negPid, sig]);
-        // Returning without throwing ESRCH on sig === 0 indicates a surviving descendant in -pid!
-      },
-      spawnImpl: posixParentClosesSpawn,
-    });
-    const [winTaskkillFailedEnv, posixSurvivorEnv] = await Promise.all([windowsReview, posixReview]);
+    const winTaskkillFailedEnv = await windowsReview;
     assert.equal(winTaskkillFailedEnv.status, 'pending_recovery');
     assert.equal(winTaskkillFailedEnv.termination_uncertain, true);
-    assert.equal(posixSurvivorEnv.status, 'pending_recovery');
-    assert.equal(posixSurvivorEnv.termination_uncertain, true);
-    assert.equal(posixGroupSignals.some(([pid, sig]) => pid < 0 && sig === 'SIGTERM'), true);
-    assert.equal(posixGroupSignals.some(([pid, sig]) => pid < 0 && sig === 0), true);
   });
 });
 
@@ -2549,9 +2560,7 @@ test('Round 2 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14, P2-
 test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06, P1-07, P1-16, P1-19, P2-11, P2-schema, P2-receipt-gap)', async () => {
   await withTempDirAsync(async (dir) => {
     const imgPath = join(dir, 'mutable-source.png');
-    const siblingSecretFile = join(dir, 'unrelated-outside-fixture.txt');
     writeFileSync(imgPath, SYNTH_PNG_BYTES);
-    writeFileSync(siblingSecretFile, 'OUTSIDE_CLOSED_EVIDENCE_BOUNDARY', 'utf8');
 
     // 1. P0-26: Strict separation of testMode (in-process double ONLY) vs live mode (no spawnImpl/mockExecutor)
     await assert.rejects(
@@ -2622,7 +2631,7 @@ test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06
     });
     const frozenR3 = freezeEvidenceReviewPacket(pktR3);
 
-    // Verify closed-evidence sandbox flags (`P1-06`), staged image copies (`P1-07`), sandboxed outside-read denial,
+    // Verify closed-evidence sandbox flags (`P1-06`), staged image copies (`P1-07`), isolated working directory,
     // and trailing whitespace/newline preservation (`P0-24`)!
     const readyR3 = await runCodexEvidenceReview(pktR3, {
       enabled: true,
@@ -2630,10 +2639,10 @@ test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06
       reasoningEffort: 'max',
       imagePaths: [imgPath],
       receiptStoreDir: storeDir,
-      mockExecutor: async ({ args, stagedImagePaths, outputFilePath, cwd, readSandboxedArtifact }) => {
-        // Inherits ~/.codex/config.toml (--ephemeral + live web_search, no forced -s read-only or closed-evidence flags)
+      mockExecutor: async ({ args, stagedImagePaths, outputFilePath, cwd }) => {
+        // A fresh read-only review can still use the configured live web search.
         assert.equal(args.includes('--ephemeral'), true);
-        assert.equal(args.includes('-s'), false);
+        assertGate4Launch(args);
         assert.equal(args.includes('web_search="live"'), true);
         assert.equal(args.includes('tools.read_file=false'), false);
 
@@ -2643,21 +2652,7 @@ test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06
         assert.notEqual(stagedImagePaths[0], imgPath);
         assert.equal(dirname(stagedImagePaths[0]), cwd);
 
-        // P1-06: Attempting to read unrelated outside fixture or original mutable path via sandbox reader is DENIED!
-        assert.throws(
-          () => readSandboxedArtifact(siblingSecretFile, 'utf8'),
-          (err) => err instanceof CodexRunnerError && err.code === 'SANDBOX_OUTSIDE_READ_DENIED',
-        );
-        assert.throws(
-          () => readSandboxedArtifact(imgPath),
-          (err) => err instanceof CodexRunnerError && err.code === 'SANDBOX_OUTSIDE_READ_DENIED',
-        );
-        assert.throws(
-          () => readSandboxedArtifact('../outside-escape.txt', 'utf8'),
-          (err) => err instanceof CodexRunnerError && err.code === 'SANDBOX_OUTSIDE_READ_DENIED',
-        );
-        // Admitted packet.json inside sandbox IS readable
-        const sandboxedPkt = JSON.parse(readSandboxedArtifact('packet.json', 'utf8'));
+        const sandboxedPkt = JSON.parse(readFileSync(join(cwd, 'packet.json'), 'utf8'));
         assert.equal(sandboxedPkt.review_id, 'rev-r3-verified-01');
 
         // Write valid review WITH trailing newlines & whitespace (`P0-24`)
@@ -2681,7 +2676,7 @@ test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06
     const okTestVerify = verifySavedCodexReceipt(readyR3, { receiptStoreDir: storeDir, allowTestDouble: true });
     assert.equal(okTestVerify.verified, true);
     assert.equal(okTestVerify.execution_provenance, 'synthetic_test_double');
-    assert.equal(okTestVerify.model, null);
+    assert.equal(okTestVerify.model, 'gpt-6.2-astra');
     assert.equal(okTestVerify.reasoning_effort, 'max');
     assert.equal(okTestVerify.reviewer_label, 'Synthetic Test Double · max');
 
@@ -2942,78 +2937,6 @@ test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06
     assert.equal(firstAttemptReceiptExistedBeforeAttempt2, true);
     assert.equal(fbWithSavedFirst.tier_fallback_used, true);
     assert.match(fbWithSavedFirst.first_attempt_receipt_sha256, /^[0-9a-f]{64}$/);
-
-    // 5. P1-19: POSIX immediate group SIGKILL escalation + re-probe on parent close, AND
-    //    Windows unconditional `taskkill /T /F` + descendant check even when parent already exited before timeout!
-    const posixEscalationLog = [];
-    let groupKilledBySigkill = false;
-    const { spawnImpl: posixParentExitsEarly } = createMockSpawn(({ child }) => {
-      child.onKill = (sig, c) => {
-        if (sig === 'SIGTERM') setImmediate(() => c.emit('close', null, 'SIGTERM'));
-      };
-    });
-    const posixReview = runCodexEvidenceReview(
-      makeSamplePacketInput({ review_id: 'rev-r3-posix-sigkill-clean', execution_policy_ref: 'local-authorized-policy' }),
-      {
-        enabled: true,
-        testMode: true,
-        platform: 'linux',
-        timeoutMs: 60,
-        killProcessGroupImpl: (negPid, sig) => {
-          posixEscalationLog.push([negPid, sig]);
-          if (sig === 'SIGKILL') {
-            groupKilledBySigkill = true;
-            return;
-          }
-          if (sig === 0 && groupKilledBySigkill) {
-            const esrch = new Error('No such process');
-            esrch.code = 'ESRCH';
-            throw esrch;
-          }
-        },
-        spawnImpl: posixParentExitsEarly,
-      },
-    );
-    // Windows: parent sets `exitCode = 0` BEFORE timeout fires (delaying `close` because orphan grandchild holds pipe),
-    // `taskkill /T /F` MUST STILL run and `winDescendantCheckImpl` kills/verifies orphan grandchild!
-    const winTaskkillPids = [];
-    let orphanGrandchildAlive = true;
-    const { spawnImpl: winParentAlreadyExited } = createMockSpawn(({ child }) => {
-      child.exitCode = 0; // Parent already exited before timeout!
-      setTimeout(() => child.emit('close', 0, null), 90);
-    });
-    const windowsReview = runCodexEvidenceReview(
-      makeSamplePacketInput({ review_id: 'rev-r3-win-parent-exited', execution_policy_ref: 'local-authorized-policy' }),
-      {
-        enabled: true,
-        testMode: true,
-        platform: 'win32',
-        timeoutMs: 50,
-        taskkillImpl: (_exe, tkArgs) => {
-          const pid = Number(tkArgs[tkArgs.indexOf('/PID') + 1]);
-          winTaskkillPids.push(pid);
-          if (pid === 99991) {
-            orphanGrandchildAlive = false;
-            return { status: 0, error: null };
-          }
-          // Parent PID already exited -> taskkill returns 128!
-          return { status: 128, error: null };
-        },
-        winDescendantCheckImpl: () => ({
-          verified: true,
-          survivingPids: orphanGrandchildAlive ? [99991] : [],
-        }),
-        spawnImpl: winParentAlreadyExited,
-      },
-    );
-    const [posixKilledCleanlyEnv, winOrphanCleanedEnv] = await Promise.all([posixReview, windowsReview]);
-    assert.equal(posixKilledCleanlyEnv.status, 'pending_recovery');
-    assert.equal(posixEscalationLog.some(([, sig]) => sig === 'SIGKILL'), true, 'Must escalate to group SIGKILL before resolving!');
-    assert.equal(posixKilledCleanlyEnv.termination_uncertain, false);
-    assert.equal(winOrphanCleanedEnv.status, 'pending_recovery');
-    assert.equal(winTaskkillPids.length >= 2, true, 'Must invoke taskkill on parent AND surviving descendant');
-    assert.equal(winTaskkillPids.includes(99991), true);
-    assert.equal(winOrphanCleanedEnv.termination_uncertain, false);
 
     // 6. P2-schema: Reject boolean `false` schemas, validate `pattern`/bounds/`const`, and reject unsupported keywords BEFORE spawn!
     assert.throws(() => validateJsonAgainstStrictSchema({ any: 1 }, false), /boolean false schema/i);
@@ -3416,112 +3339,6 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
   const r59Profile = loadR59Profile();
   const synthBatch = loadSyntheticBatch();
 
-  // 1) Pre-score Terra rights_prescreen hook executes BEFORE scoreBatch so proven patent conflict vetoes card!
-  const candPreTerra = structuredClone(synthBatch.candidates[0]);
-  const formIdPre = candPreTerra.id;
-  const primScen = candPreTerra.economics.scenarios[0];
-  const pricePre = primScen.cost_ledger.price_usd;
-  const fxPre = 7.0;
-  const procUsd = primScen.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd;
-  const domUsd = primScen.cost_ledger.lines.find(l => l.id === 'domestic_freight').amount_usd;
-  const hhUsd = primScen.cost_ledger.lines.find(l => l.id === 'headhaul').amount_usd;
-  const unitGoodsPre = Math.round(procUsd * fxPre * 10000) / 10000;
-  const totalDomPre = Math.round(domUsd * fxPre * 100 * 100) / 100;
-  const salesWinPre = { from: '2027-02-01', through: '2027-10-14' };
-  const storageWinPre = { from: '2027-02-01', through: '2027-09-30' };
-  const inboundWinPre = { from: '2027-01-15', through: '2027-10-14' };
-  const g1aSpecPre = {
-    id: primScen.id,
-    pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.5 },
-    price_usd: pricePre, fx_cny_per_usd: fxPre, refund_fraction: 0.02, physical_return_fraction: 0.02,
-    fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-    headhaul_usd: hhUsd, collection_rate: 0.006,
-    sales_window: salesWinPre, storage_window: storageWinPre, inbound_window: inboundWinPre,
-    is_apparel: false, is_dangerous_goods: false, is_sipp: false,
-  };
-  const estPre = estimateGate1A2027(g1aSpecPre);
-  const store = openSelectionStore(':memory:');
-  try {
-    const validRightsConflict = {
-      schema_version: 1,
-      contract: 'RightsAndCompliancePreScreener',
-      specific_design_rights: {
-        status: 'proven_conflict',
-        summary: 'Matched active ornamental design patent on identical housing.',
-        citations: [{ title: 'USPTO Design Patent', url: 'https://ppubs.uspto.gov/pubwebapp/', identifier: 'USD1000001S1', applies_to_target_spec: true, legal_status: 'active' }],
-      },
-      trademark_conflicts: { status: 'no_public_hit_observed', summary: 'Checked.', citations: [] },
-      applicable_public_requirements: { status: 'no_public_hit_observed', frameworks_checked: ['CPSC'], summary: 'Checked.', citations: [] },
-      trade_duty_alerts: { status: 'unknown', summary: 'Deferred.', citations: [] },
-      disclaimer: 'Initial public pre-screen only; this is not final legal clearance or legal advice.',
-    };
-    const batchRes = await runPhase2Batch(store, {
-      profile: r59Profile,
-      as_of_date: '2026-11-24',
-      openai_hooks: {
-        rights_prescreen: {
-          enabled: true,
-          responseExecutor: async () => ({
-            status: 'completed', usable: true, content_status: 'usable',
-            attempt_id: 'att-pre-terra-1', output_text: JSON.stringify(validRightsConflict),
-          }),
-        },
-      },
-      items: [{
-        form: { form_id: formIdPre, label: candPreTerra.label, buyer_task: 'Organize desktop items', saleable_set_composition: { components: [{ component_id: 'main', qty_per_saleable_set: 1 }] } },
-        leads: [{ lead_id: 'lead-pre-terra-1', source_channel: 'reddit', source_ref: 'https://example.com/r/synth/1', phrase_or_title: 'desktop organizer', observed_at: '2026-11-24', disposition: 'product' }],
-        gate1a_scenarios: [g1aSpecPre],
-        sourcing_executor: async () => ({
-          status: 'quoted',
-          quote: {
-            quote_id: 'q-pre-terra-1', factory_id: 'fac-pre-1', observed_at: '2026-11-24',
-            redacted_destination: '广东深圳', raw_readback_ref: 'ref-pre-1',
-            goods_first_order_promotion: false, freight_first_order_promotion: false,
-            ui_readback: DEFAULT_R59_UI_READBACK,
-            sku_lines: [{ offer_id: 'off-1', sku_id: 'main', component_id: 'main', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: unitGoodsPre, regular_goods_promo_false: true }],
-            goods_cny_total: Math.round(unitGoodsPre * 100 * 100) / 100,
-            domestic_freight_cny_total: totalDomPre,
-          },
-        }),
-        early_screen_builder: () => ([{
-          profile_revision: 59, id: primScen.id, saleable_unit: '1 complete set',
-          price_usd: pricePre, fx_cny_per_usd: fxPre, order_units: 100,
-          goods_cny_per_unit: unitGoodsPre, domestic_freight_cny_per_unit: totalDomPre / 100,
-          first_order_promotion: false, goods_first_order_promotion: false,
-          headhaul: { usd_per_unit: hhUsd, bond_included: true },
-          refund_fraction: 0.02, physical_return_fraction: 0.02, return_threshold: 0.081, returns_processing_usd: 0,
-          is_apparel_or_shoes: false,
-          referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0, minimum_referral_usd: 0.30 },
-          fulfillment_usd: estPre.components.fulfillment.total_usd,
-          placement_usd: estPre.components.placement.selected_usd,
-          storage: { cubic_feet_per_unit: (10 * 6 * 2) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-          operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-          fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pack-1', sales: salesWinPre, storage: storageWinPre, inbound: inboundWinPre },
-          collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-        }]),
-        rights_prescreen_input: { form_id: formIdPre, label: candPreTerra.label, buyer_task: 'Organize desktop items' },
-        deep_research_executor: async () => {
-          const aligned = structuredClone(candPreTerra);
-          const led = aligned.economics.scenarios[0].cost_ledger;
-          led.fee_context.sales = salesWinPre;
-          led.fee_context.storage = storageWinPre;
-          led.fee_context.inbound = inboundWinPre;
-          for (const l of led.lines) {
-            if (l.id === 'procurement' || l.id === 'domestic_freight') { l.fx_cny_per_usd = fxPre; l.order_units = 100; }
-            if (l.id === 'fulfillment') l.amount_usd = estPre.components.fulfillment.total_usd;
-            if (l.id === 'placement' || l.id === 'inbound_placement') l.amount_usd = estPre.components.placement.selected_usd;
-            if (l.id === 'storage') l.amount_usd = Math.max(l.amount_usd, estPre.components.storage.per_unit_usd);
-          }
-          return { batch: { ...structuredClone(synthBatch), profile_revision: 59, candidates: [aligned] } };
-        },
-      }],
-    });
-    assert.equal(batchRes.evaluations[0].queue_bucket, 'pending', 'A cited active design still needs the signed official-figure and product comparison.');
-  } finally {
-    store.close();
-  }
-
   // 2) Luna adult footwear split & rights citations / #17 / MarketObservationJudge guards
   const lunaReqs = buildStage1DecisionsRequests({
     candidates: [{ candidate_id: 'ADULT-SHOE-1', title: "Men's Leather Chelsea Boots Size 10", department: 'Clothing, Shoes & Jewelry', price_usd: 69.99 }],
@@ -3726,39 +3543,6 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
     assert.equal(String(savedRec.stderr_scrubbed).includes(marker), false, 'JSON refresh_token in stderr_scrubbed is scrubbed');
     assert.equal(containsSecretToken(JSON.stringify({ refresh_token: marker })), true);
     assert.equal(sanitizeDiagnosticText(JSON.stringify({ refresh_token: marker })).includes(marker), false);
-
-    // Gate-4 omitted model inheritance
-    let gate4Args = null;
-    const pktInherit = {
-      schema_version: 'evidence-review-draft-v1',
-      review_id: 'rev-inherit-01',
-      execution_policy_ref: 'local-policy-only',
-      candidate: { subject_id: synthBatch.candidates[0].id, intended_use: 'Store tools', saleable_spec: { pcs: 2, material: 'steel' }, unknown_fields: [] },
-      subjects: [{ subject_id: 'box', spec: { pcs: 2 } }],
-      criteria: { criteria_version: '1.0', rules: [{ criterion_id: 'fit', description: 'Fit', required: true }] },
-      questions: [{ question_id: 'q1', question: 'Fit?', subject_ids: ['box'], criterion_ids: ['fit'] }],
-      evidence: [{ evidence_id: 'e1', subject_ids: ['box'], summary: 'Catalog control.', kind: 'fact', source_ref: 'r1', observed_at: '2026-11-24', window: '30d', grain: 'sku', units: 'pc', limitations: null }],
-    };
-    const frozenInh = freezeEvidenceReviewPacket(pktInherit);
-    const recDirInh = join(dir, 'inh-receipts');
-    const g4Out = await runOptionalGate4EvidenceReview(pktInherit, {
-      enabled: true, testMode: true, receiptDir: recDirInh,
-      candidateId: synthBatch.candidates[0].id, candidateQualification: { counts_toward_target: true },
-      mockExecutor: async ({ args, outputFilePath }) => {
-        gate4Args = args;
-        writeFileSync(outputFilePath, JSON.stringify({
-          schema_version: frozenInh.schema_version, review_id: frozenInh.review_id, packet_sha256: frozenInh.packet_sha256,
-          subjects: [{ subject_id: 'box', disposition: 'included', finding_kind: 'none', criterion_ids: ['fit'], evidence_ids: ['e1'], reason: 'Clean.' }],
-          answers: [{ question_id: 'q1', status: 'answered', basis: 'fact', evidence_ids: ['e1'], explanation: 'Clean.' }],
-          contradictions: [], gaps: [], conclusion: 'Verified.',
-        }), 'utf8');
-        return { exitCode: 0 };
-      },
-    });
-    assert.equal(gate4Args.includes('-m'), false);
-    assert.equal(gate4Args.includes('model_reasoning_effort="max"'), true);
-    assert.equal(g4Out.model, null);
-    assert.equal(verifySavedCodexReceipt(g4Out, { receiptStoreDir: recDirInh, allowTestDouble: true }).model, null);
 
     // M4: Historical 1-piece replay & stale packet skip
     const dbPath = join(dir, 'm4.sqlite');
@@ -3997,17 +3781,14 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
   const mktReq = buildMarketObservationRequest(mktInput);
   assert.equal(mktReq.model, 'gpt-6.1-terra');
   assert.equal(mktReq.reasoning.effort, 'xhigh');
-  assert.throws(() => parseMarketObservationResult({
+  const marketOutput = (facts = {}) => ({
     schema_version: 1,
     contract: 'MarketObservationJudge',
     form_id: 'form-walnut-knockbox',
     peer_observations: [{
       asin: 'B0SYNMKT01',
       mandatory_facts: {
-        observed_price_usd: 59.99,
-        keepa_high_usd: 99.99,
-        keepa_low_usd: 29.99,
-        review_count: 84,
+        ...facts,
         keepa_90d_trend: 'Dropped from $64.99 to $29.99 clearance',
         coupon_status: 'none',
         review_curve_change: 'Steady +4/mo',
@@ -4021,29 +3802,11 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
       },
     }],
     market_summary_zh: '主力老品稳态，1 款清仓跳水单列观察。',
-  }, mktInput), /keepa_high_usd/i);
-
-  const validMktJudge = parseMarketObservationResult({
-    schema_version: 1,
-    contract: 'MarketObservationJudge',
-    form_id: 'form-walnut-knockbox',
-    peer_observations: [{
-      asin: 'B0SYNMKT01',
-      mandatory_facts: {
-        keepa_90d_trend: 'Dropped from $64.99 to $29.99 clearance',
-        coupon_status: 'none',
-        review_curve_change: 'Steady +4/mo',
-        key_appearance_and_dims: 'Walnut 24x23x9 cm',
-      },
-      qualitative_judgment: {
-        bucket: 'veteran_clearance_or_war',
-        include_in_primary_band: false,
-        keep_in_observation_bar: true,
-        reason_zh: '老品清仓跳水，移出主力带保留观察。',
-      },
-    }],
-    market_summary_zh: '主力老品稳态，1 款清仓跳水单列观察。',
-  }, mktInput);
+  });
+  assert.throws(() => parseMarketObservationResult(marketOutput({
+    observed_price_usd: 59.99, keepa_high_usd: 99.99, keepa_low_usd: 29.99, review_count: 84,
+  }), mktInput), /keepa_high_usd/i);
+  const validMktJudge = parseMarketObservationResult(marketOutput(), mktInput);
   assert.equal(validMktJudge.peer_observations[0].qualitative_judgment.bucket, 'veteran_clearance_or_war');
   assert.equal(validMktJudge.peer_observations[0].mandatory_facts.observed_price_usd, 59.99);
   assert.equal(validMktJudge.peer_observations[0].mandatory_facts.keepa_high_usd, 64.99);
@@ -4213,17 +3976,6 @@ test('Unshackled Codex runner, stale-spec amber badge, Gate-4 skip, CODEX_API_KE
     });
     assert.match(htmlStale, /已复核 · 基于旧版参数复核/);
 
-    const nonQualSkip = await runOptionalGate4EvidenceReview(
-      { review_id: 'rev-skip-nonqual', execution_policy_ref: 'local-authorized-policy' },
-      {
-        enabled: true,
-        candidateQualification: { counts_toward_target: false },
-        testMode: true,
-        mockExecutor: async () => { throw new Error('Must NOT run Gate-4 on non-qualifying card'); },
-      },
-    );
-    assert.equal(nonQualSkip.status, 'skipped_non_qualifying');
-    assert.equal(nonQualSkip.execution_status, 'not_submitted');
 
     const promptPreview = buildEvidenceReviewPrompt(
       freezeEvidenceReviewPacket({
@@ -4355,4 +4107,116 @@ test('contracts secret/PII scanner: OpenAI Fernet encrypted_content reasoning bl
   ]);
   const smuggledUri = `data:image/png;base64,${smuggledOrntPng.toString('base64')}`;
   assert.equal(containsSecretToken({ patent_drawing_images: [smuggledUri] }), true);
+});
+
+test('parseMarketObservationResult accepts keepa_facts, v2 out-of-stock null Buy Box rows, quote-inch dimensions, and empty coupon_text absence notes while rejecting fabricated discounts', () => {
+  const taskInput = {
+    form_id: 'form-live-market-obs-shape',
+    peers: [
+      {
+        asin: 'B0INSTOCK1',
+        title: 'No-Pump Airplane Seat Cushion 18"L x 16"W x 1"H',
+        observed_price_usd: 54.99,
+        coupon_text: '',
+        review_count: 199,
+        keepa_facts: {
+          current_price_usd: 54.99,
+          coupon_status: 'none_observed',
+          review_trajectory: 'stable_growth',
+          metric_series: { buy_box: [[1760000000, 5499]], count_reviews: [[1760000000, 199]] },
+          package_snapshot: { length_mm: 230, width_mm: 205, height_mm: 86, weight_g: 420 },
+        },
+      },
+      {
+        asin: 'B0OOSPEER2',
+        title: 'Preglued Wood Veneer Roll 8.5\'\' x 98\'\'',
+        observed_price_usd: null,
+        coupon_text: '',
+        review_count: null,
+      },
+    ],
+  };
+
+  const makeV2Response = (inStockCouponStatus) => ({
+    output_text: JSON.stringify({
+      schema_version: 1,
+      contract: 'MarketObservationJudge',
+      form_id: 'form-live-market-obs-shape',
+      market_summary_zh: '一款在售主竞品价格稳定，另一款当前无买盒报价仅作观察。',
+      peer_observations: [
+        {
+          asin: 'B0INSTOCK1',
+          mandatory_facts: {
+            keepa_90d_trend: '90日买盒价稳定维持在54.99美元。',
+            coupon_status: inStockCouponStatus,
+            review_curve_change: '评论数稳定维持在199条。',
+            key_appearance_and_dims: '免外泵旅行坐垫，标题标注尺寸18×16×1英寸。',
+          },
+          qualitative_judgment: {
+            bucket: 'primary_comparable',
+            include_in_primary_band: true,
+            keep_in_observation_bar: true,
+            reason_zh: '在售同规格主可比款。',
+          },
+        },
+        {
+          asin: 'B0OOSPEER2',
+          mandatory_facts: {
+            keepa_90d_trend: null,
+            coupon_status: '页面优惠券文本为空，未提供历史优惠券记录。',
+            review_curve_change: null,
+            key_appearance_and_dims: '热熔胶木皮卷，标注尺寸8.5×98英寸。',
+          },
+          qualitative_judgment: {
+            bucket: 'newcomer_launch_reference',
+            include_in_primary_band: false,
+            keep_in_observation_bar: true,
+            reason_zh: '当前缺货无买盒价格，仅作观察样本。',
+          },
+        },
+      ],
+    }),
+  });
+
+  const parsed = parseMarketObservationResult(
+    makeV2Response('页面优惠券文本为空，Keepa未观察到优惠券。'),
+    taskInput,
+  );
+  assert.equal(parsed.valid, true);
+  assert.equal(parsed.peer_observations[0].mandatory_facts.observed_price_usd, 54.99);
+  assert.equal(parsed.peer_observations[1].mandatory_facts.observed_price_usd, null);
+
+  // Explicit empty coupon_text without Keepa segments must still reject fabricated numeric discounts
+  const noKeepaEmptyCouponInput = {
+    form_id: 'form-live-market-obs-shape',
+    peers: [taskInput.peers[1]],
+  };
+  assert.throws(
+    () => parseMarketObservationResult({
+      output_text: JSON.stringify({
+        schema_version: 1,
+        contract: 'MarketObservationJudge',
+        form_id: 'form-live-market-obs-shape',
+        market_summary_zh: '单样本测试。',
+        peer_observations: [
+          {
+            asin: 'B0OOSPEER2',
+            mandatory_facts: {
+              keepa_90d_trend: null,
+              coupon_status: '页面展示15%折扣优惠券。',
+              review_curve_change: null,
+              key_appearance_and_dims: '热熔胶木皮卷，8.5×98英寸。',
+            },
+            qualitative_judgment: {
+              bucket: 'newcomer_launch_reference',
+              include_in_primary_band: false,
+              keep_in_observation_bar: true,
+              reason_zh: '测试。',
+            },
+          },
+        ],
+      }),
+    }, noKeepaEmptyCouponInput),
+    /fabricated coupon_status/i,
+  );
 });

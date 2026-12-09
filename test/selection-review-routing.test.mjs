@@ -8,7 +8,7 @@ import { readCardArtifact } from '../src/selection-artifacts.mjs';
 import { recordSelectionCardStep } from '../src/selection-loop-investigation.mjs';
 import { completedInvestigation, day, deepReceipts, investigation, observedFactoryPrice, reviewed, storeLead } from './helpers/card-receipts.mjs';
 import { loadR59Profile, makeSpApiFeesEstimate, runCliMem, withTempDirAsync } from './helpers/test-fixtures.mjs';
-import { bindQuoteEvidence, selectionEvidenceFixture } from './helpers/selection-evidence.mjs';
+import { bindQuoteEvidence, selectionEvidenceFixture, setQuoteDimensions } from './helpers/selection-evidence.mjs';
 
 test('lowering a batch limit carries a signed unshown card into the next delivery without another lookup', async () => {
   await withTempDirAsync('selection-unshown-', async dir => {
@@ -183,6 +183,118 @@ async function runCorrection(dir, { secondPrice, feeRate, secondInFile = false, 
     return { card, saved, disposition: row.disposition, status, reviews, factoryCalls, gate4: row.gate4_delivered };
   } finally { store.close(); }
 }
+
+test('a Gate-4 finding on a non-pricing peer seals unchanged economics after one review', async () => {
+  await withTempDirAsync('unchanged-packet-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const id = 'unchanged-card';
+      const entry = investigation(store, dir, id);
+      entry.step5_receipts = deepReceipts(store.getCandidateForm(id));
+      storeLead(store, id);
+      const packets = [];
+      await runSelectionAgentLoop({ store, profile: loadR59Profile(), batchId: id, asOfDate: day, limit: 1, maxWaves: 0,
+        specBaseDir: dir, receiptStoreDir: dir, reportDir: join(dir, 'report'), testHooks: { allowTestDoubleReceipt: true },
+        manifest: { investigations: { [id]: entry } },
+        providers: { async review({ form, candidate }) {
+          const bundle = await reviewed(form, dir, entry.sp_api_calibration_inputs.asin, 'included', { candidate,
+            otherFinding: { subject_id: 'B0OTHERSKU', disposition: 'pending', finding_kind: 'wrong_dimensions' } });
+          packets.push(bundle.envelope.packet_sha256);
+          return bundle;
+        } },
+      });
+      assert.equal(packets.length, 1, JSON.stringify(packets));
+      const row = store.db.prepare('SELECT next_action,disposition FROM selection_run_cards').get();
+      assert.deepEqual([row.next_action, row.disposition], ['sealed', 'pending_evidence']);
+    } finally { store.close(); }
+  });
+});
+
+test('Gate-4 keeps a comparable peer only when the sole dimension conflict is its factory carton and all priced packages pass', async () => {
+  await withTempDirAsync('carton-review-', async dir => {
+    for (const scope of ['carton', 'archived-carton', 'two-peers', 'product']) {
+      const store = openSelectionStore(':memory:');
+      try {
+        const cartonOnly = scope !== 'product';
+        const id = 'carton-scope-' + scope;
+        const items = scope === 'two-peers' ? ['B0SYNPEER1', 'B0SYNPEER2'].map((asin, i) =>
+          ({ asin, price: 40 + i, monthlySales: 1500, title: 'Synthetic desktop organizer' })) : undefined;
+        const entry = investigation(store, dir, id, { items });
+        const form = store.getCandidateForm(id);
+        entry.step5_receipts = deepReceipts(form);
+        if (scope === 'archived-carton') {
+          const old = await reviewed(form, dir, entry.sp_api_calibration_inputs.asin, 'included', { entry });
+          entry.gate4_receipt = old.envelope;
+          entry.evidence_review_packet = old.packet;
+        }
+        storeLead(store, id);
+        setQuoteDimensions(entry.quotes_1688[0], {
+          bare_product_length_mm: 238, bare_product_width_mm: 100, bare_product_height_mm: 75,
+          pkg_length_mm: 230, pkg_width_mm: 110, pkg_height_mm: 80, package_weight_g: 1000,
+          packaging_trim_feasibility: 'not_feasible_bare_product_blocks',
+        });
+        let calls = 0, quoteFact;
+        const result = await runSelectionAgentLoop({ store, profile: loadR59Profile(), batchId: id, asOfDate: day, limit: 1, maxWaves: 0,
+          specBaseDir: dir, receiptStoreDir: dir, reportDir: join(dir, id), manifest: { investigations: { [id]: entry } },
+          openaiHooks: { gate4: { enabled: true } }, testHooks: { allowTestDoubleReceipt: true,
+            mockCodexExecutor({ cwd, outputFilePath }) {
+              calls++;
+              const packet = JSON.parse(readFileSync(join(cwd, 'packet.json'), 'utf8'));
+              const peer = packet.subjects[0].subject_id;
+              const sku = packet.evidence.find(row => row.source_ref.startsWith('1688 screenshot'));
+              quoteFact = JSON.parse(sku.summary);
+              const reason = cartonOnly ? '两款用途可比，裸品 238 × 100 × 75 mm，工厂填报外盒 230 × 110 × 80 mm。' : '同行的孔径与目标手柄不符。';
+              const explicit = ['carton', 'two-peers'].includes(scope);
+              const cited = { criterion_ids: explicit ? ['wrong_dimensions', 'outer_carton_only'] : ['wrong_dimensions'],
+                evidence_ids: [sku.evidence_id] };
+              writeFileSync(outputFilePath, JSON.stringify({ schema_version: packet.schema_version, review_id: packet.review_id,
+                packet_sha256: packet.packet_sha256, subjects: packet.subjects.map(({ subject_id }) => ({ subject_id, disposition: 'pending',
+                  finding_kind: 'wrong_dimensions', ...cited, reason })),
+                answers: [{ question_id: 'review', status: 'pending', basis: 'fact', evidence_ids: cited.evidence_ids, explanation: reason }],
+                contradictions: scope === 'carton' ? [] : [{ subject_ids: [cartonOnly ? id : peer], ...cited,
+                  criterion_ids: ['wrong_dimensions'], question_ids: ['review'],
+                  disagreement: explicit ? '多个对标引用了同一报价的外箱标注。' : reason }],
+                gaps: [], conclusion: reason }));
+              return { exitCode: 0 };
+            } },
+        });
+        const row = store.db.prepare('SELECT * FROM selection_run_cards').get();
+        assert.equal(row.next_action, 'sealed', JSON.stringify(result.checkpoint));
+        const card = readCardArtifact(store.db, row.decision_json);
+        assert.equal(calls, 1);
+        assert.equal(card.score.qualification.counts_toward_target, cartonOnly);
+        if (scope === 'archived-carton') {
+          const saved = readCardArtifact(store.db, row.entry_json);
+          assert.equal(saved.gate4_history[0].envelope.receipt_sha256, entry.gate4_receipt.receipt_sha256);
+          assert.notEqual(saved.gate4_receipt.packet_sha256, entry.gate4_receipt.packet_sha256);
+        }
+        if (cartonOnly) {
+          assert.equal(quoteFact.pkg_confirmed_by_factory, false);
+          assert.deepEqual(quoteFact.outer_dimensions_mm, [238, 110, 80]);
+          assert.match(quoteFact.package_note, /待拿样实测外盒/);
+          assert.match(card.candidate.gate4_sample_confirmation_items[0].reason, /拿样实测/);
+          if (scope === 'two-peers') assert.deepEqual(card.candidate.gate4_sample_confirmation_items.map(row => row.subject_id).sort(),
+            ['B0SYNPEER1', 'B0SYNPEER2']);
+          assert.ok(card.review.receiptSha);
+          const html = readFileSync(join(dir, id, 'index.html'), 'utf8');
+          assert.match(html, /待拿样实测外盒/);
+          assert.match(html, /请实测一套成品封盒后的外盒长、宽、高和毛重/);
+          assert.doesNotMatch(html, /个对标情景提出异议/);
+          const scenarios = (card.candidate.economics.operating_periods?.[0] ?? card.candidate.economics).scenarios;
+          const box = scenarios.find(sc => sc.package_source === 'bare_product_envelope');
+          const reference = scenarios.find(sc => sc.package_source === 'sp_api_catalog');
+          assert.equal(Math.round(box.cost_ledger.pkg.length_in * 25.4), 238);
+          assert.ok(reference && reference.cost_ledger.pkg.length_in !== box.cost_ledger.pkg.length_in);
+          const priced = card.score.diagnostics.economics;
+          assert.deepEqual(priced.scenarios.map(sc => sc.id).sort(), scenarios.map(sc => sc.id).sort());
+          assert.equal(priced.margin_range[0], Math.min(...priced.scenarios.map(sc => sc.margin.value)));
+        } else {
+          assert.equal(row.disposition, 'pending_evidence');
+        }
+      } finally { store.close(); }
+    }
+  });
+});
 
 test('Gate-4 cost correction below the floor checks a second actual factory and seals the recalculated outcome', async () => {
   await withTempDirAsync('review-factory-', async dir => {

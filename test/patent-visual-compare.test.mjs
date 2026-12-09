@@ -707,3 +707,43 @@ test('Google Patents "Inactive" status maps to abandoned (never substring "activ
   });
   assert.deepEqual([...scope.applicable.keys()], ['USD987654S1']);
 });
+
+test('2026 USPTO design patent with 403 GCS PNGs and 403 legacy image-ppubs recovers via public ppubs session PDF without leaking requestToken', async () => {
+  const pdf = fixtureDrawingPdf();
+  const requested = [];
+  const res = await fetchPublicUsDesignPatentDrawings('USD1110770S1', {
+    fetchImpl: async (url, options) => {
+      const u = String(url);
+      requested.push({ url: u, method: options?.method ?? 'GET' });
+      if (u.startsWith('https://patents.google.com/')) {
+        return new Response(
+          '<span itemprop="status">Active</span>' +
+          Array.from({ length: 16 }, (_, idx) =>
+            `<meta itemprop="full" content="https://patentimages.storage.googleapis.com/USD1110770S1/USD1110770-20260203-D${String(idx + 1).padStart(5, '0')}.png">`,
+          ).join(''),
+        );
+      }
+      if (u.startsWith('https://patentimages.storage.googleapis.com/')) {
+        return new Response('<Error><Code>AccessDenied</Code></Error>', { status: 403 });
+      }
+      if (u.startsWith('https://image-ppubs.uspto.gov/')) {
+        return new Response('<html>Forbidden</html>', { status: 403 });
+      }
+      if (u === 'https://ppubs.uspto.gov/api/users/me/session') {
+        assert.equal(options?.method, 'POST');
+        return new Response('{}', {
+          status: 200,
+          headers: { 'x-access-token': 'synthetic_guest_session_tok_123' },
+        });
+      }
+      if (u === 'https://ppubs.uspto.gov/api/pdf/downloadPdf/US-D1110770-S?source=USPAT&requestToken=synthetic_guest_session_tok_123') {
+        return new Response(pdf, { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    },
+  });
+  assert.equal(res.drawing_set_complete, true);
+  assert.equal(res.figure_urls.length, 16);
+  assert.equal(res.pdf_url, 'https://ppubs.uspto.gov/api/pdf/downloadPdf/US-D1110770-S');
+  assert.ok(res.figure_urls.every(u => u.startsWith('https://ppubs.uspto.gov/api/pdf/downloadPdf/US-D1110770-S#page=') && !u.includes('requestToken')));
+});

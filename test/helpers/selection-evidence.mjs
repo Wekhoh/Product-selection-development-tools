@@ -39,6 +39,12 @@ export function bindQuoteEvidence(quote, form, { baseDir = process.cwd(), verdic
     redacted_webp_sha256: sha256Hex(bytes), vision_receipt: { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) } };
 }
 
+export function setQuoteDimensions(quote, findings) {
+  const packet = quote.vision_receipt;
+  Object.assign(packet.receipt.result.output.dimension_weight_findings, findings);
+  packet.receipt_sha256 = sha256Hex(canonicalJson(packet.receipt));
+}
+
 // A saved CLI receipt carries the domain result; .input is the original task input.
 export function selectionEvidenceFixture({ dir, form, candidate, asOfDate = '2026-11-28', items, excluded = [], returnRatio, returnLeafNode, bsrOrderField = 'bsr' }) {
   const priceRef = candidate.screening.reference_price_usd;

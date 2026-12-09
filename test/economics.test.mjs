@@ -20,7 +20,7 @@ import {
   lookupBulkyPlacementFee2027,
   validateFeeBasis,
 } from '../src/fba-calculator.mjs';
-import { runFastProfitHealthcheck2027 } from '../src/pipeline.mjs';
+import { calculateProfitHealthcheck2027 } from '../src/fba-calculator.mjs';
 import { runCliMem, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const fixture = () => ({
@@ -806,7 +806,7 @@ test('Issue #5 Astra audit regressions: stale scalar headhaul_usd bypass, input.
   assert.equal(g1aBypassAttempt.status, 'needs_calculator_verification');
   assert.equal(g1aBypassAttempt.weight_conflict, true);
 
-  const hcBypassAttempt = runFastProfitHealthcheck2027({
+  const hcBypassAttempt = calculateProfitHealthcheck2027({
     pkg: ISSUE5_BASE_STD_PKG,
     price_usd: 45.00,
     fx_cny_per_usd: 7.0,
@@ -1004,7 +1004,7 @@ test('Issue #5 adversarial review regressions: cartons[] vs actual_weight_kg_per
   assert.equal(directMixed.amount_usd, null);
   assert.equal(directMixed.weight_conflict, true);
 
-  const hcMixed = runFastProfitHealthcheck2027({
+  const hcMixed = calculateProfitHealthcheck2027({
     pkg: ISSUE5_BASE_STD_PKG,
     price_usd: 45.00,
     fx_cny_per_usd: 7.0,

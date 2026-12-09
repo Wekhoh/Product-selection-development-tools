@@ -1,22 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
 import { deepReceipts, reviewed } from './helpers/card-receipts.mjs';
 import { assembleAndCommitLiveBatch, preflightCandidateForPaidOpenAi, prepareLiveBatch } from '../src/live-assembly.mjs';
-import { runOptionalSpecMatcher } from '../src/pipeline.mjs';
+import { runOptionalTerraWorkflowTask } from '../src/pipeline.mjs';
+import { runPackedSpecMatches } from '../src/openai/peer-spec-matches.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { DEFAULT_R59_UI_READBACK, makeActivatedTestBudgetDb, makeDatedKeepaReceipt, makePeerPngDataUri, makeSpApiFeesEstimate, runCliMem, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
 import { buildVerifiedComparableDemandMetric } from '../src/comparable-demand.mjs';
-import { preparePeerSheets } from '../src/cli/peer-visual-inputs.mjs';
-import { buildStage1DecisionsRequests, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
+import { buildStage1DecisionsRequests, parseWorkflowTaskResult, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { buildBatchJsonl, parseBatchOutputJsonl } from '../src/openai/client.mjs';
 import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { extractKeepaFactsByAsinFromPayloads, readSelectionWorkflowLine, readSelectionEvidence } from '../src/selection-evidence.mjs';
+import { CanonicalEvidenceReader } from '../src/canonical-evidence-reader.mjs';
+import { rebaseCardEvidence, resolveWorkflowImages, serializeCardArtifact } from '../src/selection-artifacts.mjs';
 import { designPatentScope } from '../src/design-patent-scope.mjs';
 import { mergeCardObservation } from '../src/selection-loop-investigation.mjs';
 import { validateSifCall } from '../src/provider-guards.mjs';
@@ -73,7 +75,7 @@ test('nine visual peers share one request while the price band and Q31 retain ea
     verdict: asin === rows[8].asin ? 'mismatch' : 'exact_match',
     comparable_for_q31: asin !== rows[8].asin, reason: 'Synthetic comparison of the kit.', evidence_refs,
   })).reverse();
-  const matched = await runOptionalSpecMatcher(singles.slice(0, 9).map(row => row.input), {
+  const matched = await runPackedSpecMatches(singles.slice(0, 9).map(row => row.input), runOptionalTerraWorkflowTask, {
     enabled: true, packSize: 10, concurrency: 4,
     responseExecutor: async request => {
       requests++;
@@ -95,7 +97,7 @@ test('nine visual peers share one request while the price band and Q31 retain ea
   assert.equal(card.price_band_analysis.input_count, 9);
   assert.ok(!card.newcomer_cohort.members.some(peer => peer.asin === rows[8].asin));
   assert.equal(card.newcomer_cohort.members.find(peer => peer.asin === rows[9].asin).status, 'qualified');
-  const corrupt = await runOptionalSpecMatcher(singles.slice(0, 9).map(row => row.input), {
+  const corrupt = await runPackedSpecMatches(singles.slice(0, 9).map(row => row.input), runOptionalTerraWorkflowTask, {
     enabled: true, packSize: 10,
     responseExecutor: async request => {
       const result = outputRows(extractPackedPeersFromUserContent(request.input[1].content));
@@ -117,7 +119,7 @@ test('packed SpecMatcher limits active calls to four and isolates a failed group
   const sizes = [];
   let active = 0;
   let maximum = 0;
-  const running = runOptionalSpecMatcher(peers, { enabled: true, responseExecutor: async request => {
+  const running = runPackedSpecMatches(peers, runOptionalTerraWorkflowTask, { enabled: true, responseExecutor: async request => {
     const subjects = extractPackedPeersFromUserContent(request.input[1].content);
     const callIndex = sizes.length;
     sizes.push(subjects.length);
@@ -146,7 +148,9 @@ test('openai-task groups peer inputs on the CLI and replays the signed groups wi
     asin: index ? 'B0SYNE' + String(index).padStart(4, '0') : 'B0SYNPEER1', price: 40, monthlySales: 100 - index,
   }));
   const { dir, entry, run } = trial(t, rows);
-  const input = join(dir, 'ordered-inputs.json');
+  const inputDir = join(dir, 'inputs');
+  mkdirSync(inputDir);
+  const input = join(inputDir, 'ordered-inputs.json');
   const output = join(dir, 'pack-results.json');
   writeFileSync(input, JSON.stringify(entry.selection_evidence.spec_matches.map(packet => packet.input)));
   const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
@@ -169,6 +173,17 @@ test('openai-task groups peer inputs on the CLI and replays the signed groups wi
   const args = ['openai-task', '--task', 'spec-matcher', '--db', dbPath, '--credential-file', credPath,
     '--input', input, '--output', output, '--pack-size', '8', '--peer-concurrency', '2'];
   for (const expectedReuse of [false, true]) {
+    if (expectedReuse) {
+      const compact = entry.selection_evidence.spec_matches.map(({ input }) => ({ ...input,
+        images: input.images.map(uri => {
+          const bytes = Buffer.from(uri.split(',')[1], 'base64');
+          const sha256 = sha256Hex(bytes), file = sha256 + '.png';
+          writeFileSync(join(inputDir, file), bytes);
+          return { file, sha256 };
+        }) }));
+      writeFileSync(input, JSON.stringify(compact));
+      assert.equal(readFileSync(input, 'utf8').includes('data:image/'), false);
+    }
     const cli = await runCliMem(args, hooks);
     assert.equal(cli.code, 0, cli.stderr);
     const bytes = readFileSync(output, 'utf8');
@@ -178,6 +193,53 @@ test('openai-task groups peer inputs on the CLI and replays the signed groups wi
   assert.deepEqual(sizes, [8, 1]);
   entry.selection_evidence.spec_matches = [{ pack_file: 'pack-results.json' }];
   assert.equal((await run()).batch.candidates[0].price_band_analysis.input_count, 9);
+  const ref = JSON.parse(readFileSync(input))[0].images[0];
+  writeFileSync(join(inputDir, ref.file), Buffer.from(makePeerPngDataUri(56).split(',')[1], 'base64'));
+  await assert.rejects(run(), /image SHA-256/i);
+});
+
+test('card-scoped original and image handles retain their byte identity across aliases', t => {
+  const { dir, store } = trial(t);
+  const path = join(dir, 'receipt.json');
+  const data = { asin: 'B0SYNPEER1', items: [{ value: 0 }] };
+  const payload = { content: [{ type: 'text', text: JSON.stringify({ data }) }] };
+  const bytes = Buffer.from(JSON.stringify(payload, null, 2));
+  writeFileSync(path, bytes);
+  const reader = new CanonicalEvidenceReader(dir);
+  const original = reader.read('receipt.json');
+  writeFileSync(path, JSON.stringify({ items: [] }));
+  assert.equal(reader.readJson(path), original.payload);
+  assert.equal(reader.read(path).bytes, original.bytes);
+  assert.equal(reader.read(path).body, original.body);
+  assert.deepEqual(original.body, data);
+  assert.equal(original.rawFileSha, sha256Hex(bytes));
+  assert.equal(original.canonicalSha, sha256Hex(canonicalJson(payload)));
+  assert.notEqual(new CanonicalEvidenceReader(dir).read(path).canonicalSha, original.canonicalSha);
+  const packed = JSON.parse(serializeCardArtifact(store.db, { images: [TINY_PNG_DATA_URI, TINY_PNG_DATA_URI] }));
+  const sha = packed.images[0].sqlite_image_sha256;
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM selection_evidence_images').get().n, 1);
+  assert.deepEqual(resolveWorkflowImages({ images: [packed.images[1], 'sha256:' + sha] }, dir, { db: store.db }).images,
+    [TINY_PNG_DATA_URI, TINY_PNG_DATA_URI]);
+});
+
+test('ASIN-keyed photo and Keepa dictionaries resolve files and SQLite references with their original MIME and hash', t => {
+  const { dir, store } = trial(t);
+  const bytes = Buffer.from(TINY_PNG_DATA_URI.split(',')[1], 'base64');
+  writeFileSync(join(dir, 'peer.png'), bytes);
+  const stored = JSON.parse(serializeCardArtifact(store.db, TINY_PNG_DATA_URI));
+  const file = { file: 'peer.png', sha256: sha256Hex(bytes) };
+  const resolve = input => resolveWorkflowImages(input, dir, { db: store.db });
+  assert.deepEqual(resolve({ peer_images: { B0SYNPEER1: file }, keepa_images: { B0SYNPEER1: stored } }),
+    { peer_images: { B0SYNPEER1: TINY_PNG_DATA_URI }, keepa_images: { B0SYNPEER1: TINY_PNG_DATA_URI } });
+  assert.throws(() => resolve({ peer_images: { B0SYNPEER1: { ...file, sha256: '0'.repeat(64) } } }), /SHA-256 mismatch/);
+  assert.throws(() => resolve({ keepa_images: { B0SYNPEER1: { ...stored, data_uri_prefix: 'data:image/jpeg;base64,' } } }), /MIME mismatch/);
+});
+
+test('a SQLite-backed contact sheet verifies in the peer cohort', async t => {
+  const { entry, store, run } = trial(t);
+  const sheet = entry.selection_evidence.stage1_sheets[0];
+  sheet.sheet_images = JSON.parse(serializeCardArtifact(store.db, sheet.sheet_images));
+  assert.equal((await run()).batch.candidates[0].selection_checks.visual_peers, true);
 });
 
 function trial(t, items, excluded = [], referencePrice = template.screening.reference_price_usd.value) {
@@ -315,6 +377,23 @@ test('native exact CPC volume follows the specified month and its bound keyword 
   const unmatched = (await run()).batch.candidates[0].bids.entries;
   assert.deepEqual(unmatched.map(row => row.query), terms.map(row => row.query));
   assert.ok(unmatched.every(row => row.volume == null && row.sellersprite == null));
+});
+
+test('a relocated manifest still binds source filenames inside signed bid and rubric receipts', t => {
+  const { entry, savedForm, dir, store } = trial(t);
+  const workingDir = join(dir, 'saved');
+  mkdirSync(workingDir);
+  const assemble = (card, directory) => prepareLiveBatch({ store, profile, specBaseDir: directory, deferReview: true,
+    spec: { as_of_date: '2026-11-28', candidates: [card] } }).boundBatch.candidates[0];
+  const original = assemble(entry, dir);
+  const moved = rebaseCardEvidence(entry, dir, workingDir);
+  const rebuilt = assemble(moved, workingDir);
+  assert.deepEqual(rebuilt.bids.entries.map(row => row.volume), original.bids.entries.map(row => row.volume));
+  assert.equal(rebuilt.id, savedForm.form_id);
+  for (const item of ['supported_opportunity', 'purchase_entry_match']) {
+    assert.ok(original.judgments[item].anchor != null);
+    assert.equal(rebuilt.judgments[item].anchor, original.judgments[item].anchor);
+  }
 });
 
 test('a patent’s latest verified status survives receipt permutation at prescreen and scope', t => {
@@ -1069,10 +1148,8 @@ test('native multi-sheet Luna input preserves tile order across two raw pages an
   const { entry, run } = trial(t, rows, rows.slice(1).map(row => row.asin));
   const packets = entry.selection_evidence.stage1_sheets;
   const target = packets[0].input.target_spec;
-  const split = rows.slice(0, 6);
-  const sheets = preparePeerSheets({ pages: [{ items: split }, { items: rows.slice(split.length) }] }, { target_spec: target });
-  assert.deepEqual(sheets.map(sheet => sheet.listings.length), [16, 1]);
-  const input = { target_spec: target, listings: sheets.flatMap(sheet => sheet.listings) };
+  assert.deepEqual(packets.map(packet => packet.input.listings.length), [16, 1]);
+  const input = { target_spec: target, listings: packets.flatMap(packet => packet.input.listings) };
   const sheet_images = [TINY_PNG_DATA_URI, TINY_PNG_DATA_URI];
   const requests = buildStage1DecisionsRequests({ candidates: input.listings, targetSpec: target, contactSheetDataUrls: sheet_images });
   const items = packets.flatMap((packet, idx) => packet.receipt.triage.items.map(row => ({ ...row, sheet_index: idx + 1 })));
@@ -1899,4 +1976,526 @@ test('Astra #3, #5, #7, #10, #11: coupon cliff preservation, quote fba_rate_card
     cpnStore.close();
     rmSync(cpnDir, { recursive: true, force: true });
   }
+});
+
+test('dated Keepa curves with BSR/review timestamps and zero Buy Box price samples plus out-of-stock search rows do not invalidate active peer price bands', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sel-ev-oos-keepa-'));
+  const store = openSelectionStore(':memory:');
+  try {
+    const cand = structuredClone(template);
+    cand.id = 'form-oos-keepa-band';
+    cand.screening.reference_price_usd.value = 54.99;
+    const formIn = {
+      form_id: 'form-oos-keepa-band',
+      label: 'OOS Sibling Keepa Band Test',
+      buyer_task: 'Support travel seat comfort',
+      leaf_node_path: '1069194',
+      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+    };
+    const savedForm = store.upsertCandidateForm(formIn).form;
+    const ev = selectionEvidenceFixture({
+      dir,
+      form: savedForm,
+      candidate: cand,
+      asOfDate: '2026-11-28',
+      returnRatio: 0.04,
+      items: [
+        { asin: 'B0SYNPEER1', price: 54.99, monthlySales: 180, availableDate: '2025-04-01', reviewCount: 120 },
+        { asin: 'B0SYNOOS02', price: null, monthlySales: 15, availableDate: '2026-09-10', reviewCount: null },
+      ],
+    });
+    // Write dated 90d Keepa for active peer B0SYNPEER1 and 0-price-sample dated BSR/reviews Keepa for OOS peer B0SYNOOS02
+    writeFileSync(join(dir, 'keepa-B0SYNPEER1.json'), JSON.stringify(makeDatedKeepaReceipt({
+      asin: 'B0SYNPEER1', startDate: '2026-08-31', priceUsd: 54.99,
+    })));
+    const ts30 = Array.from({ length: 30 }, (_, i) => Math.floor(Date.parse('2026-10-29T00:00:00Z') / 1000) + i * 86400);
+    writeFileSync(join(dir, 'keepa-B0SYNOOS02.json'), JSON.stringify({
+      asin: 'B0SYNOOS02',
+      keepa_trend: {
+        ts: ts30,
+        series: {
+          price: Array(30).fill(null),
+          buybox: Array(30).fill(null),
+          bsr: Array(30).fill(42000),
+          reviews: Array(30).fill(5),
+        },
+      },
+    }));
+    const marketObsInput = {
+      form_id: formIn.form_id,
+      spec_version: savedForm.spec_version,
+      spec_sha256: savedForm.spec_sha256,
+      buyer_task: formIn.buyer_task,
+      peers: [
+        { asin: 'B0SYNPEER1', observed_price_usd: 54.99, keepa_high_usd: 54.99, keepa_low_usd: 54.99, coupon_text: '', review_count: 120 },
+        { asin: 'B0SYNOOS02', observed_price_usd: null, keepa_high_usd: null, keepa_low_usd: null, coupon_text: '', review_count: null },
+      ],
+    };
+    const marketObsWireOut = {
+      schema_version: 1,
+      contract: 'MarketObservationJudge',
+      form_id: formIn.form_id,
+      market_summary_zh: '主竞品价格稳定，缺货款仅作观察。',
+      peer_observations: [
+        {
+          asin: 'B0SYNPEER1',
+          mandatory_facts: {
+            keepa_90d_trend: '90天稳定在54.99美元。',
+            coupon_status: '无优惠券。',
+            review_curve_change: null,
+            key_appearance_and_dims: null,
+          },
+          qualitative_judgment: {
+            bucket: 'primary_comparable',
+            include_in_primary_band: true,
+            keep_in_observation_bar: true,
+            reason_zh: '同规格在售主竞品。',
+          },
+        },
+        {
+          asin: 'B0SYNOOS02',
+          mandatory_facts: {
+            keepa_90d_trend: null,
+            coupon_status: '无优惠券。',
+            review_curve_change: null,
+            key_appearance_and_dims: null,
+          },
+          qualitative_judgment: {
+            bucket: 'newcomer_launch_reference',
+            include_in_primary_band: false,
+            keep_in_observation_bar: true,
+            reason_zh: '当前无报价缺货款。',
+          },
+        },
+      ],
+    };
+    const marketObsResult = parseWorkflowTaskResult(
+      'market-observation',
+      { output_text: JSON.stringify(marketObsWireOut) },
+      marketObsInput,
+    );
+    const mktReceipt = selectionTaskReceipt('market-observation', marketObsInput, marketObsResult);
+    ev.selection_evidence.market_observation = {
+      input: marketObsInput,
+      receipt: mktReceipt,
+      receipt_sha256: sha256Hex(canonicalJson(mktReceipt)),
+    };
+
+    const prepared = prepareLiveBatch({
+      store,
+      profile,
+      specBaseDir: dir,
+      deferReview: true,
+      spec: {
+        batch_id: 'oos-keepa-band-batch',
+        as_of_date: '2026-11-28',
+        allow_synthetic_ids: true,
+        candidates: [{ ...ev, form: formIn, candidate: cand }],
+      },
+    });
+    const outCand = prepared.boundBatch.candidates[0];
+    assert.equal(outCand.selection_checks.keepa_peers_observed, true);
+    assert.equal(outCand.selection_checks.price_band, true);
+    assert.equal(outCand.market_observation?.peer_observations?.length, 2);
+
+    const preparedAfterPeerExclusion = prepareLiveBatch({
+      store,
+      profile,
+      specBaseDir: dir,
+      deferReview: true,
+      spec: {
+        batch_id: 'oos-keepa-band-batch-excl',
+        as_of_date: '2026-11-28',
+        allow_synthetic_ids: true,
+        candidates: [{ ...ev, excluded_peer_asins: ['B0SYNOOS02'], form: formIn, candidate: cand }],
+      },
+    });
+    const outCandExcl = preparedAfterPeerExclusion.boundBatch.candidates[0];
+    assert.equal(outCandExcl.selection_checks.price_band, true,
+      'Gate-4 exclusion of one peer must retain MarketObservationJudge on surviving observed peers');
+    assert.equal(outCandExcl.market_observation?.peer_observations?.length, 1);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SP-API calibration on matched-peer-median scenarios syncs top-level per_return_fee_usd across weight brackets and preserves amazon_optimized $0 placement_mode', async () => {
+  const { ingestTrialSpecification } = await import('../src/raw-ingest.mjs');
+  const { buildCanonicalEvergreenScenario2027 } = await import('../src/evergreen-scenario.mjs');
+  // Peer-median package is 2.3 lb ($4.68 per-return fee in 2027 large_standard 2–2.5 lb),
+  // while SP-API official package is 2.54 lb ($4.71 per-return fee in 2.5–3 lb).
+  const initialScenario = buildCanonicalEvergreenScenario2027({
+    id: 'sc-spapi-bracket-shift',
+    price_usd: 39.99,
+    goods_cny_per_unit: 218,
+    order_units: 100,
+    fx_cny_per_usd: 7.2,
+    return_ratio: 0.06041,
+    fee_category: 'Office Products',
+    pkg: { length_in: 14.6, width_in: 11.0, height_in: 2.0, unit_weight_lb: 2.3 },
+    package_source: 'matched_peer_median',
+    evidence: ['ev-peer-1'],
+  });
+  const ingested = ingestTrialSpecification({
+    batch_id: 'spapi-ret-bracket-test',
+    as_of_date: '2026-12-06',
+    allow_synthetic_without_receipts: true,
+    candidates: [{
+      id: 'form-test-padfolio-bracket',
+      product_seasonality: 'evergreen',
+      is_evergreen: true,
+      fee_category: 'Office Products',
+      evergreen_2027: {
+        saleable_unit: '1 complete set',
+        cubic_feet_per_unit: 0.1859,
+        size_tier: 'large_standard',
+        off_peak_scenarios: [initialScenario],
+      },
+      sp_api_calibration_inputs: {
+        asin: 'B0DTF4J8T6',
+        price_usd: 39.99,
+        catalogItemRaw: {
+          asin: 'B0DTF4J8T6',
+          dimensions: [{
+            marketplaceId: 'ATVPDKIKX0DER',
+            package: {
+              length: { value: 14.8, unit: 'inches' },
+              width: { value: 11.18, unit: 'inches' },
+              height: { value: 2.05, unit: 'inches' },
+              weight: { value: 2.539725, unit: 'pounds' },
+            },
+          }],
+        },
+        feesEstimateRaw: {
+          FeesEstimateResultList: [{
+            Status: 'Success',
+            FeesEstimateIdentifier: { IdType: 'ASIN', IdValue: 'B0DTF4J8T6', PriceToEstimateFees: { ListingPrice: { CurrencyCode: 'USD', Amount: 39.99 } } },
+            FeesEstimate: {
+              TotalFeesEstimate: { CurrencyCode: 'USD', Amount: 12.64 },
+              FeeDetailList: [
+                { FeeType: 'ReferralFee', FinalFee: { CurrencyCode: 'USD', Amount: 6.00 } },
+                { FeeType: 'FBAFees', FinalFee: { CurrencyCode: 'USD', Amount: 6.64 } },
+              ],
+            },
+          }],
+        },
+        restrictionsRaw: { restrictions: [] },
+      },
+      candidate: {
+        id: 'form-test-padfolio-bracket',
+        label: 'Test Padfolio',
+        form: 'Test Padfolio',
+        product_seasonality: 'evergreen',
+        is_evergreen: true,
+        evidence: [{ id: 'ev-peer-1', source: 'ev-peer-1', observed_at: '2026-12-06' }],
+        screening: {
+          reference_price_usd: {
+            target_variant_asin: 'B0DTF4J8T6',
+            unit: 'USD',
+            value: 39.99,
+            supported_price_range: [39.99, 39.99],
+            matched_spec: true,
+            fulfillment_channel: 'FBA',
+            sales_history_supported: true,
+            evidence: ['ev-peer-1'],
+          },
+          strong_date_dependency: { value: false, unit: 'boolean', evidence: ['ev-peer-1'] },
+        },
+      },
+    }],
+  }, profile, { score: true, allowSyntheticWithoutReceipts: true });
+
+  const outCand = ingested.batch.candidates[0];
+  const outScenario = outCand.economics.scenarios[0];
+  const placeLine = outScenario.cost_ledger.lines.find(l => l.id === 'placement');
+  assert.equal(placeLine.amount_usd, 0, 'steady-state >=5 cartons amazon_optimized placement_mode must remain $0 after SP-API package calibration');
+  const { collectionFromDisbursement } = await import('../src/rates/referral-schedules.mjs');
+  const ledger = outScenario.cost_ledger;
+  const lines = ledger.lines;
+  const r = ledger.refund_fraction;
+  const refAmt = lines.find(l => l.id === 'referral').amount_usd;
+  const fbaSum = ['fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition']
+    .reduce((acc, k) => {
+      const ln = lines.find(x => x.id === k);
+      return (ln && ln.status !== 'pending' && ln.status !== 'deferred' && typeof ln.amount_usd === 'number') ? acc + ln.amount_usd : acc;
+    }, 0);
+  const expectedCol = Number(collectionFromDisbursement({
+    net_revenue_usd: Math.max(0, ledger.price_usd * (1 - r)),
+    amazon_deductions_usd: [refAmt, fbaSum],
+    rate: ledger.collection_rate,
+  }).collection_usd.toFixed(6));
+  assert.equal(lines.find(l => l.id === 'collection').amount_usd, expectedCol,
+    'SP-API calibration must not double-apply refund_fraction to already refund-adjusted referral line');
+  assert.equal(outScenario.calculation.pending_lines.length, 0, `expected zero pending lines, got ${JSON.stringify(outScenario.calculation.pending_lines)}`);
+  assert.equal(typeof outScenario.margin.value, 'number');
+  assert.ok(outScenario.margin.value < 0.3, `expected concrete <30% margin, got ${outScenario.margin.value}`);
+});
+
+test('newcomers missing asin_list reviewCount bind complete asin_review_list totalStoredReviewCount and SIF assessments bind Tier-1 exact bids alongside SellerSprite monthly volume', async t => {
+  const rows = [
+    { asin: 'B0SYNPEER1', availableDate: '2025-01-10', price: 49.99, monthlySales: 120, reviewCount: 45 },
+    { asin: 'B0SYNYOUNG', availableDate: '2026-11-05', price: 49.99, monthlySales: 5 },
+  ];
+  const { entry, dir, savedForm, run } = trial(t, rows, [], 49.99);
+  const youngRow = rows[1];
+
+  const revFile = 'ss-reviews-young.json';
+  writeFileSync(join(dir, revFile), JSON.stringify({
+    asin: youngRow.asin,
+    collectionStatus: 'COMPLETE',
+    totalStoredReviewCount: 1,
+    returnedReviewCount: 1,
+    reviews: [{
+      reviewId: 'USR_TEST_1',
+      date: '2026-11-20',
+      star: 4,
+      vine: true,
+      purchased: false,
+      title: 'Solid build',
+      content: 'Real walnut block fits 58mm portafilters cleanly.',
+      skus: [],
+    }],
+  }));
+  entry.raw_receipt_files.push(revFile);
+
+  // 2) Strip exact_bid_usd from SellerSprite reverse receipt (real unbid keyword_asin_list ppc.exact={} shape)
+  // and supply a real SIF market_assess_keyword_promotion receipt in raw_receipt_files
+  const main = entry.selection_evidence.main_purchase_entry;
+  const ssRef = 'ss-kwasin-unbid.json';
+  const query = main.receipt.result.main_entries[0];
+  main.input.reverse_receipts = [{
+    provider: 'sellersprite',
+    receipt_ref: ssRef,
+    terms: [{ query, monthly_searches: 12066, bid_status: 'unbid' }],
+  }];
+  main.receipt = selectionTaskReceipt('main-purchase-entry', main.input, {
+    ...main.receipt.result,
+    main_entries: [query],
+    evidence_refs: [ssRef],
+  });
+  main.receipt_sha256 = sha256Hex(canonicalJson(main.receipt));
+  writeFileSync(join(dir, ssRef), JSON.stringify({
+    periodStart: '2026-10-29T00:00:00Z',
+    periodEnd: '2026-11-28T00:00:00Z',
+    items: [{ keyword: query, searchVolume: 12066, ppc: { broad: {}, exact: {}, phrase: {} } }],
+  }));
+  const sifRef = 'sif-assess-main.json';
+  writeFileSync(join(dir, sifRef), JSON.stringify({
+    currency: 'USD',
+    data_notice: 'Data updated through 2026-11-28 (refreshes daily, 1-day delay)',
+    assessments: [{
+      keyword: query,
+      supporting_signals: {
+        search_volume: 4393,
+        ctr_data_period: '2026-11-15',
+        cpc_fixed_exact_low: 1.76,
+        cpc_fixed_exact: 2.35,
+        cpc_fixed_exact_high: 2.94,
+        cpc_raise_exact_low: 1.15,
+        cpc_raise_exact: 1.53,
+        cpc_raise_exact_high: 1.91,
+      },
+    }],
+  }));
+  entry.raw_receipt_files.push(ssRef, sifRef);
+
+  const proof = readSelectionEvidence(entry, savedForm, dir, '2026-11-28');
+  const youngMember = proof.cohort.members.find(m => m.asin === youngRow.asin);
+  assert.ok(youngMember, 'expected young newcomer in cohort');
+  assert.equal(youngMember.ratings.value, 1, 'complete asin_review_list totalStoredReviewCount must populate missing newcomer ratings count');
+  assert.ok(youngMember.ratings.evidence.includes(revFile), 'newcomer ratings evidence must cite the complete asin_review_list receipt');
+
+  assert.equal(proof.bids.entries.length, 1);
+  assert.equal(proof.bids.entries[0].volume?.value, 12066, 'monthly volume must stay SellerSprite 12066 rather than weekly SIF 4393');
+  assert.equal(proof.bids.entries[0].sif?.value, 2.35, 'SIF market_assess_keyword_promotion cpc_fixed_exact must bind Tier-1 exact bid');
+  assert.deepEqual([proof.bids.entries[0].sif?.low, proof.bids.entries[0].sif?.high], [1.76, 2.94]);
+  assert.ok(proof.bids.evidence.includes(sifRef), 'bids evidence must include the bound SIF assessment receipt');
+
+  const { scored } = await run();
+  const bidItem = scored.candidates[0].items.find(it => it.id === 'relevant_purchase_entry_bid');
+  assert.equal(bidItem.status, 'scored');
+  assert.equal(bidItem.reference_bid_usd, 2.35);
+});
+
+test('category_report_detail monthly archive carrying matching calendar-month periodStart and periodEnd is admitted when archive end lies inside the 30-day card window', t => {
+  const { entry, dir, savedForm } = trial(t, [
+    { asin: 'B0SYNPEER1', availableDate: '2025-01-10', price: 49.99, monthlySales: 120, reviewCount: 45 },
+  ]);
+  entry.raw_receipt_files = entry.raw_receipt_files.filter(file => {
+    const body = JSON.parse(readFileSync(join(dir, file), 'utf8'));
+    return body?.brandConcentration == null && body?.sellerConcentration == null;
+  });
+  const reportFile = 'ss-catreport-archive-202611.json';
+  const baseReport = {
+    categoryId: '100000:111111',
+    currency: 'USD',
+    dataRange: 'LAST_30_DAYS',
+    productCount: 1200,
+    sampleProducts: 100,
+    avgSales: 350,
+    avgPrice: 55.0,
+    avgRating: 4.5,
+    avgReviews: 240,
+    brandConcentration: 0.42,
+    sellerConcentration: 0.48,
+    competition: 0.35,
+  };
+  writeFileSync(join(dir, reportFile), JSON.stringify({
+    ...baseReport,
+    dataMonth: '202611',
+    periodStart: '2026-11-01',
+    periodEnd: '2026-11-30',
+  }));
+  entry.raw_receipt_files.push(reportFile);
+  entry.as_of_date = '2026-12-07';
+  for (const page of entry.demand_pages.pages ?? []) {
+    page.periodStart = '2026-11-08';
+    page.periodEnd = '2026-12-07';
+  }
+  const proof = readSelectionEvidence(entry, savedForm, dir, '2026-12-07');
+  assert.ok(proof.categoryReport, 'monthly archive 202611 with periodStart=2026-11-01 and periodEnd=2026-11-30 must bind on 2026-12-07');
+
+  writeFileSync(join(dir, reportFile), JSON.stringify({
+    ...baseReport,
+    dataMonth: '202611',
+    periodStart: '2026-10-01',
+    periodEnd: '2026-10-31',
+  }));
+  assert.equal(readSelectionEvidence(entry, savedForm, dir, '2026-12-07').categoryReport, null);
+});
+
+test('Q31 leaf BSR ranking fills a missing SellerSprite availableDate from official SP-API product_site_launch_date and records catalog provenance', t => {
+  const { entry, dir, savedForm } = trial(t, [
+    { asin: 'B0SYNPEER1', availableDate: '2025-01-10', price: 49.99, monthlySales: 120, reviewCount: 45 },
+  ]);
+  const q31Obj = structuredClone(entry.q31_page);
+  const undatedAsin = q31Obj.items[0].asin;
+  delete q31Obj.items[0].availableDate;
+  delete q31Obj.items[0].launch_date;
+  const q31File = 'ss-q31-spapi-fallback.json';
+  writeFileSync(join(dir, q31File), JSON.stringify(q31Obj));
+  delete entry.q31_page;
+  delete entry.q31_page_file;
+  entry.q31_page_files = [q31File];
+
+  // Without an official SP-API launch date for the undated BSR row, fail closed
+  const withoutCatalog = readSelectionEvidence(entry, savedForm, dir, '2026-11-28');
+  assert.equal(withoutCatalog.q31, false);
+  assert.equal(withoutCatalog.ranking, null);
+
+  // Supplying official SP-API catalogItems_getCatalogItem `product_site_launch_date` resolves the date and records provenance
+  const spCatalogFile = `spapi-cat-${undatedAsin}.json`;
+  writeFileSync(join(dir, spCatalogFile), JSON.stringify({
+    asin: undatedAsin,
+    attributes: {
+      product_site_launch_date: [
+        { value: '2026-05-28T02:31:05.428Z', marketplace_id: 'ATVPDKIKX0DER' },
+      ],
+    },
+  }));
+  entry.raw_receipt_files.push(spCatalogFile);
+
+  const withCatalog = readSelectionEvidence(entry, savedForm, dir, '2026-11-28');
+  assert.equal(withCatalog.q31, true);
+  assert.ok(withCatalog.ranking.evidence.includes(spCatalogFile), 'Q31 ranking evidence must cite the SP-API catalog receipt');
+});
+
+test('readSelectionEvidence selects non-excluded sp_api_calibration_inputs.asin when form.target_child_asin is excluded', t => {
+  const { entry, dir } = trial(
+    t,
+    [
+      { asin: 'B0EXCLOLD1', availableDate: '2025-01-10', price: 49.99, monthlySales: 180, reviewCount: 90 },
+      { asin: 'B0CLEARWAR', availableDate: '2025-01-10', price: 35.99, monthlySales: 140, reviewCount: 60 },
+      { asin: 'B0KEPTBLK1', availableDate: '2025-01-10', price: 86.99, monthlySales: 102, reviewCount: 155 },
+    ],
+  );
+  const formWithTarget = {
+    form_id: entry.candidate.id,
+    buyer_task: 'Organize synthetic tiles',
+    label: 'Synthetic kit',
+    target_child_asin: 'B0EXCLOLD1',
+    saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+  };
+  entry.excluded_peer_asins = ['B0EXCLOLD1'];
+  entry.sp_api_calibration_inputs = { asin: 'B0KEPTBLK1' };
+  const proof = readSelectionEvidence(entry, formWithTarget, dir, '2026-11-28');
+  assert.equal(proof.target_child_asin, 'B0KEPTBLK1', 'must pick sp_api_calibration_inputs.asin instead of falling back to listings[0]');
+});
+
+test('open cross-midnight prepareLiveBatch (batch_completed_at: null) retains prior-day in-batch search observations for quiet-tail Keepa curves', async t => {
+  const { entry, dir, savedForm } = trial(
+    t,
+    [{ asin: 'B0SYNPEER1', fulfillment: 'FBA', availableDate: '2025-01-10', price: 86.99, monthlySales: 102, reviewCount: 155, observed_at: '2026-11-28' }],
+  );
+  // Replace B0QUIETMID Keepa curve with a quiet tail ending 2026-11-25 so 90-day coverage on 2026-11-29 requires liveActiveAtCutoff
+  const keepaFile = 'keepa-quiet-tail.json';
+  const quietReceipt = makeDatedKeepaReceipt({
+    asin: 'B0SYNPEER1',
+    startDate: '2026-08-25',
+    days: 88,
+    priceUsd: 86.99,
+  });
+  writeFileSync(join(dir, keepaFile), JSON.stringify(quietReceipt));
+  entry.raw_receipt_files = entry.raw_receipt_files.filter(f => !f.includes('keepa')).concat(keepaFile);
+  entry.as_of_date = '2026-11-28';
+  delete entry.candidate.card_as_of_date;
+  if (entry.candidate.screening) delete entry.candidate.screening.reference_price_usd;
+  writeFileSync(join(dir, 'midnight-kit.png'), Buffer.from(TINY_PNG_DATA_URI.split(',')[1], 'base64'));
+  const midnightQuote = bindQuoteEvidence({
+    quote_id: 'q-midnight-1',
+    redacted_screenshot_path: 'midnight-kit.png',
+    factory_id: 'fac-midnight-1',
+    unit_price_cny: 45,
+    fx_cny_per_usd: 7.2,
+    pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1 },
+    pkg_confirmed_by_factory: true,
+    ui_readback: DEFAULT_R59_UI_READBACK,
+    offer_id: 'offer-midnight-1',
+    sku_id: 'kit',
+    sku_label: '合成齐套',
+    order_units: 100,
+    goods_cny_total: 4500,
+    sku_lines: [{
+      offer_id: 'offer-midnight-1',
+      sku_id: 'kit',
+      component_id: 'unit',
+      qty_per_saleable_set: 1,
+      pack_multiple: 1,
+      moq_qty: 100,
+      ordered_qty: 100,
+      unit_price_cny: 45,
+      regular_goods_promo_false: true,
+    }],
+    observed_at: '2026-11-29T09:20:00Z',
+  }, savedForm, { baseDir: dir });
+  entry.quotes_1688 = [midnightQuote];
+  const source = structuredClone(entry);
+  source.demand_pages.page_files = source.demand_pages.pages.map((page, index) => {
+    const name = `open-midnight-page-${index + 1}.json`;
+    writeFileSync(join(dir, name), JSON.stringify({ ...page, observed_at: '2026-11-28', periodStart: '2026-10-31', periodEnd: '2026-11-29' }));
+    return name;
+  });
+  delete source.demand_pages.pages;
+  source.raw_receipt_files = [...new Set([...source.raw_receipt_files, ...source.demand_pages.page_files])];
+
+  const openStore = openSelectionStore(':memory:', { now: () => new Date('2026-11-29T10:00:00Z') });
+  t.after(() => openStore.close());
+  openStore.upsertCandidateForm(entry.form);
+  const prepared = await prepareLiveBatch({
+    store: openStore,
+    profile,
+    specBaseDir: dir,
+    deferReview: true,
+    spec: {
+      as_of_date: '2026-11-28',
+      batch_started_at: '2026-11-28T16:00:00Z',
+      batch_completed_at: null,
+      allow_synthetic_ids: true,
+      candidates: [source],
+    },
+  });
+  const assembled = prepared.boundBatch.candidates[0];
+  assert.equal(assembled.card_as_of_date, '2026-11-29');
+  assert.equal(assembled.selection_checks?.price_band, true, 'open cross-midnight batch must preserve liveActiveAtCutoff from in-batch search observations');
 });

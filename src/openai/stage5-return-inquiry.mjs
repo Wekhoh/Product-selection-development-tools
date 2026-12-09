@@ -478,7 +478,6 @@ export const returnCauseDiagnosisTask = defineResponsesTask({
   archivedSchemaName: 'return_cause_diagnosis_v1',
   schema: RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA,
   archivedSchema: RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA,
-  upcastV1ToV2: upcastReturnCauseDiagnosisV1ToV2,
   instructions: [
     'Diagnose actionable buyer return and complaint causes from observed low-star reviews and Q&A under contract ReturnCauseDiagnosis (schema_version: 1).',
     'Rules:',
@@ -502,10 +501,6 @@ export const returnCauseDiagnosisTask = defineResponsesTask({
   parseResult: parseReturnCauseDiagnosisResult,
 });
 export const buildReturnCauseDiagnosisRequest = returnCauseDiagnosisTask.buildRequest;
-
-export function upcastReturnCauseDiagnosisV1ToV2(rawOutput) {
-  return rawOutput;
-}
 
 function synthesizeNoTextSummaryZh(missingFlags) {
   const labels = [...new Set(missingFlags.map(f => MISSING_FLAG_SUMMARY_LABELS[f]).filter(Boolean))];
@@ -1170,12 +1165,12 @@ export const factoryInquiryTask = defineResponsesTask({
 });
 export const buildFactoryInquiryChecklistRequest = factoryInquiryTask.buildRequest;
 
-export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null) {
+export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null, { synthesis = false } = {}) {
   let eligibility = { eligible: true, generation_mode: 'qualifying_auto', reason: null };
   let expectedFormId = null;
   if (taskInput !== null && taskInput !== undefined) {
     assertPlainObject(taskInput, 'FactoryInquiryChecklist1688 taskInput');
-    eligibility = resolveFactoryInquiryEligibility(taskInput);
+    eligibility = synthesis ? { eligible: true, generation_mode: 'step5_prequalified' } : resolveFactoryInquiryEligibility(taskInput);
     if (!eligibility.eligible) {
       throw new TypeError(eligibility.reason);
     }
@@ -1358,6 +1353,9 @@ export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null
     manual_handoff_note_zh: manualHandoffNoteZh,
     output: {
       ...payload,
+      ...(isV2Payload && synthesis ? { custom_items: payload.custom_items.map(item => ({
+        ...item, question_zh: sanitize1688InquiryCopyZh(item.question_zh),
+      })) } : {}),
       wangwang_questions: questions,
       structured_items: normalizedItems,
       copy_paste_message_zh: canonicalCopyPasteZh,

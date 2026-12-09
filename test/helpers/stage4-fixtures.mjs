@@ -40,49 +40,6 @@ export function makeSteadyPeer({
   };
 }
 
-export function makeGate1AScenario({
-  id = 's1',
-  asin = 'B0SYNVET01',
-  priceUsd = 49.99,
-  ageDays = 420,
-  pkg = { length_in: 12, width_in: 9, height_in: 3, weight_lb: 2.0 },
-  ...extra
-} = {}) {
-  return {
-    id,
-    asin,
-    price_usd: priceUsd,
-    age_days: ageDays,
-    pkg,
-    fx_cny_per_usd: 7.2,
-    refund_fraction: 0.04,
-    fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    headhaul_usd: 2.5,
-    collection_rate: 0.006,
-    ...extra,
-  };
-}
-
-export function registerStage4Form(store, {
-  formId = 'form-stage4-test',
-  label = 'Solid Wood Desktop Paint Rack Organizer',
-  coreForm = 'wood paint rack organizer',
-  buyerTask = 'organize hobby paint bottles on a desk',
-  components = [{ name: 'wood_paint_rack', qty: 1 }],
-  specVersion = 1,
-} = {}) {
-  store.upsertCandidateForm({
-    form_id: formId,
-    label,
-    core_form: coreForm,
-    buyer_task: buyerTask,
-    saleable_set_composition: { components },
-    spec_version: specVersion,
-  });
-  return formId;
-}
-
 export function makeDatedKeepaReceipt({
   asin,
   startDate = '2026-08-30',
@@ -245,5 +202,3 @@ export function makeStage4OrganizerTrayCandidate(baseTemplate, {
   ];
   return cand;
 }
-
-

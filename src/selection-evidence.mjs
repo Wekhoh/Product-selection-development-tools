@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs';
+import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
+import { rebaseCardEvidence, resolveWorkflowImages } from './selection-artifacts.mjs';
 import { dirname, resolve } from 'node:path';
 import { comparablePageObservation, comparableSearchAt, monthlySales } from './comparable-demand.mjs';
 import { resolveTargetChildSalesObservation, validEvidenceDate, toUsSiteCalendarDate, calendarDayDiff, isWrittenReviewRow,
@@ -6,6 +8,7 @@ import { resolveTargetChildSalesObservation, validEvidenceDate, toUsSiteCalendar
 import { latestPublicDesignGrants, patentObservationDay } from './design-patent-scope.mjs';
 import { verifyReviewVariantOwnership } from './provider-guards.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { packageWithBareWeightFloor } from './evergreen-scenario.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
 import { resolveFulfillment, resolveListingNetPrice, searchListingPackage, splitSearchPageSubForms } from './price-band.mjs';
 import { collectCatalogItemNodes, extractSpApiPeerPackagesFromRawPayloads } from './adapters/sp-api.mjs';
@@ -13,11 +16,11 @@ import { computeIntraBandFeeCliffOffers2027, computeMatchedPeerMedianPackage, lo
 import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
 import { checkSelectionPriceCoverage, scenarioAsins } from './peer-comparability-rulings.mjs';
 import { hasEnvelopeFailureMarkers, isFailedOrEmptyRawReceipt, isFailedUnwrappedBody,
-  parseMcpReceiptText, resolveReceiptFile, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
+  resolveReceiptFile, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
 import { categoryMarketSample, ingestSellerSpriteMonthlyArchiveMarket } from './adapters/sellersprite.mjs';
 import { extractSifThreeTierBidPlan } from './adapters/sif.mjs';
 import { workflowFactDigest } from './adapters/task-receipt.mjs';
-import { packSpecMatcherInputs } from './openai/peer-spec-matches.mjs';
+import { packSpecMatcherInputs, specMatcherImages } from './openai/peer-spec-matches.mjs';
 import { batchValidationInput } from './openai/batch-workflow.mjs';
 import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
   workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
@@ -31,18 +34,18 @@ import { PASSED_1688_VISION_VERDICTS } from './sourcing-factories.mjs';
 
 const asinOf = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
 
-function artifact(packet, key, baseDir) {
+function artifact(packet, key, baseDir, reader) {
   if (!packet) return null;
   return packet[key + '_file']
-    ? JSON.parse(readFileSync(resolve(baseDir, packet[key + '_file']), 'utf8'))
+    ? reader.readJson(resolve(baseDir, packet[key + '_file']))
     : packet[key];
 }
 
-function verifiedWorkflowReceipt(packet, receipt, baseDir) {
+function verifiedWorkflowReceipt(packet, receipt, baseDir, reader) {
   if (!receipt || (!packet?.receipt_file && !packet?.receipt_sha256)) return null;
   const digest = sha256Hex(canonicalJson(receipt));
   if (packet.receipt_sha256 && packet.receipt_sha256 !== digest &&
-      (!packet.receipt_file || sha256Hex(readFileSync(resolve(baseDir, packet.receipt_file))) !== packet.receipt_sha256)) return null;
+      (!packet.receipt_file || reader.read(resolve(baseDir, packet.receipt_file)).rawFileSha !== packet.receipt_sha256)) return null;
   return digest;
 }
 
@@ -60,7 +63,7 @@ function boundAsinPage(receipt, ledger, window) {
   const dataMode = modes.includes('MONTHLY') ? 'MONTHLY' : modes[0];
   const dataMonth = field('dataMonth') ?? field('datamonth');
   const observedAt = field('observed_at') ?? field('as_of_date') ?? ledgerDay;
-  return { ...page, evidence_ref: ref, periodStart: field('periodStart'), periodEnd: field('periodEnd'),
+  return { ...page, evidence_ref: ref, receipt_sha256: receipt.canonicalSha, periodStart: field('periodStart'), periodEnd: field('periodEnd'),
     amzUnitDate: field('amzUnitDate'), observation_cutoff_date: field('observation_cutoff_date'), ledger_cutoff_date: ledgerDay,
     observed_at: observedAt, dataMode, dataMonth, items: page.items.map(row => {
       const rowMode = row.dataMode ?? row.datamode;
@@ -74,22 +77,26 @@ function boundAsinPage(receipt, ledger, window) {
     }) };
 }
 
-function readComparablePages({ pages = [], page_files = [] } = {}, baseDir, registered, receiptLedger, window) {
-  const files = page_files.map(file => {
-    const bytes = readFileSync(resolveReceiptFile(baseDir, file));
-    return { raw: parseMcpReceiptText(bytes.toString('utf8'), file), fileHash: sha256Hex(bytes), file };
-  });
-  if (registered && pages.some(page => !registered.has(sha256Hex(canonicalJson(page))))) return [];
-  return [...files, ...pages.map(raw => ({ raw }))].map(({ raw, fileHash, file }) => {
-    if (isFailedOrEmptyRawReceipt(raw)) throw new Error('Comparable search page is unavailable.');
-    const body = unwrapMcpEnvelope(raw) ?? raw;
-    const digest = sha256Hex(canonicalJson(raw));
-    return boundAsinPage({ raw, body, canonicalSha: digest, rawFileSha: fileHash, ref: file ?? digest }, receiptLedger, window);
+function pageReceipt(reader, file, inline) {
+  if (file) {
+    const { payload, body, rawFileSha, canonicalSha, bodySha } = reader.read(file);
+    return { raw: payload, body, rawFileSha, canonicalSha, bodySha, ref: file };
+  }
+  const canonicalSha = sha256Hex(canonicalJson(inline));
+  return { raw: inline, body: unwrapMcpEnvelope(inline), canonicalSha, ref: canonicalSha };
+}
+
+function readComparablePages({ pages = [], page_files = [] } = {}, reader, registered, receiptLedger, window) {
+  const receipts = [...page_files.map(file => pageReceipt(reader, file)), ...pages.map(page => pageReceipt(reader, null, page))];
+  if (registered && receipts.slice(page_files.length).some(row => !registered.has(row.canonicalSha))) return [];
+  return receipts.map(receipt => {
+    if (isFailedOrEmptyRawReceipt(receipt.raw)) throw new Error('Comparable search page is unavailable.');
+    return boundAsinPage(receipt, receiptLedger, window);
   });
 }
 
 export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
-  asOfDate = null, listings = [], observationWindow = null,
+  asOfDate = null, listings = [], observationWindow = null, priceSources = null, offerSources = null,
 } = {}) {
   const currentOffers = new Map();
   const currentOfferMeta = new Map();
@@ -115,7 +122,7 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
       const prevMeta = currentOfferMeta.get(asinKey);
       if (!prevMeta || obsMs > prevMeta.obsMs || (obsMs === prevMeta.obsMs && offerTie > prevMeta.offerTie)) {
         currentOffers.set(asinKey, offer);
-        currentOfferMeta.set(asinKey, { obsMs, offerTie });
+        currentOfferMeta.set(asinKey, { obsMs, offerTie, observed, sha: offerSources?.get(row) });
       }
     }
   }
@@ -133,7 +140,7 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
     }
     return bestMs;
   };
-  const considerNode = (node, entryObservedAt = null) => {
+  const considerNode = (node, entryObservedAt, original) => {
     if (!node || typeof node !== 'object' || hasEnvelopeFailureMarkers(node)) return;
     const looksKeepa = Boolean(
       node.keepa_trend ||
@@ -159,6 +166,7 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
     const priceRichness = p => (p.window_90d?.sampled_days ?? 0) * 1000 + (p.price_series?.price?.observed_count ?? 0);
     const hasObservedReviews = p => p?.review_trajectory?.review_series_status === 'observed_values';
     const reviewEventCount = p => Array.isArray(p?.review_trajectory?.events) ? p.review_trajectory.events.length : 0;
+    let useSource = !prev;
     if (!prev) {
       byAsin.set(parsed.asin, parsed);
     } else {
@@ -175,6 +183,7 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
             (parsedRich === prevRich && canonicalJson(parsed) >= canonicalJson(prev))
           ))
         ));
+      useSource = parsedWinsPrimary;
       const primary = parsedWinsPrimary ? parsed : prev;
       const secondary = parsedWinsPrimary ? prev : parsed;
       const keepSecondaryReviews =
@@ -192,40 +201,54 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
           : primary,
       );
     }
+    if (useSource && priceSources && original.canonicalSha) {
+      const live = currentOfferMeta.get(parsed.asin);
+      priceSources.set(parsed.asin, { receipt_sha256: original.canonicalSha,
+        spot_price_usd: offer?.list_price_usd ?? null, spot_observed_at: live?.observed ?? null,
+        spot_receipt_sha256: live?.sha ?? null, observed_at: parsed.observed_at ?? null });
+    }
   };
   for (const entry of rawPayloads) {
     const raw = entry?.payload ?? entry;
     if (isFailedOrEmptyRawReceipt(raw)) continue;
-    const unwrapped = unwrapMcpEnvelope(raw);
+    const unwrapped = Object.hasOwn(entry ?? {}, 'body') ? entry.body : unwrapMcpEnvelope(raw);
     if (!unwrapped || typeof unwrapped !== 'object' || isFailedUnwrappedBody(unwrapped)) continue;
     const entryObs = entry?.observed_at ?? raw?.observed_at ?? unwrapped?.observed_at ?? null;
-    considerNode(unwrapped, entryObs);
-    if (unwrapped.data && typeof unwrapped.data === 'object') considerNode(unwrapped.data, entryObs);
+    considerNode(unwrapped, entryObs, entry);
+    if (unwrapped.data && typeof unwrapped.data === 'object') considerNode(unwrapped.data, entryObs, entry);
     const items = Array.isArray(unwrapped.items)
       ? unwrapped.items
       : (Array.isArray(unwrapped.data?.items) ? unwrapped.data.items : null);
     if (items) {
-      for (const it of items) considerNode(it, entryObs);
+      for (const it of items) considerNode(it, entryObs, entry);
     }
   }
   return byAsin;
 }
 
 function currentMarketObservation(result, listings, history) {
-  if (!result?.peer_observations) return null;
+  if (!result?.peer_observations || !listings?.length) return null;
+  const obsByAsin = new Map(result.peer_observations.map(obs => [asinOf(obs.asin), obs]));
   const byAsin = new Map(listings.map(row => [asinOf(row.asin), row]));
-  const agrees = result.peer_observations.every(({ asin, mandatory_facts: facts }) => {
-    const row = byAsin.get(asinOf(asin));
-    if (!row) return false;
+  const agrees = listings.every(row => {
+    const obs = obsByAsin.get(asinOf(row.asin));
+    if (!obs?.mandatory_facts) return false;
+    const facts = obs.mandatory_facts;
     const price = resolveListingNetPrice(row);
-    const window = history.get(asinOf(asin))?.window_90d;
+    const window = history.get(asinOf(row.asin))?.window_90d;
     const reviewCount = [row.reviewCount, row.review_count, row.reviews, row.rating_count, row.ratings]
       .find(Number.isSafeInteger) ?? null;
-    return price.valid && [price.list_price_usd, price.net_price_usd].includes(facts.observed_price_usd) &&
+    const priceAgrees = price.valid
+      ? [price.list_price_usd, price.net_price_usd].includes(facts.observed_price_usd)
+      : facts.observed_price_usd === null;
+    return priceAgrees &&
       facts.keepa_high_usd === (window?.high_usd ?? null) && facts.keepa_low_usd === (window?.low_usd ?? null) &&
       facts.review_count === reviewCount;
   });
-  return agrees ? result : null;
+  if (!agrees) return null;
+  return result.peer_observations.length === byAsin.size
+    ? result
+    : { ...result, peer_observations: result.peer_observations.filter(obs => byAsin.has(asinOf(obs.asin))) };
 }
 
 
@@ -238,6 +261,9 @@ function matchesForm(input, form) {
 }
 
 function wireFields(value, schema) {
+  if (typeof value === 'boolean' && Array.isArray(schema?.enum) && schema.enum.includes('yes') && schema.enum.includes('no')) {
+    return value ? 'yes' : 'no';
+  }
   if (Array.isArray(value) && schema.items) return value.map(row => wireFields(row, schema.items));
   if (!value || !schema.properties) return value;
   return Object.fromEntries(Object.entries(schema.properties).filter(([key]) => Object.hasOwn(value, key))
@@ -309,11 +335,12 @@ function historicSubmissionModel(task, input, options, requestId, accountScope, 
 
 // Validate each line against the input actually paired with its custom_id, including
 // mixed Batch receipts where some items were fulfilled locally before submission.
-export function readSelectionWorkflowLine(packet, expectedTask, { form = null, waveId = null, baseDir = process.cwd(), receiptLedger = null } = {}) {
-  const receipt = artifact(packet, 'receipt', baseDir);
-  const outputSha = verifiedWorkflowReceipt(packet, receipt, baseDir);
+export function readSelectionWorkflowLine(packet, expectedTask, { form = null, waveId = null, baseDir = process.cwd(), receiptLedger = null,
+  inputBaseDir = baseDir, imagePaths, evidenceReader = new CanonicalEvidenceReader(baseDir) } = {}) {
+  const receipt = artifact(packet, 'receipt', baseDir, evidenceReader);
+  const outputSha = verifiedWorkflowReceipt(packet, receipt, baseDir, evidenceReader);
   if (!outputSha) return null;
-  const manifest = packet.custom_id != null ? artifact(packet, 'manifest', baseDir) : null;
+  const manifest = packet.custom_id != null ? artifact(packet, 'manifest', baseDir, evidenceReader) : null;
   const task = packet.custom_id != null ? manifest?.task : receipt.task;
   if (Array.isArray(expectedTask) ? !expectedTask.includes(task) : expectedTask !== task) return null;
   const canonicalTask = canonicalWorkflowTaskName(task);
@@ -324,7 +351,8 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
     const id = packet.custom_id;
     const sources = manifest?.items?.filter(line => line.custom_id === id) ?? [];
     if (sources.length !== 1) return null;
-    input = sources[0].input;
+    const directory = packet.manifest_file ? dirname(resolve(baseDir, packet.manifest_file)) : inputBaseDir;
+    input = resolveWorkflowImages(sources[0].input, directory, { db: receiptLedger?.db, paths: imagePaths });
     options = manifest.options;
     const cached = receipt.reused_workflow_lines?.[id];
     const remote = receipt.reconciliation?.items?.filter(row => row.custom_id === id) ??
@@ -341,13 +369,15 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
     }
   } else {
     if (receipt.status !== 'ready' || receipt.content_status !== 'usable') return null;
-    input = artifact(packet, 'input', baseDir);
+    const directory = packet.input_file ? dirname(resolve(baseDir, packet.input_file)) : inputBaseDir;
+    input = artifact(packet, 'input', baseDir, evidenceReader);
     if (task === 'spec-matcher-pack' && packet.peer_input_range != null) {
       const { offset, count } = packet.peer_input_range;
       if (!Array.isArray(input) || !Number.isSafeInteger(offset) || offset < 0 ||
           !Number.isSafeInteger(count) || count < 1 || offset + count > input.length) return null;
-      input = packSpecMatcherInputs(input.slice(offset, offset + count));
-    }
+      const peers = resolveWorkflowImages(input.slice(offset, offset + count), directory, { db: receiptLedger?.db, paths: imagePaths });
+      input = packSpecMatcherInputs(peers);
+    } else input = resolveWorkflowImages(input, directory, { db: receiptLedger?.db, paths: imagePaths });
     source = receipt;
     result = receipt.result;
     requestId = receipt.workflow_request_id ?? receipt.receipt?.logical_request_id;
@@ -393,10 +423,11 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
   return { input, result: parsed, receipt_sha256: outputSha, model };
 }
 
-export function boundContactSheets(packet, input, listings, receipt, baseDir, { allowMetadata = false } = {}) {
-  if (!verifiedWorkflowReceipt(packet, receipt, baseDir)) return false;
+export function boundContactSheets(packet, input, listings, receipt, baseDir, { db, allowMetadata = false, evidenceReader = new CanonicalEvidenceReader(baseDir) } = {}) {
+  if (!verifiedWorkflowReceipt(packet, receipt, baseDir, evidenceReader)) return false;
   const images = packet.sheet_files?.map(file =>
-    'data:image/png;base64,' + readFileSync(resolve(baseDir, file)).toString('base64')) ?? packet.sheet_images ?? [];
+    'data:image/png;base64,' + readFileSync(resolve(baseDir, file)).toString('base64')) ??
+    resolveWorkflowImages({ sheet_images: packet.sheet_images }, baseDir, { db }).sheet_images ?? [];
   if (!Array.isArray(images) || (!images.length && !allowMetadata) ||
       (images.length && images.length !== Math.ceil(listings.length / MAX_CONTACT_SHEET_TILES))) return false;
   const candidates = listings.map((row, i) => ({ ...row, candidate_id: row.candidate_id ?? row.asin ?? row.id,
@@ -429,7 +460,7 @@ export function boundContactSheets(packet, input, listings, receipt, baseDir, { 
   });
 }
 
-export function* peerMatchPackets(proof, baseDir) {
+export function* peerMatchPackets(proof, baseDir, evidenceReader = new CanonicalEvidenceReader(baseDir)) {
   for (const packet of proof.spec_matches ?? []) {
     if (!packet.pack_file) {
       yield { packet, directory: baseDir };
@@ -437,32 +468,30 @@ export function* peerMatchPackets(proof, baseDir) {
     }
     const file = resolve(baseDir, packet.pack_file);
     const directory = dirname(file);
-    const bundle = JSON.parse(readFileSync(file, 'utf8'));
-    const inputFiles = new Map();
+    const bundle = evidenceReader.readJson(file);
     for (const item of bundle.packets ?? []) {
       const inputFile = resolve(directory, item.input_file);
-      if (!inputFiles.has(inputFile)) inputFiles.set(inputFile, JSON.parse(readFileSync(inputFile, 'utf8')));
       const { input_file, ...rest } = item;
-      yield { packet: { ...rest, input: inputFiles.get(inputFile) }, directory };
+      yield { packet: { ...rest, input: evidenceReader.readJson(inputFile) }, directory, inputBaseDir: dirname(inputFile) };
     }
   }
 }
 
-function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedAsins = null) {
+function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedAsins, evidenceReader) {
   const selected = new Set(), excluded = new Set(), uncertain = new Set(), inspected = new Set(), zoom = new Set();
   const preExcluded = new Set([...(preExcludedAsins ?? [])].map(asinOf).filter(Boolean));
   const subFormByAsin = new Map();
   let offset = 0;
   let complete = rows.length > 0;
   for (const packet of proof.stage1_sheets ?? []) {
-    const input = artifact(packet, 'input', baseDir);
-    const receipt = artifact(packet, 'receipt', baseDir);
+    const input = artifact(packet, 'input', baseDir, evidenceReader);
+    const receipt = artifact(packet, 'receipt', baseDir, evidenceReader);
     const listings = input?.listings ?? input?.candidates;
     const results = receipt?.triage?.items;
     if (!Array.isArray(listings) || !listings.length || !Array.isArray(results) ||
         results.length !== listings.length || !matchesForm(input, form) ||
         receipt.status !== 'ready' || receipt.content_status !== 'usable' ||
-        !boundContactSheets(packet, input, listings, receipt, baseDir)) {
+        !boundContactSheets(packet, input, listings, receipt, baseDir, { evidenceReader, db: receiptLedger?.db })) {
       complete = false;
       continue;
     }
@@ -524,17 +553,17 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
     else if (['exact_match', 'approximate_match'].includes(result.verdict) && result.comparable_for_q31 === true) selected.add(asin);
     else complete = false;
   };
-  for (const { packet, directory } of peerMatchPackets(proof, baseDir)) {
-    const line = readSelectionWorkflowLine(packet, ['spec-matcher', 'spec-matcher-pack'], { form, baseDir: directory, receiptLedger });
+  for (const { packet, directory, inputBaseDir } of peerMatchPackets(proof, baseDir, evidenceReader)) {
+    const line = readSelectionWorkflowLine(packet, ['spec-matcher', 'spec-matcher-pack'], { form, baseDir: directory, inputBaseDir, receiptLedger, evidenceReader });
     if (!line) { complete = false; continue; }
     if (line.result.contract === 'SpecMatcherPack') {
       const byAsin = new Map(line.result.matches.map(row => [row.asin, row]));
       for (const peer of line.input.peers) {
-        admitMatch(peer.asin, peer.image_indices.map(index => line.input.images[index]), byAsin.get(peer.asin));
+        admitMatch(peer.asin, specMatcherImages(line.input, peer), byAsin.get(peer.asin));
       }
     } else {
       admitMatch(asinOf((line.input.peer_listing ?? line.input.subject_spec)?.asin),
-        line.input.images ?? line.input.image_urls, line.result);
+        specMatcherImages(line.input), line.result);
     }
   }
   for (const asin of preExcluded) excluded.add(asin);
@@ -547,34 +576,54 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
   };
 }
 
-function selectedBids(line, entry, payloads, baseDir) {
+function extractDataNoticeDate(raw, rawMeta = null) {
+  const notice = raw?.data_notice ?? rawMeta?.data_notice;
+  if (typeof notice === 'string') return notice.match(/\b\d{4}-\d{2}-\d{2}\b/g)?.at(-1) ?? null;
+  return toUsSiteCalendarDate(notice?.data_date) ?? null;
+}
+
+function selectedBids(line, entry, payloads, baseDir, { window = null, ledger = null } = {}) {
   if (!line) return null;
   const { main_entries, long_tail_opportunistic_terms, evidence_refs, ...scope } = line.result;
+  const refDir = resolve(baseDir, entry.selection_evidence.main_purchase_entry.receipt_ref_dir ?? '.');
+  const boundOriginals = new Set();
   const observed = line.input.reverse_receipts.flatMap(source => {
     const bound = payloads.find(record => [record.canonicalSha, record.rawFileSha].includes(source.receipt_ref) ||
-      resolveReceiptFile(baseDir, record.source_id) === resolveReceiptFile(baseDir, source.receipt_ref));
-    const raw = bound && unwrapMcpEnvelope(bound.payload);
+      resolveReceiptFile(baseDir, record.source_id) === resolveReceiptFile(refDir, source.receipt_ref));
+    if (bound) boundOriginals.add(bound);
+    const raw = bound?.body;
     const rawMeta = isPlainObject(raw?.data) ? raw.data : raw;
     const rawItems = Array.isArray(raw?.items) ? raw.items : (Array.isArray(rawMeta?.items) ? rawMeta.items : null);
+    const rawAssessments = source.provider === 'sif' && (raw?.currency ?? rawMeta?.currency ?? 'USD') === 'USD'
+      ? (Array.isArray(raw?.assessments) ? raw.assessments : (Array.isArray(rawMeta?.assessments) ? rawMeta.assessments : null))
+      : null;
+    const noticeDate = extractDataNoticeDate(raw, rawMeta);
     const period = raw?.dataMonth ?? rawMeta?.dataMonth ?? raw?.month ?? rawMeta?.month ?? source.dataMonth ??
-      raw?.periodEnd ?? rawMeta?.periodEnd ?? source.periodEnd ?? 'latest_30_days';
+      raw?.periodEnd ?? rawMeta?.periodEnd ?? source.periodEnd ?? noticeDate ?? 'latest_30_days';
     const observedByTerm = rawItems
       ? new Map(rawItems.filter(row => row.resultStatus !== 'no_data').map(row =>
         [normalizeQueryKey(row.keyword ?? row.query), row]))
-      : null;
+      : rawAssessments
+        ? new Map(rawAssessments.map(row => [normalizeQueryKey(row.keyword ?? row.query), row]))
+        : null;
     return source.terms.map(row => {
       const original = observedByTerm?.get(normalizeQueryKey(row.query));
       // Require connector-backed raw receipt binding to establish monthly search volume; never launder unbound LLM input numbers.
+      // Note: SIF `supporting_signals.search_volume` is weekly ABA volume and must never be treated as `monthly_searches`.
       let volume;
-      if (bound && original) {
+      if (bound && original && !rawAssessments) {
         const hasExplicitVolumeField = 'searchVolume' in original || 'monthly_searches' in original || 'searches' in original;
         volume = hasExplicitVolumeField
           ? [original.searchVolume, original.monthly_searches, original.searches].find(value => finite(value) && value >= 0)
           : [row.searchVolume, row.monthly_searches, row.searches].find(value => finite(value) && value >= 0);
       }
       const exactPpc = original?.ppc?.exact;
+      const boundSignals = rawAssessments
+        ? (bound && isPlainObject(original?.supporting_signals) ? original.supporting_signals : undefined)
+        : row.supporting_signals;
       return {
         ...row,
+        ...(rawAssessments ? { supporting_signals: boundSignals, sif_row: undefined } : {}),
         ...(exactPpc && finite(exactPpc.value) ? { exact_bid_usd: exactPpc.value } : {}),
         ...(exactPpc && finite(exactPpc.min) ? { minExactPpc: exactPpc.min } : {}),
         ...(exactPpc && finite(exactPpc.max) ? { maxExactPpc: exactPpc.max } : {}),
@@ -584,6 +633,41 @@ function selectedBids(line, entry, payloads, baseDir) {
       };
     });
   });
+
+  const mainTermByKey = new Map(main_entries.map(term => [normalizeQueryKey(term), term]));
+  const extraEvidenceRefs = [];
+  for (const record of payloads) {
+    if (boundOriginals.has(record)) continue;
+    const { source_id, payload, body = unwrapMcpEnvelope(payload), canonicalSha, rawFileSha, bodySha } = record;
+    const bodyMeta = isPlainObject(body?.data) ? body.data : body;
+    const assessments = Array.isArray(body?.assessments) ? body.assessments
+      : (Array.isArray(bodyMeta?.assessments) ? bodyMeta.assessments : null);
+    if (!assessments || (body?.currency ?? bodyMeta?.currency ?? 'USD') !== 'USD') continue;
+    const bindings = requestBindings({ raw: payload, body, canonicalSha, rawFileSha, bodySha },
+      'sif', ['market_assess_keyword_promotion'], ledger);
+    const admitted = currentRequestBindings(bindings, window);
+    if (bindings.length && !admitted.length) continue;
+    if (admitted.some(({ params }) => String(params?.country ?? params?.marketplace ?? 'US').toUpperCase() !== 'US')) continue;
+    const noticeDate = extractDataNoticeDate(body, payload);
+    const ledgerDay = latestObservations(admitted, binding => binding.day)[0]?.day;
+    const obsDay = toUsSiteCalendarDate(noticeDate ?? ledgerDay);
+    if (window && obsDay && !window.includes(obsDay)) continue;
+    let matchedAny = false;
+    for (const assessment of assessments) {
+      const mainTerm = mainTermByKey.get(normalizeQueryKey(assessment?.keyword ?? assessment?.query));
+      if (!mainTerm || !isPlainObject(assessment?.supporting_signals)) continue;
+      observed.push({
+        query: mainTerm,
+        supporting_signals: assessment.supporting_signals,
+        monthly_searches: null,
+        provider: 'sif',
+        volume_period: obsDay ?? 'latest_30_days',
+      });
+      matchedAny = true;
+    }
+    if (matchedAny && source_id) extraEvidenceRefs.push(source_id);
+  }
+
   const periodKey = value => calendarMonthWindow(value)?.key ?? value;
   const periodRank = value => {
     const month = calendarMonthWindow(value);
@@ -597,26 +681,30 @@ function selectedBids(line, entry, payloads, baseDir) {
   const periods = [...new Set(measured.flat())];
   const common = latestObservations(periods.filter(period => measured.every(group => group.includes(period))), periodRank)[0] ??
     (periods.length === 1 ? periods[0] : null);
-  const volumePeriod = entry.cpc_common_period == null && common == null ? null : periodKey(entry.cpc_common_period ?? common);
+  const hasExplicitCommonPeriod = entry.cpc_common_period != null;
+  const volumePeriod = !hasExplicitCommonPeriod && common == null ? null : periodKey(entry.cpc_common_period ?? common);
   const weighted = groups.flatMap((rows, index) => {
-    const matches = volumePeriod == null ? latestObservations(rows, row => periodRank(row.volume_period)) :
-      rows.filter(row => periodKey(row.volume_period) === volumePeriod);
+    const matches = volumePeriod == null
+      ? latestObservations(rows, row => periodRank(row.volume_period))
+      : rows.filter(row => periodKey(row.volume_period) === volumePeriod ||
+          (!hasExplicitCommonPeriod && row.provider === 'sif' && row.monthly_searches == null && isPlainObject(row.supporting_signals)));
     return matches.length ? matches : [{ query: main_entries[index] }];
   });
-  const plan = extractSifThreeTierBidPlan({ ...scope, queries: weighted, evidence: evidence_refs, volume_period: volumePeriod });
+  const mergedEvidence = [...new Set([...evidence_refs, ...extraEvidenceRefs])];
+  const plan = extractSifThreeTierBidPlan({ ...scope, queries: weighted, evidence: mergedEvidence, volume_period: volumePeriod });
   plan.long_tail_opportunistic_terms = long_tail_opportunistic_terms.map(query => ({ query }));
   return plan;
 }
 
 // A public grant number is a lead for this specification. Only the existing
 // signed visual comparison can establish that the grant covers its design.
-export function readPublicDesignPrescreen(entry, form, baseDir) {
+export function readPublicDesignPrescreen(entry, form, baseDir, evidenceReader = new CanonicalEvidenceReader(baseDir)) {
   const patents = [];
   for (const packet of entry.selection_evidence?.public_design_patents ?? []) {
-    const input = artifact(packet, 'input', baseDir);
+    const input = artifact(packet, 'input', baseDir, evidenceReader);
     if (!input || !matchesForm(input, form)) continue;
-    const receipt = artifact(packet, 'receipt', baseDir);
-    const digest = verifiedWorkflowReceipt(packet, receipt, baseDir);
+    const receipt = artifact(packet, 'receipt', baseDir, evidenceReader);
+    const digest = verifiedWorkflowReceipt(packet, receipt, baseDir, evidenceReader);
     if (!digest || !URL.canParse(receipt.patent_url)) continue;
     const url = new URL(receipt.patent_url);
     if (url.protocol !== 'https:' || url.username || url.password) continue;
@@ -698,28 +786,29 @@ function resolveMaterialAndFeeFlags(entry, form, catalogRaw = null) {
 }
 
 export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_of_date ?? toUsSiteCalendarDate(new Date().toISOString()) ?? new Date().toISOString().slice(0, 10),
-  registered = null, receiptLedger = null, { payloads, observationWindow = null, excludedPeerAsins = null } = {}) {
+  registered = null, receiptLedger = null, { payloads, observationWindow = null, excludedPeerAsins = null, evidenceReader = new CanonicalEvidenceReader(baseDir) } = {}) {
   const proof = entry.selection_evidence ?? {};
-  const main = readSelectionWorkflowLine(proof.main_purchase_entry, 'main-purchase-entry', { form, baseDir, receiptLedger });
+  const main = readSelectionWorkflowLine(proof.main_purchase_entry, 'main-purchase-entry', { form, baseDir, receiptLedger, evidenceReader });
   const marketObservation = readSelectionWorkflowLine(proof.market_observation,
-    ['market-observation', 'market-observation-judge'], { form, baseDir, receiptLedger });
+    ['market-observation', 'market-observation-judge'], { form, baseDir, receiptLedger, evidenceReader });
   const window = trailing30DayWindow(asOfDate);
-  const pages = readComparablePages(entry.demand_pages, baseDir, registered, receiptLedger, window);
+  const pages = readComparablePages(entry.demand_pages, evidenceReader, registered, receiptLedger, window);
   const search = comparableSearchAt(pages, window);
   const rawRows = search.pages.flatMap(page => page.items ?? []);
   const subFormDefs = entry.sub_form_definitions ?? entry.demand_pages?.sub_form_definitions;
   const rows = Array.isArray(subFormDefs) && subFormDefs.length > 0 && form?.form_id
     ? (splitSearchPageSubForms(rawRows, subFormDefs).sub_forms.find(sf => sf.sub_form_id === form.form_id)?.items ?? rawRows)
     : rawRows;
-  const rawPayloads = payloads?.map(row => ({ ...row, rawFileSha: row.rawFileSha ?? row.source_sha256,
-    canonicalSha: row.canonicalSha ?? row.canonical_payload_sha256 })) ?? (entry.raw_receipt_files ?? []).map(file => {
-    const bytes = readFileSync(resolveReceiptFile(baseDir, file));
-    return { source_id: file, rawFileSha: sha256Hex(bytes), payload: parseMcpReceiptText(bytes.toString('utf8'), file) };
-  });
-  const keepaHistory = extractKeepaFactsByAsinFromPayloads(rawPayloads, { asOfDate, listings: rows, observationWindow });
-  const marketObservationResult = currentMarketObservation(marketObservation?.result, rows, keepaHistory);
+  const rawPayloads = payloads?.map(row => Object.hasOwn(row, 'body') ? row : {
+    ...row, body: unwrapMcpEnvelope(row.payload), canonicalSha: row.canonicalSha ?? row.canonical_payload_sha256,
+    rawFileSha: row.rawFileSha ?? row.source_sha256,
+  }) ?? (entry.raw_receipt_files ?? []).map(file => evidenceReader.read(file));
+  const priceSources = new Map();
+  const offerSources = new Map();
+  for (const page of search.pages) for (const row of page.items ?? []) offerSources.set(row, page.receipt_sha256);
+  const keepaHistory = extractKeepaFactsByAsinFromPayloads(rawPayloads, { asOfDate, listings: rows, observationWindow, priceSources, offerSources });
   const preExcluded = excludedPeerAsins ?? entry.excluded_peer_asins ?? null;
-  const peers = matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcluded);
+  const peers = matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcluded, evidenceReader);
   const targetSubFormAsins = rows !== rawRows
     ? new Set(rows.map(row => asinOf(row.asin)).filter(Boolean))
     : null;
@@ -730,24 +819,27 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
     excluded_asins: [...new Set([...peers.excluded, ...siblingSubFormAsins])],
     uncertain_asins: rows.map(row => asinOf(row.asin)).filter(asin => !peers.selected.has(asin) && !peers.excluded.has(asin)) });
   const listings = rows.filter(row => peers.selected.has(asinOf(row.asin)));
-  const preferredTarget = asinOf(form.target_child_asin ?? entry.sp_api_calibration_inputs?.asin ??
-    (entry.candidate ?? entry).screening?.reference_price_usd?.target_variant_asin);
-  const target = (preferredTarget && !peers.excluded.has(preferredTarget))
-    ? preferredTarget
-    : asinOf(listings[0]?.asin ?? preferredTarget);
+  const marketObservationResult = currentMarketObservation(marketObservation?.result, listings, keepaHistory);
+  const preferredTarget = [
+    form.target_child_asin,
+    entry.sp_api_calibration_inputs?.asin,
+    (entry.candidate ?? entry).screening?.reference_price_usd?.target_variant_asin,
+  ].map(asinOf).find(asin => asin && !peers.excluded.has(asin));
+  const target = preferredTarget ?? asinOf(listings[0]?.asin ?? form.target_child_asin);
   const catalogRaw = entry.sp_api_calibration_inputs?.catalogItemRaw ?? rawPayloads.flatMap(record =>
-    collectCatalogItemNodes(unwrapMcpEnvelope(record.payload))).find(row => asinOf(row.asin) === target);
+    collectCatalogItemNodes(record.body)).find(row => asinOf(row.asin) === target);
   const { leafPath, peerLeafPath, feeCategory } = selectionCategories(entry, form, listings, target, catalogRaw);
   const packages = selectionPackages(listings, target, keepaHistory, rawPayloads, catalogRaw, entry.sp_api_calibration_inputs);
-  const ranking = readLeafRanking(entry, leafPath.at(-1), peers.selected, baseDir, registered, receiptLedger, window);
+  const catalogLaunches = catalogSiteLaunches(rawPayloads);
+  const ranking = readLeafRanking(entry, leafPath.at(-1), peers.selected, evidenceReader, registered, receiptLedger, window, catalogLaunches);
   const categoryReport = findCategoryReport(rawPayloads, leafPath.at(-1), receiptLedger, window);
   const cohort = verticalNewcomerCohort(entry, { ranking, categoryReport, listings, rows, marketObservationResult,
     node: leafPath.at(-1), date: asOfDate, window, demand, peers, rawPayloads, ledger: receiptLedger });
   const materialAndFeeFlags = resolveMaterialAndFeeFlags(entry, form, catalogRaw);
-  return { main, bids: selectedBids(main, entry, rawPayloads, baseDir), demand, peers, listings, target_child_asin: target, leafPath, peerLeafPath,
+  return { main, bids: selectedBids(main, entry, rawPayloads, baseDir, { window, ledger: receiptLedger }), demand, peers, listings, target_child_asin: target, leafPath, peerLeafPath,
     feeCategory, ...packages,
-    keepaHistory, marketObservationResult,
-    public_design_patents: readPublicDesignPrescreen(entry, form, baseDir),
+    keepaHistory, priceSources, marketObservationResult,
+    public_design_patents: readPublicDesignPrescreen(entry, form, baseDir, evidenceReader),
     ...materialAndFeeFlags,
     q31: Boolean(ranking), complete_leaf_count: ranking?.complete_count ?? null,
     categoryReport, cohort, ranking };
@@ -864,16 +956,6 @@ function matchesLeafPage(request, node, index, page) {
     (number == null || number === index + 1) && (cursor == null || String(cursor) === String(index * 100));
 }
 
-function leafReceipt(file, inline, baseDir, registered) {
-  const bytes = file ? readFileSync(resolveReceiptFile(baseDir, file)) : null;
-  const raw = bytes ? parseMcpReceiptText(bytes.toString('utf8'), file) : inline;
-  const body = unwrapMcpEnvelope(raw);
-  if (!Array.isArray(body?.items)) return null;
-  const digest = sha256Hex(canonicalJson(raw));
-  if (registered && !registered.has(digest)) return null;
-  return { raw, body, canonicalSha: digest, rawFileSha: bytes && sha256Hex(bytes), ref: file ?? digest };
-}
-
 const REQUEST_BINDINGS_STMT_CACHE = new WeakMap();
 function getRequestBindingsStmt(db) {
   let stmt = REQUEST_BINDINGS_STMT_CACHE.get(db);
@@ -893,13 +975,13 @@ function getRequestBindingsStmt(db) {
 }
 
 // Row-only responses need the actual parameters paired with their payload hash.
-function requestBindings({ raw, body, canonicalSha = sha256Hex(canonicalJson(raw)), rawFileSha }, provider, tools, ledger) {
+function requestBindings({ raw, body, canonicalSha = sha256Hex(canonicalJson(raw)), rawFileSha, bodySha }, provider, tools, ledger) {
   const toolSet = new Set(tools);
   const saved = ledger?._hasTable('api_request_ledger')
     ? getRequestBindingsStmt(ledger.db).all(
       canonicalSha,
       rawFileSha ?? canonicalSha,
-      body === raw ? canonicalSha : sha256Hex(canonicalJson(body)),
+      bodySha ?? (body === raw ? canonicalSha : sha256Hex(canonicalJson(body))),
       provider,
     ).filter(row => toolSet.has(row.canonical_tool))
     : [];
@@ -922,7 +1004,7 @@ function leafRank(row, node) {
     (String(row.current_bsr_node ?? row.leaf_node_id) === node ? row.current_bsr_rank ?? row.leaf_bsr_rank : null);
 }
 
-function rankedFamilies(ranked, { node, selected, evidence, ended }) {
+function rankedFamilies(ranked, { node, selected, evidence, ended, catalogLaunches = null }) {
   const asins = new Set(ranked.map(({ row }) => asinOf(row.asin)));
   if (asins.has('') || asins.size !== ranked.length) return null;
   const families = Map.groupBy(ranked, ({ row }) => asinOf(row.parent_asin ?? row.parentAsin ?? row.parent ?? row.asin));
@@ -931,11 +1013,19 @@ function rankedFamilies(ranked, { node, selected, evidence, ended }) {
     siblings.sort((a, b) => a.rank - b.rank || Number(selected.has(asinOf(b.row.asin))) - Number(selected.has(asinOf(a.row.asin))));
   }
   const sample = [...families].sort(([, left], [, right]) => left[0].rank - right[0].rank).slice(0, 100);
-  if (sample.some(([, [{ row }]]) => !validEvidenceDate(row.availableDate ?? row.launch_date))) return null;
-  return { node, evidence, families: new Map(sample), complete_count: ended && families.size < 100 ? families.size : null };
+  const evidenceRefs = new Set(evidence);
+  for (const [familyKey, siblings] of sample) {
+    const primary = siblings[0];
+    if (validEvidenceDate(primary.row.availableDate ?? primary.row.launch_date)) continue;
+    const fallback = catalogLaunches?.get(asinOf(primary.row.asin)) ?? catalogLaunches?.get(familyKey) ?? null;
+    if (!fallback || !validEvidenceDate(fallback.day)) return null;
+    siblings[0] = { ...primary, row: { ...primary.row, availableDate: fallback.day } };
+    if (fallback.source_id) evidenceRefs.add(fallback.source_id);
+  }
+  return { node, evidence: [...evidenceRefs], families: new Map(sample), complete_count: ended && families.size < 100 ? families.size : null };
 }
 
-function rankAsinPages(receipts, node, selected, ledger) {
+function rankAsinPages(receipts, node, selected, ledger, catalogLaunches = null) {
   const ranked = [];
   let lastDepartmentRank = null;
   let allPagesSubBsr = true;
@@ -968,10 +1058,10 @@ function rankAsinPages(receipts, node, selected, ledger) {
     }
   }
   const ended = receipts.at(-1).body.page?.hasMore === false;
-  return rankedFamilies(ranked, { node, selected, evidence: receipts.map(receipt => receipt.ref), ended });
+  return rankedFamilies(ranked, { node, selected, evidence: receipts.map(receipt => receipt.ref), ended, catalogLaunches });
 }
 
-function rankCategoryProducts(receipt, companions, node, selected, ledger) {
+function rankCategoryProducts(receipt, companions, node, selected, ledger, catalogLaunches = null) {
   const { body, ref } = receipt;
   const { items } = body;
   if (!items.length || items.length > 100 || body.truncated === true || body.page?.truncated === true ||
@@ -1009,8 +1099,12 @@ function rankCategoryProducts(receipt, companions, node, selected, ledger) {
   for (const item of items) {
     const asin = asinOf(item.asin);
     const detail = details.get(asin) ?? {};
-    const availableDate = detail.availableDate ?? detail.launch_date ?? item.availableDate ?? item.launch_date;
+    const fallbackCatalog = catalogLaunches?.get(asin) ?? null;
+    const availableDate = detail.availableDate ?? detail.launch_date ?? item.availableDate ?? item.launch_date ?? fallbackCatalog?.day;
     if (!validEvidenceDate(availableDate) || (!nodes.length && !inLeaf.has(asin))) return null;
+    if (!(detail.availableDate ?? detail.launch_date ?? item.availableDate ?? item.launch_date) && fallbackCatalog?.source_id) {
+      evidence.add(fallbackCatalog.source_id);
+    }
     const row = { ...item, ...detail, availableDate,
       monthlySales: detail.monthlySales ?? detail.sales ?? item.monthlySales ?? item.sales,
       reviewCount: detail.reviewCount ?? detail.reviews ?? item.reviewCount ?? item.reviews };
@@ -1021,51 +1115,56 @@ function rankCategoryProducts(receipt, companions, node, selected, ledger) {
     }
     ranked.push({ row, rank: item.ranking });
   }
-  return rankedFamilies(ranked, { node, selected, evidence: [...evidence], ended: items.length < 100 });
+  return rankedFamilies(ranked, { node, selected, evidence: [...evidence], ended: items.length < 100, catalogLaunches });
 }
 
-function readLeafRanking(entry, node, selected, baseDir, registered, ledger, window) {
+function readLeafRanking(entry, node, selected, reader, registered, ledger, window, catalogLaunches = null) {
   if (!node) return null;
   const load = (file, inline = null) => {
-    const receipt = leafReceipt(file, inline, baseDir, registered);
-    return receipt && comparablePageObservation(boundAsinPage(receipt, ledger, window), window).current ? receipt : null;
+    if (!file && !inline) return null;
+    const receipt = pageReceipt(reader, file, inline);
+    if (!Array.isArray(receipt.body?.items) || (registered && !registered.has(receipt.canonicalSha))) return null;
+    return comparablePageObservation(boundAsinPage(receipt, ledger, window), window).current ? receipt : null;
   };
   const primary = load(entry.q31_page_file, entry.q31_page);
   if (primary?.body.dimension === 'product') {
     const files = entry.q31_companion_files ?? entry.q31_page_files ?? entry.raw_receipt_files ?? [];
     const companions = [...new Set(files)].filter(file => file !== primary.ref).map(file => load(file));
-    return rankCategoryProducts(primary, companions, node, selected, ledger);
+    return rankCategoryProducts(primary, companions, node, selected, ledger, catalogLaunches);
   }
   const pages = entry.q31_page_files?.length
     ? entry.q31_page_files.map(file => file === primary?.ref ? primary : load(file)) : [primary];
-  return rankAsinPages(pages, node, selected, ledger);
+  return rankAsinPages(pages, node, selected, ledger, catalogLaunches);
 }
 
 function reportObservation(row, admitted, window) {
   const { periodStart: start, periodEnd: end, dataMonth } = row;
   const archive = calendarMonthWindow(dataMonth);
   if (dataMonth != null && !archive) return null;
-  if ((start || end) && !window.includes(start ?? end, end ?? start)) return null;
+  if (archive) {
+    if ((start && start !== archive.start) || (end && end !== archive.end)) return null;
+  } else if ((start || end) && !window.includes(start ?? end, end ?? start)) {
+    return null;
+  }
   // A monthly archive remains a monthly measurement. Its last available day must be current.
   const archiveDay = archive && (archive.end < window.end ? archive.end : window.end);
   if (archive && (archive.start > window.end || !window.includes(archiveDay))) return null;
   const cutoff = row.observation_cutoff_date ?? row.observed_at ?? row.as_of_date;
   if (cutoff && !window.includes(cutoff)) return null;
   const ledgerDay = latestObservations(admitted, binding => binding.day)[0]?.day;
-  const day = end ?? archiveDay ?? cutoff ?? ledgerDay ?? start ?? null;
-  return { day: toUsSiteCalendarDate(day), period: start && end ? `${start}/${end}` : archive?.key ?? day ?? '' };
+  const day = (archive ? archiveDay : end) ?? archiveDay ?? cutoff ?? ledgerDay ?? start ?? null;
+  return { day: toUsSiteCalendarDate(day), period: archive ? archive.key : (start && end ? `${start}/${end}` : day ?? '') };
 }
 
 function findCategoryReport(payloads, leaf, ledger, window) {
   if (!leaf || !window) return null;
   const reports = [];
-  for (const { payload, source_id, canonicalSha, rawFileSha } of payloads) {
-    const body = unwrapMcpEnvelope(payload);
+  for (const { payload, source_id, body = unwrapMcpEnvelope(payload), canonicalSha, rawFileSha, bodySha } of payloads) {
     const records = body?.items ?? [body?.stat ?? body?.detail ?? body];
     if (!Array.isArray(records)) continue;
     const matches = records.filter(row => String(row?.categoryId ?? row?.nodeIdPath ?? row?.node ?? '').split(/[:/>]/).at(-1) === leaf);
     if (!matches.length) continue;
-    const bindings = requestBindings({ raw: payload, body, canonicalSha, rawFileSha },
+    const bindings = requestBindings({ raw: payload, body, canonicalSha, rawFileSha, bodySha },
       'sellersprite', ['category_report_detail', 'category_stats_list'], ledger);
     const admitted = currentRequestBindings(bindings, window);
     if (bindings.length && !admitted.length) continue;
@@ -1107,12 +1206,11 @@ function findCategoryReport(payloads, leaf, ledger, window) {
 function organicShares(payloads, cardWindow, relevantEvidence, ledger) {
   if (!cardWindow) return new Map();
   const observations = [];
-  for (const { source_id, payload, canonicalSha, rawFileSha } of payloads) {
-    const body = unwrapMcpEnvelope(payload);
+  for (const { source_id, payload, body = unwrapMcpEnvelope(payload), canonicalSha, rawFileSha, bodySha } of payloads) {
     const overview = body?.overview;
     const value = Array.isArray(overview) ? overview.find(row => row.name === '自然流量')?.ratio : overview?.nf?.ratio;
     if (!finite(value) || value < 0 || value > 1) continue;
-    const requests = requestBindings({ raw: payload, body, canonicalSha, rawFileSha },
+    const requests = requestBindings({ raw: payload, body, canonicalSha, rawFileSha, bodySha },
       'sif', ['ops_get_listing_traffic_overview'], ledger);
     const notice = body.data_notice ?? payload.data_notice;
     const dataDay = typeof notice === 'string' ? notice.match(/\b\d{4}-\d{2}-\d{2}\b/g)?.at(-1) : notice?.data_date;
@@ -1154,8 +1252,7 @@ function earliestLaunch(rows, cutoff) {
 }
 
 function writtenReviewSources(rawPayloads) {
-  return rawPayloads.flatMap(({ source_id, payload }) => {
-    const body = unwrapMcpEnvelope(payload);
+  return rawPayloads.flatMap(({ source_id, payload, body = unwrapMcpEnvelope(payload) }) => {
     const rows = body?.reviews ?? body?.reviews_list ?? body?.verified_reviews;
     if (!Array.isArray(rows)) return [];
     const reviews = rows.filter(isWrittenReviewRow).filter(review => review.sku_verified !== false)
@@ -1190,14 +1287,47 @@ function prelaunchReviewEvidence(row, launch, sources) {
   return null;
 }
 
+function catalogSiteLaunches(rawPayloads) {
+  const launches = new Map();
+  for (const { source_id, payload, body = unwrapMcpEnvelope(payload) } of rawPayloads) {
+    for (const node of collectCatalogItemNodes(body)) {
+      const asin = asinOf(node?.asin);
+      const rawDate = Array.isArray(node?.attributes?.product_site_launch_date)
+        ? node.attributes.product_site_launch_date.find(d => !d?.marketplace_id || d.marketplace_id === 'ATVPDKIKX0DER')?.value
+        : null;
+      const day = toUsSiteCalendarDate(rawDate);
+      if (asin && day && (!launches.has(asin) || day < launches.get(asin).day)) {
+        launches.set(asin, { day, source_id: source_id ?? null });
+      }
+    }
+  }
+  return launches;
+}
+
+function completeReviewCountsByAsin(rawPayloads) {
+  const counts = new Map();
+  for (const { source_id, payload, body = unwrapMcpEnvelope(payload) } of rawPayloads) {
+    const asin = asinOf(body?.asin ?? body?.target_asin);
+    const count = body?.totalStoredReviewCount;
+    if (!asin || String(body?.collectionStatus ?? '').toUpperCase() !== 'COMPLETE' ||
+        !Number.isInteger(count) || count < 0) continue;
+    const prior = counts.get(asin);
+    if (!prior) counts.set(asin, { count, source_id });
+    else if (prior.count !== count) counts.set(asin, { conflict: true });
+  }
+  return counts;
+}
+
 function verticalNewcomerCohort(entry, { ranking, categoryReport, listings, rows, marketObservationResult, node, date, window, demand, peers, rawPayloads, ledger }) {
   const template = (entry.candidate ?? entry).newcomer_cohort ?? {};
   const grain = template.grain === 'target_child_units' ? 'target_child_units' : 'family';
   const observationDate = toUsSiteCalendarDate(date);
   const { period, evidence } = demand;
   const familyRows = Map.groupBy(rows, familyOf);
+  const catalogLaunches = catalogSiteLaunches(rawPayloads);
   const organic = organicShares(rawPayloads, window, evidence, ledger);
   const reviewSources = writtenReviewSources(rawPayloads);
+  const reviewCounts = completeReviewCountsByAsin(rawPayloads);
   const judgments = [...(marketObservationResult?.peer_observations ?? []), ...(marketObservationResult?.observed_out_of_band_peers ?? [])];
   const reviewWatch = new Set(judgments.filter(row =>
     (row.qualitative_judgment?.bucket ?? row.bucket) === 'review_anomaly_watch').map(row => asinOf(row.asin)));
@@ -1209,7 +1339,11 @@ function verticalNewcomerCohort(entry, { ranking, categoryReport, listings, rows
   for (const row of listings) {
     const family = familyOf(row);
     const siblings = [...(familyRows.get(family) ?? []), ...(ranking?.families.get(family) ?? []).map(record => record.row)];
-    const launch = earliestLaunch(siblings, observationDate);
+    const fallbackCatalogDates = [asinOf(row.asin), family, ...siblings.map(s => asinOf(s.asin))]
+      .map(a => catalogLaunches.get(a)?.day)
+      .filter(Boolean)
+      .sort();
+    const launch = earliestLaunch(siblings, observationDate) ?? fallbackCatalogDates[0] ?? null;
     if (!launch || !observationDate || launch > observationDate) { complete = false; continue; }
     if (calendarDayDiff(observationDate, launch) > BUSINESS_THRESHOLDS.newcomer_max_age_days) continue;
     const oldReview = prelaunchReviewEvidence(row, launch, reviewSources);
@@ -1218,9 +1352,26 @@ function verticalNewcomerCohort(entry, { ranking, categoryReport, listings, rows
     const naturalShare = grain === 'target_child_units'
       ? organic.get(`${base.asin}:child`)
       : (organic.get(`${base.asin}:listing`) ?? organic.get(`${base.asin}:child`));
+    let ratingCount = row.reviewCount ?? row.reviews ?? row.rating_count ?? null;
+    let ratingEvidence = evidence;
+    if (ratingCount == null) {
+      const rankedMatch = (ranking?.families.get(family) ?? []).find(rec => asinOf(rec.row?.asin) === base.asin);
+      const siblingCount = rankedMatch?.row?.reviewCount ?? rankedMatch?.row?.reviews ?? rankedMatch?.row?.rating_count ?? null;
+      if (Number.isInteger(siblingCount) && siblingCount >= 0) {
+        ratingCount = siblingCount;
+        ratingEvidence = [...new Set([...evidence, ...(ranking?.evidence ?? [])])];
+      }
+    }
+    if (ratingCount == null) {
+      const revReceipt = reviewCounts.get(base.asin);
+      if (revReceipt && !revReceipt.conflict && revReceipt.source_id) {
+        ratingCount = revReceipt.count;
+        ratingEvidence = [...new Set([...evidence, revReceipt.source_id])];
+      }
+    }
     members.push({ ...base, launch_date: launch, comparability_verdict: 'comparable',
       status: merged ? 'excluded' : 'qualified', reason: merged ? '已有合并或旧评证据，排除正常起步样板。' : '同规格视觉比对已确认。',
-      ratings: { value: row.reviewCount ?? row.reviews ?? row.rating_count ?? null, unit: 'count', evidence },
+      ratings: { value: ratingCount, unit: 'count', evidence: ratingEvidence },
       ...(naturalShare ? { natural: naturalShare } : {}) });
   }
   let reference;
@@ -1298,10 +1449,19 @@ export function deriveSelectionReference(candidate, proof, target) {
   const band = proof.pricing.band;
   if (!proof.peers.complete || !proof.demand.pagination_stopped_at_tail_floor || !band) return;
   const existing = candidate.screening?.reference_price_usd ?? {};
-  const wanted = asinOf(target ?? existing.target_variant_asin);
-  const peer = wanted ? band.mainstream_pool.find(row => asinOf(row.asin) === wanted)
-    : band.mainstream_pool.find(row => row.net_price_usd === band.band?.p50_usd);
-  if (peer?.fulfillment !== 'FBA' || !proof.pricing.history.get(asinOf(peer.asin))?.has_timestamps) return;
+  const explicitTarget = asinOf(existing.target_variant_asin);
+  const wanted = asinOf(target ?? explicitTarget);
+  const eligible = row => row?.fulfillment === 'FBA' && proof.pricing.history.get(asinOf(row.asin))?.has_timestamps;
+  let peer = wanted ? band.mainstream_pool.find(row => asinOf(row.asin) === wanted) : null;
+  if (!peer && existing.value === undefined && !explicitTarget && (!wanted || !proof.peers.excluded.has(wanted))) {
+    const p50 = band.band?.p50_usd;
+    const pool = band.mainstream_pool.filter(eligible);
+    peer = finite(p50)
+      ? [...pool].sort((a, b) => Math.abs(a.net_price_usd - p50) - Math.abs(b.net_price_usd - p50) ||
+          a.net_price_usd - b.net_price_usd || asinOf(a.asin).localeCompare(asinOf(b.asin)))[0]
+      : pool[0];
+  }
+  if (!eligible(peer)) return;
   candidate.screening ??= {};
   const anchors = [band.band?.p25_usd, peer.net_price_usd, band.band?.p75_usd].filter(finite);
   candidate.screening.reference_price_usd = { target_variant_asin: peer.asin, unit: 'USD',
@@ -1402,7 +1562,9 @@ export function selectionScenarioInputs(recipe, candidate, proof, quotes) {
     }
   }
   const factoryPackage = quote?.pkg_confirmed_by_factory === true ? quote.pkg : null;
-  const pkg = factoryPackage ?? proof.catalogPackage ?? proof.matchedPeerPackage;
+  const fallback = proof.catalogPackage ?? proof.matchedPeerPackage;
+  const withWeightFloor = box => packageWithBareWeightFloor(box, quote?.bare_product_set_weight_g);
+  const pkg = factoryPackage ?? withWeightFloor(fallback);
   const packageSource = factoryPackage ? 'factory_quote' : proof.catalogPackage ? 'sp_api_catalog' : 'matched_peer_median';
   const woodMag = resolveQuoteWoodOrMagnetic(proof, quote);
   const rateFlags = resolveQuoteRateCardFlags(proof, quote);
@@ -1419,6 +1581,7 @@ export function selectionScenarioInputs(recipe, candidate, proof, quotes) {
     ...cleanRecipe,
     ...peerOffer,
     ...bareTrimExtras,
+    ...(!factoryPackage && pkg !== fallback ? { bare_product_set_weight_g: quote.bare_product_set_weight_g } : {}),
     ...(isCliffBreakpoint ? { is_fee_cliff_breakpoint: true } : {}),
     is_wood_or_magnetic: cleanRecipe.is_wood_or_magnetic ?? woodMag.isWoodOrMagnetic,
     wood_or_magnet_status: woodMag.status,
@@ -1431,13 +1594,33 @@ export function selectionScenarioInputs(recipe, candidate, proof, quotes) {
     goods_cny_per_unit: goods ?? cleanRecipe.goods_cny_per_unit, order_units: quote?.actual_sets ?? cleanRecipe.order_units,
     fx_cny_per_usd: quote?.fx_cny_per_usd ?? cleanRecipe.fx_cny_per_usd, return_ratio: proof.observedReturn,
   };
-  if ((inputs.pkg || inputs.pkg_cm) && finite(inputs.price_usd) && finite(inputs.goods_cny_per_unit) &&
-      finite(inputs.fx_cny_per_usd)) return inputs;
+  if (inputs.pkg && finite(inputs.price_usd) && finite(inputs.goods_cny_per_unit) && finite(inputs.fx_cny_per_usd)) {
+    if (!quote?.package_clamped_to_bare_envelope) return [inputs];
+    // Price each package at this offer. Size-tier changes affect more than just the outbound fee.
+    let envelope = withWeightFloor(quote.pkg);
+    if (!envelope) {
+      const [length_in, width_in, height_in] = quote.outer_dimensions_mm.map(mm => mm / 25.4);
+      envelope = { length_in, width_in, height_in, unit_weight_lb: pkg.unit_weight_lb };
+    }
+    const alternatives = [inputs, { ...inputs, id: inputs.id + '-bare-envelope', pkg: envelope,
+      pkg_ref: 'bare-product-envelope', package_source: 'bare_product_envelope' }];
+    const median = withWeightFloor(proof.matchedPeerPackage);
+    if (proof.catalogPackage && median) {
+      const sides = box => [box.length_in, box.width_in, box.height_in].sort((a, b) => b - a);
+      const catalogSides = sides(pkg);
+      if (median.unit_weight_lb !== pkg.unit_weight_lb ||
+          sides(median).some((side, i) => side !== catalogSides[i])) {
+        alternatives.push({ ...inputs, id: inputs.id + '-peer-carton', pkg: median,
+          pkg_ref: 'matched-peer-median-pkg', package_source: 'matched_peer_median_envelope' });
+      }
+    }
+    return alternatives;
+  }
   (proof.pendingBuilders ??= []).push({ id: recipe.id, saleable_unit: inputs.saleable_unit, coherent: false,
     ...(inputs.quote_id ? { quote_id: inputs.quote_id } : {}),
     price_anchor: { value: inputs.price_usd ?? null, target_variant_asin: target },
     assumptions: ['同款原始价格、整套报价或包装尚未齐备，毛利待核。'] });
-  return null;
+  return [];
 }
 
 export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keepaByAsin, hasReturnReceipt }) {
@@ -1447,11 +1630,16 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
   const refAsin = asinOf(ref?.target_variant_asin);
   const refPeer = peers.get(refAsin);
   const matchedFbaPeers = proof.listings.filter(row => resolveFulfillment(row) === 'FBA');
-  checks.keepa_peers_observed = checks.pagination && proof.peers.complete && matchedFbaPeers.every(row => {
+  const hasObservedDatedKeepa = row => {
     const history = keepaByAsin.get(asinOf(row.asin));
-    return history?.has_timestamps === true && history.window_90d?.sampled_days > 0;
-  });
-  const hasPricing = checks.keepa_peers_observed && peers.size > 0 &&
+    return (history?.has_timestamps === true && history.window_90d?.sampled_days > 0) ||
+      (history?.status === 'parsed' && history.has_timestamps === true &&
+        Array.isArray(history.ts) && history.ts.length > 0 &&
+        (history.window_90d?.sampled_days ?? 0) === 0);
+  };
+  const allPeersHaveDatedKeepa = checks.pagination && proof.peers.complete && matchedFbaPeers.every(hasObservedDatedKeepa);
+  checks.keepa_peers_observed = allPeersHaveDatedKeepa;
+  const hasPricing = allPeersHaveDatedKeepa && peers.size > 0 &&
     (band?.keepa_dated_90d_verified === true || band?.all_under_90d_blue_ocean === true);
   const bandPoints = new Set([...peers.values()].map(row => row.net_price_usd));
   for (const name of ['p25_usd', 'p50_usd', 'p75_usd']) bandPoints.add(band?.band?.[name]);
@@ -1542,22 +1730,26 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
   checkSelectionPriceCoverage(candidate, hasPricing);
 }
 
-export function bindMarketFacts(candidate, proof, payloads, { form, baseDir, profile }) {
-  const allowed = new Set(payloads.map(item => item.source_id));
-  const excerpt = payloads.map(item => ({ ...item, body: unwrapMcpEnvelope(item.payload) }));
+export function bindMarketFacts(candidate, proof, payloads, { form, baseDir, rawReceiptDirs }) {
+  const allowed = new Map(payloads.map(item => [resolveReceiptFile(baseDir, item.source_id), item.source_id]));
   candidate.market = proof.categoryReport?.market ?? null;
   proof.rubricPackets = {};
-  for (const item of excerpt) {
+  for (const item of payloads) {
     if (item.body?.receipt?.task !== 'review-judge') continue;
-    const line = readSelectionWorkflowLine(item.body, 'review-judge', { form, baseDir });
+    const sourceDir = resolve(baseDir, rawReceiptDirs?.[item.source_id] ?? '.');
+    const line = readSelectionWorkflowLine(item.body, 'review-judge', { form, baseDir: sourceDir });
     const output = line?.result.output ?? line?.result;
     if (!output || !['supported_opportunity', 'purchase_entry_match'].includes(output.item_id) ||
-        !output.evidence_refs.length || !output.evidence_refs.every(ref => allowed.has(ref))) continue;
+        !output.evidence_refs.length || !output.evidence_refs.every(ref => allowed.has(resolveReceiptFile(sourceDir, ref)))) continue;
+    for (const ref of output.evidence_refs) {
+      const source = allowed.get(resolveReceiptFile(sourceDir, ref));
+      if (ref !== source) proof.sources.set(ref, proof.sources.get(source));
+    }
     const key = 'review-judge:' + output.item_id;
     if (proof.rubricPackets[key] && proof.rubricPackets[key].receipt_sha256 !== line.receipt_sha256) {
       throw new TypeError('Conflicting rubric receipts for ' + form.form_id + ' ' + output.item_id);
     }
-    proof.rubricPackets[key] = item.body;
+    proof.rubricPackets[key] = rebaseCardEvidence(item.body, sourceDir, baseDir);
   }
 }
 

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as spApi from '../src/adapters/sp-api.mjs';
 import { parseMcpReceiptText } from '../src/adapters/mcp-envelope.mjs';
-import { validateProviderCall } from '../src/provider-guards.mjs';
+import { spApiObservationSpec, validateProviderCall } from '../src/provider-guards.mjs';
 import { executeProviderLookup } from '../src/provider-lookups.mjs';
 import { assertNoRawPii } from '../src/contracts.mjs';
 import { selectionRunStatus } from '../src/cli/selection-run.mjs';
@@ -109,13 +109,12 @@ test('native SP-API calibration permits the five host operation IDs and caches a
     ['productFees_getMyFeesEstimates', 'POST', 'v0'],
     ['listingsRestrictions_getListingsRestrictions', 'GET', '2021-08-01'],
   ]) {
-    const spec = spApi.buildSpApiReadOnlyLookup(endpoint, parameters, scope);
-    assert.equal(spec.tool_name, 'sp_api_read_only');
+    const spec = spApiObservationSpec({ ...scope, tool_name: 'sp_api_read_only', params: { endpoint, parameters } });
     assert.equal(spec.tool_version, version);
-    assert.deepEqual(spec.params, { endpoint, method, parameters });
+    assert.equal(spec.params.method, method);
     assert.equal(validateProviderCall('sp_api', spec.tool_name, spec.params).valid, true);
   }
-  const spec = spApi.buildSpApiReadOnlyLookup('catalogItems_getCatalogItem', parameters, scope);
+  const spec = { ...scope, provider: 'sp_api', tool_name: 'sp_api_read_only', tool_version: '2022-04-01', params: { endpoint: 'catalogItems_getCatalogItem', method: 'GET', parameters } };
   let upstream = 0;
   const executor = async ({ attempt_id }) => {
     assert.equal(store.getAttempt(attempt_id).status, 'in_flight');

@@ -290,17 +290,37 @@ export async function fetchPublicUsDesignPatentDrawings(rawPatentId, {
   let usedPdf = null;
   if (!figures.length || figures.length < prioritizedUrls.length || (sheetCount && figures.length < sheetCount)) {
     let failure = 'No official PDF contained an identifiable complete drawing set.';
+    const tryPdfBytes = async (downloadUrl, cleanUrl = downloadUrl, requestOptions = undefined) => {
+      const response = requestOptions ? await fetchImpl(downloadUrl, requestOptions) : await fetchImpl(downloadUrl);
+      if (!response?.ok) return false;
+      const bytes = Buffer.from(await response.arrayBuffer());
+      if (bytes.subarray(0, 5).toString('ascii') !== '%PDF-') return false;
+      const pdfFigures = await extractOfficialPdf(bytes, cleanUrl, sheetCount, indexedSheets);
+      if (new Set(pdfFigures.map(figure => figure.url)).size < lastSheet) return false;
+      figures = pdfFigures;
+      usedPdf = { url: cleanUrl, bytes };
+      return true;
+    };
     for (const url of pdfUrls) {
       try {
-        const response = await fetchImpl(url);
-        if (!response?.ok) continue;
-        const bytes = Buffer.from(await response.arrayBuffer());
-        if (bytes.subarray(0, 5).toString('ascii') !== '%PDF-') continue;
-        const pdfFigures = await extractOfficialPdf(bytes, url, sheetCount, indexedSheets);
-        if (new Set(pdfFigures.map(figure => figure.url)).size < lastSheet) continue;
-        figures = pdfFigures;
-        usedPdf = { url, bytes };
-        break;
+        if (await tryPdfBytes(url)) break;
+      } catch (error) {
+        failure = error.message.split(/\r?\n/).filter(Boolean).at(-1);
+      }
+    }
+    if (!usedPdf) {
+      try {
+        const sessionRes = await fetchImpl('https://ppubs.uspto.gov/api/users/me/session', {
+          method: 'POST',
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: '-1',
+        });
+        const requestToken = sessionRes?.ok ? sessionRes.headers?.get?.('x-access-token')?.trim() : null;
+        if (requestToken) {
+          const cleanPpubsUrl = `https://ppubs.uspto.gov/api/pdf/downloadPdf/US-D${norm.patent_number_digits}-S`;
+          const signedPpubsUrl = `${cleanPpubsUrl}?source=USPAT&requestToken=${encodeURIComponent(requestToken)}`;
+          await tryPdfBytes(signedPpubsUrl, cleanPpubsUrl, { headers });
+        }
       } catch (error) {
         failure = error.message.split(/\r?\n/).filter(Boolean).at(-1);
       }
@@ -498,7 +518,11 @@ function patentVisualWire(input, options, outputSchema, {
       '   - 若整体或局部存在相似特征、需要确认实物细节或做外观改款避让，verdict 填 "partial_similarity_verify_diff"（对应中文“局部相似（需确认改款点）”）；',
       '   - 若整体结构轮廓、核心装饰特征与专利实线主张明显不同，verdict 填 "distinct_appearance_low_risk"（对应中文“外观结构明显不同（低风险可跟进）”，applies_to_target_spec = false）；',
       '   - 若附图或实物图遮挡严重无法判断关键面，verdict 填 "insufficient_figures_needs_check"（对应中文“附图不全（待补图核对）”）。',
-      ...(outputSchema.properties.view_gaps ? ['在 view_gaps 中分别标识实际缺口：缺官方专利视图填 official_patent_views；缺 1688 工厂实物侧面、背面或拆件图填 factory_1688_views。两项可并存，视图完整填空数组。'] : []),
+      ...(outputSchema.properties.view_gaps
+        ? [interleaveLabels
+            ? '在 view_gaps 中仅标识真正阻碍判定专利实线受保护特征的视角缺口：缺官方专利视图填 official_patent_views；仅当专利实线重点主张某特定视角（如背面、底面或内部外露结构）而 1688 实物图完全未展示该关键受保护面、导致无法排除实线外观近似时才填 factory_1688_views。若现有高清实物图已足以确认整体轮廓与专利实线主张明显不同（verdict="distinct_appearance_low_risk"），切勿因常规拿样多角度复核习惯填入 factory_1688_views（此时 view_gaps 应填空数组 []，常规拿样补拍建议写在 actionable_conclusion_zh 即可）。'
+            : '在 view_gaps 中分别标识实际缺口：缺官方专利视图填 official_patent_views；缺 1688 工厂实物侧面、背面或拆件图填 factory_1688_views。两项可并存，视图完整填空数组。']
+        : []),
       '2. solid_line_claimed_features_zh 说明专利附图实线部分主张的核心外观特征；visual_similarities_zh 与 visual_differences_zh 用简明大白话列出具体相同点与不同点；actionable_conclusion_zh 以对应中文结论词开头给出给卖家的明确操作建议。',
       '3. disclaimer_zh 必须使用简体中文写明：“本结论仅为公开专利附图初步视觉比对提示，不构成最终不侵权法律意见；大货下单前须由专业知识产权律师复核。”',
       '4. Product-P3 边界：严禁输出任何分数、权重、FBA 费用或毛利率字段。',

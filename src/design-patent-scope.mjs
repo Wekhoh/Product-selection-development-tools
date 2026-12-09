@@ -1,13 +1,6 @@
 import { latestObservations, toUsSiteCalendarDate } from './observations.mjs';
 import { canonicalJson } from './utils/objects.mjs';
 
-export const ATOMIC_RIGHT_TYPES = Object.freeze([
-  'us_design_patent',
-  'us_utility_patent',
-  'us_trademark',
-  'regulatory_ban',
-]);
-
 export function designPatentIds(text) {
   if (typeof text !== 'string' || !text.trim()) return [];
   // Scrub USD currency amounts ("USD 50,000", "USD 120,000.00") and explicit "Model D-..." tokens before matching USPTO design grants.
@@ -118,95 +111,3 @@ const RIGHT_SEVERITY_RANK = Object.freeze({
   potential_conflict: 2,
   confirmed_conflict: 3,
 });
-
-/**
- * Protocol 6: Evaluate each atomic IP/compliance right independently and aggregate by strictest remaining status.
- * A `distinct_appearance_low_risk` visual ruling on one `us_design_patent` clears ONLY that specific `USD` patent
- * and NEVER washes out an active `us_utility_patent`, `us_trademark`, or `regulatory_ban` conflict.
- */
-export function aggregateAtomicRightsStatus(rights = [], visualComparisonsByPatentId = {}, { fallbackSectionStatus = 'no_public_hit_observed' } = {}) {
-  const lookupVisual = id => {
-    if (!id || !visualComparisonsByPatentId) return null;
-    if (visualComparisonsByPatentId instanceof Map) return visualComparisonsByPatentId.get(id) ?? null;
-    return visualComparisonsByPatentId[id] ?? null;
-  };
-  const resolvedRights = [];
-  for (const right of Array.isArray(rights) ? rights : []) {
-    if (!right || typeof right !== 'object') continue;
-    const designIds = extractDesignPatentIdsFromStructuredFields(right);
-    const inferredType = right.right_type ?? (designIds.length > 0 ? 'us_design_patent' : 'us_utility_patent');
-    const jurisdiction = typeof right.jurisdiction === 'string' && right.jurisdiction.trim()
-      ? right.jurisdiction.trim().toUpperCase()
-      : 'US';
-    const legalStatus = normalizePatentLegalStatus(right.legal_status_hint ?? right.legal_status);
-    if (right.applies_to_target_spec === false || jurisdiction !== 'US' || isInactiveDesignGrant(legalStatus)) {
-      resolvedRights.push({
-        right_type: inferredType,
-        identifier: right.identifier ?? designIds[0] ?? null,
-        jurisdiction,
-        legal_status: legalStatus,
-        effective_status: 'no_public_hit_observed',
-        cleared_reason: right.applies_to_target_spec === false
-          ? 'out_of_target_spec'
-          : (jurisdiction !== 'US' ? 'non_us_jurisdiction' : 'inactive_or_expired'),
-      });
-      continue;
-    }
-
-    if (inferredType === 'us_design_patent' && designIds.length > 0) {
-      const pid = designIds[0];
-      const vis = lookupVisual(pid);
-      const verdict = typeof vis === 'string' ? vis : (vis?.overall_similarity_verdict ?? vis?.verdict ?? null);
-      const effectiveStatus = verdict === 'distinct_appearance_low_risk'
-        ? 'no_public_hit_observed'
-        : verdict === 'substantially_similar_high_risk'
-          ? 'confirmed_conflict'
-          : (right.status === 'confirmed_conflict' ? 'confirmed_conflict'
-            : (right.status === 'potential_conflict' ? 'potential_conflict' : 'needs_verification'));
-      resolvedRights.push({
-        right_type: 'us_design_patent',
-        identifier: pid,
-        jurisdiction,
-        legal_status: legalStatus,
-        visual_verdict: verdict,
-        effective_status: effectiveStatus,
-      });
-      continue;
-    }
-
-    const rawRightStatus = String(right.status ?? right.conflict_status ?? '').trim();
-    const effectiveStatus = ['confirmed_conflict', 'potential_conflict', 'needs_verification', 'no_public_hit_observed'].includes(rawRightStatus)
-      ? rawRightStatus
-      : (legalStatus === 'active' ? 'potential_conflict' : 'needs_verification');
-    resolvedRights.push({
-      right_type: inferredType,
-      identifier: right.identifier ?? right.patent_id ?? null,
-      jurisdiction,
-      legal_status: legalStatus,
-      effective_status: effectiveStatus,
-    });
-  }
-
-  if (resolvedRights.length === 0) {
-    return {
-      overall_status: fallbackSectionStatus,
-      has_unresolved_non_design_conflict: false,
-      resolved_rights: [],
-    };
-  }
-
-  let worstStatus = 'no_public_hit_observed';
-  for (const r of resolvedRights) {
-    if ((RIGHT_SEVERITY_RANK[r.effective_status] ?? 1) > (RIGHT_SEVERITY_RANK[worstStatus] ?? 0)) {
-      worstStatus = r.effective_status;
-    }
-  }
-  const hasUnresolvedNonDesignConflict = resolvedRights.some(
-    r => r.right_type !== 'us_design_patent' && r.effective_status !== 'no_public_hit_observed',
-  );
-  return {
-    overall_status: worstStatus,
-    has_unresolved_non_design_conflict: hasUnresolvedNonDesignConflict,
-    resolved_rights: resolvedRights,
-  };
-}

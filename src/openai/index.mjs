@@ -1,15 +1,4 @@
-/**
- * Unified public barrel for the zero-dependency OpenAI & Codex CLI integration layer.
- *
- * Modules:
- *  - pricing.mjs:         Verified Nov 2026 rates, exact BigInt usage cost & monthly spend accounting
- *  - budget-ledger.mjs:   SQLite WAL monthly spend ledger & read-only legacy inspector
- *  - client.mjs:          Zero-retry HTTP client (/v1/decisions Luna, /v1/responses Terra xhigh, Batches)
- *  - evidence-review.mjs: Comparison-subject & consistency contract (evidence-review-draft-v1)
- *  - codex-runner.mjs:         Local subscription Codex CLI (GPT-6.2 Astra / successors, full config & MCP inheritance) adapter
- *  - stage5-return-inquiry.mjs: Stage 5 Embedded Points ② (ReturnCauseDiagnosis) & ③ (FactoryInquiryChecklist1688)
- *  - workflow-tasks.mjs:       Structured Product-P3 task request builders & post-validators (re-exports Stage 5A tasks)
- */
+// Public OpenAI and subscription Codex integration entrypoints.
 export * from './pricing.mjs';
 export * from './budget-ledger.mjs';
 export * from './client.mjs';

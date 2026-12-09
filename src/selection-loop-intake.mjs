@@ -1,13 +1,16 @@
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
+import { assertNoRawPii, containsSecretToken } from './contracts.mjs';
 import { bindDiscoverySourceReceipts } from './live-assembly.mjs';
 import { containsCompanionQuery } from './discovery.mjs';
 import { resolveChannelMeta } from './discovery-channels.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { terminalReceiptPage, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
+import { hasEnvelopeFailureMarkers, resolveReceiptFile, terminalReceiptPage, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
+import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
+import { evaluateGoogleTrendsSeries, googleTrendsInterest } from './observations.mjs';
 import { boundContactSheets, readSelectionWorkflowLine } from './selection-evidence.mjs';
 import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.mjs';
-import { canonicalJson, sha256Hex } from './utils/objects.mjs';
+import { canonicalJson, normalizeQueryKey, sha256Hex } from './utils/objects.mjs';
 
 export function readHandoff(value, baseDir, step) {
   const data = typeof value === 'string' ? JSON.parse(readFileSync(resolve(baseDir, value), 'utf8')) : value;
@@ -22,7 +25,25 @@ export function readHandoff(value, baseDir, step) {
   return data;
 }
 
-function sourceArtifact(store, ref, sources, baseDir) {
+export function readDirectoryCard(root, claim) {
+  for (const key of new Set([claim.reservoir_id, claim.form_id])) {
+    if (!key || basename(key) !== key || key === '.' || key === '..') continue;
+    const directory = resolve(root, 'cards', key);
+    let entry;
+    try {
+      entry = readHandoff('card.json', directory, 'investigate');
+    } catch (error) {
+      if (error.code === 'ENOENT') continue;
+      throw error;
+    }
+    if (containsSecretToken(entry)) throw new Error('单卡清单含有凭据标记，请使用已脱敏的数据。');
+    assertNoRawPii(entry, 'card.json');
+    return { entry, directory };
+  }
+  return null;
+}
+
+function sourceArtifact(store, ref, sources, reader) {
   const binding = sources.find(s => s.raw_artifact_path === ref || s.attempt_id === ref);
   const id = binding?.attempt_id ?? ref;
   const row = store.getAttempt(id);
@@ -34,9 +55,9 @@ function sourceArtifact(store, ref, sources, baseDir) {
     if (sha256Hex(canonicalJson(data)) === row.payload_sha256) return { row, data };
   }
   if (!row.raw_artifact_path) throw new Error('渠道缺少可核对的原始回执：' + ref);
-  const bytes = readFileSync(resolve(binding?.base_dir ?? baseDir, row.raw_artifact_path));
-  if (sha256Hex(bytes) !== row.payload_sha256) throw new Error('Discovery source receipt SHA-256 mismatch: ' + id);
-  return { row, data: JSON.parse(bytes) };
+  const original = reader.read(resolveReceiptFile(binding?.base_dir ?? reader.baseDir, row.raw_artifact_path));
+  if (![original.rawFileSha, original.canonicalSha].includes(row.payload_sha256)) throw new Error('Discovery source receipt SHA-256 mismatch: ' + id);
+  return { row, data: original.payload };
 }
 
 function containsLiteral(row, value) {
@@ -45,7 +66,79 @@ function containsLiteral(row, value) {
   return Object.values(row).some(child => containsLiteral(child, value));
 }
 
-function observedRows(result, data) {
+const redditMethods = new Set(['social_reddit_search', 'social_reddit_post_detail', 'social_reddit_comments', 'social_reddit_post_comments']);
+
+function sellerSpriteMethod(row, params) {
+  const tool = row.canonical_tool.replaceAll('.', '_');
+  return tool === 'external_call' ? params.tool ?? params.tool_name ?? params.toolname ?? params.api ?? params.api_name ??
+    params.apiname ?? params.api_id ?? params.apiid ?? params.name ?? params.action : tool;
+}
+
+function redditRows(body, requestedPost) {
+  const rows = [];
+  function visit(node, parentId = null, postId = null) {
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, parentId, postId);
+      return;
+    }
+    if (!node || typeof node !== 'object' || node.kind === 'more' || hasEnvelopeFailureMarkers(node)) return;
+    const item = node.data ?? node;
+    const title = item.title ?? item.body ?? item.selftext ?? item.text;
+    const permalink = item.permalink ?? item.url;
+    const url = permalink?.startsWith('/') ? 'https://www.reddit.com' + permalink : permalink;
+    const id = item.id ?? item.commentId ?? item.name ?? (item.title ? item.postId : null) ?? url;
+    if (id && typeof title === 'string' && title.trim()) {
+      const comment = node.kind === 't1' || Boolean(item.parentId ?? item.parent_id ?? parentId) || !item.title;
+      const kind = comment ? 'comment' : 'post';
+      if (!comment) postId = id;
+      const thread = item.postId ?? item.link_id ?? postId;
+      rows.push({ lead_id: 'reddit:' + kind + ':' + id, title, source_url: url ?? null,
+        metadata: { kind, id, post_id: thread,
+          parent_id: item.parentId ?? item.parent_id ?? parentId ?? (comment ? thread : null), text: item.selftext ?? item.body ?? item.text ?? null,
+          subreddit: item.subreddit ?? null, upvotes: item.ups ?? item.upvotes ?? item.upvoteCount ?? null, score: item.score ?? null,
+          comment_count: item.commentCount ?? item.num_comments ?? item.numComments ?? item.comment_count ?? null } });
+      parentId = id;
+      postId = thread;
+    }
+    for (const key of ['post', 'item', 'posts', 'items', 'results', 'comments', 'replies', 'children']) {
+      if (item[key]) visit(item[key], parentId, postId ?? item.post?.id ?? null);
+    }
+  }
+  visit(body, null, requestedPost ?? null);
+  return rows;
+}
+
+function googleTrendRows(body, params) {
+  const keyword = body?.keyword ?? params.keyword;
+  if (!keyword || (params.keyword && normalizeQueryKey(keyword) !== normalizeQueryKey(params.keyword))) return [];
+  const normalizeProp = prop => String(prop).toUpperCase().replace(/^SHOPPINGCART$/, 'SHOPPING');
+  const requested = params.gprop ?? params.googleprop;
+  const gprop = normalizeProp(body.gprop ?? body.googleProp ?? requested ?? 'WEB');
+  if (!['WEB', 'SHOPPING'].includes(gprop) || (requested && normalizeProp(requested) !== gprop)) return [];
+  const points = googleTrendsInterest(body);
+  if (!points.some(point => point.date && Number.isFinite(point.value))) return [];
+  const coverage = evaluateGoogleTrendsSeries({ gprop, coverageRate: body.coverageRate }, points);
+  return [{ lead_id: 'google-trends:' + gprop + ':' + keyword, title: keyword,
+    metadata: { gprop, interest: points, requested_start: body.requestedStartDate ?? null,
+      requested_end: body.requestedEndDate ?? null, coverage } }];
+}
+
+function observedRows(result, data, ledgerRow, channelId) {
+  let body = unwrapMcpEnvelope(data);
+  if (!body || hasEnvelopeFailureMarkers(body)) return [];
+  const params = JSON.parse(ledgerRow.normalized_params_json);
+  const tool = sellerSpriteMethod(ledgerRow, params);
+  if (channelId === 'reddit' && ledgerRow.provider === 'sellersprite') {
+    if (!redditMethods.has(tool)) {
+      throw new Error('Reddit source requires a recorded Reddit tool call.');
+    }
+    body = body.result ?? body.response ?? body;
+    const request = params.parameters ?? params.arguments ?? params.params ?? params;
+    return redditRows(body.data ?? body, request.postId ?? request.postid ?? request.post_id);
+  }
+  if (channelId === 'google_trends' && ['keyword_google_trend', 'google_trend'].includes(tool)) {
+    return googleTrendRows(body.data ?? body, params);
+  }
   if (result.rows_pointer) {
     if (!result.rows_pointer.startsWith('/')) throw new TypeError('rows_pointer must be a JSON Pointer.');
     return result.rows_pointer
@@ -53,8 +146,8 @@ function observedRows(result, data) {
       .split('/')
       .reduce((node, key) => node?.[key.replaceAll('~1', '/').replaceAll('~0', '~')], data);
   }
-  const body = unwrapMcpEnvelope(data);
-  return Array.isArray(body) ? body : body?.leads ?? body?.items ?? body?.rows ?? body?.records ?? body?.queries ?? body?.keywords;
+  return Array.isArray(body) ? body : body?.leads ?? body?.items ?? body?.rows ?? body?.records ?? body?.queries ?? body?.keywords ??
+    body?.results ?? body?.posts ?? body?.listings ?? body?.projects;
 }
 
 function eligibleChannelRow(channelId, raw) {
@@ -81,7 +174,7 @@ function eligibleChannelRow(channelId, raw) {
   }
 }
 
-function readGate0Triage(packet, candidates, waveId, baseDir) {
+function readGate0Triage(packet, candidates, waveId, baseDir, db) {
   const input = readHandoff(packet.input_file ?? packet.input, baseDir, 'Luna Gate-0 输入');
   const receipt = readHandoff(packet.receipt_file ?? packet.receipt, baseDir, 'Luna Gate-0 回执');
   const listings = Array.isArray(input) ? input : (input.listings ?? input.candidates ?? input.items);
@@ -91,7 +184,7 @@ function readGate0Triage(packet, candidates, waveId, baseDir) {
     receipt.status !== 'ready' ||
     receipt.content_status !== 'usable' ||
     receipt.triage?.items?.length !== candidates.length ||
-    !boundContactSheets(packet, input, listings, receipt, baseDir, { allowMetadata: true })
+    !boundContactSheets(packet, input, listings, receipt, baseDir, { allowMetadata: true, db })
   ) {
     throw new Error('Luna Gate-0 回执与本波渠道实查线索或原图不符。');
   }
@@ -110,8 +203,8 @@ function readGate0Triage(packet, candidates, waveId, baseDir) {
 // before starting a provider. A resumed owner can attach a reconciled receipt;
 // the mere absence of its response never authorizes a second submission.
 class WaveArtifacts {
-  constructor({ store, journal, cursor, specBaseDir, day, providerLookup, providers, mark }) {
-    Object.assign(this, { store, journal, cursor, specBaseDir, day, providerLookup, providers, mark });
+  constructor({ store, journal, cursor, specBaseDir, day, providerLookup, providers, runProvider, mark }) {
+    Object.assign(this, { store, journal, cursor, specBaseDir, day, providerLookup, providers, runProvider, mark });
   }
 
   write(step, subject, record) {
@@ -122,7 +215,7 @@ class WaveArtifacts {
       .run(this.journal.batchId, this.cursor.waveId, step, subject, payload);
   }
 
-  async observe({ step, subject = '', supplied, execute, verify, publish, priorAttemptId }) {
+  async observe({ step, subject = '', supplied, execute, verify, publish, priorAttemptId, provider }) {
     const { store, journal, cursor, specBaseDir } = this;
     journal.assertOwner();
     const row = store.db.prepare('SELECT artifact_json FROM selection_wave_artifacts ' +
@@ -139,13 +232,10 @@ class WaveArtifacts {
       if (!this.providers.recoverWaveStep) {
         throw new Error('此波已有在途请求，请挂载已核对的回执后续办：' + step + ' ' + subject);
       }
-      result = await this.providers.recoverWaveStep({ ...context, attempt_id: saved.attempt_id ?? null, read_only: true });
+      result = await this.runProvider(provider, () => this.providers.recoverWaveStep({
+        ...context, attempt_id: saved.attempt_id ?? null, read_only: true }));
     } else if (result == null && execute) {
       const pending = { status: 'dispatched', attempt_id: null };
-      store.runInTransaction(() => {
-        journal.beforeDispatch();
-        this.write(step, subject, pending);
-      });
       const recordAttempt = attemptId => {
         if (typeof attemptId !== 'string' || !attemptId.trim()) throw new TypeError('A wave request requires its actual attempt ID.');
         if (pending.attempt_id === attemptId) return;
@@ -158,7 +248,13 @@ class WaveArtifacts {
         if (response?.attempt_id) recordAttempt(response.attempt_id);
         return response;
       });
-      result = await execute({ ...context, lookup, recordAttempt, beforeDispatch: () => journal.beforeDispatch() });
+      result = await this.runProvider(provider, () => {
+        store.runInTransaction(() => {
+          journal.beforeDispatch();
+          this.write(step, subject, pending);
+        });
+        return execute({ ...context, lookup, recordAttempt, beforeDispatch: () => journal.beforeDispatch() });
+      });
     }
     journal.assertOwner();
     const original = readHandoff(result, specBaseDir, cursor.stepId);
@@ -172,58 +268,111 @@ class WaveArtifacts {
   }
 }
 
-function verifiedSources(store, wave, waveId, baseDir) {
+function verifiedSources(store, wave, waveId, reader) {
+  const baseDir = reader.baseDir;
   const supplied = wave.discovery_source_receipts ?? [];
-  bindDiscoverySourceReceipts(store, supplied, baseDir);
+  bindDiscoverySourceReceipts(store, supplied, baseDir, reader);
   const bindings = supplied.map(source => ({
     attempt_id: source.attempt_id, raw_artifact_path: source.raw_artifact_path,
     payload_sha256: source.payload_sha256, base_dir: resolve(baseDir),
   }));
   if (!Array.isArray(wave.sources) || !wave.sources.length) throw new Error('Discovery wave requires verified source observations.');
+  const sources = [];
+  let exhausted = wave.sources_exhausted === true;
   for (const source of wave.sources) {
-    const { data, row } = sourceArtifact(store, source.receipt_ref, bindings, baseDir);
-    const channelId = resolveChannelMeta(source.channel_id).channel_id;
-    const listedRows = observedRows(source, data);
-    let matches;
-    if (channelId === 'flagship_companion_accessories') {
+    const { data, row } = sourceArtifact(store, source.receipt_ref, bindings, reader);
+    const channel = resolveChannelMeta(source.channel_id);
+    const channelId = channel.channel_id;
+    const listedRows = observedRows(source, data, row, channelId);
+    const native = (channelId === 'reddit' && row.provider === 'sellersprite') ||
+      (channelId === 'google_trends' && ['google_trend', 'keyword_google_trend'].includes(row.canonical_tool.replaceAll('.', '_')));
+    let matches, observation;
+    if (native) {
+      const observed = listedRows.find(item => [item.title, item.source_url, item.metadata.id, item.metadata.text].includes(source.value) &&
+        (!source.gprop || item.metadata.gprop === source.gprop) && (!source.observed_id || item.metadata.id === source.observed_id));
+      observation = observed;
+      matches = Boolean(observation);
+      if (channelId === 'reddit' && terminalReceiptPage(data) === false) exhausted = false;
+    } else if (channelId === 'flagship_companion_accessories') {
       matches = containsCompanionQuery(listedRows?.filter(item => item.resultStatus !== 'no_data'), source.value);
-    } else if (Array.isArray(listedRows) && ['ranking_entry', 'listing', 'product_listing'].includes(source.kind)) {
-      matches = listedRows.some(item => eligibleChannelRow(channelId, item) && containsLiteral(item, source.value));
+    } else if (Array.isArray(listedRows) && (channel.non_keyword_origin || ['ranking_entry', 'listing', 'product_listing'].includes(source.kind))) {
+      const observed = listedRows.find(item => eligibleChannelRow(channelId, item) && containsLiteral(item, source.value));
+      matches = Boolean(observed);
+      if (observed && channel.non_keyword_origin && !['query_table', 'category_node'].includes(source.kind)) {
+        const context = Object.fromEntries(['title', 'text', 'description', 'body', 'features', 'product_name'].filter(key => observed[key] != null)
+          .map(key => [key, observed[key]]));
+        if (Object.keys(context).length) observation = context;
+      }
     } else {
-      matches = containsLiteral(data, source.value);
+      const body = unwrapMcpEnvelope(data);
+      matches = body && !hasEnvelopeFailureMarkers(body) && containsLiteral(body, source.value);
     }
     if (row.provider !== source.provider || !matches) throw new Error('Planner seed is absent from the recorded source: ' + source.source_id);
+    sources.push(observation ? { ...source, observation } : source);
     if (!bindings.some(binding => binding.attempt_id === row.attempt_id)) {
       bindings.push({ attempt_id: row.attempt_id, raw_artifact_path: row.raw_artifact_path,
         payload_sha256: row.payload_sha256, base_dir: resolve(baseDir) });
     }
   }
-  return { facts: { wave_id: wave.wave_id ?? waveId, sources: wave.sources,
-    sources_exhausted: wave.sources_exhausted === true, bindings }, receipt: bindings.map(row => row.attempt_id) };
+  return { facts: { wave_id: wave.wave_id ?? waveId, sources,
+    sources_exhausted: exhausted, bindings }, receipt: bindings.map(row => row.attempt_id) };
 }
 
-function verifiedChannel(store, plan, result, bindings, seen, baseDir, day) {
-  bindDiscoverySourceReceipts(store, result.discovery_source_receipts ?? [], baseDir);
-  const { row, data } = sourceArtifact(store, result.attempt_id, bindings, baseDir);
-  if (row.provider !== plan.provider || result.source_id !== plan.source_id) {
+function verifiedChannel(store, plan, result, header, reader, day) {
+  const bindings = header.bindings;
+  bindDiscoverySourceReceipts(store, result.discovery_source_receipts ?? [], reader.baseDir, reader);
+  const { row, data } = sourceArtifact(store, result.attempt_id, bindings, reader);
+  const origin = bindings.find(binding => [binding.attempt_id, binding.raw_artifact_path].includes(plan.receipt_ref));
+  const params = JSON.parse(row.normalized_params_json);
+  const tool = sellerSpriteMethod(row, params);
+  const reddit = plan.channel_id === 'reddit' && row.provider === 'sellersprite' && redditMethods.has(tool);
+  const source = header.sources.find(item => item.source_id === plan.source_id);
+  const searchFromSource = plan.plan_key || source?.kind === 'query_table' ||
+    ['google_trends', 'reddit'].includes(plan.channel_id) || !['sellersprite', 'sif'].includes(plan.provider);
+  const amazonValidation = searchFromSource && origin && row.attempt_id !== origin.attempt_id &&
+    ['sellersprite', 'sif'].includes(row.provider) && !reddit;
+  if ((!amazonValidation && row.provider !== plan.provider) || result.source_id !== plan.source_id ||
+      (result.plan_key && result.plan_key !== plan.plan_key) ||
+      (result.query && normalizeQueryKey(result.query) !== normalizeQueryKey(plan.query))) {
     throw new Error('Channel result is bound to a different provider or plan.');
   }
-  const rows = observedRows(result, data);
+  if (amazonValidation) {
+    const terms = [params.keyword, params.query, params.searchterm, params.search_term, params.searchterms, params.keywords, params.keyword_root].flat();
+    if (redditMethods.has(tool) || ['keyword_google_trend', 'google_trend'].includes(tool) || row.marketplace !== 'US' ||
+        !terms.some(term => typeof term === 'string' && normalizeQueryKey(term) === normalizeQueryKey(plan.query))) {
+      throw new Error('Amazon search receipt does not bind the planned US query.');
+    }
+  }
+  const rows = observedRows(result, data, row, amazonValidation ? null : plan.channel_id);
   if (!Array.isArray(rows)) throw new Error('The channel receipt needs an observed row array.');
-  const eligible = rows.map((raw, index) => ({ raw, index })).filter(({ raw }) => eligibleChannelRow(plan.channel_id, raw));
+  if (reddit && origin && origin.attempt_id !== row.attempt_id) {
+    const post = source?.observation?.metadata?.post_id;
+    if (post && rows.some(item => String(item.metadata.post_id).replace(/^t3_/, '') !== String(post).replace(/^t3_/, ''))) {
+      throw new Error('Reddit detail or comments belong to a different source post.');
+    }
+  }
+  const eligible = rows.map((raw, index) => ({ raw, index })).filter(({ raw }) => eligibleChannelRow(amazonValidation ? null : plan.channel_id, raw));
   if (result.leads && result.leads.length !== rows.length && result.leads.length !== eligible.length) {
     throw new Error('Every channel row must be accounted for in its source receipt.');
   }
   const localIds = new Set();
   const leads = eligible.map(({ raw, index }, position) => {
-    const lead = result.leads?.[result.leads.length === rows.length ? index : position] ?? raw;
+    const supplied = result.leads?.[result.leads.length === rows.length ? index : position];
+    const listing = supplied ?? raw;
+    const lead = amazonValidation && !listing.lead_id && /^[A-Z0-9]{10}$/.test(raw.asin)
+      ? { ...listing, lead_id: raw.asin } : listing;
     const title = lead.phrase_or_title ?? lead.title;
-    if (!title || !containsLiteral(raw, title) || !lead.lead_id || seen.has(lead.lead_id) || localIds.has(lead.lead_id)) {
+    if (!title || !containsLiteral(raw, title) || !lead.lead_id || localIds.has(lead.lead_id) ||
+        (['post', 'comment'].includes(raw.metadata?.kind) && raw.lead_id !== lead.lead_id)) {
       throw new Error('Channel lead must have a unique ID and the title observed on its source row.');
     }
     localIds.add(lead.lead_id);
-    return { ...lead, title, phrase_or_title: title, source_channel: plan.channel_id, source_attempt_id: row.attempt_id,
-      source_ref: 'request:' + row.attempt_id, observed_at: row.observation_cutoff_date ?? day };
+    const attempt = amazonValidation ? origin.attempt_id : row.attempt_id;
+    return { ...lead, ...(raw.metadata && { metadata: raw.metadata }), title, phrase_or_title: title,
+      source_channel: plan.channel_id, source_attempt_id: attempt, source_ref: 'request:' + attempt,
+      ...((plan.plan_key || amazonValidation) && { metadata: { ...(raw.metadata ?? lead.metadata),
+        amazon_searches: [{ query: plan.query, attempt_id: amazonValidation ? row.attempt_id : null }] } }),
+      observed_at: row.observation_cutoff_date ?? day };
   });
   const paginationComplete = store.recordObservedPagination(row, terminalReceiptPage(data));
   return { facts: { leads, pagination_complete: paginationComplete },
@@ -247,7 +396,8 @@ function verifiedCurator(store, packet, input, baseDir) {
   return { facts: line.result.items, receipt: packet };
 }
 
-export async function refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day, providerLookup }) {
+export async function refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day, providerLookup, runProvider }) {
+  const reader = new CanonicalEvidenceReader(specBaseDir);
   const waves = journal.waves();
   const waveNumber = waves.filter(wave => ['complete', 'exhausted'].includes(wave.status)).length;
   const waitingWave = waves.find(wave => ['active', 'paused_error'].includes(wave.status));
@@ -265,7 +415,7 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
       journal.saveWave(cursor.waveId, 'active', { plans, outcomes, plannerAttempt });
     });
   };
-  const artifacts = new WaveArtifacts({ store, journal, cursor, specBaseDir, day, providerLookup, providers, mark });
+  const artifacts = new WaveArtifacts({ store, journal, cursor, specBaseDir, day, providerLookup, providers, runProvider, mark });
   try {
     store.runInTransaction(() => {
       journal.assertOwner();
@@ -275,11 +425,13 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
     if (handoff != null) handoff = readHandoff(handoff, specBaseDir, cursor.stepId);
     const header = await artifacts.observe({
       step: 'wave_sources', supplied: handoff,
+      // A mixed source collector can visit the signed-in tab before it returns its list of channels.
+      provider: providers.wave?.provider ?? '1688_browser',
       priorAttemptId: plannerAttempt,
       execute: providers.wave && (context => providers.wave({ ...context, index: waveNumber }, context)),
       verify(wave) {
         handoff = wave;
-        return verifiedSources(store, wave, cursor.waveId, specBaseDir);
+        return verifiedSources(store, wave, cursor.waveId, reader);
       },
       publish(header) {
         if (header.wave_id !== cursor.waveId) {
@@ -301,7 +453,8 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
       verify(packet) {
         const line = readSelectionWorkflowLine(packet, 'discovery-wave-planner',
           { baseDir: specBaseDir, waveId: cursor.waveId, receiptLedger: store });
-        if (!line || canonicalJson(line.input.sources) !== canonicalJson(input.sources)) {
+        const historicalSources = input.sources.map(({ observation, ...source }) => source);
+        if (!line || ![input.sources, historicalSources].some(sources => canonicalJson(line.input.sources) === canonicalJson(sources))) {
           throw new Error('The planner receipt does not cover this wave and its verified sources.');
         }
         if (!line.result.plans.length) throw new Error('本波没有可查询的带出处计划，尚未证实渠道穷尽。');
@@ -310,13 +463,14 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
       publish(facts) {
         plans = facts.plans;
         plannerAttempt = facts.attempt_id;
-        mark('channel_intake', plans[0].source_id);
+        mark('channel_intake', plans[0].plan_key ?? plans[0].source_id);
       },
     });
     plans = planner.plans;
     plannerAttempt = planner.attempt_id;
-    const observedLeads = [], seen = new Set();
-    let exhaustive = plans.length === header.sources.length;
+    const observedLeads = [], seen = new Map();
+    const plansBySource = Map.groupBy(plans, plan => plan.source_id);
+    let exhaustive = plansBySource.size === header.sources.length;
     cursor.stepId = 'channel_intake';
     for (const [index, plan] of plans.entries()) {
       activeDirection = plan.direction;
@@ -324,20 +478,40 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
         if (directions[plan.direction] !== 'has_leads') directions[plan.direction] = channel.leads.length ? 'has_leads' : 'checked_zero';
       };
       const channel = await artifacts.observe({
-        step: cursor.stepId, subject: plan.source_id,
-        supplied: handoff?.channel_results?.find(result => result.source_id === plan.source_id),
+        step: cursor.stepId, subject: plan.plan_key ?? plan.source_id, provider: plan.provider,
+        supplied: handoff?.channel_results?.find(result => result.source_id === plan.source_id &&
+          (!plan.plan_key || result.plan_key === plan.plan_key || (result.query && normalizeQueryKey(result.query) === normalizeQueryKey(plan.query)) ||
+           (!result.plan_key && !result.query && plansBySource.get(plan.source_id).length === 1))),
         execute: providers.collect && (context => providers.collect(plan, context)),
-        verify: result => verifiedChannel(store, plan, result, header.bindings, seen, specBaseDir, day),
+        verify: result => verifiedChannel(store, plan, result, header, reader, day),
         publish(facts) {
           markDirection(facts);
           const next = plans[index + 1];
-          if (next) mark(cursor.stepId, next.source_id);
+          if (next) mark(cursor.stepId, next.plan_key ?? next.source_id);
           else mark(facts.leads.length || observedLeads.length ? 'Stage1Decisions' : 'seal_wave');
         },
       });
       markDirection(channel);
       exhaustive &&= channel.pagination_complete;
-      for (const lead of channel.leads) { seen.add(lead.lead_id); observedLeads.push(lead); }
+      for (const lead of channel.leads) {
+        const hit = { source_id: plan.source_id, source_channel: lead.source_channel, source_attempt_id: lead.source_attempt_id,
+          receipt_ref: plan.receipt_ref, query: plan.query };
+        const first = seen.get(lead.lead_id);
+        if (!first) {
+          seen.set(lead.lead_id, { lead, hit });
+          observedLeads.push(lead);
+          continue;
+        }
+        const prior = first.lead;
+        const sameSource = first.hit.source_id === hit.source_id && prior.source_attempt_id === lead.source_attempt_id;
+        if (!/^[A-Z0-9]{10}$/.test(lead.lead_id) && !(sameSource && prior.title === lead.title &&
+            prior.metadata?.amazon_searches && lead.metadata?.amazon_searches)) {
+          throw new Error('Channel lead must have a unique ID across observed source rows.');
+        }
+        prior.metadata ??= {};
+        if (lead.metadata?.amazon_searches) (prior.metadata.amazon_searches ??= []).push(...lead.metadata.amazon_searches);
+        if (!sameSource) (prior.metadata.source_refs ??= [first.hit]).push(hit);
+      }
     }
     activeDirection = null;
     let leads = [], items = [];
@@ -348,7 +522,7 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
         step: cursor.stepId, supplied: handoff?.gate0_receipt,
         execute: providers.gate0 && (context => providers.gate0(candidates, context)),
         verify(packet) {
-          const triage = readGate0Triage(packet, candidates, cursor.waveId, specBaseDir);
+          const triage = readGate0Triage(packet, candidates, cursor.waveId, specBaseDir, store.db);
           if (triage.items.some(item => item.gate0_status === 'unknown')) throw new Error('Gate 0 对本波线索缺少有效判断。');
           return { facts: triage.items, receipt: packet };
         },

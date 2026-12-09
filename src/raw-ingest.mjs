@@ -2,8 +2,10 @@
  * Deterministic zero-glue raw trial ingestion & candidate provenance verifier.
  * External provider adapters live in `src/adapters/{mcp-envelope,sellersprite,sif,sp-api,keepa}.mjs`.
  */
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { packageWithBareWeightFloor } from './evergreen-scenario.mjs';
+import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
+import { basename, resolve } from 'node:path';
 import {
   extractNewcomerReviewOriginBreakdown,
   sanitizeNewcomerMemberReviews,
@@ -15,6 +17,7 @@ import { analyzeMainstreamPriceBand } from './price-band.mjs';
 import { observedCategoryReturn } from './adapters/category-return.mjs';
 import {
   PUBLISHED_SELECTION_REFERRALS,
+  collectionFromDisbursement,
   lookupVerified2027ReferralSchedule,
   referralAtPublishedPrice,
   validateAndComputeOutOfTableRule2027,
@@ -50,9 +53,9 @@ import { monthsInIsoWindow } from './utils/dates.mjs';
 import { finite, nonemptyStr } from './utils/objects.mjs';
 import {
   ASIN_EXACT_RE,
-  parseMcpReceiptText,
   resolveReceiptFile,
   listingRestrictionRequestScope,
+  mcpTextBlockJson,
   hasEnvelopeFailureMarkers,
   isFailedOrEmptyRawReceipt,
   unwrapMcpEnvelope,
@@ -60,12 +63,9 @@ import {
   extractItemCategoryRoot,
   reconcileAsinPriceProvenance,
   extractVerifiedAsinCatalogFromRawPayloads,
-  extractVerifiedAsinSetFromRawPayloads,
   extractAllCandidateAsins,
   assertRawAsinProvenance,
-  ingestRawCategoryAndDemandMetrics,
   extractSifThreeTierBidPlan,
-  classifySpApiRestrictionReasons,
   collectCatalogItemNodes,
   newListingRestrictionRows,
   spApiFeeEstimateRows,
@@ -76,20 +76,6 @@ import {
   extractQ31DualSourceKeywordCounts,
   buildKeepaPeerFactsForMarketJudge,
 } from './adapters/index.mjs';
-
-export {
-  unwrapMcpEnvelope,
-  extractVerifiedAsinCatalogFromRawPayloads,
-  extractVerifiedAsinSetFromRawPayloads,
-  assertRawAsinProvenance,
-  ingestRawCategoryAndDemandMetrics,
-  extractSifThreeTierBidPlan,
-  classifySpApiRestrictionReasons,
-  extractSpApiFinalistCalibration,
-  ingestSellerSpriteMonthlyArchiveMarket,
-  extractNicheAverageStarReference,
-  extractQ31DualSourceKeywordCounts,
-};
 
 function canonicalFeeCategory(category) {
   return lookupVerified2027ReturnThreshold(category)?.canonical ?? String(category ?? '').trim().toLowerCase();
@@ -160,6 +146,22 @@ function readScenarioPrice(sc) {
   if (finite(ledger.price_usd)) return round2(ledger.price_usd);
   if (finite(sc?.price_anchor?.value)) return round2(sc.price_anchor.value);
   return null;
+}
+
+function assertPriceQuoteCoverage(prices, quoteIds, presentCells, label) {
+  const missingCells = [];
+  for (const pr of prices) {
+    for (const qid of quoteIds) {
+      if (!presentCells.has(`${pr.toFixed(2)}::${qid}`)) {
+        missingCells.push(`$${pr.toFixed(2)}×${qid}`);
+      }
+    }
+  }
+  if (missingCells.length > 0) {
+    throw new TypeError(
+      `${label} omitted Cartesian (price × quote_id) cell(s) [${missingCells.join(', ')}]; diagonal subset submissions are prohibited.`,
+    );
+  }
 }
 
 export function resolveStage1QualitativeJudgments({
@@ -233,18 +235,26 @@ export function resolveStage1QualitativeJudgments({
         (!targetReviewAsin || !nonemptyStr(c?.asin) || c.asin.trim().toUpperCase() === targetReviewAsin) &&
         (!targetReviewSku || (nonemptyStr(c?.variant_sku) && c.variant_sku.trim().toLowerCase() === targetReviewSku.toLowerCase())),
     );
-  const hasConflictingSkuReview = explicitTaskTargetMismatch || (
+  const citationMismatchesTarget = c =>
+    (targetReviewAsin && nonemptyStr(c?.asin) && c.asin.trim().toUpperCase() !== targetReviewAsin) ||
+    (targetReviewSku && nonemptyStr(c?.variant_sku) && c.variant_sku.trim().toLowerCase() !== targetReviewSku.toLowerCase());
+  const hasMisattributedSkuReview = Array.isArray(review_judge?.review_citations) &&
+    review_judge.review_citations.some(c => c?.sku_verified === true && citationMismatchesTarget(c));
+  const hasConflictingSkuReview = explicitTaskTargetMismatch || hasMisattributedSkuReview || (
+    review_judge?.status !== 'unknown' &&
     Array.isArray(review_judge?.review_citations) &&
     review_judge.review_citations.length > 0 &&
     !hasSkuVerifiedReview &&
-    review_judge.review_citations.some(c =>
-      (targetReviewAsin && nonemptyStr(c?.asin) && c.asin.trim().toUpperCase() !== targetReviewAsin) ||
-      (targetReviewSku && nonemptyStr(c?.variant_sku) && c.variant_sku.trim().toLowerCase() !== targetReviewSku.toLowerCase()),
-    )
+    review_judge.review_citations.some(citationMismatchesTarget)
   );
   const reviewDecided = ['supported', 'not_supported', 'no_actionable_flaw', 'inspected_none'].includes(review_judge?.status);
+  const hasInspectedSiblingOnlyUnknown = review_judge?.status === 'unknown' &&
+    !hasConflictingSkuReview &&
+    Array.isArray(review_judge?.review_citations) &&
+    review_judge.review_citations.length > 0 &&
+    review_judge.review_citations.every(c => c?.sku_verified === false);
   const reviewsInspected = review_judge?.reviews_inspected !== false &&
-    (reviewDecided || (review_judge?.status === 'unknown' && hasSkuVerifiedReview));
+    (reviewDecided || (review_judge?.status === 'unknown' && (hasSkuVerifiedReview || hasInspectedSiblingOnlyUnknown)));
   const deferLightDiffToSample = Boolean(
     review_judge?.sample_check_required === true || review_judge?.defer_to_sample === true || (reviewsInspected && review_judge?.status === 'unknown' && !hasConflictingSkuReview),
   );
@@ -681,18 +691,8 @@ function buildOperatingPeriods({
       }
       if (pr !== null) presentPriceQuoteCells.add(`${pr.toFixed(2)}::${qid}`);
     }
-    const missingCells = [];
-    for (const pr of distinctPrices) {
-      for (const qid of normReqQuotes) {
-        if (!presentPriceQuoteCells.has(`${pr.toFixed(2)}::${qid}`)) {
-          missingCells.push(`$${pr.toFixed(2)}×${qid}`);
-        }
-      }
-    }
-    if (strict_declared_completeness && missingCells.length > 0) {
-      throw new TypeError(
-        `buildPairedSeasonalOperatingPeriods omitted Cartesian (price × quote_id) cell(s) [${missingCells.join(', ')}]; diagonal subset submissions are prohibited.`,
-      );
+    if (strict_declared_completeness) {
+      assertPriceQuoteCoverage(distinctPrices, normReqQuotes, presentPriceQuoteCells, 'buildPairedSeasonalOperatingPeriods');
     }
   }
 
@@ -715,6 +715,7 @@ function buildOperatingPeriods({
   const isBulkyOrOversize = /(?:bulky|oversize)/i.test(String(size_tier || ''));
   const { peak: peakStorageRate } = storageRates2027(isBulkyOrOversize, is_dangerous_goods);
   const peakStorageUsd = Number((cubic_feet_per_unit * peakStorageRate * (average_inventory_days / 30)).toFixed(6));
+  const hasCartonAlternatives = normalizedOffPeak.some(sc => sc.package_source === 'bare_product_envelope');
   const peakScenarios = normalizedOffPeak.map(offSc => {
     const pk = structuredClone(offSc);
     delete pk.margin;
@@ -767,18 +768,25 @@ function buildOperatingPeriods({
 
     const storLine = pk.cost_ledger.lines.find(l => l?.id === 'storage');
     if (storLine) {
-      storLine.status = 'sourced';
-      storLine.amount_usd = peakStorageUsd;
-      storLine.basis = `2027 Oct–Dec unified peak storage $${peakStorageRate.toFixed(2)}/cu ft (${cubic_feet_per_unit.toFixed(4)} cu ft × ${average_inventory_days}d/30)`;
+      const storage = hasCartonAlternatives ? lookupUnifiedStorageFee2027({
+        pkg: pk.cost_ledger.pkg, storage_window: peakStorageWindow, average_inventory_days,
+        is_apparel: pk.cost_ledger.is_apparel, is_dangerous_goods: pk.cost_ledger.is_dangerous_goods ?? is_dangerous_goods,
+      }) : { status: 'verified', per_unit_usd: peakStorageUsd, rate_usd_per_cuft_month: peakStorageRate, cubic_feet: cubic_feet_per_unit };
+      const verified = storage.status === 'verified';
+      storLine.status = verified ? 'sourced' : 'pending';
+      storLine.amount_usd = storage.per_unit_usd ?? null;
+      storLine.basis = verified
+        ? `2027 Oct–Dec unified peak storage $${storage.rate_usd_per_cuft_month.toFixed(2)}/cu ft (${storage.cubic_feet.toFixed(4)} cu ft × ${average_inventory_days}d/30)`
+        : storage.reason;
       if (Array.isArray(storage_evidence) && storage_evidence.length > 0) {
         storLine.evidence = storage_evidence;
       }
       if (storLine.fee_basis && typeof storLine.fee_basis === 'object') {
         storLine.fee_basis = {
           ...storLine.fee_basis,
-          status: 'published',
-          rate_usd_per_cuft_month: peakStorageRate,
-          cubic_feet_per_unit,
+          status: verified ? 'published' : 'unavailable',
+          rate_usd_per_cuft_month: storage.rate_usd_per_cuft_month ?? null,
+          cubic_feet_per_unit: storage.cubic_feet ?? null,
           average_inventory_days,
           effective_from: peakStorageWindow.from,
           effective_through: peakStorageWindow.through,
@@ -923,6 +931,7 @@ export function deriveSelectionPricing(listings, payloads, asOfDate,
 
 function extractQuantileSupportedPricesFromPayloads(candPayloads = [], {
   asOfDate = null,
+  keepaByAsin,
   excludedAsins = new Set(),
   targetCategoryRoots = new Set(),
   strictMatureOnly = false,
@@ -930,11 +939,10 @@ function extractQuantileSupportedPricesFromPayloads(candPayloads = [], {
   const quantilePrices = new Set();
   const mainstreamMedians = [];
   const rowFloorPrices = [];
-  const keepaByAsin = extractKeepaFactsByAsinFromPayloads(candPayloads, { asOfDate });
   for (const entry of candPayloads) {
     const raw = entry?.payload ?? entry;
     if (isFailedOrEmptyRawReceipt(raw)) continue;
-    const unwrapped = unwrapMcpEnvelope(raw);
+    const { body: unwrapped = unwrapMcpEnvelope(raw) } = entry;
     if (isFailedUnwrappedBody(unwrapped)) continue;
     const rawItems = Array.isArray(unwrapped?.items) ? unwrapped.items : null;
     if (!rawItems || rawItems.length < 2) continue;
@@ -1152,7 +1160,7 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
         : [],
     );
     const { quantilePrices, mainstreamMedians, rowFloorPrices } = extractQuantileSupportedPricesFromPayloads(candPayloads, {
-      asOfDate,
+      asOfDate, keepaByAsin,
       excludedAsins,
       targetCategoryRoots,
       strictMatureOnly: effectiveRev >= 59,
@@ -1538,19 +1546,7 @@ function enforceCandidateContainerMatrixAndDbParity(cand, {
         }
         if (pr !== null) presentCells.add(`${pr.toFixed(2)}::${qid}`);
       }
-      const missingCells = [];
-      for (const pr of reqPrices) {
-        for (const qid of requiredQuoteIds) {
-          if (!presentCells.has(`${pr.toFixed(2)}::${qid}`)) {
-            missingCells.push(`$${pr.toFixed(2)}×${qid}`);
-          }
-        }
-      }
-      if (missingCells.length > 0) {
-        throw new TypeError(
-          `Candidate "${cand.id}" (${container.container_id}) omitted Cartesian (price × quote_id) cell(s) [${missingCells.join(', ')}]; diagonal subset submissions are prohibited.`,
-        );
-      }
+      assertPriceQuoteCoverage(reqPrices, requiredQuoteIds, presentCells, `Candidate "${cand.id}" (${container.container_id})`);
     }
   }
 
@@ -1608,7 +1604,7 @@ export function ingestTrialSpecification(spec, profile, {
   selectionStore = null,
   receiptLedger = selectionStore,
   selectionById = null,
-  preloadedOriginalsByFile = null,
+  evidenceReader = new CanonicalEvidenceReader(baseDir),
   score = true,
 } = {}) {
   if (!spec || typeof spec !== 'object') throw new TypeError('Trial specification object is required.');
@@ -1644,11 +1640,8 @@ export function ingestTrialSpecification(spec, profile, {
   const rawPayloadByResolvedPath = new Map();
   const rawPayloads = rawFiles.map(fp => {
     const absPath = resolveReceiptFile(baseDir, String(fp));
-    const preloaded = preloadedOriginalsByFile?.get(String(fp).trim()) ?? null;
-    const rawBytes = preloaded ? null : readFileSync(absPath);
-    const rawFileSha = preloaded ? preloaded.rawFileSha : sha256Hex(rawBytes);
-    const parsedPayload = preloaded ? preloaded.payload : parseMcpReceiptText(rawBytes.toString('utf8'), fp);
-    const canonicalSha = preloaded ? preloaded.canonicalSha : sha256Hex(canonicalJson(parsedPayload));
+    const original = evidenceReader.read(String(fp));
+    const { rawFileSha, canonicalSha } = original;
     if (expectedRawSha256sField && typeof expectedRawSha256sField === 'object') {
       const expSha = expectedRawSha256sField[String(fp)] ?? null;
       if (!nonemptyStr(expSha)) {
@@ -1666,10 +1659,9 @@ export function ingestTrialSpecification(spec, profile, {
       canonical_payload_sha256: canonicalSha,
     };
     const item = {
-      source_id: String(fp),
+      ...original,
       source_sha256: rawFileSha,
       canonical_payload_sha256: canonicalSha,
-      payload: parsedPayload,
     };
     rawPayloadByResolvedPath.set(absPath, item);
     return item;
@@ -1678,18 +1670,18 @@ export function ingestTrialSpecification(spec, profile, {
   const resolvedLedgerDb = ledgerDbPath ?? (nonemptyStr(specLedgerDbField) ? resolve(baseDir, String(specLedgerDbField)) : null);
   const dbFormConstraintsById = new Map();
   const restrictionRequests = new Map();
-  const bindRestrictionRequest = (digest, params, tool) => {
-    if (!digest || (params?.endpoint ?? tool) !== 'listingsRestrictions_getListingsRestrictions') return;
+  const bindRestrictionRequest = (digest, params, tool, file) => {
+    if (!digest || !/^(?:listingsrestrictions_getlistingsrestrictions|sp_api_read_only|sp_api_readonly_receipt)$/i.test(params?.endpoint ?? tool)) return;
     const { asin, conditionType } = listingRestrictionRequestScope(params);
     if (!nonemptyStr(asin)) return;
     if (!restrictionRequests.has(digest)) restrictionRequests.set(digest, []);
-    restrictionRequests.get(digest).push({ asin: asin.trim().toUpperCase(), conditionType });
+    restrictionRequests.get(digest).push({ asin: asin.trim().toUpperCase(), conditionType, path: file ? resolveReceiptFile(baseDir, file) : null });
   };
   for (const source of spec.discovery_source_receipts ?? []) {
     if (source.provider !== 'sp_api' || (source.marketplace && source.marketplace !== 'US') || !source.raw_artifact_path) continue;
     const original = rawPayloadByResolvedPath.get(resolveReceiptFile(baseDir, source.raw_artifact_path));
     if (original && original.source_sha256 === source.payload_sha256) {
-      bindRestrictionRequest(original.source_sha256, source.params, source.tool_name);
+      bindRestrictionRequest(original.source_sha256, source.params, source.tool_name, source.raw_artifact_path);
     }
   }
   const unmatchedLedgerReceiptFiles = [];
@@ -1705,10 +1697,10 @@ export function ingestTrialSpecification(spec, profile, {
         ).all();
         const completedHashes = new Set(completedRows.map(r => r.payload_sha256).filter(Boolean));
         const restrictions = (receiptLedger ?? roStore).db.prepare(
-          "SELECT payload_sha256, normalized_params_json, canonical_tool FROM api_request_ledger WHERE provider='sp_api' AND marketplace='US' AND status='completed'",
+          "SELECT payload_sha256, normalized_params_json, canonical_tool, raw_artifact_path FROM api_request_ledger WHERE provider='sp_api' AND marketplace='US' AND status='completed'",
         ).all();
         for (const row of restrictions) {
-          bindRestrictionRequest(row.payload_sha256, JSON.parse(row.normalized_params_json), row.canonical_tool);
+          bindRestrictionRequest(row.payload_sha256, JSON.parse(row.normalized_params_json), row.canonical_tool, row.raw_artifact_path);
         }
         for (const fp of rawFiles) {
           const absPath = resolveReceiptFile(baseDir, String(fp));
@@ -1779,7 +1771,7 @@ export function ingestTrialSpecification(spec, profile, {
   }
 
   const globalCatalog = extractVerifiedAsinCatalogFromRawPayloads(rawPayloads);
-  const publishedRules = rawPayloads.map(item => unwrapMcpEnvelope(item.payload))
+  const publishedRules = rawPayloads.map(item => item.body)
     .filter(original => original?.ok === true && original.command === 'rate-lookup' &&
       original.mode === 'verified_rule_registered' && original.rule?.sp_api_verified === true && original.rule.referral_schedule)
     .map(original => validateAndComputeOutOfTableRule2027(original.rule).rule)
@@ -1814,7 +1806,7 @@ export function ingestTrialSpecification(spec, profile, {
 
   const applySpApiCalibrationToScenario = (sc, spCal, referralRules, ownWhiteLabel) => {
     if (!sc || typeof sc !== 'object' || !sc.cost_ledger || typeof sc.cost_ledger !== 'object') return;
-    const isFactoryPkg = sc.package_source === 'factory_quote';
+    const keepScenarioPackage = ['factory_quote', 'bare_product_envelope', 'matched_peer_median_envelope'].includes(sc.package_source);
     const ledger = sc.cost_ledger;
     const lines = Array.isArray(ledger.lines) ? ledger.lines : [];
     const pricing = resolveEffectivePricing(ledger);
@@ -1855,7 +1847,7 @@ export function ingestTrialSpecification(spec, profile, {
       }
     }
 
-    const officialPkg = !isFactoryPkg ? spCal?.official_pkg : null;
+    const officialPkg = keepScenarioPackage ? null : packageWithBareWeightFloor(spCal?.official_pkg, sc.bare_product_set_weight_g);
     if (officialPkg && typeof officialPkg === 'object') {
       sc.package_source = 'sp_api_catalog';
       ledger.pkg = { ...officialPkg };
@@ -1908,7 +1900,9 @@ export function ingestTrialSpecification(spec, profile, {
         const hhLineForPlace = lines.find(l => l?.id === 'headhaul');
         const hhObjForPlace = ledger.headhaul ?? ledger.source_inputs?.headhaul ?? hhLineForPlace?.cny_derivation ?? null;
         const resolvedSplitOpt = placeLine.split_option ??
+          placeLine.placement_mode ??
           placeLine.fee_basis?.split_option ??
+          placeLine.fee_basis?.placement_mode ??
           ledger.placement_split_option ??
           'minimal_west_conservative';
         const pl = lookupUnifiedPlacementFee2027({
@@ -1969,22 +1963,17 @@ export function ingestTrialSpecification(spec, profile, {
         const effStorWin = isPeakStor
           ? FBA_2027_COMPANION_PEAK_STORAGE_WINDOW
           : ((storWin?.from >= '2027-02-01' && storWin?.through <= '2027-09-30') ? storWin : FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW);
-        const st = lookupUnifiedStorageFee2027({
+        const storageFee = storage_window => lookupUnifiedStorageFee2027({
           pkg: officialPkg,
-          storage_window: effStorWin,
+          storage_window,
           average_inventory_days: invDays,
           is_apparel: isApparel,
           is_dangerous_goods: isDg,
         });
+        const st = storageFee(effStorWin);
         if (st.status === 'verified') {
           if (mixesOffAndPeak) {
-            const stPeak = lookupUnifiedStorageFee2027({
-              pkg: officialPkg,
-              storage_window: FBA_2027_COMPANION_PEAK_STORAGE_WINDOW,
-              average_inventory_days: invDays,
-              is_apparel: isApparel,
-              is_dangerous_goods: isDg,
-            });
+            const stPeak = storageFee(FBA_2027_COMPANION_PEAK_STORAGE_WINDOW);
             storLine.amount_usd = stPeak.status === 'verified' ? stPeak.per_unit_usd : st.per_unit_usd;
             delete ledger.pkg;
           } else {
@@ -2014,8 +2003,16 @@ export function ingestTrialSpecification(spec, profile, {
         });
         if (ret.status === 'verified') {
           retLine.amount_usd = ret.expected_fee_per_shipped_unit_usd;
+          if (ret.expected_fee_per_shipped_unit_usd === 0) {
+            retLine.status = 'not_applicable';
+          } else if (retLine.status === 'not_applicable') {
+            retLine.status = 'sourced';
+          }
           if (ret.return_threshold !== null) {
             retLine.return_threshold = ret.return_threshold;
+            if (ledger.return_threshold !== undefined) {
+              ledger.return_threshold = ret.return_threshold;
+            }
             if (retLine.fee_basis && typeof retLine.fee_basis === 'object' && retLine.fee_basis.return_threshold !== undefined) {
               retLine.fee_basis.return_threshold = ret.return_threshold;
             }
@@ -2023,6 +2020,9 @@ export function ingestTrialSpecification(spec, profile, {
           if (ret.per_return_fee_usd !== null) {
             if (retLine.per_return_fee_usd !== undefined || ret.expected_fee_per_shipped_unit_usd > 0) {
               retLine.per_return_fee_usd = ret.per_return_fee_usd;
+            }
+            if (ledger.per_return_fee_usd !== undefined) {
+              ledger.per_return_fee_usd = ret.per_return_fee_usd;
             }
             if (retLine.fee_basis && typeof retLine.fee_basis === 'object') {
               if (retLine.fee_basis.per_return_fee_usd !== undefined || ret.expected_fee_per_shipped_unit_usd > 0) {
@@ -2044,10 +2044,11 @@ export function ingestTrialSpecification(spec, profile, {
           const procLine = lines.find(l => l?.id === 'procurement');
           const effFx = rawHh.fx ?? rawHh.fx_cny_per_usd ?? ledger.fx_cny_per_usd ?? ledger.source_inputs?.fx_cny_per_usd ?? ledger.source_inputs?.fx_usdcny ?? procLine?.fx_cny_per_usd;
           const effUnits = ledger.order_units ?? procLine?.order_units ?? rawHh.order_units ?? 100;
-          const priorHhCalc = computeHeadhaulWithA4Rules(rawHh, effFx, effUnits, {
+          const headhaulOptions = {
             isR59: effectiveRev >= 59,
             steadyStateReplenishment: ledger.steady_state_replenishment,
-          });
+          };
+          const priorHhCalc = computeHeadhaulWithA4Rules(rawHh, effFx, effUnits, headhaulOptions);
           if (!priorHhCalc.weight_conflict) {
             const actualKg = Number((officialPkg.unit_weight_lb * 0.45359237).toFixed(6));
             const volKg = Number(((officialPkg.length_in * 2.54 * officialPkg.width_in * 2.54 * officialPkg.height_in * 2.54) / (rawHh.volumetric_divisor ?? 6000)).toFixed(6));
@@ -2065,10 +2066,7 @@ export function ingestTrialSpecification(spec, profile, {
               actual_weight_kg_per_unit: actualKg,
               chargeable_kg_per_unit: Math.max(priorBilledPerUnit, rawHh.chargeable_kg_per_unit ?? 0, actualKg, volKg),
             };
-            const hhCalc = computeHeadhaulWithA4Rules(updatedHh, effFx, effUnits, {
-              isR59: effectiveRev >= 59,
-              steadyStateReplenishment: ledger.steady_state_replenishment,
-            });
+            const hhCalc = computeHeadhaulWithA4Rules(updatedHh, effFx, effUnits, headhaulOptions);
             if (hhCalc.amount_usd !== null && !hhCalc.missing_surcharge_quote && !hhCalc.weight_conflict) {
               hhLine.amount_usd = hhCalc.amount_usd;
               if (hhLine.cny_derivation) hhLine.cny_derivation = updatedHh;
@@ -2085,20 +2083,21 @@ export function ingestTrialSpecification(spec, profile, {
       const colLine = lines.find(l => l?.id === 'collection');
       if (colLine && colLine.status !== 'pending' && finite(ledger.collection_rate) && ledger.collection_rate >= 0) {
         const r = finite(ledger.refund_fraction) ? ledger.refund_fraction : 0;
-        const refAmt = lines.find(l => l?.id === 'referral' && l.status !== 'pending')?.amount_usd ?? 0;
-        const adminFrac = ledger.referral_terms?.refund_admin_fraction ?? 0.20;
-        const adminCap = ledger.referral_terms?.refund_admin_cap_usd ?? 5.00;
-        const adminExpected = r * Math.min(adminCap, refAmt * adminFrac);
+        const refAmt = Math.max(0, lines.find(l => l?.id === 'referral' && l.status !== 'pending')?.amount_usd ?? 0);
         const fbaSum = ['fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition']
           .reduce((acc, k) => {
             const ln = lines.find(x => x?.id === k);
-            return (ln && ln.status !== 'pending' && ln.status !== 'deferred' && finite(ln.amount_usd)) ? acc + ln.amount_usd : acc;
+            return (ln && ln.status !== 'pending' && ln.status !== 'deferred' && finite(ln.amount_usd)) ? acc + Math.max(0, ln.amount_usd) : acc;
           }, 0);
         const otherAmz = lines
           .filter(x => x?.id === 'other_applicable' && x.payee !== 'external' && x.status !== 'pending' && finite(x.amount_usd))
-          .reduce((acc, x) => acc + x.amount_usd, 0);
-        const payout = netP * (1 - r) - refAmt * (1 - r) - adminExpected - fbaSum - otherAmz;
-        colLine.amount_usd = Number((Math.max(0, payout) * ledger.collection_rate).toFixed(6));
+          .reduce((acc, x) => acc + Math.max(0, x.amount_usd), 0);
+        const col = collectionFromDisbursement({
+          net_revenue_usd: Math.max(0, netP * (1 - r)),
+          amazon_deductions_usd: [refAmt, fbaSum, otherAmz],
+          rate: ledger.collection_rate,
+        });
+        colLine.amount_usd = Number(col.collection_usd.toFixed(6));
       }
       try {
         const recalc = calculateEconomics(ledger, { requireFeeBasis: false, profileRevision: effectiveRev });
@@ -2122,15 +2121,21 @@ export function ingestTrialSpecification(spec, profile, {
     if (!nonemptyStr(cand?.id)) throw new TypeError(`Candidate #${idx + 1} requires a nonempty id.`);
     const storedConstraints = dbFormConstraintsById.get(cand.id) ?? null;
     const savedProof = selectionById?.get(cand.id);
-    const entryCandPayloads = entry.raw_receipt_files?.length
-      ? entry.raw_receipt_files.map(file => rawPayloadByResolvedPath.get(resolveReceiptFile(baseDir, file))).filter(Boolean)
-      : ((savedProof || entry.selection_evidence) && rawCandidateEntries.length > 1 ? [] : rawPayloads);
+    const hasReceiptList = Array.isArray(entry.raw_receipt_files) && entry.raw_receipt_files.length > 0;
+    const declaredPayloads = hasReceiptList ? entry.raw_receipt_files.map(file => {
+      const payload = rawPayloadByResolvedPath.get(resolveReceiptFile(baseDir, String(file)));
+      if (!payload && rawPayloads.length > 0) {
+        throw new TypeError(`Candidate "${cand.id}" references raw_receipt_files entry "${file}" that is not declared in top-level raw_receipt_files.`);
+      }
+      return payload;
+    }).filter(Boolean) : null;
+    const entryCandPayloads = declaredPayloads ?? ((savedProof || entry.selection_evidence) && rawCandidateEntries.length > 1 ? [] : rawPayloads);
     const entryAsOfDate = savedProof ? cand.card_as_of_date
       : resolveCandidateReferenceAsOfDate(cand, entry.as_of_date ?? spec.as_of_date ?? null);
     const proof = savedProof ?? (entry.selection_evidence
       ? readSelectionEvidence(entry, storedConstraints?.dbFormSpec ?? entry.form ?? {
         form_id: cand.id, spec_version: cand.spec_version ?? 1, spec_sha256: cand.spec_sha256,
-      }, baseDir, entryAsOfDate ?? undefined, null, receiptLedger, { payloads: entryCandPayloads }) : null);
+      }, baseDir, entryAsOfDate ?? undefined, null, receiptLedger, { payloads: entryCandPayloads, evidenceReader }) : null);
     const dbConstraints = storedConstraints && proof ? { ...storedConstraints } : storedConstraints;
     if (proof) {
       if (dbConstraints) {
@@ -2218,15 +2223,9 @@ export function ingestTrialSpecification(spec, profile, {
         }
         if (Array.isArray(src.content)) {
           for (const block of src.content) {
-            if (!block || block.isError === true || typeof block.text !== 'string') continue;
-            const trimmed = block.text.trim();
-            if (!trimmed.startsWith('{')) continue;
-            try {
-              const nested = extractBundleAsin(JSON.parse(trimmed), depth + 1);
-              if (nested) return nested;
-            } catch {
-              // Ignore non-JSON text blocks.
-            }
+            if (block?.isError === true) continue;
+            const nested = extractBundleAsin(mcpTextBlockJson(block), depth + 1);
+            if (nested) return nested;
           }
         }
         return null;
@@ -2343,7 +2342,7 @@ export function ingestTrialSpecification(spec, profile, {
     if (entryKeepaByAsin.size > 0) {
       const keepaPeerFacts = {};
       for (const [kAsin, kParsed] of entryKeepaByAsin.entries()) {
-        keepaPeerFacts[kAsin] = buildKeepaPeerFactsForMarketJudge(kParsed);
+        keepaPeerFacts[kAsin] = { ...buildKeepaPeerFactsForMarketJudge(kParsed), ...proof?.priceSources?.get(kAsin) };
       }
       cand.keepa_peer_facts_by_asin = keepaPeerFacts;
       if (Array.isArray(cand?.newcomer_cohort?.members)) {
@@ -2431,10 +2430,14 @@ export function ingestTrialSpecification(spec, profile, {
     }
     const declaredSp = entry.sp_api_calibration_inputs;
     const declaredAsin = String(declaredSp?.asin ?? '').trim().toUpperCase();
-    const cardAsin = String(entry.form?.target_child_asin ?? cand.screening?.reference_price_usd?.target_variant_asin ?? '').trim().toUpperCase();
+    const derivedRefAsin = proof && cand.screening?.reference_price_usd?.matched_spec === true
+      ? cand.screening.reference_price_usd.target_variant_asin
+      : null;
+    const cardAsin = String(derivedRefAsin ?? entry.form?.target_child_asin ?? cand.screening?.reference_price_usd?.target_variant_asin ?? '').trim().toUpperCase();
     const targetVariantAsin = ASIN_EXACT_RE.test(cardAsin) ? cardAsin : declaredAsin || cardAsin || null;
     const declaredForTarget = Boolean(declaredAsin && declaredAsin === targetVariantAsin);
     const autoSpCatalogNodes = [];
+    const calibrationSources = new Set();
     const autoSpFeeRows = [];
     const matchedRestrictions = [];
     const declaredRestriction = declaredForTarget && declaredSp.restrictionsRaw ? unwrapMcpEnvelope(declaredSp.restrictionsRaw) : null;
@@ -2454,15 +2457,8 @@ export function ingestTrialSpecification(spec, profile, {
       }
       if (Array.isArray(obj.content)) {
         for (const blk of obj.content) {
-          if (typeof blk?.text === 'string') {
-            const st = blk.text.trim();
-            if (st.startsWith('{') || st.startsWith('[')) {
-              try {
-                const hit = findSpApiErrorsDeep(JSON.parse(st), depth + 1);
-                if (hit) return hit;
-              } catch { /* ignore */ }
-            }
-          }
+          const hit = findSpApiErrorsDeep(mcpTextBlockJson(blk), depth + 1);
+          if (hit) return hit;
         }
       }
       return null;
@@ -2472,7 +2468,7 @@ export function ingestTrialSpecification(spec, profile, {
       for (const item of entryCandPayloads) {
         const rawP = item?.payload ?? item;
         if (!rawP || typeof rawP !== 'object') continue;
-        const unw = unwrapMcpEnvelope(rawP);
+        const unw = item.body;
         const isBundle = unw && ('catalogItemRaw' in Object(unw) || 'feesEstimateRaw' in Object(unw) || 'restrictionsRaw' in Object(unw));
         if (isBundle && (!targetVariantAsin || String(unw.asin ?? '').trim().toUpperCase() !== targetVariantAsin)) continue;
         const spErr = findSpApiErrorsDeep(rawP);
@@ -2491,7 +2487,10 @@ export function ingestTrialSpecification(spec, profile, {
             n.asin.trim().toUpperCase() === targetVariantAsin &&
             (isBundle || Array.isArray(n.dimensions) || n.attributes?.item_package_dimensions || n.attributes?.item_package_weight),
           );
-          if (candidateCatNodes.length > 0) autoSpCatalogNodes.push(...candidateCatNodes);
+          if (candidateCatNodes.length) {
+            autoSpCatalogNodes.push(...candidateCatNodes);
+            calibrationSources.add(item.canonicalSha);
+          }
           const fees = isBundle ? unwrapMcpEnvelope(unw.feesEstimateRaw) : unw;
           for (const row of spApiFeeEstimateRows(fees)) {
             const identifier = row.FeesEstimateIdentifier ?? row.feesEstimateIdentifier;
@@ -2504,13 +2503,25 @@ export function ingestTrialSpecification(spec, profile, {
           if (Array.isArray(rest?.restrictions) || Array.isArray(rest?.listings_restrictions) || (isBundle && Array.isArray(rest))) {
             const isDeclared = declaredRestrictionKey !== null && canonicalJson(rest) === declaredRestrictionKey;
             sawDeclaredRestriction ||= isDeclared;
-            const requests = [...(restrictionRequests.get(item.canonical_payload_sha256) ?? []),
-              ...(restrictionRequests.get(item.source_sha256) ?? [])];
+            const namedAsin = /^spapi-rest-([a-z0-9]{10})\.json$/i.exec(basename(item.path))?.[1].toUpperCase();
+            const requestsByHash = [...new Set([item.canonicalSha, item.rawFileSha, item.bodySha])]
+              .flatMap(sha => restrictionRequests.get(sha) ?? []);
+            const requestsForFile = requestsByHash.filter(request => request.path === item.path);
+            const requests = requestsForFile.length ? requestsForFile : requestsByHash.filter(request => !request.path);
+            const otherAsin = requests.some(request => request.asin !== targetVariantAsin);
+            if ((namedAsin && namedAsin !== targetVariantAsin) || (!isDeclared && !isBundle && otherAsin)) {
+              declaredRestrictionBoundElsewhere ||= isDeclared;
+              continue;
+            }
             const match = newListingRestrictionRows(rest, { asin: targetVariantAsin,
-              marketplaceId: declaredSp?.marketplace_id, bound: isBundle || isDeclared, requests,
+              marketplaceId: declaredSp?.marketplace_id, bound: isBundle || isDeclared || namedAsin === targetVariantAsin, requests,
               conditionType: isBundle ? unw.conditionType : isDeclared ? declaredSp.conditionType : null });
-            if (match.status === 'verified') matchedRestrictions.push(match.rows);
-            else if (isDeclared && match.status === 'request_asin_conflict') declaredRestrictionBoundElsewhere = true;
+            if (match.status === 'verified') {
+              matchedRestrictions.push(match.rows);
+              calibrationSources.add(item.canonicalSha);
+            } else if (isDeclared && ['request_asin_conflict', 'receipt_asin_conflict'].includes(match.status)) {
+              declaredRestrictionBoundElsewhere = true;
+            }
           }
         }
       }
@@ -2541,12 +2552,13 @@ export function ingestTrialSpecification(spec, profile, {
       entry.is_evergreen === true ||
       cand.is_evergreen === true,
     );
-    let activeEvergreen2027 = entry.evergreen_2027
+    const activeEvergreen2027 = entry.evergreen_2027
       ? structuredClone(entry.evergreen_2027)
       : (wantsEvergreen2027 && entry.paired_seasonal ? structuredClone(entry.paired_seasonal) : null);
-    let activePairedSeasonal = !activeEvergreen2027 && entry.paired_seasonal
+    const activePairedSeasonal = !activeEvergreen2027 && entry.paired_seasonal
       ? structuredClone(entry.paired_seasonal)
       : null;
+    const activePeriodInput = activeEvergreen2027 ?? activePairedSeasonal;
     if (mergedSpInputs && !hasUpstreamSpApiError) {
       let spCal = null;
       try {
@@ -2558,74 +2570,67 @@ export function ingestTrialSpecification(spec, profile, {
         isolatedCandidates.push({ candidate_id: cand.id, reason });
       }
       if (spCal) {
+        for (const fee of activeFees) calibrationSources.add(fee.source.canonicalSha);
+        spCal.receipt_sha256s = [...calibrationSources].sort();
         if (proof && activeFees.length) {
           spCal.fee_receipt_sha256s = [...new Set(activeFees.map(record => record.source.canonical_payload_sha256))];
         }
         cand.sp_api_calibration = spCal;
-      if (spCal.package_calibration_status && spCal.package_calibration_status !== 'verified') {
-        const gapNote = `SP-API 终审校准缺口：缺少 ${spCal.asin ?? '目标对标'} 的 CatalogItems 官方包装尺寸／重量（${spCal.package_calibration_status}），当前未完成官方包规校准。`;
-        cand.review_notes = [...new Set([...(Array.isArray(cand.review_notes) ? cand.review_notes : []), gapNote])];
-      }
-      if (spCal.stale_sellersprite_audit?.stale_sellersprite_cache_corrected === true) {
-        const noteStr = `SP-API 官方包装尺寸纠偏：${spCal.asin ? `${spCal.asin} ` : ''}卖家精灵旧缓存重 ${spCal.stale_sellersprite_audit.sellersprite_cached_weight_lb} lb（2027 FBA $${spCal.stale_sellersprite_audit.sellersprite_cached_fba_2027_usd}），SP-API 官方库实测为 ${spCal.stale_sellersprite_audit.sp_api_official_weight_lb} lb（2027 FBA $${spCal.stale_sellersprite_audit.sp_api_official_fba_2027_usd}）。`;
-        cand.review_notes = [...(Array.isArray(cand.review_notes) ? cand.review_notes : []), noteStr];
-      }
-      if (spCal.restrictions?.hard_category_ban === true) {
-        cand.presentation = {
-          ...(cand.presentation ?? {}),
-          risks: [...new Set([...(cand.presentation?.risks ?? []), 'SP-API 命中强制禁售限制'])],
-        };
-        const fallbackEv = cand.judgments?.applicable_public_requirements?.evidence
-          ?? cand?.screening?.reference_price_usd?.evidence
-          ?? [];
-        cand.judgments = {
-          ...(cand.judgments ?? {}),
-          applicable_public_requirements: {
-            ...(cand.judgments?.applicable_public_requirements ?? {}),
-            anchor: 0,
-            proven_conflict: true,
-            hard_ban: true,
-            reason: 'SP-API listingsRestrictions 命中我方自有白牌强制类目/法规禁售限制。',
-            evidence: fallbackEv,
-          },
-        };
-      } else if (spCal.restrictions?.white_label_note) {
-        cand.review_notes = [...(Array.isArray(cand.review_notes) ? cand.review_notes : []), spCal.restrictions.white_label_note];
-      }
+        if (spCal.package_calibration_status && spCal.package_calibration_status !== 'verified') {
+          const gapNote = `SP-API 终审校准缺口：缺少 ${spCal.asin ?? '目标对标'} 的 CatalogItems 官方包装尺寸／重量（${spCal.package_calibration_status}），当前未完成官方包规校准。`;
+          cand.review_notes = [...new Set([...(Array.isArray(cand.review_notes) ? cand.review_notes : []), gapNote])];
+        }
+        if (spCal.stale_sellersprite_audit?.stale_sellersprite_cache_corrected === true) {
+          const noteStr = `SP-API 官方包装尺寸纠偏：${spCal.asin ? `${spCal.asin} ` : ''}卖家精灵旧缓存重 ${spCal.stale_sellersprite_audit.sellersprite_cached_weight_lb} lb（2027 FBA $${spCal.stale_sellersprite_audit.sellersprite_cached_fba_2027_usd}），SP-API 官方库实测为 ${spCal.stale_sellersprite_audit.sp_api_official_weight_lb} lb（2027 FBA $${spCal.stale_sellersprite_audit.sp_api_official_fba_2027_usd}）。`;
+          cand.review_notes = [...(Array.isArray(cand.review_notes) ? cand.review_notes : []), noteStr];
+        }
+        if (spCal.restrictions?.hard_category_ban === true) {
+          cand.presentation = {
+            ...(cand.presentation ?? {}),
+            risks: [...new Set([...(cand.presentation?.risks ?? []), 'SP-API 命中强制禁售限制'])],
+          };
+          const fallbackEv = cand.judgments?.applicable_public_requirements?.evidence
+            ?? cand?.screening?.reference_price_usd?.evidence
+            ?? [];
+          cand.judgments = {
+            ...(cand.judgments ?? {}),
+            applicable_public_requirements: {
+              ...(cand.judgments?.applicable_public_requirements ?? {}),
+              anchor: 0,
+              proven_conflict: true,
+              hard_ban: true,
+              reason: 'SP-API listingsRestrictions 命中我方自有白牌强制类目/法规禁售限制。',
+              evidence: fallbackEv,
+            },
+          };
+        } else if (spCal.restrictions?.white_label_note) {
+          cand.review_notes = [...(Array.isArray(cand.review_notes) ? cand.review_notes : []), spCal.restrictions.white_label_note];
+        }
 
-      if (spCal.official_pkg || spCal.fee_calibration?.referral_fraction || mergedSpInputs.feesEstimateRaw) {
-        const ownWhiteLabel = (entry.target_is_own_white_label ?? cand.target_is_own_white_label ?? mergedSpInputs.target_is_own_white_label) !== false;
-        for (const builderObj of [activeEvergreen2027, activePairedSeasonal]) {
-          if (!builderObj) continue;
-          const bScens = Array.isArray(builderObj.off_peak_scenarios) ? builderObj.off_peak_scenarios : builderObj.scenarios;
-          if (spCal.official_pkg && !bScens?.some(sc => sc.package_source === 'factory_quote')) {
-            builderObj.cubic_feet_per_unit = Number(
-              ((spCal.official_pkg.length_in * spCal.official_pkg.width_in * spCal.official_pkg.height_in) / 1728).toFixed(6),
-            );
-            const offTier = spCal.local_2027_off_peak_fulfillment?.size_tier ?? classifySizeTier2027(spCal.official_pkg)?.size_tier;
-            if (offTier) builderObj.size_tier = offTier;
-          }
-          if (Array.isArray(bScens)) {
-            for (const sc of bScens) {
-              applySpApiCalibrationToScenario(sc, spCal, referralRules, ownWhiteLabel);
+        if (spCal.official_pkg || spCal.fee_calibration?.referral_fraction || mergedSpInputs.feesEstimateRaw) {
+          const ownWhiteLabel = (entry.target_is_own_white_label ?? cand.target_is_own_white_label ?? mergedSpInputs.target_is_own_white_label) !== false;
+          if (activePeriodInput) {
+            const bScens = Array.isArray(activePeriodInput.off_peak_scenarios) ? activePeriodInput.off_peak_scenarios : activePeriodInput.scenarios;
+            if (spCal.official_pkg && !bScens?.some(sc => sc.package_source === 'factory_quote' || sc.bare_product_set_weight_g > 0)) {
+              activePeriodInput.cubic_feet_per_unit = Number(
+                ((spCal.official_pkg.length_in * spCal.official_pkg.width_in * spCal.official_pkg.height_in) / 1728).toFixed(6),
+              );
+              const offTier = spCal.local_2027_off_peak_fulfillment?.size_tier ?? classifySizeTier2027(spCal.official_pkg)?.size_tier;
+              if (offTier) activePeriodInput.size_tier = offTier;
             }
-          }
-        }
-        if (Array.isArray(cand?.economics?.scenarios)) {
-          for (const sc of cand.economics.scenarios) {
-            applySpApiCalibrationToScenario(sc, spCal, referralRules, ownWhiteLabel);
-          }
-        }
-        if (Array.isArray(cand?.economics?.operating_periods)) {
-          for (const op of cand.economics.operating_periods) {
-            if (Array.isArray(op?.scenarios)) {
-              for (const sc of op.scenarios) {
+            if (Array.isArray(bScens)) {
+              for (const sc of bScens) {
                 applySpApiCalibrationToScenario(sc, spCal, referralRules, ownWhiteLabel);
               }
             }
           }
+          const periods = Array.isArray(cand.economics?.operating_periods) ? cand.economics.operating_periods : [];
+          for (const period of [cand.economics, ...periods]) {
+            if (Array.isArray(period?.scenarios)) {
+              for (const scenario of period.scenarios) applySpApiCalibrationToScenario(scenario, spCal, referralRules, ownWhiteLabel);
+            }
+          }
         }
-      }
       }
     }
 
@@ -2671,7 +2676,6 @@ export function ingestTrialSpecification(spec, profile, {
       if (cand.leaf_node_path === undefined && s.leaf_node_path !== null) cand.leaf_node_path = s.leaf_node_path;
       if (cand.spec_sha256 === undefined && s.spec_sha256) cand.spec_sha256 = s.spec_sha256;
     }
-    const activePeriodInput = activeEvergreen2027 || activePairedSeasonal;
     if (activePeriodInput) {
       const mergedReqQuotes = [
         ...(Array.isArray(activePeriodInput.required_quote_ids) ? activePeriodInput.required_quote_ids : []),
@@ -2730,19 +2734,8 @@ export function ingestTrialSpecification(spec, profile, {
     }
 
     if (rawPayloads.length > 0) {
-      let candPayloads = rawPayloads;
-      if (Array.isArray(entry.raw_receipt_files) && entry.raw_receipt_files.length > 0) {
-        candPayloads = entry.raw_receipt_files.map(fp => {
-          const absPath = resolveReceiptFile(baseDir, String(fp));
-          const found = rawPayloadByResolvedPath.get(absPath);
-          if (!found) {
-            throw new TypeError(
-              `Candidate "${cand.id}" references raw_receipt_files entry "${fp}" that is not declared in top-level raw_receipt_files.`,
-            );
-          }
-          return found;
-        });
-      } else if (!allowSynthetic && rawCandidateEntries.length > 1) {
+      let candPayloads = declaredPayloads ?? rawPayloads;
+      if (!declaredPayloads && !allowSynthetic && rawCandidateEntries.length > 1) {
         const reason = `Candidate "${cand.id}" is missing per-candidate raw_receipt_files in multi-candidate batch; isolated to pending.`;
         ensureCandidatePendingShellOnMissingFields(cand, reason);
         isolatedCandidates.push({ candidate_id: cand.id, reason });
@@ -2825,4 +2818,3 @@ export function ingestTrialSpecification(spec, profile, {
     isolated_candidates: isolatedCandidates,
   };
 }
-

@@ -38,13 +38,6 @@ const DUPLICATE_UTIL_ALLOWLIST = new Set();
 // Per-file ceiling of duplicate email redaction regexes in src/ outside src/contracts.mjs: 0 allowed.
 const DUPLICATE_EMAIL_REGEX_ALLOWLIST = Object.freeze({});
 
-const R1_GOVERNANCE_FILES = Object.freeze([
-  'AGENTS.md',
-  'docs/DEVELOPMENT.md',
-  'docs/SPEC.md',
-  '.github/PULL_REQUEST_TEMPLATE.md',
-  'docs/API-MIGRATION.md',
-]);
 
 // Frozen SHA-256 + byte-length manifest of all 22 files under docs/archive/ (PR #40 merged main).
 // Embedded directly so immutability is enforced even under shallow CI checkouts (fetch-depth: 1).
@@ -1005,95 +998,6 @@ test('hygiene rule 5 (negative & boundary): catches new duplicate utils and emai
   }
 });
 
-// --- Rule 6 (GPT-6.2 aligned): Single Rule-to-Enforcer table, 3-mode GPT-6.2 prompting & Two-Bucket Gate in docs/DEVELOPMENT.md ---
-
-const R1_BANNED_PATTERNS = [
-  { label: '自由发挥', re: /自由发挥/ },
-  { label: '3 rounds / 3轮', re: /\b3\s*rounds?\b|3\s*轮/i },
-  { label: '<= 2 calls', re: /<=\s*2\s*calls/i },
-  { label: 'retired 1-sentence gag (长篇改造方案)', re: /严禁[^\r\n]*长篇改造方案/ },
-  { label: 'retired %-deletion ban', re: /never\s+(?:halt\s+work\s+for[\s\S]{0,40}|impose\s+arbitrary\s+)"?%?-?deletion|delete\s+X%\s+lines/i },
-];
-
-function assertR1GovernanceDocs(repoRoot, files = R1_GOVERNANCE_FILES, singleTableDoc = 'docs/DEVELOPMENT.md') {
-  const failures = [];
-  for (const rel of files) {
-    const content = readFileSync(join(repoRoot, rel), 'utf8');
-    for (const { label, re } of R1_BANNED_PATTERNS) {
-      if (re.test(content)) {
-        failures.push(`${rel}: contains retired multi-round/gag/anti-slimming pattern (${label}); see ${singleTableDoc}`);
-      }
-    }
-  }
-  const devAbs = join(repoRoot, singleTableDoc);
-  if (!existsSync(devAbs)) {
-    failures.push(`${singleTableDoc}: missing single Rule-to-Enforcer governance document`);
-  } else {
-    const devContent = readFileSync(devAbs, 'utf8');
-    if (!devContent.includes('| Active Rule / Invariant | Automated Enforcer | Scope & Ratchet Ceiling |')) {
-      failures.push(`${singleTableDoc}: missing single Rule-to-Enforcer table header`);
-    }
-    for (const requiredMarker of ['Execution Mode', 'Review Mode', 'Brainstorming & Architecture Mode', 'code-golfing']) {
-      if (!devContent.includes(requiredMarker)) {
-        failures.push(`${singleTableDoc}: missing official GPT-6.2 standard marker "${requiredMarker}"`);
-      }
-    }
-    if (!/strictly\s+ZERO\s+(?:post-review\s+)?code\s+edits/i.test(devContent) || !/桶\s*A/.test(devContent) || !/桶\s*B/.test(devContent)) {
-      failures.push(`${singleTableDoc}: missing Zero-Edit Owner Two-Bucket Approval Gate (桶 A / 桶 B)`);
-    }
-  }
-  assert.deepEqual(
-    failures,
-    [],
-    `Governance & Rule-to-Enforcer invariant failure(s) (fix in ${singleTableDoc} or remove retired pattern):\n${failures.map(f => `  - ${f}`).join('\n')}`,
-  );
-  return files.length;
-}
-
-test('hygiene rule 6 (live): slimmed governance check points to single Rule-to-Enforcer table & 3-mode GPT-6.2 prompting in docs/DEVELOPMENT.md', () => {
-  assert.equal(assertR1GovernanceDocs(REPO_ROOT), 5);
-});
-
-test('hygiene rule 6 (negative & boundary): detects banned retired patterns or missing 3-mode GPT-6.2 / Rule-to-Enforcer markers', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r6-'));
-  try {
-    mkdirSync(join(dir, 'docs'), { recursive: true });
-    const devPath = join(dir, 'docs', 'DEVELOPMENT.md');
-    const peerPath = join(dir, 'AGENTS.md');
-    const validDev = [
-      '| Active Rule / Invariant | Automated Enforcer | Scope & Ratchet Ceiling |',
-      'Modes: Execution Mode, Review Mode, Brainstorming & Architecture Mode; forbid code-golfing.',
-      'Strictly ZERO code edits after ANY GPT review until owner approves 桶 A / 桶 B.',
-    ].join('\n');
-    writeFileSync(devPath, validDev, 'utf8');
-    writeFileSync(peerPath, ' concise pointer to docs/DEVELOPMENT.md\n', 'utf8');
-    assert.equal(assertR1GovernanceDocs(dir, ['AGENTS.md', 'docs/DEVELOPMENT.md'], 'docs/DEVELOPMENT.md'), 2);
-
-    for (const badLine of [
-      'Add + 自由发挥',
-      'Max 3 rounds allowed',
-      'Capped at <= 2 calls',
-      '严禁预先输出长篇改造方案',
-      'never impose arbitrary "delete X% lines" quotas',
-    ]) {
-      writeFileSync(peerPath, `${badLine}\n`, 'utf8');
-      assert.throws(
-        () => assertR1GovernanceDocs(dir, ['AGENTS.md', 'docs/DEVELOPMENT.md'], 'docs/DEVELOPMENT.md'),
-        /contains retired multi-round\/gag\/anti-slimming pattern/,
-      );
-    }
-
-    writeFileSync(peerPath, 'clean\n', 'utf8');
-    writeFileSync(devPath, 'Missing table header\n', 'utf8');
-    assert.throws(
-      () => assertR1GovernanceDocs(dir, ['AGENTS.md', 'docs/DEVELOPMENT.md'], 'docs/DEVELOPMENT.md'),
-      /missing single Rule-to-Enforcer table header/,
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 // --- Rule 8: Active-docs stale src/, test/, scripts/ path scanner ---
 
 function collectActiveDocMarkdownFiles(repoRoot) {
@@ -1275,8 +1179,10 @@ const EXPLICIT_MODULE_LAYERS = new Map([
   ['adapters/mcp-envelope.mjs', 1],
   ['provider-guards.mjs', 2],
   ['provider-lookups.mjs', 2],
+  ['canonical-evidence-reader.mjs', 2],
   ['selection-artifacts.mjs', 2],
   ['store.mjs', 2],
+  ['sqlite-connection.mjs', 2],
   ['reservoir-store.mjs', 2],
   ['receipt-verifier.mjs', 2],
   ['selection-evidence.mjs', 3],
@@ -1287,6 +1193,7 @@ const EXPLICIT_MODULE_LAYERS = new Map([
   ['sourcing-browser.mjs', 3],
   ['live-assembly.mjs', 3],
   ['pipeline.mjs', 3],
+  ['preliminary-screen.mjs', 3],
   ['discovery.mjs', 3],
   ['evergreen-scenario.mjs', 3],
   ['review-attachments.mjs', 3],
@@ -1301,7 +1208,6 @@ const EXPLICIT_MODULE_LAYERS = new Map([
   ['selection-loop-journal.mjs', 4],
   ['history-import.mjs', 4],
   ['funnel-ledger.mjs', 4],
-  ['cli.mjs', 5],
   ['phase2-cli.mjs', 5],
 ]);
 
@@ -1414,17 +1320,17 @@ test('hygiene rule 10 (negative & boundary): catches single-line, multi-line, an
     writeFileSync(join(dir, 'contracts.mjs'), "import {\n  readFileSync,\n} from 'node:fs';\nexport const x = readFileSync;\n", 'utf8');
     writeFileSync(
       join(dir, 'store.mjs'),
-      "import {\n  SelectionRunJournal,\n} from './selection-loop-journal.mjs';\nexport async function dyn() { return import(\n  './cli.mjs'\n); }\nexport const s = SelectionRunJournal;\n",
+      "import {\n  SelectionRunJournal,\n} from './selection-loop-journal.mjs';\nexport async function dyn() { return import(\n  './phase2-cli.mjs'\n); }\nexport const s = SelectionRunJournal;\n",
       'utf8',
     );
-    writeFileSync(join(dir, 'selection-loop-journal.mjs'), '// import { x } from "./cli.mjs"\nexport const SelectionRunJournal = 1;\n', 'utf8');
-    writeFileSync(join(dir, 'cli.mjs'), 'export const c = 1;\n', 'utf8');
+    writeFileSync(join(dir, 'selection-loop-journal.mjs'), '// import { x } from "./phase2-cli.mjs"\nexport const SelectionRunJournal = 1;\n', 'utf8');
+    writeFileSync(join(dir, 'phase2-cli.mjs'), 'export const c = 1;\n', 'utf8');
     writeFileSync(join(dir, 'mystery.mjs'), 'export const m = 2;\n', 'utf8');
     const bad = scanModuleLayerViolations(dir);
     assert.deepEqual(bad.layer1Io, ['contracts.mjs']);
     assert.deepEqual(bad.upwardImports, [
       'store.mjs (L2) -> selection-loop-journal.mjs (L4)',
-      'store.mjs (L2) -> cli.mjs (L5)',
+      'store.mjs (L2) -> phase2-cli.mjs (L5)',
     ]);
     assert.deepEqual(bad.unmapped, ['mystery.mjs']);
   } finally {

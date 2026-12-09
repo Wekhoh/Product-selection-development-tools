@@ -14,7 +14,7 @@ import {
   parseBatchOutputJsonl,
 } from '../src/openai/index.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
-import { reconcileEmptyTestBudget, syntheticOpenAiEnv } from './helpers/test-fixtures.mjs';
+import { configureTestBudget, syntheticOpenAiEnv } from './helpers/test-fixtures.mjs';
 
 const monthUtc = '2026-11';
 const now = () => new Date(`${monthUtc}-20T15:10:00Z`);
@@ -27,7 +27,7 @@ function makeClient(t, fetchImpl, { ledger, ...options } = {}) {
   if (!ledger) {
     ledger = new OpenAiBudgetLedger(':memory:', { nowFn: now });
     t.after(() => ledger.close());
-    reconcileEmptyTestBudget(ledger, monthUtc);
+    configureTestBudget(ledger, { monthUtc });
   }
   return new OpenAiClient({
     ledger,

@@ -1,20 +1,20 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, rmdirSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { OpenAiBudgetLedger, reconcileLegacyBudgetIntoStore } from '../src/openai/budget-ledger.mjs';
+import { OpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { OpenAiClient } from '../src/openai/client.mjs';
-import { syntheticOpenAiEnv } from './helpers/test-fixtures.mjs';
+import { configureTestBudget, syntheticOpenAiEnv } from './helpers/test-fixtures.mjs';
 
 const MONTH = '2026-11';
 const DIGEST = 'a'.repeat(64);
 const MODEL = 'gpt-6.1-terra';
 
 function createFixture(t, { monthlyLimitCents = 20_000, carryoverCents = 0, ...policy } = {}) {
-  const dir = mkdtempSync(join(process.cwd(), '.openai-policy-test-'));
+  const dir = mkdtempSync(join(tmpdir(), 'openai-policy-test-'));
   const dbPath = join(dir, 'fixture.sqlite');
-  const canonicalRegistryPath = join(dir, 'registry.sqlite');
   const openLedgers = [];
   let now = new Date(`${MONTH}-15T00:00:00Z`);
   const openLedger = (path = ':memory:', options = {}) => {
@@ -30,34 +30,18 @@ function createFixture(t, { monthlyLimitCents = 20_000, carryoverCents = 0, ...p
     ledger.close();
     openLedgers.splice(openLedgers.indexOf(ledger), 1);
   };
-  const source = {
-    recognized_schema: true,
-    file_sha256: DIGEST,
-    month_utc: MONTH,
-    total_rows: 0,
-    unresolved_count: 0,
-    same_month_reserved_cents: carryoverCents,
-  };
-  const reconcile = (ledger, overrides = {}) => reconcileLegacyBudgetIntoStore(ledger, source, {
-    testMode: true,
-    allowSyntheticSummaryForTests: true,
-    enable: true,
+  const configure = (ledger, overrides = {}) => configureTestBudget(ledger, {
+    monthUtc: MONTH,
+    carryoverCents,
     monthlyLimitCents,
-    autoRechargeOffConfirmed: true,
-    hardMonthlyLimitConfirmed: true,
     ...policy,
     ...overrides,
   });
   t.after(() => {
     for (const ledger of openLedgers.reverse()) ledger.close();
-    for (const path of [dbPath, canonicalRegistryPath]) {
-      for (const suffix of ['', '-wal', '-shm', '-journal']) {
-        rmSync(path + suffix, { force: true });
-      }
-    }
-    rmdirSync(dir);
+    rmSync(dir, { recursive: true, force: true });
   });
-  return { dbPath, openLedger, closeLedger, reconcile, setNow: (date) => { now = new Date(date); } };
+  return { dbPath, openLedger, closeLedger, configure, setNow: (date) => { now = new Date(date); } };
 }
 
 function reserve(ledger, logicalRequestId, reservedCents = 1, options = {}) {
@@ -104,29 +88,29 @@ test('missing legacy buffer reads as zero and is migrated in place while retaini
   assert.throws(() => ledger.db.exec('UPDATE openai_budget_policy SET same_month_pending_buffer_cents = 2001'));
 });
 
-test('policy configuration and legacy reconciliation validate both buffer options and preserve omitted settings', (t) => {
-  const { openLedger, reconcile } = createFixture(t);
+test('policy updates validate both buffer options and preserve omitted settings', (t) => {
+  const { openLedger, configure } = createFixture(t);
   const ledger = openLedger();
-  assert.equal(reconcile(ledger, { maxSameMonthPendingRecoveryCents: 2_000 }).same_month_pending_buffer_cents, 2_000);
+  assert.equal(configure(ledger, { maxSameMonthPendingRecoveryCents: 2_000 }).same_month_pending_buffer_cents, 2_000);
   assert.equal(ledger.configurePolicy({ monthlyLimitCents: 200 }).same_month_pending_buffer_cents, 2_000);
-  assert.equal(reconcile(ledger).same_month_pending_buffer_cents, 2_000);
+  assert.equal(configure(ledger).same_month_pending_buffer_cents, 2_000);
   assert.equal(ledger.configurePolicy({ sameMonthPendingBufferCents: 40 }).same_month_pending_buffer_cents, 40);
   for (const value of [-1, 2_001, 1.5, '50', null]) {
     assert.throws(() => ledger.configurePolicy({ sameMonthPendingBufferCents: value }));
-    assert.throws(() => reconcile(ledger, { maxSameMonthPendingRecoveryCents: value }));
+    assert.throws(() => configure(ledger, { maxSameMonthPendingRecoveryCents: value }));
   }
   assert.throws(() => ledger.configurePolicy({
     sameMonthPendingBufferCents: 40,
     maxSameMonthPendingRecoveryCents: 45,
   }));
   assert.equal(ledger.getPolicy().same_month_pending_buffer_cents, 40);
-  assert.equal(reconcile(ledger, { sameMonthPendingBufferCents: 0 }).same_month_pending_buffer_cents, 0);
+  assert.equal(configure(ledger, { sameMonthPendingBufferCents: 0 }).same_month_pending_buffer_cents, 0);
 });
 
 test('natural-month realized spend accumulates without upfront speculative freeze while blocking duplicate pending payloads', (t) => {
-  const { openLedger, reconcile } = createFixture(t, { monthlyLimitCents: 18, carryoverCents: 4 });
+  const { openLedger, configure } = createFixture(t, { monthlyLimitCents: 18, carryoverCents: 4 });
   const ledger = openLedger();
-  reconcile(ledger);
+  configure(ledger);
   const first = reserve(ledger, 'first', 0);
   ledger.markPendingRecovery(first.attempt_id, { provisionalUsageCostMicros: 30_000 });
 
@@ -154,9 +138,9 @@ test('natural-month realized spend accumulates without upfront speculative freez
 });
 
 test('same-month buffer never repeats an ambiguous Responses POST with an autogenerated logical ID', async t => {
-  const { openLedger, reconcile } = createFixture(t, { sameMonthPendingBufferCents: 2_000 });
+  const { openLedger, configure } = createFixture(t, { sameMonthPendingBufferCents: 2_000 });
   const ledger = openLedger();
-  reconcile(ledger);
+  configure(ledger);
   const sent = [];
   const client = new OpenAiClient({
     ledger,
@@ -199,9 +183,9 @@ test('same-month buffer never repeats an ambiguous Responses POST with an autoge
 });
 
 test('unfinished DELETE cleanup and cross-month timeouts never globally lock out subsequent or next-month requests', (t) => {
-  const { openLedger, reconcile, setNow } = createFixture(t, { sameMonthPendingBufferCents: 20 });
+  const { openLedger, configure, setNow } = createFixture(t, { sameMonthPendingBufferCents: 20 });
   const ledger = openLedger();
-  reconcile(ledger);
+  configure(ledger);
   const cleanup = reserve(ledger, 'cleanup', 0, { cleanupRequired: true });
   ledger.recordTerminalOutcome(cleanup.attempt_id, {
     status: 'completed',
@@ -215,7 +199,7 @@ test('unfinished DELETE cleanup and cross-month timeouts never globally lock out
   const allowedAfterCleanup = reserve(ledger, 'after-cleanup', 0, { payloadSha256: 'e'.repeat(64) });
   assert.equal(allowedAfterCleanup.status, 'in_progress');
 
-  reconcile(ledger, { accountScope: 'separate-scope' });
+  configure(ledger, { accountScope: 'separate-scope' });
   const other = reserve(ledger, 'cross-month', 0, { accountScope: 'separate-scope' });
   ledger.markPendingRecovery(other.attempt_id, { provisionalUsageCostMicros: 20_000 });
   assert.equal(ledger.getMonthlySummary({ accountScope: 'separate-scope' }).fenced, false);
@@ -230,7 +214,7 @@ test('unfinished DELETE cleanup and cross-month timeouts never globally lock out
 });
 
 test('batch creation rechecks the monthly realized spend ceiling after file upload', (t) => {
-  const { openLedger, reconcile } = createFixture(t, { monthlyLimitCents: 10 });
+  const { openLedger, configure } = createFixture(t, { monthlyLimitCents: 10 });
   const ledger = openLedger();
   const claim = (attempt, uploadedFileId) => ledger.claimBatchCreationStage(attempt.attempt_id, {
     accountScope: attempt.account_scope,
@@ -238,7 +222,7 @@ test('batch creation rechecks the monthly realized spend ceiling after file uplo
     batchPostSha256: DIGEST,
   });
   for (const accountScope of ['within-ceiling', 'over-ceiling']) {
-    reconcile(ledger, { accountScope, monthlyLimitCents: 10 });
+    configure(ledger, { accountScope, monthlyLimitCents: 10 });
     const prior = reserve(ledger, `${accountScope}-prior`, 0, { accountScope, payloadSha256: '1'.repeat(64) });
     const batch = reserve(ledger, `${accountScope}-batch`, 0, { accountScope, endpoint: '/v1/batches' });
     if (accountScope === 'within-ceiling') {
@@ -255,9 +239,9 @@ test('batch creation rechecks the monthly realized spend ceiling after file uplo
 });
 
 test('background response ID and single cancel dispatch survive independent opens and stay scoped', (t) => {
-  const { dbPath, openLedger, reconcile } = createFixture(t, { sameMonthPendingBufferCents: 20 });
+  const { dbPath, openLedger, configure } = createFixture(t, { sameMonthPendingBufferCents: 20 });
   const ledger = openLedger(dbPath);
-  reconcile(ledger);
+  configure(ledger);
   assert.throws(() => reserve(ledger, 'unstored-background', 1, { storeMode: false, backgroundMode: true }));
   assert.throws(() => reserve(ledger, 'non-response-background', 1, { endpoint: '/v1/batches', backgroundMode: true }));
   const attempt = reserve(ledger, 'background', 2, { backgroundMode: true });
@@ -276,7 +260,7 @@ test('background response ID and single cancel dispatch survive independent open
   assert.equal(secondConnection.getAttemptByProviderResponseId('resp_background', { accountScope: 'other' }), null);
   assert.equal(secondConnection.getAttemptByProviderResponseId('resp_background').usage_cost_micros, null);
 
-  reconcile(ledger, { accountScope: 'other' });
+  configure(ledger, { accountScope: 'other' });
   const other = reserve(ledger, 'background-other', 1, { backgroundMode: true, accountScope: 'other' });
   const bindOther = (providerResponseId) => secondConnection.recordBackgroundResponseId({
     attemptId: other.attempt_id,

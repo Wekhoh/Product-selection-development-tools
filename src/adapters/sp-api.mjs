@@ -9,32 +9,10 @@ import {
 } from '../fba-calculator.mjs';
 import {
   coversNewListingCondition,
-  hasEnvelopeFailureMarkers,
-  hasUpstreamErrorMarkers,
   isFailedOrEmptyRawReceipt,
-  isFailedUnwrappedBody,
   isPayloadUpstreamFailure,
   unwrapMcpEnvelope,
 } from './mcp-envelope.mjs';
-import { SP_API_CALIBRATION_ENDPOINTS } from '../provider-guards.mjs';
-
-/** Native MCP call arguments and their versioned SQLite observation scope. */
-export function buildSpApiReadOnlyLookup(endpoint, parameters, scope) {
-  if (!Object.hasOwn(SP_API_CALIBRATION_ENDPOINTS, endpoint)) {
-    throw new TypeError('Unknown read-only SP-API endpoint: ' + endpoint);
-  }
-  if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) {
-    throw new TypeError('Native SP-API parameters must be an object.');
-  }
-  const { method, version } = SP_API_CALIBRATION_ENDPOINTS[endpoint];
-  return {
-    ...scope,
-    provider: 'sp_api',
-    tool_name: 'sp_api_read_only',
-    tool_version: version,
-    params: { endpoint, method, parameters },
-  };
-}
 
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
@@ -329,6 +307,16 @@ export function newListingRestrictionRows(body, { asin, marketplaceId = 'ATVPDKI
   const marketRows = targetRows.filter(row => !nonemptyStr(row?.marketplaceId) || row.marketplaceId.trim() === marketplaceId);
   if (targetRows.length && !marketRows.length) return { status: 'marketplace_mismatch' };
   const newRows = marketRows.filter(row => coversNewListingCondition(row?.conditionType));
+  for (const row of newRows) {
+    for (const reason of row?.reasons ?? []) {
+      for (const link of reason?.links ?? []) {
+        const resource = link?.resource ?? link?.url;
+        if (typeof resource !== 'string' || !URL.canParse(resource)) continue;
+        const linked = new URL(resource).searchParams.get('asin');
+        if (asin && linked && asinOf(linked) !== asin) return { status: 'receipt_asin_conflict' };
+      }
+    }
+  }
   if (![body.conditionType, conditionType].every(coversNewListingCondition) ||
       (targetRequests.length && !targetRequests.some(request => coversNewListingCondition(request.conditionType))) ||
       (marketRows.length && !newRows.length)) return { status: 'condition_mismatch' };
@@ -755,7 +743,7 @@ export function extractSpApiPeerPackagesFromRawPayloads(rawPayloads = [], {
   for (const entry of rawPayloads) {
     const raw = entry?.payload ?? entry;
     if (isFailedOrEmptyRawReceipt(raw)) continue;
-    const unwrapped = unwrapMcpEnvelope(raw);
+    const { body: unwrapped = unwrapMcpEnvelope(raw) } = entry;
     const nodes = collectCatalogItemNodes(unwrapped);
     for (const node of nodes) {
       try {
@@ -776,4 +764,3 @@ export function extractSpApiPeerPackagesFromRawPayloads(rawPayloads = [], {
   }
   return peers;
 }
-

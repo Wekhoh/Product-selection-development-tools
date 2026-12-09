@@ -3,6 +3,22 @@
  */
 import { isAbsolute, normalize, relative, resolve, sep } from 'node:path';
 
+// MCP may carry the JSON business response as text. Billing, error inspection
+// and body extraction all inspect that same block for different fields.
+const parsedTextBlocks = new WeakMap();
+export function mcpTextBlockJson(block) {
+  if (typeof block?.text !== 'string') return null;
+  const cached = parsedTextBlocks.get(block);
+  if (cached?.text === block.text) return cached.value;
+  const text = block.text.trim();
+  let value = null;
+  if (text.startsWith('{') || text.startsWith('[')) {
+    try { value = JSON.parse(text); } catch { /* Tool text can be prose. */ }
+  }
+  parsedTextBlocks.set(block, { text: block.text, value });
+  return value;
+}
+
 export function resolveReceiptFile(baseDir, file) {
   const basePrefix = relative(process.cwd(), resolve(baseDir));
   if (isAbsolute(file) || /^[.]local[/\\]/.test(file) ||
@@ -19,7 +35,8 @@ export function listingRestrictionRequestScope(request) {
   const parameters = params?.parameters ?? params;
   const query = parameters?.query ?? parameters;
   return { asin: query?.asin ?? parameters?.asin ?? params?.asin,
-    conditionType: query?.conditionType ?? parameters?.conditionType ?? params?.conditionType };
+    conditionType: query?.conditionType ?? query?.conditiontype ?? parameters?.conditionType ?? parameters?.conditiontype ??
+      params?.conditionType ?? params?.conditiontype };
 }
 
 function bindRestrictionsScope(body, ...wrappers) {
@@ -54,10 +71,10 @@ function wrappedMarkdown(payload) {
   return null;
 }
 
-export function parseMcpReceiptText(rawText, filePath) {
+export function parseMcpReceiptText(rawText, filePath, parseDocument = JSON.parse) {
   const text = rawText.replace(/^(?:Created At:[^\r\n]*\r?\n|Completed At:[^\r\n]*\r?\n|Command exited[^\r\n]*\r?\n|Command output:\r?\n|\s)+/, '').trim();
   try {
-    const decoded = /^[\[{]/.test(text) ? JSON.parse(text) : markdownResponse(text) ?? JSON.parse(text);
+    const decoded = /^[\[{]/.test(text) ? parseDocument(text) : markdownResponse(text) ?? parseDocument(text);
     return isPayloadUpstreamFailure(decoded) ? decoded : wrappedMarkdown(decoded) ?? decoded;
   } catch (error) {
     const split = text.lastIndexOf('\n');
@@ -101,7 +118,8 @@ export function inspectMcpReceiptBilling(payload, { remainingUnitsBefore = null 
     const before = units(value.remainingUnitsBefore ?? remainingUnitsBefore);
     const after = units(value.remainingUnits);
     if (before !== null && after !== null && before >= after) measuredDelta ??= before - after;
-    for (const key of ['billing', '_billing', '_quota', 'quota', 'structuredContent', 'content', 'response', 'result', 'data', 'text']) {
+    if (value.text != null) visit(mcpTextBlockJson(value), depth + 1);
+    for (const key of ['billing', '_billing', '_quota', 'quota', 'structuredContent', 'content', 'response', 'result', 'data']) {
       if (value[key] != null) visit(value[key], depth + 1);
     }
   };
@@ -154,15 +172,7 @@ export function isPayloadUpstreamFailure(rawPayload, depth = 0, seen = new Set()
   if (Array.isArray(rawPayload.content)) {
     for (const block of rawPayload.content) {
       if (block?.isError === true) return true;
-      if (typeof block?.text === 'string') {
-        const s = block.text.trim();
-        if (s.startsWith('{') && s.endsWith('}')) {
-          try {
-            const parsed = JSON.parse(s);
-            if (isPayloadUpstreamFailure(parsed, depth + 1, seen)) return true;
-          } catch { /* ignore */ }
-        }
-      }
+      if (isPayloadUpstreamFailure(mcpTextBlockJson(block), depth + 1, seen)) return true;
     }
   }
   return false;
@@ -220,8 +230,8 @@ export function unwrapMcpEnvelope(rawPayload) {
       if (typeof block?.text === 'string') {
         const s = block.text.trim();
         if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
-          let parsed;
-          try { parsed = JSON.parse(s); } catch { continue; }
+          const parsed = mcpTextBlockJson(block);
+          if (!parsed) continue;
           if (isPayloadUpstreamFailure(parsed)) return null;
           const parsedNoData = outerNoData || parsed?.dataStatus === 'NO_DATA' || parsed?.data?.dataStatus === 'NO_DATA';
           if (parsed?.data !== undefined && typeof parsed.data === 'object') {
@@ -250,6 +260,7 @@ export function terminalReceiptPage(raw) {
   const body = unwrapMcpEnvelope(raw);
   const page = body?.page ?? body?.data?.page ?? body;
   if (page?.truncated === true || body?.truncated === true) return false;
+  if (page && Object.hasOwn(page, 'nextCursor')) return !page.nextCursor && page.hasMore !== true;
   // Pages with more rows may still have a separately verified sales-floor stop.
   return page?.hasMore === false ? true : null;
 }

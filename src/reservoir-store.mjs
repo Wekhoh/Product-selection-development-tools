@@ -494,13 +494,14 @@ export class ReservoirStore {
         throw new Error('This calibration decision is outside the investigation queue.');
       }
       if (row.manual_recheck_requested) return row;
-      if (row.scratch_scope !== 'spec_version_only' && !['drop', 'hold'].includes(calibration?.owner_decision) &&
+      if (row.status !== 'parked_pending_pool' && row.scratch_scope !== 'spec_version_only' &&
+        !['drop', 'hold'].includes(calibration?.owner_decision) &&
         !this.specificationDecisionReason(form)) {
         throw new Error('Only a scratched or excluded specification can be requeued for recheck.');
       }
       if (dryRun) return row;
-      return this.store.db.prepare(`UPDATE reservoir_items SET status = 'queued', scratch_scope = NULL, manual_recheck_requested = 1,
-        updated_at = ? WHERE reservoir_id = ? RETURNING *`).get(this.store._now(), id);
+      return this.store.db.prepare(`UPDATE reservoir_items SET status = 'queued', scratch_scope = NULL, claim_batch_id = NULL,
+        manual_recheck_requested = 1, updated_at = ? WHERE reservoir_id = ? RETURNING *`).get(this.store._now(), id);
     });
   }
 

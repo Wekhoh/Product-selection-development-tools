@@ -7,6 +7,12 @@ function peerAsin(input) {
   return asin;
 }
 
+export function specMatcherImages(input, packedPeer = null) {
+  if (packedPeer) return packedPeer.image_indices.map(index => input.images[index]);
+  if (input.target_images?.length && input.peer_images?.length) return [...input.target_images, ...input.peer_images];
+  return input.images ?? input.image_urls ?? [];
+}
+
 export function packSpecMatcherInputs(inputs) {
   if (!Array.isArray(inputs) || inputs.length === 0) {
     throw new TypeError('packSpecMatcherInputs requires a nonempty array of peer inputs.');
@@ -30,19 +36,12 @@ export function packSpecMatcherInputs(inputs) {
     let peerImageIndices = null;
     let imageIndices;
     if (hasSplitTargetAndPeer) {
-      const targetSet = new Set(input.target_images);
-      if (input.peer_images.some(img => targetSet.has(img))) {
-        throw new TypeError(`SpecMatcher self-image collision for peer ${asin}: peer_images repeats a target_images URI.`);
-      }
       targetImageIndices = input.target_images.map(internImage);
       peerImageIndices = input.peer_images.map(internImage);
       imageIndices = [...targetImageIndices, ...peerImageIndices];
     } else {
       const rawImages = input.images ?? input.image_urls ?? [];
       imageIndices = rawImages.map(internImage);
-      if (imageIndices.length >= 2 && new Set(imageIndices).size < 2) {
-        throw new TypeError(`SpecMatcher self-image collision for peer ${asin}: target and peer image indices are identical.`);
-      }
     }
     return {
       asin,
@@ -75,12 +74,16 @@ export async function runPackedSpecMatches(inputs, runTask, { packSize = 8, conc
     identity = key;
   }
 
+  const packedInputs = Array.from(
+    { length: Math.ceil(inputs.length / packSize) },
+    (_, index) => packSpecMatcherInputs(inputs.slice(index * packSize, (index + 1) * packSize)),
+  );
   let nextIndex = 0;
-  const packets = new Array(Math.ceil(inputs.length / packSize));
+  const packets = new Array(packedInputs.length);
   const runWorker = async () => {
     while (nextIndex < packets.length) {
       const index = nextIndex++;
-      const input = packSpecMatcherInputs(inputs.slice(index * packSize, (index + 1) * packSize));
+      const input = packedInputs[index];
       beforeDispatch?.();
       const receipt = await runTask('spec-matcher-pack', input, options);
       packets[index] = { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };

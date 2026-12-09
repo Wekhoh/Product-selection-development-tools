@@ -8,17 +8,6 @@ const finite = v => typeof v === 'number' && Number.isFinite(v);
 // A real CPC exact bid in USD is strictly positive (`> 0`); `$0` / `0` means unbid and must never count as an active bid!
 const bidPoint = value => finite(value) && value > 0;
 
-/**
- * Separate parent-ASIN vs child-ASIN SIF traffic lookup keys so `isListingSearch: true` (parent family)
- * and `isListingSearch: false` (child ASIN) receipts never overwrite one another in lookup maps.
- */
-export function buildSifTrafficLookupKey(asin, { isListingSearch = false, viewGrain = null } = {}) {
-  const cleanAsin = typeof asin === 'string' ? asin.trim().toUpperCase() : '';
-  if (!cleanAsin) return null;
-  const isParent = isListingSearch === true || viewGrain === 'parent_asin' || viewGrain === 'listing_family';
-  return `${isParent ? 'parent' : 'child'}:${cleanAsin}`;
-}
-
 function sellerSpritePoint(row) {
   const ss = row.ss_row ?? row;
   return [ss.exactPpc, ss.ppc?.exact?.value, row.ss_exact_usd,
@@ -211,4 +200,3 @@ export function extractSifThreeTierBidPlan({
     ...(opportunistic.length > 0 ? { long_tail_opportunistic_terms: opportunistic } : {}),
   };
 }
-

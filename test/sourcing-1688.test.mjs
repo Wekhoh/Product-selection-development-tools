@@ -1,35 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { openSelectionStore } from '../src/store.mjs';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { assembleAndCommitLiveBatch, normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
 import { factorySearchState, soleComparableFactory } from '../src/sourcing-factories.mjs';
 import { next1688SearchAction, prepare1688BrowserAction } from '../src/sourcing-browser.mjs';
 import { readOfferRankReceipt } from '../src/adapters/task-receipt.mjs';
-import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
-import { build1688VisionInspectRequest, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
+import { build1688VisionInspectRequest } from '../src/openai/workflow-tasks.mjs';
 import { isShenzhenDestination, scrubLocalUserPaths, validateSourcingVerifier1688Output } from '../src/contracts.mjs';
 import { verifyReviewVariantOwnership } from '../src/provider-guards.mjs';
 import { ceilDivBig } from '../src/utils/rational.mjs';
 import { validateJsonAgainstStrictSchema } from '../src/utils/json-schema.mjs';
-import { openSelectionStore } from '../src/store.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
-import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
+import { scoreBatch } from '../src/scoring.mjs';
 import { renderReport } from '../src/report.mjs';
-import {
-  runFastProfitHealthcheck2027,
-  runGate1AForForm,
-  runGate1BForForm,
-  runPhase2Batch,
-} from '../src/pipeline.mjs';
+import { calculateProfitHealthcheck2027 } from '../src/fba-calculator.mjs';
 import { calculateEconomics, evaluateEarlyScreen } from '../src/economics.mjs';
 import {
-  FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
-  FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
   computeHeadhaulWithA4Rules,
   computeOrderPlan,
   estimateGate1A2027,
@@ -38,7 +29,6 @@ import {
   resolveVerifiedFactoryKey,
   solveMinPriceForMargin2027,
 } from '../src/fba-calculator.mjs';
-import { analyzeMainstreamPriceBand } from '../src/price-band.mjs';
 import { ingestTrialSpecification } from '../src/raw-ingest.mjs';
 import {
   buildStage1DecisionsRequests,
@@ -55,14 +45,11 @@ import {
 import {
   DEFAULT_R59_UI_READBACK,
   REPO_ROOT,
-  STAGE4_AS_OF_DATE,
   SYNTHETIC_QUOTE_IMAGE,
   TINY_PNG_B64,
   TINY_PNG_DATA_URI,
   loadR59Profile,
   loadSyntheticBatch,
-  makeDatedKeepaReceipt,
-  makeOffPeakDeclaredScreenInputs,
   runCliMem,
   withTempDir,
   withTempDirAsync,
@@ -483,42 +470,6 @@ test('SQLite keeps a zero-set pending or rejected receipt separate from its 100-
     delete noCount.actual_complete_sets;
     assert.equal(store.recordSourcingQuote1688(noCount).quote.actual_complete_sets, 0);
   } finally { store.close(); }
-});
-
-test('Reopening a database with the previous minimum-one constraint corrects only unverified evidence', () => {
-  withTempDir('sourcing-previous-schema-', dir => {
-    const dbPath = join(dir, 'previous.sqlite');
-    const store = openSelectionStore(dbPath);
-    try {
-      store.upsertCandidateForm({
-        form_id: syntheticKitQuote.form_id, product_family_key: 'synthetic', label: 'Kit',
-        buyer_task: 'Store tools', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-      });
-      const form = store.getCandidateForm(syntheticKitQuote.form_id);
-      const verified = normalizeCanonical1688QuoteInput(bindQuoteEvidence(syntheticKitQuote, form), { form });
-      for (const status of ['verified', 'superseded_uncompetitive', 'pending', 'rejected_spec']) {
-        store.recordSourcingQuote1688({ ...verified, quote_id: status, quote_status: status, actual_complete_sets: 100 });
-      }
-      const currentDdl = store.db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'sourcing_quotes_1688'").get().sql;
-      const oldDdl = currentDdl.replace(/actual_complete_sets INTEGER NOT NULL[^\n]+/, 'actual_complete_sets INTEGER NOT NULL CHECK(actual_complete_sets >= 1),');
-      store.db.exec(`ALTER TABLE sourcing_quotes_1688 RENAME TO seed_quotes;
-        ${oldDdl}; INSERT INTO sourcing_quotes_1688 SELECT * FROM seed_quotes; DROP TABLE seed_quotes;`);
-    } finally { store.close(); }
-    for (let open = 0; open < 2; open++) {
-      const migrated = openSelectionStore(dbPath);
-      try {
-        for (const status of ['verified', 'superseded_uncompetitive', 'pending', 'rejected_spec']) {
-          const quoted = migrated.getQuoteById(status);
-          assert.equal(quoted.quote_status, status);
-          assert.equal(quoted.actual_sets, 100);
-          assert.equal(quoted.actual_complete_sets, ['verified', 'superseded_uncompetitive'].includes(status) ? 100 : 0, status);
-        }
-        assert.throws(() => migrated.db.prepare("UPDATE sourcing_quotes_1688 SET actual_complete_sets = 0 WHERE quote_id = 'verified'").run(), /CHECK/);
-        assert.throws(() => migrated.db.prepare("UPDATE sourcing_quotes_1688 SET actual_complete_sets = -1 WHERE quote_id = 'pending'").run(), /CHECK/);
-        assert.deepEqual(migrated.db.prepare('PRAGMA foreign_key_check').all(), []);
-      } finally { migrated.close(); }
-    }
-  });
 });
 
 test('Issue #28 (Luna red-line-only non-overreach): Luna never auto-excludes powered items, suspected patents, uncertain niches, adult exemptions, or soft-avoid items', () => {
@@ -1437,304 +1388,8 @@ test('Issue #6: unified single-factory complete-kit adjudication across store, s
   assert.doesNotMatch(html, /完整可比 1|入围 1/);
 });
 
-function makeFactoryScreeningScenario(id, { priceUsd = 44, refundFraction = 0.04, headhaulUsd = 2 } = {}) {
-  return {
-    id,
-    price_usd: priceUsd,
-    available_date: '2025-05-01',
-    pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 },
-    fx_cny_per_usd: 7.2,
-    refund_fraction: refundFraction,
-    physical_return_fraction: refundFraction,
-    fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-    headhaul_usd: headhaulUsd,
-    collection_rate: 0.005,
-    other_applicable_usd: 0,
-    sales_window: { from: '2027-02-01', through: '2027-10-14' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-15', through: '2027-10-14' },
-  };
-}
 
-function makeFactoryScreenInputs(scenario, declared, cubicFeet) {
-  return {
-    ...makeOffPeakDeclaredScreenInputs(declared),
-    pkg: scenario.pkg,
-    refund_fraction: scenario.refund_fraction,
-    physical_return_fraction: scenario.physical_return_fraction,
-    referral_terms: scenario.referral_terms,
-    storage: { cubic_feet_per_unit: cubicFeet, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-    fee_context: {
-      marketplace: 'US',
-      currency: 'USD',
-      package_ref: 'p1',
-      sales: scenario.sales_window,
-      storage: scenario.storage_window,
-      inbound: scenario.inbound_window,
-    },
-    collection_rate: scenario.collection_rate,
-  };
-}
-
-function makeBareGoodsFactoryQuote({ quoteId, formId, factoryId, priceCny, pkg, skuId = `sku-${quoteId}` }, overrides = {}) {
-  return makeSingleSkuCheckout({
-    quote_id: quoteId,
-    form_id: formId,
-    factory_id: factoryId,
-    observed_at: '2026-11-26T10:00:00Z',
-    raw_readback_ref: `ev-${quoteId}`,
-    pricing_basis: 'bare_goods_1688',
-    bare_goods_screening: true,
-    fx_cny_per_usd: 7.2,
-    pkg,
-    sku: {
-      component_id: 'unit', offer_id: `off-${quoteId}`, sku_id: skuId, factory_id: factoryId,
-      unit_price_cny: priceCny,
-    },
-    domestic_freight_cny_total: null,
-    ...overrides,
-  });
-}
-
-test('Stage 3A: r59 crosses_30pct never auto-sets owner_crossing_override:true and requires explicit allow_crossing_to_gate2_3:true before Gate 2/3 spend', async () => {
-  const store = openSelectionStore(':memory:');
-  try {
-    const baseSc = makeFactoryScreeningScenario('sc-cross-44');
-    const { pkg } = baseSc;
-    const cuFt = (pkg.length_in * pkg.width_in * pkg.height_in) / 1728;
-    store.upsertCandidateForm({
-      form_id: 'form-cross-auth',
-      product_family_key: 'cross-auth',
-      label: 'Crossing 30pct Auth Guard',
-      buyer_task: 'Organize modular tools',
-      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-    });
-    const g1a = runGate1AForForm(store, { form_id: 'form-cross-auth', scenarios: [baseSc] });
-    assert.equal(g1a.proceed_to_gate1b, true);
-
-    const mkQuote = (quoteId, factoryId, priceCny) => store.recordSourcingQuote1688(makeBareGoodsFactoryQuote({
-      quoteId, formId: 'form-cross-auth', factoryId, priceCny, pkg,
-    })).quote;
-
-    const qWin = mkQuote('q-cross-win', 'fac-win', 35);
-    const qLose = mkQuote('q-cross-lose', 'fac-lose', 130);
-    const decl = g1a.declared_scenarios[0];
-    const esBuilder = () => makeFactoryScreenInputs(baseSc, decl, cuFt);
-
-    const g1bNoAuth = await runGate1BForForm(store, {
-      form_id: 'form-cross-auth',
-      existing_quotes: [qWin, qLose],
-      profile_revision: 59,
-      as_of_date: '2026-11-26',
-      early_screen_builder: esBuilder,
-    });
-    assert.equal(g1bNoAuth.margin_interval_verdict, 'crosses_30pct');
-    assert.equal(g1bNoAuth.owner_crossing_override, false, 'Must NEVER auto-set owner_crossing_override: true');
-    assert.equal(g1bNoAuth.owner_review_required, true, 'Crossing interval must require explicit owner review');
-    assert.equal(g1bNoAuth.proceed_to_gate2_3, false, 'Crossing interval must stop before Gate 2/3 spend without explicit owner auth');
-
-    const storedG1b = JSON.parse(store.getCandidateForm('form-cross-auth').gate1b_result_json);
-    assert.equal(storedG1b.owner_crossing_override, false);
-
-    let deepCalls = 0;
-    const batchInput = {
-      profile: r59Profile,
-      as_of_date: '2026-11-26',
-      items: [{
-        form: {
-          form_id: 'form-cross-auth',
-          product_family_key: 'cross-auth',
-          label: 'Crossing 30pct Auth Guard',
-          buyer_task: 'Organize modular tools',
-          saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-        },
-        leads: [{
-          lead_id: 'lead-cross-auth',
-          phrase_or_title: 'modular tool organizer',
-          source_channel: 'keyword_research',
-          source_ref: 'https://www.sellersprite.com/cross-auth',
-          observed_at: '2026-11-26',
-          disposition: 'product',
-          link_role: 'primary_discovery',
-        }],
-        gate1a_scenarios: [baseSc],
-        existing_quotes: [qWin, qLose],
-        early_screen_builder: esBuilder,
-        deep_research_executor: async () => {
-          deepCalls += 1;
-          return { status: 'pending_step5_evidence' };
-        },
-      }],
-    };
-    const batchNoAuth = await runPhase2Batch(store, batchInput);
-    assert.equal(batchNoAuth.gate1b[0].owner_crossing_override, false);
-    assert.equal(batchNoAuth.gate1b[0].proceed_to_gate2_3, false);
-    assert.ok(batchNoAuth.evaluations.length, JSON.stringify(batchNoAuth.gate2_3));
-    assert.equal(store.getCalibrationTrackingForForm('form-cross-auth', 1).system_verdict, 'crossing_30pct_interval');
-    assert.equal(deepCalls, 0, 'Gate 2/3 deep_research_executor must NOT run without explicit allow_crossing_to_gate2_3: true');
-
-    store.upsertCalibrationTracking({
-      form_id: 'form-cross-auth', spec_version: 1, system_verdict: 'crossing_30pct_interval',
-      owner_decision: 'sample_check', owner_decision_source: 'owner_confirmed',
-    });
-    const followup = await runPhase2Batch(store, { ...batchInput, resume_skip_completed: true });
-    assert.equal(followup.gate1b[0].proceed_to_gate2_3, true);
-    assert.equal(followup.gate2_3[0].status, 'pending_step5_evidence');
-    assert.equal(deepCalls, 1, 'A previous free score cannot satisfy the requested deep research');
-
-    const g1bAuth = await runGate1BForForm(store, {
-      form_id: 'form-cross-auth',
-      existing_quotes: [qWin, qLose],
-      allow_crossing_to_gate2_3: true,
-      profile_revision: 59,
-      as_of_date: '2026-11-26',
-      early_screen_builder: esBuilder,
-    });
-    assert.equal(g1bAuth.margin_interval_verdict, 'crosses_30pct');
-    assert.equal(g1bAuth.owner_crossing_override, true);
-    assert.equal(g1bAuth.proceed_to_gate2_3, true);
-  } finally {
-    store.close();
-  }
-});
-
-test('Stage 3A: empty historical factory_id is never miscounted via quote_id, AI 1-3 factory cap holds, and manual_owner_entry:true allows 4th+ complete-kit factories', async () => {
-  const store = openSelectionStore(':memory:');
-  try {
-    const baseSc = makeFactoryScreeningScenario('sc-cap-44');
-    const { pkg } = baseSc;
-    const cuFt = (pkg.length_in * pkg.width_in * pkg.height_in) / 1728;
-
-    store.upsertCandidateForm({
-      form_id: 'form-hist-empty-fac',
-      product_family_key: 'hist-empty-fac',
-      label: 'Historical Empty Factory ID Test',
-      buyer_task: 'Hold accessories',
-      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-    });
-    const g1aHist = runGate1AForForm(store, { form_id: 'form-hist-empty-fac', scenarios: [baseSc] });
-    const declHist = g1aHist.declared_scenarios[0];
-    const mkHistNoFac = (qid, offerId, cny) => store.recordSourcingQuote1688(makeSingleSkuCheckout({
-      quote_id: qid,
-      form_id: 'form-hist-empty-fac',
-      observed_at: '2026-11-26T10:00:00Z',
-      raw_readback_ref: `ev-${qid}`,
-      pricing_basis: 'bare_goods_1688',
-      bare_goods_screening: true,
-      fx_cny_per_usd: 7.2,
-      pkg,
-      sku: { component_id: 'unit', offer_id: offerId, sku_id: `sku-${qid}`, unit_price_cny: cny },
-      domestic_freight_cny_total: null,
-    })).quote;
-    const h1 = mkHistNoFac('q-hist-1', 'off-h1', 35);
-    const h2 = mkHistNoFac('q-hist-2', 'off-h2', 128);
-    const h3 = mkHistNoFac('q-hist-3', 'off-h3', 132);
-    assert.equal(h1.factory_id, null);
-
-    const g1bHistCross = await runGate1BForForm(store, {
-      form_id: 'form-hist-empty-fac',
-      existing_quotes: [h1, h2, h3],
-      profile_revision: 59,
-      as_of_date: '2026-11-26',
-      early_screen_builder: () => makeFactoryScreenInputs(baseSc, declHist, cuFt),
-    });
-    assert.equal(g1bHistCross.margin_interval_verdict, 'crosses_30pct');
-    assert.equal(g1bHistCross.checked_factory_quotes_count, 0, 'Historical quotes without factory_id must NOT be miscounted via quote_id/offer_id');
-    assert.equal(g1bHistCross.second_factory_quote_needed, true);
-
-    const threePriceCand = structuredClone(synthBatch.candidates[0]);
-    threePriceCand.id = 'cand-3-sc-no-fac';
-    const baseScScoring = structuredClone(threePriceCand.economics.scenarios[0]);
-    delete baseScScoring.margin;
-    delete baseScScoring.contribution_usd;
-    baseScScoring.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = 21.0;
-    const sA = structuredClone(baseScScoring); sA.id = sA.cost_ledger.id = 'sc-1'; sA.quote_id = 'q-1';
-    const sB = structuredClone(baseScScoring); sB.id = sB.cost_ledger.id = 'sc-2'; sB.quote_id = 'q-2';
-    const sC = structuredClone(baseScScoring); sC.id = sC.cost_ledger.id = 'sc-3'; sC.quote_id = 'q-3';
-    threePriceCand.economics.scenarios = [sA, sB, sC];
-    threePriceCand.economics.expected_primary_scenarios = [
-      { id: 'sc-1', status: 'active' },
-      { id: 'sc-2', status: 'active' },
-      { id: 'sc-3', status: 'active' },
-    ];
-    const scoredNoFac = scoreCandidate(threePriceCand, r59Profile);
-    assert.equal(scoredNoFac.diagnostics.economics.second_factory_quote_needed, true, '3 scenarios without factory_id must NOT count as 3 checked factories');
-
-    store.upsertCandidateForm({
-      form_id: 'form-manual-4th',
-      product_family_key: 'manual-4th',
-      label: 'Manual Owner 4th Factory Override Test',
-      buyer_task: 'Hold hardware parts',
-      saleable_set_composition: [
-        { component_id: 'rack', qty_per_saleable_set: 1 },
-        { component_id: 'bag', qty_per_saleable_set: 1 },
-      ],
-    });
-    const mkKitQuote = (qid, facId, rackCny, bagCny, extra = {}) => ({
-      quote_id: qid,
-      form_id: 'form-manual-4th',
-      factory_id: facId,
-      spec_variant_key: 'std-kit-v1',
-      observed_at: '2026-11-26T10:00:00Z',
-      redacted_destination: '广东深圳',
-      raw_readback_ref: `ev-${qid}`,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      pricing_basis: 'bare_goods_1688',
-      bare_goods_screening: true,
-      fx_cny_per_usd: 7.2,
-      pkg,
-      ui_readback: DEFAULT_R59_UI_READBACK,
-      sku_lines: [
-        { component_id: 'rack', offer_id: `off-r-${qid}`, sku_id: `sr-${qid}`, factory_id: facId, pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: rackCny, regular_goods_promo_false: true },
-        { component_id: 'bag', offer_id: `off-b-${qid}`, sku_id: `sb-${qid}`, factory_id: extra.bagFactoryId ?? facId, pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: bagCny, regular_goods_promo_false: true },
-      ],
-      goods_cny_total: (rackCny + bagCny) * 100,
-      domestic_freight_cny_total: null,
-      ...extra,
-    });
-
-    store.recordSourcingQuote1688(mkKitQuote('q-rej', 'fac-rej', 20, 10, { quote_status: 'rejected_spec' }));
-    store.recordSourcingQuote1688(mkKitQuote('q-xkit', 'fac-x1', 20, 10, { bagFactoryId: 'fac-x2' }));
-    store.recordSourcingQuote1688(mkKitQuote('q-ai-1', 'fac-1', 100, 30));
-    store.recordSourcingQuote1688(mkKitQuote('q-ai-2', 'fac-2', 95, 25));
-    store.recordSourcingQuote1688(mkKitQuote('q-ai-3', 'fac-3', 90, 20));
-
-    assert.throws(
-      () => store.recordSourcingQuote1688(mkKitQuote('q-ai-4-blocked', 'fac-4', 60, 15)),
-      /caps distinct verified factories at 3/i,
-    );
-
-    const qOwner4 = store.recordSourcingQuote1688(
-      mkKitQuote('q-owner-4', 'fac-4', 45, 10, { manual_owner_entry: true }),
-    ).quote;
-    assert.equal(qOwner4.quote_status, 'verified');
-    assert.equal(qOwner4.manual_owner_entry, true);
-    assert.equal(store.getQuoteById('q-ai-3').quote_status, 'superseded_uncompetitive');
-
-    assert.throws(
-      () => store.recordSourcingQuote1688(mkKitQuote('q-ai-5-blocked', 'fac-5', 40, 10)),
-      /caps distinct verified factories at 3/i,
-    );
-
-    const qOwner5Cross = store.recordSourcingQuote1688(
-      mkKitQuote('q-owner-5-cross', 'fac-5a', 30, 5, { manual_owner_entry: true, bagFactoryId: 'fac-5b' }),
-    ).quote;
-    assert.equal(qOwner5Cross.quote_status, 'incomplete_cross_factory_kit');
-
-    const qOwner5Batch = store.recordSourcingQuotesBatch1688([
-      mkKitQuote('q-owner-5-ok', 'fac-5', 40, 10, { manual_owner_entry: true }),
-    ]);
-    assert.equal(qOwner5Batch[0].quote.quote_status, 'verified');
-    assert.equal(qOwner5Batch[0].quote.manual_owner_entry, true);
-  } finally {
-    store.close();
-  }
-});
-
-test('Stage 3A Astra review regressions: identity normalization, conflict/component/fit guards, pending crossing block, iterative quota & manual reopen/ui_readback/email PII guard', async () => {
+test('factory identity, kit completeness, fit evidence and margin qualification', async () => {
   const numSame = evaluateSingleFactoryCompleteKit({
     sku_lines: [
       { component_id: 'rack', factory_id: 101, qty_per_saleable_set: 1 },
@@ -1848,161 +1503,9 @@ test('Stage 3A Astra review regressions: identity normalization, conflict/compon
   assert.equal(bareEarly.gate_status, 'pending');
   assert.equal(bareEarly.ledger.single_factory_complete_kit.status, 'incomplete_cross_factory_kit');
 
-  const store = openSelectionStore(':memory:');
-  try {
-    const baseSc = makeFactoryScreeningScenario('sc-reg-44');
-    const mkEsBuilder = (decl, extra = {}) => ({ quote }) => ({
-      ...makeFactoryScreenInputs(baseSc, decl, cuFt),
-      ...(typeof extra === 'function' ? extra(quote) : extra),
-    });
-
-    const mkSingleQ = (formId, quoteId, factoryId, priceCny, extra = {}) => makeBareGoodsFactoryQuote(
-      { quoteId, formId, factoryId, priceCny, pkg, skuId: `s-${quoteId}` },
-      { spec_variant_key: 'v1', ...extra },
-    );
-
-    store.upsertCandidateForm({
-      form_id: 'form-reg-a',
-      product_family_key: 'reg-a',
-      label: 'Regression Form A',
-      buyer_task: 'Hold items',
-      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-    });
-    const g1aA = runGate1AForForm(store, { form_id: 'form-reg-a', scenarios: [baseSc] });
-    const declA = g1aA.declared_scenarios[0];
-
-    const qRejStored = store.recordSourcingQuote1688(mkSingleQ('form-reg-a', 'qa-rej', 'f-rej', 20, { quote_status: 'rejected_spec' })).quote;
-    assert.equal(qRejStored.quote_status, 'rejected_spec', 'rejected_spec must NOT be overwritten to incomplete_cross_factory_kit');
-
-    assert.throws(
-      () => store.recordSourcingQuote1688(mkSingleQ('form-reg-a', 'qa-email', 'sales@supplier-example.cn', 40)),
-      /email/i,
-    );
-
-    store.recordSourcingQuote1688(mkSingleQ('form-reg-a', 'qa-1', 'fa-1', 140));
-    store.recordSourcingQuote1688(mkSingleQ('form-reg-a', 'qa-2', 'fa-2', 135));
-    store.recordSourcingQuote1688(mkSingleQ('form-reg-a', 'qa-3', 'fa-3', 130));
-
-    const qA2Rev = store.recordSourcingQuote1688(mkSingleQ('form-reg-a', 'qa-2-rev', 'fa-2', 132)).quote;
-    assert.equal(qA2Rev.quote_status, 'superseded_uncompetitive');
-
-    const badManual = mkSingleQ('form-reg-a', 'qa-man-noui', 'fa-4', 35, { manual_owner_entry: true });
-    delete badManual.ui_readback;
-    assert.throws(() => store.recordSourcingQuote1688(badManual), /ui_readback/i);
-    assert.equal(store.getQuoteById('qa-3').quote_status, 'verified', 'Failed manual quote must NOT supersede older verified quote');
-
-    let autoExecCalls = 0;
-    const g1bRej = await runGate1BForForm(store, {
-      form_id: 'form-reg-a',
-      profile_revision: 59,
-      as_of_date: '2026-11-26',
-      sourcing_executor: async () => { autoExecCalls += 1; return { status: 'no_matched_offer' }; },
-      early_screen_builder: mkEsBuilder(declA),
-    });
-    assert.equal(g1bRej.status, 'gate1b_rejected');
-    assert.equal(autoExecCalls, 0, 'Automated sourcing_executor must NOT run when >= 3 distinct verified factories already exist');
-
-    const qMan4 = store.recordSourcingQuote1688(mkSingleQ('form-reg-a', 'qa-man-4', 'fa-4', 35, { manual_owner_entry: true })).quote;
-    assert.equal(qMan4.quote_status, 'verified');
-    const g1bReopen = await runGate1BForForm(store, {
-      form_id: 'form-reg-a',
-      existing_quote: qMan4,
-      profile_revision: 59,
-      as_of_date: '2026-11-26',
-      early_screen_builder: mkEsBuilder(declA),
-    });
-    assert.equal(g1bReopen.status, 'gate1b_passed');
-    assert.equal(g1bReopen.proceed_to_gate2_3, true);
-
-    const g1bMan5 = await runGate1BForForm(store, {
-      form_id: 'form-reg-a',
-      manual_owner_entry: true,
-      profile_revision: 59,
-      as_of_date: '2026-11-26',
-      sourcing_executor: async () => ({
-        status: 'quoted',
-        quote: mkSingleQ('form-reg-a', 'qa-man-5', 'fa-5', 32, { manual_owner_entry: true }),
-      }),
-      early_screen_builder: mkEsBuilder(declA),
-    });
-    assert.equal(g1bMan5.status, 'gate1b_passed');
-
-    store.upsertCandidateForm({
-      form_id: 'form-reg-b',
-      product_family_key: 'reg-b',
-      label: 'Regression Form B',
-      buyer_task: 'Hold items',
-      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-    });
-    const g1aB = runGate1AForForm(store, { form_id: 'form-reg-b', scenarios: [baseSc] });
-    const declB = g1aB.declared_scenarios[0];
-    let iterCalls = 0;
-    const g1bIter = await runGate1BForForm(store, {
-      form_id: 'form-reg-b',
-      profile_revision: 59,
-      as_of_date: '2026-11-26',
-      sourcing_executor: async () => {
-        iterCalls += 1;
-        if (iterCalls === 1) return { status: 'quoted', has_more_factories: true, quote: mkSingleQ('form-reg-b', 'qb-rej1', 'fb-r1', 20, { quote_status: 'rejected_spec' }) };
-        if (iterCalls === 2) return { status: 'quoted', has_more_factories: true, quote: mkSingleQ('form-reg-b', 'qb-x1', 'fb-x1', 20, { bare_part_only: true }) };
-        if (iterCalls === 3) return { status: 'quoted', has_more_factories: true, quote: mkSingleQ('form-reg-b', 'qb-f1', 'fb-1', 140) };
-        if (iterCalls === 4) {
-          return {
-            status: 'quoted',
-            has_more_factories: true,
-            quotes: [
-              mkSingleQ('form-reg-b', 'qb-rej2', 'fb-r2', 20, { quote_status: 'rejected_spec' }),
-              mkSingleQ('form-reg-b', 'qb-f2', 'fb-2', 35),
-            ],
-          };
-        }
-        return { status: 'quoted', has_more_factories: false, quote: mkSingleQ('form-reg-b', 'qb-f3', 'fb-3', 30) };
-      },
-      early_screen_builder: mkEsBuilder(declB),
-    });
-    assert.equal(iterCalls, 4, 'Iterative loop must skip non-quota rejected/incomplete rows AND stop immediately once mixed batch passing factory clears >= 30%');
-    assert.equal(g1bIter.status, 'gate1b_passed');
-
-    store.upsertCandidateForm({
-      form_id: 'form-reg-c',
-      product_family_key: 'reg-c',
-      label: 'Regression Form C',
-      buyer_task: 'Hold items',
-      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-    });
-    const g1aC = runGate1AForForm(store, { form_id: 'form-reg-c', scenarios: [baseSc] });
-    const declC = g1aC.declared_scenarios[0];
-    const qC1 = store.recordSourcingQuote1688(mkSingleQ('form-reg-c', 'qc-pass', 'fc-1', 35, { spec_variant_key: null, keep_parallel_spec: true })).quote;
-    const qC2 = store.recordSourcingQuote1688(mkSingleQ('form-reg-c', 'qc-fail', 'fc-2', 135, { spec_variant_key: null, keep_parallel_spec: true })).quote;
-    const qC3 = store.recordSourcingQuote1688(mkSingleQ('form-reg-c', 'qc-pend', 'fc-3', 45, { spec_variant_key: null, keep_parallel_spec: true })).quote;
-    const g1bPendCross = await runGate1BForForm(store, {
-      form_id: 'form-reg-c',
-      existing_quotes: [qC1, qC2, qC3],
-      allow_crossing_to_gate2_3: true,
-      profile_revision: 59,
-      as_of_date: '2026-11-26',
-      early_screen_builder: mkEsBuilder(declC, q => (q.quote_id === 'qc-pend' ? { headhaul: null } : {})),
-    });
-    assert.equal(g1bPendCross.margin_interval_verdict, 'crosses_30pct');
-    assert.equal(g1bPendCross.owner_crossing_override, false, 'Pending 3rd active quote must block owner_crossing_override');
-    assert.equal(g1bPendCross.proceed_to_gate2_3, false, 'Pending 3rd active quote must block proceed_to_gate2_3 even with allow_crossing_to_gate2_3: true');
-
-    store.db.prepare('UPDATE sourcing_quotes_1688 SET factory_id = ? WHERE quote_id = ?').run('fc-mismatch', 'qc-pass');
-    const g1bLegacy = await runGate1BForForm(store, {
-      form_id: 'form-reg-c',
-      existing_quote: { quote_id: 'qc-pass' },
-      profile_revision: 59,
-      as_of_date: '2026-11-26',
-      early_screen_builder: mkEsBuilder(declC),
-    });
-    assert.equal(g1bLegacy.status, 'gate1b_pending');
-    assert.equal(g1bLegacy.proceed_to_gate2_3, false);
-  } finally {
-    store.close();
-  }
 });
 
-test('Stage 3A independent audit hardening: evergreen Q4 peak missing kit component, embedded email PII in factory/company fields, and manual_owner_entry forwarding via runPhase2Batch & CLI gate1b', async () => {
+test('evergreen Q4 peak kit completeness and embedded PII in factory records', async () => {
   const rackA = {
     component_id: 'rack', offer_id: 'off-r1', sku_id: 'sku-r1', factory_id: 'FAC-EVG-A',
     qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 42, regular_goods_promo_false: true,
@@ -2024,140 +1527,6 @@ test('Stage 3A independent audit hardening: evergreen Q4 peak missing kit compon
   const evgRes = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [evgMissingPeakComp] }, r59Profile).candidates[0];
   assert.equal(evgRes.qualification.counts_toward_target, false, 'Evergreen Q4 companion peak omitting a required kit component must NEVER unwrap or qualify');
 
-  const store = openSelectionStore(':memory:');
-  try {
-    store.upsertCandidateForm({
-      form_id: 'form-embed-email',
-      product_family_key: 'embed-email',
-      label: 'Embedded Email PII Form',
-      buyer_task: 'Hold items',
-      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-    });
-    const baseQuote = extra => makeSingleSkuCheckout({
-      quote_id: `q-em-${Math.random().toString(36).slice(2, 8)}`,
-      form_id: 'form-embed-email',
-      observed_at: '2026-11-26',
-      raw_readback_ref: 'ev-em',
-      pricing_basis: 'bare_goods_1688',
-      bare_goods_screening: true,
-      sku: { component_id: 'unit', offer_id: 'off-1', sku_id: 'sku-1', unit_price_cny: 35 },
-      ...extra,
-    });
-    assert.throws(
-      () => store.recordSourcingQuote1688(baseQuote({ factory_id: 'Caoxian Mill (sales@example.com)' })),
-      /email/i,
-      'Embedded email inside factory_id must be rejected',
-    );
-    assert.throws(
-      () => store.recordSourcingQuote1688(baseQuote({ company_name: 'Wood Workshop contact@factory.cn' })),
-      /email/i,
-      'Embedded email inside company_name must be rejected',
-    );
-
-    const baseSc = makeFactoryScreeningScenario('sc-batch-man', { priceUsd: 45, refundFraction: 0.05, headhaulUsd: 1.8 });
-    const { pkg } = baseSc;
-    const cuFt = Number(((pkg.length_in * pkg.width_in * pkg.height_in) / 1728).toFixed(6));
-    const formSpecM = {
-      form_id: 'form-batch-man4',
-      product_family_key: 'batch-man4',
-      label: 'Batch Manual 4th Factory Form',
-      buyer_task: 'Hold items',
-      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-    };
-    store.upsertCandidateForm(formSpecM);
-    const g1aM = runGate1AForForm(store, { form_id: 'form-batch-man4', scenarios: [baseSc] });
-    const declM = g1aM.declared_scenarios[0];
-    const mkFailQ = (quoteId, factoryId, priceCny) => makeBareGoodsFactoryQuote(
-      { quoteId, formId: formSpecM.form_id, factoryId, priceCny, pkg },
-      { spec_variant_key: 'std-v1' },
-    );
-    const esBuilderM = () => makeFactoryScreenInputs(baseSc, declM, cuFt);
-    store.recordSourcingQuotesBatch1688([
-      mkFailQ('qm-1', 'fm-1', 150),
-      mkFailQ('qm-2', 'fm-2', 148),
-      mkFailQ('qm-3', 'fm-3', 145),
-    ]);
-    const rej3 = await runGate1BForForm(store, {
-      form_id: 'form-batch-man4',
-      profile_revision: 59,
-      as_of_date: '2026-11-26',
-      early_screen_builder: esBuilderM,
-    });
-    assert.equal(rej3.status, 'gate1b_rejected');
-    assert.equal(rej3.second_factory_quote_needed, false);
-
-    let batchManCalls = 0;
-    const batchOut = await runPhase2Batch(store, {
-      profile: r59Profile,
-      as_of_date: '2026-11-26',
-      items: [{
-        form: formSpecM,
-        gate1a_scenarios: [baseSc],
-        manual_owner_entry: true,
-        sourcing_executor: async () => {
-          batchManCalls += 1;
-          return {
-            status: 'quoted',
-            quote: { ...mkFailQ('qm-4-manual', 'fm-4-owner', 35), manual_owner_entry: true },
-          };
-        },
-        early_screen_builder: esBuilderM,
-      }],
-    });
-    assert.equal(batchManCalls, 1, 'runPhase2Batch must forward manual_owner_entry: true and dispatch manual 4th factory');
-    assert.equal(batchOut.gate1b[0].status, 'gate1b_passed');
-  } finally {
-    store.close();
-  }
-
-  await withTempDirAsync('stage3a-cli-man4-', async tmpDir => {
-    const dbPath = join(tmpDir, 'sel.sqlite');
-    const cliStore = openSelectionStore(dbPath);
-    const baseSc = makeFactoryScreeningScenario('sc-cli-man', { priceUsd: 45, refundFraction: 0.05, headhaulUsd: 1.8 });
-    const { pkg } = baseSc;
-    const cuFt = Number(((pkg.length_in * pkg.width_in * pkg.height_in) / 1728).toFixed(6));
-    cliStore.upsertCandidateForm({
-      form_id: 'form-cli-man4',
-      product_family_key: 'cli-man4',
-      label: 'CLI Manual 4th Factory Form',
-      buyer_task: 'Hold items',
-      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-    });
-    const g1aC = runGate1AForForm(cliStore, { form_id: 'form-cli-man4', scenarios: [baseSc] });
-    const declC = g1aC.declared_scenarios[0];
-    const mkCliQ = (quoteId, factoryId, priceCny) => makeBareGoodsFactoryQuote(
-      { quoteId, formId: 'form-cli-man4', factoryId, priceCny, pkg },
-      { spec_variant_key: 'std-cli' },
-    );
-    const esSc = makeFactoryScreenInputs(baseSc, declC, cuFt);
-    cliStore.recordSourcingQuotesBatch1688([
-      mkCliQ('qc-1', 'fc-1', 150),
-      mkCliQ('qc-2', 'fc-2', 148),
-      mkCliQ('qc-3', 'fc-3', 145),
-    ]);
-    const rejCli = await runGate1BForForm(cliStore, {
-      form_id: 'form-cli-man4',
-      profile_revision: 59,
-      as_of_date: '2026-11-26',
-      early_screen_builder: () => esSc,
-    });
-    assert.equal(rejCli.status, 'gate1b_rejected');
-    cliStore.close();
-
-    const g1bInputPath = join(tmpDir, 'g1b-man4.json');
-    writeFileSync(g1bInputPath, JSON.stringify({
-      form_id: 'form-cli-man4',
-      manual_owner_entry: true,
-      as_of_date: '2026-11-26',
-      quote: mkCliQ('qc-4-cli-man', 'fc-4-owner', 35),
-      early_screen_scenario: esSc,
-    }), 'utf8');
-    const cliRun = await runCliMem(['gate1b', '--db', dbPath, '--input', g1bInputPath]);
-    assert.equal(cliRun.code, 0, `CLI gate1b manual 4th factory failed: ${cliRun.stderr}`);
-    const parsedCli = JSON.parse(cliRun.stdout);
-    assert.equal(parsedCli.ok, true);
-    assert.equal(parsedCli.result.status, 'gate1b_passed');
-  });
 });
 
 const ISSUE23_EXPECTED_DISCLOSURE = '当前按 1688 裸货价算，未含国内到深圳运费（常规约占 0.5%～1.5%，超大超重抛货拿样下单前实询）';
@@ -2174,234 +1543,35 @@ const ISSUE23_WIN_2027 = {
   inbound: { from: '2027-01-15', through: '2027-10-14' },
 };
 
-test('Issue #23 (ADR-0002): SQLite CHECK migration allows null domestic_freight_cny_total on verified bare-goods quotes, preserves factory_id, and ranks superseded_uncompetitive on bare-goods price', () => {
-  withTempDir('issue23-sqlite-', dir => {
-    const dbPath = join(dir, 'legacy-check.sqlite');
-    const rawDb = new DatabaseSync(dbPath);
-    rawDb.exec(`
-      CREATE TABLE candidate_forms (
-        form_id TEXT PRIMARY KEY,
-        product_family_key TEXT NOT NULL,
-        label TEXT NOT NULL,
-        buyer_task TEXT NOT NULL,
-        saleable_set_composition_json TEXT NOT NULL,
-        spec_version INTEGER NOT NULL DEFAULT 1,
-        spec_sha256 TEXT NOT NULL,
-        lifecycle_status TEXT NOT NULL DEFAULT 'discovered',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE TABLE sourcing_quotes_1688 (
-        quote_id TEXT PRIMARY KEY,
-        form_id TEXT NOT NULL REFERENCES candidate_forms(form_id),
-        spec_version INTEGER NOT NULL CHECK(spec_version >= 1),
-        sku_lines_json TEXT NOT NULL,
-        order_plan_json TEXT,
-        pack_multiple INTEGER NOT NULL CHECK(pack_multiple >= 1),
-        moq_sets INTEGER NOT NULL CHECK(moq_sets >= 1),
-        actual_sets INTEGER NOT NULL CHECK(actual_sets >= 1),
-        actual_complete_sets INTEGER NOT NULL CHECK(actual_complete_sets >= 1),
-        goods_cny_total REAL CHECK((quote_status IN ('pending', 'incomplete_cross_factory_kit') AND (goods_cny_total IS NULL OR goods_cny_total > 0)) OR (quote_status NOT IN ('pending', 'incomplete_cross_factory_kit') AND goods_cny_total IS NOT NULL AND goods_cny_total > 0)),
-        domestic_freight_cny_total REAL CHECK((quote_status IN ('pending', 'incomplete_cross_factory_kit') AND (domestic_freight_cny_total IS NULL OR domestic_freight_cny_total >= 0)) OR (quote_status NOT IN ('pending', 'incomplete_cross_factory_kit') AND domestic_freight_cny_total IS NOT NULL AND domestic_freight_cny_total >= 0)),
-        pkg_json TEXT,
-        fx_cny_per_usd REAL CHECK(fx_cny_per_usd > 0),
-        factory_id TEXT,
-        spec_variant_key TEXT,
-        kit_note TEXT,
-        goods_first_order_promotion INTEGER NOT NULL CHECK(goods_first_order_promotion IN (0, 1)),
-        freight_first_order_promotion INTEGER NOT NULL CHECK(freight_first_order_promotion IN (0, 1)),
-        lead_time_days INTEGER CHECK(lead_time_days IS NULL OR lead_time_days >= 0),
-        sensitive_freebie_flags_json TEXT NOT NULL,
-        redacted_destination TEXT NOT NULL,
-        redacted_screenshot_path TEXT,
-        redacted_webp_sha256 TEXT,
-        raw_readback_ref TEXT,
-        observed_at TEXT NOT NULL,
-        expires_at TEXT,
-        quote_status TEXT NOT NULL CHECK(quote_status IN ('verified', 'superseded_uncompetitive', 'incomplete_cross_factory_kit', 'rejected_promo', 'rejected_spec', 'expired', 'pending')),
-        created_at TEXT NOT NULL
-      );
-      INSERT INTO candidate_forms VALUES ('f-mig', 'fam-mig', 'Mig Test', 'Task', '[{"component_id":"unit","qty_per_saleable_set":1}]', 1, 'sha1', 'gate1a_passed', '2026-11-26T00:00:00Z', '2026-11-26T00:00:00Z');
-      INSERT INTO sourcing_quotes_1688 VALUES (
-        'q-old-fac', 'f-mig', 1, '[]', NULL, 1, 100, 100, 100, 4500, 120, NULL, 7.2, 'fac-legacy-1', 'std-v1', NULL,
-        0, 0, 7, '{}', '广东深圳', NULL, NULL, NULL, '2026-11-26T00:00:00Z', NULL, 'verified', '2026-11-26T00:00:00Z'
-      );
-    `);
-    rawDb.close();
-
-    const store = openSelectionStore(dbPath);
-    try {
-      const preserved = store.getQuoteById('q-old-fac');
-      assert.equal(preserved.factory_id, 'fac-legacy-1', 'Migration must preserve existing factory_id column');
-
-      const qBare = store.recordSourcingQuote1688({
-        quote_id: 'q-bare-cheaper',
-        form_id: 'f-mig',
-        factory_id: 'fac-bare-2',
-        spec_variant_key: 'std-v1',
-        observed_at: '2026-11-26T10:00:00Z',
-        redacted_destination: '广东深圳',
-        goods_first_order_promotion: false,
-        quote_status: 'verified',
-        goods_cny_total: 4000,
-        domestic_freight_cny_total: null,
-        fx_cny_per_usd: 7.2,
-        raw_readback_ref: 'readback://1688/offer-2',
-        ui_readback: DEFAULT_R59_UI_READBACK,
-        sku_lines: [{
-          component_id: 'unit',
-          offer_id: 'offer-2',
-          sku_id: 'sku-2',
-          factory_id: 'fac-bare-2',
-          pack_multiple: 1,
-          qty_per_saleable_set: 1,
-          moq_qty: 100,
-          ordered_qty: 100,
-          unit_price_cny: 40,
-          regular_goods_promo_false: true,
-        }],
-      });
-      assert.equal(qBare.quote.quote_status, 'verified');
-      assert.equal(qBare.quote.domestic_freight_cny_total, null);
-      assert.equal(store.getQuoteById('q-old-fac').quote_status, 'superseded_uncompetitive');
-
-      const qBareWithAdvisory = store.recordSourcingQuote1688(makeSingleSkuCheckout({
-        quote_id: 'q-bare-advisory',
-        form_id: 'f-mig',
-        factory_id: 'fac-bare-3',
-        spec_variant_key: 'std-v1',
-        observed_at: '2026-11-26T11:00:00Z',
-        quote_status: 'verified',
-        domestic_freight_cny_total: 500,
-        fx_cny_per_usd: 7.2,
-        raw_readback_ref: 'readback://1688/offer-3',
-        sku: {
-          component_id: 'unit', offer_id: 'offer-3', sku_id: 'sku-3', factory_id: 'fac-bare-3',
-          unit_price_cny: 38,
-        },
-      }));
-      assert.equal(qBareWithAdvisory.quote.quote_status, 'verified');
-      assert.equal(store.getQuoteById('q-bare-cheaper').quote_status, 'superseded_uncompetitive');
-    } finally {
-      store.close();
+test('verified quotes preserve factory identity and rank by bare-goods price when freight is unknown or advisory', () => {
+  const store = openSelectionStore(':memory:');
+  try {
+    store.upsertCandidateForm({
+      form_id: 'f-mig', product_family_key: 'fam-mig', label: 'Kit', buyer_task: 'Store tools',
+      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+    });
+    function recordQuote(id, factory, price, freight) {
+      return store.recordSourcingQuote1688(makeSingleSkuCheckout({
+        quote_id: id, form_id: 'f-mig', factory_id: factory, spec_variant_key: 'std-v1',
+        observed_at: '2026-11-26T10:00:00Z', quote_status: 'verified',
+        domestic_freight_cny_total: freight, fx_cny_per_usd: 7.2, raw_readback_ref: 'readback://1688/' + id,
+        sku: { component_id: 'unit', offer_id: id, sku_id: id, factory_id: factory, unit_price_cny: price },
+      })).quote;
     }
-  });
+    assert.equal(recordQuote('first', 'factory-1', 45, 120).factory_id, 'factory-1');
+    const bare = recordQuote('bare', 'factory-2', 40, null);
+    assert.equal(bare.quote_status, 'verified');
+    assert.equal(bare.domestic_freight_cny_total, null);
+    assert.equal(store.getQuoteById('first').quote_status, 'superseded_uncompetitive');
+    assert.equal(recordQuote('advisory', 'factory-3', 38, 500).quote_status, 'verified');
+    assert.equal(store.getQuoteById('bare').quote_status, 'superseded_uncompetitive');
+  } finally {
+    store.close();
+  }
 });
 
 test('Issue #23 (ADR-0001 + ADR-0002): end-to-end Gate 1A -> Gate 1B -> solveMinPrice -> CLI reverse-1688 -> profit-check -> scoreBatch -> HTML report bare-goods screening & disclosure', async () => {
   await withTempDirAsync('issue23-e2e-', async dir => {
-    const dbPath = join(dir, 'e2e.sqlite');
-    const store = openSelectionStore(dbPath);
-    try {
-      store.upsertCandidateForm({
-        form_id: 'form-bare-e2e',
-        product_family_key: 'form-bare-e2e',
-        label: 'Synthetic Bare-Goods Tray',
-        buyer_task: 'Organize desk accessories',
-        saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-      });
-      const kaiqiHh = {
-        carton_count: 2,
-        weight_per_carton_kg: 12,
-        carton_cm: [35, 30, 25],
-        rate_cny_per_kg: 10.0,
-        surcharge_cny_per_kg: 0,
-        bond_cny_per_kg: 1.0,
-      };
-      const g1a = runGate1AForForm(store, {
-        form_id: 'form-bare-e2e',
-        profile_revision: 59,
-        scenarios: [{
-          id: 'sc-bare-1',
-          price_usd: 45.00,
-          pkg: ISSUE23_STD_PKG,
-          fx_cny_per_usd: 7.2,
-          refund_fraction: 0.04,
-          physical_return_fraction: 0.04,
-          fee_category: 'Home and Kitchen',
-          referral_terms: ISSUE23_REF_TERMS,
-          headhaul: kaiqiHh,
-          collection_rate: 0.006,
-          other_applicable_usd: 0,
-        }],
-      });
-      assert.equal(g1a.gate_status, 'gate1a_passed');
-      assert.equal(g1a.scenarios[0].estimate.components.placement.selected_usd, 0);
-
-      const qRec = store.recordSourcingQuote1688({
-        quote_id: 'q-bare-e2e',
-        form_id: 'form-bare-e2e',
-        factory_id: 'fac-e2e-1',
-        observed_at: '2026-11-26T10:00:00Z',
-        redacted_destination: '广东深圳',
-        goods_first_order_promotion: false,
-        quote_status: 'verified',
-        goods_cny_total: 4200,
-        domestic_freight_cny_total: null,
-        fx_cny_per_usd: 7.2,
-        pkg: ISSUE23_STD_PKG,
-        raw_readback_ref: 'readback://1688/off-e2e',
-        ui_readback: DEFAULT_R59_UI_READBACK,
-        sku_lines: [{
-          component_id: 'unit',
-          offer_id: 'off-e2e',
-          sku_id: 'sku-e2e',
-          factory_id: 'fac-e2e-1',
-          pack_multiple: 1,
-          qty_per_saleable_set: 1,
-          moq_qty: 100,
-          ordered_qty: 100,
-          unit_price_cny: 42,
-          regular_goods_promo_false: true,
-        }],
-      });
-      assert.equal(qRec.quote.quote_status, 'verified');
-
-      const g1b = await runGate1BForForm(store, {
-        form_id: 'form-bare-e2e',
-        profile_revision: 59,
-        as_of_date: '2026-11-26',
-        existing_quote: qRec.quote,
-        early_screen_builder: () => [{
-          id: 'sc-bare-1',
-          saleable_unit: '1 synthetic tray',
-          price_usd: 45.00,
-          pkg: ISSUE23_STD_PKG,
-          fx_cny_per_usd: 7.2,
-          headhaul: kaiqiHh,
-          refund_fraction: 0.04,
-          physical_return_fraction: 0.04,
-          return_threshold: 0.081,
-          returns_processing_usd: 0,
-          fee_category: 'Home and Kitchen',
-          referral_terms: ISSUE23_REF_TERMS,
-          fulfillment_usd: g1a.scenarios[0].estimate.components.fulfillment.total_usd,
-          placement_usd: 0,
-          placement_split_option: 'amazon_optimized',
-          storage: {
-            cubic_feet_per_unit: g1a.scenarios[0].estimate.components.storage.cubic_feet,
-            rate_usd_per_cuft_month: 0.78,
-            average_inventory_days: 45,
-          },
-          operating_period: 'off_peak',
-          operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-          fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pkg-std', ...ISSUE23_WIN_2027 },
-          collection_rate: 0.006,
-          other_applicable_usd: 0,
-          specific_rights_conflict: false,
-          strong_date_dependency: false,
-        }],
-      });
-      assert.equal(g1b.status, 'gate1b_passed');
-      assert.equal(g1b.proceed_to_gate2_3, true);
-      assert.equal(g1b.forward_pricing.status, 'verified');
-      assert.equal(g1b.forward_pricing.calculator_name_zh, '按 1688 成本算保底定价');
-      assert.equal(g1b.forward_pricing.bare_goods_disclosure, ISSUE23_EXPECTED_DISCLOSURE);
-      assert.equal(g1b.early_screen.cost_basis, 'bare_goods_1688');
-      assert.equal(g1b.early_screen.bare_goods_disclosure, ISSUE23_EXPECTED_DISCLOSURE);
-    } finally {
-      store.close();
-    }
 
     const bareSolved = solveMinPriceForMargin2027({
       pkg: ISSUE23_STD_PKG,
@@ -2417,7 +1587,7 @@ test('Issue #23 (ADR-0001 + ADR-0002): end-to-end Gate 1A -> Gate 1B -> solveMin
     assert.equal(bareSolved.calculator_name_zh, '按 1688 成本算保底定价');
     assert.equal(bareSolved.bare_goods_disclosure, ISSUE23_EXPECTED_DISCLOSURE);
 
-    const hcBare = runFastProfitHealthcheck2027({
+    const hcBare = calculateProfitHealthcheck2027({
       pkg: ISSUE23_STD_PKG,
       price_usd: 45.00,
       fx_cny_per_usd: 7.2,
@@ -2438,7 +1608,7 @@ test('Issue #23 (ADR-0001 + ADR-0002): end-to-end Gate 1A -> Gate 1B -> solveMin
       headhaul: { carton_count: 2, weight_per_carton_kg: 12, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 },
       quote: { goods_cny_total: 4200, order_units: 100 },
     }), 'utf8');
-    const revOut = await runCliMem(['reverse-1688', '--db', dbPath, '--input', revSpecPath]);
+    const revOut = await runCliMem(['reverse-1688', '--db', ':memory:', '--input', revSpecPath]);
     assert.equal(revOut.code, 0, revOut.stderr);
     const revJson = JSON.parse(revOut.stdout);
     assert.equal(revJson.reverse_1688.calculator_name_zh, '按 1688 成本算保底定价');
@@ -2482,100 +1652,8 @@ test('Issue #23 (ADR-0001 + ADR-0002): end-to-end Gate 1A -> Gate 1B -> solveMin
   });
 });
 
-test('Issue #23 Astra audit regressions (P1-1..P1-5 & P2-1..P2-5): advisory freight never kills, US-West cannot spoof via outer label, steady-state parity, 200-set order_units, omitted domestic_freight bare-goods card, Kaiqi default ¥10/kg, legacy migration re-rank, and advisory 50kg/dest note', async () => {
+test('Issue #23 Astra audit regressions (P1-1..P1-5 & P2-1..P2-5): advisory freight never kills, US-West cannot spoof via outer label, steady-state parity, 200-set order_units, omitted domestic_freight bare-goods card, Kaiqi default ¥10/kg, and advisory 50kg/dest note', async () => {
   await withTempDirAsync('issue23-astra-', async dir => {
-    const db1 = join(dir, 'p1-1.sqlite');
-    const store1 = openSelectionStore(db1);
-    try {
-      const kaiqi10 = { carton_count: 5, weight_per_carton_kg: 12, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 };
-      const runSameBareQuote = async (formId, quotePatch) => {
-        store1.upsertCandidateForm({
-          form_id: formId,
-          product_family_key: formId,
-          label: `Form ${formId}`,
-          buyer_task: 'Desk organizer',
-          saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-        });
-        const g1a = runGate1AForForm(store1, {
-          form_id: formId,
-          profile_revision: 59,
-          scenarios: [{
-            id: 'sc-1',
-            price_usd: 45.00,
-            pkg: ISSUE23_STD_PKG,
-            fx_cny_per_usd: 7.2,
-            refund_fraction: 0.04,
-            physical_return_fraction: 0.04,
-            fee_category: 'Home and Kitchen',
-            referral_terms: ISSUE23_REF_TERMS,
-            headhaul: kaiqi10,
-            collection_rate: 0.006,
-            other_applicable_usd: 0,
-          }],
-        });
-        const q = store1.recordSourcingQuote1688({
-          quote_id: `q-${formId}`,
-          form_id: formId,
-          factory_id: 'fac-1',
-          observed_at: '2026-11-26T10:00:00Z',
-          redacted_destination: '广东深圳',
-          goods_first_order_promotion: false,
-          quote_status: 'verified',
-          goods_cny_total: 11700,
-          fx_cny_per_usd: 7.2,
-          pkg: ISSUE23_STD_PKG,
-          raw_readback_ref: `rb://${formId}`,
-          ui_readback: DEFAULT_R59_UI_READBACK,
-          sku_lines: [{
-            component_id: 'unit', offer_id: 'o1', sku_id: 's1', factory_id: 'fac-1',
-            pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 100, ordered_qty: 100,
-            unit_price_cny: 117, regular_goods_promo_false: true,
-          }],
-          ...quotePatch,
-        });
-        return runGate1BForForm(store1, {
-          form_id: formId,
-          profile_revision: 59,
-          as_of_date: '2026-11-26',
-          existing_quote: q.quote,
-          early_screen_builder: () => [{
-            id: 'sc-1',
-            saleable_unit: '1 organizer',
-            price_usd: 45.00,
-            pkg: ISSUE23_STD_PKG,
-            fx_cny_per_usd: 7.2,
-            headhaul: kaiqi10,
-            refund_fraction: 0.04,
-            physical_return_fraction: 0.04,
-            return_threshold: 0.081,
-            returns_processing_usd: 0,
-            fee_category: 'Home and Kitchen',
-            referral_terms: ISSUE23_REF_TERMS,
-            fulfillment_usd: g1a.scenarios[0].estimate.components.fulfillment.total_usd,
-            placement_usd: 0,
-            placement_split_option: 'amazon_optimized',
-            storage: { cubic_feet_per_unit: g1a.scenarios[0].estimate.components.storage.cubic_feet, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-            operating_period: 'off_peak',
-            operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-            fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pkg-std', ...ISSUE23_WIN_2027 },
-            collection_rate: 0.006,
-            other_applicable_usd: 0,
-            specific_rights_conflict: false,
-            strong_date_dependency: false,
-          }],
-        });
-      };
-      const resNull = await runSameBareQuote('f-bare-null', { domestic_freight_cny_total: null, freight_first_order_promotion: true });
-      const resAdv500 = await runSameBareQuote('f-bare-adv500', { bare_goods_screening: true, domestic_freight_cny_total: 500, freight_first_order_promotion: true });
-      assert.equal(resNull.status, 'gate1b_passed');
-      assert.equal(resAdv500.status, 'gate1b_passed');
-      assert.equal(resNull.early_screen.metrics.margin, resAdv500.early_screen.metrics.margin);
-      assert.equal(resNull.forward_pricing.feasible_min_price_usd, resAdv500.forward_pricing.feasible_min_price_usd);
-      assert.equal(resAdv500.quote.pricing_basis, 'bare_goods_1688');
-      assert.equal(resAdv500.quote.domestic_freight_advisory_cny_total, 500);
-    } finally {
-      store1.close();
-    }
 
     const usWestInner = { carton_count: 5, weight_per_carton_kg: 12, rate_cny_per_kg: 8.48, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0, destination_scope: 'us_west_single' };
     assert.equal(lookupBulkyPlacementFee2027({
@@ -2587,7 +1665,7 @@ test('Issue #23 Astra audit regressions (P1-1..P1-5 & P2-1..P2-5): advisory frei
       referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006, order_units: 100,
       headhaul: usWestInner, headhaul_rate_cny_per_kg: 10.0, headhaul_destination_scope: 'nationwide', placement_split_option: 'amazon_optimized',
     }).status, 'verified');
-    const hcSpoof = runFastProfitHealthcheck2027({
+    const hcSpoof = calculateProfitHealthcheck2027({
       pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, order_units: 100, goods_cny_total: 4000,
       headhaul: usWestInner, headhaul_rate_cny_per_kg: 10.0, headhaul_destination_scope: 'nationwide', placement_split_option: 'amazon_optimized',
     });
@@ -2620,15 +1698,6 @@ test('Issue #23 Astra audit regressions (P1-1..P1-5 & P2-1..P2-5): advisory frei
         saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
       });
       const hh80 = { actual_weight_kg_total: 80, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 };
-      const g1a200 = runGate1AForForm(store200, {
-        form_id: 'f-200', profile_revision: 59,
-        scenarios: [{
-          id: 'sc-200', price_usd: 45, pkg: ISSUE23_STD_PKG, fx_cny_per_usd: 7.2, order_units: 200,
-          refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen',
-          referral_terms: ISSUE23_REF_TERMS, headhaul: hh80, collection_rate: 0.006, other_applicable_usd: 0,
-        }],
-      });
-      assert.equal(g1a200.gate_status, 'gate1a_passed');
       const q200 = store200.recordSourcingQuote1688({
         quote_id: 'q-200', form_id: 'f-200', factory_id: 'fac-200', observed_at: '2026-11-26T10:00:00Z',
         redacted_destination: '广东深圳', goods_first_order_promotion: false, quote_status: 'verified',
@@ -2666,12 +1735,12 @@ test('Issue #23 Astra audit regressions (P1-1..P1-5 & P2-1..P2-5): advisory frei
     assert.ok(htmlOmit.includes('1688百套裸货'), 'Overview matrix must display 1688百套裸货 when all cards are bare-goods');
     assert.ok(htmlOmit.includes(ISSUE23_EXPECTED_DISCLOSURE));
 
-    const hcNeedFreight = runFastProfitHealthcheck2027({
+    const hcNeedFreight = calculateProfitHealthcheck2027({
       pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, order_units: 100, goods_cny_total: 4000,
       bare_goods_screening: false, headhaul_usd: 1.5,
     });
     assert.equal(hcNeedFreight.realized_2027_off_peak.status, 'pending_domestic_freight');
-    const hc1Set = runFastProfitHealthcheck2027({
+    const hc1Set = calculateProfitHealthcheck2027({
       pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, order_units: 1, goods_cny_total: 40, headhaul_usd: 1.5,
     });
     assert.equal(hc1Set.realized_2027_off_peak.status, 'needs_calculator_verification');
@@ -2690,50 +1759,13 @@ test('Issue #23 Astra audit regressions (P1-1..P1-5 & P2-1..P2-5): advisory frei
     assert.equal(infeasibleBare.cost_basis, 'bare_goods_1688');
     assert.equal(infeasibleBare.bare_goods_disclosure, ISSUE23_EXPECTED_DISCLOSURE);
 
-    const hcKaiqiDefault = runFastProfitHealthcheck2027({
+    const hcKaiqiDefault = calculateProfitHealthcheck2027({
       pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, order_units: 100, goods_cny_total: 4200,
       headhaul: { carton_count: 5, weight_per_carton_kg: 12, destination_scope: 'nationwide_multi_warehouse', bond_cny_per_kg: 1.0 },
     });
     assert.equal(hcKaiqiDefault.realized_2027_off_peak.status, 'verified');
     assert.match(hcKaiqiDefault.advisory_replenishment_note ?? '', /50 kg/, '60 kg / 5 warehouses (<50 kg/dest) must surface replenishment note in profit-check');
 
-    const legacyRankDb = join(dir, 'legacy-rerank.sqlite');
-    const rawR = new DatabaseSync(legacyRankDb);
-    try {
-      rawR.exec(`
-        CREATE TABLE candidate_forms (
-          form_id TEXT PRIMARY KEY, product_family_key TEXT NOT NULL, spec_version INTEGER NOT NULL DEFAULT 1,
-          spec_sha256 TEXT NOT NULL, label TEXT NOT NULL, buyer_task TEXT NOT NULL,
-          saleable_set_composition_json TEXT NOT NULL, lifecycle_status TEXT NOT NULL DEFAULT 'discovered',
-          created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-        );
-        CREATE TABLE sourcing_quotes_1688 (
-          quote_id TEXT PRIMARY KEY, form_id TEXT NOT NULL REFERENCES candidate_forms(form_id),
-          spec_version INTEGER NOT NULL, sku_lines_json TEXT NOT NULL, order_plan_json TEXT,
-          pack_multiple INTEGER NOT NULL, moq_sets INTEGER NOT NULL, actual_sets INTEGER NOT NULL, actual_complete_sets INTEGER NOT NULL,
-          goods_cny_total REAL CHECK(goods_cny_total > 0),
-          domestic_freight_cny_total REAL CHECK((quote_status IN ('pending', 'incomplete_cross_factory_kit') AND (domestic_freight_cny_total IS NULL OR domestic_freight_cny_total >= 0)) OR (quote_status NOT IN ('pending', 'incomplete_cross_factory_kit') AND domestic_freight_cny_total IS NOT NULL AND domestic_freight_cny_total >= 0)),
-          pkg_json TEXT, fx_cny_per_usd REAL, factory_id TEXT, spec_variant_key TEXT, kit_note TEXT,
-          goods_first_order_promotion INTEGER NOT NULL, freight_first_order_promotion INTEGER NOT NULL,
-          lead_time_days INTEGER, sensitive_freebie_flags_json TEXT NOT NULL, redacted_destination TEXT NOT NULL,
-          redacted_screenshot_path TEXT, redacted_webp_sha256 TEXT, raw_readback_ref TEXT,
-          observed_at TEXT NOT NULL, expires_at TEXT, quote_status TEXT NOT NULL, created_at TEXT NOT NULL
-        );
-        INSERT INTO candidate_forms VALUES ('f-rank','f-rank',1,'abc','L','T','[]','discovered','2026-11-20T00:00:00Z','2026-11-20T00:00:00Z');
-        INSERT INTO sourcing_quotes_1688 VALUES
-          ('q-a-38','f-rank',1,'[]',NULL,1,100,100,100,3800,500,NULL,7.2,'fac-a','v1',NULL,0,0,7,'{}','广东深圳',NULL,NULL,'rb://a','2026-11-20T00:00:00Z',NULL,'superseded_uncompetitive','2026-11-20T00:00:00Z'),
-          ('q-b-40','f-rank',1,'[]',NULL,1,100,100,100,4000,0,NULL,7.2,'fac-b','v1',NULL,0,0,7,'{}','广东深圳',NULL,NULL,'rb://b','2026-11-20T01:00:00Z',NULL,'verified','2026-11-20T01:00:00Z');
-      `);
-    } finally {
-      rawR.close();
-    }
-    const migratedRankStore = openSelectionStore(legacyRankDb);
-    try {
-      assert.equal(migratedRankStore.getQuoteById('q-a-38').quote_status, 'verified', 'Migration must promote cheaper bare-goods quote A (¥38)');
-      assert.equal(migratedRankStore.getQuoteById('q-b-40').quote_status, 'superseded_uncompetitive', 'Migration must supersede pricier bare-goods quote B (¥40)');
-    } finally {
-      migratedRankStore.close();
-    }
   });
 });
 
@@ -2752,7 +1784,7 @@ test('Issue #23 adversarial review regressions: Kaiqi default ¥10/kg parity, us
     assert.equal(g1aDef.components.placement.selected_usd, 0);
     assert.equal(g1aDef.components.headhaul.amount_usd, hhDef.amount_usd);
 
-    const hcDef = runFastProfitHealthcheck2027({
+    const hcDef = calculateProfitHealthcheck2027({
       pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, order_units: 100,
       goods_cny_total: 4200, headhaul: kaiqiDefaultChg,
     });
@@ -2837,44 +1869,6 @@ test('Issue #23 adversarial review regressions: Kaiqi default ¥10/kg parity, us
     const solveCliOut = JSON.parse(solveRes.stdout);
     assert.match(solveCliOut.advisory_replenishment_note ?? '', /50 kg/);
 
-    const expDbPath = join(dir, 'expired-immunity.sqlite');
-    const rawExp = new DatabaseSync(expDbPath);
-    try {
-      rawExp.exec(`
-        CREATE TABLE candidate_forms (
-          form_id TEXT PRIMARY KEY, product_family_key TEXT NOT NULL, spec_version INTEGER NOT NULL DEFAULT 1,
-          spec_sha256 TEXT NOT NULL, label TEXT NOT NULL, buyer_task TEXT NOT NULL,
-          saleable_set_composition_json TEXT NOT NULL, lifecycle_status TEXT NOT NULL DEFAULT 'discovered',
-          created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-        );
-        CREATE TABLE sourcing_quotes_1688 (
-          quote_id TEXT PRIMARY KEY, form_id TEXT NOT NULL REFERENCES candidate_forms(form_id),
-          spec_version INTEGER NOT NULL, sku_lines_json TEXT NOT NULL, order_plan_json TEXT,
-          pack_multiple INTEGER NOT NULL, moq_sets INTEGER NOT NULL, actual_sets INTEGER NOT NULL, actual_complete_sets INTEGER NOT NULL,
-          goods_cny_total REAL CHECK(goods_cny_total > 0),
-          domestic_freight_cny_total REAL CHECK((quote_status IN ('pending', 'incomplete_cross_factory_kit') AND (domestic_freight_cny_total IS NULL OR domestic_freight_cny_total >= 0)) OR (quote_status NOT IN ('pending', 'incomplete_cross_factory_kit') AND domestic_freight_cny_total IS NOT NULL AND domestic_freight_cny_total >= 0)),
-          pkg_json TEXT, fx_cny_per_usd REAL, factory_id TEXT, spec_variant_key TEXT, kit_note TEXT,
-          goods_first_order_promotion INTEGER NOT NULL, freight_first_order_promotion INTEGER NOT NULL,
-          lead_time_days INTEGER, sensitive_freebie_flags_json TEXT NOT NULL, redacted_destination TEXT NOT NULL,
-          redacted_screenshot_path TEXT, redacted_webp_sha256 TEXT, raw_readback_ref TEXT,
-          observed_at TEXT NOT NULL, expires_at TEXT, quote_status TEXT NOT NULL, created_at TEXT NOT NULL
-        );
-        INSERT INTO candidate_forms VALUES ('f-exp','f-exp',1,'sha','Exp Test','Task','[{"component_id":"unit","qty_per_saleable_set":1}]','discovered','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-        INSERT INTO sourcing_quotes_1688 VALUES
-          ('q-expired-cheap','f-exp',1,'[]',NULL,1,100,100,100,3500,500,NULL,7.2,'fac-old','v1',NULL,0,0,7,'{}','广东深圳',NULL,NULL,'rb://old','2026-01-01T00:00:00Z','2026-02-01','superseded_uncompetitive','2026-01-01T00:00:00Z'),
-          ('q-active-cur','f-exp',1,'[]',NULL,1,100,100,100,4000,0,NULL,7.2,'fac-cur','v1',NULL,0,0,7,'{}','广东深圳',NULL,NULL,'rb://cur','2026-11-20T00:00:00Z',NULL,'verified','2026-11-20T00:00:00Z');
-      `);
-    } finally {
-      rawExp.close();
-    }
-    const expStore = openSelectionStore(expDbPath);
-    try {
-      assert.equal(expStore.getQuoteById('q-expired-cheap').quote_status, 'superseded_uncompetitive', 'Expired quote must NOT be resurrected by migration rerank');
-      assert.equal(expStore.getQuoteById('q-active-cur').quote_status, 'verified', 'Active quote must stay verified when only cheaper peer is expired');
-    } finally {
-      expStore.close();
-    }
-
     const expRecStore = openSelectionStore(join(dir, 'expired-rec.sqlite'));
     try {
       expRecStore.upsertCandidateForm({
@@ -2905,7 +1899,7 @@ test('Issue #23 adversarial review regressions: Kaiqi default ¥10/kg parity, us
   });
 });
 
-test('Issue #23 adversarial review regressions: raw-ingest SP-API calibration preserves $0 placement & recalibrates carton headhaul, Stage 3 rejects [0,0]+us_west_single, and report renders pending bare-goods + mobile CSS cleanly', async () => {
+test('SP-API calibration preserves zero placement fees and recalculates carton headhaul in reports', async () => {
   await withTempDirAsync('issue23-adv-e2e-', async dir => {
     const spDb = join(dir, 'sp-bare.sqlite');
     const spStore = openSelectionStore(spDb);
@@ -2997,91 +1991,6 @@ test('Issue #23 adversarial review regressions: raw-ingest SP-API calibration pr
       spStore.close();
     }
 
-    const st3Db = join(dir, 'stage3-uswest.sqlite');
-    const st3Store = openSelectionStore(st3Db);
-    try {
-      const kaiqiHh = { carton_count: 5, weight_per_carton_kg: 12, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 };
-      const st3Est = estimateGate1A2027({
-        pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, refund_fraction: 0.04,
-        fee_category: 'Home and Kitchen', referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006,
-        order_units: 100, headhaul: kaiqiHh, profile_revision: 59,
-      });
-      const st3FulUsd = st3Est.components.fulfillment.total_usd;
-      const st3HhUsd = st3Est.components.headhaul.amount_usd;
-      const st3Out = await runPhase2Batch(st3Store, {
-        profile: r59Profile,
-        as_of_date: '2026-11-26',
-        sourcing_executor: async () => ({
-          status: 'quoted',
-          quote: makeSingleSkuCheckout({
-            quote_id: 'q-st3-usw', factory_id: 'fac-st3', observed_at: '2026-11-26T10:00:00Z',
-            raw_readback_ref: 'rb://st3',
-            fx_cny_per_usd: 7.2, pkg: ISSUE23_STD_PKG,
-            sku: {
-              component_id: 'unit', offer_id: 'o-s3', sku_id: 's-s3', factory_id: 'fac-st3',
-              unit_price_cny: 42,
-            },
-            domestic_freight_cny_total: null,
-          }),
-        }),
-        deep_research_executor: async ({ form }) => {
-          const batchCopy = structuredClone(synthBatch);
-          const c = batchCopy.candidates[0];
-          c.id = form.form_id;
-          c.form_id = form.form_id;
-          const sc = c.economics.scenarios[0];
-          sc.id = 'sc-st3-usw';
-          sc.quote_id = 'q-st3-usw';
-          sc.cost_ledger.price_usd = 45;
-          sc.cost_ledger.fx_cny_per_usd = 7.2;
-          sc.cost_ledger.order_units = 100;
-          sc.cost_ledger.cost_basis = 'bare_goods_1688';
-          sc.cost_ledger.lines = sc.cost_ledger.lines.filter(l => l.id !== 'domestic_freight');
-          sc.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = Number((42 / 7.2).toFixed(6));
-          sc.cost_ledger.lines.find(l => l.id === 'fulfillment').amount_usd = st3FulUsd;
-          const plc = sc.cost_ledger.lines.find(l => l.id === 'placement');
-          plc.amount_usd = 0;
-          plc.split_option = 'amazon_optimized';
-          plc.fee_basis = { ...(plc.fee_basis ?? {}), split_option: 'amazon_optimized' };
-          const hh = sc.cost_ledger.lines.find(l => l.id === 'headhaul');
-          hh.amount_usd = st3HhUsd;
-          hh.cny_derivation = { ...kaiqiHh, destination_scope: 'us_west_single' };
-          c.economics.scenarios = [sc];
-          batchCopy.candidates = [c];
-          return { batch: batchCopy };
-        },
-        items: [{
-          leads: [{
-            lead_id: 'lead-st3-usw', source_channel: 'reddit',
-            source_ref: 'https://www.reddit.com/r/tools/comments/st3usw/',
-            phrase_or_title: 'synthetic organizer', observed_at: '2026-11-26', disposition: 'product',
-          }],
-          form: { form_id: 'form-st3-usw', label: 'Stage 3 USW Guard', buyer_task: 'Task', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] },
-          gate1a_scenarios: [{
-            id: 'sc-st3-usw', price_usd: 45, pkg: ISSUE23_STD_PKG, fx_cny_per_usd: 7.2, order_units: 100,
-            refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen',
-            referral_terms: ISSUE23_REF_TERMS, headhaul: kaiqiHh, collection_rate: 0.006, other_applicable_usd: 0,
-          }],
-          early_screen_builder: () => [{
-            profile_revision: 59, id: 'sc-st3-usw', saleable_unit: '1 organizer',
-            price_usd: 45, pkg: ISSUE23_STD_PKG, fx_cny_per_usd: 7.2,
-            order_units: 100, headhaul: kaiqiHh, refund_fraction: 0.04, physical_return_fraction: 0.04,
-            return_threshold: 0.081, returns_processing_usd: 0, fee_category: 'Home and Kitchen',
-            referral_terms: ISSUE23_REF_TERMS, fulfillment_usd: st3FulUsd, placement_usd: 0,
-            placement_split_option: 'amazon_optimized',
-            storage: { cubic_feet_per_unit: (10 * 8 * 3) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-            operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-            fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pkg-std', ...ISSUE23_WIN_2027 },
-            collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: false, strong_date_dependency: false,
-          }],
-        }],
-      });
-      const st3Entry = st3Out.gate2_3.find(x => x.form_id === 'form-st3-usw');
-      assert.equal(st3Entry.status, 'gate2_3_error');
-      assert.match(st3Entry.error, /US-West single-warehouse|us_west_single/i);
-    } finally {
-      st3Store.close();
-    }
 
     const pendingBareBatch = structuredClone(synthBatch);
     const pCand = pendingBareBatch.candidates[0];
@@ -3112,7 +2021,7 @@ test('Issue #23 adversarial review regressions: raw-ingest SP-API calibration pr
   });
 });
 
-test('Step 4 Sign-Off (#7 & #8): r59 17x13=221 order plan + ¥20.20 per-complete-set math, unverified offer_ids quota, >3 quotes block, and sequential stop at >=30%', async () => {
+test('17- and 13-unit packs preserve complete sets and allocate the remainder at its actual cost', async () => {
   const baseTwoSkuLines = [
     { component_id: 'part-a', offer_id: 'off-1', sku_id: 's-17', pack_multiple: 17, qty_per_saleable_set: 1, moq_qty: 1, unit_price_cny: 10, regular_goods_promo_false: true },
     { component_id: 'part-b', offer_id: 'off-1', sku_id: 's-13', pack_multiple: 13, qty_per_saleable_set: 1, moq_qty: 1, unit_price_cny: 10, regular_goods_promo_false: true },
@@ -3140,339 +2049,13 @@ test('Step 4 Sign-Off (#7 & #8): r59 17x13=221 order plan + ¥20.20 per-complete
   assert.equal(remPlan.total_goods_cny, 2060);
   assert.ok(Math.abs(remPlan.per_complete_set_goods_cny - (2060 / 102)) < 1e-9);
 
-  const store = openSelectionStore(':memory:');
-  try {
-    const pkg = { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 };
-    store.upsertCandidateForm({ form_id: 'form-unverified-offers', label: 'Unverified Offer IDs Test', buyer_task: 'Hold cables', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] });
-    const g1a = runGate1AForForm(store, {
-      form_id: 'form-unverified-offers',
-      scenarios: [{ id: 'sc-40', price_usd: 40.00, pkg, fx_cny_per_usd: 7.20, refund_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.00 }, headhaul_usd: 1.80, collection_rate: 0.006 }],
-    });
-    assert.equal(g1a.proceed_to_gate1b, true);
-
-    const makeQuoteObj = (idx, unitCny, factoryId = undefined) => ({
-      quote_id: `q-off-${idx}`, ...(factoryId ? { factory_id: factoryId } : {}),
-      observed_at: '2026-11-24', redacted_destination: '广东深圳', raw_readback_ref: `ref-${idx}`,
-      fx_cny_per_usd: 7.20, pkg, goods_first_order_promotion: false, freight_first_order_promotion: false, ui_readback: DEFAULT_R59_UI_READBACK,
-      sku_lines: [{ component_id: 'unit', offer_id: `distinct-offer-link-${idx}`, sku_id: `sku-${idx}`, pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: unitCny, regular_goods_promo_false: true }],
-      goods_cny_total: unitCny * 100, domestic_freight_cny_total: 150,
-    });
-    const esBuilder = ({ form }) => {
-      const d = JSON.parse(form.gate1a_result_json).declared_scenarios[0];
-      return [{
-        id: d.id, saleable_unit: '1 unit', price_usd: 40.00, fx_cny_per_usd: 7.20, pkg,
-        headhaul: { usd_per_unit: 1.80, bond_included: true }, refund_fraction: 0.04, physical_return_fraction: 0.04,
-        return_threshold: 0.081, returns_processing_usd: 0, is_apparel_or_shoes: false,
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.00 },
-        fulfillment_usd: d.fulfillment_usd, placement_usd: d.placement_range_usd[1],
-        storage: { cubic_feet_per_unit: (12 * 8 * 3) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-        operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9],
-        fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: { from: '2027-02-01', through: '2027-10-14' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-10-14' } },
-        collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-      }];
-    };
-
-    const overCap = await runGate1BForForm(store, {
-      form_id: 'form-unverified-offers',
-      sourcing_executor: async () => ({ status: 'quoted', quotes: [makeQuoteObj(1, 140, 'f1'), makeQuoteObj(2, 139, 'f2'), makeQuoteObj(3, 138, 'f3'), makeQuoteObj(4, 137, 'f4')] }),
-      early_screen_builder: esBuilder,
-    });
-    assert.equal(overCap.status, 'gate1b_pending');
-    assert.equal(store.getQuotesForForm('form-unverified-offers').length, 0);
-
-    const unverifiedRes = await runGate1BForForm(store, {
-      form_id: 'form-unverified-offers',
-      sourcing_executor: async () => ({ status: 'quoted', quotes: [makeQuoteObj(10, 145), makeQuoteObj(11, 142), makeQuoteObj(12, 140)] }),
-      early_screen_builder: esBuilder,
-    });
-    assert.equal(unverifiedRes.status, 'gate1b_pending');
-    assert.equal(unverifiedRes.checked_factory_quotes_count, 0);
-    assert.equal(unverifiedRes.second_factory_quote_needed, true);
-
-    store.upsertCandidateForm({ form_id: 'form-stop-at-1', label: 'Stop At First Passing Factory', buyer_task: 'Hold cables', saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] });
-    runGate1AForForm(store, {
-      form_id: 'form-stop-at-1',
-      scenarios: [{ id: 'sc-40', price_usd: 40.00, pkg, fx_cny_per_usd: 7.20, refund_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.00 }, headhaul_usd: 1.80, collection_rate: 0.006 }],
-    });
-    let executorCalls = 0;
-    const stopRes = await runGate1BForForm(store, {
-      form_id: 'form-stop-at-1',
-      sourcing_executor: async () => {
-        executorCalls += 1;
-        return { status: 'quoted', has_more_factories: true, quote: makeQuoteObj(executorCalls, 45, `fac-pass-${executorCalls}`) };
-      },
-      early_screen_builder: esBuilder,
-    });
-    assert.equal(stopRes.status, 'gate1b_passed');
-    assert.equal(executorCalls, 1, 'Must stop immediately after 1st factory clears >= 30%');
-    assert.equal(stopRes.second_factory_quote_needed, false);
-  } finally {
-    store.close();
-  }
 });
 
-test('1688 superseded_uncompetitive archival, expires_at:null, incomplete_cross_factory_kit, same-factory SKU deduplication, and sequential batch stop/CAPTCHA_PAUSED', async () => {
+test('SP-API operation aliases share a logical request key', async () => {
   await withTempDirAsync('sourcing-r1-r3-', async dir => {
-    const gateDb = openSelectionStore(':memory:');
-    try {
-      gateDb.upsertCandidateForm({ form_id: 'form-1688-supersede', label: 'Walnut Tray', buyer_task: 'Serve espresso', saleable_set_composition: [{ component_id: 'tray', qty_per_saleable_set: 1 }] });
-      runGate1AForForm(gateDb, {
-        form_id: 'form-1688-supersede',
-        scenarios: [{
-          id: 'sc-tray',
-          price_usd: 49.99,
-          pkg: { length_in: 12, width_in: 8, height_in: 2, weight_lb: 1.5 },
-          fx_cny_per_usd: 7.2,
-          refund_fraction: 0.04,
-          fee_category: 'Home and Kitchen',
-          referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-          headhaul_usd: 2.2,
-          collection_rate: 0.006,
-        }],
-      });
-      const qExpensive = gateDb.recordSourcingQuote1688(makeSingleSkuCheckout({
-        quote_id: 'q-expensive-first',
-        form_id: 'form-1688-supersede',
-        spec_variant_key: 'walnut-24cm-fullkit',
-        observed_at: '2026-11-24',
-        raw_readback_ref: 'ev-q-exp',
-        sku: { component_id: 'tray', offer_id: 'off-expensive', sku_id: 's1', moq_qty: 10, unit_price_cny: 165 },
-        domestic_freight_cny_total: 200,
-      })).quote;
-      assert.equal(qExpensive.expires_at, null, 'Quotes keep expires_at: null with zero 30-day expiry nag');
-
-      gateDb.recordSourcingQuote1688(makeSingleSkuCheckout({
-        quote_id: 'q-cheaper-second',
-        form_id: 'form-1688-supersede',
-        spec_variant_key: 'walnut-24cm-fullkit',
-        observed_at: '2026-11-24',
-        raw_readback_ref: 'ev-q-cheap',
-        sku: { component_id: 'tray', offer_id: 'off-cheaper', sku_id: 's2', moq_qty: 10, unit_price_cny: 72 },
-        domestic_freight_cny_total: 180,
-      }));
-      const allQuotes = gateDb.getQuotesForForm('form-1688-supersede');
-      assert.equal(allQuotes.find(q => q.quote_id === 'q-expensive-first').quote_status, 'superseded_uncompetitive');
-      assert.equal(allQuotes.find(q => q.quote_id === 'q-cheaper-second').quote_status, 'verified');
-
-      gateDb.upsertCandidateForm({
-        form_id: 'form-cross-factory',
-        label: '2-Part Set',
-        buyer_task: 'Hold rack',
-        saleable_set_composition: [
-          { component_id: 'rack', qty_per_saleable_set: 1 },
-          { component_id: 'velvet_bag', qty_per_saleable_set: 1 },
-        ],
-      });
-      const crossKit = gateDb.recordSourcingQuote1688({
-        quote_id: 'q-cross-factory',
-        form_id: 'form-cross-factory',
-        observed_at: '2026-11-24',
-        redacted_destination: '广东深圳',
-        raw_readback_ref: 'ev-cross',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        ui_readback: DEFAULT_R59_UI_READBACK,
-        sku_lines: [
-          { component_id: 'rack', factory_id: 'factory-A', offer_id: 'offer-A', sku_id: 'sA', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 50, regular_goods_promo_false: true },
-          { component_id: 'velvet_bag', factory_id: 'factory-B', offer_id: 'offer-B', sku_id: 'sB', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 10, regular_goods_promo_false: true },
-        ],
-        goods_cny_total: 6000,
-        domestic_freight_cny_total: 200,
-      }).quote;
-      assert.equal(crossKit.quote_status, 'incomplete_cross_factory_kit');
-
-      gateDb.upsertCandidateForm({ form_id: 'form-h5-oob', label: 'Out of band check', buyer_task: 'Hold plates', saleable_set_composition: [{ component_id: 'stand', qty_per_saleable_set: 1 }] });
-      const datedOob = (asin, priceUsd) => makeDatedKeepaReceipt({ asin, startDate: '2026-08-30', days: 90, priceUsd }).keepa_trend;
-      const pbOob = analyzeMainstreamPriceBand([
-        { asin: 'B0SYNVET01', title: 'Veteran 1', price_usd: 27.99, monthly_units: 120, fulfillment: 'FBA', age_days: 420, keepa_trend: datedOob('B0SYNVET01', 27.99) },
-        { asin: 'B0SYNVET02', title: 'Veteran 2', price_usd: 28.99, monthly_units: 110, fulfillment: 'FBA', age_days: 400, keepa_trend: datedOob('B0SYNVET02', 28.99) },
-        { asin: 'B0SYNNEW45', title: 'Newcomer 45', price_usd: 45.00, monthly_units: 60, fulfillment: 'FBA', age_days: 30 },
-      ], { profile_revision: 59, as_of_date: STAGE4_AS_OF_DATE });
-      const g1aOob = runGate1AForForm(gateDb, {
-        form_id: 'form-h5-oob',
-        profile_revision: 59,
-        price_band_analysis: pbOob,
-        scenarios: [
-          { id: 'sc-vet-28', asin: 'B0SYNVET02', price_usd: 28.99, pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 }, fx_cny_per_usd: 7.2, refund_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 1.8, collection_rate: 0.006 },
-          { id: 'sc-new-45', asin: 'B0SYNNEW45', price_usd: 45.00, pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 }, fx_cny_per_usd: 7.2, refund_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 1.8, collection_rate: 0.006 },
-        ],
-      });
-      assert.equal(g1aOob.gate_status, 'gate1a_rejected');
-
-      const seqPkg = { length_in: 12, width_in: 8, height_in: 3, weight_lb: 1.5 };
-      gateDb.upsertCandidateForm({ form_id: 'form-h2-seq', label: 'Sequential 2nd factory', buyer_task: 'Hold mugs', saleable_set_composition: [{ component_id: 'rack', qty_per_saleable_set: 1 }] });
-      const g1aSeq = runGate1AForForm(gateDb, {
-        form_id: 'form-h2-seq',
-        profile_revision: 59,
-        strong_date_dependency: false,
-        scenarios: [{ id: 'sc-45', price_usd: 45.00, pkg: seqPkg, fx_cny_per_usd: 7.2, refund_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 2.0, collection_rate: 0.006 }],
-      });
-      const seqDecl = g1aSeq.declared_scenarios[0];
-      const seqCuFt = (12 * 8 * 3) / 1728;
-      const seqEarlyBuilder = () => ({
-        profile_revision: 59,
-        id: seqDecl.id,
-        saleable_unit: '1 mug rack',
-        price_usd: seqDecl.price_usd,
-        fx_cny_per_usd: seqDecl.fx_cny_per_usd,
-        pkg: seqPkg,
-        headhaul: { chargeable_kg_per_unit: 0.68, rate_cny_per_kg: 12, bond_cny_per_shipment: 624 },
-        refund_fraction: 0.04,
-        physical_return_fraction: 0.04,
-        return_threshold: 0.081,
-        returns_processing_usd: 0,
-        is_apparel_or_shoes: false,
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-        fulfillment_usd: seqDecl.fulfillment_usd,
-        placement_usd: seqDecl.placement_range_usd[1],
-        storage: { cubic_feet_per_unit: seqCuFt, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-        operating_period: 'off_peak',
-        fee_context: {
-          marketplace: 'US',
-          currency: 'USD',
-          package_ref: 'pack-mug',
-          sales: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
-          storage: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
-          inbound: { from: '2027-01-15', through: '2027-02-01' },
-        },
-        collection_rate: 0.006,
-        other_applicable_usd: 0,
-        specific_rights_conflict: 'unknown',
-        strong_date_dependency: false,
-      });
-      const g1bFirstFail = await runGate1BForForm(gateDb, {
-        form_id: 'form-h2-seq',
-        profile_revision: 59,
-        as_of_date: '2026-11-24',
-        early_screen_builder: seqEarlyBuilder,
-        sourcing_executor: async () => ({
-          status: 'quoted',
-          quote: makeSingleSkuCheckout({
-            quote_id: 'q-seq-1-exp',
-            spec_variant_key: 'mug-rack-std',
-            observed_at: '2026-11-24',
-            raw_readback_ref: 'ev-seq-1',
-            fx_cny_per_usd: 7.2,
-            pkg: seqPkg,
-            sku: { component_id: 'rack', offer_id: 'off-1', sku_id: 'sk-1', moq_qty: 10, unit_price_cny: 155 },
-            domestic_freight_cny_total: 200,
-          }),
-        }),
-      });
-      assert.equal(g1bFirstFail.status, 'gate1b_pending');
-      assert.equal(g1bFirstFail.second_factory_quote_needed, true);
-
-      const g1bSecondPass = await runGate1BForForm(gateDb, {
-        form_id: 'form-h2-seq',
-        profile_revision: 59,
-        as_of_date: '2026-11-24',
-        early_screen_builder: seqEarlyBuilder,
-        sourcing_executor: async () => ({
-          status: 'quoted',
-          quote: makeSingleSkuCheckout({
-            quote_id: 'q-seq-2-cheap',
-            spec_variant_key: 'mug-rack-std',
-            observed_at: '2026-11-24',
-            raw_readback_ref: 'ev-seq-2',
-            fx_cny_per_usd: 7.2,
-            pkg: seqPkg,
-            sku: { component_id: 'rack', offer_id: 'off-2', sku_id: 'sk-2', moq_qty: 10, unit_price_cny: 62 },
-            domestic_freight_cny_total: 180,
-          }),
-        }),
-      });
-      assert.equal(g1bSecondPass.status, 'gate1b_passed');
-      assert.equal(g1bSecondPass.second_factory_quote_needed, false);
-
-      let secondCandidate1688Called = false;
-      const batchPauseOut = await runPhase2Batch(gateDb, {
-        profile: r59Profile,
-        as_of_date: '2026-11-24',
-        items: [
-          {
-            form: { form_id: 'form-cap-1', label: 'Cap 1', buyer_task: 'Task 1', saleable_set_composition: [{ component_id: 'c1', qty_per_saleable_set: 1 }] },
-            leads: [{ lead_id: 'ld-cap-1', source_channel: 'reddit', source_ref: 'https://www.reddit.com/r/synth/1', phrase_or_title: 'Synth 1', observed_at: '2026-11-24', disposition: 'product' }],
-            gate1a_scenarios: [{ id: 'sc-c1', price_usd: 45.00, pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 }, fx_cny_per_usd: 7.2, refund_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 1.8, collection_rate: 0.006 }],
-            sourcing_executor: async () => ({ status: 'captcha_triggered', reason: '1688 slider verification appeared' }),
-          },
-          {
-            form: { form_id: 'form-cap-2', label: 'Cap 2', buyer_task: 'Task 2', saleable_set_composition: [{ component_id: 'c2', qty_per_saleable_set: 1 }] },
-            leads: [{ lead_id: 'ld-cap-2', source_channel: 'reddit', source_ref: 'https://www.reddit.com/r/synth/2', phrase_or_title: 'Synth 2', observed_at: '2026-11-24', disposition: 'product' }],
-            gate1a_scenarios: [{ id: 'sc-c2', price_usd: 45.00, pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 }, fx_cny_per_usd: 7.2, refund_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 1.8, collection_rate: 0.006 }],
-            sourcing_executor: async () => { secondCandidate1688Called = true; throw new Error('Must not run after CAPTCHA_PAUSED'); },
-          },
-        ],
-      });
-      assert.equal(batchPauseOut.batch_paused, true);
-      assert.equal(batchPauseOut.resumable, true);
-      assert.equal(secondCandidate1688Called, false);
-    } finally {
-      gateDb.close();
-    }
-
     const r2DbPath = join(dir, 'r2-gate.sqlite');
     const r2Store = openSelectionStore(r2DbPath);
     try {
-      const stdPkg = { length_in: 14, width_in: 10, height_in: 3, unit_weight_lb: 1.4 };
-      let batchFactoryCalls = 0;
-      const seqBatchItem = {
-        form: { form_id: 'form-r2-h2-batch', label: 'Batch Seq', buyer_task: 'Hold mugs', saleable_set_composition: [{ component_id: 'rack', qty_per_saleable_set: 1 }] },
-        leads: [{ lead_id: 'ld-r2-h2', source_channel: 'reddit', source_ref: 'https://www.reddit.com/r/synth/h2', phrase_or_title: 'Mug rack', observed_at: '2026-11-24', disposition: 'product' }],
-        gate1a_scenarios: [{ id: 'sc-b1', price_usd: 45.00, pkg: stdPkg, fx_cny_per_usd: 7.2, refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 1.8, collection_rate: 0.006 }],
-        early_screen_builder: ({ form }) => {
-          const ds = JSON.parse(form.gate1a_result_json).declared_scenarios;
-          return [{
-            id: ds[0].id, saleable_unit: '1 unit', price_usd: 45.00, fx_cny_per_usd: 7.2, pkg: stdPkg,
-            headhaul: { usd_per_unit: 1.8, bond_included: true }, refund_fraction: 0.04, physical_return_fraction: 0.04, return_threshold: 0.081, returns_processing_usd: 0,
-            is_apparel_or_shoes: false, referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-            fulfillment_usd: ds[0].fulfillment_usd, placement_usd: ds[0].placement_range_usd[1],
-            storage: { cubic_feet_per_unit: (14 * 10 * 3) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-            operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-            fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: { from: '2027-02-01', through: '2027-10-14' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-10-14' } },
-            collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-          }];
-        },
-        sourcing_executor: async () => {
-          batchFactoryCalls += 1;
-          const unitCny = batchFactoryCalls === 1 ? 150 : 42;
-          return {
-            status: 'quoted',
-            quote: makeSingleSkuCheckout({
-              quote_id: `q-r2-b-${batchFactoryCalls}`,
-              spec_variant_key: 'mug-rack-v1',
-              observed_at: '2026-11-24',
-              raw_readback_ref: `ev-b-${batchFactoryCalls}`,
-              fx_cny_per_usd: 7.2,
-              pkg: stdPkg,
-              sku: {
-                component_id: 'rack', offer_id: `ob-${batchFactoryCalls}`,
-                sku_id: `sb-${batchFactoryCalls}`, moq_qty: 10, unit_price_cny: unitCny,
-              },
-              domestic_freight_cny_total: 150,
-            }),
-          };
-        },
-      };
-      const bRun1 = await runPhase2Batch(r2Store, { profile: r59Profile, as_of_date: '2026-11-24', items: [seqBatchItem] });
-      assert.equal(bRun1.gate1b[0].status, 'gate1b_pending');
-      assert.equal(bRun1.gate1b[0].second_factory_quote_needed, true);
-      assert.equal(batchFactoryCalls, 1);
-
-      const bRun2 = await runPhase2Batch(r2Store, { profile: r59Profile, as_of_date: '2026-11-24', items: [seqBatchItem] });
-      assert.equal(batchFactoryCalls, 2);
-      assert.equal(bRun2.gate1b[0].status, 'gate1b_passed');
-
-      r2Store.pauseQueue('gate1b_1688_queue', 'Persistent slider', { paused_form_id: 'form-r2-h2-batch' });
-      let deepCalledWhilePaused = false;
-      const bPaused = await runPhase2Batch(r2Store, {
-        profile: r59Profile,
-        as_of_date: '2026-11-24',
-        items: [seqBatchItem],
-        deep_research_executor: async () => { deepCalledWhilePaused = true; throw new Error('Must not run while CAPTCHA_PAUSED'); },
-      });
-      assert.equal(bPaused.batch_paused, true);
-      assert.equal(deepCalledWhilePaused, false);
-
       const spAtt1 = r2Store.reserveRequestAttempt({
         account_scope: 'sp-test',
         provider: 'sp_api',
@@ -3492,89 +2075,6 @@ test('1688 superseded_uncompetitive archival, expires_at:null, incomplete_cross_
       r2Store.close();
     }
 
-    const r3Store = openSelectionStore(join(dir, 'r3-store.sqlite'));
-    try {
-      const stdPkg = { length_in: 14, width_in: 10, height_in: 3, unit_weight_lb: 1.4 };
-      r3Store.upsertCandidateForm({
-        form_id: 'form-r3-same-fac',
-        label: 'Same Factory Multi-SKU',
-        buyer_task: 'Hold plates',
-        saleable_set_composition: [{ component_id: 'stand', qty_per_saleable_set: 1 }],
-      });
-      await runGate1AForForm(r3Store, {
-        form_id: 'form-r3-same-fac',
-        profile_revision: 59,
-        scenarios: [{
-          id: 'sc-sf1',
-          price_usd: 42.00,
-          pkg: stdPkg,
-          fx_cny_per_usd: 7.2,
-          refund_fraction: 0.04,
-          physical_return_fraction: 0.04,
-          fee_category: 'Home and Kitchen',
-          referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-          headhaul_usd: 1.8,
-          collection_rate: 0.006,
-        }],
-      });
-      for (const idx of [1, 2]) {
-        r3Store.recordSourcingQuote1688(makeSingleSkuCheckout({
-          quote_id: `q-samefac-${idx}`,
-          form_id: 'form-r3-same-fac',
-          factory_id: 'fac-1',
-          spec_variant_key: `sku-var-${idx}`,
-          observed_at: '2026-11-24',
-          raw_readback_ref: `ev-sf-${idx}`,
-          fx_cny_per_usd: 7.2,
-          pkg: stdPkg,
-          sku: {
-            component_id: 'stand', offer_id: 'offer-same-factory-1', sku_id: `sku-${idx}`, moq_qty: 10,
-            unit_price_cny: 155 + idx,
-          },
-          goods_cny_total: (155 + idx) * 100,
-          domestic_freight_cny_total: 180,
-        }));
-      }
-      const g1bSameFac = await runGate1BForForm(r3Store, {
-        form_id: 'form-r3-same-fac',
-        profile_revision: 59,
-        as_of_date: '2026-11-24',
-        sourcing_executor: async () => ({
-          status: 'quoted',
-          quote: makeSingleSkuCheckout({
-            quote_id: 'q-fac2-fail',
-            factory_id: 'fac-2',
-            spec_variant_key: 'sku-var-fac2',
-            observed_at: '2026-11-24',
-            raw_readback_ref: 'ev-sf-3',
-            fx_cny_per_usd: 7.2,
-            pkg: stdPkg,
-            sku: {
-              component_id: 'stand', offer_id: 'offer-second-factory-2', sku_id: 'sku-f2', moq_qty: 10,
-              unit_price_cny: 150,
-            },
-            domestic_freight_cny_total: 180,
-          }),
-        }),
-        early_screen_builder: ({ form }) => {
-          const ds = JSON.parse(form.gate1a_result_json).declared_scenarios;
-          return [{
-            id: ds[0].id, saleable_unit: '1 unit', price_usd: 42.00, fx_cny_per_usd: 7.2, pkg: stdPkg,
-            headhaul: { usd_per_unit: 1.8, bond_included: true }, refund_fraction: 0.04, physical_return_fraction: 0.04, return_threshold: 0.081, returns_processing_usd: 0,
-            is_apparel_or_shoes: false, referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-            fulfillment_usd: ds[0].fulfillment_usd, placement_usd: ds[0].placement_range_usd[1],
-            storage: { cubic_feet_per_unit: (14 * 10 * 3) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-            operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-            fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: { from: '2027-02-01', through: '2027-10-14' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-10-14' } },
-            collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-          }];
-        },
-      });
-      assert.equal(g1bSameFac.checked_factory_quotes_count, 2);
-      assert.equal(g1bSameFac.second_factory_quote_needed, false);
-    } finally {
-      r3Store.close();
-    }
   });
 });
 

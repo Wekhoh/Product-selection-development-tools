@@ -224,6 +224,24 @@ test('wave plans bind every query and channel to an admitted receipt row', () =>
   }
   const post = { kind: 'community_post', value: 'Saw it on TikTok yesterday. I need a removable stand.' };
   assert.equal(planSource('reddit', post).query, post.value);
+  const extracted = (queries, source) => parseWorkflowTaskResult('discovery-wave-planner', {
+    contract: 'DiscoveryWavePlanner', plans: queries.map(query => ({ source_id: seed.source_id, channel_id: source.channel_id, query })),
+  }, { ...input, sources: [{ ...seed, ...source }] }).plans;
+  for (const source of [{ ...post, channel_id: 'reddit', provider: 'sellersprite' },
+    { ...post, channel_id: 'pinterest' }, { ...post, channel_id: 'youtube' },
+    { ...project, channel_id: 'crowdfunding_kickstarter_indiegogo' }, { ...boutique, channel_id: 'ss_boutique_storefront_mining' },
+    { ...list, channel_id: '1688_rising_potential_lists', value: '可拆式桌面支架' },
+    { kind: 'listing', channel_id: 'etsy', reference_price_usd: 70 },
+    { kind: 'product_listing', channel_id: 'ss_supply_gap_low_rating', provider: 'sellersprite' }]) {
+    const queries = ['removable desk stand', 'folding monitor stand', 'tabletop holder'];
+    const plans = extracted(queries, source);
+    assert.deepEqual(plans.map(row => row.query), queries);
+    assert.equal(new Set(plans.map(row => row.plan_key)).size, 3);
+    assert.ok(plans.every(row => row.receipt_ref === seed.receipt_ref));
+    assert.throws(() => extracted([...queries, 'fourth stand'], source), /too many/i);
+    assert.throws(() => extracted([queries[0], 'Removable   DESK stand'], source), /duplicate/i);
+    assert.throws(() => extracted(['桌面支架'], source), /English/);
+  }
   assert.throws(() => planSource('reddit', { ...post, source_url: 'https://www.tiktok.com/example' }));
   for (const kind of ['product_listing', 'listing', 'ranking_entry']) {
     for (const reference_price_usd of [50, 120]) {

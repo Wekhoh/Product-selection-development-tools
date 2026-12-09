@@ -44,9 +44,6 @@ function readJsonSyncSafe(pathStr, label) {
   }
 }
 
-const PRIMARY_OFF_PEAK_MONTHS = [2, 3, 4, 5, 6, 7, 8, 9];
-const HOLIDAY_PEAK_MONTHS = [10, 11, 12];
-
 function toDateOnly(isoOrDate, fallback = '2026-11-16') {
   if (typeof isoOrDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(isoOrDate)) {
     return isoOrDate.slice(0, 10);

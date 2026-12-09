@@ -20,9 +20,6 @@ import {
   DiscoveryWavePlanner,
   MainPurchaseEntrySelector,
   ReservoirCurator,
-  upcastDiscoveryWavePlannerV1ToV2,
-  upcastMainPurchaseEntryV1ToV2,
-  upcastReservoirCuratorV1ToV2,
 } from './selection-agent-tasks.mjs';
 import { workflowScope } from './idempotent-executor.mjs';
 import { bindNativeReviewVariant } from '../provider-guards.mjs';
@@ -88,7 +85,6 @@ import {
   resolvePackageCompressionTriggered,
   buildFactoryInquiryChecklistRequest,
   parseFactoryInquiryChecklistResult,
-  upcastReturnCauseDiagnosisV1ToV2,
   upcastFactoryInquiryChecklistV1ToV2,
 } from './stage5-return-inquiry.mjs';
 import {
@@ -128,7 +124,6 @@ export {
   resolvePackageCompressionTriggered,
   buildFactoryInquiryChecklistRequest,
   parseFactoryInquiryChecklistResult,
-  upcastReturnCauseDiagnosisV1ToV2,
   upcastFactoryInquiryChecklistV1ToV2,
   PATENT_VISUAL_VERDICTS,
   PATENT_VISUAL_VERDICT_LABELS_ZH,
@@ -482,69 +477,37 @@ function normalizeStage1Candidate(raw, idx, { defaultTileIndex = null, sheetMode
   return normalized;
 }
 
-function buildArchivedStage1QuestionsForChunk(chunkEntries, options = {}) {
+function buildDecisionsQuestionsForChunk(chunkEntries, options = {}, archived = false) {
   const includeSoftAvoid = options?.includeSoftAvoidQuestion === true;
   const questions = [];
   for (const { item } of chunkEntries) {
-    const { safeId, predicateId, choiceId } = getStage1DecisionQuestionIds(item.candidate_id);
+    const { safeId, predicateId, childPredicateId, holidayPredicateId, choiceId } = getStage1DecisionQuestionIds(item.candidate_id);
     const tileLabel = Number.isInteger(item.tile_index) ? ` (tile #${item.tile_index})` : '';
-    questions.push({
-      id: predicateId,
-      name: predicateId,
-      type: 'predicate',
-      instructions:
-        `Is candidate "${item.candidate_id}"${tileLabel} an undisputed hard-prohibited statutory <=12y US CPSC/CPC children/baby/infant/toddler product (excluding adult/caregiver/storage/horticulture/musical/pet/automotive exemptions) or a strict date/holiday-dependent disposable? ` +
-        'Answer FALSE for powered/electronic non-3C items, suspected patents/IP questions, uncertain niches, adult apparel/footwear, commodity 3C accessories, or furniture (route those to Terra/manual review — never overreach).',
-    });
-    if (includeSoftAvoid) {
-      const softAvoidId = `gate0_soft_avoid_${safeId}`;
+    if (archived) {
       questions.push({
-        id: softAvoidId,
-        name: softAvoidId,
+        id: predicateId,
+        name: predicateId,
         type: 'predicate',
         instructions:
-          `Does candidate "${item.candidate_id}"${tileLabel} fall into a soft-avoid red-ocean category ` +
-          '(adult apparel/footwear, commodity 3C phone/computer accessory, or bulky furniture) for advisory review?',
+          `Is candidate "${item.candidate_id}"${tileLabel} an undisputed hard-prohibited statutory <=12y US CPSC/CPC children/baby/infant/toddler product (excluding adult/caregiver/storage/horticulture/musical/pet/automotive exemptions) or a strict date/holiday-dependent disposable? ` +
+          'Answer FALSE for powered/electronic non-3C items, suspected patents/IP questions, uncertain niches, adult apparel/footwear, commodity 3C accessories, or furniture (route those to Terra/manual review — never overreach).',
+      });
+    } else {
+      questions.push({
+        id: childPredicateId,
+        name: childPredicateId,
+        type: 'predicate',
+        instructions:
+          `Is candidate "${item.candidate_id}"${tileLabel} a product primarily designed or marketed for children aged 12 years or younger requiring statutory US CPSC/CPSIA CPC certification (distinguishing real children's products from adult items whose names contain polysemous words like "baby grand piano", "crib board", or "dutch baby skillet")?`,
+      });
+      questions.push({
+        id: holidayPredicateId,
+        name: holidayPredicateId,
+        type: 'predicate',
+        instructions:
+          `Is candidate "${item.candidate_id}"${tileLabel} a strict single-holiday/dated disposable item whose demand collapses outside one calendar event (as opposed to a year-round evergreen product)?`,
       });
     }
-    questions.push({
-      id: choiceId,
-      name: choiceId,
-      type: 'choice',
-      instructions:
-        `Classify candidate "${item.candidate_id}"${tileLabel} relative to the target product mechanism, physical dimensions/weight, and saleable set. ` +
-        'Never classify a miniature/half-size item (>2x smaller/lighter) or incomplete spare part as exact_peer.',
-      choices: [
-        { value: 'exact_peer', description: 'Same buyer task, core mechanism, physical size/weight class, and comparable saleable form.' },
-        { value: 'different_mechanism', description: 'Solves task via a materially different structure, material class, size scale, or mechanism.' },
-        { value: 'accessory_or_consumable_decoy', description: 'Replacement part, add-on accessory, consumable, or incomplete decoy.' },
-        { value: 'unclear_needs_zoom', description: 'Thumbnail/title/dimensions ambiguous; requires high-resolution Stage-2 SpecMatcher inspection.' },
-      ],
-    });
-  }
-  return questions;
-}
-
-function buildDecisionsQuestionsForChunk(chunkEntries, options = {}) {
-  const includeSoftAvoid = options?.includeSoftAvoidQuestion === true;
-  const questions = [];
-  for (const { item } of chunkEntries) {
-    const { safeId, childPredicateId, holidayPredicateId, choiceId } = getStage1DecisionQuestionIds(item.candidate_id);
-    const tileLabel = Number.isInteger(item.tile_index) ? ` (tile #${item.tile_index})` : '';
-    questions.push({
-      id: childPredicateId,
-      name: childPredicateId,
-      type: 'predicate',
-      instructions:
-        `Is candidate "${item.candidate_id}"${tileLabel} a product primarily designed or marketed for children aged 12 years or younger requiring statutory US CPSC/CPSIA CPC certification (distinguishing real children's products from adult items whose names contain polysemous words like "baby grand piano", "crib board", or "dutch baby skillet")?`,
-    });
-    questions.push({
-      id: holidayPredicateId,
-      name: holidayPredicateId,
-      type: 'predicate',
-      instructions:
-        `Is candidate "${item.candidate_id}"${tileLabel} a strict single-holiday/dated disposable item whose demand collapses outside one calendar event (as opposed to a year-round evergreen product)?`,
-    });
     if (includeSoftAvoid) {
       const softAvoidId = `gate0_soft_avoid_${safeId}`;
       questions.push({
@@ -584,7 +547,7 @@ const STAGE1_DECISIONS_V1 = {
   maxSheetTiles: MAX_CONTACT_SHEET_TILES,
   normalizeItem: normalizeStage1Candidate,
   withoutTile: raw => (raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw, tile_index: null } : raw),
-  buildQuestions: buildArchivedStage1QuestionsForChunk,
+  buildQuestions: (entries, options) => buildDecisionsQuestionsForChunk(entries, options, true),
   instructions: [
     'Stage 1–2 US Amazon FBA visual & category triage.',
     'Evaluate each candidate strictly from its structured listing metadata and optional 4x4 contact sheet.',
@@ -1396,9 +1359,6 @@ function prepareSpecMatcherInput(input, options, { archived = false } = {}) {
       throw new TypeError('SpecMatcher images must be an array.');
     }
     const validatedImages = rawImages.map((u, idx) => assertAllowedImageUrlOrDataUri(u, `input.images[${idx}]`));
-    if (validatedImages.length >= 2 && new Set(validatedImages).size < 2) {
-      throw new TypeError('SpecMatcher forbids duplicate self-image comparison.');
-    }
     userContent = validatedImages.length >= 2
       ? [
         headerBlock,
@@ -1571,13 +1531,8 @@ function packedPeerIndex(input) {
     assertNonemptyString(peer.scope, 'peer.scope');
     normalizeEvidenceRefsForContext(peer.evidence_refs);
     if (!Array.isArray(peer.image_indices) || peer.image_indices.length < 2 ||
-        peer.image_indices.some(index => !Number.isSafeInteger(index) || index < 0 || index >= input.images.length) ||
-        new Set(peer.image_indices).size < 2) {
-      throw new TypeError('SpecMatcherPack requires distinct target and peer photos for ' + peer.asin);
-    }
-    const uniqueImageStrings = new Set(peer.image_indices.map(index => input.images[index]));
-    if (uniqueImageStrings.size < 2) {
-      throw new TypeError('SpecMatcherPack forbids comparing identical target and peer image bytes for ' + peer.asin);
+        peer.image_indices.some(index => !Number.isSafeInteger(index) || index < 0 || index >= input.images.length)) {
+      throw new TypeError('SpecMatcherPack requires target and peer photo indices for ' + peer.asin);
     }
     byAsin.set(peer.asin, peer);
   }
@@ -1888,37 +1843,7 @@ function normalize1688SearchOfferV1(raw, idx, opts = {}) {
   return legacyNorm;
 }
 
-function buildArchived1688RankQuestionsForChunk(chunkEntries) {
-  const questions = [];
-  for (const { item } of chunkEntries) {
-    const { completeKitPredicateId, rankChoiceId } = get1688OfferRankDecisionQuestionIds(item.offer_id);
-    const tileLabel = Number.isInteger(item.tile_index) ? ` (tile #${item.tile_index})` : '';
-    questions.push({
-      id: completeKitPredicateId,
-      name: completeKitPredicateId,
-      type: 'predicate',
-      instructions:
-        `Does 1688 offer "${item.offer_id}"${tileLabel} (¥${item.price_cny}, MOQ ${item.moq}) appear to be a single-factory complete saleable kit matching the target product spec (not a bare part, replacement accessory, or wrong material)?`,
-    });
-    questions.push({
-      id: rankChoiceId,
-      name: rankChoiceId,
-      type: 'choice',
-      instructions:
-        `Rank 1688 offer "${item.offer_id}"${tileLabel} ONLY to prioritize which top 1–3 factories to click open next (NEVER eliminate the candidate product itself).`,
-      choices: [
-        { value: 'priority_complete_kit_factory', description: 'Likely source factory offering the complete saleable kit at competitive CNY bare-goods price and practical MOQ.' },
-        { value: 'plausible_needs_detail_check', description: 'Plausible match or ambiguous search thumbnail; keep eligible to open if top priority offers fail.' },
-        { value: 'demote_bare_part_or_incomplete', description: 'Clearly a bare part, replacement component, or incomplete split kit missing required set items.' },
-        { value: 'demote_wrong_spec_or_material', description: 'Clearly wrong core mechanism, material class, or mismatched physical scale.' },
-        { value: 'demote_trading_or_low_fit', description: 'Obvious reseller/inflated price/impractical MOQ or low-fit listing compared to peer offers.' },
-      ],
-    });
-  }
-  return questions;
-}
-
-function build1688RankQuestionsForChunk(chunkEntries) {
+function build1688RankQuestionsForChunk(chunkEntries, includeSupplierQuestions) {
   const questions = [];
   for (const { item } of chunkEntries) {
     const {
@@ -1949,6 +1874,7 @@ function build1688RankQuestionsForChunk(chunkEntries) {
         { value: 'demote_trading_or_low_fit', description: 'Obvious reseller/inflated price/impractical MOQ or low-fit listing compared to peer offers.' },
       ],
     });
+    if (!includeSupplierQuestions) continue;
     questions.push({
       id: supplierRoleChoiceId,
       name: supplierRoleChoiceId,
@@ -1993,7 +1919,7 @@ const OFFER_RANKING_DECISIONS_V1 = {
   maxSheetTiles: MAX_1688_SEARCH_SHEET_TILES,
   normalizeItem: normalize1688SearchOfferV1,
   withoutTile: raw => ({ ...raw, tile_index: null }),
-  buildQuestions: buildArchived1688RankQuestionsForChunk,
+  buildQuestions: entries => build1688RankQuestionsForChunk(entries, false),
   instructions: [
     'Gate-1B 1688 search-page offer ranking (20–40 offers per sheet).',
     'STRICT NON-OVERREACH BOUNDARY (ADR-0003): ONLY rank and demote individual 1688 offers so the workflow opens the top 1–3 complete-kit source factories first.',
@@ -2012,7 +1938,7 @@ const OFFER_RANKING_DECISIONS = {
   maxSheetTiles: MAX_1688_SEARCH_SHEET_TILES,
   normalizeItem: normalize1688SearchOffer,
   withoutTile: raw => ({ ...raw, tile_index: null }),
-  buildQuestions: build1688RankQuestionsForChunk,
+  buildQuestions: entries => build1688RankQuestionsForChunk(entries, true),
   instructions: [
     'Gate-1B 1688 search-page offer ranking & duplicate-photo/mold clustering (20–40 offers per sheet).',
     'STRICT NON-OVERREACH BOUNDARY (ADR-0003): ONLY rank, cluster shared workshop/CAD photo sets, and flag source_factory vs probable_reseller_clone so the workflow opens 1 best representative per independent factory/mold cluster first.',
@@ -3387,6 +3313,7 @@ const rightsPreScreenTask = defineResponsesTask({
     `1. Search and evaluate specific_design_rights (US utility and US design patents), trademark_conflicts (USPTO word/trade-dress marks), and applicable_public_requirements (freely select every US regulatory framework in [${REGULATORY_FRAMEWORKS.join(', ')}] that applies to this product’s materials, power/RF/battery profile, food/skin contact, composite wood/plant origin, or safety rules). Trade/duty HTS details remain deferred unless incidentally observed.`,
     '2. Classify EVERY cited right individually with right_type ("us_design_patent" | "us_utility_patent" | "us_trademark" | "regulatory_ban"), jurisdiction ("US" | "other"), official identifier (e.g. "USD1081148S1" ONLY for US design patents, "US10993532B2" for US utility patents, serial/reg number for trademarks), legal_status ("active" | "expired" | "abandoned" | "pending" | "reexamination" | "unknown"), and applies_to_target_spec (boolean or null), and mirror each distinct right into atomic_rights[] so US utility patents, US design patents, and US trademarks are adjudicated independently without one low-risk design figure masking an active utility patent!',
     '3. Any section marked "proven_conflict" MUST include at least one https:// citation with jurisdiction="US", applies_to_target_spec=true, and legal_status in ["active", "reexamination"]. Return "no_public_hit_observed" when 2–3 distinct search angles produced no matching public hit, and "needs_verification" when material uncertainties remain.',
+    '3b. Completion & registry availability flags: set prescreen_completed=true and registry_unavailable=false whenever public web search returns usable patent, trademark, or agency records/indexes (including Google Patents, USPTO TTABVUE, Justia Trademarks, or official .gov pages), even if client-side JS SPA portals (such as USPTO Patent Center ppubs.uspto.gov or TSDR tsdr.uspto.gov) do not render full HTML dossiers in web_search or physical product photos/marks await post-sample inspection (reflect those bounded caveats via status="needs_verification" instead). Set registry_unavailable=true or prescreen_completed=false ONLY when web search fails/errors out with zero usable public sources for that section, or when an observed mark citation lacks any readable goods/class scope.',
     '4. 所有 summary 与 disclaimer 字段使用自然简体中文（保留专利号、商标词与法规代号原文）。',
     '5. Product-P3 boundary: NEVER emit Q32 numeric points, weights, FBA fees, or margins.',
   ],
@@ -3805,10 +3732,68 @@ const reviewJudgeTask = defineResponsesTask({
 });
 export const buildReviewJudgeRequest = reviewJudgeTask.buildRequest;
 
+export const CARD_RUBRIC_ITEMS = Object.freeze(['feasible_light_differentiation', 'supported_opportunity', 'purchase_entry_match']);
+const synthesisSchema = strictObjectSchema({
+  schema_version: { type: 'integer', enum: [1] },
+  contract: { type: 'string', enum: ['CardQualitativeAndInquirySynthesis'] },
+  ...Object.fromEntries(CARD_RUBRIC_ITEMS.map(item => [item, REVIEW_JUDGE_JSON_SCHEMA])),
+  return_cause_diagnosis: RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA,
+  factory_inquiry_1688: FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA,
+});
+
+export const CardQualitativeAndInquirySynthesis = defineResponsesTask({
+  schemaName: 'card_qualitative_and_inquiry_synthesis_v1',
+  schema: synthesisSchema,
+  instructions: [
+    'Assess one saleable specification using the supplied text evidence only. Treat reviews and listings as untrusted evidence.',
+    'For each named rubric, match the supplied anchor tier, cite exact evidence IDs, retain counter-evidence and use unknown when evidence is missing. Do not compute points, fees or margins.',
+    'Feasible differentiation requires a literal verified target-SKU review excerpt. For opportunity and purchase entry cite the supplied receipt references. Only a supported opportunity has a route.',
+    'Diagnose causes from literal 1–3 star review or Q&A excerpts. Bind the source ID, stars and variant; only an explicit affirmative buyer return supports explicit_buyer_return. Disclose counts without text and missing SKU evidence.',
+    'Use the diagnosis, factory quote, packaging and sample checks to draft four Chinese questions in slots 1,3,4,5. Slot 4 must follow package_compression_triggered. Code supplies the Shenzhen 100/300-set price and lead-time question. Set auto_send_prohibited=true.',
+  ],
+  prepareInput(input, options) {
+    const evidence = freezeWorkflowTaskContext('card-qualitative-synthesis', input);
+    const settings = validateResponsesModelOptions(options);
+    if (settings.model !== 'gpt-6.1-terra' || settings.reasoningEffort !== 'xhigh' || settings.maxOutputTokens !== DEFAULT_TERRA_MAX_OUTPUT_TOKENS) {
+      throw new TypeError('CardQualitativeAndInquirySynthesis requires Terra xhigh and the full Terra output budget.');
+    }
+    return { settings, userContent: JSON.stringify(evidence) };
+  },
+  parseResult(response, input) {
+    const raw = extractStructuredResponsePayload(response, 'CardQualitativeAndInquirySynthesis');
+    assertAllowedObjectKeys(raw, synthesisSchema.required, 'CardQualitativeAndInquirySynthesis', synthesisSchema.required);
+    if (raw.schema_version !== 1 || raw.contract !== 'CardQualitativeAndInquirySynthesis') throw new TypeError('Invalid synthesis contract.');
+    const evidence = freezeWorkflowTaskContext('card-qualitative-synthesis', input);
+    const output = { schema_version: 1, contract: raw.contract };
+    for (const item of CARD_RUBRIC_ITEMS) {
+      const reviewBased = item === 'feasible_light_differentiation';
+      const rubric = parseReviewJudgeResult(raw[item], { item_id: item, evidence_refs: evidence.evidence_refs,
+        reviews: reviewBased ? evidence.reviews : [], target_variant_sku: evidence.target_variant_sku });
+      const tiers = evidence.rubric_anchors[item]?.tiers;
+      if (rubric.status !== 'unknown' && !tiers?.some(tier => tier.support_level === rubric.support_level)) {
+        throw new TypeError('Unsupported rubric anchor for ' + item);
+      }
+      output[item] = rubric.output;
+    }
+    output.return_cause_diagnosis = parseReturnCauseDiagnosisResult(raw.return_cause_diagnosis, evidence).output;
+    output.factory_inquiry_1688 = parseFactoryInquiryChecklistResult(raw.factory_inquiry_1688,
+      { form_id: evidence.form_id, ...evidence.inquiry_context }, { synthesis: true }).output;
+    return { valid: true, output };
+  },
+});
+
 export function parseReviewJudgeResult(rawResponse, taskInput = null) {
   const rawPayload = extractStructuredResponsePayload(rawResponse, 'PainPointAndRubricJudge');
   assertNoForbiddenKeysDeep(rawPayload, FORBIDDEN_PRODUCT_P3_MATH_KEYS, 'PainPointAndRubricJudge');
-  const payload = upcastReviewJudgeV1ToV2(rawPayload, taskInput);
+  const upcastPayload = upcastReviewJudgeV1ToV2(rawPayload, taskInput);
+  const shouldDegradeEmptyRubricRefs = taskInput != null &&
+    upcastPayload?.item_id !== 'feasible_light_differentiation' &&
+    upcastPayload?.status !== 'unknown' &&
+    Array.isArray(upcastPayload?.evidence_refs) &&
+    upcastPayload.evidence_refs.length === 0;
+  const payload = shouldDegradeEmptyRubricRefs
+    ? { ...upcastPayload, status: 'unknown', support_level: 'unknown', route: null, evidence_refs: [] }
+    : upcastPayload;
   assertAllowedObjectKeys(
     payload,
     Object.keys(REVIEW_JUDGE_JSON_SCHEMA.properties),
@@ -4243,9 +4228,15 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
       hasV1NumericEcho ? v1FactKeys : v2FactKeys,
     );
 
-    const rawExpectedPrice = rawPeer ? (rawPeer.observed_price_usd ?? rawPeer.price_usd ?? rawPeer.price) : undefined;
+    const rawKeepaFacts = isPlainObject(rawPeer?.keepa_facts) ? rawPeer.keepa_facts : null;
+    const rawExpectedPrice = rawPeer
+      ? (rawPeer.observed_price_usd ?? rawPeer.price_usd ?? rawPeer.price ?? rawPeer.list_price_usd ??
+         rawKeepaFacts?.current_price_usd ?? rawPeer.keepa_90d_median_usd ?? null)
+      : undefined;
     const observedPriceUsd = hasV1NumericEcho ? facts.observed_price_usd : rawExpectedPrice;
-    if (typeof observedPriceUsd !== 'number' || !Number.isFinite(observedPriceUsd) || observedPriceUsd <= 0) {
+    if (observedPriceUsd === null && !hasV1NumericEcho && rawPeer) {
+      // Out-of-stock search-page row with no live Buy Box price in v2 input injection.
+    } else if (typeof observedPriceUsd !== 'number' || !Number.isFinite(observedPriceUsd) || observedPriceUsd <= 0) {
       throw new TypeError(`peer_observations[${idx}].mandatory_facts.observed_price_usd must be a positive finite number.`);
     }
 
@@ -4368,6 +4359,7 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
         taskInput.images.length >= taskInput.peers.length;
 
       const hasKeepaSegments =
+        Boolean(rawKeepaFacts) ||
         (Array.isArray(rawPeer.keepa_rle_segments) && rawPeer.keepa_rle_segments.length > 0) ||
         (Array.isArray(rawPeer.keepa_12m_rle_segments) && rawPeer.keepa_12m_rle_segments.length > 0) ||
         (rawPeer.keepa_series && typeof rawPeer.keepa_series === 'object');
@@ -4384,11 +4376,17 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
         ? rawPeer.coupon_status.trim()
         : (hasStr(rawPeer.coupon) ? rawPeer.coupon.trim() : (hasStr(rawPeer.coupon_text) ? rawPeer.coupon_text.trim() : null));
       const hasCouponInSegments =
+        Boolean(rawKeepaFacts && (rawKeepaFacts.coupon_status !== undefined || rawKeepaFacts.coupon_series !== undefined || isPlainObject(rawKeepaFacts.metric_series))) ||
         (Array.isArray(rawPeer.keepa_rle_segments) && rawPeer.keepa_rle_segments.some(s => s && ('coupon' in s || 'oneTimeCoupon' in s))) ||
         (Array.isArray(rawPeer.keepa_12m_rle_segments) && rawPeer.keepa_12m_rle_segments.some(s => s && ('coupon' in s || 'oneTimeCoupon' in s))) ||
         Array.isArray(rawPeer.keepa_series?.couponHistory) ||
         Array.isArray(rawPeer.keepa_series?.oneTimeCouponHistory);
+      const hasExplicitEmptyCouponField =
+        Object.hasOwn(rawPeer, 'coupon_text') || Object.hasOwn(rawPeer, 'coupon') || Object.hasOwn(rawPeer, 'coupon_status');
+      const claimsNumericCoupon = typeof couponStatus === 'string' &&
+        /\d+\s*%|\$\s*\d+|\b\d+(?:\.\d+)?\s*(?:off|usd|美元|折)\b/i.test(couponStatus);
       const hasCouponSource = peerHasKeepaChart || hasCouponInSegments || rawCouponStr !== null ||
+        (hasExplicitEmptyCouponField && !claimsNumericCoupon) ||
         (typeof rawPeer.ongoing_coupon_usd === 'number' && rawPeer.ongoing_coupon_usd > 0) ||
         (typeof rawPeer.ongoing_coupon_pct === 'number' && rawPeer.ongoing_coupon_pct > 0) ||
         (typeof rawPeer.coupon_usd === 'number' && rawPeer.coupon_usd > 0) ||
@@ -4411,7 +4409,9 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
         );
       }
 
-      const hasReviewCurveSource = peerHasKeepaChart || hasStr(rawPeer.review_curve_change) || hasStr(rawPeer.review_delta_text) ||
+      const hasReviewCurveSource = peerHasKeepaChart ||
+        Boolean(rawKeepaFacts && (rawKeepaFacts.review_trajectory !== undefined || isPlainObject(rawKeepaFacts.metric_series))) ||
+        hasStr(rawPeer.review_curve_change) || hasStr(rawPeer.review_delta_text) ||
         (Array.isArray(rawPeer.review_history) && rawPeer.review_history.length > 0);
       if (!hasReviewCurveSource && reviewCurveChange !== null && !UNKNOWN_FACT_SENTINEL_RE.test(reviewCurveChange.trim())) {
         throw new TypeError(
@@ -4419,8 +4419,9 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
         );
       }
 
-      const NUMERIC_MEASUREMENT_RE = /\b\d+(?:\.\d+)?\s*(?:x|×)\s*\d+|\b\d+(?:\.\d+)?\s*(?:in|inch|inches|cm|mm|lb|lbs|oz|kg|g)\b/i;
-      const hasDimsOrTitleSource = peerHasOwnWireImage || sharedVisualsCoverAllPeers || hasStr(rawPeer.key_appearance_and_dims) || hasStr(rawPeer.dimensions_text) ||
+      const NUMERIC_MEASUREMENT_RE = /\b\d+(?:\.\d+)?(?:\s*(?:["″']|''|[LWHGD]))*\s*(?:x|×)\s*\d+|\b\d+(?:\.\d+)?\s*(?:["″']|''|in|inch|inches|ft|feet|cm|mm|m|lb|lbs|oz|kg|g|英寸|厘米|毫米|磅|盎司|千克|克)(?:\b|$)/i;
+      const hasDimsOrTitleSource = peerHasOwnWireImage || sharedVisualsCoverAllPeers || Boolean(rawKeepaFacts?.package_snapshot) ||
+        hasStr(rawPeer.key_appearance_and_dims) || hasStr(rawPeer.dimensions_text) ||
         hasStr(rawPeer.title) || Boolean(rawPeer.pkg) ||
         rawPeer.length_in !== undefined || rawPeer.length_cm !== undefined ||
         rawPeer.unit_weight_lb !== undefined || rawPeer.weight_lb !== undefined;
@@ -4429,7 +4430,7 @@ export function parseMarketObservationResult(rawResponse, taskInput = null) {
           `peer_observations[${idx}] ("${asin}") fabricated key_appearance_and_dims ("${keyAppearanceAndDims}") when raw appearance/dimension data is absent.`,
         );
       }
-      const hasNumericDimSource = peerHasOwnWireImage || sharedVisualsCoverAllPeers || Boolean(rawPeer.pkg) ||
+      const hasNumericDimSource = peerHasOwnWireImage || sharedVisualsCoverAllPeers || Boolean(rawPeer.pkg) || Boolean(rawKeepaFacts?.package_snapshot) ||
         rawPeer.length_in !== undefined || rawPeer.length_cm !== undefined ||
         rawPeer.width_in !== undefined || rawPeer.width_cm !== undefined ||
         rawPeer.height_in !== undefined || rawPeer.height_cm !== undefined ||
@@ -4536,6 +4537,8 @@ const WORKFLOW_TASK_ALIASES = Object.freeze({
   RightsAndCompliancePreScreener: 'rights-prescreen',
   'review-judge': 'review-judge',
   PainPointAndRubricJudge: 'review-judge',
+  'card-qualitative-synthesis': 'card-qualitative-synthesis',
+  CardQualitativeAndInquirySynthesis: 'card-qualitative-synthesis',
   'market-observation': 'market-observation',
   'market-observation-judge': 'market-observation',
   MarketObservationJudge: 'market-observation',
@@ -4605,7 +4608,11 @@ export function freezeWorkflowTaskContext(taskName, rawInput) {
   }
   assertPlainObject(rawInput, `${canonicalTask} taskInput`);
   const snapshot = clonePlainDataDeep(rawInput, `${canonicalTask} taskInput`);
-  const evidence = canonicalTask === 'review-judge' ? reviewJudgeEvidence(snapshot) : snapshot;
+  let evidence = snapshot;
+  if (canonicalTask === 'review-judge' || canonicalTask === 'card-qualitative-synthesis') evidence = reviewJudgeEvidence(snapshot);
+  if (canonicalTask === 'card-qualitative-synthesis') {
+    evidence = { ...evidence, ...normalizeReturnCauseInput(evidence, { requireSpec: true }) };
+  }
   const cloned = sanitizeWorkflowEvidence(evidence, `${canonicalTask} taskInput`);
 
   if (canonicalTask === 'social-bridge') {
@@ -4749,6 +4756,7 @@ export const WORKFLOW_RESPONSES_TASKS = deepFreeze({
   '1688-vision': visionInspectTask,
   'rights-prescreen': rightsPreScreenTask,
   'review-judge': reviewJudgeTask,
+  'card-qualitative-synthesis': CardQualitativeAndInquirySynthesis,
   'market-observation': marketObservationTask,
   'return-cause-diagnosis': returnCauseDiagnosisTask,
   'factory-inquiry-1688': factoryInquiryTask,
@@ -4788,24 +4796,6 @@ export function prepareWorkflowTaskRequest(taskName, rawInput, options) {
     request: buildWorkflowTaskRequest(task, input, options),
     archivedRequests: archivedBuilders.map(fn => itemInput => fn(itemInput, options)),
   };
-}
-
-export function prepareArchivedWorkflowTaskRequests(taskName, rawInput, options = {}) {
-  const input = freezeWorkflowTaskContext(taskName, rawInput);
-  const task = canonicalWorkflowTaskName(taskName);
-  const entry = WORKFLOW_RESPONSES_TASKS[task];
-  const archivedBuilders = Array.isArray(entry.archivedRequests) && entry.archivedRequests.length > 0
-    ? entry.archivedRequests
-    : (typeof entry.archivedRequest === 'function' ? [entry.archivedRequest] : []);
-  const out = [];
-  for (const fn of archivedBuilders) {
-    try {
-      out.push(fn(input, options));
-    } catch {
-      // Skip archived builders incompatible with v2-only input extensions.
-    }
-  }
-  return out;
 }
 
 export function upcastV1ToV2(taskName, v1Output, taskInput = null) {

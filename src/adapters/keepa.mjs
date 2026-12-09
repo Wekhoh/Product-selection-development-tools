@@ -46,15 +46,6 @@ export const KEEPA_METRIC_SERIES_KEYS = Object.freeze([
   'monthlySoldHistory',
 ]);
 
-export const TEMPORARY_PROMO_BUCKETS = Object.freeze([
-  'temporary_promo',
-  'temporary_event_promo',
-]);
-
-export function isTemporaryPromoBucket(bucket) {
-  return typeof bucket === 'string' && TEMPORARY_PROMO_BUCKETS.includes(bucket.trim());
-}
-
 export function utcObservationDay(value) {
   return validEvidenceDate(value) ? new Date(value).toISOString().slice(0, 10) : null;
 }

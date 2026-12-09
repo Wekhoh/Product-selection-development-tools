@@ -2,23 +2,16 @@
  * SellerSprite adapter: raw ASIN catalog/provenance, leaf-first return & parent demand extraction,
  * monthly archive macro market normalization, niche star reference, and Q31 dual-source keyword counts.
  */
-import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
-import {
-  deduplicateParentSalesRows,
-  resolveCategoryReturnWithFallback,
-} from '../observations.mjs';
+import { deduplicateParentSalesRows } from '../observations.mjs';
 import { listingDiscountTerms, parseSingleUnitUsdCoupon, resolveListingNetPrice, resolveRegularBandOffer } from '../price-band.mjs';
 import {
   hasEnvelopeFailureMarkers,
-  hasUpstreamErrorMarkers,
   isFailedOrEmptyRawReceipt,
   isFailedUnwrappedBody,
-  isPayloadUpstreamFailure,
   unwrapMcpEnvelope,
 } from './mcp-envelope.mjs';
 
 export const ASIN_EXACT_RE = /^[A-Z0-9]{10}$/;
-export const ASIN_TOKEN_RE = /\bB[0-9A-Z]{9}\b/g;
 const STRUCTURED_ASIN_KEY_RE = /^(?:asin|parent|parent_asin|parentAsin|child_asin|target_asin|peer_asin|target_variant_asin|variation_asin|representative_asin|kept_representative_asin|reference_asin|IdValue)$/i;
 const STRUCTURED_ASIN_ARRAY_KEY_RE = /^(?:asins|asinList|top_asins|topAsins|variationAsins|childAsins|peer_asins|excluded_asins|uncertain_asins|spiral_watch_asins|missing_asins|single_parent_anchor_asins)$/i;
 const finite = v => typeof v === 'number' && Number.isFinite(v);
@@ -409,7 +402,7 @@ export function extractVerifiedAsinCatalogFromRawPayloads(rawPayloads = []) {
     const sourceId = nonemptyStr(entry?.source_id) ? entry.source_id : null;
     const sourceSha256 = nonemptyStr(entry?.source_sha256) ? entry.source_sha256 : null;
     if (isFailedOrEmptyRawReceipt(raw)) continue;
-    const unwrapped = unwrapMcpEnvelope(raw);
+    const { body: unwrapped = unwrapMcpEnvelope(raw) } = entry;
     if (isFailedUnwrappedBody(unwrapped)) continue;
 
     const seen = new Set();
@@ -540,44 +533,6 @@ export function assertRawAsinProvenance(asins, rawPayloads = []) {
     );
   }
   return { valid: true, verified_count: verifiedSet.size };
-}
-
-/**
- * Extract category return rate under Revision 59 leaf-first priority (`returnRatio` first, falling back strictly to
- * department `avgReturnRatio` ONLY when leaf `returnRatio` is missing/`NO_DATA`) and deduplicated parent sales from raw receipts.
- */
-export function ingestRawCategoryAndDemandMetrics({
-  demand365Raw = null,
-  parentDemand365Raw = null,
-  parentCategoryLabel = null,
-  preferLeafReturnRatio = true,
-  asinRows = [],
-} = {}) {
-  if (demand365Raw !== null && demand365Raw !== undefined && isPayloadUpstreamFailure(demand365Raw)) {
-    throw new TypeError(
-      'Upstream leaf category_demand_report failed with an error payload; cannot treat API/transport failure as NO_DATA fallback.',
-    );
-  }
-  if (parentDemand365Raw !== null && parentDemand365Raw !== undefined && isPayloadUpstreamFailure(parentDemand365Raw)) {
-    throw new TypeError(
-      'Upstream parent category_demand_report failed with an error payload; cannot adopt failed fallback metrics.',
-    );
-  }
-  const leafData = unwrapMcpEnvelope(demand365Raw);
-  const parentData = unwrapMcpEnvelope(parentDemand365Raw);
-  const leafRatioObj = leafData?.ratioComparison ?? leafData?.stat ?? leafData ?? null;
-  const parentRatioObj = parentData
-    ? {
-      ...(parentData?.ratioComparison ?? parentData?.stat ?? parentData),
-      ...(parentCategoryLabel ? { category_label: parentCategoryLabel } : {}),
-    }
-    : null;
-  const categoryReturn = resolveCategoryReturnWithFallback(leafRatioObj, parentRatioObj, { preferLeafReturnRatio });
-  const deduplicatedSales = deduplicateParentSalesRows(asinRows);
-  return {
-    category_return: categoryReturn,
-    deduplicated_sales: deduplicatedSales,
-  };
 }
 
 export function classifyBsrNodeDepth(nodeOrEntry) {

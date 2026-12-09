@@ -3,8 +3,9 @@ import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
 import { reservoirPhysicalIdentity, sameSpecification, specificationSha256 } from './candidate-specification.mjs';
 import { prepareLiveBatch } from './live-assembly.mjs';
 import { scoreCandidate } from './scoring.mjs';
-import { applyCardReview, dispatchMissingCardStep5, historicalPhysicalRulings } from './selection-review.mjs';
-import { readHandoff } from './selection-loop-intake.mjs';
+import { applyCardReview, dispatchMissingCardStep5, gate4CorrectedOriginals, gate4RecalculationFindings, historicalPhysicalRulings } from './selection-review.mjs';
+import { readDirectoryCard, readHandoff } from './selection-loop-intake.mjs';
+import { rebaseCardEvidence } from './selection-artifacts.mjs';
 import { factorySearchState } from './sourcing-factories.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { readSelectionWorkflowLine } from './selection-evidence.mjs';
@@ -15,7 +16,7 @@ import { cardEconomicsSha256 } from './card-review-packet.mjs';
 export function mergeCardObservation(entry, incoming, { replaceLeafRanking = false } = {}) {
   if (!entry) return incoming;
   const next = { ...entry, ...incoming };
-  for (const key of ['selection_evidence','demand_pages','step5_receipts']) {
+  for (const key of ['selection_evidence','demand_pages','step5_receipts','raw_receipt_dirs']) {
     if (incoming[key] && typeof incoming[key] === 'object') next[key] = { ...entry[key], ...incoming[key] };
   }
   const collections = ['raw_receipt_files', 'discovery_source_receipts', 'quotes_1688'];
@@ -151,13 +152,23 @@ function validateClaimEntry(entry, claim) {
 }
 
 function decidedForm(entry, claim, { store, journal, asOfDate }, saved) {
-  const { formId, links } = validateClaimEntry(entry, claim);
+  const { formId, links } = validateClaimEntry(entry ?? { id: claim.form_id }, claim);
   const form = store.getCandidateForm(formId);
-  if (!form || (entry.force_form_update && entry.form && specificationSha256(entry.form) !== form.spec_sha256)) return null;
-  if (entry.form?.spec_sha256 && !sameSpecification(form, entry.form.spec_version, entry.form.spec_sha256)) return null;
+  if (!form || (entry?.force_form_update && entry.form && specificationSha256(entry.form) !== form.spec_sha256)) return null;
+  if (entry?.form?.spec_sha256 && !sameSpecification(form, entry.form.spec_version, entry.form.spec_sha256)) return null;
+  if (links.some(hit => hit.proposed_spec_version != null && hit.proposed_spec_version !== form.spec_version)) {
+    throw new Error('实查规格版本与入池线索不符。');
+  }
+  if (entry) {
+    const cardDay = journal.observationWindow().cardAsOfDate(entry, asOfDate);
+    if (!journal.bindFirstForm(claim, form, cardDay)) {
+      claim.card_as_of_date = cardDay;
+      return form;
+    }
+  }
   const owner = store.getCalibrationTrackingForForm(formId, form.spec_version);
   const reserved = ['keep', 'sample_check'].includes(owner?.owner_decision) || owner?.owner_decision_source === 'script_demo_excluded';
-  if (!reserved && !journal.hasEarlierClaim(claim, form)) {
+  if (!reserved) {
     if (claim.recheck_requested) return null;
     const presented = store.db.prepare(`SELECT 1 FROM candidate_presentations
       WHERE form_id=? AND spec_version=? AND delivery_kind='report_verified'`).get(formId, form.spec_version);
@@ -172,10 +183,6 @@ function decidedForm(entry, claim, { store, journal, asOfDate }, saved) {
     if (!presented && !sealed && !priorDecision && owner?.owner_decision_source !== 'owner_confirmed' &&
         owner?.system_verdict !== 'private_mold_reserved' && !store.reservoir.isProductPermanentlyExcluded(formId)) return null;
   }
-  if (links.some(hit => hit.proposed_spec_version != null && hit.proposed_spec_version !== form.spec_version)) {
-    throw new Error('实查规格版本与入池线索不符。');
-  }
-  journal.bindForm(claim, form, journal.observationWindow().cardAsOfDate(entry, asOfDate));
   return form;
 }
 
@@ -205,12 +212,34 @@ function nextMarketObservation(observed) {
   return !observed.quotes.length ? observed.candidate.sourcing_search_action ?? 'first_factory' : null;
 }
 
+function archiveGate4Review(entry, archive) {
+  const { gate4_receipt, evidence_review_packet, evidence_review_packet_file, evidence_review_attachment_files,
+    gate4_history = [], ...source } = entry;
+  const history = gate4_history.some(prior => prior.envelope.receipt_sha256 === archive.envelope.receipt_sha256)
+    ? gate4_history : [...gate4_history, archive];
+  return { ...source, gate4_history: history };
+}
+
 function inspectEvidence(entry, claim, context) {
   const { formId, links } = validateClaimEntry(entry, claim);
   const window = context.journal.observationWindow();
   const cardDay = window.cardAsOfDate(entry, context.asOfDate);
   const existingStep5 = entry.step5_receipts ?? context.manifest.step5_receipts?.[formId];
-  const prepared = makePrepared({ ...entry, step5_receipts: existingStep5 }, { ...context, asOfDate: cardDay });
+  const prepare = source => makePrepared({ ...source, step5_receipts: existingStep5 }, { ...context, asOfDate: cardDay });
+  let prepared = prepare(entry);
+  if (prepared.boundBatch.candidates[0].evidence_review?.execution_status === 'stale_economics') {
+    const manifest = entry.gate4_history?.length ? {} : context.manifest;
+    const receipt = entry.gate4_receipt ?? manifest.reviews?.[formId];
+    const packet = entry.evidence_review_packet ?? manifest.review_packets?.[formId] ?? entry.evidence_review_packet_file;
+    if (receipt && packet) {
+      const prior = readHandoff(receipt, context.specBaseDir, 'Gate-4 已签回执');
+      entry = archiveGate4Review(entry, { envelope: prior.envelope ?? prior,
+        packet: readHandoff(packet, context.specBaseDir, 'Gate-4 原证据包'),
+        attachment_files: entry.evidence_review_attachment_files ?? [],
+        attachment_sha256s: prepared.attachmentShasByCandidateId.get(formId) ?? [] });
+      prepared = prepare(entry);
+    }
+  }
   const form = context.store.getCandidateForm(formId);
   if (links.some(hit => hit.proposed_spec_version != null && hit.proposed_spec_version !== form.spec_version)) {
     throw new Error('实查规格版本与入池线索不符。');
@@ -232,17 +261,32 @@ function inspectEvidence(entry, claim, context) {
   return { entry, prepared, form, candidate, score, margins, factories, quotes };
 }
 
+function canEnterStep5(candidate) {
+  if (!candidate.sp_api_calibration?.finalist_calibration_complete) return false;
+  if (!candidate.selection_hold) return true;
+  const checks = candidate.selection_checks ?? {};
+  return candidate.selection_hold === 'pending_evidence' &&
+    Boolean(candidate.step5_research?.missing_tasks?.includes('patent-visual-compare')) &&
+    Boolean(
+      checks.main_entry &&
+      checks.pagination &&
+      checks.visual_peers &&
+      checks.price_band &&
+      candidate.sp_api_calibration?.finalist_calibration_complete,
+    );
+}
+
 function advanceRecordedObservation(claim, observed, options, submittedReview) {
   const { score, form, prepared, candidate, factories, margins, entry } = observed;
   const { journal, specBaseDir } = options;
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
   const checked = candidate.evidence_review;
   const review = checked?.validated_envelope ? { candidate, reviewId: checked.review_id, receiptSha: checked.receipt_sha256 } : null;
-  if (review && checked.review.subjects.some(subject => gate4SubjectAction(subject) === 'recompute')) {
+  if (review && gate4RecalculationFindings(candidate).length) {
     const reviewed = { receipt: submittedReview ?? readHandoff(entry.gate4_receipt, specBaseDir, 'Gate-4 已签回执'),
       packet: readHandoff(entry.evidence_review_packet ?? entry.evidence_review_packet_file, specBaseDir, 'Gate-4 当前证据包'),
       attachments: prepared.attachmentShasByCandidateId.get(form.form_id) ?? [] };
-    const routed = routeGate4Finding({ reviewed, review, claim, observed, options, alreadyAttached: true });
+    const routed = routeGate4Finding({ reviewed, review, claim, observed, options });
     if (routed.continueForeground) return routed.nextAction;
     journal.finishCard(routed);
     return 'sealed';
@@ -253,7 +297,7 @@ function advanceRecordedObservation(claim, observed, options, submittedReview) {
   if (!next && needsNextFactory(observed)) next = 'next_complete_factory';
   else if (terminal) next = 'sealed';
   else if (!next && sourced && !candidate.sp_api_calibration?.finalist_calibration_complete) next = 'sp_api_finalist';
-  else if (!next && sourced && !candidate.selection_hold && candidate.step5_research.missing_tasks.length) next = 'Step5';
+  else if (!next && sourced && canEnterStep5(candidate) && candidate.step5_research.missing_tasks.length) next = 'Step5';
   else if (!next && score.qualification.counts_toward_target && !review) next = 'Gate4';
   next ??= 'sealed';
   const checkpoint = { entry, sourceDir: specBaseDir, sourced,
@@ -281,11 +325,13 @@ export function recordSelectionCardStep(store, { batchId, reservoirId, step, fra
     if (step !== expected) throw new Error('当前唯一下一步为 ' + expected);
     const context = JSON.parse(run.context_json);
     const specBaseDir = card?.source_dir ?? sourceDir;
+    fragment = rebaseCardEvidence(fragment, sourceDir, specBaseDir);
     const options = { store, journal, profile: context.profile, batchId, asOfDate: run.as_of_date, dbPath: store.dbPath,
       specBaseDir, manifest: {}, receiptStoreDir: context.receiptStoreDir, testHooks, enrichBatchFn };
     let entry = journal.savedEntry(card);
     if (step === 'Step5') entry = mergeCardObservation(entry,{ step5_receipts: fragment });
-    else if (step === 'Gate4') entry = { ...entry, gate4_receipt: fragment.envelope ?? fragment,
+    else if (step === 'Gate4') entry = { ...entry, gate4_receipt: fragment.corrections && fragment.envelope
+      ? { envelope: fragment.envelope, corrections: fragment.corrections } : fragment.envelope ?? fragment,
       evidence_review_packet: fragment.packet ?? fragment.packet_file ?? entry.evidence_review_packet,
       ...(fragment.attachmentFiles ? { evidence_review_attachment_files: fragment.attachmentFiles.map(attachment => attachment.file) } : {}) };
     else if (step === 'next_complete_factory') entry = mergeNextFactory(entry, fragment);
@@ -309,32 +355,38 @@ export function recordSelectionCardStep(store, { batchId, reservoirId, step, fra
 export async function investigate(claim, options, cursor) {
   const { providers, manifest, journal, store, asOfDate } = options;
   const saved = journal.card(claim);
-  const specBaseDir = saved?.source_dir ?? options.specBaseDir;
-  options = { ...options, specBaseDir };
   cursor.stepId = 'investigate';
   const records = manifest.investigations ?? {};
-  const imported = records[claim.reservoir_id] ?? records[claim.form_id] ?? records[claim.synonym_cluster_key] ??
+  const manifestCard = records[claim.reservoir_id] ?? records[claim.form_id] ?? records[claim.synonym_cluster_key] ??
       records[claim.origin_reservoir_id] ?? (claim.origin_reservoir_id &&
         records[store.db.prepare('SELECT synonym_cluster_key FROM reservoir_items WHERE reservoir_id=?').get(claim.origin_reservoir_id)?.synonym_cluster_key]);
+  const localCard = manifestCard == null && options.evidenceDir ?
+    readDirectoryCard(options.evidenceDir, claim) : null;
+  const imported = manifestCard ?? localCard?.entry;
   const savedEntry = journal.savedEntry(saved);
   let record = savedEntry ?? imported;
-  if (savedEntry && imported && !savedEntry.gate4_history?.length && saved.next_action !== 'next_complete_factory') {
-    const source = readHandoff(imported, specBaseDir, 'investigate');
+  const isOwnerRecheck = claim.recheck_requested === 1 || claim.manual_recheck_requested === 1;
+  const importedDir = localCard?.directory ?? options.specBaseDir;
+  const specBaseDir = (isOwnerRecheck && imported ? importedDir : saved?.source_dir) ?? importedDir;
+  options = { ...options, specBaseDir };
+  if (savedEntry && imported && (isOwnerRecheck || (!savedEntry.gate4_history?.length && saved.next_action !== 'next_complete_factory'))) {
+    const source = readHandoff(imported, importedDir, 'investigate');
     const forms = Array.isArray(source) ? source : source.specifications;
     const supplement = forms ? forms.find(entry => entry.form?.form_id === claim.form_id) : source;
     // An owner-named recheck supplies a replacement evidence set for this version.
     // Ordinary replay can fill gaps in the stored record while preserving observations already made.
-    if (supplement) record = claim.recheck_requested === 1 ? supplement : mergeCardObservation(supplement, savedEntry);
+    if (supplement) record = isOwnerRecheck ? supplement : mergeCardObservation(rebaseCardEvidence(supplement, importedDir, specBaseDir), savedEntry);
   }
   const providerContext = { asOfDate, batchId: journal.batchId, reservoirId: claim.reservoir_id,
     lookup: options.lookupFor?.(claim), beforeDispatch: () => journal.beforeDispatch() };
-  const observe = async (action, entry, observed) => {
+  const observe = async (action, entry, observed, usesBrowser = false) => {
     cursor.stepId = action;
     journal.progress(claim, action);
     journal.beforeDispatch();
     if (!providers.observe) throw new Error('等待本步实查原件：' + action);
-    const fragment = readHandoff(await providers.observe({ ...providerContext, claim, action, entry,
-      public_design_patents: observed?.candidate.public_design_patents ?? [] }), specBaseDir, action);
+    const fragment = await options.runObservation(usesBrowser, async () =>
+      readHandoff(await providers.observe({ ...providerContext, claim, action, entry,
+        public_design_patents: observed?.candidate.public_design_patents ?? [] }), specBaseDir, action));
     journal.assertOwner();
     const combined = action === 'next_complete_factory' ? mergeNextFactory(entry, fragment) : mergeCardObservation(entry, fragment);
     if (entry && canonicalJson(combined) === canonicalJson(entry)) throw new Error('本次实查未提供新的原始回执。');
@@ -343,12 +395,13 @@ export async function investigate(claim, options, cursor) {
   };
   if (!record) {
     if (claim.form_id) {
-      const decided = decidedForm({ id: claim.form_id, card_as_of_date: claim.card_as_of_date }, claim, options, saved);
+      const decided = decidedForm(null, claim, options, saved);
       if (decided) return { claim, form: decided, duplicate: true };
     }
     journal.beforeDispatch();
     if (providers.observe) record = await observe('investigate', null);
-    else if (providers.investigate) record = await providers.investigate(claim, providerContext);
+    else if (providers.investigate) record = await options.runObservation(false, async () =>
+      readHandoff(await providers.investigate(claim, providerContext), specBaseDir, cursor.stepId));
   }
   const handoff = readHandoff(record, specBaseDir, cursor.stepId);
   const specs = Array.isArray(handoff) ? handoff : handoff.specifications;
@@ -395,7 +448,8 @@ export async function investigate(claim, options, cursor) {
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
   let next;
   while ((next = nextMarketObservation(observed)) != null) {
-    observed = inspectEvidence(await observe(next, observed.entry, observed), claim, options);
+    const usesBrowser = !['main_entry', 'pagination', 'visual_peers', 'price_band'].includes(next);
+    observed = inspectEvidence(await observe(next, observed.entry, observed, usesBrowser), claim, options);
   }
   const followups = [...(observed.entry.followup_factories ?? manifest.followup_factories?.[formId] ?? [])];
   while (needsNextFactory(observed)) {
@@ -403,8 +457,10 @@ export async function investigate(claim, options, cursor) {
     journal.progress(claim, cursor.stepId, { entry: observed.entry, sourceDir: specBaseDir });
     journal.beforeDispatch();
     const addition = providers.nextFactory
-      ? await providers.nextFactory({ ...providerContext, claim, form, entry: observed.entry, factories: observed.factories })
-      : providers.observe ? await observe(cursor.stepId, observed.entry) : followups.shift();
+      ? await options.runObservation(true, async () => readHandoff(await providers.nextFactory({
+        ...providerContext, claim, form, entry: observed.entry, factories: observed.factories,
+      }), specBaseDir, cursor.stepId))
+      : providers.observe ? await observe(cursor.stepId, observed.entry, observed, true) : followups.shift();
     if (!addition) throw new Error('等待下一家齐套源头厂的完整报价或已核实的穷尽回执。');
     journal.assertOwner();
     const received = readHandoff(addition, specBaseDir, cursor.stepId);
@@ -432,20 +488,17 @@ export async function investigate(claim, options, cursor) {
   if (needsCalibration) {
     cursor.stepId = 'sp_api_finalist';
     journal.progress(claim, cursor.stepId, { sourced: true });
-    if (providers.calibrate || providers.observe) {
-      journal.beforeDispatch();
-      const additional = providers.calibrate
-        ? await providers.calibrate({ ...providerContext, claim, form, entry: observed.entry })
-        : await observe(cursor.stepId, observed.entry);
+    await options.runObservation(false, async () => {
+      const context = { ...providerContext, claim, form, entry: observed.entry };
+      const additional = providers.calibrate ? await providers.calibrate(context) :
+        await providers.observe?.({ ...context, action: cursor.stepId, public_design_patents: observed.candidate.public_design_patents ?? [] });
       journal.assertOwner();
       if (additional) {
         observed = inspectEvidence(mergeCardObservation(observed.entry, readHandoff(additional, specBaseDir, cursor.stepId)), claim, options);
         journal.progress(claim, 'adjudicate', { entry: observed.entry, sourceDir: specBaseDir });
       }
-    }
-    if (!observed.candidate.sp_api_calibration?.finalist_calibration_complete) throw Object.assign(new Error('终审缺同款只读 SP-API 包规、费率或可售限制回执。'), {
-      code: 'SP_API_UNAVAILABLE_PAUSED',
-      surface_id: 'sp_api',
+      if (!observed.candidate.sp_api_calibration?.finalist_calibration_complete) throw Object.assign(
+        new Error('终审缺同款只读 SP-API 包规、费率或可售限制回执。'), { code: 'SP_API_UNAVAILABLE_PAUSED', surface_id: 'sp_api' });
     });
     if (needsNextFactory(observed)) {
       journal.progress(claim, 'next_complete_factory', { entry: observed.entry, sourceDir: specBaseDir, sourced: false });
@@ -453,62 +506,38 @@ export async function investigate(claim, options, cursor) {
     }
   }
   const ready = observed.factories.checked_factory_quotes_count > 0 && observed.margins?.[0] >= floor &&
-    !['excluded','deferred'].includes(observed.score.queue) && !observed.candidate.selection_hold;
+    !['excluded','deferred'].includes(observed.score.queue) && canEnterStep5(observed.candidate);
   journal.progress(claim, ready ? 'Step5' : 'adjudicate', { sourced: sourced && observed.margins?.[0] >= floor });
   if (ready) return { background: () => completeResearch(claim, options, cursor, observed) };
   return completeResearch(claim, options, cursor, observed);
 }
 
-function correctedOriginals(entry, form, corrections) {
-  if (corrections?.form_id !== form.form_id || corrections.spec_version !== form.spec_version ||
-      corrections.spec_sha256 !== form.spec_sha256) return null;
-  // Only inputs that the original card verifier consumes can amend a finding.
-  const originals = {};
-  for (const field of ['raw_receipt_files', 'quotes_1688', 'selection_evidence', 'demand_pages',
-    'q31_page_file', 'q31_page_files', 'q31_companion_files', 'sp_api_calibration_inputs']) {
-    if (corrections[field] != null) originals[field] = corrections[field];
-  }
-  if (originals.sp_api_calibration_inputs) {
-    originals.sp_api_calibration_inputs = { ...entry.sp_api_calibration_inputs, ...originals.sp_api_calibration_inputs };
-  }
-  return Object.keys(originals).length ? originals : null;
-}
-
-function routeGate4Finding({ reviewed, review, claim, observed, options, alreadyAttached = false }) {
+function routeGate4Finding({ reviewed, review, claim, observed, options }) {
   const { journal, profile } = options;
   const { form, entry } = observed;
   const archive = { envelope: reviewed.receipt.envelope ?? reviewed.receipt, packet: reviewed.packet,
     attachment_files: entry.evidence_review_attachment_files ?? [], attachment_sha256s: reviewed.attachments };
-  const history = [...(entry.gate4_history ?? [])];
-  const previouslyChecked = history.some(prior => prior.envelope.packet_sha256 === archive.envelope.packet_sha256);
-  if (!history.some(prior => prior.envelope.receipt_sha256 === review.receiptSha)) history.push(archive);
-  const { gate4_receipt, evidence_review_packet, evidence_review_packet_file, evidence_review_attachment_files, ...source } = entry;
-  const original = { ...source, gate4_history: history };
-  const corrections = correctedOriginals(entry, form, reviewed.receipt.corrections);
+  const previouslyChecked = entry.gate4_history?.some(prior => prior.envelope.packet_sha256 === archive.envelope.packet_sha256);
+  const original = archiveGate4Review(entry, archive);
+  const corrections = gate4CorrectedOriginals(entry, form, reviewed.receipt.corrections);
   const amended = corrections ? mergeCardObservation(original, corrections, { replaceLeafRanking: true }) : original;
-  const findings = review.candidate.evidence_review.review.subjects.filter(subject => gate4SubjectAction(subject) === 'recompute');
+  const findings = gate4RecalculationFindings(review.candidate);
   const priceFinding = findings.some(subject => subject.finding_kind === 'incorrect_price_or_margin');
-  // Attaching an arithmetic finding may suspend its ASIN. The comparison needs
-  // the original invoice/fee basis before that suspension, on the same peers.
-  const baselineBeforeCorrection = priceFinding && corrections && (alreadyAttached || findings.length > 1)
-    ? inspectEvidence(original, claim, options) : observed;
-  const originalMargin = baselineBeforeCorrection.margins;
-  const originalEconomicsSha = baselineBeforeCorrection.candidate
-    ? cardEconomicsSha256(baselineBeforeCorrection.candidate)
-    : null;
   const proposed = corrections?.sp_api_calibration_inputs?.feesEstimateRaw;
   const superseded = observed.candidate.sp_api_calibration?.fee_receipt_sha256s;
   if (priceFinding && proposed && corrections.raw_receipt_files?.length && superseded?.length) {
     archive.fee_amendment = { superseded, replacement: sha256Hex(canonicalJson(proposed)), files: corrections.raw_receipt_files };
   }
   const rebuilt = inspectEvidence(amended, claim, options);
-  const { candidate, factories, margins } = rebuilt;
+  const { candidate, margins } = rebuilt;
   let score = rebuilt.score;
-  const changedMargin = margins != null && canonicalJson(margins) !== canonicalJson(originalMargin ?? null);
-  const changedEconomics = changedMargin || (originalEconomicsSha !== null && cardEconomicsSha256(candidate) !== originalEconomicsSha);
-  const hasVerifiedCorrection = corrections != null &&
+  // Compare against what was signed, before a finding suspended any pricing peer.
+  const changedEconomics = cardEconomicsSha256(candidate) !== reviewed.packet.economics_sha256;
+  const hasVerifiedCorrection = corrections && Object.keys(corrections).some(key =>
+    canonicalJson(amended[key]) !== canonicalJson(original[key] ?? null)) &&
     (!corrections.sp_api_calibration_inputs || candidate.sp_api_calibration?.finalist_calibration_complete);
-  const stillPending = previouslyChecked || margins == null || (priceFinding && (!hasVerifiedCorrection || !changedEconomics));
+  const stillPending = previouslyChecked || margins == null || (!hasVerifiedCorrection && !changedEconomics) ||
+    (priceFinding && (!hasVerifiedCorrection || !changedEconomics));
   if (stillPending) {
     candidate.selection_hold = 'pending_evidence';
     score = scoreCandidate(candidate, profile);
@@ -523,6 +552,8 @@ function routeGate4Finding({ reviewed, review, claim, observed, options, already
     options.store.runInTransaction(() => {
       journal.progress(claim, nextAction, reviewCheckpoint);
       journal.step(claim, 'Gate4', 'recalculation_required', { ref: review.reviewId, sha256: review.receiptSha });
+      options.store.db.prepare('UPDATE reservoir_items SET manual_recheck_requested=0, updated_at=? WHERE reservoir_id=?')
+        .run(options.store._now(), claim.reservoir_id);
     });
     return { claim, continueForeground: true, nextAction };
   }
@@ -533,6 +564,7 @@ function routeGate4Finding({ reviewed, review, claim, observed, options, already
 async function completeResearch(claim, options, cursor, observed) {
   const { providers, manifest, journal, specBaseDir, profile } = options;
   let { form, entry, prepared, candidate, score, margins, factories } = observed;
+  const { evidenceReader } = prepared;
   const formId = form.form_id;
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
   const sourced = factories.checked_factory_quotes_count > 0;
@@ -540,7 +572,7 @@ async function completeResearch(claim, options, cursor, observed) {
   let reviewed = null;
   if (
     sourced && candidate.step5_research.missing_tasks.length &&
-    !candidate.selection_hold &&
+    canEnterStep5(candidate) &&
     margins?.[0] >= floor &&
     !['excluded', 'deferred'].includes(score.queue)
   ) {
@@ -549,9 +581,9 @@ async function completeResearch(claim, options, cursor, observed) {
     journal.beforeDispatch();
     const packets = readHandoff(
       await dispatchMissingCardStep5({ claim, form, candidate, score, entry, step5: providers.step5,
-        executeTasks: options.executeTasks && (input => options.executeTasks({ ...input, claim, journal, specBaseDir,
+        executeTasks: options.executeTasks && (input => options.executeTasks({ ...input, claim, journal, specBaseDir, evidenceReader,
           reassess: () => {
-            const current = makePrepared(entry, { ...options, asOfDate: claim.card_as_of_date }).boundBatch.candidates[0];
+            const current = makePrepared(entry, { ...options, evidenceReader, asOfDate: claim.card_as_of_date }).boundBatch.candidates[0];
             return { candidate: current, score: scoreCandidate(current, profile) };
           } })) }),
       specBaseDir,
@@ -559,7 +591,7 @@ async function completeResearch(claim, options, cursor, observed) {
     );
     journal.assertOwner();
     entry = { ...entry, step5_receipts: packets };
-    prepared = makePrepared(entry, { ...options, asOfDate: candidate.card_as_of_date });
+    prepared = makePrepared(entry, { ...options, evidenceReader, asOfDate: candidate.card_as_of_date });
     candidate = prepared.boundBatch.candidates[0];
     candidate.card_as_of_date = claim.card_as_of_date;
     score = scoreCandidate(candidate, profile);
@@ -593,7 +625,7 @@ async function completeResearch(claim, options, cursor, observed) {
       providers.review
         ? await providers.review({ claim, form, candidate, score, entry, batchId: journal.batchId,
           lookup: options.lookupFor?.(claim), serviceTier: options.serviceTier })
-        : savedReview ?? await options.reviewCard?.({ form, candidate, score, entry, specBaseDir }),
+        : savedReview ?? await options.reviewCard?.({ form, candidate, score, entry, specBaseDir, evidenceReader }),
       specBaseDir,
       cursor.stepId,
     );
@@ -613,15 +645,14 @@ async function completeResearch(claim, options, cursor, observed) {
     if (attachments.length !== (entry.evidence_review_attachment_files ?? []).length) {
       throw new Error('Gate-4 当前证据包中仍有未核实的附图。');
     }
-    review = applyCardReview(candidate, packet, currentPacket, attachments, options);
+    review = applyCardReview(candidate, packet, currentPacket, attachments, { ...options, score, entry });
     reviewed = { receipt: packet, packet: currentPacket, attachments };
     candidate = review.candidate;
     prepared.boundBatch.candidates[0] = candidate;
     score = scoreCandidate(candidate, profile);
   }
-  if (reviewed && review.candidate.evidence_review.review.subjects.some(subject => gate4SubjectAction(subject) === 'recompute')) {
-    return routeGate4Finding({ reviewed, review, claim, observed: { ...observed, entry }, options,
-      alreadyAttached: finalReview?.validated_envelope === true });
+  if (reviewed && gate4RecalculationFindings(review.candidate).length) {
+    return routeGate4Finding({ reviewed, review, claim, observed: { ...observed, entry }, options });
   }
   if (reviewed) journal.progress(claim, 'adjudicate', { entry: { ...entry, gate4_receipt: reviewed.receipt.envelope ?? reviewed.receipt,
     evidence_review_packet: reviewed.packet } });

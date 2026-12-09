@@ -16,6 +16,11 @@ const LB_TO_KG = 0.45359237;
 const round4 = v => Number(v.toFixed(4));
 const round6 = v => Number(v.toFixed(6));
 
+export function packageWithBareWeightFloor(pkg, bareSetGrams) {
+  const floorLb = bareSetGrams / 1000 / LB_TO_KG;
+  return pkg && pkg.unit_weight_lb < floorLb ? { ...pkg, unit_weight_lb: floorLb } : pkg;
+}
+
 function nearFbaTierLimit(pkg, tier, fee, feeInput) {
   // A package exactly one inch or a quarter pound below a published limit also needs a sample check.
   for (const [field, allowance] of [['length_in', 1], ['width_in', 1], ['height_in', 1], ['unit_weight_lb', 0.25]]) {
@@ -522,6 +527,7 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     ...promotion,
     quote_id,
     ...(package_source != null ? { package_source } : {}),
+    ...(input.bare_product_set_weight_g != null ? { bare_product_set_weight_g: input.bare_product_set_weight_g } : {}),
     assumptions: costLedger.assumptions,
     price_anchor: {
       value: price_usd,

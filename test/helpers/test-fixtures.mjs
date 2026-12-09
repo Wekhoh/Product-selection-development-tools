@@ -2,15 +2,7 @@
  * Shared synthetic fixture builders, CLI capture, temp-directory, and OpenAI test helpers.
  * Pure synthetic identifiers only (zero real ASINs, 1688 offers, or PII).
  */
-import {
-  chmodSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,8 +12,6 @@ import { openOpenAiBudgetLedger } from '../../src/openai/budget-ledger.mjs';
 export {
   STAGE4_AS_OF_DATE,
   makeSteadyPeer,
-  makeGate1AScenario,
-  registerStage4Form,
   makeDatedKeepaReceipt,
   makeSpApiCatalogItem,
   makeSpApiFeesEstimate,
@@ -73,23 +63,6 @@ export function makePeerPngDataUri(seed = 0) {
     pngChunk('IEND', Buffer.alloc(0)),
   ]);
   return `data:image/png;base64,${pngBytes.toString('base64')}`;
-}
-
-export const PEER_TINY_PNG_DATA_URI = makePeerPngDataUri(0);
-
-export function removeTemporaryFixtureDirectory(dir) {
-  try {
-    const makeWritable = p => {
-      try { chmodSync(p, 0o700); } catch { /* ignore */ }
-      try {
-        if (statSync(p).isDirectory()) {
-          for (const f of readdirSync(p)) makeWritable(join(p, f));
-        }
-      } catch { /* ignore */ }
-    };
-    makeWritable(dir);
-    rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 25 });
-  } catch { /* ignore Windows AV file lock */ }
 }
 
 export function withTempDir(prefixOrFn, maybeFn) {
@@ -158,27 +131,31 @@ export async function runCliMem(args, testHooks = undefined) {
   return { code, stdout, stderr };
 }
 
-export function reconcileEmptyTestBudget(ledger, monthUtc, { carryoverCents = 0, ...policy } = {}) {
-  return ledger.reconcileLegacySummary(
-    {
-      recognized_schema: true,
-      file_sha256: '0'.repeat(64),
-      month_utc: monthUtc,
-      total_rows: 0,
-      status_counts: {},
-      unresolved_count: 0,
-      blocking_reasons: [],
-      has_unresolved_holds: false,
-      same_month_reserved_cents: carryoverCents,
-    },
-    {
-      enable: true,
-      monthlyLimitCents: 20_000,
-      autoRechargeOffConfirmed: true,
-      hardMonthlyLimitConfirmed: true,
-      ...policy,
-    },
-  );
+export function configureTestBudget(ledger, {
+  accountScope = 'openai-default',
+  monthUtc,
+  carryoverCents = 0,
+  ...policy
+} = {}) {
+  ledger.configurePolicy({
+    accountScope,
+    enabled: true,
+    autoRechargeOffConfirmed: true,
+    hardMonthlyLimitConfirmed: true,
+    ...policy,
+  });
+  if (carryoverCents > 0) {
+    ledger.db.prepare(`
+      INSERT OR REPLACE INTO openai_legacy_carryover
+        (account_scope, month_utc, carryover_cents, source_sha256, summary_json, reconciled_at)
+      VALUES (?, ?, ?, ?, '{}', ?)
+    `).run(accountScope, monthUtc, carryoverCents, '0'.repeat(64), monthUtc + '-01T00:00:00Z');
+    ledger.db.prepare(`
+      UPDATE openai_budget_policy SET legacy_reconciled = 1, baseline_mode = 'synthetic_test_only',
+        legacy_reconciled_month_utc = ?, legacy_carryover_cents = ? WHERE account_scope = ?
+    `).run(monthUtc, carryoverCents, accountScope);
+  }
+  return ledger.getPolicy(accountScope);
 }
 
 export function makeActivatedTestBudgetDb(dir, optsOrName = {}) {
@@ -186,7 +163,6 @@ export function makeActivatedTestBudgetDb(dir, optsOrName = {}) {
   const {
     name = 'budget.sqlite',
     apiKey = 'sk-proj-synthetic-test-key-0123456789ABCDEF',
-    monthUtc = new Date().toISOString().slice(0, 7),
     monthlyLimitCents = 20_000,
   } = opts;
   const dbPath = join(dir, name);
@@ -195,11 +171,7 @@ export function makeActivatedTestBudgetDb(dir, optsOrName = {}) {
   const ledgerOpts = { testMode: true };
   const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
   try {
-    reconcileEmptyTestBudget(ledger, monthUtc, {
-      accountScope: 'openai-default',
-      allowSyntheticSummaryForTests: true,
-      monthlyLimitCents,
-    });
+    configureTestBudget(ledger, { monthlyLimitCents });
   } finally {
     ledger.close();
   }
@@ -262,28 +234,6 @@ export const DEFAULT_R59_UI_READBACK = Object.freeze({
   settlement_bar_visible: true,
   applied_quantity_confirmed: true,
 });
-
-export function makeOffPeakDeclaredScreenInputs(scenario) {
-  return {
-    profile_revision: 59,
-    id: scenario.id,
-    saleable_unit: '1 unit',
-    price_usd: scenario.price_usd,
-    fx_cny_per_usd: scenario.fx_cny_per_usd,
-    headhaul: { usd_per_unit: scenario.headhaul_usd, bond_included: true },
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    return_threshold: 0.081,
-    returns_processing_usd: 0,
-    is_apparel_or_shoes: false,
-    fulfillment_usd: scenario.fulfillment_usd,
-    placement_usd: scenario.placement_range_usd[1],
-    operating_period: 'off_peak',
-    other_applicable_usd: 0,
-    specific_rights_conflict: 'unknown',
-    strong_date_dependency: false,
-  };
-}
 
 export function makeOversizeScreeningInputs(overrides = {}) {
   return {

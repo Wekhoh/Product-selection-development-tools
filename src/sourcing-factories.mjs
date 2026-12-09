@@ -334,10 +334,6 @@ export function cluster1688OffersByIdentityAndImage(offers = [], { maxHammingDis
   };
 }
 
-export function selectRepresentativeOffersPerCluster(offers = [], options = {}) {
-  return cluster1688OffersByIdentityAndImage(offers, options).primary_offers;
-}
-
 export function sourcingQuoteFromRow(row) {
   const { pkg_json, fx_cny_per_usd, ...quote } = row;
   if (pkg_json != null) quote.pkg = JSON.parse(pkg_json);
@@ -360,6 +356,12 @@ export function sourcingQuoteFromRow(row) {
       if (parsedPlan?.vision_receipt_sha256) quote.vision_receipt_sha256 = parsedPlan.vision_receipt_sha256;
       if (parsedPlan?.vision_inspection) quote.vision_inspection = parsedPlan.vision_inspection;
       if (parsedPlan?.pkg_confirmed_by_factory === true) quote.pkg_confirmed_by_factory = true;
+      if (parsedPlan?.bare_product_set_weight_g > 0) quote.bare_product_set_weight_g = parsedPlan.bare_product_set_weight_g;
+      if (parsedPlan?.package_clamped_to_bare_envelope) {
+        quote.pkg_confirmed_by_factory = false;
+        quote.package_clamped_to_bare_envelope = true;
+        quote.outer_dimensions_mm = parsedPlan.outer_dimensions_mm;
+      }
       if (parsedPlan?.ui_readback && typeof parsedPlan.ui_readback === 'object') {
         quote.ui_readback = parsedPlan.ui_readback;
         quote.ui_readback_verified = !invalid1688ReadbackField(parsedPlan.ui_readback, { allowQuantityAlias: true });
@@ -583,17 +585,4 @@ export function factorySearchState(quotes, form, rankReceipt = null, asOf = null
     comparable_offers_exhausted: exhausted,
     needs_another_before_cost_kill: !exhausted && factories.length < BUSINESS_THRESHOLDS.min_1688_factories_before_cost_kill,
   };
-}
-
-export function shouldSupersedeSameSpecQuote(existingQuote, incomingQuote) {
-  if (!existingQuote || !incomingQuote) return false;
-  if (existingQuote.form_id !== incomingQuote.form_id || existingQuote.spec_version !== incomingQuote.spec_version) {
-    return false;
-  }
-  if (existingQuote.quote_status !== 'verified' || incomingQuote.quote_status !== 'verified') return false;
-  const normSpecKey = v => (typeof v === 'string' && v.trim() ? v.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase() : 'default');
-  if (normSpecKey(existingQuote.spec_variant_key) !== normSpecKey(incomingQuote.spec_variant_key)) return false;
-  const existingUnit = existingQuote.goods_cny_total / Math.max(1, existingQuote.actual_complete_sets || 100);
-  const incomingUnit = incomingQuote.goods_cny_total / Math.max(1, incomingQuote.actual_complete_sets || 100);
-  return Number.isFinite(existingUnit) && Number.isFinite(incomingUnit) && incomingUnit < existingUnit - 1e-6;
 }

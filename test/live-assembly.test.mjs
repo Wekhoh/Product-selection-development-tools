@@ -4,11 +4,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
-import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
+import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt, setQuoteDimensions } from './helpers/selection-evidence.mjs';
 import { canonicalJson } from '../src/utils/objects.mjs';
 import { resolveReceiptFile } from '../src/adapters/mcp-envelope.mjs';
 import { makeSpApiCatalogItem, makeSpApiFeesEstimate } from './helpers/stage4-fixtures.mjs';
 import { specificationSha256 } from '../src/candidate-specification.mjs';
+import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
+import { scoreCandidate } from '../src/scoring.mjs';
+import { buildCardReviewPacket } from '../src/card-review-packet.mjs';
 import { deepReceipts, investigation, reviewed, taskLine } from './helpers/card-receipts.mjs';
 import { runCliMem, SYNTHETIC_QUOTE_IMAGE, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
@@ -225,10 +228,12 @@ test('1688 checkout records pieces when a signed set-price readback reconciles t
       packet.receipt.receipt.model = 'gpt-6.1-terra';
       packet.receipt_sha256 = sha256Hex(canonicalJson(packet.receipt));
       const read = () => normalizeCanonical1688QuoteInput(quote, { baseDir: dir, form });
+      setQuoteDimensions(quote, { unit_weight_g: 120 });
       const good = read();
       assert.equal(good.quote_status, 'verified');
       assert.deepEqual(good.sku_lines, quote.sku_lines);
       assert.equal(good.actual_complete_sets, 100);
+      assert.equal(good.bare_product_set_weight_g, 3000);
       quote.unit_price_cny = quote.sku_lines[0].unit_price_cny;
       assert.equal(read().quote_status, 'verified');
       quote.sku_lines[0].ordered_qty = 2499;
@@ -274,6 +279,86 @@ test('a factory package uses measured sides and weight together or an explicit w
   });
 });
 
+test('a rigid bare product sets the lower bound on each sorted carton axis using only the stated clearance', async () => {
+  await withTempDirAsync('rigid-carton-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = investigation(store, dir, 'rigid-carton');
+      const form = store.getCandidateForm(entry.form.form_id);
+      const quote = entry.quotes_1688[0];
+      quote.form_id = form.form_id;
+      setQuoteDimensions(quote, {
+        bare_product_length_mm: 100, bare_product_width_mm: 75, bare_product_height_mm: 238,
+        pkg_length_mm: 80, pkg_width_mm: 230, pkg_height_mm: 110, package_weight_g: 1000,
+        packaging_trim_feasibility: 'not_feasible_bare_product_blocks',
+      });
+      const read = () => normalizeCanonical1688QuoteInput(quote, { form, baseDir: dir });
+      for (const [clearance, expected] of [[undefined, [238, 110, 80]], [10, [248, 110, 85]]]) {
+        quote.min_box_wall_clearance_mm = clearance;
+        const resolved = read();
+        assert.equal(resolved.pkg_confirmed_by_factory, false);
+        assert.equal(resolved.package_clamped_to_bare_envelope, true);
+        assert.deepEqual(['length_in', 'width_in', 'height_in'].map(key => Math.round(resolved.pkg[key] * 25.4)), expected);
+      }
+      delete quote.min_box_wall_clearance_mm;
+      setQuoteDimensions(quote, { bare_product_length_mm: null, bare_product_width_mm: null });
+      assert.deepEqual(read().outer_dimensions_mm, [238, 110, 80]);
+      quote.bare_product_pkg = { width_mm: 120 };
+      assert.deepEqual(read().outer_dimensions_mm, [238, 120, 80]);
+      delete quote.bare_product_pkg;
+      setQuoteDimensions(quote, { pkg_width_mm: 238 });
+      assert.equal(read().pkg_confirmed_by_factory, true, 'a rotated carton that fits exactly');
+      setQuoteDimensions(quote, { pkg_width_mm: 230, packaging_trim_feasibility: 'feasible_without_structural_risk' });
+      assert.equal(read().pkg_confirmed_by_factory, true);
+    } finally { store.close(); }
+  });
+});
+
+test('a smaller catalog carton cannot qualify a rigid SKU whose own carton crosses the margin floor', async () => {
+  await withTempDirAsync('carton-fees-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const price = fixtureProduct.screening.reference_price_usd.value;
+      const items = [{ asin: 'B0SYNPEER1', price, monthlySales: 1500 },
+        { asin: 'B0SYNPEER2', price, monthlySales: 1500, pkgDimensions: '15 x 8 x 4 inches', pkgWeight: '4 pounds' }];
+      const entry = investigation(store, dir, 'long-rigid-kit', { items });
+      entry.product_seasonality = 'seasonal';
+      setQuoteDimensions(entry.quotes_1688[0], {
+        bare_product_length_mm: 1200, bare_product_width_mm: 400, bare_product_height_mm: 270,
+        pkg_length_mm: 1190, pkg_width_mm: 410, pkg_height_mm: 280, package_weight_g: 8000,
+        packaging_trim_feasibility: 'not_feasible_bare_product_blocks',
+      });
+      const card = prepareLiveBatch({ store, profile: fixtureProfile, specBaseDir: dir, deferReview: true,
+        spec: { as_of_date: entry.as_of_date, candidates: [entry] } }).boundBatch.candidates[0];
+      const score = scoreCandidate(card, fixtureProfile);
+      const primary = score.operating_periods.find(period => period.id === 'off_peak');
+      const [low, high] = primary.diagnostics.economics.margin_range;
+      assert.ok(low < BUSINESS_THRESHOLDS.pre_ad_margin_floor && high >= BUSINESS_THRESHOLDS.pre_ad_margin_floor);
+      assert.equal(score.qualification.counts_toward_target, false);
+      const scenarios = (card.economics.operating_periods?.[0] ?? card.economics).scenarios;
+      const fulfillment = sc => sc.cost_ledger.lines.find(line => line.id === 'fulfillment').amount_usd;
+      assert.ok(fulfillment(scenarios.find(sc => sc.package_source === 'bare_product_envelope')) >
+        fulfillment(scenarios.find(sc => sc.package_source === 'sp_api_catalog')));
+      const median = scenarios.find(sc => sc.package_source === 'matched_peer_median_envelope');
+      assert.ok(median);
+      assert.notDeepEqual(median.cost_ledger.pkg, scenarios.find(sc => sc.package_source === 'sp_api_catalog').cost_ledger.pkg);
+      const peak = card.economics.operating_periods.find(period => period.id === 'peak');
+      const storage = source => peak.scenarios.find(sc => sc.package_source === source).cost_ledger.lines.find(line => line.id === 'storage');
+      assert.ok(storage('bare_product_envelope').amount_usd > storage('sp_api_catalog').amount_usd);
+      const quote = entry.quotes_1688[0];
+      delete quote.pkg;
+      setQuoteDimensions(quote, { package_weight_g: null, unit_weight_g: 3000, bare_product_width_mm: null, bare_product_height_mm: null });
+      const withoutGross = prepareLiveBatch({ store, profile: fixtureProfile, specBaseDir: dir, deferReview: true,
+        spec: { as_of_date: entry.as_of_date, candidates: [entry] } }).boundBatch.candidates[0];
+      const variants = withoutGross.economics.operating_periods[0].scenarios;
+      const envelope = variants.find(sc => sc.package_source === 'bare_product_envelope');
+      assert.ok(envelope);
+      assert.equal(Math.round(envelope.cost_ledger.pkg.length_in * 25.4), 1200);
+      assert.equal(envelope.cost_ledger.pkg.unit_weight_lb, variants.find(sc => sc.package_source === 'sp_api_catalog').cost_ledger.pkg.unit_weight_lb);
+    } finally { store.close(); }
+  });
+});
+
 test('listing leaf, peer leaf and fee category independently bind the catalogue package and white-label rate', async () => {
   await withTempDirAsync('category-economics-', async dir => {
     const store = openSelectionStore(':memory:');
@@ -294,6 +379,7 @@ test('listing leaf, peer leaf and fee category independently bind the catalogue 
       entry.target_leaf_node = '222222';
       const quote = entry.quotes_1688[0];
       delete quote.pkg_confirmed_by_factory;
+      setQuoteDimensions(quote, { unit_weight_g: 3000 });
       const read = () => prepareLiveBatch({ store, profile: fixtureProfile, specBaseDir: dir, deferReview: true,
         spec: { as_of_date: entry.as_of_date, candidates: [entry] } }).boundBatch.candidates[0];
       const scenario = card => (card.economics.operating_periods?.[0]?.scenarios ?? card.economics.scenarios)[0];
@@ -306,6 +392,8 @@ test('listing leaf, peer leaf and fee category independently bind the catalogue 
       assert.equal(result.cost_ledger.referral_terms.referral_fraction, 0.15);
       assert.equal(result.package_source, 'sp_api_catalog');
       assert.equal(result.cost_ledger.pkg.length_in, 17.5);
+      assert.equal(store.getQuotesForForm(name)[0].bare_product_set_weight_g, 3000);
+      assert.equal(Number(result.cost_ledger.pkg.unit_weight_lb.toFixed(4)), 6.6139);
       assert.match(result.assumptions.join(' '), /拿样|问厂/);
       entry.target_is_own_white_label = false;
       assert.equal(scenario(read()).cost_ledger.referral_terms.referral_fraction, 0.1125);
@@ -314,6 +402,7 @@ test('listing leaf, peer leaf and fee category independently bind the catalogue 
       const factoryScenario = scenario(read());
       assert.equal(factoryScenario.package_source, 'factory_quote');
       assert.equal(factoryScenario.cost_ledger.pkg.length_in, quote.pkg.length_in);
+      assert.equal(factoryScenario.cost_ledger.pkg.unit_weight_lb, quote.pkg.weight_lb);
       assert.equal(store.getQuotesForForm(name)[0].pkg_confirmed_by_factory, true);
       delete quote.pkg_confirmed_by_factory;
       delete quote.pkg;
@@ -322,6 +411,7 @@ test('listing leaf, peer leaf and fee category independently bind the catalogue 
       const medianScenario = scenario(read());
       assert.equal(medianScenario.package_source, 'matched_peer_median');
       assert.equal(medianScenario.cost_ledger.pkg.length_in, 12);
+      assert.equal(Number(medianScenario.cost_ledger.pkg.unit_weight_lb.toFixed(4)), 6.6139);
     } finally { store.close(); }
   });
 });
@@ -339,8 +429,55 @@ test('a row-only restrictions receipt inherits the ASIN recorded in the request 
         spec: { as_of_date: entry.as_of_date, candidates: [entry] } }).boundBatch.candidates[0];
       lookup('B0SYNOTHER');
       assert.throws(read, /ASIN/);
-      lookup(entry.sp_api_calibration_inputs.asin);
+      const asin = entry.sp_api_calibration_inputs.asin;
+      lookup(asin);
       assert.equal(read().sp_api_calibration.restrictions.restriction_scope, 'clear');
+      delete entry.sp_api_calibration_inputs.restrictionsRaw;
+      assert.equal(read().sp_api_calibration.finalist_calibration_complete, false);
+      const file = entry.raw_receipt_files.find(name => name.endsWith('-restrictionsRaw.json'));
+      store.recordHistoricalAttempt({ provider: 'sp_api', tool_name: 'listingsRestrictions_getListingsRestrictions',
+        status: 'completed', observation_cutoff_date: entry.as_of_date, params: { asin },
+        payload_sha256: sha256Hex(readFileSync(join(dir, file))), raw_artifact_path: file });
+      assert.equal(read().sp_api_calibration.finalist_calibration_complete, true);
+    } finally { store.close(); }
+  });
+});
+
+test('Gate-4 carries admitted prices, separate Shenzhen freight and a linkless ASIN-scoped restrictions receipt', async () => {
+  await withTempDirAsync('review-packet-prices-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const { entry, asin, spot, median, judge } = marketObservationCard(store, dir);
+      entry.selection_evidence.market_observation = judge();
+      const form = store.getCandidateForm(entry.form.form_id);
+      delete entry.sp_api_calibration_inputs.restrictionsRaw;
+      const file = 'spapi-rest-' + asin + '.json';
+      entry.raw_receipt_files = entry.raw_receipt_files.map(name => name.endsWith('-restrictionsRaw.json') ? file : name);
+      const restrictions = JSON.stringify({ restrictions: [] });
+      writeFileSync(join(dir, file), restrictions);
+      entry.quotes_1688[0].domestic_shipping_total_cny = 203;
+      const prepare = () => prepareLiveBatch({ store, profile: fixtureProfile, specBaseDir: dir, deferReview: true,
+        spec: { as_of_date: entry.as_of_date, candidates: [entry] } });
+      const prepared = prepare();
+      const candidate = prepared.boundBatch.candidates[0];
+      assert.equal(candidate.sp_api_calibration.finalist_calibration_complete, true);
+      const { packet } = buildCardReviewPacket({ form, entry, candidate, store, specBaseDir: dir, receiptDir: dir,
+        evidenceReader: prepared.evidenceReader });
+      const peer = packet.subjects.find(row => row.subject_id === asin);
+      assert.deepEqual([peer.spec.spot_price_usd, peer.spec.keepa_90d_median_usd], [spot, median]);
+      const quote = JSON.parse(packet.evidence.find(row => row.source_ref.startsWith('1688 screenshot')).summary);
+      assert.equal(quote.domestic_freight_advisory_cny_total, 203);
+      assert.deepEqual(quote.domestic_freight, { amount_usd: 0, status: 'not_applicable' });
+      assert.match(quote.pricing_basis, /ADR-0001/);
+      assert.ok(packet.evidence.some(row => row.kind === 'inference' && JSON.parse(row.summary).price_basis === 'verified_keepa_90d_median_usd'));
+      const restriction = { conditionType: 'new_new', reasons: [{ links: [{ resource: 'https://example.test/approval?asin=B0SYNOTHER' }] }] };
+      writeFileSync(join(dir, file), JSON.stringify({ restrictions: [restriction] }));
+      assert.equal(prepare().boundBatch.candidates[0].sp_api_calibration.finalist_calibration_complete, false);
+      writeFileSync(join(dir, file), restrictions);
+      store.recordHistoricalAttempt({ provider: 'sp_api', tool_name: 'sp_api_read_only',
+        observation_cutoff_date: entry.as_of_date, params: { endpoint: 'listingsRestrictions_getListingsRestrictions', parameters: { asin: 'B0SYNOTHER' } },
+        payload_sha256: sha256Hex(restrictions), status: 'completed', raw_artifact_path: file });
+      assert.equal(prepare().boundBatch.candidates[0].sp_api_calibration.finalist_calibration_complete, false);
     } finally { store.close(); }
   });
 });

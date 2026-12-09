@@ -52,9 +52,10 @@ export class SelectionRunJournal {
       if (limit > run.target) throw new Error('The batch target has already been reduced.');
       if (run.worker_token && !takeover && !frozen) throw new Error('此批次已有人续办；status 可直读在途动作。');
       this.token = randomUUID();
-      this.db.prepare(`UPDATE selection_runs SET target=?,dispatch_frozen=?,worker_token=?,context_json=COALESCE(context_json,?),
+      this.db.prepare(`UPDATE selection_runs SET target=?,dispatch_frozen=?,worker_token=?,context_json=?,
         status=?,updated_at=? WHERE batch_id=?`)
-        .run(limit, Number(frozen), this.token, JSON.stringify(context), frozen ? 'closing' : 'active', this.store._now(), this.batchId);
+        .run(limit, Number(frozen), this.token, JSON.stringify({ ...JSON.parse(run.context_json ?? '{}'), ...context }),
+          frozen ? 'closing' : 'active', this.store._now(), this.batchId);
       this.run = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(this.batchId);
       return this.run;
     });
@@ -88,7 +89,11 @@ export class SelectionRunJournal {
         entry_json=COALESCE(excluded.entry_json,selection_run_cards.entry_json),
         source_dir=COALESCE(excluded.source_dir,selection_run_cards.source_dir),
         sourcing_passed=COALESCE(?,selection_run_cards.sourcing_passed),
-        step5_prequalified=COALESCE(?,selection_run_cards.step5_prequalified), updated_at=excluded.updated_at`)
+        step5_prequalified=COALESCE(?,selection_run_cards.step5_prequalified),
+        decision_json=CASE WHEN excluded.next_action='investigate' THEN NULL ELSE selection_run_cards.decision_json END,
+        disposition=CASE WHEN excluded.next_action='investigate' THEN NULL ELSE selection_run_cards.disposition END,
+        gate4_delivered=CASE WHEN excluded.next_action='investigate' THEN 0 ELSE selection_run_cards.gate4_delivered END,
+        updated_at=excluded.updated_at`)
       .run(this.batchId, claim.reservoir_id, nextAction, encoded, sourceDir ?? null, Number(!!sourced),
         Number(!!prequalified), this.store._now(), sourced == null ? null : Number(sourced),
         prequalified == null ? null : Number(prequalified));
@@ -127,6 +132,7 @@ export class SelectionRunJournal {
     };
     this.store.runInTransaction(() => {
       if (this.token) this.assertOwner();
+      if (duplicate) this.bindForm(claim, form, claim.card_as_of_date);
       const decision = serializeCardArtifact(this.db, publishedCard);
       this.progress(claim, 'sealed', result.reviewCheckpoint ?? result.checkpoint);
       if (result.reviewCheckpoint) {
@@ -223,10 +229,18 @@ export class SelectionRunJournal {
       .all(this.batchId);
   }
 
-  hasEarlierClaim(claim, form) {
-    return Boolean(this.db.prepare(`SELECT 1 FROM reservoir_items
-      WHERE claim_batch_id=? AND form_id=? AND target_spec_version=? AND COALESCE(claim_sequence, 0) < ? LIMIT 1`)
-      .get(this.batchId, form.form_id, form.spec_version, claim.claim_sequence ?? 0));
+  bindFirstForm(claim, form, cardDay) {
+    return this.store.runInTransaction(() => {
+      if (this.token) this.assertOwner();
+      const owner = this.db.prepare(`SELECT 1 FROM reservoir_items r JOIN selection_run_cards c
+        ON c.batch_id=r.claim_batch_id AND c.reservoir_id=r.reservoir_id
+        WHERE c.batch_id=? AND r.form_id=? AND r.target_spec_version=? AND r.inspected_spec_sha256=?
+          AND r.reservoir_id<>? AND c.disposition IS NOT 'already_decided' LIMIT 1`)
+        .get(this.batchId, form.form_id, form.spec_version, form.spec_sha256, claim.reservoir_id);
+      if (owner) return false;
+      this.bindForm(claim, form, cardDay);
+      return true;
+    });
   }
 
   bindForm(claim, form, cardAsOfDate) {

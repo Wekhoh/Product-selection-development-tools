@@ -11,13 +11,8 @@ import {
   UNPUBLISHED_2027_Q4_PEAK_METADATA_NOTE,
 } from '../src/scoring.mjs';
 import { applyPeerComparabilityRulings } from '../src/peer-comparability-rulings.mjs';
-import {
-  buildPairedSeasonalOperatingPeriods,
-  buildEvergreen2027OffPeakEconomics,
-  ingestSellerSpriteMonthlyArchiveMarket,
-  ingestTrialSpecification,
-  resolveStage1QualitativeJudgments,
-} from '../src/raw-ingest.mjs';
+import { buildPairedSeasonalOperatingPeriods, buildEvergreen2027OffPeakEconomics, ingestTrialSpecification, resolveStage1QualitativeJudgments } from '../src/raw-ingest.mjs';
+import { ingestSellerSpriteMonthlyArchiveMarket } from '../src/adapters/index.mjs';
 import { renderReport } from '../src/report.mjs';
 import {
   loadR59Profile,
