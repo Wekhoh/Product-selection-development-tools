@@ -4,7 +4,8 @@ import { resolve } from 'node:path';
 import { assertNoRawPii, assertNonemptyString, containsRawEmail, containsSecretToken, redactRawEmails } from './contracts.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { reservoirPhysicalIdentity, sameSpecification } from './candidate-specification.mjs';
-import { PROMOTION_TRACKS } from './discovery-channels.mjs';
+import { DISCOVERY_CHANNELS, PROMOTION_TRACKS } from './discovery-channels.mjs';
+import { cosineSimilarity, storedVector } from './openai/embeddings.mjs';
 import { toUsSiteCalendarDate, validEvidenceDate } from './observations.mjs';
 import { assertPlainObject, canonicalJson, nonemptyStr, sha256Hex } from './utils/objects.mjs';
 
@@ -125,7 +126,8 @@ function comparePriority(a, b) {
 
 export const RESERVOIR_ADDITIVE_COLUMNS = {
   discovery_waves: { batch_id: 'TEXT' },
-  reservoir_items: { claim_batch_id: 'TEXT', origin_reservoir_id: 'TEXT', card_as_of_date: 'TEXT' },
+  reservoir_items: { claim_batch_id: 'TEXT', origin_reservoir_id: 'TEXT', card_as_of_date: 'TEXT',
+    embedding: 'BLOB', embedding_model: 'TEXT', curator_hints_json: "TEXT NOT NULL DEFAULT '{}'" },
   selection_runs: {
     batch_started_at: 'TEXT', batch_completed_at: 'TEXT', context_json: 'TEXT', worker_token: 'TEXT',
     dispatch_frozen: 'INTEGER NOT NULL DEFAULT 0',
@@ -295,8 +297,63 @@ export class ReservoirStore {
       .run(Number(resetStatus), Number(banned), previous.form_id);
   }
 
-  // Each input is one observed lead. The curator supplies the semantic key and the
-  // physical attributes. Only color is excluded from the physical comparison.
+  discoveryContext() {
+    const db = this.store.db;
+    // Read-only status also supports sealed catalogs created before embeddings were stored.
+    const columns = db.prepare('PRAGMA table_info(reservoir_items)').all().map(row => row.name);
+    const vectorsProjection = columns.includes('embedding') ? ',embedding_model,embedding' : '';
+    const rows = columns.length ? db.prepare(`SELECT synonym_cluster_key,canonical_label,form_id,physical_spec_json,
+      source_channels_json,merge_provenance_json${vectorsProjection} FROM reservoir_items ORDER BY synonym_cluster_key`).all() : [];
+    const catalog = rows.map(row => ({ synonym_cluster_key: row.synonym_cluster_key, canonical_label: row.canonical_label,
+      form_id: row.form_id, physical_spec: JSON.parse(row.physical_spec_json), channels: JSON.parse(row.source_channels_json) }));
+    const vectors = rows.map(row => storedVector(row.embedding));
+    const physicalGroups = Map.groupBy(rows.filter(row => row.physical_spec_json !== '{}'), row => row.physical_spec_json);
+    const clusters = rows.map((row, i) => ({ cluster: row.synonym_cluster_key,
+      lead_count: JSON.parse(row.merge_provenance_json).length, channels: catalog[i].channels,
+      same_physical_spec_clusters: physicalGroups.get(row.physical_spec_json)?.length ?? null, nearest_semantic_cluster: null }));
+    for (let i = 0; i < rows.length; i++) {
+      if (!vectors[i]) continue;
+      for (let j = i + 1; j < rows.length; j++) {
+        if (!vectors[j] || rows[i].embedding_model !== rows[j].embedding_model) continue;
+        const cosine = cosineSimilarity(vectors[i], vectors[j]);
+        if (cosine == null) continue;
+        for (const [from, to] of [[i, j], [j, i]]) {
+          if (cosine > (clusters[from].nearest_semantic_cluster?.cosine ?? -Infinity)) {
+            clusters[from].nearest_semantic_cluster = { cluster: clusters[to].cluster, cosine };
+          }
+        }
+      }
+    }
+    // The most recent wave that actually observed each channel supplies its yield window.
+    const recent = this.store._hasTable('selection_wave_artifacts') && this.store._hasTable('discovery_waves') ? db.prepare(`WITH observed AS (
+      SELECT w.wave_id, w.rowid AS wave_order, a.rowid AS artifact_id,
+        p.value->>'channel_id' AS channel, p.value->>'query' AS query
+      FROM discovery_waves w JOIN json_each(w.planned_queries_json) p
+      JOIN selection_wave_artifacts a ON a.wave_id=w.wave_id AND a.step='channel_intake'
+        AND a.subject=COALESCE(p.value->>'plan_key', p.value->>'source_id')
+      WHERE json_extract(a.artifact_json,'$.status')='verified'
+    ), ranked AS (SELECT *, MAX(wave_order) OVER (PARTITION BY channel) AS latest FROM observed)
+    SELECT r.channel, r.wave_id, r.query, COUNT(lead.key) AS observed_rows,
+      SUM(CASE WHEN lead.value->>'source_channel'=r.channel THEN 1 ELSE 0 END) AS hits
+    FROM ranked r JOIN selection_wave_artifacts a ON a.rowid=r.artifact_id
+    LEFT JOIN json_each(a.artifact_json, '$.facts.leads') lead ON true
+    WHERE r.wave_order=r.latest GROUP BY r.artifact_id ORDER BY r.artifact_id`).all() : [];
+    const yields = new Map();
+    for (const row of recent) {
+      const observations = yields.get(row.channel) ?? { wave_id: row.wave_id, queries: [] };
+      observations.queries.push({ query: row.query, hits: row.hits, observed_rows: row.observed_rows });
+      yields.set(row.channel, observations);
+    }
+    const channels = Object.values(DISCOVERY_CHANNELS).filter(c => c.direction && c.active !== false);
+    const channelYield = channels.map(channel => {
+      const recent = yields.get(channel.channel_id);
+      const queries = recent?.queries ?? [];
+      return { direction: channel.direction, channel_id: channel.channel_id, wave_id: recent?.wave_id ?? null,
+        queries, hit_rate: queries.length ? queries.filter(q => q.hits > 0).length / queries.length : null, unexplored: !recent };
+    });
+    return { existing_reservoir_catalog: catalog, reservoir_crowding_summary: clusters, channel_yield_summary: channelYield };
+  }
+
   upsertReservoirItem(input) {
     assertPlainObject(input, 'reservoir lead');
     assertNoRawPii(input, 'reservoir lead');
@@ -334,26 +391,35 @@ export class ReservoirStore {
       const provenance = JSON.parse(old?.merge_provenance_json ?? '[]');
       const channels = JSON.parse(old?.source_channels_json ?? '[]');
       const corroborates = !provenance.some(p => p.wave_id === hit.wave_id && p.source_channel === hit.source_channel);
-      if (!channels.includes(hit.source_channel)) channels.push(hit.source_channel);
+      for (const channel of [hit.source_channel, ...(input.evidence_links ?? []).filter(link => link.link_role === 'corroboration').map(link => link.source_channel)]) {
+        if (!channels.includes(channel)) channels.push(channel);
+      }
       const duplicate = provenance.some(p => p.wave_id === hit.wave_id && p.source_channel === hit.source_channel && p.lead_id === hit.lead_id);
-      if (!duplicate) provenance.push(hit);
+      if (!duplicate) provenance.push({ ...hit, link_role: input.link_role ?? (provenance.length ? 'corroboration' : 'primary_discovery'),
+        ...(input.evidence_links?.length ? { evidence_links: input.evidence_links } : {}) });
+      const hints = { ...JSON.parse(old?.curator_hints_json ?? '{}') };
+      for (const field of ['contains_wood_or_bamboo', 'contains_magnet', 'fba_rate_card_family', 'search_term_hints', 'buyer_task', 'saleable_components']) {
+        if (Array.isArray(input[field])) {
+          hints[field] = [...new Set([...(hints[field] ?? []), ...input[field]])];
+        } else if (input[field] != null && !(input[field] === 'unknown' && hints[field] != null)) hints[field] = input[field];
+      }
       const track = [old?.promotion_track, input.promotion_track].includes(STEADY) ? STEADY
         : channels.length > 1 ? 'track_a_resonance' : input.promotion_track ?? old?.promotion_track ?? null;
       const now = this.store._now();
       return db.prepare(`INSERT INTO reservoir_items(reservoir_id, synonym_cluster_key, canonical_label, primary_direction,
         physical_spec_json, merge_provenance_json, source_channels_json, corroboration_count, promotion_track,
-        form_id, target_spec_version, potential_rank, potential_rationale_zh, ranker_attempt_id, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+        form_id, target_spec_version, potential_rank, potential_rationale_zh, ranker_attempt_id, status, created_at, updated_at,curator_hints_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
         ON CONFLICT(synonym_cluster_key) DO UPDATE SET merge_provenance_json = excluded.merge_provenance_json,
           source_channels_json = excluded.source_channels_json, corroboration_count = excluded.corroboration_count,
           physical_spec_json = CASE WHEN physical_spec_json = '{}' THEN excluded.physical_spec_json ELSE physical_spec_json END,
           promotion_track = excluded.promotion_track, form_id = excluded.form_id, target_spec_version = excluded.target_spec_version,
           potential_rank = excluded.potential_rank, potential_rationale_zh = excluded.potential_rationale_zh,
-          ranker_attempt_id = excluded.ranker_attempt_id, updated_at = excluded.updated_at RETURNING *`)
+          ranker_attempt_id = excluded.ranker_attempt_id, updated_at = excluded.updated_at,curator_hints_json=excluded.curator_hints_json RETURNING *`)
         .get(old?.reservoir_id ?? randomUUID(), key, label, input.primary_direction, identity,
           canonicalJson(provenance), canonicalJson(channels), (old?.corroboration_count ?? 0) + Number(corroborates),
           track, formId, targetVersion, input.potential_rank ?? old?.potential_rank ?? null,
-          input.potential_rationale_zh ?? old?.potential_rationale_zh ?? null, input.ranker_attempt_id ?? old?.ranker_attempt_id ?? null, now, now);
+          input.potential_rationale_zh ?? old?.potential_rationale_zh ?? null, input.ranker_attempt_id ?? old?.ranker_attempt_id ?? null, now, now, canonicalJson(hints));
     });
   }
 
@@ -444,9 +510,9 @@ export class ReservoirStore {
         this.store.db.prepare(`INSERT INTO reservoir_items(
           reservoir_id, origin_reservoir_id, synonym_cluster_key, canonical_label, primary_direction, source_channels_json,
           corroboration_count, physical_spec_json, merge_provenance_json, promotion_track, potential_rank,
-          form_id, target_spec_version, inspected_spec_sha256, card_as_of_date, status, created_at, updated_at)
+          form_id, target_spec_version, inspected_spec_sha256, card_as_of_date, status, created_at, updated_at, curator_hints_json)
           SELECT ?, reservoir_id, ?, ?, primary_direction, source_channels_json, corroboration_count, ?, merge_provenance_json,
-            promotion_track, potential_rank, ?, ?, ?, ?, 'queued', ?, ? FROM reservoir_items WHERE reservoir_id=?
+            promotion_track, potential_rank, ?, ?, ?, ?, 'queued', ?, ?, curator_hints_json FROM reservoir_items WHERE reservoir_id=?
           ON CONFLICT(synonym_cluster_key) DO NOTHING`)
           .run(randomUUID(), key, form.label, identity, form.form_id, form.spec_version, form.spec_sha256,
             entry.card_as_of_date, now, now, claim.reservoir_id);

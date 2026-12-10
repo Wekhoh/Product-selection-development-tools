@@ -13,6 +13,7 @@
  *  - 50%-discount Batch `.jsonl` builder/parser & durable upload-bound submission (`/v1/responses`)
  */
 import { mapDecisionAnswers } from './decision-answers.mjs';
+import { EMBEDDING_MODEL, embeddingVector } from './embeddings.mjs';
 import { reconcileBatchFilesByCustomId } from './batch-reconciliation.mjs';
 export { reconcileBatchFilesByCustomId };
 import {
@@ -2825,6 +2826,45 @@ export class OpenAiClient {
     }
   }
 
+  async createEmbedding(request, policy = {}) {
+    const eff = this._resolveEffectivePolicy(policy);
+    const ledger = this._requireBillableLedger(eff);
+    if (request.model !== EMBEDDING_MODEL || typeof request.input !== 'string' || !request.input.trim() ||
+        request.encoding_format !== 'float' || !Number.isInteger(request.dimensions) || request.dimensions < 1 || request.dimensions > 1536) {
+      throw new OpenAiValidationError('Invalid embeddings request.');
+    }
+    const wire = { model: request.model, dimensions: request.dimensions, input: request.input, encoding_format: 'float' };
+    assertCleanOutgoingPayload(wire, 'embeddings_request');
+    const { apiKey, credentialFingerprintSha256 } = this._resolveApiKeyAndFingerprint(eff);
+    const body = JSON.stringify(wire);
+    const endpoint = '/v1/embeddings';
+    const signal = buildTimeoutSignal(eff.timeoutMs, eff.signal);
+    const attempt = ledger.reserveBillableRequest({ ...eff.selectionWork, logicalRequestId: eff.logicalRequestId,
+      accountScope: eff.accountScope, monthUtc: eff.monthUtc, allowTestClockOverride: eff.allowTestClockOverride,
+      endpoint, model: wire.model, origin: this.baseOrigin, apiBaseUrl: eff.baseUrl, storeMode: false,
+      credentialFingerprintSha256, isLiveTransport: eff.isLiveTransport, reservedCents: 0,
+      payloadSha256: computeRequestPayloadSha256(endpoint, body) });
+    const response = await this._postAdmittedOnce(eff, apiKey, attempt, body, signal);
+    try {
+      const { sanitizedBody: data, originalBodySha256 } = await this._readAdmittedPost(response, apiKey, attempt, eff);
+      const tokens = data?.usage?.prompt_tokens;
+      const knownUsage = Number.isSafeInteger(tokens) && tokens >= 0 && data?.model === wire.model;
+      // text-embedding-3-small costs $0.02 per million input tokens, rounded up to ledger microdollars.
+      const cost = knownUsage ? Number((BigInt(tokens) * 20_000n + 999_999n) / 1_000_000n) : null;
+      const evidence = { httpStatus: response.status, rawReceipt: data, originalBodySha256, usage: data?.usage };
+      if (isAmbiguousHttpStatus(response.status) || (response.ok && !knownUsage)) {
+        holdAmbiguousPost(ledger, attempt, { ...evidence, reason: 'Embedding charge needs reconciliation.' });
+      }
+      if (!response.ok) rejectPost(ledger, attempt, { ...evidence, usageCostMicros: cost, diagnosticReason: 'Embedding request rejected.' });
+      const vector = embeddingVector(data, wire);
+      ledger.recordTerminalOutcome(attempt.attempt_id, { ...evidence, status: 'completed', usageCostMicros: cost,
+        contentStatus: vector ? 'usable' : 'invalid', providerModel: data.model });
+      return vector;
+    } catch (error) {
+      this._handlePostDispatchUnexpectedError(error, ledger, attempt, apiKey, response.status);
+    }
+  }
+
   /**
    * POST /v1/responses — Defaults to `gpt-6.1-terra`, `reasoning: { effort: 'xhigh' }`,
    * `max_output_tokens: 24576`. Blocks Astra, forbids `stream`, enforces `web_search` `1..5` allowlist,
@@ -3206,7 +3246,7 @@ export class OpenAiClient {
       }
     }
 
-    if (!row.provider_response_id) {
+    if (policy.cacheOnly || !row.provider_response_id) {
       return {
         ok: false,
         usable: false,
@@ -3216,7 +3256,7 @@ export class OpenAiClient {
         logical_request_id: lineSpec?.workflow_context?.logical_request_id ?? row.logical_request_id,
         provider_response_id: null,
         batch_custom_id: cleanCustomId,
-        reason: 'missing_provider_response_id',
+        reason: row.provider_response_id ? 'batch_output_not_cached' : 'missing_provider_response_id',
       };
     }
 
@@ -3255,6 +3295,9 @@ export class OpenAiClient {
     }
     if (row.endpoint === '/v1/responses') {
       return { ...this._backgroundActiveEnvelope(row, null, true), usage_cost_micros: 0, reused_from_ledger: true };
+    }
+    if (row.endpoint === '/v1/embeddings') {
+      return { vector: embeddingVector(row.raw_receipt, request), usage_cost_micros: 0, reused_from_ledger: true };
     }
     const mapped = mapDecisionAnswers(row.raw_receipt, validateDecisionQuestions(request.questions), true,
       text => scrubTextForReceipt(text, apiKey));

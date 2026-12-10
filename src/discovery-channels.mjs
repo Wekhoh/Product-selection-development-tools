@@ -25,6 +25,11 @@ export const DISCOVERY_ROUTES = Object.freeze([
 ]);
 
 export const DISCOVERY_CHANNELS = Object.freeze({
+  ss_product_listing: Object.freeze({
+    channel_id: 'ss_product_listing', direction: 2, label: 'Observed Amazon Product Listings',
+    route: 'in_site_product_market', entry_group: 'in_site', provider: 'sellersprite',
+    non_keyword_origin: true, default_opportunity_types: Object.freeze(['unclassified']),
+  }),
   ss_boutique_storefront_mining: Object.freeze({
     channel_id: 'ss_boutique_storefront_mining',
     direction: 2,
@@ -80,6 +85,7 @@ export const DISCOVERY_CHANNELS = Object.freeze({
     minimum_reference_price_usd: BUSINESS_THRESHOLDS.minimum_reference_price_usd,
     tool_hint: 'Real search-query tables for companion accessories, disambiguated by LLM with third-party marks excluded from product and packaging',
     non_keyword_origin: false,
+    extract_purchase_phrase: true,
     default_opportunity_types: Object.freeze(['steady', 'supply_gap']),
   }),
   reddit: Object.freeze({
@@ -415,6 +421,53 @@ export function resolveChannelMeta(sourceChannel, explicitRoute = null, explicit
  * Classify a candidate form into Track A (multi-entry resonance), Track B (single breakout),
  * or Track C (single-signal steady niche sample — prevents starving steady low-hype niches).
  */
+export function goesToReservoirCurator(lead) {
+  return lead.gate0_status === 'allowed' || lead.gate0_status === 'unknown' || lead.needs_terra_gate0_confirmation === true;
+}
+
+export function isStorefrontChannel(id) {
+  return id === 'ss_boutique_storefront_mining' || id === 'ss_whitehat_launchpad_storefront';
+}
+
+export function storefrontObservation(rows, { sellerId, catalogSeller, summary = {}, complete, observedAt }) {
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const seller = row => row.seller_id ?? row.sellerId ?? row.seller?.id;
+  const identity = sellerId ?? catalogSeller;
+  if (!identity || rows.some(row => (seller(row) ?? catalogSeller) !== identity)) return null;
+  const families = Map.groupBy(rows, row => row.parentAsin ?? row.parent_asin ?? row.parent ??
+    (row.is_parent === true || row.variation_type === 'parent' ? row.asin : undefined));
+  if (families.has(undefined) || (complete === true && families.size < 2)) return null;
+  const catalog = [...families].map(([parent, group]) => {
+    const row = group[0];
+    // Child-ASIN rows cannot silently stand in for their entire parent's revenue.
+    const units = row.parentMonthlySales ?? (group.length === 1 ? row.monthlySales ?? row.monthly_sales ?? row.totalUnits ?? row.units : null);
+    const revenue = row.parentMonthlyRevenue ?? (group.length === 1 ? row.monthlyRevenue ?? row.monthly_revenue_usd ?? row.totalAmount ?? row.totalRevenue ?? row.revenue : null);
+    return { parent_asin: parent, asin: row.asin, title: row.title ?? row.product_name, monthly_sales: units,
+      monthly_revenue_usd: revenue, price_usd: row.price ?? null };
+  });
+  const sales = catalog.map(row => row.monthly_sales);
+  const revenue = catalog.map(row => row.monthly_revenue_usd);
+  const newcomers = rows.flatMap(row => {
+    const date = row.availableDate ?? row.listing_date;
+    const days = row.age_days ?? row.daysOnMarket ?? Math.floor((Date.parse(observedAt) - Date.parse(date)) / 86400000);
+    if (!Number.isFinite(days) || days < 0 || days > BUSINESS_THRESHOLDS.boutique_breakout_max_age_days) return [];
+    return [{ asin: row.asin, age_days: days, organic_traffic: row.organic_traffic ?? row.organicTraffic ?? null }];
+  });
+  const whole = complete === true;
+  const observed = { seller_id: identity, observed_parents: families.size, pagination_complete: whole,
+    parent_count: summary.parent_count ?? (whole ? families.size : null),
+    active_share: summary.active_share ?? (whole && sales.every(Number.isFinite) ? sales.filter(n => n > 0).length / sales.length : null),
+    monthly_revenue_usd: summary.monthly_revenue_usd ?? (whole && revenue.every(Number.isFinite) ? revenue.reduce((a,b) => a + b, 0) : null),
+    parent_catalog: catalog, newcomer_organic_observations: newcomers,
+    age_coverage_complete: rows.every(row => Number.isFinite(row.age_days ?? row.daysOnMarket) || Number.isFinite(Date.parse(row.availableDate ?? row.listing_date))) };
+  return { ...observed, observation_status: storefrontStatus(observed) };
+}
+
+export function storefrontStatus(observation) {
+  return observation.pagination_complete && observation.active_share != null && observation.monthly_revenue_usd != null &&
+    observation.age_coverage_complete && observation.newcomer_organic_observations.every(row => row.organic_traffic != null) ? '试跑观测' : '待核';
+}
+
 export function classifyPromotionTrack({
   leads = [],
   opportunity_type = 'unclassified',

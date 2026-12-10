@@ -1,4 +1,5 @@
 import { BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
+import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
 import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
 import { reservoirPhysicalIdentity, sameSpecification, specificationSha256 } from './candidate-specification.mjs';
 import { prepareLiveBatch } from './live-assembly.mjs';
@@ -202,13 +203,18 @@ function earlyObservation(entry, claim, context) {
   return main ? 'pagination' : 'main_entry';
 }
 
-function nextMarketObservation(observed) {
+function nextMarketObservation(observed, useNativeMarket = false) {
   if (['excluded','deferred'].includes(observed.score.queue) || observed.score.effective_disposition === 'private_mold_reserved') return null;
   const checks = observed.candidate.selection_checks ?? {};
   const missingStep = ['main_entry','pagination','visual_peers'].find(step => !checks[step]) ??
     (!checks.price_band && !checks.keepa_peers_observed ? 'price_band' : null);
+  const needsMarketJudge = useNativeMarket && ((!observed.entry.candidate && observed.entry.curator_hints) || observed.entry.market_observation_input) &&
+    !observed.candidate.market_observation &&
+    !observed.entry.selection_evidence?.market_observation && Object.keys(observed.candidate.keepa_peer_facts_by_asin ?? {}).length > 0;
   if (missingStep) return missingStep;
+  if (needsMarketJudge) return 'price_band';
   if (!checks.price_band) return null;
+  if (observed.entry.quotes_1688?.some(quote => quote.vision_input && !quote.vision_receipt)) return 'inspect_factory_images';
   return !observed.quotes.length ? observed.candidate.sourcing_search_action ?? 'first_factory' : null;
 }
 
@@ -322,13 +328,21 @@ export function recordSelectionCardStep(store, { batchId, reservoirId, step, fra
     const journal = new SelectionRunJournal(store, batchId, run.as_of_date, run.target, run.report_dir, { existingRun: run });
     const card = journal.card(claim);
     const expected = card?.next_action ?? 'investigate';
-    if (step !== expected) throw new Error('当前唯一下一步为 ' + expected);
+    let entry = journal.savedEntry(card);
+    // A built-in investigation may already have bound the form before its operator receipt arrives.
+    const repeatForm = step === 'investigate' && expected === 'main_entry' && entry?.curator_hints &&
+      fragment?.form?.form_id === claim.form_id &&
+      specificationSha256(fragment.form) === claim.inspected_spec_sha256;
+    if (step !== expected && !repeatForm) throw new Error('当前唯一下一步为 ' + expected);
     const context = JSON.parse(run.context_json);
-    const specBaseDir = card?.source_dir ?? sourceDir;
+    const specBaseDir = card?.entry_json && step !== 'investigate' ? card.source_dir ?? sourceDir : sourceDir;
     fragment = rebaseCardEvidence(fragment, sourceDir, specBaseDir);
     const options = { store, journal, profile: context.profile, batchId, asOfDate: run.as_of_date, dbPath: store.dbPath,
       specBaseDir, manifest: {}, receiptStoreDir: context.receiptStoreDir, testHooks, enrichBatchFn };
-    let entry = journal.savedEntry(card);
+    if (repeatForm) {
+      const { curator_hints, ...draft } = entry;
+      entry = rebaseCardEvidence(draft, card.source_dir, specBaseDir);
+    }
     if (step === 'Step5') entry = mergeCardObservation(entry,{ step5_receipts: fragment });
     else if (step === 'Gate4') entry = { ...entry, gate4_receipt: fragment.corrections && fragment.envelope
       ? { envelope: fragment.envelope, corrections: fragment.corrections } : fragment.envelope ?? fragment,
@@ -377,7 +391,8 @@ export async function investigate(claim, options, cursor) {
     // Ordinary replay can fill gaps in the stored record while preserving observations already made.
     if (supplement) record = isOwnerRecheck ? supplement : mergeCardObservation(rebaseCardEvidence(supplement, importedDir, specBaseDir), savedEntry);
   }
-  const providerContext = { asOfDate, batchId: journal.batchId, reservoirId: claim.reservoir_id,
+  const providerContext = { asOfDate, batchId: journal.batchId, reservoirId: claim.reservoir_id, baseDir: specBaseDir,
+    evidenceReader: new CanonicalEvidenceReader(specBaseDir),
     lookup: options.lookupFor?.(claim), beforeDispatch: () => journal.beforeDispatch() };
   const observe = async (action, entry, observed, usesBrowser = false) => {
     cursor.stepId = action;
@@ -386,6 +401,7 @@ export async function investigate(claim, options, cursor) {
     if (!providers.observe) throw new Error('等待本步实查原件：' + action);
     const fragment = await options.runObservation(usesBrowser, async () =>
       readHandoff(await providers.observe({ ...providerContext, claim, action, entry,
+        candidate: observed?.candidate, marketPeers: observed?.prepared.selectionById.get(observed.form.form_id)?.listings,
         public_design_patents: observed?.candidate.public_design_patents ?? [] }), specBaseDir, action));
     journal.assertOwner();
     const combined = action === 'next_complete_factory' ? mergeNextFactory(entry, fragment) : mergeCardObservation(entry, fragment);
@@ -440,14 +456,9 @@ export async function investigate(claim, options, cursor) {
   journal.progress(claim, 'adjudicate', { entry: selected, sourceDir: specBaseDir });
   const { form } = observed,
     formId = form.form_id;
-  for (const hit of JSON.parse(claim.merge_provenance_json)) {
-    if (store.db.prepare('SELECT 1 FROM raw_leads WHERE lead_id=?').get(hit.lead_id)) {
-      store.linkLeadToForm({ lead_id: hit.lead_id, form_id: formId, link_role: 'primary_discovery' });
-    }
-  }
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
   let next;
-  while ((next = nextMarketObservation(observed)) != null) {
+  while ((next = nextMarketObservation(observed, options.nativeMarket)) != null) {
     const usesBrowser = !['main_entry', 'pagination', 'visual_peers', 'price_band'].includes(next);
     observed = inspectEvidence(await observe(next, observed.entry, observed, usesBrowser), claim, options);
   }
@@ -460,14 +471,15 @@ export async function investigate(claim, options, cursor) {
       ? await options.runObservation(true, async () => readHandoff(await providers.nextFactory({
         ...providerContext, claim, form, entry: observed.entry, factories: observed.factories,
       }), specBaseDir, cursor.stepId))
-      : providers.observe ? await observe(cursor.stepId, observed.entry, observed, true) : followups.shift();
+      : followups.length ? followups.shift() : providers.observe && await observe(cursor.stepId, observed.entry, observed, true);
     if (!addition) throw new Error('等待下一家齐套源头厂的完整报价或已核实的穷尽回执。');
     journal.assertOwner();
     const received = readHandoff(addition, specBaseDir, cursor.stepId);
     const updated = inspectEvidence(mergeNextFactory(observed.entry, received), claim, options);
     journal.progress(claim, needsNextFactory(updated) ? 'next_complete_factory' : 'adjudicate',
       { entry: updated.entry, sourceDir: specBaseDir });
-    if (needsNextFactory(updated) && updated.quotes.length <= observed.quotes.length &&
+    const acquiredRanking = !readOfferRankReceipt(observed.entry, specBaseDir) && readOfferRankReceipt(updated.entry, specBaseDir);
+    if (!acquiredRanking && needsNextFactory(updated) && updated.quotes.length <= observed.quotes.length &&
         updated.factories.checked_factory_quotes_count <= observed.factories.checked_factory_quotes_count) {
       throw new Error('下一家工厂回执缺少新的有效报价或已核实的穷尽证据。');
     }
@@ -489,7 +501,7 @@ export async function investigate(claim, options, cursor) {
     cursor.stepId = 'sp_api_finalist';
     journal.progress(claim, cursor.stepId, { sourced: true });
     await options.runObservation(false, async () => {
-      const context = { ...providerContext, claim, form, entry: observed.entry };
+      const context = { ...providerContext, claim, form, entry: observed.entry, candidate: observed.candidate };
       const additional = providers.calibrate ? await providers.calibrate(context) :
         await providers.observe?.({ ...context, action: cursor.stepId, public_design_patents: observed.candidate.public_design_patents ?? [] });
       journal.assertOwner();

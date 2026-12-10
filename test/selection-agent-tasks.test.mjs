@@ -233,12 +233,11 @@ test('wave plans bind every query and channel to an admitted receipt row', () =>
     { ...list, channel_id: '1688_rising_potential_lists', value: '可拆式桌面支架' },
     { kind: 'listing', channel_id: 'etsy', reference_price_usd: 70 },
     { kind: 'product_listing', channel_id: 'ss_supply_gap_low_rating', provider: 'sellersprite' }]) {
-    const queries = ['removable desk stand', 'folding monitor stand', 'tabletop holder'];
+    const queries = ['removable desk stand', 'folding monitor stand', 'tabletop holder', 'clamp-on desk stand'];
     const plans = extracted(queries, source);
     assert.deepEqual(plans.map(row => row.query), queries);
-    assert.equal(new Set(plans.map(row => row.plan_key)).size, 3);
+    assert.equal(new Set(plans.map(row => row.plan_key)).size, queries.length);
     assert.ok(plans.every(row => row.receipt_ref === seed.receipt_ref));
-    assert.throws(() => extracted([...queries, 'fourth stand'], source), /too many/i);
     assert.throws(() => extracted([queries[0], 'Removable   DESK stand'], source), /duplicate/i);
     assert.throws(() => extracted(['桌面支架'], source), /English/);
   }

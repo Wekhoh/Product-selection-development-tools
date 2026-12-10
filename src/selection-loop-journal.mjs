@@ -255,6 +255,11 @@ export class SelectionRunJournal {
       .prepare(`UPDATE reservoir_items SET form_id = ?, target_spec_version = ?, inspected_spec_sha256 = ?, card_as_of_date = ?
       WHERE reservoir_id = ? AND claim_batch_id = ?`)
       .run(form.form_id, form.spec_version, form.spec_sha256, cardAsOfDate, claim.reservoir_id, this.batchId);
+    for (const hit of JSON.parse(claim.merge_provenance_json ?? '[]')) {
+      if (!this.db.prepare('SELECT 1 FROM raw_leads WHERE lead_id=?').get(hit.lead_id)) continue;
+      this.store.linkLeadToForm({ lead_id: hit.lead_id, form_id: form.form_id, link_role: hit.link_role ?? 'primary_discovery' });
+      for (const link of hit.evidence_links ?? []) this.store.linkLeadToForm({ ...link, form_id: form.form_id });
+    }
     Object.assign(claim, {
       form_id: form.form_id,
       target_spec_version: form.spec_version,
@@ -338,7 +343,7 @@ export class SelectionRunJournal {
       const checkpoint = {
         step_id: stepId, form_id: current?.form_id ?? null, spec_version: current?.target_spec_version ?? null,
         reservoir_id: claim?.reservoir_id ?? null, wave_id: waveId ?? null,
-        code: isSurfacePause ? error.code : 'EVIDENCE_OR_TOOL_ERROR',
+          code: isSurfacePause || error.code === 'PENDING_EVIDENCE' ? error.code : 'EVIDENCE_OR_TOOL_ERROR',
         reason: sanitizeDiagnosticText(String(error.message || error)),
         ...(isSurfacePause ? { surface_id: surface } : {}),
         ...(publishOutcome ? { publish_outcome: publishOutcome } : {}),

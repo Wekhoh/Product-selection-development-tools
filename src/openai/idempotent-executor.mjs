@@ -66,6 +66,7 @@ export function batchNeverDispatched(row, manifest = row?.batch_manifest) {
 // retain their order because changing image tiles changes the question.
 export function workflowLogicalRequestId(task, input, request, accountScope = 'openai-default') {
   const { background, ...content } = request;
+  if (content.service_tier === 'default') delete content.service_tier;
   if (!Array.isArray(content.questions)) delete content.prompt_cache_options;
   if (Array.isArray(content.input)) content.input = content.input.map(normalizedUserContent);
   return 'wf:' + task + ':' + sha256Hex(canonicalJson([accountScope, workflowScope(input), content]));
@@ -73,7 +74,9 @@ export function workflowLogicalRequestId(task, input, request, accountScope = 'o
 
 export function legacyResponseRequestIds(task, input, request, accountScope = 'openai-default') {
   if (Array.isArray(request.questions) || !legacyWireBindsWorkflow(input, request)) return [];
-  const legacyRequest = task === 'rights-prescreen' ? { ...request, background: true } : request;
+  const { background: transportBackground, ...legacyRequest } = request;
+  if (legacyRequest.service_tier === 'default') delete legacyRequest.service_tier;
+  if (task === 'rights-prescreen') legacyRequest.background = true;
   const ids = [];
   for (const background of [false, true]) {
     for (const cleanup of [false, true]) {
@@ -258,7 +261,7 @@ function existingOutcome(row, client, request, policy, batchMatch = null) {
   }
   // The Decisions create contract has no supported GET-by-decision-ID route.
   // A queued or ambiguously billed decision stays bound to its original attempt.
-  if (!row.provider_response_id || row.endpoint === '/v1/decisions') {
+  if (policy.cacheOnly || !row.provider_response_id || row.endpoint === '/v1/decisions') {
     return {
       ...ref,
       status: 'pending_recovery',
@@ -293,12 +296,12 @@ export async function executeIdempotentTask({
     const targetAttemptId = outcome.attempt_id ?? null;
     try {
       const parsed = validateOutput(outcome);
-      if (targetAttemptId && typeof ledger?.recordDomainValidationOutcome === 'function') {
+      if (targetAttemptId && !ledger.readOnly && typeof ledger?.recordDomainValidationOutcome === 'function') {
         ledger.recordDomainValidationOutcome(targetAttemptId, { valid: true, accountScope });
       }
       return { ...outcome, domain_validation_status: 'valid', parsed_workflow_output: parsed };
     } catch (err) {
-      if (targetAttemptId && typeof ledger?.recordDomainValidationOutcome === 'function') {
+      if (targetAttemptId && !ledger.readOnly && typeof ledger?.recordDomainValidationOutcome === 'function') {
         ledger.recordDomainValidationOutcome(targetAttemptId, {
           valid: false,
           reason: err?.message ?? String(err),
@@ -322,9 +325,10 @@ export async function executeIdempotentTask({
     recoveryCustomId,
   });
   if (prior) {
-    const resolved = await existingOutcome(prior, client, matchedRequest, policy, batchMatch);
+    const resolved = await existingOutcome(prior, client, matchingQuestions(prior, matchedRequest, [request, ...archivedRequests]), policy, batchMatch);
     return recordDomainCheck(resolved);
   }
+  if (policy.cacheOnly) return { status: 'pending_evidence', usable: false, reason: '缺少此输入的已付回执。' };
   const dispatchPolicy = { ...policy, accountScope, logicalRequestId, maxRetries: 0 };
   try {
     const created = Array.isArray(request.questions)
@@ -347,6 +351,12 @@ export async function executeIdempotentTask({
     const resolved = await existingOutcome(raceHit.prior, client, raceHit.matchedRequest, policy, raceHit.batchMatch);
     return recordDomainCheck(resolved);
   }
+}
+
+function matchingQuestions(row, matched, requests) {
+  if (row.endpoint !== '/v1/decisions' || !row.raw_receipt?.answers || !matched?.questions) return matched;
+  const ids = new Set(row.raw_receipt.answers.map(ans => ans.name ?? ans.id));
+  return [matched, ...requests].find(req => req?.questions?.length === ids.size && req.questions.every(q => ids.has(q.id))) ?? matched;
 }
 
 // Reserve in the existing api_request_ledger. Only an allowed reservation can

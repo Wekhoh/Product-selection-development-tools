@@ -1076,16 +1076,10 @@ test('a genuine ranking wave runs planner, channel, Luna and curator before cons
           },
           gate0: candidates => {
             touched.push('Luna');
-            const responses = [
-              {
-                decisions: [
-                  { id: 'gate0_prohibited_fresh', type: 'predicate', probability: 0 },
-                  { id: 'visual_peer_fresh', type: 'choice', value: 'exact_peer' },
-                ],
-              },
-            ];
             const input = { wave_id: wave.wave_id, listings: candidates };
             const requests = buildStage1DecisionsRequests({ candidates });
+            const responses = requests.map(request => ({ decisions: request.questions.map(({ id }) =>
+              ({ id, type: 'predicate', probability: 0 })) }));
             const receipt = {
               status: 'ready',
               content_status: 'usable',

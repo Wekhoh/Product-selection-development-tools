@@ -426,6 +426,7 @@ const ADDITIVE_COLUMNS = {
     unknown_reserved_exa_calls: 'REAL NOT NULL DEFAULT 0 CHECK(unknown_reserved_exa_calls >= 0)',
   },
   raw_leads: {
+    embedding: 'BLOB', embedding_model: 'TEXT',
     route: 'TEXT',
     opportunity_type: "TEXT NOT NULL DEFAULT 'unclassified'",
     promotion_track: 'TEXT',
@@ -574,6 +575,7 @@ CREATE TABLE IF NOT EXISTS raw_leads (
   entry_group TEXT NOT NULL DEFAULT 'in_site',
   ${additiveColumnSql('raw_leads', 'opportunity_type')},
   ${additiveColumnSql('raw_leads', 'promotion_track')},
+  ${additiveColumnSql('raw_leads', 'embedding')}, ${additiveColumnSql('raw_leads', 'embedding_model')},
   source_ref TEXT NOT NULL,
   phrase_or_title TEXT NOT NULL,
   raw_excerpt TEXT,
@@ -1187,6 +1189,16 @@ export class SelectionStore {
    * respects no_retry (repeat_submission_allowed = 0) across all statuses including completed,
    * and returns cached payload on exact logical match.
    */
+  completedProviderLookup(spec) {
+    const keys = computeLogicalRequestKey({ ...spec, mode: 'fresh_observation' });
+    const row = this.db.prepare("SELECT * FROM api_request_ledger WHERE logical_request_key=? AND status='completed' ORDER BY rowid DESC LIMIT 1")
+      .get(keys.logical_request_key);
+    if (!row) return null;
+    return reuseReservedProviderLookup(this, { allowed: false, completed: true, reused: true, reason: 'cached_completed_request',
+      attempt_id: row.attempt_id, payload_sha256: row.payload_sha256, raw_artifact_path: row.raw_artifact_path,
+      payload: row.response_payload_json == null ? null : JSON.parse(row.response_payload_json) }, spec.artifact_base_dir);
+  }
+
   reserveRequestAttempt(spec) {
     this._assertWritable();
     if (!spec || typeof spec !== 'object') throw new TypeError('Request reservation spec object is required.');
@@ -2790,8 +2802,8 @@ export class SelectionStore {
       if (quote.vision_receipt_sha256) orderPlan.vision_receipt_sha256 = quote.vision_receipt_sha256;
       if (verified.regular_goods_cny_total !== undefined) orderPlan.regular_goods_cny_total = verified.regular_goods_cny_total;
       if (quote.vision_inspection) {
-        const { spec_match_verdict, component_gaps } = quote.vision_inspection;
-        orderPlan.vision_inspection = { spec_match_verdict, component_gaps };
+        const { spec_match_verdict, component_gaps, wangwang_questions } = quote.vision_inspection;
+        orderPlan.vision_inspection = { spec_match_verdict, component_gaps, wangwang_questions };
       }
       if (quote.pkg_confirmed_by_factory === true) orderPlan.pkg_confirmed_by_factory = true;
       if (quote.bare_product_set_weight_g > 0) orderPlan.bare_product_set_weight_g = quote.bare_product_set_weight_g;

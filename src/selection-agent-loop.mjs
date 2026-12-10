@@ -6,7 +6,7 @@ import { assertNonemptyString } from './contracts.mjs';
 import { attachStoreDiscoveryProvenance } from './discovery.mjs';
 import { publishPreparedLiveBatch } from './live-assembly.mjs';
 import { toUsSiteCalendarDate } from './observations.mjs';
-import { readHandoff, refillReservoir } from './selection-loop-intake.mjs';
+import { collectDiscoverySources, readHandoff, refillReservoir } from './selection-loop-intake.mjs';
 import { investigate } from './selection-loop-investigation.mjs';
 import { createSelectionExecutors } from './selection-review.mjs';
 import { buildRunLedger } from './selection-ledger.mjs';
@@ -103,7 +103,15 @@ export async function runSelectionAgentLoop({
   const options = {
     store, profile, batchId, asOfDate, dbPath, specBaseDir, manifest, providers, testHooks, journal,
     enrichBatchFn, receiptStoreDir, serviceTier, evidenceDir,
-    ...createSelectionExecutors({ store, providers, journal, testHooks, receiptStoreDir, openaiHooks, serviceTier, profile }),
+    ...createSelectionExecutors({ store, providers, journal, testHooks, receiptStoreDir, openaiHooks, serviceTier, profile, specBaseDir }),
+  };
+  providers = options.providers;
+  providers.wave ??= async context => {
+    const declared = typeof providers.discoverySources === 'function'
+      ? await providers.discoverySources({ asOfDate, ...store.reservoir.discoveryContext() })
+      : providers.discoverySources ?? manifest.discovery_sources;
+    return collectDiscoverySources(store, context, declared, specBaseDir, { connected: Boolean(providers.callTool || providers.providerLookup),
+      accountScope: providers.accountScope, supports: providers.supports });
   };
   let cursor = { stepId: 'reservoir', waveId: null, claim: null };
   const working = new Map();
@@ -189,6 +197,7 @@ export async function runSelectionAgentLoop({
     stopSurface(cursor, error);
     if (working.size) await Promise.allSettled(working.values());
     if (surfacePause) return surfacePause;
+    if (backgroundFailure && !cursor.claim) ({ cursor, error } = backgroundFailure);
     if (!journal.isOwner()) return { status: 'superseded', batch_id: batchId };
     return journal.pause(cursor, error);
   }

@@ -255,6 +255,20 @@ export function isFailedUnwrappedBody(unwrapped) {
   return false;
 }
 
+// Some providers report page counts rather than a cursor. An absent marker leaves a partial catalog.
+export function receiptPagination(raw) {
+  const body = unwrapMcpEnvelope(raw);
+  const page = body?.data?.page ?? body?.page ?? body;
+  if (!page || isFailedOrEmptyRawReceipt(raw)) return null;
+  if (page.hasMore === true || page.nextCursor || page.truncated === true) return false;
+  const terminal = terminalReceiptPage(raw);
+  if (terminal === true) return true;
+  const current = Number(page.pageNum ?? page.pageNumber ?? page.currentPage);
+  const total = Number(page.totalPages ?? page.pages);
+  if (current > 0 && total >= current) return current === total;
+  return null;
+}
+
 export function terminalReceiptPage(raw) {
   if (isFailedOrEmptyRawReceipt(raw)) return false;
   const body = unwrapMcpEnvelope(raw);

@@ -656,7 +656,7 @@ test('Issue #28 (Luna red-line-only non-overreach): Luna never auto-excludes pow
     { candidate_id: 'C-HOLIDAY', title: '2027 New Year Eve Disposable Party Glasses 24 Pack', strict_holiday_disposable: true, price_usd: 30.99 },
   ];
 
-  const reqs = buildStage1DecisionsRequests({ candidates, targetSpec: { buyer_task: 'General stage-1 triage' } });
+  const reqs = buildStage1DecisionsRequests({ candidates, contactSheetDataUrl: TINY_PNG_DATA_URI, targetSpec: { buyer_task: 'General stage-1 triage' } });
   assert.equal(reqs.length, 1);
   assert.equal(reqs[0].model, 'gpt-6-luna');
   assert.equal('reasoning' in reqs[0], false);
@@ -700,7 +700,7 @@ test('Issue #28 (Luna red-line-only non-overreach): Luna never auto-excludes pow
   assert.equal(byId['C-HOLIDAY'].luna_non_overreach_clamped, false);
 });
 
-test('contact-sheet renders 25 and 40 sourcing offers, long Chinese titles and prices, and Amazon 4×4 listings', async () => {
+test('contact-sheet renders 25 and 40 sourcing offers, long Chinese titles and prices, and landscape Amazon pages', async () => {
   await withTempDirAsync('1688-contact-sheet-', async dir => {
     const imgPath = join(dir, 'offer.png');
     writeFileSync(imgPath, Buffer.from(TINY_PNG_B64, 'base64'));
@@ -740,13 +740,13 @@ test('contact-sheet renders 25 and 40 sourcing offers, long Chinese titles and p
     assert.equal(out25.rendered.items_rendered, 25);
     assert.equal(out25.rendered.images_loaded, 20);
     assert.equal(out25.rendered.images_missing, 5);
-    assert.equal(out25.rendered.cols, 5);
+    assert.equal(out25.rendered.cols, 8);
     assert.equal(out25.rendered.rows.length, 25);
     assert.equal(out25.rendered.rows[0].offer_id, 'SYNTH-1688-001');
     assert.equal(out25.rendered.rows[0].price_cny, 32.5);
     assert.equal(out25.rendered.rows[0].moq, 100);
     assert.equal(out25.rendered.rows[0].tile_index, 1);
-    assert.equal(out25.rendered.rows[24].tile_index, 25);
+    assert.equal(out25.rendered.rows[24].tile_index, 1);
     assert.equal(out25.rendered.rows[24].rendered_price_label, '¥38.50-¥45.50');
     assert.equal(existsSync(png25), true);
     assert.deepEqual(readFileSync(png25).subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
@@ -785,9 +785,16 @@ test('contact-sheet renders 25 and 40 sourcing offers, long Chinese titles and p
     assert.equal(resAmz.code, 0, resAmz.stderr);
     const outAmz = JSON.parse(resAmz.stdout);
     assert.equal(outAmz.rendered.mode, 'amazon');
-    assert.equal(outAmz.rendered.cols, 4);
-    assert.equal(outAmz.rendered.items_rendered, 16);
+    assert.equal(outAmz.rendered.cols, 8);
+    assert.equal(outAmz.rendered.items_rendered, 18);
     assert.equal(outAmz.rendered.rows[0].rendered_tile_label, '#A7');
+    for (const render of [out25.rendered, outAmz.rendered]) {
+      assert.equal(render.pages.length, 2);
+      for (const page of render.pages) {
+        const png = readFileSync(join(dir, page.output_name));
+        assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1536, 768]);
+      }
+    }
   });
 });
 
@@ -1138,7 +1145,7 @@ test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, p
     const resCap = await runCliMem(['contact-sheet', '--input', inCap, '--output', outCap, '--mode', '1688', '--cols', '6', '--rows', '7']);
     assert.equal(resCap.code, 0, resCap.stderr);
     const outCapJson = JSON.parse(resCap.stdout);
-    assert.equal(outCapJson.rendered.items_rendered, 40);
+    assert.equal(outCapJson.rendered.items_rendered, 45);
     assert.equal(outCapJson.rendered.title, 'Contact [REDACTED] Sheet');
     assert.equal(outCapJson.rendered.rows[0].moq, null);
     assert.equal(outCapJson.rendered.rows[0].image_status, 'http_blocked');

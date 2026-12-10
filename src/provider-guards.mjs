@@ -118,7 +118,8 @@ export function validateSellerSpriteCall(toolName, rawParams = {}, options = {})
     }
   }
 
-  if (canonical === 'product_research') {
+  const wholeStore = nonemptyStr(p.includeSellers) && !p.nodeIdPaths && !p.nodeIdPath;
+  if (canonical === 'product_research' && !wholeStore) {
     if (Object.hasOwn(p, 'nodeIdPath')) {
       add('singular_node_id_path_forbidden', 'product_research requires plural nodeIdPaths[] array; singular nodeIdPath is silently ignored.');
     }

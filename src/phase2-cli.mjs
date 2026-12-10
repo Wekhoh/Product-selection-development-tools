@@ -4,10 +4,9 @@ import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'nod
 import { mkdir, open, readFile, realpath, rename, unlink } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
-import { resolveWorkflowImages } from './selection-artifacts.mjs';
+import { resolveWorkflowImages, runPythonContactSheet } from './selection-artifacts.mjs';
 import { readExportReviewImages } from './review-attachments.mjs';
 import { parseArgs } from 'node:util';
 import { BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from './business-thresholds.mjs';
@@ -23,7 +22,7 @@ import { attachGate1APriceCliffStress } from './preliminary-screen.mjs';
 import { buildFunnelLedger, checkFormDuplicates } from './funnel-ledger.mjs';
 import {
   doesReviewPacketMatchDbFormSpec,
-  runOptionalStage12LunaTriage,
+  runSelectionDecision,
   runOptionalTerraWorkflowTask,
 } from './pipeline.mjs';
 import {
@@ -47,15 +46,10 @@ import {
   areSamePhysicalSqliteFile,
   assertValidMonthUtc,
   bindPatentDrawingManifest,
-  build1688SearchRankingDecisionsRequests,
-  buildArchived1688SearchRankingDecisionsRequests,
   currentMonthUtc,
-  executeIdempotentTask,
-  legacyLunaTriageId,
   workflowScope,
   fetchPublicUsDesignPatentDrawings,
   openOpenAiBudgetLedger,
-  parse1688SearchRankingDecisionsResponses,
   resolveCodexCommand,
   runCodexEvidenceReview,
 } from './openai/index.mjs';
@@ -88,7 +82,6 @@ export function resolveCanonicalRepoBudgetDbPath(startDir = THIS_DIR) {
     dir = parent;
   }
 }
-const CONTACT_SHEET_SCRIPT = resolve(THIS_DIR, '..', 'scripts', 'render_contact_sheet.py');
 const stringifyCliJson = value => JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? v.toString() : v), 2);
 const ioCode = error => (typeof error?.code === 'string' && /^[A-Z_]+$/.test(error.code) ? error.code : 'IO_ERROR');
 const pathKey = value => (process.platform === 'win32' ? value.toLowerCase() : value);
@@ -100,7 +93,7 @@ const USAGE = [
   '  import-history  --db <sqlite-path> [--recovery <file>...] [--ledger <file>...] [--assets <manifest.json>]',
   '  replay          --db <sqlite-path> --batch <batch.json> --profile <profile.json> [--profile-revision <n>] [--discovery <bundle.json>] [--verify-result <sha256>] [--verify-html <sha256>] [--output <dir>]',
   '  export-report   --db <sqlite-path> --batch <batch.json> --profile <profile.json> --output <dir> [--profile-revision <n>] [--discovery <bundle.json>]',
-  '  status | resume [--db <sqlite-path>] [--batch-id <id>]  (只读盘面和唯一下一步)',
+  '  status | resume [--db <sqlite-path>] [--batch-id <id>] [--discovery-radar]  (只读盘面、发现渠道命中率与蓄水池拥挤度)',
   '  resume [--run | --stop | --limit <N>] [--reconcile-crashed] [--step5-concurrency <N>]',
   '  record-card-step --db <sqlite> --batch-id <id> --reservoir-id <id> --step <action> --input <本步实查原件.json>',
   '  trace           --db <sqlite-path> --form <form-id>  (只读，不干扰在途请求)',
@@ -122,7 +115,7 @@ const USAGE = [
   `  openai-batch-build --task <${Object.keys(WORKFLOW_RESPONSES_TASKS).join('|')}> --input <items.json> --output <batch.jsonl> [--max-tool-calls <n>]`,
   '  openai-preflight   --input <candidate-spec.json> [--output <out.json>]  (无状态，调用付费 OpenAI 前硬拦截 <30% 毛利与禁售冲突)',
   '  ingest-trial       --input <spec.json> --profile <profile.json> [--output <out.batch.json>]  (无状态，校验原始回执 ASIN 溯源并生成 r59 双季批次)',
-  '  selection-agent-loop --db <sqlite> --batch-id <id> --report-dir <dir> [--limit <N>] [--api-concurrency <N>] [--step5-concurrency <N>] [--evidence-dir <dir>] [--input <历史回执清单.json>] [--max-waves <N>] [--profile <profile.json>]',
+  '  selection-agent-loop --db <sqlite> --batch-id <id> --report-dir <dir> [--limit <N>] [--api-concurrency <N>] [--step5-concurrency <N>] [--evidence-dir <dir>] [--connector-module <只读连接器.mjs>] [--input <历史回执清单.json>] [--max-waves <N>] [--profile <profile.json>]',
   '  prune-local [--scratch-dir <dir>]... [--dry-run] | --apply --allow-path <file>...  (按具体文件核对引用)',
   '  assemble-live-batch --db <sqlite> --spec <live-spec.json> (alias --input) [--profile <profile.json>] [--report-dir <dir>] [--batch-out <batch.json>] [--batch-id <id>] [--as-of <YYYY-MM-DD>] [--output <summary.json>]  (正式实时组装入库、单次同源评分导出与校准落账)',
   '  sp-api-calibrate   --input <sp-api-bundle.json> [--output <out.json>]  (无状态，从只读 SP-API 终审回执提取官方包装尺寸、佣金比例与限售状态)',
@@ -792,44 +785,6 @@ function enrichBatchAndResultFromStore(boundBatch, store, options = {}) {
   return { notesByFormId, storedPackagingShortlist };
 }
 
-function runPythonContactSheet({ inputPath, outputPath, manifestOut, title, offline, mode, cols, rows }) {
-  const pyArgs = [
-    CONTACT_SHEET_SCRIPT,
-    '--input', resolve(inputPath),
-    '--output', resolve(outputPath),
-  ];
-  if (manifestOut) pyArgs.push('--manifest-out', resolve(manifestOut));
-  if (title) pyArgs.push('--title', title);
-  if (mode) pyArgs.push('--mode', mode);
-  if (cols !== undefined && cols !== null) pyArgs.push('--cols', String(cols));
-  if (rows !== undefined && rows !== null) pyArgs.push('--rows', String(rows));
-  if (offline) pyArgs.push('--offline');
-
-  const env = { ...process.env, PYTHONUTF8: '1' };
-  const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
-  let lastRes = null;
-  for (const bin of candidates) {
-    const res = spawnSync(bin, pyArgs, { encoding: 'utf8', env });
-    if (!res.error || res.error.code !== 'ENOENT') {
-      lastRes = res;
-      break;
-    }
-  }
-  if (!lastRes) {
-    throw new Phase2CliError('未找到可用的 Python 3 解释器（python / python3）。');
-  }
-  if (lastRes.status !== 0) {
-    const detail = sanitizeDiagnosticText((lastRes.stderr || lastRes.stdout || 'contact-sheet 脚本执行失败').trim());
-    throw new Phase2CliError(`contact-sheet 渲染失败：${detail}`);
-  }
-  const stdoutText = (lastRes.stdout || '').trim();
-  try {
-    return JSON.parse(stdoutText);
-  } catch {
-    return { ok: true, raw_output: sanitizeDiagnosticText(stdoutText) };
-  }
-}
-
 function sqlitePaths(path) {
   return path && path !== ':memory:' ? [path, path + '-wal', path + '-shm', path + '-journal'] : [];
 }
@@ -916,7 +871,7 @@ async function runPeerMatchPacks(inputs, { inputPath, output, readSpend, store, 
   const packets = result.packets.map(packet => {
     const count = packet.input.peers.length;
     const receipt = { ...packet.receipt, receipt: packet.receipt.attempt_id ? readSpend(packet.receipt.attempt_id) : null };
-    const ref = { input_file: inputFile, peer_input_range: { offset, count }, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+    const ref = { input_file: inputFile, limit_images: true, peer_input_range: { offset, count }, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
     offset += count;
     return ref;
   });
@@ -1051,7 +1006,7 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       ok = taskResult.status === 'ready';
     } else if (command === 'luna-1688-rank') {
       const offers = Array.isArray(input) ? input : (input?.offers ?? input?.items ?? input?.listings);
-      if (!Array.isArray(offers) || offers.length === 0 || offers.length > (sheet ? 40 : 200)) {
+      if (!Array.isArray(offers) || offers.length === 0 || (sheets.length === 1 && offers.length > 40)) {
         throw new Phase2CliError('luna-1688-rank 需要 1 至 200 条 1688 搜索候选（传入 --contact-sheet 时单张最多 40 条）。');
       }
       const targetSpec = input?.target_spec ?? input?.form_spec;
@@ -1065,67 +1020,19 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       if (!Number.isInteger(maxFactories) || maxFactories < 1 || maxFactories > cap) {
         throw new Phase2CliError(`--max-factories 必须为 1..${cap} 的整数。`);
       }
-      const sheetBytes = sheet ? await readFile(sheet) : null;
-      const sheetMime = sheet && /\.jpe?g$/i.test(sheet) ? 'image/jpeg' : (sheet && /\.webp$/i.test(sheet) ? 'image/webp' : 'image/png');
-      const sheetDataUrl = sheetBytes ? `data:${sheetMime};base64,${sheetBytes.toString('base64')}` : undefined;
-      const reqs = build1688SearchRankingDecisionsRequests({
-        offers,
-        targetSpec,
-        ...(sheetDataUrl ? { contactSheetDataUrl: sheetDataUrl } : {}),
-        imageDetail: detail,
-      });
-      const archivedReqs = buildArchived1688SearchRankingDecisionsRequests({
-        offers,
-        targetSpec,
-        ...(sheetDataUrl ? { contactSheetDataUrl: sheetDataUrl } : {}),
-        imageDetail: detail,
-      });
-      const baseLogicalId = 'luna-1688-' + sha256Hex(canonicalJson([
-        accountScope,
-        offers,
-        targetSpec,
-        sheetBytes ? sha256Hex(sheetBytes) : null,
-        detail,
-      ])).slice(0, 32);
-      const rawResponses = [];
-      const usedRequests = [];
-      receipts = [];
-      for (let i = 0; i < reqs.length; i += 1) {
-        const archivedReq = reqs.length === archivedReqs.length ? archivedReqs[i] : null;
-        const response = await executeIdempotentTask({
-          client,
-          task: command,
-          input,
-          request: reqs[i],
-          archivedRequests: archivedReq ? [archivedReq] : [],
-          policy,
-          legacyIds: [`${baseLogicalId}-chunk-${i + 1}`],
-        });
-        receipts.push({ ...spendReceipt(ledger, response.attempt_id, accountScope), reused_from_ledger: response.reused_from_ledger === true });
-        if (response.status !== 'completed' || (response.usable === false && response.content_status !== 'refused')) {
-          result = { status: response.status, reason: response.reason ?? response.status, receipts, candidate_eliminated: false,
-            comparable_offers_exhausted: false };
-          break;
-        }
-        const ansList = response?.answers ?? response?.decisions ?? response?.response?.answers ?? response?.response?.decisions;
-        const matchedArchived = archivedReq && Array.isArray(ansList) && ansList.length === archivedReq.questions.length &&
-          ansList.length !== reqs[i].questions.length;
-        usedRequests.push(matchedArchived ? archivedReq : reqs[i]);
-        rawResponses.push(response);
-      }
-      if (!result) {
-        const ranked = parse1688SearchRankingDecisionsResponses(offers, rawResponses, {
-          requests: usedRequests, contactSheetDataUrl: sheetDataUrl ?? null, searchPages: input.search_pages,
-          maxFactoriesToOpen: maxFactories,
-        });
-        result = { ...ranked, target_scope: workflowScope(input), request_count: reqs.length, receipts };
-      }
+      const images = await Promise.all(sheets.map(async path => {
+        const mime = /\.jpe?g$/i.test(path) ? 'image/jpeg' : /\.webp$/i.test(path) ? 'image/webp' : 'image/png';
+        return 'data:' + mime + ';base64,' + (await readFile(path)).toString('base64');
+      }));
+      result = await runSelectionDecision(command, input, { client, policy, images, detail, maxFactories,
+        readSpend: id => spendReceipt(ledger, id, accountScope) });
+      receipts = result.receipts;
       ok = result.valid === true;
     } else {
       const listings = Array.isArray(input) ? input : input?.listings ?? input?.candidates ?? input?.items;
       if (!Array.isArray(listings) || !listings.length ||
           (sheets.length ? sheets.length !== Math.ceil(listings.length / MAX_CONTACT_SHEET_TILES) : listings.length > 200)) {
-        throw new Phase2CliError('按列表顺序为每组最多 16 行提供一张 4×4 拼图。无拼图的元数据模式支持 1 至 200 行。');
+        throw new Phase2CliError('按列表顺序为每组最多 16 行提供一张 8×2 拼图。无拼图的元数据模式支持 1 至 200 行。');
       }
       const detail = values.detail ?? 'high';
       if (!['low','high','auto'].includes(detail)) throw new Phase2CliError('--detail 必须为 low、high 或 auto。');
@@ -1135,24 +1042,9 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
         ...row, candidate_id: row.candidate_id ?? row.asin ?? row.id,
         ...(sheet ? { tile_index: row.tile_index ?? row.idx ?? (i % MAX_CONTACT_SHEET_TILES) + 1 } : {}),
       }));
-      const legacyTriageId = legacyLunaTriageId({ accountScope, candidates, input, sheetBytes, detail });
-      receipts = [];
-      const triage = await runOptionalStage12LunaTriage({ enabled: true, client, policy, candidates,
-        decisionExecutor: async (request, index, archivedRequest = null) => {
-          const response = await executeIdempotentTask({
-            client,
-            task: command,
-            input,
-            request,
-            archivedRequests: archivedRequest ? [archivedRequest] : [],
-            policy,
-            legacyIds: sheets.length > 1 ? [] : [`${legacyTriageId}-chunk-${index + 1}`],
-          });
-          receipts.push({ ...spendReceipt(ledger, response.attempt_id, accountScope), reused_from_ledger: response.reused_from_ledger === true });
-          return response;
-        },
-        ...(images.length > 1 ? { contactSheetDataUrls: images } : { contactSheetDataUrl: images[0] ?? null }),
-        imageDetail: detail, targetSpec: input.target_spec, gate0Config: input.gate0_options });
+      const triage = await runSelectionDecision(command, input, { client, policy, images, detail,
+        readSpend: id => spendReceipt(ledger, id, accountScope) });
+      receipts = triage.receipts;
       const peerIds = new Set(triage.triage?.items.filter(r => r.gate0_status === 'allowed' && r.visual_cluster === 'exact_peer')
         .map(r => r.candidate_id));
       const peers = candidates.filter(r => peerIds.has(r.candidate_id)).map(r => ({ ...r, asin: r.asin ?? r.candidate_id }));
@@ -1273,6 +1165,8 @@ export async function runPhase2Cli(
           model: { type: 'string' },
           effort: { type: 'string' },
           'service-tier': { type: 'string' },
+          'connector-module': { type: 'string' },
+          'discovery-radar': { type: 'boolean' },
           'form-spec-sha256': { type: 'string' },
           image: { type: 'string', multiple: true },
           ...(command === 'prune-local' ? {
@@ -2235,7 +2129,8 @@ export async function runPhase2Cli(
 
       if (command === 'status' || resumeReadOnly) {
         const { selectionRunStatus, formatSelectionBoard } = await import('./cli/selection-run.mjs');
-        streams.stdout.write(formatSelectionBoard(command, selectionRunStatus(store, values['batch-id'], values['account-scope'])));
+        const board = selectionRunStatus(store, values['batch-id'], values['account-scope'], { discoveryRadar: values['discovery-radar'] });
+        streams.stdout.write(formatSelectionBoard(command, board));
         return 0;
       }
 

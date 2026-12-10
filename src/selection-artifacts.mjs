@@ -1,4 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { sanitizeDiagnosticText } from './contracts.mjs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { resolveReceiptFile } from './adapters/mcp-envelope.mjs';
@@ -127,4 +130,92 @@ export function readCardArtifact(db, json) {
     }
     return item.data_uri_prefix + images.get(digest);
   });
+}
+
+const CONTACT_SHEET_SCRIPT = fileURLToPath(new URL('../scripts/render_contact_sheet.py', import.meta.url));
+
+// Only a verified inline image or a public image URL can come from a product listing.
+// Local paths supplied by a connector never reach the Python renderer.
+export function listingPhotoSources(row) {
+  const sources = [row.main_image, row.image_url, row.imageUrl, row.image,
+    ...(Array.isArray(row.peer_images) ? row.peer_images : []), ...(Array.isArray(row.images) ? row.images : [])];
+  return [...new Set(sources.filter(value => typeof value === 'string' && /^(https?:\/\/|data:image\/)/i.test(value)))];
+}
+
+export function renderListingSheets(rows, mode, { directory, online = false }) {
+  mkdirSync(directory, { recursive: true });
+  const scratch = mkdtempSync(resolve(directory, 'render-'));
+  const sheets = [], originals = new Map();
+  try {
+    const pageSize = mode === '1688' ? 24 : 16;
+    for (let offset = 0; offset < rows.length; offset += pageSize) {
+      const page = rows.slice(offset, offset + pageSize);
+      const items = page.map((row, i) => {
+        const [data, ...gallery] = listingPhotoSources(row);
+        const tile = { asin: row.asin, candidate_id: row.candidate_id, offer_id: row.offer_id,
+          title: row.title, price_usd: row.price_usd ?? row.price, price_cny: row.price_cny, moq: row.moq, tile_index: i + 1,
+          gallery_urls: mode === 'amazon' && online ? gallery.filter(url => /^https?:\/\//i.test(url)) : [] };
+        if (typeof data !== 'string') return tile;
+        if (/^https?:\/\//i.test(data)) return { ...tile, image_url: data };
+        const match = /^data:image\/(png|jpeg|webp);base64,(.+)$/i.exec(data);
+        if (!match) return tile;
+        const bytes = Buffer.from(match[2], 'base64');
+        if (!hasValidRasterMagicBytes(bytes, match[1].toLowerCase())) return tile;
+        const path = resolve(scratch, String(i) + '.' + match[1]);
+        writeFileSync(path, bytes);
+        return { ...tile, image_path: path };
+      });
+      const stem = 'sheet-' + offset;
+      const input = resolve(scratch, 'listings.json'), output = resolve(scratch, stem + '.png');
+      writeFileSync(input, JSON.stringify(items));
+      const result = runPythonContactSheet({ inputPath: input, outputPath: output, mode, offline: !online, originalsDir: scratch });
+      if (result.images_loaded !== page.length) return { sheets: [], originals };
+      sheets.push('data:image/png;base64,' + readFileSync(output).toString('base64'));
+      for (const [i, row] of page.entries()) {
+        const [main, ...gallery] = listingPhotoSources(row);
+        const base = stem + '-' + (i + 1);
+        const readPhoto = name => 'data:image/png;base64,' + readFileSync(resolve(scratch, name + '.png')).toString('base64');
+        const photos = [main.startsWith('data:image/') ? main : readPhoto(base), ...gallery.filter(photo => photo.startsWith('data:image/'))];
+        for (const j of result.gallery_views?.[i] ?? []) photos.push(readPhoto(base + '-view-' + j));
+        originals.set(row.asin ?? row.offer_id, [...new Set(photos)]);
+      }
+    }
+    return { sheets, originals };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+export function runPythonContactSheet({ inputPath, outputPath, manifestOut, title, offline, mode, cols, rows, originalsDir }) {
+  const pyArgs = [
+    CONTACT_SHEET_SCRIPT,
+    '--input', resolve(inputPath),
+    '--output', resolve(outputPath),
+  ];
+  if (manifestOut) pyArgs.push('--manifest-out', resolve(manifestOut));
+  if (title) pyArgs.push('--title', title);
+  if (mode) pyArgs.push('--mode', mode);
+  if (cols !== undefined && cols !== null) pyArgs.push('--cols', String(cols));
+  if (rows !== undefined && rows !== null) pyArgs.push('--rows', String(rows));
+  if (originalsDir) pyArgs.push('--originals-dir', resolve(originalsDir));
+  if (offline) pyArgs.push('--offline');
+
+  const env = { ...process.env, PYTHONUTF8: '1' };
+  const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+  let lastRes = null;
+  for (const bin of candidates) {
+    const res = spawnSync(bin, pyArgs, { encoding: 'utf8', env });
+    if (!res.error || res.error.code !== 'ENOENT') {
+      lastRes = res;
+      break;
+    }
+  }
+  if (!lastRes) {
+    throw new Error('未找到可用的 Python 3 解释器（python / python3）。');
+  }
+  if (lastRes.status !== 0) {
+    const detail = sanitizeDiagnosticText((lastRes.stderr || lastRes.stdout || 'contact-sheet 脚本执行失败').trim());
+    throw new Error(`contact-sheet 渲染失败：${detail}`);
+  }
+  return JSON.parse(lastRes.stdout);
 }

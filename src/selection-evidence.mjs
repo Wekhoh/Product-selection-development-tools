@@ -25,7 +25,7 @@ import { batchValidationInput } from './openai/batch-workflow.mjs';
 import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
   workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import {
-  buildArchivedStage1DecisionsRequests, buildStage1DecisionsRequests, canonicalWorkflowTaskName, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
+  buildArchivedStage1DecisionsRequests, buildArchivedSplitStage1DecisionsRequests, buildStage1DecisionsRequests, canonicalWorkflowTaskName, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
   freezeWorkflowTaskContext, normalizeUsDesignPatentId, prepareWorkflowTaskRequest, WORKFLOW_RESPONSES_TASKS,
 } from './openai/workflow-tasks.mjs';
 import { canonicalJson, sha256Hex, isPlainObject, normalizeQueryKey, finite } from './utils/objects.mjs';
@@ -63,7 +63,8 @@ function boundAsinPage(receipt, ledger, window) {
   const dataMode = modes.includes('MONTHLY') ? 'MONTHLY' : modes[0];
   const dataMonth = field('dataMonth') ?? field('datamonth');
   const observedAt = field('observed_at') ?? field('as_of_date') ?? ledgerDay;
-  return { ...page, evidence_ref: ref, receipt_sha256: receipt.canonicalSha, periodStart: field('periodStart'), periodEnd: field('periodEnd'),
+  return { ...page, ...(field('keyword') && { keyword: field('keyword') }),
+    evidence_ref: ref, receipt_sha256: receipt.canonicalSha, periodStart: field('periodStart'), periodEnd: field('periodEnd'),
     amzUnitDate: field('amzUnitDate'), observation_cutoff_date: field('observation_cutoff_date'), ledger_cutoff_date: ledgerDay,
     observed_at: observedAt, dataMode, dataMonth, items: page.items.map(row => {
       const rowMode = row.dataMode ?? row.datamode;
@@ -389,7 +390,7 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
       if (!Array.isArray(input) || !Number.isSafeInteger(offset) || offset < 0 ||
           !Number.isSafeInteger(count) || count < 1 || offset + count > input.length) return null;
       const peers = resolveWorkflowImages(input.slice(offset, offset + count), directory, { db: receiptLedger?.db, paths: imagePaths });
-      input = packSpecMatcherInputs(peers);
+      input = packSpecMatcherInputs(peers, { limitImages: packet.limit_images === true });
     } else input = resolveWorkflowImages(input, directory, { db: receiptLedger?.db, paths: imagePaths });
     source = receipt;
     result = receipt.result;
@@ -461,25 +462,20 @@ export function boundContactSheets(packet, input, listings, receipt, baseDir, { 
     imageDetail: packet.detail ?? 'high',
     ...(images.length > 1 ? { contactSheetDataUrls: images } : { contactSheetDataUrl: images[0] ?? null }),
   };
-  const requests = buildStage1DecisionsRequests(buildParams);
-  let archivedRequests = [];
-  try {
-    archivedRequests = buildArchivedStage1DecisionsRequests(buildParams);
-  } catch {
-    archivedRequests = [];
-  }
-  return requests.length === receipt.receipts?.length && requests.every((request, i) => {
+  return [buildStage1DecisionsRequests, buildArchivedSplitStage1DecisionsRequests, buildArchivedStage1DecisionsRequests].some(build => {
+    let requests;
+    try { requests = build(buildParams); } catch { return false; }
+    return requests.length === receipt.receipts?.length && requests.every((request, i) => {
     const row = receipt.receipts[i];
-    if (row?.status !== 'completed' || row.content_status !== 'usable') return false;
+    if (row?.status !== 'completed' || !(row.content_status === 'usable' || allowMetadata && row.content_status === 'refused')) return false;
     if (row.logical_request_id === workflowLogicalRequestId('luna-triage', input, request, packet.account_scope)) return true;
-    const archivedReq = archivedRequests.length === requests.length ? archivedRequests[i] : null;
-    if (archivedReq && row.logical_request_id === workflowLogicalRequestId('luna-triage', input, archivedReq, packet.account_scope)) return true;
     if (typeof row.logical_request_id !== 'string' || !row.logical_request_id.startsWith('cli-triage-') ||
         images.length > 1 || !legacyWireBindsWorkflow(input, request) ||
         (images.length && !images[0].startsWith('data:image/png;base64,'))) return false;
     const legacyId = legacyLunaTriageId({ accountScope: packet.account_scope, candidates, input, detail: packet.detail ?? 'high',
       sheetBytes: images.map(url => Buffer.from(url.slice('data:image/png;base64,'.length), 'base64')) });
     return row.logical_request_id === legacyId + '-chunk-' + (i + 1);
+    });
   });
 }
 
@@ -543,8 +539,6 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
       else complete = false;
     }
     offset += listings.length;
-    // A non-final partial sheet could silently substitute extra sheets of hand-picked peers.
-    if (offset < rows.length && offset % MAX_CONTACT_SHEET_TILES !== 0) complete = false;
   }
   const matched = new Set();
   const visualByAsin = new Map();
@@ -554,7 +548,7 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
       excluded.add(asin);
       return;
     }
-    if (!zoom.has(asin) || matched.has(asin) || !result || !Array.isArray(photos) || photos.length < 2 ||
+    if (!zoom.has(asin) || matched.has(asin) || !result || !mainPhoto || !Array.isArray(photos) || !photos.length ||
         photos.some(photo => typeof photo !== 'string' || !photo.startsWith('data:image/'))) {
       complete = false;
       return;
@@ -851,7 +845,8 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
   const keepaHistory = extractKeepaFactsByAsinFromPayloads(rawPayloads, { asOfDate, listings: rows, observationWindow,
     priceSources, offerSources, ratingObservations });
   const preExcluded = excludedPeerAsins ?? entry.excluded_peer_asins ?? null;
-  const peers = matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcluded, evidenceReader);
+  const visualRows = [...new Map(rows.map(row => [asinOf(row.asin), row])).values()];
+  const peers = matchPeerCohort(proof, visualRows, form, baseDir, receiptLedger, preExcluded, evidenceReader);
   const targetSubFormAsins = rows !== rawRows
     ? new Set(rows.map(row => asinOf(row.asin)).filter(Boolean))
     : null;
@@ -863,7 +858,7 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
   const demand = search.demand({ ...entry.demand_pages, evidence: search.pages.map(page => page.evidence_ref),
     excluded_asins: [...excludedFromDemand],
     uncertain_asins: rows.map(row => asinOf(row.asin)).filter(asin => !peers.q31Selected.has(asin) && !peers.excluded.has(asin)) });
-  const listings = rows.filter(row => peers.selected.has(asinOf(row.asin))).map(row => {
+  const listings = visualRows.filter(row => peers.selected.has(asinOf(row.asin))).map(row => {
     const { flexible_comparable_pricing: _unverifiedMatch, price_reference_only: _unverifiedPrice,
       parent_sales_pool_mixed_or_unexpanded: _unverifiedPool, ...listing } = row;
     return { ...listing,

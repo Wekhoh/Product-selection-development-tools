@@ -68,6 +68,7 @@ export function validateResponsesModelOptions(options, taskLabel = 'Responses ta
   if (promptCacheOptions != null) assertPlainObject(promptCacheOptions, 'prompt_cache_options');
   return {
     model: trimmedModel,
+    serviceTier: options.serviceTier,
     reasoningEffort,
     maxOutputTokens,
     ...(promptCacheOptions == null ? {} : { promptCacheOptions: sanitizeWorkflowEvidence(promptCacheOptions, 'prompt_cache_options') }),
@@ -79,6 +80,7 @@ export function buildStructuredTaskRequest(settings, {
 }) {
   return {
     model: settings.model,
+    service_tier: settings.serviceTier ?? 'default',
     reasoning: { effort: settings.reasoningEffort },
     max_output_tokens: settings.maxOutputTokens,
     tools,
@@ -97,6 +99,11 @@ export function buildStructuredTaskRequest(settings, {
       },
     },
   };
+}
+
+export function archivedTransportRequest(request) {
+  if (request.service_tier === 'default') delete request.service_tier;
+  return request;
 }
 
 export function defineResponsesTask({
@@ -139,7 +146,7 @@ export function defineResponsesTask({
           entry.prepareInput ?? archivedPrepareInput ?? prepareInput,
         )
     )),
-  ];
+  ].map(build => (input, options) => archivedTransportRequest(build(input, options)));
   const resolvedArchivedSchemaObjects = [
     ...(archivedSchema ? [archivedSchema] : []),
     ...archivedSchemas

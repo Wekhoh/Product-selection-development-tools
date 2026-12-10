@@ -524,6 +524,7 @@ function buildDecisionsQuestionsForChunk(chunkEntries, options = {}, archived = 
           '(adult apparel/footwear, commodity 3C phone/computer accessory, or bulky furniture) for advisory review?',
       });
     }
+    if (options?.visualComparison === false) continue;
     questions.push({
       id: choiceId,
       name: choiceId,
@@ -561,7 +562,7 @@ const STAGE1_DECISIONS_V1 = {
   ],
 };
 
-const STAGE1_DECISIONS = {
+const STAGE1_DECISIONS_V2 = {
   inputKey: 'candidates',
   idKey: 'candidate_id',
   idLabel: 'candidate identifier',
@@ -588,6 +589,11 @@ const STAGE1_DECISIONS = {
  *    keeps `sheet_index: null, tile_index: null`, and chunks `<= 200` candidates (`<= 400` questions) and `<= 256 KiB` `input_json`.
  *  - Freezes pre-dispatch `candidates` onto `_frozen_candidates` to prevent post-dispatch caller mutation skew.
  */
+const STAGE1_DECISIONS = {
+  ...STAGE1_DECISIONS_V2,
+  instructions: STAGE1_DECISIONS_V2.instructions.map(line => line.replace('4x4 contact sheet', 'landscape 8-column, 2-row contact sheet')),
+};
+
 function buildStage1DecisionsWithDescriptor(descriptor, {
   candidates,
   targetSpec = null,
@@ -657,7 +663,7 @@ function buildStage1DecisionsWithDescriptor(descriptor, {
       rows: indexDecisionRows(snapshot),
       sheetUrl: validatedSheetUrl,
       sheetIndex: 1,
-      sheetLabel: '4x4 contact sheet',
+      sheetLabel: descriptor === STAGE1_DECISIONS ? '8x2 contact sheet' : '4x4 contact sheet',
     }];
   } else if (hasMultiSheets) {
     pages = validatedSheetUrls.map((sheetUrl, pageIndex) => {
@@ -675,6 +681,8 @@ function buildStage1DecisionsWithDescriptor(descriptor, {
   const effectiveDescriptor = includeSoftAvoidQuestion
     ? { ...descriptor, questionsPerItem: (descriptor.questionsPerItem ?? 2) + 1 }
     : descriptor;
+  const visualComparison = !isMetadataOnly && targetSpec != null &&
+    (typeof targetSpec === 'string' ? Boolean(targetSpec.trim()) : Object.keys(targetSpec).length > 0);
   return buildDecisionRequests(effectiveDescriptor, pages, {
     targetSpec: targetSpec ?? null,
     snapshot,
@@ -682,7 +690,7 @@ function buildStage1DecisionsWithDescriptor(descriptor, {
     promptCacheKey,
     promptCacheOptions,
     isMetadataOnly,
-    questionOptions: includeSoftAvoidQuestion ? { includeSoftAvoidQuestion: true } : undefined,
+    questionOptions: { includeSoftAvoidQuestion, visualComparison: descriptor === STAGE1_DECISIONS ? visualComparison : true },
   });
 }
 
@@ -692,6 +700,10 @@ export function buildStage1DecisionsRequests(params = {}) {
 
 export function buildArchivedStage1DecisionsRequests(params = {}) {
   return buildStage1DecisionsWithDescriptor(STAGE1_DECISIONS_V1, params);
+}
+
+export function buildArchivedSplitStage1DecisionsRequests(params = {}) {
+  return buildStage1DecisionsWithDescriptor(STAGE1_DECISIONS_V2, params);
 }
 
 /**
@@ -746,7 +758,8 @@ export function parseStage1DecisionsResponses(candidates, responses, {
       }
     }
   }
-  const usesSplitV2Predicates = normalizedCandidatesForDetect(effectiveCandidates, rawAnswerPresence);
+  const sentIds = requests?.flatMap(request => request.questions.map(q => q.id));
+  const questionIds = sentIds ? new Set(sentIds) : rawAnswerPresence;
 
   const seenCandidateIds = new Set();
   const expectedQuestionIds = new Set();
@@ -781,14 +794,18 @@ export function parseStage1DecisionsResponses(candidates, responses, {
     }
 
     const qIds = getStage1DecisionQuestionIds(normCand.candidate_id);
+    const usesSplitV2Predicates = questionIds.has(qIds.childPredicateId) || questionIds.has(qIds.holidayPredicateId);
     if (usesSplitV2Predicates) {
       expectedQuestionIds.add(qIds.childPredicateId);
       expectedQuestionIds.add(qIds.holidayPredicateId);
     } else {
       expectedQuestionIds.add(qIds.predicateId);
     }
-    expectedQuestionIds.add(qIds.choiceId);
-    return { rawCand, normCand, qIds, boundSheetIndex, boundTileIndex };
+    const softAvoidId = 'gate0_soft_avoid_' + qIds.safeId;
+    if (questionIds.has(softAvoidId)) expectedQuestionIds.add(softAvoidId);
+    const visualRequested = questionIds.has(qIds.choiceId) || (!sentIds && !usesSplitV2Predicates);
+    if (visualRequested) expectedQuestionIds.add(qIds.choiceId);
+    return { rawCand, normCand, qIds, boundSheetIndex, boundTileIndex, usesSplitV2Predicates, visualRequested };
   });
 
   const answerByKey = indexDecisionResponses(responses, expectedQuestionIds);
@@ -809,10 +826,10 @@ export function parseStage1DecisionsResponses(candidates, responses, {
     all_refused: false,
   };
 
-  const items = normalizedCandidates.map(({ rawCand, normCand, qIds, boundSheetIndex, boundTileIndex }) => {
+  const items = normalizedCandidates.map(({ rawCand, normCand, qIds, boundSheetIndex, boundTileIndex, usesSplitV2Predicates, visualRequested }) => {
     const { predicateId, childPredicateId, holidayPredicateId, choiceId } = qIds;
     const choiceAns = answerByKey.get(choiceId);
-    if (!choiceAns) {
+    if (visualRequested && !choiceAns) {
       throw new TypeError(`Missing Decisions choice answer "${choiceId}" for candidate "${normCand.candidate_id}".`);
     }
 
@@ -823,17 +840,17 @@ export function parseStage1DecisionsResponses(candidates, responses, {
       value: visualCluster,
       refused: visualRefused,
       probabilities: choiceProbabilities,
-    } = parseDecisionChoice(choiceAns, choiceId, {
+    } = visualRequested ? parseDecisionChoice(choiceAns, choiceId, {
       allowedChoices: VISUAL_CLUSTER_CHOICES,
       refusedValue: 'unclear_needs_zoom',
       label: 'visual_cluster',
-    });
+    }) : { value: null, refused: false, probabilities: null };
     if (visualRefused) summary.refusal_count += 1;
 
     if (visualCluster === 'exact_peer') summary.exact_peer_count += 1;
     else if (visualCluster === 'different_mechanism') summary.different_mechanism_count += 1;
     else if (visualCluster === 'accessory_or_consumable_decoy') summary.decoy_count += 1;
-    else summary.needs_zoom_count += 1;
+    else if (visualRequested) summary.needs_zoom_count += 1;
 
     // 2. Predicate evaluation (supports v2 split child + holiday predicates AND v1 single predicate)
     let prohibitedProb = null;
@@ -996,20 +1013,6 @@ export function parseStage1DecisionsResponses(candidates, responses, {
   };
 }
 
-function normalizedCandidatesForDetect(effectiveCandidates, rawAnswerPresence) {
-  for (const rawCand of effectiveCandidates) {
-    const id = rawCand?.candidate_id ?? rawCand?.asin ?? rawCand?.id;
-    if (typeof id !== 'string' || !id.trim()) continue;
-    const qIds = getStage1DecisionQuestionIds(id);
-    if (rawAnswerPresence.has(qIds.childPredicateId) || rawAnswerPresence.has(qIds.holidayPredicateId)) {
-      return true;
-    }
-    if (rawAnswerPresence.has(qIds.predicateId)) {
-      return false;
-    }
-  }
-  return false;
-}
 
 // =============================================================================
 // Task 2: Stage 0 SocialBridgeExtractor (`POST /v1/responses`, `gpt-6.1-terra` `xhigh`)
@@ -1542,7 +1545,7 @@ function packedPeerIndex(input) {
     }
     assertNonemptyString(peer.scope, 'peer.scope');
     normalizeEvidenceRefsForContext(peer.evidence_refs);
-    if (!Array.isArray(peer.image_indices) || peer.image_indices.length < 2 ||
+    if (!Array.isArray(peer.image_indices) || !peer.image_indices.length ||
         peer.image_indices.some(index => !Number.isSafeInteger(index) || index < 0 || index >= input.images.length)) {
       throw new TypeError('SpecMatcherPack requires target and peer photo indices for ' + peer.asin);
     }
@@ -1580,7 +1583,7 @@ function prepareArchivedSpecMatcherPackInputV1(input, options) {
   };
 }
 
-function prepareSpecMatcherPackInput(input, options) {
+function prepareSpecMatcherPackInput(input, options, archived = false) {
   assertSafeInput(input, 'SpecMatcherPack input');
   assertPlainObject(input.target_spec, 'SpecMatcherPack target_spec');
   assertNonemptyString(input.buyer_task, 'SpecMatcherPack buyer_task');
@@ -1595,9 +1598,9 @@ function prepareSpecMatcherPackInput(input, options) {
   const sharedTargetIndices = [];
   const seenSharedTarget = new Set();
   for (const peer of peers) {
-    const tIndices = Array.isArray(peer.target_image_indices) && peer.target_image_indices.length > 0
+    const tIndices = Array.isArray(peer.target_image_indices)
       ? peer.target_image_indices
-      : [peer.image_indices[0]];
+      : peer.image_indices.length > 1 ? [peer.image_indices[0]] : [];
     for (const idx of tIndices) {
       if (!seenSharedTarget.has(idx)) {
         seenSharedTarget.add(idx);
@@ -1614,6 +1617,7 @@ function prepareSpecMatcherPackInput(input, options) {
     ]),
   ];
 
+  const sent = new Map(sharedTargetIndices.map((index, pos) => [index, `Target Candidate Reference Photo #${pos + 1}`]));
   for (const peer of peers) {
     const pIndices = Array.isArray(peer.peer_image_indices) && peer.peer_image_indices.length > 0
       ? peer.peer_image_indices
@@ -1629,6 +1633,13 @@ function prepareSpecMatcherPackInput(input, options) {
       }),
     });
     for (let k = 0; k < effectivePeerIndices.length; k++) {
+      const index = effectivePeerIndices[k];
+      const label = `Peer ASIN ${peer.asin} Photo #${k + 1}`;
+      if (!archived && sent.has(index)) {
+        userContent.push({ type: 'input_text', text: `[${label}] See [${sent.get(index)}].` });
+        continue;
+      }
+      sent.set(index, label);
       userContent.push(
         { type: 'input_text', text: `[Peer ASIN ${peer.asin} Photo #${k + 1}]` },
         { type: 'input_image', image_url: validatedImages[effectivePeerIndices[k]], detail },
@@ -1651,8 +1662,11 @@ const specMatcherPackTaskV2Instructions = [
 
 const specMatcherPackTask = defineResponsesTask({
   schemaName: 'spec_matcher_pack_v3',
-  archivedSchemas: [{ schema: SPEC_MATCHER_PACK_V2_SCHEMA, schemaName: 'spec_matcher_pack_v2',
-    instructions: specMatcherPackTaskV2Instructions, prepareInput: prepareSpecMatcherPackInput }],
+  archivedSchemas: [
+    { schema: SPEC_MATCHER_PACK_SCHEMA, schemaName: 'spec_matcher_pack_v3',
+      instructions: [...specMatcherPackTaskV2Instructions, FLEXIBLE_COMPARABLE_INSTRUCTION], prepareInput: (input, opts) => prepareSpecMatcherPackInput(input, opts, true) },
+    { schema: SPEC_MATCHER_PACK_V2_SCHEMA, schemaName: 'spec_matcher_pack_v2',
+      instructions: specMatcherPackTaskV2Instructions, prepareInput: (input, opts) => prepareSpecMatcherPackInput(input, opts, true) }],
   archivedSchemaName: 'spec_matcher_pack_v1',
   schema: SPEC_MATCHER_PACK_SCHEMA,
   archivedSchema: ARCHIVED_SPEC_MATCHER_PACK_SCHEMA,
@@ -2020,7 +2034,8 @@ function build1688SearchRankingWithDescriptor(descriptor, {
   if (!hasExplicitSheets && (!Array.isArray(offers) || offers.length === 0)) {
     throw new TypeError('offers must be a nonempty array of 1688 search-page offers.');
   }
-  if (targetSpec === null || targetSpec === undefined || (typeof targetSpec === 'string' && !targetSpec.trim())) {
+  if (targetSpec === null || targetSpec === undefined || (typeof targetSpec === 'string' && !targetSpec.trim()) ||
+      (descriptor === OFFER_RANKING_DECISIONS && typeof targetSpec === 'object' && !Object.keys(targetSpec).length)) {
     throw new TypeError('targetSpec is required for 1688 search-page offer ranking.');
   }
   if (!ALLOWED_IMAGE_DETAILS.includes(imageDetail)) {
@@ -2129,7 +2144,10 @@ function build1688SearchRankingWithDescriptor(descriptor, {
   }
 
   const pages = [{ rows: indexDecisionRows(frozenRawOffers) }];
-  return buildDecisionRequests(descriptor, pages, {
+  const metadataDescriptor = descriptor === OFFER_RANKING_DECISIONS
+    ? { ...descriptor, buildQuestions: entries => build1688RankQuestionsForChunk(entries, false) }
+    : descriptor;
+  return buildDecisionRequests(metadataDescriptor, pages, {
     ...settings,
     snapshot: frozenRawOffers,
     isMetadataOnly: true,
@@ -2142,6 +2160,10 @@ export function build1688SearchRankingDecisionsRequests(params = {}) {
 
 export function buildArchived1688SearchRankingDecisionsRequests(params = {}) {
   return build1688SearchRankingWithDescriptor(OFFER_RANKING_DECISIONS_V1, params);
+}
+
+export function buildArchivedSupplier1688RankingRequests(params = {}) {
+  return build1688SearchRankingWithDescriptor({ ...OFFER_RANKING_DECISIONS }, params);
 }
 
 /**

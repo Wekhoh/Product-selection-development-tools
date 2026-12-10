@@ -2,12 +2,12 @@ import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 import { aggregatePurchaseQueries } from '../adapters/sif.mjs';
 import { reservoirPhysicalIdentity } from '../candidate-specification.mjs';
 import { assertNoRawPii, assertNonemptyString, containsSecretToken } from '../contracts.mjs';
-import { DISCOVERY_CHANNELS, PROMOTION_TRACKS, resolveChannelMeta } from '../discovery-channels.mjs';
+import { DISCOVERY_CHANNELS, goesToReservoirCurator, PROMOTION_TRACKS, resolveChannelMeta } from '../discovery-channels.mjs';
 import { validateJsonAgainstStrictSchema } from '../utils/json-schema.mjs';
 import { assertPlainObject, canonicalJson, deepFreeze, isPlainObject, normalizeQueryKey } from '../utils/objects.mjs';
 import { DEFAULT_TERRA_MAX_OUTPUT_TOKENS } from './pricing.mjs';
 import { extractStructuredResponsePayload } from './response-envelope.mjs';
-import { DEFAULT_RESPONSES_MODEL, buildStructuredTaskRequest, validateResponsesModelOptions } from './task-request.mjs';
+import { DEFAULT_RESPONSES_MODEL, archivedTransportRequest, buildStructuredTaskRequest, validateResponsesModelOptions } from './task-request.mjs';
 
 const string = { type: 'string' };
 const triStateEnum = { type: 'string', enum: ['yes', 'no', 'unknown'] };
@@ -38,6 +38,7 @@ function selectionTask({
   instructions,
   admit,
   bind,
+  priorVersions = [],
   archivedSchemaName = null,
   archivedFields = null,
   archivedInstructions = null,
@@ -66,9 +67,10 @@ function selectionTask({
     });
   };
 
+  const archivedBuilder = (...args) => (input, options) => archivedTransportRequest(makeBuilder(...args)(input, options));
   const buildRequest = makeBuilder(schema, schemaName, instructions, admit);
   const archivedRequest = archivedSchema
-    ? makeBuilder(
+    ? archivedBuilder(
       archivedSchema,
       archivedSchemaName ?? schemaName,
       archivedInstructions ?? instructions,
@@ -80,10 +82,14 @@ function selectionTask({
     schema,
     ...(archivedSchema ? { archivedSchema } : {}),
     buildRequest,
+    archivedSchemas: priorVersions.map(version => record({ contract: { type: 'string', enum: [contract] }, ...(version.fields ?? fields) })),
     ...(archivedRequest ? {
       archivedRequest,
       archivedRequests: Object.freeze([
-        archivedRequest, ...(previousInstructions ? [makeBuilder(schema, schemaName, previousInstructions, archivedAdmit ?? admit)] : []),
+        archivedRequest, ...priorVersions.map(version => archivedBuilder(
+          record({ contract: { type: 'string', enum: [contract] }, ...(version.fields ?? fields) }),
+          version.name ?? schemaName, version.instructions, version.admit ?? admit)),
+        ...(previousInstructions ? [archivedBuilder(schema, schemaName, previousInstructions, archivedAdmit ?? admit)] : []),
       ]),
     } : {}),
     ...(typeof upcastV1ToV2 === 'function' ? { upcastV1ToV2 } : {}),
@@ -181,7 +187,7 @@ function eligibleWaveSource(channel, row) {
     case 'flagship_companion_accessories':
       return row.kind === 'query_table' &&
         Number.isFinite(row.reference_price_usd) && row.reference_price_usd >= channel.minimum_reference_price_usd &&
-        row.product_has_third_party_mark === false && row.packaging_has_third_party_mark === false &&
+        row.product_has_third_party_mark !== true && row.packaging_has_third_party_mark !== true &&
         row.is_flagship_host !== true;
     default:
       if (channel.direction === 5) return row.kind === 'community_post';
@@ -191,7 +197,7 @@ function eligibleWaveSource(channel, row) {
   }
 }
 
-function waveEvidence(input) {
+function waveEvidence(input, includeRadar = true) {
   const wave_id = assertNonemptyString(input.wave_id, 'wave_id');
   const sources = orderedEvidenceRows(input.sources, 'source_id', 'sources').map(row => {
     const channel = activeChannel(row.channel_id);
@@ -214,11 +220,16 @@ function waveEvidence(input) {
       ...row, channel_id: channel.channel_id, direction: channel.direction,
       ...(boutique ? {
         trial_baseline: boutique,
-        observation_status: row.pagination_complete === true && row.shared_buy_box === false ? '试跑观测' : '待核',
+        observation_status: includeRadar && row.observation?.seller_id ? row.observation.observation_status :
+          row.pagination_complete === true && row.shared_buy_box === false ? '试跑观测' : '待核',
       } : {}),
     };
   });
-  return { wave_id, sources };
+  const context = {};
+  if (includeRadar) for (const field of ['existing_reservoir_catalog', 'reservoir_crowding_summary', 'channel_yield_summary']) {
+    if (input[field] != null) context[field] = input[field];
+  }
+  return { wave_id, sources, ...context };
 }
 
 export function upcastDiscoveryWavePlannerV1ToV2(rawOutput, evidence = null) {
@@ -239,6 +250,19 @@ export function upcastDiscoveryWavePlannerV1ToV2(rawOutput, evidence = null) {
   };
 }
 
+function plannerInstructions(sourceRule, quantity) {
+  return [
+    'Plan US Amazon searches grounded in the supplied receipt rows. Copy source_id and canonical channel_id exactly.',
+    sourceRule,
+    'From an observed community post, crowdfunding project, storefront, factory or non-keyword product/ranking row, extract ' +
+      quantity + ' distinct English product search phrases supported by its text or features.',
+    'Emit a separate plan for each query with the same source_id. Google WEB and SHOPPING series are separate interest indices, never Amazon search volumes.',
+    'Select sources on their evidence without channel quotas. Mark a flagship host as flagship_host_exclude and a non-infringing companion as companion_accessory. Boutique thresholds are first-trial observations only.',
+  ].join(' ');
+}
+
+const priorPlannerInstructions = plannerInstructions('Copy a query-table term or category node verbatim.', 'one to three');
+
 export const DiscoveryWavePlanner = selectionTask({
   contract: 'DiscoveryWavePlanner',
   schemaName: 'discovery_wave_planner_v2',
@@ -253,7 +277,9 @@ export const DiscoveryWavePlanner = selectionTask({
       },
     })),
   },
-  instructions: 'Plan US Amazon searches grounded in the supplied receipt rows. Copy source_id and canonical channel_id exactly. Copy a query-table term or category node verbatim. From an observed community post, crowdfunding project, storefront, factory or non-keyword product/ranking row, extract one to three distinct English product search phrases supported by its text or features. Emit a separate plan for each query with the same source_id. Google WEB and SHOPPING series are separate interest indices, never Amazon search volumes. Select sources on their evidence without channel quotas. Mark a flagship host as flagship_host_exclude and a non-infringing companion as companion_accessory. Boutique thresholds are first-trial observations only.',
+  instructions: plannerInstructions('Copy category nodes and ordinary query-table terms verbatim. For a companion query table, extract a generic English purchase phrase free of third-party marks.', 'the relevant') +
+    ' Use the reservoir catalog, crowding, recent query yields and unexplored directions to choose between filling a gap and deepening a productive source. There are no query-count or channel quotas or rotation requirements.',
+  priorVersions: [{ instructions: priorPlannerInstructions, admit: input => waveEvidence(input, false) }],
   previousInstructions: 'Order the next multi-direction discovery wave. Select recorded rows, copying source_id, canonical channel_id and value (as query) verbatim. Use available complementary directions. For flagship_companion_accessories, distinguish non-infringing companion accessories (mount, dock, stand, bracket, tray, cover, holder, organizer, case -> target_form_role="companion_accessory") from flagship host devices themselves ("flagship_host_exclude"). Boutique thresholds are first-trial observations only.',
   archivedSchemaName: 'discovery_wave_planner_v1',
   archivedFields: {
@@ -261,7 +287,7 @@ export const DiscoveryWavePlanner = selectionTask({
   },
   archivedInstructions: 'Order the next multi-direction discovery wave. Select recorded rows, copying source_id, canonical channel_id and value (as query) verbatim. Use available complementary directions. Boutique thresholds are first-trial observations only.',
   admit: waveEvidence,
-  archivedAdmit: input => waveEvidence({ ...input, sources: input.sources.map(({ observation, ...source }) => source) }),
+  archivedAdmit: input => waveEvidence({ ...input, sources: input.sources.map(({ observation, ...source }) => source) }, false),
   upcastV1ToV2: upcastDiscoveryWavePlannerV1ToV2,
   bind: (output, evidence) => {
     const sources = new Map(evidence.sources.map(row => [row.source_id, row]));
@@ -272,16 +298,26 @@ export const DiscoveryWavePlanner = selectionTask({
       const source = sources.get(plan.source_id);
       if (!source) throw new TypeError('Unknown plan source_id.');
       const extracted = plan.query !== source.value;
-      const canExtract = DISCOVERY_CHANNELS[source.channel_id].non_keyword_origin &&
-        !['query_table', 'category_node'].includes(source.kind);
+      const companion = source.channel_id === 'flagship_companion_accessories';
+      const canExtract = (DISCOVERY_CHANNELS[source.channel_id].extract_purchase_phrase && source.kind === 'query_table') ||
+        (DISCOVERY_CHANNELS[source.channel_id].non_keyword_origin && !['query_table', 'category_node'].includes(source.kind));
       if (extracted && !canExtract) throw new TypeError('Query must be verbatim from the bound source.');
       const query = assertNonemptyString(plan.query, 'plan query');
       if (extracted && (!/[a-z]/i.test(query) || /(?=\p{L})\P{Script=Latin}/u.test(query))) {
         throw new TypeError('An extracted Amazon US search query must be in English.');
       }
+      if (extracted && companion && source.kind === 'query_table') {
+        const observedWords = new Set(normalizeQueryKey(source.value).split(' '));
+        if (!normalizeQueryKey(query).split(' ').every(word => observedWords.has(word))) {
+          throw new TypeError('Companion purchase phrase must be grounded in the source query.');
+        }
+      }
+      const normalized = ' ' + normalizeQueryKey(query) + ' ';
+      const brands = source.third_party_brands ?? source.observation?.third_party_brands ?? [];
+      if (companion && brands.some(brand => normalized.includes(' ' + normalizeQueryKey(brand) + ' '))) continue;
       const key = canonicalJson([source.source_id, normalizeQueryKey(query)]);
       const count = bySource.get(source.source_id).length;
-      if (seen.has(key) || count > (canExtract ? 3 : 1)) throw new TypeError('Duplicate query or too many plans for one source.');
+      if (seen.has(key)) throw new TypeError('Duplicate query for one source.');
       seen.add(key);
       if (plan.channel_id !== source.channel_id) throw new TypeError('Plan channel differs from bound source.');
       if (plan.target_form_role === 'flagship_host_exclude') continue;
@@ -336,12 +372,12 @@ function explicitSpecCount(spec) {
   return null;
 }
 
-function curatorEvidenceV1(input) {
+function curatorEvidenceV1(input, includeUnknown = false) {
   const wave_id = assertNonemptyString(input.wave_id, 'wave_id');
   const leads = [];
   for (const lead of orderedEvidenceRows(input.leads, 'lead_id', 'leads')) {
-    if (['prohibited', 'skipped_red_ocean', 'unknown'].includes(lead.gate0_status)) continue;
-    if (lead.gate0_status !== 'allowed') throw new TypeError('Missing or unknown Gate-0 disposition.');
+    if (!['allowed', 'unknown', 'prohibited', 'skipped_red_ocean'].includes(lead.gate0_status)) throw new TypeError('Missing or unknown Gate-0 disposition.');
+    if (includeUnknown ? !goesToReservoirCurator(lead) : lead.gate0_status !== 'allowed') continue;
     const channel = activeChannel(lead.source_channel);
     if (lead.physical_spec != null) reservoirPhysicalIdentity(lead.physical_spec);
     leads.push({ ...lead, source_channel: channel.channel_id, primary_direction: channel.direction });
@@ -350,7 +386,7 @@ function curatorEvidenceV1(input) {
 }
 
 function curatorEvidenceV2(input) {
-  const base = curatorEvidenceV1(input);
+  const base = curatorEvidenceV1(input, true);
   if (!Array.isArray(input.existing_reservoir_catalog) || input.existing_reservoir_catalog.length === 0) {
     return base;
   }
@@ -368,8 +404,6 @@ function curatorEvidenceV2(input) {
 export function upcastReservoirCuratorV1ToV2(rawOutput, evidence = null) {
   if (!isPlainObject(rawOutput) || !Array.isArray(rawOutput.items)) return rawOutput;
   const leadById = new Map((evidence?.leads ?? []).map(lead => [lead.lead_id, lead]));
-  const needsUpcast = rawOutput.items.some(item => isPlainObject(item) && !Object.hasOwn(item, 'merge_basis'));
-  if (!needsUpcast) return rawOutput;
   return {
     ...rawOutput,
     items: rawOutput.items.map(item => {
@@ -377,6 +411,11 @@ export function upcastReservoirCuratorV1ToV2(rawOutput, evidence = null) {
       const lead = leadById.get(item.lead_id);
       return {
         ...item,
+        gate0_disposition: item.gate0_disposition ?? (lead?.needs_terra_gate0_confirmation || lead?.gate0_status === 'unknown' ? 'deferred' : 'allowed'),
+        gate0_reason: item.gate0_reason ?? (lead?.needs_terra_gate0_confirmation || lead?.gate0_status === 'unknown' ? '旧回执没有 Terra 禁售确认。' : ''),
+        buyer_task: item.buyer_task ?? null,
+        saleable_components: item.saleable_components ?? [],
+        search_term_hints: item.search_term_hints ?? [],
         merge_basis: item.merge_basis ?? 'pure_color_or_finish',
         target_form_role: item.target_form_role ?? (
           lead?.source_channel === 'flagship_companion_accessories' ? 'companion_accessory' : 'standalone_product'
@@ -389,25 +428,34 @@ export function upcastReservoirCuratorV1ToV2(rawOutput, evidence = null) {
   };
 }
 
+const curatorItemFields = {
+  lead_id: string,
+  synonym_cluster_key: string,
+  canonical_label: string,
+  merge_basis: { type: 'string', enum: ['singleton_or_exact', 'pure_color_or_finish', 'synonymous_phrasing'] },
+  target_form_role: { type: 'string', enum: ['standalone_product', 'companion_accessory', 'flagship_host'] },
+  contains_wood_or_bamboo: triStateEnum,
+  contains_magnet: triStateEnum,
+  fba_rate_card_family: rateCardFamilyEnum,
+  promotion_track: { type: 'string', enum: PROMOTION_TRACKS },
+  potential_rank: { type: 'integer', minimum: 1 },
+  potential_rationale_zh: string,
+};
+const priorCuratorInstructions = 'Rank EVERY supplied Gate-0 lead exactly once. Supply a stable synonym_cluster_key shared only by identical forms, pure color/finish variants, or synonymous phrasings of the exact same physical product (reuse existing_reservoir_catalog keys when supplied, and set merge_basis="synonymous_phrasing" when merging equivalent wording across channels). Keep distinct sizes, materials, structures, or pack counts in separate clusters. Identify whether the product is a standalone_product, a non-infringing companion_accessory, or a flagship_host, plus wood/bamboo, magnet, and 2027 FBA rate-card family signals. Preserve Track C steady niches and give a short Chinese rationale.';
+
 export const ReservoirCurator = selectionTask({
   contract: 'ReservoirCurator',
-  schemaName: 'reservoir_curator_v2',
+  schemaName: 'reservoir_curator_v3',
   fields: {
-    items: list(record({
-      lead_id: string,
-      synonym_cluster_key: string,
-      canonical_label: string,
-      merge_basis: { type: 'string', enum: ['singleton_or_exact', 'pure_color_or_finish', 'synonymous_phrasing'] },
-      target_form_role: { type: 'string', enum: ['standalone_product', 'companion_accessory', 'flagship_host'] },
-      contains_wood_or_bamboo: triStateEnum,
-      contains_magnet: triStateEnum,
-      fba_rate_card_family: rateCardFamilyEnum,
-      promotion_track: { type: 'string', enum: PROMOTION_TRACKS },
-      potential_rank: { type: 'integer', minimum: 1 },
-      potential_rationale_zh: string,
+    items: list(record({ ...curatorItemFields,
+      gate0_disposition: { type: 'string', enum: ['allowed', 'prohibited', 'deferred'] },
+      gate0_reason: string, search_term_hints: list(string),
+      buyer_task: { type: ['string', 'null'] }, saleable_components: list(string),
     })),
   },
-  instructions: 'Rank EVERY supplied Gate-0 lead exactly once. Supply a stable synonym_cluster_key shared only by identical forms, pure color/finish variants, or synonymous phrasings of the exact same physical product (reuse existing_reservoir_catalog keys when supplied, and set merge_basis="synonymous_phrasing" when merging equivalent wording across channels). Keep distinct sizes, materials, structures, or pack counts in separate clusters. Identify whether the product is a standalone_product, a non-infringing companion_accessory, or a flagship_host, plus wood/bamboo, magnet, and 2027 FBA rate-card family signals. Preserve Track C steady niches and give a short Chinese rationale.',
+  instructions: priorCuratorInstructions + ' Explicitly adjudicate every needs_terra_gate0_confirmation or unknown Gate-0 lead. Return prohibited for a product primarily designed for statutory US children aged 12 or younger, deferred for strict holiday dead stock or genuinely unresolved evidence, and allowed for adult products such as a Baby Grand piano cover. Give the reason for each decision. Record the buyer task and the included saleable components supported by the source. Use null or [] when unknown. Suggest grounded unbranded buying terms. Semantic neighbors are suggestions only. Verify physical identity before merging and retain independent source roles.',
+  priorVersions: [{ name: 'reservoir_curator_v2', fields: { items: list(record(curatorItemFields)) },
+    instructions: priorCuratorInstructions, admit: curatorEvidenceV2 }],
   archivedSchemaName: 'reservoir_curator_v1',
   archivedFields: {
     items: list(record({
@@ -455,9 +503,16 @@ export const ReservoirCurator = selectionTask({
         merge_basis: choice.merge_basis,
       });
       if (!Number.isSafeInteger(choice.potential_rank)) throw new TypeError('potential_rank must be a safe integer.');
+      if ((lead.needs_terra_gate0_confirmation || lead.gate0_status === 'unknown') && !choice.gate0_reason.trim()) {
+        throw new TypeError('Terra Gate-0 confirmation requires a reason bound to the lead.');
+      }
       const steady = lead.promotion_track === 'track_c_steady_sample' || lead.opportunity_type === 'steady';
       return {
         lead_id: choice.lead_id,
+        gate0_disposition: choice.gate0_disposition,
+        gate0_reason: choice.gate0_reason,
+        buyer_task: choice.buyer_task, saleable_components: choice.saleable_components,
+        search_term_hints: choice.search_term_hints,
         synonym_cluster_key: key,
         canonical_label: assertNonemptyString(choice.canonical_label, 'canonical_label'),
         merge_basis: choice.merge_basis,

@@ -7,13 +7,13 @@ import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } fro
 import { deepReceipts, reviewed } from './helpers/card-receipts.mjs';
 import { assembleAndCommitLiveBatch, preflightCandidateForPaidOpenAi, prepareLiveBatch } from '../src/live-assembly.mjs';
 import { runOptionalTerraWorkflowTask } from '../src/pipeline.mjs';
-import { runPackedSpecMatches } from '../src/openai/peer-spec-matches.mjs';
+import { packSpecMatcherInputs, runPackedSpecMatches } from '../src/openai/peer-spec-matches.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { DEFAULT_R59_UI_READBACK, makeActivatedTestBudgetDb, makeDatedKeepaReceipt, makePeerPngDataUri, makeSpApiFeesEstimate, runCliMem, TINY_PNG_DATA_URI } from './helpers/test-fixtures.mjs';
 import { buildVerifiedComparableDemandMetric } from '../src/comparable-demand.mjs';
 import { buildStage1DecisionsRequests, parseWorkflowTaskResult, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
-import { buildBatchJsonl, parseBatchOutputJsonl } from '../src/openai/client.mjs';
+import { buildBatchJsonl, OpenAiClient, parseBatchOutputJsonl } from '../src/openai/client.mjs';
 import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { extractKeepaFactsByAsinFromPayloads, readSelectionWorkflowLine, readSelectionEvidence,
@@ -60,7 +60,7 @@ function extractPackedPeersFromUserContent(content) {
     .filter(obj => typeof obj.asin === 'string');
 }
 
-test('nine visual peers share one request while the price band and Q31 retain each individual verdict', async t => {
+test('nine visual peers use bounded packs while the price band and Q31 retain each individual verdict', async t => {
   const rows = Array.from({ length: 10 }, (_, index) => ({
     asin: index === 0 ? 'B0SYNPEER1' : 'B0SYNX' + String(index).padStart(4, '0'),
     availableDate: '2026-11-11', price: 40 + index, monthlySales: 150 - index,
@@ -91,7 +91,7 @@ test('nine visual peers share one request while the price band and Q31 retain ea
       return { contract: 'SpecMatcherPack', schema_version: 1, matches: outputRows(peers) };
     },
   });
-  assert.equal(requests, 1);
+  assert.equal(requests, 2);
   assert.equal(matched.status, 'ready');
   entry.selection_evidence.spec_matches = [...matched.packets, singles[9]];
   const card = (await run()).batch.candidates[0];
@@ -108,6 +108,63 @@ test('nine visual peers share one request while the price band and Q31 retain ea
     },
   });
   assert.equal(corrupt.packets[0].receipt.content_status, 'invalid');
+});
+
+test('adaptive packs retain every peer main image, preserve one-photo peers and bound real wire image parts', async () => {
+  const make = (count, views, complex) => Array.from({ length: count }, (_, i) => ({
+    peer_listing: { asin: 'B0PACK' + String(i).padStart(4, '0') }, buyer_task: 'organize',
+    target_spec: { components: complex ? ['tray','divider'] : ['tray'] },
+    peer_images: Array.from({ length: views }, (_, view) => makePeerPngDataUri(i * views + view)),
+    target_images: complex ? [TINY_PNG_DATA_URI] : [],
+  }));
+  for (const [peers, sizes] of [[make(11, 7, true), [4, 4, 3]], [make(8, 2, false), [4, 4]], [make(7, 1, false), [7]]]) {
+    const run = await runPackedSpecMatches(peers, async (task, input) => {
+      const { request } = prepareWorkflowTaskRequest(task, input);
+      const photos = request.input.flatMap(row => row.content).filter(c => c.type === 'input_image');
+      assert.ok(photos.length <= 16 && photos.length > 0);
+      for (const row of input.peers) {
+        const source = peers.find(p => p.peer_listing.asin === row.asin);
+        assert.equal(input.images[row.peer_image_indices[0]], source.peer_images[0]);
+      }
+      return { status: 'ready' };
+    });
+    assert.deepEqual(run.packets.map(p => p.input.peers.length), sizes);
+  }
+});
+
+test('an archived eight-peer receipt is reused before adaptive multi-component splitting', async t => {
+  const { dir } = trial(t);
+  const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+  const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
+  const inputs = Array.from({ length: 8 }, (_, index) => ({
+    buyer_task: 'organize tiles', target_spec: { components: ['tray', 'divider'] },
+    peer_listing: { asin: 'B0KITX' + String(index).padStart(4, '0') },
+    peer_images: [TINY_PNG_DATA_URI, makePeerPngDataUri(index)], evidence_refs: ['photo-' + index],
+  }));
+  const task = 'spec-matcher-pack';
+  const prepared = prepareWorkflowTaskRequest(task, packSpecMatcherInputs(inputs));
+  const request = prepared.archivedRequests.map(build => build(prepared.input))
+    .find(wire => wire.text.format.name === 'spec_matcher_pack_v1');
+  const logicalRequestId = workflowLogicalRequestId(task, prepared.input, request);
+  const matches = prepared.input.peers.map(({ asin, scope, evidence_refs }) => ({ asin, scope, evidence_refs,
+    buyer_task: inputs[0].buyer_task, verdict: 'exact_match', comparable_for_q31: true, reason: 'Matching kit photos.' }));
+  let calls = 0;
+  try {
+    const client = new OpenAiClient({ ledger, credentialFile: credPath, testMode: true, fetchImpl: () => {
+      calls++;
+      return Response.json({ id: 'resp_syn_archived_pack', status: 'completed', model: request.model,
+        usage: { input_tokens: 15, output_tokens: 10 }, output: [{ type: 'message', content: [{
+          type: 'output_text', text: JSON.stringify({ contract: 'SpecMatcherPack', schema_version: 1, matches }),
+        }] }] });
+    } });
+    const old = await client.createResponse(request, { logicalRequestId });
+    const replay = await runPackedSpecMatches(inputs, runOptionalTerraWorkflowTask, { enabled: true, client, policy: { cacheOnly: true } });
+    assert.equal(replay.status, 'ready');
+    assert.deepEqual(replay.packets.map(packet => packet.input.peers.length), [8]);
+    assert.equal(replay.packets[0].receipt.attempt_id, old.attempt_id);
+    assert.equal(replay.packets[0].receipt.reused_from_ledger, true);
+    assert.equal(calls, 1);
+  } finally { ledger.close(); }
 });
 
 test('packed SpecMatcher limits active calls to four and isolates a failed group until recovery', async t => {
@@ -138,7 +195,7 @@ test('packed SpecMatcher limits active calls to four and isolates a failed group
   assert.equal(active, 4);
   finishFirstWave();
   const result = await running;
-  assert.deepEqual(sizes, [8, 8, 8, 8, 8, 1]);
+  assert.deepEqual(sizes, [7, 7, 7, 7, 7, 6]);
   assert.equal(maximum, 4);
   assert.equal(result.status, 'pending_evidence');
   assert.equal(result.packets.filter(packet => packet.receipt.status === 'ready').length, 5);
@@ -192,7 +249,7 @@ test('openai-task groups peer inputs on the CLI and replays the signed groups wi
     assert.equal(bytes.includes('data:image/'), false);
     assert.equal(JSON.parse(bytes).reused_from_ledger, expectedReuse);
   }
-  assert.deepEqual(sizes, [8, 1]);
+  assert.deepEqual(sizes, [6, 3]);
   entry.selection_evidence.spec_matches = [{ pack_file: 'pack-results.json' }];
   assert.equal((await run()).batch.candidates[0].price_band_analysis.input_count, 9);
   const ref = JSON.parse(readFileSync(input))[0].images[0];
@@ -1398,7 +1455,9 @@ test('original single CLI image and Terra receipt hashes bind their exact input,
     sha256Hex(imageBytes), 'high', {}]));
   luna.receipt.receipts[0].logical_request_id = 'cli-triage-' + triageKey + '-chunk-1';
   const prepared = prepareWorkflowTaskRequest('spec-matcher', terra.input);
-  const id = 'cli-task-' + sha256Hex(canonicalJson(['openai-default', 'spec-matcher', prepared.request, false, true]));
+  const { service_tier, ...historicalWire } = prepared.request;
+  assert.equal(service_tier, 'default');
+  const id = 'cli-task-' + sha256Hex(canonicalJson(['openai-default', 'spec-matcher', historicalWire, false, true]));
   terra.receipt.receipt.logical_request_id = id;
   luna.receipt_sha256 = sha256Hex(canonicalJson(luna.receipt));
   terra.receipt_sha256 = sha256Hex(canonicalJson(terra.receipt));

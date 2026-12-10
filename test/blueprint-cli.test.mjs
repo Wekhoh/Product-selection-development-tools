@@ -112,19 +112,22 @@ test('luna-triage CLI writes exact-peer prices and receipts and rejects output a
   const out = JSON.parse(readFileSync(output));
   assert.equal(out.receipts.length, 1);
   assert.equal(out.receipts[0].usage_cost_micros, 20);
-  assert.equal(out.analysis.mainstream_count, 2);
-  assert.equal(out.tightened_clusters.clusters[0].band.min_usd, 40);
+  assert.equal(out.analysis.mainstream_count, 0);
+  assert.ok(out.triage.items.every(row => row.visual_cluster === null));
   assert.equal(posts, 1);
   const funnel = (await f.run('funnel-ledger', '--db', f.db)).out;
   assert.equal(funnel.openai.completed_usage_cost_micros, 20);
   assert.equal(funnel.openai.input_tokens, 100);
-  const visualInput = f.file('sheet-input.json', { listings: JSON.parse(readFileSync(input)).map((r, i) => ({ ...r, idx: 3 - i })) });
+  const visualInput = f.file('sheet-input.json', { target_spec: { label: 'Steel compass jig' }, listings: JSON.parse(readFileSync(input)).map((r, i) => ({ ...r, idx: 3 - i })) });
   const sheet = join(f.dir, 'sheet.png'), manifest = join(f.dir, 'sheet-manifest.json');
   const render = await f.run('contact-sheet', '--input', visualInput, '--output', sheet, '--manifest-out', manifest, '--offline');
   assert.equal(render.rc, 0, render.stderr);
   const visual = await f.run('luna-triage', ...f.live, '--listings', visualInput, '--contact-sheet', sheet, '--detail', 'low', '--output', output);
   assert.equal(visual.rc, 0, visual.stderr + JSON.stringify(visual.out));
-  assert.deepEqual(JSON.parse(readFileSync(output)).triage.items.map(r => r.tile_index), [3,2,1]);
+  const compared = JSON.parse(readFileSync(output));
+  assert.deepEqual(compared.triage.items.map(r => r.tile_index), [3,2,1]);
+  assert.equal(compared.analysis.mainstream_count, 2);
+  assert.equal(compared.tightened_clusters.clusters[0].band.min_usd, 40);
   assert.ok(readFileSync(manifest, 'utf8').includes('SYNTH-PEER-001'));
 });
 

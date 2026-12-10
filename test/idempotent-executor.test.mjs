@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openSelectionStore } from '../src/store.mjs';
 import { runOptionalTerraWorkflowTask } from '../src/pipeline.mjs';
+import { cosineSimilarity, embedText, EMBEDDING_MODEL, storedVector } from '../src/openai/embeddings.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import {
   OpenAiClient, buildBatchJsonl, buildWorkflowTaskRequest, executeIdempotentTask, openOpenAiBudgetLedger,
@@ -20,6 +21,37 @@ function completed(id) {
   return Response.json({ id, status: 'completed', model: 'gpt-6.1-terra', usage: { input_tokens: 10, output_tokens: 8 },
     output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(selection) }] }] });
 }
+
+test('embedding receipts meter real input usage, replay offline and retain ambiguous charges', async () => {
+  await withTempDirAsync(async dir => {
+    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
+    let posts = 0;
+    try {
+      const client = new OpenAiClient({ ledger, credentialFile: credPath, testMode: true, fetchImpl: async (url, init) => {
+        posts++;
+        assert.equal(new URL(url).pathname, '/v1/embeddings');
+        const body = JSON.parse(init.body);
+        assert.equal(body.model, EMBEDDING_MODEL);
+        return Response.json({ model: body.model, data: [{ index: 0, embedding: [0.6, 0.8] }],
+          ...(body.input === 'desk tray' && { usage: { prompt_tokens: 55, total_tokens: 55 } }) });
+      } });
+      const options = { client, dimensions: 2 };
+      assert.equal(await embedText('desk tray', options), null);
+      const vector = await embedText('desk tray', { ...options, enabled: true });
+      assert.ok(vector instanceof Float32Array);
+      assert.equal(cosineSimilarity(vector, storedVector(Buffer.from(vector.buffer))), 1);
+      assert.deepEqual(await embedText('desk tray', options), vector);
+      assert.equal(ledger.db.prepare("SELECT usage_cost_micros FROM openai_request_ledger WHERE endpoint='/v1/embeddings'").get().usage_cost_micros, 2);
+      assert.equal(posts, 1);
+      await assert.rejects(embedText('unknown charge', { ...options, enabled: true }));
+      assert.equal(await embedText('unknown charge', { ...options, enabled: true }), null);
+      assert.equal(posts, 2);
+      assert.equal(ledger.db.prepare("SELECT status FROM openai_request_ledger WHERE status='pending_recovery'").get().status, 'pending_recovery');
+      assert.equal(cosineSimilarity(vector, new Float32Array(1)), null);
+    } finally { ledger.close(); }
+  });
+});
 
 function taskCli(dir, fetchImpl) {
   const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
@@ -49,7 +81,9 @@ test('optional Terra and CLI share one paid receipt and only v1 can claim the un
       const client = new OpenAiClient({ ledger, credentialFile: credPath, testMode: true, fetchImpl });
       const task = 'main-purchase-entry';
       const request = buildWorkflowTaskRequest(task, entry);
-      const legacy = 'cli-task-' + sha256Hex(canonicalJson(['openai-default', task, request, false, false]));
+      const { service_tier, ...oldWire } = request;
+      assert.equal(service_tier, 'default');
+      const legacy = 'cli-task-' + sha256Hex(canonicalJson(['openai-default', task, oldWire, false, false]));
       const old = await client.createResponse(request, { logicalRequestId: legacy });
       const run = input => runOptionalTerraWorkflowTask(task, input, { enabled: true, client });
       assert.equal((await run(entry)).attempt_id, old.attempt_id);
@@ -209,8 +243,6 @@ test('Luna CLI ranks a complete observed 1688 search and replays its question-bo
         usage: { input_tokens: 100, output_tokens: 20 }, answers: [
           { id: 'offer1688_complete_kit_101', type: 'predicate', value: true },
           { id: 'offer1688_rank_101', type: 'choice', value: 'priority_complete_kit_factory' },
-          { id: 'offer1688_supplier_role_101', type: 'choice', value: 'source_factory' },
-          { id: 'offer1688_mold_cluster_101', type: 'choice', value: 'unique_mold' },
         ] });
     };
     const run = async (expectReady = true) => {

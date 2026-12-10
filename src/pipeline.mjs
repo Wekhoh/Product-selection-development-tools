@@ -5,7 +5,10 @@ import {
   OpenAiAmbiguousOutcomeError,
   SCHEMA_VERSION as EVIDENCE_REVIEW_SCHEMA_VERSION,
   buildArchivedStage1DecisionsRequests,
+  buildArchivedSplitStage1DecisionsRequests,
   buildStage1DecisionsRequests,
+  build1688SearchRankingDecisionsRequests, buildArchived1688SearchRankingDecisionsRequests,
+  buildArchivedSupplier1688RankingRequests, parse1688SearchRankingDecisionsResponses,
   parseStage1DecisionsResponses,
   prepareWorkflowTaskRequest,
   executeIdempotentTask,
@@ -17,8 +20,60 @@ import {
 } from './openai/index.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { workflowProgressDiagnostic } from './openai/background.mjs';
-import { workflowLogicalRequestId } from './openai/idempotent-executor.mjs';
+import { legacyLunaTriageId, workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import { workflowFactDigest } from './adapters/task-receipt.mjs';
+
+/** Both the foreground loop and the CLI produce the same verifiable Decisions packets. */
+export async function runSelectionDecision(task, input, { client, policy = {}, images = [], detail = 'high',
+  maxFactories, readSpend, beforeDispatch, recordAttempt } = {}) {
+  const accountScope = policy.accountScope ?? client.defaultAccountScope;
+  const receipts = [];
+  const bytes = images.map(uri => Buffer.from(uri.slice(uri.indexOf(',') + 1), 'base64'));
+  const sheets = images.length > 1 ? { contactSheetDataUrls: images } : { contactSheetDataUrl: images[0] ?? null };
+  const targetSpec = input.target_spec ?? input.form_spec;
+  const dispatch = async (request, archived, index, legacy) => {
+    beforeDispatch?.();
+    const response = await executeIdempotentTask({ client, task, input, request, archivedRequests: archived,
+      policy, legacyIds: legacy ? [legacy + '-chunk-' + (index + 1)] : [] });
+    if (response.attempt_id) recordAttempt?.(response.attempt_id);
+    const receipt = readSpend?.(response.attempt_id) ?? { attempt_id: response.attempt_id, logical_request_id: response.logical_request_id,
+      status: response.status, content_status: response.content_status, provider_response_id: response.provider_response_id };
+    receipts.push({ ...receipt, reused_from_ledger: response.reused_from_ledger === true });
+    return response;
+  };
+  let result;
+  if (task === 'luna-triage') {
+    const candidates = (Array.isArray(input) ? input : input.listings ?? input.candidates ?? input.items).map((row, i) => ({
+      ...row, candidate_id: row.candidate_id ?? row.asin ?? row.id,
+      ...(images.length && { tile_index: row.tile_index ?? row.idx ?? i % 16 + 1 }) }));
+    const legacy = legacyLunaTriageId({ accountScope, candidates, input, sheetBytes: bytes, detail });
+    result = await runOptionalStage12LunaTriage({ candidates, ...sheets, targetSpec, imageDetail: detail, gate0Config: input.gate0_options,
+      enabled: true, decisionExecutor: (req, i, oldest, split) => dispatch(req, [oldest, split].filter(Boolean), i, legacy) });
+  } else if (task === 'luna-1688-rank') {
+    const offers = input.offers ?? input.items ?? input.listings;
+    const params = { offers, targetSpec, ...sheets, offersPerSheet: input.offers_per_sheet, imageDetail: detail };
+    const requests = build1688SearchRankingDecisionsRequests(params);
+    const archives = [buildArchived1688SearchRankingDecisionsRequests(params), buildArchivedSupplier1688RankingRequests(params)];
+    const legacy = images.length > 1 ? null : 'luna-1688-' + sha256Hex(canonicalJson([accountScope, offers, targetSpec,
+      bytes.length ? sha256Hex(bytes[0]) : null, detail])).slice(0, 32);
+    const responses = [], used = [];
+    for (const [i, request] of requests.entries()) {
+      const older = archives.filter(group => group.length === requests.length).map(group => group[i]);
+      const response = await dispatch(request, older, i, legacy);
+      if (response.status !== 'completed' || (response.usable === false && response.content_status !== 'refused')) {
+        result = { status: response.status, reason: response.reason ?? response.status, candidate_eliminated: false,
+          comparable_offers_exhausted: false };
+        break;
+      }
+      const ids = new Set((response.decisions ?? response.answers).map(ans => ans.name ?? ans.id ?? ans.question_id));
+      used.push([request, ...older].find(req => req.questions.length === ids.size && req.questions.every(q => ids.has(q.id))) ?? request);
+      responses.push(response);
+    }
+    result ??= { ...parse1688SearchRankingDecisionsResponses(offers, responses, { requests: used, ...sheets,
+      searchPages: input.search_pages, maxFactoriesToOpen: maxFactories }), target_scope: workflowScope(input), request_count: requests.length };
+  } else throw new TypeError('Unknown Decisions task ' + task);
+  return { ...result, receipts };
+}
 
 function isPendingRecoveryOpenAiError(err) {
   if (!err || typeof err !== 'object') return false;
@@ -95,6 +150,7 @@ export async function runOptionalStage12LunaTriage({
 
   let requests;
   let archivedRequests = [];
+  let archivedSplit = [];
   try {
     const buildParams = {
       candidates: frozenCandidates,
@@ -106,6 +162,7 @@ export async function runOptionalStage12LunaTriage({
     requests = buildStage1DecisionsRequests(buildParams);
     try {
       archivedRequests = buildArchivedStage1DecisionsRequests(buildParams);
+      archivedSplit = buildArchivedSplitStage1DecisionsRequests(buildParams);
     } catch {
       archivedRequests = [];
     }
@@ -173,8 +230,9 @@ export async function runOptionalStage12LunaTriage({
       }
       const chunkPolicy = baseId ? { ...policy, logicalRequestId: baseId } : policy;
       const archivedReq = archivedRequests.length === requests.length ? archivedRequests[i] : null;
+      const splitReq = archivedSplit.length === requests.length ? archivedSplit[i] : null;
       const resp = typeof decisionExecutor === 'function'
-        ? await decisionExecutor(requests[i], i, archivedReq)
+        ? await decisionExecutor(requests[i], i, archivedReq, splitReq)
         : await client.createDecision(requests[i], chunkPolicy);
       if (resp?.status === 'pending_recovery') {
         const currentChunk = {
@@ -231,9 +289,9 @@ export async function runOptionalStage12LunaTriage({
         };
       }
       const ansList = resp?.answers ?? resp?.decisions ?? resp?.response?.answers ?? resp?.response?.decisions;
-      const matchedArchived = archivedReq && Array.isArray(ansList) && ansList.length === archivedReq.questions.length &&
-        ansList.length !== requests[i].questions.length;
-      usedRequests.push(matchedArchived ? archivedReq : requests[i]);
+      const keys = new Set(ansList?.map(ans => ans.name ?? ans.id ?? ans.question_id));
+      usedRequests.push([requests[i], splitReq, archivedReq].find(req => req && req.questions.length === keys.size &&
+        req.questions.every(q => keys.has(q.id))) ?? requests[i]);
       responses.push(resp);
     }
 

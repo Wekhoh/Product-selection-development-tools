@@ -196,7 +196,8 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
       { candidate_id: 'SYNTH-PEER-1', title: 'Powder Coated Steel Desk Shelf 2-Pack', price_usd: 39.99 },
       { candidate_id: 'SYNTH-BABY-2', title: 'Infant Crib Toy Organizer', price_usd: 32.00, is_childrens_product: true },
     ];
-    const decReqs = buildStage1DecisionsRequests({ candidates });
+    const decReqs = buildStage1DecisionsRequests({ candidates, targetSpec: 'Steel desk shelf',
+      contactSheetDataUrl: 'data:image/png;base64,' + ONE_PIXEL_PNG_B64 });
     assert.equal(decReqs.length, 1);
 
     // P1-12: Provider returns `id` (without `name`) AND swaps candidate answer order — client + parser bridge must match by verified ID, never array index!

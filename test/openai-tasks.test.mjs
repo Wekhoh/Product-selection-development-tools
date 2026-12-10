@@ -58,6 +58,8 @@ import {
   buildArchived1688SearchRankingDecisionsRequests,
   build1688VisionInspectRequest,
   buildArchivedStage1DecisionsRequests,
+  buildArchivedSplitStage1DecisionsRequests,
+  buildArchivedSupplier1688RankingRequests,
   buildMarketObservationRequest,
   buildReviewJudgeRequest,
   buildRightsPreScreenRequest,
@@ -1461,6 +1463,7 @@ test('workflow-tasks Task 1 (P1-12, P1-13, P2-06): 4x4 contact-sheet 1..16 cap, 
   );
 
   const singleSheetReqs = buildStage1DecisionsRequests({
+    targetSpec: { buyer_task: "Clamp woodworking track stops" },
     candidates: candidates.slice(0, 16),
     contactSheetDataUrl: SYNTH_PNG_DATA_URI,
     imageDetail: 'high',
@@ -1471,6 +1474,7 @@ test('workflow-tasks Task 1 (P1-12, P1-13, P2-06): 4x4 contact-sheet 1..16 cap, 
   // P1-13: Multi-page `contactSheetDataUrls` (one 4x4 sheet per 16-candidate page, mapping per-sheet tile_index 1..16)
   const twentyCands = candidates.slice(0, 20);
   const multiSheetReqs = buildStage1DecisionsRequests({
+    targetSpec: { buyer_task: "Clamp woodworking track stops" },
     candidates: twentyCands,
     contactSheetDataUrls: [SYNTH_PNG_DATA_URI, SYNTH_PNG_DATA_URI],
     imageDetail: 'high',
@@ -1481,18 +1485,19 @@ test('workflow-tasks Task 1 (P1-12, P1-13, P2-06): 4x4 contact-sheet 1..16 cap, 
   const page2Data = multiSheetReqs[1].input[0].content.find(c => c.type === 'input_json').data;
   assert.deepEqual(page2Data.candidates.map(c => c.tile_index), [1, 2, 3, 4]);
 
-  // Metadata-only (`contactSheetDataUrl == null && !contactSheetDataUrls`) preserves <=400-question chunking (133 * 3 = 399 questions/chunk)
+  // Metadata-only (`contactSheetDataUrl == null && !contactSheetDataUrls`) preserves <=400-question chunking with two safety predicates per candidate
   const metaRequests = buildStage1DecisionsRequests({
     candidates,
     targetSpec: { buyer_task: 'Clamp woodworking track stops', material: 'aluminum' },
     promptCacheKey: 'stage1-synth-cache-v1',
   });
   assert.equal(metaRequests.length, 4);
-  assert.equal(metaRequests[0].questions.length, 399);
-  assert.equal(metaRequests[1].questions.length, 399);
-  assert.equal(metaRequests[2].questions.length, 399);
-  assert.equal(metaRequests[3].questions.length, 153);
+  assert.equal(metaRequests[0].questions.length, 266);
+  assert.equal(metaRequests[1].questions.length, 266);
+  assert.equal(metaRequests[2].questions.length, 266);
+  assert.equal(metaRequests[3].questions.length, 102);
   for (const req of metaRequests) {
+    assert.ok(req.questions.every(q => !q.id.startsWith('visual_peer_')));
     assert.equal(req.model, 'gpt-6-luna');
     assert.equal('reasoning' in req, false);
     assert.equal('reasoning_effort' in req, false);
@@ -1955,9 +1960,9 @@ test('Deep boundary regressions: >6-depth schema secret/PII, receiptDir ordering
     ];
     const reqs = buildStage1DecisionsRequests({ candidates: cands });
     assert.equal(reqs.length, 1);
-    assert.equal(reqs[0].questions.length, 6);
+    assert.equal(reqs[0].questions.length, 4);
     const uniqueNames = new Set(reqs[0].questions.map(q => q.id));
-    assert.equal(uniqueNames.size, 6);
+    assert.equal(uniqueNames.size, 4);
 
     const qa = getStage1DecisionQuestionIds('CAND:1');
     const qb = getStage1DecisionQuestionIds('CAND_1');
@@ -2479,6 +2484,7 @@ test('Round 2 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14, P2-
     price_usd: 39.99,
   }));
   const twoSheetReqs = buildStage1DecisionsRequests({
+    targetSpec: { label: "Router stop" },
     candidates: twentyCands,
     contactSheetDataUrls: [SYNTH_PNG_DATA_URI, SYNTH_PNG_DATA_URI],
   });
@@ -3271,10 +3277,10 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
   assert.equal(parsedRefused.items.length, 2);
   assert.equal(parsedRefused.items[0].gate0_status, 'allowed');
   assert.equal(parsedRefused.items[0].needs_terra_gate0_confirmation, true);
-  assert.equal(parsedRefused.items[0].visual_cluster, 'unclear_needs_zoom');
+  assert.equal(parsedRefused.items[0].visual_cluster, null);
   // Deterministic Gate-0 still marks structured children's product `prohibited`!
   assert.equal(parsedRefused.items[1].gate0_status, 'prohibited');
-  assert.equal(parsedRefused.items[1].visual_cluster, 'unclear_needs_zoom');
+  assert.equal(parsedRefused.items[1].visual_cluster, null);
 
   // Spoofed `usable: false, content_status: 'refused'` carrying non-refusal answers MUST be rejected!
   assert.throws(
@@ -3294,7 +3300,7 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
 
 test('Live-API parity: parseStage1DecisionsResponses normalizes array probabilities and codex-runner filters only benign session-flags stderr lines', async () => {
   const cands = [{ candidate_id: 'SYNTH-PEER-001', tile_index: 4, title: 'Synthetic Bench Organizer', price_usd: 44.99 }];
-  const reqs = buildStage1DecisionsRequests({
+  const reqs = buildArchivedStage1DecisionsRequests({
     candidates: cands,
     contactSheetDataUrl: SYNTH_PNG_DATA_URI,
   });
@@ -3381,7 +3387,7 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
   const synthBatch = loadSyntheticBatch();
 
   // 2) Luna adult footwear split & rights citations / #17 / MarketObservationJudge guards
-  const lunaReqs = buildStage1DecisionsRequests({
+  const lunaReqs = buildArchivedStage1DecisionsRequests({
     candidates: [{ candidate_id: 'ADULT-SHOE-1', title: "Men's Leather Chelsea Boots Size 10", department: 'Clothing, Shoes & Jewelry', price_usd: 69.99 }],
   });
   assert.match(lunaReqs[0].questions[0].instructions, /<= ?12|children|CPC|CPSC/i);
@@ -4303,8 +4309,8 @@ if (process.env.SELECTION_TEST_SEALED_REPLAY === '1') {
           const prefix = rank ? 'offer1688_rank_' : 'visual_peer_';
           const ids = names.filter(name => name.startsWith(prefix)).map(name => name.slice(prefix.length));
           const build = rank
-            ? (names.some(name => name.startsWith('offer1688_supplier_')) ? build1688SearchRankingDecisionsRequests : buildArchived1688SearchRankingDecisionsRequests)
-            : (names.some(name => name.startsWith('gate0_prohibited_')) ? buildArchivedStage1DecisionsRequests : buildStage1DecisionsRequests);
+            ? (names.some(name => name.startsWith('offer1688_supplier_')) ? buildArchivedSupplier1688RankingRequests : buildArchived1688SearchRankingDecisionsRequests)
+            : (names.some(name => name.startsWith('gate0_prohibited_')) ? buildArchivedStage1DecisionsRequests : buildArchivedSplitStage1DecisionsRequests);
           const params = rank ? { targetSpec: { label: 'question mapping' }, offers: ids.map(offer_id => ({ offer_id, price_cny: 1, moq: 1 })) }
             : { candidates: ids.map(candidate_id => ({ candidate_id })) };
           request = { questions: build(params).flatMap(part => part.questions) };

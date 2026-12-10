@@ -11,8 +11,8 @@ import { DISCOVERY_CHANNELS, resolveChannelMeta } from '../src/discovery-channel
 
 test('all active intake channels resolve to their specified direction and observation policy', () => {
   const active = Object.values(DISCOVERY_CHANNELS).filter(channel => channel.active !== false);
-  assert.equal(active.length, 23);
-  assert.deepEqual([1, 2, 3, 4, 5].map(id => active.filter(c => c.direction === id).length), [6, 2, 6, 2, 7]);
+  assert.equal(active.length, 24);
+  assert.deepEqual([1, 2, 3, 4, 5].map(id => active.filter(c => c.direction === id).length), [6, 3, 6, 2, 7]);
   for (const channel of active) {
     assert.equal(resolveChannelMeta(channel.channel_id).direction, channel.direction);
     if (channel.direction === 5) {

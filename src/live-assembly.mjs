@@ -1232,7 +1232,7 @@ export function prepareLiveBatch({
     cand.evidence_review ??= unavailableEvidenceReview(cand.id, cand.spec_sha256, 'not_submitted', '未提供本卡独立审核回执。');
   }
   return {
-    boundBatch, storedNotesByFormId, storedPackagingShortlist, attachmentShasByCandidateId, reviewFilesByCandidateId,
+    boundBatch, storedNotesByFormId, storedPackagingShortlist, attachmentShasByCandidateId, reviewFilesByCandidateId, selectionById,
     effectiveBatchId, effectiveAsOf, evidenceReader, verifiedRawAsinCount: ingested.verified_raw_asin_count,
   };
 }

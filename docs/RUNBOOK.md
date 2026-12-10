@@ -53,6 +53,16 @@ node src/phase2-cli.mjs openai-recover --db .local/state/selection.sqlite --cred
 node src/phase2-cli.mjs serve-report --report-dir .local/trials/<run>/report --port 4178
 ```
 
+### Built-in discovery and market observations
+
+`selection-agent-loop` and `resume --run` accept `--connector-module <path-to-local-module.mjs>`. The trusted adapter exports `callTool(tool, params, { provider, marketplace, attempt_id })` and returns the original read-only response. It can export `supports(provider, tool)` to advertise available operations. The SP-API adapter uses the authenticated seller context for restrictions or accepts `sellerId` from the same module.
+
+For specific discovery surfaces, export `discoverySources` as an array or a function receiving the observation date, catalog, cluster crowding and channel yields. Each source names its `channel_id`, `provider`, `tool_name` and `params`, or references a completed `receipt_ref`. The built-in collector reuses current originals and opens supported starting pages that lack evidence. The planner chooses subsequent queries from the observed rows. An incomplete seller catalog stays pending and its observed products remain available.
+
+For the same read-only view sent to Terra, run `node src/phase2-cli.mjs status --db <sqlite-path> --discovery-radar`. It includes the saved catalog, nearest semantic clusters and each channel’s latest observed queries, hits and unobserved areas.
+
+`--offline` reuses local originals and completed model receipts. An alternative credential file can be supplied with `--credential-file` for receipt identity verification. New model calls require `--enable --credential-file <file>` and an enabled budget ledger. Missing originals appear in the batch checkpoint with the operation that needs evidence.
+
 ### Understanding the Three Progress Counters (`三种十张`)
 `status` and `resume` report three distinct stages so early sourcing is never mistaken for final delivery:
 - **`sourcing_passed` (`1688 稳过`)**: Single-factory complete-kit bare-goods margin clears `>= 30%` across the full verified price band and passes read-only SP-API calibration.
