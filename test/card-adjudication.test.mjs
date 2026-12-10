@@ -563,11 +563,11 @@ test('legacy single and daily inputs cannot publish caller-scored cards or verif
       }
       save(item);
       const run = await runCliMem(args);
-      assert.equal(run.code, 0, run.stderr);
+      assert.equal(run.code, 2);
+      assert.match(run.stderr, /原始回执/);
       const store = openSelectionStore(db, { readOnly: true });
       try {
-        const saved = store.getQuoteById(quote.quote_id);
-        assert.deepEqual([saved?.quote_status, saved?.actual_complete_sets], ['pending', 0]);
+        assert.ok(!store.getQuoteById(quote.quote_id));
         assert.equal(store.getEvaluationsForForm(id).length, 0);
       } finally {
         store.close();

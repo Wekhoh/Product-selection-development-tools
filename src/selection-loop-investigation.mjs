@@ -12,7 +12,7 @@ import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { readSelectionWorkflowLine } from './selection-evidence.mjs';
 import { SelectionRunJournal } from './selection-loop-journal.mjs';
 import { applyPeerComparabilityRulings, normalizeComparabilityTargetKey, scenarioAsins } from './peer-comparability-rulings.mjs';
-import { cardEconomicsSha256 } from './card-review-packet.mjs';
+import { matchesReviewedEconomics } from './card-review-packet.mjs';
 import { selectionWaitReason } from './selection-holds.mjs';
 
 export function mergeCardObservation(entry, incoming, { replaceLeafRanking = false } = {}) {
@@ -132,7 +132,12 @@ function makePrepared(entry, context) {
       allow_cross_day_advance: context.journal.completedAt == null,
     },
   });
-  if (rulings.length) prepared.boundBatch.candidates[0] = applyPeerComparabilityRulings(prepared.boundBatch.candidates[0], rulings);
+  if (rulings.length) {
+    const apply = candidate => (prepared.boundBatch.candidates[0] = applyPeerComparabilityRulings(candidate, rulings));
+    const refresh = prepared.refreshResearch;
+    prepared.refreshResearch = entry => apply(refresh(entry));
+    apply(prepared.boundBatch.candidates[0]);
+  }
   return prepared;
 }
 
@@ -581,7 +586,7 @@ function routeGate4Finding({ reviewed, review, claim, observed, options }) {
   const { candidate, margins } = rebuilt;
   let score = rebuilt.score;
   // Compare against what was signed, before a finding suspended any pricing peer.
-  const changedEconomics = cardEconomicsSha256(candidate) !== reviewed.packet.economics_sha256;
+  const changedEconomics = !matchesReviewedEconomics(candidate, reviewed.packet.economics_sha256, options);
   const hasVerifiedCorrection = corrections && Object.keys(corrections).some(key =>
     canonicalJson(amended[key]) !== canonicalJson(original[key] ?? null)) &&
     (!corrections.sp_api_calibration_inputs || candidate.sp_api_calibration?.finalist_calibration_complete);
@@ -679,7 +684,7 @@ async function completeResearch(claim, options, cursor, observed) {
         executeTasks: options.executeTasks && (input => options.executeTasks({ ...input, claim, journal, specBaseDir, evidenceReader,
           runApi: work => options.runObservation(false, work), runModel: options.runModel,
           reassess: () => {
-            const current = makePrepared(entry, { ...options, evidenceReader, asOfDate: claim.card_as_of_date }).boundBatch.candidates[0];
+            const current = prepared.refreshResearch(entry);
             return { candidate: current, score: scoreCandidate(current, profile) };
           } })) }),
       specBaseDir,
@@ -687,8 +692,7 @@ async function completeResearch(claim, options, cursor, observed) {
     );
     journal.assertOwner();
     entry = { ...entry, step5_receipts: packets };
-    prepared = makePrepared(entry, { ...options, evidenceReader, asOfDate: candidate.card_as_of_date });
-    candidate = prepared.boundBatch.candidates[0];
+    candidate = prepared.refreshResearch(entry);
     candidate.card_as_of_date = claim.card_as_of_date;
     score = scoreCandidate(candidate, profile);
     journal.progress(claim, 'adjudicate', { entry, sourceDir: specBaseDir });
@@ -729,8 +733,7 @@ async function completeResearch(claim, options, cursor, observed) {
     journal.assertOwner();
     if (packet.attachmentFiles) {
       entry = { ...entry, evidence_review_attachment_files: packet.attachmentFiles.map(attachment => attachment.file) };
-      prepared = makePrepared(entry, { ...options, asOfDate: claim.card_as_of_date });
-      candidate = prepared.boundBatch.candidates[0];
+      candidate = prepared.refreshResearch(entry);
       const checked = prepared.attachmentShasByCandidateId.get(formId) ?? [];
       if (canonicalJson(checked) !== canonicalJson(packet.attachmentFiles.map(attachment => attachment.sha256))) {
         throw new Error('终审附图原件与签名的图片哈希不符。');

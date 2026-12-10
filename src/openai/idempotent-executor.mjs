@@ -1,5 +1,5 @@
 import { canonicalJson, sha256Hex } from '../utils/objects.mjs';
-import { reuseReservedProviderLookup } from '../provider-lookups.mjs';
+import { verifiedCachedLookup } from '../provider-lookups.mjs';
 import { spApiObservationSpec, validateSpApiCall } from '../provider-guards.mjs';
 
 function normalizedUserContent(message) {
@@ -270,7 +270,7 @@ function existingOutcome(row, client, request, policy, batchMatch = null) {
       reason: row.provider_response_id ? 'decision_requires_reconciliation' : 'missing_provider_response_id',
     };
   }
-  const recoveryPolicy = { ...policy, readOnlyRecovery: true, deleteAfterPersist: false, attemptId: row.attempt_id };
+  const recoveryPolicy = { ...policy, attemptId: row.attempt_id };
   if (row.background_mode) return client.pollBackgroundResponse(recoveryPolicy);
   return client.recoverPendingResponse(row.attempt_id, recoveryPolicy).then(recovery =>
     recovery.response ?? { ...ref, status: recovery.status, usable: false, fenced: recovery.fenced });
@@ -365,5 +365,5 @@ export function reserveExternalLookup(store, spec) {
   if (!['sellersprite', 'sif', 'sp_api', 'sp-api', 'exa'].includes(spec.provider)) throw new TypeError('Unknown external lookup provider.');
   if (spec.provider === 'sp_api' || spec.provider === 'sp-api') validateSpApiCall(spec.tool_name, spec.params, { throwOnError: true });
   const reservation = store.reserveRequestAttempt({ ...spApiObservationSpec(spec), reuse_completed: true });
-  return reuseReservedProviderLookup(store, reservation, spec.artifact_base_dir);
+  return verifiedCachedLookup(reservation, spec.artifact_base_dir);
 }

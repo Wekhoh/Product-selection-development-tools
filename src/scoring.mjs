@@ -9,7 +9,7 @@ import { group1688FactoryAliases } from './sourcing-factories.mjs';
 // Offline trial calculations, with revision-50 replay. Importing performs no I/O.
 import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews, toUsSiteCalendarDate, calendarDayDiff } from './observations.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
-import { calculateEconomics, ledgerMeetsMarginFloor, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
+import { applyScenarioCalculation, calculateEconomics, ledgerMeetsMarginFloor, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
 import {
   resolveEffectivePricing,
   hasProhibited2026PeakExtrapolation,
@@ -1937,7 +1937,33 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
   return { low, natural, diagnostics };
 }
 
+// A Step-5 receipt may change the card's judgments while the cost evidence stays identical.
+const settledScenarios = new WeakMap();
+
+function scenarioSettlementKey(scenario, economics, ctx, profile, sensitivity, incomplete) {
+  const ledger = scenario.cost_ledger;
+  const refs = new Set();
+  for (const line of Array.isArray(ledger.lines) ? ledger.lines : []) {
+    for (const source of [line, line?.fee_basis, line?.exemption, line?.bond_exemption]) {
+      for (const id of Array.isArray(source?.evidence) ? source.evidence : []) {
+        if (ctx.evidence.has(id)) refs.add(id);
+      }
+    }
+  }
+  return JSON.stringify([scenario.id, economics.saleable_unit, ledger, economics.operating_months,
+    economics.packages, profile.revision, sensitivity, incomplete, [...refs].sort()]);
+}
+
 function datedScenario(scenario, economics, ctx, profile, forceSensitivityOnly = false, expectedComponents = null) {
+  const { calculation, reason } = calculateDatedScenario(scenario, economics, ctx, profile, forceSensitivityOnly, expectedComponents);
+  const refs = mergeRefs(...(Array.isArray(scenario?.cost_ledger?.lines) ? scenario.cost_ledger.lines : []).map(line => line?.evidence));
+  return { ...scenario, calculation,
+    supplied_observations: { margin: scenario?.margin ?? null, contribution_usd: scenario?.contribution_usd ?? null },
+    margin: { value: reason ? null : calculation.margin, unit: 'fraction', evidence: refs, reason },
+    contribution_usd: { value: reason ? null : calculation.contribution_usd, unit: 'USD', evidence: refs, reason } };
+}
+
+function calculateDatedScenario(scenario, economics, ctx, profile, forceSensitivityOnly, expectedComponents) {
   let calculation = null, reason = null;
   try {
     const rawLedger = scenario?.cost_ledger;
@@ -1951,6 +1977,10 @@ function datedScenario(scenario, economics, ctx, profile, forceSensitivityOnly =
         ...(expectedComponents ? { expected_components: expectedComponents } : {}),
       })
       : null;
+    const incomplete = scenarioKitCheck?.is_cross_factory_or_incomplete === true;
+    const key = scenarioSettlementKey(scenario, economics, ctx, profile, forceSensitivityOnly, incomplete);
+    const saved = settledScenarios.get(scenario);
+    if (saved?.key === key) return structuredClone(saved.result);
     const ledger = (forceSensitivityOnly || scenarioKitCheck?.is_cross_factory_or_incomplete)
       ? {
         ...rawLedger,
@@ -2017,15 +2047,53 @@ function datedScenario(scenario, economics, ctx, profile, forceSensitivityOnly =
       reason = calculation.fee_validation.issues.map(issue => `${issue.line}: ${issue.reason}`).join(' ') ||
         `Unconfirmed costs: ${calculation.pending_lines.join(', ')}; sensitivity-only results cannot be scored.`;
     }
+    settledScenarios.set(scenario, { key, incomplete, result: structuredClone({ calculation, reason }) });
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
     reason = error.message;
   }
-  const refs = mergeRefs(...(Array.isArray(scenario?.cost_ledger?.lines) ? scenario.cost_ledger.lines : []).map(line => line?.evidence));
-  return { ...scenario, calculation,
-    supplied_observations: { margin: scenario?.margin ?? null, contribution_usd: scenario?.contribution_usd ?? null },
-    margin: { value: reason ? null : calculation.margin, unit: 'fraction', evidence: refs, reason },
-    contribution_usd: { value: reason ? null : calculation.contribution_usd, unit: 'USD', evidence: refs, reason } };
+  return { calculation, reason };
+}
+
+export function settleCardEconomics(candidate, profile, woodSurcharges) {
+  const root = candidate.economics;
+  if (!root) return;
+  const ctx = context(candidate);
+  const components = candidate.saleable_set_composition ?? candidate.expected_components ?? root.saleable_set_composition ?? root.expected_components ?? null;
+  for (const period of root.operating_periods ?? [root]) {
+    const economics = { ...root, operating_months: period.months ?? root.operating_months };
+    for (const scenario of period.scenarios ?? []) {
+      if (!scenario.cost_ledger) continue;
+      const { calculation } = calculateDatedScenario(scenario, economics, ctx, profile, false, components);
+      if (!calculation) {
+        delete scenario.calculation;
+        const evidence = scenario.price_anchor?.evidence ?? [];
+        scenario.margin = { value: null, unit: 'fraction', evidence };
+        scenario.contribution_usd = { value: null, unit: 'USD', evidence };
+        continue;
+      }
+      applyScenarioCalculation(scenario, calculation);
+      const surcharge = woodSurcharges?.get(scenario.id);
+      if (surcharge && Number.isFinite(calculation.margin)) {
+        const ledger = scenario.cost_ledger;
+        const alternative = { ...scenario, cost_ledger: { ...ledger, headhaul: surcharge.headhaul_spec,
+          lines: ledger.lines.map(line => line.id === 'headhaul' ? { ...line, amount_usd: surcharge.amount_usd } : line) } };
+        const higher = calculateDatedScenario(alternative, economics, ctx, profile, false, components).calculation?.margin;
+        if (Number.isFinite(higher)) {
+          const crosses = calculation.margin >= BUSINESS_THRESHOLDS.pre_ad_margin_floor && higher < BUSINESS_THRESHOLDS.pre_ad_margin_floor;
+          const note = `木竹／磁吸属性待核实（含附加费按 ¥${surcharge.rate_cny_per_kg_all_in}/kg 测算毛利为 ${(higher * 100).toFixed(2)}%${crosses ? '，跨 30% 底线须拿样确认' : ''}）。`;
+          ledger.assumptions = [...ledger.assumptions, note];
+          calculation.assumptions = ledger.assumptions;
+          if (crosses) scenario.wood_or_magnet_sensitivity_crosses_30pct = true;
+        }
+      }
+      const saved = settledScenarios.get(scenario);
+      if (saved) {
+        saved.key = scenarioSettlementKey(scenario, economics, ctx, profile, false, saved.incomplete);
+        saved.result.calculation.assumptions = [...calculation.assumptions];
+      }
+    }
+  }
 }
 
 function validateR58PriceAnchor(anchor, ctx, minFloor = 29.99) {

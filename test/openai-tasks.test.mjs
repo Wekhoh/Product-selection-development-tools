@@ -14,7 +14,6 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { crc32 } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { canonicalJson } from '../src/utils/objects.mjs';
 import { OpenAiClient } from '../src/openai/client.mjs';
@@ -22,7 +21,6 @@ import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { legacyResponseRequestIds, workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { assertNoRawPii, containsSecretToken, detectRawPii, sanitizeDiagnosticText } from '../src/contracts.mjs';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
-import { replayBatchIntoStore } from '../src/history-import.mjs';
 import { resolveStage1QualitativeJudgments } from '../src/raw-ingest.mjs';
 import { attachCandidateEvidenceReview, doesReviewPacketMatchDbFormSpec } from '../src/pipeline.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
@@ -53,7 +51,7 @@ import {
   RIGHTS_PRESCREEN_JSON_SCHEMA,
   SOCIAL_BRIDGE_JSON_SCHEMA,
   SPEC_MATCHER_JSON_SCHEMA,
-  WORKFLOW_RESPONSES_TASKS,
+  ARCHIVED_WORKFLOW_RESPONSES_TASKS, WORKFLOW_RESPONSES_TASKS,
   build1688SearchRankingDecisionsRequests,
   buildArchived1688SearchRankingDecisionsRequests,
   build1688VisionInspectRequest,
@@ -1602,7 +1600,7 @@ test('workflow-tasks Tasks 2-6 (P1-10, P1-11, P1-14, P2-05): full-envelope refus
     event_dedup_key: 'reddit:synth99',
     post_text: 'Anyone found a zero-deflection anodized miter track flip stop for repeatable cuts?',
   };
-  const socialReq = buildWorkflowTaskRequest('social-bridge', socialInput);
+  const socialReq = prepareWorkflowTaskRequest('social-bridge', socialInput).request;
   assert.equal(socialReq.model, 'gpt-6.1-terra');
   assert.deepEqual(socialReq.reasoning, { effort: 'xhigh' });
 
@@ -3588,14 +3586,6 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
         saleable_set_composition: [{ component_id: 'box', qty_per_saleable_set: 2 }],
       });
       stM4.updateFormLifecycle('form-m4-box', 'evaluated');
-      const oldCand = structuredClone(synthBatch.candidates[0]);
-      oldCand.id = 'form-m4-box';
-      oldCand.economics.scenarios[0].saleable_unit = 'One-piece storage box';
-      replayBatchIntoStore(stM4, { batch: { ...structuredClone(synthBatch), profile_revision: 59, candidates: [oldCand] }, profile: r59Profile });
-      const evals = stM4.getEvaluationsForForm('form-m4-box');
-      const currentDbForm = stM4.getCandidateForm('form-m4-box');
-      const parsedRec = JSON.parse(evals[0].receipt_json);
-      assert.notEqual(parsedRec.form_spec_sha256, currentDbForm.spec_sha256, 'Historical 1-piece replay must not stamp current 2-piece spec_sha256');
     } finally {
       stM4.close();
     }
@@ -3622,13 +3612,6 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
     // Replay idempotence, M4 component composition & saleable_unit stem, and M5 legacy amz_spapi_sp_api_execute reuse
     const stComp = openSelectionStore(':memory:');
     try {
-      const b59 = { ...structuredClone(synthBatch), profile_revision: 59 };
-      replayBatchIntoStore(stComp, { batch: b59, profile: r59Profile });
-      const c1 = stComp.db.prepare('SELECT COUNT(*) AS n FROM evaluations').get().n;
-      replayBatchIntoStore(stComp, { batch: b59, profile: r59Profile });
-      const c2 = stComp.db.prepare('SELECT COUNT(*) AS n FROM evaluations').get().n;
-      assert.equal(c1, c2);
-
       const currForm = stComp.upsertCandidateForm({
         form_id: 'f-comp-check', label: 'Two-piece organizer', buyer_task: 'Store tools', grade_or_material: 'steel',
         saleable_set_composition: { components: [{ component_id: 'box', qty_per_saleable_set: 1 }, { component_id: 'lid', qty_per_saleable_set: 1 }] },
@@ -4100,53 +4083,7 @@ test('contracts secret/PII scanner: OpenAI Fernet encrypted_content reasoning bl
   const scrubbed = sanitizeDiagnosticText(`Observed label ${mixedCaseToken} in text`);
   assert.equal(containsSecretToken(scrubbed), false);
 
-  // Google Patents 1-bit raster PNGs carry a 1-byte ImageMagick `orNT` orientation chunk (0..8);
-  // valid PNGs with `orNT` must not fall through to plain-text base64 regex scanning when pixel bytes encode token-like substrings.
-  const pngChunk = (type, dataBuf) => {
-    const typeBuf = Buffer.from(type, 'ascii');
-    const lenBuf = Buffer.alloc(4);
-    lenBuf.writeUInt32BE(dataBuf.length, 0);
-    const crcBuf = Buffer.alloc(4);
-    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, dataBuf])) >>> 0, 0);
-    return Buffer.concat([lenBuf, typeBuf, dataBuf, crcBuf]);
-  };
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(32, 0);
-  ihdr.writeUInt32BE(1, 4);
-  ihdr[8] = 8; // 8-bit grayscale -> 1 filter byte + 32 pixel bytes
-  ihdr[9] = 0;
-  const tokenDecodedBytes = Buffer.from('+1//9ZxsanjiYHoynSXfVHj9', 'base64'); // 18 bytes at 3-byte boundary (offset 63)
-  const alignedScanline = Buffer.concat([Buffer.from([0x00, 0x00]), tokenDecodedBytes, Buffer.alloc(13, 0)]);
-  let a1 = 1, a2 = 0;
-  for (const b of alignedScanline) { a1 = (a1 + b) % 65521; a2 = (a2 + a1) % 65521; }
-  const adler2 = Buffer.alloc(4);
-  adler2.writeUInt32BE(((a2 << 16) | a1) >>> 0, 0);
-  const zStoredAligned = Buffer.concat([
-    Buffer.from([0x78, 0x01, 0x01, 33, 0, (~33) & 0xff, ((~33) >> 8) & 0xff]),
-    alignedScanline,
-    adler2,
-  ]);
-  const alignedPng = Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    pngChunk('IHDR', ihdr),
-    pngChunk('orNT', Buffer.from([0x01])),
-    pngChunk('IDAT', zStoredAligned),
-    pngChunk('IEND', Buffer.alloc(0)),
-  ]);
-  const alignedDataUri = `data:image/png;base64,${alignedPng.toString('base64')}`;
-  assert.match(alignedDataUri, /\+1\/\/9ZxsanjiYHoynSXfVHj9/);
-  assert.equal(containsSecretToken({ patent_drawing_images: [alignedDataUri] }), false);
 
-  // Oversized or non-orientation `orNT` chunks (> 1 byte) must still fail raster validation and scan for secrets.
-  const smuggledOrntPng = Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    pngChunk('IHDR', ihdr),
-    pngChunk('orNT', Buffer.from(['sk', 'smuggledPngToken998877'].join('-'), 'ascii')),
-    pngChunk('IDAT', zStoredAligned),
-    pngChunk('IEND', Buffer.alloc(0)),
-  ]);
-  const smuggledUri = `data:image/png;base64,${smuggledOrntPng.toString('base64')}`;
-  assert.equal(containsSecretToken({ patent_drawing_images: [smuggledUri] }), true);
 });
 
 test('parseMarketObservationResult accepts keepa_facts, v2 out-of-stock null Buy Box rows, quote-inch dimensions, and empty coupon_text and independent Chinese summaries', () => {
@@ -4275,28 +4212,30 @@ test('ten verbose peers stay inside the market fact sheet with visuals, dated ch
   }
 });
 
-// The private sealed fixture and its original credential fingerprint are available only in the owner's checkout.
+// Point this opt-in verification at a disposable copy of the sealed owner ledger.
 if (process.env.SELECTION_TEST_SEALED_REPLAY === '1') {
   test('all 2,071 signed paid receipts retain their original identities and replay offline', () => {
-    const db = new DatabaseSync('.local/backups/selection.sqlite.bak-20261209-5of5-sealed', { readOnly: true });
+    const db = new DatabaseSync(process.env.SELECTION_TEST_SEALED_DB ?? '.local/backups/selection.sqlite.bak-20261209-5of5-sealed', { readOnly: true });
     const ledger = openOpenAiBudgetLedger(db, { readOnly: true });
     try {
-      const client = new OpenAiClient({ ledger, credentialFile: '.local/secrets/openai-credentials.json',
+      const client = new OpenAiClient({ ledger, credentialFile: 'unavailable-on-the-replay-machine',
         fetchImpl: () => assert.fail('The sealed replay must never contact a provider.') });
       const manifest = db.prepare(`SELECT account_scope, logical_request_id, payload_sha256, raw_receipt_sha256
         FROM openai_request_ledger WHERE content_status='usable' AND status='completed'
         ORDER BY account_scope, logical_request_id`).all();
       assert.equal(sha256Hex(canonicalJson(manifest)), '6c4c90e647067c93fec26ed7f532a24aa6cb9f8e582de9d035a12de2d1b4d1b4');
-      const schemas = new Set(Object.values(WORKFLOW_RESPONSES_TASKS).flatMap(task =>
+      const schemas = new Set(Object.values({ ...WORKFLOW_RESPONSES_TASKS, ...ARCHIVED_WORKFLOW_RESPONSES_TASKS }).flatMap(task =>
         [task.schema, task.archivedSchema, ...(task.archivedSchemas ?? [])]).filter(Boolean).map(canonicalJson));
       const patentFixture = { form_id: 'fixture', product_label: 'Tray', target_spec: 'Holds parts', patent_id: 'USD123456S1',
         patent_legal_status: 'active', patent_drawing_images: [SYNTH_PNG_DATA_URI], factory_1688_images: [SYNTH_PNG_DATA_URI] };
       for (const build of WORKFLOW_RESPONSES_TASKS['patent-visual-compare'].archivedRequests) {
         schemas.add(canonicalJson(build(patentFixture).text.format.schema));
       }
-      let responses = 0, decisions = 0;
+      let responses = 0, decisions = 0, archivedSocial = 0, archivedCleanup = 0;
       for (const { account_scope: accountScope, logical_request_id: id } of manifest) {
         const row = ledger.getAttemptByLogicalId(id, { accountScope });
+        if (row.cleanup_status === 'deleted_verified_404') archivedCleanup++;
+        if (row.response_format?.name?.startsWith('social_bridge_extractor_')) archivedSocial++;
         let request;
         if (row.endpoint === '/v1/responses') {
           assert.ok(schemas.has(canonicalJson(row.response_format.schema)), row.response_format.name);
@@ -4324,6 +4263,7 @@ if (process.env.SELECTION_TEST_SEALED_REPLAY === '1') {
         assert.equal(result.usage_cost_micros, 0);
       }
       assert.deepEqual([responses, decisions], [1728, 343]);
+      assert.deepEqual([archivedSocial, archivedCleanup], [11, 18]);
     } finally {
       ledger.close();
       db.close();

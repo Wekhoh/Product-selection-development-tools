@@ -16,9 +16,8 @@ import { loadJsonRelative, unwrapCliTaskPayload } from './adapters/task-receipt.
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { attachStoreDiscoveryProvenance, containsCompanionQuery } from './discovery.mjs';
 import { evaluationSpecification, qualifyingPresentationSpecs, scoredEvaluationPeriods } from './candidate-specification.mjs';
-import { calculateEconomics } from './economics.mjs';
 import { selectionObservationWindow, toUsSiteCalendarDate } from './observations.mjs';
-import { buildCanonicalEvergreenScenario2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
+import { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
 export { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
 import { classifySizeTier2027, computeOrderPlan, getFba2027RateTableSnapshot, saleableSetCoverageIssues } from './fba-calculator.mjs';
 import { deriveSelectionPricing, ingestTrialSpecification, resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
@@ -27,12 +26,12 @@ import { assertNoVisuallyExcludedScenarios, bindMarketFacts, observedScenarioRec
 import { PASSED_1688_VISION_VERDICTS, factorySearchState } from './sourcing-factories.mjs';
 import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
 import { qualitativeRubricAnchors, applyCardReview, createSelectionExecutors, dispatchMissingCardStep5, expectedRubricInputShas, isIncompleteRightsPrescreen, readCardStep5Receipts } from './selection-review.mjs';
-import { cardEconomicsSha256 } from './card-review-packet.mjs';
+import { matchesReviewedEconomics } from './card-review-packet.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
 import { attachSelectionPresentation, readSelectionImage } from './selection-presentation.mjs';
 import { next1688SearchAction, verify1688SettlementReadback } from './sourcing-browser.mjs';
-import { hasApplicableSpApiCategoryBan, scoreBatch, scoreCandidate } from './scoring.mjs';
+import { hasApplicableSpApiCategoryBan, scoreBatch, scoreCandidate, settleCardEconomics } from './scoring.mjs';
 import { activeSelectionClaim, assertBatchDispatchOpen, canonicalJson, computeEvidenceBundleHash, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
 import { addBigRat, divBigRat, mulBigRat, ratCmp, roundBigRat, toBigRat } from './utils/rational.mjs';
 import { assertPlainObject, finite, isPlainObject, nonemptyStr } from './utils/objects.mjs';
@@ -470,7 +469,7 @@ function bind1688ScenarioEvidence(container, key, quotes, excludedPeers) {
         line.amount_usd = null;
         line.basis = '尚无经页面和齐套核验的同规格报价，实际成本待补证。';
       }
-      pending.calculation = calculateEconomics(pending.cost_ledger);
+      delete pending.calculation;
       primary.push(pending);
     }
   }
@@ -729,7 +728,7 @@ function ensureCandidateEvidenceRegistry(candidate, sources) {
 
 function unavailableEvidenceReview(candidateId, specSha, executionStatus, reason) {
   return { candidate_id: candidateId, form_spec_sha256: specSha, status: 'unavailable',
-    execution_status: executionStatus, advisory_only: true, validated_envelope: false, reason };
+    execution_status: executionStatus, validated_envelope: false, reason };
 }
 
 /**
@@ -808,7 +807,7 @@ function applySavedCardResearch(candidate, entry, {
         throw new Error('Gate-4 当前证据包中仍有未核实的附图。');
       }
       candidate = applyCardReview(candidate, load(review), load(reviewPacket), attachmentShas,
-        { receiptStoreDir, testHooks, profile, entry }).candidate;
+        { store, receiptStoreDir, testHooks, profile, entry }).candidate;
     } catch (error) {
       if (error.code !== 'STALE_ECONOMICS_REVIEW') {
         error.step_id = 'Gate4';
@@ -817,7 +816,7 @@ function applySavedCardResearch(candidate, entry, {
       candidate.evidence_review = unavailableEvidenceReview(candidate.id, form.spec_sha256, 'stale_economics', error.message);
     }
   } else if (candidate.evidence_review?.validated_envelope &&
-      (!candidate.evidence_review.economics_sha256 || candidate.evidence_review.economics_sha256 !== cardEconomicsSha256(candidate))) {
+      !matchesReviewedEconomics(candidate, candidate.evidence_review.economics_sha256, { store, profile })) {
     candidate.evidence_review = unavailableEvidenceReview(candidate.id, form.spec_sha256, 'stale_economics', '当前成本场景需重新复核。');
   }
   const decision = verifiedPreflight(candidate, profile);
@@ -1070,22 +1069,10 @@ export function prepareLiveBatch({
     const scenarios = observedScenarioRecipes(proof, quotesForSpec, cand)
       .flatMap(recipe => selectionScenarioInputs(recipe, cand, proof, quotesForSpec))
       .map(inp => {
-        const built = buildCanonicalEvergreenScenario2027(inp);
+        const built = buildCanonicalEvergreenScenario2027(inp, { deferCalculation: true });
         if (inp.wood_or_magnet_status === 'unknown') {
-          const withSurcharge = buildCanonicalEvergreenScenario2027({ ...inp, is_wood_or_magnetic: true });
-          const baseMargin = typeof built.margin === 'number' ? built.margin : built.margin?.value;
-          const surchargeMargin = typeof withSurcharge.margin === 'number' ? withSurcharge.margin : withSurcharge.margin?.value;
-          if (finite(baseMargin) && finite(surchargeMargin)) {
-            const crosses30OnSurcharge = baseMargin >= BUSINESS_THRESHOLDS.pre_ad_margin_floor &&
-              surchargeMargin < BUSINESS_THRESHOLDS.pre_ad_margin_floor;
-            built.cost_ledger.assumptions = [
-              ...(built.cost_ledger.assumptions ?? []),
-              `木竹／磁吸属性待核实（当前按 ¥11/kg 测算；若实样含木竹或磁吸按 ¥12/kg 测算毛利为 ${(surchargeMargin * 100).toFixed(2)}%${crosses30OnSurcharge ? '，跨 30% 底线须拿样确认' : ''}）。`,
-            ];
-            if (crosses30OnSurcharge) {
-              built.wood_or_magnet_sensitivity_crosses_30pct = true;
-            }
-          }
+          proof.woodSurcharges ??= new Map();
+          proof.woodSurcharges.set(built.id, computeSteadyStateVolumetricHeadhaul2027({ ...inp, is_wood_or_magnetic: true }));
         }
         return inp.is_fee_cliff_breakpoint === true
           ? { ...built, is_fee_cliff_breakpoint: true }
@@ -1220,20 +1207,36 @@ export function prepareLiveBatch({
   }
 
   const originals = new Map(rawEntries.map(entry => [entry.candidate?.id ?? entry.form?.form_id ?? entry.id, entry]));
-  for (const [index, initial] of boundBatch.candidates.entries()) {
-    const entry = originals.get(initial.id);
-    if (!entry) throw new TypeError('Missing original receipts for adjudicated form ' + initial.id);
-    const cand = applySavedCardResearch(initial, entry, { store, receiptLedger, profile, specBaseDir, evidenceReader, receiptStoreDir, testHooks, deferReview,
-      proof: selectionById.get(initial.id), attachmentShas: attachmentShasByCandidateId.get(initial.id) ?? [],
-      review: entry.gate4_receipt ?? spec.reviews?.[initial.id],
-      reviewPacket: entry.evidence_review_packet ?? spec.review_packets?.[initial.id] ?? entry.evidence_review_packet_file,
-    });
-    boundBatch.candidates[index] = cand;
-    cand.evidence_review ??= unavailableEvidenceReview(cand.id, cand.spec_sha256, 'not_submitted', '未提供本卡独立审核回执。');
+  for (const candidate of boundBatch.candidates) {
+    settleCardEconomics(candidate, profile, selectionById.get(candidate.id)?.woodSurcharges);
   }
+  const baseCards = new Map(boundBatch.candidates.map((candidate, index) => [candidate.id, { candidate, index }]));
+  function refreshResearch(entry, defer = deferReview) {
+    const id = entry.candidate?.id ?? entry.form?.form_id ?? entry.id;
+    const { candidate, index } = baseCards.get(id);
+    const proof = selectionById.get(id);
+    const current = structuredClone({ ...candidate, economics: undefined });
+    current.economics = candidate.economics;
+    if (entry.evidence_review_attachment_files !== undefined &&
+        (entry !== originals.get(id) || entry.gate4_receipt || spec.reviews?.[id])) {
+      const files = readAssemblyReviewImages(entry.evidence_review_attachment_files, specBaseDir) ?? [];
+      reviewFilesByCandidateId.set(id, files);
+      attachmentShasByCandidateId.set(id, files.map(file => file.sha256));
+    }
+    const adjudicated = applySavedCardResearch(current, entry, {
+      store, receiptLedger, profile, specBaseDir, evidenceReader, receiptStoreDir, testHooks, deferReview: defer,
+      proof: { ...proof, sources: new Map(proof.sources) }, attachmentShas: attachmentShasByCandidateId.get(id) ?? [],
+      review: entry.gate4_receipt ?? spec.reviews?.[id],
+      reviewPacket: entry.evidence_review_packet ?? spec.review_packets?.[id] ?? entry.evidence_review_packet_file,
+    });
+    adjudicated.evidence_review ??= unavailableEvidenceReview(id, adjudicated.spec_sha256, 'not_submitted', '未提供本卡独立审核回执。');
+    boundBatch.candidates[index] = adjudicated;
+    return adjudicated;
+  }
+  for (const id of baseCards.keys()) refreshResearch(originals.get(id));
   return {
     boundBatch, storedNotesByFormId, storedPackagingShortlist, attachmentShasByCandidateId, reviewFilesByCandidateId, selectionById,
-    effectiveBatchId, effectiveAsOf, evidenceReader, verifiedRawAsinCount: ingested.verified_raw_asin_count,
+    effectiveBatchId, effectiveAsOf, evidenceReader, refreshResearch, verifiedRawAsinCount: ingested.verified_raw_asin_count,
   };
 }
 
@@ -1411,12 +1414,13 @@ export async function assembleAndCommitLiveBatch(options) {
   }
   const evidenceReader = new CanonicalEvidenceReader(options.specBaseDir);
   let entry = options.spec.candidates[0];
-  const prepare = deferReview => prepareLiveBatch({ ...options, evidenceReader, deferReview, spec: { ...options.spec, candidates: [entry] } });
+  const prepared = prepareLiveBatch({ ...options, evidenceReader, deferReview: true });
   const reassess = () => {
-    const candidate = prepare(true).boundBatch.candidates[0];
+    const candidate = prepared.refreshResearch(entry, true);
     return { candidate, score: scoreCandidate(candidate, options.profile) };
   };
-  let { candidate, score } = reassess();
+  let candidate = prepared.boundBatch.candidates[0];
+  let score = scoreCandidate(candidate, options.profile);
   const form = options.store.getCandidateForm(candidate.id);
   const eligible = paidPreflight.get(candidate)?.eligible_for_paid_openai === true;
   const claim = activeSelectionClaim(options.store, form);
@@ -1444,6 +1448,6 @@ export async function assembleAndCommitLiveBatch(options) {
     entry = { ...entry, gate4_receipt: review.envelope, evidence_review_packet: review.packet,
       evidence_review_attachment_files: review.attachmentFiles?.map(attachment => attachment.file) ?? entry.evidence_review_attachment_files };
   }
-  const prepared = prepare(false);
+  prepared.refreshResearch(entry, false);
   return publishPreparedLiveBatch({ ...options, prepared });
 }

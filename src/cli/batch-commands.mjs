@@ -1,29 +1,18 @@
 /**
  * Surgically extracted Batch API (`openai-batch-build`, `openai-batch-poll`) and
- * daily workflow batch (`daily-batch`, `single-product`, `single-dive`, `reverse-1688`)
+ * daily workflow batch (`daily-batch`, `single-product`, `single-dive`)
  * command handlers for `src/phase2-cli.mjs`.
  */
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { Writable } from 'node:stream';
 import { dirname, resolve } from 'node:path';
-import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from '../business-thresholds.mjs';
+import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 import { sha256Hex } from '../store.mjs';
 import { resolveWorkflowImages } from '../selection-artifacts.mjs';
-import {
-  computeHeadhaulWithA4Rules,
-  computeOrderPlan,
-  isStructuredHeadhaulSpec,
-  solveMinPriceForMargin2027,
-} from '../fba-calculator.mjs';
-import {
-  buildAutoEarlyScreenScenariosFromGate1A,
-  screenPreliminaryBatch,
-} from '../preliminary-screen.mjs';
 import { sanitizeWorkflowEvidence } from '../contracts.mjs';
 import { toUsSiteCalendarDate } from '../observations.mjs';
-import { assembleAndCommitLiveBatch, isSelectionReceiptBatch, normalizeCanonical1688QuoteInput } from '../live-assembly.mjs';
-import { readOfferRankReceipt } from '../adapters/task-receipt.mjs';
+import { assembleAndCommitLiveBatch, isSelectionReceiptBatch } from '../live-assembly.mjs';
 import { withSelectionWorkflowHooks } from './selection-run.mjs';
 import {
   batchWorkflowTask, findBatchAttempt, workflowRequestsFromManifest,
@@ -354,7 +343,7 @@ export async function runOpenAiBatchPollCommand({
 }
 
 /**
- * Stateful `daily-batch`, `single-product`, `single-dive`, and `reverse-1688` handler.
+ * Stateful `daily-batch`, `single-product` and `single-dive` handler.
  */
 export async function runDailyWorkflowBatchCommand({
   command,
@@ -500,7 +489,7 @@ export async function runDailyWorkflowBatchCommand({
 
   const receiptBatch = isSelectionReceiptBatch(spec) ? spec : (spec.selection_evidence || spec.form?.form_id && spec.demand_pages)
     ? { as_of_date: asOfDate, candidates: [spec] } : null;
-  if (receiptBatch && ['daily-batch', 'single-product', 'single-dive'].includes(command)) {
+  if (receiptBatch) {
     if (command !== 'daily-batch' && receiptBatch.candidates.length !== 1) throw new Phase2CliError('单品原始回执模式每次仅支持 1 个候选。');
     const sourceBatch = command === 'daily-batch' && explicitLimit !== undefined
       ? { ...receiptBatch, candidates: receiptBatch.candidates.slice(0, explicitLimit) } : receiptBatch;
@@ -538,481 +527,59 @@ export async function runDailyWorkflowBatchCommand({
     throw new Phase2CliError('--rescan 需要 --input 提供当前规格的原始回执清单，才能重新核验报价、同行、毛利和终审。');
   }
 
-  const deriveFallbackFormId = rawItem => {
-    if (typeof rawItem?.asin === 'string' && rawItem.asin.trim()) {
-      return `form-${rawItem.asin.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '')}`;
+  if (requestedReportDir) throw new Phase2CliError('生成本规格报告需要原始回执清单，请通过 --input 指定。');
+  const items = command === 'daily-batch' ? (spec.items ?? (Array.isArray(spec) ? spec : [spec])) : [spec.item ?? spec];
+  const selected = explicitLimit === undefined ? items : items.slice(0, explicitLimit);
+  const seeds = selected.map(item => {
+    if (!item || typeof item !== 'object' || item.scored_batch || item.research_out || item.objective_candidate ||
+        item.deep_research_executor || item.scenarios || item.gate1a_scenarios || item.early_screen_scenarios ||
+        item.quote || item.quotes || item.quotes_1688) {
+      throw new Phase2CliError('当前规格评分、报价和研究结论需要原始回执。请提供选品原件清单。');
     }
-    if (typeof rawItem?.keyword === 'string' && rawItem.keyword.trim()) {
-      const slug = rawItem.keyword.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
-      return `form-kw-${slug || sha256Hex(rawItem.keyword).slice(0, 10)}`;
+    const { asin, keyword, post_url: url, form } = item;
+    let formId = form?.form_id ?? item.form_id;
+    if (!formId && asin) formId = 'form-' + String(asin).trim().toLowerCase();
+    if (!formId && keyword) {
+      const slug = keyword.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+      formId = 'form-kw-' + (slug || sha256Hex(keyword).slice(0, 10));
     }
-    if (typeof rawItem?.post_url === 'string' && rawItem.post_url.trim()) {
-      return `form-post-${sha256Hex(rawItem.post_url.trim()).slice(0, 10)}`;
-    }
-    if (typeof rawItem?.offer_id === 'string' && rawItem.offer_id.trim()) {
-      return `form-1688-${rawItem.offer_id.trim().replace(/[^a-zA-Z0-9_-]/g, '')}`;
-    }
-    if (rawItem?.quote && typeof rawItem.quote === 'object') {
-      const oId = rawItem.quote.sku_lines?.[0]?.offer_id ?? rawItem.quote.quote_id ?? null;
-      if (typeof oId === 'string' && oId.trim()) {
-        return `form-1688-${oId.trim().replace(/[^a-zA-Z0-9_-]/g, '')}`;
-      }
-    }
-    return null;
-  };
-
-  const hydrateWorkflowItem = rawItem => {
-    if (!rawItem || typeof rawItem !== 'object') {
-      throw new Phase2CliError(`${command} 每个候选条目必须为对象。`);
-    }
-    if ((profile.revision ?? 59) >= 59 && rawItem.disallow_pre1688_cost_guess_kill === false) {
-      throw new Phase2CliError('Revision 59 严禁启用 Gate 1A 倒推价前置砍品（disallow_pre1688_cost_guess_kill 不可为 false）。');
-    }
-    const autoFormId = command !== 'daily-batch' ? deriveFallbackFormId(rawItem) : null;
-    const targetFormId = rawItem.form && typeof rawItem.form === 'object'
-      ? requireOption(rawItem.form.form_id ?? autoFormId, 'form_id')
-      : requireOption(rawItem.form_id ?? autoFormId, 'form_id');
-    const existingDbForm = store.getCandidateForm(targetFormId);
-    let existingDbComp = existingDbForm?.saleable_set_composition ?? null;
-    if (!existingDbComp && typeof existingDbForm?.saleable_set_composition_json === 'string') {
-      try { existingDbComp = JSON.parse(existingDbForm.saleable_set_composition_json); } catch { existingDbComp = null; }
-    }
-    const hasExplicitFormSpec = Boolean(
-      (rawItem.form && typeof rawItem.form === 'object') ||
-      rawItem.saleable_set_composition ||
-      rawItem.buyer_task ||
-      rawItem.grade_or_material !== undefined,
-    );
-    const normAsinUpper = typeof rawItem.asin === 'string' && /^B0[A-Z0-9]{8}$/i.test(rawItem.asin.trim())
-      ? rawItem.asin.trim().toUpperCase()
-      : null;
-    const formObj = rawItem.form && typeof rawItem.form === 'object'
-      ? {
-          ...rawItem.form,
-          form_id: targetFormId,
-          saleable_set_composition: rawItem.form.saleable_set_composition ?? existingDbComp ?? [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-        }
-      : {
-          form_id: targetFormId,
-          product_family_key: rawItem.product_family_key ?? existingDbForm?.product_family_key ?? targetFormId,
-          label: rawItem.label ?? existingDbForm?.label ?? (normAsinUpper ? `Single-ASIN candidate ${normAsinUpper}` : targetFormId),
-          buyer_task: rawItem.buyer_task ?? existingDbForm?.buyer_task ?? rawItem.label ?? rawItem.keyword ?? targetFormId,
-          saleable_set_composition: rawItem.saleable_set_composition ?? existingDbComp ?? [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-          grade_or_material: rawItem.grade_or_material ?? existingDbForm?.grade_or_material ?? null,
-          target_child_asin: rawItem.target_child_asin ?? normAsinUpper ?? existingDbForm?.target_child_asin ?? null,
-          leaf_node_path: rawItem.leaf_node_path ?? existingDbForm?.leaf_node_path ?? null,
-        };
-    let leads = Array.isArray(rawItem.leads) ? [...rawItem.leads] : [];
-    if (leads.length === 0) {
-      if (command === 'reverse-1688') {
-        leads = [{
-          lead_id: rawItem.lead_id ?? `ld-rev1688-${formObj.form_id}`,
-          source_channel: '1688_factory_cold_start',
-          source_ref: rawItem.source_ref ?? `1688://factory-cold-start/${formObj.form_id}`,
-          phrase_or_title: rawItem.phrase_or_title ?? formObj.label ?? formObj.form_id,
-          observed_at: asOfDate,
-          disposition: 'product',
-        }];
-      } else if (rawItem.asin || rawItem.keyword || rawItem.post_url || rawItem.social_bridge) {
-        leads = [rawItem.social_bridge
-          ? {
-              lead_id: rawItem.lead_id ?? `ld-dive-${formObj.form_id}`,
-              source_channel: rawItem.source_channel ?? 'reddit',
-              source_ref: rawItem.post_url ?? rawItem.source_ref ?? `https://example.com/${formObj.form_id}`,
-              observed_at: asOfDate,
-              social_bridge: rawItem.social_bridge,
-            }
-          : {
-              lead_id: rawItem.lead_id ?? `ld-dive-${formObj.form_id}`,
-              source_channel: rawItem.post_url ? (rawItem.source_channel ?? 'reddit') : (rawItem.source_channel ?? 'sellersprite_supply_gap'),
-              source_ref: rawItem.post_url ?? rawItem.source_ref ?? (normAsinUpper ? `https://www.amazon.com/dp/${normAsinUpper}` : `search://keyword/${formObj.form_id}`),
-              phrase_or_title: rawItem.phrase_or_title ?? rawItem.keyword ?? formObj.label ?? String(rawItem.asin || formObj.form_id),
-              observed_at: asOfDate,
-              disposition: 'product',
-            }];
-      }
-    }
-
-    // Bind supplied quotes to the current specification before preliminary screening.
-    const { form: upsertedForm } = store.upsertCandidateForm(formObj, {
-      preserveExisting: Boolean(existingDbForm && !hasExplicitFormSpec),
-    });
-    const rawQuoteArr = Array.isArray(rawItem.quotes)
-      ? rawItem.quotes
-      : (Array.isArray(rawItem.quotes_1688)
-          ? rawItem.quotes_1688
-          : (Array.isArray(rawItem.sourcing_quotes_1688) ? rawItem.sourcing_quotes_1688 : null));
-    const quoteList = (rawQuoteArr ?? (rawItem.quote && typeof rawItem.quote === 'object' ? [rawItem.quote] : [])
-    ).filter(qObj => {
-      if (!qObj || typeof qObj !== 'object') return false;
-      if ((profile.revision ?? 59) >= 59 && qObj.require_ui_readback === false) {
-        throw new Phase2CliError('Revision 59 严禁关闭 1688 ui_readback 核验门禁。');
-      }
-      if (typeof qObj.quote_id === 'string' && qObj.quote_id.trim()) {
-        const existingQ = store.getQuoteById(qObj.quote_id.trim());
-        if (existingQ && existingQ.form_id === upsertedForm.form_id && existingQ.spec_version === upsertedForm.spec_version) {
-          const sameGoods = !Number.isFinite(qObj.goods_cny_total) ||
-            Math.abs(Number(qObj.goods_cny_total) - Number(existingQ.goods_cny_total)) <= 1e-6;
-          const sameDom = qObj.domestic_freight_cny_total === undefined ||
-            (qObj.domestic_freight_cny_total === null
-              ? existingQ.domestic_freight_cny_total === null
-              : (existingQ.domestic_freight_cny_total !== null &&
-                Math.abs(Number(qObj.domestic_freight_cny_total) - Number(existingQ.domestic_freight_cny_total)) <= 1e-6));
-          const incomingFactory = typeof qObj.factory_id === 'string' && qObj.factory_id.trim()
-            ? qObj.factory_id.trim()
-            : null;
-          const sameFactory = incomingFactory === null ||
-            existingQ.factory_id === null ||
-            incomingFactory === existingQ.factory_id;
-          if (!sameGoods || !sameDom || !sameFactory) {
-            throw new Phase2CliError(
-              `报价 ID "${existingQ.quote_id}" 已存在但价格或工厂与已存记录冲突；请使用新的 quote_id 录入变更后的报价。`,
-            );
-          }
-          return false;
-        }
-      }
-      return true;
-    });
-    if (quoteList.length > 0) {
-      const normalized = quoteList.map(quote => ({
-        ...normalizeCanonical1688QuoteInput({ ...quote, form_id: upsertedForm.form_id,
-          expected_components: JSON.parse(upsertedForm.saleable_set_composition_json) },
-        { form: upsertedForm, baseDir: dirname(inputPath), receiptLedger: store }),
-        require_ui_readback: true, spec_version: upsertedForm.spec_version,
-      }));
-      store.recordSourcingQuotesBatch1688(normalized);
-    }
-
-    const resolvedG1aScenarios = Array.isArray(rawItem.gate1a_scenarios) && rawItem.gate1a_scenarios.length > 0
-      ? rawItem.gate1a_scenarios
-      : (Array.isArray(rawItem.scenarios) && rawItem.scenarios.length > 0 ? rawItem.scenarios : null);
-    const earlyScens = Array.isArray(rawItem.early_screen_scenarios)
-      ? rawItem.early_screen_scenarios
-      : (rawItem.early_screen_scenario
-          ? [rawItem.early_screen_scenario]
-          : (resolvedG1aScenarios
-              ? buildAutoEarlyScreenScenariosFromGate1A(resolvedG1aScenarios, {
-                  saleable_unit: rawItem.saleable_unit ?? formObj.label ?? '1 complete saleable set',
-                  profile_revision: profile.revision ?? 59,
-                  specific_rights_conflict: rawItem.specific_rights_conflict ?? 'unknown',
-                  strong_date_dependency: rawItem.strong_date_dependency === true ? true : false,
-                })
-              : null));
-
-    return {
-      ...rawItem,
-      form: formObj,
-      offer_rank_receipt: readOfferRankReceipt(rawItem, dirname(inputPath)),
-      leads,
-      ...(resolvedG1aScenarios && !rawItem.gate1a_scenarios ? { gate1a_scenarios: resolvedG1aScenarios } : {}),
-      early_screen_scenarios: earlyScens,
-    };
-  };
-
-  let reverseSolution = null;
-  if (command === 'reverse-1688') {
-    const qObj = spec.quote ?? (Array.isArray(spec.quotes) ? spec.quotes[0] : null);
-    if (!qObj || typeof qObj !== 'object') {
-      throw new Phase2CliError('reverse-1688 必须包含 1688 源头厂整套报价 quote（或 quotes[0]）。');
-    }
-    const fxVal = spec.fx_cny_per_usd ?? qObj.fx_cny_per_usd;
-    const pkgObj = spec.pkg ?? qObj.pkg ?? null;
-    if (!pkgObj || !Number.isFinite(fxVal) || fxVal <= 0) {
-      throw new Phase2CliError('reverse-1688 需要提供外箱尺寸重量 pkg 与正数汇率 fx_cny_per_usd。');
-    }
-    let derivedCompleteSets = null;
-    if (
-      !Number.isInteger(qObj.actual_complete_sets) &&
-      Array.isArray(qObj.sku_lines) &&
-      qObj.sku_lines.length > 0
-    ) {
-      if (qObj.sku_lines.every(sl => Number.isInteger(sl?.ordered_qty) && sl.ordered_qty >= 1)) {
-        derivedCompleteSets = Math.min(
-          ...qObj.sku_lines.map(sl => {
-            const qPerSet = Number.isInteger(sl?.qty_per_saleable_set) && sl.qty_per_saleable_set >= 1 ? sl.qty_per_saleable_set : 1;
-            return Math.floor(sl.ordered_qty / qPerSet);
-          }),
-        );
-      } else {
-        const comp = Array.isArray(spec.saleable_set_composition) && spec.saleable_set_composition.length > 0
-          ? spec.saleable_set_composition
-          : (Array.isArray(spec.form?.saleable_set_composition) && spec.form.saleable_set_composition.length > 0
-            ? spec.form.saleable_set_composition
-            : qObj.sku_lines.map(sl => ({
-                component_id: sl.component_id ?? 'unit',
-                qty_per_saleable_set: Number.isInteger(sl.qty_per_saleable_set) && sl.qty_per_saleable_set >= 1 ? sl.qty_per_saleable_set : 1,
-              })));
-        const plan = computeOrderPlan({
-          saleable_set_composition: comp,
-          sku_lines: qObj.sku_lines,
-          allow_remainder: qObj.allow_remainder ?? spec.allow_remainder ?? false,
-          target_sets: qObj.target_sets ?? spec.target_sets ?? null,
-          profile_revision: 59,
-        });
-        if (Number.isInteger(plan?.actual_complete_sets) && plan.actual_complete_sets > 0) {
-          derivedCompleteSets = plan.actual_complete_sets;
-        }
-      }
-    }
-    const orderUnits = Number.isInteger(qObj.actual_complete_sets) && qObj.actual_complete_sets > 0
-      ? qObj.actual_complete_sets
-      : (derivedCompleteSets ?? (Number.isInteger(qObj.order_units) && qObj.order_units > 0 ? qObj.order_units : 100));
-    const hasGoodsTotal = Number.isFinite(qObj.goods_cny_total) && qObj.goods_cny_total >= 0;
-    const hasDomFreight = Number.isFinite(qObj.domestic_freight_cny_total) && qObj.domestic_freight_cny_total >= 0;
-    const missingTopRevBond = (spec.bond_included === false || qObj.bond_included === false) &&
-      !Number.isFinite(spec.bond_usd_per_unit ?? qObj.bond_usd_per_unit);
-    const scalarRevHeadhaulUsd = !missingTopRevBond && Number.isFinite(spec.headhaul_usd) && spec.headhaul_usd >= 0
-      ? spec.headhaul_usd + (spec.bond_included === false ? Number(spec.bond_usd_per_unit ?? qObj.bond_usd_per_unit) : 0)
-      : (!missingTopRevBond && Number.isFinite(qObj.headhaul_usd) && qObj.headhaul_usd >= 0
-        ? qObj.headhaul_usd + (qObj.bond_included === false ? Number(qObj.bond_usd_per_unit ?? spec.bond_usd_per_unit) : 0)
-        : undefined);
-    const rawRevHeadhaulObj = spec.headhaul ?? qObj.headhaul ?? null;
-    const revHeadhaulObj = rawRevHeadhaulObj && typeof rawRevHeadhaulObj === 'object' && !Array.isArray(rawRevHeadhaulObj) ? rawRevHeadhaulObj : null;
-    const hasStructuredRevHeadhaul = isStructuredHeadhaulSpec(revHeadhaulObj);
-    let resolvedRevHeadhaulUsd;
-    let revHeadhaulErrorReason = null;
-    let revHeadhaulAdvisoryNote = null;
-    if (revHeadhaulObj) {
-      const innerRevScopePre = String(revHeadhaulObj.destination_scope ?? revHeadhaulObj.headhaul_destination_scope ?? '').trim().toLowerCase();
-      const outerRevScopePre = String(spec.headhaul_destination_scope ?? '').trim().toLowerCase();
-      if (outerRevScopePre && innerRevScopePre && outerRevScopePre !== innerRevScopePre) {
-        revHeadhaulErrorReason = `Conflicting outer headhaul_destination_scope (${outerRevScopePre}) vs headhaul.destination_scope (${innerRevScopePre}).`;
-      } else if (Number.isFinite(spec.headhaul_rate_cny_per_kg) && Number.isFinite(revHeadhaulObj.rate_cny_per_kg) &&
-        Math.abs(spec.headhaul_rate_cny_per_kg - revHeadhaulObj.rate_cny_per_kg) > 1e-6) {
-        revHeadhaulErrorReason = `Conflicting outer headhaul_rate_cny_per_kg (${spec.headhaul_rate_cny_per_kg}) vs headhaul.rate_cny_per_kg (${revHeadhaulObj.rate_cny_per_kg}).`;
-      }
-    }
-    if (revHeadhaulErrorReason === null && hasStructuredRevHeadhaul) {
-      const a4Rev = computeHeadhaulWithA4Rules(revHeadhaulObj, fxVal, orderUnits, {
-        isR58: true,
-        isR59: true,
-        steadyStateReplenishment: spec.steady_state_replenishment,
-      });
-      if (a4Rev?.advisory_replenishment_note || a4Rev?.a4_applied?.advisory_replenishment_note) {
-        revHeadhaulAdvisoryNote = a4Rev.advisory_replenishment_note ?? a4Rev.a4_applied.advisory_replenishment_note;
-      }
-      const innerRevRate = Number.isFinite(revHeadhaulObj.rate_cny_per_kg) ? revHeadhaulObj.rate_cny_per_kg : a4Rev?.cny_derivation?.rate_cny_per_kg;
-      if (Number.isFinite(spec.headhaul_rate_cny_per_kg) && Number.isFinite(innerRevRate) && Math.abs(spec.headhaul_rate_cny_per_kg - innerRevRate) > 1e-6) {
-        revHeadhaulErrorReason = `Conflicting outer headhaul_rate_cny_per_kg (${spec.headhaul_rate_cny_per_kg}) vs headhaul.rate_cny_per_kg (${innerRevRate}).`;
-      } else if (a4Rev?.weight_conflict) {
-        revHeadhaulErrorReason = a4Rev.conflict_reason ?? 'Conflicting carton weight and total actual weight in headhaul inputs.';
-      } else if (a4Rev?.missing_surcharge_quote) {
-        revHeadhaulErrorReason = `Headhaul Freight A4 requires ${a4Rev.a4_applied?.missing_surcharge_quote ?? 'surcharge quote'}.`;
-      } else if (Number.isFinite(a4Rev?.amount_usd)) {
-        if (scalarRevHeadhaulUsd !== undefined && Math.abs(scalarRevHeadhaulUsd - a4Rev.amount_usd) > 0.005) {
-          revHeadhaulErrorReason = `Supplied headhaul_usd ($${scalarRevHeadhaulUsd}) conflicts with recomputed structured headhaul ($${a4Rev.amount_usd}).`;
-        } else {
-          resolvedRevHeadhaulUsd = a4Rev.amount_usd;
-        }
-      }
-    } else if (revHeadhaulErrorReason === null && scalarRevHeadhaulUsd !== undefined) {
-      resolvedRevHeadhaulUsd = scalarRevHeadhaulUsd;
-    } else if (revHeadhaulErrorReason === null && revHeadhaulObj) {
-      if (
-        Number.isFinite(revHeadhaulObj.usd_per_unit) &&
-        revHeadhaulObj.usd_per_unit >= 0 &&
-        (revHeadhaulObj.bond_included === true || Number.isFinite(revHeadhaulObj.bond_usd_per_unit))
-      ) {
-        resolvedRevHeadhaulUsd = revHeadhaulObj.usd_per_unit + (revHeadhaulObj.bond_included === true ? 0 : revHeadhaulObj.bond_usd_per_unit);
-      }
-    }
-    const bareGoodsScreening = spec.bare_goods_screening === true ||
-      qObj.bare_goods_screening === true ||
-      qObj.pricing_basis === 'bare_goods_1688' ||
-      (!hasDomFreight && spec.bare_goods_screening !== false && qObj.bare_goods_screening !== false);
-    const advisoryDomFreightCny = Number.isFinite(qObj.domestic_freight_advisory_cny_total) && qObj.domestic_freight_advisory_cny_total >= 0
-      ? qObj.domestic_freight_advisory_cny_total
-      : (bareGoodsScreening && hasDomFreight ? Number(qObj.domestic_freight_cny_total) : null);
-    const revExplicitLandedMissingFreight = !bareGoodsScreening && !hasDomFreight;
-    const revInvalidSets = !Number.isSafeInteger(orderUnits) || orderUnits < 100;
-    const revPromoOrRejected = qObj.goods_first_order_promotion === true ||
-      qObj.goods_first_order_promotion === 1 ||
-      (!bareGoodsScreening && (qObj.freight_first_order_promotion === true || qObj.freight_first_order_promotion === 1)) ||
-      (typeof qObj.quote_status === 'string' && qObj.quote_status !== 'verified' && qObj.quote_status !== 'superseded_uncompetitive');
-    if (!hasGoodsTotal || !Number.isFinite(resolvedRevHeadhaulUsd) || revHeadhaulErrorReason !== null ||
-      revExplicitLandedMissingFreight || revInvalidSets || revPromoOrRejected) {
-      const pendingReason = !hasGoodsTotal
-        ? 'Missing goods_cny_total on 1688 quote.'
-        : revExplicitLandedMissingFreight
-          ? 'Explicit landed-freight reverse-1688 (bare_goods_screening: false) requires domestic_freight_cny_total.'
-          : revInvalidSets
-            ? `1688 quote must cover at least 100 complete sets (received ${orderUnits}).`
-            : revPromoOrRejected
-              ? 'Promotional, rejected, expired, or incomplete 1688 quote cannot produce a verified repeat-order floor price.'
-              : (revHeadhaulErrorReason ?? 'Missing verified headhaul_usd or complete structured A4 headhaul inputs; headhaul is never assumed $2.20.');
-      reverseSolution = {
-        calculator_name_zh: CALCULATOR_1688_FLOOR_PRICE_NAME_ZH,
-        cost_basis: bareGoodsScreening ? 'bare_goods_1688' : 'landed_domestic_explicit',
-        ...(bareGoodsScreening ? { bare_goods_disclosure: BARE_GOODS_DISCLOSURE_ZH } : {}),
-        ...(advisoryDomFreightCny !== null ? { domestic_freight_advisory_cny_total: advisoryDomFreightCny } : {}),
-        ...(revHeadhaulAdvisoryNote ? { advisory_replenishment_note: revHeadhaulAdvisoryNote } : {}),
-        actual_complete_sets_used: orderUnits,
-        min_retail_price_for_30pct_usd: null,
-        mature_band_comparison: 'pending_freight_or_headhaul_verification',
-        solution: {
-          status: revExplicitLandedMissingFreight ? 'pending_domestic_freight' : 'needs_calculator_verification',
-          calculator_name_zh: CALCULATOR_1688_FLOOR_PRICE_NAME_ZH,
-          cost_basis: bareGoodsScreening ? 'bare_goods_1688' : 'landed_domestic_explicit',
-          ...(bareGoodsScreening ? { bare_goods_disclosure: BARE_GOODS_DISCLOSURE_ZH } : {}),
-          reason: pendingReason,
-          feasible_min_price_usd: null,
-        },
-      };
-    } else {
-      const costCnyPerUnit = bareGoodsScreening
-        ? Number(qObj.goods_cny_total) / orderUnits
-        : (Number(qObj.goods_cny_total) + Number(qObj.domestic_freight_cny_total)) / orderUnits;
-      const solved = solveMinPriceForMargin2027({
-        pkg: pkgObj,
-        order_units: orderUnits,
-        ...(bareGoodsScreening
-          ? { bare_goods_cny: costCnyPerUnit, bare_goods_screening: true, domestic_freight_advisory_cny_total: advisoryDomFreightCny }
-          : { landed_domestic_cny: costCnyPerUnit }),
-        headhaul_usd: resolvedRevHeadhaulUsd,
-        headhaul_rate_cny_per_kg: (rawRevHeadhaulObj && typeof rawRevHeadhaulObj === 'object' && Number.isFinite(rawRevHeadhaulObj.rate_cny_per_kg))
-          ? rawRevHeadhaulObj.rate_cny_per_kg
-          : (spec.headhaul_rate_cny_per_kg ?? null),
-        headhaul_destination_scope: (rawRevHeadhaulObj && typeof rawRevHeadhaulObj === 'object' && (rawRevHeadhaulObj.destination_scope ?? rawRevHeadhaulObj.headhaul_destination_scope))
-          ? (rawRevHeadhaulObj.destination_scope ?? rawRevHeadhaulObj.headhaul_destination_scope)
-          : (spec.headhaul_destination_scope ?? null),
-        steady_state_replenishment: spec.steady_state_replenishment ??
-          (rawRevHeadhaulObj && typeof rawRevHeadhaulObj === 'object' ? rawRevHeadhaulObj.steady_state_replenishment : undefined),
-        placement_split_option: spec.placement_split_option,
-        identical_cartons_count: spec.identical_cartons_count,
-        multi_destination_headhaul_verified: spec.multi_destination_headhaul_verified,
-        fee_category: spec.fee_category ?? 'Home and Kitchen',
-        referral_terms: spec.referral_terms ?? { referral_fraction: 0.15, minimum_referral_usd: 0.30, minimum_referral_fee_usd: 0.30, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.00 },
-        refund_fraction: spec.refund_fraction ?? 0.04,
-        physical_return_fraction: spec.physical_return_fraction ?? spec.refund_fraction ?? 0.04,
-        collection_rate: spec.collection_rate ?? 0.006,
-        fx_cny_per_usd: fxVal,
-        margin_floor: 0.30,
-        min_retail_price_usd: Math.max(29.99, spec.minimum_price_usd ?? 29.99),
-      });
-      const band = spec.mature_price_band?.mature_regular_band ?? spec.mature_price_band?.regular_band_reference ?? spec.mature_price_band?.band ?? spec.mature_price_band ?? null;
-      const minPrice = solved.feasible_min_price_usd ?? null;
-      const bandVerdict = Number.isFinite(minPrice) && Number.isFinite(band?.p25_usd) && Number.isFinite(band?.p75_usd)
-        ? (minPrice < band.p25_usd ? 'below_band_strong_headroom' : (minPrice <= band.p75_usd ? 'within_mature_band_viable' : 'above_mature_band_p75_uncompetitive'))
-        : 'forward_price_only_awaiting_us_band';
-      reverseSolution = {
-        calculator_name_zh: CALCULATOR_1688_FLOOR_PRICE_NAME_ZH,
-        cost_basis: bareGoodsScreening ? 'bare_goods_1688' : 'landed_domestic_explicit',
-        ...(bareGoodsScreening ? { bare_goods_disclosure: BARE_GOODS_DISCLOSURE_ZH } : {}),
-        ...(advisoryDomFreightCny !== null ? { domestic_freight_advisory_cny_total: advisoryDomFreightCny } : {}),
-        ...(revHeadhaulAdvisoryNote ? { advisory_replenishment_note: revHeadhaulAdvisoryNote } : {}),
-        actual_complete_sets_used: orderUnits,
-        min_retail_price_for_30pct_usd: minPrice,
-        mature_band_comparison: bandVerdict,
-        solution: solved,
-      };
-    }
-    if (!Array.isArray(spec.gate1a_scenarios) || spec.gate1a_scenarios.length === 0) {
-      const outOnly = { ok: true, command, reverse_1688: reverseSolution };
-      checkOperatorPayload(outOnly);
-      const jsonOnly = `${stringifyCliJson(outOnly)}\n`;
-      if (values.output) {
-        await writeSingleFileSafe(resolve(values.output), Buffer.from(jsonOnly, 'utf8'), [...sqlitePaths(dbPath), inputPath]);
-      }
-      streams.stdout.write(jsonOnly);
-      return 0;
-    }
-  }
-
-  const rawItems = command === 'daily-batch'
-    ? (Array.isArray(spec.items) ? spec.items : (Array.isArray(spec) ? spec : [spec]))
-    : [spec.item && typeof spec.item === 'object' ? spec.item : spec];
-  if (command !== 'daily-batch' && rawItems.length !== 1) {
-    throw new Phase2CliError(`${command} 每次仅执行单个候选深挖。`);
-  }
-  const inputItemCount = rawItems.length;
-  const selectedRawItems = command === 'daily-batch' && explicitLimit !== undefined
-    ? rawItems.slice(0, explicitLimit)
-    : rawItems;
-  if (selectedRawItems.some(item => item?.scored_batch != null || item?.research_out != null ||
-      item?.objective_candidate != null || item?.deep_research_executor != null)) {
-    throw new Phase2CliError('当前规格评分和研究结论需要原始回执。请用 --input 提供选品原件清单。');
-  }
-  if (requestedReportDir) {
-    throw new Phase2CliError('生成本规格报告需要原始回执清单，请通过 --input 指定。');
-  }
-  const hydratedItems = selectedRawItems.map(hydrateWorkflowItem);
-
-  // Bare seed registration mode on `single-product` (e.g. `{"asin":"B0SYNV400D"}` before SP-API/SellerSprite Gate 1A scenarios are attached):
-  if (
-    (command === 'single-product' || command === 'single-dive') &&
-    !Array.isArray(hydratedItems[0].gate1a_scenarios) &&
-    !values.rescan && !hydratedItems[0].existing_quotes?.length &&
-    !store.getCandidateForm(hydratedItems[0].form.form_id)?.gate1a_result_json
-  ) {
-    const seedItem = hydratedItems[0];
-    const registeredLeads = [];
-    for (const leadSpec of seedItem.leads ?? []) {
-      if (leadSpec?.social_bridge) {
-        const res = store.ingestSocialBridgeLead(leadSpec.social_bridge, {
-          ...leadSpec,
-          form_id: seedItem.form.form_id,
-          link_role: leadSpec.link_role ?? 'primary_discovery',
-          link_note: leadSpec.link_note ?? null,
-        });
-        registeredLeads.push(res.lead.lead_id);
-      } else {
-        const { lead } = store.upsertRawLead(leadSpec);
-        store.linkLeadToForm({
-          lead_id: lead.lead_id,
-          form_id: seedItem.form.form_id,
-          link_role: leadSpec.link_role ?? 'primary_discovery',
-          note: leadSpec.link_note ?? null,
-        });
-        registeredLeads.push(lead.lead_id);
-      }
-    }
-    const outSeed = {
-      ok: true,
-      command,
-      mode: 'seed_registered_awaiting_gate1a',
-      form_id: seedItem.form.form_id,
-      leads_registered: registeredLeads,
-      lifecycle_status: store.getCandidateForm(seedItem.form.form_id)?.lifecycle_status ?? 'discovered',
-      next_step: 'Attach verified SP-API/SellerSprite Gate 1A scenarios (or raw_receipt_files + candidate spec) to advance through Gate 1A -> Gate 1B -> 21-item V4 HTML report.',
-    };
-    checkOperatorPayload(outSeed);
-    const jsonSeed = `${stringifyCliJson(outSeed)}\n`;
-    if (values.output) {
-      await writeSingleFileSafe(resolve(values.output), Buffer.from(jsonSeed, 'utf8'), [...sqlitePaths(dbPath), inputPath, profilePath]);
-    }
-    streams.stdout.write(jsonSeed);
-    return 0;
-  }
-
-  const batchReport = await screenPreliminaryBatch(store, {
-    items: hydratedItems,
-    profile,
-    as_of_date: asOfDate,
-    resume_skip_completed: !values.rescan && spec.resume_skip_completed !== false,
+    if (!formId && url) formId = 'form-post-' + sha256Hex(url).slice(0, 10);
+    requireOption(formId, 'form_id');
+    const label = form?.label ?? item.label ?? keyword ?? asin ?? formId;
+    const leads = item.leads ?? (asin || keyword || url || item.social_bridge ? [{
+      lead_id: item.lead_id ?? 'ld-dive-' + formId,
+      source_channel: item.source_channel ?? (url || item.social_bridge ? 'reddit' : 'sellersprite_supply_gap'),
+      source_ref: item.source_ref ?? url ?? (asin ? 'https://www.amazon.com/dp/' + asin : 'search://keyword/' + formId),
+      phrase_or_title: label,
+      observed_at: asOfDate,
+      disposition: 'product',
+      social_bridge: item.social_bridge,
+    }] : []);
+    return { form: {
+      ...form, form_id: formId, label, product_family_key: form?.product_family_key ?? item.product_family_key ?? formId,
+      buyer_task: form?.buyer_task ?? item.buyer_task ?? label,
+      saleable_set_composition: form?.saleable_set_composition ?? item.saleable_set_composition ?? [{ component_id: 'unit', qty_per_saleable_set: 1 }],
+      target_child_asin: form?.target_child_asin ?? item.target_child_asin ?? asin ?? null,
+      grade_or_material: form?.grade_or_material ?? item.grade_or_material ?? null,
+      leaf_node_path: form?.leaf_node_path ?? item.leaf_node_path ?? null,
+    }, preserveExisting: !(form || item.saleable_set_composition || item.buyer_task || item.grade_or_material), leads };
   });
-  const out = {
-    ok: true,
-    command,
-    ...(command === 'daily-batch' ? {
-      mode: 'input_batch',
-      input_item_count: inputItemCount,
-      limit_applied: explicitLimit ?? null,
-      selected_count: selectedRawItems.length,
-      truncated_by_limit: explicitLimit !== undefined && inputItemCount > explicitLimit,
-    } : {}),
-    ...(reverseSolution ? { reverse_1688: reverseSolution } : {}),
-    batch_report: batchReport,
-  };
-  checkOperatorPayload(out);
-  const json = `${stringifyCliJson(out)}\n`;
-  if (values.output) {
-    await writeSingleFileSafe(
-      resolve(values.output),
-      Buffer.from(json, 'utf8'),
-      [...sqlitePaths(dbPath), inputPath, profilePath],
-    );
-  }
+  const registered = store.runInTransaction(() => seeds.map(seed => {
+    const { form } = store.upsertCandidateForm(seed.form, { preserveExisting: seed.preserveExisting });
+    const leadIds = seed.leads.map(lead => {
+      const link = { form_id: form.form_id, link_role: lead.link_role ?? 'primary_discovery', note: lead.link_note ?? null };
+      if (lead.social_bridge) return store.ingestSocialBridgeLead(lead.social_bridge, { ...lead, ...link }).lead.lead_id;
+      const saved = store.upsertRawLead(lead).lead;
+      store.linkLeadToForm({ ...link, lead_id: saved.lead_id });
+      return saved.lead_id;
+    });
+    return { form_id: form.form_id, lifecycle_status: form.lifecycle_status, leads_registered: leadIds };
+  }));
+  const result = { ok: true, command, mode: 'seed_registered', next_step: '提供当版选品原始回执以核算和评分。',
+    ...(command === 'daily-batch' ? { input_item_count: items.length, selected_count: registered.length, limit_applied: explicitLimit ?? null, truncated_by_limit: items.length > registered.length, seeds: registered } : registered[0]) };
+  checkOperatorPayload(result);
+  const json = stringifyCliJson(result) + '\n';
+  if (values.output) await writeSingleFileSafe(resolve(values.output), Buffer.from(json), [...sqlitePaths(dbPath), inputPath, profilePath]);
   streams.stdout.write(json);
   return 0;
 }

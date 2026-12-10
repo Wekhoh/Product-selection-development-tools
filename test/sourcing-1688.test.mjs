@@ -37,7 +37,6 @@ import {
   get1688OfferRankDecisionQuestionIds,
   build1688SearchRankingDecisionsRequests,
   parse1688SearchRankingDecisionsResponses,
-  prepare1688DetailVerificationHandoff,
   parse1688VisionInspectResult,
   MAX_1688_SEARCH_SHEET_TILES,
   OFFER_1688_RANK_CHOICES,
@@ -986,27 +985,6 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
   assert.equal(rank([single, { ...onlyFactory[1], factory_id: null }], pages).comparable_offers_exhausted, false);
   assert.equal(allDemotedRes.next_step, 'refine_1688_search_or_manual_review');
 
-  const handoff = prepare1688DetailVerificationHandoff({
-    rankingResult: ranked, targetSpec,
-    openedDetailsByOfferId: {
-      'OFF-002': { sku_label: '胡桃木整套+麻布袋', images: [TINY_PNG_DATA_URI], listing_attributes: { material: 'ABS 仿胡桃木纹', weight_g: 420 } },
-    },
-    imageDetail: 'high',
-  });
-  assert.equal(handoff.requests.length, 1);
-  assert.equal(handoff.requests[0].offer_id, 'OFF-002');
-  assert.equal(handoff.requests[0].request.model, 'gpt-6.1-terra');
-  assert.equal(handoff.requests[0].request.reasoning.effort, 'xhigh');
-  assert.equal(handoff.requests[0].request.input[1].content.find(c => c.type === 'input_image').detail, 'high');
-  assert.deepEqual(handoff.deferred_shortlist_offer_ids, ['OFF-003', 'OFF-004']);
-
-  assert.throws(
-    () => prepare1688DetailVerificationHandoff({
-      rankingResult: ranked, targetSpec, openedDetailsByOfferId: { 'OFF-002': { images: [TINY_PNG_DATA_URI] } }, imageDetail: 'low',
-    }),
-    /high.*original/i,
-  );
-
   const terraParsed = parse1688VisionInspectResult({
     schema_version: 1, contract: 'VisionInspector1688', spec_match_verdict: 'mismatch',
     dimension_weight_findings: {
@@ -1223,7 +1201,6 @@ test('Stage 3B independent audit hardening (1688 & Luna): patent-pending Luna cl
   assert.equal(prParsed.next_step, 'refine_1688_search_or_manual_review');
   assert.equal(prParsed.fallback_price_order_offers.length, 2);
 
-  assert.throws(() => prepare1688DetailVerificationHandoff({ rankingResult: cfParsed, targetSpec: '   ' }), /targetSpec/i);
 
 });
 
@@ -1777,7 +1754,7 @@ test('verified quotes preserve factory identity and rank by bare-goods price whe
   }
 });
 
-test('Issue #23 (ADR-0001 + ADR-0002): end-to-end Gate 1A -> Gate 1B -> solveMinPrice -> CLI reverse-1688 -> profit-check -> scoreBatch -> HTML report bare-goods screening & disclosure', async () => {
+test('Issue #23 (ADR-0001 + ADR-0002): the price solver, profit check and scored HTML agree on the bare-goods basis', async () => {
   await withTempDirAsync('issue23-e2e-', async dir => {
 
     const bareSolved = solveMinPriceForMargin2027({
@@ -1807,22 +1784,6 @@ test('Issue #23 (ADR-0001 + ADR-0002): end-to-end Gate 1A -> Gate 1B -> solveMin
     assert.equal(hcBare.realized_2027_off_peak.status, 'verified');
     assert.equal(hcBare.forward_breakeven_30pct.status, 'verified');
     assert.equal(hcBare.forward_breakeven_30pct.calculator_name_zh, '按 1688 成本算保底定价');
-
-    const revSpecPath = join(dir, 'rev-bare.json');
-    writeFileSync(revSpecPath, JSON.stringify({
-      fx_cny_per_usd: 7.2,
-      pkg: ISSUE23_STD_PKG,
-      headhaul: { carton_count: 2, weight_per_carton_kg: 12, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 },
-      quote: { goods_cny_total: 4200, order_units: 100 },
-    }), 'utf8');
-    const revOut = await runCliMem(['reverse-1688', '--db', ':memory:', '--input', revSpecPath]);
-    assert.equal(revOut.code, 0, revOut.stderr);
-    const revJson = JSON.parse(revOut.stdout);
-    assert.equal(revJson.reverse_1688.calculator_name_zh, '按 1688 成本算保底定价');
-    assert.equal(revJson.reverse_1688.cost_basis, 'bare_goods_1688');
-    assert.equal(revJson.reverse_1688.bare_goods_disclosure, ISSUE23_EXPECTED_DISCLOSURE);
-    assert.equal(revJson.reverse_1688.solution.status, 'verified');
-    assert.ok(Number.isFinite(revJson.reverse_1688.min_retail_price_for_30pct_usd));
 
     const batchCopy = structuredClone(synthBatch);
     const cand0 = batchCopy.candidates[0];
@@ -1996,16 +1957,6 @@ test('Issue #23 adversarial review regressions: Kaiqi default ¥10/kg parity, us
       goods_cny_total: 4200, headhaul: kaiqiDefaultChg,
     });
     assert.equal(hcDef.realized_2027_off_peak.status, 'verified');
-
-    const revDefPath = join(dir, 'rev-kaiqi-default.json');
-    writeFileSync(revDefPath, JSON.stringify({
-      fx_cny_per_usd: 7.2, pkg: ISSUE23_STD_PKG, headhaul: kaiqiDefaultChg,
-      quote: { goods_cny_total: 4200, order_units: 100 },
-    }), 'utf8');
-    const revDefRes = await runCliMem(['reverse-1688', '--db', join(dir, 'rev.sqlite'), '--input', revDefPath]);
-    assert.equal(revDefRes.code, 0);
-    const revDefOut = JSON.parse(revDefRes.stdout);
-    assert.equal(revDefOut.reverse_1688.solution.status, 'verified');
 
     const usWestUsdHh = { usd_per_unit: 0.70, bond_included: true, destination_scope: 'us_west_single' };
     const g1aUsWestUsd = estimateGate1A2027({

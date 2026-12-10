@@ -5,7 +5,7 @@ import { isPayloadUpstreamFailure, parseMcpReceiptText } from './adapters/mcp-en
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { spApiObservationSpec } from './provider-guards.mjs';
 
-function verifiedCachedLookup(reservation, baseDir = process.cwd()) {
+export function verifiedCachedLookup(reservation, baseDir = process.cwd()) {
   if (!reservation.reused) return reservation;
   const unavailable = () => ({
     ...reservation, payload: null, reused: false, completed: false,
@@ -27,22 +27,6 @@ function verifiedCachedLookup(reservation, baseDir = process.cwd()) {
   } catch {
     return unavailable();
   }
-}
-
-export function reuseReservedProviderLookup(store, reservation, baseDir) {
-  if (reservation.reason === 'no_retry_locked_historical_attempt') {
-    // A signed no-retry receipt can still be read. A broader semantic lock
-    // alone never substitutes the result of different request parameters.
-    const row = store.getAttempt(reservation.blocking_attempt_id);
-    if (row?.status === 'completed' && row.logical_request_key === reservation.logical_request_key) {
-      return verifiedCachedLookup({
-        ...reservation, reason: 'cached_completed_request', reused: true, completed: true,
-        attempt_id: row.attempt_id, payload: row.response_payload_json ? JSON.parse(row.response_payload_json) : null,
-        raw_artifact_path: row.raw_artifact_path, payload_sha256: row.payload_sha256,
-      }, baseDir);
-    }
-  }
-  return verifiedCachedLookup(reservation, baseDir);
 }
 
 /** A provider hook supplies the host transport. SQLite owns the reservation and verified replay. */

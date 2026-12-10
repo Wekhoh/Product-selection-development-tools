@@ -1,7 +1,7 @@
 import { canonicalJson, sha256Hex } from '../utils/objects.mjs';
 import { sanitizeWorkflowEvidence } from '../contracts.mjs';
 import {
-  WORKFLOW_RESPONSES_TASKS, parseWorkflowTaskResult, prepareWorkflowTaskRequest,
+  ARCHIVED_WORKFLOW_RESPONSES_TASKS, WORKFLOW_RESPONSES_TASKS, parseWorkflowTaskResult, prepareWorkflowTaskRequest,
 } from './workflow-tasks.mjs';
 import {
   batchNeverDispatched,
@@ -12,7 +12,7 @@ import {
   workflowLogicalRequestId,
 } from './idempotent-executor.mjs';
 
-const tasksByContract = new Map(Object.entries(WORKFLOW_RESPONSES_TASKS).flatMap(([task, descriptor]) => {
+const tasksByContract = new Map(Object.entries({ ...ARCHIVED_WORKFLOW_RESPONSES_TASKS, ...WORKFLOW_RESPONSES_TASKS }).flatMap(([task, descriptor]) => {
   const names = [
     descriptor.schema?.properties?.contract?.enum?.[0],
     descriptor.archivedSchema?.properties?.contract?.enum?.[0],

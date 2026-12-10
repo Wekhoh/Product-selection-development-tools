@@ -18,8 +18,7 @@ import {
   registerSupplementalOutOfTableRule2027,
   solveMinPriceForMargin2027,
 } from './fba-calculator.mjs';
-import { attachGate1APriceCliffStress } from './preliminary-screen.mjs';
-import { buildFunnelLedger, checkFormDuplicates } from './funnel-ledger.mjs';
+import { attachGate1APriceCliffStress } from './economics.mjs';
 import {
   doesReviewPacketMatchDbFormSpec,
   runSelectionDecision,
@@ -32,7 +31,7 @@ import {
 } from './price-band.mjs';
 import { attachDiscovery, attachStoreDiscoveryProvenance, prepareDiscovery } from './discovery.mjs';
 import { scoreBatch } from './scoring.mjs';
-import { ingestTrialSpecification, mergeKeepaPayloadsIntoPeerListings } from './raw-ingest.mjs';
+import { mergeKeepaPayloadsIntoPeerListings } from './raw-ingest.mjs';
 import { extractSpApiFinalistCalibration } from './adapters/index.mjs';
 import { assertNoRawPii, containsSecretToken, sanitizeDiagnosticText, serializeRedactedResultBytes } from './contracts.mjs';
 import { LIFECYCLE_DEFERRAL_REASON, qualifyingPresentationSpecs } from './candidate-specification.mjs';
@@ -40,7 +39,7 @@ import {
   DEFAULT_CODEX_MODEL,
   DEFAULT_CODEX_SERVICE_TIER,
   MAX_CONTACT_SHEET_TILES,
-  WORKFLOW_RESPONSES_TASKS,
+  WORKFLOW_RESPONSES_TASKS, workflowReceiptTask,
   OpenAiClient,
   assertSafeOpenAiAccountScope,
   areSamePhysicalSqliteFile,
@@ -90,15 +89,12 @@ const USAGE = [
   '用法：node src/phase2-cli.mjs <command> [options]',
   '命令：',
   '  init            --db <sqlite-path> [--reconcile-crashed]',
-  '  import-history  --db <sqlite-path> [--recovery <file>...] [--ledger <file>...] [--assets <manifest.json>]',
-  '  replay          --db <sqlite-path> --batch <batch.json> --profile <profile.json> [--profile-revision <n>] [--discovery <bundle.json>] [--verify-result <sha256>] [--verify-html <sha256>] [--output <dir>]',
   '  export-report   --db <sqlite-path> --batch <batch.json> --profile <profile.json> --output <dir> [--profile-revision <n>] [--discovery <bundle.json>]',
   '  status | resume [--db <sqlite-path>] [--batch-id <id>] [--discovery-radar]  (只读盘面、发现渠道命中率与蓄水池拥挤度)',
   '  resume [--run | --stop | --limit <N>] [--reconcile-crashed] [--step5-concurrency <N>] [--gate4-concurrency <N>]',
   '  record-card-step --db <sqlite> --batch-id <id> --reservoir-id <id> --step <action> --input <本步实查原件.json>',
   '  trace           --db <sqlite-path> --form <form-id>  (只读，不干扰在途请求)',
   '  reconcile       --db <sqlite-path> --attempt <id> --status <completed|failed|permanently_locked> [--note <text>] [--sif-units <n>] [--ss-mcp-units <n>] [--ss-web-units <n>] [--exa-calls <n>] [--confirmed-zero-charge]',
-  '  resume-1688     --db <sqlite-path> --login-verified --city <city> --quantity <n> --sku <sku> --validity <YYYY-MM-DD> [--form <paused-form-id>] [--as-of <YYYY-MM-DD>]',
   '  price-band         --input <listings.json> [--output <out.json>]  (无状态，执行 Gate-0 边界 + Stage-1 主流价位带去噪)',
   '  contact-sheet      --input <items.json> --output <sheet.png> [--manifest-out <out.json>] [--title <text>] [--mode auto|amazon|1688] [--cols <n>] [--rows <n>] [--offline]',
   '  openai-status      --db <sqlite> [--account-scope <scope>] [--month <YYYY-MM>]  (只读)',
@@ -106,15 +102,12 @@ const USAGE = [
   '  luna-triage        --db <sqlite> --credential-file <json> --listings <listings.json> [--contact-sheet <png> ...] [--detail <low|high|auto>] --output <out.json>',
   '  luna-1688-rank     --db <sqlite> --credential-file <json> --input <offers.json> [--contact-sheet <png>] [--detail <low|high|auto>] [--max-factories <1..3>] --output <out.json>  (1688 搜索页 20-40 家源头厂排序，绝不淘汰候选品)',
   '  fetch-patent-drawings --patent <USD...> --dir <output-dir> [--output <manifest.json>]  (拉取美国外观专利全部官方附图)',
-  `  openai-task        --db <sqlite> --credential-file <json> --task <${Object.keys(WORKFLOW_RESPONSES_TASKS).join('|')}> --input <task.json> --output <out.json> [--patent-manifest <manifest.json>] [--background] [--progress-file <progress.json>] [--max-tool-calls <n>] [--delete-after]`,
+  `  openai-task        --db <sqlite> (--offline | --credential-file <json>) --task <${Object.keys(WORKFLOW_RESPONSES_TASKS).join('|')}> --input <task.json> --output <out.json> [--patent-manifest <manifest.json>] [--background] [--progress-file <progress.json>] [--max-tool-calls <n>]`,
   '  openai-task --task spec-matcher accepts an ordered array of peers [--pack-size 8] [--peer-concurrency 4].',
   '  openai-cancel      --db <sqlite> --credential-file <json> --attempt <id> [--output <out.json>]',
   '  solve-min-price    --input <spec.json> [--output <out.json>]  (无状态，按 1688 成本算保底定价：求解美亚 30% 毛利最低零售价)',
-  '  dedupe-forms       --db <sqlite> --input <leads-or-forms.json> [--output <out.json>]',
-  '  funnel-ledger      --db <sqlite> [--since <ISO-timestamp>] [--output <out.json>]',
   `  openai-batch-build --task <${Object.keys(WORKFLOW_RESPONSES_TASKS).join('|')}> --input <items.json> --output <batch.jsonl> [--max-tool-calls <n>]`,
   '  openai-preflight   --input <candidate-spec.json> [--output <out.json>]  (无状态，调用付费 OpenAI 前硬拦截 <30% 毛利与禁售冲突)',
-  '  ingest-trial       --input <spec.json> --profile <profile.json> [--output <out.batch.json>]  (无状态，校验原始回执 ASIN 溯源并生成 r59 双季批次)',
   '  selection-agent-loop --db <sqlite> --batch-id <id> --report-dir <dir> [--limit <N>] [--api-concurrency <N>] [--step5-concurrency <N>] [--gate4-concurrency <N>] [--evidence-dir <dir>] [--connector-module <只读连接器.mjs>] [--input <历史回执清单.json>] [--max-waves <N>] [--profile <profile.json>]',
   '  prune-local [--scratch-dir <dir>]... [--dry-run] | --apply --allow-path <file>...  (按具体文件核对引用)',
   '  assemble-live-batch --db <sqlite> --spec <live-spec.json> (alias --input) [--profile <profile.json>] [--report-dir <dir>] [--batch-out <batch.json>] [--batch-id <id>] [--as-of <YYYY-MM-DD>] [--output <summary.json>]  (正式实时组装入库、单次同源评分导出与校准落账)',
@@ -125,7 +118,6 @@ const USAGE = [
   '  daily-batch        --db <sqlite> --recheck <reservoir-id> [--dry-run]  (把指定的已划掉规格重新排入待查蓄水池)',
   '  daily-batch        --db <sqlite> --resume-wait <wait_reason> [--dry-run]  (按缺失证据恢复待核卡)',
   '  single-product     --db <sqlite> --input <asin-or-post.json> [--rescan] [--profile <profile.json>] [--report-dir <dir>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (单品登记、实查和报告导出；--rescan 重新核对原件；兼容别名 single-dive)',
-  '  reverse-1688       --db <sqlite> --input <1688-spec.json> [--profile <profile.json>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (按 1688 成本算保底定价：1688 源头厂裸货价测美亚 30% 保底零售价与深挖)',
   '  profit-check       --input <profit-spec.json> [--output <out.json>]  (无状态，快速 2027 淡季利润体检 + 非 SIPP 合并费 + <=10mm 改盒可救检测)',
   '  openai-recover     --db <sqlite> --credential-file <json> --attempt-id <id> (alias --attempt) [--task <task> --input <original.json> [--patent-manifest <manifest.json>]] [--output <out.json>]  (GET 恢复原请求，可重建后台任务回执)',
   '  openai-batch-poll  --db <sqlite> --credential-file <json> (--batch-id <id> | --submit-jsonl <batch.jsonl>) [--workflow-manifest <file>] [--attempt <id>] [--download-output] [--output <out.json>]  (Batch API 提交/轮询)',
@@ -143,18 +135,17 @@ const STATELESS_COMMANDS = new Set([
   'fetch-patent-drawings',
   'openai-preflight',
   'openai-batch-build',
-  'ingest-trial',
   'sp-api-calibrate',
   'serve-report',
   'redteam-review',
 ]);
 const LIVE_COMMANDS = new Set(['luna-triage', 'luna-1688-rank', 'openai-task', 'openai-cancel', 'openai-recover', 'openai-batch-poll']);
 const OPENAI_DB_COMMANDS = new Set(['openai-status', 'openai-reconcile', ...LIVE_COMMANDS]);
-const READ_ONLY_DB_COMMANDS = new Set(['status', 'trace', 'openai-status', 'dedupe-forms', 'funnel-ledger']);
+const READ_ONLY_DB_COMMANDS = new Set(['status', 'trace', 'openai-status']);
 
-const STORE_COMMANDS = new Set([...READ_ONLY_DB_COMMANDS, 'init', 'import-history', 'replay', 'export-report',
-  'resume', 'record-card-step', 'selection-agent-loop', 'reconcile', 'resume-1688', 'calibration-track',
-  'assemble-live-batch', 'daily-batch', 'single-product', 'single-dive', 'reverse-1688']);
+const STORE_COMMANDS = new Set([...READ_ONLY_DB_COMMANDS, 'init', 'export-report',
+  'resume', 'record-card-step', 'selection-agent-loop', 'reconcile', 'calibration-track',
+  'assemble-live-batch', 'daily-batch', 'single-product', 'single-dive']);
 
 class Phase2CliError extends Error {}
 
@@ -330,13 +321,6 @@ async function readScoringProfile(profilePath, revisionOverride) {
   return profile;
 }
 
-/**
- * Stage and verify the report before publishing its receipt.
- *  - Verifies no output file collides with any input/profile/discovery/db file.
- *  - Stages temp files with 'wx', invalidates older receipt via status:'writing',
- *    atomically renames, verifies readback SHA-256 of both result.json and index.html,
- *    and writes a failure receipt if publication fails mid-way.
- */
 async function writeReportArtifacts(outputDir, {
   resultBytes,
   htmlBytes,
@@ -369,102 +353,37 @@ async function writeReportArtifacts(outputDir, {
     }
   }
 
-  const runId = randomUUID();
-  const pending = new Set();
-  const published = [];
-  const files = { 'result.json': resultBytes, 'index.html': htmlBytes };
-  const expected = {
-    'result.json': { sha256: resultSha, bytes: resultBytes.length },
-    'index.html': { sha256: htmlSha, bytes: htmlBytes.length },
-  };
-  const baseReceipt = {
+  const files = [
+    ['result.json', resultBytes, resultSha],
+    ['index.html', htmlBytes, htmlSha],
+  ];
+  const outputs = {};
+  for (const [name, bytes, sha256] of files) {
+    const path = join(canonicalOut, name);
+    await writeSingleFileSafe(path, bytes, protectedInputPaths);
+    const saved = await readFile(path);
+    if (sha256Hex(saved) !== sha256) throw new Phase2CliError('导出的文件与本次核算不符。');
+    outputs[name] = { sha256, bytes: saved.length };
+  }
+  const receipt = serializeRedactedResultBytes({
     schema_version: 1,
     kind: 'phase2_report_export',
-    run_id: runId,
-    started_at: new Date().toISOString(),
+    status: 'complete',
+    completed_at: new Date().toISOString(),
     profile_revision: profileRevision,
     result_sha256: resultSha,
     html_sha256: htmlSha,
     presentation_specs: presentationSpecs,
+    outputs,
     summary,
+  });
+  await writeSingleFileSafe(join(canonicalOut, 'receipt.json'), receipt, protectedInputPaths);
+  return {
+    output_dir: sanitizeDiagnosticText(canonicalOut),
+    result_sha256: resultSha,
+    html_sha256: htmlSha,
+    receipt_json_sha256: sha256Hex(receipt),
   };
-
-  const stage = async (name, bytes) => {
-    const tmp = join(canonicalOut, `.${name}.${runId}.tmp`);
-    const handle = await open(tmp, 'wx');
-    pending.add(tmp);
-    try { await handle.writeFile(bytes); }
-    finally { await handle.close(); }
-    return tmp;
-  };
-  const commit = async (tmp, name) => {
-    await rename(tmp, join(canonicalOut, name));
-    pending.delete(tmp);
-  };
-  const writeReceipt = async value => {
-    const bytes = serializeRedactedResultBytes(value);
-    const tmp = await stage('receipt.json', bytes);
-    await commit(tmp, 'receipt.json');
-    return sha256Hex(bytes);
-  };
-  const cleanup = async () => {
-    for (const tmp of [...pending]) {
-      try { await unlink(tmp); pending.delete(tmp); }
-      catch (err) { if (err.code === 'ENOENT') pending.delete(tmp); }
-    }
-  };
-
-  try {
-    const staged = [];
-    for (const [name, bytes] of Object.entries(files)) {
-      staged.push([name, await stage(name, bytes)]);
-    }
-    await writeReceipt({ ...baseReceipt, status: 'writing', expected_outputs: expected });
-    for (const [name, tmp] of staged) {
-      await commit(tmp, name);
-      published.push(name);
-    }
-    const outputs = {};
-    for (const name of Object.keys(files)) {
-      const actual = await readFile(join(canonicalOut, name));
-      outputs[name] = { sha256: sha256Hex(actual), bytes: actual.length };
-      if (outputs[name].sha256 !== expected[name].sha256) {
-        throw new Error('Output readback SHA-256 does not match staged bytes.');
-      }
-    }
-    const receiptSha = await writeReceipt({
-      ...baseReceipt,
-      status: 'complete',
-      completed_at: new Date().toISOString(),
-      outputs,
-    });
-    return {
-      output_dir: sanitizeDiagnosticText(canonicalOut),
-      result_sha256: resultSha,
-      html_sha256: htmlSha,
-      receipt_json_sha256: receiptSha,
-    };
-  } catch (error) {
-    await cleanup();
-    let failedReceiptWritten = false;
-    try {
-      await writeReceipt({
-        ...baseReceipt,
-        status: 'failed',
-        failed_at: new Date().toISOString(),
-        error_code: ioCode(error),
-        published_outputs: published,
-        expected_outputs: expected,
-        temporary_files_remaining: [...pending].map(p => basename(p)),
-      });
-      failedReceiptWritten = true;
-    } catch {
-      await cleanup();
-    }
-    throw new Phase2CliError(
-      `输出未完整写入（${ioCode(error)}）。已发布：${published.join('、') || '无'}；${failedReceiptWritten ? 'receipt.json 已记录失败状态' : '失败收据未能写入，请核对输出目录'}。`,
-    );
-  }
 }
 
 function formatNarrowLedgerStatus(st) {
@@ -649,7 +568,6 @@ function enrichBatchAndResultFromStore(boundBatch, store, options = {}) {
           return {
             status: 'unavailable',
             execution_status: 'stale_packet_mismatch',
-            advisory_only: true,
             validated_envelope: false,
             candidate_id: cand.id,
             reason: 'Evidence review candidate_id or form_spec_sha256 does not match current candidate specification.',
@@ -663,7 +581,6 @@ function enrichBatchAndResultFromStore(boundBatch, store, options = {}) {
           return {
             status: 'unavailable',
             execution_status: 'stale_packet_mismatch',
-            advisory_only: true,
             validated_envelope: false,
             candidate_id: cand.id,
             reason: 'Evidence review requires matching current per-candidate attachment digests on export.',
@@ -680,7 +597,6 @@ function enrichBatchAndResultFromStore(boundBatch, store, options = {}) {
             return {
               status: 'unavailable',
               execution_status: 'unverified_execution_provenance',
-              advisory_only: true,
               validated_envelope: false,
               candidate_id: cand.id,
               reason: sanitizeDiagnosticText(recCheck?.reason || 'Evidence review lacks a verified saved execution receipt.'),
@@ -880,13 +796,16 @@ async function runPeerMatchPacks(inputs, { inputPath, output, readSpend, store, 
 }
 
 async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, accountScope, testHooks) {
-  if (values.offline || values['dry-run']) throw new Phase2CliError('该命令执行实时请求，不能与离线参数一起使用。');
-  assertLiveBudgetPath(budgetDbPath, testHooks);
-  const credentialFile = resolve(requireOption(values['credential-file'], 'credential-file'));
+  const recoverTask = command === 'openai-recover' && Boolean(values.task);
+  const offline = Boolean(values.offline);
+  if (values['dry-run'] || (offline && !(recoverTask || command === 'openai-task'))) {
+    throw new Phase2CliError('此操作需要实时连接。离线核验请提供任务和原始输入。');
+  }
+  if (!offline) assertLiveBudgetPath(budgetDbPath, testHooks);
+  const credentialFile = offline ? null : resolve(requireOption(values['credential-file'], 'credential-file'));
   const submitJsonlPath = command === 'openai-batch-poll' && values['submit-jsonl']
     ? resolve(values['submit-jsonl'])
     : null;
-  const recoverTask = command === 'openai-recover' && Boolean(values.task);
   const inputPath = (command === 'openai-cancel' || (command === 'openai-recover' && !recoverTask) || command === 'openai-batch-poll')
     ? null
     : command === 'luna-triage'
@@ -906,10 +825,10 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
     inputPath, submitJsonlPath, submitJsonlPath && submitJsonlPath + '.workflow.json',
     values['workflow-manifest'] && resolve(values['workflow-manifest']), ...sheets, patentManifest,
   ].filter(Boolean);
-  const inputs = [credentialFile, ...dataInputs];
+  const inputs = [credentialFile, ...dataInputs].filter(Boolean);
   const allProtectedSqlitePaths = [...new Set([...sqlitePaths(dbPath), ...sqlitePaths(budgetDbPath)])];
   if (inputs.some(p => allProtectedSqlitePaths.some(s => areSamePhysicalSqliteFile(p, s))) ||
-      dataInputs.some(p => areSamePhysicalSqliteFile(p, credentialFile))) throw new Phase2CliError('凭据、输入与数据库需要各自独立的路径。');
+      (credentialFile && dataInputs.some(p => areSamePhysicalSqliteFile(p, credentialFile)))) throw new Phase2CliError('凭据、输入与数据库需要各自独立的路径。');
   let input = inputPath && await readJsonFileSafe(inputPath, '任务输入文件');
   if (input && (command === 'openai-task' || recoverTask)) {
     const imagePaths = new Map();
@@ -923,7 +842,7 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
     inputs.push(...bound.files);
   }
   if (input) checkOperatorPayload(input);
-  const ledger = openOpenAiBudgetLedger(budgetDbPath, testHooks?.testLedgerOptions);
+  const ledger = openOpenAiBudgetLedger(budgetDbPath, { ...testHooks?.testLedgerOptions, readOnly: offline });
   let selectionStore;
   let stage;
   try {
@@ -934,7 +853,7 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       await cleanupStagedSingleFile(progressStage);
     }
     const client = new OpenAiClient({ ...testHooks?.openAiClientOptions, ledger, credentialFile });
-    const policy = { accountScope, maxRetries: 0 };
+    const policy = { accountScope, maxRetries: 0, cacheOnly: offline };
     let result, receipts, ok;
     if (command === 'openai-recover' && !recoverTask) {
       const attemptRef = requireOption(values['attempt-id'] ?? values.attempt, 'attempt-id');
@@ -981,7 +900,7 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       selectionStore = openSelectionStore(dbPath, { readOnly: true });
       result = await runPeerMatchPacks(input, {
         inputPath, output, enabled: true, client, store: selectionStore, batchId: values['batch-id'], sharedLedger: dbPath === budgetDbPath,
-        policy: { ...policy, background: values.background !== false, deleteAfterPersist: values['delete-after'] === true },
+        policy: { ...policy, background: values.background !== false },
         readSpend: attempt => spendReceipt(ledger, attempt, accountScope),
         packSize: values['pack-size'] == null ? undefined : Number(values['pack-size']),
         concurrency: values['peer-concurrency'] == null ? undefined : Number(values['peer-concurrency']),
@@ -991,12 +910,12 @@ async function runLiveCommand(command, values, streams, dbPath, budgetDbPath, ac
       ok = result.status === 'ready';
     } else if (command === 'openai-task' || recoverTask) {
       const task = requireOption(values.task, 'task');
-      if (!Object.hasOwn(WORKFLOW_RESPONSES_TASKS, task)) throw new Phase2CliError('未知 Terra 任务。');
+      if (!((recoverTask || offline) ? workflowReceiptTask(task) : Object.hasOwn(WORKFLOW_RESPONSES_TASKS, task))) throw new Phase2CliError('未知 Terra 任务。');
       const requestOptions = workflowSearchOptions(task, values['max-tool-calls']);
       const recoveryId = recoverTask ? requireOption(values['attempt-id'] ?? values.attempt, 'attempt-id') : null;
       const background = recoverTask || values.background !== false;
       if (progress && !background) throw new Phase2CliError('--progress-file 需要后台任务。');
-      Object.assign(policy, { background, deleteAfterPersist: values['delete-after'] === true,
+      Object.assign(policy, { background,
         ...(progress ? { progressFile: progress } : {}) });
       const taskResult = await runOptionalTerraWorkflowTask(task, input, {
         enabled: true, client, requestOptions, policy: { ...policy, recoveryAttemptId: recoveryId },
@@ -1108,20 +1027,12 @@ export async function runPhase2Cli(
           mode: { type: 'string' },
           cols: { type: 'string' },
           rows: { type: 'string' },
-          recovery: { type: 'string', multiple: true },
-          ledger: { type: 'string', multiple: true },
-          assets: { type: 'string' },
           batch: { type: 'string' },
           profile: { type: 'string' },
           discovery: { type: 'string' },
           'verify-result': { type: 'string' },
           'verify-html': { type: 'string' },
-          'login-verified': { type: 'boolean' },
           'reconcile-crashed': { type: 'boolean' },
-          city: { type: 'string' },
-          quantity: { type: 'string' },
-          sku: { type: 'string' },
-          validity: { type: 'string' },
           'as-of': { type: 'string' },
           form: { type: 'string' },
           'profile-revision': { type: 'string' },
@@ -1147,11 +1058,9 @@ export async function runPhase2Cli(
           'patent-manifest': { type: 'string' },
           'progress-file': { type: 'string' },
           'max-tool-calls': { type: 'string' },
-          'delete-after': { type: 'boolean' },
           background: { type: 'boolean' },
           detail: { type: 'string' },
           listings: { type: 'string' },
-          since: { type: 'string' },
           'account-scope': { type: 'string' },
           month: { type: 'string' },
           'usage-cost-micros': { type: 'string' },
@@ -1390,59 +1299,6 @@ export async function runPhase2Cli(
         streams.stdout.write(json);
         return 0;
       }
-      if (command === 'ingest-trial') {
-        const inputPath = resolve(requireOption(values.input, 'input'));
-        const profilePath = resolve(requireOption(values.profile, 'profile'));
-        const spec = await readJsonFileSafe(inputPath, '试跑摄入规格文件');
-        const profile = await readJsonFileSafe(profilePath, '评分配置文件');
-        const rawReceiptPaths = Array.isArray(spec?.raw_receipt_files)
-          ? spec.raw_receipt_files.map(fp => resolve(dirname(inputPath), String(fp)))
-          : [];
-        const optLedgerDb = values.db && values.db !== ':memory:' ? resolve(values.db) : null;
-        const {
-          batch,
-          scored,
-          verified_raw_asin_count,
-          per_candidate_verified_asin_counts,
-          verified_receipt_sha256s,
-          isolated_candidates,
-        } = ingestTrialSpecification(
-          spec,
-          profile,
-          {
-            baseDir: dirname(inputPath),
-            allowSyntheticWithoutReceipts: values['allow-synthetic'] === true,
-            ledgerDbPath: optLedgerDb,
-          },
-        );
-        checkOperatorPayload(batch);
-        let outSha = null;
-        if (values.output) {
-          const outPath = resolve(values.output);
-          outSha = await writeSingleFileSafe(
-            outPath,
-            Buffer.from(`${JSON.stringify(batch, null, 2)}\n`, 'utf8'),
-            [inputPath, profilePath, ...(optLedgerDb ? [optLedgerDb] : []), ...rawReceiptPaths],
-          );
-        }
-        const out = {
-          ok: true,
-          command,
-          profile_revision: scored.profile_revision,
-          verified_raw_asin_count,
-          per_candidate_verified_asin_counts,
-          verified_receipt_count: Object.keys(verified_receipt_sha256s ?? {}).length,
-          isolated_candidates: Array.isArray(isolated_candidates) ? isolated_candidates : [],
-          summary: scored.summary,
-          ...(values.output ? {
-            output_path: sanitizeCliDisplayPath(values.output),
-            output_sha256: outSha,
-          } : {}),
-        };
-        streams.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
-        return 0;
-      }
-
       if (command === 'solve-min-price') {
         const inputPath = resolve(requireOption(values.input, 'input'));
         const spec = await readJsonFileSafe(inputPath, '定价输入文件');
@@ -2040,14 +1896,14 @@ export async function runPhase2Cli(
         throw new Phase2CliError('--profile-revision 必须为 >= 59 的整数（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
       }
     }
-    if (values.profile && ['selection-agent-loop', 'replay', 'export-report', 'daily-batch', 'single-product', 'single-dive', 'reverse-1688'].includes(command)) {
+    if (values.profile && ['selection-agent-loop', 'export-report', 'daily-batch', 'single-product', 'single-dive'].includes(command)) {
       const preProf = await readJsonFileSafe(resolve(values.profile), '评分配置文件');
       const effPreRev = values['profile-revision'] !== undefined ? Number(values['profile-revision']) : (preProf?.revision ?? 59);
       if (!Number.isInteger(effPreRev) || effPreRev < 59) {
         throw new Phase2CliError('当前主线仅运行 Revision 59+（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
       }
     }
-    if (values.input && ['daily-batch', 'single-product', 'single-dive', 'reverse-1688'].includes(command)) {
+    if (values.input && ['daily-batch', 'single-product', 'single-dive'].includes(command)) {
       const preSpec = await readJsonFileSafe(resolve(values.input), `${command} 输入文件`);
       if (preSpec && typeof preSpec === 'object' && !Array.isArray(preSpec) && preSpec.profile_revision !== undefined && values['profile-revision'] === undefined) {
         const specRev = Number(preSpec.profile_revision);
@@ -2105,25 +1961,6 @@ export async function runPhase2Cli(
         store.close();
         store = openSelectionStore(':memory:');
       }
-      if (command === 'dedupe-forms' || command === 'funnel-ledger') {
-        const inputPath = command === 'dedupe-forms' ? resolve(requireOption(values.input, 'input')) : null;
-        const input = inputPath && await readJsonFileSafe(inputPath, '去重输入文件');
-        if (input) checkOperatorPayload(input);
-        // All counts and comparisons use a single read snapshot, including in WAL mode.
-        store.db.exec('BEGIN');
-        let out;
-        try {
-          out = inputPath ? { ok: true, command, proposals: checkFormDuplicates(store.db, input) }
-            : { ok: true, command, ...buildFunnelLedger(store.db, values.since) };
-        } finally {
-          store.db.exec('ROLLBACK');
-        }
-        checkOperatorPayload(out);
-        const json = JSON.stringify(out, null, 2) + '\n';
-        if (values.output) await writeSingleFileSafe(values.output, Buffer.from(json), [...sqlitePaths(dbPath), inputPath]);
-        streams.stdout.write(json);
-        return 0;
-      }
       if (command === 'init') {
         streams.stdout.write(`${JSON.stringify({ ok: true, command, summary: store.getSummary() }, null, 2)}\n`);
         return 0;
@@ -2133,63 +1970,6 @@ export async function runPhase2Cli(
         const { selectionRunStatus, formatSelectionBoard } = await import('./cli/selection-run.mjs');
         const board = selectionRunStatus(store, values['batch-id'], values['account-scope'], { discoveryRadar: values['discovery-radar'] });
         streams.stdout.write(formatSelectionBoard(command, board));
-        return 0;
-      }
-
-      if (command === 'import-history') {
-        const { importRecoveryLockFile, importRequestLedgerFile, importRetainedAssetsManifest } = await import('./history-import.mjs');
-        const imported = { recovery: [], ledgers: [], assets: null };
-        for (const recFile of values.recovery ?? []) {
-          imported.recovery.push(importRecoveryLockFile(store, resolve(recFile)));
-        }
-        for (const ledFile of values.ledger ?? []) {
-          imported.ledgers.push(importRequestLedgerFile(store, resolve(ledFile)));
-        }
-        if (values.assets) {
-          const manifest = await readJsonFileSafe(resolve(values.assets), '资产清单文件');
-          imported.assets = importRetainedAssetsManifest(store, manifest);
-        }
-        streams.stdout.write(`${JSON.stringify({ ok: true, command, imported, summary: store.getSummary() }, null, 2)}\n`);
-        return 0;
-      }
-
-      if (command === 'replay') {
-        const batchPath = resolve(requireOption(values.batch, 'batch'));
-        const profilePath = resolve(requireOption(values.profile, 'profile'));
-        const discoveryPath = values.discovery ? resolve(values.discovery) : null;
-        const batch = await readJsonFileSafe(batchPath, '批次输入文件');
-        const profile = await readScoringProfile(profilePath, values['profile-revision']);
-        const discovery = discoveryPath ? await readJsonFileSafe(discoveryPath, '发现记录文件') : null;
-        const { replayBatchIntoStore } = await import('./history-import.mjs');
-        const out = replayBatchIntoStore(store, {
-          batch,
-          profile,
-          discovery,
-          expected_result_sha256: values['verify-result'] ?? null,
-          expected_html_sha256: values['verify-html'] ?? null,
-        });
-        let exported = null;
-        if (values.output) {
-          exported = await writeReportArtifacts(values.output, {
-            resultBytes: out.result_bytes,
-            htmlBytes: out.html_bytes,
-            presentationSpecs: out.presentation_specs,
-            resultSha: out.result_sha256,
-            htmlSha: out.html_sha256,
-            summary: out.summary,
-            profileRevision: profile.revision,
-            protectedInputPaths: [batchPath, profilePath, discoveryPath, dbPath],
-          });
-        }
-        streams.stdout.write(`${JSON.stringify({
-          ok: true,
-          command,
-          result_sha256: out.result_sha256,
-          html_sha256: out.html_sha256,
-          evaluations_recorded: out.evaluations_recorded,
-          summary: out.summary,
-          ...(exported ? { exported } : {}),
-        }, null, 2)}\n`);
         return 0;
       }
 
@@ -2305,20 +2085,6 @@ export async function runPhase2Cli(
           exa_calls: parseOptionalNonNegNumber(values['exa-calls'] ?? values['exa-units'], 'exa-calls'),
         });
         streams.stdout.write(`${JSON.stringify({ ok: true, command, reconciled: out, quota_summary: store.getQuotaSummary() }, null, 2)}\n`);
-        return 0;
-      }
-
-      if (command === 'resume-1688') {
-        const qty = Number(requireOption(values.quantity, 'quantity'));
-        const state = store.resumeQueue('gate1b_1688_queue', {
-          login_verified: values['login-verified'] === true,
-          form_id: values.form ? values.form.trim() : undefined,
-          destination_city: requireOption(values.city, 'city'),
-          quantity: qty,
-          sku_id: requireOption(values.sku, 'sku'),
-          quote_validity: requireOption(values.validity, 'validity'),
-        }, values['as-of'] ? { as_of_date: values['as-of'].trim() } : {});
-        streams.stdout.write(`${JSON.stringify({ ok: true, command, queue_state: state }, null, 2)}\n`);
         return 0;
       }
 
@@ -2560,7 +2326,7 @@ export async function runPhase2Cli(
         return 0;
       }
 
-      if (command === 'daily-batch' || command === 'single-product' || command === 'single-dive' || command === 'reverse-1688') {
+      if (command === 'daily-batch' || command === 'single-product' || command === 'single-dive') {
         const { runDailyWorkflowBatchCommand } = await import('./cli/batch-commands.mjs');
         return await runDailyWorkflowBatchCommand({
           command,

@@ -4,6 +4,7 @@ import { join, relative, resolve } from 'node:path';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
 import { keepaPricingEvidence } from './adapters/keepa.mjs';
+import { settleCardEconomics } from './scoring.mjs';
 import { specMatcherImages } from './openai/peer-spec-matches.mjs';
 import { collectPrimaryContainersForChecks, primaryPricingAsins, scenarioAsins } from './peer-comparability-rulings.mjs';
 import { peerMatchPackets, readSelectionEvidence, readSelectionWorkflowLine, verifiedSelectionQuote } from './selection-evidence.mjs';
@@ -124,6 +125,34 @@ export function cardEconomicsSha256(candidate) {
   if (!scenarios.length) return null;
   scenarios.sort((a, b) => a.period.localeCompare(b.period) || a.scenario_id.localeCompare(b.scenario_id));
   return sha256Hex(canonicalJson(scenarios));
+}
+
+// Older signed cards stored the collection line to six decimals. Accept that
+// representation only if its sealed source ledger settles to the exact current digest.
+export function matchesReviewedEconomics(candidate, signedDigest, { store, profile } = {}) {
+  if (!signedDigest) return false;
+  const current = cardEconomicsSha256(candidate);
+  if (current === signedDigest) return true;
+  if (!current || !store || !profile) return false;
+  const sealed = store.db.prepare(`SELECT json_extract(c.decision_json,'$.candidate') AS original
+    FROM reservoir_items r JOIN selection_run_cards c USING(reservoir_id)
+    WHERE r.form_id=? AND json_extract(c.decision_json,'$.candidate.spec_sha256')=?
+      AND json_extract(c.decision_json,'$.candidate.evidence_review.economics_sha256')=?`)
+    .all(candidate.id, candidate.spec_sha256, signedDigest);
+  for (const row of sealed) {
+    const original = JSON.parse(row.original);
+    if (original.spec_version !== candidate.spec_version || cardEconomicsSha256(original) !== signedDigest) continue;
+    const scenarios = activeReviewScenarios(original).map(({ scenario }) => scenario);
+    const collection = scenario => scenario.cost_ledger.lines.find(line => line.id === 'collection')?.amount_usd;
+    const signedFees = scenarios.map(collection);
+    settleCardEconomics(original, profile);
+    const sameFees = scenarios.every((scenario, i) => {
+      const fee = collection(scenario);
+      return signedFees[i] === fee || (Number.isFinite(fee) && signedFees[i] === Number(fee.toFixed(6)));
+    });
+    if (sameFees && cardEconomicsSha256(original) === current) return true;
+  }
+  return false;
 }
 
 export function buildCardReviewPacket({ form, candidate, entry, store, specBaseDir, receiptDir,

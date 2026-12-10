@@ -23,9 +23,7 @@ jobs:
       - name: Smoke-test the selection CLI on synthetic local data
         run: |
           node src/phase2-cli.mjs init --db outputs/ci-phase2.sqlite
-          node src/phase2-cli.mjs ingest-trial --input fixtures/synthetic-batch.json --profile docs/design/reference-profile.r59.draft.json --allow-synthetic --output outputs/ci-batch.json
-          node src/phase2-cli.mjs replay --db outputs/ci-phase2.sqlite --batch outputs/ci-batch.json --discovery fixtures/synthetic-discovery.json --profile docs/design/reference-profile.r59.draft.json
-          node src/phase2-cli.mjs export-report --db outputs/ci-phase2.sqlite --batch outputs/ci-batch.json --discovery fixtures/synthetic-discovery.json --profile docs/design/reference-profile.r59.draft.json --output outputs/ci-phase2-report
+          node src/phase2-cli.mjs export-report --db outputs/ci-phase2.sqlite --batch fixtures/synthetic-batch.json --discovery fixtures/synthetic-discovery.json --profile docs/design/reference-profile.r59.draft.json --output outputs/ci-phase2-report
           node src/phase2-cli.mjs serve-report --dir outputs/ci-phase2-report --check
           node src/phase2-cli.mjs sp-api-calibrate --input fixtures/sp-api-calibration.json --output outputs/ci-sp-api.json
           node src/phase2-cli.mjs daily-batch --db outputs/ci-phase2.sqlite --from-store --limit 10

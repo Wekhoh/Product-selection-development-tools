@@ -35,7 +35,7 @@ import {
 } from './discovery-channels.mjs';
 import { canonicalizeConnectorToolName, spApiObservationSpec, validateProviderCall } from './provider-guards.mjs';
 import { inspectMcpReceiptBilling, isPayloadUpstreamFailure, terminalReceiptPage } from './adapters/mcp-envelope.mjs';
-import { reuseReservedProviderLookup } from './provider-lookups.mjs';
+import { verifiedCachedLookup } from './provider-lookups.mjs';
 import {
   bindSourcingQuotePricingInputs,
   evaluateSingleFactoryCompleteKit,
@@ -736,9 +736,6 @@ CREATE INDEX IF NOT EXISTS idx_calibration_batch ON calibration_tracking(batch_i
 `;
 
 const UNATTRIBUTED_OWNER_DECISION = 'owner_decision IS NOT NULL AND owner_decision_source IS NULL';
-const UNATTRIBUTED_DEMO = `form_id IN ('squirrel-basic', 'diamond-card', 'breeze-diamond-molds')
-  AND (owner_decision_source IS NULL OR owner_decision_source = 'legacy_unknown')`;
-
 // During upgrades, compare unversioned databases with our current CREATE statements.
 export function classifyBillingLane(provider, toolName = '', row = null) {
   const norm = normalizeProvider(provider, toolName);
@@ -1043,13 +1040,8 @@ export class SelectionStore {
     // Idempotent backfill for pre-Issue-#9 rows: classify unattributed legacy owner_decision rows as
     // 'legacy_unknown' (never 'owner_confirmed'), while leaving unknown historical suggestion/measurement
     // timestamps strictly NULL rather than fabricating them from row created_at/updated_at.
-    if (this.db.prepare(`SELECT 1 FROM calibration_tracking
-      WHERE (${UNATTRIBUTED_OWNER_DECISION}) OR (${UNATTRIBUTED_DEMO}) LIMIT 1`).get()) {
-      this.db.exec(`
-        UPDATE calibration_tracking SET owner_decision_source = 'legacy_unknown' WHERE ${UNATTRIBUTED_OWNER_DECISION};
-        UPDATE calibration_tracking SET owner_decision_source = 'script_demo_excluded' WHERE ${UNATTRIBUTED_DEMO};
-      `);
-    }
+    this.db.exec(`UPDATE calibration_tracking SET owner_decision_source = 'legacy_unknown'
+      WHERE ${UNATTRIBUTED_OWNER_DECISION}`);
     // Lane-accurate, idempotent backfill for unresolved unknown rows with zero billed AND zero reserved units.
     // Never adds an ss_mcp reserve to an ss_web row, and never changes totals when reopening the database.
     const unreservedUnknowns = this.db.prepare(`
@@ -1193,7 +1185,7 @@ export class SelectionStore {
     const row = this.db.prepare("SELECT * FROM api_request_ledger WHERE logical_request_key=? AND status='completed' ORDER BY rowid DESC LIMIT 1")
       .get(keys.logical_request_key);
     if (!row) return null;
-    return reuseReservedProviderLookup(this, { allowed: false, completed: true, reused: true, reason: 'cached_completed_request',
+    return verifiedCachedLookup({ allowed: false, completed: true, reused: true, reason: 'cached_completed_request',
       attempt_id: row.attempt_id, payload_sha256: row.payload_sha256, raw_artifact_path: row.raw_artifact_path,
       payload: row.response_payload_json == null ? null : JSON.parse(row.response_payload_json) }, spec.artifact_base_dir);
   }
@@ -1264,6 +1256,7 @@ export class SelectionStore {
         ) OR (
           repeat_submission_allowed = 0
           AND status IN ('failed', 'unknown_needs_reconciliation', 'completed')
+          AND (status <> 'completed' OR logical_request_key <> ? OR ? = 0)
           AND (logical_request_key = ? OR (semantic_lock_key = ? AND observation_cutoff_date = ?))
         )
         LIMIT 1
@@ -1273,6 +1266,8 @@ export class SelectionStore {
         keys.observation_cutoff_date,
         keys.semantic_lock_key,
         keys.logical_request_key,
+        Number(reuseCompleted),
+        keys.logical_request_key,
         keys.semantic_lock_key,
         keys.observation_cutoff_date,
       );
@@ -1281,7 +1276,7 @@ export class SelectionStore {
           allowed: false,
           reused: false,
           reason: activeOrBlocked.status === 'completed'
-            ? 'no_retry_locked_historical_attempt'
+            ? 'completed_request_cannot_be_resubmitted'
             : 'in_flight_or_unknown_reconciliation_required',
           blocking_attempt_id: activeOrBlocked.attempt_id,
           blocking_status: activeOrBlocked.status,
@@ -1911,7 +1906,6 @@ export class SelectionStore {
 
   /**
    * Guarded request execution wrapper:
-   * - historical_replay NEVER invokes live executor (returns cached completed receipt or throws).
    * - Empty/null outcomes and error responses ({ isError: true }, etc.) become unknown_needs_reconciliation.
    * - Preserves spent quota when response payload contains PII (withholding raw PII from cache).
    */
@@ -1919,30 +1913,9 @@ export class SelectionStore {
     this._assertWritable();
     if (!spec || typeof spec !== 'object') throw new TypeError('Request spec object is required.');
 
-    if (spec.mode === 'historical_replay') {
-      const keys = computeLogicalRequestKey(spec);
-      const completed = this.db.prepare(`
-        SELECT * FROM api_request_ledger
-        WHERE logical_request_key = ? AND status = 'completed'
-        ORDER BY created_at DESC
-        LIMIT 1
-      `).get(keys.logical_request_key);
-      if (!completed) {
-        throw new Error('historical_replay mode cannot dispatch a live executor when no saved completed receipt exists.');
-      }
-      return {
-        allowed: false,
-        reused: true,
-        completed: true,
-        reason: 'historical_replay_cached',
-        attempt_id: completed.attempt_id,
-        payload: completed.response_payload_json !== null ? JSON.parse(completed.response_payload_json) : null,
-        payload_sha256: completed.payload_sha256,
-        raw_artifact_path: completed.raw_artifact_path,
-        cached_attempt: { ...completed },
-      };
+    if (spec.mode && spec.mode !== 'fresh_observation') {
+      throw new TypeError('Cannot dispatch a live provider call in mode ' + spec.mode);
     }
-
     if (typeof executor !== 'function') throw new TypeError('executor function is required.');
     const namedTool = canonicalizeConnectorToolName(spec.tool_name);
     const spTool = /^(?:sp_api_|catalogitems_|productfees_|listingsrestrictions_|listingsitems_|definitionsproducttypes_)/.test(namedTool);
@@ -1960,7 +1933,7 @@ export class SelectionStore {
         const original = await pending.work;
         return this.completedProviderLookup(spec) ?? original;
       }
-      return reuseReservedProviderLookup(this, reservation, spec.artifact_base_dir);
+      return verifiedCachedLookup(reservation, spec.artifact_base_dir);
     }
     const work = this.#executeReservation(reservation, spec, prov, executor);
     if (!spec.join_in_flight) return work;

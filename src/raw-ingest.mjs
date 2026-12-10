@@ -11,13 +11,12 @@ import {
   sanitizeNewcomerMemberReviews,
 } from './observations.mjs';
 import { scoreBatch } from './scoring.mjs';
-import { calculateEconomics, netReferral } from './economics.mjs';
+import { applyScenarioCalculation, calculateEconomics } from './economics.mjs';
 import { assertNoRawPii, containsSecretToken } from './contracts.mjs';
 import { analyzeMainstreamPriceBand } from './price-band.mjs';
 import { observedCategoryReturn } from './adapters/category-return.mjs';
 import {
   PUBLISHED_SELECTION_REFERRALS,
-  collectionFromDisbursement,
   lookupVerified2027ReferralSchedule,
   referralAtPublishedPrice,
   validateAndComputeOutOfTableRule2027,
@@ -139,31 +138,6 @@ function categoryReferralAtPrice(calibration, rules, price, salesWindow, feeCate
   return { pending: true };
 }
 const round2 = v => Number(v.toFixed(2));
-
-function readScenarioPrice(sc) {
-  const ledger = sc?.cost_ledger ?? {};
-  const eff = resolveEffectivePricing(ledger);
-  if (eff.valid && finite(eff.net_effective_price_usd)) return round2(eff.net_effective_price_usd);
-  if (finite(ledger.price_usd)) return round2(ledger.price_usd);
-  if (finite(sc?.price_anchor?.value)) return round2(sc.price_anchor.value);
-  return null;
-}
-
-function assertPriceQuoteCoverage(prices, quoteIds, presentCells, label) {
-  const missingCells = [];
-  for (const pr of prices) {
-    for (const qid of quoteIds) {
-      if (!presentCells.has(`${pr.toFixed(2)}::${qid}`)) {
-        missingCells.push(`$${pr.toFixed(2)}×${qid}`);
-      }
-    }
-  }
-  if (missingCells.length > 0) {
-    throw new TypeError(
-      `${label} omitted Cartesian (price × quote_id) cell(s) [${missingCells.join(', ')}]; diagonal subset submissions are prohibited.`,
-    );
-  }
-}
 
 export function resolveStage1QualitativeJudgments({
   evidence = [],
@@ -574,8 +548,6 @@ function buildOperatingPeriods({
   saleable_unit,
   off_peak_scenarios,
   declared_off_peak_scenario_ids = null,
-  required_quote_ids = null,
-  required_prices_usd = null,
   strict_declared_completeness = true,
   cubic_feet_per_unit,
   average_inventory_days = 45,
@@ -660,54 +632,6 @@ function buildOperatingPeriods({
     }
   } else {
     offPeakExpectedPrimary = normalizedOffPeak.map(s => ({ id: s.id, status: 'active' }));
-  }
-
-  const implicitQuotesInScenarios = [...new Set(
-    normalizedOffPeak
-      .map(s => s?.quote_id ?? s?.cost_ledger?.source_inputs?.quote_id ?? null)
-      .filter(nonemptyStr)
-      .map(q => q.trim()),
-  )];
-  const normReqQuotes = Array.isArray(required_quote_ids) && required_quote_ids.length > 0
-    ? [...new Set(required_quote_ids.filter(nonemptyStr).map(q => q.trim()))]
-    : implicitQuotesInScenarios;
-
-  const explicitReqPrices = Array.isArray(required_prices_usd)
-    ? [...new Set(required_prices_usd.filter(finite).map(round2))]
-    : [];
-  const observedOffPeakPrices = [...new Set(normalizedOffPeak.map(readScenarioPrice).filter(finite))];
-  if (strict_declared_completeness && explicitReqPrices.length > 0) {
-    const missingPrices = explicitReqPrices.filter(rp => !observedOffPeakPrices.some(op => Math.abs(op - rp) <= 0.02));
-    if (missingPrices.length > 0) {
-      throw new TypeError(
-        `buildPairedSeasonalOperatingPeriods omitted declared Gate 1A off-peak price(s) [${missingPrices.map(p => `$${p.toFixed(2)}`).join(', ')}].`,
-      );
-    }
-  }
-
-  if (normReqQuotes.length > 1) {
-    const missingQuotes = normReqQuotes.filter(qid => !implicitQuotesInScenarios.includes(qid));
-    if (missingQuotes.length > 0) {
-      throw new TypeError(
-        `buildPairedSeasonalOperatingPeriods omitted required Gate 1B quote_id(s) [${missingQuotes.join(', ')}] in off_peak_scenarios.`,
-      );
-    }
-    // Enforce full Cartesian product (price / base_scenario_id × quote_id) so a diagonal 2-cell submission cannot hide a losing (price × factory) cell!
-    const distinctPrices = [...new Set([...explicitReqPrices, ...observedOffPeakPrices])];
-    const presentPriceQuoteCells = new Set();
-    for (const s of normalizedOffPeak) {
-      const qid = (s?.quote_id ?? s?.cost_ledger?.source_inputs?.quote_id ?? '').trim();
-      const pr = readScenarioPrice(s);
-      if (!qid) {
-        throw new TypeError(
-          `buildPairedSeasonalOperatingPeriods scenario "${s?.id ?? 'unknown'}" must specify an explicit quote_id when multiple quotes (${normReqQuotes.join(', ')}) participate.`,
-        );
-      }
-      if (pr !== null) presentPriceQuoteCells.add(`${pr.toFixed(2)}::${qid}`);
-    }
-    if (strict_declared_completeness) {
-      assertPriceQuoteCoverage(distinctPrices, normReqQuotes, presentPriceQuoteCells, 'buildPairedSeasonalOperatingPeriods');
-    }
   }
 
   const periods = {
@@ -1371,7 +1295,7 @@ function assertCandidateRawProvenanceAndPriceBinding(cand, candCatalog, {
   return allCandAsins;
 }
 
-function enforceCandidateContainerMatrixAndDbParity(cand, {
+function verifyCandidateScenarioQuotes(cand, {
   dbConstraints = null,
   effectiveRev = 59,
 } = {}) {
@@ -1380,33 +1304,12 @@ function enforceCandidateContainerMatrixAndDbParity(cand, {
 
   const usableQuotes = dbConstraints?.usableQuotes ?? [];
   const usableQuotesById = new Map(usableQuotes.map(q => [q.quote_id, q]));
-  const dbDeclaredPrices = dbConstraints?.declaredPricesUsd ?? [];
-  const allImplicitQuotes = [...new Set(
-    containers
-      .flatMap(c => c.scenarios)
-      .map(sc => String(sc?.quote_id ?? sc?.cost_ledger?.source_inputs?.quote_id ?? '').trim())
-      .filter(Boolean),
-  )];
-  const requiredQuoteIds = usableQuotes.length > 0
-    ? usableQuotes.map(q => q.quote_id)
-    : allImplicitQuotes;
-
   let unverifiedUiQuoteUsed = false;
   let expiredIsolatedReason = null;
 
   for (const container of containers) {
     const scens = container.scenarios.filter(sc => !(sc?.coherent === false && !sc.cost_ledger && !sc.quote_id && !sc.price_anchor));
     if (!scens.length) continue;
-    const obsPrices = [...new Set(scens.map(readScenarioPrice).filter(finite))];
-    if (dbDeclaredPrices.length > 0) {
-      const missingDbPrices = dbDeclaredPrices.filter(dp => !obsPrices.some(op => Math.abs(op - dp) <= 0.02));
-      if (missingDbPrices.length > 0) {
-        throw new TypeError(
-          `Candidate "${cand.id}" (${container.container_id}) omitted SQLite Gate 1A declared price(s) [${missingDbPrices.map(p => `$${p.toFixed(2)}`).join(', ')}].`,
-        );
-      }
-    }
-
     // Isolate expired quotes per candidate (downgrade sourced 1688 costs to pending) instead of crashing the batch!
     if (usableQuotes.length === 0 && dbConstraints?.dbFormPresent === true) {
       for (const sc of scens) {
@@ -1474,25 +1377,16 @@ function enforceCandidateContainerMatrixAndDbParity(cand, {
         const quoteFx = (finite(activeQuote.fx_cny_per_usd) && activeQuote.fx_cny_per_usd > 0)
           ? activeQuote.fx_cny_per_usd
           : null;
-        const gate1aFx = (finite(dbConstraints?.declaredFxCnyPerUsd) && dbConstraints.declaredFxCnyPerUsd > 0)
-          ? dbConstraints.declaredFxCnyPerUsd
-          : null;
-        if ((hasSourcedProc || hasSourcedDom) && quoteFx !== null && gate1aFx !== null && Math.abs(quoteFx - gate1aFx) > 1e-4) {
-          throw new TypeError(
-            `Candidate "${cand.id}" scenario "${sc?.id ?? 'unknown'}" persisted SQLite 1688 quote "${activeQuote.quote_id}" fx_cny_per_usd (${quoteFx}) conflicts with SQLite Gate 1A accepted fx_cny_per_usd (${gate1aFx}).`,
-          );
-        }
-        const dbAuthoritativeFx = quoteFx ?? gate1aFx;
-        if (dbAuthoritativeFx !== null && (hasSourcedProc || hasSourcedDom)) {
+        if (quoteFx !== null && (hasSourcedProc || hasSourcedDom)) {
           for (const lfx of explicitLedgerFxs) {
-            if (Math.abs(lfx - dbAuthoritativeFx) > 1e-4) {
+            if (Math.abs(lfx - quoteFx) > 1e-4) {
               throw new TypeError(
-                `Candidate "${cand.id}" scenario "${sc?.id ?? 'unknown'}" fx_cny_per_usd (${lfx}) conflicts with persisted SQLite authoritative fx_cny_per_usd (${dbAuthoritativeFx} on quote "${activeQuote.quote_id}").`,
+                `Candidate "${cand.id}" scenario "${sc?.id ?? 'unknown'}" fx_cny_per_usd (${lfx}) conflicts with persisted SQLite authoritative fx_cny_per_usd (${quoteFx} on quote "${activeQuote.quote_id}").`,
               );
             }
           }
         }
-        const effectiveFx = dbAuthoritativeFx ?? (explicitLedgerFxs[0] ?? null);
+        const effectiveFx = quoteFx ?? (explicitLedgerFxs[0] ?? null);
 
         if (hasSourcedProc) {
           if (procLine.order_units !== undefined && procLine.order_units !== activeQuote.actual_sets) {
@@ -1545,23 +1439,6 @@ function enforceCandidateContainerMatrixAndDbParity(cand, {
       }
     }
 
-    // Enforce full (price × quote_id) Cartesian completeness per primary container whenever >=2 quotes participate (or SQLite holds usable quotes)!
-    if (requiredQuoteIds.length > 1 || (usableQuotes.length === 1 && dbDeclaredPrices.length > 0)) {
-      const reqPrices = [...new Set([...dbDeclaredPrices, ...obsPrices])];
-      const presentCells = new Set();
-      for (const sc of scens) {
-        const rawQid = String(sc?.quote_id ?? sc?.cost_ledger?.source_inputs?.quote_id ?? '').trim();
-        const qid = rawQid || (requiredQuoteIds.length === 1 ? requiredQuoteIds[0] : '');
-        const pr = readScenarioPrice(sc);
-        if (!qid) {
-          throw new TypeError(
-            `Candidate "${cand.id}" (${container.container_id}) scenario "${sc?.id ?? 'unknown'}" must specify an explicit quote_id when multiple quotes (${requiredQuoteIds.join(', ')}) participate.`,
-          );
-        }
-        if (pr !== null) presentCells.add(`${pr.toFixed(2)}::${qid}`);
-      }
-      assertPriceQuoteCoverage(reqPrices, requiredQuoteIds, presentCells, `Candidate "${cand.id}" (${container.container_id})`);
-    }
   }
 
   if (expiredIsolatedReason) {
@@ -1730,21 +1607,6 @@ export function ingestTrialSpecification(spec, profile, {
         if (!cid) continue;
         const dbForm = roStore.getCandidateForm(cid);
         if (!dbForm) continue;
-        let declaredPricesUsd = [];
-        let declaredFxCnyPerUsd = null;
-        try {
-          const g1a = dbForm.gate1a_result_json ? JSON.parse(dbForm.gate1a_result_json) : null;
-          if (g1a && (!g1a.spec_sha256 || g1a.spec_sha256 === dbForm.spec_sha256) && g1a.proceed_to_gate1b === true) {
-            if (Array.isArray(g1a.declared_scenarios)) {
-              declaredPricesUsd = [...new Set(g1a.declared_scenarios.map(d => d?.price_usd).filter(finite).map(round2))];
-            }
-            const g1aFxs = [
-              ...(Array.isArray(g1a.declared_scenarios) ? g1a.declared_scenarios.map(d => d?.fx_cny_per_usd) : []),
-              ...(Array.isArray(g1a.scenarios) ? g1a.scenarios.map(s => s?.estimate?.fx_cny_per_usd) : []),
-            ].filter(v => finite(v) && v > 0);
-            if (g1aFxs.length > 0) declaredFxCnyPerUsd = g1aFxs[0];
-          }
-        } catch { /* ignore malformed json */ }
         const candAsOf = (selectionById?.has(cid) ? rawCand.card_as_of_date : null) ??
           resolveCandidateReferenceAsOfDate(rawCand, entry?.as_of_date ?? spec.as_of_date ?? null) ??
           new Date().toISOString().slice(0, 10);
@@ -1772,10 +1634,7 @@ export function ingestTrialSpecification(spec, profile, {
             leaf_node_path: dbForm.leaf_node_path ?? null,
           },
           candAsOf,
-          declaredPricesUsd,
-          declaredFxCnyPerUsd,
           usableQuotes,
-          verifiedQuoteIds: usableQuotes.map(q => q.quote_id),
           expiredQuoteIds,
         });
       }
@@ -1812,10 +1671,10 @@ export function ingestTrialSpecification(spec, profile, {
     if (err?.code && HARD_VIOLATION_INGEST_CODES.has(err.code)) return false;
     if (err?.code && ISOLATABLE_INGEST_CODES.has(err.code)) return true;
     if (hasV2Proof && err?.code != null) return false;
-    // Legacy message classification retained solely for archived ingest-trial specs lacking typed error codes.
+    // Older receipt bundles can lack typed error codes.
     const msg = String(err?.message ?? '');
     return /(?:is required|must be a nonempty array|must be a positive finite number|requires? (?:a )?nonempty|is empty|contains no structured|At least one matched FBA peer with valid positive dimensions|upstream SP-API error)/i.test(msg) &&
-      !/(?:provenance|disagrees|conflicts|mismatch|smuggl|ui_readback|Cartesian|omitted|excluded_different_task|disjoint|Duplicate|unknown or expired quote_id|failed category_demand_report)/i.test(msg);
+      !/(?:provenance|disagrees|conflicts|mismatch|smuggl|ui_readback|omitted|excluded_different_task|disjoint|Duplicate|unknown or expired quote_id|failed category_demand_report)/i.test(msg);
   };
 
   const applySpApiCalibrationToScenario = (sc, spCal, referralRules, ownWhiteLabel) => {
@@ -1850,12 +1709,6 @@ export function ingestTrialSpecification(spec, profile, {
       };
       const refLine = lines.find(l => l?.id === 'referral');
       if (refLine && refLine.status !== 'pending') {
-        const netRef = netReferral({
-          ...ledger.referral_terms,
-          price_usd: netP,
-          refund_fraction: finite(ledger.refund_fraction) ? ledger.refund_fraction : 0,
-        });
-        refLine.amount_usd = netRef.net_usd;
         refLine.basis = `${Number((refFrac * 100).toFixed(4))}% 已核类目佣金，扣退款返还并计退款管理费。`;
         mutated = true;
       }
@@ -2093,40 +1946,8 @@ export function ingestTrialSpecification(spec, profile, {
       }
     }
 
-    if (mutated) {
-      const colLine = lines.find(l => l?.id === 'collection');
-      if (colLine && colLine.status !== 'pending' && finite(ledger.collection_rate) && ledger.collection_rate >= 0) {
-        const r = finite(ledger.refund_fraction) ? ledger.refund_fraction : 0;
-        const refAmt = Math.max(0, lines.find(l => l?.id === 'referral' && l.status !== 'pending')?.amount_usd ?? 0);
-        const fbaSum = ['fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition']
-          .reduce((acc, k) => {
-            const ln = lines.find(x => x?.id === k);
-            return (ln && ln.status !== 'pending' && ln.status !== 'deferred' && finite(ln.amount_usd)) ? acc + Math.max(0, ln.amount_usd) : acc;
-          }, 0);
-        const otherAmz = lines
-          .filter(x => x?.id === 'other_applicable' && x.payee !== 'external' && x.status !== 'pending' && finite(x.amount_usd))
-          .reduce((acc, x) => acc + Math.max(0, x.amount_usd), 0);
-        const col = collectionFromDisbursement({
-          net_revenue_usd: Math.max(0, netP * (1 - r)),
-          amazon_deductions_usd: [refAmt, fbaSum, otherAmz],
-          rate: ledger.collection_rate,
-        });
-        colLine.amount_usd = Number(col.collection_usd.toFixed(6));
-      }
-      try {
-        const recalc = calculateEconomics(ledger, { requireFeeBasis: false, profileRevision: effectiveRev });
-        if (sc.calculation) sc.calculation = recalc;
-        if (sc.margin && typeof sc.margin === 'object') {
-          sc.margin = { ...sc.margin, value: recalc.margin };
-        }
-        if (sc.contribution_usd && typeof sc.contribution_usd === 'object') {
-          sc.contribution_usd = { ...sc.contribution_usd, value: recalc.contribution_usd };
-        }
-      } catch {
-        delete sc.calculation;
-        delete sc.margin;
-        delete sc.contribution_usd;
-      }
+    if (mutated && sc.calculation) {
+      applyScenarioCalculation(sc, calculateEconomics(ledger, { profileRevision: effectiveRev }));
     }
   };
 
@@ -2155,7 +1976,6 @@ export function ingestTrialSpecification(spec, profile, {
       if (dbConstraints) {
         dbConstraints.usableQuotes = dbConstraints.usableQuotes.filter(row =>
           proof.verifiedQuoteIds ? proof.verifiedQuoteIds.has(row.quote_id) : verifiedSelectionQuote(row));
-        dbConstraints.verifiedQuoteIds = dbConstraints.usableQuotes.map(row => row.quote_id);
       }
       delete cand.selection_evidence;
       delete cand.price_band_analysis;
@@ -2703,21 +2523,9 @@ export function ingestTrialSpecification(spec, profile, {
       if (cand.spec_sha256 === undefined && s.spec_sha256) cand.spec_sha256 = s.spec_sha256;
     }
     if (activePeriodInput) {
-      const mergedReqQuotes = [
-        ...(Array.isArray(activePeriodInput.required_quote_ids) ? activePeriodInput.required_quote_ids : []),
-        ...((dbConstraints?.verifiedQuoteIds?.length ?? 0) > 1 ? dbConstraints.verifiedQuoteIds : []),
-      ];
-      const mergedReqPrices = [
-        ...(Array.isArray(activePeriodInput.required_prices_usd) ? activePeriodInput.required_prices_usd : []),
-        ...(dbConstraints?.declaredPricesUsd ?? []),
-      ];
       const buildPeriods = activeEvergreen2027 ? buildEvergreen2027OffPeakEconomics : buildPairedSeasonalOperatingPeriods;
       try {
-        cand.economics = buildPeriods({
-          ...activePeriodInput,
-          ...(mergedReqQuotes.length > 0 ? { required_quote_ids: mergedReqQuotes } : {}),
-          ...(mergedReqPrices.length > 0 ? { required_prices_usd: mergedReqPrices } : {}),
-        });
+        cand.economics = buildPeriods(activePeriodInput);
         if (activeEvergreen2027) {
           cand.product_seasonality = 'evergreen';
           cand.unpublished_2027_q4_peak_note = cand.economics.unpublished_2027_q4_peak_note;
@@ -2739,7 +2547,7 @@ export function ingestTrialSpecification(spec, profile, {
       isolatedCandidates.push({ candidate_id: cand.id, reason });
     }
 
-    const parityCheck = enforceCandidateContainerMatrixAndDbParity(cand, {
+    const parityCheck = verifyCandidateScenarioQuotes(cand, {
       dbConstraints,
       effectiveRev,
     });

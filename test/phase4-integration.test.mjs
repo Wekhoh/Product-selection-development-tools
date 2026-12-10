@@ -11,7 +11,7 @@ import {
   OpenAiClient,
   SCHEMA_VERSION,
   buildStage1DecisionsRequests,
-  buildWorkflowTaskRequest,
+  prepareWorkflowTaskRequest,
   freezeEvidenceReviewPacket,
   openOpenAiBudgetLedger,
   parseBatchOutputJsonl,
@@ -262,13 +262,13 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
       }),
     });
 
-    const sbReq = buildWorkflowTaskRequest('social-bridge', {
+    const sbReq = prepareWorkflowTaskRequest('social-bridge', {
       platform: 'reddit',
       source_url: 'https://example.com/post/1',
       observed_at: '2026-11-20',
       event_dedup_key: 'dedup-1',
       post_text: 'Looking for a steel desktop organizer.',
-    });
+    }).request;
     const incEnv = await incompleteClient.createResponse(sbReq, { monthUtc: '2026-11', allowTestClockOverride: true });
     assert.equal(incEnv.status, 'completed');
     assert.equal(incEnv.usable, false);

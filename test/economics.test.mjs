@@ -989,7 +989,7 @@ test('Issue #5 adversarial review regressions: cartons[] vs actual_weight_kg_per
   assert.equal(underbilledPartialCarton.amount_usd, null);
   assert.equal(underbilledPartialCarton.weight_conflict, true);
 
-  // 3) Mixed usd_per_unit + structured per-kg/carton keys must NEVER bypass A4 conflict checks in profit-check or CLI reverse-1688
+  // 3) Mixed usd_per_unit + structured per-kg/carton keys must NEVER bypass A4 conflict checks in the profit check
   const mixedBypassHh = {
     usd_per_unit: 0.27,
     bond_included: true,
@@ -1018,20 +1018,6 @@ test('Issue #5 adversarial review regressions: cartons[] vs actual_weight_kg_per
   });
   assert.equal(hcMixed.realized_2027_off_peak.status, 'needs_calculator_verification');
   assert.equal(hcMixed.realized_2027_off_peak.margin, null);
-
-  await withTempDirAsync('issue5-mixed-cli-', async dir => {
-    const specPath = join(dir, 'rev-mixed.json');
-    writeFileSync(specPath, JSON.stringify({
-      fx_cny_per_usd: 7.0,
-      pkg: ISSUE5_BASE_STD_PKG,
-      headhaul: mixedBypassHh,
-      quote: { goods_cny_total: 5000, order_units: 100 },
-    }), 'utf8');
-    const { code, stdout } = await runCliMem(['reverse-1688', '--db', join(dir, 't.sqlite'), '--input', specPath]);
-    assert.equal(code, 0);
-    const parsed = JSON.parse(stdout);
-    assert.equal(parsed.reverse_1688.solution.status, 'needs_calculator_verification');
-  });
 
   // 4) Conflicting outer order_units (100) vs headhaul.order_units (200) must reject consistently across ALL entrypoints
   const orderConflictHh = {

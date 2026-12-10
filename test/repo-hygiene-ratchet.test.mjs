@@ -1195,7 +1195,6 @@ const EXPLICIT_MODULE_LAYERS = new Map([
   ['sourcing-browser.mjs', 3],
   ['live-assembly.mjs', 3],
   ['pipeline.mjs', 3],
-  ['preliminary-screen.mjs', 3],
   ['discovery.mjs', 3],
   ['evergreen-scenario.mjs', 3],
   ['review-attachments.mjs', 3],
@@ -1208,8 +1207,6 @@ const EXPLICIT_MODULE_LAYERS = new Map([
   ['selection-loop-intake.mjs', 4],
   ['selection-loop-investigation.mjs', 4],
   ['selection-loop-journal.mjs', 4],
-  ['history-import.mjs', 4],
-  ['funnel-ledger.mjs', 4],
   ['phase2-cli.mjs', 5],
 ]);
 

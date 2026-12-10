@@ -15,11 +15,6 @@ import {
   validateRedactedDestination,
 } from '../src/contracts.mjs';
 import { openSelectionStore, computeEvidenceBundleHash, sha256Hex } from '../src/store.mjs';
-import {
-  importRecoveryLockFile,
-  importRequestLedgerFile,
-  replayBatchIntoStore,
-} from '../src/history-import.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
 import { ingestTrialSpecification } from '../src/raw-ingest.mjs';
 import { extractSpApiFinalistCalibration } from '../src/adapters/index.mjs';
@@ -833,98 +828,6 @@ test('Phase 2 Lead Deduplication, Variant Coexistence, and Immutable Versioned E
 });
 
 
-test('Phase 2 CLI real entry point: init, replay synthetic r58 batch, status, trace, and resume-1688', async () => {
-  await withTempDirAsync(async dir => {
-    const dbPath = join(dir, 'cli.sqlite');
-    const initOut = await runCliMem(['init', '--db', dbPath]);
-    assert.equal(initOut.code, 0, initOut.stderr);
-    assert.equal(JSON.parse(initOut.stdout).ok, true);
-
-    const replayOut = await runCliMem([
-      'replay',
-      '--db', dbPath,
-      '--batch', 'fixtures/synthetic-batch.json',
-      '--profile', 'docs/design/reference-profile.r59.draft.json',
-    ]);
-    assert.equal(replayOut.code, 0, replayOut.stderr);
-    const replayJson = JSON.parse(replayOut.stdout);
-    assert.equal(replayJson.evaluations_recorded, 3);
-
-    const statusOut = await runCliMem(['status', '--db', dbPath]);
-    assert.equal(statusOut.code, 0, statusOut.stderr);
-    assert.equal(JSON.parse(statusOut.stdout).summary.counts.evaluations, 3);
-
-    const traceOut = await runCliMem(['trace', '--db', dbPath, '--form', fixture.candidates[0].id]);
-    assert.equal(traceOut.code, 0, traceOut.stderr);
-    assert.equal(JSON.parse(traceOut.stdout).lineage.evaluations.length, 1);
-
-    const resumeOut = await runCliMem([
-      'resume-1688',
-      '--db', dbPath,
-      '--login-verified',
-      '--city', '广东深圳',
-      '--quantity', '100',
-      '--sku', 'sku-cli-1',
-      '--validity', '2027-12-31',
-      '--as-of', '2026-11-19',
-    ]);
-    assert.equal(resumeOut.code, 0, resumeOut.stderr);
-    assert.equal(JSON.parse(resumeOut.stdout).queue_state.status, 'active');
-  });
-});
-
-function verifyRecoveryAfterRestart(dir, recoveryPath, ledgerPath, minimumEntries) {
-  const raw = JSON.parse(readFileSync(recoveryPath, 'utf8'));
-  const dbPath = join(dir, 'recovery.sqlite');
-  const store = openSelectionStore(dbPath);
-  try {
-    const lock = importRecoveryLockFile(store, recoveryPath);
-    assert.equal(lock.status, 'permanently_locked');
-    assert.equal(lock.unknown_reserved_sif_units, 2);
-    assert.ok(importRequestLedgerFile(store, ledgerPath).total_entries >= minimumEntries);
-    assert.equal(importRequestLedgerFile(store, ledgerPath).inserted, 0);
-  } finally {
-    store.close();
-  }
-  const reopened = openSelectionStore(dbPath);
-  try {
-    const blocked = reopened.reserveRequestAttempt({
-      account_scope: 'alt-account-alias', provider: 'sif',
-      tool_name: 'mcp__codex_apps__sif_mcp_ops_get_listing_keyword_distribution',
-      observation_cutoff_date: '2026-11-19',
-      params: { ...raw.original_request.args, country: undefined, pageSize: 20 },
-    });
-    assert.equal(blocked.allowed, false);
-    assert.equal(blocked.reason, 'permanently_locked');
-    assert.equal(blocked.blocking_attempt_id, raw.original_request.id);
-  } finally {
-    reopened.close();
-  }
-}
-
-test('a synthetic recovery file survives ledger re-import, restart, wrapper and account changes', () => {
-  withTempDir(dir => {
-    const original = { id: 'synthetic-recovery', tool: 'mcp__sif__ops_get_listing_keyword_distribution',
-      started_at: '2026-11-15T08:00:00Z',
-      args: { asin: 'B9SYNTEST1', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', pageNum: 1 } };
-    const recoveryPath = join(dir, 'recovery.json');
-    const ledgerPath = join(dir, 'ledger.json');
-    writeFileSync(recoveryPath, JSON.stringify({ original_request: original, provider: 'sif',
-      repeat_submission_allowed: false, execution_outcome: 'unknown', billing_outcome: 'unknown',
-      distinct_batch_reconciliation_20261116: { extra_unknown_reservation_points: 2 } }));
-    writeFileSync(ledgerPath, JSON.stringify({ requests: [{ ...original, status: 'unknown' }] }));
-    verifyRecoveryAfterRestart(dir, recoveryPath, ledgerPath, 1);
-  });
-});
-
-const privateRecovery = new URL('../.local/trials/20261115-next-cards/request-recovery.json', import.meta.url);
-const privateLedger = new URL('../.local/trials/20261116-next-cards/request-ledger.json', import.meta.url);
-test('the private historical recovery and request ledger survive restart', {
-  skip: existsSync(privateRecovery) && existsSync(privateLedger) ? false : 'Private historical recovery or ledger unavailable',
-}, () => withTempDir(dir => verifyRecoveryAfterRestart(dir, privateRecovery, privateLedger, 100)));
-
-
-
 test('Round-1 Codex Regressions #2, #3, #5, #6: default pagination dedup, cached payload return, error status, crash reserve preservation, read-only status, and forced fresh_observation', async () => {
   await withTempDirAsync(async dir => {
     const dbPath = join(dir, 'r1-ledger.sqlite');
@@ -1166,125 +1069,11 @@ test('Round-1 Codex Regressions #13, #14, #15: live FBA table hash, single-vs-ba
   const hash2 = computeEvidenceBundleHash({ form_spec_sha256: 'abc', candidate_input: { id: 'x' }, profile_snapshot: { revision: 58 }, fee_table_snapshot: snap2 });
   assert.notEqual(hash1, hash2);
 
-  // #13b & #14: Replaying candidate #2 alone then the full 3-card fixture succeeds without immutability error,
-  // AND preserves pre-existing live candidate_forms grade/lifecycle untouched!
-  const secondCandId = fixture.candidates[1].id;
-  store.upsertCandidateForm({
-    form_id: secondCandId,
-    product_family_key: secondCandId,
-    label: 'Live spec preserved',
-    buyer_task: 'Live buyer task',
-    saleable_set_composition: { qty: 1 },
-    grade_or_material: 'hardened-steel',
-    target_child_asin: 'B9LIVE0001',
-    lifecycle_status: 'gate1a_rejected',
-  });
-  const singleBatch = { ...structuredClone(fixture), candidates: [structuredClone(fixture.candidates[1])] };
-  replayBatchIntoStore(store, { batch: singleBatch, profile });
-  replayBatchIntoStore(store, { batch: structuredClone(fixture), profile });
-  assert.equal(store.getEvaluationsForForm(secondCandId).length, 1);
-  const preserved = store.getCandidateForm(secondCandId);
-  assert.equal(preserved.grade_or_material, 'hardened-steel');
-  assert.equal(preserved.target_child_asin, 'B9LIVE0001');
-  assert.equal(preserved.lifecycle_status, 'gate1a_rejected');
-  store.close();
 });
 
 test('Round-2 Codex Regressions #1, #2, #3: receipt charge extraction, CLI format rejection, SIF defaults, no_retry on completed, order-invariant recovery ID, non-interfering open, unknown-billing reserve, null outcome, and incremental count', async () => {
   await withTempDirAsync(async dir => {
-    // R2-1: Unrecognized ledger format (e.g. passing a recovery lock file to --ledger) MUST fail cleanly!
-    const fakeRecPath = join(dir, 'fake-recovery.json');
-    const fakeRawDir = join(dir, 'raw');
-    const fakeLedgerPath = join(dir, 'fake-ledger.json');
-    const { mkdirSync, writeFileSync } = await import('node:fs');
-    mkdirSync(fakeRawDir, { recursive: true });
-    writeFileSync(fakeRecPath, JSON.stringify({
-      original_request: {
-        id: '101-synth-rec',
-        tool: 'mcp__sif__ops_get_listing_keyword_distribution',
-        started_at: '2026-11-15T10:00:00Z',
-        args: { asin: 'B9REC101', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', pageNum: 1 },
-      },
-      provider: 'sif',
-      repeat_submission_allowed: false,
-      execution_outcome: 'unknown',
-      billing_outcome: 'unknown',
-      distinct_batch_reconciliation_20261116: { extra_unknown_reservation_points: 2 },
-    }), 'utf8');
-    // Raw receipts: 1 SIF (costThisCall: 3 inside MCP text JSON), 1 SS MCP (chargedUnits: 4), 1 raw isError:true
-    writeFileSync(join(fakeRawDir, 'r-sif.json'), JSON.stringify({
-      content: [{ type: 'text', text: JSON.stringify({ _quota: { costThisCall: 3 }, data: { ok: true } }) }],
-    }), 'utf8');
-    writeFileSync(join(fakeRawDir, 'r-ss.json'), JSON.stringify({
-      content: [{ type: 'text', text: JSON.stringify({ billing: { chargedUnits: 4 }, items: [] }) }],
-    }), 'utf8');
-    writeFileSync(join(fakeRawDir, 'r-err.json'), JSON.stringify({
-      isError: true,
-      content: [{ type: 'text', text: 'Upstream validation failed' }],
-    }), 'utf8');
-    writeFileSync(fakeLedgerPath, JSON.stringify({
-      requests: [
-        { id: 'r-sif', tool: 'mcp__sif__ops_get_listing_traffic_overview', status: 'response_saved', started_at: '2026-11-15T11:00:00Z', args: { asin: 'B9CH01', timePieceType: 'latelyDay', timePieceValue: '30' }, no_retry: true },
-        { id: 'r-ss', tool: 'mcp__sellersprite__asin_list', status: 'returned_saved', started_at: '2026-11-15T11:01:00Z', args: { marketplace: 'US', categoryId: '999' } },
-        { id: 'r-web', provider: 'sellersprite', tool: 'sellersprite_web_realtime', status: 'response_saved', started_at: '2026-11-15T11:02:00Z', billing: { unit: 'website new-task opportunity', quantity: 1 }, args: { keyword: 'synth' } },
-        { id: 'r-err', tool: 'mcp__sellersprite__keyword_trend', status: 'response_received', started_at: '2026-11-15T11:03:00Z', args: { keyword: 'bad' } },
-        { id: '101-synth-rec', tool: 'mcp__sif__ops_get_listing_keyword_distribution', status: 'unknown', started_at: '2026-11-15T10:00:00Z', args: { asin: 'B9REC101', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', pageNum: 1 } },
-      ],
-    }), 'utf8');
-
-    const dbPath = join(dir, 'r2-1.sqlite');
-    let cliStderr = '';
-    const badCliCode = await runPhase2Cli(['import-history', '--db', dbPath, '--ledger', fakeRecPath], {
-      stdout: { write: () => {} },
-      stderr: { write: s => { cliStderr += s; } },
-    });
-    assert.equal(badCliCode, 2);
-    assert.match(cliStderr, /Unrecognized request ledger format/i);
-
-    // R2-1 & R2-2: Import ledger FIRST then recovery SECOND vs recovery FIRST then ledger SECOND must yield identical physical attempt_id, source_ledger_ref, and charges!
     const sFwd = openSelectionStore(':memory:');
-    importRecoveryLockFile(sFwd, fakeRecPath, { repoRoot: dir });
-    importRequestLedgerFile(sFwd, fakeLedgerPath, { repoRoot: dir });
-
-    const sRev = openSelectionStore(':memory:');
-    importRequestLedgerFile(sRev, fakeLedgerPath, { repoRoot: dir });
-    importRecoveryLockFile(sRev, fakeRecPath, { repoRoot: dir });
-
-    assert.equal(sFwd.getQuotaSummary().total_attempts, 5);
-    assert.equal(sRev.getQuotaSummary().total_attempts, 5);
-    assert.equal(sFwd.getQuotaSummary().sif_units, 3);
-    assert.equal(sFwd.getQuotaSummary().ss_mcp_units, 4);
-    assert.equal(sFwd.getQuotaSummary().ss_web_realtime_tasks, 1);
-    assert.equal(sFwd.getQuotaSummary().unknown_reserved_sif_units, 2);
-    assert.equal(sRev.getQuotaSummary().sif_units, 3);
-    assert.equal(sRev.getQuotaSummary().ss_mcp_units, 4);
-    assert.equal(sRev.getQuotaSummary().ss_web_realtime_tasks, 1);
-    assert.equal(sRev.getQuotaSummary().unknown_reserved_sif_units, 2);
-
-    // Both import orders MUST expose the permanent lock under its canonical recovery ID & source_ledger_ref!
-    const fwdLock = sFwd.getAttempt('101-synth-rec');
-    const revLock = sRev.getAttempt('101-synth-rec');
-    assert.ok(fwdLock && revLock);
-    assert.equal(fwdLock.status, 'permanently_locked');
-    assert.equal(revLock.status, 'permanently_locked');
-    assert.equal(fwdLock.source_ledger_ref, revLock.source_ledger_ref);
-
-    // Raw isError:true receipt marked unknown_needs_reconciliation (NOT completed!)
-    const errRows = sFwd.db.prepare("SELECT status FROM api_request_ledger WHERE attempt_id LIKE '%:r-err'").all();
-    assert.equal(errRows.length, 1);
-    assert.equal(errRows[0].status, 'unknown_needs_reconciliation');
-
-    // R2-2: Completed historical row with no_retry:true MUST block fresh_observation reservation on same date!
-    const blockedNoRetry = sFwd.reserveRequestAttempt({
-      account_scope: 'historical-default',
-      provider: 'sif',
-      tool_name: 'mcp__sif__ops_get_listing_traffic_overview',
-      observation_cutoff_date: '2026-11-15',
-      params: { asin: 'B9CH01', timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true },
-    });
-    assert.equal(blockedNoRetry.allowed, false);
-    assert.equal(blockedNoRetry.reason, 'no_retry_locked_historical_attempt');
-
     // R2-2: Explicit SIF default pageSize:100 (keyword_distribution) and isListingSearch:true (traffic_overview) must NOT double-bill!
     let kdCalls = 0;
     const kd1 = await sFwd.executeGuardedRequest({
@@ -1326,7 +1115,6 @@ test('Round-2 Codex Regressions #1, #2, #3: receipt charge extraction, CLI forma
     assert.equal(ovCalls, 1);
     assert.equal(ov2.reused, true);
     sFwd.close();
-    sRev.close();
 
     // R2-3: Secondary default writable open MUST NOT hijack active in_flight 5-pt request;
     // unknown_not_exposed completion preserves 5-pt reserve; null outcome becomes unknown_needs_reconciliation;
@@ -1568,39 +1356,6 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
   const hashAfter = computeEvidenceBundleHash({ form_spec_sha256: 'abc', candidate_input: { id: 'x' }, profile_snapshot: { revision: 59 }, fee_table_snapshot: modifiedSnap });
   assert.notEqual(hashBefore, hashAfter);
 
-  // R2-9b & R2-9c: Replaying 3-card batch then 1-card batch records BOTH batch receipts AND merges new source_attempt_ids!
-  const cand0Id = fixture.candidates[0].id;
-  const fullOut = replayBatchIntoStore(store, { batch: structuredClone(fixture), profile, source_attempt_ids: ['att-initial'] });
-  const oneOut = replayBatchIntoStore(store, {
-    batch: { ...structuredClone(fixture), candidates: [structuredClone(fixture.candidates[0])] },
-    profile,
-    source_attempt_ids: ['att-backfilled'],
-  });
-  const evAfter = store.getEvaluationsForForm(cand0Id)[0];
-  const parsedReceipt = JSON.parse(evAfter.receipt_json);
-  const parsedAttempts = JSON.parse(evAfter.source_attempt_ids_json);
-  assert.ok(parsedReceipt.batch_receipts.some(r => r.batch_result_sha256 === fullOut.result_sha256 && r.batch_html_sha256 === fullOut.html_sha256));
-  assert.ok(parsedReceipt.batch_receipts.some(r => r.batch_result_sha256 === oneOut.result_sha256 && r.batch_html_sha256 === oneOut.html_sha256));
-  assert.deepEqual(parsedAttempts, ['att-backfilled', 'att-initial']);
-
-  // R2-9d: Replaying a batch with discovery preserves a later reviewed disposition ('delivery_only') on an existing raw_lead!
-  const synthDiscovery = JSON.parse(readFileSync(new URL('../fixtures/synthetic-discovery.json', import.meta.url), 'utf8'));
-  replayBatchIntoStore(store, { batch: structuredClone(fixture), profile, discovery: synthDiscovery });
-  const discLead = store.db.prepare("SELECT lead_id, source_channel, source_ref, phrase_or_title, disposition FROM raw_leads WHERE normalized_key = 'synthetic rack'").get();
-  assert.equal(discLead.disposition, 'product');
-  // Reviewer updates lead to delivery_only
-  store.upsertRawLead({
-    lead_id: discLead.lead_id,
-    source_channel: discLead.source_channel,
-    source_ref: discLead.source_ref,
-    phrase_or_title: discLead.phrase_or_title,
-    observed_at: '2026-11-19',
-    disposition: 'delivery_only',
-  });
-  // Old batch replay MUST preserve delivery_only!
-  replayBatchIntoStore(store, { batch: structuredClone(fixture), profile, discovery: synthDiscovery });
-  assert.equal(store.db.prepare('SELECT disposition FROM raw_leads WHERE lead_id = ?').get(discLead.lead_id).disposition, 'delivery_only');
-
   // (b) Request exception credential scrubbed from reconciliation_note
   await assert.rejects(() => store.executeGuardedRequest({
     account_scope: 'default-us',
@@ -1779,7 +1534,6 @@ test('store migration and daily selection preserve decided exclusions, priority 
       }
 
       // Exclusions
-      addForm('squirrel-basic', 'discovered');
       addForm('form-hist-custom', 'discovered');
       store.upsertRawLead({
         lead_id: 'ld-hist-1',
@@ -1853,7 +1607,7 @@ test('store migration and daily selection preserve decided exclusions, priority 
           'form-elig-t3-pending-rev',
         ],
       );
-      assert.equal(pull1.excluded_counts.historical_trial_drill, 2);
+      assert.equal(pull1.excluded_counts.historical_trial_drill, 1);
       assert.equal(pull1.excluded_counts.terminal_lifecycle_or_private_mold, 1);
       assert.equal(pull1.excluded_counts.cooldown_active, 1);
       assert.equal(pull1.excluded_counts.gate1b_rejected_json, 1);

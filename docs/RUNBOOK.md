@@ -24,6 +24,10 @@ Verify four operational conditions before live browsing or paid tasks:
 
 ## 2. Standard Selection, Single-Card & Report Commands
 
+A completed report has a verified JSON/HTML pair and one final hash receipt. For an offline replay, use a copy of the SQLite ledger. Completed paid receipts replay from stored bytes without a credential file or network access. For a task with its original input, run `openai-task --offline --db <ledger-copy> --task <task> --input <original.json> --output <result.json>`. For a pending response with a provider ID, recover the original response with authenticated GET.
+
+To reproduce the frozen November 18 report, use the scorer from Git tag `archive/r50-r58-frozen-replay-20261125` in a temporary checkout. Copy that tag’s default profile and set `revision` and `workflow.scoring_and_ordering.revision` to `57`. Run Node on `cli.mjs` from that tag’s source directory with the frozen `batch.r57.json` and `discovery-bundle.json` as `--input` and `--discovery`, the copied profile as `--profile`, and a fresh temporary directory as `--output`. Compare `result.json` and `index.html` byte for byte with the frozen report.
+
 All live workflows execute through canonical `src/phase2-cli.mjs` entrypoints (never create ad-hoc `.mjs` assembly scripts in `.local/trials/` or `scratch/`):
 
 ```powershell
@@ -54,7 +58,7 @@ node src/phase2-cli.mjs daily-batch --db .local/state/selection.sqlite --from-st
 node src/phase2-cli.mjs openai-recover --db .local/state/selection.sqlite --credential-file .local/secrets/openai-credentials.json --attempt-id <attempt-uuid>
 
 # Serve a rendered HTML report over local loopback (always share http://127.0.0.1:<port>/... with the owner)
-node src/phase2-cli.mjs serve-report --report-dir .local/trials/<run>/report --port 4178
+node src/phase2-cli.mjs serve-report --dir .local/trials/<run>/report --port 4178
 ```
 
 ### Built-in discovery and market observations
@@ -65,7 +69,7 @@ For specific discovery surfaces, export `discoverySources` as an array or a func
 
 For the same read-only view sent to Terra, run `node src/phase2-cli.mjs status --db <sqlite-path> --discovery-radar`. It includes the saved catalog, nearest semantic clusters and each channel’s latest observed queries, hits and unobserved areas.
 
-`--offline` reuses local originals and completed model receipts. An alternative credential file can be supplied with `--credential-file` for receipt identity verification. New model calls require `--enable --credential-file <file>` and an enabled budget ledger. Missing originals appear in the batch checkpoint with the operation that needs evidence.
+`--offline` reuses local originals and completed model receipts. Completed receipts use the stored account scope and content hash on a replacement machine. New model calls require `--enable --credential-file <file>` and an enabled budget ledger. Missing originals appear in the batch checkpoint with the operation that needs evidence.
 
 ### Understanding the Three Progress Counters (`三种十张`)
 `status` and `resume` report three distinct stages so early sourcing is never mistaken for final delivery:

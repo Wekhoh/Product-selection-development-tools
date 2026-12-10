@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { formFromBatchCandidate } from '../src/candidate-specification.mjs';
 import { openSelectionStore } from '../src/store.mjs';
-import { replayBatchIntoStore } from '../src/history-import.mjs';
+import { scoreBatch } from '../src/scoring.mjs';
 import { REPO_ROOT, loadR59Profile, loadSyntheticBatch, runCliMem, withTempDir, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 function lead(key, options = {}) {
@@ -158,37 +159,16 @@ test('a deliberate current terminal lifecycle still blocks a form with older exc
   assert.equal(store.selectNextStoreBatch().selected_count, 0);
 });
 
-test('replay binds declared revisions to the frozen form through an A to B to A change', t => {
-  const store = openSelectionStore();
-  t.after(() => store.close());
-  const batch = loadSyntheticBatch();
-  const candidate = batch.candidates[0];
-  batch.candidates = [candidate];
-  const original = formInput(candidate.id);
-  Object.assign(candidate, original, { spec_version: 1 });
-  const v1 = store.upsertCandidateForm(original).form;
-  store.upsertCandidateForm({ ...original, grade_or_material: 'B' });
-  const replay = () => replayBatchIntoStore(store, { batch, profile: loadR59Profile() });
-  const expected = [{ candidate_id: candidate.id, form_id: candidate.id, spec_version: 1, spec_sha256: v1.spec_sha256 }];
-  assert.deepEqual(replay().presentation_specs, expected);
-  const v3 = store.upsertCandidateForm(original).form;
-  assert.equal(v3.spec_version, 3);
-  // An earlier replay could store a guessed revision for this exact immutable input.
-  store.db.exec("UPDATE evaluations SET receipt_json = json_set(receipt_json, '$.spec_version', 3)");
-  assert.deepEqual(replay().presentation_specs, expected);
-  const receipts = store.getEvaluationsForForm(candidate.id).map(e => JSON.parse(e.receipt_json));
-  assert.ok(receipts.length && receipts.every(r => r.spec_version === 1 && r.form_spec_sha256 === v1.spec_sha256));
-  assert.deepEqual(store.selectNextStoreBatch().selected.map(f => f.spec_version), [3]);
-});
-
 test('saved scoring and receipt evidence distinguishes a strict date from an ordinary deferral', t => {
   const store = openSelectionStore();
   t.after(() => store.close());
   const batch = loadSyntheticBatch();
   batch.candidates = [batch.candidates[0]];
   batch.candidates[0].screening.strong_date_dependency.value = true;
-  replayBatchIntoStore(store, { batch, profile: loadR59Profile() });
   const id = batch.candidates[0].id;
+  const form = store.upsertCandidateForm(formInput(id)).form;
+  evaluation(store, form, { mode: 'deferred' });
+  store.db.exec("UPDATE evaluations SET receipt_json = json_set(receipt_json, '$.strong_date_dependency', json('true'))");
   assert.equal(store.reservoir.isProductPermanentlyExcluded(id), true, 'explicit date evidence survives replay');
   store.db.exec("UPDATE evaluations SET receipt_json = json_remove(receipt_json, '$.strong_date_dependency')");
   assert.equal(store.reservoir.isProductPermanentlyExcluded(id), false, 'the generic screening sentence cannot ban a seasonal price change');
@@ -208,22 +188,6 @@ test('saved scoring and receipt evidence distinguishes a strict date from an ord
   }
 });
 
-test('replaying identical unversioned batch evidence retains its original receipt across a return to material A', t => {
-  const store = openSelectionStore();
-  t.after(() => store.close());
-  const batch = loadSyntheticBatch();
-  const candidate = batch.candidates[0];
-  const input = formInput(candidate.id);
-  Object.assign(candidate, input);
-  batch.candidates = [candidate];
-  const replay = () => replayBatchIntoStore(store, { batch, profile: loadR59Profile() });
-  const [first] = replay().presentation_specs;
-  store.upsertCandidateForm({ ...input, grade_or_material: 'B' });
-  store.upsertCandidateForm(input);
-  assert.deepEqual(replay().presentation_specs, [first]);
-  assert.equal(JSON.parse(store.getEvaluationsForForm(candidate.id)[0].receipt_json).spec_version, 1);
-});
-
 test('a supported date screen from scoring persists across materials; an unsupported observation stays open', t => {
   const store = openSelectionStore();
   t.after(() => store.close());
@@ -233,7 +197,11 @@ test('a supported date screen from scoring persists across materials; an unsuppo
     candidate.id = 'syn-date-' + supported;
     candidate.screening.strong_date_dependency = { ...candidate.screening.strong_date_dependency, value: true, supported };
     batch.candidates = [candidate];
-    const { result } = replayBatchIntoStore(store, { batch, profile: loadR59Profile() });
+    const result = scoreBatch(batch, loadR59Profile());
+    const form = store.upsertCandidateForm(formInput(candidate.id)).form;
+    evaluation(store, form, { mode: result.candidates[0].queue });
+    store.db.prepare('UPDATE evaluations SET receipt_json=? WHERE form_id=?')
+      .run(JSON.stringify({ strong_date_dependency: result.candidates[0].queue === 'deferred' }), candidate.id);
     assert.equal(result.candidates[0].queue === 'deferred', supported);
     store.upsertCandidateForm(formInput(candidate.id, 'B'));
     assert.equal(store.reservoir.isProductPermanentlyExcluded(candidate.id), supported);
@@ -484,7 +452,7 @@ test('a verified report stamps the whole delivered set only after all three byte
     for (const bad of [
       { ...receipt, html_sha256: 'a'.repeat(64) },
       { ...receipt, outputs: { ...receipt.outputs, 'result.json': { sha256: 'b'.repeat(64) } } },
-      { ...receipt, status: 'writing' },
+      { ...receipt, status: 'incomplete' },
     ]) {
       const bytes = JSON.stringify(bad);
       writeFileSync(join(dir, 'receipt.json'), bytes);
@@ -536,7 +504,11 @@ test('a verified report stamps the whole delivered set only after all three byte
 test('the phase2 report publisher supplies the digests and specifications required to record its qualifying cards', async () => {
   await withTempDirAsync('verified-replay-', async dir => {
     const path = join(dir, 'test.sqlite'), report = join(dir, 'report');
-    const replay = await runCliMem(['replay', '--db', path, '--batch', join(REPO_ROOT, 'fixtures', 'synthetic-batch.json'),
+    const original = openSelectionStore(path);
+    try {
+      for (const candidate of loadSyntheticBatch().candidates) original.upsertCandidateForm(formFromBatchCandidate(candidate));
+    } finally { original.close(); }
+    const replay = await runCliMem(['export-report', '--db', path, '--batch', join(REPO_ROOT, 'fixtures', 'synthetic-batch.json'),
       '--profile', join(REPO_ROOT, 'docs', 'design', 'reference-profile.r59.draft.json'), '--output', report]);
     assert.equal(replay.code, 0, replay.stderr);
     const { exported } = JSON.parse(replay.stdout);

@@ -30,8 +30,7 @@ import {
 } from '../src/provider-guards.mjs';
 import { isShenzhenDestination } from '../src/contracts.mjs';
 import { DISCOVERY_CHANNELS, resolveChannelMeta, classifyPromotionTrack } from '../src/discovery-channels.mjs';
-import { replayBatchIntoStore } from '../src/history-import.mjs';
-import { attachGate1APriceCliffStress } from '../src/preliminary-screen.mjs';
+import { attachGate1APriceCliffStress } from '../src/economics.mjs';
 import { attachStoreDiscoveryProvenance } from '../src/discovery.mjs';
 import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
 import { renderReport } from '../src/report.mjs';
@@ -853,19 +852,6 @@ test('GPT Review Regressions H1-H10 & M1-M9 & L1-L2: fees, guards, judgments, 4-
     // MEDIUM #5 & #7: Replay preserves ALL provenance events for a lead, partial lead update preserves custom route,
     // funnel_by_route counts primary origins only, and idempotent review_notes!
     const sProv = openSelectionStore(':memory:');
-    const synthDiscovery = JSON.parse(readFileSync(join(REPO_ROOT, 'fixtures', 'synthetic-discovery.json'), 'utf8'));
-    replayBatchIntoStore(sProv, {
-      batch: structuredClone(fixture),
-      profile,
-      discovery: synthDiscovery,
-    });
-    // synthetic-discovery.json merges 2 provenance rows for 'synthetic rack' (plus 2 more keywords -> 4 total linked leads!)
-    const provLeads = sProv.getLeadsForForm('synthetic-rack-form');
-    assert.ok(provLeads.length >= 4, `Expected all provenance events preserved (>=4 leads), got ${provLeads.length}`);
-    assert.equal(provLeads.filter(l => l.normalized_key === 'synthetic rack').length, 2);
-    assert.equal(provLeads.filter(l => l.link_role === 'primary_discovery').length, 1);
-    assert.ok(provLeads.filter(l => l.link_role === 'corroboration').length >= 3);
-
     sProv.upsertRawLead({
       lead_id: 'ld-custom-rt',
       source_channel: 'ss_category_steady',
@@ -1171,14 +1157,8 @@ test('calculator overrides, checkout evidence, price cliff reports, billing reco
     s.close();
   }
 
-  // B16 & B17: CLI import-history stderr privacy, price-band gate0_options, price-band -> contact-sheet piping, Python stderr path redaction & size-cap/redirect unit checks
+  // B16 & B17: price-band gate0_options, price-band -> contact-sheet piping, Python stderr path redaction & size-cap/redirect unit checks
   await withTempDirAsync(async dir => {
-    const badRec = join(dir, 'secret-rec.json');
-    writeFileSync(badRec, 'PRIVATE_SUPPLIER_SECRET_B16', 'utf8');
-    const recRes = await runCliMem(['import-history', '--db', join(dir, 'b16.sqlite'), '--recovery', badRec]);
-    assert.equal(recRes.code, 2);
-    assert.equal(recRes.stderr.includes('PRIVATE_SUPPLIER_SECRET_B16'), false);
-
     const pbFile = join(dir, 'pb-b17.json');
     writeFileSync(pbFile, JSON.stringify({
       category_check: { title: 'Oak Standing Desk', root_category: 'Office Furniture' },

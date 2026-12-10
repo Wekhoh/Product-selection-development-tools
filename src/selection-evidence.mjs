@@ -26,7 +26,7 @@ import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
   workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import {
   buildArchivedStage1DecisionsRequests, buildArchivedSplitStage1DecisionsRequests, buildStage1DecisionsRequests, canonicalWorkflowTaskName, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
-  freezeWorkflowTaskContext, normalizeUsDesignPatentId, prepareWorkflowTaskRequest, WORKFLOW_RESPONSES_TASKS,
+  freezeWorkflowTaskContext, normalizeUsDesignPatentId, prepareWorkflowTaskRequest, workflowReceiptTask,
 } from './openai/workflow-tasks.mjs';
 import { canonicalJson, sha256Hex, isPlainObject, normalizeQueryKey, finite } from './utils/objects.mjs';
 
@@ -329,7 +329,7 @@ function descriptorRequestBuilders(descriptor) {
 }
 
 function historicSubmissionModel(task, input, options, requestId, accountScope, allowLegacyId) {
-  const descriptor = WORKFLOW_RESPONSES_TASKS[canonicalWorkflowTaskName(task)];
+  const descriptor = workflowReceiptTask(canonicalWorkflowTaskName(task));
   // Reproduce the signed v1/v2/archived protocol, including candidate revision and any image/ASIN/patent binding.
   for (const build of new Set(descriptorRequestBuilders(descriptor))) {
     let admitted, request;
@@ -417,7 +417,7 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
   } else if (savedContext) {
     if (canonicalWorkflowTaskName(savedContext.task) !== canonicalTask || savedContext.logical_request_id !== requestId) return null;
     const saved = canonicalJson(savedContext.input);
-    const descriptor = WORKFLOW_RESPONSES_TASKS[canonicalTask];
+    const descriptor = workflowReceiptTask(canonicalTask);
     const matches = descriptorRequestBuilders(descriptor).some(build => {
       const frozen = freezeWorkflowTaskContext(task, input, { archived: build !== descriptor.buildRequest });
       if (saved === canonicalJson(frozen)) return true;
@@ -432,7 +432,7 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
   }
   // These receipts contain derived provenance fields. Recompute them from the
   // original input; only the actual provider schema belongs in the parser.
-  const wire = extractWirePayload(result, WORKFLOW_RESPONSES_TASKS[canonicalTask]);
+  const wire = extractWirePayload(result, workflowReceiptTask(canonicalTask));
   let archived = false;
   if (canonicalTask === 'return-cause-diagnosis' || canonicalTask === 'review-judge') {
     const prepared = prepareWorkflowTaskRequest(task, input, options);

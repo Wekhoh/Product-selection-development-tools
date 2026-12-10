@@ -60,7 +60,7 @@ function taskCli(dir, fetchImpl) {
   return async (data, flags = []) => {
     writeFileSync(input, JSON.stringify(data));
     const run = await runCliMem(['openai-task', '--task', 'main-purchase-entry', '--db', dbPath,
-      '--credential-file', credPath, '--input', input, '--output', output, ...flags], {
+      ...(flags.includes('--offline') ? [] : ['--credential-file', credPath]), '--input', input, '--output', output, ...flags], {
       testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl, pollIntervalMs: 0 },
     });
     assert.equal(run.stderr, '');
@@ -107,35 +107,6 @@ test('optional Terra and CLI share one paid receipt and only v1 can claim the un
   });
 });
 
-test('pending remote cleanup keeps a verified local response usable on CLI restart', async () => {
-  await withTempDirAsync(async dir => {
-    const methods = [];
-    const cleaning = Promise.withResolvers();
-    const finish = Promise.withResolvers();
-    const run = taskCli(dir, (_url, init) => {
-      methods.push(init.method);
-      if (init.method === 'POST') return completed('resp_syn_cleanup');
-      cleaning.resolve();
-      return finish.promise;
-    });
-    const submitting = run(entry, ['--delete-after']);
-    await cleaning.promise;
-    let replay;
-    try {
-      replay = await run(entry);
-    } finally {
-      finish.resolve(Response.json({ error: { message: 'temporary cleanup failure' } }, { status: 503 }));
-    }
-    const first = await submitting;
-    assert.equal(first.receipt.status, 'completed');
-    assert.equal(first.receipt.content_status, 'usable');
-    assert.equal(replay.code, 0, replay.reason);
-    assert.equal(replay.reused_from_ledger, true);
-    assert.equal(replay.usage_cost_micros, 0);
-    assert.deepEqual(methods, ['POST', 'DELETE']);
-  });
-});
-
 test('reopening the CLI replays the same usable specification at zero cost and validates its result again', async () => {
   await withTempDirAsync(async dir => {
     const methods = [];
@@ -145,7 +116,7 @@ test('reopening the CLI replays the same usable specification at zero cost and v
     });
     const first = await run(entry);
     assert.equal(first.code, 0, first.reason);
-    const replay = await run(entry);
+    const replay = await run(entry, ['--offline']);
     assert.equal(replay.code, 0, replay.reason);
     assert.equal(replay.reused_from_ledger, true);
     assert.equal(replay.usage_cost_micros, 0);

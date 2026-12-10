@@ -2442,18 +2442,19 @@ test('SP-API calibration on matched-peer-median scenarios syncs top-level per_re
   const lines = ledger.lines;
   const r = ledger.refund_fraction;
   const refAmt = lines.find(l => l.id === 'referral').amount_usd;
-  const fbaSum = ['fulfillment', 'placement', 'storage', 'returns_processing', 'return_disposition']
+  const fbaSum = ['fulfillment', 'placement', 'storage', 'returns_processing', 'returns_disposal']
     .reduce((acc, k) => {
       const ln = lines.find(x => x.id === k);
       return (ln && ln.status !== 'pending' && ln.status !== 'deferred' && typeof ln.amount_usd === 'number') ? acc + ln.amount_usd : acc;
     }, 0);
-  const expectedCol = Number(collectionFromDisbursement({
+  const expectedCol = collectionFromDisbursement({
     net_revenue_usd: Math.max(0, ledger.price_usd * (1 - r)),
     amazon_deductions_usd: [refAmt, fbaSum],
     rate: ledger.collection_rate,
-  }).collection_usd.toFixed(6));
+  }).collection_usd;
   assert.equal(lines.find(l => l.id === 'collection').amount_usd, expectedCol,
     'SP-API calibration must not double-apply refund_fraction to already refund-adjusted referral line');
+  assert.equal(outScenario.calculation.lines.find(line => line.id === 'collection').amount_usd, expectedCol);
   assert.equal(outScenario.calculation.pending_lines.length, 0, `expected zero pending lines, got ${JSON.stringify(outScenario.calculation.pending_lines)}`);
   assert.equal(typeof outScenario.margin.value, 'number');
   assert.ok(outScenario.margin.value < 0.3, `expected concrete <30% margin, got ${outScenario.margin.value}`);
@@ -2825,8 +2826,34 @@ test('a locked child SKU binds its fractional hole spacing and rejects a sibling
   assert.equal(bindNativeReviewVariant({ child_asin: 'B0OTHER123', skus: [buyer] }, sku, asin, reference.target_sku_tokens).sku_verified, false);
 });
 if (process.env.SELECTION_TEST_SEALED_REPLAY === '1') {
+  test('historical six-decimal Gate-4 signatures verify against current fees only while the source costs match', async t => {
+    const { cardEconomicsSha256, matchesReviewedEconomics } = await import('../src/card-review-packet.mjs');
+    const { settleCardEconomics } = await import('../src/scoring.mjs');
+    const store = openSelectionStore(process.env.SELECTION_TEST_SEALED_DB ?? '.local/backups/selection.sqlite.bak-20261209-5of5-sealed',
+      { readOnly: true, useImmutableSnapshot: true });
+    t.after(() => store.close());
+    const rows = store.db.prepare(`SELECT json_extract(decision_json,'$.candidate') AS original FROM selection_run_cards
+      WHERE json_extract(decision_json,'$.candidate.evidence_review.validated_envelope')=1`).all();
+    let matched = 0;
+    for (const { original } of rows) {
+      const candidate = JSON.parse(original);
+      const digest = candidate.evidence_review.economics_sha256;
+      if (!digest || cardEconomicsSha256(candidate) !== digest) continue;
+      settleCardEconomics(candidate, profile);
+      if (cardEconomicsSha256(candidate) === digest || !matchesReviewedEconomics(candidate, digest, { store, profile })) continue;
+      matched++;
+      const periods = candidate.economics.operating_periods ?? [candidate.economics];
+      for (const scenario of periods.flatMap(period => period.scenarios)) {
+        const goods = scenario.cost_ledger?.lines.find(line => line.id === 'procurement');
+        if (Number.isFinite(goods?.amount_usd)) goods.amount_usd += 0.01;
+      }
+      assert.equal(matchesReviewedEconomics(candidate, digest, { store, profile }), false);
+    }
+    assert.ok(matched > 0);
+  });
+
   test('sealed version-one opportunity decisions retain the signed route when reopened as card evidence', t => {
-    const store = openSelectionStore('.local/backups/selection.sqlite.bak-20261209-5of5-sealed', { readOnly: true, useImmutableSnapshot: true });
+    const store = openSelectionStore(process.env.SELECTION_TEST_SEALED_DB ?? '.local/backups/selection.sqlite.bak-20261209-5of5-sealed', { readOnly: true, useImmutableSnapshot: true });
     t.after(() => store.close());
     const rows = store.db.prepare(`SELECT form_id,spec_version,spec_sha256 FROM card_workflow_receipts
       WHERE task='review-judge:supported_opportunity' AND json_extract(packet_json,'$.receipt.result.output.schema_version')=1

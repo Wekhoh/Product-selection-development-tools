@@ -12,7 +12,6 @@ import { readCardArtifact } from './selection-artifacts.mjs';
 import { selectionWaitReason } from './selection-holds.mjs';
 
 const TERMINAL = new Set(['gate1a_rejected', 'gate1b_rejected', 'excluded', 'deferred', 'private_mold_reserved']);
-const DRILL_FORM_IDS = new Set(['squirrel-basic', 'diamond-card', 'breeze-diamond-molds']);
 const READY = new Set(['discovered', 'gate1a_passed', 'gate1b_passed', 'gate1b_queued']);
 const DECIDED = new Set(['keep', 'drop', 'sample_check', 'hold']);
 const OWNER_FOLDER = "owner_decision_source = 'owner_confirmed' AND owner_decision IN ('keep','sample_check')";
@@ -667,7 +666,7 @@ export class ReservoirStore {
       const { a, b, evals, latest, mode, lifecycle, reason: specReason } = specificationDecision(f, evaluations.get(f.form_id) ?? []);
       let reason;
       if (f.banned || f.scratched) reason = 'reservoir_scratched';
-      else if (DRILL_FORM_IDS.has(f.form_id) || f.drill_lead) reason = 'historical_trial_drill';
+      else if (f.drill_lead) reason = 'historical_trial_drill';
       else if (specReason === 'terminal_lifecycle_or_private_mold') reason = specReason;
       else if (f.cooldown_until > day) reason = 'cooldown_active';
       else if (specReason) reason = specReason;

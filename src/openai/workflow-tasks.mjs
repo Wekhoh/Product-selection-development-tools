@@ -26,11 +26,11 @@ import {
 import { workflowScope } from './idempotent-executor.mjs';
 import { bindNativeReviewVariant } from '../provider-guards.mjs';
 /**
- * Six first-principles OpenAI workflow task builders, strict deep-frozen JSON Schemas, and post-validators.
+ * OpenAI workflow task builders, frozen JSON schemas and output validation.
  *
  * Enforces `Product-P3` (deterministic math vs AI interpretation):
  *  - Task 1 (`POST /v1/decisions`, `gpt-6-luna`, zero `reasoning` param): Stage 1–2 Gate-0 & 4x4 visual peer triage
- *  - Task 2 (`POST /v1/responses`, `gpt-6.1-terra` `xhigh`): Stage 0 `SocialBridgeExtractor`
+ *  - Historical SocialBridgeExtractor request formats for local receipt replay.
  *  - Task 3 (`POST /v1/responses`, `gpt-6.1-terra` `xhigh` Vision): Stage 2 `SpecMatcher`
  *  - Task 4 (`POST /v1/responses`, `gpt-6.1-terra` `xhigh` `detail: "high"`): Gate 1B 1688 Spec/CAD Vision Inspector
  *  - Task 5 (`POST /v1/responses`, `gpt-6.1-terra` `xhigh` + `web_search`): Gate 2 Rights & Compliance Pre-Screener
@@ -1015,7 +1015,7 @@ export function parseStage1DecisionsResponses(candidates, responses, {
 
 
 // =============================================================================
-// Task 2: Stage 0 SocialBridgeExtractor (`POST /v1/responses`, `gpt-6.1-terra` `xhigh`)
+// Historical SocialBridgeExtractor request formats and result validation.
 // =============================================================================
 
 export const ARCHIVED_SOCIAL_BRIDGE_JSON_SCHEMA = deepFreeze(strictObjectSchema({
@@ -2480,83 +2480,6 @@ export function parse1688SearchRankingDecisionsResponses(offers, responses, {
       all_choices_refused: allChoicesRefused,
       candidate_eliminated: false,
     },
-  };
-}
-
-/**
- * Bridge shortlisted 1688 search-page offers (`parse1688SearchRankingDecisionsResponses`) to
- * `Terra` HD detail-page spec verification (`build1688VisionInspectRequest`).
- * Supports sequential factory opening (Factory #1 opened first; #2/#3 stay in `deferred_shortlist_offer_ids`).
- */
-export function prepare1688DetailVerificationHandoff({
-  rankingResult,
-  targetSpec,
-  openedDetailsByOfferId = {},
-  imageDetail = 'high',
-  reasoningEffort = 'xhigh',
-  maxOutputTokens = DEFAULT_TERRA_MAX_OUTPUT_TOKENS,
-} = {}) {
-  assertPlainObject(rankingResult, 'rankingResult');
-  if (rankingResult.candidate_eliminated !== false) {
-    throw new TypeError('Invalid 1688 rankingResult: candidate_eliminated must be false.');
-  }
-  if (!Array.isArray(rankingResult.shortlist_to_open)) {
-    throw new TypeError('rankingResult.shortlist_to_open must be an array.');
-  }
-  if (!['high', 'original'].includes(imageDetail)) {
-    throw new TypeError('prepare1688DetailVerificationHandoff requires imageDetail "high" or "original" for Terra HD spec inspection.');
-  }
-  if (targetSpec === null || targetSpec === undefined || (typeof targetSpec === 'string' && !targetSpec.trim())) {
-    throw new TypeError('targetSpec is required for 1688 Terra detail verification handoff.');
-  }
-  assertPlainObject(openedDetailsByOfferId, 'openedDetailsByOfferId');
-
-  const maxToOpen = BUSINESS_THRESHOLDS.max_1688_factories_to_check;
-  const cappedShortlist = rankingResult.shortlist_to_open.slice(0, maxToOpen);
-  const requests = [];
-  const deferredOfferIds = [];
-
-  for (const offer of cappedShortlist) {
-    const detail = Object.hasOwn(openedDetailsByOfferId, offer.offer_id)
-      ? openedDetailsByOfferId[offer.offer_id]
-      : null;
-    if (!detail) {
-      deferredOfferIds.push(offer.offer_id);
-      continue;
-    }
-    assertPlainObject(detail, `openedDetailsByOfferId[${offer.offer_id}]`);
-    const req = build1688VisionInspectRequest(
-      {
-        offer_id: offer.offer_id,
-        sku_label: detail.sku_label ?? offer.title ?? null,
-        target_spec: targetSpec,
-        listing_attributes: detail.listing_attributes ?? {
-          price_cny: offer.price_cny,
-          moq: offer.moq,
-          factory_badge: offer.factory_badge ?? null,
-          province: offer.province ?? null,
-        },
-        images: detail.images ?? detail.image_urls ?? [],
-      },
-      { imageDetail, reasoningEffort, maxOutputTokens },
-    );
-    requests.push({
-      offer_id: offer.offer_id,
-      factory_id: offer.factory_id ?? null,
-      rank_position: offer.rank_position ?? null,
-      rank_tier: offer.rank_tier ?? null,
-      price_cny: offer.price_cny ?? null,
-      moq: offer.moq ?? null,
-      request: req,
-    });
-  }
-
-  return {
-    candidate_eliminated: false,
-    product_status: 'retained_for_sourcing',
-    image_detail: imageDetail,
-    requests,
-    deferred_shortlist_offer_ids: deferredOfferIds,
   };
 }
 
@@ -4679,7 +4602,6 @@ export const WORKFLOW_RESPONSES_TASKS = deepFreeze({
   'main-purchase-entry': MainPurchaseEntrySelector,
   'reservoir-curator': ReservoirCurator,
   'discovery-wave-planner': DiscoveryWavePlanner,
-  'social-bridge': socialBridgeTask,
   'spec-matcher': specMatcherTask,
   'spec-matcher-pack': specMatcherPackTask,
   '1688-vision': visionInspectTask,
@@ -4702,6 +4624,14 @@ export const WORKFLOW_RESPONSES_TASKS = deepFreeze({
   },
 });
 
+// Keep original request identities and both schema versions available to local receipt readers.
+export const ARCHIVED_WORKFLOW_RESPONSES_TASKS = deepFreeze({ 'social-bridge': socialBridgeTask });
+
+export function workflowReceiptTask(task) {
+  if (Object.hasOwn(WORKFLOW_RESPONSES_TASKS, task)) return WORKFLOW_RESPONSES_TASKS[task];
+  return Object.hasOwn(ARCHIVED_WORKFLOW_RESPONSES_TASKS, task) ? ARCHIVED_WORKFLOW_RESPONSES_TASKS[task] : undefined;
+}
+
 export function buildWorkflowTaskRequest(taskName, itemInput, options = {}) {
   const entry = WORKFLOW_RESPONSES_TASKS[canonicalWorkflowTaskName(taskName)];
   if (!entry) {
@@ -4715,7 +4645,7 @@ export function buildWorkflowTaskRequest(taskName, itemInput, options = {}) {
 export function prepareWorkflowTaskRequest(taskName, rawInput, options) {
   const input = freezeWorkflowTaskContext(taskName, rawInput);
   const task = canonicalWorkflowTaskName(taskName);
-  const entry = WORKFLOW_RESPONSES_TASKS[task];
+  const entry = workflowReceiptTask(task);
   const archivedBuilders = Array.isArray(entry.archivedRequests) && entry.archivedRequests.length > 0
     ? entry.archivedRequests
     : (typeof entry.archivedRequest === 'function' ? [entry.archivedRequest] : []);
@@ -4731,7 +4661,7 @@ export function prepareWorkflowTaskRequest(taskName, rawInput, options) {
     task,
     input,
     archivedInput,
-    request: buildWorkflowTaskRequest(task, input, options),
+    request: entry.buildRequest(input, options),
     archivedRequests: archivedBuilders.map(fn => itemInput => fn(
       archivedInput ? archivedInput() : itemInput, options)),
   };
@@ -4739,7 +4669,7 @@ export function prepareWorkflowTaskRequest(taskName, rawInput, options) {
 
 export function upcastV1ToV2(taskName, v1Output, taskInput = null) {
   const canonicalTask = canonicalWorkflowTaskName(taskName);
-  const entry = canonicalTask ? WORKFLOW_RESPONSES_TASKS[canonicalTask] : null;
+  const entry = canonicalTask ? workflowReceiptTask(canonicalTask) : null;
   if (!entry) {
     throw new TypeError(
       `Unknown workflow task "${String(taskName)}"; supported tasks: ${Object.keys(WORKFLOW_RESPONSES_TASKS).join(', ')}.`,
@@ -4755,7 +4685,7 @@ export function upcastV1ToV2(taskName, v1Output, taskInput = null) {
 }
 
 export function parseWorkflowTaskResult(taskName, rawResponse, taskInput = null, options) {
-  const entry = WORKFLOW_RESPONSES_TASKS[canonicalWorkflowTaskName(taskName)];
+  const entry = workflowReceiptTask(canonicalWorkflowTaskName(taskName));
   if (!entry) {
     throw new TypeError(
       `Unknown workflow task "${String(taskName)}"; supported tasks: ${Object.keys(WORKFLOW_RESPONSES_TASKS).join(', ')}.`,

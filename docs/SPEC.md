@@ -70,7 +70,7 @@ Formal pre-ad margin models **steady-state profitable replenishment** (ocean slo
 - **Mandatory transparent disclosure:** Every card and 1688 cost-to-floor-price readout explicitly displays:
   > `"当前按 1688 裸货价算，未含国内到深圳运费（常规约占 0.5%～1.5%，超大超重抛货拿样下单前实询）"`
 - **Optional freight note:** If free shipping (`包邮`) or a normal domestic freight figure is visible on the page, store it strictly as advisory reference metadata without gating margin or pausing scoring.
-- **Calculator rename:** Rename user-facing `reverse-1688` descriptions to **"按 1688 成本算保底定价"** (1688 bare-goods cost -> minimum US selling price for 30% steady-state margin).
+- **Calculator rename:** Describe `solve-min-price` as **"按 1688 成本算保底定价"** (1688 bare-goods cost -> minimum US selling price for 30% steady-state margin).
 
 ### 3.3 1688 Multi-Factory Sourcing, `ui_readback`, `private_mold_reserved` & Two-Stage AI Vision Guardrails
 - **Factory-count boundary & pool routing:**

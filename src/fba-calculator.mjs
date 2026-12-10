@@ -678,7 +678,7 @@ export function saleableSetCoverageIssues(skuLines, expectedComponents) {
 /**
  * Unified single-factory complete-kit adjudication shared by sourcing storage (`src/store.mjs`),
  * cost/fee validation (`src/fba-calculator.mjs`, `src/economics.mjs`), standalone scoring
- * (`src/scoring.mjs`), Gate 1B (`src/preliminary-screen.mjs`), and HTML reports (`src/report.mjs`).
+ * (`src/scoring.mjs`), and HTML reports (`src/report.mjs`).
  *
  * Strictly permutation-invariant over `sku_lines[]` ordering, accepts both string and safe-integer
  * factory IDs, compares each identity field cleanly (preserving same-factory aliases and stripping

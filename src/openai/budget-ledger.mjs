@@ -59,12 +59,6 @@ export const OPENAI_BASELINE_MODES = Object.freeze([
   'verified_production',
 ]);
 
-const CLEANUP_STATUSES = Object.freeze([
-  'not_requested',
-  'pending_cleanup',
-  'deleted_verified_404',
-  'delete_failed',
-]);
 
 const MONTH_UTC_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
@@ -1474,29 +1468,6 @@ export class OpenAiBudgetLedger {
     };
   }
 
-  _hasVerifiedOriginalBytesForAttempt(existing) {
-    if (!existing || !existing.original_body_sha256) return false;
-    if (!this._hasTable('openai_private_payloads')) return false;
-    const rows = this.db.prepare(`
-      SELECT stage, raw_bytes, raw_sha256
-      FROM openai_private_payloads
-      WHERE attempt_id = ?
-    `).all(existing.attempt_id);
-    for (const r of rows) {
-      if (!r || r.raw_bytes === null || r.raw_bytes === undefined) continue;
-      const buf = Buffer.isBuffer(r.raw_bytes) ? r.raw_bytes : Buffer.from(r.raw_bytes);
-      const sha = sha256Hex(buf);
-      if (sha === r.raw_sha256 && sha === existing.original_body_sha256) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Explicit operator verification to bind `api_base_url` and `credential_fingerprint_sha256`
-   * onto a quarantined migrated legacy attempt (`P0-03`, `P0-18`).
-   */
   verifyLegacyAttemptConnectionBinding(attemptId, {
     accountScope = 'openai-default',
     apiBaseUrl,
@@ -2117,7 +2088,6 @@ export class OpenAiBudgetLedger {
     estimatedInputTokens = null,
     maxOutputTokens = null,
     maxWebSearchCalls = 0,
-    cleanupRequired = false,
     batchManifest = null,
     responseFormat = null,
     lockedLogicalIds = null,
@@ -2131,9 +2101,6 @@ export class OpenAiBudgetLedger {
     }
     if (typeof allowTestClockOverride !== 'boolean') {
       throw new OpenAiValidationError('allowTestClockOverride must be a boolean.');
-    }
-    if (typeof cleanupRequired !== 'boolean') {
-      throw new OpenAiValidationError('cleanupRequired must be a boolean.');
     }
     if ((isLiveTransport || !this.testMode) && allowTestClockOverride) {
       throw new OpenAiPolicyError(
@@ -2154,9 +2121,6 @@ export class OpenAiBudgetLedger {
       throw new OpenAiValidationError('backgroundMode must be a boolean.');
     }
     const cleanStoreMode = storeMode === 0 || storeMode === false ? 0 : 1;
-    if (cleanStoreMode === 0 && cleanupRequired) {
-      throw new OpenAiValidationError('cleanupRequired cannot be true when storeMode is 0 (store: false).');
-    }
 
     const scope = assertSafeOpenAiAccountScope(accountScope);
     const cleanApiBaseUrl = assertSafeApiBaseUrl(apiBaseUrl);
@@ -2417,8 +2381,8 @@ export class OpenAiBudgetLedger {
         estIn,
         maxOut,
         maxSearch,
-        cleanupRequired ? 1 : 0,
-        cleanupRequired ? 'pending_cleanup' : 'not_requested',
+        0,
+        'not_requested',
         manifestJson,
         responseFormatJson,
         now,
@@ -2853,147 +2817,6 @@ export class OpenAiBudgetLedger {
     return updatedRow;
   }
 
-  /**
-   * Atomically establish a durable cleanup obligation & fence BEFORE issuing a public
-   * `DELETE /v1/responses/{id}` (`P0-05`, `P0-03`, `P0-18`, `P0-24`).
-   */
-  beginBoundResponseCleanup(attemptId, {
-    accountScope = 'openai-default',
-    providerResponseId,
-    apiBaseUrl = null,
-    origin = null,
-    credentialFingerprintSha256 = null,
-  }) {
-    this._assertWritable();
-    this._assertNoOuterTransaction('beginBoundResponseCleanup');
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    if (typeof providerResponseId !== 'string' || !providerResponseId.trim()) {
-      throw new OpenAiValidationError('providerResponseId must be a nonempty string.');
-    }
-    const cleanRespId = providerResponseId.trim();
-    assertSafeStoredValue(cleanRespId, 'providerResponseId');
-    const cleanApiBaseUrl = assertSafeApiBaseUrl(apiBaseUrl);
-    const cleanOrigin = assertSafeOrigin(origin ?? (cleanApiBaseUrl ? new URL(cleanApiBaseUrl).origin : null));
-    const cleanFp = credentialFingerprintSha256
-      ? assertSha256Hex(credentialFingerprintSha256, 'credentialFingerprintSha256')
-      : null;
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const existing = this.getAttemptById(attemptId, { accountScope: scope });
-      if (!existing) {
-        throw new OpenAiBudgetError(`Bound attempt "${attemptId}" not found for deleteResponse.`, {
-          code: 'ATTEMPT_NOT_FOUND',
-        });
-      }
-      if (existing.endpoint !== '/v1/responses') {
-        throw new OpenAiValidationError('deleteResponse is only valid for /v1/responses attempts.');
-      }
-      if (existing.store_mode === 0) {
-        throw new OpenAiPolicyError(
-          `Attempt "${existing.attempt_id}" was created with store: false and cannot undergo remote deletion.`,
-          { code: 'DELETE_UNSTORED_RESPONSE_FORBIDDEN' },
-        );
-      }
-      if (existing.provider_response_id !== cleanRespId) {
-        throw new OpenAiBudgetError(
-          `deleteResponse responseId "${cleanRespId}" does not match bound attempt provider_response_id "${String(existing.provider_response_id)}".`,
-          { code: 'PROVIDER_RESPONSE_ID_IMMUTABLE' },
-        );
-      }
-      // P0-03 & P0-18: Quarantine legacy/migrated attempts missing connection bindings until verified!
-      if (!existing.origin || !existing.api_base_url || !existing.credential_fingerprint_sha256) {
-        throw new OpenAiPolicyError(
-          `Attempt "${existing.attempt_id}" lacks bound origin, api_base_url, or credential_fingerprint_sha256; run verifyLegacyAttemptConnectionBinding before remote DELETE.`,
-          { code: 'LEGACY_UNBOUND_CONNECTION_QUARANTINED' },
-        );
-      }
-      if (!cleanOrigin || existing.origin !== cleanOrigin) {
-        throw new OpenAiPolicyError(
-          `Bound attempt "${existing.attempt_id}" was admitted for origin "${existing.origin}", not "${String(cleanOrigin)}".`,
-          { code: 'ORIGIN_MISMATCH_ON_RECOVERY' },
-        );
-      }
-      if (!cleanApiBaseUrl || existing.api_base_url !== cleanApiBaseUrl) {
-        throw new OpenAiPolicyError(
-          `Bound attempt "${existing.attempt_id}" was admitted for api_base_url "${existing.api_base_url}", not "${String(cleanApiBaseUrl)}".`,
-          { code: 'API_BASE_URL_MISMATCH_ON_RECOVERY' },
-        );
-      }
-      if (!cleanFp || existing.credential_fingerprint_sha256 !== cleanFp) {
-        throw new OpenAiPolicyError(
-          `Bound attempt "${existing.attempt_id}" is bound to a different API credential fingerprint; cross-credential cleanup is forbidden.`,
-          { code: 'CREDENTIAL_MISMATCH_ON_RECOVERY' },
-        );
-      }
-      if (
-        existing.raw_receipt_json === null ||
-        existing.raw_receipt_sha256 === null ||
-        (existing.usage_cost_micros === null && existing.posted_billed_cents === null && !existing.confirmed_zero_charge) ||
-        (!existing.terminal_outcome_status &&
-          existing.status !== 'completed' &&
-          existing.status !== 'failed_known' &&
-          existing.posted_billed_cents === null &&
-          !existing.confirmed_zero_charge)
-      ) {
-        throw new OpenAiPolicyError(
-          `Refusing DELETE /v1/responses/${cleanRespId} before receipt and usage are persisted on attempt "${existing.attempt_id}".`,
-          { code: 'DELETE_BEFORE_PERSIST_FORBIDDEN' },
-        );
-      }
-      // P0-24: Require verified original raw payload bytes matching original_body_sha256 before remote DELETE!
-      if (!this._hasVerifiedOriginalBytesForAttempt(existing)) {
-        throw new OpenAiPolicyError(
-          `Refusing DELETE /v1/responses/${cleanRespId} on attempt "${existing.attempt_id}": verified original raw payload bytes matching original_body_sha256 are not persisted locally.`,
-          { code: 'DELETE_WITHOUT_VERIFIED_ORIGINAL_BYTES_FORBIDDEN' },
-        );
-      }
-
-      if (
-        existing.cleanup_status === 'deleted_verified_404' &&
-        (existing.status === 'completed' || existing.status === 'failed_known')
-      ) {
-        return {
-          alreadyCleanedUp: true,
-          attempt: existing,
-        };
-      }
-
-      if (existing.background_mode && existing.delete_ack_at && existing.delete_ack_receipt_json) {
-        return { alreadyCleanedUp: false, readbackOnly: true, attempt: existing };
-      }
-      if (existing.background_mode && existing.background_delete_dispatched_at) {
-        throw new OpenAiBudgetError(
-          'A background DELETE was already claimed without a verified acknowledgment. Preserve the receipt and reconcile the existing cleanup.',
-          { code: 'BACKGROUND_DELETE_OUTCOME_UNKNOWN' },
-        );
-      }
-
-      const preservedTerminal = existing.terminal_outcome_status ?? (
-        ['completed', 'failed_known'].includes(existing.status) ? existing.status : null
-      );
-
-      this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET cleanup_required = 1,
-            cleanup_status = CASE WHEN cleanup_status = 'deleted_verified_404' THEN cleanup_status ELSE 'pending_cleanup' END,
-            terminal_outcome_status = ?,
-            background_delete_dispatched_at = CASE WHEN background_mode = 1 THEN ? ELSE NULL END,
-            updated_at = ?
-        WHERE attempt_id = ?
-      `).run(preservedTerminal, now, now, existing.attempt_id);
-
-      return {
-        alreadyCleanedUp: false,
-        attempt: this.getAttemptById(existing.attempt_id),
-      };
-    });
-  }
-
-  /**
-   * Persist terminal receipt and transition an `in_progress` or `pending_recovery`
-   * attempt to `completed`, `rejected`, `failed_known`, or `pending_recovery`.
-   */
   recordTerminalOutcome(attemptIdOrLogicalId, {
     status,
     contentStatus = null,
@@ -3005,7 +2828,6 @@ export class OpenAiBudgetLedger {
     providerResponseId = null,
     providerModel = null,
     httpStatus = null,
-    cleanupStatus = undefined,
     rawReceipt = null,
     rawReceiptSha256 = null,
     originalBodySha256 = null,
@@ -3024,9 +2846,6 @@ export class OpenAiBudgetLedger {
     }
     if (contentStatus !== null && !OPENAI_CONTENT_STATUSES.includes(contentStatus)) {
       throw new OpenAiValidationError(`Invalid contentStatus "${contentStatus}".`);
-    }
-    if (cleanupStatus !== undefined && cleanupStatus !== null && !CLEANUP_STATUSES.includes(cleanupStatus)) {
-      throw new OpenAiValidationError(`Invalid cleanupStatus "${cleanupStatus}".`);
     }
     if (usageCostMicros !== null && usageCostMicros !== undefined) {
       assertNonNegInt(usageCostMicros, 'usageCostMicros');
@@ -3116,7 +2935,6 @@ export class OpenAiBudgetLedger {
       if (
         existing.status === 'completed' &&
         status === 'completed' &&
-        !existing.cleanup_required &&
         (cleanRespId === null || existing.provider_response_id === cleanRespId) &&
         existing.usage_cost_micros === usageCostMicros
       ) {
@@ -3258,33 +3076,8 @@ export class OpenAiBudgetLedger {
         }
       }
 
-      const alreadyVerified404 = existing.cleanup_status === 'deleted_verified_404';
-      const effectiveCleanupReq = existing.cleanup_required === true ||
-        cleanupStatus === 'pending_cleanup' ||
-        cleanupStatus === 'delete_failed';
-
-      if (cleanupStatus === 'deleted_verified_404' && !alreadyVerified404) {
-        throw new OpenAiBudgetError(
-          `Cannot set cleanup_status="deleted_verified_404" via recordTerminalOutcome on "${existing.attempt_id}"; use recordCleanupVerified404 with a verified GET 404 transportReceipt.`,
-          { code: 'CLEANUP_DELETE_ACK_REQUIRED' },
-        );
-      }
-
-      let persistedStatus = status;
-      // Monotonic deleted_verified_404 — never regress cleanup_status away from deleted_verified_404;
-      // remote DELETE cleanup status is tracked advisory-only without demoting terminal status or locking the account.
-      let persistedCleanupStatus = alreadyVerified404
-        ? 'deleted_verified_404'
-        : (cleanupStatus !== undefined
-          ? cleanupStatus
-          : (existing.cleanup_status ?? (effectiveCleanupReq ? 'pending_cleanup' : 'not_requested')));
-      let nextTerminalOutcomeStatus = existing.terminal_outcome_status ?? (
-        (status === 'completed' || status === 'failed_known') ? status : null
-      );
-      if (effectiveCleanupReq && !alreadyVerified404 && (!persistedCleanupStatus || persistedCleanupStatus === 'not_requested')) {
-        persistedCleanupStatus = 'pending_cleanup';
-      }
-
+      const nextTerminalOutcomeStatus = existing.terminal_outcome_status ??
+        (['completed', 'failed_known'].includes(status) ? status : null);
       let nextManifestJson = existing.batch_manifest_json ?? null;
       if (cleanAcceptedOutputSha || cleanAcceptedOutputFileId) {
         const prevManifest = existing.batch_manifest && typeof existing.batch_manifest === 'object'
@@ -3331,7 +3124,7 @@ export class OpenAiBudgetLedger {
         nextHistoryJson = canonicalJson(priorHistory);
       }
 
-      const isTerminal = persistedStatus !== 'pending_recovery' && persistedStatus !== 'in_progress';
+      const isTerminal = status !== 'pending_recovery' && status !== 'in_progress';
       const nextConfirmedZero = (confirmedZeroCharge === true && isTerminal)
         ? 1
         : (existing.confirmed_zero_charge ? 1 : 0);
@@ -3348,8 +3141,6 @@ export class OpenAiBudgetLedger {
             provider_response_id = COALESCE(?, provider_response_id),
             provider_model = COALESCE(?, provider_model),
             http_status = COALESCE(?, http_status),
-            cleanup_required = ?,
-            cleanup_status = COALESCE(?, cleanup_status),
             terminal_outcome_status = ?,
             batch_manifest_json = COALESCE(?, batch_manifest_json),
             raw_receipt_json = COALESCE(?, raw_receipt_json),
@@ -3363,7 +3154,7 @@ export class OpenAiBudgetLedger {
             finished_at = CASE WHEN ? = 1 THEN COALESCE(finished_at, ?) ELSE finished_at END
         WHERE attempt_id = ?
       `).run(
-        persistedStatus,
+        status,
         contentStatus,
         candidateUsageMicros,
         mergedProvMicros,
@@ -3373,8 +3164,6 @@ export class OpenAiBudgetLedger {
         cleanRespId,
         cleanProvModel,
         safeHttpStatus,
-        effectiveCleanupReq ? 1 : 0,
-        persistedCleanupStatus,
         nextTerminalOutcomeStatus,
         nextManifestJson,
         receiptJson,
@@ -3399,7 +3188,6 @@ export class OpenAiBudgetLedger {
     contentStatus = null,
     providerResponseId = null,
     httpStatus = null,
-    cleanupStatus = undefined,
     provisionalUsageCostMicros = null,
     provisionalUsage = null,
     usageCostMicros = null,
@@ -3421,270 +3209,12 @@ export class OpenAiBudgetLedger {
       confirmedZeroCharge: false,
       providerResponseId,
       httpStatus,
-      cleanupStatus,
       rawReceipt,
       rawReceiptSha256,
       originalBodySha256,
       rawBodyText,
       rawBodySha256,
       diagnosticReason: reason,
-    });
-  }
-
-  _validateCleanupTransportReceipt(existing, transportReceipt, expectedMethod, allowedStatuses) {
-    if (!transportReceipt || typeof transportReceipt !== 'object' || Array.isArray(transportReceipt)) {
-      throw new OpenAiPolicyError(
-        `Cleanup verification on attempt "${existing.attempt_id}" requires an observed HTTP ${expectedMethod} transportReceipt.`,
-        { code: 'CLEANUP_TRANSPORT_RECEIPT_REQUIRED' },
-      );
-    }
-    const method = typeof transportReceipt.method === 'string' ? transportReceipt.method.toUpperCase() : '';
-    const status = transportReceipt.httpStatus;
-    if (method !== expectedMethod || !allowedStatuses.includes(status)) {
-      throw new OpenAiPolicyError(
-        `Cleanup transportReceipt for "${existing.attempt_id}" must carry method="${expectedMethod}" and status in [${allowedStatuses.join(', ')}].`,
-        { code: 'CLEANUP_TRANSPORT_RECEIPT_INVALID' },
-      );
-    }
-    const receiptBaseUrl = assertSafeApiBaseUrl(transportReceipt.apiBaseUrl);
-    if (!receiptBaseUrl || (existing.api_base_url && receiptBaseUrl !== existing.api_base_url)) {
-      throw new OpenAiPolicyError(
-        `Cleanup transportReceipt apiBaseUrl mismatch on attempt "${existing.attempt_id}".`,
-        { code: 'API_BASE_URL_MISMATCH_ON_RECOVERY' },
-      );
-    }
-    const receiptFp = transportReceipt.credentialFingerprintSha256
-      ? assertSha256Hex(transportReceipt.credentialFingerprintSha256, 'transportReceipt.credentialFingerprintSha256')
-      : null;
-    if (existing.credential_fingerprint_sha256 && receiptFp !== existing.credential_fingerprint_sha256) {
-      throw new OpenAiPolicyError(
-        `Cleanup transportReceipt credentialFingerprintSha256 mismatch on attempt "${existing.attempt_id}".`,
-        { code: 'CREDENTIAL_MISMATCH_ON_RECOVERY' },
-      );
-    }
-    const bodySha = assertSha256Hex(transportReceipt.bodySha256, 'transportReceipt.bodySha256');
-    const observedAt = typeof transportReceipt.observedAt === 'string' && transportReceipt.observedAt.trim()
-      ? transportReceipt.observedAt.trim()
-      : null;
-    if (!observedAt || !Number.isFinite(Date.parse(observedAt))) {
-      throw new OpenAiPolicyError(
-        `Cleanup transportReceipt observedAt must be a valid ISO timestamp.`,
-        { code: 'CLEANUP_TRANSPORT_RECEIPT_INVALID' },
-      );
-    }
-    if (expectedMethod === 'DELETE' && transportReceipt.deletedConfirmed !== true) {
-      throw new OpenAiPolicyError(
-        `DELETE transportReceipt on "${existing.attempt_id}" must confirm deletedConfirmed: true.`,
-        { code: 'CLEANUP_TRANSPORT_RECEIPT_INVALID' },
-      );
-    }
-    const normalized = {
-      method,
-      http_status: status,
-      api_base_url: receiptBaseUrl,
-      credential_fingerprint_sha256: receiptFp,
-      body_sha256: bodySha,
-      observed_at: observedAt,
-      ...(expectedMethod === 'DELETE' ? { deleted_confirmed: true } : {}),
-    };
-    assertSafeStoredValue(normalized, 'cleanupTransportReceipt');
-    return normalized;
-  }
-
-  recordDeleteAcknowledged(attemptId, {
-    providerResponseId = null,
-    transportReceipt = null,
-  } = {}) {
-    this._assertWritable();
-    if (typeof providerResponseId !== 'string' || !providerResponseId.trim()) {
-      throw new OpenAiValidationError('recordDeleteAcknowledged requires a nonempty providerResponseId.');
-    }
-    const cleanRespId = providerResponseId.trim();
-    assertSafeStoredValue(cleanRespId, 'providerResponseId');
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const existing = this.getAttemptById(attemptId);
-      if (!existing) {
-        throw new OpenAiBudgetError(`OpenAI request attempt "${attemptId}" not found.`, {
-          code: 'ATTEMPT_NOT_FOUND',
-        });
-      }
-      if (!existing.provider_response_id || existing.provider_response_id !== cleanRespId) {
-        throw new OpenAiBudgetError(
-          `recordDeleteAcknowledged providerResponseId "${cleanRespId}" does not match bound attempt provider_response_id "${String(existing.provider_response_id)}".`,
-          { code: 'PROVIDER_RESPONSE_ID_IMMUTABLE' },
-        );
-      }
-      if (!existing.origin || !existing.api_base_url || !existing.credential_fingerprint_sha256) {
-        throw new OpenAiPolicyError(
-          `Attempt "${existing.attempt_id}" lacks verified connection binding; run verifyLegacyAttemptConnectionBinding before acknowledging remote DELETE.`,
-          { code: 'LEGACY_UNBOUND_CONNECTION_QUARANTINED' },
-        );
-      }
-      if (
-        existing.raw_receipt_json === null ||
-        existing.raw_receipt_sha256 === null ||
-        (existing.usage_cost_micros === null && existing.posted_billed_cents === null && !existing.confirmed_zero_charge) ||
-        (!existing.terminal_outcome_status && existing.status !== 'completed' && existing.status !== 'failed_known')
-      ) {
-        throw new OpenAiPolicyError(
-          `Cannot acknowledge DELETE on attempt "${existing.attempt_id}" before persisting receipt and terminal outcome.`,
-          { code: 'DELETE_BEFORE_PERSIST_FORBIDDEN' },
-        );
-      }
-      if (!this._hasVerifiedOriginalBytesForAttempt(existing)) {
-        throw new OpenAiPolicyError(
-          `Cannot acknowledge DELETE on attempt "${existing.attempt_id}" without verified original raw payload bytes.`,
-          { code: 'DELETE_WITHOUT_VERIFIED_ORIGINAL_BYTES_FORBIDDEN' },
-        );
-      }
-      const verifiedReceipt = this._validateCleanupTransportReceipt(existing, transportReceipt, 'DELETE', [200, 204]);
-
-      const preservedTerminal = existing.terminal_outcome_status ?? (
-        ['completed', 'failed_known'].includes(existing.status) ? existing.status : null
-      );
-
-      this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET cleanup_required = 1,
-            delete_ack_at = COALESCE(delete_ack_at, ?),
-            delete_ack_receipt_json = COALESCE(delete_ack_receipt_json, ?),
-            terminal_outcome_status = COALESCE(terminal_outcome_status, ?),
-            cleanup_status = CASE WHEN cleanup_status = 'deleted_verified_404' THEN cleanup_status ELSE 'pending_cleanup' END,
-            updated_at = ?
-        WHERE attempt_id = ?
-      `).run(now, canonicalJson(verifiedReceipt), preservedTerminal, now, existing.attempt_id);
-
-      return this.getAttemptById(existing.attempt_id);
-    });
-  }
-
-  recordCleanupVerified404(attemptId, {
-    providerResponseId = null,
-    transportReceipt = null,
-  } = {}) {
-    this._assertWritable();
-    if (typeof providerResponseId !== 'string' || !providerResponseId.trim()) {
-      throw new OpenAiValidationError('recordCleanupVerified404 requires a nonempty providerResponseId.');
-    }
-    const cleanRespId = providerResponseId.trim();
-    assertSafeStoredValue(cleanRespId, 'providerResponseId');
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const existing = this.getAttemptById(attemptId);
-      if (!existing) {
-        throw new OpenAiBudgetError(`OpenAI request attempt "${attemptId}" not found.`, {
-          code: 'ATTEMPT_NOT_FOUND',
-        });
-      }
-      if (!existing.provider_response_id || existing.provider_response_id !== cleanRespId) {
-        throw new OpenAiBudgetError(
-          `recordCleanupVerified404 providerResponseId "${cleanRespId}" does not match bound attempt provider_response_id "${String(existing.provider_response_id)}".`,
-          { code: 'PROVIDER_RESPONSE_ID_IMMUTABLE' },
-        );
-      }
-      if (!existing.origin || !existing.api_base_url || !existing.credential_fingerprint_sha256) {
-        throw new OpenAiPolicyError(
-          `Attempt "${existing.attempt_id}" lacks verified connection binding; run verifyLegacyAttemptConnectionBinding before finalizing 404 cleanup.`,
-          { code: 'LEGACY_UNBOUND_CONNECTION_QUARANTINED' },
-        );
-      }
-      if (!existing.delete_ack_at || !existing.delete_ack_receipt_json) {
-        throw new OpenAiBudgetError(
-          `Cannot verify 404 cleanup on attempt "${existing.attempt_id}" without a prior persisted DELETE 200 transport receipt.`,
-          { code: 'CLEANUP_DELETE_ACK_REQUIRED' },
-        );
-      }
-      if (!this._hasVerifiedOriginalBytesForAttempt(existing)) {
-        throw new OpenAiPolicyError(
-          `Cannot finalize 404 cleanup on attempt "${existing.attempt_id}" without verified original raw payload bytes.`,
-          { code: 'DELETE_WITHOUT_VERIFIED_ORIGINAL_BYTES_FORBIDDEN' },
-        );
-      }
-      if (
-        existing.raw_receipt_json === null ||
-        (existing.usage_cost_micros === null && existing.posted_billed_cents === null && !existing.confirmed_zero_charge)
-      ) {
-        throw new OpenAiBudgetError(
-          `Cannot finalize cleanup on attempt "${existing.attempt_id}" without persisted receipt and usage_cost_micros.`,
-          { code: 'MISSING_COMPLETED_RECEIPT' },
-        );
-      }
-      const verified404Receipt = this._validateCleanupTransportReceipt(existing, transportReceipt, 'GET', [404]);
-      const finalStatus = existing.terminal_outcome_status ?? (
-        ['completed', 'failed_known'].includes(existing.status) ? existing.status : null
-      );
-      if (!finalStatus) {
-        throw new OpenAiBudgetError(
-          `Attempt "${existing.attempt_id}" has no persisted terminal_outcome_status to finalize after 404 readback.`,
-          { code: 'INVALID_STATE_TRANSITION' },
-        );
-      }
-
-      this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET status = ?,
-            cleanup_status = 'deleted_verified_404',
-            cleanup_404_receipt_json = COALESCE(cleanup_404_receipt_json, ?),
-            updated_at = ?,
-            finished_at = COALESCE(finished_at, ?)
-        WHERE attempt_id = ?
-      `).run(finalStatus, canonicalJson(verified404Receipt), now, now, existing.attempt_id);
-
-      return this.getAttemptById(existing.attempt_id);
-    });
-  }
-
-  updateCleanupStatus(attemptIdOrLogicalId, { cleanupStatus, diagnosticReason = null } = {}) {
-    this._assertWritable();
-    if (!CLEANUP_STATUSES.includes(cleanupStatus)) {
-      throw new OpenAiValidationError(`Invalid cleanupStatus "${cleanupStatus}".`);
-    }
-    if (cleanupStatus === 'deleted_verified_404') {
-      throw new OpenAiPolicyError(
-        'Cannot set cleanup_status="deleted_verified_404" via updateCleanupStatus; use recordCleanupVerified404 with a verified GET 404 transportReceipt.',
-        { code: 'CLEANUP_TRANSPORT_RECEIPT_REQUIRED' },
-      );
-    }
-    const cleanReason = sanitizeSafeNote(diagnosticReason, 'diagnosticReason');
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const existing = this.getAttempt(attemptIdOrLogicalId);
-      if (!existing) {
-        throw new OpenAiBudgetError(`OpenAI request attempt "${attemptIdOrLogicalId}" not found.`, {
-          code: 'ATTEMPT_NOT_FOUND',
-        });
-      }
-      // P0-05: Monotonic deleted_verified_404 — never overwrite verified deletion with delete_failed/pending_cleanup!
-      if (existing.cleanup_status === 'deleted_verified_404') {
-        return existing;
-      }
-      const isFailureOrPending = cleanupStatus === 'delete_failed' || cleanupStatus === 'pending_cleanup';
-      const preservedTerminal = existing.terminal_outcome_status ?? (
-        isFailureOrPending && ['completed', 'failed_known'].includes(existing.status)
-          ? existing.status
-          : null
-      );
-      this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET cleanup_required = CASE WHEN ? = 1 THEN 1 ELSE cleanup_required END,
-            cleanup_status = ?,
-            terminal_outcome_status = COALESCE(terminal_outcome_status, ?),
-            diagnostic_reason = COALESCE(?, diagnostic_reason),
-            updated_at = ?
-        WHERE attempt_id = ?
-      `).run(
-        isFailureOrPending ? 1 : 0,
-        cleanupStatus,
-        preservedTerminal,
-        cleanReason,
-        now,
-        existing.attempt_id,
-      );
-      return this.getAttemptById(existing.attempt_id);
     });
   }
 
@@ -3901,49 +3431,6 @@ export class OpenAiBudgetLedger {
         }
       }
 
-      let nextCleanupReq = existing.cleanup_required ? 1 : 0;
-      let nextCleanupStatus = existing.cleanup_status;
-      let nextConfirmedNotCreated = existing.confirmed_not_created_remotely ? 1 : 0;
-      if (
-        nextCleanupReq === 1 &&
-        nextCleanupStatus !== 'deleted_verified_404' &&
-        targetStatus !== 'pending_recovery'
-      ) {
-        // P0-04 & P0-05: Require explicit confirmedNotCreatedRemotely: true (not confirmedZeroCharge alone!)
-        // AND zero remote response evidence before clearing a cleanup_required hold!
-        const neverCreatedRemoteObject =
-          confirmedZeroCharge &&
-          confirmedNotCreatedRemotely &&
-          !existing.provider_response_id &&
-          cleanRespId === undefined &&
-          existing.raw_receipt_json === null &&
-          existing.terminal_outcome_status === null &&
-          existing.delete_ack_at === null &&
-          minObservedUsageFloor === 0 &&
-          targetStatus === 'failed_known';
-        if (neverCreatedRemoteObject) {
-          nextCleanupReq = 0;
-          nextCleanupStatus = 'not_requested';
-          nextConfirmedNotCreated = 1;
-        } else if (
-          existing.raw_receipt_json !== null &&
-          (hasStrictlyPositiveVerifiedCharge ||
-            (targetStatus === 'failed_known' && confirmedZeroCharge))
-        ) {
-          // Allow accounting terminal state to settle independently when charge evidence and local receipt
-          // are persisted, keeping remote cleanup tracked explicitly as pending_cleanup without deadlocking.
-          nextCleanupReq = 1;
-          nextCleanupStatus = (nextCleanupStatus && nextCleanupStatus !== 'not_requested')
-            ? nextCleanupStatus
-            : 'pending_cleanup';
-        } else {
-          throw new OpenAiBudgetError(
-            `Attempt "${existing.attempt_id}" requires remote cleanup verification via bound DELETE 200 + GET 404 readback (or confirmedZeroCharge: true + confirmedNotCreatedRemotely: true when never created remotely) before settling to "${targetStatus}".`,
-            { code: 'CLEANUP_NOT_VERIFIED' },
-          );
-        }
-      }
-
       const nextUsageMicros = usageCostMicros !== undefined
         ? usageCostMicros
         : (confirmedZeroCharge && targetStatus !== 'pending_recovery' && existing.usage_cost_micros === null && minObservedUsageFloor === 0
@@ -3966,8 +3453,6 @@ export class OpenAiBudgetLedger {
             confirmed_zero_charge = ?,
             confirmed_not_created_remotely = ?,
             provider_response_id = ?,
-            cleanup_required = ?,
-            cleanup_status = ?,
             reconciliation_note = ?,
             updated_at = ?,
             finished_at = CASE WHEN ? = 1 THEN COALESCE(finished_at, ?) ELSE finished_at END
@@ -3977,10 +3462,8 @@ export class OpenAiBudgetLedger {
         nextUsageMicros,
         nextPostedCents,
         nextConfirmedZero,
-        nextConfirmedNotCreated,
+        confirmedNotCreatedRemotely || existing.confirmed_not_created_remotely ? 1 : 0,
         nextRespId,
-        nextCleanupReq,
-        nextCleanupStatus,
         cleanNote,
         now,
         isTerminal ? 1 : 0,

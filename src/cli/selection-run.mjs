@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openOpenAiBudgetLedger } from '../openai/budget-ledger.mjs';
@@ -108,9 +107,8 @@ export async function withSelectionWorkflowHooks(values, { store, dbPath, assert
   const offline = values.offline || values['dry-run'];
   const wantPaidWorkflow = !offline && Boolean(values.enable);
   const wantGate4 = !offline && Boolean(values.gate4 || values.enable);
-  const defaultCacheKey = resolve('.local/secrets/openai-credentials.json');
-  const credentialFile = values['credential-file'] ?? (!wantPaidWorkflow && existsSync(defaultCacheKey) ? defaultCacheKey : null);
-  const readCache = credentialFile && store._hasTable('openai_request_ledger') &&
+  const credentialFile = values['credential-file'];
+  const readCache = store._hasTable('openai_request_ledger') &&
     store.db.prepare('SELECT 1 FROM openai_request_ledger LIMIT 1').get();
   if (!wantPaidWorkflow && !wantGate4 && !readCache) return execute(testHooks?.openaiHooks);
   const gate4Hook = wantGate4
@@ -121,13 +119,13 @@ export async function withSelectionWorkflowHooks(values, { store, dbPath, assert
     return execute({ ...(testHooks?.openaiHooks ?? {}), gate4: gate4Hook });
   }
   if (wantPaidWorkflow) assertLiveBudgetPath(dbPath, testHooks);
-  if (!credentialFile) throw new Error('启用付费工作流需要 --credential-file。');
+  if (wantPaidWorkflow && !credentialFile) throw new Error('启用付费工作流需要 --credential-file。');
   const { OpenAiClient } = await import('../openai/client.mjs');
   const ledger = openOpenAiBudgetLedger(store, { ...testHooks?.testLedgerOptions, readOnly: !wantPaidWorkflow });
   try {
-    const client = new OpenAiClient({ ...testHooks?.openAiClientOptions, ledger, credentialFile: resolve(credentialFile) });
+    const client = new OpenAiClient({ ...testHooks?.openAiClientOptions, ledger, ...(credentialFile ? { credentialFile: resolve(credentialFile) } : {}) });
     const policy = {
-      accountScope: values['account-scope'],
+      accountScope: values['account-scope'], cacheOnly: !wantPaidWorkflow,
       ...(values.background === false ? { background: false } : {}),
     };
     return await execute({ workflow: { enabled: wantPaidWorkflow, client, policy },

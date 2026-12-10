@@ -3,7 +3,7 @@ import { DEFAULT_CODEX_MODEL, runCodexEvidenceReview } from './openai/codex-runn
 import { freezeEvidenceReviewPacket } from './openai/evidence-review.mjs';
 import { readFileSync } from 'node:fs';
 import { designPatentIds, designPatentScope } from './design-patent-scope.mjs';
-import { buildCardReviewPacket, cardEconomicsSha256 } from './card-review-packet.mjs';
+import { buildCardReviewPacket, matchesReviewedEconomics } from './card-review-packet.mjs';
 import { bindPatentDrawingManifest, fetchPublicUsDesignPatentDrawings } from './openai/patent-visual-compare.mjs';
 import { normalizeReturnCauseInput, resolveFactoryInquiryEligibility, resolvePackageCompressionTriggered } from './openai/stage5-return-inquiry.mjs';
 import { CARD_RUBRIC_ITEMS, freezeWorkflowTaskContext, prepareWorkflowTaskRequest } from './openai/workflow-tasks.mjs';
@@ -855,7 +855,7 @@ export function applyCardReview(candidate, receipt, packet, attachmentDigests, o
   for (const asin of primaryPricingAsins(candidate)) {
     if (!reviewedKeys.has(asin)) throw new Error('Gate-4 终审未覆盖当前定价对标 ASIN ' + asin);
   }
-  if (!packet.economics_sha256 || packet.economics_sha256 !== cardEconomicsSha256(candidate)) {
+  if (!matchesReviewedEconomics(candidate, packet.economics_sha256, options)) {
     throw Object.assign(new Error('Gate-4 终审回执与当前报价、成本及毛利场景不符，需按当前原件复核。'), { code: 'STALE_ECONOMICS_REVIEW' });
   }
   candidate.evidence_review = checked;
