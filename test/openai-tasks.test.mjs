@@ -95,6 +95,38 @@ const SYNTH_WEBP_BYTES = Buffer.concat([
 
 const withTempDirAsync = fn => _withTempDirAsync('openai-tasks-test-', fn);
 
+test('functional price comparables and confirmed review manipulation survive the provider contracts and retain old request IDs', () => {
+  const asin = 'B000000001';
+  const base = { form_id: 'upgrade', buyer_task: 'Hold paper', target_spec: { grade: 'walnut' } };
+  const listing = { asin, title: 'open holder' };
+  const single = { ...base, scope: 'test', peer_listing: listing, evidence_refs: ['search'] };
+  const pack = { ...base, peers: [{ scope: 'test', asin, peer_listing: listing, evidence_refs: ['search'], image_indices: [0, 1] }],
+    images: [SYNTH_PNG_DATA_URI, SYNTH_PNG_DATA_URI] };
+  const market = { ...base, peers: [{ asin, observed_price_usd: 39 }] };
+  const verdict = { verdict: 'functional_comparable', comparable_for_q31: false, comparable_for_price: true,
+    scope: 'test', buyer_task: base.buyer_task, reason: 'Same task and material grade', evidence_refs: ['search'] };
+  const match = parseSpecMatcherResult({ schema_version: 1, contract: 'SpecMatcher', ...verdict }, single);
+  assert.equal(match.comparable_for_price, true);
+  const packed = parseWorkflowTaskResult('spec-matcher-pack', { schema_version: 1, contract: 'SpecMatcherPack',
+    matches: [{ asin, ...verdict }] }, pack);
+  assert.equal(packed.matches[0].comparable_for_price, true);
+  const observation = { schema_version: 1, contract: 'MarketObservationJudge', form_id: base.form_id,
+    market_summary_zh: '已复核评论变动', peer_observations: [{ asin, mandatory_facts: {
+      keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: null },
+      qualitative_judgment: { bucket: 'review_anomaly_watch', include_in_primary_band: false, keep_in_observation_bar: true,
+        confirmed_abnormal_review_manipulation: true, reason_zh: '已核实新品短期内集中出现大量高星评分' } }] };
+  assert.equal(parseMarketObservationResult(observation, market).peer_observations[0].qualitative_judgment.confirmed_abnormal_review_manipulation, true);
+  for (const [task, input, signedDigest] of [
+    ['spec-matcher', single, '7648322f63c581519eeefaaf620132c9757f35c3ba613335c17125022d54bf8f'],
+    ['spec-matcher-pack', pack, 'f4ca000a748500edaf9f920239158d78a4da04e3dd0cf2d621b81603d0a0fae5'],
+    ['market-observation', market, '08bd13793a911c8f29e446dd9c31d0dd2642ab823f947e8cfa60630a5deae6e9'],
+  ]) {
+    const prepared = prepareWorkflowTaskRequest(task, input);
+    const ids = prepared.archivedRequests.map(build => workflowLogicalRequestId(task, prepared.input, build(prepared.input)));
+    assert.ok(ids.includes('wf:' + task + ':' + signedDigest), task);
+  }
+});
+
 test('historical submission IDs and wire bytes survive schema and Decisions refactors', () => {
   // Captured from 9fddcf4. Historical receipts are bound to these request builders.
   function check(task, input, request, expected) {
@@ -3806,6 +3838,11 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
   assert.throws(() => parseMarketObservationResult(marketOutput({
     observed_price_usd: 59.99, keepa_high_usd: 99.99, keepa_low_usd: 29.99, review_count: 84,
   }), mktInput), /keepa_high_usd/i);
+  const { review_count: _count, ...peer } = mktInput.peers[0];
+  const rawCount = fields => parseMarketObservationResult(marketOutput(), { ...mktInput, peers: [{ ...peer, ...fields }] })
+    .peer_observations[0].mandatory_facts.review_count;
+  assert.equal(rawCount({ ratings: 5, reviews: 1 }), null);
+  assert.equal(rawCount({ ratings: 5, totalRatingCount: 84 }), 84);
   const validMktJudge = parseMarketObservationResult(marketOutput(), mktInput);
   assert.equal(validMktJudge.peer_observations[0].qualitative_judgment.bucket, 'veteran_clearance_or_war');
   assert.equal(validMktJudge.peer_observations[0].mandatory_facts.observed_price_usd, 59.99);

@@ -77,6 +77,11 @@ export function synthesisOutput(input, { opportunity = true, purchase = true } =
   inquiry.custom_items[0].question_zh = '请通过旺旺确认整套配件和用料。';
   return {
     contract: 'CardQualitativeAndInquirySynthesis', schema_version: 1,
+    ...(input.existing_solution_fit_context && { existing_solution_fit: {
+      ...judged('existing_solution_fit', true), support_level: 'moderate',
+      evidence_refs: input.existing_solution_fit_context.evidence_refs,
+      review_citations: feasible.review_citations,
+    } }),
     feasible_light_differentiation: feasible, supported_opportunity: judged('supported_opportunity', opportunity),
     purchase_entry_match: judged('purchase_entry_match', purchase),
     return_cause_diagnosis: { ...recorded.return_cause_saddened_to_return.raw_model_output, form_id: input.form_id },

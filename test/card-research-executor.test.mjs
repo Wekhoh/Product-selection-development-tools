@@ -485,7 +485,7 @@ test('selection loop runs native Terra request preparation, Gate-4 and report de
     const lookup = {
       rights_and_compliance_prescreener_v1: 'rights-prescreen',
       rights_and_compliance_prescreener_v2: 'rights-prescreen',
-      card_qualitative_and_inquiry_synthesis_v1: 'card-qualitative-synthesis',
+      card_qualitative_and_inquiry_synthesis_v2: 'card-qualitative-synthesis',
     };
     const submitted = [];
     storeLead(store, args.form.form_id);
@@ -501,7 +501,11 @@ test('selection loop runs native Terra request preparation, Gate-4 and report de
           assert.equal(wire.reasoning.effort, 'xhigh');
           assert.equal(wire.max_output_tokens, 65_536);
           assert.deepEqual(wire.tools, []);
-          return synthesisOutput(JSON.parse(wire.input[1].content[0].text));
+          const input = JSON.parse(wire.input[1].content[0].text);
+          assert.ok(wire.text.format.schema.required.includes('existing_solution_fit'));
+          assert.ok(input.existing_solution_fit_context.evidence_refs.length);
+          assert.ok(!Object.hasOwn(input, 'qa_items'));
+          return synthesisOutput(input);
         }
         return outputs[task];
       } }, gate4: { enabled: true } },
@@ -521,6 +525,9 @@ test('selection loop runs native Terra request preparation, Gate-4 and report de
     });
     assert.equal(run.status, 'complete', JSON.stringify(run.checkpoint));
     assert.deepEqual([...submitted].sort(), ['card-qualitative-synthesis', 'rights-prescreen']);
-    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'report', 'result.json'))).qualifying_order, [args.form.form_id]);
+    const result = JSON.parse(readFileSync(join(dir, 'report', 'result.json')));
+    assert.deepEqual(result.qualifying_order, [args.form.form_id]);
+    const fit = result.candidates[0].items.find(item => item.id === 'existing_solution_fit');
+    assert.equal(fit.score, 3);
   }, { savedCoreRubrics: false });
 });

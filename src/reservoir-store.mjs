@@ -26,11 +26,6 @@ const PRODUCT_BANS = `decisions AS (
 ), ban_codes(code) AS (VALUES ${BAN_CODES.map(code => "('" + code + "')").join(', ')}),
 product_bans(form_id, code) AS (
   SELECT form_id, scratch_reason_code FROM reservoir_items WHERE scratch_scope = 'product_permanent'
-  UNION ALL SELECT form_id, 'strong_date_dependency' FROM evaluations
-    WHERE profile_revision >= 59 AND queue_bucket = 'deferred' AND json_valid(qualification_json) AND json_valid(receipt_json)
-      AND qualification_json ->> '$.mode' = 'none'
-      AND receipt_json -> '$.strong_date_dependency' IS NULL
-      AND EXISTS (SELECT 1 FROM json_each(qualification_json, '$.reasons') WHERE value = 'Initial screening status is deferred.')
   UNION ALL SELECT form_id, code FROM decisions CROSS JOIN ban_codes WHERE json_valid(evidence) AND (
     code IN (evidence ->> '$.reason_code', evidence ->> '$.reason', evidence ->> '$.mode')
     OR json_type(evidence, '$.' || code) = 'true'
@@ -43,7 +38,10 @@ product_bans(form_id, code) AS (
         AND json_type(evidence, '$.screening.strong_date_dependency.supported') IS NOT 'false'
         AND json_type(evidence, '$.screening.strong_date_dependency.material_conflict') IS NOT 'true')
       OR EXISTS (SELECT 1 FROM json_each(evidence, '$.screening.conditions')
-        WHERE value ->> '$.id' = code AND value ->> '$.status' = 'defer')
+        WHERE value ->> '$.id' = code AND value ->> '$.status' = 'defer'
+          AND json_type(value, '$.input.value') = 'true'
+          AND json_type(value, '$.input.supported') IS NOT 'false'
+          AND json_type(value, '$.input.material_conflict') IS NOT 'true')
     ))
   )
 )`;

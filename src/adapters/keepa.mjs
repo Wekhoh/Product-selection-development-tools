@@ -300,7 +300,8 @@ function parseKeepaPackageSnapshot(node) {
   };
 }
 
-function detectReviewTrajectoryEvents(reviewsSummary, { age_days = null, asin = null } = {}) {
+function detectReviewTrajectoryEvents(reviewsSummary, { ageDays, asin, explicitAnomaly }) {
+  const isNewcomer = finite(ageDays) && ageDays >= 0 && ageDays <= BUSINESS_THRESHOLDS.newcomer_max_age_days;
   if (!reviewsSummary || reviewsSummary.field_status !== 'observed_values') {
     return {
       asin,
@@ -310,7 +311,7 @@ function detectReviewTrajectoryEvents(reviewsSummary, { age_days = null, asin = 
       has_jump_event: false,
       max_single_step_increase: 0,
       max_single_step_drop: 0,
-      newcomer_review_anomaly_hint: false,
+      newcomer_review_anomaly_hint: isNewcomer && explicitAnomaly,
     };
   }
   const nonNullRuns = reviewsSummary.runs.filter(r => r.value !== null);
@@ -355,11 +356,6 @@ function detectReviewTrajectoryEvents(reviewsSummary, { age_days = null, asin = 
       });
     }
   }
-  const newcomerAnomaly =
-    finite(age_days) &&
-    age_days <= BUSINESS_THRESHOLDS.newcomer_max_age_days &&
-    (hasDrop || hasIncrease);
-
   return {
     asin,
     review_series_status: 'observed_values',
@@ -370,7 +366,7 @@ function detectReviewTrajectoryEvents(reviewsSummary, { age_days = null, asin = 
     has_jump_event: hasIncrease,
     max_single_step_increase: maxSingleStepIncrease,
     max_single_step_drop: maxSingleStepDrop,
-    newcomer_review_anomaly_hint: newcomerAnomaly,
+    newcomer_review_anomaly_hint: isNewcomer && (hasDrop || explicitAnomaly),
   };
 }
 
@@ -529,9 +525,8 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
   // Undated or sub-90d curves never claim a verified 90-day steady plateau.
   let window90dPrimary = null;
   let window90dRange = null;
-  let window90dCalendarSpanDays = 0;
   let heavyCouponDays90d = 0;
-  let nonHeavyDays90dCount = 0;
+  const regularPrice90dVals = [];
   const realizedNet90dVals = [];
   let latestCouponFraction = 0;
   const rawPrimaryArr = Array.isArray(effectiveSeriesObj[primaryLineKey])
@@ -562,7 +557,8 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
     const coveredEndMs = liveTail || lastTrackingMs === endMs - 86_400_000 ? endMs : lastTrackingMs;
     const slicedVals = [];
     const slicedDates = [];
-    const observedPriceDates = [];
+    let sampledDays = 0;
+    let priceObservationCount = 0;
     if (coveredEndMs >= startMs) {
       const eventsByDate = new Map();
       for (let i = 0; i < rawPrimaryArr.length; i++) {
@@ -570,6 +566,9 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
         if (d && d <= windowEndIso) eventsByDate.set(d, i);
       }
       let activeIdx = eventsByDate.get(validDates.findLast(d => d < windowStartIso));
+      if (!eventsByDate.has(windowStartIso) && normalizeObservationValue(rawPrimaryArr[activeIdx]) !== null) {
+        priceObservationCount++;
+      }
       for (let curMs = startMs; curMs <= coveredEndMs; curMs += 86_400_000) {
         const d = new Date(curMs).toISOString().slice(0, 10);
         activeIdx = eventsByDate.get(d) ?? activeIdx;
@@ -581,7 +580,8 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
         slicedDates.push(d);
         const pv = normalizeObservationValue(rawVal, { allowZero: false });
         if (pv !== null) {
-          observedPriceDates.push(d);
+          sampledDays++;
+          if (useLiveOffer || eventsByDate.has(d)) priceObservationCount++;
           const cf = couponFractionAtIndex(activeIdx, pv);
           const net = useLiveOffer && finite(liveObservedNetPriceUsd) && liveObservedNetPriceUsd > 0
             ? liveObservedNetPriceUsd : round2(pv * (1 - cf));
@@ -589,34 +589,29 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
           if (cf >= BUSINESS_THRESHOLDS.heavy_single_coupon_pct_threshold) {
             heavyCouponDays90d += 1;
           } else {
-            nonHeavyDays90dCount += 1;
+            regularPrice90dVals.push(pv);
           }
         }
       }
     }
-    if (slicedDates.length > 0) {
+    if (sampledDays > 0) {
       window90dPrimary = summarizeNumericSeries({ [primaryLineKey]: slicedVals }, primaryLineKey, slicedDates, { allowZero: false });
-      const uniqueObservedDates = [...new Set(observedPriceDates)].sort();
-      window90dCalendarSpanDays = uniqueObservedDates.length >= 2
-        ? calendarDaysBetweenIso(uniqueObservedDates[0], uniqueObservedDates[uniqueObservedDates.length - 1]) + 1
-        : (uniqueObservedDates.length === 1 ? 1 : 0);
-      if (uniqueObservedDates.length > 0) {
-        window90dRange = {
-          from: uniqueObservedDates[0],
-          through: uniqueObservedDates[uniqueObservedDates.length - 1],
-          sampled_days: uniqueObservedDates.length,
-          calendar_span_days: window90dCalendarSpanDays,
-          window_days: BUSINESS_THRESHOLDS.newcomer_max_age_days,
-        };
-      }
+      window90dRange = {
+        from: window90dPrimary.first_at,
+        through: window90dPrimary.latest_at,
+        sampled_days: sampledDays,
+        price_observation_count: priceObservationCount,
+        calendar_span_days: calendarDaysBetweenIso(window90dPrimary.first_at, window90dPrimary.latest_at) + 1,
+        window_days: windowDays,
+      };
     }
   }
 
   const coversFull90dWindow = Boolean(
-    window90dCalendarSpanDays >= BUSINESS_THRESHOLDS.newcomer_max_age_days &&
-    (window90dRange?.sampled_days ?? 0) >= BUSINESS_THRESHOLDS.newcomer_max_age_days,
+    window90dRange?.calendar_span_days >= BUSINESS_THRESHOLDS.newcomer_max_age_days &&
+    window90dRange.price_observation_count >= 2,
   );
-  const continuousHeavyCoupon90d = Boolean(heavyCouponDays90d > 0 && nonHeavyDays90dCount === 0);
+  const continuousHeavyCoupon90d = heavyCouponDays90d > 0 && regularPrice90dVals.length === 0;
   const realizedNet90dMedianUsd = realizedNet90dVals.length > 0
     ? (() => {
         const s = [...realizedNet90dVals].sort((a, b) => a - b);
@@ -627,17 +622,11 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
 
   const fullCurveMedianUsd = primaryLine.median;
   const regularMedianUsd = hasTimestamps && coversFull90dWindow && !continuousHeavyCoupon90d
-    ? (window90dPrimary?.median ?? null)
+    ? computeMedianSorted(regularPrice90dVals.sort((a, b) => a - b))
     : null;
   const undatedSampleMedianUsd = !hasTimestamps ? fullCurveMedianUsd : null;
 
-  // Factual zero-threshold tail & promo indicators (no unapproved sample-count or percentage drop cutoffs):
-  // - `is_brief_tail_dip`: factual structural check on whether the latest run sits below the dominant plateau price.
-  // - `sustained_drop_or_clearance_watch`: NEVER repurposes the single-coupon 20% cutoff on couponless price dips;
-  //   true only when upstream structured metadata explicitly flags clearance / price-war volatility (qualitative
-  //   curves with `nonNullRuns90d.length > 1` stay `keepa_90d_steady = false` for `MarketObservationJudge`).
-  // - `keepa_90d_steady`: true ONLY when dated observations cover the full 90-day window (`newcomer_max_age_days = 90`)
-  //   and form a verified un-heavy-couponed flat plateau.
+  // Price steps and quiet gaps remain visible alongside the dated regular-price median.
   const isTailBelowDominant =
     latestRun !== null &&
     dominantPriceUsd !== null &&
@@ -671,21 +660,12 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
       transitions: window90dTransitions,
     }
     : null;
-  const keepaSteadyVerified =
-    hasTimestamps &&
-    coversFull90dWindow &&
-    !continuousHeavyCoupon90d &&
-    window90dPrimary !== null &&
-    window90dPrimary.observed_count >= 2 &&
-    nonNullRuns90d.length === 1;
-
-  const sustainedDropWatch = Boolean(
-    root.sustained_drop_or_clearance_watch === true ||
-    trendNode.sustained_drop_or_clearance_watch === true ||
-    root.keepa_clearance === true ||
-    root.keepa_price_war === true ||
-    root.keepa_sustained_drop === true,
-  );
+  const priceFloor = BUSINESS_THRESHOLDS.minimum_reference_price_usd;
+  const belowFloorTail = regularMedianUsd >= priceFloor && window90dPrimary.latest < priceFloor;
+  const sustainedDropWatch = belowFloorTail || [root, trendNode].some(node =>
+    node.sustained_drop_or_clearance_watch === true || node.keepa_clearance === true ||
+    node.keepa_price_war === true || node.keepa_sustained_drop === true || node.terminal_price_crash === true);
+  const keepaSteadyVerified = regularMedianUsd !== null && !sustainedDropWatch;
 
   const refListForCoupon = priceSeries.priceList.latest ?? window90dPrimary?.median ?? fullCurveMedianUsd ?? currentPriceUsd;
   const couponSeries = {};
@@ -706,7 +686,13 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
         ? 'heavy_ge_20pct'
         : 'routine_under_20pct');
 
-  const reviewTrajectory = detectReviewTrajectoryEvents(metricSeries.reviews, { age_days, asin });
+  const reviewTrajectory = detectReviewTrajectoryEvents(metricSeries.reviews, {
+    ageDays: age_days ?? root.age_days ?? trendNode.age_days,
+    asin,
+    explicitAnomaly: [root, trendNode].some(node => node.seed_merged_reviews === true ||
+      node.old_reviews_predate_launch === true || node.confirmed_abnormal_review_manipulation === true ||
+      node.review_anomaly_watch === true),
+  });
 
   return {
     ok: true,

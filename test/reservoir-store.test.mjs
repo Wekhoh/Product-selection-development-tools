@@ -189,11 +189,19 @@ test('saved scoring and receipt evidence distinguishes a strict date from an ord
   batch.candidates[0].screening.strong_date_dependency.value = true;
   replayBatchIntoStore(store, { batch, profile: loadR59Profile() });
   const id = batch.candidates[0].id;
+  assert.equal(store.reservoir.isProductPermanentlyExcluded(id), true, 'explicit date evidence survives replay');
   store.db.exec("UPDATE evaluations SET receipt_json = json_remove(receipt_json, '$.strong_date_dependency')");
-  assert.equal(store.reservoir.isProductPermanentlyExcluded(id), true, 'frozen r59 screening deferral');
+  assert.equal(store.reservoir.isProductPermanentlyExcluded(id), false, 'the generic screening sentence cannot ban a seasonal price change');
+  const item = store.reservoir.upsertReservoirItem(lead(id, { form_id: id }));
+  const reopened = store.reservoir.requestReservoirRecheck(item.reservoir_id);
+  assert.equal(reopened.manual_recheck_requested, 1);
   store.db.exec("UPDATE evaluations SET qualification_json = '{\"mode\":\"deferred\"}'");
   assert.equal(store.reservoir.isProductPermanentlyExcluded(id), false, 'a generic deferred queue is specification-scoped');
   const condition = { id: 'strong_date_dependency', status: 'defer', input: { value: true } };
+  store.db.prepare('UPDATE evaluations SET receipt_json = ?').run(JSON.stringify({
+    screening: { conditions: [{ ...condition, input: { value: false } }] },
+  }));
+  assert.equal(store.reservoir.isProductPermanentlyExcluded(id), false);
   for (const screening of [{ conditions: [condition] }, { strong_date_dependency: { value: true } }]) {
     store.db.prepare('UPDATE evaluations SET receipt_json = ?').run(JSON.stringify({ screening }));
     assert.equal(store.reservoir.isProductPermanentlyExcluded(id), true);

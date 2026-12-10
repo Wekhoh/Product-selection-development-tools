@@ -71,6 +71,59 @@ test('a discounted checkout cannot supply an unobserved routine coupon price to 
 });
 
 
+test('Gate-0 admits flagship companion accessories in the cell phone root while retaining explicit 3C skips', () => {
+  const phoneCategory = { root_category: 'Cell Phones & Accessories' };
+  for (const marker of [
+    { channel_id: 'flagship_companion_accessories' },
+    { target_form_role: 'companion_accessory' },
+    { is_companion_accessory: true },
+  ]) {
+    assert.equal(evaluateGate0CategoryBoundary({ ...phoneCategory, ...marker }).passed, true);
+    assert.equal(evaluateGate0CategoryBoundary({ ...phoneCategory, ...marker, is_3c_electronics: true }).passed, false);
+  }
+  assert.equal(evaluateGate0CategoryBoundary(phoneCategory).passed, false);
+});
+
+test('a mixed parent receives proportional sales weight and a review watch stays advisory for pricing', () => {
+  const watched = {
+    ...makeSteadyPeer({ asin: 'B0SYNWATCH', priceUsd: 49, ageDays: 420 }),
+    parent_asin: 'B0SYNPARNT', monthly_units: 103, variations: 4,
+    qualitative_judgment: { bucket: 'review_anomaly_watch', include_in_primary_band: false, reason_zh: '评论变动待核' },
+  };
+  const options = { as_of_date: STAGE4_AS_OF_DATE, require_keepa_steady_evidence: true };
+  const unwatched = analyzeMainstreamPriceBand([{ ...watched, qualitative_judgment: null }], options);
+  assert.equal(unwatched.mainstream_pool[0]?.quantile_weight_units, 26);
+  const band = analyzeMainstreamPriceBand([watched], options);
+  assert.equal(band.mainstream_pool[0]?.asin, watched.asin);
+  assert.equal(band.mainstream_pool[0]?.quantile_weight_units, 26);
+  assert.equal(band.mainstream_pool[0]?.ai_qualitative_bucket, 'review_anomaly_watch');
+});
+
+test('a non-clearance growth offer or pure newcomer cohort can anchor mixed listing ages without a steady veteran', () => {
+  const veteran = { asin: 'B0SYNVET01', age_days: 500, price_usd: 45, fulfillment: 'FBA', monthly_units: 40 };
+  const growth = { ...veteran, asin: 'B0SYNGRWTH', age_days: 150, price_usd: 46 };
+  const newcomer = { ...veteran, asin: 'B0SYNBRK01', age_days: 43, price_usd: 52 };
+  const options = { as_of_date: STAGE4_AS_OF_DATE, require_keepa_steady_evidence: true };
+  const growthBand = analyzeMainstreamPriceBand([veteran, growth, newcomer], options);
+  assert.deepEqual(growthBand.mainstream_pool.map(row => row.asin), [growth.asin]);
+  assert.equal(growthBand.growth_supplement_used, true);
+  const breakoutBand = analyzeMainstreamPriceBand([veteran, { ...growth, keepa_clearance: true }, newcomer], options);
+  assert.deepEqual(breakoutBand.mainstream_pool.map(row => row.asin), [newcomer.asin]);
+  assert.equal(breakoutBand.all_under_90d_blue_ocean, false);
+});
+
+test('a dated terminal drop across the price floor stays in the veteran watch', () => {
+  const asin = 'B0SYNCRASH';
+  const { keepa_trend } = makeDatedKeepaReceipt({ asin, startDate: '2026-08-30', days: 90,
+    prices: [...Array(65).fill(59), ...Array(25).fill(24)] });
+  const band = analyzeMainstreamPriceBand([{
+    asin, age_days: 500, fulfillment: 'FBA', monthly_units: 120, price_usd: 24, keepa_trend,
+  }], { as_of_date: STAGE4_AS_OF_DATE, require_keepa_steady_evidence: true });
+  assert.equal(band.mainstream_count, 0);
+  assert.equal(band.veteran_clearance_watch[0]?.asin, asin);
+  assert.equal(band.veteran_clearance_watch[0]?.observed_price_min_usd, 24);
+});
+
 test('Issue #11: approved registry value (2) supplements with 0/1 veterans, stops with 2 veterans, and keeps <59 replay on archive tag', () => {
   assert.equal(BUSINESS_THRESHOLDS.min_veterans_before_growth_supplement, 2);
 
@@ -409,7 +462,7 @@ test('Issue #33 (4B SP-API): CatalogItems shapes/units/marketplace/qty parity, f
   });
 });
 
-test('Batch A1 Req 2a & 2b: dated 90d Keepa steadiness provenance, strict rejection of bare legacy booleans, and strict zero-tolerance delta visibility on $49.00 -> $48.99', () => {
+test('dated veteran pricing rejects bare legacy booleans and retains factual deltas for routine price changes', () => {
   const noKeepaBand = analyzeMainstreamPriceBand([
     { asin: 'B0SYNNOK01', parent_asin: 'P0SYNNOK01', title: 'Desk Tray A', fulfillment: 'FBA', price_usd: 49.00, monthly_units: 120, age_days: 400 },
     { asin: 'B0SYNNOK02', parent_asin: 'P0SYNNOK02', title: 'Desk Tray B', fulfillment: 'FBA', price_usd: 52.00, monthly_units: 110, age_days: 450 },
@@ -448,7 +501,7 @@ test('Batch A1 Req 2a & 2b: dated 90d Keepa steadiness provenance, strict reject
     prices: [...Array(45).fill(49.00), ...Array(45).fill(48.99)],
   });
   const parsedTinyShift = parseSellerSpriteKeepaPayload(tinyShiftReceipt, { as_of_date: STAGE4_AS_OF_DATE });
-  assert.equal(parsedTinyShift.keepa_90d_steady, false);
+  assert.equal(parsedTinyShift.keepa_90d_steady, true);
   assert.equal(parsedTinyShift.window_90d.observed_price_min_usd, 48.99);
   assert.equal(parsedTinyShift.window_90d.observed_price_max_usd, 49.00);
   assert.equal(parsedTinyShift.window_90d.observed_date_start, '2026-08-30');
@@ -463,17 +516,13 @@ test('Batch A1 Req 2a & 2b: dated 90d Keepa steadiness provenance, strict reject
     fulfillment: 'FBA', price_usd: 48.99, monthly_units: 140, age_days: 420,
     keepa_trend: tinyShiftReceipt.keepa_trend,
   }], { as_of_date: STAGE4_AS_OF_DATE, require_keepa_steady_evidence: true });
-  assert.equal(tinyShiftBand.mature_regular_band, null);
-  const tinyWatch = tinyShiftBand.spiral_watch.find(w => w.asin === 'B0SYNTINY1');
-  const tinyOob = tinyShiftBand.observed_out_of_band_peers.find(p => p.asin === 'B0SYNTINY1');
-  for (const row of [tinyWatch, tinyOob]) {
-    assert.ok(row);
-    assert.equal(row.observed_price_min_usd, 48.99);
-    assert.equal(row.observed_price_max_usd, 49.00);
-    assert.equal(row.observed_date_start, '2026-08-30');
-    assert.equal(row.observed_date_end, '2026-11-27');
-    assert.equal(row.delta_usd, 0.01);
-  }
+  assert.equal(tinyShiftBand.mature_regular_band.p50_usd, 49);
+  const row = tinyShiftBand.mainstream_pool.find(peer => peer.asin === 'B0SYNTINY1');
+  assert.equal(row.observed_price_min_usd, 48.99);
+  assert.equal(row.observed_price_max_usd, 49.00);
+  assert.equal(row.observed_date_start, '2026-08-30');
+  assert.equal(row.observed_date_end, '2026-11-27');
+  assert.equal(row.delta_usd, 0.01);
 });
 
 test('Batch A1 Req 2c, 2d & 2e: honest zombie-filtered older peer banner, conditional post-coupon newcomer label, and non-blocking single-parent anchor warning', () => {
@@ -619,15 +668,14 @@ test('Batch A1 Round-1 Astra Regressions (Gate-0 & Keepa): caregiver/0-2 range, 
     asin: 'B0SYNTMP01', startDate: '2026-08-30', days: 90,
     prices: [...Array(45).fill(49.00), ...Array(45).fill(48.99)],
   });
-  const promoUnsteadyBand = analyzeMainstreamPriceBand([{
-    asin: 'B0SYNTMP01', title: 'Promo Unsteady', fulfillment: 'FBA', price_usd: 48.99, monthly_units: 120, age_days: 420,
+  const promoBand = analyzeMainstreamPriceBand([{
+    asin: 'B0SYNTMP01', title: 'Temporary promo', fulfillment: 'FBA', price_usd: 48.99, monthly_units: 120, age_days: 420,
     temporary_event_promo: true, ai_reason_zh: '常规微调观察', keepa_trend: tinyShift.keepa_trend,
   }], { as_of_date: STAGE4_AS_OF_DATE, require_keepa_steady_evidence: true });
-  assert.equal(promoUnsteadyBand.mature_regular_band, null);
-  const oobPromo = promoUnsteadyBand.observed_out_of_band_peers.find(p => p.asin === 'B0SYNTMP01');
-  assert.match(oobPromo?.reason_zh ?? '', /常规微调观察/);
-  assert.match(oobPromo?.reason_zh ?? '', /0\.01/);
-  assert.match(oobPromo?.reason_zh ?? '', /2026-08-30/);
+  assert.equal(promoBand.mature_regular_band.p50_usd, 49);
+  assert.equal(promoBand.mainstream_pool[0].ai_reason_zh, '常规微调观察');
+  assert.equal(promoBand.mainstream_pool[0].delta_usd, 0.01);
+  assert.equal(promoBand.mainstream_pool[0].observed_date_start, '2026-08-30');
 
   const unagedFlatBand = analyzeMainstreamPriceBand([{
     asin: 'B0SYNUNAG1', title: 'Unaged Flat', fulfillment: 'FBA', price_usd: 49.00, monthly_units: 120,
@@ -664,8 +712,8 @@ test('Batch A1 Round-1 Astra Regressions (Gate-0 & Keepa): caregiver/0-2 range, 
     asin: 'B0SYNGAP02',
     keepa_trend: { ts: ['2026-08-30', '2026-09-15', '2026-11-27'], series: { price: [49.00, null, 49.00] } },
   }, { as_of_date: STAGE4_AS_OF_DATE });
-  assert.equal(stockoutGapParsed.keepa_90d_steady, false);
-  assert.equal(stockoutGapParsed.regular_median_usd, null);
+  assert.equal(stockoutGapParsed.keepa_90d_steady, true);
+  assert.equal(stockoutGapParsed.regular_median_usd, 49.00);
 
   const missingPriceOlder = analyzeMainstreamPriceBand([
     { asin: 'B0SYNNW30A', parent_asin: 'P0SYNNW30A', title: 'Desk Tray New', fulfillment: 'FBA', price_usd: 49.00, monthly_units: 80, age_days: 30 },
@@ -965,7 +1013,7 @@ test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smugg
     const ts90 = Array.from({ length: 90 }, (_, i) => new Date(Date.UTC(2026, 7, 1 + i)).toISOString().slice(0, 10));
     const parsed89_1 = parseSellerSpriteKeepaPayload({ asin: 'B0SYNDIP40', keepa_trend: { ts: ts90, series: { price: [...Array(89).fill(50.00), 40.00], couponHistory: Array(90).fill(null) } } }, { as_of_date: ts90.at(-1), age_days: 450 });
     assert.equal(parsed89_1.sustained_drop_or_clearance_watch, false);
-    assert.equal(parsed89_1.keepa_90d_steady, false);
+    assert.equal(parsed89_1.keepa_90d_steady, true);
 
     const keepaHeavy50 = { asin: 'B0SYNHVY50', keepa_trend: { ts: ts90, series: { price: Array(90).fill(59.00), couponHistory: Array(90).fill('50%') } } };
     const parsedHeavy50 = parseSellerSpriteKeepaPayload(keepaHeavy50, { as_of_date: ts90.at(-1), age_days: 450 });

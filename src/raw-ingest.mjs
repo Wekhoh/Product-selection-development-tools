@@ -167,6 +167,7 @@ function assertPriceQuoteCoverage(prices, quoteIds, presentCells, label) {
 export function resolveStage1QualitativeJudgments({
   evidence = [],
   spec_verification = null,
+  existing_solution_fit = null,
   review_judge = null,
   rights_prescreen = null,
   patent_visual_comparisons = null,
@@ -179,22 +180,28 @@ export function resolveStage1QualitativeJudgments({
 } = {}) {
   const objectiveTags = [];
 
-  // #16 existing_solution_fit (0..4)
+  // A sourcing receipt verifies the complete kit. Step 5 judges how the kit meets the buyer's need.
+  const kitEvidence = Array.isArray(spec_verification?.evidence) ? spec_verification.evidence : [];
+  const judgmentEvidence = Array.isArray(existing_solution_fit?.evidence) ? existing_solution_fit.evidence : [];
+  const fitEvidence = [...new Set([...kitEvidence, ...judgmentEvidence])];
+  const fitAnchor = existing_solution_fit?.sample_check_required === true || existing_solution_fit?.defer_to_sample === true
+    ? null : existing_solution_fit?.anchor ?? null;
   let existingSolutionFit;
-  if (spec_verification?.complete_set_verified === true && Number.isInteger(spec_verification.anchor)) {
+  if (spec_verification?.complete_set_verified === true && Number.isInteger(fitAnchor) &&
+      judgmentEvidence.length && nonemptyStr(existing_solution_fit.reason)) {
     existingSolutionFit = {
-      anchor: spec_verification.anchor,
+      anchor: fitAnchor,
       complete_set_verified: true,
-      reason: spec_verification.reason || '1688 公开规格与齐套配件覆盖核心买家任务，实物公差留待二阶段拿样核对。',
-      evidence,
+      reason: existing_solution_fit.reason,
+      evidence: fitEvidence,
     };
   } else if (spec_verification?.complete_set_verified === true) {
     existingSolutionFit = {
       anchor: null,
       complete_set_verified: true,
       sample_check_required: true,
-      reason: spec_verification.reason || spec_verification.spec_conflict_reason || '1688 齐套现货已核实，英文说明书／配件编码细节留待拿样或向工厂确认。',
-      evidence,
+      reason: existing_solution_fit?.reason || '1688 齐套现货已核实，实际使用表现待拿样或向工厂确认。',
+      evidence: fitEvidence,
     };
   } else {
     existingSolutionFit = {
@@ -849,12 +856,12 @@ export function mergeKeepaReceiptIntoListingRow(row, parsedKeepa) {
     merged.keepa_peer_facts = buildKeepaPeerFactsForMarketJudge(parsedKeepa);
   } else if (parsedKeepa.status === 'parsed') {
     delete merged.keepa_package_only;
+    const priceObservationCount = parsedKeepa.window_90d?.price_observation_count ?? parsedKeepa.window_90d?.sampled_days;
     const coversFull90d = Boolean(
       parsedKeepa.has_timestamps &&
       finite(parsedKeepa.window_90d?.calendar_span_days) &&
       parsedKeepa.window_90d.calendar_span_days >= BUSINESS_THRESHOLDS.newcomer_max_age_days &&
-      finite(parsedKeepa.window_90d?.sampled_days) &&
-      parsedKeepa.window_90d.sampled_days >= BUSINESS_THRESHOLDS.newcomer_max_age_days,
+      Number.isInteger(priceObservationCount) && priceObservationCount >= 2,
     );
     if (!coversFull90d) {
       merged.keepa_90d_steady = false;
@@ -2430,12 +2437,21 @@ export function ingestTrialSpecification(spec, profile, {
     }
     const declaredSp = entry.sp_api_calibration_inputs;
     const declaredAsin = String(declaredSp?.asin ?? '').trim().toUpperCase();
-    const derivedRefAsin = proof && cand.screening?.reference_price_usd?.matched_spec === true
-      ? cand.screening.reference_price_usd.target_variant_asin
+    const ref = cand.screening?.reference_price_usd;
+    const derivedRefAsin = proof && (ref?.matched_spec === true || ref?.flexible_comparable_pricing === true)
+      ? ref.target_variant_asin : null;
+    const priceOnlyAsins = proof?.peers?.priceOnly;
+    const formAsin = String(dbConstraints?.dbFormSpec?.target_child_asin ?? entry.form?.target_child_asin ?? '').trim().toUpperCase();
+    const physicalCalibrationAsin = ref?.price_reference_only === true && proof
+      ? [formAsin, declaredAsin].find(asin => ASIN_EXACT_RE.test(asin) && !priceOnlyAsins?.has(asin) &&
+          !proof.peers.excluded.has(asin) && (asin === formAsin || proof.peers.selected.has(asin)))
       : null;
-    const cardAsin = String(derivedRefAsin ?? entry.form?.target_child_asin ?? cand.screening?.reference_price_usd?.target_variant_asin ?? '').trim().toUpperCase();
+    const cardAsin = String(physicalCalibrationAsin ?? derivedRefAsin ?? entry.form?.target_child_asin ?? ref?.target_variant_asin ?? '').trim().toUpperCase();
     const targetVariantAsin = ASIN_EXACT_RE.test(cardAsin) ? cardAsin : declaredAsin || cardAsin || null;
     const declaredForTarget = Boolean(declaredAsin && declaredAsin === targetVariantAsin);
+    // A receipt-backed price can reanchor to another peer. The prior peer's calibration does not follow it.
+    const targetSp = derivedRefAsin && declaredAsin && !declaredForTarget ? null : declaredSp;
+    const calibrationIsPriceOnly = priceOnlyAsins?.has(targetVariantAsin) === true;
     const autoSpCatalogNodes = [];
     const calibrationSources = new Set();
     const autoSpFeeRows = [];
@@ -2514,7 +2530,7 @@ export function ingestTrialSpecification(spec, profile, {
               continue;
             }
             const match = newListingRestrictionRows(rest, { asin: targetVariantAsin,
-              marketplaceId: declaredSp?.marketplace_id, bound: isBundle || isDeclared || namedAsin === targetVariantAsin, requests,
+              marketplaceId: targetSp?.marketplace_id, bound: isBundle || isDeclared || namedAsin === targetVariantAsin, requests,
               conditionType: isBundle ? unw.conditionType : isDeclared ? declaredSp.conditionType : null });
             if (match.status === 'verified') {
               matchedRestrictions.push(match.rows);
@@ -2535,14 +2551,14 @@ export function ingestTrialSpecification(spec, profile, {
     }
     const activeFees = activeFeeRecords(autoSpFeeRows, proof?.feeAmendments ?? [], baseDir);
     const autoSpFeesRaw = activeFees.length ? { FeesEstimateResultList: activeFees.map(record => record.row) } : null;
-    const mergedSpInputs = declaredSp || autoSpCatalogRaw || autoSpFeesRaw || autoSpRestrictionsRaw ? {
-      ...declaredSp,
+    const mergedSpInputs = targetSp || autoSpCatalogRaw || autoSpFeesRaw || autoSpRestrictionsRaw ? {
+      ...targetSp,
       asin: targetVariantAsin,
-      price_usd: declaredSp?.price_usd ?? cand.screening?.reference_price_usd?.value ?? null,
-      catalogItemRaw: autoSpCatalogRaw ?? declaredSp?.catalogItemRaw,
-      feesEstimateRaw: autoSpFeesRaw ?? declaredSp?.feesEstimateRaw,
-      restrictionsRaw: autoSpRestrictionsRaw ?? (!sawDeclaredRestriction && declaredForTarget ? declaredSp.restrictionsRaw : null),
-      conditionType: autoSpRestrictionsRaw ? null : declaredSp?.conditionType,
+      price_usd: targetSp?.price_usd ?? cand.screening?.reference_price_usd?.value ?? null,
+      catalogItemRaw: autoSpCatalogRaw ?? targetSp?.catalogItemRaw,
+      feesEstimateRaw: autoSpFeesRaw ?? targetSp?.feesEstimateRaw,
+      restrictionsRaw: autoSpRestrictionsRaw ?? (!sawDeclaredRestriction && declaredForTarget ? targetSp?.restrictionsRaw : null),
+      conditionType: autoSpRestrictionsRaw ? null : targetSp?.conditionType,
     } : null;
 
     const wantsEvergreen2027 = effectiveRev >= 59 && Boolean(
@@ -2575,16 +2591,16 @@ export function ingestTrialSpecification(spec, profile, {
         if (proof && activeFees.length) {
           spCal.fee_receipt_sha256s = [...new Set(activeFees.map(record => record.source.canonical_payload_sha256))];
         }
-        cand.sp_api_calibration = spCal;
-        if (spCal.package_calibration_status && spCal.package_calibration_status !== 'verified') {
+        cand.sp_api_calibration = calibrationIsPriceOnly ? { ...spCal, price_reference_only: true } : spCal;
+        if (!calibrationIsPriceOnly && spCal.package_calibration_status && spCal.package_calibration_status !== 'verified') {
           const gapNote = `SP-API 终审校准缺口：缺少 ${spCal.asin ?? '目标对标'} 的 CatalogItems 官方包装尺寸／重量（${spCal.package_calibration_status}），当前未完成官方包规校准。`;
           cand.review_notes = [...new Set([...(Array.isArray(cand.review_notes) ? cand.review_notes : []), gapNote])];
         }
-        if (spCal.stale_sellersprite_audit?.stale_sellersprite_cache_corrected === true) {
+        if (!calibrationIsPriceOnly && spCal.stale_sellersprite_audit?.stale_sellersprite_cache_corrected === true) {
           const noteStr = `SP-API 官方包装尺寸纠偏：${spCal.asin ? `${spCal.asin} ` : ''}卖家精灵旧缓存重 ${spCal.stale_sellersprite_audit.sellersprite_cached_weight_lb} lb（2027 FBA $${spCal.stale_sellersprite_audit.sellersprite_cached_fba_2027_usd}），SP-API 官方库实测为 ${spCal.stale_sellersprite_audit.sp_api_official_weight_lb} lb（2027 FBA $${spCal.stale_sellersprite_audit.sp_api_official_fba_2027_usd}）。`;
           cand.review_notes = [...(Array.isArray(cand.review_notes) ? cand.review_notes : []), noteStr];
         }
-        if (spCal.restrictions?.hard_category_ban === true) {
+        if (!calibrationIsPriceOnly && spCal.restrictions?.hard_category_ban === true) {
           cand.presentation = {
             ...(cand.presentation ?? {}),
             risks: [...new Set([...(cand.presentation?.risks ?? []), 'SP-API 命中强制禁售限制'])],
@@ -2603,11 +2619,11 @@ export function ingestTrialSpecification(spec, profile, {
               evidence: fallbackEv,
             },
           };
-        } else if (spCal.restrictions?.white_label_note) {
+        } else if (!calibrationIsPriceOnly && spCal.restrictions?.white_label_note) {
           cand.review_notes = [...(Array.isArray(cand.review_notes) ? cand.review_notes : []), spCal.restrictions.white_label_note];
         }
 
-        if (spCal.official_pkg || spCal.fee_calibration?.referral_fraction || mergedSpInputs.feesEstimateRaw) {
+        if (!calibrationIsPriceOnly && (spCal.official_pkg || spCal.fee_calibration?.referral_fraction || mergedSpInputs.feesEstimateRaw)) {
           const ownWhiteLabel = (entry.target_is_own_white_label ?? cand.target_is_own_white_label ?? mergedSpInputs.target_is_own_white_label) !== false;
           if (activePeriodInput) {
             const bScens = Array.isArray(activePeriodInput.off_peak_scenarios) ? activePeriodInput.off_peak_scenarios : activePeriodInput.scenarios;
@@ -2634,18 +2650,20 @@ export function ingestTrialSpecification(spec, profile, {
       }
     }
 
-    const expectedPkgQtyForPeers = entry.sp_api_calibration_inputs?.expected_package_quantity ?? null;
+    const expectedPkgQtyForPeers = calibrationIsPriceOnly ? null : targetSp?.expected_package_quantity ?? null;
     const rawAutoSpPeers = entryCandPayloads.length > 0
       ? extractSpApiPeerPackagesFromRawPayloads(entryCandPayloads, {
         ...(expectedPkgQtyForPeers !== null ? { expected_package_quantity: expectedPkgQtyForPeers } : {}),
       })
       : [];
+    const officialTargetPkg = calibrationIsPriceOnly ? null : cand.sp_api_calibration?.official_pkg;
     const combinedPeerList = [
       ...rawAutoSpPeers,
-      ...(cand.sp_api_calibration?.official_pkg ? [cand.sp_api_calibration.official_pkg] : []),
+      ...(officialTargetPkg ? [officialTargetPkg] : []),
       ...(Array.isArray(entry.peer_package_inputs?.peers) ? entry.peer_package_inputs.peers : []),
-    ];
-    if (combinedPeerList.length > 0 && (entry.peer_package_inputs || rawAutoSpPeers.length > 0 || cand.sp_api_calibration?.official_pkg)) {
+    ].filter(pkg => !priceOnlyAsins?.has(String(pkg?.asin ?? '').trim().toUpperCase()));
+    if (priceOnlyAsins?.size) delete cand.peer_package_calibration;
+    if (combinedPeerList.length > 0) {
       try {
         const peerPkgSummary = computeMatchedPeerMedianPackage(combinedPeerList, {
           supplier_nominal_pkg: entry.peer_package_inputs?.supplier_nominal_pkg ?? null,

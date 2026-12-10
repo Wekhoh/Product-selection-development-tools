@@ -32,7 +32,7 @@ import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
 import { attachSelectionPresentation, readSelectionImage } from './selection-presentation.mjs';
 import { next1688SearchAction, verify1688SettlementReadback } from './sourcing-browser.mjs';
-import { scoreBatch, scoreCandidate } from './scoring.mjs';
+import { hasApplicableSpApiCategoryBan, scoreBatch, scoreCandidate } from './scoring.mjs';
 import { activeSelectionClaim, assertBatchDispatchOpen, canonicalJson, computeEvidenceBundleHash, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
 import { addBigRat, divBigRat, mulBigRat, ratCmp, roundBigRat, toBigRat } from './utils/rational.mjs';
 import { assertPlainObject, finite, isPlainObject, nonemptyStr } from './utils/objects.mjs';
@@ -228,14 +228,17 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   const exactTotal = validLines
     ? observedLines.reduce((total, row) => addBigRat(total, mulBigRat(toBigRat(row.ordered_qty), toBigRat(row.unit_price_cny))), toBigRat(0))
     : finite(unitPriceCny) && Number.isSafeInteger(orderUnits) ? mulBigRat(toBigRat(unitPriceCny), toBigRat(orderUnits)) : null;
-  const goodsTotal = exactTotal ? roundBigRat(exactTotal.n, exactTotal.d, 4) : rawQuote.goods_cny_total ?? null;
+  const listGoodsTotal = exactTotal ? roundBigRat(exactTotal.n, exactTotal.d, 4) : rawQuote.goods_cny_total ?? null;
+  const signedCheckoutTotal = finite(attributes.regular_goods_cny_total) && attributes.regular_goods_cny_total >= 0
+    ? attributes.regular_goods_cny_total : null;
   const priceBound = signedLines || setPriceReadback
     ? validLines : finite(attributes.unit_price_cny) && Number.isSafeInteger(attributes.order_units_sets);
   const quantityAgrees = [rawQuote.actual_sets, rawQuote.order_units].every(qty => qty == null || qty === orderUnits);
   const rowsAgree = !suppliedLines || (signedLines ? canonicalJson(signedLines) === canonicalJson(suppliedLines) :
     Boolean(setReadbackLine || reconciledLines) || observedSingle);
-  const amountAgrees = priceBound && rowsAgree && quantityAgrees && goodsTotal > 0 &&
-    (rawQuote.goods_cny_total == null || (exactTotal && [goodsTotal, roundBigRat(exactTotal.n, exactTotal.d, 2)].includes(rawQuote.goods_cny_total))) &&
+  const amountAgrees = priceBound && rowsAgree && quantityAgrees && (listGoodsTotal > 0 || signedCheckoutTotal !== null) &&
+    (rawQuote.goods_cny_total == null || rawQuote.goods_cny_total === signedCheckoutTotal ||
+      (exactTotal && [listGoodsTotal, roundBigRat(exactTotal.n, exactTotal.d, 2)].includes(rawQuote.goods_cny_total))) &&
     (attributes.unit_price_cny == null || rawQuote.unit_price_cny == null || attributes.unit_price_cny === rawQuote.unit_price_cny ||
       (receiptLines?.length === 1 && receiptLines[0].unit_price_cny === rawQuote.unit_price_cny));
   const screenshot = readSelectionImage(rawQuote.redacted_screenshot_path, baseDir, rawQuote.redacted_webp_sha256);
@@ -256,10 +259,11 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   const kitVerified = visionPassed && rawQuote.complete_set_verified !== false && rawQuote.accessories_verified_complete !== false;
   const rawGoodsPromo = attributes.goods_first_order_promotion ?? vis?.goods_first_order_promotion ?? rawQuote.goods_first_order_promotion;
   const promoUnverified = rawGoodsPromo === 'unknown';
+  const uiReadback = rawQuote.settlement_observation?.ui_readback ?? rawQuote.ui_readback;
   let quoteStatus = rawQuote.quote_status ?? 'verified';
   if (vis?.spec_match_verdict === 'mismatch' || quoteStatus === 'rejected_spec') quoteStatus = 'rejected_spec';
   else if (!sameImage || !kitVerified || !amountAgrees || promoUnverified || !shenzhenOk ||
-      !Number.isSafeInteger(orderUnits) || orderUnits < BUSINESS_THRESHOLDS.min_order_units || invalid1688ReadbackField(rawQuote.ui_readback)) quoteStatus = 'pending';
+      !Number.isSafeInteger(orderUnits) || orderUnits < BUSINESS_THRESHOLDS.min_order_units || invalid1688ReadbackField(uiReadback)) quoteStatus = 'pending';
 
   const expComps = Array.isArray(rawQuote.expected_components) ? rawQuote.expected_components : null;
   const singleExpectedCompId = expComps && expComps.length === 1 && expComps[0]?.qty_per_saleable_set === 1 && nonemptyStr(expComps[0]?.component_id)
@@ -281,20 +285,22 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
 
   const hasStructuredSettlementObs = Boolean(
     rawQuote.settlement_observation ||
-    (isPlainObject(rawQuote.ui_readback) && (
-      rawQuote.ui_readback.quantity_field_blurred !== undefined ||
-      rawQuote.ui_readback.regular_goods_cny_total !== undefined ||
-      rawQuote.ui_readback.applied_sku_quantities !== undefined
+    (isPlainObject(uiReadback) && (
+      uiReadback.quantity_field_blurred !== undefined ||
+      uiReadback.regular_goods_cny_total !== undefined ||
+      uiReadback.applied_sku_quantities !== undefined
     )),
   );
   let settlementReadbackIssue = null;
+  let verifiedCheckoutTotal = null;
+  let checkoutTotalConfirmed = false;
   if (hasStructuredSettlementObs && ['verified', 'superseded_uncompetitive'].includes(quoteStatus)) {
     const filePageId = rawQuote.page_id ?? 1;
     const fileObsId = rawQuote.observation_id ?? (screenshot ? `file-quote-${quoteId}-${screenshot.sha256.slice(0, 16)}` : null);
     const settlementObs = rawQuote.settlement_observation ?? {
       page_id: filePageId,
       observation_id: fileObsId,
-      ui_readback: { redacted_destination: destination, ...rawQuote.ui_readback },
+      ui_readback: { redacted_destination: destination, ...uiReadback },
       screenshot: screenshot ? {
         page_id: filePageId,
         observation_id: fileObsId,
@@ -304,14 +310,27 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
       } : null,
     };
     const settlementCheck = verify1688SettlementReadback(
-      { sku_lines: skuLines, allocated_sets: orderUnits, total_goods_cny: goodsTotal },
+      { sku_lines: skuLines, allocated_sets: orderUnits },
       settlementObs,
     );
     if (!settlementCheck.ok) {
-      quoteStatus = 'pending';
       settlementReadbackIssue = settlementCheck.missing_or_mismatched;
+    } else if (settlementCheck.screenshot_sha256 !== screenshot?.sha256) {
+      settlementReadbackIssue = 'screenshot';
+    } else if (signedCheckoutTotal !== null) {
+      const matchesUi = signedCheckoutTotal === uiReadback.regular_goods_cny_total;
+      const matchesList = signedCheckoutTotal === listGoodsTotal || (exactTotal && signedCheckoutTotal === roundBigRat(exactTotal.n, exactTotal.d, 2));
+      if (matchesUi && matchesList) {
+        checkoutTotalConfirmed = true;
+      } else if (matchesUi && signedLines?.length >= 2 && attributes.goods_first_order_promotion === false) {
+        checkoutTotalConfirmed = true;
+        verifiedCheckoutTotal = signedCheckoutTotal;
+      }
     }
   }
+  if (signedCheckoutTotal !== null && !checkoutTotalConfirmed) settlementReadbackIssue ??= 'regular_goods_cny_total';
+  if (settlementReadbackIssue && ['verified', 'superseded_uncompetitive'].includes(quoteStatus)) quoteStatus = 'pending';
+  const goodsTotal = verifiedCheckoutTotal ?? listGoodsTotal;
   const actualCompleteSets = ['verified', 'superseded_uncompetitive'].includes(quoteStatus)
     ? Math.min(orderUnits, rawQuote.actual_complete_sets ?? orderUnits) : 0;
   // The observed net weight applies to the selected checkout SKU. A mixed-SKU kit needs a weight for each line.
@@ -349,7 +368,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     pricing_basis: rawQuote.pricing_basis ?? 'bare_goods_1688',
     bare_goods_screening: rawQuote.bare_goods_screening !== false,
     require_ui_readback: true,
-    ui_readback: isPlainObject(rawQuote.ui_readback) ? rawQuote.ui_readback : null,
+    ui_readback: isPlainObject(uiReadback) ? uiReadback : null,
     ...(settlementReadbackIssue ? { settlement_readback_issue: settlementReadbackIssue } : {}),
     sensitive_freebie_flags: resolvedFreebieFlags,
     ...(vis ? { vision_inspection: vis, vision_receipt_sha256: inspection.receipt_sha256 } : {}),
@@ -362,6 +381,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     actual_complete_sets: actualCompleteSets,
     complete_set_verified: quoteStatus === 'verified' && actualCompleteSets >= BUSINESS_THRESHOLDS.min_order_units,
     goods_cny_total: goodsTotal,
+    ...(verifiedCheckoutTotal !== null ? { regular_goods_cny_total: verifiedCheckoutTotal } : {}),
     domestic_freight_cny_total: finite(rawQuote.domestic_freight_cny_total) ? rawQuote.domestic_freight_cny_total : null,
     goods_first_order_promotion: Boolean(rawGoodsPromo === true),
     freight_first_order_promotion: Boolean(rawQuote.freight_first_order_promotion),
@@ -394,9 +414,8 @@ function setFactoryChecks(candidate, entry, form, quotes, baseDir) {
   const kit = quotes.find(verifiedSelectionQuote);
   candidate.judgments ??= {};
   candidate.judgments.existing_solution_fit = kit
-    ? { complete_set_verified: true, anchor: kit.vision_inspection.spec_match_verdict === 'exact_match' ? 4 : null,
-        sample_check_required: kit.vision_inspection.spec_match_verdict !== 'exact_match',
-        reason: '同厂同规格的齐套回执与百套结算截图均已核对。', evidence: [kit.vision_receipt_sha256] }
+    ? { complete_set_verified: true, anchor: null, sample_check_required: true,
+        reason: '已核对同厂齐套与百套结算。实际使用表现待拿样或向工厂确认。', evidence: [kit.vision_receipt_sha256] }
     : { complete_set_verified: false, anchor: null, reason: '当前规格尚缺齐套报价实证。', evidence: [] };
   candidate.selection_checks = {
     vision_status: matched ? 'passed' : mismatch ? 'mismatch' : gaps ? 'gaps_found' : 'missing', vision: matched, readback: passed,
@@ -479,7 +498,7 @@ function verifiedPreflight(candidate, profile) {
   const range = period.diagnostics?.economics?.margin_range;
   const checks = candidate.selection_checks;
   let reason = null;
-  if (candidate.sp_api_calibration?.restrictions?.hard_category_ban) reason = 'sp_api_hard_category_ban';
+  if (hasApplicableSpApiCategoryBan(candidate)) reason = 'sp_api_hard_category_ban';
   else if (!checks?.price_band || !checks.visual_peers || !checks.main_entry || !checks.pagination) reason = 'missing_source_receipts';
   else if (period.screening?.conditions?.some(condition => condition.id !== 'margin' && ['fail', 'defer'].includes(condition.status))) reason = 'non_cost_screen_failed';
   else if (!range?.every(finite) || !checks.vision || !checks.readback) reason = 'gate1b_uncomputed_margin';
@@ -729,17 +748,32 @@ function applySavedCardResearch(candidate, entry, {
   const { attachments, missing, rubricInputShas } = readCardStep5Receipts({ ...proof.rubricPackets, ...packets }, form, specBaseDir,
     { store, receiptLedger, evidenceReader, sources, publicDesignPatents: candidate.public_design_patents });
   const judgments = candidate.judgments ??= {};
-  for (const id of ['supported_opportunity', 'purchase_entry_match']) {
+  let solutionFit = null;
+  for (const id of ['supported_opportunity', 'purchase_entry_match', 'existing_solution_fit']) {
     const rubric = attachments.rubrics.find(fact => fact.output.item_id === id);
-    if (!proof.main || !proof.peers.selected.size || !rubric) {
-      judgments[id] = { anchor: null, reason: '缺少绑定当前规格和实际来源的判断回执。', evidence: [] };
+    const isSolutionFit = id === 'existing_solution_fit';
+    if (!rubric || (!isSolutionFit && (!proof.main || !proof.peers.selected.size))) {
+      if (!isSolutionFit) judgments[id] = { anchor: null, reason: '缺少绑定当前规格和实际来源的判断回执。', evidence: [] };
       continue;
     }
     sources.set(rubric.sha, { source: rubric.task, receipt_sha256: rubric.sha, observed_at: null, verified_on: candidate.card_as_of_date });
     const item = profile.group_budgets.flatMap(group => group.items).find(row => row.id === id);
     const level = ['none', 'weak', 'moderate', 'strong'].indexOf(rubric.output.support_level);
-    judgments[id] = { anchor: item.mapping.anchors[level]?.score ?? null, reason: rubric.output.reason,
-      route: rubric.output?.route ?? rubric.route ?? null, evidence: [...rubric.output.evidence_refs, rubric.sha] };
+    const judgment = { anchor: item.mapping.anchors[level]?.score ?? null, reason: rubric.output.reason,
+      evidence: [...rubric.output.evidence_refs, rubric.sha] };
+    if (!isSolutionFit) {
+      judgments[id] = { ...judgment, route: rubric.output?.route ?? rubric.route ?? null };
+      continue;
+    }
+    const kitEvidence = judgments.existing_solution_fit?.evidence ?? [];
+    if (judgments.existing_solution_fit?.complete_set_verified !== true) continue;
+    if (rubric.output.status !== 'unknown' && judgment.anchor !== null) {
+      solutionFit = {
+        ...judgment,
+        evidence: [...new Set([...kitEvidence, ...judgment.evidence])],
+        sample_check_required: rubric.output.sample_check_required === true,
+      };
+    }
   }
   const evidence = attachments.qualitative_inputs.evidence;
   if (evidence.length) {
@@ -750,7 +784,8 @@ function applySavedCardResearch(candidate, entry, {
     const refPriceUsd = candidate.screening?.reference_price_usd?.value ?? null;
     const facts = resolveStage1QualitativeJudgments({
       ...attachments.qualitative_inputs, default_target_variant_asin: candidate.screening?.reference_price_usd?.target_variant_asin,
-      spec_verification: candidate.judgments?.existing_solution_fit, patent_visual_comparisons: attachments.patent_visual_comparisons,
+      spec_verification: candidate.judgments?.existing_solution_fit, existing_solution_fit: solutionFit,
+      patent_visual_comparisons: attachments.patent_visual_comparisons,
       public_design_patents: candidate.public_design_patents, patent_view_gaps: packets?.patent_view_gaps,
       market_seller_count: marketSellerCount, reference_price_usd: refPriceUsd,
     });
@@ -1123,7 +1158,7 @@ export function prepareLiveBatch({
           observed_at: search.observed_at, verified_on: cardDay });
       }
     }
-    const finalCand = cand;
+    const finalCand = nonemptyStr(cand.form) ? cand : { ...cand, form: savedForm.buyer_task ?? savedForm.label };
     setFactoryChecks(finalCand, entry, savedForm, quotesForSpec, specBaseDir);
     attachSelectionPresentation(finalCand, { entry, form: savedForm, quotes: quotesForSpec, baseDir: specBaseDir });
     ensureCandidateEvidenceRegistry(finalCand, sources);

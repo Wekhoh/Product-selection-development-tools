@@ -5,6 +5,7 @@ import {
   ratCmp, ratMax, ratMin, ratToNumber, subBigRat as ratSub, toBigRat as ratFromNumber,
 } from './utils/rational.mjs';
 import { applySelectionHold, factoryMarginScreen } from './selection-holds.mjs';
+import { group1688FactoryAliases } from './sourcing-factories.mjs';
 // Offline trial calculations, with revision-50 replay. Importing performs no I/O.
 import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews, toUsSiteCalendarDate, calendarDayDiff } from './observations.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
@@ -31,6 +32,7 @@ const EXPECTED_ITEMS = [
 ];
 const EXPECTED_GROUPS = ['profit', 'suggested_bid_pressure', 'niche_demand', 'market_entry',
   'normal_newcomer', 'need_fit', 'product_risk_and_operations', 'rights_and_requirements'];
+const SAMPLE_PENDING_REASON_ZH = '待拿样或问工厂核实后评分。';
 
 const addRanges = (a, b) => [a[0] + b[0], a[1] + b[1]];
 const span = values => [Math.min(...values), Math.max(...values)];
@@ -254,8 +256,13 @@ function resolvePackCount(record, fallbackText = null) {
 }
 
 function scoreJudgment(item, input, ctx, profile = null, candidate = null) {
+  const physicalSampleItem = Object.hasOwn(R59_PHYSICAL_SAMPLE_LABELS, item.id);
   if (input?.anchor === null || input?.anchor === undefined) {
-    return missing(item, text(input?.reason) ? input.reason : 'The rubric judgment is unavailable and needs evidence.', input);
+    const defaultReason = physicalSampleItem ? SAMPLE_PENDING_REASON_ZH : 'The rubric judgment is unavailable and needs evidence.';
+    return missing(item, text(input?.reason) ? input.reason : defaultReason, input);
+  }
+  if (physicalSampleItem && (blocksSampleDeferral(input) || input.sample_check_required === true || input.defer_to_sample === true)) {
+    return missing(item, input.reason ?? SAMPLE_PENDING_REASON_ZH, input);
   }
   if ((profile?.revision ?? 0) >= 59 && item.id === 'feasible_light_differentiation') {
     if (input?.reviews_inspected === false) {
@@ -727,19 +734,10 @@ function scoreNatural(member, ctx, profile, cohortPeriod = null, cohortGrain = n
   const counts = Object.fromEntries(['sellersprite', 'sif'].map(source => [source,
     Object.fromEntries(['organic', 'ad'].map(channel => [channel,
       readNumber(input.keyword_counts?.[source]?.[channel], 'count', ctx, { integer: true }).value]))]));
-  const ssOrg = counts.sellersprite.organic;
-  const ssAd = counts.sellersprite.ad;
-  const coverageExposureMismatch = reading.value !== null && ssOrg !== null &&
-    reading.value < 0.35 &&
-    (ssOrg >= 50 || (ssOrg >= 20 && ssAd !== null && ssOrg >= ssAd * 1.5));
   return {
     score: reading.value === null ? null : Math.min(reading.value / profile.measurement.newcomer_natural_visibility_example_score.full_points_at, 1),
     reason: reading.reason, input, keyword_counts: counts,
     source_label: Object.values(counts.sellersprite).some(value => value !== null) ? 'sif_with_sellersprite_corroboration' : 'sif_only',
-    ...(coverageExposureMismatch ? {
-      coverage_exposure_mismatch: true,
-      coverage_exposure_diagnosis: '覆盖广、曝光弱：SellerSprite 收录自然词数较多，但 SIF 近30天自然曝光占比偏低（仅反映口径与曝光不匹配，具体自然坑位与广告结构须结合核心词排名及流量结构进一步核实）。',
-    } : {}),
   };
 }
 
@@ -1221,13 +1219,13 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
         rawSummary?.has_drop === true ||
         normalizedEvents.some(e => e.direction === 'drop'),
       );
-      const hasLegacyOrHighRatingAnomaly = Boolean(
+      const watch = Boolean(
+        member?.review_anomaly_watch === true ||
         member?.keepa_review_anomaly === true ||
         member?.review_velocity_anomaly === true ||
-        member?.suspected_merged_or_vine_spike === true ||
-        (ratingsReading.value !== null && ratingsReading.value >= 100 && record.age_days !== null && record.age_days <= 90),
+        member?.suspected_merged_or_vine_spike === true,
       );
-      if (!hasJump && !hasDrop && normalizedEvents.length === 0 && !hasLegacyOrHighRatingAnomaly) return;
+      if (!hasJump && !hasDrop && !watch) return;
       const formatEventZh = ev => {
         const dStr = ev.date_from && ev.date_to && ev.date_from !== ev.date_to
           ? `${ev.date_from}→${ev.date_to} `
@@ -1247,7 +1245,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
             ? `90天内新品 ${asinLabel} Keepa 评论变动：${normalizedEvents.map(formatEventZh).join('；')}（非阻断提示，零扣分，请人工核查变体归属与 Vine/VP/直评构成）。`
             : (hasJump || hasDrop)
               ? `90天内新品 ${asinLabel} 存在 Keepa 评论${dirWords}标记：请人工核查最早评论日期、变体归属与 Vine/VP/直评构成（非阻断提示，零扣分）。`
-              : `90天内新品 ${asinLabel} 评价数达 ${ratingsReading.value ?? '高'} 条或存在 Keepa 评论陡增标记：请人工核查最早评论日期、变体归属与 Vine/VP/直评构成（非阻断提示，不一刀切淘汰）。`;
+              : `新品 ${asinLabel} 的评论变动待核查。请核对最早评论日期、变体归属与 Vine/VP/直评构成。`;
       record.keepa_review_anomaly_advisory = anomalyNote;
       reviewAnomalyAdvisories.push({
         asin: member.asin ?? null,
@@ -1296,10 +1294,13 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       continue;
     }
 
-    if (member?.old_reviews_predate_launch === true) {
+    const hasPrelaunchReviews = member?.old_reviews_predate_launch === true;
+    if (hasPrelaunchReviews || member?.confirmed_abnormal_review_manipulation === true) {
       if (hasEvidence(member.evidence, ctx) && !badUnitsWindow && R58_COMPARABLE_VERDICTS.has(member.comparability_verdict)) {
         record.effective_status = 'excluded';
-        record.reason = text(member.reason) ? member.reason : 'Supported old reviews predate the purported recent launch; excluded from the normal-start reference.';
+        record.reason = hasPrelaunchReviews
+          ? (text(member.reason) ? member.reason : 'Supported old reviews predate the purported recent launch; excluded from the normal-start reference.')
+          : '已有异常操纵评论证据，已排除这条起步样本。';
         const relevantForStrat = inBsrWindow && !(record.age_days < 30 && unitsReading.exactZero);
         const missingStatsRaw = ratingsReading.value === null || unitsReading.value === null;
         const poolEligible = relevantForStrat && !missingStatsRaw;
@@ -1307,10 +1308,10 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       } else {
         record.effective_status = 'pending';
         record.reason = !R58_COMPARABLE_VERDICTS.has(member.comparability_verdict)
-          ? 'Old-review exclusion requires explicit comparability_verdict ("comparable"/"same_task" or "excluded_different_task").'
+          ? 'Review-based exclusion requires explicit comparability_verdict ("comparable"/"same_task" or "excluded_different_task").'
           : badUnitsWindow
             ? 'Newcomer units_30d observation must cover the aligned 30-day cohort window.'
-            : 'The asserted old-review conflict lacks valid evidence references.';
+            : 'The asserted review conflict lacks valid evidence references.';
         pushClassified('pending', false);
       }
       continue;
@@ -1777,14 +1778,12 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
   let stratifiedMeta = { applied: false, active_pool_size: nActive };
   let scoringPool = evalQualified;
 
-  if (nActive <= 5) {
-    if (evalUnsampled.length > 0) {
+  if (evalUnsampled.length > 0) {
+    if (nActive <= 5) {
       diagnostics.examples = evalQualified.map(stripInternalRat);
       return pending('Stratified sampling (unsampled_stratified) is only permitted when N_active > 5.');
     }
-  } else {
-    // Deterministic 5-quintile stratification is unconditionally triggered by deduplicated N_active > 5
-    // so input-label switching between qualified and unsampled_stratified can never game the score.
+    // Archived cohorts with explicitly unsampled rows retain their stratified estimate.
     const allActiveEval = [...evalQualified, ...evalUnsampled];
     const qualifiedMap = new Map(evalQualified.map(r => [memberKey(r), r]));
     const seenKeys = new Set(allActiveEval.map(memberKey));
@@ -2032,7 +2031,9 @@ function datedScenario(scenario, economics, ctx, profile, forceSensitivityOnly =
 function validateR58PriceAnchor(anchor, ctx, minFloor = 29.99) {
   const reading = readNumber(anchor, 'USD', ctx, { min: Number.MIN_VALUE });
   if (reading.value === null) return { supported: false, value: null, min_value: null, max_value: null, reason: anchor?.reason ?? 'A supported positive matched-spec FBA reference price is required.' };
-  if (anchor.matched_spec !== true) return { supported: false, value: null, min_value: null, max_value: null, reason: 'Reference price must explicitly confirm matched_spec: true.' };
+  if (anchor.matched_spec !== true && anchor.flexible_comparable_pricing !== true) {
+    return { supported: false, value: null, min_value: null, max_value: null, reason: 'A reference price requires an evidenced exact or functional comparable.' };
+  }
   if (!text(anchor.target_variant_asin)) return { supported: false, value: null, min_value: null, max_value: null, reason: 'Revision 58 requires target_variant_asin on the reference price anchor.' };
   if (anchor.fulfillment_channel !== 'FBA') return { supported: false, value: null, min_value: null, max_value: null, reason: 'Revision 58 primary reference price must be fulfillment_channel: "FBA" (FBM benchmarks belong in stress_scenarios[]).' };
   if (anchor.sales_history_supported !== true) return { supported: false, value: null, min_value: null, max_value: null, reason: 'Revision 58 reference price requires sales_history_supported: true.' };
@@ -2665,12 +2666,9 @@ function scoreEconomics(economics, ctx, profile, defs, priceRefR58 = null, expec
   if (marginsComplete) {
     const allFail = activeScenarios.every(s => !s.margin_eligible);
     const allPass = activeScenarios.every(s => s.margin_eligible);
-    const distinctFactories = new Set(
-      activeScenarios
-        .map(s => resolveVerifiedFactoryKey(s.input))
-        .filter(Boolean),
-    );
-    diagnostics.second_factory_quote_needed = !allPass && distinctFactories.size < BUSINESS_THRESHOLDS.max_1688_factories_to_check;
+    const verifiedFactories = activeScenarios.map(scenario => scenario.input).filter(resolveVerifiedFactoryKey);
+    diagnostics.second_factory_quote_needed = !allPass &&
+      group1688FactoryAliases(verifiedFactories).length < BUSINESS_THRESHOLDS.max_1688_factories_to_check;
     if (allFail) {
       marginStatus = 'fail';
       marginReason = 'The supported margin upper bound is below the existing 30% floor.';
@@ -2768,6 +2766,11 @@ function scoreEconomics(economics, ctx, profile, defs, priceRefR58 = null, expec
     screening: { id: 'margin', status: marginStatus, reason: marginReason, range: diagnostics.margin_range }, diagnostics };
 }
 
+export function hasApplicableSpApiCategoryBan(candidate) {
+  const calibration = candidate?.sp_api_calibration;
+  return calibration?.price_reference_only !== true && calibration?.restrictions?.hard_category_ban === true;
+}
+
 function screenCandidate(candidate, ctx, profit, items, profile, periodId = null) {
   const priceInput = candidate.screening?.reference_price_usd;
   const r58Anchor = validateR58PriceAnchor(priceInput, ctx);
@@ -2849,7 +2852,7 @@ function screenCandidate(candidate, ctx, profit, items, profile, periodId = null
   const sdrInput = candidate?.judgments?.specific_design_rights;
   const tmInput = candidate?.judgments?.trademark_conflicts;
   const aprInput = candidate?.judgments?.applicable_public_requirements;
-  const spApiHardBan = candidate?.sp_api_calibration?.restrictions?.hard_category_ban === true;
+  const spApiHardBan = hasApplicableSpApiCategoryBan(candidate);
   const rightsStatus = (sdrInput?.proven_conflict === true || tmInput?.proven_conflict === true)
     ? 'fail'
     : (rights.status === 'scored' ? (rights.score === 0 ? 'fail' : 'pass') : 'pending');
@@ -3277,12 +3280,16 @@ const R59_MANDATORY_CORE_ITEM_IDS = Object.freeze([
   'low_return_preference',
 ]);
 
-const R59_SAMPLE_DEFERRED_ITEM_LABELS = Object.freeze({
+const R59_PHYSICAL_SAMPLE_LABELS = Object.freeze({
   existing_solution_fit: '现有方案契合度（英文说明书／配件编码等拿样核对）',
   feasible_light_differentiation: '低成本微改可行性（拿样后工厂工艺核对）',
   storage_tolerance: '仓储耐受度（拿样受潮／堆码核对）',
   transport_tolerance: '运输耐受度（拿样跌落／内衬核对）',
   routine_complexity: '日常运营复杂度（1688 问厂确认质检／备件细节）',
+});
+
+const R59_SAMPLE_DEFERRED_ITEM_LABELS = Object.freeze({
+  ...R59_PHYSICAL_SAMPLE_LABELS,
   specific_design_rights: '具体外观／结构权利（待拿实物比对 1–2 件近似专利号）',
   applicable_public_requirements: '适用合规与材料申报（如木头拉丁学名／检测报价待问工厂）',
 });
@@ -3350,6 +3357,11 @@ function computeR59CoreAndRemainingSummary(items, profit) {
   };
 }
 
+function blocksSampleDeferral(judgment) {
+  return judgment?.proven_conflict === true || judgment?.material_conflict === true || judgment?.supported === false ||
+    judgment?.complete_set_verified === false || judgment?.bare_part_only === true || judgment?.rejected_spec === true;
+}
+
 function evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, screening, periodCoverageOk) {
   if (!periodCoverageOk) return { eligible: false, items: [] };
   if (candidate?.sourcing_disposition === 'private_mold_reserved') return { eligible: false, items: [] };
@@ -3381,20 +3393,10 @@ function evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, scre
     }
   }
 
-  const aprItem = itemById.get('applicable_public_requirements');
-  const aprInput = candidate?.judgments?.applicable_public_requirements;
-  const sdrInput = candidate?.judgments?.specific_design_rights;
-  if (
-    aprInput?.proven_conflict === true ||
-    aprInput?.hard_ban === true ||
-    sdrInput?.proven_conflict === true ||
-    candidate?.sp_api_calibration?.restrictions?.hard_category_ban === true ||
-    aprInput?.prescreen_completed === false ||
-    sdrInput?.prescreen_completed === false ||
-    aprInput?.registry_unavailable === true ||
-    sdrInput?.registry_unavailable === true ||
-    (aprItem?.status === 'scored' && aprItem.score === 0 && aprInput?.hard_ban === true)
-  ) {
+  const publicPrescreens = ['specific_design_rights', 'applicable_public_requirements'].map(id => candidate.judgments?.[id]);
+  if (hasApplicableSpApiCategoryBan(candidate) || publicPrescreens.some(judgment =>
+    judgment?.prescreen_completed !== true || judgment.registry_unavailable === true || judgment.hard_ban === true ||
+    blocksSampleDeferral(judgment) || !hasEvidence(judgment.evidence, ctx))) {
     return { eligible: false, items: [] };
   }
 
@@ -3407,33 +3409,18 @@ function evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, scre
       return { eligible: false, items: [] };
     }
     const j = candidate?.judgments?.[it.id];
-    if (!j || typeof j !== 'object' || j.proven_conflict === true || j.material_conflict === true || j.supported === false) {
+    if (blocksSampleDeferral(j) || (j != null && (typeof j !== 'object' || Array.isArray(j)))) {
       return { eligible: false, items: [] };
     }
-    if (!text(j.reason) || !hasEvidence(j.evidence, ctx)) {
+    const needsSample = j?.sample_check_required === true || j?.defer_to_sample === true;
+    if ((!Object.hasOwn(R59_PHYSICAL_SAMPLE_LABELS, it.id) || j?.anchor != null) && !needsSample) {
       return { eligible: false, items: [] };
-    }
-    if (it.id === 'existing_solution_fit') {
-      if (j.complete_set_verified === false || j.bare_part_only === true || j.rejected_spec === true) {
-        return { eligible: false, items: [] };
-      }
-      if (j.complete_set_verified !== true && j.sample_check_required !== true) {
-        return { eligible: false, items: [] };
-      }
-    } else if (it.id === 'specific_design_rights' || it.id === 'applicable_public_requirements') {
-      if (j.prescreen_completed !== true || (j.sample_check_required !== true && j.defer_to_sample !== true)) {
-        return { eligible: false, items: [] };
-      }
-    } else {
-      if (j.sample_check_required !== true && j.defer_to_sample !== true) {
-        return { eligible: false, items: [] };
-      }
     }
     deferredList.push({
       id: it.id,
       label: R59_SAMPLE_DEFERRED_ITEM_LABELS[it.id],
       weight: it.weight,
-      reason: j.reason.trim(),
+      reason: text(j?.reason) ? j.reason.trim() : SAMPLE_PENDING_REASON_ZH,
     });
   }
 

@@ -1197,3 +1197,32 @@ test('Issue #23 (ADR-0001): steady-state multi-warehouse $0 placement decouples 
   });
   assert.equal(g1aScopeBlock.status, 'sensitivity_only');
 });
+
+
+test('profit healthcheck charges mature 15% ads against selling price with refund-net denominator and volumetric headhaul counts partial last cartons', async () => {
+  const { calculateProfitHealthcheck2027, computeHeadhaulWithA4Rules } = await import('../src/fba-calculator.mjs');
+  const { makeStandardGate1AScenario } = await import('./helpers/checkout-fixtures.mjs');
+  const { BUSINESS_THRESHOLDS } = await import('../src/business-thresholds.mjs');
+  const profitSpec = {
+    ...makeStandardGate1AScenario({ price_usd: 50, ongoing_coupon_usd: 5, refund_fraction: 0.2 }),
+    goods_cny_per_unit: 50,
+  };
+  const healthcheck = calculateProfitHealthcheck2027(profitSpec);
+  const result = healthcheck.realized_2027_off_peak;
+  assert.equal(healthcheck.net_effective_price_usd, 45);
+  assert.equal(result.status, 'verified');
+  const expectedMature = (result.contribution_usd - BUSINESS_THRESHOLDS.ad_sensitivity_fraction * 45) / 36;
+  assert.ok(Math.abs(result.ad_15pct_margin - expectedMature) < 1e-9);
+  const pending = calculateProfitHealthcheck2027({ ...profitSpec, headhaul_usd: undefined });
+  assert.equal(pending.realized_2027_off_peak.ad_15pct_margin, null);
+
+  for (const count of [{ carton_count: 4 }, {}]) {
+    const hh = computeHeadhaulWithA4Rules({
+      ...count, units_per_carton: 30, carton_cm: [60, 50, 40], weight_per_carton_kg: 15,
+      actual_weight_kg_total: 52, rate_cny_per_kg: 10.5, bond_cny_per_kg: 0,
+    }, 7, 100, { isR59: true });
+    assert.equal(hh.amount_usd, 1.2);
+    assert.equal(hh.a4_applied.volumetric_weight_kg_total, 80);
+    assert.equal(hh.a4_applied.billed_total_kg, 80);
+  }
+});

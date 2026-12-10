@@ -26,6 +26,23 @@ export function reportedVariationCount(row) {
   return null;
 }
 
+export function listingRatingCount(row) {
+  const fields = ['rating_count', 'ratingCount', 'total_rating_count', 'totalRatingCount'];
+  const valid = value => Number.isSafeInteger(value) && value >= 0;
+  const usSummary = Array.isArray(row?.summaries) && row.summaries.find(summary =>
+    (summary?.marketplaceId ?? summary?.marketplace_id) === 'ATVPDKIKX0DER');
+  for (const field of fields) {
+    if (valid(row?.[field])) return row[field];
+    if (valid(usSummary?.[field])) return usSummary[field];
+    const attributes = row?.attributes?.[field];
+    const usAttribute = Array.isArray(attributes) && attributes.find(attribute =>
+      (attribute?.marketplace_id ?? attribute?.marketplaceId) === 'ATVPDKIKX0DER' && valid(attribute.value));
+    if (usAttribute) return usAttribute.value;
+  }
+  // SellerSprite ASIN listings call the total count reviewCount and carry the star mean separately.
+  return [row?.reviewCount, row?.review_count].find(valid) ?? null;
+}
+
 /** The card owns the observation window. A receipt can supply a range or only its cutoff. */
 export function trailing30DayWindow(cardDay) {
   const end = toUsSiteCalendarDate(cardDay);

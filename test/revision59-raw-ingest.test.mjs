@@ -9,6 +9,7 @@ import {
   resolveStage1QualitativeJudgments,
   buildPairedSeasonalOperatingPeriods,
   ingestTrialSpecification,
+  mergeKeepaReceiptIntoListingRow,
 } from '../src/raw-ingest.mjs';
 import {
   extractVerifiedAsinSetFromRawPayloads,
@@ -32,6 +33,20 @@ const FIXTURE_PATH = join(REPO_ROOT, 'fixtures', 'synthetic-batch.json');
 
 const r59Profile = JSON.parse(readFileSync(R59_PROFILE_PATH, 'utf8'));
 const fixture = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8'));
+
+test('V4 listing merge accepts sparse dated prices spanning the full Keepa observation window', () => {
+  const listing = { asin: 'B0SYN00SP1' };
+  const keepa = { ok: true, status: 'parsed', has_timestamps: true, keepa_90d_steady: true,
+    window_90d: { calendar_span_days: 90, sampled_days: 2, price_observation_count: 2, median_usd: 44.99 } };
+  const merged = mergeKeepaReceiptIntoListingRow(listing, keepa);
+  assert.equal(merged.keepa_90d_steady, true);
+  assert.equal(merged.keepa_90d_median_usd, 44.99);
+  for (const changes of [{ price_observation_count: 1 }, { calendar_span_days: 89 }]) {
+    const invalid = mergeKeepaReceiptIntoListingRow(merged, { ...keepa, window_90d: { ...keepa.window_90d, ...changes } });
+    assert.equal(invalid.keepa_90d_steady, false);
+    assert.equal(invalid.keepa_90d_median_usd, undefined);
+  }
+});
 
 test('a SKU-verified review can be inspected while the feasibility of an improvement remains unknown', () => {
   const citation = { sku_verified: true, variant_sku: 'synthetic sliding door', excerpt: 'A synthetic observation.' };
@@ -204,15 +219,20 @@ test('Slice 3B: Stage-1 vs Stage-2 qualitative judgments unlock & paired seasona
   const baseCand = structuredClone(fixture.candidates[0]);
   const evId = baseCand.evidence[0].id;
 
-  // 1) Public evidence sufficient -> unlocks #16 (3/4), #17 (0/1 ready-stock no-mod), #20 (3/3 + oligopoly patent tag), #21 (1/2 + compliance tags)
+  // Approved Step 5 fit evidence unlocks #14. An uninspected review rubric stays pending.
   const unlocked = resolveStage1QualitativeJudgments({
     evidence: [evId],
     spec_verification: {
       complete_set_verified: true,
-      anchor: 3,
       reason: '合成现货规格含完整组件与配件，无需开模即可覆盖目标买法。',
+      evidence: [evId],
     },
-    review_judge: null, // Pre-review-mining ready-stock needs no modification -> 0/1!
+    existing_solution_fit: {
+      anchor: 3,
+      reason: '核对套装与差评后，核心使用成立，锁扣仍有余隙。',
+      evidence: [evId],
+    },
+    review_judge: null,
     rights_prescreen: {
       specific_design_rights: { status: 'no_public_hit_observed', summary: 'USPTO/Google Patents 初查未见同结构冲突。' },
       applicable_public_requirements: {
@@ -233,7 +253,7 @@ test('Slice 3B: Stage-1 vs Stage-2 qualitative judgments unlock & paired seasona
   assert.ok(unlocked.objective_tags.includes('寡头高利·二阶段专利预警'));
   assert.ok(unlocked.objective_tags.includes('留存后二阶段实物细节专利复核'));
 
-  // Spec omission/contradiction keeps #16 pending!
+  // Incomplete kits cannot establish fitness.
   const specMismatch = resolveStage1QualitativeJudgments({
     evidence: [evId],
     spec_verification: {
@@ -1202,7 +1222,7 @@ test('Batch A1 Req 4 & Astra #2/#11: Keepa newcomer review jump/drop provenance,
     asin: 'B0SYNREV02', series: { price: [45, 45, 45], reviews: [2, 3, 35] },
   }, { age_days: 30 });
   assert.equal(undatedJump.review_trajectory.has_jump_event, true);
-  assert.equal(undatedJump.review_trajectory.newcomer_review_anomaly_hint, true);
+  assert.equal(undatedJump.review_trajectory.newcomer_review_anomaly_hint, false);
   assert.equal(undatedJump.review_trajectory.events[0].date_from, null);
   assert.equal(undatedJump.review_trajectory.events[0].date_to, null);
 

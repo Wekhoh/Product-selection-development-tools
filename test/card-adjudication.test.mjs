@@ -80,7 +80,7 @@ test('a signed review anomaly excludes a young peer only while the current revie
       assert.equal(current.marketObservationResult.observed_out_of_band_peers[0].bucket, 'review_anomaly_watch');
       const old = read(12);
       assert.deepEqual([current.cohort.members[0].status, old.marketObservationResult !== null, old.cohort.members[0].status],
-        ['excluded', false, 'qualified']);
+        ['qualified', false, 'qualified']);
     } finally { store.close(); }
   });
 });

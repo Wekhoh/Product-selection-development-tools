@@ -504,7 +504,7 @@ test('discovery metadata, promotion tracks, workflow contracts and source attrib
 // ============================================================================
 // P1-2, P1-3, P1-4: 6 Operational Disclosures, r58 Report Polish, Negotiation Appendix
 // ============================================================================
-test('P1-2/P1-3/P1-4: 6 deterministic operational disclosures, break_even_click_cvr, coverage-vs-exposure diagnosis, >100 sets label, 4 filter pills, split seasonal nav, and folded negotiation appendix', () => {
+test('operational disclosures, bid diagnostics, corroborating keyword counts, and report navigation', () => {
   const cand = structuredClone(fixture.candidates[0]);
   cand.id = 'cand-full-ops';
   // Trigger >100 order_units (360 -> MOQ >= 300 alert!), Amazon 1P, private A4 freight tariff flags, sensitive freebie, ADD/CVD, and 2027-01-11 bundle warning!
@@ -526,7 +526,7 @@ test('P1-2/P1-3/P1-4: 6 deterministic operational disclosures, break_even_click_
   };
   cand.review_notes = [{ tag: 'CALIBRATION_NOTE', reviewer: 'qa', date: '2026-11-20', note: 'Checked 6 operational disclosures.' }];
 
-  // Trigger SS organic high vs SIF natural low -> 覆盖广、曝光弱!
+  // Preserve separate SellerSprite keyword coverage and SIF exposure observations.
   const nc0 = cand.newcomer_cohort.members[0];
   nc0.natural.value = 0.22;
   nc0.natural.keyword_counts = {
@@ -559,12 +559,12 @@ test('P1-2/P1-3/P1-4: 6 deterministic operational disclosures, break_even_click_
   }
   assert.ok(sc.diagnostics.economics.break_even_click_cvr);
   assert.ok(sc.diagnostics.economics.break_even_click_cvr.scenarios[0].break_even_click_cvr > 0);
-  assert.equal(sc.diagnostics.newcomers.examples[0].natural.coverage_exposure_mismatch, true);
+  assert.equal(sc.diagnostics.newcomers.examples[0].natural.coverage_exposure_mismatch, undefined);
 
   const html = renderReport(res, batch);
   assert.match(html, /运营排雷与实操核查（6 项零否决披露 · 6 项预警）/);
   assert.match(html, /2027-01-11/);
-  assert.match(html, /覆盖广、曝光弱/);
+  assert.doesNotMatch(html, /覆盖广、曝光弱/);
   assert.match(html, /1688到深含运（360套）/);
   assert.match(html, /约 ¥/);
   assert.match(html, /id="filter-pending"/);

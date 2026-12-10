@@ -1,7 +1,7 @@
 import { runOptionalStage12LunaTriage } from './pipeline.mjs';
-import { factorySearchState, isQuoteBareGoods } from './sourcing-factories.mjs';
+import { factorySearchState, group1688FactoryAliases, isQuoteBareGoods } from './sourcing-factories.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, CALCULATOR_1688_FLOOR_PRICE_NAME_ZH } from './business-thresholds.mjs';
-import { evaluateEarlyScreen } from './economics.mjs';
+import { evaluateEarlyScreen, ledgerMeetsMarginFloor } from './economics.mjs';
 import { toBigRat, divBigRat, roundBigRat } from './utils/rational.mjs';
 import {
   FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
@@ -93,7 +93,8 @@ function isQuoteUsableForForm(quote, form, asOfDay) {
   if (quote.spec_version !== form.spec_version) return false;
   const bareGoods = isQuoteBareGoods(quote);
   if (quote.goods_first_order_promotion !== 0 || (!bareGoods && quote.freight_first_order_promotion !== 0)) return false;
-  if (!finite(quote.goods_cny_total) || quote.goods_cny_total <= 0) return false;
+  if (!finite(quote.goods_cny_total) || quote.goods_cny_total < 0 ||
+      (quote.goods_cny_total === 0 && quote.regular_goods_cny_total !== 0)) return false;
   if (quote.domestic_freight_cny_total !== null && quote.domestic_freight_cny_total !== undefined &&
     (!finite(quote.domestic_freight_cny_total) || quote.domestic_freight_cny_total < 0)) return false;
   if (quote.expires_at && quote.expires_at.slice(0, 10) < asOfDay) return false;
@@ -236,6 +237,7 @@ function applyAuthoritativeQuoteToScreenInput(rawInput, persistedQuote, orderPla
   if (persistedQuote.fx_cny_per_usd != null) sanitizedRaw.fx_cny_per_usd = pricingInputs.fx_cny_per_usd;
   // Strip any caller-injected nested procurement, conflicting factory identity, or conflicting source_inputs.sku_lines/order_units.
   delete sanitizedRaw.procurement;
+  delete sanitizedRaw.regular_goods_cny_total;
   delete sanitizedRaw.factory_id;
   delete sanitizedRaw.supplier_id;
   delete sanitizedRaw.seller_member_id;
@@ -243,6 +245,7 @@ function applyAuthoritativeQuoteToScreenInput(rawInput, persistedQuote, orderPla
   delete sanitizedRaw.shop_url;
   if (sanitizedRaw.source_inputs && typeof sanitizedRaw.source_inputs === 'object') {
     const si = { ...sanitizedRaw.source_inputs };
+    delete si.regular_goods_cny_total;
     delete si.sku_lines;
     delete si.order_units;
     delete si.complete_saleable_sets;
@@ -289,6 +292,9 @@ function applyAuthoritativeQuoteToScreenInput(rawInput, persistedQuote, orderPla
       allow_remainder: Boolean(orderPlan?.mode === 'allow_remainder'),
       sku_lines: skuLines,
       goods_cny_per_unit: null,
+      ...(persistedQuote.regular_goods_cny_total !== undefined
+        ? { regular_goods_cny_total: persistedQuote.regular_goods_cny_total }
+        : {}),
       ...quoteCostFields,
     };
   }
@@ -1315,7 +1321,7 @@ function screenRecordedQuotes(store, {
       (isQuoteBareGoods(q) || q.freight_first_order_promotion === 0) &&
       (q.quote_status === 'verified' || q.quote_status === 'superseded_uncompetitive'),
   );
-  const existingDistinctFactoryCount = new Set(existingNonPromoSpecRows.map(resolveVerifiedFactoryKey).filter(Boolean)).size;
+  const existingDistinctFactoryCount = group1688FactoryAliases(existingNonPromoSpecRows.filter(resolveVerifiedFactoryKey)).length;
   const allUsableStoreQuotes = store.getQuotesForForm(form_id).filter(q => isQuoteUsableForForm(q, form, as_of_date));
   const shouldReuseWithoutNewSourcing = allUsableStoreQuotes.length > 0 && (
     persistedQuotes.length > 0 ||
@@ -1661,7 +1667,10 @@ function screenRecordedQuotes(store, {
         early_screen: earlyScreen, negotiation_shortlist: null, proceed_to_gate2_3: false };
     }
     let bestPackagingRedesign = null;
-    let maxTargetGoodsCnyFor30Pct = null;
+    const marginsBelowFloor = evaluations.every(ev => finite(ev.ledger?.margin) &&
+      !ledgerMeetsMarginFloor(ev.ledger, BUSINESS_THRESHOLDS.pre_ad_margin_floor));
+    const goodsCaps = evaluations.map(ev => ev.target_goods_cny_for_30pct).filter(finite);
+    const maxTargetGoodsCnyFor30Pct = marginsBelowFloor && goodsCaps.length ? Math.max(...goodsCaps) : null;
     if (!anyRightsHardFail) {
       for (let i = 0; i < evaluations.length; i++) {
         const ev = evaluations[i];
@@ -1671,16 +1680,6 @@ function screenRecordedQuotes(store, {
         const fallbackFx = finite(rawScenarios[i]?.fx_cny_per_usd)
           ? rawScenarios[i].fx_cny_per_usd
           : (finite(quotePricing?.fx_cny_per_usd) ? quotePricing.fx_cny_per_usd : persistedQuote?.fx_cny_per_usd);
-        if (led && finite(led.landed_domestic_cap_at_30pct_cny)) {
-          const domCny = finite(met?.domestic_freight_usd) && finite(fallbackFx) && fallbackFx > 0
-            ? met.domestic_freight_usd * fallbackFx
-            : 0;
-          const candTargetGoodsCny = Math.max(0, Number((led.landed_domestic_cap_at_30pct_cny - domCny).toFixed(2)));
-          if (maxTargetGoodsCnyFor30Pct === null || candTargetGoodsCny > maxTargetGoodsCnyFor30Pct) {
-            maxTargetGoodsCnyFor30Pct = candTargetGoodsCny;
-          }
-        }
-
         let candPkgRescue = ev.packaging_redesign_shortlist ?? null;
         const rescueDomUsd = finite(met?.domestic_freight_usd) ? met.domestic_freight_usd : 0;
         if (!candPkgRescue && rawScenarios[i]?.pkg && met && finite(met.procurement_usd) &&
@@ -1760,7 +1759,11 @@ function screenRecordedQuotes(store, {
       ...(bestPackagingRedesign ? { packaging_redesign_shortlist: bestPackagingRedesign } : {}),
       reasons: [
         ...evaluations.flatMap(e => e.reasons || []).map(sanitizeDiagnosticText),
-        ...(maxTargetGoodsCnyFor30Pct === null ? [] : ['需把拿货价压到 ¥' + maxTargetGoodsCnyFor30Pct.toFixed(2) + ' 才达标']),
+        ...(maxTargetGoodsCnyFor30Pct === null ? [] : [
+          maxTargetGoodsCnyFor30Pct < 0
+            ? '即使货价为零，毛利仍低于 30%。'
+            : '需把拿货价压到 ¥' + maxTargetGoodsCnyFor30Pct.toFixed(2) + ' 才达标',
+        ]),
       ],
     };
     store.updateFormLifecycle(form_id, g1bRes.status, {

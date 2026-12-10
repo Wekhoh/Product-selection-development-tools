@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { redactRawEmails } from './contracts.mjs';
 import { resolveChannelMeta } from './discovery-channels.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { targetGoodsCnyFor30Pct } from './economics.mjs';
+import { isUsableActivePricingScenario } from './scoring.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 
 const stepNames = {
@@ -52,7 +54,7 @@ function waveEvidence(store, batchId, formIds) {
   return [{ directions }];
 }
 
-function scratchRecord({ score, form, review, gate }) {
+export function scratchRecord({ score, form, review, gate }) {
   const periods = score.operating_periods ?? [];
   const primary =
     periods.find(
@@ -62,16 +64,28 @@ function scratchRecord({ score, form, review, gate }) {
     score;
   const failed = primary.screening?.conditions?.filter(c => ['fail', 'defer'].includes(c.status)) ?? [];
   const reasons = failed.length ? failed.map(c => c.reason).filter(Boolean) : (score.qualification?.reasons ?? []);
+  const economics = primary.diagnostics?.economics;
+  const marginFailed = failed.some(c => c.id === 'margin' && c.status === 'fail') ||
+    gate?.margin_interval_verdict === 'all_below_30pct' || Number.isFinite(gate?.target_goods_cny_for_30pct);
+  let targetGoodsCny = null;
+  if (marginFailed) {
+    targetGoodsCny = gate?.target_goods_cny_for_30pct ?? economics?.target_goods_cny_for_30pct ?? null;
+    if (!Number.isFinite(targetGoodsCny)) {
+      const caps = (economics?.scenarios ?? [])
+        .filter(isUsableActivePricingScenario)
+        .map(({ input }) => targetGoodsCnyFor30Pct(input.calculation, input.cost_ledger))
+        .filter(Number.isFinite);
+      targetGoodsCny = caps.length ? Math.max(...caps) : null;
+    }
+  }
   return {
     form_id: form.form_id,
     label: score.label ?? form.form_id,
     step: review ? 'Gate 4' : (stepNames[failed[0]?.id] ?? '筛查'),
     reasons,
     reason: reasons.join('，') || null,
-    target_goods_cny_for_30pct:
-      failed.length === 1 && failed[0].id === 'margin'
-        ? (gate?.target_goods_cny_for_30pct ?? primary.diagnostics?.economics?.target_goods_cny_for_30pct ?? null)
-        : null,
+    margin_failed: marginFailed,
+    target_goods_cny_for_30pct: targetGoodsCny,
   };
 }
 

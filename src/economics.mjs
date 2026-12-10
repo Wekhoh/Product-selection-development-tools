@@ -184,6 +184,28 @@ function ledgerCouponFee(input, priceUsd, enabled = true) {
   return { campaignUnits, includeFlatFee, basis, fee };
 }
 
+// The maximum repeat-order goods price keeps freight and all other costs fixed.
+// A negative result means that even free goods cannot meet the margin floor.
+export function targetGoodsCnyFor30Pct(calculation, ledger = {}) {
+  if (!calculation) return null;
+  const inputs = ledger?.source_inputs;
+  const procurement = ledger?.lines?.find(line => line.id === 'procurement');
+  const freight = ledger?.lines?.find(line => line.id === 'domestic_freight');
+  const fx = [inputs?.fx_cny_per_usd, inputs?.fx_usdcny, ledger?.fx_cny_per_usd,
+    procurement?.fx_cny_per_usd, freight?.fx_cny_per_usd].find(value => finite(value) && value > 0);
+  const goodsUsd = calculation.procurement_cap_at_30pct_usd;
+  if (finite(goodsUsd) && fx) return Number((goodsUsd * fx).toFixed(2));
+
+  const landedCny = calculation.landed_domestic_cap_at_30pct_cny ??
+    (finite(calculation.landed_domestic_cap_at_30pct_usd) && fx ? calculation.landed_domestic_cap_at_30pct_usd * fx : null);
+  const freightUsd = calculation.lines?.find(line => line.id === 'domestic_freight')?.amount_usd ?? freight?.amount_usd;
+  if (!finite(landedCny)) return null;
+  if (freightUsd === 0 || calculation.bare_goods_screening === true || calculation.cost_basis === 'bare_goods_1688') {
+    return Number(landedCny.toFixed(2));
+  }
+  return finite(freightUsd) && fx ? Number((landedCny - freightUsd * fx).toFixed(2)) : null;
+}
+
 export function calculateEconomics(input, options = {}) {
   const isR59Plus = (options.profileRevision ?? 59) >= 59;
   const pricing = resolveEffectivePricing(input);
@@ -268,7 +290,7 @@ export function calculateEconomics(input, options = {}) {
     } else if (skuRes.present && procLine && procLine.status !== 'pending') {
       const skuCheck = validateSkuLinesR58(skuRes.skuLines, procLine.order_units, procLine.amount_usd, [
         procLine.fx_cny_per_usd, input.fx_cny_per_usd, input.source_inputs?.fx_cny_per_usd,
-      ]);
+      ], procLine.regular_goods_cny_total);
       if (!skuCheck.valid) {
         r58ProcInvalid = true;
       } else {
@@ -820,9 +842,9 @@ export function calculateEconomics(input, options = {}) {
     net_cost_usd: complete ? round(cost) : null,
     contribution_usd: complete ? round(contribution) : null,
     margin: complete ? contribution / net : null,
-    advertising_15pct_usd: round(p * 0.15),
-    advertising_scenario_contribution_usd: complete ? round(contribution - p * 0.15) : null,
-    advertising_scenario_margin: complete ? (contribution - p * 0.15) / net : null,
+    advertising_15pct_usd: round(p * BUSINESS_THRESHOLDS.ad_sensitivity_fraction),
+    advertising_scenario_contribution_usd: complete ? round(contribution - p * BUSINESS_THRESHOLDS.ad_sensitivity_fraction) : null,
+    advertising_scenario_margin: complete ? (contribution - p * BUSINESS_THRESHOLDS.ad_sensitivity_fraction) / net : null,
     // Bare-goods cap holds domestic_freight and recovery_credit fixed; distinct from landed_domestic_cap_at_30pct_usd.
     procurement_cap_at_30pct_usd: complete ? round(net * 0.7 - (cost - map.get('procurement').amount_usd)) : null,
     scoring_supported: supported,
@@ -1192,7 +1214,8 @@ export function evaluateEarlyScreen(input, options = {}) {
   let skuLinesConflict = !fxCheck.valid;
   let activeSkuLines = null;
   let order_units = rawOrderUnits;
-  let goods_cny_per_unit = rawGoodsCnyPerUnit;
+  const goods_cny_per_unit = rawGoodsCnyPerUnit;
+  const regularGoodsTotal = input.regular_goods_cny_total ?? null;
   const skuRes = resolveConsistentSkuLines(input, input?.procurement && typeof input.procurement === 'object' ? input.procurement : null);
   if (skuRes.conflict) {
     skuLinesConflict = true;
@@ -1213,10 +1236,10 @@ export function evaluateEarlyScreen(input, options = {}) {
         skuLineOrderedMismatch = true;
       }
     }
-    if (goods_cny_per_unit === null && rawProcurementUsd === null && orderPlan.per_allocated_set_goods_cny !== null) {
-      goods_cny_per_unit = orderPlan.per_allocated_set_goods_cny;
-    }
   }
+  const validSettlement = regularGoodsTotal === null ||
+    (finite(regularGoodsTotal) && regularGoodsTotal >= 0 && orderPlan?.sku_lines.length > 1);
+  if (!validSettlement) skuLinesConflict = true;
 
   if (order_units !== undefined && order_units !== null && (!finite(order_units) || order_units <= 0)) {
     throw new TypeError('Supplied order_units must be positive.');
@@ -1293,14 +1316,15 @@ export function evaluateEarlyScreen(input, options = {}) {
   }
   let exactProcRational = null;
   if (orderPlan) {
-    if (orderPlan.per_allocated_set_goods_cny === null || !finite(fx) || fx <= 0) {
+    if (orderPlan.per_allocated_set_goods_cny === null || !validSettlement || !finite(fx) || fx <= 0) {
       rawProc = null;
     } else {
-      let totalGoodsR = { n: 0n, d: 1n };
-      for (const l of orderPlan.sku_lines) {
-        const pr = toBigRat(l.unit_price_cny);
-        totalGoodsR = addBigRat(totalGoodsR, { n: BigInt(l.ordered_qty) * pr.n, d: pr.d });
-      }
+      const totalGoodsR = regularGoodsTotal === null
+        ? orderPlan.sku_lines.reduce((subtotal, line) => {
+            const price = toBigRat(line.unit_price_cny);
+            return addBigRat(subtotal, { n: BigInt(line.ordered_qty) * price.n, d: price.d });
+          }, toBigRat(0))
+        : toBigRat(regularGoodsTotal);
       const perSetCnyR = divBigRat(totalGoodsR, toBigRat(orderPlan.allocated_sets));
       const procUsdR = divBigRat(perSetCnyR, toBigRat(fx));
       exactProcRational = { num: procUsdR.n.toString(), den: procUsdR.d.toString() };
@@ -1801,6 +1825,7 @@ export function evaluateEarlyScreen(input, options = {}) {
     {
       ...line('procurement', procurementUsd, goodsPromoClear ? `${order_units ?? 100}-unit regular repeat-order unit procurement` : 'Unconfirmed or promotional goods quote'),
       ...(orderPlan && procurementUsd !== null ? { order_units: orderPlan.allocated_sets, sku_lines: orderPlan.sku_lines } : {}),
+      ...(regularGoodsTotal !== null && procurementUsd !== null ? { regular_goods_cny_total: regularGoodsTotal } : {}),
       ...(!orderPlan && procCnyDerivation && procurementUsd !== null ? { cny_derivation: procCnyDerivation } : {}),
     },
     domesticLine,
@@ -2002,7 +2027,7 @@ export function evaluateEarlyScreen(input, options = {}) {
     returns_processing_components: returnsComponents,
     ...(headhaulRes.a4_applied ? { headhaul_a4_applied: headhaulRes.a4_applied } : {}),
     packaging_redesign_shortlist: packagingRedesignShortlist,
-    target_goods_cny_for_30pct: procurementCap !== null && finite(fx) && fx > 0 ? Math.max(0, Math.round(procurementCap * fx * 100) / 100) : null,
+    target_goods_cny_for_30pct: targetGoodsCnyFor30Pct(ledger, { fx_cny_per_usd: fx }),
     second_factory_quote_needed: !marginComplete ? null : !marginPass,
     second_factory_quote_note: !marginComplete
       ? null

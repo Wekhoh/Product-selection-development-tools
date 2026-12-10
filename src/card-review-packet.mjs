@@ -57,7 +57,7 @@ function reviewFiles(bindings, receiptDir, specBaseDir) {
   return files;
 }
 
-function admittedPeers(entry, form, store, specBaseDir, surviving, images, evidenceReader) {
+function admittedPeers(entry, form, store, specBaseDir, surviving, priceOnly, images, evidenceReader) {
   const peers = new Map();
   const imagePaths = new Map();
   for (const { packet, directory, inputBaseDir } of peerMatchPackets(entry.selection_evidence, specBaseDir, evidenceReader)) {
@@ -72,7 +72,8 @@ function admittedPeers(entry, form, store, specBaseDir, surviving, images, evide
       const asin = String(listing.asin).toUpperCase();
       if (!surviving.has(asin)) continue;
       const ruling = packed ? rulings.get(asin) : result;
-      if (ruling?.comparable_for_q31 !== true) continue;
+      const priceReferenceOnly = priceOnly.has(asin);
+      if (priceReferenceOnly ? ruling?.comparable_for_price !== true : ruling?.comparable_for_q31 !== true) continue;
       // Keep the detail needed to recheck construction and material. Provider arrays of
       // unrelated keywords and traffic counters do not belong to a final-review spec.
       const observedSpec = Object.fromEntries(['asin', 'title', 'model', 'size', 'dimensions', 'material', 'color',
@@ -80,8 +81,10 @@ function admittedPeers(entry, form, store, specBaseDir, surviving, images, evide
         'pkg_dimensions', 'pkg_weight', 'sp_api_bullet_5', 'sp_api_title_differentiation']
         .filter(key => listing[key] != null).map(key => [key, listing[key]]));
       observedSpec.spot_price_usd = listing.price_usd ?? listing.price ?? null;
+      if (priceReferenceOnly) observedSpec.price_reference_only = true;
       const uris = specMatcherImages(input, packed ? peer : null);
       peers.set(asin, { spec: observedSpec, ruling: { verdict: ruling.verdict, scope: ruling.scope, buyer_task: ruling.buyer_task,
+        ...(priceReferenceOnly ? { price_reference_only: true } : {}),
         reason: ruling.reason, evidence_refs: ruling.evidence_refs, images_sha256: bindInlineImages(uris, images, imagePaths) },
         sha: line.receipt_sha256 });
     }
@@ -125,8 +128,10 @@ export function cardEconomicsSha256(candidate) {
 export function buildCardReviewPacket({ form, candidate, entry, store, specBaseDir, receiptDir,
   evidenceReader = new CanonicalEvidenceReader(specBaseDir), observationWindow = null }) {
   const surviving = primaryPricingAsins(candidate);
+  const priceOnly = new Set((candidate.price_band_analysis?.mainstream_pool ?? [])
+    .filter(row => row.price_reference_only === true && surviving.has(row.asin)).map(row => row.asin));
   const images = new Map();
-  const peers = admittedPeers(entry, form, store, specBaseDir, surviving, images, evidenceReader);
+  const peers = admittedPeers(entry, form, store, specBaseDir, surviving, priceOnly, images, evidenceReader);
   const originals = registeredOriginals(entry, store, evidenceReader);
   const registered = new Set(originals.flatMap(row => [row.canonicalSha, row.rawFileSha]));
   let keepaFacts = candidate.keepa_peer_facts_by_asin ?? {};
@@ -213,7 +218,11 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
       (body?.asin === calibration.asin && body.catalogItemRaw && body.feesEstimateRaw && body.restrictionsRaw)).map(row => row.canonicalSha);
   }
   if (!sources.length || sources.some(sha => !registered.has(sha))) throw new Error('Gate-4 缺 SP-API 当前规格原始回执的 SHA-256。');
-  add([form.form_id], 'fact', { asin: calibration.asin, official_pkg: calibration.official_pkg, fee_calibration: calibration.fee_calibration,
+  const comparisonCalibration = calibration.price_reference_only === true;
+  if (comparisonCalibration && !priceOnly.has(calibration.asin)) throw new Error('Gate-4 的 SP-API 观察回执已脱离本卡定价同行。');
+  add([comparisonCalibration ? calibration.asin : form.form_id], 'fact', { asin: calibration.asin,
+    ...(comparisonCalibration ? { price_reference_only: true } : {}),
+    official_pkg: calibration.official_pkg, fee_calibration: calibration.fee_calibration,
     referral_observations: calibration.referral_observations, restrictions: calibration.restrictions },
   'SP-API ' + [...new Set(sources)].sort().join(', '), 'ASIN', 'USD / lb / in', null);
   for (const { period, scenario } of scenarios) {
@@ -240,7 +249,8 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
       unknown_fields: form.grade_or_material ? [] : ['规格未登记具体材质牌号'] },
     subjects: ids.map(id => ({ subject_id: id, spec: peers.get(id).spec })),
     criteria: { criteria_version: 'Gate4-20261203', rules },
-    questions: [{ question_id: 'review', question: '逐同行核对五类问题。细分牌号缺失或卖家属性栏矛盾请列为拿样问厂确认项。',
+    questions: [{ question_id: 'review', question: '逐同行核对五类问题。细分牌号缺失或卖家属性栏矛盾请列为拿样问厂确认项。' +
+      (priceOnly.size ? '标记为仅用于定价的同行需核对买家任务、等级与售价可比性。用候选自身的报价、包规和适用费率复算毛利。' : ''),
       subject_ids: ids, criterion_ids: rules.map(rule => rule.criterion_id) }],
     evidence: evidence.map((row, index) => ({ ...row, evidence_id: 'source-' + (index + 1) })),
     attachment_sha256s: [...images.keys()] };

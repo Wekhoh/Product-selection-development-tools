@@ -10,6 +10,32 @@ import { completedInvestigation, day, deepReceipts, investigation, observedFacto
 import { loadR59Profile, makeSpApiFeesEstimate, runCliMem, withTempDirAsync } from './helpers/test-fixtures.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture, setQuoteDimensions } from './helpers/selection-evidence.mjs';
 
+test('V4 Gate-4 delivers a receipt-backed card with unfinished physical sample checks', async () => {
+  await withTempDirAsync('gate4-unfinished-sample-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const id = 'kit-without-sample';
+      const entry = await completedInvestigation(store, dir, id);
+      delete entry.candidate.judgments.storage_tolerance;
+      entry.candidate.judgments.transport_tolerance = null;
+      delete entry.candidate.judgments.routine_complexity;
+      storeLead(store, id);
+      const result = await runSelectionAgentLoop({ store, batchId: 'sample-pending', reportDir: join(dir, 'report'),
+        asOfDate: day, specBaseDir: dir, receiptStoreDir: dir, profile: loadR59Profile(), limit: 1,
+        testHooks: { allowTestDoubleReceipt: true }, manifest: { investigations: { [id]: entry } } });
+      assert.equal(result.status, 'complete');
+      const report = JSON.parse(readFileSync(join(dir, 'report', 'result.json'), 'utf8'));
+      const card = report.candidates.find(row => row.candidate_id === id);
+      assert.equal(card.qualification.mode, 'sample_pending_qualifying');
+      const presentation = store.db.prepare('SELECT astra_review_id FROM candidate_presentations WHERE form_id=?').get(id);
+      assert.equal(presentation.astra_review_id, entry.evidence_review_packet.review_id);
+      assert.deepEqual(card.sample_check_items.map(row => row.id),
+        ['existing_solution_fit', 'storage_tolerance', 'transport_tolerance', 'routine_complexity']);
+      assert.deepEqual(report.qualifying_order, [id]);
+    } finally { store.close(); }
+  });
+});
+
 test('lowering a batch limit carries a signed unshown card into the next delivery without another lookup', async () => {
   await withTempDirAsync('selection-unshown-', async dir => {
     const db = join(dir, 'ledger.sqlite');

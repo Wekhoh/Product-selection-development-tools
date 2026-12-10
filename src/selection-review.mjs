@@ -18,16 +18,19 @@ import { resolveWorkflowImages } from './selection-artifacts.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { scoreCandidate } from './scoring.mjs';
 
+const SOLUTION_FIT_TASK = 'review-judge:existing_solution_fit';
 const STEP5_FIELDS = {
   'review-judge': 'review_judge',
   'review-judge:supported_opportunity': 'supported_opportunity',
   'review-judge:purchase_entry_match': 'purchase_entry_match',
+  [SOLUTION_FIT_TASK]: 'existing_solution_fit',
   'return-cause-diagnosis': 'return_cause_diagnosis',
   'rights-prescreen': 'rights_prescreen',
   'factory-inquiry-1688': 'factory_inquiry_1688',
 };
 const SYNTHESIS = 'card-qualitative-synthesis';
-const LOCAL_STEP5_TASKS = Object.keys(STEP5_FIELDS).filter(task => task !== 'rights-prescreen');
+const REQUIRED_STEP5_TASKS = Object.keys(STEP5_FIELDS).filter(task => task !== SOLUTION_FIT_TASK);
+const LOCAL_STEP5_TASKS = REQUIRED_STEP5_TASKS.filter(task => task !== 'rights-prescreen');
 
 export function isIncompleteRightsPrescreen(output) {
   if (!output || typeof output !== 'object') return false;
@@ -76,10 +79,11 @@ export function readCardStep5Receipts(packets, form, baseDir, {
     const subjectId = task === 'patent-visual-compare' ? output.patent_id + ':' + inputSha : form.form_id;
     const resolvedRoute = output?.route ?? line.result?.route ?? line.input.candidate_spec?.route ?? null;
     if (task === SYNTHESIS) {
-      for (const part of LOCAL_STEP5_TASKS) {
+      for (const part of [...LOCAL_STEP5_TASKS, SOLUTION_FIT_TASK]) {
         const key = part + ':' + subjectId;
         const field = part === 'review-judge' ? 'feasible_light_differentiation' : STEP5_FIELDS[part];
         const value = output[field];
+        if (part === SOLUTION_FIT_TASK && !value) continue;
         const previous = facts.get(key);
         const rubricSha = line.input.rubric_input_shas?.[field];
         if (previous && !(previous.output.status === 'unknown' && rubricSha &&
@@ -90,10 +94,12 @@ export function readCardStep5Receipts(packets, form, baseDir, {
               expectedInputShas.get(part) !== rubricSha) continue;
           rubricInputShas.set(part, rubricSha);
         }
-        facts.set(key, { task: part, output: value, route: value.route ?? null, sha: line.receipt_sha256 });
+        facts.set(key, { task: part, output: value, route: value.route ?? null, sha: line.receipt_sha256,
+          ...(part === SOLUTION_FIT_TASK ? { input: line.input } : {}) });
       }
     } else {
-      facts.set(task + ':' + subjectId, { task, output, route: resolvedRoute, sha: line.receipt_sha256 });
+      facts.set(task + ':' + subjectId, { task, output, route: resolvedRoute, sha: line.receipt_sha256,
+        ...(task === SOLUTION_FIT_TASK ? { input: line.input } : {}) });
       if (task.startsWith('review-judge:') || task === 'rights-prescreen') rubricInputShas.set(task, inputSha);
     }
     if (!stored) {
@@ -128,7 +134,7 @@ export function readCardStep5Receipts(packets, form, baseDir, {
     return !designPatentIds(row.patent_id).some(id => completePatentOfferKeys.has(`${id}:${row.factory_offer_id ?? ''}`));
   });
   const attachments = {
-    qualitative_inputs: { evidence: [...new Set(entries.filter(fact => !fact.task.includes(':')).map(fact => fact.sha))] },
+    qualitative_inputs: { evidence: [...new Set(entries.filter(fact => !fact.task.includes(':') || fact.task === SOLUTION_FIT_TASK).map(fact => fact.sha))] },
     rubrics: entries.filter(fact => fact.task.startsWith('review-judge:')),
     patent_visual_comparisons: dedupedPatComparisons,
   };
@@ -137,7 +143,7 @@ export function readCardStep5Receipts(packets, form, baseDir, {
     const target = ['rights-prescreen', 'review-judge'].includes(task) ? attachments.qualitative_inputs : attachments;
     target[STEP5_FIELDS[task]] = output;
   }
-  const missing = Object.keys(STEP5_FIELDS).filter(task => !facts.has(task + ':' + form.form_id));
+  const missing = REQUIRED_STEP5_TASKS.filter(task => !facts.has(task + ':' + form.form_id));
   const cited = designPatentScope(attachments.qualitative_inputs.rights_prescreen?.specific_design_rights, publicDesignPatents).applicable;
   const compared = new Set(attachments.patent_visual_comparisons
     .filter(row => !row.view_gaps?.length && row.verdict !== 'insufficient_figures_needs_check')
@@ -243,6 +249,20 @@ function researchInput(task, { entry, form, candidate, score, profile, specBaseD
       source: row.source,
       verified_on: row.verified_on ?? row.observed_at ?? null,
     }));
+    if (task === SOLUTION_FIT_TASK) {
+      const kitEvidence = candidate.judgments?.existing_solution_fit?.evidence ?? [];
+      return {
+        ...entry.existing_solution_fit_input,
+        target_variant_sku: targetSku,
+        target_variant_asin: targetAsin,
+        reviews,
+        evidence_refs: kitEvidence,
+        rubric_anchors: qualitativeRubricAnchors(profile, item),
+        candidate_spec: saleableSpec,
+        item_id: item,
+        ...identity,
+      };
+    }
     const match = candidate.screening?.reference_price_usd;
     const main = entry.selection_evidence?.main_purchase_entry && readSelectionWorkflowLine(entry.selection_evidence.main_purchase_entry,
       'main-purchase-entry', { form, baseDir: specBaseDir, receiptLedger: store, evidenceReader });
@@ -345,7 +365,7 @@ function researchInput(task, { entry, form, candidate, score, profile, specBaseD
     };
   }
   if (task === 'return-cause-diagnosis') {
-    if (!entry.return_cause_diagnosis_input && !Array.isArray(reviews)) throw new Error('缺差评或 Q&A 采样回执。');
+    if (!entry.return_cause_diagnosis_input && !Array.isArray(reviews)) throw new Error('缺当前规格的差评取样回执。');
     return { product_label: form.label, target_spec: saleableSpec, target_variant_sku: targetSku,
       target_variant_asin: targetAsin, reviews, ...entry.return_cause_diagnosis_input, ...identity };
   }
@@ -430,6 +450,7 @@ export function expectedRubricInputShas(args) {
 
 function synthesisInput(args, localInput) {
   const judge = localInput('review-judge');
+  const solutionFit = localInput(SOLUTION_FIT_TASK);
   const returns = localInput('return-cause-diagnosis');
   const skuTokens = judge.target_sku_tokens ?? returns.target_sku_tokens;
   const inquiry = localInput('factory-inquiry-1688');
@@ -446,6 +467,8 @@ function synthesisInput(args, localInput) {
       if (!Object.hasOwn(inquiry.target_spec, key) && !['pain_point_reviews_sample','buyer_usage_reviews_sample'].includes(key)) market[key] = value;
     }
   }
+  anchors.existing_solution_fit = solutionFit.rubric_anchors;
+  rubricInputShas.existing_solution_fit = sha256Hex(canonicalJson(solutionFit));
   const reviews = new Map();
   for (const row of [...(judge.reviews ?? []), ...(returns.reviews ?? [])]) {
     const id = row.review_id ?? row.reviewId ?? row.id;
@@ -465,6 +488,7 @@ function synthesisInput(args, localInput) {
     qa_total_count: returns.qa_total_count ?? returns.questions, total_review_count: returns.total_review_count ?? returns.reviews_count,
     qa_count_only: returns.qa_count_only, review_count_only: returns.review_count_only,
     rubric_anchors: anchors, rubric_input_shas: rubricInputShas, evidence_refs: [...refs], market_evidence: market, quotes_1688: quotes,
+    existing_solution_fit_context: { evidence_refs: solutionFit.evidence_refs, candidate_spec: solutionFit.candidate_spec },
     inquiry_context: { sample_check_items: inquiry.sample_check_items, vision_component_gaps: inquiry.vision_component_gaps,
       packaging_redesign_shortlist: inquiry.packaging_redesign_shortlist, borderline_overshoot_mm: inquiry.borderline_overshoot_mm,
       package_compression_triggered: resolvePackageCompressionTriggered(inquiry) } });

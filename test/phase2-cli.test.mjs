@@ -1065,7 +1065,7 @@ test('workflow Batch verifies quotes and reverse terms after the build files mov
       market_summary_zh: '仅记录第一款。', peer_observations: [{ asin: peers[0].asin, mandatory_facts: {
         keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: null,
       }, qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true,
-        keep_in_observation_bar: false, reason_zh: '同款可比。' } }] }, false],
+        keep_in_observation_bar: false, confirmed_abnormal_review_manipulation: false, reason_zh: '同款可比。' } }] }, false],
   ]) {
     await withTempDirAsync(async dir => {
       const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
