@@ -111,7 +111,7 @@ function redditRows(body, requestedPost) {
 function googleTrendRows(body, params) {
   const keyword = body?.keyword ?? params.keyword;
   if (!keyword || (params.keyword && normalizeQueryKey(keyword) !== normalizeQueryKey(params.keyword))) return [];
-  const normalizeProp = prop => String(prop).toUpperCase().replace(/^SHOPPINGCART$/, 'SHOPPING');
+  const normalizeProp = prop => String(prop).toUpperCase().replace(/^(SHOPPINGCART|FROOGLE)$/, 'SHOPPING');
   const requested = params.gprop ?? params.googleprop;
   const gprop = normalizeProp(body.gprop ?? body.googleProp ?? requested ?? 'WEB');
   if (!['WEB', 'SHOPPING'].includes(gprop) || (requested && normalizeProp(requested) !== gprop)) return [];

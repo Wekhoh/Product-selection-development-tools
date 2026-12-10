@@ -56,7 +56,7 @@ test('a routine coupon stays in the realized price band and the pre-coupon FBA p
   });
 });
 
-test('a signed review anomaly excludes a young peer only while the current review count still agrees', async () => {
+test('a signed market observation survives routine rating growth in the same pricing window', async () => {
   await withTempDirAsync('current-review-judgment-', async dir => {
     const store = openSelectionStore(':memory:');
     try {
@@ -65,11 +65,12 @@ test('a signed review anomaly excludes a young peer only while the current revie
         { asin, price: 40, reviewCount: 120, monthlySales: 100, availableDate: '2026-11-01' },
       ] });
       const form = store.getCandidateForm('current-reviews');
-      function read(reviewCount) {
-        const facts = { observed_price_usd: 40, keepa_high_usd: 40, keepa_low_usd: 40, review_count: reviewCount,
+      function read(reviewCount, price = 40, observedAt = day) {
+        const facts = { observed_price_usd: price, keepa_high_usd: 40, keepa_low_usd: 40, review_count: reviewCount,
           keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: null };
         entry.selection_evidence.market_observation = taskLine('market-observation', { form_id: form.form_id,
-          buyer_task: form.buyer_task, spec_version: form.spec_version, spec_sha256: form.spec_sha256, peers: [{ asin, ...facts }] }, {
+          buyer_task: form.buyer_task, spec_version: form.spec_version, spec_sha256: form.spec_sha256,
+          observed_at: observedAt, peers: [{ asin, ...facts }] }, {
           contract: 'MarketObservationJudge', schema_version: 1, form_id: form.form_id, market_summary_zh: '评数有拆并迹象。',
           peer_observations: [{ asin, mandatory_facts: facts, qualitative_judgment: {
             bucket: 'review_anomaly_watch', include_in_primary_band: false, keep_in_observation_bar: true,
@@ -78,9 +79,13 @@ test('a signed review anomaly excludes a young peer only while the current revie
       }
       const current = read(120);
       assert.equal(current.marketObservationResult.observed_out_of_band_peers[0].bucket, 'review_anomaly_watch');
-      const old = read(12);
-      assert.deepEqual([current.cohort.members[0].status, old.marketObservationResult !== null, old.cohort.members[0].status],
-        ['qualified', false, 'qualified']);
+      for (const signedCount of [119, 117]) {
+        const [observation] = read(signedCount).marketObservationResult.observed_out_of_band_peers;
+        assert.equal(observation.bucket, 'review_anomaly_watch');
+        assert.equal(observation.mandatory_facts.review_count, signedCount);
+      }
+      assert.equal(read(119, 39).marketObservationResult, null);
+      assert.equal(read(119, 40, '2025-01-01').marketObservationResult, null);
     } finally { store.close(); }
   });
 });

@@ -6,6 +6,20 @@ import { createHash, randomUUID } from 'node:crypto';
 export const finite = v => typeof v === 'number' && Number.isFinite(v);
 export const nonemptyStr = v => typeof v === 'string' && v.trim().length > 0;
 
+// Fit one descriptive string within the UTF-8 budget of its containing JSON object.
+export function fitJsonTextField(object, key, value, maxBytes) {
+  const chars = Array.from(value);
+  let low = 0, high = Math.min(chars.length, maxBytes);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    object[key] = chars.slice(0, mid).join('');
+    if (Buffer.byteLength(JSON.stringify(object)) <= maxBytes) low = mid;
+    else high = mid - 1;
+  }
+  if (low) object[key] = chars.slice(0, low).join('');
+  else delete object[key];
+}
+
 export function isPlainObject(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);

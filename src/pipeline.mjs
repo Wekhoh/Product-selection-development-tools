@@ -450,9 +450,12 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
   }
 
   try {
-    const parsed = parseWorkflowTaskResult(taskName, resp, prepared.input);
     const accountScope = policy.accountScope ?? policy.account_scope ?? client?.defaultAccountScope ?? 'openai-default';
-    const requestId = resp.logical_request_id ?? workflowLogicalRequestId(prepared.task, prepared.input, builtRequest, accountScope);
+    const currentId = workflowLogicalRequestId(prepared.task, prepared.input, builtRequest, accountScope);
+    const requestId = resp.logical_request_id ?? currentId;
+    const archived = Boolean(prepared.archivedInput && requestId !== currentId);
+    const source = archived ? prepared.archivedInput() : prepared.input;
+    const parsed = parseWorkflowTaskResult(taskName, resp, source, { archived });
     return {
       status: 'ready',
       execution_status: 'completed',

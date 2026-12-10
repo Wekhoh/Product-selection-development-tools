@@ -6,7 +6,7 @@ import { comparablePageObservation, comparableSearchAt, monthlySales } from './c
 import { resolveTargetChildSalesObservation, validEvidenceDate, toUsSiteCalendarDate, calendarDayDiff, isWrittenReviewRow, listingRatingCount,
   trailing30DayWindow, calendarMonthWindow, latestObservations } from './observations.mjs';
 import { latestPublicDesignGrants, patentObservationDay } from './design-patent-scope.mjs';
-import { verifyReviewVariantOwnership } from './provider-guards.mjs';
+import { variantSkuTokens, verifyReviewVariantOwnership } from './provider-guards.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { packageWithBareWeightFloor } from './evergreen-scenario.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
@@ -20,13 +20,13 @@ import { hasEnvelopeFailureMarkers, isFailedOrEmptyRawReceipt, isFailedUnwrapped
 import { categoryMarketSample, ingestSellerSpriteMonthlyArchiveMarket } from './adapters/sellersprite.mjs';
 import { extractSifThreeTierBidPlan } from './adapters/sif.mjs';
 import { workflowFactDigest } from './adapters/task-receipt.mjs';
-import { packSpecMatcherInputs, specMatcherImages } from './openai/peer-spec-matches.mjs';
+import { packSpecMatcherInputs, specMatcherImages, specMatcherPeerPhoto } from './openai/peer-spec-matches.mjs';
 import { batchValidationInput } from './openai/batch-workflow.mjs';
 import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
   workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import {
   buildArchivedStage1DecisionsRequests, buildStage1DecisionsRequests, canonicalWorkflowTaskName, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
-  freezeWorkflowTaskContext, normalizeUsDesignPatentId, WORKFLOW_RESPONSES_TASKS,
+  freezeWorkflowTaskContext, normalizeUsDesignPatentId, prepareWorkflowTaskRequest, WORKFLOW_RESPONSES_TASKS,
 } from './openai/workflow-tasks.mjs';
 import { canonicalJson, sha256Hex, isPlainObject, normalizeQueryKey, finite } from './utils/objects.mjs';
 
@@ -234,8 +234,11 @@ export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
   return byAsin;
 }
 
-function currentMarketObservation(result, listings, history, ratingCounts) {
+function currentMarketObservation(line, listings, history, observationWindow, cardWindow) {
+  const result = line?.result;
   if (!result?.peer_observations || !listings?.length) return null;
+  const captured = line.input.observed_at ?? line.input.as_of_date;
+  if (captured && !(observationWindow ? observationWindow.containsObservation(captured) : cardWindow?.includes(captured))) return null;
   const obsByAsin = new Map(result.peer_observations.map(obs => [asinOf(obs.asin), obs]));
   const byAsin = new Map(listings.map(row => [asinOf(row.asin), row]));
   const agrees = listings.every(row => {
@@ -244,20 +247,17 @@ function currentMarketObservation(result, listings, history, ratingCounts) {
     const facts = obs.mandatory_facts;
     const price = resolveListingNetPrice(row);
     const window = history.get(asinOf(row.asin))?.window_90d;
-    const reviewCount = listingRatingCount(row);
     const priceAgrees = price.valid
       ? [price.list_price_usd, price.net_price_usd].includes(facts.observed_price_usd)
       : facts.observed_price_usd === null;
     return priceAgrees &&
-      facts.keepa_high_usd === (window?.high_usd ?? null) && facts.keepa_low_usd === (window?.low_usd ?? null) &&
-      (facts.review_count === reviewCount || (reviewCount === null && facts.review_count === ratingCounts.get(asinOf(row.asin))?.value));
+      facts.keepa_high_usd === (window?.high_usd ?? null) && facts.keepa_low_usd === (window?.low_usd ?? null);
   });
   if (!agrees) return null;
   return result.peer_observations.length === byAsin.size
     ? result
     : { ...result, peer_observations: result.peer_observations.filter(obs => byAsin.has(asinOf(obs.asin))) };
 }
-
 
 function matchesForm(input, form) {
   const scope = workflowScope(input);
@@ -288,7 +288,7 @@ function readSavedWorkflowAttempt(ledger, attemptId) {
 
 function hasAdmittedCardReceipt(ledger, form, task, input, receiptSha, accountScope) {
   if (!form || !ledger?._hasTable('card_workflow_receipts')) return false;
-  const storedTask = task === 'review-judge' && ['supported_opportunity', 'purchase_entry_match'].includes(input.item_id)
+  const storedTask = task === 'review-judge' && input.item_id !== 'feasible_light_differentiation'
     ? task + ':' + input.item_id : task;
   return Boolean(ledger.db.prepare(`
     SELECT 1 FROM card_workflow_receipts
@@ -329,10 +329,16 @@ function descriptorRequestBuilders(descriptor) {
 
 function historicSubmissionModel(task, input, options, requestId, accountScope, allowLegacyId) {
   const descriptor = WORKFLOW_RESPONSES_TASKS[canonicalWorkflowTaskName(task)];
-  const admitted = freezeWorkflowTaskContext(task, input);
   // Reproduce the signed v1/v2/archived protocol, including candidate revision and any image/ASIN/patent binding.
-  for (const build of descriptorRequestBuilders(descriptor)) {
-    const request = build(admitted, options);
+  for (const build of new Set(descriptorRequestBuilders(descriptor))) {
+    let admitted, request;
+    try {
+      admitted = freezeWorkflowTaskContext(task, input, { archived: build !== descriptor.buildRequest });
+      request = build(admitted, options);
+    } catch (error) {
+      if (error instanceof TypeError) continue;
+      throw error;
+    }
     if (requestId === workflowLogicalRequestId(task, admitted, request, accountScope) ||
         (allowLegacyId && requestId.startsWith('cli-task-') &&
           legacyResponseRequestIds(task, admitted, request, accountScope).includes(requestId))) return request.model;
@@ -409,11 +415,15 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
     if (expected !== source.workflow_fact_sha256) return null;
   } else if (savedContext) {
     if (canonicalWorkflowTaskName(savedContext.task) !== canonicalTask || savedContext.logical_request_id !== requestId) return null;
-    const frozen = freezeWorkflowTaskContext(task, input);
     const saved = canonicalJson(savedContext.input);
-    const matchesAnyBuilder = descriptorRequestBuilders(WORKFLOW_RESPONSES_TASKS[canonicalTask])
-      .some(build => saved === canonicalJson(batchValidationInput(frozen, build(frozen, options))));
-    if (saved !== canonicalJson(frozen) && !matchesAnyBuilder) return null;
+    const descriptor = WORKFLOW_RESPONSES_TASKS[canonicalTask];
+    const matches = descriptorRequestBuilders(descriptor).some(build => {
+      const frozen = freezeWorkflowTaskContext(task, input, { archived: build !== descriptor.buildRequest });
+      if (saved === canonicalJson(frozen)) return true;
+      try { return saved === canonicalJson(batchValidationInput(frozen, build(frozen, options))); }
+      catch (error) { if (error instanceof TypeError) return false; throw error; }
+    });
+    if (!matches) return null;
   } else if (!hasAdmittedCardReceipt(receiptLedger, form, task, input, outputSha, accountScope)) {
     const matchedModel = historicSubmissionModel(requestTask, input, options, requestId, accountScope, packet.custom_id == null);
     if (!matchedModel) return null;
@@ -422,9 +432,15 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
   // These receipts contain derived provenance fields. Recompute them from the
   // original input; only the actual provider schema belongs in the parser.
   const wire = extractWirePayload(result, WORKFLOW_RESPONSES_TASKS[canonicalTask]);
-  const parsed = parseWorkflowTaskResult(task, wire, input);
+  let archived = false;
+  if (canonicalTask === 'return-cause-diagnosis' || canonicalTask === 'review-judge') {
+    const prepared = prepareWorkflowTaskRequest(task, input, options);
+    const currentId = workflowLogicalRequestId(requestTask, prepared.input, prepared.request, accountScope);
+    archived = (source.logical_request_id ?? requestId) !== currentId;
+  }
+  const parsed = parseWorkflowTaskResult(task, wire, input, { archived });
   if (native) {
-    const recorded = parseWorkflowTaskResult(task, JSON.parse(native.raw_receipt_json), input);
+    const recorded = parseWorkflowTaskResult(task, JSON.parse(native.raw_receipt_json), input, { archived });
     if (canonicalJson(recorded) !== canonicalJson(parsed)) return null;
   }
   return { input, result: parsed, receipt_sha256: outputSha, model };
@@ -531,8 +547,9 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
     if (offset < rows.length && offset % MAX_CONTACT_SHEET_TILES !== 0) complete = false;
   }
   const matched = new Set();
+  const visualByAsin = new Map();
   const targetFormId = form?.form_id ? String(form.form_id).trim() : null;
-  const admitMatch = (asin, photos, result) => {
+  const admitMatch = (asin, photos, result, mainPhoto) => {
     if (preExcluded.has(asin)) {
       excluded.add(asin);
       return;
@@ -543,6 +560,8 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
       return;
     }
     matched.add(asin);
+    visualByAsin.set(asin, { prior_visual_verdict: result.verdict,
+      main_image_ref: 'sha256:' + sha256Hex(Buffer.from(mainPhoto.split(',')[1], 'base64')) });
     if (typeof result.sub_form_id === 'string' && result.sub_form_id.trim()) {
       subFormByAsin.set(asin, result.sub_form_id.trim());
     }
@@ -577,17 +596,18 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
     if (line.result.contract === 'SpecMatcherPack') {
       const byAsin = new Map(line.result.matches.map(row => [row.asin, row]));
       for (const peer of line.input.peers) {
-        admitMatch(peer.asin, specMatcherImages(line.input, peer), byAsin.get(peer.asin));
+        admitMatch(peer.asin, specMatcherImages(line.input, peer), byAsin.get(peer.asin), specMatcherPeerPhoto(line.input, peer));
       }
     } else {
       admitMatch(asinOf((line.input.peer_listing ?? line.input.subject_spec)?.asin),
-        specMatcherImages(line.input), line.result);
+        specMatcherImages(line.input), line.result, specMatcherPeerPhoto(line.input));
     }
   }
   for (const asin of preExcluded) excluded.add(asin);
   return {
     selected,
     q31Selected,
+    visualByAsin,
     flexiblePricing,
     priceOnly,
     excluded,
@@ -853,7 +873,7 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
     };
   });
   const ratingCounts = supplementalRatingCounts(rawPayloads, peers.selected, ratingObservations, window, receiptLedger);
-  const marketObservationResult = currentMarketObservation(marketObservation?.result, listings, keepaHistory, ratingCounts);
+  const marketObservationResult = currentMarketObservation(marketObservation, listings, keepaHistory, observationWindow, window);
   const preferredTarget = [
     form.target_child_asin,
     entry.sp_api_calibration_inputs?.asin,
@@ -1559,6 +1579,15 @@ export function deriveSelectionReference(candidate, proof, target) {
   candidate.screening.reference_price_usd = referencePriceEvidence(peer.asin, peer.net_price_usd, anchors,
     proof.demand.evidence, { flexible: peer.flexible_comparable_pricing || band.mature_regular_band?.flexible_comparable_pricing,
       priceOnly: peer.price_reference_only });
+  const listing = proof.listings?.find(row => asinOf(row.asin) === asinOf(peer.asin));
+  const variant = [peer, listing].find(row => row?.variant_sku || row?.sku || row?.skus?.length);
+  const rawSku = variant?.variant_sku || variant?.sku || variant?.skus ||
+    (explicitTarget === asinOf(peer.asin) ? existing.target_variant_sku : null);
+  const tokens = variantSkuTokens(variant?.target_sku_tokens ?? rawSku);
+  if (tokens.length) Object.assign(candidate.screening.reference_price_usd, {
+    target_variant_sku: Array.isArray(rawSku) ? rawSku.join(' | ') : rawSku,
+    target_sku_tokens: tokens,
+  });
   if (proof.catalogByAsin && !peer.price_reference_only) {
     proof.catalogPackage = proof.catalogByAsin.get(asinOf(peer.asin)) ?? null;
   }
@@ -1876,6 +1905,14 @@ export function bindMarketFacts(candidate, proof, payloads, { form, baseDir, raw
   const allowed = new Map(payloads.map(item => [resolveReceiptFile(baseDir, item.source_id), item.source_id]));
   candidate.market = proof.categoryReport?.market ?? null;
   proof.rubricPackets = {};
+  candidate.evidence ??= [];
+  for (const item of payloads) {
+    if (item.body?.receipt || !item.canonicalSha) continue;
+    const original = proof.sources.get(item.canonicalSha);
+    if (original && !candidate.evidence.some(row => row.id === item.source_id)) {
+      candidate.evidence.push({ id: item.source_id, ...original });
+    }
+  }
   for (const item of payloads) {
     if (item.body?.receipt?.task !== 'review-judge') continue;
     const sourceDir = resolve(baseDir, rawReceiptDirs?.[item.source_id] ?? '.');

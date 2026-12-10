@@ -438,6 +438,54 @@ export function computeClickConversionRate(input) {
   };
 }
 
+// Protect numeric fractions before splitting buyer SKU dimensions on provider punctuation.
+export function variantSkuTokens(value) {
+  const values = Array.isArray(value) ? value : [value];
+  return values.filter(nonemptyStr).flatMap(sku => sku.replace(/[″”]/g, '"').normalize('NFKC')
+    .replace(/\s*\(B0[A-Z0-9]{8}\)\s*$/i, '')
+    .replace(/(\d+)[-\s]+(\d+)[/⁄](\d+)(?=\s*(?:["″”]|inch|in\b))/gi,
+      (raw, whole, top, bottom) => +bottom ? String(+whole + top / bottom) : raw)
+    .replace(/(\d+)[/⁄](\d+)(?=\s*(?:["″”]|inch|in\b))/gi,
+      (raw, top, bottom) => +bottom ? String(top / bottom) : raw)
+    .split(/[|,;]|\/(?=\s*[^\d\s][^:|,;/]*:)/)
+    .map(token => token.trim()).filter(Boolean));
+}
+
+function skuAxis(value) {
+  const pair = /^([^:]+):\s*(.+)$/.exec(value.toLowerCase());
+  return pair && [pair[1].trim(), pair[2].replace(/\s+/g, ' ').trim()];
+}
+
+function skuAxisMatches(expected, actual) {
+  if (expected === actual) return true;
+  const measures = value => {
+    const units = new Map();
+    const label = value.replace(/(\d+(?:\.\d+)?)\s*(mm\b|cm\b|inches\b|inch\b|in\b|["″”])/gi, (_, number, unit) => {
+      const key = unit === 'mm' || unit === 'cm' ? unit : 'in';
+      if (!units.has(key)) units.set(key, []);
+      units.get(key).push(number);
+      return '';
+    }).replace(/[()\s]+/g, ' ').trim();
+    return { label, units };
+  };
+  const left = measures(expected), right = measures(actual);
+  if (left.label !== right.label || !left.units.size || !right.units.size) return false;
+  const shared = [...left.units].filter(([unit]) => right.units.has(unit));
+  if (shared.length) return shared.every(([unit, values]) => {
+    const others = right.units.get(unit);
+    return others.length === values.length && values.every((value, i) => Number(value) === Number(others[i]));
+  });
+  const millimeters = { in: 25.4, cm: 10, mm: 1 };
+  return [...left.units].every(([unit, values]) => [...right.units].every(([otherUnit, others]) =>
+    values.length === others.length && values.every((value, i) => {
+      const converted = Number(value) * millimeters[unit] / millimeters[otherUnit];
+      const inverse = Number(others[i]) * millimeters[otherUnit] / millimeters[unit];
+      // Require agreement at both printed precisions (e.g. 12.6 inches and 320 mm).
+      return Number(converted.toFixed(others[i].split('.')[1]?.length ?? 0)) === Number(others[i]) &&
+        Number(inverse.toFixed(value.split('.')[1]?.length ?? 0)) === Number(value);
+    })));
+}
+
 /**
  * Verify target child-variant ownership of reviews returned by SellerSprite asin_review_list
  * (which normalizes child ASIN queries to parent ASIN on the server).
@@ -450,6 +498,7 @@ export function verifyReviewVariantOwnership(reviews, {
   is_multi_variant_parent = false,
   sku_classification_map = null,
   target_sub_form_id = null,
+  archived = false,
 } = {}) {
   if (!Array.isArray(reviews)) throw new TypeError('reviews must be an array.');
   const normAsin = nonemptyStr(target_asin) ? target_asin.trim().toUpperCase() : null;
@@ -487,11 +536,11 @@ export function verifyReviewVariantOwnership(reviews, {
     if (!raw || typeof raw !== 'object') continue;
     const reviewId = raw.reviewId ?? raw.review_id ?? raw.id;
     const rev = reviewId == null ? raw : { ...raw, review_id: reviewId };
-    const rawSkus = Array.isArray(rev.skus)
-      ? rev.skus
-      : (typeof rev.sku === 'string' && rev.sku.trim() ? [rev.sku] : []);
+    const singleSku = rev.sku ?? (!archived ? (typeof rev.skus === 'string' ? rev.skus : rev.variant_sku) : null);
+    const rawSkus = Array.isArray(rev.skus) ? rev.skus : nonemptyStr(singleSku) ? [singleSku] : [];
     const skuStrings = rawSkus.map(s => String(s || '').trim()).filter(Boolean);
-    const explicitChildAsin = nonemptyStr(rev.childAsin) ? String(rev.childAsin).trim().toUpperCase() : null;
+    const child = rev.childAsin ?? (!archived ? rev.child_asin ?? rev.variant_asin : null);
+    const explicitChildAsin = nonemptyStr(child) ? child.trim().toUpperCase() : null;
     const revChildAsin = nonemptyStr(rev.childAsin ?? rev.asin) ? String(rev.childAsin ?? rev.asin).trim().toUpperCase() : null;
     const parentAsin = nonemptyStr(rev.parentAsin) ? String(rev.parentAsin).trim().toUpperCase() : null;
     const multiVariantPool = is_multi_variant_parent === true ||
@@ -538,7 +587,20 @@ export function verifyReviewVariantOwnership(reviews, {
     );
     const splitAxisTupleTokenMatch = normTokens.length > 0 && isUniqueAxisTuple &&
       normTokens.every(token => skuStrings.some(sku => tokenBoundMatch(sku, token)));
-    const tokenMatch = singleElementTokenMatch || splitAxisTupleTokenMatch;
+    const matchesDimensions = parts => {
+      const pairs = parts.map(skuAxis);
+      if (!pairs.length || pairs.some(pair => !pair) || new Set(pairs.map(([key]) => key)).size !== pairs.length) return false;
+      const expected = variantSkuTokens(normTokens);
+      return expected.length > 0 && expected.every(token => {
+        const axis = skuAxis(token);
+        return axis ? pairs.some(([key, value]) => key === axis[0] && skuAxisMatches(axis[1], value))
+          : parts.some(part => tokenBoundMatch(part, token));
+      });
+    };
+    const equivalent = !archived && (skuStrings.some(sku => matchesDimensions(variantSkuTokens(sku))) ||
+      (skuStrings.every(sku => variantSkuTokens(sku).length === 1) && matchesDimensions(variantSkuTokens(skuStrings))));
+    const structuredTarget = !archived && variantSkuTokens(normTokens).some(token => skuAxis(token));
+    const tokenMatch = equivalent || (!structuredTarget && (singleElementTokenMatch || splitAxisTupleTokenMatch));
     // When skus[] is present and contradicts both target ASIN and target SKU tokens/classification, never let parent-echoed rev.asin override!
     const hasConflictingSku = skuStrings.length > 0 && !asinInSkus && !tokenMatch && !classifiedMatch;
     const asinMatch = !classifiedMismatch && !hasConflictingSku && normAsin !== null && (
@@ -547,7 +609,8 @@ export function verifyReviewVariantOwnership(reviews, {
       (!multiVariantPool && normTokens.length === 0 && !hasSkuMap && revChildAsin === normAsin && revChildAsin !== parentAsin)
     );
 
-    if (!classifiedMismatch && (classifiedMatch || asinMatch || tokenMatch)) {
+    const otherChild = !archived && explicitChildAsin && normAsin && explicitChildAsin !== parentAsin && explicitChildAsin !== normAsin;
+    if (!otherChild && !classifiedMismatch && (classifiedMatch || asinMatch || tokenMatch)) {
       verifiedReviews.push({
         ...rev,
         sku_verified: true,
@@ -572,10 +635,12 @@ export function verifyReviewVariantOwnership(reviews, {
   };
 }
 
-export function bindNativeReviewVariant(review, targetVariantSku, targetAsin, skuTokens) {
-  if (!Array.isArray(review.skus) || (!targetVariantSku && !targetAsin && !skuTokens?.length)) return review;
+export function bindNativeReviewVariant(review, targetVariantSku, targetAsin, skuTokens, { archived = false } = {}) {
+  const suppliedSku = Array.isArray(review.skus) || (!archived && (nonemptyStr(review.sku) || nonemptyStr(review.skus) ||
+    (nonemptyStr(review.variant_sku) && review.sku_verified == null)));
+  if (!suppliedSku || (!targetVariantSku && !targetAsin && !skuTokens?.length)) return review;
   const tokens = skuTokens?.length ? skuTokens : (targetVariantSku ? [targetVariantSku] : []);
-  const result = verifyReviewVariantOwnership([review], { target_asin: targetAsin, target_sku_tokens: tokens });
+  const result = verifyReviewVariantOwnership([review], { target_asin: targetAsin, target_sku_tokens: tokens, archived });
   const row = result.verified_reviews[0] ?? result.excluded_other_variant[0] ?? result.unverified_missing_sku[0];
   return { ...row, variant_sku: row.sku_verified === true ? targetVariantSku : (row.observed_skus?.join(', ') || null) };
 }

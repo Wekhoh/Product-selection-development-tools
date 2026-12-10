@@ -62,7 +62,8 @@ export function taskLine(task, input, output) {
 
 export function synthesisOutput(input, { opportunity = true, purchase = true } = {}) {
   const judged = (item, supported) => ({
-    schema_version: 1, contract: 'PainPointAndRubricJudge', item_id: item,
+    schema_version: 2, pre_checks: { observed_evidence_zh: '已查本款来源。', cross_check_zh: '与实物和买家描述核对。',
+      strongest_counterevidence_zh: '未见相反结论，包装仍需实测。' }, contract: 'PainPointAndRubricJudge', item_id: item,
     status: supported ? 'supported' : 'unknown', support_level: supported ? 'strong' : 'unknown',
     route: supported && item === 'supported_opportunity' ? 'stable_demand' : null,
     reason: supported ? 'Supported by observed market evidence.' : 'Missing current specification evidence.',
@@ -76,7 +77,9 @@ export function synthesisOutput(input, { opportunity = true, purchase = true } =
   inquiry.form_id = input.form_id;
   inquiry.custom_items[0].question_zh = '请通过旺旺确认整套配件和用料。';
   return {
-    contract: 'CardQualitativeAndInquirySynthesis', schema_version: 1,
+    contract: 'CardQualitativeAndInquirySynthesis', schema_version: 2,
+    storage_tolerance: judged('storage_tolerance', true), transport_tolerance: judged('transport_tolerance', false),
+    routine_complexity: judged('routine_complexity', true),
     ...(input.existing_solution_fit_context && { existing_solution_fit: {
       ...judged('existing_solution_fit', true), support_level: 'moderate',
       evidence_refs: input.existing_solution_fit_context.evidence_refs,
@@ -177,6 +180,11 @@ export function deepReceipts(form) {
   };
   return {
     evidence: ['synthetic-evidence'],
+    ...Object.fromEntries(['existing_solution_fit', 'storage_tolerance', 'transport_tolerance', 'routine_complexity'].map(item =>
+      ['review-judge:' + item, taskLine('review-judge', { ...identity, item_id: item, candidate_spec: form.label,
+        reviews: [], evidence_refs: [] }, { ...judge, item_id: item, schema_version: 2, status: 'unknown',
+        support_level: 'unknown', route: null, evidence_refs: [], review_citations: [], reason: '当前规格待样品核对。',
+        pre_checks: { observed_evidence_zh: '已检查当前规格。', cross_check_zh: '样品才能验证。', strongest_counterevidence_zh: '尚缺样品。' } })])),
     'review-judge': taskLine(
       'review-judge',
       {

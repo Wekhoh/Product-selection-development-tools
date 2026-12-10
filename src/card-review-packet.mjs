@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join, relative, resolve } from 'node:path';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
-import { buildKeepaPeerFactsForMarketJudge } from './adapters/keepa.mjs';
+import { keepaPricingEvidence } from './adapters/keepa.mjs';
 import { specMatcherImages } from './openai/peer-spec-matches.mjs';
 import { collectPrimaryContainersForChecks, primaryPricingAsins, scenarioAsins } from './peer-comparability-rulings.mjs';
 import { peerMatchPackets, readSelectionEvidence, readSelectionWorkflowLine, verifiedSelectionQuote } from './selection-evidence.mjs';
@@ -141,7 +141,7 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
     const proof = readSelectionEvidence(entry, form, specBaseDir, candidate.card_as_of_date, registered, store,
       { payloads: originals, evidenceReader, observationWindow });
     keepaFacts = Object.fromEntries([...proof.keepaHistory].map(([asin, parsed]) =>
-      [asin, { ...buildKeepaPeerFactsForMarketJudge(parsed), ...proof.priceSources.get(asin) }]));
+      [asin, { ...keepaPricingEvidence(parsed), current_price_usd: parsed.current_price_usd, ...proof.priceSources.get(asin) }]));
   }
   const evidence = [];
   const cartonFacts = [];
@@ -163,8 +163,8 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
       const { from, through } = keepa.window_90d;
       add([id], 'fact', { spot_price_usd: peer.spec.spot_price_usd, spot_observed_at: keepa.spot_observed_at ?? null,
         spot_receipt_sha256: keepa.spot_receipt_sha256 ?? null, keepa_latest_event_price_usd: keepa.current_price_usd,
-        keepa_90d_median_usd: keepa.keepa_90d_median_usd, keepa_90d_low_usd: keepa.keepa_90d_low_usd,
-        keepa_90d_high_usd: keepa.keepa_90d_high_usd, keepa_90d_steady: keepa.keepa_90d_steady },
+        keepa_90d_median_usd: keepa.keepa_90d_median_usd, keepa_90d_low_usd: keepa.window_90d.low_usd ?? keepa.keepa_90d_low_usd,
+        keepa_90d_high_usd: keepa.window_90d.high_usd ?? keepa.keepa_90d_high_usd, keepa_90d_steady: keepa.keepa_90d_steady },
       'Keepa SHA-256 ' + keepa.receipt_sha256, 'ASIN', 'USD', keepa.observed_at ?? through, from + '/' + through);
     }
   }

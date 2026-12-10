@@ -20,15 +20,6 @@ const tasksByContract = new Map(Object.entries(WORKFLOW_RESPONSES_TASKS).flatMap
   return names.map(name => [name, task]);
 }));
 
-function archivedBuildersForTask(task, options) {
-  const descriptor = WORKFLOW_RESPONSES_TASKS[task];
-  if (!descriptor) return [];
-  const fns = Array.isArray(descriptor.archivedRequests) && descriptor.archivedRequests.length > 0
-    ? descriptor.archivedRequests
-    : (typeof descriptor.archivedRequest === 'function' ? [descriptor.archivedRequest] : []);
-  return fns.map(fn => input => fn(input, options));
-}
-
 export function batchWorkflowTask(schema) {
   return tasksByContract.get(schema?.properties?.contract?.enum?.[0]) ?? null;
 }
@@ -51,9 +42,9 @@ export function batchValidationInput(input, wire) {
 export function bindBatchWorkflowContext(context, wire, normalizeBody, accountScope) {
   const task = batchWorkflowTask(wire.text?.format?.schema);
   if (!task || context.task !== task) throw new TypeError('Workflow Batch source input does not match the wire task.');
-  const { input, request } = prepareWorkflowTaskRequest(task, context.input, context.options);
+  const { input, request, archivedRequests, archivedInput } = prepareWorkflowTaskRequest(task, context.input, context.options);
   const candidateRequests = [request];
-  for (const buildArchived of archivedBuildersForTask(task, context.options)) {
+  for (const buildArchived of archivedRequests) {
     try {
       candidateRequests.push(buildArchived(input));
     } catch {
@@ -72,9 +63,11 @@ export function bindBatchWorkflowContext(context, wire, normalizeBody, accountSc
   if (!matchedRequest) {
     throw new TypeError('Workflow Batch source input does not reproduce the submitted request.');
   }
+  const archived = Boolean(archivedInput && matchedRequest !== request);
   return {
     task,
-    input: batchValidationInput(input, wire),
+    ...(archivedInput && { archived }),
+    input: batchValidationInput(archived ? archivedInput() : input, wire),
     logical_request_id: workflowLogicalRequestId(task, input, matchedRequest, accountScope),
   };
 }
@@ -91,7 +84,7 @@ export function validateBatchWorkflowResult(lineSpec, body, outputText) {
   if (!task || context?.task !== task || !context.input) {
     throw new TypeError('Workflow batch line has no matching source input manifest.');
   }
-  return parseWorkflowTaskResult(task, body, context.input);
+  return parseWorkflowTaskResult(task, body, context.input, { archived: context.archived ?? true });
 }
 
 // The two files share custom_ids. Only source data goes into the companion,
@@ -180,7 +173,7 @@ export function rebuildBatchWorkflowManifest(companion, stored, buildBatch, opti
       task,
       input: prepared.input,
       request: prepared.request,
-      archivedRequests: archivedBuildersForTask(task, taskOptions),
+      archivedRequests: prepared.archivedRequests,
       accountScope: options.accountScope,
     });
     if (!knownIds.includes(stored.reused_workflow_lines[id].workflow_request_id)) {
@@ -208,14 +201,11 @@ export function planWorkflowBatch(requests, built, client, policy, endpoint, req
       const { task } = context;
       const input = row.workflow_context.input;
       const taskOptions = row.workflow_context.options;
-      const { request } = prepareWorkflowTaskRequest(task, input, taskOptions);
-      const { prior, matchedRequest, batchMatch } = findWorkflowAttempt({
+      const prepared = prepareWorkflowTaskRequest(task, input, taskOptions);
+      const { prior, matchedRequest, batchMatch, isArchivedMatch } = findWorkflowAttempt({
         ledger: policy.ledger,
         accountScope: policy.accountScope,
-        task,
-        input,
-        request,
-        archivedRequests: archivedBuildersForTask(task, taskOptions),
+        ...prepared,
       });
       if (prior && !batchMatch) {
         if (prior.status !== 'completed' || prior.content_status !== 'usable' || prior.domain_validation_status === 'invalid') {
@@ -226,7 +216,7 @@ export function planWorkflowBatch(requests, built, client, policy, endpoint, req
           workflow_request_id: context.logical_request_id,
           attempt_id: prior.attempt_id,
           logical_request_id: prior.logical_request_id,
-          workflow_result: parseWorkflowTaskResult(task, receipt, input),
+          workflow_result: parseWorkflowTaskResult(task, receipt, input, { archived: isArchivedMatch }),
           reused_from_ledger: true,
           usage_cost_micros: 0,
         };

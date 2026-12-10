@@ -2743,3 +2743,25 @@ test('open cross-midnight prepareLiveBatch (batch_completed_at: null) retains pr
   assert.equal(assembled.card_as_of_date, '2026-11-29');
   assert.equal(assembled.selection_checks?.price_band, true, 'open cross-midnight batch must preserve liveActiveAtCutoff from in-batch search observations');
 });
+
+test('a locked child SKU binds its fractional hole spacing and rejects a sibling screw complaint', async () => {
+  const { bindNativeReviewVariant } = await import('../src/provider-guards.mjs');
+  const asin = 'B0DJX9X93V';
+  const sku = 'Size: 12-3/5" Hole Center（320mm） | Style: 10 Pack | Color: Brushed Brass (' + asin + ')';
+  const peer = { asin, variant_sku: sku, fulfillment: 'FBA', net_price_usd: 49 };
+  const proof = { peers: { complete: true }, demand: { pagination_stopped_at_tail_floor: true },
+    pricing: { band: { mainstream_pool: [peer] }, history: new Map([[asin, { has_timestamps: true, window_90d: { sampled_days: 90 } }]]) } };
+  const candidate = {};
+  deriveSelectionReference(candidate, proof, asin);
+  const reference = candidate.screening.reference_price_usd;
+  assert.equal(reference.target_variant_sku, sku);
+  assert.ok(reference.target_sku_tokens.length);
+  const bind = text => bindNativeReviewVariant({ reviewId: 'broken-screw', text: 'The mounting screw snapped.', skus: [text] },
+    reference.target_variant_sku, asin, reference.target_sku_tokens).sku_verified;
+  const buyer = 'Size: 12.6" Hole Center(320mm), Style: 10 Pack, Color: Brushed Brass';
+  assert.equal(bind(buyer), true);
+  assert.equal(bind(buyer.replace('10 Pack', '20 Pack')), false);
+  assert.equal(bind(buyer.replace('320mm', '256mm')), false);
+  assert.equal(bindNativeReviewVariant({ variant_sku: buyer }, sku, asin, reference.target_sku_tokens).sku_verified, true);
+  assert.equal(bindNativeReviewVariant({ child_asin: 'B0OTHER123', skus: [buyer] }, sku, asin, reference.target_sku_tokens).sku_verified, false);
+});

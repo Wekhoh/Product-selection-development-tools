@@ -13,6 +13,12 @@ export function specMatcherImages(input, packedPeer = null) {
   return input.images ?? input.image_urls ?? [];
 }
 
+export function specMatcherPeerPhoto(input, peer = null) {
+  if (peer?.peer_image_indices?.length) return input.images[peer.peer_image_indices[0]];
+  if (!peer && input.peer_images?.length) return input.peer_images[0];
+  return specMatcherImages(input, peer)[1] ?? null;
+}
+
 export function packSpecMatcherInputs(inputs) {
   if (!Array.isArray(inputs) || inputs.length === 0) {
     throw new TypeError('packSpecMatcherInputs requires a nonempty array of peer inputs.');

@@ -1061,8 +1061,8 @@ export function validateSourcingVerifier1688Output(output, { expected_components
  */
 export function validatePainPointAndRubricJudgeOutput(output) {
   assertObject(output, 'PainPointAndRubricJudge output');
-  if (output.schema_version !== 1 || output.contract !== 'PainPointAndRubricJudge') {
-    throw new TypeError('PainPointAndRubricJudge output requires schema_version: 1 and contract: "PainPointAndRubricJudge".');
+  if (![1, 2].includes(output.schema_version) || output.contract !== 'PainPointAndRubricJudge') {
+    throw new TypeError('PainPointAndRubricJudge output requires schema_version 1 or 2 and contract: "PainPointAndRubricJudge".');
   }
   const allowedStatus = ['supported', 'not_supported', 'unknown'];
   if (!allowedStatus.includes(output.status)) {

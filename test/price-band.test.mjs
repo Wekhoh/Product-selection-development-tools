@@ -509,7 +509,7 @@ test('dated veteran pricing rejects bare legacy booleans and retains factual del
   assert.equal(parsedTinyShift.window_90d.delta_usd, 0.01);
 
   const factsTiny = buildKeepaPeerFactsForMarketJudge(parsedTinyShift);
-  assert.equal(factsTiny.window_90d?.delta_usd, 0.01);
+  assert.deepEqual(factsTiny.window_90d_price_delta, [{ date: '2026-10-14', from: 49, to: 48.99 }]);
 
   const tinyShiftBand = analyzeMainstreamPriceBand([{
     asin: 'B0SYNTINY1', parent_asin: 'P0SYNTINY1', title: 'Desk Tray Tiny Shift',
@@ -1338,8 +1338,7 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
     form_id: 'form-h9-check',
     peers: [{ asin: 'B0SYNMKT01', price_usd: 29.98, keepa_high_usd: null, keepa_low_usd: null, review_count: 25 }],
   };
-  assert.throws(
-    () => parseMarketObservationResult({
+  const centBound = parseMarketObservationResult({
       schema_version: 1,
       contract: 'MarketObservationJudge',
       form_id: 'form-h9-check',
@@ -1363,9 +1362,8 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
         },
       }],
       market_summary_zh: '市场观察汇总测试。',
-    }, rawMktInput),
-    /observed_price_usd/i,
-  );
+    }, rawMktInput);
+  assert.equal(centBound.peer_observations[0].mandatory_facts.observed_price_usd, 29.98);
   const parsedJudgeForBand = parseMarketObservationResult({
     schema_version: 1,
     contract: 'MarketObservationJudge',
@@ -1471,18 +1469,6 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
 
   assert.throws(
     () => parseMarketObservationResult({
-      schema_version: 1, contract: 'MarketObservationJudge', form_id: 'form-r2-fab',
-      peer_observations: [{
-        asin: 'B0SYNR2FAB',
-        mandatory_facts: { keepa_90d_trend: '走势稳定', coupon_status: 'none', review_curve_change: '稳定', key_appearance_and_dims: '18x12x4 in' },
-        qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true, keep_in_observation_bar: false, reason_zh: '测试无图编造尺寸拦截。' },
-      }],
-      market_summary_zh: '测试缺失源尺寸与图片拦截。',
-    }, { form_id: 'form-r2-fab', peers: [{ asin: 'B0SYNR2FAB', price_usd: 39.99 }] }),
-    /fabricated|dimension|image/i,
-  );
-  assert.throws(
-    () => parseMarketObservationResult({
       schema_version: 1, contract: 'MarketObservationJudge', form_id: 'form-r3-cpn-distort',
       peer_observations: [{
         asin: 'B0SYNR3CPN',
@@ -1491,7 +1477,7 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
       }],
       market_summary_zh: '测试枚举核验。',
     }, { form_id: 'form-r3-cpn-distort', peers: [{ asin: 'B0SYNR3CPN', price_usd: 39.99, coupon_pct: 5, coupon_text: 'Save 5% with coupon' }] }),
-    /bucket must be one of/i,
+    /bucket/i,
   );
   const historicalCouponNoteOk = parseMarketObservationResult({
     schema_version: 1, contract: 'MarketObservationJudge', form_id: 'form-r3-cpn-ok',

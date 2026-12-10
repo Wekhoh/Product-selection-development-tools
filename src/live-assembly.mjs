@@ -26,7 +26,7 @@ import { categoryReturnForLeaf } from './adapters/category-return.mjs';
 import { assertNoVisuallyExcludedScenarios, bindMarketFacts, observedScenarioRecipes, deriveSelectionReference, readSelectionEvidence, readSelectionWorkflowLine, selectionScenarioInputs, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { PASSED_1688_VISION_VERDICTS, factorySearchState } from './sourcing-factories.mjs';
 import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
-import { applyCardReview, createSelectionExecutors, dispatchMissingCardStep5, expectedRubricInputShas, isIncompleteRightsPrescreen, readCardStep5Receipts } from './selection-review.mjs';
+import { qualitativeRubricAnchors, applyCardReview, createSelectionExecutors, dispatchMissingCardStep5, expectedRubricInputShas, isIncompleteRightsPrescreen, readCardStep5Receipts } from './selection-review.mjs';
 import { cardEconomicsSha256 } from './card-review-packet.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
@@ -749,30 +749,22 @@ function applySavedCardResearch(candidate, entry, {
     { store, receiptLedger, evidenceReader, sources, publicDesignPatents: candidate.public_design_patents });
   const judgments = candidate.judgments ??= {};
   let solutionFit = null;
-  for (const id of ['supported_opportunity', 'purchase_entry_match', 'existing_solution_fit']) {
-    const rubric = attachments.rubrics.find(fact => fact.output.item_id === id);
-    const isSolutionFit = id === 'existing_solution_fit';
-    if (!rubric || (!isSolutionFit && (!proof.main || !proof.peers.selected.size))) {
-      if (!isSolutionFit) judgments[id] = { anchor: null, reason: '缺少绑定当前规格和实际来源的判断回执。', evidence: [] };
-      continue;
-    }
+  for (const rubric of attachments.rubrics) {
+    const { item_id: id, pre_checks, counter_evidence, evidence_refs, status, reason } = rubric.output;
+    const marketItem = id === 'supported_opportunity' || id === 'purchase_entry_match';
+    if (marketItem && (!proof.main || !proof.peers.selected.size)) continue;
     sources.set(rubric.sha, { source: rubric.task, receipt_sha256: rubric.sha, observed_at: null, verified_on: candidate.card_as_of_date });
-    const item = profile.group_budgets.flatMap(group => group.items).find(row => row.id === id);
-    const level = ['none', 'weak', 'moderate', 'strong'].indexOf(rubric.output.support_level);
-    const judgment = { anchor: item.mapping.anchors[level]?.score ?? null, reason: rubric.output.reason,
-      evidence: [...rubric.output.evidence_refs, rubric.sha] };
-    if (!isSolutionFit) {
-      judgments[id] = { ...judgment, route: rubric.output?.route ?? rubric.route ?? null };
-      continue;
-    }
-    const kitEvidence = judgments.existing_solution_fit?.evidence ?? [];
-    if (judgments.existing_solution_fit?.complete_set_verified !== true) continue;
-    if (rubric.output.status !== 'unknown' && judgment.anchor !== null) {
-      solutionFit = {
-        ...judgment,
-        evidence: [...new Set([...kitEvidence, ...judgment.evidence])],
-        sample_check_required: rubric.output.sample_check_required === true,
-      };
+    const tier = qualitativeRubricAnchors(profile, id)?.tiers.find(row => row.support_level === rubric.output.support_level);
+    const judgment = { anchor: status === 'unknown' ? null : tier?.score ?? null, reason,
+      evidence: [...new Set([...evidence_refs, rubric.sha])], counter_evidence, ...(pre_checks && { pre_checks }),
+      ...(status === 'unknown' && !marketItem && { sample_check_required: true }) };
+    if (id === 'existing_solution_fit') {
+      if (judgments[id]?.complete_set_verified) solutionFit = judgment;
+    } else judgments[id] = { ...judgment, ...(marketItem && { route: rubric.output.route ?? rubric.route ?? null }) };
+  }
+  for (const id of ['supported_opportunity', 'purchase_entry_match']) {
+    if (!attachments.rubrics.some(row => row.output.item_id === id) || !proof.main || !proof.peers.selected.size) {
+      judgments[id] = { anchor: null, reason: '缺少绑定当前规格和实际来源的判断回执。', evidence: [] };
     }
   }
   const evidence = attachments.qualitative_inputs.evidence;

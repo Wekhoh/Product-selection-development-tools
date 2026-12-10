@@ -255,3 +255,13 @@ test('wave plans bind every query and channel to an admitted receipt row', () =>
     assert.equal(planSource('flagship_companion_accessories', { provider }).provider, provider);
   }
 });
+
+test('accessory intent survives brand-first, article and unmarked compatibility wording', () => {
+  for (const query of ['SynthDock Pro compatible desk stand', 'desk stand that fits the SynthDock Pro', 'kitchenaid mixer attachment']) {
+    const input = { ...reverseInput, third_party_brands: ['SynthDock', 'kitchenaid'],
+      reverse_receipts: [{ provider: 'sif', receipt_ref: 'reverse', terms: [{ query }] }] };
+    const output = { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
+      main_entries: [query], long_tail_opportunistic_terms: [], excluded_brand_terms: [] };
+    assert.deepEqual(parseWorkflowTaskResult('main-purchase-entry', output, input).main_entries, [query]);
+  }
+});

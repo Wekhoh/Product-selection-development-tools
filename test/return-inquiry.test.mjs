@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { detectRawPii, sanitizeDiagnosticText } from '../src/contracts.mjs';
 import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
+import { readSelectionWorkflowLine } from '../src/selection-evidence.mjs';
+import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { renderReport } from '../src/report.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import {
@@ -70,6 +72,7 @@ test('V4 return diagnosis excludes Q&A from active requests and imports the arch
   assert.deepEqual(originalRequestIds, [
     'wf:return-cause-diagnosis:964a548fa49d9698193b004644ebfde58627825ada311d9c84623ff36e023f4c',
     'wf:return-cause-diagnosis:e75832b20958af57e59d30e9bbdfcea737c0b2e13269d09096deac5961257ec9',
+    'wf:return-cause-diagnosis:7ced0acc4390151abac0d279dc4ad29ab095a06318faaf269c7353ea7a08eab4',
   ]);
   const input = { ...archived.task_input, qa_total_count: 14, qa_count_only: true,
     qa_items: [{ qa_id: 'legacy-question', question: 'Does it fit?' }] };
@@ -1225,4 +1228,26 @@ test('Synthetic Terra contract fixtures: saddened-to-return semantic preservatio
     disclaimer: '本结论仅为公开信息初步排查提示，不构成最终法律放行或正式法律意见。',
   }));
   assert.equal(negatedDisclaimerRights.valid, true);
+});
+
+test('a signed historical diagnosis can cite original review 31 when the current card projects the first 30', () => {
+  const example = recorded.return_cause_saddened_to_return;
+  const input = structuredClone(example.task_input);
+  input.reviews.unshift(...Array.from({ length: 30 }, (_, i) => ({
+    review_id: 'another-' + i, stars: 1, text: 'Fragile hinge. '.repeat(60), sku_verified: false,
+  })));
+  const judge = prepareWorkflowTaskRequest('review-judge', {
+    ...input, candidate_spec: input.target_spec, item_id: 'existing_solution_fit',
+  });
+  const reviewRows = request => JSON.parse(request.input[1].content[0].text).reviews.filter(r => r.stars <= 3 && r.text);
+  assert.equal(reviewRows(judge.request).length, 30);
+  assert.ok(reviewRows(judge.request).every(r => [...r.text].length <= 500));
+  assert.ok(reviewRows(judge.archivedRequests[0](judge.input)).some(r => [...r.text].length > 500));
+  const prepared = prepareWorkflowTaskRequest('return-cause-diagnosis', input);
+  const historic = prepared.archivedRequests[0](prepared.input);
+  const receipt = { status: 'ready', content_status: 'usable', task: prepared.task, result: example.raw_model_output,
+    receipt: { logical_request_id: workflowLogicalRequestId(prepared.task, input, historic) } };
+  assert.equal(JSON.parse(prepared.request.input[1].content[0].text).reviews.filter(r => r.stars <= 3 && r.text).length, 30);
+  const packet = { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+  assert.ok(readSelectionWorkflowLine(packet, prepared.task)?.result.causes.length);
 });

@@ -15,7 +15,11 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { crc32 } from 'node:zlib';
-import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { canonicalJson } from '../src/utils/objects.mjs';
+import { OpenAiClient } from '../src/openai/client.mjs';
+import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
+import { legacyResponseRequestIds, workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { assertNoRawPii, containsSecretToken, detectRawPii, sanitizeDiagnosticText } from '../src/contracts.mjs';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
 import { replayBatchIntoStore } from '../src/history-import.mjs';
@@ -50,6 +54,7 @@ import {
   SOCIAL_BRIDGE_JSON_SCHEMA,
   SPEC_MATCHER_JSON_SCHEMA,
   WORKFLOW_RESPONSES_TASKS,
+  build1688SearchRankingDecisionsRequests,
   buildArchived1688SearchRankingDecisionsRequests,
   build1688VisionInspectRequest,
   buildArchivedStage1DecisionsRequests,
@@ -144,6 +149,10 @@ test('historical submission IDs and wire bytes survive schema and Decisions refa
     patent_drawing_images: [SYNTH_PNG_DATA_URI],
     factory_1688_images: [SYNTH_PNG_DATA_URI],
   };
+  const rightsHistory = prepareWorkflowTaskRequest('rights-prescreen', rights);
+  const originalCliIds = rightsHistory.archivedRequests.flatMap(build =>
+    legacyResponseRequestIds('rights-prescreen', rightsHistory.input, build(rightsHistory.input)));
+  assert.ok(originalCliIds.includes('cli-task-66389a80b821ffece3ea34ceabcc9fa08cfff9b0b811929322b34da1d9d0b21c'));
   const schemas = [
     ['rights-prescreen', rights, '0482d640cde38bc03b92f484eb230f0a153ce1717c49af403530b8474632fc31', '33725d6078a6978493489453f9a8be812fffe488dd5ec1c7831f900f5317fed3'],
     ['patent-visual-compare', patent, 'fd6b2588b5b7b176dbc16b38ec0c1debccf32223053dc0cea723fe6f78657220', '9f7f1892f941db79aa3e2dc922ab098963567df920b97bf193f817198c1e576e'],
@@ -3427,18 +3436,6 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
     }],
   }, { form_id: 'tray', peers: [{ asin: 'B0MKTSTR01', price_usd: 39.99, coupon_text: '5% OFF' }] });
   assert.equal(histCouponObs.peer_observations[0].mandatory_facts.observed_price_usd, 39.99);
-  assert.throws(
-    () => parseMarketObservationResult({
-      schema_version: 1, contract: 'MarketObservationJudge', form_id: 'tray', market_summary_zh: '测试无尺寸编造拦截。',
-      peer_observations: [{
-        asin: 'B0MKTDIM01',
-        mandatory_facts: { keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: '18x12x4 in' },
-        qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true, keep_in_observation_bar: false, reason_zh: '同款。' },
-      }],
-    }, { form_id: 'tray', peers: [{ asin: 'B0MKTDIM01', price_usd: 39.99, title: 'Reversible modular desk tray' }] }),
-    /fabricated numeric dimensions/i,
-  );
-
   assert.deepEqual(
     RIGHTS_PRESCREEN_JSON_SCHEMA.properties.specific_design_rights.properties.citations.items.required,
     ['right_type', 'jurisdiction', 'title', 'url', 'identifier', 'applies_to_target_spec', 'legal_status'],
@@ -3835,9 +3832,9 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
     }],
     market_summary_zh: '主力老品稳态，1 款清仓跳水单列观察。',
   });
-  assert.throws(() => parseMarketObservationResult(marketOutput({
+  assert.equal(parseMarketObservationResult(marketOutput({
     observed_price_usd: 59.99, keepa_high_usd: 99.99, keepa_low_usd: 29.99, review_count: 84,
-  }), mktInput), /keepa_high_usd/i);
+  }), mktInput).peer_observations[0].mandatory_facts.keepa_high_usd, 64.99);
   const { review_count: _count, ...peer } = mktInput.peers[0];
   const rawCount = fields => parseMarketObservationResult(marketOutput(), { ...mktInput, peers: [{ ...peer, ...fields }] })
     .peer_observations[0].mandatory_facts.review_count;
@@ -4146,7 +4143,7 @@ test('contracts secret/PII scanner: OpenAI Fernet encrypted_content reasoning bl
   assert.equal(containsSecretToken({ patent_drawing_images: [smuggledUri] }), true);
 });
 
-test('parseMarketObservationResult accepts keepa_facts, v2 out-of-stock null Buy Box rows, quote-inch dimensions, and empty coupon_text absence notes while rejecting fabricated discounts', () => {
+test('parseMarketObservationResult accepts keepa_facts, v2 out-of-stock null Buy Box rows, quote-inch dimensions, and empty coupon_text and independent Chinese summaries', () => {
   const taskInput = {
     form_id: 'form-live-market-obs-shape',
     peers: [
@@ -4170,6 +4167,7 @@ test('parseMarketObservationResult accepts keepa_facts, v2 out-of-stock null Buy
         observed_price_usd: null,
         coupon_text: '',
         review_count: null,
+        keepa_facts: { current_price_usd: 19.99, regular_median_usd: 19.99 },
       },
     ],
   };
@@ -4223,37 +4221,106 @@ test('parseMarketObservationResult accepts keepa_facts, v2 out-of-stock null Buy
   assert.equal(parsed.peer_observations[0].mandatory_facts.observed_price_usd, 54.99);
   assert.equal(parsed.peer_observations[1].mandatory_facts.observed_price_usd, null);
 
-  // Explicit empty coupon_text without Keepa segments must still reject fabricated numeric discounts
-  const noKeepaEmptyCouponInput = {
-    form_id: 'form-live-market-obs-shape',
-    peers: [taskInput.peers[1]],
-  };
-  assert.throws(
-    () => parseMarketObservationResult({
-      output_text: JSON.stringify({
-        schema_version: 1,
-        contract: 'MarketObservationJudge',
-        form_id: 'form-live-market-obs-shape',
-        market_summary_zh: '单样本测试。',
-        peer_observations: [
-          {
-            asin: 'B0OOSPEER2',
-            mandatory_facts: {
-              keepa_90d_trend: null,
-              coupon_status: '页面展示15%折扣优惠券。',
-              review_curve_change: null,
-              key_appearance_and_dims: '热熔胶木皮卷，8.5×98英寸。',
-            },
-            qualitative_judgment: {
-              bucket: 'newcomer_launch_reference',
-              include_in_primary_band: false,
-              keep_in_observation_bar: true,
-              reason_zh: '测试。',
-            },
-          },
-        ],
-      }),
-    }, noKeepaEmptyCouponInput),
-    /fabricated coupon_status/i,
-  );
+  const paraphrased = parseMarketObservationResult(makeV2Response('促销历史尚待核实。'), taskInput);
+  assert.equal(paraphrased.peer_observations[0].mandatory_facts.coupon_status, '促销历史尚待核实。');
+
 });
+
+test('rights screening sends both product photos and accepts completed searches with zero conflict URLs', async () => {
+  const { TINY_PNG_B64 } = await import('./helpers/test-fixtures.mjs');
+  const input = { form_id: 'photo-fixture', label: 'Drawer pull', buyer_task: 'Open drawers',
+    images: ['data:image/png;base64,' + TINY_PNG_B64, 'data:image/png;base64,' + TINY_PNG_B64], listings_restrictions: { restrictions: [] },
+    factory_material_details: { material: 'brass' }, sensitive_freebie_flags: { strong_magnet: 'none' } };
+  const request = buildRightsPreScreenRequest(input);
+  const content = request.input.at(-1).content;
+  assert.ok(Array.isArray(content));
+  assert.equal(content.filter(part => part.type === 'input_image').length, 2);
+  assert.deepEqual(JSON.parse(content[0].text).listings_restrictions, { restrictions: [] });
+  const clean = { status: 'no_public_hit_observed', summary: '检索完成，未发现冲突。', citations: [] };
+  const payload = { schema_version: 1, contract: 'RightsAndCompliancePreScreener', specific_design_rights: clean,
+    trademark_conflicts: clean, applicable_public_requirements: { ...clean, frameworks_checked: ['CPSC'] },
+    trade_duty_alerts: clean, disclaimer: '公开信息初筛。' };
+  assert.equal(parseRightsPreScreenResult(payload).valid, true);
+  assert.throws(() => parseRightsPreScreenResult({ ...payload, trademark_conflicts: { ...clean, status: 'proven_conflict' } }), /https/);
+});
+
+test('ten verbose peers stay inside the market fact sheet with visuals, dated changes and sampled review origins', () => {
+  const peers = Array.from({ length: 10 }, (_, i) => ({
+    asin: 'B0' + String(i).padStart(8, '0'), title: '加厚不锈钢抽屉把手'.repeat(200), monthly_sales: 50,
+    main_image_ref: 'photo-' + i, prior_visual_verdict: 'exact_match', review_count: 140,
+    written_review_origin_sample: { verified_purchase: 3, vine: 1 },
+    keepa_facts: { price_plateaus_90d: [{ price_usd: 45, days: 90, share_pct: 100 }],
+      aligned_review_events: [{ date: '2026-11-12', delta: -8, price_usd: 45, coupon_fraction: 0 }] },
+  }));
+  const targetSpec = { material: 'brass', dimensions: '320 mm', original_description: 'Drawer handle. '.repeat(800) };
+  const request = buildMarketObservationRequest({ form_id: 'drawer', buyer_task: 'Replace a handle', target_spec: targetSpec, peers });
+  const wire = request.input[1].content[0].text;
+  assert.ok(Buffer.byteLength(wire) <= 6000);
+  const facts = JSON.parse(wire);
+  assert.equal(facts.target_spec.material, 'brass');
+  assert.equal(facts.target_spec.dimensions, '320 mm');
+  assert.equal(facts.category_velocity_context.median_rating_count_to_monthly_sales, 2.8);
+  for (const peer of facts.peers) {
+    assert.ok(Buffer.byteLength(JSON.stringify(peer)) <= 1200);
+    assert.equal(peer.aligned_review_events[0].delta, -8);
+    assert.equal(peer.price_plateaus_90d[0].days, 90);
+    assert.ok(peer.main_image_ref);
+    assert.equal(peer.written_review_origin_sample.vine, 1);
+  }
+});
+
+// The private sealed fixture and its original credential fingerprint are available only in the owner's checkout.
+if (process.env.SELECTION_TEST_SEALED_REPLAY === '1') {
+  test('all 2,071 signed paid receipts retain their original identities and replay offline', () => {
+    const db = new DatabaseSync('.local/backups/selection.sqlite.bak-20261209-5of5-sealed', { readOnly: true });
+    const ledger = openOpenAiBudgetLedger(db, { readOnly: true });
+    try {
+      const client = new OpenAiClient({ ledger, credentialFile: '.local/secrets/openai-credentials.json',
+        fetchImpl: () => assert.fail('The sealed replay must never contact a provider.') });
+      const manifest = db.prepare(`SELECT account_scope, logical_request_id, payload_sha256, raw_receipt_sha256
+        FROM openai_request_ledger WHERE content_status='usable' AND status='completed'
+        ORDER BY account_scope, logical_request_id`).all();
+      assert.equal(sha256Hex(canonicalJson(manifest)), '6c4c90e647067c93fec26ed7f532a24aa6cb9f8e582de9d035a12de2d1b4d1b4');
+      const schemas = new Set(Object.values(WORKFLOW_RESPONSES_TASKS).flatMap(task =>
+        [task.schema, task.archivedSchema, ...(task.archivedSchemas ?? [])]).filter(Boolean).map(canonicalJson));
+      const patentFixture = { form_id: 'fixture', product_label: 'Tray', target_spec: 'Holds parts', patent_id: 'USD123456S1',
+        patent_legal_status: 'active', patent_drawing_images: [SYNTH_PNG_DATA_URI], factory_1688_images: [SYNTH_PNG_DATA_URI] };
+      for (const build of WORKFLOW_RESPONSES_TASKS['patent-visual-compare'].archivedRequests) {
+        schemas.add(canonicalJson(build(patentFixture).text.format.schema));
+      }
+      let responses = 0, decisions = 0;
+      for (const { account_scope: accountScope, logical_request_id: id } of manifest) {
+        const row = ledger.getAttemptByLogicalId(id, { accountScope });
+        let request;
+        if (row.endpoint === '/v1/responses') {
+          assert.ok(schemas.has(canonicalJson(row.response_format.schema)), row.response_format.name);
+          request = { text: { format: row.response_format } };
+          responses++;
+        } else {
+          // The native Decisions readback consumes question identities and options only.
+          const names = row.raw_receipt.answers.map(answer => answer.name);
+          const rank = names.some(name => name.startsWith('offer1688_rank_'));
+          const prefix = rank ? 'offer1688_rank_' : 'visual_peer_';
+          const ids = names.filter(name => name.startsWith(prefix)).map(name => name.slice(prefix.length));
+          const build = rank
+            ? (names.some(name => name.startsWith('offer1688_supplier_')) ? build1688SearchRankingDecisionsRequests : buildArchived1688SearchRankingDecisionsRequests)
+            : (names.some(name => name.startsWith('gate0_prohibited_')) ? buildArchivedStage1DecisionsRequests : buildStage1DecisionsRequests);
+          const params = rank ? { targetSpec: { label: 'question mapping' }, offers: ids.map(offer_id => ({ offer_id, price_cny: 1, moq: 1 })) }
+            : { candidates: ids.map(candidate_id => ({ candidate_id })) };
+          request = { questions: build(params).flatMap(part => part.questions) };
+          assert.deepEqual(request.questions.map(q => q.name).sort(), [...names].sort());
+          decisions++;
+        }
+        const result = client.replayWorkflowReceipt(row.attempt_id, request, { accountScope });
+        assert.equal(result.logical_request_id, id);
+        assert.equal(result.usable, true);
+        assert.equal(result.reused_from_ledger, true);
+        assert.equal(result.usage_cost_micros, 0);
+      }
+      assert.deepEqual([responses, decisions], [1728, 343]);
+    } finally {
+      ledger.close();
+      db.close();
+    }
+  });
+}

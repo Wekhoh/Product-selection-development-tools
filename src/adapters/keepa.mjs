@@ -15,6 +15,7 @@
  *  5. Emits structured coupon status (`< 20%` routine vs `>= 20%` heavy single coupon vs `unknown_not_returned`),
  *     veteran sustained drop / clearance watch hints, and review drop/jump facts for Terra & Q31.
  */
+import { sha256Hex, fitJsonTextField } from '../utils/objects.mjs';
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 import { validEvidenceDate } from '../observations.mjs';
 import { calendarDaysBetweenIso, validIsoDate } from '../utils/dates.mjs';
@@ -50,7 +51,7 @@ export function utcObservationDay(value) {
   return validEvidenceDate(value) ? new Date(value).toISOString().slice(0, 10) : null;
 }
 
-function normalizeKeepaTimestampToIsoDate(rawTs) {
+export function normalizeKeepaTimestampToIsoDate(rawTs) {
   if (typeof rawTs === 'string') {
     const trimmed = rawTs.trim();
     if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
@@ -526,6 +527,9 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
   let window90dPrimary = null;
   let window90dRange = null;
   let heavyCouponDays90d = 0;
+  const couponDays = new Map();
+  const couponAtDate = new Map();
+  const couponReturned = KEEPA_COUPON_SERIES_KEYS.some(key => Object.hasOwn(effectiveSeriesObj, key));
   const regularPrice90dVals = [];
   const realizedNet90dVals = [];
   let latestCouponFraction = 0;
@@ -583,6 +587,10 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
           sampledDays++;
           if (useLiveOffer || eventsByDate.has(d)) priceObservationCount++;
           const cf = couponFractionAtIndex(activeIdx, pv);
+          if (couponReturned) {
+            couponAtDate.set(d, cf);
+            couponDays.set(cf, (couponDays.get(cf) ?? 0) + 1);
+          }
           const net = useLiveOffer && finite(liveObservedNetPriceUsd) && liveObservedNetPriceUsd > 0
             ? liveObservedNetPriceUsd : round2(pv * (1 - cf));
           realizedNet90dVals.push(net);
@@ -698,6 +706,17 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
     ok: true,
     status: 'parsed',
     asin,
+    coupon_summary: {
+      current_fraction: couponReturned && currentPriceUsd !== null ? latestCouponFraction : null,
+      regular_fraction_90d: [...couponDays].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null,
+    },
+    aligned_review_events: reviewTrajectory.events.filter(event => validIsoDate(event.date_to) &&
+      event.date_to >= window90dRange?.from && event.date_to <= window90dRange?.through &&
+      (event.delta < 0 || event.delta > 1)).map(event => ({
+        date: event.date_to, delta: event.delta,
+        price_usd: window90dPrimary?.runs.find(run => run.start <= event.date_to && run.end >= event.date_to)?.value ?? null,
+        coupon_fraction: couponAtDate.get(event.date_to) ?? null,
+      })),
     shape: hasTimestamps ? 'timestamped_keepa_curve' : 'undated_compact_curve',
     has_timestamps: hasTimestamps,
     ts: rawTs ? [...rawTs] : null,
@@ -752,61 +771,97 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
   };
 }
 
-/**
- * Convert a parsed Keepa result into a fact-first peer summary for `MarketObservationJudge` (Terra)
- * without fabricating nulls for unreturned fields, overwriting multi-point `price` with 1-point `buybox`,
- * or throwing on package-only Keepa snapshots.
- */
-export function buildKeepaPeerFactsForMarketJudge(parsedKeepa) {
-  if (!parsedKeepa || !parsedKeepa.ok) return null;
-  if (!parsedKeepa.price_series) {
-    return {
-      asin: parsedKeepa.asin ?? null,
-      status: parsedKeepa.status ?? 'package_snapshot_only',
-      has_timestamps: false,
-      date_window: null,
-      window_90d: null,
-      current_price_usd: null,
-      current_price_source: null,
-      keepa_90d_high_usd: null,
-      keepa_90d_low_usd: null,
-      keepa_90d_median_usd: null,
-      undated_sample_median_usd: null,
-      is_brief_tail_dip: false,
-      keepa_90d_steady: false,
-      sustained_drop_or_clearance_watch: false,
-      coupon_status: 'unknown_not_returned',
-      price_line_runs: [],
-      buybox_field_status: 'field_not_returned',
-      buybox_line_runs: [],
-      price_list_field_status: 'field_not_returned',
-      review_trajectory: null,
-      package_snapshot: parsedKeepa.package_snapshot ?? null,
-    };
-  }
+// The pricing engine needs dated coverage and settlement medians. They remain independent
+// of the text budget for a model request.
+export function keepaPricingEvidence(parsed) {
   return {
-    asin: parsedKeepa.asin,
-    status: parsedKeepa.status ?? 'parsed',
-    has_timestamps: parsedKeepa.has_timestamps,
-    date_window: parsedKeepa.date_window,
-    window_90d: parsedKeepa.window_90d ?? null,
-    window_90d_price_delta: parsedKeepa.window_90d_price_delta ?? null,
-    current_price_usd: parsedKeepa.current_price_usd,
-    current_price_source: parsedKeepa.current_price_source,
-    keepa_90d_high_usd: parsedKeepa.window_90d?.high_usd ?? null,
-    keepa_90d_low_usd: parsedKeepa.window_90d?.low_usd ?? null,
-    keepa_90d_median_usd: parsedKeepa.keepa_90d_median_usd ?? null,
-    full_window_median_usd: parsedKeepa.full_window_median_usd ?? null,
-    undated_sample_median_usd: parsedKeepa.undated_sample_median_usd ?? null,
-    is_brief_tail_dip: parsedKeepa.is_brief_tail_dip,
-    keepa_90d_steady: parsedKeepa.keepa_90d_steady,
-    sustained_drop_or_clearance_watch: parsedKeepa.sustained_drop_or_clearance_watch,
-    coupon_status: parsedKeepa.coupon_status,
-    price_line_runs: parsedKeepa.price_series.price?.runs ?? [],
-    buybox_field_status: parsedKeepa.price_series.buybox?.field_status ?? 'field_not_returned',
-    buybox_line_runs: parsedKeepa.price_series.buybox?.runs ?? [],
-    price_list_field_status: parsedKeepa.price_series.priceList?.field_status ?? 'field_not_returned',
-    review_trajectory: parsedKeepa.review_trajectory ?? null,
-    package_snapshot: parsedKeepa.package_snapshot ?? null,
+    asin: parsed.asin, status: parsed.status, has_timestamps: parsed.has_timestamps,
+    window_90d: parsed.window_90d ?? null,
+    keepa_90d_median_usd: parsed.keepa_90d_median_usd ?? null,
+    undated_sample_median_usd: parsed.undated_sample_median_usd ?? null,
+    keepa_90d_steady: parsed.keepa_90d_steady === true,
+    continuous_heavy_coupon_90d: parsed.continuous_heavy_coupon_90d,
+    realized_net_90d_median_usd: parsed.realized_net_90d_median_usd,
   };
+}
+
+export const MARKET_PEER_FACT_BYTES = 1200;
+
+function largestChanges(rows, amount) {
+  return [...rows].sort((a, b) => Math.abs(amount(b)) - Math.abs(amount(a))).slice(0, 12);
+}
+
+// Allocate space to the largest review and price changes and the longest price plateaus.
+// Dates stay paired with their observations even if the pack budget admits fewer rows.
+export function buildKeepaPeerFactsForMarketJudge(parsed, context = {}, maxBytes = MARKET_PEER_FACT_BYTES) {
+  if (!parsed || parsed.ok === false) return null;
+  const window = parsed.window_90d;
+  const days = new Map();
+  for (const run of window?.runs ?? []) {
+    if (finite(run.value)) days.set(run.value, (days.get(run.value) ?? 0) + run.count);
+  }
+  const plateaus = parsed.price_plateaus_90d ?? [...days].sort((a, b) => b[1] - a[1]).slice(0, 6)
+    .map(([price_usd, count]) => ({ price_usd, days: count, share_pct: round2(100 * count / window.sampled_days) }));
+  const transitions = parsed.window_90d_price_delta;
+  const changes = Array.isArray(transitions) ? transitions.filter(row => row.from !== row.to && validIsoDate(row.date)) : (transitions?.transitions ?? window?.transitions ?? [])
+    .filter(row => row.delta_usd !== 0).map(row => ({ date: row.date_to, from: row.from_price_usd, to: row.to_price_usd }));
+  const reviewEvents = parsed.aligned_review_events ?? (parsed.review_trajectory?.events ?? [])
+    .filter(row => (row.delta < 0 || row.delta > 1) && validIsoDate(row.date_to) &&
+      row.date_to >= window?.from && row.date_to <= window?.through)
+    .map(row => ({
+      date: row.date_to, delta: row.delta,
+      price_usd: window.runs?.find(run => run.start <= row.date_to && run.end >= row.date_to)?.value ?? null,
+      coupon_fraction: parsed.coupon_status === 'none_observed' ? 0 : null,
+    }));
+  const facts = {
+    asin: parsed.asin,
+    ...(window ? { period: [window.from, window.through] } : parsed.period ? { period: parsed.period } : {}),
+    regular_median_usd: parsed.regular_median_usd ?? parsed.keepa_90d_median_usd ?? null,
+    low_usd: window?.low_usd ?? parsed.low_usd ?? null, high_usd: window?.high_usd ?? parsed.high_usd ?? null,
+    ...(parsed.current_price_usd != null && { current_price_usd: parsed.current_price_usd }),
+    price_plateaus_90d: [], window_90d_price_delta: [], aligned_review_events: [],
+    coupon_summary: parsed.coupon_summary ?? {
+      current_fraction: parsed.coupon_status === 'unknown_not_returned' ? null :
+        parsed.latest_coupon_fraction ?? (parsed.coupon_status === 'none_observed' ? 0 : null),
+      regular_fraction_90d: parsed.coupon_status === 'none_observed' && window ? 0 : null,
+    },
+    total_rating_count: context.total_rating_count ?? parsed.total_rating_count ?? parsed.review_trajectory?.end_reviews ?? null,
+    written_review_origin_sample: context.written_review_origin_sample ?? parsed.written_review_origin_sample ?? null,
+    ...(context.category_velocity_context && { category_velocity_context: context.category_velocity_context }),
+    ...(context.prior_visual_verdict && { prior_visual_verdict: context.prior_visual_verdict.verdict ?? context.prior_visual_verdict }),
+    ...(context.main_image_ref && { main_image_ref: context.main_image_ref }),
+    ...(parsed.undated_sample_median_usd != null && { undated_sample_median_usd: parsed.undated_sample_median_usd }),
+    ...(parsed.status === 'package_snapshot_only' && { status: parsed.status, package_snapshot: parsed.package_snapshot }),
+  };
+  const bytes = () => Buffer.byteLength(JSON.stringify(facts));
+  if (bytes() > maxBytes && facts.main_image_ref) {
+    facts.main_image_ref = 'sha256:' + sha256Hex(String(facts.main_image_ref));
+  }
+  if (bytes() > maxBytes && facts.written_review_origin_sample) {
+    const sample = facts.written_review_origin_sample;
+    facts.written_review_origin_sample = { evidence_sha256: sha256Hex(JSON.stringify(sample)),
+      ...(Number.isInteger(sample.count) && { count: sample.count }) };
+  }
+  const excerpts = [];
+  for (const [key, value] of Object.entries(context.listing_facts ?? {})) {
+    if (key === 'observed_price_usd' && value === null) facts[key] = null;
+    if (value == null || value === '') continue;
+    if (typeof value === 'string') excerpts.push([key, value]);
+    else if (finite(value) || typeof value === 'boolean') facts[key] = value;
+  }
+  const groups = [
+    [facts.aligned_review_events, largestChanges(reviewEvents, row => row.delta)],
+    [facts.price_plateaus_90d, plateaus.slice(0, 6)],
+    [facts.window_90d_price_delta, largestChanges(changes, row => row.to - row.from)],
+  ];
+  for (let i = 0; i < 12; i++) {
+    for (const [output, candidates] of groups) {
+      if (!candidates[i]) continue;
+      output.push(candidates[i]);
+      if (bytes() > maxBytes) output.pop();
+    }
+  }
+  for (const [key, value] of excerpts) fitJsonTextField(facts, key, value, maxBytes);
+  for (const rows of [facts.aligned_review_events, facts.window_90d_price_delta]) rows.sort((a, b) => a.date.localeCompare(b.date));
+  return facts;
 }

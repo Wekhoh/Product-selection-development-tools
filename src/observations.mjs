@@ -492,7 +492,8 @@ export function deduplicateParentSalesRows(rows = []) {
  * rather than daily-denominator `coverageRate` (where 260 weeks / 1825 days = 14.25%).
  */
 export function googleTrendsInterest(raw = {}) {
-  const series = [raw?.series, raw?.series?.interest, raw?.interest, raw?.points, raw?.items].find(Array.isArray) ?? [];
+  const series = [raw?.series, raw?.series?.interest, raw?.interest, raw?.points, raw?.items,
+    raw?.default?.timelineData, raw?.timelineData].find(Array.isArray) ?? [];
   return series.map(point => {
     let date = typeof point?.date === 'string' ? point.date.slice(0, 10) : null;
     const time = point?.timestamp ?? point?.time;
@@ -501,13 +502,11 @@ export function googleTrendsInterest(raw = {}) {
       const utc = new Date(stamp < 1e11 ? stamp * 1000 : stamp);
       if (Number.isFinite(utc.getTime())) date = utc.toISOString().slice(0, 10);
     }
-    return { date, value: [point?.value, point?.interest, point?.score].find(v => finite(v) && v >= 0) ?? null };
+    return { date, value: [Array.isArray(point?.value) ? point.value[0] : point?.value, point?.interest, point?.score].find(v => finite(v) && v >= 0) ?? null };
   });
 }
 
-export function evaluateGoogleTrendsSeries(rawPayload = {}, points = googleTrendsInterest(rawPayload)) {
-  const rawProp = String(rawPayload?.gprop ?? rawPayload?.googleProp ?? rawPayload?.property ?? 'web').trim();
-  const normalizedProp = /^shopping/i.test(rawProp) ? 'shoppingCart' : 'web';
+export function googleTrendsWeeks(points) {
   // Bucket strictly by ISO 7-day week epochs (beginning Monday 1970-01-05 UTC) so daily points inside the same week
   // never inflate `unique_weeks` (e.g., two 52-day daily blocks = ~16 distinct weeks, not 104).
   const EPOCH_MONDAY_MS = Date.parse('1970-01-05T00:00:00Z');
@@ -521,7 +520,10 @@ export function evaluateGoogleTrendsSeries(rawPayload = {}, points = googleTrend
       byWeekBucket.set(weekStartIso, val);
     }
   }
-  const sortedDates = [...byWeekBucket.keys()].sort();
+  return byWeekBucket;
+}
+
+export function googleTrendsWeekCoverage(sortedDates) {
   let gapCount = 0;
   let maxGapDays = 0;
   for (let i = 1; i < sortedDates.length; i++) {
@@ -541,6 +543,15 @@ export function evaluateGoogleTrendsSeries(rawPayload = {}, points = googleTrend
     gapCount <= 6 &&
     maxGapDays <= 35 &&
     weekDensity >= 0.85;
+  return { spanWeeks, gapCount, maxGapDays, multiyearCoverage };
+}
+
+export function evaluateGoogleTrendsSeries(rawPayload = {}, points = googleTrendsInterest(rawPayload)) {
+  const rawProp = String(rawPayload?.gprop ?? rawPayload?.googleProp ?? rawPayload?.property ?? 'web').trim();
+  const normalizedProp = /^(?:shopping|froogle)/i.test(rawProp) ? 'shoppingCart' : 'web';
+  const byWeekBucket = googleTrendsWeeks(points);
+  const sortedDates = [...byWeekBucket.keys()].sort();
+  const { spanWeeks, gapCount, maxGapDays, multiyearCoverage } = googleTrendsWeekCoverage(sortedDates);
   return {
     normalized_prop: normalizedProp,
     raw_prop: rawProp,

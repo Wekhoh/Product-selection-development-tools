@@ -86,9 +86,9 @@ test('keepa adapter: timestamped 1-year & 90d curves preserve ts/missing calenda
   assert.equal(parsed360.full_window_median_usd, 39.00);
   assert.equal(parsed360.keepa_90d_steady, true);
   const facts360 = buildKeepaPeerFactsForMarketJudge(parsed360);
-  assert.equal(facts360.keepa_90d_median_usd, 59.00);
-  assert.equal(facts360.keepa_90d_low_usd, 59.00);
-  assert.equal(facts360.keepa_90d_high_usd, 59.00);
+  assert.equal(facts360.regular_median_usd, 59.00);
+  assert.equal(facts360.low_usd, 59.00);
+  assert.equal(facts360.high_usd, 59.00);
 });
 
 test('keepa adapter: undated compact curve never lets 1-point buybox overwrite multi-point price and flags brief tail dip without granting steady plateau', () => {
@@ -131,9 +131,9 @@ test('keepa adapter: undated compact curve never lets 1-point buybox overwrite m
 
   const judgeFacts = buildKeepaPeerFactsForMarketJudge(parsed);
   assert.equal(judgeFacts.current_price_usd, 44.50);
-  assert.equal(judgeFacts.keepa_90d_median_usd, null);
+  assert.equal(judgeFacts.regular_median_usd, null);
   assert.equal(judgeFacts.undated_sample_median_usd, 54.00);
-  assert.equal(judgeFacts.coupon_status, 'unknown_not_returned');
+  assert.deepEqual(judgeFacts.coupon_summary, { current_fraction: null, regular_fraction_90d: null });
 
   // Package-only snapshot must NOT throw TypeError in buildKeepaPeerFactsForMarketJudge
   const pkgOnly = parseSellerSpriteKeepaPayload({
@@ -145,7 +145,8 @@ test('keepa adapter: undated compact curve never lets 1-point buybox overwrite m
   assert.equal(pkgOnly.status, 'package_snapshot_only');
   const pkgOnlyFacts = buildKeepaPeerFactsForMarketJudge(pkgOnly);
   assert.equal(pkgOnlyFacts.asin, 'B0SYNPKG01');
-  assert.equal(pkgOnlyFacts.keepa_90d_steady, false);
+  assert.equal(pkgOnlyFacts.regular_median_usd, null);
+  assert.equal(pkgOnlyFacts.status, 'package_snapshot_only');
   assert.equal(pkgOnlyFacts.package_snapshot.length_in, 12);
 });
 
@@ -367,4 +368,29 @@ test('a current FBA receipt corroborates the list-price tail with the same coupo
   for (const archive of [{ dataMode: 'MONTHLY' }, { dataMonth: '202611' }, { observed_at: '2026-12-03T01:00:00+08:00' }]) {
     assert.equal(merged(archive).through, '2026-11-29');
   }
+});
+
+test('43 dated peer fact sheets retain price, coupon and unusual rating events within the wire budget', () => {
+  const dates = Array.from({ length: 90 }, (_, i) => new Date(Date.UTC(2026, 6, i + 1)).toISOString().slice(0, 10));
+  const peers = Array.from({ length: 43 }, (_, index) => {
+    const asin = 'B0' + String(index).padStart(8, '0');
+    const parsed = parseSellerSpriteKeepaPayload({ asin, ts: dates, series: {
+      price: dates.map((_, i) => i < 60 ? 49 : 39),
+      couponHistory: dates.map((_, i) => i < 60 ? null : '10%'),
+      reviews: dates.map((_, i) => 200 + i + (i < 60 ? 0 : -50)),
+    } }, { as_of_date: dates.at(-1) });
+    return buildKeepaPeerFactsForMarketJudge(parsed, { prior_visual_verdict: 'exact_match', main_image_ref: 'photo-' + asin,
+      written_review_origin_sample: { vine: 1, vp: 2 }, category_velocity_context: { median_monthly_sales: 50 } });
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(peers)) < 45000);
+  assert.ok(peers.every(peer => Buffer.byteLength(JSON.stringify(peer)) <= 1200));
+  const [facts] = peers;
+  assert.deepEqual(facts.price_plateaus_90d.map(p => [p.price_usd, p.days]), [[49, 60], [39, 30]]);
+  assert.equal(facts.regular_median_usd, 49);
+  assert.equal(facts.aligned_review_events.length, 1);
+  assert.deepEqual(facts.aligned_review_events[0], { date: dates[60], delta: -49, price_usd: 39, coupon_fraction: 0.1 });
+  assert.equal(facts.total_rating_count, 239);
+  assert.equal(facts.prior_visual_verdict, 'exact_match');
+  assert.equal(facts.window_90d_price_delta.length, 1);
+  assert.doesNotMatch(JSON.stringify(facts), /missing_calendar_dates|line_runs|"runs"/);
 });

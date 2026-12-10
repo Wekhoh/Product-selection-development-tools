@@ -75,6 +75,7 @@ import {
   extractNicheAverageStarReference,
   extractQ31DualSourceKeywordCounts,
   buildKeepaPeerFactsForMarketJudge,
+  keepaPricingEvidence,
 } from './adapters/index.mjs';
 
 function canonicalFeeCategory(category) {
@@ -212,6 +213,10 @@ export function resolveStage1QualitativeJudgments({
     };
   }
 
+  if (existing_solution_fit?.pre_checks) Object.assign(existingSolutionFit, {
+    pre_checks: existing_solution_fit.pre_checks, counter_evidence: existing_solution_fit.counter_evidence,
+  });
+
   // #17 feasible_light_differentiation (0..1): uninspected reviews MUST remain null (never 0)
   let lightDiff;
   const frozenTargetAsin = nonemptyStr(default_target_variant_asin)
@@ -273,6 +278,8 @@ export function resolveStage1QualitativeJudgments({
   const isModerateSupported = reviewsInspected && review_judge?.status === 'supported' && hasSkuVerifiedReview &&
     (supportLevel === 'moderate' || (supportLevel === null && review_judge?.proposed_score === 0.5));
   const preservedCitationMeta = {
+    ...(review_judge?.pre_checks && { pre_checks: review_judge.pre_checks, counter_evidence: review_judge.counter_evidence,
+      ...(review_judge.status === 'unknown' && { sample_check_required: true }) }),
     reviews_inspected: reviewsInspected,
     ...(targetReviewAsin ? { target_variant_asin: targetReviewAsin } : {}),
     ...(targetReviewSku ? { target_variant_sku: targetReviewSku } : {}),
@@ -853,7 +860,7 @@ export function mergeKeepaReceiptIntoListingRow(row, parsedKeepa) {
     merged.keepa_90d_steady = false;
     merged.keepa_price_steady = false;
     delete merged.keepa_90d_median_usd;
-    merged.keepa_peer_facts = buildKeepaPeerFactsForMarketJudge(parsedKeepa);
+    merged.keepa_peer_facts = keepaPricingEvidence(parsedKeepa);
   } else if (parsedKeepa.status === 'parsed') {
     delete merged.keepa_package_only;
     const priceObservationCount = parsedKeepa.window_90d?.price_observation_count ?? parsedKeepa.window_90d?.sampled_days;
@@ -898,7 +905,7 @@ export function mergeKeepaReceiptIntoListingRow(row, parsedKeepa) {
     if (!hasExplicitRowCoupon && finite(parsedKeepa.latest_coupon_fraction) && parsedKeepa.latest_coupon_fraction > 0 && parsedKeepa.latest_coupon_fraction < 1) {
       merged.ongoing_coupon_pct = parsedKeepa.latest_coupon_fraction;
     }
-    merged.keepa_peer_facts = buildKeepaPeerFactsForMarketJudge(parsedKeepa);
+    merged.keepa_peer_facts = keepaPricingEvidence(parsedKeepa);
   }
   if (!merged.pkg && parsedKeepa.package_snapshot?.length_in && parsedKeepa.package_snapshot?.width_in && parsedKeepa.package_snapshot?.height_in) {
     merged.pkg = { ...parsedKeepa.package_snapshot };
@@ -2349,7 +2356,8 @@ export function ingestTrialSpecification(spec, profile, {
     if (entryKeepaByAsin.size > 0) {
       const keepaPeerFacts = {};
       for (const [kAsin, kParsed] of entryKeepaByAsin.entries()) {
-        keepaPeerFacts[kAsin] = { ...buildKeepaPeerFactsForMarketJudge(kParsed), ...proof?.priceSources?.get(kAsin) };
+        keepaPeerFacts[kAsin] = { ...buildKeepaPeerFactsForMarketJudge(kParsed, proof?.peers?.visualByAsin?.get(kAsin)),
+          ...keepaPricingEvidence(kParsed), current_price_usd: kParsed.current_price_usd, ...proof?.priceSources?.get(kAsin) };
       }
       cand.keepa_peer_facts_by_asin = keepaPeerFacts;
       if (Array.isArray(cand?.newcomer_cohort?.members)) {

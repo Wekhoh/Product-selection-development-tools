@@ -526,29 +526,11 @@ function purchaseEvidenceV2(input) {
   };
 }
 
-function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function isBrandNavigationOrCompetitorQuery(term, brands, excludedSet = new Set()) {
-  if (term.brand_navigation === true || term.intent === 'brand_navigation') return true;
   const query = normalizeQueryKey(term.query);
-  if (excludedSet.has(query)) return true;
-  if (!brands.length) return false;
-  const navigational = query.replace(/\s+(?:official(?: store| website| site)?|store(?:front)?|website|shop)$/, '');
-  if (brands.includes(navigational)) return true;
-  const endsWithStoreNav = /\s+(?:official(?: store| website| site)?|store(?:front)?|website|shop)$/.test(query);
-  for (const brand of brands) {
-    if (!brand) continue;
-    const brandBoundary = new RegExp(`(?:^|\\s)${escapeRegExp(brand)}(?:$|\\s)`);
-    if (!brandBoundary.test(query)) continue;
-    if (endsWithStoreNav) return true;
-    const compatBoundary = new RegExp(
-      `(?:^|\\s)(?:compatible\\s+with|for|fits|fit\\s+for|designed\\s+for|made\\s+for|replacement\\s+for|works\\s+with)\\s+${escapeRegExp(brand)}(?:$|\\s)`,
-    );
-    if (!compatBoundary.test(query)) return true;
-  }
-  return false;
+  if (term.brand_navigation === true || term.intent === 'brand_navigation' || excludedSet.has(query)) return true;
+  const brand = query.replace(/\s+(?:official(?:\s+(?:store|website|site|shop))?|store(?:front)?|website|shop)$/, '');
+  return brands.includes(brand);
 }
 
 export function upcastMainPurchaseEntryV1ToV2(rawOutput) {
