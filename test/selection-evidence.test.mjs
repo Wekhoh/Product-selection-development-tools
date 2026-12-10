@@ -2824,3 +2824,18 @@ test('a locked child SKU binds its fractional hole spacing and rejects a sibling
   assert.equal(bindNativeReviewVariant({ variant_sku: buyer }, sku, asin, reference.target_sku_tokens).sku_verified, true);
   assert.equal(bindNativeReviewVariant({ child_asin: 'B0OTHER123', skus: [buyer] }, sku, asin, reference.target_sku_tokens).sku_verified, false);
 });
+if (process.env.SELECTION_TEST_SEALED_REPLAY === '1') {
+  test('sealed version-one opportunity decisions retain the signed route when reopened as card evidence', t => {
+    const store = openSelectionStore('.local/backups/selection.sqlite.bak-20261209-5of5-sealed', { readOnly: true, useImmutableSnapshot: true });
+    t.after(() => store.close());
+    const rows = store.db.prepare(`SELECT form_id,spec_version,spec_sha256 FROM card_workflow_receipts
+      WHERE task='review-judge:supported_opportunity' AND json_extract(packet_json,'$.receipt.result.output.schema_version')=1
+        AND json_extract(packet_json,'$.receipt.result.output.route') IS NOT NULL`).all();
+    assert.ok(rows.length);
+    for (const form of rows) {
+      const saved = store.getCardWorkflowReceipts(form).find(row => row.task === 'review-judge:supported_opportunity');
+      const replay = readSelectionWorkflowLine(saved.packet, 'review-judge', { form, receiptLedger: store, baseDir: saved.source_dir ?? '.' });
+      assert.equal(replay?.result.route, saved.packet.receipt.result.route);
+    }
+  });
+}

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   scoreBatch,
   scoreCandidate,
+  compareQualifyingScores,
   scoreNumericValue,
   evalGreedyFRat,
   computeStratifiedBoundsRat,
@@ -23,6 +24,17 @@ import {
 
 const profile = loadR59Profile();
 const batchFixture = loadSyntheticBatch();
+
+test('finalists use the core lower bound, covered weight, margin floor and then ID across periods', () => {
+  const score = (id, core, upper, weight, margin) => ({
+    candidate_id: id, core_85_range: [core, upper], qualification: { primary_period_id: 'off' },
+    operating_periods: [{ id: 'off', covered_weight: weight, diagnostics: { economics: { margin_range: [margin, 0.9] } } }],
+  });
+  const finalists = [score('early', 36.3, 85, 100, 0.8), score('late-b', 67.7, 75, 90, 0.4),
+    score('less-coverage', 67.7, 84, 80, 0.7), score('lower-margin', 67.7, 85, 90, 0.3), score('late-a', 67.7, 70, 90, 0.4)];
+  assert.deepEqual(finalists.sort(compareQualifyingScores).map(row => row.candidate_id),
+    ['late-a', 'late-b', 'lower-margin', 'less-coverage', 'early']);
+});
 const rat = (n, d = 1n) => ({ n: BigInt(n), d: BigInt(d) });
 const ratToFloat = r => Number(r.n) / Number(r.d);
 const obs = (value, unit) => ({ value, unit, evidence: ['synthetic-evidence'] });
@@ -2369,8 +2381,8 @@ test('Step 2.1: Unified 85-pt objective core ranking puts 85/85 sample-pending c
     'zzz-sample-pending-85-core85',
     'mmm-seasonal-93-core83',
     'aaa-complete-97-core82',
-    'yyy-tie-core82-deduct0-wt93',
     'bbb-tie-core82-deduct3-total94',
+    'yyy-tie-core82-deduct0-wt93',
   ];
   assert.deepEqual(res.qualifying_order, expectedOrder);
   assert.deepEqual(res.candidates.map(c => c.candidate_id), expectedOrder);

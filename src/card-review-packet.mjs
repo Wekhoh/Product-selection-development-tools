@@ -8,6 +8,7 @@ import { specMatcherImages } from './openai/peer-spec-matches.mjs';
 import { collectPrimaryContainersForChecks, primaryPricingAsins, scenarioAsins } from './peer-comparability-rulings.mjs';
 import { peerMatchPackets, readSelectionEvidence, readSelectionWorkflowLine, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { readSelectionImage } from './selection-presentation.mjs';
+import { resolveWorkflowImages } from './selection-artifacts.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { hasValidRasterMagicBytes } from './utils/raster.mjs';
 
@@ -183,8 +184,12 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
     const imagePaths = new Map();
     const vision = original?.vision_receipt && readSelectionWorkflowLine(original.vision_receipt, '1688-vision',
       { form, baseDir: specBaseDir, receiptLedger: store, imagePaths, evidenceReader });
-    const pictureRefs = vision?.receipt_sha256 === quote.vision_receipt_sha256
+    let pictureRefs = vision?.receipt_sha256 === quote.vision_receipt_sha256
       ? bindInlineImages(vision.input.images ?? vision.input.image_urls, images, imagePaths) : [];
+    if (original?.factory_1688_images?.length && JSON.parse(quote.sku_lines_json).some(line => line.offer_id === original.offer_id)) {
+      const gallery = resolveWorkflowImages({ factory_1688_images: original.factory_1688_images }, specBaseDir, { db: store.db, paths: imagePaths });
+      pictureRefs = [...new Set([...pictureRefs, ...bindInlineImages(gallery.factory_1688_images, images, imagePaths)])];
+    }
     const freight = scenarios.find(row => row.scenario.quote_id === id).scenario.cost_ledger?.lines?.find(line => line.id === 'domestic_freight');
     add([form.form_id], 'fact', { quote_id: id, factory_id: quote.factory_id, sku_lines: JSON.parse(quote.sku_lines_json),
       complete_sets: quote.actual_complete_sets, goods_cny_total: quote.goods_cny_total, package: quote.pkg,
@@ -250,6 +255,7 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
     subjects: ids.map(id => ({ subject_id: id, spec: peers.get(id).spec })),
     criteria: { criteria_version: 'Gate4-20261203', rules },
     questions: [{ question_id: 'review', question: '逐同行核对五类问题。细分牌号缺失或卖家属性栏矛盾请列为拿样问厂确认项。' +
+      '若仅缺当前 1688 报价详情页侧面或背面图，在 gaps 的 resolution_evidence 填写 factory_1688_views。' +
       (priceOnly.size ? '标记为仅用于定价的同行需核对买家任务、等级与售价可比性。用候选自身的报价、包规和适用费率复算毛利。' : ''),
       subject_ids: ids, criterion_ids: rules.map(rule => rule.criterion_id) }],
     evidence: evidence.map((row, index) => ({ ...row, evidence_id: 'source-' + (index + 1) })),

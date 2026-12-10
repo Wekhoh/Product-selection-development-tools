@@ -336,8 +336,7 @@ export const DiscoveryWavePlanner = selectionTask({
         ...(source.observation_status ? { observation_status: source.observation_status } : {}),
       });
     }
-    if (!plans.length && sources.size) throw new TypeError('A discovery wave with available sources requires a plan.');
-    return { wave_id: evidence.wave_id, plans };
+    return { wave_id: evidence.wave_id, plans, ...(!plans.length && { wave_filtered_empty: true }) };
   },
 });
 

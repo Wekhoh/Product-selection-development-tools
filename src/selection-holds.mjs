@@ -1,5 +1,22 @@
 import { selectionPackagingRescue } from './selection-packaging.mjs';
 
+const waitReasons = {
+  next_complete_factory: 'wait_second_factory', sp_api_finalist: 'wait_sp_api',
+  factory_1688_views: 'wait_1688_gallery', official_patent_views: 'wait_patent_views',
+  total_rating_count: 'wait_total_rating_count',
+};
+
+export function selectionWaitReason(action, candidate) {
+  if (waitReasons[action]) return waitReasons[action];
+  const gaps = candidate?.patent_view_gaps ?? [];
+  if (gaps.includes('factory_1688_views')) return waitReasons.factory_1688_views;
+  if (gaps.includes('official_patent_views')) return waitReasons.official_patent_views;
+  if (candidate?.newcomer_cohort?.members?.some(member => member.status === 'qualified' && member.ratings?.value == null)) {
+    return waitReasons.total_rating_count;
+  }
+  return null;
+}
+
 // A batch can score evidence already in hand without invoking any Step 5 executor.
 export function crossingObjectiveInputs(item, form, gate, profile) {
   const supplied = item.research_out ?? (item.scored_batch ? { batch: item.scored_batch } : null);

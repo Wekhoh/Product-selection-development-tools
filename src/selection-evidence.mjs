@@ -10,7 +10,7 @@ import { variantSkuTokens, verifyReviewVariantOwnership } from './provider-guard
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { packageWithBareWeightFloor } from './evergreen-scenario.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
-import { resolveAgeDays, resolveFulfillment, resolveListingNetPrice, searchListingPackage, splitSearchPageSubForms } from './price-band.mjs';
+import { pricingReferencePeer, referencePriceEvidence, resolveAgeDays, resolveFulfillment, resolveListingNetPrice, searchListingPackage, splitSearchPageSubForms } from './price-band.mjs';
 import { collectCatalogItemNodes, extractSpApiPeerPackagesFromRawPayloads } from './adapters/sp-api.mjs';
 import { computeIntraBandFeeCliffOffers2027, computeMatchedPeerMedianPackage, lookupVerified2027ReturnThreshold } from './fba-calculator.mjs';
 import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
@@ -439,11 +439,15 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
     const currentId = workflowLogicalRequestId(requestTask, prepared.input, prepared.request, accountScope);
     archived = (source.logical_request_id ?? requestId) !== currentId;
   }
-  const parsed = parseWorkflowTaskResult(task, wire, input, { archived });
+  let parsed;
   if (native) {
     const recorded = parseWorkflowTaskResult(task, JSON.parse(native.raw_receipt_json), input, { archived });
-    if (canonicalJson(recorded) !== canonicalJson(parsed)) return null;
-  }
+    // An admitted v1 packet may already contain the normalized route. Its original
+    // provider output can reproduce that result exactly even when a v1 wire projection drops it.
+    const expected = canonicalJson(recorded);
+    if (canonicalJson(result) !== expected && canonicalJson(parseWorkflowTaskResult(task, wire, input, { archived })) !== expected) return null;
+    parsed = recorded;
+  } else parsed = parseWorkflowTaskResult(task, wire, input, { archived });
   return { input, result: parsed, receipt_sha256: outputSha, model };
 }
 
@@ -877,7 +881,7 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
   const target = preferredTarget ?? asinOf(listings[0]?.asin ?? form.target_child_asin);
   const targetIsPriceOnly = peers.priceOnly.has(target);
   const declaredCalibration = entry.sp_api_calibration_inputs;
-  const calibration = targetIsPriceOnly || peers.priceOnly.has(asinOf(declaredCalibration?.asin)) ? null : declaredCalibration;
+  const calibration = !targetIsPriceOnly && asinOf(declaredCalibration?.asin) === target ? declaredCalibration : null;
   const catalogRaw = targetIsPriceOnly ? null : calibration?.catalogItemRaw ?? rawPayloads.flatMap(record =>
     collectCatalogItemNodes(record.body)).find(row => asinOf(row.asin) === target);
   const { leafPath, peerLeafPath, feeCategory } = selectionCategories(entry, form, listings, target, catalogRaw,
@@ -1542,15 +1546,6 @@ function usesAgeFallback(band) {
   return band.growth_supplement_used === true || band.newcomer_reference_fallback_used === true;
 }
 
-function referencePriceEvidence(asin, value, prices, evidence, { flexible, priceOnly }) {
-  return { target_variant_asin: asin, unit: 'USD', value,
-    supported_price_range: [Math.min(...prices), Math.max(...prices)],
-    matched_spec: true, fulfillment_channel: 'FBA', sales_history_supported: true, evidence,
-    ...(flexible ? { flexible_comparable_pricing: true, label_zh: '微升级款·参考同功能款定价' } : {}),
-    ...(priceOnly ? { price_reference_only: true } : {}),
-  };
-}
-
 export function deriveSelectionReference(candidate, proof, target) {
   const band = proof.pricing.band;
   if (!proof.peers.complete || !proof.demand.pagination_stopped_at_tail_floor || !band) return;
@@ -1561,12 +1556,7 @@ export function deriveSelectionReference(candidate, proof, target) {
   let peer = wanted ? band.mainstream_pool.find(row => asinOf(row.asin) === wanted) : null;
   const inferredTarget = existing.value === undefined && !explicitTarget;
   if (!eligible(peer) && (inferredTarget || usesAgeFallback(band)) && (!wanted || !proof.peers.excluded.has(wanted))) {
-    const p50 = band.band?.p50_usd;
-    const pool = band.mainstream_pool.filter(eligible);
-    peer = finite(p50)
-      ? [...pool].sort((a, b) => Math.abs(a.net_price_usd - p50) - Math.abs(b.net_price_usd - p50) ||
-          a.net_price_usd - b.net_price_usd || asinOf(a.asin).localeCompare(asinOf(b.asin)))[0]
-      : pool[0];
+    peer = pricingReferencePeer(band.mainstream_pool.filter(eligible), wanted, band.band?.p50_usd);
   }
   if (!eligible(peer)) return;
   candidate.screening ??= {};
@@ -1893,7 +1883,7 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
       !referenceBound || unpriced.size || !allQuotesBound || !hasReturnReceipt) {
     candidate.selection_hold = 'pending_evidence';
   }
-  checkSelectionPriceCoverage(candidate, hasPricing);
+  return checkSelectionPriceCoverage(candidate, hasPricing);
 }
 
 export function bindMarketFacts(candidate, proof, payloads, { form, baseDir, rawReceiptDirs }) {

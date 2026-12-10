@@ -13,6 +13,7 @@ import { readSelectionWorkflowLine } from './selection-evidence.mjs';
 import { SelectionRunJournal } from './selection-loop-journal.mjs';
 import { applyPeerComparabilityRulings, normalizeComparabilityTargetKey, scenarioAsins } from './peer-comparability-rulings.mjs';
 import { cardEconomicsSha256 } from './card-review-packet.mjs';
+import { selectionWaitReason } from './selection-holds.mjs';
 
 export function mergeCardObservation(entry, incoming, { replaceLeafRanking = false } = {}) {
   if (!entry) return incoming;
@@ -203,14 +204,19 @@ function earlyObservation(entry, claim, context) {
   return main ? 'pagination' : 'main_entry';
 }
 
-function nextMarketObservation(observed, useNativeMarket = false) {
+function nextMarketObservation(observed, marketJudgeAvailable = false) {
   if (['excluded','deferred'].includes(observed.score.queue) || observed.score.effective_disposition === 'private_mold_reserved') return null;
   const checks = observed.candidate.selection_checks ?? {};
   const missingStep = ['main_entry','pagination','visual_peers'].find(step => !checks[step]) ??
     (!checks.price_band && !checks.keepa_peers_observed ? 'price_band' : null);
-  const needsMarketJudge = useNativeMarket && ((!observed.entry.candidate && observed.entry.curator_hints) || observed.entry.market_observation_input) &&
-    !observed.candidate.market_observation &&
-    !observed.entry.selection_evidence?.market_observation && Object.keys(observed.candidate.keepa_peer_facts_by_asin ?? {}).length > 0;
+  const history = Object.values(observed.candidate.keepa_peer_facts_by_asin ?? {});
+  const priceWatch = history.some(peer => peer.is_brief_tail_dip || peer.sustained_drop_or_clearance_watch ||
+    peer.latest_coupon_fraction > 0 || peer.window_90d?.high_usd > peer.window_90d?.low_usd ||
+    peer.price_plateaus_90d?.length > 1 || peer.window_90d_price_delta?.length > 0);
+  const analysis = observed.candidate.price_band_analysis;
+  const needsMarketJudge = marketJudgeAvailable && !observed.candidate.market_observation && history.length > 0 &&
+    ((!observed.entry.candidate && observed.entry.curator_hints) || observed.entry.market_observation_input ||
+      priceWatch || analysis?.observed_out_of_band_peers?.length || analysis?.spiral_watch?.length);
   if (missingStep) return missingStep;
   if (needsMarketJudge) return 'price_band';
   if (!checks.price_band) return null;
@@ -282,13 +288,27 @@ function canEnterStep5(candidate) {
     );
 }
 
+function nextCardAction(observed, marketJudgeAvailable = false) {
+  const { candidate, score, margins, factories } = observed;
+  const market = nextMarketObservation(observed, marketJudgeAvailable);
+  if (market) return market;
+  if (needsNextFactory(observed)) return 'next_complete_factory';
+  if (['excluded','deferred'].includes(score.queue) || score.effective_disposition === 'private_mold_reserved') return 'sealed';
+  if (selectionWaitReason(null, candidate) === 'wait_total_rating_count' && !score.qualification.counts_toward_target) return 'total_rating_count';
+  const sourced = factories.checked_factory_quotes_count > 0 && margins?.[0] >= BUSINESS_THRESHOLDS.pre_ad_margin_floor;
+  if (sourced && candidate.selection_checks?.price_band && !candidate.sp_api_calibration?.finalist_calibration_complete) return 'sp_api_finalist';
+  if (sourced && canEnterStep5(candidate) && candidate.step5_research.missing_tasks.length) return 'Step5';
+  if (score.qualification.counts_toward_target && !candidate.evidence_review?.validated_envelope) return 'Gate4';
+  return 'sealed';
+}
+
 function advanceRecordedObservation(claim, observed, options, submittedReview) {
   const { score, form, prepared, candidate, factories, margins, entry } = observed;
   const { journal, specBaseDir } = options;
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
   const checked = candidate.evidence_review;
   const review = checked?.validated_envelope ? { candidate, reviewId: checked.review_id, receiptSha: checked.receipt_sha256 } : null;
-  if (review && gate4RecalculationFindings(candidate).length) {
+  if (review && (gate4RecalculationFindings(candidate).length || reviewNeedsFactoryViews(candidate))) {
     const reviewed = { receipt: submittedReview ?? readHandoff(entry.gate4_receipt, specBaseDir, 'Gate-4 已签回执'),
       packet: readHandoff(entry.evidence_review_packet ?? entry.evidence_review_packet_file, specBaseDir, 'Gate-4 当前证据包'),
       attachments: prepared.attachmentShasByCandidateId.get(form.form_id) ?? [] };
@@ -298,14 +318,7 @@ function advanceRecordedObservation(claim, observed, options, submittedReview) {
     return 'sealed';
   }
   const sourced = factories.checked_factory_quotes_count > 0 && margins?.[0] >= floor;
-  let next = nextMarketObservation(observed);
-  const terminal = ['excluded','deferred'].includes(score.queue) || score.effective_disposition === 'private_mold_reserved';
-  if (!next && needsNextFactory(observed)) next = 'next_complete_factory';
-  else if (terminal) next = 'sealed';
-  else if (!next && sourced && !candidate.sp_api_calibration?.finalist_calibration_complete) next = 'sp_api_finalist';
-  else if (!next && sourced && canEnterStep5(candidate) && candidate.step5_research.missing_tasks.length) next = 'Step5';
-  else if (!next && score.qualification.counts_toward_target && !review) next = 'Gate4';
-  next ??= 'sealed';
+  const next = nextCardAction(observed);
   const checkpoint = { entry, sourceDir: specBaseDir, sourced,
     prequalified: score.qualification.counts_toward_target && !candidate.step5_research.missing_tasks.length };
   if (next === 'sealed') {
@@ -319,11 +332,16 @@ function advanceRecordedObservation(claim, observed, options, submittedReview) {
 // Host/operator intake uses the same evidence verifier as automatic collection.
 // One call records one observed fragment; no provider or background executor is opened.
 export function recordSelectionCardStep(store, { batchId, reservoirId, step, fragment, sourceDir, testHooks, enrichBatchFn }) {
+  const recordable = ['investigate', 'adjudicate', 'main_entry', 'pagination', 'visual_peers', 'price_band',
+    'reframe_image', 'supplement_keyword', 'inspect_factories', 'inspect_factory_images', 'pending_evidence',
+    'first_factory', 'next_complete_factory', 'factory_1688_views', 'total_rating_count', 'sp_api_finalist', 'Step5', 'Gate4'];
+  if (!recordable.includes(step)) throw new TypeError('未知的单卡实查步骤：' + step);
   return store.runInTransaction(() => {
     const run = store.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(batchId);
     if (!run?.context_json || run.delivery_json || run.dispatch_frozen) throw new Error('批次未开始实查或已收口。');
     const claim = store.db.prepare(`SELECT *,manual_recheck_requested AS recheck_requested FROM reservoir_items
-      WHERE reservoir_id=? AND claim_batch_id=? AND status IN ('investigating','paused_external')`).get(reservoirId, batchId);
+      WHERE reservoir_id=? AND claim_batch_id=? AND (status IN ('investigating','paused_external','promoted_qualifying') OR
+        (status='parked_pending_pool' AND scratch_reason_code GLOB 'wait_*'))`).get(reservoirId, batchId);
     if (!claim) throw new Error('该规格没有本批在途领卡。');
     const journal = new SelectionRunJournal(store, batchId, run.as_of_date, run.target, run.report_dir, { existingRun: run });
     const card = journal.card(claim);
@@ -333,9 +351,11 @@ export function recordSelectionCardStep(store, { batchId, reservoirId, step, fra
     const repeatForm = step === 'investigate' && expected === 'main_entry' && entry?.curator_hints &&
       fragment?.form?.form_id === claim.form_id &&
       specificationSha256(fragment.form) === claim.inspected_spec_sha256;
-    if (step !== expected && !repeatForm) throw new Error('当前唯一下一步为 ' + expected);
+    // Receipts determine the furthest reachable action. Only a signed audit or
+    // standalone Step 5 packet needs its specific envelope parser.
+    if (['Gate4','Step5'].includes(step) && step !== expected && !entry) throw new Error('当前缺少规格及市场原件。');
     const context = JSON.parse(run.context_json);
-    const specBaseDir = card?.entry_json && step !== 'investigate' ? card.source_dir ?? sourceDir : sourceDir;
+    const specBaseDir = repeatForm ? sourceDir : card?.source_dir ?? sourceDir;
     fragment = rebaseCardEvidence(fragment, sourceDir, specBaseDir);
     const options = { store, journal, profile: context.profile, batchId, asOfDate: run.as_of_date, dbPath: store.dbPath,
       specBaseDir, manifest: {}, receiptStoreDir: context.receiptStoreDir, testHooks, enrichBatchFn };
@@ -348,8 +368,15 @@ export function recordSelectionCardStep(store, { batchId, reservoirId, step, fra
       ? { envelope: fragment.envelope, corrections: fragment.corrections } : fragment.envelope ?? fragment,
       evidence_review_packet: fragment.packet ?? fragment.packet_file ?? entry.evidence_review_packet,
       ...(fragment.attachmentFiles ? { evidence_review_attachment_files: fragment.attachmentFiles.map(attachment => attachment.file) } : {}) };
-    else if (step === 'next_complete_factory') entry = mergeNextFactory(entry, fragment);
     else entry = mergeCardObservation(entry,fragment);
+    if (card?.entry_json && canonicalJson(entry) === canonicalJson(journal.savedEntry(card))) {
+      return { batch_id: batchId, reservoir_id: reservoirId, form_id: claim.form_id, next_action: expected };
+    }
+    if (claim.status === 'promoted_qualifying') throw new Error('此卡终审已经封存。');
+    if (claim.status === 'parked_pending_pool') {
+      store.db.prepare("UPDATE reservoir_items SET status='investigating',scratch_reason_code=NULL WHERE reservoir_id=?").run(reservoirId);
+      if (card?.decision_json) journal.progress(claim, 'investigate', { entry, sourceDir: specBaseDir });
+    }
     const decided = decidedForm(entry, claim, options, card);
     if (decided) {
       journal.finishCard({ claim, form: decided, duplicate: true });
@@ -398,11 +425,14 @@ export async function investigate(claim, options, cursor) {
     cursor.stepId = action;
     journal.progress(claim, action);
     journal.beforeDispatch();
-    if (!providers.observe) throw new Error('等待本步实查原件：' + action);
-    const fragment = await options.runObservation(usesBrowser, async () =>
-      readHandoff(await providers.observe({ ...providerContext, claim, action, entry,
+    const observer = action === 'price_band' && options.marketJudgeAvailable ? options.marketObserver : providers.observe;
+    if (!observer) throw new Error('等待本步实查原件：' + action);
+    const native = options.nativeObserve || observer !== providers.observe;
+    const lookup = native ? options.lookupFor?.(claim, options.runTransport) : providerContext.lookup;
+    const collect = async () => readHandoff(await observer({ ...providerContext, lookup, claim, action, entry,
         candidate: observed?.candidate, marketPeers: observed?.prepared.selectionById.get(observed.form.form_id)?.listings,
-        public_design_patents: observed?.candidate.public_design_patents ?? [] }), specBaseDir, action));
+        public_design_patents: observed?.candidate.public_design_patents ?? [] }), specBaseDir, action);
+    const fragment = native ? await collect() : await options.runObservation(usesBrowser, collect);
     journal.assertOwner();
     const combined = action === 'next_complete_factory' ? mergeNextFactory(entry, fragment) : mergeCardObservation(entry, fragment);
     if (entry && canonicalJson(combined) === canonicalJson(entry)) throw new Error('本次实查未提供新的原始回执。');
@@ -415,9 +445,9 @@ export async function investigate(claim, options, cursor) {
       if (decided) return { claim, form: decided, duplicate: true };
     }
     journal.beforeDispatch();
-    if (providers.observe) record = await observe('investigate', null);
-    else if (providers.investigate) record = await options.runObservation(false, async () =>
+    if (providers.investigate && (!providers.observe || options.nativeObserve)) record = await options.runObservation(false, async () =>
       readHandoff(await providers.investigate(claim, providerContext), specBaseDir, cursor.stepId));
+    else if (providers.observe) record = await observe('investigate', null);
   }
   const handoff = readHandoff(record, specBaseDir, cursor.stepId);
   const specs = Array.isArray(handoff) ? handoff : handoff.specifications;
@@ -458,9 +488,17 @@ export async function investigate(claim, options, cursor) {
     formId = form.form_id;
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
   let next;
-  while ((next = nextMarketObservation(observed, options.nativeMarket)) != null) {
+  while ((next = nextMarketObservation(observed, options.marketJudgeAvailable)) != null) {
     const usesBrowser = !['main_entry', 'pagination', 'visual_peers', 'price_band'].includes(next);
-    observed = inspectEvidence(await observe(next, observed.entry, observed, usesBrowser), claim, options);
+    if (next === 'price_band' && providers.marketObservationJudge) {
+      cursor.stepId = next;
+      const packet = await options.runModel(() => providers.marketObservationJudge({ ...providerContext, claim, form, lookup: options.lookupFor?.(claim, options.runTransport),
+        entry: observed.entry, candidate: observed.candidate, marketPeers: observed.prepared.selectionById.get(formId)?.listings }));
+      const entry = mergeCardObservation(observed.entry, { selection_evidence: { market_observation: readHandoff(packet, specBaseDir, next) } });
+      observed = inspectEvidence(entry, claim, options);
+      journal.progress(claim, next, { entry, sourceDir: specBaseDir });
+      if (!observed.candidate.market_observation) return { waitReason: 'wait_market_observation' };
+    } else observed = inspectEvidence(await observe(next, observed.entry, observed, usesBrowser), claim, options);
   }
   const followups = [...(observed.entry.followup_factories ?? manifest.followup_factories?.[formId] ?? [])];
   while (needsNextFactory(observed)) {
@@ -472,7 +510,7 @@ export async function investigate(claim, options, cursor) {
         ...providerContext, claim, form, entry: observed.entry, factories: observed.factories,
       }), specBaseDir, cursor.stepId))
       : followups.length ? followups.shift() : providers.observe && await observe(cursor.stepId, observed.entry, observed, true);
-    if (!addition) throw new Error('等待下一家齐套源头厂的完整报价或已核实的穷尽回执。');
+    if (!addition) return { waitReason: 'wait_second_factory', reason: '等待下一家齐套源头厂的完整报价或已核实的穷尽回执。' };
     journal.assertOwner();
     const received = readHandoff(addition, specBaseDir, cursor.stepId);
     const updated = inspectEvidence(mergeNextFactory(observed.entry, received), claim, options);
@@ -481,27 +519,23 @@ export async function investigate(claim, options, cursor) {
     const acquiredRanking = !readOfferRankReceipt(observed.entry, specBaseDir) && readOfferRankReceipt(updated.entry, specBaseDir);
     if (!acquiredRanking && needsNextFactory(updated) && updated.quotes.length <= observed.quotes.length &&
         updated.factories.checked_factory_quotes_count <= observed.factories.checked_factory_quotes_count) {
-      throw new Error('下一家工厂回执缺少新的有效报价或已核实的穷尽证据。');
+      return { waitReason: 'wait_second_factory', reason: '缺少新的有效报价或已核实的穷尽证据。' };
     }
     observed = updated;
   }
-  const { candidate, score, margins, factories } = observed;
-  const checks = candidate.selection_checks ?? {};
-  const sourced = factories.checked_factory_quotes_count > 0;
-  const needsCalibration =
-    checks.main_entry &&
-    checks.pagination &&
-    checks.visual_peers &&
-    checks.price_band &&
-    margins != null && margins[0] >= floor &&
-    sourced &&
-    !['excluded', 'deferred'].includes(score.queue) &&
-    !candidate.sp_api_calibration?.finalist_calibration_complete;
-  if (needsCalibration) {
+  const action = nextCardAction(observed);
+  if (action === 'total_rating_count') {
+    const updated = await observe(action, observed.entry, observed);
+    observed = inspectEvidence(updated, claim, options);
+    if (nextCardAction(observed) === action) return { waitReason: 'wait_total_rating_count' };
+  }
+  if (nextCardAction(observed) === 'sp_api_finalist') {
     cursor.stepId = 'sp_api_finalist';
     journal.progress(claim, cursor.stepId, { sourced: true });
-    await options.runObservation(false, async () => {
-      const context = { ...providerContext, claim, form, entry: observed.entry, candidate: observed.candidate };
+    const nativeCalibration = options.nativeObserve && !providers.calibrate;
+    const calibrate = async () => {
+      const lookup = nativeCalibration ? options.lookupFor?.(claim, options.runTransport) : providerContext.lookup;
+      const context = { ...providerContext, claim, form, lookup, entry: observed.entry, candidate: observed.candidate };
       const additional = providers.calibrate ? await providers.calibrate(context) :
         await providers.observe?.({ ...context, action: cursor.stepId, public_design_patents: observed.candidate.public_design_patents ?? [] });
       journal.assertOwner();
@@ -509,19 +543,22 @@ export async function investigate(claim, options, cursor) {
         observed = inspectEvidence(mergeCardObservation(observed.entry, readHandoff(additional, specBaseDir, cursor.stepId)), claim, options);
         journal.progress(claim, 'adjudicate', { entry: observed.entry, sourceDir: specBaseDir });
       }
-      if (!observed.candidate.sp_api_calibration?.finalist_calibration_complete) throw Object.assign(
-        new Error('终审缺同款只读 SP-API 包规、费率或可售限制回执。'), { code: 'SP_API_UNAVAILABLE_PAUSED', surface_id: 'sp_api' });
-    });
+    };
+    if (nativeCalibration) await calibrate();
+    else await options.runObservation(false, calibrate);
+    if (!observed.candidate.sp_api_calibration?.finalist_calibration_complete) return { waitReason: 'wait_sp_api' };
     if (needsNextFactory(observed)) {
       journal.progress(claim, 'next_complete_factory', { entry: observed.entry, sourceDir: specBaseDir, sourced: false });
       return { claim, continueForeground: true };
     }
   }
-  const ready = observed.factories.checked_factory_quotes_count > 0 && observed.margins?.[0] >= floor &&
-    !['excluded','deferred'].includes(observed.score.queue) && canEnterStep5(observed.candidate);
-  journal.progress(claim, ready ? 'Step5' : 'adjudicate', { sourced: sourced && observed.margins?.[0] >= floor });
-  if (ready) return { background: () => completeResearch(claim, options, cursor, observed) };
-  return completeResearch(claim, options, cursor, observed);
+  journal.progress(claim, nextCardAction(observed), { sourced: observed.factories.checked_factory_quotes_count > 0 && observed.margins?.[0] >= floor });
+  return completeResearch(claim, options, cursor, { ...observed, galleryRequested: saved?.next_action === 'factory_1688_views' });
+}
+
+function reviewNeedsFactoryViews(candidate) {
+  return candidate.patent_view_gaps?.includes('factory_1688_views') || candidate.evidence_review?.review?.gaps?.some(
+    gap => gap.criterion_ids?.includes('factory_1688_views') || gap.resolution_evidence === 'factory_1688_views');
 }
 
 function routeGate4Finding({ reviewed, review, claim, observed, options }) {
@@ -548,19 +585,19 @@ function routeGate4Finding({ reviewed, review, claim, observed, options }) {
   const hasVerifiedCorrection = corrections && Object.keys(corrections).some(key =>
     canonicalJson(amended[key]) !== canonicalJson(original[key] ?? null)) &&
     (!corrections.sp_api_calibration_inputs || candidate.sp_api_calibration?.finalist_calibration_complete);
-  const stillPending = previouslyChecked || margins == null || (!hasVerifiedCorrection && !changedEconomics) ||
+  const galleryGap = reviewNeedsFactoryViews(review.candidate);
+  const stillPending = previouslyChecked || margins == null || (!galleryGap && !hasVerifiedCorrection && !changedEconomics) ||
     (priceFinding && (!hasVerifiedCorrection || !changedEconomics));
   if (stillPending) {
     candidate.selection_hold = 'pending_evidence';
     score = scoreCandidate(candidate, profile);
   }
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
-  const needsFactory = !stillPending && needsNextFactory(rebuilt);
-  const needsReview = !stillPending && margins[0] >= floor && score.qualification.counts_toward_target;
+  let nextAction = stillPending ? 'sealed' : nextCardAction(rebuilt);
+  if (galleryGap && !stillPending && margins?.[0] >= floor) nextAction = 'factory_1688_views';
   const reviewCheckpoint = { entry: amended, sourceDir: options.specBaseDir, sourced: !stillPending && margins[0] >= floor,
-    prequalified: needsReview, reviewId: review.reviewId, receiptSha: review.receiptSha };
-  if (needsFactory || needsReview) {
-    const nextAction = needsFactory ? 'next_complete_factory' : 'Gate4';
+    prequalified: nextAction === 'Gate4', reviewId: review.reviewId, receiptSha: review.receiptSha };
+  if (nextAction !== 'sealed') {
     options.store.runInTransaction(() => {
       journal.progress(claim, nextAction, reviewCheckpoint);
       journal.step(claim, 'Gate4', 'recalculation_required', { ref: review.reviewId, sha256: review.receiptSha });
@@ -570,6 +607,7 @@ function routeGate4Finding({ reviewed, review, claim, observed, options }) {
     return { claim, continueForeground: true, nextAction };
   }
   return { claim, form, prepared: rebuilt.prepared, score, review: null, reviewCheckpoint,
+    ...(galleryGap && { waitReason: 'wait_1688_gallery' }),
     gate: JSON.parse(form.gate1b_result_json ?? 'null') };
 }
 
@@ -580,6 +618,50 @@ async function completeResearch(claim, options, cursor, observed) {
   const formId = form.form_id;
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
   const sourced = factories.checked_factory_quotes_count > 0;
+  const refillGallery = async () => {
+    const action = 'factory_1688_views';
+    cursor.stepId = action;
+    journal.progress(claim, action, { entry, sourceDir: specBaseDir });
+    const checkedIds = new Set(observed.quotes.filter(row => row.quote_status === 'verified').map(row => row.quote_id));
+    const quotes = (entry.quotes_1688 ?? []).filter(row => checkedIds.has(row.quote_id));
+    const citedOffer = candidate.patent_visual_comparisons?.find(row => row.view_gaps?.includes(action))?.factory_offer_id;
+    const quote = (citedOffer && quotes.find(row => row.offer_id === citedOffer)) ??
+      quotes.find(row => row.quote_id === entry.selected_quote_id) ?? quotes[0];
+    const fetch = providers.fetchFactoryViews ?? providers.observe;
+    const waiting = () => {
+      candidate.selection_hold = 'pending_evidence';
+      return { claim, form, prepared, score: scoreCandidate(candidate, profile), waitReason: 'wait_1688_gallery',
+        checkpoint: { entry, sourceDir: specBaseDir, sourced }, gate: JSON.parse(form.gate1b_result_json ?? 'null') };
+    };
+    if (!quote?.offer_id || !fetch) return waiting();
+    const attempt = canonicalJson([claim.reservoir_id, quote.offer_id]);
+    if (options.galleryAttempts.has(attempt)) return waiting();
+    options.galleryAttempts.add(attempt);
+    const context = { action, claim, form, entry, candidate, quote, offer_id: quote.offer_id, asOfDate: claim.card_as_of_date,
+      lookup: options.lookupFor?.(claim), baseDir: specBaseDir, beforeDispatch: () => journal.beforeDispatch(), evidenceReader };
+    let result;
+    try {
+      result = await options.runObservation(true, () => fetch(context));
+    } catch (error) {
+      if (error.code === 'PENDING_EVIDENCE') return waiting();
+      throw error;
+    }
+    if (!result) return waiting();
+    const reply = readHandoff(result, specBaseDir, action);
+    const view = reply.quotes_1688?.find(row => row.offer_id === quote.offer_id) ?? reply;
+    const images = view.factory_1688_images;
+    if ((view.offer_id && view.offer_id !== quote.offer_id) || !Array.isArray(images) || !images.length) return waiting();
+    const photos = [...new Set([...(quote.factory_1688_images ?? []), ...images])];
+    if (photos.length === quote.factory_1688_images?.length) return waiting();
+    const updated = mergeCardObservation(entry, { quotes_1688: [{ ...quote, factory_1688_images: photos }] });
+    journal.progress(claim, 'Step5', { entry: updated, sourceDir: specBaseDir });
+    return { claim, continueForeground: true };
+  };
+  if (observed.galleryRequested) return refillGallery();
+  if (candidate.step5_research.missing_tasks.includes('patent-visual-compare') && !providers.step5 && !options.executeTasks) {
+    if (candidate.patent_view_gaps?.includes('factory_1688_views')) return refillGallery();
+    if (candidate.patent_view_gaps?.includes('official_patent_views')) return { waitReason: 'wait_patent_views' };
+  }
   let review = null;
   let reviewed = null;
   if (
@@ -592,8 +674,10 @@ async function completeResearch(claim, options, cursor, observed) {
     journal.progress(claim, cursor.stepId);
     journal.beforeDispatch();
     const packets = readHandoff(
-      await dispatchMissingCardStep5({ claim, form, candidate, score, entry, step5: providers.step5,
+      await dispatchMissingCardStep5({ claim, form, candidate, score, entry,
+        step5: providers.step5 && (args => options.runModel(() => providers.step5(args))),
         executeTasks: options.executeTasks && (input => options.executeTasks({ ...input, claim, journal, specBaseDir, evidenceReader,
+          runApi: work => options.runObservation(false, work), runModel: options.runModel,
           reassess: () => {
             const current = makePrepared(entry, { ...options, evidenceReader, asOfDate: claim.card_as_of_date }).boundBatch.candidates[0];
             return { candidate: current, score: scoreCandidate(current, profile) };
@@ -611,6 +695,7 @@ async function completeResearch(claim, options, cursor, observed) {
     const awaitingInquiry = candidate.step5_research.missing_tasks.every(task => task === 'factory-inquiry-1688') &&
       !score.qualification.counts_toward_target;
     const awaitingViews = candidate.selection_hold === 'pending_evidence' && candidate.step5_research.missing_tasks.includes('patent-visual-compare');
+    if (awaitingViews && candidate.patent_view_gaps?.includes('factory_1688_views')) return refillGallery();
     if (candidate.step5_research.missing_tasks.length && !awaitingInquiry && !awaitingViews && !['excluded','deferred'].includes(score.queue)) {
       throw new Error('Step 5 缺少回执：' + candidate.step5_research.missing_tasks.join('、'));
     }
@@ -634,10 +719,10 @@ async function completeResearch(claim, options, cursor, observed) {
     cursor.stepId = 'Gate4';
     journal.beforeDispatch();
     const packet = readHandoff(
-      providers.review
+      await options.runGate4(async () => providers.review
         ? await providers.review({ claim, form, candidate, score, entry, batchId: journal.batchId,
-          lookup: options.lookupFor?.(claim), serviceTier: options.serviceTier })
-        : savedReview ?? await options.reviewCard?.({ form, candidate, score, entry, specBaseDir, evidenceReader }),
+          lookup: options.lookupFor?.(claim, options.runTransport), serviceTier: options.serviceTier })
+        : savedReview ?? await options.reviewCard?.({ form, candidate, score, entry, specBaseDir, evidenceReader })),
       specBaseDir,
       cursor.stepId,
     );
@@ -663,7 +748,7 @@ async function completeResearch(claim, options, cursor, observed) {
     prepared.boundBatch.candidates[0] = candidate;
     score = scoreCandidate(candidate, profile);
   }
-  if (reviewed && gate4RecalculationFindings(review.candidate).length) {
+  if (reviewed && (gate4RecalculationFindings(review.candidate).length || reviewNeedsFactoryViews(review.candidate))) {
     return routeGate4Finding({ reviewed, review, claim, observed: { ...observed, entry }, options });
   }
   if (reviewed) journal.progress(claim, 'adjudicate', { entry: { ...entry, gate4_receipt: reviewed.receipt.envelope ?? reviewed.receipt,

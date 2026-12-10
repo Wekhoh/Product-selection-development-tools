@@ -48,11 +48,13 @@ export function reuseReservedProviderLookup(store, reservation, baseDir) {
 /** A provider hook supplies the host transport. SQLite owns the reservation and verified replay. */
 export function executeProviderLookup(store, spec, callTool) {
   const request = spApiObservationSpec(spec);
+  const cached = store.completedProviderLookup(request);
+  if (cached) return cached;
   if (typeof callTool !== 'function') {
-    return store.completedProviderLookup(request) ?? { completed: false, reused: false, status: 'pending_evidence',
+    return { completed: false, reused: false, status: 'pending_evidence',
       reason: '缺少已核实的原件或只读连接器：' + request.provider + '/' + request.tool_name };
   }
-  return store.executeGuardedRequest({ ...request, reuse_completed: true }, async ({ attempt_id }) => {
+  return store.executeGuardedRequest({ ...request, reuse_completed: true, join_in_flight: true }, async ({ attempt_id }) => {
     spec.onReserved?.(attempt_id);
     const raw = await callTool(request.tool_name, request.params, { attempt_id, marketplace: request.marketplace, provider: request.provider });
     if (raw == null) return null;

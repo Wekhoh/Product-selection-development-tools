@@ -8,6 +8,8 @@ import { DISCOVERY_CHANNELS, PROMOTION_TRACKS } from './discovery-channels.mjs';
 import { cosineSimilarity, storedVector } from './openai/embeddings.mjs';
 import { toUsSiteCalendarDate, validEvidenceDate } from './observations.mjs';
 import { assertPlainObject, canonicalJson, nonemptyStr, sha256Hex } from './utils/objects.mjs';
+import { readCardArtifact } from './selection-artifacts.mjs';
+import { selectionWaitReason } from './selection-holds.mjs';
 
 const TERMINAL = new Set(['gate1a_rejected', 'gate1b_rejected', 'excluded', 'deferred', 'private_mold_reserved']);
 const DRILL_FORM_IDS = new Set(['squirrel-basic', 'diamond-card', 'breeze-diamond-molds']);
@@ -423,7 +425,7 @@ export class ReservoirStore {
     });
   }
 
-  claimNextReservoirItem(batchId = null) {
+  claimNextReservoirItem(batchId = null, readyOrder = []) {
     const db = this.store.db;
     return this.store.runInTransaction(() => {
       if (this.getActivePause()) return null;
@@ -431,7 +433,10 @@ export class ReservoirStore {
         (SELECT COUNT(*) FROM selection_run_cards WHERE batch_id=r.batch_id AND gate4_delivered=1) +
         (SELECT COUNT(*) FROM reservoir_items WHERE claim_batch_id=r.batch_id AND status IN ('investigating','paused_external')) AS occupied
         FROM selection_runs r WHERE batch_id=?`).get(batchId);
-      if (slot && (slot.dispatch_frozen || slot.occupied >= slot.target)) return null;
+      if (slot) {
+        const buffer = Math.min(3, Math.ceil(slot.target * 0.4));
+        if (slot.dispatch_frozen || slot.occupied >= slot.target + buffer) return null;
+      }
       const last = db.prepare('SELECT promotion_track, claim_sequence FROM reservoir_items WHERE claim_sequence IS NOT NULL ORDER BY claim_sequence DESC LIMIT 1').get();
       // Alternate protected and ordinary turns when both lanes have stock.
       // FIFO in the protected lane also serves older, low-ranked steady leads.
@@ -440,6 +445,7 @@ export class ReservoirStore {
         SELECT r.reservoir_id, r.manual_recheck_requested, f.*
         FROM reservoir_items r LEFT JOIN candidate_forms f ON f.form_id = r.form_id
         WHERE r.status = 'queued' AND (r.form_id IS NULL OR r.target_spec_version = f.spec_version)
+          AND COALESCE(r.scratch_reason_code,'') NOT GLOB 'owner_deferred_duplicate*'
           AND NOT EXISTS (SELECT 1 FROM product_bans b WHERE b.form_id = r.form_id)
           AND NOT EXISTS (SELECT 1 FROM reservoir_items claimed WHERE (claimed.claim_batch_id = ? OR claimed.status IN ('investigating','paused_external'))
             AND claimed.form_id = r.form_id AND claimed.target_spec_version = r.target_spec_version)
@@ -455,12 +461,14 @@ export class ReservoirStore {
                 OR c.system_verdict = 'private_mold_reserved'))))
           AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM reservoir_items s WHERE s.form_id = r.form_id
             AND s.target_spec_version = f.spec_version AND s.inspected_spec_sha256 = f.spec_sha256 AND s.scratch_scope = 'spec_version_only'))
-        ORDER BY r.manual_recheck_requested DESC, EXISTS (SELECT 1 FROM selection_run_cards ready
+        ORDER BY r.manual_recheck_requested DESC,
+          (SELECT key FROM json_each(?) WHERE value=r.reservoir_id) ASC NULLS LAST,
+          EXISTS (SELECT 1 FROM selection_run_cards ready
           WHERE ready.reservoir_id=r.reservoir_id AND ready.next_action='ready_for_delivery') DESC,
           ((r.promotion_track IS ?) = ?) DESC,
           CASE WHEN r.promotion_track = ? THEN r.rowid END, r.potential_rank ASC NULLS LAST,
           r.corroboration_count DESC, r.rowid`);
-      for (const candidate of candidates.iterate(batchId, STEADY, protectSteady, STEADY)) {
+      for (const candidate of candidates.iterate(batchId, JSON.stringify(readyOrder), STEADY, protectSteady, STEADY)) {
         if (candidate.form_id && !candidate.manual_recheck_requested &&
           this.specificationDecisionReason(candidate)) continue;
         const item = db.prepare(`UPDATE reservoir_items SET status = 'investigating', claim_sequence = ?, claim_batch_id = ?,
@@ -567,6 +575,45 @@ export class ReservoirStore {
       return this.store.db.prepare(`UPDATE reservoir_items SET status = 'queued', scratch_scope = NULL, claim_batch_id = NULL,
         manual_recheck_requested = 1, updated_at = ? WHERE reservoir_id = ? RETURNING *`).get(this.store._now(), id);
     });
+  }
+
+  resumeWaiting({ waitReason, batchId, dryRun = false }) {
+    if (!batchId && !/^wait_[a-z0-9_]+$/.test(waitReason ?? '')) throw new TypeError('需要明确的 wait_* 原因。');
+    const resume = () => {
+      const db = this.store.db;
+      const rows = db.prepare(`SELECT r.*,c.next_action,c.decision_json FROM reservoir_items r
+        LEFT JOIN selection_run_cards c ON c.reservoir_id=r.reservoir_id AND c.batch_id=r.claim_batch_id
+        LEFT JOIN candidate_forms f ON f.form_id=r.form_id
+        WHERE r.status='parked_pending_pool' AND COALESCE(r.scratch_reason_code,'') NOT GLOB 'owner_deferred_duplicate*'
+          AND (r.form_id IS NULL OR (f.spec_version=r.target_spec_version AND (r.inspected_spec_sha256 IS NULL OR f.spec_sha256=r.inspected_spec_sha256)))
+          AND NOT EXISTS (SELECT 1 FROM calibration_tracking o WHERE o.form_id=r.form_id AND o.spec_version=r.target_spec_version
+            AND (o.owner_decision IN ('keep','sample_check') OR o.owner_decision_source='script_demo_excluded'
+              OR (o.owner_decision IN ('drop','hold') AND (? IS NULL OR r.manual_recheck_requested=0))))
+          AND (? IS NULL OR (r.claim_batch_id=? AND c.decision_json IS NULL))`).all(batchId ?? null, batchId ?? null, batchId ?? null);
+      const ids = [];
+      for (const row of rows) {
+        let reason = row.scratch_reason_code;
+        if (!reason || reason === 'pending_evidence') {
+          const saved = row.decision_json && readCardArtifact(db, row.decision_json);
+          const checks = saved?.candidate?.selection_checks;
+          reason = selectionWaitReason(row.next_action, saved?.candidate);
+          const score = saved?.score;
+          const primary = score?.operating_periods?.find(period =>
+            period.id === (score.qualification?.primary_period_id ?? score.qualification?.display_period_id)) ?? score;
+          const margin = primary?.diagnostics?.economics?.margin_range?.[0];
+          const passed = Number.isFinite(margin) ? margin >= BUSINESS_THRESHOLDS.pre_ad_margin_floor : checks?.first_factory_passed;
+          if (!reason && checks?.price_band && passed && !saved.candidate.sp_api_calibration?.finalist_calibration_complete) reason = 'wait_sp_api';
+          if (!reason && checks?.checked_factories && checks.needs_another_before_cost_kill && !passed) reason = 'wait_second_factory';
+        }
+        if ((waitReason && reason !== waitReason) || !reason?.startsWith('wait_') || this.isProductPermanentlyExcluded(row.form_id)) continue;
+        ids.push(row.reservoir_id);
+        if (dryRun) continue;
+        db.prepare(`UPDATE reservoir_items SET status=?,claim_batch_id=?,manual_recheck_requested=?,scratch_reason_code=NULL,updated_at=?
+          WHERE reservoir_id=?`).run(batchId ? 'investigating' : 'queued', batchId ?? null, batchId ? row.manual_recheck_requested : 1, this.store._now(), row.reservoir_id);
+      }
+      return ids;
+    };
+    return dryRun ? resume() : this.store.runInTransaction(resume);
   }
 
   listDeepResearchFolder() {

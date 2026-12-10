@@ -27,11 +27,15 @@ Verify four operational conditions before live browsing or paid tasks:
 All live workflows execute through canonical `src/phase2-cli.mjs` entrypoints (never create ad-hoc `.mjs` assembly scripts in `.local/trials/` or `scratch/`):
 
 ```powershell
-# Start or resume a selection batch (default --limit 10; --step5-concurrency defaults to 2)
+# Start a selection batch with 6 API slots, one 1688 tab, 2 cloud model slots and 2 local Gate-4 slots
 node src/phase2-cli.mjs selection-agent-loop --db .local/state/selection.sqlite --batch-id <batch-id> --report-dir .local/trials/<run>/report --limit 10
 
-# Record one incremental foreground observation/factory step directly into SQLite
+# Record a fragment containing one or more verified steps for the same specification
 node src/phase2-cli.mjs record-card-step --db .local/state/selection.sqlite --batch-id <batch-id> --reservoir-id <uuid> --step <step-name> --input <fragment.json>
+
+# Preview and then resume cards for which the missing evidence can now be obtained
+node src/phase2-cli.mjs daily-batch --db .local/state/selection.sqlite --resume-wait wait_1688_gallery --dry-run
+node src/phase2-cli.mjs daily-batch --db .local/state/selection.sqlite --resume-wait wait_1688_gallery
 
 # Shrink --limit mid-batch or close out immediately at $0 extra API spend using already-verified cards
 node src/phase2-cli.mjs selection-agent-loop --db .local/state/selection.sqlite --batch-id <batch-id> --report-dir .local/trials/<run>/report --limit <lower-n>

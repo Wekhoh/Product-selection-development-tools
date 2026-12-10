@@ -4306,6 +4306,15 @@ function evaluateCandidate(candidate, profile, internal) {
   };
 }
 
+export function compareQualifyingScores(a, b) {
+  const primary = result => result.operating_periods?.find(p => p.id === result.qualification?.primary_period_id) ?? result;
+  const left = primary(a), right = primary(b);
+  return ((b.core_85_range?.[0] ?? -Infinity) - (a.core_85_range?.[0] ?? -Infinity)) ||
+    ((right.covered_weight ?? -1) - (left.covered_weight ?? -1)) ||
+    ((right.diagnostics?.economics?.margin_range?.[0] ?? -Infinity) - (left.diagnostics?.economics?.margin_range?.[0] ?? -Infinity)) ||
+    compareText(a.candidate_id, b.candidate_id);
+}
+
 export function scoreBatch(batch, profile) {
   definitions(profile);
   if (batch?.schema_version !== 1 || batch.profile_revision !== profile.revision || !Array.isArray(batch.candidates)) {
@@ -4319,33 +4328,12 @@ export function scoreBatch(batch, profile) {
   });
 
   const periodById = (result, periodId) => result.operating_periods?.find(p => p.id === periodId) ?? result.operating_periods?.[0] ?? null;
-  const effRangeR59 = r => {
-    if (r.queue === 'seasonal_review') {
-      const p = periodById(r, r.qualification?.primary_period_id);
-      return p?.total_range ?? p?.supported_range ?? null;
-    }
-    return r.total_range ?? r.supported_range ?? null;
-  };
-  const effCoveredR59 = r => {
-    if (r.queue === 'seasonal_review') {
-      const p = periodById(r, r.qualification?.primary_period_id);
-      return p?.covered_weight ?? -1;
-    }
-    return r.covered_weight ?? -1;
-  };
-  const compareR59Qualifying = (a, b) =>
-    compareRangeDesc(a.core_85_range, b.core_85_range) ||
-    ((a.confirmed_risk_deduction_15 ?? 0) - (b.confirmed_risk_deduction_15 ?? 0)) ||
-    compareRangeDesc(effRangeR59(a), effRangeR59(b)) ||
-    (effCoveredR59(b) - effCoveredR59(a)) ||
-    compareText(a.candidate_id, b.candidate_id);
-
-  const comparable = results.filter(result => result.queue === 'comparable').sort(compareR59Qualifying);
+  const comparable = results.filter(result => result.queue === 'comparable').sort(compareQualifyingScores);
   const pending = results.filter(result => result.queue === 'pending')
     .sort((a, b) => {
       const qa = a.qualification?.counts_toward_target === true;
       const qb = b.qualification?.counts_toward_target === true;
-      if (qa && qb) return compareR59Qualifying(a, b);
+      if (qa && qb) return compareQualifyingScores(a, b);
       if (qa !== qb) return qa ? -1 : 1;
       return compareRangeDesc(a.supported_range, b.supported_range) || (b.covered_weight - a.covered_weight) || compareText(a.candidate_id, b.candidate_id);
     });
@@ -4359,7 +4347,7 @@ export function scoreBatch(batch, profile) {
   const isSeasonalEligible = result => result.qualification?.counts_toward_target === true;
 
   const rawSeasonalReview = results.filter(result => result.queue === 'seasonal_review');
-  const seasonalEligible = rawSeasonalReview.filter(isSeasonalEligible).sort(compareR59Qualifying);
+  const seasonalEligible = rawSeasonalReview.filter(isSeasonalEligible).sort(compareQualifyingScores);
   const seasonalRemaining = rawSeasonalReview.filter(result => !isSeasonalEligible(result))
     .sort((a, b) => {
       const pa = periodById(a, a.qualification.display_period_id);
@@ -4375,7 +4363,7 @@ export function scoreBatch(batch, profile) {
   }
   const samplePendingFlatR59 = pending.filter(r => r.qualification?.counts_toward_target === true);
   const nonQualifyingPendingR59 = pending.filter(r => r.qualification?.counts_toward_target !== true);
-  const unifiedQualifyingOrderedR59 = [...comparable, ...samplePendingFlatR59, ...seasonalEligible].sort(compareR59Qualifying);
+  const unifiedQualifyingOrderedR59 = [...comparable, ...samplePendingFlatR59, ...seasonalEligible].sort(compareQualifyingScores);
   const queues = { comparable, pending, deferred, excluded, ...(seasonalReview.length ? { seasonal_review: seasonalReview } : {}) };
   const orderedCandidates = [...unifiedQualifyingOrderedR59, ...nonQualifyingPendingR59, ...seasonalRemaining, ...deferred, ...excluded];
   const dispositionByCandId = new Map(orderedCandidates.map(c => [c.candidate_id, c.effective_disposition]));

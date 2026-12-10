@@ -449,10 +449,11 @@ function factoryViews(source, { entry, form, store, specBaseDir, evidenceReader 
     if (quote.spec_version !== form.spec_version || quote.quote_status !== 'verified') continue;
     const offers = new Set(JSON.parse(quote.sku_lines_json).map(line => line.offer_id));
     if (source.factory_offer_id && !offers.has(source.factory_offer_id)) continue;
-    if (source.factory_offer_id && source.factory_1688_images?.length) {
-      return { factory_offer_id: source.factory_offer_id, factory_1688_images: source.factory_1688_images };
-    }
     const original = originals.find(row => row.quote_id === quote.quote_id && offers.has(row.offer_id));
+    if (source.factory_offer_id && source.factory_1688_images?.length) {
+      const supplement = original?.offer_id === source.factory_offer_id ? original.factory_1688_images ?? [] : [];
+      return { factory_offer_id: source.factory_offer_id, factory_1688_images: [...new Set([...source.factory_1688_images, ...supplement])] };
+    }
     if (!original) continue;
     if (original.factory_1688_images?.length) return { factory_offer_id: original.offer_id, factory_1688_images: original.factory_1688_images };
     const vision = original.vision_receipt && readSelectionWorkflowLine(original.vision_receipt, '1688-vision',
@@ -489,7 +490,7 @@ async function patentInput(id, citation, args) {
   if (!fetchDrawings) return { view_gap: 'official_patent_views' };
   let drawing;
   try {
-    drawing = await fetchDrawings(id);
+    drawing = args.runApi ? await args.runApi(() => fetchDrawings(id)) : await fetchDrawings(id);
   } catch (error) {
     if (error.view_gaps?.includes('official_patent_views')) return { view_gap: 'official_patent_views' };
     throw error;
@@ -564,7 +565,8 @@ async function runCardResearchTasks(args) {
   const hook = openaiHooks?.workflow ?? {};
   const ledger = hook.policy?.ledger ?? hook.client?.ledger;
   const recovery = new Map();
-  const dispatch = async (task, input, attemptId = recovery.get(task)) => {
+  const runModel = args.runModel ?? (work => work());
+  const dispatch = (task, input, attemptId = recovery.get(task)) => runModel(async () => {
     const nativeTask = task.split(':')[0];
     const policy = { ...hook.policy, selectionBatchId: journal.batchId, selectionReservoirId: claim?.reservoir_id, selectionTask: task,
       ...(attemptId && { recoveryAttemptId: attemptId }) };
@@ -581,7 +583,7 @@ async function runCardResearchTasks(args) {
     }
     if (!packet) throw new Error(task + ' 缺少执行回执。');
     load(task === 'patent-visual-compare' ? { patents: [packet] } : { [task]: packet });
-  };
+  });
   const facts = load(entry.step5_receipts);
   let local = facts.missing.filter(task => LOCAL_STEP5_TASKS.includes(task));
   const inputs = new Map();
@@ -683,15 +685,16 @@ export async function dispatchMissingCardStep5({ form, candidate, score, claim, 
     receipt: received, receipt_sha256: sha256Hex(canonicalJson(received)) } };
 }
 
-export function createSelectionExecutors({ store, providers = {}, journal, testHooks, receiptStoreDir, serviceTier, openaiHooks, profile, specBaseDir }) {
-  const foreground = createForegroundProviders({ store, providers, journal, openaiHooks, serviceTier, receiptStoreDir, specBaseDir });
-  const lookupFor = claim => spec => {
+export function createSelectionExecutors({ store, providers = {}, journal, testHooks, receiptStoreDir, serviceTier, openaiHooks, profile, specBaseDir, runModel }) {
+  const foreground = createForegroundProviders({ store, providers, journal, openaiHooks, serviceTier, receiptStoreDir, specBaseDir, runModel });
+  const lookupFor = (claim, runTransport = (_provider, work) => work()) => spec => {
     const request = { ...spec, batch_id: journal.batchId, reservoir_id: claim?.reservoir_id, form_id: claim?.form_id ?? spec.form_id };
     const transport = providers.supports && !providers.supports(request.provider, request.tool_name) ? undefined : providers.callTool;
-    return providers.providerLookup ? providers.providerLookup(request) : executeProviderLookup(store, request, transport);
+    if (providers.providerLookup) return runTransport(request.provider, () => providers.providerLookup(request));
+    return executeProviderLookup(store, request, transport && ((...args) => runTransport(request.provider, () => transport(...args))));
   };
   const enabled = providers.workflowTask || openaiHooks?.workflow?.enabled === true;
-  const executeTasks = enabled ? args => runCardResearchTasks({ ...args, journal, store, providers, openaiHooks, profile }) : null;
+  const executeTasks = enabled ? args => runCardResearchTasks({ runModel, ...args, journal, store, providers, openaiHooks, profile }) : null;
   const reviewOptions = openaiHooks?.gate4;
   const reviewCard = reviewOptions?.enabled ? async ({ form, candidate, entry, specBaseDir, evidenceReader }) => {
     const provided = entry.evidence_review_packet ?? entry.evidence_review_packet_file;
@@ -717,8 +720,11 @@ export function createSelectionExecutors({ store, providers = {}, journal, testH
   const steps = { plan: 'DiscoveryWavePlanner', curate: 'ReservoirCurator', gate0: 'Stage1Decisions', collect: 'channel_intake', wave: 'wave_sources' };
   const idempotentSteps = new Set(Object.entries(steps).filter(([key]) => !providers[key] &&
     (!providers.workflowTask || ['wave','collect'].includes(key))).map(([, step]) => step));
-  if (providers.investigate && !providers.observe) delete foreground.observe;
-  return { providers: { ...foreground, ...providers, idempotentSteps }, nativeMarket: !providers.observe && !providers.investigate, lookupFor, executeTasks, reviewCard };
+  const marketObserver = providers.observe ?? foreground.observe;
+  if (providers.investigate && !providers.observe && !providers.callTool && !providers.providerLookup) delete foreground.observe;
+  return { providers: { ...foreground, ...providers, idempotentSteps }, marketObserver, nativeObserve: !providers.observe && Boolean(foreground.observe),
+    marketJudgeAvailable: Boolean(providers.workflowTask || openaiHooks?.workflow?.enabled || providers.marketObservationJudge),
+    lookupFor, executeTasks, reviewCard };
 }
 
 function verifiedCardReview(candidate, receipt, packet, attachmentDigests, { receiptStoreDir, testHooks, allowTestDoubleReceipt = false } = {}) {

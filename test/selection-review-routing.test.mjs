@@ -6,9 +6,126 @@ import { openSelectionStore } from '../src/store.mjs';
 import { runSelectionAgentLoop } from '../src/selection-agent-loop.mjs';
 import { readCardArtifact } from '../src/selection-artifacts.mjs';
 import { recordSelectionCardStep } from '../src/selection-loop-investigation.mjs';
+import { sha256Hex } from '../src/utils/objects.mjs';
+import { applyPeerComparabilityRulings } from '../src/peer-comparability-rulings.mjs';
 import { completedInvestigation, day, deepReceipts, investigation, observedFactoryPrice, reviewed, storeLead } from './helpers/card-receipts.mjs';
-import { loadR59Profile, makeSpApiFeesEstimate, runCliMem, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { loadR59Profile, makePeerPngDataUri, makeSpApiFeesEstimate, runCliMem, withTempDirAsync } from './helpers/test-fixtures.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture, setQuoteDimensions } from './helpers/selection-evidence.mjs';
+
+test('excluding the price anchor rebuilds the band, the reference and the finalist binding together', () => {
+  const pool = [['B0SYNPEER1', 31.99], ['B0SYNPEER2', 49.99]].map(([asin, net_price_usd]) =>
+    ({ asin, net_price_usd, quantile_weight_units: 1, fulfillment: 'FBA' }));
+  const source = { id: 'drill-guide', selection_checks: { price_band: true, finalist_calibrated: true },
+    screening: { reference_price_usd: { target_variant_asin: pool[0].asin, value: 31.99, supported_price_range: [31.99, 49.99] } },
+    sp_api_calibration: { asin: pool[0].asin, finalist_calibration_complete: true },
+    price_band_analysis: { mainstream_pool: pool, band: { p25_usd: 31.99, p50_usd: 31.99, p75_usd: 49.99 } },
+    economics: { scenarios: pool.map(peer => ({ id: peer.asin, target_variant_asin: peer.asin, coherent: true,
+      cost_ledger: { price_usd: peer.net_price_usd } })) } };
+  const updated = applyPeerComparabilityRulings(source, { peer_asin: pool[0].asin, status: 'confirmed_excluded',
+    source: 'owner', reason: 'Different drill support structure' });
+  const band = updated.price_band_analysis.band;
+  assert.deepEqual([band.p25_usd, band.p50_usd, band.p75_usd], [49.99, 49.99, 49.99]);
+  assert.equal(updated.screening.reference_price_usd.target_variant_asin, pool[1].asin);
+  assert.deepEqual(updated.screening.reference_price_usd.supported_price_range, [49.99, 49.99]);
+  assert.equal(updated.sp_api_calibration.finalist_calibration_complete, false);
+  assert.equal(updated.selection_checks.uncovered_band_low_usd, undefined);
+  assert.equal(source.price_band_analysis.band.p25_usd, 31.99);
+  const remaining = { peer_asin: pool[1].asin, source: 'owner', reason: 'Updated comparable evidence' };
+  const empty = applyPeerComparabilityRulings(updated, { ...remaining, status: 'confirmed_excluded' });
+  assert.equal(empty.price_band_analysis.band.p25_usd, null);
+  const restored = applyPeerComparabilityRulings(empty, { ...remaining, status: 'confirmed_comparable' });
+  assert.equal(restored.selection_checks.price_band, true);
+  assert.equal(restored.selection_hold, undefined);
+  assert.equal(restored.price_band_analysis.band.p25_usd, 49.99);
+});
+
+test('a signed Gate-4 request for the factory back view returns to that offer and closes the audit', async () => {
+  await withTempDirAsync('gate4-gallery-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = investigation(store, dir, 'factory-view'), form = store.getCandidateForm(entry.form.form_id);
+      entry.step5_receipts = deepReceipts(form);
+      const photo = makePeerPngDataUri(75);
+      const bytes = Buffer.from(photo.split(',')[1], 'base64');
+      const imagePath = join(dir, 'back.png');
+      writeFileSync(imagePath, bytes);
+      const sequence = [];
+      storeLead(store, form.form_id);
+      const result = await runSelectionAgentLoop({ store, profile: loadR59Profile(), batchId: 'gallery', limit: 1, maxWaves: 0,
+        specBaseDir: dir, reportDir: join(dir, 'report'), receiptStoreDir: dir, asOfDate: day, testHooks: { allowTestDoubleReceipt: true },
+        manifest: { investigations: { [form.form_id]: entry } }, providers: {
+          fetchFactoryViews({ quote }) {
+            sequence.push('gallery');
+            assert.equal(quote.offer_id, entry.quotes_1688[0].offer_id);
+            return { offer_id: quote.offer_id, factory_1688_images: [photo] };
+          },
+          async review({ candidate, entry: observed }) {
+            const subject = candidate.screening.reference_price_usd.target_variant_asin;
+            const hasView = observed.quotes_1688[0].factory_1688_images?.includes(photo);
+            sequence.push(hasView ? 'verified' : 'requested');
+            const audit = await reviewed(form, dir, subject, 'included', { candidate, reviewId: hasView ? 'audit-with-back-view' : 'audit-front-view',
+              imagePaths: hasView ? [imagePath] : [], gaps: hasView ? [] : [{ subject_ids: [subject],
+              criterion_ids: ['pieces'], question_ids: ['match'], evidence_ids: ['photo'],
+              missing_information: '背面图', why_it_matters: '核对安装孔', resolution_evidence: 'factory_1688_views' }] });
+            return hasView ? { ...audit, attachmentFiles: [{ file: 'back.png', sha256: sha256Hex(bytes) }] } : audit;
+          },
+        } });
+      assert.deepEqual(sequence, ['requested', 'gallery', 'verified'], JSON.stringify(result.checkpoint));
+      assert.equal(result.status, 'complete', JSON.stringify(result.checkpoint));
+      assert.equal(result.selection_ledger.delivered, 1);
+    } finally { store.close(); }
+  });
+});
+
+test('Gate-4 replaces an excluded primary ASIN and calibrates its surviving profitable peer once', async () => {
+  await withTempDirAsync('surviving-peer-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const id = 'drill-guide', first = 'B0SYNPEER1', survivor = 'B0SYNPEER2';
+      const entry = investigation(store, dir, id, { items: [first, survivor].map((asin, i) =>
+        ({ asin, price: 40 + i, monthlySales: 1500, title: 'Synthetic desktop organizer' })) });
+      const form = store.getCandidateForm(id);
+      entry.step5_receipts = deepReceipts(form);
+      storeLead(store, id);
+      const actions = [];
+      const result = await runSelectionAgentLoop({ store, profile: loadR59Profile(), batchId: id, limit: 1, maxWaves: 0, apiConcurrency: 1,
+        asOfDate: day, specBaseDir: dir, receiptStoreDir: dir, reportDir: join(dir, 'report'),
+        manifest: { investigations: { [id]: entry } }, testHooks: { allowTestDoubleReceipt: true }, providers: {
+          callTool(tool, params) {
+            assert.equal(tool, 'keepa_info');
+            assert.equal(params.asin, survivor);
+            return { asin: survivor };
+          },
+          async review({ candidate }) {
+            const asin = candidate.screening.reference_price_usd.target_variant_asin;
+            actions.push('review:' + asin);
+            return reviewed(form, dir, asin, asin === first ? 'excluded' : 'included',
+              { candidate, findingKind: asin === first ? 'wrong_dimensions' : 'none',
+                otherFinding: asin === first && { subject_id: survivor, disposition: 'included', finding_kind: 'none' } });
+          },
+          async calibrate({ candidate, lookup }) {
+            const ref = candidate.screening.reference_price_usd;
+            actions.push('calibrate:' + ref.target_variant_asin);
+            assert.equal(candidate.price_band_analysis.band.p25_usd, 41);
+            const observation = await lookup({ provider: 'sellersprite', tool_name: 'keepa_info', account_scope: 'fixture',
+              marketplace: 'US', params: { asin: survivor }, observation_cutoff_date: day });
+            assert.equal(observation.payload.asin, survivor);
+            const calibration = { ...entry.sp_api_calibration_inputs, asin: survivor, price_usd: ref.value,
+              catalogItemRaw: { ...entry.sp_api_calibration_inputs.catalogItemRaw, asin: survivor },
+              feesEstimateRaw: makeSpApiFeesEstimate({ asin: survivor, priceUsd: ref.value, referralUsd: ref.value * 0.15, fbaUsd: 4 }) };
+            const raw_receipt_files = ['catalogItemRaw', 'feesEstimateRaw', 'restrictionsRaw'].map(key => {
+              const file = survivor + '-' + key + '.json';
+              writeFileSync(join(dir, file), JSON.stringify(calibration[key]));
+              return file;
+            });
+            return { sp_api_calibration_inputs: calibration, raw_receipt_files };
+          },
+        } });
+      assert.deepEqual(actions, ['review:' + first, 'calibrate:' + survivor, 'review:' + survivor], JSON.stringify(result.checkpoint));
+      assert.equal(result.selection_ledger.delivered, 1);
+    } finally { store.close(); }
+  });
+});
 
 test('V4 Gate-4 delivers a receipt-backed card with unfinished physical sample checks', async () => {
   await withTempDirAsync('gate4-unfinished-sample-', async dir => {
@@ -50,11 +167,11 @@ test('lowering a batch limit carries a signed unshown card into the next deliver
       const initial = { store, batchId: 'first', reportDir: join(dir, 'first'), asOfDate: day,
         specBaseDir: dir, receiptStoreDir: dir, profile: loadR59Profile(), testHooks: { allowTestDoubleReceipt: true } };
       const waiting = await runSelectionAgentLoop({ ...initial, limit: 4, manifest: { investigations } });
-      assert.equal(waiting.status, 'paused');
+      assert.equal(waiting.status, 'waiting_for_evidence');
       const stop = await runCliMem(['resume', '--db', db, '--batch-id', 'first', '--limit', '2']);
       assert.equal(stop.code, 0, stop.stderr);
       const first = JSON.parse(readFileSync(join(dir, 'first', 'result.json')));
-      assert.deepEqual(first.qualifying_order.toSorted(), ids.slice(0, 2));
+      assert.deepEqual(first.qualifying_order, ['kit-one', 'kit-three']);
       const ledger = JSON.parse(stop.stdout).selection_ledger;
       assert.deepEqual([ledger.inspected, ledger.delivered, ledger.remaining], [3, 2, 1]);
       const counts = async batchId => {
@@ -75,10 +192,10 @@ test('lowering a batch limit carries a signed unshown card into the next deliver
       assert.equal(JSON.parse(saved.stdout).status, 'complete', saved.stdout);
       assert.deepEqual(await counts('next'), { sourcing_passed: 1, step5_prequalified: 1, gate4_delivered: 1 });
       assert.equal(calls, 0);
-      assert.deepEqual(JSON.parse(readFileSync(join(dir, 'next', 'result.json'))).qualifying_order, ['kit-three']);
+      assert.deepEqual(JSON.parse(readFileSync(join(dir, 'next', 'result.json'))).qualifying_order, ['kit-two']);
       const signatures = store.db.prepare('SELECT form_id,presentation_count,astra_review_id FROM candidate_presentations ORDER BY form_id').all();
       assert.deepEqual(signatures.map(row => row.presentation_count), [1, 1, 1]);
-      assert.equal(signatures.find(row => row.form_id === ids[2]).astra_review_id, investigations[ids[2]].evidence_review_packet.review_id);
+      assert.equal(signatures.find(row => row.form_id === 'kit-two').astra_review_id, investigations['kit-two'].evidence_review_packet.review_id);
     } finally { store.close(); }
   });
 });

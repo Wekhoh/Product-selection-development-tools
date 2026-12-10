@@ -23,6 +23,9 @@ export function readHandoff(value, baseDir, step) {
       surface_id: pause.surface_id,
     });
   }
+  if (typeof data.wait_reason === 'string' && /^wait_[a-z0-9_]+$/.test(data.wait_reason)) {
+    throw Object.assign(new Error(data.reason ?? data.wait_reason), { wait_reason: data.wait_reason, code: 'PENDING_EVIDENCE' });
+  }
   return data;
 }
 
@@ -449,7 +452,7 @@ class WaveArtifacts {
       };
       const lookup = this.providerLookup && (async spec => {
         journal.beforeDispatch();
-        const response = await this.providerLookup({ ...spec, onReserved: recordAttempt });
+        const response = await this.providerLookup({ ...spec, onReserved: recordAttempt }, step);
         if (response?.attempt_id) recordAttempt(response.attempt_id);
         return response;
       });
@@ -460,7 +463,7 @@ class WaveArtifacts {
             this.write(step, subject, pending);
           });
           return execute({ ...context, lookup, recordAttempt, beforeDispatch: () => journal.beforeDispatch() });
-        });
+        }, step);
       } catch (error) {
         if (error.code === 'PENDING_EVIDENCE' && !pending.attempt_id && this.providers.idempotentSteps?.has(step)) {
           store.runInTransaction(() => this.write(step, subject, { status: 'pending_evidence' }));
@@ -685,7 +688,7 @@ async function semanticObservations(store, leads, embed) {
       if (!texts.has(text)) texts.set(text, await embed?.(text));
       vector = texts.get(text);
     } catch (error) {
-      if (!['PENDING_RECOVERY','MONTHLY_BUDGET_EXCEEDED','ACCOUNT_FENCED_PENDING_RECOVERY','BUDGET_DISABLED','AMBIGUOUS_OUTCOME'].includes(error.code) &&
+      if (!['PENDING_RECOVERY','ACCOUNT_FENCED_PENDING_RECOVERY','BUDGET_DISABLED','AMBIGUOUS_OUTCOME'].includes(error.code) &&
           !(error.name === 'OpenAiAmbiguousOutcomeError' || error.name === 'OpenAiHttpError')) throw error;
       // The embedding ledger retains the failure or uncertain reservation. Structured features remain usable.
     }
@@ -760,6 +763,14 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
       },
     });
     if (handoff?.wave_id && handoff.wave_id !== header.wave_id) throw new Error('A resumed wave cannot use a different wave ID.');
+    const sourceDigest = sha256Hex(canonicalJson(header.sources));
+    if (waves.some(row => row.status === 'complete' && JSON.parse(row.channel_outcomes_json).filtered_sources_sha256 === sourceDigest)) {
+      delete outcomes.next_action;
+      Object.assign(outcomes, { wave_filtered_empty: true, filtered_sources_sha256: sourceDigest });
+      journal.saveWave(cursor.waveId, header.sources_exhausted ? 'exhausted' : 'complete', { outcomes });
+      if (header.sources_exhausted) return { exhausted: true, queued: 0 };
+      return { waitingForSources: Object.assign(new Error('本批已过滤这组来源，等待新的发现原件。'), { code: 'PENDING_EVIDENCE' }) };
+    }
     const radar = store.reservoir.discoveryContext();
     const input = { wave_id: cursor.waveId, sources: header.sources, ...radar };
     const planner = await artifacts.observe({
@@ -773,11 +784,10 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
         if (!line || ![input.sources, historicalSources].some(sources => canonicalJson(line.input.sources) === canonicalJson(sources))) {
           throw new Error('The planner receipt does not cover this wave and its verified sources.');
         }
-        if (!line.result.plans.length) throw new Error('本波没有可查询的带出处计划，尚未证实渠道穷尽。');
         const signature = plan => canonicalJson([plan.receipt_ref, plan.channel_id, normalizeQueryKey(plan.query)]);
         const previous = new Set(waves.filter(w => w.wave_id !== cursor.waveId && ['complete','exhausted'].includes(w.status))
           .flatMap(w => JSON.parse(w.planned_queries_json).map(signature)));
-        if (line.result.plans.every(plan => previous.has(signature(plan)))) {
+        if (line.result.plans.length && line.result.plans.every(plan => previous.has(signature(plan)))) {
           throw Object.assign(new Error('本批已核实这些来源与查询，等待新的购买词或新来源原件。'), { code: 'PENDING_EVIDENCE' });
         }
         return { facts: { plans: line.result.plans, attempt_id: packet.receipt?.attempt_id ?? null }, receipt: packet };
@@ -785,14 +795,16 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
       publish(facts) {
         plans = facts.plans;
         plannerAttempt = facts.attempt_id;
-        mark('channel_intake', plans[0].plan_key ?? plans[0].source_id);
+        if (plans.length) mark('channel_intake', plans[0].plan_key ?? plans[0].source_id);
+        else mark('seal_wave');
       },
     });
     plans = planner.plans;
     plannerAttempt = planner.attempt_id;
     const observedLeads = [], seen = new Map();
     const plansBySource = Map.groupBy(plans, plan => plan.source_id);
-    let exhaustive = plansBySource.size === header.sources.length;
+    let exhaustive = !plans.length || plansBySource.size === header.sources.length;
+    if (!plans.length) Object.assign(outcomes, { wave_filtered_empty: true, filtered_sources_sha256: sourceDigest });
     cursor.stepId = 'channel_intake';
     for (const [index, plan] of plans.entries()) {
       activeDirection = plan.direction;

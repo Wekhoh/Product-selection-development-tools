@@ -94,7 +94,7 @@ const USAGE = [
   '  replay          --db <sqlite-path> --batch <batch.json> --profile <profile.json> [--profile-revision <n>] [--discovery <bundle.json>] [--verify-result <sha256>] [--verify-html <sha256>] [--output <dir>]',
   '  export-report   --db <sqlite-path> --batch <batch.json> --profile <profile.json> --output <dir> [--profile-revision <n>] [--discovery <bundle.json>]',
   '  status | resume [--db <sqlite-path>] [--batch-id <id>] [--discovery-radar]  (只读盘面、发现渠道命中率与蓄水池拥挤度)',
-  '  resume [--run | --stop | --limit <N>] [--reconcile-crashed] [--step5-concurrency <N>]',
+  '  resume [--run | --stop | --limit <N>] [--reconcile-crashed] [--step5-concurrency <N>] [--gate4-concurrency <N>]',
   '  record-card-step --db <sqlite> --batch-id <id> --reservoir-id <id> --step <action> --input <本步实查原件.json>',
   '  trace           --db <sqlite-path> --form <form-id>  (只读，不干扰在途请求)',
   '  reconcile       --db <sqlite-path> --attempt <id> --status <completed|failed|permanently_locked> [--note <text>] [--sif-units <n>] [--ss-mcp-units <n>] [--ss-web-units <n>] [--exa-calls <n>] [--confirmed-zero-charge]',
@@ -115,7 +115,7 @@ const USAGE = [
   `  openai-batch-build --task <${Object.keys(WORKFLOW_RESPONSES_TASKS).join('|')}> --input <items.json> --output <batch.jsonl> [--max-tool-calls <n>]`,
   '  openai-preflight   --input <candidate-spec.json> [--output <out.json>]  (无状态，调用付费 OpenAI 前硬拦截 <30% 毛利与禁售冲突)',
   '  ingest-trial       --input <spec.json> --profile <profile.json> [--output <out.batch.json>]  (无状态，校验原始回执 ASIN 溯源并生成 r59 双季批次)',
-  '  selection-agent-loop --db <sqlite> --batch-id <id> --report-dir <dir> [--limit <N>] [--api-concurrency <N>] [--step5-concurrency <N>] [--evidence-dir <dir>] [--connector-module <只读连接器.mjs>] [--input <历史回执清单.json>] [--max-waves <N>] [--profile <profile.json>]',
+  '  selection-agent-loop --db <sqlite> --batch-id <id> --report-dir <dir> [--limit <N>] [--api-concurrency <N>] [--step5-concurrency <N>] [--gate4-concurrency <N>] [--evidence-dir <dir>] [--connector-module <只读连接器.mjs>] [--input <历史回执清单.json>] [--max-waves <N>] [--profile <profile.json>]',
   '  prune-local [--scratch-dir <dir>]... [--dry-run] | --apply --allow-path <file>...  (按具体文件核对引用)',
   '  assemble-live-batch --db <sqlite> --spec <live-spec.json> (alias --input) [--profile <profile.json>] [--report-dir <dir>] [--batch-out <batch.json>] [--batch-id <id>] [--as-of <YYYY-MM-DD>] [--output <summary.json>]  (正式实时组装入库、单次同源评分导出与校准落账)',
   '  sp-api-calibrate   --input <sp-api-bundle.json> [--output <out.json>]  (无状态，从只读 SP-API 终审回执提取官方包装尺寸、佣金比例与限售状态)',
@@ -123,6 +123,7 @@ const USAGE = [
   '  redteam-review     --packet <packet.json> --output <review.json> [--db <sqlite>] [--input <当前单卡原始回执.json>] [--effort <xhigh|max>] [--service-tier <default|ultrafast>] [--image <file>...] [--dry-run | --offline]',
   '  daily-batch        --db <sqlite> (--input <daily-batch.json> [--limit <n>] | --from-store [--limit <n>] [--pending-pool | --include-shown] [--dry-run]) [--profile <profile.json>] [--batch-id <id>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (日常第三方工具关键词/榜单主挖 + 社媒辅助 + 1688 源头厂批量入口，或按需从 SQLite 拉取未确认队列；支持滑块暂停续跑)',
   '  daily-batch        --db <sqlite> --recheck <reservoir-id> [--dry-run]  (把指定的已划掉规格重新排入待查蓄水池)',
+  '  daily-batch        --db <sqlite> --resume-wait <wait_reason> [--dry-run]  (按缺失证据恢复待核卡)',
   '  single-product     --db <sqlite> --input <asin-or-post.json> [--rescan] [--profile <profile.json>] [--report-dir <dir>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (单品登记、实查和报告导出；--rescan 重新核对原件；兼容别名 single-dive)',
   '  reverse-1688       --db <sqlite> --input <1688-spec.json> [--profile <profile.json>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (按 1688 成本算保底定价：1688 源头厂裸货价测美亚 30% 保底零售价与深挖)',
   '  profit-check       --input <profit-spec.json> [--output <out.json>]  (无状态，快速 2027 淡季利润体检 + 非 SIPP 合并费 + <=10mm 改盒可救检测)',
@@ -1193,14 +1194,14 @@ export async function runPhase2Cli(
           'confirm-owner': { type: 'boolean' },
           'exclude-demo': { type: 'boolean' },
           'from-store': { type: 'boolean' },
-          ...(command === 'daily-batch' ? { recheck: { type: 'string' } } : {}),
+          ...(command === 'daily-batch' ? { recheck: { type: 'string' }, 'resume-wait': { type: 'string' } } : {}),
           ...(['single-product', 'single-dive'].includes(command) ? { rescan: { type: 'boolean' } } : {}),
           limit: { type: 'string' },
           ...(['selection-agent-loop','resume','record-card-step'].includes(command) ? {
             'max-waves': { type: 'string' },
             'resume-surface': { type: 'string' },
             'api-concurrency': { type: 'string' }, 'evidence-dir': { type: 'string' },
-            'step5-concurrency': { type: 'string' }, stop: { type: 'boolean' }, run: { type: 'boolean' },
+            'step5-concurrency': { type: 'string' }, 'gate4-concurrency': { type: 'string' }, stop: { type: 'boolean' }, run: { type: 'boolean' },
             'reservoir-id': { type: 'string' }, step: { type: 'string' },
           } : {}),
           'pending-pool': { type: 'boolean' },
@@ -2085,6 +2086,7 @@ export async function runPhase2Cli(
     }
     const resumeReadOnly = command === 'resume' && !values.run && !values.stop && values.limit == null && !values['reconcile-crashed'];
     const isReadOnlyCmd = READ_ONLY_DB_COMMANDS.has(command) || resumeReadOnly ||
+      (command === 'daily-batch' && values['resume-wait'] && values['dry-run']) ||
       (command === 'calibration-track' && (values.list === true || values.summary === true) && !values.input);
     const openReadOnly = (isReadOnlyCmd || (command === 'export-report' && existsSync(dbPath))) && dbPath !== ':memory:';
     const reconcileOnOpen = ['init','resume'].includes(command) && values['reconcile-crashed'] === true;

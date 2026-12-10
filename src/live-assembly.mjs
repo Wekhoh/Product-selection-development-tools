@@ -1406,7 +1406,7 @@ export async function publishPreparedLiveBatch({
 }
 
 export async function assembleAndCommitLiveBatch(options) {
-  if (!options.singleProduct || (!options.openaiHooks && !options.providers?.step5 && !options.providers?.workflowTask)) {
+  if (!options.singleProduct || (!options.ownerRescanGate4 && !options.openaiHooks && !options.providers?.step5 && !options.providers?.workflowTask && !options.providers?.review)) {
     return publishPreparedLiveBatch({ ...options, prepared: prepareLiveBatch(options) });
   }
   const evidenceReader = new CanonicalEvidenceReader(options.specBaseDir);
@@ -1422,7 +1422,9 @@ export async function assembleAndCommitLiveBatch(options) {
   const claim = activeSelectionClaim(options.store, form);
   const batchId = claim?.claim_batch_id ?? options.dispatchBatchId;
   const journal = { batchId, beforeDispatch: () => assertBatchDispatchOpen(options.store, batchId) };
-  const executors = createSelectionExecutors({ ...options, journal, providers: options.providers ?? {}, serviceTier: options.serviceTier ?? 'default' });
+  const openaiHooks = candidate.step5_research.owner_requested && options.ownerRescanGate4
+    ? { ...options.openaiHooks, gate4: options.openaiHooks?.gate4 ?? options.ownerRescanGate4 } : options.openaiHooks;
+  const executors = createSelectionExecutors({ ...options, openaiHooks, journal, providers: options.providers ?? {}, serviceTier: options.serviceTier ?? 'default' });
   if ((candidate.step5_research.owner_requested || (options.rescan && eligible)) && candidate.step5_research.missing_tasks.length) {
     if (executors.executeTasks || options.providers?.step5 || options.openaiHooks?.factory_inquiry_1688?.enabled) journal.beforeDispatch();
     const packets = await dispatchMissingCardStep5({ form, candidate, score, entry, claim,
@@ -1431,10 +1433,13 @@ export async function assembleAndCommitLiveBatch(options) {
     if (packets) entry = { ...entry, step5_receipts: { ...entry.step5_receipts, ...packets } };
     ({ candidate, score } = reassess());
   }
-  if (options.rescan && eligible && executors.reviewCard && !candidate.evidence_review?.validated_envelope &&
-      !candidate.selection_hold && !candidate.step5_research.missing_tasks.length && score.qualification.counts_toward_target) {
+  const reviewCard = options.providers?.review ?? executors.reviewCard;
+  const ownerCrossing = candidate.step5_research.owner_requested && score.effective_disposition === 'crossing_30pct_interval';
+  const requiresReview = ownerCrossing || (eligible && !candidate.selection_hold && score.qualification.counts_toward_target);
+  if (options.rescan && requiresReview && reviewCard && !candidate.evidence_review?.validated_envelope &&
+      !candidate.step5_research.missing_tasks.length) {
     journal.beforeDispatch();
-    const review = await executors.reviewCard({ form, candidate, evidenceReader, entry: candidate.evidence_review?.execution_status === 'stale_economics'
+    const review = await reviewCard({ form, candidate, score, claim, batchId, evidenceReader, entry: candidate.evidence_review?.execution_status === 'stale_economics'
       ? { ...entry, evidence_review_packet: null, evidence_review_packet_file: null } : entry, specBaseDir: options.specBaseDir });
     entry = { ...entry, gate4_receipt: review.envelope, evidence_review_packet: review.packet,
       evidence_review_attachment_files: review.attachmentFiles?.map(attachment => attachment.file) ?? entry.evidence_review_attachment_files };

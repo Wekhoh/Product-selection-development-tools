@@ -16,6 +16,24 @@ import { makeActivatedTestBudgetDb, withTempDirAsync } from './helpers/test-fixt
 
 const scope = { account_scope: 'offline', observation_cutoff_date: '2026-12-03', marketplace: 'US' };
 
+test('overlapping same-day Keepa reads join the original reservation and replay immediately from SQLite', async t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  const spec = { ...scope, provider: 'sellersprite', tool_name: 'keepa_info', params: { asin: 'B0SYNPEER1' } };
+  const reply = Promise.withResolvers();
+  let calls = 0;
+  const transport = () => { calls++; return reply.promise; };
+  const a = executeProviderLookup(store, spec, transport);
+  const b = executeProviderLookup(store, { ...spec, params: { asin: 'b0synpeer1', country: 'US' } }, transport);
+  reply.resolve({ data: { price: 49.99 } });
+  const [first, second] = await Promise.all([a, b]);
+  assert.equal(second.completed, true);
+  assert.deepEqual(second.payload, first.payload);
+  assert.equal(second.attempt_id, first.attempt_id);
+  assert.equal((await executeProviderLookup(store, spec, transport)).reused, true);
+  assert.equal(calls, 1);
+});
+
 test('SP-API Markdown receipts expose the JSON in the Response Body section', () => {
   const body = { payload: { FeesEstimateResult: { Status: 'Success', TotalFeesEstimate: { Amount: 4.25 } } } };
   const text = [

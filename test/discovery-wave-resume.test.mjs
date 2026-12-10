@@ -9,7 +9,7 @@ import { executeProviderLookup } from '../src/provider-lookups.mjs';
 import { build1688SearchRankingDecisionsRequests, buildStage1DecisionsRequests, parseStage1DecisionsResponses, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
-import { day, physical, taskLine, storeLead, investigation } from './helpers/card-receipts.mjs';
+import { completedInvestigation, day, physical, taskLine, storeLead, investigation } from './helpers/card-receipts.mjs';
 import { loadR59Profile, makeDatedKeepaReceipt, runCliMem, TINY_PNG_DATA_URI, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 function sourceWave(dir) {
@@ -32,6 +32,37 @@ function planWave(input) {
   const plans = input.sources.map(source => ({ source_id: source.source_id, channel_id: source.channel_id, query: source.value }));
   return taskLine('discovery-wave-planner', input, { contract: 'DiscoveryWavePlanner', plans });
 }
+
+test('an empty filtered wave advances to the next source while an in-flight finalist can still deliver', async () => {
+  await withTempDirAsync('empty-wave-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = await completedInvestigation(store, dir, 'active-kit');
+      storeLead(store, entry.form.form_id);
+      const observed = sourceWave(dir);
+      const bothPlanned = Promise.withResolvers();
+      const plans = [];
+      const run = await runSelectionAgentLoop({ store, profile: loadR59Profile(), batchId: 'empty-waves', limit: 2,
+        maxWaves: 2, specBaseDir: dir, receiptStoreDir: dir, asOfDate: day, reportDir: join(dir, 'report'),
+        testHooks: { allowTestDoubleReceipt: true }, providers: {
+          async investigate() { await bothPlanned.promise; return entry; },
+          wave({ index }) { return { ...observed, wave_id: 'source-' + index, sources_exhausted: index === 1,
+            sources: [observed.sources[index]], discovery_source_receipts: [observed.discovery_source_receipts[index]] }; },
+          plan(input) {
+            plans.push(input.wave_id);
+            if (plans.length === 2) bothPlanned.resolve();
+            return taskLine('discovery-wave-planner', input, { contract: 'DiscoveryWavePlanner', plans: [] });
+          },
+        } });
+      assert.deepEqual(plans, ['source-0', 'source-1']);
+      assert.equal(run.status, 'sources_exhausted', JSON.stringify(run.checkpoint));
+      assert.equal(run.selection_ledger.delivered, 1);
+      assert.ok(store.db.prepare('SELECT channel_outcomes_json FROM discovery_waves').all()
+        .every(row => JSON.parse(row.channel_outcomes_json).wave_filtered_empty));
+      assert.equal(store.reservoir.getActivePause(), null);
+    } finally { store.close(); }
+  });
+});
 
 function gate0Receipt(waveId, candidates, probability = 0) {
   const requests = buildStage1DecisionsRequests({ candidates });

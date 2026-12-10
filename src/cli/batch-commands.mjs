@@ -383,6 +383,14 @@ export async function runDailyWorkflowBatchCommand({
   const hasPendingPool = values['pending-pool'] === true;
   const hasIncludeShown = values['include-shown'] === true;
   const hasDryRun = values['dry-run'] === true;
+  if (values['resume-wait'] !== undefined) {
+    if (values.recheck || values.input || values.output || hasFromStore || hasPendingPool || hasIncludeShown || values.limit !== undefined)
+      throw new Phase2CliError('--resume-wait 只恢复指定原因的待核卡。');
+    const waitReason = values['resume-wait'];
+    const ids = store.reservoir.resumeWaiting({ waitReason, dryRun: hasDryRun });
+    streams.stdout.write(stringifyCliJson({ ok: true, mode: 'resume_wait', wait_reason: waitReason, dry_run: hasDryRun, reservoir_ids: ids }) + '\n');
+    return 0;
+  }
   if (values.recheck !== undefined) {
     if (values.input || values.output || hasIncludeShown || hasPendingPool || values.limit !== undefined) {
       throw new Phase2CliError('--recheck 是单款重查，不能同时导入、导出或拉取新卡。');
@@ -501,13 +509,20 @@ export async function runDailyWorkflowBatchCommand({
       { store, dbPath, testHooks, assertLiveBudgetPath: helpers.assertLiveBudgetPath }, openaiHooks =>
       assembleAndCommitLiveBatch({ store, dbPath, profile, specBaseDir: dirname(inputPath), singleProduct: command !== 'daily-batch',
       rescan, dispatchBatchId: values['batch-id'], serviceTier: values['service-tier'] ?? 'default',
+      ownerRescanGate4: rescan && !values.offline && !hasDryRun
+        ? { enabled: true, ...(values['codex-bin'] && { codexBin: values['codex-bin'] }) } : null,
       providers: testHooks?.selectionProviders, openaiHooks,
       spec: sourceBatch, asOfDate, batchId: values['batch-id'] ?? spec.batch_id, reportDir: requestedReportDir,
       receiptStoreDir: values['receipt-store-dir'] ? resolve(values['receipt-store-dir'])
         : spec.receipt_store_dir ? resolve(dirname(inputPath), spec.receipt_store_dir)
         : testHooks?.codexReceiptDir ?? testHooks?.receiptStoreDir, testHooks, enrichBatchFn: enrichBatchAndResultFromStore }));
-    const outIngest = { ok: true, command, mode: 'ingested_and_scored', candidate_id: assembled.batch.candidates[0]?.id,
-      ...(command !== 'daily-batch' ? { step5: assembled.batch.candidates[0].step5_research } : {}),
+    const first = assembled.batch.candidates[0];
+    const outIngest = { ok: true, command, mode: 'ingested_and_scored', candidate_id: first?.id,
+      ...(command !== 'daily-batch' ? { step5: first.step5_research } : {}),
+      ...(rescan && first.step5_research.owner_requested && { gate4: {
+        status: first.evidence_review?.validated_envelope ? 'complete' : first.step5_research.missing_tasks.length ? 'waiting_for_step5' : 'pending',
+        review_id: first.evidence_review?.review_id ?? null,
+      } }),
       result_sha256: assembled.result_sha256, html_sha256: assembled.html_sha256, summary: assembled.scored.summary,
       evaluations_recorded: assembled.scored.candidates.reduce((sum, card) => sum + (card.operating_periods?.length || 1), 0),
       ...(requestedReportDir ? { exported: { report_dir: sanitizeCliDisplayPath(requestedReportDir), result_sha256: assembled.result_sha256, html_sha256: assembled.html_sha256 } } : {}) };

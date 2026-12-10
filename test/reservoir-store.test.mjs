@@ -425,6 +425,26 @@ test('the owner folder reads confirmed decisions live and consumes no claim or n
   assert.deepEqual(store.reservoir.listDeepResearchFolder().map(r => r.form_id), ['syn-sample_check']);
 });
 
+test('only the requested waiting reason resumes and owner holds, drops and deferred duplicates stay parked', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  const rows = new Map();
+  for (const [id, reason, decision] of [['ready', 'wait_second_factory'], ['gallery', 'wait_1688_gallery'],
+    ['held', 'wait_second_factory', 'hold'], ['dropped', 'wait_second_factory', 'drop'], ['duplicate', 'owner_deferred_duplicate']]) {
+    const { form } = store.upsertCandidateForm(formInput(id));
+    const row = store.reservoir.upsertReservoirItem(lead(id, { form_id: id, target_spec_version: form.spec_version }));
+    rows.set(id, row.reservoir_id);
+    store.db.prepare("UPDATE reservoir_items SET status='parked_pending_pool', scratch_reason_code=? WHERE reservoir_id=?").run(reason, row.reservoir_id);
+    if (decision) store.upsertCalibrationTracking({ form_id: id, system_verdict: 'pending_evidence', owner_decision: decision,
+      owner_decision_source: 'owner_confirmed' });
+  }
+  const filter = { waitReason: 'wait_second_factory' };
+  assert.deepEqual(store.reservoir.resumeWaiting({ ...filter, dryRun: true }), [rows.get('ready')]);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM reservoir_items WHERE status='parked_pending_pool'").get().n, 5);
+  assert.deepEqual(store.reservoir.resumeWaiting(filter), [rows.get('ready')]);
+  assert.deepEqual(store.db.prepare("SELECT form_id FROM reservoir_items WHERE status='queued'").all().map(row => row.form_id), ['ready']);
+});
+
 test('a verified report stamps the whole delivered set only after all three bytestrings and receipt bindings match', t => {
   const store = openSelectionStore();
   t.after(() => store.close());

@@ -35,12 +35,12 @@ function originalFile(result, directory) {
   return relative(result.artifact_base_dir, file);
 }
 
-export function createForegroundProviders({ store, journal, providers, openaiHooks, serviceTier, receiptStoreDir, specBaseDir }) {
+export function createForegroundProviders({ store, journal, providers, openaiHooks, serviceTier, receiptStoreDir, specBaseDir, runModel = work => work() }) {
   const workflow = openaiHooks?.workflow ?? {};
   const options = { ...workflow.requestOptions, serviceTier: serviceTier ?? 'default' };
   const directory = resolve(receiptStoreDir ?? '.local/receipts', 'selection-providers');
   const account = providers.accountScope ?? 'selection';
-  const dispatch = async (task, input, context, images = []) => {
+  const dispatch = (task, input, context, images = []) => runModel(async () => {
     context.beforeDispatch?.();
     const policy = { ...workflow.policy, cacheOnly: workflow.enabled !== true, selectionBatchId: journal.batchId,
       selectionReservoirId: context.reservoirId, selectionTask: task };
@@ -56,10 +56,11 @@ export function createForegroundProviders({ store, journal, providers, openaiHoo
       await runOptionalTerraWorkflowTask(task, input, { ...workflow, enabled: true, policy, requestOptions: options });
     if (receipt.attempt_id) context.recordAttempt?.(receipt.attempt_id);
     if (!(receipt.status === 'ready' || receipt.valid || (task === 'luna-triage' && receipt.triage && receipt.content_status === 'refused'))) {
+      if (receipt.error_code === 'MONTHLY_BUDGET_EXCEEDED') throw Object.assign(new Error(receipt.reason), { code: receipt.error_code });
       pending(task + ' · ' + (receipt.reason ?? receipt.status));
     }
     return { ...packet(input, receipt, options, images), account_scope: policy.accountScope ?? workflow.client.defaultAccountScope };
-  };
+  }, { claim: context.claim, stepId: context.action ?? context.step ?? task, waveId: context.waveId ?? null });
   const lookup = async (context, provider, tool, params) => {
     context.beforeDispatch?.();
     const result = await context.lookup({ account_scope: account, provider, tool_name: tool, params,
@@ -227,6 +228,19 @@ export function createForegroundProviders({ store, journal, providers, openaiHoo
     if (action === 'inspect_factory_images') {
       return inspectQuote(entry.quotes_1688?.find(quote => quote.vision_input && !quote.vision_receipt));
     }
+    if (action === 'factory_1688_views') {
+      const { offer_id } = context.quote;
+      return (await lookup(context, '1688_browser', 'inspect_factory_offer', { offer_id, action, target_spec: target })).body;
+    }
+    if (action === 'total_rating_count') {
+      const files = [];
+      for (const member of context.candidate.newcomer_cohort.members) {
+        if (member.status !== 'qualified' || member.ratings?.value != null) continue;
+        const found = await lookup(context, 'sellersprite', 'asin_detail', { asin: member.asin, marketplace: 'US' });
+        files.push(originalFile(found, directory));
+      }
+      return { raw_receipt_files: files };
+    }
     if (action === 'sp_api_finalist') {
       const ref = context.candidate?.screening?.reference_price_usd;
       const asin = ref?.target_variant_asin ?? form.target_child_asin;
@@ -245,15 +259,19 @@ export function createForegroundProviders({ store, journal, providers, openaiHoo
       const calibration = { asin, price_usd: ref.value };
       const files = [];
       for (const [field, endpoint, parameters] of operations) {
+        let observation;
         try {
-          const observation = await lookup(context, 'sp_api', 'sp_api_read_only', { endpoint, parameters });
-          files.push(originalFile(observation, directory));
-          calibration[field] = observation.payload;
+          observation = await lookup(context, 'sp_api', 'sp_api_read_only', { endpoint, parameters });
         } catch (error) {
-          if (error.code !== 'PENDING_EVIDENCE') throw error;
+          if (error.wait_reason || ['MONTHLY_BUDGET_EXCEEDED', 'SELECTION_DISPATCH_FROZEN', 'BATCH_TAKEN_OVER',
+            'SP_API_UNAVAILABLE_PAUSED', 'CAPTCHA_PAUSED', 'LOGIN_EXPIRED_PAUSED'].includes(error.code)) throw error;
+          const connected = (providers.providerLookup || providers.callTool) && (providers.supports?.('sp_api', 'sp_api_read_only') ?? true);
+          if (!connected) throw Object.assign(error, { wait_reason: 'wait_sp_api' });
           throw Object.assign(new Error('终审缺同款只读 SP-API 原件 · ' + endpoint + ' · ' + error.message),
             { code: 'SP_API_UNAVAILABLE_PAUSED', surface_id: 'sp_api' });
         }
+        files.push(originalFile(observation, directory));
+        calibration[field] = observation.payload;
       }
       return { raw_receipt_files: files, sp_api_calibration_inputs: calibration };
     }

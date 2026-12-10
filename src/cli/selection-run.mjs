@@ -7,6 +7,7 @@ const actionNames = {
   investigate: '定型并绑定主买词', main_entry: '核主买词', pagination: '核搜索停页',
   visual_peers: '核同规格同行', price_band: '核价格带', first_factory: '核第一家工厂',
   next_complete_factory: '续核下一家齐套工厂', sp_api_finalist: '补只读 SP-API 校准',
+  total_rating_count: '补同行总评数', factory_1688_views: '补原 1688 报价的详情图',
   reframe_image: '重框目标变体图片', supplement_keyword: '补查一个品类词', inspect_factories: '核源头工厂',
   pending_evidence: '补本次实查原件',
   Step5: '续办缺失的 Step 5 回执', Gate4: '完成本卡 Astra 终审', adjudicate: '据现有事实裁决', sealed: '已封存',
@@ -59,8 +60,9 @@ export function selectionRunStatus(store, batchId, accountScope, { discoveryRada
       WHERE w.batch_id=?`).get(run.batch_id).n;
     if (gate0SkippedCount > 0) board.dispositions.gate0_channel_skipped = gate0SkippedCount;
     const rows = db.prepare(`SELECT r.reservoir_id,r.form_id,r.target_spec_version AS spec_version,r.inspected_spec_sha256 AS spec_sha256,
-      r.card_as_of_date,c.next_action FROM reservoir_items r LEFT JOIN selection_run_cards c ON c.batch_id=r.claim_batch_id AND c.reservoir_id=r.reservoir_id
-      WHERE r.claim_batch_id=? AND r.status IN ('investigating','paused_external') ORDER BY claim_sequence`).all(run.batch_id);
+      r.card_as_of_date,c.next_action,r.scratch_reason_code AS wait_reason FROM reservoir_items r LEFT JOIN selection_run_cards c ON c.batch_id=r.claim_batch_id AND c.reservoir_id=r.reservoir_id
+      WHERE r.claim_batch_id=? AND (r.status IN ('investigating','paused_external') OR
+        (r.status='parked_pending_pool' AND c.decision_json IS NULL AND r.scratch_reason_code GLOB 'wait_*')) ORDER BY claim_sequence`).all(run.batch_id);
     const remote = store._hasTable('openai_request_ledger')
       ? "SELECT attempt_id,provider_response_id FROM openai_request_ledger WHERE status IN ('in_progress','pending_recovery')"
       : 'SELECT NULL AS attempt_id,NULL AS provider_response_id WHERE 0';
@@ -185,6 +187,7 @@ export async function executeSelectionRun(command, values, { store, dbPath, defa
       maxWaves: values['max-waves'] == null ? undefined : Number(values['max-waves']),
       apiConcurrency: values['api-concurrency'] == null ? undefined : Number(values['api-concurrency']),
       step5Concurrency: values['step5-concurrency'] == null ? undefined : Number(values['step5-concurrency']),
+      gate4Concurrency: values['gate4-concurrency'] == null ? undefined : Number(values['gate4-concurrency']),
       serviceTier: values['service-tier'], resumeSurface: values['resume-surface'], enrichBatchFn,
       providers: { accountScope: values['account-scope'], ...connectors, ...testHooks?.selectionProviders }, openaiHooks: hooks, testHooks,
       receiptStoreDir: receiptDirectory(values, manifest, inputPath, testHooks) }));

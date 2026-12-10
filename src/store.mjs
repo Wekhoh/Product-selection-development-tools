@@ -887,14 +887,12 @@ export function activeSelectionClaim(store, { form_id, spec_version, spec_sha256
 
 export function assertBatchDispatchOpen(store, batchId) {
   if (batchId != null) {
-    const run = store.db.prepare(`SELECT dispatch_frozen, delivery_json, target,
-      (SELECT COUNT(*) FROM selection_run_cards WHERE batch_id=r.batch_id AND gate4_delivered=1) AS approved
-      FROM selection_runs r WHERE batch_id=?`).get(batchId);
+    const run = store.db.prepare("SELECT status,dispatch_frozen,delivery_json,json_extract(checkpoint_json,'$.code') AS pause_code FROM selection_runs WHERE batch_id=?").get(batchId);
     if (!run || run.dispatch_frozen || run.delivery_json) {
       throw Object.assign(new Error('本批次已停止新请求。'), { code: 'SELECTION_DISPATCH_FROZEN' });
     }
-    if (run.approved >= run.target) {
-      throw Object.assign(new Error('本批次已达到终审交付目标。'), { code: 'SELECTION_TARGET_REACHED' });
+    if (run.status === 'paused' && run.pause_code === 'MONTHLY_BUDGET_EXCEEDED') {
+      throw Object.assign(new Error('本批次已因月预算触顶暂停。'), { code: run.pause_code });
     }
   }
   const pause = store.reservoir.getActivePause();
@@ -906,6 +904,7 @@ export function assertBatchDispatchOpen(store, batchId) {
 }
 
 export class SelectionStore {
+  #providerReads = new Map();
   /**
    * reconcileOnOpen defaults to false so secondary writable helpers cannot hijack active
    * in-flight requests. Only an authoritative controller taking ownership after a crash
@@ -1955,8 +1954,26 @@ export class SelectionStore {
       });
     }
     const reservation = this.reserveRequestAttempt(prov === 'sp_api' ? spApiObservationSpec(spec) : spec);
-    if (!reservation.allowed) return reuseReservedProviderLookup(this, reservation, spec.artifact_base_dir);
+    if (!reservation.allowed) {
+      const pending = this.#providerReads.get(reservation.logical_request_key);
+      if (spec.join_in_flight && pending && reservation.blocking_attempt_id === pending.attemptId) {
+        const original = await pending.work;
+        return this.completedProviderLookup(spec) ?? original;
+      }
+      return reuseReservedProviderLookup(this, reservation, spec.artifact_base_dir);
+    }
+    const work = this.#executeReservation(reservation, spec, prov, executor);
+    if (!spec.join_in_flight) return work;
+    const key = reservation.logical_request_key;
+    this.#providerReads.set(key, { attemptId: reservation.attempt_id, work });
+    try {
+      return await work;
+    } finally {
+      this.#providerReads.delete(key);
+    }
+  }
 
+  async #executeReservation(reservation, spec, prov, executor) {
     const attemptId = reservation.attempt_id;
     this.markAttemptInFlight(attemptId);
     try {

@@ -185,6 +185,8 @@ test('wave plans bind every query and channel to an admitted receipt row', () =>
   const parse = (row, source = seed) => parseWorkflowTaskResult('discovery-wave-planner',
     { contract: 'DiscoveryWavePlanner', plans: [row] }, { ...input, sources: [source] });
   const request = buildWorkflowTaskRequest('discovery-wave-planner', input);
+  const filtered = parse({ ...plan, target_form_role: 'flagship_host_exclude' });
+  assert.deepEqual(filtered, { contract: 'DiscoveryWavePlanner', wave_id: input.wave_id, plans: [], wave_filtered_empty: true });
   assert.equal(request.model, 'gpt-6.1-terra');
   assert.equal(request.reasoning.effort, 'xhigh');
   assert.equal(request.max_output_tokens, 65536);

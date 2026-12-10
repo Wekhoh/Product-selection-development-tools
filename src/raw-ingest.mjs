@@ -2131,7 +2131,7 @@ export function ingestTrialSpecification(spec, profile, {
   };
 
   const builtCandidates = rawCandidateEntries.map((entry, idx) => {
-    const cand = structuredClone(entry.candidate ?? entry);
+    let cand = structuredClone(entry.candidate ?? entry);
     if (!nonemptyStr(cand?.id)) throw new TypeError(`Candidate #${idx + 1} requires a nonempty id.`);
     const storedConstraints = dbFormConstraintsById.get(cand.id) ?? null;
     const savedProof = selectionById?.get(cand.id);
@@ -2432,7 +2432,7 @@ export function ingestTrialSpecification(spec, profile, {
       proof.pricing ??= deriveSelectionPricing(proof.listings, entryCandPayloads, entryAsOfDate, entryKeepaByAsin, proof.marketObservationResult);
       if (proof.marketObservationResult) cand.market_observation = proof.marketObservationResult;
       if (proof.pricing.band) cand.price_band_analysis = proof.pricing.band;
-      deriveSelectionReference(cand, proof, entry.form?.target_child_asin ?? entry.sp_api_calibration_inputs?.asin);
+      deriveSelectionReference(cand, proof, proof.target_child_asin);
     } else if (Array.isArray(entry.peer_listings) && entry.peer_listings.length > 0) {
       const mergedPeers = mergeKeepaPayloadsIntoPeerListings(entry.peer_listings, entryCandPayloads, {
         as_of_date: entryAsOfDate,
@@ -2755,7 +2755,7 @@ export function ingestTrialSpecification(spec, profile, {
         const period = cand.economics.scenarios ? cand.economics : cand.economics.operating_periods[0];
         period.scenarios.push(...proof.pendingBuilders);
       }
-      finalizeSelectionEvidence(cand, proof, { band: cand.price_band_analysis, quotes: dbConstraints?.usableQuotes ?? [],
+      cand = finalizeSelectionEvidence(cand, proof, { band: cand.price_band_analysis, quotes: dbConstraints?.usableQuotes ?? [],
         keepaByAsin: entryKeepaByAsin, hasReturnReceipt: expectedReturn !== null });
     }
 

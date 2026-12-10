@@ -10,7 +10,8 @@ import { applyCardReview, createSelectionExecutors, readCardStep5Receipts } from
 import { openSelectionStore } from '../src/store.mjs';
 import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
-import { completedInvestigation, day, deepReceipts, investigation, storeLead, synthesisOutput, taskLine } from './helpers/card-receipts.mjs';
+import { completedInvestigation, day, deepReceipts, investigation, reviewed, storeLead, synthesisOutput, taskLine } from './helpers/card-receipts.mjs';
+import { buildCardReviewPacket } from '../src/card-review-packet.mjs';
 import { configureTestBudget, makeActivatedTestBudgetDb, runCliMem, makePeerPngDataUri, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url)));
@@ -349,6 +350,46 @@ test('a saved active public grant remains due after rights prescreen returned no
     });
     await executeTasks({ ...args, candidate });
     assert.deepEqual(args.reassess().candidate.step5_research.missing_tasks, []);
+  });
+});
+
+test('Step 5 fetches the missing side view from the verified offer and Gate-4 receives the new photograph', async () => {
+  await withCard(async ({ store, dir, args, originals }) => {
+    const patent = 'USD123456S1';
+    const grant = { canonical_id: patent, legal_status_hint: 'active', patent_url: 'https://patents.google.com/patent/' + patent + '/en' };
+    const { form_id, spec_version, spec_sha256 } = args.form;
+    args.entry.selection_evidence.public_design_patents = [{ input: { form_id, spec_version, spec_sha256 },
+      receipt: grant, receipt_sha256: sha256Hex(canonicalJson(grant)) }];
+    args.entry.step5_receipts = originals;
+    const side = makePeerPngDataUri(88);
+    const sideHash = sha256Hex(Buffer.from(side.split(',')[1], 'base64'));
+    const stages = [];
+    storeLead(store, form_id);
+    const run = await runSelectionAgentLoop({ store, profile, specBaseDir: dir, asOfDate: day, receiptStoreDir: dir,
+      reportDir: join(dir, 'report'), batchId: 'gallery', limit: 1, maxWaves: 0, testHooks: { allowTestDoubleReceipt: true },
+      providers: { investigate: () => args.entry, fetchFactoryViews({ offer_id, quote }) {
+        assert.equal(offer_id, args.entry.quotes_1688[0].offer_id);
+        assert.equal(quote.offer_id, offer_id);
+        stages.push('gallery');
+        return { offer_id, factory_1688_images: [side] };
+      }, fetchPatentDrawings: () => ({ ...grant, drawing_set_complete: true, data_uris: [image],
+        figure_sha256s: [sha256Hex(Buffer.from(TINY_PNG_B64, 'base64'))] }),
+      workflowTask({ task, input }) {
+        assert.equal(task, 'patent-visual-compare');
+        assert.ok(input.factory_1688_images.includes(side));
+        stages.push(task);
+        return taskLine(task, input, { schema_version: 1, contract: 'DesignPatentVisualComparator', form_id,
+          patent_id: patent, verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false, view_gaps: [],
+          solid_line_claimed_features_zh: '实线保护转轴。', visual_similarities_zh: [], visual_differences_zh: ['侧面无转轴。'],
+          actionable_conclusion_zh: '已核对侧面结构。', disclaimer_zh: '仅作初筛。' });
+      }, async review({ form, candidate, entry }) {
+        const audit = buildCardReviewPacket({ form, candidate, entry, store, specBaseDir: dir, receiptDir: dir });
+        assert.ok(audit.packet.attachment_sha256s.includes(sideHash), 'Gate-4 must see the same side view');
+        stages.push('Gate4');
+        return reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate });
+      } } });
+    assert.deepEqual(stages, ['gallery', 'patent-visual-compare', 'Gate4'], JSON.stringify(run.checkpoint));
+    assert.equal(run.selection_ledger.delivered, 1);
   });
 });
 

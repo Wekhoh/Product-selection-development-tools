@@ -12,7 +12,8 @@ import { specificationSha256 } from '../src/candidate-specification.mjs';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { scoreCandidate } from '../src/scoring.mjs';
 import { buildCardReviewPacket } from '../src/card-review-packet.mjs';
-import { deepReceipts, investigation, reviewed, taskLine } from './helpers/card-receipts.mjs';
+import { deepReceipts, investigation, reviewed, storeLead, taskLine } from './helpers/card-receipts.mjs';
+import { runSelectionAgentLoop } from '../src/selection-agent-loop.mjs';
 import { runCliMem, SYNTHETIC_QUOTE_IMAGE, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
 import { extractItemCategoryRoot } from '../src/adapters/sellersprite.mjs';
@@ -228,6 +229,28 @@ function marketObservationCard(store, dir) {
   }
   return { entry, asin, spot, high, median, judge, prepare, setPrices };
 }
+
+test('dated price changes trigger the market judge on an imported investigation before sourcing continues', async () => {
+  await withTempDirAsync('market-watch-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const { entry, judge, asin } = marketObservationCard(store, dir);
+      const form = store.getCandidateForm(entry.form.form_id);
+      entry.step5_receipts = deepReceipts(form);
+      storeLead(store, form.form_id);
+      const calls = [];
+      await runSelectionAgentLoop({ store, profile: fixtureProfile, specBaseDir: dir, asOfDate: entry.as_of_date,
+        reportDir: join(dir, 'report'), receiptStoreDir: dir, batchId: 'watch', limit: 1, maxWaves: 0,
+        providers: { investigate: () => entry, workflowTask({ task, input }) {
+          calls.push(task);
+          assert.equal(task, 'market-observation');
+          assert.ok(input.peers.some(peer => peer.asin === asin));
+          return judge();
+        } } });
+      assert.deepEqual(calls, ['market-observation']);
+    } finally { store.close(); }
+  });
+});
 
 test('verified MarketObservationJudge admits a multi-run peer at its dated median and preserves the observed checkout', async () => {
   await withTempDirAsync('market-observation-pricing-', async dir => {

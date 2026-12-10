@@ -207,7 +207,7 @@ export function deepReceipts(form) {
   };
 }
 
-export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6.2-astra', stderr = '', findingKind = 'none', imagePaths = [], candidate, entry, otherFinding } = {}) {
+export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6.2-astra', stderr = '', findingKind = 'none', imagePaths = [], candidate, entry, otherFinding, gaps = [], reviewId } = {}) {
   if (entry) {
     const preview = openSelectionStore(':memory:');
     try {
@@ -216,7 +216,7 @@ export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6
         spec: { as_of_date: day, candidates: [source] } }).boundBatch.candidates[0];
     } finally { preview.close(); }
   }
-  const id = 'audit-' + form.form_id + '-' + subject;
+  const id = reviewId ?? 'audit-' + form.form_id + '-' + subject;
   const packet = {
     schema_version: 'evidence-review-draft-v1',
     review_id: id,
@@ -293,7 +293,7 @@ export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6
               explanation: 'Compared both kits',
             },
           ],
-          gaps: [],
+          gaps,
           contradictions: [],
           conclusion: 'Recorded the comparison.',
         }),

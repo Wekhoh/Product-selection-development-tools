@@ -320,12 +320,17 @@ export function buildRunLedger(journal, processed, target) {
       .filter(row => row.score.effective_disposition === 'packaging_redesign_shortlist')
       .map(row => row.form.form_id),
   );
+  const waiting = journal.store.db.prepare(`SELECT r.reservoir_id,r.form_id,r.scratch_reason_code AS wait_reason,c.next_action
+    FROM reservoir_items r JOIN selection_run_cards c ON c.reservoir_id=r.reservoir_id AND c.batch_id=r.claim_batch_id
+    WHERE r.claim_batch_id=? AND r.status='parked_pending_pool' AND r.scratch_reason_code GLOB 'wait_*'
+    ORDER BY r.claim_sequence`).all(journal.batchId ?? null);
   return {
     target,
     delivered: passed.length,
     new_delivered: fresh,
     stock_delivered: passed.length - fresh,
     inspected: records.length,
+    waiting_cards: waiting,
     ...poolBalance(journal.store),
     ...decisions(records, waves, rescued),
     waves,
