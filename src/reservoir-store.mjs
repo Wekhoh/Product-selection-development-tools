@@ -4,12 +4,14 @@ import { resolve } from 'node:path';
 import { assertNoRawPii, assertNonemptyString, containsRawEmail, containsSecretToken, redactRawEmails } from './contracts.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { reservoirPhysicalIdentity, sameSpecification } from './candidate-specification.mjs';
-import { PROMOTION_TRACKS } from './discovery-channels.mjs';
+import { DISCOVERY_CHANNELS, PROMOTION_TRACKS } from './discovery-channels.mjs';
+import { cosineSimilarity, storedVector } from './openai/embeddings.mjs';
 import { toUsSiteCalendarDate, validEvidenceDate } from './observations.mjs';
 import { assertPlainObject, canonicalJson, nonemptyStr, sha256Hex } from './utils/objects.mjs';
+import { readCardArtifact } from './selection-artifacts.mjs';
+import { selectionWaitReason } from './selection-holds.mjs';
 
 const TERMINAL = new Set(['gate1a_rejected', 'gate1b_rejected', 'excluded', 'deferred', 'private_mold_reserved']);
-const DRILL_FORM_IDS = new Set(['squirrel-basic', 'diamond-card', 'breeze-diamond-molds']);
 const READY = new Set(['discovered', 'gate1a_passed', 'gate1b_passed', 'gate1b_queued']);
 const DECIDED = new Set(['keep', 'drop', 'sample_check', 'hold']);
 const OWNER_FOLDER = "owner_decision_source = 'owner_confirmed' AND owner_decision IN ('keep','sample_check')";
@@ -26,11 +28,6 @@ const PRODUCT_BANS = `decisions AS (
 ), ban_codes(code) AS (VALUES ${BAN_CODES.map(code => "('" + code + "')").join(', ')}),
 product_bans(form_id, code) AS (
   SELECT form_id, scratch_reason_code FROM reservoir_items WHERE scratch_scope = 'product_permanent'
-  UNION ALL SELECT form_id, 'strong_date_dependency' FROM evaluations
-    WHERE profile_revision >= 59 AND queue_bucket = 'deferred' AND json_valid(qualification_json) AND json_valid(receipt_json)
-      AND qualification_json ->> '$.mode' = 'none'
-      AND receipt_json -> '$.strong_date_dependency' IS NULL
-      AND EXISTS (SELECT 1 FROM json_each(qualification_json, '$.reasons') WHERE value = 'Initial screening status is deferred.')
   UNION ALL SELECT form_id, code FROM decisions CROSS JOIN ban_codes WHERE json_valid(evidence) AND (
     code IN (evidence ->> '$.reason_code', evidence ->> '$.reason', evidence ->> '$.mode')
     OR json_type(evidence, '$.' || code) = 'true'
@@ -43,7 +40,10 @@ product_bans(form_id, code) AS (
         AND json_type(evidence, '$.screening.strong_date_dependency.supported') IS NOT 'false'
         AND json_type(evidence, '$.screening.strong_date_dependency.material_conflict') IS NOT 'true')
       OR EXISTS (SELECT 1 FROM json_each(evidence, '$.screening.conditions')
-        WHERE value ->> '$.id' = code AND value ->> '$.status' = 'defer')
+        WHERE value ->> '$.id' = code AND value ->> '$.status' = 'defer'
+          AND json_type(value, '$.input.value') = 'true'
+          AND json_type(value, '$.input.supported') IS NOT 'false'
+          AND json_type(value, '$.input.material_conflict') IS NOT 'true')
     ))
   )
 )`;
@@ -127,7 +127,8 @@ function comparePriority(a, b) {
 
 export const RESERVOIR_ADDITIVE_COLUMNS = {
   discovery_waves: { batch_id: 'TEXT' },
-  reservoir_items: { claim_batch_id: 'TEXT', origin_reservoir_id: 'TEXT', card_as_of_date: 'TEXT' },
+  reservoir_items: { claim_batch_id: 'TEXT', origin_reservoir_id: 'TEXT', card_as_of_date: 'TEXT',
+    embedding: 'BLOB', embedding_model: 'TEXT', curator_hints_json: "TEXT NOT NULL DEFAULT '{}'" },
   selection_runs: {
     batch_started_at: 'TEXT', batch_completed_at: 'TEXT', context_json: 'TEXT', worker_token: 'TEXT',
     dispatch_frozen: 'INTEGER NOT NULL DEFAULT 0',
@@ -297,8 +298,63 @@ export class ReservoirStore {
       .run(Number(resetStatus), Number(banned), previous.form_id);
   }
 
-  // Each input is one observed lead. The curator supplies the semantic key and the
-  // physical attributes. Only color is excluded from the physical comparison.
+  discoveryContext() {
+    const db = this.store.db;
+    // Read-only status also supports sealed catalogs created before embeddings were stored.
+    const columns = db.prepare('PRAGMA table_info(reservoir_items)').all().map(row => row.name);
+    const vectorsProjection = columns.includes('embedding') ? ',embedding_model,embedding' : '';
+    const rows = columns.length ? db.prepare(`SELECT synonym_cluster_key,canonical_label,form_id,physical_spec_json,
+      source_channels_json,merge_provenance_json${vectorsProjection} FROM reservoir_items ORDER BY synonym_cluster_key`).all() : [];
+    const catalog = rows.map(row => ({ synonym_cluster_key: row.synonym_cluster_key, canonical_label: row.canonical_label,
+      form_id: row.form_id, physical_spec: JSON.parse(row.physical_spec_json), channels: JSON.parse(row.source_channels_json) }));
+    const vectors = rows.map(row => storedVector(row.embedding));
+    const physicalGroups = Map.groupBy(rows.filter(row => row.physical_spec_json !== '{}'), row => row.physical_spec_json);
+    const clusters = rows.map((row, i) => ({ cluster: row.synonym_cluster_key,
+      lead_count: JSON.parse(row.merge_provenance_json).length, channels: catalog[i].channels,
+      same_physical_spec_clusters: physicalGroups.get(row.physical_spec_json)?.length ?? null, nearest_semantic_cluster: null }));
+    for (let i = 0; i < rows.length; i++) {
+      if (!vectors[i]) continue;
+      for (let j = i + 1; j < rows.length; j++) {
+        if (!vectors[j] || rows[i].embedding_model !== rows[j].embedding_model) continue;
+        const cosine = cosineSimilarity(vectors[i], vectors[j]);
+        if (cosine == null) continue;
+        for (const [from, to] of [[i, j], [j, i]]) {
+          if (cosine > (clusters[from].nearest_semantic_cluster?.cosine ?? -Infinity)) {
+            clusters[from].nearest_semantic_cluster = { cluster: clusters[to].cluster, cosine };
+          }
+        }
+      }
+    }
+    // The most recent wave that actually observed each channel supplies its yield window.
+    const recent = this.store._hasTable('selection_wave_artifacts') && this.store._hasTable('discovery_waves') ? db.prepare(`WITH observed AS (
+      SELECT w.wave_id, w.rowid AS wave_order, a.rowid AS artifact_id,
+        p.value->>'channel_id' AS channel, p.value->>'query' AS query
+      FROM discovery_waves w JOIN json_each(w.planned_queries_json) p
+      JOIN selection_wave_artifacts a ON a.wave_id=w.wave_id AND a.step='channel_intake'
+        AND a.subject=COALESCE(p.value->>'plan_key', p.value->>'source_id')
+      WHERE json_extract(a.artifact_json,'$.status')='verified'
+    ), ranked AS (SELECT *, MAX(wave_order) OVER (PARTITION BY channel) AS latest FROM observed)
+    SELECT r.channel, r.wave_id, r.query, COUNT(lead.key) AS observed_rows,
+      SUM(CASE WHEN lead.value->>'source_channel'=r.channel THEN 1 ELSE 0 END) AS hits
+    FROM ranked r JOIN selection_wave_artifacts a ON a.rowid=r.artifact_id
+    LEFT JOIN json_each(a.artifact_json, '$.facts.leads') lead ON true
+    WHERE r.wave_order=r.latest GROUP BY r.artifact_id ORDER BY r.artifact_id`).all() : [];
+    const yields = new Map();
+    for (const row of recent) {
+      const observations = yields.get(row.channel) ?? { wave_id: row.wave_id, queries: [] };
+      observations.queries.push({ query: row.query, hits: row.hits, observed_rows: row.observed_rows });
+      yields.set(row.channel, observations);
+    }
+    const channels = Object.values(DISCOVERY_CHANNELS).filter(c => c.direction && c.active !== false);
+    const channelYield = channels.map(channel => {
+      const recent = yields.get(channel.channel_id);
+      const queries = recent?.queries ?? [];
+      return { direction: channel.direction, channel_id: channel.channel_id, wave_id: recent?.wave_id ?? null,
+        queries, hit_rate: queries.length ? queries.filter(q => q.hits > 0).length / queries.length : null, unexplored: !recent };
+    });
+    return { existing_reservoir_catalog: catalog, reservoir_crowding_summary: clusters, channel_yield_summary: channelYield };
+  }
+
   upsertReservoirItem(input) {
     assertPlainObject(input, 'reservoir lead');
     assertNoRawPii(input, 'reservoir lead');
@@ -336,30 +392,39 @@ export class ReservoirStore {
       const provenance = JSON.parse(old?.merge_provenance_json ?? '[]');
       const channels = JSON.parse(old?.source_channels_json ?? '[]');
       const corroborates = !provenance.some(p => p.wave_id === hit.wave_id && p.source_channel === hit.source_channel);
-      if (!channels.includes(hit.source_channel)) channels.push(hit.source_channel);
+      for (const channel of [hit.source_channel, ...(input.evidence_links ?? []).filter(link => link.link_role === 'corroboration').map(link => link.source_channel)]) {
+        if (!channels.includes(channel)) channels.push(channel);
+      }
       const duplicate = provenance.some(p => p.wave_id === hit.wave_id && p.source_channel === hit.source_channel && p.lead_id === hit.lead_id);
-      if (!duplicate) provenance.push(hit);
+      if (!duplicate) provenance.push({ ...hit, link_role: input.link_role ?? (provenance.length ? 'corroboration' : 'primary_discovery'),
+        ...(input.evidence_links?.length ? { evidence_links: input.evidence_links } : {}) });
+      const hints = { ...JSON.parse(old?.curator_hints_json ?? '{}') };
+      for (const field of ['contains_wood_or_bamboo', 'contains_magnet', 'fba_rate_card_family', 'search_term_hints', 'buyer_task', 'saleable_components']) {
+        if (Array.isArray(input[field])) {
+          hints[field] = [...new Set([...(hints[field] ?? []), ...input[field]])];
+        } else if (input[field] != null && !(input[field] === 'unknown' && hints[field] != null)) hints[field] = input[field];
+      }
       const track = [old?.promotion_track, input.promotion_track].includes(STEADY) ? STEADY
         : channels.length > 1 ? 'track_a_resonance' : input.promotion_track ?? old?.promotion_track ?? null;
       const now = this.store._now();
       return db.prepare(`INSERT INTO reservoir_items(reservoir_id, synonym_cluster_key, canonical_label, primary_direction,
         physical_spec_json, merge_provenance_json, source_channels_json, corroboration_count, promotion_track,
-        form_id, target_spec_version, potential_rank, potential_rationale_zh, ranker_attempt_id, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+        form_id, target_spec_version, potential_rank, potential_rationale_zh, ranker_attempt_id, status, created_at, updated_at,curator_hints_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
         ON CONFLICT(synonym_cluster_key) DO UPDATE SET merge_provenance_json = excluded.merge_provenance_json,
           source_channels_json = excluded.source_channels_json, corroboration_count = excluded.corroboration_count,
           physical_spec_json = CASE WHEN physical_spec_json = '{}' THEN excluded.physical_spec_json ELSE physical_spec_json END,
           promotion_track = excluded.promotion_track, form_id = excluded.form_id, target_spec_version = excluded.target_spec_version,
           potential_rank = excluded.potential_rank, potential_rationale_zh = excluded.potential_rationale_zh,
-          ranker_attempt_id = excluded.ranker_attempt_id, updated_at = excluded.updated_at RETURNING *`)
+          ranker_attempt_id = excluded.ranker_attempt_id, updated_at = excluded.updated_at,curator_hints_json=excluded.curator_hints_json RETURNING *`)
         .get(old?.reservoir_id ?? randomUUID(), key, label, input.primary_direction, identity,
           canonicalJson(provenance), canonicalJson(channels), (old?.corroboration_count ?? 0) + Number(corroborates),
           track, formId, targetVersion, input.potential_rank ?? old?.potential_rank ?? null,
-          input.potential_rationale_zh ?? old?.potential_rationale_zh ?? null, input.ranker_attempt_id ?? old?.ranker_attempt_id ?? null, now, now);
+          input.potential_rationale_zh ?? old?.potential_rationale_zh ?? null, input.ranker_attempt_id ?? old?.ranker_attempt_id ?? null, now, now, canonicalJson(hints));
     });
   }
 
-  claimNextReservoirItem(batchId = null) {
+  claimNextReservoirItem(batchId = null, readyOrder = []) {
     const db = this.store.db;
     return this.store.runInTransaction(() => {
       if (this.getActivePause()) return null;
@@ -367,7 +432,10 @@ export class ReservoirStore {
         (SELECT COUNT(*) FROM selection_run_cards WHERE batch_id=r.batch_id AND gate4_delivered=1) +
         (SELECT COUNT(*) FROM reservoir_items WHERE claim_batch_id=r.batch_id AND status IN ('investigating','paused_external')) AS occupied
         FROM selection_runs r WHERE batch_id=?`).get(batchId);
-      if (slot && (slot.dispatch_frozen || slot.occupied >= slot.target)) return null;
+      if (slot) {
+        const buffer = Math.min(3, Math.ceil(slot.target * 0.4));
+        if (slot.dispatch_frozen || slot.occupied >= slot.target + buffer) return null;
+      }
       const last = db.prepare('SELECT promotion_track, claim_sequence FROM reservoir_items WHERE claim_sequence IS NOT NULL ORDER BY claim_sequence DESC LIMIT 1').get();
       // Alternate protected and ordinary turns when both lanes have stock.
       // FIFO in the protected lane also serves older, low-ranked steady leads.
@@ -376,6 +444,7 @@ export class ReservoirStore {
         SELECT r.reservoir_id, r.manual_recheck_requested, f.*
         FROM reservoir_items r LEFT JOIN candidate_forms f ON f.form_id = r.form_id
         WHERE r.status = 'queued' AND (r.form_id IS NULL OR r.target_spec_version = f.spec_version)
+          AND COALESCE(r.scratch_reason_code,'') NOT GLOB 'owner_deferred_duplicate*'
           AND NOT EXISTS (SELECT 1 FROM product_bans b WHERE b.form_id = r.form_id)
           AND NOT EXISTS (SELECT 1 FROM reservoir_items claimed WHERE (claimed.claim_batch_id = ? OR claimed.status IN ('investigating','paused_external'))
             AND claimed.form_id = r.form_id AND claimed.target_spec_version = r.target_spec_version)
@@ -391,12 +460,14 @@ export class ReservoirStore {
                 OR c.system_verdict = 'private_mold_reserved'))))
           AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM reservoir_items s WHERE s.form_id = r.form_id
             AND s.target_spec_version = f.spec_version AND s.inspected_spec_sha256 = f.spec_sha256 AND s.scratch_scope = 'spec_version_only'))
-        ORDER BY r.manual_recheck_requested DESC, EXISTS (SELECT 1 FROM selection_run_cards ready
+        ORDER BY r.manual_recheck_requested DESC,
+          (SELECT key FROM json_each(?) WHERE value=r.reservoir_id) ASC NULLS LAST,
+          EXISTS (SELECT 1 FROM selection_run_cards ready
           WHERE ready.reservoir_id=r.reservoir_id AND ready.next_action='ready_for_delivery') DESC,
           ((r.promotion_track IS ?) = ?) DESC,
           CASE WHEN r.promotion_track = ? THEN r.rowid END, r.potential_rank ASC NULLS LAST,
           r.corroboration_count DESC, r.rowid`);
-      for (const candidate of candidates.iterate(batchId, STEADY, protectSteady, STEADY)) {
+      for (const candidate of candidates.iterate(batchId, JSON.stringify(readyOrder), STEADY, protectSteady, STEADY)) {
         if (candidate.form_id && !candidate.manual_recheck_requested &&
           this.specificationDecisionReason(candidate)) continue;
         const item = db.prepare(`UPDATE reservoir_items SET status = 'investigating', claim_sequence = ?, claim_batch_id = ?,
@@ -446,9 +517,9 @@ export class ReservoirStore {
         this.store.db.prepare(`INSERT INTO reservoir_items(
           reservoir_id, origin_reservoir_id, synonym_cluster_key, canonical_label, primary_direction, source_channels_json,
           corroboration_count, physical_spec_json, merge_provenance_json, promotion_track, potential_rank,
-          form_id, target_spec_version, inspected_spec_sha256, card_as_of_date, status, created_at, updated_at)
+          form_id, target_spec_version, inspected_spec_sha256, card_as_of_date, status, created_at, updated_at, curator_hints_json)
           SELECT ?, reservoir_id, ?, ?, primary_direction, source_channels_json, corroboration_count, ?, merge_provenance_json,
-            promotion_track, potential_rank, ?, ?, ?, ?, 'queued', ?, ? FROM reservoir_items WHERE reservoir_id=?
+            promotion_track, potential_rank, ?, ?, ?, ?, 'queued', ?, ?, curator_hints_json FROM reservoir_items WHERE reservoir_id=?
           ON CONFLICT(synonym_cluster_key) DO NOTHING`)
           .run(randomUUID(), key, form.label, identity, form.form_id, form.spec_version, form.spec_sha256,
             entry.card_as_of_date, now, now, claim.reservoir_id);
@@ -505,6 +576,45 @@ export class ReservoirStore {
     });
   }
 
+  resumeWaiting({ waitReason, batchId, dryRun = false }) {
+    if (!batchId && !/^wait_[a-z0-9_]+$/.test(waitReason ?? '')) throw new TypeError('需要明确的 wait_* 原因。');
+    const resume = () => {
+      const db = this.store.db;
+      const rows = db.prepare(`SELECT r.*,c.next_action,c.decision_json FROM reservoir_items r
+        LEFT JOIN selection_run_cards c ON c.reservoir_id=r.reservoir_id AND c.batch_id=r.claim_batch_id
+        LEFT JOIN candidate_forms f ON f.form_id=r.form_id
+        WHERE r.status='parked_pending_pool' AND COALESCE(r.scratch_reason_code,'') NOT GLOB 'owner_deferred_duplicate*'
+          AND (r.form_id IS NULL OR (f.spec_version=r.target_spec_version AND (r.inspected_spec_sha256 IS NULL OR f.spec_sha256=r.inspected_spec_sha256)))
+          AND NOT EXISTS (SELECT 1 FROM calibration_tracking o WHERE o.form_id=r.form_id AND o.spec_version=r.target_spec_version
+            AND (o.owner_decision IN ('keep','sample_check') OR o.owner_decision_source='script_demo_excluded'
+              OR (o.owner_decision IN ('drop','hold') AND (? IS NULL OR r.manual_recheck_requested=0))))
+          AND (? IS NULL OR (r.claim_batch_id=? AND c.decision_json IS NULL))`).all(batchId ?? null, batchId ?? null, batchId ?? null);
+      const ids = [];
+      for (const row of rows) {
+        let reason = row.scratch_reason_code;
+        if (!reason || reason === 'pending_evidence') {
+          const saved = row.decision_json && readCardArtifact(db, row.decision_json);
+          const checks = saved?.candidate?.selection_checks;
+          reason = selectionWaitReason(row.next_action, saved?.candidate);
+          const score = saved?.score;
+          const primary = score?.operating_periods?.find(period =>
+            period.id === (score.qualification?.primary_period_id ?? score.qualification?.display_period_id)) ?? score;
+          const margin = primary?.diagnostics?.economics?.margin_range?.[0];
+          const passed = Number.isFinite(margin) ? margin >= BUSINESS_THRESHOLDS.pre_ad_margin_floor : checks?.first_factory_passed;
+          if (!reason && checks?.price_band && passed && !saved.candidate.sp_api_calibration?.finalist_calibration_complete) reason = 'wait_sp_api';
+          if (!reason && checks?.checked_factories && checks.needs_another_before_cost_kill && !passed) reason = 'wait_second_factory';
+        }
+        if ((waitReason && reason !== waitReason) || !reason?.startsWith('wait_') || this.isProductPermanentlyExcluded(row.form_id)) continue;
+        ids.push(row.reservoir_id);
+        if (dryRun) continue;
+        db.prepare(`UPDATE reservoir_items SET status=?,claim_batch_id=?,manual_recheck_requested=?,scratch_reason_code=NULL,updated_at=?
+          WHERE reservoir_id=?`).run(batchId ? 'investigating' : 'queued', batchId ?? null, batchId ? row.manual_recheck_requested : 1, this.store._now(), row.reservoir_id);
+      }
+      return ids;
+    };
+    return dryRun ? resume() : this.store.runInTransaction(resume);
+  }
+
   listDeepResearchFolder() {
     return this.store.db.prepare(`SELECT * FROM calibration_tracking WHERE ${OWNER_FOLDER} ORDER BY form_id, spec_version`)
       .all().map(row => this.store._deserializeCalibrationRow(row));
@@ -556,7 +666,7 @@ export class ReservoirStore {
       const { a, b, evals, latest, mode, lifecycle, reason: specReason } = specificationDecision(f, evaluations.get(f.form_id) ?? []);
       let reason;
       if (f.banned || f.scratched) reason = 'reservoir_scratched';
-      else if (DRILL_FORM_IDS.has(f.form_id) || f.drill_lead) reason = 'historical_trial_drill';
+      else if (f.drill_lead) reason = 'historical_trial_drill';
       else if (specReason === 'terminal_lifecycle_or_private_mold') reason = specReason;
       else if (f.cooldown_until > day) reason = 'cooldown_active';
       else if (specReason) reason = specReason;

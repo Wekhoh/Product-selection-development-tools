@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { redactRawEmails } from './contracts.mjs';
 import { resolveChannelMeta } from './discovery-channels.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
+import { targetGoodsCnyFor30Pct } from './economics.mjs';
+import { isUsableActivePricingScenario } from './scoring.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 
 const stepNames = {
@@ -52,7 +54,23 @@ function waveEvidence(store, batchId, formIds) {
   return [{ directions }];
 }
 
-function scratchRecord({ score, form, review, gate }) {
+export function procurementCapScenarios(primary) {
+  const economics = primary?.diagnostics?.economics;
+  const active = (economics?.scenarios ?? []).filter(s =>
+    s && s.excluded_from_active_pricing !== true && s.comparability_linkage?.status !== 'confirmed_excluded');
+  if (!economics?.margin_range && active.some(s => s.comparability_linkage?.status === 'pending_evidence')) return [];
+  const supported = active.filter(isUsableActivePricingScenario);
+  if (supported.length) return supported;
+  const reference = primary?.screening?.conditions?.find(c => c.id === 'reference_price' && c.status === 'pass');
+  const highestPrice = reference?.effective_price_range?.[1] ?? reference?.input?.value;
+  return active.filter(({ input }) => {
+    const { calculation, cost_ledger, coherent } = input ?? {};
+    if (!calculation || coherent === false || [true, 'true'].includes(cost_ledger?.sensitivity_only)) return false;
+    return !(Number.isFinite(highestPrice) && calculation.price_usd > highestPrice + 1e-6);
+  });
+}
+
+export function scratchRecord({ score, form, review, gate }) {
   const periods = score.operating_periods ?? [];
   const primary =
     periods.find(
@@ -62,16 +80,26 @@ function scratchRecord({ score, form, review, gate }) {
     score;
   const failed = primary.screening?.conditions?.filter(c => ['fail', 'defer'].includes(c.status)) ?? [];
   const reasons = failed.length ? failed.map(c => c.reason).filter(Boolean) : (score.qualification?.reasons ?? []);
+  const economics = primary.diagnostics?.economics;
+  const marginFailed = failed.some(c => c.id === 'margin' && c.status === 'fail') ||
+    gate?.margin_interval_verdict === 'all_below_30pct' || Number.isFinite(gate?.target_goods_cny_for_30pct);
+  let targetRange = null;
+  if (marginFailed) {
+    const caps = procurementCapScenarios(primary)
+      .map(({ input }) => targetGoodsCnyFor30Pct(input.calculation, input.cost_ledger));
+    const signedCap = gate?.target_goods_cny_for_30pct ?? economics?.target_goods_cny_for_30pct;
+    if (caps.length && caps.every(Number.isFinite)) targetRange = [Math.min(...caps), Math.max(...caps)];
+    else if (!caps.length && Number.isFinite(signedCap)) targetRange = [signedCap, signedCap];
+  }
   return {
     form_id: form.form_id,
     label: score.label ?? form.form_id,
     step: review ? 'Gate 4' : (stepNames[failed[0]?.id] ?? '筛查'),
     reasons,
     reason: reasons.join('，') || null,
-    target_goods_cny_for_30pct:
-      failed.length === 1 && failed[0].id === 'margin'
-        ? (gate?.target_goods_cny_for_30pct ?? primary.diagnostics?.economics?.target_goods_cny_for_30pct ?? null)
-        : null,
+    margin_failed: marginFailed,
+    target_goods_cny_for_30pct: targetRange?.[0] ?? null,
+    target_goods_cny_range_for_30pct: targetRange,
   };
 }
 
@@ -306,12 +334,17 @@ export function buildRunLedger(journal, processed, target) {
       .filter(row => row.score.effective_disposition === 'packaging_redesign_shortlist')
       .map(row => row.form.form_id),
   );
+  const waiting = journal.store.db.prepare(`SELECT r.reservoir_id,r.form_id,r.scratch_reason_code AS wait_reason,c.next_action
+    FROM reservoir_items r JOIN selection_run_cards c ON c.reservoir_id=r.reservoir_id AND c.batch_id=r.claim_batch_id
+    WHERE r.claim_batch_id=? AND r.status='parked_pending_pool' AND r.scratch_reason_code GLOB 'wait_*'
+    ORDER BY r.claim_sequence`).all(journal.batchId ?? null);
   return {
     target,
     delivered: passed.length,
     new_delivered: fresh,
     stock_delivered: passed.length - fresh,
     inspected: records.length,
+    waiting_cards: waiting,
     ...poolBalance(journal.store),
     ...decisions(records, waves, rescued),
     waves,

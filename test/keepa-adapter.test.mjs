@@ -86,9 +86,9 @@ test('keepa adapter: timestamped 1-year & 90d curves preserve ts/missing calenda
   assert.equal(parsed360.full_window_median_usd, 39.00);
   assert.equal(parsed360.keepa_90d_steady, true);
   const facts360 = buildKeepaPeerFactsForMarketJudge(parsed360);
-  assert.equal(facts360.keepa_90d_median_usd, 59.00);
-  assert.equal(facts360.keepa_90d_low_usd, 59.00);
-  assert.equal(facts360.keepa_90d_high_usd, 59.00);
+  assert.equal(facts360.regular_median_usd, 59.00);
+  assert.equal(facts360.low_usd, 59.00);
+  assert.equal(facts360.high_usd, 59.00);
 });
 
 test('keepa adapter: undated compact curve never lets 1-point buybox overwrite multi-point price and flags brief tail dip without granting steady plateau', () => {
@@ -131,9 +131,9 @@ test('keepa adapter: undated compact curve never lets 1-point buybox overwrite m
 
   const judgeFacts = buildKeepaPeerFactsForMarketJudge(parsed);
   assert.equal(judgeFacts.current_price_usd, 44.50);
-  assert.equal(judgeFacts.keepa_90d_median_usd, null);
+  assert.equal(judgeFacts.regular_median_usd, null);
   assert.equal(judgeFacts.undated_sample_median_usd, 54.00);
-  assert.equal(judgeFacts.coupon_status, 'unknown_not_returned');
+  assert.deepEqual(judgeFacts.coupon_summary, { current_fraction: null, regular_fraction_90d: null });
 
   // Package-only snapshot must NOT throw TypeError in buildKeepaPeerFactsForMarketJudge
   const pkgOnly = parseSellerSpriteKeepaPayload({
@@ -145,7 +145,8 @@ test('keepa adapter: undated compact curve never lets 1-point buybox overwrite m
   assert.equal(pkgOnly.status, 'package_snapshot_only');
   const pkgOnlyFacts = buildKeepaPeerFactsForMarketJudge(pkgOnly);
   assert.equal(pkgOnlyFacts.asin, 'B0SYNPKG01');
-  assert.equal(pkgOnlyFacts.keepa_90d_steady, false);
+  assert.equal(pkgOnlyFacts.regular_median_usd, null);
+  assert.equal(pkgOnlyFacts.status, 'package_snapshot_only');
   assert.equal(pkgOnlyFacts.package_snapshot.length_in, 12);
 });
 
@@ -201,6 +202,20 @@ test('keepa adapter: classifies <20% routine vs >=20% heavy coupons, review drop
   assert.equal(parsedRoutine.coupon_status, 'routine_under_20pct');
 });
 
+test('newcomer review accumulation is a factual increase without an anomaly hint', () => {
+  const asin = 'B0SYNVINE1';
+  const payload = { asin, keepa_trend: {
+    ts: ['2026-11-01', '2026-11-10', '2026-11-20'],
+    series: { price: [49, 49, 49], reviews: [0, 4, 30] },
+  } };
+  const options = { age_days: 90, as_of_date: '2026-11-20' };
+  const trajectory = parseSellerSpriteKeepaPayload(payload, options).review_trajectory;
+  assert.equal(trajectory.has_jump_event, true);
+  assert.equal(trajectory.newcomer_review_anomaly_hint, false);
+  const flagged = parseSellerSpriteKeepaPayload({ ...payload, confirmed_abnormal_review_manipulation: true }, options);
+  assert.equal(flagged.review_trajectory.newcomer_review_anomaly_hint, true);
+});
+
 test('keepa adapter: step-function carry-forward fills quiet calendar days on steady veterans without backfilling newcomers or masking stockouts', () => {
   // Sparse event timestamps (every 2-3 days from 2026-08-30 to 2026-11-29) at flat $79.99 evaluated at 2026-11-30
   const sparseSteadyTs = [];
@@ -224,16 +239,21 @@ test('keepa adapter: step-function carry-forward fills quiet calendar days on st
   assert.equal(parsedSteady.keepa_90d_steady, true);
   assert.equal(parsedSteady.regular_median_usd, 79.99);
 
-  // Stockout event (null) inside the 90d window breaks carried in-stock coverage
+  // The stockout remains visible without invalidating the dated regular-price median.
   const parsedStockout = parseSellerSpriteKeepaPayload({
     asin: 'B0SYNSPRS2',
     keepa_trend: {
-      ts: ['2026-08-30', '2026-09-15', '2026-11-29'],
-      series: { price: [79.99, null, 79.99] },
+      ts: ['2026-08-30', '2026-09-15', '2026-09-18', '2026-11-29'],
+      series: { price: [79.99, null, 79.00, 79.00] },
     },
   }, { age_days: 730, as_of_date: '2026-11-30' });
-  assert.equal(parsedStockout.keepa_90d_steady, false);
-  assert.equal(parsedStockout.regular_median_usd, null);
+  assert.equal(parsedStockout.keepa_90d_steady, true);
+  assert.equal(parsedStockout.regular_median_usd, 79.00);
+  assert.equal(parsedStockout.window_90d.sampled_days, 87);
+  assert.equal(parsedStockout.window_90d.calendar_span_days, 90);
+  assert.equal(parsedStockout.window_90d.price_observation_count, 3);
+  const { start, end, count } = parsedStockout.window_90d.runs.find(run => run.value === null);
+  assert.deepEqual({ start, end, count }, { start: '2026-09-15', end: '2026-09-17', count: 3 });
 
   // Stale curve with zero timestamps inside the trailing 90d window is never extrapolated
   const parsedDead = parseSellerSpriteKeepaPayload({
@@ -290,7 +310,7 @@ test('a live FBA spot closes an event-driven Keepa quiet tail and prices only th
     [48, asOfDate, asOfDate, 1],
   ]);
   assert.equal(parsed.keepa_90d_median_usd, 60);
-  assert.equal(parsed.keepa_90d_steady, false);
+  assert.equal(parsed.keepa_90d_steady, true);
   assert.equal(parseSellerSpriteKeepaPayload(trend, { ...options, liveObservedPriceUsd: 60 }).keepa_90d_steady, true);
   assert.equal(parseSellerSpriteKeepaPayload(trend, { as_of_date: asOfDate }).window_90d.through, '2026-11-29');
 
@@ -317,7 +337,7 @@ test('Keepa merge binds the quiet tail to the matching current FBA search row', 
   assert.equal(active.keepa_peer_facts.window_90d.through, asOfDate);
   assert.equal(active.keepa_peer_facts.window_90d.latest_usd, 48);
   assert.equal(active.keepa_90d_median_usd, 60);
-  assert.equal(active.keepa_90d_steady, false);
+  assert.equal(active.keepa_90d_steady, true);
   for (const row of unconfirmed) {
     assert.equal(row.keepa_peer_facts.window_90d.through, '2026-11-29', row.asin);
     assert.equal(row.keepa_90d_median_usd, undefined, row.asin);
@@ -348,4 +368,29 @@ test('a current FBA receipt corroborates the list-price tail with the same coupo
   for (const archive of [{ dataMode: 'MONTHLY' }, { dataMonth: '202611' }, { observed_at: '2026-12-03T01:00:00+08:00' }]) {
     assert.equal(merged(archive).through, '2026-11-29');
   }
+});
+
+test('43 dated peer fact sheets retain price, coupon and unusual rating events within the wire budget', () => {
+  const dates = Array.from({ length: 90 }, (_, i) => new Date(Date.UTC(2026, 6, i + 1)).toISOString().slice(0, 10));
+  const peers = Array.from({ length: 43 }, (_, index) => {
+    const asin = 'B0' + String(index).padStart(8, '0');
+    const parsed = parseSellerSpriteKeepaPayload({ asin, ts: dates, series: {
+      price: dates.map((_, i) => i < 60 ? 49 : 39),
+      couponHistory: dates.map((_, i) => i < 60 ? null : '10%'),
+      reviews: dates.map((_, i) => 200 + i + (i < 60 ? 0 : -50)),
+    } }, { as_of_date: dates.at(-1) });
+    return buildKeepaPeerFactsForMarketJudge(parsed, { prior_visual_verdict: 'exact_match', main_image_ref: 'photo-' + asin,
+      written_review_origin_sample: { vine: 1, vp: 2 }, category_velocity_context: { median_monthly_sales: 50 } });
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(peers)) < 45000);
+  assert.ok(peers.every(peer => Buffer.byteLength(JSON.stringify(peer)) <= 1200));
+  const [facts] = peers;
+  assert.deepEqual(facts.price_plateaus_90d.map(p => [p.price_usd, p.days]), [[49, 60], [39, 30]]);
+  assert.equal(facts.regular_median_usd, 49);
+  assert.equal(facts.aligned_review_events.length, 1);
+  assert.deepEqual(facts.aligned_review_events[0], { date: dates[60], delta: -49, price_usd: 39, coupon_fraction: 0.1 });
+  assert.equal(facts.total_rating_count, 239);
+  assert.equal(facts.prior_visual_verdict, 'exact_match');
+  assert.equal(facts.window_90d_price_delta.length, 1);
+  assert.doesNotMatch(JSON.stringify(facts), /missing_calendar_dates|line_runs|"runs"/);
 });

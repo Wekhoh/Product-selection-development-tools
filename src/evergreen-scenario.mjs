@@ -1,5 +1,5 @@
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { calculateEconomics, collectionFromDisbursement, netReferral } from './economics.mjs';
+import { applyScenarioCalculation, calculateEconomics } from './economics.mjs';
 import {
   FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
   FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
@@ -167,7 +167,7 @@ export function computeSteadyStateVolumetricHeadhaul2027({
 /**
  * Build a complete 2027 off-peak evergreen scenario using canonical volumetric headhaul + `calculateEconomics`.
  */
-export function buildCanonicalEvergreenScenario2027(input = {}) {
+export function buildCanonicalEvergreenScenario2027(input = {}, { deferCalculation = false } = {}) {
   const {
     id,
     label = null,
@@ -278,12 +278,6 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
   const goodsUsd = Number((goods_cny_per_unit / fx_cny_per_usd).toFixed(10));
   const nonSippUsd = fee.packaging_service_fee_usd ?? 0;
   const referralTerms = { referral_fraction, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.0 };
-  const refNetUsd = return_ratio == null ? null : netReferral({ ...referralTerms, price_usd, refund_fraction: return_ratio }).net_usd;
-  const deductions = [refNetUsd, fee.total_usd, storage.per_unit_usd, excessRetUsd];
-  const colUsd = deductions.every(finite) ? collectionFromDisbursement({
-    net_revenue_usd: price_usd * (1 - return_ratio), amazon_deductions_usd: deductions, rate: collection_rate,
-  }).collection_usd : null;
-
   const publishedFee = {
     status: 'published',
     version: fee.version,
@@ -384,8 +378,8 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
       {
         id: 'referral',
         label: '退款调整后净佣金',
-        status: refNetUsd == null ? 'pending' : 'estimated',
-        amount_usd: refNetUsd,
+        status: return_ratio == null ? 'pending' : 'estimated',
+        amount_usd: null,
         basis: `${(referral_fraction * 100).toFixed(0)}% 平台佣金，扣退款返还并计退款管理费。`,
         evidence,
         components: ['referral_after_refunds', 'refund_administration'],
@@ -480,8 +474,8 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
       {
         id: 'collection',
         label: '网易跨境收款费',
-        status: colUsd == null ? 'pending' : 'estimated',
-        amount_usd: colUsd,
+        status: [return_ratio, fee.total_usd, storage.per_unit_usd, excessRetUsd].every(finite) ? 'estimated' : 'pending',
+        amount_usd: null,
         basis: `Amazon 净打款 × ${(collection_rate * 100).toFixed(2)}%。`,
         evidence,
         components: ['payment_collection'],
@@ -514,12 +508,7 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
     ],
   };
 
-  const calc = calculateEconomics(costLedger);
-  if (calc.lines.some(line => line.coupon_fee_included)) {
-    costLedger.lines = costLedger.lines.map(line => ['other_applicable', 'collection'].includes(line.id)
-      ? calc.lines.find(calculated => calculated.id === line.id) : line);
-  }
-  return {
+  const scenario = {
     id,
     label: label ?? `$${price_usd.toFixed(2)} 稳态海卡情景`,
     saleable_unit,
@@ -541,16 +530,10 @@ export function buildCanonicalEvergreenScenario2027(input = {}) {
       note: price_note,
     },
     cost_ledger: costLedger,
-    calculation: calc,
-    margin: {
-      value: calc.margin,
-      unit: 'fraction',
-      evidence,
-    },
-    contribution_usd: {
-      value: calc.contribution_usd,
-      unit: 'USD',
-      evidence,
-    },
   };
+  if (!deferCalculation) {
+    const calculated = calculateEconomics(costLedger);
+    applyScenarioCalculation(scenario, calculated);
+  }
+  return scenario;
 }

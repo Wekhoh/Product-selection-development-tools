@@ -10,6 +10,10 @@ export function monthlySales(row) {
   return finite(value) && value >= 0 ? value : null;
 }
 
+export function nextComparableCursor(page, cursor) {
+  return page.page?.nextCursor ?? page.nextCursor ?? cursor + (page.items?.length || 100);
+}
+
 function pageStreamSignature(page) {
   const meta = page?.page ?? page ?? {};
   const rawQuery = page?.keyword ?? page?.query ?? meta?.keyword ?? meta?.query ?? page?.request?.keyword ?? page?.request?.query ?? '';
@@ -141,11 +145,12 @@ function summarizeDemand(normalizedPages, observedPeriod, rejected, {
         if (sales > previousSales) descending = false;
         previousSales = sales;
       }
-      if (i < streamPages.length - 1 &&
-          (meta.hasMore !== true || !Number.isSafeInteger(meta.nextCursor) || meta.nextCursor <= meta.cursor)) {
-        contiguous = false;
+      if (i < streamPages.length - 1) {
+        expectedCursor = nextComparableCursor(page, meta.cursor);
+        if (meta.hasMore !== true || !Number.isSafeInteger(expectedCursor) || expectedCursor <= meta.cursor) {
+          contiguous = false;
+        }
       }
-      expectedCursor = meta.nextCursor;
     }
     const last = streamPages.at(-1);
     const meta = last.page ?? last;

@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // The two stores can share a file or be initialized independently. Each owns
 // one half of SQLite's single user_version word. Zero means not yet migrated.
-export const SELECTION_SCHEMA = { version: 1, shift: 0, table: 'candidate_presentations' };
+export const SELECTION_SCHEMA = { version: 2, shift: 0, table: 'candidate_presentations' };
 export const BUDGET_SCHEMA = { version: 1, shift: 16, table: 'openai_request_ledger' };
 
 export function hasCurrentSchema(db, { version, shift, table }) {

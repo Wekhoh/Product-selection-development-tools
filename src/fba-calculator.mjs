@@ -578,7 +578,7 @@ function canonicalSkuSignature(skuLines) {
 export const INCOMPLETE_CROSS_FACTORY_KIT_NOTE_ZH =
   '初筛仅认单一工厂一站齐套；只卖裸件或需跨两家厂另配标准袋/盒暂置归档';
 
-const FACTORY_IDENTITY_FIELDS = Object.freeze([
+export const FACTORY_IDENTITY_FIELDS = Object.freeze([
   'factory_id',
   'supplier_id',
   'seller_member_id',
@@ -678,7 +678,7 @@ export function saleableSetCoverageIssues(skuLines, expectedComponents) {
 /**
  * Unified single-factory complete-kit adjudication shared by sourcing storage (`src/store.mjs`),
  * cost/fee validation (`src/fba-calculator.mjs`, `src/economics.mjs`), standalone scoring
- * (`src/scoring.mjs`), Gate 1B (`src/preliminary-screen.mjs`), and HTML reports (`src/report.mjs`).
+ * (`src/scoring.mjs`), and HTML reports (`src/report.mjs`).
  *
  * Strictly permutation-invariant over `sku_lines[]` ordering, accepts both string and safe-integer
  * factory IDs, compares each identity field cleanly (preserving same-factory aliases and stripping
@@ -912,9 +912,12 @@ export function resolveConsistentSkuLines(input, procLine) {
   return { present: true, conflict: false, skuLines: present[0] };
 }
 
-export function validateSkuLinesR58(skuLines, allocatedSets, procAmountUsd, fxValues) {
+export function validateSkuLinesR58(skuLines, allocatedSets, procAmountUsd, fxValues, regularGoodsCnyTotal = null) {
   if (!Array.isArray(skuLines) || skuLines.length === 0) return { valid: false, expected_proc_usd: null, exact_usd_rational: null };
   if (!Number.isSafeInteger(allocatedSets) || allocatedSets < 100) return { valid: false, expected_proc_usd: null, exact_usd_rational: null };
+  if (regularGoodsCnyTotal !== null && (skuLines.length < 2 || !finite(regularGoodsCnyTotal) || regularGoodsCnyTotal < 0)) {
+    return { valid: false, expected_proc_usd: null, exact_usd_rational: null };
+  }
   const fxCheck = resolveConsistentNumeric(fxValues, v => finite(v) && v > 0);
   if (!fxCheck.present || !fxCheck.valid) return { valid: false, expected_proc_usd: null, exact_usd_rational: null };
   let minCompleteSets = Infinity;
@@ -937,7 +940,8 @@ export function validateSkuLinesR58(skuLines, allocatedSets, procAmountUsd, fxVa
     totalGoodsRat = addBigRat(totalGoodsRat, { n: BigInt(ordered) * priceRat.n, d: priceRat.d });
   }
   if (!Number.isFinite(minCompleteSets) || minCompleteSets < allocatedSets) return { valid: false, expected_proc_usd: null, exact_usd_rational: null };
-  const cost = divBigRat(totalGoodsRat, mulBigRat(toBigRat(allocatedSets), toBigRat(fxCheck.value)));
+  const checkoutTotalRat = regularGoodsCnyTotal === null ? totalGoodsRat : toBigRat(regularGoodsCnyTotal);
+  const cost = divBigRat(checkoutTotalRat, mulBigRat(toBigRat(allocatedSets), toBigRat(fxCheck.value)));
   const expectedProcUsd = roundBigRat(cost.n, cost.d, 10);
   return {
     valid: finite(procAmountUsd) && Math.abs(procAmountUsd - expectedProcUsd) <= 1e-6,
@@ -1112,7 +1116,7 @@ export function validateFeeBasis(input, { evidenceIds = [], operatingMonths, req
   const skuCheck = skuResolution.present && !skuResolution.conflict
     ? validateSkuLinesR58(skuResolution.skuLines, procLine?.order_units, procLine?.amount_usd, [
       procLine?.fx_cny_per_usd, input.fx_cny_per_usd, input.source_inputs?.fx_cny_per_usd,
-    ])
+    ], procLine?.regular_goods_cny_total)
     : null;
   const invalidSkuLines = Boolean(skuResolution.conflict || (skuCheck && !skuCheck.valid));
   const kitCheck = isR59
@@ -1543,7 +1547,7 @@ function conflictingHeadhaulWeight(reason, details = {}) {
  *  - Actual gross weight: `actual_weight_kg_total`, `actual_weight_kg_per_unit * order_units`,
  *    `weight_per_carton_kg * carton_count` (for uniform cartons), or summed `cartons[]` weights
  *  - Volumetric weight: `carton_cm[0]*carton_cm[1]*carton_cm[2] / volumetric_divisor (default 6000) * carton_count`
- *    or summed per-carton dimensions in `cartons[]`
+ *    with an explicit or pack-derived carton count, or summed per-carton dimensions in `cartons[]`
  *  - Minimum shipment billable weight: <10 kg billed at 10 kg minimum (enabled in r59 or when A4 fields supplied)
  *  - <50 kg small-shipment surcharge (`small_shipment_surcharge_cny_per_kg`)
  *  - <8 kg outer-carton surcharge (`small_carton_surcharge_cny_per_carton` / `small_carton_surcharge_cny_per_kg`)
@@ -1898,15 +1902,10 @@ export function computeHeadhaulWithA4Rules(headhaul, fx, orderUnits, {
         },
       );
     }
-    if ((cartonCountInt === null && headhaul.single_carton_verified !== true && !(effectiveUnits === 1)) || hasPartialLastCarton) {
+    if (cartonCountInt === null && headhaul.single_carton_verified !== true && effectiveUnits !== 1) {
       return missingHeadhaulQuote(
-        hasPartialLastCarton
-          ? 'explicit_carton_count_required_for_partial_carton_volumetric_weight'
-          : 'carton_count_required_for_volumetric_weight',
-        {
-          volumetric_dimensions_present: true,
-          ...(hasPartialLastCarton ? { partial_last_carton: true } : {}),
-        },
+        'carton_count_required_for_volumetric_weight',
+        { volumetric_dimensions_present: true },
       );
     }
     const volOneR = divBigRat(
@@ -4489,13 +4488,15 @@ export function solveMinPriceForMargin2027({
         reason: 'Promotional, rejected, expired, or incomplete 1688 quote cannot produce a verified repeat-order floor price.',
       };
     }
-    if (hasCny || hasUsd || !finite(goods_cny_total) || goods_cny_total <= 0 ||
+    const verifiedZeroSettlement = goods_cny_total === 0 && effectiveQuote.regular_goods_cny_total === 0 &&
+      ['verified', 'superseded_uncompetitive'].includes(effectiveQuote.quote_status);
+    if (hasCny || hasUsd || !finite(goods_cny_total) || goods_cny_total < 0 || (goods_cny_total === 0 && !verifiedZeroSettlement) ||
       (hasQuoteDomFreight && (!finite(domestic_freight_cny_total) || domestic_freight_cny_total < 0)) ||
       !Number.isSafeInteger(actual_sets) || actual_sets < 100) {
       return {
         status: 'needs_calculator_verification',
         calculator_name_zh: CALCULATOR_1688_FLOOR_PRICE_NAME_ZH,
-        reason: 'Quote requires positive goods, at least 100 actual sets, optional nonnegative domestic freight, and no separate landed cost.',
+        reason: 'Quote requires a regular goods cost, at least 100 actual sets, optional nonnegative domestic freight, and no separate landed cost.',
       };
     }
     if (bare_goods_screening === false && !hasQuoteDomFreight) {
@@ -5550,6 +5551,12 @@ export function calculateProfitHealthcheck2027(spec = {}) {
   if (!pkg || typeof pkg !== 'object') {
     throw new TypeError('profit-check requires pkg ({ length_in, width_in, height_in, weight_lb } or metric equivalents).');
   }
+  const {
+    pre_ad_margin_floor: marginFloor,
+    ad_sensitivity_fraction: adFraction,
+    minimum_reference_price_usd: minimumRetailPriceUsd,
+    min_order_units: minOrderUnits,
+  } = BUSINESS_THRESHOLDS;
   const pricing = resolveEffectivePricing(spec);
   const priceUsd = pricing.valid && finite(pricing.net_effective_price_usd)
     ? pricing.net_effective_price_usd
@@ -5594,7 +5601,7 @@ export function calculateProfitHealthcheck2027(spec = {}) {
     ? spec.actual_complete_sets
     : (Number.isInteger(spec.order_units) && spec.order_units >= 1
       ? spec.order_units
-      : (derivedCompleteSets ?? 100));
+      : (derivedCompleteSets ?? minOrderUnits));
   const hasGoodsCny = finite(spec.goods_cny_per_unit) || finite(spec.goods_cny_total);
   const goodsCnyTotal = finite(spec.goods_cny_total)
     ? spec.goods_cny_total
@@ -5703,7 +5710,7 @@ export function calculateProfitHealthcheck2027(spec = {}) {
     ? estimateGate1A2027({
         ...baseInput,
         price_usd: spec.price_usd ?? priceUsd,
-        margin_floor: 0.30,
+        margin_floor: marginFloor,
         min_landed_domestic_usd: null,
         domestic_freight_usd: null,
       })
@@ -5717,17 +5724,17 @@ export function calculateProfitHealthcheck2027(spec = {}) {
     ? spec.domestic_freight_advisory_cny_total
     : (bareGoodsScreening && hasDomFreightCny ? domFreightCnyTotal : null);
   const explicitLandedMissingFreight = spec.bare_goods_screening === false && !hasDomFreightCny;
-  const batchTotalBelow100Sets = !finite(spec.goods_cny_per_unit) && finite(spec.goods_cny_total) && orderUnits < 100;
+  const batchTotalBelowMinimum = !finite(spec.goods_cny_per_unit) && finite(spec.goods_cny_total) && orderUnits < minOrderUnits;
   const promoOrInvalidBatchQuote = spec.goods_first_order_promotion === true ||
     spec.goods_first_order_promotion === 1 ||
     (!bareGoodsScreening && (spec.freight_first_order_promotion === true || spec.freight_first_order_promotion === 1));
 
   if (hasGoodsCny && fx !== null) {
-    if (explicitLandedMissingFreight || batchTotalBelow100Sets || promoOrInvalidBatchQuote) {
+    if (explicitLandedMissingFreight || batchTotalBelowMinimum || promoOrInvalidBatchQuote) {
       const invalidReason = explicitLandedMissingFreight
         ? 'Explicit landed-freight screening (bare_goods_screening: false) requires domestic_freight_cny_total or domestic_freight_cny_per_unit.'
-        : (batchTotalBelow100Sets
-          ? `Full batch goods_cny_total screening requires at least 100 complete sets (received ${orderUnits}); use goods_cny_per_unit for quick per-unit trials.`
+        : (batchTotalBelowMinimum
+          ? `Full batch goods_cny_total screening requires at least ${minOrderUnits} complete sets (received ${orderUnits}); use goods_cny_per_unit for quick per-unit trials.`
           : 'Promotional quote (first_order_promotion: true) cannot produce a verified repeat-order screening.');
       const invalidStatus = explicitLandedMissingFreight ? 'pending_domestic_freight' : 'needs_calculator_verification';
       forwardBreakeven = {
@@ -5755,8 +5762,8 @@ export function calculateProfitHealthcheck2027(spec = {}) {
             ...(bareGoodsScreening
               ? { bare_goods_cny: costCnyPerUnit, bare_goods_screening: true, domestic_freight_advisory_cny_total: advisoryDomFreightCny }
               : { landed_domestic_cny: costCnyPerUnit }),
-            margin_floor: 0.30,
-            min_retail_price_usd: 29.99,
+            margin_floor: marginFloor,
+            min_retail_price_usd: minimumRetailPriceUsd,
           })
         : {
             status: 'needs_calculator_verification',
@@ -5780,19 +5787,25 @@ export function calculateProfitHealthcheck2027(spec = {}) {
           const g1aAtPrice = estimateGate1A2027({
             ...baseInput,
             price_usd: spec.price_usd ?? priceUsd,
-            margin_floor: 0.30,
+            margin_floor: marginFloor,
             min_landed_domestic_usd: costUsdPerUnit,
             domestic_freight_usd: 0,
           });
           if (g1aAtPrice?.status === 'verified' && finite(g1aAtPrice.net_revenue_usd) && g1aAtPrice.net_revenue_usd > 0) {
-            const contrib = Math.round((g1aAtPrice.net_revenue_usd - g1aAtPrice.non_domestic_cost_a_usd - costUsdPerUnit) * 1e10) / 1e10;
-            const marg = Math.round((contrib / g1aAtPrice.net_revenue_usd) * 1e10) / 1e10;
-            realizedScreen = { status: 'verified', margin: marg, contribution_usd: contrib };
+            const revenueUsd = g1aAtPrice.net_revenue_usd;
+            const contributionUsd = round(revenueUsd - g1aAtPrice.non_domestic_cost_a_usd - costUsdPerUnit);
+            const adExpenseUsd = g1aAtPrice.price_usd * adFraction;
+            realizedScreen = {
+              status: 'verified',
+              margin: round(contributionUsd / revenueUsd),
+              contribution_usd: contributionUsd,
+              ad_15pct_margin: round((contributionUsd - adExpenseUsd) / revenueUsd),
+            };
           } else {
             realizedScreen = { status: g1aAtPrice?.status ?? 'needs_calculator_verification', margin: null, contribution_usd: null };
           }
           const realizedMargin = realizedScreen?.margin ?? null;
-          if (finite(realizedMargin) && realizedMargin < 0.30) {
+          if (finite(realizedMargin) && realizedMargin < marginFloor) {
             packagingRescue = computePackagingRedesignShortlist2027({
               ...baseInput,
               price_usd: spec.price_usd ?? priceUsd,
@@ -5841,9 +5854,9 @@ export function calculateProfitHealthcheck2027(spec = {}) {
           status: realizedScreen.status ?? null,
           margin: resolvedMargin,
           margin_pct: finite(resolvedMargin) ? Math.round(resolvedMargin * 10000) / 100 : null,
-          ad_15pct_margin: finite(resolvedMargin) ? Math.round((resolvedMargin - 0.15) * 10000) / 10000 : null,
+          ad_15pct_margin: realizedScreen.ad_15pct_margin ?? null,
           contribution_usd: resolvedContrib,
-          meets_30pct_floor: finite(resolvedMargin) ? resolvedMargin >= 0.30 : null,
+          meets_30pct_floor: finite(resolvedMargin) ? resolvedMargin >= marginFloor : null,
         }
       : null,
     ...(packagingRescue ? { packaging_redesign_shortlist: packagingRescue } : {}),

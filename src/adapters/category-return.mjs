@@ -152,12 +152,13 @@ export function observedCategoryReturn(cand, candPayloads) {
 
 // Bind the rate to the exact marketplace leaf observed for the pricing peer.
 // A report on a sibling node cannot establish a missing-leaf fallback.
-export function categoryReturnForLeaf(path, payloads) {
+export function categoryReturnForLeaf(path, payloads, requestPaths = () => []) {
   if (!path?.length) return null;
   const leaf = String(path.at(-1));
   const normalizedPath = path.map(n => String(n));
   const reports = [];
-  for (const { payload, source_id, body = unwrapMcpEnvelope(payload) } of payloads) {
+  for (const record of payloads) {
+    const { payload, source_id, body = unwrapMcpEnvelope(payload) } = record;
     if (isPayloadUpstreamFailure(payload)) {
       const rawData = payload?.structuredContent?.data ?? payload?.data ?? payload;
       if (isStructuredDemandReceipt({ source_id }, payload, rawData)) {
@@ -165,23 +166,32 @@ export function categoryReturnForLeaf(path, payloads) {
       }
       continue;
     }
-    if (!body || typeof body !== 'object' || !('ratioComparison' in body || body.dataStatus === 'NO_DATA')) continue;
-    const node = extractTailNodeId(body.nodePath ?? body.nodeIdPath ?? body.categoryId ?? payload?.request?.node ?? payload?.request?.parameters?.nodeIdPath);
-    if (!node || !normalizedPath.includes(node)) continue;
-    reports.push({ node, id: source_id, comparison: body.ratioComparison, status: body.dataStatus, period: body.dataMonth ?? body.period ?? null });
+    if (!body || typeof body !== 'object' || !('ratioComparison' in body || body.dataStatus === 'NO_DATA' || body.dataStatus === 'OK')) continue;
+    const node = extractTailNodeId(body.nodeIdPath ?? body.categoryId ?? body.nodePath);
+    const requested = new Set([...requestPaths(record), payload?.request?.node, payload?.request?.parameters?.nodeIdPath]
+      .map(extractTailNodeId).filter(Boolean));
+    // Current SellerSprite originals return a label (or null for NO_DATA). Bind those via the recorded request.
+    const hasNodeId = /^\d{5,15}$/.test(node ?? '');
+    if (hasNodeId && requested.size && !requested.has(node)) continue;
+    if (!requested.size && !('ratioComparison' in body || body.dataStatus === 'NO_DATA')) continue;
+    const nodes = hasNodeId || !requested.size ? [node] : requested;
+    for (const boundNode of nodes) {
+      if (normalizedPath.includes(boundNode)) reports.push({ node: boundNode, id: source_id, comparison: body.ratioComparison,
+        status: body.dataStatus, period: body.dataMonth ?? body.period ?? null });
+    }
   }
   const leafReports = reports.filter(report => report.node === leaf);
   if (!leafReports.length) return null;
   const resolved = leafReports.flatMap(report => {
+    if (report.status === 'NO_DATA') return [];
     const result = resolveCategoryReturnWithFallback(report.comparison);
     return result.value == null ? [] : [{ ...result, period: report.period, source_id: report.id, source_node: leaf, target_leaf_node: leaf }];
   });
   const primary = resolved.filter(result => !result.fallback_used);
   let choices = primary.length ? primary : resolved;
-  if (!choices.length && leafReports.some(report => report.status === 'NO_DATA' ||
-      report.comparison === null || report.comparison?.returnRatio === null)) {
+  if (!choices.length) {
     for (const node of normalizedPath.slice(0, -1).reverse()) {
-      choices = reports.filter(report => report.node === node && finite(report.comparison?.avgReturnRatio))
+      choices = reports.filter(report => report.node === node && report.status !== 'NO_DATA' && finite(report.comparison?.avgReturnRatio))
         .map(report => ({
           ...resolveCategoryReturnWithFallback(null, { avgReturnRatio: report.comparison.avgReturnRatio, category_label: node }),
           period: report.period, source_id: report.id, missing_leaf_receipt: leafReports[0].id, source_node: node, target_leaf_node: leaf,

@@ -37,7 +37,6 @@ import {
   get1688OfferRankDecisionQuestionIds,
   build1688SearchRankingDecisionsRequests,
   parse1688SearchRankingDecisionsResponses,
-  prepare1688DetailVerificationHandoff,
   parse1688VisionInspectResult,
   MAX_1688_SEARCH_SHEET_TILES,
   OFFER_1688_RANK_CHOICES,
@@ -54,7 +53,7 @@ import {
   withTempDir,
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
-import { makeSingleSkuCheckout } from './helpers/checkout-fixtures.mjs';
+import { makeSingleSkuCheckout, makeStandardGate1AScenario } from './helpers/checkout-fixtures.mjs';
 
 const CLI_PATH = join(REPO_ROOT, 'src', 'phase2-cli.mjs');
 const r59Profile = loadR59Profile();
@@ -155,6 +154,46 @@ test('1688 waits for current visible challenge evidence and checks each blurred 
     { selected_sku_row_visible: false }, { applied_sku_quantities: [{ sku_id: 'individual', ordered_qty: 100 }] }]) {
     assert.equal(verify(changes).ok, false);
   }
+});
+
+test('1688 storefront navigation accepts shop pages while preserving search and login guards', () => {
+  const session = { browser: 'chrome-devtools', active_page_ids: [12], page_id: 12, url: 'https://www.1688.com/', known_offer_ids: ['101'] };
+  const navigate = (url, from = session.url) => prepare1688BrowserAction({ ...session, url: from }, {
+    tool: 'navigate_page', params: { url },
+  });
+  for (const shop of ['https://shop123.1688.com/', 'https://samplefactory.1688.com/', 'https://samplefactory.1688.com/page/offerlist.htm']) {
+    assert.equal(navigate(shop).params.url, shop);
+    assert.equal(navigate('https://detail.1688.com/offer/101.html', shop).params.pageId, 12);
+  }
+  for (const url of [
+    'https://s.1688.com/', 'https://s.1688.com/selloffer/offer_search.htm', 'https://detail.1688.com/offer/999.html',
+    'https://.1688.com/', 'https://shop123.1688.com.example.test/', 'http://shop123.1688.com/', 'https://shop123.1688.com:8443/',
+    'https://user@shop123.1688.com/',
+  ]) assert.throws(() => navigate(url), TypeError, url);
+  for (const url of ['https://login.1688.com/', 'https://shop123.1688.com/login']) {
+    assert.throws(() => navigate(url), { code: 'CAPTCHA_PAUSED' });
+  }
+});
+
+test('1688 checks observed repeat-order mixed-SKU totals after exact quantities are applied', async () => {
+  const { prepare1688SettlementQuantities, verify1688SettlementReadback } = await import('../src/sourcing-browser.mjs');
+  const plan = prepare1688SettlementQuantities([
+    { sku_id: 'body', qty_per_saleable_set: 1, unit_price_cny: 2 },
+    { sku_id: 'insert', qty_per_saleable_set: 2, unit_price_cny: 1 },
+  ]);
+  assert.equal(plan.total_goods_cny, 400);
+  const observation = { page_id: 12, observation_id: 'mixed-checkout', url: 'https://detail.1688.com/offer/101.html',
+    screenshot: { page_id: 12, observation_id: 'mixed-checkout', path: 'checkout.png', bytes: Buffer.from(TINY_PNG_B64, 'base64') } };
+  const ui = { ...DEFAULT_R59_UI_READBACK, viewport_height_px: 900, quantity_field_blurred: true,
+    redacted_destination: '广东深圳', goods_first_order_promotion: false,
+    applied_sku_quantities: [{ sku_id: 'body', ordered_qty: 100 }, { sku_id: 'insert', ordered_qty: 200 }] };
+  const verify = fields => verify1688SettlementReadback(plan, { ...observation, ui_readback: { ...ui, ...fields } });
+  for (const total of [399.99, 385, 0]) {
+    assert.equal(verify({ regular_goods_cny_total: total }).ok, true, `repeat-order total ${total} CNY`);
+  }
+  for (const total of [-0.01, null, NaN]) assert.equal(verify({ regular_goods_cny_total: total }).ok, false);
+  assert.equal(verify({ regular_goods_cny_total: 385, goods_first_order_promotion: true }).ok, false);
+  assert.equal(verify({ regular_goods_cny_total: 385, applied_sku_quantities: [ui.applied_sku_quantities[0]] }).ok, false);
 });
 
 const syntheticKitQuote = {
@@ -314,6 +353,137 @@ test('a repeated offer counts as one checked factory under different supplier na
   quotes.push({ ...checked, factory_id: 'first-name', sku_lines_json: JSON.stringify([{ offer_id: 'second-listing' }]) });
   assert.equal(factorySearchState(quotes.toReversed(), form).checked_factory_quotes_count, 2);
 });
+
+test('verified 1688 factory counts keep different legal identities separate even with identical photos', () => {
+  const form = { form_id: 'distinct-factories', spec_version: 1, spec_sha256: 'a'.repeat(64) };
+  const checked = { ...form, ui_readback_verified: true, actual_complete_sets: 100, goods_first_order_promotion: 0,
+    quote_status: 'verified', redacted_webp_sha256: 'b'.repeat(64), visual_mold_or_photo_cluster_id: 'mold-a',
+    code_image_cluster_id: 'same-image' };
+  const quote = (offer_id, identity) => ({ ...checked, ...identity, sku_lines: [{ offer_id }] });
+  for (const field of ['supplier_id', 'company_name', 'credit_code']) {
+    const a = quote('one', { [field]: 'alpha', seller_member_id: 'shared-label' });
+    const b = quote('two', { [field]: 'beta', seller_member_id: 'shared-label', cloned_from_prior_cluster_id: 'mold-a',
+      supplier_role_signal: 'probable_reseller_clone' });
+    const alphaAlias = quote('three', { [field]: 'alpha' });
+    for (const quotes of [[a, b, alphaAlias], [alphaAlias, b, a]]) {
+      const state = factorySearchState(quotes, form);
+      assert.equal(state.checked_independent_factories_count, 2, field);
+      assert.equal(state.total_verified_quote_rows, 3);
+      assert.equal(state.needs_another_before_cost_kill, false);
+    }
+  }
+  assert.equal(factorySearchState([
+    quote('supplier', { supplier_id: 'same-string' }), quote('credit', { credit_code: 'same-string' }),
+  ], form).checked_independent_factories_count, 2);
+});
+
+test('1688 checks different shops under the same registered credit code as one factory', () => {
+  const form = { form_id: 'same-registered-company', spec_version: 1, spec_sha256: 'a'.repeat(64) };
+  const verified = { ...form, ui_readback_verified: true, actual_complete_sets: 100, goods_first_order_promotion: 0,
+    quote_status: 'verified', redacted_webp_sha256: 'b'.repeat(64), visual_mold_or_photo_cluster_id: 'mold-a' };
+  const quote = (offer_id, identity) => ({ ...verified, ...identity, sku_lines: [{ offer_id }] });
+  const firstShop = quote('first-offer', { factory_id: 'first-shop', supplier_id: 'first-supplier', seller_member_id: 'first-seller',
+    company_name: 'Synthetic Registered Factory', shop_url: 'https://firstshop.1688.com/', credit_code: 'synthetic-credit-a' });
+  const secondShop = quote('second-offer', { factory_id: 'second-shop', supplier_id: 'second-supplier', seller_member_id: 'second-seller',
+    company_name: 'Synthetic Registered Factory', shop_url: 'https://secondshop.1688.com/', credit_code: 'SYNTHETIC-CREDIT-A' });
+  const shopAlias = quote('alias-offer', { seller_member_id: secondShop.seller_member_id });
+  for (const quotes of [[firstShop, secondShop], [secondShop, firstShop], [firstShop, secondShop, shopAlias]]) {
+    const state = factorySearchState(quotes, form);
+    assert.equal(state.checked_independent_factories_count, 1);
+    assert.equal(state.needs_another_before_cost_kill, true);
+  }
+
+  const otherCompany = quote('other-offer', { ...firstShop, credit_code: 'synthetic-credit-b' });
+  const bridge = quote('bridge-offer', { factory_id: firstShop.factory_id, company_name: firstShop.company_name });
+  for (const quotes of [[firstShop, secondShop, bridge, otherCompany], [bridge, otherCompany, secondShop, firstShop]]) {
+    const state = factorySearchState(quotes, form);
+    assert.equal(state.checked_independent_factories_count, 2);
+    assert.equal(state.needs_another_before_cost_kill, false);
+  }
+});
+
+function storeFactoryQuote(form, name, legalId) {
+  return makeSingleSkuCheckout({
+    form_id: form.form_id, spec_version: form.spec_version, quote_id: name,
+    factory_id: 'shared-display-name', supplier_id: `supplier-${legalId}`,
+    seller_member_id: `member-${legalId}`, credit_code: `credit-${legalId}`, company_name: `Synthetic Factory ${legalId}`,
+    shop_url: `https://shop${legalId}.1688.com/`, redacted_webp_sha256: 'c'.repeat(64), observed_at: '2026-11-28',
+    raw_readback_ref: `checkout-${name}`, sku: { sku_id: 'kit', component_id: 'unit', offer_id: name, unit_price_cny: 25 },
+  });
+}
+
+test('SQLite preserves legal identity evidence for quotes that share a display name and screenshot', () => {
+  const store = openSelectionStore(':memory:');
+  try {
+    const { form } = store.upsertCandidateForm({ form_id: 'factories-with-legal-ids', label: 'Synthetic kit', buyer_task: 'Store tools',
+      saleable_set_composition: [component('unit', 1)] });
+    const quotes = [storeFactoryQuote(form, 'first', 1), storeFactoryQuote(form, 'second', 2)];
+    store.recordSourcingQuotesBatch1688(quotes);
+    const saved = store.getQuotesForForm(form.form_id);
+    for (const quote of quotes) {
+      const row = saved.find(item => item.quote_id === quote.quote_id);
+      for (const field of ['supplier_id', 'seller_member_id', 'credit_code', 'company_name', 'shop_url']) {
+        assert.equal(row[field], quote[field], field);
+      }
+    }
+    assert.equal(factorySearchState(saved, form).checked_factory_quotes_count, 2);
+  } finally { store.close(); }
+});
+
+test('SQLite caps distinct legal factories including in a batch and allows a confirmed alias', () => {
+  const store = openSelectionStore(':memory:');
+  try {
+    const { form } = store.upsertCandidateForm({ form_id: 'factory-cap-legal-ids', label: 'Synthetic kit', buyer_task: 'Store tools',
+      saleable_set_composition: [component('unit', 1)] });
+    store.recordSourcingQuotesBatch1688([1, 2, 3].map(id => storeFactoryQuote(form, `offer-${id}`, id)));
+    const alias = { ...storeFactoryQuote(form, 'alias-offer', 1), factory_id: 'alternate-display-name' };
+    const fourth = storeFactoryQuote(form, 'fourth-factory', 4);
+    assert.throws(() => store.recordSourcingQuotesBatch1688([alias, fourth]), /would reach 4/);
+    assert.equal(store.getQuoteById(alias.quote_id), null);
+    assert.ok(store.recordSourcingQuote1688(alias).quote);
+    assert.throws(() => store.recordSourcingQuote1688(fourth), /would reach 4/);
+    assert.equal(factorySearchState(store.getQuotesForForm(form.form_id), form).checked_factory_quotes_count, 3);
+  } finally { store.close(); }
+});
+
+for (const [total, expectedUsd] of [[399.99, 0.4999875], [0, 0]]) {
+  test(`a mixed checkout stores and prices the ¥${total} settlement alongside the unchanged SKU subtotal`, () => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const { form } = store.upsertCandidateForm({ form_id: 'mixed-settlement-total', label: 'Synthetic kit', buyer_task: 'Store tools',
+        saleable_set_composition: [component('body', 1), component('insert', 2)] });
+      const scenario = makeStandardGate1AScenario({ fx_cny_per_usd: 8 });
+      const skuLines = [packLine('body', '件', 1, 2), packLine('insert', '件', 2, 1)];
+      const quote = {
+        ...storeFactoryQuote(form, 'mixed-offer', 1), sku_lines: skuLines, pkg: scenario.pkg, fx_cny_per_usd: scenario.fx_cny_per_usd,
+        goods_cny_total: total, regular_goods_cny_total: total, vision_receipt_sha256: 'b'.repeat(64), supersede_same_spec: true,
+        ui_readback: { ...DEFAULT_R59_UI_READBACK, regular_goods_cny_total: total, viewport_height_px: 900,
+          quantity_field_blurred: true, applied_sku_quantities: skuLines.map(({ sku_id, ordered_qty }) => ({ sku_id, ordered_qty })) },
+      };
+      assert.throws(() => store.recordSourcingQuote1688({ ...quote, regular_goods_cny_total: undefined }), /goods_cny_total/);
+      const original = store.recordSourcingQuote1688({ ...quote, quote_id: 'standalone-total',
+        regular_goods_cny_total: undefined, goods_cny_total: 400, ui_readback: DEFAULT_R59_UI_READBACK }).quote;
+      const saved = store.recordSourcingQuote1688(quote).quote;
+      assert.equal(saved.quote_status, 'verified');
+      assert.equal(store.getQuoteById(original.quote_id).quote_status, 'superseded_uncompetitive');
+      assert.equal(saved.goods_cny_total, total);
+      assert.equal(saved.regular_goods_cny_total, total);
+      assert.equal(JSON.parse(saved.order_plan_json).total_goods_cny, 400);
+      assert.deepEqual(JSON.parse(saved.sku_lines_json), skuLines);
+      const rawRow = store.db.prepare('SELECT goods_cny_total FROM sourcing_quotes_1688 WHERE quote_id = ?').get(saved.quote_id);
+      assert.equal(rawRow.goods_cny_total, 400);
+
+      const screened = evaluateEarlyScreen({ ...scenario, saleable_unit: 'one kit', order_units: saved.actual_sets,
+        first_order_promotion: false, bare_goods_screening: true, sku_lines: skuLines,
+        regular_goods_cny_total: saved.regular_goods_cny_total });
+      assert.equal(screened.metrics.procurement_usd, expectedUsd);
+      assert.equal(screened.ledger.lines.find(line => line.id === 'procurement').amount_usd, expectedUsd);
+      const floorPrice = solveMinPriceForMargin2027({ ...scenario, bare_goods_quote: saved });
+      assert.equal(floorPrice.status, 'verified');
+      assert.equal(floorPrice.bare_goods_usd, expectedUsd);
+    } finally { store.close(); }
+  });
+}
 
 test('a bag checkout cannot claim fractional pieces or omit half of the required set', () => {
   const store = openSelectionStore(':memory:');
@@ -485,7 +655,7 @@ test('Issue #28 (Luna red-line-only non-overreach): Luna never auto-excludes pow
     { candidate_id: 'C-HOLIDAY', title: '2027 New Year Eve Disposable Party Glasses 24 Pack', strict_holiday_disposable: true, price_usd: 30.99 },
   ];
 
-  const reqs = buildStage1DecisionsRequests({ candidates, targetSpec: { buyer_task: 'General stage-1 triage' } });
+  const reqs = buildStage1DecisionsRequests({ candidates, contactSheetDataUrl: TINY_PNG_DATA_URI, targetSpec: { buyer_task: 'General stage-1 triage' } });
   assert.equal(reqs.length, 1);
   assert.equal(reqs[0].model, 'gpt-6-luna');
   assert.equal('reasoning' in reqs[0], false);
@@ -529,7 +699,7 @@ test('Issue #28 (Luna red-line-only non-overreach): Luna never auto-excludes pow
   assert.equal(byId['C-HOLIDAY'].luna_non_overreach_clamped, false);
 });
 
-test('contact-sheet renders 25 and 40 sourcing offers, long Chinese titles and prices, and Amazon 4×4 listings', async () => {
+test('contact-sheet renders 25 and 40 sourcing offers, long Chinese titles and prices, and landscape Amazon pages', async () => {
   await withTempDirAsync('1688-contact-sheet-', async dir => {
     const imgPath = join(dir, 'offer.png');
     writeFileSync(imgPath, Buffer.from(TINY_PNG_B64, 'base64'));
@@ -569,13 +739,13 @@ test('contact-sheet renders 25 and 40 sourcing offers, long Chinese titles and p
     assert.equal(out25.rendered.items_rendered, 25);
     assert.equal(out25.rendered.images_loaded, 20);
     assert.equal(out25.rendered.images_missing, 5);
-    assert.equal(out25.rendered.cols, 5);
+    assert.equal(out25.rendered.cols, 8);
     assert.equal(out25.rendered.rows.length, 25);
     assert.equal(out25.rendered.rows[0].offer_id, 'SYNTH-1688-001');
     assert.equal(out25.rendered.rows[0].price_cny, 32.5);
     assert.equal(out25.rendered.rows[0].moq, 100);
     assert.equal(out25.rendered.rows[0].tile_index, 1);
-    assert.equal(out25.rendered.rows[24].tile_index, 25);
+    assert.equal(out25.rendered.rows[24].tile_index, 1);
     assert.equal(out25.rendered.rows[24].rendered_price_label, '¥38.50-¥45.50');
     assert.equal(existsSync(png25), true);
     assert.deepEqual(readFileSync(png25).subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
@@ -614,21 +784,49 @@ test('contact-sheet renders 25 and 40 sourcing offers, long Chinese titles and p
     assert.equal(resAmz.code, 0, resAmz.stderr);
     const outAmz = JSON.parse(resAmz.stdout);
     assert.equal(outAmz.rendered.mode, 'amazon');
-    assert.equal(outAmz.rendered.cols, 4);
-    assert.equal(outAmz.rendered.items_rendered, 16);
+    assert.equal(outAmz.rendered.cols, 8);
+    assert.equal(outAmz.rendered.items_rendered, 18);
     assert.equal(outAmz.rendered.rows[0].rendered_tile_label, '#A7');
+    for (const render of [out25.rendered, outAmz.rendered]) {
+      assert.equal(render.pages.length, 2);
+      for (const page of render.pages) {
+        const png = readFileSync(join(dir, page.output_name));
+        assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1536, 768]);
+      }
+    }
   });
 });
 
-function makeSourceFactoryRankAnswers(offerId, { probability, rankTier = 'priority_complete_kit_factory', completeKitLikely = true }) {
+function makeSourceFactoryRankAnswers(offerId, {
+  probability, rankTier = 'priority_complete_kit_factory', completeKitLikely = true, moldCluster = 'unique_mold',
+}) {
   const ids = get1688OfferRankDecisionQuestionIds(offerId);
   return [
     { id: ids.completeKitPredicateId, type: 'predicate', probability, value: completeKitLikely },
     { id: ids.rankChoiceId, type: 'choice', value: rankTier },
     { id: ids.supplierRoleChoiceId, type: 'choice', value: 'source_factory' },
-    { id: ids.moldClusterChoiceId, type: 'choice', value: 'unique_mold' },
+    { id: ids.moldClusterChoiceId, type: 'choice', value: moldCluster },
   ];
 }
+
+test('1688 ranks separate legal factories with shared molds and keeps a real shop alias as a backup', () => {
+  const shop = 'https://shop123.1688.com/page/offerlist.htm';
+  const sharedImage = { moq: 100, code_image_cluster_id: 'same-image', image_sha256: 'd'.repeat(64) };
+  const offers = [
+    { ...sharedImage, offer_id: 'alpha', supplier_id: 'supplier-alpha', credit_code: 'credit-alpha', shop_url: `${shop}?spm=a`, price_cny: 30 },
+    { ...sharedImage, offer_id: 'beta', supplier_id: 'supplier-beta', credit_code: 'credit-beta', shop_url: 'https://shop456.1688.com/', price_cny: 32 },
+    { ...sharedImage, offer_id: 'alpha-alias', shop_url: `${shop}?spm=b`, price_cny: 34 },
+  ];
+  const requests = build1688SearchRankingDecisionsRequests({ offers, targetSpec: 'Assembled rack', contactSheetDataUrl: TINY_PNG_DATA_URI });
+  const answers = offers.flatMap(offer => makeSourceFactoryRankAnswers(offer.offer_id, { probability: 0.9, moldCluster: 'mold_cluster_a' }));
+  const searchPages = [{ page: 1, has_more: false, receipt_ref: 'observed-page', offer_ids: offers.map(offer => offer.offer_id) }];
+  const ranked = parse1688SearchRankingDecisionsResponses(offers, [{ answers }], { requests, searchPages });
+  assert.equal(ranked.comparable_offers_exhausted, false);
+  assert.deepEqual(ranked.shortlist_to_open.map(offer => offer.offer_id), ['alpha', 'beta']);
+  assert.deepEqual(ranked.cluster_backup_offers.map(offer => [offer.offer_id, offer.action, offer.backup_for_offer_id]), [
+    ['alpha-alias', 'cluster_backup_hold', 'alpha'],
+  ]);
+});
 
 function makeOfferRankRefusals(offerId) {
   const ids = get1688OfferRankDecisionQuestionIds(offerId);
@@ -760,6 +958,12 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
   };
   assert.equal(proof.comparable_offers_exhausted, true);
   assert.equal(factorySearchState([checkedQuote], form, proof).needs_another_before_cost_kill, false);
+  const supplier = { supplier_id: 'same-registered-supplier' };
+  const rankedAliases = onlyFactory.map(offer => ({ ...offer, ...supplier }));
+  const checkoutLabel = { ...supplier, factory_id: 'checkout-factory-label' };
+  const checkedAlias = { ...checkedQuote, ...checkoutLabel, sku_lines_json: JSON.stringify([{ ...single, ...checkoutLabel }]) };
+  assert.equal(factorySearchState([checkedAlias], form, { ...rank(rankedAliases, pages), target_scope: form })
+    .needs_another_before_cost_kill, false);
   for (const target_scope of [undefined, { ...form, spec_version: 2 }, { ...form, spec_sha256: 'b'.repeat(64) }]) {
     assert.equal(factorySearchState([checkedQuote], form, { ...proof, target_scope }).needs_another_before_cost_kill, true);
   }
@@ -780,27 +984,6 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
   assert.equal(rank([single, { ...onlyFactory[1], factory_id: 'other-factory' }], pages).comparable_offers_exhausted, false);
   assert.equal(rank([single, { ...onlyFactory[1], factory_id: null }], pages).comparable_offers_exhausted, false);
   assert.equal(allDemotedRes.next_step, 'refine_1688_search_or_manual_review');
-
-  const handoff = prepare1688DetailVerificationHandoff({
-    rankingResult: ranked, targetSpec,
-    openedDetailsByOfferId: {
-      'OFF-002': { sku_label: '胡桃木整套+麻布袋', images: [TINY_PNG_DATA_URI], listing_attributes: { material: 'ABS 仿胡桃木纹', weight_g: 420 } },
-    },
-    imageDetail: 'high',
-  });
-  assert.equal(handoff.requests.length, 1);
-  assert.equal(handoff.requests[0].offer_id, 'OFF-002');
-  assert.equal(handoff.requests[0].request.model, 'gpt-6.1-terra');
-  assert.equal(handoff.requests[0].request.reasoning.effort, 'xhigh');
-  assert.equal(handoff.requests[0].request.input[1].content.find(c => c.type === 'input_image').detail, 'high');
-  assert.deepEqual(handoff.deferred_shortlist_offer_ids, ['OFF-003', 'OFF-004']);
-
-  assert.throws(
-    () => prepare1688DetailVerificationHandoff({
-      rankingResult: ranked, targetSpec, openedDetailsByOfferId: { 'OFF-002': { images: [TINY_PNG_DATA_URI] } }, imageDetail: 'low',
-    }),
-    /high.*original/i,
-  );
 
   const terraParsed = parse1688VisionInspectResult({
     schema_version: 1, contract: 'VisionInspector1688', spec_match_verdict: 'mismatch',
@@ -940,7 +1123,7 @@ test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, p
     const resCap = await runCliMem(['contact-sheet', '--input', inCap, '--output', outCap, '--mode', '1688', '--cols', '6', '--rows', '7']);
     assert.equal(resCap.code, 0, resCap.stderr);
     const outCapJson = JSON.parse(resCap.stdout);
-    assert.equal(outCapJson.rendered.items_rendered, 40);
+    assert.equal(outCapJson.rendered.items_rendered, 45);
     assert.equal(outCapJson.rendered.title, 'Contact [REDACTED] Sheet');
     assert.equal(outCapJson.rendered.rows[0].moq, null);
     assert.equal(outCapJson.rendered.rows[0].image_status, 'http_blocked');
@@ -1018,7 +1201,6 @@ test('Stage 3B independent audit hardening (1688 & Luna): patent-pending Luna cl
   assert.equal(prParsed.next_step, 'refine_1688_search_or_manual_review');
   assert.equal(prParsed.fallback_price_order_offers.length, 2);
 
-  assert.throws(() => prepare1688DetailVerificationHandoff({ rankingResult: cfParsed, targetSpec: '   ' }), /targetSpec/i);
 
 });
 
@@ -1103,6 +1285,8 @@ function buildMultiSkuCandidate({
   cand.economics.expected_primary_scenarios = [{ id: sc.id, status: 'active' }];
 
   if (samplePending) {
+    cand.judgments.specific_design_rights.prescreen_completed = true;
+    cand.judgments.applicable_public_requirements.prescreen_completed = true;
     cand.judgments.existing_solution_fit = {
       anchor: null,
       complete_set_verified: true,
@@ -1570,7 +1754,7 @@ test('verified quotes preserve factory identity and rank by bare-goods price whe
   }
 });
 
-test('Issue #23 (ADR-0001 + ADR-0002): end-to-end Gate 1A -> Gate 1B -> solveMinPrice -> CLI reverse-1688 -> profit-check -> scoreBatch -> HTML report bare-goods screening & disclosure', async () => {
+test('Issue #23 (ADR-0001 + ADR-0002): the price solver, profit check and scored HTML agree on the bare-goods basis', async () => {
   await withTempDirAsync('issue23-e2e-', async dir => {
 
     const bareSolved = solveMinPriceForMargin2027({
@@ -1600,22 +1784,6 @@ test('Issue #23 (ADR-0001 + ADR-0002): end-to-end Gate 1A -> Gate 1B -> solveMin
     assert.equal(hcBare.realized_2027_off_peak.status, 'verified');
     assert.equal(hcBare.forward_breakeven_30pct.status, 'verified');
     assert.equal(hcBare.forward_breakeven_30pct.calculator_name_zh, '按 1688 成本算保底定价');
-
-    const revSpecPath = join(dir, 'rev-bare.json');
-    writeFileSync(revSpecPath, JSON.stringify({
-      fx_cny_per_usd: 7.2,
-      pkg: ISSUE23_STD_PKG,
-      headhaul: { carton_count: 2, weight_per_carton_kg: 12, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 },
-      quote: { goods_cny_total: 4200, order_units: 100 },
-    }), 'utf8');
-    const revOut = await runCliMem(['reverse-1688', '--db', ':memory:', '--input', revSpecPath]);
-    assert.equal(revOut.code, 0, revOut.stderr);
-    const revJson = JSON.parse(revOut.stdout);
-    assert.equal(revJson.reverse_1688.calculator_name_zh, '按 1688 成本算保底定价');
-    assert.equal(revJson.reverse_1688.cost_basis, 'bare_goods_1688');
-    assert.equal(revJson.reverse_1688.bare_goods_disclosure, ISSUE23_EXPECTED_DISCLOSURE);
-    assert.equal(revJson.reverse_1688.solution.status, 'verified');
-    assert.ok(Number.isFinite(revJson.reverse_1688.min_retail_price_for_30pct_usd));
 
     const batchCopy = structuredClone(synthBatch);
     const cand0 = batchCopy.candidates[0];
@@ -1789,16 +1957,6 @@ test('Issue #23 adversarial review regressions: Kaiqi default ¥10/kg parity, us
       goods_cny_total: 4200, headhaul: kaiqiDefaultChg,
     });
     assert.equal(hcDef.realized_2027_off_peak.status, 'verified');
-
-    const revDefPath = join(dir, 'rev-kaiqi-default.json');
-    writeFileSync(revDefPath, JSON.stringify({
-      fx_cny_per_usd: 7.2, pkg: ISSUE23_STD_PKG, headhaul: kaiqiDefaultChg,
-      quote: { goods_cny_total: 4200, order_units: 100 },
-    }), 'utf8');
-    const revDefRes = await runCliMem(['reverse-1688', '--db', join(dir, 'rev.sqlite'), '--input', revDefPath]);
-    assert.equal(revDefRes.code, 0);
-    const revDefOut = JSON.parse(revDefRes.stdout);
-    assert.equal(revDefOut.reverse_1688.solution.status, 'verified');
 
     const usWestUsdHh = { usd_per_unit: 0.70, bond_included: true, destination_scope: 'us_west_single' };
     const g1aUsWestUsd = estimateGate1A2027({
@@ -2078,7 +2236,7 @@ test('SP-API operation aliases share a logical request key', async () => {
   });
 });
 
-test('readOfferRankReceipt unwraps CLI ranking envelopes, soleComparableFactory skips demoted trading resellers, and 1688 vision restricts component_gaps to visibly missing BOM items', () => {
+test('readOfferRankReceipt unwraps CLI ranking envelopes, comparable resellers count toward exhaustion, and 1688 vision requires visible component gaps', () => {
   const rankEnvelope = {
     ok: true,
     command: 'luna-1688-rank',
@@ -2095,7 +2253,7 @@ test('readOfferRankReceipt unwraps CLI ranking envelopes, soleComparableFactory 
   };
   const unwrapped = readOfferRankReceipt({ offer_rank_receipt: rankEnvelope }, REPO_ROOT);
   assert.equal(unwrapped.contract, 'SearchOfferRanker1688');
-  assert.equal(soleComparableFactory(unwrapped.ranked_offers, unwrapped.search_pages), true);
+  assert.equal(soleComparableFactory(unwrapped.ranked_offers, unwrapped.search_pages), false);
 
   const req = build1688VisionInspectRequest({
     offer_id: 'off-1',

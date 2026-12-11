@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   scoreBatch,
   scoreCandidate,
+  compareQualifyingScores,
   scoreNumericValue,
   evalGreedyFRat,
   computeStratifiedBoundsRat,
@@ -23,6 +24,17 @@ import {
 
 const profile = loadR59Profile();
 const batchFixture = loadSyntheticBatch();
+
+test('finalists use the core lower bound, covered weight, margin floor and then ID across periods', () => {
+  const score = (id, core, upper, weight, margin) => ({
+    candidate_id: id, core_85_range: [core, upper], qualification: { primary_period_id: 'off' },
+    operating_periods: [{ id: 'off', covered_weight: weight, diagnostics: { economics: { margin_range: [margin, 0.9] } } }],
+  });
+  const finalists = [score('early', 36.3, 85, 100, 0.8), score('late-b', 67.7, 75, 90, 0.4),
+    score('less-coverage', 67.7, 84, 80, 0.7), score('lower-margin', 67.7, 85, 90, 0.3), score('late-a', 67.7, 70, 90, 0.4)];
+  assert.deepEqual(finalists.sort(compareQualifyingScores).map(row => row.candidate_id),
+    ['late-a', 'late-b', 'lower-margin', 'less-coverage', 'early']);
+});
 const rat = (n, d = 1n) => ({ n: BigInt(n), d: BigInt(d) });
 const ratToFloat = r => Number(r.n) / Number(r.d);
 const obs = (value, unit) => ({ value, unit, evidence: ['synthetic-evidence'] });
@@ -935,6 +947,68 @@ test('r59 Q31 exact rational greedy F(S) resolves JS float tie 0.18x3, T=0/9.9/1
   assert.equal(wsRes.diagnostics.newcomers.lone_newcomer_alert, true);
 });
 
+test('V4 Q31 scores every verified full-month example and retains normal Vine and review-watch rows', () => {
+  const candidate = structuredClone(batchFixture.candidates[0]);
+  candidate.newcomer_cohort.members = [
+    ...['n1', 'n2', 'n3', 'n4', 'n5'].map(id => makeNewcomerMember(id)),
+    makeNewcomerMember('n6', { ratings: 130, share: 0.28, review_anomaly_watch: true,
+      suspected_merged_or_vine_spike: true, review_origin_breakdown: { vine: 15, verified_purchase: 5, direct_unverified: 0 } }),
+  ];
+  const result = scoreCandidate(candidate, profile);
+  const diagnostics = result.diagnostics.newcomers;
+  assert.equal(diagnostics.stratification.applied, false);
+  assert.equal(diagnostics.examples.length, 6);
+  assert.equal(diagnostics.denominator, 6);
+  assert.equal(diagnostics.review_anomaly_advisories[0].asin, 'n6-asin');
+  const watched = diagnostics.examples.find(row => row.asin === 'n6-asin');
+  close(watched.natural.score, 0.4);
+  close(item(result, 'low_rating_sales_performance').score, diagnostics.examples.reduce((sum, row) => sum + row.score, 0) / 6);
+  close(item(result, 'natural_visibility_development').score, 0.9);
+
+  candidate.newcomer_cohort.members[5].confirmed_abnormal_review_manipulation = true;
+  const confirmed = scoreCandidate(candidate, profile).diagnostics.newcomers;
+  assert.equal(confirmed.denominator, 5);
+  assert.equal(confirmed.members.find(row => row.asin === 'n6-asin').effective_status, 'excluded');
+
+  const reviewed = candidate.newcomer_cohort.members[5];
+  delete reviewed.confirmed_abnormal_review_manipulation;
+  delete reviewed.suspected_merged_or_vine_spike;
+  reviewed.ratings.value = null;
+  reviewed.review_anomaly_advisory = '评论增长较快，请核对活动期间的来评时间。';
+  const awaitingRatings = scoreCandidate(candidate, profile);
+  assert.equal(item(awaitingRatings, 'low_rating_sales_performance').status, 'needs_evidence');
+  assert.equal(awaitingRatings.diagnostics.newcomers.members.find(row => row.asin === reviewed.asin).review_anomaly_advisory,
+    reviewed.review_anomaly_advisory);
+});
+
+test('V4 Q31 shares the adopted natural visibility curve without a keyword count mismatch flag', () => {
+  const candidate = structuredClone(batchFixture.candidates[0]);
+  const member = candidate.newcomer_cohort.members[0];
+  member.natural.value = 0.28;
+  member.natural.keyword_counts = { sellersprite: { organic: obs(95, 'count'), ad: obs(15, 'count') },
+    sif: { organic: obs(30, 'count'), ad: obs(40, 'count') } };
+  const example = scoreCandidate(candidate, profile).diagnostics.newcomers.examples[0];
+  close(example.natural.score, 0.4);
+  assert.deepEqual(example.natural.keyword_counts.sellersprite, { organic: 95, ad: 15 });
+  assert.equal(example.natural.coverage_exposure_mismatch, undefined);
+});
+
+test('V4 evidenced functional comparables support the reference price and its scenario', () => {
+  const candidate = structuredClone(batchFixture.candidates[0]);
+  const anchor = { ...candidate.screening.reference_price_usd, matched_spec: false, flexible_comparable_pricing: true };
+  candidate.screening.reference_price_usd = anchor;
+  candidate.economics.scenarios[0].price_anchor = { ...anchor };
+  const eligible = scoreCandidate(candidate, profile);
+  assert.equal(eligible.screening.conditions.find(row => row.id === 'reference_price').status, 'pass');
+  assert.equal(eligible.diagnostics.economics.scenarios[0].price_anchor_supported, true);
+
+  anchor.flexible_comparable_pricing = false;
+  assert.equal(scoreCandidate(candidate, profile).screening.conditions.find(row => row.id === 'reference_price').status, 'pending');
+  anchor.flexible_comparable_pricing = true;
+  anchor.evidence = [];
+  assert.equal(scoreCandidate(candidate, profile).screening.conditions.find(row => row.id === 'reference_price').status, 'pending');
+});
+
 test('r59 Q31 deterministic 5-quintile stratification, replacement, cherry-pick blocking, and brute-force verified stratified_bounds', () => {
   const c6 = structuredClone(batchFixture.candidates[0]);
   c6.newcomer_cohort.members = [
@@ -1139,7 +1213,7 @@ test('B04: primary scenario price cannot float above validated target-variant FB
   }
 });
 
-test('B05–B08: Q31 grain/comparability/natural-period enforcement, unconditional N_active>5 stratification, transitive old-review exclusion, and BigInt-free pending JSON', () => {
+test('Q31 grain, period and comparability guards, archived stratification, and transitive old-review exclusion', () => {
   const b05 = structuredClone(batchFixture.candidates[0]);
   b05.id = 'b05-bad-grain-and-ref';
   b05.newcomer_cohort.sales_grain = 'unknown';
@@ -1187,14 +1261,11 @@ test('B05–B08: Q31 grain/comparability/natural-period enforcement, uncondition
   };
   const allQual6 = mkSix('qualified');
   const strat6 = mkSix('unsampled_stratified');
-  assert.equal(allQual6.diagnostics.newcomers.stratification.applied, true);
+  assert.equal(allQual6.diagnostics.newcomers.stratification.applied, false);
   assert.equal(strat6.diagnostics.newcomers.stratification.applied, true);
-  assert.equal(allQual6.diagnostics.newcomers.denominator, 5);
-  assert.deepEqual(
-    allQual6.items.find(i => i.id === 'low_rating_sales_performance').score_range,
-    strat6.items.find(i => i.id === 'low_rating_sales_performance').score_range,
-  );
-  const stratHtml = renderReport({ ...scoreBatch({ ...structuredClone(batchFixture), candidates: [structuredClone(batchFixture.candidates[0])] }, profile), candidates: [allQual6] }, batchFixture);
+  assert.equal(allQual6.diagnostics.newcomers.denominator, 6);
+  assert.equal(strat6.diagnostics.newcomers.denominator, 5);
+  const stratHtml = renderReport({ ...scoreBatch({ ...structuredClone(batchFixture), candidates: [structuredClone(batchFixture.candidates[0])] }, profile), candidates: [strat6] }, batchFixture);
   assert.match(stratHtml, /5 分位分层抽样与替补明细/);
 
   const b07Prop = structuredClone(batchFixture.candidates[0]);
@@ -1235,7 +1306,7 @@ test('B05–B08: Q31 grain/comparability/natural-period enforcement, uncondition
     b07DupExcl.items.find(i => i.id === 'low_rating_sales_performance').score_range,
     b07SingleExcl.items.find(i => i.id === 'low_rating_sales_performance').score_range,
   );
-  assert.equal(b07DupExcl.diagnostics.newcomers.stratification.full_pool_size, 7);
+  assert.equal(b07DupExcl.diagnostics.newcomers.stratification.active_pool_size, 6);
 
   for (const reverse of [false, true]) {
     const b07Date = structuredClone(batchFixture.candidates[0]);
@@ -1354,7 +1425,7 @@ test('r59 Codex Rounds 2–6 scoring regressions: peak/inbound/merge guards, Q31
     { ...structuredClone(bm), family_id: 'f-ramp0', asin: 'SYN-R0', launch_date: '2026-11-01', status: 'excluded', old_reviews_predate_launch: true, ratings: { value: 5, unit: 'count', evidence: ['synthetic-evidence'] }, units_30d: { value: 0, unit: 'units', evidence: ['synthetic-evidence'] } },
     { ...structuredClone(bm), family_id: 'f-ramp0', asin: 'SYN-R0', launch_date: '2026-11-01', status: 'qualified', ratings: { value: 5, unit: 'count', evidence: ['synthetic-evidence'] }, units_30d: { value: 0, unit: 'units', evidence: ['synthetic-evidence'] } },
   ];
-  assert.equal(scoreCandidate(f5RampExcl, profile).diagnostics.newcomers.stratification.full_pool_size, 6);
+  assert.equal(scoreCandidate(f5RampExcl, profile).diagnostics.newcomers.stratification.active_pool_size, 6);
 
   // Round-2 Notes: forged isOperatingPeriod & same-layer stress dedup
   const fNoteFlat = fresh();
@@ -2225,6 +2296,7 @@ test('Step 2.1: Unified 85-pt objective core ranking puts 85/85 sample-pending c
     reason: '公开库初筛无实锤冲突，待实物核对。',
     evidence: evS,
   };
+  cardSeasonalCore83.judgments.applicable_public_requirements.prescreen_completed = true;
   const scOff = step2Make2027OffPeakScenarioFromBase(cardSeasonalCore83, 'sc-seas-83');
   cardSeasonalCore83.economics = buildPairedSeasonalOperatingPeriods({
     saleable_unit: cardSeasonalCore83.economics.saleable_unit,
@@ -2257,6 +2329,7 @@ test('Step 2.1: Unified 85-pt objective core ranking puts 85/85 sample-pending c
     reason: '公开库无实锤冲突，待拿样确认倒角细节。',
     evidence: [cardTieDeduct0Pending.evidence[0].id],
   };
+  cardTieDeduct0Pending.judgments.applicable_public_requirements.prescreen_completed = true;
 
   const batch = {
     schema_version: 1,
@@ -2308,8 +2381,8 @@ test('Step 2.1: Unified 85-pt objective core ranking puts 85/85 sample-pending c
     'zzz-sample-pending-85-core85',
     'mmm-seasonal-93-core83',
     'aaa-complete-97-core82',
-    'yyy-tie-core82-deduct0-wt93',
     'bbb-tie-core82-deduct3-total94',
+    'yyy-tie-core82-deduct0-wt93',
   ];
   assert.deepEqual(res.qualifying_order, expectedOrder);
   assert.deepEqual(res.candidates.map(c => c.candidate_id), expectedOrder);
@@ -2609,6 +2682,58 @@ test('sample_pending_qualifying gate (91/100 covered + deferred sample items nul
   assert.match(html, /按\s*100\s*套试算参考本金/);
   assert.doesNotMatch(html, /data-section="negotiation-shortlist"/);
   assert.match(html, /需把拿货价压到\s*¥[\d.,–-]+\s*才达标/);
+});
+
+test('V4 missing sample-only judgments stay null and qualify after clean public screens', () => {
+  const candidate = structuredClone(batchFixture.candidates[0]);
+  const sampleIds = ['existing_solution_fit', 'feasible_light_differentiation', 'storage_tolerance', 'transport_tolerance', 'routine_complexity'];
+  delete candidate.judgments.existing_solution_fit;
+  candidate.judgments.feasible_light_differentiation = null;
+  candidate.judgments.storage_tolerance = { anchor: null };
+  delete candidate.judgments.transport_tolerance;
+  candidate.judgments.routine_complexity = null;
+  for (const id of ['specific_design_rights', 'applicable_public_requirements']) candidate.judgments[id].prescreen_completed = true;
+
+  const result = scoreCandidate(candidate, profile);
+  assert.equal(result.qualification.mode, 'sample_pending_qualifying');
+  assert.deepEqual(result.sample_check_items.map(row => row.id), sampleIds);
+  assert.ok(result.sample_check_items.every(row => row.reason.includes('拿样')));
+  assert.ok(sampleIds.every(id => item(result, id).score === null));
+
+  for (const [id, flags] of [
+    ['transport_tolerance', { material_conflict: true }],
+    ['storage_tolerance', { supported: false }],
+    ['routine_complexity', { proven_conflict: true }],
+    ['existing_solution_fit', { complete_set_verified: false }],
+    ['existing_solution_fit', { bare_part_only: true }],
+    ['specific_design_rights', { prescreen_completed: undefined }],
+    ['applicable_public_requirements', { prescreen_completed: false }],
+  ]) {
+    const changed = structuredClone(candidate);
+    changed.judgments[id] = { ...changed.judgments[id], ...flags };
+    assert.equal(scoreCandidate(changed, profile).qualification.counts_toward_target, false, id);
+  }
+});
+
+test('V4 below-floor scenarios for two aliases of one factory still need another factory quote', () => {
+  const candidate = structuredClone(batchFixture.candidates[0]);
+  const original = candidate.economics.scenarios[0];
+  original.cost_ledger.lines.find(row => row.id === 'procurement').amount_usd = 24;
+  original.factory_id = 'factory-old-listing';
+  original.seller_member_id = 'same-real-member';
+  const alias = { ...structuredClone(original), id: 'factory-alias-quote', factory_id: 'factory-new-listing' };
+  alias.cost_ledger.id = alias.id;
+  const another = { ...structuredClone(original), id: 'another-factory-quote', factory_id: 'factory-second-listing', seller_member_id: 'second-real-member' };
+  another.cost_ledger.id = another.id;
+  candidate.economics.scenarios.push(alias, another);
+
+  const shared = scoreCandidate(candidate, profile);
+  assert.ok(shared.diagnostics.economics.margin_range[1] < 0.30);
+  assert.equal(shared.diagnostics.economics.second_factory_quote_needed, true);
+
+  alias.seller_member_id = 'other-factory-member';
+  const distinct = scoreCandidate(candidate, profile);
+  assert.equal(distinct.diagnostics.economics.second_factory_quote_needed, false);
 });
 
 test('Scoring & judgment guards (#4, #17, H7, H8, M8): strong/moderate #17, #4 grain/stat rejections vs family_units, prescreen_completed, hard_ban, and reviews_inspected', () => {

@@ -5,11 +5,15 @@ import { join } from 'node:path';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { detectRawPii, sanitizeDiagnosticText } from '../src/contracts.mjs';
 import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
+import { readSelectionWorkflowLine } from '../src/selection-evidence.mjs';
+import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { renderReport } from '../src/report.mjs';
+import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import {
   buildBatchJsonl,
   parseBatchOutputJsonl,
   buildWorkflowTaskRequest,
+  prepareWorkflowTaskRequest,
   parseWorkflowTaskResult,
   freezeWorkflowTaskContext,
   extractStructuredResponsePayload,
@@ -23,6 +27,7 @@ import {
   parseFactoryInquiryChecklistResult,
 } from '../src/openai/index.mjs';
 import { makeStage4OrganizerTrayCandidate } from './helpers/stage4-fixtures.mjs';
+import { recorded } from './helpers/card-receipts.mjs';
 
 const r59Profile = JSON.parse(
   readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url), 'utf8'),
@@ -60,6 +65,32 @@ function wrapBatchLineEnvelope(customId, obj) {
   };
 }
 
+test('V4 return diagnosis excludes Q&A from active requests and imports the archived notice silently', () => {
+  const archived = recorded.return_cause_saddened_to_return;
+  const prepared = prepareWorkflowTaskRequest('return-cause-diagnosis', archived.task_input);
+  const originalRequestIds = prepared.archivedRequests.map(build => workflowLogicalRequestId(prepared.task, prepared.input, build(prepared.input)));
+  assert.deepEqual(originalRequestIds, [
+    'wf:return-cause-diagnosis:964a548fa49d9698193b004644ebfde58627825ada311d9c84623ff36e023f4c',
+    'wf:return-cause-diagnosis:e75832b20958af57e59d30e9bbdfcea737c0b2e13269d09096deac5961257ec9',
+    'wf:return-cause-diagnosis:7ced0acc4390151abac0d279dc4ad29ab095a06318faaf269c7353ea7a08eab4',
+  ]);
+  const input = { ...archived.task_input, qa_total_count: 14, qa_count_only: true,
+    qa_items: [{ qa_id: 'legacy-question', question: 'Does it fit?' }] };
+  const request = buildReturnCauseDiagnosisRequest(input);
+  assert.doesNotMatch(JSON.stringify(request), /Q&A|qa_items|qa_count|missing_qa_body_text|legacy-question/);
+
+  const legacy = structuredClone(archived.raw_model_output);
+  legacy.missing_evidence_flags = ['missing_qa_body_text'];
+  legacy.missing_evidence_notes_zh = ['缺可核 Q&A 正文（仅返回 14 条计数）'];
+  const legacyResult = parseReturnCauseDiagnosisResult(legacy, input);
+  assert.equal(legacyResult.valid, true);
+  assert.ok(legacyResult.causes.length > 0);
+  assert.doesNotMatch(JSON.stringify(legacyResult), /Q&A|missing_qa_body_text/);
+
+  const active = { ...legacy, missing_evidence_flags: [], missing_evidence_notes_zh: [] };
+  assert.deepEqual(parseReturnCauseDiagnosisResult(active, { ...input, qa_items: [] }).causes, legacyResult.causes);
+});
+
 test('Stage 5A Poteto Guard: zero user-facing "旺旺" wording in src/report.mjs and src/scoring.mjs (keeping internal wangwang_questions key)', () => {
   const guardedFiles = [
     new URL('../src/report.mjs', import.meta.url),
@@ -79,6 +110,8 @@ test('Stage 5A Poteto Guard: zero user-facing "旺旺" wording in src/report.mjs
   // Verify scoring.mjs sample-deferred label uses "1688 问厂" instead of "旺旺"
   const cand = structuredClone(syntheticFixture.candidates[0]);
   cand.id = 'cand-stage5a-label-check';
+  cand.judgments.specific_design_rights.prescreen_completed = true;
+  cand.judgments.applicable_public_requirements.prescreen_completed = true;
   const evId = cand.evidence[0].id;
   cand.judgments.routine_complexity = {
     anchor: null,
@@ -93,7 +126,7 @@ test('Stage 5A Poteto Guard: zero user-facing "旺旺" wording in src/report.mjs
   assert.doesNotMatch(rcItem.label, /旺旺/);
 });
 
-test('Stage 5A ② ReturnCauseDiagnosis: strict variant binding, honest complaint vs return labeling, missing Q&A/text guards, zero refund back-calc, and Batch compatibility', () => {
+test('Stage 5 return diagnosis binds the variant, distinguishes returns and complaints, and supports Batch', () => {
   const taskInput = {
     form_id: 'form-syn-mahjong-rack-20in',
     product_label: '20寸实木麻将架四件套',
@@ -276,10 +309,10 @@ test('Stage 5A ② ReturnCauseDiagnosis: strict variant binding, honest complain
   };
   assert.throws(() => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(badSku), taskInput), /variant_sku|sku_verified/i);
 
-  // Guard 5: Missing Q&A flag required when qa_count_only is true
+  // Archived counts carry no missing-text obligation.
   const missingQaFlag = structuredClone(validOutput);
   missingQaFlag.missing_evidence_flags = [];
-  assert.throws(() => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(missingQaFlag), taskInput), /missing_qa_body_text/i);
+  assert.deepEqual(parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(missingQaFlag), taskInput).missing_evidence_flags, []);
 
   // Guard 6: Aggregate count-only input (zero texts) MUST be insufficient_evidence with causes=[]
   const countOnlyInput = {
@@ -499,6 +532,8 @@ test('Stage 5A HTML Rendering: renders ② Return-Cause & ③ 5-Bullet 1688 Chec
     specSha256: '2'.repeat(64),
     specVersion: 1,
   });
+  cand.judgments.specific_design_rights.prescreen_completed = true;
+  cand.judgments.applicable_public_requirements.prescreen_completed = true;
   const evId = cand.evidence[0].id;
   cand.judgments.routine_complexity = {
     anchor: null,
@@ -611,7 +646,7 @@ test('Stage 5A HTML Rendering: renders ② Return-Cause & ③ 5-Bullet 1688 Chec
   assert.ok(idxSample > 0 && idxReturn > idxSample && idxInquiry > idxReturn, '② and ③ must render beneath 拿样／1688 问厂待核清单');
 
   assert.match(html, /拿样／1688 问厂待核清单/);
-  assert.match(html, /缺可核 Q&amp;A 正文/);
+  assert.doesNotMatch(html, /缺可核 Q&amp;A 正文/);
   assert.match(html, /买家抱怨／可能导致退货/);
   assert.match(html, /Box corner crushed in transit, had to return it\./);
   assert.match(html, /不从差评反推退款率/);
@@ -675,14 +710,14 @@ test('Stage 5A Round 1 Astra Regressions (STD-1..3, SPEC-2..5): provider normali
   assert.equal(batchLine.jsonl.includes('202-555-0147'), false, 'US phone must be redacted before outbound dispatch');
   assert.equal(batchLine.jsonl.includes('D:/fixture/packing.pdf'), false, 'source_file local path must be stripped');
   const wireUserPayload = JSON.parse(req.input[1].content[0].text);
-  assert.equal(wireUserPayload.qa_total_count, 12);
-  assert.equal(wireUserPayload.qa_count_only, true);
+  assert.equal(wireUserPayload.qa_total_count, undefined);
+  assert.equal(wireUserPayload.qa_count_only, undefined);
   assert.equal(wireUserPayload.reviews[0].review_id, 'r-ss-1');
   assert.equal(wireUserPayload.reviews[0].stars, 2);
   assert.equal(wireUserPayload.reviews[0].sku_verified, true);
   assert.equal(wireUserPayload.reviews[0].variant_sku, 'WOOD');
 
-  // The native SKU is matched. Only the requested Q&A body is missing.
+  // A historical diagnosis retains the matched native SKU.
   const providerOut = {
     schema_version: 1,
     contract: 'ReturnCauseDiagnosis',
@@ -724,14 +759,11 @@ test('Stage 5A Round 1 Astra Regressions (STD-1..3, SPEC-2..5): provider normali
   });
   assert.equal(parsedProvider.valid, true);
 
-  // Missing `missing_qa_body_text` when `questions: 12` was supplied must throw
-  assert.throws(
-    () => parseReturnCauseDiagnosisResult(
-      wrapResponsesEnvelope({ ...providerOut, missing_evidence_flags: ['missing_sku_matched_review_text'] }),
-      { ...ctx, questions: 12, reviews: [providerReview] },
-    ),
-    /missing_qa_body_text/,
+  const withLegacyCount = parseReturnCauseDiagnosisResult(
+    wrapResponsesEnvelope({ ...providerOut, missing_evidence_flags: [] }),
+    { ...ctx, questions: 12, reviews: [providerReview] },
   );
+  assert.deepEqual(withLegacyCount.missing_evidence_flags, []);
 
   // STD-2: Chinese product-tier reviews pass detectRawPii AND Batch output round-trip verbatim without rewriting "三层瓦楞"
   assert.equal(detectRawPii('It jammed. 第二层卡住了。'), null);
@@ -1024,6 +1056,8 @@ test('Stage 5A Round 1 Astra Regressions (SPEC-6..10c): threshold SSOT, slot 1-5
 
   // Direct scored candidate accepted by buildFactoryInquiryChecklistRequest + HTML refuses unvalidated/cross-card attachments & normalizes legacy "旺旺"
   const cand = makeStage4OrganizerTrayCandidate(syntheticFixture.candidates[0], { specSha256: '3'.repeat(64), specVersion: 1 });
+  cand.judgments.specific_design_rights.prescreen_completed = true;
+  cand.judgments.applicable_public_requirements.prescreen_completed = true;
   cand.judgments.routine_complexity = {
     anchor: null,
     sample_check_required: true,
@@ -1062,7 +1096,7 @@ test('Stage 5A Round 1 Astra Regressions (SPEC-6..10c): threshold SSOT, slot 1-5
   const validHtml = renderReport(scoreBatch(baseBatch, r59Profile), baseBatch);
   assert.equal(validHtml.includes('.local/trials/fixture/private-comments.json'), false, 'relative .local path must be scrubbed');
   assert.match(validHtml, /缺可核同变体原文/, 'missing_sku_matched_review_text must never be masked by a single Q&A note');
-  assert.match(validHtml, /缺可核 Q&amp;A 正文/);
+  assert.doesNotMatch(validHtml, /缺可核 Q&amp;A 正文/);
 });
 
 
@@ -1194,4 +1228,26 @@ test('Synthetic Terra contract fixtures: saddened-to-return semantic preservatio
     disclaimer: '本结论仅为公开信息初步排查提示，不构成最终法律放行或正式法律意见。',
   }));
   assert.equal(negatedDisclaimerRights.valid, true);
+});
+
+test('a signed historical diagnosis can cite original review 31 when the current card projects the first 30', () => {
+  const example = recorded.return_cause_saddened_to_return;
+  const input = structuredClone(example.task_input);
+  input.reviews.unshift(...Array.from({ length: 30 }, (_, i) => ({
+    review_id: 'another-' + i, stars: 1, text: 'Fragile hinge. '.repeat(60), sku_verified: false,
+  })));
+  const judge = prepareWorkflowTaskRequest('review-judge', {
+    ...input, candidate_spec: input.target_spec, item_id: 'existing_solution_fit',
+  });
+  const reviewRows = request => JSON.parse(request.input[1].content[0].text).reviews.filter(r => r.stars <= 3 && r.text);
+  assert.equal(reviewRows(judge.request).length, 30);
+  assert.ok(reviewRows(judge.request).every(r => [...r.text].length <= 500));
+  assert.ok(reviewRows(judge.archivedRequests[0](judge.input)).some(r => [...r.text].length > 500));
+  const prepared = prepareWorkflowTaskRequest('return-cause-diagnosis', input);
+  const historic = prepared.archivedRequests[0](prepared.input);
+  const receipt = { status: 'ready', content_status: 'usable', task: prepared.task, result: example.raw_model_output,
+    receipt: { logical_request_id: workflowLogicalRequestId(prepared.task, input, historic) } };
+  assert.equal(JSON.parse(prepared.request.input[1].content[0].text).reviews.filter(r => r.stars <= 3 && r.text).length, 30);
+  const packet = { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+  assert.ok(readSelectionWorkflowLine(packet, prepared.task)?.result.causes.length);
 });

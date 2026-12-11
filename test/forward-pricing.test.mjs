@@ -1,16 +1,11 @@
 import test from 'node:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { runCliMem } from './helpers/test-fixtures.mjs';
 import assert from 'node:assert/strict';
-import { estimateGate1A2027, solveMinPriceForMargin2027 } from '../src/fba-calculator.mjs';
+import { calculateProfitHealthcheck2027, estimateGate1A2027, solveMinPriceForMargin2027 } from '../src/fba-calculator.mjs';
 import { computeSteadyStateVolumetricHeadhaul2027 } from '../src/evergreen-scenario.mjs';
 import { runOptionalTerraWorkflowTask } from '../src/pipeline.mjs';
 import { analyzeMainstreamPriceBand, tightenClusterBands } from '../src/price-band.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { STAGE4_AS_OF_DATE, makeDatedKeepaReceipt } from './helpers/stage4-fixtures.mjs';
-import { makeSingleSkuCheckout } from './helpers/checkout-fixtures.mjs';
 
 function scenario(overrides = {}) {
   return {
@@ -81,46 +76,33 @@ function quoteFor(store, formId, overrides = {}) {
   }).quote;
 }
 
-test('daily preliminary screening retains the $2 coupon and $1 Prime discount at the $50.01 payable cliff', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'discounted-quote-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const db = join(dir, 'quotes.sqlite');
-  const store = openSelectionStore(db);
-  const formId = 'stacked-discount';
-  register(store, formId);
+test('stacked coupon and Prime discounts cross the fee tier at a $50.01 payable price', () => {
   const pkg = { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 2 };
   const freight = computeSteadyStateVolumetricHeadhaul2027({ pkg, fx_cny_per_usd: 7.2 });
-  const common = scenario({
-    pkg, fx_cny_per_usd: 7.2, fee_category: 'Home and Kitchen', refund_fraction: 0.05,
-    headhaul: freight.headhaul_spec, headhaul_usd: freight.amount_usd, placement_split_option: 'amazon_optimized',
-    identical_cartons_count: 10, steady_state_replenishment: true,
-  });
-  const scenarios = [
-    { ...common, id: 'regular', price_usd: 49.99 },
-    { ...common, id: 'discounted', price_usd: 52.99, list_price_usd: 55.99,
-      ongoing_coupon_usd: 2, prime_exclusive_discount_usd: 1 },
-  ];
-  const quote = makeSingleSkuCheckout({
-    factory_id: 'fixture-factory', observed_at: '2026-11-22', raw_readback_ref: 'fixture:100-sets',
+  const check = calculateProfitHealthcheck2027(scenario({
+    pkg,
+    price_usd: 50.01,
+    list_price_usd: 53.01,
+    ongoing_coupon_usd: 2,
+    prime_exclusive_discount_usd: 1,
+    fee_category: 'Home and Kitchen',
+    refund_fraction: 0.05,
+    fx_cny_per_usd: 7.2,
+    headhaul: freight.headhaul_spec,
+    headhaul_usd: freight.amount_usd,
+    placement_split_option: 'amazon_optimized',
+    identical_cartons_count: 10,
+    steady_state_replenishment: true,
+    order_units: 100,
+    goods_cny_total: 11056,
     domestic_freight_cny_total: 0,
-    sku: { component_id: 'jig', offer_id: 'offer', sku_id: 'sku', unit_price_cny: 110.56 },
-  });
-  try {
-    store.recordSourcingQuote1688({ ...quote, form_id: formId });
-  } finally {
-    store.close();
-  }
-  const input = join(dir, 'scenarios.json');
-  writeFileSync(input, JSON.stringify({ as_of_date: '2026-11-22', items: [{ form_id: formId, scenarios }] }));
-  const run = await runCliMem(['daily-batch', '--db', db, '--input', input]);
-  assert.equal(run.code, 0, run.stderr);
-  const { batch_report } = JSON.parse(run.stdout);
-  assert.equal(batch_report.gate1a[0].proceed_to_gate1b, true);
-  const [result] = batch_report.gate1b;
-  assert.equal(result.margin_interval_verdict, 'crosses_30pct', result.reason);
-  assert.deepEqual(result.interior_cliff_failing_prices_usd, [50.01]);
-  assert.equal((result.margin_range[0] * 100).toFixed(2), '29.33');
-  assert.equal(result.proceed_to_gate2_3, false);
+  }));
+  assert.equal(check.net_effective_price_usd, 50.01);
+  const realized = check.realized_2027_off_peak;
+  assert.equal(realized.status, 'verified');
+  assert.equal(realized.margin_pct, 29.33);
+  assert.equal(realized.meets_30pct_floor, false);
+  assert.equal(realized.ad_15pct_margin, 0.1353969865);
 });
 
 test('heavy single-coupon discounts at the >=20% r59 boundary and <=90d newcomers stay outside regular and cluster price bands', () => {

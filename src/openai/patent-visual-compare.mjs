@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { buildStructuredTaskRequest, DETERMINISTIC_MATH_KEYS, validateResponsesModelOptions } from './task-request.mjs';
+import { archivedTransportRequest, buildStructuredTaskRequest, DETERMINISTIC_MATH_KEYS, validateResponsesModelOptions } from './task-request.mjs';
 import { deepFreeze, isPlainObject, assertPlainObject } from '../utils/objects.mjs';
 import { assertNonemptyString, assertNoRawPii, containsRawEmail, containsSecretToken } from '../contracts.mjs';
 import { extractStructuredResponsePayload } from './response-envelope.mjs';
@@ -400,17 +400,17 @@ export function buildPatentVisualCompareRequest(input, options = {}) {
 }
 
 export function archivedPatentVisualCompareV1Request(input, options = {}) {
-  return patentVisualWire(input, options, PATENT_VISUAL_COMPARE_JSON_SCHEMA, {
+  return archivedTransportRequest(patentVisualWire(input, options, PATENT_VISUAL_COMPARE_JSON_SCHEMA, {
     interleaveLabels: false,
     schemaName: 'design_patent_visual_comparator_v1',
-  });
+  }));
 }
 
 export function archivedPatentVisualCompareRequest(input, options = {}) {
-  return patentVisualWire({ patent_legal_status: 'active', ...input }, options, ARCHIVED_PATENT_OUTPUT_SCHEMA, {
+  return archivedTransportRequest(patentVisualWire({ patent_legal_status: 'active', ...input }, options, ARCHIVED_PATENT_OUTPUT_SCHEMA, {
     interleaveLabels: false,
     schemaName: 'design_patent_visual_comparator_v1',
-  });
+  }));
 }
 
 export function upcastPatentVisualCompareV1ToV2(rawOutput) {

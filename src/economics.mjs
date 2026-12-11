@@ -184,6 +184,29 @@ function ledgerCouponFee(input, priceUsd, enabled = true) {
   return { campaignUnits, includeFlatFee, basis, fee };
 }
 
+// The maximum repeat-order goods price keeps freight and all other costs fixed.
+// A negative result means that even free goods cannot meet the margin floor.
+export function targetGoodsCnyFor30Pct(calculation, ledger = {}) {
+  if (!calculation) return null;
+  const inputs = ledger?.source_inputs;
+  const procurement = ledger?.lines?.find(line => line.id === 'procurement');
+  const freight = ledger?.lines?.find(line => line.id === 'domestic_freight');
+  const fx = [inputs?.fx_cny_per_usd, inputs?.fx_usdcny, ledger?.fx_cny_per_usd,
+    procurement?.fx_cny_per_usd, freight?.fx_cny_per_usd].find(value => finite(value) && value > 0);
+  const floorToCent = value => Math.floor((value + 1e-9) * 100) / 100;
+  const goodsUsd = calculation.procurement_cap_at_30pct_usd;
+  if (finite(goodsUsd) && fx) return floorToCent(goodsUsd * fx);
+
+  const landedCny = calculation.landed_domestic_cap_at_30pct_cny ??
+    (finite(calculation.landed_domestic_cap_at_30pct_usd) && fx ? calculation.landed_domestic_cap_at_30pct_usd * fx : null);
+  const freightUsd = calculation.lines?.find(line => line.id === 'domestic_freight')?.amount_usd ?? freight?.amount_usd;
+  if (!finite(landedCny)) return null;
+  if (freightUsd === 0 || calculation.bare_goods_screening === true || calculation.cost_basis === 'bare_goods_1688') {
+    return floorToCent(landedCny);
+  }
+  return finite(freightUsd) && fx ? floorToCent(landedCny - freightUsd * fx) : null;
+}
+
 export function calculateEconomics(input, options = {}) {
   const isR59Plus = (options.profileRevision ?? 59) >= 59;
   const pricing = resolveEffectivePricing(input);
@@ -268,7 +291,7 @@ export function calculateEconomics(input, options = {}) {
     } else if (skuRes.present && procLine && procLine.status !== 'pending') {
       const skuCheck = validateSkuLinesR58(skuRes.skuLines, procLine.order_units, procLine.amount_usd, [
         procLine.fx_cny_per_usd, input.fx_cny_per_usd, input.source_inputs?.fx_cny_per_usd,
-      ]);
+      ], procLine.regular_goods_cny_total);
       if (!skuCheck.valid) {
         r58ProcInvalid = true;
       } else {
@@ -671,39 +694,27 @@ export function calculateEconomics(input, options = {}) {
         };
         VERIFIED_LINE_RATIONALS.set(otherLine, couponFeeR59.exact_usd_rational);
       }
-      if (!options.requireFeeBasis && map.has('collection') && finite(input.collection_rate) && input.collection_rate >= 0 && input.collection_rate < 1) {
-        const colLine = map.get('collection');
-        const nonDeferredAmz = amazonDeductions
-          .filter(k => map.get(k)?.status !== 'deferred')
-          .map(k => map.get(k)?.amount_usd);
-        if (colLine && colLine.status !== 'pending' && nonDeferredAmz.every(v => finite(v) && v >= 0)) {
-          const amzList = [...nonDeferredAmz, ...(otherLine.payee === 'amazon' ? [otherLine.amount_usd] : [extraCouponAmazonDeductionUsd])];
-          const recomputedPayout = collectionFromDisbursement({
-            net_revenue_usd: p * (1 - r),
-            rate: input.collection_rate,
-            amazon_deductions_usd: amzList,
-          });
-          colLine.amount_usd = recomputedPayout.collection_usd;
-        }
-      }
     }
   }
 
-  if (options.requireFeeBasis && r != null) {
+  if (r != null && (options.requireFeeBasis || finite(input.referral_terms?.referral_fraction))) {
     refundComponents = netReferral({ ...input.referral_terms,
       price_usd: p, refund_fraction: r });
-    fraction(input.collection_rate, 'collection_rate');
     const referral = map.get('referral');
     if (referral) {
       if (referral.status === 'not_applicable' && refundComponents.net_usd !== 0) throw new TypeError('Referral terms contradict a not-applicable referral line.');
       referral.amount_usd = refundComponents.net_usd;
       referral.components = [...new Set([...(Array.isArray(referral.components) ? referral.components : []), 'referral_after_refunds', 'refund_administration'])];
     }
-    const other = map.get('other_applicable');
-    if (other?.amount_usd > 0) {
-      if (!['amazon', 'external'].includes(other.payee)) throw new TypeError('A positive other_applicable cost must identify its amazon or external payee.');
-      if (other.payee === 'amazon') amazonDeductions.push('other_applicable');
+  }
+  if (options.requireFeeBasis && r != null) fraction(input.collection_rate, 'collection_rate');
+  const other = map.get('other_applicable');
+  if (other?.amount_usd > 0) {
+    if (options.requireFeeBasis && !['amazon', 'external'].includes(other.payee)) {
+      throw new TypeError('A positive other_applicable cost must identify its amazon or external payee.');
     }
+    if (other.payee === 'amazon') amazonDeductions.push('other_applicable');
+    if (other.payee === 'external' && finite(other.amazon_portion_usd)) extraCouponAmazonDeductionUsd = other.amazon_portion_usd;
   }
   const deferred = REQUIRED_COSTS.filter(k => map.get(k)?.status === 'deferred');
   if (deferred.length) {
@@ -716,7 +727,8 @@ export function calculateEconomics(input, options = {}) {
       throw new TypeError('Deferred outcomes must retain null amounts, not asserted zeros');
     }
   }
-  if (options.requireFeeBasis && r != null && map.has('collection') && !r58ReturnsInvalid &&
+  if (finite(input.collection_rate) && input.collection_rate >= 0 && input.collection_rate < 1 && r != null &&
+    map.has('collection') && map.get('collection').status !== 'pending' && !r58ReturnsInvalid &&
     amazonDeductions.every(key => deferred.includes(key) || (map.has(key) && finite(map.get(key).amount_usd) && map.get(key).status !== 'pending'))) {
     payoutComponents = collectionFromDisbursement({ net_revenue_usd: p * (1 - r), rate: input.collection_rate,
       amazon_deductions_usd: [
@@ -820,9 +832,9 @@ export function calculateEconomics(input, options = {}) {
     net_cost_usd: complete ? round(cost) : null,
     contribution_usd: complete ? round(contribution) : null,
     margin: complete ? contribution / net : null,
-    advertising_15pct_usd: round(p * 0.15),
-    advertising_scenario_contribution_usd: complete ? round(contribution - p * 0.15) : null,
-    advertising_scenario_margin: complete ? (contribution - p * 0.15) / net : null,
+    advertising_15pct_usd: round(p * BUSINESS_THRESHOLDS.ad_sensitivity_fraction),
+    advertising_scenario_contribution_usd: complete ? round(contribution - p * BUSINESS_THRESHOLDS.ad_sensitivity_fraction) : null,
+    advertising_scenario_margin: complete ? (contribution - p * BUSINESS_THRESHOLDS.ad_sensitivity_fraction) / net : null,
     // Bare-goods cap holds domestic_freight and recovery_credit fixed; distinct from landed_domestic_cap_at_30pct_usd.
     procurement_cap_at_30pct_usd: complete ? round(net * 0.7 - (cost - map.get('procurement').amount_usd)) : null,
     scoring_supported: supported,
@@ -832,6 +844,19 @@ export function calculateEconomics(input, options = {}) {
   };
 }
 
+
+export function applyScenarioCalculation(scenario, calculation) {
+  const ledger = scenario.cost_ledger;
+  for (const line of calculation.lines) {
+    if (line.id === 'referral' || line.id === 'collection' || (line.id === 'other_applicable' && line.coupon_fee_included)) {
+      Object.assign(ledger.lines.find(original => original.id === line.id), line);
+    }
+  }
+  const evidence = scenario.price_anchor?.evidence ?? [];
+  scenario.calculation = calculation;
+  scenario.margin = { ...scenario.margin, value: calculation.margin, unit: 'fraction', evidence: scenario.margin?.evidence ?? evidence };
+  scenario.contribution_usd = { ...scenario.contribution_usd, value: calculation.contribution_usd, unit: 'USD', evidence: scenario.contribution_usd?.evidence ?? evidence };
+}
 
 function ratMatchesSupply(suppliedNum, exactRat) {
   const sRat = toBigRat(suppliedNum);
@@ -1192,7 +1217,8 @@ export function evaluateEarlyScreen(input, options = {}) {
   let skuLinesConflict = !fxCheck.valid;
   let activeSkuLines = null;
   let order_units = rawOrderUnits;
-  let goods_cny_per_unit = rawGoodsCnyPerUnit;
+  const goods_cny_per_unit = rawGoodsCnyPerUnit;
+  const regularGoodsTotal = input.regular_goods_cny_total ?? null;
   const skuRes = resolveConsistentSkuLines(input, input?.procurement && typeof input.procurement === 'object' ? input.procurement : null);
   if (skuRes.conflict) {
     skuLinesConflict = true;
@@ -1213,10 +1239,10 @@ export function evaluateEarlyScreen(input, options = {}) {
         skuLineOrderedMismatch = true;
       }
     }
-    if (goods_cny_per_unit === null && rawProcurementUsd === null && orderPlan.per_allocated_set_goods_cny !== null) {
-      goods_cny_per_unit = orderPlan.per_allocated_set_goods_cny;
-    }
   }
+  const validSettlement = regularGoodsTotal === null ||
+    (finite(regularGoodsTotal) && regularGoodsTotal >= 0 && orderPlan?.sku_lines.length > 1);
+  if (!validSettlement) skuLinesConflict = true;
 
   if (order_units !== undefined && order_units !== null && (!finite(order_units) || order_units <= 0)) {
     throw new TypeError('Supplied order_units must be positive.');
@@ -1293,14 +1319,15 @@ export function evaluateEarlyScreen(input, options = {}) {
   }
   let exactProcRational = null;
   if (orderPlan) {
-    if (orderPlan.per_allocated_set_goods_cny === null || !finite(fx) || fx <= 0) {
+    if (orderPlan.per_allocated_set_goods_cny === null || !validSettlement || !finite(fx) || fx <= 0) {
       rawProc = null;
     } else {
-      let totalGoodsR = { n: 0n, d: 1n };
-      for (const l of orderPlan.sku_lines) {
-        const pr = toBigRat(l.unit_price_cny);
-        totalGoodsR = addBigRat(totalGoodsR, { n: BigInt(l.ordered_qty) * pr.n, d: pr.d });
-      }
+      const totalGoodsR = regularGoodsTotal === null
+        ? orderPlan.sku_lines.reduce((subtotal, line) => {
+            const price = toBigRat(line.unit_price_cny);
+            return addBigRat(subtotal, { n: BigInt(line.ordered_qty) * price.n, d: price.d });
+          }, toBigRat(0))
+        : toBigRat(regularGoodsTotal);
       const perSetCnyR = divBigRat(totalGoodsR, toBigRat(orderPlan.allocated_sets));
       const procUsdR = divBigRat(perSetCnyR, toBigRat(fx));
       exactProcRational = { num: procUsdR.n.toString(), den: procUsdR.d.toString() };
@@ -1759,25 +1786,11 @@ export function evaluateEarlyScreen(input, options = {}) {
   const effectiveOtherWithCoupon = resolvedOtherApplicable === null
     ? null
     : round(resolvedOtherApplicable + couponFeeUsd);
-  const predeclaredAmazonCouponInExternal = couponAlreadyInOther && other_payee !== 'amazon' && requiredCouponFeeUsd > 0
-    ? requiredCouponFeeUsd
-    : 0;
-
   const amazonKnown = referral !== null && collectionRateValid &&
     [resolvedFulfillmentUsd, resolvedPlacementUsd, storageUsd, resolvedReturnsProcessing,
       other_payee === 'amazon' ? resolvedOtherApplicable : 0]
       .every(value => finite(value) && value >= 0) &&
     (defer_return_outcomes || (finite(returns_disposal_usd) && returns_disposal_usd >= 0));
-  const amazonDeductions = amazonKnown
-    ? [referral.net_usd, resolvedFulfillmentUsd, resolvedPlacementUsd, storageUsd, resolvedReturnsProcessing,
-      ...(defer_return_outcomes ? [] : [returns_disposal_usd]),
-      ...(couponFeeUsd > 0 ? [couponFeeUsd] : (predeclaredAmazonCouponInExternal > 0 ? [predeclaredAmazonCouponInExternal] : [])),
-      ...(other_payee === 'amazon' && resolvedOtherApplicable > 0 ? [resolvedOtherApplicable] : [])]
-    : null;
-  const payout = amazonDeductions
-    ? collectionFromDisbursement({ net_revenue_usd: price_usd * (1 - refund_fraction), amazon_deductions_usd: amazonDeductions, rate: collection_rate })
-    : null;
-
   const line = (lineId, amount, basis, status = amount === null ? 'pending' : 'estimated') => ({
     id: lineId, amount_usd: amount, status, basis,
   });
@@ -1801,6 +1814,7 @@ export function evaluateEarlyScreen(input, options = {}) {
     {
       ...line('procurement', procurementUsd, goodsPromoClear ? `${order_units ?? 100}-unit regular repeat-order unit procurement` : 'Unconfirmed or promotional goods quote'),
       ...(orderPlan && procurementUsd !== null ? { order_units: orderPlan.allocated_sets, sku_lines: orderPlan.sku_lines } : {}),
+      ...(regularGoodsTotal !== null && procurementUsd !== null ? { regular_goods_cny_total: regularGoodsTotal } : {}),
       ...(!orderPlan && procCnyDerivation && procurementUsd !== null ? { cny_derivation: procCnyDerivation } : {}),
     },
     domesticLine,
@@ -1823,11 +1837,12 @@ export function evaluateEarlyScreen(input, options = {}) {
     defer_return_outcomes
       ? { id: 'returns_disposal', amount_usd: null, status: 'deferred', basis: 'Paired return disposition and recovery deferred in initial screen' }
       : line('returns_disposal', finite(returns_disposal_usd) && returns_disposal_usd >= 0 ? round(returns_disposal_usd) : null, 'Return disposition cost'),
-    line('collection', payout ? payout.collection_usd : null, collectionRateValid ? 'Collection fee on estimated Amazon disbursement' : 'Missing collection rate'),
+    line('collection', null, collectionRateValid ? 'Collection fee on estimated Amazon disbursement' : 'Missing collection rate', amazonKnown ? 'estimated' : 'pending'),
     {
       ...line('other_applicable', effectiveOtherWithCoupon,
         effectiveOtherWithCoupon === 0 ? 'Declared ordinary scenario has no extra conditional charge' : effectiveOtherWithCoupon === null ? 'Missing other_applicable_usd declaration' : (requiredCouponFeeUsd > 0 ? `${couponBasisLabel} plus declared conditional charges` : 'Additional applicable charge'),
         effectiveOtherWithCoupon === 0 ? 'not_applicable' : effectiveOtherWithCoupon === null ? 'pending' : 'estimated'),
+      payee: other_payee,
       ...(requiredCouponFeeUsd > 0 ? {
         coupon_fee_included: true,
         coupon_campaign_units: couponCampaignUnits,
@@ -1849,7 +1864,7 @@ export function evaluateEarlyScreen(input, options = {}) {
   });
   const earlyKitIncomplete = earlyKitCheck.is_cross_factory_or_incomplete;
   const costLedger = {
-    id, saleable_unit, price_usd, refund_fraction,
+    id, saleable_unit, price_usd, refund_fraction, collection_rate,
     ...(earlyKitIncomplete
       ? { single_factory_complete_kit: false }
       : (earlyKitCheck.resolved_factory_id ? { factory_id: earlyKitCheck.resolved_factory_id } : {})),
@@ -1864,6 +1879,7 @@ export function evaluateEarlyScreen(input, options = {}) {
     assumptions, lines,
   };
   const ledger = calculateEconomics(costLedger, { profileRevision: rev });
+  costLedger.lines.find(row => row.id === 'collection').amount_usd = ledger.lines.find(row => row.id === 'collection').amount_usd;
   if (earlyKitIncomplete) {
     ledger.single_factory_complete_kit = earlyKitCheck;
   }
@@ -2002,7 +2018,7 @@ export function evaluateEarlyScreen(input, options = {}) {
     returns_processing_components: returnsComponents,
     ...(headhaulRes.a4_applied ? { headhaul_a4_applied: headhaulRes.a4_applied } : {}),
     packaging_redesign_shortlist: packagingRedesignShortlist,
-    target_goods_cny_for_30pct: procurementCap !== null && finite(fx) && fx > 0 ? Math.max(0, Math.round(procurementCap * fx * 100) / 100) : null,
+    target_goods_cny_for_30pct: targetGoodsCnyFor30Pct(ledger, { fx_cny_per_usd: fx }),
     second_factory_quote_needed: !marginComplete ? null : !marginPass,
     second_factory_quote_note: !marginComplete
       ? null
@@ -2038,3 +2054,135 @@ export function evaluateEarlyScreen(input, options = {}) {
   };
 }
 
+function collectPrimaryScenariosFromCandidate(inputCand) {
+  const econ = inputCand?.economics;
+  if (!econ || typeof econ !== 'object') return [];
+  if (Array.isArray(econ.operating_periods)) {
+    return econ.operating_periods.flatMap(p => (Array.isArray(p?.scenarios) ? p.scenarios : []));
+  }
+  return Array.isArray(econ.scenarios) ? econ.scenarios : [];
+}
+
+function isPeakOperatingContainer(period, scenarios = []) {
+  if (Array.isArray(period?.months) && period.months.length > 0) {
+    const sorted = [...period.months].sort((a, b) => a - b);
+    if (sorted.length === 3 && sorted[0] === 10 && sorted[1] === 11 && sorted[2] === 12) return true;
+    if (sorted.length === 4 && sorted[0] === 1 && sorted[1] === 10 && sorted[2] === 11 && sorted[3] === 12) return true;
+    return period.months.every(m => Number.isInteger(m) && m >= 10 && m <= 12);
+  }
+  const firstSales = scenarios.find(s => s?.cost_ledger?.fee_context?.sales?.from)?.cost_ledger?.fee_context?.sales;
+  return Boolean(firstSales?.from && firstSales.from >= '2027-10-01');
+}
+
+function windowsEqual(a, b) {
+  if (!a || !b) return false;
+  if (typeof a === 'string' && typeof b === 'string') return a === b;
+  return Boolean(a.from && a.through && b.from && b.through && a.from === b.from && a.through === b.through);
+}
+
+function buildCliffStressObject(templateLedger, targetPoint, cliff, { id, label, saleableUnit, operatingPeriodId = null }) {
+  const stressLedger = structuredClone(templateLedger);
+  stressLedger.id = id;
+  stressLedger.price_usd = targetPoint.price_usd;
+  delete stressLedger.list_price_usd;
+  delete stressLedger.net_effective_price_usd;
+  delete stressLedger.ongoing_coupon_usd;
+  delete stressLedger.ongoing_coupon_pct;
+  delete stressLedger.prime_exclusive_discount_usd;
+  delete stressLedger.prime_exclusive_discount_pct;
+  stressLedger.sensitivity_only = true;
+  const fulLine = stressLedger.lines.find(l => l.id === 'fulfillment');
+  if (fulLine && finite(targetPoint.fulfillment_usd)) {
+    fulLine.amount_usd = targetPoint.fulfillment_usd;
+    fulLine.basis = `Gate 1A $50.00 tier-cliff stress comparison ($${targetPoint.price_usd} -> ${targetPoint.price_band})`;
+    if (fulLine.fee_basis && typeof fulLine.fee_basis === 'object' && targetPoint.price_band) {
+      fulLine.fee_basis.price_band = targetPoint.price_band;
+    }
+  }
+  const refLine = stressLedger.lines.find(l => l.id === 'referral');
+  if (refLine && finite(targetPoint.referral_usd)) {
+    refLine.amount_usd = targetPoint.referral_usd;
+    refLine.basis = `Gate 1A $50.00 tier-cliff referral recalculated at $${targetPoint.price_usd}`;
+  }
+  const colLine = stressLedger.lines.find(l => l.id === 'collection');
+  if (colLine && finite(targetPoint.collection_usd)) {
+    colLine.amount_usd = targetPoint.collection_usd;
+    colLine.basis = `Gate 1A $50.00 tier-cliff collection recalculated at $${targetPoint.price_usd}`;
+  }
+  return {
+    id,
+    label,
+    stress_type: 'price_cliff_50',
+    ...(operatingPeriodId ? { operating_period_id: operatingPeriodId } : {}),
+    saleable_unit: saleableUnit,
+    coherent: true,
+    assumptions: [
+      cliff.sweet_spot_note || `Gate 1A $50.00 FBA 配送费跳档对照（跳幅 +$${cliff.cliff_jump_usd ?? 0}）。`,
+    ],
+    cost_ledger: stressLedger,
+  };
+}
+
+export function attachGate1APriceCliffStress(inputCand, gate1aRecord) {
+  const cliffScenarios = (gate1aRecord?.scenarios ?? []).filter(s => s?.price_cliff_50?.status === 'verified');
+  if (cliffScenarios.length === 0) return;
+
+  const econ = inputCand?.economics;
+  if (!econ || typeof econ !== 'object') return;
+  const existingStress = Array.isArray(econ.stress_scenarios) ? [...econ.stress_scenarios] : [];
+  const existingIds = new Set(existingStress.map(s => s?.id).filter(Boolean));
+
+  const attachForContainer = (templateSc, cliff, periodId = null) => {
+    if (!templateSc?.cost_ledger || !Array.isArray(templateSc.cost_ledger.lines)) return;
+    const fulLine = templateSc.cost_ledger.lines.find(l => l?.id === 'fulfillment');
+    if (fulLine && (fulLine.status === 'pending' || fulLine.amount_usd === null)) return;
+    const pts = (cliff.points ?? []).filter(p => (p.price_usd === 49.99 || p.price_usd === 50.00) && p.status === 'verified');
+    for (const pt of pts) {
+      const suffix = pt.price_usd === 49.99 ? '49-99' : '50-00';
+      const stressId = periodId ? `gate1a-price-cliff-${periodId}-${suffix}` : `gate1a-price-cliff-${suffix}`;
+      if (existingIds.has(stressId)) continue;
+      existingIds.add(stressId);
+      existingStress.push(buildCliffStressObject(templateSc.cost_ledger, pt, cliff, {
+        id: stressId,
+        label: `${periodId ? `[${periodId}] ` : ''}$50 费档甜点压力对照（$${pt.price_usd.toFixed(2)}）`,
+        saleableUnit: econ.saleable_unit,
+        operatingPeriodId: periodId,
+      }));
+    }
+  };
+
+  if (Array.isArray(econ.operating_periods) && econ.operating_periods.length > 0) {
+    for (const period of econ.operating_periods) {
+      const pScens = Array.isArray(period?.scenarios) ? period.scenarios : [];
+      const templateSc = pScens.find(s => s?.cost_ledger && Array.isArray(s.cost_ledger.lines));
+      if (!templateSc) continue;
+      const periodSalesWin = period.sales_window ?? templateSc.cost_ledger?.fee_context?.sales ?? null;
+      const directMatch = cliffScenarios.find(cs =>
+        (period.id && cs.operating_period_id && cs.operating_period_id === period.id) ||
+        (periodSalesWin && cs.sales_window && windowsEqual(cs.sales_window, periodSalesWin)) ||
+        (period.id && cs.id?.includes(period.id)),
+      );
+      // NEVER copy non-peak Gate 1A cliff rates onto an Oct-Dec peak period or pending fulfillment panel!
+      const isPeak = isPeakOperatingContainer(period, pScens);
+      const nonPeakTemplateOk = !isPeak &&
+        (!periodSalesWin || (periodSalesWin.from >= '2027-01-15' && periodSalesWin.through <= '2027-10-14'));
+      const matchedCliff = directMatch?.price_cliff_50 ??
+        (nonPeakTemplateOk ? cliffScenarios.find(cs => !cs.operating_period_id)?.price_cliff_50 : null);
+      if (!matchedCliff) continue;
+      attachForContainer(templateSc, matchedCliff, period.id ?? 'period');
+    }
+  } else {
+    const primaryScenarios = collectPrimaryScenariosFromCandidate(inputCand);
+    const templateSc = primaryScenarios.find(s => s?.cost_ledger && Array.isArray(s.cost_ledger.lines));
+    if (templateSc) {
+      const tplSalesWin = templateSc.cost_ledger?.fee_context?.sales ?? null;
+      const isPeakFlat = isPeakOperatingContainer(null, primaryScenarios) ||
+        Boolean(tplSalesWin && tplSalesWin.through > '2027-10-14' && tplSalesWin.from >= '2027-10-01');
+      if (!isPeakFlat) {
+        attachForContainer(templateSc, cliffScenarios[0].price_cliff_50, null);
+      }
+    }
+  }
+
+  econ.stress_scenarios = existingStress;
+}

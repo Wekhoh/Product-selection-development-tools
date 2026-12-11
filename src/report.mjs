@@ -1,7 +1,7 @@
 // Self-contained, script-free Chinese Curatorial Studio (01 视觉策展室) report renderer (Revision 59+).
 import { BARE_GOODS_DISCLOSURE_ZH } from './business-thresholds.mjs';
 import { redactRawEmails, sanitizeDiagnosticText } from './contracts.mjs';
-import { ledgerMeetsMarginFloor } from './economics.mjs';
+import { ledgerMeetsMarginFloor, targetGoodsCnyFor30Pct } from './economics.mjs';
 import {
   evaluateSingleFactoryCompleteKit,
   INCOMPLETE_CROSS_FACTORY_KIT_NOTE_ZH,
@@ -9,9 +9,10 @@ import {
 import { extractNewcomerReviewOriginBreakdown } from './observations.mjs';
 import { R58_FONT_FACE_CSS } from './report-fonts.mjs';
 import {
-  packagingRescues, renderCardChecks, renderHoldingLedger, renderSelectionLedger, renderSpecPair,
+  goodsTargetText, packagingRescues, renderCardChecks, renderHoldingLedger, renderSelectionLedger, renderSpecPair,
   resolveR59FactoryInquiryChecklist, resolveR59ReturnCauseDiagnosis,
 } from './report-selection.mjs';
+import { procurementCapScenarios } from './selection-ledger.mjs';
 import { R58_STUDIO_CSS, R58_AI_SECTIONS_CSS } from './report-studio-css.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { isUsableActivePricingScenario, resolveScenarioComparabilityLinkage } from './scoring.mjs';
@@ -108,7 +109,7 @@ const REASONS = new Map([
   ['Duplicated family/shared-launch records have incompatible current observations.', '同家族或共享起步记录的当前观察互不兼容。'],
   ['True-zero rating median leaves the relative component unscored.', '真实评分数量中位数为零，相对数量分保持未评分。'],
   ['True-zero sales median supplies no sales ratio.', '真实销量中位数为零，不能计算销量比值。'],
-  ['A verified non-empty all-age sales reference T is required; missing T cannot default to 10.', '需要有据且非空的全龄销量参照中位数 T；缺失 T 时保持待补证，不自动按 10 件保底。'],
+  ['A verified non-empty all-age sales reference T is required; missing T cannot default to 10.', '需要有据且非空的全龄销量参照 T；缺失 T 时保持待补证，不自动按 10 件保底。'],
   ['All-age reference families need unique identities and supported sales, including real zeros; missing T stays pending.', '全龄销量参照家族须身份唯一且销量齐全（保留真实零）；缺失 T 保持待补证。'],
   ['Unresolved or invalid newcomer observations remain pending and block Q31 scoring.', '仍有未决或无效的新品记录，阻断 Q31 计分。'],
   ['Stratified sampling (unsampled_stratified) is only permitted when N_active > 5.', '仅在有效同任务新品池 N_active > 5 时才允许使用分层未抽样状态。'],
@@ -880,16 +881,7 @@ function extractMetricsSnapshot(candidate, rev = candidate?.profile_revision ?? 
     const u = procLine?.order_units ?? domLine?.order_units ?? si?.order_units ?? si?.complete_saleable_sets ?? null;
     return finite(u) && u > 0 ? u : null;
   }));
-  const capCandidateScenarios = activeLedgers.length
-    ? scenarios.filter(s => activeLedgers.includes(s?.input?.calculation))
-    : scenarios.filter(s => {
-      const cl = s?.input?.cost_ledger;
-      const c = s?.input?.calculation;
-      if (!c || cl?.sensitivity_only === true || cl?.sensitivity_only === 'true') return false;
-      if (s?.input?.coherent === false) return false;
-      if (validatedRefPrice && finite(c.price_usd) && c.price_usd > validatedRefPrice[1] + 1e-6) return false;
-      return true;
-    });
+  const capCandidateScenarios = procurementCapScenarios(target);
   const landedCapUsd = hasUnresolvedComparability ? null : minMaxRange(capCandidateScenarios.map(s => s?.input?.calculation?.landed_domestic_cap_at_30pct_usd));
   const landedCapCny = hasUnresolvedComparability ? null : minMaxRange(capCandidateScenarios.map(s => {
     const c = s?.input?.calculation;
@@ -900,24 +892,8 @@ function extractMetricsSnapshot(candidate, rev = candidate?.profile_revision ?? 
       ? c.landed_domestic_cap_at_30pct_usd * fx
       : null;
   }));
-  const targetGoodsCnyAt30Pct = minMaxRange(capCandidateScenarios.map(s => {
-    const c = s?.input?.calculation;
-    const cl = s?.input?.cost_ledger;
-    const si = cl?.source_inputs;
-    const procLineRaw = array(cl?.lines).find(l => l?.id === 'procurement');
-    const domLineRaw = array(cl?.lines).find(l => l?.id === 'domestic_freight');
-    const fx = [si?.fx_cny_per_usd, si?.fx_usdcny, cl?.fx_cny_per_usd, procLineRaw?.fx_cny_per_usd, domLineRaw?.fx_cny_per_usd]
-      .find(v => finite(v) && v > 0) ?? null;
-    const capCny = finite(c?.landed_domestic_cap_at_30pct_cny)
-      ? c.landed_domestic_cap_at_30pct_cny
-      : (finite(c?.landed_domestic_cap_at_30pct_usd) && fx !== null
-        ? c.landed_domestic_cap_at_30pct_usd * fx
-        : null);
-    if (capCny === null) return null;
-    const domUsd = array(c?.lines).find(l => l?.id === 'domestic_freight')?.amount_usd ?? domLineRaw?.amount_usd ?? null;
-    const domCny = finite(domUsd) && fx !== null ? domUsd * fx : 0;
-    return Math.max(0, capCny - domCny);
-  }));
+  const goodsCaps = capCandidateScenarios.map(s => targetGoodsCnyFor30Pct(s.input.calculation, s.input.cost_ledger));
+  const targetGoodsCnyAt30Pct = !hasUnresolvedComparability && goodsCaps.every(finite) ? minMaxRange(goodsCaps) : null;
   const stressMargins = minMaxRange(
     array(target?.diagnostics?.economics?.stress_scenarios)
       .filter(st => st?.excluded_from_active_pricing !== true)
@@ -972,6 +948,7 @@ function extractMetricsSnapshot(candidate, rev = candidate?.profile_revision ?? 
     targetGoodsCnyAt30Pct,
     formId: original?.discovery?.form_id ?? candidate?.candidate_id,
     candidateId: candidate?.candidate_id,
+    marginFailed: marginScreenStatus === 'fail',
     marginOnlyRejection: marginScreenStatus === 'fail' && failedChecks.every(c => c.id === 'margin'),
     margins,
     stressMargins,
@@ -1151,9 +1128,14 @@ function r57NewcomerDetails(result, rev = result?.profile_revision ?? 0) {
     const rampExcl = array(diagnostics.ramp_up_excluded);
     const rampZero = array(diagnostics.ramp_up_zero_sales);
     const denom = diagnostics.denominator;
+    const isCategoryMean = refs.scope === 'category_report_all_ages';
+    const referenceKind = isCategoryMean ? '类目均值' : '销量中位数';
+    const salesGrain = isCategoryMean ? '类目月报每款平均销量'
+      : refs.grain === 'family_representative' ? '每家族一个代表 ASIN 估算'
+      : refs.grain === 'parent_units' ? '去重父体月销量口径' : '声明的家族销量';
     const tLead = diagnostics.no_qualifying_examples
       ? escape(string(diagnostics.absence_note, '所查范围内无同任务正常起步新品样板')) + '；少评价与自然曝光各记 0 支持分，不代表无法进入此市场。'
-      : `独立类目参照：${escape(numberText(refs.family_count))}个去重家族，近30天销量中位数 T = ${escape(numberText(refs.sales_median))} 件${refs.floor_applied ? `（小类目 10 件保底生效，T_eff = ${escape(numberText(refs.effective_sales_median))} 件）` : ''}。销量粒度：${refs.grain === 'family_representative' ? '每家族一个代表ASIN估算' : refs.grain === 'parent_units' ? '去重父体月销量口径' : '声明的家族销量'}。`;
+      : `独立类目参照：${escape(numberText(refs.family_count))}${isCategoryMean ? '款类目样本' : '个去重家族'}，近30天${referenceKind} T = ${escape(numberText(refs.sales_median))} 件${refs.floor_applied ? `（小类目 10 件保底生效，T_eff = ${escape(numberText(refs.effective_sales_median))} 件）` : ''}。销量粒度：${salesGrain}。`;
     const selLead = pair.length
       ? `最终入选样本 S*（${pair.length} 款，分母 D = ${escape(numberText(denom ?? Math.max(pair.length, 2)))}）：${pair.map(entry => escape(`${entry.family_id} / ${entry.asin}`)).join('；')}。`
       : diagnostics.no_qualifying_examples
@@ -1202,6 +1184,10 @@ function r57NewcomerDetails(result, rev = result?.profile_revision ?? 0) {
     };
     const reviewAnomalies = rev >= 59 ? array(diagnostics.review_anomaly_advisories) : [];
     const anomalyByAsin = new Map(reviewAnomalies.filter(a => string(a?.asin).trim()).map(a => [string(a.asin).trim().toUpperCase(), a]));
+    const watchNotes = members.filter(member => typeof member.review_anomaly_advisory === 'string' && member.review_anomaly_advisory.trim());
+    const marketWatchHtml = watchNotes.length
+      ? `<div class="quiet-surface"><strong>新品评论市场观察</strong><ul class="brief-list">${watchNotes.map(member => `<li>${escape(scrubShareableText(member.asin))} · ${escape(scrubShareableText(member.review_anomaly_advisory))}</li>`).join('')}</ul></div>`
+      : '';
     const keepaAnomalySummaryHtml = reviewAnomalies.length
       ? `<div class="quiet-surface" data-section="keepa-review-anomalies"><p class="muted"><strong>Keepa 评论变动提示（非阻断 · 零扣分）：</strong></p><ul class="brief-list">${reviewAnomalies.map(adv => `<li>${escape(renderKeepaAdvisoryText(adv))}</li>`).join('')}</ul></div>`
       : '';
@@ -1213,7 +1199,7 @@ function r57NewcomerDetails(result, rev = result?.profile_revision ?? 0) {
       <p class="muted">${selLead}</p>
       ${policyLine}
       ${stratHtml}
-      ${loneHtml}${keepaAnomalySummaryHtml ? `\n      ${keepaAnomalySummaryHtml}` : ''}
+      ${loneHtml}${marketWatchHtml}${keepaAnomalySummaryHtml ? `\n      ${keepaAnomalySummaryHtml}` : ''}
       ${rampNote}
       ${examples.length ? `<dl class="kv-rows">${examples.map(example => {
         const raw = members.find(member => member?.family_id === example.family_id && member?.asin === example.asin) ?? {};
@@ -1234,7 +1220,7 @@ function r57NewcomerDetails(result, rev = result?.profile_revision ?? 0) {
           : (rev >= 59 && typeof raw.keepa_review_anomaly_advisory === 'string' && raw.keepa_review_anomaly_advisory.trim()
             ? `<p class="muted">Keepa 评论变动：${escape(scrubShareableText(raw.keepa_review_anomaly_advisory))}</p>`
             : '');
-        return `<div class="kv-row"><dt><span class="mono-id">${escape(example.family_id)}</span>${pairKeys.has(`${example.family_id}\0${example.asin}`) ? ' · 已选示例 S*' : ' · 参照样本'}</dt><dd><div class="kv-main">评价数 ${escape(observed(raw.ratings))} · 近30天销量 ${escape(observed(raw.units_30d))} · 少评价得分 ${escape(numberText(example.score))} / 4${ageTag}</div><p class="muted">实际数量分 ${escape(numberText(example.actual_score))}；销量／参照中位数 ${escape(numberText(example.sales_ratio))}；销量封顶 ${escape(numberText(example.sales_ceiling))}。</p>${revOriginLine}${keepaAdvLine}${typeof raw.reason === 'string' ? `<p class="muted">纳入理由：${escape(raw.reason)}</p>` : ''}<p class="muted">自然曝光 ${escape(observed(natural.input))}（${natural.source_label === 'sif_with_sellersprite_corroboration' ? 'SIF占比＋SellerSprite旁证' : 'SIF单来源占比'}）· ${natural.score === null || natural.score === undefined ? escape(reasonText(natural.reason)) : `自然得分 ${escape(numberText(natural.score))} / 1`}${natural.input?.period ? ` · ${escape(readable(natural.input.period))}` : ''}</p>${natural.keyword_counts ? `<p class="muted">自然／广告词数：SellerSprite ${escape(numberText(natural.keyword_counts.sellersprite?.organic))} / ${escape(numberText(natural.keyword_counts.sellersprite?.ad))}；SIF ${escape(numberText(natural.keyword_counts.sif?.organic))} / ${escape(numberText(natural.keyword_counts.sif?.ad))}。</p>` : ''}${natural.coverage_exposure_mismatch && natural.coverage_exposure_diagnosis ? `<p class="ink-fail"><strong>自然诊断：</strong>${escape(natural.coverage_exposure_diagnosis)}</p>` : ''}</dd></div>`;
+        return `<div class="kv-row"><dt><span class="mono-id">${escape(example.family_id)}</span>${pairKeys.has(`${example.family_id}\0${example.asin}`) ? ' · 已选示例 S*' : ' · 参照样本'}</dt><dd><div class="kv-main">评价数 ${escape(observed(raw.ratings))} · 近30天销量 ${escape(observed(raw.units_30d))} · 少评价得分 ${escape(numberText(example.score))} / 4${ageTag}</div><p class="muted">实际数量分 ${escape(numberText(example.actual_score))}；销量／${isCategoryMean ? '类目均值' : '参照中位数'} ${escape(numberText(example.sales_ratio))}；销量封顶 ${escape(numberText(example.sales_ceiling))}。</p>${revOriginLine}${keepaAdvLine}${typeof raw.reason === 'string' ? `<p class="muted">纳入理由：${escape(raw.reason)}</p>` : ''}<p class="muted">自然曝光 ${escape(observed(natural.input))}（${natural.source_label === 'sif_with_sellersprite_corroboration' ? 'SIF占比＋SellerSprite旁证' : 'SIF单来源占比'}）· ${natural.score === null || natural.score === undefined ? escape(reasonText(natural.reason)) : `自然得分 ${escape(numberText(natural.score))} / 1`}${natural.input?.period ? ` · ${escape(readable(natural.input.period))}` : ''}</p>${natural.keyword_counts ? `<p class="muted">自然／广告词数：SellerSprite ${escape(numberText(natural.keyword_counts.sellersprite?.organic))} / ${escape(numberText(natural.keyword_counts.sellersprite?.ad))}；SIF ${escape(numberText(natural.keyword_counts.sif?.organic))} / ${escape(numberText(natural.keyword_counts.sif?.ad))}。</p>` : ''}</dd></div>`;
       }).join('')}</dl>` : ''}
       ${members.some(member => member?.effective_status && member.effective_status !== 'qualified') ? `<details class="quiet-fold"><summary>未纳入新品参照的其他榜单记录（${members.filter(m => m?.effective_status && m.effective_status !== 'qualified').length}）</summary><ul>${members.filter(member => member?.effective_status && member.effective_status !== 'qualified').map(member => `<li><span class="mono-id">${escape(member.family_id ?? member.asin ?? '未命名记录')}</span>（${escape(MEMBER_STATES[member.effective_status] ?? member.effective_status)}）：${escape(reasonText(member.reason))}</li>`).join('')}</ul></details>` : ''}
     </section>`;
@@ -2153,9 +2139,11 @@ function renderR58SculpturalLedger(snapshot, queueLabel) {
       deltaHtml = `<span class="ink-pass">${SVG_UP} +${escape(numberText(pts))} pts 高于红线</span> · <span class="muted">广告前净毛利</span>`;
     } else if (snapshot.marginFloorStatus === 'fail') {
       const pts = (snapshot.margins[1] - 0.3) * 100;
-      const targetGoodsHint = snapshot.targetGoodsCnyAt30Pct
-        ? ` · <span class="ink-fail">需把拿货价压到 ¥${escape(rangeText(snapshot.targetGoodsCnyAt30Pct))} 才达标</span>`
-        : '';
+      const caps = snapshot.targetGoodsCnyAt30Pct;
+      let targetGoodsHint = '';
+      if (caps) {
+        targetGoodsHint = ` · <span class="ink-fail">${goodsTargetText(caps)}</span>`;
+      }
       deltaHtml = `<span class="ink-fail">${SVG_DOWN} ${escape(numberText(pts))} pts 低于红线</span> · <span class="muted">${snapshot.isSensitivity ? '同精度试算' : '广告前净毛利'}</span>${targetGoodsHint}`;
     } else if (snapshot.marginFloorStatus === 'cross') {
       const isExcludedOrDeferred = snapshot.target?.queue === 'excluded' || snapshot.target?.queue === 'deferred';
@@ -2678,6 +2666,10 @@ function r59PriceBandBannersAndObservationBar(original, rev = 59) {
     : '';
 
   let html = '';
+  if (refPrice.flexible_comparable_pricing === true || pb.flexible_comparable_pricing === true ||
+      pb.mature_regular_band?.flexible_comparable_pricing === true) {
+    html += '<p class="muted" data-section="functional-comparable-pricing">微升级款·参考同功能款定价</p>';
+  }
   if (isAllYoungBlueOcean) {
     const bannerSuffix = isConditionalPostCoupon
       ? '当前按未剔除大额券的条件性在售净价留痕观察，不冒充剔除大额券后的稳态常规价，不阻断评估。'
@@ -2755,7 +2747,6 @@ const STAGE5_RETURN_CATEGORY_LABELS = Object.freeze({
 });
 
 const STAGE5_MISSING_FLAG_LABELS = Object.freeze({
-  missing_qa_body_text: '缺可核 Q&A 正文',
   missing_sku_matched_review_text: '缺可核同变体原文',
   review_counts_only_no_text: '仅有评论总数、缺可核原文',
   unverified_variant_attribution: '评论未核实对应目标变体',
@@ -2784,8 +2775,8 @@ function r59ReturnCauseDiagnosisSection(result, original, rev = 59) {
 
   const rawFlags = array(diag.missing_evidence_flags).filter(f => typeof f === 'string' && f.trim());
   const rawNotes = array(diag.missing_evidence_notes_zh).filter(n => typeof n === 'string' && n.trim());
-  const flagTexts = rawFlags.map(f => STAGE5_MISSING_FLAG_LABELS[f] ?? scrubShareableText(f)).filter(Boolean);
-  const noteTexts = rawNotes.map(n => scrubShareableText(n)).filter(Boolean);
+  const flagTexts = rawFlags.filter(f => f !== 'missing_qa_body_text').map(f => STAGE5_MISSING_FLAG_LABELS[f] ?? scrubShareableText(f));
+  const noteTexts = rawNotes.filter(note => !note.includes('Q&A')).map(note => scrubShareableText(note));
   const missingTexts = [...flagTexts];
   for (const note of noteTexts) {
     if (!missingTexts.some(existing => existing === note)) {
@@ -2796,7 +2787,8 @@ function r59ReturnCauseDiagnosisSection(result, original, rev = 59) {
     ? `<p class="muted"><strong>证据缺口披露：</strong>${missingTexts.map(t => escape(t)).join('；')}</p>`
     : '';
 
-  const causes = array(diag.causes).filter(c => c && typeof c === 'object' && !Array.isArray(c));
+  const causes = array(diag.causes).filter(c => c && typeof c === 'object' &&
+    (!c.citations?.length || c.citations.some(citation => citation.source_type !== 'qa')));
   const causesHtml = causes.length > 0
     ? `<ul class="brief-list">${causes.map(cause => {
         const actInfo = cause.actionability === 'structural_defect_trap'
@@ -2812,11 +2804,9 @@ function r59ReturnCauseDiagnosisSection(result, original, rev = 59) {
         const specNote = scrubShareableText(string(cause.purchased_spec_note));
         const counterNote = scrubShareableText(string(cause.counter_evidence_zh));
         const hookNote = scrubShareableText(string(cause.factory_verification_hook_zh));
-        const cits = array(cause.citations).filter(c => c && typeof c === 'object');
+        const cits = array(cause.citations).filter(c => c && typeof c === 'object' && c.source_type !== 'qa');
         const citLines = cits.map(c => {
-          const srcTag = c.source_type === 'qa'
-            ? 'Q&A'
-            : (finite(c.stars) ? `${numberText(c.stars)}★` : '低星评');
+          const srcTag = finite(c.stars) ? `${numberText(c.stars)}★` : '低星评';
           const skuTag = scrubShareableText(string(c.variant_sku));
           const verTag = c.sku_verified === true ? '已核同变体' : (c.sku_verified === false ? '非目标或未核实变体' : '变体归属未知');
           const quote = scrubShareableText(string(c.excerpt));
@@ -2826,7 +2816,8 @@ function r59ReturnCauseDiagnosisSection(result, original, rev = 59) {
       }).join('')}</ul>`
     : '';
 
-  const execSummary = scrubShareableText(string(diag.summary_zh));
+  const summary = string(diag.summary_zh);
+  const execSummary = summary.includes('Q&A') ? '' : scrubShareableText(summary);
   const disclaimer = scrubShareableText(string(diag.disclaimer_zh, '仅基于抽查原文诊断，不从差评反推退款率，不改动 21 项评分与 30% 毛利筛线。'));
   const targetSku = scrubShareableText(string(diag.target_variant_sku));
 
@@ -3505,6 +3496,6 @@ export function renderReport(result, batch = {}, reportOptions = {}) {
   ${renderComparisonMatrix(candidates, originals, reportSnaps, rev, procurementColumn)}
   ${r59PackagingRedesignAppendix(packaging)}
   ${r57BatchContext(presentation)}
-  ${renderHoldingLedger(result, reportSnaps, packaging, { escape, reasonText, rangeText })}
+  ${renderHoldingLedger(result, reportSnaps, packaging, { escape, reasonText })}
   <footer class="report-footer"><p>评分反映本轮证据与已确认试评规则。未知不按零计，不把已知部分折算为100分；初步评分、供应验证、主人决定与实际经营效果分别核验。</p><p>规则版本：修订 ${escape(result?.profile_revision ?? '未知')} · 离线单文件零外部请求</p></footer></main></body></html>`;
 }

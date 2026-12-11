@@ -3,31 +3,35 @@ import { DEFAULT_CODEX_MODEL, runCodexEvidenceReview } from './openai/codex-runn
 import { freezeEvidenceReviewPacket } from './openai/evidence-review.mjs';
 import { readFileSync } from 'node:fs';
 import { designPatentIds, designPatentScope } from './design-patent-scope.mjs';
-import { buildCardReviewPacket, cardEconomicsSha256 } from './card-review-packet.mjs';
+import { buildCardReviewPacket, matchesReviewedEconomics } from './card-review-packet.mjs';
 import { bindPatentDrawingManifest, fetchPublicUsDesignPatentDrawings } from './openai/patent-visual-compare.mjs';
-import { resolveFactoryInquiryEligibility, resolvePackageCompressionTriggered } from './openai/stage5-return-inquiry.mjs';
+import { normalizeReturnCauseInput, resolveFactoryInquiryEligibility, resolvePackageCompressionTriggered } from './openai/stage5-return-inquiry.mjs';
 import { CARD_RUBRIC_ITEMS, freezeWorkflowTaskContext, prepareWorkflowTaskRequest } from './openai/workflow-tasks.mjs';
 import { findWorkflowAttempt } from './openai/idempotent-executor.mjs';
 import { executeProviderLookup } from './provider-lookups.mjs';
+import { createForegroundProviders } from './selection-foreground.mjs';
 import { applyPeerComparabilityRulings, collectPrimaryContainersForChecks, normalizeComparabilityTargetKey, primaryPricingAsins } from './peer-comparability-rulings.mjs';
 import { attachCandidateEvidenceReview, runOptionalFactoryInquiryChecklist, runOptionalTerraWorkflowTask } from './pipeline.mjs';
 import { BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
 import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
-import { readSelectionWorkflowLine } from './selection-evidence.mjs';
+import { peerMatchPackets, readSelectionWorkflowLine } from './selection-evidence.mjs';
+import { specMatcherPeerPhoto } from './openai/peer-spec-matches.mjs';
 import { resolveWorkflowImages } from './selection-artifacts.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { scoreCandidate } from './scoring.mjs';
 
+const SOLUTION_FIT_TASK = 'review-judge:existing_solution_fit';
 const STEP5_FIELDS = {
   'review-judge': 'review_judge',
-  'review-judge:supported_opportunity': 'supported_opportunity',
-  'review-judge:purchase_entry_match': 'purchase_entry_match',
+  ...Object.fromEntries(CARD_RUBRIC_ITEMS.filter(item => item !== 'feasible_light_differentiation')
+    .map(item => ['review-judge:' + item, item])),
   'return-cause-diagnosis': 'return_cause_diagnosis',
   'rights-prescreen': 'rights_prescreen',
   'factory-inquiry-1688': 'factory_inquiry_1688',
 };
 const SYNTHESIS = 'card-qualitative-synthesis';
-const LOCAL_STEP5_TASKS = Object.keys(STEP5_FIELDS).filter(task => task !== 'rights-prescreen');
+const REQUIRED_STEP5_TASKS = Object.keys(STEP5_FIELDS);
+const LOCAL_STEP5_TASKS = REQUIRED_STEP5_TASKS.filter(task => task !== 'rights-prescreen');
 
 export function isIncompleteRightsPrescreen(output) {
   if (!output || typeof output !== 'object') return false;
@@ -85,15 +89,21 @@ export function readCardStep5Receipts(packets, form, baseDir, {
         if (previous && !(previous.output.status === 'unknown' && rubricSha &&
             rubricInputShas.get(part) !== rubricSha && !packets?.[part])) continue;
         if (part.startsWith('review-judge:')) {
-          if (sources && value.evidence_refs.some(ref => !sources.has(ref))) continue;
+          if (sources && value.evidence_refs.some(ref => !sources.has(ref) && !line.input.reviews?.some(r => r.review_id === ref))) continue;
           if (stored && value.status === 'unknown' && expectedInputShas?.has(part) &&
               expectedInputShas.get(part) !== rubricSha) continue;
           rubricInputShas.set(part, rubricSha);
         }
-        facts.set(key, { task: part, output: value, route: value.route ?? null, sha: line.receipt_sha256 });
+        const bound = part === 'review-judge' ? { ...value, target_variant_sku: line.input.target_variant_sku,
+          target_variant_asin: line.input.target_variant_asin } : value;
+        facts.set(key, { task: part, output: bound, route: value.route ?? null, sha: line.receipt_sha256,
+          ...(part === SOLUTION_FIT_TASK ? { input: line.input } : {}) });
       }
     } else {
-      facts.set(task + ':' + subjectId, { task, output, route: resolvedRoute, sha: line.receipt_sha256 });
+      if (task === 'review-judge') output = { ...output, target_variant_sku: line.input.target_variant_sku,
+        target_variant_asin: line.input.target_variant_asin };
+      facts.set(task + ':' + subjectId, { task, output, route: resolvedRoute, sha: line.receipt_sha256,
+        ...(task === SOLUTION_FIT_TASK ? { input: line.input } : {}) });
       if (task.startsWith('review-judge:') || task === 'rights-prescreen') rubricInputShas.set(task, inputSha);
     }
     if (!stored) {
@@ -128,7 +138,7 @@ export function readCardStep5Receipts(packets, form, baseDir, {
     return !designPatentIds(row.patent_id).some(id => completePatentOfferKeys.has(`${id}:${row.factory_offer_id ?? ''}`));
   });
   const attachments = {
-    qualitative_inputs: { evidence: [...new Set(entries.filter(fact => !fact.task.includes(':')).map(fact => fact.sha))] },
+    qualitative_inputs: { evidence: [...new Set(entries.filter(fact => !fact.task.includes(':') || fact.task === SOLUTION_FIT_TASK).map(fact => fact.sha))] },
     rubrics: entries.filter(fact => fact.task.startsWith('review-judge:')),
     patent_visual_comparisons: dedupedPatComparisons,
   };
@@ -137,7 +147,7 @@ export function readCardStep5Receipts(packets, form, baseDir, {
     const target = ['rights-prescreen', 'review-judge'].includes(task) ? attachments.qualitative_inputs : attachments;
     target[STEP5_FIELDS[task]] = output;
   }
-  const missing = Object.keys(STEP5_FIELDS).filter(task => !facts.has(task + ':' + form.form_id));
+  const missing = REQUIRED_STEP5_TASKS.filter(task => !facts.has(task + ':' + form.form_id));
   const cited = designPatentScope(attachments.qualitative_inputs.rights_prescreen?.specific_design_rights, publicDesignPatents).applicable;
   const compared = new Set(attachments.patent_visual_comparisons
     .filter(row => !row.view_gaps?.length && row.verdict !== 'insufficient_figures_needs_check')
@@ -147,7 +157,7 @@ export function readCardStep5Receipts(packets, form, baseDir, {
   return { attachments, missing, missingPatents, rubricInputShas };
 }
 
-function qualitativeRubricAnchors(profile, itemId) {
+export function qualitativeRubricAnchors(profile, itemId) {
   const item = profile?.group_budgets?.flatMap(group => group.items ?? []).find(row => row.id === itemId);
   const mapping = item?.mapping;
   if (!mapping || !Array.isArray(mapping.anchors)) return null;
@@ -160,51 +170,95 @@ function qualitativeRubricAnchors(profile, itemId) {
     ...(mapping.evidence_requirement ? { evidence_requirement: mapping.evidence_requirement } : {}),
     tiers: mapping.anchors.map((anchor, index) => ({
       support_level: tierLabels[index] ?? `tier_${index}`,
+      score: anchor.score,
       meaning: anchor.meaning ?? anchor.evidence ?? '',
     })),
   };
 }
 
-function summarizeMultiMonthKeepaForRubric(keepaFactsByAsin, keepaMonthlyByAsin = null) {
-  if (!keepaFactsByAsin || typeof keepaFactsByAsin !== 'object') return null;
-  const entries = Object.entries(keepaFactsByAsin);
-  if (!entries.length) return null;
-  return entries.slice(0, 12).map(([asin, facts]) => {
-    const extra = keepaMonthlyByAsin?.get(asin.trim().toUpperCase()) ?? null;
-    return {
-      asin,
-      date_window: facts?.date_window
-        ? { from: facts.date_window.from, through: facts.date_window.through, sampled_days: facts.date_window.sampled_days }
-        : null,
-      window_90d: facts?.window_90d
-        ? {
-            from: facts.window_90d.from,
-            through: facts.window_90d.through,
-            sampled_days: facts.window_90d.sampled_days,
-            median_usd: facts.window_90d.median_usd,
-            low_usd: facts.window_90d.low_usd,
-            high_usd: facts.window_90d.high_usd,
-          }
-        : null,
-      keepa_90d_steady: facts?.keepa_90d_steady ?? null,
-      ...(extra?.monthly_sold_by_month?.length ? { monthly_sold_by_month: extra.monthly_sold_by_month } : {}),
-      ...(extra?.bsr_median_by_month?.length ? { bsr_median_by_month: extra.bsr_median_by_month } : {}),
-      review_trajectory: facts?.review_trajectory
-        ? {
-            start_reviews: facts.review_trajectory.start_reviews ?? null,
-            end_reviews: facts.review_trajectory.end_reviews ?? null,
-            dated_events: (facts.review_trajectory.events ?? []).slice(-8).map(ev => ({
-              at: ev.at ?? ev.date_to ?? null,
-              delta: ev.delta ?? null,
-              to_count: ev.to_count ?? null,
-            })),
-          }
-        : null,
-    };
+function summarizeMultiMonthKeepaForRubric(factsByAsin = {}, monthly, manifest) {
+  return Object.entries(factsByAsin ?? {}).flatMap(([asin, facts]) => {
+    const extra = monthly.get(asin);
+    const evidenceRef = manifest.find(row => row.evidence_ref === facts.receipt_sha256)?.evidence_ref;
+    if (!evidenceRef) return [];
+    const row = { asin, evidence_ref: evidenceRef, period: facts.period ?? [facts.window_90d?.from, facts.window_90d?.through],
+      regular_median_usd: facts.regular_median_usd ?? facts.keepa_90d_median_usd,
+      price_plateaus_90d: facts.price_plateaus_90d ?? [], window_90d_price_delta: facts.window_90d_price_delta ?? [],
+      aligned_review_events: facts.aligned_review_events ?? [], coupon_summary: facts.coupon_summary };
+    const monthlyRef = extra && manifest.find(source => source.evidence_ref === extra.evidence_ref || source.source === extra.source_file)?.evidence_ref;
+    if (monthlyRef) Object.assign(row, { monthly_evidence_ref: monthlyRef,
+      monthly_sold_by_month: extra.monthly_sold_by_month, bsr_median_by_month: extra.bsr_median_by_month });
+    return [row];
   });
 }
 
-function researchInput(task, { entry, form, candidate, score, profile, specBaseDir, store, evidenceReader, allow_on_demand_pending: ownerRequested }) {
+function researchSources(candidate) {
+  const seen = new Set();
+  return candidate.evidence.filter(row => {
+    if (!row.receipt_sha256 || row.source === row.receipt_sha256 || String(row.source).startsWith('review-judge:') ||
+        seen.has(row.receipt_sha256)) return false;
+    seen.add(row.receipt_sha256);
+    return true;
+  }).map(row => ({ evidence_ref: row.receipt_sha256, source: row.source, verified_on: row.verified_on ?? row.observed_at ?? null }));
+}
+
+function boundRows(rows, manifest) {
+  return rows.flatMap(row => {
+    const ref = manifest.find(source => source.evidence_ref === row.evidence_ref || source.source === row.source_file);
+    return ref ? [{ ...row, evidence_ref: ref.evidence_ref }] : [];
+  });
+}
+
+function inspectedFactoryFacts({ entry, candidate, form, store, specBaseDir, evidenceReader }) {
+  const admitted = new Map(candidate.evidence.map(row => [row.source, row.receipt_sha256]));
+  const originals = entry.quotes_1688 ?? entry.quotes ?? [];
+  return (store.getQuotesForForm?.(form.form_id) ?? []).flatMap(quote => {
+    if (quote.spec_version !== form.spec_version || quote.quote_status !== 'verified' || !quote.vision_receipt_sha256 ||
+        admitted.get(quote.quote_id) !== quote.vision_receipt_sha256) return [];
+    const original = originals.find(row => row.quote_id === quote.quote_id);
+    const line = original?.vision_receipt && readSelectionWorkflowLine(original.vision_receipt, '1688-vision',
+      { form, baseDir: specBaseDir, receiptLedger: store, evidenceReader });
+    const vision = line?.receipt_sha256 === quote.vision_receipt_sha256 ? line.result : quote.vision_inspection;
+    return [{ quote_id: quote.quote_id, receipt_sha256: quote.vision_receipt_sha256, observed_at: quote.observed_at,
+      actual_complete_sets: quote.actual_complete_sets, goods_cny_total: quote.goods_cny_total,
+      domestic_freight_cny_total: quote.domestic_freight_cny_total, pack_multiple: quote.pack_multiple,
+      package: quote.pkg ?? null, lead_time_days: quote.lead_time_days, sensitive_freebie_flags: vision?.sensitive_freebie_flags ?? quote.sensitive_freebie_flags,
+      material_details: { contains_wood_or_bamboo: vision?.contains_wood_or_bamboo, contains_magnet: vision?.contains_magnet,
+        spec_match_verdict: vision?.spec_match_verdict, component_gaps: vision?.component_gaps, wangwang_questions: vision?.wangwang_questions,
+        evidence_notes: vision?.dimension_weight_findings?.evidence_notes ?? vision?.evidence_notes,
+        listing_material: line?.input.listing_attributes?.material, selected_sku: original?.sku_label } }];
+  });
+}
+
+function amazonProductPhoto(entry, form, asin, baseDir, store, evidenceReader) {
+  for (const { packet, directory, inputBaseDir } of peerMatchPackets(entry.selection_evidence ?? {}, baseDir, evidenceReader)) {
+    const line = readSelectionWorkflowLine(packet, ['spec-matcher', 'spec-matcher-pack'],
+      { form, baseDir: directory, inputBaseDir, receiptLedger: store, evidenceReader });
+    if (!line) continue;
+    const packed = line.result.contract === 'SpecMatcherPack';
+    for (const peer of packed ? line.input.peers : [line.input]) {
+      const listing = peer.peer_listing ?? peer.subject_spec;
+      if (listing?.asin !== asin) continue;
+      const photo = specMatcherPeerPhoto(line.input, packed ? peer : null);
+      if (photo) return photo;
+    }
+  }
+  return null;
+}
+
+function mergedReviews(...groups) {
+  const reviews = new Map();
+  for (const rows of groups) {
+    for (const row of rows ?? []) {
+      const id = row.reviewId ?? row.review_id ?? row.id;
+      if (id && !reviews.has(id)) reviews.set(id, row);
+    }
+  }
+  return [...reviews.values()];
+}
+
+function researchInput(task, args) {
+  const { entry, form, candidate, score, profile, specBaseDir, store, evidenceReader, allow_on_demand_pending: ownerRequested } = args;
   const identity = { form_id: form.form_id, spec_version: form.spec_version, spec_sha256: form.spec_sha256 };
   const verifiedSourcing = {
     complete_set_verified: Boolean(candidate.selection_checks?.vision && candidate.selection_checks?.readback),
@@ -215,7 +269,9 @@ function researchInput(task, { entry, form, candidate, score, profile, specBaseD
       /^unverified_1688_offer_/i.test(cleanPhysical.structure)) {
     cleanPhysical.structure = form.product_family_key ?? form.form_id;
   }
+  const curatorHints = entry.curator_hints ?? JSON.parse(args.claim?.curator_hints_json ?? '{}');
   const saleableSpec = {
+    ...(Object.keys(curatorHints).length && { preliminary_curator_observations: curatorHints }),
     product_label: form.label,
     ...(form.summary ? { form_summary: form.summary } : {}),
     buyer_task: form.buyer_task,
@@ -224,25 +280,35 @@ function researchInput(task, { entry, form, candidate, score, profile, specBaseD
     ...cleanPhysical,
     verified_1688_sourcing: verifiedSourcing,
   };
-  const reviews = entry.review_judge_input?.reviews ?? entry.return_cause_diagnosis_input?.reviews ?? entry.reviews;
   const targetSku = entry.review_judge_input?.target_variant_sku ?? entry.return_cause_diagnosis_input?.target_variant_sku ??
     candidate.screening?.reference_price_usd?.target_variant_sku ?? null;
   const targetAsin = candidate.screening?.reference_price_usd?.target_variant_asin;
+  const targetTokens = entry.review_judge_input?.target_sku_tokens ?? entry.return_cause_diagnosis_input?.target_sku_tokens ??
+    candidate.screening?.reference_price_usd?.target_sku_tokens;
+  const mainEntries = candidate.screening?.main_entries ?? [];
+  const raw = evidenceReader.researchContext(entry.raw_receipt_files ?? [], targetAsin, mainEntries);
+  const reviewGroups = [entry.review_judge_input?.reviews, entry.return_cause_diagnosis_input?.reviews, entry.reviews];
+  if (raw.targetWrittenReviews.length) reviewGroups.push(raw.targetWrittenReviews);
+  const reviews = reviewGroups.some(Array.isArray) ? mergedReviews(...reviewGroups) : undefined;
   if (task.startsWith('review-judge:')) {
     const item = STEP5_FIELDS[task];
-    const seenEvidenceShas = new Set();
-    const evidenceRows = candidate.evidence.filter(row => {
-      if (!row.receipt_sha256 || row.source === row.receipt_sha256 || String(row.source).startsWith('review-judge:')) return false;
-      if (seenEvidenceShas.has(row.receipt_sha256)) return false;
-      seenEvidenceShas.add(row.receipt_sha256);
-      return true;
-    });
-    const evidenceRefs = evidenceRows.map(row => row.receipt_sha256);
-    const evidenceManifest = evidenceRows.map(row => ({
-      evidence_ref: row.receipt_sha256,
-      source: row.source,
-      verified_on: row.verified_on ?? row.observed_at ?? null,
-    }));
+    const evidenceManifest = researchSources(candidate);
+    const evidenceRefs = evidenceManifest.map(row => row.evidence_ref);
+    if (!['supported_opportunity', 'purchase_entry_match'].includes(item)) {
+      const kitEvidence = candidate.judgments?.existing_solution_fit?.evidence ?? [];
+      return {
+        ...entry[item + '_input'],
+        target_variant_sku: targetSku,
+        target_variant_asin: targetAsin,
+        reviews,
+        target_sku_tokens: targetTokens,
+        evidence_refs: [...new Set([...kitEvidence, ...evidenceRefs])],
+        rubric_anchors: qualitativeRubricAnchors(profile, item),
+        candidate_spec: { ...saleableSpec, quotes_1688: inspectedFactoryFacts(args) },
+        item_id: item,
+        ...identity,
+      };
+    }
     const match = candidate.screening?.reference_price_usd;
     const main = entry.selection_evidence?.main_purchase_entry && readSelectionWorkflowLine(entry.selection_evidence.main_purchase_entry,
       'main-purchase-entry', { form, baseDir: specBaseDir, receiptLedger: store, evidenceReader });
@@ -250,17 +316,20 @@ function researchInput(task, { entry, form, candidate, score, profile, specBaseD
     const mainEntries = main?.result?.main_entries ?? candidate.screening?.main_entries ?? [];
     const catalogTargetAsin = candidate.sp_api_calibration?.asin ?? match?.target_variant_asin ?? null;
     const rawContext = evidenceReader.researchContext(entry.raw_receipt_files ?? [], catalogTargetAsin, mainEntries);
+    const sampled = normalizeReturnCauseInput({ ...identity, target_variant_sku: targetSku, target_variant_asin: targetAsin,
+      target_sku_tokens: targetTokens, reviews }).reviews.filter(row => row.stars !== null && row.stars <= 3 && row.text);
     const grounded = item === 'supported_opportunity'
       ? {
           discovery: entry.leads ?? form.label,
           evidence_manifest: evidenceManifest,
           demand: candidate.metrics?.purchase_demand_scale,
           market: candidate.market,
-          ...(rawContext.categoryDemandHistory ? { category_demand_multi_month_history: rawContext.categoryDemandHistory } : {}),
-          ...(rawContext.categoryReport24m ? { category_report_24m_monthly: rawContext.categoryReport24m } : {}),
-          ...(rawContext.keywordMonthlyTrends.length ? { keyword_monthly_trends: rawContext.keywordMonthlyTrends } : {}),
-          ...(rawContext.asinMonthlySalesTrends.length ? { asin_monthly_sales_trends: rawContext.asinMonthlySalesTrends } : {}),
-          keepa_multi_month_peer_history: summarizeMultiMonthKeepaForRubric(candidate.keepa_peer_facts_by_asin, rawContext.keepaMonthlyByAsin),
+          ...(rawContext.categoryDemandHistory ? { category_demand_multi_month_history: boundRows([rawContext.categoryDemandHistory], evidenceManifest)[0] } : {}),
+          ...(rawContext.categoryReport24m ? { category_report_24m_monthly: boundRows([rawContext.categoryReport24m], evidenceManifest)[0] } : {}),
+          ...(rawContext.googleTrends5y.length && { google_trends_5y: boundRows(rawContext.googleTrends5y, evidenceManifest) }),
+          ...(rawContext.keywordMonthlyTrends.length ? { keyword_monthly_trends: boundRows(rawContext.keywordMonthlyTrends, evidenceManifest) } : {}),
+          ...(rawContext.asinMonthlySalesTrends.length ? { asin_monthly_sales_trends: boundRows(rawContext.asinMonthlySalesTrends, evidenceManifest) } : {}),
+          keepa_multi_month_peer_history: summarizeMultiMonthKeepaForRubric(candidate.keepa_peer_facts_by_asin, rawContext.keepaMonthlyByAsin, evidenceManifest),
           price_band_summary: pba
             ? {
                 age_tier_counts: pba.age_tier_counts ?? null,
@@ -279,14 +348,7 @@ function researchInput(task, { entry, form, candidate, score, profile, specBaseD
                 benchmark: candidate.newcomer_cohort.market_reference?.benchmark ?? null,
               }
             : null,
-          pain_point_reviews_sample: (Array.isArray(reviews) ? reviews.slice(0, 8) : []).map(row => ({
-            review_id: row.review_id ?? row.reviewId ?? row.id ?? null,
-            stars: row.stars ?? row.star ?? null,
-            sku_verified: row.sku_verified ?? null,
-            variant_sku: row.variant_sku ?? row.skus ?? null,
-            observed_at: row.observed_at ?? row.date ?? null,
-            text: String(row.text ?? row.content ?? '').slice(0, 280),
-          })),
+          pain_point_reviews_sample: sampled,
         }
       : {
           buyer_task: form.buyer_task,
@@ -297,8 +359,8 @@ function researchInput(task, { entry, form, candidate, score, profile, specBaseD
             query: row.query,
             monthly_searches: row.volume?.value ?? null,
           })),
-          ...(rawContext.reverseKeywordPeerTraffic.length ? { reverse_keyword_peer_traffic: rawContext.reverseKeywordPeerTraffic } : {}),
-          ...(rawContext.keywordSearchTopPeers.length ? { search_page_top_peers: rawContext.keywordSearchTopPeers } : {}),
+          ...(rawContext.reverseKeywordPeerTraffic.length ? { reverse_keyword_peer_traffic: boundRows(rawContext.reverseKeywordPeerTraffic, evidenceManifest) } : {}),
+          ...(rawContext.keywordSearchTopPeers.length ? { search_page_top_peers: boundRows(rawContext.keywordSearchTopPeers, evidenceManifest) } : {}),
           matched_peers: [...primaryPricingAsins(candidate)],
           reference_asin: match?.target_variant_asin,
           price_band_peers: (pba?.mainstream_pool ?? []).slice(0, 10).map(peer => ({
@@ -315,18 +377,15 @@ function researchInput(task, { entry, form, candidate, score, profile, specBaseD
                 ...(rawContext.spApiCatalogDetails?.bullet_points?.length ? { bullet_points: rawContext.spApiCatalogDetails.bullet_points } : {}),
               }
             : null,
-          buyer_usage_reviews_sample: (Array.isArray(reviews) ? reviews.slice(0, 5) : []).map(row => ({
-            stars: row.stars ?? row.star ?? null,
-            variant_sku: row.variant_sku ?? row.skus ?? null,
-            text: String(row.text ?? row.content ?? '').slice(0, 240),
-          })),
+          buyer_usage_reviews_sample: sampled,
         };
+    const supplied = entry[item + '_input'] ?? {};
     return {
       reviews: [],
-      evidence_refs: evidenceRefs,
+      ...supplied,
+      evidence_refs: [...new Set([...evidenceRefs, ...(supplied.evidence_refs ?? [])])],
       rubric_anchors: qualitativeRubricAnchors(profile, item),
-      candidate_spec: { ...saleableSpec, ...grounded },
-      ...entry[item + '_input'],
+      candidate_spec: { ...saleableSpec, ...supplied.candidate_spec, ...grounded },
       item_id: item,
       ...identity,
     };
@@ -337,23 +396,47 @@ function researchInput(task, { entry, form, candidate, score, profile, specBaseD
       item_id: 'feasible_light_differentiation',
       rubric_anchors: qualitativeRubricAnchors(profile, 'feasible_light_differentiation'),
       candidate_spec: saleableSpec,
-      reviews,
       evidence_refs: (reviews ?? []).map(row => row.reviewId ?? row.review_id ?? row.id).filter(Boolean),
-      target_variant_sku: targetSku,
+      target_variant_sku: targetSku, target_variant_asin: targetAsin,
+      ...(targetTokens && { target_sku_tokens: targetTokens }),
       ...entry.review_judge_input,
+      reviews,
       ...identity,
     };
   }
   if (task === 'return-cause-diagnosis') {
-    if (!entry.return_cause_diagnosis_input && !Array.isArray(reviews)) throw new Error('缺差评或 Q&A 采样回执。');
+    if (!entry.return_cause_diagnosis_input && !Array.isArray(reviews)) throw new Error('缺当前规格的差评取样回执。');
+    const catalog = raw.spApiCatalogDetails;
+    const listing = candidate.price_band_analysis?.mainstream_pool?.find(peer => peer.asin === targetAsin);
+    const ref = targetAsin && candidate.keepa_peer_facts_by_asin?.[targetAsin];
     return { product_label: form.label, target_spec: saleableSpec, target_variant_sku: targetSku,
-      target_variant_asin: targetAsin, reviews, ...entry.return_cause_diagnosis_input, ...identity };
+      ...(targetTokens && { target_sku_tokens: targetTokens }),
+      listing_summary: { asin: targetAsin, title: catalog?.item_name ?? listing?.title ?? form.label,
+        bullet_points: catalog?.bullet_points ?? [], main_image_ref: ref?.main_image_ref,
+        visual_verdict: ref?.prior_visual_verdict, selling_points: entry.selling_points ?? form.summary },
+      external_snippets: entry.external_snippets,
+      target_variant_asin: targetAsin, ...entry.return_cause_diagnosis_input, reviews, ...identity };
   }
   if (task === 'rights-prescreen') {
-    return { label: form.label, buyer_task: form.buyer_task, saleable_spec: saleableSpec,
-      search_terms: entry.search_terms ?? [], ...entry.rights_prescreen_input, ...identity };
+    const supplied = entry.rights_prescreen_input ?? {};
+    const amazon = amazonProductPhoto(entry, form, targetAsin, specBaseDir, store, evidenceReader);
+    const factory = factoryViews({}, args);
+    const factoryImages = factory ? resolveWorkflowImages(factory, specBaseDir, { db: store.db }).factory_1688_images : [];
+    const suppliedImages = resolveWorkflowImages({ images: supplied.images ?? [] }, specBaseDir, { db: store.db }).images;
+    const visuals = new Map(suppliedImages.map((uri, i) => [uri, supplied.image_sources?.[i] ?? 'supplied']));
+    if (amazon) visuals.set(amazon, 'Amazon ' + targetAsin);
+    for (const image of factoryImages) visuals.set(image, '1688 ' + factory.factory_offer_id);
+    const quotes = inspectedFactoryFacts(args);
+    return { label: form.label, buyer_task: form.buyer_task, saleable_spec: saleableSpec, search_terms: entry.search_terms ?? curatorHints.search_term_hints ?? [],
+      ...supplied, listings_restrictions: candidate.sp_api_calibration?.restrictions ?? supplied.listings_restrictions ?? null,
+      factory_material_details: quotes.map(q => ({ evidence_ref: q.receipt_sha256, ...q.material_details })),
+      sensitive_freebie_flags: quotes.map(q => ({ evidence_ref: q.receipt_sha256, flags: q.sensitive_freebie_flags ?? null })),
+      images: [...visuals.keys()], image_sources: [...visuals.values()], ...identity };
   }
-  return { ...entry.factory_inquiry_input, ...identity, product_label: form.label, target_spec: saleableSpec,
+  const inspected = inspectedFactoryFacts(args).map(quote => quote.material_details);
+  return { vision_component_gaps: inspected.flatMap(vision => vision.component_gaps ?? []),
+    existing_wangwang_questions: inspected.flatMap(vision => vision.wangwang_questions ?? []),
+    ...entry.factory_inquiry_input, ...identity, product_label: form.label, target_spec: saleableSpec,
     qualification: score.qualification, queue: score.queue, effective_disposition: score.effective_disposition,
     screening: score.screening, sample_check_items: score.sample_check_items ?? [],
     packaging_redesign_shortlist: score.packaging_redesign_shortlist, return_cause_diagnosis: candidate.return_cause_diagnosis,
@@ -362,19 +445,20 @@ function researchInput(task, { entry, form, candidate, score, profile, specBaseD
 
 function factoryViews(source, { entry, form, store, specBaseDir, evidenceReader }) {
   const originals = entry.quotes_1688 ?? entry.quotes ?? [];
-  for (const quote of store.getQuotesForForm(form.form_id)) {
+  for (const quote of store.getQuotesForForm?.(form.form_id) ?? []) {
     if (quote.spec_version !== form.spec_version || quote.quote_status !== 'verified') continue;
     const offers = new Set(JSON.parse(quote.sku_lines_json).map(line => line.offer_id));
     if (source.factory_offer_id && !offers.has(source.factory_offer_id)) continue;
-    if (source.factory_offer_id && source.factory_1688_images?.length) {
-      return { factory_offer_id: source.factory_offer_id, factory_1688_images: source.factory_1688_images };
-    }
     const original = originals.find(row => row.quote_id === quote.quote_id && offers.has(row.offer_id));
+    if (source.factory_offer_id && source.factory_1688_images?.length) {
+      const supplement = original?.offer_id === source.factory_offer_id ? original.factory_1688_images ?? [] : [];
+      return { factory_offer_id: source.factory_offer_id, factory_1688_images: [...new Set([...source.factory_1688_images, ...supplement])] };
+    }
     if (!original) continue;
     if (original.factory_1688_images?.length) return { factory_offer_id: original.offer_id, factory_1688_images: original.factory_1688_images };
     const vision = original.vision_receipt && readSelectionWorkflowLine(original.vision_receipt, '1688-vision',
       { form, baseDir: specBaseDir, receiptLedger: store, evidenceReader });
-    if (vision?.receipt_sha256 !== quote.vision_receipt_sha256 || vision?.input.offer_id !== original.offer_id) continue;
+    if (!vision || vision.receipt_sha256 !== quote.vision_receipt_sha256 || vision.input.offer_id !== original.offer_id) continue;
     const gallery = (vision.input.images ?? vision.input.image_urls ?? []).filter(uri => {
       const match = /^data:image\/[a-z]+;base64,(.+)$/i.exec(uri);
       return match && sha256Hex(Buffer.from(match[1], 'base64')) !== quote.redacted_webp_sha256;
@@ -402,11 +486,12 @@ async function patentInput(id, citation, args) {
       throw error;
     }
   }
+  if (openaiHooks?.workflow?.policy?.cacheOnly === true) return { view_gap: 'official_patent_views' };
   const fetchDrawings = providers.fetchPatentDrawings ?? (openaiHooks?.workflow?.client ? fetchPublicUsDesignPatentDrawings : null);
   if (!fetchDrawings) return { view_gap: 'official_patent_views' };
   let drawing;
   try {
-    drawing = await fetchDrawings(id);
+    drawing = args.runApi ? await args.runApi(() => fetchDrawings(id)) : await fetchDrawings(id);
   } catch (error) {
     if (error.view_gaps?.includes('official_patent_views')) return { view_gap: 'official_patent_views' };
     throw error;
@@ -430,6 +515,7 @@ export function expectedRubricInputShas(args) {
 
 function synthesisInput(args, localInput) {
   const judge = localInput('review-judge');
+  const solutionFit = localInput(SOLUTION_FIT_TASK);
   const returns = localInput('return-cause-diagnosis');
   const skuTokens = judge.target_sku_tokens ?? returns.target_sku_tokens;
   const inquiry = localInput('factory-inquiry-1688');
@@ -437,35 +523,28 @@ function synthesisInput(args, localInput) {
   const anchors = { feasible_light_differentiation: judge.rubric_anchors };
   const rubricInputShas = {};
   const refs = new Set();
-  for (const item of CARD_RUBRIC_ITEMS.slice(1)) {
+  for (const item of CARD_RUBRIC_ITEMS.filter(item => item !== 'feasible_light_differentiation')) {
     const rubric = localInput('review-judge:' + item);
     anchors[item] = rubric.rubric_anchors;
     rubricInputShas[item] = sha256Hex(canonicalJson(rubric));
     for (const ref of rubric.evidence_refs) refs.add(ref);
+    if (!['supported_opportunity', 'purchase_entry_match'].includes(item)) continue;
     for (const [key, value] of Object.entries(rubric.candidate_spec)) {
       if (!Object.hasOwn(inquiry.target_spec, key) && !['pain_point_reviews_sample','buyer_usage_reviews_sample'].includes(key)) market[key] = value;
     }
   }
-  const reviews = new Map();
-  for (const row of [...(judge.reviews ?? []), ...(returns.reviews ?? [])]) {
-    const id = row.review_id ?? row.reviewId ?? row.id;
-    if (!reviews.has(id)) reviews.set(id, row);
-  }
-  const admittedQuotes = new Map(args.candidate.evidence.filter(row => row.receipt_sha256).map(row => [row.source, row.receipt_sha256]));
-  const quotes = args.store.getQuotesForForm(args.form.form_id)
-    .filter(row => row.spec_version === args.form.spec_version && row.quote_status === 'verified' &&
-      row.vision_receipt_sha256 && admittedQuotes.get(row.quote_id) === row.vision_receipt_sha256)
-    .map(row => ({ quote_id: row.quote_id, receipt_sha256: row.vision_receipt_sha256, observed_at: row.observed_at, actual_complete_sets: row.actual_complete_sets,
-      goods_cny_total: row.goods_cny_total, domestic_freight_cny_total: row.domestic_freight_cny_total,
-      pack_multiple: row.pack_multiple, package: row.pkg ?? null, lead_time_days: row.lead_time_days }));
+  const reviews = mergedReviews(judge.reviews, returns.reviews, args.entry.reviews);
+  const quotes = inspectedFactoryFacts(args);
   return freezeWorkflowTaskContext(SYNTHESIS, { form_id: args.form.form_id, spec_version: args.form.spec_version, spec_sha256: args.form.spec_sha256,
     product_label: args.form.label, target_spec: inquiry.target_spec, target_variant_sku: judge.target_variant_sku,
     ...(skuTokens == null ? {} : { target_sku_tokens: skuTokens }),
-    target_variant_asin: returns.target_variant_asin, reviews: [...reviews.values()], qa_items: returns.qa_items ?? args.entry.qa_items ?? [],
-    qa_total_count: returns.qa_total_count ?? returns.questions, total_review_count: returns.total_review_count ?? returns.reviews_count,
-    qa_count_only: returns.qa_count_only, review_count_only: returns.review_count_only,
+    target_variant_asin: returns.target_variant_asin, reviews,
+    listing_summary: returns.listing_summary, external_snippets: returns.external_snippets,
+    total_review_count: returns.total_review_count ?? returns.reviews_count, review_count_only: returns.review_count_only,
     rubric_anchors: anchors, rubric_input_shas: rubricInputShas, evidence_refs: [...refs], market_evidence: market, quotes_1688: quotes,
+    existing_solution_fit_context: { evidence_refs: solutionFit.evidence_refs, candidate_spec: solutionFit.candidate_spec },
     inquiry_context: { sample_check_items: inquiry.sample_check_items, vision_component_gaps: inquiry.vision_component_gaps,
+      existing_wangwang_questions: inquiry.existing_wangwang_questions,
       packaging_redesign_shortlist: inquiry.packaging_redesign_shortlist, borderline_overshoot_mm: inquiry.borderline_overshoot_mm,
       package_compression_triggered: resolvePackageCompressionTriggered(inquiry) } });
 }
@@ -487,16 +566,18 @@ async function runCardResearchTasks(args) {
   const hook = openaiHooks?.workflow ?? {};
   const ledger = hook.policy?.ledger ?? hook.client?.ledger;
   const recovery = new Map();
-  const dispatch = async (task, input, attemptId = recovery.get(task)) => {
+  const runModel = args.runModel ?? (work => work());
+  const dispatch = (task, input, attemptId = recovery.get(task)) => runModel(async () => {
     const nativeTask = task.split(':')[0];
     const policy = { ...hook.policy, selectionBatchId: journal.batchId, selectionReservoirId: claim?.reservoir_id, selectionTask: task,
       ...(attemptId && { recoveryAttemptId: attemptId }) };
     journal.beforeDispatch();
     let packet;
-    if (providers.workflowTask) {
+    if (providers.workflowTask && !(hook.client && policy.cacheOnly === true)) {
       packet = await providers.workflowTask({ task: nativeTask, input, options: hook.requestOptions, policy, claim, form });
     } else {
       const receipt = await runOptionalTerraWorkflowTask(nativeTask, input, { ...hook, policy });
+      if (policy.cacheOnly === true && receipt.execution_status === 'pending_evidence') return;
       if (receipt.status !== 'ready') throw Object.assign(new Error(task + '：' + receipt.reason),
         { code: receipt.error_code, attempt_id: receipt.attempt_id });
       packet = { input, options: hook.requestOptions, account_scope: receipt.account_scope,
@@ -504,7 +585,7 @@ async function runCardResearchTasks(args) {
     }
     if (!packet) throw new Error(task + ' 缺少执行回执。');
     load(task === 'patent-visual-compare' ? { patents: [packet] } : { [task]: packet });
-  };
+  });
   const facts = load(entry.step5_receipts);
   let local = facts.missing.filter(task => LOCAL_STEP5_TASKS.includes(task));
   const inputs = new Map();
@@ -537,7 +618,7 @@ async function runCardResearchTasks(args) {
     local = load(null).missing.filter(task => LOCAL_STEP5_TASKS.includes(task));
   }
   const useSynthesis = local.length > 0 && (recovery.has(SYNTHESIS) ||
-    (local.length === LOCAL_STEP5_TASKS.length && !legacyInFlight));
+    (['review-judge', 'return-cause-diagnosis', 'factory-inquiry-1688'].every(task => local.includes(task)) && !legacyInFlight));
   const viewGaps = new Set();
   const examined = new Set();
   const compare = async missingPatents => {
@@ -606,11 +687,17 @@ export async function dispatchMissingCardStep5({ form, candidate, score, claim, 
     receipt: received, receipt_sha256: sha256Hex(canonicalJson(received)) } };
 }
 
-export function createSelectionExecutors({ store, providers, journal, testHooks, receiptStoreDir, serviceTier, openaiHooks, profile }) {
-  const lookupFor = claim => spec => executeProviderLookup(store,
-    { ...spec, batch_id: journal.batchId, reservoir_id: claim?.reservoir_id, form_id: claim?.form_id ?? spec.form_id }, providers.callTool);
-  const enabled = providers.workflowTask || openaiHooks?.workflow?.enabled === true;
-  const executeTasks = enabled ? args => runCardResearchTasks({ ...args, journal, store, providers, openaiHooks, profile }) : null;
+export function createSelectionExecutors({ store, providers = {}, journal, testHooks, receiptStoreDir, serviceTier, openaiHooks, profile, specBaseDir, runModel }) {
+  const foreground = createForegroundProviders({ store, providers, journal, openaiHooks, serviceTier, receiptStoreDir, specBaseDir, runModel });
+  const lookupFor = (claim, runTransport = (_provider, work) => work()) => spec => {
+    const request = { ...spec, batch_id: journal.batchId, reservoir_id: claim?.reservoir_id, form_id: claim?.form_id ?? spec.form_id };
+    const transport = providers.supports && !providers.supports(request.provider, request.tool_name) ? undefined : providers.callTool;
+    if (providers.providerLookup) return runTransport(request.provider, () => providers.providerLookup(request));
+    return executeProviderLookup(store, request, transport && ((...args) => runTransport(request.provider, () => transport(...args))));
+  };
+  const workflow = openaiHooks?.workflow;
+  const enabled = providers.workflowTask || workflow?.enabled === true || (workflow?.client && workflow.policy?.cacheOnly === true);
+  const executeTasks = enabled ? args => runCardResearchTasks({ runModel, ...args, journal, store, providers, openaiHooks, profile }) : null;
   const reviewOptions = openaiHooks?.gate4;
   const reviewCard = reviewOptions?.enabled ? async ({ form, candidate, entry, specBaseDir, evidenceReader }) => {
     const provided = entry.evidence_review_packet ?? entry.evidence_review_packet_file;
@@ -633,7 +720,14 @@ export function createSelectionExecutors({ store, providers, journal, testHooks,
     });
     return { envelope, packet, ...(built ? { attachmentFiles: built.attachmentFiles } : {}) };
   } : null;
-  return { lookupFor, executeTasks, reviewCard };
+  const steps = { plan: 'DiscoveryWavePlanner', curate: 'ReservoirCurator', gate0: 'Stage1Decisions', collect: 'channel_intake', wave: 'wave_sources' };
+  const idempotentSteps = new Set(Object.entries(steps).filter(([key]) => !providers[key] &&
+    (!providers.workflowTask || ['wave','collect'].includes(key))).map(([, step]) => step));
+  const marketObserver = providers.observe ?? foreground.observe;
+  if (providers.investigate && !providers.observe && !providers.callTool && !providers.providerLookup) delete foreground.observe;
+  return { providers: { ...foreground, ...providers, idempotentSteps }, marketObserver, nativeObserve: !providers.observe && Boolean(foreground.observe),
+    marketJudgeAvailable: Boolean(enabled || providers.marketObservationJudge),
+    lookupFor, executeTasks, reviewCard };
 }
 
 function verifiedCardReview(candidate, receipt, packet, attachmentDigests, { receiptStoreDir, testHooks, allowTestDoubleReceipt = false } = {}) {
@@ -764,7 +858,7 @@ export function applyCardReview(candidate, receipt, packet, attachmentDigests, o
   for (const asin of primaryPricingAsins(candidate)) {
     if (!reviewedKeys.has(asin)) throw new Error('Gate-4 终审未覆盖当前定价对标 ASIN ' + asin);
   }
-  if (!packet.economics_sha256 || packet.economics_sha256 !== cardEconomicsSha256(candidate)) {
+  if (!matchesReviewedEconomics(candidate, packet.economics_sha256, options)) {
     throw Object.assign(new Error('Gate-4 终审回执与当前报价、成本及毛利场景不符，需按当前原件复核。'), { code: 'STALE_ECONOMICS_REVIEW' });
   }
   candidate.evidence_review = checked;

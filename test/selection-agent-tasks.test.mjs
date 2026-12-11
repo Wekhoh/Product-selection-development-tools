@@ -185,6 +185,8 @@ test('wave plans bind every query and channel to an admitted receipt row', () =>
   const parse = (row, source = seed) => parseWorkflowTaskResult('discovery-wave-planner',
     { contract: 'DiscoveryWavePlanner', plans: [row] }, { ...input, sources: [source] });
   const request = buildWorkflowTaskRequest('discovery-wave-planner', input);
+  const filtered = parse({ ...plan, target_form_role: 'flagship_host_exclude' });
+  assert.deepEqual(filtered, { contract: 'DiscoveryWavePlanner', wave_id: input.wave_id, plans: [], wave_filtered_empty: true });
   assert.equal(request.model, 'gpt-6.1-terra');
   assert.equal(request.reasoning.effort, 'xhigh');
   assert.equal(request.max_output_tokens, 65536);
@@ -233,12 +235,11 @@ test('wave plans bind every query and channel to an admitted receipt row', () =>
     { ...list, channel_id: '1688_rising_potential_lists', value: '可拆式桌面支架' },
     { kind: 'listing', channel_id: 'etsy', reference_price_usd: 70 },
     { kind: 'product_listing', channel_id: 'ss_supply_gap_low_rating', provider: 'sellersprite' }]) {
-    const queries = ['removable desk stand', 'folding monitor stand', 'tabletop holder'];
+    const queries = ['removable desk stand', 'folding monitor stand', 'tabletop holder', 'clamp-on desk stand'];
     const plans = extracted(queries, source);
     assert.deepEqual(plans.map(row => row.query), queries);
-    assert.equal(new Set(plans.map(row => row.plan_key)).size, 3);
+    assert.equal(new Set(plans.map(row => row.plan_key)).size, queries.length);
     assert.ok(plans.every(row => row.receipt_ref === seed.receipt_ref));
-    assert.throws(() => extracted([...queries, 'fourth stand'], source), /too many/i);
     assert.throws(() => extracted([queries[0], 'Removable   DESK stand'], source), /duplicate/i);
     assert.throws(() => extracted(['桌面支架'], source), /English/);
   }
@@ -253,5 +254,15 @@ test('wave plans bind every query and channel to an admitted receipt row', () =>
   }
   for (const provider of ['sif', 'sellersprite']) {
     assert.equal(planSource('flagship_companion_accessories', { provider }).provider, provider);
+  }
+});
+
+test('accessory intent survives brand-first, article and unmarked compatibility wording', () => {
+  for (const query of ['SynthDock Pro compatible desk stand', 'desk stand that fits the SynthDock Pro', 'kitchenaid mixer attachment']) {
+    const input = { ...reverseInput, third_party_brands: ['SynthDock', 'kitchenaid'],
+      reverse_receipts: [{ provider: 'sif', receipt_ref: 'reverse', terms: [{ query }] }] };
+    const output = { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
+      main_entries: [query], long_tail_opportunistic_terms: [], excluded_brand_terms: [] };
+    assert.deepEqual(parseWorkflowTaskResult('main-purchase-entry', output, input).main_entries, [query]);
   }
 });

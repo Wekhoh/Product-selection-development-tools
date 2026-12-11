@@ -6,10 +6,11 @@ import { assertNonemptyString } from './contracts.mjs';
 import { attachStoreDiscoveryProvenance } from './discovery.mjs';
 import { publishPreparedLiveBatch } from './live-assembly.mjs';
 import { toUsSiteCalendarDate } from './observations.mjs';
-import { readHandoff, refillReservoir } from './selection-loop-intake.mjs';
+import { collectDiscoverySources, readHandoff, refillReservoir } from './selection-loop-intake.mjs';
 import { investigate } from './selection-loop-investigation.mjs';
 import { createSelectionExecutors } from './selection-review.mjs';
 import { buildRunLedger } from './selection-ledger.mjs';
+import { compareQualifyingScores } from './scoring.mjs';
 import { SelectionRunJournal } from './selection-loop-journal.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 
@@ -59,7 +60,7 @@ function resourcePool(slots) {
 
 export async function runSelectionAgentLoop({
   store, profile, batchId, reportDir, dbPath = store.dbPath, specBaseDir,
-  asOfDate, limit, maxWaves = null, apiConcurrency, step5Concurrency, stopRequested = false, takeover = false,
+  asOfDate, limit, maxWaves = null, apiConcurrency, step5Concurrency, gate4Concurrency, stopRequested = false, takeover = false,
   evidenceDir,
   manifest = {}, batchStartedAt = manifest.batch_started_at, batchCompletedAt = manifest.batch_completed_at,
   providers = {}, testHooks = {}, receiptStoreDir = manifest.receipt_store_dir ?? null, serviceTier,
@@ -68,9 +69,10 @@ export async function runSelectionAgentLoop({
   assertNonemptyString(batchId, 'batchId');
   const prior = store.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(batchId);
   const storedContext = JSON.parse(prior?.context_json ?? '{}');
-  apiConcurrency = apiConcurrency ?? storedContext.apiConcurrency ?? 4;
+  apiConcurrency = apiConcurrency ?? storedContext.apiConcurrency ?? 6;
   evidenceDir = evidenceDir ? resolve(evidenceDir) : storedContext.evidenceDir;
   step5Concurrency = step5Concurrency ?? storedContext.step5Concurrency ?? 2;
+  gate4Concurrency = gate4Concurrency ?? storedContext.gate4Concurrency ?? 2;
   serviceTier = serviceTier ?? storedContext.serviceTier ?? 'default';
   reportDir = reportDir ?? prior?.report_dir;
   assertNonemptyString(reportDir, 'reportDir');
@@ -84,6 +86,7 @@ export async function runSelectionAgentLoop({
   if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError('limit must be a positive integer >= 1.');
   if (!Number.isSafeInteger(step5Concurrency) || step5Concurrency < 1) throw new TypeError('step5-concurrency must be a positive integer.');
   if (!Number.isSafeInteger(apiConcurrency) || apiConcurrency < 1) throw new TypeError('api-concurrency must be a positive integer.');
+  if (!Number.isSafeInteger(gate4Concurrency) || gate4Concurrency < 1) throw new TypeError('gate4-concurrency must be a positive integer.');
   if (maxWaves != null && (!Number.isSafeInteger(maxWaves) || maxWaves < 0)) throw new TypeError('maxWaves must be a nonnegative integer.');
   const journal = new SelectionRunJournal(store, batchId, asOfDate, limit, reportDir, {
     startedAt: batchStartedAt, completedAt: batchCompletedAt,
@@ -91,7 +94,7 @@ export async function runSelectionAgentLoop({
   specBaseDir = specBaseDir != null ? resolve(specBaseDir) : (storedContext.specBaseDir ?? process.cwd());
   receiptStoreDir = receiptStoreDir ? resolve(specBaseDir,receiptStoreDir) : storedContext.receiptStoreDir;
   const run = prior?.delivery_json ? prior : journal.acquire({ limit, stop: stopRequested, takeover,
-    context: { profile, specBaseDir, evidenceDir, receiptStoreDir, apiConcurrency, step5Concurrency, serviceTier } });
+    context: { profile, specBaseDir, evidenceDir, receiptStoreDir, apiConcurrency, step5Concurrency, gate4Concurrency, serviceTier } });
   if (run.delivery_json) {
     const saved = JSON.parse(run.delivery_json);
     for (const [name, hash] of Object.entries(saved.outputs)) {
@@ -100,23 +103,20 @@ export async function runSelectionAgentLoop({
     return { ...saved, replayed: true };
   }
   if (!journal.token) return { status: run.status, batch_id: batchId };
-  const options = {
-    store, profile, batchId, asOfDate, dbPath, specBaseDir, manifest, providers, testHooks, journal,
-    enrichBatchFn, receiptStoreDir, serviceTier, evidenceDir,
-    ...createSelectionExecutors({ store, providers, journal, testHooks, receiptStoreDir, openaiHooks, serviceTier, profile }),
-  };
-  let cursor = { stepId: 'reservoir', waveId: null, claim: null };
-  const working = new Map();
-  let backgroundFailure;
-  let surfacePause;
-  const stopSurface = (at, error) => {
-    if (error.surface_id && journal.isOwner()) surfacePause = journal.pause(at, error);
-  };
+  const host = providers;
   const apiPool = resourcePool(apiConcurrency);
   const browser1688Pool = resourcePool(1);
-  const deepAuditPool = resourcePool(step5Concurrency);
+  const cloudModelPool = resourcePool(step5Concurrency);
+  const gate4Pool = resourcePool(gate4Concurrency);
+  let cursor = { stepId: 'reservoir', waveId: null, claim: null };
+  let surfacePause;
+  const stopSurface = (at, error) => {
+    const emergency = ['CAPTCHA_PAUSED', 'LOGIN_EXPIRED_PAUSED', 'SP_API_UNAVAILABLE_PAUSED', 'MONTHLY_BUDGET_EXCEEDED'].includes(error.code);
+    if (emergency && journal.isOwner()) surfacePause = journal.pause(at, error);
+  };
   const runStage = (pool, at, work) => pool(async () => {
-    journal.beforeDispatch();
+    try { journal.beforeDispatch(); }
+    catch (error) { throw Object.assign(error, { not_dispatched: true }); }
     try {
       return await work();
     } catch (error) {
@@ -124,18 +124,51 @@ export async function runSelectionAgentLoop({
       throw error;
     }
   });
+  const runModel = (work, at = cursor) => runStage(cloudModelPool, at, work);
+  const options = {
+    store, profile, batchId, asOfDate, dbPath, specBaseDir, manifest, providers, testHooks, journal,
+    enrichBatchFn, receiptStoreDir, serviceTier, evidenceDir, galleryAttempts: new Set(),
+    ...createSelectionExecutors({ store, providers, journal, testHooks, receiptStoreDir, openaiHooks, serviceTier, profile, specBaseDir, runModel }),
+  };
+  providers = options.providers;
+  providers.wave ??= async context => {
+    const declared = typeof providers.discoverySources === 'function'
+      ? await providers.discoverySources({ asOfDate: journal.cardObservationDate(), ...store.reservoir.discoveryContext() })
+      : providers.discoverySources ?? manifest.discovery_sources;
+    return collectDiscoverySources(store, context, declared, specBaseDir, { connected: Boolean(providers.callTool || providers.providerLookup),
+      accountScope: providers.accountScope, supports: providers.supports });
+  };
+  const working = new Map();
+  let firstWait;
+  let sourceWait;
+  const customWaveSteps = { wave_sources: host.wave, channel_intake: host.collect,
+    DiscoveryWavePlanner: host.plan, Stage1Decisions: host.gate0, ReservoirCurator: host.curate };
+  const transportPool = provider => provider === '1688_browser' ? browser1688Pool : apiPool;
+  const waveLookup = options.lookupFor(null, (provider, work) => runStage(transportPool(provider), cursor, work));
+  const customLookup = options.lookupFor(null);
+  if (providers.embed) {
+    const embed = providers.embed;
+    providers.embed = value => runModel(() => embed(value));
+  }
   const launch = claim => {
     const next = { claim, stepId: 'investigate', waveId: null };
     const id = claim.reservoir_id;
     const runObservation = (usesBrowser, work) => runStage(usesBrowser ? browser1688Pool : apiPool, next, work);
-    const task = investigate(claim, { ...options, runObservation }, next)
-      .then(async result => {
-        if (result.background) result = await runStage(deepAuditPool, next, result.background);
-        if (!result.continueForeground) journal.finishCard(result);
+    const task = investigate(claim, { ...options, runObservation,
+      runModel: work => runStage(cloudModelPool, next, work), runGate4: work => runStage(gate4Pool, next, work),
+      runTransport: (provider, work) => runObservation(provider === '1688_browser', work) }, next)
+      .then(result => {
+        if (result.waitReason) {
+          const checkpoint = journal.waitCard(next, result.waitReason, result.reason);
+          firstWait ??= checkpoint;
+        } else if (!result.continueForeground) journal.finishCard(result);
       })
       .catch(error => {
         stopSurface(next, error);
-        backgroundFailure ??= { cursor: next, error };
+        if (journal.isOwner()) {
+          const checkpoint = journal.waitCard(next, error.wait_reason, error.message, error.code, error.step_id);
+          firstWait ??= checkpoint;
+        }
       })
       .finally(() => working.delete(id));
     working.set(id, task);
@@ -151,29 +184,49 @@ export async function runSelectionAgentLoop({
         stepId: priorCheckpoint.step_id ?? 'resume_surface' }, Object.assign(new Error(blocked.pause_reason ?? '外部通道暂停'),
         { code: blocked.status, surface_id: blocked.surface_id ?? '1688' }));
     }
-    while (!run.dispatch_frozen && journal.isOwner() && !backgroundFailure) {
-      if (working.size >= apiConcurrency + 1 + step5Concurrency) {
+    if (!run.dispatch_frozen && prior) journal.resumeWaitingCards();
+    while (!run.dispatch_frozen && journal.isOwner()) {
+      if (working.size >= apiConcurrency + 1 + step5Concurrency + gate4Concurrency) {
         await Promise.race(working.values());
         continue;
       }
-      const claim = journal.nextClaim(working);
+      const passed = journal.approvedCount();
+      // Once the requested roster exists, finish the claimed buffer and all its
+      // recalculations. A same-day signed reserve can therefore deliver immediately.
+      const claim = journal.nextClaim(working, { allowNew: passed < limit });
       if (!claim) {
-        const passed = store.db.prepare('SELECT COUNT(*) AS n FROM selection_run_cards WHERE batch_id=? AND gate4_delivered=1').get(batchId).n;
-        if (passed >= limit) break;
+        if (passed >= limit) {
+          if (!working.size) break;
+          await Promise.race(working.values());
+          continue;
+        }
         const waves = journal.waves();
         const exhausted = waves.some(wave => wave.status === 'exhausted');
         const completedWaves = waves.filter(wave => ['complete','exhausted'].includes(wave.status)).length;
         const atMaxWaves = maxWaves != null && completedWaves >= maxWaves;
         const refillReady = providers.wave || manifest.waves?.[completedWaves] || waves.some(wave => ['active','paused_error'].includes(wave.status));
-        if (working.size && (passed + working.size >= limit || exhausted || atMaxWaves || !refillReady)) {
+        if (working.size && (sourceWait || passed + working.size >= limit || exhausted || atMaxWaves || !refillReady)) {
           await Promise.race(working.values());
           continue;
         }
-        if (exhausted || atMaxWaves) { stop = exhausted ? 'sources_exhausted' : 'max_waves'; break; }
+        if (sourceWait) return journal.awaitEvidence(firstWait ?? sourceWait);
+        if (exhausted || atMaxWaves) {
+          if (firstWait && !working.size) return journal.awaitEvidence(firstWait);
+          stop = exhausted ? 'sources_exhausted' : 'max_waves';
+          break;
+        }
         cursor = { stepId: 'reservoir', waveId: null, claim: null };
-        await refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day: asOfDate,
-          providerLookup: options.lookupFor?.(),
-          runProvider: (provider, work) => runStage(provider === '1688_browser' ? browser1688Pool : apiPool, cursor, work) });
+        try {
+          const wave = await refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day: journal.cardObservationDate(),
+            providerLookup: (spec, step) => (customWaveSteps[step] ? customLookup : waveLookup)(spec),
+            runProvider: (provider, work, step) => customWaveSteps[step] || !step
+              ? runStage(provider ? transportPool(provider) : cloudModelPool, cursor, work) : work() });
+          if (wave.waitingForSources) sourceWait = journal.checkpoint(cursor, wave.waitingForSources);
+        } catch (error) {
+          stopSurface(cursor, error);
+          if (!journal.isOwner()) break;
+          sourceWait = journal.checkpoint(cursor, error);
+        }
         continue;
       }
       cursor = { claim, stepId: 'investigate', waveId: null };
@@ -181,7 +234,7 @@ export async function runSelectionAgentLoop({
       launch(claim);
     }
     if (working.size) await Promise.allSettled(working.values());
-    if (backgroundFailure) { cursor = backgroundFailure.cursor; throw backgroundFailure.error; }
+    if (surfacePause) return surfacePause;
     journal.assertOwner();
     cursor = { stepId: 'publish_report', publishOutcome: stop, waveId: null, claim: null };
     return await publishSelectionRun(journal, { store, profile, asOfDate, batchId, reportDir, limit, stop, batchOutPath });
@@ -190,7 +243,7 @@ export async function runSelectionAgentLoop({
     if (working.size) await Promise.allSettled(working.values());
     if (surfacePause) return surfacePause;
     if (!journal.isOwner()) return { status: 'superseded', batch_id: batchId };
-    return journal.pause(cursor, error);
+    return journal.awaitEvidence(journal.checkpoint(cursor, error));
   }
 }
 
@@ -199,20 +252,24 @@ async function publishSelectionRun(journal, { store, profile, asOfDate, batchId,
     WHERE batch_id=? AND worker_token=?`).run(JSON.stringify({ step_id: 'publish_report', publish_outcome: stop }), batchId, journal.token);
   if (locked.changes !== 1) throw new Error('报告发布已由接管进程负责。');
   const finished = journal.sealedCards();
-  const approved = finished.filter(card => card.score.qualification.counts_toward_target);
+  const approved = finished.filter(card => card.score.qualification.counts_toward_target === true)
+    .sort((a, b) => compareQualifyingScores(a.score, b.score));
   const delivered = approved.slice(0, limit);
   const unshown = approved.slice(limit);
-  const cards = finished.filter(card => !card.score.qualification.counts_toward_target || delivered.includes(card));
+  const cards = [...delivered, ...finished.filter(card => !card.score.qualification.counts_toward_target)];
   const ledger = buildRunLedger(journal, cards, limit);
   ledger.inspected = finished.length;
   ledger.remaining += unshown.length;
   if (stop === 'owner_stopped') {
     ledger.unfinished_at_stop = journal.unfinishedAtStop();
-    for (const row of ledger.unfinished_at_stop) {
-      if (row.destination === 'queued') ledger.remaining++;
-      else ledger.dispositions.pending_evidence++;
-    }
+    const returned = new Set(ledger.unfinished_at_stop.map(row => row.reservoir_id));
+    ledger.waiting_cards = ledger.waiting_cards.filter(row => !returned.has(row.reservoir_id));
+    ledger.remaining += returned.size;
   }
+  const sealed = new Set(finished.map(card => card.claim.reservoir_id));
+  const unfinishedWaits = ledger.waiting_cards.filter(card => !sealed.has(card.reservoir_id)).length;
+  ledger.inspected += unfinishedWaits;
+  ledger.dispositions.pending_evidence += unfinishedWaits;
   const prepared = {
     effectiveBatchId: batchId,
     effectiveAsOf: asOfDate,
@@ -226,9 +283,8 @@ async function publishSelectionRun(journal, { store, profile, asOfDate, batchId,
   const published = await publishPreparedLiveBatch({ store, profile, prepared, reportDir, batchOutPath, selectionLedger: ledger });
   journal.assertOwner();
   const forms = delivered.map(({ form }) => ({ form_id: form.form_id, spec_version: form.spec_version, spec_sha256: form.spec_sha256 }));
-  const ids = new Set(published.scored.qualifying_order);
-  if (ids.size !== forms.length || published.scored.qualifying_order.length !== ids.size ||
-      delivered.some(card => !card.review || !ids.has(card.form.form_id))) {
+  if (published.scored.qualifying_order.length !== forms.length ||
+      delivered.some((card, index) => !card.review || published.scored.qualifying_order[index] !== card.form.form_id)) {
     throw new Error('Published qualifying roster differs from the Gate-4 set.');
   }
   const recorded = { status: stop, batch_id: batchId, selection_ledger: ledger, outputs: {

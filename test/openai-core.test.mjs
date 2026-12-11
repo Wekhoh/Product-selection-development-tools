@@ -508,7 +508,7 @@ test('client.mjs: createDecision enforces cumulative <=256KiB input_json, strict
   }
 });
 
-test('client.mjs: Terra xhigh guards, web_search allowlist, and non-blocking DELETE cleanup lifecycle', async () => {
+test('client.mjs: Terra xhigh guards, web search allowlist and usage settlement', async () => {
   await withTempDirAsync(async dir => {
     const credPath = join(dir, 'openai-cred.json');
     writeFileSync(credPath, JSON.stringify({ api_key: SYNTHETIC_API_KEY }), 'utf8');
@@ -538,15 +538,6 @@ test('client.mjs: Terra xhigh guards, web_search allowlist, and non-blocking DEL
           assert.equal(init.redirect, 'error');
           if (init.method === 'POST' && url.endsWith('/v1/responses')) {
             const wire = JSON.parse(init.body);
-            if (wire.input === 'TRIGGER_BARE_DELETE_404') {
-              return makeJsonResponse(200, {
-                id: 'resp_bare_404',
-                status: 'completed',
-                model: 'gpt-6.1-terra',
-                output: [{ type: 'message', content: [{ type: 'output_text', text: '{"ok":true}' }] }],
-                usage: { input_tokens: 1_000, output_tokens: 500 },
-              });
-            }
             return makeJsonResponse(200, {
               id: 'resp_clean_del_1',
               status: 'completed',
@@ -561,15 +552,6 @@ test('client.mjs: Terra xhigh guards, web_search allowlist, and non-blocking DEL
                 output_tokens_details: { reasoning_tokens: 1_800 },
               },
             });
-          }
-          if (init.method === 'DELETE' && url.endsWith('/v1/responses/resp_bare_404')) {
-            return makeJsonResponse(404, { error: { message: 'Not found' } });
-          }
-          if (init.method === 'DELETE' && url.endsWith('/v1/responses/resp_clean_del_1')) {
-            return makeJsonResponse(200, { id: 'resp_clean_del_1', deleted: true });
-          }
-          if (init.method === 'GET' && url.endsWith('/v1/responses/resp_clean_del_1')) {
-            return makeJsonResponse(404, { error: { message: 'Response not found' } });
           }
           throw new Error(`Unexpected mock call: ${init.method} ${url}`);
         },
@@ -588,22 +570,9 @@ test('client.mjs: Terra xhigh guards, web_search allowlist, and non-blocking DEL
 
       const cleanRes = await client.createResponse(
         { logical_request_id: 'req-clean-with-delete', input: 'Verify peer spec.', tools: [{ type: 'web_search' }], max_tool_calls: 2 },
-        { deleteAfterPersist: true },
       );
       assert.equal(cleanRes.ok, true);
       assert.equal(cleanRes.status, 'completed');
-      assert.equal(cleanRes.cleanup.status, 'deleted_verified_404');
-      assert.equal(cleanRes.cleanup.verified_404, true);
-
-      // Remote DELETE failure records delete_failed WITHOUT demoting status='completed' or locking out the account!
-      const bare404Res = await client.createResponse(
-        { logical_request_id: 'req-bare-del-404', input: 'TRIGGER_BARE_DELETE_404' },
-        { deleteAfterPersist: true },
-      );
-      assert.equal(bare404Res.ok, true);
-      assert.equal(bare404Res.usable, true);
-      assert.equal(bare404Res.status, 'completed');
-      assert.equal(bare404Res.cleanup.status, 'delete_failed');
       assert.equal(ledger.getMonthlySummary({ monthUtc: '2026-11' }).fenced, false);
     } finally {
       ledger.close();
@@ -1073,13 +1042,12 @@ test('Live-API parity: /v1/decisions accepts answers[] with array probabilities,
   }
 });
 
-test('R3 closure (openai-core): M2 enriched GET usage + two-GET DELETE recovery and Basic/Cookie/escaped-JSON diagnostic scrubbing', async () => {
+test('GET recovery enriches missing usage and diagnostics redact credentials', async () => {
   await withTempDirAsync(async dir => {
     const clock = () => new Date('2026-11-25T02:00:00Z');
     const ledger = new OpenAiBudgetLedger(':memory:', { nowFn: clock, testMode: true });
     try {
       configureTestBudget(ledger, { monthlyLimitCents: 3 });
-      let deleted = false;
       const client = new OpenAiClient({
         ledger,
         testMode: true,
@@ -1089,20 +1057,13 @@ test('R3 closure (openai-core): M2 enriched GET usage + two-GET DELETE recovery 
           if (opts.method === 'POST') {
             return Response.json({ id: 'resp_m2_1', status: 'completed', model: 'gpt-6.1-terra', usage: null, output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Done.' }] }] });
           }
-          if (opts.method === 'DELETE') {
-            deleted = true;
-            return Response.json({ id: 'resp_m2_1', deleted: true });
-          }
-          if (deleted) return Response.json({ error: { message: 'Not found' } }, { status: 404 });
           return Response.json({ id: 'resp_m2_1', status: 'completed', model: 'gpt-6.1-terra', usage: { input_tokens: 25000, output_tokens: 200 }, output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Done.' }] }] });
         },
       });
-      const first = await client.createResponse({ model: 'gpt-6.1-terra', input: 'Check A', max_output_tokens: 4096 }, { logicalRequestId: 'm2-job-1', deleteAfterPersist: true });
-      ledger.reconcileAttempt(first.attempt_id, { status: 'completed', note: 'Posted 2c', postedBilledCents: 2 });
+      const first = await client.createResponse({ model: 'gpt-6.1-terra', input: 'Check A', max_output_tokens: 4096 }, { logicalRequestId: 'm2-job-1' });
       await client.recoverPendingResponse(first.attempt_id);
       const after = ledger.getAttemptById(first.attempt_id);
       assert.equal(after.usage_cost_micros, 26000);
-      assert.equal(after.cleanup_status, 'deleted_verified_404');
       assert.equal(ledger.getMonthlySummary().effective_committed_cents, 3, 'ceil(26000 micros) = 3c > 2c posted');
       await assert.rejects(
         () => client.createResponse({ model: 'gpt-6.1-terra', input: 'Check B', max_output_tokens: 4096 }, { logicalRequestId: 'm2-job-2' }),
@@ -1110,42 +1071,6 @@ test('R3 closure (openai-core): M2 enriched GET usage + two-GET DELETE recovery 
       );
     } finally {
       ledger.close();
-    }
-
-    const ledgerDb = join(dir, 'two-get.sqlite');
-    const ledger2 = new OpenAiBudgetLedger(ledgerDb, { nowFn: clock, testMode: true });
-    try {
-      configureTestBudget(ledger2, { monthlyLimitCents: 3 });
-      let getCount = 0;
-      let deleted2 = false;
-      const client2 = new OpenAiClient({
-        ledger: ledger2,
-        testMode: true,
-        ...syntheticOpenAiEnv('SYNTH_KEY', 'nonsecret-test-key'),
-        fetchImpl: async (_url, opts) => {
-          if (opts.method === 'POST') {
-            return Response.json({ id: 'resp_twoget', model: 'gpt-6.1-terra', status: 'completed', usage: null, output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok' }] }] });
-          }
-          if (opts.method === 'DELETE') {
-            deleted2 = true;
-            return Response.json({ id: 'resp_twoget', deleted: true });
-          }
-          if (deleted2) return Response.json({ error: { message: 'not found' } }, { status: 404 });
-          getCount++;
-          const usage = getCount === 1 ? null : { input_tokens: 25000, output_tokens: 200 };
-          return Response.json({ id: 'resp_twoget', model: 'gpt-6.1-terra', status: 'completed', usage, output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok' }] }] });
-        },
-      });
-      const first2 = await client2.createResponse({ model: 'gpt-6.1-terra', input: 'test', max_output_tokens: 4096 }, { logicalRequestId: 'req-twoget', deleteAfterPersist: true });
-      const rec1 = await client2.recoverPendingResponse(first2.attempt_id);
-      assert.equal(rec1.status, 'pending_recovery');
-      ledger2.reconcileAttempt(first2.attempt_id, { status: 'completed', postedBilledCents: 2, note: 'manual settle' });
-      const rec2 = await client2.recoverPendingResponse(first2.attempt_id);
-      assert.equal(rec2.response?.cleanup?.verified_404, true);
-      assert.equal(ledger2.getAttemptById(first2.attempt_id).cleanup_status, 'deleted_verified_404');
-      assert.equal(ledger2.getMonthlySummary({ monthUtc: '2026-11' }).effective_committed_cents, 3);
-    } finally {
-      ledger2.close();
     }
 
     const nestedErrLog = JSON.stringify({ level: 'warn', message: 'Upstream reply: ' + JSON.stringify({ refresh_token: 'fixture_opaque_nested_token_9911' }) });
@@ -1178,38 +1103,6 @@ test('OpenAI bloat removal, home-dir lock absence, non-blocking DELETE cleanup, 
       assert.equal(existsSync(homeLockPath), false, 'Must NEVER create hidden home-directory inode registry SQLite');
     }
 
-    const ledger = createActivatedMemoryLedger();
-    try {
-      const res1 = ledger.reserveBillableRequest({
-        logicalRequestId: 'req-del-fail-1',
-        endpoint: '/v1/responses',
-        model: 'gpt-6.1-terra',
-        payloadSha256: 'a'.repeat(64),
-      });
-      ledger.recordTerminalOutcome(res1.attempt_id, {
-        status: 'completed',
-        providerResponseId: 'resp_synth_del_1',
-        usage: { input_tokens: 1000, output_tokens: 200 },
-        usageCostMicros: 5_000,
-        rawReceipt: { id: 'resp_synth_del_1', status: 'completed' },
-        cleanupRequired: true,
-      });
-      ledger.updateCleanupStatus(res1.attempt_id, {
-        cleanupStatus: 'delete_failed',
-        reason: 'Simulated HTTP 502 on DELETE',
-      });
-      assert.equal(ledger.getMonthlySummary().fenced, false, 'Remote DELETE cleanup failure must NEVER lock out the account');
-      const res2 = ledger.reserveBillableRequest({
-        logicalRequestId: 'req-after-del-fail-2',
-        endpoint: '/v1/responses',
-        model: 'gpt-6.1-terra',
-        payloadSha256: 'b'.repeat(64),
-      });
-      assert.equal(res2.status, 'in_progress');
-    } finally {
-      ledger.close();
-    }
-
     const m2Fp = 'd'.repeat(64);
     const m2Ledger = openOpenAiBudgetLedger(':memory:', { testMode: true });
     try {
@@ -1220,7 +1113,6 @@ test('OpenAI bloat removal, home-dir lock absence, non-blocking DELETE cleanup, 
         model: 'gpt-6.1-terra',
         reservedCents: 10,
         payloadSha256: 'c'.repeat(64),
-        cleanupRequired: true,
         apiBaseUrl: 'https://api.openai.com/v1',
         origin: 'https://api.openai.com',
         credentialFingerprintSha256: m2Fp,
@@ -1245,17 +1137,9 @@ test('OpenAI bloat removal, home-dir lock absence, non-blocking DELETE cleanup, 
       const m2Rec = m2Ledger.reconcileAttempt(m2Adm.attempt_id, {
         status: 'completed',
         postedBilledCents: 2,
-        note: 'Verified 2c billed on platform invoice while remote response awaits DELETE.',
+        note: 'Verified 2c billed on platform invoice.',
       });
       assert.equal(m2Rec.status, 'completed');
-      assert.equal(m2Rec.cleanup_status, 'pending_cleanup');
-      const m2Cleanup = m2Ledger.beginBoundResponseCleanup(m2Adm.attempt_id, {
-        providerResponseId: 'resp_m2_123',
-        apiBaseUrl: 'https://api.openai.com/v1',
-        origin: 'https://api.openai.com',
-        credentialFingerprintSha256: m2Fp,
-      });
-      assert.equal((m2Cleanup.attempt ?? m2Cleanup).cleanup_status, 'pending_cleanup');
     } finally {
       m2Ledger.close();
     }

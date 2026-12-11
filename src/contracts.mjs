@@ -3,7 +3,7 @@
  * LLM outputs judge purpose/relevance; deterministic code validates currency, dates,
  * quantities, sets, component coverage, SKU-level review provenance, and PII boundaries.
  */
-import { crc32, inflateSync } from 'node:zlib';
+import { hasValidRasterMagicBytes } from './utils/raster.mjs';
 import { sha256Hex } from './utils/objects.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { validEvidenceDate } from './observations.mjs';
@@ -88,6 +88,14 @@ export function assertNonemptyString(value, label, { maxLength = 8192 } = {}) {
 
 const RAW_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 const RAW_EMAIL_GLOBAL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const CN_PHONE_IN_TEXT = /(?<!\d)(?:1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}|0\d{2,3}[\s-]\d{7,8})(?!\d)/;
+const NANP_PHONE_IN_TEXT = /(?<![a-z\d_.])(?:\+?1[ .-]?)?(?:\([2-9]\d{2}\)[ .-]?|[2-9]\d{2}[ .-]?)[2-9]\d{2}[ .-]?\d{4}(?![a-z\d_]|\.\d)/;
+const NUMERIC_ASIN_IN_TEXT = /(?:(?:\b|_)asin["']?\s*[:=]?\s*["']?|\/(?:dp|gp\/product)\/)\d{10}\b/;
+// Scan identifiers, node paths and decimal measurements as whole tokens before matching telephone numbers.
+const IDENTIFIER_OR_PHONE_RE = new RegExp([
+  NON_PHONE_MACHINE_TOKEN_RE.source, NUMERIC_ASIN_IN_TEXT.source, /\b\d+(?::\d+)+\b/.source, /\b\d+\.\d+(?!\d|[.-]\d)/.source,
+  '(' + CN_PHONE_IN_TEXT.source + '|' + NANP_PHONE_IN_TEXT.source + ')',
+].join('|'), 'gi');
 const STRICT_EMAIL_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
 const DATA_IMAGE_URI_FULL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/i;
 const USER_PATH_PREFIX = String.raw`(?:file:\/\/\/)?[a-z]:[\\/]+Users[\\/]+|(?:file:\/\/\/|(?<![a-z0-9._:/-])\/|(?<=^|[\s"'(=]))(?:Users|home)\/`;
@@ -245,28 +253,21 @@ export function detectRawPii(value) {
   return null;
 }
 
+export function redactContactText(text) {
+  return text.replace(RAW_EMAIL_GLOBAL_RE, '[REDACTED_EMAIL]')
+    .replace(IDENTIFIER_OR_PHONE_RE, (match, phone) => phone ? '[REDACTED_PHONE]' : match)
+    .replace(
+      /(?<![A-Za-z0-9.])(?:\+\d{1,3}[-.\s]?(?:\(\d{1,4}\)[-.\s]?)?(?:\d[-.\s]?){6,13}\d|\b(?:tel|telephone|phone|mobile|cell|fax)\s*[:=]?\s*\+?\d[\d\s().-]{6,18}\d)(?!(?:\.\d|[A-Za-z0-9]))/gi,
+      '[REDACTED_PHONE]',
+    );
+}
+
 /**
  * Scrub PII and credential/token patterns from diagnostic/error strings before recording them into ledger or form notes.
  */
 export function sanitizeDiagnosticText(text) {
   if (typeof text !== 'string' || !text) return '';
-  let out = text;
-  const machineSpans = [];
-  for (const m of out.matchAll(NON_PHONE_MACHINE_TOKEN_RE)) {
-    machineSpans.push([m.index, m.index + m[0].length]);
-  }
-  out = out.replace(
-    /(?<!\d)(?:1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}|0\d{2,3}[\s-]\d{7,8})(?!\d)/g,
-    (match, offset) => (
-      machineSpans.some(([start, end]) => offset >= start && offset + match.length <= end)
-        ? match
-        : '[REDACTED_PHONE]'
-    ),
-  );
-  out = out.replace(
-    /(?<![A-Za-z0-9.])(?:\+\d{1,3}[-.\s]?(?:\(\d{1,4}\)[-.\s]?)?(?:\d[-.\s]?){6,13}\d|\b(?:tel|telephone|phone|mobile|cell|fax)\s*[:=]?\s*\+?\d[\d\s().-]{6,18}\d)(?!(?:\.\d|[A-Za-z0-9]))/gi,
-    '[REDACTED_PHONE]',
-  );
+  let out = redactContactText(text);
   out = out.replace(/(收货人|收件人|联系人)\s*[:：]\s*[^\n\r,，;；"'}]+/g, '$1:[REDACTED_NAME]');
   out = out.replace(
     /(?:"(receiver_name|recipient_name|contact_name|registrant_name)"\s*:\s*"[^"]*"|\b(receiver_name|recipient_name|contact_name|registrant_name)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\n\r,，;；"'}]+))/gi,
@@ -274,6 +275,7 @@ export function sanitizeDiagnosticText(text) {
   );
   out = out.replace(CHINESE_BUILDING_UNIT_GLOBAL_RE, '[REDACTED_UNIT]');
   out = scrubLocalUserPathString(out);
+  const machineSpans = Array.from(out.matchAll(NON_PHONE_MACHINE_TOKEN_RE), m => [m.index, m.index + m[0].length]);
   out = out.replace(
     /\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[bpas]-[A-Za-z0-9-]{6,}|pk_live_[A-Za-z0-9_-]{6,}|rk_live_[A-Za-z0-9_-]{6,}|ya29\.[A-Za-z0-9._-]{8,}|1\/\/[0-9A-Za-z_-]{12,}|oauth_[A-Za-z0-9._-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]{6,})/gi,
     (match, offset) => (
@@ -299,11 +301,10 @@ export function sanitizeDiagnosticText(text) {
     /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|oauth[_-]?token|client[_-]?secret|id[_-]?token|secret[_-]?key|token|authorization|cookie|password)\s*[:=]\s*(?!\[REDACTED_SECRET\])(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi,
     (_, bk) => `${bk}=[REDACTED_SECRET]`,
   );
-  out = out.replace(RAW_EMAIL_GLOBAL_RE, '[REDACTED_EMAIL]');
   return out;
 }
 
-const DEDICATED_RASTER_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/i;
+const DEDICATED_RASTER_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/i;
 const DEDICATED_RASTER_IMAGE_KEYS = new Set([
   'images',
   'image_url',
@@ -324,179 +325,10 @@ const DEDICATED_RASTER_IMAGE_KEYS = new Set([
   'product_photo_data_uris',
   'product_photos',
 ]);
-const SAFE_PNG_CHUNKS = new Set([
-  'IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'pHYs', 'sBIT', 'bKGD', 'orNT',
-]);
-
-function pngBytesPerPixelBits(colorType, bitDepth) {
-  const validDepths = {
-    0: [1, 2, 4, 8, 16],
-    2: [8, 16],
-    3: [1, 2, 4, 8],
-    4: [8, 16],
-    6: [8, 16],
-  }[colorType];
-  if (!validDepths || !validDepths.includes(bitDepth)) return 0;
-  const channels = colorType === 2 ? 3 : colorType === 6 ? 4 : colorType === 4 ? 2 : 1;
-  return channels * bitDepth;
-}
-
-function isDecodedValidPng(buf) {
-  if (buf.length < 57) return false;
-  if (
-    buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47 ||
-    buf[4] !== 0x0d || buf[5] !== 0x0a || buf[6] !== 0x1a || buf[7] !== 0x0a
-  ) {
-    return false;
-  }
-  let offset = 8;
-  let sawIhdr = false;
-  let sawIend = false;
-  let width = 0;
-  let height = 0;
-  let bppBits = 0;
-  let interlace = 0;
-  const idatParts = [];
-  while (offset < buf.length) {
-    if (sawIend || offset + 12 > buf.length) return false;
-    const len = buf.readUInt32BE(offset);
-    if (len > 64 * 1024 * 1024 || offset + 12 + len > buf.length) return false;
-    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
-    if (!SAFE_PNG_CHUNKS.has(type)) return false;
-    const expectedCrc = buf.readUInt32BE(offset + 8 + len);
-    const actualCrc = crc32(buf.subarray(offset + 4, offset + 8 + len)) >>> 0;
-    if (actualCrc !== expectedCrc) return false;
-    const data = buf.subarray(offset + 8, offset + 8 + len);
-    if (!sawIhdr) {
-      if (type !== 'IHDR' || len !== 13) return false;
-      width = data.readUInt32BE(0);
-      height = data.readUInt32BE(4);
-      const bitDepth = data[8];
-      const colorType = data[9];
-      const compression = data[10];
-      const filter = data[11];
-      interlace = data[12];
-      bppBits = pngBytesPerPixelBits(colorType, bitDepth);
-      if (
-        width < 1 || height < 1 || width > 16384 || height > 16384 ||
-        bppBits === 0 || compression !== 0 || filter !== 0 || (interlace !== 0 && interlace !== 1)
-      ) {
-        return false;
-      }
-      sawIhdr = true;
-    } else if (type === 'IHDR') {
-      return false;
-    } else if (type === 'orNT') {
-      if (len !== 1 || data[0] > 8) return false;
-    } else if (type === 'IDAT') {
-      if (len === 0) return false;
-      idatParts.push(data);
-    } else if (type === 'IEND') {
-      if (len !== 0) return false;
-      sawIend = true;
-    }
-    offset += 12 + len;
-  }
-  if (!sawIhdr || !sawIend || idatParts.length === 0 || offset !== buf.length) return false;
-  try {
-    const rawPixels = inflateSync(Buffer.concat(idatParts), { maxOutputLength: 128 * 1024 * 1024 });
-    if (interlace === 0) {
-      const expectedBytes = height * (1 + Math.ceil((width * bppBits) / 8));
-      return rawPixels.length === expectedBytes;
-    }
-    return rawPixels.length >= height;
-  } catch {
-    return false;
-  }
-}
-
-function isDecodedValidJpeg(buf) {
-  if (buf.length < 20 || buf[0] !== 0xff || buf[1] !== 0xd8 || buf[buf.length - 2] !== 0xff || buf[buf.length - 1] !== 0xd9) {
-    return false;
-  }
-  let offset = 2;
-  let sawSof = false;
-  let sawSos = false;
-  while (offset < buf.length - 2) {
-    if (buf[offset] !== 0xff) return false;
-    while (offset < buf.length - 2 && buf[offset] === 0xff) offset++;
-    const marker = buf[offset++];
-    if (marker === 0xd9 || marker === 0x00) return false;
-    if (marker >= 0xd0 && marker <= 0xd7) continue;
-    // Reject comment (COM = 0xFE) and metadata APP1..APP15 (0xE1..0xEF) segments from secret-scan exemption; allow JFIF APP0 (0xE0).
-    if (marker === 0xfe || (marker >= 0xe1 && marker <= 0xef)) return false;
-    if (offset + 2 > buf.length - 2) return false;
-    const segLen = buf.readUInt16BE(offset);
-    if (segLen < 2 || offset + segLen > buf.length - 2) return false;
-    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
-      if (segLen < 8) return false;
-      const h = buf.readUInt16BE(offset + 3);
-      const w = buf.readUInt16BE(offset + 5);
-      if (w < 1 || h < 1) return false;
-      sawSof = true;
-    }
-    offset += segLen;
-    if (marker === 0xda) {
-      sawSos = true;
-      while (offset < buf.length - 2) {
-        if (buf[offset] === 0xff) {
-          const next = buf[offset + 1];
-          if (next === 0x00 || (next >= 0xd0 && next <= 0xd7) || next === 0xff) {
-            offset += next === 0xff ? 1 : 2;
-            continue;
-          }
-          break;
-        }
-        offset++;
-      }
-    }
-  }
-  return sawSof && sawSos && offset === buf.length - 2;
-}
-
-function isDecodedValidWebp(buf) {
-  if (buf.length < 20) return false;
-  if (
-    buf.subarray(0, 4).toString('ascii') !== 'RIFF' ||
-    buf.subarray(8, 12).toString('ascii') !== 'WEBP' ||
-    buf.readUInt32LE(4) + 8 !== buf.length
-  ) {
-    return false;
-  }
-  let offset = 12;
-  let sawImageChunk = false;
-  while (offset < buf.length) {
-    if (offset + 8 > buf.length) return false;
-    const fourcc = buf.subarray(offset, offset + 4).toString('ascii');
-    const sz = buf.readUInt32LE(offset + 4);
-    const padded = sz + (sz % 2);
-    if (offset + 8 + padded > buf.length) return false;
-    if (fourcc === 'VP8 ' || fourcc === 'VP8L') {
-      if (sz < 5) return false;
-      sawImageChunk = true;
-    } else if (fourcc !== 'VP8X' && fourcc !== 'ALPH') {
-      // Reject EXIF / XMP / arbitrary RIFF metadata chunks from secret-scan exemption.
-      return false;
-    }
-    offset += 8 + padded;
-  }
-  return sawImageChunk && offset === buf.length;
-}
-
 function isVerifiedDedicatedRasterDataUri(value) {
-  if (typeof value !== 'string') return false;
-  const trimmed = value.trim();
-  const match = DEDICATED_RASTER_DATA_URI_RE.exec(trimmed);
-  if (!match) return false;
-  const [, rawSubtype, b64] = match;
-  if (b64.length < 32 || b64.length % 4 !== 0) return false;
-  const buf = Buffer.from(b64, 'base64');
-  if (buf.toString('base64') !== b64) return false;
-  const fmt = rawSubtype.toLowerCase();
-  if (fmt === 'png') return isDecodedValidPng(buf);
-  if (fmt === 'jpeg' || fmt === 'jpg') return isDecodedValidJpeg(buf);
-  if (fmt === 'webp') return isDecodedValidWebp(buf);
-  return false;
+  const match = DEDICATED_RASTER_DATA_URI_RE.exec(value.trim());
+  if (!match || match[2].length % 4 !== 0) return false;
+  return hasValidRasterMagicBytes(Buffer.from(match[2].slice(0, 16), 'base64'), match[1]);
 }
 
 const SECRET_CASE_INSENSITIVE_RE = /\b(?:sk-[a-z0-9_-]{6,}|gh[pousr]_[a-z0-9_]{6,}|github_pat_[a-z0-9_]{6,}|xox[bpas]-[a-z0-9-]{6,}|pk_live_[a-z0-9_-]{6,}|rk_live_[a-z0-9_-]{6,}|ya29\.[a-z0-9._-]{8,}|1\/\/[0-9a-z_-]{12,}|oauth_[a-z0-9._-]{8,}|eyj[a-z0-9_-]{10,}\.[a-z0-9._-]{6,})|\bbearer\s+(?!\[redacted)[a-z0-9._~+/=-]{6,}|\b(?:proxy-)?authorization\s*:\s*(?:bearer|basic|digest|token)\s+(?!\[redacted)[a-z0-9._~+/=-]{6,}|\b(?:set-cookie|cookie)\s*:\s*(?!\[redacted)[^\r\n]{6,}|\b(?:session|session_id|sessionid|connect\.sid|phpsessid|jsessionid|auth_token|csrf_token)\s*=\s*(?!\[redacted)[a-z0-9._~+/=-]{8,}|\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|oauth[_-]?token|client[_-]?secret|id[_-]?token|secret[_-]?key|password|cookie)\b(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?(?!\[redacted)[a-z0-9._~+/=-]{8,}/i;
@@ -712,11 +544,16 @@ export function validateSpecMatcherOutput(output) {
   if (output.schema_version !== 1 || output.contract !== 'SpecMatcher') {
     throw new TypeError('SpecMatcher output requires schema_version: 1 and contract: "SpecMatcher".');
   }
-  const allowedVerdicts = ['exact_match', 'approximate_match', 'mismatch', 'unknown'];
+  const allowedVerdicts = ['exact_match', 'approximate_match', 'functional_comparable', 'mismatch', 'unknown'];
   if (!allowedVerdicts.includes(output.verdict)) {
     throw new TypeError(`SpecMatcher verdict must be one of ${allowedVerdicts.join(', ')}.`);
   }
   const comparable = assertTriState(output.comparable_for_q31, 'comparable_for_q31');
+  const priceComparable = output.comparable_for_price === undefined ? undefined :
+    assertTriState(output.comparable_for_price, 'comparable_for_price');
+  if (priceComparable === true && ['mismatch', 'unknown'].includes(output.verdict)) {
+    throw new TypeError('A mismatched or unknown peer cannot supply a verified reference price.');
+  }
   const scope = assertNonemptyString(output.scope, 'scope');
   const buyerTask = assertNonemptyString(output.buyer_task, 'buyer_task');
   const reason = assertNonemptyString(output.reason, 'reason');
@@ -739,6 +576,7 @@ export function validateSpecMatcherOutput(output) {
     contract: 'SpecMatcher',
     verdict: output.verdict,
     comparable_for_q31: comparable,
+    ...(priceComparable === undefined ? {} : { comparable_for_price: priceComparable }),
     scope,
     buyer_task: buyerTask,
     reason,
@@ -760,10 +598,17 @@ export function invalid1688ReadbackField(ui, { allowQuantityAlias = false, requi
   return null;
 }
 
+export function matches1688AppliedSkuQuantities(applied, skuLines) {
+  if (!Array.isArray(applied) || applied.length !== skuLines.length) return false;
+  const quantities = new Map(applied.map(line => [line?.sku_id, line?.ordered_qty]));
+  return quantities.size === skuLines.length && skuLines.every(line => quantities.get(line.sku_id) === line.ordered_qty);
+}
+
 /**
  * Contract 3: SourcingVerifier1688
  * Machine-verifies 1688 SKU lines, required component completeness, carton/MOQ arithmetic via
- * computeOrderPlan, exact CNY total parity, non-promo regular quotes, freebie flags, and PII redaction.
+ * computeOrderPlan, exact SKU pricing or a verified mixed checkout total, non-promo regular quotes,
+ * freebie flags, and PII redaction.
  */
 export function validateSourcingVerifier1688Output(output, { expected_components = null } = {}) {
   assertObject(output, 'SourcingVerifier1688 output');
@@ -976,8 +821,22 @@ export function validateSourcingVerifier1688Output(output, { expected_components
     exactGoodsCny = addBigRat(exactGoodsCny, mulBigRat(toBigRat(planned.ordered_qty), toBigRat(line.unit_price_cny)));
   }
 
-  if (!finite(output.goods_cny_total) || output.goods_cny_total <= 0) {
-    throw new TypeError('goods_cny_total must be a positive finite number.');
+  const settlementTotal = output.regular_goods_cny_total ?? null;
+  if (settlementTotal !== null) {
+    const ui = output.ui_readback;
+    if (output.status !== 'verified' || normalizedInputSkuLines.length < 2 ||
+        !finite(settlementTotal) || settlementTotal < 0 || output.goods_cny_total !== settlementTotal ||
+        !HEX_SHA256_RE.test(output.vision_receipt_sha256 ?? '') || !HEX_SHA256_RE.test(output.redacted_webp_sha256 ?? '') ||
+        ui?.regular_goods_cny_total !== settlementTotal || ui.goods_first_order_promotion === true ||
+        ui.quantity_field_blurred !== true || !finite(ui.viewport_height_px) ||
+        ui.viewport_height_px < BUSINESS_THRESHOLDS.min_1688_viewport_height_px ||
+        !matches1688AppliedSkuQuantities(ui.applied_sku_quantities, normalizedInputSkuLines)) {
+      throw new TypeError('regular_goods_cny_total requires verified mixed-SKU settlement evidence and matching checkout quantities.');
+    }
+  }
+  if (!finite(output.goods_cny_total) || output.goods_cny_total < 0 ||
+      (output.goods_cny_total === 0 && settlementTotal === null)) {
+    throw new TypeError('goods_cny_total must be a positive finite number or a verified zero mixed-SKU settlement.');
   }
   if (hasDomesticFreight && (!finite(output.domestic_freight_cny_total) || output.domestic_freight_cny_total < 0)) {
     throw new TypeError('domestic_freight_cny_total must be a nonnegative finite number or null.');
@@ -990,7 +849,7 @@ export function validateSourcingVerifier1688Output(output, { expected_components
   const matchesExact = ratCmp(declaredGoodsRat, exactGoodsCny) === 0 ||
     ratCmp(declaredGoodsRat, exactRounded2dpRat) === 0 ||
     ratCmp(declaredGoodsRat, exactRounded4dpRat) === 0;
-  if (!matchesExact) {
+  if (!matchesExact && settlementTotal === null) {
     throw new TypeError(
       `Declared goods_cny_total (${output.goods_cny_total}) disagrees with exact sku_lines sum (${roundBigRat(exactGoodsCny.n, exactGoodsCny.d, 4)}).`,
     );
@@ -1019,6 +878,7 @@ export function validateSourcingVerifier1688Output(output, { expected_components
     order_plan: orderPlan,
     normalized_sku_lines: normalizedInputSkuLines,
     exact_goods_cny_total: roundBigRat(exactGoodsCny.n, exactGoodsCny.d, 4),
+    ...(settlementTotal !== null ? { regular_goods_cny_total: settlementTotal } : {}),
     goods_first_order_promotion: goodsPromo,
     freight_first_order_promotion: freightPromo,
     ...(cartonPackUnverifiedStage1 ? {
@@ -1033,8 +893,8 @@ export function validateSourcingVerifier1688Output(output, { expected_components
  */
 export function validatePainPointAndRubricJudgeOutput(output) {
   assertObject(output, 'PainPointAndRubricJudge output');
-  if (output.schema_version !== 1 || output.contract !== 'PainPointAndRubricJudge') {
-    throw new TypeError('PainPointAndRubricJudge output requires schema_version: 1 and contract: "PainPointAndRubricJudge".');
+  if (![1, 2].includes(output.schema_version) || output.contract !== 'PainPointAndRubricJudge') {
+    throw new TypeError('PainPointAndRubricJudge output requires schema_version 1 or 2 and contract: "PainPointAndRubricJudge".');
   }
   const allowedStatus = ['supported', 'not_supported', 'unknown'];
   if (!allowedStatus.includes(output.status)) {

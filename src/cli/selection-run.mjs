@@ -1,16 +1,18 @@
 import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { openOpenAiBudgetLedger } from '../openai/budget-ledger.mjs';
 
 const actionNames = {
   investigate: '定型并绑定主买词', main_entry: '核主买词', pagination: '核搜索停页',
   visual_peers: '核同规格同行', price_band: '核价格带', first_factory: '核第一家工厂',
   next_complete_factory: '续核下一家齐套工厂', sp_api_finalist: '补只读 SP-API 校准',
+  total_rating_count: '补同行总评数', factory_1688_views: '补原 1688 报价的详情图',
   reframe_image: '重框目标变体图片', supplement_keyword: '补查一个品类词', inspect_factories: '核源头工厂',
   pending_evidence: '补本次实查原件',
   Step5: '续办缺失的 Step 5 回执', Gate4: '完成本卡 Astra 终审', adjudicate: '据现有事实裁决', sealed: '已封存',
 };
 
-export function selectionRunStatus(store, batchId, accountScope) {
+export function selectionRunStatus(store, batchId, accountScope, { discoveryRadar = false } = {}) {
   const { db } = store;
   const budget = openOpenAiBudgetLedger(store, { readOnly: true });
   db.exec('BEGIN');
@@ -30,6 +32,7 @@ export function selectionRunStatus(store, batchId, accountScope) {
       openai: { enabled: policy.enabled, month: monthly.month_utc, monthly_limit_cents: policy.monthly_limit_cents,
         committed_cents: monthly.current_month_committed_cents ?? monthly.committed_cents, pending: monthly.active_attempt_count },
       third_party: quota.by_lane, summary };
+    if (discoveryRadar) board.discovery_radar = store.reservoir.discoveryContext();
     if (!run) return board;
     const hasCards = store._hasTable('selection_run_cards');
     if (!hasCards || (run.delivery_json && !db.prepare('SELECT 1 FROM selection_run_cards WHERE batch_id=? LIMIT 1').get(run.batch_id))) {
@@ -56,8 +59,9 @@ export function selectionRunStatus(store, batchId, accountScope) {
       WHERE w.batch_id=?`).get(run.batch_id).n;
     if (gate0SkippedCount > 0) board.dispositions.gate0_channel_skipped = gate0SkippedCount;
     const rows = db.prepare(`SELECT r.reservoir_id,r.form_id,r.target_spec_version AS spec_version,r.inspected_spec_sha256 AS spec_sha256,
-      r.card_as_of_date,c.next_action FROM reservoir_items r LEFT JOIN selection_run_cards c ON c.batch_id=r.claim_batch_id AND c.reservoir_id=r.reservoir_id
-      WHERE r.claim_batch_id=? AND r.status IN ('investigating','paused_external') ORDER BY claim_sequence`).all(run.batch_id);
+      r.card_as_of_date,c.next_action,r.scratch_reason_code AS wait_reason FROM reservoir_items r LEFT JOIN selection_run_cards c ON c.batch_id=r.claim_batch_id AND c.reservoir_id=r.reservoir_id
+      WHERE r.claim_batch_id=? AND (r.status IN ('investigating','paused_external') OR
+        (r.status='parked_pending_pool' AND c.decision_json IS NULL AND r.scratch_reason_code GLOB 'wait_*')) ORDER BY claim_sequence`).all(run.batch_id);
     const remote = store._hasTable('openai_request_ledger')
       ? "SELECT attempt_id,provider_response_id FROM openai_request_ledger WHERE status IN ('in_progress','pending_recovery')"
       : 'SELECT NULL AS attempt_id,NULL AS provider_response_id WHERE 0';
@@ -100,28 +104,31 @@ export function formatSelectionBoard(command, board) {
 }
 
 export async function withSelectionWorkflowHooks(values, { store, dbPath, assertLiveBudgetPath, testHooks }, execute) {
-  if (values.offline || values['dry-run']) return execute(testHooks?.openaiHooks);
-  const wantPaidWorkflow = Boolean(values.enable);
-  const wantGate4 = Boolean(values.gate4 || values.enable);
-  if (!wantPaidWorkflow && !wantGate4) return execute(testHooks?.openaiHooks);
+  const offline = values.offline || values['dry-run'];
+  const wantPaidWorkflow = !offline && Boolean(values.enable);
+  const wantGate4 = !offline && Boolean(values.gate4 || values.enable);
+  const credentialFile = values['credential-file'];
+  const readCache = store._hasTable('openai_request_ledger') &&
+    store.db.prepare('SELECT 1 FROM openai_request_ledger LIMIT 1').get();
+  if (!wantPaidWorkflow && !wantGate4 && !readCache) return execute(testHooks?.openaiHooks);
   const gate4Hook = wantGate4
     ? { enabled: true, ...(values['codex-bin'] ? { codexBin: values['codex-bin'] } : {}) }
     : undefined;
   // Local subscription Astra Gate-4 ($0 API spend) runs without requiring paid OpenAI --enable or --credential-file.
-  if (!wantPaidWorkflow) {
+  if (!wantPaidWorkflow && !readCache) {
     return execute({ ...(testHooks?.openaiHooks ?? {}), gate4: gate4Hook });
   }
-  assertLiveBudgetPath(dbPath, testHooks);
-  if (!values['credential-file']) throw new Error('启用付费工作流需要 --credential-file。');
+  if (wantPaidWorkflow) assertLiveBudgetPath(dbPath, testHooks);
+  if (wantPaidWorkflow && !credentialFile) throw new Error('启用付费工作流需要 --credential-file。');
   const { OpenAiClient } = await import('../openai/client.mjs');
-  const ledger = openOpenAiBudgetLedger(store, testHooks?.testLedgerOptions);
+  const ledger = openOpenAiBudgetLedger(store, { ...testHooks?.testLedgerOptions, readOnly: !wantPaidWorkflow });
   try {
-    const client = new OpenAiClient({ ...testHooks?.openAiClientOptions, ledger, credentialFile: resolve(values['credential-file']) });
+    const client = new OpenAiClient({ ...testHooks?.openAiClientOptions, ledger, ...(credentialFile ? { credentialFile: resolve(credentialFile) } : {}) });
     const policy = {
-      accountScope: values['account-scope'],
+      accountScope: values['account-scope'], cacheOnly: !wantPaidWorkflow,
       ...(values.background === false ? { background: false } : {}),
     };
-    return await execute({ workflow: { enabled: true, client, policy },
+    return await execute({ workflow: { enabled: wantPaidWorkflow, client, policy },
       gate4: gate4Hook });
   } finally { ledger.close(); }
 }
@@ -159,6 +166,12 @@ export async function executeSelectionRun(command, values, { store, dbPath, defa
   const { runSelectionAgentLoop } = await import('../selection-agent-loop.mjs');
   const profile = values.profile || !prior?.context_json ? await readJsonFileSafe(values.profile ?? defaultProfile, '评分配置文件') : undefined;
   const frozen = Boolean(values.stop || prior?.dispatch_frozen || (prior && values.limit != null && Number(values.limit) < prior.target));
+  let connectors = {};
+  if (values['connector-module'] && !values.offline && !values['dry-run'] && !frozen && !prior?.delivery_json) {
+    const module = await import(pathToFileURL(resolve(values['connector-module'])).href);
+    if (typeof module.callTool !== 'function') throw new Error('只读连接器模块需要导出 callTool(tool, params, context)。');
+    connectors = { callTool: module.callTool, discoverySources: module.discoverySources, supports: module.supports, sellerId: module.sellerId };
+  }
   return withSelectionWorkflowHooks({
     ...values,
     enable: Boolean(values.enable && !frozen && !prior?.delivery_json),
@@ -172,7 +185,8 @@ export async function executeSelectionRun(command, values, { store, dbPath, defa
       maxWaves: values['max-waves'] == null ? undefined : Number(values['max-waves']),
       apiConcurrency: values['api-concurrency'] == null ? undefined : Number(values['api-concurrency']),
       step5Concurrency: values['step5-concurrency'] == null ? undefined : Number(values['step5-concurrency']),
+      gate4Concurrency: values['gate4-concurrency'] == null ? undefined : Number(values['gate4-concurrency']),
       serviceTier: values['service-tier'], resumeSurface: values['resume-surface'], enrichBatchFn,
-      providers: testHooks?.selectionProviders, openaiHooks: hooks, testHooks,
+      providers: { accountScope: values['account-scope'], ...connectors, ...testHooks?.selectionProviders }, openaiHooks: hooks, testHooks,
       receiptStoreDir: receiptDirectory(values, manifest, inputPath, testHooks) }));
 }

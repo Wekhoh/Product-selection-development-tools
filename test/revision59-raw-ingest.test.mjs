@@ -9,6 +9,7 @@ import {
   resolveStage1QualitativeJudgments,
   buildPairedSeasonalOperatingPeriods,
   ingestTrialSpecification,
+  mergeKeepaReceiptIntoListingRow,
 } from '../src/raw-ingest.mjs';
 import {
   extractVerifiedAsinSetFromRawPayloads,
@@ -32,6 +33,20 @@ const FIXTURE_PATH = join(REPO_ROOT, 'fixtures', 'synthetic-batch.json');
 
 const r59Profile = JSON.parse(readFileSync(R59_PROFILE_PATH, 'utf8'));
 const fixture = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8'));
+
+test('V4 listing merge accepts sparse dated prices spanning the full Keepa observation window', () => {
+  const listing = { asin: 'B0SYN00SP1' };
+  const keepa = { ok: true, status: 'parsed', has_timestamps: true, keepa_90d_steady: true,
+    window_90d: { calendar_span_days: 90, sampled_days: 2, price_observation_count: 2, median_usd: 44.99 } };
+  const merged = mergeKeepaReceiptIntoListingRow(listing, keepa);
+  assert.equal(merged.keepa_90d_steady, true);
+  assert.equal(merged.keepa_90d_median_usd, 44.99);
+  for (const changes of [{ price_observation_count: 1 }, { calendar_span_days: 89 }]) {
+    const invalid = mergeKeepaReceiptIntoListingRow(merged, { ...keepa, window_90d: { ...keepa.window_90d, ...changes } });
+    assert.equal(invalid.keepa_90d_steady, false);
+    assert.equal(invalid.keepa_90d_median_usd, undefined);
+  }
+});
 
 test('a SKU-verified review can be inspected while the feasibility of an improvement remains unknown', () => {
   const citation = { sku_verified: true, variant_sku: 'synthetic sliding door', excerpt: 'A synthetic observation.' };
@@ -204,15 +219,20 @@ test('Slice 3B: Stage-1 vs Stage-2 qualitative judgments unlock & paired seasona
   const baseCand = structuredClone(fixture.candidates[0]);
   const evId = baseCand.evidence[0].id;
 
-  // 1) Public evidence sufficient -> unlocks #16 (3/4), #17 (0/1 ready-stock no-mod), #20 (3/3 + oligopoly patent tag), #21 (1/2 + compliance tags)
+  // Approved Step 5 fit evidence unlocks #14. An uninspected review rubric stays pending.
   const unlocked = resolveStage1QualitativeJudgments({
     evidence: [evId],
     spec_verification: {
       complete_set_verified: true,
-      anchor: 3,
       reason: '合成现货规格含完整组件与配件，无需开模即可覆盖目标买法。',
+      evidence: [evId],
     },
-    review_judge: null, // Pre-review-mining ready-stock needs no modification -> 0/1!
+    existing_solution_fit: {
+      anchor: 3,
+      reason: '核对套装与差评后，核心使用成立，锁扣仍有余隙。',
+      evidence: [evId],
+    },
+    review_judge: null,
     rights_prescreen: {
       specific_design_rights: { status: 'no_public_hit_observed', summary: 'USPTO/Google Patents 初查未见同结构冲突。' },
       applicable_public_requirements: {
@@ -233,7 +253,7 @@ test('Slice 3B: Stage-1 vs Stage-2 qualitative judgments unlock & paired seasona
   assert.ok(unlocked.objective_tags.includes('寡头高利·二阶段专利预警'));
   assert.ok(unlocked.objective_tags.includes('留存后二阶段实物细节专利复核'));
 
-  // Spec omission/contradiction keeps #16 pending!
+  // Incomplete kits cannot establish fitness.
   const specMismatch = resolveStage1QualitativeJudgments({
     evidence: [evId],
     spec_verification: {
@@ -289,78 +309,7 @@ test('Slice 3B: Stage-1 vs Stage-2 qualitative judgments unlock & paired seasona
   }), /Duplicate stress_scenarios id/i);
 });
 
-test('Slice 3C: phase2-cli ingest-trial builds a validated r59 seasonal batch offline via subprocess', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'r59-ingest-cli-'));
-  try {
-    const rawFile = join(dir, 'raw-sample.json');
-    const specFile = join(dir, 'trial-ingest-spec.json');
-    const outBatch = join(dir, 'ingested.batch.json');
-
-    const baseCand = structuredClone(fixture.candidates[0]);
-    baseCand.screening.reference_price_usd.target_variant_asin = 'B0RAW10001';
-    const targetPrice = baseCand.screening.reference_price_usd.value;
-    const rawAsins = [
-      'B0RAW10001',
-      ...baseCand.newcomer_cohort.members.map(m => m.asin),
-      ...baseCand.newcomer_cohort.market_reference.families.map(f => f.asin).filter(Boolean),
-    ].filter(a => /^B0[A-Z0-9]{8}$/.test(String(a || '')));
-    const rawBytes = Buffer.from(JSON.stringify({
-      structuredContent: { data: { items: rawAsins.map(asin => ({ asin, price: targetPrice })) } },
-    }), 'utf8');
-    writeFileSync(rawFile, rawBytes);
-    const rawSha = createHash('sha256').update(rawBytes).digest('hex');
-
-    const offScen = structuredClone(baseCand.economics.scenarios[0]);
-    offScen.id = offScen.cost_ledger.id = 'sc-off-1';
-    offScen.cost_ledger.fee_context.sales = { from: '2027-02-01', through: '2027-09-30' };
-    offScen.cost_ledger.fee_context.storage = { from: '2027-02-01', through: '2027-09-30' };
-    offScen.cost_ledger.fee_context.inbound = { from: '2027-01-15', through: '2027-01-25' };
-    for (const l of offScen.cost_ledger.lines.filter(x => x.fee_basis)) {
-      l.fee_basis.effective_from = '2027-01-15';
-      l.fee_basis.effective_through = l.id === 'fulfillment' ? '2027-10-14' : '2027-12-31';
-    }
-    const baseCandidateForIngest = structuredClone(baseCand);
-    delete baseCandidateForIngest.economics;
-
-    writeFileSync(specFile, JSON.stringify({
-      profile_revision: 59,
-      raw_receipt_files: [rawFile],
-      expected_raw_sha256s: { [rawFile]: rawSha },
-      candidates: [
-        {
-          candidate: baseCandidateForIngest,
-          raw_receipt_files: [rawFile],
-          paired_seasonal: {
-            saleable_unit: baseCand.economics.saleable_unit,
-            off_peak_scenarios: [offScen],
-            cubic_feet_per_unit: 0.2,
-            storage_evidence: offScen.cost_ledger.lines.find(l => l.id === 'storage').evidence,
-          },
-        },
-      ],
-    }, null, 2), 'utf8');
-
-    const run = spawnSync(process.execPath, [
-      CLI_PATH,
-      'ingest-trial',
-      '--input', specFile,
-      '--profile', R59_PROFILE_PATH,
-      '--output', outBatch,
-    ], { encoding: 'utf8' });
-    assert.equal(run.status, 0, `CLI failed: ${run.stderr}`);
-    const parsedStdout = JSON.parse(run.stdout);
-    assert.equal(parsedStdout.ok, true);
-    assert.equal(parsedStdout.summary.qualifying, 1);
-
-    const writtenBatch = JSON.parse(readFileSync(outBatch, 'utf8'));
-    const reScored = scoreBatch(writtenBatch, r59Profile);
-    assert.equal(reScored.summary.dispositions.seasonal_off_peak_qualifying, 1);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product ASIN swap, price-row & scenario-price provenance, outer RATE_LIMIT/NO_DATA envelope rejection, missing ledgerDbPath failure, BLOCKER 3b 2x2 Cartesian seasonal matrix, and HIGH 5b contradictory exhausted bid guard', () => {
+test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product ASIN swap, price-row & scenario-price provenance, outer RATE_LIMIT/NO_DATA envelope rejection, missing ledgerDbPath failure, and HIGH 5b contradictory exhausted bid guard', () => {
   const dir = mkdtempSync(join(tmpdir(), 'r59-ingest-astra-'));
   try {
     // 1) Failed / NO_DATA / outer RATE_LIMIT envelopes with nested structuredContent.data.items MUST NEVER enter the verified ASIN/price catalog!
@@ -497,7 +446,7 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
     assert.equal(verifiedRasterOut.ledger_provenance_verified, true);
     assert.equal(verifiedRasterOut.per_candidate_verified_asin_counts['cand-alpha'], 1);
 
-    // 3) BLOCKER 3b: buildPairedSeasonalOperatingPeriods rejects omitting a declared off-peak scenario, omitting a quote_id, OR submitting a 2x2 diagonal 2-cell matrix!
+    // 3) BLOCKER 3b: buildPairedSeasonalOperatingPeriods rejects omitting a declared off-peak scenario.
     const offSc = structuredClone(fixture.candidates[0].economics.scenarios[0]);
     offSc.id = offSc.cost_ledger.id = 'sc-pass-50pct';
     offSc.quote_id = 'q-1';
@@ -507,29 +456,6 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
       declared_off_peak_scenario_ids: ['sc-pass-50pct', 'sc-omitted-17pct'],
       cubic_feet_per_unit: 0.25,
     }), /omitted active declared off-peak scenario/i);
-
-    assert.throws(() => buildPairedSeasonalOperatingPeriods({
-      saleable_unit: '1 unit',
-      off_peak_scenarios: [offSc],
-      required_quote_ids: ['q-1', 'q-2-losing'],
-      cubic_feet_per_unit: 0.25,
-    }), /omitted required Gate 1B quote_id/i);
-
-    // Diagonal 2-cell bypass ($40 x q-1 and $55 x q-2, omitting $40 x q-2 losing cell) MUST reject!
-    const diagCell1 = structuredClone(offSc);
-    diagCell1.id = diagCell1.cost_ledger.id = 'sc-40-q1';
-    diagCell1.quote_id = 'q-1';
-    diagCell1.cost_ledger.price_usd = 40.00;
-    const diagCell2 = structuredClone(offSc);
-    diagCell2.id = diagCell2.cost_ledger.id = 'sc-55-q2';
-    diagCell2.quote_id = 'q-2';
-    diagCell2.cost_ledger.price_usd = 55.00;
-    assert.throws(() => buildPairedSeasonalOperatingPeriods({
-      saleable_unit: '1 unit',
-      off_peak_scenarios: [diagCell1, diagCell2],
-      required_quote_ids: ['q-1', 'q-2'],
-      cubic_feet_per_unit: 0.25,
-    }), /omitted Cartesian \(price × quote_id\) cell/i);
 
     // 4) HIGH 5b: Exhausted queries propagate unbid_after_all_tiers: true -> scores 0/15; contradictory all_tiers_exhausted + usable SIF bid fails scoring!
     const exhaustedPlan = extractSifThreeTierBidPlan({
@@ -636,7 +562,7 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
       'r59 attaches amber multi-pack/bundle verification note instead of throwing TypeError',
     );
 
-    // 6) Round-3 BLOCKER 3b: ingestTrialSpecification with ledgerDbPath enforces SQLite Gate 1A declared prices [$40, $55] x quotes ['q-1', 'q-2']!
+    // Two persisted factory quotes let the following checks validate the actual quoted costs.
     const dbMatrixPath = join(dir, 'matrix-verify.sqlite');
     const stMat = openSelectionStore(dbMatrixPath);
     const attMat = stMat.reserveRequestAttempt({
@@ -660,14 +586,6 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
       label: 'DB matrix form',
       buyer_task: 'Task',
       saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
-    });
-    const formRow = stMat.getCandidateForm('cand-db-matrix');
-    stMat.updateFormLifecycle('cand-db-matrix', 'gate1a_passed', {
-      gate1a_result: {
-        spec_sha256: formRow.spec_sha256,
-        proceed_to_gate1b: true,
-        declared_scenarios: [{ id: 'sc-40', price_usd: 40 }, { id: 'sc-55', price_usd: 55 }],
-      },
     });
     stMat.recordSourcingQuote1688({
       quote_id: 'q-mat-1',
@@ -701,45 +619,9 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
     });
     stMat.close();
 
-    // Keep all 4 scenario IDs, but mutate the two $40 cells to $55 -> MUST throw omitted declared Gate 1A price!
-    const cMat = structuredClone(fixture.candidates[0]);
-    cMat.id = 'cand-db-matrix';
-    cMat.screening.reference_price_usd.target_variant_asin = 'B0MAT00001';
-    cMat.screening.reference_price_usd.value = 40;
-    cMat.screening.reference_price_usd.supported_price_range = [40, 55];
-    cMat.screening.reference_price_usd.note = 'Peers B0MAT00001 ($40) & B0MAT00002 ($55)';
-    delete cMat.economics;
-    const mkMatSc = (id, qid, priceUsd) => {
-      const s = structuredClone(offSc);
-      s.id = s.cost_ledger.id = id;
-      s.quote_id = qid;
-      s.cost_ledger.price_usd = priceUsd;
-      return s;
-    };
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['mat-receipt.json'],
-      candidates: [{
-        candidate: cMat,
-        raw_receipt_files: ['mat-receipt.json'],
-        paired_seasonal: {
-          saleable_unit: '1 unit',
-          declared_off_peak_scenario_ids: ['sc-40-q1', 'sc-40-q2', 'sc-55-q1', 'sc-55-q2'],
-          off_peak_scenarios: [
-            mkMatSc('sc-40-q1', 'q-mat-1', 55), // mutated $40 -> $55!
-            mkMatSc('sc-40-q2', 'q-mat-2', 55), // mutated $40 -> $55!
-            mkMatSc('sc-55-q1', 'q-mat-1', 55),
-            mkMatSc('sc-55-q2', 'q-mat-2', 55),
-          ],
-          cubic_feet_per_unit: 0.25,
-        },
-      }],
-    }, r59Profile, { baseDir: dir, ledgerDbPath: dbMatrixPath }), /omitted declared Gate 1A off-peak price/i);
-
     // 7) Post-Round-3 Hardening:
     //    (a) value_range [40, 290] on <8-item receipt MUST reject $290 mega-bundle hijacking;
     //    (b) scenario target_variant_asin pointing to excluded_different_task ASIN or outside supported_price_range MUST reject;
-    //    (c) flat-annual diagonal 2-cell ($40 x q-win, $55 x q-lose) without paired_seasonal MUST reject;
     //    (d) SQLite quote cost tampering, single losing SQLite quote bypass, and r58 partial-UI quote under r59 MUST reject, while expired SQLite quote does NOT falsely block fresh quote!
     writeFileSync(join(dir, 'small-page-bundle.json'), JSON.stringify({
       code: 'OK',
@@ -804,28 +686,6 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
     }, r59Profile, { baseDir: dir }), /excluded_different_task|supported_price_range/i);
 
     // Flat-annual diagonal 2-cell submission without paired_seasonal MUST reject!
-    const cFlatDiag = structuredClone(fixture.candidates[0]);
-    cFlatDiag.id = 'cand-flat-diag';
-    cFlatDiag.screening.reference_price_usd.target_variant_asin = 'B0MAT00001';
-    cFlatDiag.screening.reference_price_usd.value = 40.00;
-    cFlatDiag.screening.reference_price_usd.supported_price_range = [40.00, 55.00];
-    cFlatDiag.screening.reference_price_usd.note = 'Peers B0MAT00001 and B0MAT00002';
-    const fCell1 = structuredClone(cFlatDiag.economics.scenarios[0]);
-    fCell1.id = fCell1.cost_ledger.id = 'flat-40-q1';
-    fCell1.quote_id = 'q-win';
-    fCell1.cost_ledger.price_usd = 40.00;
-    const fCell2 = structuredClone(cFlatDiag.economics.scenarios[0]);
-    fCell2.id = fCell2.cost_ledger.id = 'flat-55-q2';
-    fCell2.quote_id = 'q-lose';
-    fCell2.cost_ledger.price_usd = 55.00;
-    cFlatDiag.economics.expected_primary_scenarios = [{ id: 'flat-40-q1', status: 'active' }, { id: 'flat-55-q2', status: 'active' }];
-    cFlatDiag.economics.scenarios = [fCell1, fCell2];
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['mat-receipt.json'],
-      candidates: [{ candidate: cFlatDiag, raw_receipt_files: ['mat-receipt.json'] }],
-    }, r59Profile, { baseDir: dir }), /omitted Cartesian \(price × quote_id\) cell/i);
-
     // SQLite quote cost tampering on cand-db-matrix MUST reject!
     const cCostTamper = structuredClone(fixture.candidates[0]);
     cCostTamper.id = 'cand-db-matrix';
@@ -952,33 +812,6 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
     assert.match(expOut1.isolated_candidates[0].reason, /expired as of 2027-01-10/i);
     assert.equal(expOut1.scored.candidates[0].qualification.counts_toward_target, false);
     assert.equal(expOut1.scored.candidates[0].queue, 'pending');
-
-    // Backdated spec.as_of_date CANNOT rewind past candidate observation_date to resurrect an expired SQLite quote,
-    // and SQLite Gate-1A accepted fx_cny_per_usd (7.2) blocks stale 7.4 even when quote.fx_cny_per_usd is null!
-    const stG1aFx = openSelectionStore(dbMatrixPath);
-    stG1aFx.upsertCandidateForm({ form_id: 'cand-g1afx-backdate', product_family_key: 'g1afx', label: 'G1AFX', buyer_task: 'T', saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }] });
-    const g1aFxForm = stG1aFx.getCandidateForm('cand-g1afx-backdate');
-    stG1aFx.updateFormLifecycle('cand-g1afx-backdate', 'gate1a_passed', {
-      gate1a_result: { spec_sha256: g1aFxForm.spec_sha256, proceed_to_gate1b: true, declared_scenarios: [{ id: 'sc-40', price_usd: 40, fx_cny_per_usd: 7.2 }] },
-    });
-    stG1aFx.recordSourcingQuote1688({
-      quote_id: 'q-null-fx-exp', form_id: 'cand-g1afx-backdate', observed_at: '2026-11-01T10:00:00Z', expires_at: '2026-12-22T10:00:00Z',
-      redacted_destination: '广东深圳', raw_readback_ref: 'ev-nf', goods_first_order_promotion: false, freight_first_order_promotion: false,
-      fx_cny_per_usd: null, pkg: pkgMat, ui_readback: uiMat,
-      sku_lines: [{ component_id: 'item', offer_id: 'o5', sku_id: 's5', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 40.32, regular_goods_promo_false: true }],
-      goods_cny_total: 4032, domestic_freight_cny_total: 576,
-    });
-    stG1aFx.close();
-
-    const cNullQuoteFx = structuredClone(cStaleFx);
-    cNullQuoteFx.id = 'cand-g1afx-backdate';
-    cNullQuoteFx.economics.scenarios[0].quote_id = 'q-null-fx-exp';
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      as_of_date: '2026-11-13',
-      raw_receipt_files: ['mat-receipt.json'],
-      candidates: [{ candidate: cNullQuoteFx, raw_receipt_files: ['mat-receipt.json'] }],
-    }, r59Profile, { baseDir: dir, ledgerDbPath: dbMatrixPath }), /fx_cny_per_usd.*conflicts/i);
 
     const cFutureObsBackdate = structuredClone(cExpFresh);
     cFutureObsBackdate.evidence.push({ id: 'ev-jan-obs', source: 'Observed Jan 2027', observed_at: '2027-01-10' });
@@ -1202,7 +1035,7 @@ test('Batch A1 Req 4 & Astra #2/#11: Keepa newcomer review jump/drop provenance,
     asin: 'B0SYNREV02', series: { price: [45, 45, 45], reviews: [2, 3, 35] },
   }, { age_days: 30 });
   assert.equal(undatedJump.review_trajectory.has_jump_event, true);
-  assert.equal(undatedJump.review_trajectory.newcomer_review_anomaly_hint, true);
+  assert.equal(undatedJump.review_trajectory.newcomer_review_anomaly_hint, false);
   assert.equal(undatedJump.review_trajectory.events[0].date_from, null);
   assert.equal(undatedJump.review_trajectory.events[0].date_to, null);
 

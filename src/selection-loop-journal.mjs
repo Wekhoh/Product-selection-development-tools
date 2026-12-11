@@ -5,6 +5,8 @@ import { sanitizeDiagnosticText } from './contracts.mjs';
 import { selectionObservationWindow, toUsSiteCalendarDate } from './observations.mjs';
 import { activeSelectionClaim, assertBatchDispatchOpen } from './store.mjs';
 import { canonicalJson } from './utils/objects.mjs';
+import { selectionWaitReason } from './selection-holds.mjs';
+import { compareQualifyingScores } from './scoring.mjs';
 
 export { activeSelectionClaim, assertBatchDispatchOpen };
 
@@ -104,15 +106,32 @@ export class SelectionRunJournal {
     return card?.entry_json ? readCardArtifact(this.db, card.entry_json) : null;
   }
 
-  nextClaim(working) {
+  approvedCount() {
+    return this.db.prepare('SELECT COUNT(*) AS n FROM selection_run_cards WHERE batch_id=? AND gate4_delivered=1').get(this.batchId).n;
+  }
+
+  nextClaim(working, { allowNew = true } = {}) {
     return this.store.runInTransaction(() => {
       this.assertOwner();
       const claims = this.claims();
       const active = claims.filter(item => ['investigating','paused_external'].includes(item.status));
       const resume = active.find(item => !working.has(item.reservoir_id));
       if (resume) return resume;
-      const claim = this.store.reservoir.claimNextReservoirItem(this.batchId);
-      if (claim) this.progress(claim, 'investigate');
+      if (!allowNew) return null;
+      this.readyOrder ??= this.currentApprovals().map(card => card.reservoir_id);
+      const claim = this.store.reservoir.claimNextReservoirItem(this.batchId, this.readyOrder);
+      if (claim) {
+        const previous = this.db.prepare(`SELECT c.* FROM selection_run_cards c JOIN selection_runs r USING(batch_id)
+          WHERE c.reservoir_id=? AND COALESCE(json_extract(c.entry_json,'$.card_as_of_date'),
+            json_extract(c.decision_json,'$.candidate.card_as_of_date'),json_extract(c.entry_json,'$.as_of_date'),r.as_of_date)=? AND c.entry_json IS NOT NULL
+          AND c.next_action NOT IN ('ready_for_delivery','carried_forward') AND c.batch_id<>?
+          AND (c.decision_json IS NULL OR c.disposition='pending_evidence') ORDER BY c.updated_at DESC,c.rowid DESC LIMIT 1`)
+          .get(claim.reservoir_id, this.cardObservationDate(), this.batchId);
+        if (previous && !this.card(claim)?.entry_json) {
+          this.progress(claim, previous.next_action === 'sealed' ? 'investigate' : previous.next_action,
+            { entry: this.savedEntry(previous), sourceDir: previous.source_dir, sourced: previous.sourcing_passed });
+        } else this.progress(claim, 'investigate');
+      }
       return claim;
     });
   }
@@ -148,40 +167,38 @@ export class SelectionRunJournal {
         this.store.reservoir.scratchReservoirItem(claim.reservoir_id, { ...form,
           scratch_scope: ban ? 'product_permanent' : 'spec_version_only', scratch_reason_code: ban ?? disposition });
       } else {
-        this.db.prepare('UPDATE reservoir_items SET status=?,manual_recheck_requested=0,updated_at=? WHERE reservoir_id=?')
-          .run(qualifying ? 'promoted_qualifying' : 'parked_pending_pool', this.store._now(), claim.reservoir_id);
+        const reason = result.waitReason ?? (disposition === 'pending_evidence' ? selectionWaitReason(null, publishedCard.candidate) ?? disposition : disposition);
+        this.db.prepare('UPDATE reservoir_items SET status=?,scratch_reason_code=?,manual_recheck_requested=0,updated_at=? WHERE reservoir_id=?')
+          .run(qualifying ? 'promoted_qualifying' : 'parked_pending_pool', qualifying ? null : reason, this.store._now(), claim.reservoir_id);
       }
     });
+  }
+
+  currentApprovals(reservoirId = null) {
+    const rows = this.db.prepare(`SELECT c.batch_id,c.reservoir_id,r.context_json,json_extract(c.decision_json,'$.score') AS score_json
+      FROM selection_run_cards c JOIN selection_runs r USING(batch_id) JOIN reservoir_items i USING(reservoir_id)
+      WHERE c.next_action='ready_for_delivery' AND (? IS NULL OR c.reservoir_id=?)
+        AND COALESCE(json_extract(c.decision_json,'$.candidate.card_as_of_date'),r.as_of_date)=?
+        AND json_extract(c.decision_json,'$.candidate.spec_sha256')=i.inspected_spec_sha256
+        AND json_extract(c.decision_json,'$.candidate.spec_version')=i.target_spec_version
+      ORDER BY c.updated_at DESC,c.rowid DESC`).all(reservoirId, reservoirId, this.cardObservationDate());
+    const currentProfile = JSON.parse(this.run.context_json ?? '{}').profile;
+    if (!rows.length || !currentProfile) return [];
+    const profile = canonicalJson(currentProfile);
+    const newest = new Map();
+    for (const row of rows) {
+      const savedProfile = JSON.parse(row.context_json ?? '{}').profile;
+      if (newest.has(row.reservoir_id) || !savedProfile || canonicalJson(savedProfile) !== profile) continue;
+      newest.set(row.reservoir_id, { batch_id: row.batch_id, reservoir_id: row.reservoir_id, score: JSON.parse(row.score_json) });
+    }
+    return [...newest.values()].sort((a, b) => compareQualifyingScores(a.score, b.score));
   }
 
   useUnpresentedApproval(claim) {
     if (!claim.form_id || claim.recheck_requested) return false;
     return this.store.runInTransaction(() => {
       const now = this.store._now();
-      const requiredLiveDay = this.completedAt == null
-        ? (toUsSiteCalendarDate(now) ?? this.run.as_of_date)
-        : this.run.as_of_date;
-      const runProfileJson = canonicalJson(JSON.parse(this.run.context_json ?? '{}').profile);
-      const candidates = this.db.prepare(`SELECT c.batch_id, c.decision_json, r.context_json, r.as_of_date
-        FROM selection_run_cards c JOIN selection_runs r USING(batch_id)
-        WHERE c.reservoir_id=? AND c.next_action='ready_for_delivery'
-        ORDER BY c.updated_at DESC, c.rowid DESC`).all(claim.reservoir_id);
-      const source = candidates.find(row => {
-        const decision = readCardArtifact(this.db, row.decision_json);
-        const cand = decision?.candidate;
-        if (!cand || cand.spec_version !== claim.target_spec_version || cand.spec_sha256 !== claim.inspected_spec_sha256) {
-          return false;
-        }
-        const approvalDay = cand.card_as_of_date ?? row.as_of_date ?? null;
-        if (!approvalDay || approvalDay !== this.run.as_of_date || approvalDay !== requiredLiveDay) {
-          return false;
-        }
-        try {
-          return canonicalJson(JSON.parse(row.context_json ?? '{}').profile) === runProfileJson;
-        } catch {
-          return false;
-        }
-      });
+      const source = this.currentApprovals(claim.reservoir_id)[0];
       if (!source) return false;
       this.assertOwner();
       this.db.prepare(`UPDATE selection_run_cards AS current SET decision_json=prior.decision_json,
@@ -211,6 +228,11 @@ export class SelectionRunJournal {
       outcomes.push({ ...decision, claim, form });
     }
     return outcomes;
+  }
+
+  cardObservationDate(claim, savedEntry) {
+    if (savedEntry && claim?.card_as_of_date && !claim.recheck_requested) return claim.card_as_of_date;
+    return this.completedAt ? this.run.as_of_date : toUsSiteCalendarDate(this.store._now());
   }
 
   observationWindow() {
@@ -255,6 +277,11 @@ export class SelectionRunJournal {
       .prepare(`UPDATE reservoir_items SET form_id = ?, target_spec_version = ?, inspected_spec_sha256 = ?, card_as_of_date = ?
       WHERE reservoir_id = ? AND claim_batch_id = ?`)
       .run(form.form_id, form.spec_version, form.spec_sha256, cardAsOfDate, claim.reservoir_id, this.batchId);
+    for (const hit of JSON.parse(claim.merge_provenance_json ?? '[]')) {
+      if (!this.db.prepare('SELECT 1 FROM raw_leads WHERE lead_id=?').get(hit.lead_id)) continue;
+      this.store.linkLeadToForm({ lead_id: hit.lead_id, form_id: form.form_id, link_role: hit.link_role ?? 'primary_discovery' });
+      for (const link of hit.evidence_links ?? []) this.store.linkLeadToForm({ ...link, form_id: form.form_id });
+    }
     Object.assign(claim, {
       form_id: form.form_id,
       target_spec_version: form.spec_version,
@@ -322,6 +349,40 @@ export class SelectionRunJournal {
       );
   }
 
+  checkpoint({ claim, stepId, waveId, publishOutcome }, error) {
+    const active = claim && this.card(claim);
+    const current = claim && this.db.prepare('SELECT form_id,target_spec_version FROM reservoir_items WHERE reservoir_id=?').get(claim.reservoir_id);
+    return { step_id: error.step_id ?? active?.next_action ?? stepId, form_id: current?.form_id ?? null,
+      spec_version: current?.target_spec_version ?? null, reservoir_id: claim?.reservoir_id ?? null, wave_id: waveId ?? null,
+      code: error.code ?? 'EVIDENCE_OR_TOOL_ERROR', reason: sanitizeDiagnosticText(String(error.message ?? error)),
+      ...(error.surface_id && { surface_id: error.surface_id }), ...(publishOutcome && { publish_outcome: publishOutcome }) };
+  }
+
+  waitCard(cursor, reason, detail, code, stepId) {
+    return this.store.runInTransaction(() => {
+      if (this.token) this.assertOwner();
+      const checkpoint = this.checkpoint(cursor, { step_id: stepId, code, message: detail ?? reason ?? '等待本卡实查原件' });
+      if (stepId) this.progress(cursor.claim, stepId);
+      const wait = reason ?? selectionWaitReason(checkpoint.step_id) ?? 'wait_card_evidence';
+      this.db.prepare(`UPDATE reservoir_items SET status='parked_pending_pool',scratch_reason_code=?,updated_at=?
+        WHERE reservoir_id=? AND claim_batch_id=? AND status IN ('investigating','paused_external')`)
+        .run(wait, this.store._now(), checkpoint.reservoir_id, this.batchId);
+      this.step(cursor.claim, checkpoint.step_id, wait);
+      return { ...checkpoint, wait_reason: wait };
+    });
+  }
+
+  resumeWaitingCards() {
+    this.store.reservoir.resumeWaiting({ batchId: this.batchId });
+  }
+
+  awaitEvidence(checkpoint) {
+    this.assertOwner();
+    this.db.prepare("UPDATE selection_runs SET status='waiting_for_evidence',worker_token=NULL,checkpoint_json=?,updated_at=? WHERE batch_id=?")
+      .run(canonicalJson(checkpoint), this.store._now(), this.batchId);
+    return { status: 'waiting_for_evidence', batch_id: this.batchId, checkpoint };
+  }
+
   pause({ claim, stepId: activeStep, waveId, publishOutcome }, error) {
     const surface = error.surface_id;
     const isSurfacePause =
@@ -338,7 +399,7 @@ export class SelectionRunJournal {
       const checkpoint = {
         step_id: stepId, form_id: current?.form_id ?? null, spec_version: current?.target_spec_version ?? null,
         reservoir_id: claim?.reservoir_id ?? null, wave_id: waveId ?? null,
-        code: isSurfacePause ? error.code : 'EVIDENCE_OR_TOOL_ERROR',
+        code: isSurfacePause || error.code === 'MONTHLY_BUDGET_EXCEEDED' ? error.code : 'EVIDENCE_OR_TOOL_ERROR',
         reason: sanitizeDiagnosticText(String(error.message || error)),
         ...(isSurfacePause ? { surface_id: surface } : {}),
         ...(publishOutcome ? { publish_outcome: publishOutcome } : {}),
@@ -375,11 +436,13 @@ export class SelectionRunJournal {
   unfinishedAtStop() {
     return this.db.prepare(`SELECT r.reservoir_id, r.form_id, r.target_spec_version AS spec_version,
       COALESCE(c.next_action,'investigate') AS next_action,
-      CASE WHEN r.form_id IS NOT NULL OR EXISTS
-        (SELECT 1 FROM selection_card_attempts a WHERE a.batch_id=r.claim_batch_id AND a.reservoir_id=r.reservoir_id)
-        THEN 'parked_pending_pool' ELSE 'queued' END AS destination
+      'queued' AS destination
       FROM reservoir_items r LEFT JOIN selection_run_cards c ON c.batch_id=r.claim_batch_id AND c.reservoir_id=r.reservoir_id
-      WHERE r.claim_batch_id=? AND r.status IN ('investigating','paused_external') ORDER BY r.claim_sequence`).all(this.batchId);
+      WHERE r.claim_batch_id=? AND (r.status IN ('investigating','paused_external') OR
+        (r.status='parked_pending_pool' AND r.scratch_reason_code='wait_card_evidence' AND c.decision_json IS NULL))
+        AND COALESCE(r.scratch_reason_code,'') NOT GLOB 'owner_deferred_duplicate*'
+        AND NOT EXISTS (SELECT 1 FROM calibration_tracking o WHERE o.form_id=r.form_id AND o.spec_version=r.target_spec_version
+          AND o.owner_decision IN ('drop','hold','keep','sample_check')) ORDER BY r.claim_sequence`).all(this.batchId);
   }
 
   complete(outcome, unshown = []) {
@@ -392,15 +455,11 @@ export class SelectionRunJournal {
     }
     const unfinished = outcome.selection_ledger?.unfinished_at_stop ?? [];
     if (unfinished.length) {
-      const putBack = this.db.prepare(`UPDATE reservoir_items SET status=?, claim_batch_id=?, updated_at=?
-        WHERE reservoir_id=? AND claim_batch_id=? AND status IN ('investigating','paused_external')`);
-      const hold = this.db.prepare(`UPDATE selection_run_cards SET disposition='pending_evidence', updated_at=?
-        WHERE batch_id=? AND reservoir_id=? AND decision_json IS NULL`);
+      const putBack = this.db.prepare(`UPDATE reservoir_items SET status='queued',claim_batch_id=NULL,scratch_reason_code=NULL,updated_at=?
+        WHERE reservoir_id=? AND claim_batch_id=?`);
       const now = this.store._now();
       for (const row of unfinished) {
-        const pending = row.destination === 'parked_pending_pool';
-        putBack.run(row.destination, pending ? this.batchId : null, now, row.reservoir_id, this.batchId);
-        if (pending) hold.run(now, this.batchId, row.reservoir_id);
+        putBack.run(now, row.reservoir_id, this.batchId);
       }
     }
     this.db

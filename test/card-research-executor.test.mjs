@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { parseWorkflowTaskResult } from '../src/openai/workflow-tasks.mjs';
 import { prepareLiveBatch } from '../src/live-assembly.mjs';
 import { runSelectionAgentLoop } from '../src/selection-agent-loop.mjs';
 import { SelectionRunJournal } from '../src/selection-loop-journal.mjs';
@@ -9,8 +10,9 @@ import { applyCardReview, createSelectionExecutors, readCardStep5Receipts } from
 import { openSelectionStore } from '../src/store.mjs';
 import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
-import { completedInvestigation, day, deepReceipts, investigation, storeLead, synthesisOutput, taskLine } from './helpers/card-receipts.mjs';
-import { configureTestBudget, makeActivatedTestBudgetDb, runCliMem, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { completedInvestigation, day, deepReceipts, investigation, reviewed, storeLead, synthesisOutput, taskLine } from './helpers/card-receipts.mjs';
+import { buildCardReviewPacket } from '../src/card-review-packet.mjs';
+import { configureTestBudget, makeActivatedTestBudgetDb, runCliMem, makePeerPngDataUri, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url)));
 const tasks = ['review-judge', 'return-cause-diagnosis', 'rights-prescreen', 'factory-inquiry-1688'];
@@ -24,6 +26,9 @@ async function withCard(fn, { savedCoreRubrics = true } = {}) {
       if (!savedCoreRubrics) entry.raw_receipt_files = entry.raw_receipt_files.filter(file => !file.startsWith('rubric-'));
       const form = store.getCandidateForm(entry.form.form_id);
       const originals = deepReceipts(form);
+      if (savedCoreRubrics) readCardStep5Receipts(Object.fromEntries(Object.entries(originals)
+        .filter(([task]) => ['existing_solution_fit', 'storage_tolerance', 'transport_tolerance', 'routine_complexity'].includes(task.split(':')[1]))),
+      form, dir, { store });
       entry.return_cause_diagnosis_input = originals['return-cause-diagnosis'].input;
       const sku = entry.return_cause_diagnosis_input.target_variant_sku;
       const judge = originals['review-judge'].input;
@@ -45,6 +50,29 @@ async function withCard(fn, { savedCoreRubrics = true } = {}) {
     }
   });
 }
+
+test('finalist lookups inspect the physical ASIN and estimate its fees at the pricing comparable’s price', async () => {
+  await withCard(async ({ dir, args, executor }) => {
+    const physicalAsin = 'B0PHYS0001';
+    const pricingAsin = 'B0PRICE001';
+    const calls = [];
+    const result = await executor({}).providers.observe({
+      action: 'sp_api_finalist', baseDir: dir, asOfDate: day,
+      claim: { form_id: args.form.form_id, merge_provenance_json: '[]' },
+      entry: { form: args.entry.form }, physicalCalibrationAsin: physicalAsin,
+      candidate: { screening: { reference_price_usd: { target_variant_asin: pricingAsin, value: 50, price_reference_only: true } } },
+      lookup(request) {
+        const { endpoint, parameters } = request.params;
+        calls.push(parameters);
+        const payload = { endpoint };
+        return { completed: true, payload, payload_sha256: sha256Hex(canonicalJson(payload)) };
+      },
+    });
+    assert.deepEqual([calls[0].path.asin, calls[1].path.Asin, calls[2].query.asin], Array(3).fill(physicalAsin));
+    assert.equal(calls[1].body.FeesEstimateRequest.PriceToEstimateFees.ListingPrice.Amount, 50);
+    assert.equal(result.sp_api_calibration_inputs.asin, physicalAsin);
+  });
+});
 
 test('a successful rights receipt survives an interrupted synthesis and resume sends only the missing synthesis', async () => {
   await withCard(async ({ store, args, outputs, executor }) => {
@@ -79,27 +107,122 @@ test('a successful rights receipt survives an interrupted synthesis and resume s
 
 test('one synthesis restores all grounded judgments, target-variant returns and five manual inquiry questions', async () => {
   await withCard(async ({ store, args, outputs, executor }) => {
+    const weekly = Array.from({ length: 260 }, (_, i) => ({
+      time: String(Date.UTC(2021, 0, 4 + 7 * i) / 1000), value: [i < 208 ? 20 : 40],
+    }));
+    const snippets = [{ source: 'Reddit', text: 'Mounting screws can split.' }];
+    const mainKeyword = args.entry.selection_evidence.main_purchase_entry.input.reverse_receipts[0].terms[0].query;
+    const keepaAsin = args.candidate.screening.reference_price_usd.target_variant_asin;
+    for (const [file, data] of Object.entries({
+      'keyword-months.json': { keyword: mainKeyword, series: { searchVolume: [{ date: '2026-06-01', value: 12 }] } },
+      'category-months.json': { monthlyList: [{ statMonth: '202606', totalSales: 45 }] },
+      'reverse-traffic.json': { items: [{ keyword: mainKeyword, matchedAsins: [{ asin: keepaAsin, trafficShare: 0.3 }] }] },
+    })) {
+      writeFileSync(join(args.specBaseDir, file), JSON.stringify(data));
+      args.entry.raw_receipt_files.push(file);
+    }
+    const patentId = 'USD123456S1';
+    const grant = { canonical_id: patentId, patent_url: 'https://patents.google.com/patent/' + patentId + '/en', legal_status_hint: 'active' };
+    const { form_id, spec_version, spec_sha256 } = args.form;
+    args.entry.selection_evidence.public_design_patents = [{ input: { form_id, spec_version, spec_sha256 },
+      receipt: grant, receipt_sha256: sha256Hex(canonicalJson(grant)) }];
+    const factoryImage = makePeerPngDataUri(20);
+    const quote = args.entry.quotes_1688[0];
+    const vision = quote.vision_receipt;
+    vision.input.images.push(factoryImage);
+    vision.input.listing_attributes.material = 'stainless steel';
+    quote.vision_receipt = taskLine('1688-vision', vision.input, vision.receipt.result);
+    quote.vision_receipt.receipt.receipt.model = 'gpt-6.1-terra';
+    quote.vision_receipt.receipt_sha256 = sha256Hex(canonicalJson(quote.vision_receipt.receipt));
+    args.entry.return_cause_diagnosis_input.external_snippets = snippets;
+    args.entry.supported_opportunity_input = { candidate_spec: { owner_observation: 'check early demand' } };
+    for (const channel of ['WEB', 'SHOPPING']) {
+      const file = 'keyword_google_trend-' + channel + '.json';
+      const body = channel === 'WEB' ? { keyword: 'drawer pull', gprop: 'WEB', series: {
+        interest: weekly.map(p => ({ timestamp: Number(p.time), value: p.value[0] })) } }
+        : { query: 'drawer pull', property: 'froogle', default: { timelineData: weekly } };
+      writeFileSync(join(args.specBaseDir, file), JSON.stringify(body));
+      args.entry.raw_receipt_files.push(file);
+    }
+    writeFileSync(join(args.specBaseDir, 'google-trend-sparse.json'), JSON.stringify({ query: 'drawer pull',
+      gprop: 'WEB', default: { timelineData: [weekly[0], weekly.at(-1)] } }));
+    args.entry.raw_receipt_files.push('google-trend-sparse.json');
     args.entry.return_cause_diagnosis_input.target_sku_tokens = ['Black', 'Square'];
     const [review] = args.entry.review_judge_input.reviews;
     review.skus = ['Color: Black', 'Shape: Square'];
     args.entry.review_judge_input.reviews.push({ ...review, review_id: 'round-sibling', skus: ['Color: Black', 'Shape: Round'] });
+    const originalReviews = [...args.entry.review_judge_input.reviews, ...args.entry.return_cause_diagnosis_input.reviews];
+    const originalLowStarIds = new Set(originalReviews.filter(r => (r.stars ?? r.star) <= 3).map(r => r.review_id ?? r.id));
+    const fill = 30 - originalLowStarIds.size;
+    const pageReviews = Array.from({ length: fill }, (_, index) => ({
+      review_id: 'page-review-' + index, stars: 1, skus: review.skus,
+      text: (index === fill - 1 ? 'The mounting screw snapped.' : 'Wobbly mounting. ') + 'x'.repeat(550),
+    }));
+    writeFileSync(join(args.specBaseDir, 'written-page.json'), JSON.stringify({ asin: keepaAsin, reviews: pageReviews }));
+    args.entry.raw_receipt_files.push('written-page.json');
     const calls = [];
-    const { executeTasks } = executor({ workflowTask: async ({ task, input, policy }) => {
-      calls.push(policy.selectionTask);
-      if (task === 'card-qualitative-synthesis') {
-        assert.deepEqual(input.target_sku_tokens, ['Black', 'Square']);
-        assert.equal(input.reviews.find(row => row.review_id === 'synthetic-review').sku_verified, true);
-        assert.equal(input.reviews.find(row => row.review_id === 'round-sibling').sku_verified, false);
-        assert.equal(input.quotes_1688.length, 1);
-        assert.match(input.quotes_1688[0].receipt_sha256, /^[a-f0-9]{64}$/);
-        assert.ok(input.quotes_1688[0].package);
-      }
-      return taskLine(task, input, task === 'card-qualitative-synthesis' ? synthesisOutput(input) : outputs[task]);
-    } });
+    const { executeTasks } = executor({
+      fetchPatentDrawings: async () => ({ ...grant, drawing_set_complete: true, data_uris: [image],
+        figure_sha256s: [sha256Hex(Buffer.from(TINY_PNG_B64, 'base64'))] }),
+      async workflowTask({ task, input, policy }) {
+        calls.push(policy.selectionTask);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(new Set(calls).size, 3, 'all three requests start before the first receipt settles');
+        if (task === 'patent-visual-compare') {
+          assert.deepEqual(input.factory_1688_images, [factoryImage]);
+          return taskLine(task, input, { schema_version: 1, contract: 'DesignPatentVisualComparator', form_id,
+            patent_id: patentId, verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false, view_gaps: [],
+            solid_line_claimed_features_zh: '图示保护转轴。', visual_similarities_zh: [], visual_differences_zh: ['工厂件无转轴。'],
+            actionable_conclusion_zh: '外观结构不同。', disclaimer_zh: '仅作初筛。' });
+        }
+        if (task === 'card-qualitative-synthesis') {
+          assert.deepEqual(input.external_snippets, snippets);
+          const defects = input.reviews.filter(r => r.stars >= 1 && r.stars <= 3);
+          assert.equal(defects.length, 30);
+          assert.ok(defects.every(r => [...r.text].length <= 500));
+          assert.match(defects.at(-1).text, /mounting screw snapped/);
+          for (const group of ['keepa_multi_month_peer_history', 'google_trends_5y', 'keyword_monthly_trends',
+            'category_report_24m_monthly', 'reverse_keyword_peer_traffic', 'search_page_top_peers']) {
+            const block = input.market_evidence[group];
+            const rows = Array.isArray(block) ? block : [block];
+            assert.ok(rows.length && rows.every(row => row?.evidence_ref && input.evidence_refs.includes(row.evidence_ref)), group);
+          }
+          assert.equal(input.market_evidence.owner_observation, 'check early demand');
+          const trends = input.market_evidence.google_trends_5y;
+          assert.deepEqual(trends.map(row => row.channel).sort(), ['SHOPPING', 'WEB']);
+          for (const row of trends) {
+            assert.equal(row.points_count, 260);
+            assert.equal(row.recent_52w_mean, 40);
+            assert.equal(row.recent_12m_points.length, 12);
+            assert.ok(input.evidence_refs.includes(row.evidence_ref));
+          }
+          assert.deepEqual(input.target_sku_tokens, ['Black', 'Square']);
+          assert.equal(input.reviews.find(row => row.review_id === 'synthetic-review').sku_verified, true);
+          assert.equal(input.reviews.find(row => row.review_id === 'round-sibling').sku_verified, false);
+          assert.equal(input.quotes_1688.length, 1);
+          assert.match(input.quotes_1688[0].receipt_sha256, /^[a-f0-9]{64}$/);
+          assert.ok(input.quotes_1688[0].package);
+          const missingCheck = synthesisOutput(input);
+          delete missingCheck.storage_tolerance.pre_checks.strongest_counterevidence_zh;
+          assert.throws(() => parseWorkflowTaskResult(task, missingCheck, input), /pre_checks/);
+          const missingItem = synthesisOutput(input);
+          delete missingItem.transport_tolerance;
+          assert.throws(() => parseWorkflowTaskResult(task, missingItem, input), /transport_tolerance/);
+        } else if (task === 'rights-prescreen') {
+          assert.equal(input.images.length, 2);
+          assert.ok(input.image_sources.includes('Amazon ' + keepaAsin));
+          assert.ok(input.images.includes(factoryImage));
+          assert.ok(input.listings_restrictions);
+          assert.equal(input.factory_material_details[0].listing_material, 'stainless steel');
+          assert.equal(input.sensitive_freebie_flags[0].flags.strong_magnet, 'none');
+        }
+        return taskLine(task, input, task === 'card-qualitative-synthesis' ? synthesisOutput(input) : outputs[task]);
+      },
+    });
     args.candidate = args.reassess().candidate;
     await executeTasks(args);
     const updated = args.reassess().candidate;
-    assert.deepEqual(calls.sort(), ['card-qualitative-synthesis', 'rights-prescreen']);
+    assert.deepEqual(calls.sort(), ['card-qualitative-synthesis', 'patent-visual-compare', 'rights-prescreen']);
     assert.equal(updated.return_cause_diagnosis.target_variant_sku, args.entry.review_judge_input.target_variant_sku);
     assert.equal(updated.factory_inquiry_1688.auto_send_prohibited, true);
     assert.equal(updated.factory_inquiry_1688.wangwang_questions.length, 5);
@@ -108,7 +231,13 @@ test('one synthesis restores all grounded judgments, target-variant returns and 
     for (const key of ['supported_opportunity', 'purchase_entry_match']) {
       assert.equal(updated.judgments[key].anchor, 6);
     }
-    assert.equal(updated.judgments.feasible_light_differentiation.anchor, 1);
+    for (const [item, anchor] of Object.entries({ feasible_light_differentiation: 1, existing_solution_fit: 3,
+      storage_tolerance: 2, transport_tolerance: null, routine_complexity: 1 })) {
+      assert.equal(updated.judgments[item].anchor, anchor, item);
+      assert.ok(updated.judgments[item].pre_checks.strongest_counterevidence_zh);
+      assert.deepEqual(updated.judgments[item].counter_evidence, []);
+    }
+    assert.equal(updated.judgments.transport_tolerance.sample_check_required, true);
     calls.length = 0;
     await executeTasks(args);
     assert.deepEqual(calls, []);
@@ -145,8 +274,9 @@ test('partial historical Step 5 receipts survive resume without their original t
         reason: 'Fixture has insufficient evidence.', evidence_refs: [], counter_evidence: [], review_citations: [] } : outputs[task];
       return taskLine(task, input, result);
     } }).executeTasks(args);
-    assert.deepEqual(calls.sort(), ['factory-inquiry-1688', 'review-judge:purchase_entry_match',
-      'review-judge:supported_opportunity', 'rights-prescreen']);
+    assert.deepEqual(calls.sort(), ['factory-inquiry-1688', 'review-judge:existing_solution_fit', 'review-judge:purchase_entry_match',
+      'review-judge:routine_complexity', 'review-judge:storage_tolerance', 'review-judge:supported_opportunity',
+      'review-judge:transport_tolerance', 'rights-prescreen']);
     for (const [task, packet] of Object.entries(completed)) {
       assert.equal(store.getCardWorkflowReceipts(args.form).find(row => row.task === task).receipt_sha256, packet.receipt_sha256);
     }
@@ -167,7 +297,7 @@ test('a pending historical rubric fences synthesis and recovers the original sin
     ledger.markPendingRecovery(attempt.attempt_id);
     const seen = new Map();
     const { executeTasks } = executor({ workflowTask({ task, policy }) {
-      seen.set(task, policy.recoveryAttemptId);
+      seen.set(policy.selectionTask, policy.recoveryAttemptId);
       throw new Error('fixture transport suspended');
     } });
     await assert.rejects(executeTasks(args), /fixture transport suspended/);
@@ -209,6 +339,9 @@ test('confirmed design requires all official figures and current factory photos 
     assert.deepEqual(await executor(providers).executeTasks(args), { patent_view_gaps: ['factory_1688_views'] });
     assert.deepEqual(dispatched, []);
     args.entry.patent_visual_inputs = [{ patent_id: id, factory_offer_id: args.entry.quotes_1688[0].offer_id, factory_1688_images: [image] }];
+    const offline = executor({ ...providers, fetchPatentDrawings: () => assert.fail('Offline public patent download') },
+      { openaiHooks: { workflow: { policy: { cacheOnly: true } } } });
+    assert.deepEqual(await offline.executeTasks(args), { patent_view_gaps: ['official_patent_views'] });
     await executor(providers).executeTasks(args);
     assert.deepEqual(dispatched, ['patent-visual-compare']);
     assert.deepEqual(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing, ['factory-inquiry-1688']);
@@ -246,6 +379,46 @@ test('a saved active public grant remains due after rights prescreen returned no
   });
 });
 
+test('Step 5 fetches the missing side view from the verified offer and Gate-4 receives the new photograph', async () => {
+  await withCard(async ({ store, dir, args, originals }) => {
+    const patent = 'USD123456S1';
+    const grant = { canonical_id: patent, legal_status_hint: 'active', patent_url: 'https://patents.google.com/patent/' + patent + '/en' };
+    const { form_id, spec_version, spec_sha256 } = args.form;
+    args.entry.selection_evidence.public_design_patents = [{ input: { form_id, spec_version, spec_sha256 },
+      receipt: grant, receipt_sha256: sha256Hex(canonicalJson(grant)) }];
+    args.entry.step5_receipts = originals;
+    const side = makePeerPngDataUri(88);
+    const sideHash = sha256Hex(Buffer.from(side.split(',')[1], 'base64'));
+    const stages = [];
+    storeLead(store, form_id);
+    const run = await runSelectionAgentLoop({ store, profile, specBaseDir: dir, asOfDate: day, receiptStoreDir: dir,
+      reportDir: join(dir, 'report'), batchId: 'gallery', limit: 1, maxWaves: 0, testHooks: { allowTestDoubleReceipt: true },
+      providers: { investigate: () => args.entry, fetchFactoryViews({ offer_id, quote }) {
+        assert.equal(offer_id, args.entry.quotes_1688[0].offer_id);
+        assert.equal(quote.offer_id, offer_id);
+        stages.push('gallery');
+        return { offer_id, factory_1688_images: [side] };
+      }, fetchPatentDrawings: () => ({ ...grant, drawing_set_complete: true, data_uris: [image],
+        figure_sha256s: [sha256Hex(Buffer.from(TINY_PNG_B64, 'base64'))] }),
+      workflowTask({ task, input }) {
+        assert.equal(task, 'patent-visual-compare');
+        assert.ok(input.factory_1688_images.includes(side));
+        stages.push(task);
+        return taskLine(task, input, { schema_version: 1, contract: 'DesignPatentVisualComparator', form_id,
+          patent_id: patent, verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false, view_gaps: [],
+          solid_line_claimed_features_zh: '实线保护转轴。', visual_similarities_zh: [], visual_differences_zh: ['侧面无转轴。'],
+          actionable_conclusion_zh: '已核对侧面结构。', disclaimer_zh: '仅作初筛。' });
+      }, async review({ form, candidate, entry }) {
+        const audit = buildCardReviewPacket({ form, candidate, entry, store, specBaseDir: dir, receiptDir: dir });
+        assert.ok(audit.packet.attachment_sha256s.includes(sideHash), 'Gate-4 must see the same side view');
+        stages.push('Gate4');
+        return reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate });
+      } } });
+    assert.deepEqual(stages, ['gallery', 'patent-visual-compare', 'Gate4'], JSON.stringify(run.checkpoint));
+    assert.equal(run.selection_ledger.delivered, 1);
+  });
+});
+
 for (const gap of ['factory_1688_views', 'official_patent_views']) {
   test('missing ' + gap + ' parks one candidate and delivers its replacement', async () => {
     await withCard(async ({ store, dir, args, originals, outputs }) => {
@@ -270,9 +443,14 @@ for (const gap of ['factory_1688_views', 'official_patent_views']) {
           workflowTask: () => assert.fail('Incomplete drawings must never be submitted.') } });
       assert.equal(run.status, 'complete', JSON.stringify(run.checkpoint));
       assert.equal(run.selection_ledger.dispositions.pending_evidence, 1);
-      const [decision] = store.db.prepare('SELECT decision_json FROM selection_run_cards WHERE batch_id=? AND disposition=?')
-        .all('gap', 'pending_evidence');
-      assert.deepEqual(JSON.parse(decision.decision_json).candidate.patent_view_gaps, [gap]);
+      const held = store.db.prepare(`SELECT c.decision_json, r.scratch_reason_code FROM selection_run_cards c
+        JOIN reservoir_items r USING(reservoir_id) WHERE c.batch_id=? AND r.form_id=?`).get('gap', args.form.form_id);
+      if (gap === 'factory_1688_views') {
+        assert.equal(held.decision_json, null);
+        assert.equal(held.scratch_reason_code, 'wait_1688_gallery');
+      } else {
+        assert.deepEqual(JSON.parse(held.decision_json).candidate.patent_view_gaps, [gap]);
+      }
       assert.deepEqual(JSON.parse(readFileSync(join(dir, 'report', 'result.json'))).qualifying_order, ['replacement']);
     });
   });
@@ -477,6 +655,21 @@ test('enabled single-product rescan runs its missing workflow and signs current 
     const cli = await runCliMem(command, hooks);
     assert.equal(cli.code, 0, cli.stderr);
     assert.deepEqual([posted, reviews, JSON.parse(cli.stdout).step5.status], [1, 1, 'complete']);
+    const offline = ['single-product', '--rescan', '--offline', '--db', dbPath, '--input', manifest, '--receipt-store-dir', dir];
+    for (const changedInput of [false, true]) {
+      // Recreate a resume with only the paid request ledger, before adoption of its inquiry receipt on the card.
+      const temp = openSelectionStore(dbPath);
+      try { temp.db.prepare("DELETE FROM card_workflow_receipts WHERE task='factory-inquiry-1688'").run(); }
+      finally { temp.close(); }
+      if (changedInput) {
+        entry.factory_inquiry_input.existing_wangwang_questions = ['能否核对新规格的套装数量？'];
+        writeFileSync(manifest, JSON.stringify({ as_of_date: day, candidates: [entry] }));
+      }
+      const resumed = await runCliMem(offline, hooks);
+      assert.equal(resumed.code, 0, resumed.stderr);
+      assert.deepEqual(JSON.parse(resumed.stdout).step5.missing_tasks, changedInput ? ['factory-inquiry-1688'] : []);
+      assert.deepEqual([posted, reviews], [1, 1]);
+    }
   });
 });
 
@@ -485,7 +678,8 @@ test('selection loop runs native Terra request preparation, Gate-4 and report de
     const lookup = {
       rights_and_compliance_prescreener_v1: 'rights-prescreen',
       rights_and_compliance_prescreener_v2: 'rights-prescreen',
-      card_qualitative_and_inquiry_synthesis_v1: 'card-qualitative-synthesis',
+      rights_and_compliance_prescreener_v3: 'rights-prescreen',
+      card_qualitative_and_inquiry_synthesis_v4: 'card-qualitative-synthesis',
     };
     const submitted = [];
     storeLead(store, args.form.form_id);
@@ -501,7 +695,11 @@ test('selection loop runs native Terra request preparation, Gate-4 and report de
           assert.equal(wire.reasoning.effort, 'xhigh');
           assert.equal(wire.max_output_tokens, 65_536);
           assert.deepEqual(wire.tools, []);
-          return synthesisOutput(JSON.parse(wire.input[1].content[0].text));
+          const input = JSON.parse(wire.input[1].content[0].text);
+          assert.ok(wire.text.format.schema.required.includes('existing_solution_fit'));
+          assert.ok(input.existing_solution_fit_context.evidence_refs.length);
+          assert.ok(!Object.hasOwn(input, 'qa_items'));
+          return synthesisOutput(input);
         }
         return outputs[task];
       } }, gate4: { enabled: true } },
@@ -521,6 +719,9 @@ test('selection loop runs native Terra request preparation, Gate-4 and report de
     });
     assert.equal(run.status, 'complete', JSON.stringify(run.checkpoint));
     assert.deepEqual([...submitted].sort(), ['card-qualitative-synthesis', 'rights-prescreen']);
-    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'report', 'result.json'))).qualifying_order, [args.form.form_id]);
+    const result = JSON.parse(readFileSync(join(dir, 'report', 'result.json')));
+    assert.deepEqual(result.qualifying_order, [args.form.form_id]);
+    const fit = result.candidates[0].items.find(item => item.id === 'existing_solution_fit');
+    assert.equal(fit.score, 3);
   }, { savedCoreRubrics: false });
 });

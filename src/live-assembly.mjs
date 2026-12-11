@@ -16,23 +16,21 @@ import { loadJsonRelative, unwrapCliTaskPayload } from './adapters/task-receipt.
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { attachStoreDiscoveryProvenance, containsCompanionQuery } from './discovery.mjs';
 import { evaluationSpecification, qualifyingPresentationSpecs, scoredEvaluationPeriods } from './candidate-specification.mjs';
-import { calculateEconomics } from './economics.mjs';
 import { selectionObservationWindow, toUsSiteCalendarDate } from './observations.mjs';
-import { buildCanonicalEvergreenScenario2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
+import { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
 export { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
 import { classifySizeTier2027, computeOrderPlan, getFba2027RateTableSnapshot, saleableSetCoverageIssues } from './fba-calculator.mjs';
 import { deriveSelectionPricing, ingestTrialSpecification, resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
-import { categoryReturnForLeaf } from './adapters/category-return.mjs';
 import { assertNoVisuallyExcludedScenarios, bindMarketFacts, observedScenarioRecipes, deriveSelectionReference, readSelectionEvidence, readSelectionWorkflowLine, selectionScenarioInputs, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { PASSED_1688_VISION_VERDICTS, factorySearchState } from './sourcing-factories.mjs';
 import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
-import { applyCardReview, createSelectionExecutors, dispatchMissingCardStep5, expectedRubricInputShas, isIncompleteRightsPrescreen, readCardStep5Receipts } from './selection-review.mjs';
-import { cardEconomicsSha256 } from './card-review-packet.mjs';
+import { qualitativeRubricAnchors, applyCardReview, createSelectionExecutors, dispatchMissingCardStep5, expectedRubricInputShas, isIncompleteRightsPrescreen, readCardStep5Receipts } from './selection-review.mjs';
+import { matchesReviewedEconomics } from './card-review-packet.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
 import { attachSelectionPresentation, readSelectionImage } from './selection-presentation.mjs';
 import { next1688SearchAction, verify1688SettlementReadback } from './sourcing-browser.mjs';
-import { scoreBatch, scoreCandidate } from './scoring.mjs';
+import { hasApplicableSpApiCategoryBan, scoreBatch, scoreCandidate, settleCardEconomics } from './scoring.mjs';
 import { activeSelectionClaim, assertBatchDispatchOpen, canonicalJson, computeEvidenceBundleHash, sha256Hex, stripAdvisoryAttachmentsForBundleHash } from './store.mjs';
 import { addBigRat, divBigRat, mulBigRat, ratCmp, roundBigRat, toBigRat } from './utils/rational.mjs';
 import { assertPlainObject, finite, isPlainObject, nonemptyStr } from './utils/objects.mjs';
@@ -228,14 +226,17 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   const exactTotal = validLines
     ? observedLines.reduce((total, row) => addBigRat(total, mulBigRat(toBigRat(row.ordered_qty), toBigRat(row.unit_price_cny))), toBigRat(0))
     : finite(unitPriceCny) && Number.isSafeInteger(orderUnits) ? mulBigRat(toBigRat(unitPriceCny), toBigRat(orderUnits)) : null;
-  const goodsTotal = exactTotal ? roundBigRat(exactTotal.n, exactTotal.d, 4) : rawQuote.goods_cny_total ?? null;
+  const listGoodsTotal = exactTotal ? roundBigRat(exactTotal.n, exactTotal.d, 4) : rawQuote.goods_cny_total ?? null;
+  const signedCheckoutTotal = finite(attributes.regular_goods_cny_total) && attributes.regular_goods_cny_total >= 0
+    ? attributes.regular_goods_cny_total : null;
   const priceBound = signedLines || setPriceReadback
     ? validLines : finite(attributes.unit_price_cny) && Number.isSafeInteger(attributes.order_units_sets);
   const quantityAgrees = [rawQuote.actual_sets, rawQuote.order_units].every(qty => qty == null || qty === orderUnits);
   const rowsAgree = !suppliedLines || (signedLines ? canonicalJson(signedLines) === canonicalJson(suppliedLines) :
     Boolean(setReadbackLine || reconciledLines) || observedSingle);
-  const amountAgrees = priceBound && rowsAgree && quantityAgrees && goodsTotal > 0 &&
-    (rawQuote.goods_cny_total == null || (exactTotal && [goodsTotal, roundBigRat(exactTotal.n, exactTotal.d, 2)].includes(rawQuote.goods_cny_total))) &&
+  const amountAgrees = priceBound && rowsAgree && quantityAgrees && (listGoodsTotal > 0 || signedCheckoutTotal !== null) &&
+    (rawQuote.goods_cny_total == null || rawQuote.goods_cny_total === signedCheckoutTotal ||
+      (exactTotal && [listGoodsTotal, roundBigRat(exactTotal.n, exactTotal.d, 2)].includes(rawQuote.goods_cny_total))) &&
     (attributes.unit_price_cny == null || rawQuote.unit_price_cny == null || attributes.unit_price_cny === rawQuote.unit_price_cny ||
       (receiptLines?.length === 1 && receiptLines[0].unit_price_cny === rawQuote.unit_price_cny));
   const screenshot = readSelectionImage(rawQuote.redacted_screenshot_path, baseDir, rawQuote.redacted_webp_sha256);
@@ -256,10 +257,11 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   const kitVerified = visionPassed && rawQuote.complete_set_verified !== false && rawQuote.accessories_verified_complete !== false;
   const rawGoodsPromo = attributes.goods_first_order_promotion ?? vis?.goods_first_order_promotion ?? rawQuote.goods_first_order_promotion;
   const promoUnverified = rawGoodsPromo === 'unknown';
+  const uiReadback = rawQuote.settlement_observation?.ui_readback ?? rawQuote.ui_readback;
   let quoteStatus = rawQuote.quote_status ?? 'verified';
   if (vis?.spec_match_verdict === 'mismatch' || quoteStatus === 'rejected_spec') quoteStatus = 'rejected_spec';
   else if (!sameImage || !kitVerified || !amountAgrees || promoUnverified || !shenzhenOk ||
-      !Number.isSafeInteger(orderUnits) || orderUnits < BUSINESS_THRESHOLDS.min_order_units || invalid1688ReadbackField(rawQuote.ui_readback)) quoteStatus = 'pending';
+      !Number.isSafeInteger(orderUnits) || orderUnits < BUSINESS_THRESHOLDS.min_order_units || invalid1688ReadbackField(uiReadback)) quoteStatus = 'pending';
 
   const expComps = Array.isArray(rawQuote.expected_components) ? rawQuote.expected_components : null;
   const singleExpectedCompId = expComps && expComps.length === 1 && expComps[0]?.qty_per_saleable_set === 1 && nonemptyStr(expComps[0]?.component_id)
@@ -281,20 +283,22 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
 
   const hasStructuredSettlementObs = Boolean(
     rawQuote.settlement_observation ||
-    (isPlainObject(rawQuote.ui_readback) && (
-      rawQuote.ui_readback.quantity_field_blurred !== undefined ||
-      rawQuote.ui_readback.regular_goods_cny_total !== undefined ||
-      rawQuote.ui_readback.applied_sku_quantities !== undefined
+    (isPlainObject(uiReadback) && (
+      uiReadback.quantity_field_blurred !== undefined ||
+      uiReadback.regular_goods_cny_total !== undefined ||
+      uiReadback.applied_sku_quantities !== undefined
     )),
   );
   let settlementReadbackIssue = null;
+  let verifiedCheckoutTotal = null;
+  let checkoutTotalConfirmed = false;
   if (hasStructuredSettlementObs && ['verified', 'superseded_uncompetitive'].includes(quoteStatus)) {
     const filePageId = rawQuote.page_id ?? 1;
     const fileObsId = rawQuote.observation_id ?? (screenshot ? `file-quote-${quoteId}-${screenshot.sha256.slice(0, 16)}` : null);
     const settlementObs = rawQuote.settlement_observation ?? {
       page_id: filePageId,
       observation_id: fileObsId,
-      ui_readback: { redacted_destination: destination, ...rawQuote.ui_readback },
+      ui_readback: { redacted_destination: destination, ...uiReadback },
       screenshot: screenshot ? {
         page_id: filePageId,
         observation_id: fileObsId,
@@ -304,14 +308,27 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
       } : null,
     };
     const settlementCheck = verify1688SettlementReadback(
-      { sku_lines: skuLines, allocated_sets: orderUnits, total_goods_cny: goodsTotal },
+      { sku_lines: skuLines, allocated_sets: orderUnits },
       settlementObs,
     );
     if (!settlementCheck.ok) {
-      quoteStatus = 'pending';
       settlementReadbackIssue = settlementCheck.missing_or_mismatched;
+    } else if (settlementCheck.screenshot_sha256 !== screenshot?.sha256) {
+      settlementReadbackIssue = 'screenshot';
+    } else if (signedCheckoutTotal !== null) {
+      const matchesUi = signedCheckoutTotal === uiReadback.regular_goods_cny_total;
+      const matchesList = signedCheckoutTotal === listGoodsTotal || (exactTotal && signedCheckoutTotal === roundBigRat(exactTotal.n, exactTotal.d, 2));
+      if (matchesUi && matchesList) {
+        checkoutTotalConfirmed = true;
+      } else if (matchesUi && signedLines?.length >= 2 && attributes.goods_first_order_promotion === false) {
+        checkoutTotalConfirmed = true;
+        verifiedCheckoutTotal = signedCheckoutTotal;
+      }
     }
   }
+  if (signedCheckoutTotal !== null && !checkoutTotalConfirmed) settlementReadbackIssue ??= 'regular_goods_cny_total';
+  if (settlementReadbackIssue && ['verified', 'superseded_uncompetitive'].includes(quoteStatus)) quoteStatus = 'pending';
+  const goodsTotal = verifiedCheckoutTotal ?? listGoodsTotal;
   const actualCompleteSets = ['verified', 'superseded_uncompetitive'].includes(quoteStatus)
     ? Math.min(orderUnits, rawQuote.actual_complete_sets ?? orderUnits) : 0;
   // The observed net weight applies to the selected checkout SKU. A mixed-SKU kit needs a weight for each line.
@@ -349,7 +366,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     pricing_basis: rawQuote.pricing_basis ?? 'bare_goods_1688',
     bare_goods_screening: rawQuote.bare_goods_screening !== false,
     require_ui_readback: true,
-    ui_readback: isPlainObject(rawQuote.ui_readback) ? rawQuote.ui_readback : null,
+    ui_readback: isPlainObject(uiReadback) ? uiReadback : null,
     ...(settlementReadbackIssue ? { settlement_readback_issue: settlementReadbackIssue } : {}),
     sensitive_freebie_flags: resolvedFreebieFlags,
     ...(vis ? { vision_inspection: vis, vision_receipt_sha256: inspection.receipt_sha256 } : {}),
@@ -362,6 +379,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     actual_complete_sets: actualCompleteSets,
     complete_set_verified: quoteStatus === 'verified' && actualCompleteSets >= BUSINESS_THRESHOLDS.min_order_units,
     goods_cny_total: goodsTotal,
+    ...(verifiedCheckoutTotal !== null ? { regular_goods_cny_total: verifiedCheckoutTotal } : {}),
     domestic_freight_cny_total: finite(rawQuote.domestic_freight_cny_total) ? rawQuote.domestic_freight_cny_total : null,
     goods_first_order_promotion: Boolean(rawGoodsPromo === true),
     freight_first_order_promotion: Boolean(rawQuote.freight_first_order_promotion),
@@ -394,9 +412,8 @@ function setFactoryChecks(candidate, entry, form, quotes, baseDir) {
   const kit = quotes.find(verifiedSelectionQuote);
   candidate.judgments ??= {};
   candidate.judgments.existing_solution_fit = kit
-    ? { complete_set_verified: true, anchor: kit.vision_inspection.spec_match_verdict === 'exact_match' ? 4 : null,
-        sample_check_required: kit.vision_inspection.spec_match_verdict !== 'exact_match',
-        reason: '同厂同规格的齐套回执与百套结算截图均已核对。', evidence: [kit.vision_receipt_sha256] }
+    ? { complete_set_verified: true, anchor: null, sample_check_required: true,
+        reason: '已核对同厂齐套与百套结算。实际使用表现待拿样或向工厂确认。', evidence: [kit.vision_receipt_sha256] }
     : { complete_set_verified: false, anchor: null, reason: '当前规格尚缺齐套报价实证。', evidence: [] };
   candidate.selection_checks = {
     vision_status: matched ? 'passed' : mismatch ? 'mismatch' : gaps ? 'gaps_found' : 'missing', vision: matched, readback: passed,
@@ -451,7 +468,7 @@ function bind1688ScenarioEvidence(container, key, quotes, excludedPeers) {
         line.amount_usd = null;
         line.basis = '尚无经页面和齐套核验的同规格报价，实际成本待补证。';
       }
-      pending.calculation = calculateEconomics(pending.cost_ledger);
+      delete pending.calculation;
       primary.push(pending);
     }
   }
@@ -479,7 +496,7 @@ function verifiedPreflight(candidate, profile) {
   const range = period.diagnostics?.economics?.margin_range;
   const checks = candidate.selection_checks;
   let reason = null;
-  if (candidate.sp_api_calibration?.restrictions?.hard_category_ban) reason = 'sp_api_hard_category_ban';
+  if (hasApplicableSpApiCategoryBan(candidate)) reason = 'sp_api_hard_category_ban';
   else if (!checks?.price_band || !checks.visual_peers || !checks.main_entry || !checks.pagination) reason = 'missing_source_receipts';
   else if (period.screening?.conditions?.some(condition => condition.id !== 'margin' && ['fail', 'defer'].includes(condition.status))) reason = 'non_cost_screen_failed';
   else if (!range?.every(finite) || !checks.vision || !checks.readback) reason = 'gate1b_uncomputed_margin';
@@ -710,7 +727,7 @@ function ensureCandidateEvidenceRegistry(candidate, sources) {
 
 function unavailableEvidenceReview(candidateId, specSha, executionStatus, reason) {
   return { candidate_id: candidateId, form_spec_sha256: specSha, status: 'unavailable',
-    execution_status: executionStatus, advisory_only: true, validated_envelope: false, reason };
+    execution_status: executionStatus, validated_envelope: false, reason };
 }
 
 /**
@@ -729,17 +746,24 @@ function applySavedCardResearch(candidate, entry, {
   const { attachments, missing, rubricInputShas } = readCardStep5Receipts({ ...proof.rubricPackets, ...packets }, form, specBaseDir,
     { store, receiptLedger, evidenceReader, sources, publicDesignPatents: candidate.public_design_patents });
   const judgments = candidate.judgments ??= {};
-  for (const id of ['supported_opportunity', 'purchase_entry_match']) {
-    const rubric = attachments.rubrics.find(fact => fact.output.item_id === id);
-    if (!proof.main || !proof.peers.selected.size || !rubric) {
-      judgments[id] = { anchor: null, reason: '缺少绑定当前规格和实际来源的判断回执。', evidence: [] };
-      continue;
-    }
+  let solutionFit = null;
+  for (const rubric of attachments.rubrics) {
+    const { item_id: id, pre_checks, counter_evidence, evidence_refs, status, reason } = rubric.output;
+    const marketItem = id === 'supported_opportunity' || id === 'purchase_entry_match';
+    if (marketItem && (!proof.main || !proof.peers.selected.size)) continue;
     sources.set(rubric.sha, { source: rubric.task, receipt_sha256: rubric.sha, observed_at: null, verified_on: candidate.card_as_of_date });
-    const item = profile.group_budgets.flatMap(group => group.items).find(row => row.id === id);
-    const level = ['none', 'weak', 'moderate', 'strong'].indexOf(rubric.output.support_level);
-    judgments[id] = { anchor: item.mapping.anchors[level]?.score ?? null, reason: rubric.output.reason,
-      route: rubric.output?.route ?? rubric.route ?? null, evidence: [...rubric.output.evidence_refs, rubric.sha] };
+    const tier = qualitativeRubricAnchors(profile, id)?.tiers.find(row => row.support_level === rubric.output.support_level);
+    const judgment = { anchor: status === 'unknown' ? null : tier?.score ?? null, reason,
+      evidence: [...new Set([...evidence_refs, rubric.sha])], counter_evidence, ...(pre_checks && { pre_checks }),
+      ...(status === 'unknown' && !marketItem && { sample_check_required: true }) };
+    if (id === 'existing_solution_fit') {
+      if (judgments[id]?.complete_set_verified) solutionFit = judgment;
+    } else judgments[id] = { ...judgment, ...(marketItem && { route: rubric.output.route ?? rubric.route ?? null }) };
+  }
+  for (const id of ['supported_opportunity', 'purchase_entry_match']) {
+    if (!attachments.rubrics.some(row => row.output.item_id === id) || !proof.main || !proof.peers.selected.size) {
+      judgments[id] = { anchor: null, reason: '缺少绑定当前规格和实际来源的判断回执。', evidence: [] };
+    }
   }
   const evidence = attachments.qualitative_inputs.evidence;
   if (evidence.length) {
@@ -750,7 +774,8 @@ function applySavedCardResearch(candidate, entry, {
     const refPriceUsd = candidate.screening?.reference_price_usd?.value ?? null;
     const facts = resolveStage1QualitativeJudgments({
       ...attachments.qualitative_inputs, default_target_variant_asin: candidate.screening?.reference_price_usd?.target_variant_asin,
-      spec_verification: candidate.judgments?.existing_solution_fit, patent_visual_comparisons: attachments.patent_visual_comparisons,
+      spec_verification: candidate.judgments?.existing_solution_fit, existing_solution_fit: solutionFit,
+      patent_visual_comparisons: attachments.patent_visual_comparisons,
       public_design_patents: candidate.public_design_patents, patent_view_gaps: packets?.patent_view_gaps,
       market_seller_count: marketSellerCount, reference_price_usd: refPriceUsd,
     });
@@ -781,7 +806,7 @@ function applySavedCardResearch(candidate, entry, {
         throw new Error('Gate-4 当前证据包中仍有未核实的附图。');
       }
       candidate = applyCardReview(candidate, load(review), load(reviewPacket), attachmentShas,
-        { receiptStoreDir, testHooks, profile, entry }).candidate;
+        { store, receiptStoreDir, testHooks, profile, entry }).candidate;
     } catch (error) {
       if (error.code !== 'STALE_ECONOMICS_REVIEW') {
         error.step_id = 'Gate4';
@@ -790,7 +815,7 @@ function applySavedCardResearch(candidate, entry, {
       candidate.evidence_review = unavailableEvidenceReview(candidate.id, form.spec_sha256, 'stale_economics', error.message);
     }
   } else if (candidate.evidence_review?.validated_envelope &&
-      (!candidate.evidence_review.economics_sha256 || candidate.evidence_review.economics_sha256 !== cardEconomicsSha256(candidate))) {
+      !matchesReviewedEconomics(candidate, candidate.evidence_review.economics_sha256, { store, profile })) {
     candidate.evidence_review = unavailableEvidenceReview(candidate.id, form.spec_sha256, 'stale_economics', '当前成本场景需重新复核。');
   }
   const decision = verifiedPreflight(candidate, profile);
@@ -1029,7 +1054,6 @@ export function prepareLiveBatch({
     }
     proof.pricing = deriveSelectionPricing(proof.listings, payloads, cardDay, proof.keepaHistory, proof.marketObservationResult);
     deriveSelectionReference(cand, proof, proof.target_child_asin);
-    proof.categoryReturn = categoryReturnForLeaf(proof.leafPath, payloads);
     proof.observedReturn = proof.categoryReturn?.value ?? null;
     bindMarketFacts(cand, proof, payloads, { form: savedForm, baseDir: specBaseDir, rawReceiptDirs: entry.raw_receipt_dirs });
     delete cand.newcomer_cohort;
@@ -1043,22 +1067,10 @@ export function prepareLiveBatch({
     const scenarios = observedScenarioRecipes(proof, quotesForSpec, cand)
       .flatMap(recipe => selectionScenarioInputs(recipe, cand, proof, quotesForSpec))
       .map(inp => {
-        const built = buildCanonicalEvergreenScenario2027(inp);
+        const built = buildCanonicalEvergreenScenario2027(inp, { deferCalculation: true });
         if (inp.wood_or_magnet_status === 'unknown') {
-          const withSurcharge = buildCanonicalEvergreenScenario2027({ ...inp, is_wood_or_magnetic: true });
-          const baseMargin = typeof built.margin === 'number' ? built.margin : built.margin?.value;
-          const surchargeMargin = typeof withSurcharge.margin === 'number' ? withSurcharge.margin : withSurcharge.margin?.value;
-          if (finite(baseMargin) && finite(surchargeMargin)) {
-            const crosses30OnSurcharge = baseMargin >= BUSINESS_THRESHOLDS.pre_ad_margin_floor &&
-              surchargeMargin < BUSINESS_THRESHOLDS.pre_ad_margin_floor;
-            built.cost_ledger.assumptions = [
-              ...(built.cost_ledger.assumptions ?? []),
-              `木竹／磁吸属性待核实（当前按 ¥11/kg 测算；若实样含木竹或磁吸按 ¥12/kg 测算毛利为 ${(surchargeMargin * 100).toFixed(2)}%${crosses30OnSurcharge ? '，跨 30% 底线须拿样确认' : ''}）。`,
-            ];
-            if (crosses30OnSurcharge) {
-              built.wood_or_magnet_sensitivity_crosses_30pct = true;
-            }
-          }
+          proof.woodSurcharges ??= new Map();
+          proof.woodSurcharges.set(built.id, computeSteadyStateVolumetricHeadhaul2027({ ...inp, is_wood_or_magnetic: true }));
         }
         return inp.is_fee_cliff_breakpoint === true
           ? { ...built, is_fee_cliff_breakpoint: true }
@@ -1123,7 +1135,7 @@ export function prepareLiveBatch({
           observed_at: search.observed_at, verified_on: cardDay });
       }
     }
-    const finalCand = cand;
+    const finalCand = nonemptyStr(cand.form) ? cand : { ...cand, form: savedForm.buyer_task ?? savedForm.label };
     setFactoryChecks(finalCand, entry, savedForm, quotesForSpec, specBaseDir);
     attachSelectionPresentation(finalCand, { entry, form: savedForm, quotes: quotesForSpec, baseDir: specBaseDir });
     ensureCandidateEvidenceRegistry(finalCand, sources);
@@ -1193,20 +1205,36 @@ export function prepareLiveBatch({
   }
 
   const originals = new Map(rawEntries.map(entry => [entry.candidate?.id ?? entry.form?.form_id ?? entry.id, entry]));
-  for (const [index, initial] of boundBatch.candidates.entries()) {
-    const entry = originals.get(initial.id);
-    if (!entry) throw new TypeError('Missing original receipts for adjudicated form ' + initial.id);
-    const cand = applySavedCardResearch(initial, entry, { store, receiptLedger, profile, specBaseDir, evidenceReader, receiptStoreDir, testHooks, deferReview,
-      proof: selectionById.get(initial.id), attachmentShas: attachmentShasByCandidateId.get(initial.id) ?? [],
-      review: entry.gate4_receipt ?? spec.reviews?.[initial.id],
-      reviewPacket: entry.evidence_review_packet ?? spec.review_packets?.[initial.id] ?? entry.evidence_review_packet_file,
-    });
-    boundBatch.candidates[index] = cand;
-    cand.evidence_review ??= unavailableEvidenceReview(cand.id, cand.spec_sha256, 'not_submitted', '未提供本卡独立审核回执。');
+  for (const candidate of boundBatch.candidates) {
+    settleCardEconomics(candidate, profile, selectionById.get(candidate.id)?.woodSurcharges);
   }
+  const baseCards = new Map(boundBatch.candidates.map((candidate, index) => [candidate.id, { candidate, index }]));
+  function refreshResearch(entry, defer = deferReview) {
+    const id = entry.candidate?.id ?? entry.form?.form_id ?? entry.id;
+    const { candidate, index } = baseCards.get(id);
+    const proof = selectionById.get(id);
+    const current = structuredClone({ ...candidate, economics: undefined });
+    current.economics = candidate.economics;
+    if (entry.evidence_review_attachment_files !== undefined &&
+        (entry !== originals.get(id) || entry.gate4_receipt || spec.reviews?.[id])) {
+      const files = readAssemblyReviewImages(entry.evidence_review_attachment_files, specBaseDir) ?? [];
+      reviewFilesByCandidateId.set(id, files);
+      attachmentShasByCandidateId.set(id, files.map(file => file.sha256));
+    }
+    const adjudicated = applySavedCardResearch(current, entry, {
+      store, receiptLedger, profile, specBaseDir, evidenceReader, receiptStoreDir, testHooks, deferReview: defer,
+      proof: { ...proof, sources: new Map(proof.sources) }, attachmentShas: attachmentShasByCandidateId.get(id) ?? [],
+      review: entry.gate4_receipt ?? spec.reviews?.[id],
+      reviewPacket: entry.evidence_review_packet ?? spec.review_packets?.[id] ?? entry.evidence_review_packet_file,
+    });
+    adjudicated.evidence_review ??= unavailableEvidenceReview(id, adjudicated.spec_sha256, 'not_submitted', '未提供本卡独立审核回执。');
+    boundBatch.candidates[index] = adjudicated;
+    return adjudicated;
+  }
+  for (const id of baseCards.keys()) refreshResearch(originals.get(id));
   return {
-    boundBatch, storedNotesByFormId, storedPackagingShortlist, attachmentShasByCandidateId, reviewFilesByCandidateId,
-    effectiveBatchId, effectiveAsOf, evidenceReader, verifiedRawAsinCount: ingested.verified_raw_asin_count,
+    boundBatch, storedNotesByFormId, storedPackagingShortlist, attachmentShasByCandidateId, reviewFilesByCandidateId, selectionById,
+    effectiveBatchId, effectiveAsOf, evidenceReader, refreshResearch, verifiedRawAsinCount: ingested.verified_raw_asin_count,
   };
 }
 
@@ -1379,23 +1407,26 @@ export async function publishPreparedLiveBatch({
 }
 
 export async function assembleAndCommitLiveBatch(options) {
-  if (!options.singleProduct || (!options.openaiHooks && !options.providers?.step5 && !options.providers?.workflowTask)) {
+  if (!options.singleProduct || (!options.ownerRescanGate4 && !options.openaiHooks && !options.providers?.step5 && !options.providers?.workflowTask && !options.providers?.review)) {
     return publishPreparedLiveBatch({ ...options, prepared: prepareLiveBatch(options) });
   }
   const evidenceReader = new CanonicalEvidenceReader(options.specBaseDir);
   let entry = options.spec.candidates[0];
-  const prepare = deferReview => prepareLiveBatch({ ...options, evidenceReader, deferReview, spec: { ...options.spec, candidates: [entry] } });
+  const prepared = prepareLiveBatch({ ...options, evidenceReader, deferReview: true });
   const reassess = () => {
-    const candidate = prepare(true).boundBatch.candidates[0];
+    const candidate = prepared.refreshResearch(entry, true);
     return { candidate, score: scoreCandidate(candidate, options.profile) };
   };
-  let { candidate, score } = reassess();
+  let candidate = prepared.boundBatch.candidates[0];
+  let score = scoreCandidate(candidate, options.profile);
   const form = options.store.getCandidateForm(candidate.id);
   const eligible = paidPreflight.get(candidate)?.eligible_for_paid_openai === true;
   const claim = activeSelectionClaim(options.store, form);
   const batchId = claim?.claim_batch_id ?? options.dispatchBatchId;
   const journal = { batchId, beforeDispatch: () => assertBatchDispatchOpen(options.store, batchId) };
-  const executors = createSelectionExecutors({ ...options, journal, providers: options.providers ?? {}, serviceTier: options.serviceTier ?? 'default' });
+  const openaiHooks = candidate.step5_research.owner_requested && options.ownerRescanGate4
+    ? { ...options.openaiHooks, gate4: options.openaiHooks?.gate4 ?? options.ownerRescanGate4 } : options.openaiHooks;
+  const executors = createSelectionExecutors({ ...options, openaiHooks, journal, providers: options.providers ?? {}, serviceTier: options.serviceTier ?? 'default' });
   if ((candidate.step5_research.owner_requested || (options.rescan && eligible)) && candidate.step5_research.missing_tasks.length) {
     if (executors.executeTasks || options.providers?.step5 || options.openaiHooks?.factory_inquiry_1688?.enabled) journal.beforeDispatch();
     const packets = await dispatchMissingCardStep5({ form, candidate, score, entry, claim,
@@ -1404,14 +1435,17 @@ export async function assembleAndCommitLiveBatch(options) {
     if (packets) entry = { ...entry, step5_receipts: { ...entry.step5_receipts, ...packets } };
     ({ candidate, score } = reassess());
   }
-  if (options.rescan && eligible && executors.reviewCard && !candidate.evidence_review?.validated_envelope &&
-      !candidate.selection_hold && !candidate.step5_research.missing_tasks.length && score.qualification.counts_toward_target) {
+  const reviewCard = options.providers?.review ?? executors.reviewCard;
+  const ownerCrossing = candidate.step5_research.owner_requested && score.effective_disposition === 'crossing_30pct_interval';
+  const requiresReview = ownerCrossing || (eligible && !candidate.selection_hold && score.qualification.counts_toward_target);
+  if (options.rescan && requiresReview && reviewCard && !candidate.evidence_review?.validated_envelope &&
+      !candidate.step5_research.missing_tasks.length) {
     journal.beforeDispatch();
-    const review = await executors.reviewCard({ form, candidate, evidenceReader, entry: candidate.evidence_review?.execution_status === 'stale_economics'
+    const review = await reviewCard({ form, candidate, score, claim, batchId, evidenceReader, entry: candidate.evidence_review?.execution_status === 'stale_economics'
       ? { ...entry, evidence_review_packet: null, evidence_review_packet_file: null } : entry, specBaseDir: options.specBaseDir });
     entry = { ...entry, gate4_receipt: review.envelope, evidence_review_packet: review.packet,
       evidence_review_attachment_files: review.attachmentFiles?.map(attachment => attachment.file) ?? entry.evidence_review_attachment_files };
   }
-  const prepared = prepare(false);
+  prepared.refreshResearch(entry, false);
   return publishPreparedLiveBatch({ ...options, prepared });
 }

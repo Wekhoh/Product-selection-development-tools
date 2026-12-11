@@ -1,13 +1,16 @@
-import { containsSecretToken, detectRawPii, sanitizeDiagnosticText, scrubLocalUserPaths } from './contracts.mjs';
+import { sanitizeDiagnosticText, scrubLocalUserPaths } from './contracts.mjs';
 import { evaluateGate0CategoryBoundary } from './price-band.mjs';
 import { canonicalJson, sha256Hex } from './store.mjs';
 import {
   OpenAiAmbiguousOutcomeError,
   SCHEMA_VERSION as EVIDENCE_REVIEW_SCHEMA_VERSION,
   buildArchivedStage1DecisionsRequests,
+  buildArchivedSplitStage1DecisionsRequests,
   buildStage1DecisionsRequests,
+  build1688SearchRankingDecisionsRequests, buildArchived1688SearchRankingDecisionsRequests,
+  buildArchivedSupplier1688RankingRequests, parse1688SearchRankingDecisionsResponses,
   parseStage1DecisionsResponses,
-  prepareWorkflowTaskRequest,
+  ARCHIVED_WORKFLOW_RESPONSES_TASKS, prepareWorkflowTaskRequest,
   executeIdempotentTask,
   parseWorkflowTaskResult,
   freezeEvidenceReviewPacket,
@@ -17,8 +20,60 @@ import {
 } from './openai/index.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { workflowProgressDiagnostic } from './openai/background.mjs';
-import { workflowLogicalRequestId } from './openai/idempotent-executor.mjs';
+import { legacyLunaTriageId, workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import { workflowFactDigest } from './adapters/task-receipt.mjs';
+
+/** Both the foreground loop and the CLI produce the same verifiable Decisions packets. */
+export async function runSelectionDecision(task, input, { client, policy = {}, images = [], detail = 'high',
+  maxFactories, readSpend, beforeDispatch, recordAttempt } = {}) {
+  const accountScope = policy.accountScope ?? client.defaultAccountScope;
+  const receipts = [];
+  const bytes = images.map(uri => Buffer.from(uri.slice(uri.indexOf(',') + 1), 'base64'));
+  const sheets = images.length > 1 ? { contactSheetDataUrls: images } : { contactSheetDataUrl: images[0] ?? null };
+  const targetSpec = input.target_spec ?? input.form_spec;
+  const dispatch = async (request, archived, index, legacy) => {
+    beforeDispatch?.();
+    const response = await executeIdempotentTask({ client, task, input, request, archivedRequests: archived,
+      policy, legacyIds: legacy ? [legacy + '-chunk-' + (index + 1)] : [] });
+    if (response.attempt_id) recordAttempt?.(response.attempt_id);
+    const receipt = readSpend?.(response.attempt_id) ?? { attempt_id: response.attempt_id, logical_request_id: response.logical_request_id,
+      status: response.status, content_status: response.content_status, provider_response_id: response.provider_response_id };
+    receipts.push({ ...receipt, reused_from_ledger: response.reused_from_ledger === true });
+    return response;
+  };
+  let result;
+  if (task === 'luna-triage') {
+    const candidates = (Array.isArray(input) ? input : input.listings ?? input.candidates ?? input.items).map((row, i) => ({
+      ...row, candidate_id: row.candidate_id ?? row.asin ?? row.id,
+      ...(images.length && { tile_index: row.tile_index ?? row.idx ?? i % 16 + 1 }) }));
+    const legacy = legacyLunaTriageId({ accountScope, candidates, input, sheetBytes: bytes, detail });
+    result = await runOptionalStage12LunaTriage({ candidates, ...sheets, targetSpec, imageDetail: detail, gate0Config: input.gate0_options,
+      enabled: true, decisionExecutor: (req, i, oldest, split) => dispatch(req, [oldest, split].filter(Boolean), i, legacy) });
+  } else if (task === 'luna-1688-rank') {
+    const offers = input.offers ?? input.items ?? input.listings;
+    const params = { offers, targetSpec, ...sheets, offersPerSheet: input.offers_per_sheet, imageDetail: detail };
+    const requests = build1688SearchRankingDecisionsRequests(params);
+    const archives = [buildArchived1688SearchRankingDecisionsRequests(params), buildArchivedSupplier1688RankingRequests(params)];
+    const legacy = images.length > 1 ? null : 'luna-1688-' + sha256Hex(canonicalJson([accountScope, offers, targetSpec,
+      bytes.length ? sha256Hex(bytes[0]) : null, detail])).slice(0, 32);
+    const responses = [], used = [];
+    for (const [i, request] of requests.entries()) {
+      const older = archives.filter(group => group.length === requests.length).map(group => group[i]);
+      const response = await dispatch(request, older, i, legacy);
+      if (response.status !== 'completed' || (response.usable === false && response.content_status !== 'refused')) {
+        result = { status: response.status, reason: response.reason ?? response.status, candidate_eliminated: false,
+          comparable_offers_exhausted: false };
+        break;
+      }
+      const ids = new Set((response.decisions ?? response.answers).map(ans => ans.name ?? ans.id ?? ans.question_id));
+      used.push([request, ...older].find(req => req.questions.length === ids.size && req.questions.every(q => ids.has(q.id))) ?? request);
+      responses.push(response);
+    }
+    result ??= { ...parse1688SearchRankingDecisionsResponses(offers, responses, { requests: used, ...sheets,
+      searchPages: input.search_pages, maxFactoriesToOpen: maxFactories }), target_scope: workflowScope(input), request_count: requests.length };
+  } else throw new TypeError('Unknown Decisions task ' + task);
+  return { ...result, receipts };
+}
 
 function isPendingRecoveryOpenAiError(err) {
   if (!err || typeof err !== 'object') return false;
@@ -95,6 +150,7 @@ export async function runOptionalStage12LunaTriage({
 
   let requests;
   let archivedRequests = [];
+  let archivedSplit = [];
   try {
     const buildParams = {
       candidates: frozenCandidates,
@@ -106,6 +162,7 @@ export async function runOptionalStage12LunaTriage({
     requests = buildStage1DecisionsRequests(buildParams);
     try {
       archivedRequests = buildArchivedStage1DecisionsRequests(buildParams);
+      archivedSplit = buildArchivedSplitStage1DecisionsRequests(buildParams);
     } catch {
       archivedRequests = [];
     }
@@ -173,8 +230,9 @@ export async function runOptionalStage12LunaTriage({
       }
       const chunkPolicy = baseId ? { ...policy, logicalRequestId: baseId } : policy;
       const archivedReq = archivedRequests.length === requests.length ? archivedRequests[i] : null;
+      const splitReq = archivedSplit.length === requests.length ? archivedSplit[i] : null;
       const resp = typeof decisionExecutor === 'function'
-        ? await decisionExecutor(requests[i], i, archivedReq)
+        ? await decisionExecutor(requests[i], i, archivedReq, splitReq)
         : await client.createDecision(requests[i], chunkPolicy);
       if (resp?.status === 'pending_recovery') {
         const currentChunk = {
@@ -231,9 +289,9 @@ export async function runOptionalStage12LunaTriage({
         };
       }
       const ansList = resp?.answers ?? resp?.decisions ?? resp?.response?.answers ?? resp?.response?.decisions;
-      const matchedArchived = archivedReq && Array.isArray(ansList) && ansList.length === archivedReq.questions.length &&
-        ansList.length !== requests[i].questions.length;
-      usedRequests.push(matchedArchived ? archivedReq : requests[i]);
+      const keys = new Set(ansList?.map(ans => ans.name ?? ans.id ?? ans.question_id));
+      usedRequests.push([requests[i], splitReq, archivedReq].find(req => req && req.questions.length === keys.size &&
+        req.questions.every(q => keys.has(q.id))) ?? requests[i]);
       responses.push(resp);
     }
 
@@ -359,7 +417,7 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
     };
   }
 
-  if (isEnabled !== true) {
+  if (!isEnabled && !(client && policy?.cacheOnly === true)) {
     return {
       status: 'unavailable',
       execution_status: 'not_submitted',
@@ -371,6 +429,7 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
     };
   }
 
+  if (policy?.cacheOnly === true) responseExecutor = null;
   if (typeof responseExecutor !== 'function' && (!client || typeof client.createResponse !== 'function')) {
     return {
       status: 'unavailable',
@@ -386,6 +445,11 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
   const sourceInputSha = sha256Hex(canonicalJson(taskInput));
   let resp;
   try {
+    if (Object.hasOwn(ARCHIVED_WORKFLOW_RESPONSES_TASKS, prepared.task)) {
+      if (!client?.ledger && !policy.ledger) throw new TypeError('This archived task requires an existing receipt.');
+      policy = { ...policy, cacheOnly: true };
+      responseExecutor = null;
+    }
     resp = typeof responseExecutor === 'function'
       ? await responseExecutor(builtRequest)
       : await executeIdempotentTask({
@@ -444,15 +508,18 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
       ...workflowProgressDiagnostic(resp),
       result: null,
       reason: sanitizeDiagnosticText(
-        resp.refusal || resp.incomplete_details?.reason || `OpenAI response unusable (content_status=${resp.content_status ?? 'invalid'}).`,
+        resp.refusal || resp.incomplete_details?.reason || resp.reason || `OpenAI response unusable (content_status=${resp.content_status ?? 'invalid'}).`,
       ),
     };
   }
 
   try {
-    const parsed = parseWorkflowTaskResult(taskName, resp, prepared.input);
     const accountScope = policy.accountScope ?? policy.account_scope ?? client?.defaultAccountScope ?? 'openai-default';
-    const requestId = resp.logical_request_id ?? workflowLogicalRequestId(prepared.task, prepared.input, builtRequest, accountScope);
+    const currentId = workflowLogicalRequestId(prepared.task, prepared.input, builtRequest, accountScope);
+    const requestId = resp.logical_request_id ?? currentId;
+    const archived = Boolean(prepared.archivedInput && requestId !== currentId);
+    const source = archived ? prepared.archivedInput() : prepared.input;
+    const parsed = parseWorkflowTaskResult(taskName, resp, source, { archived });
     return {
       status: 'ready',
       execution_status: 'completed',
@@ -598,71 +665,6 @@ export function doesReviewPacketMatchDbFormSpec(packet, formRow) {
   return { matches: true, reason: null, pktQty, dbQty, pktMaterial, dbMaterial, pktDeclaredSha };
 }
 
-function scrubSafeAdvisoryProse(value, fallback) {
-  if (typeof value !== 'string' || !value.trim()) return fallback;
-  const cleaned = sanitizeDiagnosticText(value.trim()).slice(0, 512);
-  if (!cleaned || containsSecretToken(cleaned)) {
-    return fallback;
-  }
-  return cleaned;
-}
-
-function projectSafeAdvisoryMarker(rawEnv, { expectedCandId = null, expectedSpecSha = null } = {}) {
-  const rawStatus = typeof rawEnv?.status === 'string' ? rawEnv.status.trim().toLowerCase() : '';
-  const safeStatus = ['pending_recovery', 'in_progress', 'recovering', 'unknown'].includes(rawStatus)
-    ? 'pending_recovery'
-    : 'unavailable';
-  const rawExec = typeof rawEnv?.execution_status === 'string' ? rawEnv.execution_status.trim().toLowerCase() : '';
-  const safeExec = ['not_submitted', 'pending_recovery', 'completed', 'failed_known', 'rejected'].includes(rawExec)
-    ? rawExec
-    : (safeStatus === 'pending_recovery' ? 'pending_recovery' : 'not_submitted');
-  const rawRevId = typeof rawEnv?.review_id === 'string' &&
-    /^[A-Za-z0-9._:-]{1,128}$/.test(rawEnv.review_id.trim()) &&
-    !containsSecretToken(rawEnv.review_id) &&
-    detectRawPii(rawEnv.review_id) === null
-    ? rawEnv.review_id.trim()
-    : undefined;
-  const rawPktSha = typeof rawEnv?.packet_sha256 === 'string' && /^[0-9a-f]{64}$/.test(rawEnv.packet_sha256.trim())
-    ? rawEnv.packet_sha256.trim()
-    : undefined;
-  const rawRecSha = typeof rawEnv?.receipt_sha256 === 'string' && /^[0-9a-f]{64}$/.test(rawEnv.receipt_sha256.trim())
-    ? rawEnv.receipt_sha256.trim()
-    : undefined;
-  const effortStr = typeof rawEnv?.reasoning_effort === 'string' && ['xhigh', 'max'].includes(rawEnv.reasoning_effort.trim())
-    ? rawEnv.reasoning_effort.trim()
-    : undefined;
-  const provStr = typeof rawEnv?.execution_provenance === 'string' && ['live_subscription_codex', 'synthetic_test_double', 'injected_executor'].includes(rawEnv.execution_provenance.trim())
-    ? rawEnv.execution_provenance.trim()
-    : undefined;
-
-  return {
-    status: safeStatus,
-    execution_status: safeExec,
-    content_status: null,
-    advisory_only: true,
-    validated_envelope: false,
-    schema_version: EVIDENCE_REVIEW_SCHEMA_VERSION,
-    ...(rawRevId ? { review_id: rawRevId } : {}),
-    ...(rawPktSha ? { packet_sha256: rawPktSha } : {}),
-    ...(rawRecSha ? { receipt_sha256: rawRecSha, private_receipt_ref: `codex-receipt:${rawRecSha}` } : {}),
-    ...(provStr ? { execution_provenance: provStr } : {}),
-    ...(effortStr ? { reasoning_effort: effortStr } : {}),
-    ...(expectedCandId ? { candidate_id: expectedCandId } : {}),
-    ...(expectedSpecSha ? { form_spec_sha256: expectedSpecSha } : {}),
-    review: null,
-    reason: scrubSafeAdvisoryProse(
-      rawEnv?.reason ?? rawEnv?.conclusion,
-      safeStatus === 'pending_recovery'
-        ? 'Evidence review is pending recovery.'
-        : 'Optional evidence review unavailable.',
-    ),
-  };
-}
-
-/**
- * Attach an advisory Gate 4 `evidence_review` envelope onto a candidate record,
- * enforcing packet validation, candidate/spec binding, verified saved execution receipt, and stale-packet invalidation.
- */
 export function attachCandidateEvidenceReview(
   candidate,
   reviewEnvelope,
@@ -690,84 +692,36 @@ export function attachCandidateEvidenceReview(
     ? String(formSpecSha256 ?? candidate.spec_sha256).trim()
     : null;
 
-  const rawStatus = typeof reviewEnvelope.status === 'string' ? reviewEnvelope.status.trim().toLowerCase() : '';
-  const hasPurportedReview = Boolean(
-    reviewEnvelope.review ||
-    rawStatus === 'ready' ||
-    (!rawStatus && (reviewEnvelope.conclusion || Array.isArray(reviewEnvelope.subjects))) ||
-    (reviewEnvelope.schema_version === EVIDENCE_REVIEW_SCHEMA_VERSION && Array.isArray(reviewEnvelope.subjects) && reviewEnvelope.subjects.length > 0),
-  );
-
-  // P1-15: Project non-reviewed markers onto a small safe schema BEFORE reading `currentImagePaths`!
-  if (!hasPurportedReview) {
-    const nonReviewed = projectSafeAdvisoryMarker(reviewEnvelope, { expectedCandId, expectedSpecSha });
-    candidate.evidence_review = nonReviewed;
-    return nonReviewed;
+  function unavailable(executionStatus, reason, status = 'unavailable') {
+    const marker = {
+      status, execution_status: executionStatus, validated_envelope: false, review: null,
+      candidate_id: expectedCandId, form_spec_sha256: expectedSpecSha,
+      reason: sanitizeDiagnosticText(String(reason)).slice(0, 512),
+    };
+    candidate.evidence_review = marker;
+    return marker;
   }
-
+  if (!reviewEnvelope.review && !reviewEnvelope.subjects && reviewEnvelope.status !== 'ready') {
+    const pending = ['pending_recovery', 'in_progress', 'recovering', 'unknown'].includes(reviewEnvelope.status);
+    return pending ? unavailable('pending_recovery', 'Evidence review is pending recovery.', 'pending_recovery')
+      : unavailable('not_submitted', 'No verified evidence review is available.');
+  }
+  if (!currentFrozenPacket) return unavailable('unvalidated_envelope_rejected', 'Missing the current evidence review packet.');
+  if (!expectedCandId) return unavailable('missing_candidate_binding', 'Missing candidate ID.');
   let effectiveAttachmentShas = attachmentSha256s;
   if (effectiveAttachmentShas === null && Array.isArray(currentImagePaths)) {
     try {
-      const stagedAtts = stageAndHashReviewAttachments(currentImagePaths);
-      effectiveAttachmentShas = [...stagedAtts.attachmentSha256s];
-    } catch (imgErr) {
-      const readFailMarker = {
-        status: 'unavailable',
-        execution_status: 'attachment_read_failed',
-        content_status: null,
-        advisory_only: true,
-        validated_envelope: false,
-        schema_version: EVIDENCE_REVIEW_SCHEMA_VERSION,
-        ...(expectedCandId ? { candidate_id: expectedCandId } : {}),
-        ...(expectedSpecSha ? { form_spec_sha256: expectedSpecSha } : {}),
-        review: null,
-        reason: scrubSafeAdvisoryProse(
-          `Unable to validate review attachment for staleness check: ${imgErr?.message || imgErr}`,
-          'Unable to validate review attachment for staleness check.',
-        ),
-      };
-      candidate.evidence_review = readFailMarker;
-      return readFailMarker;
+      effectiveAttachmentShas = stageAndHashReviewAttachments(currentImagePaths).attachmentSha256s;
+    } catch (error) {
+      return unavailable('attachment_read_failed', error.message);
     }
   }
-
-  if (!currentFrozenPacket) {
-    const unvalidatedMarker = {
-      status: 'unavailable',
-      execution_status: 'unvalidated_envelope_rejected',
-      content_status: 'invalid',
-      advisory_only: true,
-      validated_envelope: false,
-      schema_version: EVIDENCE_REVIEW_SCHEMA_VERSION,
-      ...(expectedCandId ? { candidate_id: expectedCandId } : {}),
-      ...(expectedSpecSha ? { form_spec_sha256: expectedSpecSha } : {}),
-      review: null,
-      reason: 'Rejected unvalidated evidence_review lacking an admitted current packet.',
-    };
-    candidate.evidence_review = unvalidatedMarker;
-    return unvalidatedMarker;
-  }
-
   let frozen;
   try {
     frozen = freezeEvidenceReviewPacket(currentFrozenPacket);
-  } catch (pktErr) {
-    const badPktMarker = {
-      status: 'unavailable',
-      execution_status: 'invalid_packet',
-      content_status: 'invalid',
-      advisory_only: true,
-      validated_envelope: false,
-      schema_version: EVIDENCE_REVIEW_SCHEMA_VERSION,
-      ...(expectedCandId ? { candidate_id: expectedCandId } : {}),
-      ...(expectedSpecSha ? { form_spec_sha256: expectedSpecSha } : {}),
-      review: null,
-      reason: scrubSafeAdvisoryProse(String(pktErr?.message || pktErr), 'Invalid evidence_review packet.'),
-    };
-    candidate.evidence_review = badPktMarker;
-    return badPktMarker;
+  } catch (error) {
+    return unavailable('invalid_packet', error.message);
   }
-
   const requiredPacketSubId = expectedPacketSubjectId ?? expectedCandId;
   const packetSubjectAligned = !requiredPacketSubId || frozen.candidate?.subject_id === requiredPacketSubId;
   const boundAttShas = Array.isArray(reviewEnvelope.attachment_sha256s) ? reviewEnvelope.attachment_sha256s : [];
@@ -784,115 +738,32 @@ export function attachCandidateEvidenceReview(
     (reviewEnvelope.form_spec_sha256 && expectedSpecSha && reviewEnvelope.form_spec_sha256 !== expectedSpecSha) ||
     isEvidenceReviewStale(reviewEnvelope, frozen, effectiveAttachmentShas)
   ) {
-    const staleMarker = {
-      status: 'unavailable',
-      execution_status: 'stale_packet_mismatch',
-      content_status: null,
-      advisory_only: true,
-      validated_envelope: false,
-      schema_version: EVIDENCE_REVIEW_SCHEMA_VERSION,
-      review_id: frozen.review_id,
-      packet_sha256: frozen.packet_sha256,
-      ...(expectedCandId ? { candidate_id: expectedCandId } : {}),
-      ...(expectedSpecSha ? { form_spec_sha256: expectedSpecSha } : {}),
-      review: null,
-      reason: 'Prior evidence review was marked stale because packet, attachment, candidate, or spec digest changed.',
-    };
-    candidate.evidence_review = staleMarker;
-    return staleMarker;
+    return unavailable('stale_packet_mismatch', 'The review no longer matches the current packet, attachments or specification.');
   }
 
   // The signed original contains every citation even when a historical public
   // envelope collapsed multiple private source paths to the same placeholder.
-  const receiptCheck = expectedCandId ? verifySavedCodexReceipt(reviewEnvelope, {
+  const receiptCheck = verifySavedCodexReceipt(reviewEnvelope, {
     receiptStoreDir,
     allowTestDouble: allowTestDoubleReceipt === true,
     expectedCandidateId: expectedCandId,
     expectedFormSpecSha256: expectedSpecSha,
     expectedPacketSha256: frozen.packet_sha256,
     expectedAttachmentSha256s: Array.isArray(effectiveAttachmentShas) ? effectiveAttachmentShas : boundAttShas,
-  }) : null;
+  });
+  if (!receiptCheck.verified) return unavailable('unverified_execution_provenance', receiptCheck.reason);
 
   let validated;
   try {
-    const review = receiptCheck?.verified ? receiptCheck.raw_review : (reviewEnvelope.review ?? reviewEnvelope);
-    validated = scrubLocalUserPaths(validateEvidenceReviewOutput(frozen, review));
-  } catch (valErr) {
-    const invalidMarker = {
-      status: 'unavailable',
-      execution_status: 'invalid_review_payload',
-      content_status: 'invalid',
-      advisory_only: true,
-      validated_envelope: false,
-      schema_version: EVIDENCE_REVIEW_SCHEMA_VERSION,
-      review_id: frozen.review_id,
-      packet_sha256: frozen.packet_sha256,
-      ...(expectedCandId ? { candidate_id: expectedCandId } : {}),
-      ...(expectedSpecSha ? { form_spec_sha256: expectedSpecSha } : {}),
-      review: null,
-      reason: scrubSafeAdvisoryProse(String(valErr?.message || valErr), 'Invalid evidence_review payload.'),
-    };
-    candidate.evidence_review = invalidMarker;
-    return invalidMarker;
-  }
-
-  if (!expectedCandId) {
-    const missingCandMarker = {
-      status: 'unavailable',
-      execution_status: 'missing_candidate_binding',
-      content_status: 'invalid',
-      advisory_only: true,
-      validated_envelope: false,
-      schema_version: EVIDENCE_REVIEW_SCHEMA_VERSION,
-      review_id: frozen.review_id,
-      packet_sha256: frozen.packet_sha256,
-      review: null,
-      reason: 'Target candidate lacks a non-empty id / candidate_id.',
-    };
-    candidate.evidence_review = missingCandMarker;
-    return missingCandMarker;
-  }
-
-  if (!receiptCheck.verified) {
-    const effortStr = typeof (reviewEnvelope.reasoning_effort ?? reviewEnvelope.effort) === 'string'
-      ? String(reviewEnvelope.reasoning_effort ?? reviewEnvelope.effort).trim()
-      : '';
-    const isInjectedExec = reviewEnvelope.execution_provenance === 'injected_executor';
-    const unverifiedMarker = {
-      status: 'unavailable',
-      execution_status: isInjectedExec ? 'synthetic_executor_advisory' : 'unverified_execution_provenance',
-      content_status: 'usable',
-      advisory_only: true,
-      validated_envelope: false,
-      execution_provenance: isInjectedExec ? 'injected_executor' : 'unverified_synthetic',
-      schema_version: EVIDENCE_REVIEW_SCHEMA_VERSION,
-      review_id: frozen.review_id,
-      packet_sha256: frozen.packet_sha256,
-      attachment_sha256s: [...boundAttShas],
-      candidate_id: expectedCandId,
-      ...(expectedSpecSha ? { form_spec_sha256: expectedSpecSha } : {}),
-      ...(isInjectedExec && ['xhigh', 'max'].includes(effortStr) ? { reviewer_label: `Synthetic Executor · ${effortStr}`, reasoning_effort: effortStr } : {}),
-      disposition_counts: validated.disposition_counts,
-      review: validated.review,
-      subjects: validated.subjects,
-      answers: validated.answers,
-      contradictions: validated.contradictions,
-      gaps: validated.gaps,
-      conclusion: validated.conclusion,
-      reason: scrubSafeAdvisoryProse(
-        receiptCheck.reason || 'Evidence review lacks a verified saved execution receipt.',
-        'Evidence review lacks a verified saved execution receipt.',
-      ),
-    };
-    candidate.evidence_review = unverifiedMarker;
-    return unverifiedMarker;
+    validated = scrubLocalUserPaths(validateEvidenceReviewOutput(frozen, receiptCheck.raw_review));
+  } catch (error) {
+    return unavailable('invalid_review_payload', error.message);
   }
 
   const boundEnvelope = {
     status: 'ready',
     execution_status: 'completed',
     content_status: 'usable',
-    advisory_only: true,
     validated_envelope: true,
     execution_provenance: receiptCheck.execution_provenance,
     receipt_sha256: receiptCheck.receipt_sha256,

@@ -6,7 +6,7 @@ import { openSelectionStore } from '../src/store.mjs';
 import { prepareLiveBatch } from '../src/live-assembly.mjs';
 import { readSelectionEvidence } from '../src/selection-evidence.mjs';
 import { scoreCandidate } from '../src/scoring.mjs';
-import { completedInvestigation, day, deepReceipts, investigation, observedFactoryPrice, storeLead, taskLine } from './helpers/card-receipts.mjs';
+import { completedInvestigation, day, deepReceipts, investigation, observedFactoryPrice, reviewed, storeLead, taskLine } from './helpers/card-receipts.mjs';
 import { bindQuoteEvidence } from './helpers/selection-evidence.mjs';
 import { loadR59Profile, runCliMem, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
@@ -56,7 +56,7 @@ test('a routine coupon stays in the realized price band and the pre-coupon FBA p
   });
 });
 
-test('a signed review anomaly excludes a young peer only while the current review count still agrees', async () => {
+test('a signed market observation survives routine rating growth in the same pricing window', async () => {
   await withTempDirAsync('current-review-judgment-', async dir => {
     const store = openSelectionStore(':memory:');
     try {
@@ -65,11 +65,12 @@ test('a signed review anomaly excludes a young peer only while the current revie
         { asin, price: 40, reviewCount: 120, monthlySales: 100, availableDate: '2026-11-01' },
       ] });
       const form = store.getCandidateForm('current-reviews');
-      function read(reviewCount) {
-        const facts = { observed_price_usd: 40, keepa_high_usd: 40, keepa_low_usd: 40, review_count: reviewCount,
+      function read(reviewCount, price = 40, observedAt = day) {
+        const facts = { observed_price_usd: price, keepa_high_usd: 40, keepa_low_usd: 40, review_count: reviewCount,
           keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: null };
         entry.selection_evidence.market_observation = taskLine('market-observation', { form_id: form.form_id,
-          buyer_task: form.buyer_task, spec_version: form.spec_version, spec_sha256: form.spec_sha256, peers: [{ asin, ...facts }] }, {
+          buyer_task: form.buyer_task, spec_version: form.spec_version, spec_sha256: form.spec_sha256,
+          observed_at: observedAt, peers: [{ asin, ...facts }] }, {
           contract: 'MarketObservationJudge', schema_version: 1, form_id: form.form_id, market_summary_zh: '评数有拆并迹象。',
           peer_observations: [{ asin, mandatory_facts: facts, qualitative_judgment: {
             bucket: 'review_anomaly_watch', include_in_primary_band: false, keep_in_observation_bar: true,
@@ -78,9 +79,13 @@ test('a signed review anomaly excludes a young peer only while the current revie
       }
       const current = read(120);
       assert.equal(current.marketObservationResult.observed_out_of_band_peers[0].bucket, 'review_anomaly_watch');
-      const old = read(12);
-      assert.deepEqual([current.cohort.members[0].status, old.marketObservationResult !== null, old.cohort.members[0].status],
-        ['excluded', false, 'qualified']);
+      for (const signedCount of [119, 117]) {
+        const [observation] = read(signedCount).marketObservationResult.observed_out_of_band_peers;
+        assert.equal(observation.bucket, 'review_anomaly_watch');
+        assert.equal(observation.mandatory_facts.review_count, signedCount);
+      }
+      assert.equal(read(119, 39).marketObservationResult, null);
+      assert.equal(read(119, 40, '2025-01-01').marketObservationResult, null);
     } finally { store.close(); }
   });
 });
@@ -167,7 +172,7 @@ async function runEntrypoints(dir, entry, originalQuery = null) {
       const first = await runCliMem(args, hooks);
       assert.equal(first.code, 0, first.stderr);
       const pause = JSON.parse(first.stdout);
-      assert.equal(pause.status, 'paused');
+      assert.equal(pause.status, 'waiting_for_evidence');
       assert.equal(pause.checkpoint.step_id, 'investigate');
       assert.ok(pause.checkpoint.reservoir_id);
       manifest.investigations[pause.checkpoint.reservoir_id] = entry;
@@ -298,7 +303,7 @@ test('the four entrypoints reject foreign returns and incomplete quotes and use 
         const label = name + ' for ' + reason;
         if (reason === 'missing-settlement' && name === 'selection-agent-loop') {
           assert.equal(candidate, null, label);
-          assert.equal(state.status, 'paused', label);
+          assert.equal(state.status, 'waiting_for_evidence', label);
           assert.equal(state.checkpoint.step_id, 'next_complete_factory', label);
           continue;
         }
@@ -432,10 +437,22 @@ test('the owner-picked single-product rescan renders five factory questions on a
       entry.step5_receipts = deepReceipts(form);
       writeFileSync(input, JSON.stringify({ as_of_date: day, candidates: [entry], raw_receipt_files: entry.raw_receipt_files }));
       const questions = entry.step5_receipts['factory-inquiry-1688'].receipt.result.wangwang_questions;
+      let reviews = 0;
+      const hooks = { allowTestDoubleReceipt: true, codexReceiptDir: dir, mockCodexExecutor({ cwd, outputFilePath }) {
+        const packet = JSON.parse(readFileSync(join(cwd, 'packet.json'), 'utf8'));
+        const evidence_ids = [packet.evidence[0].evidence_id];
+        reviews++;
+        writeFileSync(outputFilePath, JSON.stringify({ schema_version: packet.schema_version, review_id: packet.review_id,
+          packet_sha256: packet.packet_sha256, subjects: packet.subjects.map(({ subject_id }) => ({ subject_id, disposition: 'included',
+            finding_kind: 'none', criterion_ids: packet.criteria.rules.map(rule => rule.criterion_id), evidence_ids, reason: '已核实。' })),
+          answers: packet.questions.map(({ question_id }) => ({ question_id, status: 'answered', basis: 'fact', evidence_ids,
+            explanation: '已逐项核对。' })), gaps: [], contradictions: [], conclusion: '通过。' }));
+        return { exitCode: 0 };
+      } };
       const scan = async folder => {
         const report = join(dir, folder);
         const run = await runCliMem(['single-product', '--rescan', '--db', db, '--input', input,
-          '--profile', profile, '--report-dir', report]);
+          '--profile', profile, '--report-dir', report], hooks);
         assert.equal(run.code, 0, run.stderr);
         const card = JSON.parse(readFileSync(join(report, 'result.json'))).candidates[0];
         assert.equal(card.effective_disposition, 'crossing_30pct_interval');
@@ -447,6 +464,7 @@ test('the owner-picked single-product rescan renders five factory questions on a
       store.upsertCalibrationTracking({ form_id: id, spec_version: form.spec_version, system_verdict: 'crossing_30pct_interval',
         owner_decision: 'sample_check', owner_decision_source: 'owner_confirmed', owner_decision_confirmed_at: day + 'T12:00:00Z' });
       const selected = await scan('named');
+      assert.equal(reviews, 1, 'the owner-requested crossing must dispatch the local audit on --rescan');
       assert.equal(questions.length, 5);
       assert.ok(questions.every(question => selected.includes(question)), 'Owner-picked rescan lost the factory checklist');
       const exported = join(dir, 'reexport');
@@ -495,14 +513,23 @@ test('an owner crossing rescan reports pending offline then dispatches missing S
     assert.equal(partial.result.step5.status, 'partial', partial.result.step5.reason);
     assert.ok(!partial.result.step5.missing_tasks.includes('factory-inquiry-1688'));
     assert.ok(questions.every(line => partial.html.includes(line)));
-    const hooks = { selectionProviders: { step5: async context => {
+    let reviews = 0;
+    const hooks = { allowTestDoubleReceipt: true, codexReceiptDir: dir, selectionProviders: { async review({ candidate }) {
+      reviews++;
+      return reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate });
+    }, step5: async context => {
       called.push([context.form.form_id, context.allow_on_demand_pending]);
       assert.deepEqual(context.missing_tasks, partial.result.step5.missing_tasks);
       return Object.fromEntries(context.missing_tasks.map(task => [task, packets[task]]));
     } } };
-    const scanned = await scan('executed', hooks, false);
+    const scanned = await scan('executed', hooks, true);
     assert.deepEqual(called, [[id, true]]);
     assert.equal(scanned.result.step5.status, 'complete');
+    assert.equal(scanned.result.gate4.status, 'complete');
+    assert.equal(reviews, 1);
+    const ownerCard = JSON.parse(readFileSync(join(dir, 'executed', 'result.json'))).candidates[0];
+    assert.equal(ownerCard.effective_disposition, 'crossing_30pct_interval');
+    assert.equal(ownerCard.qualification.counts_toward_target, false);
     assert.ok(questions.every(line => scanned.html.includes(line)));
     const second = await scan('repeat', hooks, true);
     assert.equal(second.result.step5.status, 'complete');
@@ -536,11 +563,11 @@ test('legacy single and daily inputs cannot publish caller-scored cards or verif
       }
       save(item);
       const run = await runCliMem(args);
-      assert.equal(run.code, 0, run.stderr);
+      assert.equal(run.code, 2);
+      assert.match(run.stderr, /原始回执/);
       const store = openSelectionStore(db, { readOnly: true });
       try {
-        const saved = store.getQuoteById(quote.quote_id);
-        assert.deepEqual([saved?.quote_status, saved?.actual_complete_sets], ['pending', 0]);
+        assert.ok(!store.getQuoteById(quote.quote_id));
         assert.equal(store.getEvaluationsForForm(id).length, 0);
       } finally {
         store.close();

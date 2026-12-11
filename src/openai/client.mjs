@@ -13,6 +13,7 @@
  *  - 50%-discount Batch `.jsonl` builder/parser & durable upload-bound submission (`/v1/responses`)
  */
 import { mapDecisionAnswers } from './decision-answers.mjs';
+import { EMBEDDING_MODEL, embeddingVector } from './embeddings.mjs';
 import { reconcileBatchFilesByCustomId } from './batch-reconciliation.mjs';
 export { reconcileBatchFilesByCustomId };
 import {
@@ -46,7 +47,6 @@ import {
   WEB_SEARCH_CALL_MICROS,
   computeUsageCostMicros,
   estimateCostBreakdown,
-  estimateReservationCents,
   isAstraModel,
   microsToCeilingCents,
   resolveModelPricing,
@@ -288,9 +288,7 @@ function isActiveResponseStatus(status) {
 }
 
 function isSettledResponseAttempt(attempt) {
-  return Boolean(attempt) && !['in_progress', 'pending_recovery'].includes(attempt.status) &&
-    (!attempt.cleanup_required || attempt.status === 'rejected' ||
-      ['deleted_verified_404', 'delete_failed', 'not_requested'].includes(attempt.cleanup_status));
+  return Boolean(attempt) && !['in_progress', 'pending_recovery'].includes(attempt.status);
 }
 
 async function withBackgroundProgressResult(emitProgress, operation) {
@@ -1056,7 +1054,6 @@ const VALID_REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'hi
 
 function validateAndNormalizeResponsesBody(rawParams, {
   allowAstraApi = false,
-  deleteAfterPersist = false,
   uncappedWebSearchReservationCalls = DEFAULT_UNCAPPED_WEB_SEARCH_RESERVATION_CALLS,
   background = undefined,
   batch = false,
@@ -1099,13 +1096,6 @@ function validateAndNormalizeResponsesBody(rawParams, {
     if (wire.background) wire.store = true;
   }
   const storeMode = wire.store === false ? 0 : 1;
-  if (storeMode === 0 && deleteAfterPersist === true) {
-    throw new OpenAiValidationError(
-      'Cannot combine store: false with deleteAfterPersist: true on /v1/responses.',
-      { code: 'INCOMPATIBLE_STORE_CLEANUP_MODE' },
-    );
-  }
-
   for (const unboundedKey of [
     'previous_response_id',
     'previousResponseId',
@@ -2252,8 +2242,8 @@ export class OpenAiClient {
     }
 
     for (const key of [
-      'allowInsecureLocalBaseUrl', 'testMode', 'allowAstraApi', 'allowEnvKey', 'deleteAfterPersist',
-      'cleanupAfterPersist', 'verify404Readback', 'downloadOutput', 'allowTestClockOverride', 'background',
+      'allowInsecureLocalBaseUrl', 'testMode', 'allowAstraApi', 'allowEnvKey',
+      'downloadOutput', 'allowTestClockOverride', 'background',
     ]) {
       assertOptionalBoolean(p[key], key);
     }
@@ -2318,8 +2308,6 @@ export class OpenAiClient {
       allowEnvKey: p.allowEnvKey !== undefined ? p.allowEnvKey : this.allowEnvKey,
       env: p.env ?? this.env,
       allowAstraApi: p.allowAstraApi === true,
-      deleteAfterPersist: Boolean(p.deleteAfterPersist === true || p.cleanupAfterPersist === true),
-      verify404Readback: p.verify404Readback,
       downloadOutput: p.downloadOutput === true,
       estimatedInputTokens: p.estimatedInputTokens,
       maxOutputTokens: p.maxOutputTokens,
@@ -2331,7 +2319,6 @@ export class OpenAiClient {
         selectionTask: p.selectionTask ?? p.selection_task ?? null,
       },
       packetSha256: p.packetSha256 ?? p.packet_sha256 ?? null,
-      readOnlyRecovery: p.readOnlyRecovery === true,
     };
   }
 
@@ -2572,15 +2559,6 @@ export class OpenAiClient {
       normalizedQuestions.length * DECISION_OUTPUT_TOKENS_PER_QUESTION,
     );
 
-    estimateReservationCents({
-      endpoint: '/v1/decisions',
-      model: 'gpt-6-luna',
-      serviceTier: tierInfo.reservationTier,
-      estimatedInputTokens: estInputTokens,
-      maxOutputTokens: estMaxOutputTokens,
-      allowAstraApi: false,
-    });
-    const reservedCents = 0;
 
     const ledger = this._requireBillableLedger(eff);
     const { apiKey, credentialFingerprintSha256 } = this._resolveApiKeyAndFingerprint(eff);
@@ -2598,7 +2576,6 @@ export class OpenAiClient {
       apiBaseUrl: eff.baseUrl,
       payloadSha256,
       packetSha256,
-      reservedCents,
       estimatedInputTokens: estInputTokens,
       maxOutputTokens: estMaxOutputTokens,
       maxWebSearchCalls: 0,
@@ -2825,10 +2802,49 @@ export class OpenAiClient {
     }
   }
 
+  async createEmbedding(request, policy = {}) {
+    const eff = this._resolveEffectivePolicy(policy);
+    const ledger = this._requireBillableLedger(eff);
+    if (request.model !== EMBEDDING_MODEL || typeof request.input !== 'string' || !request.input.trim() ||
+        request.encoding_format !== 'float' || !Number.isInteger(request.dimensions) || request.dimensions < 1 || request.dimensions > 1536) {
+      throw new OpenAiValidationError('Invalid embeddings request.');
+    }
+    const wire = { model: request.model, dimensions: request.dimensions, input: request.input, encoding_format: 'float' };
+    assertCleanOutgoingPayload(wire, 'embeddings_request');
+    const { apiKey, credentialFingerprintSha256 } = this._resolveApiKeyAndFingerprint(eff);
+    const body = JSON.stringify(wire);
+    const endpoint = '/v1/embeddings';
+    const signal = buildTimeoutSignal(eff.timeoutMs, eff.signal);
+    const attempt = ledger.reserveBillableRequest({ ...eff.selectionWork, logicalRequestId: eff.logicalRequestId,
+      accountScope: eff.accountScope, monthUtc: eff.monthUtc, allowTestClockOverride: eff.allowTestClockOverride,
+      endpoint, model: wire.model, origin: this.baseOrigin, apiBaseUrl: eff.baseUrl, storeMode: false,
+      credentialFingerprintSha256, isLiveTransport: eff.isLiveTransport, reservedCents: 0,
+      payloadSha256: computeRequestPayloadSha256(endpoint, body) });
+    const response = await this._postAdmittedOnce(eff, apiKey, attempt, body, signal);
+    try {
+      const { sanitizedBody: data, originalBodySha256 } = await this._readAdmittedPost(response, apiKey, attempt, eff);
+      const tokens = data?.usage?.prompt_tokens;
+      const knownUsage = Number.isSafeInteger(tokens) && tokens >= 0 && data?.model === wire.model;
+      // text-embedding-3-small costs $0.02 per million input tokens, rounded up to ledger microdollars.
+      const cost = knownUsage ? Number((BigInt(tokens) * 20_000n + 999_999n) / 1_000_000n) : null;
+      const evidence = { httpStatus: response.status, rawReceipt: data, originalBodySha256, usage: data?.usage };
+      if (isAmbiguousHttpStatus(response.status) || (response.ok && !knownUsage)) {
+        holdAmbiguousPost(ledger, attempt, { ...evidence, reason: 'Embedding charge needs reconciliation.' });
+      }
+      if (!response.ok) rejectPost(ledger, attempt, { ...evidence, usageCostMicros: cost, diagnosticReason: 'Embedding request rejected.' });
+      const vector = embeddingVector(data, wire);
+      ledger.recordTerminalOutcome(attempt.attempt_id, { ...evidence, status: 'completed', usageCostMicros: cost,
+        contentStatus: vector ? 'usable' : 'invalid', providerModel: data.model });
+      return vector;
+    } catch (error) {
+      this._handlePostDispatchUnexpectedError(error, ledger, attempt, apiKey, response.status);
+    }
+  }
+
   /**
    * POST /v1/responses — Defaults to `gpt-6.1-terra`, `reasoning: { effort: 'xhigh' }`,
    * `max_output_tokens: 24576`. Blocks Astra, forbids `stream`, enforces `web_search` `1..5` allowlist,
-   * and keeps `pending_recovery` when `deleteAfterPersist` is requested until `DELETE 200` + `GET 404` complete.
+   * and recovers uncertain charges by the stored response ID.
    */
   async createResponse(rawParams, policy = {}) {
     const eff = this._resolveEffectivePolicy(policy);
@@ -2848,7 +2864,6 @@ export class OpenAiClient {
       requestPacketSha,
     } = validateAndNormalizeResponsesBody(rawParams, {
       allowAstraApi: eff.allowAstraApi,
-      deleteAfterPersist: eff.deleteAfterPersist,
       background: eff.background,
       uncappedWebSearchReservationCalls: eff.uncappedWebSearchReservationCalls,
     });
@@ -2873,16 +2888,6 @@ export class OpenAiClient {
       ? Math.max(inferredInputTokens, eff.estimatedInputTokens)
       : inferredInputTokens;
 
-    estimateReservationCents({
-      endpoint: '/v1/responses',
-      model: wire.model,
-      serviceTier: tierInfo.reservationTier,
-      estimatedInputTokens: estInputTokens,
-      maxOutputTokens: wire.max_output_tokens,
-      maxWebSearchCalls,
-      allowAstraApi: eff.allowAstraApi,
-    });
-    const reservedCents = 0;
 
     const ledger = this._requireBillableLedger(eff);
     const { apiKey, credentialFingerprintSha256 } = this._resolveApiKeyAndFingerprint(eff);
@@ -2904,11 +2909,9 @@ export class OpenAiClient {
       backgroundMode,
       payloadSha256,
       packetSha256,
-      reservedCents,
       estimatedInputTokens: estInputTokens,
       maxOutputTokens: wire.max_output_tokens,
       maxWebSearchCalls,
-      cleanupRequired: eff.deleteAfterPersist,
       responseFormat: admittedResponseFormat,
       lockedLogicalIds: lockedLogicalRequestId ? [lockedLogicalRequestId] : null,
       credentialFingerprintSha256,
@@ -3133,9 +3136,6 @@ export class OpenAiClient {
     if (!cleanCustomId) {
       throw new OpenAiValidationError('recoverWorkflowBatchLine requires a nonempty customId.');
     }
-    const { apiKey, credentialFingerprintSha256 } = this._resolveApiKeyAndFingerprint(eff);
-    this._assertBoundAttemptConnection(row, eff, credentialFingerprintSha256);
-
     const manifest = row.batch_manifest ?? null;
     const lineSpec = manifest?.line_specs?.[cleanCustomId] ?? null;
     const buildEnvelopeFromLine = (entry) => {
@@ -3199,14 +3199,13 @@ export class OpenAiClient {
         lineModels: manifest?.line_models ?? null,
         lineSpecs: manifest?.line_specs ?? null,
         expectedEndpoint: manifest?.endpoint ?? '/v1/responses',
-        literalSecret: apiKey,
       });
       if (Object.hasOwn(parsedCached.by_custom_id, cleanCustomId)) {
         return buildEnvelopeFromLine(parsedCached.by_custom_id[cleanCustomId]);
       }
     }
 
-    if (!row.provider_response_id) {
+    if (policy.cacheOnly || !row.provider_response_id) {
       return {
         ok: false,
         usable: false,
@@ -3216,7 +3215,7 @@ export class OpenAiClient {
         logical_request_id: lineSpec?.workflow_context?.logical_request_id ?? row.logical_request_id,
         provider_response_id: null,
         batch_custom_id: cleanCustomId,
-        reason: 'missing_provider_response_id',
+        reason: row.provider_response_id ? 'batch_output_not_cached' : 'missing_provider_response_id',
       };
     }
 
@@ -3248,16 +3247,17 @@ export class OpenAiClient {
   replayWorkflowReceipt(attemptId, request, policy = {}) {
     const eff = this._resolveEffectivePolicy(policy);
     const row = this._requireBillableLedger(eff).getAttemptById(attemptId, { accountScope: eff.accountScope });
-    const { apiKey, credentialFingerprintSha256 } = this._resolveApiKeyAndFingerprint(eff);
-    this._assertBoundAttemptConnection(row, eff, credentialFingerprintSha256);
     if (row?.status !== 'completed' || !row.raw_receipt || sha256Hex(row.raw_receipt_json) !== row.raw_receipt_sha256) {
       throw new OpenAiValidationError('Completed workflow receipt is missing or its digest does not match.');
     }
     if (row.endpoint === '/v1/responses') {
       return { ...this._backgroundActiveEnvelope(row, null, true), usage_cost_micros: 0, reused_from_ledger: true };
     }
+    if (row.endpoint === '/v1/embeddings') {
+      return { vector: embeddingVector(row.raw_receipt, request), usage_cost_micros: 0, reused_from_ledger: true };
+    }
     const mapped = mapDecisionAnswers(row.raw_receipt, validateDecisionQuestions(request.questions), true,
-      text => scrubTextForReceipt(text, apiKey));
+      text => scrubTextForReceipt(text));
     if (mapped.mappingInvalidReason) throw new OpenAiValidationError(mapped.mappingInvalidReason);
     return {
       status: row.status, content_status: row.content_status, usable: row.content_status === 'usable',
@@ -3318,7 +3318,7 @@ export class OpenAiClient {
   async _settleBoundResponse(attempt, receipt, eff, apiKey) {
     const current = eff.ledger.getAttemptById(attempt.attempt_id);
     if (isSettledResponseAttempt(current)) return this._backgroundActiveEnvelope(current);
-    if (hasPersistedBackgroundTerminal(current)) return this._resumeBackgroundCleanup(current, eff, apiKey);
+    if (hasPersistedBackgroundTerminal(current)) return this._backgroundActiveEnvelope(current);
     try {
       return await this._settleResponsesPayload(current, receipt.response, {
         eff,
@@ -3337,27 +3337,10 @@ export class OpenAiClient {
       const refreshed = eff.ledger.getAttemptById(attempt.attempt_id);
       if (err?.code === 'INVALID_STATE_TRANSITION') {
         if (isSettledResponseAttempt(refreshed)) return this._backgroundActiveEnvelope(refreshed);
-        if (hasPersistedBackgroundTerminal(refreshed)) return this._resumeBackgroundCleanup(refreshed, eff, apiKey);
+        if (hasPersistedBackgroundTerminal(refreshed)) return this._backgroundActiveEnvelope(refreshed);
       }
       throw err;
     }
-  }
-
-  async _resumeBackgroundCleanup(attempt, eff, apiKey) {
-    if (eff.readOnlyRecovery || (attempt.background_delete_dispatched_at && !attempt.delete_ack_at)) {
-      return this._backgroundActiveEnvelope(attempt);
-    }
-    try {
-      await this.deleteResponse(attempt.provider_response_id, { ...eff, attemptId: attempt.attempt_id });
-    } catch (err) {
-      if (err?.code !== 'BACKGROUND_DELETE_OUTCOME_UNKNOWN') {
-        eff.ledger.updateCleanupStatus(attempt.attempt_id, {
-          cleanupStatus: 'delete_failed',
-          diagnosticReason: `Cleanup error after receipt persistence: ${scrubTextForReceipt(err?.message || 'delete_error', apiKey)}`,
-        });
-      }
-    }
-    return this._backgroundActiveEnvelope(eff.ledger.getAttemptById(attempt.attempt_id));
   }
 
   async _pollBoundBackgroundResponse(attempt, eff, apiKey, options, emitProgress, lastResponse = null) {
@@ -3389,7 +3372,7 @@ export class OpenAiClient {
           return envelope;
         }
         if (hasPersistedBackgroundTerminal(current)) {
-          const envelope = await this._resumeBackgroundCleanup(current, eff, apiKey);
+          const envelope = this._backgroundActiveEnvelope(current);
           await emitProgress(envelope.response_status, pollCount, envelope.raw_response);
           return envelope;
         }
@@ -3425,7 +3408,7 @@ export class OpenAiClient {
         return envelope;
       }
       if (hasPersistedBackgroundTerminal(current)) {
-        const envelope = await this._resumeBackgroundCleanup(current, eff, apiKey);
+        const envelope = this._backgroundActiveEnvelope(current);
         await emitProgress(envelope.response_status, pollCount, envelope.raw_response);
         return envelope;
       }
@@ -3614,7 +3597,7 @@ export class OpenAiClient {
     scrubbedRawSha256 = null,
   }) {
     const ledger = eff.ledger;
-    const cleanupRequired = Boolean(attempt.cleanup_required === true || eff.deleteAfterPersist === true);
+
     const expectedCanonical = canonicalModel ?? resolveModelPricing(requestedModel, { allowAstraApi: true, endpoint: '/v1/responses' }).canonicalModel;
 
     const rawIdCandidate = rawParsedBody && typeof rawParsedBody === 'object' ? rawParsedBody.id : sanitizedBody.id;
@@ -3673,11 +3656,6 @@ export class OpenAiClient {
         provisional_usage_cost_micros: provisional.micros,
         usage_cost_micros: null,
         reserved_cents: attempt.reserved_cents,
-        cleanup: {
-          requested: cleanupRequired,
-          status: cleanupRequired ? 'pending_cleanup' : 'not_requested',
-          verified_404: false,
-        },
         raw_response: sanitizedBody,
       };
     }
@@ -3702,11 +3680,6 @@ export class OpenAiClient {
       provisional_usage_cost_micros: provisional.micros,
       usage_cost_micros: null,
       reserved_cents: attempt.reserved_cents,
-      cleanup: {
-        requested: cleanupRequired,
-        status: cleanupRequired ? 'pending_cleanup' : 'not_requested',
-        verified_404: false,
-      },
       raw_response: sanitizedBody,
     });
 
@@ -3872,16 +3845,14 @@ export class OpenAiClient {
       }
     }
 
-    const wantCleanup = Boolean(cleanupRequired && !eff.readOnlyRecovery && desiredTerminalStatus !== 'pending_recovery');
-
     const hasEnrichedUsageForSettled =
       alreadyFinanciallySettled &&
       usageCostMicros !== null &&
       !attempt.confirmed_zero_charge &&
       (attempt.usage_cost_micros === null || usageCostMicros > attempt.usage_cost_micros);
 
-    // Persist sanitized raw receipt, original_body_sha256, & terminal usage BEFORE optional DELETE + 404 readback!
-    const persistedBeforeDelete = (alreadyFinanciallySettled && !hasEnrichedUsageForSettled)
+    // Settle the charge and its original provider receipt together.
+    const settled = (alreadyFinanciallySettled && !hasEnrichedUsageForSettled)
       ? ledger.getAttemptById(attempt.attempt_id)
       : ledger.recordTerminalOutcome(attempt.attempt_id, {
         status: alreadyFinanciallySettled ? attempt.status : desiredTerminalStatus,
@@ -3896,7 +3867,6 @@ export class OpenAiClient {
         providerResponseId: returnedId,
         providerModel: returnedModelStr ?? requestedModel,
         httpStatus,
-        cleanupStatus: cleanupRequired ? 'pending_cleanup' : 'not_requested',
         rawReceipt: sanitizedBody,
         originalBodySha256,
         rawBodyText: scrubbedRawText,
@@ -3904,65 +3874,7 @@ export class OpenAiClient {
         diagnosticReason: alreadyFinanciallySettled ? (attempt.diagnostic_reason ?? diagReason) : diagReason,
       });
 
-    let ledgerStatus = persistedBeforeDelete.status;
-    let cleanupSummary = {
-      requested: cleanupRequired,
-      status: persistedBeforeDelete.cleanup_status ?? (cleanupRequired ? 'pending_cleanup' : 'not_requested'),
-      verified_404: persistedBeforeDelete.cleanup_status === 'deleted_verified_404',
-    };
-
-    if (wantCleanup) {
-      const hasVerifiedOriginalBytes = ledger._hasVerifiedOriginalBytesForAttempt(persistedBeforeDelete);
-      if (
-        !persistedBeforeDelete.raw_receipt_json ||
-        !persistedBeforeDelete.raw_receipt_sha256 ||
-        !hasVerifiedOriginalBytes
-      ) {
-        ledger.updateCleanupStatus(attempt.attempt_id, {
-          cleanupStatus: 'delete_failed',
-          diagnosticReason: !hasVerifiedOriginalBytes
-            ? 'Blocked DELETE because full original raw payload bytes could not be persisted and verified locally.'
-            : 'Blocked DELETE because raw receipt persistence verification failed.',
-        });
-        cleanupSummary = { requested: true, status: 'delete_failed', verified_404: false };
-      } else {
-        try {
-          const delResult = await this.deleteResponse(returnedId, {
-            ledger: eff.ledger,
-            fetchImpl: eff.fetchImpl,
-            testMode: eff.testMode,
-            baseUrl: eff.baseUrl,
-            accountScope: eff.accountScope,
-            timeoutMs: eff.timeoutMs,
-            signal: eff.signal,
-            credentialFile: eff.credentialFile,
-            apiKeyEnvVar: eff.apiKeyEnvVar,
-            allowEnvKey: eff.allowEnvKey,
-            env: eff.env,
-            attemptId: attempt.attempt_id,
-            verify404Readback: true,
-          });
-          const postCleanupRow = ledger.getAttemptById(attempt.attempt_id);
-          ledgerStatus = postCleanupRow.status;
-          cleanupSummary = {
-            requested: true,
-            status: postCleanupRow.cleanup_status,
-            verified_404: Boolean(delResult.deleted && delResult.verified_404 && postCleanupRow.cleanup_status === 'deleted_verified_404'),
-          };
-        } catch (err) {
-          ledger.updateCleanupStatus(attempt.attempt_id, {
-            cleanupStatus: 'delete_failed',
-            diagnosticReason: `Cleanup error after receipt persistence: ${scrubTextForReceipt(err?.message || 'delete_error', apiKey)}`,
-          });
-          cleanupSummary = {
-            requested: true,
-            status: 'delete_failed',
-            verified_404: false,
-          };
-        }
-      }
-    }
-
+    const ledgerStatus = settled.status;
     const isUsable = ledgerStatus === 'completed' && finalContentStatus === 'usable';
     return {
       ok: isUsable,
@@ -3983,7 +3895,6 @@ export class OpenAiClient {
       usage: sanitizedBody.usage ?? null,
       usage_cost_micros: usageCostMicros,
       reserved_cents: attempt.reserved_cents,
-      cleanup: cleanupSummary,
       raw_response: sanitizedBody,
     };
   }
@@ -4130,142 +4041,6 @@ export class OpenAiClient {
   }
 
   /**
-   * DELETE /v1/responses/{responseId} followed by mandatory independent GET 404 readback verification.
-   * Atomically establishes durable cleanup obligation & fence BEFORE issuing DELETE (`P0-05`),
-   * verifies identical `origin` + `apiBaseUrl` + `credentialFingerprintSha256` (`P0-03`, `P0-18`),
-   * and requires verified original raw payload bytes (`P0-24`)!
-   */
-  async deleteResponse(responseId, policy = {}) {
-    const safeId = assertSafeResourceId(responseId, 'responseId');
-    const eff = this._resolveEffectivePolicy(policy);
-    if (eff.verify404Readback === false) {
-      throw new OpenAiPolicyError(
-        'deleteResponse forbids verify404Readback: false; independent GET 404 verification is mandatory.',
-        { code: 'UNVERIFIED_DELETE_FORBIDDEN' },
-      );
-    }
-    const requestSignal = buildTimeoutSignal(eff.timeoutMs, eff.signal);
-    const ledger = this._requireBillableLedger(eff);
-    if (!eff.attemptId) {
-      throw new OpenAiPolicyError(
-        'deleteResponse requires a bound policy.attemptId with persisted receipt and usage.',
-        { code: 'DELETE_BOUND_ATTEMPT_REQUIRED' },
-      );
-    }
-
-    const { apiKey, credentialFingerprintSha256 } = this._resolveApiKeyAndFingerprint(eff);
-
-    const cleanupClaim = ledger.beginBoundResponseCleanup(eff.attemptId, {
-      accountScope: eff.accountScope,
-      providerResponseId: safeId,
-      apiBaseUrl: eff.baseUrl,
-      origin: this.baseOrigin,
-      credentialFingerprintSha256,
-    });
-    if (cleanupClaim.alreadyCleanedUp) {
-      return {
-        response_id: safeId,
-        deleted: true,
-        already_deleted: true,
-        delete_http_status: 200,
-        readback_http_status: 404,
-        verified_404: true,
-      };
-    }
-    const boundAttempt = cleanupClaim.attempt;
-
-    if (cleanupClaim.readbackOnly) {
-      return this._verifyResponseCleanupReadback(safeId, boundAttempt, eff, boundAttempt.delete_ack_receipt?.http_status ?? 200);
-    }
-
-    const delRes = await sendOpenAiHttp(eff, apiKey, `/v1/responses/${encodeURIComponent(safeId)}`, {
-      method: 'DELETE',
-      signal: requestSignal,
-    });
-
-    const { okJson, sanitizedBody, rawBytes: delRawBytes } =
-      await this._readJsonResponseSafe(delRes, apiKey, eff);
-
-    if ((delRes.status >= 300 && delRes.status < 400) || (delRes.status >= 400 && delRes.status !== 404)) {
-      ledger.updateCleanupStatus(boundAttempt.attempt_id, {
-        cleanupStatus: 'delete_failed',
-        diagnosticReason: sanitizedBody?.error?.message ?? `DELETE /v1/responses/${safeId} failed with HTTP ${delRes.status}.`,
-      });
-      throw new OpenAiHttpError(
-        sanitizedBody?.error?.message ?? `DELETE /v1/responses/${safeId} failed with HTTP ${delRes.status}.`,
-        { httpStatus: delRes.status, attemptId: boundAttempt.attempt_id, logicalRequestId: boundAttempt.logical_request_id },
-      );
-    }
-
-    let deletedAck = false;
-    if (delRes.status === 200 && okJson && sanitizedBody?.deleted === true && sanitizedBody?.id === safeId) {
-      ledger.recordDeleteAcknowledged(boundAttempt.attempt_id, {
-        providerResponseId: safeId,
-        transportReceipt: {
-          method: 'DELETE',
-          httpStatus: delRes.status,
-          apiBaseUrl: eff.baseUrl,
-          credentialFingerprintSha256,
-          bodySha256: sha256Hex(delRawBytes ?? Buffer.alloc(0)),
-          observedAt: this._nowFn().toISOString(),
-          deletedConfirmed: true,
-        },
-      });
-      deletedAck = true;
-    } else if (delRes.status === 404 && Boolean(boundAttempt.delete_ack_at && boundAttempt.delete_ack_receipt_json)) {
-      deletedAck = true;
-    }
-
-    if (!deletedAck) {
-      ledger.updateCleanupStatus(boundAttempt.attempt_id, {
-        cleanupStatus: 'delete_failed',
-        diagnosticReason: delRes.status === 404
-          ? `Initial DELETE /v1/responses/${safeId} returned 404 without prior DELETE 200 acknowledgment.`
-          : `DELETE /v1/responses/${safeId} did not return verified { id: "${safeId}", deleted: true }.`,
-      });
-      return {
-        response_id: safeId,
-        deleted: false,
-        delete_http_status: delRes.status,
-        readback_http_status: null,
-        verified_404: false,
-      };
-    }
-
-    return this._verifyResponseCleanupReadback(safeId, boundAttempt, eff, delRes.status);
-  }
-
-  async _verifyResponseCleanupReadback(safeId, boundAttempt, eff, deleteHttpStatus) {
-    const ledger = eff.ledger;
-    const readback = await this.retrieveResponse(safeId, {
-      ...eff,
-      attemptId: boundAttempt.attempt_id,
-    });
-    const readbackHttpStatus = readback.http_status;
-    const verified404 = readback.http_status === 404 && readback.found === false;
-
-    if (verified404) {
-      ledger.recordCleanupVerified404(boundAttempt.attempt_id, {
-        providerResponseId: safeId,
-        transportReceipt: readback.transport_receipt,
-      });
-    } else {
-      ledger.updateCleanupStatus(boundAttempt.attempt_id, {
-        cleanupStatus: 'delete_failed',
-        diagnosticReason: `GET /v1/responses/${safeId} readback after DELETE returned HTTP ${readbackHttpStatus} instead of 404.`,
-      });
-    }
-
-    return {
-      response_id: safeId,
-      deleted: true,
-      delete_http_status: deleteHttpStatus,
-      readback_http_status: readbackHttpStatus,
-      verified_404: verified404,
-    };
-  }
-
-  /**
    * Recover an ambiguous `pending_recovery` / `in_progress` `/v1/responses` attempt.
    */
   async recoverPendingResponse(attemptIdOrLogicalId, policy = {}) {
@@ -4287,15 +4062,13 @@ export class OpenAiClient {
       );
     }
 
-    const unfinishedCleanup = existing.cleanup_required === true && existing.cleanup_status !== 'deleted_verified_404';
     const unconfirmedRejected =
       existing.status === 'rejected' &&
       existing.confirmed_zero_charge !== true &&
       existing.usage_cost_micros === null &&
       !(existing.posted_billed_cents > 0);
     if (
-      (existing.status === 'completed' || existing.status === 'failed_known' || (existing.status === 'rejected' && !unconfirmedRejected)) &&
-      !unfinishedCleanup
+      existing.status === 'completed' || existing.status === 'failed_known' || (existing.status === 'rejected' && !unconfirmedRejected)
     ) {
       return {
         recovered: true,
@@ -4310,7 +4083,7 @@ export class OpenAiClient {
     this._assertBoundAttemptConnection(existing, eff, credentialFingerprintSha256);
 
     if (hasPersistedBackgroundTerminal(existing)) {
-      const response = await this._resumeBackgroundCleanup(existing, eff, apiKey);
+      const response = this._backgroundActiveEnvelope(existing);
       const attempt = ledger.getAttemptById(existing.attempt_id);
       return {
         recovered: isSettledResponseAttempt(attempt),
@@ -4370,11 +4143,6 @@ export class OpenAiClient {
       };
     }
 
-    const effectiveRecoverPolicy = {
-      ...eff,
-      deleteAfterPersist: Boolean(existing.cleanup_required === true || eff.deleteAfterPersist === true),
-    };
-
     const persistedRespFormat = existing.response_format;
     const expectsJsonObject = Boolean(
       persistedRespFormat?.type === 'json_schema' || persistedRespFormat?.type === 'json_object',
@@ -4382,10 +4150,10 @@ export class OpenAiClient {
     const jsonSchema = persistedRespFormat?.type === 'json_schema' ? (persistedRespFormat.schema ?? null) : null;
 
     const settledEnvelope = existing.background_mode
-      ? await this._settleBoundResponse(existing, getRes, effectiveRecoverPolicy, apiKey)
+      ? await this._settleBoundResponse(existing, getRes, eff, apiKey)
       : await this._settleResponsesPayload(existing, getRes.response, {
         rawParsedBody: getRes.response,
-        eff: effectiveRecoverPolicy,
+        eff: eff,
         apiKey,
         requestedModel: existing.model,
         requestedServiceTier: existing.service_tier,
@@ -4414,26 +4182,6 @@ export class OpenAiClient {
 
   _recoverResponse404(existing, receipt, eff) {
     const ledger = eff.ledger;
-    if (
-      existing.raw_receipt_json !== null &&
-      (existing.usage_cost_micros !== null || existing.posted_billed_cents !== null || Boolean(existing.confirmed_zero_charge)) &&
-      Boolean(existing.delete_ack_at && existing.delete_ack_receipt_json) &&
-      ledger._hasVerifiedOriginalBytesForAttempt(existing) &&
-      (existing.cleanup_required === true || existing.cleanup_status === 'pending_cleanup' || existing.cleanup_status === 'delete_failed')
-    ) {
-      const settled = ledger.recordCleanupVerified404(existing.attempt_id, {
-        providerResponseId: existing.provider_response_id,
-        transportReceipt: receipt.transport_receipt,
-      });
-      return {
-        recovered: true,
-        status: settled.status,
-        reason: 'verified_404_after_persisted_receipt_and_delete_ack',
-        fenced: false,
-        attempt: settled,
-      };
-    }
-
     const priorReceipt = existing.raw_receipt_json !== null;
     if (!hasPersistedBackgroundTerminal(existing)) {
       try {
@@ -4444,7 +4192,7 @@ export class OpenAiClient {
           rawBodyText: receipt.scrubbed_raw_text,
           rawBodySha256: receipt.scrubbed_raw_sha256,
           reason: priorReceipt
-            ? 'GET /v1/responses/{id} returned 404 without a prior persisted DELETE 200 acknowledgment; retaining fence.'
+            ? 'GET returned 404 before the response charge could be settled.'
             : 'GET /v1/responses/{id} returned 404 without prior persisted terminal receipt/usage; never infer completion or zero cost from 404 alone.',
         });
       } catch (err) {
@@ -4459,7 +4207,7 @@ export class OpenAiClient {
     return {
       recovered: false,
       status: 'pending_recovery',
-      reason: priorReceipt ? 'response_404_without_delete_ack' : 'response_404_without_prior_terminal_receipt',
+      reason: priorReceipt ? 'response_404_unsettled_charge' : 'response_404_without_prior_terminal_receipt',
       fenced: true,
       attempt: ledger.getAttemptById(existing.attempt_id),
     };
@@ -5468,10 +5216,6 @@ export async function cancelResponse(attemptIdOrResponseId, policy = {}) {
 
 export async function retrieveResponse(responseId, policy = {}) {
   return new OpenAiClient(policy).retrieveResponse(responseId, policy);
-}
-
-export async function deleteResponse(responseId, policy = {}) {
-  return new OpenAiClient(policy).deleteResponse(responseId, policy);
 }
 
 export async function recoverPendingResponse(attemptIdOrLogicalId, policy = {}) {

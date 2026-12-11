@@ -10,6 +10,8 @@ import { attachCandidateEvidenceReview } from '../src/pipeline.mjs';
 import { freezeEvidenceReviewPacket, runCodexEvidenceReview } from '../src/openai/index.mjs';
 import { renderReport, safeHttpUrl } from '../src/report.mjs';
 import { attachSelectionPresentation } from '../src/selection-presentation.mjs';
+import { attachAssemblyLedger, buildRunLedger } from '../src/selection-ledger.mjs';
+import { openSelectionStore } from '../src/store.mjs';
 import { normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
 import { bindQuoteEvidence } from './helpers/selection-evidence.mjs';
 import {
@@ -1919,8 +1921,89 @@ test('only a cost rejection borrows its own card’s 30 percent goods-price targ
   const fold = html.match(/<details class="scratched-ledger">([\s\S]*?)<\/details>/)[1];
   assert.match(fold, /两厂报价均低于毛利底线，需把拿货价压到 ¥117\.48 才达标/);
   assert.match(fold, /缺少人民币汇率，达到 30% 毛利所需拿货价待核/);
-  assert.match(fold, /有已证实的权利冲突<\/li>/);
-  assert.equal(fold.match(/需把拿货价压到/g)?.length, 1);
+  assert.match(fold, /有已证实的权利冲突，需把拿货价压到 ¥123\.00 才达标/);
+  assert.equal(fold.match(/需把拿货价压到/g)?.length, 2);
+});
+
+test('the scratched ledger retains a signed or scenario-derived goods ceiling alongside other failed conditions', t => {
+  const store = openSelectionStore();
+  t.after(() => store.close());
+  const batch = structuredClone(fixture);
+  batch.candidates = [batch.candidates[0]];
+  const [card] = batch.candidates;
+  const lowPrice = structuredClone(card.economics.scenarios[0]);
+  lowPrice.id = lowPrice.cost_ledger.id = 'low-price';
+  lowPrice.cost_ledger.price_usd = 35;
+  card.economics.scenarios.push(lowPrice);
+  for (const scenario of card.economics.scenarios) {
+    scenario.cost_ledger.lines.find(line => line.id === 'procurement').amount_usd += 12;
+    scenario.cost_ledger.source_inputs = { ...scenario.cost_ledger.source_inputs, fx_cny_per_usd: 7.2 };
+  }
+  card.judgments.specific_design_rights.anchor = 0;
+  const result = scoreBatch(batch, profile);
+  const [score] = result.candidates;
+  const failed = score.screening.conditions.filter(c => c.status === 'fail').map(c => c.id);
+  assert.ok(failed.includes('margin') && failed.includes('specific_form_rights'));
+  attachAssemblyLedger(result, { batch, store });
+  const [scratched] = result.selection_ledger.scratched;
+  assert.equal(scratched.target_goods_cny_for_30pct, 97.86);
+  assert.deepEqual(scratched.target_goods_cny_range_for_30pct, [97.86, 117.48]);
+  const passesAt = goodsCny => {
+    const negotiated = structuredClone(batch);
+    for (const { cost_ledger } of negotiated.candidates[0].economics.scenarios) {
+      cost_ledger.lines.find(line => line.id === 'procurement').amount_usd = goodsCny / cost_ledger.source_inputs.fx_cny_per_usd;
+    }
+    return scoreBatch(negotiated, profile).candidates[0].diagnostics.economics.scenarios.every(s => s.margin_eligible);
+  };
+  assert.equal(passesAt(scratched.target_goods_cny_for_30pct), true);
+  assert.equal(passesAt(scratched.target_goods_cny_for_30pct + 0.01), false);
+  const rendered = renderReport(result, batch);
+  assert.equal(rendered.split('¥97.86–¥117.48').length - 1, 2, 'the card and the rejection ledger show the same range');
+  const run = gate => buildRunLedger({ store, waves: () => [] }, [{ score, form: { form_id: card.id }, gate }], 1);
+  assert.equal(run({ target_goods_cny_for_30pct: 117.48 }).scratched[0].target_goods_cny_for_30pct, 97.86);
+  score.diagnostics.economics.scenarios = [];
+  for (const cap of [84.5, 0, -3.75]) {
+    const ledger = run({ target_goods_cny_for_30pct: cap });
+    assert.equal(ledger.scratched[0].target_goods_cny_for_30pct, cap);
+    assert.deepEqual(ledger.scratched[0].target_goods_cny_range_for_30pct, [cap, cap]);
+    const html = renderReport({ ...result, selection_ledger: ledger }, batch);
+    assert.ok(html.match(/<details class="scratched-ledger">[\s\S]*?<\/details>/)[0].includes(cap.toFixed(2)));
+  }
+});
+
+test('cards distinguish category average sales from a family median and label functional reference pricing', () => {
+  const batch = structuredClone(fixture);
+  const [candidate] = batch.candidates;
+  batch.candidates = [candidate];
+  const ref = candidate.newcomer_cohort.market_reference;
+  candidate.newcomer_cohort.scope = 'matched_spec_search_peers';
+  ref.scope = 'category_report_all_ages';
+  ref.sample_count = 100;
+  ref.benchmark = { ...ref.families[0].units_30d, value: 27 };
+  ref.families = [];
+  candidate.screening.reference_price_usd.flexible_comparable_pricing = true;
+  const score = scoreBatch(batch, profile);
+  const newcomer = score.candidates[0].diagnostics.newcomers.members[0];
+  newcomer.review_anomaly_advisory = '已列入观察，暂未发现旧评合并';
+  const html = renderReport(score, batch);
+  assert.ok(html.includes('已列入观察，暂未发现旧评合并'));
+  assert.ok(html.includes('类目月报每款平均销量'));
+  assert.ok(html.includes('类目均值 T = 27'));
+  assert.ok(html.includes('微升级款·参考同功能款定价'));
+  assert.ok(!html.includes('销量中位数 T = 27'));
+});
+
+test('an archived Q&A count is silent on a card that still discloses missing SKU reviews', () => {
+  const batch = structuredClone(fixture);
+  const [card] = batch.candidates;
+  card.return_cause_diagnosis = { contract: 'ReturnCauseDiagnosis', form_id: card.id, evidence_status: 'insufficient_evidence',
+    missing_evidence_flags: ['missing_qa_body_text', 'missing_sku_matched_review_text'],
+    missing_evidence_notes_zh: ['缺可核 Q&A 正文', '缺可核同变体原文', '缺少锁扣照片'],
+    summary_zh: '已有买家反馈手柄晃动', causes: [] };
+  const html = renderReport(scoreBatch(batch, profile), batch);
+  assert.ok(html.includes('缺可核同变体原文'));
+  assert.ok(html.includes('缺少锁扣照片') && html.includes('已有买家反馈手柄晃动'));
+  assert.ok(!html.includes('缺可核 Q&amp;A 正文') && !html.includes('missing_qa_body_text'));
 });
 
 test('the packaging pool shows current and historical rescues without also scratching the current specification', () => {

@@ -1,4 +1,4 @@
-import { sameRevision } from './selection-ledger.mjs';
+import { sameRevision, scratchRecord } from './selection-ledger.mjs';
 export { packagingRescues } from './selection-ledger.mjs';
 import { sanitizeDiagnosticText } from './contracts.mjs';
 import { nonemptyStr } from './utils/objects.mjs';
@@ -190,7 +190,16 @@ export function renderSpecPair(presentation, imagePool, imageUri, cardId) {
   return '<section class="spec-pair" aria-label="同规格图片核对">' + figures.join('') + '</section>';
 }
 
-export function renderHoldingLedger(result, snapshots, packaging, { escape, reasonText, rangeText }) {
+export function goodsTargetText([low, high]) {
+  const floor = '¥' + low.toFixed(2);
+  const range = low === high ? floor : floor + '–¥' + high.toFixed(2);
+  if (high < 0) return '30% 毛利对应拿货价上限 ' + range + '，即使货价为零也未达标';
+  if (low === high) return '需把拿货价压到 ' + floor + ' 才达标';
+  if (low < 0) return '各售价情景的拿货价上限 ' + range + '，部分情景即使货价为零也未达标';
+  return '各售价情景的拿货价上限 ' + range + '，整张卡达标需把拿货价压到 ' + floor + ' 或更低';
+}
+
+export function renderHoldingLedger(result, snapshots, packaging, { escape, reasonText }) {
   const cards = result.candidates ?? [];
   const crossing = cards.flatMap((card, i) => card.effective_disposition === 'crossing_30pct_interval'
     ? ['<li><a href="#candidate-' + (i + 1) + '">' + escape(card.label ?? card.candidate_id) + '</a></li>'] : []);
@@ -199,17 +208,7 @@ export function renderHoldingLedger(result, snapshots, packaging, { escape, reas
   const scratched = runLedger ?? cards.flatMap(card => {
     if (!['excluded', 'deferred'].includes(card.queue) &&
         !['hard_excluded', 'deferred'].includes(card.effective_disposition)) return [];
-    const primary = card.operating_periods?.find(p => p.id === card.qualification?.display_period_id) ?? card;
-    const failed = primary.screening?.conditions?.filter(c => ['fail', 'defer'].includes(c.status)) ?? [];
-    const steps = {
-      strong_date_dependency: '发现初筛', reference_price: '同款价格核验', margin: '1688 核价',
-      specific_form_rights: '权利预查', public_compliance_or_category_ban: '合规核验',
-    };
-    return [{
-      form_id: card.candidate_id, label: card.label ?? card.candidate_id, step: steps[failed[0]?.id] ?? '筛查',
-      reason: failed.map(check => reasonText(check.reason)).join('，'),
-      target_goods_cny_for_30pct: primary.diagnostics?.economics?.target_goods_cny_for_30pct,
-    }];
+    return [scratchRecord({ score: card, form: { form_id: card.candidate_id } })];
   });
   const rescued = new Map(packaging.map(item => [item.form_id, item]));
   const rows = scratched.filter(row => {
@@ -217,12 +216,18 @@ export function renderHoldingLedger(result, snapshots, packaging, { escape, reas
     return !rescued.has(key) || !sameRevision(row, rescued.get(key));
   }).map(row => {
     const snapshot = snapshotById.get(row.form_id);
-    const costOnly = snapshot?.marginOnlyRejection ?? row.margin_interval_verdict === 'all_below_30pct';
+    const marginFailed = row.margin_failed ?? snapshot?.marginFailed ??
+      (row.margin_interval_verdict === 'all_below_30pct' || Number.isFinite(row.target_goods_cny_for_30pct));
     let target = '';
-    if (costOnly) {
-      const amount = Number.isFinite(row.target_goods_cny_for_30pct) ? row.target_goods_cny_for_30pct.toFixed(2) :
-        (snapshot?.targetGoodsCnyAt30Pct ? rangeText(snapshot.targetGoodsCnyAt30Pct) : null);
-      target = amount ? '，需把拿货价压到 ¥' + amount + ' 才达标' : '，达到 30% 毛利所需拿货价待核';
+    if (marginFailed) {
+      const cap = row.target_goods_cny_for_30pct;
+      const snapshotRange = snapshot?.targetGoodsCnyAt30Pct;
+      // Older ledger rows may carry only the most favorable scenario's ceiling.
+      let caps = snapshotRange;
+      if (Object.hasOwn(row, 'target_goods_cny_range_for_30pct')) caps = row.target_goods_cny_range_for_30pct;
+      else if (Number.isFinite(cap) && snapshotRange?.[0] === snapshotRange?.[1]) caps = [cap, cap];
+      const known = Array.isArray(caps) && caps.length === 2 && caps.every(Number.isFinite);
+      target = '，' + (known ? goodsTargetText(caps) : '达到 30% 毛利所需拿货价待核');
     }
     const reasons = Array.isArray(row.reasons) ? row.reasons.map(reasonText) : [];
     return '<li><strong>' + escape(row.label) + '</strong> · ' + escape(row.step) + ' · ' +

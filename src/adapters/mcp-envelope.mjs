@@ -245,6 +245,12 @@ export function unwrapMcpEnvelope(rawPayload) {
     }
     if (Array.isArray(rawPayload)) return null;
   }
+  const structured = rawPayload.structuredContent;
+  const demandReport = structured?.dataStatus === 'NO_DATA' ||
+    (structured?.dataStatus === 'OK' && ('ratioComparison' in structured || 'nodePath' in structured));
+  if (demandReport || (Array.isArray(structured?.items) && structured.page)) {
+    return attachNoDataSentinel(structured, outerNoData);
+  }
   return attachNoDataSentinel(bindRestrictionsScope(rawPayload), outerNoData);
 }
 
@@ -253,6 +259,20 @@ export function isFailedUnwrappedBody(unwrapped) {
   if (Array.isArray(unwrapped)) return unwrapped.length === 0;
   if (hasEnvelopeFailureMarkers(unwrapped)) return true;
   return false;
+}
+
+// Some providers report page counts rather than a cursor. An absent marker leaves a partial catalog.
+export function receiptPagination(raw) {
+  const body = unwrapMcpEnvelope(raw);
+  const page = body?.data?.page ?? body?.page ?? body;
+  if (!page || isFailedOrEmptyRawReceipt(raw)) return null;
+  if (page.hasMore === true || page.nextCursor || page.truncated === true) return false;
+  const terminal = terminalReceiptPage(raw);
+  if (terminal === true) return true;
+  const current = Number(page.pageNum ?? page.pageNumber ?? page.currentPage);
+  const total = Number(page.totalPages ?? page.pages);
+  if (current > 0 && total >= current) return current === total;
+  return null;
 }
 
 export function terminalReceiptPage(raw) {

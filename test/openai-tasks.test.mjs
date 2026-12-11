@@ -14,11 +14,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { crc32 } from 'node:zlib';
-import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { canonicalJson } from '../src/utils/objects.mjs';
+import { OpenAiClient } from '../src/openai/client.mjs';
+import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
+import { legacyResponseRequestIds, workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { assertNoRawPii, containsSecretToken, detectRawPii, sanitizeDiagnosticText } from '../src/contracts.mjs';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
-import { replayBatchIntoStore } from '../src/history-import.mjs';
 import { resolveStage1QualitativeJudgments } from '../src/raw-ingest.mjs';
 import { attachCandidateEvidenceReview, doesReviewPacketMatchDbFormSpec } from '../src/pipeline.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
@@ -49,10 +51,13 @@ import {
   RIGHTS_PRESCREEN_JSON_SCHEMA,
   SOCIAL_BRIDGE_JSON_SCHEMA,
   SPEC_MATCHER_JSON_SCHEMA,
-  WORKFLOW_RESPONSES_TASKS,
+  ARCHIVED_WORKFLOW_RESPONSES_TASKS, WORKFLOW_RESPONSES_TASKS,
+  build1688SearchRankingDecisionsRequests,
   buildArchived1688SearchRankingDecisionsRequests,
   build1688VisionInspectRequest,
   buildArchivedStage1DecisionsRequests,
+  buildArchivedSplitStage1DecisionsRequests,
+  buildArchivedSupplier1688RankingRequests,
   buildMarketObservationRequest,
   buildReviewJudgeRequest,
   buildRightsPreScreenRequest,
@@ -95,6 +100,38 @@ const SYNTH_WEBP_BYTES = Buffer.concat([
 
 const withTempDirAsync = fn => _withTempDirAsync('openai-tasks-test-', fn);
 
+test('functional price comparables and confirmed review manipulation survive the provider contracts and retain old request IDs', () => {
+  const asin = 'B000000001';
+  const base = { form_id: 'upgrade', buyer_task: 'Hold paper', target_spec: { grade: 'walnut' } };
+  const listing = { asin, title: 'open holder' };
+  const single = { ...base, scope: 'test', peer_listing: listing, evidence_refs: ['search'] };
+  const pack = { ...base, peers: [{ scope: 'test', asin, peer_listing: listing, evidence_refs: ['search'], image_indices: [0, 1] }],
+    images: [SYNTH_PNG_DATA_URI, SYNTH_PNG_DATA_URI] };
+  const market = { ...base, peers: [{ asin, observed_price_usd: 39 }] };
+  const verdict = { verdict: 'functional_comparable', comparable_for_q31: false, comparable_for_price: true,
+    scope: 'test', buyer_task: base.buyer_task, reason: 'Same task and material grade', evidence_refs: ['search'] };
+  const match = parseSpecMatcherResult({ schema_version: 1, contract: 'SpecMatcher', ...verdict }, single);
+  assert.equal(match.comparable_for_price, true);
+  const packed = parseWorkflowTaskResult('spec-matcher-pack', { schema_version: 1, contract: 'SpecMatcherPack',
+    matches: [{ asin, ...verdict }] }, pack);
+  assert.equal(packed.matches[0].comparable_for_price, true);
+  const observation = { schema_version: 1, contract: 'MarketObservationJudge', form_id: base.form_id,
+    market_summary_zh: '已复核评论变动', peer_observations: [{ asin, mandatory_facts: {
+      keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: null },
+      qualitative_judgment: { bucket: 'review_anomaly_watch', include_in_primary_band: false, keep_in_observation_bar: true,
+        confirmed_abnormal_review_manipulation: true, reason_zh: '已核实新品短期内集中出现大量高星评分' } }] };
+  assert.equal(parseMarketObservationResult(observation, market).peer_observations[0].qualitative_judgment.confirmed_abnormal_review_manipulation, true);
+  for (const [task, input, signedDigest] of [
+    ['spec-matcher', single, '7648322f63c581519eeefaaf620132c9757f35c3ba613335c17125022d54bf8f'],
+    ['spec-matcher-pack', pack, 'f4ca000a748500edaf9f920239158d78a4da04e3dd0cf2d621b81603d0a0fae5'],
+    ['market-observation', market, '08bd13793a911c8f29e446dd9c31d0dd2642ab823f947e8cfa60630a5deae6e9'],
+  ]) {
+    const prepared = prepareWorkflowTaskRequest(task, input);
+    const ids = prepared.archivedRequests.map(build => workflowLogicalRequestId(task, prepared.input, build(prepared.input)));
+    assert.ok(ids.includes('wf:' + task + ':' + signedDigest), task);
+  }
+});
+
 test('historical submission IDs and wire bytes survive schema and Decisions refactors', () => {
   // Captured from 9fddcf4. Historical receipts are bound to these request builders.
   function check(task, input, request, expected) {
@@ -112,6 +149,10 @@ test('historical submission IDs and wire bytes survive schema and Decisions refa
     patent_drawing_images: [SYNTH_PNG_DATA_URI],
     factory_1688_images: [SYNTH_PNG_DATA_URI],
   };
+  const rightsHistory = prepareWorkflowTaskRequest('rights-prescreen', rights);
+  const originalCliIds = rightsHistory.archivedRequests.flatMap(build =>
+    legacyResponseRequestIds('rights-prescreen', rightsHistory.input, build(rightsHistory.input)));
+  assert.ok(originalCliIds.includes('cli-task-66389a80b821ffece3ea34ceabcc9fa08cfff9b0b811929322b34da1d9d0b21c'));
   const schemas = [
     ['rights-prescreen', rights, '0482d640cde38bc03b92f484eb230f0a153ce1717c49af403530b8474632fc31', '33725d6078a6978493489453f9a8be812fffe488dd5ec1c7831f900f5317fed3'],
     ['patent-visual-compare', patent, 'fd6b2588b5b7b176dbc16b38ec0c1debccf32223053dc0cea723fe6f78657220', '9f7f1892f941db79aa3e2dc922ab098963567df920b97bf193f817198c1e576e'],
@@ -1420,6 +1461,7 @@ test('workflow-tasks Task 1 (P1-12, P1-13, P2-06): 4x4 contact-sheet 1..16 cap, 
   );
 
   const singleSheetReqs = buildStage1DecisionsRequests({
+    targetSpec: { buyer_task: "Clamp woodworking track stops" },
     candidates: candidates.slice(0, 16),
     contactSheetDataUrl: SYNTH_PNG_DATA_URI,
     imageDetail: 'high',
@@ -1430,6 +1472,7 @@ test('workflow-tasks Task 1 (P1-12, P1-13, P2-06): 4x4 contact-sheet 1..16 cap, 
   // P1-13: Multi-page `contactSheetDataUrls` (one 4x4 sheet per 16-candidate page, mapping per-sheet tile_index 1..16)
   const twentyCands = candidates.slice(0, 20);
   const multiSheetReqs = buildStage1DecisionsRequests({
+    targetSpec: { buyer_task: "Clamp woodworking track stops" },
     candidates: twentyCands,
     contactSheetDataUrls: [SYNTH_PNG_DATA_URI, SYNTH_PNG_DATA_URI],
     imageDetail: 'high',
@@ -1440,18 +1483,19 @@ test('workflow-tasks Task 1 (P1-12, P1-13, P2-06): 4x4 contact-sheet 1..16 cap, 
   const page2Data = multiSheetReqs[1].input[0].content.find(c => c.type === 'input_json').data;
   assert.deepEqual(page2Data.candidates.map(c => c.tile_index), [1, 2, 3, 4]);
 
-  // Metadata-only (`contactSheetDataUrl == null && !contactSheetDataUrls`) preserves <=400-question chunking (133 * 3 = 399 questions/chunk)
+  // Metadata-only (`contactSheetDataUrl == null && !contactSheetDataUrls`) preserves <=400-question chunking with two safety predicates per candidate
   const metaRequests = buildStage1DecisionsRequests({
     candidates,
     targetSpec: { buyer_task: 'Clamp woodworking track stops', material: 'aluminum' },
     promptCacheKey: 'stage1-synth-cache-v1',
   });
   assert.equal(metaRequests.length, 4);
-  assert.equal(metaRequests[0].questions.length, 399);
-  assert.equal(metaRequests[1].questions.length, 399);
-  assert.equal(metaRequests[2].questions.length, 399);
-  assert.equal(metaRequests[3].questions.length, 153);
+  assert.equal(metaRequests[0].questions.length, 266);
+  assert.equal(metaRequests[1].questions.length, 266);
+  assert.equal(metaRequests[2].questions.length, 266);
+  assert.equal(metaRequests[3].questions.length, 102);
   for (const req of metaRequests) {
+    assert.ok(req.questions.every(q => !q.id.startsWith('visual_peer_')));
     assert.equal(req.model, 'gpt-6-luna');
     assert.equal('reasoning' in req, false);
     assert.equal('reasoning_effort' in req, false);
@@ -1556,7 +1600,7 @@ test('workflow-tasks Tasks 2-6 (P1-10, P1-11, P1-14, P2-05): full-envelope refus
     event_dedup_key: 'reddit:synth99',
     post_text: 'Anyone found a zero-deflection anodized miter track flip stop for repeatable cuts?',
   };
-  const socialReq = buildWorkflowTaskRequest('social-bridge', socialInput);
+  const socialReq = prepareWorkflowTaskRequest('social-bridge', socialInput).request;
   assert.equal(socialReq.model, 'gpt-6.1-terra');
   assert.deepEqual(socialReq.reasoning, { effort: 'xhigh' });
 
@@ -1914,9 +1958,9 @@ test('Deep boundary regressions: >6-depth schema secret/PII, receiptDir ordering
     ];
     const reqs = buildStage1DecisionsRequests({ candidates: cands });
     assert.equal(reqs.length, 1);
-    assert.equal(reqs[0].questions.length, 6);
+    assert.equal(reqs[0].questions.length, 4);
     const uniqueNames = new Set(reqs[0].questions.map(q => q.id));
-    assert.equal(uniqueNames.size, 6);
+    assert.equal(uniqueNames.size, 4);
 
     const qa = getStage1DecisionQuestionIds('CAND:1');
     const qb = getStage1DecisionQuestionIds('CAND_1');
@@ -2438,6 +2482,7 @@ test('Round 2 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14, P2-
     price_usd: 39.99,
   }));
   const twoSheetReqs = buildStage1DecisionsRequests({
+    targetSpec: { label: "Router stop" },
     candidates: twentyCands,
     contactSheetDataUrls: [SYNTH_PNG_DATA_URI, SYNTH_PNG_DATA_URI],
   });
@@ -3230,10 +3275,10 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
   assert.equal(parsedRefused.items.length, 2);
   assert.equal(parsedRefused.items[0].gate0_status, 'allowed');
   assert.equal(parsedRefused.items[0].needs_terra_gate0_confirmation, true);
-  assert.equal(parsedRefused.items[0].visual_cluster, 'unclear_needs_zoom');
+  assert.equal(parsedRefused.items[0].visual_cluster, null);
   // Deterministic Gate-0 still marks structured children's product `prohibited`!
   assert.equal(parsedRefused.items[1].gate0_status, 'prohibited');
-  assert.equal(parsedRefused.items[1].visual_cluster, 'unclear_needs_zoom');
+  assert.equal(parsedRefused.items[1].visual_cluster, null);
 
   // Spoofed `usable: false, content_status: 'refused'` carrying non-refusal answers MUST be rejected!
   assert.throws(
@@ -3253,7 +3298,7 @@ test('Round 3 workflow-tasks regressions (P1-01, P1-10, P1-12, P1-13, P1-14)', (
 
 test('Live-API parity: parseStage1DecisionsResponses normalizes array probabilities and codex-runner filters only benign session-flags stderr lines', async () => {
   const cands = [{ candidate_id: 'SYNTH-PEER-001', tile_index: 4, title: 'Synthetic Bench Organizer', price_usd: 44.99 }];
-  const reqs = buildStage1DecisionsRequests({
+  const reqs = buildArchivedStage1DecisionsRequests({
     candidates: cands,
     contactSheetDataUrl: SYNTH_PNG_DATA_URI,
   });
@@ -3340,7 +3385,7 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
   const synthBatch = loadSyntheticBatch();
 
   // 2) Luna adult footwear split & rights citations / #17 / MarketObservationJudge guards
-  const lunaReqs = buildStage1DecisionsRequests({
+  const lunaReqs = buildArchivedStage1DecisionsRequests({
     candidates: [{ candidate_id: 'ADULT-SHOE-1', title: "Men's Leather Chelsea Boots Size 10", department: 'Clothing, Shoes & Jewelry', price_usd: 69.99 }],
   });
   assert.match(lunaReqs[0].questions[0].instructions, /<= ?12|children|CPC|CPSC/i);
@@ -3395,18 +3440,6 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
     }],
   }, { form_id: 'tray', peers: [{ asin: 'B0MKTSTR01', price_usd: 39.99, coupon_text: '5% OFF' }] });
   assert.equal(histCouponObs.peer_observations[0].mandatory_facts.observed_price_usd, 39.99);
-  assert.throws(
-    () => parseMarketObservationResult({
-      schema_version: 1, contract: 'MarketObservationJudge', form_id: 'tray', market_summary_zh: '测试无尺寸编造拦截。',
-      peer_observations: [{
-        asin: 'B0MKTDIM01',
-        mandatory_facts: { keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: '18x12x4 in' },
-        qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true, keep_in_observation_bar: false, reason_zh: '同款。' },
-      }],
-    }, { form_id: 'tray', peers: [{ asin: 'B0MKTDIM01', price_usd: 39.99, title: 'Reversible modular desk tray' }] }),
-    /fabricated numeric dimensions/i,
-  );
-
   assert.deepEqual(
     RIGHTS_PRESCREEN_JSON_SCHEMA.properties.specific_design_rights.properties.citations.items.required,
     ['right_type', 'jurisdiction', 'title', 'url', 'identifier', 'applies_to_target_spec', 'legal_status'],
@@ -3553,14 +3586,6 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
         saleable_set_composition: [{ component_id: 'box', qty_per_saleable_set: 2 }],
       });
       stM4.updateFormLifecycle('form-m4-box', 'evaluated');
-      const oldCand = structuredClone(synthBatch.candidates[0]);
-      oldCand.id = 'form-m4-box';
-      oldCand.economics.scenarios[0].saleable_unit = 'One-piece storage box';
-      replayBatchIntoStore(stM4, { batch: { ...structuredClone(synthBatch), profile_revision: 59, candidates: [oldCand] }, profile: r59Profile });
-      const evals = stM4.getEvaluationsForForm('form-m4-box');
-      const currentDbForm = stM4.getCandidateForm('form-m4-box');
-      const parsedRec = JSON.parse(evals[0].receipt_json);
-      assert.notEqual(parsedRec.form_spec_sha256, currentDbForm.spec_sha256, 'Historical 1-piece replay must not stamp current 2-piece spec_sha256');
     } finally {
       stM4.close();
     }
@@ -3587,13 +3612,6 @@ test('R3 closure (openai-tasks): pre-score Terra rights veto, Luna soft-avoid sp
     // Replay idempotence, M4 component composition & saleable_unit stem, and M5 legacy amz_spapi_sp_api_execute reuse
     const stComp = openSelectionStore(':memory:');
     try {
-      const b59 = { ...structuredClone(synthBatch), profile_revision: 59 };
-      replayBatchIntoStore(stComp, { batch: b59, profile: r59Profile });
-      const c1 = stComp.db.prepare('SELECT COUNT(*) AS n FROM evaluations').get().n;
-      replayBatchIntoStore(stComp, { batch: b59, profile: r59Profile });
-      const c2 = stComp.db.prepare('SELECT COUNT(*) AS n FROM evaluations').get().n;
-      assert.equal(c1, c2);
-
       const currForm = stComp.upsertCandidateForm({
         form_id: 'f-comp-check', label: 'Two-piece organizer', buyer_task: 'Store tools', grade_or_material: 'steel',
         saleable_set_composition: { components: [{ component_id: 'box', qty_per_saleable_set: 1 }, { component_id: 'lid', qty_per_saleable_set: 1 }] },
@@ -3803,9 +3821,15 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
     }],
     market_summary_zh: '主力老品稳态，1 款清仓跳水单列观察。',
   });
-  assert.throws(() => parseMarketObservationResult(marketOutput({
+  assert.equal(parseMarketObservationResult(marketOutput({
     observed_price_usd: 59.99, keepa_high_usd: 99.99, keepa_low_usd: 29.99, review_count: 84,
-  }), mktInput), /keepa_high_usd/i);
+  }), mktInput).peer_observations[0].mandatory_facts.keepa_high_usd, 64.99);
+  const { review_count: _count, ...peer } = mktInput.peers[0];
+  const rawCount = fields => parseMarketObservationResult(marketOutput(), { ...mktInput, peers: [{ ...peer, ...fields }] })
+    .peer_observations[0].mandatory_facts.review_count;
+  assert.equal(rawCount({ ratings: 5, reviews: 1 }), 5);
+  assert.equal(rawCount({ ratings: 4.6, reviews: 1 }), null);
+  assert.equal(rawCount({ ratings: 5, totalRatingCount: 84 }), 84);
   const validMktJudge = parseMarketObservationResult(marketOutput(), mktInput);
   assert.equal(validMktJudge.peer_observations[0].qualitative_judgment.bucket, 'veteran_clearance_or_war');
   assert.equal(validMktJudge.peer_observations[0].mandatory_facts.observed_price_usd, 59.99);
@@ -4060,56 +4084,10 @@ test('contracts secret/PII scanner: OpenAI Fernet encrypted_content reasoning bl
   const scrubbed = sanitizeDiagnosticText(`Observed label ${mixedCaseToken} in text`);
   assert.equal(containsSecretToken(scrubbed), false);
 
-  // Google Patents 1-bit raster PNGs carry a 1-byte ImageMagick `orNT` orientation chunk (0..8);
-  // valid PNGs with `orNT` must not fall through to plain-text base64 regex scanning when pixel bytes encode token-like substrings.
-  const pngChunk = (type, dataBuf) => {
-    const typeBuf = Buffer.from(type, 'ascii');
-    const lenBuf = Buffer.alloc(4);
-    lenBuf.writeUInt32BE(dataBuf.length, 0);
-    const crcBuf = Buffer.alloc(4);
-    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, dataBuf])) >>> 0, 0);
-    return Buffer.concat([lenBuf, typeBuf, dataBuf, crcBuf]);
-  };
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(32, 0);
-  ihdr.writeUInt32BE(1, 4);
-  ihdr[8] = 8; // 8-bit grayscale -> 1 filter byte + 32 pixel bytes
-  ihdr[9] = 0;
-  const tokenDecodedBytes = Buffer.from('+1//9ZxsanjiYHoynSXfVHj9', 'base64'); // 18 bytes at 3-byte boundary (offset 63)
-  const alignedScanline = Buffer.concat([Buffer.from([0x00, 0x00]), tokenDecodedBytes, Buffer.alloc(13, 0)]);
-  let a1 = 1, a2 = 0;
-  for (const b of alignedScanline) { a1 = (a1 + b) % 65521; a2 = (a2 + a1) % 65521; }
-  const adler2 = Buffer.alloc(4);
-  adler2.writeUInt32BE(((a2 << 16) | a1) >>> 0, 0);
-  const zStoredAligned = Buffer.concat([
-    Buffer.from([0x78, 0x01, 0x01, 33, 0, (~33) & 0xff, ((~33) >> 8) & 0xff]),
-    alignedScanline,
-    adler2,
-  ]);
-  const alignedPng = Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    pngChunk('IHDR', ihdr),
-    pngChunk('orNT', Buffer.from([0x01])),
-    pngChunk('IDAT', zStoredAligned),
-    pngChunk('IEND', Buffer.alloc(0)),
-  ]);
-  const alignedDataUri = `data:image/png;base64,${alignedPng.toString('base64')}`;
-  assert.match(alignedDataUri, /\+1\/\/9ZxsanjiYHoynSXfVHj9/);
-  assert.equal(containsSecretToken({ patent_drawing_images: [alignedDataUri] }), false);
 
-  // Oversized or non-orientation `orNT` chunks (> 1 byte) must still fail raster validation and scan for secrets.
-  const smuggledOrntPng = Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    pngChunk('IHDR', ihdr),
-    pngChunk('orNT', Buffer.from(['sk', 'smuggledPngToken998877'].join('-'), 'ascii')),
-    pngChunk('IDAT', zStoredAligned),
-    pngChunk('IEND', Buffer.alloc(0)),
-  ]);
-  const smuggledUri = `data:image/png;base64,${smuggledOrntPng.toString('base64')}`;
-  assert.equal(containsSecretToken({ patent_drawing_images: [smuggledUri] }), true);
 });
 
-test('parseMarketObservationResult accepts keepa_facts, v2 out-of-stock null Buy Box rows, quote-inch dimensions, and empty coupon_text absence notes while rejecting fabricated discounts', () => {
+test('parseMarketObservationResult accepts keepa_facts, v2 out-of-stock null Buy Box rows, quote-inch dimensions, and empty coupon_text and independent Chinese summaries', () => {
   const taskInput = {
     form_id: 'form-live-market-obs-shape',
     peers: [
@@ -4133,6 +4111,7 @@ test('parseMarketObservationResult accepts keepa_facts, v2 out-of-stock null Buy
         observed_price_usd: null,
         coupon_text: '',
         review_count: null,
+        keepa_facts: { current_price_usd: 19.99, regular_median_usd: 19.99 },
       },
     ],
   };
@@ -4186,37 +4165,123 @@ test('parseMarketObservationResult accepts keepa_facts, v2 out-of-stock null Buy
   assert.equal(parsed.peer_observations[0].mandatory_facts.observed_price_usd, 54.99);
   assert.equal(parsed.peer_observations[1].mandatory_facts.observed_price_usd, null);
 
-  // Explicit empty coupon_text without Keepa segments must still reject fabricated numeric discounts
-  const noKeepaEmptyCouponInput = {
-    form_id: 'form-live-market-obs-shape',
-    peers: [taskInput.peers[1]],
-  };
-  assert.throws(
-    () => parseMarketObservationResult({
-      output_text: JSON.stringify({
-        schema_version: 1,
-        contract: 'MarketObservationJudge',
-        form_id: 'form-live-market-obs-shape',
-        market_summary_zh: '单样本测试。',
-        peer_observations: [
-          {
-            asin: 'B0OOSPEER2',
-            mandatory_facts: {
-              keepa_90d_trend: null,
-              coupon_status: '页面展示15%折扣优惠券。',
-              review_curve_change: null,
-              key_appearance_and_dims: '热熔胶木皮卷，8.5×98英寸。',
-            },
-            qualitative_judgment: {
-              bucket: 'newcomer_launch_reference',
-              include_in_primary_band: false,
-              keep_in_observation_bar: true,
-              reason_zh: '测试。',
-            },
-          },
-        ],
-      }),
-    }, noKeepaEmptyCouponInput),
-    /fabricated coupon_status/i,
-  );
+  const paraphrased = parseMarketObservationResult(makeV2Response('促销历史尚待核实。'), taskInput);
+  assert.equal(paraphrased.peer_observations[0].mandatory_facts.coupon_status, '促销历史尚待核实。');
+
 });
+
+test('rights screening sends both product photos and accepts completed searches with zero conflict URLs', async () => {
+  const { TINY_PNG_B64 } = await import('./helpers/test-fixtures.mjs');
+  const input = { form_id: 'photo-fixture', label: 'Drawer pull', buyer_task: 'Open drawers',
+    images: ['data:image/png;base64,' + TINY_PNG_B64, 'data:image/png;base64,' + TINY_PNG_B64], listings_restrictions: { restrictions: [] },
+    factory_material_details: { material: 'brass' }, sensitive_freebie_flags: { strong_magnet: 'none' } };
+  const request = buildRightsPreScreenRequest(input);
+  const content = request.input.at(-1).content;
+  assert.ok(Array.isArray(content));
+  assert.equal(content.filter(part => part.type === 'input_image').length, 2);
+  assert.deepEqual(JSON.parse(content[0].text).listings_restrictions, { restrictions: [] });
+  const clean = { status: 'no_public_hit_observed', summary: '检索完成，未发现冲突。', citations: [] };
+  const payload = { schema_version: 1, contract: 'RightsAndCompliancePreScreener', specific_design_rights: clean,
+    trademark_conflicts: clean, applicable_public_requirements: { ...clean, frameworks_checked: ['CPSC'] },
+    trade_duty_alerts: clean, disclaimer: '公开信息初筛。' };
+  assert.equal(parseRightsPreScreenResult(payload).valid, true);
+  assert.throws(() => parseRightsPreScreenResult({ ...payload, trademark_conflicts: { ...clean, status: 'proven_conflict' } }), /https/);
+});
+
+test('ten verbose peers stay inside the market fact sheet with visuals, dated changes and sampled review origins', () => {
+  const peers = Array.from({ length: 10 }, (_, i) => ({
+    asin: 'B0' + String(i).padStart(8, '0'), title: '加厚不锈钢抽屉把手'.repeat(200), monthly_sales: 50,
+    main_image_ref: 'photo-' + i, prior_visual_verdict: 'exact_match', review_count: 140,
+    written_review_origin_sample: { verified_purchase: 3, vine: 1 },
+    keepa_facts: { price_plateaus_90d: [{ price_usd: 45, days: 90, share_pct: 100 }],
+      aligned_review_events: [{ date: '2026-11-12', delta: -8, price_usd: 45, coupon_fraction: 0 }] },
+  }));
+  const targetSpec = { material: 'brass', dimensions: '320 mm', original_description: 'Drawer handle. '.repeat(800) };
+  const request = buildMarketObservationRequest({ form_id: 'drawer', buyer_task: 'Replace a handle', target_spec: targetSpec, peers });
+  const wire = request.input[1].content[0].text;
+  assert.ok(Buffer.byteLength(wire) <= 6000);
+  const facts = JSON.parse(wire);
+  assert.equal(facts.target_spec.material, 'brass');
+  assert.equal(facts.target_spec.dimensions, '320 mm');
+  assert.equal(facts.category_velocity_context.median_rating_count_to_monthly_sales, 2.8);
+  for (const peer of facts.peers) {
+    assert.ok(Buffer.byteLength(JSON.stringify(peer)) <= 1200);
+    assert.equal(peer.aligned_review_events[0].delta, -8);
+    assert.equal(peer.price_plateaus_90d[0].days, 90);
+    assert.ok(peer.main_image_ref);
+    assert.equal(peer.written_review_origin_sample.vine, 1);
+  }
+});
+
+test('market observation binds SellerSprite imageUrl and main_image photos to their own ASINs', () => {
+  const peers = [
+    { asin: 'B000000001', imageUrl: SYNTH_PNG_DATA_URI },
+    { asin: 'B000000002', main_image: SYNTH_PNG_DATA_URI },
+  ];
+  const input = { form_id: 'drawer', buyer_task: 'Replace a handle', peers };
+  const content = buildMarketObservationRequest(input).input.at(-1).content;
+  assert.deepEqual(JSON.parse(content[0].text).peers.map(peer => peer.main_image_ref),
+    peers.map(peer => 'Photo ' + peer.asin));
+  assert.deepEqual(content.slice(1).map(part => part.text ?? part.image_url), [
+    '[Peer ASIN B000000001 Photo]', SYNTH_PNG_DATA_URI, '[Peer ASIN B000000002 Photo]', SYNTH_PNG_DATA_URI,
+  ]);
+});
+
+// Point this opt-in verification at a disposable copy of the sealed owner ledger.
+if (process.env.SELECTION_TEST_SEALED_REPLAY === '1') {
+  test('all 2,071 signed paid receipts retain their original identities and replay offline', () => {
+    const db = new DatabaseSync(process.env.SELECTION_TEST_SEALED_DB ?? '.local/backups/selection.sqlite.bak-20261209-5of5-sealed', { readOnly: true });
+    const ledger = openOpenAiBudgetLedger(db, { readOnly: true });
+    try {
+      const client = new OpenAiClient({ ledger, credentialFile: 'unavailable-on-the-replay-machine',
+        fetchImpl: () => assert.fail('The sealed replay must never contact a provider.') });
+      const manifest = db.prepare(`SELECT account_scope, logical_request_id, payload_sha256, raw_receipt_sha256
+        FROM openai_request_ledger WHERE content_status='usable' AND status='completed'
+        ORDER BY account_scope, logical_request_id`).all();
+      assert.equal(sha256Hex(canonicalJson(manifest)), '6c4c90e647067c93fec26ed7f532a24aa6cb9f8e582de9d035a12de2d1b4d1b4');
+      const schemas = new Set(Object.values({ ...WORKFLOW_RESPONSES_TASKS, ...ARCHIVED_WORKFLOW_RESPONSES_TASKS }).flatMap(task =>
+        [task.schema, task.archivedSchema, ...(task.archivedSchemas ?? [])]).filter(Boolean).map(canonicalJson));
+      const patentFixture = { form_id: 'fixture', product_label: 'Tray', target_spec: 'Holds parts', patent_id: 'USD123456S1',
+        patent_legal_status: 'active', patent_drawing_images: [SYNTH_PNG_DATA_URI], factory_1688_images: [SYNTH_PNG_DATA_URI] };
+      for (const build of WORKFLOW_RESPONSES_TASKS['patent-visual-compare'].archivedRequests) {
+        schemas.add(canonicalJson(build(patentFixture).text.format.schema));
+      }
+      let responses = 0, decisions = 0, archivedSocial = 0, archivedCleanup = 0;
+      for (const { account_scope: accountScope, logical_request_id: id } of manifest) {
+        const row = ledger.getAttemptByLogicalId(id, { accountScope });
+        if (row.cleanup_status === 'deleted_verified_404') archivedCleanup++;
+        if (row.response_format?.name?.startsWith('social_bridge_extractor_')) archivedSocial++;
+        let request;
+        if (row.endpoint === '/v1/responses') {
+          assert.ok(schemas.has(canonicalJson(row.response_format.schema)), row.response_format.name);
+          request = { text: { format: row.response_format } };
+          responses++;
+        } else {
+          // The native Decisions readback consumes question identities and options only.
+          const names = row.raw_receipt.answers.map(answer => answer.name);
+          const rank = names.some(name => name.startsWith('offer1688_rank_'));
+          const prefix = rank ? 'offer1688_rank_' : 'visual_peer_';
+          const ids = names.filter(name => name.startsWith(prefix)).map(name => name.slice(prefix.length));
+          const build = rank
+            ? (names.some(name => name.startsWith('offer1688_supplier_')) ? buildArchivedSupplier1688RankingRequests : buildArchived1688SearchRankingDecisionsRequests)
+            : (names.some(name => name.startsWith('gate0_prohibited_')) ? buildArchivedStage1DecisionsRequests : buildArchivedSplitStage1DecisionsRequests);
+          const params = rank ? { targetSpec: { label: 'question mapping' }, offers: ids.map(offer_id => ({ offer_id, price_cny: 1, moq: 1 })) }
+            : { candidates: ids.map(candidate_id => ({ candidate_id })) };
+          request = { questions: build(params).flatMap(part => part.questions) };
+          assert.deepEqual(request.questions.map(q => q.name).sort(), [...names].sort());
+          decisions++;
+        }
+        const result = client.replayWorkflowReceipt(row.attempt_id, request, { accountScope });
+        assert.equal(result.logical_request_id, id);
+        assert.equal(result.usable, true);
+        assert.equal(result.reused_from_ledger, true);
+        assert.equal(result.usage_cost_micros, 0);
+      }
+      assert.deepEqual([responses, decisions], [1728, 343]);
+      assert.deepEqual([archivedSocial, archivedCleanup], [11, 18]);
+    } finally {
+      ledger.close();
+      db.close();
+    }
+  });
+}

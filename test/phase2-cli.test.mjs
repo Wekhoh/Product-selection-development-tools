@@ -7,13 +7,12 @@ import { Writable } from 'node:stream';
 import { join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openSelectionStore } from '../src/store.mjs';
-import { replayBatchIntoStore } from '../src/history-import.mjs';
 import { estimateGate1A2027 } from '../src/fba-calculator.mjs';
 import { buildWorkflowTaskRequest, openOpenAiBudgetLedger, OpenAiClient } from '../src/openai/index.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { renderReport } from '../src/report.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
-import { specificationSha256 } from '../src/candidate-specification.mjs';
+import { formFromBatchCandidate, specificationSha256 } from '../src/candidate-specification.mjs';
 import { buildEvergreen2027OffPeakEconomics } from '../src/raw-ingest.mjs';
 import { configureTestBudget,
   DEFAULT_R59_UI_READBACK,
@@ -179,7 +178,8 @@ test('export-report binds every qualifying card, including inputs without a pref
       store.upsertCandidateForm(form);
       Object.assign(revised, { ...form, grade_or_material: 'B' });
       store.upsertCandidateForm(revised);
-      replayBatchIntoStore(store, { batch, profile: r59Profile });
+      store.upsertCandidateForm({ form_id: first.id, label: first.label, buyer_task: first.form,
+        saleable_set_composition: { components: ['unit'] } });
       const firstForm = store.getCandidateForm(first.id);
       Object.assign(first, { spec_version: firstForm.spec_version, spec_sha256: firstForm.spec_sha256 });
       writeFileSync(input, JSON.stringify(batch));
@@ -210,8 +210,10 @@ test('ordinary report receipts redact emails within presentation identifiers', a
     const candidate = batch.candidates[0];
     candidate.discovery = { form_id: contact, leads: [], lead_keywords: [] };
     batch.candidates = [candidate];
+    const seeded = openSelectionStore(db);
+    try { seeded.upsertCandidateForm(formFromBatchCandidate(candidate)); } finally { seeded.close(); }
     writeFileSync(input, JSON.stringify(batch));
-    const result = await runCliMem(['replay', '--db', db, '--batch', input, '--output', output,
+    const result = await runCliMem(['export-report', '--db', db, '--batch', input, '--output', output,
       '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json')]);
     assert.equal(result.code, 0, result.stderr);
     const receipt = readFileSync(join(output, 'receipt.json'), 'utf8');
@@ -248,9 +250,9 @@ test('an empty export database derives the same qualifying physical specificatio
       assert.equal(ledger.dispositions.packaging_redesign_shortlist, scored.packaging_redesign_shortlist?.length ?? 0);
       assert.deepEqual(Object.values(ledger.waves[0].directions), Array(5).fill('not_scheduled'));
       assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM candidate_forms').get().n, 0);
-      const expected = replayBatchIntoStore(store, { batch: loadSyntheticBatch(), profile: r59Profile }).presentation_specs;
-      assert.equal(expected.length, 2);
-      assert.deepEqual(JSON.parse(readFileSync(join(output, 'receipt.json'))).presentation_specs, expected);
+      const roster = JSON.parse(readFileSync(join(output, 'receipt.json'))).presentation_specs;
+      assert.deepEqual(roster.map(row => row.candidate_id), scored.qualifying_order);
+      assert.ok(roster.every(row => row.spec_version === 1 && row.spec_sha256.length === 64));
     } finally { store.close(); }
   });
 });
@@ -833,36 +835,15 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
     const jsonlPath = join(dir, 'batch.jsonl');
     const submitOutPath = join(dir, 'submit-out.json');
 
-    writeFileSync(itemsPath, JSON.stringify({
-      items: [
-        {
-          custom_id: 'lead-alpha',
-          input: {
-            platform: 'reddit',
-            observed_at: '2026-11-27',
-            event_dedup_key: 'reddit-syn-1',
-            source_url: 'https://example.com/r/hobby/1',
-            source_ref: 'reddit:syn-1',
-            post_text: 'Looking for a solid wood desktop paint rack organizer for 1oz bottles.',
-          },
-        },
-        {
-          custom_id: 'lead-beta',
-          input: {
-            platform: 'pinterest',
-            observed_at: '2026-11-27',
-            event_dedup_key: 'pinterest-syn-2',
-            source_url: 'https://example.com/pin/2',
-            source_ref: 'pinterest:syn-2',
-            post_text: 'Need a compact bamboo drawer tray with removable dividers for craft tools.',
-          },
-        },
-      ],
-    }, null, 2));
+    const input = (id, term) => ({ custom_id: id, input: { form_id: id, source_channel: 'reddit',
+      reverse_receipts: [{ provider: 'sif', receipt_ref: id, terms: [{ query: term }] }] } });
+    writeFileSync(itemsPath, JSON.stringify({ items: [
+      input('lead-alpha', 'wood paint rack'), input('lead-beta', 'bamboo drawer tray'),
+    ] }));
 
     const buildRes = await runCliMem([
       'openai-batch-build',
-      '--task', 'social-bridge',
+      '--task', 'main-purchase-entry',
       '--input', itemsPath,
       '--output', jsonlPath,
     ]);
@@ -922,38 +903,10 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
       }
       if (method === 'GET' && u.endsWith('/v1/files/file_syn_out_01/content')) {
         getFileContentCount += 1;
-        const alphaJson = JSON.stringify({
-          schema_version: 1,
-          contract: 'SocialBridgeExtractor',
-          status: 'extracted',
-          platform: 'reddit',
-          source_url: 'https://example.com/r/hobby/1',
-          source_ref: 'reddit:syn-1',
-          observed_at: '2026-11-27',
-          event_dedup_key: 'reddit-syn-1',
-          verbatim_excerpt: 'solid wood desktop paint rack organizer for 1oz bottles',
-          buyer_task: 'organize paint bottles',
-          target_form_role: 'standalone_product',
-          aligned_with_buyer_task: true,
-          candidate_phrases: ['wood paint rack organizer'],
-          notes: 'synthetic alpha',
-        });
-        const betaJson = JSON.stringify({
-          schema_version: 1,
-          contract: 'SocialBridgeExtractor',
-          status: 'extracted',
-          platform: 'pinterest',
-          source_url: 'https://example.com/pin/2',
-          source_ref: 'pinterest:syn-2',
-          observed_at: '2026-11-27',
-          event_dedup_key: 'pinterest-syn-2',
-          verbatim_excerpt: 'compact bamboo drawer tray with removable dividers for craft tools',
-          buyer_task: 'organize craft tools',
-          target_form_role: 'standalone_product',
-          aligned_with_buyer_task: true,
-          candidate_phrases: ['bamboo drawer tray'],
-          notes: 'synthetic beta',
-        });
+        const answer = term => JSON.stringify({ contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
+          main_entries: [term], long_tail_opportunistic_terms: [], excluded_brand_terms: [] });
+        const alphaJson = answer('wood paint rack');
+        const betaJson = answer('bamboo drawer tray');
         return makeJsonResponse(200, `${makeBatchOutputLine('lead-beta', betaJson)}\n${makeBatchOutputLine('lead-alpha', alphaJson)}\n`);
       }
       throw new Error(`Unexpected mock fetch: ${method} ${u}`);
@@ -1023,7 +976,7 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
     );
     assert.match(pollPayload.reconciliation.by_custom_id['lead-alpha'].output_text, /wood paint rack/);
     assert.match(pollPayload.reconciliation.by_custom_id['lead-beta'].output_text, /bamboo drawer tray/);
-    assert.equal(pollPayload.reconciliation.by_custom_id['lead-beta'].workflow_result.output.source_ref, 'pinterest:syn-2');
+    assert.deepEqual(pollPayload.reconciliation.by_custom_id['lead-beta'].workflow_result.main_entries, ['bamboo drawer tray']);
     assert.equal(pollPayload.receipt.status, 'completed');
     assert.ok(pollPayload.receipt.usage_cost_micros > 0);
 
@@ -1039,24 +992,15 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
 });
 
 test('workflow Batch verifies quotes and reverse terms after the build files move', async () => {
-  const social = { platform: 'reddit', source_ref: 'synthetic:post', post_text: 'I need a removable desk tray.',
-    source_url: null, observed_at: '2026-11-27', event_dedup_key: 'synthetic-post' };
   const main = { form_id: 'synthetic-tray', source_channel: 'reddit',
     reverse_receipts: [{ provider: 'sif', receipt_ref: 'synthetic:terms', terms: [{ query: 'desk tray' }] }] };
   const peers = [{ asin: 'B0SYNTH001', price_usd: 40 }];
   const market = { form_id: main.form_id, buyer_task: 'organize a desk', peers,
     spiral_watch: [{ asin: 'B0SYNTH002', list_price_usd: 32, watch_reasons: ['young_heavy_coupon_outlier'] }] };
-  const extract = excerpt => ({
-    schema_version: 1, contract: 'SocialBridgeExtractor', status: 'extracted', platform: social.platform,
-    source_ref: social.source_ref, source_url: null, observed_at: social.observed_at, event_dedup_key: social.event_dedup_key,
-    verbatim_excerpt: excerpt, buyer_task: 'organize', target_form_role: 'standalone_product',
-    aligned_with_buyer_task: true, candidate_phrases: ['desk tray'], notes: null,
-  });
   const rawAddress = 'fixture' + '@example.invalid';
   for (const [task, input, answer, immediate, usable = false] of [
-    ['social-bridge', social, extract('a forged quote'), false],
-    ['social-bridge', { ...social, post_text: social.post_text + ' Contact ' + rawAddress },
-      extract('Contact [REDACTED_EMAIL]'), false, true],
+    ['main-purchase-entry', { ...main, buyer_task: 'Contact ' + rawAddress }, { contract: 'MainPurchaseEntrySelector',
+      entry_scope: 'direct', main_entries: ['desk tray'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] }, false, true],
     ['main-purchase-entry', main, { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
       main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] }, false],
     ['main-purchase-entry', main, { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
@@ -1065,7 +1009,7 @@ test('workflow Batch verifies quotes and reverse terms after the build files mov
       market_summary_zh: '仅记录第一款。', peer_observations: [{ asin: peers[0].asin, mandatory_facts: {
         keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: null,
       }, qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true,
-        keep_in_observation_bar: false, reason_zh: '同款可比。' } }] }, false],
+        keep_in_observation_bar: false, confirmed_abnormal_review_manipulation: false, reason_zh: '同款可比。' } }] }, false],
   ]) {
     await withTempDirAsync(async dir => {
       const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
@@ -2067,158 +2011,15 @@ test('Step 3.1: profit-check & rate-lookup stateless CLI entrypoints verify 2027
   });
 });
 
-test('Step 3.2: daily-batch, single-dive, reverse-1688, calibration-track, Gate 1A pre-kill ban, M4 visible pending review state, and CAPTCHA_PAUSED resume skipping completed work', async () => {
+test('calibration-track records an owner sample decision and recalculates its margin', async () => {
   await withTempDirAsync('r59-step3-workflow-', async dir => {
     const dbPath = join(dir, 'workflow.sqlite');
     await runCliMem(['init', '--db', dbPath]);
 
-    const badKillPath = join(dir, 'bad-kill.json');
-    writeFileSync(badKillPath, JSON.stringify({
-      form_id: 'form-bad-kill',
-      label: 'Bad Kill',
-      buyer_task: 'Organize desk',
-      disallow_pre1688_cost_guess_kill: false,
-      gate1a_scenarios: [{ id: 'sc-1', price_usd: 45, pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 }, fx_cny_per_usd: 7.2, refund_fraction: 0.04, fee_category: 'Home and Kitchen', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, headhaul_usd: 1.8, collection_rate: 0.006 }],
-    }, null, 2));
-    const rBadKill = await runCliMem(['single-dive', '--db', dbPath, '--input', badKillPath]);
-    assert.equal(rBadKill.code, 2);
-    assert.match(rBadKill.stderr, /disallow_pre1688_cost_guess_kill/);
-
-    const cand1 = makeStep3ScoringCandidateMatchingForm('form-daily-1', 45.00, 50.00, 1.50, 7.20);
-    const makeQuote = (fid, goodsTotal = 5000) => ({
-      quote_id: `q-${fid}`,
-      offer_id: `off-${fid}`, sku_label: '合成整套', redacted_screenshot_path: 'checkout.png',
-      unit_price_cny: goodsTotal / 100, order_units: 100,
-      pricing_basis: 'landed_domestic_explicit', bare_goods_screening: false,
-      factory_id: `fac-${fid}`,
-      sku_lines: [{
-        component_id: 'main',
-        offer_id: `off-${fid}`,
-        sku_id: `sku-${fid}`,
-        pack_multiple: 1,
-        qty_per_saleable_set: 1,
-        moq_qty: 10,
-        ordered_qty: 100,
-        unit_price_cny: goodsTotal / 100,
-        regular_goods_promo_false: true,
-      }],
-      goods_cny_total: goodsTotal,
-      domestic_freight_cny_total: 150,
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.20,
-      pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 },
-      redacted_destination: '广东省深圳市',
-      raw_readback_ref: `readback-${fid}`,
-      observed_at: '2026-11-24',
-      ui_readback: DEFAULT_R59_UI_READBACK,
-    });
-    writeFileSync(join(dir, 'checkout.png'), Buffer.from(TINY_PNG_B64, 'base64'));
-    const checkout = (fid, goodsTotal, label, buyerTask) => {
-      const form = { form_id: fid, label, buyer_task: buyerTask,
-        saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] };
-      return bindQuoteEvidence(makeQuote(fid, goodsTotal), { ...form, spec_version: 1, spec_sha256: specificationSha256(form) }, { baseDir: dir });
-    };
-    const g1aScen = {
-      id: 'sc-c1',
-      price_usd: 45.00,
-      pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 },
-      fx_cny_per_usd: 7.20,
-      refund_fraction: 0,
-      physical_return_fraction: 0,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, minimum_referral_fee_usd: 0.30, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.00 },
-      headhaul_usd: 1.80,
-      collection_rate: 0.006,
-    };
-
-    const dailyPausedPath = join(dir, 'daily-paused.json');
-    writeFileSync(dailyPausedPath, JSON.stringify({
-      as_of_date: '2026-11-24',
-      items: [
-        {
-          form: { form_id: 'form-daily-1', label: 'Daily 1', buyer_task: 'Task 1', saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] },
-          asin: 'B0SYNDAIL1',
-          gate1a_scenarios: [g1aScen],
-          quote: checkout('form-daily-1', 5000, 'Daily 1', 'Task 1'),
-        },
-        {
-          form: { form_id: 'form-daily-2', label: 'Daily 2', buyer_task: 'Task 2', saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] },
-          post_url: 'https://www.reddit.com/r/synth/comments/1/post/',
-          source_channel: 'reddit',
-          gate1a_scenarios: [g1aScen],
-          simulate_1688_captcha: true,
-        },
-      ],
-    }, null, 2));
-
-    const rPause = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyPausedPath]);
-    assert.equal(rPause.code, 0, rPause.stderr);
-    const parsedPause = JSON.parse(rPause.stdout);
-    assert.equal(parsedPause.batch_report.batch_paused, true);
-    assert.equal(parsedPause.batch_report.pause_status, 'CAPTCHA_PAUSED');
-    assert.equal(parsedPause.batch_report.paused_form_id, 'form-daily-2');
-    assert.deepEqual(parsedPause.batch_report.completed_gate1b_form_ids, ['form-daily-1']);
-
-    const rRes1688 = await runCliMem([
-      'resume-1688',
-      '--db', dbPath,
-      '--login-verified',
-      '--form', 'form-daily-2',
-      '--city', '广东省深圳市',
-      '--quantity', '100',
-      '--sku', 'main',
-      '--validity', '2027-12-31',
-      '--as-of', '2026-11-24',
-    ]);
-    assert.equal(rRes1688.code, 0, rRes1688.stderr);
-
-    const dailyResumedPath = join(dir, 'daily-resumed.json');
-    writeFileSync(dailyResumedPath, JSON.stringify({
-      as_of_date: '2026-11-24',
-      items: [
-        {
-          form: { form_id: 'form-daily-1', label: 'Daily 1', buyer_task: 'Task 1', saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] },
-          asin: 'B0SYNDAIL1',
-          gate1a_scenarios: [g1aScen],
-        },
-        {
-          form: { form_id: 'form-daily-2', label: 'Daily 2', buyer_task: 'Task 2', saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] },
-          post_url: 'https://www.reddit.com/r/synth/comments/1/post/',
-          source_channel: 'reddit',
-          gate1a_scenarios: [g1aScen],
-          quote: checkout('form-daily-2', 4800, 'Daily 2', 'Task 2'),
-        },
-      ],
-    }, null, 2));
-
-    const rResumed = await runCliMem(['daily-batch', '--db', dbPath, '--input', dailyResumedPath]);
-    assert.equal(rResumed.code, 0, rResumed.stderr);
-    const parsedResumed = JSON.parse(rResumed.stdout);
-    assert.equal(parsedResumed.batch_report.gate2_3.length, 2);
-
-    assert.ok(parsedResumed.batch_report.gate2_3.every(card => card.status === 'awaiting_source_receipts'));
-    const batchForHtml = { schema_version: 1, profile_revision: 59, candidates: [cand1] };
-    const html = renderReport(scoreBatch(batchForHtml, r59Profile), batchForHtml);
-    assert.ok(html.includes('业务入围、当前规格待复核'));
-
-    const rev1688Path = join(dir, 'rev1688.json');
-    writeFileSync(rev1688Path, JSON.stringify({
-      form_id: 'form-rev-1688-1',
-      label: '1688 Cold Start Rack',
-      buyer_task: 'Store paint bottles',
-      pkg: { length_in: 12, width_in: 8, height_in: 3, weight_lb: 1.8 },
-      fx_cny_per_usd: 7.20,
-      headhaul_usd: 2.10,
-      mature_price_band: { p25_usd: 39.99, p50_usd: 45.99, p75_usd: 52.99 },
-      quote: makeQuote('form-rev-1688-1', 4200),
-    }, null, 2));
-    const rRev = await runCliMem(['reverse-1688', '--db', dbPath, '--input', rev1688Path]);
-    assert.equal(rRev.code, 0, rRev.stderr);
-    const parsedRev = JSON.parse(rRev.stdout);
-    assert.ok(Number.isFinite(parsedRev.reverse_1688.min_retail_price_for_30pct_usd));
-    assert.ok(['below_band_strong_headroom', 'within_mature_band_viable'].includes(parsedRev.reverse_1688.mature_band_comparison));
-
+    const selection = openSelectionStore(dbPath);
+    selection.upsertCandidateForm({ form_id: 'form-daily-1', label: 'Daily 1', buyer_task: 'Task 1',
+      saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] });
+    selection.close();
     const calPath = join(dir, 'cal-track.json');
     writeFileSync(calPath, JSON.stringify({
       records: [
@@ -2362,7 +2163,7 @@ test('Step 3.3: openai-recover & openai-batch-poll CLI commands recover GET /v1/
   });
 });
 
-test('Step 4 Sign-Off (#10-#12, R2-B, R3 CLI): pre-write r58 guard, single-product seed/ingest/export, 4-factory CLI rejection, 102/104 remainder reverse-1688, concurrent deferred abort, and deferred export sync', async () => {
+test('single-product registers a seed and exports receipt-backed and deferred cards', async () => {
   await withTempDirAsync('step4-cli-guards-', async dir => {
     const dbPath = join(dir, 'cli-e2e.sqlite');
     await runCliMem(['init', '--db', dbPath]);
@@ -2423,37 +2224,10 @@ test('Step 4 Sign-Off (#10-#12, R2-B, R3 CLI): pre-write r58 guard, single-produ
 
     const cliDb = join(dir, 'cli-r2.sqlite');
     await runCliMem(['init', '--db', cliDb]);
-    const rev221SpecPath = join(dir, 'rev-221.json');
-    writeFileSync(rev221SpecPath, JSON.stringify({
-      fx_cny_per_usd: 7.20, pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 }, headhaul_usd: 2.20,
-      saleable_set_composition: [{ component_id: 'body', qty_per_saleable_set: 1 }, { component_id: 'lid', qty_per_saleable_set: 1 }],
-      quote: { goods_cny_total: 22100, domestic_freight_cny_total: 150, sku_lines: [{ component_id: 'body', offer_id: 'o17', sku_id: 's17', pack_multiple: 17, qty_per_saleable_set: 1, moq_qty: 17, ordered_qty: 221, unit_price_cny: 60 }, { component_id: 'lid', offer_id: 'o13', sku_id: 's13', pack_multiple: 13, qty_per_saleable_set: 1, moq_qty: 13, ordered_qty: 221, unit_price_cny: 40 }] },
-    }), 'utf8');
-    const revDerivedJson = JSON.parse((await runCliMem(['reverse-1688', '--db', cliDb, '--input', rev221SpecPath])).stdout);
-    assert.equal(revDerivedJson.reverse_1688.actual_complete_sets_used, 221);
-    const revExplicit221Path = join(dir, 'rev-221-explicit.json');
-    const explicit221Payload = JSON.parse(readFileSync(rev221SpecPath, 'utf8'));
-    explicit221Payload.quote.actual_complete_sets = 221;
-    writeFileSync(revExplicit221Path, JSON.stringify(explicit221Payload), 'utf8');
-    const revExplicit221Json = JSON.parse((await runCliMem(['reverse-1688', '--db', cliDb, '--input', revExplicit221Path])).stdout);
-    assert.equal(revDerivedJson.reverse_1688.min_retail_price_for_30pct_usd, revExplicit221Json.reverse_1688.min_retail_price_for_30pct_usd);
-
-    const revMissingFreightPath = join(dir, 'rev-no-freight.json');
-    writeFileSync(revMissingFreightPath, JSON.stringify({ fx_cny_per_usd: 7.20, pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 }, quote: { goods_cny_total: 10000 } }), 'utf8');
-    assert.equal(JSON.parse((await runCliMem(['reverse-1688', '--db', cliDb, '--input', revMissingFreightPath])).stdout).reverse_1688.min_retail_price_for_30pct_usd, null);
-
-    const rev102Path = join(dir, 'rev-102.json');
-    writeFileSync(rev102Path, JSON.stringify({
-      fx_cny_per_usd: 7.20, pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 }, headhaul_usd: 2.20,
-      quote: { allow_remainder: true, goods_cny_total: 10300, domestic_freight_cny_total: 150, sku_lines: [{ component_id: 'body', offer_id: 'o17', sku_id: 's17', pack_multiple: 17, qty_per_saleable_set: 1, moq_qty: 17, ordered_qty: 102, unit_price_cny: 60 }, { component_id: 'lid', offer_id: 'o13', sku_id: 's13', pack_multiple: 13, qty_per_saleable_set: 1, moq_qty: 13, ordered_qty: 104, unit_price_cny: 40 }] },
-    }), 'utf8');
-    assert.equal(JSON.parse((await runCliMem(['reverse-1688', '--db', cliDb, '--input', rev102Path])).stdout).reverse_1688.actual_complete_sets_used, 102);
-
-
     const bareAsinPath = join(dir, 'bare-asin.json');
     writeFileSync(bareAsinPath, JSON.stringify({ asin: 'B0SYNV400D' }), 'utf8');
     const bareJson = JSON.parse((await runCliMem(['single-product', '--db', cliDb, '--input', bareAsinPath])).stdout);
-    assert.equal(bareJson.mode, 'seed_registered_awaiting_gate1a');
+    assert.equal(bareJson.mode, 'seed_registered');
     assert.equal(bareJson.form_id, 'form-b0synv400d');
 
     writeFileSync(join(dir, 'sp-raw-r1.json'), JSON.stringify({ code: 'OK', items: [{ asin: 'B000000001', price: 40.00 }] }), 'utf8');
@@ -2565,30 +2339,6 @@ test('Phase-2 CLI & replay: serve-report --check, contact-sheet UNKNOWN default,
     assert.equal(m4CodexCalled, false);
     assert.equal(JSON.parse(m4Cli.stdout).skipped_non_qualifying, true);
 
-    const r2DbPath = join(dir, 'r2-gate.sqlite');
-    assert.equal((await runCliMem(['init', '--db', r2DbPath])).code, 0);
-    const r2Store = openSelectionStore(r2DbPath);
-    try {
-
-      const cand0Id = syntheticFixture.candidates[0].id;
-      r2Store.upsertCandidateForm({
-        form_id: cand0Id,
-        label: 'Upgraded 2-Pack Spec',
-        buyer_task: syntheticFixture.candidates[0].buyer_task ?? 'Upgraded task',
-        saleable_set_composition: { saleable_unit: '2-pack upgraded set' },
-      });
-      const upgradedLiveForm = r2Store.getCandidateForm(cand0Id);
-      replayBatchIntoStore(r2Store, {
-        batch: syntheticFixture,
-        profile: r59Profile,
-      });
-      const repEv = r2Store.getEvaluationsForForm(cand0Id)[0];
-      assert.ok(repEv);
-      const repReceipt = JSON.parse(repEv.receipt_json);
-      assert.notEqual(repReceipt.form_spec_sha256, upgradedLiveForm.spec_sha256);
-    } finally {
-      r2Store.close();
-    }
   });
 });
 
@@ -2603,23 +2353,6 @@ test('Issue #55 & Step 2 CLI: daily-batch supports uncapped --input vs explicit 
         saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
       },
       asin: `B0I55000${String(idx).padStart(2, '0')}`,
-      gate1a_scenarios: [{
-        id: 'sc-40',
-        price_usd: 40,
-        available_date: '2025-05-01',
-        pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 },
-        fx_cny_per_usd: 7.2,
-        refund_fraction: 0.04,
-        physical_return_fraction: 0.04,
-        fee_category: 'Home and Kitchen',
-        referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-        headhaul_usd: 2.0,
-        collection_rate: 0.005,
-        other_applicable_usd: 0,
-        sales_window: { from: '2027-02-01', through: '2027-10-14' },
-        storage_window: { from: '2027-02-01', through: '2027-09-30' },
-        inbound_window: { from: '2027-01-15', through: '2027-10-14' },
-      }],
     });
 
     const elevenPath = join(dir, 'eleven.json');
@@ -2632,12 +2365,12 @@ test('Issue #55 & Step 2 CLI: daily-batch supports uncapped --input vs explicit 
     const rUncapped = await runCliMem(['daily-batch', '--db', ':memory:', '--input', elevenPath]);
     assert.equal(rUncapped.code, 0, rUncapped.stderr);
     const jUncapped = JSON.parse(rUncapped.stdout);
-    assert.equal(jUncapped.mode, 'input_batch');
+    assert.equal(jUncapped.mode, 'seed_registered');
     assert.equal(jUncapped.input_item_count, 11);
     assert.equal(jUncapped.limit_applied, null);
     assert.equal(jUncapped.selected_count, 11);
     assert.equal(jUncapped.truncated_by_limit, false);
-    assert.equal(jUncapped.batch_report.ingested.length, 11);
+    assert.equal(jUncapped.seeds.length, 11);
 
     // 2. --input with explicit --limit 10 slices cleanly and reports metadata
     const rLimited = await runCliMem(['daily-batch', '--db', ':memory:', '--input', elevenPath, '--limit', '10']);
@@ -2647,7 +2380,7 @@ test('Issue #55 & Step 2 CLI: daily-batch supports uncapped --input vs explicit 
     assert.equal(jLimited.limit_applied, 10);
     assert.equal(jLimited.selected_count, 10);
     assert.equal(jLimited.truncated_by_limit, true);
-    assert.equal(jLimited.batch_report.ingested.length, 10);
+    assert.equal(jLimited.seeds.length, 10);
 
     // 3. Invalid flags & flag combos exit 2
     for (const badArgs of [
@@ -2757,20 +2490,6 @@ test('Issue #55 & Step 2 CLI: daily-batch supports uncapped --input vs explicit 
     assert.equal(stVerifyPause.getCandidateForm('form-q-unseen-after-pause').last_presented_at, null);
     stVerifyPause.close();
 
-    // 5. Minimal README daily-batch smoke example (1 synthetic item, :memory:, no 1688 quote -> gate1b_pending)
-    const readmeMinPath = join(dir, 'readme-daily-batch.json');
-    writeFileSync(readmeMinPath, JSON.stringify({
-      as_of_date: '2026-11-27',
-      items: [mkInputItem(1)],
-    }, null, 2));
-    const rReadme = await runCliMem(['daily-batch', '--db', ':memory:', '--input', readmeMinPath, '--limit', '10']);
-    assert.equal(rReadme.code, 0, rReadme.stderr);
-    const jReadme = JSON.parse(rReadme.stdout);
-    assert.equal(jReadme.ok, true);
-    assert.equal(jReadme.batch_report.ingested.length, 1);
-    assert.equal(jReadme.batch_report.gate1a[0].proceed_to_gate1b, true);
-    assert.equal(jReadme.batch_report.gate1b[0].status, 'gate1b_pending');
-    assert.equal(jReadme.batch_report.evaluations.length, 0);
   });
 });
 
@@ -2778,7 +2497,6 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
   const { resolve } = await import('node:path');
   const { sha256Hex } = await import('../src/store.mjs');
   const { detectRawPii, sanitizeDiagnosticText } = await import('../src/contracts.mjs');
-  const { replayBatchIntoStore } = await import('../src/history-import.mjs');
 
   // Live Bug 3: "3层交叉胶合板" must NOT be flagged or redacted as a building floor unit
   assert.equal(detectRawPii('是否为至少18 mm厚的3层交叉胶合板？'), null);
@@ -2865,17 +2583,6 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
     const expResRaw = readFileSync(join(expReportDir, 'result.json'), 'utf8');
     assert.equal(expResRaw.includes(syntheticEmail), false, '#14 write point 2 (export-report) must redact email');
     assert.match(expResRaw, /\[REDACTED_EMAIL\]/);
-
-    // Write point 4: src/history-import.mjs replayBatchIntoStore (result_sha256 matches redacted resultBytes)
-    const histStore = openSelectionStore(':memory:');
-    const r59Prof = JSON.parse(readFileSync(resolve('docs/design/reference-profile.r59.draft.json'), 'utf8'));
-    const replayed = replayBatchIntoStore(histStore, { batch: structuredClone(piiBatchObj), profile: r59Prof });
-    const { selection_ledger: presentationLedger, ...exportedScores } = JSON.parse(expResRaw);
-    assert.equal(presentationLedger.mode, 'assembly');
-    assert.deepEqual(exportedScores, JSON.parse(replayed.result_bytes));
-    const replayBytesSha = sha256Hex(replayed.result_bytes);
-    assert.equal(replayed.result_sha256, replayBytesSha, '#14 historical replay must match the redacted scoring result before the SQLite presentation ledger is attached');
-    histStore.close();
 
     // A receipt-backed single-product export persists the digest of the published, redacted bytes.
     const pipeDbPath = join(dir, 'pipe-exp.sqlite');

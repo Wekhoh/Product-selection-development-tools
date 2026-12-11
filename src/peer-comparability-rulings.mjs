@@ -1,5 +1,6 @@
 import { finite, nonemptyStr } from './utils/objects.mjs';
 import { resolveScenarioComparabilityLinkage } from './scoring.mjs';
+import { describePricingPool, pricingReferencePeer, referencePriceEvidence } from './price-band.mjs';
 
 const asinOf = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
 
@@ -134,8 +135,7 @@ export function applyPeerComparabilityRulings(candidate, rulings, { currentSpecS
   }
 
   out.peer_comparability_rulings = merged;
-  checkSelectionPriceCoverage(out);
-  return out;
+  return checkSelectionPriceCoverage(out);
 }
 
 function isCompanionHolidayPeakOnlyPeriod(p) {
@@ -186,19 +186,66 @@ export function primaryPricingAsins(candidate) {
     ...periods.flatMap(period => currentPricingScenarios(candidate, period).flatMap(scenarioAsins))].filter(Boolean));
 }
 
-export function checkSelectionPriceCoverage(candidate, hasPricing = candidate.selection_checks?.price_band) {
-  delete candidate.selection_checks?.uncovered_band_low_usd;
-  if (!hasPricing) return;
+// Project signed rulings from the original observations. Both manual adjudication and
+// batch assembly call this before measuring scenario coverage against the new floor.
+export function checkSelectionPriceCoverage(source, hasPricing = source.selection_checks?.price_band) {
+  const candidate = { ...source, selection_checks: { ...source.selection_checks } };
+  const checks = candidate.selection_checks;
+  if (checks.price_coverage_hold) {
+    delete checks.price_coverage_hold;
+    if (candidate.selection_hold === 'pending_evidence') delete candidate.selection_hold;
+  }
+  delete checks.uncovered_band_low_usd;
+  const analysis = source.price_band_analysis;
+  if (analysis?.mainstream_pool && source.peer_comparability_rulings?.length) {
+    const previous = source.screening?.reference_price_usd;
+    const original = analysis.before_peer_rulings ?? { mainstream_pool: analysis.mainstream_pool, guardrail: analysis.guardrail,
+      mature_regular_band: analysis.mature_regular_band, reference: previous, price_band: checks.price_band };
+    const pool = original.mainstream_pool.filter(peer => {
+      const ruling = resolveScenarioComparabilityLinkage(null, source, { peerAsinOverride: peer.asin, includeAdvisoryReview: false });
+      return !['confirmed_excluded', 'pending_evidence'].includes(ruling?.status);
+    });
+    if (pool.length !== original.mainstream_pool.length || analysis.before_peer_rulings) {
+      const { band, guardrail, anchorWarnings, observedPrices } = describePricingPool(pool, original.guardrail,
+        analysis.all_under_90d_blue_ocean, analysis.top_amber_banner_zh);
+      const anchorKeys = Object.keys(original.guardrail ?? {});
+      const retainedBasis = Object.fromEntries(Object.entries(original.mature_regular_band ?? {}).filter(([key]) => !anchorKeys.includes(key)));
+      const regular = pool.length ? { ...retainedBasis, ...anchorWarnings, ...observedPrices, peer_count: pool.length } : null;
+      candidate.price_band_analysis = { ...analysis, before_peer_rulings: original, mainstream_pool: pool,
+        mainstream_count: pool.length, band, mature_regular_band: regular, regular_band_reference: regular, guardrail };
+      const ref = pricingReferencePeer(pool.filter(peer => peer.fulfillment === 'FBA'), original.reference?.target_variant_asin, band.p50_usd);
+      const prices = ref ? [band.p25_usd, ref.net_price_usd, band.p75_usd] : [];
+      const refEvidence = ref && referencePriceEvidence(ref.asin, ref.net_price_usd, prices, original.reference?.evidence ?? [],
+        { flexible: ref.flexible_comparable_pricing, priceOnly: ref.price_reference_only });
+      candidate.screening = { ...source.screening, reference_price_usd: ref ? {
+        ...(asinOf(ref.asin) === asinOf(original.reference?.target_variant_asin) ? original.reference : {}), ...refEvidence,
+        ...(original.reference?.value_range && { value_range: refEvidence.supported_price_range }),
+      } : { unit: 'USD', value: null, matched_spec: false } };
+      const calibration = source.sp_api_calibration;
+      if (calibration && (!ref || asinOf(calibration.asin) !== asinOf(ref.asin))) {
+        candidate.sp_api_calibration = { ...calibration, finalist_calibration_complete: false };
+        checks.finalist_calibrated = false;
+      }
+      checks.price_band = Boolean(ref && original.price_band);
+      if (!ref) {
+        checks.price_coverage_hold = !candidate.selection_hold;
+        candidate.selection_hold = 'pending_evidence';
+      }
+    }
+  }
+  if (!hasPricing && !checks.price_band) return candidate;
   const ref = candidate.screening?.reference_price_usd;
   const bounds = [candidate.price_band_analysis?.band?.p25_usd, ref?.value,
     ref?.value_range?.[0], ref?.supported_price_range?.[0]].filter(finite);
-  if (!bounds.length) return;
+  if (!bounds.length) return candidate;
   const low = Math.min(...bounds);
   const periods = collectPrimaryContainersForChecks(candidate);
   const coversLow = period => currentPricingScenarios(candidate, period).some(sc =>
     sc.coherent === true && finite(sc.cost_ledger?.price_usd) && sc.cost_ledger.price_usd <= low);
   if (!periods.length || !periods.every(coversLow)) {
     candidate.selection_checks.uncovered_band_low_usd = low;
+    checks.price_coverage_hold = !candidate.selection_hold;
     candidate.selection_hold = 'pending_evidence';
   }
+  return candidate;
 }

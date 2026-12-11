@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Stage-2 reusable 4x4 annotated visual contact-sheet PNG generator (DECISIONS.md 2026-11-19).
+Annotated landscape contact sheets for Amazon peers and 1688 sourcing offers.
 Supports offline local image paths (for deterministic tests and cached thumbnails) as well as
 HTTP/HTTPS image URLs with polite timeouts and graceful [NO IMAGE] fallback.
 Outputs a crisp white 1px-hairline grid annotated with #idx, ASIN, price/promo, monthly sales,
@@ -335,34 +335,40 @@ def render_contact_sheet(
     base_dir: Path | None = None,
     offline: bool = False,
     timeout: float = 10.0,
+    originals_dir: Path | None = None,
 ) -> dict[str, Any]:
     resolved_mode = (mode or "amazon").strip().lower()
     if resolved_mode not in ("amazon", "1688"):
         raise ValueError("mode must be 'amazon' or '1688'.")
-    if resolved_mode == "1688":
-        cols = 5 if cols is None else cols
-        rows = 8 if rows is None else rows
-        cell_width = 300 if cell_width is None else cell_width
-        cell_height = 360 if cell_height is None else cell_height
-        default_title = "Gate-1B 1688 Search Offers Contact Sheet"
-    else:
-        cols = 4 if cols is None else cols
-        rows = 4 if rows is None else rows
-        cell_width = 360 if cell_width is None else cell_width
-        cell_height = 440 if cell_height is None else cell_height
-        default_title = "Stage-2 Visual Peer Contact Sheet"
+    cols = 8 if cols is None else cols
+    rows = (3 if resolved_mode == "1688" else 2) if rows is None else rows
+    default_title = "Gate-1B 1688 Search Offers Contact Sheet" if resolved_mode == "1688" else "Stage-2 Visual Peer Contact Sheet"
     resolved_title = scrub_pii_label(title, default_title) or default_title
     if cols < 1 or rows < 1:
         raise ValueError("cols and rows must be positive integers.")
     max_items = min(cols * rows, 40) if resolved_mode == "1688" else (cols * rows)
-    selected = items[:max_items]
+    if len(items) > max_items:
+        pages = []
+        for offset in range(0, len(items), max_items):
+            page_number = len(pages) + 1
+            page_path = output_path if offset == 0 else output_path.with_name(f"{output_path.stem}-{page_number}{output_path.suffix}")
+            tiles = [dict(item, tile_index=i + 1) for i, item in enumerate(items[offset:offset + max_items])]
+            page = render_contact_sheet(tiles, page_path, title=title, mode=mode, cols=cols, rows=rows,
+                                        cell_width=cell_width, cell_height=cell_height, base_dir=base_dir,
+                                        offline=offline, timeout=timeout, originals_dir=originals_dir)
+            pages.append(page)
+        return {**pages[0], "pages": pages, "items_total": len(items), "items_rendered": len(items),
+                "images_loaded": sum(page["images_loaded"] for page in pages),
+                "images_missing": sum(page["images_missing"] for page in pages),
+                "rows": [dict(row, sheet_index=i) for i, page in enumerate(pages, 1) for row in page["rows"]]}
+    selected = items
     actual_rows = max(1, (len(selected) + cols - 1) // cols) if selected else 1
 
-    header_h = 64
-    pad = 16
-    gap = 12
-    canvas_w = pad * 2 + cols * cell_width + (cols - 1) * gap
-    canvas_h = header_h + pad + actual_rows * cell_height + (actual_rows - 1) * gap + pad
+    header_h, pad, gap = 56, 8, 4
+    canvas_w = 1536 if cell_width is None else pad * 2 + cols * cell_width + (cols - 1) * gap
+    canvas_h = 768 if cell_height is None else header_h + pad * 2 + rows * cell_height + (rows - 1) * gap
+    cell_width = (canvas_w - pad * 2 - (cols - 1) * gap) // cols
+    cell_height = (canvas_h - header_h - pad * 2 - (rows - 1) * gap) // rows
 
     canvas = Image.new("RGB", (canvas_w, canvas_h), (255, 255, 255))
     draw = ImageDraw.Draw(canvas)
@@ -384,6 +390,7 @@ def render_contact_sheet(
     missing = 0
     resolved_base = base_dir or Path.cwd()
     manifest_rows: list[dict[str, Any]] = []
+    gallery_views: dict[int, list[int]] = {}
     observed_children_by_parent: dict[str, set[str]] = {}
     if resolved_mode == "amazon":
         for raw_it in items:
@@ -405,15 +412,24 @@ def render_contact_sheet(
         # Hairline cell border
         draw.rectangle([x0, y0, x1 - 1, y1 - 1], fill=(255, 255, 255), outline=(224, 224, 224), width=1)
 
-        footer_h = 98 if resolved_mode == "1688" else 122
+        footer_h = min(98 if resolved_mode == "1688" else 122, cell_height // 2)
         img_box_h = cell_height - footer_h
         img_pad = 10
         img_w = cell_width - img_pad * 2
-        img_h = max(80, img_box_h - img_pad * 2)
+        img_h = max(1, img_box_h - img_pad * 2)
 
         img, source_kind = fetch_image(item, resolved_base, offline=offline, timeout=timeout)
         if img is not None:
             loaded += 1
+            if originals_dir is not None:
+                originals_dir.mkdir(parents=True, exist_ok=True)
+                stem = f"{output_path.stem}-{i + 1}"
+                img.save(originals_dir / f"{stem}.png", format="PNG")
+                for j, url in enumerate(item.get("gallery_urls") or []):
+                    extra, _ = fetch_image({"image_url": url}, resolved_base, offline=offline, timeout=timeout)
+                    if extra is not None:
+                        extra.save(originals_dir / f"{stem}-view-{j}.png", format="PNG")
+                        gallery_views.setdefault(i, []).append(j)
             thumb = ImageOps.contain(img, (img_w, img_h))
             tx = x0 + img_pad + (img_w - thumb.width) // 2
             ty = y0 + img_pad + (img_h - thumb.height) // 2
@@ -436,6 +452,8 @@ def render_contact_sheet(
             badge_w_left = 46
         else:
             tile_int = int(idx_num) if isinstance(idx_num, int) and not isinstance(idx_num, bool) else (i + 1)
+            if isinstance(item.get("idx"), str) and not item["idx"].isdigit():
+                idx_num = item["idx"]
             idx_label = f"#{int(idx_num):02d}" if isinstance(idx_num, int) and not isinstance(idx_num, bool) else f"#{truncate(scrub_pii_label(idx_num, str(i + 1)), 8)}"
             badge_w_left = max(46, len(idx_label) * 10 + 16)
         draw.rectangle([x0 + 8, y0 + 8, x0 + 8 + badge_w_left, y0 + 32], fill=(17, 17, 17))
@@ -514,7 +532,7 @@ def render_contact_sheet(
             )
             continue
 
-        # Optional cluster badge top-right (Amazon 4x4 mode)
+        # Optional cluster badge at the top right of each Amazon tile.
         raw_cluster = item.get("cluster")
         cluster = scrub_pii_label(raw_cluster, "") if isinstance(raw_cluster, str) and raw_cluster.strip() else None
         if cluster:
@@ -662,21 +680,23 @@ def render_contact_sheet(
         "width": canvas_w,
         "height": canvas_h,
         "rows": manifest_rows,
+        **({"gallery_views": gallery_views} if gallery_views else {}),
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Render an annotated peer (4x4) or 1688 search-offer (5x8 up to 40 offers) contact sheet PNG.")
+    parser = argparse.ArgumentParser(description="Render landscape peer or 1688 offer sheets, paging long lists in their original order.")
     parser.add_argument("--input", required=True, help="JSON file containing a list of items/offers or { title, offers[]|items[] }.")
     parser.add_argument("--output", required=True, help="Output PNG file path.")
     parser.add_argument("--title", default=None, help="Header title override.")
-    parser.add_argument("--mode", choices=("auto", "amazon", "1688"), default="auto", help="Sheet mode: auto (default), amazon (4x4), or 1688 (5x8 up to 40 offers).")
-    parser.add_argument("--cols", type=int, default=None, help="Grid columns (default: 4 for amazon, 5 for 1688).")
-    parser.add_argument("--rows", type=int, default=None, help="Grid rows (default: 4 for amazon, 8 for 1688).")
-    parser.add_argument("--cell-width", type=int, default=None, help="Cell width in pixels (default: 360 for amazon, 300 for 1688).")
-    parser.add_argument("--cell-height", type=int, default=None, help="Cell height in pixels (default: 440 for amazon, 360 for 1688).")
+    parser.add_argument("--mode", choices=("auto", "amazon", "1688"), default="auto", help="Sheet mode: auto (default), amazon (8x2), or 1688 (8x3).")
+    parser.add_argument("--cols", type=int, default=None, help="Grid columns (default: 8).")
+    parser.add_argument("--rows", type=int, default=None, help="Grid rows (default: 2 for amazon, 3 for 1688).")
+    parser.add_argument("--cell-width", type=int, default=None, help="Override the cell width in pixels (default canvas width: 1536).")
+    parser.add_argument("--cell-height", type=int, default=None, help="Override the cell height in pixels (default canvas height: 768).")
     parser.add_argument("--timeout", type=float, default=10.0, help="HTTP fetch timeout in seconds.")
     parser.add_argument("--offline", action="store_true", help="Disable HTTP image fetches; only load local image_path.")
+    parser.add_argument("--originals-dir", help="Keep full-resolution decoded source photos beside generated evidence.")
     parser.add_argument("--manifest-out", default=None, help="Optional JSON manifest output path.")
     args = parser.parse_args(argv)
 
@@ -719,6 +739,7 @@ def main(argv: list[str] | None = None) -> int:
         base_dir=in_path.parent,
         offline=args.offline,
         timeout=args.timeout,
+        originals_dir=Path(args.originals_dir) if args.originals_dir else None,
     )
     if args.manifest_out:
         m_path = Path(args.manifest_out).resolve()
@@ -727,6 +748,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # Emit compact ASCII-safe JSON summary to stdout (without raw local username paths).
     stdout_summary = {k: v for k, v in summary.items() if k != "output_path"}
+    if "pages" in summary:
+        stdout_summary["pages"] = [{k: v for k, v in page.items() if k != "output_path"} |
+                                   {"output_name": Path(page["output_path"]).name} for page in summary["pages"]]
     stdout_summary["output_name"] = Path(summary["output_path"]).name
     sys.stdout.write(json.dumps(stdout_summary, ensure_ascii=False, indent=2) + "\n")
     return 0

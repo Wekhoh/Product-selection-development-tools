@@ -8,6 +8,7 @@ import {
   evaluateEarlyScreen,
   ledgerMeetsMarginFloor,
   netReferral,
+  targetGoodsCnyFor30Pct,
 } from '../src/economics.mjs';
 import {
   BARE_GOODS_DISCLOSURE_ZH,
@@ -43,6 +44,15 @@ test('a whole-shipment ledger uses refunded net revenue and keeps advertising se
   assert.equal(out.advertising_15pct_usd, 7.5);
   assert.equal(out.advertising_scenario_contribution_usd, 10.5);
   assert.equal(out.advertising_scenario_margin, 0.21875);
+});
+
+test('a 30 percent procurement ceiling always rounds down to a payable cent', () => {
+  const fx = { fx_cny_per_usd: 7 };
+  assert.equal(targetGoodsCnyFor30Pct({ procurement_cap_at_30pct_usd: 16.3169 }, fx), 114.21);
+  assert.equal(targetGoodsCnyFor30Pct({ landed_domestic_cap_at_30pct_cny: -1.231, bare_goods_screening: true }), -1.24);
+  const landed = { landed_domestic_cap_at_30pct_cny: 121.2183, lines: [{ id: 'domestic_freight', amount_usd: 1 }] };
+  assert.equal(targetGoodsCnyFor30Pct(landed, fx), 114.21);
+  assert.equal(targetGoodsCnyFor30Pct({ procurement_cap_at_30pct_usd: 16.3 }, fx), 114.10);
 });
 
 test('a missing applicable cost blocks complete margin, while evidenced zero remains zero', () => {
@@ -989,7 +999,7 @@ test('Issue #5 adversarial review regressions: cartons[] vs actual_weight_kg_per
   assert.equal(underbilledPartialCarton.amount_usd, null);
   assert.equal(underbilledPartialCarton.weight_conflict, true);
 
-  // 3) Mixed usd_per_unit + structured per-kg/carton keys must NEVER bypass A4 conflict checks in profit-check or CLI reverse-1688
+  // 3) Mixed usd_per_unit + structured per-kg/carton keys must NEVER bypass A4 conflict checks in the profit check
   const mixedBypassHh = {
     usd_per_unit: 0.27,
     bond_included: true,
@@ -1018,20 +1028,6 @@ test('Issue #5 adversarial review regressions: cartons[] vs actual_weight_kg_per
   });
   assert.equal(hcMixed.realized_2027_off_peak.status, 'needs_calculator_verification');
   assert.equal(hcMixed.realized_2027_off_peak.margin, null);
-
-  await withTempDirAsync('issue5-mixed-cli-', async dir => {
-    const specPath = join(dir, 'rev-mixed.json');
-    writeFileSync(specPath, JSON.stringify({
-      fx_cny_per_usd: 7.0,
-      pkg: ISSUE5_BASE_STD_PKG,
-      headhaul: mixedBypassHh,
-      quote: { goods_cny_total: 5000, order_units: 100 },
-    }), 'utf8');
-    const { code, stdout } = await runCliMem(['reverse-1688', '--db', join(dir, 't.sqlite'), '--input', specPath]);
-    assert.equal(code, 0);
-    const parsed = JSON.parse(stdout);
-    assert.equal(parsed.reverse_1688.solution.status, 'needs_calculator_verification');
-  });
 
   // 4) Conflicting outer order_units (100) vs headhaul.order_units (200) must reject consistently across ALL entrypoints
   const orderConflictHh = {
@@ -1196,4 +1192,33 @@ test('Issue #23 (ADR-0001): steady-state multi-warehouse $0 placement decouples 
     profile_revision: 59,
   });
   assert.equal(g1aScopeBlock.status, 'sensitivity_only');
+});
+
+
+test('profit healthcheck charges mature 15% ads against selling price with refund-net denominator and volumetric headhaul counts partial last cartons', async () => {
+  const { calculateProfitHealthcheck2027, computeHeadhaulWithA4Rules } = await import('../src/fba-calculator.mjs');
+  const { makeStandardGate1AScenario } = await import('./helpers/checkout-fixtures.mjs');
+  const { BUSINESS_THRESHOLDS } = await import('../src/business-thresholds.mjs');
+  const profitSpec = {
+    ...makeStandardGate1AScenario({ price_usd: 50, ongoing_coupon_usd: 5, refund_fraction: 0.2 }),
+    goods_cny_per_unit: 50,
+  };
+  const healthcheck = calculateProfitHealthcheck2027(profitSpec);
+  const result = healthcheck.realized_2027_off_peak;
+  assert.equal(healthcheck.net_effective_price_usd, 45);
+  assert.equal(result.status, 'verified');
+  const expectedMature = (result.contribution_usd - BUSINESS_THRESHOLDS.ad_sensitivity_fraction * 45) / 36;
+  assert.ok(Math.abs(result.ad_15pct_margin - expectedMature) < 1e-9);
+  const pending = calculateProfitHealthcheck2027({ ...profitSpec, headhaul_usd: undefined });
+  assert.equal(pending.realized_2027_off_peak.ad_15pct_margin, null);
+
+  for (const count of [{ carton_count: 4 }, {}]) {
+    const hh = computeHeadhaulWithA4Rules({
+      ...count, units_per_carton: 30, carton_cm: [60, 50, 40], weight_per_carton_kg: 15,
+      actual_weight_kg_total: 52, rate_cny_per_kg: 10.5, bond_cny_per_kg: 0,
+    }, 7, 100, { isR59: true });
+    assert.equal(hh.amount_usd, 1.2);
+    assert.equal(hh.a4_applied.volumetric_weight_kg_total, 80);
+    assert.equal(hh.a4_applied.billed_total_kg, 80);
+  }
 });
