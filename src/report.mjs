@@ -9,9 +9,10 @@ import {
 import { extractNewcomerReviewOriginBreakdown } from './observations.mjs';
 import { R58_FONT_FACE_CSS } from './report-fonts.mjs';
 import {
-  packagingRescues, renderCardChecks, renderHoldingLedger, renderSelectionLedger, renderSpecPair,
+  goodsTargetText, packagingRescues, renderCardChecks, renderHoldingLedger, renderSelectionLedger, renderSpecPair,
   resolveR59FactoryInquiryChecklist, resolveR59ReturnCauseDiagnosis,
 } from './report-selection.mjs';
+import { procurementCapScenarios } from './selection-ledger.mjs';
 import { R58_STUDIO_CSS, R58_AI_SECTIONS_CSS } from './report-studio-css.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { isUsableActivePricingScenario, resolveScenarioComparabilityLinkage } from './scoring.mjs';
@@ -880,16 +881,7 @@ function extractMetricsSnapshot(candidate, rev = candidate?.profile_revision ?? 
     const u = procLine?.order_units ?? domLine?.order_units ?? si?.order_units ?? si?.complete_saleable_sets ?? null;
     return finite(u) && u > 0 ? u : null;
   }));
-  const capCandidateScenarios = activeLedgers.length
-    ? scenarios.filter(s => activeLedgers.includes(s?.input?.calculation))
-    : scenarios.filter(s => {
-      const cl = s?.input?.cost_ledger;
-      const c = s?.input?.calculation;
-      if (!c || cl?.sensitivity_only === true || cl?.sensitivity_only === 'true') return false;
-      if (s?.input?.coherent === false) return false;
-      if (validatedRefPrice && finite(c.price_usd) && c.price_usd > validatedRefPrice[1] + 1e-6) return false;
-      return true;
-    });
+  const capCandidateScenarios = procurementCapScenarios(target);
   const landedCapUsd = hasUnresolvedComparability ? null : minMaxRange(capCandidateScenarios.map(s => s?.input?.calculation?.landed_domestic_cap_at_30pct_usd));
   const landedCapCny = hasUnresolvedComparability ? null : minMaxRange(capCandidateScenarios.map(s => {
     const c = s?.input?.calculation;
@@ -900,9 +892,8 @@ function extractMetricsSnapshot(candidate, rev = candidate?.profile_revision ?? 
       ? c.landed_domestic_cap_at_30pct_usd * fx
       : null;
   }));
-  const targetGoodsCnyAt30Pct = hasUnresolvedComparability ? null : minMaxRange(
-    capCandidateScenarios.map(s => targetGoodsCnyFor30Pct(s.input.calculation, s.input.cost_ledger)),
-  );
+  const goodsCaps = capCandidateScenarios.map(s => targetGoodsCnyFor30Pct(s.input.calculation, s.input.cost_ledger));
+  const targetGoodsCnyAt30Pct = !hasUnresolvedComparability && goodsCaps.every(finite) ? minMaxRange(goodsCaps) : null;
   const stressMargins = minMaxRange(
     array(target?.diagnostics?.economics?.stress_scenarios)
       .filter(st => st?.excluded_from_active_pricing !== true)
@@ -2151,10 +2142,7 @@ function renderR58SculpturalLedger(snapshot, queueLabel) {
       const caps = snapshot.targetGoodsCnyAt30Pct;
       let targetGoodsHint = '';
       if (caps) {
-        const target = caps.at(-1) < 0
-          ? `30% 毛利对应拿货价上限 ¥${escape(rangeText(caps))}，即使货价为零也未达标`
-          : `需把拿货价压到 ¥${escape(rangeText(caps))} 才达标`;
-        targetGoodsHint = ` · <span class="ink-fail">${target}</span>`;
+        targetGoodsHint = ` · <span class="ink-fail">${goodsTargetText(caps)}</span>`;
       }
       deltaHtml = `<span class="ink-fail">${SVG_DOWN} ${escape(numberText(pts))} pts 低于红线</span> · <span class="muted">${snapshot.isSensitivity ? '同精度试算' : '广告前净毛利'}</span>${targetGoodsHint}`;
     } else if (snapshot.marginFloorStatus === 'cross') {
@@ -3508,6 +3496,6 @@ export function renderReport(result, batch = {}, reportOptions = {}) {
   ${renderComparisonMatrix(candidates, originals, reportSnaps, rev, procurementColumn)}
   ${r59PackagingRedesignAppendix(packaging)}
   ${r57BatchContext(presentation)}
-  ${renderHoldingLedger(result, reportSnaps, packaging, { escape, reasonText, rangeText })}
+  ${renderHoldingLedger(result, reportSnaps, packaging, { escape, reasonText })}
   <footer class="report-footer"><p>评分反映本轮证据与已确认试评规则。未知不按零计，不把已知部分折算为100分；初步评分、供应验证、主人决定与实际经营效果分别核验。</p><p>规则版本：修订 ${escape(result?.profile_revision ?? '未知')} · 离线单文件零外部请求</p></footer></main></body></html>`;
 }

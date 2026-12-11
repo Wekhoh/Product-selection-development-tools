@@ -934,6 +934,44 @@ test('resuming an open batch after midnight keeps its start and accepts observat
   assert.equal(closed.observationWindow().containsObservation('2026-11-28T00:03:01Z'), false);
 });
 
+test('new and rechecked cards use today’s US lookup cutoff on open runs and the sealed day on fixed replays', async () => {
+  await withTempDirAsync('card-observation-day-', async dir => {
+    const startedAt = '2026-11-29T07:58:00Z'; // Nov 28 in the US store
+    for (const fixed of [false, true]) {
+      let now = startedAt;
+      const store = openSelectionStore(':memory:', { now: () => new Date(now) });
+      const batchId = fixed ? 'fixed' : 'open';
+      const calls = [];
+      const enqueue = id => {
+        store.upsertCandidateForm({ form_id: id, label: id, buyer_task: 'Store parts', target_child_asin: 'B0SYNPEER1',
+          saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }] });
+        return storeLead(store, id);
+      };
+      try {
+        const repeat = enqueue('repeat');
+        const options = { store, batchId, profile: loadR59Profile(), limit: 2, maxWaves: 0,
+          batchStartedAt: startedAt, batchCompletedAt: fixed ? startedAt : undefined, reportDir: join(dir, batchId),
+          specBaseDir: dir, receiptStoreDir: dir, providers: { providerLookup(request) {
+            calls.push([request.form_id, request.observation_cutoff_date]);
+            throw new Error('Synthetic lookup awaits a market receipt');
+          } } };
+        const first = await runSelectionAgentLoop(options);
+        assert.deepEqual(calls, [['repeat', day]]);
+        assert.deepEqual(store.reservoir.resumeWaiting({ waitReason: first.checkpoint.wait_reason }), [repeat.reservoir_id]);
+        enqueue('fresh');
+        calls.length = 0;
+        now = '2026-11-29T08:02:00Z';
+        await runSelectionAgentLoop(options);
+        const expectedDay = fixed ? day : '2026-11-29';
+        assert.deepEqual(calls.sort(), [['fresh', expectedDay], ['repeat', expectedDay]]);
+        assert.deepEqual(store.db.prepare('SELECT card_as_of_date FROM reservoir_items').all().map(r => r.card_as_of_date),
+          [expectedDay, expectedDay]);
+        assert.equal(store.db.prepare('SELECT as_of_date FROM selection_runs').get().as_of_date, day);
+      } finally { store.close(); }
+    }
+  });
+});
+
 test('an observation outside the batch cannot bind a sibling form or part of a multi-form lead', async () => {
   await withTempDirAsync('observation-window-', async dir => {
     const store = openSelectionStore(':memory:');
@@ -2254,8 +2292,14 @@ test('rechecking a card held on patent view_gaps re-enters Step5 with new factor
           },
         },
       });
-      assert.equal(pass1.status, 'max_waves', JSON.stringify(pass1));
-      assert.equal(pass1.selection_ledger.dispositions.pending_evidence, 1);
+      assert.equal(pass1.status, 'waiting_for_evidence');
+      assert.equal(pass1.checkpoint.wait_reason, 'wait_1688_gallery');
+      const parked = store.db.prepare('SELECT next_action, entry_json, decision_json FROM selection_run_cards WHERE reservoir_id=?')
+        .get(lead.reservoir_id);
+      assert.equal(parked.next_action, 'factory_1688_views');
+      assert.ok(parked.entry_json);
+      assert.equal(parked.decision_json, null);
+      assert.deepEqual(store.reservoir.resumeWaiting({ batchId: pass1.batch_id, dryRun: true }), [lead.reservoir_id]);
 
       // Pass 2: Supply factory_1688_images + cleaned search_terms + 24m monthlyList + keyword_trend + asin_sales_trend + SP-API catalog bullets + reverse-kw peer titles, and recheck!
       const inv2 = structuredClone(inv);
@@ -2313,8 +2357,7 @@ test('rechecking a card held on patent view_gaps re-enters Step5 with new factor
         },
       }));
       inv2.raw_receipt_files.push('catreport-24m.json', 'kwtrend-main.json', 'asintrend-peer.json', 'spapi-cat-bullets.json', 'kwasin-reverse.json', 'asinlist-kw.json');
-      store.db.prepare("UPDATE reservoir_items SET status='queued', claim_batch_id=NULL, manual_recheck_requested=1 WHERE reservoir_id=?")
-        .run(lead.reservoir_id);
+      assert.deepEqual(store.reservoir.resumeWaiting({ waitReason: 'wait_1688_gallery' }), [lead.reservoir_id]);
 
       let refreshed = null;
       let pass2RightsCalls = 0;

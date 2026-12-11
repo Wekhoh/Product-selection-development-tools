@@ -27,7 +27,7 @@ export function reportedVariationCount(row) {
 }
 
 export function listingRatingCount(row) {
-  const fields = ['rating_count', 'ratingCount', 'total_rating_count', 'totalRatingCount'];
+  const fields = ['rating_count', 'ratingCount', 'total_rating_count', 'totalRatingCount', 'ratings'];
   const valid = value => Number.isSafeInteger(value) && value >= 0;
   const usSummary = Array.isArray(row?.summaries) && row.summaries.find(summary =>
     (summary?.marketplaceId ?? summary?.marketplace_id) === 'ATVPDKIKX0DER');

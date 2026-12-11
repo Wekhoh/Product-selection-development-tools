@@ -3827,7 +3827,8 @@ test('Stage-1 regulatory pre-screen, #17/#21 null & registry-failure guards, Mar
   const { review_count: _count, ...peer } = mktInput.peers[0];
   const rawCount = fields => parseMarketObservationResult(marketOutput(), { ...mktInput, peers: [{ ...peer, ...fields }] })
     .peer_observations[0].mandatory_facts.review_count;
-  assert.equal(rawCount({ ratings: 5, reviews: 1 }), null);
+  assert.equal(rawCount({ ratings: 5, reviews: 1 }), 5);
+  assert.equal(rawCount({ ratings: 4.6, reviews: 1 }), null);
   assert.equal(rawCount({ ratings: 5, totalRatingCount: 84 }), 84);
   const validMktJudge = parseMarketObservationResult(marketOutput(), mktInput);
   assert.equal(validMktJudge.peer_observations[0].qualitative_judgment.bucket, 'veteran_clearance_or_war');
@@ -4210,6 +4211,20 @@ test('ten verbose peers stay inside the market fact sheet with visuals, dated ch
     assert.ok(peer.main_image_ref);
     assert.equal(peer.written_review_origin_sample.vine, 1);
   }
+});
+
+test('market observation binds SellerSprite imageUrl and main_image photos to their own ASINs', () => {
+  const peers = [
+    { asin: 'B000000001', imageUrl: SYNTH_PNG_DATA_URI },
+    { asin: 'B000000002', main_image: SYNTH_PNG_DATA_URI },
+  ];
+  const input = { form_id: 'drawer', buyer_task: 'Replace a handle', peers };
+  const content = buildMarketObservationRequest(input).input.at(-1).content;
+  assert.deepEqual(JSON.parse(content[0].text).peers.map(peer => peer.main_image_ref),
+    peers.map(peer => 'Photo ' + peer.asin));
+  assert.deepEqual(content.slice(1).map(part => part.text ?? part.image_url), [
+    '[Peer ASIN B000000001 Photo]', SYNTH_PNG_DATA_URI, '[Peer ASIN B000000002 Photo]', SYNTH_PNG_DATA_URI,
+  ]);
 });
 
 // Point this opt-in verification at a disposable copy of the sealed owner ledger.

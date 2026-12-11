@@ -3,21 +3,22 @@ import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
 import { rebaseCardEvidence, resolveWorkflowImages } from './selection-artifacts.mjs';
 import { dirname, resolve } from 'node:path';
 import { comparablePageObservation, comparableSearchAt, monthlySales } from './comparable-demand.mjs';
-import { resolveTargetChildSalesObservation, validEvidenceDate, toUsSiteCalendarDate, calendarDayDiff, isWrittenReviewRow, listingRatingCount,
+import { resolveTargetChildSalesObservation, validEvidenceDate, toUsSiteCalendarDate, calendarDayDiff, isWrittenReviewRow, listingRatingCount, reportedVariationCount,
   trailing30DayWindow, calendarMonthWindow, latestObservations } from './observations.mjs';
 import { latestPublicDesignGrants, patentObservationDay } from './design-patent-scope.mjs';
 import { variantSkuTokens, verifyReviewVariantOwnership } from './provider-guards.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { packageWithBareWeightFloor } from './evergreen-scenario.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
-import { pricingReferencePeer, referencePriceEvidence, resolveAgeDays, resolveFulfillment, resolveListingNetPrice, searchListingPackage, splitSearchPageSubForms } from './price-band.mjs';
+import { listingDiscountTerms, pricingReferencePeer, referencePriceEvidence, resolveAgeDays, resolveFulfillment, resolveListingNetPrice, searchListingPackage, splitSearchPageSubForms } from './price-band.mjs';
 import { collectCatalogItemNodes, extractSpApiPeerPackagesFromRawPayloads } from './adapters/sp-api.mjs';
+import { categoryReturnForLeaf } from './adapters/category-return.mjs';
 import { computeIntraBandFeeCliffOffers2027, computeMatchedPeerMedianPackage, lookupVerified2027ReturnThreshold } from './fba-calculator.mjs';
 import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
 import { checkSelectionPriceCoverage, scenarioAsins } from './peer-comparability-rulings.mjs';
 import { hasEnvelopeFailureMarkers, isFailedOrEmptyRawReceipt, isFailedUnwrappedBody,
   resolveReceiptFile, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
-import { categoryMarketSample, ingestSellerSpriteMonthlyArchiveMarket } from './adapters/sellersprite.mjs';
+import { ASIN_EXACT_RE, categoryMarketSample, ingestSellerSpriteMonthlyArchiveMarket } from './adapters/sellersprite.mjs';
 import { extractSifThreeTierBidPlan } from './adapters/sif.mjs';
 import { workflowFactDigest } from './adapters/task-receipt.mjs';
 import { packSpecMatcherInputs, specMatcherImages, specMatcherPeerPhoto } from './openai/peer-spec-matches.mjs';
@@ -873,34 +874,45 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
   });
   const ratingCounts = supplementalRatingCounts(rawPayloads, peers.selected, ratingObservations, window, receiptLedger);
   const marketObservationResult = currentMarketObservation(marketObservation, listings, keepaHistory, observationWindow, window);
+  const declaredCalibration = entry.sp_api_calibration_inputs;
+  const formAsin = asinOf(form.target_child_asin ?? entry.form?.target_child_asin);
+  const declaredAsin = asinOf(declaredCalibration?.asin);
+  const physicalCalibrationAsin = [formAsin, declaredAsin].find(asin => ASIN_EXACT_RE.test(asin) &&
+    !peers.priceOnly.has(asin) && !peers.excluded.has(asin) && (asin === formAsin || peers.selected.has(asin))) ?? null;
   const preferredTarget = [
-    form.target_child_asin,
-    entry.sp_api_calibration_inputs?.asin,
+    formAsin,
+    declaredAsin,
     (entry.candidate ?? entry).screening?.reference_price_usd?.target_variant_asin,
   ].map(asinOf).find(asin => asin && !peers.excluded.has(asin));
   const target = preferredTarget ?? asinOf(listings[0]?.asin ?? form.target_child_asin);
-  const targetIsPriceOnly = peers.priceOnly.has(target);
-  const declaredCalibration = entry.sp_api_calibration_inputs;
-  const calibration = !targetIsPriceOnly && asinOf(declaredCalibration?.asin) === target ? declaredCalibration : null;
+  const physicalTarget = physicalCalibrationAsin ?? target;
+  const targetIsPriceOnly = peers.priceOnly.has(physicalTarget);
+  const calibration = !targetIsPriceOnly && declaredAsin === physicalTarget ? declaredCalibration : null;
   const catalogRaw = targetIsPriceOnly ? null : calibration?.catalogItemRaw ?? rawPayloads.flatMap(record =>
-    collectCatalogItemNodes(record.body)).find(row => asinOf(row.asin) === target);
-  const { leafPath, peerLeafPath, feeCategory } = selectionCategories(entry, form, listings, target, catalogRaw,
+    collectCatalogItemNodes(record.body)).find(row => asinOf(row.asin) === physicalTarget);
+  const { leafPath, peerLeafPath, feeCategory } = selectionCategories(entry, form, listings, physicalTarget, catalogRaw,
     { calibration, targetIsPriceOnly });
-  const packages = selectionPackages(listings, target, keepaHistory, rawPayloads, catalogRaw, calibration, peers.priceOnly);
+  const packages = selectionPackages(listings, physicalTarget, keepaHistory, rawPayloads, catalogRaw, calibration, peers.priceOnly);
   const catalogLaunches = catalogSiteLaunches(rawPayloads);
   const ranking = readLeafRanking(entry, leafPath.at(-1), peers.q31Selected, evidenceReader, registered, receiptLedger, window, catalogLaunches);
   const categoryReport = findCategoryReport(rawPayloads, leafPath.at(-1), receiptLedger, window);
+  const categoryReturn = categoryReturnForLeaf(leafPath, rawPayloads, record => {
+    const bindings = requestBindings({ ...record, raw: record.payload }, 'sellersprite', ['category_demand_report'], receiptLedger);
+    return currentRequestBindings(bindings, window)
+      .filter(binding => !binding.tool || binding.tool === 'category_demand_report')
+      .flatMap(({ params }) => params.node_paths ?? [params.categoryId]);
+  });
   const q31Listings = listings.filter(row => peers.q31Selected.has(asinOf(row.asin)));
   const cohort = verticalNewcomerCohort(entry, { ranking, categoryReport, listings: q31Listings, rows, marketObservationResult,
     node: leafPath.at(-1), date: asOfDate, window, demand, peers, rawPayloads, ledger: receiptLedger, ratingCounts });
   const materialAndFeeFlags = resolveMaterialAndFeeFlags(entry, form, catalogRaw, calibration);
   return { main, bids: selectedBids(main, entry, rawPayloads, baseDir, { window, ledger: receiptLedger }), demand, peers, listings, target_child_asin: target, leafPath, peerLeafPath,
-    feeCategory, ...packages,
+    physicalCalibrationAsin, feeCategory, ...packages,
     keepaHistory, priceSources, marketObservationResult,
     public_design_patents: readPublicDesignPrescreen(entry, form, baseDir, evidenceReader),
     ...materialAndFeeFlags,
     q31: Boolean(ranking), complete_leaf_count: ranking?.complete_count ?? null,
-    categoryReport, cohort, ranking };
+    categoryReport, categoryReturn, cohort, ranking };
 }
 
 
@@ -918,6 +930,7 @@ function selectionCategories(entry, form, listings, target, catalogRaw, { calibr
   if (intended.length && leafPath.at(-1) !== intended.at(-1)) {
     leafPath = peerLeafPath.at(-1) === intended.at(-1) ? peerLeafPath : intended;
   }
+  if (leafPath.length === 1 && peerLeafPath.length > 1 && peerLeafPath.at(-1) === leafPath[0]) leafPath = peerLeafPath;
   const peer = targetIsPriceOnly ? null : listings.find(row => asinOf(row.asin) === target);
   const catalog = unwrapMcpEnvelope(catalogRaw);
   const us = row => row.marketplaceId === 'ATVPDKIKX0DER';
@@ -1303,7 +1316,7 @@ function familyOf(row) {
 
 function earliestLaunch(rows, cutoff) {
   const dates = rows.flatMap(row => [row.parent_available_date, row.parentAvailableDate, row.family_launch_date,
-    row.availableDate, row.launch_date].map(toUsSiteCalendarDate).filter(Boolean));
+    row.availableDate, row.launchDate, row.launch_date].map(toUsSiteCalendarDate).filter(Boolean));
   if (dates.length) return dates.sort()[0];
   const ages = rows.map(row => row.age_days).filter(value => Number.isInteger(value) && value >= 0);
   if (!ages.length || !cutoff) return null;
@@ -1324,24 +1337,39 @@ function writtenReviewSources(rawPayloads) {
   });
 }
 
-function prelaunchReviewEvidence(row, launch, sources) {
+function prelaunchReviewEvidence(row, launch, sources, siblings) {
+  if (!sources.length) return null;
   const asin = asinOf(row.asin);
   const family = familyOf(row);
-  const tokens = row.target_sku_tokens ?? row.skus ?? [row.variant_sku ?? row.sku].filter(Boolean);
-  const isMultiVariantParent = Boolean((family && family !== asin) || Number(row.variations ?? row.variationCount) > 1);
+  const tokensFor = variant => variant.target_sku_tokens ?? variant.skus ?? [variant.variant_sku ?? variant.sku].filter(Boolean);
+  const otherChildren = siblings.filter(sibling => {
+    const child = asinOf(sibling.asin);
+    return child && child !== asin && child !== family;
+  });
+  const count = reportedVariationCount(row);
+  const singleVariant = count === 1 && !otherChildren.length;
+  const isMultiVariantParent = !singleVariant && (family !== asin || count > 1 || otherChildren.length > 0);
   for (const source of sources) {
     const sameListing = source.asin === asin || source.asin === family || source.parent === family;
     if ((source.asin || source.parent) && !sameListing) continue;
     const prelaunch = source.reviews.filter(review => {
       const childAsin = asinOf(review.childAsin ?? review.asin);
       return review.day < launch && (!childAsin || childAsin === asin || (childAsin === family && !review.childAsin));
-    });
+    }).map(review => !review.childAsin && family !== asin && asinOf(review.asin) === asin
+      ? { ...review, childAsin: asin } : review);
     const { verified_reviews } = verifyReviewVariantOwnership(prelaunch, {
       target_asin: asin,
-      target_sku_tokens: sameListing ? tokens : [],
+      target_sku_tokens: sameListing ? tokensFor(row) : [],
       is_multi_variant_parent: isMultiVariantParent,
+      allow_untagged_single_variant: singleVariant && sameListing && (!source.asin || source.asin === asin || source.asin === family),
     });
-    if (verified_reviews.length) return source.source_id;
+    for (const review of verified_reviews) {
+      if (review.sku_verification_basis !== 'sku_token_match' || asinOf(review.childAsin ?? review.asin) === asin) return source.source_id;
+      const matchesSibling = otherChildren.some(sibling => verifyReviewVariantOwnership([review], {
+        target_asin: asinOf(sibling.asin), target_sku_tokens: tokensFor(sibling), is_multi_variant_parent: true,
+      }).verified_reviews.length > 0);
+      if (!matchesSibling) return source.source_id;
+    }
   }
   return null;
 }
@@ -1433,10 +1461,12 @@ function verticalNewcomerCohort(entry, { ranking, categoryReport, listings, rows
       .map(a => catalogLaunches.get(a)?.day)
       .filter(Boolean)
       .sort();
-    const launch = earliestLaunch(siblings, observationDate) ?? fallbackCatalogDates[0] ?? null;
-    if (!launch || !observationDate || launch > observationDate) { complete = false; continue; }
-    if (calendarDayDiff(observationDate, launch) > BUSINESS_THRESHOLDS.newcomer_max_age_days) continue;
-    const oldReview = prelaunchReviewEvidence(row, launch, reviewSources);
+    const familyLaunch = earliestLaunch(siblings, observationDate) ?? fallbackCatalogDates[0] ?? null;
+    if (!familyLaunch || !observationDate || familyLaunch > observationDate) { complete = false; continue; }
+    if (calendarDayDiff(observationDate, familyLaunch) > BUSINESS_THRESHOLDS.newcomer_max_age_days) continue;
+    const ownLaunch = [row.availableDate, row.launchDate, row.launch_date].map(toUsSiteCalendarDate).find(Boolean)
+      ?? catalogLaunches.get(asinOf(row.asin))?.day;
+    const oldReview = prelaunchReviewEvidence(row, ownLaunch ?? familyLaunch, reviewSources, siblings);
     const base = identity(row, oldReview ? [...evidence, oldReview] : evidence);
     const merged = row.old_reviews_predate_launch === true || row.seed_merged_reviews === true || oldReview != null;
     const manipulated = row.confirmed_abnormal_review_manipulation === true || confirmedManipulation.has(base.asin);
@@ -1461,7 +1491,7 @@ function verticalNewcomerCohort(entry, { ranking, categoryReport, listings, rows
     const reason = merged ? '已有合并或旧评证据，排除正常起步样板。'
       : (manipulated ? '已确认异常操纵评论，排除正常起步样板。' : '同规格视觉比对已确认。');
     const reviewAdvisory = reviewAdvisories.get(base.asin);
-    members.push({ ...base, launch_date: launch, comparability_verdict: 'comparable',
+    members.push({ ...base, launch_date: familyLaunch, comparability_verdict: 'comparable',
       status: merged || manipulated ? 'excluded' : 'qualified', reason,
       ratings: { value: ratingCount, unit: 'count', evidence: ratingEvidence },
       ...(reviewAdvisory ? { review_anomaly_advisory: reviewAdvisory } : {}),
@@ -1546,6 +1576,11 @@ function usesAgeFallback(band) {
   return band.growth_supplement_used === true || band.newcomer_reference_fallback_used === true;
 }
 
+export function calibrationAsinForReference(ref, physicalAsin) {
+  if (physicalAsin && (ref?.price_reference_only === true || ref?.flexible_comparable_pricing === true)) return physicalAsin;
+  return asinOf(ref?.target_variant_asin) || null;
+}
+
 export function deriveSelectionReference(candidate, proof, target) {
   const band = proof.pricing.band;
   if (!proof.peers.complete || !proof.demand.pagination_stopped_at_tail_floor || !band) return;
@@ -1573,8 +1608,9 @@ export function deriveSelectionReference(candidate, proof, target) {
     target_variant_sku: Array.isArray(rawSku) ? rawSku.join(' | ') : rawSku,
     target_sku_tokens: tokens,
   });
-  if (proof.catalogByAsin && !peer.price_reference_only) {
-    proof.catalogPackage = proof.catalogByAsin.get(asinOf(peer.asin)) ?? null;
+  if (proof.catalogByAsin) {
+    const calibrationAsin = calibrationAsinForReference(candidate.screening.reference_price_usd, proof.physicalCalibrationAsin);
+    proof.catalogPackage = proof.catalogByAsin.get(calibrationAsin) ?? null;
   }
 }
 
@@ -1744,11 +1780,19 @@ function currentPriceFloorEvidence(listings, history) {
       continue;
     }
     const asin = asinOf(row.asin);
-    const { net_price_usd: price, valid } = resolveListingNetPrice(row);
+    const { net_price_usd: price, list_price_usd: listPrice, valid } = resolveListingNetPrice(row);
     if (valid) prices.push({ asin, price, fulfillment, flexible: row.flexible_comparable_pricing === true,
       priceOnly: row.price_reference_only === true });
     else currentPricesComplete = false;
     const keepa = history.get(asin);
+    if (valid && price < floor && !hasDatedPriceHistory(keepa)) {
+      if (listPrice >= floor) atOrAboveFloor = true;
+      // A coupon and a checkout price alone do not establish the pre-promotion price.
+      if (row.list_price_usd == null && !(listPrice > price)) {
+        const terms = listingDiscountTerms(row);
+        if (terms.ongoing_coupon_usd || terms.ongoing_coupon_pct) currentPricesComplete = false;
+      }
+    }
     if ((valid && price >= floor) || [keepa?.price_series?.price?.high, keepa?.price_series?.buybox?.high,
       keepa?.price_series?.priceFBA?.high, keepa?.window_90d?.high_usd].some(value => finite(value) && value >= floor)) {
       atOrAboveFloor = true;
@@ -1847,14 +1891,16 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
   checks.price_band = referenceBound;
   const sp = candidate.sp_api_calibration;
   const officialPrice = sp?.fee_calibration?.listing_price_usd;
+  const calibrationAsin = calibrationAsinForReference(ref, proof.physicalCalibrationAsin);
+  const officialAsinBound = Boolean(calibrationAsin) && asinOf(sp?.asin) === calibrationAsin;
   const officialPriceBound = matchesObservedPrice(refPeer, officialPrice) ||
-    (finite(officialPrice) && refPeer?.list_price_usd === officialPrice);
+    (finite(officialPrice) && (refPeer?.list_price_usd === officialPrice || (!refPeer && ref?.value === officialPrice)));
   if (sp?.finalist_calibration_complete && refAsin &&
-      (asinOf(sp.asin) !== refAsin || (refPeer && !officialPriceBound))) {
+      (!officialAsinBound || ((refPeer || finite(ref?.value)) && !officialPriceBound))) {
     sp.finalist_calibration_complete = false;
     sp.missing_components = [...(sp.missing_components ?? []), 'selected_variant_price_binding'];
   }
-  const calibrated = sp?.finalist_calibration_complete === true && asinOf(sp.asin) === refAsin && officialPriceBound;
+  const calibrated = sp?.finalist_calibration_complete === true && officialAsinBound && officialPriceBound;
   const quoteIds = proof.verifiedQuoteIds ?? new Set(quotes.filter(verifiedSelectionQuote).map(row => row.quote_id));
   const quoteBound = scenario => {
     const id = scenario.quote_id ?? scenario.cost_ledger?.source_inputs?.quote_id ?? scenario.cost_ledger?.quote_id;

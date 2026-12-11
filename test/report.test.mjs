@@ -1931,6 +1931,10 @@ test('the scratched ledger retains a signed or scenario-derived goods ceiling al
   const batch = structuredClone(fixture);
   batch.candidates = [batch.candidates[0]];
   const [card] = batch.candidates;
+  const lowPrice = structuredClone(card.economics.scenarios[0]);
+  lowPrice.id = lowPrice.cost_ledger.id = 'low-price';
+  lowPrice.cost_ledger.price_usd = 35;
+  card.economics.scenarios.push(lowPrice);
   for (const scenario of card.economics.scenarios) {
     scenario.cost_ledger.lines.find(line => line.id === 'procurement').amount_usd += 12;
     scenario.cost_ledger.source_inputs = { ...scenario.cost_ledger.source_inputs, fx_cny_per_usd: 7.2 };
@@ -1941,11 +1945,27 @@ test('the scratched ledger retains a signed or scenario-derived goods ceiling al
   const failed = score.screening.conditions.filter(c => c.status === 'fail').map(c => c.id);
   assert.ok(failed.includes('margin') && failed.includes('specific_form_rights'));
   attachAssemblyLedger(result, { batch, store });
-  assert.equal(result.selection_ledger.scratched[0].target_goods_cny_for_30pct, 117.48);
+  const [scratched] = result.selection_ledger.scratched;
+  assert.equal(scratched.target_goods_cny_for_30pct, 97.86);
+  assert.deepEqual(scratched.target_goods_cny_range_for_30pct, [97.86, 117.48]);
+  const passesAt = goodsCny => {
+    const negotiated = structuredClone(batch);
+    for (const { cost_ledger } of negotiated.candidates[0].economics.scenarios) {
+      cost_ledger.lines.find(line => line.id === 'procurement').amount_usd = goodsCny / cost_ledger.source_inputs.fx_cny_per_usd;
+    }
+    return scoreBatch(negotiated, profile).candidates[0].diagnostics.economics.scenarios.every(s => s.margin_eligible);
+  };
+  assert.equal(passesAt(scratched.target_goods_cny_for_30pct), true);
+  assert.equal(passesAt(scratched.target_goods_cny_for_30pct + 0.01), false);
+  const rendered = renderReport(result, batch);
+  assert.equal(rendered.split('¥97.86–¥117.48').length - 1, 2, 'the card and the rejection ledger show the same range');
   const run = gate => buildRunLedger({ store, waves: () => [] }, [{ score, form: { form_id: card.id }, gate }], 1);
+  assert.equal(run({ target_goods_cny_for_30pct: 117.48 }).scratched[0].target_goods_cny_for_30pct, 97.86);
+  score.diagnostics.economics.scenarios = [];
   for (const cap of [84.5, 0, -3.75]) {
     const ledger = run({ target_goods_cny_for_30pct: cap });
     assert.equal(ledger.scratched[0].target_goods_cny_for_30pct, cap);
+    assert.deepEqual(ledger.scratched[0].target_goods_cny_range_for_30pct, [cap, cap]);
     const html = renderReport({ ...result, selection_ledger: ledger }, batch);
     assert.ok(html.match(/<details class="scratched-ledger">[\s\S]*?<\/details>/)[0].includes(cap.toFixed(2)));
   }

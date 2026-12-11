@@ -209,7 +209,7 @@ function earlyObservation(entry, claim, context) {
   return main ? 'pagination' : 'main_entry';
 }
 
-function nextMarketObservation(observed, marketJudgeAvailable = false) {
+function nextMarketObservation(observed, marketJudgeAvailable = false, categoryLookupAvailable = false) {
   if (['excluded','deferred'].includes(observed.score.queue) || observed.score.effective_disposition === 'private_mold_reserved') return null;
   const checks = observed.candidate.selection_checks ?? {};
   const missingStep = ['main_entry','pagination','visual_peers'].find(step => !checks[step]) ??
@@ -225,6 +225,8 @@ function nextMarketObservation(observed, marketJudgeAvailable = false) {
   if (missingStep) return missingStep;
   if (needsMarketJudge) return 'price_band';
   if (!checks.price_band) return null;
+  const proof = observed.prepared.selectionById.get(observed.form.form_id);
+  if (categoryLookupAvailable && proof?.leafPath.length && !proof.categoryReturn) return 'category_return';
   if (observed.entry.quotes_1688?.some(quote => quote.vision_input && !quote.vision_receipt)) return 'inspect_factory_images';
   return !observed.quotes.length ? observed.candidate.sourcing_search_action ?? 'first_factory' : null;
 }
@@ -319,6 +321,10 @@ function advanceRecordedObservation(claim, observed, options, submittedReview) {
       attachments: prepared.attachmentShasByCandidateId.get(form.form_id) ?? [] };
     const routed = routeGate4Finding({ reviewed, review, claim, observed, options });
     if (routed.continueForeground) return routed.nextAction;
+    if (routed.waitReason) {
+      journal.waitCard({ claim, stepId: routed.nextAction }, routed.waitReason);
+      return routed.nextAction;
+    }
     journal.finishCard(routed);
     return 'sealed';
   }
@@ -337,7 +343,7 @@ function advanceRecordedObservation(claim, observed, options, submittedReview) {
 // Host/operator intake uses the same evidence verifier as automatic collection.
 // One call records one observed fragment; no provider or background executor is opened.
 export function recordSelectionCardStep(store, { batchId, reservoirId, step, fragment, sourceDir, testHooks, enrichBatchFn }) {
-  const recordable = ['investigate', 'adjudicate', 'main_entry', 'pagination', 'visual_peers', 'price_band',
+  const recordable = ['investigate', 'adjudicate', 'main_entry', 'pagination', 'visual_peers', 'price_band', 'category_return',
     'reframe_image', 'supplement_keyword', 'inspect_factories', 'inspect_factory_images', 'pending_evidence',
     'first_factory', 'next_complete_factory', 'factory_1688_views', 'total_rating_count', 'sp_api_finalist', 'Step5', 'Gate4'];
   if (!recordable.includes(step)) throw new TypeError('未知的单卡实查步骤：' + step);
@@ -362,7 +368,7 @@ export function recordSelectionCardStep(store, { batchId, reservoirId, step, fra
     const context = JSON.parse(run.context_json);
     const specBaseDir = repeatForm ? sourceDir : card?.source_dir ?? sourceDir;
     fragment = rebaseCardEvidence(fragment, sourceDir, specBaseDir);
-    const options = { store, journal, profile: context.profile, batchId, asOfDate: run.as_of_date, dbPath: store.dbPath,
+    const options = { store, journal, profile: context.profile, batchId, asOfDate: journal.cardObservationDate(claim, entry), dbPath: store.dbPath,
       specBaseDir, manifest: {}, receiptStoreDir: context.receiptStoreDir, testHooks, enrichBatchFn };
     if (repeatForm) {
       const { curator_hints, ...draft } = entry;
@@ -399,7 +405,7 @@ export function recordSelectionCardStep(store, { batchId, reservoirId, step, fra
 }
 
 export async function investigate(claim, options, cursor) {
-  const { providers, manifest, journal, store, asOfDate } = options;
+  const { providers, manifest, journal, store } = options;
   const saved = journal.card(claim);
   cursor.stepId = 'investigate';
   const records = manifest.investigations ?? {};
@@ -410,12 +416,14 @@ export async function investigate(claim, options, cursor) {
     readDirectoryCard(options.evidenceDir, claim) : null;
   const imported = manifestCard ?? localCard?.entry;
   const savedEntry = journal.savedEntry(saved);
-  let record = savedEntry ?? imported;
   const isOwnerRecheck = claim.recheck_requested === 1 || claim.manual_recheck_requested === 1;
+  const asOfDate = journal.cardObservationDate(claim, savedEntry);
+  const freshRecheck = isOwnerRecheck && claim.card_as_of_date && claim.card_as_of_date !== asOfDate;
+  let record = freshRecheck ? imported : savedEntry ?? imported;
   const importedDir = localCard?.directory ?? options.specBaseDir;
   const specBaseDir = (isOwnerRecheck && imported ? importedDir : saved?.source_dir) ?? importedDir;
-  options = { ...options, specBaseDir };
-  if (savedEntry && imported && (isOwnerRecheck || (!savedEntry.gate4_history?.length && saved.next_action !== 'next_complete_factory'))) {
+  options = { ...options, specBaseDir, asOfDate };
+  if (!freshRecheck && savedEntry && imported && (isOwnerRecheck || (!savedEntry.gate4_history?.length && saved.next_action !== 'next_complete_factory'))) {
     const source = readHandoff(imported, importedDir, 'investigate');
     const forms = Array.isArray(source) ? source : source.specifications;
     const supplement = forms ? forms.find(entry => entry.form?.form_id === claim.form_id) : source;
@@ -434,8 +442,9 @@ export async function investigate(claim, options, cursor) {
     if (!observer) throw new Error('等待本步实查原件：' + action);
     const native = options.nativeObserve || observer !== providers.observe;
     const lookup = native ? options.lookupFor?.(claim, options.runTransport) : providerContext.lookup;
+    const market = observed?.prepared.selectionById.get(observed.form.form_id);
     const collect = async () => readHandoff(await observer({ ...providerContext, lookup, claim, action, entry,
-        candidate: observed?.candidate, marketPeers: observed?.prepared.selectionById.get(observed.form.form_id)?.listings,
+        candidate: observed?.candidate, marketPeers: market?.listings, leafPath: market?.leafPath,
         public_design_patents: observed?.candidate.public_design_patents ?? [] }), specBaseDir, action);
     const fragment = native ? await collect() : await options.runObservation(usesBrowser, collect);
     journal.assertOwner();
@@ -492,9 +501,11 @@ export async function investigate(claim, options, cursor) {
   const { form } = observed,
     formId = form.form_id;
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
+  const categoryLookupAvailable = providers.supports?.('sellersprite', 'category_demand_report') ??
+    Boolean(providers.callTool || providers.providerLookup);
   let next;
-  while ((next = nextMarketObservation(observed, options.marketJudgeAvailable)) != null) {
-    const usesBrowser = !['main_entry', 'pagination', 'visual_peers', 'price_band'].includes(next);
+  while ((next = nextMarketObservation(observed, options.marketJudgeAvailable, categoryLookupAvailable)) != null) {
+    const usesBrowser = !['main_entry', 'pagination', 'visual_peers', 'price_band', 'category_return'].includes(next);
     if (next === 'price_band' && providers.marketObservationJudge) {
       cursor.stepId = next;
       const packet = await options.runModel(() => providers.marketObservationJudge({ ...providerContext, claim, form, lookup: options.lookupFor?.(claim, options.runTransport),
@@ -503,7 +514,12 @@ export async function investigate(claim, options, cursor) {
       observed = inspectEvidence(entry, claim, options);
       journal.progress(claim, next, { entry, sourceDir: specBaseDir });
       if (!observed.candidate.market_observation) return { waitReason: 'wait_market_observation' };
-    } else observed = inspectEvidence(await observe(next, observed.entry, observed, usesBrowser), claim, options);
+    } else {
+      observed = inspectEvidence(await observe(next, observed.entry, observed, usesBrowser), claim, options);
+      if (next === 'category_return' && !observed.prepared.selectionById.get(formId)?.categoryReturn) {
+        return { waitReason: 'wait_category_return', reason: '类目回执未能核实可用于本卡的退货率。' };
+      }
+    }
   }
   const followups = [...(observed.entry.followup_factories ?? manifest.followup_factories?.[formId] ?? [])];
   while (needsNextFactory(observed)) {
@@ -540,7 +556,8 @@ export async function investigate(claim, options, cursor) {
     const nativeCalibration = options.nativeObserve && !providers.calibrate;
     const calibrate = async () => {
       const lookup = nativeCalibration ? options.lookupFor?.(claim, options.runTransport) : providerContext.lookup;
-      const context = { ...providerContext, claim, form, lookup, entry: observed.entry, candidate: observed.candidate };
+      const context = { ...providerContext, claim, form, lookup, entry: observed.entry, candidate: observed.candidate,
+        physicalCalibrationAsin: observed.prepared.selectionById.get(formId)?.physicalCalibrationAsin };
       const additional = providers.calibrate ? await providers.calibrate(context) :
         await providers.observe?.({ ...context, action: cursor.stepId, public_design_patents: observed.candidate.public_design_patents ?? [] });
       journal.assertOwner();
@@ -558,7 +575,8 @@ export async function investigate(claim, options, cursor) {
     }
   }
   journal.progress(claim, nextCardAction(observed), { sourced: observed.factories.checked_factory_quotes_count > 0 && observed.margins?.[0] >= floor });
-  return completeResearch(claim, options, cursor, { ...observed, galleryRequested: saved?.next_action === 'factory_1688_views' });
+  const waitingGallery = saved?.next_action === 'factory_1688_views' ? savedEntry : null;
+  return completeResearch(claim, options, cursor, { ...observed, waitingGallery });
 }
 
 function reviewNeedsFactoryViews(candidate) {
@@ -600,6 +618,8 @@ function routeGate4Finding({ reviewed, review, claim, observed, options }) {
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
   let nextAction = stillPending ? 'sealed' : nextCardAction(rebuilt);
   if (galleryGap && !stillPending && margins?.[0] >= floor) nextAction = 'factory_1688_views';
+  const waitingForGallery = galleryGap && nextAction === 'sealed';
+  if (waitingForGallery) nextAction = 'factory_1688_views';
   const reviewCheckpoint = { entry: amended, sourceDir: options.specBaseDir, sourced: !stillPending && margins[0] >= floor,
     prequalified: nextAction === 'Gate4', reviewId: review.reviewId, receiptSha: review.receiptSha };
   if (nextAction !== 'sealed') {
@@ -609,10 +629,10 @@ function routeGate4Finding({ reviewed, review, claim, observed, options }) {
       options.store.db.prepare('UPDATE reservoir_items SET manual_recheck_requested=0, updated_at=? WHERE reservoir_id=?')
         .run(options.store._now(), claim.reservoir_id);
     });
+    if (waitingForGallery) return { waitReason: 'wait_1688_gallery', nextAction };
     return { claim, continueForeground: true, nextAction };
   }
   return { claim, form, prepared: rebuilt.prepared, score, review: null, reviewCheckpoint,
-    ...(galleryGap && { waitReason: 'wait_1688_gallery' }),
     gate: JSON.parse(form.gate1b_result_json ?? 'null') };
 }
 
@@ -626,21 +646,22 @@ async function completeResearch(claim, options, cursor, observed) {
   const refillGallery = async () => {
     const action = 'factory_1688_views';
     cursor.stepId = action;
-    journal.progress(claim, action, { entry, sourceDir: specBaseDir });
+    journal.progress(claim, action, { entry, sourceDir: specBaseDir, sourced });
     const checkedIds = new Set(observed.quotes.filter(row => row.quote_status === 'verified').map(row => row.quote_id));
     const quotes = (entry.quotes_1688 ?? []).filter(row => checkedIds.has(row.quote_id));
     const citedOffer = candidate.patent_visual_comparisons?.find(row => row.view_gaps?.includes(action))?.factory_offer_id;
     const quote = (citedOffer && quotes.find(row => row.offer_id === citedOffer)) ??
       quotes.find(row => row.quote_id === entry.selected_quote_id) ?? quotes[0];
+    const priorQuote = observed.waitingGallery?.quotes_1688?.find(row => row.offer_id === quote?.offer_id);
+    if (observed.waitingGallery && quote?.factory_1688_images?.some(image => !priorQuote?.factory_1688_images?.includes(image))) {
+      journal.progress(claim, 'Step5', { entry, sourceDir: specBaseDir });
+      return { claim, continueForeground: true };
+    }
     const fetch = providers.fetchFactoryViews ?? providers.observe;
-    const waiting = () => {
-      candidate.selection_hold = 'pending_evidence';
-      return { claim, form, prepared, score: scoreCandidate(candidate, profile), waitReason: 'wait_1688_gallery',
-        checkpoint: { entry, sourceDir: specBaseDir, sourced }, gate: JSON.parse(form.gate1b_result_json ?? 'null') };
-    };
-    if (!quote?.offer_id || !fetch) return waiting();
+    const waiting = { waitReason: 'wait_1688_gallery' };
+    if (!quote?.offer_id || !fetch) return waiting;
     const attempt = canonicalJson([claim.reservoir_id, quote.offer_id]);
-    if (options.galleryAttempts.has(attempt)) return waiting();
+    if (options.galleryAttempts.has(attempt)) return waiting;
     options.galleryAttempts.add(attempt);
     const context = { action, claim, form, entry, candidate, quote, offer_id: quote.offer_id, asOfDate: claim.card_as_of_date,
       lookup: options.lookupFor?.(claim), baseDir: specBaseDir, beforeDispatch: () => journal.beforeDispatch(), evidenceReader };
@@ -648,21 +669,21 @@ async function completeResearch(claim, options, cursor, observed) {
     try {
       result = await options.runObservation(true, () => fetch(context));
     } catch (error) {
-      if (error.code === 'PENDING_EVIDENCE') return waiting();
+      if (error.code === 'PENDING_EVIDENCE') return waiting;
       throw error;
     }
-    if (!result) return waiting();
+    if (!result) return waiting;
     const reply = readHandoff(result, specBaseDir, action);
     const view = reply.quotes_1688?.find(row => row.offer_id === quote.offer_id) ?? reply;
     const images = view.factory_1688_images;
-    if ((view.offer_id && view.offer_id !== quote.offer_id) || !Array.isArray(images) || !images.length) return waiting();
+    if ((view.offer_id && view.offer_id !== quote.offer_id) || !Array.isArray(images) || !images.length) return waiting;
     const photos = [...new Set([...(quote.factory_1688_images ?? []), ...images])];
-    if (photos.length === quote.factory_1688_images?.length) return waiting();
+    if (photos.length === quote.factory_1688_images?.length) return waiting;
     const updated = mergeCardObservation(entry, { quotes_1688: [{ ...quote, factory_1688_images: photos }] });
     journal.progress(claim, 'Step5', { entry: updated, sourceDir: specBaseDir });
     return { claim, continueForeground: true };
   };
-  if (observed.galleryRequested) return refillGallery();
+  if (observed.waitingGallery) return refillGallery();
   if (candidate.step5_research.missing_tasks.includes('patent-visual-compare') && !providers.step5 && !options.executeTasks) {
     if (candidate.patent_view_gaps?.includes('factory_1688_views')) return refillGallery();
     if (candidate.patent_view_gaps?.includes('official_patent_views')) return { waitReason: 'wait_patent_views' };

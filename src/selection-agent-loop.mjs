@@ -133,7 +133,7 @@ export async function runSelectionAgentLoop({
   providers = options.providers;
   providers.wave ??= async context => {
     const declared = typeof providers.discoverySources === 'function'
-      ? await providers.discoverySources({ asOfDate, ...store.reservoir.discoveryContext() })
+      ? await providers.discoverySources({ asOfDate: journal.cardObservationDate(), ...store.reservoir.discoveryContext() })
       : providers.discoverySources ?? manifest.discovery_sources;
     return collectDiscoverySources(store, context, declared, specBaseDir, { connected: Boolean(providers.callTool || providers.providerLookup),
       accountScope: providers.accountScope, supports: providers.supports });
@@ -158,7 +158,7 @@ export async function runSelectionAgentLoop({
       runModel: work => runStage(cloudModelPool, next, work), runGate4: work => runStage(gate4Pool, next, work),
       runTransport: (provider, work) => runObservation(provider === '1688_browser', work) }, next)
       .then(result => {
-        if (result.waitReason && !result.prepared) {
+        if (result.waitReason) {
           const checkpoint = journal.waitCard(next, result.waitReason, result.reason);
           firstWait ??= checkpoint;
         } else if (!result.continueForeground) journal.finishCard(result);
@@ -217,7 +217,7 @@ export async function runSelectionAgentLoop({
         }
         cursor = { stepId: 'reservoir', waveId: null, claim: null };
         try {
-          const wave = await refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day: asOfDate,
+          const wave = await refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day: journal.cardObservationDate(),
             providerLookup: (spec, step) => (customWaveSteps[step] ? customLookup : waveLookup)(spec),
             runProvider: (provider, work, step) => customWaveSteps[step] || !step
               ? runStage(provider ? transportPool(provider) : cloudModelPool, cursor, work) : work() });

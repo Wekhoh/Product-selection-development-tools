@@ -193,17 +193,18 @@ export function targetGoodsCnyFor30Pct(calculation, ledger = {}) {
   const freight = ledger?.lines?.find(line => line.id === 'domestic_freight');
   const fx = [inputs?.fx_cny_per_usd, inputs?.fx_usdcny, ledger?.fx_cny_per_usd,
     procurement?.fx_cny_per_usd, freight?.fx_cny_per_usd].find(value => finite(value) && value > 0);
+  const floorToCent = value => Math.floor((value + 1e-9) * 100) / 100;
   const goodsUsd = calculation.procurement_cap_at_30pct_usd;
-  if (finite(goodsUsd) && fx) return Number((goodsUsd * fx).toFixed(2));
+  if (finite(goodsUsd) && fx) return floorToCent(goodsUsd * fx);
 
   const landedCny = calculation.landed_domestic_cap_at_30pct_cny ??
     (finite(calculation.landed_domestic_cap_at_30pct_usd) && fx ? calculation.landed_domestic_cap_at_30pct_usd * fx : null);
   const freightUsd = calculation.lines?.find(line => line.id === 'domestic_freight')?.amount_usd ?? freight?.amount_usd;
   if (!finite(landedCny)) return null;
   if (freightUsd === 0 || calculation.bare_goods_screening === true || calculation.cost_basis === 'bare_goods_1688') {
-    return Number(landedCny.toFixed(2));
+    return floorToCent(landedCny);
   }
-  return finite(freightUsd) && fx ? Number((landedCny - freightUsd * fx).toFixed(2)) : null;
+  return finite(freightUsd) && fx ? floorToCent(landedCny - freightUsd * fx) : null;
 }
 
 export function calculateEconomics(input, options = {}) {

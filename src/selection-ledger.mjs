@@ -54,6 +54,22 @@ function waveEvidence(store, batchId, formIds) {
   return [{ directions }];
 }
 
+export function procurementCapScenarios(primary) {
+  const economics = primary?.diagnostics?.economics;
+  const active = (economics?.scenarios ?? []).filter(s =>
+    s && s.excluded_from_active_pricing !== true && s.comparability_linkage?.status !== 'confirmed_excluded');
+  if (!economics?.margin_range && active.some(s => s.comparability_linkage?.status === 'pending_evidence')) return [];
+  const supported = active.filter(isUsableActivePricingScenario);
+  if (supported.length) return supported;
+  const reference = primary?.screening?.conditions?.find(c => c.id === 'reference_price' && c.status === 'pass');
+  const highestPrice = reference?.effective_price_range?.[1] ?? reference?.input?.value;
+  return active.filter(({ input }) => {
+    const { calculation, cost_ledger, coherent } = input ?? {};
+    if (!calculation || coherent === false || [true, 'true'].includes(cost_ledger?.sensitivity_only)) return false;
+    return !(Number.isFinite(highestPrice) && calculation.price_usd > highestPrice + 1e-6);
+  });
+}
+
 export function scratchRecord({ score, form, review, gate }) {
   const periods = score.operating_periods ?? [];
   const primary =
@@ -67,16 +83,13 @@ export function scratchRecord({ score, form, review, gate }) {
   const economics = primary.diagnostics?.economics;
   const marginFailed = failed.some(c => c.id === 'margin' && c.status === 'fail') ||
     gate?.margin_interval_verdict === 'all_below_30pct' || Number.isFinite(gate?.target_goods_cny_for_30pct);
-  let targetGoodsCny = null;
+  let targetRange = null;
   if (marginFailed) {
-    targetGoodsCny = gate?.target_goods_cny_for_30pct ?? economics?.target_goods_cny_for_30pct ?? null;
-    if (!Number.isFinite(targetGoodsCny)) {
-      const caps = (economics?.scenarios ?? [])
-        .filter(isUsableActivePricingScenario)
-        .map(({ input }) => targetGoodsCnyFor30Pct(input.calculation, input.cost_ledger))
-        .filter(Number.isFinite);
-      targetGoodsCny = caps.length ? Math.max(...caps) : null;
-    }
+    const caps = procurementCapScenarios(primary)
+      .map(({ input }) => targetGoodsCnyFor30Pct(input.calculation, input.cost_ledger));
+    const signedCap = gate?.target_goods_cny_for_30pct ?? economics?.target_goods_cny_for_30pct;
+    if (caps.length && caps.every(Number.isFinite)) targetRange = [Math.min(...caps), Math.max(...caps)];
+    else if (!caps.length && Number.isFinite(signedCap)) targetRange = [signedCap, signedCap];
   }
   return {
     form_id: form.form_id,
@@ -85,7 +98,8 @@ export function scratchRecord({ score, form, review, gate }) {
     reasons,
     reason: reasons.join('，') || null,
     margin_failed: marginFailed,
-    target_goods_cny_for_30pct: targetGoodsCny,
+    target_goods_cny_for_30pct: targetRange?.[0] ?? null,
+    target_goods_cny_range_for_30pct: targetRange,
   };
 }
 

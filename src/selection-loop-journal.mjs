@@ -126,7 +126,7 @@ export class SelectionRunJournal {
             json_extract(c.decision_json,'$.candidate.card_as_of_date'),json_extract(c.entry_json,'$.as_of_date'),r.as_of_date)=? AND c.entry_json IS NOT NULL
           AND c.next_action NOT IN ('ready_for_delivery','carried_forward') AND c.batch_id<>?
           AND (c.decision_json IS NULL OR c.disposition='pending_evidence') ORDER BY c.updated_at DESC,c.rowid DESC LIMIT 1`)
-          .get(claim.reservoir_id, this.run.as_of_date, this.batchId);
+          .get(claim.reservoir_id, this.cardObservationDate(), this.batchId);
         if (previous && !this.card(claim)?.entry_json) {
           this.progress(claim, previous.next_action === 'sealed' ? 'investigate' : previous.next_action,
             { entry: this.savedEntry(previous), sourceDir: previous.source_dir, sourced: previous.sourcing_passed });
@@ -175,14 +175,13 @@ export class SelectionRunJournal {
   }
 
   currentApprovals(reservoirId = null) {
-    if (!this.completedAt && toUsSiteCalendarDate(this.store._now()) !== this.run.as_of_date) return [];
     const rows = this.db.prepare(`SELECT c.batch_id,c.reservoir_id,r.context_json,json_extract(c.decision_json,'$.score') AS score_json
       FROM selection_run_cards c JOIN selection_runs r USING(batch_id) JOIN reservoir_items i USING(reservoir_id)
       WHERE c.next_action='ready_for_delivery' AND (? IS NULL OR c.reservoir_id=?)
         AND COALESCE(json_extract(c.decision_json,'$.candidate.card_as_of_date'),r.as_of_date)=?
         AND json_extract(c.decision_json,'$.candidate.spec_sha256')=i.inspected_spec_sha256
         AND json_extract(c.decision_json,'$.candidate.spec_version')=i.target_spec_version
-      ORDER BY c.updated_at DESC,c.rowid DESC`).all(reservoirId, reservoirId, this.run.as_of_date);
+      ORDER BY c.updated_at DESC,c.rowid DESC`).all(reservoirId, reservoirId, this.cardObservationDate());
     const currentProfile = JSON.parse(this.run.context_json ?? '{}').profile;
     if (!rows.length || !currentProfile) return [];
     const profile = canonicalJson(currentProfile);
@@ -229,6 +228,11 @@ export class SelectionRunJournal {
       outcomes.push({ ...decision, claim, form });
     }
     return outcomes;
+  }
+
+  cardObservationDate(claim, savedEntry) {
+    if (savedEntry && claim?.card_as_of_date && !claim.recheck_requested) return claim.card_as_of_date;
+    return this.completedAt ? this.run.as_of_date : toUsSiteCalendarDate(this.store._now());
   }
 
   observationWindow() {
@@ -356,7 +360,7 @@ export class SelectionRunJournal {
 
   waitCard(cursor, reason, detail, code, stepId) {
     return this.store.runInTransaction(() => {
-      this.assertOwner();
+      if (this.token) this.assertOwner();
       const checkpoint = this.checkpoint(cursor, { step_id: stepId, code, message: detail ?? reason ?? '等待本卡实查原件' });
       if (stepId) this.progress(cursor.claim, stepId);
       const wait = reason ?? selectionWaitReason(checkpoint.step_id) ?? 'wait_card_evidence';

@@ -9,7 +9,7 @@ import { executeProviderLookup } from '../src/provider-lookups.mjs';
 import { build1688SearchRankingDecisionsRequests, buildStage1DecisionsRequests, parseStage1DecisionsResponses, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
-import { completedInvestigation, day, physical, taskLine, storeLead, investigation } from './helpers/card-receipts.mjs';
+import { completedInvestigation, day, deepReceipts, investigation, physical, reviewed, storeLead, taskLine } from './helpers/card-receipts.mjs';
 import { loadR59Profile, makeDatedKeepaReceipt, runCliMem, TINY_PNG_DATA_URI, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 function sourceWave(dir) {
@@ -110,12 +110,16 @@ test('native five-direction intake mines a paginated seller, passes radar to Ter
           assert.equal(params.listingSearch, false);
           return { asin: '[' + params.asin + '](https://www.amazon.com/dp/' + params.asin + ')', dates: [day], nfScore: [0], adScore: [4] };
         }
-        if (tool === 'asin_list' && params.keyword === 'piano cover') return {
-          items: [{ ...products[0], fulfillment: 'FBA', monthlySales: 100, availableDate: '2023-06-01', nodeIdPath: '100000:111111',
-            ratings: 100, main_image: TINY_PNG_DATA_URI }], page: { cursor: 0, hasMore: false } };
+        if (tool === 'asin_list' && params.keyword === 'piano cover') {
+          const cursor = params.page?.cursor ?? 0;
+          return { content: [], structuredContent: { items: [{ ...products[0], fulfillment: 'FBA', monthlySales: 100, availableDate: '2023-06-01',
+            nodeIdPath: '100000:111111', ratings: 100, main_image: TINY_PNG_DATA_URI }],
+            page: { cursor, hasMore: cursor === 0 } } };
+        }
         if (tool === 'search_offers') return { offers: [{ offer_id: observedQuote.offer_id, title: 'Synthetic fitted piano cover', price_cny: 12, moq: 1 }] };
         if (tool === 'inspect_factory_offer') return { ...observedQuote, vision_input: inspected.input };
         if (tool === 'keepa_info') return makeDatedKeepaReceipt({ asin: params.asin, startDate: '2026-08-31', priceUsd: 70 });
+        if (tool === 'category_demand_report') return { dataStatus: 'OK', nodePath: 'Instrument Accessories', ratioComparison: { returnRatio: 3 } };
         if (tool === 'asin_list') return { items: params.keyword === 'piano' ? [products[0]] :
           [{ title: 'Desk stand', rating: 3.5, price: 72 }], page: { hasMore: false } };
         if (tool === 'traffic_keyword') return { items: [{ keyword: 'piano cover', searchVolume: 220, ppc: { exact: { value: 0.5 } } }] };
@@ -198,6 +202,10 @@ test('native five-direction intake mines a paginated seller, passes radar to Ter
     try {
       const run = await runSelectionAgentLoop({ store, batchId: 'native-store', asOfDate: day, profile: loadR59Profile(),
         specBaseDir: dir, receiptStoreDir: dir, reportDir: join(dir, 'report'), limit: 1, maxWaves: 1, providers: provider });
+      const searchPages = calls.filter(([tool, params]) => tool === 'asin_list' && params.keyword === 'piano cover');
+      assert.deepEqual(searchPages.map(([, params]) => params), [0, 1].map(cursor => ({
+        marketplace: 'US', keyword: 'piano cover', orderField: 'total_units', desc: true, page: { cursor, size: 100 },
+      })));
       assert.deepEqual(tasks.slice(0, 3), ['discovery-wave-planner', 'luna-triage', 'reservoir-curator'], JSON.stringify(run.checkpoint));
       assert.deepEqual(new Set(tasks), new Set(['discovery-wave-planner', 'luna-triage', 'reservoir-curator', 'main-purchase-entry',
         'spec-matcher-pack', 'market-observation', 'luna-1688-rank', '1688-vision']), JSON.stringify({ tasks, checkpoint: run.checkpoint }));
@@ -221,6 +229,59 @@ test('native five-direction intake mines a paginated seller, passes radar to Ter
       assert.deepEqual(radar, store.reservoir.discoveryContext());
     } finally { store.close(); }
   });
+});
+
+test('a finalist with no return receipt fetches the exact leaf and uses its department once if the leaf has no rate', async () => {
+  for (const status of ['rate', 'NO_DATA', 'missing-ratios', 'department-no-data']) {
+    await withTempDirAsync('native-return-', async dir => {
+      const store = openSelectionStore(':memory:');
+      try {
+        const id = 'kit-' + status;
+        const entry = investigation(store, dir, id);
+        entry.raw_receipt_files = entry.raw_receipt_files.filter(file => !file.startsWith('category-demand-'));
+        storeLead(store, id);
+        const requests = [];
+        let step5Rate;
+        const run = await runSelectionAgentLoop({ store, batchId: id, limit: 1, maxWaves: 0, asOfDate: day,
+          profile: loadR59Profile(), specBaseDir: dir, receiptStoreDir: dir, reportDir: join(dir, 'report'),
+          testHooks: { allowTestDoubleReceipt: true }, manifest: { investigations: { [id]: entry } }, providers: {
+            supports: (provider, tool) => provider === 'sellersprite' && tool === 'category_demand_report',
+            callTool(tool, params) {
+              assert.equal(tool, 'category_demand_report');
+              requests.push(params);
+              if (params.categoryId === '100000') {
+                if (status === 'department-no-data') return { dataStatus: 'NO_DATA', ratioComparison: { avgReturnRatio: 0 } };
+                return { dataStatus: 'OK', nodePath: 'Office Products', ratioComparison: { returnRatio: 9, avgReturnRatio: 4 } };
+              }
+              const leaf = status === 'NO_DATA' ? { dataStatus: status, nodePath: null, ratioComparison: null } : {
+                dataStatus: 'OK', nodePath: 'Office Products > Storage',
+                ...(status === 'rate' && { ratioComparison: { returnRatio: 2, avgReturnRatio: 8 } }),
+              };
+              return { content: [], structuredContent: leaf };
+            },
+            step5({ form, candidate }) {
+              step5Rate = candidate.selection_checks.category_return_source;
+              return deepReceipts(form);
+            },
+            review: ({ form, candidate }) => reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included', { candidate }),
+          } });
+        const expected = status === 'rate' ? ['100000:111111'] : ['100000:111111', '100000'];
+        assert.deepEqual(requests, expected.map(categoryId => ({ marketplace: 'US', categoryId, days: 365 })));
+        if (status === 'department-no-data') {
+          assert.equal(run.checkpoint?.wait_reason, 'wait_category_return');
+          assert.equal(step5Rate, undefined);
+          return;
+        }
+        assert.equal(run.status, 'complete', JSON.stringify(run.checkpoint));
+        assert.equal(step5Rate.value, status === 'rate' ? 0.02 : 0.04);
+        assert.equal(step5Rate.source_node, status === 'rate' ? '111111' : '100000');
+        assert.equal(step5Rate.target_leaf_node, '111111');
+        const saved = JSON.parse(store.db.prepare('SELECT entry_json FROM selection_run_cards WHERE batch_id=?').get(id).entry_json);
+        assert.ok(saved.raw_receipt_files.includes(step5Rate.source_id));
+        if (status !== 'rate') assert.ok(saved.raw_receipt_files.includes(step5Rate.missing_leaf_receipt));
+      } finally { store.close(); }
+    });
+  }
 });
 
 test('a cached keyword page leaves every supported discovery direction available without repeat connector calls', async () => {

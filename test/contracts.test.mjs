@@ -25,6 +25,15 @@ test('OpenAI resource identifiers survive redaction while a phone in the same me
   }
 });
 
+test('diagnostic contact redaction preserves product specifications and machine identifiers', () => {
+  const contacts = ['202-555-0147', '(202) 555-0147', '202.555.0147', '2025550147'];
+  const identifiers = '2026-12-11 B020255501 ASIN 3836536005 201:2025550147:306 02025550-0147-4012-8202-555202555014 ' +
+    'feed2025550147ab'.repeat(4) + ' 203.2000015 × 55.50 × 14.7 mm (8 × 2.2 × 0.6 in)';
+  const raw = [...contacts, 'user@example.com', identifiers].join(' / ');
+  const clean = [...contacts.map(() => '[REDACTED_PHONE]'), '[REDACTED_EMAIL]', identifiers].join(' / ');
+  assert.equal(sanitizeDiagnosticText(raw), clean);
+});
+
 test('Chinese product sizes, rooms and storage tiers survive privacy checks and diagnostic redaction', () => {
   for (const description of [
     '3栋厂房', '3层收纳架', '大号3层收纳架', '中号2层展示盒', '小号4层零件架',

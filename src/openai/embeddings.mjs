@@ -1,4 +1,4 @@
-import { assertNoRawPii, containsSecretToken } from '../contracts.mjs';
+import { assertNoRawPii, containsSecretToken, redactContactText } from '../contracts.mjs';
 import { canonicalJson, sha256Hex } from '../utils/objects.mjs';
 
 export const EMBEDDING_MODEL = 'text-embedding-3-small';
@@ -33,17 +33,19 @@ export function storedVector(bytes) {
 export function semanticText(row) {
   const fields = [row.title ?? row.phrase_or_title ?? row.canonical_label, row.buyer_task,
     row.raw_excerpt ?? row.metadata?.text, row.physical_spec, row.semantic_origins];
-  return fields.filter(value => value != null && value !== '').map(value =>
+  const text = fields.filter(value => value != null && value !== '').map(value =>
     typeof value === 'string' ? value.trim() : canonicalJson(value)).join('\n');
+  return redactContactText(text);
 }
 
 export async function embedText(input, { client, enabled = false, policy = {}, dimensions = EMBEDDING_DIMENSIONS } = {}) {
   if (typeof input !== 'string' || !input.trim()) return null;
-  assertNoRawPii(input, 'embedding input');
   if (containsSecretToken(input)) throw new TypeError('Embedding input contains a credential.');
+  const text = redactContactText(input.trim());
+  assertNoRawPii(text, 'embedding input');
   if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 1536) throw new RangeError('Invalid small embedding dimensions.');
   if (!client) return null;
-  const request = { model: EMBEDDING_MODEL, input: input.trim(), dimensions, encoding_format: 'float' };
+  const request = { model: EMBEDDING_MODEL, input: text, dimensions, encoding_format: 'float' };
   const accountScope = policy.accountScope ?? client.defaultAccountScope;
   const logicalRequestId = 'embedding:' + sha256Hex(canonicalJson([accountScope, request]));
   const ledger = policy.ledger ?? client.ledger;
@@ -52,7 +54,7 @@ export async function embedText(input, { client, enabled = false, policy = {}, d
     ? client.replayWorkflowReceipt(row.attempt_id, request, { ...policy, accountScope }).vector : null;
   const prior = cached();
   if (prior) return read(prior);
-  if (!enabled) return null;
+  if (!enabled || policy.cacheOnly === true) return null;
   try {
     return await client.createEmbedding(request, { ...policy, accountScope, logicalRequestId, maxRetries: 0 });
   } catch (error) {

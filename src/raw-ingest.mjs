@@ -22,7 +22,7 @@ import {
   validateAndComputeOutOfTableRule2027,
 } from './rates/referral-schedules.mjs';
 import { collectPrimaryContainersForChecks } from './peer-comparability-rulings.mjs';
-import { assertNoVisuallyExcludedScenarios, deriveSelectionReference, extractKeepaFactsByAsinFromPayloads,
+import { assertNoVisuallyExcludedScenarios, calibrationAsinForReference, deriveSelectionReference, extractKeepaFactsByAsinFromPayloads,
   finalizeSelectionEvidence, readSelectionEvidence, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { PATENT_VISUAL_VERDICTS } from './openai/patent-visual-compare.mjs';
@@ -2266,15 +2266,11 @@ export function ingestTrialSpecification(spec, profile, {
     const declaredSp = entry.sp_api_calibration_inputs;
     const declaredAsin = String(declaredSp?.asin ?? '').trim().toUpperCase();
     const ref = cand.screening?.reference_price_usd;
-    const derivedRefAsin = proof && (ref?.matched_spec === true || ref?.flexible_comparable_pricing === true)
+    const derivedRefAsin = proof && (ref?.matched_spec === true || ref?.flexible_comparable_pricing === true || ref?.price_reference_only === true)
       ? ref.target_variant_asin : null;
     const priceOnlyAsins = proof?.peers?.priceOnly;
-    const formAsin = String(dbConstraints?.dbFormSpec?.target_child_asin ?? entry.form?.target_child_asin ?? '').trim().toUpperCase();
-    const physicalCalibrationAsin = ref?.price_reference_only === true && proof
-      ? [formAsin, declaredAsin].find(asin => ASIN_EXACT_RE.test(asin) && !priceOnlyAsins?.has(asin) &&
-          !proof.peers.excluded.has(asin) && (asin === formAsin || proof.peers.selected.has(asin)))
-      : null;
-    const cardAsin = String(physicalCalibrationAsin ?? derivedRefAsin ?? entry.form?.target_child_asin ?? ref?.target_variant_asin ?? '').trim().toUpperCase();
+    const calibrationAsin = derivedRefAsin ? calibrationAsinForReference(ref, proof.physicalCalibrationAsin) : null;
+    const cardAsin = String(calibrationAsin ?? entry.form?.target_child_asin ?? ref?.target_variant_asin ?? '').trim().toUpperCase();
     const targetVariantAsin = ASIN_EXACT_RE.test(cardAsin) ? cardAsin : declaredAsin || cardAsin || null;
     const declaredForTarget = Boolean(declaredAsin && declaredAsin === targetVariantAsin);
     // A receipt-backed price can reanchor to another peer. The prior peer's calibration does not follow it.
@@ -2382,7 +2378,8 @@ export function ingestTrialSpecification(spec, profile, {
     const mergedSpInputs = targetSp || autoSpCatalogRaw || autoSpFeesRaw || autoSpRestrictionsRaw ? {
       ...targetSp,
       asin: targetVariantAsin,
-      price_usd: targetSp?.price_usd ?? cand.screening?.reference_price_usd?.value ?? null,
+      price_usd: calibrationAsin && calibrationAsin !== derivedRefAsin
+        ? ref.value : (targetSp?.price_usd ?? ref?.value ?? null),
       catalogItemRaw: autoSpCatalogRaw ?? targetSp?.catalogItemRaw,
       feesEstimateRaw: autoSpFeesRaw ?? targetSp?.feesEstimateRaw,
       restrictionsRaw: autoSpRestrictionsRaw ?? (!sawDeclaredRestriction && declaredForTarget ? targetSp?.restrictionsRaw : null),

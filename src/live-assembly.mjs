@@ -21,7 +21,6 @@ import { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadha
 export { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
 import { classifySizeTier2027, computeOrderPlan, getFba2027RateTableSnapshot, saleableSetCoverageIssues } from './fba-calculator.mjs';
 import { deriveSelectionPricing, ingestTrialSpecification, resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
-import { categoryReturnForLeaf } from './adapters/category-return.mjs';
 import { assertNoVisuallyExcludedScenarios, bindMarketFacts, observedScenarioRecipes, deriveSelectionReference, readSelectionEvidence, readSelectionWorkflowLine, selectionScenarioInputs, verifiedSelectionQuote } from './selection-evidence.mjs';
 import { PASSED_1688_VISION_VERDICTS, factorySearchState } from './sourcing-factories.mjs';
 import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
@@ -1055,7 +1054,6 @@ export function prepareLiveBatch({
     }
     proof.pricing = deriveSelectionPricing(proof.listings, payloads, cardDay, proof.keepaHistory, proof.marketObservationResult);
     deriveSelectionReference(cand, proof, proof.target_child_asin);
-    proof.categoryReturn = categoryReturnForLeaf(proof.leafPath, payloads);
     proof.observedReturn = proof.categoryReturn?.value ?? null;
     bindMarketFacts(cand, proof, payloads, { form: savedForm, baseDir: specBaseDir, rawReceiptDirs: entry.raw_receipt_dirs });
     delete cand.newcomer_cohort;

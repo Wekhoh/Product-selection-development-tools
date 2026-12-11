@@ -51,6 +51,29 @@ async function withCard(fn, { savedCoreRubrics = true } = {}) {
   });
 }
 
+test('finalist lookups inspect the physical ASIN and estimate its fees at the pricing comparable’s price', async () => {
+  await withCard(async ({ dir, args, executor }) => {
+    const physicalAsin = 'B0PHYS0001';
+    const pricingAsin = 'B0PRICE001';
+    const calls = [];
+    const result = await executor({}).providers.observe({
+      action: 'sp_api_finalist', baseDir: dir, asOfDate: day,
+      claim: { form_id: args.form.form_id, merge_provenance_json: '[]' },
+      entry: { form: args.entry.form }, physicalCalibrationAsin: physicalAsin,
+      candidate: { screening: { reference_price_usd: { target_variant_asin: pricingAsin, value: 50, price_reference_only: true } } },
+      lookup(request) {
+        const { endpoint, parameters } = request.params;
+        calls.push(parameters);
+        const payload = { endpoint };
+        return { completed: true, payload, payload_sha256: sha256Hex(canonicalJson(payload)) };
+      },
+    });
+    assert.deepEqual([calls[0].path.asin, calls[1].path.Asin, calls[2].query.asin], Array(3).fill(physicalAsin));
+    assert.equal(calls[1].body.FeesEstimateRequest.PriceToEstimateFees.ListingPrice.Amount, 50);
+    assert.equal(result.sp_api_calibration_inputs.asin, physicalAsin);
+  });
+});
+
 test('a successful rights receipt survives an interrupted synthesis and resume sends only the missing synthesis', async () => {
   await withCard(async ({ store, args, outputs, executor }) => {
     const waiting = Promise.withResolvers();
@@ -316,6 +339,9 @@ test('confirmed design requires all official figures and current factory photos 
     assert.deepEqual(await executor(providers).executeTasks(args), { patent_view_gaps: ['factory_1688_views'] });
     assert.deepEqual(dispatched, []);
     args.entry.patent_visual_inputs = [{ patent_id: id, factory_offer_id: args.entry.quotes_1688[0].offer_id, factory_1688_images: [image] }];
+    const offline = executor({ ...providers, fetchPatentDrawings: () => assert.fail('Offline public patent download') },
+      { openaiHooks: { workflow: { policy: { cacheOnly: true } } } });
+    assert.deepEqual(await offline.executeTasks(args), { patent_view_gaps: ['official_patent_views'] });
     await executor(providers).executeTasks(args);
     assert.deepEqual(dispatched, ['patent-visual-compare']);
     assert.deepEqual(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing, ['factory-inquiry-1688']);
@@ -417,9 +443,14 @@ for (const gap of ['factory_1688_views', 'official_patent_views']) {
           workflowTask: () => assert.fail('Incomplete drawings must never be submitted.') } });
       assert.equal(run.status, 'complete', JSON.stringify(run.checkpoint));
       assert.equal(run.selection_ledger.dispositions.pending_evidence, 1);
-      const [decision] = store.db.prepare('SELECT decision_json FROM selection_run_cards WHERE batch_id=? AND disposition=?')
-        .all('gap', 'pending_evidence');
-      assert.deepEqual(JSON.parse(decision.decision_json).candidate.patent_view_gaps, [gap]);
+      const held = store.db.prepare(`SELECT c.decision_json, r.scratch_reason_code FROM selection_run_cards c
+        JOIN reservoir_items r USING(reservoir_id) WHERE c.batch_id=? AND r.form_id=?`).get('gap', args.form.form_id);
+      if (gap === 'factory_1688_views') {
+        assert.equal(held.decision_json, null);
+        assert.equal(held.scratch_reason_code, 'wait_1688_gallery');
+      } else {
+        assert.deepEqual(JSON.parse(held.decision_json).candidate.patent_view_gaps, [gap]);
+      }
       assert.deepEqual(JSON.parse(readFileSync(join(dir, 'report', 'result.json'))).qualifying_order, ['replacement']);
     });
   });
@@ -624,6 +655,21 @@ test('enabled single-product rescan runs its missing workflow and signs current 
     const cli = await runCliMem(command, hooks);
     assert.equal(cli.code, 0, cli.stderr);
     assert.deepEqual([posted, reviews, JSON.parse(cli.stdout).step5.status], [1, 1, 'complete']);
+    const offline = ['single-product', '--rescan', '--offline', '--db', dbPath, '--input', manifest, '--receipt-store-dir', dir];
+    for (const changedInput of [false, true]) {
+      // Recreate a resume with only the paid request ledger, before adoption of its inquiry receipt on the card.
+      const temp = openSelectionStore(dbPath);
+      try { temp.db.prepare("DELETE FROM card_workflow_receipts WHERE task='factory-inquiry-1688'").run(); }
+      finally { temp.close(); }
+      if (changedInput) {
+        entry.factory_inquiry_input.existing_wangwang_questions = ['能否核对新规格的套装数量？'];
+        writeFileSync(manifest, JSON.stringify({ as_of_date: day, candidates: [entry] }));
+      }
+      const resumed = await runCliMem(offline, hooks);
+      assert.equal(resumed.code, 0, resumed.stderr);
+      assert.deepEqual(JSON.parse(resumed.stdout).step5.missing_tasks, changedInput ? ['factory-inquiry-1688'] : []);
+      assert.deepEqual([posted, reviews], [1, 1]);
+    }
   });
 });
 

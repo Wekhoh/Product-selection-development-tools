@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openSelectionStore } from '../src/store.mjs';
+import { withSelectionWorkflowHooks } from '../src/cli/selection-run.mjs';
+import { createSelectionExecutors } from '../src/selection-review.mjs';
+import { SelectionRunJournal } from '../src/selection-loop-journal.mjs';
 import { runOptionalTerraWorkflowTask } from '../src/pipeline.mjs';
-import { cosineSimilarity, embedText, EMBEDDING_MODEL, storedVector } from '../src/openai/embeddings.mjs';
+import { cosineSimilarity, embedText, EMBEDDING_MODEL, semanticText, storedVector } from '../src/openai/embeddings.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import {
   OpenAiClient, buildBatchJsonl, buildWorkflowTaskRequest, executeIdempotentTask, openOpenAiBudgetLedger,
@@ -38,6 +41,7 @@ test('embedding receipts meter real input usage, replay offline and retain ambig
       } });
       const options = { client, dimensions: 2 };
       assert.equal(await embedText('desk tray', options), null);
+      assert.equal(await embedText('desk tray', { ...options, enabled: true, policy: { cacheOnly: true } }), null);
       const vector = await embedText('desk tray', { ...options, enabled: true });
       assert.ok(vector instanceof Float32Array);
       assert.equal(cosineSimilarity(vector, storedVector(Buffer.from(vector.buffer))), 1);
@@ -49,6 +53,29 @@ test('embedding receipts meter real input usage, replay offline and retain ambig
       assert.equal(posts, 2);
       assert.equal(ledger.db.prepare("SELECT status FROM openai_request_ledger WHERE status='pending_recovery'").get().status, 'pending_recovery');
       assert.equal(cosineSimilarity(vector, new Float32Array(1)), null);
+    } finally { ledger.close(); }
+  });
+});
+
+test('embedding social excerpts strips contacts before transport and reuses the sanitized input', async () => {
+  await withTempDirAsync(async dir => {
+    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
+    const requests = [];
+    const title = 'B0SYN12345 steel tray, 32 × 14 cm';
+    const excerpt = 'Reddit: (202) 555-0147, 138-1234-5678 or writer@example.com';
+    const clean = title + '\nReddit: [REDACTED_PHONE], [REDACTED_PHONE] or [REDACTED_EMAIL]';
+    try {
+      const client = new OpenAiClient({ ledger, credentialFile: credPath, testMode: true, fetchImpl: async (url, init) => {
+        requests.push([new URL(url).pathname, JSON.parse(init.body).input]);
+        return Response.json({ model: EMBEDDING_MODEL, data: [{ index: 0, embedding: [1, 0] }], usage: { prompt_tokens: 10, total_tokens: 10 } });
+      } });
+      const options = { client, dimensions: 2 };
+      const vector = await embedText(title + '\n' + excerpt, { ...options, enabled: true });
+      const lead = semanticText({ title, metadata: { text: excerpt } });
+      assert.equal(lead, clean);
+      assert.deepEqual(await embedText(lead, options), vector);
+      assert.deepEqual(requests, [['/v1/embeddings', clean]]);
     } finally { ledger.close(); }
   });
 });
@@ -90,9 +117,12 @@ test('optional Terra and CLI share one paid receipt and only v1 can claim the un
       const revision = { ...entry, spec_version: 2, spec_sha256: 'a'.repeat(64) };
       const current = await run(revision);
       assert.notEqual(current.attempt_id, old.attempt_id);
-      const replay = await run(revision);
+      const offline = { client, policy: { cacheOnly: true }, responseExecutor: () => assert.fail('Offline transport') };
+      const replay = await runOptionalTerraWorkflowTask(task, revision, offline);
       assert.equal(replay.reused_from_ledger, true);
       assert.deepEqual(replay.result, current.result);
+      const missing = await runOptionalTerraWorkflowTask(task, { ...revision, spec_version: 3 }, offline);
+      assert.deepEqual([missing.status, missing.execution_status], ['unavailable', 'pending_evidence']);
       const path = join(dir, 'revision.json');
       writeFileSync(path, JSON.stringify(revision));
       const cli = await runCliMem(['openai-task', '--task', task, '--db', dbPath, '--credential-file', credPath,
@@ -104,6 +134,52 @@ test('optional Terra and CLI share one paid receipt and only v1 can claim the un
       assert.notEqual((await run({ ...revision, spec_sha256: 'b'.repeat(64) })).attempt_id, current.attempt_id);
       assert.deepEqual(calls, ['POST', 'POST', 'POST']);
     } finally { ledger.close(); }
+  });
+});
+
+test('selection market observer replays its paid price verdict offline and parks a changed input', async () => {
+  await withTempDirAsync(async dir => {
+    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const store = openSelectionStore(dbPath);
+    const form = { form_id: 'test-tray', spec_version: 1, spec_sha256: 'a'.repeat(64), buyer_task: 'organize tools' };
+    const asin = 'B0SYNTH001';
+    const context = { claim: { form_id: form.form_id, merge_provenance_json: '[]' }, action: 'price_band',
+      asOfDate: '2026-11-10', entry: { form, market_observation_input: { buyer_task: form.buyer_task, peers: [{ asin, observed_price_usd: 45 }] } } };
+    const changed = { ...context, entry: { form, market_observation_input: { buyer_task: form.buyer_task, peers: [{ asin, observed_price_usd: 50 }] } } };
+    const verdict = { schema_version: 1, contract: 'MarketObservationJudge', form_id: form.form_id, market_summary_zh: '常规价格稳定。',
+      peer_observations: [{ asin, mandatory_facts: { keepa_90d_trend: null, coupon_status: null, review_curve_change: null,
+        key_appearance_and_dims: null }, qualitative_judgment: { bucket: 'primary_comparable', include_in_primary_band: true,
+        keep_in_observation_bar: false, confirmed_abnormal_review_manipulation: false, reason_zh: '核过历史常规价。' } }] };
+    let posts = 0;
+    const testHooks = { testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl: async () => {
+      posts++;
+      return Response.json({ id: 'resp_syn_market_' + posts, status: 'completed', model: 'gpt-6.1-terra',
+        usage: { input_tokens: 20, output_tokens: 8 }, output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(verdict) }] }] });
+    } } };
+    const journal = new SelectionRunJournal(store, 'market', context.asOfDate, 1, dir);
+    const observe = (openaiHooks, ctx) => {
+      const executors = createSelectionExecutors({ store, openaiHooks, journal, specBaseDir: dir });
+      assert.equal(executors.marketJudgeAvailable, true);
+      return executors.marketObserver(ctx);
+    };
+    const runtime = { store, dbPath, testHooks, assertLiveBudgetPath() {} };
+    try {
+      journal.acquire({ limit: 1, context: {} });
+      const paid = await withSelectionWorkflowHooks({ enable: true, 'credential-file': credPath }, runtime, async hooks => {
+        const paid = await observe(hooks, context);
+        hooks.workflow.policy.cacheOnly = true;
+        await assert.rejects(observe(hooks, changed), { code: 'PENDING_EVIDENCE' });
+        return paid.selection_evidence.market_observation.receipt;
+      });
+      await withSelectionWorkflowHooks({ offline: true }, runtime, async hooks => {
+        const replay = (await observe(hooks, context)).selection_evidence.market_observation.receipt;
+        assert.equal(replay.attempt_id, paid.attempt_id);
+        assert.equal(replay.usage_cost_micros, 0);
+        assert.deepEqual(replay.result, paid.result);
+        await assert.rejects(observe(hooks, changed), { code: 'PENDING_EVIDENCE' });
+      });
+      assert.equal(posts, 1);
+    } finally { store.close(); }
   });
 });
 

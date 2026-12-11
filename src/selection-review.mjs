@@ -486,6 +486,7 @@ async function patentInput(id, citation, args) {
       throw error;
     }
   }
+  if (openaiHooks?.workflow?.policy?.cacheOnly === true) return { view_gap: 'official_patent_views' };
   const fetchDrawings = providers.fetchPatentDrawings ?? (openaiHooks?.workflow?.client ? fetchPublicUsDesignPatentDrawings : null);
   if (!fetchDrawings) return { view_gap: 'official_patent_views' };
   let drawing;
@@ -572,10 +573,11 @@ async function runCardResearchTasks(args) {
       ...(attemptId && { recoveryAttemptId: attemptId }) };
     journal.beforeDispatch();
     let packet;
-    if (providers.workflowTask) {
+    if (providers.workflowTask && !(hook.client && policy.cacheOnly === true)) {
       packet = await providers.workflowTask({ task: nativeTask, input, options: hook.requestOptions, policy, claim, form });
     } else {
       const receipt = await runOptionalTerraWorkflowTask(nativeTask, input, { ...hook, policy });
+      if (policy.cacheOnly === true && receipt.execution_status === 'pending_evidence') return;
       if (receipt.status !== 'ready') throw Object.assign(new Error(task + '：' + receipt.reason),
         { code: receipt.error_code, attempt_id: receipt.attempt_id });
       packet = { input, options: hook.requestOptions, account_scope: receipt.account_scope,
@@ -693,7 +695,8 @@ export function createSelectionExecutors({ store, providers = {}, journal, testH
     if (providers.providerLookup) return runTransport(request.provider, () => providers.providerLookup(request));
     return executeProviderLookup(store, request, transport && ((...args) => runTransport(request.provider, () => transport(...args))));
   };
-  const enabled = providers.workflowTask || openaiHooks?.workflow?.enabled === true;
+  const workflow = openaiHooks?.workflow;
+  const enabled = providers.workflowTask || workflow?.enabled === true || (workflow?.client && workflow.policy?.cacheOnly === true);
   const executeTasks = enabled ? args => runCardResearchTasks({ runModel, ...args, journal, store, providers, openaiHooks, profile }) : null;
   const reviewOptions = openaiHooks?.gate4;
   const reviewCard = reviewOptions?.enabled ? async ({ form, candidate, entry, specBaseDir, evidenceReader }) => {
@@ -723,7 +726,7 @@ export function createSelectionExecutors({ store, providers = {}, journal, testH
   const marketObserver = providers.observe ?? foreground.observe;
   if (providers.investigate && !providers.observe && !providers.callTool && !providers.providerLookup) delete foreground.observe;
   return { providers: { ...foreground, ...providers, idempotentSteps }, marketObserver, nativeObserve: !providers.observe && Boolean(foreground.observe),
-    marketJudgeAvailable: Boolean(providers.workflowTask || openaiHooks?.workflow?.enabled || providers.marketObservationJudge),
+    marketJudgeAvailable: Boolean(enabled || providers.marketObservationJudge),
     lookupFor, executeTasks, reviewCard };
 }
 

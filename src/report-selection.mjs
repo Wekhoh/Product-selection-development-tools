@@ -190,7 +190,16 @@ export function renderSpecPair(presentation, imagePool, imageUri, cardId) {
   return '<section class="spec-pair" aria-label="同规格图片核对">' + figures.join('') + '</section>';
 }
 
-export function renderHoldingLedger(result, snapshots, packaging, { escape, reasonText, rangeText }) {
+export function goodsTargetText([low, high]) {
+  const floor = '¥' + low.toFixed(2);
+  const range = low === high ? floor : floor + '–¥' + high.toFixed(2);
+  if (high < 0) return '30% 毛利对应拿货价上限 ' + range + '，即使货价为零也未达标';
+  if (low === high) return '需把拿货价压到 ' + floor + ' 才达标';
+  if (low < 0) return '各售价情景的拿货价上限 ' + range + '，部分情景即使货价为零也未达标';
+  return '各售价情景的拿货价上限 ' + range + '，整张卡达标需把拿货价压到 ' + floor + ' 或更低';
+}
+
+export function renderHoldingLedger(result, snapshots, packaging, { escape, reasonText }) {
   const cards = result.candidates ?? [];
   const crossing = cards.flatMap((card, i) => card.effective_disposition === 'crossing_30pct_interval'
     ? ['<li><a href="#candidate-' + (i + 1) + '">' + escape(card.label ?? card.candidate_id) + '</a></li>'] : []);
@@ -211,10 +220,14 @@ export function renderHoldingLedger(result, snapshots, packaging, { escape, reas
       (row.margin_interval_verdict === 'all_below_30pct' || Number.isFinite(row.target_goods_cny_for_30pct));
     let target = '';
     if (marginFailed) {
-      const cap = row.target_goods_cny_for_30pct ?? snapshot?.targetGoodsCnyAt30Pct?.at(-1);
-      if (!Number.isFinite(cap)) target = '，达到 30% 毛利所需拿货价待核';
-      else if (cap < 0) target = '，30% 毛利对应拿货价上限 ¥' + cap.toFixed(2) + '，即使货价为零也未达标';
-      else target = '，需把拿货价压到 ¥' + cap.toFixed(2) + ' 才达标';
+      const cap = row.target_goods_cny_for_30pct;
+      const snapshotRange = snapshot?.targetGoodsCnyAt30Pct;
+      // Older ledger rows may carry only the most favorable scenario's ceiling.
+      let caps = snapshotRange;
+      if (Object.hasOwn(row, 'target_goods_cny_range_for_30pct')) caps = row.target_goods_cny_range_for_30pct;
+      else if (Number.isFinite(cap) && snapshotRange?.[0] === snapshotRange?.[1]) caps = [cap, cap];
+      const known = Array.isArray(caps) && caps.length === 2 && caps.every(Number.isFinite);
+      target = '，' + (known ? goodsTargetText(caps) : '达到 30% 毛利所需拿货价待核');
     }
     const reasons = Array.isArray(row.reasons) ? row.reasons.map(reasonText) : [];
     return '<li><strong>' + escape(row.label) + '</strong> · ' + escape(row.step) + ' · ' +

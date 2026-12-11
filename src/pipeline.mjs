@@ -417,7 +417,7 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
     };
   }
 
-  if (isEnabled !== true) {
+  if (!isEnabled && !(client && policy?.cacheOnly === true)) {
     return {
       status: 'unavailable',
       execution_status: 'not_submitted',
@@ -429,6 +429,7 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
     };
   }
 
+  if (policy?.cacheOnly === true) responseExecutor = null;
   if (typeof responseExecutor !== 'function' && (!client || typeof client.createResponse !== 'function')) {
     return {
       status: 'unavailable',
@@ -507,7 +508,7 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
       ...workflowProgressDiagnostic(resp),
       result: null,
       reason: sanitizeDiagnosticText(
-        resp.refusal || resp.incomplete_details?.reason || `OpenAI response unusable (content_status=${resp.content_status ?? 'invalid'}).`,
+        resp.refusal || resp.incomplete_details?.reason || resp.reason || `OpenAI response unusable (content_status=${resp.content_status ?? 'invalid'}).`,
       ),
     };
   }

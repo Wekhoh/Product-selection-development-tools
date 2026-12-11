@@ -6,7 +6,9 @@ import { runOptionalTerraWorkflowTask, runSelectionDecision } from './pipeline.m
 import { runPackedSpecMatches } from './openai/peer-spec-matches.mjs';
 import { embedText } from './openai/embeddings.mjs';
 import { isStorefrontChannel } from './discovery-channels.mjs';
-import { monthlySales } from './comparable-demand.mjs';
+import { monthlySales, nextComparableCursor } from './comparable-demand.mjs';
+import { resolveCategoryReturnWithFallback } from './observations.mjs';
+import { calibrationAsinForReference } from './selection-evidence.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { specificationSha256 } from './candidate-specification.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
@@ -42,9 +44,9 @@ export function createForegroundProviders({ store, journal, providers, openaiHoo
   const account = providers.accountScope ?? 'selection';
   const dispatch = (task, input, context, images = []) => runModel(async () => {
     context.beforeDispatch?.();
-    const policy = { ...workflow.policy, cacheOnly: workflow.enabled !== true, selectionBatchId: journal.batchId,
+    const policy = { ...workflow.policy, cacheOnly: workflow.policy?.cacheOnly === true || workflow.enabled !== true, selectionBatchId: journal.batchId,
       selectionReservoirId: context.reservoirId, selectionTask: task };
-    if (providers.workflowTask) {
+    if (providers.workflowTask && !(workflow.client && policy.cacheOnly)) {
       const result = await providers.workflowTask({ task, input, options, policy, claim: context.claim, images });
       if (!result) pending(task);
       return result;
@@ -61,9 +63,9 @@ export function createForegroundProviders({ store, journal, providers, openaiHoo
     }
     return { ...packet(input, receipt, options, images), account_scope: policy.accountScope ?? workflow.client.defaultAccountScope };
   }, { claim: context.claim, stepId: context.action ?? context.step ?? task, waveId: context.waveId ?? null });
-  const lookup = async (context, provider, tool, params) => {
+  const lookup = async (context, provider, tool, params, guardContext) => {
     context.beforeDispatch?.();
-    const result = await context.lookup({ account_scope: account, provider, tool_name: tool, params,
+    const result = await context.lookup({ account_scope: account, provider, tool_name: tool, params, provider_guard_context: guardContext,
       marketplace: 'US', observation_cutoff_date: context.asOfDate, artifact_base_dir: context.baseDir ?? specBaseDir });
     if (!result?.completed || result.payload == null) pending(provider + '/' + tool + ' · ' + (result?.reason ?? result?.status ?? '缺少回执'));
     const body = unwrapMcpEnvelope(result.payload);
@@ -71,8 +73,9 @@ export function createForegroundProviders({ store, journal, providers, openaiHoo
     if (body.pause) throw Object.assign(new Error(body.pause.reason ?? body.pause.status), { code: body.pause.status, surface_id: body.pause.surface_id });
     return { ...result, artifact_base_dir: context.baseDir ?? specBaseDir, body };
   };
-  const lookupMarket = (ctx, keyword, page, cursor = 0) => lookup(ctx, 'sellersprite', 'asin_list',
-    { marketplace: 'US', keyword, page, cursor, dataMode: 'NEAR_30_DAYS', order: { field: 'total_units', desc: true } });
+  const lookupMarket = (context, keyword, cursor = 0) => lookup(context, 'sellersprite', 'asin_list', {
+    marketplace: 'US', keyword, orderField: 'total_units', desc: true, page: { cursor, size: 100 },
+  });
 
   async function observe(context) {
     const { claim, entry, action } = context;
@@ -136,17 +139,21 @@ export function createForegroundProviders({ store, journal, providers, openaiHoo
       for (const term of terms) {
         const receipts = new Set();
         let cursor = 0;
-        for (let page = 1; ; page++) {
-          const found = await lookupMarket(context, term, page, cursor);
+        while (true) {
+          const found = await lookupMarket(context, term, cursor);
           if (receipts.has(found.payload_sha256)) pending('查询重复返回同一页 · ' + term);
           receipts.add(found.payload_sha256);
           files.push(originalFile(found, directory));
           const body = found.body.data ?? found.body;
           const tail = monthlySales(body.items?.at(-1));
           const end = receiptPagination(found.payload);
-          if (end === true || (body.page?.truncated !== true && tail != null && tail < BUSINESS_THRESHOLDS.comparable_demand_tail_stop_monthly_sales)) break;
-          const next = body.page?.nextCursor ?? body.nextCursor;
-          if (end !== false || !Number.isSafeInteger(next) || next <= cursor) pending('缺少能够核实搜索下一页的游标 · ' + term);
+          const meta = body.page ?? body;
+          if (meta.truncated && meta.hasMore === false) pending('搜索已达到分页深度上限 · ' + term);
+          if (end === true || (!meta.truncated && tail != null && tail < BUSINESS_THRESHOLDS.comparable_demand_tail_stop_monthly_sales)) break;
+          const next = nextComparableCursor(body, cursor);
+          if ((end !== false && body.nextCursor == null) || !Number.isSafeInteger(next) || next <= cursor) {
+            pending('缺少能够核实搜索下一页的游标 · ' + term);
+          }
           cursor = next;
         }
       }
@@ -219,6 +226,19 @@ export function createForegroundProviders({ store, journal, providers, openaiHoo
         peers: peers.map(peer => ({ ...peer, keepa_facts: history[peer.asin], observed_price_usd: peer.price_usd ?? peer.price })) };
       return { selection_evidence: { market_observation: await dispatch('market-observation', { ...input, ...scope, observed_at: context.asOfDate }, context) } };
     }
+    if (action === 'category_return') {
+      const path = context.leafPath;
+      const demandReport = (nodes, guardContext) => lookup(context, 'sellersprite', 'category_demand_report', {
+        marketplace: 'US', categoryId: nodes.join(':'), days: 365,
+      }, guardContext);
+      const leaf = await demandReport(path);
+      const files = [originalFile(leaf, directory)];
+      if (path.length > 1 && (leaf.body.dataStatus === 'NO_DATA' || resolveCategoryReturnWithFallback(leaf.body.ratioComparison).value == null)) {
+        const parent = await demandReport(path.slice(0, -1), { allow_root_category: path.length === 2 });
+        files.push(originalFile(parent, directory));
+      }
+      return { raw_receipt_files: files };
+    }
     const inspectQuote = async quote => {
       if (!quote?.offer_id || !quote.vision_input || !quote.ui_readback) pending('工厂规格图、SKU 与深圳结算回读');
       const input = hydrate({ ...quote.vision_input, ...scope, offer_id: quote.offer_id, target_spec: target });
@@ -243,7 +263,7 @@ export function createForegroundProviders({ store, journal, providers, openaiHoo
     }
     if (action === 'sp_api_finalist') {
       const ref = context.candidate?.screening?.reference_price_usd;
-      const asin = ref?.target_variant_asin ?? form.target_child_asin;
+      const asin = calibrationAsinForReference(ref, context.physicalCalibrationAsin) ?? form.target_child_asin;
       if (!asin || !Number.isFinite(ref?.value) || ref.value <= 0) return null;
       const marketplace = 'ATVPDKIKX0DER';
       const operations = [
@@ -303,7 +323,7 @@ export function createForegroundProviders({ store, journal, providers, openaiHoo
       const source = ctx.source;
       const nativePage = isStorefrontChannel(plan.channel_id) || (!plan.plan_key && source?.kind !== 'query_table' &&
         ['sellersprite','sif'].includes(plan.provider));
-      const attempt = nativePage ? ctx.sourceAttempt : (await lookupMarket(ctx, plan.query, 1)).attempt_id;
+      const attempt = nativePage ? ctx.sourceAttempt : (await lookupMarket(ctx, plan.query)).attempt_id;
       return { source_id: plan.source_id, plan_key: plan.plan_key, query: plan.query, attempt_id: attempt };
     },
     observe,

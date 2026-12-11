@@ -4145,6 +4145,11 @@ function marketTargetSpec(spec) {
   return summary;
 }
 
+function marketPeerImage(input, peer) {
+  return input.peer_images?.[peer.asin] ?? peer.main_image_url ?? peer.image_url ??
+    peer.imageUrl ?? peer.main_image ?? peer.images?.[0];
+}
+
 function marketFactsForWire(input, peers, header) {
   const matches = input.spec_matcher_pack?.result?.matches ?? input.spec_matcher_pack?.matches ?? [];
   const verdicts = new Map(matches.map(row => [row.asin, row.verdict]));
@@ -4154,7 +4159,7 @@ function marketFactsForWire(input, peers, header) {
     const history = peer.keepa_facts ?? peer.keepa_peer_facts ??
       (peer.keepa_trend || peer.keepa_series ? parseSellerSpriteKeepaPayload({ asin: peer.asin,
         keepa_trend: peer.keepa_trend ?? { series: peer.keepa_series, ts: peer.ts } }, { as_of_date: input.as_of_date }) : null);
-    const photo = input.peer_images?.[peer.asin] ?? peer.main_image_url ?? peer.image_url ?? peer.images?.[0];
+    const photo = marketPeerImage(input, peer);
     const listing = {
       observed_price_usd: marketObservedPrice(peer, history),
       age_days: peer.age_days, available_date: peer.available_date, monthly_sales: marketPeerSales(peer),
@@ -4209,8 +4214,7 @@ function prepareMarketObservationInput(input, options, { archived = false, compa
   }
   for (const [imageField, label] of [['peer_images', 'Photo'], ['keepa_images', 'Keepa Chart']]) {
     const images = compact && imageField === 'peer_images'
-      ? Object.fromEntries(peers.map(peer => [peer.asin, input.peer_images?.[peer.asin] ??
-        peer.main_image_url ?? peer.image_url ?? peer.images?.[0]]))
+      ? Object.fromEntries(peers.map(peer => [peer.asin, marketPeerImage(input, peer)]))
       : input[imageField];
     if (!isPlainObject(images)) continue;
     for (const [asin, rawUri] of Object.entries(images)) {

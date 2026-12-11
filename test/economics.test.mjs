@@ -8,6 +8,7 @@ import {
   evaluateEarlyScreen,
   ledgerMeetsMarginFloor,
   netReferral,
+  targetGoodsCnyFor30Pct,
 } from '../src/economics.mjs';
 import {
   BARE_GOODS_DISCLOSURE_ZH,
@@ -43,6 +44,15 @@ test('a whole-shipment ledger uses refunded net revenue and keeps advertising se
   assert.equal(out.advertising_15pct_usd, 7.5);
   assert.equal(out.advertising_scenario_contribution_usd, 10.5);
   assert.equal(out.advertising_scenario_margin, 0.21875);
+});
+
+test('a 30 percent procurement ceiling always rounds down to a payable cent', () => {
+  const fx = { fx_cny_per_usd: 7 };
+  assert.equal(targetGoodsCnyFor30Pct({ procurement_cap_at_30pct_usd: 16.3169 }, fx), 114.21);
+  assert.equal(targetGoodsCnyFor30Pct({ landed_domestic_cap_at_30pct_cny: -1.231, bare_goods_screening: true }), -1.24);
+  const landed = { landed_domestic_cap_at_30pct_cny: 121.2183, lines: [{ id: 'domestic_freight', amount_usd: 1 }] };
+  assert.equal(targetGoodsCnyFor30Pct(landed, fx), 114.21);
+  assert.equal(targetGoodsCnyFor30Pct({ procurement_cap_at_30pct_usd: 16.3 }, fx), 114.10);
 });
 
 test('a missing applicable cost blocks complete margin, while evidenced zero remains zero', () => {

@@ -245,6 +245,12 @@ export function unwrapMcpEnvelope(rawPayload) {
     }
     if (Array.isArray(rawPayload)) return null;
   }
+  const structured = rawPayload.structuredContent;
+  const demandReport = structured?.dataStatus === 'NO_DATA' ||
+    (structured?.dataStatus === 'OK' && ('ratioComparison' in structured || 'nodePath' in structured));
+  if (demandReport || (Array.isArray(structured?.items) && structured.page)) {
+    return attachNoDataSentinel(structured, outerNoData);
+  }
   return attachNoDataSentinel(bindRestrictionsScope(rawPayload), outerNoData);
 }
 

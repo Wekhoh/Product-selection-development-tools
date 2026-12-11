@@ -88,6 +88,14 @@ export function assertNonemptyString(value, label, { maxLength = 8192 } = {}) {
 
 const RAW_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 const RAW_EMAIL_GLOBAL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const CN_PHONE_IN_TEXT = /(?<!\d)(?:1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}|0\d{2,3}[\s-]\d{7,8})(?!\d)/;
+const NANP_PHONE_IN_TEXT = /(?<![a-z\d_.])(?:\+?1[ .-]?)?(?:\([2-9]\d{2}\)[ .-]?|[2-9]\d{2}[ .-]?)[2-9]\d{2}[ .-]?\d{4}(?![a-z\d_]|\.\d)/;
+const NUMERIC_ASIN_IN_TEXT = /(?:(?:\b|_)asin["']?\s*[:=]?\s*["']?|\/(?:dp|gp\/product)\/)\d{10}\b/;
+// Scan identifiers, node paths and decimal measurements as whole tokens before matching telephone numbers.
+const IDENTIFIER_OR_PHONE_RE = new RegExp([
+  NON_PHONE_MACHINE_TOKEN_RE.source, NUMERIC_ASIN_IN_TEXT.source, /\b\d+(?::\d+)+\b/.source, /\b\d+\.\d+(?!\d|[.-]\d)/.source,
+  '(' + CN_PHONE_IN_TEXT.source + '|' + NANP_PHONE_IN_TEXT.source + ')',
+].join('|'), 'gi');
 const STRICT_EMAIL_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
 const DATA_IMAGE_URI_FULL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/i;
 const USER_PATH_PREFIX = String.raw`(?:file:\/\/\/)?[a-z]:[\\/]+Users[\\/]+|(?:file:\/\/\/|(?<![a-z0-9._:/-])\/|(?<=^|[\s"'(=]))(?:Users|home)\/`;
@@ -245,28 +253,21 @@ export function detectRawPii(value) {
   return null;
 }
 
+export function redactContactText(text) {
+  return text.replace(RAW_EMAIL_GLOBAL_RE, '[REDACTED_EMAIL]')
+    .replace(IDENTIFIER_OR_PHONE_RE, (match, phone) => phone ? '[REDACTED_PHONE]' : match)
+    .replace(
+      /(?<![A-Za-z0-9.])(?:\+\d{1,3}[-.\s]?(?:\(\d{1,4}\)[-.\s]?)?(?:\d[-.\s]?){6,13}\d|\b(?:tel|telephone|phone|mobile|cell|fax)\s*[:=]?\s*\+?\d[\d\s().-]{6,18}\d)(?!(?:\.\d|[A-Za-z0-9]))/gi,
+      '[REDACTED_PHONE]',
+    );
+}
+
 /**
  * Scrub PII and credential/token patterns from diagnostic/error strings before recording them into ledger or form notes.
  */
 export function sanitizeDiagnosticText(text) {
   if (typeof text !== 'string' || !text) return '';
-  let out = text;
-  const machineSpans = [];
-  for (const m of out.matchAll(NON_PHONE_MACHINE_TOKEN_RE)) {
-    machineSpans.push([m.index, m.index + m[0].length]);
-  }
-  out = out.replace(
-    /(?<!\d)(?:1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}|0\d{2,3}[\s-]\d{7,8})(?!\d)/g,
-    (match, offset) => (
-      machineSpans.some(([start, end]) => offset >= start && offset + match.length <= end)
-        ? match
-        : '[REDACTED_PHONE]'
-    ),
-  );
-  out = out.replace(
-    /(?<![A-Za-z0-9.])(?:\+\d{1,3}[-.\s]?(?:\(\d{1,4}\)[-.\s]?)?(?:\d[-.\s]?){6,13}\d|\b(?:tel|telephone|phone|mobile|cell|fax)\s*[:=]?\s*\+?\d[\d\s().-]{6,18}\d)(?!(?:\.\d|[A-Za-z0-9]))/gi,
-    '[REDACTED_PHONE]',
-  );
+  let out = redactContactText(text);
   out = out.replace(/(收货人|收件人|联系人)\s*[:：]\s*[^\n\r,，;；"'}]+/g, '$1:[REDACTED_NAME]');
   out = out.replace(
     /(?:"(receiver_name|recipient_name|contact_name|registrant_name)"\s*:\s*"[^"]*"|\b(receiver_name|recipient_name|contact_name|registrant_name)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\n\r,，;；"'}]+))/gi,
@@ -274,6 +275,7 @@ export function sanitizeDiagnosticText(text) {
   );
   out = out.replace(CHINESE_BUILDING_UNIT_GLOBAL_RE, '[REDACTED_UNIT]');
   out = scrubLocalUserPathString(out);
+  const machineSpans = Array.from(out.matchAll(NON_PHONE_MACHINE_TOKEN_RE), m => [m.index, m.index + m[0].length]);
   out = out.replace(
     /\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|xox[bpas]-[A-Za-z0-9-]{6,}|pk_live_[A-Za-z0-9_-]{6,}|rk_live_[A-Za-z0-9_-]{6,}|ya29\.[A-Za-z0-9._-]{8,}|1\/\/[0-9A-Za-z_-]{12,}|oauth_[A-Za-z0-9._-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]{6,})/gi,
     (match, offset) => (
@@ -299,7 +301,6 @@ export function sanitizeDiagnosticText(text) {
     /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|oauth[_-]?token|client[_-]?secret|id[_-]?token|secret[_-]?key|token|authorization|cookie|password)\s*[:=]\s*(?!\[REDACTED_SECRET\])(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi,
     (_, bk) => `${bk}=[REDACTED_SECRET]`,
   );
-  out = out.replace(RAW_EMAIL_GLOBAL_RE, '[REDACTED_EMAIL]');
   return out;
 }
 
