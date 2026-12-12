@@ -1730,7 +1730,7 @@ test('Gate-4 accepts the Astra receipt and rejects a CLI banner identifying a di
           review: ({ form, candidate }) =>
             reviewed(form, dir, 'peer-' + candidate.screening.reference_price_usd.target_variant_asin, 'included', {
               candidate, model: null,
-              stderr: 'OpenAI Codex v0.172.0\n--------\nmodel: gpt-6.2-astra\nreasoning effort: max\n--------\n',
+              stderr: 'OpenAI Codex v0.172.0\n--------\nmodel: gpt-6.3-astra\nreasoning effort: max\n--------\n',
             }),
         },
       });
@@ -1912,7 +1912,7 @@ test('Beijing daytime (UTC 01:30 -> US site previous day) defaults asOfDate clea
       'selection-agent-loop', '--db', dbPath, '--batch-id', 'gate4-only-check', '--report-dir', join(dir, 'rep-g4'),
       '--as-of', '2026-11-28', '--limit', '1', '--max-waves', '0', '--gate4',
     ], {
-      verifyCodexReady: async () => ({ ready: true, model: 'gpt-6.2-astra' }),
+      verifyCodexReady: async () => ({ ready: true, model: 'gpt-6.3-astra' }),
     });
     assert.doesNotMatch(cliGate4Only.stderr, /--credential-file|--budget-db/i);
   });

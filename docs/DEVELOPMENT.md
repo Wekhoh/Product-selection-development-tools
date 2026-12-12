@@ -17,7 +17,7 @@ Status: development process, updated 2026-11-28. The bounded native-research, of
 | [Domain glossary](../GLOSSARY.md) | Pure domain meanings (no implementation details or second task list) |
 | [Active reference profile (`r59`)](design/reference-profile.r59.draft.json) | Sole active runtime profile: 21 item mappings, 100-point budget, unified 85-pt core ranking, 3-Tier Progressive Bids, crossing-`30%` slope extension, and 36-category/Bulky/Oversize 2027 FBA schedules (`r50–r58` frozen replay archived on Git tag `archive/r50-r58-frozen-replay-20261125` and [reference-profile.r58.archived.json](archive/design/reference-profile.r58.archived.json)) |
 | [Business thresholds registry](../src/business-thresholds.mjs) | Single audited frozen registry of all owner-confirmed business cutoffs with `confirmed_at` dates and provenance |
-| [API migration](API-MIGRATION.md) | Scheme A single-checkout `src/openai/` routing, `$200/mo` natural-month realized-spend guardrails, and `GPT-6.2 Astra` (default speed + `max`) rules |
+| [API migration](API-MIGRATION.md) | Scheme A single-checkout `src/openai/` routing, `$200/mo` natural-month realized-spend guardrails, and `GPT-6.3 Astra` (default speed + `max`) rules |
 | [Historical archive](archive/) | Archived early drafts ([FIRST-RELEASE](archive/design/FIRST-RELEASE.draft.md), [TRIAL-INPUT](archive/design/TRIAL-INPUT.md)), dated research (`archive/research/`), and reviews (`archive/reviews/`) |
 | [STATE.md](STATE.md) | The single current task, evidence, blocker and recovery record (paired with GitHub Issues for active vertical slices) |
 | [CONTEXT-ROUTER.md](CONTEXT-ROUTER.md) | Causal background and topic-triggered routes to planning, rules, code, tests and original evidence; not a second task board |
@@ -130,25 +130,25 @@ Keep STATE as the single maintained task/recovery record. Use existing repositor
 
 Use the relevant frontend/design workflow for usability and visual acceptance, and current official documentation for changing platform capabilities. Skills guide the work; their templates do not turn proposals, prototypes or passing tests into owner decisions or business results.
 
-## `GPT-6.2 Astra` (`Codex CLI`) collaboration, 3-mode prompting standard, coding style `(a)–(d)` & Zero-Edit Owner Approval Gate
+## `GPT-6.3 Astra` (`Codex CLI`) collaboration, 3-mode prompting standard, coding style `(a)–(d)` & Zero-Edit Owner Approval Gate
 
-Aligned to the official OpenAI `Using GPT-6.2` and `Prompting GPT-6.2 in Codex` guides (2026-12-04). Gemini acts as Principal Lead (authoring clear, colleague-style prompts for `GPT-6.2 Astra`, running signed-in Chrome/MCP operations, verifying integration, and reporting to `主人`), while `Codex CLI` executes code slices, 1-round reviews, and architecture explorations at `$0` API spend:
+Gemini acts as Principal Lead (authoring clear, colleague-style prompts for `GPT-6.3 Astra`, running signed-in Chrome/MCP operations, verifying integration, and reporting to `主人`), while `Codex CLI` executes code slices, 1-round reviews, and architecture explorations at `$0` API spend:
 
-- **Runtime defaults & subagent permission:** Every `codex exec` call runs `-m gpt-6.2-astra -c model_reasoning_effort="max" -c service_tier="default" -c web_search="live"` (normal/default speed per owner override, stripping `OPENAI_*` and `CODEX_API_KEY` for `$0` API spend). Because `max` (`Ultra`) natively enables Codex to delegate independent sub-slices, prompts explicitly permit spawning subagents on parallel modules while avoiding CPU/memory oversubscription and cleaning up temporary files and background processes before exit.
+- **Runtime defaults & subagent permission:** Every `codex exec` call runs `-m gpt-6.3-astra -c model_reasoning_effort="max" -c service_tier="default" -c web_search="live"` (normal/default speed per owner override, stripping `OPENAI_*` and `CODEX_API_KEY` for `$0` API spend). Because `max` (`Ultra`) natively enables Codex to delegate independent sub-slices, prompts explicitly permit spawning subagents on parallel modules while avoiding CPU/memory oversubscription and cleaning up temporary files and background processes before exit.
 - **Authority priority hierarchy (resolving doc/test conflicts):**
   1. **Immutable safety & business-math red lines:** [SPEC.md](SPEC.md) 4 hard kill lines, 2027 FBA/Kaiqi schedules (`src/rates/`), 21-item `r59` scoring, `src/business-thresholds.mjs` cutoffs, `$200/month` realized spend ceiling + `max_retries = 0` + PII/secret redaction, and zero unapproved store/ad writes or 1688 messages.
   2. **`主人`'s current explicit instruction:** Supersedes prior internal module boundaries, compatibility wrappers, and obsolete over-defensive mock tests when `主人` authorizes refactoring or slimming.
   3. **Prior engineering conventions & legacy test scaffolding.**
-- **Official `GPT-6.2` coding rules `(a)–(d)` & self-contained output:**
+- **Project coding rules `(a)–(d)` & self-contained output:**
   - `(a)` Reuse canonical repository logic and preserve caller-relied behavior outside the authorized change scope;
   - `(b)` Skip redundant tests unless locking a real missed regression or public contract seam;
   - `(c)` **Readable code over `code-golfing`:** never shorten variable names, cram nested ternaries onto one line, or trade clarity for fewer lines — code reduction comes strictly from retiring duplicate subsystems, shallow wrappers, and non-existent single-person threat theater;
   - `(d)` Avoid unnecessary shallow wrapper/helper indirection;
   - Write **self-contained final outputs** (lead with conclusions and concrete impact, keep related details together, and strip internal reasoning or subagent shorthand).
 - **Strict 1-Round GPT Review Hard Cap & Exemptions:** Every GPT review is **strictly capped at 1 round max** (mandatory on non-exempt changes touching private-data/PII redaction, OpenAI spending/budget ledgers, request recovery, or core economics/scoring/gates; pure docs/hygiene-only PRs and owner-approved slimming PRs are exempt and covered by offline `node --test` + verification). **`0` genuine issues is a valid passing result.**
-- **Three standard `GPT-6.2 Astra` prompt templates (SSOT):**
+- **Three standard `GPT-6.3 Astra` prompt templates (SSOT):**
 
-  1. **Execution Mode (`执行写码 / 拔病根重构` — `-m gpt-6.2-astra -c model_reasoning_effort="max" -c service_tier="default"`):**
+  1. **Execution Mode (`执行写码 / 拔病根重构` — `-m gpt-6.3-astra -c model_reasoning_effort="max" -c service_tier="default"`):**
      ```text
      【本次任务与主人授权】
      <直接说明要达成的业务/架构目标；若主人已授权清理旧兼容壳、重复入口或过度防御旧测试，在此第一行明确声明其优先级高于旧测试>
@@ -188,7 +188,7 @@ Aligned to the official OpenAI `Using GPT-6.2` and `Prompting GPT-6.2 in Codex` 
      对关键方向对比至少两种竞争性方案，用实测数据（真实耗时、行数构成、依赖调用链）说话，诚实区分“哪些可直接达成、哪些受外部物理墙限制及真实上限”，给出分步落地蓝图。最终报告须重点前置、完全自包含、直白易懂。
      ```
 
-- **Highest engineering discipline — Zero-Edit Owner Two-Bucket Approval Gate (no maintainer/agent bypass):** After ANY `GPT-6.2` review returns, the primary agent MUST perform **strictly ZERO code edits (even for routine engineering findings — no maintainer or agent bypass)** until it presents a plain, concise Simplified Chinese two-bucket summary (`大白话`, avoiding programmer jargon) to `主人` and receives `主人`'s explicit approval on which items to edit:
+- **Highest engineering discipline — Zero-Edit Owner Two-Bucket Approval Gate (no maintainer/agent bypass):** After ANY `GPT-6.3 Astra` review returns, the primary agent MUST perform **strictly ZERO code edits (even for routine engineering findings — no maintainer or agent bypass)** until it presents a plain, concise Simplified Chinese two-bucket summary (`大白话`, avoiding programmer jargon) to `主人` and receives `主人`'s explicit approval on which items to edit:
   1. **`桶 A: 真问题·建议修`** — genuinely miscalculates money/margin, falsely kills blue oceans, misses IP/counterfeit conflicts, crashes on real provider payload shapes, or leaks PII/secrets -> explain clearly what breaks for the seller; edit ONLY after `主人` approves.
   2. **`桶 B: 过度防御·建议驳回`** — extreme hypothetical absent from a single-person local tool (in-process prototype tampering, symlink/hardlink attacks, multi-tenant RBAC, imaginary local attackers, nuclear local settlement locks duplicating platform `Auto-recharge OFF` + `$200` hard cap, heavy front-end attribution engines, or redundant tests) -> explain in plain Chinese why it does not apply to a single-person local workflow; add **zero** defensive lines unless `主人` explicitly directs otherwise.
 - **Architectural slimming without `code-golfing`:** Retire verified over-defensive bloat, duplicate calculators, and shallow pass-through layers cleanly when touched or authorized by `主人` (verifying callers and keeping core business behavior and `node --test` 100% green), never compressing readable code into unreadable one-liners.
@@ -270,6 +270,6 @@ Prevent defect classes structurally rather than accumulating prose reminders (th
 - **2026-11 Superseded Anti-Patterns (Skip List):**
   - Heavy upfront multi-stage Markdown planning walls (`write-a-prd`, speculative architecture specs) and `/init` directory-tree dumps pasted into `AGENTS.md`.
   - Unattended autonomous agent factories or custom shell orchestrators (`noodle`, `/ralph-loop`, `sandcastle`, `software-factory`, Slack bots) — mismatched to a single-person seller operating under a `$200/month` cap with manual sample sign-off.
-  - Multi-vendor paid adversarial review panels (`/arena` or parallel paid multi-model critique loops) and unverified style-only nitpick reviews — replaced by our 1-round `$0` local `Codex CLI` (`gpt-6.2-astra`) empirical review + Zero-Edit Owner Two-Bucket Approval Gate.
+  - Multi-vendor paid adversarial review panels (`/arena` or parallel paid multi-model critique loops) and unverified style-only nitpick reviews — replaced by our 1-round `$0` local `Codex CLI` (`gpt-6.3-astra`) empirical review + Zero-Edit Owner Two-Bucket Approval Gate.
   - Heavy formal verification / UI fuzzing stacks (TLA+, Lean, Bombadil) and third-party npm lint/TypeScript toolchains (`dependency-cruiser`, ESLint) — replaced by zero-dependency Node.js 24 ESM `node:test` ratchets and `BigInt` seam tests.
   - Blanket dogmatic comment wiping (`comment-sicko` erasing legal/fee provenance) and brittle mock-everything unit tests.

@@ -2,7 +2,7 @@
 
 An independent, open-source product-selection tool for personal use and optional self-hosting.
 
-**Current stage: Revision 59 (`r59`) sole active runtime, 3-layer 2027 FBA/economics engine (`src/rates/`, `src/fba-calculator.mjs`, `src/economics.mjs`), Curatorial Studio (`01 视觉策展室`) HTML report (`src/report.mjs`, `src/report-studio-css.mjs`), provider & Keepa adapters (`src/adapters/`), daily single-item/small-batch CLI entrypoints (`src/phase2-cli.mjs`), audited business-threshold registry (`src/business-thresholds.mjs`), and Scheme A `src/openai/` + subscription `Codex CLI` (`GPT-6.2 Astra`) integration complete.** The offline runner applies 21 mappings (8 groups, 100 points) to explicit local evidence, ranks all qualifying cards (`complete`, `seasonal_eligible`, and `sample_pending_qualifying`) on a unified 85-point objective core, and produces self-contained script-free Chinese decision cards. Historical `r50–r58` frozen replay is archived intact on Git tag `archive/r50-r58-frozen-replay-20261125` (and `docs/archive/design/reference-profile.r58.archived.json`). Importing modules or the profile never starts external requests.
+**Current stage: Revision 59 (`r59`) sole active runtime, 3-layer 2027 FBA/economics engine (`src/rates/`, `src/fba-calculator.mjs`, `src/economics.mjs`), Curatorial Studio (`01 视觉策展室`) HTML report (`src/report.mjs`, `src/report-studio-css.mjs`), provider & Keepa adapters (`src/adapters/`), daily single-item/small-batch CLI entrypoints (`src/phase2-cli.mjs`), audited business-threshold registry (`src/business-thresholds.mjs`), and Scheme A `src/openai/` + subscription `Codex CLI` (`GPT-6.3 Astra`) integration complete.** The offline runner applies 21 mappings (8 groups, 100 points) to explicit local evidence, ranks all qualifying cards (`complete`, `seasonal_eligible`, and `sample_pending_qualifying`) on a unified 85-point objective core, and produces self-contained script-free Chinese decision cards. Historical `r50–r58` frozen replay is archived intact on Git tag `archive/r50-r58-frozen-replay-20261125` (and `docs/archive/design/reference-profile.r58.archived.json`). Importing modules or the profile never starts external requests.
 
 ## Run the offline examples
 
@@ -46,7 +46,7 @@ node src/phase2-cli.mjs daily-batch --db outputs/example-phase2.sqlite --input o
 node src/phase2-cli.mjs daily-batch --db outputs/example-phase2.sqlite --from-store --limit 10
 ```
 
-OpenAI budget reconciliation, offline Batch `.jsonl` construction, and Gate-4 red-team review CLI subcommands (paid OpenAI HTTP policy remains `enabled: false` by default; `redteam-review` runs strictly offline when `--dry-run` or `--offline` is supplied, and when run live uses local subscription-backed `codex exec` on `gpt-6.2-astra` at normal/default speed with `max` reasoning):
+OpenAI budget reconciliation, offline Batch `.jsonl` construction, and Gate-4 red-team review CLI subcommands (paid OpenAI HTTP policy remains `enabled: false` by default; `redteam-review` runs strictly offline when `--dry-run` or `--offline` is supplied, and when run live uses local subscription-backed `codex exec` on `gpt-6.3-astra` at normal/default speed with `max` reasoning):
 
 ```sh
 node src/phase2-cli.mjs openai-reconcile --db outputs/example-phase2.sqlite --monthly-limit-cents 20000
@@ -69,7 +69,7 @@ For a fresh selection run from 0→1 to 10 decision cards, `node src/phase2-cli.
    - `openai-task` runs `--task review-judge`, `--task return-cause-diagnosis` (verbatim 1–3★ return/complaint quotes), `--task rights-prescreen` (resumable background web search), `--task patent-visual-compare` (side-by-side Simplified Chinese comparison of active `USD...` drawings fetched via `fetch-patent-drawings` against 1688 factory photos), and `--task factory-inquiry-1688` (copy-paste 5-bullet Chinese 1688 inquiry checklist, `auto_send_prohibited: true`).
 4. **Canonical batch assembly, Gate-4 independent review, 10-card queue & local preview:**
    - `assemble-live-batch --db <sqlite> --spec <live-spec.json> --report-dir <dir>` replays local evidence into an empty or existing database. It records verified complete sets and exact CPC bounds, applies peer rulings, scores once, and binds each evaluation and its evidence to the same form. The CLI writes `result.json`, `index.html`, and their hashes in `receipt.json`. Use `--batch-out <batch.json>` to also export the bound input.
-   - `redteam-review` runs Gate-4 independent review on qualifying cards (`--dry-run` / `--offline` for zero-network validation, or live via local subscription `codex exec` on `gpt-6.2-astra` at normal speed with `max` reasoning); confirmed peer comparability rulings are written back and recomputed via `assemble-live-batch`.
+   - `redteam-review` runs Gate-4 independent review on qualifying cards (`--dry-run` / `--offline` for zero-network validation, or live via local subscription `codex exec` on `gpt-6.3-astra` at normal speed with `max` reasoning); confirmed peer comparability rulings are written back and recomputed via `assemble-live-batch`.
    - Use `daily-batch --from-store --limit 10` for queued cards, `status` for quotas and spend, and `serve-report --dir <dir> --port 4178` to open the report at http://127.0.0.1:4178/index.html.
 
 ## Documentation map

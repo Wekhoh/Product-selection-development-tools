@@ -28,10 +28,10 @@
   3. **Prior engineering conventions & legacy internal scaffolding.**
 - **Execution & code quality ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)):** Reuse canonical `src/` entrypoints (never create ad-hoc shadow scripts in `.local/trials/` or `scratch/`), avoid unnecessary shallow wrapper indirection, and **never code-golf** (do not compress readable logic into dense one-liners or cryptic short names merely to cut line count). Within authorized scope, state reasonable reversible assumptions, persist through caller migration and `node --test` verification, and clean up temporary files and background processes before finishing.
 
-## 3. Gemini Principal Lead + `GPT-6.2 Astra` (`Codex CLI`) collaboration
+## 3. Gemini Principal Lead + `GPT-6.3 Astra` (`Codex CLI`) collaboration
 
-- Local subscription `Codex CLI` (`-m gpt-6.2-astra -c model_reasoning_effort="max" -c service_tier="default" -c web_search="live"`, stripping `OPENAI_*` / `CODEX_API_KEY` for `$0` API spend, subagents permitted on independent slices) follows the 3-mode prompting standard (**Execution / Review / Brainstorming**) in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
-- **1-Round GPT Review Cap & Zero-Edit Owner Two-Bucket Approval Gate:** Non-exempt changes (touching spending/budget, PII/redaction, request recovery, or core economics/scoring/gates) run **strictly 1 round max** of fresh-context `GPT-6.2 Astra` review (pure docs/hygiene-only and owner-approved slimming PRs are exempt). Make **strictly ZERO code edits** after any GPT review until presenting a plain-Chinese **`桶 A: 真问题·建议修` / `桶 B: 过度防御·建议驳回`** summary to `主人` and receiving explicit approval.
+- Local subscription `Codex CLI` (`-m gpt-6.3-astra -c model_reasoning_effort="max" -c service_tier="default" -c web_search="live"`, stripping `OPENAI_*` / `CODEX_API_KEY` for `$0` API spend, subagents permitted on independent slices) follows the 3-mode prompting standard (**Execution / Review / Brainstorming**) in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+- **1-Round GPT Review Cap & Zero-Edit Owner Two-Bucket Approval Gate:** Non-exempt changes (touching spending/budget, PII/redaction, request recovery, or core economics/scoring/gates) run **strictly 1 round max** of fresh-context `GPT-6.3 Astra` review (pure docs/hygiene-only and owner-approved slimming PRs are exempt). Make **strictly ZERO code edits** after any GPT review until presenting a plain-Chinese **`桶 A: 真问题·建议修` / `桶 B: 过度防御·建议驳回`** summary to `主人` and receiving explicit approval.
 
 ## 4. Browser, SP-API, privacy & local disk safety
 
