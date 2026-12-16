@@ -254,7 +254,7 @@ test('r58 renders Red-Team Audit (evidence_review) across statuses and Concept P
   assert.match(html, /未启用/);
   assert.match(html, /Synthetic Test Double · max/);
   assert.match(html, /Synthetic Test Double · xhigh/);
-  assert.doesNotMatch(html, /GPT-6\.2 Astra · max/, 'synthetic test-double receipts must never claim live GPT-6.2 Astra attribution');
+  assert.doesNotMatch(html, /GPT-6\.[23][ -]Astra · max/i, 'synthetic test-double receipts must never claim live GPT-6.3 Astra attribution');
   assert.match(html, /纳入 <span class="mono-id">included<\/span> <strong class="ink-pass">2<\/strong>/);
   assert.match(html, /排除 <span class="mono-id">excluded<\/span> <strong class="ink-fail">1<\/strong>/);
   assert.match(html, /待定 <span class="mono-id">pending<\/span> <strong>1<\/strong>/);
@@ -298,7 +298,7 @@ test('r58 escapes XSS payloads, redacts local user paths, and rejects non-data o
     schema_version: 'evidence-review-draft-v1',
     review_id: 'rev-xss-001',
     packet_sha256: 'c'.repeat(64),
-    reviewer: `GPT-6.2 Astra ${xss}`,
+    reviewer: `GPT-6.3 Astra ${xss}`,
     conclusion: `Summary ${xss} from ${leakWin}`,
     subjects: [
       { subject_id: `sub-${xss}`, disposition: 'excluded', evidence_ids: ['ev-1'], reason: xss },
@@ -370,7 +370,7 @@ test('unadorned r59 HTML omits optional AI sections cleanly while preserving V4 
   assert.doesNotMatch(cleanHtml, /data-section="concept-plinth"/);
 });
 
-test('r58 refuses to render 已复核 or fabricate GPT-6.2 Astra for unvalidated, reviewerless, or mismatched envelopes', () => {
+test('r58 refuses to render 已复核 or fabricate GPT-6.3 Astra for unvalidated, reviewerless, or mismatched envelopes', () => {
   const batch = structuredClone(fixture);
   batch.candidates = [
     structuredClone(batch.candidates[0]),
@@ -384,7 +384,7 @@ test('r58 refuses to render 已复核 or fabricate GPT-6.2 Astra for unvalidated
     status: 'ready',
     execution_status: 'completed',
     content_status: 'usable',
-    model: 'gpt-6.2-astra',
+    model: 'gpt-6.3-astra',
     reasoning_effort: 'max',
     candidate_id: batch.candidates[0].id,
     schema_version: 'evidence-review-draft-v1',
@@ -395,7 +395,7 @@ test('r58 refuses to render 已复核 or fabricate GPT-6.2 Astra for unvalidated
     conclusion: 'Direct unvalidated object without attachCandidateEvidenceReview or matching spec_sha256.',
   };
 
-  // Case 2: missing explicit reviewer metadata + spoofed disposition_counts -> must NOT display 已复核 or fabricate GPT-6.2 Astra
+  // Case 2: missing explicit reviewer metadata + spoofed disposition_counts -> must NOT display 已复核 or fabricate GPT-6.3 Astra
   batch.candidates[1].evidence_review = {
     status: 'ready',
     validated_envelope: true,
@@ -418,7 +418,7 @@ test('r58 refuses to render 已复核 or fabricate GPT-6.2 Astra for unvalidated
     validated_envelope: true,
     execution_status: 'completed',
     content_status: 'usable',
-    model: 'gpt-6.2-astra',
+    model: 'gpt-6.3-astra',
     reasoning_effort: 'max',
     candidate_id: batch.candidates[2].id,
     review: {
@@ -435,5 +435,5 @@ test('r58 refuses to render 已复核 or fabricate GPT-6.2 Astra for unvalidated
   const html = renderReport(scored, batch);
   assert.doesNotMatch(html, /已复核/);
   assert.doesNotMatch(html, /对标样本核定/);
-  assert.doesNotMatch(html, /GPT-6\.2 Astra<\/span>/, 'must never fabricate bare GPT-6.2 Astra when reviewer metadata is absent');
+  assert.doesNotMatch(html, /GPT-6\.[23][ -]Astra<\/span>/i, 'must never fabricate bare GPT-6.3 Astra when reviewer metadata is absent');
 });

@@ -460,7 +460,7 @@ function assertGate4Launch(args) {
   assert.ok(args.includes('--ignore-user-config'));
   assert.equal(args[args.indexOf('approval_policy="never"') - 1], '-c');
   assert.equal(args[args.indexOf('-s') + 1], 'read-only');
-  assert.equal(args[args.indexOf('-m') + 1], 'gpt-6.2-astra');
+  assert.equal(args[args.indexOf('-m') + 1], 'gpt-6.3-astra');
 }
 
 test('codex-runner drains inherited Windows pipes for 500ms and times out a running Gate-4 after 15 minutes', async t => {
@@ -2721,7 +2721,7 @@ test('Round 3 codex-runner regressions (P0-24, P0-26, P0-27, P0-28, P1-02, P1-06
     const okTestVerify = verifySavedCodexReceipt(readyR3, { receiptStoreDir: storeDir, allowTestDouble: true });
     assert.equal(okTestVerify.verified, true);
     assert.equal(okTestVerify.execution_provenance, 'synthetic_test_double');
-    assert.equal(okTestVerify.model, 'gpt-6.2-astra');
+    assert.equal(okTestVerify.model, 'gpt-6.3-astra');
     assert.equal(okTestVerify.reasoning_effort, 'max');
     assert.equal(okTestVerify.reviewer_label, 'Synthetic Test Double · max');
 
@@ -3669,7 +3669,7 @@ test('Step 4 Sign-Off (#13 & R2-B): Codex startup banner + 6.8KB echoed prompt u
               'OpenAI Codex v0.62.0 (research preview)',
               '--------',
               'workdir: .',
-              'model: gpt-6.2-astra',
+              'model: gpt-6.3-astra',
               'session id: 019a0500-0502-7000-8000-000000000503',
               'ERROR: service_tier "ultrafast" is not supported on your current plan (requires Pro-500).',
             ].join('\n'),
@@ -3708,7 +3708,7 @@ test('Step 4 Sign-Off (#13 & R2-B): Codex startup banner + 6.8KB echoed prompt u
       'OpenAI Codex v0.172.0',
       '--------',
       'workdir: C:\\repo',
-      'model: gpt-6.2-astra',
+      'model: gpt-6.3-astra',
       'provider: openai',
       'approval: never',
       'sandbox: danger-full-access',
@@ -3915,7 +3915,7 @@ test('Unshackled Codex runner, stale-spec amber badge, Gate-4 skip, CODEX_API_KE
     const args = buildCodexExecArgs({
       schemaPath: join(dir, 'schema.json'),
       outputPath: join(dir, 'out.json'),
-      model: 'gpt-6.2-astra',
+      model: 'gpt-6.3-astra',
       reasoningEffort: 'max',
       serviceTier: 'ultrafast',
       platform: 'win32',

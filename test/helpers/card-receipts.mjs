@@ -207,7 +207,7 @@ export function deepReceipts(form) {
   };
 }
 
-export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6.2-astra', stderr = '', findingKind = 'none', imagePaths = [], candidate, entry, otherFinding, gaps = [], reviewId } = {}) {
+export async function reviewed(form, dir, subject, disposition, { model = 'gpt-6.3-astra', stderr = '', findingKind = 'none', imagePaths = [], candidate, entry, otherFinding, gaps = [], reviewId } = {}) {
   if (entry) {
     const preview = openSelectionStore(':memory:');
     try {
