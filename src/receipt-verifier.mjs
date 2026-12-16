@@ -54,7 +54,8 @@ export function formatReviewerLabel(model, effort, executionProvenance = 'live_s
   }
   const rawModel = String(model || '').trim();
   const m = rawModel.toLowerCase();
-  const displayModel = !rawModel ? 'Codex CLI' : (m === 'gpt-6.2-astra' ? 'GPT-6.2 Astra' : rawModel);
+  const names = { 'gpt-6.3-astra': 'GPT-6.3 Astra', 'gpt-6.2-astra': 'GPT-6.2 Astra' };
+  const displayModel = Object.hasOwn(names, m) ? names[m] : (rawModel || 'Codex CLI');
   return `${displayModel} · ${effDisp}`;
 }
 

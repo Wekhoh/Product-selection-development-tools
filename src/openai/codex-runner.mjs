@@ -61,7 +61,7 @@ import {
 } from './evidence-review.mjs';
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 
-export const DEFAULT_CODEX_MODEL = 'gpt-6.2-astra';
+export const DEFAULT_CODEX_MODEL = 'gpt-6.3-astra';
 const GATE4_LAUNCH_OPTIONS = { ignoreUserConfig: true, sandboxMode: 'read-only' };
 const GATE4_TIMEOUT_MS = 15 * 60 * 1000;
 const EXIT_PIPE_DRAIN_MS = 500;
