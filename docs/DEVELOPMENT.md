@@ -247,6 +247,7 @@ Prevent defect classes structurally rather than accumulating prose reminders (th
 - **Pin redacted real-model contract fixtures:** Maintain 2–3 redacted real-model response fixtures (e.g., `gpt-6.1-terra` / `gpt-6-luna`) per structured LLM task in offline contract tests so parsers stay verified against actual model output shapes rather than synthetic happy-path mocks.
 
 ### 3. Structured Debugging & Anti-Omission Discipline
+Prefer the project's offline `node --test` setup. Extra isolation should preserve the behavior under test (`--permission` can block `fsync` on receipt writes). When several checks fail the same way, look for a shared cause first.
 
 - **Matt `diagnosing-bugs` Red Reproducer First:** Before editing code to fix any bug, write and execute a minimal deterministic failing reproducer (`node --test` or exact CLI command) that reliably turns red; fix the root cause, verify green, and retain the regression test.
 - **Poteto 2-Strike Attack-the-Premise:** If 2 consecutive fix attempts under the same hypothesis fail to resolve a defect, STOP stacking patches immediately and test the underlying premise directly against raw inputs, logs, and actual caller wiring.
