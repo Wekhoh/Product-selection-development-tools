@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { detectRawPii, sanitizeDiagnosticText } from '../src/contracts.mjs';
 import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
@@ -26,15 +25,34 @@ import {
   buildFactoryInquiryChecklistRequest,
   parseFactoryInquiryChecklistResult,
 } from '../src/openai/index.mjs';
-import { makeStage4OrganizerTrayCandidate } from './helpers/stage4-fixtures.mjs';
+import { loadR59Profile, loadSyntheticBatch, makeStage4OrganizerTrayCandidate } from './helpers/test-fixtures.mjs';
 import { recorded } from './helpers/card-receipts.mjs';
 
-const r59Profile = JSON.parse(
-  readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url), 'utf8'),
-);
-const syntheticFixture = JSON.parse(
-  readFileSync(new URL('../fixtures/synthetic-batch.json', import.meta.url), 'utf8'),
-);
+const r59Profile = loadR59Profile();
+const syntheticFixture = loadSyntheticBatch();
+
+function requireSampleCheck(cand, reason) {
+  cand.judgments.specific_design_rights.prescreen_completed = true;
+  cand.judgments.applicable_public_requirements.prescreen_completed = true;
+  cand.judgments.routine_complexity = {
+    anchor: null,
+    sample_check_required: true,
+    reason,
+    evidence: [cand.evidence[0].id],
+  };
+}
+
+function verifiedReviewCitation({ source_id, stars, variant_sku, mentions_return_explicitly, excerpt }) {
+  return {
+    source_type: 'review',
+    source_id,
+    stars,
+    variant_sku,
+    sku_verified: true,
+    mentions_return_explicitly,
+    excerpt,
+  };
+}
 
 function wrapResponsesEnvelope(obj) {
   return {
@@ -110,15 +128,7 @@ test('Stage 5A Poteto Guard: zero user-facing "旺旺" wording in src/report.mjs
   // Verify scoring.mjs sample-deferred label uses "1688 问厂" instead of "旺旺"
   const cand = structuredClone(syntheticFixture.candidates[0]);
   cand.id = 'cand-stage5a-label-check';
-  cand.judgments.specific_design_rights.prescreen_completed = true;
-  cand.judgments.applicable_public_requirements.prescreen_completed = true;
-  const evId = cand.evidence[0].id;
-  cand.judgments.routine_complexity = {
-    anchor: null,
-    sample_check_required: true,
-    reason: '待确认常规质检抽检比例与备用配件包',
-    evidence: [evId],
-  };
+  requireSampleCheck(cand, '待确认常规质检抽检比例与备用配件包');
   const scored = scoreCandidate(cand, r59Profile);
   const rcItem = scored.sample_check_items.find(it => it.id === 'routine_complexity');
   assert.ok(rcItem, 'expected routine_complexity in sample_check_items');
@@ -186,7 +196,7 @@ test('Stage 5 return diagnosis binds the variant, distinguishes returns and comp
   assert.equal(batchJsonl.line_count, 1);
 
   // Paid Astra blocked & PII blocked
-  assert.throws(() => buildReturnCauseDiagnosisRequest(taskInput, { model: 'gpt-6.2-astra' }), TypeError);
+  assert.throws(() => buildReturnCauseDiagnosisRequest(taskInput, { model: 'gpt-6.3-astra' }), TypeError);
   assert.throws(
     () => buildReturnCauseDiagnosisRequest({ ...taskInput, target_spec: 'Contact owner@example.com for CAD' }),
     /PII|email/i,
@@ -211,17 +221,11 @@ test('Stage 5 return diagnosis binds the variant, distinguishes returns and comp
         purchased_spec_note: 'WALNUT-20IN-4PK（20寸胡桃木四支装）',
         counter_evidence_zh: '同变体 5 星评价（rev-3）反映实木手感良好且四支完好送达，说明非普遍结构问题。',
         factory_verification_hook_zh: '确认四支套装零售盒是否加装 EVA/珍珠棉护角并满足常规运输防摔。',
-        citations: [
-          {
-            source_type: 'review',
-            source_id: 'rev-1',
-            stars: 2,
-            variant_sku: 'WALNUT-20IN-4PK',
-            sku_verified: true,
-            mentions_return_explicitly: true,
-            excerpt: 'the thin box had no corner foam, so I returned it for a refund.',
-          },
-        ],
+        citations: [verifiedReviewCitation({
+          source_id: 'rev-1', stars: 2, variant_sku: 'WALNUT-20IN-4PK',
+          mentions_return_explicitly: true,
+          excerpt: 'the thin box had no corner foam, so I returned it for a refund.',
+        })],
       },
       {
         cause_id: 'cause-groove-stiffness',
@@ -232,17 +236,11 @@ test('Stage 5 return diagnosis binds the variant, distinguishes returns and comp
         purchased_spec_note: 'WALNUT-20IN-4PK',
         counter_evidence_zh: '同条评论仍认可胡桃木表面做工。',
         factory_verification_hook_zh: '确认磁吸推尺卡槽公差打磨与出厂除尘质检标准。',
-        citations: [
-          {
-            source_type: 'review',
-            source_id: 'rev-2',
-            stars: 3,
-            variant_sku: 'WALNUT-20IN-4PK',
-            sku_verified: true,
-            mentions_return_explicitly: false,
-            excerpt: 'the pusher bar feels slightly stiff on the first slide until you wipe the groove.',
-          },
-        ],
+        citations: [verifiedReviewCitation({
+          source_id: 'rev-2', stars: 3, variant_sku: 'WALNUT-20IN-4PK',
+          mentions_return_explicitly: false,
+          excerpt: 'the pusher bar feels slightly stiff on the first slide until you wipe the groove.',
+        })],
       },
     ],
     summary_zh: '已核同变体 1–3 星原文指向两类可行动点：一是护角包装不足导致的磕损退货（可优化包装），二是卡槽初推偏紧的买家抱怨（待问厂核实）；不从差评反推退款率。',
@@ -283,31 +281,17 @@ test('Stage 5 return diagnosis binds the variant, distinguishes returns and comp
   assert.equal(downgradedClaim.output.causes[1].claim_basis, downgradedClaim.causes[1].claim_basis);
   assert.equal(downgradedClaim.causes[1].claim_basis_label_zh, '买家抱怨／可能导致退货');
 
-  // Guard 3: Citing 5-star review as a return cause rejected
-  const bad5Star = structuredClone(validOutput);
-  bad5Star.causes[0].citations[0] = {
-    source_type: 'review',
-    source_id: 'rev-3',
-    stars: 5,
-    variant_sku: 'WALNUT-20IN-4PK',
-    sku_verified: true,
-    mentions_return_explicitly: false,
-    excerpt: 'Solid wood feels great',
-  };
-  assert.throws(() => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(bad5Star), taskInput), /1.*3|star/i);
-
-  // Guard 4: Cross-SKU review falsely marked sku_verified: true rejected
-  const badSku = structuredClone(validOutput);
-  badSku.causes[0].citations[0] = {
-    source_type: 'review',
-    source_id: 'rev-other-sku',
-    stars: 1,
-    variant_sku: 'WALNUT-20IN-4PK',
-    sku_verified: true,
-    mentions_return_explicitly: true,
-    excerpt: 'Acrylic cracked immediately, returned the next day.',
-  };
-  assert.throws(() => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(badSku), taskInput), /variant_sku|sku_verified/i);
+  // A five-star review and another SKU cannot substantiate this return, even if marked verified.
+  for (const [source_id, stars, mentions_return_explicitly, excerpt, error] of [
+    ['rev-3', 5, false, 'Solid wood feels great', /1.*3|star/i],
+    ['rev-other-sku', 1, true, 'Acrylic cracked immediately, returned the next day.', /variant_sku|sku_verified/i],
+  ]) {
+    const invalid = structuredClone(validOutput);
+    invalid.causes[0].citations[0] = verifiedReviewCitation({
+      source_id, stars, variant_sku: 'WALNUT-20IN-4PK', mentions_return_explicitly, excerpt,
+    });
+    assert.throws(() => parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(invalid), taskInput), error, source_id);
+  }
 
   // Archived counts carry no missing-text obligation.
   const missingQaFlag = structuredClone(validOutput);
@@ -355,6 +339,36 @@ test('Stage 5 return diagnosis binds the variant, distinguishes returns and comp
     /incomplete/i,
   );
 });
+
+// Archived slot order stays independent of the current production request schema.
+function inquirySlots(questions, compression = false) {
+  const topics = [
+    'spec_parts_material_accessories',
+    'regular_100_300_shenzhen_quote_lead_time',
+    'retail_packaging_master_carton_own_box',
+    'return_cause_and_quality_checks',
+    'post_sample_verification_and_gaps',
+  ];
+  return questions.map((question_zh, i) => ({
+    slot: i + 1,
+    topic: topics[i],
+    question_zh,
+    includes_package_compression_check: i === 3 && compression,
+  }));
+}
+
+function legacyInquiry(form_id, questions, { compression = false, copyTail = '', note } = {}) {
+  return {
+    schema_version: 1,
+    contract: 'FactoryInquiryChecklist1688',
+    form_id,
+    auto_send_prohibited: true,
+    wangwang_questions: questions,
+    structured_items: inquirySlots(questions, compression),
+    copy_paste_message_zh: questions.map((q, i) => `${i + 1}. ${q}`).join('\n') + copyTail,
+    manual_handoff_note_zh: note,
+  };
+}
 
 test('Stage 5A ③ FactoryInquiryChecklist1688: 5-bullet schema, wangwang_questions compat, qualifying vs on-demand gating, <=10mm compression trigger, and manual-only lock', () => {
   const baseInput = {
@@ -410,22 +424,10 @@ test('Stage 5A ③ FactoryInquiryChecklist1688: 5-bullet schema, wangwang_questi
         : '买家反馈存在护角磕损与推尺卡槽略紧：请说明常规包装是否加装护角缓冲以及磁吸卡槽出厂顺滑度质检标准。',
       '拿样核查：样品是否与大货同材质同包装？能否先寄 1 套样品供我核对跌落防摔与配件清单？',
     ];
-    return {
-      schema_version: 1,
-      contract: 'FactoryInquiryChecklist1688',
-      form_id: 'form-syn-mahjong-rack-20in',
-      auto_send_prohibited: true,
-      wangwang_questions: bullets,
-      structured_items: [
-        { slot: 1, topic: 'spec_parts_material_accessories', question_zh: bullets[0], includes_package_compression_check: false },
-        { slot: 2, topic: 'regular_100_300_shenzhen_quote_lead_time', question_zh: bullets[1], includes_package_compression_check: false },
-        { slot: 3, topic: 'retail_packaging_master_carton_own_box', question_zh: bullets[2], includes_package_compression_check: false },
-        { slot: 4, topic: 'return_cause_and_quality_checks', question_zh: bullets[3], includes_package_compression_check: includeCompression },
-        { slot: 5, topic: 'post_sample_verification_and_gaps', question_zh: bullets[4], includes_package_compression_check: false },
-      ],
-      copy_paste_message_zh: bullets.map((b, i) => `${i + 1}. ${b}`).join('\n'),
-      manual_handoff_note_zh: '仅限主人审看后手动复制发给 1688 工厂，AI 严禁代发消息或自动议价。',
-    };
+    return legacyInquiry(baseInput.form_id, bullets, {
+      compression: includeCompression,
+      note: '仅限主人审看后手动复制发给 1688 工厂，AI 严禁代发消息或自动议价。',
+    });
   };
 
   // Qualifying card (no <=10mm trigger) parses cleanly & preserves internal wangwang_questions key
@@ -532,15 +534,7 @@ test('Stage 5A HTML Rendering: renders ② Return-Cause & ③ 5-Bullet 1688 Chec
     specSha256: '2'.repeat(64),
     specVersion: 1,
   });
-  cand.judgments.specific_design_rights.prescreen_completed = true;
-  cand.judgments.applicable_public_requirements.prescreen_completed = true;
-  const evId = cand.evidence[0].id;
-  cand.judgments.routine_complexity = {
-    anchor: null,
-    sample_check_required: true,
-    reason: '待拿样确认质检抽检比例与备件包。',
-    evidence: [evId],
-  };
+  requireSampleCheck(cand, '待拿样确认质检抽检比例与备件包。');
 
   const controlScored = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [structuredClone(cand)] }, r59Profile);
 
@@ -562,17 +556,11 @@ test('Stage 5A HTML Rendering: renders ② Return-Cause & ③ 5-Bullet 1688 Chec
         purchased_spec_note: 'TRAY-STD-1PK',
         counter_evidence_zh: '同变体 5 星好评反馈无磕损。',
         factory_verification_hook_zh: '核实内衬护角与外箱抗压。',
-        citations: [
-          {
-            source_type: 'review',
-            source_id: 'rev-1',
-            stars: 2,
-            variant_sku: 'TRAY-STD-1PK',
-            sku_verified: true,
-            mentions_return_explicitly: true,
-            excerpt: 'Box corner crushed in transit, had to return it.',
-          },
-        ],
+        citations: [verifiedReviewCitation({
+          source_id: 'rev-1', stars: 2, variant_sku: 'TRAY-STD-1PK',
+          mentions_return_explicitly: true,
+          excerpt: 'Box corner crushed in transit, had to return it.',
+        })],
       },
       {
         cause_id: 'c-fit',
@@ -583,23 +571,24 @@ test('Stage 5A HTML Rendering: renders ② Return-Cause & ③ 5-Bullet 1688 Chec
         purchased_spec_note: 'TRAY-STD-1PK',
         counter_evidence_zh: '常规标准瓶可正常收纳。',
         factory_verification_hook_zh: '确认每格净宽公差。',
-        citations: [
-          {
-            source_type: 'review',
-            source_id: 'rev-2',
-            stars: 3,
-            variant_sku: 'TRAY-STD-1PK',
-            sku_verified: true,
-            mentions_return_explicitly: false,
-            excerpt: 'Slot width is tight for oversized jars.',
-          },
-        ],
+        citations: [verifiedReviewCitation({
+          source_id: 'rev-2', stars: 3, variant_sku: 'TRAY-STD-1PK',
+          mentions_return_explicitly: false,
+          excerpt: 'Slot width is tight for oversized jars.',
+        })],
       },
     ],
     summary_zh: '护角包装与隔板公差为两项核心待核点；不从差评反推退款率。',
     disclaimer_zh: '仅基于抽查原文诊断，不从差评反推退款率，不改动 21 项评分。',
   };
 
+  const questions = [
+    '请确认完整配件清单与材质，并附实物合照。',
+    '普通复购不用首单券，100 套、300 套分别报发深圳含运总价与大货交期。',
+    '请提供单套零售盒及外箱装箱数、毛尺寸与重量，并说明自有包装方式。',
+    '针对边角磕损与隔板净宽偏紧问题，请说明护角防护与槽宽公差质检标准。',
+    '样品是否与大货一致，能否先寄 1 套核对质检与备件包？联系路径 C:\\Users\\Private\\sheet.xlsx',
+  ];
   cand.factory_inquiry_1688 = {
     schema_version: 1,
     contract: 'FactoryInquiryChecklist1688',
@@ -607,20 +596,8 @@ test('Stage 5A HTML Rendering: renders ② Return-Cause & ③ 5-Bullet 1688 Chec
     auto_send_prohibited: true,
     generation_mode: 'qualifying_auto',
     package_compression_triggered: false,
-    wangwang_questions: [
-      '请确认完整配件清单与材质，并附实物合照。',
-      '普通复购不用首单券，100 套、300 套分别报发深圳含运总价与大货交期。',
-      '请提供单套零售盒及外箱装箱数、毛尺寸与重量，并说明自有包装方式。',
-      '针对边角磕损与隔板净宽偏紧问题，请说明护角防护与槽宽公差质检标准。',
-      '样品是否与大货一致，能否先寄 1 套核对质检与备件包？联系路径 C:\\Users\\Private\\sheet.xlsx',
-    ],
-    structured_items: [
-      { slot: 1, topic: 'spec_parts_material_accessories', question_zh: '请确认完整配件清单与材质，并附实物合照。', includes_package_compression_check: false },
-      { slot: 2, topic: 'regular_100_300_shenzhen_quote_lead_time', question_zh: '普通复购不用首单券，100 套、300 套分别报发深圳含运总价与大货交期。', includes_package_compression_check: false },
-      { slot: 3, topic: 'retail_packaging_master_carton_own_box', question_zh: '请提供单套零售盒及外箱装箱数、毛尺寸与重量，并说明自有包装方式。', includes_package_compression_check: false },
-      { slot: 4, topic: 'return_cause_and_quality_checks', question_zh: '针对边角磕损与隔板净宽偏紧问题，请说明护角防护与槽宽公差质检标准。', includes_package_compression_check: false },
-      { slot: 5, topic: 'post_sample_verification_and_gaps', question_zh: '样品是否与大货一致，能否先寄 1 套核对质检与备件包？联系路径 C:\\Users\\Private\\sheet.xlsx', includes_package_compression_check: false },
-    ],
+    wangwang_questions: questions,
+    structured_items: inquirySlots(questions),
     copy_paste_message_zh: '1. 请确认完整配件清单与材质，并附实物合照。\n2. 普通复购不用首单券，100 套、300 套分别报发深圳含运总价与大货交期。\n3. 请提供单套零售盒及外箱装箱数、毛尺寸与重量，并说明自有包装方式。\n4. 针对边角磕损与隔板净宽偏紧问题，请说明护角防护与槽宽公差质检标准。\n5. 样品是否与大货一致，能否先寄 1 套核对质检与备件包？',
     manual_handoff_note_zh: '仅限主人人工审看后复制发送，AI 严禁自动联系 1688 供应商。',
   };
@@ -736,17 +713,11 @@ test('Stage 5A Round 1 Astra Regressions (STD-1..3, SPEC-2..5): provider normali
         purchased_spec_note: null,
         counter_evidence_zh: null,
         factory_verification_hook_zh: '核查外箱防摔。',
-        citations: [
-          {
-            source_type: 'review',
-            source_id: 'r-ss-1',
-            stars: 2,
-            variant_sku: 'WOOD',
-            sku_verified: true,
-            mentions_return_explicitly: false,
-            excerpt: 'Outer box split.',
-          },
-        ],
+        citations: [verifiedReviewCitation({
+          source_id: 'r-ss-1', stars: 2, variant_sku: 'WOOD',
+          mentions_return_explicitly: false,
+          excerpt: 'Outer box split.',
+        })],
       },
     ],
     summary_zh: '木款买家抱怨外盒运输破损，尚缺问答正文。',
@@ -894,12 +865,7 @@ test('Stage 5A Round 1 Astra Regressions (STD-1..3, SPEC-2..5): provider normali
   );
 });
 
-test('v2 factory inquiry deterministically injects freight-inclusive Shenzhen Slot 2 while replaying archived v1 5-slot receipts', () => {
-  const { task_input, raw_model_output } = JSON.parse(readFileSync(
-    new URL('../fixtures/terra-real-redacted.json', import.meta.url), 'utf8')).factory_inquiry_negated_freight_excluded;
-  const replayedV1 = parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(raw_model_output), task_input);
-  assert.equal(replayedV1.valid, true);
-  assert.equal(replayedV1.structured_items.length, 5);
+function customInquiryFromArchive({ raw_model_output, task_input }) {
   const v2Payload = {
     schema_version: 2,
     contract: 'FactoryInquiryChecklist1688',
@@ -911,7 +877,16 @@ test('v2 factory inquiry deterministically injects freight-inclusive Shenzhen Sl
         slot, topic, question_zh, includes_package_compression_check,
       })),
   };
-  const parsedV2 = parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(v2Payload), task_input);
+  return parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(v2Payload), task_input);
+}
+
+test('v2 factory inquiry deterministically injects freight-inclusive Shenzhen Slot 2 while replaying archived v1 5-slot receipts', () => {
+  const archived = recorded.factory_inquiry_negated_freight_excluded;
+  const { task_input, raw_model_output } = archived;
+  const replayedV1 = parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(raw_model_output), task_input);
+  assert.equal(replayedV1.valid, true);
+  assert.equal(replayedV1.structured_items.length, 5);
+  const parsedV2 = customInquiryFromArchive(archived);
   assert.equal(parsedV2.valid, true);
   assert.match(parsedV2.wangwang_questions[1], /100.*300.*深圳.*含运/);
 });
@@ -930,21 +905,8 @@ test('Stage 5A Round 1 Astra Regressions (SPEC-6..10c): threshold SSOT, slot 1-5
     '如何核查买家反映的包装开裂？',
     '样品和大货是否同规格，如何拿样核实？',
   ];
-  const makeInquiry = (bullets = baseBullets, compression = false, copyTail = '') => ({
-    schema_version: 1,
-    contract: 'FactoryInquiryChecklist1688',
-    form_id: ctx.form_id,
-    auto_send_prohibited: true,
-    wangwang_questions: bullets,
-    structured_items: bullets.map((question_zh, i) => ({
-      slot: i + 1,
-      topic: ['spec_parts_material_accessories', 'regular_100_300_shenzhen_quote_lead_time', 'retail_packaging_master_carton_own_box', 'return_cause_and_quality_checks', 'post_sample_verification_and_gaps'][i],
-      question_zh,
-      includes_package_compression_check: i === 3 && compression,
-    })),
-    copy_paste_message_zh: bullets.map((q, i) => `${i + 1}. ${q}`).join('\n') + copyTail,
-    manual_handoff_note_zh: '仅限人工审看并手动发送。',
-  });
+  const makeInquiry = (bullets = baseBullets, compression = false, copyTail = '') =>
+    legacyInquiry(ctx.form_id, bullets, { compression, copyTail, note: '仅限人工审看并手动发送。' });
 
   // SPEC-6: Registered threshold SSOT (10 mm), batch array shortlist, no spurious triggers
   assert.equal(BUSINESS_THRESHOLDS.borderline_package_rescue_max_mm, 10);
@@ -1056,14 +1018,7 @@ test('Stage 5A Round 1 Astra Regressions (SPEC-6..10c): threshold SSOT, slot 1-5
 
   // Direct scored candidate accepted by buildFactoryInquiryChecklistRequest + HTML refuses unvalidated/cross-card attachments & normalizes legacy "旺旺"
   const cand = makeStage4OrganizerTrayCandidate(syntheticFixture.candidates[0], { specSha256: '3'.repeat(64), specVersion: 1 });
-  cand.judgments.specific_design_rights.prescreen_completed = true;
-  cand.judgments.applicable_public_requirements.prescreen_completed = true;
-  cand.judgments.routine_complexity = {
-    anchor: null,
-    sample_check_required: true,
-    reason: '随箱英文说明书与装箱率留待拿样/旺旺核对。',
-    evidence: [cand.evidence[0].id],
-  };
+  requireSampleCheck(cand, '随箱英文说明书与装箱率留待拿样/旺旺核对。');
   const baseBatch = { schema_version: 1, profile_revision: 59, candidates: [cand] };
   const baseScored = scoreBatch(baseBatch, r59Profile);
   assert.equal(buildFactoryInquiryChecklistRequest(baseScored.candidates[0]).model, 'gpt-6.1-terra');
@@ -1102,11 +1057,9 @@ test('Stage 5A Round 1 Astra Regressions (SPEC-6..10c): threshold SSOT, slot 1-5
 
 test('Synthetic Terra contract fixtures: saddened-to-return semantic preservation, \\u0002f URL slash repair + Chinese disclaimer, and 3层交叉胶合板 non-redaction', async () => {
   const { buildRightsPreScreenRequest, parseRightsPreScreenResult, parse1688VisionInspectResult } = await import('../src/openai/workflow-tasks.mjs');
-  const { sanitizeDiagnosticText } = await import('../src/contracts.mjs');
-  const fixtures = JSON.parse(readFileSync(new URL('../fixtures/terra-real-redacted.json', import.meta.url), 'utf8'));
 
   // A buyer can describe an explicit return in ordinary language.
-  const rcFix = fixtures.return_cause_saddened_to_return;
+  const rcFix = recorded.return_cause_saddened_to_return;
   const parsedRc = parseReturnCauseDiagnosisResult(wrapResponsesEnvelope(rcFix.raw_model_output), rcFix.task_input);
   assert.equal(parsedRc.valid, true);
   assert.equal(parsedRc.causes[0].claim_basis, 'explicit_buyer_return');
@@ -1114,7 +1067,7 @@ test('Synthetic Terra contract fixtures: saddened-to-return semantic preservatio
   assert.equal(parsedRc.causes[0].citations[0].mentions_return_explicitly, true);
 
   // 2. Rights pre-screen response (\u0002f escaped slashes + Chinese disclaimer) + Chinese prompt instruction
-  const rightsFix = fixtures.rights_prescreen_u0002f_slash_escape;
+  const rightsFix = recorded.rights_prescreen_u0002f_slash_escape;
   const rightsReq = buildRightsPreScreenRequest(rightsFix.task_input);
   const rightsPromptText = rightsReq.input[0].content[0].text;
   assert.equal(rightsPromptText.includes('Initial public pre-screen only; this is not final legal clearance'), false);
@@ -1150,7 +1103,7 @@ test('Synthetic Terra contract fixtures: saddened-to-return semantic preservatio
   assert.equal(parsedDegraded.specific_design_rights.citations.length, 2);
 
   // 3. Multi-ply 1688 vision response ("3层交叉胶合板" / "3层交叉胶合结构") survives sanitizeDiagnosticText + parser intact
-  const visFix = fixtures.vision_1688_3ply_cross_plywood;
+  const visFix = recorded.vision_1688_3ply_cross_plywood;
   const sanitizedRawJson = sanitizeDiagnosticText(JSON.stringify(visFix.raw_model_output));
   assert.equal(sanitizedRawJson.includes('[REDACTED_UNIT]'), false);
   const parsedVis = parse1688VisionInspectResult(wrapResponsesEnvelope(JSON.parse(sanitizedRawJson)), visFix.task_input);
@@ -1161,23 +1114,12 @@ test('Synthetic Terra contract fixtures: saddened-to-return semantic preservatio
 
   // 4. Real Terra 6.1 FactoryInquiryChecklist1688 Slot 2 compound negation ("不要首单优惠或不含运报价") must pass cleanly,
   // while genuinely freight-excluded Slot 2 ("运费另算") still throws.
-  const inqFix = fixtures.factory_inquiry_negated_freight_excluded;
+  const inqFix = recorded.factory_inquiry_negated_freight_excluded;
   const parsedInq = parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(inqFix.raw_model_output), inqFix.task_input);
   assert.equal(parsedInq.valid, true);
   assert.match(parsedInq.wangwang_questions[1], /不要首单优惠或不含运报价/);
 
-  const v2InqFromFixture = {
-    schema_version: 2,
-    contract: 'FactoryInquiryChecklist1688',
-    form_id: inqFix.raw_model_output.form_id,
-    auto_send_prohibited: true,
-    custom_items: inqFix.raw_model_output.structured_items
-      .filter(it => it.slot !== 2)
-      .map(({ slot, topic, question_zh, includes_package_compression_check }) => ({
-        slot, topic, question_zh, includes_package_compression_check,
-      })),
-  };
-  const parsedV2FromFixture = parseFactoryInquiryChecklistResult(wrapResponsesEnvelope(v2InqFromFixture), inqFix.task_input);
+  const parsedV2FromFixture = customInquiryFromArchive(inqFix);
   assert.match(parsedV2FromFixture.wangwang_questions[1], /100.*300.*深圳.*含运/);
 
   // 5. FactoryInquiryChecklist1688 sanitizes "旺旺" -> "1688 问厂" & accepts "100pcs/300pcs", and RightsAndCompliancePreScreener negated disclaimer ("NOT guaranteed non-infringing") never crashes.
@@ -1189,22 +1131,9 @@ test('Synthetic Terra contract fixtures: saddened-to-return semantic preservatio
     '请问打样与大货木料纹理厚度是否一致，大货抽检不良如何补发？',
   ];
   const parsedOlive = parseFactoryInquiryChecklistResult(
-    wrapResponsesEnvelope({
-      schema_version: 1,
-      contract: 'FactoryInquiryChecklist1688',
-      form_id: 'form-olivewood-set',
-      auto_send_prohibited: true,
-      wangwang_questions: oliveQuestions,
-      structured_items: [
-        { slot: 1, topic: 'spec_parts_material_accessories', question_zh: oliveQuestions[0], includes_package_compression_check: false },
-        { slot: 2, topic: 'regular_100_300_shenzhen_quote_lead_time', question_zh: oliveQuestions[1], includes_package_compression_check: false },
-        { slot: 3, topic: 'retail_packaging_master_carton_own_box', question_zh: oliveQuestions[2], includes_package_compression_check: false },
-        { slot: 4, topic: 'return_cause_and_quality_checks', question_zh: oliveQuestions[3], includes_package_compression_check: false },
-        { slot: 5, topic: 'post_sample_verification_and_gaps', question_zh: oliveQuestions[4], includes_package_compression_check: false },
-      ],
-      copy_paste_message_zh: oliveQuestions.map((q, i) => `${i + 1}. ${q}`).join('\n'),
-      manual_handoff_note_zh: '请人工复制至旺旺沟通，系统绝不自动发送。',
-    }),
+    wrapResponsesEnvelope(legacyInquiry('form-olivewood-set', oliveQuestions, {
+      note: '请人工复制至旺旺沟通，系统绝不自动发送。',
+    })),
     { form_id: 'form-olivewood-set', product_label: 'Olivewood 5pc Utensil Set', target_spec: { buyer_task: 'Cook and serve', material: 'olivewood' }, counts_toward_target: true },
   );
   assert.equal(parsedOlive.valid, true);

@@ -1,10 +1,11 @@
+import { isDeepStrictEqual } from 'node:util';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { resolveSharedLedgerPackage } from './economics.mjs';
 import { computePackagingRedesignShortlist2027 } from './fba-calculator.mjs';
 
 // Only active, scored off-peak scenarios have a margin we may try to rescue.
 // Use the same price, freight, placement, and dates that produced that margin.
-function rescueFromScenario(scenario, formId) {
+function rescueFromScenario(scenario, formId, packages, trims) {
   const input = scenario.input;
   const ledger = input?.cost_ledger;
   const calculated = input?.calculation;
@@ -23,7 +24,9 @@ function rescueFromScenario(scenario, formId) {
   const other = lines.get('other_applicable');
   if (![procurement, domestic, other?.amount_usd, lines.get('headhaul')?.amount_usd].every(Number.isFinite) ||
       !split || ![sales, storage, inbound].every(window => window?.from && window.through)) return null;
-  const { pkg, conflict } = resolveSharedLedgerPackage(ledger);
+  // The scorer also accepts packages bound by fee_context.package_ref at the period level.
+  const marketPackage = ['sp_api_catalog', 'matched_peer', 'matched_peer_median'].includes(input.package_source);
+  const { pkg, conflict } = resolveSharedLedgerPackage(ledger, { externalPackages: marketPackage ? packages : undefined });
   if (!pkg || conflict) return null;
   const rescue = computePackagingRedesignShortlist2027({
     ...ledger,
@@ -59,6 +62,8 @@ function rescueFromScenario(scenario, formId) {
     bare_product_height_mm: input?.bare_product_height_mm ?? ledger.bare_product_height_mm ?? pkg?.bare_product_height_mm ?? null,
     min_box_wall_clearance_mm: input?.min_box_wall_clearance_mm ?? ledger.min_box_wall_clearance_mm ?? 0,
     packaging_trim_feasibility: input?.packaging_trim_feasibility ?? ledger.packaging_trim_feasibility,
+  }, (trimmed, axis, outcome) => {
+    trims.push({ quoteId, trimmed, axis, outcome: { price_usd: calculated.price_usd, ...outcome } });
   });
   if (!rescue.eligible) return null;
   return { ...rescue, form_id: formId, quote_id: quoteId, scenario_id: scenario.id };
@@ -80,8 +85,17 @@ export function selectionPackagingRescue(candidate, score) {
   const economics = period.diagnostics?.economics;
   const upper = economics?.margin_range?.[1];
   if (!Number.isFinite(upper) || upper >= BUSINESS_THRESHOLDS.pre_ad_margin_floor || economics.structural_reason) return null;
+  const periodId = economics.operating_period_id ?? period.id;
+  const sourcePeriod = candidate.economics?.operating_periods?.find(row => row.id === periodId);
+  const packages = sourcePeriod?.packages ?? candidate.economics?.packages;
+  const trims = [];
   const rescues = economics.scenarios.filter(scenario => !scenario.excluded_from_active_pricing)
-    .map(scenario => rescueFromScenario(scenario, candidate.id)).filter(Boolean);
+    .map(scenario => rescueFromScenario(scenario, candidate.id, packages, trims)).filter(Boolean);
   rescues.sort((a, b) => a.overshoot_mm - b.overshoot_mm || b.redesigned_margin - a.redesigned_margin);
-  return rescues[0] ?? null;
+  const best = rescues[0];
+  if (!best) return null;
+  // Compare the very same supplier and physical change at each supported selling price.
+  const price_outcomes = trims.filter(row => row.quoteId === best.quote_id && row.axis === best.offending_axis &&
+    isDeepStrictEqual(row.trimmed, best.redesigned_pkg)).map(row => row.outcome).sort((a, b) => a.price_usd - b.price_usd);
+  return { ...best, price_outcomes };
 }

@@ -33,166 +33,88 @@ import {
   loadOpenAiApiKey,
   parseBatchOutputJsonl,
 } from '../src/openai/client.mjs';
-import { makeJsonResponse, configureTestBudget, syntheticOpenAiEnv, withTempDirAsync as _withTempDirAsync } from './helpers/test-fixtures.mjs';
+import {
+  makeJsonResponse, configureTestBudget, syntheticOpenAiEnv,
+  TINY_PNG_B64, TINY_PNG_DATA_URI, withTempDirAsync,
+} from './helpers/test-fixtures.mjs';
 
 const SYNTHETIC_API_KEY = ['s' + 'k', 'proj', 'unitTestMockCredential000001'].join('-');
 const SYNTHETIC_CUSTOM_SECRET = ['custom', 'opaque', 'secret', 'token987654'].join('_');
-const VALID_1X1_PNG_B64 =
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
-
-const withTempDirAsync = fn => _withTempDirAsync('openai-core-test-', fn);
 
 test('batch wire carries the original specification photo while the persisted validation context keeps a digest', () => {
-  const image = 'data:image/png;base64,' + VALID_1X1_PNG_B64;
   const input = {
     scope: 'stage2_peer_comparability', buyer_task: 'Hold a fixture',
     target_spec: { label: 'Sample' }, peer_listing: { label: 'Peer' },
-    images: [image], evidence_refs: ['catalog-image'],
+    images: [TINY_PNG_DATA_URI], evidence_refs: ['catalog-image'],
   };
   const task = 'spec-matcher';
   const body = openaiIndex.buildWorkflowTaskRequest(task, input);
   const built = buildBatchJsonl([{ custom_id: 'compare', body, workflow_context: { task, input } }]);
-  assert.ok(built.jsonl.includes(image));
+  assert.ok(built.jsonl.includes(TINY_PNG_DATA_URI));
   const persisted = built.batch_manifest.line_specs.compare.workflow_context;
-  assert.equal(JSON.stringify(persisted).includes(VALID_1X1_PNG_B64), false);
-  assert.ok(JSON.stringify(persisted).includes(sha256Hex(Buffer.from(VALID_1X1_PNG_B64, 'base64'))));
+  const serialized = JSON.stringify(persisted);
+  assert.equal(serialized.includes(TINY_PNG_B64), false);
+  assert.ok(serialized.includes(sha256Hex(Buffer.from(TINY_PNG_B64, 'base64'))));
   assert.deepEqual(persisted.input.evidence_refs, ['catalog-image']);
 });
 
-function createActivatedMemoryLedger({
-  accountScope = 'openai-default',
-  monthUtc = '2026-11',
-  monthlyLimitCents = 20_000,
-  carryoverCents = 0,
-  nowFn = null,
-} = {}) {
-  const ledger = new OpenAiBudgetLedger(':memory:', {
-    nowFn: nowFn ?? (() => new Date(`${monthUtc}-15T12:00:00Z`)),
-  });
-  configureTestBudget(ledger, { monthUtc, carryoverCents, accountScope, monthlyLimitCents });
+function createActivatedMemoryLedger({ monthUtc = '2026-11', monthlyLimitCents = 20_000,
+  carryoverCents = 0, nowFn = () => new Date(`${monthUtc}-15T12:00:00Z`) } = {}) {
+  const ledger = new OpenAiBudgetLedger(':memory:', { nowFn });
+  configureTestBudget(ledger, { monthUtc, carryoverCents, monthlyLimitCents });
   return ledger;
+}
+
+function reserveResponse(ledger, logicalRequestId, payloadDigit, options = {}) {
+  return ledger.reserveBillableRequest({
+    logicalRequestId, endpoint: '/v1/responses', model: 'gpt-6.1-terra',
+    payloadSha256: payloadDigit.repeat(64), reservedCents: 0, ...options,
+  });
 }
 
 test('pricing.mjs: exact microdollar math, cache-write ceiling, tier discounts/multipliers, and BigInt range guard', () => {
   assert.equal(MICROS_PER_DOLLAR, 1_000_000);
   assert.equal(MICROS_PER_CENT, 10_000);
 
-  const lunaMicros = computeUsageCostMicros({
-    model: 'gpt-6-luna',
-    serviceTier: 'standard',
-    usage: {
-      input_tokens: 10_000,
-      input_tokens_details: { cached_tokens: 4_000, cache_write_tokens: 2_000 },
-      output_tokens: 1_000,
-    },
-  });
-  assert.equal(lunaMicros, 1_190);
+  // Cache reads and writes are billed separately. Even a one-token write rounds up.
+  for (const [model, serviceTier, input, cached, written, output, micros] of [
+    ['gpt-6-luna', 'standard', 10_000, 4_000, 2_000, 1_000, 1_190],
+    ['gpt-6-luna', 'batch', 1, 0, 1, 0, 1],
+    ['gpt-6.2-sol', undefined, 100_000, 50_000, 10_000, 5_000, 160_000],
+  ]) {
+    const usage = {
+      input_tokens: input, output_tokens: output,
+      input_tokens_details: { cached_tokens: cached, cache_write_tokens: written },
+    };
+    assert.equal(computeUsageCostMicros({ model, serviceTier, usage }), micros, model);
+  }
 
-  assert.equal(
-    computeUsageCostMicros({
-      model: 'gpt-6-luna',
-      serviceTier: 'batch',
-      usage: {
-        input_tokens: 1,
-        input_tokens_details: { cached_tokens: 0, cache_write_tokens: 1 },
-        output_tokens: 0,
-      },
-    }),
-    1,
-  );
+  const terra = 'gpt-6.1-terra';
+  const usage = { input_tokens: 50_000, output_tokens: 20_000 };
+  // Reasoning is part of the output. Changing its share must not change the bill.
+  for (const reasoning_tokens of [0, 16_000, usage.output_tokens]) {
+    const withReasoning = { ...usage, output_tokens_details: { reasoning_tokens } };
+    assert.equal(computeUsageCostMicros({ model: terra, serviceTier: 'standard', usage: withReasoning }), 150_000);
+  }
+  for (const [model, serviceTier, reasoning_tokens, micros] of [
+    ['gpt-6.1-terra-2026-11-01', 'default', 16_000, 180_000],
+    [terra, 'batch', 18_000, 105_000],
+  ]) {
+    assert.equal(computeUsageCostMicros({
+      model, serviceTier, webSearchCalls: 3, usage: { ...usage, output_tokens_details: { reasoning_tokens } },
+    }), micros);
+  }
+  assert.equal(computeUsageCostMicros({ model: terra, serviceTier: 'flex', usage }), 75_000);
+  assert.equal(computeUsageCostMicros({
+    model: terra, serviceTier: 'fast', usage: { input_tokens: 300_000, output_tokens: 10_000 },
+  }), 1_350_000);
 
-  // output_tokens ALREADY includes reasoning_tokens — never double-counted
-  const terraWithReasoning = computeUsageCostMicros({
-    model: 'gpt-6.1-terra',
-    serviceTier: 'standard',
-    usage: {
-      input_tokens: 50_000,
-      output_tokens: 20_000,
-      output_tokens_details: { reasoning_tokens: 16_000 },
-    },
-  });
-  const terraWithoutReasoning = computeUsageCostMicros({
-    model: 'gpt-6.1-terra',
-    serviceTier: 'standard',
-    usage: {
-      input_tokens: 50_000,
-      output_tokens: 20_000,
-      output_tokens_details: { reasoning_tokens: 0 },
-    },
-  });
-  assert.equal(terraWithReasoning, 150_000);
-  assert.equal(terraWithReasoning, terraWithoutReasoning);
-
-  assert.equal(
-    computeUsageCostMicros({
-      model: 'gpt-6.1-terra-2026-11-01',
-      serviceTier: 'default',
-      usage: {
-        input_tokens: 50_000,
-        output_tokens: 20_000,
-        output_tokens_details: { reasoning_tokens: 16_000 },
-      },
-      webSearchCalls: 3,
-    }),
-    180_000,
-  );
-
-  assert.equal(
-    computeUsageCostMicros({
-      model: 'gpt-6.1-terra',
-      serviceTier: 'batch',
-      usage: { input_tokens: 50_000, output_tokens: 20_000, output_tokens_details: { reasoning_tokens: 18_000 } },
-      webSearchCalls: 3,
-    }),
-    105_000,
-  );
-  assert.equal(
-    computeUsageCostMicros({
-      model: 'gpt-6.1-terra',
-      serviceTier: 'flex',
-      usage: { input_tokens: 50_000, output_tokens: 20_000 },
-    }),
-    75_000,
-  );
-  assert.equal(
-    computeUsageCostMicros({
-      model: 'gpt-6.1-terra',
-      serviceTier: 'fast',
-      usage: { input_tokens: 300_000, output_tokens: 10_000 },
-    }),
-    1_350_000,
-  );
-
-  const terraReservedOmitted = estimateCostBreakdown({
-    endpoint: '/v1/responses',
-    model: 'gpt-6.1-terra',
-    estimatedInputTokens: 100_000,
-    maxOutputTokens: 4_096,
-  });
-  assert.equal(terraReservedOmitted.estimated_micros, 290_960);
-  assert.equal(terraReservedOmitted.reservation_cents, 30);
-
-  const terraReservedDefault = estimateCostBreakdown({
-    endpoint: '/v1/responses',
-    model: 'gpt-6.1-terra',
-    serviceTier: 'standard',
-    estimatedInputTokens: 100_000,
-    maxOutputTokens: 4_096,
-  });
-  assert.equal(terraReservedDefault.estimated_micros, 145_480);
-  assert.equal(terraReservedDefault.reservation_cents, 15);
-
-  assert.equal(
-    computeUsageCostMicros({
-      model: 'gpt-6.2-sol',
-      usage: {
-        input_tokens: 100_000,
-        input_tokens_details: { cached_tokens: 50_000, cache_write_tokens: 10_000 },
-        output_tokens: 5_000,
-      },
-    }),
-    160_000,
-  );
+  const request = { endpoint: '/v1/responses', model: terra, estimatedInputTokens: 100_000, maxOutputTokens: 4_096 };
+  for (const [options, micros, cents] of [[{}, 290_960, 30], [{ serviceTier: 'standard' }, 145_480, 15]]) {
+    const reservation = estimateCostBreakdown({ ...request, ...options });
+    assert.equal(reservation.estimated_micros, micros);
+    assert.equal(reservation.reservation_cents, cents);
+  }
 
   // Removed Stage-4 media models are rejected cleanly as unknown/unpriced
   for (const removedModel of ['gpt-image-2.6-sunburst', 'tts', 'gpt-4o-mini-tts']) {
@@ -204,36 +126,24 @@ test('pricing.mjs: exact microdollar math, cache-write ceiling, tier discounts/m
 
   assert.equal(safeMicrosToNumber(0n), 0);
   assert.equal(safeMicrosToNumber(BigInt(Number.MAX_SAFE_INTEGER)), Number.MAX_SAFE_INTEGER);
-  assert.throws(
-    () => safeMicrosToNumber(-1n),
-    err => err instanceof OpenAiValidationError && err.code === 'COST_OVERFLOW_UNSAFE_INTEGER',
-  );
-  assert.throws(
-    () => safeMicrosToNumber(BigInt(Number.MAX_SAFE_INTEGER) + 1n),
-    err => err instanceof OpenAiValidationError && err.code === 'COST_OVERFLOW_UNSAFE_INTEGER',
-  );
-  assert.throws(
-    () => computeUsageCostMicros({
-      model: 'gpt-6.1-terra',
-      usage: { input_tokens: 100, output_tokens: 50, output_tokens_details: { reasoning_tokens: 51 } },
-    }),
-    OpenAiValidationError,
-  );
-  assert.throws(
-    () => computeUsageCostMicros({
-      model: 'gpt-6.1-terra',
-      usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 80, cache_write_tokens: 30 }, output_tokens: 50 },
-    }),
-    OpenAiValidationError,
-  );
-  assert.throws(
-    () => computeUsageCostMicros({ model: 'gpt-6.1-terra', usage: {} }),
-    OpenAiValidationError,
-  );
+  for (const value of [-1n, BigInt(Number.MAX_SAFE_INTEGER) + 1n]) {
+    assert.throws(() => safeMicrosToNumber(value),
+      err => err instanceof OpenAiValidationError && err.code === 'COST_OVERFLOW_UNSAFE_INTEGER');
+  }
+  for (const invalid of [
+    { input_tokens: 100, output_tokens: 50, output_tokens_details: { reasoning_tokens: 51 } },
+    { input_tokens: 100, output_tokens: 50, input_tokens_details: { cached_tokens: 80, cache_write_tokens: 30 } },
+    {},
+  ]) {
+    assert.throws(() => computeUsageCostMicros({ model: terra, usage: invalid }), OpenAiValidationError);
+  }
 });
 
-test('pricing.mjs & client.mjs: gpt-6.2-astra and gpt-6-astra are hard-blocked on paid HTTP API by default', async () => {
-  for (const astraModel of ['gpt-6.2-astra', 'gpt-6-astra', 'gpt-6.2-astra-2026-11-01']) {
+test('pricing.mjs & client.mjs: all Astra versions are hard-blocked on paid HTTP API by default', async () => {
+  const spec = openaiPricingMod.OPENAI_MODEL_PRICING['gpt-6.3-astra'];
+  assert.equal(spec.canonicalModel, 'gpt-6.3-astra');
+  assert.equal(spec.astraRestricted, true);
+  for (const astraModel of ['gpt-6.3-astra', 'gpt-6.3-astra-2026-12-12', 'gpt-6.2-astra', 'gpt-6-astra', 'gpt-6.2-astra-2026-11-01']) {
     assert.throws(
       () => estimateReservationCents({
         endpoint: '/v1/responses',
@@ -268,10 +178,14 @@ test('pricing.mjs & client.mjs: gpt-6.2-astra and gpt-6-astra are hard-blocked o
     },
   });
 
-  await assert.rejects(
-    () => client.createResponse({ model: 'gpt-6.2-astra', input: 'Audit this packet.' }),
-    err => err instanceof OpenAiPolicyError && err.code === 'ASTRA_API_BLOCKED',
-  );
+  for (const model of ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-astra']) {
+    for (const policy of [{}, { allowAstraApi: true }]) {
+      await assert.rejects(
+        () => client.createResponse({ model, input: 'Audit this packet.' }, policy),
+        err => err instanceof OpenAiPolicyError && err.code === 'ASTRA_API_BLOCKED',
+      );
+    }
+  }
   assert.equal(fetchCount, 0);
   assert.equal(ledger.getStatus({ monthUtc: '2026-11' }).total_requests, 0);
   ledger.close();
@@ -285,13 +199,7 @@ test('persisted monthly carryover and realized spend exhaust the configured cap'
     assert.equal(novSummary.remaining_cents, 50);
 
     // Accumulate 50c realized spend -> hits 250c monthly limit -> next call blocked with MONTHLY_BUDGET_EXCEEDED
-    const att = writableLedger.reserveBillableRequest({
-      logicalRequestId: 'spend-50c-req',
-      endpoint: '/v1/responses',
-      model: 'gpt-6.1-terra',
-      payloadSha256: 'a'.repeat(64),
-      reservedCents: 0,
-    });
+    const att = reserveResponse(writableLedger, 'spend-50c-req', 'a');
     writableLedger.recordTerminalOutcome(att.attempt_id, {
       status: 'completed',
       usageCostMicros: 500_000,
@@ -299,13 +207,7 @@ test('persisted monthly carryover and realized spend exhaust the configured cap'
     });
     assert.equal(writableLedger.getMonthlySummary({ monthUtc: '2026-11' }).remaining_cents, 0);
     assert.throws(
-      () => writableLedger.reserveBillableRequest({
-        logicalRequestId: 'over-limit-req',
-        endpoint: '/v1/responses',
-        model: 'gpt-6.1-terra',
-        payloadSha256: 'b'.repeat(64),
-        reservedCents: 0,
-      }),
+      () => reserveResponse(writableLedger, 'over-limit-req', 'b'),
       err => err instanceof OpenAiBudgetError && err.code === 'MONTHLY_BUDGET_EXCEEDED',
     );
   } finally {
@@ -323,24 +225,11 @@ test('budget-ledger.mjs: cross-month timeout auto-archiving (no lockout), UTC cl
 
   try {
     assert.throws(
-      () => ledger.reserveBillableRequest({
-        logicalRequestId: 'spoof-month-req',
-        monthUtc: '2026-12',
-        endpoint: '/v1/responses',
-        model: 'gpt-6.1-terra',
-        payloadSha256: '9'.repeat(64),
-        reservedCents: 0,
-      }),
+      () => reserveResponse(ledger, 'spoof-month-req', '9', { monthUtc: '2026-12' }),
       err => err instanceof OpenAiPolicyError && err.code === 'MONTH_CLOCK_OVERRIDE_FORBIDDEN',
     );
 
-    const octAttempt = ledger.reserveBillableRequest({
-      logicalRequestId: 'oct-ambiguous-1',
-      endpoint: '/v1/responses',
-      model: 'gpt-6.1-terra',
-      payloadSha256: '1'.repeat(64),
-      reservedCents: 0,
-    });
+    const octAttempt = reserveResponse(ledger, 'oct-ambiguous-1', '1');
     ledger.recordProviderResponseId(octAttempt.attempt_id, 'resp_oct_001');
     assert.throws(
       () => ledger.recordProviderResponseId(octAttempt.attempt_id, 'resp_oct_DIFFERENT'),
@@ -359,13 +248,7 @@ test('budget-ledger.mjs: cross-month timeout auto-archiving (no lockout), UTC cl
     assert.equal(novSummary.fenced, false);
     assert.equal(novSummary.archived_prior_month_timeouts.length, 1);
 
-    const novAllowed = ledger.reserveBillableRequest({
-      logicalRequestId: 'nov-allowed-req',
-      endpoint: '/v1/responses',
-      model: 'gpt-6.1-terra',
-      payloadSha256: '3'.repeat(64),
-      reservedCents: 0,
-    });
+    const novAllowed = reserveResponse(ledger, 'nov-allowed-req', '3');
     assert.equal(novAllowed.status, 'in_progress');
 
     // Reconcile October attempt cleanly with explicit confirmedZeroCharge: true or usageCostMicros
@@ -432,24 +315,16 @@ test('client.mjs: createDecision enforces cumulative <=256KiB input_json, strict
       },
     });
 
-    await assert.rejects(
-      () => client.createDecision({
-        input: [
-          { type: 'input_json', json: { part1: 'a'.repeat(145_000) } },
-          { type: 'input_json', json: { part2: 'b'.repeat(145_000) } },
-        ],
-        questions: [{ id: 'q1', type: 'predicate', question: 'Valid?' }],
-      }),
-      err => err instanceof OpenAiValidationError && err.code === 'INPUT_JSON_TOO_LARGE',
-    );
-
-    await assert.rejects(
-      () => client.createDecision({
-        input: [{ type: 'input_image', image_url: 'https://example.com/remote.png' }],
-        questions: [{ id: 'q1', type: 'predicate', question: 'Valid?' }],
-      }),
-      err => err instanceof OpenAiValidationError && err.code === 'REMOTE_IMAGE_URL_FORBIDDEN',
-    );
+    const questions = [{ id: 'q1', type: 'predicate', question: 'Valid?' }];
+    const tooLarge = [
+      { type: 'input_json', json: { part1: 'a'.repeat(145_000) } },
+      { type: 'input_json', json: { part2: 'b'.repeat(145_000) } },
+    ];
+    const remote = [{ type: 'input_image', image_url: 'https://example.com/remote.png' }];
+    for (const [input, code] of [[tooLarge, 'INPUT_JSON_TOO_LARGE'], [remote, 'REMOTE_IMAGE_URL_FORBIDDEN']]) {
+      await assert.rejects(() => client.createDecision({ input, questions }),
+        err => err instanceof OpenAiValidationError && err.code === code);
+    }
     assert.equal(fetchCalls, 0);
 
     mockDecisionPayload = {
@@ -473,7 +348,7 @@ test('client.mjs: createDecision enforces cumulative <=256KiB input_json, strict
       prompt_cache_options: { ttl: '30m' },
       input: [
         { type: 'input_text', text: 'Classify tile #01.' },
-        { type: 'input_image', image_url: `data:image/png;base64,${VALID_1X1_PNG_B64}`, detail: 'high' },
+        { type: 'input_image', image_url: TINY_PNG_DATA_URI, detail: 'high' },
         { type: 'input_json', json: { candidate_id: 'cand-01', price_usd: 44.99 } },
       ],
       questions: [
@@ -520,7 +395,7 @@ test('client.mjs: Terra xhigh guards, web search allowlist and usage settlement'
         model: 'gpt-6.1-terra',
         input: [
           { type: 'input_text', text: largeText },
-          { type: 'input_image', image_url: `data:image/png;base64,${VALID_1X1_PNG_B64}`, detail: 'high' },
+          { type: 'input_image', image_url: TINY_PNG_DATA_URI, detail: 'high' },
         ],
         tools: [{ type: 'web_search' }],
         max_tool_calls: 3,
@@ -537,7 +412,7 @@ test('client.mjs: Terra xhigh guards, web search allowlist and usage settlement'
         fetchImpl: async (url, init) => {
           assert.equal(init.redirect, 'error');
           if (init.method === 'POST' && url.endsWith('/v1/responses')) {
-            const wire = JSON.parse(init.body);
+            assert.equal(JSON.parse(init.body).reasoning.effort, 'xhigh');
             return makeJsonResponse(200, {
               id: 'resp_clean_del_1',
               status: 'completed',
@@ -557,15 +432,8 @@ test('client.mjs: Terra xhigh guards, web search allowlist and usage settlement'
         },
       });
 
-      for (const badTools of [
-        { tools: [{ type: 'code_interpreter' }] },
-        { tools: [{ type: 'file_search' }] },
-        { tools: [{ type: 'mcp' }] },
-      ]) {
-        await assert.rejects(
-          () => client.createResponse({ input: 'Test tools', ...badTools }),
-          OpenAiValidationError,
-        );
+      for (const type of ['code_interpreter', 'file_search', 'mcp']) {
+        await assert.rejects(() => client.createResponse({ input: 'Test tools', tools: [{ type }] }), OpenAiValidationError);
       }
 
       const cleanRes = await client.createResponse(
@@ -617,22 +485,14 @@ test('client.mjs: origin lock, secret scrubbing on corrupt JSON, bounded streams
         if (mode === '502_with_known_id' && init.method === 'POST') {
           return makeJsonResponse(502, { id: 'resp_known_777', error: { message: 'Upstream gateway error' } });
         }
-        if (mode === 'recover_wrong_id' && init.method === 'GET') {
+        if (init.method === 'GET' && ['recover_wrong_id', 'recover_200_completed'].includes(mode)) {
+          const wrong = mode === 'recover_wrong_id';
           return makeJsonResponse(200, {
-            id: 'resp_SPOOFED_OTHER',
-            status: 'completed',
-            model: 'gpt-6.1-terra',
+            id: wrong ? 'resp_SPOOFED_OTHER' : 'resp_known_777',
+            status: 'completed', model: 'gpt-6.1-terra',
             output: [{ type: 'message', content: [{ type: 'output_text', text: '{"ok":true}' }] }],
-            usage: { input_tokens: 100, output_tokens: 100 },
-          });
-        }
-        if (mode === 'recover_200_completed' && init.method === 'GET') {
-          return makeJsonResponse(200, {
-            id: 'resp_known_777',
-            status: 'completed',
-            model: 'gpt-6.1-terra',
-            output: [{ type: 'message', content: [{ type: 'output_text', text: '{"ok":true}' }] }],
-            usage: { input_tokens: 1_000, output_tokens: 500, output_tokens_details: { reasoning_tokens: 300 } },
+            usage: wrong ? { input_tokens: 100, output_tokens: 100 }
+              : { input_tokens: 1_000, output_tokens: 500, output_tokens_details: { reasoning_tokens: 300 } },
           });
         }
         throw new Error(`Unexpected call in mode=${mode}: ${init.method} ${url}`);
@@ -774,26 +634,21 @@ test('client.mjs: Batch /v1/responses JSONL manifest, /v1/files durable upload b
           });
         }
         if (init.method === 'GET' && url.endsWith('/v1/files/file_resp_out_1/content')) {
-          const cid = batchStepMode === 'wrong_custom_id' ? 'foreign-cid' : 'resp-c1';
-          return makeJsonResponse(
-            200,
-            `${JSON.stringify({
-              id: 'br_resp_1',
-              custom_id: cid,
-              response: {
-                status_code: 200,
-                body: {
-                  id: 'resp_batch_item_1',
-                  status: 'completed',
-                  model: 'gpt-6.1-terra',
-                  output: [{ type: 'message', content: [{ type: 'output_text', text: '{"ok":true}' }] }],
-                  usage: { input_tokens: 2_000, output_tokens: 1_000 },
-                },
-              },
-              error: null,
-            })}\n`,
-            'application/json',
-          );
+          // Only the custom ID changes. Keep the provider IDs and the older role-less output fixed.
+          const body = {
+            id: 'resp_batch_item_1',
+            status: 'completed',
+            model: 'gpt-6.1-terra',
+            output: [{ type: 'message', content: [{ type: 'output_text', text: '{"ok":true}' }] }],
+            usage: { input_tokens: 2_000, output_tokens: 1_000 },
+          };
+          const line = {
+            id: 'br_resp_1',
+            custom_id: batchStepMode === 'wrong_custom_id' ? 'foreign-cid' : 'resp-c1',
+            response: { status_code: 200, body },
+            error: null,
+          };
+          return makeJsonResponse(200, JSON.stringify(line) + '\n', 'application/json');
         }
         throw new Error(`Unexpected URL ${url}`);
       },
@@ -832,26 +687,18 @@ test('client.mjs: Batch /v1/responses JSONL manifest, /v1/files durable upload b
     });
     assert.equal(respBatchSub.status, 'pending_recovery');
 
-    batchStepMode = 'wrong_custom_id';
-    await client.retrieveBatch('batch_resp_1', {
-      downloadOutput: true,
-      attemptId: respBatchSub.attempt_id,
+    const retrieve = () => client.retrieveBatch('batch_resp_1', {
+      downloadOutput: true, attemptId: respBatchSub.attempt_id,
     });
+    batchStepMode = 'wrong_custom_id';
+    await retrieve();
     assert.equal(ledger.getAttempt(respBatchSub.attempt_id).status, 'pending_recovery');
 
     batchStepMode = 'normal';
-    const settledBatch = await client.retrieveBatch('batch_resp_1', {
-      downloadOutput: true,
-      attemptId: respBatchSub.attempt_id,
-    });
+    const settledBatch = await retrieve();
     assert.equal(settledBatch.parsed_output.total_usage_cost_micros, 3_500);
     assert.equal(ledger.getAttempt(respBatchSub.attempt_id).status, 'completed');
-
-    const idempotentBatch = await client.retrieveBatch('batch_resp_1', {
-      downloadOutput: true,
-      attemptId: respBatchSub.attempt_id,
-    });
-    assert.equal(idempotentBatch.already_settled, true);
+    assert.equal((await retrieve()).already_settled, true);
   } finally {
     ledger.close();
   }
@@ -1043,47 +890,46 @@ test('Live-API parity: /v1/decisions accepts answers[] with array probabilities,
 });
 
 test('GET recovery enriches missing usage and diagnostics redact credentials', async () => {
-  await withTempDirAsync(async dir => {
-    const clock = () => new Date('2026-11-25T02:00:00Z');
-    const ledger = new OpenAiBudgetLedger(':memory:', { nowFn: clock, testMode: true });
-    try {
-      configureTestBudget(ledger, { monthlyLimitCents: 3 });
-      const client = new OpenAiClient({
-        ledger,
-        testMode: true,
-        nowFn: clock,
-        ...syntheticOpenAiEnv('SYNTH_M2_KEY', ['synth', 'm2', 'cred'].join('_')),
-        fetchImpl: async (_url, opts) => {
-          if (opts.method === 'POST') {
-            return Response.json({ id: 'resp_m2_1', status: 'completed', model: 'gpt-6.1-terra', usage: null, output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Done.' }] }] });
-          }
-          return Response.json({ id: 'resp_m2_1', status: 'completed', model: 'gpt-6.1-terra', usage: { input_tokens: 25000, output_tokens: 200 }, output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Done.' }] }] });
-        },
-      });
-      const first = await client.createResponse({ model: 'gpt-6.1-terra', input: 'Check A', max_output_tokens: 4096 }, { logicalRequestId: 'm2-job-1' });
-      await client.recoverPendingResponse(first.attempt_id);
-      const after = ledger.getAttemptById(first.attempt_id);
-      assert.equal(after.usage_cost_micros, 26000);
-      assert.equal(ledger.getMonthlySummary().effective_committed_cents, 3, 'ceil(26000 micros) = 3c > 2c posted');
-      await assert.rejects(
-        () => client.createResponse({ model: 'gpt-6.1-terra', input: 'Check B', max_output_tokens: 4096 }, { logicalRequestId: 'm2-job-2' }),
-        err => err.code === 'MONTHLY_BUDGET_EXCEEDED',
-      );
-    } finally {
-      ledger.close();
-    }
+  const clock = () => new Date('2026-11-25T02:00:00Z');
+  const ledger = new OpenAiBudgetLedger(':memory:', { nowFn: clock, testMode: true });
+  try {
+    configureTestBudget(ledger, { monthlyLimitCents: 3 });
+    const client = new OpenAiClient({
+      ledger,
+      testMode: true,
+      nowFn: clock,
+      ...syntheticOpenAiEnv('SYNTH_M2_KEY', ['synth', 'm2', 'cred'].join('_')),
+      fetchImpl: async (_url, opts) => {
+        const usage = opts.method === 'POST' ? null : { input_tokens: 25_000, output_tokens: 200 };
+        return Response.json({
+          id: 'resp_m2_1', status: 'completed', model: 'gpt-6.1-terra', usage,
+          output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Done.' }] }],
+        });
+      },
+    });
+    const first = await client.createResponse({ model: 'gpt-6.1-terra', input: 'Check A', max_output_tokens: 4096 }, { logicalRequestId: 'm2-job-1' });
+    await client.recoverPendingResponse(first.attempt_id);
+    const after = ledger.getAttemptById(first.attempt_id);
+    assert.equal(after.usage_cost_micros, 26000);
+    assert.equal(ledger.getMonthlySummary().effective_committed_cents, 3, 'ceil(26000 micros) = 3c > 2c posted');
+    await assert.rejects(
+      () => client.createResponse({ model: 'gpt-6.1-terra', input: 'Check B', max_output_tokens: 4096 }, { logicalRequestId: 'm2-job-2' }),
+      err => err.code === 'MONTHLY_BUDGET_EXCEEDED',
+    );
+  } finally {
+    ledger.close();
+  }
 
-    const nestedErrLog = JSON.stringify({ level: 'warn', message: 'Upstream reply: ' + JSON.stringify({ refresh_token: 'fixture_opaque_nested_token_9911' }) });
-    assert.equal(containsSecretToken(nestedErrLog), true);
-    assert.equal(sanitizeDiagnosticText(nestedErrLog).includes('fixture_opaque_nested_token_9911'), false);
+  const nestedErrLog = JSON.stringify({ level: 'warn', message: 'Upstream reply: ' + JSON.stringify({ refresh_token: 'fixture_opaque_nested_token_9911' }) });
+  assert.equal(containsSecretToken(nestedErrLog), true);
+  assert.equal(sanitizeDiagnosticText(nestedErrLog).includes('fixture_opaque_nested_token_9911'), false);
 
-    const b64Basic = Buffer.from('synth-user:synth-pass-001').toString('base64');
-    assert.equal(containsSecretToken(`Authorization: Basic ${b64Basic}`), true);
-    assert.equal(sanitizeDiagnosticText(`Authorization: Basic ${b64Basic}`).includes(b64Basic), false);
-    assert.equal(containsSecretToken('Cookie: theme=compact; session=synth_session_val_0099'), true);
-    assert.equal(sanitizeDiagnosticText('Cookie: theme=compact; session=synth_session_val_0099').includes('synth_session_val_0099'), false);
-    assert.equal(sanitizeDiagnosticText('Cookie: theme="compact"; __Host-app_session=synth_quoted_cookie_7788').includes('synth_quoted_cookie_7788'), false);
-  });
+  const b64Basic = Buffer.from('synth-user:synth-pass-001').toString('base64');
+  assert.equal(containsSecretToken(`Authorization: Basic ${b64Basic}`), true);
+  assert.equal(sanitizeDiagnosticText(`Authorization: Basic ${b64Basic}`).includes(b64Basic), false);
+  assert.equal(containsSecretToken('Cookie: theme=compact; session=synth_session_val_0099'), true);
+  assert.equal(sanitizeDiagnosticText('Cookie: theme=compact; session=synth_session_val_0099').includes('synth_session_val_0099'), false);
+  assert.equal(sanitizeDiagnosticText('Cookie: theme="compact"; __Host-app_session=synth_quoted_cookie_7788').includes('synth_quoted_cookie_7788'), false);
 });
 
 test('OpenAI bloat removal, home-dir lock absence, non-blocking DELETE cleanup, M2 pending_recovery unlock, and R2-3 cross-month duplicate payload guard', async () => {
@@ -1107,12 +953,8 @@ test('OpenAI bloat removal, home-dir lock absence, non-blocking DELETE cleanup, 
     const m2Ledger = openOpenAiBudgetLedger(':memory:', { testMode: true });
     try {
       configureTestBudget(m2Ledger);
-      const m2Adm = m2Ledger.reserveBillableRequest({
-        logicalRequestId: 'm2-deadlock-check',
-        endpoint: '/v1/responses',
-        model: 'gpt-6.1-terra',
+      const m2Adm = reserveResponse(m2Ledger, 'm2-deadlock-check', 'c', {
         reservedCents: 10,
-        payloadSha256: 'c'.repeat(64),
         apiBaseUrl: 'https://api.openai.com/v1',
         origin: 'https://api.openai.com',
         credentialFingerprintSha256: m2Fp,
@@ -1148,20 +990,15 @@ test('OpenAI bloat removal, home-dir lock absence, non-blocking DELETE cleanup, 
     const rollLedger = openOpenAiBudgetLedger(':memory:', { testMode: true, nowFn: () => new Date(fakeNowIso) });
     try {
       configureTestBudget(rollLedger);
-      const rollAtt1 = rollLedger.reserveBillableRequest({
-        logicalRequestId: 'roll-req-1', endpoint: '/v1/responses', model: 'gpt-6.1-terra', reservedCents: 5, payloadSha256: '1'.repeat(64),
-      });
+      const reserve = (id, digit) => reserveResponse(rollLedger, id, digit, { reservedCents: 5 });
+      const rollAtt1 = reserve('roll-req-1', '1');
       rollLedger.markPendingRecovery(rollAtt1.attempt_id, { reason: 'Client timeout at month end.' });
       fakeNowIso = '2026-12-01T00:00:03.000Z';
       assert.throws(
-        () => rollLedger.reserveBillableRequest({
-          logicalRequestId: 'roll-req-2-same-payload', endpoint: '/v1/responses', model: 'gpt-6.1-terra', reservedCents: 5, payloadSha256: '1'.repeat(64),
-        }),
+        () => reserve('roll-req-2-same-payload', '1'),
         { code: 'DUPLICATE_PENDING_PAYLOAD' },
       );
-      const rollDistinct = rollLedger.reserveBillableRequest({
-        logicalRequestId: 'roll-req-3-distinct', endpoint: '/v1/responses', model: 'gpt-6.1-terra', reservedCents: 5, payloadSha256: '2'.repeat(64),
-      });
+      const rollDistinct = reserve('roll-req-3-distinct', '2');
       assert.ok(rollDistinct.attempt_id);
     } finally {
       rollLedger.close();

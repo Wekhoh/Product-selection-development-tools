@@ -50,6 +50,8 @@ function bindRestrictionsScope(body, ...wrappers) {
   return { ...body, ...(asins.size ? { asin: [...asins][0] } : {}), ...(conditionType ? { conditionType } : {}) };
 }
 
+const spApiErrorHeading = /^\s*# SP-API Request Error(?:\s|$)/i;
+
 function markdownResponse(text, wrapper) {
   const section = /^### Response Body\s*```json\s*([\s\S]*?)```[ \t]*\r?$/m.exec(text);
   if (!section) return null;
@@ -73,6 +75,7 @@ function wrappedMarkdown(payload) {
 
 export function parseMcpReceiptText(rawText, filePath, parseDocument = JSON.parse) {
   const text = rawText.replace(/^(?:Created At:[^\r\n]*\r?\n|Completed At:[^\r\n]*\r?\n|Command exited[^\r\n]*\r?\n|Command output:\r?\n|\s)+/, '').trim();
+  if (spApiErrorHeading.test(text)) return text;
   try {
     const decoded = /^[\[{]/.test(text) ? parseDocument(text) : markdownResponse(text) ?? parseDocument(text);
     return isPayloadUpstreamFailure(decoded) ? decoded : wrappedMarkdown(decoded) ?? decoded;
@@ -160,6 +163,7 @@ export function hasUpstreamErrorMarkers(obj, { isEnvelopeLevel = true } = {}) {
 }
 
 export function isPayloadUpstreamFailure(rawPayload, depth = 0, seen = new Set()) {
+  if (typeof rawPayload === 'string') return spApiErrorHeading.test(rawPayload);
   if (!rawPayload || typeof rawPayload !== 'object' || depth > 5 || seen.has(rawPayload)) return false;
   seen.add(rawPayload);
   if (!Array.isArray(rawPayload) && hasUpstreamErrorMarkers(rawPayload, { isEnvelopeLevel: true })) return true;
@@ -169,9 +173,10 @@ export function isPayloadUpstreamFailure(rawPayload, depth = 0, seen = new Set()
       return true;
     }
   }
-  if (Array.isArray(rawPayload.content)) {
-    for (const block of rawPayload.content) {
-      if (block?.isError === true) return true;
+  const blocks = Array.isArray(rawPayload) ? rawPayload : rawPayload.content;
+  if (Array.isArray(blocks)) {
+    for (const block of blocks) {
+      if (block?.isError === true || spApiErrorHeading.test(block?.text ?? '')) return true;
       if (isPayloadUpstreamFailure(mcpTextBlockJson(block), depth + 1, seen)) return true;
     }
   }
@@ -211,9 +216,9 @@ export function isFailedOrEmptyRawReceipt(rawPayload) {
 }
 
 export function unwrapMcpEnvelope(rawPayload) {
+  if (isPayloadUpstreamFailure(rawPayload)) return null;
   if (typeof rawPayload === 'string') return markdownResponse(rawPayload);
   if (!rawPayload || typeof rawPayload !== 'object') return rawPayload;
-  if (isPayloadUpstreamFailure(rawPayload)) return null;
   const outerNoData = hasNoDataSentinel(rawPayload);
   const body = wrappedMarkdown(rawPayload);
   if (body !== null) return attachNoDataSentinel(body, outerNoData);

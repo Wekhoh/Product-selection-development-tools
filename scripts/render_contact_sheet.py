@@ -391,6 +391,7 @@ def render_contact_sheet(
     resolved_base = base_dir or Path.cwd()
     manifest_rows: list[dict[str, Any]] = []
     gallery_views: dict[int, list[int]] = {}
+    shared_photos: dict[str, Image.Image] = {}
     observed_children_by_parent: dict[str, set[str]] = {}
     if resolved_mode == "amazon":
         for raw_it in items:
@@ -418,7 +419,15 @@ def render_contact_sheet(
         img_w = cell_width - img_pad * 2
         img_h = max(1, img_box_h - img_pad * 2)
 
-        img, source_kind = fetch_image(item, resolved_base, offline=offline, timeout=timeout)
+        # Keep each tile's own ASIN, title, price and gallery. Share just the
+        # decoded Amazon photo when the exact URL occurs again on this sheet.
+        url = item.get("image_url") if resolved_mode == "amazon" and not item.get("image_path") else None
+        if isinstance(url, str) and url in shared_photos:
+            img, source_kind = shared_photos[url], "http"
+        else:
+            img, source_kind = fetch_image(item, resolved_base, offline=offline, timeout=timeout)
+            if source_kind == "http" and url and any(row.get("image_url") == url for row in selected[i + 1:]):
+                shared_photos[url] = img
         if img is not None:
             loaded += 1
             if originals_dir is not None:

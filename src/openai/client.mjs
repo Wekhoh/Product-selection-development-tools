@@ -291,6 +291,11 @@ function isSettledResponseAttempt(attempt) {
   return Boolean(attempt) && !['in_progress', 'pending_recovery'].includes(attempt.status);
 }
 
+// A terminal receipt stops polling even when its charge still needs reconciliation.
+function hasTerminalResponse(attempt) {
+  return isSettledResponseAttempt(attempt) || hasPersistedBackgroundTerminal(attempt);
+}
+
 async function withBackgroundProgressResult(emitProgress, operation) {
   try {
     const result = await operation();
@@ -1421,17 +1426,12 @@ function extractResponsesContent(sanitizedRaw, { expectsJsonObject = false, json
 // Offline / Online 50%-Discount Batch JSONL Builders & Parsers
 // -----------------------------------------------------------------------------
 
-/**
- * Parse a Batch input `.jsonl` string (e.g. produced by `openai-batch-build` or `buildBatchJsonl`)
- * into validated structured `requests[]` accepted by `buildBatchJsonl` / `uploadBatchFile` / `submitBatch`.
- */
-export function parseBatchInputJsonl(jsonlText, {
-  defaultEndpoint = '/v1/responses',
-  maxBytes = DEFAULT_MAX_BATCH_JSONL_BYTES,
-  maxLines = MAX_BATCH_LINES,
-} = {}) {
+// Validate input rows as they arrive. For output, the full file limit must win
+// over malformed individual replies, so keep its rows raw until the scan ends.
+function readBatchJsonlLines(jsonlText, kind, maxBytes, maxLines, parse = line => line) {
+  const input = kind === 'input';
   if (typeof jsonlText !== 'string') {
-    throw new OpenAiValidationError('Batch input jsonlText must be a UTF-8 string.');
+    throw new OpenAiValidationError(input ? 'Batch input jsonlText must be a UTF-8 string.' : 'jsonlText must be a UTF-8 string.');
   }
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     throw new OpenAiValidationError('maxBytes must be a positive safe integer.');
@@ -1442,60 +1442,67 @@ export function parseBatchInputJsonl(jsonlText, {
   const byteLen = utf8ByteLength(jsonlText);
   if (byteLen > maxBytes) {
     throw new OpenAiError(
-      `Batch input JSONL size (${byteLen} bytes) exceeds ${maxBytes}-byte safety ceiling.`,
-      { code: 'REQUEST_BODY_TOO_LARGE' },
+      `Batch ${kind} JSONL size (${byteLen} bytes) exceeds ${maxBytes}-byte safety ceiling.`,
+      { code: input ? 'REQUEST_BODY_TOO_LARGE' : 'RESPONSE_BODY_TOO_LARGE' },
     );
   }
 
-  const requests = [];
-  let uniformEndpoint = null;
+  const rows = [];
   let cursor = 0;
-  const totalChars = jsonlText.length;
   let lineNo = 0;
-  while (cursor < totalChars) {
-    let nlIdx = jsonlText.indexOf('\n', cursor);
-    if (nlIdx === -1) nlIdx = totalChars;
-    let sliceEnd = nlIdx;
-    if (sliceEnd > cursor && jsonlText.charCodeAt(sliceEnd - 1) === 13) {
-      sliceEnd--;
-    }
-    const lineStr = jsonlText.slice(cursor, sliceEnd);
+  while (cursor < jsonlText.length) {
+    let end = jsonlText.indexOf('\n', cursor);
+    if (end === -1) end = jsonlText.length;
+    const hasCR = end > cursor && jsonlText.charCodeAt(end - 1) === 13;
+    const line = jsonlText.slice(cursor, hasCR ? end - 1 : end);
+    cursor = end + 1;
     lineNo++;
-    if (lineStr.trim().length > 0) {
-      if (requests.length >= maxLines) {
-        throw new OpenAiValidationError(
-          `Batch input JSONL exceeds maximum allowed line count (${maxLines}).`,
-          { code: 'BATCH_INPUT_TOO_MANY_LINES' },
-        );
-      }
-      let parsedLine;
-      try {
-        parsedLine = JSON.parse(lineStr);
-      } catch {
-        throw new OpenAiValidationError(`Batch input JSONL line ${lineNo} is not valid JSON.`);
-      }
-      if (!isPlainObject(parsedLine)) {
-        throw new OpenAiValidationError(`Batch input JSONL line ${lineNo} must be a JSON object.`);
-      }
-      const lineUrl = String(parsedLine.url ?? parsedLine.endpoint ?? defaultEndpoint).trim();
-      if (!ALLOWED_BATCH_ENDPOINTS.has(lineUrl)) {
-        throw new OpenAiValidationError(
-          `Batch input JSONL line ${lineNo} url "${lineUrl}" is not supported for Batch (allowed: /v1/responses).`,
-        );
-      }
-      if (uniformEndpoint === null) {
-        uniformEndpoint = lineUrl;
-      } else if (uniformEndpoint !== lineUrl) {
-        throw new OpenAiValidationError('A single OpenAI Batch submission must target one uniform endpoint.');
-      }
-      requests.push(parsedLine);
+    if (!line.trim()) continue;
+    if (rows.length >= maxLines) {
+      throw new OpenAiValidationError(
+        `Batch ${kind} JSONL exceeds maximum allowed line count (${maxLines}).`,
+        { code: input ? 'BATCH_INPUT_TOO_MANY_LINES' : 'BATCH_OUTPUT_TOO_MANY_LINES' },
+      );
     }
-    cursor = nlIdx + 1;
+    rows.push(parse(line, lineNo));
   }
+  if (!rows.length) throw new OpenAiValidationError(`Batch ${kind} JSONL is empty.`);
+  return rows;
+}
 
-  if (requests.length === 0) {
-    throw new OpenAiValidationError('Batch input JSONL is empty.');
-  }
+/**
+ * Parse a Batch input `.jsonl` string (e.g. produced by `openai-batch-build` or `buildBatchJsonl`)
+ * into validated structured `requests[]` accepted by `buildBatchJsonl` / `uploadBatchFile` / `submitBatch`.
+ */
+export function parseBatchInputJsonl(jsonlText, {
+  defaultEndpoint = '/v1/responses',
+  maxBytes = DEFAULT_MAX_BATCH_JSONL_BYTES,
+  maxLines = MAX_BATCH_LINES,
+} = {}) {
+  let uniformEndpoint = null;
+  const requests = readBatchJsonlLines(jsonlText, 'input', maxBytes, maxLines, (lineStr, lineNo) => {
+    let parsedLine;
+    try {
+      parsedLine = JSON.parse(lineStr);
+    } catch {
+      throw new OpenAiValidationError(`Batch input JSONL line ${lineNo} is not valid JSON.`);
+    }
+    if (!isPlainObject(parsedLine)) {
+      throw new OpenAiValidationError(`Batch input JSONL line ${lineNo} must be a JSON object.`);
+    }
+    const lineUrl = String(parsedLine.url ?? parsedLine.endpoint ?? defaultEndpoint).trim();
+    if (!ALLOWED_BATCH_ENDPOINTS.has(lineUrl)) {
+      throw new OpenAiValidationError(
+        `Batch input JSONL line ${lineNo} url "${lineUrl}" is not supported for Batch (allowed: /v1/responses).`,
+      );
+    }
+    if (uniformEndpoint === null) {
+      uniformEndpoint = lineUrl;
+    } else if (uniformEndpoint !== lineUrl) {
+      throw new OpenAiValidationError('A single OpenAI Batch submission must target one uniform endpoint.');
+    }
+    return parsedLine;
+  });
 
   return {
     requests,
@@ -1669,49 +1676,7 @@ export function parseBatchOutputJsonl(jsonlText, {
   maxLines = MAX_BATCH_LINES,
 } = {}) {
   assertOptionalBoolean(allowAstraApi, 'allowAstraApi');
-  if (typeof jsonlText !== 'string') {
-    throw new OpenAiValidationError('jsonlText must be a UTF-8 string.');
-  }
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
-    throw new OpenAiValidationError('maxBytes must be a positive safe integer.');
-  }
-  if (!Number.isSafeInteger(maxLines) || maxLines < 1) {
-    throw new OpenAiValidationError('maxLines must be a positive safe integer.');
-  }
-  const byteLen = utf8ByteLength(jsonlText);
-  if (byteLen > maxBytes) {
-    throw new OpenAiError(
-      `Batch output JSONL size (${byteLen} bytes) exceeds ${maxBytes}-byte safety ceiling.`,
-      { code: 'RESPONSE_BODY_TOO_LARGE' },
-    );
-  }
-
-  const rawLines = [];
-  let cursor = 0;
-  const totalChars = jsonlText.length;
-  while (cursor < totalChars) {
-    let nlIdx = jsonlText.indexOf('\n', cursor);
-    if (nlIdx === -1) nlIdx = totalChars;
-    let sliceEnd = nlIdx;
-    if (sliceEnd > cursor && jsonlText.charCodeAt(sliceEnd - 1) === 13) {
-      sliceEnd--;
-    }
-    const lineStr = jsonlText.slice(cursor, sliceEnd);
-    if (lineStr.trim().length > 0) {
-      if (rawLines.length >= maxLines) {
-        throw new OpenAiValidationError(
-          `Batch output JSONL exceeds maximum allowed line count (${maxLines}).`,
-          { code: 'BATCH_OUTPUT_TOO_MANY_LINES' },
-        );
-      }
-      rawLines.push(lineStr);
-    }
-    cursor = nlIdx + 1;
-  }
-
-  if (rawLines.length === 0) {
-    throw new OpenAiValidationError('Batch output JSONL is empty.');
-  }
+  const rawLines = readBatchJsonlLines(jsonlText, 'output', maxBytes, maxLines);
   if (lineModels !== null && lineModels !== undefined) {
     requirePlainObject(lineModels, 'lineModels');
   }
@@ -2140,6 +2105,15 @@ function validateExternalBatchManifest(rawManifest, { endpoint, allowAstraApi, e
 // OpenAiClient Class
 // -----------------------------------------------------------------------------
 
+// Bind the original bytes by digest. Only scrubbed body text belongs in the ledger.
+function bodyEvidence({ originalBodySha256, scrubbedRawText, scrubbedRawSha256 }) {
+  return {
+    originalBodySha256,
+    rawBodyText: scrubbedRawText,
+    rawBodySha256: scrubbedRawSha256,
+  };
+}
+
 function holdAmbiguousPost(ledger, attempt, evidence) {
   ledger.markPendingRecovery(attempt.attempt_id, evidence);
   throw new OpenAiAmbiguousOutcomeError(evidence.reason, {
@@ -2307,7 +2281,8 @@ export class OpenAiClient {
       apiKeyEnvVar: p.apiKeyEnvVar ?? this.apiKeyEnvVar,
       allowEnvKey: p.allowEnvKey !== undefined ? p.allowEnvKey : this.allowEnvKey,
       env: p.env ?? this.env,
-      allowAstraApi: p.allowAstraApi === true,
+      // Historical cost reconciliation can read old Astra rates. HTTP dispatch never opts in.
+      allowAstraApi: false,
       downloadOutput: p.downloadOutput === true,
       estimatedInputTokens: p.estimatedInputTokens,
       maxOutputTokens: p.maxOutputTokens,
@@ -2415,12 +2390,7 @@ export class OpenAiClient {
       return await sendOpenAiHttp(eff, apiKey, attempt.endpoint, { method: 'POST', body, signal });
     } catch (err) {
       const reason = `Transport error/timeout/redirect on POST ${attempt.endpoint} (${scrubTextForReceipt(err?.message || 'network_error', apiKey)}); maxRetries=0.`;
-      eff.ledger.markPendingRecovery(attempt.attempt_id, { reason });
-      throw new OpenAiAmbiguousOutcomeError(reason, {
-        attemptId: attempt.attempt_id,
-        logicalRequestId: attempt.logical_request_id,
-        reservedCents: attempt.reserved_cents,
-      });
+      holdAmbiguousPost(eff.ledger, attempt, { reason });
     }
   }
 
@@ -2586,8 +2556,9 @@ export class OpenAiClient {
     const res = await this._postAdmittedOnce(eff, apiKey, attempt, serializedWire, requestSignal);
 
     try {
-      const { okJson, body, sanitizedBody, rawBytes, originalBodySha256, scrubbedRawText, scrubbedRawSha256 } =
-        await this._readAdmittedPost(res, apiKey, attempt, eff);
+      const reply = await this._readAdmittedPost(res, apiKey, attempt, eff);
+      const { okJson, body, sanitizedBody, rawBytes } = reply;
+      const receipt = { rawReceipt: sanitizedBody, ...bodyEvidence(reply) };
 
       if (rawBytes && rawBytes.length > 0) {
         ledger.savePrivatePayload(attempt.attempt_id, 'decision_post', rawBytes, { literalSecret: apiKey });
@@ -2616,10 +2587,7 @@ export class OpenAiClient {
           httpStatus: res.status,
           provisionalUsage: rawErrOrTopUsage,
           provisionalUsageCostMicros: provisionalMicros,
-          rawReceipt: sanitizedBody,
-          originalBodySha256,
-          rawBodyText: scrubbedRawText,
-          rawBodySha256: scrubbedRawSha256,
+          ...receipt,
           reason,
         });
       }
@@ -2631,23 +2599,14 @@ export class OpenAiClient {
           providerResponseId: providerId,
           usageCostMicros: provisionalMicros,
           usage: rawErrOrTopUsage,
-          rawReceipt: sanitizedBody,
-          originalBodySha256,
-          rawBodyText: scrubbedRawText,
-          rawBodySha256: scrubbedRawSha256,
+          ...receipt,
           diagnosticReason: errMsg,
         });
       }
 
       if (!okJson || !sanitizedBody || typeof sanitizedBody !== 'object') {
         const reason = 'POST /v1/decisions returned HTTP 200 with corrupt/non-JSON body.';
-        holdAmbiguousPost(ledger, attempt, {
-          httpStatus: res.status,
-          originalBodySha256,
-          rawBodyText: scrubbedRawText,
-          rawBodySha256: scrubbedRawSha256,
-          reason,
-        });
+        holdAmbiguousPost(ledger, attempt, { httpStatus: res.status, ...bodyEvidence(reply), reason });
       }
 
       // P1-12: Honor explicit provider status, error, and incomplete_details on /v1/decisions envelopes!
@@ -2666,10 +2625,7 @@ export class OpenAiClient {
           httpStatus: res.status,
           provisionalUsage: rawErrOrTopUsage,
           provisionalUsageCostMicros: provisionalMicros,
-          rawReceipt: sanitizedBody,
-          originalBodySha256,
-          rawBodyText: scrubbedRawText,
-          rawBodySha256: scrubbedRawSha256,
+          ...receipt,
           reason,
         });
         return {
@@ -2772,10 +2728,7 @@ export class OpenAiClient {
         providerResponseId: providerId,
         providerModel: sanitizedBody.model ?? 'gpt-6-luna',
         httpStatus: res.status,
-        rawReceipt: sanitizedBody,
-        originalBodySha256,
-        rawBodyText: scrubbedRawText,
-        rawBodySha256: scrubbedRawSha256,
+        ...receipt,
         diagnosticReason: diagReason,
       });
 
@@ -2921,8 +2874,9 @@ export class OpenAiClient {
     const res = await this._postAdmittedOnce(eff, apiKey, attempt, serializedWire, requestSignal);
 
     try {
-      const { okJson, body, sanitizedBody, rawBytes, originalBodySha256, scrubbedRawText, scrubbedRawSha256 } =
-        await this._readAdmittedPost(res, apiKey, attempt, eff);
+      const reply = await this._readAdmittedPost(res, apiKey, attempt, eff);
+      const { okJson, body, sanitizedBody, rawBytes } = reply;
+      const receipt = { rawReceipt: sanitizedBody, ...bodyEvidence(reply) };
 
       const providerResponseId = extractSafeProviderId(body?.id, apiKey);
       const activeBackground = backgroundMode && res.status >= 200 && res.status < 300 &&
@@ -2948,10 +2902,7 @@ export class OpenAiClient {
           httpStatus: res.status,
           provisionalUsage: provisional.usage,
           provisionalUsageCostMicros: provisional.micros,
-          rawReceipt: sanitizedBody,
-          originalBodySha256,
-          rawBodyText: scrubbedRawText,
-          rawBodySha256: scrubbedRawSha256,
+          ...receipt,
           reason,
         });
       }
@@ -2986,10 +2937,7 @@ export class OpenAiClient {
             httpStatus: res.status,
             provisionalUsage: { web_search_calls: errWebSearchCalls },
             provisionalUsageCostMicros: provMicros,
-            rawReceipt: sanitizedBody,
-            originalBodySha256,
-            rawBodyText: scrubbedRawText,
-            rawBodySha256: scrubbedRawSha256,
+            ...receipt,
             reason: holdMsg,
           });
         }
@@ -2998,23 +2946,14 @@ export class OpenAiClient {
           providerResponseId,
           usageCostMicros: usageMicros,
           usage: errUsageObj,
-          rawReceipt: sanitizedBody,
-          originalBodySha256,
-          rawBodyText: scrubbedRawText,
-          rawBodySha256: scrubbedRawSha256,
+          ...receipt,
           diagnosticReason: errMsg,
         });
       }
 
       if (!okJson || !sanitizedBody || typeof sanitizedBody !== 'object') {
         const reason = 'POST /v1/responses returned HTTP 200 with corrupt/non-JSON body.';
-        holdAmbiguousPost(ledger, attempt, {
-          httpStatus: res.status,
-          originalBodySha256,
-          rawBodyText: scrubbedRawText,
-          rawBodySha256: scrubbedRawSha256,
-          reason,
-        });
+        holdAmbiguousPost(ledger, attempt, { httpStatus: res.status, ...bodyEvidence(reply), reason });
       }
 
       const emitProgress = backgroundMode
@@ -3041,9 +2980,9 @@ export class OpenAiClient {
         jsonSchema: attempt.response_format?.schema ?? null,
         expectedResponseId: null,
         httpStatus: res.status,
-        originalBodySha256,
-        scrubbedRawText,
-        scrubbedRawSha256,
+        originalBodySha256: reply.originalBodySha256,
+        scrubbedRawText: reply.scrubbedRawText,
+        scrubbedRawSha256: reply.scrubbedRawSha256,
       });
       if (emitProgress) {
         const status = KNOWN_RESPONSE_STATUSES.has(envelope.response_status) ? envelope.response_status : envelope.status;
@@ -3292,15 +3231,14 @@ export class OpenAiClient {
 
   _holdBackgroundAttempt(attempt, eff, reason, httpStatus = null, code = 'PENDING_RECOVERY') {
     const current = eff.ledger.getAttemptById(attempt.attempt_id);
-    if (isSettledResponseAttempt(current) || hasPersistedBackgroundTerminal(current)) {
+    if (hasTerminalResponse(current)) {
       return this._backgroundActiveEnvelope(current);
     }
     try {
       eff.ledger.markPendingRecovery(attempt.attempt_id, { httpStatus, reason });
     } catch (err) {
       const refreshed = eff.ledger.getAttemptById(attempt.attempt_id);
-      if (err?.code === 'INVALID_STATE_TRANSITION' &&
-        (isSettledResponseAttempt(refreshed) || hasPersistedBackgroundTerminal(refreshed))) {
+      if (err?.code === 'INVALID_STATE_TRANSITION' && hasTerminalResponse(refreshed)) {
         return this._backgroundActiveEnvelope(refreshed);
       }
       throw err;
@@ -3317,8 +3255,7 @@ export class OpenAiClient {
 
   async _settleBoundResponse(attempt, receipt, eff, apiKey) {
     const current = eff.ledger.getAttemptById(attempt.attempt_id);
-    if (isSettledResponseAttempt(current)) return this._backgroundActiveEnvelope(current);
-    if (hasPersistedBackgroundTerminal(current)) return this._backgroundActiveEnvelope(current);
+    if (hasTerminalResponse(current)) return this._backgroundActiveEnvelope(current);
     try {
       return await this._settleResponsesPayload(current, receipt.response, {
         eff,
@@ -3335,9 +3272,8 @@ export class OpenAiClient {
       });
     } catch (err) {
       const refreshed = eff.ledger.getAttemptById(attempt.attempt_id);
-      if (err?.code === 'INVALID_STATE_TRANSITION') {
-        if (isSettledResponseAttempt(refreshed)) return this._backgroundActiveEnvelope(refreshed);
-        if (hasPersistedBackgroundTerminal(refreshed)) return this._backgroundActiveEnvelope(refreshed);
+      if (err?.code === 'INVALID_STATE_TRANSITION' && hasTerminalResponse(refreshed)) {
+        return this._backgroundActiveEnvelope(refreshed);
       }
       throw err;
     }
@@ -3352,7 +3288,7 @@ export class OpenAiClient {
     const remainingMs = () => deadline === null ? null : deadline - performance.now();
     const detach = () => {
       const current = eff.ledger.getAttemptById(attempt.attempt_id);
-      if (isSettledResponseAttempt(current) || hasPersistedBackgroundTerminal(current)) {
+      if (hasTerminalResponse(current)) {
         return this._backgroundActiveEnvelope(current);
       }
       return { ...this._backgroundActiveEnvelope(current, lastResponse), local_wait_timed_out: true };
@@ -3366,12 +3302,7 @@ export class OpenAiClient {
         const getBudget = remainingMs();
         if (delayOutcome?.truncatedByDeadline || (getBudget !== null && getBudget <= 0)) return detach();
         const current = eff.ledger.getAttemptById(attempt.attempt_id);
-        if (isSettledResponseAttempt(current)) {
-          const envelope = this._backgroundActiveEnvelope(current);
-          await emitProgress(envelope.response_status, pollCount, envelope.raw_response);
-          return envelope;
-        }
-        if (hasPersistedBackgroundTerminal(current)) {
+        if (hasTerminalResponse(current)) {
           const envelope = this._backgroundActiveEnvelope(current);
           await emitProgress(envelope.response_status, pollCount, envelope.raw_response);
           return envelope;
@@ -3402,12 +3333,7 @@ export class OpenAiClient {
       }
 
       const current = eff.ledger.getAttemptById(attempt.attempt_id);
-      if (isSettledResponseAttempt(current)) {
-        const envelope = this._backgroundActiveEnvelope(current);
-        await emitProgress(envelope.response_status, pollCount, envelope.raw_response);
-        return envelope;
-      }
-      if (hasPersistedBackgroundTerminal(current)) {
+      if (hasTerminalResponse(current)) {
         const envelope = this._backgroundActiveEnvelope(current);
         await emitProgress(envelope.response_status, pollCount, envelope.raw_response);
         return envelope;
@@ -3473,7 +3399,7 @@ export class OpenAiClient {
     await this._preflightBackgroundProgress(options, eff, attempt.attempt_id);
     const requestSignal = buildTimeoutSignal(eff.timeoutMs, eff.signal);
     const emitProgress = this._createBackgroundProgress(attempt, options, apiKey);
-    if (isSettledResponseAttempt(attempt) || hasPersistedBackgroundTerminal(attempt)) {
+    if (hasTerminalResponse(attempt)) {
       const envelope = this._backgroundActiveEnvelope(attempt);
       await emitProgress(envelope.response_status, 0, envelope.raw_response);
       return emitProgress.progressError ? { ...envelope, progress_error: emitProgress.progressError } : envelope;
@@ -3487,8 +3413,7 @@ export class OpenAiClient {
       });
     } catch (err) {
       const current = eff.ledger.getAttemptById(attempt.attempt_id);
-      if (err?.code !== 'INVALID_STATE_TRANSITION' ||
-        (!isSettledResponseAttempt(current) && !hasPersistedBackgroundTerminal(current))) throw err;
+      if (err?.code !== 'INVALID_STATE_TRANSITION' || !hasTerminalResponse(current)) throw err;
       const envelope = this._backgroundActiveEnvelope(current);
       return withBackgroundProgressResult(emitProgress, async () => {
         await emitProgress(envelope.response_status, 0, envelope.raw_response);
@@ -3624,42 +3549,19 @@ export class OpenAiClient {
 
     const provisional = this._computeProvisionalResponsesUsage(sanitizedBody, requestedModel, requestedServiceTier);
 
-    if (!returnedId) {
-      const reason = 'OpenAI /v1/responses payload omitted a valid response id; holding in pending_recovery.';
-      ledger.markPendingRecovery(attempt.attempt_id, {
-        httpStatus,
-        provisionalUsage: provisional.usage,
-        provisionalUsageCostMicros: provisional.micros,
-        rawReceipt: sanitizedBody,
-        originalBodySha256,
-        rawBodyText: scrubbedRawText,
-        rawBodySha256: scrubbedRawSha256,
-        reason,
-      });
-      return {
-        ok: false,
-        usable: false,
-        status: 'pending_recovery',
-        response_status: typeof sanitizedBody.status === 'string' ? sanitizedBody.status : 'unknown',
-        content_status: 'invalid',
-        attempt_id: attempt.attempt_id,
-        logical_request_id: attempt.logical_request_id,
-        provider_response_id: attempt.provider_response_id ?? null,
-        model: sanitizedBody.model ?? requestedModel,
-        output: [],
-        output_text: '',
-        refusal: null,
-        refusals: [],
-        incomplete_details: null,
-        web_search_calls: provisional.usage ? extractWebSearchCallsFromOutput(sanitizedBody) : 0,
-        usage: provisional.usage,
-        provisional_usage_cost_micros: provisional.micros,
-        usage_cost_micros: null,
-        reserved_cents: attempt.reserved_cents,
-        raw_response: sanitizedBody,
-      };
-    }
-
+    const receipt = {
+      rawReceipt: sanitizedBody,
+      originalBodySha256,
+      rawBodyText: scrubbedRawText,
+      rawBodySha256: scrubbedRawSha256,
+    };
+    const pendingEvidence = {
+      httpStatus,
+      provisionalUsage: provisional.usage,
+      provisionalUsageCostMicros: provisional.micros,
+      ...receipt,
+    };
+    const status = typeof sanitizedBody.status === 'string' ? sanitizedBody.status : null;
     const pendingResponse = (responseStatus, contentStatus) => ({
       ok: false,
       usable: false,
@@ -3668,20 +3570,26 @@ export class OpenAiClient {
       content_status: contentStatus,
       attempt_id: attempt.attempt_id,
       logical_request_id: attempt.logical_request_id,
-      provider_response_id: returnedId,
+      provider_response_id: returnedId ?? attempt.provider_response_id ?? null,
       model: sanitizedBody.model ?? requestedModel,
       output: [],
       output_text: '',
       refusal: null,
       refusals: [],
       incomplete_details: null,
-      web_search_calls: extractWebSearchCallsFromOutput(sanitizedBody),
+      web_search_calls: (returnedId || provisional.usage) ? extractWebSearchCallsFromOutput(sanitizedBody) : 0,
       usage: provisional.usage,
       provisional_usage_cost_micros: provisional.micros,
       usage_cost_micros: null,
       reserved_cents: attempt.reserved_cents,
       raw_response: sanitizedBody,
     });
+
+    if (!returnedId) {
+      const reason = 'OpenAI /v1/responses payload omitted a valid response id; holding in pending_recovery.';
+      ledger.markPendingRecovery(attempt.attempt_id, { ...pendingEvidence, reason });
+      return pendingResponse(status ?? 'unknown', 'invalid');
+    }
 
     // P0-15: If caller requested 1x standard/default cap and provider returned 2x fast/priority tier, hold in pending_recovery!
     const returnedTierNorm = typeof sanitizedBody.service_tier === 'string'
@@ -3695,45 +3603,23 @@ export class OpenAiClient {
       ledger.markPendingRecovery(attempt.attempt_id, {
         providerResponseId: returnedId,
         contentStatus: 'invalid',
-        httpStatus,
-        provisionalUsage: provisional.usage,
-        provisionalUsageCostMicros: provisional.micros,
-        rawReceipt: sanitizedBody,
-        originalBodySha256,
-        rawBodyText: scrubbedRawText,
-        rawBodySha256: scrubbedRawSha256,
+        ...pendingEvidence,
         reason,
       });
-      return pendingResponse(typeof sanitizedBody.status === 'string' ? sanitizedBody.status : 'completed', 'invalid');
+      return pendingResponse(status ?? 'completed', 'invalid');
     }
 
-    const rawStatus = typeof sanitizedBody.status === 'string' ? sanitizedBody.status : '';
+    const rawStatus = status ?? '';
     if (!KNOWN_RESPONSE_STATUSES.has(rawStatus)) {
       const reason = `OpenAI response "${returnedId}" returned unrecognized status "${String(sanitizedBody.status)}"; holding reservation and fence.`;
-      ledger.markPendingRecovery(attempt.attempt_id, {
-        providerResponseId: returnedId,
-        httpStatus,
-        provisionalUsage: provisional.usage,
-        provisionalUsageCostMicros: provisional.micros,
-        rawReceipt: sanitizedBody,
-        originalBodySha256,
-        rawBodyText: scrubbedRawText,
-        rawBodySha256: scrubbedRawSha256,
-        reason,
-      });
+      ledger.markPendingRecovery(attempt.attempt_id, { providerResponseId: returnedId, ...pendingEvidence, reason });
       return pendingResponse(rawStatus || 'unknown', 'invalid');
     }
 
-    if (rawStatus === 'in_progress' || rawStatus === 'queued') {
+    if (isActiveResponseStatus(rawStatus)) {
       ledger.markPendingRecovery(attempt.attempt_id, {
         providerResponseId: returnedId,
-        httpStatus,
-        provisionalUsage: provisional.usage,
-        provisionalUsageCostMicros: provisional.micros,
-        rawReceipt: sanitizedBody,
-        originalBodySha256,
-        rawBodyText: scrubbedRawText,
-        rawBodySha256: scrubbedRawSha256,
+        ...pendingEvidence,
         reason: `OpenAI response "${returnedId}" is still "${rawStatus}"; retaining reservation and fence.`,
       });
       return pendingResponse(rawStatus, null);
@@ -3867,10 +3753,7 @@ export class OpenAiClient {
         providerResponseId: returnedId,
         providerModel: returnedModelStr ?? requestedModel,
         httpStatus,
-        rawReceipt: sanitizedBody,
-        originalBodySha256,
-        rawBodyText: scrubbedRawText,
-        rawBodySha256: scrubbedRawSha256,
+        ...receipt,
         diagnosticReason: alreadyFinanciallySettled ? (attempt.diagnostic_reason ?? diagReason) : diagReason,
       });
 
@@ -4110,7 +3993,7 @@ export class OpenAiClient {
       };
     }
 
-    if (existing.store_mode === 0 && !unfinishedCleanup) {
+    if (existing.store_mode === 0) {
       ledger.markPendingRecovery(existing.attempt_id, {
         reason: 'Attempt used store: false and cannot be retrieved via GET /v1/responses/{id}; operator reconciliation required.',
       });
@@ -4226,16 +4109,10 @@ export class OpenAiClient {
         ? await this._postAdmittedOnce(eff, apiKey, attempt, form, signal)
         : await sendOpenAiHttp(eff, apiKey, '/v1/files', { method: 'POST', body: form, signal });
 
-      const { body, sanitizedBody, rawBytes, originalBodySha256, scrubbedRawText, scrubbedRawSha256 } =
-        await this._readJsonResponseSafe(res, apiKey, eff);
+      const reply = await this._readJsonResponseSafe(res, apiKey, eff);
+      const { body, sanitizedBody, rawBytes, originalBodySha256 } = reply;
       const fileId = extractSafeProviderId(body?.id, apiKey);
-      const receipt = {
-        httpStatus: res.status,
-        rawReceipt: sanitizedBody,
-        originalBodySha256,
-        rawBodyText: scrubbedRawText,
-        rawBodySha256: scrubbedRawSha256,
-      };
+      const receipt = { httpStatus: res.status, rawReceipt: sanitizedBody, ...bodyEvidence(reply) };
       const errorDetails = {
         attemptId: attempt.attempt_id,
         logicalRequestId: attempt.logical_request_id,
@@ -4257,8 +4134,7 @@ export class OpenAiClient {
         pendingReason = `POST /v1/files returned HTTP ${res.status} without a safe file id during ${stage}.`;
       }
       if (pendingReason !== null) {
-        ledger.markPendingRecovery(attempt.attempt_id, { ...receipt, reason: pendingReason });
-        throw new OpenAiAmbiguousOutcomeError(pendingReason, { ...errorDetails, reservedCents: attempt.reserved_cents });
+        holdAmbiguousPost(ledger, attempt, { ...receipt, reason: pendingReason });
       }
 
       const committed = ledger._commitVerifiedBatchUploadReceipt({
@@ -4607,33 +4483,18 @@ export class OpenAiClient {
         signal: buildTimeoutSignal(eff.timeoutMs, eff.signal),
       });
 
-      const {
-        okJson,
-        body: rawBatchBody,
-        sanitizedBody: sanitizedBatch,
-        originalBodySha256: batchOrigSha,
-        scrubbedRawText: batchRawText,
-        scrubbedRawSha256: batchRawSha,
-      } = await this._readJsonResponseSafe(batchRes, apiKey, eff);
-      const batchId = extractSafeProviderId(rawBatchBody?.id, apiKey);
+      const reply = await this._readJsonResponseSafe(batchRes, apiKey, eff);
+      const { okJson, body, sanitizedBody: sanitizedBatch } = reply;
+      const batchId = extractSafeProviderId(body?.id, apiKey);
+      const receipt = { rawReceipt: sanitizedBatch, ...bodyEvidence(reply) };
 
       if (isAmbiguousHttpStatus(batchRes.status)) {
         const reason = `Ambiguous HTTP ${batchRes.status} on POST /v1/batches.`;
-        ledger.markPendingRecovery(attempt.attempt_id, {
+        holdAmbiguousPost(ledger, attempt, {
           providerResponseId: batchId,
           httpStatus: batchRes.status,
-          rawReceipt: sanitizedBatch,
-          originalBodySha256: batchOrigSha,
-          rawBodyText: batchRawText,
-          rawBodySha256: batchRawSha,
+          ...receipt,
           reason,
-        });
-        throw new OpenAiAmbiguousOutcomeError(reason, {
-          attemptId: attempt.attempt_id,
-          logicalRequestId: attempt.logical_request_id,
-          providerResponseId: batchId,
-          httpStatus: batchRes.status,
-          reservedCents: attempt.reserved_cents,
         });
       }
 
@@ -4643,10 +4504,7 @@ export class OpenAiClient {
           status: 'rejected',
           httpStatus: batchRes.status,
           providerResponseId: batchId,
-          rawReceipt: sanitizedBatch,
-          originalBodySha256: batchOrigSha,
-          rawBodyText: batchRawText,
-          rawBodySha256: batchRawSha,
+          ...receipt,
           diagnosticReason: msg,
         });
         throw new OpenAiHttpError(msg, {
@@ -4658,28 +4516,13 @@ export class OpenAiClient {
 
       if (!okJson || !sanitizedBatch || !batchId) {
         const reason = 'POST /v1/batches returned HTTP 200 without valid batch JSON/id.';
-        ledger.markPendingRecovery(attempt.attempt_id, {
-          httpStatus: batchRes.status,
-          originalBodySha256: batchOrigSha,
-          rawBodyText: batchRawText,
-          rawBodySha256: batchRawSha,
-          reason,
-        });
-        throw new OpenAiAmbiguousOutcomeError(reason, {
-          attemptId: attempt.attempt_id,
-          logicalRequestId: attempt.logical_request_id,
-          httpStatus: batchRes.status,
-          reservedCents: attempt.reserved_cents,
-        });
+        holdAmbiguousPost(ledger, attempt, { httpStatus: batchRes.status, ...bodyEvidence(reply), reason });
       }
 
       ledger.markPendingRecovery(attempt.attempt_id, {
         providerResponseId: batchId,
         httpStatus: batchRes.status,
-        rawReceipt: sanitizedBatch,
-        originalBodySha256: batchOrigSha,
-        rawBodyText: batchRawText,
-        rawBodySha256: batchRawSha,
+        ...receipt,
         reason: `Async Batch "${batchId}" submitted (status=${sanitizedBatch.status ?? 'validating'}); retain reservation until batch completes and output usage is reconciled.`,
       });
 
@@ -4882,9 +4725,25 @@ export class OpenAiClient {
     const TERMINAL_BATCH_STATUSES = new Set(['completed', 'failed', 'expired', 'cancelled']);
     const isTerminalBatchStatus = TERMINAL_BATCH_STATUSES.has(sanitized.status);
     const hasDownloadableArtifact = Boolean(sanitized.output_file_id || sanitized.error_file_id);
+    const manifest = boundAttempt?.batch_manifest ?? null;
+    const manifestIds = Array.isArray(manifest?.custom_ids) ? manifest.custom_ids : null;
+
+    // Another reader may already have settled this attempt during a download.
+    const holdBatch = (reason, provisional = {}) => {
+      const latest = eff.ledger.getAttemptById(boundAttempt.attempt_id);
+      if (latest && (latest.status === 'in_progress' || latest.status === 'pending_recovery')) {
+        eff.ledger.markPendingRecovery(boundAttempt.attempt_id, {
+          providerResponseId: safeId,
+          httpStatus: 200,
+          ...provisional,
+          rawReceipt: sanitized,
+          originalBodySha256: batchGetOrigSha,
+          reason,
+        });
+      }
+    };
 
     if (eff.downloadOutput === true && isTerminalBatchStatus && hasDownloadableArtifact) {
-      const manifest = boundAttempt?.batch_manifest ?? null;
       if (boundAttempt) {
         // P0-02 & P1: Validate endpoint and input_file_id BEFORE fetching output_file_id / error_file_id!
         const expectedEndpoint = manifest?.endpoint ?? null;
@@ -4899,16 +4758,7 @@ export class OpenAiClient {
           if (wasAlreadyCompletedBefore) {
             throw new OpenAiPolicyError(mismatchReason, { code: 'BATCH_MANIFEST_MISMATCH' });
           }
-          const latestRow = eff.ledger.getAttemptById(boundAttempt.attempt_id);
-          if (latestRow && (latestRow.status === 'in_progress' || latestRow.status === 'pending_recovery')) {
-            eff.ledger.markPendingRecovery(boundAttempt.attempt_id, {
-              providerResponseId: safeId,
-              httpStatus: 200,
-              rawReceipt: sanitized,
-              originalBodySha256: batchGetOrigSha,
-              reason: mismatchReason,
-            });
-          }
+          holdBatch(mismatchReason);
           return {
             ok: false,
             status: 'pending_recovery',
@@ -4944,6 +4794,15 @@ export class OpenAiClient {
         return { safeFileId, jsonlText, fileSha256: sha256Hex(Buffer.from(jsonlText, 'utf8')) };
       };
 
+      const parseFile = jsonlText => parseBatchOutputJsonl(jsonlText, {
+        requireWorkflowContext: true,
+        allowAstraApi: eff.allowAstraApi,
+        lineModels: manifest?.line_models ?? null,
+        lineSpecs: manifest?.line_specs ?? null,
+        expectedEndpoint: manifest?.endpoint ?? null,
+        literalSecret: apiKey,
+      });
+
       let outId = null;
       let outputSha256 = null;
       if (sanitized.output_file_id) {
@@ -4976,14 +4835,7 @@ export class OpenAiClient {
             );
           }
 
-          parsedOutput = parseBatchOutputJsonl(downloadedOut.jsonlText, {
-            requireWorkflowContext: true,
-            allowAstraApi: eff.allowAstraApi,
-            lineModels: manifest?.line_models ?? null,
-            lineSpecs: manifest?.line_specs ?? null,
-            expectedEndpoint: manifest?.endpoint ?? null,
-            literalSecret: apiKey,
-          });
+          parsedOutput = parseFile(downloadedOut.jsonlText);
         } catch (err) {
           if (err instanceof OpenAiBudgetError && err.code === 'BATCH_OUTPUT_DIGEST_MISMATCH') {
             throw err;
@@ -4997,14 +4849,7 @@ export class OpenAiClient {
         try {
           const downloadedErr = await downloadBatchFileContent(sanitized.error_file_id, 'error_file_id');
           if (downloadedErr.jsonlText.trim().length > 0) {
-            parsedError = parseBatchOutputJsonl(downloadedErr.jsonlText, {
-              requireWorkflowContext: true,
-              allowAstraApi: eff.allowAstraApi,
-              lineModels: manifest?.line_models ?? null,
-              lineSpecs: manifest?.line_specs ?? null,
-              expectedEndpoint: manifest?.endpoint ?? null,
-              literalSecret: apiKey,
-            });
+            parsedError = parseFile(downloadedErr.jsonlText);
           }
         } catch (err) {
           errorFileError = scrubTextForReceipt(err?.message || 'error_file_download_or_parse_error', apiKey);
@@ -5015,14 +4860,13 @@ export class OpenAiClient {
       reconciliation = reconcileBatchFilesByCustomId({
         parsedOutput,
         parsedError,
-        manifestCustomIds: Array.isArray(manifest?.custom_ids) ? manifest.custom_ids : null,
+        manifestCustomIds: manifestIds,
         batchStatus: sanitized.status,
         outputFileError,
         errorFileError,
       });
 
       if (boundAttempt) {
-        const manifestIds = Array.isArray(manifest?.custom_ids) ? manifest.custom_ids : null;
         const rcTotal = sanitized.request_counts?.total;
         const rcCompleted = sanitized.request_counts?.completed;
         const rcFailed = sanitized.request_counts?.failed;
@@ -5121,40 +4965,22 @@ export class OpenAiClient {
             holdReason = `Batch "${safeId}" output contained nonterminal or unknown per-line usage; retaining pending_recovery fence.`;
           }
 
-          const latestRow = eff.ledger.getAttemptById(boundAttempt.attempt_id);
-          if (latestRow && (latestRow.status === 'in_progress' || latestRow.status === 'pending_recovery')) {
-            eff.ledger.markPendingRecovery(boundAttempt.attempt_id, {
-              providerResponseId: safeId,
-              httpStatus: 200,
-              provisionalUsageCostMicros: reconciliation.known_usage_cost_micros > 0 ? reconciliation.known_usage_cost_micros : null,
-              rawReceipt: sanitized,
-              originalBodySha256: batchGetOrigSha,
-              reason: holdReason,
-            });
-          }
+          holdBatch(holdReason, {
+            provisionalUsageCostMicros: reconciliation.known_usage_cost_micros > 0 ? reconciliation.known_usage_cost_micros : null,
+          });
         }
       }
     } else if (eff.downloadOutput === true && isTerminalBatchStatus && !hasDownloadableArtifact) {
-      const manifest = boundAttempt?.batch_manifest ?? null;
-      if (Array.isArray(manifest?.custom_ids) && manifest.custom_ids.length > 0) {
+      if (manifestIds?.length) {
         reconciliation = reconcileBatchFilesByCustomId({
           parsedOutput: null,
           parsedError: null,
-          manifestCustomIds: manifest.custom_ids,
+          manifestCustomIds: manifestIds,
           batchStatus: sanitized.status,
         });
       }
       if (boundAttempt && !wasAlreadyCompletedBefore) {
-        const latestRow = eff.ledger.getAttemptById(boundAttempt.attempt_id);
-        if (latestRow && (latestRow.status === 'in_progress' || latestRow.status === 'pending_recovery')) {
-          eff.ledger.markPendingRecovery(boundAttempt.attempt_id, {
-            providerResponseId: safeId,
-            httpStatus: 200,
-            rawReceipt: sanitized,
-            originalBodySha256: batchGetOrigSha,
-            reason: `Terminal Batch "${safeId}" (status=${sanitized.status}) omitted both output_file_id and error_file_id; retaining pending_recovery fence.`,
-          });
-        }
+        holdBatch(`Terminal Batch "${safeId}" (status=${sanitized.status}) omitted both output_file_id and error_file_id; retaining pending_recovery fence.`);
       }
     }
 
@@ -5190,46 +5016,4 @@ export class OpenAiClient {
       reconciliation,
     };
   }
-}
-
-// -----------------------------------------------------------------------------
-// Convenience Standalone Wrappers
-// -----------------------------------------------------------------------------
-
-export async function createDecision(params, policy = {}) {
-  return new OpenAiClient(policy).createDecision(params, policy);
-}
-
-export async function createResponse(params, policy = {}) {
-  return new OpenAiClient(policy).createResponse(params, policy);
-}
-
-export async function pollBackgroundResponse(attemptIdOrOptions, policy = {}) {
-  const options = isPlainObject(attemptIdOrOptions) ? attemptIdOrOptions : policy;
-  return new OpenAiClient(options).pollBackgroundResponse(attemptIdOrOptions, policy);
-}
-
-export async function cancelResponse(attemptIdOrResponseId, policy = {}) {
-  const options = isPlainObject(attemptIdOrResponseId) ? attemptIdOrResponseId : policy;
-  return new OpenAiClient(options).cancelResponse(attemptIdOrResponseId, policy);
-}
-
-export async function retrieveResponse(responseId, policy = {}) {
-  return new OpenAiClient(policy).retrieveResponse(responseId, policy);
-}
-
-export async function recoverPendingResponse(attemptIdOrLogicalId, policy = {}) {
-  return new OpenAiClient(policy).recoverPendingResponse(attemptIdOrLogicalId, policy);
-}
-
-export async function uploadBatchFile(params, policy = {}) {
-  return new OpenAiClient(policy).uploadBatchFile(params, policy);
-}
-
-export async function submitBatch(params, policy = {}) {
-  return new OpenAiClient(policy).submitBatch(params, policy);
-}
-
-export async function retrieveBatch(batchId, policy = {}) {
-  return new OpenAiClient(policy).retrieveBatch(batchId, policy);
 }

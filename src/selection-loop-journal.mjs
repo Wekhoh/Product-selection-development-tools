@@ -7,8 +7,17 @@ import { activeSelectionClaim, assertBatchDispatchOpen } from './store.mjs';
 import { canonicalJson } from './utils/objects.mjs';
 import { selectionWaitReason } from './selection-holds.mjs';
 import { compareQualifyingScores } from './scoring.mjs';
+import { syncFormGate1BLifecycle } from './live-assembly.mjs';
 
 export { activeSelectionClaim, assertBatchDispatchOpen };
+
+// Intake temporarily hides a saved target list. A later plain resume still needs it.
+export function selectionRunScope({ intakeOnly, stage1Cards, investigateCards }) {
+  if (intakeOnly) return { mode: 'intake_only', named: null };
+  if (stage1Cards?.length) return { mode: 'named_market', named: stage1Cards };
+  if (investigateCards?.length) return { mode: 'named_investigation', named: investigateCards };
+  return { mode: 'default', named: null };
+}
 
 export class SelectionRunJournal {
   constructor(store, batchId, day, limit, reportDir, { startedAt, completedAt, existingRun } = {}) {
@@ -54,10 +63,33 @@ export class SelectionRunJournal {
       if (limit > run.target) throw new Error('The batch target has already been reduced.');
       if (run.worker_token && !takeover && !frozen) throw new Error('此批次已有人续办；status 可直读在途动作。');
       this.token = randomUUID();
+      // An unfinished legacy batch can receive its first supported FX quote on takeover.
+      // Reuse the original observations. A changed ledger invalidates the signed review.
+      const saved = JSON.parse(run.context_json ?? '{}');
       this.db.prepare(`UPDATE selection_runs SET target=?,dispatch_frozen=?,worker_token=?,context_json=?,
         status=?,updated_at=? WHERE batch_id=?`)
-        .run(limit, Number(frozen), this.token, JSON.stringify({ ...JSON.parse(run.context_json ?? '{}'), ...context }),
+        .run(limit, Number(frozen), this.token, JSON.stringify({ ...saved, ...context }),
           frozen ? 'closing' : 'active', this.store._now(), this.batchId);
+      if (!frozen && context.fxSnapshot && !saved.fxSnapshot) {
+        const reopen = this.db.prepare(`UPDATE reservoir_items SET status='investigating',scratch_reason_code=NULL,updated_at=?
+          WHERE claim_batch_id=? AND status IN ('promoted_qualifying','parked_pending_pool')
+            AND reservoir_id IN (SELECT reservoir_id FROM selection_run_cards
+              WHERE batch_id=? AND next_action='sealed' AND (sourcing_passed=1 OR disposition='crossing_30pct_interval')
+                AND disposition NOT IN ('hard_excluded','deferred','private_mold_reserved'))
+          RETURNING reservoir_id`).all(this.store._now(), this.batchId, this.batchId);
+        for (const claim of reopen) {
+          if (!this.card(claim)?.entry_json) throw new Error('重新核算需要原卡调查记录。');
+          this.progress(claim, 'investigate', { sourced: false, prequalified: false });
+        }
+      }
+      // A takeover can find the stopped card still in an active slot. Park just
+      // that card, without changing its next action, evidence or payment record.
+      for (const id of this.store.reservoir.unresolvedChargeCards(this.batchId)) {
+        this.db.prepare(`UPDATE reservoir_items SET status='parked_pending_pool',
+          scratch_reason_code='wait_request_reconciliation',updated_at=?
+          WHERE claim_batch_id=? AND reservoir_id=? AND status IN ('investigating','paused_external')`)
+          .run(this.store._now(), this.batchId, id);
+      }
       this.run = this.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(this.batchId);
       return this.run;
     });
@@ -110,16 +142,29 @@ export class SelectionRunJournal {
     return this.db.prepare('SELECT COUNT(*) AS n FROM selection_run_cards WHERE batch_id=? AND gate4_delivered=1').get(this.batchId).n;
   }
 
-  nextClaim(working, { allowNew = true } = {}) {
+  explorationWindow(working) {
+    const rows = this.claims();
+    if (!rows.length || rows.some(r => ['investigating', 'paused_external'].includes(r.status) && !working.has(r.reservoir_id))) return null;
+    this.readyOrder ??= this.currentApprovals().map(card => card.reservoir_id);
+    const window = this.store.reservoir.explorationChoices(this.batchId, this.readyOrder);
+    if (!window) return null;
+    const history = rows.map(({ reservoir_id, canonical_label, primary_direction, curator_hints_json, status }) => {
+      const { buyer_task, saleable_components: kit } = JSON.parse(curator_hints_json);
+      return { reservoir_id, canonical_label, primary_direction, buyer_task, kit, status };
+    });
+    return { batch_id: this.batchId, history, ...window };
+  }
+
+  nextClaim(working, { allowNew = true, requestedCards = null, preference } = {}) {
     return this.store.runInTransaction(() => {
       this.assertOwner();
-      const claims = this.claims();
-      const active = claims.filter(item => ['investigating','paused_external'].includes(item.status));
-      const resume = active.find(item => !working.has(item.reservoir_id));
+      if (requestedCards?.size === 0) return null;
+      const active = this.claims({ activeOnly: true });
+      const resume = active.find(item => !working.has(item.reservoir_id) && (!requestedCards || requestedCards.has(item.reservoir_id)));
       if (resume) return resume;
       if (!allowNew) return null;
       this.readyOrder ??= this.currentApprovals().map(card => card.reservoir_id);
-      const claim = this.store.reservoir.claimNextReservoirItem(this.batchId, this.readyOrder);
+      const claim = this.store.reservoir.claimNextReservoirItem(this.batchId, this.readyOrder, requestedCards && [...requestedCards], preference);
       if (claim) {
         const previous = this.db.prepare(`SELECT c.* FROM selection_run_cards c JOIN selection_runs r USING(batch_id)
           WHERE c.reservoir_id=? AND COALESCE(json_extract(c.entry_json,'$.card_as_of_date'),
@@ -138,7 +183,7 @@ export class SelectionRunJournal {
 
   finishCard(result) {
     if (this.token) this.assertOwner();
-    const { claim, form, review, score, gate, prepared, duplicate } = result;
+    const { claim, form, review, score, prepared, duplicate } = result;
     const disposition = duplicate ? 'already_decided' : (score.effective_disposition ?? score.qualification?.mode ?? 'pending_evidence');
     const qualifying = !duplicate && score.qualification.counts_toward_target;
     if (qualifying && !review) throw new Error('交付名额需要本规格已核 Gate-4 回执。');
@@ -147,11 +192,12 @@ export class SelectionRunJournal {
       notes: prepared.storedNotesByFormId.get(form.form_id) ?? [],
       reviewFiles: prepared.reviewFilesByCandidateId.get(form.form_id) ?? [],
       packaging: prepared.storedPackagingShortlist, rawAsins: prepared.verifiedRawAsinCount,
-      score, gate, review: review ? { reviewId: review.reviewId, receiptSha: review.receiptSha } : null,
+      score, review: review ? { reviewId: review.reviewId, receiptSha: review.receiptSha } : null,
     };
     this.store.runInTransaction(() => {
       if (this.token) this.assertOwner();
       if (duplicate) this.bindForm(claim, form, claim.card_as_of_date);
+      else publishedCard.gate = syncFormGate1BLifecycle(this.store, form, publishedCard.candidate, score);
       const decision = serializeCardArtifact(this.db, publishedCard);
       this.progress(claim, 'sealed', result.reviewCheckpoint ?? result.checkpoint);
       if (result.reviewCheckpoint) {
@@ -163,7 +209,7 @@ export class SelectionRunJournal {
       this.db.prepare(`UPDATE selection_run_cards SET decision_json=?,disposition=?,gate4_delivered=?
         WHERE batch_id=? AND reservoir_id=?`).run(decision, disposition, Number(qualifying), this.batchId, claim.reservoir_id);
       if (!duplicate && ['hard_excluded','deferred'].includes(disposition)) {
-        const ban = this.store.reservoir.productExclusionReason(form.form_id);
+        const ban = this.store.reservoir.productExclusionReason(form.form_id, score);
         this.store.reservoir.scratchReservoirItem(claim.reservoir_id, { ...form,
           scratch_scope: ban ? 'product_permanent' : 'spec_version_only', scratch_reason_code: ban ?? disposition });
       } else {
@@ -182,12 +228,13 @@ export class SelectionRunJournal {
         AND json_extract(c.decision_json,'$.candidate.spec_sha256')=i.inspected_spec_sha256
         AND json_extract(c.decision_json,'$.candidate.spec_version')=i.target_spec_version
       ORDER BY c.updated_at DESC,c.rowid DESC`).all(reservoirId, reservoirId, this.cardObservationDate());
-    const currentProfile = JSON.parse(this.run.context_json ?? '{}').profile;
+    const { profile: currentProfile, fxSnapshot } = JSON.parse(this.run.context_json ?? '{}');
     if (!rows.length || !currentProfile) return [];
     const profile = canonicalJson(currentProfile);
     const newest = new Map();
     for (const row of rows) {
-      const savedProfile = JSON.parse(row.context_json ?? '{}').profile;
+      const { profile: savedProfile, fxSnapshot: savedFx } = JSON.parse(row.context_json ?? '{}');
+      if (fxSnapshot?.cny_per_usd !== savedFx?.cny_per_usd) continue;
       if (newest.has(row.reservoir_id) || !savedProfile || canonicalJson(savedProfile) !== profile) continue;
       newest.set(row.reservoir_id, { batch_id: row.batch_id, reservoir_id: row.reservoir_id, score: JSON.parse(row.score_json) });
     }
@@ -201,11 +248,15 @@ export class SelectionRunJournal {
       const source = this.currentApprovals(claim.reservoir_id)[0];
       if (!source) return false;
       this.assertOwner();
-      this.db.prepare(`UPDATE selection_run_cards AS current SET decision_json=prior.decision_json,
+      // Approval binds the numeric economics. Attribute an identical rate to the receiving batch.
+      const { fxSnapshot } = JSON.parse(this.run.context_json);
+      this.db.prepare(`UPDATE selection_run_cards AS current SET decision_json=CASE WHEN ? IS NULL THEN prior.decision_json
+          ELSE json_set(prior.decision_json,'$.candidate.fx_snapshot',json(?)) END,
+        entry_json=prior.entry_json,source_dir=prior.source_dir,
         disposition=prior.disposition, next_action='sealed', sourcing_passed=1, step5_prequalified=1,
         gate4_delivered=1, updated_at=? FROM selection_run_cards AS prior
         WHERE current.batch_id=? AND current.reservoir_id=? AND prior.batch_id=? AND prior.reservoir_id=current.reservoir_id`)
-        .run(now, this.batchId, claim.reservoir_id, source.batch_id);
+        .run(fxSnapshot?.cny_per_usd ?? null, JSON.stringify(fxSnapshot ?? null), now, this.batchId, claim.reservoir_id, source.batch_id);
       this.db.prepare("UPDATE selection_run_cards SET next_action='carried_forward',updated_at=? WHERE batch_id=? AND reservoir_id=?")
         .run(now, source.batch_id, claim.reservoir_id);
       this.db.prepare("UPDATE reservoir_items SET status='promoted_qualifying',updated_at=? WHERE reservoir_id=? AND claim_batch_id=?")
@@ -245,10 +296,10 @@ export class SelectionRunJournal {
     });
   }
 
-  claims() {
-    return this.db
-      .prepare('SELECT *, manual_recheck_requested AS recheck_requested FROM reservoir_items WHERE claim_batch_id = ? ORDER BY claim_sequence')
-      .all(this.batchId);
+  claims({ activeOnly = false } = {}) {
+    const active = activeOnly ? "AND status IN ('investigating','paused_external')" : '';
+    return this.db.prepare(`SELECT *, manual_recheck_requested AS recheck_requested FROM reservoir_items
+      WHERE claim_batch_id = ? ${active} ORDER BY claim_sequence`).all(this.batchId);
   }
 
   bindFirstForm(claim, form, cardDay) {
@@ -372,10 +423,6 @@ export class SelectionRunJournal {
     });
   }
 
-  resumeWaitingCards() {
-    this.store.reservoir.resumeWaiting({ batchId: this.batchId });
-  }
-
   awaitEvidence(checkpoint) {
     this.assertOwner();
     this.db.prepare("UPDATE selection_runs SET status='waiting_for_evidence',worker_token=NULL,checkpoint_json=?,updated_at=? WHERE batch_id=?")
@@ -399,7 +446,7 @@ export class SelectionRunJournal {
       const checkpoint = {
         step_id: stepId, form_id: current?.form_id ?? null, spec_version: current?.target_spec_version ?? null,
         reservoir_id: claim?.reservoir_id ?? null, wave_id: waveId ?? null,
-        code: isSurfacePause || error.code === 'MONTHLY_BUDGET_EXCEEDED' ? error.code : 'EVIDENCE_OR_TOOL_ERROR',
+        code: isSurfacePause || ['MONTHLY_BUDGET_EXCEEDED', 'PENDING_RECOVERY'].includes(error.code) ? error.code : 'EVIDENCE_OR_TOOL_ERROR',
         reason: sanitizeDiagnosticText(String(error.message || error)),
         ...(isSurfacePause ? { surface_id: surface } : {}),
         ...(publishOutcome ? { publish_outcome: publishOutcome } : {}),
@@ -412,18 +459,18 @@ export class SelectionRunJournal {
       }
       if (isSurfacePause) {
         const now = this.store._now();
+        // Before an offer is selected there is no settlement to re-verify.
+        const settlement = surface === '1688' && error.paused_sku_hint;
+        const pausedForm = surface === '1688' && !settlement ? null : checkpoint.form_id;
         this.db
           .prepare(`INSERT INTO surface_pause_state(surface_id,status,paused_form_id,pause_reason,updated_at)
           VALUES(?,?,?,?,?) ON CONFLICT(surface_id) DO UPDATE SET status=excluded.status, paused_form_id=excluded.paused_form_id,
           pause_reason=excluded.pause_reason, updated_at=excluded.updated_at`)
-          .run(surface, error.code, checkpoint.form_id, checkpoint.reason, now);
-        if (surface === '1688' && error.code === 'CAPTCHA_PAUSED' && this.store._hasTable('queue_state')) {
-          this.db.prepare(`INSERT INTO queue_state(queue_name,status,pause_reason,paused_form_id,paused_min_qty,paused_at,updated_at)
-            VALUES('gate1b_1688_queue','CAPTCHA_PAUSED',?,?,100,?,?)
-            ON CONFLICT(queue_name) DO UPDATE SET status='CAPTCHA_PAUSED', pause_reason=excluded.pause_reason,
-              paused_form_id=excluded.paused_form_id, paused_at=excluded.paused_at, active_lease_owner=NULL,
-              active_lease_at=NULL, updated_at=excluded.updated_at`)
-            .run(checkpoint.reason, checkpoint.form_id, now, now);
+          .run(surface, error.code, pausedForm, checkpoint.reason, now);
+        if (settlement && this.store._hasTable('queue_state')) {
+          this.store.pauseQueue('gate1b_1688_queue', checkpoint.reason, {
+            paused_form_id: pausedForm, paused_sku_hint: error.paused_sku_hint,
+          });
         }
       }
       this.db

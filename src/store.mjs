@@ -1,4 +1,7 @@
-import { group1688FactoryAliases, sourcingQuoteFromRow } from './sourcing-factories.mjs';
+import {
+  acceptedKitVision, advisoryDomesticFreight, checkedSupplierCoverage, group1688FactoryAliases, kitVisionConflict,
+  ownerConfirmedSamplePackage, quotedComponents, selectedSkuConflict, sourcingQuoteFromRow, uncompetitiveQuoteIds,
+} from './sourcing-factories.mjs';
 import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.mjs';
 /**
  * Phase 2 SQLite persistence store (Core 5 business objects + lead_form_links + queue_state).
@@ -37,11 +40,13 @@ import { canonicalizeConnectorToolName, spApiObservationSpec, validateProviderCa
 import { inspectMcpReceiptBilling, isPayloadUpstreamFailure, terminalReceiptPage } from './adapters/mcp-envelope.mjs';
 import { verifiedCachedLookup } from './provider-lookups.mjs';
 import {
-  bindSourcingQuotePricingInputs,
+  accessoryCompletion, bindSourcingQuotePricingInputs,
   evaluateSingleFactoryCompleteKit,
   FACTORY_IDENTITY_FIELDS,
   INCOMPLETE_CROSS_FACTORY_KIT_NOTE_ZH,
+  normalizeExpectedComponentsList,
   resolveVerifiedFactoryKey,
+  usesBareGoodsScreening,
 } from './fba-calculator.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { ReservoirStore } from './reservoir-store.mjs';
@@ -758,35 +763,6 @@ export function classifyBillingLane(provider, toolName = '', row = null) {
   return null;
 }
 
-const ALIGNMENT_STOPWORDS = new Set([
-  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'are', 'was', 'were', 'has', 'have',
-  'had', 'your', 'our', 'their', 'not', 'can', 'use', 'using', 'used', 'need', 'needs',
-  'want', 'wants', 'product', 'products', 'item', 'items', 'thing', 'things', 'good', 'best',
-  'very', 'just', 'like', 'into', 'onto', 'over', 'under', 'about', 'more', 'most', 'some',
-  'any', 'all', 'one', 'two', 'set', 'pack', 'kit', 'form', 'task', 'buyer', 'social',
-]);
-
-export function extractDomainTokens(text) {
-  const s = String(text || '').normalize('NFKC').toLowerCase();
-  const latin = new Set();
-  const cjk = new Set();
-  for (const m of s.matchAll(/[a-z][a-z0-9]{2,}/g)) {
-    const tok = m[0].endsWith('s') && m[0].length > 4 ? m[0].slice(0, -1) : m[0];
-    if (!ALIGNMENT_STOPWORDS.has(tok) && !ALIGNMENT_STOPWORDS.has(m[0])) {
-      latin.add(tok);
-    }
-  }
-  const cjkSeqs = s.match(/[\u4e00-\u9fff]+/g) || [];
-  for (const seq of cjkSeqs) {
-    if (seq.length === 1) {
-      cjk.add(seq);
-    } else {
-      for (let i = 0; i < seq.length - 1; i++) cjk.add(seq.slice(i, i + 2));
-    }
-  }
-  return { latin, cjk };
-}
-
 export function isSocialBridgeAlignedWithForm(socialContract, form, { linkNote: _linkNote = null } = {}) {
   if (!socialContract || typeof socialContract !== 'object' || !form || typeof form !== 'object') {
     return { aligned: true, reason: null };
@@ -887,6 +863,9 @@ export function assertBatchDispatchOpen(store, batchId) {
     const run = store.db.prepare("SELECT status,dispatch_frozen,delivery_json,json_extract(checkpoint_json,'$.code') AS pause_code FROM selection_runs WHERE batch_id=?").get(batchId);
     if (!run || run.dispatch_frozen || run.delivery_json) {
       throw Object.assign(new Error('本批次已停止新请求。'), { code: 'SELECTION_DISPATCH_FROZEN' });
+    }
+    if (run.status === 'paused' && run.pause_code === 'PENDING_RECOVERY') {
+      throw Object.assign(new Error('本批次有新请求费用未明，暂停派发。'), { code: run.pause_code });
     }
     if (run.status === 'paused' && run.pause_code === 'MONTHLY_BUDGET_EXCEEDED') {
       throw Object.assign(new Error('本批次已因月预算触顶暂停。'), { code: run.pause_code });
@@ -996,44 +975,6 @@ export class SelectionStore {
         this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${additiveColumnSql(table, column)};`);
       }
     }
-  }
-
-  _rerankSameSpecBareGoodsLocked(formId, { spec_version = null, spec_variant_key = undefined, as_of_date = null } = {}) {
-    const refDay = (typeof as_of_date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(as_of_date))
-      ? as_of_date.slice(0, 10)
-      : new Date().toISOString().slice(0, 10);
-    const candidates = this.db.prepare(`
-      SELECT * FROM sourcing_quotes_1688
-      WHERE form_id = ? AND quote_status IN ('verified', 'superseded_uncompetitive') AND goods_first_order_promotion = 0 AND goods_cny_total > 0
-      ORDER BY created_at ASC
-    `).all(formId).map(sourcingQuoteFromRow);
-    const byGroup = new Map();
-    for (const row of candidates) {
-      if (row.expires_at && String(row.expires_at).slice(0, 10) < refDay) continue;
-      if (spec_version !== null && row.spec_version !== spec_version) continue;
-      if (spec_variant_key !== undefined && (row.spec_variant_key ?? null) !== (spec_variant_key ?? null)) continue;
-      const key = `${row.spec_version}::${row.spec_variant_key ?? ''}`;
-      if (!byGroup.has(key)) byGroup.set(key, []);
-      byGroup.get(key).push(row);
-    }
-    const supersededIds = [];
-    for (const rows of byGroup.values()) {
-      if (rows.length < 2) continue;
-      let minUnit = Number.POSITIVE_INFINITY;
-      for (const r of rows) {
-        const u = (r.goods_cny_total ?? 0) / Math.max(1, r.actual_sets || 100);
-        if (u < minUnit) minUnit = u;
-      }
-      for (const r of rows) {
-        const u = (r.goods_cny_total ?? 0) / Math.max(1, r.actual_sets || 100);
-        const desiredStatus = u > minUnit + 1e-6 ? 'superseded_uncompetitive' : 'verified';
-        if (r.quote_status !== desiredStatus) {
-          this.db.prepare('UPDATE sourcing_quotes_1688 SET quote_status = ? WHERE quote_id = ?').run(desiredStatus, r.quote_id);
-        }
-        if (desiredStatus === 'superseded_uncompetitive') supersededIds.push(r.quote_id);
-      }
-    }
-    return supersededIds;
   }
 
   _backfillLegacyData() {
@@ -1605,6 +1546,10 @@ export class SelectionStore {
   }
 
   failAttemptBeforeDispatch(attemptId, note = 'Failed locally before network dispatch.', { allowInFlightPreflight = false } = {}) {
+    this.#failUnbilledAttempt(attemptId, note, allowInFlightPreflight);
+  }
+
+  #failUnbilledAttempt(attemptId, note, allowInFlightPreflight) {
     this._assertWritable();
     const now = this._now();
     const statusClause = allowInFlightPreflight ? "status IN ('reserved', 'in_flight')" : "status = 'reserved'";
@@ -2067,7 +2012,10 @@ export class SelectionStore {
         raw_artifact_path: outcome.raw_artifact_path ?? null,
       };
     } catch (error) {
-      if (isTrustedNotDispatchedError(error)) {
+      if (prov === '1688_browser' && error?.surface_id === '1688' && !error.not_dispatched &&
+          ['CAPTCHA_PAUSED', 'LOGIN_EXPIRED_PAUSED'].includes(error.code)) {
+        this.#failUnbilledAttempt(attemptId, '1688 browser stopped after dispatch: ' + error.code, true);
+      } else if (isTrustedNotDispatchedError(error)) {
         this.failAttemptBeforeDispatch(
           attemptId,
           `Pre-dispatch failure (${sanitizeDiagnosticText(error?.message || 'not_dispatched')}); request was not sent.`,
@@ -2521,6 +2469,20 @@ export class SelectionStore {
           if (restoreSpecification && (existing.spec_sha256 !== specSha || existing.spec_version !== initialVersion)) {
             throw new TypeError('Retained specification snapshot conflicts with the stored form.');
           }
+          if (existing.spec_sha256 === specSha &&
+              ((containsWoodOrBamboo != null && existing.contains_wood_or_bamboo == null) ||
+               (containsMagnet != null && existing.contains_magnet == null) ||
+               (fbaRateCardFamily != null && existing.fba_rate_card_family == null))) {
+            this.db.prepare(`
+              UPDATE candidate_forms
+              SET contains_wood_or_bamboo = COALESCE(contains_wood_or_bamboo, ?),
+                  contains_magnet = COALESCE(contains_magnet, ?),
+                  fba_rate_card_family = COALESCE(fba_rate_card_family, ?),
+                  updated_at = ?
+              WHERE form_id = ?
+            `).run(containsWoodOrBamboo, containsMagnet, fbaRateCardFamily, now, formId);
+            return { inserted: false, spec_changed: false, form: this.getCandidateForm(formId) };
+          }
           return { inserted: false, spec_changed: false, form: { ...existing } };
         }
         const nextVersion = existing.spec_sha256 === specSha ? existing.spec_version : existing.spec_version + 1;
@@ -2670,7 +2632,7 @@ export class SelectionStore {
   // 4. sourcing_quotes_1688 (PII-redacted + component, Shenzhen, readback & order_plan verified)
   // ---------------------------------------------------------------------------
 
-  recordSourcingQuote1688(quote, { reconcile = false } = {}) {
+  recordSourcingQuote1688(quote, { reconcile = false, observationWindow = null, asOfDate = null } = {}) {
     this._assertWritable();
     if (!quote || typeof quote !== 'object') throw new TypeError('1688 quote object is required.');
     assertNoRawPii(quote, 'sourcing_quote_1688');
@@ -2678,20 +2640,21 @@ export class SelectionStore {
     const form = this.getCandidateForm(quote.form_id);
     if (!form) throw new TypeError(`Unknown form_id for 1688 quote: ${quote.form_id}`);
     const composition = JSON.parse(form.saleable_set_composition_json || '{}');
-    const expectedComponents = Array.isArray(composition)
-      ? composition
-      : (Array.isArray(composition?.components)
-        ? composition.components
-        : (composition && typeof composition === 'object' && Number.isSafeInteger(composition.qty_per_saleable_set) && composition.qty_per_saleable_set >= 1 && (nonemptyStr(composition.component_id) || nonemptyStr(composition.id))
-          ? [composition]
-          : null));
+    const expectedComponents = normalizeExpectedComponentsList(composition,
+      quote.vision_receipt_sha256 && acceptedKitVision(quote) ? quote.inspected_components : null);
 
+    const completion = quote.vision_receipt_sha256 && accessoryCompletion(quote);
     const kitCheck = evaluateSingleFactoryCompleteKit(quote);
     const isCrossFactoryOrBarePart = kitCheck.is_cross_factory_or_incomplete;
 
-    const quoteStatus = quote.quote_status === 'rejected_spec' || quote.quote_status === 'pending'
-      ? quote.quote_status
-      : (isCrossFactoryOrBarePart ? 'incomplete_cross_factory_kit' : (quote.quote_status ?? 'verified'));
+    let quoteStatus = quote.quote_status ?? 'verified';
+    if (observationWindow && quoteStatus === 'superseded_uncompetitive') quoteStatus = 'verified';
+    if (kitVisionConflict(quote.vision_inspection) || selectedSkuConflict(quote)) quoteStatus = 'rejected_spec';
+    if (quoteStatus === 'verified' || quoteStatus === 'superseded_uncompetitive') {
+      if (isCrossFactoryOrBarePart) quoteStatus = 'incomplete_cross_factory_kit';
+      else if (!quote.ui_readback || ((quote.vision_inspection || quote.require_ui_readback) &&
+          (!quote.vision_receipt_sha256 || !acceptedKitVision(quote)))) quoteStatus = 'pending';
+    }
     const kitNote = nonemptyStr(quote.kit_note)
       ? sanitizeDiagnosticText(quote.kit_note.trim())
       : (quoteStatus === 'incomplete_cross_factory_kit'
@@ -2713,13 +2676,24 @@ export class SelectionStore {
     }
     const isManualOwnerEntry = quote.manual_owner_entry === true;
 
-    const prospectiveIsBareGoods = quote.pricing_basis === 'bare_goods_1688' ||
-      quote.bare_goods_screening === true ||
-      quote.domestic_freight_cny_total == null;
+    const dayOf = value => value && (observationWindow?.observationDay?.(value) ?? value.slice(0, 10));
+    let refDay = asOfDate ?? dayOf(quote.observed_at);
+    if (observationWindow && !asOfDate) {
+      // A direct replay may insert yesterday's quote after today's within the same batch.
+      for (const prior of this.getQuotesForForm(form.form_id)) {
+        if (prior.spec_version !== (quote.spec_version ?? form.spec_version) ||
+            !observationWindow.containsObservation(prior.observed_at)) continue;
+        const day = dayOf(prior.observed_at);
+        if (day > refDay) refDay = day;
+      }
+    }
+    const inWindow = row => (!observationWindow || observationWindow.containsObservation(row.observed_at, refDay)) &&
+      (!row.expires_at || dayOf(row.expires_at) >= refDay);
+    const prospectiveIsBareGoods = usesBareGoodsScreening(quote);
     const normalizedFactoryKey = resolveVerifiedFactoryKey(quote);
     if (
       !isManualOwnerEntry &&
-      quoteStatus === 'verified' &&
+      quoteStatus === 'verified' && inWindow(quote) &&
       quote.goods_first_order_promotion !== true &&
       (prospectiveIsBareGoods || quote.freight_first_order_promotion !== true) &&
       normalizedFactoryKey
@@ -2727,13 +2701,13 @@ export class SelectionStore {
       const maxFactoriesCap = BUSINESS_THRESHOLDS.max_1688_factories_to_check;
       const prospectiveSpecVer = quote.spec_version ?? form.spec_version;
       const existingNonPromo = this.getQuotesForForm(form.form_id).filter(
-        eq => eq.spec_version === prospectiveSpecVer &&
+        eq => eq.spec_version === prospectiveSpecVer && inWindow(eq) &&
           eq.goods_first_order_promotion === 0 &&
-          (eq.pricing_basis === 'bare_goods_1688' || eq.domestic_freight_cny_total == null || eq.freight_first_order_promotion === 0) &&
+          (usesBareGoodsScreening(eq) || eq.freight_first_order_promotion === 0) &&
           (eq.quote_status === 'verified' || eq.quote_status === 'superseded_uncompetitive') && resolveVerifiedFactoryKey(eq),
       );
-      const prospectiveFactoryCount = group1688FactoryAliases([...existingNonPromo, quote]).length;
-      if (prospectiveFactoryCount > maxFactoriesCap && prospectiveFactoryCount > group1688FactoryAliases(existingNonPromo).length) {
+      const prospectiveFactoryCount = checkedSupplierCoverage([...existingNonPromo, quote]).count;
+      if (prospectiveFactoryCount > maxFactoriesCap && prospectiveFactoryCount > checkedSupplierCoverage(existingNonPromo).count) {
         throw new TypeError(
           `Revision 59 1688 stop rule caps distinct verified factories at ${maxFactoriesCap} per form (would reach ${prospectiveFactoryCount} on ${form.form_id}; pass manual_owner_entry: true for owner-entered 4th+ factories).`,
         );
@@ -2765,8 +2739,8 @@ export class SelectionStore {
       goods_first_order_promotion: quote.goods_first_order_promotion,
       freight_first_order_promotion: quote.freight_first_order_promotion ?? (prospectiveIsBareGoods ? false : quote.freight_first_order_promotion),
       pricing_basis: quote.pricing_basis ?? null,
-      bare_goods_screening: quote.bare_goods_screening ?? false,
-      domestic_freight_advisory_cny_total: quote.domestic_freight_advisory_cny_total ?? null,
+      bare_goods_screening: prospectiveIsBareGoods,
+      domestic_freight_advisory_cny_total: advisoryDomesticFreight(quote),
       includes_platform_subsidy_in_freight: quote.includes_platform_subsidy_in_freight ?? false,
       ui_readback: quote.ui_readback ?? undefined,
       sku_lines: quote.sku_lines,
@@ -2778,29 +2752,37 @@ export class SelectionStore {
       regular_goods_cny_total: quote.regular_goods_cny_total,
       domestic_freight_cny_total: quote.domestic_freight_cny_total ?? null,
       raw_readback_ref: quote.raw_readback_ref ?? null,
-    }, { expected_components: expectedComponents });
+    }, { expected_components: quotedComponents(expectedComponents, completion) });
 
     if (quoteStatus === 'verified' && !verified.order_plan) {
       throw new TypeError('Verified 1688 quote requires a valid computed order_plan.');
     }
-    const pricingInputs = bindSourcingQuotePricingInputs(quote);
+    const samplePackage = ownerConfirmedSamplePackage(quote);
+    const pricingInputs = bindSourcingQuotePricingInputs({ pkg: samplePackage, fx_cny_per_usd: quote.fx_cny_per_usd });
     if (pricingInputs.issue) throw new TypeError(pricingInputs.issue);
     // Keep the receipt and checkout observations even when this page cannot price a complete BOM.
     const hasCheckoutEvidence = quote.vision_receipt_sha256 || quote.ui_readback;
     const orderPlan = verified.order_plan || hasCheckoutEvidence ? { ...verified.order_plan } : null;
     if (orderPlan) {
       if (quote.vision_receipt_sha256) orderPlan.vision_receipt_sha256 = quote.vision_receipt_sha256;
+      if (completion) orderPlan.accessory_completion = completion;
+      if (verifiedKitStatus && quote.inspected_components?.length) orderPlan.inspected_components = expectedComponents;
       if (verified.regular_goods_cny_total !== undefined) orderPlan.regular_goods_cny_total = verified.regular_goods_cny_total;
       if (quote.vision_inspection) {
-        const { spec_match_verdict, component_gaps, wangwang_questions } = quote.vision_inspection;
-        orderPlan.vision_inspection = { spec_match_verdict, component_gaps, wangwang_questions };
+        const { spec_match_verdict, component_gaps, wangwang_questions, material_defect_kind, sample_check_items, kaiqi_product_classes,
+          dimension_weight_findings, supplier_role_signal, contains_wood_or_bamboo, contains_magnet, fba_rate_card_family } = quote.vision_inspection;
+        orderPlan.vision_inspection = { spec_match_verdict, component_gaps, wangwang_questions, material_defect_kind, kaiqi_product_classes,
+          sample_check_items, dimension_weight_findings, supplier_role_signal, contains_wood_or_bamboo, contains_magnet, fba_rate_card_family };
+        if (quote.sample_confirmation?.length && verifiedKitStatus) {
+          orderPlan.sample_confirmation = quote.sample_confirmation;
+          orderPlan.vision_inspection.evidence_notes = dimension_weight_findings?.evidence_notes;
+        }
       }
-      if (quote.pkg_confirmed_by_factory === true) orderPlan.pkg_confirmed_by_factory = true;
-      if (quote.bare_product_set_weight_g > 0) orderPlan.bare_product_set_weight_g = quote.bare_product_set_weight_g;
-      if (quote.package_clamped_to_bare_envelope) {
-        orderPlan.package_clamped_to_bare_envelope = true;
-        orderPlan.outer_dimensions_mm = quote.outer_dimensions_mm;
-      }
+      if (samplePackage) orderPlan.package_confirmation_source = 'owner_confirmed';
+      if (quote.keep_parallel_spec === true) orderPlan.keep_parallel_spec = true;
+      if (typeof quote.supersede_same_spec === 'boolean') orderPlan.supersede_same_spec = quote.supersede_same_spec;
+      const role = quote.supplier_role_signal ?? quote.vision_inspection?.supplier_role_signal;
+      if (nonemptyStr(role)) orderPlan.supplier_role_signal = role;
       orderPlan.pricing_basis = verified.pricing_basis ?? (prospectiveIsBareGoods ? 'bare_goods_1688' : 'landed_domestic_explicit');
       if (verified.domestic_freight_advisory_cny_total !== null && verified.domestic_freight_advisory_cny_total !== undefined) {
         orderPlan.domestic_freight_advisory_cny_total = verified.domestic_freight_advisory_cny_total;
@@ -2829,14 +2811,14 @@ export class SelectionStore {
       ? Math.max(100, ...skuLines.map(l => Math.ceil((l.moq_qty ?? 1) / l.qty_per_saleable_set)))
       : 100);
     const actualSets = verified.order_plan?.allocated_sets ?? quote.actual_sets ?? 100;
-    const actualCompleteSets = verifiedKitStatus ? orderPlan.actual_complete_sets : (quote.actual_complete_sets ?? 0);
+    const actualCompleteSets = verifiedKitStatus ? orderPlan.actual_complete_sets : 0;
     const quoteId = nonemptyStr(quote.quote_id) ? quote.quote_id.trim() : randomUUID();
     const specVersion = quote.spec_version ?? form.spec_version;
     const prior = reconcile && this.getQuoteById(quoteId);
     if (prior && (prior.form_id !== form.form_id || prior.spec_version !== specVersion)) throw new TypeError(`1688 quote "${quoteId}" belongs to a different form or spec version.`);
     if (prior && verifiedKitStatus && ['verified', 'superseded_uncompetitive'].includes(prior.quote_status)) {
-      const changedTerms = prior.goods_cny_total !== quote.goods_cny_total ||
-        (finite(prior.domestic_freight_cny_total) && finite(quote.domestic_freight_cny_total) &&
+      const changedTerms = prior.goods_cny_total !== (verified.regular_goods_cny_total ?? quote.goods_cny_total) ||
+        (!prospectiveIsBareGoods && finite(prior.domestic_freight_cny_total) && finite(quote.domestic_freight_cny_total) &&
           prior.domestic_freight_cny_total !== quote.domestic_freight_cny_total) ||
         (resolveVerifiedFactoryKey(prior) && normalizedFactoryKey && group1688FactoryAliases([prior, quote]).length !== 1);
       if (changedTerms) throw new TypeError('报价 ID 已存在，价格或工厂与已存记录冲突。请使用新的 quote_id 录入变更后的报价。');
@@ -2894,49 +2876,16 @@ export class SelectionStore {
       now,
     );
 
-    // 1688 "先贵后便宜" same-spec archival: when a cheaper verified complete-kit quote is found for the same
-    // explicit spec_variant_key (or supersede_same_spec: true), archive earlier strictly more expensive same-spec quotes
-    // as 'superseded_uncompetitive' so they remain auditable without locking Gate 1B into crosses_30pct.
-    const explicitSupersede = quote.supersede_same_spec === true || quote.supersede_expensive_same_spec === true;
-    const defaultSameNullSpecSupersede = quote.supersede_same_spec_default === true && quote.supersede_same_spec !== false;
-    const shouldAutoSupersedeSameSpec = Boolean(
-      quoteStatus === 'verified' &&
-      quote.keep_parallel_spec !== true &&
-      (specVariantKey !== null || explicitSupersede || defaultSameNullSpecSupersede),
-    );
-    if (shouldAutoSupersedeSameSpec) {
-      // ADR-0002: Rank same-spec quotes strictly by regular bare-goods unit price (`裸货价`), never domestic freight.
-      const newUnitBareGoodsCny = quote.goods_cny_total / actualSets;
-      if (Number.isFinite(newUnitBareGoodsCny) && newUnitBareGoodsCny >= 0) {
-        const refDay = typeof quote.observed_at === 'string' && /^\d{4}-\d{2}-\d{2}/.test(quote.observed_at)
-          ? quote.observed_at.slice(0, 10)
-          : new Date().toISOString().slice(0, 10);
-        const existingVerified = this.db.prepare(`
-          SELECT quote_id, actual_sets, goods_cny_total, order_plan_json, spec_variant_key, expires_at
-          FROM sourcing_quotes_1688
-          WHERE form_id = ? AND spec_version = ? AND quote_status = 'verified' AND quote_id != ?
-        `).all(form.form_id, specVersion, quoteId).map(sourcingQuoteFromRow);
-        for (const prev of existingVerified) {
-          if (prev.expires_at && String(prev.expires_at).slice(0, 10) < refDay) continue;
-          const prevSpecKey = prev.spec_variant_key ?? null;
-          if (specVariantKey !== null && prevSpecKey !== null && prevSpecKey !== specVariantKey) continue;
-          if ((specVariantKey !== null) !== (prevSpecKey !== null) && !explicitSupersede) continue;
-          const prevUnitBareGoods = (prev.goods_cny_total ?? 0) / Math.max(1, prev.actual_sets || 100);
-          if (prevUnitBareGoods > newUnitBareGoodsCny + 1e-6) {
-            this.db.prepare(`
-              UPDATE sourcing_quotes_1688
-              SET quote_status = 'superseded_uncompetitive'
-              WHERE quote_id = ?
-            `).run(prev.quote_id);
-          } else if ((explicitSupersede || defaultSameNullSpecSupersede || specVariantKey !== null) && newUnitBareGoodsCny > prevUnitBareGoods + 1e-6) {
-            this.db.prepare(`
-              UPDATE sourcing_quotes_1688
-              SET quote_status = 'superseded_uncompetitive'
-              WHERE quote_id = ?
-            `).run(quoteId);
-          }
-        }
-      }
+    // Standalone imports retain their legacy archive. In a batch, a quote's
+    // relative price belongs only to that card's verified observation window.
+    if (!observationWindow && quoteStatus === 'verified' && inWindow(quote) && quote.keep_parallel_spec !== true && quote.supersede_same_spec !== false) {
+      const comparable = this.getQuotesForForm(form.form_id).filter(row =>
+        row.spec_version === specVersion && (row.spec_variant_key ?? null) === specVariantKey && inWindow(row));
+      const archive = this.db.prepare(`
+        UPDATE sourcing_quotes_1688 SET quote_status = 'superseded_uncompetitive'
+        WHERE quote_id = ? AND quote_status = 'verified'
+      `);
+      for (const id of uncompetitiveQuoteIds(comparable)) archive.run(id);
     }
 
     return {
@@ -2953,9 +2902,10 @@ export class SelectionStore {
     const maxFactoriesCap = BUSINESS_THRESHOLDS.max_1688_factories_to_check;
     const isUnattributedAutomatedQuote = quote => {
       if (!quote || typeof quote !== 'object' || quote.manual_owner_entry === true || (quote.quote_status ?? 'verified') !== 'verified') return false;
+      if (options?.observationWindow && !options.observationWindow.containsObservation(quote.observed_at, options.asOfDate)) return false;
       const kit = evaluateSingleFactoryCompleteKit(quote);
       if (kit.is_cross_factory_or_incomplete || kit.resolved_factory_id !== null) return false;
-      const bare = quote.pricing_basis === 'bare_goods_1688' || quote.bare_goods_screening === true || quote.domestic_freight_cny_total == null;
+      const bare = usesBareGoodsScreening(quote);
       return quote.goods_first_order_promotion !== true && (bare || quote.freight_first_order_promotion !== true);
     };
     return this._withImmediateTx(() => {
@@ -2976,7 +2926,10 @@ export class SelectionStore {
       const prevOuter = this._inOuterTx;
       this._inOuterTx = true;
       try {
-        return quotes.map(q => this.recordSourcingQuote1688(q, options));
+        const recorded = quotes.map(q => this.recordSourcingQuote1688(q, options));
+        if (options?.observationWindow) return recorded;
+        // A later row in the transaction may have superseded an earlier one.
+        return recorded.map(({ quote, order_plan }) => ({ quote: this.getQuoteById(quote.quote_id), order_plan }));
       } finally {
         this._inOuterTx = prevOuter;
       }

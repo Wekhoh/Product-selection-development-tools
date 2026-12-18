@@ -421,13 +421,10 @@ export function extractSpApiFinalistCalibration({
       const pkgCounts = extractCatalogPackageCounts(selectedCatNode, targetMkt);
       observedItemPackageQuantity = pkgCounts.item_package_quantity;
       observedNumberOfItems = pkgCounts.number_of_items;
-      // Keep outer retail package quantity distinct from inner `number_of_items` (e.g. 1 retail box of 12 hooks).
-      // Only fall back to `number_of_items` when `item_package_quantity` is absent AND `expected_number_of_items` was not separately specified.
-      observedPackageQuantity = observedItemPackageQuantity !== null
-        ? observedItemPackageQuantity
-        : (expectedNumItems !== null && expectedPkgQty === 1 && observedNumberOfItems === expectedNumItems
-          ? 1
-          : observedNumberOfItems);
+      // Catalog counts normalize zero to missing. Infer one outer box only for a complete
+      // single item or an explicitly matched inner count (e.g. one box of 12 hooks).
+      const requiredInnerCount = expectedNumItems ?? (expectedPkgQty === 1 ? 1 : null);
+      observedPackageQuantity = observedItemPackageQuantity ?? observedNumberOfItems;
 
       if (hasAnyMktRows && !hasAnyMatchedMktRow) {
         packageCalibrationStatus = 'marketplace_mismatch';
@@ -441,10 +438,17 @@ export function extractSpApiFinalistCalibration({
         if (heightIn === null) missingPackageFields.push('height');
         if (weightLb === null) missingPackageFields.push('weight');
         if (missingPackageFields.length === 0) {
-          const innerCountMismatch = expectedNumItems !== null && observedNumberOfItems !== null && observedNumberOfItems !== expectedNumItems;
+          if (observedItemPackageQuantity === null && expectedPkgQty === 1 &&
+              ((requiredInnerCount === 1 && observedNumberOfItems === null) ||
+               observedNumberOfItems === requiredInnerCount)) {
+            observedPackageQuantity = 1;
+          }
+          const innerCountMismatch = requiredInnerCount !== null && observedNumberOfItems !== null &&
+            observedNumberOfItems !== requiredInnerCount;
           if ((expectedPkgQty !== null && observedPackageQuantity !== null && observedPackageQuantity !== expectedPkgQty) || innerCountMismatch) {
             packageCalibrationStatus = 'saleable_unit_mismatch';
-          } else if (expectedPkgQty !== null && observedPackageQuantity === null) {
+          } else if ((expectedPkgQty !== null && observedPackageQuantity === null) ||
+                     (requiredInnerCount > 1 && observedNumberOfItems === null)) {
             packageCalibrationStatus = 'unverified_package_quantity';
           } else {
             packageCalibrationStatus = 'verified';

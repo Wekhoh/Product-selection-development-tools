@@ -35,6 +35,13 @@ const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.jso
 const withTempDir = fn => _withTempDir('phase2-test-', fn);
 const withTempDirAsync = fn => _withTempDirAsync('phase2-test-', fn);
 
+const sifTraffic = {
+  account_scope: 'default-us',
+  provider: 'sif',
+  tool_name: 'ops_get_listing_traffic_overview',
+  observation_cutoff_date: '2026-11-19',
+};
+
 test('each component migrates its own legacy indexes in either order and stamps once', () => withTempDir(dir => {
   for (const [index, openers] of [[openSelectionStore, openOpenAiBudgetLedger], [openOpenAiBudgetLedger, openSelectionStore]].entries()) {
     const file = join(dir, 'shared-' + index + '.sqlite');
@@ -309,10 +316,7 @@ test('Phase 2 Core 5 SQLite objects: WAL persistence, secret/date guards, and 4-
 
     // Complete 2 distinct provider requests and confirm 4-way independent quota tracking.
     const r1 = store.reserveRequestAttempt({
-      account_scope: 'default-us',
-      provider: 'sif',
-      tool_name: 'ops_get_listing_traffic_overview',
-      observation_cutoff_date: '2026-11-19',
+      ...sifTraffic,
       params: { asin: 'B9SYNTH001', timePieceType: 'latelyDay', timePieceValue: '30' },
     });
     assert.equal(r1.allowed, true);
@@ -510,10 +514,7 @@ test('Phase 2 Crash Recovery: mid-flight crash blocks duplicate paid send across
     const dbPath = join(dir, 'crash.sqlite');
     const store1 = openSelectionStore(dbPath);
     const spec = {
-      account_scope: 'default-us',
-      provider: 'sif',
-      tool_name: 'ops_get_listing_traffic_overview',
-      observation_cutoff_date: '2026-11-19',
+      ...sifTraffic,
       params: { asin: 'B9CRASH001', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30' },
     };
     const res1 = store1.reserveRequestAttempt(spec);
@@ -607,67 +608,53 @@ test('Phase 2 Contracts & PII Redaction: rejects raw PII, promo quotes, carton/M
   }).verdict, 'unknown');
 
   // Contract 3: SourcingVerifier1688 carton/MOQ (24/carton MOQ 125 -> 144, not 125!) & promo rejection
-  const validSkuLines = [{
-    offer_id: 'offer-synth-1',
-    sku_id: 'sku-a',
-    qty_per_saleable_set: 1,
-    pack_multiple: 24,
-    moq_qty: 125,
-    ordered_qty: 144,
-    unit_price_cny: 35.5,
-    regular_goods_promo_false: true,
-  }];
+  function cartonReadback(ordered_qty) {
+    return {
+      schema_version: 1,
+      contract: 'SourcingVerifier1688',
+      status: 'verified',
+      observed_at: '2026-11-19',
+      redacted_destination: '广东深圳',
+      goods_first_order_promotion: false,
+      sku_lines: [{
+        offer_id: 'offer-synth-1',
+        sku_id: 'sku-a',
+        qty_per_saleable_set: 1,
+        pack_multiple: 24,
+        moq_qty: 125,
+        ordered_qty,
+        unit_price_cny: 35.5,
+        regular_goods_promo_false: true,
+      }],
+      actual_sets: ordered_qty,
+      actual_complete_sets: ordered_qty,
+      goods_cny_total: ordered_qty * 35.5,
+    };
+  }
   assert.throws(() => validateSourcingVerifier1688Output({
-    schema_version: 1,
-    contract: 'SourcingVerifier1688',
-    status: 'verified',
-    observed_at: '2026-11-19',
-    redacted_destination: '广东深圳',
+    ...cartonReadback(125),
     raw_readback_ref: 'readback:synth-carton-check',
     ui_readback: DEFAULT_R59_UI_READBACK,
-    goods_first_order_promotion: false,
     freight_first_order_promotion: false,
-    sku_lines: [{ ...validSkuLines[0], ordered_qty: 125 }],
-    actual_sets: 125,
-    actual_complete_sets: 125,
-    goods_cny_total: 125 * 35.5,
     domestic_freight_cny_total: 80,
   }), /144/);
 
   // Rejects first-order promo on verified quote
   assert.throws(() => validateSourcingVerifier1688Output({
-    schema_version: 1,
-    contract: 'SourcingVerifier1688',
-    status: 'verified',
-    observed_at: '2026-11-19',
-    redacted_destination: '广东深圳',
+    ...cartonReadback(144),
     raw_readback_ref: 'readback:synth-promo-check',
     ui_readback: DEFAULT_R59_UI_READBACK,
-    goods_first_order_promotion: false,
     freight_first_order_promotion: true,
-    sku_lines: validSkuLines,
-    actual_sets: 144,
-    actual_complete_sets: 144,
-    goods_cny_total: 144 * 35.5,
     domestic_freight_cny_total: 0,
   }), /freight_first_order_promotion: false/);
 
   const okQuote = validateSourcingVerifier1688Output({
-    schema_version: 1,
-    contract: 'SourcingVerifier1688',
-    status: 'verified',
-    observed_at: '2026-11-19',
+    ...cartonReadback(144),
     expires_at: '2026-11-30',
-    redacted_destination: '广东深圳',
     redacted_webp_sha256: sha256Hex('redacted-webp-bytes'),
     sensitive_freebie_flags: { oil_or_glue: 'none', battery_type: 'none', strong_magnet: 'none' },
     lead_time_days: 7,
-    goods_first_order_promotion: false,
     freight_first_order_promotion: false,
-    sku_lines: validSkuLines,
-    actual_sets: 144,
-    actual_complete_sets: 144,
-    goods_cny_total: 144 * 35.5,
     domestic_freight_cny_total: 96,
   });
   assert.equal(okQuote.valid, true);
@@ -749,13 +736,14 @@ test('Phase 2 Lead Deduplication, Variant Coexistence, and Immutable Versioned E
 
   // Immutable evaluations: same key with different result hash throws; updated fee table inserts a new version!
   const form = store.getCandidateForm('synth-collet-standard-grade');
-  const h1 = computeEvidenceBundleHash({
+  const bundleHash = version => computeEvidenceBundleHash({
     form_spec_sha256: form.spec_sha256,
     candidate_input: { id: form.form_id, price: 49.99 },
     profile_snapshot: { revision: 58 },
-    fee_table_snapshot: { version: '2027-v1' },
+    fee_table_snapshot: { version },
   });
-  const ev1 = store.recordEvaluation({
+  const h1 = bundleHash('2027-v1');
+  const evaluation = () => ({
     form_id: form.form_id,
     period_id: 'off_peak',
     profile_revision: 59,
@@ -768,55 +756,31 @@ test('Phase 2 Lead Deduplication, Variant Coexistence, and Immutable Versioned E
     result_sha256: sha256Hex('result-v1'),
     html_sha256: sha256Hex('html-v1'),
   });
+  const ev1 = store.recordEvaluation(evaluation());
   assert.equal(ev1.inserted, true);
 
   // Identical replay is idempotent.
-  const ev1Dup = store.recordEvaluation({
-    form_id: form.form_id,
-    period_id: 'off_peak',
-    profile_revision: 59,
-    evidence_bundle_sha256: h1,
-    qualification: { counts_toward_target: false, mode: 'none' },
-    queue_bucket: 'pending',
-    covered_weight: 50,
-    supported_range: [30, 30],
-    total_range: [30, 80],
-    result_sha256: sha256Hex('result-v1'),
-    html_sha256: sha256Hex('html-v1'),
-  });
+  const ev1Dup = store.recordEvaluation(evaluation());
   assert.equal(ev1Dup.inserted, false);
   assert.equal(ev1Dup.identical, true);
 
   // Different result hash on identical bundle throws immutability error!
   assert.throws(() => store.recordEvaluation({
-    form_id: form.form_id,
-    period_id: 'off_peak',
-    profile_revision: 59,
-    evidence_bundle_sha256: h1,
+    ...evaluation(),
     qualification: { counts_toward_target: true, mode: 'seasonal_eligible' },
     queue_bucket: 'comparable',
     covered_weight: 100,
     supported_range: [70, 70],
     total_range: [70, 70],
     result_sha256: sha256Hex('mutated-result'),
-    html_sha256: sha256Hex('html-v1'),
   }), /immutability violation/i);
 
   // Fee table update produces a new evidence_bundle_sha256 and preserves both evaluations side by side!
-  const h2 = computeEvidenceBundleHash({
-    form_spec_sha256: form.spec_sha256,
-    candidate_input: { id: form.form_id, price: 49.99 },
-    profile_snapshot: { revision: 58 },
-    fee_table_snapshot: { version: '2027-v2' },
-  });
+  const h2 = bundleHash('2027-v2');
   assert.notEqual(h1, h2);
   store.recordEvaluation({
-    form_id: form.form_id,
-    period_id: 'off_peak',
-    profile_revision: 59,
+    ...evaluation(),
     evidence_bundle_sha256: h2,
-    qualification: { counts_toward_target: false, mode: 'none' },
-    queue_bucket: 'pending',
     covered_weight: 50,
     supported_range: [31, 31],
     total_range: [31, 81],
@@ -877,6 +841,15 @@ test('Round-1 Codex Regressions #2, #3, #5, #6: default pagination dedup, cached
     // #15: Phone number in error message must be scrubbed from reconciliation_note!
     assert.equal(errAttempt.reconciliation_note.includes('13812345678'), false);
 
+    const catalogError = await store.executeGuardedRequest({
+      account_scope: 'default-us', provider: 'sp_api', tool_name: 'sp_api_read_only',
+      marketplace: 'US', observation_cutoff_date: '2026-11-19',
+      params: { endpoint: 'catalogItems_getCatalogItem', parameters: { path: { asin: 'B0SYNPEER1' } } },
+    }, async () => ({ payload: { content: [{ type: 'text',
+      text: '# SP-API Request Error\n\n## Error Message\nParameter validation failed: Missing required parameter: asin',
+    }] } }));
+    assert.equal(catalogError.completed, false);
+
     // #6: historical_replay mode must NEVER invoke live executor when uncached!
     let liveInvoked = false;
     await assert.rejects(() => store.executeGuardedRequest({
@@ -894,10 +867,7 @@ test('Round-1 Codex Regressions #2, #3, #5, #6: default pagination dedup, cached
 
     // #3: Pre-reserved estimated_sif_units (5) survives crash recovery, AND read-only CLI status does NOT disturb an active in_flight request!
     const inflightRes = store.reserveRequestAttempt({
-      account_scope: 'default-us',
-      provider: 'sif',
-      tool_name: 'ops_get_listing_traffic_overview',
-      observation_cutoff_date: '2026-11-19',
+      ...sifTraffic,
       estimated_sif_units: 5,
       params: { asin: 'B9INFLIGHT1', timePieceType: 'latelyDay', timePieceValue: '30' },
     });
@@ -922,6 +892,18 @@ test('Round-1 Codex Regressions #2, #3, #5, #6: default pagination dedup, cached
     recovered.close();
   });
 });
+
+function resumeCheckout(store, { form_id, quantity, sku_id }, changes) {
+  return store.resumeQueue('gate1b_1688_queue', {
+    login_verified: true,
+    form_id,
+    destination_city: '广东深圳',
+    quantity,
+    sku_id,
+    quote_validity: '2027-01-01',
+    ...changes,
+  }, { as_of_date: '2026-11-19' });
+}
 
 test('component-complete checkout, exact cent parity, queue resume and discovery URL deduplication', async () => {
   const store = openSelectionStore(':memory:');
@@ -978,30 +960,10 @@ test('component-complete checkout, exact cent parity, queue resume and discovery
 
   // A paused queue only resumes for its original form with an unexpired quote.
   store.pauseQueue('gate1b_1688_queue', 'captcha', { paused_form_id: 'f-two-comp', paused_sku_hint: 's2' });
-  assert.throws(() => store.resumeQueue('gate1b_1688_queue', {
-    login_verified: true,
-    form_id: 'f-two-comp',
-    destination_city: '广东深圳',
-    quantity: 100,
-    sku_id: 's2',
-    quote_validity: '2001-01-01',
-  }, { as_of_date: '2026-11-19' }), /expired/);
-  assert.throws(() => store.resumeQueue('gate1b_1688_queue', {
-    login_verified: true,
-    form_id: 'wrong-form',
-    destination_city: '广东深圳',
-    quantity: 100,
-    sku_id: 's2',
-    quote_validity: '2027-01-01',
-  }, { as_of_date: '2026-11-19' }), /paused_form_id/);
-  store.resumeQueue('gate1b_1688_queue', {
-    login_verified: true,
-    form_id: 'f-two-comp',
-    destination_city: '广东深圳',
-    quantity: 100,
-    sku_id: 's2',
-    quote_validity: '2027-01-01',
-  }, { as_of_date: '2026-11-19' });
+  const checkout = { form_id: 'f-two-comp', quantity: 100, sku_id: 's2' };
+  assert.throws(() => resumeCheckout(store, checkout, { quote_validity: '2001-01-01' }), /expired/);
+  assert.throws(() => resumeCheckout(store, checkout, { form_id: 'wrong-form' }), /paused_form_id/);
+  resumeCheckout(store, checkout);
 
   // #12: Same source_ref URL with rewritten titles deduplicates to 1 primary_discovery + 1 corroboration!
   store.upsertRawLead({
@@ -1097,18 +1059,12 @@ test('Round-2 Codex Regressions #1, #2, #3: receipt charge extraction, CLI forma
 
     let ovCalls = 0;
     await sFwd.executeGuardedRequest({
-      account_scope: 'default-us',
-      provider: 'sif',
-      tool_name: 'ops_get_listing_traffic_overview',
-      observation_cutoff_date: '2026-11-19',
+      ...sifTraffic,
       enforce_provider_guards: false, // explicitly testing legacy server-default 7-day key dedup
       params: { asin: 'B9OV01' },
     }, async () => { ovCalls++; return { payload: { ratio: 0.6 }, sif_units: 3 }; });
     const ov2 = await sFwd.executeGuardedRequest({
-      account_scope: 'default-us',
-      provider: 'sif',
-      tool_name: 'ops_get_listing_traffic_overview',
-      observation_cutoff_date: '2026-11-19',
+      ...sifTraffic,
       enforce_provider_guards: false, // explicitly testing legacy server-default 7-day key dedup
       params: { asin: 'B9OV01', country: 'US', timePieceType: 'latelyDay', timePieceValue: '7', isListingSearch: true },
     }, async () => { ovCalls++; return { payload: { ratio: 0.9 }, sif_units: 3 }; });
@@ -1122,10 +1078,7 @@ test('Round-2 Codex Regressions #1, #2, #3: receipt charge extraction, CLI forma
     const liveDb = join(dir, 'r2-3.sqlite');
     const c1 = openSelectionStore(liveDb);
     const rActive = c1.reserveRequestAttempt({
-      account_scope: 'default-us',
-      provider: 'sif',
-      tool_name: 'ops_get_listing_traffic_overview',
-      observation_cutoff_date: '2026-11-19',
+      ...sifTraffic,
       estimated_sif_units: 5,
       form_id: 'f-inc',
       stage: 'gate2_3',
@@ -1146,10 +1099,7 @@ test('Round-2 Codex Regressions #1, #2, #3: receipt charge extraction, CLI forma
 
     // Unknown-billing completion preserves estimated 5-pt reserve!
     const rUnkBill = c1.reserveRequestAttempt({
-      account_scope: 'default-us',
-      provider: 'sif',
-      tool_name: 'ops_get_listing_traffic_overview',
-      observation_cutoff_date: '2026-11-19',
+      ...sifTraffic,
       estimated_sif_units: 5,
       params: { asin: 'B9UNKBILL5' },
     });
@@ -1159,10 +1109,7 @@ test('Round-2 Codex Regressions #1, #2, #3: receipt charge extraction, CLI forma
 
     // Null executor outcome becomes unknown_needs_reconciliation (NEVER completed/0)!
     const nullRes = await c1.executeGuardedRequest({
-      account_scope: 'default-us',
-      provider: 'sif',
-      tool_name: 'ops_get_listing_traffic_overview',
-      observation_cutoff_date: '2026-11-19',
+      ...sifTraffic,
       estimated_sif_units: 3,
       params: { asin: 'B9NULLOUT1', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true },
     }, async () => null);
@@ -1182,10 +1129,7 @@ test('Round-2 Codex Regressions #1, #2, #3: receipt charge extraction, CLI forma
 
     // Pre-dispatch local failure MUST NOT be counted as an incremental request!
     const rPreFail = c1.reserveRequestAttempt({
-      account_scope: 'default-us',
-      provider: 'sif',
-      tool_name: 'ops_get_listing_traffic_overview',
-      observation_cutoff_date: '2026-11-19',
+      ...sifTraffic,
       form_id: 'f-prefail-only',
       stage: 'gate2_3',
       params: { asin: 'B9PREFAIL' },
@@ -1244,7 +1188,8 @@ test('Shenzhen checkout, remainder quantities, exclusive sourcing lease, crash r
       raw_readback_ref: 'readback:shanghai',
       ui_readback: DEFAULT_R59_UI_READBACK,
     }), /Shenzhen/i);
-    assert.throws(() => store.recordSourcingQuote1688(remainderQuote), /readback or redacted screenshot reference/i);
+    assert.throws(() => store.recordSourcingQuote1688({ ...remainderQuote, ui_readback: DEFAULT_R59_UI_READBACK }),
+      /readback or redacted screenshot reference/i);
 
     const remRec = store.recordSourcingQuote1688({
       ...remainderQuote,
@@ -1275,38 +1220,11 @@ test('Shenzhen checkout, remainder quantities, exclusive sourcing lease, crash r
       paused_form_id: 'f-arr-comp',
       paused_min_qty: 144,
     });
-    assert.throws(() => crashedReopen.resumeQueue('gate1b_1688_queue', {
-      login_verified: true,
-      form_id: 'f-arr-comp',
-      destination_city: '上海',
-      quantity: 144,
-      sku_id: 'part-A',
-      quote_validity: '2027-01-01',
-    }, { as_of_date: '2026-11-19' }), /Shenzhen/i);
-    assert.throws(() => crashedReopen.resumeQueue('gate1b_1688_queue', {
-      login_verified: true,
-      form_id: 'f-arr-comp',
-      destination_city: '广东深圳',
-      quantity: 100,
-      sku_id: 'part-A',
-      quote_validity: '2027-01-01',
-    }, { as_of_date: '2026-11-19' }), /144/);
-    assert.throws(() => crashedReopen.resumeQueue('gate1b_1688_queue', {
-      login_verified: true,
-      form_id: 'f-arr-comp',
-      destination_city: '广东深圳',
-      quantity: 144,
-      sku_id: 'unrelated-sku',
-      quote_validity: '2027-01-01',
-    }, { as_of_date: '2026-11-19' }), /known SKUs\/components/i);
-    const okResume = crashedReopen.resumeQueue('gate1b_1688_queue', {
-      login_verified: true,
-      form_id: 'f-arr-comp',
-      destination_city: '广东深圳',
-      quantity: 144,
-      sku_id: 'part-A',
-      quote_validity: '2027-01-01',
-    }, { as_of_date: '2026-11-19' });
+    const checkout = { form_id: 'f-arr-comp', quantity: 144, sku_id: 'part-A' };
+    assert.throws(() => resumeCheckout(crashedReopen, checkout, { destination_city: '上海' }), /Shenzhen/i);
+    assert.throws(() => resumeCheckout(crashedReopen, checkout, { quantity: 100 }), /144/);
+    assert.throws(() => resumeCheckout(crashedReopen, checkout, { sku_id: 'unrelated-sku' }), /known SKUs\/components/i);
+    const okResume = resumeCheckout(crashedReopen, checkout);
     assert.equal(okResume.status, 'active');
     crashedReopen.close();
   });
@@ -1358,10 +1276,7 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
 
   // (b) Request exception credential scrubbed from reconciliation_note
   await assert.rejects(() => store.executeGuardedRequest({
-    account_scope: 'default-us',
-    provider: 'sif',
-    tool_name: 'ops_get_listing_traffic_overview',
-    observation_cutoff_date: '2026-11-19',
+    ...sifTraffic,
     params: { asin: 'B9TOKERR01', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true },
   }, async () => { throw new Error('401 Unauthorized ghp_1234567890abcdef123456 Bearer secret_abc_999'); }));
   const tokAttempt = store.db.prepare("SELECT reconciliation_note FROM api_request_ledger WHERE normalized_params_json LIKE '%B9TOKERR01%'").get();
@@ -1370,10 +1285,7 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
 
   // (c) Successful response payload containing PII or token is withheld from response_payload_json while preserving spent quota!
   const piiResp = await store.executeGuardedRequest({
-    account_scope: 'default-us',
-    provider: 'sif',
-    tool_name: 'ops_get_listing_traffic_overview',
-    observation_cutoff_date: '2026-11-19',
+    ...sifTraffic,
     params: { asin: 'B9PIIRESP1', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true },
   }, async () => ({
     payload: { receiver_name: '张三', phone: '13800138000', ok: true },
@@ -1388,10 +1300,7 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
   // R3 final surgical checks:
   // (1) { payload: null } is treated as unknown_needs_reconciliation (preserving reserve), NOT completed/0!
   const nullPayloadRes = await store.executeGuardedRequest({
-    account_scope: 'default-us',
-    provider: 'sif',
-    tool_name: 'ops_get_listing_traffic_overview',
-    observation_cutoff_date: '2026-11-19',
+    ...sifTraffic,
     estimated_sif_units: 5,
     params: { asin: 'B9NULLPAY1', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true },
   }, async () => ({ payload: null }));
@@ -1400,10 +1309,7 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
 
   // (2) Completed attempt with billing_status:'unknown_not_exposed' can be settled via reconcileUnknownAttempt!
   const unkBillComp = store.reserveRequestAttempt({
-    account_scope: 'default-us',
-    provider: 'sif',
-    tool_name: 'ops_get_listing_traffic_overview',
-    observation_cutoff_date: '2026-11-19',
+    ...sifTraffic,
     estimated_sif_units: 5,
     params: { asin: 'B9SETTLE05', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true },
   });
@@ -1420,10 +1326,7 @@ test('Round-2 Codex Regressions #8, #9, #10: primary_discovery admissibility & c
 
   // (3) Auto-extracts SIF _quota.costThisCall and blocks MCP content[].text stringified JSON PII/tokens!
   const mcpTextPii = await store.executeGuardedRequest({
-    account_scope: 'default-us',
-    provider: 'sif',
-    tool_name: 'ops_get_listing_traffic_overview',
-    observation_cutoff_date: '2026-11-19',
+    ...sifTraffic,
     params: { asin: 'B9MCPPII01', country: 'US', timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true },
   }, async () => ({
     payload: {

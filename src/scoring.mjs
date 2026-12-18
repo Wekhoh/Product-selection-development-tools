@@ -1,15 +1,17 @@
 import { canonicalJson as canonicalJsonStable, finite as number, nonemptyStr as text, normalizeQueryKey } from './utils/objects.mjs';
+import { targetListing } from './candidate-specification.mjs';
 import { monthsInIsoWindow, validIsoWindow } from './utils/dates.mjs';
 import {
   addBigRat as ratAdd, divBigRat as ratDiv, mulBigRat as ratMul, normBigRat as rat,
   ratCmp, ratMax, ratMin, ratToNumber, subBigRat as ratSub, toBigRat as ratFromNumber,
 } from './utils/rational.mjs';
 import { applySelectionHold, factoryMarginScreen } from './selection-holds.mjs';
-import { group1688FactoryAliases } from './sourcing-factories.mjs';
+import { evaluateGate0CategoryBoundary } from './price-band.mjs';
+import { checkedSupplierCoverage } from './sourcing-factories.mjs';
 // Offline trial calculations, with revision-50 replay. Importing performs no I/O.
 import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews, toUsSiteCalendarDate, calendarDayDiff } from './observations.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
-import { applyScenarioCalculation, calculateEconomics, ledgerMeetsMarginFloor, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
+import { applyScenarioCalculation, calculateEconomics, ledgerMeetsMarginFloor, lightChangeAllowance, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
 import {
   resolveEffectivePricing,
   hasProhibited2026PeakExtrapolation,
@@ -17,6 +19,7 @@ import {
   priceBand2027,
   evaluateSingleFactoryCompleteKit,
   resolveVerifiedFactoryKey,
+  usesBareGoodsScreening,
 } from './fba-calculator.mjs';
 
 const EXPECTED_ITEMS = [
@@ -255,7 +258,47 @@ function resolvePackCount(record, fallbackText = null) {
   return extractNumericPackCount(fallbackText);
 }
 
-function scoreJudgment(item, input, ctx, profile = null, candidate = null) {
+// Owner decision 2026-12-12. Open batches pin the original r59 profile byte for byte.
+export const SAMPLE_RIGHTS_ANCHOR = Object.freeze({
+  points: BUSINESS_THRESHOLDS.specific_design_rights_sample_pending_score,
+  label: 'internal_claim_sample_check',
+  evidence: '公开筛查及适用外观比对完成，仅需拿样核对内部权利要求或中性标识。',
+});
+
+// The selling price can vary while the physical upgrade stays the same.
+// Keep the actual package and affected charges with the existing estimate.
+function lightChangeBasis({ pkg, lines } = {}) {
+  const charge = id => lines?.find(line => line.id === id)?.amount_usd;
+  return { dimensions_in: pkg && [pkg.length_in, pkg.width_in, pkg.height_in].sort((a, b) => b - a),
+    weight_lb: pkg?.unit_weight_lb ?? pkg?.weight_lb,
+    fulfillment_usd: charge('fulfillment'), headhaul_usd: charge('headhaul') };
+}
+
+export function matchesLightChangeBasis(input, change) {
+  return input?.quote_id === change.base_quote_id && (!change.bases || change.bases.some(old =>
+    old.package_asin === input.package_asin && (!old.basis ||
+      canonicalJsonStable(old.basis) === canonicalJsonStable(lightChangeBasis(input.cost_ledger)))));
+}
+
+export function lightChangeOptions(economics, change = null) {
+  if (!economics?.margin_range) return [];
+  return activePricingScenarios(economics.scenarios).flatMap(({ input, margin_eligible }) => {
+    if (!margin_eligible || !input?.quote_id || (change && !matchesLightChangeBasis(input, change))) return [];
+    const allowance = lightChangeAllowance(input.calculation, input.cost_ledger, change?.extra_cost_cny);
+    return allowance ? [{ quote_id: input.quote_id, price_usd: input.calculation.price_usd,
+      price_asin: input.price_anchor?.target_variant_asin, package_asin: input.package_asin,
+      basis: lightChangeBasis(input.cost_ledger), ...allowance }] : [];
+  });
+}
+
+export function rubricMeaning(item, anchor) {
+  if (item.id === 'feasible_light_differentiation' && anchor.score === 1) {
+    return 'An evidenced, affordable improvement meets an important buyer preference or addresses a recurring pain point.';
+  }
+  return anchor.meaning ?? anchor.evidence;
+}
+
+function scoreJudgment(item, input, ctx, profile, candidate, economics) {
   const physicalSampleItem = Object.hasOwn(R59_PHYSICAL_SAMPLE_LABELS, item.id);
   if (input?.anchor === null || input?.anchor === undefined) {
     const defaultReason = physicalSampleItem ? SAMPLE_PENDING_REASON_ZH : 'The rubric judgment is unavailable and needs evidence.';
@@ -265,20 +308,14 @@ function scoreJudgment(item, input, ctx, profile = null, candidate = null) {
     return missing(item, input.reason ?? SAMPLE_PENDING_REASON_ZH, input);
   }
   if ((profile?.revision ?? 0) >= 59 && item.id === 'feasible_light_differentiation') {
-    if (input?.reviews_inspected === false) {
+    if (input?.reviews_inspected === false && !input.light_change?.preference_ref) {
       return missing(item, 'feasible_light_differentiation cannot score when reviews_inspected is false.', input);
     }
-    const candTargetAsin = text(candidate?.screening?.reference_price_usd?.target_variant_asin)
-      ? candidate.screening.reference_price_usd.target_variant_asin.trim().toUpperCase()
-      : (text(candidate?.target_variant_asin) ? candidate.target_variant_asin.trim().toUpperCase() : null);
+    const { asin: candTargetAsin, sku: rawCandSku } = targetListing(candidate);
     const inputTargetAsin = text(input?.target_variant_asin) ? input.target_variant_asin.trim().toUpperCase() : null;
     if (candTargetAsin && inputTargetAsin && candTargetAsin !== inputTargetAsin) {
       return missing(item, 'feasible_light_differentiation target_variant_asin conflicts with candidate frozen target_variant_asin.', input);
     }
-    const rawCandSku = candidate?.screening?.reference_price_usd?.target_variant_sku ??
-      candidate?.target_variant_sku ??
-      candidate?.economics?.target_variant_sku ??
-      null;
     const candTargetSku = text(rawCandSku) ? rawCandSku.trim().toLowerCase() : null;
     const rawInputSku = input?.target_variant_sku ?? input?.target_sku ?? null;
     const inputTargetSku = text(rawInputSku) ? rawInputSku.trim().toLowerCase() : null;
@@ -310,10 +347,39 @@ function scoreJudgment(item, input, ctx, profile = null, candidate = null) {
   if (!input || !text(input.reason) || !hasEvidence(input.evidence, ctx) || input.supported === false || input.material_conflict === true) {
     return missing(item, input?.reason ?? 'A bounded judgment needs a reason and valid evidence references.', input);
   }
-  const anchor = item.mapping.anchors.find(entry => (entry.score ?? entry.points) === input.anchor);
+  const checks = input.remaining_checks;
+  const sampleRights = item.id === 'specific_design_rights' && input.anchor === SAMPLE_RIGHTS_ANCHOR.points &&
+    ['none', 'internal_structure_only'].includes(checks?.utility_claims) &&
+    ['none', 'neutral_packaging_only'].includes(checks.trademark) &&
+    (checks.utility_claims !== 'none' || checks.trademark !== 'none') &&
+    input.prescreen_completed === true && !input.registry_unavailable && !input.proven_conflict &&
+    Array.isArray(input.sample_confirmation) && input.sample_confirmation.some(text);
+  const advisory = item.id === 'specific_design_rights' && input.risk_level === 'high' &&
+    input.anchor === 0 && !input.proven_conflict && !input.hard_ban;
+  const anchor = sampleRights ? SAMPLE_RIGHTS_ANCHOR : advisory
+    ? { label: 'high_similarity_warning', evidence: '外观高度相似，需复核权利范围。初筛未确认侵权。' }
+    : item.mapping.anchors.find(entry => (entry.score ?? entry.points) === input.anchor);
   if (!anchor) return missing(item, 'Judgment does not name an adopted rubric anchor.', input);
   if (item.id === 'supported_opportunity' && input.anchor > 0 && !item.mapping.routes.includes(input.route)) {
     return missing(item, 'A supported opportunity needs one adopted strongest route.', input);
+  }
+  if (item.id === 'feasible_light_differentiation' && input.anchor > 0 && input.light_change) {
+    const change = input.light_change;
+    const options = lightChangeOptions(economics, change);
+    const refs = [change.cost_ref, change.preference_ref].filter(Boolean);
+    if (!change.cost_ref || !hasEvidence(refs, ctx) || !options.some(row => row.affordable != null)) {
+      return missing(item, input.reason + ' 需按当前套装、包装及费用核对报价和新增总成本。', input);
+    }
+    const fits = options.find(row => row.affordable);
+    if (!fits) return scored(item, 0, input, { reason: input.reason + ' 该报价下新增成本超过所有达标售价的可用余量。' });
+    const source = ctx.evidence.get(change.preference_ref)?.source;
+    if (input.anchor === 1 && !input.review_citations?.length &&
+        (change.preference_quote_id || (source && economics.scenarios.some(row => row.input?.quote_id === source)))) {
+      return missing(item, '工厂材料能证明可以供货。重要买家偏好仍缺独立市场依据。', input);
+    }
+    return scored(item, input.anchor, input, { anchor_meaning: rubricMeaning(item, anchor),
+      reason: input.reason + ' 按原款 $' + fits.price_usd + ' 情景，每套新增总成本估计 ¥' + change.extra_cost_cny +
+        '，在可用余量 ¥' + fits.max_extra_total_cny + ' 内。' });
   }
   return scored(item, input.anchor, input, {
     reason: input.reason, anchor_meaning: anchor.meaning ?? anchor.evidence, anchor_label: anchor.label ?? null,
@@ -356,8 +422,9 @@ function scoreMarket(item, market, ctx) {
   const productCount = [market?.product_count, market?.productCount, market?.totalProducts].find(number) ?? null;
   const fullSmallLeaf = market?.full_small_leaf === true ||
     (sampleProducts !== null && productCount !== null && productCount === sampleProducts);
-  if (hasExplicitSampleField && (sampleProducts === null || sampleProducts <= 0 || (sampleProducts < 100 && !fullSmallLeaf))) {
-    return missing(item, 'SellerSprite category market sample requires at least 100 sampled products or verified full-leaf coverage.', input);
+  const sampleSize = BUSINESS_THRESHOLDS.category_bsr_sample_count;
+  if (hasExplicitSampleField && (sampleProducts === null || sampleProducts <= 0 || (sampleProducts < sampleSize && !fullSmallLeaf))) {
+    return missing(item, `SellerSprite category market sample requires at least ${sampleSize} sampled products or verified full-leaf coverage.`, input);
   }
   const effectiveAgeMonths = market.newcomer_age_months ?? (market.archive_basis === 'sellersprite_latest_monthly_archive' ? 3 : null);
   const effectiveSalesWin = market.newcomer_sales_window ?? input?.window ?? (market.archive_basis === 'sellersprite_latest_monthly_archive' ? 'latest_monthly_archive' : null);
@@ -455,7 +522,6 @@ function bidSource(input, source, bids, ctx) {
 }
 
 function scoreBids(item, bids, ctx) {
-  const singleEntry = bids?.entries?.length === 1;
   const longTailTerms = Array.isArray(bids?.long_tail_opportunistic_terms)
     ? bids.long_tail_opportunistic_terms
       .filter(t => t && typeof t === 'object' && text(t.query))
@@ -483,9 +549,6 @@ function scoreBids(item, bids, ctx) {
     !Array.isArray(bids.entries) || (bids.entries.length === 0 && !(bids.entry_scope === 'zero_us_entry' && bids.unbid_after_all_tiers === true))) {
     return missing(item, bids?.reason ?? 'A supported main-entry set with US/exact/USD scope is required.', bids, r59ScopeMeta);
   }
-  if (bids.entries.length > BUSINESS_THRESHOLDS.cpc_tier1_max_core_entries) {
-    return missing(item, 'Revision 59 Tier 1 restricts main purchase entries to 1–3 core/mid-core queries; move peripheral long-tail queries to long_tail_opportunistic_terms.', bids, r59ScopeMeta);
-  }
   const queries = new Set();
   let duplicate = false;
   const entries = bids.entries.map(entry => {
@@ -497,7 +560,7 @@ function scoreBids(item, bids, ctx) {
       volume.value = null;
       volume.reason = 'Entry volume does not use the declared common period.';
     }
-    if (!singleEntry && entry?.volume?.value != null && !text(bids.volume_period)) {
+    if (bids.entries.length > 1 && entry?.volume?.value != null && !text(bids.volume_period)) {
       volume.value = null;
       volume.reason = 'Supplied monthly volumes need a declared common period.';
     }
@@ -539,23 +602,36 @@ function scoreBids(item, bids, ctx) {
       evidence: mergeRefs(bids.evidence, ...bids.entries.flatMap(entry => [entry?.volume?.evidence, entry?.sellersprite?.evidence, entry?.sif?.evidence])),
     });
   }
-  const totalVolume = entries.reduce((sum, entry) => sum + (entry.volume ?? 0), 0);
-  const validVolumes = entries.every(entry => entry.volume !== null) && number(totalVolume) && totalVolume > 0;
-  const allPoints = entries.every(entry => entry.combined_point !== null);
-  const absentVolumes = bids.entries.map(entry => (entry?.volume == null ||
-    (typeof entry.volume === 'object' && !Array.isArray(entry.volume) && entry.volume.value == null)) &&
-    entry?.volume?.supported !== false && entry?.volume?.material_conflict !== true);
-  const equalEntries = !singleEntry && !duplicate && allPoints && absentVolumes.some(Boolean) &&
-    entries.every((entry, index) => entry.volume !== null || absentVolumes[index]);
+  const gap = entries.filter(entry => entry.combined_point === null);
+  const coverage = bids.coverage;
+  const reviewed = new Set(coverage?.missing_queries?.map?.(normalizeQueryKey));
+  const partial = gap.length > 0 && gap.length < entries.length &&
+    coverage?.representative === true && text(coverage.reason) && hasEvidence(coverage.evidence, ctx) &&
+    reviewed.size === gap.length && gap.every(entry => reviewed.has(normalizeQueryKey(entry.query)) &&
+      bids.entries[entries.indexOf(entry)].all_tiers_exhausted === true);
+  // Preserve all missing quotes in the card. Normalize weights only over the supported subset.
+  const used = partial ? entries.filter(entry => entry.combined_point !== null) : entries;
+  const singleEntry = used.length === 1;
+  const totalVolume = used.reduce((sum, entry) => sum + (entry.volume ?? 0), 0);
+  const validVolumes = used.every(entry => entry.volume !== null) && number(totalVolume) && totalVolume > 0;
+  const allPoints = used.every(entry => entry.combined_point !== null);
+  const volumeMissing = entry => {
+    const raw = bids.entries[entries.indexOf(entry)].volume;
+    return (raw == null || (typeof raw === 'object' && !Array.isArray(raw) && raw.value == null)) &&
+      raw?.supported !== false && raw?.material_conflict !== true;
+  };
+  const equalEntries = !singleEntry && !duplicate && allPoints && used.some(volumeMissing) &&
+    used.every(entry => entry.volume !== null || volumeMissing(entry));
+  const average = value => singleEntry ? value(used[0]) : used.reduce((sum, entry) => sum +
+    (equalEntries ? 1 / used.length : entry.volume / totalVolume) * value(entry), 0);
   const rangeScenarios = Object.fromEntries(['sellersprite', 'sif'].map(source => {
-    if (duplicate || (!singleEntry && !validVolumes && !equalEntries) || entries.some(entry => !entry.sources[source].range)) return [source, null];
-    const range = singleEntry ? [...entries[0].sources[source].range]
-      : [0, 1].map(i => entries.reduce((sum, entry) => sum +
-        (equalEntries ? 1 / entries.length : entry.volume / totalVolume) * entry.sources[source].range[i], 0));
+    if (duplicate || (!singleEntry && !validVolumes && !equalEntries) || used.some(entry => !entry.sources[source].range)) return [source, null];
+    const range = [0, 1].map(i => average(entry => entry.sources[source].range[i]));
     return [source, { source, bid_range_usd: range,
       score_range: [numericScore(item, range[1]), numericScore(item, range[0])], interpretation: 'Source-labeled range scenario; not the main score or actual CPC.' }];
   }));
   const extra = { ...r59ScopeMeta, entries, range_scenarios: rangeScenarios, reference_bid_usd: null,
+    ...(partial && { partial_coverage: coverage }),
     aggregation_method: duplicate ? null : singleEntry ? 'single_main_entry' : equalEntries
       ? 'equal_main_entries' : !validVolumes ? null : 'monthly_search_weighted',
     ...(equalEntries ? { aggregation_reason: 'Monthly search volume is missing; every main entry has a usable exact point. Equal entry weights do not establish equal demand.' } : {}),
@@ -563,9 +639,7 @@ function scoreBids(item, bids, ctx) {
   if (duplicate) return missing(item, 'Main-entry queries must be nonempty and deduplicated before scoring.', bids, extra);
   if (!allPoints) return missing(item, 'A required main-entry native exact point is missing from both usable sources.', bids, extra);
   if (!singleEntry && !validVolumes && !equalEntries) return missing(item, 'Supplied monthly volumes need valid compatible evidence and a positive total; equal weighting only resolves missing volume.', bids, extra);
-  const reference = singleEntry ? entries[0].combined_point
-    : entries.reduce((sum, entry) => sum +
-      (equalEntries ? 1 / entries.length : entry.volume / totalVolume) * entry.combined_point, 0);
+  const reference = average(entry => entry.combined_point);
   if (!number(reference)) return missing(item, 'The weighted bid reference is not finite.', bids, extra);
   return scored(item, numericScore(item, reference), bids, { ...extra, reference_bid_usd: reference });
 }
@@ -590,25 +664,19 @@ function collectNestedObjects(root, maxDepth = 6) {
   return out;
 }
 
-function hasNon30DayWindowParam(roots) {
-  for (const root of roots) {
-    for (const bag of collectNestedObjects(root)) {
-      for (const key of ['timePieceValue', 'time_piece_value']) {
-        const tpv = bag[key];
-        if (tpv !== undefined && tpv !== null && String(tpv).trim() !== '30') return `${key}="${tpv}"`;
-      }
-      for (const key of ['timePieceType', 'time_piece_type']) {
-        const tpt = bag[key];
-        if (tpt !== undefined && tpt !== null && String(tpt).trim() !== 'latelyDay') return `${key}="${tpt}"`;
-      }
-      for (const key of ['lastDays', 'last_days']) {
-        const ld = bag[key];
-        if (ld !== undefined && ld !== null && Number(ld) !== 30) return `${key}=${ld}`;
-      }
-      for (const key of ['window_days', 'windowDays']) {
-        const wd = bag[key];
-        if (wd !== undefined && wd !== null && Number(wd) !== 30) return `${key}=${wd}`;
-      }
+function non30DayWindowParam(bags) {
+  for (const bag of bags) {
+    for (const key of ['timePieceValue', 'time_piece_value']) {
+      const tpv = bag[key];
+      if (tpv !== undefined && tpv !== null && String(tpv).trim() !== '30') return `${key}="${tpv}"`;
+    }
+    for (const key of ['timePieceType', 'time_piece_type']) {
+      const tpt = bag[key];
+      if (tpt !== undefined && tpt !== null && String(tpt).trim() !== 'latelyDay') return `${key}="${tpt}"`;
+    }
+    for (const key of ['lastDays', 'last_days', 'window_days', 'windowDays']) {
+      const days = bag[key];
+      if (days !== undefined && days !== null && Number(days) !== 30) return `${key}=${days}`;
     }
   }
   return null;
@@ -660,6 +728,7 @@ function findMissingSif30DayParam(input, citedEv) {
 
 function scoreNatural(member, ctx, profile, cohortPeriod = null, cohortGrain = null) {
   const input = member.natural;
+  if (cohortGrain === 'family_representative' && member.units_30d?.observed_grain === 'family') cohortGrain = 'family';
   const validSubjects = [member.family_id, member.asin, member.parent_asin, member.representative_asin].filter(text).map(s => s.trim());
   const subjectOk = !input?.subject || (text(input.subject) && validSubjects.includes(input.subject.trim()));
   if (input?.scope !== 'overall' || !text(input.period) || !hasEvidence(input.relevant_entries_evidence, ctx) ||
@@ -681,7 +750,10 @@ function scoreNatural(member, ctx, profile, cohortPeriod = null, cohortGrain = n
       return { score: null, reason: 'Natural visibility exposure share must be sourced from SIF, not SellerSprite alone.', input };
     }
     const citedEv = (Array.isArray(input.evidence) ? input.evidence : []).map(id => ctx.evidence.get(id)).filter(Boolean);
-    const badWin = hasNon30DayWindowParam([input, ...citedEv]) ?? findMissingSif30DayParam(input, citedEv);
+    const inputObjs = collectNestedObjects(input);
+    const citedObjs = citedEv.flatMap(e => collectNestedObjects(e));
+    const nestedBags = inputObjs.concat(citedObjs);
+    const badWin = non30DayWindowParam(nestedBags) ?? findMissingSif30DayParam(input, citedEv);
     if (badWin) {
       return { score: null, reason: `SIF natural visibility request must use an explicit 30-day window, not ${badWin}.`, input };
     }
@@ -690,19 +762,16 @@ function scoreNatural(member, ctx, profile, cohortPeriod = null, cohortGrain = n
     const extractKeys = (objs, keys) => objs
       .flatMap(b => keys.map(k => b[k]))
       .filter(v => typeof v === 'string' && v.trim().length > 0);
-    const inputObjs = collectNestedObjects(input);
-    const citedObjs = citedEv.flatMap(e => collectNestedObjects(e));
-    const inputStructured = extractKeys(inputObjs, STRUCTURED_TOOL_KEYS);
-    const inputDescriptive = extractKeys(inputObjs, DESCRIPTIVE_TOOL_KEYS);
-    const citedStructured = extractKeys(citedObjs, STRUCTURED_TOOL_KEYS);
-    const citedDescriptive = extractKeys(citedObjs, DESCRIPTIVE_TOOL_KEYS);
     // Structured tool/endpoint fields take strict precedence over free-text scope/source descriptions.
-    const inputToolTexts = inputStructured.length > 0 ? inputStructured : inputDescriptive;
-    const citedToolTexts = citedStructured.length > 0 ? citedStructured : citedDescriptive;
-    if (inputToolTexts.some(s => kwDistRe.test(s)) && !inputToolTexts.some(s => overviewRe.test(s))) {
+    const onlyKeywordCounts = objects => {
+      const structured = extractKeys(objects, STRUCTURED_TOOL_KEYS);
+      const tools = structured.length ? structured : extractKeys(objects, DESCRIPTIVE_TOOL_KEYS);
+      return tools.some(s => kwDistRe.test(s)) && !tools.some(s => overviewRe.test(s));
+    };
+    if (onlyKeywordCounts(inputObjs)) {
       return { score: null, reason: 'Natural visibility 1-point item requires SIF traffic-overview exposure share, not keyword-count distribution alone.', input };
     }
-    if (citedToolTexts.some(s => kwDistRe.test(s)) && !citedToolTexts.some(s => overviewRe.test(s))) {
+    if (onlyKeywordCounts(citedObjs)) {
       return { score: null, reason: 'Cited SIF evidence records keyword-count distribution without traffic-overview exposure share.', input };
     }
     const hasExplicitSifEv = citedEv.some(e => /\bsif\b/i.test(`${e.provider ?? ''} ${e.source ?? ''}`));
@@ -717,7 +786,6 @@ function scoreNatural(member, ctx, profile, cohortPeriod = null, cohortGrain = n
     const viewGrain = typeof (input.view_grain ?? input.grain ?? input.view) === 'string'
       ? (input.view_grain ?? input.grain ?? input.view).trim().toLowerCase()
       : null;
-    const nestedBags = collectNestedObjects(input).concat(citedEv.flatMap(e => collectNestedObjects(e)));
     if (cohortGrain === 'parent_units' || cohortGrain === 'family') {
       if (nestedBags.some(b => b.isListingSearch === false || b.listingSearch === false) ||
         (viewGrain && ['child', 'child_asin', 'variant', 'single_asin', 'asin'].includes(viewGrain))) {
@@ -737,6 +805,9 @@ function scoreNatural(member, ctx, profile, cohortPeriod = null, cohortGrain = n
   return {
     score: reading.value === null ? null : Math.min(reading.value / profile.measurement.newcomer_natural_visibility_example_score.full_points_at, 1),
     reason: reading.reason, input, keyword_counts: counts,
+    lookup_exhausted: input.lookup_exhausted === true && input.value == null && hasEvidence(input.evidence, ctx) &&
+      input.provider === 'sif' && input.tool === 'ops_get_listing_traffic_overview' &&
+      input.subject === member.asin && input.request?.isListingSearch === ['family', 'parent_units'].includes(cohortGrain),
     source_label: Object.values(counts.sellersprite).some(value => value !== null) ? 'sif_with_sellersprite_corroboration' : 'sif_only',
   };
 }
@@ -791,104 +862,61 @@ function evalExampleRat(ratingsVal, unitsVal, tEffRat, profile) {
   return { actualRat, ratioRat, ceilingRat, eRat };
 }
 
-/**
- * Exact BigInt rational greedy optimizer for Revision 58 Q31 4-point objective:
- * F(S) = (sum_{x in S} e_x) / max(|S|, 2), with mandatory full-month set M_full
- * and optional positive-score ramp-up set M_ramp. Strictly improving additions only
- * (ties stop at the shortest prefix).
- */
-export function evalGreedyFRat(fullMonthItems, rampUpItems) {
-  const selected = [...fullMonthItems];
-  let sum = fullMonthItems.reduce((acc, item) => ratAdd(acc, item.e_rat), rat(0n, 1n));
-  let count = fullMonthItems.length;
-  const fOf = (sRat, cnt) => cnt === 0 ? rat(0n, 1n) : ratDiv(sRat, rat(BigInt(Math.max(cnt, 2)), 1n));
-  const sortedRamp = [...rampUpItems]
-    .filter(item => item.e_rat && item.e_rat.n > 0n)
-    .sort((a, b) => ratCmp(b.e_rat, a.e_rat) || compareIdentityTrimmed(a, b) || compareIdentity(a, b));
-  const rejected = [];
-  let stopped = false;
-  for (const u of sortedRamp) {
-    if (stopped) { rejected.push(u); continue; }
-    const curF = fOf(sum, count);
-    const nextSum = ratAdd(sum, u.e_rat);
-    const nextCount = count + 1;
-    const nextF = fOf(nextSum, nextCount);
-    if (ratCmp(nextF, curF) > 0) {
-      selected.push(u);
-      sum = nextSum;
-      count = nextCount;
-    } else {
-      stopped = true;
-      rejected.push(u);
+const compareNewcomerScore = (a, b) =>
+  ratCmp(b.e_rat, a.e_rat) || compareIdentityTrimmed(a, b) || compareIdentity(a, b);
+
+// Q31 divides the total by at least two. The first two positive entries always
+// help. Thereafter the next score must exceed the current average. In descending
+// order, once that fails no later prefix can improve it. Ties keep the shorter set.
+function newcomerPrefixes(descending) {
+  const sums = [rat(0n, 1n)];
+  for (const score of descending) sums.push(ratAdd(sums.at(-1), score));
+  return (requiredSum, requiredCount) => {
+    let low = Math.min(descending.length, Math.max(0, 2 - requiredCount));
+    let high = descending.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      const next = ratMul(descending[mid], rat(BigInt(requiredCount + mid), 1n));
+      if (ratCmp(next, ratAdd(requiredSum, sums[mid])) > 0) low = mid + 1;
+      else high = mid;
     }
-  }
-  return {
-    selected,
-    rejected_ramp_up: rejected,
-    f_rat: fOf(sum, count),
-    denominator: count === 0 ? 0 : Math.max(count, 2),
+    const count = requiredCount + low;
+    const denominator = count ? Math.max(count, 2) : 0;
+    const score = denominator ? ratDiv(ratAdd(requiredSum, sums[low]), rat(BigInt(denominator), 1n)) : sums[0];
+    return { take: low, score, denominator };
   };
 }
 
-/**
- * Closed-form O(N log N) exact BigInt rational bounds [low_min, low_max] for the 4-point
- * Q31 objective across all 2^|U| possible normal-start/excluded worlds for unsampled candidates.
- */
+export function evalGreedyFRat(fullMonthItems, rampUpItems) {
+  const sorted = rampUpItems.filter(item => item.e_rat?.n > 0n).sort(compareNewcomerScore);
+  const sum = fullMonthItems.reduce((total, item) => ratAdd(total, item.e_rat), rat(0n, 1n));
+  const choose = newcomerPrefixes(sorted.map(item => item.e_rat));
+  const { take, score, denominator } = choose(sum, fullMonthItems.length);
+  return {
+    selected: [...fullMonthItems, ...sorted.slice(0, take)],
+    rejected_ramp_up: sorted.slice(take),
+    f_rat: score,
+    denominator,
+  };
+}
+
 export function computeStratifiedBoundsRat(vFullRats, vRampRats, uFullRats, uRampRats) {
-  const zero = rat(0n, 1n);
-  const fOf = (sRat, cnt) => cnt === 0 ? zero : ratDiv(sRat, rat(BigInt(Math.max(cnt, 2)), 1n));
+  const optional = values => newcomerPrefixes(values.filter(r => r.n > 0n).sort((a, b) => ratCmp(b, a)));
+  const best = optional([...vRampRats, ...uFullRats, ...uRampRats]);
+  const known = optional(vRampRats);
+  let sum = vFullRats.reduce((total, score) => ratAdd(total, score), rat(0n, 1n));
+  let count = vFullRats.length;
+  const maximum = best(sum, count).score;
 
-  // Upper bound low_max: every unsampled item (full-month or ramp-up) is optional.
-  const maxOptional = [...vRampRats, ...uFullRats, ...uRampRats]
-    .filter(r => r.n > 0n)
-    .sort((a, b) => ratCmp(b, a));
-  let maxSum = vFullRats.reduce((acc, r) => ratAdd(acc, r), zero);
-  let maxCnt = vFullRats.length;
-  for (const r of maxOptional) {
-    const curF = fOf(maxSum, maxCnt);
-    const nextF = fOf(ratAdd(maxSum, r), maxCnt + 1);
-    if (ratCmp(nextF, curF) > 0) {
-      maxSum = ratAdd(maxSum, r);
-      maxCnt += 1;
-    } else break;
+  // Unknown ramp-ups cannot reduce the optimum. Of all ways to include k
+  // unknown full months, the k smallest give the lowest score for every prefix.
+  let minimum = known(sum, count).score;
+  for (const required of uFullRats.toSorted(ratCmp)) {
+    sum = ratAdd(sum, required);
+    count += 1;
+    minimum = ratMin(minimum, known(sum, count).score);
   }
-  const lowMax = fOf(maxSum, maxCnt);
-
-  // Lower bound low_min: unsampled <30d excluded; for each r in 0..|U_full|, take r smallest
-  // U_full items and binary-search optimal prefix of V_ramp in O(log |V_ramp|).
-  const vRampDesc = [...vRampRats].filter(r => r.n > 0n).sort((a, b) => ratCmp(b, a));
-  const m = vRampDesc.length;
-  const pPref = [zero];
-  for (let i = 0; i < m; i++) pPref.push(ratAdd(pPref[i], vRampDesc[i]));
-
-  const uFullAsc = [...uFullRats].sort(ratCmp);
-  const k = uFullAsc.length;
-  const qPref = [zero];
-  for (let i = 0; i < k; i++) qPref.push(ratAdd(qPref[i], uFullAsc[i]));
-
-  const baseSum = vFullRats.reduce((acc, r) => ratAdd(acc, r), zero);
-  const baseCnt = vFullRats.length;
-
-  let lowMin = null;
-  for (let r = 0; r <= k; r++) {
-    const sR = ratAdd(baseSum, qPref[r]);
-    const cR = baseCnt + r;
-    const pLo = Math.min(m, Math.max(0, 2 - cR));
-    let lo = pLo, hi = m;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      const lhs = ratMul(vRampDesc[mid], rat(BigInt(cR + mid), 1n));
-      const rhs = ratAdd(sR, pPref[mid]);
-      if (ratCmp(lhs, rhs) > 0) lo = mid + 1;
-      else hi = mid;
-    }
-    const totalSum = ratAdd(sR, pPref[lo]);
-    const totalCnt = cR + lo;
-    const fVal = fOf(totalSum, totalCnt);
-    if (lowMin === null || ratCmp(fVal, lowMin) < 0) lowMin = fVal;
-  }
-
-  return [lowMin ?? zero, lowMax];
+  return [minimum, maximum];
 }
 
 /**
@@ -1051,12 +1079,11 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
   const validObservationBases = new Set(['current_latest_30_days', 'sellersprite_near_30_days', 'NEAR_30_DAYS']);
   const vertical = cohort?.scope === 'matched_spec_search_peers';
   const validCohortScopes = new Set(['matched_spec_search_peers', 'current_relevant_bsr_top100', 'sellersprite_near_30_days', 'sellersprite_near_30_days_leaf']);
-  const validRefScopes = new Set([
+  const validRefScopes = vertical ? new Set(['matched_spec_search_all_ages']) : new Set([
     'current_relevant_bsr_top100_all_ages',
     'current_relevant_bsr_top100_mature_only',
     'sellersprite_near_30_days_all_ages',
     'sellersprite_near_30_days_mature_only',
-    ...(vertical ? ['category_report_all_ages', 'matched_spec_search_all_ages'] : []),
   ]);
 
   if (!cohort || cohort.reference_supported !== true || !validObservationBases.has(cohort.observation_basis) ||
@@ -1076,7 +1103,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     cohort.bsr_verification_mode === 'sellersprite_near_30_days'
   );
   const near30DaysDisclosure = isNear30DaysMode
-    ? 'Q31 采用卖家精灵每日滚动 NEAR_30_DAYS 口径（免切前台实时叶节点 BSR Top 100）'
+    ? `Q31 采用卖家精灵每日滚动 NEAR_30_DAYS 口径（免切前台实时叶节点 BSR Top ${BUSINESS_THRESHOLDS.category_bsr_sample_count}）`
     : null;
   if (isNear30DaysMode) {
     diagnostics.rolling_source_mode = 'sellersprite_near_30_days';
@@ -1137,6 +1164,14 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     if (ev.is_multi_variant_parent_sum === true || ev.single_variant_verified === false) return true;
     return false;
   });
+  const wrongUnitsWindow = units => {
+    if (!units || typeof units !== 'object') return false;
+    const evidence = (Array.isArray(units.evidence) ? units.evidence : []).map(id => ctx.evidence.get(id)).filter(Boolean);
+    return (units.period !== undefined && units.period !== cohort.period) ||
+      (text(units.grain) && units.grain !== cohort.grain) ||
+      (allowChildUnitsRange && (units.grain !== 'target_child_units' || hasParentSalesEvidenceSignal(evidence))) ||
+      [units, ...evidence].some(root => non30DayWindowParam(collectNestedObjects(root)));
+  };
 
   let invalidReference = false;
   const classified = [];
@@ -1149,21 +1184,14 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     const launchCal = toUsSiteCalendarDate(member?.launch_date);
     const ratingsReading = readNumber(member?.ratings, 'count', ctx, { integer: true });
     const unitsReading = readUnitsObservation(member?.units_30d);
-    const unitsEv = (Array.isArray(member?.units_30d?.evidence) ? member.units_30d.evidence : []).map(id => ctx.evidence.get(id)).filter(Boolean);
-    const badUnitsWindow = Boolean(
-      (member?.units_30d && typeof member.units_30d === 'object' && (
-        (member.units_30d.period !== undefined && member.units_30d.period !== cohort.period) ||
-        (text(member.units_30d.grain) && member.units_30d.grain !== cohort.grain) ||
-        (cohort.grain === 'target_child_units' && (member.units_30d.grain !== 'target_child_units' || hasParentSalesEvidenceSignal(unitsEv))) ||
-        hasNon30DayWindowParam([member.units_30d, ...unitsEv])
-      ))
-    );
+    const badUnitsWindow = wrongUnitsWindow(member?.units_30d);
     const nodeMatchesOrOmittedNear30 = isNear30DaysMode
       ? (member?.current_bsr_node === undefined || member?.current_bsr_node === null || member.current_bsr_node === cohort.relevant_bsr_node)
       : (member?.current_bsr_node === cohort.relevant_bsr_node);
     const rankMatchesOrOptionalNear30 = isNear30DaysMode
       ? (member?.current_bsr_rank === undefined || member?.current_bsr_rank === null || (Number.isInteger(member.current_bsr_rank) && member.current_bsr_rank >= 1))
-      : (Number.isInteger(member?.current_bsr_rank) && member.current_bsr_rank >= 1 && member.current_bsr_rank <= 100);
+      : (Number.isInteger(member?.current_bsr_rank) && member.current_bsr_rank >= 1 &&
+        member.current_bsr_rank <= BUSINESS_THRESHOLDS.category_bsr_sample_count);
     const inBsrWindow = Boolean(
       text(member?.family_id) &&
       text(member?.asin) &&
@@ -1260,36 +1288,26 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       });
     };
 
-    const pushClassified = (kind, poolEligible) => {
-      classified.push({
-        record,
-        kind,
-        poolEligible,
-        ratingsVal: ratingsReading.value,
-        unitsVal: unitsReading.value,
-        unitsLo: unitsReading.lo,
-        unitsHi: unitsReading.hi,
-        unitsExactZero: unitsReading.exactZero,
-        unitsKey: unitsReading.key,
-      });
-    };
+    const pushClassified = kind => classified.push({
+      record, kind, inBsrWindow, ratings: ratingsReading, units: unitsReading,
+    });
 
     // Evaluate buyer-task comparability BEFORE old-review / sampling exclusions so pending/different-task rows never enter the stratification pool.
     if (member?.comparability_verdict !== undefined && !R58_VALID_COMPARABILITY.has(member.comparability_verdict)) {
       record.effective_status = 'pending';
       record.reason = text(member.reason) ? member.reason : 'Buyer-task comparability verdict must be comparable (or same_task) or excluded_different_task; unknown/pending remains blocking.';
-      pushClassified('pending', false);
+      pushClassified('pending');
       continue;
     }
 
     if (member?.comparability_verdict === 'excluded_different_task') {
       if (text(member.reason) && hasEvidence(member.evidence, ctx)) {
         record.effective_status = 'excluded';
-        pushClassified('task_excluded', false);
+        pushClassified('task_excluded');
       } else {
         record.effective_status = 'pending';
         record.reason = 'Task-comparability exclusion requires a reason and valid evidence references.';
-        pushClassified('pending', false);
+        pushClassified('pending');
       }
       continue;
     }
@@ -1301,10 +1319,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
         record.reason = hasPrelaunchReviews
           ? (text(member.reason) ? member.reason : 'Supported old reviews predate the purported recent launch; excluded from the normal-start reference.')
           : '已有异常操纵评论证据，已排除这条起步样本。';
-        const relevantForStrat = inBsrWindow && !(record.age_days < 30 && unitsReading.exactZero);
-        const missingStatsRaw = ratingsReading.value === null || unitsReading.value === null;
-        const poolEligible = relevantForStrat && !missingStatsRaw;
-        pushClassified('old_review_excluded', poolEligible);
+        pushClassified('old_review_excluded');
       } else {
         record.effective_status = 'pending';
         record.reason = !R58_COMPARABLE_VERDICTS.has(member.comparability_verdict)
@@ -1312,7 +1327,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
           : badUnitsWindow
             ? 'Newcomer units_30d observation must cover the aligned 30-day cohort window.'
             : 'The asserted review conflict lacks valid evidence references.';
-        pushClassified('pending', false);
+        pushClassified('pending');
       }
       continue;
     }
@@ -1326,14 +1341,9 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
           : badUnitsWindow
             ? 'Newcomer units_30d observation must cover the aligned 30-day cohort window.'
             : 'An excluded newcomer record requires a reason and valid evidence references.';
-        pushClassified('pending', false);
+        pushClassified('pending');
       } else {
-        const relevantForStrat = member.sampling_excluded === true && inBsrWindow &&
-          R58_COMPARABLE_VERDICTS.has(member.comparability_verdict) &&
-          !(record.age_days < 30 && unitsReading.exactZero);
-        const missingStatsRaw = ratingsReading.value === null || unitsReading.value === null;
-        const poolEligible = relevantForStrat && !missingStatsRaw;
-        pushClassified(member.sampling_excluded === true ? 'sampling_excluded' : 'other_excluded', poolEligible);
+        pushClassified(member.sampling_excluded === true ? 'sampling_excluded' : 'other_excluded');
       }
       continue;
     }
@@ -1341,20 +1351,20 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     if (badUnitsWindow) {
       record.effective_status = 'pending';
       record.reason = 'Newcomer units_30d observation must cover the aligned 30-day cohort window.';
-      pushClassified('pending', false);
+      pushClassified('pending');
       continue;
     }
 
     if (!['qualified', 'unsampled_stratified', 'ramp_up_zero_sales'].includes(record.effective_status)) {
       record.effective_status = 'pending';
-      pushClassified('pending', false);
+      pushClassified('pending');
       continue;
     }
 
     if (!R58_COMPARABLE_VERDICTS.has(member?.comparability_verdict)) {
       record.effective_status = 'pending';
       record.reason = 'Revision 58 requires an explicit buyer-task comparability_verdict ("comparable" or "same_task") on every active newcomer record.';
-      pushClassified('pending', false);
+      pushClassified('pending');
       continue;
     }
 
@@ -1363,14 +1373,14 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       invalidReference = true;
       record.effective_status = 'pending';
       record.reason = 'A newcomer record needs frozen family/listing identity and valid evidence references.';
-      pushClassified('pending', false);
+      pushClassified('pending');
       continue;
     }
 
     if (!inBsrWindow) {
       record.effective_status = 'pending';
       record.reason = 'A current-category newcomer needs a valid US-site launch date within 90 calendar days (not in the future).';
-      pushClassified('pending', false);
+      pushClassified('pending');
       continue;
     }
 
@@ -1378,31 +1388,22 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       if (record.age_days >= 30 || !unitsReading.exactZero) {
         record.effective_status = 'pending';
         record.reason = 'Only verified <30-day zero-sales listings may be pre-excluded as ramp_up_zero_sales.';
-        pushClassified('pending', false);
+        pushClassified('pending');
         continue;
       }
-    } else if (record.effective_status === 'unsampled_stratified') {
-      if (ratingsReading.value === null || unitsReading.value === null) {
-        record.effective_status = 'pending';
-        record.reason = 'unsampled_stratified requires reliable ratings and units_30d inputs; missing inputs remain blocking.';
-        pushClassified('pending', false);
-        continue;
-      }
-      if (record.age_days < 30 && unitsReading.exactZero) {
-        record.effective_status = 'ramp_up_zero_sales';
-      }
-    } else if (record.effective_status === 'qualified') {
-      if (record.age_days < 30 && unitsReading.exactZero) {
-        record.effective_status = 'ramp_up_zero_sales';
-      }
+    } else if (record.effective_status === 'unsampled_stratified' && (ratingsReading.value === null || unitsReading.value === null)) {
+      record.effective_status = 'pending';
+      record.reason = 'unsampled_stratified requires reliable ratings and units_30d inputs; missing inputs remain blocking.';
+      pushClassified('pending');
+      continue;
+    } else if (record.age_days < 30 && unitsReading.exactZero) {
+      record.effective_status = 'ramp_up_zero_sales';
     }
 
     // Record Keepa review anomalies strictly after comparability, age (<=90d), exclusion, and active-status checks pass.
     recordKeepaReviewAnomaly();
 
-    const activePoolEligible = record.effective_status !== 'ramp_up_zero_sales' &&
-      !(record.age_days < 30 && unitsReading.exactZero);
-    pushClassified('active', activePoolEligible);
+    pushClassified('active');
   }
 
   // Transitive family/ASIN/parent_asin/representative_asin/shared_launch grouping across ALL members so duplicates never inflate counts or distort pools.
@@ -1415,36 +1416,40 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     if (text(row?.shared_launch_id)) tokens.add(`launch:${row.shared_launch_id.trim()}`);
     return tokens;
   };
-  const hasIdentity = entry => identityTokensOf(entry.record).size > 0;
-  const overlaps = (a, b) => {
-    const ta = identityTokensOf(a.record);
-    for (const tok of identityTokensOf(b.record)) if (ta.has(tok)) return true;
-    return false;
+  const memberTokenToGroup = new Map();
+  const matchingGroups = tokens => {
+    const matches = new Set();
+    for (const token of tokens) {
+      if (memberTokenToGroup.has(token)) matches.add(memberTokenToGroup.get(token));
+    }
+    return [...matches];
   };
 
-  const allGroups = [];
-  for (const entry of classified) {
-    if (!hasIdentity(entry)) {
-      allGroups.push([entry]);
-      continue;
+  const allGroups = new Map();
+  for (const [index, entry] of classified.entries()) {
+    entry.tokens = identityTokensOf(entry.record);
+    // A bridge joins the earliest group first. Preserve input order for tied representatives and diagnostics.
+    const [first = index, ...merged] = matchingGroups(entry.tokens).sort((a, b) => a - b);
+    const group = allGroups.get(first) ?? [];
+    const attach = member => {
+      member.groupId = first;
+      group.push(member);
+      for (const token of member.tokens) memberTokenToGroup.set(token, first);
+    };
+    attach(entry);
+    for (const id of merged) {
+      for (const member of allGroups.get(id)) attach(member);
+      allGroups.delete(id);
     }
-    const matches = allGroups.filter(group => group.some(existing => overlaps(existing, entry)));
-    if (matches.length === 0) allGroups.push([entry]);
-    else {
-      const target = matches[0];
-      target.push(entry);
-      for (const merged of matches.slice(1)) {
-        target.push(...merged);
-        allGroups.splice(allGroups.indexOf(merged), 1);
-      }
-    }
+    allGroups.set(first, group);
   }
 
   const statusRank = s => s === 'qualified' ? 0 : s === 'unsampled_stratified' ? 1 : 2;
-  const uniqueActive = [];
+  const qualifiedActive = [];
+  const unsampledActive = [];
   const samplingExcludedPool = [];
 
-  for (const group of allGroups) {
+  for (const group of allGroups.values()) {
     if (group.some(e => e.kind === 'pending')) continue;
 
     // If task_excluded or other_excluded coexists with active or old_review_excluded for the same identity, block Q31 regardless of row order!
@@ -1459,8 +1464,8 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       continue;
     }
 
-    if (group.some(e => e.kind === 'old_review_excluded' || e.kind === 'sampling_excluded')) {
-      const exclMembers = group.filter(e => e.kind === 'old_review_excluded' || e.kind === 'sampling_excluded');
+    const exclMembers = group.filter(e => e.kind === 'old_review_excluded' || e.kind === 'sampling_excluded');
+    if (exclMembers.length) {
       exclMembers.sort((a, b) => compareIdentityTrimmed(a.record, b.record) || compareIdentity(a.record, b.record));
       const canonical = exclMembers[0];
       // Propagate old-review/sampling exclusion across the entire duplicate family/ASIN/shared-launch group.
@@ -1474,29 +1479,17 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
           entry.record.duplicate_of = { family_id: canonical.record.family_id, asin: canonical.record.asin };
         }
       }
-      // Check observation consistency across ALL members in the duplicate excluded group (not just poolEligible ones)
-      // so a <30d zero-sales old-review row duplicated with a 35-sale unmarked row never silently inflates the pool.
-      const obsRatings = [...new Set(group.map(e => e.ratingsVal).filter(v => v !== null))];
-      const obsUnits = [...new Set(group.map(e => e.unitsKey).filter(Boolean))];
-      const obsDates = [...new Set(group.map(e => e.record.launch_calendar_date).filter(Boolean))];
-      if (obsRatings.length > 1 || obsUnits.length > 1 || obsDates.length > 1) {
+      // Include excluded zero-sales rows when checking for conflicting observations across a family.
+      const obsRatings = new Set(group.map(e => e.ratings.value).filter(v => v !== null));
+      const obsUnits = new Set(group.map(e => e.units.key).filter(Boolean));
+      const obsDates = new Set(group.map(e => e.record.launch_calendar_date).filter(Boolean));
+      if (obsRatings.size > 1 || obsUnits.size > 1 || obsDates.size > 1) {
         invalidReference = true;
         canonical.record.reason = 'Duplicated excluded family/ASIN records have incompatible observations or launch dates.';
       } else {
-        const eligibleExcl = exclMembers
-          .filter(e => e.poolEligible && !(e.record.age_days < 30 && e.unitsExactZero))
-          .sort((a, b) => compareIdentityTrimmed(a.record, b.record) || compareIdentity(a.record, b.record));
-        if (eligibleExcl.length > 0) {
-          const rep = eligibleExcl[0];
-          samplingExcludedPool.push({
-            record: rep.record,
-            ratings: rep.ratingsVal,
-            units: rep.unitsLo,
-            unitsLo: rep.unitsLo,
-            unitsHi: rep.unitsHi,
-            age_days: rep.record.age_days,
-          });
-        }
+        const rep = exclMembers.find(e => e.inBsrWindow && e.ratings.value !== null && e.units.value !== null &&
+          !(e.record.age_days < 30 && e.units.exactZero));
+        if (rep) samplingExcludedPool.push(rep);
       }
       continue;
     }
@@ -1508,24 +1501,29 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       compareIdentityTrimmed(a.record, b.record) ||
       compareIdentity(a.record, b.record));
     const canonical = group[0];
-    const canonNat = canonical.record.effective_status === 'qualified'
-      ? scoreNatural(canonical.record, ctx, profile, cohort.period, cohort.grain)
-      : null;
-    uniqueActive.push(canonical.record);
+    if (canonical.record.effective_status === 'qualified') {
+      canonical.natural = scoreNatural(canonical.record, ctx, profile, cohort.period, cohort.grain);
+      qualifiedActive.push(canonical);
+    } else if (canonical.record.effective_status === 'unsampled_stratified') {
+      unsampledActive.push(canonical);
+    } else {
+      const { family_id, asin, age_days } = canonical.record;
+      diagnostics.ramp_up_zero_sales.push({ family_id, asin, age_days });
+    }
     for (const dup of group.slice(1)) {
       dup.record.effective_status = 'duplicate';
       dup.record.duplicate_of = { family_id: canonical.record.family_id, asin: canonical.record.asin };
       let natConflict = false;
-      if (canonNat !== null && (dup.record.status === 'qualified' || dup.record.natural !== undefined)) {
+      if (canonical.natural && (dup.record.status === 'qualified' || dup.record.natural !== undefined)) {
         const dupNat = scoreNatural(dup.record, ctx, profile, cohort.period, cohort.grain);
-        const s1 = canonNat.score, s2 = dupNat.score;
+        const s1 = canonical.natural.score, s2 = dupNat.score;
         const scoreDiffers = (s1 === null) !== (s2 === null) || (s1 !== null && Math.abs(s1 - s2) > 1e-9);
         const metaDiffers = (canonical.record.natural?.period ?? null) !== (dup.record.natural?.period ?? null) ||
           (canonical.record.natural?.window_days ?? null) !== (dup.record.natural?.window_days ?? null) ||
           (canonical.record.natural?.scope ?? null) !== (dup.record.natural?.scope ?? null);
         if (scoreDiffers || metaDiffers) natConflict = true;
       }
-      if (dup.ratingsVal !== canonical.ratingsVal || dup.unitsKey !== canonical.unitsKey ||
+      if (dup.ratings.value !== canonical.ratings.value || dup.units.key !== canonical.units.key ||
         dup.record.launch_calendar_date !== canonical.record.launch_calendar_date || natConflict) {
         invalidReference = true;
         dup.record.reason = 'Duplicated family/shared-launch records have incompatible observations, launch dates, or natural exposure records.';
@@ -1533,104 +1531,70 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     }
   }
 
-  const rampUpZeroSales = uniqueActive.filter(r => r.effective_status === 'ramp_up_zero_sales');
-  const qualifiedActive = uniqueActive.filter(r => r.effective_status === 'qualified');
-  const unsampledActive = uniqueActive.filter(r => r.effective_status === 'unsampled_stratified');
-  const unresolvedMembers = diagnostics.members.filter(r =>
-    !['qualified', 'unsampled_stratified', 'ramp_up_zero_sales', 'duplicate', 'excluded'].includes(r.effective_status));
-
   diagnostics.observed_count = cohort.members.length;
   diagnostics.qualified_deduplicated_count = qualifiedActive.length;
-  diagnostics.ramp_up_zero_sales = rampUpZeroSales.map(r => ({ family_id: r.family_id, asin: r.asin, age_days: r.age_days }));
-
-  if (invalidReference || unresolvedMembers.length > 0) {
+  if (invalidReference || diagnostics.members.some(r =>
+    !['qualified', 'unsampled_stratified', 'ramp_up_zero_sales', 'duplicate', 'excluded'].includes(r.effective_status))) {
     return pending('Unresolved or invalid newcomer observations remain pending and block Q31 scoring.');
   }
 
-  // Build transitive family-equivalence map across members[] so reference rows aliasing two merged child records are caught too.
-  const memberTokenToGroup = new Map();
-  allGroups.forEach((group, gIdx) => {
-    for (const entry of group) {
-      for (const tok of identityTokensOf(entry.record)) {
-        memberTokenToGroup.set(tok, gIdx);
-      }
-    }
-  });
-
-  // Check cross-table consistency AND reference duplicate identities whenever market_reference.families is present — even before zero-active early return!
-  const checkCrossTableRef = refFamilies => {
+  const reference = cohort.market_reference;
+  const comparableRefFamilies = [];
+  const refSales = [];
+  const duplicateRef = 'All-age reference families need unique family/ASIN identities and supported sales, including real zeros; missing T stays pending.';
+  const indexReferences = refFamilies => {
     const seenRefTokens = new Set();
-    const seenRefGroups = new Set();
-    const refTokenList = new Map();
-    const refGroupList = new Map();
-    const pushMap = (map, key, val) => {
-      const arr = map.get(key);
-      if (arr) arr.push(val);
-      else map.set(key, [val]);
-    };
-    for (const rf of refFamilies) {
-      const rowTokens = identityTokensOf(rf);
-      const matchedGroups = new Set();
-      for (const tok of rowTokens) {
-        if (seenRefTokens.has(tok)) {
-          return 'All-age reference families contain duplicate or conflicting family/ASIN identities.';
+    const refByGroup = new Map();
+    for (const row of refFamilies) {
+      const tokens = identityTokensOf(row);
+      for (const token of tokens) {
+        if (seenRefTokens.has(token)) {
+          return vertical ? duplicateRef : 'All-age reference families contain duplicate or conflicting family/ASIN identities.';
         }
-        seenRefTokens.add(tok);
-        if (memberTokenToGroup.has(tok)) matchedGroups.add(memberTokenToGroup.get(tok));
+        seenRefTokens.add(token);
       }
-      for (const gIdx of matchedGroups) {
-        if (seenRefGroups.has(gIdx)) {
-          return 'All-age reference families contain duplicate entries aliasing the same merged newcomer family.';
-        }
-        seenRefGroups.add(gIdx);
+      const [groupId, otherGroup] = matchingGroups(tokens);
+      if (otherGroup !== undefined) {
+        diagnostics.qualified_deduplicated_count = null;
+        return 'One all-age reference points to multiple newcomer families. Resolve their identities before scoring.';
       }
-      if (!R58_VALID_COMPARABILITY.has(rf?.comparability_verdict)) {
-        if (matchedGroups.size > 0) {
+      if (refByGroup.has(groupId)) {
+        return vertical ? duplicateRef : 'All-age reference families contain duplicate entries aliasing the same merged newcomer family.';
+      }
+      if (!vertical && !R58_VALID_COMPARABILITY.has(row?.comparability_verdict)) {
+        if (groupId !== undefined) {
           return 'All-age reference entry matching an observed newcomer family lacks a valid comparability_verdict.';
         }
         continue;
       }
-      const isExcluded = rf.comparability_verdict === 'excluded_different_task';
-      const refObs = isExcluded ? null : readUnitsObservation(rf?.units_30d);
-      const info = {
-        isExcluded,
-        unitsKey: refObs?.key ?? null,
-        unitsLo: refObs?.lo ?? null,
-        unitsHi: refObs?.hi ?? null,
-      };
-      for (const tok of rowTokens) {
-        pushMap(refTokenList, tok, info);
+      const isExcluded = row?.comparability_verdict === 'excluded_different_task';
+      const units = isExcluded ? null : readUnitsObservation(row?.units_30d);
+      if (!isExcluded) {
+        comparableRefFamilies.push(row);
+        refSales.push(units);
       }
-      for (const gIdx of matchedGroups) {
-        pushMap(refGroupList, gIdx, info);
-      }
+      if (groupId !== undefined) refByGroup.set(groupId, { isExcluded, units });
     }
+    if (vertical) return null;
     for (const entry of classified) {
-      if (entry.kind === 'pending') continue;
+      const ref = refByGroup.get(entry.groupId);
+      if (!ref || entry.kind === 'pending') continue;
       const memExcludedTask = entry.kind === 'task_excluded';
       const memIsSameTask = entry.kind === 'active' || entry.kind === 'old_review_excluded' || entry.kind === 'sampling_excluded';
-      const matches = [];
-      for (const tok of identityTokensOf(entry.record)) {
-        if (refTokenList.has(tok)) matches.push(...refTokenList.get(tok));
-        if (memberTokenToGroup.has(tok) && refGroupList.has(memberTokenToGroup.get(tok))) {
-          matches.push(...refGroupList.get(memberTokenToGroup.get(tok)));
-        }
+      if ((memExcludedTask && !ref.isExcluded) || (memIsSameTask && ref.isExcluded)) {
+        return 'Conflicting comparability verdict between newcomer_cohort.members and market_reference.families for the same family/ASIN.';
       }
-      for (const refMatch of matches) {
-        if ((memExcludedTask && !refMatch.isExcluded) || (memIsSameTask && refMatch.isExcluded)) {
-          return 'Conflicting comparability verdict between newcomer_cohort.members and market_reference.families for the same family/ASIN.';
-        }
-        if (!refMatch.isExcluded && entry.unitsLo !== null && refMatch.unitsLo !== null &&
-          (Math.abs(entry.unitsLo - refMatch.unitsLo) > 1e-9 || Math.abs(entry.unitsHi - refMatch.unitsHi) > 1e-9)) {
-          return 'Conflicting units_30d between newcomer_cohort.members and market_reference.families for the same family/ASIN.';
-        }
+      if (!ref.isExcluded && entry.units.lo !== null && ref.units.lo !== null &&
+        (Math.abs(entry.units.lo - ref.units.lo) > 1e-9 || Math.abs(entry.units.hi - ref.units.hi) > 1e-9)) {
+        return 'Conflicting units_30d between newcomer_cohort.members and market_reference.families for the same family/ASIN.';
       }
     }
     return null;
   };
 
-  if (!vertical && Array.isArray(cohort.market_reference?.families) && cohort.market_reference.families.length > 0) {
-    const crossErr = checkCrossTableRef(cohort.market_reference.families);
+  // Category conflicts block even a zero-active cohort. Vertical comparisons only validate a needed reference.
+  if (!vertical && Array.isArray(reference?.families)) {
+    const crossErr = indexReferences(reference.families);
     if (crossErr) return pending(crossErr);
   }
 
@@ -1652,66 +1616,32 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
   }
 
   // Verified non-empty all-age (or r59 mature-only) market reference T (missing/empty/all-excluded T stays pending, never defaults to 10).
-  const reference = cohort.market_reference;
-  const categoryBenchmark = vertical && reference?.scope === 'category_report_all_ages' ? reference.benchmark : null;
   if (!validRefScopes.has(reference?.scope) || reference.node !== cohort.relevant_bsr_node ||
     reference.period !== cohort.period || reference.grain !== cohort.grain ||
     (reference.window_days !== undefined && reference.window_days !== 30) ||
     !validGrains.has(reference.grain) || reference.deduplicated !== true ||
     reference.coverage_supported !== true || !hasEvidence(reference.evidence, ctx) ||
-    !Array.isArray(reference.families) || (!categoryBenchmark && reference.families.length === 0)) {
+    !Array.isArray(reference.families) || reference.families.length === 0) {
     return pending('A verified non-empty all-age sales reference T is required; missing T cannot default to 10.');
   }
-  const allRefIds = reference.families.map(row => (text(row?.family_id) ? row.family_id.trim() : ''));
-  const refAsins = new Set();
-  const refMemberGroups = new Set();
-  let duplicateRefIdentity = allRefIds.some(id => !id) || new Set(allRefIds).size !== allRefIds.length;
-  for (const row of reference.families) {
-    const rowTokens = identityTokensOf(row);
-    const matchedGroups = new Set();
-    for (const token of rowTokens) {
-      if (!token.startsWith('family:')) {
-        if (refAsins.has(token)) duplicateRefIdentity = true;
-        refAsins.add(token);
-      }
-      if (memberTokenToGroup.has(token)) matchedGroups.add(memberTokenToGroup.get(token));
-    }
-    for (const gIdx of matchedGroups) {
-      if (refMemberGroups.has(gIdx)) duplicateRefIdentity = true;
-      refMemberGroups.add(gIdx);
-    }
+  if (vertical) {
+    const refError = indexReferences(reference.families);
+    if (refError) return pending(refError);
   }
-  if (duplicateRefIdentity) {
-    return pending('All-age reference families need unique family/ASIN identities and supported sales, including real zeros; missing T stays pending.');
-  }
+  if (reference.families.some(row => !text(row?.family_id))) return pending(duplicateRef);
   if (!vertical && reference.families.some(row => !R58_VALID_COMPARABILITY.has(row?.comparability_verdict))) {
     return pending('All-age reference families require explicit buyer-task comparability_verdict ("comparable"/"same_task" or "excluded_different_task"); missing/unknown T stays pending.');
   }
-  const comparableRefFamilies = [];
-  for (const row of reference.families) {
-    if (!vertical && row?.comparability_verdict === 'excluded_different_task') {
-      if (!text(row.reason) || !hasEvidence(row.evidence, ctx)) {
-        return pending('Excluded all-age reference families require a reason and valid evidence.');
-      }
-      continue;
-    }
-    comparableRefFamilies.push(row);
+  if (!vertical && reference.families.some(row => row.comparability_verdict === 'excluded_different_task' &&
+    (!text(row.reason) || !hasEvidence(row.evidence, ctx)))) {
+    return pending('Excluded all-age reference families require a reason and valid evidence.');
   }
-  if (!categoryBenchmark && comparableRefFamilies.length === 0) {
+  if (comparableRefFamilies.length === 0) {
     return pending('All-age reference contains zero buyer-task-comparable families; missing T cannot default to 10.');
   }
-  for (const row of comparableRefFamilies) {
-    const rEv = (Array.isArray(row?.units_30d?.evidence) ? row.units_30d.evidence : []).map(id => ctx.evidence.get(id)).filter(Boolean);
-    if (row?.units_30d && typeof row.units_30d === 'object' && (
-      (row.units_30d.period !== undefined && row.units_30d.period !== cohort.period) ||
-      (text(row.units_30d.grain) && row.units_30d.grain !== cohort.grain) ||
-      (cohort.grain === 'target_child_units' && (row.units_30d.grain !== 'target_child_units' || hasParentSalesEvidenceSignal(rEv))) ||
-      hasNon30DayWindowParam([row.units_30d, ...rEv])
-    )) {
-      return pending('All-age reference units_30d observations must cover the aligned 30-day cohort window and match cohort.grain.');
-    }
+  if (comparableRefFamilies.some(row => wrongUnitsWindow(row?.units_30d))) {
+    return pending('All-age reference units_30d observations must cover the aligned 30-day cohort window and match cohort.grain.');
   }
-  const refSales = categoryBenchmark ? [readUnitsObservation(categoryBenchmark)] : comparableRefFamilies.map(row => readUnitsObservation(row?.units_30d));
   if (refSales.some(row => row.value === null)) {
     return pending('All-age reference families need unique identities and supported sales, including real zeros; missing T stays pending.');
   }
@@ -1724,7 +1654,8 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     sales_median: ratToNumber(tLoRat),
     effective_sales_median: ratToNumber(tEffLoRat),
     floor_applied: ratCmp(tLoRat, rat(10n, 1n)) < 0,
-    family_count: categoryBenchmark ? reference.sample_count : comparableRefFamilies.length,
+    family_count: comparableRefFamilies.length,
+    ...(reference.estimated_family_count != null && { estimated_family_count: comparableRefFamilies.filter(row => row.units_30d?.observed_grain === 'family_representative').length }),
     grain: reference.grain,
     scope: reference.scope,
     task_filter_signature: reference.task_filter_signature ?? null,
@@ -1735,9 +1666,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     } : {}),
   };
 
-  const evaluateRow = member => {
-    const ratings = readNumber(member.ratings, 'count', ctx, { integer: true });
-    const units = readUnitsObservation(member.units_30d);
+  const evaluateRow = ({ record: member, ratings, units, natural = null }) => {
     const hasInterval = units.isRange || hasRangeRef;
     const { actualRat, ratioRat, ceilingRat, eRat } = evalExampleRat(ratings.value, units.lo, tEffHiRat, profile);
     const hiEval = hasInterval ? evalExampleRat(ratings.value, units.hi, tEffLoRat, profile) : { eRat };
@@ -1757,7 +1686,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       ...(hasInterval && eRat && hiEval.eRat ? { score_range: [ratToNumber(eRat), ratToNumber(hiEval.eRat)] } : {}),
       e_rat: eRat,
       e_rat_hi: hiEval.eRat,
-      natural: member.effective_status === 'qualified' ? scoreNatural(member, ctx, profile, cohort.period, cohort.grain) : null,
+      natural,
       reason: ratings.reason ?? units.reason ?? null,
     };
   };
@@ -1777,6 +1706,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
   const nActive = evalQualified.length + evalUnsampled.length;
   let stratifiedMeta = { applied: false, active_pool_size: nActive };
   let scoringPool = evalQualified;
+  let scoringMembers = qualifiedActive;
 
   if (evalUnsampled.length > 0) {
     if (nActive <= 5) {
@@ -1790,12 +1720,12 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     const exclPoolItems = samplingExcludedPool
       .filter(item => !seenKeys.has(memberKey(item.record)))
       .map(item => {
-        const { eRat } = evalExampleRat(item.ratings, item.unitsLo, tEffHiRat, profile);
+        const { eRat } = evalExampleRat(item.ratings.value, item.units.lo, tEffHiRat, profile);
         return {
           family_id: item.record.family_id,
           asin: item.record.asin,
           e_rat: eRat,
-          units_30d: item.unitsLo,
+          units_30d: item.units.lo,
           excluded: true,
         };
       });
@@ -1837,6 +1767,7 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
       strata: stratResult.strata,
     };
     scoringPool = selectedReps;
+    scoringMembers = qualifiedActive.filter(({ record }) => selectedKeys.has(memberKey(record)));
   }
 
   diagnostics.stratification = stratifiedMeta;
@@ -1851,12 +1782,12 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
   const greedy = evalGreedyFRat(mFull, mRamp);
   const greedyHi = hasScoringInterval
     ? evalGreedyFRat(
-      scoringPool.filter(r => r.is_full_month).map(r => ({ ...r, e_rat: r.e_rat_hi ?? r.e_rat })),
+      mFull.map(r => ({ ...r, e_rat: r.e_rat_hi ?? r.e_rat })),
       scoringPool.filter(r => !r.is_full_month && (r.e_rat_hi ?? r.e_rat).n > 0n).map(r => ({ ...r, e_rat: r.e_rat_hi ?? r.e_rat })),
     )
     : greedy;
   const selectedBase = greedy.selected.length > 0 ? greedy.selected : greedyHi.selected;
-  const selectedSorted = [...selectedBase].sort((a, b) => ratCmp(b.e_rat, a.e_rat) || compareIdentityTrimmed(a, b) || compareIdentity(a, b));
+  const selectedSorted = selectedBase.toSorted(compareNewcomerScore);
   const selectedIds = selectedSorted.map(({ family_id, asin }) => ({ family_id, asin }));
 
   diagnostics.selected_pair = selectedIds;
@@ -1870,10 +1801,8 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
   }));
   diagnostics.no_qualifying_examples = selectedSorted.length === 0;
 
-  const scoringKeySet = new Set(scoringPool.map(memberKey));
-  const scoringMembers = qualifiedActive.filter(m => scoringKeySet.has(memberKey(m)));
   const evidence = mergeRefs(cohort.evidence, reference.evidence, ...comparableRefFamilies.map(row => row.units_30d?.evidence),
-    ...scoringMembers.flatMap(member => [member.evidence, member.ratings?.evidence, member.units_30d?.evidence]));
+    ...scoringMembers.flatMap(({ record }) => [record.evidence, record.ratings?.evidence, record.units_30d?.evidence]));
 
   if (selectedSorted.length === 0) {
     diagnostics.absence_note = '所查范围内无同任务正常起步新品样板';
@@ -1920,6 +1849,8 @@ function scoreNewcomersR58(cohort, ctx, profile, defs) {
     selected_pair: selectedIds,
     denominator: D,
     evidence: naturalEvidence,
+    ...(missingCount && selectedSorted.every(row => row.natural.score !== null || row.natural.lookup_exhausted)
+      ? { lookup_exhausted: true } : {}),
     ...rollingSourceFields,
     ...(stratifiedMeta.applied ? {
       stratified_estimate: true,
@@ -2734,9 +2665,13 @@ function scoreEconomics(economics, ctx, profile, defs, priceRefR58 = null, expec
   if (marginsComplete) {
     const allFail = activeScenarios.every(s => !s.margin_eligible);
     const allPass = activeScenarios.every(s => s.margin_eligible);
-    const verifiedFactories = activeScenarios.map(scenario => scenario.input).filter(resolveVerifiedFactoryKey);
-    diagnostics.second_factory_quote_needed = !allPass &&
-      group1688FactoryAliases(verifiedFactories).length < BUSINESS_THRESHOLDS.max_1688_factories_to_check;
+    // Active prices may retain just the winning offer. Prefer the purchase
+    // investigation's decision, including an explicit stop after two suppliers.
+    const needsQuote = candidate?.selection_checks?.needs_another_before_cost_kill;
+    diagnostics.second_factory_quote_needed = !allPass && (typeof needsQuote === 'boolean'
+      ? needsQuote
+      : checkedSupplierCoverage(activeScenarios.map(s => s.input).filter(resolveVerifiedFactoryKey)).count <
+        BUSINESS_THRESHOLDS.max_1688_factories_to_check);
     if (allFail) {
       marginStatus = 'fail';
       marginReason = 'The supported margin upper bound is below the existing 30% floor.';
@@ -2765,45 +2700,7 @@ function scoreEconomics(economics, ctx, profile, defs, priceRefR58 = null, expec
       diagnostics.passing_scenario_ids = activeScenarios.filter(s => s.margin_eligible).map(s => s.id);
       diagnostics.below_floor_scenario_ids = activeScenarios.filter(s => !s.margin_eligible).map(s => s.id);
       marginStatus = 'crossing_pass';
-      marginReason = `Supported scenarios cross the 30% floor (passing: ${diagnostics.passing_scenario_ids.join(', ')}; below floor: ${diagnostics.below_floor_scenario_ids.join(', ')}); r59 scores full interval along linear slope without inflating strict qualifying count.`;
-    }
-  } else if (!outerStructuralReason && activeScenarios.length > 0) {
-    // When nonnegative domestic_freight is the ONLY unconfirmed/deferred cost and every active scenario's bare-goods
-    // upper-bound margin is already strictly below 30%, no nonnegative domestic freight can rescue eligibility.
-    const scIdCounts = new Map();
-    for (const sc of scenarios) {
-      if (text(sc?.input?.id)) scIdCounts.set(sc.input.id, (scIdCounts.get(sc.input.id) ?? 0) + 1);
-    }
-    const floorRat = ratFromNumber(floor);
-    const bareUpperBounds = [];
-    const allBareBelowFloor = activeScenarios.every(sc => {
-      const inp = sc?.input;
-      const calc = inp?.calculation;
-      const ledger = inp?.cost_ledger;
-      if (!inp || !calc || !ledger || !text(inp.id) || scIdCounts.get(inp.id) !== 1) return false;
-      if (inp.saleable_unit !== economics.saleable_unit || inp.coherent !== true) return false;
-      if (!Array.isArray(inp.assumptions) || inp.assumptions.length === 0 || !inp.assumptions.every(text)) return false;
-      if (ledger.sensitivity_only === true || sc.price_anchor_supported === false) return false;
-      if (!number(calc.net_revenue_usd) || calc.net_revenue_usd <= 0 || !number(calc.known_cost_usd) || calc.known_cost_usd < 0) return false;
-      const lines = Array.isArray(calc.lines) ? calc.lines : [];
-      const procLine = lines.find(l => l?.id === 'procurement');
-      const domLine = lines.find(l => l?.id === 'domestic_freight');
-      if (!procLine || procLine.status === 'pending' || procLine.status === 'deferred' || !number(procLine.amount_usd) || procLine.amount_usd <= 0) return false;
-      if (!domLine || (domLine.status !== 'pending' && domLine.status !== 'deferred') || domLine.amount_usd !== null) return false;
-      const pend = Array.isArray(calc.pending_lines) ? calc.pending_lines : [];
-      if (pend.length !== 1 || pend[0] !== 'domestic_freight' || pend.includes('recovery_credit')) return false;
-      const issues = Array.isArray(calc.fee_validation?.issues) ? calc.fee_validation.issues : [];
-      if (issues.some(iss => iss?.line !== 'domestic_freight')) return false;
-      const netR = ratFromNumber(calc.net_revenue_usd);
-      const knownR = ratFromNumber(calc.known_cost_usd);
-      if (ratCmp(ratSub(netR, knownR), ratMul(floorRat, netR)) >= 0) return false;
-      bareUpperBounds.push((calc.net_revenue_usd - calc.known_cost_usd) / calc.net_revenue_usd);
-      return true;
-    });
-    if (allBareBelowFloor && bareUpperBounds.length === activeScenarios.length) {
-      diagnostics.bare_goods_margin_upper_bounds = span(bareUpperBounds);
-      marginStatus = 'fail';
-      marginReason = 'Even before adding unconfirmed nonnegative domestic freight, the supported bare-goods margin upper bound is below the existing 30% floor.';
+      marginReason = `Supported scenarios cross the 30% floor (passing: ${diagnostics.passing_scenario_ids.join(', ')}; below floor: ${diagnostics.below_floor_scenario_ids.join(', ')}). The conservative paired score ranks with other eligible cards after all remaining checks.`;
     }
   }
   const completeMargin = marginStatus === 'pass' || marginStatus === 'crossing_pass';
@@ -2921,9 +2818,12 @@ function screenCandidate(candidate, ctx, profit, items, profile, periodId = null
   const tmInput = candidate?.judgments?.trademark_conflicts;
   const aprInput = candidate?.judgments?.applicable_public_requirements;
   const spApiHardBan = hasApplicableSpApiCategoryBan(candidate);
-  const rightsStatus = (sdrInput?.proven_conflict === true || tmInput?.proven_conflict === true)
+  const childProduct = candidate.gate0?.verdict === 'excluded_childrens_product' ||
+    evaluateGate0CategoryBoundary(candidate).verdict === 'excluded_childrens_product';
+  const rightsStatus = (sdrInput?.proven_conflict === true || tmInput?.proven_conflict === true ||
+    sdrInput?.hard_ban === true || tmInput?.hard_ban === true)
     ? 'fail'
-    : (rights.status === 'scored' ? (rights.score === 0 ? 'fail' : 'pass') : 'pending');
+    : (rights.status === 'scored' ? 'pass' : 'pending');
   const conditions = [
     {
       id: 'reference_price',
@@ -2938,23 +2838,28 @@ function screenCandidate(candidate, ctx, profit, items, profile, periodId = null
     },
     factoryMarginScreen(profit.screening, candidate),
     { id: 'specific_form_rights', status: rightsStatus,
+      ...(sdrInput?.risk_level && { risk_level: sdrInput.risk_level }),
       reason: rights.reason, evidence: rights.evidence },
-    { id: 'strong_date_dependency', status: dateSupported ? date.value ? 'defer' : 'pass' : 'pending', input: date ?? null,
-      reason: dateSupported ? date.value ? 'The supported strong holiday/date dependency is deferred in this reference profile.' : 'No strong holiday/date dependency is identified in the supported initial check.' :
+    { id: 'strong_date_dependency', status: dateSupported ? date.value ? 'fail' : 'pass' : 'pending', input: date ?? null,
+      reason: dateSupported ? date.value ? 'The supported strong holiday/date dependency prevents selection.' : 'No strong holiday/date dependency is identified in the supported initial check.' :
         date?.reason ?? 'Strong date dependency has not been assessed with supported evidence.' },
   ];
-  if (aprInput?.proven_conflict === true || aprInput?.hard_ban === true || spApiHardBan) {
+  if (candidate.screening?.lifecycle_deferred === true) {
+    conditions.push({ id: 'lifecycle', status: 'defer', reason: '该规格已在本地候选库中暂缓。' });
+  }
+  if (aprInput?.proven_conflict === true || aprInput?.hard_ban === true || spApiHardBan || childProduct) {
     conditions.push({
       id: 'public_compliance_or_category_ban',
       status: 'fail',
-      reason: aprInput?.reason ?? 'Proven statutory/public compliance conflict or SP-API hard category ban.',
+      ...(childProduct ? { reason_code: 'children_product' } : {}),
+      reason: childProduct ? '命中儿童产品硬性排除条件。' : spApiHardBan ? 'SP-API 已确认类目禁售。' :
+        aprInput?.reason ?? 'Proven statutory/public compliance conflict.',
       evidence: aprInput?.evidence ?? [],
     });
   }
   const status = conditions.some(condition => condition.status === 'fail') ? 'excluded' :
     conditions.some(condition => condition.status === 'defer') ? 'deferred' :
-      conditions.some(condition => condition.status === 'pending') ? 'pending' :
-        conditions.some(condition => condition.status === 'crossing_pass') ? 'crossing_eligible' : 'eligible';
+      conditions.some(condition => condition.status === 'pending') ? 'pending' : 'eligible';
   return { status, conditions };
 }
 
@@ -3358,7 +3263,7 @@ const R59_PHYSICAL_SAMPLE_LABELS = Object.freeze({
 
 const R59_SAMPLE_DEFERRED_ITEM_LABELS = Object.freeze({
   ...R59_PHYSICAL_SAMPLE_LABELS,
-  specific_design_rights: '具体外观／结构权利（待拿实物比对 1–2 件近似专利号）',
+  specific_design_rights: '具体权利（核实无标供货或拿样比对专利结构）',
   applicable_public_requirements: '适用合规与材料申报（如木头拉丁学名／检测报价待问工厂）',
 });
 
@@ -3426,12 +3331,13 @@ function computeR59CoreAndRemainingSummary(items, profit) {
 }
 
 function blocksSampleDeferral(judgment) {
-  return judgment?.proven_conflict === true || judgment?.material_conflict === true || judgment?.supported === false ||
+  return judgment?.proven_conflict === true || judgment?.material_conflict === true ||
+    judgment?.hard_ban === true || judgment?.registry_unavailable === true ||
     judgment?.complete_set_verified === false || judgment?.bare_part_only === true || judgment?.rejected_spec === true;
 }
 
 function evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, screening, periodCoverageOk) {
-  if (!periodCoverageOk) return { eligible: false, items: [] };
+  if (!periodCoverageOk || ['excluded', 'deferred'].includes(screening.status)) return { eligible: false, items: [] };
   if (candidate?.sourcing_disposition === 'private_mold_reserved') return { eligible: false, items: [] };
   if (candidate?.ingest_isolated_pending === true) return { eligible: false, items: [] };
   if (evaluateSingleFactoryCompleteKit(candidate).is_cross_factory_or_incomplete) return { eligible: false, items: [] };
@@ -3439,7 +3345,7 @@ function evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, scre
   const condById = new Map((screening?.conditions ?? []).map(c => [c.id, c]));
   if (condById.get('reference_price')?.status !== 'pass') return { eligible: false, items: [] };
   if (condById.get('strong_date_dependency')?.status !== 'pass') return { eligible: false, items: [] };
-  if (profit?.screening?.status !== 'pass') return { eligible: false, items: [] };
+  if (!['pass', 'crossing_pass'].includes(condById.get('margin')?.status)) return { eligible: false, items: [] };
   if (condById.get('specific_form_rights')?.status === 'fail') return { eligible: false, items: [] };
   if (items.some(it => it.status === 'ineligible')) return { eligible: false, items: [] };
 
@@ -3456,15 +3362,20 @@ function evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, scre
 
   const itemById = new Map(items.map(it => [it.id, it]));
   for (const coreId of R59_MANDATORY_CORE_ITEM_IDS) {
+    if (coreId === 'natural_visibility_development' && itemById.get(coreId)?.lookup_exhausted) continue;
     if (itemById.get(coreId)?.status !== 'scored') {
       return { eligible: false, items: [] };
     }
   }
 
+  // A verified kit can supply a provisional blank before Step 5. It cannot
+  // replace the assessment that establishes which checks actually need a sample.
+  if (candidate.step5_research?.missing_tasks?.includes('review-judge:existing_solution_fit')) {
+    return { eligible: false, items: [] };
+  }
   const publicPrescreens = ['specific_design_rights', 'applicable_public_requirements'].map(id => candidate.judgments?.[id]);
   if (hasApplicableSpApiCategoryBan(candidate) || publicPrescreens.some(judgment =>
-    judgment?.prescreen_completed !== true || judgment.registry_unavailable === true || judgment.hard_ban === true ||
-    blocksSampleDeferral(judgment) || !hasEvidence(judgment.evidence, ctx))) {
+    judgment?.prescreen_completed !== true || blocksSampleDeferral(judgment) || !hasEvidence(judgment.evidence, ctx))) {
     return { eligible: false, items: [] };
   }
 
@@ -3473,6 +3384,11 @@ function evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, scre
 
   const deferredList = [];
   for (const it of unscored) {
+    if (it.id === 'natural_visibility_development' && it.lookup_exhausted === true) {
+      deferredList.push({ id: it.id, label: '新品自然流量占比', weight: it.weight,
+        reason: 'SIF 已按所选新品的销量口径补查近 30 天，未取得有效自然流量占比，保留待核。' });
+      continue;
+    }
     if (it.status !== 'needs_evidence' || !Object.hasOwn(R59_SAMPLE_DEFERRED_ITEM_LABELS, it.id)) {
       return { eligible: false, items: [] };
     }
@@ -3481,6 +3397,12 @@ function evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, scre
       return { eligible: false, items: [] };
     }
     const needsSample = j?.sample_check_required === true || j?.defer_to_sample === true;
+    // A blank tier claims no points. An unsupported claimed tier is still an evidence gap.
+    if (j?.anchor != null && j.supported === false) return { eligible: false, items: [] };
+    if (it.id === 'existing_solution_fit' &&
+        (!needsSample || !(j.complete_set_verified === true || j.completion_estimated === true) || !hasEvidence(j.evidence, ctx))) {
+      return { eligible: false, items: [] };
+    }
     if ((!Object.hasOwn(R59_PHYSICAL_SAMPLE_LABELS, it.id) || j?.anchor != null) && !needsSample) {
       return { eligible: false, items: [] };
     }
@@ -3560,29 +3482,7 @@ function buildSeasonalQualificationR58(periods, isPrivateMoldReserved = false) {
       };
     }
 
-    const crossingOffPeak = periods.filter(period => {
-      const activeSc = offPeakScenariosOf(period);
-      return Array.isArray(period.total_range) &&
-        !['excluded', 'deferred'].includes(period.queue) &&
-        period.screening?.status === 'crossing_eligible' &&
-        period.diagnostics?.economics?.crossing_margin_floor === true &&
-        isPrimaryOffPeakMonthsList(period.months) &&
-        activeSc.length > 0 &&
-        activeSc.every(coversPrimaryOffPeakScenario) &&
-        period.screening?.conditions?.find(condition => condition.id === 'strong_date_dependency')?.status === 'pass';
-    }).sort(comparePeriodOrder);
-    if (crossingOffPeak.length > 0) {
-      const primary = crossingOffPeak[0];
-      return {
-        counts_toward_target: false,
-        crossing_30pct_actionable: true,
-        mode: 'crossing_30pct_interval',
-        primary_period_id: primary.id,
-        display_period_id: primary.id,
-        unpublished_peak_note: '待亚马逊公布 2027 旺季费率后补充',
-        reasons: ['Primary 2027 off-peak period is 21/21 scored across a crossing-30% scenario interval with companion 2027 Q4 peak panel (held separate from strict all-scenario qualifying count).'],
-      };
-    }
+
   }
 
   const reasons = [];
@@ -3682,11 +3582,7 @@ function buildOperationalDisclosuresR58(candidate, scenarios = []) {
         : (procurementQuotePending ? null : 0));
   const leadTimeDays = [ops.lead_time_days, ops.production_lead_time_days, ops.quote?.lead_time_days, si.lead_time_days]
     .find(v => number(v) && v >= 0) ?? null;
-  const isBareGoodsLedger = Boolean(
-    firstLedger?.cost_basis === 'bare_goods_1688' ||
-    firstLedger?.bare_goods_screening === true ||
-    (domLine && domLine.status === 'not_applicable' && domLine.amount_usd === 0),
-  );
+  const isBareGoodsLedger = firstLedger !== null && usesBareGoodsScreening(firstLedger);
   const effDomUsd = isBareGoodsLedger ? 0 : domLine?.amount_usd;
   const perUnitCashUsd = [procLine?.amount_usd, effDomUsd, hhLine?.amount_usd]
     .every(v => number(v) && v >= 0)
@@ -3721,7 +3617,7 @@ function buildOperationalDisclosuresR58(candidate, scenarios = []) {
     : (declaredPurchaseSkuCount !== null && declaredPurchaseSkuCount > 1 ? `（${declaredPurchaseSkuCount} 个采购 SKU 组合）` : '');
   const batchCashUsd = number(ops.batch_cash_tie_up_usd) ? ops.batch_cash_tie_up_usd
     : (effectiveSetsForCash !== null && perUnitCashUsd !== null ? Math.round(effectiveSetsForCash * perUnitCashUsd * 100) / 100 : null);
-  const fx = [ops.fx_cny_per_usd, procLine?.fx_cny_per_usd, firstLedger?.fx_cny_per_usd, si.fx_cny_per_usd]
+  const fx = [procLine?.fx_cny_per_usd, ops.fx_cny_per_usd, firstLedger?.fx_cny_per_usd, si.fx_cny_per_usd]
     .find(v => number(v) && v > 0) ?? null;
   const batchCashCny = number(ops.batch_cash_tie_up_cny) ? ops.batch_cash_tie_up_cny
     : (batchCashUsd !== null && fx !== null ? Math.round(batchCashUsd * fx * 100) / 100 : null);
@@ -4115,8 +4011,7 @@ function evaluateCandidate(candidate, profile, internal) {
         : primaryOffPeak?.queue === 'excluded' ? 'hard_excluded'
           : primaryOffPeak?.queue === 'deferred' ? 'deferred'
             : qualR58?.counts_toward_target === true ? 'seasonal_off_peak_qualifying'
-              : qualR58?.mode === 'crossing_30pct_interval' || primaryOffPeak?.diagnostics?.economics?.crossing_margin_floor === true ? 'crossing_30pct_interval'
-                : 'pending_evidence';
+              : 'pending_evidence';
       const allowPkgShortlistSeasonal = seasonalDispR59 === 'hard_excluded';
       return {
         candidate_id: candidate.id, label: candidate.label ?? candidate.id, form: candidate.form ?? null,
@@ -4195,30 +4090,12 @@ function evaluateCandidate(candidate, profile, internal) {
     if (item.id === 'natural_visibility_development') return newcomers.natural;
     if (item.id === 'relevant_purchase_entry_bid') return scoreBids(item, candidate.bids, ctx);
     if (['purchase_demand_scale', 'low_return_preference'].includes(item.id)) return scoreMetric(item, candidate.metrics?.[item.id], ctx, profile);
-    if (item.mapping.anchors?.some(anchor => !Array.isArray(anchor))) return scoreJudgment(item, candidate.judgments?.[item.id], ctx, profile, candidate);
+    if (item.mapping.anchors?.some(anchor => !Array.isArray(anchor))) return scoreJudgment(item, candidate.judgments?.[item.id], ctx, profile, candidate, profit.diagnostics);
     if (['market_entry', 'normal_newcomer'].includes(item.group) &&
       !['low_rating_sales_performance', 'natural_visibility_development'].includes(item.id)) return scoreMarket(item, candidate.market, ctx);
     return missing(item, 'Required evidence has not been supplied.');
   });
   const bidsItem = items.find(item => item.id === 'relevant_purchase_entry_bid');
-  const refBidUsd = number(bidsItem?.reference_bid_usd) && bidsItem.reference_bid_usd > 0 ? bidsItem.reference_bid_usd : null;
-  profit.diagnostics.break_even_click_cvr = refBidUsd === null ? null : {
-    reference_bid_usd: refBidUsd,
-    denominator_basis: 'ad_orders / ad_clicks (clickConvRate — never compare against search purchaseRate)',
-    scenarios: profit.diagnostics.scenarios.map(sc => {
-      const excluded = sc.excluded_from_active_pricing === true || sc.comparability_linkage?.status === 'confirmed_excluded';
-      const pendingComp = !excluded && sc.comparability_linkage?.status === 'pending_evidence';
-      const usable = isUsableActivePricingScenario(sc);
-      const contrib = usable ? sc.input?.contribution_usd?.value : null;
-      return {
-        id: sc.id,
-        contribution_usd: usable && number(contrib) ? contrib : null,
-        break_even_click_cvr: usable && number(contrib) && contrib > 0 ? Math.round((refBidUsd / contrib) * 1e6) / 1e6 : null,
-        ...(excluded ? { excluded_from_active_pricing: true } : {}),
-        ...(pendingComp ? { comparability_status: 'pending_evidence' } : {}),
-      };
-    }),
-  };
   const totals = aggregate(items, profile.group_budgets, profit);
   const screening = screenCandidate(candidate, ctx, profit, items, profile, currentPeriodId);
   const coreSummaryR59 = computeR59CoreAndRemainingSummary(items, profit);
@@ -4255,14 +4132,12 @@ function evaluateCandidate(candidate, profile, internal) {
     profit.diagnostics.single_factory_complete_kit_status === 'incomplete_cross_factory_kit',
   );
   const strictComplete = !isPrivateMoldFlatR59 && !hasIncompleteCrossFactoryKit && candidate.ingest_isolated_pending !== true && totals.covered_weight === 100 && screening.status === 'eligible' && periodCoverageOk;
-  const crossingCompleteR59 = !isPrivateMoldFlatR59 && !hasIncompleteCrossFactoryKit && candidate.ingest_isolated_pending !== true && totals.covered_weight === 100 && screening.status === 'crossing_eligible' && periodCoverageOk;
-  const samplePendingEvalR59 = !strictComplete && !crossingCompleteR59 && !hasIncompleteCrossFactoryKit && (isTopLevelFlatR58 || isPrimaryOffPeakPeriodR58)
+  const samplePendingEvalR59 = !strictComplete && !hasIncompleteCrossFactoryKit && (isTopLevelFlatR58 || isPrimaryOffPeakPeriodR58)
     ? evaluateSamplePendingEligibilityR59(candidate, ctx, profit, items, screening, periodCoverageOk)
     : { eligible: false, items: [] };
   const samplePendingQualifyingR59 = samplePendingEvalR59.eligible === true;
-  const hasFullTotalRange = strictComplete || crossingCompleteR59;
   const queue = ['excluded', 'deferred'].includes(screening.status) ? screening.status : strictComplete ? 'comparable' : 'pending';
-  const conditional = queue === 'pending' && !crossingCompleteR59 && periodCoverageOk ? addRanges(items.filter(item => item.group !== 'profit')
+  const conditional = queue === 'pending' && periodCoverageOk ? addRanges(items.filter(item => item.group !== 'profit')
     .reduce((sum, item) => addRanges(sum, item.score_range ?? item.conditional_range ?? [0, item.weight]), [0, 0]), profit.conditional_range ?? [0, 30]) : null;
 
   let qualification = null;
@@ -4304,16 +4179,6 @@ function evaluateCandidate(candidate, profile, internal) {
           `Qualifies at ${totals.covered_weight}/100 covered weight with ${samplePendingEvalR59.items.length} post-sample/supplier verification item(s) held honestly blank and no proven patent/compliance conflict.`,
         ],
       };
-    } else if (crossingCompleteR59) {
-      qualification = {
-        counts_toward_target: false,
-        crossing_30pct_actionable: true,
-        mode: 'crossing_30pct_interval',
-        primary_period_id: null,
-        display_period_id: null,
-        ...evergreenQualFields,
-        reasons: ['All 21 items scored across a crossing-30% scenario interval (held separate from strict all-scenario qualifying count).'],
-      };
     } else {
       const reasons = [];
       if (hasIncompleteCrossFactoryKit) {
@@ -4342,8 +4207,7 @@ function evaluateCandidate(candidate, profile, internal) {
       : queue === 'excluded' ? 'hard_excluded'
         : queue === 'deferred' ? 'deferred'
           : (strictComplete || samplePendingQualifyingR59) ? 'full_annual_qualifying'
-            : crossingCompleteR59 || profit.diagnostics.crossing_margin_floor === true ? 'crossing_30pct_interval'
-              : 'pending_evidence';
+            : 'pending_evidence';
 
   const allowPkgShortlistFlat = flatDispR59 === 'hard_excluded';
   const activeOpsFlat = activePricingScenarios(profit.diagnostics.scenarios);
@@ -4351,7 +4215,7 @@ function evaluateCandidate(candidate, profile, internal) {
     candidate_id: candidate.id, label: candidate.label ?? candidate.id, form: candidate.form ?? null,
     profile_revision: profile.revision, total_budget: 100, evidence: candidate.evidence ?? [], items, ...totals,
     supported_score: point(totals.supported_range), scoring_complete: totals.covered_weight === 100,
-    total: hasFullTotalRange ? point(totals.supported_range) : null, total_range: hasFullTotalRange ? totals.supported_range : null,
+    total: strictComplete ? point(totals.supported_range) : null, total_range: strictComplete ? totals.supported_range : null,
     conditional_total_range: conditional, queue, screening,
     core_85_range: coreSummaryR59.core_85_range,
     core_85_score: coreSummaryR59.core_85_score,
@@ -4377,7 +4241,7 @@ function evaluateCandidate(candidate, profile, internal) {
 export function compareQualifyingScores(a, b) {
   const primary = result => result.operating_periods?.find(p => p.id === result.qualification?.primary_period_id) ?? result;
   const left = primary(a), right = primary(b);
-  return ((b.core_85_range?.[0] ?? -Infinity) - (a.core_85_range?.[0] ?? -Infinity)) ||
+  return ((right.supported_range?.[0] ?? -Infinity) - (left.supported_range?.[0] ?? -Infinity)) ||
     ((right.covered_weight ?? -1) - (left.covered_weight ?? -1)) ||
     ((right.diagnostics?.economics?.margin_range?.[0] ?? -Infinity) - (left.diagnostics?.economics?.margin_range?.[0] ?? -Infinity)) ||
     compareText(a.candidate_id, b.candidate_id);

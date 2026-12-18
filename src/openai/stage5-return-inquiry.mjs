@@ -11,7 +11,10 @@
  *    package-compression inquiry ONLY when triggered by registered threshold math, and enforces manual copy-paste only
  *    (`auto_send_prohibited: true`; AI never messages 1688 suppliers).
  */
-import { defineResponsesTask, strictObjectSchema, DETERMINISTIC_MATH_KEYS, validateResponsesModelOptions } from './task-request.mjs';
+import {
+  assertNoForbiddenKeysDeep, responseKeyCheck, defineResponsesTask, strictObjectSchema,
+  DETERMINISTIC_MATH_KEYS, validateResponsesModelOptions,
+} from './task-request.mjs';
 import { deepFreeze, isPlainObject, assertPlainObject } from '../utils/objects.mjs';
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
 import { assertNonemptyString, assertNoRawPii, containsRawEmail, containsSecretToken } from '../contracts.mjs';
@@ -110,6 +113,15 @@ export function redactThirdPartyTextPii(raw) {
     .replace(LOCAL_PATH_GLOBAL_RE, '[REDACTED_LOCAL_PATH]');
 }
 
+export function redactReviewIdentities(text, row) {
+  if (typeof text !== 'string') return text;
+  for (const label of [row.author?.name ?? row.author, row.reviewerName, row.customerName,
+    row.nickname, row.profileUrl, row.reviewerId]) {
+    if (typeof label === 'string' && label.trim()) text = text.replaceAll(label, '[REDACTED_IDENTITY]');
+  }
+  return text;
+}
+
 function assertNoSensitiveStringsDeep(value, label, { blockUsPhone = true, blockLocalPath = true } = {}, depth = 0) {
   if (value === null || value === undefined || depth > 12) return;
   if (typeof value === 'string') {
@@ -145,40 +157,7 @@ function assertSafePayload(value, label) {
   }
 }
 
-function assertAllowedObjectKeys(obj, allowedKeys, label, requiredKeys = allowedKeys) {
-  assertPlainObject(obj, label);
-  const allowed = new Set(allowedKeys);
-  for (const key of Object.keys(obj)) {
-    if (FORBIDDEN_STAGE5_MATH_KEYS.has(key.toLowerCase())) {
-      throw new TypeError(`${label} contains forbidden Product-P3 / refund-rate-fabrication field "${key}".`);
-    }
-    if (!allowed.has(key)) {
-      throw new TypeError(`${label} contains unexpected property "${key}".`);
-    }
-  }
-  for (const reqKey of requiredKeys) {
-    if (!Object.hasOwn(obj, reqKey) || obj[reqKey] === undefined) {
-      throw new TypeError(`${label} is missing required property "${reqKey}".`);
-    }
-  }
-}
-
-function assertNoForbiddenKeysDeep(value, label, depth = 0) {
-  if (value === null || value === undefined || typeof value !== 'object' || depth > 8) return;
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      assertNoForbiddenKeysDeep(value[i], `${label}[${i}]`, depth + 1);
-    }
-    return;
-  }
-  assertPlainObject(value, label);
-  for (const [k, v] of Object.entries(value)) {
-    if (FORBIDDEN_STAGE5_MATH_KEYS.has(k.toLowerCase())) {
-      throw new TypeError(`${label}.${k} is a forbidden deterministic calculation/score/refund-rate field.`);
-    }
-    assertNoForbiddenKeysDeep(v, `${label}.${k}`, depth + 1);
-  }
-}
+const assertAllowedObjectKeys = responseKeyCheck(FORBIDDEN_STAGE5_MATH_KEYS, 'Product-P3 / refund-rate-fabrication');
 
 function normalizeExcerptForMatch(str) {
   return String(str)
@@ -572,13 +551,8 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null, {
     : null;
 
   const payload = extractStructuredResponsePayload(rawResponse, 'ReturnCauseDiagnosis');
-  assertNoForbiddenKeysDeep(payload, 'ReturnCauseDiagnosis');
-  assertAllowedObjectKeys(
-    payload,
-    Object.keys(RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA.properties),
-    'ReturnCauseDiagnosis',
-    RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA.required,
-  );
+  assertNoForbiddenKeysDeep(payload, FORBIDDEN_STAGE5_MATH_KEYS, 'ReturnCauseDiagnosis', 'score/refund-rate');
+  assertAllowedObjectKeys(payload, RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA, 'ReturnCauseDiagnosis');
   assertSafePayload(payload, 'ReturnCauseDiagnosis');
   if (payload.schema_version !== 1 || payload.contract !== 'ReturnCauseDiagnosis') {
     throw new TypeError('ReturnCauseDiagnosis requires schema_version: 1 and contract: "ReturnCauseDiagnosis".');
@@ -703,12 +677,7 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null, {
   const seenCauseIds = new Set();
   const normalizedCauses = payload.causes.map((cause, idx) => {
     const cLabel = `ReturnCauseDiagnosis.causes[${idx}]`;
-    assertAllowedObjectKeys(
-      cause,
-      Object.keys(RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA.properties.causes.items.properties),
-      cLabel,
-      RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA.properties.causes.items.required,
-    );
+    assertAllowedObjectKeys(cause, RETURN_CAUSE_DIAGNOSIS_JSON_SCHEMA.properties.causes.items, cLabel);
     const causeId = assertNonemptyString(cause.cause_id, `${cLabel}.cause_id`, { maxLength: 128 });
     if (seenCauseIds.has(causeId)) {
       throw new TypeError(`Duplicate cause_id "${causeId}" in ReturnCauseDiagnosis.causes.`);
@@ -750,7 +719,6 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null, {
         cit,
         ['source_type', 'source_id', 'stars', 'variant_sku', 'sku_verified', 'mentions_return_explicitly', 'excerpt'],
         citLabel,
-        ['source_type', 'source_id', 'stars', 'variant_sku', 'sku_verified', 'mentions_return_explicitly', 'excerpt'],
       );
       if (!['review', 'qa'].includes(cit.source_type)) {
         throw new TypeError(`${citLabel}.source_type must be "review" or "qa".`);
@@ -780,7 +748,6 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null, {
 
       let finalExcerpt = rawExcerpt;
       let matchSpan = null;
-      let srcTextForReturnCheck = rawExcerpt;
 
       if (normalizedInput) {
         const srcRecord = cit.source_type === 'review' ? reviewById.get(sourceId) : qaById.get(sourceId);
@@ -794,7 +761,6 @@ export function parseReturnCauseDiagnosisResult(rawResponse, taskInput = null, {
         }
         // Snap excerpt to the exact literal slice from source text (e.g. preserving curly apostrophes verbatim).
         finalExcerpt = matchSpan.literal;
-        srcTextForReturnCheck = srcText;
 
         if (cit.source_type === 'review') {
           const srcStars = srcRecord.stars;
@@ -1230,27 +1196,17 @@ export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null
   }
 
   const payload = extractStructuredResponsePayload(rawResponse, 'FactoryInquiryChecklist1688');
-  assertNoForbiddenKeysDeep(payload, 'FactoryInquiryChecklist1688');
+  assertNoForbiddenKeysDeep(payload, FORBIDDEN_STAGE5_MATH_KEYS, 'FactoryInquiryChecklist1688', 'score/refund-rate');
   assertSafePayload(payload, 'FactoryInquiryChecklist1688');
 
   const isV2Payload = payload.schema_version === 2 || Array.isArray(payload.custom_items);
   if (isV2Payload) {
-    assertAllowedObjectKeys(
-      payload,
-      Object.keys(FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA.properties),
-      'FactoryInquiryChecklist1688',
-      FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA.required,
-    );
+    assertAllowedObjectKeys(payload, FACTORY_INQUIRY_CHECKLIST_JSON_SCHEMA, 'FactoryInquiryChecklist1688');
     if (payload.schema_version !== 2 || payload.contract !== 'FactoryInquiryChecklist1688') {
       throw new TypeError('FactoryInquiryChecklist1688 v2 requires schema_version: 2 and contract: "FactoryInquiryChecklist1688".');
     }
   } else {
-    assertAllowedObjectKeys(
-      payload,
-      Object.keys(ARCHIVED_FACTORY_INQUIRY_CHECKLIST_V1_SCHEMA.properties),
-      'FactoryInquiryChecklist1688',
-      ARCHIVED_FACTORY_INQUIRY_CHECKLIST_V1_SCHEMA.required,
-    );
+    assertAllowedObjectKeys(payload, ARCHIVED_FACTORY_INQUIRY_CHECKLIST_V1_SCHEMA, 'FactoryInquiryChecklist1688');
     if (payload.schema_version !== 1 || payload.contract !== 'FactoryInquiryChecklist1688') {
       throw new TypeError('FactoryInquiryChecklist1688 v1 requires schema_version: 1 and contract: "FactoryInquiryChecklist1688".');
     }
@@ -1277,12 +1233,7 @@ export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null
     const customNormalized = payload.custom_items.map((item, idx) => {
       const expectedSlot = expectedCustomSlots[idx];
       const label = `custom_items[${idx}]`;
-      assertAllowedObjectKeys(
-        item,
-        ['slot', 'topic', 'question_zh', 'includes_package_compression_check'],
-        label,
-        ['slot', 'topic', 'question_zh', 'includes_package_compression_check'],
-      );
+      assertAllowedObjectKeys(item, ['slot', 'topic', 'question_zh', 'includes_package_compression_check'], label);
       if (item.slot !== expectedSlot.slot) {
         throw new TypeError(`${label}.slot (${String(item.slot)}) must be ${expectedSlot.slot} in strict [1, 3, 4, 5] order.`);
       }
@@ -1343,12 +1294,7 @@ export function parseFactoryInquiryChecklistResult(rawResponse, taskInput = null
     normalizedItems = payload.structured_items.map((item, idx) => {
       const expectedSlot = FACTORY_INQUIRY_SLOTS[idx];
       const label = `structured_items[${idx}]`;
-      assertAllowedObjectKeys(
-        item,
-        ['slot', 'topic', 'question_zh', 'includes_package_compression_check'],
-        label,
-        ['slot', 'topic', 'question_zh', 'includes_package_compression_check'],
-      );
+      assertAllowedObjectKeys(item, ['slot', 'topic', 'question_zh', 'includes_package_compression_check'], label);
       if (item.slot !== expectedSlot.slot) {
         throw new TypeError(`${label}.slot (${String(item.slot)}) must be ${expectedSlot.slot} in strict 1..5 order.`);
       }

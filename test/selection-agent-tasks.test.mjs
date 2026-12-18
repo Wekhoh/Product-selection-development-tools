@@ -19,6 +19,12 @@ const reverseInput = {
   ],
 };
 
+function selectEntries(input, main_entries, fields = {}) {
+  return parseWorkflowTaskResult('main-purchase-entry', {
+    contract: 'MainPurchaseEntrySelector', entry_scope: 'direct', main_entries, long_tail_opportunistic_terms: [], ...fields,
+  }, input);
+}
+
 test('reverse receipts share bid evidence and preserve literal spellings across both purchase paths', () => {
   const other = 'travel stand for my screen';
   const unknown = 'small metal holder for portable panels';
@@ -33,15 +39,15 @@ test('reverse receipts share bid evidence and preserve literal spellings across 
   const receipts = rows.map((row, index) => ({
     provider: index === 1 ? 'sellersprite' : 'sif', receipt_ref: 'synthetic:bid-' + index, terms: [row],
   }));
-  const result = parseWorkflowTaskResult('main-purchase-entry', {
-    contract: 'MainPurchaseEntrySelector', entry_scope: 'direct', main_entries: [paidAccessory],
-    long_tail_opportunistic_terms: [paidAccessory.toUpperCase(), other, unknown],
-  }, { ...reverseInput, reverse_receipts: receipts });
-  assert.deepEqual(result.main_entries, [paidAccessory, other, unknown]);
-  assert.deepEqual(result.long_tail_opportunistic_terms, []);
-  assert.deepEqual(new Set(result.evidence_refs), new Set(receipts.map(row => row.receipt_ref)));
+  const input = { ...reverseInput, reverse_receipts: receipts };
+  for (const { query } of rows.slice(0, 3)) {
+    const result = selectEntries(input, [query], { long_tail_opportunistic_terms: [paidAccessory.toUpperCase(), other, unknown] });
+    assert.deepEqual(result.main_entries, [query, other, unknown]);
+    assert.deepEqual(result.long_tail_opportunistic_terms, []);
+    assert.deepEqual(result.evidence_refs, receipts.map(row => row.receipt_ref));
+  }
   const plan = extractSifThreeTierBidPlan({ queries: rows });
-  assert.deepEqual(plan.entries.map(row => row.query), result.main_entries);
+  assert.deepEqual(plan.entries.map(row => row.query), [paidAccessory, other, unknown]);
   assert.equal(plan.entries[0].sellersprite.value, 1.4);
   assert.equal(plan.entries[0].sif.value, 1.2);
   assert.equal(plan.entries[1].sif.cpc_raise_exact, 0.8);
@@ -51,10 +57,8 @@ test('an all-unbid niche keeps its selected core entries before routing other lo
   const queries = ['small oak stand for a monitor', 'short steel stand for small monitors',
     'brass stand for a portable screen', 'folding stand for a second screen'];
   const terms = queries.map(query => ({ query, all_tiers_exhausted: true }));
-  const result = parseWorkflowTaskResult('main-purchase-entry', {
-    contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-    main_entries: [queries[0]], long_tail_opportunistic_terms: queries.slice(1),
-  }, { ...reverseInput, reverse_receipts: [{ provider: 'sif', receipt_ref: 'synthetic:all-unbid', terms }] });
+  const input = { ...reverseInput, reverse_receipts: [{ provider: 'sif', receipt_ref: 'synthetic:all-unbid', terms }] };
+  const result = selectEntries(input, [queries[0]], { long_tail_opportunistic_terms: queries.slice(1) });
   assert.deepEqual(result.main_entries, [queries[0]]);
   assert.deepEqual(result.long_tail_opportunistic_terms, queries.slice(1));
   const plan = extractSifThreeTierBidPlan({ queries: terms });
@@ -81,10 +85,7 @@ test('reverse receipts govern verbatim main terms, paid long queries, unknown bi
   const swapped = { ...reverseInput, form_id: 'other-form' };
   assert.throws(() => buildBatchJsonl([{ custom_id: 'entry', body: request,
     workflow_context: { task: 'main-purchase-entry', input: swapped } }]), /source input/i);
-  const select = (main_entries, long_tail_opportunistic_terms = []) =>
-    parseWorkflowTaskResult('main-purchase-entry', {
-      contract: 'MainPurchaseEntrySelector', entry_scope: 'direct', main_entries, long_tail_opportunistic_terms,
-    }, reverseInput);
+  const select = (main, long_tail_opportunistic_terms = []) => selectEntries(reverseInput, main, { long_tail_opportunistic_terms });
   const plan = select(['SynthDock official store', unbidAccessory], [paidAccessory, 'small bracket']);
   assert.deepEqual(plan.main_entries, [unbidAccessory, paidAccessory, 'small bracket']);
   assert.deepEqual(plan.long_tail_opportunistic_terms, []);
@@ -95,26 +96,29 @@ test('reverse receipts govern verbatim main terms, paid long queries, unknown bi
   assert.deepEqual(select([paidAccessory], [unknown]).main_entries, [paidAccessory, unknown]);
   assert.throws(() => select([paidAccessory.toLowerCase()]), /verbatim|reverse/i);
   assert.throws(() => select(['SynthDock official store']), /main/i);
+  const hint = 'desk screen stand';
+  assert.throws(() => selectEntries({ ...reverseInput, market_search_context: { suggestions: [hint] } }, [hint], {
+    excluded_brand_terms: [], market_search_terms: [hint], selection_reason: '备用搜索方向',
+  }), /verbatim|reverse/i);
   const sole = { ...reverseInput, reverse_receipts: [{ provider: 'sif', receipt_ref: 'synthetic:sole',
     terms: [{ query: unbidAccessory, bid_status: 'unbid' }] }] };
-  const onlyEntry = parseWorkflowTaskResult('main-purchase-entry', { contract: 'MainPurchaseEntrySelector',
-    entry_scope: 'direct', main_entries: [unbidAccessory], long_tail_opportunistic_terms: [] }, sole);
-  assert.deepEqual(onlyEntry.main_entries, [unbidAccessory]);
-  const tooMany = structuredClone(reverseInput);
-  tooMany.reverse_receipts[0].terms.push({ query: 'another bracket' });
-  assert.throws(() => parseWorkflowTaskResult('main-purchase-entry', {
-    contract: 'MainPurchaseEntrySelector', entry_scope: 'direct', long_tail_opportunistic_terms: [],
-    main_entries: ['another bracket', unknown, 'small bracket', paidAccessory],
-  }, tooMany), /main/i);
+  assert.deepEqual(selectEntries(sole, [unbidAccessory]).main_entries, [unbidAccessory]);
+  const extra = structuredClone(reverseInput);
+  extra.reverse_receipts[0].terms.push({ query: 'another bracket' });
+  const selected = ['another bracket', unknown, 'small bracket', paidAccessory];
+  const expanded = selectEntries(extra, selected, {
+    excluded_brand_terms: [], market_search_terms: ['small bracket'],
+    selection_reason: '四个入口分别带来购买流量，搜索同款只需第一个覆盖全部形态的词。',
+  });
+  assert.deepEqual(expanded.main_entries, selected);
+  assert.deepEqual(expanded.market_search_terms, ['small bracket']);
 });
 
 test('1688 cold starts require real reverse-lookup evidence for a functional proxy or exhausted US entries', () => {
   const term = 'tool bracket';
   const input = { ...reverseInput, source_channel: '1688_rising_potential_lists', us_entry_search_complete: true,
     reverse_receipts: [{ provider: 'sif', receipt_ref: 'synthetic:proxy', terms: [{ query: term, entry_scope: 'parent_functional_proxy' }] }] };
-  const parse = (scope, terms, source) => parseWorkflowTaskResult('main-purchase-entry', {
-    contract: 'MainPurchaseEntrySelector', entry_scope: scope, main_entries: terms, long_tail_opportunistic_terms: [],
-  }, source);
+  const parse = (entry_scope, terms, source) => selectEntries(source, terms, { entry_scope });
   assert.equal(parse('parent_functional_proxy', [term], input).proxy_reason, '美亚尚无专属词 · 按上位词参考');
   assert.throws(() => parse('parent_functional_proxy', [term], { ...input, source_channel: 'reddit' }));
   assert.throws(() => parse('zero_us_entry', [], input));
@@ -123,8 +127,7 @@ test('1688 cold starts require real reverse-lookup evidence for a functional pro
   const unbidProxy = { ...empty, reverse_receipts: [{ ...empty.reverse_receipts[0], terms: [
     { query: unbidAccessory, entry_scope: 'parent_functional_proxy', bid_status: 'unbid' },
   ] }] };
-  assert.throws(() => parseWorkflowTaskResult('main-purchase-entry', { contract: 'MainPurchaseEntrySelector',
-    entry_scope: 'zero_us_entry', main_entries: [], long_tail_opportunistic_terms: [unbidAccessory] }, unbidProxy));
+  assert.throws(() => selectEntries(unbidProxy, [], { entry_scope: 'zero_us_entry', long_tail_opportunistic_terms: [unbidAccessory] }));
   assert.throws(() => parse('zero_us_entry', [], { ...empty, reverse_receipts: [] }));
   assert.throws(() => parse('zero_us_entry', [], { ...empty, us_entry_search_complete: false }));
 });
@@ -261,8 +264,6 @@ test('accessory intent survives brand-first, article and unmarked compatibility 
   for (const query of ['SynthDock Pro compatible desk stand', 'desk stand that fits the SynthDock Pro', 'kitchenaid mixer attachment']) {
     const input = { ...reverseInput, third_party_brands: ['SynthDock', 'kitchenaid'],
       reverse_receipts: [{ provider: 'sif', receipt_ref: 'reverse', terms: [{ query }] }] };
-    const output = { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-      main_entries: [query], long_tail_opportunistic_terms: [], excluded_brand_terms: [] };
-    assert.deepEqual(parseWorkflowTaskResult('main-purchase-entry', output, input).main_entries, [query]);
+    assert.deepEqual(selectEntries(input, [query], { excluded_brand_terms: [] }).main_entries, [query]);
   }
 });

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { canonicalJson, sha256Hex } from '../utils/objects.mjs';
 import { verifiedCachedLookup } from '../provider-lookups.mjs';
 import { spApiObservationSpec, validateSpApiCall } from '../provider-guards.mjs';
@@ -77,13 +78,11 @@ export function legacyResponseRequestIds(task, input, request, accountScope = 'o
   const { background: transportBackground, ...legacyRequest } = request;
   if (legacyRequest.service_tier === 'default') delete legacyRequest.service_tier;
   if (task === 'rights-prescreen') legacyRequest.background = true;
-  const ids = [];
-  for (const background of [false, true]) {
-    for (const cleanup of [false, true]) {
-      ids.push('cli-task-' + sha256Hex(canonicalJson([accountScope, task, legacyRequest, background, cleanup])));
-    }
-  }
-  return ids;
+  // The four old CLI IDs differ only in their final [background, cleanup] flags.
+  // Hash the common JSON (including the images) once, leaving the array open.
+  const prefix = createHash('sha256').update(canonicalJson([accountScope, task, legacyRequest]).slice(0, -1));
+  return ['false,false', 'false,true', 'true,false', 'true,true'].map(flags =>
+    'cli-task-' + prefix.copy().update(',' + flags + ']').digest('hex'));
 }
 
 export function legacyLunaTriageId({ accountScope = 'openai-default', candidates, input, sheetBytes, detail }) {
@@ -92,144 +91,86 @@ export function legacyLunaTriageId({ accountScope = 'openai-default', candidates
     sheetBytes.length ? sha256Hex(sheetBytes[0]) : null, detail, input.gate0_options ?? {}]));
 }
 
-export function workflowCandidateRequestIds({
-  task,
-  input,
-  request,
-  archivedRequests = [],
-  legacyIds = [],
-  accountScope = 'openai-default',
-}) {
-  const logicalRequestId = workflowLogicalRequestId(task, input, request, accountScope);
-  const seen = new Set();
-  const entries = [];
-  const pushEntry = (id, boundRequest, isArchived) => {
-    if (typeof id !== 'string' || !id.trim() || seen.has(id)) return;
-    seen.add(id);
-    entries.push({ id, request: boundRequest, isArchived });
-  };
+// Check the current request first. Historical prompts can include the same
+// large contact sheets, so construct them only while looking for an older ID.
+function* requestVersions({ task, input, request, archivedRequests, legacyIds, accountScope }) {
+  yield { id: workflowLogicalRequestId(task, input, request, accountScope), request, isArchived: false };
 
-  pushEntry(logicalRequestId, request, false);
-
-  const resolvedArchived = [];
+  let firstArchive;
   for (const candidate of archivedRequests ?? []) {
-    let archReq = null;
-    try {
-      archReq = typeof candidate === 'function' ? candidate(input) : candidate;
-    } catch {
-      archReq = null;
-    }
-    if (archReq && typeof archReq === 'object') {
-      resolvedArchived.push(archReq);
-      pushEntry(workflowLogicalRequestId(task, input, archReq, accountScope), archReq, true);
-      for (const legId of legacyResponseRequestIds(task, input, archReq, accountScope)) {
-        pushEntry(legId, archReq, true);
-      }
+    let prior;
+    try { prior = typeof candidate === 'function' ? candidate(input) : candidate; }
+    catch { continue; } // Some past contracts cannot represent the current evidence.
+    if (!prior || typeof prior !== 'object') continue;
+    firstArchive ??= prior;
+    yield { id: workflowLogicalRequestId(task, input, prior, accountScope), request: prior, isArchived: true };
+    for (const id of legacyResponseRequestIds(task, input, prior, accountScope)) {
+      yield { id, request: prior, isArchived: true };
     }
   }
-
-  if (Array.isArray(legacyIds) && legacyIds.length > 0) {
-    const fallbackArchRequest = resolvedArchived[0] ?? request;
-    for (const item of legacyIds) {
-      if (!item) continue;
-      if (typeof item === 'object' && typeof item.id === 'string') {
-        const itemReq = item.request ?? fallbackArchRequest;
-        if (Array.isArray(itemReq?.questions) || legacyWireBindsWorkflow(input, itemReq)) {
-          pushEntry(item.id, itemReq, true);
-        }
-      } else if (typeof item === 'string') {
-        if (Array.isArray(fallbackArchRequest?.questions) || legacyWireBindsWorkflow(input, fallbackArchRequest)) {
-          pushEntry(item, fallbackArchRequest, resolvedArchived.length > 0);
-        }
-      }
+  for (const alias of Array.isArray(legacyIds) ? legacyIds : []) {
+    const named = typeof alias?.id === 'string';
+    const id = named ? alias.id : alias;
+    if (typeof id !== 'string' || !id.trim()) continue;
+    const bound = (named ? alias.request : null) ?? firstArchive ?? request;
+    if (Array.isArray(bound.questions) || legacyWireBindsWorkflow(input, bound)) {
+      yield { id, request: bound, isArchived: named || Boolean(firstArchive) };
     }
   }
-
-  for (const legId of legacyResponseRequestIds(task, input, request, accountScope)) {
-    pushEntry(legId, request, false);
+  for (const id of legacyResponseRequestIds(task, input, request, accountScope)) {
+    yield { id, request, isArchived: false };
   }
-
-  return {
-    logicalRequestId,
-    entries,
-    knownIds: entries.map(entry => entry.id),
-  };
 }
 
-export function findWorkflowAttempt({
-  ledger,
-  accountScope,
-  task,
-  input,
-  request,
-  archivedRequests = [],
-  legacyIds = [],
-  recoveryAttemptId = null,
-  recoveryBatchId = null,
-  recoveryCustomId = null,
-}) {
-  const { logicalRequestId, entries, knownIds } = workflowCandidateRequestIds({
-    task,
-    input,
-    request,
-    archivedRequests,
-    legacyIds,
-    accountScope,
+function* distinctRequests(options) {
+  const seen = new Set();
+  for (const version of requestVersions(options)) {
+    if (seen.has(version.id)) continue;
+    seen.add(version.id);
+    yield version;
+  }
+}
+
+export function workflowCandidateRequestIds(options) {
+  const entries = [...distinctRequests(options)];
+  return { logicalRequestId: entries[0].id, entries, knownIds: entries.map(entry => entry.id) };
+}
+
+export function findWorkflowAttempt({ ledger, recoveryAttemptId, recoveryBatchId = null, recoveryCustomId = null, ...options }) {
+  const { accountScope } = options;
+  const batchOnly = recoveryBatchId !== null || recoveryCustomId !== null;
+  if (batchOnly && [recoveryBatchId, recoveryCustomId].some(id => id !== null && !id.trim())) {
+    throw new TypeError('指定的 Batch 批次或行号不能为空。');
+  }
+  const recovery = recoveryAttemptId && ledger.getAttemptById(recoveryAttemptId, { accountScope });
+  const entries = new Map();
+  let current;
+  const result = (prior, matched, batchMatch = null) => ({
+    logicalRequestId: current.id, prior, matchedRequest: matched.request, isArchivedMatch: matched.isArchived, batchMatch,
   });
-
-  if (recoveryAttemptId) {
-    const prior = ledger.getAttemptById(recoveryAttemptId, { accountScope });
-    const matched = prior ? entries.find(entry => entry.id === prior.logical_request_id) : null;
-    if (!prior || !matched) {
-      throw new TypeError('原请求与此任务输入不匹配，无法恢复。');
-    }
-    return {
-      logicalRequestId,
-      prior,
-      matchedRequest: matched.request,
-      isArchivedMatch: matched.isArchived,
-      batchMatch: null,
-    };
-  }
-
-  for (const entry of entries) {
-    const prior = ledger.getAttemptByLogicalId(entry.id, { accountScope });
-    if (prior) {
-      return {
-        logicalRequestId,
-        prior,
-        matchedRequest: entry.request,
-        isArchivedMatch: entry.isArchived,
-        batchMatch: null,
-      };
+  for (const entry of distinctRequests(options)) {
+    current ??= entry;
+    entries.set(entry.id, entry);
+    if (batchOnly) continue;
+    if (recoveryAttemptId) {
+      if (recovery?.logical_request_id === entry.id) return result(recovery, entry);
+    } else {
+      const prior = ledger.getAttemptByLogicalId(entry.id, { accountScope });
+      if (prior) return result(prior, entry);
     }
   }
+  if (recoveryAttemptId && !batchOnly) throw new TypeError('原请求与此任务输入不匹配，无法恢复。');
 
-  if (typeof ledger?.findBatchLineAttemptByWorkflowId === 'function') {
-    const batchMatch = ledger.findBatchLineAttemptByWorkflowId(knownIds, {
-      accountScope,
-      batchId: recoveryBatchId,
-      customId: recoveryCustomId,
-    });
-    if (batchMatch) {
-      const matched = entries.find(entry => entry.id === batchMatch.matchedLogicalRequestId) ?? entries[0];
-      return {
-        logicalRequestId,
-        prior: batchMatch.batchAttempt,
-        matchedRequest: matched.request,
-        isArchivedMatch: matched.isArchived,
-        batchMatch,
-      };
-    }
+  const batch = ledger.findBatchLineAttemptByWorkflowId?.([...entries.keys()], {
+    accountScope, batchId: recoveryBatchId, customId: recoveryCustomId,
+  });
+  if (!batch && !batchOnly) return result(null, current);
+  // An explicit recovery miss must not fall through to a new submission.
+  const matched = entries.get(batch?.matchedLogicalRequestId);
+  if (!matched || (recoveryAttemptId && recovery?.attempt_id !== batch.batchAttempt.attempt_id)) {
+    throw new TypeError('未找到与此任务输入匹配的指定 Batch 记录，已停止恢复。');
   }
-
-  return {
-    logicalRequestId,
-    prior: null,
-    matchedRequest: request,
-    isArchivedMatch: false,
-    batchMatch: null,
-  };
+  return result(batch.batchAttempt, matched, batch);
 }
 
 function existingOutcome(row, client, request, policy, batchMatch = null) {

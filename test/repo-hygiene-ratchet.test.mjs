@@ -5,22 +5,18 @@ import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { scoreCandidate } from '../src/scoring.mjs';
 import { calculateEconomics } from '../src/economics.mjs';
-import { loadR59Profile, loadSyntheticBatch } from './helpers/test-fixtures.mjs';
+import { REPO_ROOT, loadR59Profile, loadSyntheticBatch, withTempDir } from './helpers/test-fixtures.mjs';
 import { STATES as REPORT_STATES } from '../src/report.mjs';
 
-const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const LIVE_SRC = join(REPO_ROOT, 'src');
 let liveSourceModules;
 
@@ -343,8 +339,7 @@ test('hygiene rule 1 (live): src/ residual r50-r58 dead-branch count stays at or
 });
 
 test('hygiene rule 1 (negative & boundary): synthetic r50-r58 fallback fails while <59 throwing guard, store.mjs >=50 compat, and unrelated 50..58 constants pass', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r1-'));
-  try {
+  withTempDir('hygiene-r1-', dir => {
     writeFileSync(
       join(dir, 'store.mjs'),
       [
@@ -374,31 +369,17 @@ test('hygiene rule 1 (negative & boundary): synthetic r50-r58 fallback fails whi
     // Boundary: legitimate throwing < 59 guard + store.mjs compat + unrelated 50..58 constants -> 0 hits
     assert.equal(assertResidualR50ToR58Ratchet(dir, 0).length, 0);
 
-    // Negative 1: adding a synthetic if (revision <= 58) fallback triggers ratchet failure
-    writeFileSync(
-      join(dir, 'legacy-fallback.mjs'),
-      'export function legacyBranch(revision) { if (revision <= 58) return 1; return 2; }\n',
-      'utf8',
-    );
-    assert.throws(
-      () => assertResidualR50ToR58Ratchet(dir, 0),
-      /exceeds ratchet ceiling 0/,
-    );
-
-    // Negative 2: non-throwing < 59 branch also triggers ratchet failure
-    rmSync(join(dir, 'legacy-fallback.mjs'));
-    writeFileSync(
-      join(dir, 'silent-lt59.mjs'),
-      'export function silentBranch(revision) { if (revision < 59) return null; return 59; }\n',
-      'utf8',
-    );
-    assert.throws(
-      () => assertResidualR50ToR58Ratchet(dir, 0),
-      /exceeds ratchet ceiling 0/,
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+    // Returning a fallback from either form of the retired revision check is forbidden.
+    for (const [name, source] of [
+      ['legacy-fallback.mjs', 'export function legacyBranch(revision) { if (revision <= 58) return 1; return 2; }\n'],
+      ['silent-lt59.mjs', 'export function silentBranch(revision) { if (revision < 59) return null; return 59; }\n'],
+    ]) {
+      const file = join(dir, name);
+      writeFileSync(file, source, 'utf8');
+      assert.throws(() => assertResidualR50ToR58Ratchet(dir, 0), /exceeds ratchet ceiling 0/, name);
+      rmSync(file);
+    }
+  });
 });
 
 test('hygiene rule 2 (live): docs/ contains zero broken relative .md links', () => {
@@ -408,8 +389,7 @@ test('hygiene rule 2 (live): docs/ contains zero broken relative .md links', () 
 });
 
 test('hygiene rule 2 (negative & boundary): catches broken relative .md link while accepting .md#section and skipping URLs, mailto, and fenced code blocks', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r2-'));
-  try {
+  withTempDir('hygiene-r2-', dir => {
     mkdirSync(join(dir, 'sub'), { recursive: true });
     writeFileSync(join(dir, 'sub', 'target.md'), '# Section One\n', 'utf8');
     writeFileSync(
@@ -442,9 +422,7 @@ test('hygiene rule 2 (negative & boundary): catches broken relative .md link whi
       () => assertNoBrokenRelativeMdLinks(dir),
       /Broken relative \.md links under docs\/: broken\.md -> sub\/does-not-exist\.md#intro/,
     );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('hygiene rule 3 (live): docs/archive/ matches exact 22-file frozen SHA-256 and byte-length manifest', () => {
@@ -453,8 +431,7 @@ test('hygiene rule 3 (live): docs/archive/ matches exact 22-file frozen SHA-256 
 });
 
 test('hygiene rule 3 (negative & boundary): appending body text or adding an unexpected file to frozen archive fails', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r3-'));
-  try {
+  withTempDir('hygiene-r3-', dir => {
     mkdirSync(join(dir, 'sub'), { recursive: true });
     const aBuf = Buffer.from('# Frozen Doc A\n\nBody.\n', 'utf8');
     const bBuf = Buffer.from('# Frozen Doc B\n', 'utf8');
@@ -482,9 +459,7 @@ test('hygiene rule 3 (negative & boundary): appending body text or adding an une
       () => verifyFrozenArchive(dir, manifest),
       /Unexpected new file\(s\) added to frozen archive: unexpected\.md/,
     );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 // --- Rule 2 extension: root README.md, AGENTS.md, GLOSSARY.md relative .md link check ---
@@ -497,8 +472,7 @@ test('hygiene rule 2b (live): root README.md, AGENTS.md, and GLOSSARY.md contain
 });
 
 test('hygiene rule 2b (negative & boundary): catches broken relative .md links in root docs without false-positiving on valid links', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r2b-'));
-  try {
+  withTempDir('hygiene-r2b-', dir => {
     mkdirSync(join(dir, 'docs'), { recursive: true });
     writeFileSync(join(dir, 'docs', 'SPEC.md'), '# Spec\n', 'utf8');
     const readme = join(dir, 'README.md');
@@ -516,9 +490,7 @@ test('hygiene rule 2b (negative & boundary): catches broken relative .md links i
       () => assertNoBrokenRelativeMdLinksInFiles([readme, agents, glossary], dir),
       /Broken relative \.md links in root docs: AGENTS\.md -> docs\/NOPE\.md/,
     );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 // --- Rule 4: Chronicle test anti-fragmentation ratchet ---
@@ -553,8 +525,7 @@ test('hygiene rule 4 (live): test/ contains 0 allowlisted chronicle test files',
 });
 
 test('hygiene rule 4 (negative & boundary): forbids new issue-/batch-/stage/r59- test files (including nested) and catches stale allowlist entries', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r4-'));
-  try {
+  withTempDir('hygiene-r4-', dir => {
     writeFileSync(join(dir, 'scoring.test.mjs'), '// domain test\n', 'utf8');
     writeFileSync(join(dir, 'issue-5-carton-weight-headhaul.test.mjs'), '// allowlisted\n', 'utf8');
     const allowlist = new Set(['issue-5-carton-weight-headhaul.test.mjs']);
@@ -585,9 +556,7 @@ test('hygiene rule 4 (negative & boundary): forbids new issue-/batch-/stage/r59-
       () => assertChronicleTestAllowlist(dir, allowlist),
       /Stale entry\(ies\) in CHRONICLE_TEST_ALLOWLIST.*issue-5-carton-weight-headhaul\.test\.mjs/,
     );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 // --- Rule 5: Duplicate utility definitions & email regex ratchets in src/ ---
@@ -898,8 +867,7 @@ test('hygiene rule 5 (live): zero duplicate utility definitions or email regexes
 });
 
 test('hygiene rule 5 (negative & boundary): catches new duplicate utils and email regexes while ignoring canonical homes, comments, SAFE_API_BASE_URL_RE, and NEAR_30_DAYS', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r5-'));
-  try {
+  withTempDir('hygiene-r5-', dir => {
     mkdirSync(join(dir, 'utils'), { recursive: true });
     writeFileSync(
       join(dir, 'utils', 'objects.mjs'),
@@ -926,27 +894,21 @@ test('hygiene rule 5 (negative & boundary): catches new duplicate utils and emai
     assert.equal(assertDuplicateUtilsRatchet(dir, new Set()).length, 0);
     assert.equal(assertDuplicateEmailRegexesRatchet(dir, {}).hits.length, 0);
 
-    // Boundary: postfix ++ / -- before / must NOT open a regex literal and hide subsequent declarations
-    const postfixFile = join(dir, 'postfix-div.mjs');
-    writeFileSync(
-      postfixFile,
-      'export function div(a, b) { const q = a++ / b; const r = a-- / b; function isPlainObject(v) { return !!v; } return [q, r, isPlainObject]; }\n',
-      'utf8',
-    );
-    assert.throws(
-      () => assertDuplicateUtilsRatchet(dir, new Set()),
-      /Unexpected duplicate utility declaration.*postfix-div\.mjs:isPlainObject/,
-    );
-    rmSync(postfixFile);
-
-    // Negative 1: duplicate utility outside src/utils/ and contracts.mjs
-    const badUtil = join(dir, 'bad-util.mjs');
-    writeFileSync(badUtil, 'function isPlainObject(x) { return !!x; }\n', 'utf8');
-    assert.throws(
-      () => assertDuplicateUtilsRatchet(dir, new Set()),
-      /Unexpected duplicate utility declaration.*bad-util\.mjs:isPlainObject/,
-    );
-    rmSync(badUtil);
+    // Each file alone must be rejected. Postfix ++ and -- before / must not hide the declaration.
+    for (const [name, source, failure] of [
+      ['postfix-div.mjs',
+        'export function div(a, b) { const q = a++ / b; const r = a-- / b; function isPlainObject(v) { return !!v; } return [q, r, isPlainObject]; }\n',
+        /Unexpected duplicate utility declaration.*postfix-div\.mjs:isPlainObject/],
+      ['bad-util.mjs', 'function isPlainObject(x) { return !!x; }\n',
+        /Unexpected duplicate utility declaration.*bad-util\.mjs:isPlainObject/],
+      ['bad-str.mjs', 'const assertNonemptyString = v => v;\n',
+        /Unexpected duplicate utility declaration.*bad-str\.mjs:assertNonemptyString/],
+    ]) {
+      const file = join(dir, name);
+      writeFileSync(file, source, 'utf8');
+      assert.throws(() => assertDuplicateUtilsRatchet(dir, new Set()), failure);
+      rmSync(file);
+    }
 
     const duplicateMath = join(dir, 'utils', 'duplicate.mjs');
     writeFileSync(duplicateMath, 'function gcdBig() {}\nconst validIsoWindow = () => true;\nfunction monthsInIsoWindow() {}\n');
@@ -954,14 +916,6 @@ test('hygiene rule 5 (negative & boundary): catches new duplicate utils and emai
       'utils/duplicate.mjs:gcdBig', 'utils/duplicate.mjs:monthsInIsoWindow', 'utils/duplicate.mjs:validIsoWindow',
     ]);
     rmSync(duplicateMath);
-
-    const badStr = join(dir, 'bad-str.mjs');
-    writeFileSync(badStr, 'const assertNonemptyString = v => v;\n', 'utf8');
-    assert.throws(
-      () => assertDuplicateUtilsRatchet(dir, new Set()),
-      /Unexpected duplicate utility declaration.*bad-str\.mjs:assertNonemptyString/,
-    );
-    rmSync(badStr);
 
     // Negative 2: stale allowlist entry (both util and email regex)
     assert.throws(
@@ -974,28 +928,20 @@ test('hygiene rule 5 (negative & boundary): catches new duplicate utils and emai
     );
 
     // Negative 3: duplicate email regex (including return /.../ and template ${ /.../ } interpolation + nested backticks)
-    const badEmail = join(dir, 'bad-email.mjs');
-    writeFileSync(badEmail, 'export function hasEmail(s) { return /[^\\s@]+@[^\\s@]+\\.[^\\s@]+/.test(s); }\n', 'utf8');
-    assert.throws(
-      () => assertDuplicateEmailRegexesRatchet(dir, {}),
-      /Unexpected duplicate email regex.*bad-email\.mjs: 1 > allowed 0/,
-    );
-    rmSync(badEmail);
-
-    const tplEmail = join(dir, 'tpl-email.mjs');
-    writeFileSync(
-      tplEmail,
-      'export const render = s => `prefix ${`inner ${/[^\\s@]+@[^\\s@]+\\.[^\\s@]+/.test(s)}`}`;\n',
-      'utf8',
-    );
-    assert.throws(
-      () => assertDuplicateEmailRegexesRatchet(dir, {}),
-      /Unexpected duplicate email regex.*tpl-email\.mjs: 1 > allowed 0/,
-    );
-    rmSync(tplEmail);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+    for (const [name, source, failure] of [
+      ['bad-email.mjs',
+        'export function hasEmail(s) { return /[^\\s@]+@[^\\s@]+\\.[^\\s@]+/.test(s); }\n',
+        /Unexpected duplicate email regex.*bad-email\.mjs: 1 > allowed 0/],
+      ['tpl-email.mjs',
+        'export const render = s => `prefix ${`inner ${/[^\\s@]+@[^\\s@]+\\.[^\\s@]+/.test(s)}`}`;\n',
+        /Unexpected duplicate email regex.*tpl-email\.mjs: 1 > allowed 0/],
+    ]) {
+      const file = join(dir, name);
+      writeFileSync(file, source, 'utf8');
+      assert.throws(() => assertDuplicateEmailRegexesRatchet(dir, {}), failure);
+      rmSync(file);
+    }
+  });
 });
 
 // --- Rule 8: Active-docs stale src/, test/, scripts/ path scanner ---
@@ -1078,8 +1024,7 @@ test('hygiene rule 8 (live): active docs contain zero stale src/, test/, or scri
 });
 
 test('hygiene rule 8 (negative & boundary): catches deleted src/test/scripts paths in active docs while ignoring docs/archive/ and planned docs/ names', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r8-'));
-  try {
+  withTempDir('hygiene-r8-', dir => {
     mkdirSync(join(dir, 'src'), { recursive: true });
     mkdirSync(join(dir, 'test'), { recursive: true });
     mkdirSync(join(dir, 'docs', 'archive'), { recursive: true });
@@ -1104,9 +1049,7 @@ test('hygiene rule 8 (negative & boundary): catches deleted src/test/scripts pat
       () => assertNoStaleCodePathsInActiveDocs(dir),
       /Stale src\/, test\/, or scripts\/ path[\s\S]*src\/deleted-shadow-helper\.mjs/,
     );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 // Rule 9 exercises the same screening decisions and translation table as a rendered card.
@@ -1115,7 +1058,7 @@ function observedScreeningStates() {
   const batch = loadSyntheticBatch();
   const base = batch.candidates[0];
   const deferred = structuredClone(base);
-  deferred.screening.strong_date_dependency.value = true;
+  deferred.screening.lifecycle_deferred = true;
   const below = structuredClone(base.economics.scenarios[0]);
   below.id = below.cost_ledger.id = 'synthetic-below-floor';
   below.cost_ledger.lines.find(line => line.id === 'procurement').amount_usd += 12;
@@ -1314,8 +1257,7 @@ test('hygiene rule 10 (live): all src/ modules strictly obey unidirectional L5 -
 });
 
 test('hygiene rule 10 (negative & boundary): catches single-line, multi-line, and dynamic upward imports, Layer-1 I/O, and unmapped modules', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r10-'));
-  try {
+  withTempDir('hygiene-r10-', dir => {
     writeFileSync(join(dir, 'contracts.mjs'), "import {\n  readFileSync,\n} from 'node:fs';\nexport const x = readFileSync;\n", 'utf8');
     writeFileSync(
       join(dir, 'store.mjs'),
@@ -1332,9 +1274,7 @@ test('hygiene rule 10 (negative & boundary): catches single-line, multi-line, an
       'store.mjs (L2) -> phase2-cli.mjs (L5)',
     ]);
     assert.deepEqual(bad.unmapped, ['mystery.mjs']);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 // --- Rule 11: Semantic-Wordlist & Deleted Prose-Regex Regression Ratchet ---
@@ -1346,6 +1286,11 @@ const FORBIDDEN_SEMANTIC_REGEX_PATTERNS = [
   { id: 'wood_species_prose_regex', re: /(?:olivewood|walnut|acacia)[\s\S]{0,120}(?:bamboo|mahogany|rosewood)/i },
   { id: 'verdict_substring_regex', re: /exclude\|reject\|drop\|fail\|kill/i },
   { id: 'rights_prose_status_regex', re: /expired\|abandoned\|lapsed\|invalidated/i },
+  { id: 'trends_disclosure_regex', re: /稀疏\||\|稀疏/ },
+  { id: 'kit_gap_regex', re: /盒内|手摇柄/ },
+  { id: 'sku_color_order_regex', re: /银色.*黑色|黑色.*银色/ },
+  { id: 'trademark_summary_regex', re: /无品牌|中性包装/ },
+  { id: 'compliance_summary_regex', re: /一般用途机械工具/ },
 ];
 
 function scanSemanticWordlistViolations(srcRoot) {
@@ -1376,9 +1321,8 @@ test('hygiene rule 11 (live): retired semantic wordlists and prose-guessing rege
   );
 });
 
-test('hygiene rule 11 (negative): catches re-introduced wood-species, verdict-substring, or rights-prose regexes', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hygiene-r11-'));
-  try {
+test('hygiene rule 11 (negative): catches re-introduced semantic wordlists and wording-dependent verdicts', () => {
+  withTempDir('hygiene-r11-', dir => {
     writeFileSync(
       join(dir, 'bad-wood.mjs'),
       'export const w = /\\b(?:olivewood|walnut|acacia|bamboo)\\b/i;\nexport const NEGATIVE_OR_PENDING_VERDICT_RE = /drop/;\n',
@@ -1388,7 +1332,13 @@ test('hygiene rule 11 (negative): catches re-introduced wood-species, verdict-su
     assert.equal(found.length, 2);
     assert.match(found[0], /NEGATIVE_OR_PENDING_VERDICT_RE/);
     assert.match(found[1], /wood_species_prose_regex/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+    writeFileSync(join(dir, 'bad-checks.mjs'), [
+      'export const sparse = /稀疏|不足|无数据|有限/;',
+      'export const kit = /盒内|手摇柄/;',
+      'export const sku = /银色.*黑色/;',
+      'export const mark = /无品牌|中性|去标/;',
+      'export const rule = /一般用途机械工具/;',
+    ].join('\n'));
+    assert.equal(scanSemanticWordlistViolations(dir).filter(line => line.startsWith('bad-checks.mjs:')).length, 5);
+  });
 });

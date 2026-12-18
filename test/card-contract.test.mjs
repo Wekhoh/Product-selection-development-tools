@@ -21,6 +21,8 @@ const archiveForm = {
 test('historical signed workflows preserve their specification and patent identity after wire-schema upgrades', () => {
   const rights = deepReceipts(archiveForm)['rights-prescreen'];
   const output = structuredClone(rights.receipt.result);
+  output.schema_version = 1;
+  delete output.remaining_checks;
   for (const section of ['specific_design_rights', 'trademark_conflicts', 'applicable_public_requirements', 'trade_duty_alerts']) {
     delete output[section].prescreen_completed;
     delete output[section].registry_unavailable;
@@ -142,6 +144,11 @@ test('a documented rights conflict on this specification replaces stale qualifyi
       const record = entry.step5_receipts['rights-prescreen'];
       const output = structuredClone(record.receipt.result);
       output.trademark_conflicts.status = 'proven_conflict';
+      output.trademark_conflicts.citations = [{
+        right_type: 'us_trademark', jurisdiction: 'US', identifier: 'TEST-1',
+        title: 'Synthetic active trademark', url: 'https://www.uspto.gov/',
+        applies_to_target_spec: true, legal_status: 'active',
+      }];
       output.trademark_conflicts.summary = 'The cited active trademark registration covers the target specification.';
       entry.step5_receipts['rights-prescreen'] = taskLine('rights-prescreen', record.input, output);
     });

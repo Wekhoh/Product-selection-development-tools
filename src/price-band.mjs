@@ -10,8 +10,9 @@
  */
 import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { NON_COMPARABLE_VARIANT_ROLES, reportedVariationCount, verifiedChildFloorUnits } from './observations.mjs';
-import { classifySizeTier2027, estimateGate1A2027 } from './fba-calculator.mjs';
+import { NON_COMPARABLE_VARIANT_ROLES, reportedVariationCount, trailing30DayWindow, verifiedChildFloorUnits } from './observations.mjs';
+import { classifySizeTier2027, estimateGate1A2027, searchListingPackage } from './fba-calculator.mjs';
+export { parseRawDimensionString, parseRawWeightLb, searchListingPackage } from './fba-calculator.mjs';
 import { toBigRat } from './utils/rational.mjs';
 import { calendarDaysBetweenIso, toUsSiteCalendarDate, validIsoDate } from './utils/dates.mjs';
 
@@ -370,81 +371,6 @@ export function resolveAgeDays(raw, asOfDate) {
   return null;
 }
 
-export function parseRawDimensionString(dimStr) {
-  if (typeof dimStr !== 'string' || !dimStr.trim()) return null;
-  const nums = [...dimStr.matchAll(/(\d+(?:\.\d+)?)/g)].map(m => Number(m[1]));
-  if (nums.length < 3 || nums.slice(0, 3).some(n => !finite(n) || n <= 0)) return null;
-  const strippedUnits = dimStr
-    .replace(/\d+(?:\.\d+)?/g, ' ')
-    .replace(/\b(?:x|by|l|w|h|d|length|width|height|depth|dimensions?|package|product|size)\b/gi, ' ')
-    .replace(/[×*:;,/()[\]\-\s]+/g, ' ')
-    .trim();
-
-  let factor = null;
-  if (!strippedUnits) {
-    factor = 1;
-  } else if (/^(?:(?:mm|millimeters?|millimetres?|毫米)\.?\s*)+$/i.test(strippedUnits)) {
-    factor = 1 / 25.4;
-  } else if (/^(?:(?:cm|centimeters?|centimetres?|厘米|公分)\.?\s*)+$/i.test(strippedUnits)) {
-    factor = 1 / 2.54;
-  } else if (/^(?:(?:m|meters?|metres?|米)\.?\s*)+$/i.test(strippedUnits)) {
-    factor = 100 / 2.54;
-  } else if (/^(?:(?:in|inch|inches|"|″|''|英寸)\.?\s*)+$/i.test(strippedUnits)) {
-    factor = 1;
-  } else if (/^(?:(?:ft|foot|feet|'|英尺)\.?\s*)+$/i.test(strippedUnits)) {
-    factor = 12;
-  }
-  if (factor === null) return null;
-  return {
-    length_in: round(nums[0] * factor, 4),
-    width_in: round(nums[1] * factor, 4),
-    height_in: round(nums[2] * factor, 4),
-  };
-}
-
-export function parseRawWeightLb(wtVal) {
-  if (finite(wtVal) && wtVal > 0) return wtVal;
-  if (typeof wtVal !== 'string' || !wtVal.trim()) return null;
-  const cleaned = wtVal
-    .trim()
-    .replace(/^(?:(?:item|package|product|shipping|unit)\s+)?(?:weight\s*[:：]?|重量\s*[:：]?)\s*/i, '')
-    .trim();
-  if (!cleaned) return null;
-
-  const compoundMatch = cleaned.match(
-    /^(\d+(?:\.\d+)?)\s*(?:pounds?|lbs?\.?|磅)\s*(?:and\s+|[,/&\s]\s*)?(\d+(?:\.\d+)?)\s*(?:ounces?|oz\.?|盎司)$/i,
-  );
-  if (compoundMatch) {
-    const lbs = Number(compoundMatch[1]);
-    const oz = Number(compoundMatch[2]);
-    if (finite(lbs) && finite(oz) && lbs >= 0 && oz >= 0 && lbs + oz > 0) {
-      return round(lbs + oz / 16, 4);
-    }
-    return null;
-  }
-
-  const singleMatch = cleaned.match(/^(\d+(?:\.\d+)?)\s*([^\d\s].*)?$/);
-  if (!singleMatch) return null;
-  const num = Number(singleMatch[1]);
-  if (!finite(num) || num <= 0) return null;
-  const rawUnit = (singleMatch[2] || '').trim().toLowerCase().replace(/\.$/, '');
-  if (!rawUnit) return num;
-  if (['lb', 'lbs', 'pound', 'pounds', '磅'].includes(rawUnit)) return round(num, 4);
-  if (['oz', 'ounce', 'ounces', '盎司'].includes(rawUnit)) return round(num / 16, 4);
-  if (['kg', 'kgs', 'kilogram', 'kilograms', '千克', '公斤'].includes(rawUnit)) return round(num / 0.45359237, 4);
-  if (['g', 'gm', 'gms', 'gram', 'grams', '克'].includes(rawUnit)) return round(num / 453.59237, 4);
-  if (['mg', 'milligram', 'milligrams', '毫克'].includes(rawUnit)) return round(num / 453592.37, 6);
-  return null;
-}
-
-export function searchListingPackage(row) {
-  const dimensions = row?.pkg ?? parseRawDimensionString(row?.pkgDimensions ?? row?.pkg_dimensions);
-  if (!dimensions) return null;
-  const weight = dimensions.unit_weight_lb ?? dimensions.weight_lb ?? row.weight_lb ?? row.unit_weight_lb ??
-    parseRawWeightLb(row.pkgWeight ?? row.pkg_weight);
-  return { ...dimensions, ...(weight != null ? { unit_weight_lb: weight } : {}) };
-}
-
 function matchesSubFormDefinition(item, def) {
   if (!def || typeof def !== 'object') return false;
   if (typeof def.match === 'function') return Boolean(def.match(item));
@@ -503,7 +429,7 @@ export function splitSearchPageSubForms(rawItems = [], subFormDefinitions = []) 
       list_price_usd: listPrice,
       ...(ongoingCouponPct !== null ? { ongoing_coupon_pct: ongoingCouponPct } : {}),
       ...(ongoingCouponUsd !== null ? { ongoing_coupon_usd: ongoingCouponUsd } : {}),
-      ...(pkg ? { pkg } : {}),
+      ...(pkg || raw?.pkg ? { pkg } : {}),
     };
   });
 
@@ -1133,8 +1059,10 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
     }
   }
   const temporaryPromo = bucket => bucket === 'temporary_promo' || bucket === 'temporary_event_promo';
+  // A review watch is advisory. Keep the independent price decision through parent selection.
+  const priceDecisionBucket = bucket => bucket === 'primary_comparable' || bucket === 'review_anomaly_watch';
   const primaryBucket = peer => !peer.ai_qualitative_bucket ||
-    ['primary_comparable', 'review_anomaly_watch'].includes(peer.ai_qualitative_bucket) ||
+    (priceDecisionBucket(peer.ai_qualitative_bucket) && peer.include_in_primary_band !== false) ||
     (temporaryPromo(peer.ai_qualitative_bucket) && peer.keepa_dated_90d_verified);
 
   let resolvedTargetTier = typeof target_size_tier === 'string' && target_size_tier.trim()
@@ -1179,6 +1107,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
   const observedOutOfBandPeers = [];
   const excluded = [];
   const excludedOlderMatchedPeers = [];
+  const childWindow = trailing30DayWindow(as_of_date);
   const preParentDedupCandidates = [];
   const historicalPeers = [];
   const amazon1pOffers = [];
@@ -1429,7 +1358,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
           historicalPrices(raw)[0] ??
           null)
         : null);
-    const isAiNewcomerRef = rawAiBucket !== null && ['newcomer_reference', 'newcomer_launch_reference', 'newcomer_le_90d_launch_ref'].includes(rawAiBucket);
+    const isAiNewcomerRef = isNewcomerBucket(rawAiBucket);
     const isNewcomerR59 = (ageDays !== null && ageDays <= spiral_max_age_days) || (ageDays === null && isAiNewcomerRef);
     const isVeteranClearanceOrWar = ageDays !== null && !isNewcomerR59 && clearance;
     const isDated90dVerified = Boolean(
@@ -1466,7 +1395,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       (raw?.old_reviews_predate_launch === true || raw?.seed_merged_reviews === true) &&
       raw?.current_form_sustained_regular_price_verified !== true,
     );
-    const childFloorUnits = verifiedChildFloorUnits(raw);
+    const childFloorUnits = verifiedChildFloorUnits(raw, childWindow);
     preParentDedupCandidates.push({
       raw,
       cand: {
@@ -1504,6 +1433,8 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         ...(isVeteranClearanceOrWar ? { veteran_clearance_or_war_watch: true, watch_label_zh: aiReasonZh ?? '老品清仓／恶战波动' } : {}),
         ...(isNewcomerR59 && clearance ? { newcomer_clearance_or_war_watch: true } : {}),
         ...(aiBucket ? { ai_qualitative_bucket: aiBucket } : {}),
+        ...(priceDecisionBucket(aiBucket) && (judgeEntry ?? raw).include_in_primary_band === false &&
+          { include_in_primary_band: false }),
         ...(aiReasonZh ? { ai_reason_zh: aiReasonZh } : {}),
         ...(rawVariantRole ? { variant_role: rawVariantRole } : {}),
         ...(rawSubFormId ? { sub_form_id: rawSubFormId } : {}),
@@ -1554,6 +1485,23 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
   );
 
   // Step 3 (r59): Parent-ASIN deduplication over eligible FBA complete-kit candidates
+  const floor = BUSINESS_THRESHOLDS.minimum_reference_price_usd;
+  function isNewcomerBucket(bucket) {
+    return ['newcomer_reference', 'newcomer_launch_reference', 'newcomer_le_90d_launch_ref'].includes(bucket);
+  }
+  const excludedNewcomer = row => row.newcomer_clearance_or_war_watch ||
+    (!primaryBucket(row) && !isNewcomerBucket(row.ai_qualitative_bucket));
+  const singleCouponFractionOf = row => row.single_coupon_fraction ?? row.discount_fraction;
+  const newcomerPrice = row => singleCouponFractionOf(row) >= heavy_coupon_threshold && row.keepa_dated_90d_verified
+    ? row.keepa_steady_reference?.price_usd ?? row.net_price_usd : row.net_price_usd;
+  function belowFloorRisk(row, price = row.net_price_usd) {
+    return {
+      asin: row.asin, title: row.title, original_price_usd: row.list_price_usd,
+      net_price_usd: price, age_days: row.age_days,
+      reason_code: 'below_selection_price_floor',
+      reason_zh: `低价风险 · ${row.flexible_comparable_pricing ? '同功能参考款' : '同款'}${row.keepa_dated_90d_verified ? '常态价' : '观测价'} $${price.toFixed(2)} 低于 $${floor.toFixed(2)}，仅作竞争参考，不参与入围和毛利计算。`,
+    };
+  }
   let keptCandidateEntries;
   {
     const byParent = new Map();
@@ -1580,7 +1528,8 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         parentWinners.push(single);
         continue;
       }
-      const singleCouponFrac = e => e.cand.single_coupon_fraction ?? e.cand.discount_fraction;
+      const heavyWithoutReference = ({ cand }) => isolate_heavy_coupon_outliers &&
+        singleCouponFractionOf(cand) >= heavy_coupon_threshold && !cand.keepa_steady_reference;
       const isPrimarySteady = e =>
         !e.isNewcomerR59 &&
         !e.cand.keepa_undated_blocked &&
@@ -1589,7 +1538,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         !e.cand.seed_merged_unverified_price &&
         !e.cand.keepa_price_unsteady &&
         !(poolHasKeepaEvidence && e.cand.age_days !== null && e.cand.age_days >= effectiveVeteranMinAgeDays && !e.hasExplicitKeepaSteady) &&
-        !(isolate_heavy_coupon_outliers && singleCouponFrac(e) >= heavy_coupon_threshold && !e.cand.keepa_steady_reference) &&
+        !heavyWithoutReference(e) &&
         primaryBucket(e.cand);
       const ageTierRank = e => {
         if (!isPrimarySteady(e)) return 0;
@@ -1614,9 +1563,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         const aRole = variantRoleRank(a);
         const bRole = variantRoleRank(b);
         if (bRole !== aRole) return bRole - aRole;
-        const aHeavyCoupon = isolate_heavy_coupon_outliers && singleCouponFrac(a) >= heavy_coupon_threshold && !a.cand.keepa_steady_reference ? 1 : 0;
-        const bHeavyCoupon = isolate_heavy_coupon_outliers && singleCouponFrac(b) >= heavy_coupon_threshold && !b.cand.keepa_steady_reference ? 1 : 0;
-        if (aHeavyCoupon !== bHeavyCoupon) return aHeavyCoupon - bHeavyCoupon;
+        if (heavyWithoutReference(a) !== heavyWithoutReference(b)) return heavyWithoutReference(a) ? 1 : -1;
         const aBest = a.raw?.is_best_selling_variant === true || a.raw?.bestSellingVariant === true ? 1 : 0;
         const bBest = b.raw?.is_best_selling_variant === true || b.raw?.bestSellingVariant === true ? 1 : 0;
         if (bBest !== aBest) return bBest - aBest;
@@ -1634,7 +1581,19 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         }
         return a.cand.asin.localeCompare(b.cand.asin);
       });
-      const winner = sortedGroup[0];
+      // A best-selling color can be below the floor. Choose one dated regular
+      // offer in the existing priority order without counting the parent twice.
+      // Newcomers may compete within the fallback tier, never displace a
+      // primary offer. Use exactly the same coupon basis as that tier below.
+      const bandPrice = ({ cand, isNewcomerR59 }) => isNewcomerR59 ? newcomerPrice(cand)
+        : cand.band_offer?.net_effective_price_usd ?? cand.net_price_usd;
+      const regularSibling = e => e.isNewcomerR59
+        ? sortedGroup[0].isNewcomerR59 && !excludedNewcomer(e.cand) && !e.seedMergedUnverified &&
+          e.cand.keepa_dated_90d_verified && !!e.cand.keepa_steady_reference
+        : isPrimarySteady(e) && (!strict_mature_only || e.cand.age_days !== null) && !!e.cand.band_offer;
+      const regular = options.apply_selection_price_floor && sortedGroup.find(e =>
+        regularSibling(e) && bandPrice(e) >= floor);
+      const winner = regular && bandPrice(sortedGroup[0]) < floor ? regular : sortedGroup[0];
       const repVars = reportedVariationsByParent.get(parentKey) ?? null;
       const isMixedOrUnexpanded = parentsWithExcludedSibling.has(parentKey) || (repVars !== null && repVars > group.length);
       if (isMixedOrUnexpanded) {
@@ -1645,7 +1604,8 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
           : estimatedMixedParentWeight(winner.cand, repVars);
       }
       parentWinners.push(winner);
-      for (const sib of sortedGroup.slice(1)) {
+      for (const sib of sortedGroup) {
+        if (sib === winner) continue;
         const sibRecord = {
           asin: sib.cand.asin,
           parent_asin: parentKey,
@@ -1658,7 +1618,8 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
           reason_zh: `同父体（${parentKey}）变体去重，已保留代表子体 ${winner.cand.asin}，避免多变体重复加权父体月销`,
         };
         deduplicatedParentSiblings.push(sibRecord);
-        observedOutOfBandPeers.push(sibRecord);
+        observedOutOfBandPeers.push(regular && regularSibling(sib) && bandPrice(sib) < floor
+          ? { ...sibRecord, ...belowFloorRisk(sib.cand, bandPrice(sib)) } : sibRecord);
       }
     }
     keptCandidateEntries = [...standalone, ...parentWinners].sort((a, b) => a.cand.asin.localeCompare(b.cand.asin));
@@ -1697,7 +1658,6 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
     c.keepa_price_unsteady === true ||
     !primaryBucket(c);
 
-  const singleCouponFractionOf = c => c.single_coupon_fraction ?? c.discount_fraction;
   function rowAtBandPrice(row, fallbackPrice = row.net_price_usd) {
     const terms = !row.band_offer && fallbackPrice === row.net_price_usd && singleCouponFractionOf(row) < heavy_coupon_threshold
       ? listingDiscountTerms(row) : {};
@@ -1707,12 +1667,8 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
   }
 
   for (const item of candidates) {
-    const isAiNewcomerBucket = Boolean(
-      item.ai_qualitative_bucket &&
-      ['newcomer_reference', 'newcomer_launch_reference', 'newcomer_le_90d_launch_ref'].includes(item.ai_qualitative_bucket),
-    );
     const isNewcomer = (item.age_days !== null && item.age_days <= spiral_max_age_days) ||
-      (item.age_days === null && isAiNewcomerBucket);
+      (item.age_days === null && isNewcomerBucket(item.ai_qualitative_bucket));
     const isVeteran = !isNewcomer && (item.age_days !== null
       ? item.age_days >= effectiveVeteranMinAgeDays
       : !strict_mature_only);
@@ -1720,8 +1676,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
     const itemSingleCouponFrac = singleCouponFractionOf(item);
 
     if (isNewcomer) {
-      const newcomerAiExcluded = item.newcomer_clearance_or_war_watch ||
-        (!primaryBucket(item) && !isAiNewcomerBucket);
+      const newcomerAiExcluded = excludedNewcomer(item);
       if (!item.seed_merged_unverified_price && !newcomerAiExcluded) {
         newcomerCandidates.push(item);
       }
@@ -1777,6 +1732,7 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
       if (rejectedLegacyBoolInStrict && !item.keepa_undated_blocked && !item.keepa_window_under_90d_blocked) {
         watchReasons.push('legacy_keepa_steady_boolean_without_dated_curve');
       }
+      if (item.include_in_primary_band === false) watchReasons.push('price_reference_withheld');
       if (item.ai_qualitative_bucket && item.ai_qualitative_bucket !== 'primary_comparable') {
         watchReasons.push(item.ai_qualitative_bucket);
       }
@@ -1943,11 +1899,20 @@ export function analyzeMainstreamPriceBand(listings, options = {}) {
         : '临时参考价位带（老品波动观察期·暂取≤90天新品常规价）';
     }
     mainstreamPool = (keepaBacked.length > 0 ? keepaBacked : newcomerCandidates).map(c => ({
-      ...rowAtBandPrice(c, singleCouponFractionOf(c) >= heavy_coupon_threshold && c.keepa_dated_90d_verified
-        ? c.keepa_steady_reference?.price_usd : undefined),
+      ...rowAtBandPrice(c, newcomerPrice(c)),
       ...(allUnder90dBlueOcean ? { blue_ocean_under_90d_reference: true } : {}),
       ...(conditionalPostCouponObservation ? { conditional_post_coupon_observation: true } : {}),
     }));
+  }
+
+  // Apply the owner's entry floor only to prices that survived the comparison and history checks.
+  // Keep low competitors in the market sample, outside both margin anchors and price quantiles.
+  if (options.apply_selection_price_floor && !conditionalPostCouponObservation &&
+      mainstreamPool.some(row => row.keepa_dated_90d_verified && row.net_price_usd >= floor) &&
+      mainstreamPool.some(row => row.net_price_usd < floor)) {
+    const low = mainstreamPool.filter(row => row.net_price_usd < floor);
+    mainstreamPool = mainstreamPool.filter(row => row.net_price_usd >= floor);
+    observedOutOfBandPeers.unshift(...low.map(row => belowFloorRisk(row)));
   }
 
   const bandDatedVerified = mainstreamPool.length > 0 && mainstreamPool.every(r => r.keepa_dated_90d_verified === true);

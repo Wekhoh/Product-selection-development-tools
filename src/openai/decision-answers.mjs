@@ -11,29 +11,27 @@ export function indexDecisionRows(rows, offset = 0) {
 }
 
 function chunkDecisionPage(entries, maxEntries, makeInput, itemLabel) {
+  // Each normalized row adds its JSON bytes and, after the first row, one comma.
+  // Account for the target and the empty array only once per page.
+  const emptyBytes = Buffer.byteLength(JSON.stringify(makeInput([])));
   const chunks = [];
   let chunk = [];
+  let bytes = emptyBytes;
   for (const entry of entries) {
-    const tentative = [...chunk, entry];
-    const bytes = Buffer.byteLength(JSON.stringify(makeInput(tentative)), 'utf8');
-    if (bytes > MAX_DECISIONS_INPUT_JSON_BYTES && chunk.length === 0) {
-      throw new RangeError(
-        `Single ${itemLabel} "${entry.id}" + targetSpec exceeds 256 KiB /v1/decisions input_json limit (${bytes} bytes).`,
-      );
+    const rowBytes = Buffer.byteLength(JSON.stringify(entry.item));
+    if (emptyBytes + rowBytes > MAX_DECISIONS_INPUT_JSON_BYTES) {
+      const size = chunk.length ? '' : ` (${emptyBytes + rowBytes} bytes)`;
+      throw new RangeError(`Single ${itemLabel} "${entry.id}" + targetSpec exceeds 256 KiB /v1/decisions input_json limit${size}.`);
     }
-    if (tentative.length > maxEntries || bytes > MAX_DECISIONS_INPUT_JSON_BYTES) {
+    if (chunk.length >= maxEntries || (chunk.length && bytes + rowBytes + 1 > MAX_DECISIONS_INPUT_JSON_BYTES)) {
       chunks.push(chunk);
-      chunk = [entry];
-      if (Buffer.byteLength(JSON.stringify(makeInput(chunk)), 'utf8') > MAX_DECISIONS_INPUT_JSON_BYTES) {
-        throw new RangeError(
-          `Single ${itemLabel} "${entry.id}" + targetSpec exceeds 256 KiB /v1/decisions input_json limit.`,
-        );
-      }
-    } else {
-      chunk = tentative;
+      chunk = [];
+      bytes = emptyBytes;
     }
+    bytes += rowBytes + (chunk.length ? 1 : 0);
+    chunk.push(entry);
   }
-  if (chunk.length > 0) chunks.push(chunk);
+  if (chunk.length) chunks.push(chunk);
   return chunks;
 }
 
@@ -140,31 +138,26 @@ export function decisionRequestsAreMetadataOnly(requests) {
   });
 }
 
+function checkDecisionStatus(envelope, label, outer = false) {
+  if (envelope.error != null) {
+    throw new Error(`${label} reported error: ${String(envelope.error?.message || JSON.stringify(envelope.error))}`);
+  }
+  if (typeof envelope.status === 'string' && envelope.status !== 'completed') {
+    throw new Error(`${label} did not complete cleanly (status=${envelope.status}).`);
+  }
+  if (outer && typeof envelope.response_status === 'string' && envelope.response_status !== 'completed') {
+    throw new Error(`${label} provider envelope did not complete cleanly (response_status=${envelope.response_status}).`);
+  }
+  if (envelope.incomplete_details != null) {
+    throw new Error(`${label} returned incomplete_details and cannot be adopted.`);
+  }
+}
+
 function extractAnswersFromDecisionResponse(resp, respIdx) {
-  assertPlainObject(resp, `responses[${respIdx}]`);
-  if (resp.error !== undefined && resp.error !== null) {
-    throw new Error(`responses[${respIdx}] reported error: ${String(resp.error?.message || JSON.stringify(resp.error))}`);
-  }
-  if (typeof resp.status === 'string' && resp.status !== 'completed') {
-    throw new Error(`responses[${respIdx}] did not complete cleanly (status=${resp.status}).`);
-  }
-  if (typeof resp.response_status === 'string' && resp.response_status !== 'completed') {
-    throw new Error(`responses[${respIdx}] provider envelope did not complete cleanly (response_status=${resp.response_status}).`);
-  }
-  if (resp.incomplete_details !== null && resp.incomplete_details !== undefined) {
-    throw new Error(`responses[${respIdx}] returned incomplete_details and cannot be adopted.`);
-  }
-  if (isPlainObject(resp.response)) {
-    if (resp.response.error !== undefined && resp.response.error !== null) {
-      throw new Error(`responses[${respIdx}].response reported error: ${String(resp.response.error?.message || JSON.stringify(resp.response.error))}`);
-    }
-    if (typeof resp.response.status === 'string' && resp.response.status !== 'completed') {
-      throw new Error(`responses[${respIdx}].response did not complete cleanly (status=${resp.response.status}).`);
-    }
-    if (resp.response.incomplete_details !== null && resp.response.incomplete_details !== undefined) {
-      throw new Error(`responses[${respIdx}].response returned incomplete_details and cannot be adopted.`);
-    }
-  }
+  const label = `responses[${respIdx}]`;
+  assertPlainObject(resp, label);
+  checkDecisionStatus(resp, label, true);
+  if (isPlainObject(resp.response)) checkDecisionStatus(resp.response, label + '.response');
   if (resp.content_status === 'invalid') {
     throw new Error(`responses[${respIdx}] is marked content_status="invalid" and cannot be adopted.`);
   }
@@ -172,13 +165,10 @@ function extractAnswersFromDecisionResponse(resp, respIdx) {
     throw new Error(`responses[${respIdx}] returned incomplete Decisions answers.`);
   }
   const isAllRefusedEnvelope = resp.content_status === 'refused';
-  if (resp.ok === false && !isAllRefusedEnvelope) {
+  if (!isAllRefusedEnvelope && (resp.ok === false || resp.usable === false)) {
     const detail = resp.content_status || resp.status || 'unusable';
-    throw new Error(`responses[${respIdx}] is marked ok=false (${detail}) and cannot be adopted.`);
-  }
-  if (resp.usable === false && !isAllRefusedEnvelope) {
-    const detail = resp.content_status || resp.status || 'unusable';
-    throw new Error(`responses[${respIdx}] is marked unusable (${detail}) and cannot be adopted.`);
+    const state = resp.ok === false ? 'ok=false' : 'unusable';
+    throw new Error(`${label} is marked ${state} (${detail}) and cannot be adopted.`);
   }
   const list = resp.answers ?? resp.decisions ?? resp.response?.answers ?? resp.response?.decisions;
   if (!Array.isArray(list)) {
@@ -194,46 +184,37 @@ function extractAnswersFromDecisionResponse(resp, respIdx) {
   return list;
 }
 
-function validateChoiceProbabilitiesMap(rawMap, questionLabel, allowedChoices) {
-  if (Array.isArray(rawMap)) {
-    const validated = {};
-    for (let idx = 0; idx < rawMap.length; idx++) {
-      const entry = assertPlainObject(rawMap[idx], `${questionLabel}.probabilities[${idx}]`);
-      const choiceKey = typeof entry.value === 'string'
-        ? entry.value.trim()
-        : (typeof entry.choice === 'string' ? entry.choice.trim() : '');
-      if (!allowedChoices.includes(choiceKey)) {
-        throw new TypeError(
-          `Invalid probabilities[${idx}].value "${choiceKey}" on "${questionLabel}"; expected one of ${allowedChoices.join(', ')}.`,
-        );
-      }
-      if (Object.hasOwn(validated, choiceKey)) {
-        throw new TypeError(`Duplicate choice "${choiceKey}" in probabilities array on "${questionLabel}".`);
-      }
-      const probVal = entry.probability;
-      if (typeof probVal !== 'number' || !Number.isFinite(probVal) || probVal < 0 || probVal > 1) {
-        throw new RangeError(
-          `Invalid probabilities["${choiceKey}"] value (${String(probVal)}) on "${questionLabel}"; must be a finite number in [0, 1].`,
-        );
-      }
-      validated[choiceKey] = probVal;
-    }
-    return validated;
-  }
-  assertPlainObject(rawMap, `${questionLabel}.choice_probabilities`);
+function choiceName(entry) {
+  if (typeof entry.value === 'string') return entry.value.trim();
+  return typeof entry.choice === 'string' ? entry.choice.trim() : '';
+}
+
+function isProbability(value) {
+  return Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+function validateChoiceProbabilitiesMap(raw, questionLabel, allowedChoices) {
+  const list = Array.isArray(raw);
+  const field = list ? 'probabilities' : 'choice_probabilities';
+  if (!list) assertPlainObject(raw, `${questionLabel}.${field}`);
   const validated = {};
-  for (const [choiceKey, probVal] of Object.entries(rawMap)) {
-    if (!allowedChoices.includes(choiceKey)) {
-      throw new TypeError(
-        `Invalid choice_probabilities key "${choiceKey}" on "${questionLabel}"; expected one of ${allowedChoices.join(', ')}.`,
-      );
+  for (const [index, entry] of list ? raw.entries() : Object.entries(raw)) {
+    if (list) assertPlainObject(entry, `${questionLabel}.${field}[${index}]`);
+    const key = list ? choiceName(entry) : index;
+    if (!allowedChoices.includes(key)) {
+      const path = list ? `probabilities[${index}].value` : 'choice_probabilities key';
+      throw new TypeError(`Invalid ${path} "${key}" on "${questionLabel}"; expected one of ${allowedChoices.join(', ')}.`);
     }
-    if (typeof probVal !== 'number' || !Number.isFinite(probVal) || probVal < 0 || probVal > 1) {
+    if (list && Object.hasOwn(validated, key)) {
+      throw new TypeError(`Duplicate choice "${key}" in probabilities array on "${questionLabel}".`);
+    }
+    const value = list ? entry.probability : entry;
+    if (!isProbability(value)) {
       throw new RangeError(
-        `Invalid choice_probabilities["${choiceKey}"] value (${String(probVal)}) on "${questionLabel}"; must be a finite number in [0, 1].`,
+        `Invalid ${field}["${key}"] value (${String(value)}) on "${questionLabel}"; must be a finite number in [0, 1].`,
       );
     }
-    validated[choiceKey] = probVal;
+    validated[key] = value;
   }
   return validated;
 }
@@ -419,7 +400,7 @@ export function indexDecisionResponses(responses, expectedQuestionIds, {
   return answerByKey;
 }
 
-export function parseDecisionChoice(answer, questionId, { allowedChoices, refusedValue, label }) {
+export function parseDecisionChoice(answer, questionId, { allowedChoices, refusedValue, label, requireUniqueMax = false }) {
   if (answer.type === 'refusal') {
     return { value: refusedValue, refused: true, probabilities: null };
   }
@@ -436,13 +417,12 @@ export function parseDecisionChoice(answer, questionId, { allowedChoices, refuse
   }
   let value = answer.value ?? answer.choice ?? null;
   if (value === null && probabilities) {
-    let bestProbability = -1;
-    for (const [choice, probability] of Object.entries(probabilities)) {
-      if (probability > bestProbability) {
-        value = choice;
-        bestProbability = probability;
-      }
+    const max = Math.max(...Object.values(probabilities));
+    const best = Object.keys(probabilities).filter(key => probabilities[key] === max);
+    if (requireUniqueMax && best.length > 1) {
+      throw new TypeError("Missing explicit " + label + " choice for tied probabilities on " + questionId);
     }
+    value = best[0];
   }
   if (!allowedChoices.includes(value)) {
     throw new TypeError(
@@ -488,10 +468,8 @@ function validateDecisionAnswerAgainstQuestion(item, matchedEntry) {
     return `Decision answer "${matchedEntry.canonicalId}" returned type="${String(item.type)}", expected "${matchedEntry.questionType}".`;
   }
 
-  if (item.probability !== undefined && item.probability !== null) {
-    if (typeof item.probability !== 'number' || !Number.isFinite(item.probability) || item.probability < 0 || item.probability > 1) {
-      return `Decision answer "${matchedEntry.canonicalId}" has invalid probability (${String(item.probability)}); expected [0, 1].`;
-    }
+  if (item.probability != null && !isProbability(item.probability)) {
+    return `Decision answer "${matchedEntry.canonicalId}" has invalid probability (${String(item.probability)}); expected [0, 1].`;
   }
 
   if (matchedEntry.questionType === 'predicate') {
@@ -510,71 +488,33 @@ function validateDecisionAnswerAgainstQuestion(item, matchedEntry) {
   }
 
   if (matchedEntry.questionType === 'choice') {
-    const checkProbCollection = (probCollection, fieldName) => {
-      if (Array.isArray(probCollection)) {
-        const seenChoices = new Set();
-        let sum = 0;
-        for (let idx = 0; idx < probCollection.length; idx++) {
-          const entry = probCollection[idx];
-          if (!isPlainObject(entry)) {
-            return `Choice answer "${matchedEntry.canonicalId}" ${fieldName}[${idx}] must be an object.`;
-          }
-          const choiceVal = typeof entry.value === 'string'
-            ? entry.value.trim()
-            : (typeof entry.choice === 'string' ? entry.choice.trim() : '');
-          if (!choiceVal || !matchedEntry.allowedChoices.has(choiceVal)) {
-            return `Choice answer "${matchedEntry.canonicalId}" ${fieldName}[${idx}] contains unrequested choice "${sanitizeDiagnosticText(choiceVal)}".`;
-          }
-          if (seenChoices.has(choiceVal)) {
-            return `Choice answer "${matchedEntry.canonicalId}" ${fieldName} contains duplicate choice "${sanitizeDiagnosticText(choiceVal)}".`;
-          }
-          seenChoices.add(choiceVal);
-          const pv = entry.probability;
-          if (typeof pv !== 'number' || !Number.isFinite(pv) || pv < 0 || pv > 1) {
-            return `Choice answer "${matchedEntry.canonicalId}" ${fieldName}["${sanitizeDiagnosticText(choiceVal)}"] is out of [0, 1].`;
-          }
-          sum += pv;
-        }
-        if (sum > 1.05) {
-          return `Choice answer "${matchedEntry.canonicalId}" ${fieldName} probabilities sum to ${sum} (> 1.05).`;
-        }
-        return { count: seenChoices.size, error: null };
-      }
-      if (!isPlainObject(probCollection)) {
-        return { count: 0, error: `Choice answer "${matchedEntry.canonicalId}" ${fieldName} must be an array or object.` };
-      }
-      const keys = Object.keys(probCollection);
-      let sum = 0;
-      for (const k of keys) {
-        if (!matchedEntry.allowedChoices.has(k)) {
-          return { count: 0, error: `Choice answer "${matchedEntry.canonicalId}" ${fieldName} contains unrequested choice "${sanitizeDiagnosticText(k)}".` };
-        }
-        const pv = probCollection[k];
-        if (typeof pv !== 'number' || !Number.isFinite(pv) || pv < 0 || pv > 1) {
-          return { count: 0, error: `Choice answer "${matchedEntry.canonicalId}" ${fieldName}["${sanitizeDiagnosticText(k)}"] is out of [0, 1].` };
-        }
-        sum += pv;
-      }
-      if (sum > 1.05) {
-        return { count: 0, error: `Choice answer "${matchedEntry.canonicalId}" ${fieldName} probabilities sum to ${sum} (> 1.05).` };
-      }
-      return { count: keys.length, error: null };
-    };
-
+    // Both wire spellings may be present. Check them independently, including
+    // the transport's sum bound, before accepting either as a selected answer.
     let hasAnyChoiceProb = false;
-    if (item.choice_probabilities !== undefined && item.choice_probabilities !== null) {
-      const resCheck = checkProbCollection(item.choice_probabilities, 'choice_probabilities');
-      if (typeof resCheck === 'string') return resCheck;
-      if (resCheck.error) return resCheck.error;
-      hasAnyChoiceProb = resCheck.count > 0;
+    for (const field of ['choice_probabilities', 'probabilities']) {
+      const raw = item[field];
+      if (raw == null) continue;
+      const label = `Choice answer "${matchedEntry.canonicalId}" ${field}`;
+      const list = Array.isArray(raw);
+      if (!list && !isPlainObject(raw)) return `${label} must be an array or object.`;
+      const seen = new Set();
+      let sum = 0;
+      for (const [index, entry] of list ? raw.entries() : Object.entries(raw)) {
+        if (list && !isPlainObject(entry)) return `${label}[${index}] must be an object.`;
+        const key = list ? choiceName(entry) : index;
+        if ((list && !key) || !matchedEntry.allowedChoices.has(key)) {
+          const path = list ? `${label}[${index}]` : label;
+          return `${path} contains unrequested choice "${sanitizeDiagnosticText(key)}".`;
+        }
+        if (seen.has(key)) return `${label} contains duplicate choice "${sanitizeDiagnosticText(key)}".`;
+        seen.add(key);
+        const value = list ? entry.probability : entry;
+        if (!isProbability(value)) return `${label}["${sanitizeDiagnosticText(key)}"] is out of [0, 1].`;
+        sum += value;
+      }
+      if (sum > 1.05) return `${label} probabilities sum to ${sum} (> 1.05).`;
+      if (seen.size) hasAnyChoiceProb = true;
     }
-    if (item.probabilities !== undefined && item.probabilities !== null) {
-      const resCheck = checkProbCollection(item.probabilities, 'probabilities');
-      if (typeof resCheck === 'string') return resCheck;
-      if (resCheck.error) return resCheck.error;
-      hasAnyChoiceProb = hasAnyChoiceProb || resCheck.count > 0;
-    }
-
     const selected = item.value ?? item.choice ?? null;
     if (selected !== null) {
       if (typeof selected !== 'string' || !matchedEntry.allowedChoices.has(selected.trim())) {

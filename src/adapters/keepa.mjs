@@ -797,8 +797,14 @@ export function buildKeepaPeerFactsForMarketJudge(parsed, context = {}, maxBytes
   if (!parsed || parsed.ok === false) return null;
   const window = parsed.window_90d;
   const days = new Map();
+  const coverage = context.price_coverage && window?.runs?.length ? { priced: 0, span: 0, max_gap: 0 } : null;
   for (const run of window?.runs ?? []) {
     if (finite(run.value)) days.set(run.value, (days.get(run.value) ?? 0) + run.count);
+    if (coverage) {
+      coverage.span += run.count;
+      if (finite(run.value)) coverage.priced += run.count;
+      if (run.value === null) coverage.max_gap = Math.max(coverage.max_gap, run.count);
+    }
   }
   const plateaus = parsed.price_plateaus_90d ?? [...days].sort((a, b) => b[1] - a[1]).slice(0, 6)
     .map(([price_usd, count]) => ({ price_usd, days: count, share_pct: round2(100 * count / window.sampled_days) }));
@@ -833,6 +839,8 @@ export function buildKeepaPeerFactsForMarketJudge(parsed, context = {}, maxBytes
     ...(parsed.undated_sample_median_usd != null && { undated_sample_median_usd: parsed.undated_sample_median_usd }),
     ...(parsed.status === 'package_snapshot_only' && { status: parsed.status, package_snapshot: parsed.package_snapshot }),
   };
+  // Reserve space for actual observations instead of an omitted null field.
+  if (context.omit_unknown_review_origin && facts.written_review_origin_sample === null) delete facts.written_review_origin_sample;
   const bytes = () => Buffer.byteLength(JSON.stringify(facts));
   if (bytes() > maxBytes && facts.main_image_ref) {
     facts.main_image_ref = 'sha256:' + sha256Hex(String(facts.main_image_ref));
@@ -854,14 +862,31 @@ export function buildKeepaPeerFactsForMarketJudge(parsed, context = {}, maxBytes
     [facts.price_plateaus_90d, plateaus.slice(0, 6)],
     [facts.window_90d_price_delta, largestChanges(changes, row => row.to - row.from)],
   ];
+  // Price eligibility depends on the actual retail set. Keep the strongest dated
+  // changes and the listing before spending the rest of the budget on history.
+  const listingLimit = context.listing_limit;
   for (let i = 0; i < 12; i++) {
     for (const [output, candidates] of groups) {
       if (!candidates[i]) continue;
       output.push(candidates[i]);
-      if (bytes() > maxBytes) output.pop();
+      if (bytes() > (i === 0 && listingLimit ? listingLimit : maxBytes)) output.pop();
+    }
+    if (i === 0 && listingLimit) {
+      for (const [key, value] of excerpts) {
+        // Ordinary complete fields can exceed the small-pack history target.
+        // Oversize descriptions use only the remaining excerpt allowance.
+        const limit = Buffer.byteLength(value) > listingLimit ? maxBytes : listingLimit;
+        fitJsonTextField(facts, key, value, limit);
+      }
     }
   }
-  for (const [key, value] of excerpts) fitJsonTextField(facts, key, value, maxBytes);
+  if (!listingLimit) for (const [key, value] of excerpts) fitJsonTextField(facts, key, value, maxBytes);
   for (const rows of [facts.aligned_review_events, facts.window_90d_price_delta]) rows.sort((a, b) => a.date.localeCompare(b.date));
+  // Fit the same evidence first. Two coupon fractions in wire order free the bytes for coverage.
+  if (context.price_coverage) {
+    facts.coupon = [facts.coupon_summary.current_fraction, facts.coupon_summary.regular_fraction_90d];
+    delete facts.coupon_summary;
+    if (coverage) facts.price_days = coverage;
+  }
   return facts;
 }

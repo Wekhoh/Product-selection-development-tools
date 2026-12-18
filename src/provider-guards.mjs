@@ -636,9 +636,12 @@ export function verifyReviewVariantOwnership(reviews, {
   };
 }
 
-export function bindNativeReviewVariant(review, targetVariantSku, targetAsin, skuTokens, { archived = false } = {}) {
+export function bindNativeReviewVariant(review, targetVariantSku, targetAsin, skuTokens, { archived = false, recheckChild = true } = {}) {
+  // A normalized SKU label can occur on several children. Recheck the raw child before projection drops it.
+  const verifiedChild = recheckChild && targetAsin && review.sku_verified === true &&
+    nonemptyStr(review.childAsin ?? review.child_asin ?? review.variant_asin);
   const suppliedSku = Array.isArray(review.skus) || (!archived && (nonemptyStr(review.sku) || nonemptyStr(review.skus) ||
-    (nonemptyStr(review.variant_sku) && review.sku_verified == null)));
+    (nonemptyStr(review.variant_sku) && review.sku_verified == null) || verifiedChild));
   if (!suppliedSku || (!targetVariantSku && !targetAsin && !skuTokens?.length)) return review;
   const tokens = skuTokens?.length ? skuTokens : (targetVariantSku ? [targetVariantSku] : []);
   const result = verifyReviewVariantOwnership([review], { target_asin: targetAsin, target_sku_tokens: tokens, archived });

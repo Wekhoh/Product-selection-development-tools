@@ -7,18 +7,20 @@ import { withSelectionWorkflowHooks } from '../src/cli/selection-run.mjs';
 import { createSelectionExecutors } from '../src/selection-review.mjs';
 import { SelectionRunJournal } from '../src/selection-loop-journal.mjs';
 import { runOptionalTerraWorkflowTask } from '../src/pipeline.mjs';
+import { readSelectionWorkflowLine } from '../src/selection-evidence.mjs';
 import { cosineSimilarity, embedText, EMBEDDING_MODEL, semanticText, storedVector } from '../src/openai/embeddings.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import {
   OpenAiClient, buildBatchJsonl, buildWorkflowTaskRequest, executeIdempotentTask, openOpenAiBudgetLedger,
   reserveExternalLookup, workflowLogicalRequestId,
 } from '../src/openai/index.mjs';
-import { makeActivatedTestBudgetDb, runCliMem, withTempDirAsync } from './helpers/test-fixtures.mjs';
+import { configureTestBudget, makeActivatedTestBudgetDb, makeBatchOutputLine, runCliMem, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const entry = { form_id: 'synthetic-bracket', spec_version: 1, source_channel: 'reddit',
   reverse_receipts: [{ provider: 'sif', receipt_ref: 'synthetic:lookup', terms: [{ query: 'desk bracket' }] }] };
 const selection = { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-  main_entries: ['desk bracket'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] };
+  main_entries: ['desk bracket'], long_tail_opportunistic_terms: [], excluded_brand_terms: [],
+  market_search_terms: ['desk bracket'], selection_reason: 'Competitor traffic.' };
 
 function completed(id) {
   return Response.json({ id, status: 'completed', model: 'gpt-6.1-terra', usage: { input_tokens: 10, output_tokens: 8 },
@@ -330,6 +332,61 @@ test('reservoir lead sets keep one request identity across order changes but new
   };
   assert.equal(id('one', [a, b]), id('one', [b, a]));
   assert.notEqual(id('two', [a, b]), id('one', [a, b]));
+});
+
+test('explicit Batch recovery replays only the requested line and never creates a replacement', async t => {
+  const ledger = openOpenAiBudgetLedger(':memory:', { testMode: true });
+  t.after(() => ledger.close());
+  configureTestBudget(ledger);
+  const client = new OpenAiClient({ ledger, testMode: true, fetchImpl: assert.fail });
+  const task = 'main-purchase-entry';
+  const body = buildWorkflowTaskRequest(task, entry);
+  const request = { ...body, instructions: 'Revised entry instructions.' };
+  const target = { client, task, input: entry, request, archivedRequests: [body],
+    recoveryBatchId: 'batch_target', recoveryCustomId: 'line' };
+  const built = buildBatchJsonl([{ custom_id: 'line', body, workflow_context: { task, input: entry } }]);
+  const batch = ledger.reserveBillableRequest({ endpoint: '/v1/batches', model: body.model, reservedCents: 2,
+    logicalRequestId: 'synthetic-batch', payloadSha256: sha256Hex(built.jsonl), batchManifest: built.batch_manifest });
+  ledger.savePrivatePayload(batch.attempt_id, 'batch_output', Buffer.from(makeBatchOutputLine('line', JSON.stringify(selection))));
+  ledger.recordTerminalOutcome(batch.attempt_id, { status: 'completed', contentStatus: 'usable', usageCostMicros: 1500,
+    providerResponseId: 'batch_target', rawReceipt: { id: 'batch_target', status: 'completed' } });
+
+  // The newer prompt has an unresolved submission. Its charge must remain fenced.
+  const direct = ledger.reserveBillableRequest({ endpoint: '/v1/responses', model: body.model, reservedCents: 2,
+    logicalRequestId: workflowLogicalRequestId(task, entry, request), payloadSha256: sha256Hex(canonicalJson(request)) });
+  ledger.markPendingRecovery(direct.attempt_id, { reason: 'Timeout.' });
+  const result = await executeIdempotentTask(target);
+  assert.deepEqual([result.attempt_id, result.batch_custom_id, result.usable, result.usage_cost_micros],
+    [batch.attempt_id, 'line', true, 0]);
+  await assert.rejects(executeIdempotentTask({ ...target, recoveryCustomId: 'other' }), /Batch/);
+  await assert.rejects(executeIdempotentTask({ ...target, input: { ...entry, spec_version: 2 } }), /Batch/);
+  assert.equal((await executeIdempotentTask({ client, task, input: entry, request })).fenced, true);
+});
+
+test('a paid V4 review retains its native child and SKU through replay, admission and Batch', async () => {
+  const task = 'review-judge';
+  const input = { form_id: 'test-roll', spec_version: 1, item_id: 'feasible_light_differentiation', target_variant_sku: 'Blue',
+    target_variant_asin: 'B012345678', candidate_spec: { color: 'Blue' }, evidence_refs: ['r1'],
+    reviews: [{ review_id: 'r1', text: 'bad clasp', star: 1, sku: 'Blue', childAsin: 'B012345678' }] };
+  // Original V4 builder, frozen at 954bba6ae26f.
+  const logical_request_id = 'wf:review-judge:fcf359b458d7440ef385769dc404dbfab7265734d0e98e45cb56968d578064b7';
+  const result = { schema_version: 1, contract: 'PainPointAndRubricJudge', item_id: input.item_id, status: 'supported',
+    support_level: 'strong', reason: 'Tighten the clasp', evidence_refs: ['r1'], counter_evidence: [],
+    review_citations: [{ review_id: 'r1', sku_verified: true, variant_sku: 'Blue', excerpt: 'bad clasp' }] };
+  const prior = { attempt_id: 'original', status: 'completed', content_status: 'usable', logical_request_id };
+  const client = { ledger: { getAttemptByLogicalId: id => id === logical_request_id ? prior : null }, createResponse: assert.fail,
+    replayWorkflowReceipt(attempt, body) {
+      assert.equal(attempt, prior.attempt_id);
+      const batch = buildBatchJsonl([{ custom_id: 'line', body, workflow_context: { task, input } }]);
+      const context = batch.line_specs.line.workflow_context;
+      assert.equal(context.input.reviews[0].sku_verified, true);
+      assert.equal(context.logical_request_id, logical_request_id);
+      return { ...prior, usable: true, output_text: JSON.stringify(result) };
+    } };
+  const saved = await runOptionalTerraWorkflowTask(task, input, { client, policy: { cacheOnly: true } });
+  assert.equal(saved.status, 'ready', saved.reason);
+  const receipt = { task, result, status: 'ready', content_status: 'usable', receipt: { logical_request_id } };
+  assert.ok(readSelectionWorkflowLine({ input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) }, task));
 });
 
 test('a projected return-diagnosis source retains its exact single-task spec identity inside Batch', () => {

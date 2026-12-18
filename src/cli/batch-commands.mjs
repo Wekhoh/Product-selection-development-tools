@@ -8,7 +8,7 @@ import { readFile } from 'node:fs/promises';
 import { Writable } from 'node:stream';
 import { dirname, resolve } from 'node:path';
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
-import { sha256Hex } from '../store.mjs';
+import { nonemptyStr, sha256Hex } from '../utils/objects.mjs';
 import { resolveWorkflowImages } from '../selection-artifacts.mjs';
 import { sanitizeWorkflowEvidence } from '../contracts.mjs';
 import { toUsSiteCalendarDate } from '../observations.mjs';
@@ -50,23 +50,20 @@ function summarizeBatchPollOutput(polled, {
   const parsedOutput = polled?.parsed_output ?? null;
   const parsedError = polled?.parsed_error ?? null;
   const reconciliation = polled?.reconciliation ?? null;
-  const parsedOutputCount = parsedOutput
-    ? (Number.isSafeInteger(parsedOutput.total_lines)
-      ? parsedOutput.total_lines
-      : (Array.isArray(parsedOutput.results) ? parsedOutput.results.length : 0))
-    : (downloadRequested ? 0 : undefined);
-  const parsedErrorCount = parsedError
-    ? (Number.isSafeInteger(parsedError.total_lines)
-      ? parsedError.total_lines
-      : (Array.isArray(parsedError.results) ? parsedError.results.length : 0))
-    : (downloadRequested ? 0 : undefined);
+  const lineCount = file => {
+    if (!file) return downloadRequested ? 0 : undefined;
+    if (Number.isSafeInteger(file.total_lines)) return file.total_lines;
+    return Array.isArray(file.results) ? file.results.length : 0;
+  };
+  const parsedOutputCount = lineCount(parsedOutput);
+  const parsedErrorCount = lineCount(parsedError);
   const inputFileId = polled?.batch?.input_file_id ?? null;
 
   const batchErrors = Array.isArray(polled?.batch_errors) && polled.batch_errors.length > 0
     ? polled.batch_errors
     : (Array.isArray(polled?.batch?.errors?.data) && polled.batch.errors.data.length > 0 ? polled.batch.errors.data : null);
 
-  return {
+  const result = {
     mode,
     batch_id: polled?.batch_id ?? batchId ?? null,
     batch_status: polled?.batch_status ?? polled?.status ?? null,
@@ -92,6 +89,7 @@ function summarizeBatchPollOutput(polled, {
     ...(receipt ? { receipt } : {}),
     ...extra,
   };
+  return { result, ok: polled.ok !== false };
 }
 
 /**
@@ -119,32 +117,20 @@ export async function runOpenAiBatchBuildCommand({ values, streams, helpers }) {
   const inputPath = resolve(requireOption(values.input, 'input'));
   const outputPath = resolve(requireOption(values.output, 'output'));
   const rawPayload = await readJsonFileSafe(inputPath, 'OpenAI Batch 任务输入文件');
-  const rawItems = Array.isArray(rawPayload)
-    ? rawPayload
-    : (Array.isArray(rawPayload?.items)
-      ? rawPayload.items
-      : (Array.isArray(rawPayload?.requests) ? rawPayload.requests : null));
-  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+  const rawItems = [rawPayload, rawPayload?.items, rawPayload?.requests].find(Array.isArray);
+  if (!rawItems?.length) {
     throw new Phase2CliError('Batch 输入 JSON 必须为非空数组，或包含非空 items[] 数组的对象。');
   }
 
   const options = { model: 'gpt-6.1-terra', reasoningEffort: 'xhigh', ...workflowSearchOptions(task, values['max-tool-calls']) };
+  const isObject = value => value && typeof value === 'object' && !Array.isArray(value);
   const items = rawItems.map((rawItem, idx) => {
-    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
-      throw new Phase2CliError(`Batch 第 ${idx + 1} 项必须为 JSON 对象。`);
-    }
-    const customId = typeof rawItem.custom_id === 'string' && rawItem.custom_id.trim()
-      ? rawItem.custom_id.trim()
-      : (typeof rawItem.customId === 'string' && rawItem.customId.trim()
-        ? rawItem.customId.trim()
-        : `${task}-${idx + 1}`);
-    const taskPayload = rawItem.input && typeof rawItem.input === 'object' && !Array.isArray(rawItem.input)
-      ? rawItem.input
-      : (() => {
-        const { custom_id: _c1, customId: _c2, ...rest } = rawItem;
-        return rest;
-      })();
-    return { custom_id: customId, input: taskPayload };
+    if (!isObject(rawItem)) throw new Phase2CliError(`Batch 第 ${idx + 1} 项必须为 JSON 对象。`);
+    const { custom_id, customId, ...payload } = rawItem;
+    return {
+      custom_id: [custom_id, customId].find(nonemptyStr)?.trim() ?? `${task}-${idx + 1}`,
+      input: isObject(rawItem.input) ? rawItem.input : payload,
+    };
   });
 
   const manifest = sanitizeWorkflowEvidence({ task, options, items }, 'workflow Batch manifest');
@@ -198,6 +184,7 @@ export async function runOpenAiBatchPollCommand({
 }) {
   const { Phase2CliError, requireOption, checkOperatorPayload, spendReceipt } = helpers;
   const downloadOutput = values['download-output'] === true;
+  const readReceipt = attemptId => spendReceipt(ledger, attemptId, accountScope);
 
   if (submitJsonlPath && values['batch-id']) {
     throw new Phase2CliError('--submit-jsonl 与 --batch-id 不能同时传入；请二选一。');
@@ -210,48 +197,39 @@ export async function runOpenAiBatchPollCommand({
   if (submitJsonlPath) {
     const jsonlText = await readFile(submitJsonlPath, 'utf8');
     checkOperatorPayload(jsonlText);
-    const parsedInput = parseBatchInputJsonl(jsonlText, { defaultEndpoint: '/v1/responses' });
-    const wireRequests = parsedInput.requests.map(({ workflow_context, ...request }) => request);
+    const { requests, endpoint } = parseBatchInputJsonl(jsonlText);
+    const wireRequests = requests.map(({ workflow_context, ...request }) => request);
     const boundRequests = companion ? workflowRequestsFromManifest(companion, wireRequests) : wireRequests;
-    const built = buildBatchJsonl(boundRequests, {
-      endpoint: parsedInput.endpoint, accountScope,
-      allowAstraApi: false,
-    });
-    const { logicalId, prior } = findBatchAttempt(ledger, accountScope, parsedInput.endpoint, built);
+    const built = buildBatchJsonl(boundRequests, { endpoint, accountScope, allowAstraApi: false });
+    const { logicalId, prior } = findBatchAttempt(ledger, accountScope, endpoint, built);
+    const requestInfo = { request_count: built.line_count, custom_ids: built.custom_ids };
+    const reuse = { reused_existing_attempt: true, duplicate_post_prevented: true };
+
+    // A fresh upload already bound its source manifest. Reattach the companion only on recovery.
+    const pollSubmission = async (batchId, attemptId) => {
+      const polled = await client.retrieveBatch(batchId, {
+        ...policy, maxRetries: 0, attemptId,
+        ...(prior && { workflowManifest: companion }),
+        downloadOutput,
+      });
+      return summarizeBatchPollOutput(polled, {
+        mode: prior ? 'recovered_existing_batch' : 'submitted',
+        batchId, attemptId,
+        receipt: readReceipt(attemptId),
+        downloadRequested: downloadOutput,
+        extra: { ...(prior && reuse), logical_request_id: logicalId, ...requestInfo },
+      });
+    };
+
     if (prior) {
-      if (prior.provider_response_id) {
-        const polled = await client.retrieveBatch(prior.provider_response_id, {
-          ...policy,
-          maxRetries: 0,
-          attemptId: prior.attempt_id,
-          workflowManifest: companion,
-          downloadOutput,
-        });
-        const receipt = spendReceipt(ledger, prior.attempt_id, accountScope);
-        const result = summarizeBatchPollOutput(polled, {
-          mode: 'recovered_existing_batch',
-          batchId: prior.provider_response_id,
-          attemptId: prior.attempt_id,
-          receipt,
-          downloadRequested: downloadOutput,
-          extra: {
-            reused_existing_attempt: true,
-            duplicate_post_prevented: true,
-            logical_request_id: logicalId,
-            request_count: built.line_count,
-            custom_ids: built.custom_ids,
-          },
-        });
-        return { result, ok: polled.ok !== false };
-      }
+      if (prior.provider_response_id) return pollSubmission(prior.provider_response_id, prior.attempt_id);
 
       const uploadedFileId = prior.batch_manifest?.uploaded_file_id ?? prior.batch_manifest?.input_file_id ?? null;
-      const receipt = spendReceipt(ledger, prior.attempt_id, accountScope);
+      const receipt = readReceipt(prior.attempt_id);
       const isRejected = prior.status === 'rejected';
       const result = {
         mode: isRejected ? 'prior_attempt_rejected' : 'pending_recovery_blocked',
-        reused_existing_attempt: true,
-        duplicate_post_prevented: true,
+        ...reuse,
         fenced: prior.status === 'pending_recovery' || prior.status === 'in_progress',
         attempt_id: prior.attempt_id,
         logical_request_id: logicalId,
@@ -259,8 +237,7 @@ export async function runOpenAiBatchPollCommand({
         file_id: uploadedFileId,
         batch_id: null,
         batch_status: prior.status,
-        request_count: built.line_count,
-        custom_ids: built.custom_ids,
+        ...requestInfo,
         reason: isRejected
           ? 'Existing Batch submission attempt was previously rejected; fix input before submitting a new batch.'
           : 'Existing Batch submission attempt has no confirmed batch_id; refusing duplicate POST. Reconcile or inspect provider state before retrying.',
@@ -274,27 +251,15 @@ export async function runOpenAiBatchPollCommand({
     }
     const submitted = await client.submitBatch({
       requests: boundRequests,
-      endpoint: parsedInput.endpoint,
+      endpoint,
       completion_window: '24h',
     }, { ...policy, maxRetries: 0, logicalRequestId: logicalId });
     if (submitted.reused_from_ledger) {
       return { ok: true, result: { ...submitted, mode: 'reused_from_ledger', request_count: built.line_count } };
     }
     const resolvedAttemptId = submitted.attempt_id ?? ledger.getAttemptByLogicalId(logicalId, { accountScope })?.attempt_id ?? null;
-    if (downloadOutput && submitted.batch_id) {
-      const polled = await client.retrieveBatch(submitted.batch_id, {
-        ...policy, maxRetries: 0, attemptId: resolvedAttemptId, downloadOutput: true,
-      });
-      return {
-        result: summarizeBatchPollOutput(polled, {
-          mode: 'submitted', batchId: submitted.batch_id, attemptId: resolvedAttemptId, downloadRequested: true,
-          receipt: spendReceipt(ledger, resolvedAttemptId, accountScope),
-          extra: { logical_request_id: logicalId, request_count: built.line_count, custom_ids: built.custom_ids },
-        }),
-        ok: polled.ok !== false,
-      };
-    }
-    const receipt = resolvedAttemptId ? spendReceipt(ledger, resolvedAttemptId, accountScope) : null;
+    if (downloadOutput && submitted.batch_id) return pollSubmission(submitted.batch_id, resolvedAttemptId);
+    const receipt = resolvedAttemptId ? readReceipt(resolvedAttemptId) : null;
     const inputFileId = submitted.input_file_id ?? null;
     const result = {
       mode: 'submitted',
@@ -304,8 +269,7 @@ export async function runOpenAiBatchPollCommand({
       batch_status: submitted.batch_status ?? submitted.status ?? null,
       attempt_id: resolvedAttemptId,
       logical_request_id: submitted.logical_request_id ?? logicalId,
-      request_count: built.line_count,
-      custom_ids: built.custom_ids,
+      ...requestInfo,
       receipt,
       ...(submitted.batch_manifest?.reused_workflow_lines
         ? { reused_workflow_lines: submitted.batch_manifest.reused_workflow_lines } : {}),
@@ -314,32 +278,22 @@ export async function runOpenAiBatchPollCommand({
   }
 
   const batchId = requireOption(values['batch-id'], 'batch-id');
-  const explicitAttemptId = typeof values.attempt === 'string' && values.attempt.trim()
-    ? values.attempt.trim()
-    : null;
-  const autoBoundAttempt = explicitAttemptId
-    ? null
-    : ledger.getAttemptByProviderResponseId(batchId, { accountScope, endpoint: '/v1/batches' });
-  const resolvedAttemptId = explicitAttemptId ?? autoBoundAttempt?.attempt_id ?? null;
+  const explicitAttemptId = nonemptyStr(values.attempt) ? values.attempt.trim() : null;
+  const resolvedAttemptId = explicitAttemptId ??
+    ledger.getAttemptByProviderResponseId(batchId, { accountScope, endpoint: '/v1/batches' })?.attempt_id ?? null;
 
-  const pollPolicy = {
+  const polled = await client.retrieveBatch(batchId, {
     ...policy,
     maxRetries: 0,
     ...(resolvedAttemptId ? { attemptId: resolvedAttemptId } : { bindPendingRecoveryByManifest: true }),
     downloadOutput,
     workflowManifest: companion,
-  };
-  const polled = await client.retrieveBatch(batchId, pollPolicy);
-  const finalAttemptId = resolvedAttemptId ?? polled?.attempt_id ?? null;
-  const receipt = finalAttemptId ? spendReceipt(ledger, finalAttemptId, accountScope) : null;
-  const result = summarizeBatchPollOutput(polled, {
-    mode: 'polled',
-    batchId,
-    attemptId: finalAttemptId,
-    receipt,
-    downloadRequested: downloadOutput,
   });
-  return { result, ok: polled.ok !== false };
+  const attemptId = resolvedAttemptId ?? polled?.attempt_id ?? null;
+  return summarizeBatchPollOutput(polled, {
+    batchId, attemptId, downloadRequested: downloadOutput,
+    receipt: attemptId ? readReceipt(attemptId) : null,
+  });
 }
 
 /**
@@ -488,7 +442,10 @@ export async function runDailyWorkflowBatchCommand({
     : (typeof spec.report_dir === 'string' && spec.report_dir.trim() ? resolve(dirname(inputPath), spec.report_dir.trim()) : null);
 
   const receiptBatch = isSelectionReceiptBatch(spec) ? spec : (spec.selection_evidence || spec.form?.form_id && spec.demand_pages)
-    ? { as_of_date: asOfDate, candidates: [spec] } : null;
+    ? { as_of_date: asOfDate, candidates: [spec], fx_snapshot: spec.fx_snapshot,
+        batch_started_at: spec.batch_started_at, batch_completed_at: spec.batch_completed_at,
+        allow_cross_day_advance: spec.allow_cross_day_advance, discovery_source_receipts: spec.discovery_source_receipts,
+        raw_receipt_files: spec.raw_receipt_files } : null;
   if (receiptBatch) {
     if (command !== 'daily-batch' && receiptBatch.candidates.length !== 1) throw new Phase2CliError('单品原始回执模式每次仅支持 1 个候选。');
     const sourceBatch = command === 'daily-batch' && explicitLimit !== undefined
@@ -500,7 +457,7 @@ export async function runDailyWorkflowBatchCommand({
       rescan, dispatchBatchId: values['batch-id'], serviceTier: values['service-tier'] ?? 'default',
       ownerRescanGate4: rescan && !values.offline && !hasDryRun
         ? { enabled: true, ...(values['codex-bin'] && { codexBin: values['codex-bin'] }) } : null,
-      providers: testHooks?.selectionProviders, openaiHooks,
+      providers: testHooks?.selectionProviders, openaiHooks, ownerSampleChecks: values.ownerSampleChecks,
       spec: sourceBatch, asOfDate, batchId: values['batch-id'] ?? spec.batch_id, reportDir: requestedReportDir,
       receiptStoreDir: values['receipt-store-dir'] ? resolve(values['receipt-store-dir'])
         : spec.receipt_store_dir ? resolve(dirname(inputPath), spec.receipt_store_dir)

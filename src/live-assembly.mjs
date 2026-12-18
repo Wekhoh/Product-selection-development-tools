@@ -5,26 +5,28 @@ export { buildVerifiedComparableDemandMetric };
  * Incomplete kits keep zero verified sets. Their photos remain available for inspection.
  * A single scoreBatch result feeds SQLite evaluations, calibration tracking and the report.
  */
+import { existsSync } from 'node:fs';
 import { mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { CanonicalEvidenceReader, readEvidenceOriginal } from './canonical-evidence-reader.mjs';
+import { CanonicalEvidenceReader, completedReceiptLookup, readEvidenceOriginal, googleTrendsCheck, marketTrendQueries } from './canonical-evidence-reader.mjs';
 import { inspectMcpReceiptBilling, resolveReceiptFile, terminalReceiptPage } from './adapters/index.mjs';
 import { assertNoRawPii, isShenzhenDestination, containsSecretToken, invalid1688ReadbackField, serializeRedactedResultBytes } from './contracts.mjs';
 import { loadJsonRelative, unwrapCliTaskPayload } from './adapters/task-receipt.mjs';
 import { verifySavedCodexReceipt } from './receipt-verifier.mjs';
 import { attachStoreDiscoveryProvenance, containsCompanionQuery } from './discovery.mjs';
-import { evaluationSpecification, qualifyingPresentationSpecs, scoredEvaluationPeriods } from './candidate-specification.mjs';
-import { selectionObservationWindow, toUsSiteCalendarDate } from './observations.mjs';
-import { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
+import { evaluationSpecification, qualifyingPresentationSpecs, scoredEvaluationPeriods, targetListing } from './candidate-specification.mjs';
+import { batchFxSnapshot, selectionObservationWindow, toUsSiteCalendarDate } from './observations.mjs';
+import { buildEvergreenPriceRange2027, computeSteadyStateVolumetricHeadhaul2027 } from './evergreen-scenario.mjs';
 export { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from './evergreen-scenario.mjs';
-import { classifySizeTier2027, computeOrderPlan, getFba2027RateTableSnapshot, saleableSetCoverageIssues } from './fba-calculator.mjs';
+import { accessoryCompletion, classifySizeTier2027, computeOrderPlan, evaluateSingleFactoryCompleteKit, getFba2027RateTableSnapshot, normalizeExpectedComponentsList, saleableSetCoverageIssues, usesBareGoodsScreening } from './fba-calculator.mjs';
 import { deriveSelectionPricing, ingestTrialSpecification, resolveStage1QualitativeJudgments } from './raw-ingest.mjs';
-import { assertNoVisuallyExcludedScenarios, bindMarketFacts, observedScenarioRecipes, deriveSelectionReference, readSelectionEvidence, readSelectionWorkflowLine, selectionScenarioInputs, verifiedSelectionQuote } from './selection-evidence.mjs';
-import { PASSED_1688_VISION_VERDICTS, factorySearchState } from './sourcing-factories.mjs';
+import { assertNoVisuallyExcludedScenarios, bindMarketFacts, observedPriceOffers, deriveSelectionReference,
+  readSelectionEvidence, readSelectionWorkflowLine, selectionUnitInputs, selectionQuoteSet } from './selection-evidence.mjs';
+import { acceptedKitVision, advisoryDomesticFreight, factorySearchState, kitVisionConflict, ownerConfirmedSamplePackage, quotedComponents, selectedSkuConflict, completionDisclosure } from './sourcing-factories.mjs';
 import { readOfferRankReceipt } from './adapters/task-receipt.mjs';
-import { qualitativeRubricAnchors, applyCardReview, createSelectionExecutors, dispatchMissingCardStep5, expectedRubricInputShas, isIncompleteRightsPrescreen, readCardStep5Receipts } from './selection-review.mjs';
+import { qualitativeRubricAnchors, applyCardReview, createSelectionExecutors, dispatchMissingCardStep5, expectedRubricInputShas, isIncompleteRightsPrescreen, readCardStep5Receipts, staleRubric } from './selection-review.mjs';
 import { matchesReviewedEconomics } from './card-review-packet.mjs';
 import { attachAssemblyLedger } from './selection-ledger.mjs';
 import { privateBatchWithReviewFiles, readAssemblyReviewImages } from './review-attachments.mjs';
@@ -110,91 +112,13 @@ function agreesWithSetCheckout(lines, attributes) {
   } catch { return false; }
 }
 
-function resolveFactoryPackage(quote, findings, physicalSpec) {
-  const isBareProductOnly = findings?.package_basis === 'bare_product_only' || findings?.pkg_source === 'bare_product_only';
-  const structuredSidesMm = [findings?.pkg_length_mm, findings?.pkg_width_mm, findings?.pkg_height_mm];
-  const hasStructuredSides = !isBareProductOnly && structuredSidesMm.every(mm => finite(mm) && mm > 0);
-  const reportedDimensions = !isBareProductOnly ? findings?.package_dimensions_mm : null;
-  const weightGrams = !isBareProductOnly ? (findings?.pkg_weight_g ?? findings?.package_weight_g) : null;
-  const parts = reportedDimensions?.trim().split(/\s*[×x*]\s*/i) ?? [];
-  const sidesMm = hasStructuredSides ? structuredSidesMm : parts.map(part => Number(part.replace(/\s*(?:mm|毫米)$/i, '')));
-  const hasSides = sidesMm.length === 3 && sidesMm.every(side => finite(side) && side > 0);
-  const [length_cm, width_cm, height_cm] = sidesMm.map(mm => mm / 10);
-  const measured = { ...(hasSides ? { length_cm, width_cm, height_cm } : {}),
-    ...(weightGrams == null ? {} : { unit_weight_kg: weightGrams / 1000 }) };
-  const rawTrimFeasibility = findings?.packaging_trim_feasibility ?? quote.packaging_trim_feasibility ??
-    quote.pkg?.packaging_trim_feasibility ?? quote.pkg_cm?.packaging_trim_feasibility;
-  const normalizedTrimFeasibility =
-    rawTrimFeasibility === 'not_feasible_bare_product_blocks' ||
-    rawTrimFeasibility === 'no_void_cannot_trim' ||
-    rawTrimFeasibility === 'infeasible_rigid_flush' ||
-    rawTrimFeasibility === false
-      ? 'infeasible_rigid_flush'
-      : rawTrimFeasibility === 'feasible_without_structural_risk' ||
-          rawTrimFeasibility === 'trim_lte_10mm_safe' ||
-          rawTrimFeasibility === true
-        ? true
-        : undefined;
-  const pickPosMm = key => {
-    const val = findings?.[key] ?? quote[key] ?? quote.pkg?.[key] ?? quote.pkg_cm?.[key];
-    return finite(val) && val > 0 ? val : null;
-  };
-  const barePkg = findings?.bare_product_pkg ?? quote.bare_product_pkg ?? quote.pkg?.bare_product_pkg ?? quote.pkg_cm?.bare_product_pkg ?? null;
-  const bareL = pickPosMm('bare_product_length_mm') ?? barePkg?.length_mm;
-  const bareW = pickPosMm('bare_product_width_mm') ?? barePkg?.width_mm;
-  const bareH = pickPosMm('bare_product_height_mm') ?? barePkg?.height_mm;
-  const minClearanceMm = findings?.min_box_wall_clearance_mm ?? quote.min_box_wall_clearance_mm ??
-    quote.pkg?.min_box_wall_clearance_mm ?? quote.pkg_cm?.min_box_wall_clearance_mm;
-  const bareExtras = {
-    ...(bareL > 0 ? { bare_product_length_mm: bareL } : {}),
-    ...(bareW > 0 ? { bare_product_width_mm: bareW } : {}),
-    ...(bareH > 0 ? { bare_product_height_mm: bareH } : {}),
-    ...(barePkg ? { bare_product_pkg: barePkg } : {}),
-    ...(finite(minClearanceMm) && minClearanceMm >= 0 ? { min_box_wall_clearance_mm: minClearanceMm } : {}),
-    ...(normalizedTrimFeasibility !== undefined ? { packaging_trim_feasibility: normalizedTrimFeasibility } : {}),
-  };
-  const completeMeasurement = hasSides && weightGrams != null;
-  const input = completeMeasurement ? measured : quote.pkg ?? quote.pkg_cm;
-  const { pkg, pkg_cm } = input ? normalizePackageImperialAndMetric(input) : {};
-  let enrichedPkg = pkg ? { ...pkg, ...bareExtras } : null;
-  const bareMm = [bareL, bareW, bareH].filter(mm => finite(mm) && mm > 0).sort((a, b) => b - a);
-  const rigid = normalizedTrimFeasibility === 'infeasible_rigid_flush' || physicalSpec?.structure === 'rigid';
-  if (rigid && bareMm.length && (hasSides || pkg)) {
-    if (pkg && !completeMeasurement && (hasSides || weightGrams != null)) {
-      enrichedPkg = { ...normalizePackageImperialAndMetric({ ...pkg_cm, ...measured }).pkg, ...bareExtras };
-    }
-    const descending = (a, b) => b - a;
-    const reportedMm = hasSides ? [...sidesMm]
-      : ['length', 'width', 'height'].map(axis => input[axis + '_cm'] != null ? input[axis + '_cm'] * 10 : pkg[axis + '_in'] * 25.4);
-    reportedMm.sort(descending);
-    const clearance = bareExtras.min_box_wall_clearance_mm ?? 0;
-    const outerMm = reportedMm.map((mm, i) => i < bareMm.length ? Math.max(mm, bareMm[i] + clearance) : mm);
-    if (outerMm.some((mm, i) => mm > reportedMm[i])) {
-      const [length_in, width_in, height_in] = outerMm.map(mm => mm / 25.4);
-      return { pkg: enrichedPkg && { ...enrichedPkg, length_in, width_in, height_in },
-        pkg_confirmed_by_factory: false, package_clamped_to_bare_envelope: true, outer_dimensions_mm: outerMm };
-    }
-  }
-  if (!pkg) return { pkg: null, pkg_confirmed_by_factory: false };
-  if (completeMeasurement) return { pkg: enrichedPkg, pkg_confirmed_by_factory: true };
-  if (quote.pkg_confirmed_by_factory !== true) return { pkg: enrichedPkg, pkg_confirmed_by_factory: false };
-  const confirmed = normalizePackageImperialAndMetric({ ...pkg_cm, ...measured }).pkg;
-  const sortedSides = box => [box.length_in, box.width_in, box.height_in].sort((a, b) => a - b);
-  const draftSides = sortedSides(pkg);
-  const hasReportedDims = hasStructuredSides || reportedDimensions != null;
-  const dimensionsAgree = !hasReportedDims || (hasSides && sortedSides(confirmed)
-    .every((side, index) => side === Number(draftSides[index].toFixed(4))));
-  const weightAgrees = weightGrams == null || confirmed.unit_weight_lb === Number(pkg.unit_weight_lb.toFixed(4));
-  return { pkg: enrichedPkg, pkg_confirmed_by_factory: dimensionsAgree && weightAgrees };
-}
-
 /**
  * Normalize a 1688 quote input, enforcing:
  *  - `expires_at: null` unless `supplier_stated_expiry === true` (M6 #10);
  *  - Single-factory complete-kit check against `vision_inspection` (`VisionInspector1688`):
  *    unverified accessories or `mismatch` cannot be persisted as a verified 100-set complete kit (M6 #1).
  */
-export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.cwd(), form, physicalSpec = rawQuote?.physical_spec, receiptLedger, evidenceReader } = {}) {
+export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.cwd(), form, receiptLedger, evidenceReader } = {}) {
   assertPlainObject(rawQuote, '1688 quote input');
   const quoteId = String(rawQuote.quote_id ?? '').trim();
   const formId = String(rawQuote.form_id ?? '').trim();
@@ -213,7 +137,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     String(suppliedLines[0].offer_id) === String(rawQuote.offer_id);
   const setPriceReadback = !signedLines && Array.isArray(attributes.saleable_set_composition) &&
     attributes.saleable_set_composition.length > 0;
-  const reconciledLines = !signedLines && setPriceReadback && !observedSingle && agreesWithSetCheckout(suppliedLines, attributes)
+  const reconciledLines = setPriceReadback && !observedSingle && agreesWithSetCheckout(suppliedLines, attributes)
     ? suppliedLines : null;
   const setReadbackLine = setPriceReadback && (!suppliedLines || suppliedLines.length === 1)
     ? purchaseLineFromSetReadback(inspection, rawQuote, observedSingle) : null;
@@ -226,7 +150,10 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   const exactTotal = validLines
     ? observedLines.reduce((total, row) => addBigRat(total, mulBigRat(toBigRat(row.ordered_qty), toBigRat(row.unit_price_cny))), toBigRat(0))
     : finite(unitPriceCny) && Number.isSafeInteger(orderUnits) ? mulBigRat(toBigRat(unitPriceCny), toBigRat(orderUnits)) : null;
+  // Older checkouts round the SKU subtotal to cents. Preserve the four-place basis.
   const listGoodsTotal = exactTotal ? roundBigRat(exactTotal.n, exactTotal.d, 4) : rawQuote.goods_cny_total ?? null;
+  const roundedGoodsTotal = exactTotal ? roundBigRat(exactTotal.n, exactTotal.d, 2) : listGoodsTotal;
+  const matchesSubtotal = total => total === listGoodsTotal || total === roundedGoodsTotal;
   const signedCheckoutTotal = finite(attributes.regular_goods_cny_total) && attributes.regular_goods_cny_total >= 0
     ? attributes.regular_goods_cny_total : null;
   const priceBound = signedLines || setPriceReadback
@@ -235,8 +162,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   const rowsAgree = !suppliedLines || (signedLines ? canonicalJson(signedLines) === canonicalJson(suppliedLines) :
     Boolean(setReadbackLine || reconciledLines) || observedSingle);
   const amountAgrees = priceBound && rowsAgree && quantityAgrees && (listGoodsTotal > 0 || signedCheckoutTotal !== null) &&
-    (rawQuote.goods_cny_total == null || rawQuote.goods_cny_total === signedCheckoutTotal ||
-      (exactTotal && [listGoodsTotal, roundBigRat(exactTotal.n, exactTotal.d, 2)].includes(rawQuote.goods_cny_total))) &&
+    (rawQuote.goods_cny_total == null || rawQuote.goods_cny_total === signedCheckoutTotal || matchesSubtotal(rawQuote.goods_cny_total)) &&
     (attributes.unit_price_cny == null || rawQuote.unit_price_cny == null || attributes.unit_price_cny === rawQuote.unit_price_cny ||
       (receiptLines?.length === 1 && receiptLines[0].unit_price_cny === rawQuote.unit_price_cny));
   const screenshot = readSelectionImage(rawQuote.redacted_screenshot_path, baseDir, rawQuote.redacted_webp_sha256);
@@ -253,20 +179,31 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   const visDest = [visDims?.destination_province, visDims?.destination_city].filter(nonemptyStr).join('') || null;
   const destination = attributes.destination_city ?? visDest ?? rawQuote.redacted_destination;
   const shenzhenOk = isShenzhenDestination(destination) || Boolean(visDestObj && isShenzhenDestination(visDestObj));
-  const visionPassed = PASSED_1688_VISION_VERDICTS.includes(vis?.spec_match_verdict) && vis.component_gaps?.length === 0;
-  const kitVerified = visionPassed && rawQuote.complete_set_verified !== false && rawQuote.accessories_verified_complete !== false;
+  const sampleConfirmation = vis?.sample_check_items ?? [];
+  const expected = normalizeExpectedComponentsList(rawQuote.expected_components, attributes.saleable_set_composition);
+  const inspected = { ...attributes, vision_inspection: vis };
+  const completion = accessoryCompletion(inspected);
+  const kitVerified = acceptedKitVision(inspected) &&
+    evaluateSingleFactoryCompleteKit({ ...rawQuote, expected_components: quotedComponents(expected, completion),
+      sku_lines: observedLines, quote: attributes }).is_single_factory_complete_kit &&
+    (rawQuote.accessories_verified_complete !== false || Boolean(completion));
   const rawGoodsPromo = attributes.goods_first_order_promotion ?? vis?.goods_first_order_promotion ?? rawQuote.goods_first_order_promotion;
   const promoUnverified = rawGoodsPromo === 'unknown';
   const uiReadback = rawQuote.settlement_observation?.ui_readback ?? rawQuote.ui_readback;
   let quoteStatus = rawQuote.quote_status ?? 'verified';
-  if (vis?.spec_match_verdict === 'mismatch' || quoteStatus === 'rejected_spec') quoteStatus = 'rejected_spec';
+  const confirmedPendingKit = quoteStatus === 'pending' && kitVerified && validLines &&
+    observedLines.every(row => row.regular_goods_promo_false === true) &&
+    (rawGoodsPromo === false || uiReadback?.goods_first_order_promotion === false);
+  if (confirmedPendingKit) quoteStatus = 'verified';
+  if (kitVisionConflict(vis) || selectedSkuConflict(attributes, vis) || selectedSkuConflict(rawQuote, vis, attributes) ||
+      quoteStatus === 'rejected_spec') quoteStatus = 'rejected_spec';
   else if (!sameImage || !kitVerified || !amountAgrees || promoUnverified || !shenzhenOk ||
+      rawGoodsPromo === true || rawQuote.goods_first_order_promotion === true || uiReadback?.goods_first_order_promotion === true ||
+      uiReadback?.quantity_field_blurred === false ||
       !Number.isSafeInteger(orderUnits) || orderUnits < BUSINESS_THRESHOLDS.min_order_units || invalid1688ReadbackField(uiReadback)) quoteStatus = 'pending';
 
-  const expComps = Array.isArray(rawQuote.expected_components) ? rawQuote.expected_components : null;
-  const singleExpectedCompId = expComps && expComps.length === 1 && expComps[0]?.qty_per_saleable_set === 1 && nonemptyStr(expComps[0]?.component_id)
-    ? expComps[0].component_id.trim()
-    : null;
+  const single = expected?.length === 1 ? expected[0] : null;
+  const singleExpectedCompId = single?.qty_per_saleable_set === 1 && nonemptyStr(single.component_id) ? single.component_id.trim() : null;
   // A single checkout SKU describes the unit the factory sells. A BOM cannot turn a bag price into a price per piece.
   const skuLines = observedLines ?? (!setPriceReadback && finite(unitPriceCny) && Number.isSafeInteger(orderUnits) && orderUnits > 0 ? [{
     offer_id: String(rawQuote.offer_id ?? quoteId),
@@ -281,18 +218,12 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     regular_goods_promo_false: rawGoodsPromo !== true && rawGoodsPromo !== 'unknown',
   }] : []);
 
-  const hasStructuredSettlementObs = Boolean(
-    rawQuote.settlement_observation ||
-    (isPlainObject(uiReadback) && (
-      uiReadback.quantity_field_blurred !== undefined ||
-      uiReadback.regular_goods_cny_total !== undefined ||
-      uiReadback.applied_sku_quantities !== undefined
-    )),
-  );
-  let settlementReadbackIssue = null;
-  let verifiedCheckoutTotal = null;
-  let checkoutTotalConfirmed = false;
-  if (hasStructuredSettlementObs && ['verified', 'superseded_uncompetitive'].includes(quoteStatus)) {
+  const structured = rawQuote.settlement_observation || (isPlainObject(uiReadback) &&
+    ['quantity_field_blurred', 'regular_goods_cny_total', 'applied_sku_quantities'].some(key => uiReadback[key] !== undefined));
+  const verifiedKit = quoteStatus === 'verified' || quoteStatus === 'superseded_uncompetitive';
+  const differsFromList = signedCheckoutTotal !== null && !matchesSubtotal(signedCheckoutTotal);
+  let settlementReadbackIssue = signedCheckoutTotal === null ? null : 'regular_goods_cny_total';
+  if (structured && verifiedKit) {
     const filePageId = rawQuote.page_id ?? 1;
     const fileObsId = rawQuote.observation_id ?? (screenshot ? `file-quote-${quoteId}-${screenshot.sha256.slice(0, 16)}` : null);
     const settlementObs = rawQuote.settlement_observation ?? {
@@ -315,26 +246,21 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
       settlementReadbackIssue = settlementCheck.missing_or_mismatched;
     } else if (settlementCheck.screenshot_sha256 !== screenshot?.sha256) {
       settlementReadbackIssue = 'screenshot';
-    } else if (signedCheckoutTotal !== null) {
-      const matchesUi = signedCheckoutTotal === uiReadback.regular_goods_cny_total;
-      const matchesList = signedCheckoutTotal === listGoodsTotal || (exactTotal && signedCheckoutTotal === roundBigRat(exactTotal.n, exactTotal.d, 2));
-      if (matchesUi && matchesList) {
-        checkoutTotalConfirmed = true;
-      } else if (matchesUi && signedLines?.length >= 2 && attributes.goods_first_order_promotion === false) {
-        checkoutTotalConfirmed = true;
-        verifiedCheckoutTotal = signedCheckoutTotal;
+    } else if (signedCheckoutTotal !== null && signedCheckoutTotal === uiReadback.regular_goods_cny_total) {
+      // Only a signed, non-promotional mixed checkout can change the SKU subtotal.
+      if (!differsFromList || (signedLines?.length >= 2 && attributes.goods_first_order_promotion === false)) {
+        settlementReadbackIssue = null;
       }
     }
   }
-  if (signedCheckoutTotal !== null && !checkoutTotalConfirmed) settlementReadbackIssue ??= 'regular_goods_cny_total';
-  if (settlementReadbackIssue && ['verified', 'superseded_uncompetitive'].includes(quoteStatus)) quoteStatus = 'pending';
-  const goodsTotal = verifiedCheckoutTotal ?? listGoodsTotal;
-  const actualCompleteSets = ['verified', 'superseded_uncompetitive'].includes(quoteStatus)
-    ? Math.min(orderUnits, rawQuote.actual_complete_sets ?? orderUnits) : 0;
-  // The observed net weight applies to the selected checkout SKU. A mixed-SKU kit needs a weight for each line.
-  const unitsPerSet = skuLines.length === 1 ? skuLines[0].qty_per_saleable_set : null;
-  const hasNetWeight = actualCompleteSets > 0 && visDims?.pkg_weight_g == null && visDims?.package_weight_g == null &&
-    finite(visDims?.unit_weight_g) && visDims.unit_weight_g > 0 && Number.isSafeInteger(unitsPerSet) && unitsPerSet > 0;
+  if (verifiedKit && settlementReadbackIssue) quoteStatus = 'pending';
+  const verifiedCheckoutTotal = differsFromList && !settlementReadbackIssue ? signedCheckoutTotal : null;
+  const actualCompleteSets = verifiedKit && !settlementReadbackIssue
+    ? Math.min(orderUnits, confirmedPendingKit ? orderUnits : rawQuote.actual_complete_sets ?? orderUnits) : 0;
+  const samplePackage = ownerConfirmedSamplePackage(rawQuote);
+  const roles = [rawQuote.supplier_role_signal, vis?.supplier_role_signal].filter(nonemptyStr);
+  const supplierRole = roles.find(role => role !== 'source_factory') ?? roles[0];
+  const explicitLanded = !usesBareGoodsScreening(rawQuote);
 
   // M6 #10: Never invent a 30-day expiry date; keep expires_at strictly null unless supplier explicitly stated one.
   const expiresAt = rawQuote.supplier_stated_expiry === true && nonemptyStr(rawQuote.expires_at)
@@ -349,7 +275,7 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     quote_id: quoteId,
     form_id: formId,
     spec_variant_key: nonemptyStr(rawQuote.spec_variant_key) ? rawQuote.spec_variant_key.trim() : null,
-    supersede_same_spec: rawQuote.supersede_same_spec === true || rawQuote.supersede_expensive_same_spec === true,
+    ...(typeof rawQuote.supersede_same_spec === 'boolean' ? { supersede_same_spec: rawQuote.supersede_same_spec } : {}),
     supersede_same_spec_default: rawQuote.keep_parallel_spec !== true && rawQuote.supersede_same_spec !== false,
     keep_parallel_spec: rawQuote.keep_parallel_spec === true,
     ...(rawQuote.manual_owner_entry === true ? { manual_owner_entry: true } : {}),
@@ -360,27 +286,31 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
     ...(nonemptyStr(rawQuote.credit_code) ? { credit_code: rawQuote.credit_code.trim() } : {}),
     ...(nonemptyStr(rawQuote.company_name) ? { company_name: rawQuote.company_name.trim() } : {}),
     ...(nonemptyStr(rawQuote.shop_url) ? { shop_url: rawQuote.shop_url.trim() } : {}),
-    ...(vis?.supplier_role_signal ? { supplier_role_signal: vis.supplier_role_signal } : {}),
+    ...(supplierRole ? { supplier_role_signal: supplierRole } : {}),
     ...(vis?.cloned_from_prior_cluster_id ? { cloned_from_prior_cluster_id: vis.cloned_from_prior_cluster_id } : {}),
-    supplier_name: nonemptyStr(rawQuote.supplier_name) ? rawQuote.supplier_name.trim() : '1688 Source Factory',
-    pricing_basis: rawQuote.pricing_basis ?? 'bare_goods_1688',
-    bare_goods_screening: rawQuote.bare_goods_screening !== false,
+    supplier_name: nonemptyStr(rawQuote.supplier_name) ? rawQuote.supplier_name.trim() : '1688 供应商',
+    pricing_basis: explicitLanded ? 'landed_domestic_explicit' : 'bare_goods_1688',
+    bare_goods_screening: !explicitLanded,
     require_ui_readback: true,
     ui_readback: isPlainObject(uiReadback) ? uiReadback : null,
     ...(settlementReadbackIssue ? { settlement_readback_issue: settlementReadbackIssue } : {}),
     sensitive_freebie_flags: resolvedFreebieFlags,
+    ...(actualCompleteSets && expected?.length && expected === attributes.saleable_set_composition ? { inspected_components: expected } : {}),
+    ...(actualCompleteSets && sampleConfirmation.length ? { sample_confirmation: sampleConfirmation } : {}),
     ...(vis ? { vision_inspection: vis, vision_receipt_sha256: inspection.receipt_sha256 } : {}),
-    ...resolveFactoryPackage(rawQuote, vis?.dimension_weight_findings, physicalSpec),
-    ...(hasNetWeight ? { bare_product_set_weight_g: visDims.unit_weight_g * unitsPerSet } : {}),
+    pkg: samplePackage,
+    ...(samplePackage ? { package_confirmation_source: 'owner_confirmed' } : {}),
     fx_cny_per_usd: rawQuote.fx_cny_per_usd,
     pack_multiple: rawQuote.pack_multiple ?? 1,
     moq_sets: rawQuote.moq_sets ?? orderUnits,
     actual_sets: orderUnits,
     actual_complete_sets: actualCompleteSets,
-    complete_set_verified: quoteStatus === 'verified' && actualCompleteSets >= BUSINESS_THRESHOLDS.min_order_units,
-    goods_cny_total: goodsTotal,
+    ...(completion ? { accessory_completion: completion } :
+      { complete_set_verified: quoteStatus === 'verified' && actualCompleteSets >= BUSINESS_THRESHOLDS.min_order_units }),
+    goods_cny_total: verifiedCheckoutTotal ?? listGoodsTotal,
     ...(verifiedCheckoutTotal !== null ? { regular_goods_cny_total: verifiedCheckoutTotal } : {}),
     domestic_freight_cny_total: finite(rawQuote.domestic_freight_cny_total) ? rawQuote.domestic_freight_cny_total : null,
+    domestic_freight_advisory_cny_total: advisoryDomesticFreight(rawQuote),
     goods_first_order_promotion: Boolean(rawGoodsPromo === true),
     freight_first_order_promotion: Boolean(rawQuote.freight_first_order_promotion),
     lead_time_days: attributes.lead_time_days ?? rawQuote.lead_time_days ?? null,
@@ -397,88 +327,75 @@ export function normalizeCanonical1688QuoteInput(rawQuote, { baseDir = process.c
   };
 }
 
-function setFactoryChecks(candidate, entry, form, quotes, baseDir) {
-  const passed = quotes.some(verifiedSelectionQuote);
+function setFactoryChecks(candidate, entry, form, { visible: quotes, active }, baseDir, proof) {
+  const passed = active.length > 0;
   const inspected = quotes.filter(quote => quote.vision_receipt_sha256 && quote.vision_inspection);
-  const matched = inspected.some(quote => PASSED_1688_VISION_VERDICTS.includes(quote.vision_inspection.spec_match_verdict) &&
-    quote.vision_inspection.component_gaps?.length === 0);
-  const mismatch = inspected.some(quote => quote.vision_inspection.spec_match_verdict === 'mismatch');
+  const matched = inspected.some(acceptedKitVision);
+  const roles = [...new Set(active.map(quote => quote.supplier_role_signal).filter(nonemptyStr))].sort();
+  const sampleChecks = active.flatMap(quote => quote.sample_confirmation ?? []);
+  const estimates = active.flatMap(q => completionDisclosure(q, quotes) ?? []);
+  sampleChecks.push(...estimates.map(row => row.note));
+  if (proof.selected_quote_id && active.length === 1) {
+    proof.selected_quote_id = entry.selected_quote_id = candidate.selected_quote_id = active[0].quote_id;
+  }
+  if (sampleChecks.length) candidate.sample_confirmation = [...new Set([...(candidate.sample_confirmation ?? []), ...sampleChecks])];
+  const mismatch = inspected.some(quote => kitVisionConflict(quote.vision_inspection) || quote.quote_status === 'rejected_spec');
   const gaps = inspected.some(quote => quote.vision_inspection.component_gaps?.length > 0);
   const search = factorySearchState(quotes, form, readOfferRankReceipt(entry, baseDir));
+  if (nonemptyStr(entry.third_supplier_reason) && search.checked_factory_quotes_count === 2 &&
+      search.checked_factory_quotes_count < BUSINESS_THRESHOLDS.max_1688_factories_to_check) {
+    search.needs_another_before_cost_kill = true;
+  }
+  proof.factorySearch = search;
+  proof.quotesForSpec = quotes;
   const gate = form.gate1b_result_json ? JSON.parse(form.gate1b_result_json) : null;
   const firstFactoryPassed = gate?.spec_sha256 === form.spec_sha256 && gate?.spec_version === form.spec_version &&
     gate.margin_interval_verdict === 'all_ge_30pct' && gate.second_factory_quote_needed === false &&
     search.checked_factory_quotes_count === 1;
-  const kit = quotes.find(verifiedSelectionQuote);
+  const [kit] = active;
   candidate.judgments ??= {};
   candidate.judgments.existing_solution_fit = kit
-    ? { complete_set_verified: true, anchor: null, sample_check_required: true,
-        reason: '已核对同厂齐套与百套结算。实际使用表现待拿样或向工厂确认。', evidence: [kit.vision_receipt_sha256] }
+    ? { ...(estimates.length ? { completion_estimated: true } : { complete_set_verified: true }),
+        anchor: null, sample_check_required: true, reason: estimates[0]?.note ??
+        '已核对同厂齐套与百套结算。实际使用表现待拿样或向工厂确认。', evidence: [kit.vision_receipt_sha256] }
     : { complete_set_verified: false, anchor: null, reason: '当前规格尚缺齐套报价实证。', evidence: [] };
   candidate.selection_checks = {
     vision_status: matched ? 'passed' : mismatch ? 'mismatch' : gaps ? 'gaps_found' : 'missing', vision: matched, readback: passed,
     checked_factories: search.checked_factory_quotes_count,
+    ...(estimates.length && { completion_estimates: estimates }),
+    active_supplier_role_signals: roles,
     needs_another_before_cost_kill: search.needs_another_before_cost_kill,
     first_factory_passed: firstFactoryPassed,
   };
 }
 
-function bind1688ScenarioEvidence(container, key, quotes, excludedPeers) {
-  const scenarios = container?.[key];
-  if (!Array.isArray(scenarios) || scenarios.length === 0) return false;
-  const primary = [];
-  const conditional = [];
-  const stress = [...(container.stress_scenarios ?? [])];
-  const verified = quotes.filter(q => q.quote_status === 'verified' && q.ui_readback_verified === true);
-  for (const sc of scenarios) {
-    const id = sc.quote_id ?? sc.cost_ledger?.source_inputs?.quote_id;
-    const procurement = sc.cost_ledger?.lines?.find(l => l.id === 'procurement');
-    const needsQuote = id || (procurement?.status !== 'pending' && (quotes.length > 0 || procurement?.status === 'sourced'));
-    const selected = id ? verified.find(q => q.quote_id === id) : (verified.length === 1 ? verified[0] : null);
-    if (!needsQuote || selected) {
-      primary.push(sc);
-      continue;
-    }
-    conditional.push(sc);
-    if (finite(procurement?.amount_usd) && !excludedPeers.has(sc.price_anchor?.target_variant_asin?.toUpperCase())) {
-      const stressId = `${sc.id}-conditional-quote`;
-      if (!stress.some(previous => previous.id === stressId)) {
-        const rejected = quotes.find(q => q.quote_id === id)?.quote_status === 'rejected_spec';
-        stress.push({ ...sc, id: stressId, label: `${sc.label ?? sc.id}（${rejected ? '规格不符仅作压力对照' : '报价待核实条件情景'}）` });
+function buildSelectionScenarios(proof, candidate, active) {
+  if (!active.length) return [];
+  const prices = observedPriceOffers(proof, candidate);
+  if (!prices.length) return [];
+  return active.flatMap(quote => {
+    const unit = selectionUnitInputs(proof, candidate, quote);
+    const missing = [
+      !unit.pkg && '需确认可比的亚马逊单件零售包装尺寸和重量。',
+      !finite(unit.goods_cny_per_unit) && '缺少整套裸货报价。',
+      !finite(unit.fx_cny_per_usd) && '缺少本批换算汇率。',
+    ].filter(Boolean);
+    if (missing.length) {
+      for (const { suffix, price_usd, target_variant_asin } of prices) {
+        (proof.pendingBuilders ??= []).push({ id: unit.quote_id + '-' + suffix, quote_id: unit.quote_id,
+          saleable_unit: unit.saleable_unit, coherent: false, assumptions: missing,
+          price_anchor: { value: price_usd, target_variant_asin } });
       }
+      return [];
     }
-  }
-  if (!conditional.length) return false;
-  const allPending = primary.length === 0;
-  if (allPending) {
-    const priceKeys = new Set();
-    for (const original of conditional) {
-      const priceKey = `${original.cost_ledger?.price_usd}::${original.price_anchor?.target_variant_asin ?? ''}`;
-      if (priceKeys.has(priceKey)) continue;
-      priceKeys.add(priceKey);
-      const pending = structuredClone(original);
-      pending.label = `${pending.label ?? pending.id}（同厂齐套报价待核实）`;
-      delete pending.quote_id;
-      delete pending.margin;
-      delete pending.contribution_usd;
-      if (pending.cost_ledger?.source_inputs) delete pending.cost_ledger.source_inputs.quote_id;
-      for (const line of pending.cost_ledger?.lines ?? []) {
-        if (line.id !== 'procurement' && line.id !== 'domestic_freight') continue;
-        line.status = 'pending';
-        line.amount_usd = null;
-        line.basis = '尚无经页面和齐套核验的同规格报价，实际成本待补证。';
-      }
-      delete pending.calculation;
-      primary.push(pending);
+    const scenarios = buildEvergreenPriceRange2027(unit, prices);
+    if (unit.wood_or_magnet_status === 'unknown') {
+      const surcharge = computeSteadyStateVolumetricHeadhaul2027({ ...unit, is_wood_or_magnetic: true });
+      proof.woodSurcharges ??= new Map();
+      for (const scenario of scenarios) proof.woodSurcharges.set(scenario.id, surcharge);
     }
-  }
-  container[key] = primary;
-  container.stress_scenarios = stress;
-  if (Array.isArray(container.expected_primary_scenarios)) {
-    const stressOnly = new Set(conditional.filter(sc => !primary.some(p => p.id === sc.id)).map(sc => sc.id));
-    container.expected_primary_scenarios = container.expected_primary_scenarios.filter(e => e.status !== 'active' || !stressOnly.has(e.id));
-  }
-  return allPending;
+    return scenarios;
+  });
 }
 
 /**
@@ -501,7 +418,7 @@ function verifiedPreflight(candidate, profile) {
   else if (period.screening?.conditions?.some(condition => condition.id !== 'margin' && ['fail', 'defer'].includes(condition.status))) reason = 'non_cost_screen_failed';
   else if (!range?.every(finite) || !checks.vision || !checks.readback) reason = 'gate1b_uncomputed_margin';
   else if (range[1] < BUSINESS_THRESHOLDS.pre_ad_margin_floor) reason = 'gate1b_below_30pct_margin_floor';
-  else if (range[0] < BUSINESS_THRESHOLDS.pre_ad_margin_floor) reason = 'crossing_30pct_interval';
+  else if (period.screening?.conditions?.some(check => check.second_factory_quote_needed)) reason = 'next_complete_factory';
   else if (!checks.finalist_calibrated) reason = 'sp_api_finalist_calibration_required';
   return { form_id: candidate.id, eligible_for_paid_openai: reason == null, max_margin: range?.[1] ?? null, stop_reason: reason };
 }
@@ -649,16 +566,27 @@ export function bindDiscoverySourceReceipts(store, sources, specBaseDir, reader 
   return claimedHashes;
 }
 
+// Only historical billing reconciliations are reusable. A changed ledger
+// amount requires a new comparison, even when a transaction was rolled back.
+// Always read this card's originals, including files with the same name.
+const reconciledBilling = new WeakMap();
+
 function ensureRawReceiptsLedgered(store, rawFiles, reader, effectiveAsOf, discoverySourceHashes) {
   const originals = new Map();
   const current = new Set(rawFiles.filter(nonemptyStr).map(path => path.trim()));
-  const completedRows = store.db.prepare(
-    "SELECT account_scope, payload_sha256, raw_artifact_path FROM api_request_ledger WHERE status='completed' AND payload_sha256 IS NOT NULL",
-  ).all();
-  const existingHashes = new Set(completedRows.map(row => row.payload_sha256));
+  const checked = reconciledBilling.get(store) ?? new Map();
+  reconciledBilling.set(store, checked);
+  const completed = completedReceiptLookup(store.db);
   const files = new Set(current);
-  for (const row of completedRows) {
-    if (row.account_scope === 'live-assembly' && nonemptyStr(row.raw_artifact_path)) files.add(row.raw_artifact_path);
+  const historical = store.db.prepare(`SELECT provider, payload_sha256, raw_artifact_path, ss_mcp_units, sif_units, billing_status
+    FROM api_request_ledger WHERE account_scope='live-assembly' AND mode='historical_replay' AND status='completed'
+      AND provider IN ('sif', 'sellersprite') AND payload_sha256 IS NOT NULL`);
+  for (const row of historical.iterate()) {
+    if (!nonemptyStr(row.raw_artifact_path)) continue;
+    const prior = checked.get(row.payload_sha256);
+    if (prior?.provider === row.provider && prior.ssMcpUnits === row.ss_mcp_units && prior.sifUnits === row.sif_units &&
+        prior.billingStatus === row.billing_status) continue;
+    files.add(row.raw_artifact_path);
   }
   const repair = store.db.prepare(`
     UPDATE api_request_ledger SET ss_mcp_units=?, sif_units=?, billing_status=?
@@ -668,7 +596,12 @@ function ensureRawReceiptsLedgered(store, rawFiles, reader, effectiveAsOf, disco
   for (const fp of files) {
     let receipt;
     try {
-      receipt = current.has(fp) ? reader.read(fp) : readEvidenceOriginal(resolveReceiptFile(reader.baseDir, fp), fp);
+      if (current.has(fp)) receipt = reader.read(fp);
+      else {
+        const path = resolveReceiptFile(reader.baseDir, fp);
+        if (!existsSync(path)) continue;
+        receipt = readEvidenceOriginal(path, fp);
+      }
     } catch (error) {
       // Older batches can use the same relative filename under another spec directory.
       if (current.has(fp)) throw error;
@@ -677,10 +610,13 @@ function ensureRawReceiptsLedgered(store, rawFiles, reader, effectiveAsOf, disco
     const { rawFileSha, canonicalSha } = receipt;
     if (current.has(fp)) originals.set(fp, receipt);
     if (discoverySourceHashes.has(rawFileSha)) continue;
-    const { provider, toolName, billingStatus, ssMcpUnits, sifUnits } = inferReceiptProviderAndBilling(fp, receipt);
-    if (existingHashes.has(canonicalSha) || existingHashes.has(rawFileSha)) {
+    const billing = inferReceiptProviderAndBilling(fp, receipt);
+    const { provider, toolName, billingStatus, ssMcpUnits, sifUnits } = billing;
+    if (completed(receipt)) {
       if (provider === 'sif' || provider === 'sellersprite') {
         repair.run(ssMcpUnits, sifUnits, billingStatus, provider, canonicalSha, rawFileSha, ssMcpUnits, sifUnits, billingStatus);
+        checked.set(canonicalSha, billing);
+        checked.set(rawFileSha, billing);
       }
     } else if (current.has(fp)) {
       store.recordHistoricalAttempt({
@@ -690,7 +626,7 @@ function ensureRawReceiptsLedgered(store, rawFiles, reader, effectiveAsOf, disco
         status: 'completed', billing_status: billingStatus,
         ss_mcp_units: ssMcpUnits, sif_units: sifUnits, payload_sha256: canonicalSha, raw_artifact_path: fp,
       });
-      existingHashes.add(canonicalSha);
+      checked.set(canonicalSha, billing);
     }
   }
   return originals;
@@ -738,32 +674,48 @@ function unavailableEvidenceReview(candidateId, specSha, executionStatus, reason
 
 function applySavedCardResearch(candidate, entry, {
   store, receiptLedger, profile, specBaseDir, receiptStoreDir, testHooks, deferReview, attachmentShas, review, reviewPacket, proof, evidenceReader,
+  ownerSampleChecks,
 }) {
   const sources = proof.sources;
   const form = store.getCandidateForm(candidate.id);
   const load = value => typeof value === 'string' ? evidenceReader.readJson(resolve(specBaseDir, value)) : value;
   const packets = load(entry.step5_receipts);
   const { attachments, missing, rubricInputShas } = readCardStep5Receipts({ ...proof.rubricPackets, ...packets }, form, specBaseDir,
-    { store, receiptLedger, evidenceReader, sources, publicDesignPatents: candidate.public_design_patents });
+    { store, receiptLedger, evidenceReader, sources, publicDesignPatents: candidate.public_design_patents, ownerSampleChecks, candidate });
   const judgments = candidate.judgments ??= {};
+  const terms = marketTrendQueries(proof.main?.result);
+  const context = evidenceReader.researchContext(entry.raw_receipt_files ?? [], form.target_child_asin, terms);
+  const trendCheck = googleTrendsCheck(context.googleTrends5y, terms, candidate.evidence);
+  candidate.google_trends_check = { status: trendCheck.status, query: trendCheck.query ?? null,
+    evidence: trendCheck.rows.map(row => row.evidence_ref) };
   let solutionFit = null;
   for (const rubric of attachments.rubrics) {
     const { item_id: id, pre_checks, counter_evidence, evidence_refs, status, reason } = rubric.output;
     const marketItem = id === 'supported_opportunity' || id === 'purchase_entry_match';
     if (marketItem && (!proof.main || !proof.peers.selected.size)) continue;
     sources.set(rubric.sha, { source: rubric.task, receipt_sha256: rubric.sha, observed_at: null, verified_on: candidate.card_as_of_date });
+    // A cited review is local to its verified packet. Keep its raw source when the card has it.
+    for (const ref of evidence_refs) {
+      if (sources.has(ref)) continue;
+      const review = rubric.input?.reviews?.find(row => row.review_id === ref);
+      if (review) sources.set(ref, sources.get(review.evidence_ref) ?? sources.get(rubric.sha));
+    }
     const tier = qualitativeRubricAnchors(profile, id)?.tiers.find(row => row.support_level === rubric.output.support_level);
     const judgment = { anchor: status === 'unknown' ? null : tier?.score ?? null, reason,
       evidence: [...new Set([...evidence_refs, rubric.sha])], counter_evidence, ...(pre_checks && { pre_checks }),
       ...(status === 'unknown' && !marketItem && { sample_check_required: true }) };
     if (id === 'existing_solution_fit') {
-      if (judgments[id]?.complete_set_verified) solutionFit = judgment;
+      if (judgments[id]?.complete_set_verified || judgments[id]?.completion_estimated) solutionFit = judgment;
     } else judgments[id] = { ...judgment, ...(marketItem && { route: rubric.output.route ?? rubric.route ?? null }) };
   }
   for (const id of ['supported_opportunity', 'purchase_entry_match']) {
     if (!attachments.rubrics.some(row => row.output.item_id === id) || !proof.main || !proof.peers.selected.size) {
       judgments[id] = { anchor: null, reason: '缺少绑定当前规格和实际来源的判断回执。', evidence: [] };
     }
+  }
+  if (trendCheck.status === 'missing') {
+    judgments.supported_opportunity = { anchor: null, reason: '缺当前主词五年 Google Trends WEB 和 SHOPPING 实查原件。', evidence: [] };
+    if (!missing.includes('google-trends-5y')) missing.push('google-trends-5y');
   }
   const evidence = attachments.qualitative_inputs.evidence;
   if (evidence.length) {
@@ -772,14 +724,24 @@ function applySavedCardResearch(candidate, entry, {
       ? fbaPeerSellers.size
       : (Array.isArray(proof.listings) && proof.listings.length > 0 ? proof.listings.length : null);
     const refPriceUsd = candidate.screening?.reference_price_usd?.value ?? null;
+    const target = targetListing(candidate, form);
     const facts = resolveStage1QualitativeJudgments({
-      ...attachments.qualitative_inputs, default_target_variant_asin: candidate.screening?.reference_price_usd?.target_variant_asin,
+      ...attachments.qualitative_inputs, default_target_variant_asin: target.asin, default_target_variant_sku: target.sku,
       spec_verification: candidate.judgments?.existing_solution_fit, existing_solution_fit: solutionFit,
       patent_visual_comparisons: attachments.patent_visual_comparisons,
       public_design_patents: candidate.public_design_patents, patent_view_gaps: packets?.patent_view_gaps,
       market_seller_count: marketSellerCount, reference_price_usd: refPriceUsd,
-    });
+    }, attachments.ownerSampleChecks);
     candidate.judgments = { ...candidate.judgments, ...facts.judgments };
+    const rightsChecks = facts.judgments.specific_design_rights.sample_confirmation ?? [];
+    const compliance = facts.judgments.applicable_public_requirements;
+    if (compliance.compliance_notes) candidate.compliance_notes = compliance.compliance_notes;
+    const checks = [...rightsChecks, ...(compliance.sample_confirmation ?? [])];
+    if (checks.length) candidate.sample_confirmation = [...new Set([...(candidate.sample_confirmation ?? []), ...checks])];
+    if (rightsChecks.length) {
+      candidate.presentation ??= {};
+      candidate.presentation.risks = [...new Set([...(candidate.presentation.risks ?? []), ...rightsChecks])];
+    }
     if (Array.isArray(facts.objective_tags) && facts.objective_tags.length > 0) {
       candidate.objective_tags = [...new Set([...(candidate.objective_tags ?? []), ...facts.objective_tags])];
       if (facts.objective_tags.includes('寡头高利·二阶段专利预警')) {
@@ -821,29 +783,28 @@ function applySavedCardResearch(candidate, entry, {
   const decision = verifiedPreflight(candidate, profile);
   if (deferReview && proof.main && proof.peers.selected.size && store?.getCardWorkflowReceipts) {
     const staleCandidates = [
-      ...attachments.rubrics.filter(r => r.output?.status === 'unknown').map(r => r.task),
-      ...(isIncompleteRightsPrescreen(attachments.qualitative_inputs?.rights_prescreen) ? ['rights-prescreen'] : []),
+      ...attachments.rubrics.filter(r => r.output?.status === 'unknown'),
+      ...(isIncompleteRightsPrescreen(attachments.qualitative_inputs?.rights_prescreen) ? [{ task: 'rights-prescreen' }] : []),
     ];
     if (staleCandidates.length) {
       const expectedShas = expectedRubricInputShas({ entry, form, candidate, profile, specBaseDir, store: receiptLedger, evidenceReader });
-      for (const task of staleCandidates) {
+      for (const { task, input } of staleCandidates) {
         const digest = rubricInputShas.get(task);
-        if (digest && !packets?.[task] && !(task.startsWith('review-judge:') && packets?.['card-qualitative-synthesis']) && expectedShas.has(task) &&
-            digest !== expectedShas.get(task) && !missing.includes(task)) {
+        if (digest && (task.startsWith('review-judge:') || !packets?.[task]) &&
+            staleRubric(task, input, digest, expectedShas) && !missing.includes(task)) {
           missing.push(task);
         }
       }
     }
   }
   const calibration = store.getCalibrationTrackingForForm(candidate.id, form.spec_version);
-  const ownerCrossing = decision.stop_reason === 'crossing_30pct_interval' && candidate.selection_hold !== 'pending_evidence' &&
+  const ownerRequested = decision.eligible_for_paid_openai && candidate.selection_hold !== 'pending_evidence' &&
     calibration?.owner_decision_source === 'owner_confirmed' && ['keep', 'sample_check'].includes(calibration.owner_decision);
   candidate.step5_research = {
     status: missing.length ? (evidence.length ? 'partial' : 'pending') : 'complete',
     missing_tasks: missing,
-    owner_requested: ownerCrossing,
+    owner_requested: ownerRequested,
   };
-  if (ownerCrossing) candidate.selection_hold = 'crossing_30pct_interval';
   if (!deferReview && decision.eligible_for_paid_openai && (missing.length || !candidate.evidence_review?.validated_envelope)) {
     candidate.selection_hold = 'pending_evidence';
   }
@@ -853,9 +814,10 @@ function applySavedCardResearch(candidate, entry, {
 
 export function prepareLiveBatch({
   store,
+  ownerSampleChecks,
   dbPath = null,
   receiptLedger = store,
-  readGate4FeeAmendments = null,
+  readGate4History = null,
   spec,
   specBaseDir = process.cwd(),
   evidenceReader = new CanonicalEvidenceReader(specBaseDir),
@@ -885,6 +847,7 @@ export function prepareLiveBatch({
     now: store._now(),
     allowCrossDayAdvance: (spec.batch_started_at != null && spec.batch_completed_at == null) || spec.allow_cross_day_advance === true,
   });
+  const fxSnapshot = batchFxSnapshot(spec.fx_snapshot);
   const cardDays = rawEntries.map(entry => observationWindow.cardAsOfDate(entry, effectiveAsOf));
   const discoverySourceHashes = bindDiscoverySourceReceipts(store, spec.discovery_source_receipts ?? [], specBaseDir, evidenceReader);
 
@@ -897,12 +860,20 @@ export function prepareLiveBatch({
   const mergedRawReceiptFiles = [...new Set([...(spec.raw_receipt_files ?? []), ...cardFiles.flat()])];
   const originalsByFile = ensureRawReceiptsLedgered(store, mergedRawReceiptFiles, evidenceReader, effectiveAsOf, discoverySourceHashes);
 
-  const cpcBoundsByCandId = new Map();
   const selectionById = new Map();
   const reviewFilesByCandidateId = new Map();
+  const attachmentShasByCandidateId = new Map();
+  function bindReviewFiles(id, paths) {
+    const files = readAssemblyReviewImages(paths, specBaseDir);
+    reviewFilesByCandidateId.set(id, files ?? []);
+    attachmentShasByCandidateId.set(id, (files ?? []).map(file => file.sha256));
+    return files;
+  }
 
   const ingestEntries = rawEntries.map((rawEntry, idx) => {
-    const entry = structuredClone(rawEntry);
+    // Read the original visual evidence once. Only mutable card fields belong in assembly.
+    const { selection_evidence, stage1_inputs, spec_match_inputs, ...fields } = rawEntry;
+    const entry = structuredClone(fields);
     const cand = isPlainObject(entry.candidate) ? entry.candidate : entry;
     const candId = String(cand.id ?? entry.form?.form_id ?? `cand-${idx + 1}`).trim();
     cand.id = candId;
@@ -946,10 +917,23 @@ export function prepareLiveBatch({
         if (observation && !registered.has(sha256Hex(canonicalJson(observation)))) delete entry.sp_api_calibration_inputs[key];
       }
     }
-    const proof = readSelectionEvidence(entry, savedForm, specBaseDir, cardDay, registered, receiptLedger, {
-      payloads, evidenceReader, observationWindow: spec.batch_started_at ? observationWindow : null,
+    const history = readGate4History?.(savedForm, entry);
+    const proof = readSelectionEvidence({ ...entry, selection_evidence }, savedForm, specBaseDir, cardDay, registered, receiptLedger, {
+      physicalExclusions: history?.physicalExclusions,
+      payloads, batchId: effectiveBatchId, evidenceReader, observationWindow: spec.batch_started_at ? observationWindow : null,
     });
-    if (readGate4FeeAmendments) proof.feeAmendments = readGate4FeeAmendments(savedForm);
+    if (fxSnapshot) {
+      proof.fxSnapshot = fxSnapshot;
+      cand.fx_snapshot = fxSnapshot;
+    } else delete cand.fx_snapshot;
+    if (proof.contains_wood_or_bamboo != null || proof.contains_magnet != null || proof.fba_rate_card_family) {
+      const enriched = store.upsertCandidateForm({
+        ...formInput, contains_wood_or_bamboo: proof.contains_wood_or_bamboo,
+        contains_magnet: proof.contains_magnet, fba_rate_card_family: proof.fba_rate_card_family,
+      }, { preserveExisting: true });
+      Object.assign(savedForm, enriched.form);
+    }
+    if (history) proof.feeAmendments = history.feeAmendments;
     if (proof.public_design_patents.length) cand.public_design_patents = proof.public_design_patents;
     const sources = new Map();
     for (const { source_id, payload, body, canonicalSha, rawFileSha } of payloads) {
@@ -970,9 +954,9 @@ export function prepareLiveBatch({
     selectionById.set(candId, proof);
     entry.raw_receipt_files = cardFiles[idx];
     if (entry.evidence_review_attachment_files !== undefined) {
-      const files = readAssemblyReviewImages(entry.evidence_review_attachment_files, specBaseDir);
-      if (files) reviewFilesByCandidateId.set(candId, files);
-      else cand.evidence_review = unavailableEvidenceReview(candId, savedForm.spec_sha256, 'stale_packet_mismatch', '本卡独立审核所需的原始图片缺失或无效。');
+      if (!bindReviewFiles(candId, entry.evidence_review_attachment_files)) {
+        cand.evidence_review = unavailableEvidenceReview(candId, savedForm.spec_sha256, 'stale_packet_mismatch', '本卡独立审核所需的原始图片缺失或无效。');
+      }
       delete entry.evidence_review_attachment_files;
     }
 
@@ -1032,21 +1016,25 @@ export function prepareLiveBatch({
         ...q,
         form_id: savedForm.form_id,
         expected_components: parsedSavedComp,
-      }, { baseDir: specBaseDir, form: savedForm, receiptLedger, evidenceReader, physicalSpec: entry.physical_spec ?? entry.form?.physical_spec }));
-    if (normalizedQuotes.length > 0) {
-      store.recordSourcingQuotesBatch1688(normalizedQuotes.map(q => ({ ...q, spec_version: savedForm.spec_version })), { reconcile: true });
+      }, { baseDir: specBaseDir, form: savedForm, receiptLedger, evidenceReader }));
+    // A signed mismatch can end inspection before checkout. Its receipt stays in
+    // the card journal so resume can skip this offer without inventing a price.
+    const inspections = normalizedQuotes.filter(q => q.goods_cny_total == null && kitVisionConflict(q.vision_inspection));
+    const quotesToRecord = normalizedQuotes.filter(q => !inspections.includes(q));
+    if (quotesToRecord.length) {
+      store.recordSourcingQuotesBatch1688(quotesToRecord.map(q => ({ ...q, spec_version: savedForm.spec_version })),
+        { reconcile: true, observationWindow, asOfDate: cardDay });
     }
 
-    const quotesForSpec = store.getQuotesForForm(savedForm.form_id).filter(q =>
-      q.spec_version === savedForm.spec_version && observationWindow.containsObservation(q.observed_at, cardDay) &&
-      (!q.expires_at || observationWindow.observationDay(q.expires_at) >= cardDay)).map(q => {
+    const storedQuotes = store.getQuotesForForm(savedForm.form_id).filter(q => q.spec_version === savedForm.spec_version);
+    const quoteSet = selectionQuoteSet(proof, [...storedQuotes, ...inspections], q => {
       const live = normalizedQuotes.find(row => row.quote_id === q.quote_id);
       const quote = { ...q, vision_inspection: live?.vision_inspection ?? q.vision_inspection };
       if (quote.quote_status !== 'verified') return quote;
       const image = live || readSelectionImage(q.redacted_screenshot_path, specBaseDir, q.redacted_webp_sha256);
-      return image && verifiedSelectionQuote(quote) ? quote : { ...quote, quote_status: 'pending', actual_complete_sets: 0 };
+      return image && quote.ui_readback_verified === true ? quote : { ...quote, quote_status: 'pending', actual_complete_sets: 0 };
     });
-    const verifiedQuotes = quotesForSpec.filter(verifiedSelectionQuote);
+    const { visible: quotesForSpec, verified: verifiedQuotes } = quoteSet;
     proof.verifiedQuoteIds = new Set(verifiedQuotes.map(row => row.quote_id));
     for (const quote of verifiedQuotes) {
       sources.set(quote.vision_receipt_sha256, { source: quote.quote_id, observed_at: quote.observed_at,
@@ -1064,22 +1052,13 @@ export function prepareLiveBatch({
         !entry.evergreen_2027 && Boolean(entry.paired_seasonal));
     delete entry.evergreen_2027;
     delete entry.paired_seasonal;
-    const scenarios = observedScenarioRecipes(proof, quotesForSpec, cand)
-      .flatMap(recipe => selectionScenarioInputs(recipe, cand, proof, quotesForSpec))
-      .map(inp => {
-        const built = buildCanonicalEvergreenScenario2027(inp, { deferCalculation: true });
-        if (inp.wood_or_magnet_status === 'unknown') {
-          proof.woodSurcharges ??= new Map();
-          proof.woodSurcharges.set(built.id, computeSteadyStateVolumetricHeadhaul2027({ ...inp, is_wood_or_magnetic: true }));
-        }
-        return inp.is_fee_cliff_breakpoint === true
-          ? { ...built, is_fee_cliff_breakpoint: true }
-          : built;
-      });
+    const scenarios = buildSelectionScenarios(proof, cand, quoteSet.active);
     if (proof.wood_or_magnet_status) cand.wood_or_magnet_status = proof.wood_or_magnet_status;
     delete cand.economics;
     if (scenarios.length) {
       const pkg = scenarios[0].cost_ledger.pkg;
+      const chosen = verifiedQuotes.find(q => q.quote_id === scenarios[0].cost_ledger.source_inputs?.quote_id);
+      if (chosen?.inspected_components) cand.saleable_set_composition = chosen.inspected_components;
       cand.product_seasonality = seasonal ? 'seasonal' : 'evergreen';
       entry[seasonal ? 'paired_seasonal' : 'evergreen_2027'] = {
         saleable_unit: scenarios[0].saleable_unit,
@@ -1089,24 +1068,6 @@ export function prepareLiveBatch({
       };
     }
     delete entry.scenario_builders;
-    const excludedPeers = proof.peers.excluded;
-    const containers = [entry.evergreen_2027, entry.paired_seasonal, cand.economics, ...(cand.economics?.operating_periods ?? [])]
-      .filter(c => c && (c.off_peak_scenarios?.length || c.scenarios?.length));
-    const pendingKits = containers.map(c => bind1688ScenarioEvidence(
-      c, c.off_peak_scenarios?.length ? 'off_peak_scenarios' : 'scenarios', quotesForSpec, excludedPeers));
-    if (pendingKits.length > 0 && pendingKits.every(Boolean)) {
-      if (isPlainObject(cand.operations)) {
-        cand.operations.actual_complete_sets = 0;
-        if (Array.isArray(cand.operations.sku_lines)) {
-          cand.operations.sku_lines = cand.operations.sku_lines.map(sl => ({ ...sl, complete_set: false }));
-        }
-      }
-      if (isPlainObject(cand.judgments?.existing_solution_fit)) {
-        cand.judgments.existing_solution_fit.anchor = null;
-        cand.judgments.existing_solution_fit.complete_set_verified = false;
-        cand.judgments.existing_solution_fit.sample_check_required = true;
-      }
-    }
 
     if (proof.main) {
       const bounds = normalizeExactCpcEntries(entry.exact_cpc_entries) ?? [];
@@ -1115,7 +1076,7 @@ export function prepareLiveBatch({
         return bid.query === point.query && point.exact_bid_usd === observed?.value &&
           point.raw_bid_range_usd[0] === observed.low && point.raw_bid_range_usd[1] === observed.high;
       }));
-      if (sourced.length) cpcBoundsByCandId.set(candId, sourced);
+      if (sourced.length) cand.exact_cpc_bounds_summary = sourced;
     }
 
     const searchPacket = entry.sourcing_search_receipt;
@@ -1136,7 +1097,7 @@ export function prepareLiveBatch({
       }
     }
     const finalCand = nonemptyStr(cand.form) ? cand : { ...cand, form: savedForm.buyer_task ?? savedForm.label };
-    setFactoryChecks(finalCand, entry, savedForm, quotesForSpec, specBaseDir);
+    setFactoryChecks(finalCand, entry, savedForm, quoteSet, specBaseDir, proof);
     attachSelectionPresentation(finalCand, { entry, form: savedForm, quotes: quotesForSpec, baseDir: specBaseDir });
     ensureCandidateEvidenceRegistry(finalCand, sources);
 
@@ -1172,26 +1133,12 @@ export function prepareLiveBatch({
     },
   );
 
-  // Step 3: Apply Gate-4 peer comparability rulings & attach exact CPC bounds summary
-  for (let i = 0; i < ingested.batch.candidates.length; i += 1) {
-    let cObj = ingested.batch.candidates[i];
-    const cId = cObj.id;
-    const formRow = store.getCandidateForm(cId);
-    if (formRow) {
-      cObj.spec_sha256 = formRow.spec_sha256;
-      cObj.spec_version = formRow.spec_version;
-    }
-    const cpcSummary = cpcBoundsByCandId.get(cId);
-    if (cpcSummary) {
-      cObj.exact_cpc_bounds_summary = cpcSummary;
-    }
-    ensureCandidateEvidenceRegistry(cObj, selectionById.get(cId).sources);
-    ingested.batch.candidates[i] = cObj;
+  for (const candidate of ingested.batch.candidates) {
+    ensureCandidateEvidenceRegistry(candidate, selectionById.get(candidate.id).sources);
   }
 
-  // Step 4: Bind SQLite discovery provenance & optional store enrichment, then run ONE single scoreBatch!
+  // Attach discovery provenance before enriching the bound cards.
   const boundBatch = attachStoreDiscoveryProvenance(ingested.batch, store);
-  const attachmentShasByCandidateId = new Map([...reviewFilesByCandidateId].map(([id, files]) => [id, files.map(file => file.sha256)]));
   let storedNotesByFormId = new Map();
   let storedPackagingShortlist = [];
   if (typeof enrichBatchFn === 'function') {
@@ -1217,12 +1164,10 @@ export function prepareLiveBatch({
     current.economics = candidate.economics;
     if (entry.evidence_review_attachment_files !== undefined &&
         (entry !== originals.get(id) || entry.gate4_receipt || spec.reviews?.[id])) {
-      const files = readAssemblyReviewImages(entry.evidence_review_attachment_files, specBaseDir) ?? [];
-      reviewFilesByCandidateId.set(id, files);
-      attachmentShasByCandidateId.set(id, files.map(file => file.sha256));
+      bindReviewFiles(id, entry.evidence_review_attachment_files);
     }
     const adjudicated = applySavedCardResearch(current, entry, {
-      store, receiptLedger, profile, specBaseDir, evidenceReader, receiptStoreDir, testHooks, deferReview: defer,
+      store, receiptLedger, profile, specBaseDir, evidenceReader, receiptStoreDir, testHooks, deferReview: defer, ownerSampleChecks,
       proof: { ...proof, sources: new Map(proof.sources) }, attachmentShas: attachmentShasByCandidateId.get(id) ?? [],
       review: entry.gate4_receipt ?? spec.reviews?.[id],
       reviewPacket: entry.evidence_review_packet ?? spec.review_packets?.[id] ?? entry.evidence_review_packet_file,
@@ -1234,33 +1179,53 @@ export function prepareLiveBatch({
   for (const id of baseCards.keys()) refreshResearch(originals.get(id));
   return {
     boundBatch, storedNotesByFormId, storedPackagingShortlist, attachmentShasByCandidateId, reviewFilesByCandidateId, selectionById,
-    effectiveBatchId, effectiveAsOf, evidenceReader, refreshResearch, verifiedRawAsinCount: ingested.verified_raw_asin_count,
+    effectiveBatchId, effectiveAsOf, evidenceReader, refreshResearch, bindReviewFiles, verifiedRawAsinCount: ingested.verified_raw_asin_count,
   };
 }
 
-function recordSelectionLifecycle(store, form, candidate, score, period, margins) {
-  const needsFactory = (period ?? score).screening?.conditions?.some(c => c.second_factory_quote_needed);
+export function syncFormGate1BLifecycle(store, form, candidate, score, period = null, margins = null) {
+  const primaryId = score.qualification?.primary_period_id ?? score.qualification?.display_period_id;
+  period ??= score.operating_periods?.find(row => row.id === primaryId) ?? score.operating_periods?.[0] ?? score;
+  margins ??= score.diagnostics?.economics?.margin_range ?? period.diagnostics?.economics?.margin_range ?? null;
+  const terminal = ['excluded', 'deferred'].includes(score.queue);
   const rescue = score.effective_disposition === 'packaging_redesign_shortlist' && score.packaging_redesign_shortlist;
-  if ((needsFactory || rescue) && !['excluded', 'deferred'].includes(score.queue)) {
-    const prior = JSON.parse(form.gate1b_result_json ?? 'null');
-    store.updateFormLifecycle(form.form_id, 'gate1b_pending', {
-      gate1b_result: {
-        ...(prior?.spec_sha256 === form.spec_sha256 ? prior : {}),
-        status: 'gate1b_pending',
-        disposition: rescue ? 'packaging_redesign_shortlist' : 'pending_evidence',
-        spec_version: form.spec_version,
-        spec_sha256: form.spec_sha256,
-        checked_factory_quotes_count: candidate.selection_checks.checked_factories,
-        second_factory_quote_needed: !rescue,
-        margin_interval_verdict: margins?.[1] < BUSINESS_THRESHOLDS.pre_ad_margin_floor ? 'all_below_30pct' : 'crosses_30pct',
-        margin_range: margins,
-        reason: rescue ? '已核报价的原包装毛利低于 30%，单边压盒跨档可达标。' : '继续查同规格的独立整套源头厂。',
-      },
-      packaging_redesign_shortlist: rescue || null,
-    });
-    return;
+  const needsFactory = !terminal && !rescue && Boolean(period.screening?.conditions?.some(c => c.second_factory_quote_needed));
+  const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
+  let verdict = null;
+  let status = 'gate1b_pending';
+  let reason = '齐套报价或费用依据未齐，毛利待核。';
+  if (finite(margins?.[0]) && finite(margins?.[1])) {
+    if (margins[0] >= floor) {
+      verdict = 'all_ge_30pct';
+      status = 'gate1b_passed';
+      reason = '当前生效报价的毛利区间全段达到 30%。';
+    } else if (margins[1] < floor) {
+      verdict = 'all_below_30pct';
+      if (!needsFactory && !rescue) status = 'gate1b_rejected';
+      reason = '当前生效报价的毛利上限低于 30%。';
+    } else {
+      verdict = 'crosses_30pct';
+      if (!needsFactory) status = 'gate1b_passed';
+      reason = '部分合理售价的毛利达到 30%，继续调查并保留完整区间。';
+    }
   }
-  store.updateFormLifecycle(form.form_id, ['excluded', 'deferred'].includes(score.queue) ? score.queue : 'evaluated');
+  if (needsFactory) reason = '继续查同规格的独立整套供应商。';
+  if (rescue) reason = '已核报价的原包装毛利低于 30%，单边压盒跨档可达标。';
+  const gate1b_result = {
+    status,
+    disposition: needsFactory ? 'pending_evidence' : score.effective_disposition ?? score.queue ?? 'pending_evidence',
+    spec_version: form.spec_version,
+    spec_sha256: form.spec_sha256,
+    checked_factory_quotes_count: candidate.selection_checks?.checked_factories ?? 0,
+    second_factory_quote_needed: needsFactory,
+    margin_interval_verdict: verdict,
+    margin_range: margins,
+    reason,
+  };
+  let lifecycleStatus = terminal ? score.queue : 'evaluated';
+  if (!terminal && (needsFactory || rescue)) lifecycleStatus = 'gate1b_pending';
+  store.updateFormLifecycle(form.form_id, lifecycleStatus, { gate1b_result, packaging_redesign_shortlist: rescue || null });
+  return gate1b_result;
 }
 
 export async function publishPreparedLiveBatch({
@@ -1270,6 +1235,13 @@ export async function publishPreparedLiveBatch({
     boundBatch, storedNotesByFormId, storedPackagingShortlist,
     effectiveBatchId, effectiveAsOf, verifiedRawAsinCount,
   } = prepared;
+  // Older live checkpoints only carry the display name on the registered specification.
+  // Backfill it when rendering without changing signed model inputs or the candidate identity.
+  for (const candidate of boundBatch.candidates) {
+    if (!nonemptyStr(candidate.label) || candidate.label === candidate.id) {
+      candidate.label = store.getCandidateForm(candidate.id)?.label ?? candidate.id;
+    }
+  }
   const scoredResult = scoreBatch(boundBatch, profile);
   const inputByCandId = attachAssemblyLedger(scoredResult, {
     store, batch: boundBatch, batchId: effectiveBatchId, selectionLedger, storedPackagingShortlist, storedNotesByFormId,
@@ -1338,7 +1310,7 @@ export async function publishPreparedLiveBatch({
       const calSupportedRange = sc.supported_range ?? calSourcePeriod?.supported_range ?? null;
       const calPreAdMargin = sc.diagnostics?.economics?.margin_range ?? calSourcePeriod?.diagnostics?.economics?.margin_range ?? null;
 
-      recordSelectionLifecycle(store, formRow, inputCand, sc, calSourcePeriod, calPreAdMargin);
+      syncFormGate1BLifecycle(store, formRow, inputCand, sc, calSourcePeriod, calPreAdMargin);
 
       const priorCal = store.getCalibrationTrackingForForm(fId, formRow.spec_version);
       const preserveOwnerDecision = Boolean(
@@ -1436,8 +1408,7 @@ export async function assembleAndCommitLiveBatch(options) {
     ({ candidate, score } = reassess());
   }
   const reviewCard = options.providers?.review ?? executors.reviewCard;
-  const ownerCrossing = candidate.step5_research.owner_requested && score.effective_disposition === 'crossing_30pct_interval';
-  const requiresReview = ownerCrossing || (eligible && !candidate.selection_hold && score.qualification.counts_toward_target);
+  const requiresReview = eligible && !candidate.selection_hold && score.qualification.counts_toward_target;
   if (options.rescan && requiresReview && reviewCard && !candidate.evidence_review?.validated_envelope &&
       !candidate.step5_research.missing_tasks.length) {
     journal.beforeDispatch();

@@ -5,17 +5,42 @@ export { calendarDayDiff, toUsSiteCalendarDate, validEvidenceDate };
 
 const finite = n => typeof n === 'number' && Number.isFinite(n);
 
+// The host captures the available settlement quote or the latest central parity once.
+// Preserve the original quote receipt separately so a historical calculation is reproducible.
+export function batchFxSnapshot(value, saved = null) {
+  if (value == null) return saved;
+  const { cny_per_usd, source, observed_at, published_on } = value;
+  if (!finite(cny_per_usd) || cny_per_usd <= 0 || !['settlement', 'central_parity'].includes(source) ||
+      typeof observed_at !== 'string' || !Number.isFinite(Date.parse(observed_at)) ||
+      (published_on != null && !validEvidenceDate(published_on))) {
+    throw new TypeError('批次汇率需要真实的美元兑人民币报价、来源及取价时间。');
+  }
+  const snapshot = { cny_per_usd, source, observed_at, ...(published_on ? { published_on } : {}) };
+  if (saved && Object.keys({ ...snapshot, ...saved }).some(key => snapshot[key] !== saved[key])) {
+    throw new Error('续跑必须沿用本批首次调查时的汇率。');
+  }
+  return snapshot;
+}
+
 export const NON_COMPARABLE_VARIANT_ROLES = Object.freeze([
   'size_or_bundle_variant',
   'accessory_or_refill_decoy',
   'unrelated_hijack',
 ]);
 
-export function verifiedChildFloorUnits(row) {
+export function verifiedChildFloorUnits(row, window) {
   for (const key of ['verified_child_units', 'child_units_30d', 'child_monthly_units', 'past_month_bought_floor']) {
     if (finite(row?.[key]) && row[key] >= 0) return row[key];
   }
-  return null;
+  if (!window?.includes(row?.amzUnitDate)) return null;
+  if (Number.isSafeInteger(row.amzUnit) && row.amzUnit >= 0) return row.amzUnit;
+  // SellerSprite US asin_list sometimes only returns the dated child amount (price × amzUnit,
+  // rounded to cents). Recover only an exact quantity. monthlyRevenue is a different population.
+  if (row.monthlySalesScope !== 'representative_variant' || !finite(row.amzSales) || row.amzSales <= 0 ||
+      !finite(row.price) || row.price <= 0) return null;
+  const units = Math.round(row.amzSales / row.price);
+  return Number.isSafeInteger(units) && units > 0 && Math.round(row.price * units * 100) === Math.round(row.amzSales * 100)
+    ? units : null;
 }
 
 export function reportedVariationCount(row) {
@@ -24,6 +49,13 @@ export function reportedVariationCount(row) {
     if (Number.isInteger(count) && count >= 1) return count;
   }
   return null;
+}
+
+// An individual listing's mean is independent of both rating volume and the market mean.
+export function listingAverageStars(row) {
+  const value = row?.rating ?? row?.stars ?? row?.star_rating ?? row?.avgRating ?? row?.average_star_rating;
+  const stars = typeof value === 'string' ? Number(value) : value;
+  return finite(stars) && stars > 0 && stars <= 5 ? stars : null;
 }
 
 export function listingRatingCount(row) {
@@ -724,6 +756,12 @@ function extractRawReviewRows(source, depth = 0) {
   return { hasRawArray: false, rows: null, failed: false };
 }
 
+// SellerSprite can return a page directly or inside the MCP structured result.
+export function writtenReviewRows(body) {
+  const rows = body?.reviews ?? body?.reviews_list ?? body?.verified_reviews ?? body?.structuredContent?.reviews;
+  return Array.isArray(rows) ? rows : null;
+}
+
 export function isWrittenReviewRow(row) {
   if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
   if (
@@ -751,29 +789,23 @@ function hasExactVineOriginLabel(value) {
   return normalized.length > 0 && EXACT_VINE_ORIGIN_LABELS.has(normalized);
 }
 
+export function writtenReviewOrigin(row) {
+  const explicitNotVine = row.vine === false || row.is_vine === false;
+  const badgeIsVine = !explicitNotVine && (hasExactVineOriginLabel(row.badge) || hasExactVineOriginLabel(row.origin));
+  if (row.is_vine === true || row.vine === true || badgeIsVine) return 'vine';
+  if (row.purchased === true || row.verified_purchase === true || row.is_vp === true || row.vp === true) return 'vp';
+  if (row.direct === true || row.verified_purchase === false || row.is_vp === false || row.vp === false ||
+      (row.purchased === false && explicitNotVine)) return 'direct';
+  return 'unknown';
+}
+
 function tallyReviewSample(rows) {
   if (!Array.isArray(rows)) return null;
   const sample = { size: 0, vine_count: 0, vp_count: 0, direct_count: 0, unknown_count: 0 };
   for (const row of rows) {
     if (!isWrittenReviewRow(row)) continue;
     sample.size++;
-    const explicitNotVine = row.vine === false || row.is_vine === false;
-    const badgeIsVine = !explicitNotVine && (hasExactVineOriginLabel(row.badge) || hasExactVineOriginLabel(row.origin));
-    if (row.is_vine === true || row.vine === true || badgeIsVine) {
-      sample.vine_count++;
-    } else if (row.purchased === true || row.verified_purchase === true || row.is_vp === true || row.vp === true) {
-      sample.vp_count++;
-    } else if (
-      row.direct === true ||
-      row.verified_purchase === false ||
-      row.is_vp === false ||
-      row.vp === false ||
-      (row.purchased === false && explicitNotVine)
-    ) {
-      sample.direct_count++;
-    } else {
-      sample.unknown_count++;
-    }
+    sample[`${writtenReviewOrigin(row)}_count`]++;
   }
   return sample.size > 0 ? sample : null;
 }

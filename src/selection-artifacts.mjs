@@ -1,4 +1,5 @@
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { sanitizeDiagnosticText } from './contracts.mjs';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -7,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { resolveReceiptFile } from './adapters/mcp-envelope.mjs';
 import { sha256Hex } from './utils/objects.mjs';
 import { hasValidRasterMagicBytes } from './utils/raster.mjs';
+import { mapConcurrent } from './utils/concurrency.mjs';
 
 const imageFields = new Set(['images', 'image_urls', 'target_images', 'peer_images', 'subject_images',
   'factory_1688_images', 'patent_drawing_images', 'sheet_images', 'keepa_images']);
@@ -132,6 +134,7 @@ export function readCardArtifact(db, json) {
   });
 }
 
+const runFile = promisify(execFile);
 const CONTACT_SHEET_SCRIPT = fileURLToPath(new URL('../scripts/render_contact_sheet.py', import.meta.url));
 
 // Only a verified inline image or a public image URL can come from a product listing.
@@ -142,51 +145,70 @@ export function listingPhotoSources(row) {
   return [...new Set(sources.filter(value => typeof value === 'string' && /^(https?:\/\/|data:image\/)/i.test(value)))];
 }
 
-export function renderListingSheets(rows, mode, { directory, online = false }) {
+export async function renderListingSheets(rows, mode, { directory, online = false, imagePool }) {
   mkdirSync(directory, { recursive: true });
-  const scratch = mkdtempSync(resolve(directory, 'render-'));
   const sheets = [], originals = new Map();
+  const pageSize = mode === '1688' ? 24 : 16;
+  const pool = mode === 'amazon' ? imagePool : null;
+  const width = pool?.size ?? 1;
+  const offsets = Array.from({ length: Math.ceil(rows.length / pageSize) }, (_, i) => i * pageSize);
+  // Release each slot as soon as its page finishes. Assemble in source order.
+  let missing = false;
+  const pages = await mapConcurrent(offsets, width, async offset => {
+    if (missing) return;
+    const draw = () => renderListingPage(rows.slice(offset, offset + pageSize), mode, directory, online, offset);
+    const page = await (pool ? pool.run(draw) : draw());
+    if (!page) missing = true;
+    return page;
+  });
+  for (const page of pages) {
+    if (!page) return { sheets: [], originals };
+    sheets.push(page.sheet);
+    for (const [asin, photos] of page.originals) originals.set(asin, photos);
+  }
+  return { sheets, originals };
+}
+
+async function renderListingPage(page, mode, directory, online, offset) {
+  const scratch = mkdtempSync(resolve(directory, 'render-'));
+  const originals = new Map();
   try {
-    const pageSize = mode === '1688' ? 24 : 16;
-    for (let offset = 0; offset < rows.length; offset += pageSize) {
-      const page = rows.slice(offset, offset + pageSize);
-      const items = page.map((row, i) => {
-        const [data, ...gallery] = listingPhotoSources(row);
-        const tile = { asin: row.asin, candidate_id: row.candidate_id, offer_id: row.offer_id,
-          title: row.title, price_usd: row.price_usd ?? row.price, price_cny: row.price_cny, moq: row.moq, tile_index: i + 1,
-          gallery_urls: mode === 'amazon' && online ? gallery.filter(url => /^https?:\/\//i.test(url)) : [] };
-        if (typeof data !== 'string') return tile;
-        if (/^https?:\/\//i.test(data)) return { ...tile, image_url: data };
-        const match = /^data:image\/(png|jpeg|webp);base64,(.+)$/i.exec(data);
-        if (!match) return tile;
-        const bytes = Buffer.from(match[2], 'base64');
-        if (!hasValidRasterMagicBytes(bytes, match[1].toLowerCase())) return tile;
-        const path = resolve(scratch, String(i) + '.' + match[1]);
-        writeFileSync(path, bytes);
-        return { ...tile, image_path: path };
-      });
-      const stem = 'sheet-' + offset;
-      const input = resolve(scratch, 'listings.json'), output = resolve(scratch, stem + '.png');
-      writeFileSync(input, JSON.stringify(items));
-      const result = runPythonContactSheet({ inputPath: input, outputPath: output, mode, offline: !online, originalsDir: scratch });
-      if (result.images_loaded !== page.length) return { sheets: [], originals };
-      sheets.push('data:image/png;base64,' + readFileSync(output).toString('base64'));
-      for (const [i, row] of page.entries()) {
-        const [main, ...gallery] = listingPhotoSources(row);
-        const base = stem + '-' + (i + 1);
-        const readPhoto = name => 'data:image/png;base64,' + readFileSync(resolve(scratch, name + '.png')).toString('base64');
-        const photos = [main.startsWith('data:image/') ? main : readPhoto(base), ...gallery.filter(photo => photo.startsWith('data:image/'))];
-        for (const j of result.gallery_views?.[i] ?? []) photos.push(readPhoto(base + '-view-' + j));
-        originals.set(row.asin ?? row.offer_id, [...new Set(photos)]);
-      }
+    const items = page.map((row, i) => {
+      const [data, ...gallery] = listingPhotoSources(row);
+      const tile = { asin: row.asin, candidate_id: row.candidate_id, offer_id: row.offer_id,
+        title: row.title, price_usd: row.price_usd ?? row.price, price_cny: row.price_cny, moq: row.moq, tile_index: i + 1,
+        gallery_urls: mode === 'amazon' && online ? gallery.filter(url => /^https?:\/\//i.test(url)) : [] };
+      if (typeof data !== 'string') return tile;
+      if (/^https?:\/\//i.test(data)) return { ...tile, image_url: data };
+      const match = /^data:image\/(png|jpeg|webp);base64,(.+)$/i.exec(data);
+      if (!match) return tile;
+      const bytes = Buffer.from(match[2], 'base64');
+      if (!hasValidRasterMagicBytes(bytes, match[1].toLowerCase())) return tile;
+      const path = resolve(scratch, String(i) + '.' + match[1]);
+      writeFileSync(path, bytes);
+      return { ...tile, image_path: path };
+    });
+    const stem = 'sheet-' + offset;
+    const input = resolve(scratch, 'listings.json'), output = resolve(scratch, stem + '.png');
+    writeFileSync(input, JSON.stringify(items));
+    const result = await runPythonContactSheet({ inputPath: input, outputPath: output, mode, offline: !online, originalsDir: scratch });
+    if (result.images_loaded !== page.length) return null;
+    const sheet = 'data:image/png;base64,' + readFileSync(output).toString('base64');
+    for (const [i, row] of page.entries()) {
+      const [main, ...gallery] = listingPhotoSources(row);
+      const base = stem + '-' + (i + 1);
+      const readPhoto = name => 'data:image/png;base64,' + readFileSync(resolve(scratch, name + '.png')).toString('base64');
+      const photos = [main.startsWith('data:image/') ? main : readPhoto(base), ...gallery.filter(photo => photo.startsWith('data:image/'))];
+      for (const j of result.gallery_views?.[i] ?? []) photos.push(readPhoto(base + '-view-' + j));
+      originals.set(row.asin ?? row.offer_id, [...new Set(photos)]);
     }
-    return { sheets, originals };
+    return { sheet, originals };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 }
 
-export function runPythonContactSheet({ inputPath, outputPath, manifestOut, title, offline, mode, cols, rows, originalsDir }) {
+export async function runPythonContactSheet({ inputPath, outputPath, manifestOut, title, offline, mode, cols, rows, originalsDir }) {
   const pyArgs = [
     CONTACT_SHEET_SCRIPT,
     '--input', resolve(inputPath),
@@ -202,20 +224,16 @@ export function runPythonContactSheet({ inputPath, outputPath, manifestOut, titl
 
   const env = { ...process.env, PYTHONUTF8: '1' };
   const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
-  let lastRes = null;
   for (const bin of candidates) {
-    const res = spawnSync(bin, pyArgs, { encoding: 'utf8', env });
-    if (!res.error || res.error.code !== 'ENOENT') {
-      lastRes = res;
-      break;
+    let result;
+    try {
+      result = await runFile(bin, pyArgs, { encoding: 'utf8', env, windowsHide: true });
+    } catch (error) {
+      if (error.code === 'ENOENT') continue;
+      const detail = sanitizeDiagnosticText((error.stderr || error.stdout || 'contact-sheet 脚本执行失败').trim());
+      throw new Error(`contact-sheet 渲染失败：${detail}`);
     }
+    return JSON.parse(result.stdout);
   }
-  if (!lastRes) {
-    throw new Error('未找到可用的 Python 3 解释器（python / python3）。');
-  }
-  if (lastRes.status !== 0) {
-    const detail = sanitizeDiagnosticText((lastRes.stderr || lastRes.stdout || 'contact-sheet 脚本执行失败').trim());
-    throw new Error(`contact-sheet 渲染失败：${detail}`);
-  }
-  return JSON.parse(lastRes.stdout);
+  throw new Error('未找到可用的 Python 3 解释器（python / python3）。');
 }

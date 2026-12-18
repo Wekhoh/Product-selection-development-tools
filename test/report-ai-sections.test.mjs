@@ -254,7 +254,7 @@ test('r58 renders Red-Team Audit (evidence_review) across statuses and Concept P
   assert.match(html, /未启用/);
   assert.match(html, /Synthetic Test Double · max/);
   assert.match(html, /Synthetic Test Double · xhigh/);
-  assert.doesNotMatch(html, /GPT-6\.2 Astra · max/, 'synthetic test-double receipts must never claim live GPT-6.3 Astra attribution');
+  assert.doesNotMatch(html, /GPT-6\.[23][ -]Astra · max/i, 'synthetic test-double receipts must never claim live GPT-6.3 Astra attribution');
   assert.match(html, /纳入 <span class="mono-id">included<\/span> <strong class="ink-pass">2<\/strong>/);
   assert.match(html, /排除 <span class="mono-id">excluded<\/span> <strong class="ink-fail">1<\/strong>/);
   assert.match(html, /待定 <span class="mono-id">pending<\/span> <strong>1<\/strong>/);
@@ -435,5 +435,5 @@ test('r58 refuses to render 已复核 or fabricate GPT-6.3 Astra for unvalidated
   const html = renderReport(scored, batch);
   assert.doesNotMatch(html, /已复核/);
   assert.doesNotMatch(html, /对标样本核定/);
-  assert.doesNotMatch(html, /GPT-6\.2 Astra<\/span>/, 'must never fabricate bare GPT-6.3 Astra when reviewer metadata is absent');
+  assert.doesNotMatch(html, /GPT-6\.[23][ -]Astra<\/span>/i, 'must never fabricate bare GPT-6.3 Astra when reviewer metadata is absent');
 });

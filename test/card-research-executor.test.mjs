@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { parseWorkflowTaskResult } from '../src/openai/workflow-tasks.mjs';
+import { parseWorkflowTaskResult, prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
+import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { prepareLiveBatch } from '../src/live-assembly.mjs';
+import { scoreCandidate } from '../src/scoring.mjs';
 import { runSelectionAgentLoop } from '../src/selection-agent-loop.mjs';
 import { SelectionRunJournal } from '../src/selection-loop-journal.mjs';
 import { applyCardReview, createSelectionExecutors, readCardStep5Receipts } from '../src/selection-review.mjs';
@@ -12,17 +14,18 @@ import { openOpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { completedInvestigation, day, deepReceipts, investigation, reviewed, storeLead, synthesisOutput, taskLine } from './helpers/card-receipts.mjs';
 import { buildCardReviewPacket } from '../src/card-review-packet.mjs';
+import { packedSpecReply } from './helpers/selection-evidence.mjs';
 import { configureTestBudget, makeActivatedTestBudgetDb, runCliMem, makePeerPngDataUri, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
 
 const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url)));
 const tasks = ['review-judge', 'return-cause-diagnosis', 'rights-prescreen', 'factory-inquiry-1688'];
 const image = 'data:image/png;base64,' + TINY_PNG_B64;
 
-async function withCard(fn, { savedCoreRubrics = true } = {}) {
+async function withCard(fn, { savedCoreRubrics = true, items } = {}) {
   return withTempDirAsync('card-research-', async dir => {
     const store = openSelectionStore(':memory:');
     try {
-      const entry = investigation(store, dir, 'synthetic-research');
+      const entry = investigation(store, dir, 'synthetic-research', { items });
       if (!savedCoreRubrics) entry.raw_receipt_files = entry.raw_receipt_files.filter(file => !file.startsWith('rubric-'));
       const form = store.getCandidateForm(entry.form.form_id);
       const originals = deepReceipts(form);
@@ -38,9 +41,12 @@ async function withCard(fn, { savedCoreRubrics = true } = {}) {
       const prepare = () => prepareLiveBatch({ store, spec: { candidates: [entry], as_of_date: day }, specBaseDir: dir,
         profile, deferReview: true }).boundBatch.candidates[0];
       const journal = { batchId: 'synthetic-run', beforeDispatch() {} };
-      const score = { queue: 'qualifying', qualification: { counts_toward_target: true } };
-      const args = { candidate: prepare(), entry, form, score, claim: { reservoir_id: 'synthetic-lead' }, journal,
-        missing_tasks: tasks, specBaseDir: dir, reassess: () => ({ candidate: prepare(), score }) };
+      const reassess = () => {
+        const candidate = prepare();
+        return { candidate, score: scoreCandidate(candidate, profile) };
+      };
+      const args = { ...reassess(), entry, form, claim: { reservoir_id: 'synthetic-lead' }, journal,
+        missing_tasks: tasks, specBaseDir: dir, reassess };
       const outputs = Object.fromEntries(tasks.map(task => [task, originals[task].receipt.result]));
       const executor = (providers, extra = {}) => createSelectionExecutors({ store, providers, journal,
         receiptStoreDir: dir, serviceTier: 'ultrafast', profile, ...extra });
@@ -60,7 +66,14 @@ test('finalist lookups inspect the physical ASIN and estimate its fees at the pr
       action: 'sp_api_finalist', baseDir: dir, asOfDate: day,
       claim: { form_id: args.form.form_id, merge_provenance_json: '[]' },
       entry: { form: args.entry.form }, physicalCalibrationAsin: physicalAsin,
-      candidate: { screening: { reference_price_usd: { target_variant_asin: pricingAsin, value: 50, price_reference_only: true } } },
+      packagePeerAsins: [physicalAsin, 'B0PHYS0002'],
+      candidate: {
+        screening: { reference_price_usd: { target_variant_asin: pricingAsin, value: 50, price_reference_only: true } },
+        price_band_analysis: {
+          mainstream_pool: [{ asin: pricingAsin, fulfillment: 'FBA' }],
+          observed_out_of_band_peers: [{ asin: 'B0PHYS0002', net_price_usd: 29.98, reason_code: 'below_selection_price_floor' }],
+        },
+      },
       lookup(request) {
         const { endpoint, parameters } = request.params;
         calls.push(parameters);
@@ -68,45 +81,109 @@ test('finalist lookups inspect the physical ASIN and estimate its fees at the pr
         return { completed: true, payload, payload_sha256: sha256Hex(canonicalJson(payload)) };
       },
     });
-    assert.deepEqual([calls[0].path.asin, calls[1].path.Asin, calls[2].query.asin], Array(3).fill(physicalAsin));
+    assert.deepEqual([calls[0].asin, calls[1].Asin, calls[2].asin], Array(3).fill(physicalAsin));
+    assert.deepEqual(calls.slice(3).map(row => row.asin), ['B0PHYS0002']);
     assert.equal(calls[1].body.FeesEstimateRequest.PriceToEstimateFees.ListingPrice.Amount, 50);
     assert.equal(result.sp_api_calibration_inputs.asin, physicalAsin);
   });
 });
 
-test('a successful rights receipt survives an interrupted synthesis and resume sends only the missing synthesis', async () => {
-  await withCard(async ({ store, args, outputs, executor }) => {
-    const waiting = Promise.withResolvers();
-    const started = [];
-    let first = true;
-    const { executeTasks } = executor({ workflowTask: async ({ task, input, policy }) => {
-      started.push(task);
-      assert.equal(policy.selectionBatchId, args.journal.batchId);
-      assert.equal(policy.selectionReservoirId, args.claim.reservoir_id);
-      assert.equal(policy.selectionTask, task);
-      if (first && task === 'card-qualitative-synthesis') {
-        await waiting.promise;
-        throw new Error('review connection interrupted');
+test('finalist caches one catalog per real FBA peer without a quantity lock or a duplicate fee request', async () => {
+  await withCard(async ({ store, dir, args, executor }) => {
+    const journal = new SelectionRunJournal(store, args.journal.batchId, day, 1, dir);
+    journal.acquire({ limit: 1, context: {} });
+    const calls = [];
+    const main = 'B0PHYS0001', other = 'B0PHYS0002';
+    const service = executor({ callTool(tool, { endpoint, parameters }) {
+      assert.equal(tool, 'sp_api_read_only');
+      calls.push(endpoint);
+      if (endpoint === 'productFees_getMyFeesEstimateForASIN') {
+        assert.equal(parameters.Asin, main);
+        assert.equal(parameters.body.FeesEstimateRequest.PriceToEstimateFees.ListingPrice.Amount, 50);
+      } else {
+        assert.deepEqual(parameters.marketplaceIds, ['ATVPDKIKX0DER']);
+        assert.ok([main, other].includes(parameters.asin));
       }
-      return taskLine(task, input, task === 'card-qualitative-synthesis' ? synthesisOutput(input) : outputs[task]);
-    } });
-    const firstRun = executeTasks(args);
-    firstRun.catch(() => {});
-    await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual([...started].sort(), ['card-qualitative-synthesis', 'rights-prescreen']);
-    assert.deepEqual(store.getCardWorkflowReceipts(args.form).map(row => row.task), ['rights-prescreen']);
-    waiting.resolve();
-    await assert.rejects(firstRun, /review connection interrupted/);
-    first = false;
-    started.length = 0;
-    await executeTasks(args);
-    assert.deepEqual(started, ['card-qualitative-synthesis']);
-    assert.deepEqual(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing, []);
-  }, { savedCoreRubrics: false });
+      return endpoint === 'catalogItems_getCatalogItem'
+        ? { asin: parameters.asin, attributes: { number_of_items: [{ value: 0 }] } }
+        : { endpoint };
+    } }, { journal });
+    const peers = [{ asin: main }, { asin: other }, { asin: other }, { asin: 'B0PHYS0003', price_reference_only: true },
+      { asin: 'B0PHYS0004', flexible_comparable_pricing: true }, { asin: 'B0PHYS0005', fulfillment: 'FBM' }];
+    const observe = () => service.providers.observe({
+      action: 'sp_api_finalist', baseDir: dir, asOfDate: day, lookup: service.lookupFor(null),
+      claim: { form_id: args.form.form_id, merge_provenance_json: '[]' }, entry: { form: args.entry.form },
+      physicalCalibrationAsin: main, candidate: {
+        screening: { reference_price_usd: { value: 50, target_variant_asin: main } },
+        price_band_analysis: { mainstream_pool: peers.map(peer => ({ fulfillment: 'FBA', ...peer })) },
+      },
+    });
+    const first = await observe();
+    assert.deepEqual(await observe(), first);
+    assert.equal(first.sp_api_calibration_inputs.catalogItemRaw.asin, main);
+    assert.deepEqual(calls, ['catalogItems_getCatalogItem', 'productFees_getMyFeesEstimateForASIN',
+      'listingsRestrictions_getListingsRestrictions', 'catalogItems_getCatalogItem']);
+    for (const asin of [main, other]) {
+      const file = first.raw_receipt_files.find(name => name.endsWith('spapi-cat-' + asin + '.json'));
+      const item = JSON.parse(readFileSync(join(dir, file), 'utf8'));
+      assert.equal(item.asin, asin);
+      assert.equal(item.attributes.number_of_items[0].value, 0);
+    }
+    assert.equal(store.db.prepare("SELECT count(*) AS n FROM api_request_ledger WHERE provider='sp_api' AND account_scope='selection' AND status='completed'").get().n, 4);
+  });
+});
+
+test('expired login and mismatched settlement quantities both stop before paid factory vision', async () => {
+  await withCard(async ({ dir, args, executor }) => {
+    const { vision_receipt, ...quote } = args.entry.quotes_1688[0];
+    let paid = 0;
+    const service = executor({ workflowTask() { paid++; } });
+    const observe = ui => service.providers.observe({
+      action: 'inspect_factory_images', baseDir: dir, asOfDate: day,
+      claim: { form_id: args.form.form_id, merge_provenance_json: '[]' },
+      entry: { form: args.entry.form, quotes_1688: [{ ...quote, vision_input: vision_receipt.input, ui_readback: ui }] },
+    });
+    await assert.rejects(observe({ logged_in: false }), { code: 'LOGIN_EXPIRED_PAUSED', surface_id: '1688' });
+    await assert.rejects(observe({ logged_in: true, applied_sku_quantities: [] }), { code: 'PENDING_EVIDENCE' });
+    assert.equal(paid, 0);
+  });
+});
+
+test('interrupting either independent review keeps the other result and requests only the missing task', async () => {
+  const pair = ['card-qualitative-synthesis', 'rights-prescreen'];
+  for (const interrupted of pair) {
+    await withCard(async ({ store, args, outputs, executor }) => {
+      const waiting = Promise.withResolvers();
+      const started = [];
+      const { executeTasks } = executor({ workflowTask: async ({ task, input, policy }) => {
+        started.push(task);
+        assert.equal(policy.selectionBatchId, args.journal.batchId);
+        assert.equal(policy.selectionReservoirId, args.claim.reservoir_id);
+        assert.equal(policy.selectionTask, task);
+        if (task === interrupted && started.filter(name => name === task).length === 1) {
+          await waiting.promise;
+          throw new Error('review connection interrupted');
+        }
+        return taskLine(task, input, task === 'card-qualitative-synthesis' ? synthesisOutput(input) : outputs[task]);
+      } });
+      const failed = assert.rejects(executeTasks(args), /review connection interrupted/);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual([...started].sort(), pair);
+      const saved = store.getCardWorkflowReceipts(args.form);
+      assert.deepEqual(saved.map(row => row.task), pair.filter(task => task !== interrupted));
+      waiting.resolve();
+      await failed;
+      await executeTasks(args);
+      assert.deepEqual(started.slice(pair.length), [interrupted]);
+      assert.deepEqual(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing, []);
+      assert.deepEqual(store.getCardWorkflowReceipts(args.form).filter(row => row.task === saved[0].task), saved);
+    }, { savedCoreRubrics: false });
+  }
 });
 
 test('one synthesis restores all grounded judgments, target-variant returns and five manual inquiry questions', async () => {
   await withCard(async ({ store, args, outputs, executor }) => {
+    args.entry.raw_receipt_files = args.entry.raw_receipt_files.filter(file => !file.startsWith('google-trend-'));
     const weekly = Array.from({ length: 260 }, (_, i) => ({
       time: String(Date.UTC(2021, 0, 4 + 7 * i) / 1000), value: [i < 208 ? 20 : 40],
     }));
@@ -116,6 +193,7 @@ test('one synthesis restores all grounded judgments, target-variant returns and 
     for (const [file, data] of Object.entries({
       'keyword-months.json': { keyword: mainKeyword, series: { searchVolume: [{ date: '2026-06-01', value: 12 }] } },
       'category-months.json': { monthlyList: [{ statMonth: '202606', totalSales: 45 }] },
+      'target-catalog.json': { asin: keepaAsin, attributes: { bullet_point: [{ value: 'Full-size mounting kit.' }] } },
       'reverse-traffic.json': { items: [{ keyword: mainKeyword, matchedAsins: [{ asin: keepaAsin, trafficShare: 0.3 }] }] },
     })) {
       writeFileSync(join(args.specBaseDir, file), JSON.stringify(data));
@@ -138,9 +216,9 @@ test('one synthesis restores all grounded judgments, target-variant returns and 
     args.entry.supported_opportunity_input = { candidate_spec: { owner_observation: 'check early demand' } };
     for (const channel of ['WEB', 'SHOPPING']) {
       const file = 'keyword_google_trend-' + channel + '.json';
-      const body = channel === 'WEB' ? { keyword: 'drawer pull', gprop: 'WEB', series: {
+      const body = channel === 'WEB' ? { keyword: mainKeyword, gprop: 'WEB', series: {
         interest: weekly.map(p => ({ timestamp: Number(p.time), value: p.value[0] })) } }
-        : { query: 'drawer pull', property: 'froogle', default: { timelineData: weekly } };
+        : { query: mainKeyword, property: 'froogle', default: { timelineData: weekly } };
       writeFileSync(join(args.specBaseDir, file), JSON.stringify(body));
       args.entry.raw_receipt_files.push(file);
     }
@@ -160,6 +238,7 @@ test('one synthesis restores all grounded judgments, target-variant returns and 
     }));
     writeFileSync(join(args.specBaseDir, 'written-page.json'), JSON.stringify({ asin: keepaAsin, reviews: pageReviews }));
     args.entry.raw_receipt_files.push('written-page.json');
+    const prior = {};
     const calls = [];
     const { executeTasks } = executor({
       fetchPatentDrawings: async () => ({ ...grant, drawing_set_complete: true, data_uris: [image],
@@ -167,7 +246,8 @@ test('one synthesis restores all grounded judgments, target-variant returns and 
       async workflowTask({ task, input, policy }) {
         calls.push(policy.selectionTask);
         await new Promise(resolve => setImmediate(resolve));
-        assert.equal(new Set(calls).size, 3, 'all three requests start before the first receipt settles');
+        assert.ok(new Set(calls).size >= 2, 'local judgments and public research start together');
+        if (task === 'rights-prescreen') assert.deepEqual(input.design_publications.map(row => row.id), [patentId]);
         if (task === 'patent-visual-compare') {
           assert.deepEqual(input.factory_1688_images, [factoryImage]);
           return taskLine(task, input, { schema_version: 1, contract: 'DesignPatentVisualComparator', form_id,
@@ -176,6 +256,14 @@ test('one synthesis restores all grounded judgments, target-variant returns and 
             actionable_conclusion_zh: '外观结构不同。', disclaimer_zh: '仅作初筛。' });
         }
         if (task === 'card-qualitative-synthesis') {
+          assert.equal(input.target_variant_asin, keepaAsin);
+          assert.equal(input.listing_summary.asin, keepaAsin);
+          const summary = input.market_evidence.sp_api_catalog_summary;
+          assert.equal(summary.asin, keepaAsin);
+          assert.deepEqual(summary.bullet_points, input.listing_summary.bullet_points);
+          assert.equal(summary.calibration_asin, 'B0PRICING1');
+          const stale = { ...input, listing_summary: { ...input.listing_summary, asin: 'B0PRICING1' } };
+          prior[task] = taskLine(task, stale, synthesisOutput(stale));
           assert.deepEqual(input.external_snippets, snippets);
           const defects = input.reviews.filter(r => r.stars >= 1 && r.stars <= 3);
           assert.equal(defects.length, 30);
@@ -201,16 +289,30 @@ test('one synthesis restores all grounded judgments, target-variant returns and 
           assert.equal(input.reviews.find(row => row.review_id === 'round-sibling').sku_verified, false);
           assert.equal(input.quotes_1688.length, 1);
           assert.match(input.quotes_1688[0].receipt_sha256, /^[a-f0-9]{64}$/);
-          assert.ok(input.quotes_1688[0].package);
+          assert.equal(input.quotes_1688[0].package, null, 'The 1688 receipt cannot supply the billable package.');
           const missingCheck = synthesisOutput(input);
           delete missingCheck.storage_tolerance.pre_checks.strongest_counterevidence_zh;
           assert.throws(() => parseWorkflowTaskResult(task, missingCheck, input), /pre_checks/);
           const missingItem = synthesisOutput(input);
           delete missingItem.transport_tolerance;
           assert.throws(() => parseWorkflowTaskResult(task, missingItem, input), /transport_tolerance/);
+          const mislabeled = synthesisOutput(input);
+          const proposal = mislabeled.feasible_light_differentiation;
+          proposal.review_citations = [];
+          const page = input.market_evidence.evidence_manifest.find(row => row.source === 'written-page.json');
+          for (const ref of ['round-sibling', page.evidence_ref]) {
+            proposal.evidence_refs = [ref, proposal.light_change.cost_ref];
+            proposal.light_change.preference_ref = ref;
+            assert.throws(() => parseWorkflowTaskResult(task, mislabeled, input), /independent sources/);
+          }
+          const wrongChild = structuredClone(input);
+          wrongChild.reviews.find(row => row.review_id === 'synthetic-review').childAsin = 'B0PRICING1';
+          assert.throws(() => parseWorkflowTaskResult(task, synthesisOutput(input), wrongChild), /sku_verified=true.*has sku_verified=false/);
         } else if (task === 'rights-prescreen') {
           assert.equal(input.images.length, 2);
           assert.ok(input.image_sources.includes('Amazon ' + keepaAsin));
+          prior[task] = taskLine(task, { ...input, image_sources: input.image_sources.map(
+            source => source === 'Amazon ' + keepaAsin ? 'Amazon B0PRICING1' : source) }, outputs[task]);
           assert.ok(input.images.includes(factoryImage));
           assert.ok(input.listings_restrictions);
           assert.equal(input.factory_material_details[0].listing_material, 'stainless steel');
@@ -220,6 +322,9 @@ test('one synthesis restores all grounded judgments, target-variant returns and 
       },
     });
     args.candidate = args.reassess().candidate;
+    args.candidate.target_child_asin = keepaAsin;
+    args.candidate.screening.reference_price_usd.target_variant_asin = 'B0PRICING1';
+    args.candidate.sp_api_calibration.asin = 'B0PRICING1';
     await executeTasks(args);
     const updated = args.reassess().candidate;
     assert.deepEqual(calls.sort(), ['card-qualitative-synthesis', 'patent-visual-compare', 'rights-prescreen']);
@@ -238,6 +343,11 @@ test('one synthesis restores all grounded judgments, target-variant returns and 
       assert.deepEqual(updated.judgments[item].counter_evidence, []);
     }
     assert.equal(updated.judgments.transport_tolerance.sample_check_required, true);
+    const target = { ...args.form, target_child_asin: keepaAsin };
+    const stale = readCardStep5Receipts(prior, target, args.specBaseDir, { receiptLedger: store });
+    assert.ok(stale.missing.includes('return-cause-diagnosis'));
+    assert.ok(stale.missing.includes('rights-prescreen'));
+    assert.deepEqual(readCardStep5Receipts(prior, target, args.specBaseDir, { store }).missing, []);
     calls.length = 0;
     await executeTasks(args);
     assert.deepEqual(calls, []);
@@ -252,12 +362,91 @@ test('a completed standalone return receipt replays and only the missing individ
       { status: 'completed', attempt_id: 'old-return' } : null };
     const { executeTasks } = executor({ workflowTask: ({ task, input, policy }) => {
       calls.push([task, policy.recoveryAttemptId]);
+      if (task === 'review-judge') {
+        const [quote] = input.candidate_spec.quotes_1688;
+        const preference = input.candidate_spec.keepa_multi_month_peer_history[0].evidence_ref;
+        const change = { preference_ref: preference, base_quote_id: quote.quote_id, cost_ref: quote.receipt_sha256, extra_cost_cny: 1 };
+        return taskLine(task, input, { ...outputs[task], schema_version: 2, route: null, support_level: 'moderate',
+          pre_checks: originals['review-judge:existing_solution_fit'].receipt.result.pre_checks,
+          reason: '同规格配色有一定偏好，现货可供。', light_change: change, review_citations: [],
+          evidence_refs: [preference, quote.receipt_sha256] });
+      }
       return taskLine(task, input, task === 'card-qualitative-synthesis' ? synthesisOutput(input) : outputs[task]);
     } }, { openaiHooks: { workflow: { policy: { ledger } } } });
     await executeTasks(args);
     assert.deepEqual(calls[0], ['return-cause-diagnosis', 'old-return']);
+    assert.equal(args.reassess().score.items.find(row => row.id === 'feasible_light_differentiation').score, 0.5);
     assert.deepEqual(calls.slice(1).map(([task]) => task).sort(), ['factory-inquiry-1688', 'review-judge', 'rights-prescreen']);
   });
+});
+
+test('item 15 follows the current assessment through recovery without reusing an older complaint score', async () => {
+  await withCard(async ({ args, originals, outputs, executor, store, dir }) => {
+    const item = 'feasible_light_differentiation';
+    const task = 'card-qualitative-synthesis';
+    let input;
+    await executor({ workflowTask: request => {
+      if (request.task !== task) return taskLine(request.task, request.input, outputs[request.task]);
+      input = request.input;
+      return taskLine(task, input, synthesisOutput(input));
+    } }).executeTasks(args);
+    const read = packets => readCardStep5Receipts(packets, args.form, dir, { store });
+    const assess = () => args.reassess().score.items.find(row => row.id === item);
+    assert.equal(assess().score, 1);
+    const legacy = originals['review-judge'];
+    const sku = input.target_variant_sku;
+    const oldInput = { ...legacy.input, target_variant_sku: sku, reviews: legacy.input.reviews.map(row => ({ ...row, variant_sku: sku })) };
+    read({ 'review-judge': taskLine('review-judge', oldInput, { ...outputs['review-judge'],
+      review_citations: outputs['review-judge'].review_citations.map(row => ({ ...row, variant_sku: sku })) }) });
+    const current = synthesisOutput(input);
+    const decision = current[item];
+    const apply = (basis = input) => read({ [task]: taskLine(task, basis, current) }).attachments.qualitative_inputs.review_judge;
+    decision.light_change.extra_cost_cny = null;
+    assert.equal(apply().light_change?.extra_cost_cny, null);
+    assert.equal(assess().score, null);
+    const factory = decision.light_change.cost_ref;
+    decision.light_change = { ...decision.light_change, preference_ref: factory, extra_cost_cny: 1 };
+    decision.review_citations = [];
+    decision.evidence_refs = [factory];
+    apply();
+    assert.equal(assess().score, null);
+    assert.match(assess().reason, /市场依据/);
+    decision.support_level = 'moderate';
+    apply();
+    assert.equal(assess().score, 0.5);
+    for (const key of ['weight_lb', 'fulfillment_usd']) {
+      const earlier = structuredClone(input);
+      for (const option of earlier.market_evidence.light_change_options) option.basis[key] += 1;
+      apply(earlier);
+      assert.equal(assess().score, null, key);
+    }
+    apply();
+    assert.equal(assess().score, 0.5);
+    assert.equal(args.reassess().candidate.step5_research.missing_tasks.includes('review-judge'), false);
+  });
+});
+
+test('individual rubric receipts replay review IDs from their own input and keep other evidence scoped', async () => {
+  await withCard(async ({ store, args, originals }) => {
+    const task = 'review-judge:storage_tolerance';
+    const { input, receipt } = originals[task];
+    const reviews = originals['review-judge'].input.reviews;
+    const refs = ['package-proof', reviews[0].review_id];
+    const packet = taskLine('review-judge', { ...input, reviews, evidence_refs: [refs[0]] },
+      { ...receipt.result, evidence_refs: refs });
+    const read = (packets, sources) => readCardStep5Receipts(packets, args.form, args.specBaseDir, { store, sources });
+    assert.ok(read({ [task]: packet }, new Set()).missing.includes(task));
+    const sources = new Set([refs[0]]);
+    assert.ok(!read({ [task]: packet }, sources).missing.includes(task));
+    assert.ok(!read(null, sources).missing.includes(task));
+    const available = args.candidate.evidence.find(row => row.receipt_sha256);
+    const bound = taskLine('review-judge', { ...input, reviews: [{ ...reviews[0], evidence_ref: available.id }] },
+      { ...receipt.result, evidence_refs: [reviews[0].review_id] });
+    args.entry.step5_receipts = { [task]: bound };
+    const saved = args.reassess().candidate.evidence.find(row => row.id === reviews[0].review_id);
+    assert.equal(saved?.receipt_sha256, available.receipt_sha256);
+    assert.equal(saved.verified_on, available.verified_on);
+  }, { savedCoreRubrics: false });
 });
 
 test('partial historical Step 5 receipts survive resume without their original top-level inputs', async () => {
@@ -266,12 +455,17 @@ test('partial historical Step 5 receipts survive resume without their original t
     readCardStep5Receipts(completed, args.form, args.specBaseDir, { store });
     delete args.entry.review_judge_input;
     delete args.entry.return_cause_diagnosis_input;
+    args.allow_on_demand_pending = true; // This fixture intentionally leaves the two core market judgments pending.
     const calls = [];
     await executor({ workflowTask({ task, input, policy }) {
       calls.push(policy.selectionTask);
       const result = task === 'review-judge' ? { contract: 'PainPointAndRubricJudge',
         schema_version: 1, item_id: input.item_id, status: 'unknown', support_level: 'unknown', route: null,
         reason: 'Fixture has insufficient evidence.', evidence_refs: [], counter_evidence: [], review_citations: [] } : outputs[task];
+      if (input.item_id === 'existing_solution_fit') Object.assign(result, {
+        status: 'supported', support_level: 'moderate', reason: '齐套结构、老品表现和类目退货率支持初筛。',
+        evidence_refs: [input.evidence_refs[0]],
+      });
       return taskLine(task, input, result);
     } }).executeTasks(args);
     assert.deepEqual(calls.sort(), ['factory-inquiry-1688', 'review-judge:existing_solution_fit', 'review-judge:purchase_entry_match',
@@ -308,7 +502,53 @@ test('a pending historical rubric fences synthesis and recovers the original sin
   });
 });
 
-test('confirmed design requires all official figures and current factory photos before comparing, then a hard exclusion stops inquiry', async () => {
+test('image and text review can rule out a clearly unrelated design, while uncertain hits require their own comparison', async () => {
+  await withCard(async ({ args, outputs, originals }) => {
+    const rights = structuredClone(outputs['rights-prescreen']);
+    const grant = { title: 'Cup', identifier: 'USD123456S1', url: 'https://patents.google.com/patent/USD123456S1/en',
+      jurisdiction: 'US', right_type: 'us_design_patent', applies_to_target_spec: false, legal_status: 'active' };
+    rights.specific_design_rights.citations = [grant];
+    rights.specific_design_rights.summary = '图片和说明指向杯身，目标是工具架，购买用途和外形均无关。';
+    const input = { ...originals['rights-prescreen'].input, images: [image], image_sources: ['Amazon product'] };
+    const read = () => readCardStep5Receipts({ 'rights-prescreen': taskLine('rights-prescreen', input, rights) },
+      args.form, args.specBaseDir).missingPatents;
+    assert.equal(read().length, 0);
+    const task = 'rights-prescreen';
+    const saved = prepareWorkflowTaskRequest(task, input);
+    const later = prepareWorkflowTaskRequest(task, { ...input, design_publications: [{ id: grant.identifier, url: grant.url }] });
+    for (const version of [3, 4, 5, 6]) {
+      const archivedId = prepared => workflowLogicalRequestId(task, prepared.input,
+        prepared.archivedRequests.map(build => build(prepared.input)).find(r => r.text.format.name.endsWith('_v' + version)));
+      assert.equal(archivedId(later), archivedId(saved), 'new leads must not change a paid V' + version + ' request');
+    }
+    grant.applies_to_target_spec = null;
+    assert.equal(read().length, 1);
+  });
+});
+
+test('an old rights summary is not a visual ruling on an active design, even without a typed citation', async () => {
+  await withCard(async ({ args, outputs, originals }) => {
+    const task = 'rights-prescreen';
+    const input = { ...originals[task].input, images: [image], image_sources: ['Amazon product'] };
+    const prepared = prepareWorkflowTaskRequest(task, input);
+    const past = prepared.archivedRequests.map(build => build(prepared.input)).find(r => r.text.format.name.endsWith('_v6'));
+    const grant = { title: 'Cup', identifier: 'USD123456S1', url: 'https://patents.google.com/patent/USD123456S1/en',
+      applies_to_target_spec: false, legal_status: 'active' };
+    const rights = structuredClone(outputs[task]);
+    rights.specific_design_rights.citations = [grant];
+    for (const type of ['us_design_patent', null]) {
+      if (type) grant.right_type = type;
+      else delete grant.right_type;
+      const packet = taskLine(task, input, rights);
+      packet.receipt.receipt.logical_request_id = workflowLogicalRequestId(task, prepared.input, past);
+      packet.receipt_sha256 = sha256Hex(canonicalJson(packet.receipt));
+      const read = readCardStep5Receipts({ [task]: packet }, args.form, args.specBaseDir);
+      assert.deepEqual(read.missingPatents.map(([id]) => id), [grant.identifier]);
+    }
+  });
+});
+
+test('an applicable design requires official drawings and supplier photos and a high risk still permits inquiry preparation', async () => {
   await withCard(async ({ store, args, outputs, originals, executor }) => {
     const id = 'USD123456S1';
     const rights = structuredClone(outputs['rights-prescreen']);
@@ -329,6 +569,7 @@ test('confirmed design requires all official figures and current factory photos 
         url.endsWith('/en') ? new Response(gallery) : new Response(Buffer.from(TINY_PNG_B64, 'base64')) });
     }, workflowTask: async ({ task, input }) => {
       dispatched.push(task);
+      if (task === 'factory-inquiry-1688') return taskLine(task, input, outputs[task]);
       assert.equal(input.patent_drawing_images.length, 9);
       assert.deepEqual(input.factory_1688_images, [image]);
       return taskLine(task, input, { schema_version: 1, contract: 'DesignPatentVisualComparator', form_id: args.form.form_id,
@@ -343,8 +584,8 @@ test('confirmed design requires all official figures and current factory photos 
       { openaiHooks: { workflow: { policy: { cacheOnly: true } } } });
     assert.deepEqual(await offline.executeTasks(args), { patent_view_gaps: ['official_patent_views'] });
     await executor(providers).executeTasks(args);
-    assert.deepEqual(dispatched, ['patent-visual-compare']);
-    assert.deepEqual(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing, ['factory-inquiry-1688']);
+    assert.deepEqual(dispatched, ['patent-visual-compare', 'factory-inquiry-1688']);
+    assert.deepEqual(readCardStep5Receipts(null, args.form, args.specBaseDir, { store }).missing, []);
   });
 });
 
@@ -492,20 +733,10 @@ test('packed SpecMatcher CLI stops before the next billable pack when its batch 
         assert.equal(init.method, 'POST');
         submitted++;
         store.db.prepare('UPDATE selection_runs SET dispatch_frozen=1 WHERE batch_id=?').run(batchId);
-        const content = JSON.parse(init.body).input[1].content;
-        const { buyer_task } = JSON.parse(content[0].text);
-        const peers = content
-          .filter(part => part.type === 'input_text' && part.text.startsWith('{'))
-          .map(part => JSON.parse(part.text))
-          .filter(obj => typeof obj.asin === 'string');
-        const matches = peers.map(row => ({ asin: row.asin, scope: row.scope, buyer_task,
-          verdict: 'exact_match', comparable_for_q31: true, variant_role: 'target_complete_kit',
-          sub_form_id: null, visual_mold_cluster_id: null, contains_wood_or_bamboo: 'unknown',
-          contains_magnet: 'unknown', fba_rate_card_family: 'standard',
-          reason: 'Synthetic kit.', evidence_refs: row.evidence_refs }));
+        const reply = packedSpecReply(JSON.parse(init.body).input[1].content);
         return Response.json({ id: 'resp_peer_' + submitted, status: 'completed', model: 'gpt-6.1-terra',
           usage: { input_tokens: 10, output_tokens: 10 }, output: [{ type: 'message', content: [{ type: 'output_text',
-            text: JSON.stringify({ contract: 'SpecMatcherPack', schema_version: 1, matches }) }] }] });
+            text: JSON.stringify(reply) }] }] });
       } } };
       const options = ['openai-task', '--task', 'spec-matcher', '--db', dbPath, '--credential-file', credPath,
         '--input', input, '--output', join(dir, 'matches.json'), '--pack-size', '1', '--peer-concurrency', '1'];
@@ -678,8 +909,9 @@ test('selection loop runs native Terra request preparation, Gate-4 and report de
     const lookup = {
       rights_and_compliance_prescreener_v1: 'rights-prescreen',
       rights_and_compliance_prescreener_v2: 'rights-prescreen',
-      rights_and_compliance_prescreener_v3: 'rights-prescreen',
-      card_qualitative_and_inquiry_synthesis_v4: 'card-qualitative-synthesis',
+      rights_and_compliance_prescreener_v5: 'rights-prescreen',
+      rights_and_compliance_prescreener_v7: 'rights-prescreen',
+      card_qualitative_and_inquiry_synthesis_v6: 'card-qualitative-synthesis',
     };
     const submitted = [];
     storeLead(store, args.form.form_id);
@@ -699,7 +931,20 @@ test('selection loop runs native Terra request preparation, Gate-4 and report de
           assert.ok(wire.text.format.schema.required.includes('existing_solution_fit'));
           assert.ok(input.existing_solution_fit_context.evidence_refs.length);
           assert.ok(!Object.hasOwn(input, 'qa_items'));
-          return synthesisOutput(input);
+          const [peer] = input.market_evidence.keepa_multi_month_peer_history;
+          const [option] = input.market_evidence.light_change_options;
+          const [quote] = input.quotes_1688;
+          assert.equal(option.quote_id, quote.quote_id);
+          assert.ok(option.max_extra_total_cny >= 1);
+          assert.deepEqual([peer.asin, peer.listing.observed_at, peer.listing.average_star_rating,
+            peer.listing.total_rating_count, peer.listing.monthly_units], ['B0SYNPEER1', day, 3.4, 82, 1500]);
+          const result = synthesisOutput(input);
+          const decision = result.feasible_light_differentiation;
+          decision.reason = '同用途产品体现了明确的配色偏好，现货可选。';
+          decision.review_citations = [];
+          decision.light_change.preference_ref = peer.listing.evidence_ref;
+          decision.evidence_refs = [peer.listing.evidence_ref, quote.receipt_sha256];
+          return result;
         }
         return outputs[task];
       } }, gate4: { enabled: true } },
@@ -723,5 +968,112 @@ test('selection loop runs native Terra request preparation, Gate-4 and report de
     assert.deepEqual(result.qualifying_order, [args.form.form_id]);
     const fit = result.candidates[0].items.find(item => item.id === 'existing_solution_fit');
     assert.equal(fit.score, 3);
+    const change = result.candidates[0].items.find(item => item.id === 'feasible_light_differentiation');
+    assert.equal(change.score, 1);
+    assert.match(change.reason, /配色偏好.*新增总成本/);
+    assert.match(readFileSync(join(dir, 'report', 'index.html'), 'utf8'), /配色偏好[^<]*新增总成本/);
+  }, { savedCoreRubrics: false, items: [{ asin: 'B0SYNPEER1', title: 'Ready-stock blue organizer',
+    price: 40, observed_at: day, rating: 3.4, reviewCount: 82, monthlySales: 1500 }] });
+});
+
+test('a US novelty with no bid entries can verify its independently chosen market query without manufacturing a bid', async () => {
+  await withCard(async ({ args, executor }) => {
+    const source = args.entry.selection_evidence.main_purchase_entry.input;
+    const { receipt_ref, terms } = source.reverse_receipts[0];
+    const input = { ...source, source_channel: '1688_rising_potential_lists', us_entry_search_complete: true,
+      unbid_after_all_tiers: true, reverse_receipts: [{ provider: 'sellersprite', receipt_ref, terms: [] }] };
+    writeFileSync(join(args.specBaseDir, receipt_ref), JSON.stringify({ items: [] }));
+    const packet = taskLine('main-purchase-entry', input, { contract: 'MainPurchaseEntrySelector', entry_scope: 'zero_us_entry',
+      main_entries: [], long_tail_opportunistic_terms: [], excluded_brand_terms: [], selection_reason: 'No specific US traffic.',
+      market_search_terms: [terms[0].query] });
+    args.entry.selection_evidence.main_purchase_entry = packet;
+    args.candidate = args.reassess().candidate;
+    assert.equal(args.candidate.google_trends_check.query, terms[0].query);
+    assert.deepEqual(args.candidate.bids.entries, []);
+    let inspected;
+    await assert.rejects(executor({ workflowTask({ task, input: result }) {
+      if (task === 'card-qualitative-synthesis') inspected = result.market_evidence.google_trends_check.query;
+      throw new Error('Stop after inspecting the evidence.');
+    } }).executeTasks(args), /Stop after inspecting/);
+    assert.equal(inspected, terms[0].query);
+  });
+});
+
+test('a dated sparse five-year pair uses verified Amazon demand in both judges while missing originals block dispatch', async () => {
+  await withCard(async ({ args, executor, outputs }) => {
+    const query = args.entry.selection_evidence.main_purchase_entry.input.reverse_receipts[0].terms[0].query;
+    const files = args.entry.raw_receipt_files.filter(name => name.startsWith('google-trend-'));
+    const save = (gprop, fields) => writeFileSync(join(args.specBaseDir, files.find(file => file.includes(gprop))),
+      JSON.stringify({ keyword: query, gprop, marketplace: 'US', requestedStartDate: '2021-12-11',
+        requestedEndDate: '2026-12-11', ...fields }));
+    save('WEB', { dataStatus: 'TRUNCATED', series: { interest: [{ date: '2026-10-01', value: 75 }] } });
+    const empty = { dataStatus: 'NO_DATA', series: { interest: [] } };
+    for (const invalid of [{ isError: true }, { keyword: 'another product' }, { requestedStartDate: '2026-06-01' }]) {
+      save('SHOPPING', { ...empty, ...invalid });
+      args.candidate = args.reassess().candidate;
+      assert.equal(args.candidate.google_trends_check.status, 'missing');
+      assert.equal(args.candidate.judgments.supported_opportunity.anchor, null);
+      let sent = 0;
+      await assert.rejects(executor({ workflowTask() { sent++; } }).executeTasks(args), /Google Trends/);
+      assert.equal(sent, 0);
+    }
+    save('SHOPPING', empty);
+    args.candidate = args.reassess().candidate;
+    assert.equal(args.candidate.google_trends_check.status, 'sparse');
+    let inspected = false;
+    await executor({ workflowTask({ task, input }) {
+      if (task !== 'card-qualitative-synthesis') return taskLine(task, input, outputs[task]);
+      const market = input.market_evidence;
+      assert.deepEqual(market.google_trends_5y.map(row => [row.channel, row.points_count]), [['WEB', 1], ['SHOPPING', 0]]);
+      assert.equal(market.google_trends_check.status, 'sparse');
+      assert.ok(market.demand.supported);
+      const fit = input.existing_solution_fit_context.candidate_spec;
+      assert.ok(fit.price_band_summary.age_tier_counts.veteran_ge_365d > 0);
+      assert.ok(Number.isFinite(fit.category_return_rate.value));
+      const good = synthesisOutput(input);
+      good.supported_opportunity.reason = 'Google Trends 样本太少，改看亚马逊同规格月销下限 100 件。';
+      good.purchase_entry_match.reason = '曲线没有足够观测点，站内搜索与同规格成交相符。';
+      for (const item of ['supported_opportunity', 'purchase_entry_match']) {
+        const parsed = parseWorkflowTaskResult('review-judge', good[item], {
+          item_id: item, candidate_spec: market, evidence_refs: input.evidence_refs,
+          reviews: input.reviews, target_variant_sku: input.target_variant_sku,
+        });
+        assert.equal(parsed.output.reason, good[item].reason);
+      }
+      for (const item of ['supported_opportunity', 'purchase_entry_match', 'existing_solution_fit']) {
+        const invalid = structuredClone(good);
+        Object.assign(invalid[item], { status: 'unknown', support_level: 'unknown', route: null });
+        assert.throws(() => parseWorkflowTaskResult(task, invalid, input), /requires a tier|requires a preliminary tier/);
+        assert.throws(() => parseWorkflowTaskResult('review-judge', invalid[item], {
+          item_id: item, candidate_spec: item === 'existing_solution_fit' ? fit : market, evidence_refs: input.evidence_refs,
+          reviews: input.reviews, target_variant_sku: input.target_variant_sku,
+        }), /requires a tier|requires a preliminary tier/);
+      }
+      inspected = true;
+      return taskLine(task, input, good);
+    } }).executeTasks(args);
+    assert.ok(inspected);
+    const updated = args.reassess().candidate.judgments;
+    assert.ok(updated.supported_opportunity.anchor > 0);
+    assert.ok(updated.existing_solution_fit.anchor > 0);
   }, { savedCoreRubrics: false });
+});
+
+test('only a bound target holiday check clears date screening and the default evergreen cost window does not', async () => {
+  await withCard(async ({ args }) => {
+    const entry = args.entry;
+    delete entry.candidate.screening.strong_date_dependency;
+    const sheet = entry.selection_evidence.stage1_sheets[0];
+    const row = sheet.receipt.triage.items[0];
+    assert.equal(args.reassess().candidate.screening.strong_date_dependency, undefined);
+    row.gate0_holiday_disposable_probability = 0;
+    sheet.receipt_sha256 = sha256Hex(canonicalJson(sheet.receipt));
+    const observed = args.reassess().candidate;
+    assert.equal(observed.screening.strong_date_dependency.value, false);
+    assert.deepEqual(observed.screening.strong_date_dependency.evidence, [sheet.receipt_sha256]);
+    assert.equal(observed.screening.strong_date_dependency.target_asin, row.candidate_id);
+    row.gate0_refused = true;
+    sheet.receipt_sha256 = sha256Hex(canonicalJson(sheet.receipt));
+    assert.equal(args.reassess().candidate.screening.strong_date_dependency, undefined);
+  });
 });

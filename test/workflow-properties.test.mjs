@@ -246,7 +246,7 @@ test('a completed workflow replays once per specification and an ambiguous submi
             return Response.json({ id: 'resp_synthetic_' + version, status: 'completed', model: 'gpt-6.1-terra',
               usage: { input_tokens: 8, output_tokens: 6 }, output: [{ type: 'message', content: [{ type: 'output_text',
                 text: JSON.stringify({ contract: 'MainPurchaseEntrySelector', entry_scope: 'direct', main_entries: ['desk holder'],
-                  long_tail_opportunistic_terms: [], excluded_brand_terms: [] }) }] }] });
+                  long_tail_opportunistic_terms: [], excluded_brand_terms: [], market_search_terms: ['desk holder'], selection_reason: 'Observed traffic.' }) }] }] });
           } });
         const execute = () => executeIdempotentTask({ client, task, input, request });
         if (version === 2 && !previous) await assert.rejects(execute);

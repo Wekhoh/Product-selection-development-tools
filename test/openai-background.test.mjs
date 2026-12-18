@@ -251,6 +251,22 @@ test('direct pricing estimates resolve omitted, null, and explicit web search ca
   assert.throws(() => estimateReservationCents({ ...withWeb, uncappedWebSearchReservationCalls: -1 }), /positive safe integer/);
 });
 
+test('an unstored response with a known ID stays pending without retrieval or resubmission', async t => {
+  const methods = [];
+  const client = makeClient(t, (_, init) => {
+    methods.push(init.method);
+    return Response.json({ id: 'resp_unstored', error: { message: 'Gateway error' } }, { status: 502 });
+  });
+  const request = { logical_request_id: 'unstored', input: 'Check evidence.', store: false, background: false };
+  await assert.rejects(client.createResponse(request), { code: 'PENDING_RECOVERY' });
+  const result = await client.recoverPendingResponse(request.logical_request_id);
+  assert.equal(result.reason, 'unstored_response_unrecoverable_via_get');
+  assert.equal(result.fenced, true);
+  assert.equal(result.attempt.status, 'pending_recovery');
+  assert.equal(result.attempt.usage_cost_micros, null);
+  assert.deepEqual(methods, ['POST']);
+});
+
 test('background Responses bind the ID before polling and settle actual search calls after transient GET errors', async t => {
   const temp = mkdtempSync(join(tmpdir(), 'openai-progress-test-'));
   const progressFile = join(temp, 'progress.json');

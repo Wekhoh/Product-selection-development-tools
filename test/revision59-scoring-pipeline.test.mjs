@@ -55,7 +55,7 @@ function singleSkuQuote({ sku, ...quote }) {
   };
 }
 
-test('Slice 2A: r59 profile & crossing-30% multi-factory interval linear slope extension (without inflating strict qualifying count)', () => {
+test('Slice 2A: r59 profile & crossing-30% multi-factory interval linear slope extension (qualifies with conservative profit points)', () => {
   assert.equal(r58Profile.revision, 58, 'archived r58 profile preserves revision 58');
   assert.equal(r59Profile.revision, 59, 'reference-profile.r59.draft.json must be r59');
   const upgraded = structuredClone(r59Profile);
@@ -107,8 +107,8 @@ test('Slice 2A: r59 profile & crossing-30% multi-factory interval linear slope e
   assert.deepEqual(r59Res.diagnostics.economics.passing_scenario_ids, ['sc-factory-a']);
   assert.deepEqual(r59Res.diagnostics.economics.below_floor_scenario_ids, ['sc-factory-b']);
   assert.ok(Array.isArray(r59Res.total_range) && r59Res.total_range[0] < r59Res.total_range[1]);
-  assert.equal(r59Res.effective_disposition, 'crossing_30pct_interval');
-  assert.equal(r59Res.qualification.counts_toward_target, false, 'Crossing-30% card must NOT inflate strict qualifying count');
+  assert.equal(r59Res.effective_disposition, 'full_annual_qualifying');
+  assert.equal(r59Res.qualification.counts_toward_target, true);
 
   // Extreme low margin <= 10% on below-floor scenario clamps cleanly to 0 (never negative)
   const scVeryLow = structuredClone(scBelow);
@@ -138,15 +138,15 @@ test('Slice 2A: r59 profile & crossing-30% multi-factory interval linear slope e
   assert.equal(r59AllBelow.effective_disposition, 'hard_excluded');
   assert.equal(r59AllBelow.total_range, null);
 
-  // Batch summary dispositions separate strict qualifying vs crossing_30pct_interval vs hard_excluded
+  // Stable and crossing candidates each count once. An all-below alternative cannot qualify.
   const batchOut = scoreBatch({
     schema_version: 1,
     profile_revision: 59,
     candidates: [structuredClone(fixture.candidates[0]), baseCand, candAllBelow],
   }, r59Profile);
-  assert.equal(batchOut.summary.qualifying, 1);
-  assert.equal(batchOut.summary.dispositions.full_annual_qualifying, 1);
-  assert.equal(batchOut.summary.dispositions.crossing_30pct_interval, 1);
+  assert.equal(batchOut.summary.qualifying, 2);
+  assert.equal(batchOut.summary.dispositions.full_annual_qualifying, 2);
+  assert.equal(batchOut.qualifying_order.length, 2);
   assert.equal(batchOut.summary.dispositions.hard_excluded, 1);
 });
 
@@ -448,6 +448,7 @@ test('1688 carton defaults, checkout evidence, private-mold qualification, share
   sc1.id = sc1.cost_ledger.id = 'sc-ok';
   const sc2 = structuredClone(sc1);
   sc2.id = sc2.cost_ledger.id = 'sc-pend';
+  sc2.cost_ledger.cost_basis = 'landed_domestic_explicit';
   Object.assign(sc2.cost_ledger.lines.find(l => l.id === 'domestic_freight'), {
     status: 'pending',
     amount_usd: null,
@@ -514,7 +515,7 @@ test('1688 carton defaults, checkout evidence, private-mold qualification, share
 });
 
 test('bid contradictions, Q31 units, qualification summaries and atomic checkout evidence', async () => {
-  // 1) HIGH 5: >3 main bid entries rejected in r59; contradictory unbid_after_all_tiers rejected; ss_web ignored when SIF fixed exists & rejected with unspecified strategy
+  // 1) More than three evidenced terms remain valid; contradictory unbid_after_all_tiers rejected; ss_web ignored when SIF fixed exists & rejected with unspecified strategy
   const cand4Bids = structuredClone(fixture.candidates[0]);
   cand4Bids.id = 'cand-4-main-bids';
   const bEv = cand4Bids.bids.evidence[0];
@@ -524,7 +525,7 @@ test('bid contradictions, Q31 units, qualification summaries and atomic checkout
     sellersprite: null,
     sif: { value: 0.80, unit: 'USD', match_type: 'exact', strategy: 'fixed', evidence: [bEv] },
   }));
-  assert.equal(scoreCandidate(cand4Bids, r59Profile).items.find(i => i.id === 'relevant_purchase_entry_bid').status, 'needs_evidence');
+  assert.equal(scoreCandidate(cand4Bids, r59Profile).items.find(i => i.id === 'relevant_purchase_entry_bid').status, 'scored');
 
   const candContradictUnbid = structuredClone(fixture.candidates[0]);
   candContradictUnbid.bids.unbid_after_all_tiers = true;

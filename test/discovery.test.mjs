@@ -7,12 +7,25 @@ import { bindDiscoverySourceReceipts } from '../src/live-assembly.mjs';
 import { openSelectionStore, sha256Hex } from '../src/store.mjs';
 import { attachDiscovery, prepareDiscovery } from '../src/discovery.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
-import { DISCOVERY_CHANNELS, resolveChannelMeta } from '../src/discovery-channels.mjs';
+import { DISCOVERY_CHANNELS, resolveChannelMeta, storefrontObservation } from '../src/discovery-channels.mjs';
+
+test('a scoped seller catalog counts standalone ASINs without merging unrelated listings or accepting mixed sellers', () => {
+  const scope = { sellerId: 'seller', catalogSeller: 'seller', complete: true };
+  const products = ['B0SINGLE01', 'B0SINGLE02'].map(asin => ({ asin, sellerId: 'seller', monthlySales: 1 }));
+  const catalog = storefrontObservation(products, scope);
+  assert.deepEqual(catalog.parent_catalog.map(row => row.parent_asin), products.map(row => row.asin));
+  assert.equal(storefrontObservation([...products, { asin: 'invalid' }], scope), null);
+  assert.equal(storefrontObservation([...products, { asin: 'B0SINGLE03', sellerId: 'other' }], scope), null);
+  assert.equal(resolveChannelMeta('ss_product_listing').direction, 1);
+  for (const id of ['ss_boutique_storefront_reverse', 'ss_newcomer_storefront_reverse']) {
+    assert.equal(resolveChannelMeta(id).direction, 2);
+  }
+});
 
 test('all active intake channels resolve to their specified direction and observation policy', () => {
   const active = Object.values(DISCOVERY_CHANNELS).filter(channel => channel.active !== false);
   assert.equal(active.length, 24);
-  assert.deepEqual([1, 2, 3, 4, 5].map(id => active.filter(c => c.direction === id).length), [6, 3, 6, 2, 7]);
+  assert.deepEqual([1, 2, 3, 4, 5].map(id => active.filter(c => c.direction === id).length), [7, 2, 6, 2, 7]);
   for (const channel of active) {
     assert.equal(resolveChannelMeta(channel.channel_id).direction, channel.direction);
     if (channel.direction === 5) {

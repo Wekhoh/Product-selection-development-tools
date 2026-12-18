@@ -1,4 +1,5 @@
 import { canonicalJson, sha256Hex } from '../utils/objects.mjs';
+import { mapConcurrent } from '../utils/concurrency.mjs';
 import { prepareWorkflowTaskRequest } from './workflow-tasks.mjs';
 import { findWorkflowAttempt, workflowScope } from './idempotent-executor.mjs';
 
@@ -94,7 +95,9 @@ function isComplexPeer(input) {
 }
 
 /** Pack the surviving peers of one candidate. Individual signed receipts remain resumable. */
-export async function runPackedSpecMatches(inputs, runTask, { packSize = 8, concurrency = 4, beforeDispatch, ...options } = {}) {
+export async function runPackedSpecMatches(inputs, runTask, {
+  packSize = 8, concurrency = 4, beforeDispatch, legacyPageRefs, ...options
+} = {}) {
   if (!Number.isSafeInteger(packSize) || packSize < 1 || !Number.isSafeInteger(concurrency) || concurrency < 1) {
     throw new RangeError('SpecMatcher packSize and concurrency must be positive integers.');
   }
@@ -112,16 +115,28 @@ export async function runPackedSpecMatches(inputs, runTask, { packSize = 8, conc
 
   const packedInputs = [];
   const ledger = options.policy?.ledger ?? options.client?.ledger;
+  const accountScope = options.policy?.accountScope ?? options.policy?.account_scope ?? options.client?.defaultAccountScope;
+  const attempted = pack => {
+    const request = prepareWorkflowTaskRequest('spec-matcher-pack', pack, options.requestOptions);
+    return findWorkflowAttempt({ ...request, ledger, accountScope }).prior;
+  };
+  // Old automatic inputs cited every file (none for inline pages). Only replay those exact attempts.
+  const oldRefs = ledger && legacyPageRefs && canonicalJson(legacyPageRefs);
+  const legacyPack = pack => {
+    if (!oldRefs || pack.peers.every(p => canonicalJson(p.evidence_refs) === oldRefs)) return null;
+    const original = { ...pack, peers: pack.peers.map(peer => ({ ...peer, evidence_refs: legacyPageRefs })) };
+    return attempted(original) ? original : null;
+  };
   const historical = new Map();
+  const checkedSizes = new Map();
   // Old submissions used consecutive eight-peer packets. Preserve their exact subjects and order.
   if (ledger) {
     for (let i = 0; i < inputs.length; i += 8) {
       const oldPack = packSpecMatcherInputs(inputs.slice(i, i + 8));
       if (oldPack.images.length > WORKFLOW_MAX_IMAGES) continue;
-      const original = prepareWorkflowTaskRequest('spec-matcher-pack', oldPack, options.requestOptions);
-      const accountScope = options.policy?.accountScope ?? options.client?.defaultAccountScope;
-      const { prior } = findWorkflowAttempt({ ...original, ledger, accountScope });
-      if (prior) historical.set(i, oldPack);
+      const prior = attempted(oldPack) ? oldPack : legacyPack(oldPack);
+      if (prior) historical.set(i, prior);
+      else checkedSizes.set(i, oldPack.peers.length);
     }
   }
   for (let offset = 0; offset < inputs.length;) {
@@ -138,24 +153,20 @@ export async function runPackedSpecMatches(inputs, runTask, { packSize = 8, conc
     const minimum = complex ? 3 : 6;
     const packs = Math.ceil(remaining / maximum);
     const count = packs === 1 || remaining >= packs * minimum ? Math.ceil(remaining / packs) : Math.min(minimum, maximum);
-    packedInputs.push(packSpecMatcherInputs(inputs.slice(offset, offset + count), { limitImages: true }));
+    const pack = packSpecMatcherInputs(inputs.slice(offset, offset + count), { limitImages: true });
+    const original = checkedSizes.get(offset) === count ? null : legacyPack(pack);
+    packedInputs.push(original && !attempted(pack) ? original : pack);
     offset += count;
   }
-  let nextIndex = 0;
-  const packets = new Array(packedInputs.length);
-  const runWorker = async () => {
-    while (nextIndex < packets.length) {
-      const index = nextIndex++;
-      const input = packedInputs[index];
-      beforeDispatch?.();
-      const receipt = await runTask('spec-matcher-pack', input, options);
-      packets[index] = { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
-    }
-  };
-  const workers = Array.from({ length: Math.min(concurrency, packets.length) }, runWorker);
-  const completed = await Promise.allSettled(workers);
-  const failed = completed.find(worker => worker.status === 'rejected');
-  if (failed) throw failed.reason;
+  let held = false;
+  const submitted = await mapConcurrent(packedInputs, concurrency, async input => {
+    if (held) return null;
+    beforeDispatch?.();
+    const receipt = await runTask('spec-matcher-pack', input, options);
+    if (receipt.status === 'pending_recovery' && !options.policy?.cacheOnly) held = true;
+    return { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+  });
+  const packets = submitted.filter(Boolean);
   const ready = packets.every(packet => packet.receipt.status === 'ready');
   return { status: ready ? 'ready' : 'pending_evidence', peer_count: asins.size, packets };
 }

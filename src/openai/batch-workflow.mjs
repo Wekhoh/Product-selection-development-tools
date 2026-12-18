@@ -42,7 +42,7 @@ export function batchValidationInput(input, wire) {
 export function bindBatchWorkflowContext(context, wire, normalizeBody, accountScope) {
   const task = batchWorkflowTask(wire.text?.format?.schema);
   if (!task || context.task !== task) throw new TypeError('Workflow Batch source input does not match the wire task.');
-  const { input, request, archivedRequests, archivedInput } = prepareWorkflowTaskRequest(task, context.input, context.options);
+  const { input, request, archivedRequests, archivedInput, usesArchivedInput } = prepareWorkflowTaskRequest(task, context.input, context.options);
   const candidateRequests = [request];
   for (const buildArchived of archivedRequests) {
     try {
@@ -63,12 +63,13 @@ export function bindBatchWorkflowContext(context, wire, normalizeBody, accountSc
   if (!matchedRequest) {
     throw new TypeError('Workflow Batch source input does not reproduce the submitted request.');
   }
-  const archived = Boolean(archivedInput && matchedRequest !== request);
+  const logicalRequestId = workflowLogicalRequestId(task, input, matchedRequest, accountScope);
+  const archived = matchedRequest !== request && usesArchivedInput(logicalRequestId, accountScope);
   return {
     task,
     ...(archivedInput && { archived }),
     input: batchValidationInput(archived ? archivedInput() : input, wire),
-    logical_request_id: workflowLogicalRequestId(task, input, matchedRequest, accountScope),
+    logical_request_id: logicalRequestId,
   };
 }
 
@@ -212,11 +213,14 @@ export function planWorkflowBatch(requests, built, client, policy, endpoint, req
           throw new TypeError('Batch line already has a recorded workflow attempt: ' + prior.attempt_id);
         }
         const receipt = client.replayWorkflowReceipt(prior.attempt_id, matchedRequest, policy);
+        const archived = isArchivedMatch && (!prepared.archivedInput || prepared.usesArchivedInput(prior.logical_request_id, policy.accountScope));
         reused[id.trim()] = {
+          // The manifest signs today's request. Sample decisions follow the
+          // original standalone request, which had no Batch custom_id.
           workflow_request_id: context.logical_request_id,
           attempt_id: prior.attempt_id,
           logical_request_id: prior.logical_request_id,
-          workflow_result: parseWorkflowTaskResult(task, receipt, input, { archived: isArchivedMatch }),
+          workflow_result: parseWorkflowTaskResult(task, receipt, input, { archived }),
           reused_from_ledger: true,
           usage_cost_micros: 0,
         };

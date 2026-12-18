@@ -304,6 +304,7 @@ export function sanitizeDiagnosticText(text) {
   return out;
 }
 
+export const MAX_INLINE_IMAGE_BYTES = 25 * 1024 * 1024;
 const DEDICATED_RASTER_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/i;
 const DEDICATED_RASTER_IMAGE_KEYS = new Set([
   'images',
@@ -312,6 +313,9 @@ const DEDICATED_RASTER_IMAGE_KEYS = new Set([
   'image_data_uri',
   'image_data_uris',
   'contact_sheet_data_uri',
+  'sheet_images',
+  'target_images',
+  'peer_images',
   'hero_image_data_uri',
   'target_variant_image_data_uri',
   'selected_sku_screenshot_data_uri',
@@ -325,10 +329,38 @@ const DEDICATED_RASTER_IMAGE_KEYS = new Set([
   'product_photo_data_uris',
   'product_photos',
 ]);
+export function looksLikeInlineRaster(value) {
+  return typeof value === 'string' && DEDICATED_RASTER_DATA_URI_RE.test(value);
+}
+
+function matchesRasterHeader([, subtype, payload]) {
+  // PNG, JPEG and WebP signatures all fit in the first 12 decoded bytes.
+  return hasValidRasterMagicBytes(Buffer.from(payload.slice(0, 16), 'base64'), subtype);
+}
+
 function isVerifiedDedicatedRasterDataUri(value) {
   const match = DEDICATED_RASTER_DATA_URI_RE.exec(value.trim());
-  if (!match || match[2].length % 4 !== 0) return false;
-  return hasValidRasterMagicBytes(Buffer.from(match[2].slice(0, 16), 'base64'), match[1]);
+  return !!match && match[2].length % 4 === 0 && matchesRasterHeader(match);
+}
+
+export function assertInlineDataImageUri(value, label, { allowReference = false } = {}) {
+  const match = typeof value === 'string' && DEDICATED_RASTER_DATA_URI_RE.exec(value.trim());
+  if (!match && allowReference) return null;
+  const uri = assertNonemptyString(value, label, { maxLength: 36 * 1024 * 1024 });
+  if (!match) {
+    throw new TypeError(`${label} must be an inline base64 data:image/(png|jpeg|webp) URI (remote https:// image URLs are forbidden).`);
+  }
+  const [, subtype, payload] = match;
+  if (payload.length % 4 !== 0) throw new TypeError(`${label} has invalid base64 length or padding.`);
+  // The full alphabet, padding and quartet length are checked before measuring.
+  const bytes = Buffer.byteLength(payload, 'base64');
+  if (bytes > MAX_INLINE_IMAGE_BYTES) {
+    throw new RangeError(`${label} decoded raster payload (${bytes} bytes) is empty or exceeds 25 MiB.`);
+  }
+  if (!matchesRasterHeader(match)) {
+    throw new TypeError(`${label} failed raster magic-byte verification for image/${subtype.toLowerCase()}.`);
+  }
+  return uri;
 }
 
 const SECRET_CASE_INSENSITIVE_RE = /\b(?:sk-[a-z0-9_-]{6,}|gh[pousr]_[a-z0-9_]{6,}|github_pat_[a-z0-9_]{6,}|xox[bpas]-[a-z0-9-]{6,}|pk_live_[a-z0-9_-]{6,}|rk_live_[a-z0-9_-]{6,}|ya29\.[a-z0-9._-]{8,}|1\/\/[0-9a-z_-]{12,}|oauth_[a-z0-9._-]{8,}|eyj[a-z0-9_-]{10,}\.[a-z0-9._-]{6,})|\bbearer\s+(?!\[redacted)[a-z0-9._~+/=-]{6,}|\b(?:proxy-)?authorization\s*:\s*(?:bearer|basic|digest|token)\s+(?!\[redacted)[a-z0-9._~+/=-]{6,}|\b(?:set-cookie|cookie)\s*:\s*(?!\[redacted)[^\r\n]{6,}|\b(?:session|session_id|sessionid|connect\.sid|phpsessid|jsessionid|auth_token|csrf_token)\s*=\s*(?!\[redacted)[a-z0-9._~+/=-]{8,}|\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|oauth[_-]?token|client[_-]?secret|id[_-]?token|secret[_-]?key|password|cookie)\b(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?(?!\[redacted)[a-z0-9._~+/=-]{8,}/i;
@@ -549,9 +581,11 @@ export function validateSpecMatcherOutput(output) {
     throw new TypeError(`SpecMatcher verdict must be one of ${allowedVerdicts.join(', ')}.`);
   }
   const comparable = assertTriState(output.comparable_for_q31, 'comparable_for_q31');
-  const priceComparable = output.comparable_for_price === undefined ? undefined :
-    assertTriState(output.comparable_for_price, 'comparable_for_price');
-  if (priceComparable === true && ['mismatch', 'unknown'].includes(output.verdict)) {
+  const purposes = {};
+  for (const key of ['comparable_for_price', 'comparable_for_demand', 'comparable_for_package']) {
+    if (output[key] !== undefined) purposes[key] = assertTriState(output[key], key);
+  }
+  if (purposes.comparable_for_price === true && ['mismatch', 'unknown'].includes(output.verdict)) {
     throw new TypeError('A mismatched or unknown peer cannot supply a verified reference price.');
   }
   const scope = assertNonemptyString(output.scope, 'scope');
@@ -576,7 +610,7 @@ export function validateSpecMatcherOutput(output) {
     contract: 'SpecMatcher',
     verdict: output.verdict,
     comparable_for_q31: comparable,
-    ...(priceComparable === undefined ? {} : { comparable_for_price: priceComparable }),
+    ...purposes,
     scope,
     buyer_task: buyerTask,
     reason,
@@ -891,6 +925,14 @@ export function validateSourcingVerifier1688Output(output, { expected_components
 /**
  * Contract 4: PainPointAndRubricJudge
  */
+// A buyer preference needs its own cited source. A complaint must always pass
+// the existing target-variant checks, including when both kinds are supplied.
+export function hasIndependentPreference(judgment) {
+  const ref = judgment?.light_change?.preference_ref;
+  return typeof ref === 'string' && Boolean(ref.trim()) && judgment.evidence_refs?.includes(ref) &&
+    !judgment.review_citations?.length;
+}
+
 export function validatePainPointAndRubricJudgeOutput(output) {
   assertObject(output, 'PainPointAndRubricJudge output');
   if (![1, 2].includes(output.schema_version) || output.contract !== 'PainPointAndRubricJudge') {
@@ -934,7 +976,20 @@ export function validatePainPointAndRubricJudgeOutput(output) {
     }
   }
 
-  if (itemId === 'feasible_light_differentiation' && (output.status === 'supported' || (finite(output.proposed_score) && output.proposed_score > 0))) {
+  const change = output.light_change;
+  if (change != null) {
+    assertObject(change, 'light_change');
+    if (itemId !== 'feasible_light_differentiation') throw new TypeError('light_change belongs to item 15 only.');
+    for (const ref of [change.preference_ref, change.cost_ref]) {
+      if (ref != null && !evidenceRefs.includes(ref)) throw new TypeError('light_change requires cited evidence_refs.');
+    }
+    if (change.extra_cost_cny != null && (!finite(change.extra_cost_cny) || change.extra_cost_cny < 0 ||
+        !change.cost_ref || !change.base_quote_id?.trim())) {
+      throw new TypeError('light_change extra_cost_cny requires an evidenced nonnegative amount and base quote.');
+    }
+  }
+  if (itemId === 'feasible_light_differentiation' && !hasIndependentPreference(output) &&
+      (output.status === 'supported' || (finite(output.proposed_score) && output.proposed_score > 0))) {
     const hasVerifiedSkuReview = normalizedCitations.some(c => c.sku_verified === true);
     if (!hasVerifiedSkuReview) {
       throw new TypeError(
@@ -952,5 +1007,6 @@ export function validatePainPointAndRubricJudgeOutput(output) {
     evidence_refs: [...new Set(evidenceRefs)],
     counter_evidence: counterEvidence,
     review_citations: normalizedCitations,
+    ...(change && { light_change: change }),
   };
 }

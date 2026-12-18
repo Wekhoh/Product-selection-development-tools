@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { calculateEconomics, evaluateEarlyScreen } from '../src/economics.mjs';
+import { calculateEconomics, ledgerMeetsMarginFloor } from '../src/economics.mjs';
 import {
   FBA_2027_COMPANION_PEAK_STORAGE_WINDOW,
   FBA_2027_DEFAULT_INBOUND_WINDOW,
@@ -13,6 +13,7 @@ import {
   UNPUBLISHED_2027_PEAK_MARGIN_NOTE,
   buildOutOfTableLookupDirective,
   classifySizeTier2027,
+  calculateProfitHealthcheck2027,
   classifyStandardSize2027,
   computeHeadhaulWithA4Rules,
   computeMatchedPeerMedianPackage,
@@ -41,20 +42,22 @@ import {
 import { extractSpApiFinalistCalibration } from '../src/adapters/sp-api.mjs';
 import { resolveTargetChildSalesObservation } from '../src/observations.mjs';
 import { buildPairedSeasonalOperatingPeriods, ingestTrialSpecification } from '../src/raw-ingest.mjs';
-import { calculateProfitHealthcheck2027 } from '../src/fba-calculator.mjs';
 import { scoreCandidate } from '../src/scoring.mjs';
 import { buildCanonicalEvergreenScenario2027, computeSteadyStateVolumetricHeadhaul2027, normalizePackageImperialAndMetric } from '../src/evergreen-scenario.mjs';
+import { applySelectionHold } from '../src/selection-holds.mjs';
 import { renderReport } from '../src/report.mjs';
-import { loadR59Profile, loadSyntheticBatch, withTempDir } from './helpers/test-fixtures.mjs';
+import { loadR59Profile, loadSyntheticBatch, makeSpApiFeesEstimate, withTempDir } from './helpers/test-fixtures.mjs';
 
 const r59Profile = loadR59Profile();
 const synthBatch = loadSyntheticBatch();
+const syntheticCandidate = () => structuredClone(synthBatch.candidates[0]);
+const syntheticLedger = () => structuredClone(synthBatch.candidates[0].economics.scenarios[0].cost_ledger);
 
 function ledger() {
   return {
     id: 'synthetic-dated-cost', saleable_unit: 'one synthetic set', price_usd: 50,
     refund_fraction: 0.04, assumptions: ['Synthetic dated cost example, not a real quote'],
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 }, collection_rate: 0.006,
+    referral_terms: referralTerms, collection_rate: 0.006,
     fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'synthetic-pack',
       sales: { from: '2027-11-01', through: '2027-11-30' },
       storage: { from: '2027-11-01', through: '2027-11-30' },
@@ -66,8 +69,7 @@ function ledger() {
       ['other_applicable', 0], ['recovery_credit', 0],
     ].map(([id, amount_usd]) => ({ id, amount_usd, status: 'estimated', basis: 'Synthetic fixture',
       evidence: ['synthetic-source'], components: id === 'headhaul' ? ['headhaul', 'carrier_bond'] : [id],
-      ...(id === 'procurement' ? { order_units: 100, first_order_promotion: false } : {}),
-      ...(id === 'domestic_freight' ? { order_units: 100, first_order_promotion: false } : {}),
+      ...(['procurement', 'domestic_freight'].includes(id) ? { order_units: 100, first_order_promotion: false } : {}),
       ...(id === 'headhaul' ? { bond_included: true } : {}),
       ...(id === 'returns_processing' ? { return_threshold: 0.081 } : {}),
       ...(['referral', 'fulfillment', 'placement', 'storage', 'returns_processing', 'other_applicable'].includes(id)
@@ -80,7 +82,7 @@ const strict = { requireFeeBasis: true, evidenceIds: ['synthetic-source'] };
 
 test('a non-peak fulfillment rate cannot produce a confirmed November margin', () => {
   const input = ledger();
-  input.lines.find(line => line.id === 'fulfillment').fee_basis.effective_through = '2027-10-14';
+  costLine(input, 'fulfillment').fee_basis.effective_through = '2027-10-14';
   const result = calculateEconomics(input, strict);
   assert.equal(result.margin, null);
   assert.equal(result.scoring_supported, false);
@@ -88,20 +90,19 @@ test('a non-peak fulfillment rate cannot produce a confirmed November margin', (
 });
 
 test('the current scorer recomputes the ledger and cannot trust a cached passing margin', () => {
-  const profile = loadR59Profile();
-  const candidate = loadSyntheticBatch().candidates[0];
+  const candidate = syntheticCandidate();
   const sc = candidate.economics.scenarios[0];
   sc.margin = { value: 0.7, unit: 'fraction', evidence: ['synthetic-evidence'] };
   sc.contribution_usd = { value: 35, unit: 'USD', evidence: ['synthetic-evidence'] };
-  const fulLine = sc.cost_ledger.lines.find(line => line.id === 'fulfillment');
+  const fulLine = costLine(sc.cost_ledger, 'fulfillment');
   const origThrough = fulLine.fee_basis.effective_through;
   fulLine.fee_basis.effective_through = '2027-02-15';
-  const result = scoreCandidate(candidate, profile);
+  const result = scoreCandidate(candidate, r59Profile);
   assert.equal(result.total, null);
   assert.equal(result.diagnostics.economics.margin_range, null);
   assert.match(result.diagnostics.economics.scenarios[0].margin.reason, /fulfillment/);
   fulLine.fee_basis.effective_through = origThrough;
-  const corrected = scoreCandidate(candidate, profile);
+  const corrected = scoreCandidate(candidate, r59Profile);
   assert.ok(corrected.diagnostics.economics.margin_range[0] > 0.30 && corrected.diagnostics.economics.margin_range[0] < 0.70);
 });
 
@@ -109,7 +110,7 @@ test('bond or refund administration cannot be included twice under different cos
   for (const [owner, component] of [['headhaul', 'carrier_bond'], ['referral', 'refund_administration'], ['fulfillment', 'fuel_surcharge'], ['procurement', 'domestic_delivery']]) {
     const input = ledger();
     input.lines.find(line => line.id === owner).components.push(component);
-    Object.assign(input.lines.find(line => line.id === 'other_applicable'), { amount_usd: 1, payee: 'amazon', components: [component] });
+    Object.assign(costLine(input, 'other_applicable'), { amount_usd: 1, payee: 'amazon', components: [component] });
     const result = calculateEconomics(input, strict);
     assert.equal(result.margin, null);
     assert.ok(result.fee_validation.issues.some(issue => issue.code === 'duplicate_component'));
@@ -118,20 +119,20 @@ test('bond or refund administration cannot be included twice under different cos
 
 test('dated ledgers recompute refund netting and payout-based collection from the same fees', () => {
   const input = ledger();
-  input.lines.find(line => line.id === 'referral').amount_usd = 99;
-  input.lines.find(line => line.id === 'collection').amount_usd = 99;
+  costLine(input, 'referral').amount_usd = 99;
+  costLine(input, 'collection').amount_usd = 99;
   const result = calculateEconomics(input, strict);
   assert.equal(result.refund_components.net_usd, 7.26);
   assert.equal(result.payout_components.collection_usd, 0.20364);
   assert.equal(result.net_cost_usd, 29.76364);
   assert.equal(result.contribution_usd, 18.23636);
-  assert.equal(input.lines.find(line => line.id === 'referral').amount_usd, 99);
+  assert.equal(costLine(input, 'referral').amount_usd, 99);
 });
 
 test('a recomputed collection charge is checked for duplication even when its cached amount was zero', () => {
   const input = ledger();
-  input.lines.find(line => line.id === 'collection').amount_usd = 0;
-  Object.assign(input.lines.find(line => line.id === 'other_applicable'), { amount_usd: 1, components: ['collection'], payee: 'external' });
+  costLine(input, 'collection').amount_usd = 0;
+  Object.assign(costLine(input, 'other_applicable'), { amount_usd: 1, components: ['collection'], payee: 'external' });
   const out = calculateEconomics(input, strict);
   assert.equal(out.margin, null);
   assert.ok(out.fee_validation.issues.some(issue => issue.code === 'duplicate_component'));
@@ -139,7 +140,7 @@ test('a recomputed collection charge is checked for duplication even when its ca
 
 test('a sourced external charge needs no Amazon fee schedule and is excluded from payout deductions', () => {
   const input = ledger();
-  const other = input.lines.find(line => line.id === 'other_applicable');
+  const other = costLine(input, 'other_applicable');
   Object.assign(other, { amount_usd: 1, components: ['external_inspection'], payee: 'external' });
   delete other.fee_basis;
   const out = calculateEconomics(input, strict);
@@ -150,15 +151,18 @@ test('a sourced external charge needs no Amazon fee schedule and is excluded fro
 
 test('source, year, season and packaged-unit gaps remain named gaps rather than zero fees', () => {
   const mutations = [
-    ['unpublished_fee', input => { input.lines.find(l => l.id === 'fulfillment').fee_basis.status = 'unavailable'; }],
-    ['fee_outside_dates', input => { input.lines.find(l => l.id === 'fulfillment').fee_basis.effective_through = '2027-01-14'; }],
-    ['fee_outside_dates', input => { input.lines.find(l => l.id === 'placement').fee_basis.effective_from = '2027-11-01'; }],
-    ['fee_season_mismatch', input => { input.lines.find(l => l.id === 'storage').fee_basis.months = [1,2,3,4,5,6,7,8,9]; }],
-    ['fee_scope_mismatch', input => { input.lines.find(l => l.id === 'fulfillment').fee_basis.package_ref = 'single-unit-not-a-set'; }],
-    ['invalid_fee_basis', input => { input.lines.find(l => l.id === 'fulfillment').fee_basis.evidence = ['unknown-source']; }],
-    ['missing_cost_evidence', input => { input.lines.find(l => l.id === 'procurement').evidence = []; }],
+    ['unpublished_fee', input => { costLine(input, 'fulfillment').fee_basis.status = 'unavailable'; }],
+    ['fee_outside_dates', input => { costLine(input, 'fulfillment').fee_basis.effective_through = '2027-01-14'; }],
+    ['fee_outside_dates', input => { costLine(input, 'placement').fee_basis.effective_from = '2027-11-01'; }],
+    ['fee_season_mismatch', input => { costLine(input, 'storage').fee_basis.months = [1,2,3,4,5,6,7,8,9]; }],
+    ['fee_scope_mismatch', input => { costLine(input, 'fulfillment').fee_basis.package_ref = 'single-unit-not-a-set'; }],
+    ['invalid_fee_basis', input => { costLine(input, 'fulfillment').fee_basis.evidence = ['unknown-source']; }],
+    ['missing_cost_evidence', input => { costLine(input, 'procurement').evidence = []; }],
     ['missing_fee_context', input => { input.fee_context.storage.from = '2027-02-30'; }],
-    ['domestic_quote_required', input => { Object.assign(input.lines.find(l => l.id === 'domestic_freight'), { status: 'deferred', amount_usd: null }); }],
+    ['domestic_quote_required', input => {
+      input.cost_basis = 'landed_domestic_explicit';
+      Object.assign(costLine(input, 'domestic_freight'), { status: 'deferred', amount_usd: null });
+    }],
   ];
   for (const [code, mutate] of mutations) {
     const input = ledger(); mutate(input);
@@ -173,29 +177,28 @@ test('different effective dates are valid when each fee covers its own event win
   const input = ledger();
   input.fee_context.sales = input.fee_context.storage = { from: '2027-02-01', through: '2027-09-30' };
   input.fee_context.inbound = { from: '2027-01-20', through: '2027-01-20' };
-  Object.assign(input.lines.find(l => l.id === 'fulfillment').fee_basis, { effective_from: '2027-01-15', effective_through: '2027-10-14' });
-  Object.assign(input.lines.find(l => l.id === 'storage').fee_basis, { effective_from: '2027-02-01', months: [1,2,3,4,5,6,7,8,9] });
-  input.lines.find(l => l.id === 'placement').fee_basis.effective_from = '2027-01-15';
+  Object.assign(costLine(input, 'fulfillment').fee_basis, { effective_from: '2027-01-15', effective_through: '2027-10-14' });
+  Object.assign(costLine(input, 'storage').fee_basis, { effective_from: '2027-02-01', months: [1,2,3,4,5,6,7,8,9] });
+  costLine(input, 'placement').fee_basis.effective_from = '2027-01-15';
   assert.equal(calculateEconomics(input, strict).scoring_supported, true);
   input.fee_context.storage.from = '2027-01-31';
   assert.ok(calculateEconomics(input, strict).pending_lines.includes('storage'));
 });
 
 test('a complete off-peak plan survives an unknown holiday rate, and the card exposes the actual ledger', () => {
-  const profile = loadR59Profile();
-  const candidate = loadSyntheticBatch().candidates[0];
+  const candidate = syntheticCandidate();
   const off = candidate.economics.scenarios[0];
   off.cost_ledger.fee_context.sales = off.cost_ledger.fee_context.storage = { from: '2027-02-01', through: '2027-09-30' };
   const peak = structuredClone(off); peak.id = peak.cost_ledger.id = 'peak';
   peak.cost_ledger.fee_context.sales = peak.cost_ledger.fee_context.storage = { from: '2027-10-01', through: '2027-12-31' };
   for (const line of peak.cost_ledger.lines.filter(l => l.fee_basis)) line.fee_basis.effective_through = '2027-12-31';
-  Object.assign(peak.cost_ledger.lines.find(l => l.id === 'fulfillment'), { amount_usd: null, status: 'pending',
+  Object.assign(costLine(peak.cost_ledger, 'fulfillment'), { amount_usd: null, status: 'pending',
     fee_basis: { status: 'unavailable', version: 'Unpublished 2027 holiday fee' } });
   candidate.economics = { saleable_unit: candidate.economics.saleable_unit, operating_periods: [
     { id: 'off', label: '2027年2—9月', months: [2,3,4,5,6,7,8,9], scenarios: [off] },
     { id: 'peak', label: '2027年10—12月', months: [10,11,12], scenarios: [peak] },
   ] };
-  const result = scoreCandidate(candidate, profile);
+  const result = scoreCandidate(candidate, r59Profile);
   assert.equal(result.operating_periods[0].queue, 'comparable');
   assert.equal(result.operating_periods[1].total, null);
   assert.equal(result.operating_periods[1].diagnostics.economics.margin_range, null);
@@ -203,18 +206,17 @@ test('a complete off-peak plan survives an unknown holiday rate, and the card ex
   const html = renderReport({ profile_revision: 59, candidates:[result], queues:{} }, { candidates:[candidate] });
   assert.match(html, /2027-10-01/);
   assert.match(html, /待补证|未知/);
-  peak.cost_ledger.lines.find(line => line.id === 'storage').fee_basis.months = '10,11,12';
-  const malformed = scoreCandidate(candidate, profile);
+  costLine(peak.cost_ledger, 'storage').fee_basis.months = '10,11,12';
+  const malformed = scoreCandidate(candidate, r59Profile);
   assert.equal(malformed.operating_periods[0].queue, 'comparable');
   assert.equal(malformed.operating_periods[1].queue, 'pending');
   assert.doesNotThrow(() => renderReport({ profile_revision: 59, candidates:[malformed], queues:{} }, { candidates:[candidate] }));
 });
 
 test('a sensitivity-only ledger is shown as an unscored conditional estimate, not a missing fee date', () => {
-  const profile = loadR59Profile();
-  const candidate = loadSyntheticBatch().candidates[0];
+  const candidate = syntheticCandidate();
   for (const scenario of candidate.economics.scenarios) scenario.cost_ledger.sensitivity_only = true;
-  const result = scoreCandidate(candidate, profile);
+  const result = scoreCandidate(candidate, r59Profile);
   const calculations = result.diagnostics.economics.scenarios.map(scenario => scenario.input.calculation);
   assert.ok(calculations.every(calc => calc.status === 'sensitivity_only' && calc.fee_validation.status === 'validated'));
   assert.equal(result.diagnostics.economics.margin_range, null);
@@ -227,174 +229,101 @@ test('a sensitivity-only ledger is shown as an unscored conditional estimate, no
 
 // --- Migrated from test/revision58.test.mjs (2027 FBA rates, price cliff, storage/placement/returns, shortlist, order plan, fee-basis parity) ---
 
-test('r59 aligns r_refund vs r_physical excess returns processing, tri-state Gate-1 checks, and date validation across early-screen, fee-basis, and economics', () => {
-  const validFeeCtx = {
-    marketplace: 'US', currency: 'USD', package_ref: 'pack-1',
-    sales: { from: '2027-02-01', through: '2027-09-30' },
-    storage: { from: '2027-02-01', through: '2027-09-30' },
-    inbound: { from: '2027-01-15', through: '2027-01-15' },
-  };
-  const baseEarly = {
-    profile_revision: 59,
-    saleable_unit: 'one synthetic tool',
-    price_usd: 29.99,
-    fx_cny_per_usd: 7.2,
-    order_units: 120,
-    procurement_usd: 5.5,
-    domestic_freight_usd: 0.5,
-    first_order_promotion: false,
-    headhaul: { usd_per_unit: 2.0, bond_included: true },
-    refund_fraction: 0.05,
-    physical_return_fraction: 0.12,
-    return_threshold: 0.087,
-    per_return_fee_usd: 4.32,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-    fulfillment_usd: 5.92,
-    placement_usd: 0.4,
-    storage: { cubic_feet_per_unit: 0.05, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    collection_rate: 0.006,
-    other_applicable_usd: 0,
-    operating_period: 'off_peak',
-    fee_context: validFeeCtx,
-    specific_rights_conflict: false,
-    strong_date_dependency: false,
-  };
+const validFeeCtx = {
+  marketplace: 'US', currency: 'USD', package_ref: 'pack-1',
+  sales: { from: '2027-02-01', through: '2027-09-30' },
+  storage: { from: '2027-02-01', through: '2027-09-30' },
+  inbound: { from: '2027-01-15', through: '2027-01-15' },
+};
+const validBasis = {
+  status: 'published', version: '2027-US', marketplace: 'US', currency: 'USD', package_ref: 'pack-1',
+  effective_from: '2027-01-15', effective_through: '2027-10-14', evidence: ['src'],
+};
+const validation59 = { profileRevision: 59, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] };
+const opts59 = { ...validation59, requireFeeBasis: true };
+const referralTerms = { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 };
+const refTermsWithMinimum = { ...referralTerms, minimum_referral_usd: 0.3 };
 
-  const ePass = evaluateEarlyScreen(baseEarly);
-  assert.equal(ePass.gate_status, 'pass');
-  assert.equal(ePass.ledger.lines.find(l => l.id === 'returns_processing').amount_usd, 0.14256);
-
-  const mkRetLedger = retOverrides => ({
-    id: 'r59-ret-check',
-    saleable_unit: 'one synthetic tool',
-    price_usd: 29.99,
-    refund_fraction: 0.05,
-    physical_return_fraction: 0.12,
-    assumptions: ['R59 excess returns alignment check'],
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-    collection_rate: 0.006,
-    fee_context: validFeeCtx,
-    lines: [
-      { id: 'procurement', amount_usd: 5.5, status: 'estimated', basis: 'Regular', evidence: ['src'], order_units: 120, first_order_promotion: false, components: ['procurement'] },
-      { id: 'domestic_freight', amount_usd: 0.5, status: 'estimated', basis: 'Regular', evidence: ['src'], order_units: 120, first_order_promotion: false, components: ['domestic_freight'] },
-      { id: 'headhaul', amount_usd: 2.0, status: 'estimated', basis: 'Sea', evidence: ['src'], components: ['headhaul', 'carrier_bond'] },
-      { id: 'referral', amount_usd: 4.3635, status: 'estimated', basis: 'Ref', evidence: ['src'], components: ['referral'], fee_basis: { status: 'published', version: '2027', marketplace: 'US', currency: 'USD', package_ref: 'pack-1', effective_from: '2027-01-01', effective_through: '2027-12-31', evidence: ['src'] } },
-      { id: 'fulfillment', amount_usd: 5.92, status: 'estimated', basis: 'FBA', evidence: ['src'], components: ['fulfillment'], fee_basis: { status: 'published', version: '2027', marketplace: 'US', currency: 'USD', package_ref: 'pack-1', effective_from: '2027-01-15', effective_through: '2027-10-14', evidence: ['src'] } },
-      { id: 'placement', amount_usd: 0.4, status: 'estimated', basis: 'Place', evidence: ['src'], components: ['placement'], fee_basis: { status: 'published', version: '2027', marketplace: 'US', currency: 'USD', package_ref: 'pack-1', effective_from: '2027-01-15', effective_through: null, evidence: ['src'] } },
-      { id: 'storage', amount_usd: 0.0585, status: 'estimated', basis: 'Store', evidence: ['src'], components: ['storage'], fee_basis: { status: 'published', version: '2027', marketplace: 'US', currency: 'USD', package_ref: 'pack-1', effective_from: '2027-02-01', effective_through: null, months: [1, 2, 3, 4, 5, 6, 7, 8, 9], evidence: ['src'] } },
-      {
-        id: 'returns_processing', amount_usd: 0.14256, status: 'estimated', basis: 'Excess returns',
-        evidence: ['src'], components: ['returns_processing'],
-        return_threshold: 0.087, per_return_fee_usd: 4.32,
-        fee_basis: { status: 'published', version: '2027', marketplace: 'US', currency: 'USD', package_ref: 'pack-1', effective_from: '2027-02-01', effective_through: null, evidence: ['src'] },
-        ...retOverrides,
-      },
-      { id: 'returns_disposal', amount_usd: null, status: 'deferred', basis: 'Paired deferral', evidence: ['src'] },
-      { id: 'collection', amount_usd: 0.09, status: 'estimated', basis: 'Payout', evidence: ['src'], components: ['collection'] },
-      { id: 'other_applicable', amount_usd: 0, status: 'not_applicable', basis: 'None', evidence: ['src'], fee_basis: { status: 'published', version: '2027', marketplace: 'US', currency: 'USD', package_ref: 'pack-1', effective_from: '2027-01-01', effective_through: null, evidence: ['src'] } },
-      { id: 'recovery_credit', amount_usd: null, status: 'deferred', basis: 'Paired deferral', evidence: ['src'] },
-    ],
+function setOffPeakStorage(ledger, cubicFeet) {
+  const storage = costLine(ledger, 'storage');
+  storage.amount_usd = Number((cubicFeet * 0.78 * 45 / 30).toFixed(6));
+  Object.assign(storage.fee_basis, {
+    effective_from: '2027-02-01', effective_through: '2027-09-30',
+    cubic_feet_per_unit: cubicFeet, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45,
   });
+  return storage.amount_usd;
+}
 
-  const econOk = calculateEconomics(mkRetLedger({}), { profileRevision: 59, requireFeeBasis: true, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] });
+function estimatedFee(id, basis, amount_usd, extra = {}) {
+  return { id, basis, amount_usd, status: 'estimated', components: [id], evidence: ['src'], ...extra };
+}
+
+function costLine(ledger, id) {
+  return ledger.lines.find(line => line.id === id);
+}
+
+function excessReturnLedger(overrides = {}, terms = {}) {
+  return packagedLedger({
+    id: 'b09-sc', price_usd: 29.99, physical_return_fraction: 0.12,
+    assumptions: ['B09 probe'],
+    procurement: { amount_usd: 5.5, order_units: 120 },
+    returns: estimatedFee('returns_processing', 'Ret', 0.14256, { per_return_fee_usd: 4.32, ...overrides }),
+    ...terms,
+  });
+}
+
+test('refunds and physical returns use separate rates and require evidence for exemptions', () => {
+  const mkRetLedger = overrides => {
+    const input = excessReturnLedger(overrides, {
+      id: 'r59-ret-check', saleable_unit: 'one synthetic tool', packages: undefined,
+      collection_rate: 0.006, referral_terms: refTermsWithMinimum,
+    });
+    costLine(input, 'headhaul').amount_usd = 2;
+    Object.assign(costLine(input, 'referral'), {
+      amount_usd: 4.3635,
+      fee_basis: { ...validBasis, version: '2027', effective_from: '2027-01-01', effective_through: '2027-12-31' },
+    });
+    return input;
+  };
+
+  const econOk = calculateEconomics(mkRetLedger({}), opts59);
   assert.equal(econOk.scoring_supported, true);
-  assert.equal(econOk.lines.find(l => l.id === 'returns_processing').amount_usd, 0.14256);
-  assert.equal(econOk.margin, ePass.metrics.margin);
-
-  const earlyZero = evaluateEarlyScreen({ ...baseEarly, returns_processing_usd: 0 });
-  assert.equal(earlyZero.gate_status, 'pending');
-  assert.ok(earlyZero.ledger.pending_lines.includes('returns_processing'));
-
-  const fbZero = validateFeeBasis(mkRetLedger({ amount_usd: 0, status: 'not_applicable' }), { profileRevision: 59, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] });
+  assert.equal(costLine(econOk, 'returns_processing').amount_usd, 0.14256);
+  const zero = { amount_usd: 0, status: 'not_applicable' };
+  const fbZero = validateFeeBasis(mkRetLedger(zero), validation59);
   assert.equal(fbZero.status, 'needs_evidence');
   assert.ok(fbZero.issues.some(i => i.code === 'returns_processing_required'));
 
-  const econZero = calculateEconomics(mkRetLedger({ amount_usd: 0, status: 'not_applicable' }), { profileRevision: 59, requireFeeBasis: true, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] });
-  assert.equal(econZero.scoring_supported, false);
-  assert.ok(econZero.pending_lines.includes('returns_processing'));
-
-  const econZeroDirect = calculateEconomics(mkRetLedger({ amount_usd: 0, status: 'not_applicable' }), { profileRevision: 59 });
-  assert.equal(econZeroDirect.scoring_supported, false);
-  assert.ok(econZeroDirect.pending_lines.includes('returns_processing'));
-
-  const bareNoRet = evaluateEarlyScreen({ ...baseEarly, physical_return_fraction: 0.05 });
-  const boundaryProc = Math.floor((bareNoRet.metrics.procurement_cap_at_floor_usd - 0.05) * 100) / 100;
-  assert.equal(evaluateEarlyScreen({ ...baseEarly, procurement_usd: boundaryProc, physical_return_fraction: 0.05 }).gate_status, 'pass');
-  const failAboveThresh = evaluateEarlyScreen({ ...baseEarly, procurement_usd: boundaryProc, physical_return_fraction: 0.12 });
-  assert.equal(failAboveThresh.gate_status, 'fail');
-  assert.ok(failAboveThresh.metrics.margin < 0.3);
-
-  assert.equal(evaluateEarlyScreen({ ...baseEarly, returns_processing_usd: 0, returns_processing_exemption: { reason: 'Un-evidenced claim' } }).gate_status, 'pending');
-  assert.equal(evaluateEarlyScreen({ ...baseEarly, returns_processing_usd: 0, returns_processing_exemption: { reason: 'Fake ID', evidence: ['unregistered-id'] } }).gate_status, 'pending');
-  const earlyExempt = evaluateEarlyScreen({ ...baseEarly, evidence_ids: ['src'], returns_processing_usd: 0, returns_processing_exemption: { reason: 'Official <25/mo threshold waiver', evidence: ['src'] } });
-  assert.equal(earlyExempt.gate_status, 'pass');
-  assert.equal(earlyExempt.ledger.lines.find(l => l.id === 'returns_processing').amount_usd, 0);
+  for (const options of [opts59, { profileRevision: 59 }]) {
+    const rejected = calculateEconomics(mkRetLedger(zero), options);
+    assert.equal(rejected.scoring_supported, false);
+    assert.ok(rejected.pending_lines.includes('returns_processing'));
+  }
   const econExempt = calculateEconomics(mkRetLedger({
-    amount_usd: 0, status: 'not_applicable',
-    exemption: { reason: 'Official waiver', evidence: ['src'] },
-  }), { profileRevision: 59, requireFeeBasis: true, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] });
+    ...zero, exemption: { reason: 'Official waiver', evidence: ['src'] },
+  }), opts59);
   assert.equal(econExempt.scoring_supported, true);
-
-  assert.throws(() => evaluateEarlyScreen({ ...baseEarly, specific_rights_conflict: 'false' }), TypeError);
-  assert.throws(() => evaluateEarlyScreen({ ...baseEarly, strong_date_dependency: 'no' }), TypeError);
-
-  const rightsUnknown = evaluateEarlyScreen({ ...baseEarly, specific_rights_conflict: 'unknown' });
-  assert.equal(rightsUnknown.gate_status, 'economic_pass_rights_unsearched');
-  assert.equal(rightsUnknown.proceed_to_gate2, true);
-  assert.equal(rightsUnknown.proceed_to_21_items, false);
-
-  const dateUnknown = evaluateEarlyScreen({ ...baseEarly, strong_date_dependency: undefined });
-  assert.equal(dateUnknown.gate_status, 'pending');
-  assert.equal(dateUnknown.checks.strong_date_dependency, 'date_unverified');
-  assert.equal(dateUnknown.proceed_to_21_items, false);
-  assert.equal(dateUnknown.proceed_to_gate2, false);
-
-  const strongFailWins = evaluateEarlyScreen({ ...baseEarly, price_usd: 25, specific_rights_conflict: 'unknown' });
-  assert.equal(strongFailWins.gate_status, 'fail');
-  assert.equal(strongFailWins.proceed_to_gate2, false);
-
-  const noDates = structuredClone(baseEarly);
-  delete noDates.fee_context;
-  assert.equal(evaluateEarlyScreen(noDates).gate_status, 'pending');
-  assert.equal(evaluateEarlyScreen({ ...baseEarly, sales_window: { from: '2027-03-01', through: '2027-09-30' } }).gate_status, 'pending');
-  assert.equal(evaluateEarlyScreen({
-    ...baseEarly,
-    operating_period: 'peak',
-    fee_context: { ...validFeeCtx, sales: { from: '2027-10-01', through: '2027-12-31' }, storage: { from: '2027-10-01', through: '2027-12-31' } },
-    fulfillment_fee_basis: { status: 'published', effective_from: '2027-10-01', effective_through: '2027-12-31' },
-    storage: { cubic_feet_per_unit: 0.05, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-  }).gate_status, 'pending');
-
-  const gate1A = structuredClone(baseEarly);
-  delete gate1A.procurement_usd;
-  delete gate1A.domestic_freight_usd;
-  const g1aRes = evaluateEarlyScreen(gate1A);
-  assert.equal(g1aRes.gate_status, 'pending');
-  assert.ok(g1aRes.metrics.landed_domestic_cap_at_floor_usd > 0);
-  assert.ok(g1aRes.metrics.landed_domestic_cap_at_floor_cny > 0);
 });
 
 test('2027 US Standard-size table, $49.99/$50.00/$50.01 cliff, landed cap, oversize pending, shortlist, and carton/MOQ sku_lines', () => {
   const pkg152 = { length_in: 10, width_in: 7, height_in: 3, unit_weight_lb: 1.52 };
-  const refTerms = { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 };
-  const offWin = { from: '2027-02-01', through: '2027-09-30' };
-  const inbWin = { from: '2027-01-15', through: '2027-01-15' };
-
-  const cliff = evaluatePriceCliff2027({
+  const offWin = validFeeCtx.sales;
+  const inbWin = validFeeCtx.inbound;
+  const tariffInput = {
     pkg: pkg152,
-    price_usd: 50.50,
     fx_cny_per_usd: 7.2,
     refund_fraction: 0.05,
     fee_category: 'Business, Industrial, and Scientific Supplies',
     return_threshold: 0.06,
-    referral_terms: refTerms,
+    referral_terms: refTermsWithMinimum,
     headhaul_usd: 2.5,
     placement_usd: 0.4,
     collection_rate: 0.006,
     sales_window: offWin,
     storage_window: offWin,
     inbound_window: inbWin,
-  }, { landed_domestic_usd: 10 });
+  };
+  const cliff = evaluatePriceCliff2027({ ...tariffInput, price_usd: 50.50 }, { landed_domestic_usd: 10 });
   assert.equal(cliff.status, 'verified');
   assert.equal(cliff.cliff_jump_usd, 0.58995);
   assert.equal(cliff.points.find(p => p.price_usd === 49.99).fulfillment_usd, 5.9202);
@@ -426,12 +355,7 @@ test('2027 US Standard-size table, $49.99/$50.00/$50.01 cliff, landed cap, overs
   assert.equal(lookupReturnsProcessing2027({ pkg: pkg152, physical_return_fraction: 0.06, fee_category: 'Unlisted Exotic Category' }).status, 'needs_calculator_verification');
   assert.equal(lookupPlacementFee2027({ pkg: pkg152, inbound_window: inbWin }).status, 'verified');
 
-  const g1a = estimateGate1A2027({
-    pkg: pkg152, price_usd: 49.99, fx_cny_per_usd: 7.2, refund_fraction: 0.05,
-    fee_category: 'Business, Industrial, and Scientific Supplies', return_threshold: 0.06,
-    referral_terms: refTerms, headhaul_usd: 2.5, placement_usd: 0.4, collection_rate: 0.006,
-    sales_window: offWin, storage_window: offWin, inbound_window: inbWin, domestic_freight_usd: 0.8,
-  });
+  const g1a = estimateGate1A2027({ ...tariffInput, price_usd: 49.99, domestic_freight_usd: 0.8 });
   assert.equal(g1a.status, 'verified');
   const expectedNetRev = 49.99 * 0.95;
   const expectedLandedUsd = Math.round((0.70 * expectedNetRev - g1a.non_domestic_cost_a_usd) * 1e10) / 1e10;
@@ -486,108 +410,105 @@ test('2027 US Standard-size table, $49.99/$50.00/$50.01 cliff, landed cap, overs
   assert.equal(planTwoNoRem.actual_complete_sets, 600);
 });
 
-test('B09–B12 & Calibration Notes: 3-way returns_processing parity, Gate 1 basis/window strictness, sku_lines tamper rejection, exact $0 landed cap, and BigInt overflow guard', () => {
-  const validFeeCtx = {
-    marketplace: 'US', currency: 'USD', package_ref: 'pack-1',
-    sales: { from: '2027-02-01', through: '2027-09-30' },
-    storage: { from: '2027-02-01', through: '2027-09-30' },
-    inbound: { from: '2027-01-15', through: '2027-01-15' },
-  };
-  const validBasis = { status: 'published', version: '2027-US', marketplace: 'US', currency: 'USD', package_ref: 'pack-1', effective_from: '2027-01-15', effective_through: '2027-10-14', evidence: ['src'] };
-  const baseEarly = {
-    profile_revision: 59, saleable_unit: '1 unit', operating_period: 'off_peak', fee_context: validFeeCtx,
-    price_usd: 29.99, fx_cny_per_usd: 7.2, order_units: 120, first_order_promotion: false,
-    refund_fraction: 0.05, physical_return_fraction: 0.12,
-    return_threshold: 0.087, per_return_fee_usd: 4.32,
-    procurement_usd: 5.5, domestic_freight_usd: 0.5, headhaul: { usd_per_unit: 1.5, bond_included: true },
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-    fulfillment_usd: 5.92, placement_usd: 0.4,
-    storage: { cubic_feet_per_unit: 0.05, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    collection_rate: 0.005, other_applicable_usd: 0, specific_rights_conflict: false, strong_date_dependency: false,
-    fulfillment_fee_basis: validBasis,
-  };
-  assert.equal(evaluateEarlyScreen(baseEarly).gate_status, 'pass');
-  assert.equal(evaluateEarlyScreen({ ...baseEarly, return_threshold: null, returns_processing_usd: 0.00001 }).gate_status, 'pending');
-
-  const mkB09Ledger = (retOverrides = {}) => ({
-    id: 'b09-sc', saleable_unit: '1 unit', price_usd: 29.99, refund_fraction: 0.05, physical_return_fraction: 0.12,
-    assumptions: ['B09 probe'],
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    collection_rate: 0.005,
-    fee_context: validFeeCtx,
+// B09 and the SKU/FX regressions share one package and fee schedule.
+// Keep different quantities, procurement evidence and return applicability at the call sites.
+function packagedLedger({ procurement, returns, ...terms }) {
+  const { amount_usd, order_units, ...quote } = procurement;
+  const order = { order_units, first_order_promotion: false };
+  const openEnded = { ...validBasis, effective_through: null };
+  const february = { ...openEnded, effective_from: '2027-02-01' };
+  return {
+    saleable_unit: '1 unit', refund_fraction: 0.05, referral_terms: referralTerms,
+    collection_rate: 0.005, fee_context: validFeeCtx,
     packages: [{ id: 'pack-1', length_in: 6, width_in: 4.8, height_in: 3, weight_lb: 1.75, evidence: ['src'] }],
+    ...terms,
     lines: [
-      { id: 'procurement', amount_usd: 5.5, status: 'estimated', basis: '1688', evidence: ['src'], components: ['procurement'], order_units: 120, first_order_promotion: false },
-      { id: 'domestic_freight', amount_usd: 0.5, status: 'estimated', basis: 'Dom', evidence: ['src'], components: ['domestic_freight'], order_units: 120, first_order_promotion: false },
-      { id: 'headhaul', amount_usd: 1.5, status: 'estimated', basis: 'Sea', evidence: ['src'], components: ['headhaul', 'carrier_bond'] },
-      { id: 'referral', amount_usd: 4.3186, status: 'estimated', basis: 'Ref', evidence: ['src'], components: ['referral'], fee_basis: { ...validBasis, package_ref: 'pack-1', effective_through: null } },
-      { id: 'fulfillment', amount_usd: 5.92, status: 'estimated', basis: 'FBA', evidence: ['src'], components: ['fulfillment'], fee_basis: { ...validBasis, package_ref: 'pack-1' } },
-      { id: 'placement', amount_usd: 0.4, status: 'estimated', basis: 'Place', evidence: ['src'], components: ['placement'], fee_basis: { ...validBasis, package_ref: 'pack-1', effective_through: null } },
-      { id: 'storage', amount_usd: 0.0585, status: 'estimated', basis: 'Store', evidence: ['src'], components: ['storage'], fee_basis: { ...validBasis, package_ref: 'pack-1', effective_from: '2027-02-01', effective_through: null, months: [1, 2, 3, 4, 5, 6, 7, 8, 9] } },
-      { id: 'returns_processing', amount_usd: 0.14256, status: 'estimated', basis: 'Ret', evidence: ['src'], components: ['returns_processing'], return_threshold: 0.087, per_return_fee_usd: 4.32, fee_basis: { ...validBasis, package_ref: 'pack-1', effective_from: '2027-02-01', effective_through: null }, ...retOverrides },
+      estimatedFee('procurement', '1688', amount_usd, { ...order, ...quote }),
+      estimatedFee('domestic_freight', 'Dom', 0.5, order),
+      estimatedFee('headhaul', 'Sea', 1.5, { components: ['headhaul', 'carrier_bond'] }),
+      estimatedFee('referral', 'Ref', 4.3186, { fee_basis: openEnded }),
+      estimatedFee('fulfillment', 'FBA', 5.92, { fee_basis: { ...validBasis } }),
+      estimatedFee('placement', 'Place', 0.4, { fee_basis: { ...openEnded } }),
+      estimatedFee('storage', 'Store', 0.0585, { fee_basis: { ...february, months: [1, 2, 3, 4, 5, 6, 7, 8, 9] } }),
+      { id: 'returns_processing', return_threshold: 0.087, evidence: ['src'], fee_basis: february, ...returns },
       { id: 'returns_disposal', amount_usd: null, status: 'deferred', basis: 'Deferred', evidence: ['src'] },
-      { id: 'collection', amount_usd: 0.09, status: 'estimated', basis: 'Payout', evidence: ['src'], components: ['collection'] },
-      { id: 'other_applicable', amount_usd: 0, status: 'not_applicable', basis: 'None', evidence: ['src'], fee_basis: { ...validBasis, package_ref: 'pack-1', effective_from: '2027-01-01', effective_through: null } },
+      estimatedFee('collection', 'Payout', 0.09),
+      {
+        id: 'other_applicable', amount_usd: 0, status: 'not_applicable', basis: 'None',
+        evidence: ['src'], fee_basis: { ...openEnded, effective_from: '2027-01-01' },
+      },
       { id: 'recovery_credit', amount_usd: null, status: 'deferred', basis: 'Deferred', evidence: ['src'] },
     ],
+  };
+}
+
+test('one package must determine storage and returns across cost lines and both package orders', () => {
+  const base = packagedLedger({
+    id: 'r6-off', price_usd: 40, physical_return_fraction: 0.05, cost_basis: 'landed_domestic_explicit',
+    fee_category: 'Tools and Home Improvement', assumptions: ['R6'],
+    procurement: { order_units: 100, amount_usd: 11.425 },
+    returns: { amount_usd: 0, status: 'not_applicable', basis: 'Below' },
   });
-  assert.equal(validateFeeBasis(mkB09Ledger(), { profileRevision: 59, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] }).status, 'validated');
-  assert.equal(calculateEconomics(mkB09Ledger(), { profileRevision: 59, requireFeeBasis: true, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] }).scoring_supported, true);
-  const noThreshLedger = mkB09Ledger({ amount_usd: 0.00001, return_threshold: undefined });
-  assert.equal(validateFeeBasis(noThreshLedger, { profileRevision: 59, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] }).status, 'needs_evidence');
-  assert.equal(calculateEconomics(noThreshLedger, { profileRevision: 59, requireFeeBasis: true, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] }).scoring_supported, false);
+  costLine(base, 'headhaul').amount_usd = 2.4;
+  costLine(base, 'referral').amount_usd = 5.76;
+  costLine(base, 'collection').amount_usd = 0.13;
+  assert.equal(validateFeeBasis(base, opts59).status, 'validated');
 
-  const wrongPosLedger = mkB09Ledger({ amount_usd: 0.00001 });
-  assert.equal(evaluateEarlyScreen({ ...baseEarly, returns_processing_usd: 0.00001 }).gate_status, 'pending');
-  assert.equal(validateFeeBasis(wrongPosLedger, { profileRevision: 59, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] }).status, 'needs_evidence');
-  assert.equal(calculateEconomics(wrongPosLedger, { profileRevision: 59 }).scoring_supported, false);
+  const dangerous = structuredClone(base);
+  costLine(dangerous, 'returns_processing').is_dangerous_goods = true;
+  const storage = costLine(dangerous, 'storage');
+  assert.equal(validateFeeBasis(dangerous, opts59).status, 'needs_evidence');
+  assert.equal(calculateEconomics(dangerous, opts59).scoring_supported, false);
+  storage.amount_usd = 0.07425;
+  assert.equal(validateFeeBasis(dangerous, opts59).status, 'validated');
+  assert.equal(ledgerMeetsMarginFloor(calculateEconomics(dangerous, opts59), 0.3), false);
+  storage.is_dangerous_goods = false;
+  assert.equal(validateFeeBasis(dangerous, opts59).status, 'needs_evidence');
 
-  const conflictThresh = mkB09Ledger({ return_threshold: 0.90, fee_basis: { ...validBasis, package_ref: 'pack-1', effective_from: '2027-02-01', effective_through: null, return_threshold: 0.087 } });
-  assert.equal(validateFeeBasis(conflictThresh, { profileRevision: 59, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] }).status, 'needs_evidence');
-  assert.equal(calculateEconomics(conflictThresh, { profileRevision: 59 }).scoring_supported, false);
+  const small = { id: 'pack-1', length_in: 1, width_in: 1, height_in: 1, weight_lb: 0.5, evidence: ['src'] };
+  const large = { ...small, length_in: 10, width_in: 10, height_in: 5, weight_lb: 5 };
+  costLine(base, 'storage').amount_usd = 0.0007;
+  for (const packages of [[small, large], [large, small]]) {
+    const duplicate = { ...base, packages };
+    assert.equal(validateFeeBasis(duplicate, opts59).status, 'needs_evidence');
+    assert.equal(calculateEconomics(duplicate, opts59).scoring_supported, false);
+  }
+});
 
-  assert.equal(evaluateEarlyScreen({
-    ...baseEarly,
-    operating_period: 'peak',
-    fee_context: { ...validFeeCtx, sales: { from: '2027-10-01', through: '2027-12-31' }, storage: { from: '2027-10-01', through: '2027-12-31' } },
-    fulfillment_fee_basis: { status: 'published', effective_from: '2027-10-01', effective_through: '2027-12-31' },
-    storage_fee_basis: { status: 'published', effective_from: '2027-10-01', effective_through: '2027-12-31' },
-    storage: { cubic_feet_per_unit: 0.05, rate_usd_per_cuft_month: 2.40, average_inventory_days: 45 },
-  }).gate_status, 'pending');
-  assert.equal(evaluateEarlyScreen({
-    ...baseEarly,
-    operating_period: 'peak',
-    fee_context: { ...validFeeCtx, sales: { from: '2027-10-01', through: '2027-12-31' }, storage: { from: '2027-10-01', through: '2027-12-31' } },
-    fulfillment_fee_basis: { ...validBasis, effective_from: '2027-10-01', effective_through: '2027-12-31' },
-    storage_fee_basis: { ...validBasis, effective_from: '2027-10-01', effective_through: '2027-12-31' },
-    storage: { cubic_feet_per_unit: 0.05, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-  }).gate_status, 'pending');
+const industrialInput = {
+  price_usd: 49.99, refund_fraction: 0.05, physical_return_fraction: 0.05,
+  referral_terms: referralTerms,
+  fee_category: 'Business, Industrial, and Scientific Supplies',
+  pkg: { length_in: 10, width_in: 7, height_in: 3, unit_weight_lb: 1.5 },
+  headhaul_usd: 1.5, fx_cny_per_usd: 7.2, collection_rate: 0.005,
+};
+const zeroRefundInput = {
+  ...industrialInput, price_usd: 40, refund_fraction: 0, physical_return_fraction: 0, headhaul_usd: 1,
+  sales_window: validFeeCtx.sales, storage_window: validFeeCtx.storage, inbound_window: validFeeCtx.inbound,
+};
 
+test('B09–B12 & Calibration Notes: returns_processing parity, Gate 1 basis/window strictness, sku_lines tamper rejection, exact $0 landed cap, and BigInt overflow guard', () => {
+  assert.equal(validateFeeBasis(excessReturnLedger(), validation59).status, 'validated');
+  assert.equal(calculateEconomics(excessReturnLedger(), opts59).scoring_supported, true);
+  const conflicts = { ...validBasis, effective_from: '2027-02-01', effective_through: null, return_threshold: 0.087 };
+  for (const override of [
+    { amount_usd: 0.00001, return_threshold: undefined },
+    { amount_usd: 0.00001 },
+    { return_threshold: 0.90, fee_basis: conflicts },
+  ]) {
+    const ledger = excessReturnLedger(override);
+    assert.equal(validateFeeBasis(ledger, validation59).status, 'needs_evidence');
+    for (const options of [opts59, { profileRevision: 59 }]) {
+      assert.equal(calculateEconomics(ledger, options).scoring_supported, false, JSON.stringify(override));
+    }
+  }
+  assert.equal(estimateGate1A2027({ ...industrialInput, profile_revision: 59 }).status, 'verified');
   assert.equal(estimateGate1A2027({
-    profile_revision: 59,
-    price_usd: 49.99, refund_fraction: 0.05, physical_return_fraction: 0.05,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fee_category: 'Business, Industrial, and Scientific Supplies',
-    pkg: { length_in: 10, width_in: 7, height_in: 3, unit_weight_lb: 1.5 },
-    headhaul_usd: 1.5, fx_cny_per_usd: 7.2, collection_rate: 0.005,
-  }).status, 'verified');
-  assert.equal(estimateGate1A2027({
-    profile_revision: 59,
-    price_usd: 49.99, refund_fraction: 0.05, physical_return_fraction: 0.05,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fee_category: 'Business, Industrial, and Scientific Supplies',
-    pkg: { length_in: 10, width_in: 7, height_in: 3, unit_weight_lb: 1.5 },
-    headhaul_usd: 1.5, fx_cny_per_usd: 7.2, collection_rate: 0.005,
+    ...industrialInput, profile_revision: 59,
     sales_window: { from: '2027-10-15', through: '2027-12-31' },
   }).status, 'needs_calculator_verification');
   assert.equal(estimateGate1A2027({
-    price_usd: 49.99, refund_fraction: 0.05, physical_return_fraction: 0.05,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fee_category: 'Business, Industrial, and Scientific Supplies',
-    pkg: { length_in: 10, width_in: 7, height_in: 3, unit_weight_lb: 1.5 },
-    headhaul_usd: 1.5, fx_cny_per_usd: 7.2, collection_rate: 0.005,
-    sales_window: { from: '2027-02-01', through: '2027-09-30' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
+    ...industrialInput, sales_window: validFeeCtx.sales, storage_window: validFeeCtx.storage,
     inbound_window: { from: '2029-01-15', through: '2029-01-15' },
   }).status, 'needs_calculator_verification');
   assert.equal(lookupReturnsProcessing2027({
@@ -598,40 +519,24 @@ test('B09–B12 & Calibration Notes: 3-way returns_processing parity, Gate 1 bas
   }).status, 'needs_calculator_verification');
 
   const skuLinesTamper = [{ sku_id: 'A', qty_per_saleable_set: 1, pack_multiple: 24, moq_qty: 125, unit_price_cny: 125, ordered_qty: 144 }];
-  const b11Ledger = mkB09Ledger();
+  const b11Ledger = excessReturnLedger();
   b11Ledger.source_inputs = { fx_cny_per_usd: 7.2 };
-  Object.assign(b11Ledger.lines.find(l => l.id === 'procurement'), {
+  Object.assign(costLine(b11Ledger, 'procurement'), {
     amount_usd: 0.01, order_units: 144, sku_lines: skuLinesTamper, fx_cny_per_usd: 7.2,
   });
-  Object.assign(b11Ledger.lines.find(l => l.id === 'domestic_freight'), { order_units: 144 });
-  assert.equal(validateFeeBasis(b11Ledger, { profileRevision: 59, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] }).status, 'needs_evidence');
-  assert.equal(calculateEconomics(b11Ledger, { profileRevision: 59, requireFeeBasis: true, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] }).scoring_supported, false);
+  Object.assign(costLine(b11Ledger, 'domestic_freight'), { order_units: 144 });
+  assert.equal(validateFeeBasis(b11Ledger, validation59).status, 'needs_evidence');
+  assert.equal(calculateEconomics(b11Ledger, opts59).scoring_supported, false);
   assert.equal(calculateEconomics(b11Ledger, { profileRevision: 59 }).scoring_supported, false);
-  assert.equal(evaluateEarlyScreen({ ...baseEarly, procurement_usd: 0.01, order_units: 144, fx_cny_per_usd: 7.2, sku_lines: skuLinesTamper }).gate_status, 'pending');
-  assert.equal(evaluateEarlyScreen({ ...baseEarly, procurement_usd: 125 / 7.2, order_units: 125, fx_cny_per_usd: 7.2, sku_lines: [{ sku_id: 'A', qty_per_saleable_set: 1, pack_multiple: 24, moq_qty: 125, unit_price_cny: 125 }] }).gate_status, 'pending');
 
-  const g1aBase = {
-    price_usd: 40, refund_fraction: 0, physical_return_fraction: 0,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fee_category: 'Business, Industrial, and Scientific Supplies',
-    pkg: { length_in: 10, width_in: 7, height_in: 3, unit_weight_lb: 1.5 },
-    headhaul_usd: 1, fx_cny_per_usd: 7.2, collection_rate: 0.005,
-    sales_window: { from: '2027-02-01', through: '2027-09-30' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-15', through: '2027-01-15' },
-  };
-  const probeG1a = estimateGate1A2027(g1aBase);
+  const probeG1a = estimateGate1A2027(zeroRefundInput);
   assert.equal(probeG1a.status, 'verified');
   const exactZeroHeadhaul = Number((28 - (probeG1a.non_domestic_cost_a_usd - 1)).toFixed(10));
-  const zeroCapNoFloor = estimateGate1A2027({ ...g1aBase, headhaul_usd: exactZeroHeadhaul });
+  const zeroCapNoFloor = estimateGate1A2027({ ...zeroRefundInput, headhaul_usd: exactZeroHeadhaul });
   assert.equal(zeroCapNoFloor.status, 'verified');
   assert.equal(zeroCapNoFloor.landed_domestic_cap_usd, 0);
   assert.equal(zeroCapNoFloor.zero_browser_fail, false);
-  assert.equal(estimateGate1A2027({ ...g1aBase, headhaul_usd: exactZeroHeadhaul, min_landed_domestic_usd: 0.01 }).zero_browser_fail, true);
-
-  const zeroGoodsEarly = evaluateEarlyScreen({ ...baseEarly, procurement_usd: 0, domestic_freight_usd: 10, headhaul: { usd_per_unit: 2, bond_included: true } });
-  assert.equal(zeroGoodsEarly.gate_status, 'fail');
-  assert.equal(zeroGoodsEarly.negotiation_shortlist, undefined);
+  assert.equal(estimateGate1A2027({ ...zeroRefundInput, headhaul_usd: exactZeroHeadhaul, min_landed_domestic_usd: 0.01 }).zero_browser_fail, true);
 
   assert.throws(() => computeOrderPlan({
     sku_lines: [{ sku_id: 'BIG', qty_per_saleable_set: 3, pack_multiple: 1, moq_qty: 1 }],
@@ -640,43 +545,23 @@ test('B09–B12 & Calibration Notes: 3-way returns_processing parity, Gate 1 bas
 });
 
 test('r59 Codex Rounds 2–6 fee-basis, 2027 dim-weight, DG storage, and SKU/FX regressions', () => {
-  const validFeeCtx = {
-    marketplace: 'US', currency: 'USD', package_ref: 'pack-1',
-    sales: { from: '2027-02-01', through: '2027-09-30' },
-    storage: { from: '2027-02-01', through: '2027-09-30' },
-    inbound: { from: '2027-01-15', through: '2027-01-15' },
-  };
-  const validBasis = { status: 'published', version: '2027-US', marketplace: 'US', currency: 'USD', package_ref: 'pack-1', effective_from: '2027-01-15', effective_through: '2027-10-14', evidence: ['src'] };
-  const opts59 = { profileRevision: 59, requireFeeBasis: true, evidenceIds: ['src'], operatingMonths: [2, 3, 4, 5, 6, 7, 8, 9] };
-
-  const mkSkuLedger = ({ unitPrice = 125, omitUnitPrice = false, procUsd = 125 / 7.2, lineFx = undefined, sourceFx = 7.2, extraRootSkuLines = undefined, priceUsd = 29.99 } = {}) => ({
-    id: 'f1-sc', saleable_unit: '1 unit', price_usd: priceUsd, refund_fraction: 0.05, physical_return_fraction: 0.05,
+  const mkSkuLedger = ({
+    unitPrice = 125, omitUnitPrice = false, procUsd = 125 / 7.2,
+    lineFx, sourceFx = 7.2, extraRootSkuLines, priceUsd = 29.99,
+  } = {}) => packagedLedger({
+    id: 'f1-sc', price_usd: priceUsd, physical_return_fraction: 0.05,
     assumptions: ['F1 probe'],
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    collection_rate: 0.005,
     source_inputs: { fx_cny_per_usd: sourceFx },
     ...(extraRootSkuLines ? { sku_lines: extraRootSkuLines } : {}),
-    fee_context: validFeeCtx,
-    packages: [{ id: 'pack-1', length_in: 6, width_in: 4.8, height_in: 3, weight_lb: 1.75, evidence: ['src'] }],
-    lines: [
-      {
-        id: 'procurement', amount_usd: procUsd, status: 'estimated', basis: '1688', evidence: ['src'], components: ['procurement'],
-        order_units: 144, first_order_promotion: false,
-        ...(lineFx !== undefined ? { fx_cny_per_usd: lineFx } : {}),
-        sku_lines: [{ sku_id: 'A', qty_per_saleable_set: 1, pack_multiple: 24, moq_qty: 125, ordered_qty: 144, regular_goods_promo_false: true, ...(!omitUnitPrice ? { unit_price_cny: unitPrice } : {}) }],
-      },
-      { id: 'domestic_freight', amount_usd: 0.5, status: 'estimated', basis: 'Dom', evidence: ['src'], components: ['domestic_freight'], order_units: 144, first_order_promotion: false },
-      { id: 'headhaul', amount_usd: 1.5, status: 'estimated', basis: 'Sea', evidence: ['src'], components: ['headhaul', 'carrier_bond'] },
-      { id: 'referral', amount_usd: 4.3186, status: 'estimated', basis: 'Ref', evidence: ['src'], components: ['referral'], fee_basis: { ...validBasis, package_ref: 'pack-1', effective_through: null } },
-      { id: 'fulfillment', amount_usd: 5.92, status: 'estimated', basis: 'FBA', evidence: ['src'], components: ['fulfillment'], fee_basis: { ...validBasis, package_ref: 'pack-1' } },
-      { id: 'placement', amount_usd: 0.4, status: 'estimated', basis: 'Place', evidence: ['src'], components: ['placement'], fee_basis: { ...validBasis, package_ref: 'pack-1', effective_through: null } },
-      { id: 'storage', amount_usd: 0.0585, status: 'estimated', basis: 'Store', evidence: ['src'], components: ['storage'], fee_basis: { ...validBasis, package_ref: 'pack-1', effective_from: '2027-02-01', effective_through: null, months: [1, 2, 3, 4, 5, 6, 7, 8, 9] } },
-      { id: 'returns_processing', amount_usd: 0, status: 'not_applicable', basis: 'Below threshold', evidence: ['src'], return_threshold: 0.087, fee_basis: { ...validBasis, package_ref: 'pack-1', effective_from: '2027-02-01', effective_through: null } },
-      { id: 'returns_disposal', amount_usd: null, status: 'deferred', basis: 'Deferred', evidence: ['src'] },
-      { id: 'collection', amount_usd: 0.09, status: 'estimated', basis: 'Payout', evidence: ['src'], components: ['collection'] },
-      { id: 'other_applicable', amount_usd: 0, status: 'not_applicable', basis: 'None', evidence: ['src'], fee_basis: { ...validBasis, package_ref: 'pack-1', effective_from: '2027-01-01', effective_through: null } },
-      { id: 'recovery_credit', amount_usd: null, status: 'deferred', basis: 'Deferred', evidence: ['src'] },
-    ],
+    procurement: {
+      amount_usd: procUsd, order_units: 144,
+      ...(lineFx !== undefined ? { fx_cny_per_usd: lineFx } : {}),
+      sku_lines: [{
+        sku_id: 'A', qty_per_saleable_set: 1, pack_multiple: 24, moq_qty: 125, ordered_qty: 144,
+        regular_goods_promo_false: true, ...(!omitUnitPrice ? { unit_price_cny: unitPrice } : {}),
+      }],
+    },
+    returns: { amount_usd: 0, status: 'not_applicable', basis: 'Below threshold' },
   });
 
   // Round-2 Finding 1(a)-(c), Finding 6, Notes
@@ -686,61 +571,41 @@ test('r59 Codex Rounds 2–6 fee-basis, 2027 dim-weight, DG storage, and SKU/FX 
   assert.equal(calculateEconomics(mkSkuLedger({ unitPrice: 68.36, procUsd: 9.49 }), opts59).scoring_supported, false);
   assert.equal(calculateEconomics(mkSkuLedger({ unitPrice: 68.36, procUsd: 9.4944444444 }), opts59).scoring_supported, true);
 
-  const q4PeakCtx = { ...validFeeCtx, sales: { from: '2027-10-01', through: '2027-12-31' }, storage: { from: '2027-10-01', through: '2027-12-31' } };
-  const q4PeakLedger = mkSkuLedger({ unitPrice: 40, procUsd: 40 / 7.2 });
-  q4PeakLedger.fee_context = q4PeakCtx;
-  q4PeakLedger.lines.find(l => l.id === 'fulfillment').fee_basis = { ...validBasis, package_ref: 'pack-1', effective_from: '2027-10-01', effective_through: '2027-12-31' };
-  q4PeakLedger.lines.find(l => l.id === 'storage').fee_basis = { ...validBasis, package_ref: 'pack-1', effective_from: '2027-10-01', effective_through: '2027-12-31', months: [10, 11, 12] };
-  q4PeakLedger.lines.find(l => l.id === 'storage').amount_usd = 0.0585;
-  assert.equal(calculateEconomics(q4PeakLedger, { ...opts59, operatingMonths: [10, 11, 12] }).scoring_supported, false);
-  q4PeakLedger.lines.find(l => l.id === 'storage').amount_usd = 0.18;
-  assert.equal(calculateEconomics(q4PeakLedger, { ...opts59, operatingMonths: [10, 11, 12] }).scoring_supported, true);
-
-  assert.equal(evaluateEarlyScreen({
-    profile_revision: 59, saleable_unit: '1 unit', operating_period: 'off_peak', fee_context: validFeeCtx,
-    price_usd: 29.99, fx_cny_per_usd: 7.2, order_units: 120, first_order_promotion: false,
-    refund_fraction: 0.05, physical_return_fraction: 0.05, return_threshold: 0.087, per_return_fee_usd: 4.32,
-    procurement_usd: 5.5, domestic_freight_usd: 0.5, headhaul: { usd_per_unit: 1.5, bond_included: true },
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fulfillment_usd: 5.92, placement_usd: 0.4, storage: 0.0585, collection_rate: 0.005, other_applicable_usd: 0,
-    specific_rights_conflict: false, strong_date_dependency: false,
-  }).gate_status, 'pending');
+  const peak = { from: '2027-10-01', through: '2027-12-31' };
+  const peakBasis = { ...validBasis, effective_from: peak.from, effective_through: peak.through };
+  for (const [priceUsd, amount_usd, flags, supported] of [
+    [29.99, 0.0585, {}, false],
+    [29.99, 0.18, {}, true],
+    [40, 0.0585, { is_oversize: true }, false],
+  ]) {
+    const ledger = mkSkuLedger({ unitPrice: 40, procUsd: 40 / 7.2, priceUsd });
+    ledger.fee_context = { ...validFeeCtx, sales: peak, storage: peak };
+    costLine(ledger, 'fulfillment').fee_basis = peakBasis;
+    Object.assign(costLine(ledger, 'storage'), {
+      amount_usd, ...flags, fee_basis: { ...peakBasis, months: [10, 11, 12] },
+    });
+    assert.equal(calculateEconomics(ledger, { ...opts59, operatingMonths: [10, 11, 12] }).scoring_supported, supported);
+  }
 
   assert.equal(lookupReturnsProcessing2027({ pkg: { length_in: 10, width_in: 7, height_in: 3, unit_weight_lb: 1.5 }, physical_return_fraction: 0.05, return_threshold: 0.99 }).status, 'needs_calculator_verification');
   assert.equal(estimateGate1A2027({
-    price_usd: 40, refund_fraction: 0, physical_return_fraction: 0,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fee_category: 'Business, Industrial, and Scientific Supplies',
-    pkg: { length_in: 10, width_in: 7, height_in: 3, unit_weight_lb: 1.5 },
-    headhaul_usd: 1, fx_cny_per_usd: 7.2, collection_rate: 0.005,
-    sales_window: { from: '2027-02-01', through: '2027-09-30' },
+    ...zeroRefundInput,
     storage_window: { from: '2029-02-01', through: '2029-09-30' },
-    inbound_window: { from: '2027-01-15', through: '2027-01-15' },
   }).status, 'needs_calculator_verification');
 
   const retRecompLedger = mkSkuLedger({ unitPrice: 40, procUsd: 40 / 7.2 });
   retRecompLedger.physical_return_fraction = 0.12;
-  Object.assign(retRecompLedger.lines.find(l => l.id === 'returns_processing'), {
+  Object.assign(costLine(retRecompLedger, 'returns_processing'), {
     amount_usd: 0.1425591, status: 'estimated', components: ['returns_processing'],
     return_threshold: 0.087, per_return_fee_usd: 4.32,
   });
   const retRecompOut = calculateEconomics(retRecompLedger, opts59);
   assert.equal(retRecompOut.scoring_supported, true);
-  assert.equal(retRecompOut.lines.find(l => l.id === 'returns_processing').amount_usd, 0.14256);
+  assert.equal(costLine(retRecompOut, 'returns_processing').amount_usd, 0.14256);
 
-  const tinyNegBase = {
-    price_usd: 40, refund_fraction: 0, physical_return_fraction: 0,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fee_category: 'Business, Industrial, and Scientific Supplies',
-    pkg: { length_in: 10, width_in: 7, height_in: 3, unit_weight_lb: 1.5 },
-    headhaul_usd: 1, fx_cny_per_usd: 7.2, collection_rate: 0.005,
-    sales_window: { from: '2027-02-01', through: '2027-09-30' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-15', through: '2027-01-15' },
-  };
-  const tinyProbe = estimateGate1A2027(tinyNegBase);
+  const tinyProbe = estimateGate1A2027(zeroRefundInput);
   const exactZeroHh = Number((28 - (tinyProbe.non_domestic_cost_a_usd - 1)).toFixed(10));
-  assert.equal(estimateGate1A2027({ ...tinyNegBase, headhaul_usd: exactZeroHh + 4e-11 }).zero_browser_fail, true);
+  assert.equal(estimateGate1A2027({ ...zeroRefundInput, headhaul_usd: exactZeroHh + 4e-11 }).zero_browser_fail, true);
 
   // Round-3 R3-1(a), R3-6, R3-7
   const dualSku = mkSkuLedger({
@@ -750,89 +615,21 @@ test('r59 Codex Rounds 2–6 fee-basis, 2027 dim-weight, DG storage, and SKU/FX 
   assert.equal(validateFeeBasis(dualSku, opts59).status, 'needs_evidence');
   assert.equal(calculateEconomics(dualSku, opts59).scoring_supported, false);
 
-  const fakeOverLedger = mkSkuLedger({ unitPrice: 40, procUsd: 40 / 7.2, priceUsd: 40 });
-  fakeOverLedger.fee_context = q4PeakCtx;
-  fakeOverLedger.lines.find(l => l.id === 'fulfillment').fee_basis = { ...validBasis, package_ref: 'pack-1', effective_from: '2027-10-01', effective_through: '2027-12-31' };
-  Object.assign(fakeOverLedger.lines.find(l => l.id === 'storage'), {
-    amount_usd: 0.0585, is_oversize: true,
-    fee_basis: { ...validBasis, package_ref: 'pack-1', effective_from: '2027-10-01', effective_through: '2027-12-31', months: [10, 11, 12] },
-  });
-  assert.equal(calculateEconomics(fakeOverLedger, { ...opts59, operatingMonths: [10, 11, 12] }).scoring_supported, false);
-
-  assert.equal(evaluateEarlyScreen({
-    profile_revision: 59, saleable_unit: '1 unit', operating_period: 'peak', fee_context: q4PeakCtx,
-    price_usd: 40, fx_cny_per_usd: 7.2, order_units: 144, first_order_promotion: false,
-    refund_fraction: 0.05, physical_return_fraction: 0.05, return_threshold: 0.087, per_return_fee_usd: 4.32,
-    procurement_usd: 5.5, domestic_freight_usd: 0.5, headhaul: { usd_per_unit: 1.5, bond_included: true },
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fulfillment_usd: 5.92, placement_usd: 0.4, collection_rate: 0.005, other_applicable_usd: 0,
-    pkg: { length_in: 6, width_in: 4.8, height_in: 3, unit_weight_lb: 1.5 },
-    storage: { cubic_feet_per_unit: 0.05, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45, is_oversize: true },
-    specific_rights_conflict: false, strong_date_dependency: false,
-  }).gate_status, 'pending');
-
   const fakeThreshLedger = mkSkuLedger({ unitPrice: 40, procUsd: 40 / 7.2, priceUsd: 40 });
   fakeThreshLedger.fee_category = 'Tools and Home Improvement';
   fakeThreshLedger.physical_return_fraction = 0.12;
   fakeThreshLedger.refund_fraction = 0.12;
-  Object.assign(fakeThreshLedger.lines.find(l => l.id === 'returns_processing'), { amount_usd: 0, status: 'not_applicable', return_threshold: 0.99 });
+  Object.assign(costLine(fakeThreshLedger, 'returns_processing'), { amount_usd: 0, status: 'not_applicable', return_threshold: 0.99 });
   assert.equal(validateFeeBasis(fakeThreshLedger, opts59).status, 'needs_evidence');
   assert.equal(calculateEconomics(fakeThreshLedger, opts59).scoring_supported, false);
-  assert.equal(evaluateEarlyScreen({
-    profile_revision: 59, saleable_unit: '1 unit', operating_period: 'off_peak', fee_context: validFeeCtx,
-    fee_category: 'Tools and Home Improvement',
-    price_usd: 40, fx_cny_per_usd: 7.2, order_units: 144, first_order_promotion: false,
-    refund_fraction: 0.12, physical_return_fraction: 0.12, return_threshold: 0.99, returns_processing_usd: 0,
-    procurement_usd: 5.5, domestic_freight_usd: 0.5, headhaul: { usd_per_unit: 1.5, bond_included: true },
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fulfillment_usd: 5.92, placement_usd: 0.4, collection_rate: 0.005, other_applicable_usd: 0,
-    storage: { cubic_feet_per_unit: 0.05, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    specific_rights_conflict: false, strong_date_dependency: false,
-  }).gate_status, 'pending');
-
   assert.equal(estimateGate1A2027({
-    price_usd: 29.99, refund_fraction: 0.12, physical_return_fraction: 0.12,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fee_category: 'Tools and Home Improvement',
-    pkg: { length_in: 10, width_in: 7, height_in: 3, unit_weight_lb: 1.5 },
-    headhaul_usd: 1.5, fx_cny_per_usd: 7.2, collection_rate: 0.005,
+    ...zeroRefundInput, price_usd: 29.99, refund_fraction: 0.12, physical_return_fraction: 0.12,
+    fee_category: 'Tools and Home Improvement', headhaul_usd: 1.5,
     sales_window: { from: '2027-01-15', through: '2027-01-31' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-15', through: '2027-01-15' },
   }).status, 'needs_calculator_verification');
-
-  const r3PkgBase = {
-    profile_revision: 59, saleable_unit: '1 unit', operating_period: 'off_peak', fee_context: validFeeCtx,
-    price_usd: 40, fx_cny_per_usd: 7.2, order_units: 144, first_order_promotion: false,
-    refund_fraction: 0.05, physical_return_fraction: 0.05, return_threshold: 0.087, per_return_fee_usd: 4.32,
-    procurement_usd: 5.5, domestic_freight_usd: 0.5, headhaul: { usd_per_unit: 1.5, bond_included: true },
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fulfillment_usd: 5.92, placement_usd: 0.4, collection_rate: 0.005, other_applicable_usd: 0,
-    storage: { cubic_feet_per_unit: 0.05, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    specific_rights_conflict: false, strong_date_dependency: false,
-  };
-  assert.equal(evaluateEarlyScreen({ ...r3PkgBase, fulfillment_fee_basis: { ...validBasis, package_ref: 'wrong-pack' } }).gate_status, 'pending');
-  assert.equal(evaluateEarlyScreen({ ...r3PkgBase, fulfillment_fee_basis: { ...validBasis, package_ref: 'pack-1' } }).gate_status, 'pass');
-
-  const r3Handoff = evaluateEarlyScreen({
-    profile_revision: 59, saleable_unit: '1 unit', operating_period: 'off_peak', fee_context: validFeeCtx,
-    price_usd: 40, fx_cny_per_usd: 7.2, order_units: 144, first_order_promotion: false,
-    refund_fraction: 0.12, physical_return_fraction: 0.12,
-    returns_processing_fee_basis: { ...validBasis, package_ref: 'pack-1', fee_category: 'Tools and Home Improvement', return_threshold: 0.087, per_return_fee_usd: 4.32, effective_from: '2027-02-01', effective_through: null },
-    procurement_usd: 5.5, domestic_freight_usd: 0.5, headhaul: { usd_per_unit: 1.5, bond_included: true },
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fulfillment_usd: 5.92, placement_usd: 0.4, collection_rate: 0.005, other_applicable_usd: 0,
-    storage: { cubic_feet_per_unit: 0.05, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    specific_rights_conflict: false, strong_date_dependency: false,
-  });
-  assert.equal(r3Handoff.gate_status, 'pass');
-  assert.equal(r3Handoff.ledger.lines.find(l => l.id === 'returns_processing').amount_usd, 0.14256);
 
   // Round-4 R4-02, R4-08, R4-09, R4-10
   const mkSku = (price, extra = {}) => [{ sku_id: 'A', qty_per_saleable_set: 1, pack_multiple: 24, moq_qty: 125, ordered_qty: 144, unit_price_cny: price, regular_goods_promo_false: true, ...extra }];
-  assert.equal(evaluateEarlyScreen({
-    ...r3PkgBase, sku_lines: mkSku(0.072), source_inputs: { sku_lines: mkSku(125) }, procurement_usd: 0.01,
-  }).gate_status, 'pending');
   const dupMetaLedger = mkSkuLedger({
     unitPrice: 40, procUsd: 40 / 7.2, priceUsd: 40,
     extraRootSkuLines: mkSku(40, { offer_id: 'offer-A', quote_unit: 'piece' }),
@@ -840,25 +637,13 @@ test('r59 Codex Rounds 2–6 fee-basis, 2027 dim-weight, DG storage, and SKU/FX 
   dupMetaLedger.lines[0].sku_lines = mkSku(40, { offer_id: 'offer-B', quote_unit: 'box_24' });
   assert.equal(validateFeeBasis(dupMetaLedger, opts59).status, 'needs_evidence');
 
-  assert.equal(evaluateEarlyScreen({
-    ...r3PkgBase, pkg: { length_in: 6, width_in: 4.8, height_in: 3, unit_weight_lb: 1.75 },
-    storage: { cubic_feet_per_unit: 0.05, rate_usd_per_cuft_month: 0.01, average_inventory_days: 45, is_dangerous_goods: 'false' },
-  }).gate_status, 'pending');
-  assert.equal(evaluateEarlyScreen({
-    ...r3PkgBase, pkg: { length_in: 6, width_in: 4.8, height_in: 3, unit_weight_lb: 1.75 },
-    storage: { cubic_feet_per_unit: 0.05, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45, is_dangerous_goods: true },
-  }).gate_status, 'pending');
-  assert.equal(evaluateEarlyScreen({
-    ...r3PkgBase, pkg: { length_in: 6, width_in: 4.8, height_in: 3, unit_weight_lb: 1.75 },
-    storage: { cubic_feet_per_unit: 0.00005, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-  }).gate_status, 'pending');
   const dgLedger = structuredClone(dupMetaLedger);
   delete dgLedger.sku_lines;
   delete dgLedger.lines[0].sku_lines;
-  Object.assign(dgLedger.lines.find(l => l.id === 'storage'), { amount_usd: 0.00075, is_dangerous_goods: true });
+  Object.assign(costLine(dgLedger, 'storage'), { amount_usd: 0.00075, is_dangerous_goods: true });
   assert.equal(validateFeeBasis(dgLedger, opts59).status, 'needs_evidence');
   const unmatchPkgLedger = structuredClone(dgLedger);
-  Object.assign(unmatchPkgLedger.lines.find(l => l.id === 'storage'), { amount_usd: 0.00075, is_dangerous_goods: false });
+  Object.assign(costLine(unmatchPkgLedger, 'storage'), { amount_usd: 0.00075, is_dangerous_goods: false });
   unmatchPkgLedger.packages[0].id = 'different-pack';
   assert.equal(validateFeeBasis(unmatchPkgLedger, opts59).status, 'needs_evidence');
 
@@ -867,45 +652,25 @@ test('r59 Codex Rounds 2–6 fee-basis, 2027 dim-weight, DG storage, and SKU/FX 
   delete fakePerRet.lines[0].sku_lines;
   fakePerRet.fee_category = 'Tools and Home Improvement';
   fakePerRet.physical_return_fraction = 0.12;
-  Object.assign(fakePerRet.lines.find(l => l.id === 'returns_processing'), {
+  Object.assign(costLine(fakePerRet, 'returns_processing'), {
     status: 'estimated', components: ['returns_processing'], return_threshold: 0.087, per_return_fee_usd: 0.01, amount_usd: 0.00033,
   });
   assert.equal(validateFeeBasis(fakePerRet, opts59).status, 'needs_evidence');
   assert.equal(calculateEconomics(fakePerRet, opts59).scoring_supported, false);
   const microThresh = structuredClone(fakePerRet);
   microThresh.physical_return_fraction = 0.0870000004;
-  Object.assign(microThresh.lines.find(l => l.id === 'returns_processing'), {
+  Object.assign(costLine(microThresh, 'returns_processing'), {
     status: 'not_applicable', return_threshold: 0.0870000005, per_return_fee_usd: undefined, amount_usd: 0, components: undefined,
   });
   assert.equal(validateFeeBasis(microThresh, opts59).status, 'needs_evidence');
   assert.equal(calculateEconomics(microThresh, opts59).scoring_supported, false);
 
-  assert.equal(evaluateEarlyScreen({
-    ...r3PkgBase, operating_period: undefined, operating_months: [1],
-    fee_context: { ...validFeeCtx, sales: { from: '2027-01-15', through: '2027-01-31' }, storage: { from: '2027-01-15', through: '2027-01-31' } },
-    fee_category: 'Tools and Home Improvement', physical_return_fraction: 0.12,
-    storage_fee_basis: { ...validBasis, months: [1] },
-  }).gate_status, 'pending');
-  const noPkgRefBasis = { ...validBasis };
-  delete noPkgRefBasis.package_ref;
-  assert.equal(evaluateEarlyScreen({ ...r3PkgBase, fulfillment_fee_basis: noPkgRefBasis }).gate_status, 'pending');
-  const noCtxPkg = structuredClone(r3PkgBase);
-  delete noCtxPkg.fee_context.package_ref;
-  assert.equal(evaluateEarlyScreen(noCtxPkg).gate_status, 'pending');
-
   // Round-5 R5-08 & R5-09: root is_dangerous_goods, empty packages[], dup threshold micro-diff, weight conflict
-  const mkR5Ledger = () => ({
-    ...mkSkuLedger({ unitPrice: 40, procUsd: 5, priceUsd: 40 }),
-    id: 'r5-sc', physical_return_fraction: 0.12, fee_category: 'Tools and Home Improvement',
-  });
-  const r5Base = mkR5Ledger();
-  delete r5Base.lines[0].sku_lines;
-  r5Base.lines[0].order_units = 120;
-  r5Base.lines[1].order_units = 120;
-  Object.assign(r5Base.lines.find(l => l.id === 'returns_processing'), {
-    amount_usd: 0.14256, status: 'estimated', components: ['returns_processing'],
-    return_threshold: 0.087, per_return_fee_usd: 4.32,
+  const r5Base = excessReturnLedger({
     fee_basis: { ...validBasis, version: 'US-FBA-2027-nonpeak-standard-v1', effective_from: '2027-02-01', effective_through: null },
+  }, {
+    id: 'r5-sc', price_usd: 40, fee_category: 'Tools and Home Improvement',
+    procurement: { amount_usd: 5, order_units: 120 }, source_inputs: { fx_cny_per_usd: 7.2 },
   });
   assert.equal(validateFeeBasis(r5Base, opts59).status, 'validated');
 
@@ -915,17 +680,17 @@ test('r59 Codex Rounds 2–6 fee-basis, 2027 dim-weight, DG storage, and SKU/FX 
 
   const emptyPkgsZeroStore = structuredClone(r5Base);
   emptyPkgsZeroStore.packages = [];
-  Object.assign(emptyPkgsZeroStore.lines.find(l => l.id === 'storage'), { amount_usd: 0, status: 'not_applicable', components: undefined });
+  Object.assign(costLine(emptyPkgsZeroStore, 'storage'), { amount_usd: 0, status: 'not_applicable', components: undefined });
   assert.equal(validateFeeBasis(emptyPkgsZeroStore, opts59).status, 'needs_evidence');
 
   const dgConflictRet = structuredClone(r5Base);
   dgConflictRet.packages[0].is_dangerous_goods = false;
   dgConflictRet.is_dangerous_goods = true;
-  Object.assign(dgConflictRet.lines.find(l => l.id === 'returns_processing'), { per_return_fee_usd: 0.01, amount_usd: 0.00033 });
+  Object.assign(costLine(dgConflictRet, 'returns_processing'), { per_return_fee_usd: 0.01, amount_usd: 0.00033 });
   assert.equal(validateFeeBasis(dgConflictRet, opts59).status, 'needs_evidence');
 
   const dupThresh = structuredClone(r5Base);
-  Object.assign(dupThresh.lines.find(l => l.id === 'returns_processing'), {
+  Object.assign(costLine(dupThresh, 'returns_processing'), {
     return_threshold: 0.0870000005,
     fee_basis: { ...validBasis, effective_from: '2027-02-01', effective_through: null, return_threshold: 0.087 },
   });
@@ -947,12 +712,8 @@ test('r59 Codex Rounds 2–6 fee-basis, 2027 dim-weight, DG storage, and SKU/FX 
   assert.equal(dimFul.total_usd, 7.4934);
   assert.equal(lookupVerified2027PerReturnFee(dimPkg), 5.05);
   const gate1ADim = estimateGate1A2027({
-    pkg: dimPkg, price_usd: 40, fx_cny_per_usd: 7.2, refund_fraction: 0.05, physical_return_fraction: 0.05,
-    fee_category: 'Tools and Home Improvement', referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    headhaul_usd: 2.5, collection_rate: 0.006, other_applicable_usd: 0,
-    sales_window: { from: '2027-02-01', through: '2027-09-30' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-15', through: '2027-01-15' },
+    ...zeroRefundInput, pkg: dimPkg, refund_fraction: 0.05, physical_return_fraction: 0.05,
+    fee_category: 'Tools and Home Improvement', headhaul_usd: 2.5, collection_rate: 0.006, other_applicable_usd: 0,
   });
   assert.equal(gate1ADim.status, 'verified');
   assert.ok(gate1ADim.landed_domestic_cap_usd > 9.60 && gate1ADim.landed_domestic_cap_usd < 9.65);
@@ -971,27 +732,13 @@ test('r59 Codex Rounds 2–6 fee-basis, 2027 dim-weight, DG storage, and SKU/FX 
 
 test('R3 closure (fees & provenance): SP-API echo block, coupon >=$50 FBA tier, >=5-carton amazon_optimized, A4 volumetric carton_count, SP-API exact-cent, leafRank/LCM advisories, and shared pkg guards', () => {
   withTempDir('r59-r3-fees-', dir => {
-    const candEcho = structuredClone(synthBatch.candidates[0]);
+    const candEcho = syntheticCandidate();
     candEcho.id = 'cand-sp-echo';
     candEcho.screening.reference_price_usd.value = 88.88;
     candEcho.economics.scenarios[0].cost_ledger.price_usd = 88.88;
-    const spFeeOnly = [{
-      Status: 'Success',
-      FeesEstimateIdentifier: {
-        MarketplaceId: 'ATVPDKIKX0DER',
-        IdType: 'ASIN',
-        IdValue: 'B0SYNECHO1',
-        IsAmazonFulfilled: true,
-        PriceToEstimateFees: { ListingPrice: { Amount: 88.88, CurrencyCode: 'USD' } },
-      },
-      FeesEstimate: {
-        TotalFeesEstimate: { Amount: 18.33, CurrencyCode: 'USD' },
-        FeeDetailList: [
-          { FeeType: 'ReferralFee', FinalFee: { Amount: 13.33, CurrencyCode: 'USD' } },
-          { FeeType: 'FBAFees', FinalFee: { Amount: 5.00, CurrencyCode: 'USD' } },
-        ],
-      },
-    }];
+    const spFeeOnly = [makeSpApiFeesEstimate({
+      asin: 'B0SYNECHO1', priceUsd: 88.88, referralUsd: 13.33, fbaUsd: 5,
+    }).FeesEstimateResult];
     const echoFeePath = join(dir, 'sp-echo.json');
     const echoBytes = Buffer.from(JSON.stringify(spFeeOnly), 'utf8');
     writeFileSync(echoFeePath, echoBytes);
@@ -1012,78 +759,54 @@ test('R3 closure (fees & provenance): SP-API echo block, coupon >=$50 FBA tier, 
     );
 
     const pkgStd = { length_in: 12, width_in: 9, height_in: 3, weight_lb: 1.8 };
-    const fbaCouponCross = lookupFulfillmentFee2027({
-      pkg: pkgStd,
-      price_usd: 45.90,
-      list_price_usd: 51.00,
-      ongoing_coupon_pct: 0.10,
+    const fulfillment = (price_usd, coupon = {}) => lookupFulfillmentFee2027({
+      pkg: pkgStd, price_usd, ...coupon,
       sales_window: { from: '2027-02-01', through: '2027-10-14' },
     });
-    const fbaOver50 = lookupFulfillmentFee2027({
-      pkg: pkgStd,
-      price_usd: 51.00,
-      sales_window: { from: '2027-02-01', through: '2027-10-14' },
-    });
+    const fbaCouponCross = fulfillment(45.90, { list_price_usd: 51, ongoing_coupon_pct: 0.10 });
+    const fbaOver50 = fulfillment(51);
     assert.equal(fbaCouponCross.total_usd, fbaOver50.total_usd, 'List price $51 w/ 10% coupon ($45.90 net) pays >$50 FBA fulfillment tier');
 
-    const candUnderFba = structuredClone(synthBatch.candidates[0]);
-    const fbaUnder50 = lookupFulfillmentFee2027({
-      pkg: pkgStd,
-      price_usd: 45.90,
-      sales_window: { from: '2027-02-01', through: '2027-10-14' },
-    });
+    const candUnderFba = syntheticCandidate();
+    const fbaUnder50 = fulfillment(45.90);
     const ledUnder = candUnderFba.economics.scenarios[0].cost_ledger;
     ledUnder.price_usd = 45.90;
     ledUnder.list_price_usd = 51.00;
     ledUnder.ongoing_coupon_pct = 0.10;
-    ledUnder.fee_context = {
-      marketplace: 'US',
-      currency: 'USD',
-      package_ref: 'pkg-std',
-      sales: { from: '2027-02-01', through: '2027-10-14' },
-      storage: { from: '2027-02-01', through: '2027-09-30' },
-      inbound: { from: '2027-01-15', through: '2027-10-14' },
-    };
-    const fulLine = ledUnder.lines.find(l => l.id === 'fulfillment');
+    ledUnder.fee_context = offPeakContext('pkg-std');
+    const fulLine = costLine(ledUnder, 'fulfillment');
     fulLine.amount_usd = fbaUnder50.total_usd;
     fulLine.fee_basis = { pkg: pkgStd };
     const scoredUnderFba = scoreCandidate(candUnderFba, r59Profile);
     assert.equal(scoredUnderFba.qualification.counts_toward_target, false, 'Under-billed <$50 FBA tier on $51 list-price coupon must block qualification');
 
-    const combLedger = structuredClone(synthBatch.candidates[0].economics.scenarios[0].cost_ledger);
+    const combLedger = syntheticLedger();
     combLedger.price_usd = 45.00;
     combLedger.list_price_usd = 50.00;
     combLedger.ongoing_coupon_pct = 0.10;
-    combLedger.lines.find(l => l.id === 'fulfillment').amount_usd = fbaOver50.total_usd;
-    const combOther = combLedger.lines.find(l => l.id === 'other_applicable');
+    costLine(combLedger, 'fulfillment').amount_usd = fbaOver50.total_usd;
+    const combOther = costLine(combLedger, 'other_applicable');
     combOther.amount_usd = 2.00;
     combOther.payee = 'external';
     const econCombined = calculateEconomics(combLedger, { profileRevision: 59 });
-    const otherAfter = econCombined.lines.find(l => l.id === 'other_applicable');
+    const otherAfter = costLine(econCombined, 'other_applicable');
     assert.ok(otherAfter.amazon_portion_usd > 1.1 && otherAfter.amazon_portion_usd < 1.3, 'Amazon coupon fee portion (~$1.175) recorded separately from external $2.00 other_applicable');
 
-    const g1aUnverifiedOpt = estimateGate1A2027({
+    const optimized = {
       price_usd: 45,
       pkg: pkgStd,
       fx_cny_per_usd: 7.2,
       refund_fraction: 0.04,
       fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
+      referral_terms: referralTerms,
       headhaul_usd: 2.5,
       collection_rate: 0.006,
       placement_split_option: 'amazon_optimized',
-    });
+    };
+    const g1aUnverifiedOpt = estimateGate1A2027(optimized);
     assert.equal(g1aUnverifiedOpt.status, 'sensitivity_only', 'Unverified amazon_optimized is sensitivity_only, never verified primary');
     const g1aVerifiedOpt = estimateGate1A2027({
-      price_usd: 45,
-      pkg: pkgStd,
-      fx_cny_per_usd: 7.2,
-      refund_fraction: 0.04,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-      headhaul_usd: 2.5,
-      collection_rate: 0.006,
-      placement_split_option: 'amazon_optimized',
+      ...optimized,
       identical_cartons_count: 5,
       multi_destination_headhaul_verified: true,
     });
@@ -1106,23 +829,9 @@ test('R3 closure (fees & provenance): SP-API echo block, coupon >=$50 FBA tier, 
     const spCalUnmatchedCent = extractSpApiFinalistCalibration({
       asin: 'B0SYNCENT1',
       price_usd: 90.01,
-      feesEstimateRaw: [{
-        Status: 'Success',
-        FeesEstimateIdentifier: {
-          MarketplaceId: 'ATVPDKIKX0DER',
-          IdType: 'ASIN',
-          IdValue: 'B0SYNCENT1',
-          IsAmazonFulfilled: true,
-          PriceToEstimateFees: { ListingPrice: { Amount: 90.02, CurrencyCode: 'USD' } },
-        },
-        FeesEstimate: {
-          TotalFeesEstimate: { Amount: 18.5, CurrencyCode: 'USD' },
-          FeeDetailList: [
-            { FeeType: 'ReferralFee', FinalFee: { Amount: 13.5, CurrencyCode: 'USD' } },
-            { FeeType: 'FBAFees', FinalFee: { Amount: 5.0, CurrencyCode: 'USD' } },
-          ],
-        },
-      }],
+      feesEstimateRaw: [makeSpApiFeesEstimate({
+        asin: 'B0SYNCENT1', priceUsd: 90.02, referralUsd: 13.5, fbaUsd: 5,
+      }).FeesEstimateResult],
     });
     assert.equal(spCalUnmatchedCent.fee_calibration_status, 'unmatched', '1-cent mismatch ($90.01 vs $90.02) must not cross-match');
 
@@ -1145,61 +854,41 @@ test('R3 closure (fees & provenance): SP-API echo block, coupon >=$50 FBA tier, 
     assert.equal(lcmAdv.lcm_step_sets, 221);
     assert.ok(lcmAdv.high_lcm_advisory, 'LCM 221 > 200 emits non-blocking high_lcm_advisory in r59');
 
-    const baseWin = {
-      sales_window: { from: '2027-02-01', through: '2027-10-14' },
-      storage_window: { from: '2027-02-01', through: '2027-09-30' },
-      inbound_window: { from: '2027-01-15', through: '2027-10-14' },
+    const windows = offPeakContext('synthetic-pack');
+    const gateInput = {
+      profile_revision: 59, fx_cny_per_usd: 7.2, fee_category: 'Home and Kitchen',
+      referral_terms: refTermsWithMinimum, headhaul_usd: 1.8, collection_rate: 0.006,
+      refund_fraction: 0.04, physical_return_fraction: 0.04,
+      sales_window: windows.sales, storage_window: windows.storage, inbound_window: windows.inbound,
     };
-    const refTerms = { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 };
     const smallStdPkg = { length_in: 10, width_in: 6, height_in: 2, unit_weight_lb: 1.2 };
-
+    const smallOptimized = {
+      ...gateInput, pkg: smallStdPkg, price_usd: 45, placement_split_option: 'amazon_optimized',
+    };
+    assert.equal(estimateGate1A2027({ ...smallOptimized, placement_usd: 0 }).status, 'sensitivity_only');
     assert.equal(estimateGate1A2027({
-      ...baseWin, pkg: smallStdPkg, profile_revision: 59, price_usd: 45, fx_cny_per_usd: 7.2,
-      refund_fraction: 0.04, physical_return_fraction: 0.04, collection_rate: 0.006, headhaul_usd: 1.8,
-      referral_terms: refTerms, fee_category: 'Home and Kitchen', placement_split_option: 'amazon_optimized', placement_usd: 0,
-    }).status, 'sensitivity_only');
-    assert.equal(estimateGate1A2027({
-      ...baseWin, pkg: smallStdPkg, profile_revision: 59, price_usd: 45, fx_cny_per_usd: 7.2,
-      refund_fraction: 0.04, physical_return_fraction: 0.04, collection_rate: 0.006, headhaul_usd: 1.8,
-      referral_terms: refTerms, fee_category: 'Home and Kitchen', placement_split_option: 'amazon_optimized',
+      ...smallOptimized,
       steady_state_replenishment: false, carton_count: 5, multi_destination_headhaul_verified: true,
     }).status, 'sensitivity_only');
-    const badFormalCand = structuredClone(synthBatch.candidates[0]);
-    const badPlaceLine = badFormalCand.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'placement');
+    const badFormalCand = syntheticCandidate();
+    const badPlaceLine = costLine(badFormalCand.economics.scenarios[0].cost_ledger, 'placement');
     badPlaceLine.amount_usd = 0;
     badPlaceLine.fee_basis.split_option = 'amazon_optimized';
     assert.equal(scoreCandidate(badFormalCand, r59Profile).qualification.counts_toward_target, false);
 
-    const esNetUnderstated = evaluateEarlyScreen({
-      ...baseWin, id: 'es-net-understated', profile_revision: 59, operating_period: 'off_peak', saleable_unit: '1 unit',
-      fee_context: { package_ref: 'p1', sales: baseWin.sales_window, storage: baseWin.storage_window, inbound: baseWin.inbound_window },
-      pkg: smallStdPkg, order_units: 100, goods_cny_per_unit: 100, domestic_freight_cny_total: 180, fx_cny_per_usd: 7.2,
-      first_order_promotion: false, strong_date_dependency: false,
-      list_price_usd: 54.99, ongoing_coupon_usd: 10, price_usd: 44.99,
-      headhaul: { usd_per_unit: 1.8, bond_included: true }, refund_fraction: 0.04, physical_return_fraction: 0.04,
-      return_threshold: 0.081, returns_processing_usd: 0, fee_category: 'Home and Kitchen', referral_terms: refTerms,
-      fulfillment_usd: 5.37165, placement_usd: 0.50,
-      storage: { cubic_feet_per_unit: 120 / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-      collection_rate: 0.006, other_applicable_usd: 0,
-    });
-    assert.equal(esNetUnderstated.gate_status, 'pending');
-    const capPlain = estimateGate1A2027({
-      ...baseWin, pkg: { length_in: 18, width_in: 10, height_in: 2, weight_lb: 1.2 }, profile_revision: 59,
+    const couponInput = {
+      ...gateInput, pkg: { length_in: 18, width_in: 10, height_in: 2, weight_lb: 1.2 },
       list_price_usd: 54.99, ongoing_coupon_usd: 10, price_usd: 44.99, promo_basis_already_net: true,
-      fx_cny_per_usd: 7.2, refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen',
-      referral_terms: refTerms, headhaul_usd: 1.8, collection_rate: 0.006, other_applicable_usd: 0,
-    });
+    };
+    const capPlain = estimateGate1A2027({ ...couponInput, other_applicable_usd: 0 });
     const capPreInc = estimateGate1A2027({
-      ...baseWin, pkg: { length_in: 18, width_in: 10, height_in: 2, weight_lb: 1.2 }, profile_revision: 59,
-      list_price_usd: 54.99, ongoing_coupon_usd: 10, price_usd: 44.99, promo_basis_already_net: true,
-      fx_cny_per_usd: 7.2, refund_fraction: 0.04, physical_return_fraction: 0.04, fee_category: 'Home and Kitchen',
-      referral_terms: refTerms, headhaul_usd: 1.8, collection_rate: 0.006,
+      ...couponInput,
       other_applicable_usd: 1.17475, other_payee: 'amazon', coupon_fee_already_in_other: true,
     });
     assert.equal(capPreInc.non_domestic_cost_a_usd, capPlain.non_domestic_cost_a_usd);
 
     const makeCrossPkgCand = ({ pkgLoc, plAmt, fulAmt }) => {
-      const c = structuredClone(synthBatch.candidates[0]);
+      const c = syntheticCandidate();
       c.screening.reference_price_usd.value = 44.99;
       const sc = structuredClone(c.economics.scenarios[0]);
       delete sc.margin;
@@ -1213,72 +902,49 @@ test('R3 closure (fees & provenance): SP-API echo block, coupon >=$50 FBA tier, 
       for (const ln of l.lines) {
         if (ln.fee_basis) { ln.fee_basis.effective_from = '2027-01-15'; ln.fee_basis.effective_through = '2028-01-14'; }
       }
-      l.lines.find(x => x.id === 'procurement').amount_usd = 100 / 7.2;
-      l.lines.find(x => x.id === 'headhaul').amount_usd = 1.8;
-      l.lines.find(x => x.id === 'referral').amount_usd = 44.99 * 0.15;
-      l.lines.find(x => x.id === 'fulfillment').amount_usd = fulAmt;
-      l.lines.find(x => x.id === 'placement').amount_usd = plAmt;
-      const stLn = l.lines.find(x => x.id === 'storage');
-      stLn.amount_usd = Number((((120 / 1728) * 0.78 * 45) / 30).toFixed(6));
-      Object.assign(stLn.fee_basis, { effective_from: '2027-02-01', effective_through: '2027-09-30', cubic_feet_per_unit: 120 / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 });
-      const retLn = l.lines.find(x => x.id === 'returns_processing');
+      costLine(l, 'procurement').amount_usd = 100 / 7.2;
+      costLine(l, 'headhaul').amount_usd = 1.8;
+      costLine(l, 'referral').amount_usd = 44.99 * 0.15;
+      costLine(l, 'fulfillment').amount_usd = fulAmt;
+      costLine(l, 'placement').amount_usd = plAmt;
+      const storageUsd = setOffPeakStorage(l, 120 / 1728);
+      const retLn = costLine(l, 'returns_processing');
       retLn.amount_usd = 0; retLn.return_threshold = 0.081; retLn.fee_basis.effective_from = '2027-02-01';
-      const othLn = l.lines.find(x => x.id === 'other_applicable');
+      const othLn = costLine(l, 'other_applicable');
       othLn.amount_usd = Number((0.05 + 44.99 * 0.025).toFixed(6));
       othLn.fee_basis = { status: 'published', version: 'SYNTHETIC-2027-annual', marketplace: 'US', currency: 'USD', package_ref: 'synthetic-pack', effective_from: '2027-01-15', effective_through: '2028-01-14', evidence: ['synthetic-evidence'] };
-      const payout = 44.99 * 0.96 - (44.99 * 0.15 * 0.96 + 0.04 * Math.min(5, 44.99 * 0.15 * 0.2)) - (fulAmt + plAmt + stLn.amount_usd + othLn.amount_usd);
-      l.lines.find(x => x.id === 'collection').amount_usd = Number((payout * 0.006).toFixed(6));
-      l.lines.find(x => x.id === pkgLoc).fee_basis.pkg = { ...smallStdPkg };
+      // The shared-package case retains the synthetic ledger's collection estimate.
+      if (pkgLoc) {
+        const referral = 44.99 * 0.15 * 0.96 + 0.04 * Math.min(5, 44.99 * 0.15 * 0.2);
+        const payout = 44.99 * 0.96 - referral - (fulAmt + plAmt + storageUsd + othLn.amount_usd);
+        costLine(l, 'collection').amount_usd = Number((payout * 0.006).toFixed(6));
+        l.lines.find(x => x.id === pkgLoc).fee_basis.pkg = { ...smallStdPkg };
+      }
       c.economics = buildPairedSeasonalOperatingPeriods({
         profile_revision: 59, saleable_unit: sc.saleable_unit, off_peak_scenarios: [sc],
         cubic_feet_per_unit: 120 / 1728, average_inventory_days: 45, size_tier: 'large_standard',
       });
+      if (!pkgLoc) c.economics.packages = [{ id: 'synthetic-pack', ...smallStdPkg }];
       return scoreCandidate(c, r59Profile);
     };
     assert.equal(makeCrossPkgCand({ pkgLoc: 'fulfillment', plAmt: 0, fulAmt: 5.95125 }).qualification.counts_toward_target, false, 'Unverified $0 placement blocked even when pkg lives on fulfillment line');
     assert.equal(makeCrossPkgCand({ pkgLoc: 'placement', plAmt: 0.5, fulAmt: 5.37165 }).qualification.counts_toward_target, false, 'Post-coupon net FBA tier blocked even when pkg lives on placement line');
-
-    const cSharedPkg = structuredClone(synthBatch.candidates[0]);
-    cSharedPkg.screening.reference_price_usd.value = 44.99;
-    const scSp = structuredClone(cSharedPkg.economics.scenarios[0]);
-    delete scSp.margin;
-    delete scSp.contribution_usd;
-    const lSp = scSp.cost_ledger;
-    Object.assign(lSp, {
-      list_price_usd: 54.99, ongoing_coupon_usd: 10, price_usd: 44.99, refund_fraction: 0.04, physical_return_fraction: 0.04,
-      fx_cny_per_usd: 7.2, fee_category: 'Home and Kitchen',
-      fee_context: { ...lSp.fee_context, sales: FBA_2027_DEFAULT_OFF_PEAK_WINDOW, storage: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW, inbound: FBA_2027_DEFAULT_INBOUND_WINDOW },
-    });
-    for (const ln of lSp.lines) if (ln.fee_basis) { ln.fee_basis.effective_from = '2027-01-15'; ln.fee_basis.effective_through = '2028-01-14'; }
-    lSp.lines.find(x => x.id === 'procurement').amount_usd = 100 / 7.2;
-    lSp.lines.find(x => x.id === 'headhaul').amount_usd = 1.8;
-    lSp.lines.find(x => x.id === 'referral').amount_usd = 44.99 * 0.15;
-    lSp.lines.find(x => x.id === 'fulfillment').amount_usd = 5.95125;
-    lSp.lines.find(x => x.id === 'placement').amount_usd = 0;
-    const stSp = lSp.lines.find(x => x.id === 'storage');
-    stSp.amount_usd = Number((((120 / 1728) * 0.78 * 45) / 30).toFixed(6));
-    Object.assign(stSp.fee_basis, { effective_from: '2027-02-01', effective_through: '2027-09-30', cubic_feet_per_unit: 120 / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 });
-    const retSp = lSp.lines.find(x => x.id === 'returns_processing');
-    retSp.amount_usd = 0; retSp.return_threshold = 0.081; retSp.fee_basis.effective_from = '2027-02-01';
-    const othSp = lSp.lines.find(x => x.id === 'other_applicable');
-    othSp.amount_usd = Number((0.05 + 44.99 * 0.025).toFixed(6));
-    othSp.fee_basis = { status: 'published', version: 'SYNTHETIC-2027-annual', marketplace: 'US', currency: 'USD', package_ref: 'synthetic-pack', effective_from: '2027-01-15', effective_through: '2028-01-14', evidence: ['synthetic-evidence'] };
-    cSharedPkg.economics = {
-      ...buildPairedSeasonalOperatingPeriods({ profile_revision: 59, saleable_unit: scSp.saleable_unit, off_peak_scenarios: [scSp], cubic_feet_per_unit: 120 / 1728, average_inventory_days: 45, size_tier: 'large_standard' }),
-      packages: [{ id: 'synthetic-pack', ...smallStdPkg }],
-    };
-    assert.equal(scoreCandidate(cSharedPkg, r59Profile).qualification.counts_toward_target, false, 'Shared economics.packages registry blocks unverified $0 placement');
+    const shared = makeCrossPkgCand({ plAmt: 0, fulAmt: 5.95125 });
+    assert.equal(shared.qualification.counts_toward_target, false, 'Shared economics.packages registry blocks unverified $0 placement');
   });
 });
 
-test('Step 4 Sign-Off (#4, #5, R2-B, R3 fees): structured A4 headhaul in Gate 1A, missing headhaul/bond guards, and $0 placement proof across Gate 1A/economics/early-screen/profit-check', () => {
+test('Step 4 Sign-Off (#4, #5, R2-B, R3 fees): structured A4 headhaul in Gate 1A, missing headhaul/bond guards, and $0 placement proof across Gate 1A/economics/profit-check', () => {
   const pkg = { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 };
+  const priceInput = { pkg, price_usd: 45, fx_cny_per_usd: 7.2 };
   const base = {
-    pkg, price_usd: 45.00, fx_cny_per_usd: 7.20, refund_fraction: 0.04, fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.00 }, collection_rate: 0.006,
+    ...priceInput, refund_fraction: 0.04, fee_category: 'Home and Kitchen',
+    referral_terms: referralTerms, collection_rate: 0.006,
   };
-  const estStruct = estimateGate1A2027({ ...base, order_units: 100, headhaul: { rate_cny_per_kg: 10.0, bond_cny_per_kg: 1.0, chargeable_kg_per_unit: 0.60 } });
-  const estScalar = estimateGate1A2027({ ...base, headhaul_usd: 660 / 100 / 7.20, multi_destination_headhaul_verified: true });
+  const headhaul = { rate_cny_per_kg: 10, bond_cny_per_kg: 1, chargeable_kg_per_unit: 0.60 };
+  const scalar = { headhaul_usd: 660 / 100 / 7.20, multi_destination_headhaul_verified: true };
+  const estStruct = estimateGate1A2027({ ...base, order_units: 100, headhaul });
+  const estScalar = estimateGate1A2027({ ...base, ...scalar });
   assert.equal(estStruct.status, 'verified');
   assert.equal(estStruct.components.placement.selected_usd, 0);
   assert.equal(estStruct.landed_domestic_cap_usd, estScalar.landed_domestic_cap_usd);
@@ -1298,59 +964,49 @@ test('Step 4 Sign-Off (#4, #5, R2-B, R3 fees): structured A4 headhaul in Gate 1A
   }).status, 'verified');
 
   const stdPkg = { id: 'synthetic-pack', length_in: 12, width_in: 8, height_in: 3, weight_lb: 1.5 };
-  const scZero = structuredClone(synthBatch.candidates[0]).economics.scenarios[0];
+  const scZero = syntheticCandidate().economics.scenarios[0];
   scZero.cost_ledger.packages = [stdPkg];
-  const placeComp = scZero.cost_ledger.lines.find(c => c.id === 'placement');
+  const placeComp = costLine(scZero.cost_ledger, 'placement');
   placeComp.amount_usd = 0;
   placeComp.fee_basis = { ...(placeComp.fee_basis ?? {}), calculator_verified: true, sp_api_calibrated: true };
   assert.equal(calculateEconomics(scZero.cost_ledger, { profileRevision: 59, externalPackages: [stdPkg] }).status, 'pending_costs');
 
-  const earlyBase = {
-    profile_revision: 59, id: 'es-zero-place', saleable_unit: '1 set', price_usd: 45.00, fx_cny_per_usd: 7.20,
-    pkg: stdPkg, goods_cny_per_unit: 40, domestic_freight_cny_per_unit: 2, headhaul: { usd_per_unit: 1.50, bond_included: true },
-    refund_fraction: 0.04, physical_return_fraction: 0.04, return_threshold: 0.08, returns_processing_usd: 0, is_apparel_or_shoes: false,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5, minimum_referral_usd: 0.30 },
-    fulfillment_usd: 5.50, placement_usd: 0, placement_fee_basis: { calculator_verified: true, sp_api_calibrated: true },
-    storage: { cubic_feet_per_unit: (12 * 8 * 3) / 1728, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-    fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'synthetic-pack', sales: { from: '2027-02-01', through: '2027-10-14' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-10-14' } },
-    collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-  };
-  assert.equal(evaluateEarlyScreen(earlyBase, { profileRevision: 59 }).gate_status, 'pending');
-
-  const pkgLessLedger = structuredClone(synthBatch.candidates[0]).economics.scenarios[0].cost_ledger;
+  const pkgLessLedger = syntheticLedger();
   delete pkgLessLedger.packages;
-  const plLine = pkgLessLedger.lines.find(l => l.id === 'placement');
+  const plLine = costLine(pkgLessLedger, 'placement');
   plLine.amount_usd = 0;
   plLine.fee_basis = { size_tier: 'large_standard', calculator_verified: true };
   assert.equal(calculateEconomics(pkgLessLedger, { profileRevision: 59 }).status, 'pending_costs');
-  assert.equal(evaluateEarlyScreen({ ...earlyBase, id: 'es-pkgless-std', pkg: undefined, placement_fee_basis: { size_tier: 'large_standard', calculator_verified: true } }, { profileRevision: 59 }).gate_status, 'pending');
 
   const hcBareGoods = calculateProfitHealthcheck2027({
-    pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 }, price_usd: 45.00, fx_cny_per_usd: 7.20, order_units: 100, goods_cny_total: 10480, headhaul_usd: 1.50,
+    ...priceInput, order_units: 100, goods_cny_total: 10480, headhaul_usd: 1.50,
   });
   assert.equal(hcBareGoods.cost_basis, 'bare_goods_1688');
   assert.match(hcBareGoods.bare_goods_disclosure, /当前按 1688 裸货价算/);
   assert.equal(hcBareGoods.realized_2027_off_peak.status, 'verified');
   assert.ok(Number.isFinite(hcBareGoods.realized_2027_off_peak.margin));
 
-  const hcScalarA4 = calculateProfitHealthcheck2027({
-    pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 }, price_usd: 45.00, fx_cny_per_usd: 7.20,
-    order_units: 100, goods_cny_total: 6000, domestic_freight_cny_total: 280, headhaul_usd: 660 / 100 / 7.20, multi_destination_headhaul_verified: true,
-  });
-  const hcStructA4 = calculateProfitHealthcheck2027({
-    pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 }, price_usd: 45.00, fx_cny_per_usd: 7.20,
-    order_units: 100, goods_cny_total: 6000, domestic_freight_cny_total: 280, headhaul: { rate_cny_per_kg: 10, bond_cny_per_kg: 1, chargeable_kg_per_unit: 0.60 },
-  });
+  const quote = { ...priceInput, order_units: 100, goods_cny_total: 6000, domestic_freight_cny_total: 280 };
+  const hcScalarA4 = calculateProfitHealthcheck2027({ ...quote, ...scalar });
+  const hcStructA4 = calculateProfitHealthcheck2027({ ...quote, headhaul });
   assert.equal(hcStructA4.realized_2027_off_peak.status, 'verified');
   assert.equal(hcStructA4.realized_2027_off_peak.margin, hcScalarA4.realized_2027_off_peak.margin);
 
   const hcNoBond = calculateProfitHealthcheck2027({
-    pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 }, price_usd: 45.00, fx_cny_per_usd: 7.20,
+    ...priceInput,
     goods_cny_total: 6000, domestic_freight_cny_total: 200, headhaul: { usd_per_unit: 1.50, bond_included: false },
   });
   assert.equal(hcNoBond.realized_2027_off_peak.margin, null, 'Missing carrier bond when bond_included=false must not be treated as $0');
 });
+
+function offPeakContext(package_ref) {
+  return {
+    marketplace: 'US', currency: 'USD', package_ref,
+    sales: { from: '2027-02-01', through: '2027-10-14' },
+    storage: { from: '2027-02-01', through: '2027-09-30' },
+    inbound: { from: '2027-01-15', through: '2027-10-14' },
+  };
+}
 
 test('2027 off-peak sales (2027-02-01..2027-10-14) vs storage (2027-02-01..2027-09-30), Q4 peak blank note, and 2026 peak extrapolation ban', () => {
   assert.deepEqual(FBA_2027_DEFAULT_OFF_PEAK_WINDOW, { from: '2027-02-01', through: '2027-10-14' });
@@ -1359,31 +1015,24 @@ test('2027 off-peak sales (2027-02-01..2027-10-14) vs storage (2027-02-01..2027-
   assert.deepEqual(FBA_2027_UNPUBLISHED_PEAK_WINDOW, { from: '2027-10-15', through: '2028-01-14' });
   assert.equal(UNPUBLISHED_2027_PEAK_MARGIN_NOTE, '待亚马逊公布 2027 旺季费率后补充');
 
-  const baseCand = structuredClone(synthBatch.candidates[0]);
+  const baseCand = syntheticCandidate();
   baseCand.id = 'cand-seasonal-2027-win';
   const pkgRef = baseCand.economics.scenarios[0].cost_ledger.fee_context.package_ref;
   const scOff = structuredClone(baseCand.economics.scenarios[0]);
   scOff.id = scOff.cost_ledger.id = 'sc-offpeak-win';
-  scOff.cost_ledger.fee_context = {
-    marketplace: 'US',
-    currency: 'USD',
-    package_ref: pkgRef,
-    sales: { from: '2027-02-01', through: '2027-10-14' },
-    storage: { from: '2027-02-01', through: '2027-09-30' },
-    inbound: { from: '2027-01-15', through: '2027-10-14' },
+  scOff.cost_ledger.fee_context = offPeakContext(pkgRef);
+  const { inbound, storage } = scOff.cost_ledger.fee_context;
+  const windows = {
+    fulfillment: { from: '2027-01-15', through: '2027-10-14' },
+    inbound_placement: inbound,
+    storage,
+    returns_processing: { from: '2027-02-01', through: '2027-12-31' },
   };
-  for (const line of scOff.cost_ledger.lines) {
-    if (line.fee_basis && typeof line.fee_basis === 'object') {
-      if (line.id === 'fulfillment' || line.id === 'inbound_placement') {
-        line.fee_basis.effective_from = '2027-01-15';
-        line.fee_basis.effective_through = '2027-10-14';
-      } else if (line.id === 'storage') {
-        line.fee_basis.effective_from = '2027-02-01';
-        line.fee_basis.effective_through = '2027-09-30';
-      } else if (line.id === 'returns_processing') {
-        line.fee_basis.effective_from = '2027-02-01';
-        line.fee_basis.effective_through = '2027-12-31';
-      }
+  for (const { id, fee_basis } of scOff.cost_ledger.lines) {
+    const window = windows[id];
+    if (fee_basis && window) {
+      fee_basis.effective_from = window.from;
+      fee_basis.effective_through = window.through;
     }
   }
 
@@ -1411,7 +1060,7 @@ test('2027 off-peak sales (2027-02-01..2027-10-14) vs storage (2027-02-01..2027-
   assert.equal(peakPeriod.total_range, null);
 
   const badCand = structuredClone(baseCand);
-  const badPeakFul = badCand.economics.operating_periods[1].scenarios[0].cost_ledger.lines.find(l => l.id === 'fulfillment');
+  const badPeakFul = costLine(badCand.economics.operating_periods[1].scenarios[0].cost_ledger, 'fulfillment');
   badPeakFul.status = 'supported';
   badPeakFul.amount_usd = 7.45;
   badPeakFul.fee_basis = {
@@ -1430,11 +1079,8 @@ test('2027 off-peak sales (2027-02-01..2027-10-14) vs storage (2027-02-01..2027-
 
 test('2027 Bulky non-SIPP, 6-tier Oversize + Flat/Overhang, Apparel vs Shoes, DG, Low-Price ineligibles, and out-of-table directive', () => {
   const bulkyPkg = { length_in: 20.0, width_in: 12.0, height_in: 6.0, unit_weight_lb: 4.0 };
-  const defaultBulky = lookupBulkyFulfillmentFee2027({
-    pkg: bulkyPkg,
-    price_usd: 59.99,
-    sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
-  });
+  const bulky = { pkg: bulkyPkg, price_usd: 59.99, sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW };
+  const defaultBulky = lookupBulkyFulfillmentFee2027(bulky);
   assert.equal(defaultBulky.status, 'verified');
   assert.equal(defaultBulky.size_tier, 'small_bulky');
   assert.ok(defaultBulky.packaging_service_fee_usd >= 1.51);
@@ -1443,21 +1089,13 @@ test('2027 Bulky non-SIPP, 6-tier Oversize + Flat/Overhang, Apparel vs Shoes, DG
     defaultBulky.total_usd,
   );
 
-  const sippBulky = lookupBulkyFulfillmentFee2027({
-    pkg: bulkyPkg,
-    price_usd: 59.99,
-    sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
-    is_sipp: true,
-  });
+  const sippBulky = lookupBulkyFulfillmentFee2027({ ...bulky, is_sipp: true });
   assert.equal(sippBulky.packaging_service_fee_usd, 0);
   assert.equal(sippBulky.total_usd, defaultBulky.fulfillment_with_fuel_usd);
 
   const flatOversizePkg = { length_in: 62.0, width_in: 28.0, height_in: 3.0, unit_weight_lb: 20.0 };
-  const flatFul = lookupOversizeFulfillmentFee2027({
-    pkg: flatOversizePkg,
-    price_usd: 129.99,
-    sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
-  });
+  const flat = { pkg: flatOversizePkg, sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW };
+  const flatFul = lookupOversizeFulfillmentFee2027({ ...flat, price_usd: 129.99 });
   assert.equal(flatFul.status, 'verified');
   assert.equal(flatFul.size_tier, 'small_oversize');
   assert.equal(flatFul.flat_product_handling_fee_usd, 8.40);
@@ -1472,10 +1110,7 @@ test('2027 Bulky non-SIPP, 6-tier Oversize + Flat/Overhang, Apparel vs Shoes, DG
   assert.equal(osPlc.selected_usd, 0);
 
   const osRet = lookupUnifiedReturnsProcessing2027({
-    pkg: flatOversizePkg,
-    physical_return_fraction: 0.12,
-    fee_category: 'Home and Kitchen',
-    sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
+    ...flat, physical_return_fraction: 0.12, fee_category: 'Home and Kitchen',
   });
   assert.equal(osRet.status, 'verified');
   assert.ok((osRet.per_return_fee_usd ?? osRet.rate_per_excess_return_usd) > 26.33);
@@ -1484,34 +1119,19 @@ test('2027 Bulky non-SIPP, 6-tier Oversize + Flat/Overhang, Apparel vs Shoes, DG
   assert.equal(heavyCls.size_tier, 'special_oversize_heavy');
 
   const stdGarment = { length_in: 12, width_in: 9, height_in: 2, unit_weight_lb: 0.9 };
-  const appFul = lookupApparelFulfillmentFee2027({
-    pkg: stdGarment,
-    price_usd: 34.99,
-    sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
-  });
-  const shoeFul = lookupUnifiedFulfillmentFee2027({
-    pkg: stdGarment,
-    price_usd: 34.99,
-    is_shoes: true,
-    sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
-  });
+  const garment = { pkg: stdGarment, price_usd: 34.99, sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW };
+  const appFul = lookupApparelFulfillmentFee2027(garment);
+  const shoeFul = lookupUnifiedFulfillmentFee2027({ ...garment, is_shoes: true });
   assert.equal(appFul.status, 'verified');
   assert.equal(shoeFul.status, 'verified');
   assert.ok(appFul.total_usd > shoeFul.total_usd, 'Apparel fulfillment exceeds Shoes (which uses Non-Apparel fulfillment)');
   const shoeRet = lookupUnifiedReturnsProcessing2027({
-    pkg: stdGarment,
-    physical_return_fraction: 0.08,
-    is_shoes: true,
-    sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
+    ...garment, physical_return_fraction: 0.08, is_shoes: true,
   });
   assert.equal(shoeRet.excess_return_fraction, 0.08, 'Shoes still pay per-return Apparel & Shoes processing fee on every returned unit');
   assert.ok((shoeRet.expected_fee_per_shipped_unit_usd ?? shoeRet.expected_per_sold_unit_usd) > 0);
 
-  const dgFul = lookupDangerousGoodsFulfillmentFee2027({
-    pkg: stdGarment,
-    price_usd: 34.99,
-    sales_window: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
-  });
+  const dgFul = lookupDangerousGoodsFulfillmentFee2027(garment);
   assert.equal(dgFul.status, 'verified');
   const dgStoOff = lookupDangerousGoodsStorageFee2027({
     pkg: stdGarment,
@@ -1543,6 +1163,50 @@ test('2027 Bulky non-SIPP, 6-tier Oversize + Flat/Overhang, Apparel vs Shoes, DG
   assert.equal(directive.required_steps.length, 3);
 });
 
+test('shared peer and catalog packages can rescue a 10 mm tier crossing without replacing the original margin', () => {
+  for (const package_source of ['matched_peer_median', 'sp_api_catalog']) {
+    for (const mm of [10, 10.1]) {
+      const input = buildCanonicalEvergreenScenario2027({
+        id: 'offpeak-box', quote_id: 'full-kit', package_source,
+        pkg: { length_in: 16.5, width_in: 12, height_in: 8 + mm / 25.4, unit_weight_lb: 4.2 },
+        price_usd: 49.99, goods_cny_per_unit: 40, fx_cny_per_usd: 7.2, return_ratio: 0.04,
+        fee_category: 'Home and Kitchen',
+      });
+      const { packages } = input.cost_ledger;
+      delete input.cost_ledger.pkg;
+      delete input.cost_ledger.packages;
+      const candidate = {
+        id: 'box', economics: { packages },
+        selection_checks: {
+          needs_another_before_cost_kill: false, checked_factories: 2,
+          price_band: true, visual_peers: true, pagination: true, main_entry: true,
+        },
+      };
+      const original = input.margin.value;
+      assert.ok(original < 0.30);
+      const score = {
+        screening: { conditions: [{ id: 'reference_price', status: 'pass' }, { id: 'margin', status: 'fail' }] },
+        diagnostics: { economics: {
+          margin_range: [original, original],
+          scenarios: [{ id: input.id, input, margin: input.margin, coherence_supported: true, price_anchor_supported: true }],
+        } },
+      };
+      const result = applySelectionHold(score, candidate);
+      if (mm > 10) {
+        assert.equal(result.packaging_redesign_shortlist, undefined);
+        continue;
+      }
+      assert.equal(result.effective_disposition, 'packaging_redesign_shortlist');
+      assert.equal(result.qualification.counts_toward_target, false);
+      const rescue = result.packaging_redesign_shortlist;
+      assert.equal(rescue.overshoot_mm, 10);
+      assert.equal(rescue.target_size_tier, 'large_standard');
+      assert.ok(rescue.redesigned_margin >= 0.30);
+      assert.equal(result.diagnostics.economics.margin_range[1], original);
+    }
+  }
+});
+
 test('Minor package borderline anti-false-kill: peer median anchor and <=10mm packaging_redesign_shortlist rescue vs >10mm rejection', () => {
   const peerAnchor = computeMatchedPeerMedianPackage(
     [
@@ -1557,24 +1221,16 @@ test('Minor package borderline anti-false-kill: peer median anchor and <=10mm pa
   assert.equal(peerAnchor.supplier_cliff_crossed, true);
   assert.match(peerAnchor.sample_warning_tag, /拿样必测彩盒压线预警/);
 
-  const stdRefTerms = {
-    referral_fraction: 0.15,
-    refund_admin_fraction: 0.20,
-    refund_admin_cap_usd: 5.00,
-    minimum_referral_usd: 0.30,
+  const pkg = { length_in: 16.5, width_in: 12.0, height_in: 8.30, unit_weight_lb: 4.2 };
+  const base = { pkg, price_usd: 49.99, refund_fraction: 0.04, referral_terms: refTermsWithMinimum, headhaul_usd: 3.20 };
+  const quote = {
+    ...base, landed_domestic_cny: 62.0, fx_cny_per_usd: 7.2,
+    physical_return_fraction: 0.04, fee_category: 'Home and Kitchen',
   };
-  const rescuePass = computePackagingRedesignShortlist2027({
-    pkg: { id: 'pkg-borderline-7mm', length_in: 16.5, width_in: 12.0, height_in: 8.30, unit_weight_lb: 4.2 },
-    price_usd: 49.99,
-    landed_domestic_cny: 62.0,
-    fx_cny_per_usd: 7.2,
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    fee_category: 'Home and Kitchen',
-    referral_terms: stdRefTerms,
-    headhaul_usd: 3.20,
-    collection_rate: 0.006,
+  const rescue = overrides => computePackagingRedesignShortlist2027({
+    ...quote, collection_rate: 0.006, pkg: { ...pkg, ...overrides },
   });
+  const rescuePass = rescue({ id: 'pkg-borderline-7mm' });
   assert.equal(rescuePass.eligible, true, rescuePass.reason);
   assert.ok(rescuePass.original_margin < 0.30);
   assert.ok(rescuePass.redesigned_margin >= 0.30);
@@ -1582,56 +1238,45 @@ test('Minor package borderline anti-false-kill: peer median anchor and <=10mm pa
   assert.equal(rescuePass.original_size_tier, 'small_bulky');
   assert.equal(rescuePass.target_size_tier, 'large_standard');
 
-  const rescueTooWide = computePackagingRedesignShortlist2027({
-    pkg: { id: 'pkg-over-10mm', length_in: 16.5, width_in: 12.0, height_in: 8.50, unit_weight_lb: 4.2 },
-    price_usd: 49.99,
-    landed_domestic_cny: 62.0,
-    fx_cny_per_usd: 7.2,
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    fee_category: 'Home and Kitchen',
-    referral_terms: stdRefTerms,
-    headhaul_usd: 3.20,
-    collection_rate: 0.006,
-  });
+  const rescueTooWide = rescue({ id: 'pkg-over-10mm', height_in: 8.50 });
   assert.equal(rescueTooWide.eligible, false);
 
-  const missingCollection = computePackagingRedesignShortlist2027({
-    pkg: { length_in: 16.5, width_in: 12.0, height_in: 8.30, unit_weight_lb: 4.2 },
-    price_usd: 49.99,
-    landed_domestic_cny: 62.0,
-    fx_cny_per_usd: 7.2,
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    fee_category: 'Home and Kitchen',
-    referral_terms: stdRefTerms,
-    headhaul_usd: 3.20,
-  });
+  const missingCollection = computePackagingRedesignShortlist2027(quote);
   assert.equal(missingCollection.eligible, false);
   assert.match(missingCollection.reason, /collection_rate/);
 
-  const missingFx = computePackagingRedesignShortlist2027({
-    pkg: { length_in: 16.5, width_in: 12.0, height_in: 8.30, unit_weight_lb: 4.2 },
-    price_usd: 49.99,
-    landed_domestic_cny: 158.0,
-    refund_fraction: 0.04,
-    referral_terms: stdRefTerms,
-    headhaul_usd: 3.20,
-  });
+  const missingFx = computePackagingRedesignShortlist2027({ ...base, landed_domestic_cny: 158.0 });
   assert.equal(missingFx.eligible, false);
   assert.match(missingFx.reason, /fx_cny_per_usd/);
 });
 
-test('Coupon list-price FBA tier + $5+2.5% fee parity across Gate 1A/early-screen/economics/seasonal and Freight A4 + size-tier audits', () => {
+test('verified Prime discounts crossing $50 use the same fulfillment tier as the payable price', () => {
+  const build = pricing => buildCanonicalEvergreenScenario2027({
+    id: 'prime', quote_id: 'kit', package_source: 'matched_peer', evidence: ['synthetic-evidence'],
+    pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 },
+    goods_cny_per_unit: 85, fx_cny_per_usd: 6.7066, return_ratio: 0.04, fee_category: 'Home and Kitchen', ...pricing,
+  });
+  for (const discount of [{ prime_exclusive_discount_usd: 10 }, { prime_exclusive_discount_pct: 0.1 }]) {
+    const { cost_ledger: ledger, margin } = build({ list_price_usd: 54.99, ...discount });
+    assert.equal(margin.value, null);
+    costLine(ledger, 'fulfillment').fulfillment_promo_tier_verified = true;
+    const verified = calculateEconomics(ledger, { requireFeeBasis: true, profileRevision: 59, evidenceIds: ['synthetic-evidence'] });
+    assert.equal(verified.scoring_supported, true);
+    assert.equal(verified.margin, build({ price_usd: ledger.price_usd }).margin.value);
+  }
+});
+
+test('Coupon list-price FBA tier + $5+2.5% fee parity across Gate 1A/economics/seasonal and Freight A4 + size-tier audits', () => {
+  const couponPkg = { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 };
   const couponEst = estimateGate1A2027({
     profile_revision: 59,
     list_price_usd: 54.99,
     ongoing_coupon_usd: 10.00,
-    pkg: { length_in: 12, width_in: 8, height_in: 3, unit_weight_lb: 1.5 },
+    pkg: couponPkg,
     fx_cny_per_usd: 7.2,
     refund_fraction: 0.04,
     fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
+    referral_terms: referralTerms,
     headhaul_usd: 2.2,
     collection_rate: 0.006,
   });
@@ -1652,135 +1297,60 @@ test('Coupon list-price FBA tier + $5+2.5% fee parity across Gate 1A/early-scree
     surcharge_cny_per_kg: 1,
     bond_cny_per_shipment: 150,
   };
-  const esA4 = evaluateEarlyScreen({
-    saleable_unit: '1 light acrylic rack',
-    price_usd: 49.99,
-    fx_cny_per_usd: 7.2,
-    order_units: 100,
-    goods_cny_per_unit: 45,
-    domestic_freight_cny_total: 150,
-    first_order_promotion: false,
-    headhaul: a4Spec,
-    refund_fraction: 0.04,
-    return_threshold: 0.081,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-    fulfillment_usd: 5.50,
-    placement_usd: 0.40,
-    storage: { cubic_feet_per_unit: 0.1, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    collection_rate: 0.006,
-    other_applicable_usd: 0,
-  });
-  const hhLineA4 = esA4.ledger.lines.find(l => l.id === 'headhaul');
-  assert.ok(Math.abs(hhLineA4.amount_usd - (4.00 / 7.2)) < 1e-4, `Expected A4 headhaul $0.5556, got ${hhLineA4.amount_usd}`);
-
-  const econLedger = structuredClone(synthBatch.candidates[0].economics.scenarios[0].cost_ledger);
+  const econLedger = syntheticLedger();
   econLedger.fx_cny_per_usd = 7.2;
-  const econHh = econLedger.lines.find(l => l.id === 'headhaul');
+  const econHh = costLine(econLedger, 'headhaul');
   econHh.amount_usd = 0.56;
   econHh.cny_derivation = { fx: 7.2, order_units: 100, ...a4Spec };
   const econOut = calculateEconomics(econLedger, { profileRevision: 59 });
-  assert.ok(Math.abs(econOut.lines.find(l => l.id === 'headhaul').amount_usd - (4.00 / 7.2)) < 1e-6);
+  assert.ok(Math.abs(costLine(econOut, 'headhaul').amount_usd - (4.00 / 7.2)) < 1e-6);
 
-  const esCoupon = evaluateEarlyScreen({
-    profile_revision: 59,
-    operating_period: 'off_peak',
-    fee_context: {
-      package_ref: 'synth-pack',
-      sales: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
-      storage: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
-      inbound: { from: '2027-01-15', through: '2027-02-01' },
-    },
-    saleable_unit: '1 synthetic organizer',
-    list_price_usd: 54.99,
-    ongoing_coupon_usd: 10.00,
-    fx_cny_per_usd: 7.20,
-    order_units: 100,
-    goods_cny_per_unit: 118.00,
-    bare_goods_screening: false,
-    domestic_freight_cny_total: 180,
-    first_order_promotion: false,
-    headhaul: { chargeable_kg_per_unit: 0.68, rate_cny_per_kg: 12, bond_cny_per_shipment: 150 },
-    refund_fraction: 0.04,
-    return_threshold: 0.05,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.30 },
-    fulfillment_usd: 5.83,
-    placement_usd: 0.68,
-    storage: { cubic_feet_per_unit: 0.1667, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    collection_rate: 0.006,
-    other_applicable_usd: 0,
-  });
-  assert.equal(esCoupon.checks.margin, 'fail', JSON.stringify(esCoupon.reasons));
-  assert.ok(esCoupon.metrics.margin < 0.30, `After deducting $1.1748 coupon fee, margin (${esCoupon.metrics.margin}) must fall < 30%`);
-
-  const st3CouponLedger = structuredClone(synthBatch.candidates[0].economics.scenarios[0].cost_ledger);
+  const st3CouponLedger = syntheticLedger();
+  st3CouponLedger.cost_basis = 'landed_domestic_explicit';
   st3CouponLedger.list_price_usd = 54.99;
   st3CouponLedger.ongoing_coupon_usd = 10.00;
   st3CouponLedger.price_usd = 44.99;
   st3CouponLedger.refund_fraction = 0.04;
-  st3CouponLedger.lines.find(l => l.id === 'procurement').amount_usd = Number((118 / 7.2).toFixed(6));
-  st3CouponLedger.lines.find(l => l.id === 'domestic_freight').amount_usd = Number((1.8 / 7.2).toFixed(6));
-  st3CouponLedger.lines.find(l => l.id === 'headhaul').amount_usd = Number(((0.68 * 12 + 1.50) / 7.2).toFixed(6));
-  st3CouponLedger.lines.find(l => l.id === 'referral').amount_usd = Number((44.99 * 0.15).toFixed(6));
-  st3CouponLedger.lines.find(l => l.id === 'fulfillment').amount_usd = 5.83;
-  st3CouponLedger.lines.find(l => l.id === 'fulfillment').fee_basis.price_band = 'over_50';
-  st3CouponLedger.lines.find(l => l.id === 'placement').amount_usd = 0.68;
-  st3CouponLedger.lines.find(l => l.id === 'storage').amount_usd = Number((0.1667 * 0.78 * 1.5).toFixed(6));
-  st3CouponLedger.lines.find(l => l.id === 'storage').fee_basis = {
-    ...st3CouponLedger.lines.find(l => l.id === 'storage').fee_basis,
-    cubic_feet_per_unit: 0.1667,
-    rate_usd_per_cuft_month: 0.78,
-    average_inventory_days: 45,
-    effective_from: '2027-02-01',
-    effective_through: '2027-09-30',
-  };
-  st3CouponLedger.fee_context.sales = { from: '2027-02-01', through: '2027-09-30' };
-  st3CouponLedger.fee_context.storage = { from: '2027-02-01', through: '2027-09-30' };
+  costLine(st3CouponLedger, 'procurement').amount_usd = Number((118 / 7.2).toFixed(6));
+  costLine(st3CouponLedger, 'domestic_freight').amount_usd = Number((1.8 / 7.2).toFixed(6));
+  costLine(st3CouponLedger, 'headhaul').amount_usd = Number(((0.68 * 12 + 1.50) / 7.2).toFixed(6));
+  costLine(st3CouponLedger, 'referral').amount_usd = Number((44.99 * 0.15).toFixed(6));
+  costLine(st3CouponLedger, 'fulfillment').amount_usd = 5.83;
+  costLine(st3CouponLedger, 'fulfillment').fee_basis.price_band = 'over_50';
+  costLine(st3CouponLedger, 'placement').amount_usd = 0.68;
+  setOffPeakStorage(st3CouponLedger, 0.1667);
+  st3CouponLedger.fee_context.sales = validFeeCtx.sales;
+  st3CouponLedger.fee_context.storage = validFeeCtx.storage;
   for (const ln of st3CouponLedger.lines) {
     if (ln.fee_basis && ln.id !== 'storage') {
       ln.fee_basis.effective_from = '2027-01-15';
       ln.fee_basis.effective_through = '2027-10-14';
     }
   }
-  st3CouponLedger.lines.find(l => l.id === 'returns_processing').fee_basis.effective_from = '2027-02-01';
-  st3CouponLedger.lines.find(l => l.id === 'returns_processing').per_return_fee_usd = 3.26;
-  const st3CouponCalc = calculateEconomics(st3CouponLedger, {
+  costLine(st3CouponLedger, 'returns_processing').fee_basis.effective_from = '2027-02-01';
+  costLine(st3CouponLedger, 'returns_processing').per_return_fee_usd = 3.26;
+  const evaluateCoupon = () => calculateEconomics(st3CouponLedger, {
     requireFeeBasis: true,
     profileRevision: 59,
     evidenceIds: ['synthetic-evidence'],
   });
+  const st3CouponCalc = evaluateCoupon();
   assert.equal(st3CouponCalc.scoring_supported, true, JSON.stringify(st3CouponCalc.fee_validation?.issues));
-  assert.ok(Math.abs(st3CouponCalc.margin - esCoupon.metrics.margin) < 1e-4, 'Gate 1B and Stage 3 coupon margins match within 0.01pp');
+  assert.ok(st3CouponCalc.margin < 0.30);
+  assert.equal(costLine(st3CouponCalc, 'other_applicable').amount_usd, couponEst.components.coupon_fee.per_unit_usd);
 
-  const esMissingA4 = evaluateEarlyScreen({
-    profile_revision: 59,
-    operating_period: 'off_peak',
-    fee_context: {
-      package_ref: 'synth-pack',
-      sales: FBA_2027_DEFAULT_OFF_PEAK_WINDOW,
-      storage: FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW,
-      inbound: { from: '2027-01-15', through: '2027-02-01' },
-    },
-    saleable_unit: '1 light stand',
-    price_usd: 45.00,
-    fx_cny_per_usd: 7.2,
-    order_units: 100,
-    goods_cny_per_unit: 40,
-    domestic_freight_cny_total: 120,
-    first_order_promotion: false,
-    headhaul: { actual_weight_kg_per_unit: 0.25, rate_cny_per_kg: 12, bond_cny_per_shipment: 150, steady_state_replenishment: false },
-    refund_fraction: 0.04,
-    return_threshold: 0.05,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.30 },
-    fulfillment_usd: 4.50,
-    placement_usd: 0.40,
-    storage: { cubic_feet_per_unit: 0.1, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    collection_rate: 0.006,
-    other_applicable_usd: 0,
-  });
-  assert.equal(esMissingA4.checks.margin, 'pending', '<50kg shipment without small_shipment_surcharge_cny_per_kg stays pending');
+  // The label says over_50 in both cases. Check the amount against the same package.
+  const couponFee = costLine(st3CouponLedger, 'fulfillment');
+  couponFee.fee_basis.pkg = couponPkg;
+  couponFee.amount_usd = lookupUnifiedFulfillmentFee2027({ pkg: couponPkg, price_usd: couponEst.price_usd }).total_usd;
+  const understated = evaluateCoupon();
+  assert.equal(understated.scoring_supported, false);
+  assert.ok(understated.pending_lines.includes('fulfillment'));
+  couponFee.amount_usd = couponEst.components.fulfillment.total_usd;
+  assert.equal(evaluateCoupon().scoring_supported, true);
 
   const baseOffSc = structuredClone(synthBatch.candidates[0].economics.scenarios[0]);
-  baseOffSc.cost_ledger.lines.find(l => l.id === 'storage').fee_basis = {
+  costLine(baseOffSc.cost_ledger, 'storage').fee_basis = {
     status: 'published',
     version: 'US-FBA-2027-v1',
     marketplace: 'US',
@@ -1801,8 +1371,8 @@ test('Coupon list-price FBA tier + $5+2.5% fee parity across Gate 1A/early-scree
     average_inventory_days: 45,
     size_tier: 'large_standard',
   });
-  const offStorBasis = pairedH14.operating_periods[0].scenarios[0].cost_ledger.lines.find(l => l.id === 'storage').fee_basis;
-  const peakStorBasis = pairedH14.operating_periods[1].scenarios[0].cost_ledger.lines.find(l => l.id === 'storage').fee_basis;
+  const offStorBasis = costLine(pairedH14.operating_periods[0].scenarios[0].cost_ledger, 'storage').fee_basis;
+  const peakStorBasis = costLine(pairedH14.operating_periods[1].scenarios[0].cost_ledger, 'storage').fee_basis;
   assert.equal(offStorBasis.effective_through, '2027-06-30', 'Partial 2027-06-30 storage window is NOT fabricated upward to 2027-09-30');
   assert.equal(peakStorBasis.rate_usd_per_cuft_month, 2.40, 'Companion peak storage fee_basis rate is updated to $2.40');
 
@@ -1819,83 +1389,33 @@ test('Coupon list-price FBA tier + $5+2.5% fee parity across Gate 1A/early-scree
   assert.equal(getFba2027RateTableSnapshot({ profileRevision: 59 }).metadata.default_off_peak_window.through, '2027-10-14');
   assert.equal(Array.isArray(getFba2027RateTableSnapshot({ profileRevision: 59 }).oversize_2027_tiers), true);
 
-  const stdPkg = { length_in: 14, width_in: 10, height_in: 3, unit_weight_lb: 1.4 };
-  const netBandCand = structuredClone(synthBatch.candidates[0]);
-  const netSc = netBandCand.economics.scenarios[0];
-  const pkgIdRef = netSc.cost_ledger.fee_context.package_ref;
-  netSc.cost_ledger.packages = [{ id: pkgIdRef, ...stdPkg }];
-  netSc.cost_ledger.fee_context.sales = { from: '2027-02-01', through: '2027-10-14' };
-  netSc.cost_ledger.fee_context.storage = { from: '2027-02-01', through: '2027-09-30' };
-  netSc.cost_ledger.fee_context.inbound = { from: '2027-01-15', through: '2027-10-14' };
-  netSc.cost_ledger.list_price_usd = 54.99;
-  netSc.cost_ledger.ongoing_coupon_usd = 10.00;
-  netSc.cost_ledger.price_usd = 44.99;
-  netSc.cost_ledger.promo_basis_already_net = true;
-  const fulLineWrong = netSc.cost_ledger.lines.find(l => l.id === 'fulfillment');
-  fulLineWrong.amount_usd = 4.16;
-  fulLineWrong.fee_basis.effective_from = '2027-01-15';
-  fulLineWrong.fee_basis.effective_through = '2027-10-14';
-  const scoredWrongFul = scoreCandidate(netBandCand, r59Profile);
-  assert.equal(scoredWrongFul.qualification.counts_toward_target, false, 'Formal scoring blocks understated net-band fulfillment fee');
-
-  const missingCartonCntEv = evaluateEarlyScreen({
-    profile_revision: 59, id: 'sc-a4-nocarton', saleable_unit: '1 unit', price_usd: 45.00, fx_cny_per_usd: 7.2, pkg: stdPkg,
-    procurement: { cny_per_unit: 40, order_units: 100, first_order_promotion: false },
-    domestic_freight: { cny_per_shipment: 150, order_units: 100, first_order_promotion: false },
-    headhaul: { chargeable_kg_per_unit: 0.15, rate_cny_per_kg: 5, bond_cny_per_kg: 0, order_units: 100, weight_per_carton_kg: 5, small_shipment_surcharge_cny_per_kg: 0, small_carton_surcharge_cny_per_carton: 10 },
-    refund_fraction: 0.04, physical_return_fraction: 0.04, return_threshold: 0.081, returns_processing_usd: 0, is_apparel_or_shoes: false,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fulfillment_usd: 4.50, placement_usd: 0.40,
-    storage: { cubic_feet_per_unit: 0.2, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-    fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: { from: '2027-02-01', through: '2027-10-14' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-10-14' } },
-    collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-  }, { profileRevision: 59 });
-  assert.equal(missingCartonCntEv.ledger.margin, null, 'Missing carton_count on per-carton surcharge holds headhaul pending');
-
-  const seasCand = structuredClone(synthBatch.candidates[0]);
-  const pkgRefId = seasCand.economics.scenarios[0].cost_ledger.fee_context.package_ref;
-  const baseOffSc2 = structuredClone(seasCand.economics.scenarios[0]);
-  delete baseOffSc2.cost_ledger.packages;
-  baseOffSc2.cost_ledger.fee_context.sales = { from: '2027-02-01', through: '2027-10-14' };
-  baseOffSc2.cost_ledger.fee_context.storage = { from: '2027-02-01', through: '2027-09-30' };
-  baseOffSc2.cost_ledger.fee_context.inbound = { from: '2027-01-15', through: '2027-10-14' };
-  baseOffSc2.cost_ledger.list_price_usd = 54.99;
-  baseOffSc2.cost_ledger.ongoing_coupon_usd = 10.00;
-  baseOffSc2.cost_ledger.price_usd = 44.99;
-  baseOffSc2.cost_ledger.promo_basis_already_net = true;
-  const wrongSeasFul = baseOffSc2.cost_ledger.lines.find(l => l.id === 'fulfillment');
-  wrongSeasFul.amount_usd = 4.16;
-  wrongSeasFul.fee_basis.effective_from = '2027-01-15';
-  wrongSeasFul.fee_basis.effective_through = '2027-10-14';
-  const builtPeriods = buildPairedSeasonalOperatingPeriods({
-    saleable_unit: seasCand.economics.saleable_unit,
-    off_peak_scenarios: [baseOffSc2],
-    cubic_feet_per_unit: (14 * 10 * 3) / 1728,
-    profile_revision: 59,
-  });
-  seasCand.economics = {
-    ...builtPeriods,
-    packages: [{ id: pkgRefId, ...stdPkg }],
-  };
-  const scoredSeasWrong = scoreCandidate(seasCand, r59Profile);
-  assert.equal(scoredSeasWrong.qualification.counts_toward_target, false, 'Seasonal candidate with economics.packages rejects understated net-band coupon FBA fee');
-  assert.equal(builtPeriods.operating_periods[0].months.includes(10), false, 'Paired off_peak months remain [2..9] without falsely claiming full-October storage coverage');
-
-  const volMissingCntEv = evaluateEarlyScreen({
-    profile_revision: 59, id: 'sc-vol-nocnt', saleable_unit: '1 unit', price_usd: 45.00, fx_cny_per_usd: 7.2, pkg: stdPkg,
-    procurement: { cny_per_unit: 40, order_units: 100, first_order_promotion: false },
-    domestic_freight: { cny_per_shipment: 150, order_units: 100, first_order_promotion: false },
-    headhaul: { actual_weight_kg_per_unit: 0.5, chargeable_kg_per_unit: 0.5, carton_cm: { length_cm: 60, width_cm: 50, height_cm: 40 }, rate_cny_per_kg: 12, bond_cny_per_kg: 0, order_units: 100 },
-    refund_fraction: 0.04, physical_return_fraction: 0.04, return_threshold: 0.081, returns_processing_usd: 0, is_apparel_or_shoes: false,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    fulfillment_usd: 4.50, placement_usd: 0.40,
-    storage: { cubic_feet_per_unit: 0.2, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-    fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: { from: '2027-02-01', through: '2027-10-14' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-10-14' } },
-    collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: 'unknown', strong_date_dependency: false,
-  }, { profileRevision: 59 });
-  assert.equal(volMissingCntEv.ledger.margin, null, 'Volumetric carton_cm without carton_count holds headhaul pending instead of silently assuming 100 cartons');
+  for (const seasonal of [false, true]) {
+    const candidate = syntheticCandidate();
+    const scenario = candidate.economics.scenarios[0];
+    const ledger = scenario.cost_ledger;
+    const packages = [{ id: ledger.fee_context.package_ref, length_in: 14, width_in: 10, height_in: 3, unit_weight_lb: 1.4 }];
+    Object.assign(ledger.fee_context, offPeakContext(ledger.fee_context.package_ref));
+    Object.assign(ledger, {
+      list_price_usd: 54.99, ongoing_coupon_usd: 10, price_usd: 44.99, promo_basis_already_net: true,
+    });
+    const line = costLine(ledger, 'fulfillment');
+    line.amount_usd = 4.16;
+    line.fee_basis.effective_from = '2027-01-15';
+    line.fee_basis.effective_through = '2027-10-14';
+    if (seasonal) {
+      delete ledger.packages;
+      candidate.economics = buildPairedSeasonalOperatingPeriods({
+        saleable_unit: candidate.economics.saleable_unit, off_peak_scenarios: [scenario],
+        cubic_feet_per_unit: (14 * 10 * 3) / 1728, profile_revision: 59,
+      });
+      candidate.economics.packages = packages;
+      assert.equal(candidate.economics.operating_periods[0].months.includes(10), false);
+    } else {
+      ledger.packages = packages;
+    }
+    const scored = scoreCandidate(candidate, r59Profile);
+    assert.equal(scored.qualification.counts_toward_target, false, `Understated coupon fee, seasonal=${seasonal}`);
+  }
 });
 
 test('evergreen scenarios reject conflicting package units and forward dangerous-goods, apparel and shoe flags', () => {
@@ -1932,10 +1452,10 @@ test('evergreen scenarios reject conflicting package units and forward dangerous
   );
   const regularSc = buildCanonicalEvergreenScenario2027(baseInput);
   const dgSc = buildCanonicalEvergreenScenario2027({ ...baseInput, id: 'sc-dg-yes', is_dangerous_goods: true });
-  const regFul = regularSc.cost_ledger.lines.find(l => l.id === 'fulfillment').amount_usd;
-  const dgFul = dgSc.cost_ledger.lines.find(l => l.id === 'fulfillment').amount_usd;
-  const regSto = regularSc.cost_ledger.lines.find(l => l.id === 'storage').amount_usd;
-  const dgSto = dgSc.cost_ledger.lines.find(l => l.id === 'storage').amount_usd;
+  const regFul = costLine(regularSc.cost_ledger, 'fulfillment').amount_usd;
+  const dgFul = costLine(dgSc.cost_ledger, 'fulfillment').amount_usd;
+  const regSto = costLine(regularSc.cost_ledger, 'storage').amount_usd;
+  const dgSto = costLine(dgSc.cost_ledger, 'storage').amount_usd;
   assert.ok(dgFul > regFul, `Expected 2027 DG fulfillment (${dgFul}) > standard (${regFul})`);
   assert.ok(dgSto > regSto, `Expected 2027 DG storage (${dgSto}) > standard (${regSto})`);
   for (const [flags, expectedFulfillment] of [[{ is_apparel: true }, 5.43375], [{ is_shoes: true }, 4.83345]]) {

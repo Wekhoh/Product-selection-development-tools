@@ -5,6 +5,8 @@ import {
   parseSellerSpriteKeepaPayload,
 } from '../src/adapters/index.mjs';
 import { mergeKeepaPayloadsIntoPeerListings } from '../src/raw-ingest.mjs';
+import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
+import { prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
 
 test('keepa adapter: timestamped 1-year & 90d curves preserve ts/missing calendar days, separate price vs buybox, and distinguish observed_all_null from field_not_returned', () => {
   // Synthetic 1-year veteran curve with 1 missing calendar day (2026-02-06 missing, 2026-02-05 null on price while buybox stays 79.99)
@@ -368,6 +370,30 @@ test('a current FBA receipt corroborates the list-price tail with the same coupo
   for (const archive of [{ dataMode: 'MONTHLY' }, { dataMonth: '202611' }, { observed_at: '2026-12-03T01:00:00+08:00' }]) {
     assert.equal(merged(archive).through, '2026-11-29');
   }
+});
+
+test('market judge distinguishes quiet prices, missing prices and unknown history without losing the previous request', () => {
+  const end = '2026-12-17';
+  const peer = (asin, extra, prices) => ({
+    asin, observed_price_usd: 39.99,
+    keepa_facts: parseSellerSpriteKeepaPayload({ asin, ts: ['2026-09-19', ...extra, end],
+      series: { price: [39.99, ...prices, 39.99] } }, { as_of_date: end }),
+  });
+  const input = { form_id: 'case', buyer_task: 'Compare a gauge', observed_at: end, peers: [
+    peer('B0SYNQUIET', [], []),
+    peer('B0SYNGAP01', ['2026-09-20'], [null]),
+    peer('B0SYNGAP02', ['2026-09-20', '2026-09-21', '2026-10-01', '2026-10-03'], [null, 39.99, null, 39.99]),
+    { asin: 'B0SYNEMPTY', observed_price_usd: 39.99 },
+  ] };
+  const task = 'market-observation';
+  const prepared = prepareWorkflowTaskRequest(task, input);
+  const { peers } = JSON.parse(prepared.request.input[1].content[0].text);
+  assert.deepEqual(peers.map(p => p.price_days), [
+    { priced: 90, span: 90, max_gap: 0 }, { priced: 2, span: 90, max_gap: 88 },
+    { priced: 87, span: 90, max_gap: 2 }, undefined,
+  ]);
+  assert.ok(prepared.archivedRequests.some(build => workflowLogicalRequestId(task, prepared.input, build(prepared.input)) ===
+    'wf:market-observation:34980300261b1d190a6669770290823c473642cdb12af0f70681908a38199f5e'));
 });
 
 test('43 dated peer fact sheets retain price, coupon and unusual rating events within the wire budget', () => {

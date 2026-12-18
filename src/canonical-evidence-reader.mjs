@@ -1,8 +1,9 @@
 import { normalizeKeepaTimestampToIsoDate } from './adapters/keepa.mjs';
-import { googleTrendsInterest, googleTrendsWeekCoverage, googleTrendsWeeks } from './observations.mjs';
+import { googleTrendsInterest, googleTrendsWeekCoverage, googleTrendsWeeks, writtenReviewRows } from './observations.mjs';
 import { readFileSync } from 'node:fs';
-import { isFailedOrEmptyRawReceipt, parseMcpReceiptText, resolveReceiptFile, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
+import { isFailedOrEmptyRawReceipt, isPayloadUpstreamFailure, parseMcpReceiptText, resolveReceiptFile, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
+import { redactReviewIdentities } from './openai/stage5-return-inquiry.mjs';
 
 class EvidenceFile {
   #json;
@@ -32,6 +33,11 @@ class EvidenceFile {
 
 export function readEvidenceOriginal(path, source = path) {
   return new EvidenceFile(path).original(source);
+}
+
+export function completedReceiptLookup(db) {
+  const row = db.prepare("SELECT 1 FROM api_request_ledger WHERE payload_sha256 IN (?, ?) AND status='completed' LIMIT 1");
+  return ({ canonicalSha, rawFileSha }) => Boolean(row.get(canonicalSha, rawFileSha));
 }
 
 // One observation owns this cache. A new observation (including a corrected original)
@@ -78,14 +84,29 @@ function googleTrendsSummary(raw, source, query, channel) {
   const weeks = [...googleTrendsWeeks(googleTrendsInterest(raw))].sort(([a], [b]) => a.localeCompare(b));
   // A weekly five-year export spans 259 intervals between its 260 weekly points.
   const weekMs = 7 * 86400000;
-  if (!weeks.length) return null;
+  // An empty series can prove that a search ran, never that demand was zero.
+  const sparseResult = () => {
+    if (!query || raw.marketplace !== 'US' || !raw.gprop || !Array.isArray(raw.series?.interest)) return null;
+    const { requestedStartDate: from, requestedEndDate: to, dataStatus: status } = raw;
+    const validDate = day => /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(day)) &&
+      new Date(day).toISOString().slice(0, 10) === day;
+    if (!validDate(from) || !validDate(to)) return null;
+    const limit = new Date(to);
+    limit.setUTCFullYear(limit.getUTCFullYear() - 5);
+    if (new Date(from) > limit || !['PARTIAL', 'TRUNCATED', 'NO_DATA', 'OK', 'COMPLETE'].includes(status)) return null;
+    if ((!weeks.length && status !== 'NO_DATA' && status !== 'PARTIAL') || (status === 'NO_DATA' && weeks.length)) return null;
+    return { ...source, query, channel, data_status: status, requested_start: from, requested_end: to,
+      sparse: true, points_count: weeks.length, trend_direction_ratio: null, seasonal_peak_to_trough_ratio: null };
+  };
+  if (raw?.marketplace && raw.marketplace !== 'US') return null;
+  if (!weeks.length || ['PARTIAL', 'NO_DATA', 'TRUNCATED'].includes(raw?.dataStatus)) return sparseResult();
   const end = new Date(weeks.at(-1)[0]);
   const start = new Date(end);
   start.setUTCFullYear(start.getUTCFullYear() - 5);
   const firstDay = start.toISOString().slice(0, 10);
   const series = weeks.filter(([day]) => day > firstDay);
   const coverage = googleTrendsWeekCoverage(series.map(([day]) => day));
-  if (!coverage.multiyearCoverage || coverage.spanWeeks < 5 * 52 - 1) return null;
+  if (!coverage.multiyearCoverage || coverage.spanWeeks < 5 * 52 - 1) return sparseResult();
   const firstMonth = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() - 11, 1)).toISOString().slice(0, 7);
   const recentStart = new Date(end.getTime() - 52 * weekMs).toISOString().slice(0, 10);
   const mean = values => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
@@ -100,12 +121,32 @@ function googleTrendsSummary(raw, source, query, channel) {
   }
   const bySeason = [...seasonal.values()].map(mean);
   const trough = Math.min(...bySeason);
-  return { ...source, query, channel, points_count: series.length,
+  return { ...source, query, channel, data_status: raw.dataStatus ?? 'COMPLETE', sparse: false, points_count: series.length,
     recent_52w_mean: recent, historical_mean: historical,
     trend_direction_ratio: historical > 0 && recent !== null ? recent / historical : null,
     seasonal_peak_to_trough_ratio: trough > 0 ? Math.max(...bySeason) / trough : null,
     recent_12m_points: [...monthly].filter(([month]) => month >= firstMonth).map(([month, values]) => ({ month, value: mean(values) })),
   };
+}
+
+export function marketTrendQueries(selection) {
+  // No US bid entry is a valid outcome. Only the model's signed market search
+  // can supply a demand query here. It must never become an advertising term.
+  return selection?.entry_scope === 'zero_us_entry' ? selection.market_search_terms ?? [] : selection?.main_entries ?? [];
+}
+
+export function googleTrendsCheck(rows, entries, manifest) {
+  const verified = new Set(manifest.map(row => row.evidence_ref ?? row.receipt_sha256).filter(Boolean));
+  const key = term => String(term?.query ?? term?.keyword ?? term ?? '').trim().toLowerCase();
+  const terms = new Set(entries.map(key).filter(Boolean));
+  const results = rows.filter(row => verified.has(row.evidence_ref) && terms.has(key(row.query)));
+  for (const query of terms) {
+    const pair = ['WEB', 'SHOPPING'].map(channel => results
+      .filter(row => key(row.query) === query && row.channel === channel)
+      .sort((a, b) => b.points_count - a.points_count)[0]);
+    if (pair.every(Boolean)) return { status: pair.some(row => row.sparse) ? 'sparse' : 'complete', query, rows: pair };
+  }
+  return { status: 'missing', rows: results };
 }
 
 function collectResearchContext(originals, targetCatalogAsin, mainEntryTerms) {
@@ -115,6 +156,7 @@ function collectResearchContext(originals, targetCatalogAsin, mainEntryTerms) {
   let categoryReport24m = null;
   const googleTrends5y = [];
   const targetWrittenReviews = [];
+  const reviewPageRefs = new Set();
   const keywordMonthlyTrends = [];
   const asinMonthlySalesTrends = [];
   const keepaMonthlyByAsin = new Map();
@@ -130,18 +172,28 @@ function collectResearchContext(originals, targetCatalogAsin, mainEntryTerms) {
       .filter(Boolean),
   );
   for (const { source_id: file, canonicalSha, body: envelope, payload } of originals) {
-    if (isFailedOrEmptyRawReceipt(payload)) continue;
     const source = { source_file: file, evidence_ref: canonicalSha };
     const body = envelope?.data && !Array.isArray(envelope.data) ? envelope.data : envelope;
     if (!body || typeof body !== 'object') continue;
-    if (wantedCatalogAsin && Array.isArray(body.reviews)) {
-      for (const row of body.reviews) {
-        const child = row?.childAsin ?? row?.child_asin;
+    if (isFailedOrEmptyRawReceipt(payload)) {
+      // Only a successful, dated Google search can use NO_DATA as proof of the check.
+      if (body.dataStatus === 'NO_DATA' && !isPayloadUpstreamFailure(payload)) {
+        const summary = googleTrendsSummary(body, source, body.keyword ?? body.query, body.gprop);
+        if (summary) googleTrends5y.push(summary);
+      }
+      continue;
+    }
+    const reviews = writtenReviewRows(body);
+    if (reviews) reviewPageRefs.add(canonicalSha);
+    if (wantedCatalogAsin && reviews) {
+      for (const row of reviews) {
+        const child = row?.childAsin ?? row?.child_asin ?? row?.variant_asin;
         if (!row || String(child ?? body.asin ?? '').trim().toUpperCase() !== wantedCatalogAsin) continue;
         const stars = Number(row.star ?? row.stars ?? row.rating);
         if (!(stars >= 1 && stars <= 3) || !(row.text ?? row.content ?? row.body)) continue;
         // Copy public evidence only. Parent-normalized rows still need native SKU verification.
-        targetWrittenReviews.push({ review_id: row.reviewId ?? row.review_id ?? row.id, stars, text: row.text ?? row.content ?? row.body,
+        targetWrittenReviews.push({ review_id: row.reviewId ?? row.review_id ?? row.id, stars,
+          text: redactReviewIdentities(row.text ?? row.content ?? row.body, row),
           skus: row.skus, sku: row.sku, childAsin: child, parentAsin: row.parentAsin ?? body.parentAsin,
           variant_sku: row.variant_sku, sku_verified: row.sku_verified, helpful: row.helpful, date: row.date });
       }
@@ -311,6 +363,7 @@ function collectResearchContext(originals, targetCatalogAsin, mainEntryTerms) {
     categoryDemandHistory,
     googleTrends5y,
     targetWrittenReviews,
+    reviewPageRefs,
     categoryReport24m,
     keywordMonthlyTrends,
     asinMonthlySalesTrends,

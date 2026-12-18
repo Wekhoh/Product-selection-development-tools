@@ -67,6 +67,22 @@ test('missing main-entry exact points cannot use the remaining subset or range e
   }
 });
 
+test('a supported partial exact-bid judgment uses only observed prices and keeps the unpriced terms visible', () => {
+  const input = candidate();
+  const missing = input.bids.entries[1];
+  delete missing.sif;
+  input.bids.coverage = { representative: true, reason: '有报价的词持续贡献该用途的主要成交流量。', missing_queries: [missing.query], evidence: input.bids.evidence };
+  assert.equal(bidItem(input).score, null); // no completed supplements yet
+  missing.all_tiers_exhausted = true;
+  const result = bidItem(input);
+  assert.equal(result.reference_bid_usd, 2);
+  assert.equal(result.entries[1].combined_point, null);
+  assert.equal(result.score, 6);
+  assert.equal(result.partial_coverage.reason, input.bids.coverage.reason);
+  input.bids.coverage.representative = false;
+  assert.equal(bidItem(input).score, null);
+});
+
 test('invalid or conflicting supplied volumes and duplicate queries are not missing-volume exceptions', () => {
   for (const volume of [
     100, '100', [100],

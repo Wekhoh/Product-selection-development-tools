@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { deflateSync } from 'node:zlib';
+import { crc32, deflateSync } from 'node:zlib';
 import { scoreBatch, isUsableActivePricingScenario } from '../src/scoring.mjs';
 import { applyPeerComparabilityRulings } from '../src/peer-comparability-rulings.mjs';
 import { attachCandidateEvidenceReview } from '../src/pipeline.mjs';
@@ -15,14 +15,18 @@ import { openSelectionStore } from '../src/store.mjs';
 import { normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
 import { bindQuoteEvidence } from './helpers/selection-evidence.mjs';
 import {
+  loadR59Profile,
+  loadSyntheticBatch,
+  TINY_PNG_DATA_URI,
   makeSeasonalCandidate,
   makeStage4OrganizerTrayCandidate,
   withTempDir,
   withTempDirAsync,
 } from './helpers/test-fixtures.mjs';
 
-const profile = JSON.parse(readFileSync(new URL('../docs/design/reference-profile.r59.draft.json', import.meta.url), 'utf8'));
-const fixture = JSON.parse(readFileSync(new URL('../fixtures/synthetic-batch.json', import.meta.url), 'utf8'));
+const profile = loadR59Profile();
+const fixture = loadSyntheticBatch();
+const embeddedPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aFz8AAAAASUVORK5CYII=';
 
 test('Chinese cards distinguish complete point/range totals from supported partial points and all 21 rows', () => {
   const result = scoreBatch(fixture, profile);
@@ -95,11 +99,10 @@ test('optional presentation shapes are defensive and a missing total is not disp
 
 test('only embedded raster images with a matching file signature are rendered', () => {
   const batch = structuredClone(fixture);
-  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aFz8AAAAASUVORK5CYII=';
-  batch.candidates[0].presentation.image_data_uri = png;
+  batch.candidates[0].presentation.image_data_uri = embeddedPng;
   batch.candidates[0].presentation.image_alt = '合成测试像素，非产品图';
   const result = scoreBatch(batch, profile);
-  assert.ok(renderReport(result, batch).includes(`src="${png}"`));
+  assert.ok(renderReport(result, batch).includes(`src="${embeddedPng}"`));
   for (const invalid of ['https://example.com/photo.png', 'data:image/png;base64,PHN2Zz48L3N2Zz4=']) {
     batch.candidates[0].presentation.image_data_uri = invalid;
     assert.doesNotMatch(renderReport(result, batch), /<img\b/);
@@ -110,9 +113,9 @@ test('known exclusions and deferrals are not mislabeled as missing score evidenc
   const batch = structuredClone(fixture);
   batch.candidates = [batch.candidates[0], structuredClone(batch.candidates[0])];
   batch.candidates[0].id = 'synthetic-excluded';
-  batch.candidates[0].judgments.specific_design_rights.anchor = 0;
+  Object.assign(batch.candidates[0].judgments.specific_design_rights, { anchor: 0, proven_conflict: true });
   batch.candidates[1].id = 'synthetic-deferred';
-  batch.candidates[1].screening.strong_date_dependency.value = true;
+  batch.candidates[1].screening.lifecycle_deferred = true;
   const html = renderReport(scoreBatch(batch, profile), batch);
   const excluded = html.match(/<article\b[^>]*data-queue="excluded"[\s\S]*?<\/article>/)?.[0];
   const deferred = html.match(/<article\b[^>]*data-queue="deferred"[\s\S]*?<\/article>/)?.[0];
@@ -166,11 +169,11 @@ test('unsupported economic records never display a margin pass, including stale 
 
 test('r58 curatorial studio gallery embeds offline WOFF2 fonts, Polar Rose SVG, hero plinth crops, and CSS lightbox without script or path leaks', () => {
   const batch = structuredClone(fixture);
-  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aFz8AAAAASUVORK5CYII=';
-  batch.candidates[0].presentation.hero_image_data_uri = png;
+  batch.candidates[0].presentation.hero_image_data_uri = embeddedPng;
   batch.candidates[0].presentation.short_title = '合成测试短标题';
+  batch.candidates[0].presentation.next_checks = ['排产复核—请确认：周五能否出货'];
   batch.candidates[0].presentation.subtitle_en = 'Synthetic Machined Block Pair';
-  batch.candidates[0].presentation.contact_sheet_data_uri = png;
+  batch.candidates[0].presentation.contact_sheet_data_uri = embeddedPng;
   batch.candidates[0].presentation.procurement = [
     { label: 'NestedHeroProbe', value: { hero_image_data_uri: 'file:///Users/LeakHeroProbe/secret.png' } },
   ];
@@ -187,6 +190,7 @@ test('r58 curatorial studio gallery embeds offline WOFF2 fonts, Polar Rose SVG, 
   assert.equal((html.match(/data-group-id=/g) ?? []).length, 24);
   assert.equal((html.match(/data-item-id=/g) ?? []).length, 63);
   assert.match(html, /合成测试短标题/);
+  assert.ok(html.includes('<td class="matrix-check">排产复核 · 请确认：周五能否出货</td>'));
   assert.match(html, /Synthetic Machined Block Pair/);
   assert.match(html, /id="candidate-1-sheet-zoom" class="css-lightbox"/);
   assert.equal(html.includes('LeakHeroProbe'), false, 'nested hero_image_data_uri path must be redacted');
@@ -198,316 +202,200 @@ test('r58 curatorial studio gallery embeds offline WOFF2 fonts, Polar Rose SVG, 
   assert.doesNotMatch(renderReport(scoreBatch(badBatch, profile), badBatch), /<img\b/);
 });
 
-test('presentation.summary, presentation.risks, presentation.next_checks, and related presentation free-text scrub raw emails in rendered HTML', () => {
-  const batch = structuredClone(fixture);
-  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aFz8AAAAASUVORK5CYII=';
-  batch.presentation.title = '批次标题 contact.batch@vendor.org';
-  batch.presentation.summary = '批次摘要 owner.batch@example.net';
-  batch.presentation.discovery = [{ label: '线索发现', detail: '来自 disc@example.org', source: 'src@example.org' }];
-  batch.presentation.timings = [{ label: '耗时阶段', seconds: 12, note: '执行人 timing@example.org' }];
-  batch.presentation.limitations = ['边界限制 lim@example.org'];
-  batch.packaging_redesign_shortlist = [
-    {
-      form_id: 'pkg-rescue-probe',
-      label: '改包装候选 pkg.label@vendor.cn',
-      eligible: true,
-      price_usd: 35,
-      overshoot_mm: 4,
-      original_margin: 0.27,
-      redesigned_margin: 0.33,
-      offending_side: 'longest',
-      summary_zh: '压缩包装说明 pkg.note@vendor.cn',
-    },
-  ];
-  batch.candidates[0].label = '候选产品 label@vendor.cn';
-  batch.candidates[0].form = '可售规格 form@vendor.cn';
-  batch.candidates[0].presentation.summary = '候选摘要 test.user@supplier.cn 请核对';
-  batch.candidates[0].presentation.subtitle_en = 'Subtitle sub@vendor.cn';
-  batch.candidates[0].presentation.one_time_lab_fee_note = '一次性实验室检测费 lab.fee@vendor.cn（不摊进单件）';
-  batch.candidates[0].presentation.concept_images = [
-    {
-      data_uri: png,
-      title: '概念图标题 concept.title@vendor.cn',
-      caption: '概念图说明 concept.caption@vendor.cn',
-      alt: '概念图替代文本 concept.alt@vendor.cn',
-    },
-  ];
-  batch.candidates[0].presentation.risks = [
-    '风险一：联系 leaked@domain.com 核对报价',
-    { label: '结构风险', value: 'objval@domain.com', note: '附注 objnote@domain.com', source: 'objsrc@domain.com' },
-  ];
-  batch.candidates[0].presentation.next_checks = [
-    '下一步：向 next.check@factory.cn 要包材尺寸',
-    { problem: '待查项目 prob@factory.cn', next_step: '跟进 step@factory.cn' },
-  ];
-  batch.candidates[0].presentation.blockers = [
-    { problem: '阻断问题 blk@factory.cn（通过旺旺核对）', next_step: '处置 blkstep@factory.cn' },
-  ];
-  batch.candidates[0].presentation.procurement = [
-    { label: '采购联系 proc@factory.cn', value: 'val@factory.cn', note: 'note@factory.cn', source: 'src2@factory.cn' },
-  ];
-
-  const scored = scoreBatch(batch, profile);
-  scored.candidates[0].diagnostics.operational_disclosures = [
-    { id: 'ops_probe', label: '核查项 ops.label@vendor.cn', status: 'needs_check', note: '排雷备注 ops.note@vendor.cn' },
-  ];
-  const html = renderReport(scored, batch);
-  for (const rawEmail of [
-    'contact.batch@vendor.org',
-    'owner.batch@example.net',
-    'disc@example.org',
-    'src@example.org',
-    'timing@example.org',
-    'lim@example.org',
-    'pkg.label@vendor.cn',
-    'pkg.note@vendor.cn',
-    'label@vendor.cn',
-    'form@vendor.cn',
-    'test.user@supplier.cn',
-    'sub@vendor.cn',
-    'lab.fee@vendor.cn',
-    'concept.title@vendor.cn',
-    'concept.caption@vendor.cn',
-    'concept.alt@vendor.cn',
-    'leaked@domain.com',
-    'objval@domain.com',
-    'objnote@domain.com',
-    'objsrc@domain.com',
-    'next.check@factory.cn',
-    'prob@factory.cn',
-    'step@factory.cn',
-    'blk@factory.cn',
-    'blkstep@factory.cn',
-    'proc@factory.cn',
-    'val@factory.cn',
-    'note@factory.cn',
-    'src2@factory.cn',
-    'ops.label@vendor.cn',
-    'ops.note@vendor.cn',
-  ]) {
-    assert.equal(html.includes(rawEmail), false, `raw email ${rawEmail} must not leak into rendered HTML`);
+test('shareable report text masks contacts and user paths while keeping business details and public URLs', () => {
+  const batch = structuredClone({ ...fixture, candidates: [fixture.candidates[0]] });
+  const [candidate] = batch.candidates;
+  const safe = '[REDACTED_EMAIL] [REDACTED_PHONE] ~/quote.txt';
+  // Give each output a business label. Deleting the whole text must also fail.
+  const visible = [];
+  function withContact(label, since = 58) {
+    visible.push({ label, since });
+    return `${label} test.user@supplier.cn 415-555-0199 C:/Users/LocalProbe/quote.txt`;
   }
-  assert.match(html, /\[REDACTED_EMAIL\]/);
-  const matrixRow = html.match(/<th scope="row"><a class="row-jump" href="#candidate-1">[\s\S]*?<\/a><\/th>/)?.[0] ?? '';
-  assert.match(matrixRow, /候选产品 \[REDACTED_EMAIL\]/);
-  const reelSection = html.match(/<section class="exhibition-reel"[\s\S]*?<\/section>/)?.[0] ?? '';
-  assert.match(reelSection, /候选产品 \[REDACTED_EMAIL\]/);
-  const cardHeading = html.match(/<article class="candidate" id="candidate-1"[\s\S]*?<h2>([\s\S]*?)<\/h2>/)?.[1] ?? '';
-  assert.match(cardHeading, /候选产品 \[REDACTED_EMAIL\]/);
-  assert.match(html, /<p class="spec-copy">可售规格 \[REDACTED_EMAIL\]<\/p>/);
-  assert.match(html, /一次性实验室检测费 \[REDACTED_EMAIL\]/);
-  assert.match(html, /概念图标题 \[REDACTED_EMAIL\]/);
-  assert.match(html, /概念图说明 \[REDACTED_EMAIL\]/);
-  assert.match(html, /alt="概念图替代文本 \[REDACTED_EMAIL\]"/);
-  assert.match(html, /核查项 \[REDACTED_EMAIL\]/);
-  assert.match(html, /排雷备注 \[REDACTED_EMAIL\]/);
-  assert.match(html, /改包装候选 \[REDACTED_EMAIL\]/);
-  assert.match(html, /压缩包装说明 \[REDACTED_EMAIL\]/);
-  assert.match(html, /阻断问题 \[REDACTED_EMAIL\]（通过1688 问厂核对）/);
-  assert.doesNotMatch(html, /旺旺/);
-});
 
-test('all remaining HTML free-text render paths scrub raw emails/paths while preserving https:// URLs with /Users/ segments', () => {
-  const batch = structuredClone(fixture);
-  batch.candidates = [structuredClone(batch.candidates[0])];
-  batch.candidates[0].evidence[0].source = '来源 bib-link@probe.cn';
-  Object.assign(batch.candidates[0].metrics.purchase_demand_scale, {
-    value: null,
-    value_range: [100, 500],
-    coherent: true,
-    range_basis: '区间依据 range-basis@probe.cn',
-    niche: '市场 niche-range@probe.cn',
-    period: '窗口 period-range@probe.cn',
+  Object.assign(batch.presentation, {
+    title: withContact('批次标题'),
+    summary: withContact('批次摘要'),
+    discovery: [{ label: '线索发现', detail: withContact('发现说明'), source: withContact('线索来源') }],
+    timings: [{ label: '耗时阶段', seconds: 12, note: withContact('执行人') }],
+    limitations: [withContact('边界限制')],
   });
-  Object.assign(batch.candidates[0].metrics.low_return_preference, {
-    niche: '市场 niche-val@probe.cn',
-    category: '类目 cat-val@probe.cn',
-    period: '窗口 period-val@probe.cn',
-  });
-  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aFz8AAAAASUVORK5CYII=';
-  batch.candidates[0].presentation.image_data_uri = png;
-  batch.candidates[0].presentation.summary = '公开文档 https://example.com/Users/keepme 与 https://example.com/home/keepme 本地 /Users/alice_secret/doc.txt 共享 \\\\fileserver\\Users\\bob_secret\\quote.txt';
-  batch.candidates[0].discovery = {
-    label: '发现路径',
-    description: '来源说明',
-    leads: [],
-    store_leads: [
+  batch.packaging_redesign_shortlist = [{
+    form_id: 'pkg-rescue-probe', eligible: true, price_usd: 35, overshoot_mm: 4,
+    original_margin: 0.27, redesigned_margin: 0.33,
+    offending_side: 'longest',
+    label: withContact('改包装候选'), summary_zh: withContact('压缩包装说明'),
+  }];
+  const publicDoc = 'https://example.com/Users/keepme';
+  candidate.label = withContact('候选产品');
+  candidate.form = withContact('可售规格');
+  Object.assign(candidate.presentation, {
+    summary: withContact('候选摘要') + ' 请核对公开文档 ' + publicDoc + ' 与 https://example.com/home/keepme' +
+      ' 本地 /Users/alice_secret/doc.txt 共享 \\\\fileserver\\Users\\bob_secret\\quote.txt',
+    subtitle_en: withContact('Subtitle'),
+    image_data_uri: embeddedPng,
+    one_time_lab_fee_note: withContact('一次性实验室检测费', 59) + '（不摊进单件）',
+    concept_images: [{
+      data_uri: embeddedPng,
+      title: withContact('概念图标题'),
+      caption: withContact('概念图说明'),
+      alt: withContact('概念图替代文本'),
+    }],
+    risks: [
+      '风险一：' + withContact('联系') + ' 核对报价',
       {
-        lead_id: 'ld-url-keep',
-        phrase_or_title: '保真链接测试',
-        source_channel: 'reddit',
-        source_ref: 'https://example.com/Users/keepme',
-        observed_at: '2026-11-26',
-        disposition: 'product',
+        label: '结构风险',
+        value: withContact('风险说明'),
+        note: withContact('风险附注'),
+        source: withContact('风险来源'),
       },
     ],
+    next_checks: [
+      '下一步：向 next.check@factory.cn 要包材尺寸',
+      '补查：' + withContact('确认套装'),
+      { problem: withContact('待查项目'), next_step: withContact('跟进') },
+    ],
+    blockers: [{ problem: withContact('阻断问题') + '（通过旺旺核对）', next_step: withContact('处置') }],
+    procurement: [{
+      label: withContact('采购联系'),
+      value: withContact('采购报价'),
+      note: withContact('采购附注'),
+      source: withContact('采购来源'),
+    }],
+  });
+  candidate.evidence[0].source = withContact('来源');
+  Object.assign(candidate.metrics.purchase_demand_scale, {
+    value: null, value_range: [100, 500], coherent: true,
+    range_basis: withContact('区间依据'),
+    niche: withContact('需求市场'),
+    period: withContact('需求窗口'),
+  });
+  Object.assign(candidate.metrics.low_return_preference, {
+    niche: withContact('退货市场'),
+    category: withContact('退货类目'),
+    period: withContact('退货窗口'),
+  });
+  candidate.discovery = {
+    label: '发现路径', description: '来源说明', leads: [],
+    store_leads: [{
+      lead_id: 'ld-url-keep', phrase_or_title: '保真链接测试', source_channel: 'reddit',
+      source_ref: publicDoc, observed_at: '2026-11-26', disposition: 'product',
+    }],
   };
-  batch.candidates[0].sp_api_calibration = {
-    asin: 'B0SPAPI01',
-    stale_dimension_alert: true,
-    stale_dimension_note: '尺寸陈旧 spapi-stale@probe.cn',
-    restrictions: { status: '限售 spapi-rest@probe.cn' },
+  candidate.sp_api_calibration = {
+    asin: 'B0SPAPI01', stale_dimension_alert: true, stale_dimension_note: withContact('尺寸陈旧'),
+    restrictions: { status: withContact('限售') },
   };
-  batch.candidates[0].peer_package_calibration = {
-    valid: true,
-    peer_count: 3,
+  // Kept as leak probes. The current report does not display these two notes.
+  candidate.peer_package_calibration = {
+    valid: true, peer_count: 3,
     median_pkg: { length_in: 10, width_in: 6, height_in: 4, unit_weight_lb: 1.2 },
-    supplier_borderline_alert: true,
-    sample_warning_tag: '压线 warn-tag@probe.cn',
+    supplier_borderline_alert: true, sample_warning_tag: '压线 warn-tag@probe.cn',
     supplier_borderline_note: '压线注 peer-note@probe.cn',
   };
-  batch.candidates[0].review_notes = [
-    '复核字符串 revnote-str@probe.cn',
-    { kind: 'CALIBRATION_NOTE', reviewer: 'Alice Reviewer', note: '复核对象 revnote-obj@probe.cn' },
+  candidate.review_notes = [
+    withContact('复核字符串'),
+    { kind: 'CALIBRATION_NOTE', reviewer: 'Alice Reviewer', note: withContact('复核对象') },
   ];
 
   const scored = scoreBatch(batch, profile);
-  const demandItem = scored.candidates[0].items.find(i => i.id === 'purchase_demand_scale');
-  demandItem.reason = '分项说明 item-reason@probe.cn（旺旺核对）';
-
-  const bidItem = scored.candidates[0].items.find(i => i.id === 'relevant_purchase_entry_bid');
-  bidItem.unbid_after_all_tiers = true;
-  bidItem.deduction_note = '扣分说明 bid-deduct@probe.cn';
-  bidItem.long_tail_opportunistic_terms = [{ query: 'longtail-q@probe.cn', volume: 120 }];
-  bidItem.entries[0].query = 'entry-q@probe.cn';
-  bidItem.entries[0].combined_point = 1.15;
-  bidItem.entries[0].low_exposure_baseline = true;
-  bidItem.entries[0].low_exposure_note = '低曝光 lowexp@probe.cn';
-  bidItem.entries.push({
-    query: 'entry2-q@probe.cn',
-    volume: 200,
-    source_label: 'sif_only',
-    combined_point: null,
+  const [card] = scored.candidates;
+  const item = id => card.items.find(row => row.id === id);
+  card.diagnostics.operational_disclosures = [{
+    id: 'ops_probe', status: 'needs_check', label: withContact('核查项'), note: withContact('排雷备注'),
+  }];
+  item('purchase_demand_scale').reason = withContact('分项说明') + '（旺旺核对）';
+  const bid = item('relevant_purchase_entry_bid');
+  bid.unbid_after_all_tiers = true;
+  bid.deduction_note = withContact('扣分说明');
+  bid.long_tail_opportunistic_terms = [{ query: withContact('长尾词'), volume: 120 }];
+  Object.assign(bid.entries[0], {
+    query: withContact('主购买词'), combined_point: 1.15,
+    low_exposure_baseline: true, low_exposure_note: withContact('低曝光'),
+  });
+  bid.entries.push({
+    query: withContact('备用词'), volume: 200, source_label: 'sif_only', combined_point: null,
     sources: {
       sellersprite: { point: null },
-      sif: {
-        point: null,
-        reason: 'SIF缺值 reading-reason@probe.cn',
-        strategy_fallback_note: '策略回退 strat-fb@probe.cn',
-      },
+      sif: { point: null, reason: withContact('SIF缺值'), strategy_fallback_note: withContact('策略回退') },
     },
   });
+  Object.assign(item('low_rating_sales_performance'), {
+    absence_note: withContact('无新品'),
+    rolling_source_disclosure: withContact('滚动披露', 59),
+    stratified_disclosure: withContact('新品分层披露'),
+    stratified_note: withContact('分层附注'),
+  });
+  const nc = card.diagnostics.newcomers;
+  Object.assign(nc, {
+    no_qualifying_examples: true, absence_note: withContact('无样板'), lone_newcomer_alert: true,
+    lone_newcomer_note: withContact('孤例预警'),
+    stratification: {
+      applied: true,
+      disclosure: withContact('样本分层披露'),
+      active_pool_size: 8, sampled_count: 5, unsampled_count: 3,
+      stratified_bounds: [1, 3], strata: [],
+      natural_stratified_note: withContact('自然分层注'),
+    },
+  });
+  const [example] = nc.examples;
+  Object.assign(example.natural, {
+    score: null, reason: withContact('自然缺因'), coverage_exposure_mismatch: true,
+    coverage_exposure_diagnosis: '自然诊断 nc-natdiag@probe.cn',
+  });
+  const member = nc.members.find(m => m.family_id === example.family_id && m.asin === example.asin);
+  member.reason = withContact('纳入理由');
+  member.review_origin_breakdown = { display_zh: withContact('评论构成', 59) };
+  nc.members.push({
+    family_id: 'fam-excl-probe', asin: 'B0EXCLPROBE',
+    effective_status: 'excluded', reason: withContact('排除理由'),
+  });
 
-  const q31Item = scored.candidates[0].items.find(i => i.id === 'low_rating_sales_performance');
-  q31Item.absence_note = '无新品 q31-abs@probe.cn';
-  q31Item.rolling_source_disclosure = '滚动披露 q31-roll@probe.cn';
-  q31Item.stratified_disclosure = '分层披露 q31-strat@probe.cn';
-  q31Item.stratified_note = '分层附注 q31-stratnote@probe.cn';
+  const seasonalId = 'seasonal-probe-1';
+  const seasonal = { ...structuredClone(candidate), id: seasonalId };
+  seasonal.presentation.next_checks[0] = '请供应商确认包装尺寸和重量，报价含不含配件 415-555-0199';
+  batch.candidates.push(seasonal);
+  scored.candidates.push({
+    ...structuredClone(card), candidate_id: seasonalId, label: '分季探测款', queue: 'seasonal_review',
+    operating_periods: [{
+      id: 'off_peak', label: '淡季 2–9 月', months: [2, 3, 4, 5, 6, 7, 8, 9], queue: 'comparable',
+      unpublished_peak_note: withContact('旺季待定', 59),
+      diagnostics: { economics: { scenarios: [] } },
+      items: [], screening: { conditions: [] },
+      supported_range: [50, 60], covered_weight: 80, total_range: [50, 60],
+    }],
+  });
 
-  const nc = scored.candidates[0].diagnostics.newcomers;
-  nc.no_qualifying_examples = true;
-  nc.absence_note = '无样板 nc-abs@probe.cn';
-  nc.lone_newcomer_alert = true;
-  nc.lone_newcomer_note = '孤例预警 q31-lone@probe.cn';
-  nc.stratification = {
-    applied: true,
-    disclosure: '分层披露 nc-strat@probe.cn',
-    active_pool_size: 8,
-    sampled_count: 5,
-    unsampled_count: 3,
-    stratified_bounds: [1, 3],
-    natural_stratified_note: '自然分层注 nc-stratnote@probe.cn',
-    strata: [],
-  };
-  if (nc.examples?.[0]) {
-    nc.examples[0].natural.score = null;
-    nc.examples[0].natural.reason = '自然缺因 nc-natreason@probe.cn';
-    nc.examples[0].natural.coverage_exposure_mismatch = true;
-    nc.examples[0].natural.coverage_exposure_diagnosis = '自然诊断 nc-natdiag@probe.cn';
-    const matchingMember = nc.members.find(m => m.family_id === nc.examples[0].family_id && m.asin === nc.examples[0].asin);
-    if (matchingMember) {
-      matchingMember.reason = '纳入理由 nc-rawreason@probe.cn';
-      matchingMember.review_origin_breakdown = { display_zh: '评论构成 nc-revorigin@probe.cn' };
+  for (const revision of [59, 58]) {
+    scored.profile_revision = revision;
+    for (const row of scored.candidates) row.profile_revision = revision;
+    const html = renderReport(scored, batch);
+    const leaked = html.match(/@[\w.-]+\.[a-z]{2,}|415-555-0199|LocalProbe|alice_secret|bob_secret|Alice Reviewer|旺旺/i);
+    assert.equal(leaked?.[0], undefined, `r${revision} privacy or channel text`);
+    for (const { label, since } of visible) {
+      if (revision >= since) assert.ok(html.includes(label + ' ' + safe), `r${revision}: ${label}`);
+    }
+    assert.ok(html.includes(publicDoc));
+    assert.ok(html.includes('https://example.com/home/keepme'));
+    assert.ok(html.includes(embeddedPng));
+    assert.ok(html.includes('<strong>下一步：</strong>向 [REDACTED_EMAIL] 要包材尺寸'));
+    const checks = [...html.matchAll(/<td class="matrix-check">([^<]*)<\/td>/g)].map(match => match[1]);
+    assert.ok(checks.includes('下一步：向 [REDACTED_EMAIL] 要包材尺寸'));
+    assert.ok(checks.includes('请供应商确认包装尺寸和重量，报价含不含配件…'));
+    assert.ok(html.includes('<strong>风险一：</strong>联系 ' + safe + ' 核对报价'));
+    assert.ok(html.includes('阻断问题 ' + safe + '（通过1688 问厂核对）'));
+    assert.ok(html.includes('依据：<a href="#candidate-1-e0">来源 ' + safe + ' [1]</a>'));
+    assert.ok(html.includes('<p class="spec-copy">可售规格 ' + safe + '</p>'));
+    assert.ok(html.includes('alt="概念图替代文本 ' + safe + '"'));
+    for (const region of [
+      /<th scope="row"><a class="row-jump" href="#candidate-1">[\s\S]*?<\/a><\/th>/,
+      /<section class="exhibition-reel"[\s\S]*?<\/section>/,
+      /<article class="candidate" id="candidate-1"[\s\S]*?<h2>([\s\S]*?)<\/h2>/,
+    ]) {
+      const match = html.match(region);
+      assert.ok((match?.[1] ?? match?.[0])?.includes('候选产品 ' + safe), String(region));
     }
   }
-  nc.members.push({
-    family_id: 'fam-excl-probe',
-    asin: 'B0EXCLPROBE',
-    effective_status: 'excluded',
-    reason: '排除理由 nc-memreason@probe.cn',
-  });
-
-  const seasonalCand = structuredClone(scored.candidates[0]);
-  seasonalCand.candidate_id = 'seasonal-probe-1';
-  seasonalCand.label = '分季探测款';
-  seasonalCand.queue = 'seasonal_review';
-  seasonalCand.operating_periods = [
-    {
-      id: 'off_peak',
-      label: '淡季 2–9 月',
-      months: [2, 3, 4, 5, 6, 7, 8, 9],
-      queue: 'comparable',
-      unpublished_peak_note: '旺季待定 unpub-peak@probe.cn',
-      diagnostics: { economics: { scenarios: [] } },
-      items: [],
-      screening: { conditions: [] },
-      supported_range: [50, 60],
-      covered_weight: 80,
-      total_range: [50, 60],
-    },
-  ];
-  scored.candidates.push(seasonalCand);
-  const seasonalOrig = structuredClone(batch.candidates[0]);
-  seasonalOrig.id = 'seasonal-probe-1';
-  batch.candidates.push(seasonalOrig);
-
-  const html59 = renderReport(scored, batch);
-  const scored58 = structuredClone(scored);
-  scored58.profile_revision = 58;
-  scored58.candidates.forEach(c => { c.profile_revision = 58; });
-  const html58 = renderReport(scored58, batch);
-
-  const leakedProbes = [
-    'bib-link@probe.cn',
-    'range-basis@probe.cn',
-    'niche-range@probe.cn',
-    'period-range@probe.cn',
-    'niche-val@probe.cn',
-    'cat-val@probe.cn',
-    'period-val@probe.cn',
-    'spapi-stale@probe.cn',
-    'spapi-rest@probe.cn',
-    'warn-tag@probe.cn',
-    'peer-note@probe.cn',
-    'revnote-str@probe.cn',
-    'revnote-obj@probe.cn',
-    'item-reason@probe.cn',
-    'bid-deduct@probe.cn',
-    'longtail-q@probe.cn',
-    'entry-q@probe.cn',
-    'lowexp@probe.cn',
-    'reading-reason@probe.cn',
-    'strat-fb@probe.cn',
-    'q31-abs@probe.cn',
-    'q31-roll@probe.cn',
-    'q31-strat@probe.cn',
-    'q31-stratnote@probe.cn',
-    'q31-lone@probe.cn',
-    'nc-abs@probe.cn',
-    'nc-strat@probe.cn',
-    'nc-stratnote@probe.cn',
-    'nc-natreason@probe.cn',
-    'nc-natdiag@probe.cn',
-    'nc-rawreason@probe.cn',
-    'nc-revorigin@probe.cn',
-    'nc-memreason@probe.cn',
-    'unpub-peak@probe.cn',
-    'alice_secret',
-    'bob_secret',
-  ];
-  for (const token of leakedProbes) {
-    assert.equal(html59.includes(token), false, `token ${token} must not leak into r59 HTML`);
-  }
-  assert.equal(html58.includes('revnote-str@probe.cn'), false, 'r58 review_notes string must be scrubbed');
-  assert.equal(html58.includes('revnote-obj@probe.cn'), false, 'r58 review_notes object must be scrubbed');
-  assert.equal(html58.includes('Alice Reviewer'), false, 'r58 review_notes reviewer PII must be redacted');
-  assert.doesNotMatch(html59, /旺旺/);
-  assert.match(html59, /1688 问厂核对/);
-  assert.ok(html59.includes('https://example.com/Users/keepme'), 'https:// URL with /Users/ segment must be preserved');
-  assert.ok(html59.includes('https://example.com/home/keepme'), 'https:// URL with /home/ segment must be preserved');
-  assert.ok(html59.includes(png), 'data:image/png;base64 URI must be preserved untouched');
-  assert.match(html59, /依据：<a href="#candidate-1-e0">来源 \[REDACTED_EMAIL\] \[1\]<\/a>/);
-  assert.match(html59, /旺季待定 \[REDACTED_EMAIL\]/);
 });
 
 // --- Migrated from test/revision58.test.mjs (B13 pass tone, banner sync, CSS t6, price hiding, path/UNC/apostrophe redaction) ---
@@ -529,6 +417,7 @@ test('B13 & Report Notes: exact 30% HTML pass tone, banner count sync with quali
   sc.cost_ledger.collection_rate = 0;
   lines.find(l => l.id === 'collection').amount_usd = 0;
   lines.find(l => l.id === 'headhaul').amount_usd = 1.0;
+  sc.cost_ledger.cost_basis = 'landed_domestic_explicit';
   lines.find(l => l.id === 'domestic_freight').amount_usd = 0.5;
   lines.find(l => l.id === 'procurement').amount_usd = 9.4945;
   exact30Cand.economics.scenarios = [sc];
@@ -595,23 +484,41 @@ test('B13 & Report Notes: exact 30% HTML pass tone, banner count sync with quali
   assert.match(mpHtml, /\.card-tabs:has\(input\[id\$="-t6"\]:checked\) \.tab-p6/);
 });
 
-test('r59 Codex Rounds 2–6 report hiding and Windows/UNC/apostrophe/query-param path redaction', () => {
+function fixtureCardHtml(...candidates) {
+  const batch = structuredClone({ ...fixture, candidates });
+  return renderReport(scoreBatch(batch, profile), batch);
+}
+
+test('unanchored, sensitivity-only and unsupported scenarios cannot supply the headline price', () => {
+  for (const { id, anchored, sensitivity, missingFee } of [
+    { id: 'f3-high-hidden' },
+    { id: 'r3-sens-high', sensitivity: true },
+    { anchored: true, sensitivity: true },
+    { anchored: true, missingFee: true },
+    { anchored: true, sensitivity: 'true' },
+  ]) {
+    const candidate = structuredClone(fixture.candidates[0]);
+    if (id) candidate.id = id;
+    const reference = candidate.screening.reference_price_usd;
+    reference.value = 29.99;
+    const scenario = candidate.economics.scenarios[0];
+    const ledger = scenario.cost_ledger;
+    ledger.price_usd = 59.99;
+    ledger.lines.find(line => line.id === 'procurement').amount_usd = 12;
+    if (sensitivity) ledger.sensitivity_only = sensitivity;
+    if (anchored) scenario.price_anchor = { ...reference, value: 59.99 };
+    if (missingFee) ledger.lines.find(line => line.id === 'fulfillment').fee_basis = { status: 'unavailable' };
+
+    const body = fixtureCardHtml(candidate).split('<body>')[1];
+    assert.doesNotMatch(body, /<dt>美站参照价<\/dt><dd>US\$ 59\.99/);
+    assert.doesNotMatch(body, /ink-pass[^>]*>(?:<strong>)?55\.35%/);
+    if (!anchored) assert.match(body, /<dt>美站参照价<\/dt><dd>US\$ 29\.99/);
+    if (anchored && sensitivity === true) assert.doesNotMatch(body, /alloc-strip/);
+  }
+});
+
+test('Windows, UNC and quoted paths are scrubbed from cards while public URLs survive', () => {
   const fresh = () => structuredClone(fixture.candidates[0]);
-  const single = c => ({ ...structuredClone(fixture), candidates: [c] });
-  const score = c => scoreBatch(single(c), profile);
-  const bodyHtml = c => renderReport(score(c), single(c)).split('<body>')[1];
-
-  // Round-2 Finding 3: unanchored $59.99 NOT displayed as green 55.35% or 美站参照价
-  const f3High = fresh();
-  f3High.id = 'f3-high-hidden';
-  f3High.screening.reference_price_usd.value = 29.99;
-  f3High.economics.scenarios[0].cost_ledger.price_usd = 59.99;
-  f3High.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = 12;
-  const f3HtmlBody = bodyHtml(f3High);
-  assert.doesNotMatch(f3HtmlBody, /<dt>美站参照价<\/dt><dd>US\$ 59\.99/);
-  assert.match(f3HtmlBody, /<dt>美站参照价<\/dt><dd>US\$ 29\.99/);
-  assert.doesNotMatch(f3HtmlBody, /hero-stat-val ink-pass">55\.35%/);
-
   // Round-2 Finding 7: spaced username & primary scenario label path redacted
   const f7Cand = fresh();
   f7Cand.id = 'f7-path-redact';
@@ -624,21 +531,7 @@ test('r59 Codex Rounds 2–6 report hiding and Windows/UNC/apostrophe/query-para
     { id: f7Cand.economics.scenarios[0].id, status: 'active' },
     { id: 'c-space', status: 'cancelled', reason: 'Per C:/Users/Audit SurnameProof/quote.txt', evidence: ['synthetic-evidence'] },
   ];
-  const f7Html = renderReport(score(f7Cand), single(f7Cand));
-  assert.equal(f7Html.includes('SurnameProof'), false);
-  assert.equal(f7Html.includes('AUDIT_NAME'), false);
-
-  // Round-3 R3-3 & R3-8
-  const sensHigh = fresh();
-  sensHigh.id = 'r3-sens-high';
-  sensHigh.screening.reference_price_usd.value = 29.99;
-  sensHigh.economics.scenarios[0].cost_ledger.price_usd = 59.99;
-  sensHigh.economics.scenarios[0].cost_ledger.sensitivity_only = true;
-  sensHigh.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = 12;
-  const sensHtmlBody = bodyHtml(sensHigh);
-  assert.doesNotMatch(sensHtmlBody, /<dt>美站参照价<\/dt><dd>US\$ 59\.99/);
-  assert.match(sensHtmlBody, /<dt>美站参照价<\/dt><dd>US\$ 29\.99/);
-  assert.doesNotMatch(sensHtmlBody, /ink-pass[^>]*>(?:<strong>)?55\.35%/);
+  assert.doesNotMatch(fixtureCardHtml(f7Cand), /SurnameProof|AUDIT_NAME/);
 
   const r3Path = fresh();
   r3Path.id = 'r3-path-apos-unc';
@@ -650,27 +543,7 @@ test('r59 Codex Rounds 2–6 report hiding and Windows/UNC/apostrophe/query-para
     { id: r3Path.economics.scenarios[0].id, status: 'active' },
     { id: 'c-apos', status: 'cancelled', reason: "Per \\\\?\\UNC\\fileserver\\share\\Users\\Audit O'ApostropheProof\\quote.txt", evidence: ['synthetic-evidence'] },
   ];
-  const r3PathHtml = renderReport(score(r3Path), single(r3Path));
-  assert.equal(r3PathHtml.includes('ApostropheProof'), false);
-  assert.equal(r3PathHtml.includes('fileserver'), false);
-  assert.equal(r3PathHtml.includes('<script>x</script>'), false);
-
-  // Round-4 R4-04 & R4-11
-  const c4 = fresh();
-  c4.screening.reference_price_usd.value = 29.99;
-  const s4 = c4.economics.scenarios[0];
-  Object.assign(s4.cost_ledger, { price_usd: 59.99, sensitivity_only: true });
-  s4.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = 12;
-  s4.price_anchor = { ...c4.screening.reference_price_usd, value: 59.99 };
-  const html4 = bodyHtml(c4);
-  assert.doesNotMatch(html4, /<dt>美站参照价<\/dt><dd>US\$ 59\.99/);
-  assert.doesNotMatch(html4, /ink-pass[^>]*>(?:<strong>)?55\.35%/);
-  assert.doesNotMatch(html4, /alloc-strip/);
-
-  const c4p = structuredClone(c4);
-  delete c4p.economics.scenarios[0].cost_ledger.sensitivity_only;
-  c4p.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'fulfillment').fee_basis = { status: 'unavailable' };
-  assert.doesNotMatch(bodyHtml(c4p), /<dt>美站参照价<\/dt><dd>US\$ 59\.99/);
+  assert.doesNotMatch(fixtureCardHtml(r3Path), /ApostropheProof|fileserver|<script>x<\/script>/);
 
   const c11 = fresh();
   c11.presentation.summary = "Summary C:/Users/Audit O'ApostropheProof/quote.txt and https://example.com/home/keepme";
@@ -681,20 +554,9 @@ test('r59 Codex Rounds 2–6 report hiding and Windows/UNC/apostrophe/query-para
   stHi.cost_ledger.price_usd = 59.99;
   stHi.assumptions = ["file://fileserver/share/Users/Audit O'ApostropheProof/quote.txt"];
   c11.economics.stress_scenarios = [stHi];
-  const html11 = renderReport(score(c11), single(c11));
-  assert.equal(html11.includes('ApostropheProof'), false);
-  assert.equal(html11.includes('SpaceProof'), false);
-  assert.equal(html11.includes('fileserver'), false);
+  const html11 = fixtureCardHtml(c11);
+  assert.doesNotMatch(html11, /ApostropheProof|SpaceProof|fileserver/);
   assert.equal(html11.includes('https://example.com/home/keepme'), true);
-
-  // Round-5 R5-04 & R5-11
-  const c4s = fresh();
-  c4s.screening.reference_price_usd.value = 29.99;
-  const s4s = c4s.economics.scenarios[0];
-  Object.assign(s4s.cost_ledger, { price_usd: 59.99, sensitivity_only: 'true' });
-  s4s.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = 12;
-  s4s.price_anchor = { ...c4s.screening.reference_price_usd, value: 59.99 };
-  assert.doesNotMatch(bodyHtml(c4s), /ink-pass[^>]*>(?:<strong>)?55\.35%/);
 
   const c11r5 = fresh();
   c11r5.presentation.summary = "Quoted 'C:\\Users\\D' AngeloProof\\quote.txt' and standalone";
@@ -702,10 +564,7 @@ test('r59 Codex Rounds 2–6 report hiding and Windows/UNC/apostrophe/query-para
   c11r5.presentation.procurement = [
     { label: 'ObjKey', value: { 'C:/Users/KeyProof/q.txt': 'file:///home/PosixProof/q.txt' }, url: 'https://example.com/?f=C%3A%2FUsers%2FParamProof%2Fq.txt' },
   ];
-  const h11r5 = bodyHtml(c11r5);
-  for (const tok of ['AngeloProof', 'RawProof', 'KeyProof', 'PosixProof', 'ParamProof']) {
-    assert.equal(h11r5.includes(tok), false, `R5-11 leak token ${tok}`);
-  }
+  assert.doesNotMatch(fixtureCardHtml(c11r5), /AngeloProof|RawProof|KeyProof|PosixProof|ParamProof/);
 
   // Round-6 Finding 7: bare single-quoted directory & nested value.image_data_uri
   const cHtml = fresh();
@@ -717,10 +576,8 @@ test('r59 Codex Rounds 2–6 report hiding and Windows/UNC/apostrophe/query-para
       url: "https://example.com/?q=Evidence%20%27C%3A%5CUsers%5CD%27%20FolderProbe4%27",
     },
   ];
-  const h6 = bodyHtml(cHtml);
-  for (const tok of ['FolderProbe', 'FolderProbe2', 'FolderProbe3', 'FolderProbe4', 'FolderProbe5']) {
-    assert.equal(h6.includes(tok), false, `Round-6 leak token ${tok}`);
-  }
+  const h6 = fixtureCardHtml(cHtml);
+  assert.doesNotMatch(h6, /FolderProbe/);
   assert.equal(h6.includes('Evidence &#39;~&#39; and &#39;keep&#39; then &#39;~&#39;. Also &#39;~&#39; don&#39;t drop.'), true);
 });
 
@@ -737,23 +594,12 @@ const EXIF6_JPEG_480X120_B64 =
 const BASE_WEBP_160X120_B64 =
   'UklGRngCAABXRUJQVlA4IGwCAADwCwCdASqgAHgAPm02mUmkIqIhIGgAgA2JaG7gMFmIQD//h5wGUI4G81/gH8A/jH5G/IJwDyDdFPgH4F/YrO+wBEAaci1R0uXLcQ9qIwnHIJNoaqk2TEOqpPg9kxDsXYgnHJnGvRlvAAD+5AX/8gUQgv/QrBJHXMa16+W344AsDGTLFIHGzQc4MlWB4MZGpVXEyHownsakELYRcftdmgUfETtxYnKVuV9yEM/Kj4iduNbdX8FmaOzETy6s3Ak11PCAcX5NGwSPASd6ayqhK0aW9irLILiKdlPJP5OmarQtlauTcLvZeVR1OGJtmCFiXzl6hMTHDFi4PY69tix7nTX+7vpH6nKeOQepwYQsNWYag/tlVYz4Ym2YIWJfOYGOzn8MVWiZISVbMNNanjuHqcLIONgxTyasDFLu72vPdKcCY900KsMRrXn0g1lVCVo0t6P3PqfOYGOzn8MVWiZISVbMNNanjuHqcGELDVmGoO4q5Af/GYpsZiZS4lE2UiCTsQYk72uqbeEaRE1Jr/d30j9TlPHIPU4MIWGrMNQf2yqsZ8MTbMELEvnMDHZz+GKrh+h/y7+VGKRVQa159INZVQlaNLej9z6nzmBjs5/DFVomSElWzDTWp47h6nBhCw1ZhqD+2VVjPhibZghYl85eoTExwxYuD2OvbYse501/u76R+pynjkHqcGELDVmGoP7ZVWM+GJtmCFiXzmBjs5/DFVomSElWzDTWp47h6nCyDjYMU8mrAxS7u9rz3SnAmPdNCrDEa159INZVQlaNLej9z6nzmBjs5/DFVomSElWzDTWp47h6nBhCw1ZhqDcAAA==';
 
-function a2Crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    c ^= buf[i];
-    for (let k = 0; k < 8; k += 1) {
-      c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
-    }
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
 function a2PngChunk(type, data) {
   const typeBuf = Buffer.from(type, 'ascii');
   const lenBuf = Buffer.alloc(4);
   lenBuf.writeUInt32BE(data.length, 0);
   const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(a2Crc32(Buffer.concat([typeBuf, data])), 0);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
   return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
 }
 
@@ -852,22 +698,72 @@ function makeDualPeriodCandidate(seasonality) {
   return base;
 }
 
-test('Batch A2.1: post-ruling break_even_click_cvr, evergreen off_peak ruling parity, non-scorable labels, all-excluded ad summary, and crossing-30% copy', () => {
+test('cash disclosure and the profit waterfall use the same bare cost and show the freight as a note', () => {
+  const batch = structuredClone(fixture);
+  const ledger = batch.candidates[0].economics.scenarios[0].cost_ledger;
+  const freight = ledger.lines.find(line => line.id === 'domestic_freight');
+  Object.assign(freight, { amount_usd: 1, cny_derivation: { cny_total: 700, order_units: 100, fx: 7 } });
+  const scored = scoreBatch(batch, profile);
+  const cash = scored.candidates[0].diagnostics.operational_disclosures.find(row => row.id === 'batch_cash_and_moq');
+  assert.equal(cash.batch_cash_tie_up_usd, 1031.70);
+  assert.equal(cash.cost_basis, 'bare_goods_1688');
+  assert.match(renderReport(scored, batch), /页面展示国内运费参考 ¥700/);
+});
+
+test('frozen r57 waterfall still renders its archived click conversion, while current cards ignore stale diagnostics', () => {
+  const archived = {
+    profile_revision: 57,
+    candidates: [{
+      candidate_id: 'archived-box',
+      label: '归档样例',
+      items: [],
+      diagnostics: {
+        bids: { reference_bid_usd: 0.5 },
+        economics: {
+          scenarios: [{
+            id: 'old', coherence_supported: true, price_anchor_supported: true,
+            input: { calculation: { scoring_supported: true }, contribution_usd: { value: 20 } },
+          }],
+          break_even_click_cvr: { scenarios: [{ id: 'old', break_even_click_cvr: 0.025 }] },
+        },
+      },
+    }],
+  };
+  const html = renderReport(archived);
+  assert.equal(createHash('sha256').update(html).digest('hex'),
+    '6de6552a75ac989fbc335d279c2e910357aeb18f8db21b58b93c22590f6c57c3');
+  assert.match(html, /广告盈亏平衡所需点击转化率[\s\S]*?2\.5%<\/td>/);
+  assert.doesNotMatch(renderReport({ ...archived, profile_revision: 59 }), /广告盈亏平衡|clickConvRate/);
+});
+
+function scoreReportCard(candidate) {
+  const batch = { schema_version: 1, profile_revision: 59, candidates: [candidate] };
+  const scored = scoreBatch(batch, profile);
+  return { card: scored.candidates[0], render: () => renderReport(scored, batch) };
+}
+
+test('r59 keeps comparability and pricing labels after rulings without displaying break-even conversion', () => {
   const baseCand = makeStage4OrganizerTrayCandidate(fixture.candidates[0], {
     specSha256: A2_SPEC_SHA_V1,
     specVersion: 1,
   });
 
-  // 1. Undisputed baseline preserves normal CVR and "已纳入" pre-declared status
-  const baseBatch = { schema_version: 1, profile_revision: 59, candidates: [baseCand] };
-  const baseScored = scoreBatch(baseBatch, profile);
-  assert.equal(baseScored.candidates[0].diagnostics.economics.scenarios.every(isUsableActivePricingScenario), true);
-  assert.ok(baseScored.candidates[0].diagnostics.economics.break_even_click_cvr.scenarios.every(s => s.break_even_click_cvr > 0));
-  const baseHtml = renderReport(baseScored, baseBatch);
+  function primaryRow(html) {
+    assert.doesNotMatch(html, /广告盈亏平衡|clickConvRate/);
+    const row = html.match(/<p class="muted">预声明主情景核验：[\s\S]*?<\/p>/)?.[0];
+    assert.ok(row, 'expected a primary scenario disclosure');
+    return row;
+  }
+
+  // 1. Undisputed scenarios retain the pre-declared status.
+  const base = scoreReportCard(baseCand);
+  assert.equal(base.card.diagnostics.economics.scenarios.every(isUsableActivePricingScenario), true);
+  assert.equal(Object.hasOwn(base.card.diagnostics.economics, 'break_even_click_cvr'), false);
+  const baseHtml = base.render();
   assert.match(baseHtml, /sc-low-no-tray（已纳入）/);
   assert.match(baseHtml, /sc-high-parts-unknown（已纳入）/);
 
-  // 2. Formal ruling: low excluded + high pending_evidence -> zero leaked CVR %, zero stale "已纳入", and card-level ad summary
+  // 2. One exclusion and one pending ruling leave no active scenario.
   const ruledCand = applyPeerComparabilityRulings(structuredClone(baseCand), [
     {
       peer_asin: 'B0SYN8LOW1',
@@ -884,33 +780,17 @@ test('Batch A2.1: post-ruling break_even_click_cvr, evergreen off_peak ruling pa
       evidence: [baseCand.evidence[0].id],
     },
   ]);
-  const ruledBatch = { schema_version: 1, profile_revision: 59, candidates: [ruledCand] };
-  const ruledScored = scoreBatch(ruledBatch, profile);
-  const ruledEcon = ruledScored.candidates[0].diagnostics.economics;
+  const ruled = scoreReportCard(ruledCand);
+  const ruledEcon = ruled.card.diagnostics.economics;
   assert.equal(ruledEcon.scenarios.some(isUsableActivePricingScenario), false);
-  const beLow = ruledEcon.break_even_click_cvr.scenarios.find(s => s.id === 'sc-low-no-tray');
-  const beHigh = ruledEcon.break_even_click_cvr.scenarios.find(s => s.id === 'sc-high-parts-unknown');
-  assert.equal(beLow.contribution_usd, null);
-  assert.equal(beLow.break_even_click_cvr, null);
-  assert.equal(beLow.excluded_from_active_pricing, true);
-  assert.equal(beHigh.contribution_usd, null);
-  assert.equal(beHigh.break_even_click_cvr, null);
+  assert.equal(ruledEcon.scenarios.find(s => s.id === 'sc-low-no-tray').excluded_from_active_pricing, true);
+  assert.equal(ruledEcon.scenarios.find(s => s.id === 'sc-high-parts-unknown').comparability_linkage.status, 'pending_evidence');
+  const ruledRow = primaryRow(ruled.render());
+  assert.doesNotMatch(ruledRow, /已纳入/, 'excluded/pending ruled scenarios must never display stale 已纳入');
+  assert.match(ruledRow, /sc-low-no-tray（[^）]*排除[^）]*）/);
+  assert.match(ruledRow, /sc-high-parts-unknown（[^）]*待补证[^）]*）/);
 
-  const ruledHtml = renderReport(ruledScored, ruledBatch);
-  const adRowMatch = ruledHtml.match(/<tr><th scope="row">广告盈亏平衡所需点击转化率[\s\S]*?<\/tr>/);
-  assert.ok(adRowMatch, 'expected ad breakeven row in waterfall table');
-  assert.match(adRowMatch[0], /无已确认可用主情景 · 广告盈亏平衡待补证/);
-  assert.match(adRowMatch[0], /证据已排除/);
-  assert.match(adRowMatch[0], /待补证/);
-  assert.doesNotMatch(adRowMatch[0], /\d+(?:\.\d+)?%/, 'ruled card with no confirmed active scenario must not display any CVR %');
-
-  const expRowMatch = ruledHtml.match(/<p class="muted">预声明主情景核验：[\s\S]*?<\/p>/);
-  assert.ok(expRowMatch);
-  assert.doesNotMatch(expRowMatch[0], /已纳入/, 'excluded/pending ruled scenarios must never display stale 已纳入');
-  assert.match(expRowMatch[0], /sc-low-no-tray（[^）]*排除[^）]*）/);
-  assert.match(expRowMatch[0], /sc-high-parts-unknown（[^）]*待补证[^）]*）/);
-
-  // 3. All-excluded scenarios (both with and without reference bid) keep per-cell exclusion and show card-level ad-breakeven summary
+  // 3. All-excluded scenarios retain their rulings with and without a reference bid.
   const allExclCand = applyPeerComparabilityRulings(structuredClone(baseCand), [
     { peer_asin: 'B0SYN8LOW1', status: 'confirmed_excluded', source: 'owner_check', reason: '排除低价' },
     { peer_asin: 'B0SYN8HIG2', status: 'confirmed_excluded', source: 'owner_check', reason: '排除高价' },
@@ -918,14 +798,9 @@ test('Batch A2.1: post-ruling break_even_click_cvr, evergreen off_peak ruling pa
   for (const dropBid of [false, true]) {
     const c = structuredClone(allExclCand);
     if (dropBid) delete c.bids;
-    const b = { schema_version: 1, profile_revision: 59, candidates: [c] };
-    const s = scoreBatch(b, profile);
-    const h = renderReport(s, b);
-    const row = h.match(/<tr><th scope="row">广告盈亏平衡所需点击转化率[\s\S]*?<\/tr>/)?.[0] ?? '';
-    assert.ok(row, `all-excluded card (dropBid=${dropBid}) must still show ad breakeven summary row`);
-    assert.match(row, /无已确认可用主情景 · 广告盈亏平衡待补证/);
-    assert.equal((row.match(/证据已排除/g) ?? []).length, 2);
-    assert.doesNotMatch(row, /\d+(?:\.\d+)?%/);
+    const { card, render } = scoreReportCard(c);
+    assert.doesNotMatch(render(), /广告盈亏平衡|clickConvRate/);
+    assert.equal(card.diagnostics.economics.scenarios.every(row => row.excluded_from_active_pricing), true);
   }
 
   // 4. Dual-period evergreen card unwrapped from unpublished Q4 companion MUST preserve off_peak period_id rulings (Astra P1 #1)
@@ -933,22 +808,15 @@ test('Batch A2.1: post-ruling break_even_click_cvr, evergreen off_peak ruling pa
     { peer_asin: 'B0SYN8LOW1', period_id: 'off_peak', status: 'confirmed_excluded', source: 'owner_check', reason: '淡季低价无托盘排除' },
     { peer_asin: 'B0SYN8HIG2', period_id: 'off_peak', status: 'pending_evidence', source: 'owner_check', reason: '淡季高价配件待补证' },
   ]);
-  const evgDualBatch = { schema_version: 1, profile_revision: 59, candidates: [evgDual] };
-  const evgDualScored = scoreBatch(evgDualBatch, profile);
-  const evgDualCard = evgDualScored.candidates[0];
+  const evergreen = scoreReportCard(evgDual);
+  const evgDualCard = evergreen.card;
   assert.equal(evgDualCard.qualification.counts_toward_target, false, 'evergreen unwrapped card must respect off_peak-scoped rulings');
   assert.equal(evgDualCard.diagnostics.economics.operating_period_id, 'off_peak');
-  assert.ok(evgDualCard.diagnostics.economics.break_even_click_cvr.scenarios.every(s => s.break_even_click_cvr === null));
-  const evgDualHtml = renderReport(evgDualScored, evgDualBatch);
-  const evgDualAdRow = evgDualHtml.match(/<tr><th scope="row">广告盈亏平衡所需点击转化率[\s\S]*?<\/tr>/)?.[0] ?? '';
-  assert.doesNotMatch(evgDualAdRow, /\d+(?:\.\d+)?%/, 'unwrapped evergreen card must not leak CVR % from excluded/pending off_peak scenarios');
-  assert.match(evgDualAdRow, /证据已排除/);
-  assert.match(evgDualAdRow, /待补证/);
-  const evgDualExpRow = evgDualHtml.match(/<p class="muted">预声明主情景核验：[\s\S]*?<\/p>/)?.[0] ?? '';
-  assert.doesNotMatch(evgDualExpRow, /已纳入/);
+  const evgDualHtml = evergreen.render();
+  assert.doesNotMatch(primaryRow(evgDualHtml), /已纳入/);
   assert.doesNotMatch(evgDualHtml, /非旺季达标/);
 
-  // 5. Re-pricing: confirming high scenario restores CVR ONLY on high scenario; low stays excluded
+  // 5. Repricing restores only the confirmed high scenario.
   const repricedCand = applyPeerComparabilityRulings(structuredClone(ruledCand), [
     {
       peer_asin: 'B0SYN8HIG2',
@@ -958,17 +826,10 @@ test('Batch A2.1: post-ruling break_even_click_cvr, evergreen off_peak ruling pa
       evidence: [baseCand.evidence[0].id],
     },
   ]);
-  const repricedBatch = { schema_version: 1, profile_revision: 59, candidates: [repricedCand] };
-  const repricedScored = scoreBatch(repricedBatch, profile);
-  const repBeLow = repricedScored.candidates[0].diagnostics.economics.break_even_click_cvr.scenarios.find(s => s.id === 'sc-low-no-tray');
-  const repBeHigh = repricedScored.candidates[0].diagnostics.economics.break_even_click_cvr.scenarios.find(s => s.id === 'sc-high-parts-unknown');
-  assert.equal(repBeLow.break_even_click_cvr, null);
-  assert.ok(repBeHigh.break_even_click_cvr > 0);
-  const repricedHtml = renderReport(repricedScored, repricedBatch);
-  const repAdRow = repricedHtml.match(/<tr><th scope="row">广告盈亏平衡所需点击转化率[\s\S]*?<\/tr>/)?.[0] ?? '';
-  assert.match(repAdRow, /证据已排除/);
-  assert.match(repAdRow, /\d+(?:\.\d+)?%/);
-  const repExpRow = repricedHtml.match(/<p class="muted">预声明主情景核验：[\s\S]*?<\/p>/)?.[0] ?? '';
+  const repricedReport = scoreReportCard(repricedCand);
+  const repriced = repricedReport.card.diagnostics.economics.scenarios;
+  assert.deepEqual(repriced.filter(isUsableActivePricingScenario).map(row => row.id), ['sc-high-parts-unknown']);
+  const repExpRow = primaryRow(repricedReport.render());
   assert.doesNotMatch(repExpRow, /sc-low-no-tray（已纳入）/);
   assert.match(repExpRow, /sc-low-no-tray（[^）]*排除[^）]*）/);
 
@@ -979,28 +840,19 @@ test('Batch A2.1: post-ruling break_even_click_cvr, evergreen off_peak ruling pa
   compSensCand.economics.scenarios = [structuredClone(compSensCand.economics.scenarios[0])];
   compSensCand.economics.expected_primary_scenarios = [{ id: compSensCand.economics.scenarios[0].id, status: 'active' }];
   compSensCand.economics.scenarios[0].cost_ledger.sensitivity_only = true;
-  const compSensBatch = { schema_version: 1, profile_revision: 59, candidates: [compSensCand] };
-  const compSensScored = scoreBatch(compSensBatch, profile);
-  assert.equal(compSensScored.candidates[0].diagnostics.economics.break_even_click_cvr.scenarios[0].break_even_click_cvr, null);
-  const compSensHtml = renderReport(compSensScored, compSensBatch);
-  const compSensAdRow = compSensHtml.match(/<tr><th scope="row">广告盈亏平衡所需点击转化率[\s\S]*?<\/tr>/)?.[0] ?? '';
-  assert.match(compSensAdRow, /待补证/);
-  assert.doesNotMatch(compSensAdRow, /\d+(?:\.\d+)?%/);
-  const compSensExpRow = compSensHtml.match(/<p class="muted">预声明主情景核验：[\s\S]*?<\/p>/)?.[0] ?? '';
+  const compSensExpRow = primaryRow(scoreReportCard(compSensCand).render());
   assert.match(compSensExpRow, /裁决确认可比 · 条件试算 · 不计分/);
   assert.doesNotMatch(compSensExpRow, /已纳入/);
 
   // Seasonal Q4 unpublished-fulfillment scenarios must also say 待补证 instead of 已纳入
   const seasDual = makeDualPeriodCandidate('seasonal');
-  const seasDualBatch = { schema_version: 1, profile_revision: 59, candidates: [seasDual] };
-  const seasDualHtml = renderReport(scoreBatch(seasDualBatch, profile), seasDualBatch);
+  const seasDualHtml = scoreReportCard(seasDual).render();
   const peakSection = seasDualHtml.match(/data-operating-period="peak_q4"[\s\S]*?<\/section>/)?.[0] ?? '';
-  const peakExpRow = peakSection.match(/<p class="muted">预声明主情景核验：[\s\S]*?<\/p>/)?.[0] ?? '';
-  assert.ok(peakExpRow, 'expected Q4 expected_primary_scenarios line');
+  const peakExpRow = primaryRow(peakSection);
   assert.doesNotMatch(peakExpRow, /已纳入/, 'unpublished Q4 scenarios must not claim 已纳入');
   assert.match(peakExpRow, /待补证/);
 
-  // 7. Crossing-30% card (counts_toward_target: false) qualifies scenario copy with explicit non-qualifying context
+  // Crossing 30% advances the card, while each scenario keeps its own outcome.
   const crossCand = structuredClone(fixture.candidates[0]);
   crossCand.id = 'cand-a2-crossing-honest';
   const scPass = structuredClone(crossCand.economics.scenarios[0]);
@@ -1018,11 +870,11 @@ test('Batch A2.1: post-ruling break_even_click_cvr, evergreen off_peak ruling pa
   scFail.cost_ledger.lines.find(l => l.id === 'collection').amount_usd = Number((payout * scFail.cost_ledger.collection_rate).toFixed(10));
   crossCand.economics.expected_primary_scenarios = [{ id: 'sc-cross-pass', status: 'active' }, { id: 'sc-cross-fail', status: 'active' }];
   crossCand.economics.scenarios = [scPass, scFail];
-  const crossBatch = { schema_version: 1, profile_revision: 59, candidates: [crossCand] };
-  const crossScored = scoreBatch(crossBatch, profile);
-  assert.equal(crossScored.candidates[0].qualification.counts_toward_target, false);
-  const crossHtml = renderReport(crossScored, crossBatch);
-  assert.match(crossHtml, /跨 30% 红线（整卡未达标，不计入入围目标）/);
+  const crossing = scoreReportCard(crossCand);
+  assert.equal(crossing.card.qualification.counts_toward_target, true);
+  const crossHtml = crossing.render();
+  assert.match(crossHtml, /部分情景达标/);
+  assert.doesNotMatch(crossHtml, /整卡未达标/);
   assert.doesNotMatch(crossHtml, /<span class="ink-pass">达标可做：/);
   assert.doesNotMatch(crossHtml, /—/);
 });
@@ -1050,39 +902,33 @@ test('Batch A2.2: single-file HTML deduplicates decodable PNG/JPEG/WebP, rotates
     }
     delete c.concept_images;
   }
-  const placeholderBatch = structuredClone(noImgBatch);
-  placeholderBatch.candidates[0].presentation.hero_image_data_uri = tiny1x1Png;
-  placeholderBatch.candidates[0].presentation.contact_sheet_data_uri = tiny1x1Png;
-  placeholderBatch.candidates[0].presentation.image_data_uri = tiny1x1Png;
-  placeholderBatch.candidates[0].concept_images = [
-    { data_uri: tiny1x1Png, title: '重复概念图 A', caption: '复用同一 PNG 载荷' },
-    { data_uri: tiny1x1Png, title: '概念图 B', caption: '复用真实 JPEG 载荷' },
-    { data_uri: tiny1x1Png, title: '概念图 C', caption: '复用真实 WebP 载荷' },
-    { data_uri: tiny1x1Png, title: '旋转照片 D', caption: 'EXIF Orientation 6 应按 120x480 展示' },
-  ];
-  placeholderBatch.candidates[1].presentation.hero_image_data_uri = tiny1x1Png;
-  placeholderBatch.candidates[1].presentation.image_data_uri = tiny1x1Png;
-  placeholderBatch.candidates[1].presentation.contact_sheet_data_uri = tiny1x1Png;
-  placeholderBatch.candidates[2].presentation.hero_image_data_uri = tiny1x1Png;
-  placeholderBatch.candidates[2].presentation.image_data_uri = tiny1x1Png;
+  function galleryBatch({ sharedPng, jpeg, webp, rotated, singlePng }) {
+    const batch = structuredClone(noImgBatch);
+    const [first, second, third] = batch.candidates;
+    first.presentation.hero_image_data_uri = sharedPng;
+    first.presentation.contact_sheet_data_uri = sharedPng;
+    first.presentation.image_data_uri = sharedPng;
+    first.concept_images = [
+      { data_uri: sharedPng, title: '重复概念图 A', caption: '复用同一 PNG 载荷' },
+      { data_uri: jpeg, title: '概念图 B', caption: '复用真实 JPEG 载荷' },
+      { data_uri: webp, title: '概念图 C', caption: '复用真实 WebP 载荷' },
+      { data_uri: rotated, title: '旋转照片 D', caption: 'EXIF Orientation 6 应按 120x480 展示' },
+    ];
+    second.presentation.hero_image_data_uri = sharedPng;
+    second.presentation.image_data_uri = jpeg;
+    second.presentation.contact_sheet_data_uri = webp;
+    third.presentation.hero_image_data_uri = singlePng;
+    third.presentation.image_data_uri = rotated;
+    return batch;
+  }
+
+  const placeholderBatch = galleryBatch({
+    sharedPng: tiny1x1Png, jpeg: tiny1x1Png, webp: tiny1x1Png, rotated: tiny1x1Png, singlePng: tiny1x1Png,
+  });
   const placeholderHtml = renderReport(scoreBatch(placeholderBatch, profile), placeholderBatch);
   const placeholderBytes = Buffer.byteLength(placeholderHtml, 'utf8');
 
-  const batch = structuredClone(noImgBatch);
-  batch.candidates[0].presentation.hero_image_data_uri = pngA;
-  batch.candidates[0].presentation.contact_sheet_data_uri = pngA;
-  batch.candidates[0].presentation.image_data_uri = pngA;
-  batch.candidates[0].concept_images = [
-    { data_uri: pngA, title: '重复概念图 A', caption: '复用同一 PNG 载荷' },
-    { data_uri: jpegB, title: '概念图 B', caption: '复用真实 JPEG 载荷' },
-    { data_uri: webpC, title: '概念图 C', caption: '复用真实 WebP 载荷' },
-    { data_uri: exif6Jpeg, title: '旋转照片 D', caption: 'EXIF Orientation 6 应按 120x480 展示' },
-  ];
-  batch.candidates[1].presentation.hero_image_data_uri = pngA;
-  batch.candidates[1].presentation.image_data_uri = jpegB;
-  batch.candidates[1].presentation.contact_sheet_data_uri = webpC;
-  batch.candidates[2].presentation.hero_image_data_uri = pngSingle;
-  batch.candidates[2].presentation.image_data_uri = exif6Jpeg;
+  const batch = galleryBatch({ sharedPng: pngA, jpeg: jpegB, webp: webpC, rotated: exif6Jpeg, singlePng: pngSingle });
 
   const scored = scoreBatch(batch, profile);
   const html = renderReport(scored, batch);
@@ -1165,11 +1011,10 @@ test('Batch A2.3: honest 2027 Q4 unpublished peak copy and Coupon flat-fee switc
       line.fee_basis.effective_through = line.id === 'storage' ? '2027-09-30' : '2027-10-14';
     }
   }
-  const evgBatch = { schema_version: 1, profile_revision: 59, candidates: [evgCand] };
-  const evgScored = scoreBatch(evgBatch, profile);
-  assert.equal(evgScored.candidates[0].effective_disposition, 'full_annual_qualifying');
-  assert.ok(evgScored.candidates[0].unpublished_2027_q4_peak_note);
-  const evgHtml = renderReport(evgScored, evgBatch);
+  const evergreen = scoreReportCard(evgCand);
+  assert.equal(evergreen.card.effective_disposition, 'full_annual_qualifying');
+  assert.ok(evergreen.card.unpublished_2027_q4_peak_note);
+  const evgHtml = evergreen.render();
   assert.match(evgHtml, /非旺季达标 · 2027 Q4 旺季费率待公布/);
   assert.doesNotMatch(evgHtml, /完整达标 · 可推进/);
   assert.doesNotMatch(evgHtml, /实际核券/);
@@ -1180,24 +1025,20 @@ test('Batch A2.3: honest 2027 Q4 unpublished peak copy and Coupon flat-fee switc
     const c = structuredClone(evgCand);
     c.id = id;
     const sc = c.economics.scenarios[0];
-    sc.cost_ledger.list_price_usd = 44.0;
-    sc.cost_ledger.ongoing_coupon_usd = 4.0;
-    sc.cost_ledger.net_effective_price_usd = 40.0;
-    sc.cost_ledger.price_usd = 40.0;
-    sc.cost_ledger.promo_basis_already_net = true;
-    if (campaignUnits !== undefined) sc.cost_ledger.coupon_campaign_units = campaignUnits;
-    sc.cost_ledger.include_coupon_campaign_flat = includeFlat;
+    const coupon = { list_price_usd: 44, ongoing_coupon_usd: 4, net_effective_price_usd: 40, promo_basis_already_net: true };
+    Object.assign(sc.cost_ledger, coupon, {
+      price_usd: 40,
+      coupon_campaign_units: campaignUnits,
+      include_coupon_campaign_flat: includeFlat,
+    });
     sc.price_anchor = {
-      value: 40.0,
+      value: 40,
       unit: 'USD',
       matched_spec: true,
       target_variant_asin: 'B0SYNCPN01',
       fulfillment_channel: 'FBA',
       sales_history_supported: true,
-      list_price_usd: 44.0,
-      ongoing_coupon_usd: 4.0,
-      net_effective_price_usd: 40.0,
-      promo_basis_already_net: true,
+      ...coupon,
       evidence: [c.evidence[0].id],
     };
     c.screening.reference_price_usd = structuredClone(sc.price_anchor);
@@ -1206,27 +1047,20 @@ test('Batch A2.3: honest 2027 Q4 unpublished peak copy and Coupon flat-fee switc
     return c;
   };
 
-  // 2. Ongoing coupon ($5/100 + 2.5%) surfaces honest fixed-fee amortization denominator note
-  const cpn100 = makeCouponCand({ id: 'cand-a2-coupon-100', campaignUnits: 100, includeFlat: true });
-  const cpn100Batch = { schema_version: 1, profile_revision: 59, candidates: [cpn100] };
-  const cpn100Html = renderReport(scoreBatch(cpn100Batch, profile), cpn100Batch);
-  assert.match(cpn100Html, /\$5\/100 \+ 2\.5%/);
-  assert.match(cpn100Html, /100 笔核券单/);
-  assert.match(cpn100Html, /不与 100 套采购量挂钩/);
-  assert.doesNotMatch(cpn100Html, /—/);
-
-  // 3. Custom coupon_campaign_units = 25 reflects actual denominator (not hardcoded 100) (Astra P1 #2)
-  const cpn25 = makeCouponCand({ id: 'cand-a2-coupon-25', campaignUnits: 25, includeFlat: true });
-  const cpn25Batch = { schema_version: 1, profile_revision: 59, candidates: [cpn25] };
-  const cpn25Html = renderReport(scoreBatch(cpn25Batch, profile), cpn25Batch);
-  assert.match(cpn25Html, /\$5\/25 \+ 2\.5%/);
-  assert.match(cpn25Html, /25 笔核券单/);
-  assert.doesNotMatch(cpn25Html, /100 笔核券单/);
+  // A campaign fee uses its own redemption count, independent of procurement quantity.
+  for (const campaignUnits of [100, 25]) {
+    const candidate = makeCouponCand({ id: `cand-a2-coupon-${campaignUnits}`, campaignUnits });
+    const html = scoreReportCard(candidate).render();
+    assert.ok(html.includes(`$5/${campaignUnits} + 2.5%`));
+    assert.ok(html.includes(`${campaignUnits} 笔核券单`));
+    assert.doesNotMatch(html, /—/);
+    if (campaignUnits === 100) assert.match(html, /不与 100 套采购量挂钩/);
+    else assert.doesNotMatch(html, /100 笔核券单/);
+  }
 
   // 4. Disabled $5 flat fee (include_coupon_campaign_flat: false) must NOT claim $5 flat fee was included (Astra P1 #2)
   const cpnNoFlat = makeCouponCand({ id: 'cand-a2-coupon-no-flat', campaignUnits: 100, includeFlat: false });
-  const cpnNoFlatBatch = { schema_version: 1, profile_revision: 59, candidates: [cpnNoFlat] };
-  const cpnNoFlatHtml = renderReport(scoreBatch(cpnNoFlatBatch, profile), cpnNoFlatBatch);
+  const cpnNoFlatHtml = scoreReportCard(cpnNoFlat).render();
   assert.match(cpnNoFlatHtml, /已关闭单场 \$5 固定活动费|未计入单场 \$5 固定活动费/);
   assert.doesNotMatch(cpnNoFlatHtml, /\$5\/100 \+ 2\.5%/);
   assert.doesNotMatch(cpnNoFlatHtml, /—/);
@@ -1244,8 +1078,7 @@ test('Batch A2.3: honest 2027 Q4 unpublished peak copy and Coupon flat-fee switc
       single_parent_anchor_note_zh: '高价锚点仅由单一父体 P0SYNANCHOR1 支撑，定价上限存在集中度风险。',
     },
   };
-  const pbBatch = { schema_version: 1, profile_revision: 59, candidates: [pbCand] };
-  const pbHtml = renderReport(scoreBatch(pbBatch, profile), pbBatch);
+  const pbHtml = scoreReportCard(pbCand).render();
   assert.match(pbHtml, /全员 90 天内新品蓝海（未剔除大额券，仅作条件观察）/);
   assert.doesNotMatch(pbHtml, /已按剔除 ≥20% 大额券后的在售常规价核算参考账/, 'conditional post-coupon banner must not append contradictory ex-heavy-coupon suffix');
   assert.match(pbHtml, /高价锚点集中度提醒/);
@@ -1256,32 +1089,20 @@ test('Batch A2.3: honest 2027 Q4 unpublished peak copy and Coupon flat-fee switc
 test('Batch A2.4: Keepa newcomer review-jump/drop hints gate strictly to active <=90d newcomers and scrub all PII/paths/em-dashes', () => {
   const cleanCand = structuredClone(fixture.candidates[0]);
   cleanCand.id = 'cand-a2-keepa-review-control';
-  const cleanScored = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [cleanCand] }, profile);
+  const cClean = scoreReportCard(cleanCand).card;
 
   const anomCand = structuredClone(cleanCand);
-  const m0 = anomCand.newcomer_cohort.members[0];
-  const m1 = anomCand.newcomer_cohort.members[1];
+  const reviewChange = (asin, date_from, date_to, from_count, to_count) => ({
+    asin, date_from, date_to, from_count, to_count,
+    direction: to_count > from_count ? 'jump' : 'drop',
+    delta: to_count - from_count,
+  });
+  const [m0, m1] = anomCand.newcomer_cohort.members;
   m0.keepa_review_jump_detected = true;
   m0.keepa_review_drop_detected = true;
   m0.keepa_review_anomaly_events = [
-    {
-      direction: 'jump',
-      delta: 32,
-      from_count: 3,
-      to_count: 35,
-      date_from: '2026-11-10',
-      date_to: '2026-11-12',
-      asin: m0.asin,
-    },
-    {
-      direction: 'drop',
-      delta: -5,
-      from_count: 35,
-      to_count: 30,
-      date_from: '2026-11-18',
-      date_to: '2026-11-19',
-      asin: m0.asin,
-    },
+    reviewChange(m0.asin, '2026-11-10', '2026-11-12', 3, 35),
+    reviewChange(m0.asin, '2026-11-18', '2026-11-19', 35, 30),
   ];
   m0.keepa_review_anomaly_summary = {
     asin: m0.asin,
@@ -1296,36 +1117,20 @@ test('Batch A2.4: Keepa newcomer review-jump/drop hints gate strictly to active 
     note_zh: `${m0.asin} 2026-11-10→2026-11-12 评论跃升 +32（3→35），2026-11-18→2026-11-19 评论骤降 -5（35→30）。`,
   };
   m1.keepa_review_jump_detected = true;
-  m1.keepa_review_anomaly_events = [
-    {
-      direction: 'jump',
-      delta: 14,
-      from_count: 6,
-      to_count: 20,
-      date_from: '2026-11-05',
-      date_to: '2026-11-07',
-      asin: m1.asin,
-    },
-  ];
+  m1.keepa_review_anomaly_events = [reviewChange(m1.asin, '2026-11-05', '2026-11-07', 6, 20)];
 
-  const anomBatch = { schema_version: 1, profile_revision: 59, candidates: [anomCand] };
-  const anomScored = scoreBatch(anomBatch, profile);
+  const anomaly = scoreReportCard(anomCand);
+  const cAnom = anomaly.card;
 
   // Zero score penalty & non-blocking
-  const cClean = cleanScored.candidates[0];
-  const cAnom = anomScored.candidates[0];
   assert.deepEqual(cAnom.total_range, cClean.total_range);
   assert.deepEqual(cAnom.core_85_range, cClean.core_85_range);
   assert.deepEqual(cAnom.supported_range, cClean.supported_range);
   assert.equal(cAnom.qualification.counts_toward_target, cClean.qualification.counts_toward_target);
-  assert.deepEqual(
-    cAnom.items.find(i => i.id === 'low_rating_sales_performance').score_range,
-    cClean.items.find(i => i.id === 'low_rating_sales_performance').score_range,
-  );
-  assert.deepEqual(
-    cAnom.items.find(i => i.id === 'natural_visibility_development').score_range,
-    cClean.items.find(i => i.id === 'natural_visibility_development').score_range,
-  );
+  for (const itemId of ['low_rating_sales_performance', 'natural_visibility_development']) {
+    const scores = card => card.items.find(item => item.id === itemId).score_range;
+    assert.deepEqual(scores(cAnom), scores(cClean), itemId);
+  }
 
   // Scoring diagnostics preserve both jump and drop advisories with concrete events
   const advisories = cAnom.diagnostics.newcomers.review_anomaly_advisories;
@@ -1339,7 +1144,7 @@ test('Batch A2.4: Keepa newcomer review-jump/drop hints gate strictly to active 
   assert.equal(adv1.has_drop, false);
 
   // HTML renders concrete dates, before/after counts, signed deltas (+32, -5, +14), and zero em-dashes
-  const html = renderReport(anomScored, anomBatch);
+  const html = anomaly.render();
   assert.match(html, /Keepa 评论变动提示/);
   assert.match(html, /2026-11-10→2026-11-12/);
   assert.match(html, /\+32/);
@@ -1370,14 +1175,13 @@ test('Batch A2.4: Keepa newcomer review-jump/drop hints gate strictly to active 
       keepa_review_jump_detected: true,
     },
   );
-  const gatedBatch = { schema_version: 1, profile_revision: 59, candidates: [gatedCand] };
-  const gatedScored = scoreBatch(gatedBatch, profile);
+  const gated = scoreReportCard(gatedCand);
   assert.equal(
-    gatedScored.candidates[0].diagnostics.newcomers.members.find(m => m.asin === 'B0SYNOLD681')?.age_days,
+    gated.card.diagnostics.newcomers.members.find(m => m.asin === 'B0SYNOLD681')?.age_days,
     681,
   );
-  assert.equal(gatedScored.candidates[0].diagnostics.newcomers.review_anomaly_advisories, undefined);
-  const gatedHtml = renderReport(gatedScored, gatedBatch);
+  assert.equal(gated.card.diagnostics.newcomers.review_anomaly_advisories, undefined);
+  const gatedHtml = gated.render();
   assert.doesNotMatch(gatedHtml, /Keepa 评论变动提示/);
   assert.doesNotMatch(gatedHtml, /90天内新品 B0SYNOLD681/);
   assert.doesNotMatch(gatedHtml, /90天内新品 B0SYNEXCL43/);
@@ -1404,11 +1208,10 @@ test('Batch A2.4: Keepa newcomer review-jump/drop hints gate strictly to active 
       asin: scrubCand.newcomer_cohort.members[1].asin,
     },
   ];
-  const scrubBatch = { schema_version: 1, profile_revision: 59, candidates: [scrubCand] };
-  const scrubScored = scoreBatch(scrubBatch, profile);
-  assert.equal(scrubScored.candidates[0].diagnostics.newcomers.review_anomaly_advisories.length, 2);
-  assert.deepEqual(scrubScored.candidates[0].total_range, cClean.total_range);
-  const scrubHtml = renderReport(scrubScored, scrubBatch);
+  const scrubbed = scoreReportCard(scrubCand);
+  assert.equal(scrubbed.card.diagnostics.newcomers.review_anomaly_advisories.length, 2);
+  assert.deepEqual(scrubbed.card.total_range, cClean.total_range);
+  const scrubHtml = scrubbed.render();
   assert.match(scrubHtml, /Keepa 评论变动提示/);
   assert.doesNotMatch(scrubHtml, /fieldwork|receipt\.json|ops@example\.com|sample@example\.invalid|secret\\log\.txt/i);
   assert.doesNotMatch(scrubHtml, /—/, 'scrubbed Keepa advisories must emit zero em-dashes');
@@ -1417,20 +1220,16 @@ test('Batch A2.4: Keepa newcomer review-jump/drop hints gate strictly to active 
 test('R3 closure (report PII & amber median): top-10 median 500 amber badge and registrant/reviewer/E.164 phone redaction in shareable HTML', async () => {
   const cand500 = structuredClone(fixture.candidates[0]);
   cand500.market = { ...(cand500.market ?? {}), top10_median_reviews: 500, top10_review_sample_count: 4 };
-  const b500 = { ...structuredClone(fixture), profile_revision: 59, candidates: [cand500] };
-  const html500 = renderReport(scoreBatch(b500, profile), b500);
+  const html500 = fixtureCardHtml(cand500);
   assert.match(html500, /500 条（黄 · 中等门槛 · 样本 4\/10 款）/);
 
-    const candPii2 = structuredClone(fixture.candidates[0]);
-    candPii2.review_notes = [{ kind: 'CALIBRATION_NOTE', reviewer: 'Ember Examplewood', observed_at: '2026-11-24', note: 'Phone: +12025550147.' }];
-    const bPii2 = { ...structuredClone(fixture), profile_revision: 59, candidates: [candPii2] };
-    const htmlPii2 = renderReport(scoreBatch(bPii2, profile), bPii2);
-    assert.equal(htmlPii2.includes('+12025550147'), false);
-    assert.equal(htmlPii2.includes('Ember Examplewood'), false);
-
-    candPii2.review_notes = [{ kind: 'CALIBRATION_NOTE', reviewer: 'Claude Examplewood', observed_at: '2026-11-24', note: 'Checked.' }];
-    const htmlClaude = renderReport(scoreBatch(bPii2, profile), bPii2);
-    assert.equal(htmlClaude.includes('Claude Examplewood'), false);
+  for (const [reviewer, note] of [['Ember Examplewood', 'Phone: +12025550147.'], ['Claude Examplewood', 'Checked.']]) {
+    const candidate = structuredClone(fixture.candidates[0]);
+    candidate.review_notes = [{ kind: 'CALIBRATION_NOTE', reviewer, observed_at: '2026-11-24', note }];
+    const html = fixtureCardHtml(candidate);
+    assert.equal(html.includes(reviewer), false);
+    assert.equal(html.includes('+12025550147'), false);
+  }
 });
 
 test('Report Q31 Vine/VP/直评 & compliance fee note, and shareable HTML PII scrubbing (paths, phones, street addresses, inverted names)', async () => {
@@ -1441,8 +1240,7 @@ test('Report Q31 Vine/VP/直评 & compliance fee note, and shareable HTML PII sc
     vp_reviews: 5,
     non_vp_direct_reviews: 1,
   });
-  const vineBatch = { schema_version: 1, profile_revision: 59, candidates: [q31VineCand] };
-  const vineHtml = renderReport(scoreBatch(vineBatch, profile), vineBatch);
+  const vineHtml = scoreReportCard(q31VineCand).render();
   assert.match(vineHtml, /Vine\s*12/);
   assert.match(vineHtml, /VP\s*5/);
   assert.match(vineHtml, /直评\s*1/);
@@ -1566,13 +1364,27 @@ test('Report Q31 Vine/VP/直评 & compliance fee note, and shareable HTML PII sc
   });
 });
 
+function crossingCandidate(id) {
+  const candidate = structuredClone(fixture.candidates[1]);
+  candidate.id = id;
+  const scenario = candidate.economics.scenarios[1];
+  scenario.margin.value = 0.20;
+  scenario.contribution_usd.value = 6.5;
+  scenario.cost_ledger.lines.find(line => line.id === 'procurement').amount_usd += 8;
+  return candidate;
+}
+
+function leftWing(html) {
+  return html.match(/<div class="left-wing">([\s\S]*?)<div class="stage-hairline"/)?.[1] ?? '';
+}
+
 test('Step 2 preview dedup: folds >180-char English patent/compliance text once on left wing, escapes XSS/PII, and translates crossing_pass cleanly', () => {
   const longPatent = 'US-9999999-PATENT-DEDUP utility and design patent search shows overlapping interlocking tray dividers with flared side latches, pending OEM tooling review before final procurement clearance. Contact legal@example.com <script>alert(1)</script> '.padEnd(220, 'x');
   const longCompliance = 'LACEY-ACT-COMPLIANCE-DEDUP timber declaration and CARB Phase 2 formaldehyde composite wood labeling checks required for US import clearance and Amazon compliance review. '.padEnd(220, 'y');
 
   // 1. sample_pending_qualifying card: sampleIds omitted from mainGaps, screenGaps emits cross-reference, long English folded once
   const sampleBatch = structuredClone(fixture);
-  const sampleCand = structuredClone(sampleBatch.candidates[0]);
+  const sampleCand = sampleBatch.candidates[0];
   sampleCand.id = 'syn-sample-dedup';
   sampleCand.label = '合成木质收纳盒';
   const evId = sampleCand.evidence[0].id;
@@ -1582,7 +1394,7 @@ test('Step 2 preview dedup: folds >180-char English patent/compliance text once 
   const sampleScored = scoreBatch(sampleBatch, profile);
   assert.equal(sampleScored.candidates[0].qualification?.mode, 'sample_pending_qualifying');
   const sampleHtml = renderReport(sampleScored, sampleBatch);
-  const leftSample = sampleHtml.match(/<div class="left-wing">([\s\S]*?)<div class="stage-hairline"/)?.[1] ?? '';
+  const leftSample = leftWing(sampleHtml);
   assert.ok(leftSample.includes('<details class="quiet-fold"><summary>查看英文合规/专利原文</summary>'));
   assert.equal(sampleHtml.includes('<script>alert(1)</script>'), false);
   assert.equal(sampleHtml.includes('legal@example.com'), false);
@@ -1592,28 +1404,22 @@ test('Step 2 preview dedup: folds >180-char English patent/compliance text once 
   assert.ok(leftSample.includes('详情见上方拿样待核清单'));
 
   // 2. non-sample pending card (blockers empty) + crossing_pass + screenGaps cross-reference
-  const pendingBatch = structuredClone(fixture);
-  const pendingCand = structuredClone(pendingBatch.candidates[1]);
-  pendingCand.id = 'syn-pending-dedup';
+  const pendingCand = crossingCandidate('syn-pending-dedup');
   pendingCand.judgments.specific_design_rights = { anchor: null, reason: longPatent.replace(/US-9999999-PATENT-DEDUP/g, 'PATENT-MAIN-GAP-DEDUP'), evidence: [] };
-  pendingCand.economics.scenarios[1].margin.value = 0.20;
-  pendingCand.economics.scenarios[1].contribution_usd.value = 6.5;
-  pendingCand.economics.scenarios[1].cost_ledger.lines.find(l => l.id === 'procurement').amount_usd += 8;
-  pendingBatch.candidates = [pendingCand];
-  const pendingHtml = renderReport(scoreBatch(pendingBatch, profile), pendingBatch);
-  const leftPending = pendingHtml.match(/<div class="left-wing">([\s\S]*?)<div class="stage-hairline"/)?.[1] ?? '';
+  const pendingHtml = fixtureCardHtml(pendingCand);
+  const leftPending = leftWing(pendingHtml);
   assert.equal(leftPending.includes('需要解决的缺口'), false);
   assert.equal(leftPending.split('PATENT-MAIN-GAP-DEDUP').length - 1, 1);
   assert.ok(leftPending.includes('<details class="quiet-fold"><summary>查看英文合规/专利原文</summary>'));
   assert.ok(leftPending.includes('详情见上方缺口说明'));
-  assert.ok(pendingHtml.includes('区间跨线待核'));
+  assert.ok(pendingHtml.includes('部分情景达标'));
   assert.ok(pendingHtml.includes('有据情景毛利区间跨过 30% 红线'));
+  assert.ok(pendingHtml.includes('按保守情景计利润分，其余条件满足后正常计入交付'));
   assert.equal(pendingHtml.includes('crossing_pass'), false);
   assert.equal(pendingHtml.includes('Supported scenarios cross the 30% floor'), false);
 
   // 3. Seasonal card crossing_pass period panel & public_compliance_or_category_ban hard ban
-  const seasonalBatch = structuredClone(fixture);
-  const seasonalCand = makeSeasonalCandidate(seasonalBatch.candidates[1], 'syn-seasonal-crossing');
+  const seasonalCand = makeSeasonalCandidate(structuredClone(fixture.candidates[1]), 'syn-seasonal-crossing');
   const seasCross = structuredClone(pendingCand.economics.scenarios[1]);
   seasCross.cost_ledger.fee_context = structuredClone(seasonalCand.economics.operating_periods[0].scenarios[0].cost_ledger.fee_context);
   seasCross.cost_ledger.lines.forEach((l, i) => {
@@ -1621,12 +1427,11 @@ test('Step 2 preview dedup: folds >180-char English patent/compliance text once 
     if (l.fee_basis && templateBasis) l.fee_basis = structuredClone(templateBasis);
   });
   seasonalCand.economics.operating_periods[0].scenarios.push(seasCross);
-  const banCand = structuredClone(seasonalBatch.candidates[0]);
+  const banCand = structuredClone(fixture.candidates[0]);
   banCand.id = 'syn-public-ban';
   banCand.judgments.applicable_public_requirements = { anchor: 0, hard_ban: true, reason: 'Synthetic prohibited category.', evidence: ['ev1'] };
-  seasonalBatch.candidates = [seasonalCand, banCand];
-  const seasonalHtml = renderReport(scoreBatch(seasonalBatch, profile), seasonalBatch);
-  assert.ok(seasonalHtml.includes('区间跨线待核'));
+  const seasonalHtml = fixtureCardHtml(seasonalCand, banCand);
+  assert.ok(seasonalHtml.includes('部分情景达标'));
   assert.ok(seasonalHtml.includes('有据情景毛利区间跨过 30% 红线'));
   assert.equal(seasonalHtml.includes('Supported scenarios cross the 30% floor'), false);
   assert.ok(seasonalHtml.includes('公开准入／禁售合规'));
@@ -1637,17 +1442,14 @@ test('non-qualifying pending_evidence and crossing_30pct_interval cards deduplic
   const longCompliance = 'NONQUAL-COMPLIANCE-DEDUP US Lacey Act timber species genus declaration and California Prop 65 surface finish verification required before commercial US customs clearance and Amazon FBA intake. '.padEnd(230, 'c');
 
   // 1. pending_evidence with >3 core-85 gaps + >180-char specific_design_rights & applicable_public_requirements
-  const batch = structuredClone(fixture);
-  const cand = structuredClone(batch.candidates[1]);
+  const cand = structuredClone(fixture.candidates[1]);
   cand.id = 'syn-nonqual-pending-ev';
   cand.metrics.purchase_demand_scale = { value: null, reason: 'Synthetic missing demand' };
   cand.metrics.low_return_preference = { value: null, reason: 'Synthetic missing return ratio' };
   cand.bids.entries = [];
   cand.judgments.specific_design_rights = { anchor: null, reason: longPatent, evidence: [] };
   cand.judgments.applicable_public_requirements = { anchor: null, reason: longCompliance, evidence: [] };
-  batch.candidates = [cand];
-  const html = renderReport(scoreBatch(batch, profile), batch);
-  const left = html.match(/<div class="left-wing">([\s\S]*?)<div class="stage-hairline"/)?.[1] ?? '';
+  const left = leftWing(fixtureCardHtml(cand));
   const screenLine = left.split('<div class="muted coverage-line">筛选状态：')[1] ?? '';
   assert.equal(left.split('NONQUAL-PATENT-DEDUP').length - 1, 1);
   assert.equal(left.split('NONQUAL-COMPLIANCE-DEDUP').length - 1, 1);
@@ -1656,17 +1458,10 @@ test('non-qualifying pending_evidence and crossing_30pct_interval cards deduplic
   assert.equal(screenLine.includes('NONQUAL-PATENT-DEDUP'), false);
 
   // 2. crossing_30pct_interval with blockers non-empty / fail fallback in screenGaps must fold >180-char English inside quiet-fold
-  const failBatch = structuredClone(fixture);
-  const failCand = structuredClone(failBatch.candidates[1]);
-  failCand.id = 'syn-nonqual-fail-fold';
-  failCand.economics.scenarios[1].margin.value = 0.20;
-  failCand.economics.scenarios[1].contribution_usd.value = 6.5;
-  failCand.economics.scenarios[1].cost_ledger.lines.find(l => l.id === 'procurement').amount_usd += 8;
+  const failCand = crossingCandidate('syn-nonqual-fail-fold');
   failCand.judgments.specific_design_rights = { anchor: 0, proven_conflict: true, reason: longPatent.replace(/NONQUAL-PATENT-DEDUP/g, 'FAIL-FOLD-PATENT'), evidence: ['ev1'] };
   failCand.judgments.applicable_public_requirements = { anchor: 0, hard_ban: true, reason: longCompliance.replace(/NONQUAL-COMPLIANCE-DEDUP/g, 'FAIL-FOLD-COMPLIANCE'), evidence: ['ev1'] };
-  failBatch.candidates = [failCand];
-  const failHtml = renderReport(scoreBatch(failBatch, profile), failBatch);
-  const failLeft = failHtml.match(/<div class="left-wing">([\s\S]*?)<div class="stage-hairline"/)?.[1] ?? '';
+  const failLeft = leftWing(fixtureCardHtml(failCand));
   const failScreen = failLeft.split('<div class="muted coverage-line">筛选状态：')[1] ?? '';
   assert.ok(failScreen.includes('<details class="quiet-fold"><summary>查看英文合规/专利原文</summary><div class="fold-body">'));
   assert.ok(failScreen.includes('FAIL-FOLD-PATENT'));
@@ -1682,14 +1477,13 @@ test('non-qualifying pending_evidence and crossing_30pct_interval cards deduplic
 test('selection cards disclose missing checks, crossed margins and paired specification images', () => {
   const batch = structuredClone(fixture);
   const candidate = batch.candidates[0];
-  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const png = TINY_PNG_DATA_URI;
   candidate.presentation = { ...candidate.presentation, target_variant_image_data_uri: png, selected_sku_screenshot_data_uri: png };
   candidate.selection_hold = 'crossing_30pct_interval';
   const result = scoreBatch(batch, profile);
   const html = renderReport(result, batch);
   assert.match(html, /本批蓄水池进出与五路渠道底账/);
-  assert.match(html, /跨 30% 待核区/);
-  assert.match(html, /毛利跨 30% 待核 · 暂未跑差评\/专利付费深挖/);
+  assert.doesNotMatch(html, /跨 30% 待核区|毛利跨 30% 待核/);
   assert.match(html, /缺少主买词回执/);
   assert.match(html, /缺少 Terra 验图/);
   assert.match(html, /class="spec-pair"[\s\S]*?亚马逊目标变体主图[\s\S]*?<img [\s\S]*?1688 实拍报价截图（待补五项回读或齐套核实）[\s\S]*?<img /);
@@ -1698,13 +1492,13 @@ test('selection cards disclose missing checks, crossed margins and paired specif
   assert.doesNotMatch(html, /<script\b/i);
 });
 
-function photographedQuote(form, dir, file, quoteId, { verdict = 'exact_match', gaps = [] } = {}) {
+function photographedQuote(form, dir, file, quoteId, { verdict = 'exact_match', gaps = [], sets = 100 } = {}) {
   const offerId = 'synthetic-offer-' + quoteId;
   const source = {
     form_id: form.form_id, quote_id: quoteId, factory_id: 'sample-factory', supplier_name: '合成工厂',
-    offer_id: offerId, sku_label: '合成齐套样品', order_units: 100, goods_cny_total: 3000,
+    offer_id: offerId, sku_label: '合成齐套样品', order_units: sets, goods_cny_total: 30 * sets,
     sku_lines: [{ offer_id: offerId, sku_id: 'kit', component_id: 'unit', qty_per_saleable_set: 1,
-      pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 30, regular_goods_promo_false: true }],
+      pack_multiple: 1, moq_qty: sets, ordered_qty: sets, unit_price_cny: 30, regular_goods_promo_false: true }],
     unit_price_cny: 30, redacted_screenshot_path: file,
     ui_readback: { logged_in: true, selected_sku_row_visible: true, settlement_bar_visible: true,
       applied_quantity_confirmed: true, viewport_width_px: 1440 },
@@ -1737,6 +1531,13 @@ test('the displayed photos bind to the target child ASIN and the selected verifi
       attachSelectionPresentation(structuredClone(candidate), { entry: { ...entry, ...changes }, form, quotes, baseDir: dir });
     const bound = bind();
     assert.equal(bound.presentation.target_variant_image_data_uri, uri);
+    const pricedElsewhere = structuredClone(candidate);
+    pricedElsewhere.screening.reference_price_usd.target_variant_asin = 'PRICE-PEER';
+    attachSelectionPresentation(pricedElsewhere, {
+      entry, form: { ...form, target_child_asin: 'SYN-TARGET' }, quotes: [quote], baseDir: dir,
+    });
+    assert.equal(pricedElsewhere.presentation.target_variant_image_data_uri, uri);
+    assert.equal(pricedElsewhere.screening.reference_price_usd.target_variant_asin, 'PRICE-PEER');
     assert.equal(bound.presentation.selected_sku_screenshot_data_uri, uri);
     assert.equal(bound.presentation.selected_sku_screenshot_status, 'verified');
     assert.equal(bound.selection_checks.vision, true);
@@ -1793,8 +1594,14 @@ test('assembly cards show the real quotation photograph and the Terra verdict se
     };
     const verified = display({}, [quote]);
     assert.equal(verified.checks.vision_status, 'passed');
+    const firstPhoto = verified.html.match(/<div class="plinth-photo">([\s\S]*?)<\/div>/)?.[1] ?? '';
+    assert.ok(firstPhoto.includes(target) && !firstPhoto.includes(shot) && !firstPhoto.includes(hero));
     assert.ok(verified.figures[0].includes('<figcaption>亚马逊目标变体主图</figcaption>') && verified.figures[0].includes(target));
     assert.ok(verified.figures[1].includes('<figcaption>1688 选定规格与百套结算截图</figcaption>') && verified.figures[1].includes(shot));
+
+    const largeOrder = display({}, [photographedQuote(form, dir, 'exhibit.png', 'current', { sets: 200 })]);
+    assert.equal(largeOrder.presentation.selected_sku_sets, 200);
+    assert.match(largeOrder.figures[1], /1688 选定规格与 200 套结算截图/);
 
     const statuses = [
       ['pending', { spec_match_verdict: 'unknown', component_gaps: ['配件待核'] }, 'gaps_found',
@@ -1910,7 +1717,7 @@ test('only a cost rejection borrows its own card’s 30 percent goods-price targ
       if (card !== unknown) scenario.cost_ledger.source_inputs = { ...scenario.cost_ledger.source_inputs, fx_cny_per_usd: 7.2 };
     }
   }
-  rights.judgments.specific_design_rights.anchor = 0;
+  Object.assign(rights.judgments.specific_design_rights, { anchor: 0, proven_conflict: true });
   const result = scoreBatch(batch, profile);
   result.selection_ledger = { scratched: [
     { form_id: rights.id, label: rights.label, step: '终审', reason: '有已证实的权利冲突', target_goods_cny_for_30pct: 123 },
@@ -1939,7 +1746,7 @@ test('the scratched ledger retains a signed or scenario-derived goods ceiling al
     scenario.cost_ledger.lines.find(line => line.id === 'procurement').amount_usd += 12;
     scenario.cost_ledger.source_inputs = { ...scenario.cost_ledger.source_inputs, fx_cny_per_usd: 7.2 };
   }
-  card.judgments.specific_design_rights.anchor = 0;
+  Object.assign(card.judgments.specific_design_rights, { anchor: 0, proven_conflict: true });
   const result = scoreBatch(batch, profile);
   const [score] = result.candidates;
   const failed = score.screening.conditions.filter(c => c.status === 'fail').map(c => c.id);
@@ -1987,8 +1794,8 @@ test('cards distinguish category average sales from a family median and label fu
   newcomer.review_anomaly_advisory = '已列入观察，暂未发现旧评合并';
   const html = renderReport(score, batch);
   assert.ok(html.includes('已列入观察，暂未发现旧评合并'));
-  assert.ok(html.includes('类目月报每款平均销量'));
-  assert.ok(html.includes('类目均值 T = 27'));
+  assert.equal(score.candidates[0].items[11].score, null);
+  assert.ok(!html.includes('类目均值 T = 27'));
   assert.ok(html.includes('微升级款·参考同功能款定价'));
   assert.ok(!html.includes('销量中位数 T = 27'));
 });
@@ -2019,7 +1826,7 @@ test('the packaging pool shows current and historical rescues without also scrat
     ...structuredClone(template), id, label: '款式-' + id, spec_version: 2,
     selection_checks: id === 'no-proof' ? {} : { needs_another_before_cost_kill: id === 'short' },
   }));
-  batch.candidates[2].judgments.specific_design_rights.anchor = 0;
+  Object.assign(batch.candidates[2].judgments.specific_design_rights, { anchor: 0, proven_conflict: true });
   const result = scoreBatch(batch, profile);
   for (const card of result.candidates) {
     card.queue = 'pending';

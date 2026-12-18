@@ -34,7 +34,7 @@ import { scoreBatch } from './scoring.mjs';
 import { mergeKeepaPayloadsIntoPeerListings } from './raw-ingest.mjs';
 import { extractSpApiFinalistCalibration } from './adapters/index.mjs';
 import { assertNoRawPii, containsSecretToken, sanitizeDiagnosticText, serializeRedactedResultBytes } from './contracts.mjs';
-import { LIFECYCLE_DEFERRAL_REASON, qualifyingPresentationSpecs } from './candidate-specification.mjs';
+import { qualifyingPresentationSpecs } from './candidate-specification.mjs';
 import {
   DEFAULT_CODEX_MODEL,
   DEFAULT_CODEX_SERVICE_TIER,
@@ -91,7 +91,7 @@ const USAGE = [
   '  init            --db <sqlite-path> [--reconcile-crashed]',
   '  export-report   --db <sqlite-path> --batch <batch.json> --profile <profile.json> --output <dir> [--profile-revision <n>] [--discovery <bundle.json>]',
   '  status | resume [--db <sqlite-path>] [--batch-id <id>] [--discovery-radar]  (只读盘面、发现渠道命中率与蓄水池拥挤度)',
-  '  resume [--run | --stop | --limit <N>] [--reconcile-crashed] [--step5-concurrency <N>] [--gate4-concurrency <N>]',
+  '  resume [--run | --stop | --limit <N>] [--intake-only | --stage1-card <reservoir-id> ... | --investigate-card <reservoir-id> ... | --resume-all] [--reconcile-crashed] [--step5-concurrency <N>] [--gate4-concurrency <N>]',
   '  record-card-step --db <sqlite> --batch-id <id> --reservoir-id <id> --step <action> --input <本步实查原件.json>',
   '  trace           --db <sqlite-path> --form <form-id>  (只读，不干扰在途请求)',
   '  reconcile       --db <sqlite-path> --attempt <id> --status <completed|failed|permanently_locked> [--note <text>] [--sif-units <n>] [--ss-mcp-units <n>] [--ss-web-units <n>] [--exa-calls <n>] [--confirmed-zero-charge]',
@@ -108,7 +108,7 @@ const USAGE = [
   '  solve-min-price    --input <spec.json> [--output <out.json>]  (无状态，按 1688 成本算保底定价：求解美亚 30% 毛利最低零售价)',
   `  openai-batch-build --task <${Object.keys(WORKFLOW_RESPONSES_TASKS).join('|')}> --input <items.json> --output <batch.jsonl> [--max-tool-calls <n>]`,
   '  openai-preflight   --input <candidate-spec.json> [--output <out.json>]  (无状态，调用付费 OpenAI 前硬拦截 <30% 毛利与禁售冲突)',
-  '  selection-agent-loop --db <sqlite> --batch-id <id> --report-dir <dir> [--limit <N>] [--api-concurrency <N>] [--step5-concurrency <N>] [--gate4-concurrency <N>] [--evidence-dir <dir>] [--connector-module <只读连接器.mjs>] [--input <历史回执清单.json>] [--max-waves <N>] [--profile <profile.json>]',
+  '  selection-agent-loop --db <sqlite> --batch-id <id> --report-dir <dir> [--limit <N>] [--stage1-card <id> ... | --investigate-card <id> ...] [--api-concurrency <N>] [--step5-concurrency <N>] [--gate4-concurrency <N>] [--evidence-dir <dir>] [--connector-module <只读连接器.mjs>] [--host-dir <主控判断目录>] [--input <历史回执清单.json>] [--max-waves <N>] [--profile <profile.json>]',
   '  prune-local [--scratch-dir <dir>]... [--dry-run] | --apply --allow-path <file>...  (按具体文件核对引用)',
   '  assemble-live-batch --db <sqlite> --spec <live-spec.json> (alias --input) [--profile <profile.json>] [--report-dir <dir>] [--batch-out <batch.json>] [--batch-id <id>] [--as-of <YYYY-MM-DD>] [--output <summary.json>]  (正式实时组装入库、单次同源评分导出与校准落账)',
   '  sp-api-calibrate   --input <sp-api-bundle.json> [--output <out.json>]  (无状态，从只读 SP-API 终审回执提取官方包装尺寸、佣金比例与限售状态)',
@@ -117,7 +117,8 @@ const USAGE = [
   '  daily-batch        --db <sqlite> (--input <daily-batch.json> [--limit <n>] | --from-store [--limit <n>] [--pending-pool | --include-shown] [--dry-run]) [--profile <profile.json>] [--batch-id <id>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (日常第三方工具关键词/榜单主挖 + 社媒辅助 + 1688 源头厂批量入口，或按需从 SQLite 拉取未确认队列；支持滑块暂停续跑)',
   '  daily-batch        --db <sqlite> --recheck <reservoir-id> [--dry-run]  (把指定的已划掉规格重新排入待查蓄水池)',
   '  daily-batch        --db <sqlite> --resume-wait <wait_reason> [--dry-run]  (按缺失证据恢复待核卡)',
-  '  single-product     --db <sqlite> --input <asin-or-post.json> [--rescan] [--profile <profile.json>] [--report-dir <dir>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (单品登记、实查和报告导出；--rescan 重新核对原件；兼容别名 single-dive)',
+  '  single-product     --db <sqlite> --input <asin-or-post.json> [--rescan] [--gate4] [--profile <profile.json>] [--report-dir <dir>] [--output <out.json>] [--as-of <YYYY-MM-DD>]  (单品登记、实查和报告导出；--rescan 重新核对原件；兼容别名 single-dive)',
+  '  --owner-sample-checks <json>  单品、批量组装、报告和续跑按 readSelectionWorkflowLine 返回的 V5 单行哈希补充主人确认的待核项。仅填写已确认的字段，如 {"<owner_sample_check_sha256>":{"form_id":"<form_id>","spec_sha256":"<spec_sha256>","trademark":"neutral_supply_pending","utility_claims":"internal_structure_only","compliance":"material_scope_pending"}}。',
   '  profit-check       --input <profit-spec.json> [--output <out.json>]  (无状态，快速 2027 淡季利润体检 + 非 SIPP 合并费 + <=10mm 改盒可救检测)',
   '  openai-recover     --db <sqlite> --credential-file <json> --attempt-id <id> (alias --attempt) [--task <task> --input <original.json> [--patent-manifest <manifest.json>]] [--output <out.json>]  (GET 恢复原请求，可重建后台任务回执)',
   '  openai-batch-poll  --db <sqlite> --credential-file <json> (--batch-id <id> | --submit-jsonl <batch.jsonl>) [--workflow-manifest <file>] [--attempt <id>] [--download-output] [--output <out.json>]  (Batch API 提交/轮询)',
@@ -305,13 +306,17 @@ async function readJsonFileSafe(absPath, label) {
   }
 }
 
+function assertProfileRevision(revision) {
+  if (!Number.isInteger(revision) || revision < 59) {
+    throw new Phase2CliError('--profile-revision 必须为 >= 59 的整数（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
+  }
+}
+
 async function readScoringProfile(profilePath, revisionOverride) {
   const profile = await readJsonFileSafe(profilePath, '评分配置文件');
   if (revisionOverride) {
     const revision = Number(revisionOverride);
-    if (!Number.isInteger(revision) || revision < 59) {
-      throw new Phase2CliError('--profile-revision 必须为 >= 59 的整数（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
-    }
+    assertProfileRevision(revision);
     profile.revision = revision;
     if (profile.workflow?.scoring_and_ordering) profile.workflow.scoring_and_ordering.revision = revision;
   }
@@ -482,24 +487,8 @@ function enrichBatchAndResultFromStore(boundBatch, store, options = {}) {
       if (Number.isInteger(form?.spec_version) && form.spec_version > 0) {
         cand.spec_version = form.spec_version;
       }
-      if (form?.lifecycle_status === 'deferred' && cand.screening?.strong_date_dependency?.value !== true &&
-        !expectedHtmlSha256 && effectiveRevForSnap >= 59) {
-        if (!Array.isArray(cand.evidence) || cand.evidence.length === 0) {
-          cand.evidence = [{
-            id: 'sqlite-lifecycle-deferred',
-            source: 'SQLite candidate_forms lifecycle',
-            observed_at: (form.updated_at ?? '2026-11-25').slice(0, 10),
-          }];
-        }
-        cand.screening = {
-          ...(cand.screening && typeof cand.screening === 'object' ? cand.screening : {}),
-          strong_date_dependency: {
-            value: true,
-            unit: 'boolean',
-            evidence: [cand.evidence[0].id],
-            reason: LIFECYCLE_DEFERRAL_REASON,
-          },
-        };
+      if (form?.lifecycle_status === 'deferred' && !expectedHtmlSha256 && effectiveRevForSnap >= 59) {
+        cand.screening = { ...cand.screening, lifecycle_deferred: true };
       }
       if (form?.gate1a_result_json) {
         try {
@@ -723,7 +712,7 @@ async function prepareReceiptPreview(source, spec, path, profile, values, testHo
   const memory = await openSelectionPreviewStore(source);
   try {
     return prepareLiveBatch({ store: memory, profile, spec, specBaseDir: dirname(path),
-      asOfDate: values['as-of'], batchId: values['batch-id'],
+      asOfDate: values['as-of'], batchId: values['batch-id'], ownerSampleChecks: values.ownerSampleChecks,
       receiptStoreDir: receiptDirectory(values, spec, path, testHooks), testHooks, deferReview });
   } finally {
     memory.close();
@@ -1048,6 +1037,9 @@ export async function runPhase2Cli(
           'confirmed-zero-charge': { type: 'boolean' },
           enable: { type: 'boolean' },
           gate4: { type: 'boolean' },
+          ...(['single-product', 'single-dive', 'daily-batch', 'assemble-live-batch', 'export-report', 'selection-agent-loop', 'resume'].includes(command) && {
+            'owner-sample-checks': { type: 'string' },
+          }),
           disable: { type: 'boolean' },
           'confirm-auto-recharge-off': { type: 'boolean' },
           'confirm-hard-limit': { type: 'boolean' },
@@ -1108,8 +1100,12 @@ export async function runPhase2Cli(
           limit: { type: 'string' },
           ...(['selection-agent-loop','resume','record-card-step'].includes(command) ? {
             'max-waves': { type: 'string' },
+            'intake-only': { type: 'boolean' },
+            'stage1-card': { type: 'string', multiple: true },
+            'investigate-card': { type: 'string', multiple: true },
+            'resume-all': { type: 'boolean' },
             'resume-surface': { type: 'string' },
-            'api-concurrency': { type: 'string' }, 'evidence-dir': { type: 'string' },
+            'api-concurrency': { type: 'string' }, 'evidence-dir': { type: 'string' }, 'host-dir': { type: 'string' },
             'step5-concurrency': { type: 'string' }, 'gate4-concurrency': { type: 'string' }, stop: { type: 'boolean' }, run: { type: 'boolean' },
             'reservoir-id': { type: 'string' }, step: { type: 'string' },
           } : {}),
@@ -1127,6 +1123,19 @@ export async function runPhase2Cli(
 
     const { values } = parsed;
 
+    async function writeJsonResult(serialized, protectedPaths) {
+      const json = serialized + '\n';
+      if (values.output) await writeSingleFileSafe(values.output, Buffer.from(json, 'utf8'), protectedPaths);
+      streams.stdout.write(json);
+      return 0;
+    }
+
+    if (values['owner-sample-checks']) {
+      const checks = await readJsonFileSafe(resolve(values['owner-sample-checks']), '主人确认的拿样待核项');
+      checkOperatorPayload(checks);
+      values.ownerSampleChecks = checks;
+    }
+
     if (command === 'prune-local') {
       const { pruneLocal } = await import('./cli/prune-local.mjs');
       const result = pruneLocal(testHooks?.repoRoot ?? resolve(THIS_DIR, '..'), {
@@ -1138,6 +1147,11 @@ export async function runPhase2Cli(
 
     // Stateless commands that do not require SQLite.
     if (STATELESS_COMMANDS.has(command)) {
+      async function readInputJson(label) {
+        const inputPath = resolve(requireOption(values.input, 'input'));
+        return { inputPath, spec: await readJsonFileSafe(inputPath, label) };
+      }
+
       if (command === 'fetch-patent-drawings') {
         const patentId = requireOption(values.patent, 'patent');
         const outDir = resolve(requireOption(values.dir, 'dir'));
@@ -1158,9 +1172,7 @@ export async function runPhase2Cli(
           const gap = { ok: false, command, observed_at: observedAt, patent_id: error.patent_id, canonical_id: error.canonical_id,
             patent_url: error.patent_url, legal_status_hint: error.legal_status_hint, drawing_set_complete: false,
             figure_count: 0, figure_urls: [], figure_sha256s: [], saved_files: [], view_gaps: error.view_gaps };
-          const json = `${stringifyCliJson(gap)}\n`;
-          if (values.output) await writeSingleFileSafe(resolve(values.output), Buffer.from(json, 'utf8'), []);
-          streams.stdout.write(json);
+          await writeJsonResult(stringifyCliJson(gap), []);
           streams.stderr.write(`${sanitizeDiagnosticText(error.message)}\n`);
           return 2;
         }
@@ -1172,6 +1184,7 @@ export async function runPhase2Cli(
           canonical_id: fetched.canonical_id,
           patent_url: fetched.patent_url,
           legal_status_hint: fetched.legal_status_hint,
+          ...(fetched.patent_text && { patent_text: fetched.patent_text }),
           figure_count: fetched.figure_urls.length,
           figure_urls: fetched.figure_urls,
           figure_sha256s: fetched.figure_sha256s,
@@ -1180,32 +1193,20 @@ export async function runPhase2Cli(
           saved_files: fetched.saved_paths.map(p => sanitizeCliDisplayPath(p)),
         };
         checkOperatorPayload(manifestOut);
-        const json = `${stringifyCliJson(manifestOut)}\n`;
-        if (values.output) {
-          await writeSingleFileSafe(resolve(values.output), Buffer.from(json, 'utf8'), fetched.saved_paths);
-        }
-        streams.stdout.write(json);
-        return 0;
+        return await writeJsonResult(stringifyCliJson(manifestOut), fetched.saved_paths);
       }
 
       if (command === 'profit-check') {
-        const inputPath = resolve(requireOption(values.input, 'input'));
-        const spec = await readJsonFileSafe(inputPath, '快速利润体检输入文件');
+        const { inputPath, spec } = await readInputJson('快速利润体检输入文件');
         checkOperatorPayload(spec);
         const healthcheck = calculateProfitHealthcheck2027(spec);
         const out = { ok: true, command, healthcheck };
         checkOperatorPayload(out);
-        const json = `${stringifyCliJson(out)}\n`;
-        if (values.output) {
-          await writeSingleFileSafe(resolve(values.output), Buffer.from(json, 'utf8'), [inputPath]);
-        }
-        streams.stdout.write(json);
-        return 0;
+        return await writeJsonResult(stringifyCliJson(out), [inputPath]);
       }
 
       if (command === 'openai-preflight') {
-        const inputPath = resolve(requireOption(values.input, 'input'));
-        const spec = await readJsonFileSafe(inputPath, '付费 OpenAI 预检输入文件');
+        const { inputPath, spec } = await readInputJson('付费 OpenAI 预检输入文件');
         checkOperatorPayload(spec);
         let items = Array.isArray(spec?.candidates) ? spec.candidates : [spec];
         if (isSelectionReceiptBatch(spec)) {
@@ -1227,17 +1228,11 @@ export async function runPhase2Cli(
           results,
         };
         checkOperatorPayload(out);
-        const json = `${stringifyCliJson(out)}\n`;
-        if (values.output) {
-          await writeSingleFileSafe(resolve(values.output), Buffer.from(json, 'utf8'), [inputPath]);
-        }
-        streams.stdout.write(json);
-        return 0;
+        return await writeJsonResult(stringifyCliJson(out), [inputPath]);
       }
 
       if (command === 'rate-lookup') {
-        const inputPath = resolve(requireOption(values.input, 'input'));
-        const spec = await readJsonFileSafe(inputPath, '表外官网费率查证输入文件');
+        const { inputPath, spec } = await readInputJson('表外官网费率查证输入文件');
         checkOperatorPayload(spec);
         const persistPath = values['persist-file'] ? resolve(values['persist-file']) : null;
         let out;
@@ -1288,26 +1283,16 @@ export async function runPhase2Cli(
           };
         }
         checkOperatorPayload(out);
-        const json = `${JSON.stringify(out, null, 2)}\n`;
-        if (values.output) {
-          await writeSingleFileSafe(
-            resolve(values.output),
-            Buffer.from(json, 'utf8'),
-            [inputPath, ...(persistPath ? [persistPath] : [])],
-          );
-        }
-        streams.stdout.write(json);
-        return 0;
+        return await writeJsonResult(JSON.stringify(out, null, 2), [inputPath, ...(persistPath ? [persistPath] : [])]);
       }
       if (command === 'solve-min-price') {
-        const inputPath = resolve(requireOption(values.input, 'input'));
-        const spec = await readJsonFileSafe(inputPath, '定价输入文件');
+        const { inputPath, spec } = await readInputJson('定价输入文件');
         const { quote, mature_price_band, ...assumptions } = spec;
         if (quote && assumptions.fx_cny_per_usd != null && quote.fx_cny_per_usd != null &&
             assumptions.fx_cny_per_usd !== quote.fx_cny_per_usd) throw new Phase2CliError('场景汇率与报价汇率不一致。');
         const solution = solveMinPriceForMargin2027({ ...assumptions,
           min_retail_price_usd: Math.max(29.99, assumptions.min_retail_price_usd ?? 29.99),
-          ...(quote ? { landed_domestic_quote: quote, fx_cny_per_usd: quote.fx_cny_per_usd ?? assumptions.fx_cny_per_usd } : {}),
+          ...(quote ? { bare_goods_quote: quote, fx_cny_per_usd: quote.fx_cny_per_usd ?? assumptions.fx_cny_per_usd } : {}),
         });
         const price = solution.feasible_min_price_usd ?? null;
         const band = mature_price_band?.regular_band_reference ?? mature_price_band?.band ?? mature_price_band;
@@ -1325,14 +1310,10 @@ export async function runPhase2Cli(
           min_retail_price_for_30pct_usd: solution.margin_floor === 0.30 ? price : null,
           mature_band_comparison: comparison,
         };
-        const json = JSON.stringify(out, null, 2) + '\n';
-        if (values.output) await writeSingleFileSafe(values.output, Buffer.from(json), [inputPath]);
-        streams.stdout.write(json);
-        return 0;
+        return await writeJsonResult(JSON.stringify(out, null, 2), [inputPath]);
       }
       if (command === 'price-band') {
-        const inputPath = resolve(requireOption(values.input, 'input'));
-        const payload = await readJsonFileSafe(inputPath, '价位带输入文件');
+        const { inputPath, spec: payload } = await readInputJson('价位带输入文件');
         const rawListings = Array.isArray(payload) ? payload : payload.listings;
         let extraKeepaPayloads = Array.isArray(payload?.keepa_receipts) ? [...payload.keepa_receipts] : [];
         if (Array.isArray(payload?.raw_receipt_files)) {
@@ -1346,9 +1327,7 @@ export async function runPhase2Cli(
         const pbRev = values['profile-revision'] !== undefined
           ? Number(values['profile-revision'])
           : (payload?.profile_revision ?? payload?.options?.profile_revision);
-        if (pbRev !== undefined && (!Number.isInteger(pbRev) || pbRev < 59)) {
-          throw new Phase2CliError('--profile-revision 必须为 >= 59 的整数（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
-        }
+        if (pbRev !== undefined) assertProfileRevision(pbRev);
         const gate0Opts = {
           ...(payload?.gate0_options ?? payload?.options?.gate0_config ?? {}),
           ...(pbRev !== undefined ? { profile_revision: pbRev } : {}),
@@ -1371,12 +1350,7 @@ export async function runPhase2Cli(
           analysis,
           ...(tightened ? { tightened_clusters: tightened } : {}),
         };
-        if (values.output) {
-          const outPath = resolve(values.output);
-          await writeSingleFileSafe(outPath, Buffer.from(`${JSON.stringify(out, null, 2)}\n`, 'utf8'), [inputPath]);
-        }
-        streams.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
-        return 0;
+        return await writeJsonResult(JSON.stringify(out, null, 2), [inputPath]);
       }
 
       if (command === 'contact-sheet') {
@@ -1399,7 +1373,7 @@ export async function runPhase2Cli(
         };
         const cols = parsePositiveGridInt(values.cols, 'cols');
         const rows = parsePositiveGridInt(values.rows, 'rows');
-        const rendered = runPythonContactSheet({
+        const rendered = await runPythonContactSheet({
           inputPath,
           outputPath,
           manifestOut,
@@ -1414,8 +1388,7 @@ export async function runPhase2Cli(
       }
 
       if (command === 'sp-api-calibrate') {
-        const inputPath = resolve(requireOption(values.input, 'input'));
-        const spec = await readJsonFileSafe(inputPath, 'SP-API 终审校参输入文件');
+        const { inputPath, spec } = await readInputJson('SP-API 终审校参输入文件');
         const calibration = extractSpApiFinalistCalibration({
           asin: spec.asin ?? null,
           marketplace_id: spec.marketplace_id ?? spec.marketplaceId ?? 'ATVPDKIKX0DER',
@@ -1436,12 +1409,7 @@ export async function runPhase2Cli(
           fee_category: spec.fee_category ?? null,
         });
         const out = { ok: true, command, calibration };
-        const json = `${JSON.stringify(out, null, 2)}\n`;
-        if (values.output) {
-          await writeSingleFileSafe(resolve(values.output), Buffer.from(json, 'utf8'), [inputPath]);
-        }
-        streams.stdout.write(json);
-        return 0;
+        return await writeJsonResult(JSON.stringify(out, null, 2), [inputPath]);
       }
 
       if (command === 'serve-report') {
@@ -1890,12 +1858,7 @@ export async function runPhase2Cli(
     if (!STORE_COMMANDS.has(command)) throw new Phase2CliError('未知命令。\n' + USAGE);
     const rawDb = ['status','resume'].includes(command) ? values.db ?? resolve(THIS_DIR,'..','.local','state','selection.sqlite') : requireOption(values.db, 'db');
     const dbPath = rawDb === ':memory:' ? ':memory:' : resolve(rawDb);
-    if (values['profile-revision'] !== undefined) {
-      const preRev = Number(values['profile-revision']);
-      if (!Number.isInteger(preRev) || preRev < 59) {
-        throw new Phase2CliError('--profile-revision 必须为 >= 59 的整数（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
-      }
-    }
+    if (values['profile-revision'] !== undefined) assertProfileRevision(Number(values['profile-revision']));
     if (values.profile && ['selection-agent-loop', 'export-report', 'daily-batch', 'single-product', 'single-dive'].includes(command)) {
       const preProf = await readJsonFileSafe(resolve(values.profile), '评分配置文件');
       const effPreRev = values['profile-revision'] !== undefined ? Number(values['profile-revision']) : (preProf?.revision ?? 59);
@@ -1906,10 +1869,7 @@ export async function runPhase2Cli(
     if (values.input && ['daily-batch', 'single-product', 'single-dive'].includes(command)) {
       const preSpec = await readJsonFileSafe(resolve(values.input), `${command} 输入文件`);
       if (preSpec && typeof preSpec === 'object' && !Array.isArray(preSpec) && preSpec.profile_revision !== undefined && values['profile-revision'] === undefined) {
-        const specRev = Number(preSpec.profile_revision);
-        if (!Number.isInteger(specRev) || specRev < 59) {
-          throw new Phase2CliError('--profile-revision 必须为 >= 59 的整数（r50–r58 已冻结归档至 Git 标签 archive/r50-r58-frozen-replay-20261125）。');
-        }
+        assertProfileRevision(Number(preSpec.profile_revision));
       }
     }
     if (command === 'calibration-track') {
@@ -2254,16 +2214,9 @@ export async function runPhase2Cli(
           ...(summary ? { retrospective_summary: summary } : {}),
         };
         checkOperatorPayload(out);
-        const json = `${JSON.stringify(out, null, 2)}\n`;
-        if (values.output) {
-          await writeSingleFileSafe(
-            resolve(values.output),
-            Buffer.from(json, 'utf8'),
-            [...sqlitePaths(dbPath), ...(inputPath ? [inputPath] : [])],
-          );
-        }
-        streams.stdout.write(json);
-        return 0;
+        return await writeJsonResult(JSON.stringify(out, null, 2), [
+          ...sqlitePaths(dbPath), ...(inputPath ? [inputPath] : []),
+        ]);
       }
 
       if (['selection-agent-loop','resume','record-card-step'].includes(command)) {
@@ -2297,7 +2250,7 @@ export async function runPhase2Cli(
           batchOutPath,
           batchId: values['batch-id'] ? values['batch-id'].trim() : null,
           asOfDate: values['as-of'] ? values['as-of'].trim() : null,
-          receiptStoreDir: receiptDirectory(values, spec, inputPath, testHooks), testHooks,
+          receiptStoreDir: receiptDirectory(values, spec, inputPath, testHooks), testHooks, ownerSampleChecks: values.ownerSampleChecks,
           enrichBatchFn: enrichBatchAndResultFromStore,
         });
         const out = {
@@ -2314,16 +2267,9 @@ export async function runPhase2Cli(
           ...(batchOutPath ? { batch_out: sanitizeCliDisplayPath(batchOutPath) } : {}),
         };
         checkOperatorPayload(out);
-        const json = `${stringifyCliJson(out)}\n`;
-        if (values.output) {
-          await writeSingleFileSafe(
-            resolve(values.output),
-            Buffer.from(json, 'utf8'),
-            [...sqlitePaths(dbPath), inputPath, profilePath, ...(batchOutPath ? [batchOutPath] : [])],
-          );
-        }
-        streams.stdout.write(json);
-        return 0;
+        return await writeJsonResult(stringifyCliJson(out), [
+          ...sqlitePaths(dbPath), inputPath, profilePath, ...(batchOutPath ? [batchOutPath] : []),
+        ]);
       }
 
       if (command === 'daily-batch' || command === 'single-product' || command === 'single-dive') {

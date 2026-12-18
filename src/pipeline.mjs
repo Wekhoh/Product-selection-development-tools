@@ -4,9 +4,7 @@ import { canonicalJson, sha256Hex } from './store.mjs';
 import {
   OpenAiAmbiguousOutcomeError,
   SCHEMA_VERSION as EVIDENCE_REVIEW_SCHEMA_VERSION,
-  buildArchivedStage1DecisionsRequests,
-  buildArchivedSplitStage1DecisionsRequests,
-  buildStage1DecisionsRequests,
+  stage1DecisionBuilders, previousPeerTriageRequest,
   build1688SearchRankingDecisionsRequests, buildArchived1688SearchRankingDecisionsRequests,
   buildArchivedSupplier1688RankingRequests, parse1688SearchRankingDecisionsResponses,
   parseStage1DecisionsResponses,
@@ -48,12 +46,14 @@ export async function runSelectionDecision(task, input, { client, policy = {}, i
       ...(images.length && { tile_index: row.tile_index ?? row.idx ?? i % 16 + 1 }) }));
     const legacy = legacyLunaTriageId({ accountScope, candidates, input, sheetBytes: bytes, detail });
     result = await runOptionalStage12LunaTriage({ candidates, ...sheets, targetSpec, imageDetail: detail, gate0Config: input.gate0_options,
-      enabled: true, decisionExecutor: (req, i, oldest, split) => dispatch(req, [oldest, split].filter(Boolean), i, legacy) });
+      enabled: true, decisionExecutor: (req, i, oldest, split) =>
+        dispatch(req, [oldest, split, () => previousPeerTriageRequest(req)].filter(Boolean), i, legacy) });
   } else if (task === 'luna-1688-rank') {
     const offers = input.offers ?? input.items ?? input.listings;
     const params = { offers, targetSpec, ...sheets, offersPerSheet: input.offers_per_sheet, imageDetail: detail };
     const requests = build1688SearchRankingDecisionsRequests(params);
     const archives = [buildArchived1688SearchRankingDecisionsRequests(params), buildArchivedSupplier1688RankingRequests(params)];
+    if (!images.length) archives.push(buildArchivedSupplier1688RankingRequests(params, { metadataOnly: true }));
     const legacy = images.length > 1 ? null : 'luna-1688-' + sha256Hex(canonicalJson([accountScope, offers, targetSpec,
       bytes.length ? sha256Hex(bytes[0]) : null, detail])).slice(0, 32);
     const responses = [], used = [];
@@ -97,6 +97,23 @@ function assertStrictOptionalBoolean(value, label, defaultValue = false) {
   return value;
 }
 
+// Every page has already been admitted against its frozen questions and tiles.
+// Fold counts once, retaining the public items/results alias and refusal semantics.
+function combineTriagePages(pages, expected) {
+  if (pages.length === 1) return pages[0];
+  const items = pages.flatMap(page => page.items);
+  // Old and current metadata pages can be valid separately but omit or repeat rows together.
+  if (items.length !== expected.length || items.some((row, i) => row.candidate_id !== expected[i].candidate_id.trim())) {
+    throw new TypeError('Decisions pages must cover the original candidate list once and in order.');
+  }
+  const summary = { ...pages[0].summary };
+  for (const key of Object.keys(summary)) {
+    summary[key] = key === 'all_refused'
+      ? pages.every(page => page.all_refused)
+      : pages.reduce((total, page) => total + page.summary[key], 0);
+  }
+  return { items, results: items, all_refused: summary.all_refused, summary };
+}
 /**
  * Optional Stage 1–2 `gpt-6-luna` `/v1/decisions` visual & Gate-0 peer triage helper.
  * Preserves deterministic `evaluateGate0CategoryBoundary` (`Product-P3`) and degrades
@@ -126,7 +143,15 @@ export async function runOptionalStage12LunaTriage({
     gate0: evaluateGate0CategoryBoundary(cand ?? {}, frozenGate0Config),
   }));
 
-  let isEnabled = false;
+  let requests = [];
+  const completedChunks = [];
+  const outcome = fields => ({
+    status: 'unavailable', execution_status: 'not_submitted',
+    request_count: requests.length, completed_chunks: completedChunks,
+    deterministic_gate0: deterministicGate0, triage: null, ...fields,
+  });
+
+  let isEnabled;
   try {
     isEnabled = assertStrictOptionalBoolean(enabled, 'enabled', false);
     if (typeof prohibitedThreshold !== 'number' || !Number.isFinite(prohibitedThreshold) || prohibitedThreshold <= 0 || prohibitedThreshold >= 1) {
@@ -136,79 +161,46 @@ export async function runOptionalStage12LunaTriage({
       throw err;
     }
   } catch (optErr) {
-    return {
-      status: 'unavailable',
-      execution_status: 'not_submitted',
+    return outcome({
       error_code: optErr?.code ?? 'INVALID_OPTION',
       reason: sanitizeDiagnosticText(String(optErr?.message || optErr)),
-      request_count: 0,
-      completed_chunks: [],
-      deterministic_gate0: deterministicGate0,
-      triage: null,
-    };
+    });
   }
 
-  let requests;
   let archivedRequests = [];
   let archivedSplit = [];
   try {
-    const buildParams = {
-      candidates: frozenCandidates,
-      targetSpec,
-      contactSheetDataUrl,
-      ...(contactSheetDataUrls ? { contactSheetDataUrls } : {}),
-      imageDetail,
-    };
-    requests = buildStage1DecisionsRequests(buildParams);
-    try {
-      archivedRequests = buildArchivedStage1DecisionsRequests(buildParams);
-      archivedSplit = buildArchivedSplitStage1DecisionsRequests(buildParams);
-    } catch {
-      archivedRequests = [];
+    const builders = stage1DecisionBuilders({
+      candidates: frozenCandidates, targetSpec, contactSheetDataUrl, contactSheetDataUrls: contactSheetDataUrls || null, imageDetail,
+    });
+    requests = builders.current();
+    if (isEnabled) {
+      try {
+        archivedRequests = builders.combined();
+        archivedSplit = builders.split();
+      } catch {
+        archivedRequests = [];
+      }
     }
   } catch (admErr) {
-    return {
-      status: 'unavailable',
-      execution_status: 'not_submitted',
+    return outcome({
       error_code: admErr?.code ?? 'ADMISSION_ERROR',
       reason: sanitizeDiagnosticText(String(admErr?.message || admErr)),
-      request_count: 0,
-      completed_chunks: [],
-      deterministic_gate0: deterministicGate0,
-      triage: null,
-    };
+    });
   }
 
   if (isEnabled !== true) {
-    return {
-      status: 'unavailable',
-      execution_status: 'not_submitted',
-      reason: 'Stage 1–2 Luna Decisions triage is disabled (enabled=false).',
-      request_count: requests.length,
-      completed_chunks: [],
-      deterministic_gate0: deterministicGate0,
-      triage: null,
-    };
+    return outcome({ reason: 'Stage 1–2 Luna Decisions triage is disabled (enabled=false).' });
   }
 
   if (typeof decisionExecutor !== 'function' && (!client || typeof client.createDecision !== 'function')) {
-    return {
-      status: 'unavailable',
-      execution_status: 'not_submitted',
-      reason: 'No OpenAiClient or decisionExecutor supplied for Stage 1–2 Luna Decisions triage.',
-      request_count: requests.length,
-      completed_chunks: [],
-      deterministic_gate0: deterministicGate0,
-      triage: null,
-    };
+    return outcome({ reason: 'No OpenAiClient or decisionExecutor supplied for Stage 1–2 Luna Decisions triage.' });
   }
 
-  const completedChunks = [];
   let activeChunkIdx = 0;
   let activeLogicalId = null;
   try {
-    const responses = [];
-    const usedRequests = [];
+    const pages = [];
     for (let i = 0; i < requests.length; i++) {
       activeChunkIdx = i;
       const baseId = policy?.logicalRequestId ? `${policy.logicalRequestId}-chunk-${i + 1}` : undefined;
@@ -216,16 +208,11 @@ export async function runOptionalStage12LunaTriage({
       if (typeof beforeDispatchGuard === 'function') {
         const guardRes = await beforeDispatchGuard(i);
         if (guardRes && guardRes.allowed === false) {
-          return {
-            status: 'unavailable',
+          return outcome({
             execution_status: completedChunks.length > 0 ? 'partial_aborted_by_guard' : 'not_submitted',
             error_code: guardRes.status ?? 'DISPATCH_GUARD_BLOCKED',
             reason: sanitizeDiagnosticText(String(guardRes.reason || 'Live form guard blocked Stage 1–2 Luna dispatch.')),
-            request_count: requests.length,
-            completed_chunks: completedChunks,
-            deterministic_gate0: deterministicGate0,
-            triage: null,
-          };
+          });
         }
       }
       const chunkPolicy = baseId ? { ...policy, logicalRequestId: baseId } : policy;
@@ -242,7 +229,7 @@ export async function runOptionalStage12LunaTriage({
           provider_response_id: resp.provider_response_id ?? resp.response_id ?? resp.id ?? null,
           content_status: resp.content_status ?? null,
         };
-        return {
+        return outcome({
           status: 'pending_recovery',
           execution_status: 'pending_recovery',
           attempt_id: currentChunk.attempt_id,
@@ -250,11 +237,7 @@ export async function runOptionalStage12LunaTriage({
           provider_response_id: currentChunk.provider_response_id,
           current_chunk: currentChunk,
           reason: sanitizeDiagnosticText('POST /v1/decisions response requires recovery/reconciliation.'),
-          request_count: requests.length,
-          completed_chunks: completedChunks,
-          deterministic_gate0: deterministicGate0,
-          triage: null,
-        };
+        });
       }
       const chunkRec = {
         chunk_index: i,
@@ -272,8 +255,7 @@ export async function runOptionalStage12LunaTriage({
         !isRefusalOnlyChunk &&
         (resp.usable === false || (typeof resp.content_status === 'string' && resp.content_status !== 'usable'))
       ) {
-        return {
-          status: 'unavailable',
+        return outcome({
           execution_status: resp.status ?? 'completed',
           content_status: resp.content_status ?? 'invalid',
           attempt_id: resp.attempt_id ?? null,
@@ -282,72 +264,50 @@ export async function runOptionalStage12LunaTriage({
           reason: sanitizeDiagnosticText(
             `POST /v1/decisions chunk ${i + 1} returned unusable content_status=${resp.content_status ?? 'invalid'}.`,
           ),
-          request_count: requests.length,
-          completed_chunks: completedChunks,
-          deterministic_gate0: deterministicGate0,
-          triage: null,
-        };
+        });
       }
       const ansList = resp?.answers ?? resp?.decisions ?? resp?.response?.answers ?? resp?.response?.decisions;
       const keys = new Set(ansList?.map(ans => ans.name ?? ans.id ?? ans.question_id));
-      usedRequests.push([requests[i], splitReq, archivedReq].find(req => req && req.questions.length === keys.size &&
-        req.questions.every(q => keys.has(q.id))) ?? requests[i]);
-      responses.push(resp);
+      const sent = [requests[i], splitReq, archivedReq].find(req => req && req.questions.length === keys.size &&
+        req.questions.every(q => keys.has(q.id))) ?? requests[i];
+      // Admit each page before another dispatch, including a restored answer.
+      const page = parseStage1DecisionsResponses(frozenCandidates, [resp], {
+        prohibitedThreshold, gate0Config: frozenGate0Config, requests: [sent],
+        contactSheetDataUrl, contactSheetDataUrls: contactSheetDataUrls || null,
+      });
+      if (i + 1 < requests.length && page.items.some(item => item.visual_refused)) {
+        throw new Error('Missing visual decision on page ' + (i + 1));
+      }
+      pages.push(page);
     }
 
-    const triage = parseStage1DecisionsResponses(frozenCandidates, responses, {
-      prohibitedThreshold,
-      gate0Config: frozenGate0Config,
-      requests: usedRequests,
-      contactSheetDataUrl,
-      ...(contactSheetDataUrls ? { contactSheetDataUrls } : {}),
-    });
+    const triage = combineTriagePages(pages, deterministicGate0);
     const anyRefusedChunk = completedChunks.some(c => c.content_status === 'refused');
     if (triage?.all_refused === true || (anyRefusedChunk && triage?.summary?.refusal_count === frozenCandidates.length * 2)) {
-      return {
-        status: 'unavailable',
-        execution_status: 'completed',
-        content_status: 'refused',
+      return outcome({
+        execution_status: 'completed', content_status: 'refused', triage,
         reason: 'All Stage 1–2 Luna Decisions questions were refused by the model.',
-        request_count: requests.length,
-        completed_chunks: completedChunks,
-        deterministic_gate0: deterministicGate0,
-        triage,
-      };
+      });
     }
-    return {
-      status: 'ready',
-      execution_status: 'completed',
-      content_status: 'usable',
-      reason: null,
-      request_count: requests.length,
-      completed_chunks: completedChunks,
-      deterministic_gate0: deterministicGate0,
-      triage,
-    };
+    return outcome({ status: 'ready', execution_status: 'completed', content_status: 'usable', reason: null, triage });
   } catch (err) {
     const currentChunk = {
       chunk_index: activeChunkIdx,
-      attempt_id: err?.attempt_id ?? null,
-      logical_request_id: err?.logical_request_id ?? activeLogicalId,
-      provider_response_id: err?.provider_response_id ?? err?.response_id ?? null,
+      attempt_id: err?.attempt_id ?? completedChunks[activeChunkIdx]?.attempt_id ?? null,
+      logical_request_id: err?.logical_request_id ?? completedChunks[activeChunkIdx]?.logical_request_id ?? activeLogicalId,
+      provider_response_id: err?.provider_response_id ?? err?.response_id ?? completedChunks[activeChunkIdx]?.provider_response_id ?? null,
     };
     if (isAccountFencedPreDispatchError(err)) {
-      return {
-        status: 'unavailable',
+      return outcome({
         execution_status: completedChunks.length > 0 ? 'partial_completed' : 'not_submitted',
         error_code: err.code,
         blocking_attempt_id: err.blocking_attempt_id ?? err.attempt_id ?? null,
         current_chunk: currentChunk,
         reason: sanitizeDiagnosticText(String(err?.message || 'Account fenced by prior pending_recovery attempt.')),
-        request_count: requests.length,
-        completed_chunks: completedChunks,
-        deterministic_gate0: deterministicGate0,
-        triage: null,
-      };
+      });
     }
     const pendingRec = isPendingRecoveryOpenAiError(err);
-    return {
+    return outcome({
       status: pendingRec ? 'pending_recovery' : 'unavailable',
       execution_status: pendingRec
         ? 'pending_recovery'
@@ -359,11 +319,7 @@ export async function runOptionalStage12LunaTriage({
       blocking_attempt_id: err?.blocking_attempt_id ?? null,
       current_chunk: currentChunk,
       reason: sanitizeDiagnosticText(String(err?.message || 'Stage 1–2 Luna triage unavailable.')),
-      request_count: requests.length,
-      completed_chunks: completedChunks,
-      deterministic_gate0: deterministicGate0,
-      triage: null,
-    };
+    });
   }
 }
 
@@ -515,9 +471,8 @@ export async function runOptionalTerraWorkflowTask(taskName, taskInput, {
 
   try {
     const accountScope = policy.accountScope ?? policy.account_scope ?? client?.defaultAccountScope ?? 'openai-default';
-    const currentId = workflowLogicalRequestId(prepared.task, prepared.input, builtRequest, accountScope);
-    const requestId = resp.logical_request_id ?? currentId;
-    const archived = Boolean(prepared.archivedInput && requestId !== currentId);
+    const requestId = resp.logical_request_id ?? workflowLogicalRequestId(prepared.task, prepared.input, builtRequest, accountScope);
+    const archived = prepared.usesArchivedInput(requestId, accountScope);
     const source = archived ? prepared.archivedInput() : prepared.input;
     const parsed = parseWorkflowTaskResult(taskName, resp, source, { archived });
     return {

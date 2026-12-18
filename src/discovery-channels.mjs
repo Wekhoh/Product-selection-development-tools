@@ -24,19 +24,48 @@ export const DISCOVERY_ROUTES = Object.freeze([
   'competitor_keyword_expansion',
 ]);
 
-export const DISCOVERY_CHANNELS = Object.freeze({
-  ss_product_listing: Object.freeze({
-    channel_id: 'ss_product_listing', direction: 2, label: 'Observed Amazon Product Listings',
-    route: 'in_site_product_market', entry_group: 'in_site', provider: 'sellersprite',
-    non_keyword_origin: true, default_opportunity_types: Object.freeze(['unclassified']),
-  }),
-  ss_boutique_storefront_mining: Object.freeze({
-    channel_id: 'ss_boutique_storefront_mining',
+const SITE_MARKET = {
+  route: 'in_site_product_market',
+  entry_group: 'in_site',
+  provider: 'sellersprite',
+};
+const EXTERNAL_SOCIAL = {
+  route: 'social_cross_platform',
+  entry_group: 'social',
+  provider: 'exa',
+};
+const FACTORY_CATALOG = {
+  route: 'supply_factory_cold_start',
+  entry_group: 'factory_catalog',
+  provider: '1688_browser',
+};
+const SELLERSPRITE_KEYWORDS = {
+  route: 'competitor_keyword_expansion',
+  entry_group: 'in_site',
+  provider: 'sellersprite',
+};
+
+function defineChannels(definitions) {
+  const channels = {};
+  for (const [channel_id, fields] of Object.entries(definitions)) {
+    Object.freeze(fields.default_opportunity_types);
+    channels[channel_id] = Object.freeze({ channel_id, ...fields });
+  }
+  return Object.freeze(channels);
+}
+
+export const DISCOVERY_CHANNELS = defineChannels({
+  ss_product_listing: {
+    direction: 1,
+    label: 'Observed Amazon Product Listings',
+    ...SITE_MARKET,
+    non_keyword_origin: true,
+    default_opportunity_types: ['unclassified'],
+  },
+  ss_boutique_storefront_mining: {
     direction: 2,
     label: 'Boutique Multi-Product Storefront Mining',
-    route: 'in_site_product_market',
-    entry_group: 'in_site',
-    provider: 'sellersprite',
+    ...SITE_MARKET,
     tool_hint: 'Paginate parent listings and verify organic breakout sales with SIF. Trial observations only.',
     trial_baseline: Object.freeze({
       min_parents: BUSINESS_THRESHOLDS.boutique_storefront_min_parents,
@@ -48,72 +77,56 @@ export const DISCOVERY_CHANNELS = Object.freeze({
       breakout_min_monthly_revenue_usd: BUSINESS_THRESHOLDS.boutique_breakout_min_monthly_revenue_usd,
     }),
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['steady', 'growth']),
-  }),
-  '1688_rising_potential_lists': Object.freeze({
-    channel_id: '1688_rising_potential_lists',
+    default_opportunity_types: ['steady', 'growth'],
+  },
+  '1688_rising_potential_lists': {
     direction: 4,
     label: '1688 Domestic Rising & Potential Lists',
-    route: 'supply_factory_cold_start',
-    entry_group: 'factory_catalog',
-    provider: '1688_browser',
+    ...FACTORY_CATALOG,
     ranking_kinds: Object.freeze(['domestic_rising', 'new_arrival', 'potential_sourcing', 'source_factory_new_release']),
     tool_hint: 'Domestic trend, sourcing and factory new-release rankings',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['growth', 'supply_gap']),
-  }),
-  crowdfunding_kickstarter_indiegogo: Object.freeze({
-    channel_id: 'crowdfunding_kickstarter_indiegogo',
+    default_opportunity_types: ['growth', 'supply_gap'],
+  },
+  crowdfunding_kickstarter_indiegogo: {
     direction: 5,
     label: 'Kickstarter & Indiegogo Funded Physical Rewards',
-    route: 'social_cross_platform',
-    entry_group: 'social',
-    provider: 'exa',
+    ...EXTERNAL_SOCIAL,
     receipt_providers: EXTERNAL_RECEIPT_PROVIDERS,
     tool_hint: 'Funded physical early-bird rewards on Kickstarter or Indiegogo',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['growth', 'supply_gap']),
-  }),
-  flagship_companion_accessories: Object.freeze({
-    channel_id: 'flagship_companion_accessories',
+    default_opportunity_types: ['growth', 'supply_gap'],
+  },
+  flagship_companion_accessories: {
     direction: 5,
     label: 'Flagship Companion Accessories',
-    route: 'social_cross_platform',
-    entry_group: 'social',
-    provider: 'exa',
+    ...EXTERNAL_SOCIAL,
     receipt_providers: Object.freeze([...EXTERNAL_RECEIPT_PROVIDERS, 'sellersprite', 'sif']),
     minimum_reference_price_usd: BUSINESS_THRESHOLDS.minimum_reference_price_usd,
     tool_hint: 'Real search-query tables for companion accessories, disambiguated by LLM with third-party marks excluded from product and packaging',
     non_keyword_origin: false,
     extract_purchase_phrase: true,
-    default_opportunity_types: Object.freeze(['steady', 'supply_gap']),
-  }),
-  reddit: Object.freeze({
-    channel_id: 'reddit',
+    default_opportunity_types: ['steady', 'supply_gap'],
+  },
+  reddit: {
     direction: 5,
     receipt_providers: Object.freeze([...EXTERNAL_RECEIPT_PROVIDERS, 'sellersprite']),
     label: 'Reddit Niche Communities',
-    route: 'social_cross_platform',
-    entry_group: 'social',
-    provider: 'exa',
+    ...EXTERNAL_SOCIAL,
     tool_hint: 'SellerSprite external_call: social_reddit_search, social_reddit_post_detail, social_reddit_comments; Exa site:reddit.com',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['supply_gap', 'growth', 'steady']),
-  }),
-  pinterest: Object.freeze({
-    channel_id: 'pinterest',
+    default_opportunity_types: ['supply_gap', 'growth', 'steady'],
+  },
+  pinterest: {
     direction: 5,
     receipt_providers: EXTERNAL_RECEIPT_PROVIDERS,
     label: 'Pinterest Visual & DIY Trends',
-    route: 'social_cross_platform',
-    entry_group: 'social',
-    provider: 'exa',
+    ...EXTERNAL_SOCIAL,
     tool_hint: 'web_search_exa (site:pinterest.com)',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['growth', 'steady']),
-  }),
-  x_twitter: Object.freeze({
-    channel_id: 'x_twitter',
+    default_opportunity_types: ['growth', 'steady'],
+  },
+  x_twitter: {
     label: 'X (Twitter) Product Requests & Threads (Deferred)',
     route: 'social_cross_platform',
     entry_group: 'social',
@@ -122,46 +135,36 @@ export const DISCOVERY_CHANNELS = Object.freeze({
     active: false,
     status: 'deferred_blocked',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['growth', 'supply_gap']),
-  }),
-  etsy: Object.freeze({
-    channel_id: 'etsy',
+    default_opportunity_types: ['growth', 'supply_gap'],
+  },
+  etsy: {
     direction: 5,
     receipt_providers: EXTERNAL_RECEIPT_PROVIDERS,
     label: 'Etsy Specialty & Handmade Demand',
-    route: 'social_cross_platform',
-    entry_group: 'social',
-    provider: 'exa',
+    ...EXTERNAL_SOCIAL,
     tool_hint: 'web_search_exa (site:etsy.com)',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['supply_gap', 'steady', 'growth']),
-  }),
-  youtube: Object.freeze({
-    channel_id: 'youtube',
+    default_opportunity_types: ['supply_gap', 'steady', 'growth'],
+  },
+  youtube: {
     direction: 5,
     receipt_providers: EXTERNAL_RECEIPT_PROVIDERS,
     label: 'YouTube Gear, Workflow & DIY Reviews',
-    route: 'social_cross_platform',
-    entry_group: 'social',
-    provider: 'exa',
+    ...EXTERNAL_SOCIAL,
     tool_hint: 'web_search_exa (site:youtube.com)',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['growth', 'supply_gap']),
-  }),
-  specialist_forums_catalogs: Object.freeze({
-    channel_id: 'specialist_forums_catalogs',
+    default_opportunity_types: ['growth', 'supply_gap'],
+  },
+  specialist_forums_catalogs: {
     direction: 5,
     receipt_providers: EXTERNAL_RECEIPT_PROVIDERS,
     label: 'Specialist Vertical Forums & Catalogs',
-    route: 'social_cross_platform',
-    entry_group: 'social',
-    provider: 'exa',
+    ...EXTERNAL_SOCIAL,
     tool_hint: 'web_search_exa (hobbyist forums / trade catalogs)',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['steady', 'supply_gap']),
-  }),
-  google_trends: Object.freeze({
-    channel_id: 'google_trends',
+    default_opportunity_types: ['steady', 'supply_gap'],
+  },
+  google_trends: {
     direction: 1,
     label: 'Google Trends (Web + Shopping 5-Yr)',
     route: 'demand_signals_trends',
@@ -169,76 +172,57 @@ export const DISCOVERY_CHANNELS = Object.freeze({
     provider: 'sellersprite',
     tool_hint: 'keyword_google_trend_4965528d (WEB + SHOPPING 5yr)',
     non_keyword_origin: false,
-    default_opportunity_types: Object.freeze(['growth', 'steady']),
-  }),
-  '1688_factory_cold_start': Object.freeze({
-    channel_id: '1688_factory_cold_start',
+    default_opportunity_types: ['growth', 'steady'],
+  },
+  '1688_factory_cold_start': {
     direction: 4,
     label: '1688 Source Factory Cold Start',
-    route: 'supply_factory_cold_start',
-    entry_group: 'factory_catalog',
-    provider: '1688_browser',
+    ...FACTORY_CATALOG,
     tool_hint: '1688 read-only factory catalog sweep',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['supply_gap', 'steady']),
-  }),
-  ss_supply_gap_low_rating: Object.freeze({
-    channel_id: 'ss_supply_gap_low_rating',
+    default_opportunity_types: ['supply_gap', 'steady'],
+  },
+  ss_supply_gap_low_rating: {
     direction: 3,
     label: 'SellerSprite Low-Rating High-Sales Pain-Point Screen',
-    route: 'in_site_product_market',
-    entry_group: 'in_site',
-    provider: 'sellersprite',
+    ...SITE_MARKET,
     tool_hint: 'asin_list (rating 3.2-4.1, steady organic sales, price >= $29.99)',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['supply_gap']),
-  }),
-  ss_supply_gap_fbm_low_lqs: Object.freeze({
-    channel_id: 'ss_supply_gap_fbm_low_lqs',
+    default_opportunity_types: ['supply_gap'],
+  },
+  ss_supply_gap_fbm_low_lqs: {
     direction: 3,
     label: 'SellerSprite FBM High-Sales / Low-LQS Mismatch Screen',
-    route: 'in_site_product_market',
-    entry_group: 'in_site',
-    provider: 'sellersprite',
+    ...SITE_MARKET,
     tool_hint: 'asin_list (fulfillment=FBM or low LQS with steady sales, price >= $30)',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['supply_gap']),
-  }),
-  amz_opportunity_explorer: Object.freeze({
-    channel_id: 'amz_opportunity_explorer',
+    default_opportunity_types: ['supply_gap'],
+  },
+  amz_opportunity_explorer: {
     direction: 3,
     label: 'Amazon Opportunity Explorer / Category Demand Report',
-    route: 'in_site_product_market',
-    entry_group: 'in_site',
-    provider: 'sellersprite',
+    ...SITE_MARKET,
     tool_hint: 'category_demand_report_aa94816b',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['growth', 'steady', 'supply_gap']),
-  }),
-  ss_category_steady: Object.freeze({
-    channel_id: 'ss_category_steady',
+    default_opportunity_types: ['growth', 'steady', 'supply_gap'],
+  },
+  ss_category_steady: {
     direction: 3,
     label: 'SellerSprite Steady Category / Leaf BSR Sweep',
-    route: 'in_site_product_market',
-    entry_group: 'in_site',
-    provider: 'sellersprite',
+    ...SITE_MARKET,
     tool_hint: 'category_stats_list / category_top_list',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['steady']),
-  }),
-  ss_related_expansion: Object.freeze({
-    channel_id: 'ss_related_expansion',
+    default_opportunity_types: ['steady'],
+  },
+  ss_related_expansion: {
     direction: 1,
     label: 'SellerSprite Sourced Competitor & Related Expansion',
-    route: 'competitor_keyword_expansion',
-    entry_group: 'in_site',
-    provider: 'sellersprite',
+    ...SELLERSPRITE_KEYWORDS,
     tool_hint: 'keyword_related_list / keyword_asin_list',
     non_keyword_origin: false,
-    default_opportunity_types: Object.freeze(['steady', 'growth']),
-  }),
-  sif_root_opportunities: Object.freeze({
-    channel_id: 'sif_root_opportunities',
+    default_opportunity_types: ['steady', 'growth'],
+  },
+  sif_root_opportunities: {
     direction: 1,
     label: 'SIF Root & Keyword Opportunity Screen',
     route: 'competitor_keyword_expansion',
@@ -246,21 +230,17 @@ export const DISCOVERY_CHANNELS = Object.freeze({
     provider: 'sif',
     tool_hint: 'market_screen_keyword_opportunities',
     non_keyword_origin: false,
-    default_opportunity_types: Object.freeze(['growth', 'steady', 'supply_gap']),
-  }),
-  keyword_library: Object.freeze({
-    channel_id: 'keyword_library',
+    default_opportunity_types: ['growth', 'steady', 'supply_gap'],
+  },
+  keyword_library: {
     direction: 1,
     label: 'Keyword Libraries & Demand Records',
-    route: 'competitor_keyword_expansion',
-    entry_group: 'in_site',
-    provider: 'sellersprite',
+    ...SELLERSPRITE_KEYWORDS,
     tool_hint: 'keyword_research / keyword_mining',
     non_keyword_origin: false,
-    default_opportunity_types: Object.freeze(['growth', 'steady']),
-  }),
-  ss_aba_six_modes: Object.freeze({
-    channel_id: 'ss_aba_six_modes',
+    default_opportunity_types: ['growth', 'steady'],
+  },
+  ss_aba_six_modes: {
     direction: 1,
     label: 'SellerSprite ABA 6-Mode Rank/Surge/Longtail Screen',
     route: 'demand_signals_trends',
@@ -268,68 +248,55 @@ export const DISCOVERY_CHANNELS = Object.freeze({
     provider: 'sellersprite',
     tool_hint: 'aba_research (popular / surge / sustained_growth / potential / longtail)',
     non_keyword_origin: false,
-    default_opportunity_types: Object.freeze(['growth', 'steady', 'supply_gap']),
-  }),
-  ss_title_density_gap: Object.freeze({
-    channel_id: 'ss_title_density_gap',
+    default_opportunity_types: ['growth', 'steady', 'supply_gap'],
+  },
+  ss_title_density_gap: {
     direction: 1,
     label: 'SellerSprite Keyword Title-Density Supply Gap',
-    route: 'competitor_keyword_expansion',
-    entry_group: 'in_site',
-    provider: 'sellersprite',
+    ...SELLERSPRITE_KEYWORDS,
     tool_hint: 'keyword_research (low title density + real buyer search demand)',
     non_keyword_origin: false,
-    default_opportunity_types: Object.freeze(['supply_gap', 'growth']),
-  }),
-  ss_newcomer_low_review: Object.freeze({
-    channel_id: 'ss_newcomer_low_review',
+    default_opportunity_types: ['supply_gap', 'growth'],
+  },
+  ss_newcomer_low_review: {
     direction: 3,
     label: 'SellerSprite <90d Low-Review High-Sales Newcomer Screen',
-    route: 'in_site_product_market',
-    entry_group: 'in_site',
-    provider: 'sellersprite',
+    ...SITE_MARKET,
     tool_hint: 'asin_list (<90d launch, low reviews, organic sales traction, price >= $30)',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['growth', 'supply_gap']),
-  }),
-  ss_us_seller_high_ticket: Object.freeze({
-    channel_id: 'ss_us_seller_high_ticket',
+    default_opportunity_types: ['growth', 'supply_gap'],
+  },
+  ss_us_seller_high_ticket: {
     direction: 3,
     label: 'SellerSprite US-Seller High-Ticket Arbitrage Screen',
-    route: 'in_site_product_market',
-    entry_group: 'in_site',
-    provider: 'sellersprite',
+    ...SITE_MARKET,
     tool_hint: 'asin_list (sellerNation=US, steady sales, price >= $29.99)',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['steady', 'supply_gap']),
-  }),
-  ss_whitehat_launchpad_storefront: Object.freeze({
-    channel_id: 'ss_whitehat_launchpad_storefront',
+    default_opportunity_types: ['steady', 'supply_gap'],
+  },
+  ss_whitehat_launchpad_storefront: {
     direction: 2,
     label: 'White-Hat Successful Newcomer Seller Storefront Mining',
-    route: 'in_site_product_market',
-    entry_group: 'in_site',
-    provider: 'sellersprite',
+    ...SITE_MARKET,
     tool_hint: 'asin_list (last 180d >=$30 successful launches -> seller storefront + SIF ops_get_asin_traffic_trend listingSearch:false)',
     non_keyword_origin: true,
-    default_opportunity_types: Object.freeze(['growth', 'steady']),
-  }),
-  ss_vine_sustained_traction: Object.freeze({
-    channel_id: 'ss_vine_sustained_traction',
+    default_opportunity_types: ['growth', 'steady'],
+  },
+  ss_vine_sustained_traction: {
     label: 'Vine 2/10/30-Tier Post-Review Month-2 Sustained Traction (RETIRED — Non-Goal #3)',
-    route: 'in_site_product_market',
-    entry_group: 'in_site',
-    provider: 'sellersprite',
+    ...SITE_MARKET,
     tool_hint: 'RETIRED per docs/SPEC.md §2 Non-Goal #3 (historical read-only provenance lookup only; never actively recommended)',
     non_keyword_origin: true,
     active: false,
     retired: true,
     status: 'retired_rejected',
-    default_opportunity_types: Object.freeze(['growth', 'steady']),
-  }),
+    default_opportunity_types: ['growth', 'steady'],
+  },
 });
 
 const CHANNEL_ALIASES = Object.freeze({
+  ss_boutique_storefront_reverse: 'ss_boutique_storefront_mining',
+  ss_newcomer_storefront_reverse: 'ss_whitehat_launchpad_storefront',
   boutique_storefront: 'ss_boutique_storefront_mining',
   '1688_domestic_rising': '1688_rising_potential_lists',
   kickstarter: 'crowdfunding_kickstarter_indiegogo',
@@ -426,17 +393,19 @@ export function goesToReservoirCurator(lead) {
 }
 
 export function isStorefrontChannel(id) {
-  return id === 'ss_boutique_storefront_mining' || id === 'ss_whitehat_launchpad_storefront';
+  const channel = resolveChannelMeta(id).channel_id;
+  return channel === 'ss_boutique_storefront_mining' || channel === 'ss_whitehat_launchpad_storefront';
 }
 
 export function storefrontObservation(rows, { sellerId, catalogSeller, summary = {}, complete, observedAt }) {
   if (!Array.isArray(rows) || !rows.length) return null;
   const seller = row => row.seller_id ?? row.sellerId ?? row.seller?.id;
   const identity = sellerId ?? catalogSeller;
-  if (!identity || rows.some(row => (seller(row) ?? catalogSeller) !== identity)) return null;
-  const families = Map.groupBy(rows, row => row.parentAsin ?? row.parent_asin ?? row.parent ??
-    (row.is_parent === true || row.variation_type === 'parent' ? row.asin : undefined));
-  if (families.has(undefined) || (complete === true && families.size < 2)) return null;
+  if (typeof identity !== 'string' || !identity.trim() || rows.some(row => (seller(row) ?? catalogSeller) !== identity)) return null;
+  // Standalone products have no separate parent. Preserve explicit parent groups for variants.
+  const families = Map.groupBy(rows, row => row.parentAsin || row.parent_asin || row.parent ||
+    (/^[A-Z0-9]{10}$/.test(row.asin) ? row.asin : null));
+  if (families.has(null)) return null;
   const catalog = [...families].map(([parent, group]) => {
     const row = group[0];
     // Child-ASIN rows cannot silently stand in for their entire parent's revenue.

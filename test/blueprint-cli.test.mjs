@@ -52,7 +52,12 @@ test('solve-min-price CLI uses the quoted saleable sets and compares with a matu
     mature_price_band: { p25_usd: 50, p75_usd: 60 } };
   const solution = await runJsonCli(['solve-min-price', '--input', file('quote.json', spec)]);
   assert.equal(solution.rc, 0, solution.stderr);
-  assert.equal(solution.out.solution.landed_domestic_usd, 10);
+  assert.equal(solution.out.cost_basis, 'bare_goods_1688');
+  assert.equal(solution.out.solution.bare_goods_usd, 9.5238095238); // 7000 CNY / 105 sets / 7 CNY per USD
+  const goodsOnly = await runJsonCli(['solve-min-price', '--input', file('goods.json', {
+    ...spec, quote: { ...spec.quote, domestic_freight_cny_total: 0 },
+  })]);
+  assert.equal(solution.out.min_retail_price_for_30pct_usd, goodsOnly.out.min_retail_price_for_30pct_usd);
   assert.ok(solution.out.min_retail_price_for_30pct_usd >= 29.99);
   assert.equal(solution.out.mature_band_comparison, 'below_band');
   const historical = await runJsonCli(['solve-min-price', '--input', file('historical.json', {
@@ -110,7 +115,8 @@ test('rights-prescreen CLI uses uncapped background, stores validated results, a
   const section = { status: 'needs_verification', summary: 'Synthetic review needs source confirmation.',
     prescreen_completed: true, registry_unavailable: false,
     citations: [{ right_type: 'us_design_patent', jurisdiction: 'US', title: 'Synthetic public record', url: 'https://example.org/fixture', identifier: null, applies_to_target_spec: null, legal_status: null }] };
-  const parsed = { schema_version: 1, contract: 'RightsAndCompliancePreScreener', specific_design_rights: section,
+  const parsed = { schema_version: 2, contract: 'RightsAndCompliancePreScreener', specific_design_rights: section,
+    remaining_checks: { utility_claims: 'needs_evidence', trademark: 'needs_evidence', compliance: 'needs_evidence' },
     trademark_conflicts: section, trade_duty_alerts: section, applicable_public_requirements: { ...section, frameworks_checked: ['CPSC'] }, atomic_rights: [],
     disclaimer: 'Initial public pre-screen only; this is not final legal clearance or legal advice.' };
   const usage = { input_tokens: 50, output_tokens: 10 };
@@ -153,6 +159,11 @@ test('image attachment magic headers and text privacy use the declared field', (
   const png = 'data:image/png;base64,iVBORw0KGgoA+' + token + 'A'.repeat(3);
   const b64 = png.padEnd(png.length + (4 - png.split(',')[1].length % 4) % 4, '=');
   assert.equal(containsSecretToken({ image_url: b64 }), false);
+  for (const field of ['sheet_images', 'target_images', 'peer_images']) {
+    assert.equal(containsSecretToken({ [field]: [b64] }), false, field);
+    assert.equal(containsSecretToken({ [field]: [b64, token] }), true, field);
+    assert.equal(containsSecretToken({ [field]: [b64.replace('image/png', 'image/webp')] }), true, field);
+  }
   assert.equal(containsSecretToken({ note: b64 }), true);
   assert.equal(containsSecretToken({ image_url: b64.replace('image/png', 'image/webp') }), true);
   // Case-insensitive standard prefixes and packaging PII false-positive regression checks

@@ -1,4 +1,4 @@
-import { assertPlainObject, canonicalJson, sha256Hex } from './utils/objects.mjs';
+import { assertPlainObject, canonicalJson, nonemptyStr, sha256Hex } from './utils/objects.mjs';
 
 export const LIFECYCLE_DEFERRAL_REASON = 'Synchronized from SQLite lifecycle_status: deferred.';
 
@@ -17,6 +17,19 @@ export function reservoirPhysicalIdentity(spec) {
   return canonicalJson(physical);
 }
 
+// A peer can supply the price without supplying the product's reviews, SKU or photograph.
+export function targetListing(candidate, form = candidate?.form) {
+  const price = candidate?.screening?.reference_price_usd;
+  const asin = [form?.target_child_asin, candidate?.target_child_asin, candidate?.target_variant_asin, price?.target_variant_asin]
+    .find(nonemptyStr)?.trim().toUpperCase() ?? null;
+  const same = !nonemptyStr(price?.target_variant_asin) || price.target_variant_asin.trim().toUpperCase() === asin;
+  return {
+    asin,
+    sku: candidate?.target_variant_sku ?? (same ? price?.target_variant_sku ?? candidate?.economics?.target_variant_sku : null) ?? null,
+    tokens: candidate?.target_sku_tokens ?? (same ? price?.target_sku_tokens : undefined),
+  };
+}
+
 export function specificationSha256(form) {
   return sha256Hex(canonicalJson({
     buyer_task: form.buyer_task.trim(),
@@ -33,15 +46,12 @@ export function sameSpecification(form, version, hash) {
   return hash != null || form.spec_version === 1;
 }
 
-export function hasProvenRightsConflictOnCurrentSpec(form) {
-  if (!form) return false;
-  return [form.gate1a_result_json, form.gate1b_result_json].some(raw => {
-    try {
-      const gate = JSON.parse(raw);
-      return gate?.specific_rights_conflict_proven === true && gate.spec_sha256 === form.spec_sha256 &&
-        sameSpecification(form, gate.spec_version, gate.spec_sha256);
-    } catch { return false; }
-  });
+// Keep the pictured variant and the full kit together across investigation and follow-up questions.
+export function investigationTarget(form, entry) {
+  const scope = { form_id: form.form_id, spec_version: form.spec_version ?? 1, spec_sha256: form.spec_sha256 ?? specificationSha256(form) };
+  const target = { ...entry.physical_spec, ...scope, buyer_task: form.buyer_task,
+    saleable_set_composition: entry.form?.saleable_set_composition ?? JSON.parse(form.saleable_set_composition_json ?? 'null') };
+  return { scope, target };
 }
 
 // Frozen batches predate candidate_forms. Reconstruct their original saleable set
@@ -142,12 +152,20 @@ export function scoredEvaluationPeriods(scored, candidateId) {
   });
 }
 
+export function scoredProductExclusions(scored) {
+  const conditions = [scored, ...(scored.operating_periods ?? [])].flatMap(panel => panel.screening?.conditions ?? []);
+  const childProduct = conditions.some(c => c.status === 'fail' && c.reason_code === 'children_product');
+  const dateExclusions = conditions.filter(c => c.id === 'strong_date_dependency' && ['fail', 'defer'].includes(c.status));
+  return {
+    ...(childProduct ? { children_product: true } : {}),
+    ...(dateExclusions.length ? { strong_date_dependency: dateExclusions.some(c => c.input?.reason !== LIFECYCLE_DEFERRAL_REASON) } : {}),
+  };
+}
+
 export function evaluationSpecification(spec, scored) {
-  const dateDeferrals = [scored, ...(scored.operating_periods ?? [])].flatMap(panel =>
-    (panel.screening?.conditions ?? []).filter(condition => condition.id === 'strong_date_dependency' && condition.status === 'defer'));
   return {
     spec_version: spec.spec_version,
     form_spec_sha256: spec.spec_sha256,
-    ...(dateDeferrals.length ? { strong_date_dependency: dateDeferrals.some(c => c.input?.reason !== LIFECYCLE_DEFERRAL_REASON) } : {}),
+    ...scoredProductExclusions(scored),
   };
 }

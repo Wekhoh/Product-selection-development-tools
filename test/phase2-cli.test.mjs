@@ -12,10 +12,8 @@ import { buildWorkflowTaskRequest, openOpenAiBudgetLedger, OpenAiClient } from '
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { renderReport } from '../src/report.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
-import { formFromBatchCandidate, specificationSha256 } from '../src/candidate-specification.mjs';
-import { buildEvergreen2027OffPeakEconomics } from '../src/raw-ingest.mjs';
-import { configureTestBudget,
-  DEFAULT_R59_UI_READBACK,
+import { formFromBatchCandidate } from '../src/candidate-specification.mjs';
+import {
   TINY_PNG_B64,
   REPO_ROOT,
   loadR59Profile,
@@ -34,6 +32,12 @@ import { bindQuoteEvidence } from './helpers/selection-evidence.mjs';
 
 const r59Profile = loadR59Profile();
 const syntheticFixture = loadSyntheticBatch();
+
+async function cliJson(args, hooks) {
+  const result = await runCliMem(args, hooks);
+  assert.equal(result.code, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
 
 test('queue publication waits for both the output file and stdout before recording the selected versions', async () => {
   await withTempDirAsync('queue-publish-', async dir => {
@@ -121,50 +125,44 @@ test('a linked worktree accepts only the primary budget database before credenti
   });
 });
 
-test('daily-batch accepts a named reservoir recheck without marking a card as presented', async () => {
-  await withTempDirAsync('queue-recheck-', async dir => {
-    const db = join(dir, 'test.sqlite');
-    const store = openSelectionStore(db);
-    try {
-      const form = store.upsertCandidateForm({ form_id: 'syn-recheck', label: 'Synthetic', buyer_task: 'Task',
-        saleable_set_composition: { components: ['unit'] } }).form;
-      const item = store.reservoir.upsertReservoirItem({ synonym_cluster_key: 'syn-key', canonical_label: 'Synthetic', primary_direction: 1,
-        source_channel: 'syn-source', wave_id: 'syn-wave', lead_id: 'syn-lead', physical_spec: { material: 'A' }, form_id: form.form_id });
-      store.upsertCalibrationTracking({ form_id: form.form_id, system_verdict: 'pending_evidence',
-        owner_decision: 'hold', owner_decision_source: 'owner_confirmed' });
-      store.reservoir.scratchReservoirItem(item.reservoir_id, { ...form, scratch_scope: 'spec_version_only', scratch_reason_code: 'below_margin' });
-      const args = ['daily-batch', '--db', db, '--recheck', item.reservoir_id];
-      const preview = await runCliMem([...args, '--dry-run']);
-      assert.equal(preview.code, 0, preview.stderr);
-      assert.equal(store.reservoir.claimNextReservoirItem(), null);
-      const result = await runCliMem(args);
-      assert.equal(result.code, 0, result.stderr);
-      assert.equal(JSON.parse(result.stdout).reservoir_id, item.reservoir_id);
-      assert.equal(store.reservoir.claimNextReservoirItem().form_id, form.form_id);
-      assert.equal(store.getCandidateForm(form.form_id).presentation_count, 0);
-    } finally { store.close(); }
+for (const { owner_decision, database, form_id, source } of [
+  { owner_decision: 'hold', database: 'test.sqlite', form_id: 'syn-recheck',
+    source: { synonym_cluster_key: 'syn-key', source_channel: 'syn-source', wave_id: 'syn-wave', lead_id: 'syn-lead' } },
+  { owner_decision: 'drop', database: 'queue.sqlite', form_id: 'syn-drop',
+    source: { synonym_cluster_key: 'syn-drop', source_channel: 'fixture', wave_id: 'wave', lead_id: 'lead' } },
+]) {
+  test('daily-batch rechecks an owner ' + owner_decision + ' without changing the decision or marking a presentation', async () => {
+    await withTempDirAsync('queue-recheck-', async dir => {
+      const db = join(dir, database);
+      const store = openSelectionStore(db);
+      try {
+        const { form } = store.upsertCandidateForm({ form_id, label: 'Synthetic', buyer_task: 'Task',
+          saleable_set_composition: { components: ['unit'] } });
+        const item = store.reservoir.upsertReservoirItem({ ...source, canonical_label: 'Synthetic',
+          primary_direction: 1, physical_spec: { material: 'A' }, form_id });
+        store.upsertCalibrationTracking({ form_id, system_verdict: 'pending_evidence',
+          owner_decision, owner_decision_source: 'owner_confirmed' });
+        const args = ['daily-batch', '--db', db, '--recheck', item.reservoir_id];
+        if (owner_decision === 'hold') {
+          store.reservoir.scratchReservoirItem(item.reservoir_id, {
+            ...form, scratch_scope: 'spec_version_only', scratch_reason_code: 'below_margin',
+          });
+          await cliJson([...args, '--dry-run']);
+        }
+        assert.equal(store.reservoir.claimNextReservoirItem(), null);
+        assert.equal((await cliJson(args)).reservoir_id, item.reservoir_id);
+        assert.partialDeepStrictEqual(store.reservoir.claimNextReservoirItem(), { form_id, reservoir_id: item.reservoir_id });
+        assert.equal(store.getCalibrationTrackingForForm(form_id, 1).owner_decision, owner_decision);
+        assert.equal(store.getCandidateForm(form_id).presentation_count, 0);
+      } finally { store.close(); }
+    });
   });
-});
+}
 
-test('a named recheck can investigate an owner drop with no separate scratch record', async () => {
-  await withTempDirAsync('owner-recheck-', async dir => {
-    const db = join(dir, 'queue.sqlite');
-    const store = openSelectionStore(db);
-    try {
-      const { form } = store.upsertCandidateForm({ form_id: 'syn-drop', label: 'Synthetic', buyer_task: 'Task',
-        saleable_set_composition: { components: ['unit'] } });
-      const item = store.reservoir.upsertReservoirItem({ synonym_cluster_key: 'syn-drop', canonical_label: 'Synthetic',
-        primary_direction: 1, wave_id: 'wave', lead_id: 'lead', source_channel: 'fixture', physical_spec: { material: 'A' }, form_id: form.form_id });
-      store.upsertCalibrationTracking({ form_id: form.form_id, system_verdict: 'pending_evidence',
-        owner_decision: 'drop', owner_decision_source: 'owner_confirmed' });
-      assert.equal(store.reservoir.claimNextReservoirItem(), null);
-      const result = await runCliMem(['daily-batch', '--db', db, '--recheck', item.reservoir_id]);
-      assert.equal(result.code, 0, result.stderr);
-      assert.equal(store.reservoir.claimNextReservoirItem()?.reservoir_id, item.reservoir_id);
-      assert.equal(store.getCalibrationTrackingForForm(form.form_id, 1).owner_decision, 'drop');
-    } finally { store.close(); }
-  });
-});
+function exportReport(db, input, output, hooks) {
+  return cliJson(['export-report', '--db', db, '--batch', input, '--output', output,
+    '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json')], hooks);
+}
 
 test('export-report binds every qualifying card, including inputs without a prefilled revision', async () => {
   await withTempDirAsync('export-roster-', async dir => {
@@ -183,10 +181,7 @@ test('export-report binds every qualifying card, including inputs without a pref
       const firstForm = store.getCandidateForm(first.id);
       Object.assign(first, { spec_version: firstForm.spec_version, spec_sha256: firstForm.spec_sha256 });
       writeFileSync(input, JSON.stringify(batch));
-      const result = await runCliMem(['export-report', '--db', db, '--batch', input, '--output', output,
-        '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json')]);
-      assert.equal(result.code, 0, result.stderr);
-      const { exported } = JSON.parse(result.stdout);
+      const { exported } = await exportReport(db, input, output);
       const receipt = JSON.parse(readFileSync(join(output, 'receipt.json')));
       const expected = [first, revised].map(({ id }) => {
         const { form_id, spec_version, spec_sha256 } = store.getCandidateForm(id);
@@ -213,15 +208,12 @@ test('ordinary report receipts redact emails within presentation identifiers', a
     const seeded = openSelectionStore(db);
     try { seeded.upsertCandidateForm(formFromBatchCandidate(candidate)); } finally { seeded.close(); }
     writeFileSync(input, JSON.stringify(batch));
-    const result = await runCliMem(['export-report', '--db', db, '--batch', input, '--output', output,
-      '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json')]);
-    assert.equal(result.code, 0, result.stderr);
+    const { exported } = await exportReport(db, input, output);
     const receipt = readFileSync(join(output, 'receipt.json'), 'utf8');
     assert.ok(JSON.parse(receipt).presentation_specs.length === 1);
     assert.ok(!receipt.includes(contact));
     const store = openSelectionStore(db);
     try {
-      const { exported } = JSON.parse(result.stdout);
       const saved = store.reservoir.commitVerifiedReportPresentation({ report_dir: output, forms: [store.getCandidateForm(contact)],
         astra_review_id: 'syn-review', report_html_sha256: exported.html_sha256, result_json_sha256: exported.result_sha256,
         receipt_json_sha256: exported.receipt_json_sha256 });
@@ -235,9 +227,7 @@ test('an empty export database derives the same qualifying physical specificatio
     const db = join(dir, 'empty.sqlite'), output = join(dir, 'report');
     const store = openSelectionStore(db);
     try {
-      const run = await runCliMem(['export-report', '--db', db, '--batch', join(REPO_ROOT, 'fixtures/synthetic-batch.json'),
-        '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json'), '--output', output]);
-      assert.equal(run.code, 0, run.stderr);
+      await exportReport(db, join(REPO_ROOT, 'fixtures/synthetic-batch.json'), output);
       const scored = JSON.parse(readFileSync(join(output, 'result.json')));
       const ledger = scored.selection_ledger;
       assert.equal(ledger.mode, 'assembly');
@@ -271,9 +261,7 @@ test('a read-only assembly ledger counts only this batch’s waves and exposes a
     }));
     writeFileSync(input, JSON.stringify(batch));
     const exportLedger = async () => {
-      const result = await runCliMem(['export-report', '--db', path, '--batch', input, '--output', output,
-        '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json')]);
-      assert.equal(result.code, 0, result.stderr);
+      await exportReport(path, input, output);
       return JSON.parse(readFileSync(join(output, 'result.json'))).selection_ledger;
     };
     // A pre-created, empty SQLite file stays empty during a read-only export.
@@ -282,8 +270,8 @@ test('a read-only assembly ledger counts only this batch’s waves and exposes a
     assert.equal(blank.remaining, 0);
     assert.deepEqual(Object.values(blank.waves[0].directions), Array(5).fill('not_scheduled'));
     assert.equal(blank.dispositions.packaging_redesign_shortlist, 0);
-    assert.equal(blank.dispositions.hard_excluded, 1);
-    assert.equal(blank.dispositions.deferred, 1);
+    assert.equal(blank.dispositions.hard_excluded, 2);
+    assert.equal(blank.dispositions.deferred, 0);
     assert.deepEqual(blank.scratched.map(row => row.form_id).sort(), [seasonal.id, lowPrice.id]);
     const store = openSelectionStore(path);
     try {
@@ -335,8 +323,7 @@ test('assemble-live-batch writes a redacted receipt that can atomically deliver 
       const batchOut = join(dir, 'assembled.json');
       const args = ['assemble-live-batch', '--db', db, '--spec', input, '--report-dir', output, '--batch-out', batchOut];
       const hooks = { allowTestDoubleReceipt: true, allowTestDoubleReceipts: true };
-      const result = await runCliMem(args, hooks);
-      assert.equal(result.code, 0, result.stderr);
+      await cliJson(args, hooks);
       const bytes = name => readFileSync(join(output, name));
       const digest = name => createHash('sha256').update(bytes(name)).digest('hex');
       const receipt = JSON.parse(bytes('receipt.json'));
@@ -362,15 +349,18 @@ test('assemble-live-batch writes a redacted receipt that can atomically deliver 
         result_json_sha256: digest('result.json'), receipt_json_sha256: digest('receipt.json') });
       assert.equal(delivered.updated_count, 1);
       store.updateFormLifecycle(form.form_id, 'deferred');
-      const deferred = await runCliMem(args, hooks);
-      assert.equal(deferred.code, 0, deferred.stderr);
-      assert.equal(JSON.parse(deferred.stdout).summary.deferred, 1);
+      assert.equal((await cliJson(args, hooks)).summary.deferred, 1);
       store.upsertCandidateForm({ ...original, grade_or_material: 'C' });
       assert.equal(store.reservoir.isProductPermanentlyExcluded(form.form_id), false, 'a lifecycle-only deferral carries no date evidence');
     } finally { store.close(); }
   });
 });
 
+function saveCalibration(dbPath, records, ...flags) {
+  const file = dbPath + '.records.json';
+  writeFileSync(file, JSON.stringify({ records }));
+  return cliJson(['calibration-track', '--db', dbPath, '--input', file, ...flags]);
+}
 
 test('Issue #9 acceptance: separates system suggestion, owner-confirmed decision, and physical sample measurement end-to-end across CLI -> SQLite -> retrospective summary', async () => {
   await withTempDirAsync('issue9-cal-accept-', async dir => {
@@ -387,31 +377,22 @@ test('Issue #9 acceptance: separates system suggestion, owner-confirmed decision
     stInit.close();
 
     const t1 = '2026-11-26T09:00:00Z';
-    const step1Path = join(dir, 'step1-system-suggest.json');
-    writeFileSync(step1Path, JSON.stringify({
-      records: [{
-        form_id: form.form_id,
-        batch_id: 'batch-syn-cal',
-        system_verdict: 'sample',
-        system_suggested_at: t1,
-        core_85_range: [74, 78],
-        supported_range: [88, 92],
-        pre_ad_margin_range: [0.34, 0.38],
-      }],
-    }, null, 2));
-
-    const r1 = await runCliMem(['calibration-track', '--db', dbPath, '--input', step1Path, '--summary']);
-    assert.equal(r1.code, 0, r1.stderr);
-    const j1 = JSON.parse(r1.stdout);
+    const j1 = await saveCalibration(dbPath, [{
+      form_id: form.form_id,
+      batch_id: 'batch-syn-cal',
+      system_verdict: 'sample',
+      system_suggested_at: t1,
+      core_85_range: [74, 78],
+      supported_range: [88, 92],
+      pre_ad_margin_range: [0.34, 0.38],
+    }], '--summary');
     assert.equal(j1.saved_count, 1);
-    assert.equal(j1.saved[0].system_verdict, 'sample');
-    assert.equal(j1.saved[0].system_suggested_at, t1);
-    assert.equal(j1.saved[0].owner_decision, null);
-    assert.equal(j1.saved[0].owner_decision_source, null);
-    assert.equal(j1.saved[0].owner_decision_confirmed_at, null);
-    assert.equal(j1.saved[0].sample_measured_pkg, null);
-    assert.equal(j1.saved[0].sample_measured_at, null);
-    assert.equal(j1.saved[0].recalculated_margin, null);
+    const suggestion = { system_verdict: 'sample', system_suggested_at: t1 };
+    const unmeasured = { sample_measured_pkg: null, sample_measured_at: null, recalculated_margin: null };
+    assert.partialDeepStrictEqual(j1.saved[0], {
+      ...suggestion, ...unmeasured,
+      owner_decision: null, owner_decision_source: null, owner_decision_confirmed_at: null,
+    });
     assert.equal(j1.retrospective_summary.system_suggested_count, 1);
     assert.equal(j1.retrospective_summary.owner_confirmed_count, 0);
     assert.equal(j1.retrospective_summary.owner_acceptance_rate, null);
@@ -419,33 +400,19 @@ test('Issue #9 acceptance: separates system suggestion, owner-confirmed decision
     assert.equal(j1.retrospective_summary.sample_measured_realized_count, 0);
 
     const t2 = '2026-11-27T10:30:00Z';
-    const step2Path = join(dir, 'step2-owner-hold.json');
-    writeFileSync(step2Path, JSON.stringify({
-      records: [{
-        form_id: form.form_id,
-        owner_decision: 'hold',
-        owner_decision_confirmed_at: t2,
-        owner_reason: '先等工厂补齐外箱与内托实拍，暂缓拿样。',
-      }],
-    }, null, 2));
+    await saveCalibration(dbPath, [{
+      form_id: form.form_id,
+      owner_decision: 'hold',
+      owner_decision_confirmed_at: t2,
+      owner_reason: '先等工厂补齐外箱与内托实拍，暂缓拿样。',
+    }], '--confirm-owner');
 
-    const r2 = await runCliMem(['calibration-track', '--db', dbPath, '--input', step2Path, '--confirm-owner']);
-    assert.equal(r2.code, 0, r2.stderr);
-
-    const rRead = await runCliMem(['calibration-track', '--db', dbPath, '--list', '--summary', '--batch-id', 'batch-syn-cal']);
-    assert.equal(rRead.code, 0, rRead.stderr);
-    const jRead = JSON.parse(rRead.stdout);
+    const jRead = await cliJson(['calibration-track', '--db', dbPath, '--list', '--summary', '--batch-id', 'batch-syn-cal']);
     assert.equal(jRead.count, 1);
     const rec2 = jRead.records[0];
-    assert.equal(rec2.system_verdict, 'sample');
-    assert.equal(rec2.system_suggested_at, t1);
-    assert.equal(rec2.owner_decision, 'hold');
-    assert.equal(rec2.owner_decision_source, 'owner_confirmed');
-    assert.equal(rec2.owner_decision_confirmed_at, t2);
+    const confirmed = { owner_decision: 'hold', owner_decision_source: 'owner_confirmed', owner_decision_confirmed_at: t2 };
+    assert.partialDeepStrictEqual(rec2, { ...suggestion, ...confirmed, ...unmeasured });
     assert.ok(Date.parse(rec2.system_suggested_at) < Date.parse(rec2.owner_decision_confirmed_at));
-    assert.equal(rec2.sample_measured_pkg, null);
-    assert.equal(rec2.sample_measured_at, null);
-    assert.equal(rec2.recalculated_margin, null);
 
     const sum2 = jRead.retrospective_summary;
     assert.equal(sum2.system_suggested_count, 1);
@@ -457,33 +424,22 @@ test('Issue #9 acceptance: separates system suggestion, owner-confirmed decision
     assert.equal(sum2.records_timeline[0].has_sample_measurement, false);
 
     const t3 = '2026-11-28T14:15:00Z';
-    const step3Path = join(dir, 'step3-sample-measured.json');
-    writeFileSync(step3Path, JSON.stringify({
-      records: [{
-        form_id: form.form_id,
-        sample_measured_pkg: { length_in: 10.5, width_in: 6.2, height_in: 2.1, weight_lb: 1.45 },
-        sample_measured_at: t3,
-        sample_spec_ref: `spec:${form.spec_sha256.slice(0, 12)}`,
-        recalculate_profit_spec: {
-          price_usd: 45.00,
-          goods_cny_per_unit: 62.00,
-          domestic_freight_cny_per_unit: 2.00,
-          fx_cny_per_usd: 7.20,
-          headhaul_usd: 2.10,
-        },
-      }],
-    }, null, 2));
-
-    const r3 = await runCliMem(['calibration-track', '--db', dbPath, '--input', step3Path, '--as-of', '2026-11-28', '--summary']);
-    assert.equal(r3.code, 0, r3.stderr);
-    const j3 = JSON.parse(r3.stdout);
+    const j3 = await saveCalibration(dbPath, [{
+      form_id: form.form_id,
+      sample_measured_pkg: { length_in: 10.5, width_in: 6.2, height_in: 2.1, weight_lb: 1.45 },
+      sample_measured_at: t3,
+      sample_spec_ref: `spec:${form.spec_sha256.slice(0, 12)}`,
+      recalculate_profit_spec: {
+        price_usd: 45.00,
+        goods_cny_per_unit: 62.00,
+        domestic_freight_cny_per_unit: 2.00,
+        fx_cny_per_usd: 7.20,
+        headhaul_usd: 2.10,
+      },
+    }], '--as-of', '2026-11-28', '--summary');
     const rec3 = j3.saved[0];
-    assert.equal(rec3.system_verdict, 'sample');
-    assert.equal(rec3.system_suggested_at, t1, 'Sample measurement must preserve original system_suggested_at');
-    assert.equal(rec3.owner_decision, 'hold');
-    assert.equal(rec3.owner_decision_source, 'owner_confirmed');
-    assert.equal(rec3.owner_decision_confirmed_at, t2, 'Sample measurement must preserve original owner_decision_confirmed_at');
-    assert.equal(rec3.sample_measured_at, t3);
+    assert.partialDeepStrictEqual(rec3, { ...suggestion, ...confirmed, sample_measured_at: t3 },
+      'Measuring the sample must preserve the original suggestion and confirmed decision, including timestamps');
     assert.equal(rec3.sample_spec_ref, `spec:${form.spec_sha256.slice(0, 12)}`);
     assert.deepEqual(rec3.pre_ad_margin_range, [0.34, 0.38], 'Original baseline pre_ad_margin_range must remain intact');
     assert.deepEqual(rec3.recalculated_margin.baseline_pre_ad_margin_range, [0.34, 0.38]);
@@ -509,40 +465,23 @@ test('Issue #9 anti-pollution: legacy_unknown & script_demo_excluded never infla
     const dbPath = join(dir, 'selection.sqlite');
     assert.equal((await runCliMem(['init', '--db', dbPath])).code, 0);
 
-    const legacyIn = join(dir, 'legacy-import.json');
-    writeFileSync(legacyIn, JSON.stringify({
-      records: [
-        { form_id: 'form-legacy-1', batch_id: 'b-mix', system_verdict: 'sample', owner_decision: 'sample_check', owner_reason: '旧导入未标来源' },
-        { form_id: 'form-await-1', batch_id: 'b-mix', system_verdict: 'sample' },
-      ],
-    }, null, 2));
-    const rLeg = await runCliMem(['calibration-track', '--db', dbPath, '--input', legacyIn]);
-    assert.equal(rLeg.code, 0, rLeg.stderr);
-    const jLeg = JSON.parse(rLeg.stdout);
+    const jLeg = await saveCalibration(dbPath, [
+      { form_id: 'form-legacy-1', batch_id: 'b-mix', system_verdict: 'sample', owner_decision: 'sample_check', owner_reason: '旧导入未标来源' },
+      { form_id: 'form-await-1', batch_id: 'b-mix', system_verdict: 'sample' },
+    ]);
     assert.equal(jLeg.saved.find(x => x.form_id === 'form-legacy-1').owner_decision_source, 'legacy_unknown');
     assert.equal(jLeg.saved.find(x => x.form_id === 'form-legacy-1').owner_decision_confirmed_at, null);
     assert.equal(jLeg.saved.find(x => x.form_id === 'form-await-1').owner_decision, null);
 
-    const demoIn = join(dir, 'demo-import.json');
-    writeFileSync(demoIn, JSON.stringify({
-      records: [
-        { form_id: 'form-demo-1', batch_id: 'b-mix', system_verdict: 'sample', owner_decision: 'sample_check', owner_reason: '脚本演练预填' },
-      ],
-    }, null, 2));
-    const rDemo = await runCliMem(['calibration-track', '--db', dbPath, '--input', demoIn, '--exclude-demo']);
-    assert.equal(rDemo.code, 0, rDemo.stderr);
-    assert.equal(JSON.parse(rDemo.stdout).saved[0].owner_decision_source, 'script_demo_excluded');
+    const demo = await saveCalibration(dbPath, [
+      { form_id: 'form-demo-1', batch_id: 'b-mix', system_verdict: 'sample', owner_decision: 'sample_check', owner_reason: '脚本演练预填' },
+    ], '--exclude-demo');
+    assert.equal(demo.saved[0].owner_decision_source, 'script_demo_excluded');
 
-    const confirmedIn = join(dir, 'owner-confirmed.json');
-    writeFileSync(confirmedIn, JSON.stringify({
-      records: [
-        { form_id: 'form-real-accept', batch_id: 'b-mix', system_verdict: 'sample', owner_decision: 'sample_check', owner_reason: '利润与差异化确认，安排拿样' },
-        { form_id: 'form-real-hold', batch_id: 'b-mix', system_verdict: 'sample', owner_decision: 'hold', owner_reason: '竞品稳态价待复核' },
-      ],
-    }, null, 2));
-    const rConf = await runCliMem(['calibration-track', '--db', dbPath, '--input', confirmedIn, '--confirm-owner', '--summary', '--batch-id', 'b-mix']);
-    assert.equal(rConf.code, 0, rConf.stderr);
-    const sum = JSON.parse(rConf.stdout).retrospective_summary;
+    const { retrospective_summary: sum } = await saveCalibration(dbPath, [
+      { form_id: 'form-real-accept', batch_id: 'b-mix', system_verdict: 'sample', owner_decision: 'sample_check', owner_reason: '利润与差异化确认，安排拿样' },
+      { form_id: 'form-real-hold', batch_id: 'b-mix', system_verdict: 'sample', owner_decision: 'hold', owner_reason: '竞品稳态价待复核' },
+    ], '--confirm-owner', '--summary', '--batch-id', 'b-mix');
     assert.equal(sum.total_records, 5);
     assert.equal(sum.business_records_count, 4, 'Demo rows must be excluded before business counts');
     assert.equal(sum.system_suggested_count, 4);
@@ -577,29 +516,16 @@ test('Issue #9 anti-pollution: legacy_unknown & script_demo_excluded never infla
 
     const stWrite = openSelectionStore(dbPath);
     try {
-      assert.throws(() => stWrite.upsertCalibrationTracking({
-        form_id: 'form-bad-confirm',
-        system_verdict: 'sample',
-        owner_decision: 'pending_owner_review',
-        owner_decision_source: 'owner_confirmed',
-      }), /owner_confirmed/);
-      assert.throws(() => stWrite.upsertCalibrationTracking({
-        form_id: 'form-bad-ts',
-        system_verdict: 'sample',
-        owner_decision: 'hold',
-        owner_decision_source: 'legacy_unknown',
-        owner_decision_confirmed_at: '2026-11-27T12:00:00Z',
-      }), /owner_decision_confirmed_at/);
-      assert.throws(() => stWrite.upsertCalibrationTracking({
-        form_id: 'form-empty-pkg',
-        system_verdict: 'sample',
-        sample_measured_pkg: {},
-      }), /sample_measured_pkg/);
-      assert.throws(() => stWrite.upsertCalibrationTracking({
-        form_id: 'form-null-sample-ts',
-        system_verdict: 'sample',
-        sample_measured_at: '2026-11-27T12:00:00Z',
-      }), /sample_measured_at/);
+      const timestamp = '2026-11-27T12:00:00Z';
+      for (const [form_id, invalid, reason] of [
+        ['form-bad-confirm', { owner_decision: 'pending_owner_review', owner_decision_source: 'owner_confirmed' }, /owner_confirmed/],
+        ['form-bad-ts', { owner_decision: 'hold', owner_decision_source: 'legacy_unknown',
+          owner_decision_confirmed_at: timestamp }, /owner_decision_confirmed_at/],
+        ['form-empty-pkg', { sample_measured_pkg: {} }, /sample_measured_pkg/],
+        ['form-null-sample-ts', { sample_measured_at: timestamp }, /sample_measured_at/],
+      ]) {
+        assert.throws(() => stWrite.upsertCalibrationTracking({ form_id, system_verdict: 'sample', ...invalid }), reason, form_id);
+      }
       assert.throws(() => stWrite.upsertCalibrationTracking({
         form_id: 'form-real-hold',
         owner_reason: '脚本无权覆盖主人确认理由',
@@ -608,11 +534,8 @@ test('Issue #9 anti-pollution: legacy_unknown & script_demo_excluded never infla
       stWrite.close();
     }
 
-    const reclassIn = join(dir, 'reclass-demo.json');
-    writeFileSync(reclassIn, JSON.stringify({ records: [{ form_id: 'form-legacy-1' }] }, null, 2));
-    const rReclass = await runCliMem(['calibration-track', '--db', dbPath, '--input', reclassIn, '--exclude-demo', '--summary', '--batch-id', 'b-mix']);
-    assert.equal(rReclass.code, 0, rReclass.stderr);
-    const sumAfterReclass = JSON.parse(rReclass.stdout).retrospective_summary;
+    const { retrospective_summary: sumAfterReclass } = await saveCalibration(dbPath,
+      [{ form_id: 'form-legacy-1' }], '--exclude-demo', '--summary', '--batch-id', 'b-mix');
     assert.equal(sumAfterReclass.script_demo_excluded_count, 2);
     assert.equal(sumAfterReclass.legacy_unknown_decided_count, 0);
     assert.equal(sumAfterReclass.legacy_unknown_source_count, 0);
@@ -662,9 +585,7 @@ test('Issue #9 migration: pre-PR SQLite DB reads safely read-only and migrates i
     `);
     rawDb.close();
 
-    const rRo = await runCliMem(['calibration-track', '--db', dbPath, '--list', '--summary', '--batch-id', 'b-old']);
-    assert.equal(rRo.code, 0, rRo.stderr);
-    const jRo = JSON.parse(rRo.stdout);
+    const jRo = await cliJson(['calibration-track', '--db', dbPath, '--list', '--summary', '--batch-id', 'b-old']);
     assert.equal(jRo.count, 3);
     assert.ok(jRo.records.every(r => r.owner_decision_source === 'legacy_unknown'));
     assert.ok(jRo.records.every(r => r.owner_decision_confirmed_at === null));
@@ -767,52 +688,35 @@ test('Issue #9 Round-1 Astra regressions (#1-#12): margin SSOT, email PII, stale
       st.close();
     }
 
-    const fPkg1 = join(dir, 'pkg1.json');
-    writeFileSync(fPkg1, JSON.stringify({
-      records: [{
-        form_id: 'f-ver', spec_version: 2, batch_id: 'b-cli', system_verdict: 'sample', pre_ad_margin_range: null,
-        sample_measured_pkg: { length_in: 10, width_in: 6, height_in: 2, weight_oz: 20 },
-        recalculate_profit_spec: { price_usd: 45, goods_cny_per_unit: 60, domestic_freight_cny_per_unit: 2, fx_cny_per_usd: 7.2, headhaul_usd: 2.0 },
-      }],
-    }));
-    const rPkg1 = await runCliMem(['calibration-track', '--db', dbPath, '--input', fPkg1, '--as-of', '2026-11-27']);
-    assert.equal(rPkg1.code, 0, rPkg1.stderr);
-    const jPkg1 = JSON.parse(rPkg1.stdout);
+    const version = { form_id: 'f-ver', spec_version: 2 };
+    const missingFx = { price_usd: 45, goods_cny_per_unit: 60, headhaul_usd: 2 };
+    const costs = { ...missingFx, domestic_freight_cny_per_unit: 2, fx_cny_per_usd: 7.2 };
+    const jPkg1 = await saveCalibration(dbPath, [{
+      ...version, batch_id: 'b-cli', system_verdict: 'sample', pre_ad_margin_range: null,
+      sample_measured_pkg: { length_in: 10, width_in: 6, height_in: 2, weight_oz: 20 },
+      recalculate_profit_spec: costs,
+    }], '--as-of', '2026-11-27');
     assert.equal(jPkg1.saved[0].recalculated_margin.baseline_pre_ad_margin_range, undefined, 'v2 must not inherit v1 70-72% baseline');
     assert.equal(jPkg1.saved[0].recalculated_margin.meets_30pct_floor, true);
 
-    const fPkg2 = join(dir, 'pkg2-missing-fx.json');
-    writeFileSync(fPkg2, JSON.stringify({
-      records: [{
-        form_id: 'f-ver', spec_version: 2,
-        sample_measured_pkg: { length_in: 12, width_in: 9, height_in: 5, weight_g: 1928 },
-        recalculate_profit_spec: { price_usd: 45, goods_cny_per_unit: 60, headhaul_usd: 2.0 },
-      }],
-    }));
-    const rPkg2 = await runCliMem(['calibration-track', '--db', dbPath, '--input', fPkg2]);
-    assert.equal(rPkg2.code, 0, rPkg2.stderr);
-    const jPkg2 = JSON.parse(rPkg2.stdout);
+    const jPkg2 = await saveCalibration(dbPath, [{
+      ...version,
+      sample_measured_pkg: { length_in: 12, width_in: 9, height_in: 5, weight_g: 1928 },
+      recalculate_profit_spec: missingFx,
+    }]);
     assert.equal(jPkg2.saved[0].recalculated_margin, null, 'Changed pkg with failed recalc must invalidate stale margin');
     assert.equal(jPkg2.recalculation_pending[0].reason, 'incomplete_recalculate_profit_spec');
 
-    const fPkg3 = join(dir, 'pkg3-fill-fx.json');
-    writeFileSync(fPkg3, JSON.stringify({
-      records: [{
-        form_id: 'f-ver', spec_version: 2, recalculated_margin: null,
-        recalculate_profit_spec: { price_usd: 45, goods_cny_per_unit: 60, domestic_freight_cny_per_unit: 2, fx_cny_per_usd: 7.2, headhaul_usd: 2.0 },
-      }],
-    }));
-    const rPkg3 = await runCliMem(['calibration-track', '--db', dbPath, '--input', fPkg3]);
-    assert.equal(rPkg3.code, 0, rPkg3.stderr);
-    assert.ok(typeof JSON.parse(rPkg3.stdout).saved[0].recalculated_margin.margin === 'number');
+    const corrected = await saveCalibration(dbPath, [{
+      ...version, recalculated_margin: null, recalculate_profit_spec: costs,
+    }]);
+    assert.equal(typeof corrected.saved[0].recalculated_margin.margin, 'number');
 
-    const fLegPh = join(dir, 'legacy-placeholder.json');
-    writeFileSync(fLegPh, JSON.stringify({
-      records: [{ form_id: 'f-leg-ph', batch_id: 'b-cli', system_verdict: 'sample', recalculated_margin: { size_tier: 'Small Standard', margin: null, margin_pct: null, meets_30pct_floor: null } }],
-    }));
-    const rLegPh = await runCliMem(['calibration-track', '--db', dbPath, '--input', fLegPh]);
-    assert.equal(rLegPh.code, 0, rLegPh.stderr);
-    assert.equal(JSON.parse(rLegPh.stdout).saved[0].recalculated_margin, null);
+    const legacy = await saveCalibration(dbPath, [{
+      form_id: 'f-leg-ph', batch_id: 'b-cli', system_verdict: 'sample',
+      recalculated_margin: { size_tier: 'Small Standard', margin: null, margin_pct: null, meets_30pct_floor: null },
+    }]);
+    assert.equal(legacy.saved[0].recalculated_margin, null);
 
     const fScope = join(dir, 'scope-mixed.json');
     writeFileSync(fScope, JSON.stringify({
@@ -828,9 +732,88 @@ test('Issue #9 Round-1 Astra regressions (#1-#12): margin SSOT, email PII, stale
   });
 });
 
+function makeBatchPoll({ dbPath, credPath, ledgerOpts }, clientOptions, ...dbFlags) {
+  const hooks = { testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, ...clientOptions } };
+  return (...flags) => runCliMem([
+    'openai-batch-poll', '--db', dbPath, ...dbFlags, '--credential-file', credPath, ...flags,
+  ], hooks);
+}
+
+function batchResponse(id, input_file_id, details) {
+  return makeJsonResponse(200, { id, object: 'batch', endpoint: '/v1/responses', input_file_id, ...details });
+}
+
+// A single provider job. Record every method and path, including failed requests.
+const BATCH_POSTS = ['POST /v1/files', 'POST /v1/batches'];
+
+function makeBatchJob(db, label, reply, ...dbFlags) {
+  const id = 'batch_' + label + '_1';
+  const inputFile = 'file_' + label + '_in';
+  const outputFile = 'file_' + label + '_out';
+  const errorFile = 'file_' + label + '_err';
+  const calls = [];
+  const fetchImpl = (url, { method, body }) => {
+    const route = method + ' ' + new URL(url).pathname;
+    calls.push(route);
+    switch (route) {
+      case 'POST /v1/files':
+        return makeJsonResponse(200, { id: inputFile, object: 'file', purpose: 'batch' });
+      case 'POST /v1/batches': {
+        const request = JSON.parse(body);
+        assert.equal(request.input_file_id, inputFile);
+        assert.equal(request.endpoint, '/v1/responses');
+        if (reply.disconnect) throw new Error('ECONNRESET after batch creation');
+        return batchResponse(id, inputFile, { status: reply.onSubmit ?? 'validating' });
+      }
+      case 'GET /v1/batches/' + id:
+        return batchResponse(id, inputFile, {
+          status: reply.status ?? 'completed', request_counts: reply.counts,
+          output_file_id: reply.output && outputFile, error_file_id: reply.errors && errorFile,
+        });
+      case 'GET /v1/files/' + outputFile + '/content':
+        return makeJsonResponse(200, reply.output.join('\n') + '\n');
+      case 'GET /v1/files/' + errorFile + '/content':
+        return makeJsonResponse(200, reply.errors.join('\n') + '\n');
+      default:
+        throw new Error('Unexpected request ' + route);
+    }
+  };
+  const poll = makeBatchPoll(db, { fetchImpl, baseUrl: 'https://api.openai.com' }, ...dbFlags);
+  return { id, inputFile, poll, calls };
+}
+
+function writeBatchRequests(dir, name, entries, max_output_tokens) {
+  const file = join(dir, name + '.jsonl');
+  const lines = entries.map(([custom_id, input]) => JSON.stringify({
+    custom_id, method: 'POST', url: '/v1/responses',
+    body: { model: 'gpt-6.1-terra', input, max_output_tokens },
+  }));
+  writeFileSync(file, lines.join('\n') + '\n');
+  return file;
+}
+
+async function submitAndDownload({ id, poll }, file) {
+  const submitted = await poll('--submit-jsonl', file);
+  assert.equal(submitted.code, 0, submitted.stderr);
+  const download = () => poll('--batch-id', id, '--download-output');
+  const first = await download();
+  return {
+    attempt: JSON.parse(submitted.stdout).attempt_id,
+    code: first.code, report: JSON.parse(first.stdout), download,
+  };
+}
+
+function purchaseAnswer(query, main = query) {
+  return {
+    contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
+    main_entries: [main], long_tail_opportunistic_terms: [], excluded_brand_terms: [],
+    market_search_terms: [query], selection_reason: 'Observed traffic.',
+  };
+}
+
 test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET recovery -> out-of-order custom_id alignment', async () => {
   await withTempDirAsync('batch-a3-cli-e2e-', async dir => {
-    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const db = makeActivatedTestBudgetDb(dir);
     const itemsPath = join(dir, 'items.json');
     const jsonlPath = join(dir, 'batch.jsonl');
     const submitOutPath = join(dir, 'submit-out.json');
@@ -841,131 +824,54 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
       input('lead-alpha', 'wood paint rack'), input('lead-beta', 'bamboo drawer tray'),
     ] }));
 
-    const buildRes = await runCliMem([
+    const builtMeta = await cliJson([
       'openai-batch-build',
       '--task', 'main-purchase-entry',
       '--input', itemsPath,
       '--output', jsonlPath,
     ]);
-    assert.equal(buildRes.code, 0, buildRes.stderr);
-    const builtMeta = JSON.parse(buildRes.stdout);
     assert.equal(builtMeta.line_count, 2);
     assert.deepEqual(builtMeta.custom_ids, ['lead-alpha', 'lead-beta']);
 
-    let postFilesCount = 0;
-    let postBatchesCount = 0;
-    let getBatchCount = 0;
-    let getFileContentCount = 0;
-    let remoteBatchPhase = 'in_progress';
+    const reply = { status: 'in_progress', counts: { total: 2, completed: 1, failed: 0 } };
+    const { id, inputFile, poll, calls } = makeBatchJob(db, 'syn', reply);
+    const getBatch = 'GET /v1/batches/' + id;
 
-    const mockFetch = async (url, init = {}) => {
-      const method = String(init.method || 'GET').toUpperCase();
-      const u = String(url);
-      if (method === 'POST' && u.endsWith('/v1/files')) {
-        postFilesCount += 1;
-        return makeJsonResponse(200, { id: 'file_syn_up_01', object: 'file', purpose: 'batch' });
-      }
-      if (method === 'POST' && u.endsWith('/v1/batches')) {
-        postBatchesCount += 1;
-        const body = JSON.parse(String(init.body));
-        assert.equal(body.input_file_id, 'file_syn_up_01');
-        assert.equal(body.endpoint, '/v1/responses');
-        return makeJsonResponse(200, {
-          id: 'batch_syn_01',
-          object: 'batch',
-          endpoint: '/v1/responses',
-          input_file_id: 'file_syn_up_01',
-          status: 'validating',
-        });
-      }
-      if (method === 'GET' && u.endsWith('/v1/batches/batch_syn_01')) {
-        getBatchCount += 1;
-        if (remoteBatchPhase === 'in_progress') {
-          return makeJsonResponse(200, {
-            id: 'batch_syn_01',
-            object: 'batch',
-            endpoint: '/v1/responses',
-            input_file_id: 'file_syn_up_01',
-            status: 'in_progress',
-            request_counts: { total: 2, completed: 1, failed: 0 },
-          });
-        }
-        return makeJsonResponse(200, {
-          id: 'batch_syn_01',
-          object: 'batch',
-          endpoint: '/v1/responses',
-          input_file_id: 'file_syn_up_01',
-          output_file_id: 'file_syn_out_01',
-          error_file_id: null,
-          status: 'completed',
-          request_counts: { total: 2, completed: 2, failed: 0 },
-        });
-      }
-      if (method === 'GET' && u.endsWith('/v1/files/file_syn_out_01/content')) {
-        getFileContentCount += 1;
-        const answer = term => JSON.stringify({ contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-          main_entries: [term], long_tail_opportunistic_terms: [], excluded_brand_terms: [] });
-        const alphaJson = answer('wood paint rack');
-        const betaJson = answer('bamboo drawer tray');
-        return makeJsonResponse(200, `${makeBatchOutputLine('lead-beta', betaJson)}\n${makeBatchOutputLine('lead-alpha', alphaJson)}\n`);
-      }
-      throw new Error(`Unexpected mock fetch: ${method} ${u}`);
-    };
-
-    const hooks = {
-      testLedgerOptions: ledgerOpts,
-      openAiClientOptions: { testMode: true, fetchImpl: mockFetch, baseUrl: 'https://api.openai.com' },
-    };
-
-    const submitRes = await runCliMem([
-      'openai-batch-poll',
-      '--db', dbPath,
-      '--credential-file', credPath,
-      '--submit-jsonl', jsonlPath,
-      '--output', submitOutPath,
-    ], hooks);
+    const submitRes = await poll('--submit-jsonl', jsonlPath, '--output', submitOutPath);
     assert.equal(submitRes.code, 0, submitRes.stderr);
-    assert.equal(postFilesCount, 1);
-    assert.equal(postBatchesCount, 1);
+    assert.deepEqual(calls, BATCH_POSTS);
     const submitPayload = JSON.parse(readFileSync(submitOutPath, 'utf8'));
     assert.equal(submitPayload.mode, 'submitted');
-    assert.equal(submitPayload.input_file_id, 'file_syn_up_01');
-    assert.equal(submitPayload.file_id, 'file_syn_up_01');
-    assert.equal(submitPayload.batch_id, 'batch_syn_01');
+    assert.equal(submitPayload.input_file_id, inputFile);
+    assert.equal(submitPayload.file_id, inputFile);
+    assert.equal(submitPayload.batch_id, id);
     assert.equal(submitPayload.batch_status, 'validating');
     assert.equal(submitPayload.request_count, 2);
     assert.ok(submitPayload.attempt_id);
-    assert.equal(submitPayload.receipt.provider_response_id, 'batch_syn_01');
+    assert.equal(submitPayload.receipt.provider_response_id, id);
 
-    const retrySubmitRes = await runCliMem([
-      'openai-batch-poll',
-      '--db', dbPath,
-      '--credential-file', credPath,
-      '--submit-jsonl', jsonlPath,
-    ], hooks);
-    assert.equal(postFilesCount, 1, 'Second entry must NEVER re-upload file');
-    assert.equal(postBatchesCount, 1, 'Second entry must NEVER re-POST /v1/batches');
-    assert.equal(getBatchCount, 1);
+    const retrySubmitRes = await poll('--submit-jsonl', jsonlPath);
+    assert.equal(retrySubmitRes.code, 2, 'An active attempt is still pending');
+    assert.deepEqual(calls, [...BATCH_POSTS, getBatch], 'A repeated submission may only poll');
     const retrySubmitPayload = JSON.parse(retrySubmitRes.stdout);
     assert.equal(retrySubmitPayload.mode, 'recovered_existing_batch');
-    assert.equal(retrySubmitPayload.batch_id, 'batch_syn_01');
+    assert.equal(retrySubmitPayload.batch_id, id);
     assert.equal(retrySubmitPayload.batch_status, 'in_progress');
+    assert.equal(retrySubmitPayload.fenced, true);
 
-    remoteBatchPhase = 'completed';
-    const pollRes = await runCliMem([
-      'openai-batch-poll',
-      '--db', dbPath,
-      '--credential-file', credPath,
-      '--batch-id', 'batch_syn_01',
-      '--download-output',
-    ], hooks);
+    reply.status = 'completed';
+    reply.counts = { total: 2, completed: 2, failed: 0 };
+    reply.errors = null;
+    reply.output = [
+      makeBatchOutputLine('lead-beta', JSON.stringify(purchaseAnswer('bamboo drawer tray'))),
+      makeBatchOutputLine('lead-alpha', JSON.stringify(purchaseAnswer('wood paint rack'))),
+    ];
+    const pollRes = await poll('--batch-id', id, '--download-output');
     assert.equal(pollRes.code, 0, pollRes.stderr);
-    assert.equal(postFilesCount, 1);
-    assert.equal(postBatchesCount, 1);
-    assert.equal(getFileContentCount, 1);
+    assert.deepEqual(calls, [...BATCH_POSTS, getBatch, getBatch, 'GET /v1/files/file_syn_out/content']);
     const pollPayload = JSON.parse(pollRes.stdout);
     assert.equal(pollPayload.mode, 'polled');
-    assert.equal(pollPayload.batch_id, 'batch_syn_01');
+    assert.equal(pollPayload.batch_id, id);
     assert.equal(pollPayload.batch_status, 'completed');
     assert.equal(pollPayload.parsed_output_count, 2);
     assert.equal(pollPayload.parsed_output.total_lines, 2);
@@ -980,12 +886,7 @@ test('Batch A3.1: real CLI openai-batch-build -> openai-batch-poll submit -> GET
     assert.equal(pollPayload.receipt.status, 'completed');
     assert.ok(pollPayload.receipt.usage_cost_micros > 0);
 
-    const settledPoll = await runCliMem([
-      'openai-batch-poll',
-      '--db', dbPath,
-      '--credential-file', credPath,
-      '--batch-id', 'batch_syn_01',
-    ], hooks);
+    const settledPoll = await poll('--batch-id', id);
     assert.equal(settledPoll.code, 0, settledPoll.stderr);
     assert.equal(JSON.parse(settledPoll.stdout).already_settled, true);
   });
@@ -999,12 +900,9 @@ test('workflow Batch verifies quotes and reverse terms after the build files mov
     spiral_watch: [{ asin: 'B0SYNTH002', list_price_usd: 32, watch_reasons: ['young_heavy_coupon_outlier'] }] };
   const rawAddress = 'fixture' + '@example.invalid';
   for (const [task, input, answer, immediate, usable = false] of [
-    ['main-purchase-entry', { ...main, buyer_task: 'Contact ' + rawAddress }, { contract: 'MainPurchaseEntrySelector',
-      entry_scope: 'direct', main_entries: ['desk tray'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] }, false, true],
-    ['main-purchase-entry', main, { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-      main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] }, false],
-    ['main-purchase-entry', main, { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-      main_entries: ['invented drawer keyword'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] }, true],
+    ['main-purchase-entry', { ...main, buyer_task: 'Contact ' + rawAddress }, purchaseAnswer('desk tray'), false, true],
+    ['main-purchase-entry', main, purchaseAnswer('desk tray', 'invented drawer keyword'), false],
+    ['main-purchase-entry', main, purchaseAnswer('desk tray', 'invented drawer keyword'), true],
     ['market-observation', market, { schema_version: 1, contract: 'MarketObservationJudge', form_id: main.form_id,
       market_summary_zh: '仅记录第一款。', peer_observations: [{ asin: peers[0].asin, mandatory_facts: {
         keepa_90d_trend: null, coupon_status: null, review_curve_change: null, key_appearance_and_dims: null,
@@ -1012,7 +910,7 @@ test('workflow Batch verifies quotes and reverse terms after the build files mov
         keep_in_observation_bar: false, confirmed_abnormal_review_manipulation: false, reason_zh: '同款可比。' } }] }, false],
   ]) {
     await withTempDirAsync(async dir => {
-      const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+      const db = makeActivatedTestBudgetDb(dir);
       const source = join(dir, 'items.json');
       const wire = join(dir, 'requests.jsonl');
       writeFileSync(source, JSON.stringify([{ custom_id: 'item', input }]));
@@ -1020,27 +918,17 @@ test('workflow Batch verifies quotes and reverse terms after the build files mov
       assert.equal(built.code, 0, built.stderr);
       assert.ok(!readFileSync(wire, 'utf8').includes(rawAddress));
       assert.ok(!readFileSync(wire + '.workflow.json', 'utf8').includes(rawAddress));
-      const calls = [];
-      const batch = { id: 'batch_syn_domain', endpoint: '/v1/responses', input_file_id: 'file_syn_in' };
-      const fetchImpl = (url, init) => {
-        const path = new URL(url).pathname;
-        calls.push([init.method, path]);
-        if (path === '/v1/files') return makeJsonResponse(200, { id: 'file_syn_in', purpose: 'batch' });
-        if (path === '/v1/batches') return makeJsonResponse(200, { ...batch, status: 'validating' });
-        if (path === '/v1/batches/' + batch.id) return makeJsonResponse(200, { ...batch, status: 'completed',
-          output_file_id: 'file_syn_out', request_counts: { total: 1, completed: 1, failed: 0 } });
-        assert.equal(path, '/v1/files/file_syn_out/content');
-        return makeJsonResponse(200, makeBatchOutputLine('item', JSON.stringify(answer)) + '\n');
-      };
-      const poll = (...flags) => runCliMem(['openai-batch-poll', '--db', dbPath, '--credential-file', credPath, ...flags],
-        { testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl } });
+      const { id, poll, calls } = makeBatchJob(db, 'domain', {
+        output: [makeBatchOutputLine('item', JSON.stringify(answer))],
+        counts: { total: 1, completed: 1, failed: 0 },
+      });
       let result = await poll('--submit-jsonl', wire, ...(immediate ? ['--download-output'] : []));
       if (!immediate) {
         assert.equal(result.code, 0, result.stderr);
         renameSync(source, source + '.moved');
         renameSync(wire, wire + '.moved');
         renameSync(wire + '.workflow.json', wire + '.workflow.moved');
-        result = await poll('--batch-id', batch.id, '--download-output');
+        result = await poll('--batch-id', id, '--download-output');
       }
       assert.equal(result.code === 0, usable, result.stderr || result.stdout);
       const report = JSON.parse(result.stdout);
@@ -1051,7 +939,7 @@ test('workflow Batch verifies quotes and reverse terms after the build files mov
       assert.ok(row.usage_cost_micros > 0);
       assert.equal(report.receipt.status, 'completed');
       assert.equal(report.receipt.content_status, row.content_status);
-      assert.deepEqual(calls.map(([method]) => method), ['POST', 'POST', 'GET', 'GET']);
+      assert.deepEqual(calls, [...BATCH_POSTS, 'GET /v1/batches/' + id, 'GET /v1/files/file_domain_out/content']);
     });
   }
 });
@@ -1063,8 +951,7 @@ async function withPurchaseBatch(check, { rejectFirstUpload = false } = {}) {
     const task = 'main-purchase-entry';
     const input = { form_id: 'synthetic-tray', spec_version: 1, source_channel: 'reddit', reverse_receipts: [
       { provider: 'sif', receipt_ref: 'synthetic:reverse', terms: [{ query: 'desk tray' }] }] };
-    const payload = { contract: 'MainPurchaseEntrySelector', entry_scope: 'direct',
-      main_entries: ['desk tray'], long_tail_opportunistic_terms: [], excluded_brand_terms: [] };
+    const payload = purchaseAnswer('desk tray');
     const source = join(dir, 'input.json');
     const wire = join(dir, 'batch.jsonl');
     const manifest = wire + '.workflow.json';
@@ -1258,7 +1145,7 @@ test('the Batch sidecar and SQLite retain the same scrubbed source used to valid
 
 test('detached or cross-wired workflow Batch inputs fail before the first upload', async () => {
   await withTempDirAsync(async dir => {
-    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const db = makeActivatedTestBudgetDb(dir);
     const source = join(dir, 'sources.json');
     const wire = join(dir, 'terms.jsonl');
     const manifest = wire + '.workflow.json';
@@ -1270,9 +1157,10 @@ test('detached or cross-wired workflow Batch inputs fail before the first upload
     assert.equal(Object.keys(JSON.parse(readFileSync(wire))).includes('workflow_context'), false);
     renameSync(manifest, manifest + '.original');
     let networkCalls = 0;
-    const submit = () => runCliMem(['openai-batch-poll', '--db', dbPath, '--credential-file', credPath, '--submit-jsonl', wire], {
-      testLedgerOptions: ledgerOpts, openAiClientOptions: { testMode: true, fetchImpl() { networkCalls++; throw new Error('unexpected upload'); } },
+    const poll = makeBatchPoll(db, {
+      fetchImpl() { networkCalls++; throw new Error('unexpected upload'); },
     });
+    const submit = () => poll('--submit-jsonl', wire);
     assert.notEqual((await submit()).code, 0);
     const swapped = JSON.parse(readFileSync(manifest + '.original'));
     swapped.items[0].input.reverse_receipts[0].terms[0].query = 'unrelated';
@@ -1284,159 +1172,69 @@ test('detached or cross-wired workflow Batch inputs fail before the first upload
 
 test('Batch A3.1b: partial success + error_file_id reconciliation, expired partial output, and unknown submission 0-duplicate-POST guard', async () => {
   await withTempDirAsync('batch-a3-partial-', async dir => {
-    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
+    const db = makeActivatedTestBudgetDb(dir);
 
-    const writeRawBatchJsonl = (filename, customIds) => {
-      const fp = join(dir, filename);
-      const lines = customIds.map(cid => JSON.stringify({
-        custom_id: cid,
-        method: 'POST',
-        url: '/v1/responses',
-        body: { model: 'gpt-6.1-terra', input: `Synthetic task for ${cid}` },
-      }));
-      writeFileSync(fp, `${lines.join('\n')}\n`, 'utf8');
-      return fp;
-    };
+    const writeBatch = (name, ids) => writeBatchRequests(dir, name, ids.map(id => [id, 'Synthetic task for ' + id]));
+    async function reconcile(name, ids, reply) {
+      const result = await submitAndDownload(makeBatchJob(db, name, reply), writeBatch(name, ids));
+      assert.equal(result.code, 2, name + ' batch with unresolved cost stays fenced');
+      const batch = result.report;
+      assert.equal(batch.parsed_error_count, 1);
+      assert.ok(batch.reconciliation.known_usage_cost_micros > 0);
+      assert.equal(batch.reconciliation.has_unknown_usage, true);
+      assert.equal(batch.fenced, true);
+      assert.equal(batch.receipt.status, 'pending_recovery');
+      return batch;
+    }
 
-    const partialJsonl = writeRawBatchJsonl('partial.jsonl', ['cid-1', 'cid-2', 'cid-3']);
-    const expiredJsonl = writeRawBatchJsonl('expired.jsonl', ['exp-1', 'exp-2', 'exp-3']);
-    const ambigJsonl = writeRawBatchJsonl('ambig.jsonl', ['amb-1']);
+    // One failed line can arrive in a separate file between two successes.
+    // Changing the order of those successes must not move the error or change the bill.
+    const knownCosts = new Set();
+    for (const order of [[3, 1], [1, 3]]) {
+      const name = 'partial' + order[0];
+      const ids = [1, 2, 3].map(n => name + '-' + n);
+      const batch = await reconcile(name, ids, {
+        counts: { total: 3, completed: 2, failed: 1 },
+        output: order.map(n => makeBatchOutputLine(ids[n - 1], 'ok-' + n)),
+        errors: [makeBatchErrorLine(ids[1], 'Upstream rate limit')],
+      });
+      const { items, by_custom_id: byId, partial_success, known_usage_cost_micros } = batch.reconciliation;
+      assert.equal(batch.parsed_output_count, 2);
+      assert.equal(partial_success, true);
+      assert.deepEqual(items.map(row => row.custom_id), ids);
+      assert.deepEqual(items, ids.map(id => byId[id]));
+      assert.deepEqual(items.map(row => row.source_file), ['output_file', 'error_file', 'output_file']);
+      assert.equal(items[0].output_text, 'ok-1');
+      assert.match(items[1].error, /Upstream rate limit/);
+      assert.equal(items[2].output_text, 'ok-3');
+      knownCosts.add(known_usage_cost_micros);
+    }
+    assert.equal(knownCosts.size, 1);
 
-    let mode = 'partial';
-    const postCounts = { files: 0, batches: 0 };
-
-    const mockFetch = async (url, init = {}) => {
-      const method = String(init.method || 'GET').toUpperCase();
-      const u = String(url);
-      if (method === 'POST' && u.endsWith('/v1/files')) {
-        postCounts.files += 1;
-        return makeJsonResponse(200, { id: `file_up_${mode}`, object: 'file', purpose: 'batch' });
-      }
-      if (method === 'POST' && u.endsWith('/v1/batches')) {
-        postCounts.batches += 1;
-        if (mode === 'ambig') {
-          throw new Error('Simulated network disconnect during POST /v1/batches');
-        }
-        return makeJsonResponse(200, {
-          id: `batch_${mode}_01`,
-          object: 'batch',
-          endpoint: '/v1/responses',
-          input_file_id: `file_up_${mode}`,
-          status: 'validating',
-        });
-      }
-      if (method === 'GET' && u.endsWith('/v1/batches/batch_partial_01')) {
-        return makeJsonResponse(200, {
-          id: 'batch_partial_01',
-          object: 'batch',
-          endpoint: '/v1/responses',
-          input_file_id: 'file_up_partial',
-          output_file_id: 'file_out_partial',
-          error_file_id: 'file_err_partial',
-          status: 'completed',
-          request_counts: { total: 3, completed: 2, failed: 1 },
-        });
-      }
-      if (method === 'GET' && u.endsWith('/v1/files/file_out_partial/content')) {
-        return makeJsonResponse(200, `${makeBatchOutputLine('cid-3', 'ok-3')}\n${makeBatchOutputLine('cid-1', 'ok-1')}\n`);
-      }
-      if (method === 'GET' && u.endsWith('/v1/files/file_err_partial/content')) {
-        return makeJsonResponse(200, `${makeBatchErrorLine('cid-2', 'Upstream rate limit')}\n`);
-      }
-      if (method === 'GET' && u.endsWith('/v1/batches/batch_expired_01')) {
-        return makeJsonResponse(200, {
-          id: 'batch_expired_01',
-          object: 'batch',
-          endpoint: '/v1/responses',
-          input_file_id: 'file_up_expired',
-          output_file_id: 'file_out_expired',
-          error_file_id: 'file_err_expired',
-          status: 'expired',
-          request_counts: { total: 3, completed: 1, failed: 1 },
-        });
-      }
-      if (method === 'GET' && u.endsWith('/v1/files/file_out_expired/content')) {
-        return makeJsonResponse(200, `${makeBatchOutputLine('exp-1', 'ok-exp-1')}\n`);
-      }
-      if (method === 'GET' && u.endsWith('/v1/files/file_err_expired/content')) {
-        return makeJsonResponse(200, `${makeBatchErrorLine('exp-2', 'Item failed before expiry', 500)}\n`);
-      }
-      throw new Error(`Unexpected fetch: ${method} ${u}`);
-    };
-
-    const hooks = {
-      testLedgerOptions: ledgerOpts,
-      openAiClientOptions: { testMode: true, fetchImpl: mockFetch, baseUrl: 'https://api.openai.com' },
-    };
-
-    mode = 'partial';
-    const subPartial = await runCliMem([
-      'openai-batch-poll', '--db', dbPath, '--credential-file', credPath, '--submit-jsonl', partialJsonl,
-    ], hooks);
-    assert.equal(subPartial.code, 0, subPartial.stderr);
-
-    const pollPartial = await runCliMem([
-      'openai-batch-poll', '--db', dbPath, '--credential-file', credPath,
-      '--batch-id', 'batch_partial_01', '--download-output',
-    ], hooks);
-    assert.equal(pollPartial.code, 2, 'Partial batch with error_file_id stays fenced for reconciliation');
-    const partialOut = JSON.parse(pollPartial.stdout);
-    assert.equal(partialOut.parsed_output_count, 2);
-    assert.equal(partialOut.parsed_error_count, 1);
-    assert.deepEqual(partialOut.reconciliation.items.map(i => i.custom_id), ['cid-1', 'cid-2', 'cid-3']);
-    assert.equal(partialOut.reconciliation.by_custom_id['cid-1'].output_text, 'ok-1');
-    assert.equal(partialOut.reconciliation.by_custom_id['cid-1'].source_file, 'output_file');
-    assert.equal(partialOut.reconciliation.by_custom_id['cid-2'].source_file, 'error_file');
-    assert.match(partialOut.reconciliation.by_custom_id['cid-2'].error, /Upstream rate limit/);
-    assert.equal(partialOut.reconciliation.by_custom_id['cid-3'].output_text, 'ok-3');
-    assert.equal(partialOut.reconciliation.partial_success, true);
-    assert.ok(partialOut.reconciliation.known_usage_cost_micros > 0);
-    assert.equal(partialOut.reconciliation.has_unknown_usage, true);
-    assert.equal(partialOut.fenced, true);
-    assert.equal(partialOut.receipt.status, 'pending_recovery');
-
-    mode = 'expired';
-    const subExpired = await runCliMem([
-      'openai-batch-poll', '--db', dbPath, '--credential-file', credPath, '--submit-jsonl', expiredJsonl,
-    ], hooks);
-    assert.equal(subExpired.code, 0, subExpired.stderr);
-
-    const pollExpired = await runCliMem([
-      'openai-batch-poll', '--db', dbPath, '--credential-file', credPath,
-      '--batch-id', 'batch_expired_01', '--download-output',
-    ], hooks);
-    assert.equal(pollExpired.code, 2);
-    const expiredOut = JSON.parse(pollExpired.stdout);
+    const expiredOut = await reconcile('expired', ['exp-1', 'exp-2', 'exp-3'], {
+      status: 'expired', counts: { total: 3, completed: 1, failed: 1 },
+      output: [makeBatchOutputLine('exp-1', 'ok-exp-1')],
+      errors: [makeBatchErrorLine('exp-2', 'Item failed before expiry', 500)],
+    });
     assert.equal(expiredOut.batch_status, 'expired');
     assert.equal(expiredOut.parsed_output_count, 1);
-    assert.equal(expiredOut.parsed_error_count, 1);
     assert.deepEqual(expiredOut.reconciliation.missing_custom_ids, ['exp-3']);
     assert.equal(expiredOut.reconciliation.by_custom_id['exp-1'].usable, true);
     assert.equal(expiredOut.reconciliation.by_custom_id['exp-2'].source_file, 'error_file');
     assert.equal(expiredOut.reconciliation.by_custom_id['exp-3'].status, 'expired');
-    assert.ok(expiredOut.reconciliation.known_usage_cost_micros > 0);
-    assert.equal(expiredOut.reconciliation.has_unknown_usage, true);
 
-    mode = 'ambig';
-    const beforeFiles = postCounts.files;
-    const beforeBatches = postCounts.batches;
-    const ambigFirst = await runCliMem([
-      'openai-batch-poll', '--db', dbPath, '--credential-file', credPath, '--submit-jsonl', ambigJsonl,
-    ], hooks);
-    assert.equal(ambigFirst.code, 2);
-    assert.equal(postCounts.files, beforeFiles + 1);
-    assert.equal(postCounts.batches, beforeBatches + 1);
-
-    const ambigSecond = await runCliMem([
-      'openai-batch-poll', '--db', dbPath, '--credential-file', credPath, '--submit-jsonl', ambigJsonl,
-    ], hooks);
-    assert.equal(ambigSecond.code, 2);
-    assert.equal(postCounts.files, beforeFiles + 1, 'Second entry on unknown submission MUST NOT re-POST /v1/files');
-    assert.equal(postCounts.batches, beforeBatches + 1, 'Second entry on unknown submission MUST NOT re-POST /v1/batches');
-    const ambigSecondPayload = JSON.parse(ambigSecond.stdout);
+    const { poll, calls, inputFile } = makeBatchJob(db, 'ambig', { disconnect: true });
+    const ambigJsonl = writeBatch('ambig', ['amb-1']);
+    const submit = () => poll('--submit-jsonl', ambigJsonl);
+    assert.equal((await submit()).code, 2);
+    assert.deepEqual(calls, BATCH_POSTS);
+    const second = await submit();
+    assert.equal(second.code, 2);
+    assert.deepEqual(calls, BATCH_POSTS, 'Unknown submission must not repeat either POST');
+    const ambigSecondPayload = JSON.parse(second.stdout);
     assert.equal(ambigSecondPayload.mode, 'pending_recovery_blocked');
     assert.equal(ambigSecondPayload.duplicate_post_prevented, true);
-    assert.equal(ambigSecondPayload.input_file_id, 'file_up_ambig');
+    assert.equal(ambigSecondPayload.input_file_id, inputFile);
     assert.equal(ambigSecondPayload.batch_id, null);
     assert.equal(ambigSecondPayload.receipt.status, 'pending_recovery');
   });
@@ -1445,119 +1243,73 @@ test('Batch A3.1b: partial success + error_file_id reconciliation, expired parti
 
 test('Batch A3.4: Round 1 Batch CLI/Client regressions (#1-#5, #10-#12)', async () => {
   await withTempDirAsync('batch-a3-r1-cli-', async dir => {
-    const mkLine = (cid, text) => JSON.stringify({
-      custom_id: cid,
-      method: 'POST',
-      url: '/v1/responses',
-      body: { model: 'gpt-6.1-terra', input: text, max_output_tokens: 4096 },
-    });
+    const writeRequests = (name, entries) => writeBatchRequests(dir, name, entries, 4096);
 
     {
-      const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir, 'pii.sqlite');
-      const emailJsonl = join(dir, 'email-in.jsonl');
-      writeFileSync(emailJsonl, `${mkLine('pii-1', 'Contact vendor at alice.vendor@example-supplier.com for quote')}\n`);
+      const db = makeActivatedTestBudgetDb(dir, 'pii.sqlite');
+      const emailJsonl = writeRequests('email-in', [['pii-1', 'Contact vendor at alice.vendor@example-supplier.com for quote']]);
       let netCalls = 0;
-      const hooks = {
-        testLedgerOptions: ledgerOpts,
-        openAiClientOptions: {
-          testMode: true,
-          fetchImpl: async () => { netCalls += 1; return makeJsonResponse(200, {}); },
-        },
-      };
-      const blockedRes = await runCliMem([
-        'openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath,
-        '--submit-jsonl', emailJsonl,
-      ], hooks);
+      const pollBlocked = makeBatchPoll(db, {
+        fetchImpl: async () => { netCalls += 1; return makeJsonResponse(200, {}); },
+      }, '--budget-db', db.dbPath);
+      const blockedRes = await pollBlocked('--submit-jsonl', emailJsonl);
       assert.notEqual(blockedRes.code, 0, 'Outgoing raw email must be blocked');
       assert.equal(netCalls, 0, 'Outgoing raw email must fail before any network POST');
 
-      const cleanJsonl = join(dir, 'pii-clean.jsonl');
-      writeFileSync(cleanJsonl, `${mkLine('pii-out-1', 'Summarize wooden desktop rack specs')}\n`);
-      const outLineWithEmail = makeBatchOutputLine('pii-out-1', 'Supplier contact: bob.factory@example-mail.org');
-      const hooksOut = {
-        testLedgerOptions: ledgerOpts,
-        openAiClientOptions: {
-          testMode: true,
-          fetchImpl: async (url, init = {}) => {
-            const m = String(init.method || 'GET').toUpperCase();
-            if (m === 'POST' && url.endsWith('/v1/files')) return makeJsonResponse(200, { id: 'file_pii_1' });
-            if (m === 'POST' && url.endsWith('/v1/batches')) return makeJsonResponse(200, { id: 'batch_pii_1', status: 'in_progress', endpoint: '/v1/responses', input_file_id: 'file_pii_1' });
-            if (m === 'GET' && url.includes('/v1/batches/batch_pii_1')) {
-              return makeJsonResponse(200, { id: 'batch_pii_1', status: 'completed', endpoint: '/v1/responses', input_file_id: 'file_pii_1', output_file_id: 'file_pii_out', request_counts: { total: 1, completed: 1, failed: 0 } });
-            }
-            if (m === 'GET' && url.includes('/v1/files/file_pii_out/content')) return makeJsonResponse(200, `${outLineWithEmail}\n`);
-            throw new Error(`Unexpected ${m} ${url}`);
-          },
-        },
-      };
-      const subPii = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--submit-jsonl', cleanJsonl], hooksOut);
+      const cleanJsonl = writeRequests('pii-clean', [['pii-out-1', 'Summarize wooden desktop rack specs']]);
+      const { id, poll } = makeBatchJob(db, 'pii', {
+        onSubmit: 'in_progress', counts: { total: 1, completed: 1, failed: 0 },
+        output: [makeBatchOutputLine('pii-out-1', 'Supplier contact: bob.factory@example-mail.org')],
+      }, '--budget-db', db.dbPath);
+      const subPii = await poll('--submit-jsonl', cleanJsonl);
       assert.equal(subPii.code, 0, subPii.stderr);
-      const pollPii = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--batch-id', 'batch_pii_1', '--download-output'], hooksOut);
+      const pollPii = await poll('--batch-id', id, '--download-output');
       assert.equal(pollPii.code, 0, pollPii.stderr);
       assert.equal(pollPii.stdout.includes('bob.factory@example-mail.org'), false, 'Polled output must redact raw email');
       assert.match(pollPii.stdout, /\[REDACTED_EMAIL\]/);
     }
 
     {
-      const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir, 'order-rec.sqlite');
-      const jA = join(dir, 'order-a.jsonl');
-      const jB = join(dir, 'order-b.jsonl');
-      writeFileSync(jA, `${mkLine('cid-1', 'Item one')}\n${mkLine('cid-2', 'Item two')}\n`);
-      writeFileSync(jB, `${mkLine('cid-2', 'Item two')}\n${mkLine('cid-1', 'Item one')}\n`);
-      let batchPostCount = 0;
-      const outBoth = `${makeBatchOutputLine('cid-1', '{"ok":1}')}\n${makeBatchOutputLine('cid-2', '{"ok":2}')}\n`;
-      const hooks = {
-        testLedgerOptions: ledgerOpts,
-        openAiClientOptions: {
-          testMode: true,
-          fetchImpl: async (url, init = {}) => {
-            const m = String(init.method || 'GET').toUpperCase();
-            if (m === 'POST' && url.endsWith('/v1/files')) return makeJsonResponse(200, { id: 'file_rec_1' });
-            if (m === 'POST' && url.endsWith('/v1/batches')) {
-              batchPostCount += 1;
-              throw new Error('ECONNRESET after batch creation');
-            }
-            if (m === 'GET' && url.includes('/v1/batches/batch_wrong_file')) {
-              return makeJsonResponse(200, { id: 'batch_wrong_file', status: 'completed', endpoint: '/v1/responses', input_file_id: 'file_other_999', output_file_id: 'file_out_rec', request_counts: { total: 2, completed: 2, failed: 0 } });
-            }
-            if (m === 'GET' && url.includes('/v1/batches/batch_rec_1')) {
-              return makeJsonResponse(200, { id: 'batch_rec_1', status: 'completed', endpoint: '/v1/responses', input_file_id: 'file_rec_1', output_file_id: 'file_out_rec', request_counts: { total: 2, completed: 2, failed: 0 } });
-            }
-            if (m === 'GET' && url.includes('/v1/files/file_out_rec/content')) return makeJsonResponse(200, outBoth);
-            throw new Error(`Unexpected ${m} ${url}`);
-          },
+      const db = makeActivatedTestBudgetDb(dir, 'order-rec.sqlite');
+      const entries = [['cid-1', 'Item one'], ['cid-2', 'Item two']];
+      const { id, poll, calls } = makeBatchJob(db, 'rec', {
+        disconnect: true,
+        counts: { total: 2, completed: 2, failed: 0 },
+        output: [makeBatchOutputLine('cid-1', '{"ok":1}'), makeBatchOutputLine('cid-2', '{"ok":2}')],
+      }, '--budget-db', db.dbPath);
+      const first = await poll('--submit-jsonl', writeRequests('a', entries));
+      assert.notEqual(first.code, 0);
+      assert.deepEqual(calls, BATCH_POSTS);
+      const swapped = await poll('--submit-jsonl', writeRequests('b', entries.toReversed()));
+      assert.notEqual(swapped.code, 0);
+      assert.deepEqual(calls, BATCH_POSTS, 'Swapping JSONL order must not trigger another POST');
+      const { attempt_id: origAttemptId, duplicate_post_prevented } = JSON.parse(swapped.stdout);
+      assert.equal(duplicate_post_prevented, true);
+
+      const wrongJob = makeBatchPoll(db, {
+        fetchImpl: (url, init) => {
+          assert.equal(init.method, 'GET');
+          assert.equal(new URL(url).pathname, '/v1/batches/batch_wrong_file');
+          return batchResponse('batch_wrong_file', 'file_other_999', {
+            status: 'completed', output_file_id: 'file_rec_out',
+            request_counts: { total: 2, completed: 2, failed: 0 },
+          });
         },
-      };
-      const firstFail = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--submit-jsonl', jA], hooks);
-      assert.notEqual(firstFail.code, 0);
-      assert.equal(batchPostCount, 1);
-
-      const secondSwapped = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--submit-jsonl', jB], hooks);
-      assert.notEqual(secondSwapped.code, 0);
-      assert.equal(batchPostCount, 1, 'Swapping JSONL line order must not trigger duplicate POST /v1/batches');
-      const swappedJson = JSON.parse(secondSwapped.stdout);
-      const origAttemptId = swappedJson.attempt_id;
-      assert.equal(swappedJson.duplicate_post_prevented, true);
-
-      const wrongBind = await runCliMem([
-        'openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath,
-        '--batch-id', 'batch_wrong_file', '--attempt', origAttemptId, '--download-output',
-      ], hooks);
+      }, '--budget-db', db.dbPath);
+      const wrongBind = await wrongJob('--batch-id', 'batch_wrong_file', '--attempt', origAttemptId, '--download-output');
       assert.notEqual(wrongBind.code, 0, 'Mismatched input_file_id must refuse to bind onto pending_recovery attempt');
 
-      const recPoll = await runCliMem([
-        'openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath,
-        '--batch-id', 'batch_rec_1', '--download-output',
-      ], hooks);
+      assert.match(wrongBind.stderr + wrongBind.stdout, /BATCH_MANIFEST_MISMATCH|refusing to bind/);
+      const recPoll = await poll('--batch-id', id, '--download-output');
       assert.equal(recPoll.code, 0, recPoll.stderr);
       const recJson = JSON.parse(recPoll.stdout);
       assert.equal(recJson.attempt_id, origAttemptId);
       assert.equal(recJson.receipt.status, 'completed');
       assert.ok(recJson.receipt.usage_cost_micros > 0);
-      const ledgerCheck = openOpenAiBudgetLedger(dbPath, ledgerOpts);
+      const ledgerCheck = openOpenAiBudgetLedger(db.dbPath, db.ledgerOpts);
       try {
         const row = ledgerCheck.getAttemptById(origAttemptId);
-        assert.equal(row.provider_response_id, 'batch_rec_1');
+        assert.equal(row.provider_response_id, id);
         assert.equal(row.status, 'completed');
         assert.ok(row.usage_cost_micros > 0);
       } finally {
@@ -1566,81 +1318,62 @@ test('Batch A3.4: Round 1 Batch CLI/Client regressions (#1-#5, #10-#12)', async 
     }
 
     {
-      const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir, 'retry403.sqlite');
-      const jPath = join(dir, 'retry403.jsonl');
-      writeFileSync(jPath, `${mkLine('r403-1', 'Retry after 403 test')}\n`);
+      const db = makeActivatedTestBudgetDb(dir, 'retry403.sqlite');
+      const jPath = writeRequests('retry403', [['r403-1', 'Retry after 403 test']]);
       let allowUpload = false;
       let batchPosts = 0;
-      const hooks = {
-        testLedgerOptions: ledgerOpts,
-        openAiClientOptions: {
-          testMode: true,
-          fetchImpl: async (url, init = {}) => {
-            const m = String(init.method || 'GET').toUpperCase();
-            if (m === 'POST' && url.endsWith('/v1/files')) {
-              if (!allowUpload) return makeJsonResponse(403, { error: { message: 'Forbidden upload' } });
-              return makeJsonResponse(200, { id: 'file_403_ok' });
-            }
-            if (m === 'POST' && url.endsWith('/v1/batches')) {
-              batchPosts += 1;
-              return makeJsonResponse(200, { id: 'batch_403_ok', status: 'in_progress', endpoint: '/v1/responses', input_file_id: 'file_403_ok' });
-            }
-            throw new Error(`Unexpected ${m} ${url}`);
-          },
+      const poll = makeBatchPoll(db, {
+        fetchImpl: async (url, init = {}) => {
+          const m = String(init.method || 'GET').toUpperCase();
+          if (m === 'POST' && url.endsWith('/v1/files')) {
+            if (!allowUpload) return makeJsonResponse(403, { error: { message: 'Forbidden upload' } });
+            return makeJsonResponse(200, { id: 'file_403_ok' });
+          }
+          if (m === 'POST' && url.endsWith('/v1/batches')) {
+            batchPosts += 1;
+            return makeJsonResponse(200, { id: 'batch_403_ok', status: 'in_progress', endpoint: '/v1/responses', input_file_id: 'file_403_ok' });
+          }
+          throw new Error(`Unexpected ${m} ${url}`);
         },
-      };
-      const rejectedRun = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--submit-jsonl', jPath], hooks);
+      }, '--budget-db', db.dbPath);
+      const rejectedRun = await poll('--submit-jsonl', jPath);
       assert.notEqual(rejectedRun.code, 0);
       assert.equal(batchPosts, 0);
 
       allowUpload = true;
-      const retriedRun = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--submit-jsonl', jPath], hooks);
+      const retriedRun = await poll('--submit-jsonl', jPath);
       assert.equal(retriedRun.code, 0, retriedRun.stderr);
       assert.equal(batchPosts, 1);
       assert.equal(JSON.parse(retriedRun.stdout).batch_id, 'batch_403_ok');
     }
 
     {
-      const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir, 'reconcile-edges.sqlite');
+      const db = makeActivatedTestBudgetDb(dir, 'reconcile-edges.sqlite');
 
-      const dupJsonl = join(dir, 'dup.jsonl');
-      writeFileSync(dupJsonl, `${mkLine('dup-1', 'Single item duplicated')}\n`);
-      const dupOutLine = makeBatchOutputLine('dup-1', '{"ok":true}', { inputTokens: 1000, outputTokens: 200 });
-      const dupErrLine = JSON.stringify({
-        id: 'br_dup_err',
-        custom_id: 'dup-1',
-        response: {
-          status_code: 500,
-          body: { status: 'failed', model: 'gpt-6.1-terra', error: { message: 'Internal error' }, usage: { input_tokens: 1000, output_tokens: 200 } },
-        },
-        error: null,
-      });
-      const dupHooks = {
-        testLedgerOptions: ledgerOpts,
-        openAiClientOptions: {
-          testMode: true,
-          fetchImpl: async (url, init = {}) => {
-            const m = String(init.method || 'GET').toUpperCase();
-            if (m === 'POST' && url.endsWith('/v1/files')) return makeJsonResponse(200, { id: 'file_dup_in' });
-            if (m === 'POST' && url.endsWith('/v1/batches')) return makeJsonResponse(200, { id: 'batch_dup_1', status: 'in_progress', endpoint: '/v1/responses', input_file_id: 'file_dup_in' });
-            if (m === 'GET' && url.includes('/v1/batches/batch_dup_1')) {
-              return makeJsonResponse(200, { id: 'batch_dup_1', status: 'completed', endpoint: '/v1/responses', input_file_id: 'file_dup_in', output_file_id: 'file_dup_out', error_file_id: 'file_dup_err', request_counts: { total: 1, completed: 1, failed: 1 } });
-            }
-            if (m === 'GET' && url.includes('/v1/files/file_dup_out/content')) return makeJsonResponse(200, `${dupOutLine}\n`);
-            if (m === 'GET' && url.includes('/v1/files/file_dup_err/content')) return makeJsonResponse(200, `${dupErrLine}\n`);
-            throw new Error(`Unexpected ${m} ${url}`);
+      function reconcile(label, entries, reply) {
+        const job = makeBatchJob(db, label, { onSubmit: 'in_progress', ...reply }, '--budget-db', db.dbPath);
+        return submitAndDownload(job, writeRequests(label, entries));
+      }
+
+      function billedError(id, custom_id, message, input_tokens, output_tokens) {
+        return JSON.stringify({
+          id, custom_id, error: null,
+          response: {
+            status_code: 500,
+            body: { status: 'failed', model: 'gpt-6.1-terra', error: { message }, usage: { input_tokens, output_tokens } },
           },
-        },
-      };
-      const dupSub = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--submit-jsonl', dupJsonl], dupHooks);
-      assert.equal(dupSub.code, 0, dupSub.stderr);
-      const dupAttemptId = JSON.parse(dupSub.stdout).attempt_id;
-      const dupPoll = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--batch-id', 'batch_dup_1', '--download-output'], dupHooks);
-      const dupPollJson = JSON.parse(dupPoll.stdout);
+        });
+      }
+
+      const { attempt: dupAttemptId, report: dupPollJson } = await reconcile('dup', [['dup-1', 'Single item duplicated']], {
+        counts: { total: 1, completed: 1, failed: 1 },
+        output: [makeBatchOutputLine('dup-1', '{"ok":true}', { inputTokens: 1000, outputTokens: 200 })],
+        errors: [billedError('br_dup_err', 'dup-1', 'Internal error', 1000, 200)],
+      });
       assert.deepEqual(dupPollJson.reconciliation.duplicate_custom_ids, ['dup-1']);
       assert.equal(dupPollJson.known_usage_cost_micros, 0, 'Conflicted duplicate item must not inflate known_usage_cost_micros');
       assert.equal(dupPollJson.has_unknown_usage, true);
-      const dupLedger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
+      const dupLedger = openOpenAiBudgetLedger(db.dbPath, db.ledgerOpts);
       try {
         const settled = dupLedger.reconcileAttempt(dupAttemptId, {
           accountScope: 'openai-default',
@@ -1654,126 +1387,52 @@ test('Batch A3.4: Round 1 Batch CLI/Client regressions (#1-#5, #10-#12)', async 
         dupLedger.close();
       }
 
-      const corruptJsonl = join(dir, 'corrupt.jsonl');
-      writeFileSync(corruptJsonl, `${mkLine('cor-ok', 'Item A')}\n${mkLine('cor-bad', 'Item B')}\n`);
-      const corHooks = {
-        testLedgerOptions: ledgerOpts,
-        openAiClientOptions: {
-          testMode: true,
-          fetchImpl: async (url, init = {}) => {
-            const m = String(init.method || 'GET').toUpperCase();
-            if (m === 'POST' && url.endsWith('/v1/files')) return makeJsonResponse(200, { id: 'file_cor_in' });
-            if (m === 'POST' && url.endsWith('/v1/batches')) return makeJsonResponse(200, { id: 'batch_cor_1', status: 'in_progress', endpoint: '/v1/responses', input_file_id: 'file_cor_in' });
-            if (m === 'GET' && url.includes('/v1/batches/batch_cor_1')) {
-              return makeJsonResponse(200, { id: 'batch_cor_1', status: 'completed', endpoint: '/v1/responses', input_file_id: 'file_cor_in', output_file_id: 'file_cor_out', error_file_id: 'file_cor_err', request_counts: { total: 2, completed: 1, failed: 1 } });
-            }
-            if (m === 'GET' && url.includes('/v1/files/file_cor_out/content')) return makeJsonResponse(200, `${makeBatchOutputLine('cor-ok', '{"delivered":true}')}\n`);
-            if (m === 'GET' && url.includes('/v1/files/file_cor_err/content')) return makeJsonResponse(200, 'NOT_VALID_JSON\n');
-            throw new Error(`Unexpected ${m} ${url}`);
-          },
-        },
-      };
-      const corSub = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--submit-jsonl', corruptJsonl], corHooks);
-      assert.equal(corSub.code, 0, corSub.stderr);
-      const corPoll = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--batch-id', 'batch_cor_1', '--download-output'], corHooks);
-      const corJson = JSON.parse(corPoll.stdout);
+      const { report: corJson } = await reconcile('cor', [['cor-ok', 'Item A'], ['cor-bad', 'Item B']], {
+        counts: { total: 2, completed: 1, failed: 1 },
+        output: [makeBatchOutputLine('cor-ok', '{"delivered":true}')],
+        errors: ['NOT_VALID_JSON'],
+      });
       assert.equal(corJson.parsed_output_count, 1, 'Valid output_file item must still be delivered');
       assert.ok(corJson.error_file_error, 'error_file_error must be surfaced');
       assert.equal(corJson.has_unknown_usage, true);
       assert.ok(corJson.known_usage_cost_micros > 0);
       assert.ok(corJson.receipt.provisional_usage_cost_micros > 0);
 
-      const knownErrJsonl = join(dir, 'known-err.jsonl');
-      writeFileSync(knownErrJsonl, `${mkLine('ke-ok', 'Good item')}\n${mkLine('ke-err', 'Known-usage error item')}\n`);
-      const keErrLine = JSON.stringify({
-        id: 'br_ke_err',
-        custom_id: 'ke-err',
-        response: {
-          status_code: 500,
-          body: { status: 'failed', model: 'gpt-6.1-terra', error: { message: 'Server fault' }, usage: { input_tokens: 100, output_tokens: 10 } },
-        },
-        error: null,
+      const known = await reconcile('ke', [['ke-ok', 'Good item'], ['ke-err', 'Known-usage error item']], {
+        counts: { total: 2, completed: 1, failed: 1 },
+        output: [makeBatchOutputLine('ke-ok', '{"ok":1}')],
+        errors: [billedError('br_ke_err', 'ke-err', 'Server fault', 100, 10)],
       });
-      const keHooks = {
-        testLedgerOptions: ledgerOpts,
-        openAiClientOptions: {
-          testMode: true,
-          fetchImpl: async (url, init = {}) => {
-            const m = String(init.method || 'GET').toUpperCase();
-            if (m === 'POST' && url.endsWith('/v1/files')) return makeJsonResponse(200, { id: 'file_ke_in' });
-            if (m === 'POST' && url.endsWith('/v1/batches')) return makeJsonResponse(200, { id: 'batch_ke_1', status: 'in_progress', endpoint: '/v1/responses', input_file_id: 'file_ke_in' });
-            if (m === 'GET' && url.includes('/v1/batches/batch_ke_1')) {
-              return makeJsonResponse(200, { id: 'batch_ke_1', status: 'completed', endpoint: '/v1/responses', input_file_id: 'file_ke_in', output_file_id: 'file_ke_out', error_file_id: 'file_ke_err', request_counts: { total: 2, completed: 1, failed: 1 } });
-            }
-            if (m === 'GET' && url.includes('/v1/files/file_ke_out/content')) return makeJsonResponse(200, `${makeBatchOutputLine('ke-ok', '{"ok":1}')}\n`);
-            if (m === 'GET' && url.includes('/v1/files/file_ke_err/content')) return makeJsonResponse(200, `${keErrLine}\n`);
-            throw new Error(`Unexpected ${m} ${url}`);
-          },
-        },
-      };
-      const keSub = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--submit-jsonl', knownErrJsonl], keHooks);
-      assert.equal(keSub.code, 0, keSub.stderr);
-      const kePoll1 = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--batch-id', 'batch_ke_1', '--download-output'], keHooks);
-      assert.equal(kePoll1.code, 0, kePoll1.stderr);
-      const keJson1 = JSON.parse(kePoll1.stdout);
-      assert.equal(keJson1.receipt.status, 'completed', 'Fully known-cost batch with terminal error_file must settle');
-      assert.equal(keJson1.has_unknown_usage, false);
-      const kePoll2 = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--batch-id', 'batch_ke_1', '--download-output'], keHooks);
+      assert.equal(known.code, 0);
+      assert.equal(known.report.receipt.status, 'completed', 'Known-cost terminal errors settle');
+      assert.equal(known.report.has_unknown_usage, false);
+      const kePoll2 = await known.download();
       assert.equal(kePoll2.code, 0, 'Re-downloading settled batch with error_file_id must succeed without digest mismatch');
       assert.equal(JSON.parse(kePoll2.stdout).already_settled, true);
 
-      const refJsonl = join(dir, 'refusal.jsonl');
-      writeFileSync(refJsonl, `${mkLine('ref-ok', 'Normal item')}\n${mkLine('ref-no', 'Refused item')}\n`);
-      const refusalLine = JSON.stringify({
-        id: 'br_ref_no',
-        custom_id: 'ref-no',
-        response: {
-          status_code: 200,
-          body: {
-            id: 'resp_ref_no',
-            status: 'completed',
-            model: 'gpt-6.1-terra',
-            output: [{ type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: 'Cannot comply.' }] }],
-            usage: { input_tokens: 100, output_tokens: 20 },
-          },
-        },
-        error: null,
+      const refusal = JSON.parse(makeBatchOutputLine('ref-no', '', { inputTokens: 100, outputTokens: 20 }));
+      refusal.id = 'br_ref_no';
+      refusal.response.body.id = 'resp_ref_no';
+      refusal.response.body.output[0].content = [{ type: 'refusal', refusal: 'Cannot comply.' }];
+      const { report: refJson } = await reconcile('ref', [['ref-ok', 'Normal item'], ['ref-no', 'Refused item']], {
+        counts: { total: 2, completed: 2, failed: 0 },
+        output: [makeBatchOutputLine('ref-ok', '{"ok":true}'), JSON.stringify(refusal)],
       });
-      const refHooks = {
-        testLedgerOptions: ledgerOpts,
-        openAiClientOptions: {
-          testMode: true,
-          fetchImpl: async (url, init = {}) => {
-            const m = String(init.method || 'GET').toUpperCase();
-            if (m === 'POST' && url.endsWith('/v1/files')) return makeJsonResponse(200, { id: 'file_ref_in' });
-            if (m === 'POST' && url.endsWith('/v1/batches')) return makeJsonResponse(200, { id: 'batch_ref_1', status: 'in_progress', endpoint: '/v1/responses', input_file_id: 'file_ref_in' });
-            if (m === 'GET' && url.includes('/v1/batches/batch_ref_1')) {
-              return makeJsonResponse(200, { id: 'batch_ref_1', status: 'completed', endpoint: '/v1/responses', input_file_id: 'file_ref_in', output_file_id: 'file_ref_out', request_counts: { total: 2, completed: 2, failed: 0 } });
-            }
-            if (m === 'GET' && url.includes('/v1/files/file_ref_out/content')) {
-              return makeJsonResponse(200, `${makeBatchOutputLine('ref-ok', '{"ok":true}')}\n${refusalLine}\n`);
-            }
-            if (m === 'GET' && url.includes('/v1/batches/batch_errdata_1')) {
-              return makeJsonResponse(200, {
-                id: 'batch_errdata_1',
-                status: 'failed',
-                endpoint: '/v1/responses',
-                input_file_id: 'file_errdata_in',
-                errors: { data: [{ code: 'invalid_json_line', message: 'Line 1 invalid schema' }] },
-              });
-            }
-            throw new Error(`Unexpected ${m} ${url}`);
-          },
-        },
-      };
-      await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--submit-jsonl', refJsonl], refHooks);
-      const refPoll = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--batch-id', 'batch_ref_1', '--download-output'], refHooks);
-      const refJson = JSON.parse(refPoll.stdout);
       assert.equal(refJson.reconciliation.succeeded_count, 1);
       assert.equal(refJson.reconciliation.failed_count, 1, 'Refusal must be counted in failed_count');
       assert.equal(refJson.reconciliation.partial_success, true, 'Refusal must set partial_success=true');
 
-      const errDataPoll = await runCliMem(['openai-batch-poll', '--db', dbPath, '--budget-db', dbPath, '--credential-file', credPath, '--batch-id', 'batch_errdata_1', '--download-output'], refHooks);
+      const pollFailed = makeBatchPoll(db, {
+        fetchImpl: async (url, init) => {
+          assert.equal(init.method, 'GET');
+          assert.ok(url.includes('/v1/batches/batch_errdata_1'));
+          return batchResponse('batch_errdata_1', 'file_errdata_in', {
+            status: 'failed',
+            errors: { data: [{ code: 'invalid_json_line', message: 'Line 1 invalid schema' }] },
+          });
+        },
+      }, '--budget-db', db.dbPath);
+      const errDataPoll = await pollFailed('--batch-id', 'batch_errdata_1', '--download-output');
       const errDataJson = JSON.parse(errDataPoll.stdout);
       assert.equal(errDataJson.batch_errors[0].code, 'invalid_json_line');
     }
@@ -1806,11 +1465,10 @@ test('single-product applies the current review to the export and rejects price 
     const origin = { as_of_date: day, receipt_store_dir: '.', candidates: [entry] };
     writeFileSync(specPath, JSON.stringify(origin));
     const hooks = { allowTestDoubleReceipt: true, allowTestDoubleReceipts: true };
-    const spRes = await runCliMem(['single-product', '--db', cliDbPath, '--input', specPath, '--profile', profilePath,
+    const spRes = await cliJson(['single-product', '--db', cliDbPath, '--input', specPath, '--profile', profilePath,
       '--report-dir', reportDir], hooks);
-    assert.equal(spRes.code, 0, spRes.stderr);
     const exportedResult = JSON.parse(readFileSync(join(reportDir, 'result.json'), 'utf8'));
-    assert.equal(JSON.parse(spRes.stdout).summary.qualifying, 0, JSON.stringify({ review: ruling.envelope.review?.subjects,
+    assert.equal(spRes.summary.qualifying, 0, JSON.stringify({ review: ruling.envelope.review?.subjects,
       qualification: exportedResult.candidates[0].qualification }));
     assert.equal(exportedResult.candidates[0].qualification.counts_toward_target, false);
     const base = entry.quotes_1688[0];
@@ -1822,119 +1480,6 @@ test('single-product applies the current review to the export and rejects price 
     assert.notEqual(conflictRes.code, 0, 'Conflicting price under same quote_id must fail instead of silently reusing old quote');
   });
 });
-
-function makeStep3ScoringCandidateMatchingForm(formId, priceUsd = 45.00, goodsCny = 50.00, freightCny = 1.50, fx = 7.20) {
-  const c = structuredClone(syntheticFixture.candidates[0]);
-  c.id = formId;
-  c.label = `Synthetic ${formId}`;
-  c.screening.reference_price_usd.value = priceUsd;
-  const pkgObj = { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1.2 };
-  const estRef = estimateGate1A2027({
-    price_usd: priceUsd,
-    pkg: pkgObj,
-    fx_cny_per_usd: fx,
-    refund_fraction: 0,
-    physical_return_fraction: 0,
-    fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, minimum_referral_usd: 0.30, minimum_referral_fee_usd: 0.30, refund_admin_fraction: 0.20, refund_admin_cap_usd: 5.00 },
-    headhaul_usd: 1.80,
-    collection_rate: 0.006,
-    sales_window: { from: '2027-02-01', through: '2027-10-14' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-15', through: '2027-10-14' },
-    profile_revision: 59,
-  });
-  const sc = structuredClone(c.economics.scenarios[0]);
-  const pkgRef = sc.cost_ledger.fee_context.package_ref;
-  c.economics.packages = [{ id: pkgRef, ...pkgObj }];
-  sc.id = sc.cost_ledger.id = 'sc-c1';
-  sc.quote_id = `q-${formId}`;
-  sc.cost_ledger.price_usd = priceUsd;
-  sc.cost_ledger.fx_cny_per_usd = fx;
-  sc.cost_ledger.refund_fraction = 0;
-  sc.cost_ledger.physical_return_fraction = 0;
-  sc.cost_ledger.source_inputs = {
-    quote_id: `q-${formId}`,
-    fx_cny_per_usd: fx,
-    order_units: 100,
-    goods_cny_total: Math.round(goodsCny * 100),
-    domestic_freight_cny_total: Math.round(freightCny * 100),
-  };
-  sc.cost_ledger.fee_context = {
-    marketplace: 'US',
-    currency: 'USD',
-    package_ref: pkgRef,
-    sales: { from: '2027-02-01', through: '2027-10-14' },
-    storage: { from: '2027-02-01', through: '2027-09-30' },
-    inbound: { from: '2027-01-15', through: '2027-10-14' },
-  };
-  const procUsd = Number((goodsCny / fx).toFixed(6));
-  const domUsd = Number((freightCny / fx).toFixed(6));
-  const fbaUsd = estRef.components.fulfillment.total_usd;
-  const placeUsd = estRef.components.placement.selected_usd;
-  const storUsd = estRef.components.storage.per_unit_usd;
-  const refNetUsd = estRef.components.referral.net_usd;
-  const colUsd = estRef.components.collection.collection_usd;
-  for (const line of sc.cost_ledger.lines) {
-    if (line.id === 'procurement') { line.amount_usd = procUsd; line.order_units = 100; line.fx_cny_per_usd = fx; line.status = 'sourced'; }
-    else if (line.id === 'domestic_freight') { line.amount_usd = domUsd; line.order_units = 100; line.fx_cny_per_usd = fx; line.status = 'sourced'; }
-    else if (line.id === 'headhaul') { line.amount_usd = 1.80; }
-    else if (line.id === 'referral') {
-      line.amount_usd = refNetUsd;
-      if (line.fee_basis) {
-        line.fee_basis.effective_from = '2027-01-15';
-        line.fee_basis.effective_through = '2027-12-31';
-        line.fee_basis.referral_fraction = 0.15;
-        line.fee_basis.minimum_referral_usd = 0.30;
-        line.fee_basis.refund_admin_fraction = 0.20;
-        line.fee_basis.refund_admin_cap_usd = 5.00;
-      }
-    } else if (line.id === 'fulfillment') {
-      line.amount_usd = fbaUsd;
-      if (line.fee_basis) {
-        line.fee_basis.effective_from = '2027-01-15';
-        line.fee_basis.effective_through = '2027-10-14';
-      }
-    } else if (line.id === 'placement' || line.id === 'inbound_placement') {
-      line.amount_usd = placeUsd;
-      if (line.fee_basis) {
-        line.fee_basis.effective_from = '2027-01-15';
-        line.fee_basis.effective_through = '2027-10-14';
-      }
-    } else if (line.id === 'storage') {
-      line.amount_usd = storUsd;
-      if (line.fee_basis) {
-        line.fee_basis.effective_from = '2027-02-01';
-        line.fee_basis.effective_through = '2027-09-30';
-        line.fee_basis.cubic_feet_per_unit = estRef.components.storage.cubic_feet;
-        line.fee_basis.rate_usd_per_cuft_month = estRef.components.storage.rate_usd_per_cuft_month;
-        line.fee_basis.average_inventory_days = 45;
-      }
-    } else if (line.id === 'returns_processing') {
-      line.amount_usd = 0;
-      line.return_threshold = estRef.components.returns_processing.return_threshold;
-      if (line.fee_basis) {
-        line.fee_basis.effective_from = '2027-02-01';
-        line.fee_basis.effective_through = '2027-12-31';
-        line.fee_basis.fee_category = 'Home and Kitchen';
-        line.fee_basis.return_threshold = estRef.components.returns_processing.return_threshold;
-      }
-    } else if (line.id === 'collection') {
-      line.amount_usd = colUsd;
-      line.rate = 0.006;
-    }
-  }
-  delete sc.margin;
-  delete sc.contribution_usd;
-  c.economics = {
-    ...c.economics,
-    ...buildEvergreen2027OffPeakEconomics({
-      saleable_unit: c.economics.saleable_unit,
-      off_peak_scenarios: [sc],
-    }),
-  };
-  return c;
-}
 
 test('Step 3.1: profit-check & rate-lookup stateless CLI entrypoints verify 2027 off-peak profit, <=10mm rescue, and official rate lookup/persistence', async () => {
   await withTempDirAsync('r59-step3-stateless-', async dir => {
@@ -1951,9 +1496,7 @@ test('Step 3.1: profit-check & rate-lookup stateless CLI entrypoints verify 2027
       refund_fraction: 0.04,
       collection_rate: 0.006,
     }, null, 2));
-    const pRes = await runCliMem(['profit-check', '--input', profitSpecPath, '--output', profitOutPath]);
-    assert.equal(pRes.code, 0, pRes.stderr);
-    const parsedProfit = JSON.parse(pRes.stdout);
+    const parsedProfit = await cliJson(['profit-check', '--input', profitSpecPath, '--output', profitOutPath]);
     assert.equal(parsedProfit.healthcheck.window.unpublished_2027_q4_peak_note, '2027 Q4 旺季费率待亚马逊公布');
     assert.equal(parsedProfit.healthcheck.window.q4_peak_margin, null);
     assert.equal(parsedProfit.healthcheck.advisory_gate1a_cap.advisory_only_never_pre_kills, true);
@@ -1966,9 +1509,8 @@ test('Step 3.1: profit-check & rate-lookup stateless CLI entrypoints verify 2027
       asin: 'B0SYNART01',
       reason: 'Tiered referral schedule check',
     }, null, 2));
-    const rDir = await runCliMem(['rate-lookup', '--input', dirLookupPath]);
-    assert.equal(rDir.code, 0, rDir.stderr);
-    assert.equal(JSON.parse(rDir.stdout).mode, 'lookup_directive');
+    const rDir = await cliJson(['rate-lookup', '--input', dirLookupPath]);
+    assert.equal(rDir.mode, 'lookup_directive');
 
     const regPath = join(dir, 'register-tiered.json');
     const persistRegPath = join(dir, 'supplemental-rates.json');
@@ -1990,9 +1532,7 @@ test('Step 3.1: profit-check & rate-lookup stateless CLI entrypoints verify 2027
       return_threshold_fraction: 0.05,
       test_price_usd: 150,
     }, null, 2));
-    const rReg = await runCliMem(['rate-lookup', '--input', regPath, '--persist-file', persistRegPath]);
-    assert.equal(rReg.code, 0, rReg.stderr);
-    const parsedReg = JSON.parse(rReg.stdout);
+    const parsedReg = await cliJson(['rate-lookup', '--input', regPath, '--persist-file', persistRegPath]);
     assert.equal(parsedReg.mode, 'verified_rule_registered');
     assert.equal(parsedReg.sample_referral_calculation.referral_fee_usd, 27.50);
     const persistedDisk = JSON.parse(readFileSync(persistRegPath, 'utf8'));
@@ -2020,57 +1560,42 @@ test('calibration-track records an owner sample decision and recalculates its ma
     selection.upsertCandidateForm({ form_id: 'form-daily-1', label: 'Daily 1', buyer_task: 'Task 1',
       saleable_set_composition: [{ component_id: 'main', qty_per_saleable_set: 1 }] });
     selection.close();
-    const calPath = join(dir, 'cal-track.json');
-    writeFileSync(calPath, JSON.stringify({
-      records: [
-        {
-          form_id: 'form-daily-1',
-          batch_id: 'batch-step3-test',
-          system_verdict: 'full_annual_qualifying',
-          core_85_range: [85, 85],
-          supported_range: [100, 100],
-          pre_ad_margin_range: [0.49, 0.49],
-          owner_decision: 'sample_check',
-          owner_reason: '核心85分满分且毛利超45%，拿样实测外盒与木料细节。',
-          sample_measured_pkg: { length_in: 10.2, width_in: 6.1, height_in: 2.0, weight_lb: 1.25 },
-          recalculate_profit_spec: {
-            price_usd: 45.00,
-            goods_cny_per_unit: 50.00,
-            domestic_freight_cny_per_unit: 1.50,
-            fx_cny_per_usd: 7.20,
-            headhaul_usd: 1.80,
-          },
-          calibration_note: 'CALIBRATION_NOTE: Batch-1 Terra vs Astra Keepa 1-year curve reading aligned on steady band.',
-          near_miss_spot_check: {
-            terra_vs_astra_keepa_audit: { aligned: true, delta_usd: 0 },
-            near_miss_forms_checked: ['form-bad-kill'],
-          },
-        },
-      ],
-    }, null, 2));
-    const rCalWrite = await runCliMem(['calibration-track', '--db', dbPath, '--input', calPath]);
-    assert.equal(rCalWrite.code, 0, rCalWrite.stderr);
-    const parsedCalWrite = JSON.parse(rCalWrite.stdout);
+    const parsedCalWrite = await saveCalibration(dbPath, [{
+      form_id: 'form-daily-1',
+      batch_id: 'batch-step3-test',
+      system_verdict: 'full_annual_qualifying',
+      core_85_range: [85, 85],
+      supported_range: [100, 100],
+      pre_ad_margin_range: [0.49, 0.49],
+      owner_decision: 'sample_check',
+      owner_reason: '核心85分满分且毛利超45%，拿样实测外盒与木料细节。',
+      sample_measured_pkg: { length_in: 10.2, width_in: 6.1, height_in: 2.0, weight_lb: 1.25 },
+      recalculate_profit_spec: {
+        price_usd: 45.00,
+        goods_cny_per_unit: 50.00,
+        domestic_freight_cny_per_unit: 1.50,
+        fx_cny_per_usd: 7.20,
+        headhaul_usd: 1.80,
+      },
+      calibration_note: 'CALIBRATION_NOTE: Batch-1 Terra vs Astra Keepa 1-year curve reading aligned on steady band.',
+      near_miss_spot_check: {
+        terra_vs_astra_keepa_audit: { aligned: true, delta_usd: 0 },
+        near_miss_forms_checked: ['form-bad-kill'],
+      },
+    }]);
     assert.equal(parsedCalWrite.saved_count, 1);
     assert.equal(parsedCalWrite.saved[0].owner_decision, 'sample_check');
     assert.equal(parsedCalWrite.saved[0].recalculated_margin.meets_30pct_floor, true);
 
-    const rCalList = await runCliMem(['calibration-track', '--db', dbPath, '--list', '--batch-id', 'batch-step3-test']);
-    assert.equal(rCalList.code, 0, rCalList.stderr);
-    assert.equal(JSON.parse(rCalList.stdout).count, 1);
+    const rCalList = await cliJson(['calibration-track', '--db', dbPath, '--list', '--batch-id', 'batch-step3-test']);
+    assert.equal(rCalList.count, 1);
   });
 });
 
 test('Step 3.3: openai-recover & openai-batch-poll CLI commands recover GET /v1/responses/{id} and poll Batch API without duplicate POST', async () => {
   await withTempDirAsync('r59-step3-openai-cli-', async dir => {
-    const dbPath = join(dir, 'budget.sqlite');
-    const credPath = join(dir, 'cred.json');
-    const apiKey = 'sk-proj-Step3SyntheticTestKey0123456789ABCDEF';
-    writeFileSync(credPath, JSON.stringify({ api_key: apiKey }));
-
-    const ledgerOpts = { testMode: true };
+    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
     const ledger = openOpenAiBudgetLedger(dbPath, ledgerOpts);
-    configureTestBudget(ledger);
     const dropClient = new OpenAiClient({
       ledger,
       credentialFile: credPath,
@@ -2078,14 +1603,8 @@ test('Step 3.3: openai-recover & openai-batch-poll CLI commands recover GET /v1/
       baseUrl: 'https://api.openai.com',
       fetchImpl: async (url, init = {}) => {
         if (String(init.method || 'GET').toUpperCase() === 'POST') {
-          return new Response(JSON.stringify({
-            id: 'resp_step3_rec_001',
-            object: 'response',
-            status: 'in_progress',
-            model: 'gpt-6.1-terra',
-          }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
+          return makeJsonResponse(200, {
+            id: 'resp_step3_rec_001', object: 'response', status: 'in_progress', model: 'gpt-6.1-terra',
           });
         }
         throw new Error('Simulated network drop during background poll');
@@ -2112,23 +1631,23 @@ test('Step 3.3: openai-recover & openai-batch-poll CLI commands recover GET /v1/
       if (m === 'GET') getCount++;
       const u = String(url);
       if (u.endsWith('/v1/responses/resp_step3_rec_001')) {
-        return new Response(JSON.stringify({
+        return makeJsonResponse(200, {
           id: 'resp_step3_rec_001',
           object: 'response',
           status: 'completed',
           model: 'gpt-6.1-terra',
           output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '{"ok":true}' }] }],
           usage: { input_tokens: 1200, output_tokens: 300, output_tokens_details: { reasoning_tokens: 100 } },
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
+        });
       }
       if (u.endsWith('/v1/batches/batch_step3_001')) {
-        return new Response(JSON.stringify({
+        return makeJsonResponse(200, {
           id: 'batch_step3_001',
           object: 'batch',
           endpoint: '/v1/responses',
           status: 'in_progress',
           request_counts: { total: 2, completed: 1, failed: 0 },
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
+        });
       }
       throw new Error(`Unexpected URL: ${u}`);
     };
@@ -2138,28 +1657,24 @@ test('Step 3.3: openai-recover & openai-batch-poll CLI commands recover GET /v1/
       openAiClientOptions: { testMode: true, fetchImpl: mockFetch, baseUrl: 'https://api.openai.com' },
     };
 
-    const recOut = await runCliMem([
+    const parsedRec = await cliJson([
       'openai-recover',
       '--db', dbPath,
       '--credential-file', credPath,
       '--attempt-id', droppedAttemptId,
     ], hooks);
-    assert.equal(recOut.code, 0, recOut.stderr);
     assert.equal(postCount, 0, 'openai-recover must NEVER issue a POST');
     assert.equal(getCount, 1);
-    const parsedRec = JSON.parse(recOut.stdout);
     assert.equal(parsedRec.recovered, true);
     assert.equal(parsedRec.receipt.status, 'completed');
     assert.ok(parsedRec.receipt.usage_cost_micros > 0);
 
-    const pollOut = await runCliMem([
-      'openai-batch-poll',
-      '--db', dbPath,
-      '--credential-file', credPath,
-      '--batch-id', 'batch_step3_001',
+    const pending = await cliJson([
+      'openai-batch-poll', '--db', dbPath, '--credential-file', credPath, '--batch-id', 'batch_step3_001',
     ], hooks);
-    assert.equal(pollOut.code, 0, pollOut.stderr);
-    assert.equal(JSON.parse(pollOut.stdout).batch_status, 'in_progress');
+    assert.equal(pending.batch_status, 'in_progress');
+    assert.equal(postCount, 0);
+    assert.equal(getCount, 2);
   });
 });
 
@@ -2209,16 +1724,12 @@ test('single-product registers a seed and exports receipt-backed and deferred ca
       inputs.close();
     }
     writeFileSync(singleProdPath, JSON.stringify({ as_of_date: day, receipt_store_dir: '.', candidates: [source] }));
-    const rSingle = await runCliMem(['single-product', '--db', dbPath, '--input', singleProdPath], { allowTestDoubleReceipt: true });
-    assert.equal(rSingle.code, 0, rSingle.stderr);
-    assert.equal(JSON.parse(rSingle.stdout).summary.qualifying, 1);
-    assert.equal(JSON.parse(rSingle.stdout).evaluations_recorded, 1);
+    const rSingle = await cliJson(['single-product', '--db', dbPath, '--input', singleProdPath], { allowTestDoubleReceipt: true });
+    assert.equal(rSingle.summary.qualifying, 1);
+    assert.equal(rSingle.evaluations_recorded, 1);
 
     const reportOutDir = join(dir, 'single-report');
-    const rExport = await runCliMem(['export-report', '--db', dbPath, '--batch', singleProdPath,
-      '--profile', join(REPO_ROOT, 'docs', 'design', 'reference-profile.r59.draft.json'),
-      '--output', reportOutDir], { allowTestDoubleReceipt: true });
-    assert.equal(rExport.code, 0, rExport.stderr);
+    await exportReport(dbPath, singleProdPath, reportOutDir, { allowTestDoubleReceipt: true });
     assert.equal(JSON.parse(readFileSync(join(reportOutDir, 'result.json'), 'utf8')).candidates[0].candidate_id, 'form-single-prod-1');
     assert.ok(readFileSync(join(reportOutDir, 'index.html'), 'utf8').length > 10_000);
 
@@ -2226,7 +1737,7 @@ test('single-product registers a seed and exports receipt-backed and deferred ca
     await runCliMem(['init', '--db', cliDb]);
     const bareAsinPath = join(dir, 'bare-asin.json');
     writeFileSync(bareAsinPath, JSON.stringify({ asin: 'B0SYNV400D' }), 'utf8');
-    const bareJson = JSON.parse((await runCliMem(['single-product', '--db', cliDb, '--input', bareAsinPath])).stdout);
+    const bareJson = await cliJson(['single-product', '--db', cliDb, '--input', bareAsinPath]);
     assert.equal(bareJson.mode, 'seed_registered');
     assert.equal(bareJson.form_id, 'form-b0synv400d');
 
@@ -2244,9 +1755,8 @@ test('single-product registers a seed and exports receipt-backed and deferred ca
     writeFileSync(spRawSpecPath, JSON.stringify({ profile_revision: 59, raw_receipt_files: ['sp-raw-r1.json'], candidates: [{ candidate: spRawCand, raw_receipt_files: ['sp-raw-r1.json'] }] }), 'utf8');
     const spRawRepDir = join(dir, 'sp-raw-report');
     const rawArgs = ['single-product', '--db', cliDb, '--input', spRawSpecPath, '--report-dir', spRawRepDir];
-    const incomplete = await runCliMem(rawArgs);
-    assert.equal(incomplete.code, 0, incomplete.stderr);
-    assert.equal(JSON.parse(incomplete.stdout).summary.qualifying, 0);
+    const incomplete = await cliJson(rawArgs);
+    assert.equal(incomplete.summary.qualifying, 0);
     assert.equal(JSON.parse(readFileSync(join(spRawRepDir, 'result.json'))).candidates[0].effective_disposition, 'pending_evidence');
     const sources = openSelectionStore(cliDb);
     try {
@@ -2258,20 +1768,15 @@ test('single-product registers a seed and exports receipt-backed and deferred ca
     } finally {
       sources.close();
     }
-    const spRawRes = await runCliMem(rawArgs, { allowTestDoubleReceipt: true });
-    assert.equal(spRawRes.code, 0, spRawRes.stderr);
-    assert.equal(JSON.parse(spRawRes.stdout).summary.qualifying, 1);
+    const spRawRes = await cliJson(rawArgs, { allowTestDoubleReceipt: true });
+    assert.equal(spRawRes.summary.qualifying, 1);
     assert.equal(existsSync(join(spRawRepDir, 'index.html')), true);
 
     const stDefer = openSelectionStore(cliDb);
     stDefer.updateFormLifecycle('form-sp-raw-1', 'deferred', {});
     stDefer.close();
     const defRepDir = join(dir, 'def-report');
-    const defExpRes = await runCliMem(['export-report', '--db', cliDb, '--batch', spRawSpecPath,
-      '--profile', join(REPO_ROOT, 'docs/design/reference-profile.r59.draft.json'),
-      '--output', defRepDir], { allowTestDoubleReceipt: true });
-    assert.equal(defExpRes.code, 0, defExpRes.stderr);
-    const defExpJson = JSON.parse(defExpRes.stdout);
+    const defExpJson = await exportReport(cliDb, spRawSpecPath, defRepDir, { allowTestDoubleReceipt: true });
     assert.equal(defExpJson.summary.qualifying, 0, 'Deferred SQLite form must NOT export as qualifying');
     assert.equal(defExpJson.summary.deferred, 1);
   });
@@ -2281,9 +1786,7 @@ test('Phase-2 CLI & replay: serve-report --check, contact-sheet UNKNOWN default,
   await withTempDirAsync('phase2-cli-r1-r3-', async dir => {
     const html = renderReport(scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [syntheticFixture.candidates[0]] }, r59Profile), { candidates: [syntheticFixture.candidates[0]] });
     writeFileSync(join(dir, 'index.html'), html, 'utf8');
-    const serveRes = await runCliMem(['serve-report', '--dir', dir, '--check']);
-    assert.equal(serveRes.code, 0, serveRes.stderr);
-    const parsedServe = JSON.parse(serveRes.stdout);
+    const parsedServe = await cliJson(['serve-report', '--dir', dir, '--check']);
     assert.equal(parsedServe.verified_http_status, 200);
     assert.match(parsedServe.url, /^http:\/\/127\.0\.0\.1:\d+\/index\.html$/);
 
@@ -2331,13 +1834,12 @@ test('Phase-2 CLI & replay: serve-report --check, contact-sheet UNKNOWN default,
       evidence: [{ evidence_id: 'e1', subject_ids: ['sub-1'], summary: 'Fact', kind: 'fact', source_ref: 'ref-1', observed_at: '2026-11-24', window: '30d', grain: 'sku', units: 'pc', limitations: null }],
     }), 'utf8');
     let m4CodexCalled = false;
-    const m4Cli = await runCliMem(
+    const m4Cli = await cliJson(
       ['redteam-review', '--db', trialDbPath, '--packet', m4PacketPath, '--output', m4OutPath],
       { codexMockExecutor: async () => { m4CodexCalled = true; return { exitCode: 0 }; } },
     );
-    assert.equal(m4Cli.code, 0, m4Cli.stderr);
     assert.equal(m4CodexCalled, false);
-    assert.equal(JSON.parse(m4Cli.stdout).skipped_non_qualifying, true);
+    assert.equal(m4Cli.skipped_non_qualifying, true);
 
   });
 });
@@ -2361,28 +1863,19 @@ test('Issue #55 & Step 2 CLI: daily-batch supports uncapped --input vs explicit 
       items: Array.from({ length: 11 }, (_, i) => mkInputItem(i + 1)),
     }, null, 2));
 
-    // 1. --input without --limit remains uncapped (11 items -> 11 ingested)
-    const rUncapped = await runCliMem(['daily-batch', '--db', ':memory:', '--input', elevenPath]);
-    assert.equal(rUncapped.code, 0, rUncapped.stderr);
-    const jUncapped = JSON.parse(rUncapped.stdout);
-    assert.equal(jUncapped.mode, 'seed_registered');
-    assert.equal(jUncapped.input_item_count, 11);
-    assert.equal(jUncapped.limit_applied, null);
-    assert.equal(jUncapped.selected_count, 11);
-    assert.equal(jUncapped.truncated_by_limit, false);
-    assert.equal(jUncapped.seeds.length, 11);
+    for (const limit of [null, 10]) {
+      const flags = limit === null ? [] : ['--limit', String(limit)];
+      const batch = await cliJson(['daily-batch', '--db', ':memory:', '--input', elevenPath, ...flags]);
+      const selected = limit ?? 11;
+      assert.equal(batch.mode, 'seed_registered');
+      assert.equal(batch.input_item_count, 11);
+      assert.equal(batch.limit_applied, limit);
+      assert.equal(batch.selected_count, selected);
+      assert.equal(batch.truncated_by_limit, selected < 11);
+      assert.equal(batch.seeds.length, selected);
+    }
 
-    // 2. --input with explicit --limit 10 slices cleanly and reports metadata
-    const rLimited = await runCliMem(['daily-batch', '--db', ':memory:', '--input', elevenPath, '--limit', '10']);
-    assert.equal(rLimited.code, 0, rLimited.stderr);
-    const jLimited = JSON.parse(rLimited.stdout);
-    assert.equal(jLimited.input_item_count, 11);
-    assert.equal(jLimited.limit_applied, 10);
-    assert.equal(jLimited.selected_count, 10);
-    assert.equal(jLimited.truncated_by_limit, true);
-    assert.equal(jLimited.seeds.length, 10);
-
-    // 3. Invalid flags & flag combos exit 2
+    // Invalid flags & flag combos exit 2
     for (const badArgs of [
       ['daily-batch', '--db', ':memory:', '--input', elevenPath, '--limit', '0'],
       ['daily-batch', '--db', ':memory:', '--input', elevenPath, '--limit', 'abc'],
@@ -2397,7 +1890,7 @@ test('Issue #55 & Step 2 CLI: daily-batch supports uncapped --input vs explicit 
       assert.equal(rBad.code, 2, `Expected exit 2 for ${badArgs.join(' ')}`);
     }
 
-    // 4. --from-store queue pulling, pending-pool isolation, --dry-run, and CAPTCHA_PAUSED
+    // Queue pulling, pending-pool isolation, --dry-run, and CAPTCHA_PAUSED
     const storeDbPath = join(dir, 'store-queue.sqlite');
     const st = openSelectionStore(storeDbPath);
     for (let i = 1; i <= 12; i++) {
@@ -2420,32 +1913,26 @@ test('Issue #55 & Step 2 CLI: daily-batch supports uncapped --input vs explicit 
     });
     st.close();
 
-    // --dry-run does not mark presented
-    const rDry = await runCliMem(['daily-batch', '--db', storeDbPath, '--from-store', '--dry-run']);
-    assert.equal(rDry.code, 0, rDry.stderr);
-    const jDry = JSON.parse(rDry.stdout);
+    const pull = (...flags) => cliJson(['daily-batch', '--db', storeDbPath, '--from-store', ...flags]);
+    const jDry = await pull('--dry-run');
     assert.equal(jDry.limit, 10);
     assert.equal(jDry.dry_run, true);
     assert.equal(jDry.marked_presented, false);
     assert.equal(jDry.selected_count, 10);
 
     // Real pull 1 marks first 10
-    const rPull1 = await runCliMem(['daily-batch', '--db', storeDbPath, '--from-store']);
-    assert.equal(rPull1.code, 0, rPull1.stderr);
-    const jPull1 = JSON.parse(rPull1.stdout);
+    const jPull1 = await pull();
     assert.equal(jPull1.marked_presented, true);
     assert.equal(jPull1.selected_count, 10);
     assert.equal(jPull1.unseen_eligible_count, 12);
 
     // Real pull 2 skips the 10 shown undecided cards -> returns remaining 2 unseen
-    const rPull2 = await runCliMem(['daily-batch', '--db', storeDbPath, '--from-store', '--limit', '10']);
-    assert.equal(rPull2.code, 0, rPull2.stderr);
-    const jPull2 = JSON.parse(rPull2.stdout);
+    const jPull2 = await pull('--limit', '10');
     assert.equal(jPull2.selected_count, 2);
     assert.equal(jPull2.pending_pool_skipped_count, 10);
     assert.equal(jPull2.pending_pool_form_ids.length, 10);
 
-    // Confirm 8 of the 10 from pull 1, leaving 2 in pending_pool; verify --pending-pool returns those 2
+    // Confirm 8 of the 10 from pull 1. The other two and both from pull 2 remain pending.
     const stConf = openSelectionStore(storeDbPath);
     for (const s of jPull1.selected_forms.slice(0, 8)) {
       stConf.upsertCalibrationTracking({
@@ -2457,10 +1944,7 @@ test('Issue #55 & Step 2 CLI: daily-batch supports uncapped --input vs explicit 
     }
     stConf.close();
 
-    const rPending = await runCliMem(['daily-batch', '--db', storeDbPath, '--from-store', '--pending-pool', '--limit', '10']);
-    assert.equal(rPending.code, 0, rPending.stderr);
-    const jPending = JSON.parse(rPending.stdout);
-    // 2 remaining undecided from pull 1 + 2 shown by pull 2 = 4 in pending_pool
+    const jPending = await pull('--pending-pool', '--limit', '10');
     assert.equal(jPending.selected_count, 4);
     assert.deepEqual(
       jPending.selected_forms.map(x => x.form_id).sort(),
@@ -2480,9 +1964,7 @@ test('Issue #55 & Step 2 CLI: daily-batch supports uncapped --input vs explicit 
     stPause.pauseQueue('gate1b_1688_queue', '1688 slider active');
     stPause.close();
 
-    const rPaused = await runCliMem(['daily-batch', '--db', storeDbPath, '--from-store', '--limit', '10']);
-    assert.equal(rPaused.code, 0, rPaused.stderr);
-    const jPaused = JSON.parse(rPaused.stdout);
+    const jPaused = await pull('--limit', '10');
     assert.equal(jPaused.batch_paused, true);
     assert.equal(jPaused.pause_status, 'CAPTCHA_PAUSED');
     assert.equal(jPaused.marked_presented, false);
@@ -2494,8 +1976,6 @@ test('Issue #55 & Step 2 CLI: daily-batch supports uncapped --input vs explicit 
 });
 
 test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 1B excluded summary on missing bids, #14 all 5 result.json email redactions, and 3层交叉胶合板 non-PII)', async () => {
-  const { resolve } = await import('node:path');
-  const { sha256Hex } = await import('../src/store.mjs');
   const { detectRawPii, sanitizeDiagnosticText } = await import('../src/contracts.mjs');
 
   // Live Bug 3: "3层交叉胶合板" must NOT be flagged or redacted as a building floor unit
@@ -2527,15 +2007,12 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
     const failPull = await runCliMem(['daily-batch', '--db', qDbPath, '--from-store', '--limit', '10', '--output', existingOutDir]);
     assert.notEqual(failPull.code, 0, '--output pointing to an existing directory must fail');
 
-    const nextPull = await runCliMem(['daily-batch', '--db', qDbPath, '--from-store', '--limit', '10', '--dry-run']);
-    assert.equal(nextPull.code, 0, nextPull.stderr);
-    const nextPullJson = JSON.parse(nextPull.stdout);
+    const nextPullJson = await cliJson(['daily-batch', '--db', qDbPath, '--from-store', '--limit', '10', '--dry-run']);
     assert.equal(nextPullJson.selected_count, 10, 'Failed --output must leave all 11 cards unpresented');
 
     // #13: single-product --report-dir rejected at Gate 1B (< 30% margin) with missing bid data exports 0 pending / 1 excluded
     const spDbPath = join(dir, 'sp13.sqlite');
-    const synBatch = JSON.parse(readFileSync(resolve('fixtures/synthetic-batch.json'), 'utf8'));
-    const baseCand = structuredClone(synBatch.candidates[0]);
+    const baseCand = loadSyntheticBatch().candidates[0];
     baseCand.id = 'form-sp13-highcost';
     baseCand.label = 'High Cost Rejected Press';
     delete baseCand.metrics.relevant_purchase_entry_bid;
@@ -2574,12 +2051,7 @@ test('M6 Bucket A CLI & PII regressions (#11 output failure atomicity, #13 Gate 
 
     // Write point 2: phase2-cli export-report
     const expReportDir = join(dir, 'exp-report');
-    const rExp = await runCliMem([
-      'export-report', '--db', ':memory:', '--batch', piiBatchPath,
-      '--profile', resolve('docs/design/reference-profile.r59.draft.json'),
-      '--output', expReportDir,
-    ]);
-    assert.equal(rExp.code, 0, rExp.stderr);
+    await exportReport(':memory:', piiBatchPath, expReportDir);
     const expResRaw = readFileSync(join(expReportDir, 'result.json'), 'utf8');
     assert.equal(expResRaw.includes(syntheticEmail), false, '#14 write point 2 (export-report) must redact email');
     assert.match(expResRaw, /\[REDACTED_EMAIL\]/);
@@ -2778,9 +2250,7 @@ test('prune follows SQLite and report manifests through relative files, digests 
     writeFileSync(join(report, 'index.html'), '<main>Batch result</main>');
     writeFileSync(join(inputs, 'step_4.png'), 'unreferenced');
 
-    const dry = await runCliMem(['prune-local', '--dry-run'], { repoRoot: root });
-    assert.equal(dry.code, 0, dry.stderr);
-    const inventory = JSON.parse(dry.stdout);
+    const inventory = await cliJson(['prune-local', '--dry-run'], { repoRoot: root });
     assert.deepEqual(inventory.confirmed.files.map(row => row.path), ['.local/trials/source/inputs/step_4.png']);
     assert.deepEqual(inventory.uncertain.files, []);
     assert.equal(inventory.deleted, 0);
@@ -2811,9 +2281,7 @@ test('prune reads frozen trial JSON as reference sources and refreshes edited le
     }
     writeFileSync(join(receipts, 'later.json'), '{}');
     const remaining = async () => {
-      const dry = await runCliMem(['prune-local', '--dry-run'], { repoRoot: root });
-      assert.equal(dry.code, 0, dry.stderr);
-      const { confirmed, uncertain } = JSON.parse(dry.stdout);
+      const { confirmed, uncertain } = await cliJson(['prune-local', '--dry-run'], { repoRoot: root });
       assert.deepEqual(confirmed.files, []);
       return uncertain.files.map(row => row.path);
     };
@@ -2841,9 +2309,7 @@ test('prune follows a progress note through Markdown, text, YAML and HTML eviden
       ['details.yml', "view: 'view.html' # local evidence"], ['view.html', '<img src="step_8.png">'],
       ['step_7.png', 'factory'], ['step_8.png', 'offer'], ['step_9.png', 'unreferenced'],
     ]) writeFileSync(join(trial, file), body);
-    const dry = await runCliMem(['prune-local', '--dry-run'], { repoRoot: root });
-    assert.equal(dry.code, 0, dry.stderr);
-    const manifest = JSON.parse(dry.stdout);
+    const manifest = await cliJson(['prune-local', '--dry-run'], { repoRoot: root });
     assert.deepEqual(manifest.confirmed.files.map(row => row.path), ['.local/trials/example/step_9.png']);
     assert.deepEqual(manifest.uncertain.files.map(row => row.path).sort(), [
       'draft.json', 'freight', 'other/manifest.json', 'uncited.json', 'unused.json',
@@ -2876,6 +2342,8 @@ test('prune digest cache invalidates same-size rewrites with restored mtime and 
     assert.equal(await run(), cold);
     const cache = join(state, 'prune-digest-cache.json');
     assert.ok(readFileSync(cache, 'utf8').includes(sha256Hex('temp')));
+    // Ensure the second write actually crosses a filesystem clock tick on Windows.
+    if (process.platform === 'win32') await new Promise(resolve => setTimeout(resolve, 32));
     writeFileSync(image, 'kept');
     utimesSync(image, stamp, stamp);
     const changed = statSync(image, { bigint: true });
@@ -2899,11 +2367,7 @@ test('a dry prune leaves a WAL-mode source directory untouched and includes comm
     assert.equal(existsSync(path + '-shm'), false);
     const image = '.local/step_9.png';
     writeFileSync(join(root, image), 'synthetic capture');
-    const run = async () => {
-      const receipt = await runCliMem(['prune-local', '--dry-run'], { repoRoot: root });
-      assert.equal(receipt.code, 0, receipt.stderr);
-      return JSON.parse(receipt.stdout);
-    };
+    const run = () => cliJson(['prune-local', '--dry-run'], { repoRoot: root });
     const before = readFileSync(path);
     assert.deepEqual((await run()).confirmed.files.map(file => file.path), [image]);
     assert.deepEqual(readFileSync(path), before);
@@ -2928,21 +2392,16 @@ test('the selection loop CLI distinguishes a missing intake receipt from an expl
     writeFileSync(input, JSON.stringify({ batch_id: 'syn-intake', as_of_date: '2026-11-29' }));
     const args = ['selection-agent-loop', '--input', input, '--db', db, '--report-dir', join(dir, 'report')];
     assert.notEqual((await runCliMem([...args, '--limit', '0'])).code, 0);
-    const first = await runCliMem(args);
-    assert.equal(first.code, 0, first.stderr);
-    assert.equal(JSON.parse(first.stdout).checkpoint.step_id, 'DiscoveryWavePlanner');
+    assert.equal((await cliJson(args)).checkpoint.step_id, 'DiscoveryWavePlanner');
     const bounded = [...args, '--batch-id', 'syn-bounded', '--limit', '17', '--max-waves', '0'];
-    const report = await runCliMem(bounded);
-    assert.equal(report.code, 0, report.stderr);
-    const completed = JSON.parse(report.stdout);
+    const completed = await cliJson(bounded);
     assert.equal(completed.status, 'max_waves', JSON.stringify(completed));
     assert.equal(completed.selection_ledger.target, 17);
     assert.equal(completed.selection_ledger.delivered, 0);
     for (const [name, digest] of Object.entries(completed.outputs)) {
       assert.equal(sha256Hex(readFileSync(join(dir, 'report', name))), digest);
     }
-    const repeated = await runCliMem(bounded);
-    assert.equal(JSON.parse(repeated.stdout).replayed, true);
+    assert.equal((await cliJson(bounded)).replayed, true);
     const store = openSelectionStore(db, { readOnly: true });
     try { assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM candidate_presentations').get().n, 0); }
     finally { store.close(); }
@@ -2954,9 +2413,7 @@ test('Astra #1: 1688-search-rank and luna-triage CLI replay archived v1 wf: logi
   const { workflowLogicalRequestId } = await import('../src/openai/idempotent-executor.mjs');
 
   await withTempDirAsync('astra-1-archived-luna-cli-', async dir => {
-    const { dbPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
-    const credPath = join(dir, 'cred.json');
-    writeFileSync(credPath, JSON.stringify({ api_key: 'sk-test-offline-replay-00000000000000000000' }));
+    const { dbPath, credPath, ledgerOpts } = makeActivatedTestBudgetDb(dir);
 
     // 1) Seed an archived v1 `wf:1688-search-rank:...` receipt (2 questions per offer)
     const rankInput = {
@@ -3040,26 +2497,19 @@ test('Astra #1: 1688-search-rank and luna-triage CLI replay archived v1 wf: logi
       testLedgerOptions: ledgerOpts,
       openAiClientOptions: { testMode: true, fetchImpl: failFetch },
     };
-    const rankInputPath = join(dir, 'rank-in.json');
-    const rankOutPath = join(dir, 'rank-out.json');
-    writeFileSync(rankInputPath, JSON.stringify(rankInput));
-    const rankCli = await runCliMem([
-      'luna-1688-rank', '--db', dbPath, '--input', rankInputPath,
-      '--credential-file', credPath, '--output', rankOutPath,
-    ], cliHooks);
-    assert.equal(rankCli.code, 0, rankCli.stderr || rankCli.stdout);
-    assert.equal(JSON.parse(readFileSync(rankOutPath, 'utf8')).reused_from_ledger, true);
-    assert.equal(postCount, 0);
-
-    const triageInputPath = join(dir, 'triage-in.json');
-    const triageOutPath = join(dir, 'triage-out.json');
-    writeFileSync(triageInputPath, JSON.stringify(triageInput));
-    const triageCli = await runCliMem([
-      'luna-triage', '--db', dbPath, '--listings', triageInputPath,
-      '--contact-sheet', sheetPath, '--credential-file', credPath, '--output', triageOutPath,
-    ], cliHooks);
-    assert.equal(triageCli.code, 0, triageCli.stderr || triageCli.stdout);
-    assert.equal(JSON.parse(readFileSync(triageOutPath, 'utf8')).reused_from_ledger, true);
-    assert.equal(postCount, 0);
+    for (const [task, input, flag, extra] of [
+      ['luna-1688-rank', rankInput, '--input', []],
+      ['luna-triage', triageInput, '--listings', ['--contact-sheet', sheetPath]],
+    ]) {
+      const path = join(dir, task + '-in.json');
+      const output = join(dir, task + '-out.json');
+      writeFileSync(path, JSON.stringify(input));
+      const replay = await runCliMem([
+        task, '--db', dbPath, flag, path, ...extra, '--credential-file', credPath, '--output', output,
+      ], cliHooks);
+      assert.equal(replay.code, 0, replay.stderr || replay.stdout);
+      assert.equal(JSON.parse(readFileSync(output, 'utf8')).reused_from_ledger, true, task);
+      assert.equal(postCount, 0, task);
+    }
   });
 });

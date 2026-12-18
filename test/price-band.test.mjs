@@ -22,7 +22,7 @@ import {
   extractSpApiFinalistCalibration,
   extractSpApiPeerPackagesFromRawPayloads,
 } from '../src/adapters/sp-api.mjs';
-import { ingestTrialSpecification, mergeKeepaPayloadsIntoPeerListings } from '../src/raw-ingest.mjs';
+import { deriveSelectionPricing, ingestTrialSpecification, mergeKeepaPayloadsIntoPeerListings } from '../src/raw-ingest.mjs';
 import { extractNicheAverageStarReference, extractQ31DualSourceKeywordCounts } from '../src/adapters/index.mjs';
 import { canonicalizeConnectorToolName, validateProviderCall } from '../src/provider-guards.mjs';
 import { parseMarketObservationResult } from '../src/openai/workflow-tasks.mjs';
@@ -88,7 +88,7 @@ test('a mixed parent receives proportional sales weight and a review watch stays
   const watched = {
     ...makeSteadyPeer({ asin: 'B0SYNWATCH', priceUsd: 49, ageDays: 420 }),
     parent_asin: 'B0SYNPARNT', monthly_units: 103, variations: 4,
-    qualitative_judgment: { bucket: 'review_anomaly_watch', include_in_primary_band: false, reason_zh: '评论变动待核' },
+    qualitative_judgment: { bucket: 'review_anomaly_watch', include_in_primary_band: true, reason_zh: '规格可比，评论变动待核' },
   };
   const options = { as_of_date: STAGE4_AS_OF_DATE, require_keepa_steady_evidence: true };
   const unwatched = analyzeMainstreamPriceBand([{ ...watched, qualitative_judgment: null }], options);
@@ -97,6 +97,65 @@ test('a mixed parent receives proportional sales weight and a review watch stays
   assert.equal(band.mainstream_pool[0]?.asin, watched.asin);
   assert.equal(band.mainstream_pool[0]?.quantile_weight_units, 26);
   assert.equal(band.mainstream_pool[0]?.ai_qualitative_bucket, 'review_anomaly_watch');
+});
+
+test('same-parent colors preserve one dated floor price across age tiers, sales and order', () => {
+  // Vary the sales leader and number of low-price siblings at the two age boundaries.
+  for (const [ageDays, lowCount, sales] of [[90, 1, 50], [90, 3, 170], [91, 1, 50], [364, 3, 170], [365, 3, 50]]) {
+    const peer = (asin, priceUsd, monthlyUnits) => makeSteadyPeer({
+      asin, priceUsd, monthlyUnits, ageDays, parent_asin: 'B0SYNPARNT',
+    });
+    const low = Array.from({ length: lowCount }, (_, i) => peer(`B0SYNSIB0${i}`, 29.98, 120 + i));
+    const high = peer('B0SYNPEER1', 29.99, sales);
+    const family = [high, ...low];
+    const reversed = family.toReversed();
+    for (const [rows, history] of [[family, family], [reversed, reversed], [reversed, family]]) {
+      const analyze = receipts => deriveSelectionPricing(rows, receipts, STAGE4_AS_OF_DATE).band;
+      const band = analyze(history);
+      assert.deepEqual(band.mainstream_pool.map(row => row.asin), [high.asin], `age ${ageDays}, sales ${sales}`);
+      assert.equal(band.band.p50_usd, 29.99);
+      assert.equal(band.keepa_dated_90d_verified, true);
+      assert.equal(band.deduplicated_parent_siblings.length, lowCount);
+      assert.equal(band.age_tier_counts.veteran_ge_365d, Number(ageDays >= 365));
+      assert.equal(band.all_under_90d_blue_ocean, ageDays <= 90);
+      const risks = band.observed_out_of_band_peers.filter(row => row.reason_code === 'below_selection_price_floor');
+      assert.deepEqual(risks.map(row => row.asin).sort(), low.map(row => row.asin));
+      const missing = analyze(low);
+      assert.equal(missing.keepa_dated_90d_verified && missing.band.p50_usd >= 29.99, false);
+    }
+  }
+});
+
+test('a new color cannot displace a dated mature sibling even when only the newcomer clears the floor', () => {
+  const parent_asin = 'B0SYNPARNT';
+  const mature = makeSteadyPeer({ asin: 'B0SYNPEER1', priceUsd: 29.98, ageDays: 365, parent_asin });
+  const young = makeSteadyPeer({ asin: 'B0SYNSIB01', priceUsd: 29.99, ageDays: 90, parent_asin, is_best_selling_variant: true });
+  for (const rows of [[young, mature], [mature, young]]) {
+    for (const receipts of [rows, [mature]]) {
+      const { band } = deriveSelectionPricing(rows, receipts, STAGE4_AS_OF_DATE);
+      assert.deepEqual(band.mainstream_pool.map(row => row.asin), [mature.asin]);
+      assert.equal(band.band.p50_usd, 29.98);
+      assert.equal(band.age_tier_counts.veteran_ge_365d, 1);
+    }
+  }
+});
+
+test('a comparable product withheld from pricing stays visible without setting the weighted price', () => {
+  const held = { ...makeSteadyPeer({ asin: 'B0SYNHOLD1', priceUsd: 29.99, ageDays: 1208 }), monthly_units: 3392 };
+  const priced = { ...makeSteadyPeer({ asin: 'B0SYNOK001', priceUsd: 31.99, ageDays: 631 }), monthly_units: 1112 };
+  const judgment = parseMarketObservationResult({
+    contract: 'MarketObservationJudge', schema_version: 1, form_id: 'jig', market_summary_zh: '实查与历史价冲突。',
+    peer_observations: [{ asin: held.asin, qualitative_judgment: {
+      bucket: 'primary_comparable', include_in_primary_band: false, keep_in_observation_bar: true,
+      reason_zh: '功能可比，核实前不入主价格带。',
+    } }],
+  });
+  const band = analyzeMainstreamPriceBand([held, priced], { as_of_date: STAGE4_AS_OF_DATE,
+    require_keepa_steady_evidence: true, market_observation_result: judgment });
+  assert.deepEqual(band.mainstream_pool.map(row => row.asin), [priced.asin]);
+  assert.equal(band.band.p50_usd, 31.99);
+  assert.equal(band.observed_out_of_band_peers.some(row => row.asin === held.asin), true);
+  assert.equal(judgment.peer_observations[0].qualitative_judgment.include_in_primary_band, false);
 });
 
 test('a non-clearance growth offer or pure newcomer cohort can anchor mixed listing ages without a steady veteran', () => {
@@ -124,62 +183,54 @@ test('a dated terminal drop across the price floor stays in the veteran watch', 
   assert.equal(band.veteran_clearance_watch[0]?.observed_price_min_usd, 24);
 });
 
-test('Issue #11: approved registry value (2) supplements with 0/1 veterans, stops with 2 veterans, and keeps <59 replay on archive tag', () => {
+test('Issue #11: steady growth supplements the band only below the registered veteran count', async () => {
+  const veterans = [
+    makeSteadyPeer({ asin: 'B0SYNVET01', priceUsd: 49.99, ageDays: 420 }),
+    makeSteadyPeer({ asin: 'B0SYNVET02', priceUsd: 54.99, ageDays: 510 }),
+    makeSteadyPeer({ asin: 'B0SYNVET03', priceUsd: 59.99, ageDays: 600 }),
+  ];
+  const growth = makeSteadyPeer({ asin: 'B0SYNGRW01', priceUsd: 39.99, ageDays: 180 });
+  const options = { as_of_date: STAGE4_AS_OF_DATE };
+  function checkBand(analyze, threshold) {
+    for (let n = 0; n <= threshold; n++) {
+      const peers = veterans.slice(0, n);
+      const supplemented = n < threshold;
+      const expected = supplemented ? [growth, ...peers] : peers;
+      const rows = [...peers, growth];
+      for (const input of [rows, rows.toReversed()]) {
+        const band = analyze(input, options);
+        const mature = band.mature_regular_band;
+        assert.equal(band.growth_supplement_used, supplemented);
+        assert.deepEqual(band.mainstream_pool.map(row => row.asin).sort(), expected.map(row => row.asin));
+        if (!n) continue;
+        assert.equal(mature.growth_supplement_used, supplemented);
+        assert.equal(mature.min_usd, supplemented ? 39.99 : 49.99);
+        assert.equal(mature.max_usd, [49.99, 54.99, 59.99][n - 1]);
+        assert.equal(mature.basis, supplemented
+          ? 'veteran_ge_365d_plus_steady_growth_91_364d_supplement' : 'veteran_ge_365d_keepa_steady');
+        if (!supplemented) {
+          const held = band.observed_out_of_band_peers.find(p => p.asin === growth.asin);
+          assert.equal(held?.reason_code, 'growth_stage_held_veterans_sufficient');
+        }
+      }
+    }
+  }
+
   assert.equal(BUSINESS_THRESHOLDS.min_veterans_before_growth_supplement, 2);
+  checkBand(analyzeMainstreamPriceBand, 2);
+  const stringOption = analyzeMainstreamPriceBand([...veterans.slice(0, 2), growth], { ...options, spiral_max_age_days: '90' });
+  assert.match(stringOption.observed_out_of_band_peers.find(p => p.asin === growth.asin)?.reason_zh ?? '', /91–364 天/);
+  assert.throws(() => analyzeMainstreamPriceBand([veterans[0], growth], { ...options, profile_revision: 58 }), /profile_revision 58.*retired/i);
 
-  const vet1 = makeSteadyPeer({ asin: 'B0SYNVET01', priceUsd: 49.99, ageDays: 420 });
-  const vet2 = makeSteadyPeer({ asin: 'B0SYNVET02', priceUsd: 54.99, ageDays: 510 });
-  const growth1 = makeSteadyPeer({ asin: 'B0SYNGRW01', priceUsd: 39.99, ageDays: 180 });
-
-  const zeroVetBand = analyzeMainstreamPriceBand([growth1], { as_of_date: STAGE4_AS_OF_DATE });
-  assert.equal(zeroVetBand.growth_supplement_used, true);
-  assert.deepEqual(zeroVetBand.mainstream_pool.map(r => r.asin), ['B0SYNGRW01']);
-
-  const oneVetBand = analyzeMainstreamPriceBand([vet1, growth1], { as_of_date: STAGE4_AS_OF_DATE });
-  assert.equal(oneVetBand.growth_supplement_used, true);
-  assert.equal(oneVetBand.mature_regular_band.growth_supplement_used, true);
-  assert.equal(oneVetBand.mature_regular_band.basis, 'veteran_ge_365d_plus_steady_growth_91_364d_supplement');
-  assert.deepEqual(oneVetBand.mainstream_pool.map(r => r.asin).sort(), ['B0SYNGRW01', 'B0SYNVET01']);
-  assert.equal(oneVetBand.mature_regular_band.min_usd, 39.99);
-  assert.equal(oneVetBand.mature_regular_band.max_usd, 49.99);
-
-  const twoVetBand = analyzeMainstreamPriceBand([vet1, vet2, growth1], { as_of_date: STAGE4_AS_OF_DATE });
-  assert.equal(twoVetBand.growth_supplement_used, false);
-  assert.equal(twoVetBand.mature_regular_band.growth_supplement_used, false);
-  assert.equal(twoVetBand.mature_regular_band.basis, 'veteran_ge_365d_keepa_steady');
-  assert.deepEqual(twoVetBand.mainstream_pool.map(r => r.asin).sort(), ['B0SYNVET01', 'B0SYNVET02']);
-  assert.equal(twoVetBand.mature_regular_band.min_usd, 49.99);
-  assert.equal(twoVetBand.mature_regular_band.max_usd, 54.99);
-  const heldGrowth = twoVetBand.observed_out_of_band_peers.find(p => p.asin === 'B0SYNGRW01');
-  assert.ok(heldGrowth, 'Growth peer must remain visible in observed_out_of_band_peers when >=2 veterans anchor the band');
-  assert.equal(heldGrowth.reason_code, 'growth_stage_held_veterans_sufficient');
-
-  const strOptBand = analyzeMainstreamPriceBand([vet1, vet2, growth1], { as_of_date: STAGE4_AS_OF_DATE, spiral_max_age_days: '90' });
-  assert.match(
-    strOptBand.observed_out_of_band_peers.find(p => p.asin === 'B0SYNGRW01')?.reason_zh ?? '',
-    /91–364 天/,
-  );
-
-
-  assert.throws(
-    () => analyzeMainstreamPriceBand([vet1, growth1], { profile_revision: 58, as_of_date: STAGE4_AS_OF_DATE }),
-    /profile_revision 58.*retired/i,
-  );
-});
-
-test('Issue #11: isolated registry mutation of min_veterans_before_growth_supplement (2 -> 3) dynamically shifts price-band supplementation', async () => {
+  // Change only the isolated registry to catch a hard-coded "2" in the calculation.
   await withTempDirAsync('issue11-veteran-threshold-', async dir => {
     const tmpSrc = join(dir, 'src');
-    cpSync(join(REPO_ROOT, 'src', 'rates'), join(tmpSrc, 'rates'), { recursive: true });
-    cpSync(join(REPO_ROOT, 'src', 'utils'), join(tmpSrc, 'utils'), { recursive: true });
-    cpSync(join(REPO_ROOT, 'src', 'adapters'), join(tmpSrc, 'adapters'), { recursive: true });
-    cpSync(join(REPO_ROOT, 'src', 'business-thresholds.mjs'), join(tmpSrc, 'business-thresholds.mjs'));
-    cpSync(join(REPO_ROOT, 'src', 'fba-calculator.mjs'), join(tmpSrc, 'fba-calculator.mjs'));
-    cpSync(join(REPO_ROOT, 'src', 'price-band.mjs'), join(tmpSrc, 'price-band.mjs'));
-    cpSync(join(REPO_ROOT, 'src', 'observations.mjs'), join(tmpSrc, 'observations.mjs'));
-
+    for (const name of ['rates', 'utils', 'adapters', 'business-thresholds.mjs',
+      'fba-calculator.mjs', 'price-band.mjs', 'observations.mjs']) {
+      cpSync(join(REPO_ROOT, 'src', name), join(tmpSrc, name), { recursive: true });
+    }
     const thresholdsPath = join(tmpSrc, 'business-thresholds.mjs');
-    const orig = (await import('node:fs')).readFileSync(thresholdsPath, 'utf8');
+    const orig = readFileSync(thresholdsPath, 'utf8');
     const mutated = orig.replace(
       /(min_veterans_before_growth_supplement:\s*\{\s*value:\s*)2(\s*,)/,
       '$13$2',
@@ -190,19 +241,7 @@ test('Issue #11: isolated registry mutation of min_veterans_before_growth_supple
     const isoThresholds = await import(pathToFileURL(thresholdsPath).href);
     const isoPriceBand = await import(pathToFileURL(join(tmpSrc, 'price-band.mjs')).href);
     assert.equal(isoThresholds.BUSINESS_THRESHOLDS.min_veterans_before_growth_supplement, 3);
-
-    const vet1 = makeSteadyPeer({ asin: 'B0SYNVET01', priceUsd: 49.99, ageDays: 420 });
-    const vet2 = makeSteadyPeer({ asin: 'B0SYNVET02', priceUsd: 54.99, ageDays: 510 });
-    const vet3 = makeSteadyPeer({ asin: 'B0SYNVET03', priceUsd: 59.99, ageDays: 600 });
-    const growth1 = makeSteadyPeer({ asin: 'B0SYNGRW01', priceUsd: 39.99, ageDays: 180 });
-
-    const twoVetMutated = isoPriceBand.analyzeMainstreamPriceBand([vet1, vet2, growth1], { as_of_date: STAGE4_AS_OF_DATE });
-    assert.equal(twoVetMutated.growth_supplement_used, true);
-    assert.deepEqual(twoVetMutated.mainstream_pool.map(r => r.asin).sort(), ['B0SYNGRW01', 'B0SYNVET01', 'B0SYNVET02']);
-
-    const threeVetMutated = isoPriceBand.analyzeMainstreamPriceBand([vet1, vet2, vet3, growth1], { as_of_date: STAGE4_AS_OF_DATE });
-    assert.equal(threeVetMutated.growth_supplement_used, false);
-    assert.deepEqual(threeVetMutated.mainstream_pool.map(r => r.asin).sort(), ['B0SYNVET01', 'B0SYNVET02', 'B0SYNVET03']);
+    checkBand(isoPriceBand.analyzeMainstreamPriceBand, 3);
   });
 });
 
@@ -305,6 +344,63 @@ test('Issue #33 (4B Keepa): locks >=365d veteran floor, blocks undated/sparse/su
   assert.equal(validBand.age_tier_counts.growth_91_364d_steady, 1);
   assert.equal(validBand.mature_regular_band.min_usd, 42.99);
   assert.equal(validBand.mature_regular_band.max_usd, 49.99);
+});
+
+test('search packages pair SellerSprite and Keepa measurements and discard price-only and placeholder boxes', () => {
+  const dims = { length_in: 10, width_in: 6, height_in: 2 };
+  const complete = { ...dims, unit_weight_lb: 2 };
+  assert.deepEqual(searchListingPackage({
+    pkgDimensions: '10 x 6 x 2 in', package_snapshot: { unit_weight_lb: 2 },
+  }), complete);
+  assert.deepEqual(searchListingPackage({ pkgWeight: '32 oz', package_snapshot: dims }), complete);
+  for (const row of [
+    { pkgDimensions: '0.45 x 0.40 x 0.40 in' },
+    { pkgDimensions: '1.15 x 1.15 x 1.15 cm' },
+    { pkgDimensions: '2 x 1 x 1 in', item_dimensions: '25 x 15 x 5 cm' },
+    { pkgDimensions: '11 x 1 x 1 in', item_dimensions: '10 x 8 x 5 in' },
+    { pkg: complete, price_reference_only: true },
+    { pkg: complete, flexible_comparable_pricing: true },
+  ]) assert.equal(searchListingPackage({ ...row, pkgWeight: '2 lb' }), null);
+  assert.equal(searchListingPackage({ pkgDimensions: '10 x 6 x 0.25 in' }).height_in, 0.25);
+  assert.deepEqual(searchListingPackage({ pkg: complete, item_dimensions: '2 x 10 x 6 in' }), complete);
+  // The product rounds to 10 in. A measured 9.99 in carton is not evidence of a placeholder.
+  assert.equal(searchListingPackage({
+    pkgDimensions: '9.99 x 6 x 2 in', item_dimensions: '10 x 6 x 2 in',
+  })?.length_in, 9.99);
+  assert.deepEqual(searchListingPackage(
+    { asin: 'MATCH', pkg: dims }, { asin: 'OTHER', unit_weight_lb: 3 },
+  ), dims);
+});
+
+test('a complete single-item catalog package accepts absent or zero counts, never a mismatched multipack', () => {
+  const item = makeSpApiCatalogItem({ asin: 'B0SYNPKG01' });
+  const calibrate = (outer, inner, expectedInner, raw = item) => extractSpApiFinalistCalibration({
+    expected_package_quantity: 1,
+    expected_number_of_items: expectedInner,
+    catalogItemRaw: {
+      ...raw,
+      attributes: {
+        item_package_quantity: [{ value: outer }],
+        number_of_items: [{ value: inner }],
+      },
+    },
+  });
+  for (const inner of [0, 1, null]) {
+    for (const expected of [null, 1]) {
+      const result = calibrate(null, inner, expected);
+      assert.equal(result.package_calibration_status, 'verified');
+      assert.equal(result.official_pkg.package_quantity, 1);
+    }
+  }
+  for (const [outer, inner] of [[2, 1], [null, 4], [1, 4]]) {
+    assert.equal(calibrate(outer, inner).package_calibration_status, 'saleable_unit_mismatch');
+  }
+  assert.equal(calibrate(null, 4, 4).package_calibration_status, 'verified');
+  assert.equal(calibrate(null, 0, 4).official_pkg, null);
+  assert.equal(calibrate(1, 0, 4).package_calibration_status, 'unverified_package_quantity');
+  const partial = structuredClone(item);
+  delete partial.dimensions[0].package.weight;
+  assert.equal(calibrate(null, 0, 1, partial).package_calibration_status, 'incomplete_package_dimensions');
 });
 
 test('Issue #33 (4B SP-API): CatalogItems shapes/units/marketplace/qty parity, fee completeness, archived summary receipt, recall scope, and PriceToEstimateFees isolation', () => {
@@ -570,42 +666,107 @@ test('Batch A1 Req 2c, 2d & 2e: honest zombie-filtered older peer banner, condit
   assert.equal(highOutlierBand.guardrail.advisory_only, true);
 });
 
-test('Batch A1 Req 3: Gate-0 blocks/flags age_group: adult conflicting with structured child/CPC or <=12y statutory fields while passing English titles without regex kills', () => {
-  const learningTower = evaluateGate0CategoryBoundary({
-    title: 'Toddler learning tower ages 2-4',
-    age_group: 'adult',
-    max_target_age_years: 4,
-  });
-  assert.equal(learningTower.passed, false);
-  assert.equal(learningTower.hard_exclusion, true);
-  assert.equal(learningTower.verdict, 'excluded_childrens_product');
-  assert.equal(learningTower.metadata_conflict, true);
-  assert.equal(learningTower.statutory_review_required, true);
+const childAgeLimit = BUSINESS_THRESHOLDS.children_statutory_max_age_years;
+const gate0AgeExamples = [
+  {
+    candidate_id: 'B0FGPGF9FF',
+    title: 'Fits Petite Grand & Baby/ Medium/Parlor Grand Pianos (S-FOR Baby Grand Pianos)',
+    category_path: 'Musical Instruments > Instrument Accessories > Keyboard Accessories',
+    price_usd: 59.99,
+  },
+  {
+    candidate_id: 'B0H2M71RLJ',
+    title: 'TCG Playmat Tube & Hanging Organizer Holder for MTG Commander Mats',
+    category_path: 'Baby Products > Nursery > Furniture > Toy Chests & Organizers',
+    price_usd: 34.99,
+  },
+  { title: 'Wooden Kitchen Helper Stool' },
+  { title: 'Baby Grand Piano Toy for Toddlers Ages 1-3 with Lights', root_category: 'Toys & Games' },
+  { title: 'Floating Wood Nursery Shelf for Bedding Storage' },
+  { title: 'Waterproof Diaper Bag Backpack for Parents', root_category: 'Baby Products' },
+  { title: 'Diaper Bag for 0-2 years old supplies' },
+  { title: 'Baby Monitor Crib Mount for Parents' },
+  { title: 'Baby Blue Anodized Aluminum Router Jig - Keep away from kids, NOT for children' },
+  { title: '5/8 Inch Baby Pin Studio Grip Wall Plate for Lighting Stand', root_category: 'Camera & Photo' },
+  { title: 'Nursery Plant Pots 50 Pack 4 Inch Plastic Seedling Containers', root_category: 'Patio, Lawn & Garden' },
+  { title: 'Dog Booster Car Seat for Medium Pets with Safety Tether', root_category: 'Pet Supplies' },
+];
 
-  const babyPlate = evaluateGate0CategoryBoundary({
-    title: 'Silicone Baby Plate with Suction Base',
-    age_group: 'adult',
-    is_childrens_product: true,
-  });
-  assert.equal(babyPlate.passed, false);
-  assert.equal(babyPlate.hard_exclusion, true);
+test('Gate-0 #28: titles and category paths alone establish neither child exclusion nor adult exemption', () => {
+  for (const input of gate0AgeExamples) {
+    const result = evaluateGate0CategoryBoundary(input);
+    assert.equal(result.hard_exclusion, false, input.title);
+    assert.equal(result.passed, true, input.title);
+    assert.equal(result.adult_exemption_applied, false, input.title);
+  }
+  for (const [fields, exempt] of [
+    [{ max_target_age_years: childAgeLimit + 1 }, false],
+    [{ min_age_years: childAgeLimit + 1 }, true],
+    [{ age_group: 'adult' }, true],
+    [{ is_childrens_product: false, cpc_required: false }, true],
+  ]) {
+    const result = evaluateGate0CategoryBoundary({ title: 'Baby Grand Piano Cover', ...fields });
+    assert.equal(result.passed, true, JSON.stringify(fields));
+    assert.equal(result.adult_exemption_applied, exempt, JSON.stringify(fields));
+  }
+  assert.equal(evaluateGate0CategoryBoundary(
+    { label: 'Adjustable nursery shelving for storing linens', buyer_task: 'Store bedding on a wall shelf' },
+    { profile_revision: 59 },
+  ).verdict, 'allowed');
+  assert.equal(evaluateGate0CategoryBoundary({ title: 'Nursery Shelving Unit for Closet Organization' }, { profile_revision: 59 }).hard_exclusion, false);
+  assert.throws(() => evaluateGate0CategoryBoundary({ title: 'Diaper Bag Backpack for Mom with Toddler Pocket' }, { profile_revision: 58 }), /retired/i);
+});
 
-  const numericAgeConflict = evaluateGate0CategoryBoundary({ title: 'Wooden Kitchen Helper Stool', age_group: 'adult', max_target_age_years: 4 });
-  assert.equal(numericAgeConflict.passed, false);
-  assert.equal(numericAgeConflict.metadata_conflict, true);
-
-  const adultExemptions = [
-    { title: 'Baby Grand Piano Cover Waterproof Dust Protector', age_group: 'adult' },
-    { title: 'Plastic Nursery Plant Pots 1 Gallon 50 Pack', age_group: 'adult' },
-    { title: 'Floating Wood Nursery Shelf for Bedding Storage', age_group: 'adult' },
-    { title: 'Waterproof Diaper Bag Backpack for Parents', age_group: 'adult' },
-    { title: '5/8-inch Baby Plate Wall Mount for Studio Lighting Grip', age_group: 'adult' },
-    { title: 'Baby Blue Braided Fishing Line - Keep away from children', age_group: 'adult' },
+test('Gate-0 #28: explicit child, CPC or age evidence overrides an adult tag', () => {
+  const evidence = [
+    { is_childrens_product: true },
+    { is_children_product: true },
+    { cpc_required: true },
+    { max_target_age_years: 4 },
+    { max_target_age_years: childAgeLimit },
   ];
-  for (const item of adultExemptions) {
-    const res = evaluateGate0CategoryBoundary(item);
-    assert.equal(res.passed, true, `Expected adult exemption to pass: ${item.title}`);
-    assert.equal(res.hard_exclusion, false);
+  for (const fields of [
+    ...['baby', 'toddler', 'infant', 'newborn'].map(age_group => ({ age_group })),
+    ...evidence, ...evidence.map(row => ({ ...row, age_group: 'adult' })),
+  ]) {
+    const result = evaluateGate0CategoryBoundary({ title: 'Wooden Kitchen Helper Stool', ...fields });
+    const context = JSON.stringify(fields);
+    assert.equal(result.verdict, 'excluded_childrens_product', context);
+    assert.equal(result.hard_exclusion, true, context);
+    assert.equal(result.passed, false, context);
+    assert.equal(result.adult_exemption_applied, false, context);
+    if (fields.age_group === 'adult' && fields.max_target_age_years != null) {
+      assert.equal(result.metadata_conflict, true, context);
+      assert.equal(result.statutory_review_required, true, context);
+    }
+  }
+});
+
+test('Gate-0 furniture skips are opt-in, apparel and 3C skips remain configurable', () => {
+  for (const furn of [
+    { title: 'Solid Oak Standing Desk Frame', root_category: 'Office Furniture' },
+    { title: '5-Tier Solid Wood Bookshelf', root_category: 'Furniture' },
+    { title: 'Walnut Bedside Nightstand with Drawer', root_category: 'Home & Kitchen', fee_category: 'Furniture' },
+  ]) {
+    const defRes = evaluateGate0CategoryBoundary(furn);
+    assert.equal(defRes.passed, true);
+    assert.equal(defRes.hard_exclusion, false);
+
+    const optInRes = evaluateGate0CategoryBoundary(furn, { avoid_red_ocean: { red_ocean_furniture: true } });
+    assert.equal(optInRes.passed, false);
+    assert.equal(optInRes.hard_exclusion, false);
+    assert.equal(optInRes.verdict, 'skipped_red_ocean_default');
+  }
+  for (const item of [
+    { title: 'Men Cotton T-Shirt Crew Neck', root_category: 'Clothing, Shoes & Jewelry' },
+    { title: 'Heavy Canvas Workshop Apron', root_category: 'Clothing, Shoes & Jewelry' },
+    { title: 'MagSafe iPhone Case with USB-C Cable', root_category: 'Cell Phones & Accessories' },
+  ]) {
+    const result = evaluateGate0CategoryBoundary(item);
+    assert.equal(result.hard_exclusion, false, item.title);
+    assert.equal(result.passed, false);
+    assert.equal(result.verdict, 'skipped_red_ocean_default');
+    assert.equal(result.configurable_skip, true);
   }
 });
 
@@ -621,14 +782,7 @@ test('historical Vine channel metadata remains readable', () => {
 
 });
 
-test('Batch A1 Round-1 Astra Regressions (Gate-0 & Keepa): caregiver/0-2 range, strict Keepa summary/gap/promo/age/scalar guards, upper-band anchor noise, and missing-price older peer', () => {
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Baby Monitor Crib Mount for Parents', age_group: 'adult' }).passed, true);
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Diaper Bag for 1-2 years old supplies', age_group: 'adult' }).passed, true);
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Diaper Bag for 0-2 years old supplies', age_group: 'adult' }).passed, true);
-  const child02 = evaluateGate0CategoryBoundary({ title: 'Wooden Shape Sorter for Children 0-2 years old', age_group: 'adult', max_target_age_years: 2 });
-  assert.equal(child02.passed, false);
-  assert.equal(child02.metadata_conflict, true);
-
+test('Batch A1 Keepa: evidence age, identity, price gaps and upper-band anchors', () => {
   const lowSteady = makeSteadyPeer({ asin: 'B0SYNLOW25', priceUsd: 25.00, ageDays: 420 });
   const highLegacyBool = {
     asin: 'B0SYNHIG49', parent_asin: 'P0SYNHIG49', title: 'Desk Tray High Legacy',
@@ -640,29 +794,18 @@ test('Batch A1 Round-1 Astra Regressions (Gate-0 & Keepa): caregiver/0-2 range, 
   assert.equal(directStrict.observed_out_of_band_peers.find(p => p.asin === 'B0SYNHIG49')?.reason_code, 'veteran_missing_keepa_steady_evidence');
   assert.equal(directStrict.spiral_watch.find(w => w.asin === 'B0SYNHIG49')?.watch_reasons.includes('legacy_keepa_steady_boolean_without_dated_curve'), true);
 
-  const undatedFactsPeer = {
-    asin: 'B0SYNUNDF1', title: 'Undated Facts', fulfillment: 'FBA', price_usd: 49.00, monthly_units: 120, age_days: 420,
-    keepa_peer_facts: { has_timestamps: true, keepa_90d_steady: true },
-  };
-  assert.equal(analyzeMainstreamPriceBand([undatedFactsPeer], { as_of_date: STAGE4_AS_OF_DATE, require_keepa_steady_evidence: true }).mature_regular_band, null);
-
-  const staleParsed = parseSellerSpriteKeepaPayload(
-    makeDatedKeepaReceipt({ asin: 'B0SYNSTAL1', startDate: '2026-01-01', days: 90, priceUsd: 49.00 }),
-    { as_of_date: '2026-03-31' },
+  const facts = (asin, startDate, as_of_date) => buildKeepaPeerFactsForMarketJudge(
+    parseSellerSpriteKeepaPayload(makeDatedKeepaReceipt({ asin, startDate, days: 90, priceUsd: 49 }), { as_of_date }),
   );
-  assert.equal(analyzeMainstreamPriceBand([{
-    asin: 'B0SYNSTAL1', title: 'Stale Facts', fulfillment: 'FBA', price_usd: 49.00, monthly_units: 120, age_days: 420,
-    keepa_peer_facts: buildKeepaPeerFactsForMarketJudge(staleParsed),
-  }], { as_of_date: STAGE4_AS_OF_DATE, require_keepa_steady_evidence: true }).mature_regular_band, null);
-
-  const currentOtherParsed = parseSellerSpriteKeepaPayload(
-    makeDatedKeepaReceipt({ asin: 'B0SYNOTHR1', startDate: '2026-08-30', days: 90, priceUsd: 49.00 }),
-    { as_of_date: STAGE4_AS_OF_DATE },
-  );
-  assert.equal(analyzeMainstreamPriceBand([{
-    asin: 'B0SYNWRNG1', title: 'Wrong ASIN Facts', fulfillment: 'FBA', price_usd: 49.00, monthly_units: 120, age_days: 420,
-    keepa_peer_facts: buildKeepaPeerFactsForMarketJudge(currentOtherParsed),
-  }], { as_of_date: STAGE4_AS_OF_DATE, require_keepa_steady_evidence: true }).mature_regular_band, null);
+  for (const [asin, title, keepa_peer_facts] of [
+    ['B0SYNUNDF1', 'Undated Facts', { has_timestamps: true, keepa_90d_steady: true }],
+    ['B0SYNSTAL1', 'Stale Facts', facts('B0SYNSTAL1', '2026-01-01', '2026-03-31')],
+    ['B0SYNWRNG1', 'Wrong ASIN Facts', facts('B0SYNOTHR1', '2026-08-30', STAGE4_AS_OF_DATE)],
+  ]) {
+    const peer = { asin, title, fulfillment: 'FBA', price_usd: 49, monthly_units: 120, age_days: 420, keepa_peer_facts };
+    const band = analyzeMainstreamPriceBand([peer], { as_of_date: STAGE4_AS_OF_DATE, require_keepa_steady_evidence: true });
+    assert.equal(band.mature_regular_band, null, title);
+  }
 
   const tinyShift = makeDatedKeepaReceipt({
     asin: 'B0SYNTMP01', startDate: '2026-08-30', days: 90,
@@ -700,20 +843,16 @@ test('Batch A1 Round-1 Astra Regressions (Gate-0 & Keepa): caregiver/0-2 range, 
   assert.equal(normalPool.mature_regular_band?.p75_usd, 39.00);
   assert.equal(normalPool.mature_regular_band?.high_price_single_parent_anchor_warning, false);
   assert.equal(normalPool.guardrail.high_price_single_parent_anchor_warning, false);
+  for (const [asin, ts, price] of [
+    ['B0SYNGAP01', ['2026-08-30', '2026-11-27'], [49, 49]],
+    ['B0SYNGAP02', ['2026-08-30', '2026-09-15', '2026-11-27'], [49, null, 49]],
+  ]) {
+    const curve = { asin, keepa_trend: { ts, series: { price } } };
+    const parsed = parseSellerSpriteKeepaPayload(curve, { as_of_date: STAGE4_AS_OF_DATE });
+    assert.equal(parsed.keepa_90d_steady, true, asin);
+    assert.equal(parsed.regular_median_usd, 49);
+  }
 
-  const twoEndpointParsed = parseSellerSpriteKeepaPayload({
-    asin: 'B0SYNGAP01',
-    keepa_trend: { ts: ['2026-08-30', '2026-11-27'], series: { price: [49.00, 49.00] } },
-  }, { as_of_date: STAGE4_AS_OF_DATE });
-  assert.equal(twoEndpointParsed.keepa_90d_steady, true);
-  assert.equal(twoEndpointParsed.regular_median_usd, 49.00);
-
-  const stockoutGapParsed = parseSellerSpriteKeepaPayload({
-    asin: 'B0SYNGAP02',
-    keepa_trend: { ts: ['2026-08-30', '2026-09-15', '2026-11-27'], series: { price: [49.00, null, 49.00] } },
-  }, { as_of_date: STAGE4_AS_OF_DATE });
-  assert.equal(stockoutGapParsed.keepa_90d_steady, true);
-  assert.equal(stockoutGapParsed.regular_median_usd, 49.00);
 
   const missingPriceOlder = analyzeMainstreamPriceBand([
     { asin: 'B0SYNNW30A', parent_asin: 'P0SYNNW30A', title: 'Desk Tray New', fulfillment: 'FBA', price_usd: 49.00, monthly_units: 80, age_days: 30 },
@@ -724,145 +863,26 @@ test('Batch A1 Round-1 Astra Regressions (Gate-0 & Keepa): caregiver/0-2 range, 
   assert.equal(missingPriceOlder.excluded_older_peers?.some(p => p.asin === 'B0SYNMP600' && p.reason_code === 'excluded_invalid_price'), true);
 });
 
-test('Issue #28 (Gate-0 anti-false-kill & furniture default): adult/horticulture/musical/studio/pet/automotive phrases pass while real <=12y child items stay hard-excluded, and furniture is not default-blocked', () => {
-  const adultFalseKillCases = [
-    { title: 'Baby Grand Piano Cover Waterproof Velvet Dust Protector', root_category: 'Musical Instruments' },
-    { title: 'Thickened Grand Piano Cover, Waterproof Baby Piano Cover', root_category: 'Musical Instruments' },
-    { title: 'Nursery Plant Pots 50 Pack 4 Inch Plastic Seedling Containers', root_category: 'Patio, Lawn & Garden' },
-    { title: 'Plastic Plant Nursery Trays & Seedling Grow Bags with Drainage', root_category: 'Patio, Lawn & Garden' },
-    { title: 'Tree Nursery Grafting Stakes & Plant Labels 200 Pack', root_category: 'Patio, Lawn & Garden' },
-    { title: '5/8 Inch Baby Pin Studio Grip Wall Plate for Lighting Stand', root_category: 'Camera & Photo' },
-    { title: 'Dog Booster Car Seat for Medium Pets with Safety Tether', root_category: 'Pet Supplies' },
-    { title: 'Foldable Cat Stroller 4-Wheel Mesh Pet Carrier', root_category: 'Pet Supplies' },
-    { title: 'Heavy Duty Puppy Playpen Outdoor Exercise Fence', root_category: 'Pet Supplies' },
-    { title: "Baby's Breath Dried Flowers Bouquet for Vase Decor", root_category: 'Home & Kitchen' },
-    { title: 'Leather Car Seat Cover Protector Set for Front Seats', root_category: 'Automotive' },
-    { title: 'Car Seat Gap Filler Organizer with Cup Holder', root_category: 'Automotive' },
-    { title: 'Waterproof Diaper Bag Backpack for Parents with Changing Pad', root_category: 'Baby Products' },
-  ];
-  for (const item of adultFalseKillCases) {
-    const res = evaluateGate0CategoryBoundary(item);
-    assert.equal(res.hard_exclusion, false);
-    assert.equal(res.passed, true);
+test('equal prices pool sales before the weighted quantile and preserve the exact 75% boundary', () => {
+  const options = { as_of_date: '2026-11-24', strict_mature_only: true };
+  const peer = (asin, price_usd, monthlySales, age_days) => ({
+    asin, price_usd, monthlySales, age_days, fulfillment: 'FBA', keepa_price_steady: true,
+  });
+  for (const units of [20, 40, 60]) {
+    const tied = [peer('B0TIE00001', 30, units, 400), peer('B0TIE00002', 30, 80 - units, 410),
+      peer('B0TIE00003', 60.3, 20, 420)];
+    for (const rows of [tied, tied.toReversed()]) {
+      assert.equal(analyzeMainstreamPriceBand(rows, options).band.p75_usd, 30);
+    }
   }
-
-  const realChildCases = [
-    { title: 'Baby Grand Piano Toy for Toddlers Ages 1-3 with Lights', max_target_age_years: 3 },
-    { title: 'Baby Piano Toy', root_category: 'Toys & Games', is_childrens_product: true },
-    { title: 'Baby Piano Musical Keyboard', root_category: 'Toys & Games', cpc_required: true },
-    { title: 'Baby Piano', age_group: 'baby' },
-    { title: 'Nursery Plant Pot Kids Gardening Toy Set for Ages 3-6', max_target_age_years: 6 },
-    { title: 'Montessori Toddler Wooden Climbing Arch', age_group: 'toddler' },
-    { title: 'Silicone Baby Teether Toy BPA Free', is_childrens_product: true },
-    { title: 'Baby Crib Mattress Dual Sided Waterproof', cpc_required: true },
-    { title: 'Infant Car Seat with Stay-in-Car Base', age_group: 'infant' },
-    { title: 'Toddler Booster Seat for Dining Table', age_group: 'toddler' },
-    { title: 'Toddler Sippy Cup Spill Proof Straw', age_group: 'toddler' },
-    { title: 'Baby Playpen for Infants and Toddlers', max_target_age_years: 4 },
-  ];
-  for (const item of realChildCases) {
-    const res = evaluateGate0CategoryBoundary(item);
-    assert.equal(res.hard_exclusion, true);
-    assert.equal(res.passed, false);
-    assert.equal(res.verdict, 'excluded_childrens_product');
+  const listing = (asin, price_usd, monthly_units) => ({
+    asin, title: 'Bin', price_usd, monthly_units, fulfillment: 'FBA', age_days: 400, keepa_price_steady: true,
+  });
+  for (const units of [74, 75]) {
+    const rows = [listing('B0Q75A0001', 30, units), listing('B0Q75A0002', 60, 100 - units)];
+    const { band } = analyzeMainstreamPriceBand(rows, { profile_revision: 59, as_of_date: options.as_of_date });
+    assert.equal(band.p75_usd, units === 75 ? 30 : 60);
   }
-
-  for (const furn of [
-    { title: 'Solid Oak Standing Desk Frame', root_category: 'Office Furniture' },
-    { title: '5-Tier Solid Wood Bookshelf', root_category: 'Furniture' },
-    { title: 'Walnut Bedside Nightstand with Drawer', root_category: 'Home & Kitchen', fee_category: 'Furniture' },
-  ]) {
-    const defRes = evaluateGate0CategoryBoundary(furn);
-    assert.equal(defRes.passed, true);
-    assert.equal(defRes.hard_exclusion, false);
-
-    const optInRes = evaluateGate0CategoryBoundary(furn, { avoid_red_ocean: { red_ocean_furniture: true } });
-    assert.equal(optInRes.passed, false);
-    assert.equal(optInRes.hard_exclusion, false);
-    assert.equal(optInRes.verdict, 'skipped_red_ocean_default');
-  }
-
-
-  const apparelRes = evaluateGate0CategoryBoundary({ title: 'Men Cotton T-Shirt Crew Neck', root_category: 'Clothing, Shoes & Jewelry' });
-  assert.equal(apparelRes.passed, false);
-  assert.equal(apparelRes.hard_exclusion, false);
-  assert.equal(apparelRes.verdict, 'skipped_red_ocean_default');
-  assert.equal(apparelRes.configurable_skip, true);
-
-  const commodity3cRes = evaluateGate0CategoryBoundary({ title: 'MagSafe iPhone Case with USB-C Cable', root_category: 'Cell Phones & Accessories' });
-  assert.equal(commodity3cRes.passed, false);
-  assert.equal(commodity3cRes.hard_exclusion, false);
-  assert.equal(commodity3cRes.verdict, 'skipped_red_ocean_default');
-  assert.equal(commodity3cRes.configurable_skip, true);
-});
-
-test('Stage 3B Gate-0 structured boundary: structured child/CPC/age flags exclude while unstructured titles pass to Luna -> Terra without regex false kills', () => {
-  for (const childItem of [
-    { title: 'Silicone Baby Plate with Suction Base', is_childrens_product: true },
-    { title: 'Baby Grand Piano Musical Toy, Ages 3 to 5', max_target_age_years: 5 },
-  ]) {
-    const res = evaluateGate0CategoryBoundary(childItem);
-    assert.equal(res.hard_exclusion, true);
-    assert.equal(res.passed, false);
-  }
-  for (const adultItem of [
-    { title: '5/8 Inch Baby Pins for Studio Lighting', age_group: 'adult' },
-    { title: 'Dog Car Booster Seat', is_childrens_product: false, cpc_required: false },
-  ]) {
-    const res = evaluateGate0CategoryBoundary(adultItem);
-    assert.equal(res.hard_exclusion, false);
-    assert.equal(res.passed, true);
-    assert.equal(res.adult_exemption_applied, true);
-  }
-
-  const structuredChildMustExclude = [
-    { title: 'Nursery Mat Soft Foam Crawling Pad', is_childrens_product: true },
-    { title: 'Nursery Supplies Starter Bundle', cpc_required: true },
-    { title: 'Nursery Cups Set of 4', age_group: 'toddler' },
-    { title: 'Baby High Chair - Easy Clean Design for Parents', max_target_age_years: 3 },
-    { title: 'Infant Bath Tub for Newborns, Designed for Moms', age_group: 'newborn' },
-  ];
-  for (const item of structuredChildMustExclude) {
-    const res = evaluateGate0CategoryBoundary(item);
-    assert.equal(res.verdict, 'excluded_childrens_product', item.title);
-    assert.equal(res.hard_exclusion, true);
-    assert.equal(res.adult_exemption_applied, false);
-  }
-
-  const unstructuredTitlesPassToLuna = [
-    '5/8-Inch Baby Pin Wall Plate for Studio Lighting',
-    'Stainless Steel Baby Back Rib Rack for Smoker Grill',
-    'Baby Lock Serger Dust Cover',
-    'Nursery Grafting Tape 100ft',
-    'Memory Foam Adult Car Booster Seat Cushion for Short Drivers',
-    'Baby Monitor Floor Stand',
-  ];
-  for (const title of unstructuredTitlesPassToLuna) {
-    const res = evaluateGate0CategoryBoundary({ title });
-    assert.equal(res.passed, true, title);
-    assert.equal(res.hard_exclusion, false);
-  }
-});
-
-test('R3 closure (price-band & Gate 1A/factory cap): tied & 75/25 weightedQuantile, veteran Keepa supplement, stacked promos, unbound <=90d list price, nursery shelving Gate 0, and same-factory revision quota', async () => {
-  const tiedA = analyzeMainstreamPriceBand([
-    { asin: 'B0TIE00001', price_usd: 30.00, fulfillment: 'FBA', monthlySales: 60, age_days: 400, keepa_price_steady: true },
-    { asin: 'B0TIE00002', price_usd: 30.00, fulfillment: 'FBA', monthlySales: 20, age_days: 410, keepa_price_steady: true },
-    { asin: 'B0TIE00003', price_usd: 60.30, fulfillment: 'FBA', monthlySales: 20, age_days: 420, keepa_price_steady: true },
-  ], { as_of_date: '2026-11-24', strict_mature_only: true });
-  const tiedB = analyzeMainstreamPriceBand([
-    { asin: 'B0TIE00001', price_usd: 30.00, fulfillment: 'FBA', monthlySales: 20, age_days: 400, keepa_price_steady: true },
-    { asin: 'B0TIE00002', price_usd: 30.00, fulfillment: 'FBA', monthlySales: 60, age_days: 410, keepa_price_steady: true },
-    { asin: 'B0TIE00003', price_usd: 60.30, fulfillment: 'FBA', monthlySales: 20, age_days: 420, keepa_price_steady: true },
-  ], { as_of_date: '2026-11-24', strict_mature_only: true });
-  assert.equal(tiedA.band.p75_usd, 30);
-  assert.equal(tiedB.band.p75_usd, 30, 'Swapping sales between two $30 ASINs keeps total $30 weight at 80% >= 75%, P75 = $30');
-
-  const b75R59 = analyzeMainstreamPriceBand([
-    { asin: 'B0Q75A0001', title: 'Bin', price_usd: 30, monthly_units: 75, fulfillment: 'FBA', age_days: 400, keepa_price_steady: true },
-    { asin: 'B0Q75A0002', title: 'Bin', price_usd: 60, monthly_units: 25, fulfillment: 'FBA', age_days: 400, keepa_price_steady: true },
-  ], { profile_revision: 59, as_of_date: '2026-11-24' });
-  assert.equal(b75R59.band.p75_usd, 30);
   assert.throws(() => analyzeMainstreamPriceBand([], { profile_revision: 58 }), /retired/i);
 
   const pbVetNoKeepa = analyzeMainstreamPriceBand([
@@ -877,12 +897,6 @@ test('R3 closure (price-band & Gate 1A/factory cap): tied & 75/25 weightedQuanti
   ], { as_of_date: '2026-11-24', strict_mature_only: true });
   assert.equal(pbStacked.mainstream_count, 1);
   assert.equal(pbStacked.observed_out_of_band_peers.length, 0, '10% coupon + 10% Prime stays in mainstream_pool rather than >=20% heavy-coupon isolation');
-
-  assert.equal(evaluateGate0CategoryBoundary(
-    { label: 'Adjustable nursery shelving for storing linens', buyer_task: 'Store bedding on a wall shelf' },
-    { profile_revision: 59 },
-  ).verdict, 'allowed');
-
 });
 
 test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smuggling block, standalone Keepa cutoff/steady/coupon, SP-API shipping denominator, and price range cliff', async () => {
@@ -972,28 +986,30 @@ test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smugg
     // R2-A: undated Buy Box $40 cannot resurrect $26.99 newcomer coupon price; $29.98 != $29.99; Keepa cutoff & continuous 50% coupon
     writeFileSync(join(dir, 'ss-new14.json'), JSON.stringify({ code: 'OK', items: [{ asin: 'B0SYNNEW14', price: 40.00, coupon: '$13.01', availableDate: '2026-11-10', monthlySales: 180 }] }), 'utf8');
     writeFileSync(join(dir, 'undated-bb40.json'), JSON.stringify({ code: 'OK', items: [{ asin: 'B0SYNNEW14', buyboxPrice: 40.00, series: { buybox: [40.00] }, Summary: { BuyBoxPrices: [{ ListingPrice: { Amount: 40.00 } }] } }] }), 'utf8');
-    const candSmuggle40 = structuredClone(syntheticFixture.candidates[0]);
-    candSmuggle40.id = 'cand-r2-new14-bb40';
-    candSmuggle40.screening.reference_price_usd = { value: 40.00, matched_spec: true, target_variant_asin: 'B0SYNNEW14', observed_at: '2026-11-24' };
-    candSmuggle40.economics.scenarios = [candSmuggle40.economics.scenarios[0]];
-    candSmuggle40.economics.scenarios[0].price_anchor = { value: 40.00, target_variant_asin: 'B0SYNNEW14' };
-    candSmuggle40.economics.scenarios[0].cost_ledger.price_usd = 40.00;
-    candSmuggle40.economics.expected_primary_scenarios = [{ id: candSmuggle40.economics.scenarios[0].id, status: 'active' }];
-    assert.throws(
-      () => ingestTrialSpecification({ profile_revision: 59, as_of_date: '2026-11-24', raw_receipt_files: ['ss-new14.json', 'undated-bb40.json'], candidates: [{ candidate: candSmuggle40, raw_receipt_files: ['ss-new14.json', 'undated-bb40.json'] }] }, r59Profile, { baseDir: dir }),
-      /pre-coupon list price|price-binding violation/i,
-    );
+    function pricedCandidate(id, target_variant_asin, value, observed_at = '2026-11-24') {
+      const candidate = structuredClone(syntheticFixture.candidates[0]);
+      candidate.id = id;
+      const anchor = { value, target_variant_asin };
+      candidate.screening.reference_price_usd = { ...anchor, observed_at, matched_spec: true };
+      const [scenario] = candidate.economics.scenarios;
+      scenario.price_anchor = anchor;
+      scenario.cost_ledger.price_usd = value;
+      candidate.economics.scenarios = [scenario];
+      candidate.economics.expected_primary_scenarios = [{ id: scenario.id, status: 'active' }];
+      return candidate;
+    }
+    const ingest = (candidate, raw_receipt_files) => ingestTrialSpecification({
+      profile_revision: 59, as_of_date: candidate.screening.reference_price_usd.observed_at,
+      raw_receipt_files, candidates: [{ candidate, raw_receipt_files }],
+    }, r59Profile, { baseDir: dir });
+    const missingCoupon = /pre-coupon list price|price-binding violation/i;
+    const wrongPrice = /do not match|price-binding violation/i;
+    const undated = pricedCandidate('cand-r2-new14-bb40', 'B0SYNNEW14', 40);
+    assert.throws(() => ingest(undated, ['ss-new14.json', 'undated-bb40.json']), missingCoupon);
 
     writeFileSync(join(dir, 'raw-2998.json'), JSON.stringify({ code: 'OK', items: [{ asin: 'B0SYN2998A', price: 29.98, availableDate: '2024-06-01', monthlySales: 120 }] }), 'utf8');
-    const cand2999 = structuredClone(candSmuggle40);
-    cand2999.id = 'cand-r2-2998-to-2999';
-    cand2999.screening.reference_price_usd = { value: 29.99, matched_spec: true, target_variant_asin: 'B0SYN2998A', observed_at: '2026-11-24' };
-    cand2999.economics.scenarios[0].price_anchor = { value: 29.99, target_variant_asin: 'B0SYN2998A' };
-    cand2999.economics.scenarios[0].cost_ledger.price_usd = 29.99;
-    assert.throws(
-      () => ingestTrialSpecification({ profile_revision: 59, as_of_date: '2026-11-24', raw_receipt_files: ['raw-2998.json'], candidates: [{ candidate: cand2999, raw_receipt_files: ['raw-2998.json'] }] }, r59Profile, { baseDir: dir }),
-      /do not match|price-binding violation/i,
-    );
+    const roundedUp = pricedCandidate('cand-r2-2998-to-2999', 'B0SYN2998A', 29.99);
+    assert.throws(() => ingest(roundedUp, ['raw-2998.json']), wrongPrice);
 
     const tsJanJun = Array.from({ length: 180 }, (_, i) => new Date(Date.UTC(2026, 0, 1 + i)).toISOString().slice(0, 10));
     const parsedCutoff = parseSellerSpriteKeepaPayload({ asin: 'B0SYNCUT01', keepa_trend: { ts: tsJanJun, series: { price: tsJanJun.map(d => (d <= '2026-03-31' ? 39.00 : 59.00)) } } }, { as_of_date: '2026-03-31', age_days: 500 });
@@ -1033,41 +1049,22 @@ test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smugg
     // R3 Final Closure Keepa/coupon/range cliff
     writeFileSync(join(dir, 'r3-ss-new.json'), JSON.stringify({ code: 'OK', items: [{ asin: 'B0SYNR3N14', price: 40.00, coupon: '$13.01', availableDate: '2026-11-10', monthlySales: 150 }] }), 'utf8');
     writeFileSync(join(dir, 'r3-bb-null-coupon.json'), JSON.stringify({ code: 'OK', items: [{ asin: 'B0SYNR3N14', buyboxPrice: 40.00, coupon: null, ongoing_coupon_usd: null, ongoing_coupon_pct: null }] }), 'utf8');
-    const candNullCpn = structuredClone(syntheticFixture.candidates[0]);
-    candNullCpn.id = 'cand-r3-null-cpn';
-    candNullCpn.screening.reference_price_usd = { value: 40.00, matched_spec: true, target_variant_asin: 'B0SYNR3N14', observed_at: '2026-11-24' };
-    candNullCpn.economics.scenarios = [candNullCpn.economics.scenarios[0]];
-    candNullCpn.economics.scenarios[0].price_anchor = { value: 40.00, target_variant_asin: 'B0SYNR3N14' };
-    candNullCpn.economics.scenarios[0].cost_ledger.price_usd = 40.00;
-    candNullCpn.economics.expected_primary_scenarios = [{ id: candNullCpn.economics.scenarios[0].id, status: 'active' }];
-    assert.throws(
-      () => ingestTrialSpecification({ profile_revision: 59, as_of_date: '2026-11-24', raw_receipt_files: ['r3-ss-new.json', 'r3-bb-null-coupon.json'], candidates: [{ candidate: candNullCpn, raw_receipt_files: ['r3-ss-new.json', 'r3-bb-null-coupon.json'] }] }, r59Profile, { baseDir: dir }),
-      /pre-coupon list price|price-binding violation/i,
-    );
+    const nullCoupon = pricedCandidate('cand-r3-null-cpn', 'B0SYNR3N14', 40);
+    assert.throws(() => ingest(nullCoupon, ['r3-ss-new.json', 'r3-bb-null-coupon.json']), missingCoupon);
 
     writeFileSync(join(dir, 'r3-5001.json'), JSON.stringify({ code: 'OK', items: [{ asin: 'B0SYNR3P40', price: 40.00, availableDate: '2024-01-01', monthlySales: 100 }, { asin: 'B0SYNR3P51', price: 50.01, availableDate: '2024-01-01', monthlySales: 100 }] }), 'utf8');
-    const candRange50 = structuredClone(candNullCpn);
-    candRange50.id = 'cand-r3-range50';
-    candRange50.screening.reference_price_usd = { value: 40.00, supported_price_range: [40.00, 50.00], matched_spec: true, target_variant_asin: 'B0SYNR3P40', allow_unobserved_derived_price: true, observed_at: '2026-11-24' };
-    candRange50.economics.scenarios[0].price_anchor = { value: 50.01, target_variant_asin: 'B0SYNR3P51' };
-    candRange50.economics.scenarios[0].cost_ledger.price_usd = 50.01;
-    assert.throws(
-      () => ingestTrialSpecification({ profile_revision: 59, as_of_date: '2026-11-24', raw_receipt_files: ['r3-5001.json'], candidates: [{ candidate: candRange50, raw_receipt_files: ['r3-5001.json'] }] }, r59Profile, { baseDir: dir }),
-      /supported_price_range/,
-    );
+    const outOfRange = pricedCandidate('cand-r3-range50', 'B0SYNR3P40', 40);
+    Object.assign(outOfRange.screening.reference_price_usd, { supported_price_range: [40, 50], allow_unobserved_derived_price: true });
+    const [scenario] = outOfRange.economics.scenarios;
+    scenario.price_anchor = { value: 50.01, target_variant_asin: 'B0SYNR3P51' };
+    scenario.cost_ledger.price_usd = 50.01;
+    assert.throws(() => ingest(outOfRange, ['r3-5001.json']), /supported_price_range/);
 
     writeFileSync(join(dir, 'r3-keepa-janjun.json'), JSON.stringify({ code: 'OK', asin: 'B0SYNR3CUT', keepa_trend: { ts: tsJanJun, series: { price: tsJanJun.map(d => (d <= '2026-03-31' ? 39.00 : 59.00)) } } }), 'utf8');
-    const candApr59 = structuredClone(candNullCpn);
-    candApr59.id = 'cand-r3-apr59';
-    candApr59.evidence = [{ id: 'synthetic-evidence', source: 'synth', observed_at: '2026-03-31' }];
-    candApr59.newcomer_cohort.observation_date = '2026-03-31';
-    candApr59.screening.reference_price_usd = { value: 59.00, matched_spec: true, target_variant_asin: 'B0SYNR3CUT', observed_at: '2026-03-31' };
-    candApr59.economics.scenarios[0].price_anchor = { value: 59.00, target_variant_asin: 'B0SYNR3CUT' };
-    candApr59.economics.scenarios[0].cost_ledger.price_usd = 59.00;
-    assert.throws(
-      () => ingestTrialSpecification({ profile_revision: 59, as_of_date: '2026-03-31', raw_receipt_files: ['r3-keepa-janjun.json'], candidates: [{ candidate: candApr59, raw_receipt_files: ['r3-keepa-janjun.json'] }] }, r59Profile, { baseDir: dir }),
-      /do not match|price-binding violation/i,
-    );
+    const futurePrice = pricedCandidate('cand-r3-apr59', 'B0SYNR3CUT', 59, '2026-03-31');
+    futurePrice.evidence = [{ id: 'synthetic-evidence', source: 'synth', observed_at: '2026-03-31' }];
+    futurePrice.newcomer_cohort.observation_date = '2026-03-31';
+    assert.throws(() => ingest(futurePrice, ['r3-keepa-janjun.json']), wrongPrice);
 
     const parsed2Day = parseSellerSpriteKeepaPayload({ asin: 'B0SYNR32DY', keepa_trend: { ts: ['2026-03-30', '2026-03-31'], series: { price: [59.00, 59.00] } } }, { as_of_date: '2026-03-31', age_days: 450 });
     assert.equal(parsed2Day.keepa_90d_steady, false);
@@ -1075,15 +1072,8 @@ test('Step 4 Sign-Off (#1, #3, #6, R2-A, R3 Keepa/Coupon): newcomer coupon smugg
 
     writeFileSync(join(dir, 'r3-keepa-hvy50.json'), JSON.stringify({ code: 'OK', asin: 'B0SYNR3H50', availableDate: '2025-01-01', keepa_trend: { ts: ts90, series: { price: Array(90).fill(59.00), couponHistory: Array(90).fill('50%') } } }), 'utf8');
     writeFileSync(join(dir, 'r3-snap59.json'), JSON.stringify({ code: 'OK', items: [{ asin: 'B0SYNR3H50', price: 59.00, coupon: null }] }), 'utf8');
-    const candHvy59 = structuredClone(candNullCpn);
-    candHvy59.id = 'cand-r3-hvy59';
-    candHvy59.screening.reference_price_usd = { value: 59.00, matched_spec: true, target_variant_asin: 'B0SYNR3H50', observed_at: '2026-10-29' };
-    candHvy59.economics.scenarios[0].price_anchor = { value: 59.00, target_variant_asin: 'B0SYNR3H50' };
-    candHvy59.economics.scenarios[0].cost_ledger.price_usd = 59.00;
-    assert.throws(
-      () => ingestTrialSpecification({ profile_revision: 59, as_of_date: '2026-10-29', raw_receipt_files: ['r3-keepa-hvy50.json', 'r3-snap59.json'], candidates: [{ candidate: candHvy59, raw_receipt_files: ['r3-keepa-hvy50.json', 'r3-snap59.json'] }] }, r59Profile, { baseDir: dir }),
-      /pre-coupon list price|price-binding violation/i,
-    );
+    const heavyCoupon = pricedCandidate('cand-r3-hvy59', 'B0SYNR3H50', 59, '2026-10-29');
+    assert.throws(() => ingest(heavyCoupon, ['r3-keepa-hvy50.json', 'r3-snap59.json']), missingCoupon);
 
     const parsedBare50Usd = parseSellerSpriteKeepaPayload({ asin: 'B0SYNBARE5', keepa_trend: { ts: ts90, series: { price: Array(90).fill(59.00), couponHistory: Array(90).fill(50) } } }, { as_of_date: ts90.at(-1), age_days: 400 });
     assert.equal(parsedBare50Usd.realized_net_90d_median_usd, 9.00);
@@ -1230,11 +1220,6 @@ test('3-tier age priority, qualitative Keepa clearance, >=20% heavy coupon, <10 
   assert.equal(pbBlueOcean.mature_regular_band.peer_count, 1);
   assert.equal(pbBlueOcean.mature_regular_band.min_usd, 38.69);
   assert.equal(pbBlueOcean.mature_regular_band.max_usd, 38.69);
-
-
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Baby Blue Anodized Aluminum Router Jig - Keep away from kids, NOT for children' }).hard_exclusion, false);
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Montessori Toddler Wooden Climbing Arch for Kids Ages 3-8', max_target_age_years: 8 }).hard_exclusion, true);
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Heavy Canvas Workshop Apron', root_category: 'Clothing, Shoes & Jewelry' }).hard_exclusion, false);
 
   const starRef = extractNicheAverageStarReference([
     { asin: 'B0SYNSTAR1', parent_asin: 'P0STAR1', rating: 4.4, monthlySales: 100 },
@@ -1392,73 +1377,44 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
   ], { profile_revision: 59, market_observation_result: parsedJudgeForBand });
   assert.equal(pbWiredJudge.band.p50_usd, 48.99);
 
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Waterproof Diaper Bag Backpack for Parents', root_category: 'Baby Products' }).hard_exclusion, false);
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Silicone Baby Teether Toy for Infants', root_category: 'Baby Products', is_childrens_product: true }).hard_exclusion, true);
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Diaper Bag Backpack for Parents with Pocket for Toddler Clothes' }).hard_exclusion, false);
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Floating Wood Nursery Shelf for Bedding Storage' }).hard_exclusion, false);
-  assert.equal(evaluateGate0CategoryBoundary({ title: 'Nursery Shelving Unit for Closet Organization' }, { profile_revision: 59 }).hard_exclusion, false);
-  assert.throws(() => evaluateGate0CategoryBoundary({ title: 'Diaper Bag Backpack for Mom with Toddler Pocket' }, { profile_revision: 58 }), /retired/i);
-  assert.throws(() => analyzeMainstreamPriceBand([], { profile_revision: 58 }), /retired/i);
-
   assert.equal(canonicalizeConnectorToolName('mcp__codex_apps__amz_spapi_sp_api_execute'), 'sp_api_execute');
   assert.equal(
     validateProviderCall('sp_api', 'mcp__codex_apps__amz_spapi_sp_api_execute', { method: 'GET', path: '/catalog/2022-04-01/items/B000000001' }).valid,
     true,
   );
 
-  const mismatchPriceCal = extractSpApiFinalistCalibration({
+  const usedInCanada = {
     asin: 'B0SYNR2SP1',
-    price_usd: 40.00,
-    feesEstimateRaw: {
-      FeesEstimateResult: {
-        Status: 'Success',
-        Error: {},
-        FeesEstimateIdentifier: { IdValue: 'B0SYNR2SP1', MarketplaceId: 'ATVPDKIKX0DER', IsAmazonFulfilled: true, PriceToEstimateFees: { ListingPrice: { CurrencyCode: 'USD', Amount: 80.00 } } },
-        FeesEstimate: { TotalFeesEstimate: { CurrencyCode: 'USD', Amount: 17.00 }, FeeDetailList: [{ FeeType: 'ReferralFee', FinalFee: { Amount: 12.00 } }, { FeeType: 'FBAFees', FinalFee: { Amount: 5.00 } }] },
-      },
-    },
-  });
-  assert.equal(mismatchPriceCal.fee_calibration_status, 'unmatched');
+    restrictions: [{ marketplaceId: 'A2EUQ1WTGCTBG2', conditionType: 'used_like_new', reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'Restricted in CA used.' }] }],
+  };
+  for (const [asin, asked, quoted, referral, status, restrictionsRaw] of [
+    ['B0SYNR2SP1', 40, 80, 12, 'unmatched'],
+    ['B0SYNR2SP1', 40, 40, 6, 'verified', usedInCanada],
+    ['B0SYNR3SP1', 90.02, 90.01, 13.5, 'unmatched'],
+  ]) {
+    const feesEstimateRaw = makeSpApiFeesEstimate({ asin, priceUsd: quoted, referralUsd: referral, fbaUsd: 5 });
+    // These legacy receipts omit the optional ID type and detail-level currencies.
+    const receipt = feesEstimateRaw.FeesEstimateResult;
+    delete receipt.FeesEstimateIdentifier.IdType;
+    for (const fee of receipt.FeesEstimate.FeeDetailList) delete fee.FinalFee.CurrencyCode;
+    if (asked === 40) receipt.Error = {};
+    const calibrated = extractSpApiFinalistCalibration({ asin, price_usd: asked, feesEstimateRaw, restrictionsRaw });
+    assert.equal(calibrated.fee_calibration_status, status, `${asked} vs ${quoted}`);
+    if (restrictionsRaw) {
+      assert.equal(calibrated.restrictions, null);
+      assert.equal(calibrated.finalist_calibration_complete, false);
+    }
+  }
 
-  const emptyErrOkCal = extractSpApiFinalistCalibration({
-    asin: 'B0SYNR2SP1',
-    price_usd: 40.00,
-    feesEstimateRaw: {
-      FeesEstimateResult: {
-        Status: 'Success',
-        Error: {},
-        FeesEstimateIdentifier: { IdValue: 'B0SYNR2SP1', MarketplaceId: 'ATVPDKIKX0DER', IsAmazonFulfilled: true, PriceToEstimateFees: { ListingPrice: { CurrencyCode: 'USD', Amount: 40.00 } } },
-        FeesEstimate: { TotalFeesEstimate: { CurrencyCode: 'USD', Amount: 11.00 }, FeeDetailList: [{ FeeType: 'ReferralFee', FinalFee: { Amount: 6.00 } }, { FeeType: 'FBAFees', FinalFee: { Amount: 5.00 } }] },
-      },
-    },
-    restrictionsRaw: {
-      asin: 'B0SYNR2SP1',
-      restrictions: [{ marketplaceId: 'A2EUQ1WTGCTBG2', conditionType: 'used_like_new', reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'Restricted in CA used.' }] }],
-    },
-  });
-  assert.equal(emptyErrOkCal.fee_calibration_status, 'verified');
-  assert.equal(emptyErrOkCal.restrictions, null);
-  assert.equal(emptyErrOkCal.finalist_calibration_complete, false);
-
-  const adjCentCal = extractSpApiFinalistCalibration({
-    asin: 'B0SYNR3SP1',
-    price_usd: 90.02,
-    feesEstimateRaw: {
-      FeesEstimateResult: {
-        Status: 'Success',
-        FeesEstimateIdentifier: { IdValue: 'B0SYNR3SP1', MarketplaceId: 'ATVPDKIKX0DER', IsAmazonFulfilled: true, PriceToEstimateFees: { ListingPrice: { CurrencyCode: 'USD', Amount: 90.01 } } },
-        FeesEstimate: { TotalFeesEstimate: { CurrencyCode: 'USD', Amount: 18.50 }, FeeDetailList: [{ FeeType: 'ReferralFee', FinalFee: { Amount: 13.50 } }, { FeeType: 'FBAFees', FinalFee: { Amount: 5.00 } }] },
-      },
-    },
-  });
-  assert.equal(adjCentCal.fee_calibration_status, 'unmatched');
-
-  const pbParentMix = analyzeMainstreamPriceBand([
+  const colors = [
     { asin: 'B0SYNR2P01', parent_asin: 'B0SYNR2PAR', title: 'Mug Rack Black', price_usd: 39.99, monthly_units: 300, is_best_selling_variant: true, fulfillment: 'FBA', age_days: 60 },
     { asin: 'B0SYNR2P02', parent_asin: 'B0SYNR2PAR', title: 'Mug Rack Walnut', price_usd: 44.99, monthly_units: 120, fulfillment: 'FBA', age_days: 400, keepa_price_steady: true },
-  ], { profile_revision: 59 });
-  assert.equal(pbParentMix.all_under_90d_blue_ocean, false);
-  assert.equal(pbParentMix.band.p50_usd, 44.99);
+  ];
+  for (const rows of [colors, colors.toReversed()]) {
+    const band = analyzeMainstreamPriceBand(rows, { profile_revision: 59 });
+    assert.equal(band.all_under_90d_blue_ocean, false);
+    assert.equal(band.band.p50_usd, 44.99);
+  }
 
   const pbBlueValidated = analyzeMainstreamPriceBand([
     { asin: 'B0SYNR2N01', title: 'New 1', price_usd: 36.99, monthly_units: 90, fulfillment: 'FBA', age_days: 45, ai_qualitative_bucket: 'newcomer_reference' },
@@ -1571,20 +1527,7 @@ test('Astra audit price-band, SP-API calibration, MarketObservationJudge wiring,
   });
 });
 
-test('Gate-0 polysemous adult titles, SP-API restriction reason boundaries, mm package/US-site age, JSON-serialized margin floor, and Feb-28/7-day/declarative sub-form guards', () => {
-  assert.equal(evaluateGate0CategoryBoundary({
-    candidate_id: 'B0FGPGF9FF',
-    title: 'Fits Petite Grand & Baby/ Medium/Parlor Grand Pianos (S-FOR Baby Grand Pianos)',
-    category_path: 'Musical Instruments > Instrument Accessories > Keyboard Accessories',
-    price_usd: 59.99,
-  }).hard_exclusion, false);
-  assert.equal(evaluateGate0CategoryBoundary({
-    candidate_id: 'B0H2M71RLJ',
-    title: 'TCG Playmat Tube & Hanging Organizer Holder for MTG Commander Mats',
-    category_path: 'Baby Products > Nursery > Furniture > Toy Chests & Organizers',
-    price_usd: 34.99,
-  }).hard_exclusion, false);
-
+test('SP-API restriction reason boundaries, mm package/US-site age, JSON-serialized margin floor, and Feb-28/7-day/declarative sub-form guards', () => {
   assert.equal(classifySpApiRestrictionReasons([{ message: 'This item is not prohibited in US marketplace.' }]).hard_category_ban, false);
   const brandLock = classifySpApiRestrictionReasons([
     { reasonCode: 'APPROVAL_REQUIRED', message: 'Approval to list in this brand: This brand is prohibited for unauthorized sellers.' },

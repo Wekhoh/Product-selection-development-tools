@@ -62,7 +62,7 @@ export function partitionPurchaseQueries(groups, { preferredCore } = {}) {
   if (!main.length) {
     const preferred = preferredCore && groups.filter(group => preferredCore.has(group.key));
     const fallback = preferredCore ? groups.slice(0, 1) : groups;
-    main.push(...(preferred?.length ? preferred : fallback).slice(0, BUSINESS_THRESHOLDS.cpc_tier1_max_core_entries));
+    main.push(...(preferred?.length ? preferred : fallback).slice(0, BUSINESS_THRESHOLDS.cpc_usual_core_entries));
   }
   const retained = new Set(main.map(group => group.key));
   return { main, opportunistic: groups.filter(group => !retained.has(group.key)) };
@@ -70,12 +70,13 @@ export function partitionPurchaseQueries(groups, { preferredCore } = {}) {
 
 /**
  * Build a Revision 59 3-Tier Progressive Bid payload from raw SIF & SellerSprite rows:
- *  - Tier 1: keeps 1–3 searched mid-core purchase terms in `entries`; moves unbid 5+-word ultra-long-tail terms to `long_tail_opportunistic_terms[]`.
+ *  - Tier 1: preserve the selected main terms. Only uncategorized legacy rows use the unbid-word fallback.
  *  - Tier 2: prefers SIF `cpc_fixed_exact`, automatically falling back to SIF `cpc_raise_exact` (`up_and_down`) when fixed exact is absent.
  *  - Tier 3: supports `entry_scope: 'parent_functional_proxy'` or `unbid_after_all_tiers: true`.
  */
 export function extractSifThreeTierBidPlan({
   queries = [],
+  selected = false,
   evidence = [],
   marketplace = 'US',
   currency = 'USD',
@@ -90,7 +91,7 @@ export function extractSifThreeTierBidPlan({
   const opportunistic = [];
   const mainQueriesMeta = [];
   const groups = aggregatePurchaseQueries(Array.isArray(queries) ? queries : []);
-  const partition = partitionPurchaseQueries([...groups.values()]);
+  const partition = selected ? { main: [...groups.values()], opportunistic: [] } : partitionPurchaseQueries([...groups.values()]);
   for (const group of partition.opportunistic) {
     opportunistic.push({
       query: group.query.trim(),

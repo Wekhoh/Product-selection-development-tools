@@ -9,15 +9,15 @@ import { openSelectionStore } from '../src/store.mjs';
 import { day, investigation } from './helpers/card-receipts.mjs';
 import { setQuoteDimensions } from './helpers/selection-evidence.mjs';
 import { loadR59Profile, loadSyntheticBatch, withTempDirAsync } from './helpers/test-fixtures.mjs';
-import { observedScenarioRecipes } from '../src/selection-evidence.mjs';
+import { observedPriceOffers } from '../src/selection-evidence.mjs';
 import { checkProperty } from './helpers/property.mjs';
 
-test('a rigid carton envelope cannot raise margin and the lowest package outcome governs the card', async () => {
+test('1688 box dimensions, bare dimensions and weights leave seasonal economics unchanged', async () => {
   const profile = loadR59Profile();
   const price = loadSyntheticBatch().candidates[0].screening.reference_price_usd.value;
   const floor = BUSINESS_THRESHOLDS.pre_ad_margin_floor;
   await withTempDirAsync('carton-property-', dir => checkProperty({
-    name: 'rigid carton margin and worst package', cases: 24,
+    name: '1688 measurements cannot change margin', cases: 24,
     generate: rng => ({
       sides: [rng.int(180, 1100), rng.int(80, 300), rng.int(30, 140)],
       extra: [rng.int(1, 80), rng.int(0, 40), rng.int(0, 35)], clearance: rng.int(0, 8), grams: rng.int(400, 5300),
@@ -33,10 +33,13 @@ test('a rigid carton envelope cannot raise margin and the lowest package outcome
           entry.product_seasonality = 'seasonal';
           const quote = entry.quotes_1688[0];
           quote.min_box_wall_clearance_mm = clearance;
-          setQuoteDimensions(quote, { pkg_length_mm: sides[0], pkg_width_mm: sides[1], pkg_height_mm: sides[2],
-            package_weight_g: grams, packaging_trim_feasibility: 'not_feasible_bare_product_blocks',
-            ...(withBareMeasurements && { bare_product_width_mm: sides[0] + extra[0],
-              bare_product_height_mm: sides[1] + extra[1], bare_product_length_mm: sides[2] + extra[2] }) });
+          if (withBareMeasurements) {
+            quote.pkg_confirmed_by_factory = true;
+            setQuoteDimensions(quote, { pkg_length_mm: sides[0], pkg_width_mm: sides[1], pkg_height_mm: sides[2],
+              package_weight_g: grams, unit_weight_g: grams, packaging_trim_feasibility: 'not_feasible_bare_product_blocks',
+              bare_product_width_mm: sides[0] + extra[0], bare_product_height_mm: sides[1] + extra[1],
+              bare_product_length_mm: sides[2] + extra[2] });
+          }
           const card = prepareLiveBatch({ store, profile, specBaseDir: dir, deferReview: true,
             spec: { as_of_date: day, candidates: [entry] } }).boundBatch.candidates[0];
           return { card, score: scoreCandidate(card, profile) };
@@ -49,16 +52,17 @@ test('a rigid carton envelope cannot raise margin and the lowest package outcome
         evidenceIds: corrected.card.evidence.map(row => row.id), operatingMonths: period.months, externalPackages: corrected.card.economics.packages };
       const sourceMargins = period.scenarios.map(row => calculateEconomics(row.cost_ledger, costing).margin);
       assert.ok(sourceMargins.every(Number.isFinite));
-      assert.ok(new Set(period.scenarios.map(row => row.package_source)).size >= 2);
-      const envelope = period.scenarios.find(row => row.package_source === 'bare_product_envelope');
-      const reported = declared.card.economics.operating_periods.find(row => row.id === period.id).scenarios[0];
-      const declaredCosting = { ...costing, evidenceIds: declared.card.evidence.map(row => row.id), externalPackages: declared.card.economics.packages };
-      assert.ok(calculateEconomics(envelope.cost_ledger, costing).margin <= calculateEconomics(reported.cost_ledger, declaredCosting).margin);
+      assert.ok(period.scenarios.length > 0);
+      assert.ok(period.scenarios.every(row => row.package_source === 'sp_api_catalog'));
+      for (const [index, current] of corrected.card.economics.operating_periods.entries()) {
+        const original = declared.card.economics.operating_periods[index];
+        assert.deepEqual(current.scenarios.map(sc => sc.cost_ledger), original.scenarios.map(sc => sc.cost_ledger));
+      }
       const expected = Math.min(...sourceMargins);
       const scored = corrected.score.operating_periods.find(row => row.id === period.id);
       assert.equal(scored.diagnostics.economics.margin_range[0], expected);
       const declaredLowest = declared.score.operating_periods.find(row => row.id === period.id).diagnostics.economics.margin_range[0];
-      assert.ok(expected <= declaredLowest);
+      assert.equal(expected, declaredLowest);
       if (expected < floor) assert.equal(corrected.score.qualification.counts_toward_target, false);
     },
   }));
@@ -89,7 +93,7 @@ test('the economics ledger compares the exact CNY quote against its 30 percent U
       // The step in CNY is small enough to leave displayed USD cost unchanged at ten decimals.
       const goodsCnyScaled = BigInt(goodsCents * fx) * 100_000_000n + quoteAdjustment;
       const ledger = calculateEconomics({
-        id: 'synthetic-floor', saleable_unit: 'one set', assumptions: ['synthetic accounting entries'],
+        id: 'synthetic-floor', cost_basis: 'landed_domestic_explicit', saleable_unit: 'one set', assumptions: ['synthetic accounting entries'],
         price_usd: priceCents / 100, refund_fraction: refundPct / 100, return_threshold: 0.081,
         fx_cny_per_usd: fx, source_inputs: { goods_cny_per_unit: Number(goodsCnyScaled) / 1e10 },
         lines: Object.entries({ procurement: goodsCents, ...otherCosts }).map(([id, cents]) => ({
@@ -147,6 +151,23 @@ function enumeratePossibleQ31Bounds([knownFull, knownRamp, unknownFull, unknownR
 }
 
 test('Q31 BigInt bounds match exhaustive newcomer outcomes and subset scores', async () => {
+  function check(cohorts) {
+    const actual = computeStratifiedBoundsRat(...cohorts.map(group => group.map(n => ({ n, d: SCORE_SCALE }))));
+    const expected = enumeratePossibleQ31Bounds(cohorts);
+    assert.equal(compareFractions(actual[0], expected[0]), 0, 'lower bound');
+    assert.equal(compareFractions(actual[1], expected[1]), 0, 'upper bound');
+  }
+
+  // Historical scenarios, in tenths of a point. Use the same independent
+  // subset enumeration as for the generated cases, without rounding to Number.
+  for (const example of [
+    [[40, 40, 40, 40, 40], [], [0], []],
+    [[], [35], [0, 12, 40], [28, 39]],
+    [[15], [30, 25, 18], [0, 5, 38], [40, 22]],
+    [[40, 10], [24, 18], [0, 18, 35], [32]],
+    [[], [], [0, 20], [30, 10]],
+  ]) check(example.map(group => group.map(n => BigInt(n) * (SCORE_SCALE / 10n))));
+
   await checkProperty({
     name: 'Q31 exact stratified bounds',
     generate: rng => Array.from({ length: 4 }, () => Array.from({ length: rng.int(0, 3) }, () => {
@@ -160,12 +181,7 @@ test('Q31 BigInt bounds match exhaustive newcomer outcomes and subset scores', a
         }
       }
     },
-    check: cohorts => {
-      const [min, max] = computeStratifiedBoundsRat(...cohorts.map(cohort => cohort.map(n => ({ n, d: SCORE_SCALE }))));
-      const [expectedMin, expectedMax] = enumeratePossibleQ31Bounds(cohorts);
-      assert.equal(compareFractions(min, expectedMin), 0, 'lower bound');
-      assert.equal(compareFractions(max, expectedMax), 0, 'upper bound');
-    },
+    check,
   });
 });
 
@@ -175,15 +191,6 @@ function payableCents(listCents, couponCents, basisPoints) {
 }
 
 test('coupon price scenarios preserve both $50 FBA tiers when payable cents coincide', async () => {
-  const quote = {
-    quote_id: 'q-synthetic', quote_status: 'verified', actual_complete_sets: 100,
-    redacted_webp_sha256: 'synthetic-image', vision_receipt_sha256: 'synthetic-vision',
-    ui_readback: {
-      logged_in: true, selected_sku_row_visible: true, settlement_bar_visible: true,
-      applied_quantity_confirmed: true, viewport_width_px: 1600,
-    },
-    vision_inspection: { spec_match_verdict: 'exact_match', component_gaps: [] },
-  };
   await checkProperty({
     name: 'observed coupon and FBA fee cliffs',
     generate: rng => ({ basisPoints: rng.int(1, 1700), couponCents: rng.int(0, 90) }),
@@ -202,12 +209,12 @@ test('coupon price scenarios preserve both $50 FBA tiers when payable cents coin
         band: { p25_usd: first.net_price_usd, p75_usd: last.net_price_usd }, mainstream_pool: [first, last],
       } } };
       const candidate = { screening: { reference_price_usd: { target_variant_asin: first.asin } } };
-      const cliffs = observedScenarioRecipes(proof, [quote], candidate).filter(scenario => scenario.is_fee_cliff_breakpoint);
+      const cliffs = observedPriceOffers(proof, candidate).filter(scenario => scenario.is_fee_cliff_breakpoint);
       const expected = [5000, 5001].map(list => [list / 100, payableCents(list, couponCents, basisPoints) / 100]);
-      assert.deepEqual(cliffs.map(scenario => [scenario.cliff_offer?.list_price_usd, scenario.price_usd]), expected);
+      assert.deepEqual(cliffs.map(scenario => [scenario.offer?.list_price_usd, scenario.price_usd]), expected);
       for (const [index, cliff] of cliffs.entries()) {
         const fee = lookupFulfillmentFee2027({
-          ...cliff.cliff_offer, price_usd: cliff.price_usd,
+          ...cliff.offer, price_usd: cliff.price_usd,
           pkg: { length_in: 10, width_in: 7, height_in: 3, unit_weight_lb: 1.52 },
         });
         assert.equal(fee.total_usd, [5.9202, 6.51015][index]);

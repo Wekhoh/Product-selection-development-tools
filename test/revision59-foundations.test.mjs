@@ -5,8 +5,6 @@ import {
   VERIFIED_2027_RETURN_THRESHOLDS,
   lookupVerified2027ReturnThreshold,
   resolveEffectivePricing,
-} from '../src/fba-calculator.mjs';
-import {
   classifyStandardSize2027,
   classifySizeTier2027,
   lookupFulfillmentFee2027,
@@ -39,6 +37,31 @@ import {
   resolveRelevantRegulatoryFrameworks,
 } from '../src/openai/workflow-tasks.mjs';
 import { DEFAULT_SYNC_TIMEOUT_MS } from '../src/openai/client.mjs';
+
+test('physical medians count each comparable ASIN once, combining only its own package observations', () => {
+  const box = { length_in: 10, width_in: 6, height_in: 2 };
+  const small = { asin: 'small', ...box, weight_lb: 1 };
+  const peers = [
+    small, { ...small, asin: ' SMALL ' },
+    { asin: 'official', ...box, weight_lb: 1 },
+    { asin: 'OFFICIAL', source: 'sp_api_catalog', ...box, length_in: 18, weight_lb: 5 },
+    { asin: 'partial', ...box, length_in: 14 },
+    { asin: 'PARTIAL', package_snapshot: { unit_weight_lb: 3 } },
+    { asin: 'upgrade', ...box, weight_lb: 9, flexible_comparable_pricing: true },
+    { asin: 'price', ...box, weight_lb: 9, price_reference_only: true },
+    { asin: 'fake', length_cm: 1.15, width_cm: 1, height_cm: 1, weight_lb: 2 },
+    { ...small, asin: 'bad-box', item_dimensions: { length_in: 30, width_in: 24, height_in: 8 } },
+    { asin: 'missing-weight', ...box }, { asin: 'missing-box', weight_lb: 2 },
+  ];
+  for (const rows of [peers, peers.toReversed()]) {
+    const result = computeMatchedPeerMedianPackage(rows);
+    assert.deepEqual(result.peer_asins.toSorted(), ['OFFICIAL', 'PARTIAL', 'SMALL']);
+    assert.equal(result.peer_count, 3);
+    assert.equal(result.sp_api_official_peer_count, 1);
+    assert.deepEqual(result.overridden_stale_sellersprite_asins, ['OFFICIAL']);
+    assert.deepEqual(result.median_pkg, { ...box, length_in: 14, unit_weight_lb: 3 });
+  }
+});
 
 test('Seam 1: all 36 official US FBA return thresholds, 2027 Bulky 4 tiers, Guest revcalpublic anti-429 guard, and peer median pkg', () => {
   // 1) All 36 official US FBA return categories + common aliases
@@ -113,21 +136,17 @@ test('Seam 1: all 36 official US FBA return thresholds, 2027 Bulky 4 tiers, Gues
   assert.equal(exceedMaxHeavy.size_tier, 'special_oversize_heavy');
 
   // Small Bulky fulfillment ($7.51 + 3 * $0.39 = $8.68 base -> * 1.035 = $8.9838 + $1.51 non-SIPP packaging [2.32 lb dim wt <= 5 lb] = $10.4938 default; $8.9838 when is_sipp: true)
-  const sbFul = lookupBulkyFulfillmentFee2027({
+  const bulkyInput = {
     pkg: smallBulkyPkg,
     price_usd: 59.99,
     sales_window: { from: '2027-02-01', through: '2027-10-14' },
-  });
+  };
+  const sbFul = lookupBulkyFulfillmentFee2027(bulkyInput);
   assert.equal(sbFul.status, 'verified');
   assert.equal(sbFul.base_usd, 8.68);
   assert.equal(sbFul.packaging_service_fee_usd, 1.51);
   assert.equal(sbFul.total_usd, 10.4938);
-  const sbFulSipp = lookupBulkyFulfillmentFee2027({
-    pkg: smallBulkyPkg,
-    price_usd: 59.99,
-    is_sipp: true,
-    sales_window: { from: '2027-02-01', through: '2027-10-14' },
-  });
+  const sbFulSipp = lookupBulkyFulfillmentFee2027({ ...bulkyInput, is_sipp: true });
   assert.equal(sbFulSipp.total_usd, 8.9838);
 
   const sbStoreOff = lookupBulkyStorageFee2027({ pkg: smallBulkyPkg, months: [2, 3, 4, 5, 6, 7, 8, 9] });
@@ -156,54 +175,44 @@ test('Seam 1: all 36 official US FBA return thresholds, 2027 Bulky 4 tiers, Gues
   assert.ok(Math.abs(sbRetExcess.expected_fee_per_shipped_unit_usd - 0.1155) < 1e-8);
 
   // 3) Guest revcalpublic anti-429 guard: rejects logged-in state, seller console URL, or empty right-hand FBA column
-  const revcal429 = validateGuestRevcalReadback({
+  const observation = {
+    observed_at: '2026-11-23',
+    verified_price_usd: 59.99,
+    effective_from: '2027-01-15',
+    effective_through: '2027-10-14',
+    pkg: smallBulkyPkg,
+  };
+  const fees = {
+    fba_panel_present: true,
+    fulfillment_usd: 8.98,
+    storage_per_unit_usd: 0.16,
+    placement_usd: 1.12,
+    returns_processing_usd: 0,
+  };
+  const guest = {
+    ...observation,
     url: 'https://sellercentral.amazon.com/revcalpublic',
     guest_logged_out: true,
+  };
+  const revcal429 = validateGuestRevcalReadback({
+    ...guest,
     fba_panel_present: false,
     awd_panel_present: true,
     fulfillment_usd: null,
     storage_per_unit_usd: null,
     placement_usd: 0,
-    observed_at: '2026-11-23',
-    verified_price_usd: 59.99,
-    effective_from: '2027-01-15',
-    effective_through: '2027-10-14',
-    pkg: smallBulkyPkg,
   });
   assert.equal(revcal429.valid, false);
   assert.equal(revcal429.error_code, 'revcal_429_empty_fba_column');
 
   const revcalLoggedIn = validateGuestRevcalReadback({
+    ...observation, ...fees,
     url: 'https://sellercentral.amazon.com/fba/profitabilitycalculator/index',
     guest_logged_out: false,
-    fba_panel_present: true,
-    fulfillment_usd: 8.98,
-    storage_per_unit_usd: 0.16,
-    placement_usd: 1.12,
-    returns_processing_usd: 0,
-    observed_at: '2026-11-23',
-    verified_price_usd: 59.99,
-    effective_from: '2027-01-15',
-    effective_through: '2027-10-14',
-    pkg: smallBulkyPkg,
   });
   assert.equal(revcalLoggedIn.valid, false);
 
-  const revcalOk = validateGuestRevcalReadback({
-    url: 'https://sellercentral.amazon.com/revcalpublic',
-    guest_logged_out: true,
-    fba_panel_present: true,
-    fulfillment_usd: 8.98,
-    storage_per_unit_usd: 0.16,
-    placement_usd: 1.12,
-    returns_processing_usd: 0,
-    observed_at: '2026-11-23',
-    verified_price_usd: 59.99,
-    effective_from: '2027-01-15',
-    effective_through: '2027-10-14',
-    pkg: smallBulkyPkg,
-    evidence_ref: 'ev-guest-revcal-01',
-  });
+  const revcalOk = validateGuestRevcalReadback({ ...guest, ...fees, evidence_ref: 'ev-guest-revcal-01' });
   assert.equal(revcalOk.valid, true);
   assert.equal(revcalOk.override.verified_by, 'guest_revcalpublic');
 
@@ -452,8 +461,9 @@ test('Seam 3: Luna triage preserves physical dimensions/weight/coupon, RightsPre
 
 test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gate 1A Bulky wiring + anti-429 override, coupon no-double-deduct, child sales bounds, Trends ISO weeks, powered no-battery FCC, and station_verification subrole', () => {
   // HIGH 1a: Official Amazon US Bulky 2-inch minimum width & height (26 x 20 x 1 in, 2 lb -> 26*20*2/139 = 7.482 lb -> ceil 8 lb = $9.62 + 2*$0.39 = $10.24 * 1.035 = $10.5984 + $1.68 non-SIPP packaging = $12.2784)
+  const flatPkg = { length_in: 26, width_in: 20, height_in: 1, unit_weight_lb: 2 };
   const flatBulky = lookupBulkyFulfillmentFee2027({
-    pkg: { length_in: 26, width_in: 20, height_in: 1, unit_weight_lb: 2 },
+    pkg: flatPkg,
     price_usd: 45,
     sales_window: { from: '2027-02-01', through: '2027-10-14' },
   });
@@ -462,85 +472,75 @@ test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gat
   assert.ok(Math.abs(flatBulky.total_usd - 12.2784) < 1e-4, `Expected $12.2784 merged non-SIPP total, got ${flatBulky.total_usd}`);
 
   // HIGH 1b: estimateGate1A2027 verifies ordinary Small Bulky when placement_usd is provided and r_physical <= threshold
+  const bulkyInputs = makeOversizeScreeningInputs({
+    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
+    other_applicable_usd: 0,
+    inbound_window: { from: '2027-01-15', through: '2027-02-01' },
+  });
   const g1aBulky = estimateGate1A2027({
+    ...bulkyInputs,
     price_usd: 55.00,
     pkg: { length_in: 22.0, width_in: 8.0, height_in: 5.0, unit_weight_lb: 4.0 },
-    fx_cny_per_usd: 7.2,
     refund_fraction: 0.035,
     physical_return_fraction: 0.035,
-    fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
     headhaul_usd: 4.5,
     placement_usd: 1.55,
-    collection_rate: 0.005,
-    other_applicable_usd: 0,
-    sales_window: { from: '2027-02-01', through: '2027-09-30' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-15', through: '2027-02-01' },
   });
   assert.equal(g1aBulky.status, 'verified');
   assert.equal(g1aBulky.size_tier, 'small_bulky');
 
   // Round-2 HIGH 1: guest_readback HTTP 429 w/ positive fee fails, AND outer $1 vs nested guest_readback $10.5984 fails!
-  assert.equal(validateGuestRevcalReadback({
-    url: 'https://sellercentral.amazon.com/revcalpublic',
-    guest_logged_out: true,
-    fba_panel_present: true,
-    http_status: 429,
+  const calculatorPeriod = {
     observed_at: '2026-11-22',
     effective_from: '2027-01-15',
     effective_through: '2027-10-14',
+  };
+  const guestReadback = {
+    ...calculatorPeriod,
+    url: 'https://sellercentral.amazon.com/revcalpublic',
+    guest_logged_out: true,
+    fba_panel_present: true,
+    pkg: flatPkg,
     verified_price_usd: 45,
-    pkg: { length_in: 26, width_in: 20, height_in: 1, unit_weight_lb: 2 },
     fulfillment_usd: 10.5984,
     storage_per_unit_usd: 0.60,
     placement_usd: 1.20,
-  }).valid, false);
+  };
+  assert.equal(validateGuestRevcalReadback({ ...guestReadback, http_status: 429 }).valid, false);
 
   const mismatchedGuestOv = estimateGate1A2027({
-    price_usd: 45.00,
-    pkg: { length_in: 26, width_in: 20, height_in: 1, unit_weight_lb: 2 },
-    fx_cny_per_usd: 7.2,
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
+    ...bulkyInputs,
+    pkg: flatPkg,
     headhaul_usd: 3.0,
-    collection_rate: 0.005,
-    other_applicable_usd: 0,
-    sales_window: { from: '2027-02-01', through: '2027-09-30' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-15', through: '2027-02-01' },
     calculator_verified_override: {
+      ...calculatorPeriod,
       verified_by: 'guest_revcalpublic',
-      observed_at: '2026-11-22',
       evidence_ref: 'ev-mismatch-ov',
       verified_price_band: '10_to_50',
-      effective_from: '2027-01-15',
-      effective_through: '2027-10-14',
-      pkg: { length_in: 26, width_in: 20, height_in: 1, unit_weight_lb: 2 },
+      pkg: flatPkg,
       fulfillment_usd: 1.00, // forged $1 outer fee while guest_readback says $10.5984!
       placement_usd: 1.20,
       storage_per_unit_usd: 0.60,
       returns_processing_usd: 0,
-      guest_readback: {
-        url: 'https://sellercentral.amazon.com/revcalpublic',
-        guest_logged_out: true,
-        fba_panel_present: true,
-        observed_at: '2026-11-22',
-        effective_from: '2027-01-15',
-        effective_through: '2027-10-14',
-        verified_price_usd: 45,
-        pkg: { length_in: 26, width_in: 20, height_in: 1, unit_weight_lb: 2 },
-        fulfillment_usd: 10.5984,
-        storage_per_unit_usd: 0.60,
-        placement_usd: 1.20,
-      },
+      guest_readback: guestReadback,
     },
   });
   assert.equal(mismatchedGuestOv.status, 'needs_calculator_verification');
 
+  function calculatorOverride(pkg, evidence_ref, fulfillment_usd, overrides = {}) {
+    return {
+      ...calculatorPeriod, pkg, evidence_ref, fulfillment_usd,
+      verified_by: 'amazon_fba_revenue_calculator',
+      verified_price_band: '10_to_50',
+      placement_usd: 1.50,
+      storage_per_unit_usd: 0.90,
+      returns_processing_usd: 0,
+      ...overrides,
+    };
+  }
+
   // HIGH 1c: calculator_verified_override rejects HTTP 429, empty right-hand column, non-revcalpublic URL, and pre-2027 rate schedules
+  const bulkyPkg = { length_in: 24, width_in: 18, height_in: 10, unit_weight_lb: 22 };
   for (const badPatch of [
     { http_status: 429 },
     { fba_panel_present: false },
@@ -550,35 +550,15 @@ test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gat
     { storage_rate_usd_per_cuft_month: 0.48 },
   ]) {
     const badOv = estimateGate1A2027({
+      ...bulkyInputs,
+      pkg: bulkyPkg,
       price_usd: 59.99,
-      pkg: { length_in: 24, width_in: 18, height_in: 10, unit_weight_lb: 22 },
-      fx_cny_per_usd: 7.2,
-      refund_fraction: 0.04,
-      physical_return_fraction: 0.04,
-      fee_category: 'Home and Kitchen',
-      referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
       headhaul_usd: 5,
-      collection_rate: 0.005,
-      other_applicable_usd: 0,
-      sales_window: { from: '2027-02-01', through: '2027-09-30' },
-      storage_window: { from: '2027-02-01', through: '2027-09-30' },
-      inbound_window: { from: '2027-01-15', through: '2027-02-01' },
-      calculator_verified_override: {
-        verified_by: 'amazon_fba_revenue_calculator',
-        observed_at: '2026-11-22',
-        evidence_ref: 'ev-revcal-test',
-        verified_price_band: 'over_50',
-        effective_from: '2027-01-15',
-        effective_through: '2027-10-14',
-        pkg: { length_in: 24, width_in: 18, height_in: 10, unit_weight_lb: 22 },
-        fulfillment_usd: 15.5,
-        placement_usd: 1.8,
-        storage_per_unit_usd: 2.1,
-        returns_processing_usd: 0,
-        ...badPatch,
-      },
+      calculator_verified_override: calculatorOverride(bulkyPkg, 'ev-revcal-test', 15.5, {
+        verified_price_band: 'over_50', placement_usd: 1.8, storage_per_unit_usd: 2.1, ...badPatch,
+      }),
     });
-    assert.equal(badOv.status, 'needs_calculator_verification');
+    assert.equal(badOv.status, 'needs_calculator_verification', JSON.stringify(badPatch));
   }
 
   // HIGH 3a: Two mature $35 listings each with 8% coupon -> splitSearchPageSubForms then analyzeMainstreamPriceBand MUST keep P75 = $32.20 (never double-deduct to $29.40!)
@@ -648,74 +628,27 @@ test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gat
   });
   assert.ok(stdOfficial.total_usd < 7.47, `Expected Standard fee < $7.47, got ${stdOfficial.total_usd}`);
   const stdLegacyOk = estimateGate1A2027({
-    pkg: stdPkg,
-    price_usd: 35,
-    fx_cny_per_usd: 7.2,
-    headhaul_usd: 1.5,
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    fee_category: 'Home and Kitchen',
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5 },
-    collection_rate: 0.005,
-    sales_window: { from: '2027-02-01', through: '2027-09-30' },
-    storage_window: { from: '2027-02-01', through: '2027-09-30' },
-    inbound_window: { from: '2027-01-15', through: '2027-01-25' },
-    calculator_verified_override: {
-      verified_by: 'amazon_fba_revenue_calculator',
-      observed_at: '2026-11-22',
-      evidence_ref: 'ev-std-legacy',
-      verified_price_band: '10_to_50',
-      effective_from: '2027-01-15',
-      effective_through: '2027-10-14',
-      pkg: stdPkg,
-      fulfillment_usd: stdOfficial.total_usd,
-      placement_usd: 0.50,
-      storage_per_unit_usd: 0.20,
-      returns_processing_usd: 0,
-    },
+    ...makeOversizeScreeningInputs({ pkg: stdPkg, price_usd: 35, headhaul_usd: 1.5 }),
+    calculator_verified_override: calculatorOverride(stdPkg, 'ev-std-legacy', stdOfficial.total_usd, {
+      placement_usd: 0.50, storage_per_unit_usd: 0.20,
+    }),
   });
   assert.equal(stdLegacyOk.status, 'verified', `Standard-size legacy override must NOT hit $7.47 Bulky floor: ${stdLegacyOk.reason}`);
 
   const largeBulkyPkg = { length_in: 40, width_in: 12, height_in: 8, weight_lb: 10 }; // longest 40 > 37, dim 27.6 lb <= 50 lb => large_bulky ($9.88 * 1.035 = $10.2258 floor)
-  const oversizeScreeningInputs = makeOversizeScreeningInputs();
-  const largeBulkyUnder = estimateGate1A2027({
-    pkg: largeBulkyPkg,
-    ...oversizeScreeningInputs,
-    calculator_verified_override: {
-      verified_by: 'amazon_fba_revenue_calculator',
-      observed_at: '2026-11-22',
-      evidence_ref: 'ev-lg-bulky-under',
-      verified_price_band: '10_to_50',
-      effective_from: '2027-01-15',
-      effective_through: '2027-10-14',
-      pkg: largeBulkyPkg,
-      fulfillment_usd: 8.00, // < Large Bulky $9.88 * 1.035 = $10.2258 floor!
-      placement_usd: 1.50,
-      storage_per_unit_usd: 0.90,
-      returns_processing_usd: 0,
-    },
-  });
+  function oversizeQuote(pkg, evidence, fulfillment, fees = {}, windows = {}) {
+    return estimateGate1A2027({
+      ...makeOversizeScreeningInputs({ pkg, ...windows }),
+      calculator_verified_override: calculatorOverride(pkg, evidence, fulfillment, fees),
+    });
+  }
+
+  const largeBulkyUnder = oversizeQuote(largeBulkyPkg, 'ev-lg-bulky-under', 8.00);
   assert.equal(largeBulkyUnder.status, 'needs_calculator_verification');
   assert.match(largeBulkyUnder.reason, /Bulky fee floor/i);
 
   const oversizePkg = { length_in: 40, width_in: 20, height_in: 12, weight_lb: 10 }; // dim 69.06 lb > 50 lb => oversize_beyond_bulky ($10.09 * 1.035 = $10.4432 floor)
-  const oversizeUnder = estimateGate1A2027({
-    pkg: oversizePkg,
-    ...oversizeScreeningInputs,
-    calculator_verified_override: {
-      verified_by: 'amazon_fba_revenue_calculator',
-      observed_at: '2026-11-22',
-      evidence_ref: 'ev-oversize-under',
-      verified_price_band: '10_to_50',
-      effective_from: '2027-01-15',
-      effective_through: '2027-10-14',
-      pkg: oversizePkg,
-      fulfillment_usd: 8.00,
-      placement_usd: 1.50,
-      storage_per_unit_usd: 0.90,
-      returns_processing_usd: 0,
-    },
-  });
+  const oversizeUnder = oversizeQuote(oversizePkg, 'ev-oversize-under', 8.00);
   assert.equal(oversizeUnder.status, 'needs_calculator_verification');
   assert.match(oversizeUnder.reason, /Extra-Large Bulky \/ Oversize fee floor/i);
 
@@ -762,96 +695,31 @@ test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gat
   assert.equal(cliffCentBand.band.p50_usd, 50.00);
   assert.equal(feeEff50.net_effective_price_usd, 50.00);
 
-  // Round-4 HIGH 1: 6-tier 2027 Oversize weight-stepped + 3.5% fuel-surcharge floor rejects $11.00 and $28.15 on Medium Oversize (40x20x12 in, dim 69.06 lb -> floor $40.14765)
-  const medOversizeReject11 = estimateGate1A2027({
-    pkg: oversizePkg,
-    ...oversizeScreeningInputs,
-    calculator_verified_override: {
-      verified_by: 'amazon_fba_revenue_calculator',
-      observed_at: '2026-11-22',
-      evidence_ref: 'ev-med-oversize-11',
-      verified_price_band: '10_to_50',
-      effective_from: '2027-01-15',
-      effective_through: '2027-10-14',
-      pkg: oversizePkg,
-      fulfillment_usd: 11.00,
-      placement_usd: 1.50,
-      storage_per_unit_usd: 0.90,
-      returns_processing_usd: 0,
-    },
-  });
-  assert.equal(medOversizeReject11.status, 'needs_calculator_verification');
-  assert.match(medOversizeReject11.reason, /medium_oversize/i);
+  // The weight-stepped 2027 fee with fuel surcharge applies to peak and dangerous-goods overrides too.
+  const full = oversizeQuote(oversizePkg, 'ev-med-oversize-ok', 40.15);
+  assert.equal(full.status, 'verified');
 
-  const medOversizeAcceptFull = estimateGate1A2027({
-    pkg: oversizePkg,
-    ...oversizeScreeningInputs,
-    calculator_verified_override: {
-      verified_by: 'amazon_fba_revenue_calculator',
-      observed_at: '2026-11-22',
-      evidence_ref: 'ev-med-oversize-ok',
-      verified_price_band: '10_to_50',
-      effective_from: '2027-01-15',
-      effective_through: '2027-10-14',
-      pkg: oversizePkg,
-      fulfillment_usd: 40.15,
-      placement_usd: 1.50,
-      storage_per_unit_usd: 0.90,
-      returns_processing_usd: 0,
-    },
-  });
-  assert.equal(medOversizeAcceptFull.status, 'verified');
-
-  // Dangerous-goods and Holiday-Peak non-SIPP overrides MUST ALSO enforce the 2027 non-peak Oversize/Bulky floor!
-  const medOversizeDgReject = estimateGate1A2027({
-    pkg: { ...oversizePkg, is_dangerous_goods: true },
-    ...oversizeScreeningInputs,
-    calculator_verified_override: {
-      verified_by: 'amazon_fba_revenue_calculator',
-      observed_at: '2026-11-22',
-      evidence_ref: 'ev-med-oversize-dg-under',
-      verified_price_band: '10_to_50',
-      effective_from: '2027-01-15',
-      effective_through: '2027-10-14',
-      pkg: { ...oversizePkg, is_dangerous_goods: true },
-      is_dangerous_goods: true,
-      fulfillment_usd: 11.00,
-      placement_usd: 1.50,
-      storage_per_unit_usd: 0.90,
-      returns_processing_usd: 0,
-    },
-  });
-  assert.equal(medOversizeDgReject.status, 'needs_calculator_verification');
-  assert.match(medOversizeDgReject.reason, /medium_oversize/i);
-
-  const medOversizePeakReject = estimateGate1A2027({
-    pkg: oversizePkg,
-    ...oversizeScreeningInputs,
-    sales_window: { from: '2027-10-15', through: '2027-12-31' },
-    storage_window: { from: '2027-10-15', through: '2027-12-31' },
-    inbound_window: { from: '2027-10-01', through: '2027-10-10' },
-    calculator_verified_override: {
-      verified_by: 'amazon_fba_revenue_calculator',
-      observed_at: '2026-11-22',
-      evidence_ref: 'ev-med-oversize-peak-under',
-      verified_price_band: '10_to_50',
-      effective_from: '2027-10-15',
-      effective_through: '2027-12-31',
-      pkg: oversizePkg,
-      fulfillment_usd: 11.00,
-      placement_usd: 1.50,
-      storage_per_unit_usd: 2.00,
-      returns_processing_usd: 0,
-    },
-  });
-  assert.equal(medOversizePeakReject.status, 'needs_calculator_verification');
-  assert.match(medOversizePeakReject.reason, /medium_oversize/i);
+  const peak = { from: '2027-10-15', through: '2027-12-31' };
+  const dangerous = { is_dangerous_goods: true };
+  for (const result of [
+    oversizeQuote(oversizePkg, 'ev-med-oversize-11', 11),
+    oversizeQuote({ ...oversizePkg, ...dangerous }, 'ev-med-oversize-dg-under', 11, dangerous),
+    oversizeQuote(oversizePkg, 'ev-med-oversize-peak-under', 11, {
+      effective_from: peak.from, effective_through: peak.through, storage_per_unit_usd: 2.00,
+    }, {
+      sales_window: peak, storage_window: peak,
+      inbound_window: { from: '2027-10-01', through: '2027-10-10' },
+    }),
+  ]) {
+    assert.equal(result.status, 'needs_calculator_verification');
+    assert.match(result.reason, /medium_oversize/i);
+  }
 
   // Round-4 Coupon: "Save 10% on 2 or more items" ignored as multi-unit promo, "$ 5 off" parsed as $5.00 USD coupon
-  assert.equal(parseSingleUnitUsdCoupon('Save 10% on 2 or more items').type, 'none');
-  assert.equal(parseSingleUnitUsdCoupon('Save 10% when buying 2 items').type, 'none');
-  assert.equal(parseSingleUnitUsdCoupon('Save 10% on six or more items').type, 'none');
-  assert.equal(parseSingleUnitUsdCoupon('Save $5 on 2 select items').type, 'none');
+  for (const coupon of [
+    'Save 10% on 2 or more items', 'Save 10% when buying 2 items',
+    'Save 10% on six or more items', 'Save $5 on 2 select items',
+  ]) assert.equal(parseSingleUnitUsdCoupon(coupon).type, 'none', coupon);
   assert.deepEqual(parseSingleUnitUsdCoupon('$ 5 off'), { type: 'usd', pct: null, usd: 5 });
   const multiTierPeersBand = analyzeMainstreamPriceBand([
     { asin: 'B0MLT00001', price: 32.99, coupon: 'Save 10% on 2 or more items', fulfillment: 'FBA', monthlySales: 80, availableDate: '2025-01-01' },
@@ -864,31 +732,21 @@ test('Astra Round-1 Regressions (Foundations): Bulky 2-inch min dim weight + Gat
   assert.equal(medBulkyFlat.status, 'verified', 'Medium Bulky (<=59x33x33) must not be blocked by Oversize-only flatness check');
   assert.equal(medBulkyFlat.size_tier, 'medium_bulky');
 
-  const pkgFeeUnder5Dim = lookupBulkyPackagingServiceFee2027({
-    pkg: { length_in: 20, width_in: 8, height_in: 4, unit_weight_lb: 3.8 }, // dim = 640/139 = 4.60 lb <= 5 lb -> $1.51
-    requires_amazon_packaging: true,
-  });
-  assert.equal(pkgFeeUnder5Dim.status, 'verified');
-  assert.equal(pkgFeeUnder5Dim.fee_usd, 1.51);
-
-  const pkgFee8Dim = lookupBulkyPackagingServiceFee2027({
-    pkg: { length_in: 24, width_in: 12, height_in: 4, unit_weight_lb: 3.0 }, // dim = 1152/139 = 8.29 lb -> 5-10 lb -> $1.68
-    requires_amazon_packaging: true,
-  });
-  assert.equal(pkgFee8Dim.fee_usd, 1.68);
-
-  // Official GFGVB6C7ZF38285W "40 to <45 lb = $3.80" vs "45 lb or more = $4.04" exact boundary check
-  const pkgFeeBelow45 = lookupBulkyPackagingServiceFee2027({
-    pkg: { length_in: 44, width_in: 14, height_in: 10, unit_weight_lb: 12 }, // dim = 6160/139 = 44.3165 lb < 45 lb -> $3.80
-    requires_amazon_packaging: true,
-  });
-  assert.equal(pkgFeeBelow45.fee_usd, 3.80);
-  const pkgFeeExact45 = lookupBulkyPackagingServiceFee2027({
-    pkg: { length_in: 45, width_in: 13.9, height_in: 10, unit_weight_lb: 12 }, // dim = 6255/139 = exact 45.0000 lb -> $4.04!
-    requires_amazon_packaging: true,
-  });
-  assert.equal(pkgFeeExact45.dim_weight_lb, 45);
-  assert.equal(pkgFeeExact45.fee_usd, 4.04);
+  // GFGVB6C7ZF38285W charges $3.80 just below 45 lb dimensional weight, $4.04 at exactly 45 lb.
+  for (const [length_in, width_in, height_in, unit_weight_lb, fee, expectedDimWeight] of [
+    [20, 8, 4, 3.8, 1.51],
+    [24, 12, 4, 3, 1.68],
+    [44, 14, 10, 12, 3.80],
+    [45, 13.9, 10, 12, 4.04, 45],
+  ]) {
+    const result = lookupBulkyPackagingServiceFee2027({
+      pkg: { length_in, width_in, height_in, unit_weight_lb },
+      requires_amazon_packaging: true,
+    });
+    assert.equal(result.status, 'verified');
+    assert.equal(result.fee_usd, fee);
+    if (expectedDimWeight !== undefined) assert.equal(result.dim_weight_lb, expectedDimWeight);
+  }
 
   const synthBulkySpec = {
     pkg: { length_in: 20.0, width_in: 8.0, height_in: 4.0, unit_weight_lb: 3.80 },

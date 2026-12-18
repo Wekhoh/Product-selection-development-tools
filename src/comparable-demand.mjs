@@ -10,6 +10,16 @@ export function monthlySales(row) {
   return finite(value) && value >= 0 ? value : null;
 }
 
+// Prefer a measured family to a color estimate, then count one observation per family.
+export function preferredSalesRow(best, row) {
+  const units = monthlySales(row);
+  if (monthlySales(best) == null) return row;
+  if (units == null) return best;
+  const estimated = row.monthlySalesScope === 'representative_variant';
+  if (estimated !== (best.monthlySalesScope === 'representative_variant')) return estimated ? best : row;
+  return units > monthlySales(best) ? row : best;
+}
+
 export function nextComparableCursor(page, cursor) {
   return page.page?.nextCursor ?? page.nextCursor ?? cursor + (page.items?.length || 100);
 }
@@ -79,7 +89,7 @@ export function comparableSearchAt(pages, window) {
   const period = periods.size === 1 ? [...periods][0] : window?.period;
   const rejected = !currentPages.length && inspected.map(record => record.observation)
     .sort((a, b) => String(b.period ?? '').localeCompare(String(a.period ?? '')))[0];
-  return { pages: currentPages, demand: options => summarizeDemand(currentPages, period, rejected, options) };
+  return { pages: currentPages, demand: options => summarizeDemand(currentPages, period, rejected, window, options) };
 }
 
 /**
@@ -91,10 +101,11 @@ export function buildVerifiedComparableDemandMetric({ pages = [], cardDay = null
   return comparableSearchAt(pages, trailing30DayWindow(cardDay)).demand(options);
 }
 
-function summarizeDemand(normalizedPages, observedPeriod, rejected, {
+function summarizeDemand(normalizedPages, observedPeriod, rejected, window, {
   sort = null,
   excluded_asins = [],
   uncertain_asins = [],
+  comparable_asins = new Set(),
   target_sub_form_id = null,
   niche = 'Comparable Niche Cohort',
   period = null,
@@ -174,7 +185,6 @@ function summarizeDemand(normalizedPages, observedPeriod, rejected, {
   const verifiedChildFloorByAsin = new Map();
   const parentByComparableAsin = new Map();
   const variationsByParent = new Map();
-  const repScopeMultiParents = new Set();
   const unmeasuredParents = new Set();
   let missingAsinRow = false;
 
@@ -193,9 +203,9 @@ function summarizeDemand(normalizedPages, observedPeriod, rejected, {
         variationsByParent.set(parentKey, Math.max(variationsByParent.get(parentKey) ?? 0, repVars));
       }
       const rowSubForm = typeof row?.sub_form_id === 'string' && row.sub_form_id.trim() ? row.sub_form_id.trim() : null;
-      const isRoleOrSubFormExcluded =
+      const isRoleOrSubFormExcluded = !comparable_asins.has(asin) && (
         NON_COMPARABLE_VARIANT_ROLES.includes(row?.variant_role) ||
-        Boolean(cleanTargetSubForm && rowSubForm && rowSubForm !== cleanTargetSubForm);
+        Boolean(cleanTargetSubForm && rowSubForm && rowSubForm !== cleanTargetSubForm));
       if (excludedSet.has(asin) || isRoleOrSubFormExcluded) {
         excludedParents.add(parentKey);
         if (units != null) {
@@ -207,9 +217,6 @@ function summarizeDemand(normalizedPages, observedPeriod, rejected, {
       }
       if (units == null) unmeasuredParents.add(parentKey);
       if (uncertainSet.has(asin)) uncertainParents.add(parentKey);
-      if (row?.monthlySalesScope === 'representative_variant' && parentKey !== asin) {
-        repScopeMultiParents.add(parentKey);
-      }
       let compSet = comparableAsinsByParent.get(parentKey);
       if (!compSet) {
         compSet = new Set();
@@ -217,11 +224,12 @@ function summarizeDemand(normalizedPages, observedPeriod, rejected, {
       }
       compSet.add(asin);
       parentByComparableAsin.set(asin, parentKey);
-      const childFloor = verifiedChildFloorUnits(row);
+      // A purchase badge confirms units for this child, not that the child is a substitute.
+      const childFloor = uncertainSet.has(asin) ? null : verifiedChildFloorUnits(row, window);
       if (childFloor !== null) {
         verifiedChildFloorByAsin.set(asin, Math.max(verifiedChildFloorByAsin.get(asin) ?? 0, childFloor));
       }
-      if (units != null) bestByParent.set(parentKey, Math.max(bestByParent.get(parentKey) ?? 0, units));
+      if (units != null) bestByParent.set(parentKey, preferredSalesRow(bestByParent.get(parentKey), row));
     }
   }
 
@@ -245,14 +253,18 @@ function summarizeDemand(normalizedPages, observedPeriod, rejected, {
 
   let lowSum = 0;
   let highSum = 0;
-  for (const [parentKey, units] of bestByParent.entries()) {
+  let estimatedFamilyCount = 0;
+  for (const [parentKey, row] of bestByParent.entries()) {
+    const units = monthlySales(row);
     highSum += units;
     const hasExcludedSibling = excludedParents.has(parentKey);
     const totalVars = variationsByParent.get(parentKey) ?? null;
     const compCount = comparableAsinsByParent.get(parentKey)?.size ?? 0;
-    const isMultiVariantParent = (Number.isInteger(totalVars) && totalVars > 1) || repScopeMultiParents.has(parentKey);
+    const estimate = row.monthlySalesScope === 'representative_variant';
+    if (estimate) estimatedFamilyCount++;
+    const isMultiVariantParent = Number.isInteger(totalVars) && totalVars > 1;
     const allVariantsComparable = !hasExcludedSibling && !uncertainParents.has(parentKey) &&
-      (!isMultiVariantParent || (Number.isInteger(totalVars) && totalVars >= 1 && compCount >= totalVars));
+      (estimate || !isMultiVariantParent || compCount >= totalVars);
     if (allVariantsComparable) {
       lowSum += units;
     } else {
@@ -295,14 +307,15 @@ function summarizeDemand(normalizedPages, observedPeriod, rejected, {
     ...(hasRange ? {
       value_range: [lowSum, highSum],
       coherent: true,
-      range_basis: '已核纯同款父体销量下界至含混规或未全展开多变体父体总销量上界',
+      range_basis: estimatedFamilyCount ? '含代表变体估算，混规及仍存疑的竞品仅纳入区间上沿' : '已核纯同款父体销量下界至含混规或未全展开多变体父体总销量上界',
       observed_partial_floor_units: lowSum,
       parent_upper_bound_units: highSum,
     } : {}),
     comparable_family_count: bestByParent.size,
+    ...(estimatedFamilyCount ? { estimated_family_count: estimatedFamilyCount, estimate_basis: 'representative_variant' } : {}),
     excluded_non_comparable_units: excludedUnits,
     unit: 'units',
-    grain: 'parent_units',
+    grain: estimatedFamilyCount ? 'family_units' : 'parent_units',
     window_days: 30,
     window_basis: 'latest_30_days',
     niche: cleanNiche,

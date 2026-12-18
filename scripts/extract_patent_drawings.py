@@ -44,7 +44,8 @@ def drawing_pages(reader, published_count, indexed_count):
     elif cover_counts and len(cover_counts) == 1:
         counts.update(cover_counts)
     if not counts and indexed_count and len(reader.pages) == indexed_count + 1:
-        # The full-page illustration index accounts for every PDF page after the cover.
+        # Without an independent total, the index must cover every page after the cover.
+        # An unexplained second page could be the first drawing of a truncated index.
         counts.add(indexed_count)
     if len(counts) != 1:
         raise ValueError("The PDF and publication do not establish one total drawing-sheet count")
@@ -55,7 +56,9 @@ def drawing_pages(reader, published_count, indexed_count):
     if len(starts) > 1:
         raise ValueError("The PDF drawing-sheet headers disagree on their order")
     first = starts.pop() if starts else len(reader.pages) - count
-    if not count or first < 0 or first + count > len(reader.pages):
+    if not headers and not 1 <= first <= 2:
+        raise ValueError("Expected one or two preliminary pages before scanned drawings")
+    if count <= 0 or first < 0 or first + count > len(reader.pages):
         raise ValueError("The PDF does not contain the complete drawing-sheet range")
     return range(first, first + count)
 
@@ -213,9 +216,12 @@ def extract(pdf, directory, published_count, indexed_count):
             for index, embedded in enumerate(page.images, start=1):
                 filename = f"sheet-{sheet}-{index}.png"
                 with embedded.image as image:
+                    if all(lo == hi for lo, hi in image.convert("RGB").getextrema()):
+                        continue
                     image.save(directory / filename, format="PNG")
                 manifest.append({"page": page_index + 1, "file": filename})
-            continue
+            if manifest and manifest[-1]["page"] == page_index + 1:
+                continue
         filename = f"sheet-{sheet}-1.png"
         out_path = directory / filename
         contents = page.get_contents()

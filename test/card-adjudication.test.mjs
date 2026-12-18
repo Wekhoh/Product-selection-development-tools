@@ -4,8 +4,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { openSelectionStore } from '../src/store.mjs';
 import { prepareLiveBatch } from '../src/live-assembly.mjs';
-import { readSelectionEvidence } from '../src/selection-evidence.mjs';
+import { readSelectionEvidence, readSelectionWorkflowLine } from '../src/selection-evidence.mjs';
 import { scoreCandidate } from '../src/scoring.mjs';
+import { prepareWorkflowTaskRequest } from '../src/openai/workflow-tasks.mjs';
+import { workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
+import { buildBatchJsonl } from '../src/openai/client.mjs';
+import { planWorkflowBatch, workflowRequestsFromManifest } from '../src/openai/batch-workflow.mjs';
+import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { completedInvestigation, day, deepReceipts, investigation, observedFactoryPrice, reviewed, storeLead, taskLine } from './helpers/card-receipts.mjs';
 import { bindQuoteEvidence } from './helpers/selection-evidence.mjs';
 import { loadR59Profile, runCliMem, TINY_PNG_B64, withTempDirAsync } from './helpers/test-fixtures.mjs';
@@ -90,40 +95,71 @@ test('a signed market observation survives routine rating growth in the same pri
   });
 });
 
-test('only attributed written reviews can establish that a young matched variant carries pre-launch reviews', async () => {
+test('attributed prelaunch Vine keeps both newcomer scores, a conflicting purchase prompts verification only for launch', async () => {
   await withTempDirAsync('variant-prelaunch-reviews-', async dir => {
     const store = openSelectionStore(':memory:');
     try {
       const asin = 'B0SYNPEER1', sibling = 'B0SYNSIB01', parent = 'B0SYNFAM01';
-      const entry = investigation(store, dir, 'dated-reviews', { items: [
-        { asin, parent, price: 40, reviewCount: 12, monthlySales: 100, availableDate: '2026-11-01', target_sku_tokens: ['blue'] },
-      ] });
-      const form = store.getCandidateForm('dated-reviews');
-      entry.raw_receipt_files.push('written.json');
-      const read = extra => {
+      const makeEntry = (id, target_sku_tokens) => {
+        const entry = investigation(store, dir, id, { items: [
+          { asin, parent, price: 40, reviewCount: 12, monthlySales: 100, availableDate: '2026-11-01', target_sku_tokens },
+        ] });
+        entry.step5_receipts = deepReceipts(store.getCandidateForm(id));
+        entry.raw_receipt_files.push('written.json', 'sif.json');
+        return entry;
+      };
+      const blue = makeEntry('dated-reviews', ['blue']);
+      const request = { tool: 'ops_get_listing_traffic_overview', params: { country: 'US', asin,
+        timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: true } };
+      writeFileSync(join(dir, 'sif.json'), JSON.stringify({ request,
+        data: { overview: { nf: { ratio: 0.75 } }, data_notice: 'Data updated through 2026-11-27' } }));
+      const early = { date: '2026-10-15', content: 'Sturdy.', purchased: true };
+      const profile = loadR59Profile();
+      const read = (extra, entry = blue) => {
         const rows = [
           { reviewId: 'sister', childAsin: sibling, skus: ['red'], date: '2026-10-15', content: 'Works well.' },
           { reviewId: 'other', asin: sibling, sku_verified: true, skus: ['blue'], date: '2026-10-15', content: 'Different pack.' },
           { reviewId: 'unknown', date: '2026-10-15', content: 'Parent review.' },
           { reviewId: 'stars', skus: ['blue'], date: '2026-10-12', star: 5 },
-          { reviewId: 'new', skus: ['blue'], date: '2026-11-01', content: 'Matches the description.' }, ...extra,
+          { reviewId: 'new', skus: ['blue'], date: '2026-11-01', content: 'Matches the description.' },
+          { ...early, childAsin: asin, country: 'Canada' }, { ...early, childAsin: asin, parent: sibling }, ...extra,
         ];
-        writeFileSync(join(dir, 'written.json'), JSON.stringify({ asin, parentAsin: parent, reviews: rows }));
-        return readSelectionEvidence(entry, form, dir, day).cohort;
-      };
-      assert.equal(read([]).members[0].status, 'qualified');
-      for (const attribution of [{ childAsin: asin }, { skus: ['blue'] }, { variant_sku: 'blue', sku_verified: true }]) {
-        const cohort = read([{ reviewId: 'old', date: '2026-10-15', content: 'Sturdy.', ...attribution }]);
-        assert.equal(cohort.members[0].status, 'excluded');
-        assert.ok(cohort.members[0].evidence.includes('written.json'));
-        const profile = loadR59Profile();
+        writeFileSync(join(dir, 'written.json'), JSON.stringify({ asin, market: 'US', parentAsin: parent, reviews: rows }));
         const card = prepareLiveBatch({ store, spec: { as_of_date: day, candidates: [entry] },
           specBaseDir: dir, profile, deferReview: true }).boundBatch.candidates[0];
         const score = scoreCandidate(card, profile);
-        for (const id of ['low_rating_sales_performance', 'natural_visibility_development']) {
-          assert.equal(score.items.find(item => item.id === id).score, 0);
-        }
-      }
+        const [member] = score.diagnostics.newcomers.members;
+        const points = ['low_rating_sales_performance', 'natural_visibility_development'].map(id => score.items.find(item => item.id === id).score);
+        return { member, points, reference: card.newcomer_cohort.market_reference, counts: score.qualification.counts_toward_target };
+      };
+      const normal = read([]);
+      assert.equal(normal.member.effective_status, 'qualified');
+      assert.ok(normal.points.every(value => value > 0));
+      const vine = { ...early, childAsin: asin, vine: true, purchased: false };
+      const before = read([vine]);
+      assert.equal(before.member.effective_status, 'qualified');
+      assert.match(before.member.review_anomaly_advisory, /Vine/);
+      assert.deepEqual(before.points, normal.points);
+      assert.equal(before.counts, true);
+      const conflict = read([vine, { ...early, skus: ['blue'] }]);
+      assert.equal(conflict.member.effective_status, 'pending');
+      assert.match(conflict.member.reason, /VP.*待核/);
+      assert.ok(conflict.member.evidence.includes('written.json'));
+      assert.deepEqual(conflict.points, [null, null]);
+      assert.equal(conflict.counts, false);
+      assert.deepEqual(conflict.reference, normal.reference);
+      const unknown = read([{ ...early, purchased: undefined, variant_sku: 'blue', sku_verified: true }]);
+      assert.match(unknown.member.review_anomaly_advisory, /来源/);
+      assert.deepEqual(unknown.points, normal.points);
+      const red = { ...early, childAsin: asin, skus: ['Color: Red'] };
+      assert.deepEqual(read([red]).points, normal.points, 'Known different color');
+      const unlabelled = makeEntry('no-color');
+      const control = read([], unlabelled);
+      assert.equal(control.counts, true);
+      const identified = read([red], unlabelled);
+      assert.deepEqual(identified.points, conflict.points, 'No target color to contradict a matching child');
+      assert.equal(identified.counts, false);
+      assert.deepEqual(identified.reference, control.reference);
     } finally { store.close(); }
   });
 });
@@ -226,6 +262,166 @@ function patentComparison(entry, verdict, offer) {
   });
 }
 
+test('an inspected pooled parent citation leaves item 15 open for sampling without losing the card', async () => {
+  await withTempDirAsync('pooled-review-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = investigation(store, dir, id);
+      const receipts = deepReceipts(store.getCandidateForm(id));
+      entry.step5_receipts = receipts;
+      const { input, receipt: { result } } = receipts['review-judge'];
+      const judge = { ...result, schema_version: 2, status: 'not_supported', support_level: 'none', route: null,
+        reason: 'No verified child complaint supports a change.',
+        pre_checks: receipts['review-judge:storage_tolerance'].receipt.result.pre_checks };
+      input.reviews[0].sku_verified = false;
+      const citation = { ...result.review_citations[0], sku_verified: false };
+      for (const reviews of [[], [citation]]) {
+        receipts['review-judge'] = taskLine('review-judge', input, { ...judge, review_citations: reviews });
+        const card = prepareLiveBatch({ store, profile: loadR59Profile(), deferReview: true, specBaseDir: dir,
+          spec: { candidates: [entry], as_of_date: day } }).boundBatch.candidates[0];
+        const score = scoreCandidate(card, loadR59Profile());
+        assert.equal(score.items.find(item => item.id === judge.item_id).score, reviews.length ? null : 0);
+        assert.equal(score.qualification.mode, 'sample_pending_qualifying');
+        assert.equal(score.qualification.counts_toward_target, true);
+        assert.deepEqual(card.judgments[judge.item_id].review_citations, reviews);
+      }
+    } finally { store.close(); }
+  });
+});
+
+function previousRightsId(input) {
+  const task = 'rights-prescreen';
+  const prepared = prepareWorkflowTaskRequest(task, input);
+  const prior = prepared.archivedRequests.map(build => build(prepared.input))
+    .find(request => request.text.format.name === 'rights_and_compliance_prescreener_v5');
+  return workflowLogicalRequestId(task, prepared.input, prior);
+}
+
+test('a V5 confirmation in a shared Batch belongs to one form, factory and original custom_id', () => {
+  const task = 'rights-prescreen';
+  const form = { form_id: 'A', spec_version: 1, spec_sha256: 'a'.repeat(64), label: 'Knob', buyer_task: 'Set knobs' };
+  const { input, receipt: { result } } = deepReceipts(form)[task];
+  result.remaining_checks.trademark = 'needs_evidence';
+  result.trademark_conflicts.status = 'needs_verification';
+  const items = [['one', 'A', 'Alpha'], ['two', 'B', 'Beta'], ['three', 'A', 'Beta'], ['four', 'A', 'Alpha']]
+    .map(([custom_id, form_id, factory]) => ({ custom_id, input: { ...input, form_id, factory_material_details: factory } }));
+  const manifest = { task, items };
+  const receipt = { reconciliation: { items: items.map(row => ({
+    custom_id: row.custom_id, usable: true, workflow_request_id: previousRightsId(row.input), workflow_result: result,
+  })) } };
+  const read = (row, ownerSampleChecks) => readSelectionWorkflowLine({
+    manifest, receipt, custom_id: row.custom_id, receipt_sha256: sha256Hex(canonicalJson(receipt)),
+  }, task, { form: { ...form, form_id: row.input.form_id }, ownerSampleChecks });
+  const approval = { form_id: form.form_id, spec_sha256: form.spec_sha256, trademark: 'neutral_supply_pending' };
+  const old = { [sha256Hex(canonicalJson(receipt))]: approval };
+  assert.equal(read(items[1], old).ownerSampleChecks, undefined);
+  const key = read(items[0]).owner_sample_check_sha256;
+  assert.match(key, /^[a-f0-9]{64}$/);
+  const checks = { [key]: approval };
+  assert.deepEqual(read(items[0], checks).ownerSampleChecks, approval);
+  for (const row of items.slice(1)) assert.equal(read(row, checks).ownerSampleChecks, undefined, row.custom_id);
+  result.trademark_conflicts.summary = 'Factory refused unmarked supply.';
+  assert.equal(read(items[0], checks).ownerSampleChecks, undefined);
+});
+
+test('single rescan and batch approve a pending rights screen only through Gate-4', async () => {
+  await withTempDirAsync('sample-gate4-', async dir => {
+    const db = join(dir, 'batch.sqlite');
+    const store = openSelectionStore(db);
+    const entry = investigation(store, dir, id);
+    const form = store.getCandidateForm(id);
+    entry.step5_receipts = deepReceipts(form);
+    const lead = storeLead(store, id);
+    store.close();
+    const task = 'rights-prescreen';
+    const packet = entry.step5_receipts[task];
+    const screen = packet.receipt.result;
+    screen.trademark_conflicts.status = 'needs_verification';
+    screen.applicable_public_requirements.status = 'needs_verification';
+    screen.remaining_checks.trademark = 'needs_evidence';
+    screen.remaining_checks.compliance = 'needs_evidence';
+    packet.receipt.receipt.logical_request_id = previousRightsId(packet.input);
+    packet.receipt_sha256 = sha256Hex(canonicalJson(packet.receipt));
+    const confirmation = { form_id: form.form_id, spec_sha256: form.spec_sha256, trademark: 'neutral_supply_pending', compliance: 'material_scope_pending' };
+    const key = readSelectionWorkflowLine(packet, task, { form }).owner_sample_check_sha256;
+    const checks = { [key]: confirmation };
+    const read = options => {
+      const preview = openSelectionStore(':memory:');
+      try {
+        const card = prepareLiveBatch({ store: preview, profile: loadR59Profile(), deferReview: true,
+          spec: { candidates: [entry], as_of_date: day }, specBaseDir: dir, ownerSampleChecks: options }).boundBatch.candidates[0];
+        return scoreCandidate(card, loadR59Profile()).qualification.counts_toward_target;
+      } finally { preview.close(); }
+    };
+    assert.equal(read(), false);
+    assert.equal(read({ ['0'.repeat(64)]: confirmation }), false);
+    assert.equal(read({ [key]: { ...confirmation, spec_sha256: '0'.repeat(64) } }), false);
+    assert.equal(read({ [key]: { ...confirmation, form_id: 'other' } }), false);
+    assert.equal(read(checks), true);
+    const current = taskLine(task, packet.input, screen);
+    entry.step5_receipts[task] = current;
+    assert.equal(read({ [current.receipt_sha256]: confirmation }), false);
+    assert.equal(read(checks), false, 'a fresh V6 result cannot use the V5 approval');
+    const manifest = { task, items: [{ custom_id: 'wrapped', input: packet.input }] };
+    const requests = workflowRequestsFromManifest(manifest);
+    const prior = { ...packet.receipt.receipt, attempt_id: 'v5', status: 'completed', content_status: 'usable' };
+    const ledger = { getAttemptByLogicalId: id => id === prior.logical_request_id ? prior : null };
+    const plan = planWorkflowBatch(requests, buildBatchJsonl(requests),
+      { replayWorkflowReceipt: () => screen }, { ledger, accountScope: 'openai-default' }, '/v1/responses');
+    assert.equal(plan.remaining.length, 0);
+    assert.equal(plan.reused.wrapped.usage_cost_micros, 0);
+    const receipt = { reused_workflow_lines: plan.reused };
+    entry.step5_receipts[task] = { manifest, custom_id: 'wrapped', receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) };
+    assert.equal(read(), false);
+    assert.equal(read(checks), true, 'same original V5 result reused in a V6 Batch');
+    const clarified = structuredClone(screen);
+    clarified.remaining_checks.trademark = 'neutral_supply_pending';
+    clarified.remaining_checks.compliance = 'material_scope_pending';
+    entry.step5_receipts[task] = taskLine(task, packet.input, clarified);
+    assert.equal(read(), true);
+    const fit = entry.step5_receipts['review-judge:existing_solution_fit'];
+    delete entry.step5_receipts['review-judge:existing_solution_fit'];
+    assert.equal(read(), false, 'kit evidence alone cannot replace a missing solution-fit assessment');
+    entry.step5_receipts['review-judge:existing_solution_fit'] = fit;
+    entry.step5_receipts[task] = packet;
+    const checkFile = join(dir, 'owner.json');
+    writeFileSync(checkFile, JSON.stringify(checks));
+    const input = join(dir, 'card.json');
+    for (const single of [true, false]) {
+      const command = single ? 'single-product' : 'selection-agent-loop';
+      const report = join(dir, command);
+      const database = single ? join(dir, 'single.sqlite') : db;
+      const spec = single ? entry : { batch_id: 'sample-gate', as_of_date: day, investigations: { [lead.reservoir_id]: entry } };
+      writeFileSync(input, JSON.stringify(spec));
+      const calls = [];
+      const args = [command, '--db', database, '--input', input, '--profile', profile,
+        '--report-dir', report, '--receipt-store-dir', dir, '--owner-sample-checks', checkFile];
+      if (!single) {
+        const pause = await runCliMem([...args, '--limit', '1', '--max-waves', '0', '--stage1-card', lead.reservoir_id],
+          { allowTestDoubleReceipt: true });
+        assert.equal(pause.code, 0, pause.stderr);
+        assert.equal(JSON.parse(pause.stdout).status, 'waiting_for_evidence');
+      }
+      const run = await runCliMem(single ? [...args, '--gate4', '--rescan'] :
+        ['resume', '--run', '--db', database, '--batch-id', spec.batch_id, '--resume-all', '--gate4', '--max-waves', '0'],
+      { allowTestDoubleReceipt: true, selectionProviders: { async review({ candidate, score }) {
+        calls.push([score.screening.status, score.qualification.mode, score.qualification.counts_toward_target]);
+        return reviewed(form, dir, candidate.screening.reference_price_usd.target_variant_asin, 'included',
+          { candidate, reviewId: 'review-' + command });
+      } } });
+      assert.equal(run.code, 0, run.stderr);
+      assert.deepEqual(calls, [['pending', 'sample_pending_qualifying', true]], run.stdout);
+      const result = JSON.parse(readFileSync(join(report, 'result.json')));
+      assert.deepEqual(result.qualifying_order, [id]);
+      const pending = result.candidates[0].qualification.sample_check_items.map(row => row.id);
+      assert.ok(pending.includes('specific_design_rights') && pending.includes('applicable_public_requirements'));
+    }
+    const status = await runCliMem(['status', '--db', db, '--batch-id', 'sample-gate']);
+    assert.equal(status.code, 0, status.stderr);
+    assert.deepEqual(JSON.parse(status.stdout).counts, { sourcing_passed: 1, step5_prequalified: 1, gate4_delivered: 1 });
+  });
+});
+
 test('single, daily, interrupted/resumed loop and fresh report export adjudicate one verified card identically', async () => {
   await withTempDirAsync('card-equivalence-', async dir => {
     const outcomes = await runEntrypoints(dir, await makeInput(dir));
@@ -240,6 +436,28 @@ test('single, daily, interrupted/resumed loop and fresh report export adjudicate
       snapshots.push(result);
     }
     for (const snapshot of snapshots.slice(1)) assert.deepEqual(snapshot, snapshots[0]);
+  });
+});
+
+test('the cheapest same-spec kit alone determines margins through single, daily, resumed loop and export', async () => {
+  await withTempDirAsync('same-spec-parity-', async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      const entry = await completedInvestigation(store, dir, id);
+      const form = store.getCandidateForm(id);
+      const cheap = entry.quotes_1688[0];
+      const costly = observedFactoryPrice(cheap, form, dir, 'expensive-factory', 158.4);
+      const baseline = prepareLiveBatch({ store, profile: loadR59Profile(), specBaseDir: dir, deferReview: true,
+        spec: { as_of_date: day, candidates: [{ ...entry, gate4_receipt: undefined }] } });
+      const expected = facts(scoreCandidate(baseline.boundBatch.candidates[0], loadR59Profile())).margin;
+      assert.ok(expected[0] >= 0.30);
+      const outcomes = await runEntrypoints(dir, { ...entry, quotes_1688: [costly, cheap] });
+      for (const [name, { candidate, failure }] of outcomes) {
+        assert.ok(candidate, name + ': ' + (failure ?? 'No card was published'));
+        assert.deepEqual(facts(candidate).margin, expected, name);
+        assert.equal(candidate.qualification.counts_toward_target, true, name);
+      }
+    } finally { store.close(); }
   });
 });
 
@@ -348,6 +566,13 @@ test('export from the second factory receipt retains the first verified quote an
     }
     const durable = facts(readCard('run-1'));
     assert.ok(durable.margin[0] < 0.30 && durable.margin[1] >= 0.30);
+    const recorded = openSelectionStore(db, { readOnly: true });
+    try {
+      const gate = JSON.parse(recorded.getCandidateForm(id).gate1b_result_json);
+      assert.equal(gate.checked_factory_quotes_count, 2);
+      assert.equal(gate.margin_interval_verdict, 'crosses_30pct');
+      assert.deepEqual(gate.margin_range, durable.margin);
+    } finally { recorded.close(); }
     const before = readFileSync(db);
     const preview = await runCliMem(['export-report', '--db', db, '--batch', join(secondDir, 'receipts.json'), '--profile', profile,
       '--output', join(dir, 'preview')], hooks);
@@ -357,15 +582,15 @@ test('export from the second factory receipt retains the first verified quote an
   });
 });
 
-test('a signed target-patent collision excludes the card through every entry point even with no leaf ranking', async () => {
+test('a signed similarity warning does not exclude an otherwise qualified card through any entry point', async () => {
   await withTempDirAsync('patent-before-ranking-', async dir => {
     const entry = await makeInput(dir, { bsrOrderField: 'total_units' });
-    entry.step5_receipts = { patents: [patentComparison(entry, 'high_similarity_eliminate', 'target-offer')] };
+    entry.step5_receipts = { ...entry.step5_receipts, patents: [patentComparison(entry, 'high_similarity_eliminate', 'target-offer')] };
     for (const [command, { candidate, failure }] of await runEntrypoints(dir, entry)) {
       assert.ok(candidate, command + ': ' + failure);
       assert.equal(candidate.complete_leaf_count, null);
-      assert.equal(candidate.effective_disposition, 'hard_excluded', command);
-      assert.equal(candidate.qualification.counts_toward_target, false);
+      assert.equal(candidate.items.find(row => row.id === 'specific_design_rights').score, 0, command);
+      assert.equal(candidate.qualification.counts_toward_target, true, command);
     }
   });
 });
@@ -376,11 +601,13 @@ test('a later comparison against another offer for the same design patent preser
     delete entry.gate4_receipt;
     const db = join(dir, 'source.sqlite'), input = join(dir, 'single.json'), report = join(dir, 'report');
     for (const [verdict, offer] of [['high_similarity_eliminate', 'target-offer'], ['distinct_appearance_low_risk', 'other-offer']]) {
-      const packets = { patents: [patentComparison(entry, verdict, offer)] };
+      const packets = { ...entry.step5_receipts, patents: [patentComparison(entry, verdict, offer)] };
       writeFileSync(input, JSON.stringify({ as_of_date: day, candidates: [{ ...entry, step5_receipts: packets }] }));
       const run = await runCliMem(['single-product', '--db', db, '--input', input, '--report-dir', report, '--profile', profile]);
       assert.equal(run.code, 0, run.stderr);
-      assert.equal(JSON.parse(readFileSync(join(report, 'result.json'))).candidates[0].effective_disposition, 'hard_excluded', offer);
+      const card = JSON.parse(readFileSync(join(report, 'result.json'))).candidates[0];
+      assert.notEqual(card.effective_disposition, 'hard_excluded', offer);
+      assert.equal(card.items.find(row => row.id === 'specific_design_rights').score, 0, offer);
     }
   });
 });
@@ -455,8 +682,8 @@ test('the owner-picked single-product rescan renders five factory questions on a
           '--profile', profile, '--report-dir', report], hooks);
         assert.equal(run.code, 0, run.stderr);
         const card = JSON.parse(readFileSync(join(report, 'result.json'))).candidates[0];
-        assert.equal(card.effective_disposition, 'crossing_30pct_interval');
-        assert.equal(card.qualification.counts_toward_target, false);
+        assert.equal(card.diagnostics.economics.crossing_margin_floor, true);
+        assert.equal(card.qualification.counts_toward_target, folder === 'named');
         return readFileSync(join(report, 'index.html'), 'utf8');
       };
       const before = await scan('automatic');
@@ -528,8 +755,8 @@ test('an owner crossing rescan reports pending offline then dispatches missing S
     assert.equal(scanned.result.gate4.status, 'complete');
     assert.equal(reviews, 1);
     const ownerCard = JSON.parse(readFileSync(join(dir, 'executed', 'result.json'))).candidates[0];
-    assert.equal(ownerCard.effective_disposition, 'crossing_30pct_interval');
-    assert.equal(ownerCard.qualification.counts_toward_target, false);
+    assert.equal(ownerCard.diagnostics.economics.crossing_margin_floor, true);
+    assert.equal(ownerCard.qualification.counts_toward_target, true);
     assert.ok(questions.every(line => scanned.html.includes(line)));
     const second = await scan('repeat', hooks, true);
     assert.equal(second.result.step5.status, 'complete');

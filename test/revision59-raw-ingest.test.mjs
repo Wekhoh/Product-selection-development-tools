@@ -1,10 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   resolveStage1QualitativeJudgments,
   buildPairedSeasonalOperatingPeriods,
@@ -21,18 +18,117 @@ import {
   ingestSellerSpriteMonthlyArchiveMarket,
 } from '../src/adapters/index.mjs';
 import { extractNewcomerReviewOriginBreakdown } from '../src/observations.mjs';
-import { scoreBatch, scoreCandidate } from '../src/scoring.mjs';
+import { designPatentIds, designPatentScope } from '../src/design-patent-scope.mjs';
+import { parseWorkflowTaskResult } from '../src/openai/workflow-tasks.mjs';
+import { readCardStep5Receipts } from '../src/selection-review.mjs';
+import { deepReceipts, taskLine } from './helpers/card-receipts.mjs';
+import { scoreCandidate } from '../src/scoring.mjs';
 import { openSelectionStore } from '../src/store.mjs';
 import { parseSellerSpriteKeepaPayload } from '../src/adapters/keepa.mjs';
-import { STAGE4_AS_OF_DATE, makeDatedKeepaReceipt, withTempDir } from './helpers/test-fixtures.mjs';
+import {
+  loadR59Profile, loadSyntheticBatch, makeDatedKeepaReceipt, REPO_ROOT, STAGE4_AS_OF_DATE, withTempDir,
+} from './helpers/test-fixtures.mjs';
+import { makeSingleSkuCheckout } from './helpers/checkout-fixtures.mjs';
 
-const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
-const CLI_PATH = join(REPO_ROOT, 'src', 'phase2-cli.mjs');
-const R59_PROFILE_PATH = join(REPO_ROOT, 'docs', 'design', 'reference-profile.r59.draft.json');
-const FIXTURE_PATH = join(REPO_ROOT, 'fixtures', 'synthetic-batch.json');
+const r59Profile = loadR59Profile();
+const fixture = loadSyntheticBatch();
 
-const r59Profile = JSON.parse(readFileSync(R59_PROFILE_PATH, 'utf8'));
-const fixture = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8'));
+function scorePatentScreen({ rights, comparisons = [], utility = 'none', compliance = 'no_mandatory_gap',
+  status = 'needs_verification', citations = [] }) {
+  const candidate = structuredClone(fixture.candidates[0]);
+  const clean = { status: 'no_public_hit_observed', summary: '已完成公开初筛。', citations: [],
+    prescreen_completed: true, registry_unavailable: false };
+  const screen = parseWorkflowTaskResult('rights-prescreen', {
+    schema_version: 2, contract: 'RightsAndCompliancePreScreener', disclaimer: '仅为公开初筛。',
+    specific_design_rights: { ...clean, status, citations, summary: '已核对公开权利要求。' },
+    trademark_conflicts: { ...clean }, trade_duty_alerts: { ...clean },
+    applicable_public_requirements: { ...clean, frameworks_checked: ['CPSC'],
+      ...(compliance === 'material_scope_pending' && { status: 'needs_verification' }) },
+    atomic_rights: rights, remaining_checks: { utility_claims: utility, trademark: 'none', compliance },
+  });
+  const { judgments } = resolveStage1QualitativeJudgments({
+    rights_prescreen: screen, evidence: [candidate.evidence[0].id], patent_visual_comparisons: comparisons,
+  });
+  candidate.judgments.specific_design_rights = judgments.specific_design_rights;
+  candidate.judgments.applicable_public_requirements = judgments.applicable_public_requirements;
+  return scoreCandidate(candidate, r59Profile);
+}
+
+test('an active US utility grant keeps the internal sample tier across publication formats', () => {
+  const claim = { right_type: 'us_utility_patent', jurisdiction: 'US', title: 'Lock',
+    legal_status: 'active', applies_to_target_spec: null, url: 'https://patents.google.com/patent/US12441022B2/en' };
+  for (const identifier of ['US12441022B2', 'US 12,441,022 B2', null]) {
+    const score = scorePatentScreen({ rights: [{ ...claim, identifier }], utility: 'internal_structure_only' });
+    const item = score.items.find(row => row.id === 'specific_design_rights');
+    assert.equal(item.score, 1, String(identifier));
+    assert.equal(score.covered_weight, 100);
+    assert.equal(score.qualification.counts_toward_target, true);
+    assert.match(item.reason, /US12441022B2/);
+  }
+});
+
+test('a no-hit summary still requires an identified US grant for the internal sample tier', () => {
+  const claim = { right_type: 'us_utility_patent', jurisdiction: 'US', title: 'Lock', identifier: '12,441,022',
+    legal_status: 'active', applies_to_target_spec: null, url: 'https://patents.google.com/patent/US12441022B2/' };
+  const check = change => scorePatentScreen({ rights: [{ ...claim, ...change }],
+    status: 'no_public_hit_observed', utility: 'internal_structure_only' });
+  assert.equal(check({}).items.find(row => row.id === 'specific_design_rights').score, 1);
+  for (const change of [
+    { identifier: 'US 12,441,022 A1' }, { identifier: 'EP12441022B1' }, { jurisdiction: 'other' },
+    { identifier: '12,441,023' }, { legal_status: 'expired' }, { legal_status: 'unknown' },
+    { url: 'https://patents.google.com/' },
+  ]) assert.equal(check(change).qualification.counts_toward_target, false, JSON.stringify(change));
+});
+
+test('a second active US design needs its own drawing comparison regardless of number format', () => {
+  const first = { right_type: 'us_design_patent', jurisdiction: 'US', title: 'Tool', legal_status: 'active',
+    applies_to_target_spec: true, identifier: 'USD980033S1', url: 'https://patents.google.com/patent/USD980033S1/en' };
+  const clear = { patent_id: first.identifier, patent_legal_status: 'active',
+    verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false, view_gaps: [] };
+  for (const identifier of ['USD1089400S1', 'USD 1,089,400 S1', 'US D1,089,400 S']) {
+    const second = { ...first, identifier, url: 'https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/D1089400' };
+    const screen = { rights: [first, second], compliance: 'material_scope_pending' };
+    const missing = scorePatentScreen({ ...screen, comparisons: [clear] });
+    const item = missing.items.find(row => row.id === 'specific_design_rights');
+    assert.equal(item.score, null, identifier);
+    assert.match(item.reason, /USD1089400S1/);
+    assert.equal(missing.qualification.counts_toward_target, false);
+    const complete = scorePatentScreen({ ...screen, comparisons: [clear, { ...clear, patent_id: 'USD1089400S1' }] });
+    assert.equal(complete.items.find(row => row.id === 'specific_design_rights').score, 3);
+    assert.equal(complete.qualification.counts_toward_target, true);
+  }
+});
+
+test('Step 5 recovers the design grant from the USPTO link without scheduling prices or inactive rights', () => {
+  const form = { form_id: 'lock', spec_version: 1, spec_sha256: 'a'.repeat(64), label: 'Lock', buyer_task: 'Lock a door' };
+  const task = 'rights-prescreen';
+  const { input, receipt: { result } } = deepReceipts(form)[task];
+  const design = { right_type: 'us_design_patent', jurisdiction: 'US', title: 'Model D-10500 at USD 50,000',
+    legal_status: 'active', applies_to_target_spec: true, identifier: '1089400',
+    url: 'https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/D1089400' };
+  const cited = { ...design, url: 'https://patents.google.com/' };
+  result.specific_design_rights.status = 'needs_verification';
+  result.specific_design_rights.citations = [
+    { ...cited, identifier: 'USD 120,000.00' },
+    { ...cited, identifier: 'USD 1,089,401 S1', jurisdiction: 'other' },
+    { ...cited, identifier: 'USD 1,089,402 S1', legal_status: 'expired' },
+    { ...cited, identifier: 'US D1,089,403 S', legal_status: 'abandoned' },
+    { ...cited, identifier: 'USD 1,089,404 S1' },
+  ];
+  result.atomic_rights = [design];
+  const pending = readCardStep5Receipts({ [task]: taskLine(task, input, result) }, form, REPO_ROOT);
+  assert.deepEqual(pending.missingPatents.map(([id]) => id), ['USD1089400S1', 'USD1089404S1']);
+  assert.ok(pending.missing.includes('patent-visual-compare'));
+});
+
+test('a typed US design number without a kind code is distinct from a USD amount in prose', () => {
+  const design = { right_type: 'us_design_patent', jurisdiction: 'US', legal_status: 'active',
+    identifier: 'USD 1,089,400' };
+  const section = { citations: [{ identifier: 'USD 50,000' }, { ...design, identifier: 'USD 120,000.00' }] };
+  const scope = designPatentScope(section, [], [design]);
+  assert.deepEqual([...scope.applicable.keys()], ['USD1089400S1']);
+  assert.deepEqual(designPatentIds('USD 1,089,400, USD 50,000 or USD 120,000.00 for Model D-10500'), []);
+});
 
 test('V4 listing merge accepts sparse dated prices spanning the full Keepa observation window', () => {
   const listing = { asin: 'B0SYN00SP1' };
@@ -45,6 +141,22 @@ test('V4 listing merge accepts sparse dated prices spanning the full Keepa obser
     const invalid = mergeKeepaReceiptIntoListingRow(merged, { ...keepa, window_90d: { ...keepa.window_90d, ...changes } });
     assert.equal(invalid.keepa_90d_steady, false);
     assert.equal(invalid.keepa_90d_median_usd, undefined);
+  }
+});
+
+test('an assessed target without a usable SKU citation defers the change without awarding sibling points', () => {
+  const candidate = structuredClone(fixture.candidates[0]);
+  const sibling = { sku_verified: true, variant_sku: 'other', excerpt: 'Applies to a different variant.' };
+  for (const citations of [[], [sibling]]) {
+    const result = resolveStage1QualitativeJudgments({
+      evidence: [candidate.evidence[0].id], default_target_variant_sku: 'target',
+      review_judge: { status: 'unknown', review_citations: citations, support_level: 'unknown' },
+    });
+    const judgment = result.judgments.feasible_light_differentiation;
+    assert.equal(judgment.anchor, null);
+    assert.equal(judgment.reviews_inspected, false);
+    assert.equal(judgment.defer_to_sample, true);
+    assert.deepEqual(judgment.review_citations, []);
   }
 });
 
@@ -83,7 +195,7 @@ test('a SKU-verified review can be inspected while the feasibility of an improve
       },
     });
     assert.equal(tmWithCaveat.judgments.specific_design_rights.prescreen_completed, true);
-    assert.equal(tmWithCaveat.judgments.specific_design_rights.sample_check_required, true);
+    assert.equal(tmWithCaveat.judgments.specific_design_rights.sample_check_required, false);
     const sampleCand = structuredClone(fixture.candidates[0]);
     const evId = sampleCand.evidence[0].id;
     sampleCand.judgments.specific_design_rights = {
@@ -95,8 +207,8 @@ test('a SKU-verified review can be inspected while the feasibility of an improve
       evidence: [evId],
     };
     const scoredSample = scoreCandidate(sampleCand, r59Profile);
-    assert.equal(scoredSample.qualification.counts_toward_target, true);
-    assert.equal(scoredSample.qualification.mode, 'sample_pending_qualifying');
+    assert.equal(scoredSample.qualification.counts_toward_target, false);
+    assert.equal(scoredSample.effective_disposition, 'pending_evidence');
   }
 });
 
@@ -249,7 +361,7 @@ test('Slice 3B: Stage-1 vs Stage-2 qualitative judgments unlock & paired seasona
   assert.equal(unlocked.judgments.specific_design_rights.anchor, 3);
   assert.equal(unlocked.judgments.applicable_public_requirements.anchor, null);
   assert.equal(unlocked.judgments.applicable_public_requirements.prescreen_completed, true);
-  assert.equal(unlocked.judgments.applicable_public_requirements.sample_check_required, true);
+  assert.equal(unlocked.judgments.applicable_public_requirements.sample_check_required, false);
   assert.ok(unlocked.objective_tags.includes('寡头高利·二阶段专利预警'));
   assert.ok(unlocked.objective_tags.includes('留存后二阶段实物细节专利复核'));
 
@@ -309,10 +421,31 @@ test('Slice 3B: Stage-1 vs Stage-2 qualitative judgments unlock & paired seasona
   }), /Duplicate stress_scenarios id/i);
 });
 
+function candidateAtPrice(id, asin, price) {
+  const candidate = structuredClone(fixture.candidates[0]);
+  candidate.id = id;
+  Object.assign(candidate.screening.reference_price_usd, { target_variant_asin: asin, value: price });
+  candidate.economics.scenarios[0].cost_ledger.price_usd = price;
+  return candidate;
+}
+
+function recordSearch(store, account_scope, keyword, payload) {
+  const { attempt_id } = store.reserveRequestAttempt({
+    account_scope, params: { keyword }, provider: 'sellersprite', tool_name: 'product_research',
+    observation_cutoff_date: '2026-11-22', estimated_ss_mcp_units: 1,
+  });
+  store.markAttemptInFlight(attempt_id);
+  store.completeAttempt(attempt_id, { payload, ss_mcp_units: 1 });
+}
+
 test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product ASIN swap, price-row & scenario-price provenance, outer RATE_LIMIT/NO_DATA envelope rejection, missing ledgerDbPath failure, and HIGH 5b contradictory exhausted bid guard', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'r59-ingest-astra-'));
-  try {
-    // 1) Failed / NO_DATA / outer RATE_LIMIT envelopes with nested structuredContent.data.items MUST NEVER enter the verified ASIN/price catalog!
+  withTempDir('r59-ingest-astra-', dir => {
+    const ingestOne = (candidate, raw_receipt_files, { ledgerDbPath, ...spec } = {}) =>
+      ingestTrialSpecification({
+        profile_revision: 59, raw_receipt_files, candidates: [{ candidate, raw_receipt_files }], ...spec,
+      }, r59Profile, { baseDir: dir, ledgerDbPath });
+
+    // Failed envelopes and failed rows cannot supply verified prices, even if they contain items.
     const noisyPayloads = [
       { source_id: 'err-1', payload: { isError: true, content: [{ type: 'text', text: 'Failed lookup for B0ERR00001' }], structuredContent: { data: { items: [{ asin: 'B0ERR00002', price: 85.00 }] } } } },
       { source_id: 'nodata-1', payload: { code: 'OK', dataStatus: 'NO_DATA', items: [{ asin: 'B0NODATA01', price: 45 }] } },
@@ -329,124 +462,71 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
     const cat = extractVerifiedAsinCatalogFromRawPayloads(noisyPayloads);
     assert.deepEqual([...cat.keys()], ['B0GOOD0001']);
 
-    // 2) Cross-product ASIN substitution, scenario selling-price provenance, mandatory raw_receipt_files, and SQLite ledger SHA-256 check!
-    const alphaReceiptPath = join(dir, 'alpha-receipt.json');
-    const betaReceiptPath = join(dir, 'beta-receipt.json');
-    const alphaPayload = { code: 'OK', items: [{ asin: 'B0ALPHA001', price: 42.00 }] };
-    const betaPayload = { code: 'OK', items: [{ asin: 'B0BETAA001', price: 54.00 }] };
-    writeFileSync(alphaReceiptPath, JSON.stringify(alphaPayload), 'utf8');
-    writeFileSync(betaReceiptPath, JSON.stringify(betaPayload), 'utf8');
+    const alpha = ['alpha-receipt.json'];
+    const beta = ['beta-receipt.json'];
+    const cAlpha = candidateAtPrice('cand-alpha', 'B0ALPHA001', 42);
+    const cBeta = candidateAtPrice('cand-beta', 'B0BETAA001', 54);
+    const alphaPayload = { code: 'OK', items: [{ asin: 'B0ALPHA001', price: 42 }] };
+    writeFileSync(join(dir, alpha[0]), JSON.stringify(alphaPayload));
+    writeFileSync(join(dir, beta[0]), JSON.stringify({ code: 'OK', items: [{ asin: 'B0BETAA001', price: 54 }] }));
 
-    const cAlpha = structuredClone(fixture.candidates[0]);
-    cAlpha.id = 'cand-alpha';
-    cAlpha.screening.reference_price_usd.target_variant_asin = 'B0ALPHA001';
-    cAlpha.screening.reference_price_usd.value = 42.00;
-    cAlpha.economics.scenarios[0].cost_ledger.price_usd = 42.00;
-
-    const cBeta = structuredClone(fixture.candidates[0]);
-    cBeta.id = 'cand-beta';
-    cBeta.screening.reference_price_usd.target_variant_asin = 'B0BETAA001';
-    cBeta.screening.reference_price_usd.value = 54.00;
-    cBeta.economics.scenarios[0].cost_ledger.price_usd = 54.00;
-
-    // Missing raw_receipt_files MUST reject unless allow_synthetic_without_receipts: true
     assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      candidates: [{ candidate: cAlpha }],
+      profile_revision: 59, candidates: [{ candidate: cAlpha }],
     }, r59Profile, { baseDir: dir }), /raw_receipt_files/i);
 
-    // Swapping Beta's target_variant_asin to Alpha's B0ALPHA001 rejects via candidate-scoped receipts!
-    const cBetaSwapped = structuredClone(cBeta);
-    cBetaSwapped.screening.reference_price_usd.target_variant_asin = 'B0ALPHA001';
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['alpha-receipt.json', 'beta-receipt.json'],
-      candidates: [
-        { candidate: cAlpha, raw_receipt_files: ['alpha-receipt.json'] },
-        { candidate: cBetaSwapped, raw_receipt_files: ['beta-receipt.json'] },
-      ],
-    }, r59Profile, { baseDir: dir }), /B0ALPHA001/);
-
-    // Even if attacker adds alpha-receipt.json into Beta's raw_receipt_files, price-row binding ($42.00 !== $54.00) STILL rejects!
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['alpha-receipt.json', 'beta-receipt.json'],
-      candidates: [
-        { candidate: cAlpha, raw_receipt_files: ['alpha-receipt.json'] },
-        { candidate: cBetaSwapped, raw_receipt_files: ['beta-receipt.json', 'alpha-receipt.json'] },
-      ],
-    }, r59Profile, { baseDir: dir }), /price-binding violation/i);
-
-    // Round-2 BLOCKER 4: Keeping screening.reference_price_usd.value = $42.00 while inflating economics scenario price_anchor & cost_ledger.price_usd to $85.00 MUST reject!
-    const cAlphaInflatedScen = structuredClone(cAlpha);
-    cAlphaInflatedScen.economics.scenarios[0].price_anchor = {
-      value: 85.00,
-      unit: 'USD',
-      matched_spec: true,
-      target_variant_asin: 'B0ALPHA001',
-      fulfillment_channel: 'FBA',
-      sales_history_supported: true,
-      evidence: cAlpha.screening.reference_price_usd.evidence,
+    // Reversing a batch cannot move an ASIN or a price between candidates.
+    const ingestPair = (second, files, reverse) => {
+      const candidates = [{ candidate: cAlpha, raw_receipt_files: alpha }, { candidate: second, raw_receipt_files: files }];
+      return ingestTrialSpecification({
+        profile_revision: 59, raw_receipt_files: reverse ? [...beta, ...alpha] : [...alpha, ...beta],
+        candidates: reverse ? candidates.toReversed() : candidates,
+      }, r59Profile, { baseDir: dir });
     };
-    cAlphaInflatedScen.economics.scenarios[0].cost_ledger.price_usd = 85.00;
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['alpha-receipt.json'],
-      candidates: [{ candidate: cAlphaInflatedScen, raw_receipt_files: ['alpha-receipt.json'] }],
-    }, r59Profile, { baseDir: dir }), /Scenario price provenance violation/i);
+    const swapped = candidateAtPrice('cand-beta', 'B0ALPHA001', 54);
+    for (const reverse of [false, true]) {
+      const pair = ingestPair(cBeta, beta, reverse);
+      assert.equal(pair.verified_raw_asin_count, 2);
+      assert.deepEqual(pair.per_candidate_verified_asin_counts, { 'cand-alpha': 1, 'cand-beta': 1 });
+      assert.throws(() => ingestPair(swapped, beta, reverse), /B0ALPHA001/);
+      assert.throws(() => ingestPair(swapped, [...beta, ...alpha], reverse), /price-binding violation/i);
+    }
 
-    // Tampered expected_raw_sha256s MUST reject!
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['alpha-receipt.json'],
-      expected_raw_sha256s: { 'alpha-receipt.json': '0'.repeat(64) },
-      candidates: [{ candidate: cAlpha, raw_receipt_files: ['alpha-receipt.json'] }],
-    }, r59Profile, { baseDir: dir }), /SHA-256 mismatch/i);
+    // The receipt must also support the scenario price independently of the screening price.
+    const scenarioAt = (price, asin) => {
+      const candidate = structuredClone(cAlpha);
+      const scenario = candidate.economics.scenarios[0];
+      scenario.cost_ledger.price_usd = price;
+      if (asin) scenario.price_anchor = { ...candidate.screening.reference_price_usd, value: price, target_variant_asin: asin };
+      return candidate;
+    };
+    assert.throws(() => ingestOne(scenarioAt(85, 'B0ALPHA001'), alpha), /Scenario price provenance violation/i);
+    assert.throws(() => ingestOne(cAlpha, alpha, {
+      expected_raw_sha256s: { [alpha[0]]: '0'.repeat(64) },
+    }), /SHA-256 mismatch/i);
+    assert.throws(() => ingestOne(cAlpha, alpha, {
+      ledgerDbPath: join(dir, 'does-not-exist.sqlite'),
+    }), /Specified ledger_db_path does not exist/i);
 
-    // Round-2 BLOCKER 4c: Explicitly passing a non-existent ledgerDbPath MUST throw (never silently skip)!
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['alpha-receipt.json'],
-      candidates: [{ candidate: cAlpha, raw_receipt_files: ['alpha-receipt.json'] }],
-    }, r59Profile, { baseDir: dir, ledgerDbPath: join(dir, 'does-not-exist.sqlite') }), /Specified ledger_db_path does not exist/i);
-
-    // SQLite ledgerDbPath tags receipts absent from completed api_request_ledger with ledger_provenance_verified: false (provenance tag, non-blocking), and flips to true once completed!
+    // Only a completed ledger entry proves the receipt's provenance.
     const dbPath = join(dir, 'ledger-verify.sqlite');
     const st = openSelectionStore(dbPath);
     st.close();
-    const unloggedOut = ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['alpha-receipt.json'],
-      candidates: [{ candidate: cAlpha, raw_receipt_files: ['alpha-receipt.json'] }],
-    }, r59Profile, { baseDir: dir, ledgerDbPath: dbPath });
+    const unloggedOut = ingestOne(cAlpha, alpha, { ledgerDbPath: dbPath });
     assert.equal(unloggedOut.ledger_provenance_verified, false);
     assert.deepEqual(unloggedOut.unmatched_ledger_receipt_files, ['alpha-receipt.json']);
 
     const stWrite = openSelectionStore(dbPath);
-    const resAttempt = stWrite.reserveRequestAttempt({
-      account_scope: 'test-scope',
-      provider: 'sellersprite',
-      tool_name: 'product_research',
-      observation_cutoff_date: '2026-11-22',
-      params: { keyword: 'modular desk tray' },
-      estimated_ss_mcp_units: 1,
-    });
-    stWrite.markAttemptInFlight(resAttempt.attempt_id);
-    stWrite.completeAttempt(resAttempt.attempt_id, { payload: alphaPayload, ss_mcp_units: 1 });
+    recordSearch(stWrite, 'test-scope', 'modular desk tray', alphaPayload);
     stWrite.close();
 
-    // Embedded raster Base64 data URIs (e.g. concept_image_data_uri containing +b0egj8eN9V/) must NEVER trigger false-positive ASIN matches!
+    // The image contains ASIN-shaped Base64 fragments.
     const cAlphaWithRaster = structuredClone(cAlpha);
     cAlphaWithRaster.concept_image_data_uri = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB+B0EGJ8EN9V/+b0egj8eN9V==';
-    const verifiedRasterOut = ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['alpha-receipt.json'],
-      candidates: [{ candidate: cAlphaWithRaster, raw_receipt_files: ['alpha-receipt.json'] }],
-    }, r59Profile, { baseDir: dir, ledgerDbPath: dbPath });
+    const verifiedRasterOut = ingestOne(cAlphaWithRaster, alpha, { ledgerDbPath: dbPath });
     assert.equal(verifiedRasterOut.ledger_provenance_verified, true);
     assert.equal(verifiedRasterOut.per_candidate_verified_asin_counts['cand-alpha'], 1);
 
-    // 3) BLOCKER 3b: buildPairedSeasonalOperatingPeriods rejects omitting a declared off-peak scenario.
+    // All declared active scenarios must reach seasonal pairing.
     const offSc = structuredClone(fixture.candidates[0].economics.scenarios[0]);
     offSc.id = offSc.cost_ledger.id = 'sc-pass-50pct';
     offSc.quote_id = 'q-1';
@@ -457,54 +537,37 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
       cubic_feet_per_unit: 0.25,
     }), /omitted active declared off-peak scenario/i);
 
-    // 4) HIGH 5b: Exhausted queries propagate unbid_after_all_tiers: true -> scores 0/15; contradictory all_tiers_exhausted + usable SIF bid fails scoring!
-    const exhaustedPlan = extractSifThreeTierBidPlan({
-      evidence: [fixture.candidates[0].bids.evidence[0]],
-      volume_period: '2026-10',
-      queries: [
-        { query: 'obscure wood holder', monthly_searches: 400, all_tiers_exhausted: true },
-        { query: 'niche tool tray', monthly_searches: 300, all_tiers_exhausted: true },
-      ],
-    });
+    // Exhausted queries score zero. Contradictory bid evidence remains unresolved.
+    const bidEvidence = [fixture.candidates[0].bids.evidence[0]];
+    const scoreBids = bids => {
+      const candidate = structuredClone(fixture.candidates[0]);
+      candidate.bids = bids;
+      return scoreCandidate(candidate, r59Profile).items.find(i => i.id === 'relevant_purchase_entry_bid');
+    };
+    const plan = queries => extractSifThreeTierBidPlan({ evidence: bidEvidence, volume_period: '2026-10', queries });
+    const exhaustedPlan = plan([
+      { query: 'obscure wood holder', monthly_searches: 400, all_tiers_exhausted: true },
+      { query: 'niche tool tray', monthly_searches: 300, all_tiers_exhausted: true },
+    ]);
     assert.equal(exhaustedPlan.unbid_after_all_tiers, true);
-    const candExh = structuredClone(fixture.candidates[0]);
-    candExh.bids = exhaustedPlan;
-    const exhBidOut = scoreCandidate(candExh, r59Profile).items.find(i => i.id === 'relevant_purchase_entry_bid');
-    assert.equal(exhBidOut.status, 'scored');
-    assert.equal(exhBidOut.score, 0);
+    const zero = scoreBids(exhaustedPlan);
+    assert.equal(zero.status, 'scored');
+    assert.equal(zero.score, 0);
 
-    const contradictExhaustedPlan = extractSifThreeTierBidPlan({
-      evidence: [fixture.candidates[0].bids.evidence[0]],
-      volume_period: '2026-10',
-      queries: [
-        {
-          query: 'contradictory query',
-          monthly_searches: 500,
-          all_tiers_exhausted: true,
-          sif_row: { supporting_signals: { cpc_fixed_exact: 0.60 } },
-        },
-      ],
-    });
-    const candContradictIngest = structuredClone(fixture.candidates[0]);
-    candContradictIngest.bids = contradictExhaustedPlan;
-    candContradictIngest.bids.single_entry_support = { status: 'verified', reason: 'Sole term', evidence: [fixture.candidates[0].bids.evidence[0]] };
-    assert.equal(scoreCandidate(candContradictIngest, r59Profile).items.find(i => i.id === 'relevant_purchase_entry_bid').status, 'needs_evidence');
+    const contradictory = plan([{
+      query: 'contradictory query', monthly_searches: 500, all_tiers_exhausted: true,
+      sif_row: { supporting_signals: { cpc_fixed_exact: 0.60 } },
+    }]);
+    contradictory.single_entry_support = { status: 'verified', reason: 'Sole term', evidence: bidEvidence };
+    assert.equal(scoreBids(contradictory).status, 'needs_evidence');
 
-    const fourMainPlan = extractSifThreeTierBidPlan({
-      evidence: [fixture.candidates[0].bids.evidence[0]],
-      volume_period: '2026-10',
-      queries: ['main one', 'main two', 'main three', 'main four'].map(q => ({
-        query: q,
-        monthly_searches: 500,
-        sif_row: { supporting_signals: { cpc_fixed_exact: 0.65 } },
-      })),
-    });
-    const cand4Main = structuredClone(fixture.candidates[0]);
-    cand4Main.bids = fourMainPlan;
-    assert.equal(scoreCandidate(cand4Main, r59Profile).items.find(i => i.id === 'relevant_purchase_entry_bid').status, 'needs_evidence');
+    const fourMain = plan(['main one', 'main two', 'main three', 'main four'].map(query => ({
+      query, monthly_searches: 500, sif_row: { supporting_signals: { cpc_fixed_exact: 0.65 } },
+    })));
+    assert.equal(scoreBids(fourMain).status, 'scored');
 
-    // 5) Round-3 BLOCKER 4a: Mixed search-page receipt containing $42.00 target AND $290.00 unrelated mega-bundle MUST block $290.00 hijacking across all vectors!
-    const mixedPagePath = join(dir, 'mixed-page-receipt.json');
+    // A $290 bundle on the same page is not a $290 price for the $42 target.
+    const mixedPage = ['mixed-page-receipt.json'];
     const mixedPayload = {
       code: 'OK',
       items: [
@@ -518,30 +581,12 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
         { asin: 'B0MEGA9999', price: 290.00, fulfillment: 'FBA', monthlySales: 35, availableDate: '2025-01-10' }, // unrelated mega-bundle!
       ],
     };
-    writeFileSync(mixedPagePath, JSON.stringify(mixedPayload), 'utf8');
+    writeFileSync(join(dir, mixedPage[0]), JSON.stringify(mixedPayload));
+    assert.throws(() => ingestOne(scenarioAt(290), mixedPage), /Scenario price provenance violation/i);
 
-    // Vector A: un-anchored $290.00 scenario price while screening.reference_price_usd = $42.00
-    const cHijackUnanchored = structuredClone(cAlpha);
-    cHijackUnanchored.economics.scenarios[0].cost_ledger.price_usd = 290.00;
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['mixed-page-receipt.json'],
-      candidates: [{ candidate: cHijackUnanchored, raw_receipt_files: ['mixed-page-receipt.json'] }],
-    }, r59Profile, { baseDir: dir }), /Scenario price provenance violation/i);
-
-    // Vector B: anchored to B0MEGA9999 with widened supported_price_range: [42, 290] STILL fails 2.25x / 2.5x bundle-outlier guard!
-    const cHijackBundleAnchor = structuredClone(cAlpha);
-    cHijackBundleAnchor.screening.reference_price_usd.supported_price_range = [42.00, 290.00];
-    cHijackBundleAnchor.economics.scenarios[0].price_anchor = {
-      value: 290.00,
-      unit: 'USD',
-      matched_spec: true,
-      target_variant_asin: 'B0MEGA9999',
-      fulfillment_channel: 'FBA',
-      sales_history_supported: true,
-      evidence: cAlpha.screening.reference_price_usd.evidence,
-    };
-    cHijackBundleAnchor.economics.scenarios[0].cost_ledger.price_usd = 290.00;
+    const cHijackBundleAnchor = scenarioAt(290, 'B0MEGA9999');
+    cHijackBundleAnchor.screening.reference_price_usd.supported_price_range = [42, 290];
+    // r58 fails at profile validation. A sourced r59 bundle needs an explicit review note.
     const r58LegacyProfile = structuredClone(r59Profile);
     r58LegacyProfile.revision = 58;
     if (r58LegacyProfile.workflow?.scoring_and_ordering) r58LegacyProfile.workflow.scoring_and_ordering.revision = 58;
@@ -551,79 +596,48 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
       candidates: [{ candidate: structuredClone(cHijackBundleAnchor), raw_receipt_files: ['mixed-page-receipt.json'] }],
     }, r58LegacyProfile, { baseDir: dir }), TypeError);
 
-    const r59AmberBundleOut = ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['mixed-page-receipt.json'],
-      candidates: [{ candidate: cHijackBundleAnchor, raw_receipt_files: ['mixed-page-receipt.json'] }],
-    }, r59Profile, { baseDir: dir });
-    assert.equal(
-      r59AmberBundleOut.batch.candidates[0].review_notes.some(n => n.kind === 'AMBER_BUNDLE_PRICE_CHECK'),
-      true,
-      'r59 attaches amber multi-pack/bundle verification note instead of throwing TypeError',
-    );
+    const expectBundleNote = (candidate, files) => {
+      const [result] = ingestOne(candidate, files).batch.candidates;
+      assert.ok(result.review_notes.some(n => n.kind === 'AMBER_BUNDLE_PRICE_CHECK'), candidate.id);
+    };
+    expectBundleNote(cHijackBundleAnchor, mixedPage);
 
     // Two persisted factory quotes let the following checks validate the actual quoted costs.
     const dbMatrixPath = join(dir, 'matrix-verify.sqlite');
     const stMat = openSelectionStore(dbMatrixPath);
-    const attMat = stMat.reserveRequestAttempt({
-      account_scope: 'mat-scope',
-      provider: 'sellersprite',
-      tool_name: 'product_research',
-      observation_cutoff_date: '2026-11-22',
-      params: { keyword: 'matrix test' },
-      estimated_ss_mcp_units: 1,
-    });
-    stMat.markAttemptInFlight(attMat.attempt_id);
     const matReceiptPayload = { code: 'OK', items: [{ asin: 'B0MAT00001', price: 40 }, { asin: 'B0MAT00002', price: 55 }] };
-    stMat.completeAttempt(attMat.attempt_id, { payload: matReceiptPayload, ss_mcp_units: 1 });
-    writeFileSync(join(dir, 'mat-receipt.json'), JSON.stringify(matReceiptPayload), 'utf8');
-
-    const pkgMat = { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 };
-    const uiMat = { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true, applied_quantity_confirmed: true };
-    stMat.upsertCandidateForm({
-      form_id: 'cand-db-matrix',
-      product_family_key: 'db-matrix',
-      label: 'DB matrix form',
-      buyer_task: 'Task',
-      saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
+    recordSearch(stMat, 'mat-scope', 'matrix test', matReceiptPayload);
+    writeFileSync(join(dir, 'mat-receipt.json'), JSON.stringify(matReceiptPayload));
+    const matrix = (candidate, as_of_date) => ingestOne(candidate, ['mat-receipt.json'], {
+      ledgerDbPath: dbMatrixPath, as_of_date,
     });
-    stMat.recordSourcingQuote1688({
-      quote_id: 'q-mat-1',
-      form_id: 'cand-db-matrix',
-      observed_at: '2026-11-22T10:00:00Z',
-      redacted_destination: '广东深圳',
-      raw_readback_ref: 'ev-m1',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
-      pkg: pkgMat,
-      ui_readback: uiMat,
-      sku_lines: [{ component_id: 'item', offer_id: 'o1', sku_id: 's1', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 35, regular_goods_promo_false: true }],
-      goods_cny_total: 3500,
-      domestic_freight_cny_total: 200,
+    const addForm = (store, form_id, product_family_key, label, buyer_task = 'T') => {
+      store.upsertCandidateForm({
+        form_id, product_family_key, label, buyer_task,
+        saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
+      });
+    };
+    const addQuote = (store, { number, price, freight, ...quote }) => {
+      store.recordSourcingQuote1688(makeSingleSkuCheckout({
+        fx_cny_per_usd: 7.2, observed_at: '2026-11-22T10:00:00Z',
+        pkg: { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 },
+        sku: { component_id: 'item', offer_id: 'o' + number, sku_id: 's' + number, moq_qty: 10, unit_price_cny: price },
+        domestic_freight_cny_total: freight, ...quote,
+      }));
+    };
+    addForm(stMat, 'cand-db-matrix', 'db-matrix', 'DB matrix form', 'Task');
+    addQuote(stMat, {
+      form_id: 'cand-db-matrix', quote_id: 'q-mat-1', raw_readback_ref: 'ev-m1', number: 1, price: 35, freight: 200,
     });
-    stMat.recordSourcingQuote1688({
-      quote_id: 'q-mat-2',
-      form_id: 'cand-db-matrix',
-      observed_at: '2026-11-22T10:05:00Z',
-      redacted_destination: '广东深圳',
-      raw_readback_ref: 'ev-m2',
-      goods_first_order_promotion: false,
-      freight_first_order_promotion: false,
-      fx_cny_per_usd: 7.2,
-      pkg: pkgMat,
-      ui_readback: uiMat,
-      sku_lines: [{ component_id: 'item', offer_id: 'o2', sku_id: 's2', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 130, regular_goods_promo_false: true }],
-      goods_cny_total: 13000,
-      domestic_freight_cny_total: 800,
+    addQuote(stMat, {
+      form_id: 'cand-db-matrix', quote_id: 'q-mat-2', raw_readback_ref: 'ev-m2', number: 2, price: 130, freight: 800,
+      keep_parallel_spec: true, observed_at: '2026-11-22T10:05:00Z',
     });
     stMat.close();
 
-    // 7) Post-Round-3 Hardening:
-    //    (a) value_range [40, 290] on <8-item receipt MUST reject $290 mega-bundle hijacking;
-    //    (b) scenario target_variant_asin pointing to excluded_different_task ASIN or outside supported_price_range MUST reject;
-    //    (d) SQLite quote cost tampering, single losing SQLite quote bypass, and r58 partial-UI quote under r59 MUST reject, while expired SQLite quote does NOT falsely block fresh quote!
-    writeFileSync(join(dir, 'small-page-bundle.json'), JSON.stringify({
+    // A supported price range cannot override a different buyer task.
+    const smallPage = ['small-page-bundle.json'];
+    writeFileSync(join(dir, smallPage[0]), JSON.stringify({
       code: 'OK',
       items: [
         { asin: 'B0TARG0040', price: 40.00, fulfillment: 'FBA', monthlySales: 100, availableDate: '2025-04-01' },
@@ -632,35 +646,22 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
         { asin: 'B0MEGA0290', price: 290.00, fulfillment: 'FBA', monthlySales: 30, availableDate: '2025-04-01' },
       ],
     }), 'utf8');
-    const anchorTpl = fixture.candidates[1].economics.scenarios[1].price_anchor;
-
-    const cValRangeHijack = structuredClone(fixture.candidates[0]);
-    cValRangeHijack.id = 'cand-valrange-hijack';
-    cValRangeHijack.screening.reference_price_usd.target_variant_asin = 'B0TARG0040';
+    const anchor = (candidate, value, target_variant_asin, scenario = candidate.economics.scenarios[0]) => {
+      scenario.price_anchor = {
+        ...structuredClone(fixture.candidates[1].economics.scenarios[1].price_anchor),
+        value, target_variant_asin, evidence: candidate.screening.reference_price_usd.evidence,
+      };
+      scenario.cost_ledger.price_usd = value;
+    };
+    const cValRangeHijack = candidateAtPrice('cand-valrange-hijack', 'B0TARG0040', 40);
     delete cValRangeHijack.screening.reference_price_usd.value;
     cValRangeHijack.screening.reference_price_usd.value_range = [40.00, 290.00];
     cValRangeHijack.screening.reference_price_usd.coherent = true;
     cValRangeHijack.screening.reference_price_usd.range_basis = 'synthetic range';
-    cValRangeHijack.economics.scenarios[0].price_anchor = {
-      ...structuredClone(anchorTpl),
-      value: 290.00,
-      target_variant_asin: 'B0MEGA0290',
-      evidence: cValRangeHijack.screening.reference_price_usd.evidence,
-    };
-    cValRangeHijack.economics.scenarios[0].cost_ledger.price_usd = 290.00;
-    // Retired r58 rejected at profile validation boundary; r59 emits AMBER_BUNDLE_PRICE_CHECK below
-    const r59ValRangeAmber = ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['small-page-bundle.json'],
-      candidates: [{ candidate: cValRangeHijack, raw_receipt_files: ['small-page-bundle.json'] }],
-    }, r59Profile, { baseDir: dir });
-    assert.equal(
-      r59ValRangeAmber.batch.candidates[0].review_notes.some(n => n.kind === 'AMBER_BUNDLE_PRICE_CHECK'),
-      true,
-    );
+    anchor(cValRangeHijack, 290, 'B0MEGA0290');
+    expectBundleNote(cValRangeHijack, smallPage);
 
-    const cExclTaskHijack = structuredClone(fixture.candidates[0]);
-    cExclTaskHijack.id = 'cand-excl-task-hijack';
+    const cExclTaskHijack = candidateAtPrice('cand-excl-task-hijack', 'B0TARG0040', 40);
     cExclTaskHijack.newcomer_cohort.market_reference.families[4] = {
       family_id: 'FAM-DIFF',
       asin: 'B0DIFF0049',
@@ -669,168 +670,107 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
       evidence: cExclTaskHijack.screening.reference_price_usd.evidence,
       units_30d: { value: 50, unit: 'units', evidence: cExclTaskHijack.screening.reference_price_usd.evidence },
     };
-    cExclTaskHijack.screening.reference_price_usd.target_variant_asin = 'B0TARG0040';
-    cExclTaskHijack.screening.reference_price_usd.value = 40.00;
-    cExclTaskHijack.screening.reference_price_usd.supported_price_range = [40.00, 41.00];
-    cExclTaskHijack.economics.scenarios[0].price_anchor = {
-      ...structuredClone(anchorTpl),
-      value: 49.99,
-      target_variant_asin: 'B0DIFF0049',
-      evidence: cExclTaskHijack.screening.reference_price_usd.evidence,
-    };
-    cExclTaskHijack.economics.scenarios[0].cost_ledger.price_usd = 49.99;
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['small-page-bundle.json'],
-      candidates: [{ candidate: cExclTaskHijack, raw_receipt_files: ['small-page-bundle.json'] }],
-    }, r59Profile, { baseDir: dir }), /excluded_different_task|supported_price_range/i);
+    cExclTaskHijack.screening.reference_price_usd.supported_price_range = [40, 41];
+    anchor(cExclTaskHijack, 49.99, 'B0DIFF0049');
+    assert.throws(() => ingestOne(cExclTaskHijack, smallPage), /excluded_different_task|supported_price_range/i);
 
-    // Flat-annual diagonal 2-cell submission without paired_seasonal MUST reject!
-    // SQLite quote cost tampering on cand-db-matrix MUST reject!
-    const cCostTamper = structuredClone(fixture.candidates[0]);
-    cCostTamper.id = 'cand-db-matrix';
-    cCostTamper.screening.reference_price_usd.target_variant_asin = 'B0MAT00001';
-    cCostTamper.screening.reference_price_usd.value = 40.00;
-    cCostTamper.screening.reference_price_usd.supported_price_range = [40.00, 55.00];
-    cCostTamper.screening.reference_price_usd.note = 'Peers B0MAT00001 and B0MAT00002';
-    const mkTampered = (id, qid, pr) => {
-      const s = structuredClone(cCostTamper.economics.scenarios[0]);
-      s.id = s.cost_ledger.id = id;
-      s.quote_id = qid;
-      s.cost_ledger.price_usd = pr;
-      s.cost_ledger.fx_cny_per_usd = 7.2;
-      s.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = 35 / 7.2; // tampered on q-mat-2 ($130/7.2)!
-      s.cost_ledger.lines.find(l => l.id === 'domestic_freight').amount_usd = 2 / 7.2;
-      return s;
-    };
-    cCostTamper.economics.expected_primary_scenarios = ['t-40-1', 't-40-2', 't-55-1', 't-55-2'].map(id => ({ id, status: 'active' }));
-    cCostTamper.economics.scenarios = [
-      mkTampered('t-40-1', 'q-mat-1', 40),
-      mkTampered('t-40-2', 'q-mat-2', 40),
-      mkTampered('t-55-1', 'q-mat-1', 55),
-      mkTampered('t-55-2', 'q-mat-2', 55),
-    ];
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['mat-receipt.json'],
-      candidates: [{ candidate: cCostTamper, raw_receipt_files: ['mat-receipt.json'] }],
-    }, r59Profile, { baseDir: dir, ledgerDbPath: dbMatrixPath }), /disagrees with persisted SQLite 1688 quote "q-mat-2"/i);
+    // Every selling price must use the cost of its own complete quote.
+    const pricedKit = candidateAtPrice('cand-db-matrix', 'B0MAT00001', 40);
+    pricedKit.screening.reference_price_usd.supported_price_range = [40, 55];
+    pricedKit.screening.reference_price_usd.note = 'Peers B0MAT00001 and B0MAT00002';
+    const [baseScenario] = pricedKit.economics.scenarios;
+    const scenarios = [40, 55].flatMap(price => [35, 130].map((cost, i) => {
+      const row = structuredClone(baseScenario);
+      row.id = row.cost_ledger.id = `t-${price}-${i + 1}`;
+      row.quote_id = `q-mat-${i + 1}`;
+      anchor(pricedKit, price, price === 40 ? 'B0MAT00001' : 'B0MAT00002', row);
+      row.cost_ledger.fx_cny_per_usd = 7.2;
+      row.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = cost / 7.2;
+      row.cost_ledger.lines.find(l => l.id === 'domestic_freight').amount_usd = 2 / 7.2;
+      return row;
+    }));
+    pricedKit.economics.expected_primary_scenarios = scenarios.map(({ id }) => ({ id, status: 'active' }));
+    for (const order of [scenarios, scenarios.toReversed()]) {
+      pricedKit.economics.scenarios = order;
+      assert.equal(matrix(pricedKit).batch.candidates[0].economics.scenarios.length, 4);
+      const swappedCost = structuredClone(pricedKit);
+      const other = swappedCost.economics.scenarios.find(s => s.quote_id === 'q-mat-2');
+      other.cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = 35 / 7.2;
+      assert.throws(() => matrix(swappedCost), /disagrees with persisted SQLite 1688 quote "q-mat-2"/i);
+    }
 
-    // Single losing quote, partial-UI quote, and expired quote in SQLite!
     const stExtra = openSelectionStore(dbMatrixPath);
-    stExtra.upsertCandidateForm({ form_id: 'cand-1q-only', product_family_key: '1qo', label: '1QO', buyer_task: 'T', saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }] });
-    stExtra.recordSourcingQuote1688({
-      quote_id: 'q-1q-lose', form_id: 'cand-1q-only', observed_at: '2026-11-22T10:00:00Z', redacted_destination: '广东深圳', raw_readback_ref: 'ev-1ql',
-      goods_first_order_promotion: false, freight_first_order_promotion: false, fx_cny_per_usd: 7.2, pkg: pkgMat, ui_readback: uiMat,
-      sku_lines: [{ component_id: 'item', offer_id: 'o1', sku_id: 's1', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 180, regular_goods_promo_false: true }],
-      goods_cny_total: 18000, domestic_freight_cny_total: 720,
+    addForm(stExtra, 'cand-1q-only', '1qo', '1QO');
+    addQuote(stExtra, {
+      form_id: 'cand-1q-only', quote_id: 'q-1q-lose', raw_readback_ref: 'ev-1ql',
+      number: 1, price: 180, freight: 720,
     });
-    stExtra.upsertCandidateForm({ form_id: 'cand-partial-ui', product_family_key: 'pui', label: 'PUI', buyer_task: 'T', saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }] });
-    stExtra.recordSourcingQuote1688({
-      quote_id: 'q-partial-ui', form_id: 'cand-partial-ui', observed_at: '2026-11-22T10:00:00Z', redacted_destination: '广东深圳', raw_readback_ref: 'ev-pui',
-      goods_first_order_promotion: false, freight_first_order_promotion: false, fx_cny_per_usd: 7.2, pkg: pkgMat,
-      ui_readback: { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true }, // missing applied_quantity_confirmed!
-      sku_lines: [{ component_id: 'item', offer_id: 'o2', sku_id: 's2', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 40.32, regular_goods_promo_false: true }],
-      goods_cny_total: 4032, domestic_freight_cny_total: 576,
+    addForm(stExtra, 'cand-partial-ui', 'pui', 'PUI');
+    addQuote(stExtra, {
+      form_id: 'cand-partial-ui', quote_id: 'q-partial-ui', raw_readback_ref: 'ev-pui',
+      number: 2, price: 40.32, freight: 576,
+      // The settlement bar is visible but the ordered quantity has not been confirmed.
+      ui_readback: { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true },
     });
-    stExtra.upsertCandidateForm({ form_id: 'cand-expired-plus-fresh', product_family_key: 'epf', label: 'EPF', buyer_task: 'T', saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }] });
-    stExtra.recordSourcingQuote1688({
-      quote_id: 'q-old-exp', form_id: 'cand-expired-plus-fresh', observed_at: '2026-10-01T10:00:00Z', expires_at: '2026-10-15T10:00:00Z', redacted_destination: '广东深圳', raw_readback_ref: 'ev-exp',
-      goods_first_order_promotion: false, freight_first_order_promotion: false, fx_cny_per_usd: 7.2, pkg: pkgMat, ui_readback: uiMat,
-      sku_lines: [{ component_id: 'item', offer_id: 'o3', sku_id: 's3', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 180, regular_goods_promo_false: true }],
-      goods_cny_total: 18000, domestic_freight_cny_total: 720,
+    addForm(stExtra, 'cand-expired-plus-fresh', 'epf', 'EPF');
+    addQuote(stExtra, {
+      form_id: 'cand-expired-plus-fresh', quote_id: 'q-old-exp', raw_readback_ref: 'ev-exp',
+      number: 3, price: 180, freight: 720,
+      observed_at: '2026-10-01T10:00:00Z', expires_at: '2026-10-15T10:00:00Z',
     });
-    stExtra.recordSourcingQuote1688({
-      quote_id: 'q-now-fresh', form_id: 'cand-expired-plus-fresh', observed_at: '2026-11-12T10:00:00Z', expires_at: '2026-12-22T10:00:00Z', redacted_destination: '广东深圳', raw_readback_ref: 'ev-fr',
-      goods_first_order_promotion: false, freight_first_order_promotion: false, fx_cny_per_usd: 7.2, pkg: pkgMat, ui_readback: uiMat,
-      sku_lines: [{ component_id: 'item', offer_id: 'o4', sku_id: 's4', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: 40.32, regular_goods_promo_false: true }],
-      goods_cny_total: 4032, domestic_freight_cny_total: 576,
+    addQuote(stExtra, {
+      form_id: 'cand-expired-plus-fresh', quote_id: 'q-now-fresh', raw_readback_ref: 'ev-fr',
+      number: 4, price: 40.32, freight: 576,
+      observed_at: '2026-11-12T10:00:00Z', expires_at: '2026-12-22T10:00:00Z',
     });
+    // A pre-migration verified row carried a freight total without a declared landed basis.
+    stExtra.db.prepare(`UPDATE sourcing_quotes_1688 SET order_plan_json =
+      json_remove(order_plan_json, '$.pricing_basis', '$.domestic_freight_advisory_cny_total')
+      WHERE quote_id = ?`).run('q-now-fresh');
+    const historical = stExtra.getQuoteById('q-now-fresh');
+    assert.equal(historical.pricing_basis, 'bare_goods_1688');
+    assert.equal(historical.domestic_freight_advisory_cny_total, 576);
     stExtra.close();
 
-    const cFake1Q = structuredClone(fixture.candidates[0]);
-    cFake1Q.id = 'cand-1q-only';
-    cFake1Q.screening.reference_price_usd.target_variant_asin = 'B0MAT00001';
-    cFake1Q.screening.reference_price_usd.value = 40.00;
+    const cFake1Q = candidateAtPrice('cand-1q-only', 'B0MAT00001', 40);
     cFake1Q.economics.scenarios[0].quote_id = 'q-invented-win';
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['mat-receipt.json'],
-      candidates: [{ candidate: cFake1Q, raw_receipt_files: ['mat-receipt.json'] }],
-    }, r59Profile, { baseDir: dir, ledgerDbPath: dbMatrixPath }), /unknown or expired quote_id/i);
+    assert.throws(() => matrix(cFake1Q), /unknown or expired quote_id/i);
 
-    const cPartialUi = structuredClone(fixture.candidates[0]);
-    cPartialUi.id = 'cand-partial-ui';
-    cPartialUi.screening.reference_price_usd.target_variant_asin = 'B0MAT00001';
-    cPartialUi.screening.reference_price_usd.value = 40.00;
+    const cPartialUi = candidateAtPrice('cand-partial-ui', 'B0MAT00001', 40);
     cPartialUi.economics.scenarios[0].quote_id = 'q-partial-ui';
     cPartialUi.economics.scenarios[0].cost_ledger.fx_cny_per_usd = 7.2;
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['mat-receipt.json'],
-      candidates: [{ candidate: cPartialUi, raw_receipt_files: ['mat-receipt.json'] }],
-    }, r59Profile, { baseDir: dir, ledgerDbPath: dbMatrixPath }), /incomplete ui_readback/i);
+    assert.throws(() => matrix(cPartialUi), /incomplete ui_readback/i);
 
-    const cExpFresh = structuredClone(fixture.candidates[0]);
-    cExpFresh.id = 'cand-expired-plus-fresh';
-    cExpFresh.screening.reference_price_usd.target_variant_asin = 'B0MAT00001';
-    cExpFresh.screening.reference_price_usd.value = 40.00;
+    const cExpFresh = candidateAtPrice('cand-expired-plus-fresh', 'B0MAT00001', 40);
     cExpFresh.economics.scenarios[0].quote_id = 'q-now-fresh';
     cExpFresh.economics.scenarios[0].cost_ledger.fx_cny_per_usd = 7.2;
     cExpFresh.economics.scenarios[0].cost_ledger.order_units = 100;
     cExpFresh.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = 5.60;
     cExpFresh.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'domestic_freight').amount_usd = 0.80;
-    const okExpFresh = ingestTrialSpecification({
-      profile_revision: 59,
-      as_of_date: '2026-11-13',
-      raw_receipt_files: ['mat-receipt.json'],
-      candidates: [{ candidate: cExpFresh, raw_receipt_files: ['mat-receipt.json'] }],
-    }, r59Profile, { baseDir: dir, ledgerDbPath: dbMatrixPath });
+    const okExpFresh = matrix(cExpFresh, '2026-11-13');
+    const replayLedger = okExpFresh.batch.candidates[0].economics.scenarios[0].cost_ledger;
+    assert.equal(replayLedger.lines.find(l => l.id === 'domestic_freight').amount_usd, 0);
     assert.equal(okExpFresh.scored.summary.qualifying, 1, 'Expired quote must not falsely block valid fresh quote');
 
-    // Round-4 BLOCKER 3a & 3b:
-    //  - Stale FX (7.4 in scenario + costs computed at 7.4 when SQLite quote FX is 7.2) MUST fail!
-    //  - All SQLite quotes expired as_of_date MUST fail!
+    // Recomputing the costs at 7.4 cannot silently change the original quoted rate of 7.2.
     const cStaleFx = structuredClone(cExpFresh);
     cStaleFx.economics.scenarios[0].cost_ledger.fx_cny_per_usd = 7.4;
     cStaleFx.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'procurement').amount_usd = Number((40.32 / 7.4).toFixed(6));
     cStaleFx.economics.scenarios[0].cost_ledger.lines.find(l => l.id === 'domestic_freight').amount_usd = Number((5.76 / 7.4).toFixed(6));
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      as_of_date: '2026-11-13',
-      raw_receipt_files: ['mat-receipt.json'],
-      candidates: [{ candidate: cStaleFx, raw_receipt_files: ['mat-receipt.json'] }],
-    }, r59Profile, { baseDir: dir, ledgerDbPath: dbMatrixPath }), /fx_cny_per_usd.*conflicts/i);
+    assert.throws(() => matrix(cStaleFx, '2026-11-13'), /fx_cny_per_usd.*conflicts/i);
 
-    const expOut1 = ingestTrialSpecification({
-      profile_revision: 59,
-      as_of_date: '2027-01-10', // AFTER q-now-fresh expires_at (2026-12-22) -> isolated to pending!
-      raw_receipt_files: ['mat-receipt.json'],
-      candidates: [{ candidate: cExpFresh, raw_receipt_files: ['mat-receipt.json'] }],
-    }, r59Profile, { baseDir: dir, ledgerDbPath: dbMatrixPath });
-    assert.equal(expOut1.isolated_candidates.length, 1);
-    assert.match(expOut1.isolated_candidates[0].reason, /expired as of 2027-01-10/i);
-    assert.equal(expOut1.scored.candidates[0].qualification.counts_toward_target, false);
-    assert.equal(expOut1.scored.candidates[0].queue, 'pending');
-
+    // The effective cutoff includes newer observations, even with a backdated batch.
     const cFutureObsBackdate = structuredClone(cExpFresh);
     cFutureObsBackdate.evidence.push({ id: 'ev-jan-obs', source: 'Observed Jan 2027', observed_at: '2027-01-10' });
-    const expOut2 = ingestTrialSpecification({
-      profile_revision: 59,
-      as_of_date: '2026-11-13', // backdated BEFORE 2027-01-10 evidence -> still isolated as expired!
-      raw_receipt_files: ['mat-receipt.json'],
-      candidates: [{ candidate: cFutureObsBackdate, raw_receipt_files: ['mat-receipt.json'] }],
-    }, r59Profile, { baseDir: dir, ledgerDbPath: dbMatrixPath });
-    assert.equal(expOut2.isolated_candidates.length, 1);
-    assert.match(expOut2.isolated_candidates[0].reason, /expired as of 2027-01-10/i);
-    assert.equal(expOut2.scored.candidates[0].qualification.counts_toward_target, false);
+    for (const [candidate, cutoff] of [[cExpFresh, '2027-01-10'], [cFutureObsBackdate, '2026-11-13']]) {
+      const expired = matrix(candidate, cutoff);
+      assert.equal(expired.isolated_candidates.length, 1, cutoff);
+      assert.match(expired.isolated_candidates[0].reason, /expired as of 2027-01-10/i, cutoff);
+      assert.equal(expired.scored.candidates[0].qualification.counts_toward_target, false, cutoff);
+      assert.equal(expired.scored.candidates[0].queue, 'pending', cutoff);
+    }
 
-    // Round-4 BLOCKER 4a-d:
-    //  - Seasonal primary [2..9] period renamed id:'peak' + companion [10..12] renamed id:'holiday' STILL rejects $289.99;
-    //  - Free-text prose in scenario.label ("Cross-check excluded wall-mount rack B0DIFF0049 at $49.99") CANNOT authorize $49.99;
-    //  - Cross-category asin_detail receipt (toys-and-games + arts-crafts + kitchen) CANNOT leak $64.69 quantile or cross-category anchor;
-    //  - screening.reference_price_usd.target_variant_asin pointing to an excluded_different_task ASIN on a 2-row page is rejected;
-    //  - Per-row error item is excluded from extractVerifiedAsinCatalogFromRawPayloads.
+    // Neither prose nor a price on a mixed-category page proves a comparable price.
     const mixedCatReceiptPath = join(dir, 'mixed-cat-detail.json');
     const mixedCatPayload = {
       code: 'OK',
@@ -852,33 +792,18 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
       ],
     }));
 
-    const cProseWall = structuredClone(fixture.candidates[0]);
-    cProseWall.id = 'cand-prose-wall';
-    cProseWall.screening.reference_price_usd = {
-      ...cProseWall.screening.reference_price_usd,
-      value: 39.99,
-      target_variant_asin: 'B0TARG0040',
-      matched_spec: true,
-      supported_price_range: [39.99, 49.99],
-    };
+    const mixedDetail = ['mixed-cat-detail.json'];
+    const cProseWall = candidateAtPrice('cand-prose-wall', 'B0TARG0040', 39.99);
+    cProseWall.screening.reference_price_usd.supported_price_range = [39.99, 49.99];
     cProseWall.economics.scenarios[0].cost_ledger.price_usd = 49.99;
     cProseWall.economics.scenarios[0].label = 'Cross-check excluded wall-mount rack B0DIFF0049 at $49.99';
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['mixed-cat-detail.json'],
-      candidates: [{ candidate: cProseWall, raw_receipt_files: ['mixed-cat-detail.json'] }],
-    }, r59Profile, { baseDir: dir }), /Scenario price provenance violation/i);
+    assert.throws(() => ingestOne(cProseWall, mixedDetail), /Scenario price provenance violation/i);
 
-    const cMixedQuantile = structuredClone(cProseWall);
-    cMixedQuantile.id = 'cand-mixed-quantile';
+    const cMixedQuantile = candidateAtPrice('cand-mixed-quantile', 'B0TARG0040', 39.99);
     cMixedQuantile.screening.reference_price_usd.supported_price_range = [39.99, 64.69];
     cMixedQuantile.economics.scenarios[0].cost_ledger.price_usd = 64.69;
     cMixedQuantile.economics.scenarios[0].label = 'Standard scenario';
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['mixed-cat-detail.json'],
-      candidates: [{ candidate: cMixedQuantile, raw_receipt_files: ['mixed-cat-detail.json'] }],
-    }, r59Profile, { baseDir: dir }), /Scenario price provenance violation/i);
+    assert.throws(() => ingestOne(cMixedQuantile, mixedDetail), /Scenario price provenance violation/i);
 
     const cCrossCatAnchor = structuredClone(cMixedQuantile);
     cCrossCatAnchor.economics.scenarios[0].price_anchor = {
@@ -886,42 +811,21 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
       target_variant_asin: 'B0TOYS0065',
       evidence: cMixedQuantile.screening.reference_price_usd.evidence,
     };
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['mixed-cat-detail.json'],
-      candidates: [{ candidate: cCrossCatAnchor, raw_receipt_files: ['mixed-cat-detail.json'] }],
-    }, r59Profile, { baseDir: dir }), /disjoint from candidate category/i);
+    assert.throws(() => ingestOne(cCrossCatAnchor, mixedDetail), /disjoint from candidate category/i);
 
-    const cTwoRowExcluded = structuredClone(fixture.candidates[0]);
-    cTwoRowExcluded.id = 'cand-2row-excl';
+    const bundleFiles = ['two-row-bundle.json'];
+    const cTwoRowExcluded = candidateAtPrice('cand-2row-excl', 'B0MEGA0290', 289.99);
     cTwoRowExcluded.newcomer_cohort.market_reference.families.push({
       family_id: 'fam-excl-bundle',
       asin: 'B0MEGA0290',
       comparability_verdict: 'excluded_different_task',
       units_30d: { value: 40, unit: 'units', evidence: cTwoRowExcluded.screening.reference_price_usd.evidence },
     });
-    cTwoRowExcluded.screening.reference_price_usd = {
-      ...cTwoRowExcluded.screening.reference_price_usd,
-      value: 289.99,
-      target_variant_asin: 'B0MEGA0290',
-      matched_spec: true,
-    };
-    cTwoRowExcluded.economics.scenarios[0].cost_ledger.price_usd = 289.99;
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['two-row-bundle.json'],
-      candidates: [{ candidate: cTwoRowExcluded, raw_receipt_files: ['two-row-bundle.json'] }],
-    }, r59Profile, { baseDir: dir }), /excluded_different_task/i);
+    assert.throws(() => ingestOne(cTwoRowExcluded, bundleFiles), /excluded_different_task/i);
 
-    // Seasonal [2..9] period renamed id:'peak' + [10..12] renamed id:'holiday' STILL blocks $289.99!
-    const cRenamedSeasonal = structuredClone(fixture.candidates[0]);
-    cRenamedSeasonal.id = 'cand-renamed-peak-months';
-    cRenamedSeasonal.screening.reference_price_usd = {
-      ...cRenamedSeasonal.screening.reference_price_usd,
-      value: 39.99,
-      target_variant_asin: 'B0TARG0040',
-      matched_spec: true,
-    };
+    // Period names must not decide which scenario price requires evidence.
+    const cRenamedSeasonal = candidateAtPrice('cand-renamed-peak-months', 'B0TARG0040', 39.99);
+    cRenamedSeasonal.economics.scenarios[0].cost_ledger.price_usd = 40;
     const paired = buildPairedSeasonalOperatingPeriods({
       saleable_unit: '1 unit',
       off_peak_scenarios: [structuredClone(cRenamedSeasonal.economics.scenarios[0])],
@@ -933,77 +837,39 @@ test('Astra Round-1 & Round-2 Regressions (Raw Ingest): BLOCKER 4 cross-product 
     paired.operating_periods[0].scenarios[0].cost_ledger.price_usd = 289.99;
     paired.operating_periods[1].id = 'holiday';
     cRenamedSeasonal.economics = paired;
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['two-row-bundle.json'],
-      candidates: [{ candidate: cRenamedSeasonal, raw_receipt_files: ['two-row-bundle.json'] }],
-    }, r59Profile, { baseDir: dir }), /Scenario price provenance violation/i);
+    assert.throws(() => ingestOne(cRenamedSeasonal, bundleFiles), /Scenario price provenance violation/i);
 
     const perRowCat = extractVerifiedAsinCatalogFromRawPayloads([{
-      structuredContent: {
-        data: {
-          items: [
-            { asin: 'B0ROWERR99', price: 64.69, error: { code: 'RATE_LIMIT' } },
-          ],
-        },
-      },
+      structuredContent: { data: { items: [{ asin: 'B0ROWERR99', price: 64.69, error: { code: 'RATE_LIMIT' } }] } },
     }]);
     assert.equal(perRowCat.size, 0, 'Per-row error object must not enter verified ASIN catalog');
 
-    // Upstream API failure on category_demand_report (including nested structuredContent.data.error) throws instead of masquerading as NO_DATA fallback
-
-    // ingestTrialSpecification (r59) enforces leaf-first return-rate parity across single AND multi-receipt setups and on physical_return_fraction!
-    const demandReceiptFile = join(dir, 'synth-leaf-demand.json');
-    const secondDemandReceiptFile = join(dir, 'synth-other-demand.json');
-    const peerReceiptFile = join(dir, 'synth-peer-list.json');
-    writeFileSync(demandReceiptFile, JSON.stringify({
-      structuredContent: { data: { nodePath: 'Dept:Sub:99900101', ratioComparison: { avgReturnRatio: 3.10, returnRatio: 6.20 } } },
-    }), 'utf8');
-    writeFileSync(secondDemandReceiptFile, JSON.stringify({
-      structuredContent: { data: { nodePath: 'Dept:99900000', ratioComparison: { avgReturnRatio: 3.10, returnRatio: 3.10 } } },
-    }), 'utf8');
-    writeFileSync(peerReceiptFile, JSON.stringify({
-      structuredContent: { data: { items: [{ asin: 'B0TARG0040', price: 39.99, fulfillment: 'FBA', monthlySales: 120, availableDate: '2025-01-01' }] } },
-    }), 'utf8');
-
-    const cSmuggledDept = structuredClone(fixture.candidates[0]);
-    cSmuggledDept.id = 'cand-smuggled-dept-return';
+    // End-to-end return parity uses the candidate's own leaf, even with multiple demand receipts.
+    const leaf = ['synth-leaf-demand.json', 'synth-peer-list.json'];
+    const withOtherLeaf = [...leaf, 'synth-other-demand.json'];
+    const writeReceipt = (file, data) => writeFileSync(join(dir, file), JSON.stringify({ structuredContent: { data } }));
+    writeReceipt(leaf[0], { nodePath: 'Dept:Sub:99900101', ratioComparison: { avgReturnRatio: 3.10, returnRatio: 6.20 } });
+    writeReceipt(leaf[1], { items: [{ asin: 'B0TARG0040', price: 39.99, fulfillment: 'FBA', monthlySales: 120, availableDate: '2025-01-01' }] });
+    writeReceipt(withOtherLeaf[2], { nodePath: 'Dept:99900000', ratioComparison: { avgReturnRatio: 3.10, returnRatio: 3.10 } });
+    const cSmuggledDept = candidateAtPrice('cand-smuggled-dept-return', 'B0TARG0040', 39.99);
     cSmuggledDept.newcomer_cohort.relevant_bsr_node = '99900101';
-    cSmuggledDept.screening.reference_price_usd = {
-      ...cSmuggledDept.screening.reference_price_usd,
-      value: 39.99,
-      target_variant_asin: 'B0TARG0040',
-      matched_spec: true,
-    };
-    cSmuggledDept.economics.scenarios[0].cost_ledger.price_usd = 39.99;
-    cSmuggledDept.metrics.low_return_preference.value = 0.031; // smuggled avgReturnRatio instead of leaf 0.062!
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['synth-leaf-demand.json', 'synth-peer-list.json'],
-      candidates: [{ candidate: cSmuggledDept, raw_receipt_files: ['synth-leaf-demand.json', 'synth-peer-list.json'] }],
-    }, r59Profile, { baseDir: dir }), /leaf-first return-rate parity violation/i);
+    cSmuggledDept.metrics.low_return_preference.value = 0.031;
+    for (const files of [leaf, withOtherLeaf]) {
+      assert.throws(() => ingestOne(cSmuggledDept, files), /leaf-first return-rate parity violation/i, files.join(', '));
+    }
 
-    // Binding a 2nd real demand receipt MUST NOT bypass leaf-first enforcement on candidate's own leaf 99900101!
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['synth-leaf-demand.json', 'synth-other-demand.json', 'synth-peer-list.json'],
-      candidates: [{ candidate: cSmuggledDept, raw_receipt_files: ['synth-leaf-demand.json', 'synth-other-demand.json', 'synth-peer-list.json'] }],
-    }, r59Profile, { baseDir: dir }), /leaf-first return-rate parity violation/i);
-
-    // Setting low_return_preference & refund_fraction to 0.062 while smuggling 0.031 on physical_return_fraction MUST ALSO throw!
-    const cSmuggledPhysical = structuredClone(cSmuggledDept);
-    cSmuggledPhysical.id = 'cand-smuggled-physical-return';
-    cSmuggledPhysical.metrics.low_return_preference.value = 0.062;
-    cSmuggledPhysical.economics.scenarios[0].cost_ledger.refund_fraction = 0.062;
-    cSmuggledPhysical.economics.scenarios[0].cost_ledger.physical_return_fraction = 0.031;
-    assert.throws(() => ingestTrialSpecification({
-      profile_revision: 59,
-      raw_receipt_files: ['synth-leaf-demand.json', 'synth-other-demand.json', 'synth-peer-list.json'],
-      candidates: [{ candidate: cSmuggledPhysical, raw_receipt_files: ['synth-leaf-demand.json', 'synth-other-demand.json', 'synth-peer-list.json'] }],
-    }, r59Profile, { baseDir: dir }), /physical_return_fraction.*disagrees/i);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+    // The return metric and both loss inputs must refer to the same leaf.
+    const sameLeaf = structuredClone(cSmuggledDept);
+    sameLeaf.metrics.low_return_preference.value = 0.062;
+    const ledger = sameLeaf.economics.scenarios[0].cost_ledger;
+    ledger.refund_fraction = ledger.physical_return_fraction = 0.062;
+    assert.doesNotThrow(() => ingestOne(sameLeaf, withOtherLeaf));
+    for (const field of ['refund_fraction', 'physical_return_fraction']) {
+      ledger[field] = 0.031;
+      assert.throws(() => ingestOne(sameLeaf, withOtherLeaf.toReversed()), new RegExp(field + '.*disagrees', 'i'));
+      ledger[field] = 0.062;
+    }
+  });
 });
 
 test('Batch A1 Req 4 & Astra #2/#11: Keepa newcomer review jump/drop provenance, multi-receipt merge, and strict quantile raw-ingest', () => {
@@ -1178,13 +1044,9 @@ test('Per-candidate fault isolation in ingestTrialSpecification, unlogged SP-API
   withTempDir('raw-ingest-iso-', dir => {
     const dbPath = join(dir, 'selection.sqlite');
     const store = openSelectionStore(dbPath);
-    const goodCand = structuredClone(fixture.candidates[0]);
-    goodCand.id = 'form-good-sibling';
-    goodCand.screening.reference_price_usd.target_variant_asin = 'B000000099';
+    const goodCand = candidateAtPrice('form-good-sibling', 'B000000099', 40);
+    const expiredCand = candidateAtPrice('form-expired-sibling', 'B000000099', 40);
     goodCand.economics.scenarios[0].quote_id = 'q1688-good-1';
-    const expiredCand = structuredClone(fixture.candidates[0]);
-    expiredCand.id = 'form-expired-sibling';
-    expiredCand.screening.reference_price_usd.target_variant_asin = 'B000000099';
     expiredCand.economics.scenarios[0].quote_id = 'q1688-expired-1';
 
     const expSc = expiredCand.economics.scenarios[0];
@@ -1192,55 +1054,27 @@ test('Per-candidate fault isolation in ingestTrialSpecification, unlogged SP-API
     const expDomUsd = expSc.cost_ledger.lines.find(l => l.id === 'domestic_freight').amount_usd;
     const expUnitCny = Number((expProcUsd * 7.2).toFixed(4));
     const expDomTotalCny = Number((expDomUsd * 7.2 * 100).toFixed(4));
-    const uiOk = { logged_in: true, viewport_width_px: 1440, selected_sku_row_visible: true, settlement_bar_visible: true, applied_quantity_confirmed: true };
-
     try {
-      store.upsertCandidateForm({
-        form_id: 'form-good-sibling',
-        product_family_key: 'form-good-sibling',
-        label: 'Good Sibling',
-        buyer_task: 'Organize desk',
-        saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
-      });
-      store.upsertCandidateForm({
-        form_id: 'form-expired-sibling',
-        product_family_key: 'form-expired-sibling',
-        label: 'Expired Sibling',
-        buyer_task: 'Organize desk',
-        saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
-      });
-      store.recordSourcingQuote1688({
-        quote_id: 'q1688-good-1',
-        form_id: 'form-good-sibling',
-        spec_version: 1,
-        observed_at: '2026-11-20T10:00:00Z',
-        expires_at: '2026-12-31',
-        redacted_destination: '广东深圳',
-        raw_readback_ref: 'ev-good-1',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        fx_cny_per_usd: 7.2,
-        sku_lines: [{ component_id: 'item', offer_id: 'off-good', sku_id: 'sku-good', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: expUnitCny, regular_goods_promo_false: true }],
-        goods_cny_total: Number((expUnitCny * 100).toFixed(4)),
-        domestic_freight_cny_total: expDomTotalCny,
-        ui_readback: uiOk,
-      });
-      store.recordSourcingQuote1688({
-        quote_id: 'q1688-expired-1',
-        form_id: 'form-expired-sibling',
-        spec_version: 1,
-        observed_at: '2026-10-01T10:00:00Z',
-        expires_at: '2026-10-15',
-        redacted_destination: '广东深圳',
-        raw_readback_ref: 'ev-exp-1',
-        goods_first_order_promotion: false,
-        freight_first_order_promotion: false,
-        fx_cny_per_usd: 7.2,
-        sku_lines: [{ component_id: 'item', offer_id: 'off-exp', sku_id: 'sku-exp', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 10, ordered_qty: 100, unit_price_cny: expUnitCny, regular_goods_promo_false: true }],
-        goods_cny_total: Number((expUnitCny * 100).toFixed(4)),
-        domestic_freight_cny_total: expDomTotalCny,
-        ui_readback: uiOk,
-      });
+      for (const [candidate, label] of [[goodCand, 'Good Sibling'], [expiredCand, 'Expired Sibling']]) {
+        store.upsertCandidateForm({
+          form_id: candidate.id, product_family_key: candidate.id, label,
+          buyer_task: 'Organize desk', saleable_set_composition: [{ component_id: 'item', qty_per_saleable_set: 1 }],
+        });
+      }
+      const record = (candidate, suffix, observed_at, expires_at) => {
+        store.recordSourcingQuote1688(makeSingleSkuCheckout({
+          quote_id: candidate.economics.scenarios[0].quote_id, form_id: candidate.id, spec_version: 1,
+          observed_at, expires_at, raw_readback_ref: 'ev-' + suffix + '-1', fx_cny_per_usd: 7.2,
+          sku: {
+            component_id: 'item', offer_id: 'off-' + suffix, sku_id: 'sku-' + suffix,
+            moq_qty: 10, unit_price_cny: expUnitCny,
+          },
+          goods_cny_total: Number((expUnitCny * 100).toFixed(4)),
+          domestic_freight_cny_total: expDomTotalCny,
+        }));
+      };
+      record(goodCand, 'good', '2026-11-20T10:00:00Z', '2026-12-31');
+      record(expiredCand, 'exp', '2026-10-01T10:00:00Z', '2026-10-15');
     } finally {
       store.close();
     }

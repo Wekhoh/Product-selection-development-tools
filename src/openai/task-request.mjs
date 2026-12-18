@@ -45,6 +45,44 @@ export const DETERMINISTIC_MATH_KEYS = Object.freeze([
   'covered_weight',
 ]);
 
+// Check the raw response before any conversion can discard an invented number.
+export function assertNoForbiddenKeysDeep(value, forbiddenSet, label, kind = 'cost', depth = 0) {
+  if (value === null || value === undefined || typeof value !== 'object' || depth > 8) return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      assertNoForbiddenKeysDeep(value[i], forbiddenSet, `${label}[${i}]`, kind, depth + 1);
+    }
+    return;
+  }
+  assertPlainObject(value, label);
+  for (const [k, v] of Object.entries(value)) {
+    if (forbiddenSet.has(k.toLowerCase())) {
+      throw new TypeError(`${label}.${k} is a forbidden deterministic calculation/${kind} field.`);
+    }
+    assertNoForbiddenKeysDeep(v, forbiddenSet, `${label}.${k}`, kind, depth + 1);
+  }
+}
+
+// Strict outputs require the schema's fields. Older receipts can require a
+// subset while still allowing the fields added in later versions.
+export function responseKeyCheck(forbidden, description) {
+  return function assertAllowedObjectKeys(obj, shape, label, required = shape.required ?? shape, forbiddenKeys = forbidden) {
+    assertPlainObject(obj, label);
+    const allowed = new Set(Array.isArray(shape) ? shape : Object.keys(shape.properties));
+    for (const key of Object.keys(obj)) {
+      if (forbiddenKeys.has(key.toLowerCase())) {
+        throw new TypeError(`${label} contains forbidden ${description} field "${key}".`);
+      }
+      if (!allowed.has(key)) throw new TypeError(`${label} contains unexpected property "${key}".`);
+    }
+    for (const key of required) {
+      if (!Object.hasOwn(obj, key) || obj[key] === undefined) {
+        throw new TypeError(`${label} is missing required property "${key}".`);
+      }
+    }
+  };
+}
+
 export function validateResponsesModelOptions(options, taskLabel = 'Responses task') {
   const model = options.model ?? DEFAULT_RESPONSES_MODEL;
   const reasoningEffort = options.reasoningEffort ?? 'xhigh';
@@ -131,22 +169,29 @@ export function defineResponsesTask({
       maxToolCalls,
     });
   };
+  const archive = (build, projection) => {
+    const replay = (input, options) => archivedTransportRequest(build(input, options));
+    if (projection) replay.inputProjection = projection;
+    return replay;
+  };
   const resolvedArchivedRequests = [
-    ...archivedRequests.filter(fn => typeof fn === 'function'),
+    ...archivedRequests.filter(fn => typeof fn === 'function').map(fn => archive(fn)),
     ...(archivedSchema
-      ? [builder(archivedSchema, archivedSchemaName ?? schemaName, archivedInstructions ?? instructions, archivedPrepareInput ?? prepareInput)]
+      ? [archive(builder(archivedSchema, archivedSchemaName ?? schemaName, archivedInstructions ?? instructions, archivedPrepareInput ?? prepareInput))]
       : []),
-    ...archivedSchemas.map(entry => (
+    ...archivedSchemas.map(entry => archive(
       typeof entry === 'function'
         ? entry
         : builder(
           entry.schema ?? entry,
           entry.schemaName ?? archivedSchemaName ?? schemaName,
           entry.instructions ?? archivedInstructions ?? instructions,
-          entry.prepareInput ?? archivedPrepareInput ?? prepareInput,
-        )
+          // archivedPrepareInput belongs only to the single archivedSchema above.
+          entry.prepareInput ?? prepareInput,
+        ),
+      entry.inputProjection,
     )),
-  ].map(build => (input, options) => archivedTransportRequest(build(input, options)));
+  ];
   const resolvedArchivedSchemaObjects = [
     ...(archivedSchema ? [archivedSchema] : []),
     ...archivedSchemas

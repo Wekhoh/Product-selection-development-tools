@@ -66,6 +66,20 @@ test('wrapped listingsRestrictions Markdown retains the requested ASIN and the N
   }
   assert.throws(() => spApi.extractSpApiFinalistCalibration({ asin, restrictionsRaw: { asin: 'B0SYNOTHER', content: blocks } }), /ASIN/);
   const rows = { restrictions: [] };
+  const restrictionScope = original => {
+    const restrictionsRaw = parseMcpReceiptText(JSON.stringify(original), 'restrictions.json');
+    return spApi.extractSpApiFinalistCalibration({ asin, restrictionsRaw }).restrictions.restriction_scope;
+  };
+  const empty = { type: 'text', text: JSON.stringify(rows) };
+  const error = '# SP-API Request Error\n### Response Body\n```json\n' + empty.text + '\n```';
+  for (const restrictionsRaw of [error, parseMcpReceiptText(error, 'restrictions.md')]) {
+    assert.throws(() => spApi.extractSpApiFinalistCalibration({ asin, restrictionsRaw }), /upstream error/);
+  }
+  for (const wrap of [block => [block], block => ({ content: [block] })]) {
+    assert.equal(restrictionScope(wrap(empty)), 'clear');
+    assert.throws(() => restrictionScope(wrap({ ...empty, isError: true })), /upstream error/);
+    assert.throws(() => restrictionScope(wrap({ type: 'text', text: error })), /upstream error/);
+  }
   for (const wrapper of [{ asin: 'B0SYNOTHER', data: rows }, { asin: 'B0SYNOTHER', structuredContent: { data: rows } },
     { asin, content: [{ type: 'text', text: JSON.stringify({ ...rows, asin: 'B0SYNOTHER' }) }] }]) {
     assert.throws(() => spApi.extractSpApiFinalistCalibration({ asin, restrictionsRaw: wrapper }), /ASIN/);

@@ -286,13 +286,6 @@ function assertNonNegInt(value, label) {
   return value;
 }
 
-function assertPositiveInt(value, label) {
-  if (!Number.isSafeInteger(value) || value < 1) {
-    throw new OpenAiValidationError(`${label} must be a positive safe integer (>= 1).`);
-  }
-  return value;
-}
-
 function validateMonthlyLimitCents(value, label = 'monthlyLimitCents') {
   assertNonNegInt(value, label);
   if (value > MAX_MONTHLY_LIMIT_CENTS) {
@@ -2404,7 +2397,7 @@ export class OpenAiBudgetLedger {
     const cols = new Set(
       this.db.prepare('PRAGMA table_info("selection_runs")').all().map(c => String(c.name)),
     );
-    const selectCols = ['dispatch_frozen', 'delivery_json', 'status'].filter(c => cols.has(c));
+    const selectCols = ['dispatch_frozen', 'delivery_json', 'status', 'checkpoint_json'].filter(c => cols.has(c));
     if (selectCols.length === 0) return false;
     const run = this.db.prepare(
       `SELECT ${selectCols.join(', ')} FROM selection_runs WHERE batch_id = ?`,
@@ -2416,6 +2409,7 @@ export class OpenAiBudgetLedger {
     }
     if (cols.has('status') && typeof run.status === 'string') {
       const normalizedStatus = run.status.trim().toLowerCase();
+      if (normalizedStatus === 'paused' && JSON.parse(run.checkpoint_json ?? 'null')?.code === 'PENDING_RECOVERY') return true;
       if (normalizedStatus && !['active', 'running', 'in_progress', 'paused'].includes(normalizedStatus)) {
         return true;
       }

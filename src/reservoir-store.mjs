@@ -3,13 +3,13 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { assertNoRawPii, assertNonemptyString, containsRawEmail, containsSecretToken, redactRawEmails } from './contracts.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { reservoirPhysicalIdentity, sameSpecification } from './candidate-specification.mjs';
-import { DISCOVERY_CHANNELS, PROMOTION_TRACKS } from './discovery-channels.mjs';
+import { reservoirPhysicalIdentity, sameSpecification, scoredProductExclusions } from './candidate-specification.mjs';
+import { DISCOVERY_CHANNELS, isStorefrontChannel, PROMOTION_TRACKS } from './discovery-channels.mjs';
 import { cosineSimilarity, storedVector } from './openai/embeddings.mjs';
 import { toUsSiteCalendarDate, validEvidenceDate } from './observations.mjs';
 import { assertPlainObject, canonicalJson, nonemptyStr, sha256Hex } from './utils/objects.mjs';
 import { readCardArtifact } from './selection-artifacts.mjs';
-import { selectionWaitReason } from './selection-holds.mjs';
+import { meetsMarginFloor, selectionWaitReason } from './selection-holds.mjs';
 
 const TERMINAL = new Set(['gate1a_rejected', 'gate1b_rejected', 'excluded', 'deferred', 'private_mold_reserved']);
 const READY = new Set(['discovered', 'gate1a_passed', 'gate1b_passed', 'gate1b_queued']);
@@ -33,14 +33,18 @@ product_bans(form_id, code) AS (
     OR json_type(evidence, '$.' || code) = 'true'
     OR EXISTS (SELECT 1 FROM json_each(evidence, '$.reasons') WHERE value = code)
     OR EXISTS (SELECT 1 FROM json_each(evidence, '$.reason_codes') WHERE value = code)
-    OR (code = 'children_product' AND evidence ->> '$.gate0.verdict' = 'excluded_childrens_product')
+    OR (code = 'children_product' AND (
+      evidence ->> '$.gate0.verdict' = 'excluded_childrens_product'
+      OR EXISTS (SELECT 1 FROM json_each(evidence, '$.screening.conditions')
+        WHERE value ->> '$.status' = 'fail' AND value ->> '$.reason_code' = code)
+    ))
     OR (code = 'strong_date_dependency' AND (
       (evidence ->> '$.gate_status' = 'deferred' AND evidence ->> '$.reason' = 'Strong holiday/date dependency (deferred, not excluded).')
       OR (json_type(evidence, '$.screening.strong_date_dependency.value') = 'true'
         AND json_type(evidence, '$.screening.strong_date_dependency.supported') IS NOT 'false'
         AND json_type(evidence, '$.screening.strong_date_dependency.material_conflict') IS NOT 'true')
       OR EXISTS (SELECT 1 FROM json_each(evidence, '$.screening.conditions')
-        WHERE value ->> '$.id' = code AND value ->> '$.status' = 'defer'
+        WHERE value ->> '$.id' = code AND value ->> '$.status' IN ('defer', 'fail')
           AND json_type(value, '$.input.value') = 'true'
           AND json_type(value, '$.input.supported') IS NOT 'false'
           AND json_type(value, '$.input.material_conflict') IS NOT 'true')
@@ -217,6 +221,8 @@ export const RESERVOIR_SCHEMA_SQL = `
 export const RESERVOIR_CLAIM_INDEX_SQL = `CREATE INDEX IF NOT EXISTS idx_reservoir_claim_owner
   ON reservoir_items(claim_batch_id,claim_sequence)`;
 
+const TARGET_HINT_FIELDS = ['contains_wood_or_bamboo', 'contains_magnet', 'fba_rate_card_family', 'buyer_task', 'saleable_components'];
+
 export class ReservoirStore {
   constructor(store) {
     this.store = store;
@@ -254,7 +260,13 @@ export class ReservoirStore {
     }
   }
 
-  productExclusionReason(formId) {
+  productExclusionReason(formId, score = null) {
+    // A card can be sealed before publication writes the batch's evaluation receipts.
+    if (score) {
+      const exclusions = scoredProductExclusions(score);
+      const reason = BAN_CODES.find(code => exclusions[code] === true);
+      if (reason) return reason;
+    }
     return this.store.db.prepare(`WITH ${legacyQueueSources(this.store)} ${PRODUCT_BANS}
       SELECT code FROM product_bans WHERE form_id = ? ORDER BY code LIMIT 1`).get(formId)?.code ?? null;
   }
@@ -289,6 +301,23 @@ export class ReservoirStore {
   prepareSpecificationUpgrade(previous) {
     const db = this.store.db;
     const banned = this.isProductPermanentlyExcluded(previous.form_id);
+    // The caller supplies the new hash in its following UPDATE. Bind only live leads,
+    // leaving past reviews, scratches and delivered versions at their original identity.
+    // An uninspected lead explicitly describing the old material needs fresh evidence.
+    db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS sync_reservoir_specification
+      AFTER UPDATE OF spec_version ON main.candidate_forms
+      WHEN NEW.spec_version > OLD.spec_version
+      BEGIN
+        UPDATE reservoir_items SET target_spec_version=NEW.spec_version,
+          inspected_spec_sha256=CASE WHEN inspected_spec_sha256 IS NOT NULL THEN NEW.spec_sha256 END,
+          status=CASE WHEN status='queued' AND inspected_spec_sha256 IS NULL
+              AND OLD.grade_or_material IS NOT NULL AND OLD.grade_or_material IS NOT NEW.grade_or_material
+              AND json_extract(physical_spec_json,'$.material') IS OLD.grade_or_material
+            THEN 'parked_pending_pool' ELSE status END,
+          updated_at=NEW.updated_at
+        WHERE form_id=NEW.form_id AND target_spec_version=OLD.spec_version
+          AND status IN ('queued','investigating','paused_external','parked_pending_pool');
+      END`);
     const resetStatus = !banned && terminalLifecycle(previous);
     db.prepare(`UPDATE candidate_forms SET last_presented_at = NULL, presentation_count = 0,
       lifecycle_status = CASE WHEN ? THEN 'discovered' ELSE lifecycle_status END,
@@ -328,21 +357,28 @@ export class ReservoirStore {
     // The most recent wave that actually observed each channel supplies its yield window.
     const recent = this.store._hasTable('selection_wave_artifacts') && this.store._hasTable('discovery_waves') ? db.prepare(`WITH observed AS (
       SELECT w.wave_id, w.rowid AS wave_order, a.rowid AS artifact_id,
-        p.value->>'channel_id' AS channel, p.value->>'query' AS query
+        p.value->>'channel_id' AS channel, p.value->>'query' AS query, p.value->>'receipt_ref' AS receipt
       FROM discovery_waves w JOIN json_each(w.planned_queries_json) p
       JOIN selection_wave_artifacts a ON a.wave_id=w.wave_id AND a.step='channel_intake'
         AND a.subject=COALESCE(p.value->>'plan_key', p.value->>'source_id')
       WHERE json_extract(a.artifact_json,'$.status')='verified'
     ), ranked AS (SELECT *, MAX(wave_order) OVER (PARTITION BY channel) AS latest FROM observed)
-    SELECT r.channel, r.wave_id, r.query, COUNT(lead.key) AS observed_rows,
+    SELECT r.channel, r.wave_id, r.query, r.receipt, a.artifact_json->'receipt'->>'attempt_id' AS attempt, COUNT(lead.key) AS observed_rows,
       SUM(CASE WHEN lead.value->>'source_channel'=r.channel THEN 1 ELSE 0 END) AS hits
     FROM ranked r JOIN selection_wave_artifacts a ON a.rowid=r.artifact_id
     LEFT JOIN json_each(a.artifact_json, '$.facts.leads') lead ON true
     WHERE r.wave_order=r.latest GROUP BY r.artifact_id ORDER BY r.artifact_id`).all() : [];
-    const yields = new Map();
+    const yields = new Map(), catalogs = new Set();
     for (const row of recent) {
       const observations = yields.get(row.channel) ?? { wave_id: row.wave_id, queries: [] };
-      observations.queries.push({ query: row.query, hits: row.hits, observed_rows: row.observed_rows });
+      // Older waves saved the same seller page under every proposed phrase.
+      const catalog = isStorefrontChannel(row.channel) && (row.hits > 0 || row.attempt === row.receipt);
+      if (catalog) {
+        const key = canonicalJson([row.channel, row.attempt ?? row.receipt]);
+        if (catalogs.has(key)) continue;
+        catalogs.add(key);
+      }
+      observations.queries.push({ query: catalog ? '店铺目录' : row.query, hits: row.hits, observed_rows: row.observed_rows });
       yields.set(row.channel, observations);
     }
     const channels = Object.values(DISCOVERY_CHANNELS).filter(c => c.direction && c.active !== false);
@@ -353,6 +389,20 @@ export class ReservoirStore {
         queries, hit_rate: queries.length ? queries.filter(q => q.hits > 0).length / queries.length : null, unexplored: !recent };
     });
     return { existing_reservoir_catalog: catalog, reservoir_crowding_summary: clusters, channel_yield_summary: channelYield };
+  }
+
+  // Old queues pooled physical observations across variants. Restore them only when binding a new form.
+  primaryCuratorHints(origin, raw, hints) {
+    const suffix = raw?.source_attempt_id && ':' + raw.source_attempt_id;
+    const leadId = suffix && origin.lead_id.endsWith(suffix) ? origin.lead_id.slice(0, -suffix.length) : origin.lead_id;
+    const row = this.store.db.prepare(`SELECT item.value AS facts
+      FROM selection_wave_artifacts a, json_each(a.artifact_json, '$.facts') item
+      WHERE a.wave_id=? AND a.step='ReservoirCurator' AND json_extract(a.artifact_json,'$.status')='verified'
+        AND json_extract(item.value,'$.lead_id')=? AND json_extract(item.value,'$.gate0_disposition')='allowed'`)
+      .get(origin.wave_id, leadId);
+    if (!row) return hints;
+    const target = JSON.parse(row.facts);
+    return { ...hints, ...Object.fromEntries(TARGET_HINT_FIELDS.map(key => [key, target[key]])) };
   }
 
   upsertReservoirItem(input) {
@@ -399,7 +449,9 @@ export class ReservoirStore {
       if (!duplicate) provenance.push({ ...hit, link_role: input.link_role ?? (provenance.length ? 'corroboration' : 'primary_discovery'),
         ...(input.evidence_links?.length ? { evidence_links: input.evidence_links } : {}) });
       const hints = { ...JSON.parse(old?.curator_hints_json ?? '{}') };
-      for (const field of ['contains_wood_or_bamboo', 'contains_magnet', 'fba_rate_card_family', 'search_term_hints', 'buyer_task', 'saleable_components']) {
+      for (const field of ['search_term_hints', ...TARGET_HINT_FIELDS]) {
+        // The investigation targets the first lead. Other variants contribute searches, never extra kit parts.
+        if (field !== 'search_term_hints' && hit.lead_id !== provenance[0].lead_id) continue;
         if (Array.isArray(input[field])) {
           hints[field] = [...new Set([...(hints[field] ?? []), ...input[field]])];
         } else if (input[field] != null && !(input[field] === 'unknown' && hints[field] != null)) hints[field] = input[field];
@@ -424,58 +476,96 @@ export class ReservoirStore {
     });
   }
 
-  claimNextReservoirItem(batchId = null, readyOrder = []) {
+  *#claimable(batchId, readyOrder, onlyIds) {
+    const db = this.store.db;
+    const selected = onlyIds?.length ? JSON.stringify(onlyIds) : null;
+    if (this.getActivePause()) return null;
+    const slot = db.prepare(`SELECT dispatch_frozen, target,
+      (SELECT COUNT(*) FROM selection_run_cards WHERE batch_id=r.batch_id AND gate4_delivered=1) +
+      (SELECT COUNT(*) FROM reservoir_items WHERE claim_batch_id=r.batch_id AND status IN ('investigating','paused_external')) AS occupied
+      FROM selection_runs r WHERE batch_id=?`).get(batchId);
+    if (slot) {
+      const buffer = Math.min(3, Math.ceil(slot.target * 0.4));
+      if (slot.dispatch_frozen || (!selected && slot.occupied >= slot.target + buffer)) return null;
+    }
+    const last = db.prepare('SELECT promotion_track, claim_sequence FROM reservoir_items WHERE claim_sequence IS NOT NULL ORDER BY claim_sequence DESC LIMIT 1').get();
+    // Alternate protected and ordinary turns when both lanes have stock.
+    // FIFO in the protected lane also serves older, low-ranked steady leads.
+    const protectSteady = Number(Boolean(last) && last.promotion_track !== STEADY);
+    const candidates = db.prepare(`WITH ${PRODUCT_BANS}
+      SELECT r.reservoir_id, r.manual_recheck_requested, r.promotion_track AS lane, f.*
+      FROM reservoir_items r LEFT JOIN candidate_forms f ON f.form_id = r.form_id
+      WHERE r.status = 'queued' AND (r.form_id IS NULL OR r.target_spec_version = f.spec_version)
+        AND (? IS NULL OR r.reservoir_id IN (SELECT value FROM json_each(?)))
+        AND COALESCE(r.scratch_reason_code,'') NOT GLOB 'owner_deferred_duplicate*'
+        AND NOT EXISTS (SELECT 1 FROM product_bans b WHERE b.form_id = r.form_id)
+        AND NOT EXISTS (SELECT 1 FROM reservoir_items claimed WHERE (claimed.claim_batch_id = ? OR claimed.status IN ('investigating','paused_external'))
+          AND claimed.form_id = r.form_id AND claimed.target_spec_version = r.target_spec_version)
+        AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM candidate_presentations p WHERE p.form_id = r.form_id
+          AND p.spec_version = r.target_spec_version AND p.delivery_kind = 'report_verified'))
+        AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM selection_run_cards c
+          JOIN reservoir_items sealed ON sealed.reservoir_id=c.reservoir_id AND sealed.claim_batch_id=c.batch_id
+          WHERE c.next_action='sealed' AND sealed.form_id=r.form_id AND sealed.target_spec_version=r.target_spec_version
+            AND sealed.inspected_spec_sha256=f.spec_sha256))
+        AND NOT EXISTS (SELECT 1 FROM calibration_tracking c WHERE c.form_id = r.form_id AND c.spec_version = r.target_spec_version
+          AND (c.owner_decision_source = 'script_demo_excluded' OR c.owner_decision IN ('keep','sample_check')
+            OR (NOT r.manual_recheck_requested AND (c.owner_decision_source = 'owner_confirmed' OR c.owner_decision IN ('drop','hold')
+              OR c.system_verdict = 'private_mold_reserved'))))
+        AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM reservoir_items s WHERE s.form_id = r.form_id
+          AND s.target_spec_version = f.spec_version AND s.inspected_spec_sha256 = f.spec_sha256 AND s.scratch_scope = 'spec_version_only'))
+      ORDER BY r.manual_recheck_requested DESC,
+        (SELECT key FROM json_each(?) WHERE value=r.reservoir_id) ASC NULLS LAST,
+        EXISTS (SELECT 1 FROM selection_run_cards ready
+        WHERE ready.reservoir_id=r.reservoir_id AND ready.next_action='ready_for_delivery') DESC,
+        ((r.promotion_track IS ?) = ?) DESC,
+        CASE WHEN r.promotion_track = ? THEN r.rowid END, r.potential_rank ASC NULLS LAST,
+        r.corroboration_count DESC, r.rowid`);
+    for (const candidate of candidates.iterate(selected, selected, batchId, JSON.stringify(readyOrder), STEADY, protectSteady, STEADY)) {
+      if (candidate.form_id && !candidate.manual_recheck_requested &&
+        this.specificationDecisionReason(candidate)) continue;
+      yield { reservoir_id: candidate.reservoir_id, sequence: (last?.claim_sequence ?? 0) + 1,
+        ordinary: !candidate.form_id && !candidate.manual_recheck_requested && candidate.lane !== STEADY };
+    }
+  }
+
+  // Only unbound ordinary leads can trade places in the offline comparison.
+  // Use the claim query itself so a visible catalog entry need not be eligible.
+  explorationChoices(batchId, readyOrder) {
+    const options = [];
+    for (const row of this.#claimable(batchId, readyOrder)) {
+      if (!row.ordinary && !options.length) return null;
+      if (row.ordinary) options.push(row);
+    }
+    if (options.length < 2) return null;
+    const choices = this.store.db.prepare(`SELECT r.reservoir_id,r.canonical_label,r.primary_direction,
+      json_extract(r.curator_hints_json,'$.buyer_task') AS buyer_task,
+      json_extract(r.merge_provenance_json,'$[0].lead_id') AS lead_id, r.potential_rationale_zh,
+      json_extract(r.curator_hints_json,'$.saleable_components') AS kit
+      FROM json_each(?) q JOIN reservoir_items r ON r.reservoir_id=q.value ORDER BY q.key`)
+      .all(JSON.stringify(options.map(row => row.reservoir_id)));
+    for (const row of choices) row.kit = JSON.parse(row.kit ?? 'null');
+    return { sequence: options[0].sequence, choices };
+  }
+
+  claimNextReservoirItem(batchId = null, readyOrder = [], onlyIds = null, preference = null) {
     const db = this.store.db;
     return this.store.runInTransaction(() => {
-      if (this.getActivePause()) return null;
-      const slot = db.prepare(`SELECT dispatch_frozen, target,
-        (SELECT COUNT(*) FROM selection_run_cards WHERE batch_id=r.batch_id AND gate4_delivered=1) +
-        (SELECT COUNT(*) FROM reservoir_items WHERE claim_batch_id=r.batch_id AND status IN ('investigating','paused_external')) AS occupied
-        FROM selection_runs r WHERE batch_id=?`).get(batchId);
-      if (slot) {
-        const buffer = Math.min(3, Math.ceil(slot.target * 0.4));
-        if (slot.dispatch_frozen || slot.occupied >= slot.target + buffer) return null;
+      const trial = preference && !onlyIds && this.store.dbPath === ':memory:';
+      let selected;
+      for (const row of this.#claimable(batchId, readyOrder, onlyIds)) {
+        selected ??= row;
+        if (!trial || !selected.ordinary || selected.sequence !== preference.sequence ||
+            selected.reservoir_id !== preference.head) break;
+        if (row.ordinary && row.reservoir_id === preference.reservoir_id) {
+          selected = row;
+          break;
+        }
       }
-      const last = db.prepare('SELECT promotion_track, claim_sequence FROM reservoir_items WHERE claim_sequence IS NOT NULL ORDER BY claim_sequence DESC LIMIT 1').get();
-      // Alternate protected and ordinary turns when both lanes have stock.
-      // FIFO in the protected lane also serves older, low-ranked steady leads.
-      const protectSteady = Number(Boolean(last) && last.promotion_track !== STEADY);
-      const candidates = db.prepare(`WITH ${PRODUCT_BANS}
-        SELECT r.reservoir_id, r.manual_recheck_requested, f.*
-        FROM reservoir_items r LEFT JOIN candidate_forms f ON f.form_id = r.form_id
-        WHERE r.status = 'queued' AND (r.form_id IS NULL OR r.target_spec_version = f.spec_version)
-          AND COALESCE(r.scratch_reason_code,'') NOT GLOB 'owner_deferred_duplicate*'
-          AND NOT EXISTS (SELECT 1 FROM product_bans b WHERE b.form_id = r.form_id)
-          AND NOT EXISTS (SELECT 1 FROM reservoir_items claimed WHERE (claimed.claim_batch_id = ? OR claimed.status IN ('investigating','paused_external'))
-            AND claimed.form_id = r.form_id AND claimed.target_spec_version = r.target_spec_version)
-          AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM candidate_presentations p WHERE p.form_id = r.form_id
-            AND p.spec_version = r.target_spec_version AND p.delivery_kind = 'report_verified'))
-          AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM selection_run_cards c
-            JOIN reservoir_items sealed ON sealed.reservoir_id=c.reservoir_id AND sealed.claim_batch_id=c.batch_id
-            WHERE c.next_action='sealed' AND sealed.form_id=r.form_id AND sealed.target_spec_version=r.target_spec_version
-              AND sealed.inspected_spec_sha256=f.spec_sha256))
-          AND NOT EXISTS (SELECT 1 FROM calibration_tracking c WHERE c.form_id = r.form_id AND c.spec_version = r.target_spec_version
-            AND (c.owner_decision_source = 'script_demo_excluded' OR c.owner_decision IN ('keep','sample_check')
-              OR (NOT r.manual_recheck_requested AND (c.owner_decision_source = 'owner_confirmed' OR c.owner_decision IN ('drop','hold')
-                OR c.system_verdict = 'private_mold_reserved'))))
-          AND (r.manual_recheck_requested OR NOT EXISTS (SELECT 1 FROM reservoir_items s WHERE s.form_id = r.form_id
-            AND s.target_spec_version = f.spec_version AND s.inspected_spec_sha256 = f.spec_sha256 AND s.scratch_scope = 'spec_version_only'))
-        ORDER BY r.manual_recheck_requested DESC,
-          (SELECT key FROM json_each(?) WHERE value=r.reservoir_id) ASC NULLS LAST,
-          EXISTS (SELECT 1 FROM selection_run_cards ready
-          WHERE ready.reservoir_id=r.reservoir_id AND ready.next_action='ready_for_delivery') DESC,
-          ((r.promotion_track IS ?) = ?) DESC,
-          CASE WHEN r.promotion_track = ? THEN r.rowid END, r.potential_rank ASC NULLS LAST,
-          r.corroboration_count DESC, r.rowid`);
-      for (const candidate of candidates.iterate(batchId, JSON.stringify(readyOrder), STEADY, protectSteady, STEADY)) {
-        if (candidate.form_id && !candidate.manual_recheck_requested &&
-          this.specificationDecisionReason(candidate)) continue;
-        const item = db.prepare(`UPDATE reservoir_items SET status = 'investigating', claim_sequence = ?, claim_batch_id = ?,
-          updated_at = ? WHERE reservoir_id = ? RETURNING *, manual_recheck_requested AS recheck_requested`)
-          .get((last?.claim_sequence ?? 0) + 1, batchId, this.store._now(), candidate.reservoir_id);
-        return { ...item, target_form: item.form_id ? this.store.getCandidateForm(item.form_id) : null };
-      }
-      return null;
+      if (!selected) return null;
+      const item = db.prepare(`UPDATE reservoir_items SET status = 'investigating', claim_sequence = ?, claim_batch_id = ?,
+        scratch_reason_code = NULL, updated_at = ? WHERE reservoir_id = ? RETURNING *, manual_recheck_requested AS recheck_requested`)
+        .get(selected.sequence, batchId, this.store._now(), selected.reservoir_id);
+      return { ...item, target_form: item.form_id ? this.store.getCandidateForm(item.form_id) : null };
     });
   }
 
@@ -576,7 +666,18 @@ export class ReservoirStore {
     });
   }
 
-  resumeWaiting({ waitReason, batchId, dryRun = false }) {
+  // Only a Responses ID supports read-only recovery. No decision can be fetched
+  // by ID. Keep the original card and every attempt intact until reconciliation.
+  unresolvedChargeCards(batchId = null) {
+    if (!this.store._hasTable('openai_request_ledger')) return new Set();
+    const held = this.store.db.prepare(`SELECT DISTINCT a.reservoir_id FROM selection_card_attempts a
+      JOIN openai_request_ledger p USING(attempt_id)
+      WHERE (? IS NULL OR a.batch_id=?) AND p.status='pending_recovery'
+        AND (p.provider_response_id IS NULL OR p.endpoint='/v1/decisions')`).all(batchId, batchId);
+    return new Set(held.map(row => row.reservoir_id));
+  }
+
+  resumeWaiting({ waitReason, batchId, onlyIds, dryRun = false }) {
     if (!batchId && !/^wait_[a-z0-9_]+$/.test(waitReason ?? '')) throw new TypeError('需要明确的 wait_* 原因。');
     const resume = () => {
       const db = this.store.db;
@@ -590,7 +691,9 @@ export class ReservoirStore {
               OR (o.owner_decision IN ('drop','hold') AND (? IS NULL OR r.manual_recheck_requested=0))))
           AND (? IS NULL OR (r.claim_batch_id=? AND c.decision_json IS NULL))`).all(batchId ?? null, batchId ?? null, batchId ?? null);
       const ids = [];
+      const held = this.unresolvedChargeCards(batchId);
       for (const row of rows) {
+        if (held.has(row.reservoir_id) || (onlyIds?.length && !onlyIds.includes(row.reservoir_id))) continue;
         let reason = row.scratch_reason_code;
         if (!reason || reason === 'pending_evidence') {
           const saved = row.decision_json && readCardArtifact(db, row.decision_json);
@@ -599,10 +702,10 @@ export class ReservoirStore {
           const score = saved?.score;
           const primary = score?.operating_periods?.find(period =>
             period.id === (score.qualification?.primary_period_id ?? score.qualification?.display_period_id)) ?? score;
-          const margin = primary?.diagnostics?.economics?.margin_range?.[0];
-          const passed = Number.isFinite(margin) ? margin >= BUSINESS_THRESHOLDS.pre_ad_margin_floor : checks?.first_factory_passed;
+          const range = primary?.diagnostics?.economics?.margin_range;
+          const passed = range ? meetsMarginFloor(range) : checks?.first_factory_passed;
           if (!reason && checks?.price_band && passed && !saved.candidate.sp_api_calibration?.finalist_calibration_complete) reason = 'wait_sp_api';
-          if (!reason && checks?.checked_factories && checks.needs_another_before_cost_kill && !passed) reason = 'wait_second_factory';
+          if (!reason && checks?.checked_factories && checks.needs_another_before_cost_kill && !checks.first_factory_passed) reason = 'wait_second_factory';
         }
         if ((waitReason && reason !== waitReason) || !reason?.startsWith('wait_') || this.isProductPermanentlyExcluded(row.form_id)) continue;
         ids.push(row.reservoir_id);
@@ -621,13 +724,10 @@ export class ReservoirStore {
   }
 
   getActivePause(queue = this.store.getQueueState('gate1b_1688_queue')) {
-    const surfacePause = this.store.db.prepare(
+    if (queue?.status === 'CAPTCHA_PAUSED') return { ...queue, surface_id: '1688' };
+    return this.store.db.prepare(
       "SELECT * FROM surface_pause_state WHERE status <> 'active' ORDER BY updated_at, surface_id LIMIT 1",
     ).get() ?? null;
-    if (queue?.status === 'CAPTCHA_PAUSED') {
-      return { surface_id: '1688', ...surfacePause, ...queue };
-    }
-    return surfacePause;
   }
 
   selectNextStoreBatch({

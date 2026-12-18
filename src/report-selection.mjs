@@ -48,7 +48,9 @@ export function renderSelectionLedger(result, format, escape) {
   const assembly = ledger?.mode === 'assembly';
   const count = key => format(ledger?.[key]);
   const dispositions = ledger ? ledger.dispositions : result.summary?.dispositions;
+  const current = result.profile_revision >= 59;
   const holdings = Object.entries(pools).filter(([key]) => !assembly || Number.isFinite(dispositions?.[key]))
+    .filter(([key]) => !current || key !== 'crossing_30pct_interval' || dispositions?.[key] !== 0)
     .map(([key, label]) => label + ' ' + format(dispositions?.[key]));
   const waves = ledger?.waves?.length ? ledger.waves : assembly ? [] : [{}];
   const channels = waves.map(wave => {
@@ -68,10 +70,13 @@ export function renderSelectionLedger(result, format, escape) {
   if (!assembly) balances.push('实查 ' + count('inspected') + ' 款');
   if (!assembly || Number.isFinite(ledger.remaining)) balances.push('池内余 ' + count('remaining') + ' 款');
   if (!assembly || Number.isFinite(ledger.deep_research)) balances.push('入选深究夹在研 ' + count('deep_research') + ' 款');
-  return '<section class="selection-ledger"><h2>本批蓄水池进出与五路渠道底账</h2><p>' + headline + '</p>' +
+  const title = '本批蓄水池进出与五路渠道底账';
+  const body = (current ? '<p>' + headline + '</p><details><summary>' + title + '</summary>'
+    : '<h2>' + title + '</h2><p>' + headline + '</p>') +
     (balances.length ? '<p>' + balances.join('，') + '</p>' : '') +
     (holdings.length ? '<p>' + holdings.join(' ／ ') + '</p>' : '') +
-    (channels.length ? channels.join('') : '<p>本批未附五路渠道发现回执。</p>') + '</section>';
+    (channels.length ? channels.join('') : '<p>本批未附五路渠道发现回执。</p>');
+  return '<section class="selection-ledger">' + body + (current ? '</details>' : '') + '</section>';
 }
 
 const visionBanners = {
@@ -85,15 +90,21 @@ export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inqui
   const checks = candidate.selection_checks ?? {};
   const gaps = [];
   const skips = [];
+  const samples = [];
   const patentGaps = candidate.patent_view_gaps ?? [];
   if (patentGaps.includes('official_patent_views')) gaps.push('缺官方专利视图，待补同一专利的官方附图。');
   if (patentGaps.includes('factory_1688_views')) gaps.push('缺 1688 工厂实物侧面／背面／拆件图，待核当前 SKU。');
   if (Number.isSafeInteger(checks.complete_leaf_count)) skips.push('该小类全榜共 ' + checks.complete_leaf_count + ' 款');
+  const estimates = new Set(checks.completion_estimates?.map(row => row.note));
+  for (const detail of candidate.sample_confirmation ?? []) {
+    if (!estimates.has(detail)) samples.push(escapeItem(detail));
+  }
+  for (const note of estimates) skips.push(escapeItem(note));
   for (const item of candidate.gate4_sample_confirmation_items ?? []) {
     const rawReason = String(item?.reason ?? '').trim();
     if (!rawReason) continue;
     const reason = escapeItem(rawReason);
-    if (reason) skips.push('拿样问厂确认项 · ' + reason);
+    if (reason) samples.push(reason);
   }
   const specObj = candidate.physical_spec ?? candidate.form ?? {};
   const allScenarios = [
@@ -112,8 +123,8 @@ export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inqui
       sc?.cost_ledger?.wood_or_magnet_status === 'unknown' ||
       sc?.cost_ledger?.source_inputs?.wood_or_magnet_status === 'unknown',
     );
-  if (hasUnknownWoodOrMagnet && !skips.some(line => line.includes('±¥1/kg'))) {
-    skips.push('拿样问厂确认项 · 木竹／磁吸属性待核实（海卡头程存在 ±¥1/kg 附加费浮动，拿样须实测确认是否含木竹或磁铁）');
+  if (hasUnknownWoodOrMagnet && !samples.some(line => line.includes('±¥1/kg'))) {
+    samples.push('木竹／磁吸属性待核实（海卡头程存在 ±¥1/kg 附加费浮动，拿样须实测确认是否含木竹或磁铁）');
   }
   if (checks.main_entry !== true) gaps.push('缺少主买词回执，需求与精准竞价待核。');
   if (checks.pagination !== true) gaps.push('缺少连续翻页见底回执，同款总销量待核。');
@@ -133,17 +144,13 @@ export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inqui
   }
   if (checks.needs_another_before_cost_kill && checks.checked_factories === 1 &&
       ['fail', 'cross'].includes(snapshot.marginFloorStatus)) {
-    gaps.push('目前仅核实一家齐套源头厂，继续核第 2–3 家报价后再定。');
+    gaps.push('目前仅核实一家可用供应商，继续核对第二家报价。');
   }
   if (checks.dispute || snapshot.pendingPeerCount) gaps.push('终审对同款规格仍有异议，暂不计入合格张数。');
   else if (snapshot.aiDisputeCount) gaps.push('独立复核发现同款规格有异议，等待正式裁定。');
 
-  const crossing = candidate.selection_hold === 'crossing_30pct_interval' ||
-    scored.effective_disposition === 'crossing_30pct_interval';
   if (candidate.step5_research?.owner_requested && !inquiry) {
     gaps.push('主人已点名深究，1688 问厂清单待生成。');
-  } else if (crossing && !diagnosis && !inquiry && !candidate.design_figures_rule_skipped) {
-    skips.push('毛利跨 30% 待核 · 暂未跑差评/专利付费深挖');
   } else if (scored.qualification?.counts_toward_target || diagnosis || inquiry) {
     if (!diagnosis) gaps.push('缺少差评与退货原因核对。');
     if (!candidate.judgments?.specific_design_rights?.prescreen_completed) gaps.push('缺少针对本规格的权利预查回执。');
@@ -154,22 +161,33 @@ export function renderCardChecks(scored, candidate, snapshot, { diagnosis, inqui
   }
   if ((checks.first_factory_passed || checks.checked_factories === 1) && checks.vision && checks.readback &&
       snapshot.marginFloorStatus === 'pass' && !snapshot.pendingPeerCount && !snapshot.aiDisputeCount) {
-    skips.push('首家源头厂毛利稳过 30% · 按防滑块规则停翻第 2 家');
+    skips.push('首家供应商毛利稳定达标，已停止比价');
   }
   const group = (label, rows) => rows.length
-    ? '<div><strong>' + label + '</strong><ul>' + rows.map(line => '<li>' + line + '</li>').join('') + '</ul></div>'
+    ? '<div>' + (label ? '<strong>' + label + '</strong>' : '') + '<ul>' + rows.map(line => '<li>' + line + '</li>').join('') + '</ul></div>'
     : '';
+  if (samples.length) {
+    const details = '<details><summary>拿样或询价时确认（' + samples.length + ' 项）</summary>' +
+      group('', samples) + '</details>';
+    return '<aside class="card-checks" aria-label="待核事项">' + group('待补证', gaps) +
+      group('调查说明', skips) + details + '</aside>';
+  }
   if (!gaps.length && !skips.length) return '<p class="checks-complete">本卡已核对主买词、同款、货源和官方费用。</p>';
   return '<aside class="card-checks" aria-label="缺口与规则免跑">' +
     group('待补证', gaps) + group('按规则暂缓或免跑', skips) + '</aside>';
 }
 
-export function renderSpecPair(presentation, imagePool, imageUri, cardId) {
+export function renderSpecPair(presentation, imagePool, imageUri, cardId, orderUnitsRange) {
   const target = imageUri(presentation.target_variant_image_data_uri);
   const reference = target ? null : imageUri(presentation.hero_image_data_uri) ?? imageUri(presentation.image_data_uri);
   const quotation = imageUri(presentation.selected_sku_screenshot_data_uri);
+  // Historical signed cards lack the per-image quantity. Only use an unambiguous batch size.
+  const sets = presentation.selected_sku_sets ??
+    (orderUnitsRange && orderUnitsRange[0] === orderUnitsRange[1] ? orderUnitsRange[0] : null);
+  const quantity = sets === 100 ? '百套' : Number.isSafeInteger(sets) && sets > 0 ? ' ' + sets + ' 套' : '';
   const labels = {
-    verified: '1688 选定规格与百套结算截图', mismatch: '1688 实拍报价截图（规格不符留档）',
+    verified: presentation.selected_sku_base_only ? '1688 主件' + quantity + '结算截图（不含补齐配件）'
+      : '1688 选定规格与' + quantity + '结算截图', mismatch: '1688 实拍报价截图（规格不符留档）',
     pending: '1688 实拍报价截图（待补五项回读或齐套核实）',
   };
   const status = presentation.selected_sku_screenshot_status ?? 'pending';

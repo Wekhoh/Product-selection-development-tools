@@ -122,20 +122,24 @@ test('P0-2: Official 2027 cross-category return thresholds, calculator override 
   assert.equal(estimateGate1A2027(bulkyBase).status, 'verified');
   assert.equal(estimateGate1A2027({ ...bulkyBase, sales_window: { from: '2027-10-15', through: '2027-12-31' } }).status, 'needs_calculator_verification');
 
+  const bulkyReceipt = {
+    verified_by: 'amazon_fba_revenue_calculator',
+    observed_at: '2026-11-20',
+    evidence_ref: 'ev-calc-bulky-1',
+    verified_price_band: 'over_50',
+    effective_from: '2027-01-15',
+    effective_through: '2027-10-14',
+    pkg: bulkyBase.pkg,
+    fulfillment_usd: 14.20,
+    placement_usd: 1.85,
+    storage_per_unit_usd: 0.92,
+  };
+
   // Unexempted zero returns_processing_usd when r_physical > threshold MUST be rejected!
   const badOverride = estimateGate1A2027({
     ...bulkyBase,
     calculator_verified_override: {
-      verified_by: 'amazon_fba_revenue_calculator',
-      observed_at: '2026-11-20',
-      evidence_ref: 'ev-calc-bulky-1',
-      verified_price_band: 'over_50',
-      effective_from: '2027-01-15',
-      effective_through: '2027-10-14',
-      pkg: bulkyBase.pkg,
-      fulfillment_usd: 14.20,
-      placement_usd: 1.85,
-      storage_per_unit_usd: 0.92,
+      ...bulkyReceipt,
       returns_processing_usd: 0, // illegal without returns_processing_exempt: true!
     },
   });
@@ -145,17 +149,8 @@ test('P0-2: Official 2027 cross-category return thresholds, calculator override 
   const goodOverride = estimateGate1A2027({
     ...bulkyBase,
     calculator_verified_override: {
-      verified_by: 'amazon_fba_revenue_calculator',
-      observed_at: '2026-11-20',
-      evidence_ref: 'ev-calc-bulky-1',
-      verified_price_band: 'over_50',
-      effective_from: '2027-01-15',
-      effective_through: '2027-10-14',
-      pkg: bulkyBase.pkg,
+      ...bulkyReceipt,
       size_tier: 'large_bulky',
-      fulfillment_usd: 14.20,
-      placement_usd: 1.85,
-      storage_per_unit_usd: 0.92,
       returns_processing_usd: 0.19,
     },
   });
@@ -556,15 +551,16 @@ test('operational disclosures, bid diagnostics, corroborating keyword counts, an
   for (const d of sc.diagnostics.operational_disclosures) {
     assert.equal(d.status, 'alert', `Expected alert on ${d.id}`);
   }
-  assert.ok(sc.diagnostics.economics.break_even_click_cvr);
-  assert.ok(sc.diagnostics.economics.break_even_click_cvr.scenarios[0].break_even_click_cvr > 0);
+  assert.equal(sc.diagnostics.economics.break_even_click_cvr, undefined);
+  assert.ok(sc.diagnostics.bids.reference_bid_usd > 0);
   assert.equal(sc.diagnostics.newcomers.examples[0].natural.coverage_exposure_mismatch, undefined);
 
   const html = renderReport(res, batch);
   assert.match(html, /运营排雷与实操核查（6 项零否决披露 · 6 项预警）/);
   assert.match(html, /2027-01-11/);
   assert.doesNotMatch(html, /覆盖广、曝光弱/);
-  assert.match(html, /1688到深含运（360套）/);
+  assert.doesNotMatch(html, /广告盈亏平衡所需点击转化率/);
+  assert.match(html, /1688裸货（360套）/);
   assert.match(html, /约 ¥/);
   assert.match(html, /id="filter-pending"/);
   assert.match(html, /淘汰／暂缓/);
@@ -1130,7 +1126,7 @@ test('calculator overrides, checkout evidence, price cliff reports, billing reco
   // B15: Re-importing completed unknown_not_exposed historical row never reverts reconciled billing_status='known'!
   {
     const s = openSelectionStore(':memory:');
-    s.recordHistoricalAttempt({
+    const importReceipt = () => s.recordHistoricalAttempt({
       attempt_id: 'hist-b15',
       provider: 'sif',
       tool_name: 'ops_get_listing_traffic_overview',
@@ -1140,17 +1136,9 @@ test('calculator overrides, checkout evidence, price cliff reports, billing reco
       unknown_reserved_sif_units: 3,
       params: { asin: 'SYNTH00011' },
     });
+    importReceipt();
     s.reconcileUnknownAttempt('hist-b15', { resolved_status: 'completed', note: 'Verified 3 pts', sif_units: 3 });
-    s.recordHistoricalAttempt({
-      attempt_id: 'hist-b15',
-      provider: 'sif',
-      tool_name: 'ops_get_listing_traffic_overview',
-      observation_cutoff_date: '2026-11-16',
-      status: 'completed',
-      billing_status: 'unknown_not_exposed',
-      unknown_reserved_sif_units: 3,
-      params: { asin: 'SYNTH00011' },
-    });
+    importReceipt();
     const att = s.getAttempt('hist-b15');
     assert.equal(att.billing_status, 'known');
     assert.equal(att.unknown_reserved_sif_units, 0);
@@ -1501,7 +1489,8 @@ test('Phase 3 audit: synthetic 4-card mixed seasonal batch preserves 2-SKU bundl
   for (const id of ['synthetic-seasonal-a', 'synthetic-seasonal-b', 'synthetic-seasonal-c']) {
     const reasons = byId[id].qualification.reasons.join('\n');
     assert.doesNotMatch(reasons, /Missing valid 2027 companion/);
-    assert.match(reasons, /pending cost inputs: procurement, domestic_freight/);
+    assert.match(reasons, /pending cost inputs: procurement/);
+    assert.doesNotMatch(reasons, /pending cost inputs: .*domestic_freight/);
   }
   const html = renderReport(res, batch);
   assert.match(html.match(/<p class="batch-counts">本轮[^<]*<\/p>/)?.[0] ?? '', /待补证 3 个（含分季待补 3 个）/);
@@ -1621,7 +1610,7 @@ test('Phase 3 Round-3 audit: seasonal candidate with excluded or deferred primar
   def.screening.strong_date_dependency = { value: true, unit: 'boolean', evidence: ['synthetic-evidence'] };
   const defBatch = { schema_version: 1, profile_revision: 59, candidates: [def] };
   const defRes = scoreBatch(defBatch, profile);
-  assert.equal(defRes.candidates[0].operating_periods.find(p => p.id === 'off_peak').queue, 'deferred');
+  assert.equal(defRes.candidates[0].operating_periods.find(p => p.id === 'off_peak').queue, 'excluded');
   const defHtml = renderReport(defRes, defBatch);
   assert.match(defHtml, /data-bucket="hold"/);
   assert.match(defHtml, /id="filter-hold">淘汰／暂缓 1</);
@@ -1689,8 +1678,7 @@ test('Phase 3 Round-3 audit (r59): export-report preserves current packaging hol
   });
 });
 
-test('Phase 3 Round-3 audit: bare-goods margin upper bound < 30% with deferred/pending domestic_freight excludes in r58 while keeping crossing/viable bare-goods pending', () => {
-  // 1) Bare goods already push upper-bound margin strictly below 30% while domestic_freight is deferred -> excluded!
+test('bare-goods screening excludes a true shortfall but does not require deferred domestic freight', () => {
   const cFail = makeAuditSeasonalCandidate('synthetic-bare-below30');
   for (const period of cFail.economics.operating_periods) {
     for (const sc of period.scenarios) {
@@ -1702,10 +1690,8 @@ test('Phase 3 Round-3 audit: bare-goods margin upper bound < 30% with deferred/p
   const offFail = rFail.operating_periods.find(p => p.id === 'off_peak');
   assert.equal(offFail.queue, 'excluded');
   assert.equal(offFail.items.find(i => i.id === 'refund_adjusted_pre_ad_margin').status, 'ineligible');
-  assert.ok(Array.isArray(offFail.diagnostics.economics.bare_goods_margin_upper_bounds));
-  assert.ok(offFail.diagnostics.economics.bare_goods_margin_upper_bounds[1] < 0.30);
+  assert.ok(offFail.diagnostics.economics.margin_range[1] < 0.30);
 
-  // 2) Bare goods leave >= 30% upper-bound margin while domestic_freight is deferred -> MUST remain 'pending' (never pass or exclude)!
   const cViable = makeAuditSeasonalCandidate('synthetic-bare-above30');
   for (const period of cViable.economics.operating_periods) {
     for (const sc of period.scenarios) {
@@ -1714,8 +1700,8 @@ test('Phase 3 Round-3 audit: bare-goods margin upper bound < 30% with deferred/p
   }
   const rViable = scoreCandidate(cViable, profile);
   const offViable = rViable.operating_periods.find(p => p.id === 'off_peak');
-  assert.equal(offViable.queue, 'pending');
-  assert.equal(offViable.diagnostics.economics.bare_goods_margin_upper_bounds, undefined);
+  assert.equal(offViable.queue, 'comparable');
+  assert.ok(offViable.diagnostics.economics.margin_range[0] >= 0.30);
 });
 
 test('Astra #2: upcast v1 SocialBridge receipt never fabricates aligned_with_buyer_task=true or bypasses target_form_id check on unrelated forms', async () => {

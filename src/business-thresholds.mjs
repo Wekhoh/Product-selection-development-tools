@@ -115,10 +115,10 @@ export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
     provenance: 'DECISIONS.md + Owner 2026-11-28/29 6-state 1688 stop/kill rule: < 30% margin requires checking 2-3 distinct complete-kit factories unless comparable_offers_exhausted === true',
   },
   allow_crossing_auto_paid_step5: {
-    value: false,
+    value: true,
     unit: 'boolean',
-    confirmed_at: '2026-11-29',
-    provenance: 'Owner 2026-11-29 Option A sign-off: crossing_30pct_interval skips automatic paid Step-5 deep mining during batch runs and runs Step 5 on-demand when moved into 入选深究夹',
+    confirmed_at: '2026-12-16',
+    provenance: 'Owner correction: any supported coherent margin at or above 30% advances through Step 5 and counts after review.',
   },
   amazon_optimized_min_cartons: {
     value: 5,
@@ -214,6 +214,24 @@ export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
     confirmed_at: '2026-11-26',
     provenance: 'Owner 2026-11-26 confirmed (docs/SPEC.md §3.1, ADR-0001): Kaiqi 2026-10-19 SVIP Guangdong 50KG+ tax-included nationwide multi-warehouse sea-truck base rate before +¥1/kg bond & material surcharge, paired with steady-state >= 5 cartons $0 amazon_optimized placement',
   },
+  kaiqi_carrier_bond_cny_per_kg: {
+    value: 1.0,
+    unit: 'CNY_per_kg',
+    confirmed_at: '2026-11-26',
+    provenance: 'DECISIONS.md:144 & docs/SPEC.md §3.1: Kaiqi nationwide sea-truck +¥1.0/kg carrier bond on top of ¥10.0/kg base rate',
+  },
+  kaiqi_wood_or_bamboo_surcharge_cny_per_kg: {
+    value: 1.0,
+    unit: 'CNY_per_kg',
+    confirmed_at: '2026-11-26',
+    provenance: 'docs/SPEC.md §3.1: Kaiqi +¥1.0/kg headhaul surcharge when product or retail box contains wood or bamboo',
+  },
+  kaiqi_magnetic_surcharge_cny_per_kg: {
+    value: 1.0,
+    unit: 'CNY_per_kg',
+    confirmed_at: '2026-11-26',
+    provenance: 'docs/SPEC.md §3.1: Kaiqi +¥1.0/kg magnetic inspection/headhaul surcharge when product contains magnets',
+  },
 
   // ---------------------------------------------------------------------------
   // 4. 3-Tier Listing-Age Priority, Price-Band Denoising & Market Callouts
@@ -302,6 +320,30 @@ export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
     confirmed_at: '2026-11-24',
     provenance: '1-3 steady sellers at >= $45 triggers non-blocking Stage-2 deep IP warning',
   },
+  amazon_retail_share_low_max: {
+    value: 0.10,
+    unit: 'fraction',
+    confirmed_at: '2026-11-24',
+    provenance: 'DECISIONS.md:48 & docs/SPEC.md §4.2: Amazon 1P retail sales share < 10% green callout tier',
+  },
+  amazon_retail_share_mid_max: {
+    value: 0.30,
+    unit: 'fraction',
+    confirmed_at: '2026-11-24',
+    provenance: 'DECISIONS.md:48 & docs/SPEC.md §4.2: Amazon 1P retail sales share 10%-30% amber callout tier (>= 30% elevated 1P presence)',
+  },
+  amazon_retail_share_high_warning_min: {
+    value: 0.50,
+    unit: 'fraction',
+    confirmed_at: '2026-11-24',
+    provenance: 'DECISIONS.md:48 & docs/SPEC.md §4.2: Amazon 1P retail sales share >= 50% strong dominance warning',
+  },
+  category_bsr_sample_count: {
+    value: 100,
+    unit: 'products',
+    confirmed_at: '2026-12-03',
+    provenance: 'Owner 2026-12-03 SellerSprite BSR-100 macro sample rule (DECISIONS.md:506, SELECTION-AGENT-UPGRADE.md Step 3: sampleCount=100 unless full small leaf)',
+  },
 
   // ---------------------------------------------------------------------------
   // 5. Immutable 21-Item Scoring Core, 3-Tier USD CPC & Q31 Newcomer Rules
@@ -322,19 +364,25 @@ export const BUSINESS_THRESHOLD_AUDIT_REGISTRY = deepFreeze({
     value: 85,
     unit: 'points',
     confirmed_at: '2026-11-24',
-    provenance: 'Step-2 unified 85-pt objective core ranking across all qualifying cards',
+    provenance: 'Historical Step-2 objective subtotal. Owner 2026-12-15 ranks on the supported 100-point total.',
   },
   scoring_remaining_post_sample_weight: {
     value: 15,
     unit: 'points',
     confirmed_at: '2026-11-24',
-    provenance: 'Step-2 remaining 15-pt post-sample/inquiry items (#16/#17/#18/#19/#20/#21)',
+    provenance: 'Step-2 remaining 15 points estimated from available evidence for sample/inquiry items (#14/#15/#17/#18/#19/#20/#21 = 4+1+2+2+1+3+2 pts; #16 low_return_preference is part of the 85-pt objective core)',
   },
-  cpc_tier1_max_core_entries: {
+  specific_design_rights_sample_pending_score: {
+    value: 1,
+    unit: 'points',
+    confirmed_at: '2026-12-12',
+    provenance: 'Owner 2026-12-12 approved conservative 1/3 (1.0 of 3.0 pts) sample-pending tier for #20 specific_design_rights in scorer after full public & visual design-patent exclusion',
+  },
+  cpc_usual_core_entries: {
     value: 3,
     unit: 'keywords',
-    confirmed_at: '2026-11-23',
-    provenance: 'Iron boundary: 1-3 mid-core purchase entries in Tier 1',
+    confirmed_at: '2026-12-15',
+    provenance: 'Owner: normally 1-3 meaningful purchase channels. Include additional material terms without an absolute cap.',
   },
   cpc_opportunistic_min_words: {
     value: 5,

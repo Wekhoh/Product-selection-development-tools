@@ -4,7 +4,12 @@ import { assertNoRawPii, containsSecretToken } from './contracts.mjs';
 import { bindDiscoverySourceReceipts } from './live-assembly.mjs';
 import { containsCompanionQuery } from './discovery.mjs';
 import { DISCOVERY_CHANNELS, goesToReservoirCurator, isStorefrontChannel, resolveChannelMeta, storefrontObservation, storefrontStatus } from './discovery-channels.mjs';
+import { googleTrendRequests } from './selection-foreground.mjs';
+import { assert1688Session, domestic1688RankingKind } from './sourcing-browser.mjs';
 import { cosineSimilarity, EMBEDDING_MODEL, semanticText, storedVector } from './openai/embeddings.mjs';
+import { extractStructuredResponsePayload } from './openai/response-envelope.mjs';
+import { reservoirPhysicalIdentity } from './candidate-specification.mjs';
+import { curatorWireEvidence, historicalPlannerSources } from './openai/selection-agent-tasks.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { hasEnvelopeFailureMarkers, resolveReceiptFile, receiptPagination, terminalReceiptPage, unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
 import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
@@ -12,6 +17,7 @@ import { evaluateGoogleTrendsSeries, googleTrendsInterest } from './observations
 import { boundContactSheets, readSelectionWorkflowLine } from './selection-evidence.mjs';
 import { readCardArtifact, serializeCardArtifact } from './selection-artifacts.mjs';
 import { canonicalJson, normalizeQueryKey, sha256Hex } from './utils/objects.mjs';
+import { mapConcurrent } from './utils/concurrency.mjs';
 
 export function readHandoff(value, baseDir, step) {
   const data = typeof value === 'string' ? JSON.parse(readFileSync(resolve(baseDir, value), 'utf8')) : value;
@@ -21,6 +27,7 @@ export function readHandoff(value, baseDir, step) {
     throw Object.assign(new Error(pause.reason || step + ' 已暂停。'), {
       code: pause.status,
       surface_id: pause.surface_id,
+      paused_sku_hint: pause.paused_sku_hint ?? pause.sku_id,
     });
   }
   if (typeof data.wait_reason === 'string' && /^wait_[a-z0-9_]+$/.test(data.wait_reason)) {
@@ -132,6 +139,22 @@ function observedRows(result, data, ledgerRow, channelId) {
   if (!body || hasEnvelopeFailureMarkers(body)) return [];
   const params = JSON.parse(ledgerRow.normalized_params_json);
   const tool = sellerSpriteMethod(ledgerRow, params);
+  if (channelId === '1688_rising_potential_lists' && ledgerRow.provider === '1688_browser') {
+    if (!['read_ranking', 'ranking', '1688_new_arrivals_ranking', '1688_domestic_ranking_inspect'].includes(tool)) {
+      throw new TypeError('1688 榜单线索必须来自榜单读取回执。');
+    }
+    assert1688Session(body);
+    const chartUrl = body.source_url ?? body.url ?? body.ranking_url;
+    const kind = result.ranking_kind ?? params.ranking_kind ?? body.ranking_kind ?? domestic1688RankingKind(chartUrl);
+    const urls = [params.ranking_url, params.url, chartUrl, result.source_url].filter(Boolean);
+    if (urls.some(url => domestic1688RankingKind(url) !== kind) ||
+        [body.ranking_kind, params.ranking_kind].some(value => value && value !== kind)) {
+      throw new TypeError('1688 榜单地址或榜单类型与来源不符。');
+    }
+    if (chartUrl && Array.isArray(body.items)) {
+      return body.items.map(item => ({ ...item, source_url: chartUrl, ranking_kind: item.ranking_kind ?? kind }));
+    }
+  }
   if (channelId === 'reddit' && ledgerRow.provider === 'sellersprite') {
     if (!redditMethods.has(tool)) {
       throw new Error('Reddit source requires a recorded Reddit tool call.');
@@ -140,8 +163,12 @@ function observedRows(result, data, ledgerRow, channelId) {
     const request = params.parameters ?? params.arguments ?? params.params ?? params;
     return redditRows(body.data ?? body, request.postId ?? request.postid ?? request.post_id);
   }
-  if (channelId === 'google_trends' && ['keyword_google_trend', 'google_trend'].includes(tool)) {
-    return googleTrendRows(body.data ?? body, params);
+  if (channelId === 'google_trends') {
+    if (ledgerRow.provider !== 'sellersprite' || ledgerRow.marketplace !== 'US' ||
+        !['keyword_google_trend', 'google_trend'].includes(tool)) return [];
+    const trend = body.data ?? body;
+    if ((trend.marketplace ?? params.marketplace ?? 'US') !== 'US') return [];
+    return googleTrendRows(trend, params);
   }
   if (result.rows_pointer) {
     if (!result.rows_pointer.startsWith('/')) throw new TypeError('rows_pointer must be a JSON Pointer.');
@@ -154,10 +181,60 @@ function observedRows(result, data, ledgerRow, channelId) {
     body?.results ?? body?.posts ?? body?.listings ?? body?.projects ?? body?.catalog;
 }
 
+function discoveryRowPrice(raw) {
+  const row = raw?.data ?? raw;
+  return row?.price ?? row?.avgPrice ?? row?.reference_price_usd ?? row?.price_usd;
+}
+
+function etsyIdentity(item) {
+  const url = item.source_url ?? item.listing_url ?? item.url ?? item.link;
+  const ids = new Set();
+  for (const raw of [item.listing_id, item.listingId, item.observed_id, item.id, url]) {
+    if (raw == null) continue;
+    const value = String(raw).trim();
+    const id = /^\d+$/.test(value) ? value : value.match(/\/listing\/(\d+)(?=[/?#]|$)/i)?.[1];
+    if (id) ids.add(id);
+  }
+  if (ids.size > 1) throw new Error('Conflicting Etsy listing identifiers.');
+  return { id: [...ids][0], url };
+}
+
+function etsyListing(rows, source) {
+  const wanted = etsyIdentity({ ...source.observation, ...source });
+  wanted.id ??= etsyIdentity({ id: source.value }).id;
+  const entries = (rows ?? []).filter(raw => raw && raw.resultStatus !== 'no_data' && raw.data?.resultStatus !== 'no_data')
+    .map(raw => raw.data ?? raw);
+  const matches = entries.filter(row => {
+    const listing = etsyIdentity(row);
+    if (wanted.id) return wanted.id === listing.id;
+    if (wanted.url) return wanted.url === listing.url;
+    return [row.title, row.product_name].includes(source.value);
+  });
+  const title = matches[0]?.title ?? matches[0]?.product_name;
+  if (typeof title !== 'string' || !title.trim() || (!wanted.id && !wanted.url && matches.length !== 1) ||
+      matches.some(row => !eligibleChannelRow('etsy', row) || (row.title ?? row.product_name) !== title ||
+        discoveryRowPrice(row) !== discoveryRowPrice(matches[0]))) return null;
+  return matches[0];
+}
+
+function listingFacts(row) {
+  return Object.fromEntries(['title', 'text', 'description', 'body', 'features', 'product_name',
+    'price', 'avgPrice', 'monthlySales', 'rating', 'bsr', 'growth', 'salesGrowth', 'third_party_brands']
+    .filter(key => row[key] != null).map(key => [key, row[key]]));
+}
+
+function verifiedEtsySource(source, rows) {
+  const row = etsyListing(rows, source);
+  if (!row) throw new Error('Etsy source lacks an eligible matching listing: ' + source.source_id);
+  const { id } = etsyIdentity(row);
+  return { ...source, ...(id && { listing_id: id }), value: row.title ?? row.product_name, reference_price_usd: discoveryRowPrice(row),
+    observation: listingFacts(row) };
+}
+
 function eligibleChannelRow(channelId, raw) {
   if (!raw || raw.resultStatus === 'no_data') return false;
   const row = raw.data ?? raw;
-  const price = row.price ?? row.avgPrice ?? row.reference_price_usd ?? row.price_usd;
+  const price = discoveryRowPrice(raw);
   switch (channelId) {
     case 'ss_supply_gap_low_rating': {
       const stars = row.rating ?? row.stars ?? row.star_rating;
@@ -178,27 +255,55 @@ function eligibleChannelRow(channelId, raw) {
   }
 }
 
+// Both SellerSprite APIs can scope a catalog to one seller. A broad result
+// containing just one Buy Box seller is still a product listing.
+function catalogFilter(method, params) {
+  const filter = method === 'product_research' ? params.includesellers :
+    method === 'asin_list' ? params.sellerinclude : null;
+  const seller = Array.isArray(filter) && filter.length === 1 ? filter[0] : filter;
+  if (typeof seller !== 'string' || !seller.trim() || /[,;|]/.test(seller)) return null;
+  if (params.keyword || params.asins || params.node_paths) return null;
+  return seller.trim();
+}
+
+const storefrontId = item => item?.sellerId ?? item?.seller_id ?? item?.seller?.id;
+const storefrontName = item => item?.sellerName ?? item?.seller_name ?? item?.seller?.name;
+
+// SellerSprite filters by the displayed name. Bind every row to one seller ID,
+// including older receipts whose original request used the ID itself.
+function catalogOwner(filter, rows) {
+  const id = storefrontId(rows?.[0]);
+  return filter && id && rows.every(row => storefrontId(row) === id &&
+    (filter === id || storefrontName(row) === filter)) ? id : null;
+}
+
 function storedCatalog(store, source, row, data, bindings, reader) {
   const pages = [ { row, data }, ...(source.catalog_receipts ?? []).filter(ref => ref !== row.attempt_id)
     .map(ref => sourceArtifact(store, ref, bindings, reader)) ];
   const rows = [];
-  let sellerId, summary, previousPage, complete = true;
+  let sellerId, selector, summary, previousPage, expectedCursor = 0, complete = true;
   for (const [index, page] of pages.entries()) {
     const body = unwrapMcpEnvelope(page.data) ?? {};
     const normalized = JSON.parse(page.row.normalized_params_json);
     const params = normalized.request ?? normalized;
     // A seller echoed by a generic ASIN search does not establish the scope of a catalog.
     const method = sellerSpriteMethod(page.row, params);
-    if (method !== 'product_research' || !params.includesellers) return null;
-    const bound = params.includesellers;
-    const list = observedRows(source, page.data, page.row, source.channel_id) ?? [];
-    const seller = bound ?? list[0]?.sellerId ?? list[0]?.seller_id;
-    if (!bound || !seller || (source.seller_id && seller !== source.seller_id) || (sellerId && seller !== sellerId) ||
-        page.row.provider !== 'sellersprite' || page.row.marketplace !== row.marketplace ||
-        page.row.observation_cutoff_date !== row.observation_cutoff_date ||
-        list.some(item => (item.sellerId ?? item.seller_id ?? bound) !== seller)) return null;
-    const pageNumber = Number(params.page_num ?? params.page ?? body.page?.pageNum ?? index + 1);
-    complete &&= pageNumber === index + 1 && (index === 0 || previousPage !== true);
+    const filter = catalogFilter(method, params);
+    const list = observedRows({}, page.data, page.row, source.channel_id);
+    if (!filter || !Array.isArray(list) || (selector && selector !== filter)) return null;
+    selector = filter;
+    const seller = list.length ? catalogOwner(filter, list) : sellerId;
+    if (!seller || (source.seller_id && seller !== source.seller_id) || (sellerId && seller !== sellerId) ||
+        page.row.provider !== 'sellersprite' || page.row.marketplace !== 'US' || page.row.account_scope !== row.account_scope ||
+        page.row.observation_cutoff_date !== row.observation_cutoff_date) return null;
+    if (method === 'asin_list') {
+      const pageInfo = body.page ?? body.data?.page;
+      complete &&= Number(params.page?.cursor ?? 0) === expectedCursor;
+      expectedCursor = pageInfo?.nextCursor ?? expectedCursor + list.length;
+    } else {
+      complete &&= Number(params.page_num ?? body.page?.pageNum ?? 1) === index + 1;
+    }
+    complete &&= previousPage !== true;
     previousPage = receiptPagination(page.data);
     sellerId = seller;
     summary ??= body.summary ?? body.data?.summary;
@@ -247,14 +352,23 @@ function isDiscoveryRead(spec) {
   return discoveryReads[spec.provider]?.has(spec.tool_name) === true;
 }
 
+const listingFields = ['asin', 'parent', 'title', 'sku', 'sellerId', 'sellerName', 'sellers', 'price', 'rating',
+  'reviewCount', 'monthlySales', 'monthlySalesScope', 'monthlyRevenue',
+  'availableDate', 'imageUrl', 'fulfillment', 'pkgDimensions', 'pkgWeight'];
+
 /** Collect the available, receipt-backed starting rows before Terra chooses a direction. */
 export async function collectDiscoverySources(store, { lookup, asOfDate, waveId }, configured, baseDir, { connected, accountScope, supports } = {}) {
   const reader = new CanonicalEvidenceReader(baseDir);
   const sources = [];
   const pending = message => Object.assign(new Error(message), { code: 'PENDING_EVIDENCE' });
-  const read = async (spec, overrides = {}) => {
-    const result = await lookup({ account_scope: spec.account_scope, provider: spec.provider, tool_name: spec.tool_name,
-      params: spec.params ?? {}, marketplace: 'US', observation_cutoff_date: asOfDate, artifact_base_dir: baseDir, ...overrides });
+  const read = async ({ account_scope, provider, tool_name, params = {} }) => {
+    // An unscoped listing or seller-only request requires a search anchor.
+    // Bound the catalog by its observation day without imposing a price floor.
+    if (tool_name === 'asin_list' && params.sellerInclude && !params.launchDateTo) {
+      params = { ...params, launchDateTo: asOfDate };
+    }
+    const result = await lookup({ account_scope, provider, tool_name, params,
+      marketplace: 'US', observation_cutoff_date: asOfDate, artifact_base_dir: baseDir });
     if (result?.attempt_id && result.completed) {
       const original = sourceArtifact(store, result.attempt_id, [], reader);
       const body = unwrapMcpEnvelope(original.data);
@@ -266,34 +380,61 @@ export async function collectDiscoverySources(store, { lookup, asOfDate, waveId 
   };
   const cached = store.db.prepare(`SELECT * FROM api_request_ledger
     WHERE marketplace='US' AND status='completed' AND observation_cutoff_date=? ORDER BY created_at DESC`).all(asOfDate);
-  const requests = [...(configured ?? [])];
+  // Keep access diagnostics outside model inputs and business ranking.
+  const sourceAccess = Object.fromEntries([1, 2, 3, 4, 5].map(direction => [direction,
+    configured != null ? 'outside_scope' : connected ? 'no_source' : 'offline']));
+  const requests = (configured ?? []).flatMap(spec => {
+    const channel_id = resolveChannelMeta(spec.channel_id).channel_id;
+    if (channel_id === 'google_trends' && !spec.receipt_ref) {
+      const keyword = spec.params?.keyword ?? spec.params?.request?.keyword ?? spec.value;
+      return googleTrendRequests(keyword, asOfDate).map(request => ({ ...spec, ...request, channel_id }));
+    }
+    if (channel_id === '1688_rising_potential_lists' && !spec.receipt_ref) {
+      const ranking_kind = spec.params?.ranking_kind ?? spec.ranking_kind;
+      const urls = [spec.params?.ranking_url, spec.params?.url].filter(Boolean);
+      if (!DISCOVERY_CHANNELS[channel_id].ranking_kinds.includes(ranking_kind) ||
+          urls.some(url => domestic1688RankingKind(url) !== ranking_kind)) {
+        throw new TypeError('1688 发现只允许授权的国内榜单。');
+      }
+      return [{ ...spec, channel_id, provider: '1688_browser', tool_name: 'read_ranking',
+        params: { ...spec.params, ranking_kind } }];
+    }
+    return [{ ...spec, channel_id }];
+  });
   for (const row of cached) {
     const normalized = JSON.parse(row.normalized_params_json);
     const params = normalized.request ?? normalized;
     const tool = sellerSpriteMethod(row, params);
     const channel = resolveChannelMeta(tool);
-    const aliases = { asin_list: 'ss_product_listing', keyword_research: 'keyword_library', keyword_google_trend: 'google_trends',
-      market_screen_keyword_opportunities: 'sif_root_opportunities', product_research: params.includesellers ? 'ss_boutique_storefront_mining' : 'ss_product_listing' };
+    const listing = catalogFilter(tool, params) ? 'ss_boutique_storefront_mining' : 'ss_product_listing';
+    const aliases = { asin_list: listing, product_research: listing, read_ranking: '1688_rising_potential_lists',
+      '1688_new_arrivals_ranking': '1688_rising_potential_lists' };
     const id = channel.known_channel ? channel.channel_id : redditMethods.has(tool) ? 'reddit' : aliases[tool];
     if (id && !requests.some(spec => spec.receipt_ref === row.attempt_id) && !requests.some(spec =>
-      spec.provider === row.provider && spec.channel_id === id && !spec.receipt_ref)) {
+      spec.provider === row.provider && spec.channel_id === id && !spec.receipt_ref && id !== 'google_trends')) {
       requests.push({ channel_id: id, provider: row.provider, receipt_ref: row.attempt_id,
-        ...(isStorefrontChannel(id) && params.includesellers && { seller_id: params.includesellers }) });
+        params, ...(params.ranking_kind && { ranking_kind: params.ranking_kind }) });
     }
   }
   if (configured == null && connected) {
     // Keep supported starting surfaces available even when one channel already has a cached page.
     const market = { marketplace: 'US' };
+    const products = { ...market, launchDateTo: asOfDate, orderField: 'total_units', desc: true, includeFields: listingFields };
     const seeds = [
       ['keyword_library', 'sellersprite', 'keyword_research', market],
-      ['ss_boutique_storefront_mining', 'sellersprite', 'asin_list', { ...market, order: { field: 'total_units', desc: true } }],
-      ['ss_supply_gap_low_rating', 'sellersprite', 'asin_list', { ...market, minRating: BUSINESS_THRESHOLDS.supply_gap_low_rating_min_stars,
-        maxRating: BUSINESS_THRESHOLDS.supply_gap_low_rating_max_stars, minPrice: BUSINESS_THRESHOLDS.minimum_reference_price_usd }],
+      ['ss_product_listing', 'sellersprite', 'asin_list', products],
+      ['ss_supply_gap_low_rating', 'sellersprite', 'asin_list', { ...products,
+        rating: { min: BUSINESS_THRESHOLDS.supply_gap_low_rating_min_stars, max: BUSINESS_THRESHOLDS.supply_gap_low_rating_max_stars },
+        price: { min: BUSINESS_THRESHOLDS.minimum_reference_price_usd } }],
       ['1688_rising_potential_lists', '1688_browser', 'read_ranking', { ranking_kind: 'new_arrival' }],
-      ['reddit', 'exa', 'search', { query: 'site:reddit.com "I wish there was" tool OR accessory', includeDomains: ['reddit.com'] }],
+      ['reddit', 'exa', 'search', { query: 'site:reddit.com "I wish there was"', includeDomains: ['reddit.com'] }],
     ];
     for (const [channel_id, provider, tool_name, params] of seeds) {
-      if (requests.some(spec => spec.channel_id === channel_id) || (supports && !supports(provider, tool_name))) continue;
+      if (requests.some(spec => spec.channel_id === channel_id)) continue;
+      if (supports && !supports(provider, tool_name)) {
+        sourceAccess[DISCOVERY_CHANNELS[channel_id].direction] = 'unsupported';
+        continue;
+      }
       requests.push({ channel_id, provider, tool_name, params, account_scope: accountScope ?? 'selection',
         ...(params.ranking_kind && { ranking_kind: params.ranking_kind }) });
     }
@@ -303,6 +444,7 @@ export async function collectDiscoverySources(store, { lookup, asOfDate, waveId 
     if (!ch || ch.active === false) continue;
     if (!(ch.receipt_providers ?? [ch.provider]).includes(spec.provider)) continue;
     if (!spec.receipt_ref && !isDiscoveryRead(spec)) throw new TypeError('未登记的发现只读操作：' + spec.provider + '/' + spec.tool_name);
+    if (sourceAccess[ch.direction] !== 'no_eligible_rows') sourceAccess[ch.direction] = 'no_receipt';
     const original = spec.receipt_ref ? sourceArtifact(store, spec.receipt_ref, [], reader) : await read(spec);
     if (!original) continue;
     const { row, data } = original;
@@ -311,20 +453,41 @@ export async function collectDiscoverySources(store, { lookup, asOfDate, waveId 
     if (row.observation_cutoff_date !== asOfDate) continue;
     const list = observedRows(spec, data, row, ch.channel_id);
     if (!Array.isArray(list)) continue;
-    let rowChannel = ch.channel_id;
-    if (isStorefrontChannel(ch.channel_id)) {
+    sourceAccess[ch.direction] = 'no_eligible_rows';
+    const storefront = isStorefrontChannel(ch.channel_id);
+    const mineSellers = storefront || (configured == null && connected && !spec.params?.keyword && ch.channel_id === 'ss_product_listing');
+    if (mineSellers) {
+      const channel = storefront ? ch.channel_id : 'ss_boutique_storefront_mining';
       const resolvedSellers = new Set();
-      const sellers = new Set(list.map(item => item.sellerId ?? item.seller_id).filter(Boolean));
-      if (spec.seller_id) sellers.add(spec.seller_id);
-      for (const seller of sellers) {
+      const normalized = JSON.parse(row.normalized_params_json);
+      const request = normalized.request ?? normalized;
+      const filter = catalogFilter(sellerSpriteMethod(row, request), request);
+      const scopedSeller = catalogOwner(filter, list);
+      const firstPage = Number(request.page?.cursor ?? 0) === 0 && Number(request.page_num ?? 1) === 1;
+      const sellers = new Map();
+      for (const item of list) {
+        const id = storefrontId(item);
+        if (id && (!filter || id === scopedSeller)) sellers.set(id, storefrontName(item) || id);
+      }
+      if (!filter && spec.seller_id && !sellers.has(spec.seller_id)) sellers.set(spec.seller_id, spec.seller_id);
+      for (const [seller, name] of sellers) {
+        if (sources.some(source => source.channel_id === channel && source.seller_id === seller)) continue;
         const catalog = [], organic = [], catalogRows = [];
-        const catalogSpec = { provider: 'sellersprite', tool_name: 'product_research', account_scope: row.account_scope };
+        const nativeList = row.canonical_tool === 'asin_list' && (scopedSeller || spec.seller_id || !storefront ||
+          supports?.('sellersprite', 'product_research') === false);
+        const tool_name = nativeList ? 'asin_list' : 'product_research';
+        if (supports && !supports('sellersprite', tool_name) && !spec.receipt_ref) continue;
+        const catalogSpec = { provider: 'sellersprite', tool_name, account_scope: row.account_scope };
+        let cursor = 0;
         for (let page = 1; ; page++) {
-          const params = { marketplace: 'US', includeSellers: seller, page };
-          const part = await read(catalogSpec, { params });
+          const params = nativeList
+            ? { marketplace: 'US', sellerInclude: [filter ?? name], includeFields: listingFields, orderField: 'total_units', desc: true, page: { cursor, size: 100 } }
+            : { marketplace: 'US', includeSellers: seller, page };
+          const reuseSeed = page === 1 && firstPage && scopedSeller === seller;
+          const part = reuseSeed ? original : await read({ ...catalogSpec, params });
           if (!part || catalog.includes(part.row.attempt_id)) break;
-          const items = observedRows({}, part.data, part.row, ch.channel_id);
-          if (!Array.isArray(items) || items.some(item => (item.seller_id ?? item.sellerId ?? seller) !== seller)) break;
+          const items = observedRows({}, part.data, part.row, channel);
+          if (!Array.isArray(items) || (items.length && catalogOwner(nativeList ? filter ?? name : seller, items) !== seller)) break;
           if (!items.length) {
             if (catalog.length && receiptPagination(part.data) === true) catalog.push(part.row.attempt_id);
             break;
@@ -333,32 +496,40 @@ export async function collectDiscoverySources(store, { lookup, asOfDate, waveId 
           catalog.push(part.row.attempt_id);
           catalogRows.push(...items);
           if (receiptPagination(part.data) !== false) break;
+          if (nativeList) {
+            const body = unwrapMcpEnvelope(part.data);
+            const next = (body.page ?? body.data?.page)?.nextCursor;
+            if (!Number.isSafeInteger(next) || next <= cursor) break;
+            cursor = next;
+          }
         }
         if (!catalog.length) continue;
         const observation = storefrontObservation(catalogRows, { sellerId: seller, catalogSeller: seller, observedAt: asOfDate });
         if (!observation) continue;
         for (const peer of observation.newcomer_organic_observations) {
-          if (peer.organic_traffic != null || !peer.asin) continue;
+          if (peer.organic_traffic != null || !peer.asin || supports?.('sif', 'ops_get_asin_traffic_trend') === false) continue;
           const traffic = await read({ account_scope: spec.sif_account_scope ?? row.account_scope, provider: 'sif',
             tool_name: 'ops_get_asin_traffic_trend', params: { country: 'US', asin: peer.asin, listingSearch: false, granularity: 'day', lastDays: 30 } });
           if (traffic) organic.push(traffic.row.attempt_id);
         }
         resolvedSellers.add(seller);
-        sources.push({ source_id: ch.channel_id + ':' + seller, channel_id: ch.channel_id, provider: row.provider,
+        sources.push({ source_id: channel + ':' + seller, channel_id: channel, provider: row.provider,
           kind: 'storefront', value: seller, seller_id: seller, receipt_ref: catalog[0], catalog_receipts: catalog, organic_receipts: organic });
       }
-      rowChannel = 'ss_product_listing';
-      for (const item of list) {
-        if (resolvedSellers.has(item.seller_id ?? item.sellerId)) continue;
-        const value = item.title ?? item.product_name ?? item.asin;
-        if (value) sources.push({ kind: 'product_listing', value, channel_id: rowChannel, provider: row.provider,
-          source_id: rowChannel + ':' + sha256Hex(canonicalJson([row.attempt_id, value])), receipt_ref: row.attempt_id,
-          storefront_status: '待核' });
+      if (storefront) {
+        for (const item of list) {
+          if (resolvedSellers.has(storefrontId(item))) continue;
+          const value = item.title ?? item.product_name ?? item.asin;
+          if (value) sources.push({ kind: 'product_listing', value, channel_id: 'ss_product_listing', provider: row.provider,
+            source_id: 'ss_product_listing:' + sha256Hex(canonicalJson([row.attempt_id, value])), receipt_ref: row.attempt_id });
+        }
+        continue;
       }
-      continue;
     }
-    for (const item of list) {
-      if (!eligibleChannelRow(ch.channel_id, item)) continue;
+    for (const raw of list) {
+      if (!eligibleChannelRow(ch.channel_id, raw)) continue;
+      const item = raw.data ?? raw;
+      const listing = ch.channel_id === 'etsy' ? etsyIdentity(item) : null;
       const term = item.query ?? item.keyword ?? item.searchTerm;
       const value = term ?? item.title ?? item.phrase_or_title ?? item.product_name;
       if (!value) continue;
@@ -367,16 +538,25 @@ export async function collectDiscoverySources(store, { lookup, asOfDate, waveId 
       const kind = spec.kind ?? kinds[ch.channel_id] ?? (term ? 'query_table' : ch.direction === 5 && ch.channel_id !== 'etsy' ? 'community_post' : ch.direction === 3 ? 'ranking_entry' : 'product_listing');
       const fields = Object.fromEntries(['ranking_kind','platform','funded','physical_early_bird','source_url','third_party_brands',
         'product_has_third_party_mark','packaging_has_third_party_mark'].filter(key => item[key] != null).map(key => [key, item[key]]));
-      if (ch.channel_id === '1688_rising_potential_lists' && !ch.ranking_kinds.includes(spec.ranking_kind ?? fields.ranking_kind)) continue;
+      const rankingKind = spec.ranking_kind ?? spec.params?.ranking_kind ?? fields.ranking_kind;
+      if (ch.channel_id === '1688_rising_potential_lists' && (!ch.ranking_kinds.includes(rankingKind) ||
+          (fields.ranking_kind && fields.ranking_kind !== rankingKind))) continue;
       if (ch.channel_id === 'crowdfunding_kickstarter_indiegogo' && !(fields.funded && fields.physical_early_bird)) continue;
       sources.push({ ...spec.source_fields, ...fields, channel_id: ch.channel_id, provider: row.provider, receipt_ref: row.attempt_id,
-        source_id: ch.channel_id + ':' + sha256Hex(canonicalJson([row.attempt_id, value])), kind, value,
-        ...((item.source_url ?? item.url) && { source_url: item.source_url ?? item.url }), ...(spec.ranking_kind && { ranking_kind: spec.ranking_kind }),
+        source_id: ch.channel_id + ':' + sha256Hex(canonicalJson([row.attempt_id, listing?.id ?? item.offer_id ?? value])), kind, value,
+        ...(listing?.id && { listing_id: listing.id }),
+        ...((item.source_url ?? item.url) && { source_url: item.source_url ?? item.url }), ...(rankingKind && { ranking_kind: rankingKind }),
         ...(item.price != null || item.avgPrice != null ? { reference_price_usd: item.price ?? item.avgPrice } : {}) });
     }
   }
-  if (!sources.length) throw pending('五路发现待补：缺少当日榜单、店铺目录、工厂或站外实查回执，或相应只读连接器。');
-  return { wave_id: waveId, sources: [...new Map(sources.map(source => [source.source_id, source])).values()] };
+  if (!sources.length) throw Object.assign(pending('五路发现待补：缺少当日榜单、店铺目录、工厂或站外实查回执，或相应只读连接器。'),
+    { sourceAccess });
+  for (const source of sources) sourceAccess[DISCOVERY_CHANNELS[source.channel_id].direction] = 'available';
+  return { wave_id: waveId, source_access: sourceAccess, sources: [...new Map(sources.map(source => [source.source_id, source])).values()] };
+}
+
+function withoutDiscoverySpec({ physical_spec, ...lead }) {
+  return lead;
 }
 
 function readGate0Triage(packet, candidates, waveId, baseDir, db) {
@@ -403,10 +583,6 @@ function readGate0Triage(packet, candidates, waveId, baseDir, db) {
   return receipt.triage;
 }
 
-function withoutDiscoverySpec({ physical_spec, ...lead }) {
-  return lead;
-}
-
 // A wave has one durable row for each verified operation. Record the intent
 // before starting a provider. A resumed owner can attach a reconciled receipt;
 // the mere absence of its response never authorizes a second submission.
@@ -423,27 +599,34 @@ class WaveArtifacts {
       .run(this.journal.batchId, this.cursor.waveId, step, subject, payload);
   }
 
-  async observe({ step, subject = '', supplied, execute, verify, publish, priorAttemptId, provider }) {
+  read(step, subject = '') {
+    const row = this.store.db.prepare('SELECT artifact_json FROM selection_wave_artifacts ' +
+      'WHERE batch_id=? AND wave_id=? AND step=? AND subject=?')
+      .get(this.journal.batchId, this.cursor.waveId, step, subject);
+    return row && readCardArtifact(this.store.db, row.artifact_json);
+  }
+
+  async observe({ step, subject = '', supplied, execute, verify, publish, priorAttemptId, provider, recoveryAttemptId, requestInput }) {
     const { store, journal, cursor, specBaseDir } = this;
     journal.assertOwner();
-    const row = store.db.prepare('SELECT artifact_json FROM selection_wave_artifacts ' +
-      'WHERE batch_id=? AND wave_id=? AND step=? AND subject=?')
-      .get(journal.batchId, cursor.waveId, step, subject);
-    const saved = row ? readCardArtifact(store.db, row.artifact_json)
-      : (priorAttemptId ? { status: 'dispatched', attempt_id: priorAttemptId } : null);
-    if (saved?.status === 'verified') return saved.facts;
+    const saved = this.read(step, subject) ?? (priorAttemptId ? { status: 'dispatched', attempt_id: priorAttemptId } : null);
+    if (saved?.status === 'verified') return saved;
 
     const context = { batchId: journal.batchId, waveId: cursor.waveId, step, subject, asOfDate: this.day };
     this.mark(step, subject || null);
     let result = supplied;
-    if (result == null && saved?.status === 'dispatched' && (!this.providers.idempotentSteps?.has(step) || this.providers.recoverWaveStep)) {
+    if (result == null && recoveryAttemptId) {
+      // The idempotent executor verifies the exact account and request signature before replay or GET.
+      result = await this.providers.recoverCurator(requestInput, { ...context, recoveryAttemptId });
+    } else if (result == null && saved?.status === 'dispatched' && (!this.providers.idempotentSteps?.has(step) || this.providers.recoverWaveStep)) {
       if (!this.providers.recoverWaveStep) {
         throw new Error('此波已有在途请求，请挂载已核对的回执后续办：' + step + ' ' + subject);
       }
       result = await this.runProvider(provider, () => this.providers.recoverWaveStep({
         ...context, attempt_id: saved.attempt_id ?? null, read_only: true }));
     } else if (result == null && execute) {
-      const pending = { status: 'dispatched', attempt_id: null };
+      const pending = { status: 'dispatched', attempt_id: saved?.attempt_id ?? null,
+        ...(requestInput && { input: requestInput }) };
       const recordAttempt = attemptId => {
         if (typeof attemptId !== 'string' || !attemptId.trim()) throw new TypeError('A wave request requires its actual attempt ID.');
         if (pending.attempt_id === attemptId) return;
@@ -479,7 +662,7 @@ class WaveArtifacts {
       publish?.(facts);
       this.write(step, subject, { status: 'verified', facts, receipt, base_dir: resolve(specBaseDir) });
     });
-    return facts;
+    return { facts, receipt };
   }
 }
 
@@ -499,9 +682,15 @@ function verifiedSources(store, wave, waveId, reader) {
     const channel = resolveChannelMeta(source.channel_id);
     let channelId = channel.channel_id;
     const listedRows = observedRows(source, data, row, channelId);
-    const native = (channelId === 'reddit' && row.provider === 'sellersprite') ||
-      (channelId === 'google_trends' && ['google_trend', 'keyword_google_trend'].includes(row.canonical_tool.replaceAll('.', '_')));
+    const native = (channelId === 'reddit' && row.provider === 'sellersprite') || channelId === 'google_trends';
     let matches, observation;
+    if (channelId === 'etsy') {
+      if (row.provider !== source.provider) throw new Error('Etsy source provider mismatch.');
+      sources.push(verifiedEtsySource(source, listedRows));
+      if (!bindings.some(binding => binding.attempt_id === row.attempt_id)) bindings.push({ attempt_id: row.attempt_id,
+        raw_artifact_path: row.raw_artifact_path, payload_sha256: row.payload_sha256, base_dir: resolve(baseDir) });
+      continue;
+    }
     if (native) {
       const observed = listedRows.find(item => [item.title, item.source_url, item.metadata.id, item.metadata.text].includes(source.value) &&
         (!source.gprop || item.metadata.gprop === source.gprop) && (!source.observed_id || item.metadata.id === source.observed_id));
@@ -512,7 +701,7 @@ function verifiedSources(store, wave, waveId, reader) {
       const body = unwrapMcpEnvelope(data);
       observation = storedCatalog(store, source, row, data, bindings, reader);
       matches = observation && [observation.seller_id, body.store_name, body.sellerName].includes(source.value);
-      if (!matches) matches = listedRows?.some(item => containsLiteral(item, source.value));
+      if (!matches && observation) matches = listedRows?.some(item => containsLiteral(item, source.value));
       if (!observation) {
         channelId = 'ss_product_listing';
         exhausted = false;
@@ -544,11 +733,12 @@ function verifiedSources(store, wave, waveId, reader) {
     if (row.provider !== source.provider || !matches) throw new Error('Planner seed is absent from the recorded source: ' + source.source_id);
     const matched = listedRows?.find?.(raw => containsLiteral(raw, source.value));
     const item = matched?.data ?? matched;
+    const sourcePrice = item?.avgPrice ?? item?.price;
     const context = Object.fromEntries(['price','avgPrice','monthlySales','rating','bsr','growth','salesGrowth','third_party_brands']
       .filter(key => item?.[key] != null).map(key => [key, item[key]]));
     if (Object.keys(context).length) observation = { ...observation, ...context };
-    sources.push({ ...source, ...(source.reference_price_usd == null && Number.isFinite(item?.avgPrice ?? item?.price) &&
-      { reference_price_usd: item.avgPrice ?? item.price }), channel_id: channelId, ...(channelId !== channel.channel_id && { kind: 'product_listing' }),
+    sources.push({ ...source, ...(source.reference_price_usd == null && Number.isFinite(sourcePrice) &&
+      { reference_price_usd: sourcePrice }), channel_id: channelId, ...(channelId !== channel.channel_id && { kind: 'product_listing' }),
       ...(isStorefrontChannel(channelId) && { pagination_complete: observation.pagination_complete,
         seller_id: observation.seller_id, observation_status: observation.observation_status }),
       ...(observation && { observation }) });
@@ -557,7 +747,7 @@ function verifiedSources(store, wave, waveId, reader) {
         payload_sha256: row.payload_sha256, base_dir: resolve(baseDir) });
     }
   }
-  return { facts: { wave_id: wave.wave_id ?? waveId, sources,
+  return { facts: { wave_id: wave.wave_id ?? waveId, sources, source_access: wave.source_access,
     sources_exhausted: exhausted, bindings }, receipt: bindings.map(row => row.attempt_id) };
 }
 
@@ -587,12 +777,25 @@ function verifiedChannel(store, plan, result, header, reader, day) {
       throw new Error('Amazon search receipt does not bind the planned US query.');
     }
   }
-  const fullStore = isStorefrontChannel(plan.channel_id) && !amazonValidation && source?.observation?.seller_id;
-  const rows = fullStore ? [...new Map([...new Set([row.attempt_id, ...(source.catalog_receipts ?? [])])].flatMap(ref => {
-    const page = sourceArtifact(store, ref, bindings, reader);
-    return (observedRows(result, page.data, page.row, plan.channel_id) ?? []).map(item =>
-      [item.asin ?? item.lead_id ?? item.title, { ...item, catalog_attempt_id: page.row.attempt_id }]);
-  })).values()] : observedRows(result, data, row, amazonValidation ? null : plan.channel_id);
+  const fullStore = isStorefrontChannel(plan.channel_id) && row.attempt_id === origin?.attempt_id &&
+    source?.observation?.seller_id && catalogOwner(catalogFilter(tool, params),
+      observedRows({}, data, row, plan.channel_id)) === source.observation.seller_id;
+  if (isStorefrontChannel(plan.channel_id) && !fullStore && !amazonValidation) {
+    throw new Error('店铺反推必须对应原卖家的目录回执。');
+  }
+  let rows;
+  if (fullStore) {
+    const catalog = new Map();
+    for (const ref of new Set([row.attempt_id, ...(source.catalog_receipts ?? [])])) {
+      const page = sourceArtifact(store, ref, bindings, reader);
+      for (const item of observedRows({}, page.data, page.row, plan.channel_id) ?? []) {
+        catalog.set(item.asin ?? item.lead_id ?? item.title, { ...item, catalog_attempt_id: page.row.attempt_id });
+      }
+    }
+    rows = [...catalog.values()];
+  } else {
+    rows = observedRows(result, data, row, amazonValidation ? null : plan.channel_id);
+  }
   if (!Array.isArray(rows)) throw new Error('The channel receipt needs an observed row array.');
   if (reddit && origin && origin.attempt_id !== row.attempt_id) {
     const post = source?.observation?.metadata?.post_id;
@@ -612,6 +815,14 @@ function verifiedChannel(store, plan, result, header, reader, day) {
     const title = listing.phrase_or_title ?? listing.title ?? term;
     const lead = { ...listing, lead_id: listing.lead_id ?? raw.asin ??
       (title && 'row:' + sha256Hex(canonicalJson([row.attempt_id, title]))) };
+    // SellerSprite's public variations are separate from the title. Bind them at intake
+    // so an old wave reuses its original, signed input and a handoff cannot invent a size.
+    delete lead.variant_attributes;
+    delete lead.variant_parent_asin;
+    if (row.provider === 'sellersprite' && tool === 'asin_list' && raw.asin && typeof raw.sku === 'string' && raw.sku.trim()) {
+      lead.variant_attributes = raw.sku;
+      if (raw.parent) lead.variant_parent_asin = raw.parent;
+    }
     if (!title || !containsLiteral(raw, title) || !lead.lead_id || localIds.has(lead.lead_id) ||
         (['post', 'comment'].includes(raw.metadata?.kind) && raw.lead_id !== lead.lead_id)) {
       throw new Error('Channel lead must have a unique ID and the title observed on its source row.');
@@ -624,20 +835,19 @@ function verifiedChannel(store, plan, result, header, reader, day) {
           normalizeQueryKey(title).includes(normalizeQueryKey(query))))) {
       rowChannel = term ? 'keyword_library' : 'ss_product_listing';
     }
-    if (isStorefrontChannel(rowChannel) && (!source?.observation?.seller_id ||
-        (raw.seller_id ?? raw.sellerId ?? (amazonValidation ? null : source.observation.seller_id)) !== source.observation.seller_id)) {
+    if (isStorefrontChannel(rowChannel) && !fullStore) {
       rowChannel = 'ss_product_listing';
     }
     const { source_refs, amazon_searches, ...sourceMetadata } = raw.metadata ?? lead.metadata ?? {};
     return { ...lead, ...(lead.metadata || raw.metadata ? { metadata: sourceMetadata } : {}), title, phrase_or_title: title,
       source_channel: rowChannel, source_attempt_id: rowChannel === plan.channel_id ? attempt : row.attempt_id,
       source_ref: 'request:' + (rowChannel === plan.channel_id ? attempt : row.attempt_id),
-      ...((plan.plan_key || amazonValidation) && { metadata: { ...sourceMetadata,
+      ...(!fullStore && (plan.plan_key || amazonValidation) && { metadata: { ...sourceMetadata,
         amazon_searches: [{ query: plan.query, attempt_id: amazonValidation ? row.attempt_id : null }] } }),
       observed_at: row.observation_cutoff_date ?? day };
   });
   const paginationComplete = fullStore ? source.observation.pagination_complete : store.recordObservedPagination(row, terminalReceiptPage(data));
-  return { facts: { leads, pagination_complete: paginationComplete },
+  return { facts: { leads, pagination_complete: paginationComplete, ...(fullStore && { catalog: true }) },
     receipt: { attempt_id: row.attempt_id, payload_sha256: row.payload_sha256, rows_pointer: result.rows_pointer ?? null } };
 }
 
@@ -645,8 +855,9 @@ function verifiedCurator(store, packet, input, baseDir) {
   const line = readSelectionWorkflowLine(packet, 'reservoir-curator', { baseDir, waveId: input.wave_id, receiptLedger: store });
   const allowed = new Map(input.leads.filter(goesToReservoirCurator).map(lead => [lead.lead_id, lead]));
   const comparable = leads => leads.map(({ needs_review = false, needs_terra_gate0_confirmation = false, review_reasons = [],
-    semantic_neighbors, semantic_origins, ...lead }) => ({ ...withoutDiscoverySpec(lead), needs_review, needs_terra_gate0_confirmation, review_reasons }));
-  if (!line || canonicalJson(comparable(line.input.leads)) !== canonicalJson(comparable(input.leads)) || line.result.items.length !== allowed.size) {
+    semantic_neighbors, semantic_origins, ...lead }) => ({ ...lead, needs_review, needs_terra_gate0_confirmation, review_reasons }));
+  if (!line || canonicalJson(comparable(line.input.leads)) !== canonicalJson(comparable(input.leads)) || line.result.items.length !== allowed.size ||
+      canonicalJson(curatorWireEvidence(line.input)) !== canonicalJson(curatorWireEvidence(input))) {
     throw new Error('Curator receipt omits observed leads or binds a different input.');
   }
   for (const item of line.result.items) {
@@ -656,7 +867,167 @@ function verifiedCurator(store, packet, input, baseDir) {
       throw new Error('Curator receipt does not match the lead that passed Gate 0.');
     }
   }
-  return { facts: line.result.items.map(item => ({ ...item, physical_spec: allowed.get(item.lead_id).physical_spec ?? item.physical_spec })), receipt: packet };
+  return { facts: line.result.items, receipt: packet };
+}
+
+function exactCuratorCoverage(items, allowed) {
+  if (!Array.isArray(items) || items.length !== allowed.length) return false;
+  const ids = new Set(allowed.map(lead => lead.lead_id));
+  return items.every(item => ids.delete(item.lead_id)) && !ids.size;
+}
+
+// Only an authenticated, completed whole-wave response with incomplete coverage
+// permits splitting an already paid wave. An unresolved response never authorizes a new POST.
+function incompleteWholeWave(store, attemptId, allowed) {
+  if (!attemptId || !store._hasTable('openai_request_ledger')) return false;
+  const row = store.db.prepare('SELECT status,raw_receipt_json,raw_receipt_sha256 FROM openai_request_ledger WHERE attempt_id=?').get(attemptId);
+  if (row?.status !== 'completed' || !row.raw_receipt_json || sha256Hex(row.raw_receipt_json) !== row.raw_receipt_sha256) return false;
+  const result = extractStructuredResponsePayload(JSON.parse(row.raw_receipt_json), 'ReservoirCurator');
+  return !exactCuratorCoverage(result.items, allowed);
+}
+
+function validateCuratorClusters(items, clusters) {
+  for (const item of items) {
+    if (item.gate0_disposition !== 'allowed') continue;
+    const key = item.synonym_cluster_key;
+    const seen = clusters.get(key) ?? {};
+    const identity = item.physical_spec && reservoirPhysicalIdentity(item.physical_spec);
+    if ((seen.identity && identity && seen.identity !== identity) ||
+        (seen.form && item.form_id && seen.form !== item.form_id)) {
+      throw new Error('Conflicting physical specification or form in synonym cluster ' + key);
+    }
+    seen.identity ??= identity;
+    seen.form ??= item.form_id;
+    clusters.set(key, seen);
+  }
+}
+
+function chunkCatalog(leads, catalog, prior, vectors) {
+  const keys = new Set();
+  for (const lead of leads) {
+    for (const neighbor of lead.semantic_neighbors ?? []) {
+      const key = neighbor.cluster ?? prior.get(neighbor.lead_id)?.synonym_cluster_key;
+      if (key) keys.add(key);
+    }
+    // The cross-channel radar omits same-channel neighbors. Compare the already paid vectors
+    // with earlier chunks as well, so equivalent titles can reuse a signed key in either case.
+    let best, score = -Infinity;
+    for (const [id, row] of prior) {
+      const similarity = cosineSimilarity(vectors.get(lead.lead_id), vectors.get(id));
+      if (similarity != null && similarity > score) { best = row; score = similarity; }
+    }
+    if (best) keys.add(best.synonym_cluster_key);
+    for (const row of catalog.values()) {
+      if ((lead.form_id && row.form_id === lead.form_id) ||
+          (lead.physical_spec && row.physical_spec && canonicalJson(lead.physical_spec) === canonicalJson(row.physical_spec)) ||
+          row.canonical_label === (lead.title ?? lead.phrase_or_title)) keys.add(row.synonym_cluster_key);
+    }
+  }
+  return [...keys].sort().map(key => catalog.get(key)).filter(Boolean);
+}
+
+async function curateWave(artifacts, input, handoff, providers, vectors, snapshot) {
+  const { store, specBaseDir } = artifacts;
+  const step = 'ReservoirCurator';
+  if (snapshot) {
+    // Neighbours and the catalog can evolve while another card enters the pool.
+    // Actual lead changes require reconciliation, never a replay under a stale description.
+    const observations = leads => canonicalJson(leads.map(({ semantic_neighbors, ...lead }) => lead));
+    if (observations(input.leads) !== observations(snapshot.leads)) {
+      throw new Error('Curator lead evidence changed since the first dispatch.');
+    }
+    input = snapshot;
+  } else {
+    store.runInTransaction(() => artifacts.write('curator_input', '', { input }));
+  }
+  const allowed = input.leads.filter(goesToReservoirCurator);
+  const saved = artifacts.read(step);
+  const supplied = handoff && readHandoff(handoff, specBaseDir, step);
+  const packets = Array.isArray(supplied) ? supplied : supplied?.chunks;
+  const clusters = new Map();
+  const observe = (part, subject, packet, recoveryAttemptId = null) => artifacts.observe({
+    step, subject, supplied: packet, recoveryAttemptId, requestInput: part,
+    execute: providers.curate && (context => providers.curate(part, context)),
+    verify(receipt) {
+      const result = verifiedCurator(store, receipt, part, specBaseDir);
+      validateCuratorClusters(result.facts, clusters);
+      return result;
+    },
+  });
+  const chunkSize = 30;
+  let items;
+  if (packets != null && !Array.isArray(packets)) throw new TypeError('Curator chunks must be an array of receipts.');
+  if (allowed.length <= chunkSize && packets?.length > 1) throw new Error('Unexpected extra Curator receipts for one group.');
+  const firstChunk = artifacts.read(step, 'chunk:1/' + Math.ceil(allowed.length / chunkSize));
+  const explicitWhole = (supplied && !packets) || saved?.status === 'verified';
+  let wholeAttempt;
+  if (!explicitWhole && !firstChunk && !incompleteWholeWave(store, saved?.attempt_id, allowed)) {
+    const prior = providers.findCuratorAttempt(input, saved?.attempt_id);
+    if (prior && !incompleteWholeWave(store, prior.attempt_id, allowed)) wholeAttempt = prior.attempt_id;
+    if (!prior && saved?.status === 'dispatched' && !providers.recoverWaveStep) {
+      throw Object.assign(new Error('先核对原整波 Curator 在途回执。'), { code: 'PENDING_EVIDENCE' });
+    }
+  }
+  if (explicitWhole || wholeAttempt || allowed.length <= chunkSize ||
+      (!firstChunk && providers.recoverWaveStep && saved?.status === 'dispatched' && !incompleteWholeWave(store, saved.attempt_id, allowed))) {
+    const wholePacket = packets ? (allowed.length <= chunkSize ? packets[0] : undefined) : supplied;
+    items = (await observe(input, '', wholePacket, wholeAttempt)).facts;
+  } else {
+    const ordered = allowed.toSorted((a, b) => a.lead_id < b.lead_id ? -1 : a.lead_id > b.lead_id ? 1 : 0);
+    const count = Math.ceil(ordered.length / chunkSize);
+    const packetByWave = new Map();
+    const partId = i => input.wave_id + '#chunk:' + (i + 1) + '/' + count;
+    const expectedWaves = new Set(Array.from({ length: count }, (_, i) => partId(i)));
+    for (const value of packets ?? []) {
+      if (value == null) continue;
+      const packet = readHandoff(value, specBaseDir, step);
+      const source = packet.input_file ? readHandoff(packet.input_file, specBaseDir, step) : packet.input;
+      const id = source?.wave_id;
+      if (!expectedWaves.has(id) || packetByWave.has(id)) throw new Error('Unexpected or duplicate Curator chunk receipt: ' + id);
+      packetByWave.set(id, packet);
+    }
+    const catalog = new Map(input.existing_reservoir_catalog.map(row => [row.synonym_cluster_key, row]));
+    const prior = new Map();
+    const readChunk = async (i, leads) => {
+      const subject = 'chunk:' + (i + 1) + '/' + count;
+      const operation = artifacts.read(step, subject);
+      const original = operation?.input;
+      if (original && (original.wave_id !== partId(i) || canonicalJson(curatorWireEvidence({ wave_id: original.wave_id, leads })) !==
+          canonicalJson(curatorWireEvidence({ wave_id: original.wave_id, leads: original.leads })))) {
+        throw new Error('Saved Curator chunk no longer matches the wave evidence: ' + subject);
+      }
+      // Rebuild the cross-chunk consistency check once from verified facts. Only
+      // unfinished chunks need a request and a catalog of relevant prior leads.
+      if (operation?.status === 'verified') {
+        artifacts.journal.assertOwner();
+        validateCuratorClusters(operation.facts, clusters);
+        return operation.facts;
+      }
+      const part = original ?? { wave_id: partId(i), leads, existing_reservoir_catalog: chunkCatalog(leads, catalog, prior, vectors) };
+      const packet = packetByWave.get(part.wave_id);
+      const previous = !packet && operation?.status === 'dispatched'
+        ? providers.findCuratorAttempt(part, operation.attempt_id) : null;
+      if (!previous && operation?.attempt_id && !packet && !providers.recoverWaveStep) {
+        throw Object.assign(new Error('先核对原分组 Curator 在途回执。'), { code: 'PENDING_EVIDENCE' });
+      }
+      return (await observe(part, subject, packet, previous?.attempt_id)).facts;
+    };
+    items = [];
+    for (let i = 0; i < count; i++) {
+      const leads = ordered.slice(i * chunkSize, (i + 1) * chunkSize);
+      const verified = await readChunk(i, leads);
+      if (!exactCuratorCoverage(verified, leads)) throw new Error('Curator chunk coverage mismatch: ' + partId(i));
+      for (const row of verified.toSorted((a, b) => a.potential_rank - b.potential_rank)) {
+        if (row.gate0_disposition === 'allowed') {
+          prior.set(row.lead_id, row);
+          catalog.set(row.synonym_cluster_key, row);
+        }
+        items.push({ ...row, wave_id: input.wave_id, potential_rank: items.length + 1 });
+      }
+    }
+  }
+  if (!exactCuratorCoverage(items, allowed)) throw new Error('Curator must cover every admitted lead_id exactly once across the wave.');
+  return items;
 }
 
 function corroboratingSources(lead, header) {
@@ -675,32 +1046,35 @@ function corroboratingSources(lead, header) {
   return [...links.values()];
 }
 
-async function semanticObservations(store, leads, embed) {
+async function semanticObservations(store, leads, embed, concurrency, targets) {
   const vectors = new Map();
-  const texts = new Map();
-  const pool = store.db.prepare('SELECT synonym_cluster_key,source_channels_json,physical_spec_json,embedding,embedding_model FROM reservoir_items').all()
+  const texts = leads.map(semanticText);
+  const pool = !targets.length ? [] : store.db.prepare('SELECT synonym_cluster_key,source_channels_json,physical_spec_json,embedding,embedding_model FROM reservoir_items').all()
     .map(row => ({ cluster: row.synonym_cluster_key, channels: JSON.parse(row.source_channels_json), physical: row.physical_spec_json,
       vector: row.embedding_model === EMBEDDING_MODEL ? storedVector(row.embedding) : null }));
-  for (const lead of leads) {
-    let vector;
-    try {
-      const text = semanticText(lead);
-      if (!texts.has(text)) texts.set(text, await embed?.(text));
-      vector = texts.get(text);
-    } catch (error) {
+  // Only the reads are independent. Keep the original order for equal similarities.
+  const byText = new Map(await mapConcurrent([...new Set(texts)], concurrency, async text => {
+    try { return [text, await embed?.(text)]; }
+    catch (error) {
       if (!['PENDING_RECOVERY','ACCOUNT_FENCED_PENDING_RECOVERY','BUDGET_DISABLED','AMBIGUOUS_OUTCOME'].includes(error.code) &&
           !(error.name === 'OpenAiAmbiguousOutcomeError' || error.name === 'OpenAiHttpError')) throw error;
       // The embedding ledger retains the failure or uncertain reservation. Structured features remain usable.
+      return [text, null];
     }
+  }));
+  for (const [i, lead] of leads.entries()) {
+    const vector = byText.get(texts[i]);
     if (vector) vectors.set(lead.lead_id, vector);
-    pool.push({ lead_id: lead.lead_id, channels: [lead.source_channel], vector, physical: canonicalJson(lead.physical_spec ?? {}) });
+    if (targets.length) pool.push({ lead_id: lead.lead_id, channels: [lead.source_channel], vector, physical: canonicalJson(lead.physical_spec ?? {}) });
   }
-  for (const lead of leads) {
+  for (const lead of targets) {
     const neighbors = new Map();
+    const vector = vectors.get(lead.lead_id);
+    const physical = lead.physical_spec && canonicalJson(lead.physical_spec);
     for (const other of pool) {
-      if (other.lead_id === lead.lead_id) continue;
-      const cosine = cosineSimilarity(vectors.get(lead.lead_id), other.vector);
-      const matchingSpec = lead.physical_spec && other.physical !== '{}' && other.physical === canonicalJson(lead.physical_spec);
+      if (other.lead_id === lead.lead_id || (other.channels.length === 1 && other.channels[0] === lead.source_channel)) continue;
+      const cosine = cosineSimilarity(vector, other.vector);
+      const matchingSpec = physical && physical !== '{}' && other.physical === physical;
       if (cosine == null && !matchingSpec) continue;
       for (const channel of other.channels) {
         const prior = neighbors.get(channel);
@@ -714,14 +1088,49 @@ async function semanticObservations(store, leads, embed) {
   return vectors;
 }
 
-export async function refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day, providerLookup, runProvider }) {
-  const reader = new CanonicalEvidenceReader(specBaseDir);
+// Count inside the sealing transaction. The planner's older catalog may not reflect a
+// concurrent insertion. The first allowed lead owns each new cluster's direction.
+function intakeCounts(db, sources, plans, receipts, leads, allowed) {
+  const counts = Object.fromEntries([...receipts].map(([direction, ids]) => [direction, {
+    source_rows: sources.filter(s => resolveChannelMeta(s.channel_id).direction === direction).length,
+    plans: plans.filter(p => resolveChannelMeta(p.channel_id).direction === direction).length,
+    intake_receipts: ids.has(undefined) ? null : ids.size,
+    unique_leads: leads.filter(l => resolveChannelMeta(l.source_channel).direction === direction).length,
+    allowed_leads: 0, new_items: 0, merged_in_wave: 0, merged_existing: 0,
+  }]));
+  const keys = allowed.map(item => item.synonym_cluster_key.trim());
+  const existing = new Set(db.prepare(`SELECT synonym_cluster_key FROM reservoir_items
+    WHERE synonym_cluster_key IN (SELECT value FROM json_each(?))`).all(JSON.stringify(keys)).map(row => row.synonym_cluster_key));
+  const added = new Set();
+  for (const [i, item] of allowed.entries()) {
+    const row = counts[item.primary_direction];
+    row.allowed_leads++;
+    if (existing.has(keys[i])) row.merged_existing++;
+    else if (added.has(keys[i])) row.merged_in_wave++;
+    else {
+      added.add(keys[i]);
+      row.new_items++;
+    }
+  }
+  return { counts, newItems: added.size };
+}
+
+export function discoveryWaveProgress(journal) {
   const waves = journal.waves();
-  const waveNumber = waves.filter(wave => ['complete', 'exhausted'].includes(wave.status)).length;
+  const completed = waves.filter(wave => ['complete', 'exhausted'].includes(wave.status));
   const waitingWave = waves.find(wave => ['active', 'paused_error'].includes(wave.status));
+  return { completed, waitingWave, exhausted: completed.some(wave => wave.status === 'exhausted') };
+}
+
+export async function refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day, providerLookup,
+  runProvider, modelConcurrency = 1, progress = discoveryWaveProgress(journal) }) {
+  const reader = new CanonicalEvidenceReader(specBaseDir);
+  const { completed, waitingWave } = progress;
+  const waveNumber = completed.length;
   cursor.stepId = 'DiscoveryWavePlanner';
   cursor.waveId = waitingWave?.wave_id ?? journal.batchId + ':wave:' + (waveNumber + 1);
-  const directions = Object.fromEntries([1, 2, 3, 4, 5].map(direction => [direction, 'not_scheduled']));
+  const receipts = new Map([1, 2, 3, 4, 5].map(direction => [direction, new Set()]));
+  const directions = Object.fromEntries([...receipts.keys()].map(direction => [direction, 'not_scheduled']));
   const outcomes = { directions, gate0_skipped: [] };
   let plans = JSON.parse(waitingWave?.planned_queries_json ?? '[]');
   let plannerAttempt = waitingWave?.planner_attempt_id ?? null;
@@ -741,7 +1150,7 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
     });
     let handoff = manifest.waves?.[waveNumber];
     if (handoff != null) handoff = readHandoff(handoff, specBaseDir, cursor.stepId);
-    const header = await artifacts.observe({
+    const { facts: header } = await artifacts.observe({
       step: 'wave_sources', supplied: handoff,
       // A mixed source collector can visit the signed-in tab before it returns its list of channels.
       provider: providers.wave?.provider ?? '1688_browser',
@@ -763,29 +1172,43 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
       },
     });
     if (handoff?.wave_id && handoff.wave_id !== header.wave_id) throw new Error('A resumed wave cannot use a different wave ID.');
+    if (header.source_access) outcomes.source_access = header.source_access;
     const sourceDigest = sha256Hex(canonicalJson(header.sources));
-    if (waves.some(row => row.status === 'complete' && JSON.parse(row.channel_outcomes_json).filtered_sources_sha256 === sourceDigest)) {
+    if (completed.some(row => row.status === 'complete' && JSON.parse(row.channel_outcomes_json).filtered_sources_sha256 === sourceDigest)) {
       delete outcomes.next_action;
       Object.assign(outcomes, { wave_filtered_empty: true, filtered_sources_sha256: sourceDigest });
       journal.saveWave(cursor.waveId, header.sources_exhausted ? 'exhausted' : 'complete', { outcomes });
-      if (header.sources_exhausted) return { exhausted: true, queued: 0 };
+      if (header.sources_exhausted) return { exhausted: true, queued: 0, new_items: 0 };
       return { waitingForSources: Object.assign(new Error('本批已过滤这组来源，等待新的发现原件。'), { code: 'PENDING_EVIDENCE' }) };
     }
-    const radar = store.reservoir.discoveryContext();
-    const input = { wave_id: cursor.waveId, sources: header.sources, ...radar };
-    const planner = await artifacts.observe({
+    let radar;
+    // Rehydrate price and description together. Already verified plans never re-enter this path.
+    let plannerSources;
+    const plannerInput = () => {
+      plannerSources ??= header.sources.map(source => {
+        if (source.channel_id !== 'etsy') return source;
+        const { row, data } = sourceArtifact(store, source.receipt_ref, header.bindings, reader);
+        return verifiedEtsySource(source, observedRows(source, data, row, source.channel_id));
+      });
+      radar ??= store.reservoir.discoveryContext();
+      return { wave_id: cursor.waveId, ...radar, sources: plannerSources };
+    };
+    const { facts: planner } = await artifacts.observe({
       step: 'DiscoveryWavePlanner', supplied: handoff?.planner_receipt,
       priorAttemptId: plannerAttempt,
-      execute: providers.plan && (context => providers.plan(input, context)),
+      execute: providers.plan && (context => providers.plan(plannerInput(), context)),
       verify(packet) {
         const line = readSelectionWorkflowLine(packet, 'discovery-wave-planner',
           { baseDir: specBaseDir, waveId: cursor.waveId, receiptLedger: store });
-        const historicalSources = input.sources.map(({ observation, ...source }) => source);
-        if (!line || ![input.sources, historicalSources].some(sources => canonicalJson(line.input.sources) === canonicalJson(sources))) {
+        const { sources } = plannerInput();
+        const variants = [sources, historicalPlannerSources(sources),
+          historicalPlannerSources(sources, { omitObservations: true }),
+          historicalPlannerSources(sources, { omitObservations: true, omitListingIds: false })];
+        if (!line || !variants.some(rows => canonicalJson(line.input.sources) === canonicalJson(rows))) {
           throw new Error('The planner receipt does not cover this wave and its verified sources.');
         }
         const signature = plan => canonicalJson([plan.receipt_ref, plan.channel_id, normalizeQueryKey(plan.query)]);
-        const previous = new Set(waves.filter(w => w.wave_id !== cursor.waveId && ['complete','exhausted'].includes(w.status))
+        const previous = new Set(completed.filter(w => w.wave_id !== cursor.waveId)
           .flatMap(w => JSON.parse(w.planned_queries_json).map(signature)));
         if (line.result.plans.length && line.result.plans.every(plan => previous.has(signature(plan)))) {
           throw Object.assign(new Error('本批已核实这些来源与查询，等待新的购买词或新来源原件。'), { code: 'PENDING_EVIDENCE' });
@@ -799,6 +1222,7 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
         else mark('seal_wave');
       },
     });
+    if (plannerSources) header.sources = plannerSources;
     plans = planner.plans;
     plannerAttempt = planner.attempt_id;
     const observedLeads = [], seen = new Map();
@@ -806,12 +1230,21 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
     let exhaustive = !plans.length || plansBySource.size === header.sources.length;
     if (!plans.length) Object.assign(outcomes, { wave_filtered_empty: true, filtered_sources_sha256: sourceDigest });
     cursor.stepId = 'channel_intake';
-    for (const [index, plan] of plans.entries()) {
-      activeDirection = plan.direction;
+    // A native storefront reads the verified, paginated catalog once. Keep the planner's
+    // full proposal, separate search receipts and already dispatched legacy inputs intact.
+    const intake = providers.nativeCatalogs && !handoff?.channel_results?.length ? plans.filter(plan =>
+      !isStorefrontChannel(plan.channel_id) || plansBySource.get(plan.source_id)[0] === plan ||
+      artifacts.read('channel_intake', plan.plan_key ?? plan.source_id)) : plans;
+    for (const [index, plan] of intake.entries()) {
+      activeDirection = resolveChannelMeta(plan.channel_id).direction;
       const markDirection = channel => {
-        if (directions[plan.direction] !== 'has_leads') directions[plan.direction] = channel.leads.length ? 'has_leads' : 'checked_zero';
+        if (directions[activeDirection] !== 'has_leads') directions[activeDirection] = 'checked_zero';
+        for (const lead of channel.leads) {
+          const direction = resolveChannelMeta(lead.source_channel).direction;
+          if (direction) directions[direction] = 'has_leads';
+        }
       };
-      const channel = await artifacts.observe({
+      const { facts: channel, receipt } = await artifacts.observe({
         step: cursor.stepId, subject: plan.plan_key ?? plan.source_id, provider: plan.provider,
         supplied: handoff?.channel_results?.find(result => result.source_id === plan.source_id &&
           (!plan.plan_key || result.plan_key === plan.plan_key || (result.query && normalizeQueryKey(result.query) === normalizeQueryKey(plan.query)) ||
@@ -822,16 +1255,17 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
         verify: result => verifiedChannel(store, plan, result, header, reader, day),
         publish(facts) {
           markDirection(facts);
-          const next = plans[index + 1];
+          const next = intake[index + 1];
           if (next) mark(cursor.stepId, next.plan_key ?? next.source_id);
           else mark(facts.leads.length || observedLeads.length ? 'Stage1Decisions' : 'seal_wave');
         },
       });
+      receipts.get(activeDirection).add(receipt?.attempt_id);
       markDirection(channel);
       exhaustive &&= channel.pagination_complete;
       for (const lead of channel.leads) {
         const hit = { source_id: plan.source_id, source_channel: lead.source_channel, source_attempt_id: lead.source_attempt_id,
-          receipt_ref: plan.receipt_ref, query: plan.query };
+          receipt_ref: plan.receipt_ref, query: channel.catalog ? null : plan.query };
         const first = seen.get(lead.lead_id);
         if (!first) {
           seen.set(lead.lead_id, { lead, hit });
@@ -856,7 +1290,7 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
     if (observedLeads.length) {
       cursor.stepId = 'Stage1Decisions';
       const candidates = observedLeads.map(lead => ({ ...lead, candidate_id: lead.lead_id }));
-      const triage = await artifacts.observe({
+      const { facts: triage } = await artifacts.observe({
         step: cursor.stepId, supplied: handoff?.gate0_receipt,
         execute: providers.gate0 && (context => providers.gate0(candidates, context)),
         verify(packet) {
@@ -884,18 +1318,19 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
           });
         }
         for (const lead of leads) sourceRows.set(lead.lead_id, corroboratingSources(lead, header));
-        vectors = await semanticObservations(store, [...leads, ...[...sourceRows.values()].flat()], providers.embed);
-        const curatorInput = { wave_id: cursor.waveId, leads, existing_reservoir_catalog: radar.existing_reservoir_catalog };
-        items = await artifacts.observe({
-          step: cursor.stepId, supplied: handoff?.curator_receipt,
-          execute: providers.curate && (context => providers.curate(curatorInput, context)),
-          verify: packet => verifiedCurator(store, packet, curatorInput, specBaseDir),
-          publish: () => mark('seal_wave'),
-        });
+        const snapshot = artifacts.read('curator_input')?.input;
+        // A resumed wave already owns its original catalog and neighbours. Keep
+        // the vectors for the final writes and any unfinished chunk comparisons.
+        const catalog = snapshot ?? radar ?? store.reservoir.discoveryContext();
+        vectors = await semanticObservations(store, [...leads, ...[...sourceRows.values()].flat()], providers.embed, modelConcurrency, snapshot ? [] : leads);
+        const curatorInput = { wave_id: cursor.waveId, leads, existing_reservoir_catalog: catalog.existing_reservoir_catalog };
+        items = await curateWave(artifacts, curatorInput, handoff?.curator_receipt ?? handoff?.curator_receipts, providers, vectors, snapshot);
+        mark('seal_wave');
       }
     }
     const exhausted = header.sources_exhausted && exhaustive;
-    store.runInTransaction(() => {
+    const allowed = items.filter(item => item.gate0_disposition === 'allowed');
+    const newItems = store.runInTransaction(() => {
       journal.assertOwner();
       const byId = new Map(items.map(item => [item.lead_id, item]));
       const lookupLead = new Map();
@@ -928,8 +1363,8 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
         if (ruling && !accepted) outcomes.gate0_skipped.push({ lead_id: id, label: lead.title,
           disposition: ruling.gate0_disposition, reason: ruling.gate0_reason || lead.disposition_reason });
       }
-      for (const item of items) {
-        if (item.gate0_disposition !== 'allowed') continue;
+      const intake = intakeCounts(store.db, header.sources, plans, receipts, leads, allowed);
+      for (const item of allowed) {
         // A source can suggest a form. The investigation binds the saleable specification.
         const { form_id, target_spec_version, ...lead } = item;
         const reservoir = store.reservoir.upsertReservoirItem({ ...lead, lead_id: lookupLead.get(item.lead_id),
@@ -939,12 +1374,16 @@ export async function refillReservoir({ store, manifest, providers, journal, cur
           .run(vector, EMBEDDING_MODEL, reservoir.reservoir_id);
       }
       delete outcomes.next_action;
-      journal.saveWave(cursor.waveId, exhausted ? 'exhausted' : 'complete', { plans, outcomes, plannerAttempt });
+      journal.saveWave(cursor.waveId, exhausted ? 'exhausted' : 'complete', {
+        plans, outcomes: { ...outcomes, intake_counts: intake.counts }, plannerAttempt,
+      });
+      return intake.newItems;
     });
-    return { exhausted, queued: items.filter(item => item.gate0_disposition === 'allowed').length };
+    return { exhausted, queued: allowed.length, new_items: newItems };
   } catch (error) {
     store.runInTransaction(() => {
       if (!journal.isOwner()) return;
+      if (error.sourceAccess) outcomes.source_access = error.sourceAccess;
       if (activeDirection) directions[activeDirection] = 'paused_error';
       journal.saveWave(cursor.waveId, 'paused_error', { plans, outcomes, plannerAttempt });
     });

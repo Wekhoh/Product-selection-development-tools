@@ -1,4 +1,11 @@
+import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { selectionPackagingRescue } from './selection-packaging.mjs';
+
+// The upper endpoint controls admission. The lower endpoint still controls the second supplier check.
+export function meetsMarginFloor(range) {
+  return Number.isFinite(range?.[0]) && Number.isFinite(range?.[1]) &&
+    range[1] >= BUSINESS_THRESHOLDS.pre_ad_margin_floor;
+}
 
 const waitReasons = {
   next_complete_factory: 'wait_second_factory', sp_api_finalist: 'wait_sp_api',
@@ -17,46 +24,15 @@ export function selectionWaitReason(action, candidate) {
   return null;
 }
 
-// A batch can score evidence already in hand without invoking any Step 5 executor.
-export function crossingObjectiveInputs(item, form, gate, profile) {
-  const supplied = item.research_out ?? (item.scored_batch ? { batch: item.scored_batch } : null);
-  if (supplied?.batch) return supplied;
-  const observed = [gate.early_screen].flat();
-  const scenarios = observed.map((screen, index) => {
-    const summary = gate.evaluated_scenarios[index];
-    const ledger = screen.cost_ledger;
-    return {
-      id: summary.id,
-      quote_id: summary.quote_id,
-      declared_scenario_id: summary.declared_scenario_id,
-      saleable_unit: ledger.saleable_unit,
-      coherent: true,
-      assumptions: ledger.assumptions,
-      cost_ledger: { ...ledger, id: summary.id },
-    };
-  });
-  return {
-    batch: {
-      schema_version: 1,
-      profile_revision: profile.revision,
-      candidates: [{
-        ...item.objective_candidate,
-        id: form.form_id, label: form.label, form: form.buyer_task,
-        economics: { saleable_unit: scenarios[0].saleable_unit, scenarios },
-      }],
-    },
-  };
-}
-
 export function factoryMarginScreen(screening, candidate) {
   if (candidate.selection_checks?.needs_another_before_cost_kill !== true ||
       !['fail', 'crossing_pass'].includes(screening.status)) return screening;
   const checkedCount = candidate.selection_checks?.checked_factories;
   const reason = checkedCount === 0
-    ? '尚未核出独立源头厂有效齐套报价，继续核查源头厂。'
+    ? '尚未核出独立供应商有效齐套报价，继续核查供应商。'
     : (Number.isSafeInteger(checkedCount) && checkedCount >= 2
-      ? `已查 ${checkedCount} 家独立源头厂毛利未稳过 30%，继续补查下一家独立源头厂。`
-      : '首家源头厂毛利未稳过 30%，继续查第二家独立源头厂。');
+      ? `已查 ${checkedCount} 家独立供应商毛利未稳过 30%，继续补查下一家独立供应商。`
+      : '首家供应商毛利未稳过 30%，继续查第二家独立供应商。');
   return { ...screening, status: 'pending', second_factory_quote_needed: true, reason };
 }
 
@@ -83,9 +59,9 @@ export function applySelectionHold(score, candidate) {
   const period = baseScore.operating_periods?.find(p => p.id === baseScore.qualification?.primary_period_id) ?? baseScore;
   const needFactory = period.screening?.conditions?.some(c => c.second_factory_quote_needed === true);
   const calibrate = candidate.selection_checks?.finalist_calibrated === false &&
-    period.screening?.conditions?.some(condition => condition.id === 'margin' && condition.status === 'pass');
+    period.screening?.conditions?.some(condition => condition.id === 'margin' && ['pass', 'crossing_pass'].includes(condition.status));
   const hold = needFactory || calibrate ? 'pending_evidence' : candidate.selection_hold;
-  if (!['crossing_30pct_interval', 'pending_evidence'].includes(hold) || ['excluded', 'deferred'].includes(baseScore.queue)) {
+  if (hold !== 'pending_evidence' || ['excluded', 'deferred'].includes(baseScore.queue)) {
     return baseScore;
   }
   const low = candidate.selection_checks?.uncovered_band_low_usd;

@@ -4,10 +4,11 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { openSelectionStore } from '../src/store.mjs';
+import { with1688BrowserGuards } from '../src/selection-foreground.mjs';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { assembleAndCommitLiveBatch, normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
 import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } from './helpers/selection-evidence.mjs';
-import { factorySearchState, soleComparableFactory } from '../src/sourcing-factories.mjs';
+import { factoryOfferChoices, factorySearchState, soleComparableFactory } from '../src/sourcing-factories.mjs';
 import { next1688SearchAction, prepare1688BrowserAction } from '../src/sourcing-browser.mjs';
 import { readOfferRankReceipt } from '../src/adapters/task-receipt.mjs';
 import { build1688VisionInspectRequest } from '../src/openai/workflow-tasks.mjs';
@@ -19,7 +20,7 @@ import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
 import { renderReport } from '../src/report.mjs';
 import { calculateProfitHealthcheck2027 } from '../src/fba-calculator.mjs';
-import { calculateEconomics, evaluateEarlyScreen } from '../src/economics.mjs';
+import { calculateEconomics } from '../src/economics.mjs';
 import {
   computeHeadhaulWithA4Rules,
   computeOrderPlan,
@@ -29,7 +30,7 @@ import {
   resolveVerifiedFactoryKey,
   solveMinPriceForMargin2027,
 } from '../src/fba-calculator.mjs';
-import { ingestTrialSpecification } from '../src/raw-ingest.mjs';
+import { buildPairedSeasonalOperatingPeriods, ingestTrialSpecification } from '../src/raw-ingest.mjs';
 import {
   buildStage1DecisionsRequests,
   parseStage1DecisionsResponses,
@@ -49,6 +50,7 @@ import {
   TINY_PNG_DATA_URI,
   loadR59Profile,
   loadSyntheticBatch,
+  makeSpApiCatalogItem,
   runCliMem,
   withTempDir,
   withTempDirAsync,
@@ -58,6 +60,60 @@ import { makeSingleSkuCheckout, makeStandardGate1AScenario } from './helpers/che
 const CLI_PATH = join(REPO_ROOT, 'src', 'phase2-cli.mjs');
 const r59Profile = loadR59Profile();
 const synthBatch = loadSyntheticBatch();
+
+test('a checkout pause retains the selected SKU and a dispatched challenge never counts as a local rejection', async t => {
+  const pause = { status: 'CAPTCHA_PAUSED', paused_sku_hint: 'sku-2' };
+  const context = { provider: '1688_browser' };
+  const provider = { agentBrowserSession: 'selection', callTool: async tool => tool.endsWith('tab_list')
+    ? { tabs: [{ url: 'https://www.1688.com/', id: 't1', active: true, logged_in: true }] }
+    : { pause } };
+  const run = adapter => with1688BrowserGuards(adapter).callTool('read_offer', {}, context);
+  await assert.rejects(run(provider), e => e.code === pause.status && e.paused_sku_hint === 'sku-2' && !e.not_dispatched);
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  await assert.rejects(store.executeGuardedRequest({ ...context, account_scope: 'offline', marketplace: 'US',
+    tool_name: 'inspect_factory_offer', observation_cutoff_date: '2026-12-03', params: {} },
+  () => run(provider)), { code: pause.status });
+  const attempt = store.db.prepare('SELECT status, reconciliation_note FROM api_request_ledger').get();
+  assert.equal(attempt.status, 'failed');
+  assert.match(attempt.reconciliation_note, /1688.*CAPTCHA_PAUSED/);
+  await assert.rejects(run({ ...provider, callTool: async () => ({ pause }) }),
+    e => e.code === pause.status && e.not_dispatched === true);
+});
+
+test('a retained search and two supplier tabs dispatch only on the current product and offer', async () => {
+  const scope = { form_id: 'locator', spec_version: 1, spec_sha256: 'v1', offer_id: '102' };
+  const binding = { ...scope, tabId: 't3', targetId: 'second' };
+  const tabs = [
+    { tabId: 't1', targetId: 'search', url: 'https://air.1688.com/kapp/1688-search/pc-image-search/' },
+    { tabId: 't2', targetId: 'first', url: 'https://detail.1688.com/offer/101.html' },
+    { tabId: 't3', targetId: 'second', url: 'https://detail.1688.com/offer/102.html', active: true, logged_in: true },
+  ];
+  let dispatched = 0;
+  const read = task_tab => with1688BrowserGuards({
+    agentBrowserSession: 'attached',
+    async callTool(tool, params, context) {
+      if (tool === 'agent_browser_tab_list') return { tabs, task_tab };
+      dispatched++;
+      return { page: context.page_id };
+    },
+  }).callTool('inspect_factory_offer', { target_spec: { form_id: 'locator', spec_version: 1, spec_sha256: 'v1' }, offer_id: '102' },
+    { provider: '1688_browser' });
+  assert.deepEqual(await read(binding), { page: 't3' });
+  for (const wrong of [null, { ...binding, targetId: 'first' }, { ...binding, form_id: 'handle' },
+    { ...binding, spec_version: 2 }, { ...binding, offer_id: '101' }]) {
+    await assert.rejects(read(wrong), { code: 'PENDING_EVIDENCE', not_dispatched: true });
+  }
+  // Live detail pages still show the destination, SKU quantities and freight when signed out.
+  tabs[2].snapshot = '- StaticText "登录"\n- StaticText "广东深圳"\n- spinbutton "0": 100';
+  await assert.rejects(read(binding), { code: 'LOGIN_EXPIRED_PAUSED', not_dispatched: true });
+  delete tabs[2].snapshot;
+  tabs[2].url = tabs[1].url;
+  await assert.rejects(read(binding), { code: 'PENDING_EVIDENCE', not_dispatched: true });
+  tabs[1].pause = { status: 'CAPTCHA_PAUSED' };
+  await assert.rejects(read(binding), { code: 'CAPTCHA_PAUSED', not_dispatched: true });
+  assert.equal(dispatched, 1);
+});
 
 test('the signed-in 1688 tab accepts native image sourcing and checkout captures only for the bound variant and page', async () => {
   const { prepare1688BrowserAction } = await import('../src/sourcing-browser.mjs');
@@ -206,7 +262,7 @@ const syntheticKitQuote = {
   redacted_screenshot_path: SYNTHETIC_QUOTE_IMAGE,
   observed_at: '2026-11-28', raw_readback_ref: 'synthetic-readback',
   pkg: { length_cm: 12, width_cm: 10, height_cm: 8, unit_weight_kg: 1 },
-  ui_readback: DEFAULT_R59_UI_READBACK, vision_inspection: { spec_match_verdict: 'match', component_gaps: [] },
+  ui_readback: DEFAULT_R59_UI_READBACK, vision_inspection: { spec_match_verdict: 'match', material_defect_kind: 'none', sample_check_items: [], component_gaps: [] },
 };
 
 test('Live 1688 quotes count complete sets only with page and kit evidence', () => {
@@ -342,66 +398,74 @@ for (const [skuLabel, perSet, measuredQty, measuredPrice, archivedRow] of [
   });
 }
 
-test('a repeated offer counts as one checked factory under different supplier names', () => {
-  const form = { form_id: 'repeated-offer', spec_version: 1, spec_sha256: 'b'.repeat(64) };
-  const checked = { ...form, ui_readback_verified: true, actual_complete_sets: 100,
-    goods_first_order_promotion: 0, quote_status: 'verified', sku_lines_json: JSON.stringify([{ offer_id: 'same-offer' }]) };
-  const quotes = [{ ...checked, factory_id: 'first-name' }, { ...checked, factory_id: 'second-name' }];
-  assert.equal(factorySearchState(quotes, form).checked_factory_quotes_count, 1);
-  assert.equal(factorySearchState(quotes, form).needs_another_before_cost_kill, true);
-  quotes.push({ ...checked, factory_id: 'independent', sku_lines_json: JSON.stringify([{ offer_id: 'another-offer' }]) });
-  quotes.push({ ...checked, factory_id: 'first-name', sku_lines_json: JSON.stringify([{ offer_id: 'second-listing' }]) });
-  assert.equal(factorySearchState(quotes.toReversed(), form).checked_factory_quotes_count, 2);
-});
-
-test('verified 1688 factory counts keep different legal identities separate even with identical photos', () => {
-  const form = { form_id: 'distinct-factories', spec_version: 1, spec_sha256: 'a'.repeat(64) };
+test('count checked suppliers from legal and listing identity, independent of quote order, photo and seller role', () => {
+  const form = { form_id: 'checked-suppliers', spec_version: 1, spec_sha256: 'a'.repeat(64) };
   const checked = { ...form, ui_readback_verified: true, actual_complete_sets: 100, goods_first_order_promotion: 0,
-    quote_status: 'verified', redacted_webp_sha256: 'b'.repeat(64), visual_mold_or_photo_cluster_id: 'mold-a',
-    code_image_cluster_id: 'same-image' };
+    quote_status: 'verified', redacted_webp_sha256: 'b'.repeat(64), visual_mold_or_photo_cluster_id: 'mold-a' };
   const quote = (offer_id, identity) => ({ ...checked, ...identity, sku_lines: [{ offer_id }] });
+  const stored = (offer_id, factory_id) => ({ ...checked, factory_id, sku_lines_json: JSON.stringify([{ offer_id }]) });
+
+  function* orders(rows) {
+    if (!rows.length) yield [];
+    for (const [i, row] of rows.entries()) {
+      for (const rest of orders(rows.toSpliced(i, 1))) yield [row, ...rest];
+    }
+  }
+  function check(rows, expectedCount) {
+    for (const quotes of orders(rows)) {
+      const state = factorySearchState(quotes, form);
+      assert.equal(state.checked_factory_quotes_count, expectedCount);
+      assert.equal(state.checked_independent_factories_count, expectedCount);
+      assert.equal(state.total_verified_quote_rows, rows.length);
+      assert.equal(state.needs_another_before_cost_kill, expectedCount < 2);
+    }
+  }
+
+  const aliases = [stored('same-offer', 'first-name'), stored('same-offer', 'second-name')];
+  check(aliases, 1);
+  // A single listing or a mix of identifiers already attributed to other
+  // suppliers cannot justify ending the search. Still retain every quote.
+  const x = { company_name: 'X', seller_member_id: 'M1' };
+  const y = { company_name: 'Y', seller_member_id: 'M2' };
+  check([quote('same', x), quote('same', { ...x, company_name: 'X Trading' })], 1);
+  const known = [quote('x', { ...x, credit_code: 'cx' }), quote('y', { ...y, credit_code: 'cy' })];
+  const disputed = { company_name: x.company_name, seller_member_id: y.seller_member_id };
+  check([...known, quote('other', disputed)], 2);
+  check([...known, quote('other', { ...disputed, credit_code: 'cz' })], 3);
+  check([...aliases, stored('another-offer', 'independent'), stored('second-listing', 'first-name')], 2);
+
   for (const field of ['supplier_id', 'company_name', 'credit_code']) {
     const a = quote('one', { [field]: 'alpha', seller_member_id: 'shared-label' });
     const b = quote('two', { [field]: 'beta', seller_member_id: 'shared-label', cloned_from_prior_cluster_id: 'mold-a',
       supplier_role_signal: 'probable_reseller_clone' });
     const alphaAlias = quote('three', { [field]: 'alpha' });
-    for (const quotes of [[a, b, alphaAlias], [alphaAlias, b, a]]) {
-      const state = factorySearchState(quotes, form);
-      assert.equal(state.checked_independent_factories_count, 2, field);
-      assert.equal(state.total_verified_quote_rows, 3);
-      assert.equal(state.needs_another_before_cost_kill, false);
-    }
+    check([a, b, alphaAlias].map(row => ({ ...row, code_image_cluster_id: 'same-image' })), 2);
   }
-  assert.equal(factorySearchState([
-    quote('supplier', { supplier_id: 'same-string' }), quote('credit', { credit_code: 'same-string' }),
-  ], form).checked_independent_factories_count, 2);
-});
+  check([quote('supplier', { supplier_id: 'same-string' }), quote('credit', { credit_code: 'same-string' })], 2);
 
-test('1688 checks different shops under the same registered credit code as one factory', () => {
-  const form = { form_id: 'same-registered-company', spec_version: 1, spec_sha256: 'a'.repeat(64) };
-  const verified = { ...form, ui_readback_verified: true, actual_complete_sets: 100, goods_first_order_promotion: 0,
-    quote_status: 'verified', redacted_webp_sha256: 'b'.repeat(64), visual_mold_or_photo_cluster_id: 'mold-a' };
-  const quote = (offer_id, identity) => ({ ...verified, ...identity, sku_lines: [{ offer_id }] });
   const firstShop = quote('first-offer', { factory_id: 'first-shop', supplier_id: 'first-supplier', seller_member_id: 'first-seller',
     company_name: 'Synthetic Registered Factory', shop_url: 'https://firstshop.1688.com/', credit_code: 'synthetic-credit-a' });
   const secondShop = quote('second-offer', { factory_id: 'second-shop', supplier_id: 'second-supplier', seller_member_id: 'second-seller',
     company_name: 'Synthetic Registered Factory', shop_url: 'https://secondshop.1688.com/', credit_code: 'SYNTHETIC-CREDIT-A' });
   const shopAlias = quote('alias-offer', { seller_member_id: secondShop.seller_member_id });
-  for (const quotes of [[firstShop, secondShop], [secondShop, firstShop], [firstShop, secondShop, shopAlias]]) {
-    const state = factorySearchState(quotes, form);
-    assert.equal(state.checked_independent_factories_count, 1);
-    assert.equal(state.needs_another_before_cost_kill, true);
-  }
-
+  check([firstShop, secondShop], 1);
+  check([firstShop, secondShop, shopAlias], 1);
   const otherCompany = quote('other-offer', { ...firstShop, credit_code: 'synthetic-credit-b' });
   const bridge = quote('bridge-offer', { factory_id: firstShop.factory_id, company_name: firstShop.company_name });
-  for (const quotes of [[firstShop, secondShop, bridge, otherCompany], [bridge, otherCompany, secondShop, firstShop]]) {
-    const state = factorySearchState(quotes, form);
-    assert.equal(state.checked_independent_factories_count, 2);
-    assert.equal(state.needs_another_before_cost_kill, false);
-  }
+  check([firstShop, secondShop, bridge, otherCompany], 2);
+  check([
+    quote('a', { credit_code: 'same', company_name: 'X', seller_member_id: 'M1' }),
+    quote('b', { company_name: 'X', seller_member_id: 'M2' }),
+    quote('c', { credit_code: 'same', company_name: 'Y', seller_member_id: 'M2' }),
+  ], 1);
+  // The shared member links two shops, but does not establish a third supplier.
+  check([
+    quote('a', { shop_url: 'https://a.1688.com', company_name: 'X' }),
+    quote('b', { shop_url: 'https://a.1688.com', seller_member_id: 'M', supplier_id: 'S1' }),
+    quote('c', { shop_url: 'https://b.1688.com', seller_member_id: 'M', company_name: 'Y' }),
+    quote('d', { shop_url: 'https://b.1688.com', supplier_id: 'S2' }),
+  ], 2);
 });
-
 function storeFactoryQuote(form, name, legalId) {
   return makeSingleSkuCheckout({
     form_id: form.form_id, spec_version: form.spec_version, quote_id: name,
@@ -473,11 +537,9 @@ for (const [total, expectedUsd] of [[399.99, 0.4999875], [0, 0]]) {
       const rawRow = store.db.prepare('SELECT goods_cny_total FROM sourcing_quotes_1688 WHERE quote_id = ?').get(saved.quote_id);
       assert.equal(rawRow.goods_cny_total, 400);
 
-      const screened = evaluateEarlyScreen({ ...scenario, saleable_unit: 'one kit', order_units: saved.actual_sets,
-        first_order_promotion: false, bare_goods_screening: true, sku_lines: skuLines,
-        regular_goods_cny_total: saved.regular_goods_cny_total });
-      assert.equal(screened.metrics.procurement_usd, expectedUsd);
-      assert.equal(screened.ledger.lines.find(line => line.id === 'procurement').amount_usd, expectedUsd);
+      const screened = calculateProfitHealthcheck2027({ ...scenario, bare_goods_quote: saved });
+      assert.equal(screened.cost_basis, 'bare_goods_1688');
+      assert.equal(screened.forward_breakeven_30pct.bare_goods_usd, expectedUsd);
       const floorPrice = solveMinPriceForMargin2027({ ...scenario, bare_goods_quote: saved });
       assert.equal(floorPrice.status, 'verified');
       assert.equal(floorPrice.bare_goods_usd, expectedUsd);
@@ -636,6 +698,10 @@ test('SQLite keeps a zero-set pending or rejected receipt separate from its 100-
     assert.throws(() => store.recordSourcingQuote1688({
       ...verified, quote_id: 'invalid', actual_complete_sets: 0,
     }), /actual_complete_sets/);
+    const noProof = store.recordSourcingQuote1688({ ...verified, quote_id: 'missing-both', ui_readback: null,
+      vision_inspection: null, vision_receipt_sha256: null, require_ui_readback: false });
+    assert.equal(noProof.quote.quote_status, 'pending');
+    assert.equal(noProof.quote.actual_complete_sets, 0);
     const noCount = { ...verified, quote_id: 'pending-implicit', quote_status: 'pending' };
     delete noCount.actual_complete_sets;
     assert.equal(store.recordSourcingQuote1688(noCount).quote.actual_complete_sets, 0);
@@ -804,10 +870,23 @@ function makeSourceFactoryRankAnswers(offerId, {
   return [
     { id: ids.completeKitPredicateId, type: 'predicate', probability, value: completeKitLikely },
     { id: ids.rankChoiceId, type: 'choice', value: rankTier },
-    { id: ids.supplierRoleChoiceId, type: 'choice', value: 'source_factory' },
     { id: ids.moldClusterChoiceId, type: 'choice', value: moldCluster },
   ];
 }
+
+test('supplier role and MOQ never outrank matching kit price, including archived role answers', () => {
+  const offers = [
+    { offer_id: 'reseller', supplier_id: 'party1', price_cny: 25, moq: 500 },
+    { offer_id: 'maker', supplier_id: 'party2', price_cny: 30, moq: 100 },
+  ];
+  const answers = offers.flatMap(o => [
+    ...makeSourceFactoryRankAnswers(o.offer_id, { probability: 0.9 }),
+    { id: get1688OfferRankDecisionQuestionIds(o.offer_id).supplierRoleChoiceId,
+      type: 'choice', value: o.offer_id === 'maker' ? 'source_factory' : 'probable_reseller_clone' },
+  ]);
+  const result = parse1688SearchRankingDecisionsResponses(offers, [{ answers }]);
+  assert.equal(result.shortlist_to_open[0].offer_id, 'reseller');
+});
 
 test('1688 ranks separate legal factories with shared molds and keeps a real shop alias as a backup', () => {
   const shop = 'https://shop123.1688.com/page/offerlist.htm';
@@ -826,11 +905,26 @@ test('1688 ranks separate legal factories with shared molds and keeps a real sho
   assert.deepEqual(ranked.cluster_backup_offers.map(offer => [offer.offer_id, offer.action, offer.backup_for_offer_id]), [
     ['alpha-alias', 'cluster_backup_hold', 'alpha'],
   ]);
+  const form = { form_id: 'rack', spec_version: 2, spec_sha256: 'current' };
+  const choices = (quotes, target_scope = form) => factoryOfferChoices({ ...ranked, target_scope }, form, quotes)
+    .map(offer => offer.offer_id);
+  const failed = { ...offers[0], vision_receipt: { result: { output: { spec_match_verdict: 'mismatch' } } } };
+  assert.deepEqual(choices([]), ['alpha', 'beta']);
+  assert.deepEqual(choices([failed]), ['alpha-alias', 'beta']);
+  assert.deepEqual(choices([failed, offers[2]]), ['beta']);
+  assert.deepEqual(choices([{ ...offers[0], quote_status: 'verified' }]), ['beta']);
+  const onlyFirst = { shortlist_to_open: [offers[0]] };
+  assert.deepEqual(factoryOfferChoices(onlyFirst, { ...form, spec_version: 1 }, []), [offers[0]]);
+  assert.deepEqual(choices([], null), []);
+  assert.deepEqual(choices([], { ...form, spec_version: 1 }), []);
+  // The ranked list can include a same-shop link outside the shortlist.
+  const alternate = { ...offers[0], offer_id: 'other-sku', action: 'eligible_to_open' };
+  assert.deepEqual(factoryOfferChoices({ ...onlyFirst, target_scope: form, ranked_offers: [alternate] }, form, [failed]), [alternate]);
 });
 
 function makeOfferRankRefusals(offerId) {
   const ids = get1688OfferRankDecisionQuestionIds(offerId);
-  return [ids.completeKitPredicateId, ids.rankChoiceId, ids.supplierRoleChoiceId, ids.moldClusterChoiceId]
+  return [ids.completeKitPredicateId, ids.rankChoiceId, ids.moldClusterChoiceId]
     .map(id => ({ id, type: 'refusal' }));
 }
 
@@ -871,7 +965,8 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
   assert.equal(reqs[0].model, 'gpt-6-luna');
   assert.equal('reasoning' in reqs[0], false);
   assert.equal('reasoning_effort' in reqs[0], false);
-  assert.equal(reqs[0].questions.length, 120);
+  assert.equal(reqs[0].questions.length, 90);
+  assert.equal(reqs[0].questions.some(q => q.id.includes('supplier_role')), false);
   assert.equal(reqs[0].questions.some(q => /gate0_prohibited|exclude_product|reject_candidate/i.test(q.id)), false);
 
   assert.throws(
@@ -896,8 +991,8 @@ test('Issue #28 (1688 Luna offer-ranking contract + Terra detail HD handoff): ra
     offers: offers45, targetSpec, contactSheetDataUrls: [TINY_PNG_DATA_URI, TINY_PNG_DATA_URI],
   });
   assert.equal(multiReqs.length, 2);
-  assert.equal(multiReqs[0].questions.length, 160);
-  assert.equal(multiReqs[1].questions.length, 20);
+  assert.equal(multiReqs[0].questions.length, 120);
+  assert.equal(multiReqs[1].questions.length, 15);
 
   const priorityProbabilities = [0.90, 0.95, 0.88, 0.82, 0.78];
   const demoteTiers = ['demote_bare_part_or_incomplete', 'demote_wrong_spec_or_material', 'demote_trading_or_low_fit'];
@@ -1031,7 +1126,6 @@ test('Issue #28 Astra review regressions (1688 & Luna): low-prob needs_review, p
   const sellerAnswers = sellerOffers.flatMap((o, idx) => {
     const q = get1688OfferRankDecisionQuestionIds(o.offer_id);
     const extra = [
-      { id: q.supplierRoleChoiceId, type: 'choice', value: 'source_factory' },
       { id: q.moldClusterChoiceId, type: 'choice', value: 'unique_mold' },
     ];
     if (idx === 0) {
@@ -1204,13 +1298,7 @@ test('Stage 3B independent audit hardening (1688 & Luna): patent-pending Luna cl
 
 });
 
-function buildMultiSkuCandidate({
-  id = 'cand-kit-synth',
-  skuLines,
-  samplePending = false,
-  seasonal = false,
-  topLevelFactoryId = undefined,
-}) {
+function buildMultiSkuCandidate({ id, skuLines, samplePending = false, seasonal = false }) {
   const cand = structuredClone(synthBatch.candidates[0]);
   cand.id = id;
   cand.label = `Synthetic Kit (${id})`;
@@ -1220,66 +1308,37 @@ function buildMultiSkuCandidate({
   sc.cost_ledger.id = sc.id;
   sc.cost_ledger.price_usd = 50.00;
   sc.cost_ledger.fx_cny_per_usd = 7.2;
-  if (topLevelFactoryId !== undefined) {
-    sc.factory_id = topLevelFactoryId;
-    sc.cost_ledger.factory_id = topLevelFactoryId;
-  }
   cand.screening.reference_price_usd.value = 50.00;
   cand.screening.reference_price_usd.supported_price_range = [45.00, 55.00];
 
-  const totalGoodsCny = skuLines.reduce((sum, l) => sum + l.ordered_qty * l.unit_price_cny, 0);
-  const procUsd = Number((totalGoodsCny / (100 * 7.2)).toFixed(10));
-  const procLine = sc.cost_ledger.lines.find(l => l.id === 'procurement');
-  procLine.amount_usd = procUsd;
-  procLine.order_units = 100;
-  procLine.first_order_promotion = false;
-  procLine.fx_cny_per_usd = 7.2;
-  procLine.sku_lines = structuredClone(skuLines);
+  const ledger = sc.cost_ledger;
+  const line = id => ledger.lines.find(row => row.id === id);
+  const totalGoodsCny = skuLines.reduce((sum, row) => sum + row.ordered_qty * row.unit_price_cny, 0);
+  Object.assign(line('procurement'), {
+    amount_usd: Number((totalGoodsCny / (100 * 7.2)).toFixed(10)), fx_cny_per_usd: 7.2, sku_lines: structuredClone(skuLines),
+  });
+  ledger.cost_basis = 'bare_goods_1688';
+  ledger.bare_goods_screening = true;
+  const domestic = line('domestic_freight');
+  Object.assign(domestic, { status: 'not_applicable', amount_usd: 0, bare_goods_screening: true });
+  delete domestic.order_units;
+  delete domestic.first_order_promotion;
 
-  sc.cost_ledger.cost_basis = 'bare_goods_1688';
-  sc.cost_ledger.bare_goods_screening = true;
-  const domLine = sc.cost_ledger.lines.find(l => l.id === 'domestic_freight');
-  domLine.status = 'not_applicable';
-  domLine.amount_usd = 0;
-  domLine.bare_goods_screening = true;
-  delete domLine.order_units;
-  delete domLine.first_order_promotion;
-
-  sc.cost_ledger.fee_context.sales = { from: '2027-02-01', through: '2027-10-14' };
-  sc.cost_ledger.fee_context.storage = { from: '2027-02-01', through: '2027-09-30' };
-  sc.cost_ledger.fee_context.inbound = { from: '2027-01-15', through: '2027-10-14' };
-  for (const l of sc.cost_ledger.lines) {
-    if (l.fee_basis) {
-      if (l.id === 'fulfillment' || l.id === 'referral' || l.id === 'returns_processing') {
-        l.fee_basis.effective_from = '2027-02-01';
-        l.fee_basis.effective_through = '2027-10-14';
-        if (l.id === 'fulfillment') l.fee_basis.price_band = '10_to_50';
-      } else if (l.id === 'storage') {
-        l.fee_basis.effective_from = '2027-02-01';
-        l.fee_basis.effective_through = '2027-09-30';
-        l.fee_basis.months = [1, 2, 3, 4, 5, 6, 7, 8, 9];
-      } else if (l.id === 'placement') {
-        l.fee_basis.effective_from = '2027-01-01';
-        l.fee_basis.effective_through = '2027-12-31';
-      }
-    }
+  Object.assign(ledger.fee_context, structuredClone(ISSUE23_WIN_2027));
+  for (const id of ['fulfillment', 'referral', 'returns_processing', 'storage']) {
+    const basis = line(id)?.fee_basis;
+    if (!basis) continue;
+    const { from, through } = id === 'storage' ? ledger.fee_context.storage : ledger.fee_context.sales;
+    Object.assign(basis, { effective_from: from, effective_through: through });
   }
-  const headLine = sc.cost_ledger.lines.find(l => l.id === 'headhaul');
-  headLine.amount_usd = 2.00;
-  headLine.components = ['ocean_freight', 'carrier_bond'];
-  delete headLine.cny_derivation;
-  const placeLine = sc.cost_ledger.lines.find(l => l.id === 'placement');
-  placeLine.amount_usd = 0;
-  placeLine.status = 'not_applicable';
-  placeLine.fee_basis = {
-    ...placeLine.fee_basis,
-    split_option: 'amazon_optimized',
-    steady_state_replenishment: true,
-    multi_destination_headhaul_verified: true,
-  };
-  sc.cost_ledger.steady_state_replenishment = true;
-  sc.cost_ledger.multi_destination_headhaul_verified = true;
-
+  line('fulfillment').fee_basis.price_band = '10_to_50';
+  line('storage').fee_basis.months = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+  Object.assign(line('headhaul'), { amount_usd: 2, components: ['ocean_freight', 'carrier_bond'] });
+  delete line('headhaul').cny_derivation;
+  const replenishment = { steady_state_replenishment: true, multi_destination_headhaul_verified: true };
+  Object.assign(ledger, replenishment);
+  Object.assign(line('placement'), { amount_usd: 0, status: 'not_applicable' });
+  Object.assign(line('placement').fee_basis, replenishment, { split_option: 'amazon_optimized' });
   delete sc.margin;
   delete sc.contribution_usd;
   cand.economics.expected_primary_scenarios = [{ id: sc.id, status: 'active' }];
@@ -1298,129 +1357,54 @@ function buildMultiSkuCandidate({
 
   if (seasonal) {
     cand.product_seasonality = 'seasonal';
-    const peakSc = structuredClone(sc);
-    peakSc.id = 'sc-kit-peak-unpub';
-    peakSc.cost_ledger.id = peakSc.id;
-    peakSc.cost_ledger.fee_context.sales = { from: '2027-10-15', through: '2028-01-14' };
-    peakSc.cost_ledger.fee_context.storage = { from: '2027-10-01', through: '2027-12-31' };
-    peakSc.cost_ledger.fee_context.inbound = { from: '2027-09-15', through: '2027-12-31' };
-    const pkgRef = peakSc.cost_ledger.fee_context.package_ref;
-    for (const l of peakSc.cost_ledger.lines) {
-      if (l.fee_basis && (l.id === 'referral' || l.id === 'returns_processing' || l.id === 'other_applicable')) {
-        l.fee_basis.effective_from = '2027-02-01';
-        l.fee_basis.effective_through = '2028-01-14';
+    cand.economics = buildPairedSeasonalOperatingPeriods({
+      saleable_unit: cand.economics.saleable_unit, off_peak_scenarios: [sc], storage_evidence: [evId],
+      cubic_feet_per_unit: 12 * 8 * 4 / 1728,
+    });
+    const peak = cand.economics.operating_periods[1].scenarios[0].cost_ledger;
+    for (const fee of peak.lines) {
+      if (['referral', 'returns_processing', 'other_applicable'].includes(fee.id) && fee.fee_basis) {
+        fee.fee_basis.effective_through = peak.fee_context.sales.through;
       }
     }
-    const peakFul = peakSc.cost_ledger.lines.find(l => l.id === 'fulfillment');
-    peakFul.status = 'pending';
-    peakFul.amount_usd = null;
-    peakFul.fee_basis = {
-      status: 'unavailable',
-      version: 'US-FBA-2027-Q4-UNPUBLISHED',
-      marketplace: 'US',
-      currency: 'USD',
-      package_ref: pkgRef,
-      year: 2027,
-      evidence: [evId],
-      note: '待亚马逊公布 2027 旺季费率后补充',
-    };
-    const peakCol = peakSc.cost_ledger.lines.find(l => l.id === 'collection');
-    if (peakCol) {
-      peakCol.status = 'pending';
-      peakCol.amount_usd = null;
-    }
-    const peakStor = peakSc.cost_ledger.lines.find(l => l.id === 'storage');
-    peakStor.amount_usd = Number((peakStor.amount_usd * (2.40 / 0.78)).toFixed(4));
-    if (peakStor.rate_usd_per_cuft_month !== undefined) peakStor.rate_usd_per_cuft_month = 2.40;
-    if (peakStor.fee_basis) {
-      peakStor.fee_basis.effective_from = '2027-10-01';
-      peakStor.fee_basis.effective_through = '2027-12-31';
-      peakStor.fee_basis.months = [10, 11, 12];
-      if (peakStor.fee_basis.rate_usd_per_cuft_month !== undefined) peakStor.fee_basis.rate_usd_per_cuft_month = 2.40;
-    }
-    const offSc = cand.economics.scenarios[0];
-    delete cand.economics.scenarios;
-    delete cand.economics.expected_primary_scenarios;
-    cand.economics.operating_periods = [
-      {
-        id: 'off_peak',
-        label: '2027 淡季（2–10月）',
-        months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-        expected_primary_scenarios: [{ id: offSc.id, status: 'active' }],
-        scenarios: [offSc],
-      },
-      {
-        id: 'peak',
-        label: '2027 旺季（10–12月）',
-        months: [10, 11, 12],
-        expected_primary_scenarios: [{ id: peakSc.id, status: 'active' }],
-        scenarios: [peakSc],
-      },
-    ];
   }
   return cand;
 }
 
-test('Issue #6: unified single-factory complete-kit adjudication across store, scoreBatch (complete & sample_pending_qualifying & seasonal), and report with order-invariance', () => {
-  const rackA = {
-    component_id: 'rack',
-    offer_id: 'off-rack-a',
-    sku_id: 'sku-rack',
-    factory_id: 'A',
-    qty_per_saleable_set: 1,
-    pack_multiple: 1,
-    moq_qty: 100,
-    ordered_qty: 100,
-    unit_price_cny: 42,
-    regular_goods_promo_false: true,
-  };
-  const bagA = {
-    component_id: 'bag',
-    offer_id: 'off-bag-a',
-    sku_id: 'sku-bag',
-    factory_id: 'A',
-    qty_per_saleable_set: 1,
-    pack_multiple: 1,
-    moq_qty: 100,
-    ordered_qty: 100,
-    unit_price_cny: 18,
-    regular_goods_promo_false: true,
-  };
-  const bagB = {
-    ...bagA,
-    offer_id: 'off-bag-b',
-    factory_id: 'B',
-  };
+function rackAndBag(factory_id, rack, bag) {
+  const sku = syntheticKitQuote.sku_lines[0];
+  return [
+    { ...sku, component_id: 'rack', factory_id, unit_price_cny: 42, ...rack },
+    { ...sku, component_id: 'bag', factory_id, unit_price_cny: 18, ...bag },
+  ];
+}
 
-  const sameAB = evaluateSingleFactoryCompleteKit({ sku_lines: [rackA, bagA] });
-  const sameBA = evaluateSingleFactoryCompleteKit({ sku_lines: [bagA, rackA] });
-  assert.equal(sameAB.is_single_factory_complete_kit, true);
-  assert.equal(sameAB.status, 'single_factory_complete_kit');
-  assert.deepEqual(sameAB, sameBA, 'Same-factory helper verdict must be order-invariant');
+function scoreKitBatch(candidate) {
+  return scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [candidate] }, r59Profile);
+}
 
-  const crossAB = evaluateSingleFactoryCompleteKit({ sku_lines: [rackA, bagB] });
-  const crossBA = evaluateSingleFactoryCompleteKit({ sku_lines: [bagB, rackA] });
-  assert.equal(crossAB.is_single_factory_complete_kit, false);
-  assert.equal(crossAB.status, 'incomplete_cross_factory_kit');
-  assert.deepEqual(crossAB.distinct_factory_ids, ['a', 'b']);
-  assert.deepEqual(crossAB, crossBA, 'Cross-factory helper verdict must be order-invariant');
-
-  assert.equal(
-    evaluateSingleFactoryCompleteKit({ sku_lines: [rackA, { ...bagA, factory_id: 'a' }] }).status,
-    'single_factory_complete_kit',
+test('single-factory kits retain their eligibility, margin and score in either component order', () => {
+  const [rackA, bagA] = rackAndBag('A',
+    { offer_id: 'off-rack-a', sku_id: 'sku-rack' },
+    { offer_id: 'off-bag-a', sku_id: 'sku-bag' },
   );
-  assert.equal(
-    evaluateSingleFactoryCompleteKit({ factory_id: 'A', sku_lines: [bagB] }).status,
-    'incomplete_cross_factory_kit',
-  );
-  const bagNoFac = { ...bagA };
-  delete bagNoFac.factory_id;
-  assert.equal(
-    evaluateSingleFactoryCompleteKit({ sku_lines: [rackA, bagNoFac] }).status,
-    'incomplete_cross_factory_kit',
-  );
+  const bagB = { ...bagA, offer_id: 'off-bag-b', factory_id: 'B' };
+  const same = [rackA, bagA];
+  const cross = [rackA, bagB];
+  for (const sku_lines of [same, cross]) {
+    const kit = evaluateSingleFactoryCompleteKit({ sku_lines });
+    assert.equal(kit.is_single_factory_complete_kit, sku_lines === same);
+    assert.equal(kit.status, sku_lines === same ? 'single_factory_complete_kit' : 'incomplete_cross_factory_kit');
+    if (sku_lines === cross) assert.deepEqual(kit.distinct_factory_ids, ['a', 'b']);
+    assert.deepEqual(evaluateSingleFactoryCompleteKit({ sku_lines: sku_lines.toReversed() }), kit);
+  }
+  const { factory_id, ...unattributed } = bagA;
+  assert.equal(evaluateSingleFactoryCompleteKit({ sku_lines: [rackA, { ...bagA, factory_id: 'a' }] }).status,
+    'single_factory_complete_kit');
+  for (const incomplete of [{ factory_id: 'A', sku_lines: [bagB] }, { sku_lines: [rackA, unattributed] }]) {
+    assert.equal(evaluateSingleFactoryCompleteKit(incomplete).status, 'incomplete_cross_factory_kit');
+  }
 
-  // 1) Store adjudication parity
   const store = openSelectionStore(':memory:');
   try {
     store.upsertCandidateForm({
@@ -1428,10 +1412,7 @@ test('Issue #6: unified single-factory complete-kit adjudication across store, s
       product_family_key: 'issue6-kit',
       label: 'Issue 6 Synthetic Rack + Bag Kit',
       buyer_task: 'Store desktop rack with carrying bag',
-      saleable_set_composition: [
-        { component_id: 'rack', qty_per_saleable_set: 1 },
-        { component_id: 'bag', qty_per_saleable_set: 1 },
-      ],
+      saleable_set_composition: [component('rack', 1), component('bag', 1)],
     });
     const baseQuoteFields = {
       form_id: 'form-issue6-kit',
@@ -1448,19 +1429,12 @@ test('Issue #6: unified single-factory complete-kit adjudication across store, s
       goods_cny_total: 6000,
       domestic_freight_cny_total: null,
     };
-    const qSame = store.recordSourcingQuote1688({
-      ...baseQuoteFields,
-      quote_id: 'q-same-a',
-      sku_lines: [rackA, bagA],
-    }).quote;
+    const save = (quote_id, sku_lines) => store.recordSourcingQuote1688({ ...baseQuoteFields, quote_id, sku_lines }).quote;
+    const qSame = save('q-same-a', same);
     assert.equal(qSame.quote_status, 'verified');
     assert.equal(qSame.factory_id, 'A');
 
-    const qCross = store.recordSourcingQuote1688({
-      ...baseQuoteFields,
-      quote_id: 'q-cross-ab',
-      sku_lines: [rackA, bagB],
-    }).quote;
+    const qCross = save('q-cross-ab', cross);
     assert.equal(qCross.quote_status, 'incomplete_cross_factory_kit');
     assert.equal(qCross.factory_id, null);
     assert.match(qCross.kit_note, /单一工厂/);
@@ -1468,95 +1442,53 @@ test('Issue #6: unified single-factory complete-kit adjudication across store, s
     store.close();
   }
 
-  // 2) Standalone scoreBatch: same-factory multi-SKU qualifies cleanly and is order-invariant
-  const sameCand1 = buildMultiSkuCandidate({ id: 'cand-same-1', skuLines: [rackA, bagA] });
-  const sameCand2 = buildMultiSkuCandidate({ id: 'cand-same-1', skuLines: [bagA, rackA] });
-  const resSame1 = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [sameCand1] }, r59Profile);
-  const resSame2 = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [sameCand2] }, r59Profile);
-  const cSame1 = resSame1.candidates[0];
-  const cSame2 = resSame2.candidates[0];
-  assert.equal(cSame1.queue, 'comparable');
-  assert.equal(cSame1.qualification.counts_toward_target, true);
-  assert.equal(cSame1.qualification.mode, 'comparable');
-  assert.ok(cSame1.diagnostics.economics.margin_range[0] >= 0.45, 'Expected ~50% margin on synthetic kit');
-  assert.deepEqual(cSame1.qualification, cSame2.qualification);
-  assert.deepEqual(cSame1.total_range, cSame2.total_range);
-  assert.deepEqual(cSame1.core_85_range, cSame2.core_85_range);
-  assert.deepEqual(cSame1.diagnostics.economics.margin_range, cSame2.diagnostics.economics.margin_range);
-  assert.deepEqual(
-    cSame1.diagnostics.economics.scenarios[0].single_factory_complete_kit,
-    cSame2.diagnostics.economics.scenarios[0].single_factory_complete_kit,
-  );
+  for (const samplePending of [false, true]) {
+    for (const skuLines of [same, cross]) {
+      const id = skuLines === same ? 'cand-same' : 'cand-cross';
+      const card = buildMultiSkuCandidate({ id, skuLines, samplePending });
+      const result = scoreKitBatch(card);
+      const [score] = result.candidates;
+      const reversed = buildMultiSkuCandidate({ id, skuLines: skuLines.toReversed(), samplePending });
+      const [other] = scoreKitBatch(reversed).candidates;
+      const costs = score.diagnostics.economics;
+      const kit = costs.scenarios[0].single_factory_complete_kit;
+      assert.equal(costs.scenarios.length, 1);
+      assert.deepEqual(other.qualification, score.qualification);
+      assert.deepEqual(other.total_range, score.total_range);
+      assert.deepEqual(other.core_85_range, score.core_85_range);
+      assert.deepEqual(other.diagnostics.economics.margin_range, costs.margin_range);
+      assert.deepEqual(other.diagnostics.economics.scenarios[0].single_factory_complete_kit, kit);
+      assert.equal(score.qualification.counts_toward_target, skuLines === same);
+      if (skuLines === same) {
+        assert.equal(score.qualification.mode, samplePending ? 'sample_pending_qualifying' : 'comparable');
+        if (!samplePending) assert.equal(score.queue, 'comparable');
+        assert.ok(costs.margin_range[0] >= 0.45);
+      } else {
+        assert.equal(kit.status, 'incomplete_cross_factory_kit');
+        assert.deepEqual(kit.distinct_factory_ids, ['a', 'b']);
+        assert.equal(score.queue, 'pending');
+        assert.notEqual(score.qualification.mode, 'sample_pending_qualifying');
+        assert.equal(result.summary.qualifying, 0);
+      }
+    }
 
-  const sameSample1 = buildMultiSkuCandidate({ id: 'cand-same-sp', skuLines: [rackA, bagA], samplePending: true });
-  const sameSample2 = buildMultiSkuCandidate({ id: 'cand-same-sp', skuLines: [bagA, rackA], samplePending: true });
-  const spSame1 = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [sameSample1] }, r59Profile).candidates[0];
-  const spSame2 = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [sameSample2] }, r59Profile).candidates[0];
-  assert.equal(spSame1.qualification.counts_toward_target, true);
-  assert.equal(spSame1.qualification.mode, 'sample_pending_qualifying');
-  assert.deepEqual(spSame1.qualification, spSame2.qualification);
-  assert.deepEqual(spSame1.core_85_range, spSame2.core_85_range);
+    const seasonal = skuLines => buildMultiSkuCandidate({ id: 'seasonal-kit', skuLines, samplePending, seasonal: true });
+    const complete = seasonal(same);
+    const accepted = scoreKitBatch(complete).candidates[0];
+    assert.equal(accepted.qualification.counts_toward_target, true, JSON.stringify(accepted.qualification));
+    assert.equal(accepted.qualification.mode, samplePending ? 'seasonal_sample_pending_qualifying' : 'seasonal_eligible');
+    const mixed = scoreKitBatch(seasonal(cross)).candidates[0];
+    assert.equal(mixed.qualification.counts_toward_target, false);
+    assert.equal(mixed.operating_periods[0].diagnostics.economics.scenarios.length, 1);
+    complete.economics.operating_periods[1].scenarios[0].bare_part_only = true;
+    assert.equal(scoreKitBatch(complete).candidates[0].qualification.counts_toward_target, false);
+  }
 
-  // 3) Standalone scoreBatch: cross-factory kit preserves scenario but NEVER counts toward target
-  const crossCand1 = buildMultiSkuCandidate({ id: 'cand-cross-full', skuLines: [rackA, bagB] });
-  const crossCand2 = buildMultiSkuCandidate({ id: 'cand-cross-full', skuLines: [bagB, rackA] });
-  const resCross1 = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [crossCand1] }, r59Profile);
-  const resCross2 = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [crossCand2] }, r59Profile);
-  const cCross1 = resCross1.candidates[0];
-  const cCross2 = resCross2.candidates[0];
-
-  assert.equal(cCross1.diagnostics.economics.scenarios.length, 1, 'Cross-factory procurement scenario must be preserved for inspection');
-  assert.equal(cCross1.diagnostics.economics.scenarios[0].single_factory_complete_kit.status, 'incomplete_cross_factory_kit');
-  assert.deepEqual(cCross1.diagnostics.economics.scenarios[0].single_factory_complete_kit.distinct_factory_ids, ['a', 'b']);
-  assert.equal(cCross1.queue, 'pending', 'Cross-factory kit must NEVER return comparable');
-  assert.equal(cCross1.qualification.counts_toward_target, false, 'Cross-factory kit must return counts_toward_target: false');
-  assert.equal(resCross1.summary.qualifying, 0);
-  assert.deepEqual(cCross1.qualification, cCross2.qualification, 'Cross-factory qualification must be order-invariant');
-  assert.deepEqual(
-    cCross1.diagnostics.economics.scenarios[0].single_factory_complete_kit,
-    cCross2.diagnostics.economics.scenarios[0].single_factory_complete_kit,
-  );
-
-  const crossSample = buildMultiSkuCandidate({ id: 'cand-cross-sp', skuLines: [rackA, bagB], samplePending: true });
-  const cCrossSp = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [crossSample] }, r59Profile).candidates[0];
-  assert.equal(cCrossSp.diagnostics.economics.scenarios.length, 1, 'Scenario preserved in sample-pending cross-factory mode');
-  assert.equal(cCrossSp.qualification.counts_toward_target, false, 'Cross-factory kit must NEVER qualify via sample_pending_qualifying');
-  assert.notEqual(cCrossSp.qualification.mode, 'sample_pending_qualifying');
-
-  const sameSeasFull = buildMultiSkuCandidate({ id: 'cand-same-seas-full', skuLines: [rackA, bagA], seasonal: true });
-  const cSameSeasFull = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [sameSeasFull] }, r59Profile).candidates[0];
-  assert.equal(cSameSeasFull.qualification.counts_toward_target, true);
-  assert.equal(cSameSeasFull.qualification.mode, 'seasonal_eligible');
-
-  const sameSeasSp = buildMultiSkuCandidate({ id: 'cand-same-seas-sp', skuLines: [rackA, bagA], seasonal: true, samplePending: true });
-  const cSameSeasSp = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [sameSeasSp] }, r59Profile).candidates[0];
-  assert.equal(cSameSeasSp.qualification.counts_toward_target, true);
-  assert.equal(cSameSeasSp.qualification.mode, 'seasonal_sample_pending_qualifying');
-
-  const crossSeasFull = buildMultiSkuCandidate({ id: 'cand-cross-seas-full', skuLines: [rackA, bagB], seasonal: true });
-  const cCrossSeasFull = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [crossSeasFull] }, r59Profile).candidates[0];
-  assert.equal(cCrossSeasFull.qualification.counts_toward_target, false);
-  assert.equal(cCrossSeasFull.operating_periods[0].diagnostics.economics.scenarios.length, 1);
-
-  const crossSeasSp = buildMultiSkuCandidate({ id: 'cand-cross-seas-sp', skuLines: [rackA, bagB], seasonal: true, samplePending: true });
-  const cCrossSeasSp = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [crossSeasSp] }, r59Profile).candidates[0];
-  assert.equal(cCrossSeasSp.qualification.counts_toward_target, false);
-
-  const peakBareFull = buildMultiSkuCandidate({ id: 'cand-peak-bare-full', skuLines: [rackA, bagA], seasonal: true });
-  peakBareFull.economics.operating_periods[1].scenarios[0].bare_part_only = true;
-  const cPeakBareFull = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [peakBareFull] }, r59Profile).candidates[0];
-  assert.equal(cPeakBareFull.qualification.counts_toward_target, false);
-
-  const peakBareSp = buildMultiSkuCandidate({ id: 'cand-peak-bare-sp', skuLines: [rackA, bagA], seasonal: true, samplePending: true });
-  peakBareSp.economics.operating_periods[1].scenarios[0].bare_part_only = true;
-  const cPeakBareSp = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [peakBareSp] }, r59Profile).candidates[0];
-  assert.equal(cPeakBareSp.qualification.counts_toward_target, false);
-
-  const directCalc = calculateEconomics(crossCand1.economics.scenarios[0].cost_ledger);
+  const mixed = buildMultiSkuCandidate({ id: 'cross', skuLines: cross });
+  const directCalc = calculateEconomics(mixed.economics.scenarios[0].cost_ledger);
   assert.equal(directCalc.scoring_supported, false);
   assert.equal(directCalc.single_factory_complete_kit.status, 'incomplete_cross_factory_kit');
 
-  // 4) Report preserves the procurement scenario, renders cross-factory count ONLY, and reports 0 qualifying
   const piiCrossCand = buildMultiSkuCandidate({
     id: 'cand-cross-pii-safe',
     skuLines: [
@@ -1564,7 +1496,7 @@ test('Issue #6: unified single-factory complete-kit adjudication across store, s
       { ...bagB, factory_id: undefined, seller_member_id: 'factory-beta-secret-token' },
     ],
   });
-  const resPiiCross = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [piiCrossCand] }, r59Profile);
+  const resPiiCross = scoreKitBatch(piiCrossCand);
   const html = renderReport(resPiiCross, { schema_version: 1, profile_revision: 59, candidates: [piiCrossCand] });
   assert.match(html, /单件利润与费用拆解/, 'Report must still render the preserved procurement scenario waterfall');
   assert.match(html, /检测到 2 家不同工厂拼套/, 'Report must show safe count of distinct factories');
@@ -1574,68 +1506,55 @@ test('Issue #6: unified single-factory complete-kit adjudication across store, s
 
 
 test('factory identity, kit completeness, fit evidence and margin qualification', async () => {
-  const numSame = evaluateSingleFactoryCompleteKit({
-    sku_lines: [
-      { component_id: 'rack', factory_id: 101, qty_per_saleable_set: 1 },
-      { component_id: 'bag', factory_id: 101, qty_per_saleable_set: 1 },
-    ],
-  });
+  function evaluateSuppliers(rack, bag) {
+    return evaluateSingleFactoryCompleteKit({
+      sku_lines: [
+        { component_id: 'rack', ...rack, qty_per_saleable_set: 1 },
+        { component_id: 'bag', ...bag, qty_per_saleable_set: 1 },
+      ],
+    });
+  }
+
+  const numSame = evaluateSuppliers({ factory_id: 101 }, { factory_id: 101 });
   assert.equal(numSame.is_single_factory_complete_kit, true);
   assert.equal(numSame.resolved_factory_id, '101');
 
-  const numCross = evaluateSingleFactoryCompleteKit({
-    sku_lines: [
-      { component_id: 'rack', factory_id: 101, qty_per_saleable_set: 1 },
-      { component_id: 'bag', factory_id: 202, qty_per_saleable_set: 1 },
-    ],
-  });
+  const numCross = evaluateSuppliers({ factory_id: 101 }, { factory_id: 202 });
   assert.equal(numCross.is_cross_factory_or_incomplete, true);
   assert.deepEqual(numCross.distinct_factory_ids, ['101', '202']);
 
-  const aliasSame = evaluateSingleFactoryCompleteKit({
-    sku_lines: [
-      { component_id: 'rack', factory_id: 'FAC-1', supplier_id: 'SUP-ALIAS-1', qty_per_saleable_set: 1 },
-      { component_id: 'bag', factory_id: 'FAC-1', supplier_id: 'SUP-ALIAS-1', qty_per_saleable_set: 1 },
-    ],
-  });
+  const alias = { factory_id: 'FAC-1', supplier_id: 'SUP-ALIAS-1' };
+  const aliasSame = evaluateSuppliers(alias, alias);
   assert.equal(aliasSame.is_single_factory_complete_kit, true);
   assert.equal(aliasSame.resolved_factory_id, 'FAC-1');
 
-  const disjointFields = evaluateSingleFactoryCompleteKit({
-    sku_lines: [
-      { component_id: 'rack', factory_id: 'FAC-1', qty_per_saleable_set: 1 },
-      { component_id: 'bag', supplier_id: 'SUP-2', qty_per_saleable_set: 1 },
-    ],
-  });
+  const disjointFields = evaluateSuppliers({ factory_id: 'FAC-1' }, { supplier_id: 'SUP-2' });
   assert.equal(disjointFields.is_cross_factory_or_incomplete, true);
 
-  const shopSame = evaluateSingleFactoryCompleteKit({
-    sku_lines: [
-      { component_id: 'rack', shop_url: 'https://shop123.1688.com/page/offerlist.htm?spm=a1', qty_per_saleable_set: 1 },
-      { component_id: 'bag', shop_url: 'https://shop123.1688.com/page/offerlist.htm?spm=b2', qty_per_saleable_set: 1 },
-    ],
-  });
+  const shopSame = evaluateSuppliers(
+    { shop_url: 'https://shop123.1688.com/page/offerlist.htm?spm=a1' },
+    { shop_url: 'https://shop123.1688.com/page/offerlist.htm?spm=b2' },
+  );
   assert.equal(shopSame.is_single_factory_complete_kit, true);
   assert.equal(
     resolveVerifiedFactoryKey({ shop_url: 'https://shop123.1688.com/page/offerlist.htm?spm=a1' }),
     resolveVerifiedFactoryKey({ shop_url: 'https://shop123.1688.com/page/offerlist.htm?spm=b2' }),
   );
 
-  const rackA = { component_id: 'rack', offer_id: 'o1', sku_id: 's1', factory_id: 'A', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 42, regular_goods_promo_false: true };
-  const bagA = { component_id: 'bag', offer_id: 'o2', sku_id: 's2', factory_id: 'A', qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 18, regular_goods_promo_false: true };
+  const [rackA, bagA] = rackAndBag('A',
+    { offer_id: 'o1', sku_id: 's1' },
+    { offer_id: 'o2', sku_id: 's2' },
+  );
   const bagB = { ...bagA, factory_id: 'B' };
 
   const conflictCand = buildMultiSkuCandidate({ id: 'cand-conflict-sku', skuLines: [rackA, bagA] });
   conflictCand.economics.scenarios[0].sku_lines = [rackA, bagB];
-  const resConflict = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [conflictCand] }, r59Profile).candidates[0];
+  const resConflict = scoreKitBatch(conflictCand).candidates[0];
   assert.equal(resConflict.qualification.counts_toward_target, false);
 
   const missingCompCand = buildMultiSkuCandidate({ id: 'cand-missing-comp', skuLines: [rackA] });
-  missingCompCand.saleable_set_composition = [
-    { component_id: 'rack', qty_per_saleable_set: 1 },
-    { component_id: 'bag', qty_per_saleable_set: 1 },
-  ];
-  const resMissingComp = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [missingCompCand] }, r59Profile).candidates[0];
+  missingCompCand.saleable_set_composition = [component('rack', 1), component('bag', 1)];
+  const resMissingComp = scoreKitBatch(missingCompCand).candidates[0];
   assert.equal(resMissingComp.qualification.counts_toward_target, false);
 
   const fitFalseCand = buildMultiSkuCandidate({ id: 'cand-fit-false', skuLines: [rackA, bagA] });
@@ -1643,72 +1562,35 @@ test('factory identity, kit completeness, fit evidence and margin qualification'
     ...fitFalseCand.judgments.existing_solution_fit,
     complete_set_verified: false,
   };
-  const resFitFalse = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [fitFalseCand] }, r59Profile).candidates[0];
+  const resFitFalse = scoreKitBatch(fitFalseCand).candidates[0];
   assert.equal(resFitFalse.qualification.counts_toward_target, false);
 
   const rejectedSpecCand = buildMultiSkuCandidate({ id: 'cand-rej-spec', skuLines: [rackA, bagA] });
   rejectedSpecCand.economics.scenarios[0].quote_status = 'rejected_spec';
-  const resRejSpec = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [rejectedSpecCand] }, r59Profile).candidates[0];
+  const resRejSpec = scoreKitBatch(rejectedSpecCand).candidates[0];
   assert.equal(resRejSpec.qualification.counts_toward_target, false);
 
-  const pkg = { length_in: 12, width_in: 8, height_in: 4, unit_weight_lb: 1.5 };
-  const cuFt = (12 * 8 * 4) / 1728;
-  const bareEarly = evaluateEarlyScreen({
-    profile_revision: 59,
-    id: 'early-bare-part',
-    saleable_unit: '1 kit',
-    price_usd: 50.0,
-    fx_cny_per_usd: 7.2,
-    pkg,
-    order_units: 100,
-    goods_cny_per_unit: 50,
-    bare_goods_screening: true,
-    goods_first_order_promotion: false,
-    first_order_promotion: false,
-    bare_part_only: true,
-    headhaul: { usd_per_unit: 2.0, bond_included: true },
-    refund_fraction: 0.04,
-    physical_return_fraction: 0.04,
-    return_threshold: 0.081,
-    returns_processing_usd: 0,
-    is_apparel_or_shoes: false,
-    referral_terms: { referral_fraction: 0.15, refund_admin_fraction: 0.2, refund_admin_cap_usd: 5, minimum_referral_usd: 0.3 },
-    fulfillment_usd: 4.5,
-    placement_usd: 0,
-    storage: { cubic_feet_per_unit: cuFt, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-    operating_period: 'off_peak',
-    operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-    fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'p1', sales: { from: '2027-02-01', through: '2027-10-14' }, storage: { from: '2027-02-01', through: '2027-09-30' }, inbound: { from: '2027-01-15', through: '2027-10-14' } },
-    collection_rate: 0.005,
-    other_applicable_usd: 0,
-    specific_rights_conflict: false,
-    strong_date_dependency: false,
-  }, { profileRevision: 59 });
-  assert.equal(bareEarly.gate_status, 'pending');
-  assert.equal(bareEarly.ledger.single_factory_complete_kit.status, 'incomplete_cross_factory_kit');
-
+  const barePart = { ...syntheticKitQuote, bare_part_only: true };
+  assert.equal(evaluateSingleFactoryCompleteKit(barePart).status, 'incomplete_cross_factory_kit');
+  const incomplete = bindQuoteEvidence(barePart, { form_id: barePart.form_id }, { gaps: ['Missing insert'] });
+  const normalized = normalizeCanonical1688QuoteInput(incomplete);
+  assert.equal(normalized.quote_status, 'pending');
+  assert.equal(normalized.actual_complete_sets, 0);
 });
 
 test('evergreen Q4 peak kit completeness and embedded PII in factory records', async () => {
-  const rackA = {
-    component_id: 'rack', offer_id: 'off-r1', sku_id: 'sku-r1', factory_id: 'FAC-EVG-A',
-    qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 42, regular_goods_promo_false: true,
-  };
-  const bagA = {
-    component_id: 'bag', offer_id: 'off-b1', sku_id: 'sku-b1', factory_id: 'FAC-EVG-A',
-    qty_per_saleable_set: 1, pack_multiple: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 18, regular_goods_promo_false: true,
-  };
+  const [rackA, bagA] = rackAndBag('FAC-EVG-A',
+    { offer_id: 'off-r1', sku_id: 'sku-r1' },
+    { offer_id: 'off-b1', sku_id: 'sku-b1' },
+  );
   const evgMissingPeakComp = buildMultiSkuCandidate({ id: 'cand-evg-peak-missing-bag', skuLines: [rackA, bagA], seasonal: true });
   evgMissingPeakComp.product_seasonality = 'evergreen';
-  evgMissingPeakComp.saleable_set_composition = [
-    { component_id: 'rack', qty_per_saleable_set: 1 },
-    { component_id: 'bag', qty_per_saleable_set: 1 },
-  ];
+  evgMissingPeakComp.saleable_set_composition = [component('rack', 1), component('bag', 1)];
   const peakPeriod = evgMissingPeakComp.economics.operating_periods.find(p => p.id === 'peak');
   const peakProc = peakPeriod.scenarios[0].cost_ledger.lines.find(l => l.id === 'procurement');
   peakProc.sku_lines = [rackA];
   peakProc.amount_usd = Number(((42 * 100) / (100 * 7.2)).toFixed(10));
-  const evgRes = scoreBatch({ schema_version: 1, profile_revision: 59, candidates: [evgMissingPeakComp] }, r59Profile).candidates[0];
+  const evgRes = scoreKitBatch(evgMissingPeakComp).candidates[0];
   assert.equal(evgRes.qualification.counts_toward_target, false, 'Evergreen Q4 companion peak omitting a required kit component must NEVER unwrap or qualify');
 
 });
@@ -1727,334 +1609,258 @@ const ISSUE23_WIN_2027 = {
   inbound: { from: '2027-01-15', through: '2027-10-14' },
 };
 
-test('verified quotes preserve factory identity and rank by bare-goods price when freight is unknown or advisory', () => {
-  const store = openSelectionStore(':memory:');
-  try {
-    store.upsertCandidateForm({
-      form_id: 'f-mig', product_family_key: 'fam-mig', label: 'Kit', buyer_task: 'Store tools',
-      saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-    });
-    function recordQuote(id, factory, price, freight) {
-      return store.recordSourcingQuote1688(makeSingleSkuCheckout({
-        quote_id: id, form_id: 'f-mig', factory_id: factory, spec_variant_key: 'std-v1',
-        observed_at: '2026-11-26T10:00:00Z', quote_status: 'verified',
-        domestic_freight_cny_total: freight, fx_cny_per_usd: 7.2, raw_readback_ref: 'readback://1688/' + id,
-        sku: { component_id: 'unit', offer_id: id, sku_id: id, factory_id: factory, unit_price_cny: price },
-      })).quote;
-    }
-    assert.equal(recordQuote('first', 'factory-1', 45, 120).factory_id, 'factory-1');
-    const bare = recordQuote('bare', 'factory-2', 40, null);
-    assert.equal(bare.quote_status, 'verified');
-    assert.equal(bare.domestic_freight_cny_total, null);
-    assert.equal(store.getQuoteById('first').quote_status, 'superseded_uncompetitive');
-    assert.equal(recordQuote('advisory', 'factory-3', 38, 500).quote_status, 'verified');
-    assert.equal(store.getQuoteById('bare').quote_status, 'superseded_uncompetitive');
-  } finally {
-    store.close();
+test('verified quotes preserve the cheapest bare-goods offer in either order, independent of advisory freight', () => {
+  const offers = [['first', 'factory-1', 45, 120], ['bare', 'factory-2', 40, null], ['advisory', 'factory-3', 38, 500]];
+  for (const rows of [offers, offers.toReversed()]) {
+    const store = openSelectionStore(':memory:');
+    try {
+      const { form } = store.upsertCandidateForm({
+        form_id: 'f-mig', product_family_key: 'fam-mig', label: 'Kit', buyer_task: 'Store tools',
+        saleable_set_composition: [component('unit', 1)],
+      });
+      let cheapest = Infinity;
+      for (const [index, [id, factory, price, freight]] of rows.entries()) {
+        const { quote } = store.recordSourcingQuote1688(makeSingleSkuCheckout({
+          quote_id: id, form_id: form.form_id, factory_id: factory, spec_variant_key: 'std-v1',
+          observed_at: '2026-11-26T10:00:00Z', quote_status: 'verified',
+          domestic_freight_cny_total: freight, fx_cny_per_usd: 7.2, raw_readback_ref: 'readback://1688/' + id,
+          sku: { component_id: 'unit', offer_id: id, sku_id: id, factory_id: factory, unit_price_cny: price },
+        }));
+        assert.equal(quote.factory_id, factory);
+        assert.equal(quote.domestic_freight_cny_total, freight);
+        cheapest = Math.min(cheapest, price);
+        assert.equal(quote.quote_status, price === cheapest ? 'verified' : 'superseded_uncompetitive');
+        const history = store.getQuotesForForm(form.form_id);
+        assert.equal(history.length, index + 1);
+        for (const saved of history) {
+          assert.equal(saved.quote_status, saved.goods_cny_total === cheapest * 100 ? 'verified' : 'superseded_uncompetitive');
+        }
+      }
+    } finally { store.close(); }
   }
 });
 
-test('Issue #23 (ADR-0001 + ADR-0002): the price solver, profit check and scored HTML agree on the bare-goods basis', async () => {
-  await withTempDirAsync('issue23-e2e-', async dir => {
+const issue23Terms = {
+  pkg: ISSUE23_STD_PKG, refund_fraction: 0.04, fee_category: 'Home and Kitchen',
+  referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006,
+};
+const issue23Order = { pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, order_units: 100 };
+const issue23Quote = { goods_cny_total: 4200, actual_sets: 100, fx_cny_per_usd: 7.2, pkg: ISSUE23_STD_PKG };
 
-    const bareSolved = solveMinPriceForMargin2027({
-      pkg: ISSUE23_STD_PKG,
-      bare_goods_quote: { goods_cny_total: 4200, actual_sets: 100, fx_cny_per_usd: 7.2, pkg: ISSUE23_STD_PKG },
-      headhaul: { carton_count: 2, weight_per_carton_kg: 12, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 },
-      refund_fraction: 0.04,
-      fee_category: 'Home and Kitchen',
-      referral_terms: ISSUE23_REF_TERMS,
-      collection_rate: 0.006,
-    });
-    assert.equal(bareSolved.status, 'verified');
-    assert.equal(bareSolved.cost_basis, 'bare_goods_1688');
-    assert.equal(bareSolved.calculator_name_zh, '按 1688 成本算保底定价');
-    assert.equal(bareSolved.bare_goods_disclosure, ISSUE23_EXPECTED_DISCLOSURE);
+test('Issue #23: bare goods pricing agrees across profit checks, CLI, advisory and omitted freight', async () => {
+  const headhaul = {
+    carton_count: 2, weight_per_carton_kg: 12, rate_cny_per_kg: 10, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1,
+  };
+  const input = { ...issue23Terms, headhaul, bare_goods_quote: issue23Quote };
+  const bareSolved = solveMinPriceForMargin2027(input);
+  assert.equal(bareSolved.status, 'verified');
+  assert.equal(bareSolved.cost_basis, 'bare_goods_1688');
+  assert.equal(bareSolved.calculator_name_zh, '按 1688 成本算保底定价');
+  assert.equal(bareSolved.bare_goods_disclosure, ISSUE23_EXPECTED_DISCLOSURE);
+  const hcBare = calculateProfitHealthcheck2027({ ...issue23Order, goods_cny_total: 4200, headhaul });
+  assert.equal(hcBare.cost_basis, 'bare_goods_1688');
+  assert.equal(hcBare.bare_goods_disclosure, ISSUE23_EXPECTED_DISCLOSURE);
+  assert.equal(hcBare.realized_2027_off_peak.status, 'verified');
+  assert.equal(hcBare.forward_breakeven_30pct.status, 'verified');
+  assert.equal(hcBare.forward_breakeven_30pct.calculator_name_zh, '按 1688 成本算保底定价');
+  const explicitFx = { ...input, fx_cny_per_usd: 7.2 };
+  const solved = solveMinPriceForMargin2027(explicitFx);
+  assert.equal(solved.status, 'verified');
+  assert.equal(solved.feasible_min_price_usd, bareSolved.feasible_min_price_usd);
+  assert.match(solved.advisory_replenishment_note ?? '', /50 kg/);
 
-    const hcBare = calculateProfitHealthcheck2027({
-      pkg: ISSUE23_STD_PKG,
-      price_usd: 45.00,
-      fx_cny_per_usd: 7.2,
-      order_units: 100,
-      goods_cny_total: 4200,
-      headhaul: { carton_count: 2, weight_per_carton_kg: 12, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 },
-    });
-    assert.equal(hcBare.cost_basis, 'bare_goods_1688');
-    assert.equal(hcBare.bare_goods_disclosure, ISSUE23_EXPECTED_DISCLOSURE);
-    assert.equal(hcBare.realized_2027_off_peak.status, 'verified');
-    assert.equal(hcBare.forward_breakeven_30pct.status, 'verified');
-    assert.equal(hcBare.forward_breakeven_30pct.calculator_name_zh, '按 1688 成本算保底定价');
-
-    const batchCopy = structuredClone(synthBatch);
-    const cand0 = batchCopy.candidates[0];
-    for (const sc of cand0.economics.scenarios) {
-      const dom = sc.cost_ledger.lines.find(l => l.id === 'domestic_freight');
-      dom.amount_usd = 0;
-      dom.status = 'not_applicable';
-      dom.bare_goods_screening = true;
-      dom.basis = ISSUE23_EXPECTED_DISCLOSURE;
-      delete dom.components;
-      if (sc.cost_ledger.source_inputs) {
-        delete sc.cost_ledger.source_inputs.domestic_per_unit_cny;
-        sc.cost_ledger.source_inputs.domestic_freight_advisory_note = '页面显示包邮（参考）';
-      }
-      const plc = sc.cost_ledger.lines.find(l => l.id === 'placement');
-      plc.amount_usd = 0;
-      plc.split_option = 'amazon_optimized';
-      plc.fee_basis.split_option = 'amazon_optimized';
-      sc.cost_ledger.multi_destination_headhaul_verified = true;
-    }
-    const scored = scoreBatch(batchCopy, r59Profile);
-    const candRes = scored.candidates.find(c => c.candidate_id === cand0.id);
-    assert.ok(candRes, 'Target candidate must be present by candidate_id');
-    assert.equal(candRes.qualification.counts_toward_target, true, 'Bare-goods + steady-state $0 placement card must qualify');
-
-    const html = renderReport(scored, batchCopy, r59Profile);
-    assert.ok(html.includes(ISSUE23_EXPECTED_DISCLOSURE), 'HTML report must render mandatory bare-goods disclosure');
-    assert.ok(html.includes('1688 裸货 + 头程'), 'HTML report must render bare-goods + headhaul reference capital row cleanly');
-    assert.equal(
-      /单件参考本金（1688 裸货 \+ 头程）[\s\S]{0,200}待补证/.test(html),
-      false,
-      'Bare-goods reference capital row must NOT show 待补证',
-    );
-  });
-});
-
-test('Issue #23 Astra audit regressions (P1-1..P1-5 & P2-1..P2-5): advisory freight never kills, US-West cannot spoof via outer label, steady-state parity, 200-set order_units, omitted domestic_freight bare-goods card, Kaiqi default ¥10/kg, and advisory 50kg/dest note', async () => {
-  await withTempDirAsync('issue23-astra-', async dir => {
-
-    const usWestInner = { carton_count: 5, weight_per_carton_kg: 12, rate_cny_per_kg: 8.48, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0, destination_scope: 'us_west_single' };
-    assert.equal(lookupBulkyPlacementFee2027({
-      pkg: ISSUE23_STD_PKG, inbound_window: ISSUE23_WIN_2027.inbound, split_option: 'amazon_optimized',
-      headhaul: usWestInner, headhaul_rate_cny_per_kg: 10.0, headhaul_destination_scope: 'nationwide', multi_destination_headhaul_verified: true,
-    }).status, 'sensitivity_only');
-    assert.notEqual(estimateGate1A2027({
-      pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, refund_fraction: 0.04, fee_category: 'Home and Kitchen',
-      referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006, order_units: 100,
-      headhaul: usWestInner, headhaul_rate_cny_per_kg: 10.0, headhaul_destination_scope: 'nationwide', placement_split_option: 'amazon_optimized',
-    }).status, 'verified');
-    const hcSpoof = calculateProfitHealthcheck2027({
-      pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, order_units: 100, goods_cny_total: 4000,
-      headhaul: usWestInner, headhaul_rate_cny_per_kg: 10.0, headhaul_destination_scope: 'nationwide', placement_split_option: 'amazon_optimized',
-    });
-    assert.notEqual(hcSpoof.realized_2027_off_peak.status, 'verified');
-
-    const light4x5 = { carton_count: 4, weight_per_carton_kg: 5, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 };
-    assert.equal(estimateGate1A2027({
-      pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, refund_fraction: 0.04, fee_category: 'Home and Kitchen',
-      referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006, order_units: 100,
-      steady_state_replenishment: false, headhaul: light4x5,
-    }).status, 'needs_calculator_verification');
-    const steadyWithRateTableMeta = computeHeadhaulWithA4Rules({
-      ...light4x5,
-      steady_state_replenishment: true,
-      small_shipment_threshold_kg: 50,
-      small_shipment_surcharge_cny_per_kg: 3,
-      small_carton_threshold_kg: 8,
-      small_carton_surcharge_cny_per_carton: 20,
-    }, 7.2, 100, { isR58: true, isR59: true });
-    assert.equal(steadyWithRateTableMeta.a4_applied.steady_state_replenishment, true);
-    assert.equal(steadyWithRateTableMeta.a4_applied.below_50kg_small_shipment, false);
-    assert.equal(steadyWithRateTableMeta.a4_applied.below_8kg_outer_carton, false);
-    assert.ok(Math.abs(steadyWithRateTableMeta.amount_usd - ((20 * 11) / 100 / 7.2)) < 1e-6);
-
-    const db200 = join(dir, 'p1-4.sqlite');
-    const store200 = openSelectionStore(db200);
-    try {
-      store200.upsertCandidateForm({
-        form_id: 'f-200', product_family_key: 'f-200', label: '200-set MOQ', buyer_task: 'Task',
-        saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-      });
-      const hh80 = { actual_weight_kg_total: 80, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 };
-      const q200 = store200.recordSourcingQuote1688({
-        quote_id: 'q-200', form_id: 'f-200', factory_id: 'fac-200', observed_at: '2026-11-26T10:00:00Z',
-        redacted_destination: '广东深圳', goods_first_order_promotion: false, quote_status: 'verified',
-        goods_cny_total: 18000, domestic_freight_cny_total: null, fx_cny_per_usd: 7.2, pkg: ISSUE23_STD_PKG,
-        raw_readback_ref: 'rb://200', ui_readback: DEFAULT_R59_UI_READBACK, target_sets: 200,
-        sku_lines: [{ component_id: 'unit', offer_id: 'o200', sku_id: 's200', factory_id: 'fac-200', pack_multiple: 200, qty_per_saleable_set: 1, moq_qty: 200, ordered_qty: 200, unit_price_cny: 90, regular_goods_promo_false: true }],
-      });
-      const direct200 = solveMinPriceForMargin2027({
-        pkg: ISSUE23_STD_PKG, bare_goods_quote: q200.quote, fx_cny_per_usd: 7.2, order_units: 200,
-        headhaul: { ...hh80, order_units: 200 }, refund_fraction: 0.04, fee_category: 'Home and Kitchen',
-        referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006,
-      });
-      const inferred200 = solveMinPriceForMargin2027({
-        pkg: ISSUE23_STD_PKG, bare_goods_quote: q200.quote, fx_cny_per_usd: 7.2,
-        headhaul: hh80, refund_fraction: 0.04, fee_category: 'Home and Kitchen',
-        referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006,
-      });
-      assert.equal(inferred200.feasible_min_price_usd, direct200.feasible_min_price_usd);
-    } finally {
-      store200.close();
-    }
-
-    const bareOmitBatch = structuredClone(synthBatch);
-    const singleCand = bareOmitBatch.candidates[0];
-    bareOmitBatch.candidates = [singleCand];
-    for (const sc of singleCand.economics.scenarios) {
-      sc.cost_ledger.cost_basis = 'bare_goods_1688';
-      sc.cost_ledger.lines = sc.cost_ledger.lines.filter(l => l.id !== 'domestic_freight');
-      if (sc.cost_ledger.source_inputs) delete sc.cost_ledger.source_inputs.domestic_per_unit_cny;
-    }
-    const scoredOmit = scoreBatch(bareOmitBatch, r59Profile);
-    const omitRes = scoredOmit.candidates.find(c => c.candidate_id === singleCand.id);
-    assert.equal(omitRes.qualification.counts_toward_target, true);
-    const htmlOmit = renderReport(scoredOmit, bareOmitBatch, r59Profile);
-    assert.ok(htmlOmit.includes('1688百套裸货'), 'Overview matrix must display 1688百套裸货 when all cards are bare-goods');
-    assert.ok(htmlOmit.includes(ISSUE23_EXPECTED_DISCLOSURE));
-
-    const hcNeedFreight = calculateProfitHealthcheck2027({
-      pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, order_units: 100, goods_cny_total: 4000,
-      bare_goods_screening: false, headhaul_usd: 1.5,
-    });
-    assert.equal(hcNeedFreight.realized_2027_off_peak.status, 'pending_domestic_freight');
-    const hc1Set = calculateProfitHealthcheck2027({
-      pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, order_units: 1, goods_cny_total: 40, headhaul_usd: 1.5,
-    });
-    assert.equal(hc1Set.realized_2027_off_peak.status, 'needs_calculator_verification');
-    const promoSolve = solveMinPriceForMargin2027({
-      pkg: ISSUE23_STD_PKG, fx_cny_per_usd: 7.2, headhaul_usd: 1.5, refund_fraction: 0.04,
-      fee_category: 'Home and Kitchen', referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006,
-      bare_goods_quote: { goods_cny_total: 4000, actual_sets: 100, goods_first_order_promotion: true, quote_status: 'rejected_promo', fx_cny_per_usd: 7.2, pkg: ISSUE23_STD_PKG },
-    });
-    assert.equal(promoSolve.status, 'needs_calculator_verification');
-    const infeasibleBare = solveMinPriceForMargin2027({
-      pkg: ISSUE23_STD_PKG, bare_goods_cny: 4000, fx_cny_per_usd: 7.2, headhaul_usd: 1.5, refund_fraction: 0.04,
-      fee_category: 'Home and Kitchen', referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006, max_search_price_usd: 40,
-    });
-    assert.equal(infeasibleBare.status, 'infeasible');
-    assert.equal(infeasibleBare.calculator_name_zh, '按 1688 成本算保底定价');
-    assert.equal(infeasibleBare.cost_basis, 'bare_goods_1688');
-    assert.equal(infeasibleBare.bare_goods_disclosure, ISSUE23_EXPECTED_DISCLOSURE);
-
-    const hcKaiqiDefault = calculateProfitHealthcheck2027({
-      pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, order_units: 100, goods_cny_total: 4200,
-      headhaul: { carton_count: 5, weight_per_carton_kg: 12, destination_scope: 'nationwide_multi_warehouse', bond_cny_per_kg: 1.0 },
-    });
-    assert.equal(hcKaiqiDefault.realized_2027_off_peak.status, 'verified');
-    assert.match(hcKaiqiDefault.advisory_replenishment_note ?? '', /50 kg/, '60 kg / 5 warehouses (<50 kg/dest) must surface replenishment note in profit-check');
-
-  });
-});
-
-test('Issue #23 adversarial review regressions: Kaiqi default ¥10/kg parity, usd_per_unit us_west_single block, bare-goods freight-only promo, explicit non-bare solveMinPrice & replenishment note, and expired-quote immunity', async () => {
-  await withTempDirAsync('issue23-adv-core-', async dir => {
-    const kaiqiDefaultChg = { destination_scope: 'nationwide_multi_warehouse', chargeable_kg_per_unit: 0.60, bond_cny_per_kg: 1.0 };
-    const hhDef = computeHeadhaulWithA4Rules(kaiqiDefaultChg, 7.2, 100, { isR58: true, isR59: true });
-    assert.ok(Math.abs(hhDef.amount_usd - (0.60 * 11 / 7.2)) < 1e-6);
-
-    const g1aDef = estimateGate1A2027({
-      pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, refund_fraction: 0.04,
-      fee_category: 'Home and Kitchen', referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006,
-      order_units: 100, headhaul: kaiqiDefaultChg, profile_revision: 59,
-    });
-    assert.equal(g1aDef.status, 'verified');
-    assert.equal(g1aDef.components.placement.selected_usd, 0);
-    assert.equal(g1aDef.components.headhaul.amount_usd, hhDef.amount_usd);
-
-    const hcDef = calculateProfitHealthcheck2027({
-      pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, order_units: 100,
-      goods_cny_total: 4200, headhaul: kaiqiDefaultChg,
-    });
-    assert.equal(hcDef.realized_2027_off_peak.status, 'verified');
-
-    const usWestUsdHh = { usd_per_unit: 0.70, bond_included: true, destination_scope: 'us_west_single' };
-    const g1aUsWestUsd = estimateGate1A2027({
-      pkg: ISSUE23_STD_PKG, price_usd: 45, fx_cny_per_usd: 7.2, refund_fraction: 0.04,
-      fee_category: 'Home and Kitchen', referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006,
-      order_units: 100, headhaul: usWestUsdHh, placement_split_option: 'amazon_optimized',
-      identical_cartons_count: 5, multi_destination_headhaul_verified: true, profile_revision: 59,
-    });
-    assert.equal(g1aUsWestUsd.status, 'sensitivity_only');
-
-    const econUsWestLedger = structuredClone(synthBatch.candidates[0].economics.scenarios[0].cost_ledger);
-    econUsWestLedger.headhaul = usWestUsdHh;
-    const plcLn = econUsWestLedger.lines.find(l => l.id === 'placement');
-    plcLn.amount_usd = 0;
-    plcLn.split_option = 'amazon_optimized';
-    plcLn.fee_basis = { ...(plcLn.fee_basis ?? {}), split_option: 'amazon_optimized' };
-    econUsWestLedger.multi_destination_headhaul_verified = true;
-    const econUsWestRes = calculateEconomics(econUsWestLedger, { profileRevision: 59, requireFeeBasis: false });
-    assert.equal(econUsWestRes.margin, null, 'calculateEconomics must hold pending when usd_per_unit us_west_single pairs with $0 placement');
-    assert.ok(econUsWestRes.pending_lines.includes('placement'));
-
-    const esBase = {
-      profile_revision: 59, id: 'es-bare-promo', saleable_unit: '1 organizer',
-      price_usd: 45, fx_cny_per_usd: 7.2, order_units: 100, goods_cny_per_unit: 42,
-      headhaul: { carton_count: 5, weight_per_carton_kg: 12, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 },
-      refund_fraction: 0.04, physical_return_fraction: 0.04, return_threshold: 0.081, returns_processing_usd: 0,
-      fee_category: 'Home and Kitchen', pkg: ISSUE23_STD_PKG, is_apparel_or_shoes: false, referral_terms: ISSUE23_REF_TERMS,
-      fulfillment_usd: 4.50, placement_usd: 0, placement_split_option: 'amazon_optimized',
-      storage: { cubic_feet_per_unit: 0.1389, rate_usd_per_cuft_month: 0.78, average_inventory_days: 45 },
-      operating_period: 'off_peak', operating_months: [2, 3, 4, 5, 6, 7, 8, 9, 10],
-      fee_context: { marketplace: 'US', currency: 'USD', package_ref: 'pkg-std', ...ISSUE23_WIN_2027 },
-      collection_rate: 0.006, other_applicable_usd: 0, specific_rights_conflict: false, strong_date_dependency: false,
-    };
-    const esFreightOnlyPromo = evaluateEarlyScreen({
-      ...esBase, bare_goods_screening: true, goods_first_order_promotion: false, first_order_promotion: true,
-    });
-    assert.equal(esFreightOnlyPromo.gate_status, 'pass');
-    assert.equal(esFreightOnlyPromo.cost_basis, 'bare_goods_1688');
-    const esAmbigPromo = evaluateEarlyScreen({ ...esBase, bare_goods_screening: true, first_order_promotion: true });
-    assert.equal(esAmbigPromo.gate_status, 'pending');
-
-    const solveNeedFreight = solveMinPriceForMargin2027({
-      pkg: ISSUE23_STD_PKG, fx_cny_per_usd: 7.2, headhaul_usd: 1.5, refund_fraction: 0.04,
-      fee_category: 'Home and Kitchen', referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006,
-      bare_goods_screening: false,
-      landed_domestic_quote: { goods_cny_total: 4200, domestic_freight_cny_total: null, actual_sets: 100, fx_cny_per_usd: 7.2, pkg: ISSUE23_STD_PKG },
-    });
-    assert.equal(solveNeedFreight.status, 'pending_domestic_freight');
-    assert.equal(solveNeedFreight.cost_basis, 'landed_domestic_explicit');
-
-    const lightHh = { carton_count: 2, weight_per_carton_kg: 12, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 };
-    const solveWithNote = solveMinPriceForMargin2027({
-      pkg: ISSUE23_STD_PKG, fx_cny_per_usd: 7.2, headhaul: lightHh, refund_fraction: 0.04,
-      fee_category: 'Home and Kitchen', referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006,
-      bare_goods_quote: { goods_cny_total: 4200, actual_sets: 100, fx_cny_per_usd: 7.2, pkg: ISSUE23_STD_PKG },
-    });
-    assert.equal(solveWithNote.status, 'verified');
-    assert.match(solveWithNote.advisory_replenishment_note ?? '', /50 kg/);
-
+  await withTempDirAsync('issue23-cli-', async dir => {
     const solveCliPath = join(dir, 'solve-min.json');
-    writeFileSync(solveCliPath, JSON.stringify({
-      pkg: ISSUE23_STD_PKG, fx_cny_per_usd: 7.2, headhaul: lightHh, refund_fraction: 0.04,
-      fee_category: 'Home and Kitchen', referral_terms: ISSUE23_REF_TERMS, collection_rate: 0.006,
-      bare_goods_quote: { goods_cny_total: 4200, actual_sets: 100, fx_cny_per_usd: 7.2, pkg: ISSUE23_STD_PKG },
-    }), 'utf8');
+    writeFileSync(solveCliPath, JSON.stringify(explicitFx), 'utf8');
     const solveRes = await runCliMem(['solve-min-price', '--db', join(dir, 'solve.sqlite'), '--input', solveCliPath]);
     assert.equal(solveRes.code, 0);
     const solveCliOut = JSON.parse(solveRes.stdout);
     assert.match(solveCliOut.advisory_replenishment_note ?? '', /50 kg/);
-
-    const expRecStore = openSelectionStore(join(dir, 'expired-rec.sqlite'));
-    try {
-      expRecStore.upsertCandidateForm({
-        form_id: 'f-exp-rec', product_family_key: 'f-exp-rec', label: 'Exp Rec', buyer_task: 'Task',
-        saleable_set_composition: [{ component_id: 'unit', qty_per_saleable_set: 1 }],
-      });
-      expRecStore.db.prepare(`
-        INSERT INTO sourcing_quotes_1688 (
-          quote_id, form_id, spec_version, sku_lines_json, order_plan_json, pack_multiple, moq_sets, actual_sets, actual_complete_sets,
-          goods_cny_total, domestic_freight_cny_total, pkg_json, fx_cny_per_usd, factory_id, spec_variant_key, kit_note,
-          goods_first_order_promotion, freight_first_order_promotion, lead_time_days, sensitive_freebie_flags_json,
-          redacted_destination, redacted_screenshot_path, redacted_webp_sha256, raw_readback_ref, observed_at, expires_at, quote_status, created_at
-        ) VALUES ('q-exp-ver','f-exp-rec',1,'[]',NULL,1,100,100,100,3500,NULL,NULL,7.2,'fac-exp','v1',NULL,0,0,7,'{}','广东深圳',NULL,NULL,'rb://e','2026-01-01T00:00:00Z','2026-02-01','verified','2026-01-01T00:00:00Z')
-      `).run();
-      const freshRec = expRecStore.recordSourcingQuote1688({
-        quote_id: 'q-fresh-40', form_id: 'f-exp-rec', factory_id: 'fac-new', spec_variant_key: 'v1',
-        observed_at: '2026-11-26T10:00:00Z', redacted_destination: '广东深圳',
-        goods_first_order_promotion: false, quote_status: 'verified',
-        goods_cny_total: 4000, domestic_freight_cny_total: null, fx_cny_per_usd: 7.2,
-        raw_readback_ref: 'rb://fresh',
-        ui_readback: DEFAULT_R59_UI_READBACK,
-        sku_lines: [{ component_id: 'unit', offer_id: 'o-f', sku_id: 's-f', factory_id: 'fac-new', pack_multiple: 1, qty_per_saleable_set: 1, moq_qty: 100, ordered_qty: 100, unit_price_cny: 40, regular_goods_promo_false: true }],
-      });
-      assert.equal(freshRec.quote.quote_status, 'verified', 'Fresh quote must NOT be superseded by an expired verified quote');
-    } finally {
-      expRecStore.close();
-    }
   });
+
+  for (const omitted of [false, true]) {
+    const batch = structuredClone(synthBatch);
+    const [candidate] = batch.candidates;
+    batch.candidates = [candidate];
+    for (const { cost_ledger: ledger } of candidate.economics.scenarios) {
+      if (ledger.source_inputs) delete ledger.source_inputs.domestic_per_unit_cny;
+      if (omitted) {
+        ledger.cost_basis = 'bare_goods_1688';
+        ledger.lines = ledger.lines.filter(line => line.id !== 'domestic_freight');
+        continue;
+      }
+      const freight = ledger.lines.find(line => line.id === 'domestic_freight');
+      Object.assign(freight, { amount_usd: 0, status: 'not_applicable', bare_goods_screening: true, basis: ISSUE23_EXPECTED_DISCLOSURE });
+      delete freight.components;
+      if (ledger.source_inputs) ledger.source_inputs.domestic_freight_advisory_note = '页面显示包邮（参考）';
+      const placement = ledger.lines.find(line => line.id === 'placement');
+      placement.amount_usd = 0;
+      placement.split_option = placement.fee_basis.split_option = 'amazon_optimized';
+      ledger.multi_destination_headhaul_verified = true;
+    }
+    const scored = scoreBatch(batch, r59Profile);
+    const card = scored.candidates.find(row => row.candidate_id === candidate.id);
+    assert.ok(card, 'Target candidate must be present by candidate_id');
+    assert.equal(card.qualification.counts_toward_target, true);
+    const html = renderReport(scored, batch, r59Profile);
+    assert.ok(html.includes(ISSUE23_EXPECTED_DISCLOSURE));
+    assert.ok(html.includes('1688百套裸货'));
+    assert.ok(html.includes('1688 裸货 + 头程'));
+    assert.doesNotMatch(html, /单件参考本金（1688 裸货 \+ 头程）[\s\S]{0,200}待补证/);
+  }
+});
+
+test('Issue #23: supplier promotions and explicit landed cost require separate evidence', () => {
+  const promotion = goods_first_order_promotion => normalizeCanonical1688QuoteInput(bindQuoteEvidence({
+    ...syntheticKitQuote, freight_first_order_promotion: true, goods_first_order_promotion,
+  }, { form_id: syntheticKitQuote.form_id }));
+  const freightOnly = promotion(false);
+  assert.equal(freightOnly.quote_status, 'verified');
+  assert.equal(freightOnly.pricing_basis, 'bare_goods_1688');
+  assert.equal(promotion('unknown').quote_status, 'pending');
+  assert.equal(promotion(true).quote_status, 'pending');
+
+  const solver = { ...issue23Terms, fx_cny_per_usd: 7.2, headhaul_usd: 1.5 };
+  const solveNeedFreight = solveMinPriceForMargin2027({
+    ...solver, bare_goods_screening: false, landed_domestic_quote: { ...issue23Quote, domestic_freight_cny_total: null },
+  });
+  assert.equal(solveNeedFreight.status, 'pending_domestic_freight');
+  assert.equal(solveNeedFreight.cost_basis, 'landed_domestic_explicit');
+  const hcNeedFreight = calculateProfitHealthcheck2027({
+    ...issue23Order, goods_cny_total: 4000, bare_goods_screening: false, headhaul_usd: 1.5,
+  });
+  assert.equal(hcNeedFreight.realized_2027_off_peak.status, 'pending_domestic_freight');
+  const hc1Set = calculateProfitHealthcheck2027({ ...issue23Order, order_units: 1, goods_cny_total: 40, headhaul_usd: 1.5 });
+  assert.equal(hc1Set.realized_2027_off_peak.status, 'needs_calculator_verification');
+
+  const promoSolve = solveMinPriceForMargin2027({
+    ...solver,
+    bare_goods_quote: { ...issue23Quote, goods_cny_total: 4000, goods_first_order_promotion: true, quote_status: 'rejected_promo' },
+  });
+  assert.equal(promoSolve.status, 'needs_calculator_verification');
+  const infeasibleBare = solveMinPriceForMargin2027({ ...solver, bare_goods_cny: 4000, max_search_price_usd: 40 });
+  assert.equal(infeasibleBare.status, 'infeasible');
+  assert.equal(infeasibleBare.calculator_name_zh, '按 1688 成本算保底定价');
+  assert.equal(infeasibleBare.cost_basis, 'bare_goods_1688');
+  assert.equal(infeasibleBare.bare_goods_disclosure, ISSUE23_EXPECTED_DISCLOSURE);
+});
+
+test('Issue #23: US-West rates cannot support nationwide placement, Kaiqi costs reflect steady replenishment', () => {
+  const gate = { ...issue23Terms, ...issue23Order };
+  const usWest = {
+    carton_count: 5, weight_per_carton_kg: 12, rate_cny_per_kg: 8.48, surcharge_cny_per_kg: 0,
+    bond_cny_per_kg: 1, destination_scope: 'us_west_single',
+  };
+  const conflicting = { headhaul: usWest, headhaul_rate_cny_per_kg: 10, headhaul_destination_scope: 'nationwide' };
+  assert.equal(lookupBulkyPlacementFee2027({
+    ...conflicting, pkg: ISSUE23_STD_PKG, inbound_window: ISSUE23_WIN_2027.inbound,
+    split_option: 'amazon_optimized', multi_destination_headhaul_verified: true,
+  }).status, 'sensitivity_only');
+  const spoof = { ...conflicting, placement_split_option: 'amazon_optimized' };
+  assert.notEqual(estimateGate1A2027({ ...gate, ...spoof }).status, 'verified');
+  const hcSpoof = calculateProfitHealthcheck2027({ ...issue23Order, ...spoof, goods_cny_total: 4000 });
+  assert.notEqual(hcSpoof.realized_2027_off_peak.status, 'verified');
+
+  const usWestUsdHh = { usd_per_unit: 0.70, bond_included: true, destination_scope: 'us_west_single' };
+  const g1aUsWestUsd = estimateGate1A2027({
+    ...gate, headhaul: usWestUsdHh, placement_split_option: 'amazon_optimized',
+    identical_cartons_count: 5, multi_destination_headhaul_verified: true, profile_revision: 59,
+  });
+  assert.equal(g1aUsWestUsd.status, 'sensitivity_only');
+
+  const econUsWestLedger = structuredClone(synthBatch.candidates[0].economics.scenarios[0].cost_ledger);
+  econUsWestLedger.headhaul = usWestUsdHh;
+  const plcLn = econUsWestLedger.lines.find(l => l.id === 'placement');
+  plcLn.amount_usd = 0;
+  plcLn.split_option = 'amazon_optimized';
+  plcLn.fee_basis = { ...(plcLn.fee_basis ?? {}), split_option: 'amazon_optimized' };
+  econUsWestLedger.multi_destination_headhaul_verified = true;
+  const econUsWestRes = calculateEconomics(econUsWestLedger, { profileRevision: 59, requireFeeBasis: false });
+  assert.equal(econUsWestRes.margin, null, 'calculateEconomics must hold pending when usd_per_unit us_west_single pairs with $0 placement');
+  assert.ok(econUsWestRes.pending_lines.includes('placement'));
+
+  const light4x5 = { carton_count: 4, weight_per_carton_kg: 5, rate_cny_per_kg: 10.0, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1.0 };
+  assert.equal(estimateGate1A2027({
+    ...gate, steady_state_replenishment: false, headhaul: light4x5,
+  }).status, 'needs_calculator_verification');
+  const steadyWithRateTableMeta = computeHeadhaulWithA4Rules({
+    ...light4x5,
+    steady_state_replenishment: true,
+    small_shipment_threshold_kg: 50,
+    small_shipment_surcharge_cny_per_kg: 3,
+    small_carton_threshold_kg: 8,
+    small_carton_surcharge_cny_per_carton: 20,
+  }, 7.2, 100, { isR58: true, isR59: true });
+  assert.equal(steadyWithRateTableMeta.a4_applied.steady_state_replenishment, true);
+  assert.equal(steadyWithRateTableMeta.a4_applied.below_50kg_small_shipment, false);
+  assert.equal(steadyWithRateTableMeta.a4_applied.below_8kg_outer_carton, false);
+  assert.ok(Math.abs(steadyWithRateTableMeta.amount_usd - ((20 * 11) / 100 / 7.2)) < 1e-6);
+
+  const kaiqiDefaultChg = { destination_scope: 'nationwide_multi_warehouse', chargeable_kg_per_unit: 0.60, bond_cny_per_kg: 1.0 };
+  const hhDef = computeHeadhaulWithA4Rules(kaiqiDefaultChg, 7.2, 100, { isR58: true, isR59: true });
+  assert.ok(Math.abs(hhDef.amount_usd - (0.60 * 11 / 7.2)) < 1e-6);
+  const g1aDef = estimateGate1A2027({ ...gate, headhaul: kaiqiDefaultChg, profile_revision: 59 });
+  assert.equal(g1aDef.status, 'verified');
+  assert.equal(g1aDef.components.placement.selected_usd, 0);
+  assert.equal(g1aDef.components.headhaul.amount_usd, hhDef.amount_usd);
+  const healthcheck = headhaul => calculateProfitHealthcheck2027({ ...issue23Order, goods_cny_total: 4200, headhaul });
+  assert.equal(healthcheck(kaiqiDefaultChg).realized_2027_off_peak.status, 'verified');
+  const hcKaiqiDefault = healthcheck({
+    carton_count: 5, weight_per_carton_kg: 12, destination_scope: 'nationwide_multi_warehouse', bond_cny_per_kg: 1,
+  });
+  assert.equal(hcKaiqiDefault.realized_2027_off_peak.status, 'verified');
+  assert.match(hcKaiqiDefault.advisory_replenishment_note ?? '', /50 kg/, '60 kg / 5 warehouses (<50 kg/dest) must surface replenishment note in profit-check');
+});
+
+test('Issue #23: the minimum price reflects the actual 200-set MOQ', t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  store.upsertCandidateForm({
+    form_id: 'f-200', product_family_key: 'f-200', label: '200-set MOQ', buyer_task: 'Task',
+    saleable_set_composition: [component('unit', 1)],
+  });
+  const { quote } = store.recordSourcingQuote1688(makeSingleSkuCheckout({
+    quote_id: 'q-200', form_id: 'f-200', factory_id: 'fac-200', observed_at: '2026-11-26T10:00:00Z',
+    quote_status: 'verified', domestic_freight_cny_total: null, fx_cny_per_usd: 7.2, pkg: ISSUE23_STD_PKG,
+    raw_readback_ref: 'rb://200', target_sets: 200, freight_first_order_promotion: undefined,
+    sku: { component_id: 'unit', offer_id: 'o200', sku_id: 's200', factory_id: 'fac-200',
+      pack_multiple: 200, moq_qty: 200, ordered_qty: 200, unit_price_cny: 90 },
+  }));
+  const headhaul = { actual_weight_kg_total: 80, rate_cny_per_kg: 10, surcharge_cny_per_kg: 0, bond_cny_per_kg: 1 };
+  const input = { ...issue23Terms, bare_goods_quote: quote, fx_cny_per_usd: 7.2, headhaul };
+  const direct = solveMinPriceForMargin2027({ ...input, order_units: 200, headhaul: { ...headhaul, order_units: 200 } });
+  const inferred = solveMinPriceForMargin2027(input);
+  assert.equal(direct.status, 'verified');
+  assert.equal(inferred.feasible_min_price_usd, direct.feasible_min_price_usd);
+});
+
+test('Issue #23: a cheaper expired quote cannot suppress a current quote at the same cutoff', t => {
+  const old = { factory: 'fac-exp', id: 'q-exp-ver', price: 35, observed: '2026-01-01T00:00:00Z', expires: '2026-02-01' };
+  const current = { factory: 'fac-new', id: 'q-fresh-40', price: 40, observed: '2026-11-26T10:00:00Z' };
+  // Chronological imports can use the receipt date. A replay fixes one date in both orders.
+  const cutoff = { asOfDate: '2026-11-26' };
+  const chronological = [old, current];
+  for (const [rows, options] of [[chronological], [chronological, cutoff], [chronological.toReversed(), cutoff]]) {
+    const store = openSelectionStore(':memory:');
+    t.after(() => store.close());
+    store.upsertCandidateForm({
+      form_id: 'f-exp-rec', product_family_key: 'f-exp-rec', label: 'Exp Rec', buyer_task: 'Task',
+      saleable_set_composition: [component('unit', 1)],
+    });
+    for (const { id, factory, observed, expires, price } of rows) {
+      const input = makeSingleSkuCheckout({
+        quote_id: id, form_id: 'f-exp-rec', factory_id: factory, spec_variant_key: 'v1',
+        observed_at: observed, expires_at: expires, quote_status: 'verified', domestic_freight_cny_total: null,
+        fx_cny_per_usd: 7.2, raw_readback_ref: 'rb://' + id,
+        sku: { component_id: 'unit', offer_id: id, sku_id: id, factory_id: factory, unit_price_cny: price },
+      });
+      const { quote } = store.recordSourcingQuote1688(input, options);
+      assert.equal(quote.quote_status, 'verified');
+    }
+    const quotes = store.getQuotesForForm('f-exp-rec');
+    assert.equal(quotes.length, 2);
+    assert.equal(quotes.find(row => row.quote_id === current.id).quote_status, 'verified');
+  }
 });
 
 test('SP-API calibration preserves zero placement fees and recalculates carton headhaul in reports', async () => {
@@ -2110,41 +1916,45 @@ test('SP-API calibration preserves zero placement fees and recalculates carton h
         return c;
       };
 
-      const ingHeavier = ingestTrialSpecification({
-        profile_revision: 59, allow_synthetic_without_receipts: true, evidence: synthBatch.evidence,
-        candidates: [{
-          candidate: makeSpCand('cand-sp-heavier', 15),
-          sp_api_calibration_inputs: {
-            asin: 'B0SYNSP001', price_usd: 45,
-            catalogItemRaw: {
-              asin: 'B0SYNSP001',
-              dimensions: [{ marketplaceId: 'ATVPDKIKX0DER', package: { length: { value: 10, unit: 'inches' }, width: { value: 8, unit: 'inches' }, height: { value: 3, unit: 'inches' }, weight: { value: 2.0, unit: 'pounds' } } }],
-            },
-          },
-        }],
-      }, r59Profile, { store: spStore });
+      function calibrate(candidate, pkg) {
+        const { asin, dimensions } = makeSpApiCatalogItem({ asin: 'B0SYNSP001', ...pkg });
+        return ingestTrialSpecification({
+          profile_revision: 59, allow_synthetic_without_receipts: true, evidence: synthBatch.evidence,
+          candidates: [{
+            candidate,
+            sp_api_calibration_inputs: { asin, price_usd: 45, catalogItemRaw: { asin, dimensions } },
+          }],
+        }, r59Profile, { store: spStore });
+      }
+
+      const ingHeavier = calibrate(makeSpCand('cand-sp-heavier', 15), { length: 10, width: 8, height: 3, weight: 2 });
       const lHeavier = ingHeavier.batch.candidates[0].economics.scenarios[0].cost_ledger;
       assert.equal(lHeavier.lines.find(l => l.id === 'placement').amount_usd, 0, 'SP-API calibration must preserve steady-state $0 amazon_optimized placement');
       const hhHeavierAmt = lHeavier.lines.find(l => l.id === 'headhaul').amount_usd;
       assert.ok(hhHeavierAmt > 1.35 && hhHeavierAmt < 1.42, `Expected SP-API 2.0 lb headhaul ~$1.386, got ${hhHeavierAmt}`);
 
-      const ingLighter = ingestTrialSpecification({
-        profile_revision: 59, allow_synthetic_without_receipts: true, evidence: synthBatch.evidence,
-        candidates: [{
-          candidate: makeSpCand('cand-sp-lighter', 15),
-          sp_api_calibration_inputs: {
-            asin: 'B0SYNSP001', price_usd: 45,
-            catalogItemRaw: {
-              asin: 'B0SYNSP001',
-              dimensions: [{ marketplaceId: 'ATVPDKIKX0DER', package: { length: { value: 8, unit: 'inches' }, width: { value: 6, unit: 'inches' }, height: { value: 2, unit: 'inches' }, weight: { value: 1.0, unit: 'pounds' } } }],
-            },
-          },
-        }],
-      }, r59Profile, { store: spStore });
-      const lLighter = ingLighter.batch.candidates[0].economics.scenarios[0].cost_ledger;
+      const unbound = makeSpCand('cand-sp-lighter', 15);
+      unbound.economics.scenarios[0].package_source = 'owner_confirmed_sample';
+      const ingLighter = calibrate(unbound, { length: 8, width: 6, height: 2, weight: 1 });
+      const calibrated = ingLighter.batch.candidates[0].economics.scenarios[0];
+      assert.equal(calibrated.package_source, 'sp_api_catalog', 'an unbound label cannot certify an owner sample');
+      const lLighter = calibrated.cost_ledger;
       assert.equal(lLighter.lines.find(l => l.id === 'placement').amount_usd, 0);
       const hhLighterAmt = lLighter.lines.find(l => l.id === 'headhaul').amount_usd;
-      assert.ok(Math.abs(hhLighterAmt - ((60 * 11) / 100 / 7.2)) < 1e-6, `Lighter SP-API unit weight must not underbill 60 kg master carton ($0.9167), got ${hhLighterAmt}`);
+      assert.ok(Math.abs(hhLighterAmt - (0.453592 * 11 / 7.2)) < 1e-6,
+        'an official lighter box replaces the earlier carton estimate');
+
+      const oldQuote = makeSpCand('cand-factory-only', 15);
+      oldQuote.economics.scenarios[0].package_source = 'factory_quote';
+      const isolated = ingestTrialSpecification({
+        profile_revision: 59, allow_synthetic_without_receipts: true, evidence: synthBatch.evidence,
+        candidates: [{ candidate: oldQuote }],
+      }, r59Profile).batch.candidates[0];
+      assert.equal(isolated.selection_hold, 'pending_evidence');
+      const held = isolated.economics.scenarios[0];
+      assert.equal(held.cost_ledger.pkg, undefined);
+      assert.equal(held.cost_ledger.lines.find(line => line.id === 'headhaul').amount_usd, null);
+      assert.equal(held.cost_ledger.lines.find(line => line.id === 'fulfillment').amount_usd, null);
     } finally {
       spStore.close();
     }
@@ -2176,6 +1986,15 @@ test('SP-API calibration preserves zero placement fees and recalculates carton h
     assert.ok(pHtml.includes('保30%裸货上限'), 'Stress scenario on bare-goods card must render 保30%裸货上限');
     assert.ok(pHtml.includes(ISSUE23_EXPECTED_DISCLOSURE), 'Pending bare-goods card must render mandatory bare-goods disclosure');
     assert.ok(pHtml.includes('--m4:"1688百套裸货"'), 'Mobile CSS @container override must match bare-goods overview header');
+
+    // A pending card can have a reference price and no quote or cost ledger at all.
+    const waiting = structuredClone(pendingBareBatch);
+    for (const scenario of waiting.candidates[0].economics.scenarios) delete scenario.cost_ledger;
+    delete waiting.candidates[0].economics.stress_scenarios;
+    const card = renderReport(scoreBatch(waiting, r59Profile), waiting, r59Profile).split('<article class="candidate"')[1];
+    assert.match(card, /1688百套裸货/);
+    assert.match(card, /保 30% 毛利对应 1688 裸货上限/);
+    assert.doesNotMatch(card, /1688百套含运|到深封顶|到深含运采购上限/);
   });
 });
 

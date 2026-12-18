@@ -1,19 +1,18 @@
 import { readFileSync } from 'node:fs';
 import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
-import { rebaseCardEvidence, resolveWorkflowImages } from './selection-artifacts.mjs';
+import { readCardArtifact, rebaseCardEvidence, resolveWorkflowImages } from './selection-artifacts.mjs';
 import { dirname, resolve } from 'node:path';
-import { comparablePageObservation, comparableSearchAt, monthlySales } from './comparable-demand.mjs';
+import { comparablePageObservation, comparableSearchAt, monthlySales, preferredSalesRow } from './comparable-demand.mjs';
 import { resolveTargetChildSalesObservation, validEvidenceDate, toUsSiteCalendarDate, calendarDayDiff, isWrittenReviewRow, listingRatingCount, reportedVariationCount,
-  trailing30DayWindow, calendarMonthWindow, latestObservations } from './observations.mjs';
+  writtenReviewOrigin, writtenReviewRows, trailing30DayWindow, calendarMonthWindow, latestObservations } from './observations.mjs';
 import { latestPublicDesignGrants, patentObservationDay } from './design-patent-scope.mjs';
 import { variantSkuTokens, verifyReviewVariantOwnership } from './provider-guards.mjs';
 import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
-import { packageWithBareWeightFloor } from './evergreen-scenario.mjs';
 import { invalid1688ReadbackField } from './contracts.mjs';
 import { listingDiscountTerms, pricingReferencePeer, referencePriceEvidence, resolveAgeDays, resolveFulfillment, resolveListingNetPrice, searchListingPackage, splitSearchPageSubForms } from './price-band.mjs';
 import { collectCatalogItemNodes, extractSpApiPeerPackagesFromRawPayloads } from './adapters/sp-api.mjs';
 import { categoryReturnForLeaf } from './adapters/category-return.mjs';
-import { computeIntraBandFeeCliffOffers2027, computeMatchedPeerMedianPackage, lookupVerified2027ReturnThreshold } from './fba-calculator.mjs';
+import { computeIntraBandFeeCliffOffers2027, computeMatchedPeerMedianPackage, lookupVerified2027ReturnThreshold, screeningGoodsCnyTotal } from './fba-calculator.mjs';
 import { parseSellerSpriteKeepaPayload, utcObservationDay } from './adapters/keepa.mjs';
 import { checkSelectionPriceCoverage, scenarioAsins } from './peer-comparability-rulings.mjs';
 import { hasEnvelopeFailureMarkers, isFailedOrEmptyRawReceipt, isFailedUnwrappedBody,
@@ -26,12 +25,13 @@ import { batchValidationInput } from './openai/batch-workflow.mjs';
 import { legacyLunaTriageId, legacyResponseRequestIds, legacyWireBindsWorkflow,
   workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import {
-  buildArchivedStage1DecisionsRequests, buildArchivedSplitStage1DecisionsRequests, buildStage1DecisionsRequests, canonicalWorkflowTaskName, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
+  stage1DecisionBuilders, previousPeerTriageRequest,
+  canonicalWorkflowTaskName, MAX_CONTACT_SHEET_TILES, parseWorkflowTaskResult,
   freezeWorkflowTaskContext, normalizeUsDesignPatentId, prepareWorkflowTaskRequest, workflowReceiptTask,
 } from './openai/workflow-tasks.mjs';
 import { canonicalJson, sha256Hex, isPlainObject, normalizeQueryKey, finite } from './utils/objects.mjs';
 
-import { PASSED_1688_VISION_VERDICTS } from './sourcing-factories.mjs';
+import { acceptedKitVision, completeQuoteSets, ownerConfirmedSamplePackage, quoteCompetitionKey, uncompetitiveQuoteIds } from './sourcing-factories.mjs';
 
 const asinOf = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
 
@@ -88,13 +88,19 @@ function pageReceipt(reader, file, inline) {
   return { raw: inline, body: unwrapMcpEnvelope(inline), canonicalSha, ref: canonicalSha };
 }
 
-function readComparablePages({ pages = [], page_files = [] } = {}, reader, registered, receiptLedger, window) {
-  const receipts = [...page_files.map(file => pageReceipt(reader, file)), ...pages.map(page => pageReceipt(reader, null, page))];
-  if (registered && receipts.slice(page_files.length).some(row => !registered.has(row.canonicalSha))) return [];
-  return receipts.map(receipt => {
+export function demandPageReceipts({ pages = [], page_files = [] } = {}, reader) {
+  return [...page_files.map(file => pageReceipt(reader, file)), ...pages.map(page => pageReceipt(reader, null, page))];
+}
+
+export function readComparableSearch(input, reader, registered, receiptLedger, window) {
+  const receipts = demandPageReceipts(input, reader);
+  const fileCount = input?.page_files?.length ?? 0;
+  if (registered && receipts.slice(fileCount).some(row => !registered.has(row.canonicalSha))) return comparableSearchAt([], window);
+  const pages = receipts.map(receipt => {
     if (isFailedOrEmptyRawReceipt(receipt.raw)) throw new Error('Comparable search page is unavailable.');
     return boundAsinPage(receipt, receiptLedger, window);
   });
+  return comparableSearchAt(pages, window);
 }
 
 export function extractKeepaFactsByAsinFromPayloads(rawPayloads = [], {
@@ -304,15 +310,16 @@ function extractWirePayload(result, descriptor) {
   const raw = result?.output !== undefined ? result.output : result;
   const candidateSchemas = [
     descriptor?.schema,
+    ...(descriptor?.archivedSchemas ?? []).toReversed(),
     descriptor?.v1Schema,
     descriptor?.archivedSchema,
-    ...(Array.isArray(descriptor?.archivedSchemas) ? descriptor.archivedSchemas : []),
   ].filter(Boolean);
   const matchesSchemaVersion = schema => {
     const sv = schema?.properties?.schema_version;
     if (!sv || raw?.schema_version == null) return false;
     return sv.const === raw.schema_version || (Array.isArray(sv.enum) && sv.enum.includes(raw.schema_version));
   };
+  // Several archived wire formats share a schema_version. Preserve the most recent normalized fields.
   const versionMatched = candidateSchemas.find(matchesSchemaVersion);
   if (versionMatched) return wireFields(raw, versionMatched);
   if (candidateSchemas.length <= 1) return wireFields(raw, descriptor?.schema);
@@ -322,20 +329,21 @@ function extractWirePayload(result, descriptor) {
 
 function descriptorRequestBuilders(descriptor) {
   if (!descriptor) return [];
-  return [
-    ...(Array.isArray(descriptor.archivedRequests) ? descriptor.archivedRequests : []),
-    descriptor.archivedRequest,
-    descriptor.buildRequest,
-  ].filter(Boolean);
+  const archive = descriptor.archivedRequests?.length ? descriptor.archivedRequests : [descriptor.archivedRequest];
+  return [descriptor.buildRequest, ...archive].filter(Boolean);
+}
+
+function receiptBuilderInput(task, input, descriptor, build) {
+  return freezeWorkflowTaskContext(task, input, build.inputProjection ?? { archived: build !== descriptor.buildRequest });
 }
 
 function historicSubmissionModel(task, input, options, requestId, accountScope, allowLegacyId) {
   const descriptor = workflowReceiptTask(canonicalWorkflowTaskName(task));
   // Reproduce the signed v1/v2/archived protocol, including candidate revision and any image/ASIN/patent binding.
-  for (const build of new Set(descriptorRequestBuilders(descriptor))) {
+  for (const build of descriptorRequestBuilders(descriptor)) {
     let admitted, request;
     try {
-      admitted = freezeWorkflowTaskContext(task, input, { archived: build !== descriptor.buildRequest });
+      admitted = receiptBuilderInput(task, input, descriptor, build);
       request = build(admitted, options);
     } catch (error) {
       if (error instanceof TypeError) continue;
@@ -351,6 +359,7 @@ function historicSubmissionModel(task, input, options, requestId, accountScope, 
 // Validate each line against the input actually paired with its custom_id, including
 // mixed Batch receipts where some items were fulfilled locally before submission.
 export function readSelectionWorkflowLine(packet, expectedTask, { form = null, waveId = null, baseDir = process.cwd(), receiptLedger = null,
+  ownerSampleChecks,
   inputBaseDir = baseDir, imagePaths, evidenceReader = new CanonicalEvidenceReader(baseDir) } = {}) {
   const receipt = artifact(packet, 'receipt', baseDir, evidenceReader);
   const outputSha = verifiedWorkflowReceipt(packet, receipt, baseDir, evidenceReader);
@@ -420,7 +429,7 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
     const saved = canonicalJson(savedContext.input);
     const descriptor = workflowReceiptTask(canonicalTask);
     const matches = descriptorRequestBuilders(descriptor).some(build => {
-      const frozen = freezeWorkflowTaskContext(task, input, { archived: build !== descriptor.buildRequest });
+      const frozen = receiptBuilderInput(task, input, descriptor, build);
       if (saved === canonicalJson(frozen)) return true;
       try { return saved === canonicalJson(batchValidationInput(frozen, build(frozen, options))); }
       catch (error) { if (error instanceof TypeError) return false; throw error; }
@@ -437,8 +446,7 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
   let archived = false;
   if (canonicalTask === 'return-cause-diagnosis' || canonicalTask === 'review-judge') {
     const prepared = prepareWorkflowTaskRequest(task, input, options);
-    const currentId = workflowLogicalRequestId(requestTask, prepared.input, prepared.request, accountScope);
-    archived = (source.logical_request_id ?? requestId) !== currentId;
+    archived = prepared.usesArchivedInput(source.logical_request_id ?? requestId, accountScope, requestTask);
   }
   let parsed;
   if (native) {
@@ -449,7 +457,34 @@ export function readSelectionWorkflowLine(packet, expectedTask, { form = null, w
     if (canonicalJson(result) !== expected && canonicalJson(parseWorkflowTaskResult(task, wire, input, { archived })) !== expected) return null;
     parsed = recorded;
   } else parsed = parseWorkflowTaskResult(task, wire, input, { archived });
-  return { input, result: parsed, receipt_sha256: outputSha, model };
+  const line = { input, result: parsed, receipt_sha256: outputSha, model };
+  // V5 used one value for both unresolved blockers and factory questions.
+  // A separate owner decision can clarify only that exact prior request.
+  if (canonicalTask === 'rights-prescreen') {
+    const reused = packet.custom_id != null && source.reused_from_ledger === true;
+    const originalId = reused ? source.logical_request_id : requestId;
+    const prepared = prepareWorkflowTaskRequest(task, input, options);
+    // Product photos alone did not ask the pre-V7 screener for an image/text ruling.
+    if (input.images?.length && workflowLogicalRequestId(task, prepared.input, prepared.request, accountScope) === originalId) {
+      line.reviewedDesignImages = true;
+    }
+    if (!form?.spec_sha256 || input.spec_sha256 !== form.spec_sha256 || !parsed.output?.remaining_checks) return line;
+    for (const build of prepared.archivedRequests.toReversed()) {
+      const request = build(prepared.input);
+      if (request.text.format.name !== 'rights_and_compliance_prescreener_v5') continue;
+      if (workflowLogicalRequestId(task, prepared.input, request, accountScope) === originalId) {
+        line.owner_sample_check_sha256 = sha256Hex(canonicalJson({
+          logical_request_id: originalId, custom_id: reused ? null : packet.custom_id ?? null, output: parsed.output,
+        }));
+        const decision = ownerSampleChecks?.[line.owner_sample_check_sha256];
+        if (decision?.form_id === form.form_id && decision.spec_sha256 === form.spec_sha256) {
+          line.ownerSampleChecks = decision;
+        }
+      }
+      break;
+    }
+  }
+  return line;
 }
 
 export function boundContactSheets(packet, input, listings, receipt, baseDir, { db, allowMetadata = false, evidenceReader = new CanonicalEvidenceReader(baseDir) } = {}) {
@@ -467,19 +502,23 @@ export function boundContactSheets(packet, input, listings, receipt, baseDir, { 
     imageDetail: packet.detail ?? 'high',
     ...(images.length > 1 ? { contactSheetDataUrls: images } : { contactSheetDataUrl: images[0] ?? null }),
   };
-  return [buildStage1DecisionsRequests, buildArchivedSplitStage1DecisionsRequests, buildArchivedStage1DecisionsRequests].some(build => {
+  let versions;
+  try { versions = stage1DecisionBuilders(buildParams); } catch { return false; }
+  return [versions.current, versions.split, versions.combined].some(build => {
     let requests;
-    try { requests = build(buildParams); } catch { return false; }
+    try { requests = build(); } catch { return false; }
     return requests.length === receipt.receipts?.length && requests.every((request, i) => {
-    const row = receipt.receipts[i];
-    if (row?.status !== 'completed' || !(row.content_status === 'usable' || allowMetadata && row.content_status === 'refused')) return false;
-    if (row.logical_request_id === workflowLogicalRequestId('luna-triage', input, request, packet.account_scope)) return true;
-    if (typeof row.logical_request_id !== 'string' || !row.logical_request_id.startsWith('cli-triage-') ||
-        images.length > 1 || !legacyWireBindsWorkflow(input, request) ||
-        (images.length && !images[0].startsWith('data:image/png;base64,'))) return false;
-    const legacyId = legacyLunaTriageId({ accountScope: packet.account_scope, candidates, input, detail: packet.detail ?? 'high',
-      sheetBytes: images.map(url => Buffer.from(url.slice('data:image/png;base64,'.length), 'base64')) });
-    return row.logical_request_id === legacyId + '-chunk-' + (i + 1);
+      const row = receipt.receipts[i];
+      if (row?.status !== 'completed' || !(row.content_status === 'usable' || allowMetadata && row.content_status === 'refused')) return false;
+      if (row.logical_request_id === workflowLogicalRequestId('luna-triage', input, request, packet.account_scope)) return true;
+      const prior = build === versions.current && previousPeerTriageRequest(request);
+      if (prior && row.logical_request_id === workflowLogicalRequestId('luna-triage', input, prior, packet.account_scope)) return true;
+      if (typeof row.logical_request_id !== 'string' || !row.logical_request_id.startsWith('cli-triage-') ||
+          images.length > 1 || !legacyWireBindsWorkflow(input, request) ||
+          (images.length && !images[0].startsWith('data:image/png;base64,'))) return false;
+      const legacyId = legacyLunaTriageId({ accountScope: packet.account_scope, candidates, input, detail: packet.detail ?? 'high',
+        sheetBytes: images.map(url => Buffer.from(url.slice('data:image/png;base64,'.length), 'base64')) });
+      return row.logical_request_id === legacyId + '-chunk-' + (i + 1);
     });
   });
 }
@@ -501,9 +540,42 @@ export function* peerMatchPackets(proof, baseDir, evidenceReader = new Canonical
   }
 }
 
-function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedAsins, evidenceReader) {
+function checkedDateRisk(listing, decision, digest) {
+  const declared = listing.strong_date_dependency === true || listing.strict_holiday_disposable === true;
+  if (!declared && !(decision?.gate0_status === 'allowed' && !decision.gate0_refused &&
+      !decision.needs_terra_gate0_confirmation && decision.gate0_holiday_disposable_probability === 0)) return null;
+  return { value: declared, unit: 'boolean', evidence: [digest] };
+}
+
+// A discovered ASIN need not appear in the subsequent comparable search. Only reuse its own
+// signed intake decision in this batch. Never transfer a peer's result to the target.
+function intakeDateCheck(ledger, batchId, asin) {
+  if (!batchId || !asin || !ledger?._hasTable?.('selection_wave_artifacts')) return null;
+  const rows = ledger.db.prepare(`SELECT wave_id, artifact_json FROM selection_wave_artifacts
+    WHERE batch_id=? AND step='Stage1Decisions' AND instr(artifact_json,?)>0 ORDER BY rowid DESC`).iterate(batchId, asin);
+  for (const row of rows) {
+    const { status, receipt: packet, base_dir: dir } = readCardArtifact(ledger.db, row.artifact_json);
+    if (status !== 'verified' || !packet || !dir) continue;
+    const reader = new CanonicalEvidenceReader(dir);
+    const input = artifact(packet, 'input', dir, reader);
+    const receipt = artifact(packet, 'receipt', dir, reader);
+    const listings = Array.isArray(input) ? input : input?.candidates ?? input?.listings ?? input?.items;
+    if (!Array.isArray(listings) || (input.wave_id && input.wave_id !== row.wave_id)) continue;
+    const index = listings.findIndex(item => asinOf(item.asin ?? item.candidate_id) === asin);
+    if (index < 0) continue;
+    const decision = receipt?.triage?.items?.[index];
+    if (asinOf(decision?.candidate_id) !== asin || receipt.status !== 'ready' || receipt.content_status !== 'usable' ||
+        !boundContactSheets(packet, input, listings, receipt, dir, { allowMetadata: true, db: ledger.db, evidenceReader: reader })) return null;
+    return checkedDateRisk(listings[index], decision, sha256Hex(canonicalJson(receipt)));
+  }
+  return null;
+}
+
+function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedAsins, evidenceReader, physicalExclusions) {
   const selected = new Set(), excluded = new Set(), uncertain = new Set(), inspected = new Set(), zoom = new Set();
+  const dateChecks = new Map();
   const q31Selected = new Set(), flexiblePricing = new Set(), priceOnly = new Set();
+  const substitutes = new Set();
   const preExcluded = new Set([...(preExcludedAsins ?? [])].map(asinOf).filter(Boolean));
   const subFormByAsin = new Map();
   let offset = 0;
@@ -521,6 +593,7 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
       continue;
     }
     const byId = new Map(results.map(row => [asinOf(row.candidate_id), row]));
+    const sheetDigest = sha256Hex(canonicalJson(receipt));
     for (const [index, listing] of listings.entries()) {
       const asin = asinOf(listing.asin ?? listing.candidate_id);
       const row = byId.get(asin);
@@ -533,6 +606,8 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
         continue;
       }
       inspected.add(asin);
+      const dateCheck = checkedDateRisk(listing, row, sheetDigest);
+      if (dateCheck) dateChecks.set(asin, dateCheck);
       if (preExcluded.has(asin)) {
         excluded.add(asin);
         continue;
@@ -545,8 +620,12 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
     }
     offset += listings.length;
   }
+  // Stage-one decoys and explicit removals apply to every use. A later
+  // retail-set mismatch can still supply demand for a buying substitute.
+  const nonSubstitutes = new Set([...excluded, ...preExcluded]);
   const matched = new Set();
   const visualByAsin = new Map();
+  const physicalFlags = new Map();
   const targetFormId = form?.form_id ? String(form.form_id).trim() : null;
   const admitMatch = (asin, photos, result, mainPhoto) => {
     if (preExcluded.has(asin)) {
@@ -559,7 +638,7 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
       return;
     }
     matched.add(asin);
-    visualByAsin.set(asin, { prior_visual_verdict: result.verdict,
+    visualByAsin.set(asin, { prior_visual_verdict: result.verdict, prior_visual_reason: result.reason,
       main_image_ref: 'sha256:' + sha256Hex(Buffer.from(mainPhoto.split(',')[1], 'base64')) });
     if (typeof result.sub_form_id === 'string' && result.sub_form_id.trim()) {
       subFormByAsin.set(asin, result.sub_form_id.trim());
@@ -574,20 +653,33 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
     const wrongSubForm = hasDifferentSubForm && !['pure_color_sibling', 'target_complete_kit'].includes(role);
     const flexible = ['approximate_match', 'functional_comparable'].includes(result.verdict);
     const q31Comparable = result.comparable_for_q31 === true;
-    const priceComparable = q31Comparable || result.comparable_for_price === true;
     const differentSubForm = role === 'size_or_bundle_variant' || wrongSubForm;
-    const definitelyIncompatible = result.verdict === 'mismatch' || ['accessory_or_refill_decoy', 'unrelated_hijack'].includes(role);
-    if (definitelyIncompatible) excluded.add(asin);
+    const decoy = ['accessory_or_refill_decoy', 'unrelated_hijack'].includes(role);
+    const mismatch = result.verdict === 'mismatch';
+    // A signed physical correction rules out this price and package. A separate
+    // buying-substitute judgment survives. Older peers lacking one stay uncertain.
+    const disputed = physicalExclusions.has(asin);
+    const demand = decoy ? false : result.comparable_for_demand ?? (disputed ? 'unknown' : mismatch ? false : result.comparable_for_q31);
+    if (demand === true) substitutes.add(asin);
+    if (demand === false) nonSubstitutes.add(asin);
+    if (decoy || mismatch) excluded.add(asin);
     else if (result.verdict === 'unknown') uncertain.add(asin);
-    else if (differentSubForm && !(flexible && result.comparable_for_price === true)) excluded.add(asin);
-    else if ((result.verdict === 'exact_match' || flexible) && priceComparable) {
-      selected.add(asin);
-      if (differentSubForm || !q31Comparable || (flexible && hasDifferentSubForm && role !== 'pure_color_sibling')) priceOnly.add(asin);
-      else q31Selected.add(asin);
-      if (flexible) flexiblePricing.add(asin);
-    } else if (result.comparable_for_q31 === 'unknown' || result.comparable_for_price === 'unknown') uncertain.add(asin);
-    else if (result.comparable_for_q31 === false || result.comparable_for_price === false) excluded.add(asin);
-    else complete = false;
+    else {
+      const price = result.comparable_for_price ?? (differentSubForm ? false : result.comparable_for_q31);
+      const physical = !differentSubForm && result.verdict !== 'functional_comparable' &&
+        (result.comparable_for_package ?? (q31Comparable && !flexible)) === true;
+      if (q31Comparable && demand === true) q31Selected.add(asin);
+      if (disputed) return;
+      if (price === true) selected.add(asin);
+      if (price === true && demand !== true) priceOnly.add(asin);
+      if (flexible || differentSubForm) flexiblePricing.add(asin);
+      if (physical) {
+        const { contains_wood_or_bamboo, contains_magnet, fba_rate_card_family } = result;
+        physicalFlags.set(asin, { contains_wood_or_bamboo, contains_magnet, fba_rate_card_family });
+      }
+      if (price === 'unknown') uncertain.add(asin);
+      if (demand === false && price === false && !physical) excluded.add(asin);
+    }
   };
   for (const { packet, directory, inputBaseDir } of peerMatchPackets(proof, baseDir, evidenceReader)) {
     const line = readSelectionWorkflowLine(packet, ['spec-matcher', 'spec-matcher-pack'], { form, baseDir: directory, inputBaseDir, receiptLedger, evidenceReader });
@@ -602,11 +694,13 @@ function matchPeerCohort(proof, rows, form, baseDir, receiptLedger, preExcludedA
         specMatcherImages(line.input), line.result, specMatcherPeerPhoto(line.input));
     }
   }
-  for (const asin of preExcluded) excluded.add(asin);
+  for (const asin of [...preExcluded, ...physicalExclusions]) excluded.add(asin);
   return {
     selected,
-    q31Selected,
+    q31Selected, substitutes, nonSubstitutes,
+    dateChecks,
     visualByAsin,
+    physicalFlags,
     flexiblePricing,
     priceOnly,
     excluded,
@@ -627,6 +721,7 @@ function selectedBids(line, entry, payloads, baseDir, { window = null, ledger = 
   const { main_entries, long_tail_opportunistic_terms, evidence_refs, ...scope } = line.result;
   const refDir = resolve(baseDir, entry.selection_evidence.main_purchase_entry.receipt_ref_dir ?? '.');
   const boundOriginals = new Set();
+  const sellerLookups = new Set();
   const observed = line.input.reverse_receipts.flatMap(source => {
     const bound = payloads.find(record => [record.canonicalSha, record.rawFileSha].includes(source.receipt_ref) ||
       resolveReceiptFile(baseDir, record.source_id) === resolveReceiptFile(refDir, source.receipt_ref));
@@ -658,6 +753,7 @@ function selectedBids(line, entry, payloads, baseDir, { window = null, ledger = 
           : [row.searchVolume, row.monthly_searches, row.searches].find(value => finite(value) && value >= 0);
       }
       const exactPpc = original?.ppc?.exact;
+      if (source.provider === 'sellersprite' && original && (exactPpc != null || original.bid_status === 'unbid')) sellerLookups.add(normalizeQueryKey(row.query));
       const boundSignals = rawAssessments
         ? (bound && isPlainObject(original?.supporting_signals) ? original.supporting_signals : undefined)
         : row.supporting_signals;
@@ -676,13 +772,26 @@ function selectedBids(line, entry, payloads, baseDir, { window = null, ledger = 
 
   const mainTermByKey = new Map(main_entries.map(term => [normalizeQueryKey(term), term]));
   const extraEvidenceRefs = [];
+  const supplements = [];
   for (const record of payloads) {
     if (boundOriginals.has(record)) continue;
     const { source_id, payload, body = unwrapMcpEnvelope(payload), canonicalSha, rawFileSha, bodySha } = record;
     const bodyMeta = isPlainObject(body?.data) ? body.data : body;
+    if (bodyMeta?.channel === 'ss_web' && bodyMeta.currency === 'USD' && bodyMeta.marketplace === 'US' &&
+        (!window || window.includes(toUsSiteCalendarDate(bodyMeta.observed_at))) &&
+        !hasEnvelopeFailureMarkers(payload) && Array.isArray(bodyMeta.items)) {
+      for (const row of bodyMeta.items) {
+        const query = mainTermByKey.get(normalizeQueryKey(row?.query ?? row?.keyword));
+        if (!query || row.match_type !== 'exact' || !['down_only', 'fixed'].includes(row.strategy)) continue;
+        supplements.push({ query, ss_channel: 'ss_web', ss_strategy: row.strategy, exact_bid_usd: row.exact_bid_usd,
+          provider: 'sellersprite', bid_status: row.bid_status });
+        extraEvidenceRefs.push(source_id);
+      }
+      continue;
+    }
     const assessments = Array.isArray(body?.assessments) ? body.assessments
       : (Array.isArray(bodyMeta?.assessments) ? bodyMeta.assessments : null);
-    if (!assessments || (body?.currency ?? bodyMeta?.currency ?? 'USD') !== 'USD') continue;
+    if (!assessments || hasEnvelopeFailureMarkers(payload) || (body?.currency ?? bodyMeta?.currency ?? 'USD') !== 'USD') continue;
     const bindings = requestBindings({ raw: payload, body, canonicalSha, rawFileSha, bodySha },
       'sif', ['market_assess_keyword_promotion'], ledger);
     const admitted = currentRequestBindings(bindings, window);
@@ -696,7 +805,7 @@ function selectedBids(line, entry, payloads, baseDir, { window = null, ledger = 
     for (const assessment of assessments) {
       const mainTerm = mainTermByKey.get(normalizeQueryKey(assessment?.keyword ?? assessment?.query));
       if (!mainTerm || !isPlainObject(assessment?.supporting_signals)) continue;
-      observed.push({
+      supplements.push({
         query: mainTerm,
         supporting_signals: assessment.supporting_signals,
         monthly_searches: null,
@@ -731,7 +840,22 @@ function selectedBids(line, entry, payloads, baseDir, { window = null, ledger = 
     return matches.length ? matches : [{ query: main_entries[index] }];
   });
   const mergedEvidence = [...new Set([...evidence_refs, ...extraEvidenceRefs])];
-  const plan = extractSifThreeTierBidPlan({ ...scope, queries: weighted, evidence: mergedEvidence, volume_period: volumePeriod });
+  const queries = [...weighted, ...supplements];
+  const plan = extractSifThreeTierBidPlan({ ...scope, selected: true, queries, evidence: mergedEvidence, volume_period: volumePeriod });
+  for (const bid of plan.entries) {
+    if (bid.sellersprite || bid.sif || bid.all_tiers_exhausted) continue;
+    const key = normalizeQueryKey(bid.query);
+    const rows = queries.filter(row => normalizeQueryKey(row.query) === key);
+    const checkedSif = rows.some(row => row.provider === 'sif' && row.supporting_signals?.cpc_fixed_exact === null &&
+      row.supporting_signals.cpc_raise_exact === null);
+    const checkedWeb = rows.some(row => row.ss_channel === 'ss_web' && row.bid_status === 'unbid');
+    if (sellerLookups.has(key) && checkedSif && checkedWeb) bid.all_tiers_exhausted = true;
+    else if (!checkedSif) bid.needs_sif = true;
+  }
+  const coverage = entry.selection_evidence.bid_coverage;
+  if (coverage && Array.isArray(coverage.missing_queries)) {
+    plan.coverage = { representative: coverage.representative, reason: coverage.reason, missing_queries: coverage.missing_queries, evidence: mergedEvidence };
+  }
   plan.long_tail_opportunistic_terms = long_tail_opportunistic_terms.map(query => ({ query }));
   return plan;
 }
@@ -771,18 +895,28 @@ function normalizeTriStateFlag(value) {
   return null;
 }
 
-function resolveMaterialAndFeeFlags(entry, form, catalogRaw, calibration) {
+function catalogMaterialFlags(node) {
+  const attributes = node?.attributes;
+  const usValues = key => (Array.isArray(attributes?.[key]) ? attributes[key] : [])
+    .filter(row => !row?.marketplace_id || row.marketplace_id === 'ATVPDKIKX0DER')
+    .map(row => row?.value);
+  const materials = usValues('material').map(value => String(value).trim().toLowerCase());
+  const wood = materials.includes('wood') || materials.includes('bamboo');
+  return {
+    contains_wood_or_bamboo: wood || usValues('contains_wood_or_bamboo').map(normalizeTriStateFlag).find(v => v != null),
+    contains_magnet: materials.includes('magnet') ||
+      [...usValues('contains_magnet'), ...usValues('contains_magnets')].map(normalizeTriStateFlag).find(v => v != null),
+  };
+}
+
+function resolveMaterialAndFeeFlags(entry, form, catalogRaw, calibration, observations) {
   const candidate = entry.candidate ?? entry;
-  const physical = entry.form?.physical_spec ?? entry.physical_spec ?? candidate.physical_spec ?? {};
-  const sources = [entry, entry.form, candidate, candidate.operations, form, physical, calibration].filter(Boolean);
+  const physical = { ...candidate.physical_spec, ...entry.physical_spec, ...entry.form?.physical_spec };
+  const sources = [entry, entry.form, candidate, candidate.operations, form, physical, calibration, ...observations].filter(Boolean);
   const pickBool = keys => {
-    for (const source of sources) {
-      for (const key of keys) {
-        const val = normalizeTriStateFlag(source?.[key]);
-        if (val !== null) return val;
-      }
-    }
-    return null;
+    const values = sources.flatMap(source => keys.map(key => normalizeTriStateFlag(source[key])));
+    if (values.includes(true)) return true;
+    return values.includes(false) ? false : null;
   };
   const explicitWoodOrMag = pickBool(['is_wood_or_magnetic']);
   const containsWood = pickBool(['contains_wood_or_bamboo', 'is_solid_wood']);
@@ -797,7 +931,8 @@ function resolveMaterialAndFeeFlags(entry, form, catalogRaw, calibration) {
     woodOrMagnetStatus = 'verified_false';
   }
 
-  let rateCardFamily = sources.map(s => typeof s?.fba_rate_card_family === 'string' ? s.fba_rate_card_family.trim() : null).find(Boolean) ?? null;
+  const families = sources.map(source => source.fba_rate_card_family).filter(value => value && value !== 'unknown');
+  let rateCardFamily = families.find(value => value !== 'standard') ?? families[0] ?? null;
   let isDangerousGoods = pickBool(['is_dangerous_goods']) ?? (rateCardFamily === 'dangerous_goods' ? true : null);
   let isApparel = pickBool(['is_apparel']) ?? (rateCardFamily === 'apparel' ? true : null);
   let isShoes = pickBool(['is_shoes']) ?? (rateCardFamily === 'shoes' ? true : null);
@@ -813,6 +948,8 @@ function resolveMaterialAndFeeFlags(entry, form, catalogRaw, calibration) {
   if (isDangerousGoods === null && hazmatAttr) isDangerousGoods = true;
 
   return {
+    material: physical.material ?? entry.form?.grade_or_material ?? form?.grade_or_material,
+    kaiqi_product_classes: physical.kaiqi_product_classes ?? entry.form?.kaiqi_product_classes ?? entry.kaiqi_product_classes,
     is_wood_or_magnetic: isWoodOrMagnetic,
     contains_wood_or_bamboo: containsWood,
     contains_magnet: containsMagnet,
@@ -826,14 +963,14 @@ function resolveMaterialAndFeeFlags(entry, form, catalogRaw, calibration) {
 }
 
 export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_of_date ?? toUsSiteCalendarDate(new Date().toISOString()) ?? new Date().toISOString().slice(0, 10),
-  registered = null, receiptLedger = null, { payloads, observationWindow = null, excludedPeerAsins = null, evidenceReader = new CanonicalEvidenceReader(baseDir) } = {}) {
+  registered = null, receiptLedger = null, { payloads, batchId = null, observationWindow = null, excludedPeerAsins = null,
+    physicalExclusions = new Set(), evidenceReader = new CanonicalEvidenceReader(baseDir) } = {}) {
   const proof = entry.selection_evidence ?? {};
   const main = readSelectionWorkflowLine(proof.main_purchase_entry, 'main-purchase-entry', { form, baseDir, receiptLedger, evidenceReader });
   const marketObservation = readSelectionWorkflowLine(proof.market_observation,
     ['market-observation', 'market-observation-judge'], { form, baseDir, receiptLedger, evidenceReader });
   const window = trailing30DayWindow(asOfDate);
-  const pages = readComparablePages(entry.demand_pages, evidenceReader, registered, receiptLedger, window);
-  const search = comparableSearchAt(pages, window);
+  const search = readComparableSearch(entry.demand_pages, evidenceReader, registered, receiptLedger, window);
   const rawRows = search.pages.flatMap(page => page.items ?? []);
   const subFormDefs = entry.sub_form_definitions ?? entry.demand_pages?.sub_form_definitions;
   const rows = Array.isArray(subFormDefs) && subFormDefs.length > 0 && form?.form_id
@@ -851,48 +988,77 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
     priceSources, offerSources, ratingObservations });
   const preExcluded = excludedPeerAsins ?? entry.excluded_peer_asins ?? null;
   const visualRows = [...new Map(rows.map(row => [asinOf(row.asin), row])).values()];
-  const peers = matchPeerCohort(proof, visualRows, form, baseDir, receiptLedger, preExcluded, evidenceReader);
+  const peers = matchPeerCohort(proof, visualRows, form, baseDir, receiptLedger, preExcluded, evidenceReader, physicalExclusions);
   const targetSubFormAsins = rows !== rawRows
     ? new Set(rows.map(row => asinOf(row.asin)).filter(Boolean))
     : null;
   const siblingSubFormAsins = targetSubFormAsins
     ? rawRows.map(row => asinOf(row.asin)).filter(asin => asin && !targetSubFormAsins.has(asin))
     : [];
-  const excludedFromDemand = new Set([...peers.excluded, ...siblingSubFormAsins]);
+  const excludedFromDemand = new Set([...peers.nonSubstitutes, ...siblingSubFormAsins]);
   const mixedFamilies = new Set(rawRows.filter(row => excludedFromDemand.has(asinOf(row.asin))).map(familyOf));
   const demand = search.demand({ ...entry.demand_pages, evidence: search.pages.map(page => page.evidence_ref),
-    excluded_asins: [...excludedFromDemand],
-    uncertain_asins: rows.map(row => asinOf(row.asin)).filter(asin => !peers.q31Selected.has(asin) && !peers.excluded.has(asin)) });
+    excluded_asins: [...excludedFromDemand], comparable_asins: peers.substitutes,
+    uncertain_asins: rows.map(row => asinOf(row.asin)).filter(asin => !peers.substitutes.has(asin) && !excludedFromDemand.has(asin)) });
   const listings = visualRows.filter(row => peers.selected.has(asinOf(row.asin))).map(row => {
     const { flexible_comparable_pricing: _unverifiedMatch, price_reference_only: _unverifiedPrice,
       parent_sales_pool_mixed_or_unexpanded: _unverifiedPool, ...listing } = row;
-    return { ...listing,
+    // Only the checked comparison for this ASIN may describe the visual match.
+    return { ...listing, prior_visual_reason: peers.visualByAsin.get(asinOf(row.asin))?.prior_visual_reason,
       ...(peers.flexiblePricing.has(asinOf(row.asin)) ? { flexible_comparable_pricing: true } : {}),
       ...(peers.priceOnly.has(asinOf(row.asin)) ? { price_reference_only: true } : {}),
       ...(mixedFamilies.has(familyOf(row)) ? { parent_sales_pool_mixed_or_unexpanded: true } : {}),
     };
   });
-  const ratingCounts = supplementalRatingCounts(rawPayloads, peers.selected, ratingObservations, window, receiptLedger);
-  const marketObservationResult = currentMarketObservation(marketObservation, listings, keepaHistory, observationWindow, window);
+  const ratingCounts = supplementalRatingCounts(rawPayloads, peers.q31Selected, ratingObservations, window, receiptLedger);
+  let marketObservationResult = currentMarketObservation(marketObservation, listings, keepaHistory, observationWindow, window);
+  // A new sourcing day shifts the 90-day endpoints even when the observed series is identical.
+  // Reuse the signed market judgment only if the raw curves reproduce it on its own observation day.
+  const captured = marketObservation?.input.observed_at ?? marketObservation?.input.as_of_date;
+  if (!marketObservationResult && captured && observationWindow?.containsObservation(captured, asOfDate)) {
+    const day = observationWindow.observationDay(captured);
+    if (day < asOfDate && listings.every(row => (keepaHistory.get(asinOf(row.asin))?.date_window?.through ?? day) <= day)) {
+      const history = extractKeepaFactsByAsinFromPayloads(rawPayloads, { asOfDate: day, listings: rows, observationWindow });
+      marketObservationResult = currentMarketObservation(marketObservation, listings, history, observationWindow, window);
+    }
+  }
   const declaredCalibration = entry.sp_api_calibration_inputs;
-  const formAsin = asinOf(form.target_child_asin ?? entry.form?.target_child_asin);
+  const formAsin = asinOf(form.target_child_asin ?? entry.form?.target_child_asin ?? form.target_asin ?? entry.form?.target_asin);
+  const entryAsin = asinOf(entry.target_asin ?? entry.target_child_asin ?? entry.candidate?.target_child_asin ?? entry.candidate?.target_asin);
   const declaredAsin = asinOf(declaredCalibration?.asin);
-  const physicalCalibrationAsin = [formAsin, declaredAsin].find(asin => ASIN_EXACT_RE.test(asin) &&
-    !peers.priceOnly.has(asin) && !peers.excluded.has(asin) && (asin === formAsin || peers.selected.has(asin))) ?? null;
-  const preferredTarget = [
-    formAsin,
-    declaredAsin,
-    (entry.candidate ?? entry).screening?.reference_price_usd?.target_variant_asin,
-  ].map(asinOf).find(asin => asin && !peers.excluded.has(asin));
-  const target = preferredTarget ?? asinOf(listings[0]?.asin ?? form.target_child_asin);
+  const physicalCalibrationAsin = [formAsin, entryAsin, declaredAsin].find(asin =>
+    eligiblePackageAsin(asin, peers) && !siblingSubFormAsins.includes(asin) &&
+    (asin === formAsin || asin === entryAsin || peers.selected.has(asin))) ?? null;
+  const preferredTarget = [formAsin, entryAsin, declaredAsin, (entry.candidate ?? entry).screening?.reference_price_usd?.target_variant_asin]
+    .map(asinOf).find(asin => asin && !peers.excluded.has(asin) && !siblingSubFormAsins.includes(asin));
+  const target = preferredTarget ?? asinOf(listings[0]?.asin);
   const physicalTarget = physicalCalibrationAsin ?? target;
-  const targetIsPriceOnly = peers.priceOnly.has(physicalTarget);
+  if (physicalTarget && !visualRows.some(row => asinOf(row.asin) === physicalTarget)) {
+    const dateCheck = intakeDateCheck(receiptLedger, batchId, physicalTarget);
+    if (dateCheck) peers.dateChecks.set(physicalTarget, dateCheck);
+  }
+  const targetIsPriceOnly = !eligiblePackageAsin(physicalTarget, peers);
   const calibration = !targetIsPriceOnly && declaredAsin === physicalTarget ? declaredCalibration : null;
-  const catalogRaw = targetIsPriceOnly ? null : calibration?.catalogItemRaw ?? rawPayloads.flatMap(record =>
-    collectCatalogItemNodes(record.body)).find(row => asinOf(row.asin) === physicalTarget);
+  const catalogReceiptByAsin = new Map();
+  const catalogItems = rawPayloads.flatMap(record => {
+    if (registered && !registered.has(record.canonicalSha) && !registered.has(record.bodySha)) return [];
+    if (isFailedOrEmptyRawReceipt(record.payload)) return [];
+    const body = record.body?.catalogItemRaw ? unwrapMcpEnvelope(record.body.catalogItemRaw) : record.body;
+    const nodes = collectCatalogItemNodes(body).filter(node => node?.asin &&
+      (Array.isArray(node.dimensions) || node.attributes?.item_package_dimensions || node.attributes?.item_package_weight ||
+       node.attributes?.material || node.attributes?.contains_magnet || node.attributes?.contains_magnets || node.attributes?.contains_wood_or_bamboo));
+    for (const node of nodes) {
+      const asin = asinOf(node.asin);
+      if (!catalogReceiptByAsin.has(asin)) catalogReceiptByAsin.set(asin, new Set());
+      if (record.canonicalSha) catalogReceiptByAsin.get(asin).add(record.canonicalSha);
+    }
+    return nodes;
+  });
+  const catalogRaw = targetIsPriceOnly ? null : catalogItems.find(row => asinOf(row.asin) === physicalTarget);
   const { leafPath, peerLeafPath, feeCategory } = selectionCategories(entry, form, listings, physicalTarget, catalogRaw,
     { calibration, targetIsPriceOnly });
-  const packages = selectionPackages(listings, physicalTarget, keepaHistory, rawPayloads, catalogRaw, calibration, peers.priceOnly);
+  const packages = selectionPackages(visualRows, physicalCalibrationAsin ?? preferredTarget,
+    keepaHistory, catalogItems, calibration, peers, proof.representative_package);
   const catalogLaunches = catalogSiteLaunches(rawPayloads);
   const ranking = readLeafRanking(entry, leafPath.at(-1), peers.q31Selected, evidenceReader, registered, receiptLedger, window, catalogLaunches);
   const categoryReport = findCategoryReport(rawPayloads, leafPath.at(-1), receiptLedger, window);
@@ -902,13 +1068,22 @@ export function readSelectionEvidence(entry, form, baseDir, asOfDate = entry.as_
       .filter(binding => !binding.tool || binding.tool === 'category_demand_report')
       .flatMap(({ params }) => params.node_paths ?? [params.categoryId]);
   });
-  const q31Listings = listings.filter(row => peers.q31Selected.has(asinOf(row.asin)));
-  const cohort = verticalNewcomerCohort(entry, { ranking, categoryReport, listings: q31Listings, rows, marketObservationResult,
+  const substitutes = visualRows.filter(row => peers.substitutes.has(asinOf(row.asin)));
+  const cohort = verticalNewcomerCohort(entry, { ranking, catalogLaunches, listings: substitutes, rows, marketObservationResult,
     node: leafPath.at(-1), date: asOfDate, window, demand, peers, rawPayloads, ledger: receiptLedger, ratingCounts });
-  const materialAndFeeFlags = resolveMaterialAndFeeFlags(entry, form, catalogRaw, calibration);
+  const physicalObservations = [...peers.physicalFlags.values()];
+  for (const item of catalogItems) {
+    const asin = asinOf(item.asin);
+    if (peers.physicalFlags.has(asin) || (!targetIsPriceOnly && asin === physicalTarget)) {
+      physicalObservations.push(catalogMaterialFlags(item));
+    }
+  }
+  const materialAndFeeFlags = resolveMaterialAndFeeFlags(entry, form, catalogRaw, calibration, physicalObservations);
   return { main, bids: selectedBids(main, entry, rawPayloads, baseDir, { window, ledger: receiptLedger }), demand, peers, listings, target_child_asin: target, leafPath, peerLeafPath,
-    physicalCalibrationAsin, feeCategory, ...packages,
+    physicalCalibrationAsin, feeCategory, catalogReceiptByAsin, ...packages,
+    observationWindow, asOfDate, selected_quote_id: entry.selected_quote_id ?? entry.candidate?.selected_quote_id,
     keepaHistory, priceSources, marketObservationResult,
+    marketRecheck: Boolean(marketObservation && listings.length && !marketObservationResult),
     public_design_patents: readPublicDesignPrescreen(entry, form, baseDir, evidenceReader),
     ...materialAndFeeFlags,
     q31: Boolean(ranking), complete_leaf_count: ranking?.complete_count ?? null,
@@ -954,22 +1129,42 @@ function selectionCategories(entry, form, listings, target, catalogRaw, { calibr
   return { leafPath, peerLeafPath, feeCategory };
 }
 
-function selectionPackages(listings, target, keepaHistory, rawPayloads, catalogRaw, calibration, priceOnly) {
-  const catalogPackages = extractSpApiPeerPackagesFromRawPayloads(catalogRaw ? [{ payload: catalogRaw }, ...rawPayloads] : rawPayloads, {
+function eligiblePackageAsin(asin, peers) {
+  if (!ASIN_EXACT_RE.test(asin) || peers.excluded.has(asin)) return false;
+  return !peers.visualByAsin.has(asin) || peers.physicalFlags.has(asin);
+}
+
+function selectionPackages(listings, target, keepaHistory, catalogItems, calibration, peers, choice) {
+  const catalogPackages = extractSpApiPeerPackagesFromRawPayloads(catalogItems, {
     expected_package_quantity: calibration?.expected_package_quantity,
   });
-  const catalogByAsin = new Map(catalogPackages.filter(pkg => !priceOnly.has(pkg.asin)).map(pkg => [pkg.asin, pkg]));
-  const peers = new Map();
+  const catalogByAsin = new Map(catalogPackages.map(pkg => [asinOf(pkg.asin), pkg]));
+  const matched = new Map();
+  const packagePeerAsins = new Set();
   for (const row of listings) {
     const asin = asinOf(row.asin);
-    if (!asin || priceOnly.has(asin) || peers.has(asin) || resolveFulfillment(row) !== 'FBA') continue;
-    const candidates = [catalogByAsin.get(asin), searchListingPackage(row), keepaHistory.get(asin)?.package_snapshot];
-    const pkg = candidates.find(pkg => pkg &&
-      [pkg.length_in, pkg.width_in, pkg.height_in, pkg.unit_weight_lb].every(value => finite(value) && value > 0));
-    if (pkg) peers.set(asin, { asin, ...pkg });
+    if (!eligiblePackageAsin(asin, peers) || !peers.physicalFlags.has(asin) || resolveFulfillment(row) !== 'FBA') continue;
+    packagePeerAsins.add(asin);
+    const pkg = catalogByAsin.get(asin) ?? searchListingPackage(row, keepaHistory.get(asin)?.package_snapshot);
+    if (pkg && [pkg.length_in, pkg.width_in, pkg.height_in, pkg.unit_weight_lb].every(v => finite(v) && v > 0)) {
+      matched.set(asin, { ...pkg, asin });
+    }
   }
-  return { catalogPackage: catalogByAsin.get(target) ?? null, catalogByAsin,
-    matchedPeerPackage: peers.size ? computeMatchedPeerMedianPackage([...peers.values()]).median_pkg : null };
+  // One real retail unit supplies all four measurements. The median is diagnostic only.
+  const targetPackage = eligiblePackageAsin(target, peers) && (catalogByAsin.get(target) ?? matched.get(target));
+  const reason = typeof choice?.reason === 'string' ? choice.reason.trim() : '';
+  const chosen = reason && matched.get(asinOf(choice?.asin));
+  const selected = targetPackage || chosen || (matched.size === 1 ? matched.values().next().value : null);
+  const selectedAsin = selected?.asin ?? null;
+  const catalogPackage = catalogByAsin.get(selectedAsin) ?? null;
+  const matchedPeerCalibration = matched.size ? {
+    ...computeMatchedPeerMedianPackage([...matched.values()]),
+    selected_asin: selectedAsin,
+    selection_basis: targetPackage ? 'target' : chosen ? 'representative' : selected ? 'only_match' : 'awaiting_choice',
+    ...(!targetPackage && chosen ? { selection_reason: reason } : {}),
+    alternatives: [...matched.values()].filter(p => p.asin !== selectedAsin),
+  } : null;
+  return { catalogPackage, catalogByAsin, packagePeerAsins: [...packagePeerAsins], matchedPeerCalibration, matchedPeerPackage: selected };
 }
 
 function leafPathForPeer(target, listings, catalogRaw) {
@@ -1088,9 +1283,10 @@ function rankedFamilies(ranked, { node, selected, evidence, ended, catalogLaunch
   for (const [familyKey, siblings] of sample) {
     const primary = siblings[0];
     if (validEvidenceDate(primary.row.availableDate ?? primary.row.launch_date)) continue;
-    const fallback = catalogLaunches?.get(asinOf(primary.row.asin)) ?? catalogLaunches?.get(familyKey) ?? null;
+    const own = catalogLaunches?.get(asinOf(primary.row.asin));
+    const fallback = own ?? catalogLaunches?.get(familyKey);
     if (!fallback || !validEvidenceDate(fallback.day)) return null;
-    siblings[0] = { ...primary, row: { ...primary.row, availableDate: fallback.day } };
+    siblings[0] = { ...primary, row: { ...primary.row, [own ? 'availableDate' : 'family_launch_date']: fallback.day } };
     if (fallback.source_id) evidenceRefs.add(fallback.source_id);
   }
   return { node, evidence: [...evidenceRefs], families: new Map(sample), complete_count: ended && families.size < 100 ? families.size : null };
@@ -1195,7 +1391,8 @@ function readLeafRanking(entry, node, selected, reader, registered, ledger, wind
   const load = (file, inline = null) => {
     if (!file && !inline) return null;
     const receipt = pageReceipt(reader, file, inline);
-    if (!Array.isArray(receipt.body?.items) || (registered && !registered.has(receipt.canonicalSha))) return null;
+    if (!Array.isArray(receipt.body?.items) || !usSite(receipt.body) || !usSite(receipt.raw?.request?.params) ||
+        (registered && !registered.has(receipt.canonicalSha))) return null;
     return comparablePageObservation(boundAsinPage(receipt, ledger, window), window).current ? receipt : null;
   };
   const primary = load(entry.q31_page_file, entry.q31_page);
@@ -1281,7 +1478,11 @@ function organicShares(payloads, cardWindow, relevantEvidence, ledger) {
   for (const { source_id, payload, body = unwrapMcpEnvelope(payload), canonicalSha, rawFileSha, bodySha } of payloads) {
     const overview = body?.overview;
     const value = Array.isArray(overview) ? overview.find(row => row.name === '自然流量')?.ratio : overview?.nf?.ratio;
-    if (!finite(value) || value < 0 || value > 1) continue;
+    // An empty, successful overview can support a pending item, never a zero score.
+    const empty = value == null && (Array.isArray(overview) ? overview.length === 0 :
+      overview != null && typeof overview === 'object' && (Object.keys(overview).length === 0 || Object.hasOwn(overview, 'nf'))) &&
+      !hasEnvelopeFailureMarkers(payload) && !hasEnvelopeFailureMarkers(body);
+    if (!empty && (!finite(value) || value < 0 || value > 1)) continue;
     const requests = requestBindings({ raw: payload, body, canonicalSha, rawFileSha, bodySha },
       'sif', ['ops_get_listing_traffic_overview'], ledger);
     const notice = body.data_notice ?? payload.data_notice;
@@ -1297,7 +1498,8 @@ function organicShares(payloads, cardWindow, relevantEvidence, ledger) {
           days !== '30' || typeof listing !== 'boolean' || country !== 'US') continue;
       const asin = asinOf(params.asin);
       if (!asin || (body.asin && asinOf(body.asin) !== asin)) continue;
-      observations.push({ value, unit: 'fraction', scope: 'overall', provider: 'sif', tool: 'ops_get_listing_traffic_overview',
+      observations.push({ value: value ?? null, ...(empty && { lookup_exhausted: true }),
+        unit: 'fraction', scope: 'overall', provider: 'sif', tool: 'ops_get_listing_traffic_overview',
         period: cardWindow.period, observed_at: observationDay, subject: asin, request: { timePieceType: 'latelyDay', timePieceValue: days, isListingSearch: listing },
         evidence: [source_id], relevant_entries_evidence: relevantEvidence });
     }
@@ -1314,26 +1516,36 @@ function familyOf(row) {
   return asinOf(row.parent_asin ?? row.parentAsin ?? row.parent ?? row.asin);
 }
 
+function listingLaunchDates(row) {
+  return [row?.availableDate, row?.launchDate, row?.launch_date];
+}
+
 function earliestLaunch(rows, cutoff) {
   const dates = rows.flatMap(row => [row.parent_available_date, row.parentAvailableDate, row.family_launch_date,
-    row.availableDate, row.launchDate, row.launch_date].map(toUsSiteCalendarDate).filter(Boolean));
+    ...listingLaunchDates(row)].map(toUsSiteCalendarDate).filter(Boolean));
   if (dates.length) return dates.sort()[0];
   const ages = rows.map(row => row.age_days).filter(value => Number.isInteger(value) && value >= 0);
   if (!ages.length || !cutoff) return null;
   return new Date(Date.parse(cutoff) - Math.max(...ages) * 86_400_000).toISOString().slice(0, 10);
 }
 
+function usSite(row) {
+  return [row?.market, row?.country, row?.marketplace_id, row?.marketplaceId, row?.marketplace]
+    .every(value => !value || /^(?:US|USA|United States|ATVPDKIKX0DER|amazon\.com)$/i.test(String(value).trim()));
+}
+
 function writtenReviewSources(rawPayloads) {
   return rawPayloads.flatMap(({ source_id, payload, body = unwrapMcpEnvelope(payload) }) => {
-    const rows = body?.reviews ?? body?.reviews_list ?? body?.verified_reviews;
-    if (!Array.isArray(rows)) return [];
-    const reviews = rows.filter(isWrittenReviewRow).filter(review => review.sku_verified !== false)
+    const rows = writtenReviewRows(body);
+    if (!rows || !usSite(body) || !usSite(payload?.request?.params) || isFailedOrEmptyRawReceipt(payload ?? body)) return [];
+    const parent = asinOf(body.parentAsin ?? body.parent_asin ?? body.parent);
+    const reviews = rows.filter(isWrittenReviewRow).filter(review => review.sku_verified !== false && usSite(review))
       .map(review => ({ ...review, childAsin: review.childAsin ?? review.child_asin ?? review.variant_asin,
         sku: review.sku ?? (review.sku_verified === true ? review.variant_sku : null),
-        parentAsin: review.parentAsin ?? body.parentAsin,
+        parentAsin: asinOf(review.parentAsin ?? review.parent_asin ?? review.parent ?? parent),
         day: toUsSiteCalendarDate(review.date ?? review.reviewDate ?? review.review_date) }))
       .filter(review => review.day);
-    return reviews.length ? [{ source_id, asin: asinOf(body.asin ?? body.target_asin), parent: asinOf(body.parentAsin), reviews }] : [];
+    return reviews.length ? [{ source_id, asin: asinOf(body.asin ?? body.target_asin), parent, reviews }] : [];
   });
 }
 
@@ -1342,6 +1554,7 @@ function prelaunchReviewEvidence(row, launch, sources, siblings) {
   const asin = asinOf(row.asin);
   const family = familyOf(row);
   const tokensFor = variant => variant.target_sku_tokens ?? variant.skus ?? [variant.variant_sku ?? variant.sku].filter(Boolean);
+  const targetTokens = tokensFor(row);
   const otherChildren = siblings.filter(sibling => {
     const child = asinOf(sibling.asin);
     return child && child !== asin && child !== family;
@@ -1349,40 +1562,60 @@ function prelaunchReviewEvidence(row, launch, sources, siblings) {
   const count = reportedVariationCount(row);
   const singleVariant = count === 1 && !otherChildren.length;
   const isMultiVariantParent = !singleVariant && (family !== asin || count > 1 || otherChildren.length > 0);
+  const evidence = new Set();
+  const origins = new Set();
+  let earliestVp;
   for (const source of sources) {
     const sameListing = source.asin === asin || source.asin === family || source.parent === family;
     if ((source.asin || source.parent) && !sameListing) continue;
     const prelaunch = source.reviews.filter(review => {
+      if (family !== asin && review.parentAsin && review.parentAsin !== family) return false;
       const childAsin = asinOf(review.childAsin ?? review.asin);
       return review.day < launch && (!childAsin || childAsin === asin || (childAsin === family && !review.childAsin));
     }).map(review => !review.childAsin && family !== asin && asinOf(review.asin) === asin
       ? { ...review, childAsin: asin } : review);
-    const { verified_reviews } = verifyReviewVariantOwnership(prelaunch, {
+    const { verified_reviews, excluded_other_variant } = verifyReviewVariantOwnership(prelaunch, {
       target_asin: asin,
-      target_sku_tokens: sameListing ? tokensFor(row) : [],
+      target_sku_tokens: sameListing ? targetTokens : [],
       is_multi_variant_parent: isMultiVariantParent,
       allow_untagged_single_variant: singleVariant && sameListing && (!source.asin || source.asin === asin || source.asin === family),
     });
-    for (const review of verified_reviews) {
-      if (review.sku_verification_basis !== 'sku_token_match' || asinOf(review.childAsin ?? review.asin) === asin) return source.source_id;
-      const matchesSibling = otherChildren.some(sibling => verifyReviewVariantOwnership([review], {
+    // A buyer's label cannot contradict an absent catalog label. Keep the dated child evidence local to launch checks.
+    const byChild = targetTokens.length ? [] : excluded_other_variant.filter(review =>
+      asinOf(review.childAsin) === asin && review.parentAsin !== asin);
+    for (const review of verified_reviews.concat(byChild)) {
+      const tokenOnly = review.sku_verification_basis === 'sku_token_match' && asinOf(review.childAsin ?? review.asin) !== asin;
+      if (tokenOnly && otherChildren.some(sibling => verifyReviewVariantOwnership([review], {
         target_asin: asinOf(sibling.asin), target_sku_tokens: tokensFor(sibling), is_multi_variant_parent: true,
-      }).verified_reviews.length > 0);
-      if (!matchesSibling) return source.source_id;
+      }).verified_reviews.length > 0)) continue;
+      evidence.add(source.source_id);
+      const origin = writtenReviewOrigin(review);
+      origins.add(origin);
+      if (origin === 'vp' && (!earliestVp || review.day < earliestVp.day)) earliestVp = review;
     }
   }
-  return null;
+  if (!evidence.size) return null;
+  if (earliestVp) {
+    const basis = earliestVp.sku_verification_basis === 'single_variant_untagged_allowed'
+      ? '现为单变体，旧评未注明 SKU，' : '同款';
+    return { evidence, conflict: `${basis}VP 文字评（${earliestVp.day}）早于上架记录（${launch}），归属与开售时间待核。` };
+  }
+  const advisory = origins.has('unknown') ? '同款早期文字评来源不明，可复核开售日期。'
+    : origins.has('direct') ? '同款直评早于上架记录，未证实更早成交。'
+      : '同款 Vine 文字评可早于上架，保留新品参照。';
+  return { evidence, advisory };
 }
 
 function catalogSiteLaunches(rawPayloads) {
   const launches = new Map();
   for (const { source_id, payload, body = unwrapMcpEnvelope(payload) } of rawPayloads) {
+    const request = payload?.request?.params ?? payload?.request;
     for (const node of collectCatalogItemNodes(body)) {
+      const dates = node?.attributes?.product_site_launch_date;
+      if (!Array.isArray(dates) || ![payload, request, body, node].every(usSite)) continue;
+      if (request?.marketplaceIds?.length && !request.marketplaceIds.includes('ATVPDKIKX0DER')) continue;
       const asin = asinOf(node?.asin);
-      const rawDate = Array.isArray(node?.attributes?.product_site_launch_date)
-        ? node.attributes.product_site_launch_date.find(d => !d?.marketplace_id || d.marketplace_id === 'ATVPDKIKX0DER')?.value
-        : null;
-      const day = toUsSiteCalendarDate(rawDate);
+      const day = toUsSiteCalendarDate(dates.find(usSite)?.value);
       if (asin && day && (!launches.has(asin) || day < launches.get(asin).day)) {
         launches.set(asin, { day, source_id: source_id ?? null });
       }
@@ -1395,7 +1628,7 @@ function supplementalRatingCounts(rawPayloads, selected, keepaObservations, wind
   if (!window || !selected.size) return new Map();
   const observations = keepaObservations.filter(row => selected.has(row.asin) && window.includes(row.date));
   const cutoff = row => row?.observation_cutoff_date ?? row?.observed_at ?? row?.as_of_date;
-  const writtenReviewPage = row => Array.isArray(row?.reviews) || row?.totalStoredReviewCount != null || row?.collectionStatus != null;
+  const writtenReviewPage = row => writtenReviewRows(row) || row?.totalStoredReviewCount != null || row?.collectionStatus != null;
   for (const { source_id, payload: raw, body, canonicalSha, rawFileSha, bodySha, observed_at } of rawPayloads) {
     if (!source_id || !body || isFailedUnwrappedBody(body) || isFailedOrEmptyRawReceipt(raw ?? body) || writtenReviewPage(body)) continue;
     const rows = [...new Set([body.detail, body.product, ...collectCatalogItemNodes(body)])].filter(row => {
@@ -1428,13 +1661,13 @@ function supplementalRatingCounts(rawPayloads, selected, keepaObservations, wind
   return counts;
 }
 
-function verticalNewcomerCohort(entry, { ranking, categoryReport, listings, rows, marketObservationResult, node, date, window, demand, peers, rawPayloads, ledger, ratingCounts }) {
+function verticalNewcomerCohort(entry, { ranking, catalogLaunches, listings, rows, marketObservationResult, node, date, window, demand, peers, rawPayloads, ledger, ratingCounts }) {
   const template = (entry.candidate ?? entry).newcomer_cohort ?? {};
-  const grain = template.grain === 'target_child_units' ? 'target_child_units' : 'family';
+  const grain = template.grain === 'target_child_units' ? 'target_child_units'
+    : listings.some(row => row.monthlySalesScope === 'representative_variant') ? 'family_representative' : 'family';
   const observationDate = toUsSiteCalendarDate(date);
   const { period, evidence } = demand;
   const familyRows = Map.groupBy(rows, familyOf);
-  const catalogLaunches = catalogSiteLaunches(rawPayloads);
   const organic = organicShares(rawPayloads, window, evidence, ledger);
   const reviewSources = writtenReviewSources(rawPayloads);
   const judgments = [...(marketObservationResult?.peer_observations ?? []), ...(marketObservationResult?.observed_out_of_band_peers ?? [])];
@@ -1450,34 +1683,44 @@ function verticalNewcomerCohort(entry, { ranking, categoryReport, listings, rows
     }
   }
   const units = (row, refs) => ({ ...(grain === 'target_child_units' ? resolveTargetChildSalesObservation(row) : { value: monthlySales(row) }),
+    ...(grain === 'family_representative' && { observed_grain: row.monthlySalesScope === 'representative_variant' ? grain : 'family' }),
     unit: 'units', grain, period, evidence: refs });
   const identity = (row, refs) => ({ asin: asinOf(row.asin), family_id: familyOf(row), evidence: refs, units_30d: units(row, refs) });
   const members = [];
+  const cohortEvidence = new Set(evidence);
   let complete = peers.complete && demand.pagination_stopped_at_tail_floor === true;
   for (const row of listings) {
+    if (!peers.q31Selected.has(asinOf(row.asin))) continue;
     const family = familyOf(row);
-    const siblings = [...(familyRows.get(family) ?? []), ...(ranking?.families.get(family) ?? []).map(record => record.row)];
-    const fallbackCatalogDates = [asinOf(row.asin), family, ...siblings.map(s => asinOf(s.asin))]
-      .map(a => catalogLaunches.get(a)?.day)
-      .filter(Boolean)
-      .sort();
-    const familyLaunch = earliestLaunch(siblings, observationDate) ?? fallbackCatalogDates[0] ?? null;
+    const ranked = (ranking?.families.get(family) ?? []).map(record => record.row).filter(usSite);
+    const siblings = [...(familyRows.get(family) ?? []), ...ranked];
+    // A later search-index date cannot turn an existing listing into a new family.
+    const catalog = [asinOf(row.asin), family, ...siblings.map(s => asinOf(s.asin))]
+      .map(asin => catalogLaunches.get(asin)).filter(Boolean).sort((a, b) => a.day.localeCompare(b.day))[0];
+    const familyLaunch = [earliestLaunch(siblings, observationDate), catalog?.day].filter(Boolean).sort()[0];
+    if (catalog?.source_id && catalog.day === familyLaunch) cohortEvidence.add(catalog.source_id);
     if (!familyLaunch || !observationDate || familyLaunch > observationDate) { complete = false; continue; }
     if (calendarDayDiff(observationDate, familyLaunch) > BUSINESS_THRESHOLDS.newcomer_max_age_days) continue;
-    const ownLaunch = [row.availableDate, row.launchDate, row.launch_date].map(toUsSiteCalendarDate).find(Boolean)
-      ?? catalogLaunches.get(asinOf(row.asin))?.day;
-    const oldReview = prelaunchReviewEvidence(row, ownLaunch ?? familyLaunch, reviewSources, siblings);
-    const base = identity(row, oldReview ? [...evidence, oldReview] : evidence);
-    const merged = row.old_reviews_predate_launch === true || row.seed_merged_reviews === true || oldReview != null;
+    // A sibling can date the family but cannot establish when this child was sold.
+    const rankedMatch = ranked.find(peer => asinOf(peer.asin) === asinOf(row.asin));
+    const ownCatalog = catalogLaunches.get(asinOf(row.asin));
+    let ownLaunch = [...listingLaunchDates(row), ownCatalog?.day].map(toUsSiteCalendarDate).filter(Boolean).sort()[0];
+    const rankDate = listingLaunchDates(rankedMatch).map(toUsSiteCalendarDate).filter(Boolean).sort()[0];
+    if (rankDate && (!ownLaunch || rankDate < ownLaunch)) {
+      ownLaunch = rankDate;
+      for (const ref of ranking.evidence) cohortEvidence.add(ref);
+    }
+    if (ownCatalog?.source_id && ownCatalog.day === ownLaunch) cohortEvidence.add(ownCatalog.source_id);
+    const early = prelaunchReviewEvidence(row, ownLaunch ?? familyLaunch, reviewSources, siblings);
+    const base = identity(row, evidence);
+    if (early) base.evidence = [...evidence, ...early.evidence];
+    const merged = row.old_reviews_predate_launch === true || row.seed_merged_reviews === true;
     const manipulated = row.confirmed_abnormal_review_manipulation === true || confirmedManipulation.has(base.asin);
-    const naturalShare = grain === 'target_child_units'
-      ? organic.get(`${base.asin}:child`)
-      : (organic.get(`${base.asin}:listing`) ?? organic.get(`${base.asin}:child`));
+    const naturalShare = organic.get(base.asin + ((base.units_30d.observed_grain ?? grain) === 'family' ? ':listing' : ':child'));
     let ratingCount = listingRatingCount(row);
     let ratingEvidence = evidence;
     if (ratingCount == null) {
-      const rankedMatch = (ranking?.families.get(family) ?? []).find(rec => asinOf(rec.row?.asin) === base.asin);
-      const siblingCount = listingRatingCount(rankedMatch?.row);
+      const siblingCount = listingRatingCount(rankedMatch);
       if (siblingCount !== null) {
         ratingCount = siblingCount;
         ratingEvidence = [...new Set([...evidence, ...(ranking?.evidence ?? [])])];
@@ -1488,37 +1731,30 @@ function verticalNewcomerCohort(entry, { ranking, categoryReport, listings, rows
       ratingCount = current.value;
       ratingEvidence = [...new Set([...evidence, ...current.evidence])];
     }
-    const reason = merged ? '已有合并或旧评证据，排除正常起步样板。'
-      : (manipulated ? '已确认异常操纵评论，排除正常起步样板。' : '同规格视觉比对已确认。');
-    const reviewAdvisory = reviewAdvisories.get(base.asin);
+    const exclusion = merged ? '已有合并或旧评证据，排除正常起步样板。'
+      : manipulated ? '已确认异常操纵评论，排除正常起步样板。' : null;
+    const reviewAdvisory = [reviewAdvisories.get(base.asin), !exclusion && early?.advisory].filter(Boolean).join(' ');
     members.push({ ...base, launch_date: familyLaunch, comparability_verdict: 'comparable',
-      status: merged || manipulated ? 'excluded' : 'qualified', reason,
+      status: exclusion ? 'excluded' : early?.conflict ? 'pending' : 'qualified',
+      reason: exclusion ?? early?.conflict ?? '同规格视觉比对已确认。',
       ratings: { value: ratingCount, unit: 'count', evidence: ratingEvidence },
       ...(reviewAdvisory ? { review_anomaly_advisory: reviewAdvisory } : {}),
       ...(naturalShare ? { natural: naturalShare } : {}) });
   }
-  let reference;
-  const report = categoryReport?.row;
-  if (grain === 'family' && finite(report?.avgSales) && report.avgSales >= 0 && finite(report.sampleProducts)) {
-    const refs = [categoryReport.source_id];
-    reference = { scope: 'category_report_all_ages', evidence: refs, sample_count: report.sampleProducts ?? null,
-      benchmark: { value: report.avgSales, unit: 'units', evidence: refs }, families: [] };
-  } else if (ranking) {
-    reference = { scope: 'current_relevant_bsr_top100_all_ages', evidence: ranking.evidence,
-      families: [...ranking.families.values()].map(([best]) => identity(best.row, ranking.evidence)) };
-  } else {
-    const groups = Map.groupBy(listings, familyOf);
-    reference = { scope: 'matched_spec_search_all_ages', evidence, families: [...groups.values()].map(siblings => {
-      const representative = siblings.reduce((best, row) => (monthlySales(row) ?? -1) > (monthlySales(best) ?? -1) ? row : best);
-      return identity(representative, evidence);
-    }) };
-  }
-  const supported = Boolean(reference.benchmark) || (reference.families.length > 0 &&
-    reference.families.every(row => row.units_30d.value != null || row.units_30d.value_range));
+  // All ages, one observed row per buying substitute family. The BSR page supplies
+  // category context and identity checks only. A missing value is never a zero.
+  const groups = Map.groupBy(listings, familyOf);
+  const families = [...groups.values()].map(siblings => {
+    const representative = siblings.reduce(preferredSalesRow);
+    return identity(representative, evidence);
+  });
+  const reference = { scope: 'matched_spec_search_all_ages', evidence, families,
+    estimated_family_count: families.filter(row => row.units_30d.observed_grain === 'family_representative').length };
+  const supported = families.length > 0 && families.every(row => row.units_30d.value != null || row.units_30d.value_range);
   return { scope: 'matched_spec_search_peers', observation_basis: 'current_latest_30_days', observation_date: observationDate,
     period, grain, niche: template.niche ?? (entry.form?.buyer_task ?? 'Target specification'), relevant_bsr_node: node,
     query_complete: complete, reference_supported: complete && (members.every(member => member.status === 'excluded') || supported),
-    evidence, members, market_reference: { node, period, grain, deduplicated: true, coverage_supported: complete && supported, ...reference } };
+    evidence: [...cohortEvidence], members, market_reference: { node, period, grain, deduplicated: true, coverage_supported: complete && supported, ...reference } };
 }
 
 export function assertNoVisuallyExcludedScenarios(candidate, entry, excluded) {
@@ -1590,7 +1826,9 @@ export function deriveSelectionReference(candidate, proof, target) {
   const eligible = row => row?.fulfillment === 'FBA' && hasDatedPriceHistory(proof.pricing.history.get(asinOf(row.asin)));
   let peer = wanted ? band.mainstream_pool.find(row => asinOf(row.asin) === wanted) : null;
   const inferredTarget = existing.value === undefined && !explicitTarget;
-  if (!eligible(peer) && (inferredTarget || usesAgeFallback(band)) && (!wanted || !proof.peers.excluded.has(wanted))) {
+  const lowPriceTarget = band.observed_out_of_band_peers?.some(row =>
+    row.reason_code === 'below_selection_price_floor' && asinOf(row.asin) === wanted);
+  if (!eligible(peer) && (inferredTarget || usesAgeFallback(band) || lowPriceTarget) && (!wanted || !proof.peers.excluded.has(wanted))) {
     peer = pricingReferencePeer(band.mainstream_pool.filter(eligible), wanted, band.band?.p50_usd);
   }
   if (!eligible(peer)) return;
@@ -1598,7 +1836,7 @@ export function deriveSelectionReference(candidate, proof, target) {
   const anchors = [band.band?.p25_usd, peer.net_price_usd, band.band?.p75_usd].filter(finite);
   candidate.screening.reference_price_usd = referencePriceEvidence(peer.asin, peer.net_price_usd, anchors,
     proof.demand.evidence, { flexible: peer.flexible_comparable_pricing || band.mature_regular_band?.flexible_comparable_pricing,
-      priceOnly: peer.price_reference_only });
+      priceOnly: lowPriceTarget || peer.price_reference_only });
   const listing = proof.listings?.find(row => asinOf(row.asin) === asinOf(peer.asin));
   const variant = [peer, listing].find(row => row?.variant_sku || row?.sku || row?.skus?.length);
   const rawSku = variant?.variant_sku || variant?.sku || variant?.skus ||
@@ -1608,36 +1846,72 @@ export function deriveSelectionReference(candidate, proof, target) {
     target_variant_sku: Array.isArray(rawSku) ? rawSku.join(' | ') : rawSku,
     target_sku_tokens: tokens,
   });
-  if (proof.catalogByAsin) {
-    const calibrationAsin = calibrationAsinForReference(candidate.screening.reference_price_usd, proof.physicalCalibrationAsin);
-    proof.catalogPackage = proof.catalogByAsin.get(calibrationAsin) ?? null;
-  }
+  // Pricing must not replace the physical package already selected by selectionPackages.
 }
 
 export function verifiedSelectionQuote(quote) {
-  const vision = quote?.vision_inspection;
-  return quote?.quote_status === 'verified' && quote.actual_complete_sets >= BUSINESS_THRESHOLDS.min_order_units &&
+  return quote?.quote_status === 'verified' && completeQuoteSets(quote) != null &&
     !invalid1688ReadbackField(quote.ui_readback, { allowQuantityAlias: true }) &&
     Boolean(quote.redacted_webp_sha256 && quote.vision_receipt_sha256) &&
-    PASSED_1688_VISION_VERDICTS.includes(vision?.spec_match_verdict) &&
-    Array.isArray(vision.component_gaps) && vision.component_gaps.length === 0;
+    acceptedKitVision(quote);
 }
 
-// A scenario specification selects evidence. Numeric inputs come from the same
-// records that will verify the ledger. A complete older recipe may still be
-// shown as a conditional stress case when a sourcing receipt is pending.
+// A lower price only supersedes its peers while the lower quote is usable.
+// Rebuild the view without overwriting the original supplier evidence.
+export function selectionQuoteSet(proof, quotes, inspect = row => row) {
+  const { observationWindow: window, asOfDate: day, selected_quote_id: selectedId } = proof;
+  const current = [];
+  let expiredSelection;
+  for (const row of quotes) {
+    if (window && !window.containsObservation(row.observed_at, day)) continue;
+    if (row.expires_at && day && (window?.observationDay?.(row.expires_at) ?? row.expires_at.slice(0, 10)) < day) {
+      if (row.quote_id === selectedId && verifiedSelectionQuote(row)) expiredSelection = row;
+      continue;
+    }
+    const quote = row.quote_status === 'superseded_uncompetitive' ? { ...row, quote_status: 'verified' } : row;
+    current.push(inspect(quote));
+  }
+  const eligible = current.filter(verifiedSelectionQuote);
+  const losers = uncompetitiveQuoteIds(eligible);
+  const verified = eligible.filter(q => !losers.has(q.quote_id));
+  const visible = current.map(q => losers.has(q.quote_id) ? { ...q, quote_status: 'superseded_uncompetitive' } : q);
+  let active = verified;
+  if (selectedId) {
+    // An expired or beaten in-batch winner can identify the spec, never supply its price.
+    const prior = losers.has(selectedId) ? eligible.find(q => q.quote_id === selectedId) : expiredSelection;
+    const key = prior && quoteCompetitionKey(prior);
+    active = key ? verified.filter(q => quoteCompetitionKey(q) === key) : verified.filter(q => q.quote_id === selectedId);
+  }
+  return { visible, verified, active };
+}
+
+// Inspection restricts which rows can supply a cost. The persisted rows
+// still decide which prices compete under the current spec and observation day.
+export function verifiedSelectionRows(proof, quotes) {
+  const checked = proof.verifiedQuoteIds;
+  const admitted = checked ? quotes.filter(row => checked.has(row.quote_id)) : quotes;
+  return selectionQuoteSet(proof, admitted).verified;
+}
+
+export function reviewSelectionQuotes({ store, form, candidate, observationWindow }) {
+  const quotes = (store.getQuotesForForm?.(form.form_id) ?? []).filter(q => q.spec_version === form.spec_version);
+  return verifiedSelectionRows({ observationWindow, asOfDate: candidate.card_as_of_date }, quotes);
+}
+
 function resolveQuoteWoodOrMagnetic(proof, quote) {
-  if (proof?.is_wood_or_magnetic === true) return { isWoodOrMagnetic: true, status: 'verified_true' };
   const vis = quote?.vision_inspection;
   const flags = quote?.sensitive_freebie_flags ?? vis?.sensitive_freebie_flags;
-  const visWood = normalizeTriStateFlag(vis?.contains_wood_or_bamboo);
-  const visMag = normalizeTriStateFlag(vis?.contains_magnet) ??
+  const wood = proof.contains_wood_or_bamboo ?? normalizeTriStateFlag(vis?.contains_wood_or_bamboo);
+  const magnet = proof.contains_magnet ?? normalizeTriStateFlag(vis?.contains_magnet) ??
     (flags?.strong_magnet === 'present' ? true : (flags?.strong_magnet === 'none' ? false : null));
-  if (visWood === true || visMag === true) return { isWoodOrMagnetic: true, status: 'verified_true' };
-  if (proof?.wood_or_magnet_status === 'verified_false' || (visWood === false && visMag === false)) {
-    return { isWoodOrMagnetic: false, status: 'verified_false' };
-  }
-  return { isWoodOrMagnetic: false, status: 'unknown' };
+  const present = proof.is_wood_or_magnetic === true || wood === true || magnet === true;
+  const absent = proof.wood_or_magnet_status === 'verified_false' || (wood === false && magnet === false);
+  return {
+    is_wood_or_magnetic: present,
+    wood_or_magnet_status: present ? 'verified_true' : (absent ? 'verified_false' : 'unknown'),
+    ...(wood === true ? { contains_wood_or_bamboo: true } : {}),
+    ...(magnet === true ? { contains_magnet: true } : {}),
+  };
 }
 
 function resolveQuoteRateCardFlags(proof, quote) {
@@ -1648,13 +1922,8 @@ function resolveQuoteRateCardFlags(proof, quote) {
   const proofFamily = typeof proof?.fba_rate_card_family === 'string' && proof.fba_rate_card_family.trim() && proof.fba_rate_card_family.trim() !== 'unknown'
     ? proof.fba_rate_card_family.trim()
     : null;
-  // Prioritize non-standard special FBA rate-card families ('dangerous_goods', 'apparel', 'shoes') from either proof or verified quote inspection.
-  const specialFamilies = new Set(['dangerous_goods', 'apparel', 'shoes']);
-  const family = (specialFamilies.has(quoteFamily) ? quoteFamily : null) ??
-    (specialFamilies.has(proofFamily) ? proofFamily : null) ??
-    quoteFamily ??
-    proofFamily ??
-    null;
+  // Amazon's physical fee family takes priority over a conflicting supplier observation.
+  const family = proofFamily ?? quoteFamily;
   const isDangerousGoods = proof?.is_dangerous_goods === true || family === 'dangerous_goods'
     ? true
     : proof?.is_dangerous_goods;
@@ -1676,95 +1945,26 @@ function resolveQuoteRateCardFlags(proof, quote) {
   };
 }
 
-export function selectionScenarioInputs(recipe, candidate, proof, quotes) {
-  const target = asinOf(recipe.target_variant_asin ?? candidate.screening?.reference_price_usd?.target_variant_asin);
-  const band = proof.pricing.band;
-  const peer = band?.mainstream_pool?.find(row => asinOf(row.asin) === target);
-  const validQuotes = quotes.filter(verifiedSelectionQuote);
-  const quote = recipe.quote_id ? validQuotes.find(row => row.quote_id === recipe.quote_id)
-    : (validQuotes.length === 1 ? validQuotes[0] : null);
-  const isCliffBreakpoint = recipe.is_fee_cliff_breakpoint === true;
-  if (isCliffBreakpoint) {
-    const p25 = band?.band?.p25_usd;
-    const p75 = band?.band?.p75_usd;
-    if (!finite(recipe.price_usd) || !finite(p25) || !finite(p75) ||
-        recipe.price_usd < p25 - 1e-6 || recipe.price_usd > p75 + 1e-6) {
-      throw new TypeError('Intra-band fee cliff scenario price must lie inside the verified [P25, P75] Keepa band.');
-    }
-  } else if (peer && finite(recipe.price_usd) && !matchesObservedPrice(peer, recipe.price_usd)) {
-    throw new TypeError('Scenario price is not derived from the retained Keepa peer ' + target + '.');
-  }
-  const goods = quote && finite(quote.goods_cny_total) && quote.actual_sets > 0
-    ? quote.goods_cny_total / quote.actual_sets : null;
-  for (const [provided, observed, name] of [
-    [recipe.goods_cny_per_unit, goods, 'goods_cny_per_unit'],
-    [recipe.fx_cny_per_usd, quote?.fx_cny_per_usd, 'fx_cny_per_usd'],
-    [recipe.return_ratio, proof.observedReturn, 'return_ratio'],
-  ]) {
-    if (finite(provided) && finite(observed) && Math.abs(provided - observed) > 1e-6) {
-      throw new TypeError('Scenario ' + recipe.id + ' ' + name + ' disagrees with the source receipt.');
-    }
-  }
-  const factoryPackage = quote?.pkg_confirmed_by_factory === true ? quote.pkg : null;
-  const fallback = proof.catalogPackage ?? proof.matchedPeerPackage;
-  const withWeightFloor = box => packageWithBareWeightFloor(box, quote?.bare_product_set_weight_g);
-  const pkg = factoryPackage ?? withWeightFloor(fallback);
-  const packageSource = factoryPackage ? 'factory_quote' : proof.catalogPackage ? 'sp_api_catalog' : 'matched_peer_median';
-  const woodMag = resolveQuoteWoodOrMagnetic(proof, quote);
-  const rateFlags = resolveQuoteRateCardFlags(proof, quote);
-  const rawCliffOffer = isCliffBreakpoint && isPlainObject(recipe.cliff_offer) ? recipe.cliff_offer : {};
-  const peerOffer = isCliffBreakpoint ? rawCliffOffer : (peer?.band_offer ?? {});
-  const { cliff_offer: _omittedCliffOffer, ...cleanRecipe } = recipe;
-  const bareTrimExtras = {};
-  for (const key of ['bare_product_length_mm', 'bare_product_width_mm', 'bare_product_height_mm',
-    'bare_product_pkg', 'min_box_wall_clearance_mm', 'packaging_trim_feasibility']) {
-    const val = cleanRecipe[key] ?? pkg?.[key] ?? quote?.pkg?.[key] ?? quote?.[key];
-    if (val !== undefined && val !== null) bareTrimExtras[key] = val;
-  }
-  const inputs = {
-    ...cleanRecipe,
-    ...peerOffer,
-    ...bareTrimExtras,
-    ...(!factoryPackage && pkg !== fallback ? { bare_product_set_weight_g: quote.bare_product_set_weight_g } : {}),
-    ...(isCliffBreakpoint ? { is_fee_cliff_breakpoint: true } : {}),
-    is_wood_or_magnetic: cleanRecipe.is_wood_or_magnetic ?? woodMag.isWoodOrMagnetic,
-    wood_or_magnet_status: woodMag.status,
-    ...rateFlags,
-    target_variant_asin: target, quote_id: quote?.quote_id ?? cleanRecipe.quote_id,
-    saleable_unit: cleanRecipe.saleable_unit ?? candidate.economics?.saleable_unit ?? '1 complete set',
-    evidence: cleanRecipe.evidence ?? proof.demand.evidence,
-    price_usd: isCliffBreakpoint ? cleanRecipe.price_usd : (peer?.net_price_usd ?? cleanRecipe.price_usd),
-    pkg, pkg_cm: null, package_source: pkg ? packageSource : null, fee_category: cleanRecipe.fee_category ?? proof.feeCategory,
-    goods_cny_per_unit: goods ?? cleanRecipe.goods_cny_per_unit, order_units: quote?.actual_sets ?? cleanRecipe.order_units,
-    fx_cny_per_usd: quote?.fx_cny_per_usd ?? cleanRecipe.fx_cny_per_usd, return_ratio: proof.observedReturn,
+// Only the verified kit and a retail package can supply physical inputs. Price
+// evidence and archived recipes cannot introduce a supplier's carton dimensions.
+export function selectionUnitInputs(proof, candidate, quote) {
+  const sample = ownerConfirmedSamplePackage(quote);
+  const pkg = sample ?? proof.catalogPackage ?? proof.matchedPeerPackage;
+  const total = screeningGoodsCnyTotal(quote);
+  return {
+    ...resolveQuoteWoodOrMagnetic(proof, quote),
+    ...resolveQuoteRateCardFlags(proof, quote),
+    material: proof.material,
+    kaiqi_product_classes: proof.kaiqi_product_classes ?? quote.vision_inspection?.kaiqi_product_classes,
+    quote_id: quote.quote_id, saleable_unit: candidate.economics?.saleable_unit ?? '1 complete set',
+    evidence: proof.demand.evidence, fee_category: proof.feeCategory,
+    pkg, package_source: sample ? 'owner_confirmed_sample' : proof.catalogPackage ? 'sp_api_catalog' : pkg ? 'matched_peer' : null,
+    goods_cny_per_unit: finite(total) ? total / quote.actual_complete_sets : null,
+    ...(quote.accessory_completion && { accessory_completion: quote.accessory_completion }),
+    order_units: quote.actual_complete_sets,
+    fx_cny_per_usd: proof.fxSnapshot?.cny_per_usd ?? quote.fx_cny_per_usd,
+    return_ratio: proof.observedReturn,
   };
-  if (inputs.pkg && finite(inputs.price_usd) && finite(inputs.goods_cny_per_unit) && finite(inputs.fx_cny_per_usd)) {
-    if (!quote?.package_clamped_to_bare_envelope) return [inputs];
-    // Price each package at this offer. Size-tier changes affect more than just the outbound fee.
-    let envelope = withWeightFloor(quote.pkg);
-    if (!envelope) {
-      const [length_in, width_in, height_in] = quote.outer_dimensions_mm.map(mm => mm / 25.4);
-      envelope = { length_in, width_in, height_in, unit_weight_lb: pkg.unit_weight_lb };
-    }
-    const alternatives = [inputs, { ...inputs, id: inputs.id + '-bare-envelope', pkg: envelope,
-      pkg_ref: 'bare-product-envelope', package_source: 'bare_product_envelope' }];
-    const median = withWeightFloor(proof.matchedPeerPackage);
-    if (proof.catalogPackage && median) {
-      const sides = box => [box.length_in, box.width_in, box.height_in].sort((a, b) => b - a);
-      const catalogSides = sides(pkg);
-      if (median.unit_weight_lb !== pkg.unit_weight_lb ||
-          sides(median).some((side, i) => side !== catalogSides[i])) {
-        alternatives.push({ ...inputs, id: inputs.id + '-peer-carton', pkg: median,
-          pkg_ref: 'matched-peer-median-pkg', package_source: 'matched_peer_median_envelope' });
-      }
-    }
-    return alternatives;
-  }
-  (proof.pendingBuilders ??= []).push({ id: recipe.id, saleable_unit: inputs.saleable_unit, coherent: false,
-    ...(inputs.quote_id ? { quote_id: inputs.quote_id } : {}),
-    price_anchor: { value: inputs.price_usd ?? null, target_variant_asin: target },
-    assumptions: ['同款原始价格、整套报价或包装尚未齐备，毛利待核。'] });
-  return [];
 }
 
 function currentPriceFloorEvidence(listings, history) {
@@ -1888,7 +2088,8 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
       }
     }
   }
-  checks.price_band = referenceBound;
+  if (proof.marketRecheck) checks.market_recheck = true;
+  checks.price_band = referenceBound && !proof.marketRecheck;
   const sp = candidate.sp_api_calibration;
   const officialPrice = sp?.fee_calibration?.listing_price_usd;
   const calibrationAsin = calibrationAsinForReference(ref, proof.physicalCalibrationAsin);
@@ -1915,10 +2116,14 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
     for (const period of periods) {
       for (const sc of period.scenarios ?? []) {
         if (referenceBound && !unpriced.has(sc) && hasReturnReceipt && quoteBound(sc)) continue;
-        const reason = !referenceBound || unpriced.has(sc) ? priceGap :
-          (!quoteBound(sc) ? '缺少已核的同厂齐套百套报价。' : '缺少类目退货率原始回执。');
+        // An empty scenario can also mean the price is known but procurement or packaging is pending.
+        const gaps = [
+          (!referenceBound || (unpriced.has(sc) && sc.cost_ledger)) && priceGap,
+          !quoteBound(sc) && '缺少已核的同厂齐套百套报价。',
+          !hasReturnReceipt && '缺少类目退货率原始回执。',
+        ].filter(Boolean);
         sc.coherent = false;
-        sc.assumptions = [...new Set([...(sc.assumptions ?? []), reason])];
+        sc.assumptions = [...new Set([...(sc.assumptions ?? []), ...gaps])];
         delete sc.margin;
         delete sc.contribution_usd;
       }
@@ -1926,7 +2131,7 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
   }
   checks.finalist_calibrated = calibrated;
   if (!checks.main_entry || !checks.pagination || !checks.visual_peers ||
-      !referenceBound || unpriced.size || !allQuotesBound || !hasReturnReceipt) {
+      !checks.price_band || unpriced.size || !allQuotesBound || !hasReturnReceipt) {
     candidate.selection_hold = 'pending_evidence';
   }
   return checkSelectionPriceCoverage(candidate, hasPricing);
@@ -1935,6 +2140,15 @@ export function finalizeSelectionEvidence(candidate, proof, { band, quotes, keep
 export function bindMarketFacts(candidate, proof, payloads, { form, baseDir, rawReceiptDirs }) {
   const allowed = new Map(payloads.map(item => [resolveReceiptFile(baseDir, item.source_id), item.source_id]));
   candidate.market = proof.categoryReport?.market ?? null;
+  const screening = candidate.screening ??= {};
+  const target = asinOf(form.target_child_asin ?? proof.physicalCalibrationAsin ?? proof.target_child_asin);
+  const dateCheck = proof.peers.dateChecks.get(target);
+  if (dateCheck && (dateCheck.value || !screening.strong_date_dependency)) {
+    const [digest] = dateCheck.evidence;
+    proof.sources.set(digest, { source: 'luna-triage', receipt_sha256: digest, observed_at: null, verified_on: candidate.card_as_of_date });
+    screening.strong_date_dependency = { ...dateCheck, target_asin: target,
+      reason: dateCheck.value ? '当前规格明确依赖特定节日或年份。' : '当前商品已核对，未发现节日或年份过后即无法销售的特征。' };
+  }
   proof.rubricPackets = {};
   candidate.evidence ??= [];
   for (const item of payloads) {
@@ -1963,7 +2177,7 @@ export function bindMarketFacts(candidate, proof, payloads, { form, baseDir, raw
   }
 }
 
-export function observedScenarioRecipes(proof, quotes, candidate) {
+export function observedPriceOffers(proof, candidate) {
   const band = proof.pricing?.band;
   const pool = [...(band?.mainstream_pool ?? [])].sort((a, b) => a.net_price_usd - b.net_price_usd || a.asin.localeCompare(b.asin));
   const ref = asinOf(candidate.screening?.reference_price_usd?.target_variant_asin);
@@ -2022,32 +2236,13 @@ export function observedScenarioRecipes(proof, quotes, candidate) {
   const intraBandBreakpoints = [...breakpointSpecs.values()]
     .sort((a, b) => a.price_usd - b.price_usd || a.suffix.localeCompare(b.suffix));
 
-  return quotes.filter(verifiedSelectionQuote).flatMap(quote => {
-    const woodMag = resolveQuoteWoodOrMagnetic(proof, quote);
-    const rateFlags = resolveQuoteRateCardFlags(proof, quote);
-    const sharedFlags = {
-      is_wood_or_magnetic: woodMag.isWoodOrMagnetic,
-      wood_or_magnet_status: woodMag.status,
-      ...rateFlags,
-      saleable_unit: candidate.economics?.saleable_unit ?? '1 complete set',
-      evidence: proof.demand.evidence,
-    };
-    return [
-      ...peers.map(peer => ({
-        id: quote.quote_id + '-' + peer.asin,
-        quote_id: quote.quote_id,
-        target_variant_asin: peer.asin,
-        ...sharedFlags,
-      })),
-      ...intraBandBreakpoints.map(spec => ({
-        id: `${quote.quote_id}-cliff-${spec.suffix}`,
-        quote_id: quote.quote_id,
-        target_variant_asin: anchorPeer.asin,
-        price_usd: spec.price_usd,
-        ...(Object.keys(spec.cliff_offer).length > 0 ? { cliff_offer: spec.cliff_offer } : {}),
-        is_fee_cliff_breakpoint: true,
-        ...sharedFlags,
-      })),
-    ];
-  });
+  return [
+    ...peers.map(peer => ({
+      suffix: peer.asin, target_variant_asin: asinOf(peer.asin), price_usd: peer.net_price_usd, offer: peer.band_offer,
+    })),
+    ...intraBandBreakpoints.map(spec => ({
+      suffix: 'cliff-' + spec.suffix, target_variant_asin: asinOf(anchorPeer.asin),
+      price_usd: spec.price_usd, offer: spec.cliff_offer, is_fee_cliff_breakpoint: true,
+    })),
+  ];
 }

@@ -53,11 +53,6 @@ export function validIsoWindow(win) {
   return orderedWindow(win, validIsoDate);
 }
 
-export function monthsIn(fromOrWindow, through) {
-  const window = typeof fromOrWindow === 'string' ? { from: fromOrWindow, through } : fromOrWindow;
-  return monthsInIsoWindow(window);
-}
-
 export function monthsInIsoWindow(win) {
   return validIsoWindow(win) ? enumerateMonths(win) : [];
 }

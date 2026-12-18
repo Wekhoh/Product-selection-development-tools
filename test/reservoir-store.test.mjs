@@ -32,6 +32,34 @@ function evaluation(store, form, qualification, revision = 59) {
   }).evaluation;
 }
 
+test('upgrading a form retargets active and queued leads atomically without binding an uninspected claim', t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  const pool = store.reservoir;
+  const v1 = store.upsertCandidateForm(formInput('revision')).form;
+  const binding = { form_id: v1.form_id, proposed_form_id: v1.form_id, proposed_spec_version: 1 };
+  pool.upsertReservoirItem(lead('active', binding));
+  const claim = pool.claimNextReservoirItem('in-progress');
+  pool.expandInvestigatedLead(claim, [{ form: formInput('revision'), card_as_of_date: '2026-12-01' }]);
+  pool.upsertReservoirItem(lead('queued', { ...binding, physical_spec: null }));
+  const v2 = store.upsertCandidateForm(formInput('revision', 'B')).form;
+  const rows = store.db.prepare('SELECT * FROM reservoir_items ORDER BY synonym_cluster_key').all();
+  assert.deepEqual(rows.map(row => [row.target_spec_version, row.inspected_spec_sha256]), [[2, v2.spec_sha256], [2, null]]);
+  assert.equal(JSON.parse(rows[0].merge_provenance_json)[0].proposed_spec_version, 1);
+});
+
+test('an active 1688 queue cannot inherit another paused surface or its form', t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  store.db.prepare("INSERT INTO surface_pause_state VALUES('reddit','LOGIN_EXPIRED_PAUSED','elsewhere','other login',?)").run(store._now());
+  const queue = { status: 'CAPTCHA_PAUSED', paused_sku_hint: 'test' };
+  const pause = store.reservoir.getActivePause(queue);
+  assert.equal(pause.surface_id, '1688');
+  assert.equal(pause.paused_form_id ?? null, null);
+  assert.equal(pause.pause_reason ?? null, null);
+  assert.equal(store.reservoir.getActivePause(null).surface_id, 'reddit');
+});
+
 test('a split lead resumes each form once and rejects a conflicting sibling without revising the stored forms', t => {
   const store = openSelectionStore(':memory:');
   t.after(() => store.close());
@@ -201,12 +229,31 @@ test('a supported date screen from scoring persists across materials; an unsuppo
     const form = store.upsertCandidateForm(formInput(candidate.id)).form;
     evaluation(store, form, { mode: result.candidates[0].queue });
     store.db.prepare('UPDATE evaluations SET receipt_json=? WHERE form_id=?')
-      .run(JSON.stringify({ strong_date_dependency: result.candidates[0].queue === 'deferred' }), candidate.id);
-    assert.equal(result.candidates[0].queue === 'deferred', supported);
+      .run(JSON.stringify({ screening: result.candidates[0].screening }), candidate.id);
+    assert.equal(result.candidates[0].queue === 'excluded', supported);
     store.upsertCandidateForm(formInput(candidate.id, 'B'));
     assert.equal(store.reservoir.isProductPermanentlyExcluded(candidate.id), supported);
     assert.equal(store.selectNextStoreBatch().selected.some(f => f.form_id === candidate.id), !supported);
   }
+});
+
+test('a full screening receipt preserves the statutory child exclusion across materials', t => {
+  const store = openSelectionStore(':memory:');
+  t.after(() => store.close());
+  const batch = loadSyntheticBatch();
+  const candidate = batch.candidates[0];
+  candidate.max_target_age_years = 12;
+  batch.candidates = [candidate];
+  const score = scoreBatch(batch, loadR59Profile()).candidates[0];
+  const form = store.upsertCandidateForm(formInput(candidate.id)).form;
+  store.recordEvaluation({
+    form_id: form.form_id, profile_revision: 59, period_id: 'annual',
+    evidence_bundle_sha256: form.spec_sha256, result_sha256: 'c'.repeat(64),
+    qualification: score.qualification, queue_bucket: score.queue, covered_weight: score.covered_weight,
+    supported_range: score.supported_range, receipt: { screening: score.screening },
+  });
+  store.upsertCandidateForm(formInput(candidate.id, 'B'));
+  assert.equal(store.selectNextStoreBatch().selected_count, 0);
 });
 
 test('statutory child and strict date decisions survive a specification change', t => {
@@ -259,14 +306,21 @@ test('independent waves merge color evidence once and retain separate physical v
   const store = openSelectionStore();
   t.after(() => store.close());
   const pool = store.reservoir;
-  const base = lead('syn-cluster');
+  const base = { ...lead('syn-cluster'), buyer_task: 'align a rail', saleable_components: ['blue square'],
+    search_term_hints: ['rail square'], contains_wood_or_bamboo: 'unknown' };
   const first = pool.upsertReservoirItem(base);
   const other = { ...base, wave_id: 'syn-wave-2', lead_id: 'syn-other', source_channel: 'syn-source-b',
-    canonical_label: 'Synthetic synonym', physical_spec: { ...base.physical_spec, color: 'teal' } };
+    canonical_label: 'Synthetic synonym', physical_spec: { ...base.physical_spec, color: 'teal' },
+    buyer_task: 'align a saw', saleable_components: ['teal square'], contains_wood_or_bamboo: true,
+    search_term_hints: ['rail square', 'track square'] };
   pool.upsertReservoirItem(other);
   const merged = pool.upsertReservoirItem(other);
   assert.equal(merged.reservoir_id, first.reservoir_id);
   assert.equal(merged.corroboration_count, 2);
+  assert.deepEqual(JSON.parse(merged.curator_hints_json), {
+    buyer_task: 'align a rail', saleable_components: ['blue square'], contains_wood_or_bamboo: 'unknown',
+    search_term_hints: ['rail square', 'track square'],
+  });
   assert.deepEqual(JSON.parse(merged.source_channels_json), ['syn-source-a', 'syn-source-b']);
   assert.deepEqual(JSON.parse(merged.merge_provenance_json).map(p => [p.wave_id, p.color]),
     [['syn-wave-1', 'blue'], ['syn-wave-2', 'teal']]);
@@ -639,6 +693,7 @@ test('requestReservoirRecheck reopens a parked_pending_pool card for same-batch 
 
     const claim2 = journal.nextClaim(new Set());
     assert.equal(claim2?.reservoir_id, item.reservoir_id);
+    assert.equal(claim2.scratch_reason_code, null, 'live status must not show an obsolete wait or exclusion');
     const activeRow = journal.card(claim2);
     assert.equal(activeRow.next_action, 'investigate');
     assert.equal(activeRow.disposition, null);

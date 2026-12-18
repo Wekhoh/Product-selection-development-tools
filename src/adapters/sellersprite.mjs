@@ -386,90 +386,83 @@ export function reconcileAsinPriceProvenance(obsRecords = [], { asOfDate = null,
  * Never regex-scans free-text error/summary strings, and rejects failed/error/NO_DATA envelopes.
  */
 export function extractVerifiedAsinCatalogFromRawPayloads(rawPayloads = []) {
-  const catalog = new Map();
-  const recordAsin = (asin, meta) => {
-    if (!ASIN_EXACT_RE.test(asin)) return;
-    let bucket = catalog.get(asin);
-    if (!bucket) {
-      bucket = [];
-      catalog.set(asin, bucket);
+  return Map.groupBy(rawPayloads.flatMap(extractVerifiedAsinRows), row => row.asin);
+}
+
+// The receipt owns its rows. Each card selects only its declared receipts.
+export function extractVerifiedAsinRows(entry) {
+  const rows = [];
+  const raw = entry?.payload ?? entry;
+  const sourceId = nonemptyStr(entry?.source_id) ? entry.source_id : null;
+  const sourceSha256 = nonemptyStr(entry?.source_sha256) ? entry.source_sha256 : null;
+  if (isFailedOrEmptyRawReceipt(raw)) return rows;
+  const { body: unwrapped = unwrapMcpEnvelope(raw) } = entry;
+  if (isFailedUnwrappedBody(unwrapped)) return rows;
+
+  const seen = new Set();
+  const visit = (val, depth = 0) => {
+    if (!val || typeof val !== 'object' || depth > 12 || seen.has(val)) return;
+    seen.add(val);
+    if (Array.isArray(val)) {
+      for (const item of val) visit(item, depth + 1);
+      return;
     }
-    bucket.push(meta);
-  };
+    // Skip failed individual sub-rows (e.g. SP-API batch error item, per-row error envelope, or failed sub-call)
+    // while ignoring inner promo/subcategory `code` strings (`code: "SAVE10"`, `subcategories: [{ code: "111111" }]`).
+    if (hasEnvelopeFailureMarkers(val, { isEnvelopeLevel: depth === 0 }) || val.resultStatus === 'error') {
+      return;
+    }
 
-  for (const entry of rawPayloads) {
-    const raw = entry?.payload ?? entry;
-    const sourceId = nonemptyStr(entry?.source_id) ? entry.source_id : null;
-    const sourceSha256 = nonemptyStr(entry?.source_sha256) ? entry.source_sha256 : null;
-    if (isFailedOrEmptyRawReceipt(raw)) continue;
-    const { body: unwrapped = unwrapMcpEnvelope(raw) } = entry;
-    if (isFailedUnwrappedBody(unwrapped)) continue;
-
-    const seen = new Set();
-    const visit = (val, depth = 0) => {
-      if (!val || typeof val !== 'object' || depth > 12 || seen.has(val)) return;
-      seen.add(val);
-      if (Array.isArray(val)) {
-        for (const item of val) visit(item, depth + 1);
-        return;
-      }
-      // Skip failed individual sub-rows (e.g. SP-API batch error item, per-row error envelope, or failed sub-call)
-      // while ignoring inner promo/subcategory `code` strings (`code: "SAVE10"`, `subcategories: [{ code: "111111" }]`).
-      if (hasEnvelopeFailureMarkers(val, { isEnvelopeLevel: depth === 0 }) || val.resultStatus === 'error') {
-        return;
-      }
-
-      const priceInfo = extractStructuredPricesFromObject(val);
-      const itemCatRoot = extractItemCategoryRoot(val);
-      for (const [k, v] of Object.entries(val)) {
-        if (STRUCTURED_ASIN_KEY_RE.test(k) && typeof v === 'string') {
-          const norm = v.trim().toUpperCase();
-          if (ASIN_EXACT_RE.test(norm)) {
-            const isPrimaryRowAsin = /^(?:asin|child_asin|target_asin|IdValue)$/i.test(k);
-            recordAsin(norm, {
-              asin: norm,
-              key: k,
-              source_id: sourceId,
-              source_sha256: sourceSha256,
-              category_root: isPrimaryRowAsin ? itemCatRoot : null,
-              observed_prices_usd: isPrimaryRowAsin ? priceInfo.observed_prices_usd : [],
-              net_prices_usd: isPrimaryRowAsin ? priceInfo.net_prices_usd : [],
-              list_prices_usd: isPrimaryRowAsin ? priceInfo.list_prices_usd : [],
-              verified_regular_prices_usd: isPrimaryRowAsin ? priceInfo.verified_regular_prices_usd : [],
-              dated_keepa_points: isPrimaryRowAsin ? priceInfo.dated_keepa_points : [],
-              has_keepa_series: isPrimaryRowAsin ? priceInfo.has_keepa_series : false,
-              has_active_discount: isPrimaryRowAsin ? priceInfo.has_active_discount : false,
-              coupon_blind_snapshot: isPrimaryRowAsin ? priceInfo.coupon_blind_snapshot : false,
-              age_hint: isPrimaryRowAsin ? priceInfo.age_hint : null,
-              ...(isPrimaryRowAsin && priceInfo.coupon_offer ? { coupon_offer: priceInfo.coupon_offer } : {}),
-            });
-          }
-        } else if (STRUCTURED_ASIN_ARRAY_KEY_RE.test(k) && Array.isArray(v)) {
-          for (const elem of v) {
-            if (typeof elem === 'string') {
-              const norm = elem.trim().toUpperCase();
-              if (ASIN_EXACT_RE.test(norm)) {
-                recordAsin(norm, {
-                  asin: norm,
-                  key: k,
-                  source_id: sourceId,
-                  source_sha256: sourceSha256,
-                  observed_prices_usd: [],
-                  net_prices_usd: [],
-                  list_prices_usd: [],
-                  verified_regular_prices_usd: [],
-                  has_keepa_series: false,
-                });
-              }
+    let priceInfo;
+    for (const [k, v] of Object.entries(val)) {
+      if (STRUCTURED_ASIN_KEY_RE.test(k) && typeof v === 'string') {
+        const norm = v.trim().toUpperCase();
+        if (ASIN_EXACT_RE.test(norm)) {
+          const isPrimaryRowAsin = /^(?:asin|child_asin|target_asin|IdValue)$/i.test(k);
+          if (isPrimaryRowAsin) priceInfo ??= extractStructuredPricesFromObject(val);
+          rows.push({
+            asin: norm,
+            key: k,
+            source_id: sourceId,
+            source_sha256: sourceSha256,
+            category_root: isPrimaryRowAsin ? extractItemCategoryRoot(val) : null,
+            observed_prices_usd: isPrimaryRowAsin ? priceInfo.observed_prices_usd : [],
+            net_prices_usd: isPrimaryRowAsin ? priceInfo.net_prices_usd : [],
+            list_prices_usd: isPrimaryRowAsin ? priceInfo.list_prices_usd : [],
+            verified_regular_prices_usd: isPrimaryRowAsin ? priceInfo.verified_regular_prices_usd : [],
+            dated_keepa_points: isPrimaryRowAsin ? priceInfo.dated_keepa_points : [],
+            has_keepa_series: isPrimaryRowAsin ? priceInfo.has_keepa_series : false,
+            has_active_discount: isPrimaryRowAsin ? priceInfo.has_active_discount : false,
+            coupon_blind_snapshot: isPrimaryRowAsin ? priceInfo.coupon_blind_snapshot : false,
+            age_hint: isPrimaryRowAsin ? priceInfo.age_hint : null,
+            ...(isPrimaryRowAsin && priceInfo.coupon_offer ? { coupon_offer: priceInfo.coupon_offer } : {}),
+          });
+        }
+      } else if (STRUCTURED_ASIN_ARRAY_KEY_RE.test(k) && Array.isArray(v)) {
+        for (const elem of v) {
+          if (typeof elem === 'string') {
+            const norm = elem.trim().toUpperCase();
+            if (ASIN_EXACT_RE.test(norm)) {
+              rows.push({
+                asin: norm,
+                key: k,
+                source_id: sourceId,
+                source_sha256: sourceSha256,
+                observed_prices_usd: [],
+                net_prices_usd: [],
+                list_prices_usd: [],
+                verified_regular_prices_usd: [],
+                has_keepa_series: false,
+              });
             }
           }
         }
-        if (v && typeof v === 'object') visit(v, depth + 1);
       }
-    };
-    visit(unwrapped, 0);
-  }
-  return catalog;
+      if (v && typeof v === 'object') visit(v, depth + 1);
+    }
+  };
+  visit(unwrapped, 0);
+  return rows;
 }
 
 /**

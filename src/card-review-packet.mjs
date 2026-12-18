@@ -4,10 +4,14 @@ import { join, relative, resolve } from 'node:path';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { CanonicalEvidenceReader } from './canonical-evidence-reader.mjs';
 import { keepaPricingEvidence } from './adapters/keepa.mjs';
+import { collectCatalogItemNodes } from './adapters/sp-api.mjs';
+import { unwrapMcpEnvelope } from './adapters/mcp-envelope.mjs';
+import { targetListing } from './candidate-specification.mjs';
+import { detectRawPii } from './contracts.mjs';
 import { settleCardEconomics } from './scoring.mjs';
 import { specMatcherImages } from './openai/peer-spec-matches.mjs';
 import { collectPrimaryContainersForChecks, primaryPricingAsins, scenarioAsins } from './peer-comparability-rulings.mjs';
-import { peerMatchPackets, readSelectionEvidence, readSelectionWorkflowLine, verifiedSelectionQuote } from './selection-evidence.mjs';
+import { peerMatchPackets, readSelectionEvidence, readSelectionWorkflowLine, reviewSelectionQuotes } from './selection-evidence.mjs';
 import { readSelectionImage } from './selection-presentation.mjs';
 import { resolveWorkflowImages } from './selection-artifacts.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
@@ -15,7 +19,7 @@ import { hasValidRasterMagicBytes } from './utils/raster.mjs';
 
 const criteria = {
   missing_accessory: '整套件数、型号与配件是否一致。',
-  wrong_dimensions: '实物尺寸、容积或长度是否有影响买家用途的差异。',
+  wrong_dimensions: '对照亚马逊子体规格、图片和供应商所选款，判断实物尺寸、容积或长度差异是否影响使用。区分包规与实物，允许无实际影响的公差。',
   false_material_claim: '是否有实证表明大类材质虚标。未标细分牌号归入拿样问厂。',
   different_structure_or_function: '实物结构、工作方式和买家任务是否不同。',
   incorrect_price_or_margin: '复算 SKU 齐套采购单价、同行价格和各场景毛利。',
@@ -75,11 +79,11 @@ function admittedPeers(entry, form, store, specBaseDir, surviving, priceOnly, im
       if (!surviving.has(asin)) continue;
       const ruling = packed ? rulings.get(asin) : result;
       const priceReferenceOnly = priceOnly.has(asin);
-      if (priceReferenceOnly ? ruling?.comparable_for_price !== true : ruling?.comparable_for_q31 !== true) continue;
+      if ((ruling?.comparable_for_price ?? (!priceReferenceOnly && ruling?.comparable_for_q31)) !== true) continue;
       // Keep the detail needed to recheck construction and material. Provider arrays of
       // unrelated keywords and traffic counters do not belong to a final-review spec.
       const observedSpec = Object.fromEntries(['asin', 'title', 'model', 'size', 'dimensions', 'material', 'color',
-        'variation', 'attributes', 'number_of_items', 'packCount', 'quantity', 'coupon', 'buyer_task',
+        'sku', 'variant_attributes', 'variation', 'attributes', 'number_of_items', 'packCount', 'quantity', 'coupon', 'buyer_task',
         'pkg_dimensions', 'pkg_weight', 'sp_api_bullet_5', 'sp_api_title_differentiation']
         .filter(key => listing[key] != null).map(key => [key, listing[key]]));
       observedSpec.spot_price_usd = listing.price_usd ?? listing.price ?? null;
@@ -96,9 +100,27 @@ function admittedPeers(entry, form, store, specBaseDir, surviving, priceOnly, im
 }
 
 function registeredOriginals(entry, store, reader) {
-  const hasReceipt = store.db.prepare("SELECT 1 FROM api_request_ledger WHERE payload_sha256 IN (?,?) AND status='completed'");
-  return (entry.raw_receipt_files ?? []).map(file => reader.read(file))
-    .filter(row => hasReceipt.get(row.canonicalSha, row.rawFileSha));
+  const receipt = store.db.prepare("SELECT provider FROM api_request_ledger WHERE payload_sha256 IN (?,?) AND status='completed'");
+  return (entry.raw_receipt_files ?? []).flatMap(file => {
+    const row = reader.read(file);
+    const match = receipt.get(row.canonicalSha, row.rawFileSha);
+    return match ? [{ ...row, provider: match.provider }] : [];
+  });
+}
+
+// Match the later CatalogItems response by child ASIN. Product sizes are
+// evidence for the reviewer, never a substitute for package dimensions.
+function catalogVariant(node) {
+  const facts = {};
+  for (const key of ['size', 'style', 'color', 'material', 'included_components', 'number_of_items', 'item_package_quantity']) {
+    const rows = node.attributes?.[key];
+    if (!Array.isArray(rows)) continue;
+    const values = rows.filter(row => !row?.marketplace_id || row.marketplace_id === 'ATVPDKIKX0DER')
+      .map(row => row?.value).filter(value => Number.isFinite(value) ||
+        (typeof value === 'string' && value.trim() && !detectRawPii(value)));
+    if (values.length) facts[key] = [...new Set(values)];
+  }
+  return facts;
 }
 
 function scenarioReviewFacts(period, scenario) {
@@ -177,7 +199,8 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
   const cartonFacts = [];
   const add = (subjects, kind, facts, source, grain, units, date = null, window = null) => {
     const summary = canonicalJson(facts);
-    const rows = facts.package_clamped_to_bare_envelope ? cartonFacts : evidence;
+    const findings = facts.vision?.dimension_weight_findings;
+    const rows = findings?.pkg_length_mm || findings?.package_dimensions_mm ? cartonFacts : evidence;
     rows.push({ subject_ids: subjects, kind, summary,
       source_ref: source, grain, units, observed_at: date, window,
       limitations: date && window ? null : '回执未单列此观测的日期或观察窗口。' });
@@ -199,8 +222,7 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
     }
   }
   const scenarios = activeReviewScenarios(candidate);
-  const quotes = store.getQuotesForForm(form.form_id).filter(quote =>
-    quote.spec_version === form.spec_version && verifiedSelectionQuote(quote));
+  const quotes = reviewSelectionQuotes({ store, form, candidate, observationWindow });
   const byQuote = new Map(quotes.map(quote => [quote.quote_id, quote]));
   if (!scenarios.length || scenarios.some(({ scenario }) => !byQuote.has(scenario.quote_id)))
     throw new Error('Gate-4 缺定价场景对应的同规格 1688 齐套结算原件。');
@@ -220,21 +242,24 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
       pictureRefs = [...new Set([...pictureRefs, ...bindInlineImages(gallery.factory_1688_images, images, imagePaths)])];
     }
     const freight = scenarios.find(row => row.scenario.quote_id === id).scenario.cost_ledger?.lines?.find(line => line.id === 'domestic_freight');
+    const estimate = candidate.selection_checks?.completion_estimates?.find(row => row.quote_id === id);
     add([form.form_id], 'fact', { quote_id: id, factory_id: quote.factory_id, sku_lines: JSON.parse(quote.sku_lines_json),
-      complete_sets: quote.actual_complete_sets, goods_cny_total: quote.goods_cny_total, package: quote.pkg,
+      ...(estimate ? { base_sets: quote.actual_complete_sets, accessory_completion: estimate }
+        : { complete_sets: quote.actual_complete_sets }),
+      goods_cny_total: quote.goods_cny_total,
+      supplier_role_signal: quote.supplier_role_signal,
+      ...(quote.pkg && quote.manual_owner_entry === true && quote.package_confirmation_source === 'owner_confirmed'
+        ? { package: quote.pkg, package_source: 'owner_confirmed_sample' } : {}),
       regular_goods_cny_per_set: quote.goods_cny_total / quote.actual_complete_sets,
       domestic_freight: freight && { status: freight.status, amount_usd: freight.amount_usd },
       ...(freight?.status === 'not_applicable' && freight.amount_usd === 0 ? {
-        pricing_basis: '1688 百套常规裸货价（ADR-0001 / ADR-0002）',
+        pricing_basis: estimate ? '主件常规结算加有依据的小配件补齐估算，待确认。核对实际缺件、依据及合计，核心缺件不适用。'
+          : '1688 百套常规裸货价（ADR-0001 / ADR-0002）',
         bare_goods_disclosure: BARE_GOODS_DISCLOSURE_ZH,
         domestic_freight_advisory_cny_total: quote.domestic_freight_advisory_cny_total ?? quote.order_plan?.domestic_freight_advisory_cny_total ??
           quote.domestic_freight_cny_total ?? original?.domestic_shipping_total_cny ?? null,
       } : {}),
-      ...(quote.package_clamped_to_bare_envelope ? {
-        pkg_confirmed_by_factory: false, package_clamped_to_bare_envelope: true, outer_dimensions_mm: quote.outer_dimensions_mm,
-        factory_readback: vision?.result.dimension_weight_findings ?? null,
-        package_note: '按刚性裸品下限上调了外盒尺寸；计费同时核对参考箱规，待拿样实测外盒三边和毛重。',
-      } : {}),
+      package_note: '1688 页面与图片尺寸、重量仅供核对规格，不参与计费。',
       ui_readback: quote.ui_readback, vision: quote.vision_inspection, images_sha256: pictureRefs },
     '1688 screenshot ' + shot.sha256 + ' / Terra ' + quote.vision_receipt_sha256, '供应商 SKU', 'CNY / 套', quote.observed_at, quote.observed_at);
   }
@@ -253,12 +278,31 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
   }
   if (!sources.length || sources.some(sha => !registered.has(sha))) throw new Error('Gate-4 缺 SP-API 当前规格原始回执的 SHA-256。');
   const comparisonCalibration = calibration.price_reference_only === true;
-  if (comparisonCalibration && !priceOnly.has(calibration.asin)) throw new Error('Gate-4 的 SP-API 观察回执已脱离本卡定价同行。');
+  const flexiblePeer = candidate.price_band_analysis?.mainstream_pool?.some(row =>
+    row.asin === calibration.asin && row.flexible_comparable_pricing && surviving.has(row.asin));
+  if (comparisonCalibration && !priceOnly.has(calibration.asin) && !flexiblePeer) {
+    throw new Error('Gate-4 的 SP-API 观察回执已脱离本卡定价同行。');
+  }
   add([comparisonCalibration ? calibration.asin : form.form_id], 'fact', { asin: calibration.asin,
     ...(comparisonCalibration ? { price_reference_only: true } : {}),
     official_pkg: calibration.official_pkg, fee_calibration: calibration.fee_calibration,
+    ...(calibration.physical_catalog_package ? { physical_catalog_package: calibration.physical_catalog_package } : {}),
     referral_observations: calibration.referral_observations, restrictions: calibration.restrictions },
   'SP-API ' + [...new Set(sources)].sort().join(', '), 'ASIN', 'USD / lb / in', null);
+  const targetAsin = targetListing(candidate, form).asin;
+  for (const { body, canonicalSha, rawFileSha, provider } of originals) {
+    if (provider !== 'sp_api' && !sources.includes(canonicalSha) && !sources.includes(rawFileSha)) continue;
+    const catalog = body?.catalogItemRaw ? unwrapMcpEnvelope(body.catalogItemRaw) : body;
+    for (const node of collectCatalogItemNodes(catalog)) {
+      const asin = typeof node.asin === 'string' && node.asin.trim().toUpperCase();
+      if (!asin || (!surviving.has(asin) && asin !== targetAsin && asin !== calibration.physical_catalog_package?.asin)) continue;
+      const variant = catalogVariant(node);
+      if (!Object.keys(variant).length) continue;
+      add([surviving.has(asin) ? asin : form.form_id], 'fact',
+        { asin, catalog_variant: variant, ...(priceOnly.has(asin) && { price_reference_only: true }) },
+        'SP-API CatalogItems SHA-256 ' + canonicalSha, 'ASIN', '商品规格');
+    }
+  }
   for (const { period, scenario } of scenarios) {
     const asin = scenario.price_anchor.target_variant_asin;
     const median = peers.get(asin)?.spec.keepa_90d_median_usd;
@@ -272,7 +316,7 @@ export function buildCardReviewPacket({ form, candidate, entry, store, specBaseD
   const rules = BUSINESS_THRESHOLDS.gate4_recalculation_findings.map(id => ({
     criterion_id: id, description: criteria[id], required: true }));
   if (cartonFacts.length) {
-    // Place the disputed carton directly after the first peer's specification, starting at source-2.
+    // Keep the cited carton evidence in its historical position for signed reviews.
     evidence.splice(1, 0, ...cartonFacts);
     rules.push({ criterion_id: 'outer_carton_only', required: false,
       description: '仅当同行实物尺寸、功能和配件可比，唯一尺寸疑点是工厂外盒待实测时引用，并注明对应的 1688 报价。' });

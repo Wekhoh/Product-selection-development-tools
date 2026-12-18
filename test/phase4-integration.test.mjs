@@ -555,7 +555,7 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
       assert.equal(drySummary.dry_run, true);
       assert.equal(drySummary.status, 'unavailable');
       assert.equal(drySummary.execution_status, 'not_submitted');
-      assert.equal(drySummary.reviewer_label, 'GPT-6.2 Astra · max');
+      assert.equal(drySummary.reviewer_label, 'GPT-6.3 Astra · max');
       assert.equal(detectRawPii(sDry.getOut()), null);
 
       const dryFile = JSON.parse(readFileSync(dryOutPath, 'utf8'));
@@ -784,6 +784,9 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
       title: `Steel Desktop Shelf ${idx + 1}`,
       price_usd: 39.99,
     }));
+    const decisionsFor = req => req.questions.map(({ id, type }) => ({
+      id, type, value: type === 'predicate' ? false : 'exact_peer',
+    }));
     const lunaFencedChunk2 = await runOptionalStage12LunaTriage({
       candidates: manyCands,
       enabled: true,
@@ -796,11 +799,7 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
             attempt_id: 'att-chunk-01',
             logical_request_id: 'log-chunk-01',
             provider_response_id: 'dec-resp-chunk-01',
-            decisions: req.questions.map(q => ({
-              id: q.id,
-              type: q.type,
-              value: q.type === 'predicate' ? false : 'exact_peer',
-            })),
+            decisions: decisionsFor(req),
           };
         }
         const fencedErr = new Error('Account fenced by older attempt');
@@ -817,6 +816,25 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
     assert.equal(lunaFencedChunk2.completed_chunks[0].attempt_id, 'att-chunk-01');
     assert.equal(lunaFencedChunk2.completed_chunks[0].provider_response_id, 'dec-resp-chunk-01');
 
+    // New and old metadata pages can have different boundaries. Answers may arrive in any order.
+    for (const versions of [['current', 'current'], ['v1', 'v1'], ['current', 'v1'], ['v1', 'current']]) {
+      const result = await runOptionalStage12LunaTriage({
+        candidates: manyCands,
+        enabled: true,
+        decisionExecutor: (request, index, archived) => ({
+          status: 'completed', content_status: 'usable', usable: true,
+          decisions: decisionsFor(versions[index] === 'v1' ? archived : request).reverse(),
+        }),
+      });
+      if (versions[0] === versions[1]) {
+        assert.equal(result.status, 'ready');
+        assert.deepEqual(result.triage.items.map(c => c.candidate_id), manyCands.map(c => c.candidate_id));
+      } else {
+        assert.equal(result.status, 'unavailable');
+        assert.equal(result.triage, null);
+      }
+    }
+
     // P1-12: Invalid (`usable: false`) or all-refused (`content_status: 'refused'`) Decisions responses must NOT become `ready`!
     const lunaInvalidTrailing = await runOptionalStage12LunaTriage({
       candidates: [{ candidate_id: 'SYNTH-01', title: 'Steel Desktop Shelf', price_usd: 39.99 }],
@@ -827,11 +845,7 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
         content_status: 'invalid',
         attempt_id: 'att-invalid-dec',
         provider_response_id: 'dec-invalid-01',
-        decisions: req.questions.map(q => ({
-          id: q.id,
-          type: q.type,
-          value: q.type === 'predicate' ? false : 'exact_peer',
-        })),
+        decisions: decisionsFor(req),
       }),
     });
     assert.equal(lunaInvalidTrailing.status, 'unavailable');
@@ -856,6 +870,34 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
     assert.equal(lunaAllRefused.status, 'unavailable');
     assert.equal(lunaAllRefused.content_status, 'refused');
 
+  });
+
+  it('checks a visual decision before the next paid page, including when resuming', async () => {
+    const image = 'data:image/png;base64,' + ONE_PIXEL_PNG_B64;
+    for (const [replay, explicit] of [[false, false], [true, false], [true, true]]) {
+      const calls = [];
+      const result = await runOptionalStage12LunaTriage({
+        enabled: true, targetSpec: 'Desk shelf', contactSheetDataUrls: [image, image],
+        candidates: Array.from({ length: 17 }, (_, i) => ({ candidate_id: 'shelf-' + i, title: 'Desk shelf' })),
+        decisionExecutor: (req, page) => {
+          calls.push(page);
+          return { status: 'completed', content_status: 'usable', attempt_id: 'first-' + page,
+            reused_from_ledger: replay && page === 0, answers: req.questions.map(q => q.type === 'choice'
+              ? { id: q.id, type: q.type, choice_probabilities: { exact_peer: 0.5, different_mechanism: 0.5 },
+                ...(explicit && { value: 'different_mechanism' }) }
+              : { id: q.id, type: q.type, value: false }) };
+        },
+      });
+      assert.deepEqual(calls, explicit ? [0, 1] : [0]);
+      assert.equal(result.completed_chunks[0].attempt_id, 'first-0');
+      if (explicit) assert.equal(result.triage.summary.different_mechanism_count, 17);
+      else {
+        assert.equal(result.status, 'unavailable');
+        assert.equal(result.current_chunk.chunk_index, 0);
+        assert.equal(result.current_chunk.attempt_id, 'first-0');
+        assert.match(result.reason, /tied probabilities/);
+      }
+    }
   });
 
   it('exempts canonical SHA-256 digests, UUIDs, and raster data URIs from phone-digit false positives while catching supplier vx/tel phone strings', () => {

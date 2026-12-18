@@ -94,6 +94,13 @@ export const OPENAI_MODEL_PRICING = Object.freeze({
     supportsLongContextSurcharge: true,
     supportedTiers: Object.freeze(['standard', 'batch', 'flex', 'fast']),
   }),
+  // Subscription only. No approved HTTP rate or billable service tier.
+  'gpt-6.3-astra': Object.freeze({
+    canonicalModel: 'gpt-6.3-astra',
+    family: 'text',
+    astraRestricted: true,
+    supportedTiers: Object.freeze([]),
+  }),
   'gpt-6.2-astra': Object.freeze({
     canonicalModel: 'gpt-6.2-astra',
     family: 'text',
@@ -225,14 +232,14 @@ export function resolveModelPricing(model, { allowAstraApi = false } = {}) {
 
   if (isAstraModel(raw) && allowAstraApi !== true) {
     throw new OpenAiPolicyError(
-      `Model "${model}" is blocked on paid OpenAI HTTP APIs by default; run GPT-6.2 Astra via local subscription Codex CLI ($0 API spend) or pass allowAstraApi: true explicitly.`,
+      `Model "${model}" is blocked on paid OpenAI HTTP APIs by default; run GPT-6.3 Astra via local subscription Codex CLI ($0 API spend).`,
       { code: 'ASTRA_API_BLOCKED' },
     );
   }
 
   if (Object.hasOwn(OPENAI_MODEL_PRICING, raw)) {
     const spec = OPENAI_MODEL_PRICING[raw];
-    if (spec.astraRestricted && allowAstraApi !== true) {
+    if (spec.astraRestricted && (!spec.supportedTiers.length || allowAstraApi !== true)) {
       throw new OpenAiPolicyError(
         `Model "${model}" is blocked on paid OpenAI HTTP APIs by default; run Astra via local subscription Codex CLI.`,
         { code: 'ASTRA_API_BLOCKED' },
@@ -245,7 +252,7 @@ export function resolveModelPricing(model, { allowAstraApi = false } = {}) {
   const dateSuffixMatch = raw.match(/^(.+)-\d{4}-\d{2}-\d{2}$/);
   if (dateSuffixMatch && Object.hasOwn(OPENAI_MODEL_PRICING, dateSuffixMatch[1])) {
     const spec = OPENAI_MODEL_PRICING[dateSuffixMatch[1]];
-    if (spec.astraRestricted && allowAstraApi !== true) {
+    if (spec.astraRestricted && (!spec.supportedTiers.length || allowAstraApi !== true)) {
       throw new OpenAiPolicyError(
         `Model "${model}" is blocked on paid OpenAI HTTP APIs by default; run Astra via local subscription Codex CLI.`,
         { code: 'ASTRA_API_BLOCKED' },

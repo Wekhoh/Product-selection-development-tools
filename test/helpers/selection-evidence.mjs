@@ -7,22 +7,37 @@ import { workflowLogicalRequestId } from '../../src/openai/idempotent-executor.m
 import { specificationSha256 } from '../../src/candidate-specification.mjs';
 import { canonicalJson, sha256Hex } from '../../src/utils/objects.mjs';
 
+export function packedSpecReply(content) {
+  const peers = content.filter(part => part.type === 'input_text' && part.text.startsWith('{'))
+    .map(part => JSON.parse(part.text)).filter(item => item.asin);
+  const matches = peers.map(({ asin, evidence_refs }) => ({
+    asin, verdict: 'exact_match', comparable_for_q31: true, comparable_for_price: true,
+    comparable_for_demand: true, comparable_for_package: true, variant_role: 'target_complete_kit',
+    sub_form_id: null, visual_mold_cluster_id: null, contains_wood_or_bamboo: 'unknown',
+    contains_magnet: 'unknown', fba_rate_card_family: 'standard', reason: 'Matched synthetic kit.', evidence_refs,
+  }));
+  return { contract: 'SpecMatcherPack', schema_version: 2, matches };
+}
+
 export function selectionTaskReceipt(task, input, result) {
   const prepared = prepareWorkflowTaskRequest(task, input);
   return { task, result, status: 'ready', execution_status: 'completed', content_status: 'usable',
     receipt: { logical_request_id: workflowLogicalRequestId(task, prepared.input, prepared.request) } };
 }
 
-export function bindQuoteEvidence(quote, form, { baseDir = process.cwd(), verdict = 'exact_match', gaps = [], imageBytes = null } = {}) {
+export function bindQuoteEvidence(quote, form, { baseDir = process.cwd(), verdict = 'exact_match', gaps = [],
+  defect = 'none', sampleChecks = [], legacy = false, imageBytes = null, kaiqiClasses = [] } = {}) {
   const bytes = imageBytes ?? readFileSync(resolve(baseDir, quote.redacted_screenshot_path));
   const offer = quote.offer_id ?? 'offer-' + quote.quote_id;
   const label = quote.sku_label ?? '合成整套';
   const attrs = { factory_id: quote.factory_id, unit_price_cny: quote.unit_price_cny,
+    ...(quote.observed_spec_notes && { observed_spec_notes: quote.observed_spec_notes }),
     sku_lines: quote.sku_lines, destination_city: '广东深圳', order_units_sets: quote.order_units ?? quote.actual_sets ?? 100 };
   const input = { form_id: form.form_id, spec_version: form.spec_version ?? 1, target_spec: form.buyer_task ?? form.form_id,
     offer_id: offer, sku_label: label, listing_attributes: attrs, images: ['data:image/png;base64,' + bytes.toString('base64')] };
   if (form.spec_sha256) input.spec_sha256 = form.spec_sha256;
-  const payload = { schema_version: 1, contract: 'VisionInspector1688', spec_match_verdict: verdict,
+  const payload = { schema_version: legacy ? 1 : 3, contract: 'VisionInspector1688', spec_match_verdict: verdict,
+    ...(!legacy && { material_defect_kind: defect, sample_check_items: sampleChecks, kaiqi_product_classes: kaiqiClasses }),
     supplier_role_signal: 'source_factory', cloned_from_prior_cluster_id: null,
     contains_wood_or_bamboo: 'unknown', contains_magnet: 'unknown', fba_rate_card_family: 'standard',
     dimension_weight_findings: { product_dimensions_mm: null, package_dimensions_mm: null,
@@ -34,6 +49,12 @@ export function bindQuoteEvidence(quote, form, { baseDir = process.cwd(), verdic
     sensitive_freebie_flags: { oil_or_glue: 'none', battery_type: 'none', strong_magnet: 'none', notes: null },
     component_gaps: gaps, wangwang_questions: gaps.length || verdict === 'unknown' ? ['请确认配件齐全吗？'] : [] };
   const receipt = selectionTaskReceipt('1688-vision', input, { output: payload });
+  if (legacy) {
+    const prepared = prepareWorkflowTaskRequest('1688-vision', input);
+    const v2 = prepared.archivedRequests.map(build => build(prepared.input))
+      .find(request => request.text.format.name === 'vision_inspector_1688_v2');
+    receipt.receipt.logical_request_id = workflowLogicalRequestId('1688-vision', prepared.input, v2);
+  }
   receipt.receipt.model = 'gpt-6.1-terra';
   return { ...quote, offer_id: offer, sku_label: label, redacted_destination: attrs.destination_city,
     redacted_webp_sha256: sha256Hex(bytes), vision_receipt: { input, receipt, receipt_sha256: sha256Hex(canonicalJson(receipt)) } };
@@ -187,6 +208,14 @@ export function selectionEvidenceFixture({ dir, form, candidate, asOfDate = '202
   writeFileSync(join(dir, demandFile), JSON.stringify(demandPage));
   writeFileSync(join(dir, rankingFile), JSON.stringify(ranking));
   keepaFiles.push(demandFile, rankingFile);
+  for (const gprop of ['WEB', 'SHOPPING']) {
+    const file = 'google-trend-' + gprop + '-' + form.form_id + '.json';
+    writeFileSync(join(dir, file), JSON.stringify({ keyword: queries[0].query, marketplace: 'US', gprop,
+      dataStatus: 'COMPLETE', series: { interest: Array.from({ length: 260 }, (_, week) => ({
+        date: new Date(Date.UTC(2021, 0, 4 + week * 7)).toISOString().slice(0, 10), value: 35,
+      })) } }));
+    keepaFiles.push(file);
+  }
   return {
     selection_evidence: { main_purchase_entry: main, stage1_sheets: sheets, spec_matches: matches },
     demand_pages: { sort: 'monthly_sales_desc', evidence: [source], pages: [demandPage] },

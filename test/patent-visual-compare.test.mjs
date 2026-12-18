@@ -17,7 +17,7 @@ import {
 } from '../src/openai/patent-visual-compare.mjs';
 import { WORKFLOW_RESPONSES_TASKS, buildWorkflowTaskRequest, parseWorkflowTaskResult } from '../src/openai/workflow-tasks.mjs';
 import { ingestTrialSpecification, resolveStage1QualitativeJudgments } from '../src/raw-ingest.mjs';
-import { scoreBatch } from '../src/scoring.mjs';
+import { compareQualifyingScores, scoreBatch } from '../src/scoring.mjs';
 import { renderReport } from '../src/report.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
 import { makeActivatedTestBudgetDb } from './helpers/test-fixtures.mjs';
@@ -77,17 +77,17 @@ test('all 16 official drawings reach the saved manifest and the high-detail comp
 });
 
 // Each drawing has a distinct original width. The text cover contains a raster too.
-function fixtureDrawingPdf({ scanOnly = false } = {}) {
+function fixtureDrawingPdf({ scanOnly = false, frontPages = 1, sheets = 16 } = {}) {
   const objects = [];
   const add = data => objects.push(Buffer.isBuffer(data) ? data : Buffer.from(data));
   add('<< /Type /Catalog /Pages 2 0 R >>');
   add('');
   add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
   const pages = [];
-  for (let index = 0; index <= 16; index++) {
+  for (let index = 1 - frontPages; index <= sheets; index++) {
     const page = objects.length + 1;
     pages.push(page);
-    const header = index ? `Sheet ${index} of 16` : 'Design Patent Claim - 16 Drawing Sheets';
+    const header = index ? `Sheet ${index} of ${sheets}` : `Design Patent Claim - ${sheets} Drawing Sheets`;
     const width = 10 + index;
     add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800]
       /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 ${page + 2} 0 R >> >>
@@ -95,6 +95,7 @@ function fixtureDrawingPdf({ scanOnly = false } = {}) {
     const content = (scanOnly ? '' : `BT /F1 12 Tf 20 790 Td (${header}) Tj ET\n`) + 'q 200 0 0 160 0 0 cm /Im1 Do Q';
     add(`<< /Length ${Buffer.byteLength(content)} >>\nstream\n${content}\nendstream`);
     const samples = Buffer.alloc(width * 8, index);
+    samples[0] = 127;
     add(Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${width} /Height 8
       /ColorSpace /DeviceGray /BitsPerComponent 8 /Length ${samples.length} >>\nstream\n`),
     samples, Buffer.from('\nendstream')]));
@@ -136,6 +137,35 @@ test('missing PNG falls back to all official PDF drawing sheets at original reso
     assert.deepEqual(result.saved_paths.map(file => readFileSync(file).readUInt32BE(16)),
       Array.from({ length: 16 }, (_, index) => index + 11));
     assert.ok(result.figure_urls.every((url, index) => url === pdfUrl + '#page=' + (index + 2)));
+  }
+});
+
+test('a scan needs a published drawing count to skip a second preliminary page', async () => {
+  const index = count => Array.from({ length: count }, (_, i) =>
+    `<meta itemprop="full" content="https://patentimages.storage.googleapis.com/a/D${i + 1}.png">`).join('');
+  const extract = (frontPages, publication = index(9)) => fetchPublicUsDesignPatentDrawings('D123456', {
+    fetchImpl: async url => {
+      if (url.startsWith('https://patents.google.com/')) return new Response(publication);
+      if (url.endsWith('/D123456')) return new Response(fixtureDrawingPdf({ scanOnly: true, frontPages, sheets: 9 }));
+      return new Response('', { status: 404 });
+    },
+  });
+  const gap = { drawing_set_complete: false, view_gaps: ['official_patent_views'] };
+  // One cover + nine sheets and two preliminary pages + eight sheets look identical without text.
+  await assert.rejects(extract(1, index(8)), gap);
+  await assert.rejects(extract(2, index(8)), gap);
+  await assert.rejects(extract(2, index(9)), gap);
+  for (const frontPages of [1, 2]) {
+    const result = await extract(frontPages, index(8) + '<dd>9 Drawing Sheets</dd>');
+    assert.equal(result.drawing_set_complete, true);
+    assert.deepEqual(result.figure_urls.map(url => Number(url.split('#page=')[1])),
+      frontPages === 1 ? [2, 3, 4, 5, 6, 7, 8, 9, 10] : [3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    assert.deepEqual(result.data_uris.map(uri => Buffer.from(uri.split(',')[1], 'base64').readUInt32BE(16)),
+      [11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  }
+  for (const pages of [0, 3]) {
+    await assert.rejects(extract(pages), gap);
+    await assert.rejects(extract(pages, '9 Drawing Sheets'), gap);
   }
 });
 
@@ -245,7 +275,7 @@ test('drawing download uses full-size page links in figure order and never sends
   await assert.rejects(download(shared + '<meta itemprop="full" content="">'), /No public patent drawing/);
 });
 
-test('an applicable patent collision independently excludes the card while preserving unrelated judgments', () => {
+test('visual similarity alone cannot establish a confirmed conflict or overwrite unrelated judgments', () => {
   const candidate = structuredClone(synBatch.candidates[0]);
   const { batch, scored } = ingestTrialSpecification({
     allow_synthetic_without_receipts: true,
@@ -254,13 +284,12 @@ test('an applicable patent collision independently excludes the card while prese
     }] }],
   }, r59Profile);
   const judgments = batch.candidates[0].judgments;
-  assert.equal(judgments.specific_design_rights.anchor, 0);
-  assert.equal(judgments.specific_design_rights.proven_conflict, true);
-  assert.equal(scored.candidates[0].screening.status, 'excluded');
+  assert.notEqual(judgments.specific_design_rights.proven_conflict, true);
+  assert.notEqual(scored.candidates[0].screening.status, 'excluded');
   assert.deepEqual(judgments.applicable_public_requirements, candidate.judgments.applicable_public_requirements);
 });
 
-test('a US design grant requires active status, target scope and a completed visual comparison to eliminate', () => {
+test('an active design with a completed close match raises a high advisory while incomplete comparisons still wait', () => {
   const collision = { patent_id: 'USD123456S1', verdict: 'high_similarity_eliminate', applies_to_target_spec: true, view_gaps: [] };
   const evaluate = (status, comparisons) => resolveStage1QualitativeJudgments({
     evidence: ['public-grant'], patent_visual_comparisons: comparisons,
@@ -274,7 +303,8 @@ test('a US design grant requires active status, target scope and a completed vis
     assert.equal(rights.prescreen_completed, false);
   }
   const confirmed = evaluate('active', [collision]);
-  assert.equal(confirmed.specific_design_rights.proven_conflict, true);
+  assert.notEqual(confirmed.specific_design_rights.proven_conflict, true);
+  assert.equal(confirmed.specific_design_rights.risk_level, 'high');
   assert.equal(confirmed.applicable_public_requirements.anchor, 2);
   const cleared = evaluate('active', [{ ...collision, verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false }]);
   assert.equal(cleared.specific_design_rights.anchor, 3);
@@ -300,7 +330,182 @@ test('a publicly verified inactive US design grant supersedes its earlier active
     assert.notEqual(decide(grants).proven_conflict, true);
   }
   assert.notEqual(decide([], { ...collision, patent_legal_status: 'expired' }).proven_conflict, true);
-  assert.equal(decide([]).proven_conflict, true);
+  assert.notEqual(decide([]).proven_conflict, true);
+  assert.equal(decide([]).prescreen_completed, false); // second grant still outstanding
+});
+
+function publicScreenFixture() {
+  const clean = { status: 'no_public_hit_observed', summary: '已完成公开初筛。', citations: [],
+    prescreen_completed: true, registry_unavailable: false };
+  const design = { right_type: 'us_design_patent', identifier: 'USD980033S1', legal_status: 'active',
+    applies_to_target_spec: null, jurisdiction: 'US', title: 'Tool', url: 'https://patents.google.com/patent/USD980033S1/en' };
+  return {
+    schema_version: 1, contract: 'RightsAndCompliancePreScreener', disclaimer: '仅为公开初筛。',
+    specific_design_rights: { ...clean, status: 'needs_verification', citations: [] },
+    trademark_conflicts: { ...clean }, applicable_public_requirements: { ...clean, frameworks_checked: ['CPSC'] },
+    trade_duty_alerts: { ...clean }, atomic_rights: [design],
+  };
+}
+
+function scorePublicScreen(payload, comparisons = [{ patent_id: 'USD980033S1', patent_legal_status: 'active',
+  verdict: 'distinct_appearance_low_risk', applies_to_target_spec: false, view_gaps: [] }]) {
+  const candidate = structuredClone(synBatch.candidates[0]);
+  const rights = parseWorkflowTaskResult('rights-prescreen', payload);
+  const { judgments } = resolveStage1QualitativeJudgments({
+    rights_prescreen: rights, evidence: [candidate.evidence[0].id], patent_visual_comparisons: comparisons,
+  });
+  for (const id of ['specific_design_rights', 'applicable_public_requirements']) candidate.judgments[id] = judgments[id];
+  return scoreBatch({ ...synBatch, candidates: [candidate] }, r59Profile).candidates[0];
+}
+
+test('atomic-only and mirrored design exclusions earn the same three points, coverage and position', () => {
+  const payload = publicScreenFixture();
+  const atomic = scorePublicScreen(payload);
+  payload.specific_design_rights.citations = [...payload.atomic_rights];
+  const mirrored = scorePublicScreen(payload);
+  for (const score of [atomic, mirrored]) {
+    assert.equal(score.items.find(item => item.id === 'specific_design_rights').score, 3);
+    assert.equal(score.covered_weight, 100);
+  }
+  assert.equal(compareQualifyingScores(atomic, mirrored), 0);
+  assert.equal(scorePublicScreen(publicScreenFixture(), []).qualification.counts_toward_target, false);
+});
+
+test('unconfirmed unbranded supply and material applicability stay unscored after every public check', () => {
+  const screen = publicScreenFixture();
+  screen.schema_version = 2;
+  screen.remaining_checks = { utility_claims: 'internal_structure_only', trademark: 'neutral_supply_pending',
+    compliance: 'material_scope_pending' };
+  const grant = screen.atomic_rights[0];
+  const claim = { ...grant, right_type: 'us_utility_patent', identifier: 'US12345678B2',
+    url: 'https://patents.google.com/patent/US12345678B2/en' };
+  const mark = { ...grant, right_type: 'us_trademark', identifier: '6533757', url: 'https://tmsearch.uspto.gov/search/1' };
+  screen.atomic_rights.push(claim, mark);
+  screen.trademark_conflicts.status = 'needs_verification';
+  screen.applicable_public_requirements.status = 'needs_verification';
+  const allowed = scorePublicScreen(screen);
+  assert.equal(allowed.screening.status, 'pending');
+  assert.equal(allowed.qualification.mode, 'sample_pending_qualifying');
+  assert.equal(allowed.qualification.counts_toward_target, true);
+  assert.equal(allowed.covered_weight, 95);
+  assert.deepEqual(allowed.sample_check_items.map(row => row.id), ['specific_design_rights', 'applicable_public_requirements']);
+  assert.ok(allowed.sample_check_items[0].reason.includes(claim.identifier));
+  for (const [key, change] of [
+    ['remaining_checks', { utility_claims: 'needs_evidence' }],
+    ['remaining_checks', { trademark: 'needs_evidence' }],
+    ['remaining_checks', { compliance: 'needs_evidence' }],
+    ['trademark_conflicts', { registry_unavailable: true }],
+    ['applicable_public_requirements', { prescreen_completed: false }],
+    ['applicable_public_requirements', { registry_unavailable: true }],
+  ]) {
+    const adverse = structuredClone(screen);
+    Object.assign(adverse[key], change);
+    assert.equal(scorePublicScreen(adverse).qualification.counts_toward_target, false, JSON.stringify(change));
+  }
+  const compare = { patent_id: grant.identifier, patent_legal_status: 'active', applies_to_target_spec: true };
+  for (const verdict of ['high_similarity_eliminate', 'partial_similarity_verify_diff']) {
+    assert.equal(scorePublicScreen(screen, [{ ...compare, verdict }]).qualification.counts_toward_target, true);
+  }
+  for (const comparisons of [[], [{ ...compare, verdict: 'distinct_appearance_low_risk', view_gaps: ['official_patent_views'] }]]) {
+    assert.equal(scorePublicScreen(screen, comparisons).qualification.counts_toward_target, false);
+  }
+  mark.applies_to_target_spec = true;
+  assert.equal(scorePublicScreen(screen).qualification.counts_toward_target, false);
+  mark.applies_to_target_spec = null;
+  claim.legal_status = 'unknown';
+  assert.equal(scorePublicScreen(screen).qualification.counts_toward_target, false);
+  screen.remaining_checks.utility_claims = 'none';
+  screen.atomic_rights = [grant, mark];
+  assert.equal(scorePublicScreen(screen).qualification.counts_toward_target, true);
+});
+
+test('an active design excluded only by text still needs a comparison, but similarity is advisory', () => {
+  const screen = publicScreenFixture();
+  screen.schema_version = 2;
+  screen.remaining_checks = { utility_claims: 'none', trademark: 'none', compliance: 'material_scope_pending' };
+  screen.applicable_public_requirements.status = 'needs_verification';
+  screen.specific_design_rights.status = 'no_public_hit_observed';
+  const grant = screen.atomic_rights[0];
+  grant.applies_to_target_spec = false;
+  assert.equal(scorePublicScreen(screen).qualification.mode, 'sample_pending_qualifying');
+  assert.equal(scorePublicScreen(screen, []).qualification.counts_toward_target, false);
+  const view = { patent_id: grant.identifier, patent_legal_status: 'active', applies_to_target_spec: true, view_gaps: [] };
+  for (const verdict of ['partial_similarity_verify_diff', 'high_similarity_eliminate']) {
+    assert.equal(scorePublicScreen(screen, [{ ...view, verdict }]).qualification.counts_toward_target, true, verdict);
+  }
+  screen.specific_design_rights.status = 'proven_conflict';
+  screen.specific_design_rights.citations = [grant];
+  grant.applies_to_target_spec = true;
+  assert.equal(scorePublicScreen(screen).qualification.counts_toward_target, false);
+});
+
+test('unreadable utility claims and permanent unauthorized marks cannot earn the sample tier or count toward delivery', () => {
+  const payload = publicScreenFixture();
+  const claim = { ...payload.atomic_rights[0], right_type: 'us_utility_patent', identifier: 'US12441022B2',
+    url: 'https://patents.google.com/patent/US12441022B2/en' };
+  payload.atomic_rights.push(claim);
+  payload.specific_design_rights.summary = '独立权利要求全文无法读取，仅凭拆样也无法确认。';
+  const pending = () => {
+    const scored = scorePublicScreen(payload);
+    assert.equal(scored.items.find(item => item.id === 'specific_design_rights').status, 'needs_evidence');
+    assert.equal(scored.qualification.counts_toward_target, false);
+  };
+  pending();
+  payload.schema_version = 2;
+  payload.remaining_checks = { utility_claims: 'needs_evidence', trademark: 'none', compliance: 'no_mandatory_gap' };
+  pending();
+  payload.specific_design_rights.summary = '已读权利要求，只需对照锁紧机构。';
+  payload.remaining_checks.utility_claims = 'internal_structure_only';
+  assert.equal(scorePublicScreen(payload).items.find(item => item.id === 'specific_design_rights').score, 1);
+  payload.trademark_conflicts = { ...payload.trademark_conflicts, status: 'needs_verification',
+    summary: '不可拆除的模压商标，工厂不提供无品牌版本，改中性包装也不能去标。',
+    citations: [{ ...claim, right_type: 'us_trademark', identifier: '6533757', url: 'https://tmsearch.uspto.gov/search/1' }] };
+  payload.remaining_checks.trademark = 'needs_evidence';
+  pending();
+  payload.trademark_conflicts.summary = '样盒印刷可换，核实最终包材。';
+  payload.remaining_checks.trademark = 'neutral_packaging_only';
+  const allowed = scorePublicScreen(payload);
+  assert.equal(allowed.items.find(item => item.id === 'specific_design_rights').score, 1);
+  assert.equal(allowed.qualification.counts_toward_target, true);
+  assert.equal(scorePublicScreen(payload, []).qualification.counts_toward_target, false);
+});
+
+test('routine neutral packaging alone earns the sample tier after completed searches and design exclusion', () => {
+  const payload = publicScreenFixture();
+  payload.schema_version = 2;
+  payload.remaining_checks = { utility_claims: 'none', trademark: 'neutral_packaging_only', compliance: 'no_mandatory_gap' };
+  const item = () => scorePublicScreen(payload).items.find(row => row.id === 'specific_design_rights');
+  assert.equal(item().score, 1);
+  payload.trademark_conflicts.registry_unavailable = true;
+  assert.equal(item().status, 'needs_evidence');
+  payload.trademark_conflicts.registry_unavailable = false;
+  payload.atomic_rights.push({ ...payload.atomic_rights[0], right_type: 'us_trademark', identifier: '6533757',
+    url: 'https://tmsearch.uspto.gov/search/1', applies_to_target_spec: true });
+  assert.equal(item().status, 'needs_evidence');
+});
+
+test('an unresolved mandatory declaration stays pending even for an ordinary tool with completed searches', () => {
+  const payload = publicScreenFixture();
+  const section = payload.applicable_public_requirements;
+  section.status = 'needs_verification';
+  section.summary = '该商品是一般用途机械工具。已确认须做强制申报，工厂明确拒绝提供申报所需的检测资料，无法办理申报。';
+  const pending = () => {
+    const scored = scorePublicScreen(payload);
+    assert.equal(scored.items.find(item => item.id === 'applicable_public_requirements').status, 'needs_evidence');
+    assert.equal(scored.qualification.counts_toward_target, false);
+  };
+  pending();
+  payload.schema_version = 2;
+  payload.remaining_checks = { utility_claims: 'none', trademark: 'none', compliance: 'needs_evidence' };
+  pending();
+  section.status = 'no_public_hit_observed';
+  pending();
+  section.status = 'needs_verification';
+  section.summary = '请核实用料和表面处理。';
+  payload.remaining_checks.compliance = 'routine_material_checks_only';
+  const allowed = scorePublicScreen(payload);
+  assert.equal(allowed.items.find(item => item.id === 'applicable_public_requirements').score, 2);
+  assert.equal(allowed.qualification.counts_toward_target, true);
 });
 
 test('rights prescreen requires every applicable live US design patent; unreadable drawings cannot be deferred to samples', () => {
@@ -326,7 +531,9 @@ test('rights prescreen requires every applicable live US design patent; unreadab
   assert.equal(missing.anchor, null);
   assert.equal(missing.prescreen_completed, false);
   assert.match(missing.reason, /123457/);
-  assert.equal(check(clear, second).anchor, 3);
+  assert.match(check(clear, second).reason, /123460/);
+  const third = { ...clear, patent_id: 'USD123460S1' };
+  assert.equal(check(clear, second, third).anchor, 3);
   // Active applicable utility patent (US123461B2) must NEVER be wiped out to 3/3 by low-risk USD visual comparisons.
   const withActiveUtility = resolveStage1QualitativeJudgments({
     rights_prescreen: {
@@ -339,25 +546,25 @@ test('rights prescreen requires every applicable live US design patent; unreadab
       },
     },
     evidence,
-    patent_visual_comparisons: [clear, second],
+    patent_visual_comparisons: [clear, second, third],
   }).judgments.specific_design_rights;
   assert.equal(withActiveUtility.anchor, null);
-  assert.equal(withActiveUtility.sample_check_required, true);
+  assert.equal(withActiveUtility.sample_check_required, false);
   for (const gap of ['official_patent_views', 'factory_1688_views']) {
     const result = resolveStage1QualitativeJudgments({ rights_prescreen, evidence,
-      patent_visual_comparisons: [clear, { ...second, view_gaps: [gap] }] });
+      patent_visual_comparisons: [clear, third, { ...second, view_gaps: [gap] }] });
     const rights = result.judgments.specific_design_rights;
     assert.deepEqual([rights.anchor, rights.prescreen_completed, result.patent_view_gaps], [null, false, [gap]]);
   }
-  const partial = check(clear, { ...second, verdict: 'partial_similarity_verify_diff' });
+  const partial = check(clear, third, { ...second, verdict: 'partial_similarity_verify_diff' });
   assert.deepEqual([partial.anchor, partial.prescreen_completed, partial.sample_check_required], [null, true, true]);
-  const unreadable = check(clear, { ...second, verdict: 'insufficient_figures_needs_check' });
+  const unreadable = check(clear, third, { ...second, verdict: 'insufficient_figures_needs_check' });
   assert.deepEqual([unreadable.anchor, unreadable.prescreen_completed, unreadable.sample_check_required], [null, false, false]);
   candidate.judgments.specific_design_rights = unreadable;
   const result = scoreBatch({ ...synBatch, candidates: [candidate] }, r59Profile).candidates[0];
   assert.equal(result.qualification.counts_toward_target, false);
   assert.equal(result.effective_disposition, 'pending_evidence');
-  assert.equal(check({ ...clear, verdict: 'high_similarity_eliminate', applies_to_target_spec: true }).proven_conflict, true);
+  assert.notEqual(check({ ...clear, verdict: 'high_similarity_eliminate', applies_to_target_spec: true }).proven_conflict, true);
 });
 
 test('Embedded Point ④ (DesignPatentVisualComparator): patent ID normalization, public figure fetcher, strict Chinese schema, scoring kill-line linkage, HTML rendering, and CLI luna-1688-rank + fetch-patent-drawings', async () => {
@@ -388,6 +595,8 @@ test('Embedded Point ④ (DesignPatentVisualComparator): patent ID normalization
           text: async () => `
             <html><body>
               <dd itemprop="status">Active</dd>
+              <section itemprop="description"><div>Broken lines show only the environment.</div></section>
+              <section itemprop="claims"><div>The ornamental design for a tote as shown.</div></section>
               <meta itemprop="image" content="https://patentimages.storage.googleapis.com/aa/bb/cc/USD1081148-20250101-D00001.png">
               <meta itemprop="image" content="https://patentimages.storage.googleapis.com/aa/bb/cc/USD1081148-20250101-D00002.png">
             </body></html>
@@ -435,6 +644,7 @@ test('Embedded Point ④ (DesignPatentVisualComparator): patent ID normalization
       patent_url: 'https://patents.google.com/patent/USD1081148S1/en',
       patent_legal_status: 'active',
       patent_drawing_images: fetched.data_uris,
+      patent_text: fetched.patent_text,
       factory_1688_images: [tinyPngUri],
       factory_offer_id: 'SYN1688_TOTE_01',
     };
@@ -447,7 +657,10 @@ test('Embedded Point ④ (DesignPatentVisualComparator): patent ID normalization
 
     const req = buildWorkflowTaskRequest('patent-visual-compare', taskInput);
     assert.equal(req.model, 'gpt-6.1-terra');
-    assert.match(JSON.stringify(req), /高度撞脸（直接淘汰）/);
+    assert.doesNotMatch(JSON.stringify(req), /直接淘汰/);
+    assert.match(JSON.stringify(req), /权利要求/);
+    assert.match(JSON.stringify(req), /Broken lines show/);
+    assert.match(JSON.stringify(req), /ornamental design/);
 
     // 4. Parse valid pure-Chinese distinct_appearance_low_risk output & high_similarity_eliminate output
     const distinctRaw = {
@@ -483,7 +696,7 @@ test('Embedded Point ④ (DesignPatentVisualComparator): patent ID normalization
       actionable_conclusion_zh: '高度撞脸（直接淘汰）：1688 样品与在期美国外观专利实线轮廓、开槽比例高度近似，普通买家极易混淆，直接按外观侵权高危淘汰。',
     };
     const parsedCollision = parsePatentVisualCompareResult(wrapResponsesEnvelope(collisionRaw), taskInput);
-    assert.equal(parsedCollision.verdict_label_zh, '高度撞脸（直接淘汰）');
+    assert.match(parsedCollision.verdict_label_zh, /高度相似/);
     assert.equal(parsedCollision.applies_to_target_spec, true);
 
     // 5. Linkage into resolveStage1QualitativeJudgments & scoreBatch + Chinese HTML report rendering
@@ -500,17 +713,19 @@ test('Embedded Point ④ (DesignPatentVisualComparator): patent ID normalization
       },
       patent_visual_comparisons: [parsedCollision],
     });
-    assert.equal(resolvedKill.judgments.specific_design_rights.proven_conflict, true);
+    assert.notEqual(resolvedKill.judgments.specific_design_rights.proven_conflict, true);
     assert.equal(resolvedKill.judgments.specific_design_rights.anchor, 0);
 
     const candForHtml = structuredClone(synBatch.candidates[0]);
     candForHtml.id = 'form-syn-pottery-tote';
-    candForHtml.patent_visual_comparisons = [parsedDistinct];
+    candForHtml.patent_visual_comparisons = [parsedDistinct, parsedCollision];
     const batchForHtml = { schema_version: 1, profile_revision: 59, candidates: [candForHtml] };
     const scoredHtml = scoreBatch(batchForHtml, r59Profile);
     const html = renderReport(scoredHtml, batchForHtml);
     assert.match(html, /data-section="patent-visual-compare"/);
     assert.match(html, /外观结构明显不同（低风险可跟进）/);
+    assert.match(html, /高度相似/);
+    assert.doesNotMatch(html, /直接淘汰|自动一票否决|高危淘汰/);
     assert.match(html, /USD1081148S1/);
     assert.equal(html.includes('<script'), false);
     assert.equal(html.includes('—'), false);
@@ -592,11 +807,9 @@ test('Embedded Point ④ (DesignPatentVisualComparator): patent ID normalization
               answers: [
                 { id: 'offer1688_complete_kit_900101', type: 'predicate', value: true, probability: 0.94 },
                 { id: 'offer1688_rank_900101', type: 'choice', value: 'priority_complete_kit_factory' },
-                { id: 'offer1688_supplier_role_900101', type: 'choice', value: 'source_factory' },
                 { id: 'offer1688_mold_cluster_900101', type: 'choice', value: 'unique_mold' },
                 { id: 'offer1688_complete_kit_900102', type: 'predicate', value: false, probability: 0.05 },
                 { id: 'offer1688_rank_900102', type: 'choice', value: 'demote_bare_part_or_incomplete' },
-                { id: 'offer1688_supplier_role_900102', type: 'choice', value: 'uncertain' },
                 { id: 'offer1688_mold_cluster_900102', type: 'choice', value: 'unique_mold' },
               ],
             }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -746,4 +959,50 @@ test('2026 USPTO design patent with 403 GCS PNGs and 403 legacy image-ppubs reco
   assert.equal(res.figure_urls.length, 16);
   assert.equal(res.pdf_url, 'https://ppubs.uspto.gov/api/pdf/downloadPdf/US-D1110770-S');
   assert.ok(res.figure_urls.every(u => u.startsWith('https://ppubs.uspto.gov/api/pdf/downloadPdf/US-D1110770-S#page=') && !u.includes('requestToken')));
+});
+
+test('internal US claim checks score conservatively only after every design comparison, without clearing a proven conflict', () => {
+  const active = { jurisdiction: 'US', legal_status: 'active', applies_to_target_spec: null };
+  const grant = { ...active, identifier: 'USD123456S1', right_type: 'us_design_patent' };
+  const claim = { ...active, identifier: 'US12345678B2', right_type: 'us_utility_patent' };
+  const completed = { prescreen_completed: true, registry_unavailable: false };
+  const rights = {
+    remaining_checks: { utility_claims: 'internal_structure_only', trademark: 'none', compliance: 'routine_material_checks_only' },
+    specific_design_rights: { ...completed, status: 'needs_verification', citations: [grant, claim] },
+    trademark_conflicts: { ...completed, status: 'no_public_hit_observed', citations: [] },
+    applicable_public_requirements: { ...completed, status: 'needs_verification', citations: [],
+      frameworks_checked: ['CPSC', 'EPA'], summary: '普通手工工具，树种及表面涂层待询。' },
+  };
+  const clear = { patent_id: grant.identifier, verdict: 'distinct_appearance_low_risk', view_gaps: [] };
+  const check = comparisons => resolveStage1QualitativeJudgments({
+    rights_prescreen: rights,
+    patent_visual_comparisons: comparisons, evidence: ['public-check'],
+  }).judgments;
+  assert.equal(check([]).specific_design_rights.anchor, null);
+  assert.equal(check([{ ...clear, view_gaps: ['official_patent_views'] }]).specific_design_rights.anchor, null);
+  rights.atomic_rights = [{ ...grant, identifier: 'USD123459S1' }];
+  assert.equal(check([clear]).specific_design_rights.anchor, null);
+  rights.atomic_rights = [];
+  const partial = check([clear]);
+  assert.equal(partial.specific_design_rights.anchor, 1);
+  assert.match(partial.specific_design_rights.sample_confirmation[0], /US12345678B2/);
+  assert.equal(partial.applicable_public_requirements.anchor, 2);
+  assert.match(partial.applicable_public_requirements.compliance_notes[0], /树种/);
+  assert.equal(partial.applicable_public_requirements.sample_confirmation.length, 1);
+  rights.atomic_rights = [{ ...active, right_type: 'regulatory_ban', applies_to_target_spec: true }];
+  assert.equal(check([clear]).applicable_public_requirements.anchor, null);
+  rights.atomic_rights = [];
+  rights.remaining_checks.compliance = 'needs_evidence';
+  assert.equal(check([clear]).applicable_public_requirements.anchor, null);
+  rights.remaining_checks.compliance = 'routine_material_checks_only';
+  rights.applicable_public_requirements.registry_unavailable = true;
+  assert.equal(check([clear]).applicable_public_requirements.anchor, null);
+  const collision = { ...clear, verdict: 'high_similarity_eliminate', applies_to_target_spec: true };
+  assert.equal(check([collision]).specific_design_rights.anchor, 0);
+  claim.legal_status = 'unknown';
+  assert.equal(check([clear]).specific_design_rights.anchor, null);
+  claim.legal_status = 'active';
+  claim.applies_to_target_spec = true;
+  rights.specific_design_rights.status = 'proven_conflict';
+  assert.equal(check([clear]).specific_design_rights.anchor, 0);
 });

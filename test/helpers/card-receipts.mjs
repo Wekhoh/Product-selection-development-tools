@@ -4,7 +4,7 @@ import { runCodexEvidenceReview } from '../../src/openai/codex-runner.mjs';
 import { upcastFactoryInquiryChecklistV1ToV2 } from '../../src/openai/stage5-return-inquiry.mjs';
 import { freezeEvidenceReviewPacket } from '../../src/openai/evidence-review.mjs';
 import { canonicalJson, sha256Hex } from '../../src/utils/objects.mjs';
-import { DEFAULT_R59_UI_READBACK, TINY_PNG_B64, loadSyntheticBatch, loadR59Profile, makePeerPngDataUri } from './test-fixtures.mjs';
+import { DEFAULT_R59_UI_READBACK, TINY_PNG_B64, loadSyntheticBatch, loadR59Profile, makePeerPngDataUri, withTempDirAsync } from './test-fixtures.mjs';
 import { openSelectionStore } from '../../src/store.mjs';
 import { prepareLiveBatch } from '../../src/live-assembly.mjs';
 import { cardEconomicsSha256 } from '../../src/card-review-packet.mjs';
@@ -13,6 +13,17 @@ import { bindQuoteEvidence, selectionEvidenceFixture, selectionTaskReceipt } fro
 export const day = '2026-11-28';
 export const physical = { material: 'wood', contains_wood_or_bamboo: false, contains_magnet: false, structure: 'rigid', size: 'S', bundle: [1] };
 export const recorded = JSON.parse(readFileSync(new URL('../../fixtures/terra-real-redacted.json', import.meta.url)));
+
+export function withMemoryStore(prefix, check) {
+  return withTempDirAsync(prefix, async dir => {
+    const store = openSelectionStore(':memory:');
+    try {
+      return await check(store, dir);
+    } finally {
+      store.close();
+    }
+  });
+}
 
 export function investigation(store, dir, id, { formOverrides = {}, ...evidenceOptions } = {}) {
   const candidate = loadSyntheticBatch().candidates[0];
@@ -37,7 +48,6 @@ export function investigation(store, dir, id, { formOverrides = {}, ...evidenceO
     unit_price_cny: 59.8824,
     fx_cny_per_usd: 7.2,
     pkg: { length_in: 10, width_in: 6, height_in: 2, weight_lb: 1 },
-    pkg_confirmed_by_factory: true,
     raw_readback_ref: 'syn-readback',
     ui_readback: DEFAULT_R59_UI_READBACK,
     offer_id: 'offer-' + id,
@@ -66,13 +76,19 @@ export function synthesisOutput(input, { opportunity = true, purchase = true } =
       strongest_counterevidence_zh: '未见相反结论，包装仍需实测。' }, contract: 'PainPointAndRubricJudge', item_id: item,
     status: supported ? 'supported' : 'unknown', support_level: supported ? 'strong' : 'unknown',
     route: supported && item === 'supported_opportunity' ? 'stable_demand' : null,
-    reason: supported ? 'Supported by observed market evidence.' : 'Missing current specification evidence.',
+    reason: supported ? 'Google Trends is sparse. Amazon peer sales and entry data support this tier.' : 'Missing current specification evidence.',
     evidence_refs: supported ? [input.evidence_refs[0]] : [], counter_evidence: [], review_citations: [],
   });
   const review = input.reviews.find(row => row.review_id === 'synthetic-review');
   const feasible = judged('feasible_light_differentiation', true);
   feasible.evidence_refs = [review.review_id];
   feasible.review_citations = [{ review_id: review.review_id, sku_verified: review.sku_verified, variant_sku: review.variant_sku, excerpt: review.text }];
+  const quote = input.quotes_1688?.[0];
+  if (input.market_evidence?.light_change_options) {
+    feasible.light_change = { preference_ref: null, base_quote_id: quote?.quote_id ?? null,
+      cost_ref: quote?.receipt_sha256 ?? null, extra_cost_cny: quote ? 1 : null };
+    if (quote) feasible.evidence_refs.push(quote.receipt_sha256);
+  }
   const inquiry = upcastFactoryInquiryChecklistV1ToV2(recorded.factory_inquiry_negated_freight_excluded.raw_model_output);
   inquiry.form_id = input.form_id;
   inquiry.custom_items[0].question_zh = '请通过旺旺确认整套配件和用料。';
@@ -135,25 +151,20 @@ export function deepReceipts(form) {
       { ...structuredClone(sample.raw_model_output), form_id: form.form_id },
     );
   };
-  const reference = {
-    title: 'Synthetic register',
-    url: 'https://www.uspto.gov/',
-    identifier: 'Synthetic registry',
-    applies_to_target_spec: true,
-    legal_status: 'active',
-  };
   const clean = {
     status: 'no_public_hit_observed',
     prescreen_completed: true,
     registry_unavailable: false,
     summary: 'Completed a synthetic registry search.',
-    citations: [reference],
+    citations: [],
   };
   const rights = {
-    schema_version: 1,
+    schema_version: 2,
     contract: 'RightsAndCompliancePreScreener',
-    specific_design_rights: clean,
-    trademark_conflicts: clean,
+    atomic_rights: [],
+    remaining_checks: { utility_claims: 'none', trademark: 'none', compliance: 'no_mandatory_gap' },
+    specific_design_rights: { ...clean },
+    trademark_conflicts: { ...clean },
     applicable_public_requirements: { ...clean, frameworks_checked: ['CPSC'] },
     trade_duty_alerts: { ...clean },
     disclaimer: recorded.rights_prescreen_u0002f_slash_escape.raw_model_output.disclaimer,

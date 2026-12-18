@@ -5,13 +5,15 @@ import { BUSINESS_THRESHOLDS } from './business-thresholds.mjs';
 import { assertNonemptyString } from './contracts.mjs';
 import { attachStoreDiscoveryProvenance } from './discovery.mjs';
 import { publishPreparedLiveBatch } from './live-assembly.mjs';
-import { toUsSiteCalendarDate } from './observations.mjs';
-import { collectDiscoverySources, readHandoff, refillReservoir } from './selection-loop-intake.mjs';
-import { investigate } from './selection-loop-investigation.mjs';
+import { batchFxSnapshot, toUsSiteCalendarDate } from './observations.mjs';
+import { with1688BrowserGuards } from './selection-foreground.mjs';
+import { collectDiscoverySources, discoveryWaveProgress, readHandoff, refillReservoir } from './selection-loop-intake.mjs';
+import { cardCapabilities, investigate } from './selection-loop-investigation.mjs';
 import { createSelectionExecutors } from './selection-review.mjs';
 import { buildRunLedger } from './selection-ledger.mjs';
 import { compareQualifyingScores } from './scoring.mjs';
-import { SelectionRunJournal } from './selection-loop-journal.mjs';
+import { SelectionRunJournal, selectionRunScope } from './selection-loop-journal.mjs';
+import { resourcePool } from './utils/concurrency.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 
 
@@ -19,10 +21,6 @@ function resumeBlockedSurface(store, handoff, baseDir) {
   const previous = store.reservoir.getActivePause();
   if (!previous || !handoff) return previous;
   const verified = readHandoff(handoff, baseDir, 'resume_surface');
-  if (!previous.surface_id) {
-    store.resumeQueue('gate1b_1688_queue', verified);
-    return store.reservoir.getActivePause();
-  }
   if (
     verified.surface_id !== previous.surface_id ||
     (previous.paused_form_id && verified.form_id !== previous.paused_form_id)
@@ -35,8 +33,17 @@ function resumeBlockedSurface(store, handoff, baseDir) {
     }
   } else if (verified.login_verified !== true || !verified.receipt_ref) {
     throw new Error('A resumed browser surface needs its login verification receipt.');
-  } else if (verified.surface_id === '1688') {
-    store.resumeQueue('gate1b_1688_queue', verified);
+  } else if (verified.surface_id === '1688' && previous.queue_name === 'gate1b_1688_queue') {
+    if (previous.paused_sku_hint || previous.paused_form_id) {
+      store.resumeQueue(previous.queue_name, verified);
+    } else {
+      // Older homepage challenges also created a queue record with no SKU.
+      const now = store._now();
+      store.db.prepare(`UPDATE queue_state SET status='active', pause_reason=NULL, paused_at=NULL,
+        paused_min_qty=NULL, paused_destination_hint=NULL, resumed_at=?, updated_at=?, resume_verification_json=?
+        WHERE queue_name=? AND status='CAPTCHA_PAUSED' AND paused_sku_hint IS NULL AND paused_form_id IS NULL`)
+        .run(now, now, canonicalJson({ login_verified: true }), previous.queue_name);
+    }
   }
   store.db
     .prepare("UPDATE surface_pause_state SET status='active', paused_form_id=NULL, pause_reason=NULL, updated_at=? WHERE surface_id=?")
@@ -44,24 +51,10 @@ function resumeBlockedSurface(store, handoff, baseDir) {
   return store.reservoir.getActivePause();
 }
 
-function resourcePool(slots) {
-  const waiting = [];
-  return async work => {
-    if (slots > 0) slots--;
-    else await new Promise(resolve => waiting.push(resolve));
-    try {
-      return await work();
-    } finally {
-      if (waiting.length) waiting.shift()();
-      else slots++;
-    }
-  };
-}
-
 export async function runSelectionAgentLoop({
   store, profile, batchId, reportDir, dbPath = store.dbPath, specBaseDir,
-  asOfDate, limit, maxWaves = null, apiConcurrency, step5Concurrency, gate4Concurrency, stopRequested = false, takeover = false,
-  evidenceDir,
+  asOfDate, limit, maxWaves = null, intakeOnly = false, apiConcurrency, step5Concurrency, gate4Concurrency, stopRequested = false, takeover = false,
+  evidenceDir, stage1Cards, investigateCards, ownerSampleChecks,
   manifest = {}, batchStartedAt = manifest.batch_started_at, batchCompletedAt = manifest.batch_completed_at,
   providers = {}, testHooks = {}, receiptStoreDir = manifest.receipt_store_dir ?? null, serviceTier,
   openaiHooks, batchOutPath = null, enrichBatchFn = null, resumeSurface = manifest.resume_surface,
@@ -69,6 +62,17 @@ export async function runSelectionAgentLoop({
   assertNonemptyString(batchId, 'batchId');
   const prior = store.db.prepare('SELECT * FROM selection_runs WHERE batch_id=?').get(batchId);
   const storedContext = JSON.parse(prior?.context_json ?? '{}');
+  if ([intakeOnly, stage1Cards, investigateCards].filter(Boolean).length > 1) {
+    throw new Error('入池、点名查市场、点名完整调查需要分步运行。');
+  }
+  // Resume the same scope. Never fan out to the entire queue after a targeted run.
+  if (stage1Cards === undefined && investigateCards === undefined) {
+    ({ stage1Cards, investigateCards } = storedContext);
+  }
+  if (!stage1Cards?.length) stage1Cards = null;
+  if (!investigateCards?.length) investigateCards = null;
+  const { mode, named } = selectionRunScope({ intakeOnly, stage1Cards, investigateCards });
+  const requestedCards = named && new Set(named);
   apiConcurrency = apiConcurrency ?? storedContext.apiConcurrency ?? 6;
   evidenceDir = evidenceDir ? resolve(evidenceDir) : storedContext.evidenceDir;
   step5Concurrency = step5Concurrency ?? storedContext.step5Concurrency ?? 2;
@@ -80,6 +84,8 @@ export async function runSelectionAgentLoop({
   if (!profile || (storedContext.profile && canonicalJson(profile) !== canonicalJson(storedContext.profile))) {
     throw new Error('续跑必须沿用同一份评分配置。');
   }
+  const fxSnapshot = batchFxSnapshot(manifest.fx_snapshot, storedContext.fxSnapshot);
+  ownerSampleChecks = { ...storedContext.ownerSampleChecks, ...ownerSampleChecks };
   const nowIso = store._now();
   asOfDate = asOfDate ?? prior?.as_of_date ?? toUsSiteCalendarDate(nowIso) ?? nowIso.slice(0, 10);
   limit = limit ?? prior?.target ?? BUSINESS_THRESHOLDS.default_qualifying_card_limit;
@@ -94,7 +100,8 @@ export async function runSelectionAgentLoop({
   specBaseDir = specBaseDir != null ? resolve(specBaseDir) : (storedContext.specBaseDir ?? process.cwd());
   receiptStoreDir = receiptStoreDir ? resolve(specBaseDir,receiptStoreDir) : storedContext.receiptStoreDir;
   const run = prior?.delivery_json ? prior : journal.acquire({ limit, stop: stopRequested, takeover,
-    context: { profile, specBaseDir, evidenceDir, receiptStoreDir, apiConcurrency, step5Concurrency, gate4Concurrency, serviceTier } });
+    context: { profile, fxSnapshot, ownerSampleChecks, specBaseDir, evidenceDir, receiptStoreDir, stage1Cards, investigateCards,
+      intakeOnly: stopRequested ? storedContext.intakeOnly : intakeOnly, apiConcurrency, step5Concurrency, gate4Concurrency, serviceTier } });
   if (run.delivery_json) {
     const saved = JSON.parse(run.delivery_json);
     for (const [name, hash] of Object.entries(saved.outputs)) {
@@ -104,6 +111,7 @@ export async function runSelectionAgentLoop({
   }
   if (!journal.token) return { status: run.status, batch_id: batchId };
   const host = providers;
+  providers = with1688BrowserGuards(providers);
   const apiPool = resourcePool(apiConcurrency);
   const browser1688Pool = resourcePool(1);
   const cloudModelPool = resourcePool(step5Concurrency);
@@ -111,7 +119,9 @@ export async function runSelectionAgentLoop({
   let cursor = { stepId: 'reservoir', waveId: null, claim: null };
   let surfacePause;
   const stopSurface = (at, error) => {
-    const emergency = ['CAPTCHA_PAUSED', 'LOGIN_EXPIRED_PAUSED', 'SP_API_UNAVAILABLE_PAUSED', 'MONTHLY_BUDGET_EXCEEDED'].includes(error.code);
+    if (error.status === 'pending_recovery') error.code = 'PENDING_RECOVERY';
+    const emergency = ['CAPTCHA_PAUSED', 'LOGIN_EXPIRED_PAUSED', 'SP_API_UNAVAILABLE_PAUSED',
+      'MONTHLY_BUDGET_EXCEEDED', 'PENDING_RECOVERY'].includes(error.code);
     if (emergency && journal.isOwner()) surfacePause = journal.pause(at, error);
   };
   const runStage = (pool, at, work) => pool(async () => {
@@ -126,9 +136,9 @@ export async function runSelectionAgentLoop({
   });
   const runModel = (work, at = cursor) => runStage(cloudModelPool, at, work);
   const options = {
-    store, profile, batchId, asOfDate, dbPath, specBaseDir, manifest, providers, testHooks, journal,
-    enrichBatchFn, receiptStoreDir, serviceTier, evidenceDir, galleryAttempts: new Set(),
-    ...createSelectionExecutors({ store, providers, journal, testHooks, receiptStoreDir, openaiHooks, serviceTier, profile, specBaseDir, runModel }),
+    store, profile, batchId, asOfDate, dbPath, specBaseDir, manifest, fxSnapshot, providers, testHooks, journal,
+    enrichBatchFn, receiptStoreDir, serviceTier, evidenceDir, ownerSampleChecks, galleryAttempts: new Set(),
+    ...createSelectionExecutors({ store, providers, journal, testHooks, receiptStoreDir, openaiHooks, serviceTier, profile, specBaseDir, runModel, apiConcurrency }),
   };
   providers = options.providers;
   providers.wave ??= async context => {
@@ -139,6 +149,10 @@ export async function runSelectionAgentLoop({
       accountScope: providers.accountScope, supports: providers.supports });
   };
   const working = new Map();
+  // One local comparison at a work-window boundary. No live connector or CLI switch.
+  let explore = mode === 'default' && store.dbPath === ':memory:' ? host.exploreNext : null;
+  let atCheckpoint = Boolean(prior);
+  let preference;
   let firstWait;
   let sourceWait;
   const customWaveSteps = { wave_sources: host.wave, channel_intake: host.collect,
@@ -154,14 +168,16 @@ export async function runSelectionAgentLoop({
     const next = { claim, stepId: 'investigate', waveId: null };
     const id = claim.reservoir_id;
     const runObservation = (usesBrowser, work) => runStage(usesBrowser ? browser1688Pool : apiPool, next, work);
-    const task = investigate(claim, { ...options, runObservation,
+    const task = investigate(claim, { ...options, runObservation, marketOnly: mode === 'named_market',
       runModel: work => runStage(cloudModelPool, next, work), runGate4: work => runStage(gate4Pool, next, work),
+      imagePool: { size: apiConcurrency, run: work => runObservation(false, work) },
       runTransport: (provider, work) => runObservation(provider === '1688_browser', work) }, next)
       .then(result => {
         if (result.waitReason) {
           const checkpoint = journal.waitCard(next, result.waitReason, result.reason);
           firstWait ??= checkpoint;
         } else if (!result.continueForeground) journal.finishCard(result);
+        else if (mode === 'named_investigation') requestedCards.add(id);
       })
       .catch(error => {
         stopSurface(next, error);
@@ -170,7 +186,10 @@ export async function runSelectionAgentLoop({
           firstWait ??= checkpoint;
         }
       })
-      .finally(() => working.delete(id));
+      .finally(() => {
+        working.delete(id);
+        atCheckpoint = true;
+      });
     working.set(id, task);
   };
   const savedPublication = JSON.parse(run.checkpoint_json ?? 'null')?.publish_outcome;
@@ -184,44 +203,80 @@ export async function runSelectionAgentLoop({
         stepId: priorCheckpoint.step_id ?? 'resume_surface' }, Object.assign(new Error(blocked.pause_reason ?? '外部通道暂停'),
         { code: blocked.status, surface_id: blocked.surface_id ?? '1688' }));
     }
-    if (!run.dispatch_frozen && prior) journal.resumeWaitingCards();
+    if (!run.dispatch_frozen && !intakeOnly) {
+      // A receipt-only handoff needs the last worker's possible steps, never its access.
+      options.cardCapabilities = cardCapabilities(options, storedContext.cardCapabilities);
+      if (canonicalJson(storedContext.cardCapabilities ?? null) !== canonicalJson(options.cardCapabilities)) {
+        store.db.prepare(`UPDATE selection_runs SET context_json=json_set(context_json,'$.cardCapabilities',json(?))
+          WHERE batch_id=? AND worker_token=?`).run(JSON.stringify(options.cardCapabilities), batchId, journal.token);
+      }
+      if (prior) store.reservoir.resumeWaiting({ batchId, onlyIds: named });
+    }
     while (!run.dispatch_frozen && journal.isOwner()) {
       if (working.size >= apiConcurrency + 1 + step5Concurrency + gate4Concurrency) {
         await Promise.race(working.values());
         continue;
       }
       const passed = journal.approvedCount();
+      if (explore && atCheckpoint && passed < limit) {
+        const window = journal.explorationWindow(working);
+        if (window) {
+          // Send only the checkpoint by default. The host can inspect any alternative locally.
+          const { choices, ...checkpoint } = window;
+          const next = choices[0];
+          const decision = await explore({ ...checkpoint, next, available: choices.length }, choices);
+          explore = null;
+          if (typeof decision?.reason === 'string' && decision.reason.trim() && decision.reservoir_id !== next.reservoir_id &&
+              choices.some(o => o.reservoir_id === decision.reservoir_id)) {
+            preference = { sequence: window.sequence, head: next.reservoir_id, reservoir_id: decision.reservoir_id };
+          }
+          // Other cards may have finished during the decision.
+          continue;
+        }
+      }
       // Once the requested roster exists, finish the claimed buffer and all its
       // recalculations. A same-day signed reserve can therefore deliver immediately.
-      const claim = journal.nextClaim(working, { allowNew: passed < limit });
+      const claim = intakeOnly ? null : journal.nextClaim(working, {
+        allowNew: Boolean(requestedCards) || passed < limit, requestedCards, preference,
+      });
+      preference = null;
       if (!claim) {
-        if (passed >= limit) {
+        if (requestedCards) {
+          if (working.size) { await Promise.race(working.values()); continue; }
+          return journal.awaitEvidence(firstWait ?? { step_id: mode === 'named_market' ? 'stage1_handoff' : 'investigation_handoff',
+            reason: '本次点名调查结束，已保存逐卡结果和断点。',
+            unclaimed: [...requestedCards] });
+        }
+        if (passed >= limit && !intakeOnly) {
           if (!working.size) break;
           await Promise.race(working.values());
           continue;
         }
-        const waves = journal.waves();
-        const exhausted = waves.some(wave => wave.status === 'exhausted');
-        const completedWaves = waves.filter(wave => ['complete','exhausted'].includes(wave.status)).length;
-        const atMaxWaves = maxWaves != null && completedWaves >= maxWaves;
-        const refillReady = providers.wave || manifest.waves?.[completedWaves] || waves.some(wave => ['active','paused_error'].includes(wave.status));
+        const progress = discoveryWaveProgress(journal);
+        const { completed, waitingWave, exhausted } = progress;
+        const atMaxWaves = maxWaves != null && completed.length >= maxWaves;
+        const refillReady = providers.wave || manifest.waves?.[completed.length] || waitingWave;
         if (working.size && (sourceWait || passed + working.size >= limit || exhausted || atMaxWaves || !refillReady)) {
           await Promise.race(working.values());
           continue;
         }
         if (sourceWait) return journal.awaitEvidence(firstWait ?? sourceWait);
         if (exhausted || atMaxWaves) {
+          if (intakeOnly) return journal.awaitEvidence({ step_id: 'investigate', reason: '发现波次已结束，可按规格领卡。' });
           if (firstWait && !working.size) return journal.awaitEvidence(firstWait);
           stop = exhausted ? 'sources_exhausted' : 'max_waves';
           break;
         }
         cursor = { stepId: 'reservoir', waveId: null, claim: null };
         try {
-          const wave = await refillReservoir({ store, manifest, providers, journal, cursor, specBaseDir, day: journal.cardObservationDate(),
+          const wave = await refillReservoir({ store, manifest, providers, journal, cursor, progress, specBaseDir, day: journal.cardObservationDate(),
+            modelConcurrency: step5Concurrency,
             providerLookup: (spec, step) => (customWaveSteps[step] ? customLookup : waveLookup)(spec),
             runProvider: (provider, work, step) => customWaveSteps[step] || !step
               ? runStage(provider ? transportPool(provider) : cloudModelPool, cursor, work) : work() });
           if (wave.waitingForSources) sourceWait = journal.checkpoint(cursor, wave.waitingForSources);
+          else if (intakeOnly) return journal.awaitEvidence({ step_id: 'investigate', wave_id: cursor.waveId,
+            reason: `本波核实完毕，新增 ${wave.new_items} 条候选。`, queued_leads: wave.queued, new_items: wave.new_items });
         } catch (error) {
           stopSurface(cursor, error);
           if (!journal.isOwner()) break;
@@ -230,6 +285,7 @@ export async function runSelectionAgentLoop({
         continue;
       }
       cursor = { claim, stepId: 'investigate', waveId: null };
+      requestedCards?.delete(claim.reservoir_id);
       if (journal.useUnpresentedApproval(claim)) continue;
       launch(claim);
     }
