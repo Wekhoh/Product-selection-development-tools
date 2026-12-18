@@ -91,13 +91,23 @@ For the same read-only view sent to Terra, run `node src/phase2-cli.mjs status -
 
 ## 4. Reference-Verified Disk Hygiene & Offline Verification
 
-```powershell
-# Preview zero-reference walkthrough captures, temp scraps, and superseded scratch scripts and drafts (deletes 0 files)
-node src/phase2-cli.mjs prune-local --dry-run --scratch-dir "<brain-dir>/scratch"
+### Temporary files and experiment closeout
 
+1. **Before copying.** Keep temporary work under `.local/tmp/<task>/`, separate from retained evidence. Reuse a Git revision or existing snapshot. Save the relevant uncommitted changes and untracked inputs needed to reproduce the working version. Keep private material out of Git.
+2. **Database snapshots.** Prefer read-only inspection or in-memory tests when they preserve the behavior being checked. If a file is necessary, check free space and use a consistent SQLite snapshot including committed WAL changes. Share the baseline and isolate writers. Keep distinct checkpoints and their source evidence when needed for replay or recovery. A later result may no longer show what was known before pricing or sourcing.
+3. **End of each step.** Release test resources and clean up only disposable files created in that step with no remaining use, including generated fixtures, caches and one-off scripts. Preserve original evidence, decisions, billing and recovery records, signed reports, useful counterexamples and the minimum materials needed to replay them. Check consumers even for identical copies. A script may depend on a specific path.
+4. **End of each experiment and development round.** Inventory what the work left behind, including external scratch directories. Summarize counts, disk usage, removals and reasons for retention in the existing handoff. Distinguish logical size from allocated space. Collect remaining cleanup decisions in one list. File age or location alone never permits deletion.
+
+### Cleanup requiring owner approval
+
+- **Protected assets.** Preserve `.local/secrets/**`, `.local/state/{selection.sqlite*, CANDIDATE-PROGRESS.md, OWNER-OPERATING-NOTES.md}`, frozen `.local/trials/20261118-r57-closure/**`, historical `20261116` / `20261115` request ledgers, and every file directly or transitively referenced by `selection.sqlite` or active published report triplets (`index.html`, `result.json`, `receipt.json`).
+- **Preview.** For historical, superseded or uncertain files, run `node src/phase2-cli.mjs prune-local --dry-run`. Add `--scratch-dir <directory>` for each specific scratch location outside `.local/`. A preview can refresh the digest cache and use a temporary database copy. Show `主人` one two-column list (`确认零引用` and `拿不准请主人定夺`) with paths, MB and the reference checks. Zero references alone do not authorize deletion.
+- **Apply and verify.** Recheck the latest approval, resolved paths, file hashes and references. Leave changed, linked, in-use or protected files alone. For individually approved files with zero references, replace `--dry-run` with `--apply` and one `--allow-path <file>` per file, keeping the same scratch scope. Verify removals and retained evidence. Reconcile partial results before any retry.
+- **Store gate.** Periodically remind `主人` if `%LOCALAPPDATA%\Zeoprix\store-gate\writes.jsonl` grows past `1 GiB` so duplicate rejected handshake lines can be safely compacted while preserving real store-operation records.
+
+### Offline verification
+
+```powershell
 # Run full offline regression & repository hygiene suite ($0 API spend)
 node --test --test-concurrency=4
 ```
-
-- **Protected assets (never deleted by `prune-local`):** `.local/secrets/**`, `.local/state/{selection.sqlite*, CANDIDATE-PROGRESS.md, OWNER-OPERATING-NOTES.md}`, frozen `.local/trials/20261118-r57-closure/**`, historical `20261116` / `20261115` request ledgers, and every file directly or transitively referenced by `selection.sqlite` or active published report triplets (`index.html`, `result.json`, `receipt.json`).
-- **Owner approval required:** Always run `prune-local --dry-run` first, present the two-bucket manifest (`确认零引用` vs. `拿不准请主人定夺` with paths and MB) to `主人`, and pass `--apply --allow-path <file>` strictly for owner-approved items. Periodically remind `主人` if `%LOCALAPPDATA%\Zeoprix\store-gate\writes.jsonl` grows past `1 GiB` so duplicate rejected handshake lines can be safely compacted while preserving real store-operation records.
