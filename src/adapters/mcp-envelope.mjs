@@ -176,7 +176,7 @@ export function isPayloadUpstreamFailure(rawPayload, depth = 0, seen = new Set()
   const blocks = Array.isArray(rawPayload) ? rawPayload : rawPayload.content;
   if (Array.isArray(blocks)) {
     for (const block of blocks) {
-      if (block?.isError === true || spApiErrorHeading.test(block?.text ?? '')) return true;
+      if (block?.isError === true || block?.is_error === true || spApiErrorHeading.test(block?.text ?? '')) return true;
       if (isPayloadUpstreamFailure(mcpTextBlockJson(block), depth + 1, seen)) return true;
     }
   }

@@ -526,6 +526,7 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
   // Undated or sub-90d curves never claim a verified 90-day steady plateau.
   let window90dPrimary = null;
   let window90dRange = null;
+  let unpricedSpanDays = 0;
   let heavyCouponDays90d = 0;
   const couponDays = new Map();
   const couponAtDate = new Map();
@@ -612,6 +613,9 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
         calendar_span_days: calendarDaysBetweenIso(window90dPrimary.first_at, window90dPrimary.latest_at) + 1,
         window_days: windowDays,
       };
+    } else if (slicedVals.every(value => value === null)) {
+      // An explicitly empty price series has coverage, but no usable pricing window.
+      unpricedSpanDays = slicedVals.length;
     }
   }
 
@@ -731,6 +735,7 @@ export function parseSellerSpriteKeepaPayload(rawPayload, {
         missing_calendar_dates: missingCalendarDates,
       }
       : null,
+    ...(unpricedSpanDays && { unpriced_span_days: unpricedSpanDays }),
     window_90d: window90dRange
       ? {
         ...window90dRange,
@@ -777,6 +782,7 @@ export function keepaPricingEvidence(parsed) {
   return {
     asin: parsed.asin, status: parsed.status, has_timestamps: parsed.has_timestamps,
     window_90d: parsed.window_90d ?? null,
+    ...(parsed.unpriced_span_days && { unpriced_span_days: parsed.unpriced_span_days }),
     keepa_90d_median_usd: parsed.keepa_90d_median_usd ?? null,
     undated_sample_median_usd: parsed.undated_sample_median_usd ?? null,
     keepa_90d_steady: parsed.keepa_90d_steady === true,
@@ -887,6 +893,9 @@ export function buildKeepaPeerFactsForMarketJudge(parsed, context = {}, maxBytes
     facts.coupon = [facts.coupon_summary.current_fraction, facts.coupon_summary.regular_fraction_90d];
     delete facts.coupon_summary;
     if (coverage) facts.price_days = coverage;
+    else if (parsed.unpriced_span_days) {
+      facts.price_days = { priced: 0, span: parsed.unpriced_span_days, max_gap: parsed.unpriced_span_days };
+    }
   }
   return facts;
 }

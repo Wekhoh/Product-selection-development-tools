@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildKeepaPeerFactsForMarketJudge,
+  keepaPricingEvidence,
   parseSellerSpriteKeepaPayload,
 } from '../src/adapters/index.mjs';
 import { mergeKeepaPayloadsIntoPeerListings } from '../src/raw-ingest.mjs';
@@ -394,6 +395,28 @@ test('market judge distinguishes quiet prices, missing prices and unknown histor
   ]);
   assert.ok(prepared.archivedRequests.some(build => workflowLogicalRequestId(task, prepared.input, build(prepared.input)) ===
     'wf:market-observation:34980300261b1d190a6669770290823c473642cdb12af0f70681908a38199f5e'));
+});
+
+test('an explicit price gap can cover the whole window without inventing a reference price or losing a prior request', () => {
+  const task = 'market-observation';
+  const end = '2026-12-17';
+  const peer = (asin, price) => ({
+    asin, observed_price_usd: 39.99,
+    keepa_facts: keepaPricingEvidence(parseSellerSpriteKeepaPayload({
+      asin, ts: ['2026-09-18', '2026-09-19', end], series: { price },
+    }, { as_of_date: end })),
+  });
+  const prepared = prepareWorkflowTaskRequest(task, { form_id: 'case', buyer_task: 'Compare a gauge', observed_at: end,
+    peers: [peer('B0SYNGAP00', [39.99, null, null]), peer('B0SYNGAP01', [39.99, null, 39.99]),
+      { asin: 'B0SYNEMPTY', observed_price_usd: 39.99 }] });
+  const { peers } = JSON.parse(prepared.request.input[1].content[0].text);
+  assert.deepEqual(peers.map(p => p.price_days), [
+    { priced: 0, span: 90, max_gap: 90 }, { priced: 1, span: 90, max_gap: 89 }, undefined,
+  ]);
+  assert.equal(peers[0].regular_median_usd, null);
+  assert.deepEqual(peers[0].price_plateaus_90d, []);
+  assert.ok(prepared.archivedRequests.some(build => workflowLogicalRequestId(task, prepared.input, build(prepared.input)) ===
+    'wf:market-observation:3d7a6b72ef6d3ce829746016200c9a09f1a26eaa5b32284ac30701b37aa25e42'));
 });
 
 test('43 dated peer fact sheets retain price, coupon and unusual rating events within the wire budget', () => {

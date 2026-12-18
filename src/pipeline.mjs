@@ -21,6 +21,11 @@ import { workflowProgressDiagnostic } from './openai/background.mjs';
 import { legacyLunaTriageId, workflowLogicalRequestId, workflowScope } from './openai/idempotent-executor.mjs';
 import { workflowFactDigest } from './adapters/task-receipt.mjs';
 
+function answeredPage(requests, answers) {
+  const ids = new Set(answers?.map(a => a.name ?? a.id ?? a.question_id));
+  return requests.find(req => req && req.questions.length === ids.size && req.questions.every(q => ids.has(q.id)));
+}
+
 /** Both the foreground loop and the CLI produce the same verifiable Decisions packets. */
 export async function runSelectionDecision(task, input, { client, policy = {}, images = [], detail = 'high',
   maxFactories, readSpend, beforeDispatch, recordAttempt } = {}) {
@@ -29,10 +34,11 @@ export async function runSelectionDecision(task, input, { client, policy = {}, i
   const bytes = images.map(uri => Buffer.from(uri.slice(uri.indexOf(',') + 1), 'base64'));
   const sheets = images.length > 1 ? { contactSheetDataUrls: images } : { contactSheetDataUrl: images[0] ?? null };
   const targetSpec = input.target_spec ?? input.form_spec;
-  const dispatch = async (request, archived, index, legacy) => {
+  const dispatch = async (request, archived, index, legacy, replayOnly = false) => {
     beforeDispatch?.();
     const response = await executeIdempotentTask({ client, task, input, request, archivedRequests: archived,
-      policy, legacyIds: legacy ? [legacy + '-chunk-' + (index + 1)] : [] });
+      policy: replayOnly ? { ...policy, cacheOnly: true } : policy, legacyIds: legacy ? [legacy + '-chunk-' + (index + 1)] : [] });
+    if (replayOnly && response.status === 'pending_evidence') return response;
     if (response.attempt_id) recordAttempt?.(response.attempt_id);
     const receipt = readSpend?.(response.attempt_id) ?? { attempt_id: response.attempt_id, logical_request_id: response.logical_request_id,
       status: response.status, content_status: response.content_status, provider_response_id: response.provider_response_id };
@@ -45,9 +51,18 @@ export async function runSelectionDecision(task, input, { client, policy = {}, i
       ...row, candidate_id: row.candidate_id ?? row.asin ?? row.id,
       ...(images.length && { tile_index: row.tile_index ?? row.idx ?? i % 16 + 1 }) }));
     const legacy = legacyLunaTriageId({ accountScope, candidates, input, sheetBytes: bytes, detail });
+    const ledger = policy.ledger ?? client.ledger;
+    const scope = policy.accountScope ?? policy.account_scope ?? client.defaultAccountScope;
+    const savedPage = (request, i) => {
+      const id = workflowLogicalRequestId(task, input, request, scope);
+      if (ledger.getAttemptByLogicalId(id, { accountScope: scope })) return true;
+      // Old CLI IDs identify the wave and page number, not their boundaries.
+      const prior = ledger.getAttemptByLogicalId(legacy + '-chunk-' + (i + 1), { accountScope: scope });
+      return prior && (!prior.raw_receipt?.answers || Boolean(answeredPage([request], prior.raw_receipt.answers)));
+    };
     result = await runOptionalStage12LunaTriage({ candidates, ...sheets, targetSpec, imageDetail: detail, gate0Config: input.gate0_options,
-      enabled: true, decisionExecutor: (req, i, oldest, split) =>
-        dispatch(req, [oldest, split, () => previousPeerTriageRequest(req)].filter(Boolean), i, legacy) });
+      enabled: true, savedPage, decisionExecutor: (req, i, oldest, split, replayOnly) =>
+        dispatch(req, [oldest, split, () => previousPeerTriageRequest(req)].filter(Boolean), i, legacy, replayOnly) });
   } else if (task === 'luna-1688-rank') {
     const offers = input.offers ?? input.items ?? input.listings;
     const params = { offers, targetSpec, ...sheets, offersPerSheet: input.offers_per_sheet, imageDetail: detail };
@@ -131,6 +146,7 @@ export async function runOptionalStage12LunaTriage({
   client = null,
   policy = {},
   decisionExecutor = null,
+  savedPage = null,
   beforeDispatchGuard = null,
 } = {}) {
   if (!Array.isArray(candidates) || candidates.length === 0) {
@@ -169,6 +185,7 @@ export async function runOptionalStage12LunaTriage({
 
   let archivedRequests = [];
   let archivedSplit = [];
+  let replayOnly = false;
   try {
     const builders = stage1DecisionBuilders({
       candidates: frozenCandidates, targetSpec, contactSheetDataUrl, contactSheetDataUrls: contactSheetDataUrls || null, imageDetail,
@@ -180,6 +197,17 @@ export async function runOptionalStage12LunaTriage({
         archivedSplit = builders.split();
       } catch {
         archivedRequests = [];
+      }
+      // Gate 0 binds the entire metadata wave to one set of questions. Even a
+      // later saved page can overlap the first new one. Never buy an old layout.
+      if (savedPage && decisionExecutor && requests.length > 1 && !contactSheetDataUrl && !contactSheetDataUrls) {
+        const savedLayouts = [archivedSplit, archivedRequests].filter(pages => pages.some(savedPage));
+        if (savedLayouts.length) {
+          requests = [requests, ...savedLayouts].find(pages => pages.every(savedPage)) ?? savedLayouts[0];
+          archivedRequests = [];
+          archivedSplit = [];
+          replayOnly = true;
+        }
       }
     }
   } catch (admErr) {
@@ -219,8 +247,14 @@ export async function runOptionalStage12LunaTriage({
       const archivedReq = archivedRequests.length === requests.length ? archivedRequests[i] : null;
       const splitReq = archivedSplit.length === requests.length ? archivedSplit[i] : null;
       const resp = typeof decisionExecutor === 'function'
-        ? await decisionExecutor(requests[i], i, archivedReq, splitReq)
+        ? await decisionExecutor(requests[i], i, archivedReq, splitReq, replayOnly)
         : await client.createDecision(requests[i], chunkPolicy);
+      if (replayOnly && resp?.status === 'pending_evidence') {
+        return outcome({
+          execution_status: completedChunks.length ? 'partial_completed' : 'not_submitted',
+          reason: '初筛回执不足以覆盖同一版本的全部候选，已停止跨版本补发。',
+        });
+      }
       if (resp?.status === 'pending_recovery') {
         const currentChunk = {
           chunk_index: i,
@@ -267,9 +301,7 @@ export async function runOptionalStage12LunaTriage({
         });
       }
       const ansList = resp?.answers ?? resp?.decisions ?? resp?.response?.answers ?? resp?.response?.decisions;
-      const keys = new Set(ansList?.map(ans => ans.name ?? ans.id ?? ans.question_id));
-      const sent = [requests[i], splitReq, archivedReq].find(req => req && req.questions.length === keys.size &&
-        req.questions.every(q => keys.has(q.id))) ?? requests[i];
+      const sent = answeredPage([requests[i], splitReq, archivedReq], ansList) ?? requests[i];
       // Admit each page before another dispatch, including a restored answer.
       const page = parseStage1DecisionsResponses(frozenCandidates, [resp], {
         prohibitedThreshold, gate0Config: frozenGate0Config, requests: [sent],

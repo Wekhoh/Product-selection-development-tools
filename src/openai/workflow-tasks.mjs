@@ -3994,7 +3994,7 @@ function marketFactsForWire(input, peers, header, version) {
   });
 }
 
-function prepareMarketObservationInput(input, options, version = 3) {
+function prepareMarketObservationInput(input, options, version = 3, legacyPriceDays = false) {
   const compact = version >= 4;
   assertPlainObject(input, 'MarketObservationJudge input');
   assertSafeInput(input, 'MarketObservationJudge input');
@@ -4002,8 +4002,16 @@ function prepareMarketObservationInput(input, options, version = 3) {
   const formId = assertNonemptyString(input.form_id, 'input.form_id', { maxLength: 128 });
   const buyerTask = assertNonemptyString(input.buyer_task, 'input.buyer_task', { maxLength: 1024 });
   const rows = marketObservationPeers(input, compact);
-  // Older paid requests included the verdict alone. Preserve those exact inputs.
-  const peers = version >= 6 ? rows : rows.map(({ prior_visual_reason, ...peer }) => peer);
+  // Early requests included the verdict alone. Before compact packets they also serialized raw history.
+  const peers = version >= 6 ? rows : rows.map(({ prior_visual_reason, ...peer }) => {
+    if (!compact) for (const key of ['keepa_facts', 'keepa_peer_facts']) {
+      if (peer[key]?.unpriced_span_days) {
+        const { unpriced_span_days, ...history } = peer[key];
+        peer[key] = history;
+      }
+    }
+    return peer;
+  });
   if (peers.length === 0) {
     throw new TypeError('MarketObservationJudge input.peers must be a nonempty array.');
   }
@@ -4026,6 +4034,7 @@ function prepareMarketObservationInput(input, options, version = 3) {
     // whole notes without displacing the dated price or rating history.
     for (const peer of packet.peers) {
       if (peer.written_review_origin_sample === null) delete peer.written_review_origin_sample;
+      if (legacyPriceDays && peer.price_days?.priced === 0) delete peer.price_days;
     }
     const prior_visual_reasons = {};
     let space = MARKET_PACK_BYTES - Buffer.byteLength(JSON.stringify({ ...packet, prior_visual_reasons }));
@@ -4098,9 +4107,17 @@ const marketObservationV7Instructions = [...marketObservationV6Instructions,
   'Read average_star_rating alongside total_rating_count, price and sales scope for that ASIN. Distinguish low stars from few ratings. Keep missing stars unknown and judge comparability independently.',
   'End market_summary_zh with one 试判 sentence on whether ordinary sellers could replicate demand at comparable regular prices. Give a reason or state what is missing. Do not infer profit, multiply a family estimate across children, or use this advice to change any peer decision.'];
 
-const marketObservationTask = defineResponsesTask({
+const marketObservationV8 = {
   schemaName: 'market_observation_judge_v8',
-  archivedSchemas: [{ schema: MARKET_OBSERVATION_JSON_SCHEMA, schemaName: 'market_observation_judge_v7',
+  schema: MARKET_OBSERVATION_JSON_SCHEMA,
+  instructions: [...marketObservationV7Instructions,
+    'coupon = [current fraction, regular 90-day fraction]. When judging regular prices, weigh price_days.priced against tracked span and max_gap (longest consecutive days without a price). share_pct uses priced days only. Gaps alone do not prove stockouts or disqualify peers. Missing coverage is unknown.'],
+};
+
+const marketObservationTask = defineResponsesTask({
+  ...marketObservationV8,
+  archivedSchemas: [{ ...marketObservationV8, prepareInput: (input, options) => prepareMarketObservationInput(input, options, 8, true) },
+  { schema: MARKET_OBSERVATION_JSON_SCHEMA, schemaName: 'market_observation_judge_v7',
     instructions: marketObservationV7Instructions, prepareInput: (input, options) => prepareMarketObservationInput(input, options, 7) },
   { schema: MARKET_OBSERVATION_JSON_SCHEMA, schemaName: 'market_observation_judge_v6',
     instructions: marketObservationV6Instructions, prepareInput: (input, options) => prepareMarketObservationInput(input, options, 6) },
@@ -4112,15 +4129,12 @@ const marketObservationTask = defineResponsesTask({
     instructions: marketObservationV3Instructions, prepareInput: prepareMarketObservationInput }, { schema: MARKET_OBSERVATION_V2_SCHEMA, schemaName: 'market_observation_judge_v2',
     instructions: marketObservationTaskV2Instructions, prepareInput: prepareMarketObservationInput }],
   archivedSchemaName: 'market_observation_judge_v1',
-  schema: MARKET_OBSERVATION_JSON_SCHEMA,
   archivedSchema: ARCHIVED_MARKET_OBSERVATION_JSON_SCHEMA,
   archivedInstructions: ARCHIVED_MARKET_OBSERVATION_INSTRUCTIONS_V1,
   archivedPrepareInput(input, options) {
     return prepareMarketObservationInput(input, options, 1);
   },
   upcastV1ToV2: upcastMarketObservationV1ToV2,
-  instructions: [...marketObservationV7Instructions,
-    'coupon = [current fraction, regular 90-day fraction]. When judging regular prices, weigh price_days.priced against tracked span and max_gap (longest consecutive days without a price). share_pct uses priced days only. Gaps alone do not prove stockouts or disqualify peers. Missing coverage is unknown.'],
   prepareInput: (input, options) => prepareMarketObservationInput(input, options, 8),
   parseResult: parseMarketObservationResult,
 });

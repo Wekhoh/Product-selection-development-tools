@@ -110,17 +110,19 @@ export function group1688FactoryAliases(offers = []) {
 export function checkedSupplierCoverage(offers) {
   const groups = supplierGroups(offers);
   if (groups.length < 2) return { count: groups.length, sole: groups.length === 1 };
-  const supported = new Set();
+  const supported = new Map();
   for (const group of groups) {
     const keys = [...group.keys];
     const identity = keys.filter(k => SUPPLIER_IDENTITY_PREFIXES.some(prefix => k.startsWith(prefix)));
     if (!keys.some(k => k.startsWith('credit_code:')) && identity.length &&
         identity.every(k => groups.some(other => other !== group && other.keys.has(k)))) continue;
-    // Two incompatible labels for exactly the same listing(s) still yield one check.
     const listings = keys.filter(k => k.startsWith('offer:')).sort();
-    supported.add(listings.length ? JSON.stringify(listings) : group);
+    supported.set(listings.length ? JSON.stringify(listings) : group, new Set(listings));
   }
-  return { count: Math.max(1, supported.size), sole: false };
+  // A shop's backup cannot turn a conflicting label on its original listing into another check.
+  const checks = [...supported.values()];
+  const count = checks.filter(ids => !ids.size || !checks.some(other => other !== ids && ids.isSubsetOf(other))).length;
+  return { count: Math.max(1, count), sole: false };
 }
 
 // A supplier's listing can corroborate the SKU, never its shipping measurements.

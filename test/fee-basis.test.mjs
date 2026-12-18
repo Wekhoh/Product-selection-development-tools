@@ -1264,6 +1264,20 @@ test('verified Prime discounts crossing $50 use the same fulfillment tier as the
     assert.equal(verified.scoring_supported, true);
     assert.equal(verified.margin, build({ price_usd: ledger.price_usd }).margin.value);
   }
+  const candidate = syntheticCandidate();
+  const base = { saleable_unit: candidate.economics.saleable_unit, list_price_usd: 54.99 };
+  const prime = build({ ...base, prime_exclusive_discount_usd: 10 });
+  const coupon = build({ ...base, id: 'coupon', ongoing_coupon_usd: 10 });
+  const unverified = build({ ...base, id: 'unverified', prime_exclusive_discount_usd: 10 });
+  for (const scenario of [prime, coupon]) costLine(scenario.cost_ledger, 'fulfillment').fulfillment_promo_tier_verified = true;
+  candidate.economics.stress_scenarios = [prime, coupon, unverified];
+  const result = scoreCandidate(candidate, r59Profile);
+  const stresses = result.diagnostics.economics.stress_scenarios;
+  assert.deepEqual(stresses.map(s => [s.id, s.promo_tier_unverified, s.margin]), [
+    ['coupon', true, null], ['prime', false, build({ price_usd: 44.99 }).margin.value], ['unverified', true, null],
+  ]);
+  const html = renderReport({ profile_revision: 59, candidates: [result], queues: {} }, { candidates: [candidate] });
+  assert.ok(html.includes('压力售价 US$ 44.99 · 广告前毛利率 37.1%'));
 });
 
 test('Coupon list-price FBA tier + $5+2.5% fee parity across Gate 1A/economics/seasonal and Freight A4 + size-tier audits', () => {

@@ -2632,29 +2632,70 @@ export class SelectionStore {
   // 4. sourcing_quotes_1688 (PII-redacted + component, Shenzhen, readback & order_plan verified)
   // ---------------------------------------------------------------------------
 
-  recordSourcingQuote1688(quote, { reconcile = false, observationWindow = null, asOfDate = null } = {}) {
-    this._assertWritable();
+  recordSourcingQuote1688(quote, options) {
+    return this.recordSourcingQuotesBatch1688([quote], options)[0];
+  }
+
+  #prepareSourcingQuote1688(quote, observationWindow) {
     if (!quote || typeof quote !== 'object') throw new TypeError('1688 quote object is required.');
     assertNoRawPii(quote, 'sourcing_quote_1688');
 
     const form = this.getCandidateForm(quote.form_id);
     if (!form) throw new TypeError(`Unknown form_id for 1688 quote: ${quote.form_id}`);
-    const composition = JSON.parse(form.saleable_set_composition_json || '{}');
-    const expectedComponents = normalizeExpectedComponentsList(composition,
-      quote.vision_receipt_sha256 && acceptedKitVision(quote) ? quote.inspected_components : null);
-
-    const completion = quote.vision_receipt_sha256 && accessoryCompletion(quote);
     const kitCheck = evaluateSingleFactoryCompleteKit(quote);
-    const isCrossFactoryOrBarePart = kitCheck.is_cross_factory_or_incomplete;
 
     let quoteStatus = quote.quote_status ?? 'verified';
     if (observationWindow && quoteStatus === 'superseded_uncompetitive') quoteStatus = 'verified';
     if (kitVisionConflict(quote.vision_inspection) || selectedSkuConflict(quote)) quoteStatus = 'rejected_spec';
     if (quoteStatus === 'verified' || quoteStatus === 'superseded_uncompetitive') {
-      if (isCrossFactoryOrBarePart) quoteStatus = 'incomplete_cross_factory_kit';
+      if (kitCheck.is_cross_factory_or_incomplete) quoteStatus = 'incomplete_cross_factory_kit';
       else if (!quote.ui_readback || ((quote.vision_inspection || quote.require_ui_readback) &&
           (!quote.vision_receipt_sha256 || !acceptedKitVision(quote)))) quoteStatus = 'pending';
     }
+    return { quote, form, specVersion: quote.spec_version ?? form.spec_version, quoteStatus, kitCheck };
+  }
+
+  #checkFactoryCap(rows, { observationWindow, asOfDate } = {}) {
+    const { form, specVersion } = rows[0];
+    const maxFactoriesCap = BUSINESS_THRESHOLDS.max_1688_factories_to_check;
+    const automated = rows.filter(({ quote, kitCheck }) => quote.manual_owner_entry !== true &&
+      !kitCheck.is_cross_factory_or_incomplete && quote.goods_first_order_promotion !== true &&
+      (usesBareGoodsScreening(quote) || quote.freight_first_order_promotion !== true) &&
+      (!observationWindow || observationWindow.containsObservation(quote.observed_at, asOfDate)));
+    const unattributed = automated.filter(({ quote, kitCheck }) =>
+      (quote.quote_status ?? 'verified') === 'verified' && kitCheck.resolved_factory_id === null).length;
+    if (unattributed > maxFactoriesCap) {
+      throw new TypeError(
+        `Revision 59 1688 stop rule caps unattributed automated quotes at ${maxFactoriesCap} per form batch (received ${unattributed} on ${form.form_id}; supply factory_id or pass manual_owner_entry: true for owner-entered 4th+ factories).`,
+      );
+    }
+    const incoming = automated.filter(({ quoteStatus, kitCheck }) => quoteStatus === 'verified' && kitCheck.resolved_factory_id !== null)
+      .map(row => row.quote);
+    if (!incoming.length) return;
+    const existing = this.getQuotesForForm(form.form_id).filter(row => row.spec_version === specVersion);
+    const dayOf = value => value && (observationWindow?.observationDay?.(value) ?? value.slice(0, 10));
+    const observations = observationWindow
+      ? [...existing, ...rows.map(row => row.quote)].filter(q => observationWindow.containsObservation(q.observed_at))
+      : incoming;
+    const refDay = asOfDate ?? observations.map(q => dayOf(q.observed_at)).sort().at(-1);
+    const inWindow = row => (!observationWindow || observationWindow.containsObservation(row.observed_at, refDay)) &&
+      (!row.expires_at || dayOf(row.expires_at) >= refDay);
+    const existingNonPromo = existing.filter(eq => inWindow(eq) && eq.goods_first_order_promotion === 0 &&
+      (usesBareGoodsScreening(eq) || eq.freight_first_order_promotion === 0) &&
+      (eq.quote_status === 'verified' || eq.quote_status === 'superseded_uncompetitive') && resolveVerifiedFactoryKey(eq));
+    const count = checkedSupplierCoverage([...existingNonPromo, ...incoming.filter(inWindow)]).count;
+    if (count > maxFactoriesCap && count > checkedSupplierCoverage(existingNonPromo).count) {
+      throw new TypeError(
+        `Revision 59 1688 stop rule caps distinct verified factories at ${maxFactoriesCap} per form (would reach ${count} on ${form.form_id}; pass manual_owner_entry: true for owner-entered 4th+ factories).`,
+      );
+    }
+  }
+
+  #saveSourcingQuote1688({ quote, form, specVersion, quoteStatus, kitCheck }, { reconcile, observationWindow, asOfDate } = {}) {
+    const composition = JSON.parse(form.saleable_set_composition_json || '{}');
+    const expectedComponents = normalizeExpectedComponentsList(composition,
+      quote.vision_receipt_sha256 && acceptedKitVision(quote) ? quote.inspected_components : null);
+    const completion = quote.vision_receipt_sha256 && accessoryCompletion(quote);
     const kitNote = nonemptyStr(quote.kit_note)
       ? sanitizeDiagnosticText(quote.kit_note.trim())
       : (quoteStatus === 'incomplete_cross_factory_kit'
@@ -2675,44 +2716,7 @@ export class SelectionStore {
       throw new TypeError('sourcing_quote_1688 factory/seller identifier must not contain a raw email address; redact or use a non-PII factory_id before persisting.');
     }
     const isManualOwnerEntry = quote.manual_owner_entry === true;
-
-    const dayOf = value => value && (observationWindow?.observationDay?.(value) ?? value.slice(0, 10));
-    let refDay = asOfDate ?? dayOf(quote.observed_at);
-    if (observationWindow && !asOfDate) {
-      // A direct replay may insert yesterday's quote after today's within the same batch.
-      for (const prior of this.getQuotesForForm(form.form_id)) {
-        if (prior.spec_version !== (quote.spec_version ?? form.spec_version) ||
-            !observationWindow.containsObservation(prior.observed_at)) continue;
-        const day = dayOf(prior.observed_at);
-        if (day > refDay) refDay = day;
-      }
-    }
-    const inWindow = row => (!observationWindow || observationWindow.containsObservation(row.observed_at, refDay)) &&
-      (!row.expires_at || dayOf(row.expires_at) >= refDay);
     const prospectiveIsBareGoods = usesBareGoodsScreening(quote);
-    const normalizedFactoryKey = resolveVerifiedFactoryKey(quote);
-    if (
-      !isManualOwnerEntry &&
-      quoteStatus === 'verified' && inWindow(quote) &&
-      quote.goods_first_order_promotion !== true &&
-      (prospectiveIsBareGoods || quote.freight_first_order_promotion !== true) &&
-      normalizedFactoryKey
-    ) {
-      const maxFactoriesCap = BUSINESS_THRESHOLDS.max_1688_factories_to_check;
-      const prospectiveSpecVer = quote.spec_version ?? form.spec_version;
-      const existingNonPromo = this.getQuotesForForm(form.form_id).filter(
-        eq => eq.spec_version === prospectiveSpecVer && inWindow(eq) &&
-          eq.goods_first_order_promotion === 0 &&
-          (usesBareGoodsScreening(eq) || eq.freight_first_order_promotion === 0) &&
-          (eq.quote_status === 'verified' || eq.quote_status === 'superseded_uncompetitive') && resolveVerifiedFactoryKey(eq),
-      );
-      const prospectiveFactoryCount = checkedSupplierCoverage([...existingNonPromo, quote]).count;
-      if (prospectiveFactoryCount > maxFactoriesCap && prospectiveFactoryCount > checkedSupplierCoverage(existingNonPromo).count) {
-        throw new TypeError(
-          `Revision 59 1688 stop rule caps distinct verified factories at ${maxFactoriesCap} per form (would reach ${prospectiveFactoryCount} on ${form.form_id}; pass manual_owner_entry: true for owner-entered 4th+ factories).`,
-        );
-      }
-    }
 
     const verifiedKitStatus = quoteStatus === 'verified' || quoteStatus === 'superseded_uncompetitive';
     const contractStatus = verifiedKitStatus
@@ -2813,14 +2817,13 @@ export class SelectionStore {
     const actualSets = verified.order_plan?.allocated_sets ?? quote.actual_sets ?? 100;
     const actualCompleteSets = verifiedKitStatus ? orderPlan.actual_complete_sets : 0;
     const quoteId = nonemptyStr(quote.quote_id) ? quote.quote_id.trim() : randomUUID();
-    const specVersion = quote.spec_version ?? form.spec_version;
     const prior = reconcile && this.getQuoteById(quoteId);
     if (prior && (prior.form_id !== form.form_id || prior.spec_version !== specVersion)) throw new TypeError(`1688 quote "${quoteId}" belongs to a different form or spec version.`);
     if (prior && verifiedKitStatus && ['verified', 'superseded_uncompetitive'].includes(prior.quote_status)) {
       const changedTerms = prior.goods_cny_total !== (verified.regular_goods_cny_total ?? quote.goods_cny_total) ||
         (!prospectiveIsBareGoods && finite(prior.domestic_freight_cny_total) && finite(quote.domestic_freight_cny_total) &&
           prior.domestic_freight_cny_total !== quote.domestic_freight_cny_total) ||
-        (resolveVerifiedFactoryKey(prior) && normalizedFactoryKey && group1688FactoryAliases([prior, quote]).length !== 1);
+        (resolveVerifiedFactoryKey(prior) && resolveVerifiedFactoryKey(quote) && group1688FactoryAliases([prior, quote]).length !== 1);
       if (changedTerms) throw new TypeError('报价 ID 已存在，价格或工厂与已存记录冲突。请使用新的 quote_id 录入变更后的报价。');
     }
     if (orderPlan) {
@@ -2878,6 +2881,8 @@ export class SelectionStore {
 
     // Standalone imports retain their legacy archive. In a batch, a quote's
     // relative price belongs only to that card's verified observation window.
+    const refDay = asOfDate ?? quote.observed_at?.slice(0, 10);
+    const inWindow = row => !row.expires_at || row.expires_at.slice(0, 10) >= refDay;
     if (!observationWindow && quoteStatus === 'verified' && inWindow(quote) && quote.keep_parallel_spec !== true && quote.supersede_same_spec !== false) {
       const comparable = this.getQuotesForForm(form.form_id).filter(row =>
         row.spec_version === specVersion && (row.spec_variant_key ?? null) === specVariantKey && inWindow(row));
@@ -2899,40 +2904,16 @@ export class SelectionStore {
     if (!Array.isArray(quotes) || quotes.length === 0) {
       throw new TypeError('quotes must be a nonempty array.');
     }
-    const maxFactoriesCap = BUSINESS_THRESHOLDS.max_1688_factories_to_check;
-    const isUnattributedAutomatedQuote = quote => {
-      if (!quote || typeof quote !== 'object' || quote.manual_owner_entry === true || (quote.quote_status ?? 'verified') !== 'verified') return false;
-      if (options?.observationWindow && !options.observationWindow.containsObservation(quote.observed_at, options.asOfDate)) return false;
-      const kit = evaluateSingleFactoryCompleteKit(quote);
-      if (kit.is_cross_factory_or_incomplete || kit.resolved_factory_id !== null) return false;
-      const bare = usesBareGoodsScreening(quote);
-      return quote.goods_first_order_promotion !== true && (bare || quote.freight_first_order_promotion !== true);
-    };
     return this._withImmediateTx(() => {
-      const unattributedCountByFormSpec = new Map();
-      for (const quote of quotes.filter(isUnattributedAutomatedQuote)) {
-        if (!nonemptyStr(quote.form_id)) continue;
-        const formId = quote.form_id.trim();
-        const specVersion = Number.isInteger(quote.spec_version) ? quote.spec_version : (this.getCandidateForm(formId)?.spec_version ?? 1);
-        const key = `${formId}::${specVersion}`;
-        const count = (unattributedCountByFormSpec.get(key) ?? 0) + 1;
-        unattributedCountByFormSpec.set(key, count);
-        if (count > maxFactoriesCap) {
-          throw new TypeError(
-            `Revision 59 1688 stop rule caps unattributed automated quotes at ${maxFactoriesCap} per form batch (received ${count} on ${formId}; supply factory_id or pass manual_owner_entry: true for owner-entered 4th+ factories).`,
-          );
-        }
-      }
-      const prevOuter = this._inOuterTx;
-      this._inOuterTx = true;
-      try {
-        const recorded = quotes.map(q => this.recordSourcingQuote1688(q, options));
-        if (options?.observationWindow) return recorded;
-        // A later row in the transaction may have superseded an earlier one.
-        return recorded.map(({ quote, order_plan }) => ({ quote: this.getQuoteById(quote.quote_id), order_plan }));
-      } finally {
-        this._inOuterTx = prevOuter;
-      }
+      // Later checkout evidence may link two partial supplier identities. Resolve the cap
+      // once per specification before saving any rows, then keep the investigation order.
+      const prepared = quotes.map(q => this.#prepareSourcingQuote1688(q, options?.observationWindow));
+      const bySpec = Map.groupBy(prepared, row => JSON.stringify([row.form.form_id, row.specVersion]));
+      for (const rows of bySpec.values()) this.#checkFactoryCap(rows, options);
+      const recorded = prepared.map(row => this.#saveSourcingQuote1688(row, options));
+      if (options?.observationWindow || recorded.length === 1) return recorded;
+      // A later row in the transaction may have superseded an earlier one.
+      return recorded.map(({ quote, order_plan }) => ({ quote: this.getQuoteById(quote.quote_id), order_plan }));
     });
   }
 

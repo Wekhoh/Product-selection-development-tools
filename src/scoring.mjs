@@ -11,7 +11,7 @@ import { checkedSupplierCoverage } from './sourcing-factories.mjs';
 // Offline trial calculations, with revision-50 replay. Importing performs no I/O.
 import { validEvidenceDate as validDate, sanitizeNewcomerMemberReviews, toUsSiteCalendarDate, calendarDayDiff } from './observations.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS, gate4SubjectAction } from './business-thresholds.mjs';
-import { applyScenarioCalculation, calculateEconomics, ledgerMeetsMarginFloor, lightChangeAllowance, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
+import { applyScenarioCalculation, calculateEconomics, hasVerifiedPrimeTier, ledgerMeetsMarginFloor, lightChangeAllowance, REQUIRED_COSTS, resolveSharedLedgerPackage } from './economics.mjs';
 import {
   resolveEffectivePricing,
   hasProhibited2026PeakExtrapolation,
@@ -2606,7 +2606,8 @@ function scoreEconomics(economics, ctx, profile, defs, priceRefR58 = null, expec
           const stressPrice = calc.price_usd;
           const baseAbove50 = primaryListPrices.some(p => p > 50.00) || (number(ledger?.list_price_usd) && ledger.list_price_usd > 50.00);
           if (isPromoStress && baseAbove50 && number(stressPrice) && stressPrice <= 50.00 &&
-            stress?.fulfillment_promo_tier_verified !== true && ledger?.fulfillment_promo_tier_verified !== true) {
+            stress?.fulfillment_promo_tier_verified !== true && ledger?.fulfillment_promo_tier_verified !== true &&
+            !hasVerifiedPrimeTier(ledger)) {
             promoTierUnverified = true;
             stressIssues.push({
               code: 'promo_tier_crossing_unverified',

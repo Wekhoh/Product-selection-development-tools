@@ -77,6 +77,7 @@ test('wrapped listingsRestrictions Markdown retains the requested ASIN and the N
   }
   for (const wrap of [block => [block], block => ({ content: [block] })]) {
     assert.equal(restrictionScope(wrap(empty)), 'clear');
+    assert.throws(() => restrictionScope(wrap({ ...empty, is_error: true })), /upstream error/);
     assert.throws(() => restrictionScope(wrap({ ...empty, isError: true })), /upstream error/);
     assert.throws(() => restrictionScope(wrap({ type: 'text', text: error })), /upstream error/);
   }

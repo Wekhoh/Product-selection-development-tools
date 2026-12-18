@@ -177,6 +177,11 @@ export function targetGoodsCnyFor30Pct(calculation, ledger = {}) {
   return finite(freightUsd) && fx ? floorToCent(landedCny - freightUsd * fx) : null;
 }
 
+export function hasVerifiedPrimeTier(ledger, fulfillment = ledger.lines.find(line => line.id === 'fulfillment')) {
+  return (ledger.prime_exclusive_discount_usd > 0 || ledger.prime_exclusive_discount_pct > 0) &&
+    (fulfillment?.fulfillment_promo_tier_verified === true || ledger.fulfillment_promo_tier_verified === true);
+}
+
 export function calculateEconomics(input, options = {}) {
   const isR59Plus = (options.profileRevision ?? 59) >= 59;
   const pricing = resolveEffectivePricing(input);
@@ -375,10 +380,8 @@ export function calculateEconomics(input, options = {}) {
       hasProhibited2026PeakExtrapolation(fulLine, input)) {
       r58FulfillmentInvalid = true;
     }
-    const verifiedPrimeTier = (pricing.prime_exclusive_discount_usd > 0 || pricing.prime_exclusive_discount_pct > 0) &&
-      (fulLine?.fulfillment_promo_tier_verified === true || input.fulfillment_promo_tier_verified === true);
     if (isR59Plus && fulLine && fulLine.status !== 'pending' && finite(fulLine.amount_usd) &&
-      pricing.has_ongoing_discount && !verifiedPrimeTier &&
+      pricing.has_ongoing_discount && !hasVerifiedPrimeTier(input, fulLine) &&
       finite(pricing.list_price_usd) && priceBand2027(pricing.list_price_usd) !== priceBand2027(p) &&
       fulLine.fee_basis?.sp_api_calibrated !== true && fulLine.fee_basis?.calculator_verified !== true) {
       if (fulLine.fee_basis?.price_band === priceBand2027(p)) {

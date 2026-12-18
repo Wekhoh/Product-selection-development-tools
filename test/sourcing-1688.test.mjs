@@ -4,6 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { openSelectionStore } from '../src/store.mjs';
+import { selectionObservationWindow } from '../src/observations.mjs';
 import { with1688BrowserGuards } from '../src/selection-foreground.mjs';
 import { BUSINESS_THRESHOLDS } from '../src/business-thresholds.mjs';
 import { assembleAndCommitLiveBatch, normalizeCanonical1688QuoteInput } from '../src/live-assembly.mjs';
@@ -427,7 +428,10 @@ test('count checked suppliers from legal and listing identity, independent of qu
   // suppliers cannot justify ending the search. Still retain every quote.
   const x = { company_name: 'X', seller_member_id: 'M1' };
   const y = { company_name: 'Y', seller_member_id: 'M2' };
-  check([quote('same', x), quote('same', { ...x, company_name: 'X Trading' })], 1);
+  const sameListing = [quote('same', x), quote('same', { ...x, company_name: 'X Trading' })];
+  check(sameListing, 1);
+  check([...sameListing, quote('backup', x)], 1);
+  check([...sameListing, quote('unrelated', y)], 2);
   const known = [quote('x', { ...x, credit_code: 'cx' }), quote('y', { ...y, credit_code: 'cy' })];
   const disputed = { company_name: x.company_name, seller_member_id: y.seller_member_id };
   check([...known, quote('other', disputed)], 2);
@@ -492,6 +496,37 @@ test('SQLite preserves legal identity evidence for quotes that share a display n
     }
     assert.equal(factorySearchState(saved, form).checked_factory_quotes_count, 2);
   } finally { store.close(); }
+});
+
+test('a verified link between two partial identities counts across the entire quote batch', t => {
+  const day = '2026-11-28';
+  const options = { reconcile: true, asOfDate: day, observationWindow: selectionObservationWindow({ startedAt: day, now: day }) };
+  const identities = {
+    A: { factory_id: 'f1', company_name: 'X' },
+    B: { factory_id: 'f2', seller_member_id: 'M1' },
+    C: { factory_id: 'f1', company_name: 'X', seller_member_id: 'M1' },
+    D: { factory_id: 'f3', seller_member_id: 'M3' },
+    E: { factory_id: 'f4', seller_member_id: 'M4' },
+  };
+  for (const order of ['ABCED', 'ABDEC']) {
+    const store = openSelectionStore(':memory:');
+    t.after(() => store.close());
+    const { form } = store.upsertCandidateForm({ form_id: 'linked-shops', label: 'Synthetic kit', buyer_task: 'Store tools',
+      saleable_set_composition: [component('unit', 1)] });
+    const quotes = [...order].map(id => makeSingleSkuCheckout({
+      form_id: form.form_id, spec_version: form.spec_version, quote_id: id, ...identities[id],
+      redacted_webp_sha256: 'c'.repeat(64), observed_at: day, raw_readback_ref: 'checkout-' + id,
+      sku: { sku_id: 'kit', component_id: 'unit', offer_id: id, unit_price_cny: id === 'E' ? 85 : 125 },
+    }));
+    const unverified = quotes.map(q => q.quote_id === 'C' ? { ...q, ui_readback: null } : q);
+    assert.throws(() => store.recordSourcingQuotesBatch1688(unverified, options), /would reach 4/);
+    assert.equal(store.getQuotesForForm(form.form_id).length, 0);
+    const accepted = store.recordSourcingQuotesBatch1688(quotes, options);
+    assert.deepEqual(accepted.map(({ quote }) => quote.quote_id), [...order]);
+    const saved = store.getQuotesForForm(form.form_id);
+    assert.equal(factorySearchState(saved, form).checked_independent_factories_count, 3);
+    assert.equal(Math.min(...saved.map(q => q.goods_cny_total / q.actual_complete_sets)), 85);
+  }
 });
 
 test('SQLite caps distinct legal factories including in a batch and allows a confirmed alias', () => {

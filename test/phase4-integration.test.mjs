@@ -11,6 +11,8 @@ import {
   OpenAiClient,
   SCHEMA_VERSION,
   buildStage1DecisionsRequests,
+  stage1DecisionBuilders,
+  workflowLogicalRequestId,
   prepareWorkflowTaskRequest,
   freezeEvidenceReviewPacket,
   openOpenAiBudgetLedger,
@@ -19,7 +21,7 @@ import {
   parseWorkflowTaskResult,
 } from '../src/openai/index.mjs';
 import { runPhase2Cli } from '../src/phase2-cli.mjs';
-import { attachCandidateEvidenceReview, runOptionalStage12LunaTriage, runOptionalTerraWorkflowTask } from '../src/pipeline.mjs';
+import { attachCandidateEvidenceReview, runOptionalStage12LunaTriage, runOptionalTerraWorkflowTask, runSelectionDecision } from '../src/pipeline.mjs';
 import { renderReport } from '../src/report.mjs';
 import { scoreBatch } from '../src/scoring.mjs';
 import { sha256Hex } from '../src/store.mjs';
@@ -870,6 +872,44 @@ describe('Phase 4 Integration: src/openai barrel, client<->task seams, CLI subco
     assert.equal(lunaAllRefused.status, 'unavailable');
     assert.equal(lunaAllRefused.content_status, 'refused');
 
+  });
+
+  it('checks metadata coverage before paying for any part of a resumed wave', async () => {
+    const task = 'luna-triage';
+    for (const size of [205, 134]) {
+      const input = { candidates: Array.from({ length: size }, (_, i) => ({ candidate_id: 'shelf-' + i, title: 'Desk shelf' })) };
+      const versions = stage1DecisionBuilders(input);
+      const old = versions.combined(), split = versions.split(), current = versions.current();
+      const key = request => workflowLogicalRequestId(task, input, request);
+      const answer = req => ({ status: 'completed', content_status: 'usable', logical_request_id: key(req),
+        answers: req.questions.map(({ id, type }) => ({ id, type, value: type === 'choice' ? 'exact_peer' : false })) });
+      async function resume(saved, expected, sends) {
+        const paid = [];
+        const rows = new Map(saved.map(answer).map(row => [row.logical_request_id, { ...row, attempt_id: row.logical_request_id }]));
+        const ledger = { getAttemptByLogicalId: id => rows.get(id) };
+        const result = await runSelectionDecision(task, input, { client: { ledger,
+          replayWorkflowReceipt: id => ({ ...rows.get(id), reused_from_ledger: true }),
+          createDecision(req) { paid.push(key(req)); return answer(req); },
+        } });
+        assert.deepEqual(paid, sends.map(key));
+        assert.equal(result.status, expected);
+        if (expected === 'ready') {
+          assert.deepEqual(result.triage.items.map(x => x.candidate_id), input.candidates.map(x => x.candidate_id));
+        } else {
+          assert.match(result.reason, /停止跨版本补发/);
+          assert.equal(result.receipts.length, result.completed_chunks.length);
+        }
+      }
+      if (old.length > 1) {
+        await resume([old[0]], 'unavailable', []);
+        await resume([old[1]], 'unavailable', []);
+      }
+      await resume(old, 'ready', []);
+      await resume([split[0]], 'unavailable', []);
+      await resume(split, 'ready', []);
+      await resume([old[0], ...current], 'ready', []);
+      await resume([current[0]], 'ready', current.slice(1));
+    }
   });
 
   it('checks a visual decision before the next paid page, including when resuming', async () => {
