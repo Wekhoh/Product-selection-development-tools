@@ -154,7 +154,7 @@ Gemini acts as Principal Lead (authoring clear, colleague-style prompts for `GPT
      <直接说明要达成的业务/架构目标；若主人已授权清理旧兼容壳、重复入口或过度防御旧测试，在此第一行明确声明其优先级高于旧测试>
 
      【验收标尺（What we will check）】
-     1. 业务与算账等价：`src/business-thresholds.mjs`、2027 FBA/凯琦费率与 21 项评分结果零漂移（冻结 `r57` 与历史真卡回放一致）；禁改 `.local/state/selection.sqlite` 真实账本，禁触碰亚马逊店铺/广告写接口。
+     1. 按项目 `AGENTS.md` 指定的现行版本验收。同版真卡回放中，`src/business-thresholds.mjs`、2027 FBA/凯琦费率与 21 项评分结果须零漂移。冻结 `r57` 仅按 `docs/RUNBOOK.md` 复现历史。禁改 `.local/state/selection.sqlite` 真实账本，禁触碰亚马逊店铺/广告写接口。
      2. 编码准则 `(a)–(d)`：优先复用并收拢仓内唯一入口；保持代码清晰易读，严禁靠压缩单行表达式（code-golfing）或增加浅层包装层凑简洁；仅针对真实回归边界补齐先红后绿测试。
 
      【推进授权】
