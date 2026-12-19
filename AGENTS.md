@@ -11,7 +11,7 @@
 
   | 这次要做什么 | 读什么 |
   |---|---|
-  | **`grilling` / `grill-me` / `grill-with-docs`** | [本项目的需求访谈约定](docs/DEVELOPMENT.md#task-specific-use-of-matt-skills) |
+  | **Requirements interviews and domain terminology** | [Project interview and delivery guidance](docs/DEVELOPMENT.md#interviews-and-delivery) |
   | **选产品、算利润、改评分或淘汰规则** | 先读 [docs/SPEC.md](docs/SPEC.md) 第 1 节的业务目标和红线，再读本次涉及的成本、采购、评分或取证条款。提出新选品方向或功能前，查第 2 节「已否决事项」。 |
   | **开始或恢复一批选品、改选品流程、改报告交付要求** | 读 [docs/SELECTION-AGENT-UPGRADE.md](docs/SELECTION-AGENT-UPGRADE.md) 中对应的步骤。跑批时看哪些产品算交付、哪些要待核、何时暂停。恢复批次按执行规范的 [`Running and resuming a selection batch`](docs/SELECTION-AGENT-UPGRADE.md#running-and-resuming-a-selection-batch) 小节操作。跨日沿用旧卡，或压缩后复核这段续跑代码时，先核对[美亚售价和 1688 报价是否在本批实查时段内](docs/SELECTION-AGENT-UPGRADE.md#batch-observation-window)、[原审核是否对应当前规格版本](docs/SELECTION-AGENT-UPGRADE.md#review-spec-version)（连读下一行，核对重放只计一次）和[报告核验后才记展示](docs/adr/0005-waiting-reservoir-and-five-step-anti-skip-gates.md#verified-delivery-record)。这四行有疑点时，再展开对应小节。改报告看第 5 节的交付要求。 |
   | **查现在还有多少候选、哪款正在做、用了多少预算** | 从项目根目录运行只读命令 `node src/phase2-cli.mjs status --db .local/state/selection.sqlite`，以数据库里的当前状态为准。 |
@@ -29,10 +29,10 @@
   3. **Prior engineering conventions & legacy internal scaffolding.**
 - **Execution & code quality ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)):** Reuse canonical `src/` entrypoints (never create ad-hoc shadow scripts in `.local/trials/` or `scratch/`), avoid unnecessary shallow wrapper indirection, and **never code-golf** (do not compress readable logic into dense one-liners or cryptic short names merely to cut line count). Within authorized scope, state reasonable reversible assumptions, persist through caller migration and `node --test` verification, and clean up temporary files and background processes before finishing.
 
-## 3. Gemini Principal Lead + `GPT-6.3 Astra` (`Codex CLI`) collaboration
+## 3. Gemini and Codex collaboration
 
 - Local subscription `Codex CLI` (`-m gpt-6.3-astra -c model_reasoning_effort="max" -c service_tier="default" -c web_search="live"`, stripping `OPENAI_*` / `CODEX_API_KEY` for `$0` API spend) follows the 3-mode prompting standard (**Execution / Review / Brainstorming**) in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
-- **1-Round GPT Review Cap & Zero-Edit Owner Two-Bucket Approval Gate:** Non-exempt changes (touching spending/budget, PII/redaction, request recovery, or core economics/scoring/gates) run **strictly 1 round max** of fresh-context `GPT-6.3 Astra` review (pure docs/hygiene-only and owner-approved slimming PRs are exempt). Make **strictly ZERO code edits** after any GPT review until presenting a plain-Chinese **`桶 A: 真问题·建议修` / `桶 B: 过度防御·建议驳回`** summary to `主人` and receiving explicit approval.
+- Use [the formal engineering review](docs/DEVELOPMENT.md#formal-engineering-review) for non-exempt changes to spending, privacy, request recovery, core economics, scoring or gates. One fresh round maximum. After a formal GPT review, pause all code edits. Present the findings to 主人 as `桶 A: 真问题·建议修` and `桶 B: 过度防御·建议驳回`. Resume only the edits 主人 approves. Ordinary discussion, brainstorming and self-checks do not consume this round.
 
 ## 4. Browser, SP-API, privacy & local disk safety
 

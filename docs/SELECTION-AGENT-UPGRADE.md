@@ -101,7 +101,7 @@ All 12 `/v1/responses` tasks support both live synchronous/background execution 
    - When card adjudication changes, run the [four-entry-point comparison](../test/card-adjudication.test.mjs)
      to verify that the same source receipts yield the same decision across all four entry points.
 4. **Deferred items (activate ONLY if migrating off the current environment to standalone `Codex` later):**
-   - Current runs reuse the working local signed-in Chrome workflow and existing read-only SP-API / SellerSprite / SIF / Exa MCPs. Do NOT build a custom zero-dependency Node.js `WebSocket` CDP 1688 driver, a standalone SP-API LWA HTTP backup client, or `~/.codex/config.toml` host edits now; revisit those strictly if/when migrating primary execution to standalone `Codex` (where OpenAI's cloud browser blocks `1688.com` and local Chrome `DevToolsActivePort` / `agent_browser` / `playwright` + host `sp-api` MCP registration apply).
+   - Current runs reuse the working local signed-in Chrome workflow and existing read-only SP-API / SellerSprite / SIF / Exa MCPs. Do NOT build a custom zero-dependency Node.js `WebSocket` CDP 1688 driver, a standalone SP-API LWA HTTP backup client, or `~/.codex/config.toml` host edits now; revisit those strictly if/when migrating primary execution to standalone `Codex`. Verify the target host’s browser and read-only SP-API access at migration time.
 
 ## Running and resuming a selection batch
 
