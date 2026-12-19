@@ -26,19 +26,19 @@ Create an interface contract, design brief, architecture decision or acceptance 
 
 ## Collaboration and document progression
 
-The owner supplies needs, experience, preferences and final usefulness judgments. The selection seat actively investigates facts, surfaces overlooked cases, proposes alternatives, explains tradeoffs in plain language, and owns implementation, coordination and complete verification. Use Matt Pocock's `grill-with-docs` combination of grilling and domain modeling when a consequential design clarification is needed. Ask one material unresolved question at a time, with a concrete example and a recommendation; routine technical choices and facts are not homework for the owner. New evidence may refine a decision, with its reason and prior status preserved.
+The owner supplies needs, priorities and judgments of usefulness. Investigate facts independently. Explain consequential choices with a concrete example and a recommendation. Use [Interviews and delivery](#interviews-and-delivery) for unresolved requirements.
 
-Record conclusions, rationale, limitations, corrections and open decisions in their owning files. Keep original conversation evidence private. The document chain is: requirements and decisions -> one first-release specification -> executable work -> acceptance evidence. Each later stage must point back to the decision or requirement it implements. Preserve existing identifiers such as Q31 and V1-01; add an identifier only when it enables a concrete reference or verification need.
+When documentation is authorized, record conclusions, rationale, limitations, corrections and open decisions in their owning files. Keep original conversation evidence private. The document chain is: requirements and decisions -> one first-release specification -> executable work -> acceptance evidence. Each later stage must point back to the decision or requirement it implements. Preserve existing identifiers such as Q31 and V1-01; add an identifier only when it enables a concrete reference or verification need.
 
-Switching from Grill Me to Grill with Docs continues the same decision history. Inherit the reviewed Q1-Q32 decisions, later corrections, withdrawn proposals and open questions; use the current public records for development and consult preserved private source evidence only for a concrete ambiguity. The skill change does not restart the interview or require the owner to approve settled answers again.
+Keep the reviewed Q1–Q32 decisions, later corrections, withdrawals and open questions across tools. Use current public records for development and consult private evidence only to resolve a concrete ambiguity.
 
 [SPEC.md](SPEC.md) is the single active business and workflow specification (superseding the archived early draft [FIRST-RELEASE.draft.md](archive/design/FIRST-RELEASE.draft.md)); keep `docs/SPEC.md`, [GLOSSARY.md](../GLOSSARY.md), and [docs/adr/](adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md) current as decisions evolve instead of creating competing specs. Once consequential blockers for a concrete development slice are resolved, record user-visible behavior, code/AI responsibilities, inputs/outputs, error and missing-data behavior, scope, and observable acceptance before coding. A bounded source-feasibility experiment and an implementation-ready specification are different milestones; neither establishes readiness of the whole application.
 
 STATE owns the current plan, task status, dependencies, blockers, validation evidence and exact next step. When implementation can be broken into complete end-to-end tasks, add the necessary detail and links there; introduce issue records only for concrete tasks, without a second independently maintained TODO/PLAN/status board. Domain modeling uses GLOSSARY and the existing decision record. A separate ADR is appropriate for a real consequential architectural tradeoff, not every term or routine choice.
 
-When resuming after context loss or a handoff, follow [AGENTS.md](../AGENTS.md) to determine what to read. Inspect the current checkout and verify the next step against the relevant sections of the requirements, decisions, and specifications. Preserve settled and withdrawn decisions; ask again only for a new conflict or a genuine remaining choice. At a milestone, update the records and actual acceptance evidence. This is a recovery procedure, not a claim that file presence guarantees automatic context loading.
+When resuming after context loss or a handoff, follow [AGENTS.md](../AGENTS.md) to determine what to read. Inspect the current checkout and verify the next step against the relevant sections of the requirements, decisions, and specifications. Preserve settled and withdrawn decisions; ask again only for a new conflict or a genuine remaining choice. At a milestone, update authorized records with actual acceptance evidence. This is a recovery procedure, not a claim that file presence guarantees automatic context loading.
 
-During execution, use those same governing sections before each consequential stage, not only at handoff. At a milestone, record the adopted decision, what the run actually did, any deviation and its reason, and the evidence needed to close the gap in STATE or its linked private run record. Surface consequential counterevidence and overlooked alternatives proactively; distinguish a proposed improvement from an adopted rule. Do not silently replace a settled business rule or create a second checklist that drifts from the owning records. Routine conforming tool calls need no repetitive documentation entry.
+During execution, use those same governing sections before each consequential stage, not only at handoff. At a milestone, record in chat or the authorized handoff the adopted decision, what the run actually did, any deviation and its reason, and the evidence needed to close the gap. Surface consequential counterevidence and overlooked alternatives proactively; distinguish a proposed improvement from an adopted rule. Do not silently replace a settled business rule or create a second checklist that drifts from the owning records. Routine conforming tool calls need no repetitive documentation entry.
 
 Publish sanitized methods, design and development records to this repository through reviewable changes under the owner's publication instruction. Preserve a visible distinction between local edits, committed changes, remote publication and accepted implementation. Keep business evidence, raw conversations and secrets local under the existing boundary. A document can be published as a draft while its unresolved decisions remain explicit; publication is not production readiness.
 
@@ -95,44 +95,31 @@ Keep fixed calculations and score mappings separate from provider field conversi
 
 The owner's 2026-11-13 clarification reinforces that experience is useful but fallible. Keep an observed fact, the owner's explanation or preference, the implementer's inference, and a later measured outcome distinguishable. Discuss disagreement with concrete evidence and alternatives. Record a changed decision and its scope when adopted; neither a brainstorming suggestion nor general agreement with a data interpretation approves every pending rule in a neighboring proposal.
 
-## Task-specific use of Matt skills
+## Interviews and delivery
 
-Use a skill when its question is present; do not run the entire catalog as a mandatory ceremony.
+Start with the decision or outcome the owner needs. Check existing answers and investigate factual and engineering questions directly. Surface missing cases, counterexamples and alternatives through their practical consequences. Preserve confirmed decisions, exceptions and withdrawals. Ask **one consequential product question per round**, even if a skill suggests a batch. Stop when the material choices for this task are clear. Keep remaining uncertainty explicit.
 
-Treat the owner as a design partner. Their early descriptions may be sketches: proactively identify missing cases, counterexamples and better alternatives, and explain disagreements through concrete consequences in plain language. Do the factual and engineering investigation rather than asking the owner to choose unfamiliar algorithms. Ask one consequential unresolved question at a time after checking prior answers; preserve confirmed decisions, exceptions and withdrawals. The purpose of preparation is an understandable, testable workflow, not a larger document inventory or a promise that every future detail can be predicted.
+Handle ordinary clarification directly. For a requested interview or stress test, use `grilling` where available. Add `domain-modeling` for terminology. The optional `grill-me` and `grill-with-docs` shortcuts depend on the active client. Check its catalog first. Use available methods when optional skills are absent, and ask before substituting a required route. Keep chat-only work in chat. A discussion or skill never authorizes file changes, delegation, publication, issue creation or implementation.
 
-The installed v1.3.2 package was checked directly. Its user-invoked main flow includes skills that are not all listed in the host's exposed catalog: `grill-with-docs`, an optional `prototype` detour, `to-spec`, `to-tickets`, `implement` or `implement-spec` with TDD, `code-review`/PR, and `retro`. `ask-matt` routes between these; `wayfinder` organizes unresolved decisions when an effort is too large and uncertain for a single planning session. Reading these workflows does not itself invoke publication, a new tracker, parallel execution or implementation.
+Use the applicable rows only. Follow the project's testing, independent review and approval rules below.
 
-| Stage | Required useful output in this project | Completion boundary |
-| --- | --- | --- |
-| `grill-with-docs` (`grilling` + `domain-modeling`) | Agreed needs, constraints, and decisions in `docs/SPEC.md` and focused ADRs under `docs/adr/`, with domain terms in `GLOSSARY.md` | The owner understands consequential choices; unresolved choices remain explicit |
-| `research` / necessary `prototype` | Cited investigations and an inspectable demonstration addressing a specific question, with its verdict | Evidence or demonstrated behavior informs a decision; a demonstration is not a production release |
-| `to-spec` | One coherent first-release specification: problem, solution, user stories, settled business and implementation decisions, code/AI responsibilities, inputs/outputs/errors, testing and acceptance, out-of-scope work and open blockers | It describes a complete useful workflow and how to verify it; unresolved business choices cannot be silently filled in |
-| `to-tickets` | Reviewable end-to-end work items with acceptance criteria, ownership and real dependencies, linked from STATE | Each item delivers a verifiable path through the required layers; no competing task/recovery board |
-| `implement` / `implement-spec` and `tdd` | Agreed behavior, focused red-green evidence at meaningful seams, integration and failure handling | Work follows settled requirements and disjoint per-worker file ownership under Scheme A; generic orchestration does not create extra permanent seats |
-| `code-review` / `pr` | Fixed-scope standards/spec review, resolved findings and relevant acceptance evidence | Code adoption, offline operation, native integration, real-card usefulness and visual acceptance stay distinct |
-| `retro` | Evidence-based improvements to checks, navigation or engineering conventions | Improvements address observed problems; they do not automatically install tooling or create more process |
-
-Keep STATE as the single maintained task/recovery record. Use existing repository documents and issue conventions; do not mechanically reproduce a skill's sample tracker structure. Write a real spec once its scope is understandable, rather than creating a complete-looking document from unsettled assumptions. The initial bounded discovery-to-card slice (originating in archived [FIRST-RELEASE](archive/design/FIRST-RELEASE.draft.md) and now governed by [SPEC.md](SPEC.md)) is implemented and undergoing real-data trials; broader application interaction and deployment remain open. Historical clarification-only checkpoints do not block this adopted slice.
-
-| Skill | Applicable work |
+| Task | Expected outcome and checks |
 | --- | --- |
-| Grilling | Reuse prior answers. Explain the tradeoffs and ask one consequential product question per round, even when the skill suggests a batch. |
-| Research | Investigate facts, implementations and tradeoffs against primary sources, then record cited findings |
-| Prototype | Test a specific interaction or state-model question with a clearly marked throwaway artifact |
-| Domain modeling | Clarify product terminology and relationships; maintain a glossary only when resolved terms warrant one |
-| Codebase design | Choose understandable module interfaces and testable seams after checking useful existing implementations |
-| Writing for agents | Keep maintained instructions and recovery pointers precise, scoped and free of duplicated authority |
-| TDD | Protect important agreed behavior with meaningful regression or integration tests; do not add mirrored tests for harmless prose |
-| Diagnosing bugs | Reproduce a concrete failure, test explanations and make the smallest adequate correction |
-| Code review / PR | Review a frozen change against project standards and its actual specification, then explain the change and validation |
-| Wizard | Guide genuinely human-only setup steps when the agent cannot perform them; not ordinary automated development |
+| Clarify scope | Agree on needs, constraints and acceptance. When authorized, use `docs/SPEC.md`, focused decisions in `docs/adr/` and settled terms in `GLOSSARY.md`. Leave unsettled business decisions open. |
+| Investigate or prototype | Cite primary evidence. Demonstrate a specific uncertainty when useful, identify temporary work and record the verdict. A prototype alone cannot establish production readiness. |
+| Specify the release | Once scope is clear, describe the problem, solution, user stories, business and implementation decisions, code and model responsibilities, inputs, outputs, failures, tests, acceptance, exclusions and blockers. |
+| Break down delivery | Link reviewable, end-to-end work items from STATE, with acceptance criteria, owners and actual dependencies. Keep STATE as the single recovery record. Use existing issue conventions. |
+| Design and implement | Check maintained implementations. Choose clear interfaces and testable boundaries. Preserve Scheme A and disjoint file ownership. Verify agreed behavior, integration, failures and required red-green cases. |
+| Diagnose or review | Reproduce when feasible. Check explanations against evidence. For reviews, freeze scope and check both requirements and standards. Explain findings, their resolution and remaining validation gaps. |
+| Review a serious or recurring failure | Use the [retrospective guidance](#retrospectives). Verify the affected behavior and record outstanding approval, evidence or access. Routine prose changes need no mirrored tests. |
 
-Use the relevant frontend/design workflow for usability and visual acceptance, and current official documentation for changing platform capabilities. Skills guide the work; their templates do not turn proposals, prototypes or passing tests into owner decisions or business results.
+Keep instructions scoped and avoid duplicated authority. Guide the owner only through genuinely human-only setup steps. Check current platform capabilities against official documentation. Verify usability and visual acceptance with the applicable design workflow. Keep code adoption, offline operation, native integration, real-card usefulness and observed business results distinct.
+
+The initial discovery-to-card slice from the archived [first release](archive/design/FIRST-RELEASE.draft.md), now governed by [SPEC.md](SPEC.md), is implemented and undergoing real-data trials. Earlier clarification checkpoints do not block it. Broader interaction and deployment remain open. Follow the [current status](STATE.md) for active pauses.
 
 ## `GPT-6.3 Astra` (`Codex CLI`) collaboration, 3-mode prompting standard, coding style `(a)–(d)` & Zero-Edit Owner Approval Gate
 
-Gemini acts as Principal Lead (authoring clear, colleague-style prompts for `GPT-6.3 Astra`, running signed-in Chrome/MCP operations, verifying integration, and reporting to `主人`), while `Codex CLI` executes code slices, 1-round reviews, and architecture explorations at `$0` API spend:
+Codex leads integration, approved browser and connector work, verification and delivery. Follow [the browser preflight](RUNBOOK.md) for 1688. Gemini can help when authorized. Use a fresh, independent, read-only Codex CLI session for formal review.
 
 - **Runtime defaults & subagent permission:** Every `codex exec` call runs `-m gpt-6.3-astra -c model_reasoning_effort="max" -c service_tier="default" -c web_search="live"` (normal/default speed per owner override, stripping `OPENAI_*` and `CODEX_API_KEY` for `$0` API spend). `max` sets reasoning effort. Delegate independent work when useful and permitted by both the active mode and the task instructions. Limit parallelism to available CPU and memory. Before exit, stop background processes you started and follow the cleanup rules in [AGENTS.md](../AGENTS.md).
 - **Authority priority hierarchy (resolving doc/test conflicts):**
@@ -145,7 +132,7 @@ Gemini acts as Principal Lead (authoring clear, colleague-style prompts for `GPT
   - `(c)` **Readable code over `code-golfing`:** never shorten variable names, cram nested ternaries onto one line, or trade clarity for fewer lines — code reduction comes strictly from retiring duplicate subsystems, shallow wrappers, and non-existent single-person threat theater;
   - `(d)` Avoid unnecessary shallow wrapper/helper indirection;
   - Write **self-contained final outputs** (lead with conclusions and concrete impact, keep related details together, and strip internal reasoning or subagent shorthand).
-- **Strict 1-Round GPT Review Hard Cap & Exemptions:** Every GPT review is **strictly capped at 1 round max** (mandatory on non-exempt changes touching private-data/PII redaction, OpenAI spending/budget ledgers, request recovery, or core economics/scoring/gates; pure docs/hygiene-only PRs and owner-approved slimming PRs are exempt and covered by offline `node --test` + verification). **`0` genuine issues is a valid passing result.**
+- **Formal engineering review.** A review of a specific implementation against requirements and standards counts even if called a discussion. Routine self-checks and design exploration neither consume nor replace this review. Every formal GPT review is **strictly capped at 1 round max** (mandatory on non-exempt changes touching private-data/PII redaction, OpenAI spending/budget ledgers, request recovery, or core economics/scoring/gates; pure docs/hygiene-only PRs and owner-approved slimming PRs are exempt and covered by offline `node --test` + verification). **`0` genuine issues is a valid passing result.**
 - **Three standard `GPT-6.3 Astra` prompt templates (SSOT):**
 
   1. **Execution Mode (`执行写码 / 拔病根重构` — `-m gpt-6.3-astra -c model_reasoning_effort="max" -c service_tier="default"`):**
@@ -188,7 +175,7 @@ Gemini acts as Principal Lead (authoring clear, colleague-style prompts for `GPT
      对关键方向对比至少两种竞争性方案，用实测数据（真实耗时、行数构成、依赖调用链）说话，诚实区分“哪些可直接达成、哪些受外部物理墙限制及真实上限”，给出分步落地蓝图。最终报告须重点前置、完全自包含、直白易懂。
      ```
 
-- <a name="formal-engineering-review"></a>**Highest engineering discipline — Zero-Edit Owner Two-Bucket Approval Gate (no maintainer/agent bypass):** At handoff, update the [current summary](STATE.md#current-assignment-and-status) with the result, evidence location and pending decision when documentation edits are authorized. After ANY `GPT-6.3 Astra` review returns, the primary agent MUST perform **strictly ZERO code edits (even for routine engineering findings — no maintainer or agent bypass)** until it presents a plain, concise Simplified Chinese two-bucket summary (`大白话`, avoiding programmer jargon) to `主人` and receives `主人`'s explicit approval on which items to edit:
+- <a name="formal-engineering-review"></a>**Highest engineering discipline — Zero-Edit Owner Two-Bucket Approval Gate (no maintainer/agent bypass):** At handoff, update the [current summary](STATE.md#current-assignment-and-status) with the result, evidence location and pending decision when documentation edits are authorized. After a formal `GPT-6.3 Astra` engineering review returns, the primary agent MUST perform **strictly ZERO code edits (even for routine engineering findings — no maintainer or agent bypass)** until it presents a plain, concise Simplified Chinese two-bucket summary (`大白话`, avoiding programmer jargon) to `主人` and receives `主人`'s explicit approval on which items to edit:
   1. **`桶 A: 真问题·建议修`** — genuinely miscalculates money/margin, falsely kills blue oceans, misses IP/counterfeit conflicts, crashes on real provider payload shapes, or leaks PII/secrets -> explain clearly what breaks for the seller; edit ONLY after `主人` approves.
   2. **`桶 B: 过度防御·建议驳回`** — extreme hypothetical absent from a single-person local tool (in-process prototype tampering, symlink/hardlink attacks, multi-tenant RBAC, imaginary local attackers, nuclear local settlement locks duplicating platform `Auto-recharge OFF` + `$200` hard cap, heavy front-end attribution engines, or redundant tests) -> explain in plain Chinese why it does not apply to a single-person local workflow; add **zero** defensive lines unless `主人` explicitly directs otherwise.
 - **Architectural slimming without `code-golfing`:** Retire verified over-defensive bloat, duplicate calculators, and shallow pass-through layers cleanly when touched or authorized by `主人` (verifying callers and keeping core business behavior and `node --test` 100% green), never compressing readable code into unreadable one-liners.
@@ -196,34 +183,32 @@ Gemini acts as Principal Lead (authoring clear, colleague-style prompts for `GPT
 
 ## Long-term maintainability, test pragmatism & periodic signal-vs-noise hygiene
 
-Adopted 2026-11-26 as permanent stage & `retro` engineering discipline (executed continuously alongside each delivery stage rather than halting delivery for one-off rewrites):
+Apply the following practices during delivery when relevant.
 
 1. **Design code and tests for long-term evolution (low coupling, zero bloat):**
    - Keep every new module and refactor cleanly decoupled with narrow interfaces so adding new discovery channels, updating 2028+ annual fee schedules, or swapping AI models stays low-friction.
-   - Apply the **single-person local tool reality check (and Zero-Edit Owner Two-Bucket Approval Gate for GPT findings)** to **both source code and tests** — reject redundant, brittle, or hostile-in-process over-testing detached from single-person local tool reality. Test real ledgers, real interface contracts, and realistic boundaries so future refactors stay unblocked.
+   - Apply the single-person local use case to both code and tests. Check realistic ledger behavior, interface contracts and relevant failures. Use the [owner approval gate](#formal-engineering-review) for formal GPT reviews.
 2. **Maintain repository docs, files, branches, and local hygiene by signal-vs-noise (no arbitrary size caps):**
-   - Write useful Matt/Poteto living docs (`docs/SPEC.md`, `docs/adr/`, `GLOSSARY.md`, `docs/STATE.md`, issue plans, and TDD/acceptance evidence) as thoroughly as needed — never impose artificial KB or line limits on high-signal records.
+   - Maintain project records (`docs/SPEC.md`, `docs/adr/`, `GLOSSARY.md`, `docs/STATE.md`, issue plans, and TDD/acceptance evidence) as thoroughly as needed — never impose artificial KB or line limits on high-signal records.
    - Periodically prune duplicated copy-pasting, stale contradictions, and obsolete noise with one clear benchmark: **a brand-new AI with zero prior chat history reading only the repository's living docs and `.local/state/` can resume work seamlessly with zero ambiguity or misreading.**
-3. **Mandatory per-stage `retro` hygiene checklist:**
-   - **Single source of truth:** Write each active rule completely in one owning record (`docs/SPEC.md` for active business rules, `docs/DEVELOPMENT.md` for workflow discipline); link from other docs instead of duplicating prose (continuously reducing duplicated rules between `AGENTS.md` and `docs/SPEC.md`).
-   - **Condensed rejection memory:** Never retain massive logs of overturned proposals; condense *"why it was rejected so future AIs do not repeat it"* into `docs/SPEC.md` §2 (`Non-Goals`) or `docs/adr/`.
-   - **Archived legacy mega-docs & periodic STATE compaction:** Overlapping `docs/PRODUCT.md` and `docs/design/DECISIONS.md` are retired/archived into `docs/archive/` as read-only historical archaeology (zero new PR appends; `docs/SPEC.md` is the sole active business spec), while settled historical blocks in `docs/STATE.md` are periodically condensed into compact milestone anchors.
-   - **Code / script / branch / local hygiene:** Plan for [temporary files and experiment closeout](RUNBOOK.md#temporary-files-and-experiment-closeout) before a large replay. On every stage `retro`, audit and safely remove confirmed unused temporary scripts, obsolete early drafts, and already-merged GitHub/local branches. **Mandatory safety gate:** verify zero repo-wide references before deleting any tracked file or script, and **STRICTLY NEVER delete or modify `.local/secrets/`, SQLite ledgers, or core `.local/state/` files.**
+3. **Keep decisions recoverable.** Keep active business rules in [SPEC](SPEC.md), engineering practices here and progress in [STATE](STATE.md). Preserve why a consequential option was rejected in the relevant Non-Goals section or ADR. The archived PRODUCT and DECISIONS documents remain historical. Condense settled history into dated milestones when authorized.
+4. **Cleanup.** Plan for [temporary files and experiment closeout](RUNBOOK.md#temporary-files-and-experiment-closeout) before a large replay. Follow [the project cleanup boundary](../AGENTS.md). Check repository references before any approved retirement. A review or retrospective alone never authorizes deletion of drafts, scripts, tracked files or local or remote branches. Protect `.local/secrets/`, SQLite ledgers and core `.local/state/` files during cleanup.
 
-## Universal Matt Pocock × Poteto (2026-11) Engineering Discipline
+## Engineering practice
 
-Distilled from verified 2026-11 primary sources (Matt Pocock `skills` / `cookout` / `course-video-manager` and Poteto `pstack` / *All Code Is Slop*) as permanent operational standards for this zero-dependency Node.js 24 ESM repository:
+The following guidance adapts Matt Pocock's and Poteto's methods to this project.
 
-### 1. 4-Level Inverted Trust Pyramid, 2-Strike Escalation & Rule-to-Enforcer Map
+### Retrospectives
 
-Prevent defect classes structurally rather than accumulating prose reminders (the codebase itself is the agent's primary prompt):
+Use this procedure for a requested or required retrospective, a recurring failure or a high-impact incident. Use `retro-correct` when available and applicable. Investigate the cause even when a workaround hides the symptom. Routine delivery needs the applicable checks and a status update within scope.
 
-1. **Level 1 — Architecture & Single Legal Entrypoint:** Design narrow, deep module seams so invalid states cannot be expressed and every live workflow has one canonical tested entrypoint.
-2. **Level 2 — Deterministic Checks, Types & Monotonic Ratchets:** Enforce invariants with deterministic `node:test` guards whose failure messages tell the author exactly how to fix the violation. **Red-first guard falsification:** every new guard or ratchet MUST be proven red first against a real or synthetic failure case before merging (confirming it actually blocks regressions).
-3. **Level 3 — Real-Artifact & Behavioral Verification:** Verify real CLI runs, temporary-copy SQLite migrations, rendered HTML/JSON outputs, and redacted real-model payloads instead of relying on brittle mocks.
-4. **Level 4 — Prose Rules (Last Resort):** Write prose rules only when Levels 1–3 are infeasible; keep at most one sentence pointing to a partial check, and **delete prose warnings once structurally or deterministically enforced**.
+Trace a repeated symptom to its cause before grouping incidents. If attempts based on the same explanation fail, test that explanation against raw inputs and caller behavior before patching again. A single costly failure can merit the same depth of investigation.
 
-- **2-Strike Defect-Class Escalation (`/correct`):** If the same defect class occurs twice, patching only the local instance is insufficient. Escalate in the same change or stage `retro` to tighten the architecture, guard test, or template so the entire class cannot recur.
+Choose a remedy that covers the confirmed cause at a proportionate cost. Consolidate conflicting implementations when they share a rule. Enforce a stable invariant where data crosses a boundary. Use a real workflow or redacted artifact for integration failures. Clarify an ambiguous instruction at the point of decision. A verified local fix may suffice.
+
+Show that new guards and regression tests catch the original failure before relying on a pass. Respect existing review and approval requirements. Record what was verified, what remains open and why. When no additional change is justified, state the evidence and stop.
+
+### 1. Rule-to-Enforcer Map
 
 | Active Rule / Invariant | Automated Enforcer | Scope & Ratchet Ceiling |
 | --- | --- | --- |
@@ -233,7 +218,7 @@ Prevent defect classes structurally rather than accumulating prose reminders (th
 | Frozen historical archive immutability | `test/repo-hygiene-ratchet.test.mjs` (Rule 3) | Exact 22-file SHA-256 + byte-length manifest for `docs/archive/` |
 | Domain-organized tests (no fragmented chronicle suites) | `test/repo-hygiene-ratchet.test.mjs` (Rule 4) | `CHRONICLE_TEST_ALLOWLIST` empty (`0` allowlisted files) recursively across `test/` (forbids `issue-*`, `batch-*`, `stage*`, `r59-*`) |
 | Single-source core utilities & email PII redaction regexes | `test/repo-hygiene-ratchet.test.mjs` (Rule 5) | `0` duplicate utility declarations outside `src/utils/` (plus `assertNonemptyString` in `src/contracts.mjs`) and `0` duplicate email regexes outside `src/contracts.mjs` |
-| Review round limit, owner decision after review, prompting modes and code readability | Owner and reviewer at the approval gate | Follow the review protocol in `AGENTS.md` and the prompts below. |
+| Review round limit, owner decision after review, prompting modes and code readability | Owner and reviewer at the approval gate | Follow the [formal engineering review](#formal-engineering-review) and the project prompts above. |
 | Single-card adjudication across single-product, daily-batch, interrupted/resumed selection-agent-loop and report export | `test/card-adjudication.test.mjs` (Rule 7 replacement) | Compare receipt-backed eligibility, total and core-85 scores, margin interval and target leaf. Dedicated script placement checks still restrict tracked scripts to standard directories. |
 | Zero stale `src/`, `test/`, `scripts/` file references in active docs | `test/repo-hygiene-ratchet.test.mjs` (Rule 8) | Scans root `.md` + `docs/**/*.md` (excluding `docs/archive/**`) without false-positiving on historical/planned `docs/` names |
 | Complete Simplified Chinese translation coverage for screening condition states | `test/repo-hygiene-ratchet.test.mjs` (Rule 9) | Verifies `src/report.mjs` `STATES` covers every screening condition `status` emitted by `src/scoring.mjs` |
@@ -247,15 +232,11 @@ Prevent defect classes structurally rather than accumulating prose reminders (th
 - **Pin redacted real-model contract fixtures:** Maintain 2–3 redacted real-model response fixtures (e.g., `gpt-6.1-terra` / `gpt-6-luna`) per structured LLM task in offline contract tests so parsers stay verified against actual model output shapes rather than synthetic happy-path mocks.
 
 ### 3. Structured Debugging & Anti-Omission Discipline
-Prefer the project's offline `node --test` setup. Extra isolation should preserve the behavior under test (`--permission` can block `fsync` on receipt writes). When several checks fail the same way, look for a shared cause first.
 
-- **Matt `diagnosing-bugs` Red Reproducer First:** Before editing code to fix any bug, write and execute a minimal deterministic failing reproducer (`node --test` or exact CLI command) that reliably turns red; fix the root cause, verify green, and retain the regression test.
-- **Poteto 2-Strike Attack-the-Premise:** If 2 consecutive fix attempts under the same hypothesis fail to resolve a defect, STOP stacking patches immediately and test the underlying premise directly against raw inputs, logs, and actual caller wiring.
-- **4 Anti-Omission Rules:**
-  1. **Codify settled rules immediately:** Record every owner-confirmed rule into [SPEC.md](SPEC.md), `src/business-thresholds.mjs`, or explicit code switches immediately — never leave active rules only in chat history.
-  2. **End-to-end "plug-into-socket" verification:** Trace and verify changes all the way from the real CLI/store entrypoint through economics/scoring to the rendered HTML/JSON artifact; never stop at isolated helper checks while leaving callers unwired.
-  3. **2–3 adversarial self-tests before handoff:** Before concluding any non-trivial task, actively probe 2–3 plausible edge/failure cases (empty/missing fields, threshold boundaries, stale state, privacy boundaries) against the real execution path.
-  4. **Single-source derived state:** Derive counts, badges, totals, and summaries from one canonical source of truth instead of maintaining parallel manually synchronized fields or duplicate calculators.
+- **Diagnosis.** Start with the observed failure. When several checks fail the same way, look for a shared cause first. Use a focused failing example when feasible unless a trace, artifact or visible defect already isolates the cause. Keep uncertainty explicit and preserve the core TDD requirements below.
+- **Decision changes.** Check the affected rule, its callers and any derived outputs. Update the owning record when authorized. For new thresholds, obtain the owner's decision and record its provenance in `src/business-thresholds.mjs`.
+- **Verification.** Follow the changed path to its observable result, such as a CLI calculation, persisted state or a rendered card. Choose checks by impact and uncertainty, covering realistic failures and nearby behavior to preserve. Prefer the project's offline `node --test` setup. Extra isolation should preserve the behavior under test (`--permission` can block `fsync` on receipt writes). Respect limits on paid requests, private data and store access. Report any unverified live step.
+- **Derived state.** Derive counts, badges, totals and summaries from the same source. Reuse the canonical calculator.
 
 ### 4. Anti-Bloat Maintenance, Ratchet Integrity & Operational Hygiene
 
@@ -263,7 +244,6 @@ Prefer the project's offline `node --test` setup. Extra isolation should preserv
   - Orchestration calls the canonical fee, margin, price-band, ingest and scoring modules. Remove parallel calculations, field mapping and scenario-rebuilding glue as touched. Reuse the canonical calculator and assembler.
   - **Replace, don't layer.** Apply the Deep-Module Deletion Test. Remove superseded branches, forwarding wrappers and obsolete shallow tests in the same PR. Report what was removed and what was added, with deleted, added and net line counts.
 - **Anti-relaxation / anti-cheating rule (`cookout` ADR 0109 / ADR 0021):** Never tamper with audit conclusions or SQLite ledgers; and never raise a ratchet ceiling, weaken a guard or assertion, skip a failing test, or introduce third-party npm dependencies (preserving zero-dependency Node.js 24 ESM) without an explicit `Merge Danger` declaration and explicit owner approval.
-- **Environment-upgrading `retro`:** Every stage `retro` MUST land `>= 1` concrete structural, guard, ratchet, or template upgrade eliminating an observed defect class — or explicitly sign off `"0 recurring defect classes"` with verification evidence. Do not reduce `retro` to a routine `STATE.md` entry.
 - **Dated + commit-SHA anchors in [STATE.md](STATE.md):** Record milestones using dates plus commit SHAs / Git tags rather than brittle prose architecture snapshots or volatile manual test-count totals that rot across PRs.
 - **Cost-of-error Plan-vs-Prototype split:** Use Matt's living [SPEC.md](SPEC.md) + `src/business-thresholds.mjs` + vertical slices for hard-to-reverse domains (money, fees, freight, margin, scoring, compliance, spending limits); use Poteto's throwaway prototype-first loop for low-cost reversible surfaces (Chinese HTML UI redesigns, unfamiliar external APIs) before freezing specs.
 - **Pragmatic TDD & comment hygiene:** Apply strict Red->Green TDD on deterministic core seams (economics, scoring, state machines, queue/recovery); rely on redacted real-model fixtures and real rendered-artifact checks for LLM parsing, browser flows, and HTML output (rejecting brittle mock-heavy tests). Purge workaround/excuse comments by fixing root causes while retaining concise policy/year provenance comments (e.g., 2027 FBA rules and confirmed threshold sources).

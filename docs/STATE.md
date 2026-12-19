@@ -1,10 +1,12 @@
 # Project state
 
-Updated: 2026-12-17. Single maintained task and recovery record. Active business rules and permanent Non-Goals live in [SPEC.md](SPEC.md) and [docs/adr/](adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md); module boundaries live in [ARCHITECTURE.md](ARCHITECTURE.md); day-to-day commands live in [RUNBOOK.md](RUNBOOK.md); causal background lives in [CONTEXT-ROUTER.md](CONTEXT-ROUTER.md). Pre-compaction snapshots (`.local/state/STATE-before-v2-upgrade-20261203.md`, `.local/state/STATE-before-r57-closure-20261118.md`, `.local/state/STATE-before-agent-handoff-20261117.md`, `.local/state/STATE-before-resumed-flow-20261116.md`) stay in git-ignored `.local/state/`.
+Updated: 2026-12-19. Single maintained task and recovery record. Active business rules and permanent Non-Goals live in [SPEC.md](SPEC.md) and [docs/adr/](adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md); module boundaries live in [ARCHITECTURE.md](ARCHITECTURE.md); day-to-day commands live in [RUNBOOK.md](RUNBOOK.md); causal background lives in [CONTEXT-ROUTER.md](CONTEXT-ROUTER.md). Pre-compaction snapshots (`.local/state/STATE-before-v2-upgrade-20261203.md`, `.local/state/STATE-before-r57-closure-20261118.md`, `.local/state/STATE-before-agent-handoff-20261117.md`, `.local/state/STATE-before-resumed-flow-20261116.md`) stay in git-ignored `.local/state/`.
 
 > **Private state & live SQLite recovery:** Live candidate queue, in-flight cards, and spend status live in `.local/state/selection.sqlite` (inspect instantly via `node src/phase2-cli.mjs status --db .local/state/selection.sqlite`); concise standing habits and active card notes live in `.local/state/OWNER-OPERATING-NOTES.md` and `.local/state/CANDIDATE-PROGRESS.md`.
 
 ## Current assignment and status
+
+**19 December, instructions only.** [Interviews](DEVELOPMENT.md#interviews-and-delivery) use the active client’s available skills. [Browser preflight](RUNBOOK.md) requires a compatible host and guard. Existing review decisions and holds remain in force.
 
 **17 December 2026 (UTC+8). Round 3 local review.** Stages 2–4 passed offline checks on the local snapshot `ee3c3364dc2b`. The one authorized read-only review ran from 14:32 to 14:48. Do not repeat it. The local evidence is in `STATUS.json` and `result.md` under `.local/tmp/r3-20261217/implementation/review/`.
 
