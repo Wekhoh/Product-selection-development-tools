@@ -77,7 +77,7 @@ For the same read-only view sent to Terra, run `node src/phase2-cli.mjs status -
 `status` and `resume` report three distinct stages so early sourcing is never mistaken for final delivery:
 - **`sourcing_passed` (`1688 稳过`)**: Single-factory complete-kit bare-goods margin clears `>= 30%` across the full verified price band and passes read-only SP-API calibration.
 - **`step5_prequalified` (`Step 5 预入围`)**: Passed review/return mining, rights pre-screen, full-view/PDF `USD` design-patent visual comparison, 85-point objective core scoring, and generated the 5-bullet Chinese `"1688 问厂"` checklist.
-- **`gate4_delivered` (`Gate-4 实过交付`)**: Passed per-card `GPT-6.2 Astra` (`service_tier="default"`, `max` reasoning) Gate-4 audit under the 5-material-defect rule and is ready for atomic HTML/JSON publication.
+- **`gate4_delivered` (`Gate-4 实过交付`)**: Passed per-card `GPT-6.3 Astra` (`service_tier="default"`, `max` reasoning) Gate-4 audit under the 5-material-defect rule and is ready for atomic HTML/JSON publication.
 
 ---
 

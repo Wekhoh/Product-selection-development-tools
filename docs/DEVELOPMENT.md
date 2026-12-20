@@ -26,7 +26,7 @@ Create an interface contract, design brief, architecture decision or acceptance 
 
 ## Collaboration and document progression
 
-The owner supplies needs, priorities and judgments of usefulness. Investigate facts independently. Explain consequential choices with a concrete example and a recommendation. Use [Interviews and delivery](#interviews-and-delivery) for unresolved requirements.
+The owner supplies needs, experience, priorities and final judgments of usefulness. Investigate facts independently, point out missing cases and challenge assumptions with concrete consequences. When a consequential design choice is unclear, explain the alternatives and recommend one. Ask one material question at a time. Make routine engineering choices within scope.
 
 When documentation is authorized, record conclusions, rationale, limitations, corrections and open decisions in their owning files. Keep original conversation evidence private. The document chain is: requirements and decisions -> one first-release specification -> executable work -> acceptance evidence. Each later stage must point back to the decision or requirement it implements. Preserve existing identifiers such as Q31 and V1-01; add an identifier only when it enables a concrete reference or verification need.
 
@@ -36,9 +36,11 @@ Keep the reviewed Q1–Q32 decisions, later corrections, withdrawals and open qu
 
 STATE owns the current plan, task status, dependencies, blockers, validation evidence and exact next step. When implementation can be broken into complete end-to-end tasks, add the necessary detail and links there; introduce issue records only for concrete tasks, without a second independently maintained TODO/PLAN/status board. Domain modeling uses GLOSSARY and the existing decision record. A separate ADR is appropriate for a real consequential architectural tradeoff, not every term or routine choice.
 
-When resuming after context loss or a handoff, follow [AGENTS.md](../AGENTS.md) to determine what to read. Inspect the current checkout and verify the next step against the relevant sections of the requirements, decisions, and specifications. Preserve settled and withdrawn decisions; ask again only for a new conflict or a genuine remaining choice. At a milestone, update authorized records with actual acceptance evidence. This is a recovery procedure, not a claim that file presence guarantees automatic context loading.
+When resuming, use [project startup](../AGENTS.md) and the [current assignment](STATE.md#current-assignment-and-status). Check the working tree and the evidence for consequential decisions. If a summary conflicts with the owner's words, recover the relevant wording, conditions and what it replaced. Carry forward still-valid decisions. Ask only when a material choice remains.
 
-During execution, use those same governing sections before each consequential stage, not only at handoff. At a milestone, record in chat or the authorized handoff the adopted decision, what the run actually did, any deviation and its reason, and the evidence needed to close the gap. Surface consequential counterevidence and overlooked alternatives proactively; distinguish a proposed improvement from an adopted rule. Do not silently replace a settled business rule or create a second checklist that drifts from the owning records. Routine conforming tool calls need no repetitive documentation entry.
+Before a consequential stage, check its governing requirements. At milestones, report what actually ran, any deviation and the evidence still needed. Surface material counterevidence and alternatives without reopening settled decisions by default.
+
+When the owner corrects a requirement, check where the previous interpretation influenced the specification, callers and reported result. At the next authorized update, record the correction at its source and link the evidence from STATE. Distinguish a decision from a proposal and implementation from verified behavior. Keep a discrepancy open until reconciled. For chat-only work, give this update in chat.
 
 Publish sanitized methods, design and development records to this repository through reviewable changes under the owner's publication instruction. Preserve a visible distinction between local edits, committed changes, remote publication and accepted implementation. Keep business evidence, raw conversations and secrets local under the existing boundary. A document can be published as a draft while its unresolved decisions remain explicit; publication is not production readiness.
 
@@ -115,27 +117,26 @@ Use the applicable rows only. Follow the project's testing, independent review a
 
 Keep instructions scoped and avoid duplicated authority. Guide the owner only through genuinely human-only setup steps. Check current platform capabilities against official documentation. Verify usability and visual acceptance with the applicable design workflow. Keep code adoption, offline operation, native integration, real-card usefulness and observed business results distinct.
 
-The initial discovery-to-card slice from the archived [first release](archive/design/FIRST-RELEASE.draft.md), now governed by [SPEC.md](SPEC.md), is implemented and undergoing real-data trials. Earlier clarification checkpoints do not block it. Broader interaction and deployment remain open. Follow the [current status](STATE.md) for active pauses.
+The initial discovery-to-card slice from the archived [first release](archive/design/FIRST-RELEASE.draft.md), now governed by [SPEC.md](SPEC.md), is implemented and undergoing real-data trials. Earlier clarification checkpoints do not block it. Broader interaction and deployment remain open. Follow the [current status](STATE.md#current-assignment-and-status) for active pauses.
 
-## `GPT-6.3 Astra` (`Codex CLI`) collaboration, 3-mode prompting standard, coding style `(a)–(d)` & Zero-Edit Owner Approval Gate
+## Project collaboration
 
-Codex leads integration, approved browser and connector work, verification and delivery. Follow [the browser preflight](RUNBOOK.md) for 1688. Gemini can help when authorized. Use a fresh, independent, read-only Codex CLI session for formal review.
+Codex leads integration, approved browser and connector work, verification and delivery. Follow [the browser preflight](RUNBOOK.md) for 1688. Gemini can help with exploration when authorized. Use a separate fresh Codex CLI session for the formal review below. Share the goal, relevant corrections, permitted actions and acceptance criteria. Leave implementation choices and independent conclusions open.
 
-- **Runtime defaults & subagent permission:** Every `codex exec` call runs `-m gpt-6.3-astra -c model_reasoning_effort="max" -c service_tier="default" -c web_search="live"` (normal/default speed per owner override, stripping `OPENAI_*` and `CODEX_API_KEY` for `$0` API spend). `max` sets reasoning effort. Delegate independent work when useful and permitted by both the active mode and the task instructions. Limit parallelism to available CPU and memory. Before exit, stop background processes you started and follow the cleanup rules in [AGENTS.md](../AGENTS.md).
-- **Authority priority hierarchy (resolving doc/test conflicts):**
-  1. **Immutable safety & business-math red lines:** [SPEC.md](SPEC.md) 4 hard kill lines, 2027 FBA/Kaiqi schedules (`src/rates/`), 21-item `r59` scoring, `src/business-thresholds.mjs` cutoffs, `$200/month` realized spend ceiling + `max_retries = 0` + PII/secret redaction, and zero unapproved store/ad writes or 1688 messages.
-  2. **`主人`'s current explicit instruction:** Supersedes prior internal module boundaries, compatibility wrappers, and obsolete over-defensive mock tests when `主人` authorizes refactoring or slimming.
-  3. **Prior engineering conventions & legacy test scaffolding.**
+- **Project route.** Use the local subscription with `-m gpt-6.3-astra -c model_reasoning_effort="max" -c service_tier="default" -c web_search="live"`. Remove `OPENAI_*` and `CODEX_API_KEY` from the child environment. Keep Astra off paid HTTP routes. Respect offline and spending limits. A subscription setting alone cannot guarantee no additional charges. If a required route is unavailable, surface the gap. See [API migration](API-MIGRATION.md) for billing and receipt checks.
+- **Coordination.** Use the appropriate mode below. The shared Gemini–Codex bridge can carry context within the task's authority. A project review still requires the specified fresh CLI session. Delegate independent parts only when permitted, with disjoint writes and concurrency sized to available resources. Follow [project scope and cleanup](../AGENTS.md).
+- **Priority.** Apply the [project authority order](../AGENTS.md) when older conventions, tests or instructions conflict with an owner decision.
 - **Project coding rules `(a)–(d)` & self-contained output:**
   - `(a)` Reuse canonical repository logic and preserve caller-relied behavior outside the authorized change scope;
   - `(b)` Skip redundant tests unless locking a real missed regression or public contract seam;
   - `(c)` **Readable code over `code-golfing`:** never shorten variable names, cram nested ternaries onto one line, or trade clarity for fewer lines — code reduction comes strictly from retiring duplicate subsystems, shallow wrappers, and non-existent single-person threat theater;
   - `(d)` Avoid unnecessary shallow wrapper/helper indirection;
   - Write **self-contained final outputs** (lead with conclusions and concrete impact, keep related details together, and strip internal reasoning or subagent shorthand).
-- **Formal engineering review.** A review of a specific implementation against requirements and standards counts even if called a discussion. Routine self-checks and design exploration neither consume nor replace this review. Every formal GPT review is **strictly capped at 1 round max** (mandatory on non-exempt changes touching private-data/PII redaction, OpenAI spending/budget ledgers, request recovery, or core economics/scoring/gates; pure docs/hygiene-only PRs and owner-approved slimming PRs are exempt and covered by offline `node --test` + verification). **`0` genuine issues is a valid passing result.**
-- **Three standard `GPT-6.3 Astra` prompt templates (SSOT):**
+- **Review trigger.** Apply [formal engineering review](#formal-engineering-review) to the relevant change. Choose the mode by the work requested.
 
-  1. **Execution Mode (`执行写码 / 拔病根重构` — `-m gpt-6.3-astra -c model_reasoning_effort="max" -c service_tier="default"`):**
+### Task modes
+
+  1. **Execution Mode (执行写码 / 拔病根重构)**
      ```text
      【本次任务与主人授权】
      <直接说明要达成的业务/架构目标；若主人已授权清理旧兼容壳、重复入口或过度防御旧测试，在此第一行明确声明其优先级高于旧测试>
@@ -145,13 +146,13 @@ Codex leads integration, approved browser and connector work, verification and d
      2. 编码准则 `(a)–(d)`：优先复用并收拢仓内唯一入口；保持代码清晰易读，严禁靠压缩单行表达式（code-golfing）或增加浅层包装层凑简洁；仅针对真实回归边界补齐先红后绿测试。
 
      【推进授权】
-     在任务范围内自行做合理、可逆的工程决策并写明假设（互不干扰的独立切片在当前模式与任务允许时可按需委派，注意控制本机测试并发），一路推进直到调用方迁移与 `node --test` 验证全绿闭环；收尾前关停自启后台进程、清理临时文件，并输出一份脱去内部推理黑话、完全自包含的中文简报。
+     在授权范围内自行决定可逆的实现细节，说明关键假设。仅在允许时并行处理互不干扰的切片，控制本机测试并发。完成受影响的调用方迁移，运行适用的 `node --test` 检查，说明结果和未验证项。只关停本次启动且无需保留的进程，按项目清理规则处理临时文件。用中文写清结论和实际影响，让主人无需翻阅过程就能理解。
      ```
 
   2. **Review Mode (`独立审查 · 1 轮封顶` — fresh-context read-only `codex exec`):**
      ```text
      【审查背景与一手材料】
-     本仓库是单人本地运行的美亚 FBA 选品工具。请结合 `docs/SPEC.md`、`src/business-thresholds.mjs` 与以下一手材料（`<diff / 改动文件 / 真实产物路径>`），对本次改动做唯一 1 轮 Standards + Spec 独立审查（授权范围内可按需委派独立核查）。
+     本仓库是单人本地运行的美亚 FBA 选品工具。请结合 `docs/SPEC.md`、`src/business-thresholds.mjs` 与以下一手材料（`<diff / 改动文件 / 真实产物路径>`），对本次改动做唯一 1 轮 Standards + Spec 独立审查（仅在允许时按需并行核查，合并成一轮）。
 
      【验收关注点】
      比较可能的原因，只报告能用代码、原始证据或最小复现证实的实际缺陷。按本次范围检查选品（误杀达标品、漏放禁售或侵权品）、费用与毛利、评分与未经确认的阈值、真实接口载荷、支出和账本、请求恢复、隐私与密钥。即使选品结论正确，恢复时重复发送付费请求也属于真问题。排除与单人本机使用无关的假想风险。确无问题可报零项，缺少证据的部分单列。
@@ -161,24 +162,36 @@ Codex leads integration, approved browser and connector work, verification and d
      2. 用中文写明每个问题的文件和行号、触发条件、复现方法或原始依据、实际影响和根因。由主人决定哪些要改。
      ```
 
-  3. **Brainstorming & Architecture Mode (`头脑风暴 / 架构重审` — `-c model_reasoning_effort="max"`):**
+  3. **Brainstorming & Architecture Mode (头脑风暴 / 架构重审)**
      ```text
      【探索课题】
      <原汁原味附上主人的开放性设想与目标>
 
      【思考空间与区分边界】
-     请跳出仓库过往的渐进修补惯性，从第一性原理重新审视方案（授权范围内可按需委派独立实测）：
+     从目标和真实约束出发，独立比较方案。可以质疑既有设计，提出替代做法。只做分析和已获授权的验证，改删建议留给主人决定。
      - 不可动真约束：单机本地 SQLite + 零第三方 npm 依赖、代码算死账与大模型做语义/视觉判断分工、以及 `docs/SPEC.md` 核心商业逻辑。
-     - 可推翻历史包袱：现有模块切分、历史遗留编排层、过度防御壳、以及旧测试对内部实现细节的耦合均可重构或退役。
+     - 可重新评估的部分包括模块切分、历史编排层、多余的兼容层和耦合内部实现的旧测试。
 
      【交付标准】
      对关键方向对比至少两种竞争性方案，用实测数据（真实耗时、行数构成、依赖调用链）说话，诚实区分“哪些可直接达成、哪些受外部物理墙限制及真实上限”，给出分步落地蓝图。最终报告须重点前置、完全自包含、直白易懂。
      ```
 
-- <a name="formal-engineering-review"></a>**Zero-Edit Owner Two-Bucket Approval Gate.** Once a formal GPT review returns, pause all code edits, including routine fixes. Report the groups below to 主人 in plain Chinese. At handoff, update the [current summary](STATE.md#current-assignment-and-status) with the result, evidence location and pending decision when documentation edits are authorized. Wait for explicit approval of fixes. Continue independent work that respects the pause.
+### Formal engineering review
+
+Apply the [project CLI settings](#project-collaboration). Use one fresh, independent, read-only `codex exec --ephemeral` review for non-exempt changes to privacy or PII redaction, spending or budget ledgers, request recovery, core economics, scoring or gates. Pure documentation or hygiene changes and owner-approved slimming PRs are exempt. They still need applicable offline `node --test` checks and verification.
+
+A GPT review of a specific implementation against standards and requirements counts even if called a discussion. Freeze the actual scope, including requested uncommitted work. Cover standards and requirements together in one round at most. Check the reviewed revision and evidence before relying on an earlier review. If a required review no longer covers a material change, bring that gap to 主人 before another round. Zero genuine defects is a valid result.
+
+Clarification, design exploration, implementation help, routine self-checks and Gate-4 product-card audits serve different purposes. They neither consume nor substitute for a required engineering review.
+
+**Zero-Edit Owner Two-Bucket Approval Gate.** Once a formal GPT review returns, pause all code edits, including routine fixes. Report the groups below to 主人 in plain Chinese. At handoff, update the [current summary](STATE.md#current-assignment-and-status) with the result, evidence location and pending decision when documentation edits are authorized. Wait for explicit approval of fixes. Continue independent work that respects the pause.
+
   1. **`桶 A` — confirmed defects.** Explain the trigger, exposure and impact. Include incorrect spending, ledger or recovery behavior even when the product verdict is unchanged. Recommend a fix or, for minor pre-existing issues, explain why a fix can wait.
   2. **`桶 B` — unnecessary defenses.** Explain why the proposed safeguard adds no practical protection in this single-user workflow. Examples include redundant checks and multi-tenant controls. Add no defensive code without explicit owner direction.
-- **Architectural slimming without `code-golfing`:** Retire verified over-defensive bloat, duplicate calculators, and shallow pass-through layers cleanly when touched or authorized by `主人` (verifying callers and keeping core business behavior and `node --test` 100% green), never compressing readable code into unreadable one-liners.
+
+### Implementation and presentation
+
+- **Readability.** When removal is within scope, migrate callers before retiring superseded code or tests. Preserve required behavior and complete the applicable `node --test` checks. Judge the result by clarity, behavior and maintenance cost.
 - **Curatorial Studio (`01 视觉策展室`) UI invariants & local preview:** Future HTML report or workbench updates must preserve the anti-AI-slop editorial aesthetic (`0` Impeccable warnings), unboxed typographic navigation (zero pill-box tag clutter), and high-contrast CJK ink legibility (`--ink-2: #1c1d22`, `--muted: #383a42`, `>= 11:1` contrast, body weight `>= 460`). Never hand the owner a bare local `.html` file path to click in chat; always serve and link a rendered `http://127.0.0.1:<port>/...` local preview URL.
 
 ## Long-term maintainability, test pragmatism & periodic signal-vs-noise hygiene
@@ -218,7 +231,7 @@ Show that new guards and regression tests catch the original failure before rely
 | Frozen historical archive immutability | `test/repo-hygiene-ratchet.test.mjs` (Rule 3) | Exact 22-file SHA-256 + byte-length manifest for `docs/archive/` |
 | Domain-organized tests (no fragmented chronicle suites) | `test/repo-hygiene-ratchet.test.mjs` (Rule 4) | `CHRONICLE_TEST_ALLOWLIST` empty (`0` allowlisted files) recursively across `test/` (forbids `issue-*`, `batch-*`, `stage*`, `r59-*`) |
 | Single-source core utilities & email PII redaction regexes | `test/repo-hygiene-ratchet.test.mjs` (Rule 5) | `0` duplicate utility declarations outside `src/utils/` (plus `assertNonemptyString` in `src/contracts.mjs`) and `0` duplicate email regexes outside `src/contracts.mjs` |
-| Review round limit, owner decision after review, prompting modes and code readability | Owner and reviewer at the approval gate | Follow the [formal engineering review](#formal-engineering-review) and the project prompts above. |
+| Review round limit, owner decision after review, prompting modes and code readability | Owner and reviewer at the approval gate | Use [task modes](#task-modes) and the [formal review protocol](#formal-engineering-review). |
 | Single-card adjudication across single-product, daily-batch, interrupted/resumed selection-agent-loop and report export | `test/card-adjudication.test.mjs` (Rule 7 replacement) | Compare receipt-backed eligibility, total and core-85 scores, margin interval and target leaf. Dedicated script placement checks still restrict tracked scripts to standard directories. |
 | Zero stale `src/`, `test/`, `scripts/` file references in active docs | `test/repo-hygiene-ratchet.test.mjs` (Rule 8) | Scans root `.md` + `docs/**/*.md` (excluding `docs/archive/**`) without false-positiving on historical/planned `docs/` names |
 | Complete Simplified Chinese translation coverage for screening condition states | `test/repo-hygiene-ratchet.test.mjs` (Rule 9) | Verifies `src/report.mjs` `STATES` covers every screening condition `status` emitted by `src/scoring.mjs` |
@@ -241,16 +254,16 @@ Show that new guards and regression tests catch the original failure before rely
 ### 4. Anti-Bloat Maintenance, Ratchet Integrity & Operational Hygiene
 
 - **Behavioural gates at maintained module boundaries.** Four entry points must yield the same decision from the same raw observations. The former twelve per-file line limits are retired. Keep independent debt, archive, script-placement and documentation checks.
-  - Orchestration calls the canonical fee, margin, price-band, ingest and scoring modules. Remove parallel calculations, field mapping and scenario-rebuilding glue as touched. Reuse the canonical calculator and assembler.
-  - **Replace, don't layer.** Apply the Deep-Module Deletion Test. Remove superseded branches, forwarding wrappers and obsolete shallow tests in the same PR. Report what was removed and what was added, with deleted, added and net line counts.
+  - Orchestration calls the canonical fee, margin, price-band, ingest and scoring modules. Consolidate duplicate calculations, field mapping and scenario assembly when the change covers those paths and their callers. Reuse the canonical calculator and assembler.
+  - **Replacement.** When authorized, use the Deep-Module Deletion Test, migrate callers and retire obsolete paths together in the same PR. Explain what was removed, what was added and which behavior was preserved. Report deleted, added and net line counts for the refactor.
 - **Anti-relaxation / anti-cheating rule (`cookout` ADR 0109 / ADR 0021):** Never tamper with audit conclusions or SQLite ledgers; and never raise a ratchet ceiling, weaken a guard or assertion, skip a failing test, or introduce third-party npm dependencies (preserving zero-dependency Node.js 24 ESM) without an explicit `Merge Danger` declaration and explicit owner approval.
-- **Dated + commit-SHA anchors in [STATE.md](STATE.md):** Record milestones using dates plus commit SHAs / Git tags rather than brittle prose architecture snapshots or volatile manual test-count totals that rot across PRs.
+- **Milestones.** In [STATE](STATE.md), distinguish local changes from committed work. Use dates and available commit or tag references for settled milestones. Record verification and open findings at the relevant decision.
 - **Cost-of-error Plan-vs-Prototype split:** Use Matt's living [SPEC.md](SPEC.md) + `src/business-thresholds.mjs` + vertical slices for hard-to-reverse domains (money, fees, freight, margin, scoring, compliance, spending limits); use Poteto's throwaway prototype-first loop for low-cost reversible surfaces (Chinese HTML UI redesigns, unfamiliar external APIs) before freezing specs.
 - **Pragmatic TDD & comment hygiene:** Apply strict Red->Green TDD on deterministic core seams (economics, scoring, state machines, queue/recovery); rely on redacted real-model fixtures and real rendered-artifact checks for LLM parsing, browser flows, and HTML output (rejecting brittle mock-heavy tests). Purge workaround/excuse comments by fixing root causes while retaining concise policy/year provenance comments (e.g., 2027 FBA rules and confirmed threshold sources).
-- **Smart-Zone stage continuity:** Prefer continuing within the active session (`Continue`) while inside the context Smart Zone (~`<125k–150k` tokens) to keep firsthand evidence intact. Use `/handoff` only when moving between tools or sessions. Keep focused refactors in the current session by default. Always start a fresh context for independent reviews and closeout audits.
+- **Continuity.** Continue focused work while the relevant evidence is clear. At a handoff or after compaction, use the [startup instructions](../AGENTS.md). Preserve the latest corrections and unresolved choices. Start independent reviews and closeout audits with fresh context.
 - **2026-11 Superseded Anti-Patterns (Skip List):**
   - Heavy upfront multi-stage Markdown planning walls (`write-a-prd`, speculative architecture specs) and `/init` directory-tree dumps pasted into `AGENTS.md`.
   - Unattended autonomous agent factories or custom shell orchestrators (`noodle`, `/ralph-loop`, `sandcastle`, `software-factory`, Slack bots) — mismatched to a single-person seller operating under a `$200/month` cap with manual sample sign-off.
-  - Multi-vendor paid adversarial review panels (`/arena` or parallel paid multi-model critique loops) and unverified style-only nitpick reviews — replaced by our 1-round `$0` local `Codex CLI` (`gpt-6.3-astra`) empirical review + Zero-Edit Owner Two-Bucket Approval Gate.
+  - Paid multi-model review panels and repeated style-only reviews. Use [formal engineering review](#formal-engineering-review) for this repository.
   - Heavy formal verification / UI fuzzing stacks (TLA+, Lean, Bombadil) and third-party npm lint/TypeScript toolchains (`dependency-cruiser`, ESLint) — replaced by zero-dependency Node.js 24 ESM `node:test` ratchets and `BigInt` seam tests.
   - Blanket dogmatic comment wiping (`comment-sicko` erasing legal/fee provenance) and brittle mock-everything unit tests.

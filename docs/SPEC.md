@@ -1,6 +1,6 @@
 # Active Business Specification & Workflow Blueprint (`Revision 59+`)
 
-Updated: 2026-12-10. This is the single active business and workflow specification for the US Amazon FBA product-selection engine. For the persistent waiting reservoir (`待查蓄水池`), 5-step anti-skip state machine, OpenAI task contracts, and report anti-omission rules see [SELECTION-AGENT-UPGRADE.md](SELECTION-AGENT-UPGRADE.md); for engineering workflow, `GPT-6.2 Astra` collaboration, and Automated Rule-to-Enforcer ratchets see [DEVELOPMENT.md](DEVELOPMENT.md); for historical decision chronology see [DECISIONS.md](archive/DECISIONS.md); for domain vocabulary see [GLOSSARY.md](../GLOSSARY.md); for irreversible architectural tradeoffs see [docs/adr/](adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md); for live task state and recovery see [STATE.md](STATE.md).
+Updated: 2026-12-10. This is the single active business and workflow specification for the US Amazon FBA product-selection engine. For the persistent waiting reservoir (`待查蓄水池`), 5-step anti-skip state machine, OpenAI task contracts, and report anti-omission rules see [SELECTION-AGENT-UPGRADE.md](SELECTION-AGENT-UPGRADE.md); for engineering workflow, [project collaboration](DEVELOPMENT.md#project-collaboration), and Automated Rule-to-Enforcer ratchets see [DEVELOPMENT.md](DEVELOPMENT.md); for historical decision chronology see [DECISIONS.md](archive/DECISIONS.md); for domain vocabulary see [GLOSSARY.md](../GLOSSARY.md); for irreversible architectural tradeoffs see [docs/adr/](adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md); for live task state and recovery see [STATE.md](STATE.md).
 
 ## 1. Outcome & Immutable Red Lines
 
@@ -144,4 +144,4 @@ An active US design grant eliminates a specification only when a complete offici
 
 ---
 
-> **Engineering workflow & task state:** Engineering collaboration, `GPT-6.2 Astra` 3-mode prompting (`Execution / Review / Brainstorming`), the 1-Round GPT Review Cap, and the Zero-Edit Owner Two-Bucket Approval Gate live canonically in **[DEVELOPMENT.md](DEVELOPMENT.md)**; active milestone state and settled delivery history live in **[STATE.md](STATE.md)**.
+> **Engineering workflow & task state:** Engineering collaboration, [task modes](DEVELOPMENT.md#task-modes) (`Execution / Review / Brainstorming`), the 1-Round GPT Review Cap, and the Zero-Edit Owner Two-Bucket Approval Gate live canonically in **[DEVELOPMENT.md](DEVELOPMENT.md)**; active milestone state and settled delivery history live in **[STATE.md](STATE.md)**.

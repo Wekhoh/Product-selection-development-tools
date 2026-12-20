@@ -4,6 +4,10 @@ An independent, open-source product-selection tool for personal use and optional
 
 **Current stage: Revision 59 (`r59`) sole active runtime, 3-layer 2027 FBA/economics engine (`src/rates/`, `src/fba-calculator.mjs`, `src/economics.mjs`), Curatorial Studio (`01 视觉策展室`) HTML report (`src/report.mjs`, `src/report-studio-css.mjs`), provider & Keepa adapters (`src/adapters/`), daily single-item/small-batch CLI entrypoints (`src/phase2-cli.mjs`), audited business-threshold registry (`src/business-thresholds.mjs`), and Scheme A `src/openai/` + subscription `Codex CLI` (`GPT-6.3 Astra`) integration complete.** The offline runner applies 21 mappings (8 groups, 100 points) to explicit local evidence, ranks all qualifying cards (`complete`, `seasonal_eligible`, and `sample_pending_qualifying`) on a unified 85-point objective core, and produces self-contained script-free Chinese decision cards. Historical `r50–r58` frozen replay is archived intact on Git tag `archive/r50-r58-frozen-replay-20261125` (and `docs/archive/design/reference-profile.r58.archived.json`). Importing modules or the profile never starts external requests.
 
+## Pick up work from any coding agent
+
+Read the [working agreement](AGENTS.md) and [current assignment](docs/STATE.md#current-assignment-and-status). Codex leads integration. An authorized collaborator can use the same Node 24 CLI without access to earlier chats. For existing batches, follow the [read-only preflight](docs/RUNBOOK.md#1-minute-0-0-preflight-checklist) before taking over. A status check grants no authority to resume.
+
 ## Run the offline examples
 
 Use Node.js 24 or newer; this repository has zero third-party npm dependencies and no embedded credentials.
