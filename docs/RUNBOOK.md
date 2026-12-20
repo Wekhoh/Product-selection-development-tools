@@ -4,14 +4,16 @@ Updated: 2026-12-03. Practical operator & coordinator runbook for running, inspe
 
 ## 1. Minute-0 `$0` Preflight Checklist
 
-Before starting or resuming a live selection batch, run the zero-cost preflight checks:
+For a status question, run only `status`. For a live start or resume, complete the preflight below.
+
+Use the full path to the task’s existing ledger. For the shared ledger, resolve `.local/state/selection.sqlite` from the main worktree shown by `git worktree list`. If the target is missing or unclear, report status as unknown. Never create or substitute a database for this check. Omit `--batch-id` only to inspect the most recently updated batch.
 
 ```powershell
-# 1. Inspect sub-second SQLite batch, reservoir, and monthly OpenAI/connector ledger status (< 80 lines)
-node src/phase2-cli.mjs status --db .local/state/selection.sqlite
+# Inspect batch, queue and spending
+node src/phase2-cli.mjs status --db "<absolute-ledger-path>" --batch-id "<batch-id>"
 
-# 2. Verify resumable in-flight cards and next required actions without dispatching network calls
-node src/phase2-cli.mjs resume --db .local/state/selection.sqlite
+# Inspect resumable work without dispatching requests
+node src/phase2-cli.mjs resume --db "<absolute-ledger-path>" --batch-id "<batch-id>"
 ```
 
 Verify four operational conditions before live browsing or paid tasks:
