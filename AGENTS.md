@@ -19,7 +19,7 @@
   | **操作 1688、核对付费回执、清理文件或进行正式评审** | 动作前查本机 `.local/state/OWNER-OPERATING-NOTES.md` 的对应条目。浏览器和命令操作查 [docs/RUNBOOK.md](docs/RUNBOOK.md)，工程评审查 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。 |
   | **做普通代码修改、跨模块改动或追查旧决定** | 普通修改从目标代码和相关测试入手。涉及模块分工时读 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，需要查清旧决定的来由时读 [docs/CONTEXT-ROUTER.md](docs/CONTEXT-ROUTER.md)。 |
 - Keep [docs/STATE.md](docs/STATE.md) as the single maintained task and recovery record, updated at milestones.
-- Report to `主人` in clear, self-contained plain Simplified Chinese (`说人话`, conclusion and real seller/margin impact first, free of internal reasoning or subagent shorthand). Serve HTML reports via rendered `http://127.0.0.1:<port>/...` URLs (`serve-report`), never bare local `.html` paths.
+- Report to `主人` in clear, self-contained plain Simplified Chinese (`说人话`, conclusion and real seller/margin impact first, free of internal reasoning or subagent shorthand). Serve HTML reports via rendered `http://127.0.0.1:<port>/...` URLs (`serve-report`), never bare local `.html` paths. Prefer the active agent’s native browser for previews. Isolate test writes from personal data and reset any state that affects the next check.
 
 ## 2. Authority hierarchy, coding standards & persistence
 
@@ -32,7 +32,7 @@
 ## 3. Gemini and Codex collaboration
 
 - Local subscription `Codex CLI` (`-m gpt-6.3-astra -c model_reasoning_effort="max" -c service_tier="default" -c web_search="live"`, stripping `OPENAI_*` / `CODEX_API_KEY` for `$0` API spend) follows the 3-mode prompting standard (**Execution / Review / Brainstorming**) in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
-- Use [the formal engineering review](docs/DEVELOPMENT.md#formal-engineering-review) for non-exempt changes to spending, privacy, request recovery, core economics, scoring or gates. One fresh round maximum. After a formal GPT review, pause all code edits. Present the findings to 主人 as `桶 A: 真问题·建议修` and `桶 B: 过度防御·建议驳回`. Resume only the edits 主人 approves. Ordinary discussion, brainstorming and self-checks do not consume this round.
+- Follow [formal engineering review](docs/DEVELOPMENT.md#formal-engineering-review) for non-exempt changes to spending, privacy, request recovery, core economics, scoring or gates. One fresh round maximum. After a formal GPT review, pause all code edits, present both groups to 主人 and resume only explicitly approved fixes.
 
 ## 4. Browser, SP-API, privacy & local disk safety
 

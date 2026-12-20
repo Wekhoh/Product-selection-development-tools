@@ -154,11 +154,11 @@ Codex leads integration, approved browser and connector work, verification and d
      本仓库是单人本地运行的美亚 FBA 选品工具。请结合 `docs/SPEC.md`、`src/business-thresholds.mjs` 与以下一手材料（`<diff / 改动文件 / 真实产物路径>`），对本次改动做唯一 1 轮 Standards + Spec 独立审查（授权范围内可按需委派独立核查）。
 
      【验收关注点】
-     顺着可疑线索深挖到底并与竞争性解释交叉印证，只报告经代码或最小输入实跑证实、会真实影响选品结果的缺陷（算错费用/毛利、误杀达标好品、漏放禁售/侵权、真实接口载荷报错、未确认业务阈值硬编码、或泄露密钥/买家隐私）。单人本机不存在的多租户 RBAC、进程内原型篡改、磁盘 symlink/hardlink 或重复平台 $200 硬上限的假想防御一律忽略；若核查确无真缺陷，直接给出“0 条真问题通过”。
+     比较可能的原因，只报告能用代码、原始证据或最小复现证实的实际缺陷。按本次范围检查选品（误杀达标品、漏放禁售或侵权品）、费用与毛利、评分与未经确认的阈值、真实接口载荷、支出和账本、请求恢复、隐私与密钥。即使选品结论正确，恢复时重复发送付费请求也属于真问题。排除与单人本机使用无关的假想风险。确无问题可报零项，缺少证据的部分单列。
 
      【只读边界与自包含输出】
-     1. 全程只读（严禁修改主工作区文件或 `.local/state/selection.sqlite` 账本，严禁任何店铺/广告写操作，走本地订阅 `$0` API 费，结束前清理临时探针文件）。
-     2. 最终报告须完全自包含（隐去内部推理简称，不预先替主人贴准驳标签）：每条真问题写清 `文件:行号`、`最小复现输入/命令`、以及 `对选品或算账的实际影响与根因位置`。
+     1. 全程只读。使用指定的本地订阅，不得产生额外费用，不得修改工作区或真实账本、重发业务请求、写入店铺或广告。
+     2. 用中文写明每个问题的文件和行号、触发条件、复现方法或原始依据、实际影响和根因。由主人决定哪些要改。
      ```
 
   3. **Brainstorming & Architecture Mode (`头脑风暴 / 架构重审` — `-c model_reasoning_effort="max"`):**
@@ -175,9 +175,9 @@ Codex leads integration, approved browser and connector work, verification and d
      对关键方向对比至少两种竞争性方案，用实测数据（真实耗时、行数构成、依赖调用链）说话，诚实区分“哪些可直接达成、哪些受外部物理墙限制及真实上限”，给出分步落地蓝图。最终报告须重点前置、完全自包含、直白易懂。
      ```
 
-- <a name="formal-engineering-review"></a>**Highest engineering discipline — Zero-Edit Owner Two-Bucket Approval Gate (no maintainer/agent bypass):** At handoff, update the [current summary](STATE.md#current-assignment-and-status) with the result, evidence location and pending decision when documentation edits are authorized. After a formal `GPT-6.3 Astra` engineering review returns, the primary agent MUST perform **strictly ZERO code edits (even for routine engineering findings — no maintainer or agent bypass)** until it presents a plain, concise Simplified Chinese two-bucket summary (`大白话`, avoiding programmer jargon) to `主人` and receives `主人`'s explicit approval on which items to edit:
-  1. **`桶 A: 真问题·建议修`** — genuinely miscalculates money/margin, falsely kills blue oceans, misses IP/counterfeit conflicts, crashes on real provider payload shapes, or leaks PII/secrets -> explain clearly what breaks for the seller; edit ONLY after `主人` approves.
-  2. **`桶 B: 过度防御·建议驳回`** — extreme hypothetical absent from a single-person local tool (in-process prototype tampering, symlink/hardlink attacks, multi-tenant RBAC, imaginary local attackers, nuclear local settlement locks duplicating platform `Auto-recharge OFF` + `$200` hard cap, heavy front-end attribution engines, or redundant tests) -> explain in plain Chinese why it does not apply to a single-person local workflow; add **zero** defensive lines unless `主人` explicitly directs otherwise.
+- <a name="formal-engineering-review"></a>**Zero-Edit Owner Two-Bucket Approval Gate.** Once a formal GPT review returns, pause all code edits, including routine fixes. Report the groups below to 主人 in plain Chinese. At handoff, update the [current summary](STATE.md#current-assignment-and-status) with the result, evidence location and pending decision when documentation edits are authorized. Wait for explicit approval of fixes. Continue independent work that respects the pause.
+  1. **`桶 A` — confirmed defects.** Explain the trigger, exposure and impact. Include incorrect spending, ledger or recovery behavior even when the product verdict is unchanged. Recommend a fix or, for minor pre-existing issues, explain why a fix can wait.
+  2. **`桶 B` — unnecessary defenses.** Explain why the proposed safeguard adds no practical protection in this single-user workflow. Examples include redundant checks and multi-tenant controls. Add no defensive code without explicit owner direction.
 - **Architectural slimming without `code-golfing`:** Retire verified over-defensive bloat, duplicate calculators, and shallow pass-through layers cleanly when touched or authorized by `主人` (verifying callers and keeping core business behavior and `node --test` 100% green), never compressing readable code into unreadable one-liners.
 - **Curatorial Studio (`01 视觉策展室`) UI invariants & local preview:** Future HTML report or workbench updates must preserve the anti-AI-slop editorial aesthetic (`0` Impeccable warnings), unboxed typographic navigation (zero pill-box tag clutter), and high-contrast CJK ink legibility (`--ink-2: #1c1d22`, `--muted: #383a42`, `>= 11:1` contrast, body weight `>= 460`). Never hand the owner a bare local `.html` file path to click in chat; always serve and link a rendered `http://127.0.0.1:<port>/...` local preview URL.
 
