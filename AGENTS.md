@@ -7,14 +7,14 @@
   1. **本文件 `AGENTS.md` 的项目规则。** 确认主人这次授权做什么，哪些动作需要等主人决定。
   2. **[docs/STATE.md](docs/STATE.md) 的开头和「当前任务与状态」摘要。** 看清上次做到哪、是否还有待批准事项、这次从哪接。接手某项未完工作时，再读那一项的进度明细。
 
-  **遇到对应任务再读。** 一项任务涉及多行，就合并阅读对应小节。两份 `.local` 笔记仅在本机存在且任务用得上时读取。
+  **Read by task.** Combine relevant sections. Consult local notes only as needed. If a note is missing in a linked worktree, check the same path in this repository’s main worktree (`git worktree list`). Read it in place. Missing notes grant no approval.
 
   | 这次要做什么 | 读什么 |
   |---|---|
   | **Requirements interviews and domain terminology** | [Project interview and delivery guidance](docs/DEVELOPMENT.md#interviews-and-delivery) |
   | **选产品、算利润、改评分或淘汰规则** | 先读 [docs/SPEC.md](docs/SPEC.md) 第 1 节的业务目标和红线，再读本次涉及的成本、采购、评分或取证条款。提出新选品方向或功能前，查第 2 节「已否决事项」。 |
   | **开始或恢复一批选品、改选品流程、改报告交付要求** | 读 [docs/SELECTION-AGENT-UPGRADE.md](docs/SELECTION-AGENT-UPGRADE.md) 中对应的步骤。跑批时看哪些产品算交付、哪些要待核、何时暂停。恢复批次按执行规范的 [`Running and resuming a selection batch`](docs/SELECTION-AGENT-UPGRADE.md#running-and-resuming-a-selection-batch) 小节操作。跨日沿用旧卡，或压缩后复核这段续跑代码时，先核对[美亚售价和 1688 报价是否在本批实查时段内](docs/SELECTION-AGENT-UPGRADE.md#batch-observation-window)、[原审核是否对应当前规格版本](docs/SELECTION-AGENT-UPGRADE.md#review-spec-version)（连读下一行，核对重放只计一次）和[报告核验后才记展示](docs/adr/0005-waiting-reservoir-and-five-step-anti-skip-gates.md#verified-delivery-record)。这四行有疑点时，再展开对应小节。改报告看第 5 节的交付要求。 |
-  | **查现在还有多少候选、哪款正在做、用了多少预算** | 从项目根目录运行只读命令 `node src/phase2-cli.mjs status --db .local/state/selection.sqlite`，以数据库里的当前状态为准。 |
+  | **查现在还有多少候选、哪款正在做、用了多少预算** | Use the [read-only status check](docs/RUNBOOK.md#1-minute-0-0-preflight-checklist) for the requested batch and ledger. |
   | **查以前某款为什么入选、待核或淘汰** | 按产品或批次查本机的 `.local/state/CANDIDATE-PROGRESS.md`。需要复核当时的判断时，沿笔记找到原始报价、截图或报告。 |
   | **操作 1688、核对付费回执、清理文件或进行正式评审** | 动作前查本机 `.local/state/OWNER-OPERATING-NOTES.md` 的对应条目。浏览器和命令操作查 [docs/RUNBOOK.md](docs/RUNBOOK.md)，工程评审查 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。 |
   | **做普通代码修改、跨模块改动或追查旧决定** | 普通修改从目标代码和相关测试入手。涉及模块分工时读 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，需要查清旧决定的来由时读 [docs/CONTEXT-ROUTER.md](docs/CONTEXT-ROUTER.md)。 |
