@@ -6,13 +6,13 @@ An independent, open-source product-selection tool for personal use and optional
 
 ## Pick up work from any coding agent
 
-Read the [working agreement](AGENTS.md) and [current assignment](docs/STATE.md#current-assignment-and-status). Codex leads integration. An authorized collaborator can use the same Node 24 CLI without access to earlier chats. For existing batches, follow the [read-only preflight](docs/RUNBOOK.md#1-minute-0-0-preflight-checklist) before taking over. A status check grants no authority to resume.
+Start new chats in the primary checkout (Scheme A). Read the [working agreement](AGENTS.md) and [current assignment](docs/STATE.md#current-assignment-and-status). Codex leads integration. An authorized collaborator can use the same Node 24 CLI without access to earlier chats. For existing batches, follow the [read-only preflight](docs/RUNBOOK.md#1-minute-0-0-preflight-checklist) before taking over. A status check grants no authority to resume.
+
+Public clones contain source, specifications and synthetic examples. Keep live batches, cards, supplier quotes, original evidence, credentials, SQLite ledgers and reports exclusively under git-ignored `.local/`. Reserve `data/` and `outputs/` for synthetic examples.
 
 ## Run the offline examples
 
-Use Node.js 24 or newer; this repository has zero third-party npm dependencies and no embedded credentials.
-
-For live contact-sheet rendering (`scripts/render_contact_sheet.py`), install `Python 3.11+` with `Pillow` (`python -m pip install Pillow`). Clean clones initialize local state via `node src/phase2-cli.mjs init --db .local/state/selection.sqlite` (store OpenAI credentials at `.local/secrets/openai-credentials.json`; pass `--offline` / `--dry-run` on `redteam-review` when running without a local `Codex` subscription).
+Use Node.js 24 or newer. These examples require no third-party npm dependencies or credentials. The OpenAI budget examples pass `--budget-db` explicitly so a local environment setting cannot redirect them to a live ledger.
 
 ```sh
 node --test
@@ -25,7 +25,7 @@ Serve and preview rendered HTML reports locally via `serve-report` (`http://127.
 node src/phase2-cli.mjs serve-report --dir outputs/example --port 4179
 ```
 
-These cards are explicitly synthetic. For live product selection, follow the [active specification](docs/SPEC.md), keep batches, databases, ledgers, and outputs in ignored local directories (`.local/`, `data/`, `outputs/`), and retain original evidence. Consult the [archived input contract](docs/archive/design/TRIAL-INPUT.md) or [archived decisions](docs/archive/DECISIONS.md) only when reviewing an earlier batch or tracing a past decision. A missing total stays unknown; supported points are not scaled to 100.
+These cards are synthetic. A missing total stays unknown and supported points are never scaled to 100. Consult the [archived input contract](docs/archive/design/TRIAL-INPUT.md) or [archived decisions](docs/archive/DECISIONS.md) only when reviewing an earlier batch or tracing a past decision.
 
 To include the reviewed source-word-to-form trail, add the optional discovery bundle:
 
@@ -39,7 +39,7 @@ To inspect the SQLite store, daily single-product / batch workflows, OpenAI budg
 node src/phase2-cli.mjs init --db outputs/example-phase2.sqlite
 node src/phase2-cli.mjs export-report --output outputs/example-report --db outputs/example-phase2.sqlite --batch fixtures/synthetic-batch.json --profile docs/design/reference-profile.r59.draft.json --discovery fixtures/synthetic-discovery.json
 node src/phase2-cli.mjs status --db outputs/example-phase2.sqlite
-node src/phase2-cli.mjs openai-status --db outputs/example-phase2.sqlite
+node src/phase2-cli.mjs openai-status --budget-db outputs/example-phase2.sqlite
 ```
 
 This offline example registers a synthetic lead, then reads the next forms from the same local store.
@@ -53,12 +53,14 @@ node src/phase2-cli.mjs daily-batch --db outputs/example-phase2.sqlite --from-st
 OpenAI budget reconciliation, offline Batch `.jsonl` construction, and Gate-4 red-team review CLI subcommands (paid OpenAI HTTP policy remains `enabled: false` by default; `redteam-review` runs strictly offline when `--dry-run` or `--offline` is supplied, and when run live uses local subscription-backed `codex exec` on `gpt-6.3-astra` at normal/default speed with `max` reasoning):
 
 ```sh
-node src/phase2-cli.mjs openai-reconcile --db outputs/example-phase2.sqlite --monthly-limit-cents 20000
+node src/phase2-cli.mjs openai-reconcile --budget-db outputs/example-phase2.sqlite --monthly-limit-cents 20000
 node src/phase2-cli.mjs openai-batch-build --task rights-prescreen --input outputs/rights-items.json --output outputs/rights-batch.jsonl
 node src/phase2-cli.mjs redteam-review --packet outputs/packet.json --output outputs/review.json --effort max --dry-run
 ```
 
 ## Daily operator entrypoints & 0→1 blueprint commands
+
+Follow the [active specification](docs/SPEC.md). For first-time setup of a new shared ledger, run `node src/phase2-cli.mjs init --db "<absolute-ledger-path>"` with the absolute path to `.local/state/selection.sqlite` in the primary checkout. Never initialize a replacement for a missing batch ledger. Store OpenAI credentials at `.local/secrets/openai-credentials.json`. Live contact-sheet rendering (`scripts/render_contact_sheet.py`) requires Python 3.11+ and Pillow (`python -m pip install Pillow`).
 
 For a fresh selection run from 0→1 to 10 decision cards, `node src/phase2-cli.mjs --help` lists all canonical operator commands (all live assembly, preflight, scoring, and redaction run inside tested `src/` entrypoints—never untracked ad-hoc scripts):
 
@@ -72,7 +74,7 @@ For a fresh selection run from 0→1 to 10 decision cards, `node src/phase2-cli.
 3. **Gate 2/3 deep mining, US design patent visual comparison & 1688 inquiry checklist:**
    - `openai-task` runs `--task review-judge`, `--task return-cause-diagnosis` (verbatim 1–3★ return/complaint quotes), `--task rights-prescreen` (resumable background web search), `--task patent-visual-compare` (side-by-side Simplified Chinese comparison of active `USD...` drawings fetched via `fetch-patent-drawings` against 1688 factory photos), and `--task factory-inquiry-1688` (copy-paste 5-bullet Chinese 1688 inquiry checklist, `auto_send_prohibited: true`).
 4. **Canonical batch assembly, Gate-4 independent review, 10-card queue & local preview:**
-   - `assemble-live-batch --db <sqlite> --spec <live-spec.json> --report-dir <dir>` replays local evidence into an empty or existing database. It records verified complete sets and exact CPC bounds, applies peer rulings, scores once, and binds each evaluation and its evidence to the same form. The CLI writes `result.json`, `index.html`, and their hashes in `receipt.json`. Use `--batch-out <batch.json>` to also export the bound input.
+   - `assemble-live-batch --db "<absolute-ledger-path>" --spec <live-spec.json> --report-dir <dir>` replays local evidence into an empty or existing database. It records verified complete sets and exact CPC bounds, applies peer rulings, scores once, and binds each evaluation and its evidence to the same form. The CLI writes `result.json`, `index.html`, and their hashes in `receipt.json`. Use `--batch-out <batch.json>` to also export the bound input.
    - `redteam-review` runs Gate-4 independent review on qualifying cards (`--dry-run` / `--offline` for zero-network validation, or live via local subscription `codex exec` on `gpt-6.3-astra` at normal speed with `max` reasoning); confirmed peer comparability rulings are written back and recomputed via `assemble-live-batch`.
    - Use `daily-batch --from-store --limit 10` for queued cards, `status` for quotas and spend, and `serve-report --dir <dir> --port 4178` to open the report at http://127.0.0.1:4178/index.html.
 
@@ -92,7 +94,5 @@ For a fresh selection run from 0→1 to 10 decision cards, `node src/phase2-cli.
 | [Development workflow](docs/DEVELOPMENT.md) | Engineering conventions, anti-bloat ratchet, and review rules |
 | [Domain glossary](GLOSSARY.md) | Shared meanings for discovery, candidates, evidence, and scores |
 | [Historical archive](docs/archive/) | Archived `r50–r58` profile (`reference-profile.r58.archived.json`), early drafts, research, and migration notes |
-
-Use this checkout as the single primary repository (`Scheme A`). Start new chats here and follow the [startup instructions in AGENTS.md](AGENTS.md). Public clones contain source, specifications, and synthetic examples; genuine cards, supplier quotations, credentials, and live SQLite ledgers stay strictly in git-ignored `.local/` storage.
 
 Licensed under [Apache 2.0](LICENSE).
