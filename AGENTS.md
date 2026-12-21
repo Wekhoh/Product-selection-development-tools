@@ -16,6 +16,7 @@
   | **开始或恢复一批选品、改选品流程、改报告交付要求** | 读 [docs/SELECTION-AGENT-UPGRADE.md](docs/SELECTION-AGENT-UPGRADE.md) 中对应的步骤。跑批时看哪些产品算交付、哪些要待核、何时暂停。恢复批次按执行规范的 [`Running and resuming a selection batch`](docs/SELECTION-AGENT-UPGRADE.md#running-and-resuming-a-selection-batch) 小节操作。跨日沿用旧卡，或压缩后复核这段续跑代码时，先核对[美亚售价和 1688 报价是否在本批实查时段内](docs/SELECTION-AGENT-UPGRADE.md#batch-observation-window)、[原审核是否对应当前规格版本](docs/SELECTION-AGENT-UPGRADE.md#review-spec-version)（连读下一行，核对重放只计一次）和[报告核验后才记展示](docs/adr/0005-waiting-reservoir-and-five-step-anti-skip-gates.md#verified-delivery-record)。这四行有疑点时，再展开对应小节。改报告看第 5 节的交付要求。 |
   | **查现在还有多少候选、哪款正在做、用了多少预算** | Use the [read-only status check](docs/RUNBOOK.md#1-minute-0-0-preflight-checklist) for the requested batch and ledger. |
   | **查以前某款为什么入选、待核或淘汰** | 按产品或批次查本机的 `.local/state/CANDIDATE-PROGRESS.md`。需要复核当时的判断时，沿笔记找到原始报价、截图或报告。 |
+  | **Historical MCP receipts** | Use the ledger payload or [`new CanonicalEvidenceReader(batchDir).read(file)`](src/canonical-evidence-reader.mjs) with the original batch directory. Verify the recorded hash. Distinguish missing, invalid and valid empty responses. |
   | **操作 1688、核对付费回执、清理文件或进行正式评审** | 动作前查本机 `.local/state/OWNER-OPERATING-NOTES.md` 的对应条目。浏览器和命令操作查 [docs/RUNBOOK.md](docs/RUNBOOK.md)。评审按下方协作约定执行。 |
   | **做普通代码修改、跨模块改动或追查旧决定** | 普通修改从目标代码和相关测试入手。涉及模块分工时读 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，需要查清旧决定的来由时读 [docs/CONTEXT-ROUTER.md](docs/CONTEXT-ROUTER.md)。 |
   | **排查遗漏或接手未完的审查** | 从 [当前任务摘要](docs/STATE.md#current-assignment-and-status) 找到对应依据，分清主人已确认的要求、尚未采纳的建议、已实施的变化和已验证的结果。 |
