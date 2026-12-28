@@ -1,3481 +1,451 @@
-/**
- * SQLite-backed OpenAI API natural-month spend ledger, zero-auto-retry duplicate
- * guard, and persisted monthly carryover.
- *
- * Uses Node.js >= 24 built-in `node:sqlite` (`DatabaseSync`) with WAL mode,
- * `busy_timeout = 5000`, and `BEGIN IMMEDIATE` transactions. Can share
- * `.local/state/selection.sqlite` alongside `SelectionStore` or run standalone.
- */
+import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { BUDGET_SCHEMA, closeOwnedSqlite, hasCurrentSchema, isImmutableSqliteUri, markSchemaCurrent, openReadOnlySqlite } from '../sqlite-connection.mjs';
-import { assertSafeStoredValue, sanitizeSafeNote, serializeBatchManifest } from './ledger-privacy.mjs';
-import { batchNeverDispatched } from './idempotent-executor.mjs';
-import { mkdirSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import {
-  assertNoRawPii,
-  containsRawEmail,
-  containsSecretToken,
-  detectRawPii,
-  sanitizeWorkflowEvidence,
-  sanitizeDiagnosticText,
-} from '../contracts.mjs';
-import { canonicalJson, sha256Hex } from '../store.mjs';
-import { hasPersistedBackgroundTerminal } from './background.mjs';
-import {
-  OpenAiError,
-  OpenAiPolicyError,
-  OpenAiValidationError,
-  microsToCeilingCents,
-} from './pricing.mjs';
-
+import { ledgerFile } from '../../lean/receipts.mjs';
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
-import { generatePiiSafeUuid } from '../utils/objects.mjs';
-export const MAX_MONTHLY_LIMIT_CENTS = BUSINESS_THRESHOLDS.openai_monthly_limit_cents; // Hard $200.00 / month non-rollover ceiling
-export const DEFAULT_MONTHLY_LIMIT_CENTS = MAX_MONTHLY_LIMIT_CENTS;
-export const MAX_SAME_MONTH_PENDING_BUFFER_CENTS = 2_000;
-export const MAX_PERSISTED_RAW_BODY_BYTES = 262_144; // 256 KiB bounded UTF-8 body in SQLite
+import { BUDGET_SCHEMA, hasCurrentSchema, markSchemaCurrent } from '../sqlite-connection.mjs';
+import { canonicalJson, nonemptyStr, sha256Hex } from '../utils/objects.mjs';
+import { sanitizeWorkflowEvidence } from '../contracts.mjs';
+import { DEFAULT_DECISIONS_MODEL, MICROS_PER_CENT, ceilingCents, estimateCents } from './pricing.mjs';
 
-export const OPENAI_LEDGER_STATUSES = Object.freeze([
-  'not_submitted',
-  'in_progress',
-  'completed',
-  'rejected',
-  'failed_known',
-  'pending_recovery',
-]);
+export const MAX_MONTHLY_LIMIT_CENTS = BUSINESS_THRESHOLDS.openai_monthly_limit_cents;
+export const ACCOUNT = 'openai-default';
+export const ORIGIN = 'https://api.openai.com';
+export const DECISIONS = '/v1/decisions';
+const hash = /^[a-f0-9]{64}$/;
+const today = () => new Date().toISOString();
+const currentMonth = () => today().slice(0, 7);
 
-export const OPENAI_CONTENT_STATUSES = Object.freeze([
-  'usable',
-  'incomplete',
-  'invalid',
-  'refused',
-]);
-
-export const OPENAI_BASELINE_MODES = Object.freeze([
-  'unreconciled',
-  'synthetic_test_only',
-  'verified_production',
-]);
-
-
-const MONTH_UTC_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
-const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
-const ACCOUNT_SCOPE_ALLOWLIST_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/i;
-const SAFE_SHORT_LABEL_RE = /^[A-Za-z0-9_/][A-Za-z0-9._:/-]{0,127}$/;
-const SAFE_RESOURCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{1,127}$/;
-const SAFE_ORIGIN_RE = /^https?:\/\/[A-Za-z0-9._:\-[\]]{1,255}$/i;
-const SAFE_API_BASE_URL_RE = /^https?:\/\/[A-Za-z0-9._:\-[\]]{1,255}(?:\/[A-Za-z0-9._~:@!$&'()*+,;=-]+)*$/i;
-const TOKEN_PREFIX_RE = /^(?:s[k]-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[bpas]-|AIza|AKIA|ASIA|eyJ|pk_live_|rk_live_)/i;
-const SECRET_LIKE_RE = /(?:bearer\s+\S+|api[_-]?key\s*=|authorization\s*:|cookie\s*=|password\s*=|token\s*=\s*\S+)/i;
-
-function incrementHistogramCount(map, key, delta) {
-  map[key] = (map[key] ?? 0) + delta;
+// Only synthetic in-memory databases can ever receive a schema or policy.
+// A production database is borrowed as-is from the host.
+function initializeMemory(db) {
+  db.exec(`CREATE TABLE openai_budget_policy (
+    account_scope TEXT PRIMARY KEY, enabled, monthly_limit_cents, auto_recharge_off_confirmed,
+    hard_monthly_limit_confirmed, credential_fingerprint_sha256, legacy_reconciled_month_utc,
+    legacy_carryover_cents DEFAULT 0, updated_at);
+    CREATE TABLE openai_legacy_carryover (account_scope, month_utc, carryover_cents,
+      PRIMARY KEY (account_scope, month_utc));
+    CREATE TABLE openai_request_ledger (
+      attempt_id TEXT PRIMARY KEY, logical_request_id TEXT NOT NULL UNIQUE, account_scope, month_utc,
+      endpoint, model, service_tier DEFAULT 'standard', origin, api_base_url, credential_fingerprint_sha256,
+      payload_sha256, status, content_status, reserved_cents DEFAULT 0, estimated_input_tokens,
+      max_output_tokens, max_web_search_calls DEFAULT 0, usage_cost_micros, provisional_usage_cost_micros,
+      background_usage_floor_micros, posted_billed_cents, confirmed_zero_charge DEFAULT 0,
+      usage_json, provisional_usage_json, provider_response_id, provider_model, http_status,
+      batch_manifest_json, raw_receipt_json, raw_receipt_sha256, original_body_sha256,
+      diagnostic_reason, domain_validation_status, reconciliation_note, cleanup_status,
+      created_at, updated_at, finished_at, UNIQUE(endpoint, provider_response_id));
+    CREATE TABLE openai_private_payloads (
+      attempt_id, stage, raw_bytes, raw_sha256, byte_length, created_at, PRIMARY KEY(attempt_id, stage))`);
+  markSchemaCurrent(db, BUDGET_SCHEMA);
 }
 
-export class OpenAiBudgetError extends OpenAiError {
-  constructor(message, { code = 'OPENAI_BUDGET_ERROR', notDispatched = true, details = null } = {}) {
-    super(message, { code, notDispatched, details });
-  }
-}
-
-export function currentMonthUtc(now = new Date()) {
-  const d = now instanceof Date ? now : new Date(now);
-  if (Number.isNaN(d.getTime())) {
-    throw new OpenAiValidationError('Invalid date supplied to currentMonthUtc.');
-  }
-  return d.toISOString().slice(0, 7);
-}
-
-export function assertValidMonthUtc(monthUtc, label = 'month_utc') {
-  if (typeof monthUtc !== 'string' || !MONTH_UTC_RE.test(monthUtc.trim())) {
-    throw new OpenAiValidationError(`${label} must be a valid UTC month in YYYY-MM format.`);
-  }
-  return monthUtc.trim();
-}
-
-export function assertSafeOpenAiAccountScope(scope) {
-  if (typeof scope !== 'string' || !scope.trim()) {
-    throw new OpenAiValidationError('account_scope must be a nonempty non-sensitive scope label.');
-  }
-  const trimmed = scope.trim();
-  if (!ACCOUNT_SCOPE_ALLOWLIST_RE.test(trimmed) || TOKEN_PREFIX_RE.test(trimmed) || SECRET_LIKE_RE.test(trimmed)) {
-    throw new OpenAiPolicyError(
-      'account_scope must be a short non-sensitive scope identifier, never a credential or token.',
-      { code: 'UNSAFE_ACCOUNT_SCOPE' },
-    );
-  }
-  if (trimmed.length >= 24 && /[a-z]/.test(trimmed) && /[A-Z]/.test(trimmed) && /\d/.test(trimmed) && !trimmed.includes('-')) {
-    throw new OpenAiPolicyError(
-      'account_scope appears to contain a raw token; use a non-sensitive scope label.',
-      { code: 'UNSAFE_ACCOUNT_SCOPE' },
-    );
-  }
-  assertNoRawPii(trimmed, 'account_scope');
-  if (containsSecretToken(trimmed)) {
-    throw new OpenAiPolicyError('account_scope must not contain secret tokens.', { code: 'UNSAFE_ACCOUNT_SCOPE' });
-  }
-  return trimmed;
-}
-
-export function assertSafeShortLabel(value, label = 'label', maxLength = 128) {
-  if (typeof value !== 'string' || !value.trim()) {
-    throw new OpenAiValidationError(`${label} must be a nonempty string.`);
-  }
-  const trimmed = value.trim();
-  if (trimmed.length > maxLength || /[\r\n\0\s]/.test(trimmed) || !SAFE_SHORT_LABEL_RE.test(trimmed)) {
-    throw new OpenAiValidationError(`${label} must be a compact safe identifier (<= ${maxLength} chars, no whitespace or control characters).`);
-  }
-  if (TOKEN_PREFIX_RE.test(trimmed) || SECRET_LIKE_RE.test(trimmed)) {
-    throw new OpenAiPolicyError(`${label} must not contain credentials or secret tokens.`, {
-      code: 'SECRET_TOKEN_DETECTED',
-    });
-  }
-  assertSafeStoredValue(trimmed, label);
-  return trimmed;
-}
-
-function assertSafeOrigin(origin) {
-  if (origin === null || origin === undefined) return null;
-  if (typeof origin !== 'string' || !SAFE_ORIGIN_RE.test(origin.trim())) {
-    throw new OpenAiValidationError('origin must be a valid HTTP(S) origin string.');
-  }
-  const clean = origin.trim();
-  assertSafeStoredValue(clean, 'origin');
-  return clean;
-}
-
-function assertSafeApiBaseUrl(apiBaseUrl) {
-  if (apiBaseUrl === null || apiBaseUrl === undefined) return null;
-  if (typeof apiBaseUrl !== 'string' || !apiBaseUrl.trim()) {
-    throw new OpenAiValidationError('apiBaseUrl must be a nonempty HTTP(S) base URL string.');
-  }
-  const clean = apiBaseUrl.trim().replace(/\/+$/, '');
-  let parsed;
+function transaction(db, operation) {
+  db.exec('BEGIN IMMEDIATE');
   try {
-    parsed = new URL(clean);
-  } catch {
-    throw new OpenAiValidationError('apiBaseUrl must be a valid absolute HTTP(S) URL.');
-  }
-  if (
-    (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
-    parsed.username ||
-    parsed.password ||
-    parsed.search ||
-    parsed.hash ||
-    !SAFE_API_BASE_URL_RE.test(clean)
-  ) {
-    throw new OpenAiValidationError('apiBaseUrl must be a clean HTTP(S) base route without credentials, query, or hash.');
-  }
-  assertSafeStoredValue(clean, 'apiBaseUrl');
-  return clean;
-}
-
-function truncateUtf8Safe(text, maxBytes = MAX_PERSISTED_RAW_BODY_BYTES) {
-  if (typeof text !== 'string') return null;
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  let out = '';
-  let used = 0;
-  for (const ch of text) {
-    const b = Buffer.byteLength(ch, 'utf8');
-    if (used + b > maxBytes) break;
-    out += ch;
-    used += b;
-  }
-  return out;
-}
-
-function sanitizeBoundedRawBody(rawBodyText) {
-  if (rawBodyText === null || rawBodyText === undefined) return null;
-  let cleaned = sanitizeDiagnosticText(String(rawBodyText));
-  cleaned = cleaned.replace(/\bBearer\s+\S+/gi, '[REDACTED_BEARER]');
-  cleaned = truncateUtf8Safe(cleaned, MAX_PERSISTED_RAW_BODY_BYTES);
-  assertSafeStoredValue(cleaned, 'rawBodyText');
-  return cleaned;
-}
-
-function sanitizeDisplayPath(rawPath) {
-  if (!rawPath || rawPath === ':memory:' || rawPath === ':borrowed:') return rawPath || ':memory:';
-  const str = String(rawPath);
-  const cwd = resolve(process.cwd());
-  if (isAbsolute(str)) {
-    const rel = relative(cwd, resolve(str)).replace(/\\/g, '/');
-    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
-      const cleanedRel = sanitizeDiagnosticText(rel);
-      assertSafeStoredValue(cleanedRel, 'db_path');
-      return cleanedRel;
-    }
-    const safeBase = sanitizeDiagnosticText(basename(str));
-    return `[REDACTED_PATH]/${safeBase}`;
-  }
-  const norm = sanitizeDiagnosticText(str.replace(/\\/g, '/'));
-  if (containsSecretToken(norm)) return '[REDACTED_PATH]';
-  try {
-    assertNoRawPii(norm, 'db_path');
-    return norm;
-  } catch {
-    return `[REDACTED_PATH]/${sanitizeDiagnosticText(basename(str))}`;
-  }
-}
-
-function normalizeFilesystemPathInput(rawPath) {
-  if (typeof rawPath !== 'string') return null;
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed === ':memory:' || trimmed === ':borrowed:') return null;
-  if (trimmed.startsWith('file:')) {
-    try {
-      const u = new URL(trimmed);
-      u.search = '';
-      u.hash = '';
-      return resolve(fileURLToPath(u));
-    } catch {
-      return null;
-    }
-  }
-  return resolve(trimmed);
-}
-
-function canonicalPathKey(path) {
-  let canonical = path;
-  try {
-    canonical = realpathSync.native(path);
+    const result = operation();
+    db.exec('COMMIT');
+    return result;
   } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
-  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
-}
-
-/**
- * Compare SQLite paths after resolving existing filesystem aliases.
- */
-export function areSamePhysicalSqliteFile(pathA, pathB) {
-  const absA = normalizeFilesystemPathInput(pathA);
-  const absB = normalizeFilesystemPathInput(pathB);
-  return Boolean(absA && absB && canonicalPathKey(absA) === canonicalPathKey(absB));
-}
-
-function queryMainFileFromDatabaseSync(db) {
-  const rawFile = db.location('main');
-  if (!rawFile) return '';
-  return normalizeFilesystemPathInput(rawFile) ?? rawFile;
-}
-
-function assertBorrowedPathHint(mainFile, hint) {
-  const claimedFile = typeof hint === 'string' ? hint.trim() : '';
-  if (!mainFile && claimedFile && claimedFile !== ':memory:' && claimedFile !== ':borrowed:') {
-    throw new OpenAiPolicyError(
-      'Borrowed DatabaseSync is in-memory according to PRAGMA database_list, contradicting caller-supplied file dbPath.',
-      { code: 'IN_MEMORY_LEDGER_FORBIDDEN_ON_LIVE', notDispatched: true },
-    );
+    db.exec('ROLLBACK');
+    throw error;
   }
 }
 
-
-function assertSha256Hex(hash, label = 'sha256') {
-  if (typeof hash !== 'string' || !HEX_SHA256_RE.test(hash)) {
-    throw new OpenAiValidationError(`${label} must be a 64-character lowercase hex SHA-256 digest.`);
-  }
-  return hash;
+function blocked(code) {
+  throw Object.assign(Error(code), { code, not_dispatched: true });
 }
 
-function assertNonNegInt(value, label) {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new OpenAiValidationError(`${label} must be a nonnegative safe integer.`);
-  }
-  return value;
-}
-
-function assertPositiveInt(value, label) {
-  if (!Number.isSafeInteger(value) || value < 1) {
-    throw new OpenAiValidationError(`${label} must be a positive safe integer (>= 1).`);
-  }
-  return value;
-}
-
-function validateMonthlyLimitCents(value, label = 'monthlyLimitCents') {
-  assertNonNegInt(value, label);
-  if (value > MAX_MONTHLY_LIMIT_CENTS) {
-    throw new OpenAiPolicyError(
-      `${label} (${value}) exceeds MAX_MONTHLY_LIMIT_CENTS (${MAX_MONTHLY_LIMIT_CENTS} = $200.00/month ceiling).`,
-      { code: 'MONTHLY_LIMIT_EXCEEDS_CEILING' },
-    );
-  }
-  return value;
-}
-
-function isValidSameMonthPendingBuffer(value) {
-  return Number.isSafeInteger(value) && value >= 0 && value <= MAX_SAME_MONTH_PENDING_BUFFER_CENTS;
-}
-
-function validateSameMonthPendingBuffer(value, label = 'sameMonthPendingBufferCents') {
-  if (!isValidSameMonthPendingBuffer(value)) {
-    throw new OpenAiValidationError(
-      `${label} must be an integer from 0 to ${MAX_SAME_MONTH_PENDING_BUFFER_CENTS} cents.`,
-      { code: 'INVALID_SAME_MONTH_PENDING_BUFFER' },
-    );
-  }
-  return value;
-}
-
-function resolveSameMonthPendingBufferOverride(buffer, maxRecovery) {
-  if (buffer !== undefined) validateSameMonthPendingBuffer(buffer);
-  if (maxRecovery !== undefined) validateSameMonthPendingBuffer(maxRecovery, 'maxSameMonthPendingRecoveryCents');
-  if (buffer !== undefined && maxRecovery !== undefined && buffer !== maxRecovery) {
-    throw new OpenAiValidationError('sameMonthPendingBufferCents and maxSameMonthPendingRecoveryCents must agree.');
-  }
-  return buffer ?? maxRecovery;
-}
-
-function resolveBillingPolicy(scope, existing, {
-  enabled,
-  monthlyLimitCents,
-  pendingBufferOverride,
-  autoRechargeOffConfirmed,
-  hardMonthlyLimitConfirmed,
-}) {
-  const nextEnabled = enabled ?? (existing?.enabled === 1);
-  const monthlyLimit = validateMonthlyLimitCents(
-    monthlyLimitCents ?? (existing ? existing.monthly_limit_cents : DEFAULT_MONTHLY_LIMIT_CENTS),
+function held(row) {
+  return (
+    ['in_progress', 'pending_recovery'].includes(row.status) ||
+    (row.status === 'rejected' && !row.confirmed_zero_charge && row.usage_cost_micros == null && !(row.posted > 0))
   );
-  const pendingBuffer = validateSameMonthPendingBuffer(
-    pendingBufferOverride ?? existing?.same_month_pending_buffer_cents ?? 0,
+}
+
+function observedMicros(row) {
+  if (!held(row) && row.usage_cost_micros != null) return row.usage_cost_micros;
+  return Math.max(
+    row.usage_cost_micros ?? 0,
+    row.provisional_usage_cost_micros ?? 0,
+    row.background_usage_floor_micros ?? 0
   );
-  const autoRechargeOff = autoRechargeOffConfirmed ?? (existing?.auto_recharge_off_confirmed === 1);
-  const hardMonthlyLimit = hardMonthlyLimitConfirmed ?? (existing?.hard_monthly_limit_confirmed === 1);
-  if (nextEnabled && (!autoRechargeOff || !hardMonthlyLimit)) {
-    throw new OpenAiPolicyError(
-      `Enabling OpenAI budget policy for "${scope}" requires autoRechargeOffConfirmed: true and hardMonthlyLimitConfirmed: true.`,
-      { code: 'PLATFORM_BILLING_CONTROLS_UNVERIFIED' },
-    );
-  }
-  return {
-    enabled: Number(nextEnabled),
-    monthlyLimit,
-    pendingBuffer,
-    autoRechargeOff: Number(autoRechargeOff),
-    hardMonthlyLimit: Number(hardMonthlyLimit),
-  };
 }
 
-function assertSafeProviderResourceId(value) {
-  if (typeof value !== 'string' || !SAFE_RESOURCE_ID_RE.test(value.trim())) {
-    throw new OpenAiValidationError('providerResponseId must be a safe resource identifier.');
-  }
-  return assertSafeShortLabel(value, 'providerResponseId');
+export function verifiedPayload(db, attemptId, stage) {
+  const row = db
+    .prepare(`SELECT p.raw_bytes, p.raw_sha256, p.byte_length, l.original_body_sha256
+    FROM openai_private_payloads p JOIN openai_request_ledger l ON p.attempt_id=l.attempt_id
+    WHERE p.attempt_id=? AND p.stage=? AND l.account_scope=?`)
+    .get(attemptId, stage, ACCOUNT);
+  if (!row) return null;
+  const bytes = Buffer.from(row.raw_bytes);
+  if (
+    bytes.length !== row.byte_length ||
+    sha256Hex(bytes) !== row.raw_sha256 ||
+    (stage === 'decision_post' && row.original_body_sha256 !== row.raw_sha256)
+  )
+    throw Error('原始回执校验失败');
+  return bytes;
 }
-
-function isTransientSqliteOpenContention(error) {
-  const code = Number(error?.errcode);
-  if (!Number.isFinite(code)) return false;
-  const base = code & 0xff;
-  if (base === 5 || base === 6) return true;
-  return code === 1546 || code === 3850 || code === 4874 || code === 5130 || code === 5386 || code === 5642;
-}
-
-function sleepSyncMs(ms) {
-  const view = new Int32Array(new SharedArrayBuffer(4));
-  Atomics.wait(view, 0, 0, Math.max(1, Math.trunc(ms)));
-}
-
-const SAME_MONTH_PENDING_BUFFER_SQL = `INTEGER NOT NULL DEFAULT 0
-  CHECK(typeof(same_month_pending_buffer_cents) = 'integer'
-    AND same_month_pending_buffer_cents BETWEEN 0 AND ${MAX_SAME_MONTH_PENDING_BUFFER_CENTS})`;
-const BACKGROUND_MODE_SQL = 'INTEGER NOT NULL DEFAULT 0 CHECK(background_mode IN (0, 1))';
-
-const OPENAI_LEDGER_TABLES_SQL = `
-CREATE TABLE IF NOT EXISTS openai_budget_policy (
-  account_scope TEXT PRIMARY KEY,
-  enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
-  monthly_limit_cents INTEGER NOT NULL DEFAULT 20000 CHECK(monthly_limit_cents >= 0 AND monthly_limit_cents <= 20000),
-  same_month_pending_buffer_cents ${SAME_MONTH_PENDING_BUFFER_SQL},
-  auto_recharge_off_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(auto_recharge_off_confirmed IN (0, 1)),
-  hard_monthly_limit_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(hard_monthly_limit_confirmed IN (0, 1)),
-  credential_fingerprint_sha256 TEXT,
-  baseline_mode TEXT NOT NULL DEFAULT 'unreconciled' CHECK(baseline_mode IN ('unreconciled', 'synthetic_test_only', 'verified_production')),
-  legacy_reconciled INTEGER NOT NULL DEFAULT 0 CHECK(legacy_reconciled IN (0, 1)),
-  legacy_reconciled_month_utc TEXT,
-  reconciled_snapshot_month_utc TEXT,
-  legacy_carryover_cents INTEGER NOT NULL DEFAULT 0 CHECK(legacy_carryover_cents >= 0),
-  legacy_source_sha256 TEXT,
-  legacy_budget_sha256 TEXT,
-  legacy_source_path_sha256 TEXT,
-  legacy_all_months_complete INTEGER NOT NULL DEFAULT 0 CHECK(legacy_all_months_complete IN (0, 1)),
-  legacy_inspected_at_ms INTEGER,
-  legacy_summary_json TEXT,
-  legacy_reconciled_at TEXT,
-  allow_stage4_media INTEGER NOT NULL DEFAULT 0 CHECK(allow_stage4_media IN (0, 1)),
-  policy_note TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS openai_legacy_carryover (
-  account_scope TEXT NOT NULL,
-  month_utc TEXT NOT NULL,
-  carryover_cents INTEGER NOT NULL CHECK(carryover_cents >= 0),
-  source_sha256 TEXT NOT NULL,
-  summary_json TEXT NOT NULL,
-  reconciled_at TEXT NOT NULL,
-  PRIMARY KEY (account_scope, month_utc)
-);
-
-CREATE TABLE IF NOT EXISTS openai_batch_uploads (
-  account_scope TEXT NOT NULL,
-  uploaded_file_id TEXT NOT NULL,
-  endpoint TEXT NOT NULL,
-  origin TEXT NOT NULL,
-  api_base_url TEXT,
-  credential_fingerprint_sha256 TEXT,
-  jsonl_sha256 TEXT NOT NULL,
-  line_count INTEGER NOT NULL CHECK(line_count >= 1),
-  estimated_reservation_cents INTEGER NOT NULL CHECK(estimated_reservation_cents >= 1),
-  manifest_json TEXT NOT NULL,
-  source_attempt_id TEXT,
-  created_at TEXT NOT NULL,
-  PRIMARY KEY (account_scope, uploaded_file_id)
-);
-
-CREATE TABLE IF NOT EXISTS openai_private_payloads (
-  attempt_id TEXT NOT NULL,
-  stage TEXT NOT NULL,
-  raw_bytes BLOB NOT NULL,
-  raw_sha256 TEXT NOT NULL,
-  byte_length INTEGER NOT NULL CHECK(byte_length >= 0),
-  created_at TEXT NOT NULL,
-  PRIMARY KEY (attempt_id, stage)
-);
-
-CREATE TABLE IF NOT EXISTS openai_request_ledger (
-  attempt_id TEXT PRIMARY KEY,
-  logical_request_id TEXT NOT NULL UNIQUE,
-  account_scope TEXT NOT NULL,
-  month_utc TEXT NOT NULL,
-  endpoint TEXT NOT NULL,
-  model TEXT NOT NULL,
-  service_tier TEXT NOT NULL DEFAULT 'standard',
-  origin TEXT,
-  api_base_url TEXT,
-  credential_fingerprint_sha256 TEXT,
-  store_mode INTEGER NOT NULL DEFAULT 1 CHECK(store_mode IN (0, 1)),
-  background_mode ${BACKGROUND_MODE_SQL},
-  background_cancel_dispatched_at TEXT,
-  background_delete_dispatched_at TEXT,
-  background_usage_floor_micros INTEGER CHECK(background_usage_floor_micros IS NULL OR background_usage_floor_micros >= 0),
-  background_search_floor_micros INTEGER NOT NULL DEFAULT 0 CHECK(background_search_floor_micros >= 0),
-  background_token_floor_micros INTEGER NOT NULL DEFAULT 0 CHECK(background_token_floor_micros >= 0),
-  response_format_json TEXT,
-  payload_sha256 TEXT NOT NULL,
-  packet_sha256 TEXT,
-  status TEXT NOT NULL CHECK(status IN (
-    'not_submitted',
-    'in_progress',
-    'completed',
-    'rejected',
-    'failed_known',
-    'pending_recovery'
-  )),
-  content_status TEXT CHECK(content_status IS NULL OR content_status IN (
-    'usable',
-    'incomplete',
-    'invalid',
-    'refused'
-  )),
-  reserved_cents INTEGER NOT NULL CHECK(reserved_cents >= 0),
-  estimated_input_tokens INTEGER CHECK(estimated_input_tokens IS NULL OR estimated_input_tokens >= 0),
-  max_output_tokens INTEGER CHECK(max_output_tokens IS NULL OR max_output_tokens >= 0),
-  max_web_search_calls INTEGER NOT NULL DEFAULT 0 CHECK(max_web_search_calls >= 0),
-  usage_cost_micros INTEGER CHECK(usage_cost_micros IS NULL OR usage_cost_micros >= 0),
-  provisional_usage_cost_micros INTEGER CHECK(provisional_usage_cost_micros IS NULL OR provisional_usage_cost_micros >= 0),
-  posted_billed_cents INTEGER CHECK(posted_billed_cents IS NULL OR posted_billed_cents >= 0),
-  confirmed_zero_charge INTEGER NOT NULL DEFAULT 0 CHECK(confirmed_zero_charge IN (0, 1)),
-  confirmed_not_created_remotely INTEGER NOT NULL DEFAULT 0 CHECK(confirmed_not_created_remotely IN (0, 1)),
-  usage_json TEXT,
-  provisional_usage_json TEXT,
-  provider_response_id TEXT,
-  provider_model TEXT,
-  http_status INTEGER,
-  cleanup_required INTEGER NOT NULL DEFAULT 0 CHECK(cleanup_required IN (0, 1)),
-  cleanup_status TEXT CHECK(cleanup_status IS NULL OR cleanup_status IN (
-    'not_requested',
-    'pending_cleanup',
-    'deleted_verified_404',
-    'delete_failed'
-  )),
-  terminal_outcome_status TEXT CHECK(terminal_outcome_status IS NULL OR terminal_outcome_status IN (
-    'completed',
-    'failed_known'
-  )),
-  delete_ack_at TEXT,
-  delete_ack_receipt_json TEXT,
-  cleanup_404_receipt_json TEXT,
-  batch_manifest_json TEXT,
-  raw_receipt_json TEXT,
-  raw_receipt_sha256 TEXT,
-  original_body_sha256 TEXT,
-  raw_body_text TEXT,
-  raw_body_sha256 TEXT,
-  recovery_history_json TEXT,
-  domain_validation_status TEXT CHECK(domain_validation_status IS NULL OR domain_validation_status IN ('valid', 'invalid')),
-  domain_validation_error TEXT,
-  diagnostic_reason TEXT,
-  reconciliation_note TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  finished_at TEXT,
-  CHECK(status NOT IN ('in_progress', 'pending_recovery') OR reserved_cents >= 0)
-);
-`;
-
-const OPENAI_LEDGER_INDEXES_SQL = `
-CREATE INDEX IF NOT EXISTS idx_openai_ledger_scope_status
-  ON openai_request_ledger(account_scope, status);
-CREATE INDEX IF NOT EXISTS idx_openai_ledger_scope_month
-  ON openai_request_ledger(account_scope, month_utc);
-CREATE INDEX IF NOT EXISTS idx_openai_ledger_provider_resp
-  ON openai_request_ledger(provider_response_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_openai_ledger_unique_endpoint_resp
-  ON openai_request_ledger(endpoint, provider_response_id)
-  WHERE provider_response_id IS NOT NULL;
-`;
-
-// Keep raw response bodies and private payloads out of spend and recovery listings.
-const SPEND_ROW_COLUMNS = `
-  attempt_id logical_request_id account_scope month_utc endpoint model service_tier origin
-  api_base_url credential_fingerprint_sha256 store_mode background_mode
-  background_cancel_dispatched_at background_delete_dispatched_at response_format_json
-  payload_sha256 packet_sha256 status content_status reserved_cents estimated_input_tokens
-  max_output_tokens max_web_search_calls usage_cost_micros provisional_usage_cost_micros
-  background_usage_floor_micros posted_billed_cents confirmed_zero_charge confirmed_not_created_remotely
-  provider_response_id provider_model http_status cleanup_status terminal_outcome_status delete_ack_at
-  raw_receipt_sha256 original_body_sha256 raw_body_sha256
-  domain_validation_status domain_validation_error diagnostic_reason reconciliation_note
-  created_at updated_at finished_at cleanup_required
-`.trim().split(/\s+/);
-
-const LEGACY_SPEND_ROW_DEFAULTS = {
-  service_tier: "'standard'",
-  store_mode: '1',
-  background_mode: '0',
-  reserved_cents: '0',
-  max_web_search_calls: '0',
-  confirmed_zero_charge: '0',
-  confirmed_not_created_remotely: '0',
-};
 
 export class OpenAiBudgetLedger {
-  /**
-   * @param {string | DatabaseSync | { db: DatabaseSync, readOnly?: boolean, dbPath?: string }} dbOrPath
-   * @param {{ readOnly?: boolean, reconcileOnOpen?: boolean, testMode?: boolean, nowFn?: (() => Date) | null }} [options]
-   */
-  constructor(dbOrPath = ':memory:', {
-    readOnly = false,
-    reconcileOnOpen = false,
-    testMode = undefined,
-    nowFn = null,
-  } = {}) {
-    if (testMode !== undefined && typeof testMode !== 'boolean') {
-      throw new OpenAiValidationError('testMode must be a boolean when provided.');
+  #owns;
+  #billed;
+
+  constructor(store, { testMode = store === ':memory:' } = {}) {
+    this.#owns = store === ':memory:';
+    this.db = this.#owns ? new DatabaseSync(':memory:') : store.db;
+    if (!(this.db instanceof DatabaseSync) || testMode !== !this.db.location()) throw Error('测试仅限内存账本');
+    if (!testMode && realpathSync(this.db.location()) !== realpathSync(ledgerFile()))
+      throw Error('必须使用主仓共享账本');
+    this.testMode = testMode;
+    if (!hasCurrentSchema(this.db, BUDGET_SCHEMA)) {
+      if (!this.testMode) throw Error('现有共享账本版本不符，未迁库');
+      initializeMemory(this.db);
     }
-    this.testMode = testMode !== undefined ? testMode : (dbOrPath === ':memory:');
-    this.isTestLedger = Boolean(this.testMode);
-
-    this._nowFn = typeof nowFn === 'function' ? nowFn : () => new Date();
-    this._inTx = false;
-    this._readOnlyTempDir = null;
-    this._mainFile = '';
-
-    const directConnection = dbOrPath instanceof DatabaseSync;
-    const borrowedDb = directConnection ? dbOrPath : dbOrPath?.db;
-    if (borrowedDb instanceof DatabaseSync) {
-      this._ownsDb = false;
-      this.readOnly = Boolean(readOnly || (!directConnection && dbOrPath.readOnly));
-      this.db = borrowedDb;
-      this._assertNoOuterTransaction('OpenAiBudgetLedger construction');
-      this._mainFile = queryMainFileFromDatabaseSync(borrowedDb);
-      if (!directConnection) {
-        assertBorrowedPathHint(this._mainFile, dbOrPath.dbPath);
-      }
-      this.dbPath = this._mainFile || ':memory:';
-      if (!this.readOnly) {
-        this._initializeSchema();
-      }
-    } else {
-      if (typeof dbOrPath !== 'string' || !dbOrPath.trim()) {
-        throw new OpenAiValidationError('dbOrPath must be a file path string, ":memory:", DatabaseSync, or SelectionStore.');
-      }
-      this.dbPath = dbOrPath.trim();
-      this._ownsDb = true;
-      this.readOnly = Boolean(readOnly || isImmutableSqliteUri(this.dbPath));
-      if (this.readOnly) {
-        this._openReadOnlyLedger();
-      } else {
-        this._openWritableLedger();
-      }
-    }
-    this.startup_reconciled_attempts = !this.readOnly && reconcileOnOpen
-      ? this.markInterruptedAsPendingRecovery()
-      : [];
-  }
-
-  _openReadOnlyLedger() {
-    if (this.dbPath === ':memory:') {
-      this.db = new DatabaseSync(':memory:', { readOnly: true });
-      return;
-    }
-    const file = normalizeFilesystemPathInput(this.dbPath);
-    const displayPath = sanitizeDisplayPath(file);
-    if (!file) throw new OpenAiValidationError('dbOrPath must be a valid SQLite file path.');
-    try {
-      if (!statSync(file).isFile()) {
-        throw new OpenAiBudgetError(`SQLite path is not a regular file (${displayPath}).`);
-      }
-      this._mainFile = realpathSync.native(file);
-      const { db, directory } = openReadOnlySqlite(this._mainFile, { immutable: isImmutableSqliteUri(this.dbPath) });
-      this.db = db;
-      this._readOnlyTempDir = directory;
-    } catch (error) {
-      if (error instanceof OpenAiError) throw error;
-      throw new OpenAiBudgetError(
-        `SQLite database cannot be opened read-only (${error.code ?? 'open_failed'}: ${displayPath}).`,
-        { code: 'DB_OPEN_READONLY_FAILED', notDispatched: true },
-      );
-    }
-  }
-
-  _openWritableLedger() {
-    if (!this.testMode && this.dbPath === ':memory:') {
-      throw new OpenAiPolicyError(
-        'In-memory SQLite ledgers are forbidden when testMode is false.',
-        { code: 'IN_MEMORY_LEDGER_FORBIDDEN_ON_LIVE', notDispatched: true },
-      );
-    }
-    if (this.dbPath !== ':memory:') {
-      mkdirSync(dirname(this.dbPath), { recursive: true });
-    }
-    const maxAttempts = this.dbPath === ':memory:' ? 1 : 12;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      this.db = new DatabaseSync(this.dbPath, { timeout: 5000, enableForeignKeyConstraints: true });
-      try {
-        this._mainFile = queryMainFileFromDatabaseSync(this.db);
-        if (this._mainFile) {
-          if (this.db.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') {
-            this.db.exec('PRAGMA journal_mode = WAL;');
-          }
-          this.db.exec('PRAGMA synchronous = FULL;');
-        }
-        this._initializeSchema();
-        return;
-      } catch (error) {
-        try { this.db.close(); } catch { /* ignore */ }
-        if (error instanceof OpenAiError || attempt === maxAttempts || !isTransientSqliteOpenContention(error)) {
-          throw error;
-        }
-        sleepSyncMs(20 + attempt * 15);
-      }
-    }
-  }
-
-  _initializeSchema() {
-    if (hasCurrentSchema(this.db, BUDGET_SCHEMA)) return;
-    this._withImmediateTx(() => {
-      if (hasCurrentSchema(this.db, BUDGET_SCHEMA)) return;
-      this.db.exec(OPENAI_LEDGER_TABLES_SQL);
-      this._migrateSchema();
-      this.db.exec(OPENAI_LEDGER_INDEXES_SQL);
-      markSchemaCurrent(this.db, BUDGET_SCHEMA);
-    });
-  }
-
-  isMemoryDatabase() {
-    return this._mainFile === '';
-  }
-
-  _migrateSchema() {
-    // 1. Add ALL missing openai_budget_policy columns BEFORE selecting policy rows!
-    const policyCols = new Set(
-      this.db.prepare('PRAGMA table_info("openai_budget_policy")').all().map(c => String(c.name)),
-    );
-    const policyAlterDefs = [
-      ['same_month_pending_buffer_cents', SAME_MONTH_PENDING_BUFFER_SQL],
-      ['auto_recharge_off_confirmed', 'INTEGER NOT NULL DEFAULT 0 CHECK(auto_recharge_off_confirmed IN (0, 1))'],
-      ['hard_monthly_limit_confirmed', 'INTEGER NOT NULL DEFAULT 0 CHECK(hard_monthly_limit_confirmed IN (0, 1))'],
-      ['credential_fingerprint_sha256', 'TEXT'],
-      ['baseline_mode', "TEXT NOT NULL DEFAULT 'unreconciled'"],
-      ['legacy_reconciled', 'INTEGER NOT NULL DEFAULT 0'],
-      ['legacy_reconciled_month_utc', 'TEXT'],
-      ['reconciled_snapshot_month_utc', 'TEXT'],
-      ['legacy_carryover_cents', 'INTEGER NOT NULL DEFAULT 0'],
-      ['legacy_source_sha256', 'TEXT'],
-      ['legacy_budget_sha256', 'TEXT'],
-      ['legacy_source_path_sha256', 'TEXT'],
-      ['legacy_all_months_complete', 'INTEGER NOT NULL DEFAULT 0 CHECK(legacy_all_months_complete IN (0, 1))'],
-      ['legacy_inspected_at_ms', 'INTEGER'],
-      ['legacy_summary_json', 'TEXT'],
-      ['legacy_reconciled_at', 'TEXT'],
-      ['allow_stage4_media', 'INTEGER NOT NULL DEFAULT 0'],
-      ['policy_note', 'TEXT'],
-      ['created_at', "TEXT NOT NULL DEFAULT ''"],
-      ['updated_at', "TEXT NOT NULL DEFAULT ''"],
-    ];
-    for (const [colName, colDef] of policyAlterDefs) {
-      if (!policyCols.has(colName)) {
-        this.db.exec(`ALTER TABLE openai_budget_policy ADD COLUMN ${colName} ${colDef}`);
-      }
-    }
-
-    // 2. Add missing openai_batch_uploads columns.
-    const uploadCols = new Set(
-      this.db.prepare('PRAGMA table_info("openai_batch_uploads")').all().map(c => String(c.name)),
-    );
-    for (const [colName, colDef] of [
-      ['api_base_url', 'TEXT'],
-      ['credential_fingerprint_sha256', 'TEXT'],
-      ['source_attempt_id', 'TEXT'],
-    ]) {
-      if (!uploadCols.has(colName)) {
-        this.db.exec(`ALTER TABLE openai_batch_uploads ADD COLUMN ${colName} ${colDef}`);
-      }
-    }
-
-    // 3. Add ALL missing openai_request_ledger columns BEFORE indexes or backfills!
-    const ledgerCols = new Set(
-      this.db.prepare('PRAGMA table_info("openai_request_ledger")').all().map(c => String(c.name)),
-    );
-    const ledgerAlterDefs = [
-      ['service_tier', "TEXT NOT NULL DEFAULT 'standard'"],
-      ['origin', 'TEXT'],
-      ['api_base_url', 'TEXT'],
-      ['credential_fingerprint_sha256', 'TEXT'],
-      ['store_mode', 'INTEGER NOT NULL DEFAULT 1 CHECK(store_mode IN (0, 1))'],
-      ['background_mode', BACKGROUND_MODE_SQL],
-      ['background_cancel_dispatched_at', 'TEXT'],
-      ['background_delete_dispatched_at', 'TEXT'],
-      ['background_usage_floor_micros', 'INTEGER CHECK(background_usage_floor_micros IS NULL OR background_usage_floor_micros >= 0)'],
-      ['background_search_floor_micros', 'INTEGER NOT NULL DEFAULT 0 CHECK(background_search_floor_micros >= 0)'],
-      ['background_token_floor_micros', 'INTEGER NOT NULL DEFAULT 0 CHECK(background_token_floor_micros >= 0)'],
-      ['response_format_json', 'TEXT'],
-      ['packet_sha256', 'TEXT'],
-      ['content_status', 'TEXT'],
-      ['estimated_input_tokens', 'INTEGER'],
-      ['max_output_tokens', 'INTEGER'],
-      ['max_web_search_calls', 'INTEGER NOT NULL DEFAULT 0'],
-      ['usage_cost_micros', 'INTEGER'],
-      ['provisional_usage_cost_micros', 'INTEGER CHECK(provisional_usage_cost_micros IS NULL OR provisional_usage_cost_micros >= 0)'],
-      ['posted_billed_cents', 'INTEGER'],
-      ['confirmed_zero_charge', 'INTEGER NOT NULL DEFAULT 0'],
-      ['confirmed_not_created_remotely', 'INTEGER NOT NULL DEFAULT 0 CHECK(confirmed_not_created_remotely IN (0, 1))'],
-      ['usage_json', 'TEXT'],
-      ['provisional_usage_json', 'TEXT'],
-      ['provider_response_id', 'TEXT'],
-      ['provider_model', 'TEXT'],
-      ['http_status', 'INTEGER'],
-      ['cleanup_required', 'INTEGER NOT NULL DEFAULT 0 CHECK(cleanup_required IN (0, 1))'],
-      ['cleanup_status', "TEXT DEFAULT 'not_requested'"],
-      ['terminal_outcome_status', "TEXT CHECK(terminal_outcome_status IS NULL OR terminal_outcome_status IN ('completed', 'failed_known'))"],
-      ['delete_ack_at', 'TEXT'],
-      ['delete_ack_receipt_json', 'TEXT'],
-      ['cleanup_404_receipt_json', 'TEXT'],
-      ['batch_manifest_json', 'TEXT'],
-      ['raw_receipt_json', 'TEXT'],
-      ['raw_receipt_sha256', 'TEXT'],
-      ['original_body_sha256', 'TEXT'],
-      ['raw_body_text', 'TEXT'],
-      ['raw_body_sha256', 'TEXT'],
-      ['recovery_history_json', 'TEXT'],
-      ['domain_validation_status', "TEXT CHECK(domain_validation_status IS NULL OR domain_validation_status IN ('valid', 'invalid'))"],
-      ['domain_validation_error', 'TEXT'],
-      ['diagnostic_reason', 'TEXT'],
-      ['reconciliation_note', 'TEXT'],
-      ['finished_at', 'TEXT'],
-      ['created_at', "TEXT NOT NULL DEFAULT ''"],
-      ['updated_at', "TEXT NOT NULL DEFAULT ''"],
-    ];
-    for (const [colName, colDef] of ledgerAlterDefs) {
-      if (!ledgerCols.has(colName)) {
-        this.db.exec(`ALTER TABLE openai_request_ledger ADD COLUMN ${colName} ${colDef}`);
-      }
-    }
-
-    // P0-10 / P0-13: Map legacy settled_cents into posted_billed_cents so settled bills never disappear!
-    if (ledgerCols.has('settled_cents')) {
-      this.db.exec(`
-        UPDATE openai_request_ledger
-        SET posted_billed_cents = CASE
-          WHEN posted_billed_cents IS NULL THEN settled_cents
-          WHEN settled_cents IS NOT NULL AND settled_cents > posted_billed_cents THEN settled_cents
-          ELSE posted_billed_cents
-        END
-        WHERE settled_cents IS NOT NULL
-      `);
-    }
-
-    // Backfill raw_receipt_sha256 on legacy rows that stored raw_receipt_json before sha256 column existed
-    const missingReceiptShaRows = this.db.prepare(
-      'SELECT attempt_id, raw_receipt_json FROM openai_request_ledger WHERE raw_receipt_json IS NOT NULL AND raw_receipt_sha256 IS NULL',
-    ).all();
-    if (missingReceiptShaRows.length > 0) {
-      const updSha = this.db.prepare('UPDATE openai_request_ledger SET raw_receipt_sha256 = ? WHERE attempt_id = ?');
-      for (const r of missingReceiptShaRows) {
-        updSha.run(sha256Hex(String(r.raw_receipt_json)), r.attempt_id);
-      }
-    }
-
-    // Restore any terminal completed/failed_known rows that were previously demoted to pending_recovery
-    // solely due to unfinished remote DELETE cleanup (DELETE failure never locks out or demotes terminal receipts).
-    this.db.exec(`
-      UPDATE openai_request_ledger
-      SET status = terminal_outcome_status
-      WHERE status = 'pending_recovery'
-        AND terminal_outcome_status IN ('completed', 'failed_known')
-        AND usage_cost_micros IS NOT NULL
-        AND cleanup_status IN ('pending_cleanup', 'delete_failed')
-    `);
-
-    // Migrate legacy openai_request_ledger CHECK constraint (`reserved_cents >= 1` -> `reserved_cents >= 0`)
-    // so slimmed zero-upfront-freeze requests (`reserved_cents = 0`) commit cleanly on existing databases.
-    const reqMaster = this.db.prepare(
-      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'openai_request_ledger'",
-    ).get();
-    if (reqMaster?.sql && reqMaster.sql.includes('reserved_cents >= 1')) {
-      const migratedSql = reqMaster.sql
-        .replace(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`]?openai_request_ledger["`]?/i, 'CREATE TABLE openai_request_ledger_v2')
-        .replace(/reserved_cents\s*>=\s*1/g, 'reserved_cents >= 0');
-      const cols = this.db.prepare('PRAGMA table_info("openai_request_ledger")').all().map(c => `"${String(c.name)}"`).join(', ');
-      this.db.exec(`
-        ${migratedSql};
-        INSERT INTO openai_request_ledger_v2 (${cols}) SELECT ${cols} FROM openai_request_ledger;
-        DROP TABLE openai_request_ledger;
-        ALTER TABLE openai_request_ledger_v2 RENAME TO openai_request_ledger;
-      `);
-    }
-
-    // Backfill per-month carryover table from legacy single-month policy columns if needed.
-    const legacyPolicyRows = this.db.prepare(`
-      SELECT account_scope, legacy_reconciled_month_utc, legacy_carryover_cents,
-             legacy_source_sha256, legacy_summary_json, legacy_reconciled_at, created_at, updated_at
-      FROM openai_budget_policy
-      WHERE legacy_reconciled = 1 AND legacy_reconciled_month_utc IS NOT NULL
-    `).all();
-    const insCarryover = this.db.prepare(`
-      INSERT OR IGNORE INTO openai_legacy_carryover (
-        account_scope, month_utc, carryover_cents, source_sha256, summary_json, reconciled_at
-      ) VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    for (const r of legacyPolicyRows) {
-      if (MONTH_UTC_RE.test(String(r.legacy_reconciled_month_utc))) {
-        insCarryover.run(
-          r.account_scope,
-          r.legacy_reconciled_month_utc,
-          Math.max(0, Number(r.legacy_carryover_cents ?? 0)),
-          HEX_SHA256_RE.test(String(r.legacy_source_sha256 || '')) ? r.legacy_source_sha256 : '0'.repeat(64),
-          r.legacy_summary_json ?? '{}',
-          r.legacy_reconciled_at || r.updated_at || r.created_at || new Date().toISOString(),
-        );
-      }
-    }
-  }
-
-  _nowDate() {
-    return this.testMode ? this._nowFn() : new Date();
-  }
-
-  _nowIso() {
-    return this._nowDate().toISOString();
-  }
-
-  _assertWritable() {
-    if (this.readOnly) {
-      throw new OpenAiBudgetError('OpenAiBudgetLedger is opened in strictly read-only mode.', {
-        code: 'LEDGER_READ_ONLY',
-      });
-    }
-  }
-
-  _assertNoOuterTransaction(methodLabel = 'OpenAiBudgetLedger operation') {
-    if (this._inTx || this.db.isTransaction) {
-      throw new OpenAiBudgetError(
-        `${methodLabel} cannot execute inside an active outer SQLite transaction; state must commit independently.`,
-        { code: 'LEDGER_OUTER_TRANSACTION_FORBIDDEN', notDispatched: true },
-      );
-    }
-  }
-
-  _hasTable(tableName) {
-    const row = this.db.prepare(
-      "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-    ).get(tableName);
-    return Boolean(row?.present);
-  }
-
-  _readSpendRows(scope, monthUtc = null) {
-    if (!this._hasTable('openai_request_ledger')) return [];
-    const columns = new Set(
-      this.db.prepare('PRAGMA table_info(openai_request_ledger)').all().map(column => column.name),
-    );
-    const columnSql = name => columns.has(name) ? name : (LEGACY_SPEND_ROW_DEFAULTS[name] ?? 'NULL');
-    const posted = columnSql('posted_billed_cents');
-    const settled = columnSql('settled_cents');
-    const billed = columns.has('settled_cents')
-      ? `COALESCE(MAX(${posted}, ${settled}), ${posted}, ${settled})`
-      : posted;
-    const cleanup = `CASE WHEN ${columnSql('cleanup_required')} = 1
-      OR ${columnSql('cleanup_status')} IN ('pending_cleanup', 'delete_failed') THEN 1 ELSE 0 END`;
-    const expressions = { posted_billed_cents: billed, cleanup_required: cleanup };
-    const projection = SPEND_ROW_COLUMNS.map(name => `${expressions[name] ?? columnSql(name)} AS ${name}`);
-    const fenceWhere = `status IN ('in_progress', 'pending_recovery') OR (
-      status = 'rejected' AND COALESCE(${columnSql('confirmed_zero_charge')}, 0) = 0
-      AND ${columnSql('usage_cost_micros')} IS NULL AND COALESCE(${billed}, 0) <= 0
-    )`;
-    const args = [];
-    if (scope !== null) args.push(scope);
-    if (monthUtc !== null) args.push(monthUtc);
-    return this.db.prepare(`
-      SELECT ${projection.join(', ')}
-      FROM openai_request_ledger
-      WHERE ${scope !== null ? 'account_scope = ? AND ' : ''}
-        (${monthUtc !== null ? 'month_utc = ? OR ' : ''}${fenceWhere})
-      ORDER BY created_at ASC, attempt_id ASC
-    `).all(...args);
-  }
-
-
-  _withImmediateTx(fn) {
-    this._assertWritable();
-    if (this.db.isTransaction && !this._inTx) {
-      throw new OpenAiBudgetError(
-        'OpenAiBudgetLedger mutations cannot execute inside an external SQLite transaction.',
-        { code: 'LEDGER_OUTER_TRANSACTION_FORBIDDEN', notDispatched: true },
-      );
-    }
-    if (this._inTx) return fn();
-    this.db.exec('BEGIN IMMEDIATE');
-    this._inTx = true;
-    try {
-      const result = fn();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
-      throw error;
-    } finally {
-      this._inTx = false;
-    }
+    const legacy = this.db
+      .prepare("SELECT 1 FROM pragma_table_info('openai_request_ledger') WHERE name='settled_cents'")
+      .get();
+    this.#billed = legacy
+      ? 'COALESCE(MAX(posted_billed_cents,settled_cents),posted_billed_cents,settled_cents)'
+      : 'posted_billed_cents';
   }
 
   close() {
-    if (this._ownsDb && this.db) {
-      closeOwnedSqlite(this.db, this._readOnlyTempDir);
-      this._readOnlyTempDir = null;
-    }
-  }
-
-  _defaultPolicyView(accountScope = 'openai-default') {
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    return {
-      account_scope: scope,
-      enabled: false,
-      monthly_limit_cents: DEFAULT_MONTHLY_LIMIT_CENTS,
-      same_month_pending_buffer_cents: 0,
-      auto_recharge_off_confirmed: false,
-      hard_monthly_limit_confirmed: false,
-      credential_fingerprint_sha256: null,
-      baseline_mode: 'unreconciled',
-      legacy_reconciled: false,
-      legacy_reconciled_month_utc: null,
-      legacy_carryover_month: null,
-      reconciled_snapshot_month_utc: null,
-      legacy_carryover_cents: 0,
-      legacy_source_sha256: null,
-      legacy_budget_sha256: null,
-      legacy_source_pinned: false,
-      legacy_all_months_complete: false,
-      legacy_summary: null,
-      legacy_reconciled_at: null,
-      allow_stage4_media: false,
-      policy_note: null,
-      schema_initialized: false,
-    };
-  }
-
-  _hydratePolicyRow(row) {
-    if (!row) return null;
-    let parsedSummary = null;
-    if (row.legacy_summary_json) {
-      try { parsedSummary = JSON.parse(row.legacy_summary_json); } catch { parsedSummary = null; }
-    }
-    const reconciledMonth = row.legacy_reconciled_month_utc ?? null;
-    return {
-      account_scope: row.account_scope,
-      enabled: row.enabled === 1,
-      monthly_limit_cents: row.monthly_limit_cents,
-      same_month_pending_buffer_cents: row.same_month_pending_buffer_cents ?? 0,
-      auto_recharge_off_confirmed: Boolean(row.auto_recharge_off_confirmed === 1),
-      hard_monthly_limit_confirmed: Boolean(row.hard_monthly_limit_confirmed === 1),
-      credential_fingerprint_sha256: row.credential_fingerprint_sha256 ?? null,
-      baseline_mode: OPENAI_BASELINE_MODES.includes(row.baseline_mode) ? row.baseline_mode : 'unreconciled',
-      legacy_reconciled: row.legacy_reconciled === 1,
-      legacy_reconciled_month_utc: reconciledMonth,
-      legacy_carryover_month: reconciledMonth,
-      reconciled_snapshot_month_utc: row.reconciled_snapshot_month_utc ?? reconciledMonth,
-      legacy_carryover_cents: row.legacy_carryover_cents ?? 0,
-      legacy_source_sha256: row.legacy_source_sha256 ?? null,
-      legacy_budget_sha256: row.legacy_budget_sha256 ?? row.legacy_source_sha256 ?? null,
-      legacy_source_pinned: Boolean(row.legacy_source_path_sha256),
-      legacy_all_months_complete: Boolean(row.legacy_all_months_complete === 1),
-      legacy_summary: parsedSummary,
-      legacy_reconciled_at: row.legacy_reconciled_at ?? null,
-      allow_stage4_media: row.allow_stage4_media === 1,
-      policy_note: row.policy_note ?? null,
-      created_at: row.created_at ?? null,
-      updated_at: row.updated_at ?? null,
-      schema_initialized: true,
-    };
-  }
-
-  getPolicy(accountScope = 'openai-default') {
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    if (!this._hasTable('openai_budget_policy')) {
-      return this._defaultPolicyView(scope);
-    }
-    const row = this.db.prepare('SELECT * FROM openai_budget_policy WHERE account_scope = ?').get(scope);
-    return row ? this._hydratePolicyRow(row) : { ...this._defaultPolicyView(scope), schema_initialized: true };
-  }
-
-  _assertLocalCredentialCompatibleInTx(scope, fp) {
-    const otherScopeRow = this.db.prepare(`
-      SELECT account_scope FROM openai_budget_policy
-      WHERE credential_fingerprint_sha256 = ? AND account_scope != ?
-      LIMIT 1
-    `).get(fp, scope);
-    if (otherScopeRow) {
-      throw new OpenAiPolicyError(
-        `Credential fingerprint is already bound to account_scope "${otherScopeRow.account_scope}"; splitting one credential across multiple scopes is forbidden.`,
-        { code: 'CREDENTIAL_SCOPE_SPLIT_FORBIDDEN', notDispatched: true },
-      );
-    }
-    const existing = this.db.prepare('SELECT * FROM openai_budget_policy WHERE account_scope = ?').get(scope);
-    if (
-      existing &&
-      existing.credential_fingerprint_sha256 !== null &&
-      existing.credential_fingerprint_sha256 !== undefined &&
-      existing.credential_fingerprint_sha256 !== fp
-    ) {
-      throw new OpenAiPolicyError(
-        `account_scope "${scope}" is already bound to a different credential fingerprint.`,
-        { code: 'CREDENTIAL_SCOPE_MISMATCH', notDispatched: true },
-      );
-    }
-    return existing;
-  }
-
-  _bindCredentialInTx(scope, fp, now) {
-    const existing = this._assertLocalCredentialCompatibleInTx(scope, fp);
-    if (!existing) {
-      this.db.prepare(`
-        INSERT INTO openai_budget_policy (
-          account_scope, enabled, monthly_limit_cents,
-          auto_recharge_off_confirmed, hard_monthly_limit_confirmed,
-          credential_fingerprint_sha256, baseline_mode, legacy_reconciled,
-          allow_stage4_media, created_at, updated_at
-        ) VALUES (?, 0, ?, 0, 0, ?, 'unreconciled', 0, 0, ?, ?)
-      `).run(scope, DEFAULT_MONTHLY_LIMIT_CENTS, fp, now, now);
-      return;
-    }
-
-    if (existing.credential_fingerprint_sha256 !== fp) {
-      this.db.prepare(`
-        UPDATE openai_budget_policy
-        SET credential_fingerprint_sha256 = ?,
-            updated_at = ?
-        WHERE account_scope = ?
-      `).run(fp, now, scope);
-    }
-  }
-
-  bindCredentialFingerprint(accountScope, credentialFingerprintSha256, { isLiveTransport = false } = {}) {
-    this._assertWritable();
-    if (typeof isLiveTransport !== 'boolean') {
-      throw new OpenAiValidationError('isLiveTransport must be a boolean.');
-    }
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    const fp = assertSha256Hex(credentialFingerprintSha256, 'credentialFingerprintSha256');
-    if ((isLiveTransport || !this.testMode) && this._mainFile === '') {
-      throw new OpenAiPolicyError(
-        'In-memory or unbacked SQLite ledgers are forbidden on live/production OpenAI HTTP transport; use a persistent file-backed ledger.',
-        { code: 'IN_MEMORY_LEDGER_FORBIDDEN_ON_LIVE', notDispatched: true },
-      );
-    }
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      this._bindCredentialInTx(scope, fp, now);
-      return this.getPolicy(scope);
-    });
+    if (this.#owns) this.db.close();
   }
 
   configurePolicy({
-    accountScope = 'openai-default',
-    enabled = undefined,
-    monthlyLimitCents = undefined,
-    sameMonthPendingBufferCents = undefined,
-    maxSameMonthPendingRecoveryCents = undefined,
-    autoRechargeOffConfirmed = undefined,
-    hardMonthlyLimitConfirmed = undefined,
-    note = undefined,
-  } = {}) {
-    this._assertWritable();
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    if (monthlyLimitCents !== undefined) {
-      validateMonthlyLimitCents(monthlyLimitCents, 'monthlyLimitCents');
-    }
-    const pendingBufferOverride = resolveSameMonthPendingBufferOverride(
-      sameMonthPendingBufferCents, maxSameMonthPendingRecoveryCents,
-    );
-    if (enabled !== undefined && typeof enabled !== 'boolean') {
-      throw new OpenAiValidationError('enabled must be a boolean when provided.');
-    }
-    if (autoRechargeOffConfirmed !== undefined && typeof autoRechargeOffConfirmed !== 'boolean') {
-      throw new OpenAiValidationError('autoRechargeOffConfirmed must be a boolean when provided.');
-    }
-    if (hardMonthlyLimitConfirmed !== undefined && typeof hardMonthlyLimitConfirmed !== 'boolean') {
-      throw new OpenAiValidationError('hardMonthlyLimitConfirmed must be a boolean when provided.');
-    }
-    const safeNote = note !== undefined ? sanitizeSafeNote(note, 'policy_note') : undefined;
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const existing = this.db.prepare('SELECT * FROM openai_budget_policy WHERE account_scope = ?').get(scope);
-      const billing = resolveBillingPolicy(scope, existing, {
-        enabled,
+    enabled,
+    autoRechargeOffConfirmed,
+    hardMonthlyLimitConfirmed,
+    monthlyLimitCents = MAX_MONTHLY_LIMIT_CENTS,
+  }) {
+    if (!this.testMode) throw Error('禁止修改共享预算');
+    this.db
+      .prepare(`INSERT INTO openai_budget_policy(account_scope,enabled,monthly_limit_cents,
+      auto_recharge_off_confirmed,hard_monthly_limit_confirmed) VALUES(?,?,?,?,?)`)
+      .run(
+        ACCOUNT,
+        Number(enabled === true),
         monthlyLimitCents,
-        pendingBufferOverride,
-        autoRechargeOffConfirmed,
-        hardMonthlyLimitConfirmed,
-      });
-      this.db.prepare(`
-        INSERT INTO openai_budget_policy (
-          account_scope, enabled, monthly_limit_cents, same_month_pending_buffer_cents,
-          auto_recharge_off_confirmed, hard_monthly_limit_confirmed,
-          allow_stage4_media, policy_note, created_at, updated_at
-        ) VALUES ($scope, $enabled, $monthlyLimit, $pendingBuffer, $autoRechargeOff, $hardMonthlyLimit,
-                  0, $note, $now, $now)
-        ON CONFLICT(account_scope) DO UPDATE SET
-          enabled = excluded.enabled,
-          monthly_limit_cents = excluded.monthly_limit_cents,
-          same_month_pending_buffer_cents = excluded.same_month_pending_buffer_cents,
-          auto_recharge_off_confirmed = excluded.auto_recharge_off_confirmed,
-          hard_monthly_limit_confirmed = excluded.hard_monthly_limit_confirmed,
-          allow_stage4_media = 0,
-          policy_note = excluded.policy_note,
-          updated_at = excluded.updated_at
-      `).run({
-        scope,
-        ...billing,
-        note: safeNote === undefined ? existing?.policy_note ?? null : safeNote,
-        now,
-      });
-      return this.getPolicy(scope);
-    });
-  }
-
-  // Durable Batch Upload Receipts (`openai_batch_uploads`) & Private Payloads
-  // ---------------------------------------------------------------------------
-
-  _commitVerifiedBatchUploadReceipt({
-    sourceAttemptId,
-    accountScope = 'openai-default',
-    uploadedFileId,
-    apiBaseUrl,
-    origin,
-    credentialFingerprintSha256,
-    transportReceipt,
-  }) {
-    this._assertWritable();
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    const cleanFileId = assertSafeShortLabel(uploadedFileId, 'uploadedFileId', 128);
-    const cleanApiBaseUrl = assertSafeApiBaseUrl(apiBaseUrl);
-    const cleanOrigin = assertSafeOrigin(origin);
-    if (!cleanApiBaseUrl || !cleanOrigin) {
-      throw new OpenAiValidationError('apiBaseUrl and origin are required when committing a verified batch upload receipt.');
-    }
-    const cleanFp = assertSha256Hex(credentialFingerprintSha256, 'credentialFingerprintSha256');
-    if (!sourceAttemptId || typeof sourceAttemptId !== 'string' || !sourceAttemptId.trim()) {
-      throw new OpenAiValidationError('sourceAttemptId is required for a verified batch upload receipt.');
-    }
-    const cleanSourceAttempt = sourceAttemptId.trim();
-    assertSafeStoredValue(cleanSourceAttempt, 'sourceAttemptId');
-
-    if (
-      !transportReceipt ||
-      typeof transportReceipt !== 'object' ||
-      transportReceipt.method !== 'POST' ||
-      transportReceipt.httpStatus !== 200 ||
-      transportReceipt.fileId !== cleanFileId ||
-      !HEX_SHA256_RE.test(String(transportReceipt.bodySha256 || ''))
-    ) {
-      throw new OpenAiPolicyError(
-        'Verified batch upload receipt requires an observed POST /v1/files HTTP 200 transportReceipt.',
-        { code: 'UNVERIFIED_BATCH_UPLOAD_RECEIPT_FORBIDDEN' },
+        Number(autoRechargeOffConfirmed === true),
+        Number(hardMonthlyLimitConfirmed === true)
       );
-    }
-
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const attempt = this.getAttemptById(cleanSourceAttempt, { accountScope: scope });
-      if (!attempt) {
-        throw new OpenAiBudgetError(`OpenAI upload/batch attempt "${cleanSourceAttempt}" not found.`, {
-          code: 'ATTEMPT_NOT_FOUND',
-        });
-      }
-      if (attempt.status !== 'in_progress') {
-        throw new OpenAiBudgetError(
-          `Upload source attempt "${attempt.attempt_id}" is not in_progress (status="${attempt.status}").`,
-          { code: 'INVALID_STATE_TRANSITION' },
-        );
-      }
-      if (attempt.endpoint !== '/v1/files' && attempt.endpoint !== '/v1/batches') {
-        throw new OpenAiValidationError('Verified batch upload source attempt must be /v1/files or /v1/batches.');
-      }
-      if (attempt.api_base_url !== cleanApiBaseUrl || attempt.credential_fingerprint_sha256 !== cleanFp) {
-        throw new OpenAiPolicyError(
-          'Upload source attempt connection binding does not match current API route or credential.',
-          { code: 'CREDENTIAL_MISMATCH_ON_RECOVERY' },
-        );
-      }
-
-      const admittedManifest = attempt.batch_manifest;
-      if (
-        !admittedManifest ||
-        typeof admittedManifest !== 'object' ||
-        typeof admittedManifest.endpoint !== 'string' ||
-        !HEX_SHA256_RE.test(String(admittedManifest.jsonl_sha256 || '')) ||
-        !Array.isArray(admittedManifest.custom_ids) ||
-        admittedManifest.custom_ids.length < 1 ||
-        !admittedManifest.line_models ||
-        !admittedManifest.line_specs ||
-        !Number.isSafeInteger(admittedManifest.estimated_reservation_cents) ||
-        admittedManifest.estimated_reservation_cents < 1
-      ) {
-        throw new OpenAiValidationError('Admitted upload attempt is missing a complete batch_manifest.');
-      }
-
-      if (admittedManifest.uploaded_file_id && admittedManifest.uploaded_file_id !== cleanFileId) {
-        throw new OpenAiBudgetError(
-          `Attempt "${attempt.attempt_id}" already recorded uploaded_file_id "${admittedManifest.uploaded_file_id}".`,
-          { code: 'BATCH_UPLOADED_FILE_ID_IMMUTABLE' },
-        );
-      }
-
-      const mergedManifest = {
-        ...admittedManifest,
-        input_file_id: cleanFileId,
-        uploaded_file_id: cleanFileId,
-      };
-      const manifestJson = serializeBatchManifest(mergedManifest);
-
-      const existing = this.db.prepare(`
-        SELECT * FROM openai_batch_uploads
-        WHERE account_scope = ? AND uploaded_file_id = ?
-      `).get(scope, cleanFileId);
-      if (existing) {
-        if (
-          existing.jsonl_sha256 !== admittedManifest.jsonl_sha256 ||
-          existing.endpoint !== admittedManifest.endpoint ||
-          existing.api_base_url !== cleanApiBaseUrl ||
-          existing.credential_fingerprint_sha256 !== cleanFp
-        ) {
-          throw new OpenAiBudgetError(
-            `Batch uploaded_file_id "${cleanFileId}" is already bound to a different jsonl_sha256, endpoint, route, or credential.`,
-            { code: 'BATCH_UPLOADED_FILE_ID_IMMUTABLE' },
-          );
-        }
-      } else {
-        this.db.prepare(`
-          INSERT INTO openai_batch_uploads (
-            account_scope, uploaded_file_id, endpoint, origin, api_base_url,
-            credential_fingerprint_sha256, jsonl_sha256, line_count,
-            estimated_reservation_cents, manifest_json, source_attempt_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          scope,
-          cleanFileId,
-          admittedManifest.endpoint,
-          cleanOrigin,
-          cleanApiBaseUrl,
-          cleanFp,
-          admittedManifest.jsonl_sha256,
-          admittedManifest.custom_ids.length,
-          admittedManifest.estimated_reservation_cents,
-          manifestJson,
-          attempt.attempt_id,
-          now,
-        );
-      }
-
-      if (attempt.endpoint === '/v1/files') {
-        const safeReceiptJson = canonicalJson({
-          id: cleanFileId,
-          object: 'file',
-          purpose: 'batch',
-          jsonl_sha256: admittedManifest.jsonl_sha256,
-          body_sha256: transportReceipt.bodySha256,
-        });
-        this.db.prepare(`
-          UPDATE openai_request_ledger
-          SET status = 'completed',
-              content_status = 'usable',
-              usage_cost_micros = 0,
-              provider_response_id = ?,
-              http_status = 200,
-              batch_manifest_json = ?,
-              raw_receipt_json = ?,
-              raw_receipt_sha256 = ?,
-              original_body_sha256 = ?,
-              updated_at = ?,
-              finished_at = COALESCE(finished_at, ?)
-          WHERE attempt_id = ?
-        `).run(
-          cleanFileId,
-          manifestJson,
-          safeReceiptJson,
-          sha256Hex(safeReceiptJson),
-          transportReceipt.bodySha256,
-          now,
-          now,
-          attempt.attempt_id,
-        );
-      } else {
-        this.db.prepare(`
-          UPDATE openai_request_ledger
-          SET batch_manifest_json = ?,
-              updated_at = ?
-          WHERE attempt_id = ?
-        `).run(manifestJson, now, attempt.attempt_id);
-      }
-
-      return this.getVerifiedBatchUpload(scope, cleanFileId);
-    });
   }
 
-  getVerifiedBatchUpload(accountScope, uploadedFileId) {
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    if (typeof uploadedFileId !== 'string' || !uploadedFileId.trim()) return null;
-    if (!this._hasTable('openai_batch_uploads')) return null;
-    const row = this.db.prepare(`
-      SELECT * FROM openai_batch_uploads
-      WHERE account_scope = ? AND uploaded_file_id = ?
-    `).get(scope, uploadedFileId.trim());
-    if (!row) return null;
-    let parsedManifest = null;
-    try { parsedManifest = JSON.parse(row.manifest_json); } catch { parsedManifest = null; }
-    return {
-      ...row,
-      manifest: parsedManifest,
-    };
-  }
-
-  /**
-   * Persist exact original response bytes in `openai_private_payloads` and immediately
-   * readback-verify `sha256Hex(raw_bytes) === raw_sha256` (`P0-24`).
-   * Refuses storage (returning `{ stored: false }`) if raw bytes contain unredacted secrets/PII.
-   */
-  savePrivatePayload(attemptId, stage, rawBytes, { literalSecret = null } = {}) {
-    this._assertWritable();
-    if (typeof attemptId !== 'string' || !attemptId.trim()) {
-      throw new OpenAiValidationError('attemptId must be a nonempty string.');
-    }
-    const cleanAttemptId = attemptId.trim();
-    const cleanStage = assertSafeShortLabel(stage, 'stage', 64);
-    const buf = Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(rawBytes ?? '');
-    const utf8View = buf.toString('utf8');
-
-    if (literalSecret && typeof literalSecret === 'string' && literalSecret.length >= 4 && utf8View.includes(literalSecret)) {
-      return { stored: false, reason: 'literal_secret_detected', raw_sha256: sha256Hex(buf) };
-    }
-    if (detectRawPii(utf8View) !== null || containsRawEmail(utf8View) || containsSecretToken(utf8View)) {
-      return { stored: false, reason: 'pii_or_secret_token_detected', raw_sha256: sha256Hex(buf) };
-    }
-
-    const expectedSha = sha256Hex(buf);
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      this.db.prepare(`
-        INSERT INTO openai_private_payloads (
-          attempt_id, stage, raw_bytes, raw_sha256, byte_length, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(attempt_id, stage) DO NOTHING
-      `).run(cleanAttemptId, cleanStage, buf, expectedSha, buf.length, now);
-
-      const readback = this.db.prepare(`
-        SELECT raw_bytes, raw_sha256, byte_length
-        FROM openai_private_payloads
-        WHERE attempt_id = ? AND stage = ?
-      `).get(cleanAttemptId, cleanStage);
-
-      if (!readback || readback.raw_bytes === null || readback.raw_bytes === undefined) {
-        return { stored: false, reason: 'readback_missing', raw_sha256: expectedSha };
-      }
-      const rbBuf = Buffer.isBuffer(readback.raw_bytes)
-        ? readback.raw_bytes
-        : Buffer.from(readback.raw_bytes);
-      const actualSha = sha256Hex(rbBuf);
-      if (actualSha !== readback.raw_sha256 || rbBuf.length !== Number(readback.byte_length)) {
-        return { stored: false, reason: 'readback_sha256_mismatch', raw_sha256: expectedSha };
-      }
-      return {
-        stored: true,
-        attempt_id: cleanAttemptId,
-        stage: cleanStage,
-        raw_sha256: String(readback.raw_sha256),
-        byte_length: rbBuf.length,
-        private_receipt_ref: `openai-private:${cleanAttemptId}:${cleanStage}`,
-      };
-    });
-  }
-
-  getVerifiedPrivatePayload(attemptId, stage = 'response_post', { accountScope = null } = {}) {
-    if (typeof attemptId !== 'string' || !attemptId.trim()) return null;
-    const cleanAttemptId = attemptId.trim();
-    const cleanStage = assertSafeShortLabel(stage, 'stage', 64);
-    if (accountScope !== null && accountScope !== undefined) {
-      const attempt = this.getAttemptById(cleanAttemptId, { accountScope });
-      if (!attempt) return null;
-    }
-    if (!this._hasTable('openai_private_payloads')) return null;
-    const row = this.db.prepare(`
-      SELECT attempt_id, stage, raw_bytes, raw_sha256, byte_length, created_at
-      FROM openai_private_payloads
-      WHERE attempt_id = ? AND stage = ?
-    `).get(cleanAttemptId, cleanStage);
-    if (!row || row.raw_bytes === null || row.raw_bytes === undefined) return null;
-    const buf = Buffer.from(row.raw_bytes);
-    if (sha256Hex(buf) !== row.raw_sha256) {
-      throw new OpenAiBudgetError(
-        `Stored private payload for attempt "${cleanAttemptId}" stage "${cleanStage}" failed SHA-256 readback verification.`,
-        { code: 'PRIVATE_PAYLOAD_CORRUPTED' },
-      );
-    }
-    return {
-      attempt_id: row.attempt_id,
-      stage: row.stage,
-      raw_bytes: buf,
-      raw_sha256: row.raw_sha256,
-      byte_length: buf.length,
-      created_at: row.created_at,
-    };
-  }
-
-  verifyLegacyAttemptConnectionBinding(attemptId, {
-    accountScope = 'openai-default',
-    apiBaseUrl,
-    credentialFingerprintSha256,
-    note,
-  } = {}) {
-    this._assertWritable();
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    const cleanApiBaseUrl = assertSafeApiBaseUrl(apiBaseUrl);
-    if (!cleanApiBaseUrl) {
-      throw new OpenAiValidationError('apiBaseUrl is required to verify legacy attempt connection binding.');
-    }
-    const cleanOrigin = assertSafeOrigin(new URL(cleanApiBaseUrl).origin);
-    const cleanFp = assertSha256Hex(credentialFingerprintSha256, 'credentialFingerprintSha256');
-    const cleanNote = sanitizeSafeNote(note, 'reconciliation_note');
-    if (!cleanNote) {
-      throw new OpenAiValidationError('A nonempty operator note is required.');
-    }
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const existing = this.getAttemptById(attemptId, { accountScope: scope });
-      if (!existing) {
-        throw new OpenAiBudgetError(`Attempt "${attemptId}" not found.`, { code: 'ATTEMPT_NOT_FOUND' });
-      }
-      if (existing.api_base_url && existing.api_base_url !== cleanApiBaseUrl) {
-        throw new OpenAiPolicyError('Attempt already has a bound api_base_url that cannot be overwritten.', {
-          code: 'API_BASE_URL_MISMATCH_ON_RECOVERY',
-        });
-      }
-      if (existing.origin && existing.origin !== cleanOrigin) {
-        throw new OpenAiPolicyError('Attempt already has a bound origin that cannot be overwritten.', {
-          code: 'ORIGIN_MISMATCH_ON_RECOVERY',
-        });
-      }
-      if (existing.credential_fingerprint_sha256 && existing.credential_fingerprint_sha256 !== cleanFp) {
-        throw new OpenAiPolicyError('Attempt already has a bound credential_fingerprint_sha256 that cannot be overwritten.', {
-          code: 'CREDENTIAL_MISMATCH_ON_RECOVERY',
-        });
-      }
-      this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET origin = ?,
-            api_base_url = ?,
-            credential_fingerprint_sha256 = ?,
-            reconciliation_note = COALESCE(reconciliation_note || ' | ', '') || ?,
-            updated_at = ?
-        WHERE attempt_id = ?
-      `).run(cleanOrigin, cleanApiBaseUrl, cleanFp, cleanNote, now, existing.attempt_id);
-      return this.getAttemptById(existing.attempt_id);
-    });
-  }
-
-  // ---------------------------------------------------------------------------
-  // Atomic Reservation, Submission Fence & Lifecycle Transitions
-  // ---------------------------------------------------------------------------
-
-  _hydrateAttemptRow(row) {
-    if (!row) return null;
-    let usage = null;
-    let provisionalUsage = null;
-    let rawReceipt = null;
-    let batchManifest = null;
-    let responseFormat = null;
-    let deleteAckReceipt = null;
-    let cleanup404Receipt = null;
-    let recoveryHistory = [];
-    if (row.usage_json !== undefined && row.usage_json !== null) {
-      try { usage = JSON.parse(row.usage_json); } catch { usage = null; }
-    }
-    if (row.provisional_usage_json !== undefined && row.provisional_usage_json !== null) {
-      try { provisionalUsage = JSON.parse(row.provisional_usage_json); } catch { provisionalUsage = null; }
-    }
-    if (row.raw_receipt_json !== undefined && row.raw_receipt_json !== null) {
-      try { rawReceipt = JSON.parse(row.raw_receipt_json); } catch { rawReceipt = null; }
-    }
-    if (row.batch_manifest_json !== undefined && row.batch_manifest_json !== null) {
-      try { batchManifest = JSON.parse(row.batch_manifest_json); } catch { batchManifest = null; }
-    }
-    if (row.response_format_json !== undefined && row.response_format_json !== null) {
-      try { responseFormat = JSON.parse(row.response_format_json); } catch { responseFormat = null; }
-    }
-    if (row.delete_ack_receipt_json !== undefined && row.delete_ack_receipt_json !== null) {
-      try { deleteAckReceipt = JSON.parse(row.delete_ack_receipt_json); } catch { deleteAckReceipt = null; }
-    }
-    if (row.cleanup_404_receipt_json !== undefined && row.cleanup_404_receipt_json !== null) {
-      try { cleanup404Receipt = JSON.parse(row.cleanup_404_receipt_json); } catch { cleanup404Receipt = null; }
-    }
-    if (row.recovery_history_json !== undefined && row.recovery_history_json !== null) {
-      try {
-        const parsed = JSON.parse(row.recovery_history_json);
-        if (Array.isArray(parsed)) recoveryHistory = parsed;
-      } catch {
-        recoveryHistory = [];
-      }
-    }
-    const inferredCleanupReq =
-      row.cleanup_required === 1 ||
-      ((row.cleanup_status === 'pending_cleanup' || row.cleanup_status === 'delete_failed') &&
-        row.status !== 'not_submitted' &&
-        row.status !== 'rejected');
-    return {
-      ...row,
-      billing_status: row.status,
-      domain_validation_status: row.domain_validation_status ?? null,
-      domain_validation_error: row.domain_validation_error ?? null,
-      store_mode: row.store_mode !== undefined && row.store_mode !== null ? Number(row.store_mode) : 1,
-      background_mode: row.background_mode === 1,
-      background_cancel_dispatched_at: row.background_cancel_dispatched_at ?? null,
-      background_delete_dispatched_at: row.background_delete_dispatched_at ?? null,
-      background_usage_floor_micros: row.background_usage_floor_micros ?? null,
-      cleanup_required: Boolean(inferredCleanupReq),
-      confirmed_zero_charge: row.confirmed_zero_charge === 1,
-      confirmed_not_created_remotely: row.confirmed_not_created_remotely === 1,
-      usage,
-      provisional_usage: provisionalUsage,
-      raw_receipt: rawReceipt,
-      batch_manifest: batchManifest,
-      response_format: responseFormat,
-      delete_ack_receipt: deleteAckReceipt,
-      cleanup_404_receipt: cleanup404Receipt,
-      recovery_history: recoveryHistory,
-    };
-  }
-
-  getAttemptById(attemptId, { accountScope = null } = {}) {
-    if (typeof attemptId !== 'string' || !attemptId.trim()) {
-      return null;
-    }
-    if (!this._hasTable('openai_request_ledger')) return null;
-    const key = attemptId.trim();
-    const row = this.db.prepare('SELECT * FROM openai_request_ledger WHERE attempt_id = ?').get(key);
-    if (!row) return null;
-    if (accountScope !== null && accountScope !== undefined) {
-      const scope = assertSafeOpenAiAccountScope(accountScope);
-      if (row.account_scope !== scope) {
-        throw new OpenAiBudgetError(
-          `Attempt "${sanitizeDiagnosticText(key)}" is not accessible under account_scope "${scope}".`,
-          { code: 'ATTEMPT_SCOPE_MISMATCH' },
-        );
-      }
-    }
-    return this._hydrateAttemptRow(row);
-  }
-
-  getAttemptByLogicalId(logicalRequestId, scopeOrOptions = null) {
-    if (typeof logicalRequestId !== 'string' || !logicalRequestId.trim()) {
-      return null;
-    }
-    if (!this._hasTable('openai_request_ledger')) return null;
-    const key = logicalRequestId.trim();
-    const rawScope =
-      scopeOrOptions && typeof scopeOrOptions === 'object' && !Array.isArray(scopeOrOptions)
-        ? (scopeOrOptions.accountScope ?? null)
-        : scopeOrOptions;
-    const row = this.db.prepare('SELECT * FROM openai_request_ledger WHERE logical_request_id = ?').get(key);
-    if (!row) return null;
-    if (rawScope !== null && rawScope !== undefined) {
-      const scope = assertSafeOpenAiAccountScope(rawScope);
-      if (row.account_scope !== scope) {
-        throw new OpenAiBudgetError(
-          `Logical request "${sanitizeDiagnosticText(key)}" is not accessible under account_scope "${scope}".`,
-          { code: 'ATTEMPT_SCOPE_MISMATCH' },
-        );
-      }
-    }
-    return this._hydrateAttemptRow(row);
-  }
-
-  getAttemptByProviderResponseId(providerResponseId, {
-    accountScope = 'openai-default',
-    endpoint = '/v1/responses',
-  } = {}) {
-    const id = assertSafeProviderResourceId(providerResponseId);
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    const cleanEndpoint = assertSafeShortLabel(endpoint, 'endpoint');
-    if (!this._hasTable('openai_request_ledger')) return null;
-    if (this.readOnly && !this.db.prepare('PRAGMA table_info("openai_request_ledger")').all()
-      .some(column => column.name === 'provider_response_id')) {
-      return null;
-    }
-    const row = this.db.prepare(`
-      SELECT * FROM openai_request_ledger
-      WHERE endpoint = ? AND provider_response_id = ? AND account_scope = ?
-    `).get(cleanEndpoint, id, scope);
-    return this._hydrateAttemptRow(row);
-  }
-
-  getAttempt(selector, { accountScope = null } = {}) {
-    const options = { accountScope };
-    return this.getAttemptById(selector, options) ?? this.getAttemptByLogicalId(selector, options);
-  }
-
-  findBatchLineAttemptByWorkflowId(workflowIds, {
-    accountScope = 'openai-default',
-    batchId = null,
-    customId = null,
-  } = {}) {
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    if (!this._hasTable('openai_request_ledger')) return null;
-    const cols = new Set(
-      this.db.prepare('PRAGMA table_info("openai_request_ledger")').all().map(c => String(c.name)),
+  #policy() {
+    return (
+      this.db
+        .prepare(`SELECT enabled,monthly_limit_cents,auto_recharge_off_confirmed,
+      hard_monthly_limit_confirmed,credential_fingerprint_sha256,legacy_reconciled_month_utc,legacy_carryover_cents
+      FROM openai_budget_policy WHERE account_scope=?`)
+        .get(ACCOUNT) ?? {}
     );
-    if (!cols.has('batch_manifest_json')) return null;
-
-    const rawList = Array.isArray(workflowIds) ? workflowIds : (workflowIds ? [workflowIds] : []);
-    const wantedIds = rawList
-      .filter(id => typeof id === 'string' && id.trim().length > 0)
-      .map(id => id.trim());
-    const wantedSet = new Set(wantedIds);
-    const cleanBatchId = typeof batchId === 'string' && batchId.trim() ? batchId.trim() : null;
-    const cleanCustomId = typeof customId === 'string' && customId.trim() ? customId.trim() : null;
-    if (wantedSet.size === 0 && (!cleanBatchId || !cleanCustomId)) return null;
-
-    const rows = this.db.prepare(`
-      SELECT * FROM openai_request_ledger
-      WHERE endpoint = '/v1/batches'
-        AND account_scope = ?
-        AND batch_manifest_json IS NOT NULL
-        AND status != 'not_submitted'
-      ORDER BY created_at DESC, attempt_id DESC
-    `).all(scope);
-
-    for (const bRow of rows) {
-      if (cleanBatchId && bRow.provider_response_id !== cleanBatchId) continue;
-      let manifest = null;
-      try { manifest = JSON.parse(bRow.batch_manifest_json); } catch { manifest = null; }
-      if (!manifest || typeof manifest !== 'object') continue;
-      if (batchNeverDispatched(bRow, manifest)) continue;
-
-      const lineSpecs = manifest.line_specs && typeof manifest.line_specs === 'object'
-        ? manifest.line_specs
-        : {};
-      if (cleanBatchId && cleanCustomId && Object.hasOwn(lineSpecs, cleanCustomId)) {
-        const spec = lineSpecs[cleanCustomId];
-        const lineWfId = spec?.workflow_context?.logical_request_id ?? null;
-        if (wantedSet.size === 0 || (lineWfId && wantedSet.has(lineWfId))) {
-          return {
-            batchAttempt: this._hydrateAttemptRow(bRow),
-            customId: cleanCustomId,
-            lineSpec: spec,
-            matchedLogicalRequestId: lineWfId,
-          };
-        }
-      }
-      for (const [cid, spec] of Object.entries(lineSpecs)) {
-        if (cleanCustomId && cid !== cleanCustomId) continue;
-        const lineWfId = spec?.workflow_context?.logical_request_id ?? null;
-        if (lineWfId && wantedSet.has(lineWfId)) {
-          return {
-            batchAttempt: this._hydrateAttemptRow(bRow),
-            customId: cid,
-            lineSpec: spec,
-            matchedLogicalRequestId: lineWfId,
-          };
-        }
-      }
-    }
-    return null;
   }
 
-  recordDomainValidationOutcome(attemptIdOrLogicalId, {
-    valid,
-    reason = null,
-    accountScope = null,
-  } = {}) {
-    if (typeof valid !== 'boolean') {
-      throw new OpenAiValidationError('recordDomainValidationOutcome requires boolean valid.');
-    }
-    if (this.readOnly) {
-      return this.getAttempt(attemptIdOrLogicalId, { accountScope });
-    }
-    if (!this._hasTable('openai_request_ledger')) return null;
-    const cols = new Set(
-      this.db.prepare('PRAGMA table_info("openai_request_ledger")').all().map(c => String(c.name)),
-    );
-    if (!cols.has('domain_validation_status')) {
-      return this.getAttempt(attemptIdOrLogicalId, { accountScope });
-    }
-    const cleanReason = valid ? null : sanitizeSafeNote(reason, 'domain_validation_error');
-    const nextDomainStatus = valid ? 'valid' : 'invalid';
-    const now = this._nowIso();
-    return this._withImmediateTx(() => {
-      const existing = this.getAttempt(attemptIdOrLogicalId, { accountScope });
-      if (!existing) return null;
-      this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET domain_validation_status = ?,
-            domain_validation_error = ?,
-            updated_at = ?
-        WHERE attempt_id = ?
-      `).run(nextDomainStatus, cleanReason, now, existing.attempt_id);
-      return this.getAttemptById(existing.attempt_id);
-    });
-  }
-
-  getActiveFences(accountScope = null) {
-    const scope = accountScope == null ? null : assertSafeOpenAiAccountScope(accountScope);
-    return this._readSpendRows(scope).map(row => this._hydrateAttemptRow(row));
-  }
-
-  _lookupMonthCarryoverCents(scope, targetMonth, policy) {
-    if (this._hasTable('openai_legacy_carryover')) {
-      const row = this.db.prepare(`
-        SELECT carryover_cents FROM openai_legacy_carryover
-        WHERE account_scope = ? AND month_utc = ?
-      `).get(scope, targetMonth);
-      if (row && Number.isSafeInteger(row.carryover_cents) && row.carryover_cents >= 0) {
-        return row.carryover_cents;
-      }
-    }
-    return policy.legacy_reconciled_month_utc === targetMonth ? policy.legacy_carryover_cents : 0;
-  }
-
-  /**
-   * Sum realized spend and record older unresolved attempts for reconciliation.
-   */
-  getMonthlySummary({ accountScope = 'openai-default', monthUtc = currentMonthUtc(this._nowDate()) } = {}) {
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    const targetMonth = assertValidMonthUtc(monthUtc, 'monthUtc');
-    const policy = this.getPolicy(scope);
-    const cappedMonthlyLimitCents = Math.min(
-      MAX_MONTHLY_LIMIT_CENTS,
-      Math.max(0, Number.isSafeInteger(policy.monthly_limit_cents) ? policy.monthly_limit_cents : 0),
-    );
-    const sameMonthPendingBufferCents = isValidSameMonthPendingBuffer(policy.same_month_pending_buffer_cents)
-      ? policy.same_month_pending_buffer_cents
-      : 0;
-    const legacyCarryoverCents = this._lookupMonthCarryoverCents(scope, targetMonth, policy);
-    const relevantRows = this._readSpendRows(scope, targetMonth);
-
-    let sameMonthActiveReservedCents = 0;
-    let sameMonthPendingRecoveryCents = 0;
-    let sameMonthUnconfirmedFailureCents = 0;
-    let sameMonthKnownUsageMicros = 0;
-    let sameMonthUnbilledUsageMicros = 0;
-    let sameMonthPostedBilledCents = 0;
-    let sameMonthPostedEffectiveCents = 0;
-    const fencingAttempts = [];
-    const archivedPriorMonthTimeouts = [];
-    const statusCounts = Object.create(null);
-
-    for (const row of relevantRows) {
-      if (row.month_utc === targetMonth) {
-        incrementHistogramCount(statusCounts, row.status, 1);
-      }
-
-      const unconfirmedRejectedFence =
-        row.status === 'rejected' &&
-        row.confirmed_zero_charge !== 1 &&
-        (row.usage_cost_micros === null || row.usage_cost_micros === undefined) &&
-        !(row.posted_billed_cents !== null && row.posted_billed_cents !== undefined && row.posted_billed_cents > 0);
-
-      if (
-        row.status === 'in_progress' ||
-        row.status === 'pending_recovery' ||
-        unconfirmedRejectedFence
-      ) {
-        const usageCeil = row.usage_cost_micros !== null && row.usage_cost_micros !== undefined
-          ? microsToCeilingCents(row.usage_cost_micros)
-          : 0;
-        const provCeil = row.provisional_usage_cost_micros !== null && row.provisional_usage_cost_micros !== undefined
-          ? microsToCeilingCents(row.provisional_usage_cost_micros)
-          : 0;
-        const posted = row.posted_billed_cents !== null && row.posted_billed_cents !== undefined
-          ? row.posted_billed_cents
-          : 0;
-        const backgroundUsageCeil = microsToCeilingCents(row.background_usage_floor_micros ?? 0);
-        // Slimmed local budget policy: count ONLY actual observed/billed spend, never speculative upfront reserved_cents.
-        const realizedHoldCents = Math.max(usageCeil, provCeil, posted, backgroundUsageCeil);
-
-        if (row.month_utc !== targetMonth) {
-          // Auto-archive historical prior-month timeouts/unresolved attempts without locking out or charging the new month.
-          archivedPriorMonthTimeouts.push({
-            attempt_id: row.attempt_id,
-            logical_request_id: row.logical_request_id,
-            status: row.status,
-            month_utc: row.month_utc,
-            realized_cents: realizedHoldCents,
-            provider_response_id: row.provider_response_id ?? null,
-            diagnostic_reason: row.diagnostic_reason ?? null,
-          });
-          continue;
-        }
-
-        fencingAttempts.push({
-          attempt_id: row.attempt_id,
-          logical_request_id: row.logical_request_id,
-          status: row.status,
-          cleanup_required: Boolean(
-            row.cleanup_required === 1 ||
-            row.cleanup_status === 'pending_cleanup' ||
-            row.cleanup_status === 'delete_failed',
-          ),
-          cleanup_status: row.cleanup_status ?? null,
-          month_utc: row.month_utc,
-          reserved_cents: realizedHoldCents,
-          provider_response_id: row.provider_response_id ?? null,
-          diagnostic_reason: row.diagnostic_reason ?? null,
-        });
-        if (row.status === 'pending_recovery') sameMonthPendingRecoveryCents += realizedHoldCents;
-        if (unconfirmedRejectedFence) {
-          sameMonthUnconfirmedFailureCents += realizedHoldCents;
-        } else {
-          sameMonthActiveReservedCents += realizedHoldCents;
-        }
-        const knownOrProv = Math.max(
-          row.usage_cost_micros ?? 0,
-          row.provisional_usage_cost_micros ?? 0,
-          row.background_usage_floor_micros ?? 0,
-        );
-        if (
-          row.usage_cost_micros !== null ||
-          row.provisional_usage_cost_micros !== null ||
-          (row.background_usage_floor_micros ?? 0) > 0
-        ) {
-          sameMonthKnownUsageMicros += knownOrProv;
-        }
-        if (row.posted_billed_cents !== null && row.posted_billed_cents !== undefined) {
-          sameMonthPostedBilledCents += row.posted_billed_cents;
-          sameMonthPostedEffectiveCents += Math.max(row.posted_billed_cents, usageCeil, provCeil, backgroundUsageCeil);
-        } else if (knownOrProv > 0) {
-          sameMonthUnbilledUsageMicros += knownOrProv;
-        }
-        continue;
-      }
-
-      if (row.month_utc !== targetMonth) continue;
+  getMonthlySummary({ monthUtc = currentMonth() } = {}) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(monthUtc)) throw Error('月份无效');
+    const policy = this.#policy();
+    const limit = policy.monthly_limit_cents ?? 0;
+    if (!Number.isSafeInteger(limit) || limit < 0 || limit > MAX_MONTHLY_LIMIT_CENTS)
+      blocked('MONTHLY_LIMIT_EXCEEDS_CEILING');
+    const carry =
+      this.db
+        .prepare(`SELECT carryover_cents FROM openai_legacy_carryover
+      WHERE account_scope=? AND month_utc=?`)
+        .get(ACCOUNT, monthUtc)?.carryover_cents ??
+      (policy.legacy_reconciled_month_utc === monthUtc ? policy.legacy_carryover_cents : 0);
+    let posted = 0,
+      pooled = 0,
+      additional = 0,
+      unpriced = 0;
+    const pending = [],
+      previous = [];
+    // Read the meters, never the model verdicts. Old attempts remain locked
+    // after rollover, but only the selected UTC month consumes its allowance.
+    const rows = this.db
+      .prepare(`SELECT attempt_id,month_utc,status,confirmed_zero_charge,
+      ${this.#billed} AS posted,usage_cost_micros,provisional_usage_cost_micros,background_usage_floor_micros,
+      endpoint,model,service_tier,reserved_cents,estimated_input_tokens,max_output_tokens,
+      max_web_search_calls,batch_manifest_json FROM openai_request_ledger WHERE account_scope=?
+      AND (month_utc=? OR status IN ('in_progress','pending_recovery','rejected'))`)
+      .iterate(ACCOUNT, monthUtc);
+    for (const row of rows) {
       if (row.status === 'not_submitted') continue;
-
-      const hasAuthoritativeUsage = row.usage_cost_micros !== null && row.usage_cost_micros !== undefined;
-      const rowKnownOrProvMicros = hasAuthoritativeUsage
-        ? row.usage_cost_micros
-        : Math.max(
-            row.provisional_usage_cost_micros ?? 0,
-            row.background_usage_floor_micros ?? 0,
-          );
-      if (
-        hasAuthoritativeUsage ||
-        row.provisional_usage_cost_micros !== null ||
-        (row.background_usage_floor_micros ?? 0) > 0
-      ) {
-        sameMonthKnownUsageMicros += rowKnownOrProvMicros;
-      }
-      if (row.posted_billed_cents !== null && row.posted_billed_cents !== undefined) {
-        sameMonthPostedBilledCents += row.posted_billed_cents;
-      }
-
-      const rowEffectiveCeil = microsToCeilingCents(rowKnownOrProvMicros);
-
-      if (row.status === 'completed') {
-        if (row.posted_billed_cents !== null && row.posted_billed_cents !== undefined) {
-          sameMonthPostedEffectiveCents += Math.max(row.posted_billed_cents, rowEffectiveCeil);
-        } else if (rowKnownOrProvMicros > 0) {
-          sameMonthUnbilledUsageMicros += rowKnownOrProvMicros;
-        }
+      const open = held(row);
+      if (row.month_utc !== monthUtc) {
+        if (open) previous.push(row.attempt_id);
         continue;
       }
-
-      if (row.status === 'rejected' || row.status === 'failed_known') {
-        if (
-          row.confirmed_zero_charge === 1 &&
-          !(row.posted_billed_cents > 0) &&
-          !(row.usage_cost_micros > 0) &&
-          !(row.provisional_usage_cost_micros > 0) &&
-          !(hasAuthoritativeUsage ? false : (row.background_usage_floor_micros ?? 0) > 0)
-        ) {
-          continue;
-        }
-        if (row.posted_billed_cents !== null && row.posted_billed_cents !== undefined && row.posted_billed_cents > 0) {
-          sameMonthPostedEffectiveCents += Math.max(row.posted_billed_cents, rowEffectiveCeil);
-        } else if (rowKnownOrProvMicros > 0) {
-          sameMonthUnbilledUsageMicros += rowKnownOrProvMicros;
-        }
+      const micros = observedMicros(row);
+      const cents = Math.max(row.posted ?? 0, ceilingCents(micros));
+      const billed = row.posted > 0 || (row.posted != null && (open || row.status === 'completed'));
+      if (billed) posted += cents;
+      else pooled += micros;
+      if (!open) continue;
+      pending.push(row.attempt_id);
+      let estimate;
+      try {
+        estimate = estimateCents(row);
+      } catch {
+        /* Missing tariff or invalid bounds block admission. */
       }
+      if (estimate == null) unpriced++;
+      else additional += Math.max(0, estimate * MICROS_PER_CENT - (billed ? cents * MICROS_PER_CENT : micros));
     }
-
-    const sameMonthKnownUsageCentsCeiling = microsToCeilingCents(sameMonthKnownUsageMicros);
-    const sameMonthUnbilledUsageCentsCeiling = microsToCeilingCents(sameMonthUnbilledUsageMicros);
-    const currentMonthCommittedCents =
-      sameMonthPostedEffectiveCents +
-      sameMonthUnbilledUsageCentsCeiling;
-    const effectiveCommittedCents =
-      legacyCarryoverCents +
-      currentMonthCommittedCents;
-    // Slimmed local budget policy: never globally lock out the entire account on a timeout or cross-month hold;
-    // duplicate retries remain blocked per-request via DUPLICATE_LOGICAL_REQUEST and DUPLICATE_PENDING_PAYLOAD.
+    // Pool unposted micros before rounding, including the part already observed
+    // on pending requests. Never count the same bill and reservation twice.
+    const committed = carry + posted + ceilingCents(pooled);
+    const exposure = unpriced ? null : ceilingCents(pooled + additional) - ceilingCents(pooled);
     return {
-      account_scope: scope,
-      month_utc: targetMonth,
-      enabled: policy.enabled,
-      legacy_reconciled: policy.legacy_reconciled,
-      monthly_limit_cents: cappedMonthlyLimitCents,
-      same_month_pending_buffer_cents: sameMonthPendingBufferCents,
-      legacy_carryover_cents: legacyCarryoverCents,
-      prior_months_unresolved_reserved_cents: 0,
-      cross_month_fenced_cents: 0,
-      same_month_active_reserved_cents: sameMonthActiveReservedCents,
-      same_month_pending_recovery_cents: sameMonthPendingRecoveryCents,
-      same_month_unconfirmed_failure_reserved_cents: sameMonthUnconfirmedFailureCents,
-      same_month_known_usage_micros: sameMonthKnownUsageMicros,
-      same_month_known_usage_cents_ceiling: sameMonthKnownUsageCentsCeiling,
-      same_month_posted_billed_cents: sameMonthPostedBilledCents,
-      current_month_committed_cents: currentMonthCommittedCents,
-      effective_committed_cents: effectiveCommittedCents,
-      remaining_cents: Math.max(0, cappedMonthlyLimitCents - effectiveCommittedCents),
-      fenced: false,
-      active_attempt_count: fencingAttempts.length,
-      blocking_attempt_ids: [],
-      fencing_attempts: fencingAttempts,
-      archived_prior_month_timeouts: archivedPriorMonthTimeouts,
-      status_counts: statusCounts,
+      account_scope: ACCOUNT,
+      month_utc: monthUtc,
+      monthly_limit_cents: limit,
+      legacy_carryover_cents: carry,
+      effective_committed_cents: committed,
+      pending_exposure_cents: exposure,
+      remaining_cents: unpriced ? 0 : Math.max(0, limit - committed - exposure),
+      active_attempt_count: pending.length,
+      unpriced_pending_count: unpriced,
+      pending_attempt_ids: pending,
+      archived_prior_month_timeouts: previous,
     };
   }
 
-  getStatus({ accountScope = 'openai-default', monthUtc = currentMonthUtc(this._nowDate()) } = {}) {
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    const policy = this.getPolicy(scope);
-    const monthly = this.getMonthlySummary({ accountScope: scope, monthUtc });
-    const totalRequests = this._hasTable('openai_request_ledger')
-      ? this.db.prepare('SELECT COUNT(*) AS c FROM openai_request_ledger WHERE account_scope = ?').get(scope).c
-      : 0;
-    return {
-      db_path: sanitizeDisplayPath(this.dbPath),
-      read_only: this.readOnly,
-      test_mode: this.testMode,
-      schema_initialized: policy.schema_initialized,
-      policy,
-      monthly,
-      total_requests: totalRequests,
-      active_fences: monthly.fencing_attempts,
-    };
+  getAttemptById(id) {
+    return this.db
+      .prepare(`SELECT attempt_id,logical_request_id,endpoint,model,account_scope,status,provider_response_id,
+      origin,api_base_url,credential_fingerprint_sha256,payload_sha256,content_status,reserved_cents,usage_cost_micros,
+      provisional_usage_cost_micros,background_usage_floor_micros,${this.#billed} AS posted,confirmed_zero_charge,
+      raw_receipt_sha256,original_body_sha256,month_utc FROM openai_request_ledger
+      WHERE attempt_id=? AND account_scope=?`)
+      .get(id, ACCOUNT);
   }
 
-  /**
-   * Record a local `not_submitted` audit row (0 cents reserved) without dispatching.
-   */
-  _checkLockedLogicalIdCollisionsInTx(scope, cleanLogicalId, lockedLogicalIds) {
-    const checkSet = new Set([cleanLogicalId]);
-    if (Array.isArray(lockedLogicalIds)) {
-      for (const id of lockedLogicalIds) {
-        if (typeof id === 'string' && id.trim()) {
-          checkSet.add(id.trim());
-        }
-      }
-    }
-
-    for (const candidateId of checkSet) {
-      if (candidateId !== cleanLogicalId) {
-        const directRow = this.db.prepare(
-          'SELECT account_scope, attempt_id, status FROM openai_request_ledger WHERE logical_request_id = ?',
-        ).get(candidateId);
-        if (directRow && directRow.status !== 'not_submitted') {
-          if (directRow.account_scope !== scope) {
-            throw new OpenAiBudgetError(
-              `Locked logical request "${sanitizeDiagnosticText(candidateId)}" is not accessible under account_scope "${scope}".`,
-              { code: 'ATTEMPT_SCOPE_MISMATCH', notDispatched: true },
-            );
-          }
-          throw new OpenAiBudgetError(
-            `Locked logical request "${candidateId}" already has a recorded attempt (${directRow.attempt_id}, status=${directRow.status}); cross-endpoint re-submission is forbidden.`,
-            { code: 'DUPLICATE_LOGICAL_REQUEST', notDispatched: true },
-          );
-        }
-      }
-    }
-
-    const batchRows = this.db.prepare(`
-      SELECT attempt_id, account_scope, status, confirmed_zero_charge, provider_response_id, batch_manifest_json
-      FROM openai_request_ledger
-      WHERE endpoint = '/v1/batches' AND batch_manifest_json IS NOT NULL AND status != 'not_submitted'
-    `).all();
-    for (const bRow of batchRows) {
-      let manifest = null;
-      try { manifest = JSON.parse(bRow.batch_manifest_json); } catch { manifest = null; }
-      if (!manifest || !Array.isArray(manifest.locked_logical_ids)) continue;
-      for (const lockedId of manifest.locked_logical_ids) {
-        if (typeof lockedId === 'string' && checkSet.has(lockedId)) {
-          if (lockedId.startsWith('wf:') && batchNeverDispatched(bRow, manifest)) continue;
-          if (bRow.account_scope !== scope) {
-            throw new OpenAiBudgetError(
-              `Locked logical request "${sanitizeDiagnosticText(lockedId)}" is not accessible under account_scope "${scope}".`,
-              { code: 'ATTEMPT_SCOPE_MISMATCH', notDispatched: true },
-            );
-          }
-          throw new OpenAiBudgetError(
-            `Logical request "${lockedId}" is already bound inside batch attempt "${bRow.attempt_id}" (status=${bRow.status}); duplicate submission is forbidden.`,
-            { code: 'DUPLICATE_LOGICAL_REQUEST', notDispatched: true },
-          );
-        }
-      }
-    }
+  getAttemptByLogicalId(id) {
+    return this.db
+      .prepare(`SELECT attempt_id,logical_request_id,endpoint,model,status,payload_sha256,content_status,
+      credential_fingerprint_sha256,origin,api_base_url FROM openai_request_ledger
+      WHERE logical_request_id=? AND account_scope=?`)
+      .get(id, ACCOUNT);
   }
 
-  /**
-   * Atomically admit and reserve a billable OpenAI request inside `BEGIN IMMEDIATE`
-   * BEFORE network dispatch. Rejects ANY active outer transaction (`P2-10` -> `P0`).
-   */
-  reserveBillableRequest({
-    attemptId = null,
-    logicalRequestId,
-    selectionBatchId = null,
-    selectionReservoirId = null,
-    selectionTask = null,
-    accountScope = 'openai-default',
-    monthUtc = undefined,
-    allowTestClockOverride = false,
-    endpoint,
-    model,
-    serviceTier = 'standard',
-    origin = null,
-    apiBaseUrl = null,
-    storeMode = 1,
-    backgroundMode = false,
-    payloadSha256,
-    packetSha256 = null,
-    reservedCents,
-    estimatedInputTokens = null,
-    maxOutputTokens = null,
-    maxWebSearchCalls = 0,
-    batchManifest = null,
-    responseFormat = null,
-    lockedLogicalIds = null,
-    credentialFingerprintSha256 = null,
-    isLiveTransport = false,
-  }) {
-    this._assertWritable();
-    this._assertNoOuterTransaction('reserveBillableRequest');
-    if (typeof isLiveTransport !== 'boolean') {
-      throw new OpenAiValidationError('isLiveTransport must be a boolean.');
-    }
-    if (typeof allowTestClockOverride !== 'boolean') {
-      throw new OpenAiValidationError('allowTestClockOverride must be a boolean.');
-    }
-    if ((isLiveTransport || !this.testMode) && allowTestClockOverride) {
-      throw new OpenAiPolicyError(
-        'allowTestClockOverride is forbidden on live/production OpenAI HTTP transport.',
-        { code: 'CLOCK_OVERRIDE_FORBIDDEN_ON_LIVE', notDispatched: true },
-      );
-    }
-    if ((isLiveTransport || !this.testMode) && this._mainFile === '') {
-      throw new OpenAiPolicyError(
-        'In-memory or unbacked SQLite ledgers are forbidden on live/production OpenAI HTTP transport; use a persistent file-backed ledger.',
-        { code: 'IN_MEMORY_LEDGER_FORBIDDEN_ON_LIVE', notDispatched: true },
-      );
-    }
-    if (storeMode !== 0 && storeMode !== 1 && typeof storeMode !== 'boolean') {
-      throw new OpenAiValidationError('storeMode must be 0, 1, or boolean.');
-    }
-    if (typeof backgroundMode !== 'boolean') {
-      throw new OpenAiValidationError('backgroundMode must be a boolean.');
-    }
-    const cleanStoreMode = storeMode === 0 || storeMode === false ? 0 : 1;
-
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    const cleanApiBaseUrl = assertSafeApiBaseUrl(apiBaseUrl);
-    const cleanOrigin = assertSafeOrigin(origin ?? (cleanApiBaseUrl ? new URL(cleanApiBaseUrl).origin : null));
-
-    if (isLiveTransport && !cleanApiBaseUrl) {
-      throw new OpenAiPolicyError(
-        'Live OpenAI HTTP transport requires apiBaseUrl binding.',
-        { code: 'API_BASE_URL_REQUIRED', notDispatched: true },
-      );
-    }
-
-    let cleanFp = null;
-    if (isLiveTransport) {
-      if (!credentialFingerprintSha256) {
-        throw new OpenAiPolicyError(
-          'Live OpenAI HTTP transport requires credentialFingerprintSha256 binding.',
-          { code: 'CREDENTIAL_FINGERPRINT_REQUIRED', notDispatched: true },
-        );
-      }
-      cleanFp = assertSha256Hex(credentialFingerprintSha256, 'credentialFingerprintSha256');
-    } else if (credentialFingerprintSha256 !== null && credentialFingerprintSha256 !== undefined) {
-      cleanFp = assertSha256Hex(credentialFingerprintSha256, 'credentialFingerprintSha256');
-    }
-
-    if (typeof logicalRequestId !== 'string' || !logicalRequestId.trim()) {
-      throw new OpenAiValidationError('logicalRequestId must be a nonempty string.');
-    }
-    const cleanLogicalId = logicalRequestId.trim();
-    assertSafeStoredValue(cleanLogicalId, 'logicalRequestId');
-
-    const cleanEndpoint = assertSafeShortLabel(endpoint, 'endpoint');
-    if (backgroundMode && (cleanEndpoint !== '/v1/responses' || cleanStoreMode !== 1)) {
-      throw new OpenAiValidationError('backgroundMode requires a stored /v1/responses request.');
-    }
-    const cleanModel = assertSafeShortLabel(model, 'model');
-    const cleanTier = assertSafeShortLabel(serviceTier ?? 'standard', 'serviceTier', 32);
-
-    const pSha = assertSha256Hex(payloadSha256, 'payloadSha256');
-    const pktSha = packetSha256 ? assertSha256Hex(packetSha256, 'packetSha256') : null;
-    const cents = reservedCents === undefined || reservedCents === null
-      ? 0
-      : assertNonNegInt(reservedCents, 'reservedCents');
-    const estIn = estimatedInputTokens !== null && estimatedInputTokens !== undefined
-      ? assertNonNegInt(estimatedInputTokens, 'estimatedInputTokens')
-      : null;
-    const maxOut = maxOutputTokens !== null && maxOutputTokens !== undefined
-      ? assertNonNegInt(maxOutputTokens, 'maxOutputTokens')
-      : null;
-    const maxSearch = assertNonNegInt(maxWebSearchCalls ?? 0, 'maxWebSearchCalls');
-
-    let manifestJson = null;
-    if (batchManifest !== null && batchManifest !== undefined) {
-      if (typeof batchManifest !== 'object' || Array.isArray(batchManifest)) {
-        throw new OpenAiValidationError('batchManifest must be a plain object when provided.');
-      }
-      manifestJson = serializeBatchManifest(batchManifest);
-    }
-
-    let responseFormatJson = null;
-    if (responseFormat !== null && responseFormat !== undefined) {
-      if (typeof responseFormat !== 'object' || Array.isArray(responseFormat)) {
-        throw new OpenAiValidationError('responseFormat must be a plain object when provided.');
-      }
-      assertSafeStoredValue(responseFormat, 'responseFormat');
-      responseFormatJson = canonicalJson(responseFormat);
-    }
-
-    const resolvedAttemptId = attemptId && typeof attemptId === 'string' && attemptId.trim()
-      ? attemptId.trim()
-      : generatePiiSafeUuid();
-    assertSafeStoredValue(resolvedAttemptId, 'attemptId');
-    if (selectionReservoirId !== null && selectionBatchId === null) {
-      throw new OpenAiValidationError('A selection reservoir ID must be bound to its batch.');
-    }
-    if (selectionTask !== null) assertSafeShortLabel(selectionTask, 'selectionTask');
-
-    return this._withImmediateTx(() => {
-      // P0-08: Sample authoritative UTC clock INSIDE BEGIN IMMEDIATE!
-      const nowDate = this.testMode ? this._nowFn() : new Date();
-      const now = nowDate.toISOString();
-      const clockMonth = currentMonthUtc(nowDate);
-      let month = clockMonth;
-      if (monthUtc !== undefined && monthUtc !== null) {
-        const requestedMonth = assertValidMonthUtc(monthUtc, 'monthUtc');
-        if (requestedMonth !== clockMonth) {
-          if (!this.testMode || !allowTestClockOverride) {
-            throw new OpenAiPolicyError(
-              `monthUtc ("${requestedMonth}") cannot override the ledger UTC clock ("${clockMonth}") unless testMode and allowTestClockOverride are true.`,
-              { code: 'MONTH_CLOCK_OVERRIDE_FORBIDDEN', notDispatched: true },
-            );
-          }
-          month = requestedMonth;
-        }
-      }
-
-      // 1. P2-03: Check logical_request_id uniqueness & account_scope isolation FIRST (before revealing payload_sha256 or status!).
-      const existing = this.db.prepare(
-        'SELECT * FROM openai_request_ledger WHERE logical_request_id = ?',
-      ).get(cleanLogicalId);
-      if (existing) {
-        if (existing.account_scope !== scope) {
-          throw new OpenAiBudgetError(
-            `logical_request_id "${sanitizeDiagnosticText(cleanLogicalId)}" is not accessible under account_scope "${scope}".`,
-            { code: 'ATTEMPT_SCOPE_MISMATCH', notDispatched: true },
-          );
-        }
-        if (existing.payload_sha256 !== pSha) {
-          throw new OpenAiBudgetError(
-            `logical_request_id "${cleanLogicalId}" is already bound to payload_sha256 ${existing.payload_sha256} and cannot be reused with ${pSha}.`,
-            {
-              code: 'PAYLOAD_HASH_MISMATCH',
-              notDispatched: true,
-              details: {
-                logical_request_id: cleanLogicalId,
-                existing_payload_sha256: existing.payload_sha256,
-                incoming_payload_sha256: pSha,
-              },
-            },
-          );
-        }
-        throw new OpenAiBudgetError(
-          `logical_request_id "${cleanLogicalId}" already has a recorded attempt (${existing.attempt_id}, status=${existing.status}); automatic re-submission is forbidden.`,
-          {
-            code: 'DUPLICATE_LOGICAL_REQUEST',
-            notDispatched: true,
-            details: {
-              existing_attempt_id: existing.attempt_id,
-              existing_status: existing.status,
-              logical_request_id: cleanLogicalId,
-            },
-          },
-        );
-      }
-
-      // 2. P1-02: Enforce cross-endpoint locked logical request ID uniqueness (direct <-> Batch).
-      const effectiveLockedIds = Array.isArray(lockedLogicalIds)
-        ? lockedLogicalIds
-        : (Array.isArray(batchManifest?.locked_logical_ids) ? batchManifest.locked_logical_ids : null);
-      this._checkLockedLogicalIdCollisionsInTx(scope, cleanLogicalId, effectiveLockedIds);
-
-      // Recheck the committed policy and credential under the reservation lock.
-      const rawPolicyRow = this.db.prepare('SELECT * FROM openai_budget_policy WHERE account_scope = ?').get(scope);
-      if (!rawPolicyRow || rawPolicyRow.enabled !== 1) {
-        throw new OpenAiBudgetError(
-          `OpenAI budget ledger for "${scope}" is disabled (enabled=false). Enable budget policy and confirm billing controls before live API calls.`,
-          { code: 'BUDGET_DISABLED', notDispatched: true },
-        );
-      }
-      if (rawPolicyRow.auto_recharge_off_confirmed !== 1 || rawPolicyRow.hard_monthly_limit_confirmed !== 1) {
-        throw new OpenAiPolicyError(
-          `OpenAI platform billing controls (Auto-recharge OFF + hard monthly limit) are not confirmed for "${scope}".`,
-          { code: 'PLATFORM_BILLING_CONTROLS_UNVERIFIED', notDispatched: true },
-        );
-      }
-      if (
-        !Number.isSafeInteger(rawPolicyRow.monthly_limit_cents) ||
-        rawPolicyRow.monthly_limit_cents < 0 ||
-        rawPolicyRow.monthly_limit_cents > MAX_MONTHLY_LIMIT_CENTS
-      ) {
-        throw new OpenAiPolicyError(
-          `OpenAI monthly_limit_cents (${String(rawPolicyRow.monthly_limit_cents)}) for "${scope}" exceeds MAX_MONTHLY_LIMIT_CENTS (${MAX_MONTHLY_LIMIT_CENTS}).`,
-          { code: 'MONTHLY_LIMIT_EXCEEDS_CEILING', notDispatched: true },
-        );
-      }
-      validateSameMonthPendingBuffer(rawPolicyRow.same_month_pending_buffer_cents);
-      if (
-        rawPolicyRow.credential_fingerprint_sha256 !== null &&
-        rawPolicyRow.credential_fingerprint_sha256 !== undefined &&
-        rawPolicyRow.credential_fingerprint_sha256 !== cleanFp
-      ) {
-        throw new OpenAiPolicyError(
-          `account_scope "${scope}" is bound to a credential fingerprint; matching credentialFingerprintSha256 is required.`,
-          { code: 'CREDENTIAL_SCOPE_MISMATCH', notDispatched: true },
-        );
-      }
-      if (cleanFp !== null) {
-        this._bindCredentialInTx(scope, cleanFp, now);
-      }
-
-      // 4. Prevent duplicate automatic retries of an identical in-flight or timed-out payload (POST 0 auto-retry),
-      // including across month rollover so an unresolved attempt is recovered via GET rather than POSTed twice,
-      // while never locking out distinct new jobs in a new month.
-      const summary = this.getMonthlySummary({ accountScope: scope, monthUtc: month });
-      const matchingHold = this.db.prepare(`
-        SELECT attempt_id, logical_request_id
-        FROM openai_request_ledger
-        WHERE account_scope = ? AND endpoint = ?
-          AND payload_sha256 = ? AND status IN ('in_progress', 'pending_recovery')
-        ORDER BY created_at ASC, attempt_id ASC
-        LIMIT 1
-      `).get(scope, cleanEndpoint, pSha);
-      if (matchingHold) {
-        throw new OpenAiBudgetError(
-          'The same OpenAI payload already has an unresolved attempt. Recover or reconcile it before resubmitting.',
-          {
-            code: 'DUPLICATE_PENDING_PAYLOAD',
-            notDispatched: true,
-            details: {
-              blocking_attempt_id: matchingHold.attempt_id,
-              blocking_logical_request_id: matchingHold.logical_request_id,
-            },
-          },
-        );
-      }
-
-      // 5. Enforce natural-month realized spend ceiling ($200/month max; zero upfront speculative per-call cap freeze).
-      const effectiveLimitCents = Math.min(MAX_MONTHLY_LIMIT_CENTS, rawPolicyRow.monthly_limit_cents);
-      if (
-        effectiveLimitCents <= 0 ||
-        summary.effective_committed_cents >= effectiveLimitCents ||
-        (cents > 0 && summary.effective_committed_cents + cents > effectiveLimitCents)
-      ) {
-        throw new OpenAiBudgetError(
-          `OpenAI monthly budget exceeded for "${scope}" in ${month}: committed=${summary.effective_committed_cents}c + requested=${cents}c >= limit=${effectiveLimitCents}c.`,
-          {
-            code: 'MONTHLY_BUDGET_EXCEEDED',
-            notDispatched: true,
-            details: {
-              month_utc: month,
-              committed_cents: summary.effective_committed_cents,
-              requested_cents: cents,
-              monthly_limit_cents: effectiveLimitCents,
-            },
-          },
-        );
-      }
-
-      if (this._selectionDispatchFrozen(selectionBatchId)) {
-        throw new OpenAiPolicyError('Selection batch is closed to new paid requests.', { code: 'SELECTION_DISPATCH_FROZEN' });
-      }
-      this.db.prepare(`
-        INSERT INTO openai_request_ledger (
-          attempt_id, logical_request_id, account_scope, month_utc,
-          endpoint, model, service_tier, origin, api_base_url, credential_fingerprint_sha256, store_mode, background_mode,
-          payload_sha256, packet_sha256,
-          status, reserved_cents, estimated_input_tokens, max_output_tokens, max_web_search_calls,
-          usage_cost_micros, posted_billed_cents, confirmed_zero_charge,
-          cleanup_required, cleanup_status, batch_manifest_json, response_format_json,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?, ?)
-      `).run(
-        resolvedAttemptId,
-        cleanLogicalId,
-        scope,
-        month,
-        cleanEndpoint,
-        cleanModel,
-        cleanTier,
-        cleanOrigin,
-        cleanApiBaseUrl,
-        cleanFp,
-        cleanStoreMode,
-        backgroundMode ? 1 : 0,
-        pSha,
-        pktSha,
-        cents,
-        estIn,
-        maxOut,
-        maxSearch,
-        0,
-        'not_requested',
-        manifestJson,
-        responseFormatJson,
-        now,
-        now,
-      );
-      if (selectionReservoirId !== null) {
-        this.db.prepare(`
-          INSERT INTO selection_card_attempts(batch_id, reservoir_id, attempt_id, task)
-          VALUES (?, ?, ?, ?) ON CONFLICT(batch_id, reservoir_id, attempt_id) DO NOTHING
-        `).run(selectionBatchId, selectionReservoirId, resolvedAttemptId, selectionTask ?? cleanEndpoint);
-      }
-      return this.getAttemptById(resolvedAttemptId);
-    });
+  #checkCredential(fingerprint, policy) {
+    if (!hash.test(fingerprint)) blocked('CREDENTIAL_FINGERPRINT_REQUIRED');
+    if (policy.credential_fingerprint_sha256 && policy.credential_fingerprint_sha256 !== fingerprint)
+      blocked('CREDENTIAL_SCOPE_MISMATCH');
+    const conflict = this.db
+      .prepare(`SELECT 1 FROM openai_budget_policy
+      WHERE account_scope!=? AND credential_fingerprint_sha256=?
+      UNION ALL SELECT 1 FROM openai_request_ledger WHERE ? IS NULL AND credential_fingerprint_sha256 IS NOT NULL AND
+      ((account_scope=? AND credential_fingerprint_sha256!=?) OR
+       (account_scope!=? AND credential_fingerprint_sha256=?)) LIMIT 1`)
+      .get(ACCOUNT, fingerprint, policy.credential_fingerprint_sha256, ACCOUNT, fingerprint, ACCOUNT, fingerprint);
+    if (conflict) blocked('CREDENTIAL_SCOPE_MISMATCH');
+    if (!policy.credential_fingerprint_sha256)
+      this.db
+        .prepare(`UPDATE openai_budget_policy SET credential_fingerprint_sha256=?,updated_at=?
+        WHERE account_scope=? AND credential_fingerprint_sha256 IS NULL`)
+        .run(fingerprint, today(), ACCOUNT);
   }
 
-  _selectionDispatchFrozen(selectionBatchId) {
-    if (selectionBatchId === null || selectionBatchId === undefined) return false;
-    if (!this._hasTable('selection_runs')) return false;
-    const cols = new Set(
-      this.db.prepare('PRAGMA table_info("selection_runs")').all().map(c => String(c.name)),
-    );
-    const selectCols = ['dispatch_frozen', 'delivery_json', 'status'].filter(c => cols.has(c));
-    if (selectCols.length === 0) return false;
-    const run = this.db.prepare(
-      `SELECT ${selectCols.join(', ')} FROM selection_runs WHERE batch_id = ?`,
-    ).get(selectionBatchId);
-    if (!run) return true;
-    if (cols.has('dispatch_frozen') && run.dispatch_frozen !== 0) return true;
-    if (cols.has('delivery_json') && typeof run.delivery_json === 'string' && run.delivery_json.trim().length > 0) {
-      return true;
-    }
-    if (cols.has('status') && typeof run.status === 'string') {
-      const normalizedStatus = run.status.trim().toLowerCase();
-      if (normalizedStatus && !['active', 'running', 'in_progress', 'paused'].includes(normalizedStatus)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  _assertImmutableAndUniqueProviderId(existing, incomingRespId) {
-    if (incomingRespId === null || incomingRespId === undefined) return;
-    if (!incomingRespId) {
-      throw new OpenAiValidationError('providerResponseId cannot be empty when provided.');
-    }
+  reserveBillableRequest(request) {
+    const { logicalRequestId, payloadSha256, estimatedInputTokens, maxOutputTokens, authorize } = request;
+    const fingerprint = request.credentialFingerprintSha256 ?? (this.testMode ? sha256Hex('fixture') : null);
     if (
-      existing.provider_response_id !== null &&
-      existing.provider_response_id !== undefined &&
-      existing.provider_response_id !== incomingRespId
-    ) {
-      throw new OpenAiBudgetError(
-        `Attempt "${existing.attempt_id}" is already bound to provider_response_id "${existing.provider_response_id}"; overwriting with "${incomingRespId}" is forbidden.`,
-        { code: 'PROVIDER_RESPONSE_ID_IMMUTABLE' },
-      );
-    }
-    const otherAttempt = this.db.prepare(`
-      SELECT attempt_id FROM openai_request_ledger
-      WHERE endpoint = ? AND provider_response_id = ? AND attempt_id != ?
-      LIMIT 1
-    `).get(existing.endpoint, incomingRespId, existing.attempt_id);
-    if (otherAttempt) {
-      throw new OpenAiBudgetError(
-        `provider_response_id "${incomingRespId}" on "${existing.endpoint}" is already bound to attempt "${otherAttempt.attempt_id}".`,
-        { code: 'DUPLICATE_PROVIDER_RESPONSE_ID' },
-      );
-    }
-  }
-
-  _assertVerifiedFirstProviderIdEvidence(existing, cleanRespId, operatorEvidence) {
-    if (existing.provider_response_id !== null && existing.provider_response_id !== undefined) {
-      return;
-    }
-    if (!operatorEvidence || typeof operatorEvidence !== 'object' || Array.isArray(operatorEvidence)) {
-      throw new OpenAiPolicyError(
-        `First-time provider_response_id assignment ("${cleanRespId}") onto attempt "${existing.attempt_id}" requires verified operatorEvidence ({ matchedPayloadSha256, source, note }).`,
-        { code: 'UNVERIFIED_FIRST_PROVIDER_ID_ASSIGNMENT' },
-      );
-    }
-    const matchedSha = typeof operatorEvidence.matchedPayloadSha256 === 'string'
-      ? operatorEvidence.matchedPayloadSha256.trim().toLowerCase()
-      : '';
-    const source = typeof operatorEvidence.source === 'string' ? operatorEvidence.source.trim() : '';
-    if (matchedSha !== existing.payload_sha256 || !source) {
-      throw new OpenAiPolicyError(
-        `First-time provider_response_id assignment ("${cleanRespId}") onto attempt "${existing.attempt_id}" failed payload digest or source verification.`,
-        { code: 'UNVERIFIED_FIRST_PROVIDER_ID_ASSIGNMENT' },
-      );
-    }
-  }
-
-  recordProviderResponseId(attemptId, providerResponseId, {
-    accountScope = null,
-    operatorEvidence = null,
-  } = {}) {
-    this._assertWritable();
-    if (typeof providerResponseId !== 'string' || !providerResponseId.trim()) {
-      throw new OpenAiValidationError('providerResponseId must be a nonempty string.');
-    }
-    const cleanRespId = providerResponseId.trim();
-    assertSafeStoredValue(cleanRespId, 'providerResponseId');
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const existing = this.getAttemptById(attemptId, { accountScope });
-      if (!existing) {
-        throw new OpenAiBudgetError(`OpenAI request attempt "${sanitizeDiagnosticText(attemptId)}" not found.`, {
-          code: 'ATTEMPT_NOT_FOUND',
-        });
-      }
-      if (existing.provider_response_id === null || existing.provider_response_id === undefined) {
-        if (existing.status !== 'in_progress') {
-          this._assertVerifiedFirstProviderIdEvidence(existing, cleanRespId, operatorEvidence);
-        }
-      }
-      this._assertImmutableAndUniqueProviderId(existing, cleanRespId);
-      this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET provider_response_id = ?,
-            updated_at = ?
-        WHERE attempt_id = ?
-      `).run(cleanRespId, now, existing.attempt_id);
-      return this.getAttemptById(existing.attempt_id);
+      request.endpoint !== DECISIONS ||
+      request.model !== DEFAULT_DECISIONS_MODEL ||
+      (request.accountScope ?? ACCOUNT) !== ACCOUNT ||
+      !/^wf:lean-(use|offer):[0-9a-f]{64}$/.test(logicalRequestId) ||
+      !hash.test(payloadSha256) ||
+      !Number.isSafeInteger(estimatedInputTokens) ||
+      estimatedInputTokens < 1 ||
+      !Number.isSafeInteger(maxOutputTokens) ||
+      maxOutputTokens < 1 ||
+      request.monthUtc != null
+    )
+      blocked('INVALID_DECISION_REQUEST');
+    const cost = estimateCents({
+      model: request.model,
+      endpoint: DECISIONS,
+      service_tier: 'auto',
+      estimated_input_tokens: estimatedInputTokens,
+      max_output_tokens: maxOutputTokens,
+      max_web_search_calls: 0,
+      reserved_cents: request.reservedCents ?? 0,
     });
-  }
 
-  _requireActiveBackgroundResponse(attemptId, accountScope) {
-    const existing = this.getAttemptById(attemptId, { accountScope });
-    if (!existing) {
-      throw new OpenAiBudgetError('OpenAI background response attempt was not found.', { code: 'ATTEMPT_NOT_FOUND' });
-    }
-    if (existing.endpoint !== '/v1/responses' || !existing.background_mode || existing.store_mode !== 1) {
-      throw new OpenAiPolicyError('Operation requires a stored background Responses attempt.', {
-        code: 'BACKGROUND_RESPONSE_ATTEMPT_REQUIRED',
-      });
-    }
-    if ((existing.status !== 'in_progress' && existing.status !== 'pending_recovery') ||
-      hasPersistedBackgroundTerminal(existing)) {
-      throw new OpenAiBudgetError('Background response attempt is already settled.', {
-        code: 'INVALID_STATE_TRANSITION',
-      });
-    }
-    return existing;
-  }
-
-  /** Persist the known response ID before poll, cancel, or terminal parsing can fail. */
-  recordBackgroundResponseId({
-    attemptId, providerResponseId, accountScope = 'openai-default', usageFloorMicros = null,
-    searchFloorMicros = 0, tokenFloorMicros = 0,
-  } = {}) {
-    this._assertNoOuterTransaction('recordBackgroundResponseId');
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    const id = assertSafeProviderResourceId(providerResponseId);
-    if (usageFloorMicros !== null) assertNonNegInt(usageFloorMicros, 'usageFloorMicros');
-    return this._withImmediateTx(() => {
-      const existing = this._requireActiveBackgroundResponse(attemptId, scope);
-      this._assertImmutableAndUniqueProviderId(existing, id);
-      if (existing.provider_response_id === null && existing.status !== 'in_progress') {
-        this._assertVerifiedFirstProviderIdEvidence(existing, id, null);
-      }
-      if (existing.provider_response_id !== id) this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET provider_response_id = ?, updated_at = ?
-        WHERE attempt_id = ?
-      `).run(id, this._nowIso(), existing.attempt_id);
-      this._raiseBackgroundUsageFloor(existing.attempt_id, scope, id, usageFloorMicros, searchFloorMicros, tokenFloorMicros);
-      return this.getAttemptById(existing.attempt_id);
-    });
-  }
-
-  /** An active receipt can raise the unresolved hold without changing lifecycle or settling usage. */
-  recordBackgroundUsageFloor({ attemptId, providerResponseId, accountScope, usageFloorMicros, searchFloorMicros = 0, tokenFloorMicros = 0 }) {
-    this._assertWritable();
-    this._assertNoOuterTransaction('recordBackgroundUsageFloor');
-    const id = assertSafeProviderResourceId(providerResponseId);
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    this._raiseBackgroundUsageFloor(attemptId, scope, id, usageFloorMicros, searchFloorMicros, tokenFloorMicros);
-  }
-
-  _raiseBackgroundUsageFloor(attemptId, scope, id, usageFloorMicros, searchFloorMicros, tokenFloorMicros) {
-    const floor = assertNonNegInt(usageFloorMicros ?? 0, 'usageFloorMicros');
-    const search = assertNonNegInt(searchFloorMicros, 'searchFloorMicros');
-    const tokens = assertNonNegInt(tokenFloorMicros, 'tokenFloorMicros');
-    // A later poll may omit previously reported searches or usage. Keep each component
-    // independently in SQLite so reconnects and concurrent readers see the combined hold.
-    this.db.prepare(`
-      UPDATE openai_request_ledger
-      SET background_search_floor_micros = max(background_search_floor_micros, $search),
-          background_token_floor_micros = max(background_token_floor_micros, $tokens),
-          background_usage_floor_micros = max(coalesce(background_usage_floor_micros, 0), $floor,
-            min($ceiling, max(background_search_floor_micros, $search) + max(background_token_floor_micros, $tokens))),
-          updated_at = $now
-      WHERE attempt_id = $attemptId AND account_scope = $scope AND provider_response_id = $id
-        AND endpoint = '/v1/responses' AND background_mode = 1 AND store_mode = 1
-        AND status IN ('in_progress', 'pending_recovery') AND terminal_outcome_status IS NULL
-        AND (coalesce(background_usage_floor_micros, 0) < $floor OR
-          background_search_floor_micros < $search OR background_token_floor_micros < $tokens)
-    `).run({ search, tokens, floor, ceiling: Number.MAX_SAFE_INTEGER, now: this._nowIso(), attemptId, scope, id });
-  }
-
-  /** Claim one bound cancellation dispatch under the ledger lock. Recovery after the claim uses GET. */
-  recordBackgroundCancellationDispatch({ attemptId, providerResponseId, accountScope = 'openai-default' } = {}) {
-    this._assertNoOuterTransaction('recordBackgroundCancellationDispatch');
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    const id = assertSafeProviderResourceId(providerResponseId);
-    return this._withImmediateTx(() => {
-      const existing = this._requireActiveBackgroundResponse(attemptId, scope);
-      if (existing.provider_response_id !== id) {
-        throw new OpenAiBudgetError('Cancellation must use the background response ID bound to this attempt.', {
-          code: 'PROVIDER_RESPONSE_ID_IMMUTABLE',
-        });
-      }
-      if (existing.background_cancel_dispatched_at !== null) {
-        throw new OpenAiBudgetError('Background response cancellation has already been claimed. Recover its status with GET.', {
-          code: 'BACKGROUND_CANCEL_ALREADY_DISPATCHED',
-        });
-      }
-      const now = this._nowIso();
-      this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET background_cancel_dispatched_at = ?, updated_at = ?
-        WHERE attempt_id = ?
-      `).run(now, now, existing.attempt_id);
-      return this.getAttemptById(existing.attempt_id);
-    });
-  }
-
-  bindRecoveredWorkflowManifest(attemptId, original, rebuilt) {
-    this._assertWritable();
-    return this._withImmediateTx(() => {
-      const row = this.getAttemptById(attemptId);
-      const stored = row?.batch_manifest;
-      if (row?.endpoint !== '/v1/batches' || stored?.jsonl_sha256 !== rebuilt.jsonl_sha256 ||
-          canonicalJson(stored.custom_ids) !== canonicalJson(rebuilt.custom_ids)) {
-        throw new OpenAiValidationError('Recovered workflow manifest does not match the admitted Batch.');
-      }
-      if (canonicalJson(stored.line_specs) === canonicalJson(rebuilt.line_specs)) return row;
-      if (canonicalJson(stored.line_specs) !== canonicalJson(original.line_specs)) {
-        throw new OpenAiValidationError('Workflow source binding changed during recovery.');
-      }
-      for (const id of stored.custom_ids) {
-        const prior = stored.line_specs?.[id]?.workflow_context;
-        const next = rebuilt.line_specs[id].workflow_context;
-        if (prior && (prior.task !== next?.task ||
-            canonicalJson(sanitizeWorkflowEvidence(prior.input, 'original workflow source')) !== canonicalJson(next.input))) {
-          throw new OpenAiValidationError('Original Batch source input is immutable.');
-        }
-      }
-      const manifest = {
-        ...stored, line_specs: rebuilt.line_specs,
-        locked_logical_ids: [...new Set([...(stored.locked_logical_ids ?? []), ...rebuilt.locked_logical_ids])],
-      };
-      this.db.prepare('UPDATE openai_request_ledger SET batch_manifest_json = ?, updated_at = ? WHERE attempt_id = ?')
-        .run(serializeBatchManifest(manifest), this._nowIso(), attemptId);
-      return this.getAttemptById(attemptId);
-    });
-  }
-
-  /**
-   * Atomically claim the `POST /v1/batches` creation stage AFTER `/v1/files` upload (`P0-19`, `P1-02`).
-   * Re-verifies inside `BEGIN IMMEDIATE`:
-   *   - UTC month has not rolled over since reservation (`BATCH_MONTH_ROLLOVER_ABORTED`)
-   *   - `enabled === 1` and billing controls confirmed
-   *   - no other fencing attempt appeared concurrently
-   *   - current `effective_committed_cents <= monthly_limit_cents` (in case `monthly_limit_cents` was lowered during upload)
-   */
-  claimBatchCreationStage(attemptId, {
-    accountScope = 'openai-default',
-    selectionBatchId = null,
-    uploadedFileId,
-    batchPostSha256,
-    monthUtc = undefined,
-    allowTestClockOverride = false,
-  }) {
-    this._assertWritable();
-    this._assertNoOuterTransaction('claimBatchCreationStage');
-    const scope = assertSafeOpenAiAccountScope(accountScope);
-    const cleanFileId = assertSafeShortLabel(uploadedFileId, 'uploadedFileId', 128);
-    const postSha = assertSha256Hex(batchPostSha256, 'batchPostSha256');
-    if (typeof allowTestClockOverride !== 'boolean') {
-      throw new OpenAiValidationError('allowTestClockOverride must be a boolean.');
-    }
-
-    let postCommitError = null;
-    const updatedRow = this._withImmediateTx(() => {
-      const nowDate = this.testMode ? this._nowFn() : new Date();
-      const now = nowDate.toISOString();
-      const clockMonth = currentMonthUtc(nowDate);
-      let effectiveMonth = clockMonth;
-      if (monthUtc !== undefined && monthUtc !== null) {
-        const reqMonth = assertValidMonthUtc(monthUtc, 'monthUtc');
-        if (reqMonth !== clockMonth) {
-          if (this.testMode && allowTestClockOverride) {
-            effectiveMonth = reqMonth;
-          } else {
-            throw new OpenAiPolicyError(
-              `monthUtc ("${reqMonth}") cannot override the ledger UTC clock ("${clockMonth}") during claimBatchCreationStage.`,
-              { code: 'MONTH_CLOCK_OVERRIDE_FORBIDDEN', notDispatched: false },
-            );
-          }
-        }
-      }
-
-      const existing = this.getAttemptById(attemptId, { accountScope: scope });
-      if (!existing) {
-        throw new OpenAiBudgetError(`OpenAI batch attempt "${attemptId}" not found.`, {
-          code: 'ATTEMPT_NOT_FOUND',
-        });
-      }
-      if (existing.endpoint !== '/v1/batches') {
-        throw new OpenAiValidationError('claimBatchCreationStage is only valid on /v1/batches attempts.');
-      }
-      if (existing.status !== 'in_progress') {
-        throw new OpenAiBudgetError(
-          `Batch attempt "${existing.attempt_id}" is no longer in_progress (status="${existing.status}"); aborting POST /v1/batches.`,
-          {
-            code: 'BATCH_ATTEMPT_NO_LONGER_ACTIVE',
-            notDispatched: false,
-            details: { attempt_id: existing.attempt_id, status: existing.status },
-          },
-        );
-      }
-
-      const abortAndRejectAttempt = (reason, errInstance) => {
-        this.db.prepare(`
-          UPDATE openai_request_ledger
-          SET status = 'rejected',
-              confirmed_zero_charge = 1,
-              usage_cost_micros = 0,
-              diagnostic_reason = ?,
-              updated_at = ?,
-              finished_at = COALESCE(finished_at, ?)
-          WHERE attempt_id = ?
-        `).run(reason, now, now, existing.attempt_id);
-        postCommitError = errInstance;
-        return null;
-      };
-
-      if (this._selectionDispatchFrozen(selectionBatchId)) {
-        const reason = 'Selection batch froze during upload. Paid batch creation was never dispatched.';
-        return abortAndRejectAttempt(reason, new OpenAiPolicyError(reason, {
-          code: 'SELECTION_DISPATCH_FROZEN', notDispatched: false,
-        }));
-      }
-      if (effectiveMonth !== existing.month_utc) {
-        const reason = `UTC month rolled over during /v1/files upload (reserved in ${existing.month_utc}, now ${effectiveMonth}); aborting POST /v1/batches before batch creation.`;
-        return abortAndRejectAttempt(
-          reason,
-          new OpenAiBudgetError(reason, {
-            code: 'BATCH_MONTH_ROLLOVER_ABORTED',
-            notDispatched: false,
-            details: {
-              attempt_id: existing.attempt_id,
-              reserved_month_utc: existing.month_utc,
-              current_month_utc: effectiveMonth,
-              uploaded_file_id: cleanFileId,
-            },
-          }),
-        );
-      }
-
-      const policyRow = this.db.prepare('SELECT * FROM openai_budget_policy WHERE account_scope = ?').get(scope);
-      if (!policyRow || policyRow.enabled !== 1) {
-        const reason = `OpenAI budget policy for "${scope}" was disabled before POST /v1/batches; aborting batch creation with 0 batch spend.`;
-        return abortAndRejectAttempt(
-          reason,
-          new OpenAiBudgetError(reason, {
-            code: 'BUDGET_DISABLED',
-            notDispatched: false,
-            details: { attempt_id: existing.attempt_id, uploaded_file_id: cleanFileId },
-          }),
-        );
-      }
-      if (policyRow.auto_recharge_off_confirmed !== 1 || policyRow.hard_monthly_limit_confirmed !== 1) {
-        const reason = `OpenAI platform billing controls for "${scope}" were unconfirmed before POST /v1/batches; aborting batch creation.`;
-        return abortAndRejectAttempt(
-          reason,
-          new OpenAiPolicyError(reason, {
-            code: 'PLATFORM_BILLING_CONTROLS_UNVERIFIED',
-            notDispatched: false,
-            details: { attempt_id: existing.attempt_id, uploaded_file_id: cleanFileId },
-          }),
-        );
-      }
-
-      const summary = this.getMonthlySummary({ accountScope: scope, monthUtc: existing.month_utc });
-      const effectiveLimitCents = Math.min(MAX_MONTHLY_LIMIT_CENTS, policyRow.monthly_limit_cents);
-      if (effectiveLimitCents <= 0 || summary.effective_committed_cents >= effectiveLimitCents) {
-        const reason = `OpenAI monthly_limit_cents (${effectiveLimitCents}c) was lowered to or below committed spend (${summary.effective_committed_cents}c) before POST /v1/batches; aborting batch creation.`;
-        return abortAndRejectAttempt(
-          reason,
-          new OpenAiBudgetError(reason, {
-            code: 'MONTHLY_BUDGET_EXCEEDED',
-            notDispatched: false,
-            details: {
-              attempt_id: existing.attempt_id,
-              committed_cents: summary.effective_committed_cents,
-              monthly_limit_cents: effectiveLimitCents,
-              uploaded_file_id: cleanFileId,
-            },
-          }),
-        );
-      }
-
-      const prevManifest = existing.batch_manifest && typeof existing.batch_manifest === 'object'
-        ? existing.batch_manifest
-        : {};
-      if (prevManifest.uploaded_file_id && prevManifest.uploaded_file_id !== cleanFileId) {
-        throw new OpenAiBudgetError(
-          `Batch attempt "${existing.attempt_id}" uploaded_file_id mismatch ("${prevManifest.uploaded_file_id}" vs "${cleanFileId}").`,
-          { code: 'BATCH_UPLOADED_FILE_ID_IMMUTABLE', notDispatched: false },
-        );
-      }
-
-      const nextManifest = {
-        ...prevManifest,
-        input_file_id: cleanFileId,
-        uploaded_file_id: cleanFileId,
-        batch_post_sha256: postSha,
-        dispatch_stage: 'batch_post_claimed',
-      };
-
-      this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET batch_manifest_json = ?,
-            updated_at = ?
-        WHERE attempt_id = ?
-      `).run(serializeBatchManifest(nextManifest), now, existing.attempt_id);
-
-      return this.getAttemptById(existing.attempt_id);
-    });
-    if (postCommitError) throw postCommitError;
-    return updatedRow;
-  }
-
-  recordTerminalOutcome(attemptIdOrLogicalId, {
-    status,
-    contentStatus = null,
-    usageCostMicros = null,
-    usage = null,
-    provisionalUsageCostMicros = null,
-    provisionalUsage = null,
-    confirmedZeroCharge = false,
-    providerResponseId = null,
-    providerModel = null,
-    httpStatus = null,
-    rawReceipt = null,
-    rawReceiptSha256 = null,
-    originalBodySha256 = null,
-    rawBodyText = null,
-    rawBodySha256 = null,
-    acceptedOutputSha256 = null,
-    acceptedOutputFileId = null,
-    diagnosticReason = null,
-  } = {}) {
-    this._assertWritable();
-    if (!['completed', 'rejected', 'failed_known', 'pending_recovery'].includes(status)) {
-      throw new OpenAiValidationError(`Invalid terminal status "${status}".`);
-    }
-    if (typeof confirmedZeroCharge !== 'boolean') {
-      throw new OpenAiValidationError('confirmedZeroCharge must be a boolean.');
-    }
-    if (contentStatus !== null && !OPENAI_CONTENT_STATUSES.includes(contentStatus)) {
-      throw new OpenAiValidationError(`Invalid contentStatus "${contentStatus}".`);
-    }
-    if (usageCostMicros !== null && usageCostMicros !== undefined) {
-      assertNonNegInt(usageCostMicros, 'usageCostMicros');
-    }
-    if (provisionalUsageCostMicros !== null && provisionalUsageCostMicros !== undefined) {
-      assertNonNegInt(provisionalUsageCostMicros, 'provisionalUsageCostMicros');
-    }
-    if (status === 'pending_recovery' && usageCostMicros === 0 && !confirmedZeroCharge && usage === null) {
-      throw new OpenAiValidationError('Never record usageCostMicros=0 for an unknown pending_recovery outcome.');
-    }
-    if (status === 'completed' && confirmedZeroCharge === true) {
-      throw new OpenAiValidationError('confirmedZeroCharge cannot be true when status is "completed".');
-    }
-
-    const cleanRespId = providerResponseId !== null && providerResponseId !== undefined
-      ? String(providerResponseId).trim()
-      : null;
-    if (providerResponseId !== null && providerResponseId !== undefined && !cleanRespId) {
-      throw new OpenAiValidationError('providerResponseId cannot be empty when provided.');
-    }
-    const cleanProvModel = providerModel ? String(providerModel).trim() : null;
-    assertSafeStoredValue(cleanRespId, 'providerResponseId');
-    assertSafeStoredValue(cleanProvModel, 'providerModel');
-
-    const cleanAcceptedOutputSha = acceptedOutputSha256 !== null && acceptedOutputSha256 !== undefined
-      ? assertSha256Hex(acceptedOutputSha256, 'acceptedOutputSha256')
-      : null;
-    const cleanAcceptedOutputFileId = acceptedOutputFileId !== null && acceptedOutputFileId !== undefined
-      ? assertSafeShortLabel(acceptedOutputFileId, 'acceptedOutputFileId', 128)
-      : null;
-
-    let usageJson = null;
-    if (usage !== null && usage !== undefined) {
-      assertSafeStoredValue(usage, 'usage');
-      usageJson = canonicalJson(usage);
-    }
-
-    let provUsageJson = null;
-    if (provisionalUsage !== null && provisionalUsage !== undefined) {
-      assertSafeStoredValue(provisionalUsage, 'provisionalUsage');
-      provUsageJson = canonicalJson(provisionalUsage);
-    }
-
-    let receiptJson = null;
-    let effectiveReceiptSha = rawReceiptSha256 ? assertSha256Hex(rawReceiptSha256, 'rawReceiptSha256') : null;
-    if (rawReceipt !== null && rawReceipt !== undefined) {
-      assertSafeStoredValue(rawReceipt, 'rawReceipt');
-      receiptJson = canonicalJson(rawReceipt);
-      if (!effectiveReceiptSha) {
-        effectiveReceiptSha = sha256Hex(receiptJson);
-      }
-    }
-
-    const effectiveOrigBodySha = originalBodySha256
-      ? assertSha256Hex(originalBodySha256, 'originalBodySha256')
-      : null;
-    const cleanedRawBodyText = sanitizeBoundedRawBody(rawBodyText);
-    if (rawBodySha256 !== null && rawBodySha256 !== undefined) {
-      assertSha256Hex(rawBodySha256, 'rawBodySha256');
-    }
-    // P0-24: Always hash AFTER truncation so raw_body_sha256 matches stored raw_body_text!
-    const effectiveRawBodySha = cleanedRawBodyText !== null
-      ? sha256Hex(cleanedRawBodyText)
-      : (rawBodySha256 ? assertSha256Hex(rawBodySha256, 'rawBodySha256') : null);
-
-    const cleanReason = sanitizeSafeNote(diagnosticReason, 'diagnosticReason');
-    const safeHttpStatus = httpStatus !== null && httpStatus !== undefined
-      ? assertNonNegInt(httpStatus, 'httpStatus')
-      : null;
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const existing = this.getAttempt(attemptIdOrLogicalId);
-      if (!existing) {
-        throw new OpenAiBudgetError(`OpenAI request attempt "${attemptIdOrLogicalId}" not found.`, {
-          code: 'ATTEMPT_NOT_FOUND',
-        });
-      }
-
-      if (hasPersistedBackgroundTerminal(existing)) {
-        throw new OpenAiBudgetError('The background response has a persisted terminal receipt.', {
-          code: 'INVALID_STATE_TRANSITION',
-        });
-      }
-
-      // Idempotent concurrent settlement when attempt is ALREADY completed with identical ID, usage & output digest!
+    return transaction(this.db, () => {
+      const now = today();
+      const month = now.slice(0, 7);
+      const policy = this.#policy();
+      if (policy.enabled !== 1) blocked('BUDGET_DISABLED');
+      if (policy.auto_recharge_off_confirmed !== 1 || policy.hard_monthly_limit_confirmed !== 1)
+        blocked('PLATFORM_BILLING_CONTROLS_UNVERIFIED');
+      if (this.db.prepare('SELECT 1 FROM openai_request_ledger WHERE logical_request_id=?').get(logicalRequestId))
+        blocked('DUPLICATE_LOGICAL_REQUEST');
       if (
-        existing.status === 'completed' &&
-        status === 'completed' &&
-        (cleanRespId === null || existing.provider_response_id === cleanRespId) &&
-        existing.usage_cost_micros === usageCostMicros
-      ) {
-        const prevAcceptedSha = existing.batch_manifest?.accepted_output_sha256 ?? null;
-        if (cleanAcceptedOutputSha && prevAcceptedSha && cleanAcceptedOutputSha !== prevAcceptedSha) {
-          throw new OpenAiBudgetError(
-            `Batch attempt "${existing.attempt_id}" accepted_output_sha256 mismatch on concurrent settlement (${prevAcceptedSha} vs ${cleanAcceptedOutputSha}).`,
-            { code: 'BATCH_OUTPUT_DIGEST_MISMATCH' },
-          );
-        }
-        // Rebinding a historical input can change the semantic verdict on
-        // identical output bytes. The settled usage and provider receipt stand.
-        if (existing.endpoint === '/v1/batches' && cleanAcceptedOutputSha && prevAcceptedSha === cleanAcceptedOutputSha &&
-            cleanRespId === existing.provider_response_id && contentStatus && existing.content_status !== contentStatus) {
-          this.db.prepare('UPDATE openai_request_ledger SET content_status = ?, updated_at = ? WHERE attempt_id = ?')
-            .run(contentStatus, now, existing.attempt_id);
-          return this.getAttemptById(existing.attempt_id);
-        }
-        return existing;
-      }
-
-      const canEnrichManuallySettledReadback =
-        ['completed', 'failed_known'].includes(existing.status) &&
-        status === existing.status &&
-        !existing.confirmed_zero_charge &&
-        (cleanRespId === null || existing.provider_response_id === null || existing.provider_response_id === cleanRespId) &&
-        usageCostMicros !== null &&
-        usageCostMicros !== undefined &&
-        (existing.usage_cost_micros === null || usageCostMicros >= existing.usage_cost_micros);
-
-      if (!['in_progress', 'pending_recovery'].includes(existing.status) && !canEnrichManuallySettledReadback) {
-        throw new OpenAiBudgetError(
-          `Cannot transition attempt "${existing.attempt_id}" from terminal state "${existing.status}" to "${status}".`,
-          { code: 'INVALID_STATE_TRANSITION' },
-        );
-      }
-
-      if (status === 'rejected' && (existing.terminal_outcome_status !== null || existing.delete_ack_at !== null)) {
-        throw new OpenAiBudgetError(
-          `Cannot transition evidenced attempt "${existing.attempt_id}" to "rejected".`,
-          { code: 'INVALID_STATE_TRANSITION' },
-        );
-      }
-
-      this._assertImmutableAndUniqueProviderId(existing, cleanRespId);
-
-      const minPriorUsageMicros = Math.max(
-        existing.usage_cost_micros ?? 0,
-        existing.provisional_usage_cost_micros ?? 0,
-      );
-
+        this.db
+          .prepare(`SELECT 1 FROM openai_request_ledger WHERE endpoint=? AND payload_sha256=?
+        AND status!='not_submitted' LIMIT 1`)
+          .get(DECISIONS, payloadSha256)
+      )
+        blocked('DUPLICATE_PENDING_PAYLOAD');
+      // Read old manifest locks without activating any Batch operation.
       if (
-        usageCostMicros !== null &&
-        usageCostMicros !== undefined &&
-        ((existing.usage_cost_micros !== null && usageCostMicros < existing.usage_cost_micros) ||
-          (minPriorUsageMicros > 0 && usageCostMicros < minPriorUsageMicros))
-      ) {
-        throw new OpenAiBudgetError(
-          `Cannot reduce usage_cost_micros on attempt "${existing.attempt_id}" from ${minPriorUsageMicros} to ${usageCostMicros}.`,
-          { code: 'USAGE_REDUCTION_FORBIDDEN' },
-        );
-      }
+        this.db
+          .prepare(`SELECT 1 FROM openai_request_ledger l,json_each(l.batch_manifest_json,'$.locked_logical_ids') i
+        WHERE l.batch_manifest_json IS NOT NULL AND l.status!='not_submitted' AND i.value=? LIMIT 1`)
+          .get(logicalRequestId)
+      )
+        blocked('DUPLICATE_LOGICAL_REQUEST');
+      this.#checkCredential(fingerprint, policy);
+      const summary = this.getMonthlySummary({ monthUtc: month });
+      if (cost == null || summary.pending_exposure_cents == null || cost > summary.remaining_cents)
+        blocked('MONTHLY_BUDGET_EXCEEDED');
 
-      const candidateUsageMicros = usageCostMicros !== null && usageCostMicros !== undefined
-        ? usageCostMicros
-        : (confirmedZeroCharge === true && status !== 'pending_recovery' && existing.usage_cost_micros === null && minPriorUsageMicros === 0
-          ? 0
-          : null);
-
-      const mergedUsageCost = candidateUsageMicros !== null ? candidateUsageMicros : existing.usage_cost_micros;
-      const mergedProvMicros = provisionalUsageCostMicros !== null && provisionalUsageCostMicros !== undefined
-        ? Math.max(existing.provisional_usage_cost_micros ?? 0, provisionalUsageCostMicros)
-        : existing.provisional_usage_cost_micros;
-      const mergedReceiptJson = receiptJson !== null ? receiptJson : existing.raw_receipt_json;
-      const mergedReceiptObj = rawReceipt !== null && rawReceipt !== undefined ? rawReceipt : existing.raw_receipt;
-      const mergedHttpStatus = safeHttpStatus !== null ? safeHttpStatus : existing.http_status;
-      const mergedRespId = cleanRespId ?? existing.provider_response_id;
-
-      if (
-        confirmedZeroCharge === true &&
-        ((existing.background_usage_floor_micros ?? 0) > 0 ||
-          (mergedUsageCost !== null && mergedUsageCost > 0) ||
-          (mergedProvMicros !== null && mergedProvMicros > 0) ||
-          (existing.posted_billed_cents !== null && existing.posted_billed_cents > 0))
-      ) {
-        throw new OpenAiValidationError('confirmedZeroCharge cannot be true when positive usage or billed cost exists.');
-      }
-
-      if (status === 'completed') {
-        if (mergedUsageCost === null || mergedUsageCost === undefined) {
-          throw new OpenAiBudgetError(
-            `Cannot mark attempt "${existing.attempt_id}" completed without non-null usageCostMicros.`,
-            { code: 'MISSING_COMPLETED_USAGE_COST' },
-          );
-        }
-        if (mergedReceiptJson === null || mergedReceiptJson === undefined) {
-          throw new OpenAiBudgetError(
-            `Cannot mark attempt "${existing.attempt_id}" completed without a persisted sanitized receipt.`,
-            { code: 'MISSING_COMPLETED_RECEIPT' },
-          );
-        }
-        // P0-13: Block completed with usageCostMicros === 0 on non-/v1/files attempts unless receipt is a clean 200 zero-token completion!
-        if (mergedUsageCost === 0 && existing.endpoint !== '/v1/files') {
-          const receiptHasError =
-            (mergedHttpStatus !== null && mergedHttpStatus !== undefined && mergedHttpStatus >= 400) ||
-            (mergedReceiptObj && typeof mergedReceiptObj === 'object' && (
-              mergedReceiptObj.error != null ||
-              (typeof mergedReceiptObj.http_status === 'number' && mergedReceiptObj.http_status >= 400) ||
-              (typeof mergedReceiptObj.status === 'string' && mergedReceiptObj.status !== 'completed')
-            ));
-          const mergedUsageObj = usage ?? existing.usage ?? mergedReceiptObj?.usage ?? null;
-          const hasExplicitZeroUsage =
-            mergedUsageObj !== null &&
-            typeof mergedUsageObj === 'object' &&
-            (mergedUsageObj.input_tokens ?? 0) === 0 &&
-            (mergedUsageObj.output_tokens ?? 0) === 0 &&
-            (mergedUsageObj.total_tokens ?? 0) === 0 &&
-            (mergedUsageObj.characters ?? 0) === 0 &&
-            (mergedUsageObj.images ?? 0) === 0 &&
-            ('input_tokens' in mergedUsageObj || 'total_tokens' in mergedUsageObj || 'characters' in mergedUsageObj || 'images' in mergedUsageObj);
-          if (receiptHasError || !hasExplicitZeroUsage) {
-            throw new OpenAiBudgetError(
-              `Cannot mark attempt "${existing.attempt_id}" completed with usageCostMicros=0 without an error-free explicit zero-usage completion receipt.`,
-              { code: 'MISSING_RECONCILIATION_CHARGE_EVIDENCE' },
-            );
-          }
-        }
-      }
-
-      if (status === 'failed_known') {
-        const hasVerifiedPositiveCharge =
-          (mergedUsageCost !== null && mergedUsageCost > 0) ||
-          (existing.posted_billed_cents !== null && existing.posted_billed_cents > 0);
-        if (!confirmedZeroCharge && !hasVerifiedPositiveCharge) {
-          throw new OpenAiBudgetError(
-            `Cannot mark attempt "${existing.attempt_id}" failed_known without confirmedZeroCharge: true or positive verified charge evidence.`,
-            { code: 'MISSING_RECONCILIATION_CHARGE_EVIDENCE' },
-          );
-        }
-      }
-
-      const nextTerminalOutcomeStatus = existing.terminal_outcome_status ??
-        (['completed', 'failed_known'].includes(status) ? status : null);
-      let nextManifestJson = existing.batch_manifest_json ?? null;
-      if (cleanAcceptedOutputSha || cleanAcceptedOutputFileId) {
-        const prevManifest = existing.batch_manifest && typeof existing.batch_manifest === 'object'
-          ? existing.batch_manifest
-          : {};
+      if (!this.testMode) {
+        if (process.env.CI || process.env.NODE_TEST_CONTEXT) blocked('OFFLINE_ONLY');
         if (
-          prevManifest.accepted_output_sha256 &&
-          cleanAcceptedOutputSha &&
-          prevManifest.accepted_output_sha256 !== cleanAcceptedOutputSha
-        ) {
-          throw new OpenAiBudgetError(
-            `Batch attempt "${existing.attempt_id}" accepted_output_sha256 is immutable once recorded.`,
-            { code: 'BATCH_OUTPUT_DIGEST_MISMATCH' },
-          );
-        }
-        const nextManifest = {
-          ...prevManifest,
-          ...(cleanAcceptedOutputSha ? { accepted_output_sha256: cleanAcceptedOutputSha } : {}),
-          ...(cleanAcceptedOutputFileId ? { accepted_output_file_id: cleanAcceptedOutputFileId } : {}),
-        };
-        nextManifestJson = serializeBatchManifest(nextManifest);
+          this.db
+            .prepare(`SELECT 1 FROM surface_pause_state WHERE status!='active'
+          UNION ALL SELECT 1 FROM queue_state WHERE status!='active' LIMIT 1`)
+            .get()
+        )
+          blocked('SELECTION_PAUSED');
       }
-
-      // P0-24: Preserve prior body/receipt audit trail in recovery_history_json before overwriting!
-      let nextHistoryJson = existing.recovery_history_json ?? null;
-      const incomingHasNewBodyOrReceipt =
-        (effectiveOrigBodySha !== null && existing.original_body_sha256 && effectiveOrigBodySha !== existing.original_body_sha256) ||
-        (effectiveRawBodySha !== null && existing.raw_body_sha256 && effectiveRawBodySha !== existing.raw_body_sha256) ||
-        (effectiveReceiptSha !== null && existing.raw_receipt_sha256 && effectiveReceiptSha !== existing.raw_receipt_sha256);
-
-      if (incomingHasNewBodyOrReceipt) {
-        const priorHistory = Array.isArray(existing.recovery_history) ? [...existing.recovery_history] : [];
-        priorHistory.push({
-          recorded_at: existing.updated_at,
-          status: existing.status,
-          http_status: existing.http_status ?? null,
-          original_body_sha256: existing.original_body_sha256 ?? null,
-          raw_body_sha256: existing.raw_body_sha256 ?? null,
-          raw_receipt_sha256: existing.raw_receipt_sha256 ?? null,
-          diagnostic_reason: existing.diagnostic_reason ?? null,
-        });
-        while (priorHistory.length > 32) priorHistory.shift();
-        assertSafeStoredValue(priorHistory, 'recovery_history');
-        nextHistoryJson = canonicalJson(priorHistory);
-      }
-
-      const isTerminal = status !== 'pending_recovery' && status !== 'in_progress';
-      const nextConfirmedZero = (confirmedZeroCharge === true && isTerminal)
-        ? 1
-        : (existing.confirmed_zero_charge ? 1 : 0);
-
-      this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET status = ?,
-            content_status = COALESCE(?, content_status),
-            usage_cost_micros = COALESCE(?, usage_cost_micros),
-            provisional_usage_cost_micros = COALESCE(?, provisional_usage_cost_micros),
-            confirmed_zero_charge = ?,
-            usage_json = COALESCE(?, usage_json),
-            provisional_usage_json = COALESCE(?, provisional_usage_json),
-            provider_response_id = COALESCE(?, provider_response_id),
-            provider_model = COALESCE(?, provider_model),
-            http_status = COALESCE(?, http_status),
-            terminal_outcome_status = ?,
-            batch_manifest_json = COALESCE(?, batch_manifest_json),
-            raw_receipt_json = COALESCE(?, raw_receipt_json),
-            raw_receipt_sha256 = COALESCE(?, raw_receipt_sha256),
-            original_body_sha256 = COALESCE(?, original_body_sha256),
-            raw_body_text = COALESCE(?, raw_body_text),
-            raw_body_sha256 = COALESCE(?, raw_body_sha256),
-            recovery_history_json = COALESCE(?, recovery_history_json),
-            diagnostic_reason = COALESCE(?, diagnostic_reason),
-            updated_at = ?,
-            finished_at = CASE WHEN ? = 1 THEN COALESCE(finished_at, ?) ELSE finished_at END
-        WHERE attempt_id = ?
-      `).run(
-        status,
-        contentStatus,
-        candidateUsageMicros,
-        mergedProvMicros,
-        nextConfirmedZero,
-        usageJson,
-        provUsageJson,
-        cleanRespId,
-        cleanProvModel,
-        safeHttpStatus,
-        nextTerminalOutcomeStatus,
-        nextManifestJson,
-        receiptJson,
-        effectiveReceiptSha,
-        effectiveOrigBodySha,
-        cleanedRawBodyText,
-        effectiveRawBodySha,
-        nextHistoryJson,
-        cleanReason,
-        now,
-        isTerminal ? 1 : 0,
-        now,
-        existing.attempt_id,
-      );
-
-      return this.getAttemptById(existing.attempt_id);
+      if ((!this.testMode || authorize != null) && authorize?.() !== true) blocked('NOT_AUTHORIZED');
+      if (currentMonth() !== month) blocked('UTC_MONTH_CHANGED');
+      const id = randomUUID();
+      this.db
+        .prepare(`INSERT INTO openai_request_ledger(attempt_id, logical_request_id, account_scope, month_utc,
+        endpoint, model, service_tier, origin, api_base_url, credential_fingerprint_sha256, payload_sha256,
+        status, reserved_cents, estimated_input_tokens, max_output_tokens, cleanup_status, created_at, updated_at)
+        VALUES(?,?,?,?,?,?,'auto',?,?,?,?,'in_progress',?,?,?,'not_requested',?,?)`)
+        .run(
+          id,
+          logicalRequestId,
+          ACCOUNT,
+          month,
+          DECISIONS,
+          request.model,
+          ORIGIN,
+          ORIGIN,
+          fingerprint,
+          payloadSha256,
+          cost,
+          estimatedInputTokens,
+          maxOutputTokens,
+          now,
+          now
+        );
+      return this.getAttemptById(id);
     });
   }
 
-  markPendingRecovery(attemptIdOrLogicalId, {
-    reason = 'Ambiguous transport outcome after dispatch; retain reservation and fence until recovered.',
-    contentStatus = null,
-    providerResponseId = null,
-    httpStatus = null,
-    provisionalUsageCostMicros = null,
-    provisionalUsage = null,
-    usageCostMicros = null,
-    usage = null,
-    rawReceipt = null,
-    rawReceiptSha256 = null,
-    originalBodySha256 = null,
-    rawBodyText = null,
-    rawBodySha256 = null,
-  } = {}) {
-    const effProvMicros = provisionalUsageCostMicros ?? usageCostMicros ?? null;
-    const effProvUsage = provisionalUsage ?? usage ?? null;
-    return this.recordTerminalOutcome(attemptIdOrLogicalId, {
-      status: 'pending_recovery',
-      contentStatus,
-      usageCostMicros: null,
-      provisionalUsageCostMicros: effProvMicros,
-      provisionalUsage: effProvUsage,
-      confirmedZeroCharge: false,
-      providerResponseId,
-      httpStatus,
-      rawReceipt,
-      rawReceiptSha256,
-      originalBodySha256,
-      rawBodyText,
-      rawBodySha256,
-      diagnosticReason: reason,
+  // Keep a remote ID even if inspecting or saving the private receipt later fails.
+  recordProviderResponseId(id, providerId) {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,127}$/.test(providerId)) throw Error('响应编号无效');
+    sanitizeWorkflowEvidence(providerId, 'providerId');
+    const result = this.db
+      .prepare(`UPDATE openai_request_ledger SET provider_response_id=?,updated_at=?
+      WHERE account_scope=? AND attempt_id=? AND endpoint=? AND status='in_progress'
+      AND provider_response_id IS NULL`)
+      .run(providerId, today(), ACCOUNT, id, DECISIONS);
+    if (result.changes !== 1) throw Error('已有响应或记录不可写');
+  }
+
+  markPendingRecovery(id) {
+    this.db
+      .prepare(`UPDATE openai_request_ledger SET status='pending_recovery',updated_at=?
+      WHERE account_scope=? AND attempt_id=? AND endpoint=? AND status='in_progress'`)
+      .run(today(), ACCOUNT, id, DECISIONS);
+  }
+
+  recordDecision(id, { status, contentStatus, response, bytes, originalHash, httpStatus, usage, micros }) {
+    return transaction(this.db, () => {
+      const now = today();
+      const receipt = response == null ? null : canonicalJson(response);
+      const usageJson = usage == null ? null : canonicalJson(usage);
+      const pending = status === 'pending_recovery';
+      if (bytes) {
+        if (sha256Hex(bytes) !== originalHash) throw Error('回执原件摘要不符');
+        this.db
+          .prepare(`INSERT INTO openai_private_payloads(attempt_id,stage,raw_bytes,raw_sha256,byte_length,created_at)
+          VALUES(?,'decision_post',?,?,?,?)`)
+          .run(id, bytes, originalHash, bytes.length, now);
+      }
+      const saved = this.db
+        .prepare(`UPDATE openai_request_ledger SET status=?,content_status=?,http_status=?,
+        raw_receipt_json=?,raw_receipt_sha256=?,original_body_sha256=?,provider_model=?,
+        usage_cost_micros=?,usage_json=?,provisional_usage_cost_micros=?,provisional_usage_json=?,
+        updated_at=?,finished_at=? WHERE account_scope=? AND attempt_id=? AND status='in_progress' AND endpoint=?`)
+        .run(
+          status,
+          contentStatus,
+          httpStatus,
+          receipt,
+          receipt && sha256Hex(receipt),
+          originalHash,
+          response?.model ?? null,
+          pending ? null : micros,
+          pending ? null : usageJson,
+          pending ? micros : null,
+          pending ? usageJson : null,
+          now,
+          pending ? null : now,
+          ACCOUNT,
+          id,
+          DECISIONS
+        );
+      if (saved.changes !== 1) throw Error('请求已结算或不可写');
+      return this.getAttemptById(id);
     });
   }
 
-  /**
-   * Transition dangling `in_progress` attempts (e.g. after a hard process crash)
-   * into `pending_recovery`, preserving `reserved_cents` and keeping the fence active.
-   */
-  markInterruptedAsPendingRecovery({ accountScope = null } = {}) {
-    this._assertWritable();
-    if (!this._hasTable('openai_request_ledger')) return [];
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const rows = accountScope
-        ? this.db.prepare(
-            "SELECT attempt_id FROM openai_request_ledger WHERE account_scope = ? AND status = 'in_progress'",
-          ).all(assertSafeOpenAiAccountScope(accountScope))
-        : this.db.prepare(
-            "SELECT attempt_id FROM openai_request_ledger WHERE status = 'in_progress'",
-          ).all();
-
-      const stmt = this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET status = 'pending_recovery',
-            diagnostic_reason = COALESCE(diagnostic_reason || ' | ', '') || 'Interrupted in_progress request moved to pending_recovery; retain reservation and fence.',
-            updated_at = ?
-        WHERE attempt_id = ?
-      `);
-      for (const r of rows) {
-        stmt.run(now, r.attempt_id);
-      }
-      return rows.map(r => r.attempt_id);
+  // Explicit evidence for one held attempt. Reconciliation never sends, deletes,
+  // resets the original identity or turns a payment into a usable decision.
+  reconcileAttempt(
+    id,
+    { matchedPayloadSha256, status, note, postedBilledCents, confirmedZeroCharge = false, authorize }
+  ) {
+    return transaction(this.db, () => {
+      const row = this.getAttemptById(id);
+      if (
+        !row ||
+        !held(row) ||
+        matchedPayloadSha256 !== row.payload_sha256 ||
+        !hash.test(matchedPayloadSha256) ||
+        !nonemptyStr(note) ||
+        !['failed_known', 'completed'].includes(status)
+      )
+        throw Error('对账依据或身份不符');
+      if (!this.testMode && (process.env.CI || process.env.NODE_TEST_CONTEXT || authorize?.(id) !== true))
+        blocked('NOT_AUTHORIZED');
+      if (
+        !Number.isSafeInteger(postedBilledCents) ||
+        postedBilledCents < Math.max(0, row.posted ?? 0, ceilingCents(observedMicros(row))) ||
+        (postedBilledCents === 0) !== confirmedZeroCharge ||
+        (confirmedZeroCharge && status !== 'failed_known')
+      )
+        throw Error('缺少有效金额或与已知账务冲突');
+      const now = today();
+      this.db
+        .prepare(`UPDATE openai_request_ledger SET status=?,posted_billed_cents=?,confirmed_zero_charge=?,
+        reconciliation_note=?,updated_at=?,finished_at=? WHERE attempt_id=? AND account_scope=?`)
+        .run(
+          status,
+          postedBilledCents,
+          Number(confirmedZeroCharge),
+          sanitizeWorkflowEvidence(note, 'note'),
+          now,
+          now,
+          id,
+          ACCOUNT
+        );
+      return this.getAttemptById(id);
     });
   }
-
-  /**
-   * Operator reconciliation for `pending_recovery` / `in_progress` / unconfirmed `rejected` attempts OR
-   * posted billing reconciliation (`posted_billed_cents`).
-   */
-  reconcileAttempt(attemptIdOrLogicalId, {
-    status = undefined,
-    note,
-    confirmedZeroCharge = false,
-    confirmedNotCreatedRemotely = false,
-    cleanupConfirmedDeleted = false,
-    usageCostMicros = undefined,
-    postedBilledCents = undefined,
-    providerResponseId = undefined,
-    providerIdEvidence = null,
-    accountScope = null,
-  } = {}) {
-    this._assertWritable();
-    if (typeof confirmedZeroCharge !== 'boolean') {
-      throw new OpenAiValidationError('confirmedZeroCharge must be a boolean.');
-    }
-    if (typeof confirmedNotCreatedRemotely !== 'boolean') {
-      throw new OpenAiValidationError('confirmedNotCreatedRemotely must be a boolean.');
-    }
-    if (typeof cleanupConfirmedDeleted !== 'boolean') {
-      throw new OpenAiValidationError('cleanupConfirmedDeleted must be a boolean.');
-    }
-    if (cleanupConfirmedDeleted) {
-      throw new OpenAiPolicyError(
-        'Operator boolean cleanupConfirmedDeleted is forbidden; remote cleanup must be verified via bound DELETE 200 acknowledgment and GET 404 readback.',
-        { code: 'CLEANUP_NOT_VERIFIED' },
-      );
-    }
-    const cleanNote = sanitizeSafeNote(note, 'reconciliation_note');
-    if (!cleanNote) {
-      throw new OpenAiValidationError('A nonempty reconciliation note is required.');
-    }
-    if (status === 'rejected') {
-      throw new OpenAiValidationError(
-        'Operator reconciliation forbids status="rejected" once a request was reserved/dispatched; use "completed", "failed_known", or "pending_recovery".',
-      );
-    }
-    if (status !== undefined && !['completed', 'failed_known', 'pending_recovery'].includes(status)) {
-      throw new OpenAiValidationError(
-        'status must be completed, failed_known, or pending_recovery when provided.',
-      );
-    }
-    if (usageCostMicros !== undefined && usageCostMicros !== null) {
-      assertNonNegInt(usageCostMicros, 'usageCostMicros');
-    }
-    if (postedBilledCents !== undefined && postedBilledCents !== null) {
-      assertNonNegInt(postedBilledCents, 'postedBilledCents');
-    }
-    let cleanRespId;
-    if (providerResponseId !== undefined) {
-      if (providerResponseId === null || !String(providerResponseId).trim()) {
-        throw new OpenAiValidationError('providerResponseId cannot be null or empty when provided.');
-      }
-      cleanRespId = String(providerResponseId).trim();
-      assertSafeStoredValue(cleanRespId, 'providerResponseId');
-    }
-    const now = this._nowIso();
-
-    return this._withImmediateTx(() => {
-      const existing = this.getAttempt(attemptIdOrLogicalId, { accountScope });
-      if (!existing) {
-        throw new OpenAiBudgetError(`OpenAI request attempt "${sanitizeDiagnosticText(attemptIdOrLogicalId)}" not found.`, {
-          code: 'ATTEMPT_NOT_FOUND',
-        });
-      }
-
-      if (usageCostMicros === null && (existing.usage_cost_micros !== null || existing.provisional_usage_cost_micros !== null)) {
-        throw new OpenAiValidationError('Cannot overwrite existing non-null usage_cost_micros with null.');
-      }
-      if (postedBilledCents === null && existing.posted_billed_cents !== null) {
-        throw new OpenAiValidationError('Cannot overwrite existing non-null posted_billed_cents with null.');
-      }
-
-      const minObservedUsageFloor = Math.max(
-        existing.usage_cost_micros ?? 0,
-        existing.provisional_usage_cost_micros ?? 0,
-      );
-      if (
-        usageCostMicros !== undefined &&
-        usageCostMicros !== null &&
-        ((existing.usage_cost_micros !== null && usageCostMicros < existing.usage_cost_micros) ||
-          (minObservedUsageFloor > 0 && usageCostMicros < minObservedUsageFloor))
-      ) {
-        throw new OpenAiBudgetError(
-          `Cannot reduce observed usage cost on attempt "${existing.attempt_id}" from ${minObservedUsageFloor} micros to ${usageCostMicros} micros.`,
-          { code: 'USAGE_REDUCTION_FORBIDDEN' },
-        );
-      }
-      if (
-        postedBilledCents !== undefined &&
-        postedBilledCents !== null &&
-        existing.posted_billed_cents !== null &&
-        postedBilledCents < existing.posted_billed_cents
-      ) {
-        throw new OpenAiBudgetError(
-          `Cannot reduce posted_billed_cents on attempt "${existing.attempt_id}" from ${existing.posted_billed_cents}c to ${postedBilledCents}c.`,
-          { code: 'BILLED_REDUCTION_FORBIDDEN' },
-        );
-      }
-      if (
-        postedBilledCents !== undefined &&
-        postedBilledCents !== null &&
-        usageCostMicros === undefined &&
-        existing.usage_cost_micros === null &&
-        minObservedUsageFloor > 0 &&
-        postedBilledCents < microsToCeilingCents(minObservedUsageFloor)
-      ) {
-        throw new OpenAiBudgetError(
-          `postedBilledCents (${postedBilledCents}c) on attempt "${existing.attempt_id}" cannot be lower than observed provisional usage floor (${microsToCeilingCents(minObservedUsageFloor)}c).`,
-          { code: 'USAGE_REDUCTION_FORBIDDEN' },
-        );
-      }
-
-      if (cleanRespId !== undefined) {
-        // P0-03: Require verified providerIdEvidence matching payload_sha256 when binding a first-time providerResponseId!
-        this._assertVerifiedFirstProviderIdEvidence(existing, cleanRespId, providerIdEvidence);
-        this._assertImmutableAndUniqueProviderId(existing, cleanRespId);
-      }
-
-      const targetStatus = status ?? existing.status;
-      if (targetStatus === 'completed' && confirmedZeroCharge) {
-        throw new OpenAiValidationError('confirmedZeroCharge cannot be true when settling status="completed".');
-      }
-
-      // P0-13: NEVER auto-promote interim provisional_usage_cost_micros as final settled usage!
-      const mergedUsageMicros = usageCostMicros !== undefined
-        ? usageCostMicros
-        : existing.usage_cost_micros;
-      const mergedPostedCents = postedBilledCents !== undefined ? postedBilledCents : existing.posted_billed_cents;
-
-      if (
-        confirmedZeroCharge &&
-        (minObservedUsageFloor > 0 ||
-          (mergedUsageMicros !== null && mergedUsageMicros > 0) ||
-          (mergedPostedCents !== null && mergedPostedCents > 0))
-      ) {
-        throw new OpenAiValidationError('confirmedZeroCharge cannot be true when positive usage, provisional usage, or billed cost is present.');
-      }
-
-      const hasStrictlyPositiveVerifiedCharge =
-        (mergedUsageMicros !== null && mergedUsageMicros !== undefined && mergedUsageMicros > 0) ||
-        (mergedPostedCents !== null && mergedPostedCents !== undefined && mergedPostedCents > 0);
-
-      if (targetStatus === 'failed_known' && !confirmedZeroCharge && !hasStrictlyPositiveVerifiedCharge) {
-        throw new OpenAiBudgetError(
-          `Settling attempt "${existing.attempt_id}" to "failed_known" requires confirmedZeroCharge: true or strictly positive verified usageCostMicros / postedBilledCents evidence (interim provisional usage alone cannot settle).`,
-          { code: 'MISSING_RECONCILIATION_CHARGE_EVIDENCE' },
-        );
-      }
-
-      if (targetStatus === 'completed') {
-        const hasVerifiedZeroCompletionReceipt =
-          mergedUsageMicros === 0 &&
-          (existing.endpoint === '/v1/files' || (
-            !(existing.http_status >= 400) &&
-            existing.raw_receipt !== null &&
-            typeof existing.raw_receipt === 'object' &&
-            existing.raw_receipt.error == null &&
-            !(typeof existing.raw_receipt.http_status === 'number' && existing.raw_receipt.http_status >= 400) &&
-            (existing.raw_receipt.status === undefined || existing.raw_receipt.status === 'completed') &&
-            existing.raw_receipt.usage !== null &&
-            typeof existing.raw_receipt.usage === 'object' &&
-            Number.isSafeInteger(existing.raw_receipt.usage.input_tokens) &&
-            existing.raw_receipt.usage.input_tokens === 0 &&
-            Number.isSafeInteger(existing.raw_receipt.usage.output_tokens) &&
-            existing.raw_receipt.usage.output_tokens === 0
-          ));
-        const hasVerifiedCompletedEvidence =
-          hasStrictlyPositiveVerifiedCharge || hasVerifiedZeroCompletionReceipt;
-        if (!hasVerifiedCompletedEvidence) {
-          throw new OpenAiBudgetError(
-            `Settling attempt "${existing.attempt_id}" to "completed" requires strictly positive verified usageCostMicros / postedBilledCents (interim provisional usage or error receipts with 0 usage cannot settle as completed).`,
-            { code: 'MISSING_RECONCILIATION_CHARGE_EVIDENCE' },
-          );
-        }
-      }
-
-      const nextUsageMicros = usageCostMicros !== undefined
-        ? usageCostMicros
-        : (confirmedZeroCharge && targetStatus !== 'pending_recovery' && existing.usage_cost_micros === null && minObservedUsageFloor === 0
-          ? 0
-          : existing.usage_cost_micros);
-      const nextPostedCents = postedBilledCents !== undefined
-        ? postedBilledCents
-        : existing.posted_billed_cents;
-      const isTerminal = targetStatus !== 'pending_recovery' && targetStatus !== 'in_progress';
-      const nextConfirmedZero = confirmedZeroCharge && isTerminal
-        ? 1
-        : (existing.confirmed_zero_charge ? 1 : 0);
-      const nextRespId = cleanRespId !== undefined ? cleanRespId : existing.provider_response_id;
-
-      this.db.prepare(`
-        UPDATE openai_request_ledger
-        SET status = ?,
-            usage_cost_micros = ?,
-            posted_billed_cents = ?,
-            confirmed_zero_charge = ?,
-            confirmed_not_created_remotely = ?,
-            provider_response_id = ?,
-            reconciliation_note = ?,
-            updated_at = ?,
-            finished_at = CASE WHEN ? = 1 THEN COALESCE(finished_at, ?) ELSE finished_at END
-        WHERE attempt_id = ?
-      `).run(
-        targetStatus,
-        nextUsageMicros,
-        nextPostedCents,
-        nextConfirmedZero,
-        confirmedNotCreatedRemotely || existing.confirmed_not_created_remotely ? 1 : 0,
-        nextRespId,
-        cleanNote,
-        now,
-        isTerminal ? 1 : 0,
-        now,
-        existing.attempt_id,
-      );
-
-      return this.getAttemptById(existing.attempt_id);
-    });
-  }
-}
-
-export function openOpenAiBudgetLedger(dbOrPath = ':memory:', options = {}) {
-  return new OpenAiBudgetLedger(dbOrPath, options);
 }

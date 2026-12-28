@@ -1,7 +1,7 @@
 /**
  * Exact BigInt rational arithmetic shared across scoring, FBA rate calculation, and unit economics.
  */
-export function gcdBig(a, b) {
+function gcdBig(a, b) {
   let x = a < 0n ? -a : a;
   let y = b < 0n ? -b : b;
   while (y !== 0n) {
@@ -10,13 +10,6 @@ export function gcdBig(a, b) {
     x = t;
   }
   return x === 0n ? 1n : x;
-}
-
-export function lcmBig(a, b) {
-  if (a === 0n || b === 0n) return 0n;
-  const x = a < 0n ? -a : a;
-  const y = b < 0n ? -b : b;
-  return (x / gcdBig(x, y)) * y;
 }
 
 export function ceilDivBig(a, b) {
@@ -44,9 +37,7 @@ export function toBigRat(value) {
   const [intPart, fracPart = ''] = mantissa.replace(/^[+-]/, '').split('.');
   const digits = BigInt(intPart + fracPart);
   const exp = Number(expPart) - fracPart.length;
-  return exp >= 0
-    ? normBigRat(sign * digits * (10n ** BigInt(exp)), 1n)
-    : normBigRat(sign * digits, 10n ** BigInt(-exp));
+  return exp >= 0 ? normBigRat(sign * digits * 10n ** BigInt(exp), 1n) : normBigRat(sign * digits, 10n ** BigInt(-exp));
 }
 
 export function addBigRat(a, b) {
@@ -89,7 +80,7 @@ function bitLengthPosBig(x) {
 export function ratToNumber({ n, d }) {
   if (d === 0n) throw new RangeError('Zero denominator');
   if (n === 0n) return 0;
-  const neg = (n < 0n) !== (d < 0n);
+  const neg = n < 0n !== d < 0n;
   const absN = n < 0n ? -n : n;
   const absD = d < 0n ? -d : d;
   const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
@@ -99,15 +90,15 @@ export function ratToNumber({ n, d }) {
   }
   let exp2 = bitLengthPosBig(absN) - bitLengthPosBig(absD);
   if (exp2 >= 0) {
-    if (absN < (absD << BigInt(exp2))) exp2 -= 1;
-  } else if ((absN << BigInt(-exp2)) < absD) {
+    if (absN < absD << BigInt(exp2)) exp2 -= 1;
+  } else if (absN << BigInt(-exp2) < absD) {
     exp2 -= 1;
   }
   if (exp2 > 1023) return neg ? -Infinity : Infinity;
   if (exp2 < -1075) return neg ? -0 : 0;
   const shift = Math.max(exp2 - 52, -1074);
-  const num = shift < 0 ? (absN << BigInt(-shift)) : absN;
-  const den = shift >= 0 ? (absD << BigInt(shift)) : absD;
+  const num = shift < 0 ? absN << BigInt(-shift) : absN;
+  const den = shift >= 0 ? absD << BigInt(shift) : absD;
   let q = num / den;
   const twiceRem = (num % den) << 1n;
   if (twiceRem > den || (twiceRem === den && (q & 1n) === 1n)) {
@@ -117,14 +108,14 @@ export function ratToNumber({ n, d }) {
   if (shift >= -1022) {
     val *= 2 ** shift;
   } else {
-    val = (val * 2 ** -1022) * 2 ** (shift + 1022);
+    val = val * 2 ** -1022 * 2 ** (shift + 1022);
   }
   return neg ? -val : val;
 }
 
 export function roundBigRat(n, d, decimals = 10) {
   if (d === 0n) throw new RangeError('Zero denominator');
-  const sign = (n < 0n) !== (d < 0n) ? -1n : 1n;
+  const sign = n < 0n !== d < 0n ? -1n : 1n;
   const absN = n < 0n ? -n : n;
   const absD = d < 0n ? -d : d;
   const scale = 10n ** BigInt(decimals);

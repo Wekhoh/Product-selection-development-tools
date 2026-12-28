@@ -1,0 +1,217 @@
+import { digest, evidencePages, ordinaryPage, readStatus } from './receipts.mjs';
+import { priceFromOriginals, purchaseEvidence, sifPurchase } from './prices.mjs';
+import { nonemptyStr } from '../src/utils/objects.mjs';
+import { validEvidenceDate } from '../src/utils/dates.mjs';
+
+export function marketPages(ledger, ids, day) {
+  const pages = ids.map((id) => ordinaryPage(ledger, id));
+  const words = new Set(pages.map((p) => p.keyword.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ')));
+  if (words.size !== ids.length || !pages.every((p) => p.ref.day === (day ?? pages[0].ref.day)))
+    throw Error('产品词重复或观察日不同');
+  return pages;
+}
+
+// A third term needs the same documented gap on dispatch and on replay.
+export function checkThirdTerm(state, previous, gap) {
+  const unidentified =
+    gap?.kind === 'unidentified' && !previous.some((page) => page.rows.some((row) => row.asin === state.asin));
+  const unpriced = gap?.kind === 'unpriced' && state.priceRetry &&
+    !state.prices?.options?.length && !state.prices?.peers?.some((row) => row.usd != null);
+  if (previous.length !== 2 || (!unidentified && !unpriced) || !gap.reason?.trim() || !gap.source?.trim())
+    throw Error('补第三词须有同类或定价缺口');
+}
+
+// Once requested for this product an ordinary page cannot disappear because
+// the answer omits its ID. Supplementary newcomer pages have a different use.
+export function attachPages(ledger, state, answer = {}) {
+  const ids = state.pages.map((p) => p.id);
+  const extra = answer.pages ?? [];
+  if (new Set(extra).size !== extra.length || extra.some((id) => ids.includes(id))) throw Error('产品词重复');
+  let gap = state.extraTerm;
+  for (const entry of state.reads ?? []) {
+    if (entry.tool !== 'asin_list' || !['pricing', 'sourcing'].includes(entry.step) || ids.includes(entry.id)) continue;
+    const status = readStatus(ledger, entry.id, entry.provider ?? 'sellersprite');
+    if (status === 'completed') {
+      ids.push(entry.id);
+      if (ids.length === 3) gap = entry.gap;
+    } else if (status === 'requested' || status === 'held') throw Error('普通产品词首页未决，先核原登记');
+  }
+  for (const id of extra) if (!ids.includes(id)) ids.push(id);
+  if (ids.length > 3) throw Error('产品词用尽');
+  if (ids.length === state.pages.length) return state;
+  const pages = marketPages(ledger, ids, state.asOf);
+  if (ids.length === 3) checkThirdTerm(state, pages.slice(0, 2), gap ?? answer.gap);
+  return { ...state, pages: pages.map((p) => p.ref), extraTerm: gap ?? answer.gap };
+}
+
+export function choose(row, choice) {
+  if (!row || !nonemptyStr(choice.text) || !row.title?.includes(choice.text)) throw Error('选项与原文不符');
+  if (!nonemptyStr(choice.reason)) throw Error('缺少原文或判断依据');
+  return row;
+}
+
+// Use one observation for each fact. Never pair a bucket with a sibling's
+// date, or a monthly number with a representative flag from a different row.
+function mergeChild(rows, day) {
+  const parents = new Set(rows.map((r) => r.parent).filter(nonemptyStr));
+  const current = rows[0];
+  const common = { ...current, clearance: rows.some((r) => r.clearance === true) };
+  if (parents.size > 1) return { ...common, parent: null, conflict: 'parent' };
+  const variants = rows.filter((r) => r.sku != null);
+  if (new Set(variants.map((r) => digest(r.sku))).size > 1) return { ...common, conflict: 'sku' };
+  const price = rows.find((r) => Number.isFinite(r.price) && r.price > 0);
+  const birth = rows.find((r) => r.availableDate);
+  const purchases = rows.map((row) => ({ row, ...purchaseEvidence(row, day) }));
+  const bucket = purchases.filter((p) => p.source === 'amzUnit').sort((a, b) => b.day.localeCompare(a.day))[0];
+  const estimate = bucket ? null : purchases.find((p) => p.source === 'representative_variant');
+  const identity = (bucket ?? estimate)?.row ?? current;
+  return {
+    ...common, parent: [...parents][0], availableDate: birth?.availableDate, sku: variants[0]?.sku,
+    bestSellingVariant: identity.bestSellingVariant, variations: identity.variations,
+    price: price?.price, priceOrigin: price?.origin,
+    amzUnit: bucket?.units, amzUnitDate: bucket?.day, amzOrigin: bucket?.origin,
+    monthlySales: estimate?.units, monthlySalesScope: estimate?.source, salesOrigin: estimate?.origin,
+  };
+}
+
+export function comparisonRows(ledger, state) {
+  const { discoveries, pages } = evidencePages(ledger, state);
+  const source = ledger.prepare('SELECT coalesce(finished_at,created_at) at FROM api_request_ledger WHERE rowid=?');
+  const market = new Map();
+  for (const { ref, rows } of pages) {
+    const { at } = source.get(ref.id);
+    const time = validEvidenceDate(at) ? Date.parse(at) : 0;
+    rows.forEach((row, index) => {
+      if (!nonemptyStr(row.asin)) throw Error('普通页商品缺少子体身份');
+      if (!market.has(row.asin)) market.set(row.asin, []);
+      market.get(row.asin).push({ ...row, origin: { id: ref.id, path: 'items[' + index + ']' }, time });
+    });
+  }
+  // The target is allowed to come from discovery. Keep its known family
+  // and age even if a projected ordinary row omits those fields.
+  for (const { ref, row, path } of discoveries) {
+    if (!market.has(row.asin)) market.set(row.asin, []);
+    const { at } = source.get(ref.id);
+    market.get(row.asin).push({ ...row, origin: { id: ref.id, path }, time: validEvidenceDate(at) ? Date.parse(at) : 0 });
+  }
+  for (const [asin, observations] of market) {
+    observations.sort((a, b) => b.time - a.time || b.origin.id - a.origin.id);
+    market.set(asin, mergeChild(observations, state.asOf));
+  }
+  const all = new Map(market);
+  for (const { rows } of discoveries) for (const row of rows) {
+    if (!all.has(row.asin)) all.set(row.asin, row);
+    else if (row.clearance === true) all.set(row.asin, { ...all.get(row.asin), clearance: true });
+  }
+  return { market, all };
+}
+
+function families(market, target) {
+  const rows = [...market.values()].filter((row) => row.asin !== target)
+    .sort((a, b) => a.asin.localeCompare(b.asin));
+  return Map.groupBy(rows, (row) => row.parent || null);
+}
+
+export function comparisonTask(ledger, state, full = false) {
+  const attached = attachPages(ledger, state);
+  const { market } = comparisonRows(ledger, attached);
+  const groups = [];
+  let count = 0;
+  for (const [parent, rows] of families(market, state.asin)) {
+    const children = rows.map(({ asin, title, sku, dimensions, itemDimensions, weight, conflict, imageUrl, origin }) =>
+      ({ asin, title, sku, dimensions, itemDimensions, weight, conflict, ...(full && { imageUrl, origin }) }));
+    const group = { parent, children };
+    if (parent && children.length > 1) {
+      for (const field of ['title', 'sku', 'dimensions', 'itemDimensions', 'weight']) {
+        const first = children[0][field];
+        if (first == null || !children.every((row) => JSON.stringify(row[field]) === JSON.stringify(first))) continue;
+        group[field] = first;
+        for (const row of children) delete row[field];
+      }
+    }
+    groups.push(group);
+    count += children.length;
+  }
+  return { pages: attached.pages, count, families: groups };
+}
+
+// Validate a parent shorthand against exactly this roster. Persist concrete
+// children so a later supplemental page can never inherit an unseen decision.
+export function resolveComparisons(market, target, choices) {
+  if (!Array.isArray(choices)) throw Error('须判断普通页全部子体');
+  const groups = families(market, target);
+  return choices.map(({ parents, except, asin, asins, tier, reason, clearance, text }) => {
+    if ([asin, asins, parents].filter((v) => v != null).length !== 1 || (except && !parents))
+      throw Error('按父体或子体明确指定一组判断');
+    let ids = asins ?? [asin];
+    if (parents != null) {
+      if (!Array.isArray(parents) || !parents.length || !parents.every((p) => nonemptyStr(p) && groups.has(p)) ||
+          new Set(parents).size !== parents.length) throw Error('普通页父体无效或重复');
+      ids = parents.flatMap((p) => groups.get(p).map((r) => r.asin));
+      if (except != null) {
+        if (!Array.isArray(except) || new Set(except).size !== except.length || !except.every((id) => ids.includes(id)))
+          throw Error('例外子体须来自该组且不重复');
+        ids = ids.filter((id) => !except.includes(id));
+      }
+    }
+    return { asins: ids, tier, reason, ...(clearance === true && { clearance }), ...(text != null && { text }) };
+  });
+}
+
+function judgements(choices) {
+  if (!Array.isArray(choices)) throw Error('须判断普通页全部子体');
+  const map = new Map();
+  for (const item of choices) {
+    const ids = item.asins ?? [item.asin];
+    if (!Array.isArray(ids) || !ids.length || (item.asins && item.asin) ||
+        !['direct', 'different', 'excluded'].includes(item.tier) || !nonemptyStr(item.reason))
+      throw Error('须说明每组可比层级与依据');
+    for (const asin of ids) {
+      if (map.has(asin)) throw Error('参照子体重复');
+      map.set(asin, item);
+    }
+  }
+  return map;
+}
+
+export function reprice(ledger, state, comparison, records, clearance, rows = comparisonRows(ledger, state)) {
+  const { market, all } = rows;
+  const choices = judgements(comparison);
+  const earlier = state.comparison ? judgements(state.comparison) : new Map();
+  let draw = state.prices?.peers.map((p) => p.asin) ?? state.priorDraw;
+  const peers = [];
+  for (const [asin, row] of market) {
+    if (asin === state.asin) continue;
+    const decision = choices.get(asin);
+    if (!decision) throw Error('普通页尚有未判断的子体 ' + asin);
+    if (decision.text) choose(row, decision);
+    const prior = earlier.get(asin);
+    if (prior && (prior.tier !== decision.tier || !!prior.clearance !== !!decision.clearance)) {
+      if (state.prices) throw Error('先说明实质对象纠错依据，不能按结果重选');
+      draw = undefined;
+    }
+    if (decision.tier !== 'excluded') {
+      if (!nonemptyStr(row.title)) throw Error('可比商品缺少原件标题');
+      peers.push({ ...row, tier: decision.tier, clearance: row.clearance || decision.clearance === true });
+    }
+    choices.delete(asin);
+  }
+  if (choices.size) throw Error('参照必须来自普通搜索页且不能重复目标');
+  const target = { ...all.get(state.asin), conversion: state.target.conversion,
+    clearance: clearance || all.get(state.asin)?.clearance === true };
+  const exception = state.reads?.find((r) => r.tool === 'ops_get_asin_sales_list');
+  let sif;
+  if (exception) {
+    const { id, child, reason } = exception;
+    const status = readStatus(ledger, id, 'sif');
+    if (['held', 'requested'].includes(status)) throw Error('购买档位补查未决，先核原登记');
+    sif = { ...sifPurchase(ledger, id, child, state.asOf), child, reason };
+    if (status === 'not_sent') sif.status = status;
+    const matched = peers.find((r) => r.asin === child);
+    if (matched) matched.sifDemand = sif.demand;
+  }
+  const prices = priceFromOriginals(ledger, target, peers, state.asOf, records, state.reads,
+    { draw, peerRecords: state.peerRecords });
+  if (sif) Object.assign(prices, { sif, sifCandidates: [] });
+  return prices;
+}

@@ -1,0 +1,95 @@
+/* The same paper, type and navigation across the four views. */
+:root {
+  color-scheme:light;
+  --ui:"Hanken Grotesk","Segoe UI","Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif;
+  --display:"Noto Serif SC","Songti SC",STSong,SimSun,serif;
+  --ink:#183e34; --muted:#455951; --green:#106148; --blue:#17644e;
+  --fir:#123f34; --amber:#884518; --accent:#dcc18c;
+  --ground:#f8f7f1; --stroke:#d9ded3; --light:#eff0e8; --active:#e3ede3;
+  --sheetMax:1440px; --pad:5vw; --top:60px;
+  font:480 16px/1.55 var(--ui); color:var(--ink); background:var(--ground);
+  scrollbar-color:#afbeb4 transparent; scrollbar-width:thin; scrollbar-gutter:stable; font-variant-numeric:tabular-nums;
+}
+* { box-sizing:border-box }
+body,h1,h2,h3,h4,p,figure,dl,dd { margin:0 }
+body { min-width:0 }
+.batchBreakdown { color:var(--muted); font-size:.9rem; margin-block:4px; text-wrap:pretty }
+body :is(.currentName,.bookTile,.resultTitle,.entryName,.rowHeading,.itemHeading) .riskText { color:#971c25; font-size:.85rem; font-weight:650 }
+body :is(.currentName,.bookTile,.resultTitle,.entryName,.rowHeading,.itemHeading) .gradeText { color:var(--amber); font-size:.85rem; font-weight:650 }
+.previewShelf { max-width:var(--sheetMax); padding:14px var(--pad) 0; margin:auto; }
+.previewShelf > div { display:flex; flex-wrap:wrap; align-items:baseline; gap:.4em 1em; color:#73380f; background:#fff1d7; padding:13px 18px; border-inline-start:4px solid var(--amber) }
+.previewShelf a { color:inherit; text-decoration:underline; text-underline-offset:.24em; margin-left:auto }
+h1,h2,h3 { font-family:var(--display); line-height:1.35; text-wrap:pretty }
+p,dd { text-wrap:pretty; overflow-wrap:anywhere }
+button,input,select,textarea { color:inherit; font:inherit }
+button,summary,select { cursor:pointer }
+button,a { -webkit-tap-highlight-color:transparent }
+button { border:0; padding:0; background:transparent; font-weight:550 }
+button:disabled,[aria-disabled=true] { opacity:.54; cursor:default }
+a { color:inherit; text-decoration:none }
+[hidden] { display:none!important }
+svg { flex-shrink:0; vertical-align:middle }
+img { display:block; max-width:100%; object-fit:contain }
+::selection { background:#cbded2; color:#102a20 }
+:focus-visible { outline:2px solid #997022; outline-offset:3px }
+header { background:var(--fir); color:#fffdf3; height:var(--top); padding:0 var(--pad); position:relative; z-index:10 }
+.headInner,.mark,header nav,header nav a,.deviceName,.edition { display:flex; align-items:center }
+.headInner { max-width:var(--sheetMax); margin:auto; height:100%; gap:clamp(32px,5vw,110px) }
+.mark { gap:13px; white-space:nowrap }
+.mark strong { font:700 1.44rem var(--display); letter-spacing:.04em }
+.mark svg { color:var(--accent) }
+.mark small { padding-left:13px; border-left:1px solid #ffffff50; color:#e0eee6; font-size:.86rem }
+header nav { gap:clamp(16px,2.7vw,46px); height:100%; white-space:nowrap }
+header nav a { gap:6px; color:#deeae3; height:100%; font-size:.98rem }
+header nav a[aria-current=page] { color:#fff; box-shadow:inset 0 -3px var(--accent); font-weight:650 }
+header nav a:hover { color:#fff }
+header nav em { background:#ffffff17; padding:0 6px; font:600 .78rem/1.55 var(--ui); border-radius:3px }
+header nav em:empty {display:none}
+/* A slow first open or detail read keeps the header and content in place. */
+@keyframes revealLoading { from { opacity:0 } to { opacity:1 } }
+main[aria-busy=true]::before {
+  content:""; position:fixed; inset:0 0 auto; z-index:12; height:3px; pointer-events:none;
+  background:var(--accent); animation:revealLoading .14s ease .25s backwards;
+}
+.deviceName,.edition { margin-left:auto; gap:9px; font-size:.89rem; color:#e8efe7; white-space:nowrap }
+.edition select { background:var(--fir); border:none; font-weight:600 }
+.edition a { padding-left:20px; margin-left:10px; border-left:1px solid #ffffff45 }
+@media(max-width:1320px) { :root {--pad:3.5vw} }
+@media(max-width:1110px) {
+  .headInner { gap:26px }
+  .mark small {display:none}
+}
+@media(max-width:940px) {
+  .edition a,.deviceName {display:none}
+  header nav {gap:16px}
+}
+@media(max-width:780px) {
+  :root {--pad:4vw;--top:96px}
+  .headInner {flex-wrap:wrap;gap:0;justify-content:space-between}
+  .mark {height:51px;gap:8px}
+  .mark svg {width:26px}
+  .mark strong {font-size:1.15rem}
+  .mark small {display:block;font-size:.75rem;padding-left:9px}
+  header nav {order:3;width:100%;height:45px;justify-content:space-between;gap:4px}
+  header nav a {font-size:.9rem;gap:3px}
+  header nav em {padding:0 4px}
+  .deviceName {display:flex;font-size:.78rem}
+  .edition {font-size:.82rem}
+}
+@media(max-width:370px){header nav em,.mark small{display:none}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
+
+:is(.noticeUndo,.findAcross,.backSearch,.takeText,.resetAll){display:inline-flex;align-items:center;justify-content:center;min-height:32px;gap:6px;border:0;background:none;border-radius:6px;color:var(--ink);cursor:pointer;font:555 .88rem/1.5 var(--ui);padding:4px 7px}
+:is(.takeText,.backSearch,.findAcross,.resetAll):hover{background:var(--light);color:#124735}
+.takeText.smallCopy{padding:5px;vertical-align:middle;min-height:28px;min-width:28px;flex:none;color:#557466}
+.actionNotice{position:fixed;z-index:99;bottom:max(22px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);max-width:94vw;display:flex;align-items:center;gap:18px;border-radius:9px;background:#153f32;color:#fffef5;font:500 .92rem/1.5 var(--ui);padding:10px 18px;box-shadow:0 4px 16px #173e3221;width:max-content}
+.hasTray .actionNotice{bottom:96px}
+.actionNotice .noticeUndo{min-height:27px;flex:none;color:#effbc6;padding:0 3px;text-decoration:underline;text-underline-offset:4px}
+.copyFallback{background:var(--ground);width:min(92vw,560px);border:1px solid var(--stroke);border-radius:12px;color:var(--ink);padding:21px}
+.copyFallback textarea{width:100%;min-height:145px;margin-block:15px;color:inherit;font:1rem/1.7 var(--ui)}
+.copyFallback::backdrop{background:#142f2852}
+.catalogStatus {
+  grid-column:1/-1; margin-top:18px; padding:10px 16px;
+  background:#f7f0e1; color:#674420; font-size:.94rem; line-height:1.7;
+}
+.catalogStatus .journalRetry { text-decoration:underline; text-underline-offset:4px }

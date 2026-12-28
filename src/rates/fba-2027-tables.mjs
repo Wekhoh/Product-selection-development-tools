@@ -1,67 +1,6 @@
-/**
- * Layer 1: Pure 2027->2028 US FBA rate cards, canonical windows, category return thresholds,
- * and immutable rate-table snapshots. Zero calculator or ledger dependencies.
- */
+// Published US 2027 rate cards and source references, including the independent storage and inbound windows.
 import { BUSINESS_THRESHOLDS } from '../business-thresholds.mjs';
-import { validIsoDate, validIsoWindow } from '../utils/dates.mjs';
-
-const text = value => typeof value === 'string' && value.trim().length > 0;
-const validWindow = validIsoWindow;
-const windowValid = validIsoWindow;
-
-export const FEE_WINDOWS = Object.freeze({ referral: 'sales', fulfillment: 'sales', placement: 'inbound',
-  storage: 'storage', returns_processing: 'sales', other_applicable: 'sales' });
-
-export function isCanonical2027OffPeakWin(w) {
-  return isCanonical2027OffPeakWindow(w);
-}
-
-export function isCanonical2027OffPeakStorageWin(w) {
-  return isCanonical2027OffPeakStorageWindow(w);
-}
-
-export function isCanonical2027PeakWin(w) {
-  return Boolean(windowValid(w) && w.from === '2027-10-15' && (w.through === '2028-01-14' || w.through === '2027-12-31'));
-}
-
-export function isCanonical2027PeakStorageWin(w) {
-  return Boolean(windowValid(w) && w.from === '2027-10-01' && w.through === '2027-12-31');
-}
-
-const EXACT_2026_EXTRAPOLATED_VERSIONS = new Set([
-  'estimated-from-2026-peak-uplift',
-  '2026-peak-extrapolated',
-  'us-fba-2026-peak',
-]);
-
-export function hasProhibited2026PeakExtrapolation(line, input = null) {
-  if (!line || typeof line !== 'object') return false;
-  const basis = line.fee_basis;
-  if (
-    line.extrapolated_from_2026 === true ||
-    line.estimated_from_2026 === true ||
-    line.peak_2026_uplift_estimate === true ||
-    basis?.extrapolated_from_2026 === true ||
-    basis?.estimated_from_2026 === true ||
-    basis?.peak_2026_uplift_estimate === true ||
-    input?.extrapolated_from_2026 === true ||
-    input?.estimated_from_2026 === true ||
-    input?.peak_2026_uplift_estimate === true ||
-    (typeof basis?.rate_schedule_year === 'number' && basis.rate_schedule_year < 2027)
-  ) {
-    return true;
-  }
-  if (line.status === 'pending' && line.amount_usd === null && basis?.status === 'unavailable') {
-    return false;
-  }
-  const versionSlug = typeof basis?.version === 'string' ? basis.version.trim().toLowerCase() : '';
-  if (!versionSlug) return false;
-  return EXACT_2026_EXTRAPOLATED_VERSIONS.has(versionSlug) ||
-    /^us-fba-202[0-6]\b/.test(versionSlug) ||
-    versionSlug.includes('2026-peak') ||
-    versionSlug.includes('2026_peak');
-}
-
+import { nonemptyStr as text } from '../utils/objects.mjs';
 
 export const VERIFIED_2027_RETURN_THRESHOLDS = Object.freeze({
   '3D Printers': 0.06,
@@ -149,7 +88,7 @@ export const FBA_2027_DEFAULT_INBOUND_WINDOW = Object.freeze({ from: '2027-01-15
 export const FBA_2027_UNPUBLISHED_PEAK_WINDOW = BUSINESS_THRESHOLDS.fba_2027_unpublished_q4_peak_window;
 export const UNPUBLISHED_2027_PEAK_MARGIN_NOTE = '待亚马逊公布 2027 旺季费率后补充';
 
-// Published Kaiqi 2026-10-19 SVIP 50KG+ tax-included sea-truck hub rates (docs/SPEC.md §3.1):
+// Published Kaiqi 2026-10-19 SVIP 50KG+ tax-included sea-truck hub rates:
 // Cheapest 5-warehouse Amazon-Optimized split (3 US-West ONT8/LGB8 @ ¥8.48 + 1 Central HOU @ ¥9.98 + 1 East TEB @ ¥9.98) = ¥9.08/kg.
 export const KAIQI_SVIP_2026_HUB_RATES_CNY_PER_KG = Object.freeze({
   us_west_ont8_lgb8: 8.48,
@@ -165,22 +104,6 @@ export const KAIQI_VERIFIED_5HUB_MIN_BLENDED_CNY_PER_KG = Number(
     KAIQI_SVIP_2026_HUB_RATES_CNY_PER_KG.us_central_hou +
     KAIQI_SVIP_2026_HUB_RATES_CNY_PER_KG.us_east_teb) / 5).toFixed(2),
 );
-
-export function isCanonical2027OffPeakWindow(window) {
-  return Boolean(
-    validWindow(window) &&
-    window.from === FBA_2027_DEFAULT_OFF_PEAK_WINDOW.from &&
-    window.through === FBA_2027_DEFAULT_OFF_PEAK_WINDOW.through,
-  );
-}
-
-export function isCanonical2027OffPeakStorageWindow(window) {
-  return Boolean(
-    validWindow(window) &&
-    window.from === FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW.from &&
-    window.through === FBA_2027_DEFAULT_OFF_PEAK_STORAGE_WINDOW.through,
-  );
-}
 
 export const FBA_2027_METADATA = Object.freeze({
   version: 'US-FBA-2027-nonpeak-standard-v1',
@@ -571,107 +494,3 @@ export function isCategoryLowPriceEligible2027(feeCategory) {
   const canonical = lookupVerified2027ReturnThreshold(feeCategory)?.canonical ?? feeCategory.trim();
   return !LOW_PRICE_INELIGIBLE_2027_CATEGORIES.some(c => c.toLowerCase() === canonical.toLowerCase());
 }
-
-
-const FBA_2027_METADATA_R58_FROZEN = Object.freeze({
-  version: 'US-FBA-2027-nonpeak-standard-v1',
-  marketplace: 'US',
-  currency: 'USD',
-  fuel_surcharge_fraction: 0.035,
-  non_peak_fulfillment_window: Object.freeze({ from: '2027-01-15', through: '2027-10-14' }),
-  unified_storage_effective_from: '2027-02-01',
-  placement_effective_from: '2027-01-15',
-  returns_non_apparel_effective_from: '2027-02-01',
-  official_sources: Object.freeze({
-    announcement: 'https://sellingpartners.aboutamazon.com/update-to-us-referral-and-fulfillment-by-amazon-fees-for-2027',
-    fulfillment: 'https://sellercentral.amazon.com/help/hub/reference/external/GABBX6GZPA8MSZGW',
-    size_tiers: 'https://sellercentral.amazon.com/gp/help/external/GG5KW835AHDJCH8W',
-    storage: 'https://sellercentral.amazon.com/help/hub/reference/external/GVZX6EAEL2KZ3SGA',
-    placement: 'https://sellercentral.amazon.com/help/hub/reference/external/GC3Q44PBK8BXQW3Z',
-    returns: 'https://sellercentral.amazon.com/help/hub/reference/external/GZGEQLTM3RZXUV6T',
-  }),
-});
-
-const VERIFIED_2027_RETURN_THRESHOLDS_R57_NOV19 = Object.freeze({
-  'Business, Industrial, and Scientific Supplies': 0.06,
-  'Base Equipment Power Tools': 0.071,
-  'Tools and Home Improvement': 0.087,
-  'Everything Else': 0.048,
-});
-
-export function getHistoricalFba2027RateTableSnapshots() {
-  const r57Nov19 = {
-    metadata: FBA_2027_METADATA_R58_FROZEN,
-    small_standard_2027_oz: SMALL_STANDARD_2027_OZ,
-    large_standard_2027_lb: LARGE_STANDARD_2027_LB,
-    large_standard_over_3lb: LARGE_STANDARD_OVER_3LB,
-    placement_minimal_small_oz: PLACEMENT_MINIMAL_SMALL_OZ,
-    placement_minimal_large_lb: PLACEMENT_MINIMAL_LARGE_LB,
-    storage_usd_per_cuft_month: STORAGE_2027_RATES,
-    verified_2027_return_thresholds: VERIFIED_2027_RETURN_THRESHOLDS_R57_NOV19,
-  };
-  const r58Frozen = {
-    metadata: FBA_2027_METADATA_R58_FROZEN,
-    small_standard_2027_oz: SMALL_STANDARD_2027_OZ,
-    large_standard_2027_lb: LARGE_STANDARD_2027_LB,
-    large_standard_over_3lb: LARGE_STANDARD_OVER_3LB,
-    bulky_2027_tiers: BULKY_2027_TIERS,
-    placement_minimal_small_oz: PLACEMENT_MINIMAL_SMALL_OZ,
-    placement_minimal_large_lb: PLACEMENT_MINIMAL_LARGE_LB,
-    storage_usd_per_cuft_month: STORAGE_2027_RATES,
-    bulky_storage_usd_per_cuft_month: BULKY_STORAGE_2027_RATES,
-    verified_2027_return_thresholds: VERIFIED_2027_RETURN_THRESHOLDS,
-  };
-  return [r57Nov19, r58Frozen];
-}
-
-/**
- * Return the live 2027 US FBA rate tables & metadata for immutable evaluation fingerprinting.
- * Shares exact live rate objects with lookup functions so any rate-cell change alters evidence_bundle_sha256.
- * When `profileRevision <= 57` is requested, returns the Nov-19 r57 snapshot; when `profileRevision === 58`, returns the frozen r58 snapshot.
- */
-function normalizeSnapshotNumbers(value) {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  if (Array.isArray(value)) return Object.freeze(value.map(normalizeSnapshotNumbers));
-  if (value && typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      out[k] = normalizeSnapshotNumbers(v);
-    }
-    return Object.freeze(out);
-  }
-  return value;
-}
-
-export function getFba2027RateTableSnapshot({ profileRevision = 59 } = {}) {
-  if (Number.isFinite(profileRevision) && profileRevision < 59) {
-    throw new RangeError(`Profile revision ${profileRevision} is retired; only Revision 59+ is supported.`);
-  }
-  return normalizeSnapshotNumbers({
-    metadata: FBA_2027_METADATA,
-    small_standard_2027_oz: SMALL_STANDARD_2027_OZ,
-    large_standard_2027_lb: LARGE_STANDARD_2027_LB,
-    large_standard_over_3lb: LARGE_STANDARD_OVER_3LB,
-    bulky_2027_tiers: BULKY_2027_TIERS,
-    oversize_2027_tiers: OVERSIZE_2027_TIERS,
-    oversize_handling_2027_fees: OVERSIZE_HANDLING_2027_FEES,
-    oversize_returns_2027_tiers: OVERSIZE_RETURNS_2027_TIERS,
-    small_standard_apparel_2027_oz: SMALL_STANDARD_APPAREL_2027_OZ,
-    large_standard_apparel_2027_lb: LARGE_STANDARD_APPAREL_2027_LB,
-    large_standard_apparel_over_3lb: LARGE_STANDARD_APPAREL_OVER_3LB,
-    apparel_shoes_standard_returns_2027: APPAREL_SHOES_STANDARD_RETURNS_2027,
-    small_standard_dg_2027_oz: SMALL_STANDARD_DG_2027_OZ,
-    large_standard_dg_2027_lb: LARGE_STANDARD_DG_2027_LB,
-    large_standard_dg_over_3lb: LARGE_STANDARD_DG_OVER_3LB,
-    bulky_dg_2027_tiers: BULKY_DG_2027_TIERS,
-    oversize_dg_2027_tiers: OVERSIZE_DG_2027_TIERS,
-    placement_minimal_small_oz: PLACEMENT_MINIMAL_SMALL_OZ,
-    placement_minimal_large_lb: PLACEMENT_MINIMAL_LARGE_LB,
-    storage_usd_per_cuft_month: STORAGE_2027_RATES,
-    bulky_storage_usd_per_cuft_month: BULKY_STORAGE_2027_RATES,
-    dg_storage_usd_per_cuft_month: DG_STORAGE_2027_RATES,
-    low_price_ineligible_2027_categories: LOW_PRICE_INELIGIBLE_2027_CATEGORIES,
-    verified_2027_return_thresholds: VERIFIED_2027_RETURN_THRESHOLDS,
-  });
-}
-

@@ -1,98 +1,20 @@
-# Product selection development tools
+# US product selection
 
-An independent, open-source product-selection tool for personal use and optional self-hosting.
+Independent product reviewers use the [case-only entry](docs/INDEPENDENT-REVIEW.md) in a fresh context. The remaining instructions are for operators.
 
-**Current stage: Revision 59 (`r59`) sole active runtime, 3-layer 2027 FBA/economics engine (`src/rates/`, `src/fba-calculator.mjs`, `src/economics.mjs`), Curatorial Studio (`01 视觉策展室`) HTML report (`src/report.mjs`, `src/report-studio-css.mjs`), provider & Keepa adapters (`src/adapters/`), daily single-item/small-batch CLI entrypoints (`src/phase2-cli.mjs`), audited business-threshold registry (`src/business-thresholds.mjs`), and Scheme A `src/openai/` + subscription `Codex CLI` (`GPT-6.3 Astra`) integration complete.** The offline runner applies 21 mappings (8 groups, 100 points) to explicit local evidence, ranks all qualifying cards (`complete`, `seasonal_eligible`, and `sample_pending_qualifying`) on a unified 85-point objective core, and produces self-contained script-free Chinese decision cards. Historical `r50–r58` frozen replay is archived intact on Git tag `archive/r50-r58-frozen-replay-20261125` (and `docs/archive/design/reference-profile.r58.archived.json`). Importing modules or the profile never starts external requests.
+Research one representative retail set for each promising direction for an independent US seller. Each card explains the buyer's need, entry case, comparable prices, per-set contribution and pre-ad margin, the strongest counterevidence and what to check with a sample. The owner decides which directions to pursue.
 
-## Pick up work from any coding agent
+Five discovery routes share one investigation and [business policy](docs/SPEC.md). An independent reader checks the evidence behind each proposed card. One report evolves as approved versions appear, change or are withdrawn. The batch is registered once. The 120-minute observation and the authorized stop time are reported separately.
 
-Start new chats in the primary checkout (Scheme A). Read the [working agreement](AGENTS.md) and [current assignment](docs/STATE.md#current-assignment-and-status). Codex leads integration. An authorized collaborator can use the same Node 24 CLI without access to earlier chats. For existing batches, follow the [read-only preflight](docs/RUNBOOK.md#1-minute-0-0-preflight-checklist) before taking over. A status check grants no authority to resume.
+## Offline verification
 
-Public clones contain source, specifications and synthetic examples. Keep live batches, cards, supplier quotes, original evidence, credentials, SQLite ledgers and reports exclusively under git-ignored `.local/`. Reserve `data/` and `outputs/` for synthetic examples.
-
-## Run the offline examples
-
-Use Node.js 24 or newer. These examples require no third-party npm dependencies or credentials. The OpenAI budget examples pass `--budget-db` explicitly so a local environment setting cannot redirect them to a live ledger.
+Run from this directory with Node.js 24. The backend uses ESM and built-in SQLite. No dependency installation, accounts, browser, Git checkout or business database are needed for these checks.
 
 ```sh
-node --test
-node src/phase2-cli.mjs export-report --db :memory: --batch fixtures/synthetic-batch.json --profile docs/design/reference-profile.r59.draft.json --output outputs/example
+node lean/cli.mjs check
+node --test --test-concurrency=4
 ```
 
-Serve and preview rendered HTML reports locally via `serve-report` (`http://127.0.0.1:<port>/...`) rather than opening raw `.html` source in an editor:
+The startup check opens an empty in-memory database. The tests use synthetic fixtures, including a nonempty frozen batch read through the CLI and the loopback workbench. Replays count as zero formal deliveries. [CI](.github/workflows/offline.yml) uses the same commands. Passing them establishes offline behavior only.
 
-```sh
-node src/phase2-cli.mjs serve-report --dir outputs/example --port 4179
-```
-
-These cards are synthetic. A missing total stays unknown and supported points are never scaled to 100. Consult the [archived input contract](docs/archive/design/TRIAL-INPUT.md) or [archived decisions](docs/archive/DECISIONS.md) only when reviewing an earlier batch or tracing a past decision.
-
-To include the reviewed source-word-to-form trail, add the optional discovery bundle:
-
-```sh
-node src/phase2-cli.mjs export-report --db :memory: --batch fixtures/synthetic-batch.json --profile docs/design/reference-profile.r59.draft.json --discovery fixtures/synthetic-discovery.json --output outputs/example-linked
-```
-
-To inspect the SQLite store, daily single-product / batch workflows, OpenAI budget status, offline Terra `xhigh` Batch `.jsonl` builder, and dry-run Gate-4 red-team packet validator on synthetic fixtures (without touching live provider accounts or spending credits):
-
-```sh
-node src/phase2-cli.mjs init --db outputs/example-phase2.sqlite
-node src/phase2-cli.mjs export-report --output outputs/example-report --db outputs/example-phase2.sqlite --batch fixtures/synthetic-batch.json --profile docs/design/reference-profile.r59.draft.json --discovery fixtures/synthetic-discovery.json
-node src/phase2-cli.mjs status --db outputs/example-phase2.sqlite
-node src/phase2-cli.mjs openai-status --budget-db outputs/example-phase2.sqlite
-```
-
-This offline example registers a synthetic lead, then reads the next forms from the same local store.
-
-```sh
-node --input-type=module -e "import { writeFileSync } from 'node:fs'; writeFileSync('outputs/example-daily-batch.json', JSON.stringify({ items: [{ keyword: 'desk tray', form: { form_id: 'example-desk-tray', label: 'Synthetic Desk Tray', buyer_task: 'Sort desk tools' } }] }))"
-node src/phase2-cli.mjs daily-batch --db outputs/example-phase2.sqlite --input outputs/example-daily-batch.json --limit 10
-node src/phase2-cli.mjs daily-batch --db outputs/example-phase2.sqlite --from-store --limit 10
-```
-
-OpenAI budget reconciliation, offline Batch `.jsonl` construction, and Gate-4 red-team review CLI subcommands (paid OpenAI HTTP policy remains `enabled: false` by default; `redteam-review` runs strictly offline when `--dry-run` or `--offline` is supplied, and when run live uses local subscription-backed `codex exec` on `gpt-6.3-astra` at normal/default speed with `max` reasoning):
-
-```sh
-node src/phase2-cli.mjs openai-reconcile --budget-db outputs/example-phase2.sqlite --monthly-limit-cents 20000
-node src/phase2-cli.mjs openai-batch-build --task rights-prescreen --input outputs/rights-items.json --output outputs/rights-batch.jsonl
-node src/phase2-cli.mjs redteam-review --packet outputs/packet.json --output outputs/review.json --effort max --dry-run
-```
-
-## Daily operator entrypoints & 0→1 blueprint commands
-
-Follow the [active specification](docs/SPEC.md). For first-time setup of a new shared ledger, run `node src/phase2-cli.mjs init --db "<absolute-ledger-path>"` with the absolute path to `.local/state/selection.sqlite` in the primary checkout. Never initialize a replacement for a missing batch ledger. Store OpenAI credentials at `.local/secrets/openai-credentials.json`. Live contact-sheet rendering (`scripts/render_contact_sheet.py`) requires Python 3.11+ and Pillow (`python -m pip install Pillow`).
-
-For a fresh selection run from 0→1 to 10 decision cards, `node src/phase2-cli.mjs --help` lists all canonical operator commands (all live assembly, preflight, scoring, and redaction run inside tested `src/` entrypoints—never untracked ad-hoc scripts):
-
-1. **Discovery (keyword & third-party selection tools as primary, social media as auxiliary):**
-   - The discovery planner extracts grounded search queries from non-keyword sources for SellerSprite/SIF verification. Historical social-extraction receipts remain available for replay.
-2. **Stage 1–2 visual peer filtering, Keepa steadiness, SP-API calibration & 1688 factory screening:**
-   - `price-band` computes category boundaries and the three listing-age price bands. `openai-task --task spec-matcher` accepts ordered peer inputs, including a final partial pack.
-   - `sp-api-calibrate` extracts read-only SP-API `catalogItems`, `productFees`, and `listingsRestrictions` calibration before finalist profit evaluation (distinguishing peer brand-gating from white-label category sale bans).
-   - `contact-sheet --mode 1688` + `luna-1688-rank` rank 20–40 1688 search-page offers so the operator opens only the top `1–3` source factories; `openai-task --task 1688-vision` checks HD gallery/carton specs and single-factory complete-kit parity.
-   - `solve-min-price`, `profit-check`, and `openai-preflight` evaluate 2027 FBA off-peak margins (`max(actual, L×W×H/6000)` volumetric Kaiqi `¥10.0/kg` steady-state headhaul + `>= 5` cartons `$0` placement) and hard-block `< 30%` eliminated items before paid post-Gate-1B OpenAI calls.
-3. **Gate 2/3 deep mining, US design patent visual comparison & 1688 inquiry checklist:**
-   - `openai-task` runs `--task review-judge`, `--task return-cause-diagnosis` (verbatim 1–3★ return/complaint quotes), `--task rights-prescreen` (resumable background web search), `--task patent-visual-compare` (side-by-side Simplified Chinese comparison of active `USD...` drawings fetched via `fetch-patent-drawings` against 1688 factory photos), and `--task factory-inquiry-1688` (copy-paste 5-bullet Chinese 1688 inquiry checklist, `auto_send_prohibited: true`).
-4. **Canonical batch assembly, Gate-4 independent review, 10-card queue & local preview:**
-   - `assemble-live-batch --db "<absolute-ledger-path>" --spec <live-spec.json> --report-dir <dir>` replays local evidence into an empty or existing database. It records verified complete sets and exact CPC bounds, applies peer rulings, scores once, and binds each evaluation and its evidence to the same form. The CLI writes `result.json`, `index.html`, and their hashes in `receipt.json`. Use `--batch-out <batch.json>` to also export the bound input.
-   - `redteam-review` runs Gate-4 independent review on qualifying cards (`--dry-run` / `--offline` for zero-network validation, or live via local subscription `codex exec` on `gpt-6.3-astra` at normal speed with `max` reasoning); confirmed peer comparability rulings are written back and recomputed via `assemble-live-batch`.
-   - Use `daily-batch --from-store --limit 10` for queued cards, `status` for quotas and spend, and `serve-report --dir <dir> --port 4178` to open the report at http://127.0.0.1:4178/index.html.
-
-## Documentation map
-
-| Start here | Purpose |
-| --- | --- |
-| [Active specification](docs/SPEC.md) | Single active business & workflow specification, model boundaries, and permanent Non-Goals |
-| [Selection agent upgrade](docs/SELECTION-AGENT-UPGRADE.md) | 5-direction waiting reservoir (`待查蓄水池`), 5-step anti-skip gates, OpenAI task contracts, anti-omission report rules, and local disk hygiene |
-| [Architecture decisions](docs/adr/0001-decouple-steady-state-freight-from-100-set-sourcing.md) | Concise records of hard-to-reverse architectural and business-boundary tradeoffs (`ADR-0001..0005`) |
-| [Current state](docs/STATE.md) | Single current outcome, evidence, blockers, and next step |
-| [Context router](docs/CONTEXT-ROUTER.md) | Causal history, code/test map, and private source routing |
-| [Archived requirements & decisions](docs/archive/PRODUCT.md) | Frozen historical [PRODUCT.md](docs/archive/PRODUCT.md) and [DECISIONS.md](docs/archive/DECISIONS.md) ledgers (superseded by `docs/SPEC.md`) |
-| [Active scoring profile (`r59`)](docs/design/reference-profile.r59.draft.json) | 21 item mappings, 100-point budget, 85-pt core ranking, and 3-tier USD CPC curves |
-| [Business thresholds registry](src/business-thresholds.mjs) | Single audited frozen source of truth for all owner-confirmed business cutoffs |
-| [Provider & OpenAI routing](docs/API-MIGRATION.md) | Scheme A `src/openai/` + subscription `Codex CLI` routing and `$200/month` guardrails |
-| [Development workflow](docs/DEVELOPMENT.md) | Engineering conventions, anti-bloat ratchet, and review rules |
-| [Domain glossary](GLOSSARY.md) | Shared meanings for discovery, candidates, evidence, and scores |
-| [Historical archive](docs/archive/) | Archived `r50–r58` profile (`reference-profile.r58.archived.json`), early drafts, research, and migration notes |
-
-Licensed under [Apache 2.0](LICENSE).
+See the [operator guide](docs/RUNBOOK.md) for input, recovery and delivery, and the [module map](docs/ARCHITECTURE.md) for implementation and verification. The offline distribution omits private instructions, current authorizations, ledgers, raw evidence, historical reports and credentials. Consult the current owner decisions and local handoff before any operational work. No live run is authorized by this distribution.
