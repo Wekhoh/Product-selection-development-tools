@@ -1,0 +1,57 @@
+import { createHash } from 'node:crypto';
+
+export const finite = (v) => typeof v === 'number' && Number.isFinite(v);
+export const nonemptyStr = (v) => typeof v === 'string' && v.trim().length > 0;
+
+export function isPlainObject(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function deepFreeze(value, seen = new WeakSet()) {
+  if (value === null || typeof value !== 'object' || seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) deepFreeze(item, seen);
+  } else {
+    for (const key of Object.keys(value)) deepFreeze(value[key], seen);
+  }
+  return Object.freeze(value);
+}
+
+export function canonicalJson(value) {
+  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') {
+    throw new TypeError(`canonicalJson cannot serialize ${typeof value}.`);
+  }
+  if (typeof value === 'bigint') return JSON.stringify(value.toString());
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new TypeError(`canonicalJson requires finite numbers (got ${value}).`);
+    }
+    return Object.is(value, -0) ? '0' : JSON.stringify(value);
+  }
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => (v === undefined ? 'null' : canonicalJson(v))).join(',')}]`;
+  }
+  if (!isPlainObject(value)) {
+    throw new TypeError(`canonicalJson requires plain JSON objects (got ${Object.prototype.toString.call(value)}).`);
+  }
+  const keys = Object.keys(value)
+    .filter((k) => value[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+}
+
+export function sha256Hex(input) {
+  const bytes =
+    Buffer.isBuffer(input) || ArrayBuffer.isView(input)
+      ? input
+      : input instanceof ArrayBuffer
+        ? new Uint8Array(input)
+        : Buffer.from(String(input), 'utf8');
+  return createHash('sha256').update(bytes).digest('hex');
+}

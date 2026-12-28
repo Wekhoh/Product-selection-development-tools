@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="260" height="200" viewBox="0 0 260 200">
+  <rect width="260" height="200" fill="#efefe8"/>
+  <g stroke="#52695d" fill="none" stroke-width="2" stroke-linejoin="round">
+    <rect x="107" y="63" width="46" height="39" rx="4"/>
+    <circle cx="121" cy="75" r="3"/>
+    <path d="M107 96l14-11 10 8 9-8 13 10"/>
+  </g>
+  <text x="130" y="137" text-anchor="middle" font-size="15" fill="#394d45">缺少主图</text>
+</svg>

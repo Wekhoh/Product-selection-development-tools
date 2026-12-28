@@ -1,0 +1,242 @@
+import { digest, evidencePages, receipt } from '../receipts.mjs';
+import {
+  catalogPackage,
+  metric,
+  newListingRestriction,
+  referralFromEstimate,
+  sizeMatches,
+  US,
+} from '../../src/adapters/sp-api.mjs';
+import { categoryReturnForLeaf } from '../../src/adapters/category-return.mjs';
+import { nonemptyStr } from '../../src/utils/objects.mjs';
+
+const many = (value) => (value == null ? [] : [value].flat());
+
+function amazon(db, id, asin, endpoint) {
+  const { ref, body, params } = receipt(db, id, 'sp_api_read_only', 'sp_api');
+  const request = params.parameters;
+  const batch = endpoint === 'catalogItems_getCatalogItem' && params.endpoint === 'catalogItems_searchCatalogItems';
+  const matching = batch
+    ? request?.identifiersType === 'ASIN' && Array.isArray(request.identifiers) && request.identifiers.includes(asin)
+    : params.endpoint === endpoint && (request?.asin ?? request?.Asin) === asin;
+  if (!matching || !request || (request.marketplaceIds && !many(request.marketplaceIds).includes(US))) {
+    throw Error('只读 SP-API 回执与目标子体、操作或站点不符');
+  }
+  return { ref, body, request };
+}
+
+// Use the precision printed on the listing for the volume comparison.
+function dimensionsOf(raw) {
+  if (!nonemptyStr(raw)) return null;
+  const box = /^([\d.]+)\s*[x×]\s*([\d.]+)\s*[x×]\s*([\d.]+)\s*([a-z]+)$/i.exec(raw.trim());
+  if (!box) return null;
+  const dimensions = box.slice(1, 4);
+  const unit = box[4];
+  const cm = dimensions.map((n) => metric({ value: Number(n), unit }, 'cm'));
+  if (!cm.every(Boolean)) return null;
+  const factor = metric({ value: 1, unit }, 'cm');
+  const volume = (direction) =>
+    dimensions.reduce((total, value) => {
+      const places = value.split('.')[1]?.length ?? 0;
+      return total * (Number(value) + direction * 0.5 * 10 ** -places) * factor;
+    }, 1);
+  return { cm, volume };
+}
+
+function listedKg(raw) {
+  const match = nonemptyStr(raw) && /^([\d.]+)\s*([a-z]+)$/i.exec(raw.trim());
+  return match ? metric({ value: Number(match[1]), unit: match[2] }, 'kg') : null;
+}
+
+export function listingMeasurements(row, ref) {
+  const box = dimensionsOf(row.pkgDimensions);
+  const kg = listedKg(row.pkgWeight);
+  const items = [row.dimensions, row.itemDimensions].map(dimensionsOf).filter(Boolean);
+  const pkg =
+    box && kg && !items.some((item) => box.volume(1) < item.volume(-1))
+      ? { asin: row.asin, source: 'amazon_listing', cm: box.cm, kg, evidence: ref }
+      : null;
+  const itemKg = listedKg(row.weight);
+  return { pkg, itemWeights: itemKg ? [{ kg: itemKg, evidence: ref, field: 'weight' }] : [] };
+}
+
+// Compare the highest observed same-child net weight for sensitivity only.
+// This cannot supply a missing shipping weight or replace the original.
+function checkWeight(pkg, weights) {
+  const result = { package: pkg };
+  if (!pkg) return result;
+  const conflicts = weights.filter((w) => w.kg > pkg.kg).sort((a, b) => b.kg - a.kg);
+  if (!conflicts.length) return result;
+  const [{ kg: itemKg, field, evidence }] = conflicts;
+  result.weightConflict = { asin: pkg.asin, packageKg: pkg.kg, itemKg, field, evidence };
+  if (conflicts.length > 1) result.weightConflict.observations = conflicts;
+  result.alternativePackage = { ...pkg, kg: itemKg };
+  return result;
+}
+
+const positive = (value) => Number.isFinite(value) && value > 0;
+export function supported(ref) {
+  const id = ref?.id ?? ref?.source_id?.id ?? ref?.source_id ?? ref;
+  return nonemptyStr(id) || (Number.isSafeInteger(id) && id > 0);
+}
+
+// Only the documented marketplace placeholder cube is excluded. Physical
+// measurements from the owner take precedence, even for a very small product.
+const usable = (pkg) => pkg && !pkg.cm.every((edge) => edge === 1.15);
+
+export function validPackage(pkg, asin) {
+  if (
+    !supported(pkg?.evidence) ||
+    !positive(pkg.kg) ||
+    !Array.isArray(pkg.cm) ||
+    pkg.cm.length !== 3 ||
+    !pkg.cm.every(positive)
+  )
+    return false;
+  if (pkg.source === 'owner_confirmed_sample') return pkg.asin === asin;
+  if (!usable(pkg)) return false;
+  if (pkg.source === 'matched_peer') return nonemptyStr(pkg.asin) && pkg.asin !== asin && nonemptyStr(pkg.matchReason);
+  return pkg.asin === asin && ['sp_api_catalog', 'amazon_listing'].includes(pkg.source);
+}
+
+function retailCounts(state) {
+  const { components = [], catalogCounts } = state?.spec ?? {};
+  if (!catalogCounts) {
+    if (components.length === 1) return { items: components[0].perSet };
+    return { requireMapping: components.length > 1 };
+  }
+  const { items, packages, reason, text } = catalogCounts;
+  const positiveCount = (value) => Number.isSafeInteger(value) && value > 0;
+  if (
+    !positiveCount(items) ||
+    (packages != null && !positiveCount(packages)) ||
+    !nonemptyStr(reason) ||
+    !nonemptyStr(text) ||
+    !state.target.title?.includes(text)
+  )
+    throw Error('目录件数与零售计量关系缺少依据');
+  return { items, packages };
+}
+
+function ownerMeasurement(sample, asin, version) {
+  if ((sample.version != null && version != null && sample.version !== version) || !validPackage(sample, asin))
+    throw Error('主人实测缺少同款包装、单位或原件依据');
+  const { source, cm, kg, evidence } = sample;
+  return { asin, source, cm, kg, evidence, ...(version != null && { version }) };
+}
+
+function retailPackage(db, input, state, refs) {
+  const { asin, catalog, packageAsin, peerCatalog } = input;
+  if (
+    state &&
+    (state.asin !== asin ||
+      state.target.asin !== asin ||
+      state.spec.asin !== asin ||
+      state.spec.version !== state.version)
+  )
+    throw Error('包装与零售规格版本不符');
+  const sample =
+    input.package?.source === 'owner_confirmed_sample' ? ownerMeasurement(input.package, asin, state?.version) : null;
+  if (!catalog) return { package: sample };
+  const expected = { ...retailCounts(state), sku: state?.target.sku };
+
+  function readCatalog(child, id) {
+    const { ref, body, request } = amazon(db, id, child, 'catalogItems_getCatalogItem');
+    if (state && ref.day !== state.asOf) throw Error('包装目录观察日不符');
+    if (request.includedData && !request.includedData.some((k) => k === 'dimensions' || k === 'attributes'))
+      throw Error('未请求包装字段');
+    refs.set(ref.id, ref);
+    return catalogPackage(body, child, ref, expected);
+  }
+
+  const primary = readCatalog(asin, catalog);
+  if (sample || primary.mismatch) return { package: sample };
+  if (!state) return checkWeight(usable(primary.pkg) ? primary.pkg : null, primary.itemWeights);
+
+  const { discoveries, pages } = evidencePages(db, { pages: [], ...state });
+  const listings = [...discoveries, ...pages].flatMap(({ rows, ref }) =>
+    rows.filter((row) => row.asin === asin || row.asin === packageAsin).map((row) => ({ row, ref }))
+  );
+  function selected(record, rows, choice) {
+    const boxes = [];
+    const weights = [...record.itemWeights];
+    for (const { row, ref } of rows) {
+      const size = /(?:^|[|,;/])\s*size\s*:\s*([^|,;]+)/i.exec(row.sku)?.[1];
+      if (!sizeMatches(asin, expected.sku, size)) {
+        refs.set(ref.id, ref);
+        return { package: null, mismatch: true };
+      }
+      const { pkg, itemWeights } = listingMeasurements(row, ref);
+      if (!usable(record.pkg) || itemWeights.length || choice) refs.set(ref.id, ref);
+      if (usable(pkg)) boxes.push(pkg);
+      weights.push(...itemWeights);
+    }
+    if (!usable(record.pkg) && new Set(boxes.map((box) => digest([box.cm, box.kg]))).size > 1)
+      throw Error('同一子体的包装记录冲突');
+    const pkg = usable(record.pkg) ? record.pkg : boxes[0] ?? null;
+    const matched = choice && pkg ? { ...pkg, source: 'matched_peer', matchReason: choice.reason } : pkg;
+    return checkWeight(matched, weights);
+  }
+  const target = selected(
+    primary,
+    listings.filter(({ row }) => row.asin === asin)
+  );
+  if (target.package || target.mismatch || !packageAsin || !peerCatalog || packageAsin === asin) return target;
+  const choice = state.packagingChoices?.find((item) => item.asin === packageAsin);
+  if (!state.packaging?.includes(packageAsin) || !nonemptyStr(choice?.reason) || !nonemptyStr(choice.text))
+    throw Error('包装参照缺少实物可比依据');
+  const peers = listings.filter(
+    ({ row }) => row.asin === packageAsin && row.fulfillment === 'FBA' && row.title?.includes(choice.text)
+  );
+  if (!peers.length) return { package: null };
+  const peer = readCatalog(packageAsin, peerCatalog);
+  return peer.mismatch ? { package: null } : selected(peer, peers, choice);
+}
+
+function feeFacts(db, asin, id) {
+  const { ref, body, request } = amazon(db, id, asin, 'productFees_getMyFeesEstimateForASIN');
+  return referralFromEstimate(body, request, asin, ref);
+}
+
+export function restrictionFacts(db, asin, id, asOf) {
+  const { ref, body, request } = amazon(db, id, asin, 'listingsRestrictions_getListingsRestrictions');
+  if (asOf != null && ref.day !== asOf) throw Error('刊登限制观察日不符');
+  if (request.conditionType !== 'new_new') throw Error('需要美国站新品刊登限制');
+  return newListingRestriction(body, asin, ref);
+}
+
+export function unsupportedFees(input) {
+  if (input.calculator_verified_override != null || input.fulfillmentUsd != null || input.placement_usd != null)
+    return '手填配送或入库费用只能用于诊断';
+  if (input.sales_window || input.storage_window || input.inbound_window) return '仅支持已核准的 2027 常规期';
+  return null;
+}
+
+export function costFacts(db, input, state) {
+  const issue = unsupportedFees(input);
+  if (issue) throw Error(issue);
+  const { asin, nodeIdPath, fx, feeCategory, materialClasses, returns, fees, restrictions, dangerousGoods, shoes } =
+    input;
+  if (input.coupon != null) throw Error('优惠券必须与各自的历史售价绑定');
+  const reports = many(returns).map((id) => receipt(db, id, 'category_demand_report'));
+  const rate = categoryReturnForLeaf(nodeIdPath, reports, state?.asOf);
+  const refs = new Map();
+  const { package: pkg, weightConflict, alternativePackage } = retailPackage(db, input, state, refs);
+  return {
+    asin,
+    fx,
+    feeCategory,
+    materialClasses,
+    dangerousGoods,
+    shoes,
+    package: pkg,
+    ...(weightConflict && { weightConflict, alternativePackage }),
+    packageRefs: [...refs.values()],
+    returnRate: rate?.value ?? null,
+    returnEvidence: rate,
+    referral: many(fees)
+      .map((id) => feeFacts(db, asin, id))
+      .filter(Boolean),
+    restriction: restrictions ? restrictionFacts(db, asin, restrictions, state?.asOf) : null,
+  };
+}
