@@ -11,8 +11,8 @@ import { readDecision } from './luna.mjs';
 import { batchStatus as batch, dispatchGrant, inspectPage, matchesQuestion } from './batch.mjs';
 import { listingFields, refreshTarget } from './domestic-us.mjs';
 import { accessReady, current, get, batchResearch } from './progress.mjs';
-import { attachPages, checkThirdTerm } from './comparison.mjs';
-import { peerHistoryAllowed } from './prices.mjs';
+import { checkThirdTerm, needsAllNewCheck, unattachedPages } from './comparison.mjs';
+import { matureForPricing, peerHistoryAllowed } from './prices.mjs';
 import { checkResearchRead } from './assessment.mjs';
 import { bindsSelection } from './research-evidence.mjs';
 import { profitable } from './sourcing.mjs';
@@ -277,6 +277,17 @@ function recordRead(db, card, request, id, question) {
   if (!saved.changes) throw Error('商品问题已变化，保留原登记');
 }
 
+function pricePrerequisite(ledger, { tool, params }, card) {
+  const target = tool === 'keepa_trend' && params.asin === card.asin;
+  const returns = tool === 'category_demand_report';
+  if (!target && !returns) return;
+  if (needsAllNewCheck(ledger, card))
+    return '先核新增普通页，确认仍适用全新品临时价';
+  if (returns) return card.prices?.options.length ? null : '同套目标或竞品有可靠达线价后再查退货率';
+  if (card.prices) return card.prices.target ? null : '本版目标不参与定价，仅查已选竞品';
+  if (!matureForPricing(card.target, card.asOf)) return '先核普通页可比范围，确认目标是否参与定价';
+}
+
 // Reuse the original transport, validator and metering transaction. A thrown
 // or unmetered response is never treated as an empty page or retried here.
 export async function readForStep(store, client, request, grant, card) {
@@ -322,7 +333,9 @@ export async function readForStep(store, client, request, grant, card) {
   else if (provider !== 'sp_api') throw Error('未授权此来源');
   const units = spec.estimated_ss_mcp_units ?? spec.estimated_sif_units;
   if (units != null && (!Number.isSafeInteger(units) || units < 1)) throw Error('未核准请求额度');
-  const prior = lookup(db, { provider, tool, day, params: spec.params, ...(units && { units, authorized: true }) });
+  // Existing receipts and holds win even when a new paid read would be premature.
+  const wait = pricePrerequisite(db, request, card);
+  const prior = lookup(db, { provider, tool, day, params: spec.params, ...(units && !wait && { units, authorized: true }) });
   if (stage === 'research' && ['absent', 'reuse'].includes(prior.status)) {
     try {
       checkResearchRead(db, card, request, prior.id);
@@ -331,6 +344,7 @@ export async function readForStep(store, client, request, grant, card) {
     }
   }
   if (prior.status !== 'absent') return prior;
+  if (wait) return { status: 'not_sent', reason: wait };
   // A single card's connection and the transport must observe the same
   // permission, including the receipt this read is about to reserve.
   if (typeof client === 'function') client = await client(grant, provider);
@@ -387,7 +401,7 @@ async function readItem(db, store, client, id, input, grant, group) {
     card = task.id ? binding.original ?? get(db, task.id, store.db) :
       { step: 'refresh', batch: id, asin: input.asin, asOf: plan.asOf };
     requiredStage(input.request, card, store.db);
-    if (usesPeerSample(input.request, card.asin) && attachPages(store.db, card) !== card)
+    if (usesPeerSample(input.request, card.asin) && unattachedPages(store.db, card).length)
       throw Error('先判断已取得的普通页，再锁定竞品取样');
     if (card.step === 'research') card.batchReads = batchResearch(card, plan);
     if (binding) permission.check = groupGuard(() => dispatchGrant(db, store.db, grant, input.asin, binding.question()));
@@ -495,7 +509,9 @@ function readCard(db, ledger, task) {
     },
     question() {
       const card = get(db, task.id, ledger);
-      if (!card || card.step !== task.step || version(card) !== expected) throw Error('商品依据已变化');
+      // A qualifying history in this group opens sourcing while the rest of the locked draw is still due.
+      const priced = added.size && task.step === 'pricing' && card?.step === 'sourcing';
+      if (!card || (!priced && card.step !== task.step) || version(card) !== expected) throw Error('商品依据已变化');
       return current(card).question;
     },
   };
@@ -539,12 +555,17 @@ export async function readGroup(db, store, id, input, grant, connect = connectRe
     return { index, asin, provider, tool, request };
   });
   const results = [];
-  // Do not race a change of representative against the price of the old
-  // representative. The target and unrelated cases remain independent.
   for (const [asin, jobs] of Map.groupBy(rows, (row) => row.asin)) {
-    if ((jobs.some((r) => r.tool === 'asin_list') && jobs.some((r) => usesPeerSample(r.request, asin))) ||
+    const pages = jobs.filter((r) => r.tool === 'asin_list');
+    if ((pages.length && jobs.some((r) => usesPeerSample(r.request, asin))) ||
         (jobs.some((r) => r.tool === 'ops_get_asin_sales_list') && jobs.some((r) => peerHistory(r.request, asin))))
       throw Error('同款普通页、购买缺口和竞品历史价须依次核实');
+    if (pages.length && cards.get(asin).original.prices?.temporary) {
+      // Only reorder this target and its pages. Results still use the caller's indices.
+      const ordered = [...pages, ...jobs.filter((r) => r.tool === 'keepa_trend')];
+      const slots = ordered.map((r) => r.index).sort((a, b) => a - b);
+      slots.forEach((slot, i) => { rows[slot] = ordered[i]; });
+    }
   }
   const permission = dispatchGrant(db, store.db, grant);
   permission.check = groupGuard(permission.check);

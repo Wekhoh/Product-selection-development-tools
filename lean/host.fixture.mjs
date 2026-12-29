@@ -87,6 +87,14 @@ if (!import.meta.main || process.argv[2] === 'review') {
     buyerNeed: 'carry drinks', core: 'tray with rim',
     components: [{ id: 'tray', perSet: 1 }], reason: 'one',
   } });
+  const history = (asin) => ({ provider: 'sellersprite', tool: 'keepa_trend', params: { asin, marketplace: 'US' } });
+  const demand = (categoryId) => ({ provider: 'sellersprite', tool: 'category_demand_report',
+    params: { categoryId, days: 365, marketplace: 'US' } });
+  const single = (p, request) => step('read', { asin, question: p.question, cardQuestion: p.tasks[0].question, request });
+  // No transport yet. Neither a young target nor a return report can reserve a point here.
+  assert.equal((await single(identified, history(asin))).status, 'not_sent');
+  const early = await step('reads', query(identified, history(asin), demand('12:34')));
+  assert.ok(early.every((r) => r.status === 'not_sent' && r.reason && !r.id));
   const draw = await step('answer', { asin, question: identified.question, answer: {
     id: identified.tasks[0].id, question: identified.tasks[0].question, pages: [ordinary], packaging: [],
     comparables: [{ asin: peer, tier: 'direct', reason: 'same set' }], reason: 'same use',
@@ -98,24 +106,26 @@ if (!import.meta.main || process.argv[2] === 'review') {
       beforeSellerSend();
       beforeSend();
       assert.equal(tool, 'keepa_trend');
-      assert.equal(params.asin, peer);
       histories++;
-      return { asin: peer, ts: ['2026-11-15', day].map((v) => Date.parse(v) / 1000),
-        series: { buybox: [19.99, 19.99] }, billing: { chargedUnits: 1 } };
+      const price = params.asin === asin ? 35 : 19.99;
+      return { asin: params.asin, ts: ['2026-11-15', day].map((v) => Date.parse(v) / 1000),
+        series: { buybox: [price, price] }, billing: { chargedUnits: 1 } };
     } };
   };
-  const history = (p) => step('read', { asin, question: p.question, cardQuestion: p.tasks[0].question,
-    request: { provider: 'sellersprite', tool: 'keepa_trend', params: { asin: peer, marketplace: 'US' } } });
-  const single = await history(draw);
+  // An all-new draw admits the target even after a low peer.
+  const low = await single(draw, history(peer));
+  assert.equal(low.status, 'reuse');
+  const nextRead = await step('status');
+  const pair = await step('reads', query(nextRead, history(asin), history(peer)));
+  assert.deepEqual(pair.map((r) => r.status), ['reuse', 'reuse']);
+  assert.equal(pair[1].id, low.id);
   const plan = await step('status');
   assert.equal(plan.pendingRequests.length, 0);
-  assert.equal(single.status, 'reuse');
-  assert.equal((await history(plan)).id, single.id);
-  assert.equal(histories, 1);
+  assert.equal(plan.tasks[0].step, 'sourcing');
+  assert.equal((await single(plan, history(peer))).id, pair[1].id);
+  assert.equal(histories, 2);
   const catalog = (id) => api({ region: 'NA', endpoint: 'catalogItems_getCatalogItem',
     parameters: { asin: id, marketplaceIds: ['ATVPDKIKX0DER'] } });
-  const demand = (categoryId) => ({ provider: 'sellersprite', tool: 'category_demand_report',
-    params: { categoryId, days: 365, marketplace: 'US' } });
   const opens = [], sends = [], closes = [];
   let fail = false, available = Promise.withResolvers(), drain = Promise.withResolvers();
   globalThis.connect = async ([provider]) => {
@@ -185,14 +195,14 @@ if (!import.meta.main || process.argv[2] === 'review') {
   assert.equal(closed.report.formalDeliveries, 0);
   assert.equal(closed.aborted.receipt, receipt);
   const usage = closed.aborted.spending;
-  assert.partialDeepStrictEqual(usage.sellersprite, { attempts: 4, known: 4, reused: 1, discovery: 0 });
+  assert.partialDeepStrictEqual(usage.sellersprite, { attempts: 5, known: 5, reused: 1, discovery: 0 });
   assert.partialDeepStrictEqual(usage.sp_api, { attempts: 2, failed: 1, completed: 1, reused: 1 });
   await assert.rejects(step('close', { question: closed.question, reason: 'bypass' }), /中止/);
   await assert.rejects(step('start', {}, { ...next, check: () => false }), /授权/);
   using db = new DatabaseSync(progress);
   const original = () => db.prepare("SELECT state FROM rehearsals WHERE id='host'").get().state;
   const frozen = original();
-  assert.equal(JSON.parse(frozen).spans.filter((s) => s.kind === 'api').length, 6);
+  assert.equal(JSON.parse(frozen).spans.filter((s) => s.kind === 'api').length, 7);
   assert.equal(db.prepare('SELECT count(*) n FROM rehearsals').get().n, 1);
   assert.partialDeepStrictEqual(await step('start', {}, next), {
     batch: 'next', action: 'compare', tasks: [], reads: 0, choices: [{ row: { asin } }],

@@ -23,18 +23,29 @@ export function checkThirdTerm(state, previous, gap) {
 
 // Once requested for this product an ordinary page cannot disappear because
 // the answer omits its ID. Supplementary newcomer pages have a different use.
+export function unattachedPages(ledger, state) {
+  return (state.reads ?? [])
+    .filter((r) => r.tool === 'asin_list' && ['pricing', 'sourcing'].includes(r.step) &&
+      !state.pages.some((p) => p.id === r.id))
+    .map((r) => ({ ...r, status: readStatus(ledger, r.id, r.provider ?? 'sellersprite') }))
+    .filter((r) => ['completed', 'requested', 'held'].includes(r.status));
+}
+
+// A new comparable can end the all-new exception even for an already paid quote.
+export function needsAllNewCheck(ledger, state) {
+  return state.prices?.temporary && unattachedPages(ledger, state).length > 0;
+}
+
 export function attachPages(ledger, state, answer = {}) {
   const ids = state.pages.map((p) => p.id);
   const extra = answer.pages ?? [];
   if (new Set(extra).size !== extra.length || extra.some((id) => ids.includes(id))) throw Error('产品词重复');
   let gap = state.extraTerm;
-  for (const entry of state.reads ?? []) {
-    if (entry.tool !== 'asin_list' || !['pricing', 'sourcing'].includes(entry.step) || ids.includes(entry.id)) continue;
-    const status = readStatus(ledger, entry.id, entry.provider ?? 'sellersprite');
-    if (status === 'completed') {
-      ids.push(entry.id);
-      if (ids.length === 3) gap = entry.gap;
-    } else if (status === 'requested' || status === 'held') throw Error('普通产品词首页未决，先核原登记');
+  for (const entry of unattachedPages(ledger, state)) {
+    if (entry.status !== 'completed') throw Error('普通产品词首页未决，先核原登记');
+    if (ids.includes(entry.id)) continue;
+    ids.push(entry.id);
+    if (ids.length === 3) gap = entry.gap;
   }
   for (const id of extra) if (!ids.includes(id)) ids.push(id);
   if (ids.length > 3) throw Error('产品词用尽');

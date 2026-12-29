@@ -196,7 +196,7 @@ test('same receipt is reused, unsupported or early research does not enter the l
 test('card price, supplier cost and research reads persist in the existing schema in that order', async (t) => {
   const store = await setup(t, 4);
   const asin = 'B000000001';
-  const card = { step: 'pricing', asin, asOf: day, pages: [] };
+  const card = { step: 'pricing', asin, asOf: day, pages: [], target: { asin } };
   const client = {
     supports: () => true,
     validate: () => {},
@@ -225,9 +225,25 @@ test('card price, supplier cost and research reads persist in the existing schem
   await assert.rejects(read('asin_list', { ...params, launchdatefrom: '2026-12-01' }), /步骤/);
   await assert.rejects(read('asin_list', { ...params, price: { min: 29.99 } }), /步骤/);
   assert.equal((await read('asin_list', params)).id, market.id);
-  assert.equal((await read('keepa_trend', { asin })).status, 'reuse');
+  const own = () => read('keepa_trend', { asin });
+  const rate = () => read('category_demand_report', { categoryId: '12:34', days: 365 });
+  for (const availableDate of [null, '2026-12-27', '2026-09-27']) {
+    card.target.availableDate = availableDate;
+    assert.equal((await own()).status, 'not_sent');
+  }
+  card.target.availableDate = '2026-09-27T01:00:00+08:00';
+  const mature = await own();
+  assert.equal(mature.status, 'reuse');
+  assert.equal((await rate()).status, 'not_sent');
   card.step = 'sourcing';
-  assert.equal((await read('category_demand_report', { categoryId: '12:34', days: 365 })).status, 'reuse');
+  card.prices = { target: null, options: [{ kind: 'competitor', saleUsd: 29.99 }] };
+  const returns = await rate();
+  assert.equal(returns.status, 'reuse');
+  card.step = 'pricing';
+  card.prices = null;
+  card.target.availableDate = null;
+  assert.equal((await own()).id, mature.id);
+  assert.equal((await rate()).id, returns.id);
   card.step = 'research';
   card.supply = { action: 'continue' };
   card.scenarios = [{ saleUsd: 40, margin: 0.32, meetsFloor: true }];
@@ -512,7 +528,7 @@ test('two active products reuse the same page. A new ban also stops an already a
   assert.equal(sent, 5);
 });
 
-async function groupFixture(t, units = 5, slots = 2) {
+async function groupFixture(t, units = 5, slots = 2, group = 'A') {
   const store = await setup(t, units);
   const db = progress(':memory:');
   t.after(() => db.close());
@@ -522,12 +538,13 @@ async function groupFixture(t, units = 5, slots = 2) {
   openBatch(db, { id, asOf: day, target: slots, slots, started: Date.now(), deadline: permit.deadline });
   const status = () => batchStatus(db, store.db, id);
   const act = (op, args) => batchStatus(db, store.db, id, { op, question: status().question, ...args });
-  saveReceipt(store.db, day, 'asin_list', requestUS({ asOf: day }).params, {
-    items: children.map((asin) => ({ asin, title: 'tray', price: 35, monthlySales: 100,
-      monthlySalesScope: 'representative_variant', bestSellingVariant: true, reviewCount: 4, availableDate: '2026-11-15' })),
+  const availableDate = group === 'D' ? '2026-09-26' : '2026-11-15';
+  saveReceipt(store.db, day, 'asin_list', requestUS({ asOf: day, group }).params, {
+    items: children.map((asin) => ({ asin, title: 'tray', price: 35, monthlySales: 300,
+      monthlySalesScope: 'representative_variant', bestSellingVariant: true, reviewCount: 4, availableDate })),
     dataMode: 'NEAR_30_DAYS', page: { cursor: 0, hasMore: false },
   });
-  const seen = act('observe', { route: 1 });
+  const seen = act('observe', { route: 1, group });
   act('compare', { display: seen.display, shown: seen.choices.map((c) => c.row.asin), selected: children, reason: 'different kits' });
   const task = (asin) => status().tasks.find((r) => r.asin === asin);
   for (const child of children) {
@@ -540,6 +557,7 @@ async function groupFixture(t, units = 5, slots = 2) {
   const catalog = { provider: 'sp_api', tool: 'sp_api_read_only', params: { region: 'NA',
     endpoint: 'catalogItems_getCatalogItem', parameters: { asin, marketplaceIds: ['ATVPDKIKX0DER'] } } };
   const history = (asin) => ({ provider: 'sellersprite', tool: 'keepa_trend', params: { asin, marketplace: 'US' } });
+  const detail = { provider: 'sellersprite', tool: 'asin_detail', params: { marketplace: 'US', asins: [asin] } };
   const demand = { provider: 'sellersprite', tool: 'category_demand_report', params: {
     categoryId: '12:34', days: 365, marketplace: 'US',
   } };
@@ -548,12 +566,12 @@ async function groupFixture(t, units = 5, slots = 2) {
     return { asin: child, cardQuestion: task(child).question, request };
   }) });
   const run = (input, connect) => readGroup(db, store, id, input, grant, connect);
-  return { db, store, asin, second, status, act, task, input, run, catalog, history, demand };
+  return { db, store, asin, second, status, act, task, input, run, catalog, history, demand, detail, availableDate };
 }
 
-function sourceFirst({ store, asin, act, task }) {
+function sourceFirst({ store, asin, act, task, availableDate }) {
   const id = saveReceipt(store.db, day, 'keepa_trend', { asin }, {
-    asin, ts: ['2026-11-15', day].map((date) => Date.parse(date) / 1000), series: { buybox: [35, 35] },
+    asin, ts: [availableDate, day].map((date) => Date.parse(date) / 1000), series: { buybox: [35, 35] },
   });
   const page = saveReceipt(store.db, day, 'asin_list',
     { keyword: 'tray', desc: true, orderfield: 'total_units', page: { size: 100, cursor: '0' } }, { items: [] });
@@ -687,22 +705,26 @@ test('ordinary pages bind the entire child roster before history, with one mater
     },
   });
   await assert.rejects(run(order(history(peer)), connect), /锁定/);
-  const pages = await run(input(page('tray'), page('tray large')), connect);
+  const kit = { comparables: [{ asin: peer, tier: 'different', reason: '80 L alternate fastener' },
+    { asin: missing, tier: 'direct', reason: 'same 80 L kit' },
+    { asin: small, tier: 'excluded', reason: 'smaller size' }], packaging: [], reason: 'same use' };
+  const [first] = await run(input(page('tray')), connect);
+  answer({ ...kit, comparables: kit.comparables.filter((r) => r.asin !== missing) });
+  assert.equal(state().prices.temporary, true);
+  const [own, extraPage] = await run(input(history(asin), page('tray large')), connect);
+  assert.deepEqual([extraPage.status, own.status], ['reuse', 'not_sent']);
   assert.equal(calls, 2);
   const roster = comparisonTask(store.db, state());
   assert.deepEqual(roster.summaries, [base.parent]);
   assert.deepEqual(roster.families[0].children.map((r) => r.asin), [peer, missing, small]);
   assert.doesNotMatch(JSON.stringify(roster), /"price"|amzUnit|margin|score/);
-  const kit = { comparables: [{ asin: peer, tier: 'different', reason: '80 L alternate fastener' },
-    { asin: missing, tier: 'direct', reason: 'same 80 L kit' },
-    { asin: small, tier: 'excluded', reason: 'smaller size' }], packaging: [], reason: 'same use' };
   assert.throws(() => answer({ ...kit, comparables: kit.comparables.slice(0, 1) }), /未判断/);
   answer(kit);
   const locked = state().prices;
   assert.deepEqual(locked.sifCandidates, [missing]);
   assert.equal(locked.peers[0].asin, peer);
   assert.equal(locked.peers[0].demand.units, 50);
-  assert.equal(locked.peers[0].demand.origin.id, pages[0].id);
+  assert.equal(locked.peers[0].demand.origin.id, first.id);
   assert.equal(locked.observed.crossing, 1);
   assert.throws(() => answer({ ...kit, comparables: [{ asins: [peer, missing, small], tier: 'excluded',
     reason: 'try again' }] }), /不能按结果/);
@@ -725,11 +747,44 @@ test('ordinary pages bind the entire child roster before history, with one mater
   assert.equal(pending(store.db).sif.net, 4);
 });
 
+test('a cached target history waits for the extra page and only prices a still all-new set', async (t) => {
+  for (const mature of [true, false]) {
+    const { store, db, asin, act, task, input, run, history, availableDate } = await groupFixture(t);
+    const card = () => get(db, task(asin).id, store.db);
+    const page = (keyword) => ({ provider: 'sellersprite', tool: 'asin_list', params: {
+      keyword, marketplace: 'US', orderField: 'total_units', desc: true, page: { cursor: 0, size: 100 } } });
+    const row = { title: 'tray', fulfillment: 'FBA', availableDate, amzUnit: 50, amzUnitDate: day };
+    const first = saveReceipt(store.db, day, 'asin_list', page('tray').params,
+      { items: [{ ...row, asin, parent: 'P000000001' }] });
+    const answer = (pages, comparables) => act('answer', { asin, answer: { id: task(asin).id,
+      question: task(asin).question, pages, comparables, packaging: [], reason: 'same kit' } });
+    answer([first], []);
+    assert.equal(card().prices.temporary, true);
+    const saved = saveReceipt(store.db, day, 'keepa_trend', history(asin).params, {
+      asin, ts: [availableDate, day].map((d) => Date.parse(d) / 1000), series: { buybox: [35, 35] },
+    });
+    const peer = 'B900000001';
+    const [price, extra] = await run(input(history(asin), page('drink tray')), async () => ({
+      supports: () => true, close() {}, validate() {},
+      callTool: () => ({ items: [{ ...row, asin: peer, parent: 'P900000001',
+        availableDate: mature ? '2026-09-17' : availableDate }], billing: { chargedUnits: 1 } }),
+    }));
+    assert.deepEqual([price.id, extra.status, card().step], [saved, 'reuse', 'pricing']);
+    answer([], [{ asin: peer, tier: 'direct', reason: 'same size' }]);
+    const { pages, prices, step } = card();
+    assert.deepEqual(pages.map((p) => p.id), [first, extra.id]);
+    assert.deepEqual(prices.peers.map((p) => p.asin), [peer]);
+    assert.equal(prices.temporary, !mature);
+    assert.equal(step, mature ? 'pricing' : 'sourcing');
+    assert.equal(prices.target?.ref.id, mature ? undefined : saved);
+  }
+});
+
 test('the first peer history locks the draw across later pages and a correction cannot refund five reads', async (t) => {
-  const { store, db, asin, act, task, input, run, history } = await groupFixture(t, 15);
+  const { store, db, asin, act, task, input, run, history, demand } = await groupFixture(t, 7);
   const page = (keyword) => ({ provider: 'sellersprite', tool: 'asin_list', params: {
     keyword, orderField: 'total_units', desc: true, page: { cursor: 0, size: 100 }, marketplace: 'US' } });
-  const base = { title: 'tray', availableDate: '2026-11-15', fulfillment: 'FBA', amzUnit: 50, amzUnitDate: day };
+  const base = { title: 'tray', availableDate: '2026-09-26', fulfillment: 'FBA', amzUnit: 50, amzUnitDate: day };
   const rows = (i, price) => Array.from({ length: 5 }, (_, j) => ({
     ...base, asin: 'B9000000' + i + j, parent: 'P9000000' + i + j, price,
   }));
@@ -742,10 +797,10 @@ test('the first peer history locks the draw across later pages and a correction 
       if (tool === 'keepa_trend') {
         calls.push(params.asin);
         const price = first.find((row) => row.asin === params.asin)?.price ?? 45.99;
-        return { asin: params.asin, ts: ['2026-11-15', day].map((d) => Date.parse(d) / 1000),
+        return { asin: params.asin, ts: [base.availableDate, day].map((d) => Date.parse(d) / 1000),
           series: { buybox: [price, price] }, billing: { chargedUnits: 1 } };
       }
-      const items = params.keyword === 'tray' ? [{ ...base, asin, parent: asin }, ...first] : [...later, gap];
+      const items = params.keyword === 'tray' ? [{ ...base, asin, parent: asin, availableDate: '2026-11-15' }, ...first] : [...later, gap];
       return { items, billing: { chargedUnits: 1 }, dataMode: 'NEAR_30_DAYS' };
     } });
   const answer = (fields) => act('answer', { asin, answer: { id: task(asin).id, question: task(asin).question,
@@ -755,10 +810,12 @@ test('the first peer history locks the draw across later pages and a correction 
     ({ asin, cardQuestion: task(asin).question, request })) }, connect);
   const initial = { parents: first.map((r) => r.parent), tier: 'different', reason: 'includes liner' };
   const direct = { parents: [...later, gap].map((r) => r.parent), tier: 'direct', reason: 'plain tray' };
-  await run(input(page('tray')), connect);
+  const status = (results) => results.map((r) => r.status);
+  assert.deepEqual(status(await request(history(asin), page('tray'), demand)), ['not_sent', 'reuse', 'not_sent']);
   answer({ comparables: [initial] });
+  assert.equal(prices().target, null);
   const draw = prices().peers.map((p) => p.asin);
-  await request(history(draw[0]));
+  assert.deepEqual(status(await request(history(asin), history(draw[0]))), ['not_sent', 'reuse']);
   await run(input(page('drink tray')), connect);
   answer({ comparables: [initial, direct] });
   assert.deepEqual(prices().peers.map((p) => p.asin), draw);
@@ -766,6 +823,8 @@ test('the first peer history locks the draw across later pages and a correction 
   assert.deepEqual(prices().sifCandidates, []);
   await request(...draw.slice(1).map(history));
   assert.deepEqual(prices().historySummary, { count: 5, passing: 0, medianUsd: 19.99 });
+  assert.equal((await request(demand))[0].status, 'not_sent');
+  assert.equal(pending(store.db).sellersprite.net, 0);
   await assert.rejects(request(history(later[0].asin)), /锁定/);
   answer({ correct: 'pricing', reason: 'lining is a separate refill' });
   answer({ comparables: [{ ...initial, tier: 'excluded', reason: 'refill only' }, direct] });
@@ -828,7 +887,7 @@ test('CLI groups 199 children under 30 parent references and still requires the 
 });
 
 test('三款含独审占满三个位置，A 占采购页、B 取数时 C 的复核返工与另两款相互独立', async (t) => {
-  const f = await groupFixture(t, 5, 3);
+  const f = await groupFixture(t, 5, 3, 'D');
   const { db, store, asin, second, status, act, task, input, run, history } = f;
   const review = 'B000000003';
   sourceFirst(f);
@@ -858,7 +917,7 @@ test('三款含独审占满三个位置，A 占采购页、B 取数时 C 的复�
 });
 
 test('independent sources overlap, reuse one connection each and recover every exact read without opening a client', async (t) => {
-  const { store, asin, second, status, input, run, catalog, history, demand } = await groupFixture(t);
+  const { store, asin, second, status, input, run, catalog, history, detail } = await groupFixture(t, 5, 2, 'D');
   const opens = [], closes = [], sends = [];
   const waiting = Promise.withResolvers();
   const connect = async (_, [provider]) => {
@@ -871,7 +930,7 @@ test('independent sources overlap, reuse one connection each and recover every e
         return provider === 'sp_api' ? { asin, attributes: {} } : { ...params, billing: { chargedUnits: 1 } };
       } };
   };
-  const requests = [history(asin), catalog, demand, history(second), history(asin)];
+  const requests = [history(asin), catalog, detail, history(second), history(asin)];
   const stale = input(...requests);
   const work = run(stale, connect);
   await new Promise(setImmediate);
@@ -893,8 +952,8 @@ test('independent sources overlap, reuse one connection each and recover every e
 });
 
 test('a correction cancels queued and subsequent reads only for that version, without a billing pause', async (t) => {
-  const { store, db, asin, second, status, act, task, input, run, history, demand } = await groupFixture(t);
-  const requests = input(history(asin), demand, history(second));
+  const { store, db, asin, second, status, act, task, input, run, history, detail } = await groupFixture(t, 5, 2, 'D');
+  const requests = input(history(asin), detail, history(second));
   const sent = [];
   const rows = await run(requests, async () => ({ supports: () => true, validate() {}, close() {},
     callTool(tool, params, { beforeSend }) {
@@ -915,7 +974,7 @@ test('a correction cancels queued and subsequent reads only for that version, wi
   } };
   const grant = { ...permit, batch: 'same-group', check: () => authorized };
   await assert.rejects(readBatch(db, store, single, grant.batch,
-    { ...input(demand).items[0], question: status().question }, grant), /未发送/);
+    { ...input(detail).items[0], question: status().question }, grant), /未发送/);
   assert.deepEqual(sent, ['keepa_trend']);
   assert.equal(status().action, 'advance');
   assert.equal(pending(store.db).sellersprite.net, 4);
@@ -923,7 +982,12 @@ test('a correction cancels queued and subsequent reads only for that version, wi
 });
 
 test('another caller reserving the same read during connection leaves one live row, no resend or false stop', async (t) => {
-  const { status, input, run, demand } = await groupFixture(t);
+  const f = await groupFixture(t);
+  sourceFirst(f);
+  const { status, input, run, demand, second: child, task } = f;
+  const other = () => run({ ...input(), items: [
+    { asin: child, cardQuestion: task(child).question, request: demand },
+  ] }, assert.fail);
   const connected = Promise.withResolvers(), response = Promise.withResolvers();
   let sent = 0;
   const client = { supports: () => true, validate() {}, close() {},
@@ -939,17 +1003,19 @@ test('another caller reserving the same read during connection leaves one live r
   assert.equal(held.status, 'held');
   assert.equal(status().action, 'advance');
   assert.equal(status().pendingRequests[0].id, held.id);
+  assert.partialDeepStrictEqual((await other())[0], { status: 'held', id: held.id });
   response.resolve({ days: 365, billing: { chargedUnits: 1 } });
   assert.equal((await second)[0].id, held.id);
+  assert.partialDeepStrictEqual((await other())[0], { status: 'reuse', id: held.id });
   assert.equal(sent, 1);
 });
 
 test('an owner pause stops queued work and preserves the response already on the wire', async (t) => {
-  const { db, store, asin, task, status, act, input, run, history, demand } = await groupFixture(t);
+  const { db, store, asin, task, status, act, input, run, history, detail } = await groupFixture(t, 5, 2, 'D');
   const card = task(asin).id;
   const pendingSeller = Promise.withResolvers(), queuedSp = Promise.withResolvers();
   const closed = [], sent = [];
-  const work = run(input(history(asin), accessRead(asin), demand), async (_, [provider]) => ({
+  const work = run(input(history(asin), accessRead(asin), detail), async (_, [provider]) => ({
     supports: () => true, validate() {}, close: () => closed.push(provider),
     async callTool(tool, params, { beforeSend }) {
       if (provider === 'sp_api') await queuedSp.promise;
@@ -978,7 +1044,7 @@ test('an owner pause stops queued work and preserves the response already on the
 
 test('a group stops on exhausted quota, uncertain charges or required SP-API failures', async (t) => {
   for (const fault of ['quota', 'unknown', 'connect', 'unsupported']) {
-    const { store, asin, status, input, run, history, demand, catalog } = await groupFixture(t, 1);
+    const { store, asin, status, input, run, history, detail, catalog } = await groupFixture(t, 1, 2, 'D');
     const sent = [];
     const connect = async (_, [provider]) => {
       if (fault === 'connect') throw Error('no connection');
@@ -990,7 +1056,7 @@ test('a group stops on exhausted quota, uncertain charges or required SP-API fai
         } };
     };
     const api = ['connect', 'unsupported'].includes(fault);
-    const rows = await run(input(...(api ? [catalog, catalog] : [history(asin), demand])), connect);
+    const rows = await run(input(...(api ? [catalog, catalog] : [history(asin), detail])), connect);
     assert.equal(status().action, 'paused', fault);
     assert.equal(rows[0].status, api ? 'not_sent' : fault === 'quota' ? 'reuse' : 'held');
     assert.equal(rows[1].status, 'not_sent');
@@ -1251,7 +1317,7 @@ test('two independent failures keep the first verified pause in either return or
 });
 
 test('a required failure cancels the queued seller read before send, including on reopen', async (t) => {
-  const { asin, history, input, run, status } = await groupFixture(t);
+  const { asin, history, input, run, status } = await groupFixture(t, 5, 2, 'D');
   const wait = Promise.withResolvers();
   const work = run(input(history(asin), accessRead(asin)), async (_, [provider]) => ({
     supports: () => true, validate() {}, close() {},

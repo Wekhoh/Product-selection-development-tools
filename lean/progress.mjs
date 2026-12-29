@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { digest, discoveryTarget, ledgerFile, spReadStatus, readStatus } from './receipts.mjs';
 import { historyOpened, pricesChanged } from './prices.mjs';
-import { attachPages, choose, marketPages, comparisonRows, resolveComparisons, reprice } from './comparison.mjs';
+import { attachPages, choose, marketPages, comparisonRows, needsAllNewCheck, resolveComparisons, reprice } from './comparison.mjs';
 import { investigate, research, assessListing } from './assessment.mjs';
 import { context, audit } from './review.mjs';
 import { listingAllowed, restrictionFacts } from './fees/evidence.mjs';
@@ -83,7 +83,7 @@ export function begin(db, ledger, { asin, pages = [], version = 1, origin }) {
     asOf: discovery?.ref.day ?? originals[0].ref.day,
     pages: originals.map((page) => page.ref),
     target,
-    missing: ['核准零售套装'],
+    missing: ['核准美站零售套装，按每套中各组件的实含数量填 perSet，另核包装数'],
     delivered: false,
   };
   const prior = get(db, id);
@@ -130,6 +130,7 @@ export function accessReady(card) {
 }
 
 function updatedPrices(ledger, state) {
+  if (needsAllNewCheck(ledger, state)) return state;
   // Project the latest evidence without writing on a status read. The next
   // accepted answer persists the correction and reuses the same quotes.
   const records = Object.fromEntries(

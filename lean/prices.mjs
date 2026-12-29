@@ -9,6 +9,8 @@ const usd = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
 const iso = (time) => new Date(time).toISOString().slice(0, 10);
 const dayMs = 86400000;
 const isTruncated = (body) => coverageIssue(body) === 'truncated';
+const listingAge = (row, asOf) => days(evidenceDay(row?.availableDate), asOf);
+export const matureForPricing = (row, asOf) => listingAge(row, asOf) > limits.newcomer_max_age_days;
 
 function center(values, value) {
   const ordered = values.toSorted((a, b) => value(a) - value(b));
@@ -74,7 +76,7 @@ export function priceHistory(listing, body, asOf, temporary = false) {
     (body.parentAsin && listing.parent && body.parentAsin !== listing.parent)
   )
     throw Error('价格记录与子体或父体不符');
-  const age = days(evidenceDay(listing.availableDate), asOf);
+  const age = listingAge(listing, asOf);
   if (age == null || age < 0 || age <= limits.newcomer_max_age_days !== temporary) return null;
   const { ts, series } = body;
   if (!Array.isArray(ts) || !ts.length || !series) return null;
@@ -221,12 +223,12 @@ function observedParent(parent, siblings) {
 }
 
 export function pricePlan(target, comparables, asOf, { checked = new Set(), locked } = {}) {
-  const age = (row) => days(evidenceDay(row.availableDate), asOf);
   const peers = comparables.filter((row) => row.tier !== 'excluded');
-  const allNew = [target, ...peers].every(
-    (row) => age(row) != null && age(row) >= 0 && age(row) <= limits.newcomer_max_age_days
-  );
-  const eligible = (row) => age(row) != null && age(row) >= 0 && (allNew || age(row) > limits.newcomer_max_age_days);
+  const allNew = [target, ...peers].every((row) => {
+    const age = listingAge(row, asOf);
+    return age != null && age >= 0 && age <= limits.newcomer_max_age_days;
+  });
+  const eligible = (row) => allNew || matureForPricing(row, asOf);
   const children = new Map();
   for (const row of peers) {
     if (!row.asin || row.asin === target.asin || (target.parent && row.parent === target.parent)) continue;
