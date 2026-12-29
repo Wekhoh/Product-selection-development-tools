@@ -80,7 +80,13 @@ if (!import.meta.main || process.argv[2] === 'review') {
   const ready = await step('identify', { question: selected.question, asin });
   const query = (plan, ...requests) => ({ question: plan.question,
     items: requests.map((request) => ({ asin, cardQuestion: plan.tasks[0].question, request })) });
-  assert.equal((await step('reads', query(ready, api(access))))[0].access, 'clear');
+  const typo = api({ ...access, marketplace: 'US' });
+  const one = await step('read', { ...query(ready, typo).items[0], question: ready.question });
+  assert.equal(one.status, 'not_sent');
+  const [invalid, allowed] = await step('reads', query(ready, typo, api(access)));
+  assert.equal(invalid.reason, one.reason);
+  assert.equal(invalid.id, undefined);
+  assert.equal(allowed.access, 'clear');
   const spec = await step('status');
   const identified = await step('answer', { asin, question: spec.question, answer: {
     id: spec.tasks[0].id, question: spec.tasks[0].question, text: 'tray', description: 'tray',
@@ -93,8 +99,12 @@ if (!import.meta.main || process.argv[2] === 'review') {
   const single = (p, request) => step('read', { asin, question: p.question, cardQuestion: p.tasks[0].question, request });
   // No transport yet. Neither a young target nor a return report can reserve a point here.
   assert.equal((await single(identified, history(asin))).status, 'not_sent');
-  const early = await step('reads', query(identified, history(asin), demand('12:34')));
-  assert.ok(early.every((r) => r.status === 'not_sent' && r.reason && !r.id));
+  const pageQuery = (desc = true, cursor = 0) => ({ provider: 'sellersprite', tool: 'asin_list',
+    params: { keyword: 'tray', page: { size: 100, cursor }, orderField: 'total_units', desc } });
+  const early = await step('reads', query(identified, history(asin), demand('12:34'),
+    pageQuery('true'), pageQuery(true, 'abc'), api(access)));
+  assert.equal(early.at(-1).id, allowed.id);
+  assert.ok(early.slice(0, -1).every(r => r.status === 'not_sent' && r.reason && !r.id));
   const draw = await step('answer', { asin, question: identified.question, answer: {
     id: identified.tasks[0].id, question: identified.tasks[0].question, pages: [ordinary], packaging: [],
     comparables: [{ asin: peer, tier: 'direct', reason: 'same set' }], reason: 'same use',
@@ -147,7 +157,12 @@ if (!import.meta.main || process.argv[2] === 'review') {
       },
     };
   };
-  const requests = [demand('12:34'), catalog(asin), demand('12:35'), demand('12:34')];
+  const malformed = catalog(asin);
+  malformed.params.parameters.includedData = 'dimensions';
+  const requests = [demand('12:34'), catalog(asin), demand('12:35'), demand('12:34'),
+    malformed, demand('12'), catalog([asin]), { ...demand('12:34'), provider: 'sif' },
+    { provider: 'sellersprite', tool: 'asin_list', params: { keyword: 'tray', page: { size: '100' } } }];
+  await assert.rejects(step('reads', query(plan, pageQuery())), /当前步骤/);
   const work = step('reads', query(plan, ...requests));
   await new Promise(setImmediate);
   assert.deepEqual(sends, ['sellersprite', 'sp_api']);
@@ -157,7 +172,9 @@ if (!import.meta.main || process.argv[2] === 'review') {
   assert.deepEqual(closes, ['sellersprite']);
   drain.resolve();
   const rows = await work;
-  assert.deepEqual(rows.map((r) => r.status), Array(4).fill('reuse'));
+  assert.equal(rows.length, requests.length);
+  assert.ok(rows.slice(0, 4).every(r => r.status === 'reuse'));
+  assert.ok(rows.slice(4).every(r => r.status === 'not_sent' && r.reason && !r.id));
   assert.deepEqual(closes, opens);
   assert.equal(rows[0].id, rows[3].id);
   assert.equal(sends.length, 3);
@@ -220,7 +237,7 @@ if (!import.meta.main || process.argv[2] === 'review') {
   assert.equal((await step('status')).aborted.receipt, receipt);
   assert.equal(sends.length, 5);
 
-  // A finished first page and a withheld third-route response share the pause.
+  // A completed page and a locked failed page both await the third route's recovery.
   // The new batch must keep its own clock and cannot borrow a prior result.
   const { SelectionStore } = await import('../src/store.mjs');
   const { digest } = await import('./receipts.mjs');
@@ -234,13 +251,20 @@ if (!import.meta.main || process.argv[2] === 'review') {
       assert.equal(tool, 'asin_list');
       sent++;
       const items = sent === 1 ? [] : [{ contact_name: 'not stored' }];
-      return { items, page: { cursor: 0 }, dataMode: 'NEAR_30_DAYS', billing: { chargedUnits: 1 } };
+      const body = { items, page: { cursor: 0 }, dataMode: 'NEAR_30_DAYS' };
+      if (sent !== 2) return { ...body, billing: { chargedUnits: 1 } };
+      const billing = { chargedUnits: 1, requestId: '00000000-0000-0000-0000-000000000018', remainingUnits: 15 };
+      const content = [body, { billing }].map(part => ({ type: 'text', text: JSON.stringify(part) }));
+      return { isError: false, structuredContent: { ...body, billing }, content };
     } });
   const first = await discovery('read', { question: (await discovery('status')).question, route: 1, group: 'B' });
+  const failed = await discovery('read', { question: (await discovery('status')).question, route: 1, group: 'D' });
+  assert.equal(failed.status, 'failed');
   await assert.rejects(discovery('read', { question: (await discovery('status')).question, route: 3 }), /未明/);
   let interrupted = await discovery('status');
   assert.equal(interrupted.action, 'paused');
-  assert.equal(interrupted.pendingRequests.length, 2);
+  assert.equal(interrupted.pendingRequests.length, 3);
+  const key = interrupted.pendingRequests.at(-1).key;
   const store = new SelectionStore(ledger);
   const withheld = store.db.prepare("SELECT rowid,* FROM api_request_ledger WHERE status='unknown_needs_reconciliation'").get();
   // Recreate a process loss between the two commits, only in the synthetic checkout.
@@ -270,27 +294,32 @@ if (!import.meta.main || process.argv[2] === 'review') {
   await assert.rejects(refreshBalances(store, quota, { ...next, balanceAfter }), /未明/);
   const other = store.db.prepare("SELECT * FROM api_request_ledger WHERE tool_name='quota_remaining' ORDER BY rowid DESC").get();
   assert.equal(other.status, 'unknown_needs_reconciliation');
-  const evidenceSha256 = digest('independent statement'), recoverDiscovery = {
+  const evidenceSha256 = digest('independent statement'), recoverRead = {
     question: interrupted.question, eventHash: snapshot().events.at(-1).hash, receipt: withheld.rowid,
     attempt: withheld.attempt_id, requestKey: withheld.logical_request_key, hash: withheld.payload_sha256,
     units: 1, evidenceSha256,
   };
-  const resume = (patch, more) => discovery('recoverDiscovery', {
-    question: interrupted.question, receipt: withheld.rowid, key: interrupted.pendingRequests[1].key,
-    completed: { [first.key]: { id: first.id } }, reason: 'specific verified settlement', ...more,
-  }, { recoverDiscovery: { ...recoverDiscovery, ...patch } });
+  const resume = (patch, more) => discovery('recoverRead', {
+    question: interrupted.question, receipt: withheld.rowid, key,
+    completed: { [first.key]: { id: first.id }, [failed.key]: { id: failed.id } }, reason: 'specific verified settlement', ...more,
+  }, { recoverRead: { ...recoverRead, ...patch } });
   await assert.rejects(resume(), /未核清/);
   store.reconcileUnknownAttempt(withheld.attempt_id, { matchedRequestKey: withheld.logical_request_key,
     evidenceSha256, units: 1, note: 'independently matched', authorize: () => true });
-  await assert.rejects(discovery('receive', { question: interrupted.question, key: interrupted.pendingRequests[1].key }), /暂停/);
+  await assert.rejects(discovery('receive', { question: interrupted.question, key }), /暂停/);
   await assert.rejects(resume(), /未核清/);
   store.reconcileUnknownAttempt(other.attempt_id, { matchedRequestKey: other.logical_request_key,
     evidenceSha256: digest('separate check'), units: 0, confirmedZeroCharge: true, note: 'test zero', authorize: () => true });
+  await assert.rejects(discovery('start', {}, { recoverRead }), /恢复授权/);
+  await assert.rejects(discovery('start', {}, { recoverDiscovery: recoverRead }), /旧恢复/);
   await assert.rejects(resume({ eventHash: 'other' }), /暂停/);
+  await assert.rejects(resume({ attempt: other.attempt_id }), /暂停/);
+  await assert.rejects(resume({ requestKey: other.logical_request_key }), /原件/);
   await assert.rejects(resume({ evidenceSha256: digest('other') }), /未核清/);
   await assert.rejects(resume({ units: 2 }), /未核清/);
   await assert.rejects(resume({}, { completed: {} }), /待接/);
-  assert.equal((await discovery('status')).pendingRequests.length, 2);
+  await assert.rejects(resume({}, { completed: { [first.key]: { id: first.id }, [failed.key]: { id: first.id } } }), /待接/);
+  assert.equal((await discovery('status')).pendingRequests.length, 3);
   const actualTime = Date.now;
   try {
     // The host and transaction admit the action. Time expires during recovery.
@@ -302,16 +331,17 @@ if (!import.meta.main || process.argv[2] === 'review') {
     next.check = grant.check;
   }
   assert.equal(snapshot().pause, pauseEvent.reason);
-  assert.equal((await discovery('status')).pendingRequests.length, 2);
+  assert.equal((await discovery('status')).pendingRequests.length, 3);
   const back = await resume();
   assert.equal(store.db.prepare("SELECT count(*) n FROM api_request_ledger WHERE status='permanently_locked'").get().n, 1);
   assert.equal(back.pendingRequests.length, 0);
   assert.equal(back.coverage['1:A'], 'empty');
   assert.equal(back.coverage['3:A'], 'failed');
+  assert.equal(snapshot().attempts.find(a => a.key === failed.key).status, 'failed');
   assert.notEqual(back.action, 'paused');
   assert.deepEqual([snapshot().started, snapshot().deadline], [clock, next.deadline]);
-  assert.equal((await discovery('inspect', { key: interrupted.pendingRequests[1].key })).status, 'held');
+  assert.equal((await discovery('inspect', { key })).status, 'held');
   await assert.rejects(discovery('read', { question: back.question, route: 3 }), /只取首页/);
-  assert.equal(sent, 2);
+  assert.equal(sent, 3);
   store.close();
 }

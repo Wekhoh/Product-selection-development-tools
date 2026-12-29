@@ -41,28 +41,13 @@ function setup(db, rows = {}) {
     packaging: [peer],
     packagingChoices: [{ asin: peer, text: 'wood tray', reason: 'Same wood, dimensions and one-piece kit' }],
   };
+  const amazon = (endpoint, parameters, body, observed) =>
+    save('sp_api_read_only', 'sp_api', { endpoint, parameters: { ...parameters, marketplaceIds: [us] } }, body, observed);
   const catalog = (asin, body, observed) =>
-    save(
-      'sp_api_read_only',
-      'sp_api',
-      {
-        endpoint: 'catalogItems_getCatalogItem',
-        parameters: { asin, marketplaceIds: [us] },
-      },
-      { asin, ...body },
-      observed
-    );
+    amazon('catalogItems_getCatalogItem', { asin }, { asin, ...body }, observed);
   const batch = (identifiers, items) =>
-    save(
-      'sp_api_read_only',
-      'sp_api',
-      {
-        endpoint: 'catalogItems_searchCatalogItems',
-        parameters: { identifiersType: 'ASIN', identifiers, marketplaceIds: [us] },
-      },
-      { items }
-    );
-  return { state, catalog, batch, save };
+    amazon('catalogItems_searchCatalogItems', { identifiersType: 'ASIN', identifiers }, { items });
+  return { state, catalog, batch, amazon, save };
 }
 
 const cm = (value) => ({ unit: 'centimeters', value });
@@ -75,18 +60,9 @@ function attributes(kg) {
 
 test('only a verified US new-listing check distinguishes brand gates, product bans and unresolved restrictions', () => {
   using db = memoryLedger();
-  const { save } = setup(db);
+  const { amazon } = setup(db);
   const record = (body, observed) =>
-    save(
-      'sp_api_read_only',
-      'sp_api',
-      {
-        endpoint: 'listingsRestrictions_getListingsRestrictions',
-        parameters: { asin: target, conditionType: 'new_new', marketplaceIds: [us] },
-      },
-      body,
-      observed
-    );
+    amazon('listingsRestrictions_getListingsRestrictions', { asin: target, conditionType: 'new_new' }, body, observed);
   const scope = (message, asin = target, reasonCode) => {
     const restrictions = record({ asin, restrictions: [{ reasons: [{ message, reasonCode }] }] });
     return costFacts(db, { asin: target, restrictions }).restriction?.status;
@@ -143,6 +119,14 @@ test('the US retail box for a rack stays fixed regardless of an oversized factor
   assert.deepEqual(costFacts(db, { ...terms, package: { source: '1688', kg: 8, cm: [80, 28, 18] } }, state), expected);
 });
 
+const woodTray = {
+  feeCategory: 'Home and Kitchen', materialClasses: ['wood'],
+  fx: { cnyPerUsd: 7, source: 'fixture', observedAt: day },
+  returnRate: 0.1, returnEvidence: 'leaf',
+  restriction: { asin: target, status: 'clear', evidence: 'check' },
+  referral: [{ asin: target, saleUsd: 50, feeUsd: 7.5, evidence: 'fees' }],
+};
+
 test('printed net weight checks the actual parcel, FBA bracket and exact margin before and after pricing', () => {
   using db = memoryLedger();
   function read(kg, weight, net) {
@@ -152,14 +136,7 @@ test('printed net weight checks the actual parcel, FBA bracket and exact margin 
       item_package_weight: [{ unit: 'kilograms', value: kg }],
       item_weight: net ? [{ unit: 'grams', value: net }] : [],
     };
-    return {
-      ...costFacts(db, { asin: target, catalog: catalog(target, { attributes }) }, state),
-      feeCategory: 'Home and Kitchen', materialClasses: ['wood'],
-      fx: { cnyPerUsd: 7, source: 'fixture', observedAt: day },
-      returnRate: 0.1, returnEvidence: 'leaf',
-      restriction: { asin: target, status: 'clear', evidence: 'check' },
-      referral: [{ asin: target, saleUsd: 50, feeUsd: 7.5, evidence: 'fees' }],
-    };
+    return { ...costFacts(db, { asin: target, catalog: catalog(target, { attributes }) }, state), ...woodTray };
   }
   const facts = read(0.789, '1.74 lb');
   assert.deepEqual(facts.weightConflict.itemWeight, { value: '1.74', unit: 'lb' });
@@ -211,18 +188,7 @@ test('same-child net weight is a separate fee sensitivity, never a substitute fo
   assert.equal(weightConflict.field, 'dimensions[0].item.weight');
   assert.equal(weightConflict.evidence.id, pkg.evidence.id);
   assert.deepEqual(alternativePackage, { ...pkg, kg: 0.8 });
-  const quote = (pack) =>
-    cost(50, 35, {
-      asin: target,
-      package: pack,
-      feeCategory: 'Home and Kitchen',
-      materialClasses: ['wood'],
-      fx: { cnyPerUsd: 7, source: 'fixture', observedAt: day },
-      returnRate: 0.1,
-      returnEvidence: 'leaf',
-      restriction: { asin: target, status: 'clear', evidence: 'check' },
-      referral: [{ asin: target, saleUsd: 50, feeUsd: 7.5, evidence: 'fees' }],
-    });
+  const quote = (pack) => cost(50, 35, { asin: target, package: pack, ...woodTray });
   const nominal = quote(pkg);
   const sensitivity = quote(alternativePackage);
   assert.ok(sensitivity.fees.fulfillmentUsd > nominal.fees.fulfillmentUsd);

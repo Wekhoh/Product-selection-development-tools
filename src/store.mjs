@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { ledgerFile, unlistedTrend, discardedPageMeter } from '../lean/receipts.mjs';
+import { ledgerFile, unlistedTrend, discardedMeter } from '../lean/receipts.mjs';
 import { lookup } from '../lean/locks.mjs';
 import { hasCurrentSchema, SELECTION_SCHEMA } from './sqlite-connection.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
@@ -39,24 +39,26 @@ const fixture = `
   CREATE TABLE reservoir_items(form_id, canonical_label, inspected_spec_sha256, physical_spec_json, scratch_reason_code, status);
 `;
 
-function safe(value) {
-  assertNoRawPii(value, 'Connector data');
-  if (containsSecretToken(value) || containsRawEmail(value)) throw Error('连接器资料未脱敏');
+function privateData(value) {
+  try { assertNoRawPii(value); } catch { return 'personal-data'; }
+  if (containsSecretToken(value)) return 'credential';
+  if (containsRawEmail(value)) return 'email';
 }
 
-// Keep the digest and any confirmed meter even if the original is unsafe to
-// cache. An incomplete or withheld receipt can never become a reusable result.
+// The diagnostic is a fixed category. Never persist the offending value,
+// its path, or exception text from validation.
 function original(payload) {
   if (payload == null) return {};
   let hash;
   try {
     const json = canonicalJson(payload);
     hash = sha256Hex(json);
-    safe(payload);
+    const withheld = privateData(payload);
+    if (withheld) return { hash, withheld };
     const terminal = terminalReceiptPage(payload);
     return { hash, json, page: terminal == null ? null : Number(terminal) };
   } catch {
-    return { hash, withheld: true };
+    return { hash, withheld: hash ? 'envelope' : 'encoding' };
   }
 }
 
@@ -113,7 +115,7 @@ export class SelectionStore {
     )
       throw Error('请求额度或计量单位不符');
     if (db.location() && typeof spec.beforeReserve !== 'function') throw Error('缺当前派发授权');
-    safe({ tool_name, tool_version: spec.tool_version, params });
+    if (privateData({ tool_name, tool_version: spec.tool_version, params })) throw Error('连接器资料未脱敏');
     const keys = requestKeys(spec);
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -137,7 +139,8 @@ export class SelectionStore {
             AND account_scope='selection' AND marketplace='US' AND observation_cutoff_date=?
             AND logical_request_key=? AND payload_sha256=? AND response_payload_json IS NULL
             AND status='unknown_needs_reconciliation' AND billing_status='unknown_not_exposed'
-            AND repeat_submission_allowed=0 AND reconciliation_note='Original withheld after validation. Reconcile before use.'
+            AND repeat_submission_allowed=0 AND (reconciliation_note='Original withheld after validation. Reconcile before use.'
+              OR reconciliation_note LIKE 'Withheld %. Reconcile before use.')
             AND NOT EXISTS (SELECT 1 FROM api_request_ledger WHERE status IN ('reserved','in_flight'))`)
             .get(receipt, day, requestKey, hash))) throw Error('独立余额复核的原件、占用或起点不符');
       } else if (prior.status !== 'absent') {
@@ -187,8 +190,8 @@ export class SelectionStore {
     db.exec('BEGIN IMMEDIATE');
     try {
       const row = db
-        .prepare(`SELECT provider,logical_request_key,status,billing_status,
-        ss_mcp_units,sif_units FROM api_request_ledger
+        .prepare(`SELECT provider,logical_request_key,status,billing_status,reconciliation_note,
+        response_payload_json IS NULL missing,payload_sha256,ss_mcp_units,sif_units FROM api_request_ledger
         WHERE attempt_id=? AND account_scope='selection'`)
         .get(id);
       if (
@@ -200,6 +203,7 @@ export class SelectionStore {
           (row.status === 'completed' && row.billing_status === 'unknown_not_exposed')
         ) ||
         !/^[0-9a-f]{64}$/.test(evidenceSha256) ||
+        (row.missing && evidenceSha256 === row.payload_sha256) ||
         typeof note !== 'string' ||
         !note.trim()
       )
@@ -216,6 +220,8 @@ export class SelectionStore {
       const reason = sanitizeDiagnosticText(note);
       if (!reason || authorize?.(id, { matchedRequestKey, evidenceSha256, units }) !== true)
         throw Error('缺本笔对账授权');
+      // Carry only our own diagnostic, separately from any statement text.
+      const cause = row.reconciliation_note?.match(/^Withheld [a-z-]+\. (?:Reconcile before use|Check service and billing)\.$/);
       const now = new Date().toISOString();
       db.prepare(`UPDATE api_request_ledger SET
         status=CASE WHEN status='completed' THEN status ELSE 'failed' END,
@@ -224,7 +230,7 @@ export class SelectionStore {
         updated_at=?,finished_at=coalesce(finished_at,?) WHERE attempt_id=?`).run(
         seller ? units : 0,
         seller ? 0 : units,
-        evidenceSha256 + ' ' + reason,
+        evidenceSha256 + ' ' + (cause ? cause[0] + ' | ' : '') + reason,
         now,
         now,
         id
@@ -301,36 +307,34 @@ export class SelectionStore {
     const invalid = bill.uncertain || bill.invalid_ss_mcp || bill.invalid_sif;
     const stopped = thrown?.not_dispatched === true && !invalid && !bill.ss_mcp && !bill.sif;
     const charge = spec.provider === 'sellersprite' ? bill.ss_mcp : bill.sif;
-    const unmetered = !free && spec.provider !== 'sp_api' && !Number.isSafeInteger(charge);
+    const sp = spec.provider === 'sp_api';
+    const disputed = invalid || (!free && !sp && !Number.isSafeInteger(charge)) ||
+      bill.ss_mcp > seller || bill.sif > sif;
     const upstream = isPayloadUpstreamFailure(outcome?.payload);
-    // A returned, unmetered SP-API error is a known failed read. A lost RPC,
-    // withheld original or uncertain charge still needs reconciliation.
-    const serviceFailure = spec.provider === 'sp_api' && !thrown && evidence.json && upstream &&
-      !invalid && !bill.ss_mcp && !bill.sif;
-    const trendGap = spec.provider === 'sellersprite' && spec.tool_name === 'keyword_trend' &&
-      evidence.json && !thrown && !outcome.error && unlistedTrend(outcome.payload, spec.params, bill);
-    const discarded = evidence.withheld && evidence.hash && !thrown && !outcome.error && !invalid &&
-      !bill.is_error && !upstream && bill.ss_mcp === 1 && bill.sif == null && seller === 1 &&
-      spec.provider === 'sellersprite' && spec.tool_name === 'asin_list' && spec.tool_version === 'v2' &&
-      spec.stage === 'discovery' && discardedPageMeter(outcome.payload);
-    const failed = thrown || !evidence.json || outcome?.error || bill.is_error || upstream ||
-      (spec.provider === 'sp_api' && !hasSpApiResult(unwrapMcpEnvelope(outcome.payload), spec.params, outcome.payload));
-    const unknown = invalid || unmetered || bill.ss_mcp > seller || bill.sif > sif || failed;
-    const lockedFailure = Boolean(serviceFailure || trendGap || discarded);
-    const status = stopped || lockedFailure ? 'failed' : unknown ? 'unknown_needs_reconciliation' : 'completed';
+    const withheld = evidence.withheld && 'Withheld ' + evidence.withheld + '. ';
+    const received = !thrown && !outcome?.error && evidence.hash;
+    const normal = received && !upstream && !bill.is_error;
+    let gap;
+    if (received && !disputed && seller && bill.sif == null && spec.tool_version === 'v2') {
+      if (normal && withheld) {
+        const meter = discardedMeter(outcome.payload, bill);
+        if (meter) gap = withheld + meter;
+      } else if (evidence.json && spec.tool_name === 'keyword_trend' && unlistedTrend(outcome.payload, spec.params))
+        gap = 'Monthly trend not listed. Zero units. Do not resend.';
+    }
+    const serviceFailure = sp && received && !disputed && evidence.json && upstream;
+    const usable = normal && evidence.json && !disputed &&
+      (!sp || hasSpApiResult(unwrapMcpEnvelope(outcome.payload), spec.params, outcome.payload));
+    const status = stopped || gap || serviceFailure ? 'failed' : usable ? 'completed' : 'unknown_needs_reconciliation';
     let note = null;
     if (stopped) note = 'Stopped locally before dispatch.';
     else if (serviceFailure) note = 'SP-API returned an error. No business result. Do not resend.';
-    else if (trendGap) note = 'Monthly trend not listed. Zero units. Do not resend.';
-    else if (discarded) note = discarded;
-    else if (evidence.withheld) note = 'Original withheld after validation. Reconcile before use.';
-    else if (unknown)
-      note =
-        sanitizeDiagnosticText(thrown?.message || outcome?.reconciliation_note) ||
-        'Verify original and billing before use.';
-    const saved = this.#finish(id, status, bill, evidence, note, lockedFailure);
+    else if (gap) note = gap;
+    else if (withheld) note = withheld + (normal ? 'Reconcile before use.' : 'Check service and billing.');
+    else if (!usable) note = sanitizeDiagnosticText(thrown?.message || outcome?.reconciliation_note) ||
+      'Verify original and billing before use.';
+    const saved = this.#finish(id, status, bill, evidence, note, !!(serviceFailure || gap));
     if (thrown) throw thrown;
-    if (discarded) return { ...saved, discarded: true };
-    return trendGap ? { ...saved, trendGap: true } : saved;
+    return gap ? { ...saved, gap: true } : saved;
   }
 }

@@ -31,6 +31,10 @@ function union(spans) {
   return ms;
 }
 
+// The batch pause is global, even when the event carries a product ID.
+// Keep reading closed runs with their original recovery names.
+const recovered = new Set(['recoverRead', 'recoverDiscovery', 'recoverTrend', 'correctUnsentCatalog', 'recover1688']);
+
 // A wait, investigation or browser lease describes a window. None proves
 // continuous human effort or replaces observed call/page operation durations.
 export function timingStats(batch, until = Date.now()) {
@@ -61,6 +65,11 @@ export function timingStats(batch, until = Date.now()) {
         open.delete(key);
       }
     };
+    if (op === 'pause' && !open.has('pause')) open.set('pause', { kind: 'pause', start: at });
+    if ((recovered.has(op) || op === 'closeStopped') && open.has('pause')) {
+      add(windows, 'pause', open.get('pause').start, at);
+      open.delete('pause');
+    }
     if (op === 'take') begin('lease');
     if (op === 'release' || op === 'answer') finish('lease');
     if (op === 'identify' || op === 'resume') {
@@ -212,7 +221,7 @@ export function outcomes(db, batch, elapsedMs, costs = batch.final?.spending ?? 
       rework++;
       ended.delete(e.asin);
     }
-    if (['recoverTrend', 'recover1688', 'restore', 'resume', 'reconsider'].includes(e.op)) resumptions++;
+    if (recovered.has(e.op) || ['restore', 'resume', 'reconsider'].includes(e.op)) resumptions++;
     if (e.op === 'compare') {
       if (!e.display) { unconfirmed++; continue; }
       for (const [i, asin] of e.shown.entries()) {

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { progress, get } from './progress.mjs';
 import { requestUS } from './domestic-us.mjs';
 import { digest } from './receipts.mjs';
-import { openBatch, batchStatus, inspectPage, schedule, rehearsal, freshStart, checkUnsentCatalog, summarize } from './batch.mjs';
+import { openBatch, batchStatus, inspectPage, schedule, rehearsal, freshStart, summarize } from './batch.mjs';
 import { externalStart } from './external.mjs';
 import { eligible, ranked, publish, report, register } from './delivery.mjs';
 import { pool, observe, registeredStops } from './pool.mjs';
@@ -256,26 +256,6 @@ test('in-flight first reads postpone refill. Three previews and no remaining wor
   assert.equal(schedule(batch, null, 13, data).action, 'report');
   assert.partialDeepStrictEqual(report(batch, data), { shortfall: 2, ordinary: 3, red: 0, registered: false });
   assert.equal(schedule(batch, null, 13, data, ['pause']).action, 'paused');
-});
-
-test('correcting a local catalog typo cannot clear a challenge, an actual dispatch or an unverified pause', () => {
-  using ledger = mock();
-  const pause = 'sp_api/sp_api_read_only 请求异常，核对权限、原登记与实际费用';
-  const asin = rows[0].asin;
-  const event = { op: 'pause', reason: pause, hash: 'exact', asin };
-  const batch = { ...rehearsal(config), freshAfter: {}, pause, events: [event] };
-  const plan = { action: 'paused', question: 'sample/1', pendingRequests: [] };
-  const fix = { asin, eventHash: 'exact', question: plan.question, validated: () => true,
-    lastRow: ledger.prepare('SELECT max(rowid) id FROM api_request_ledger').get().id };
-  const run = (change = {}, option = {}) => checkUnsentCatalog({ ...batch, ...change }, plan,
-    { catalogCorrection: { ...fix, ...option } }, ledger, 500);
-  run();
-  for (const change of [{ deadline: 500 }, { browser: {} }, { pause: 'CAPTCHA_PAUSED' }, { freshAfter: null }])
-    assert.throws(() => run(change), /缺本次/);
-  for (const opt of [{ eventHash: 'other' }, { validated: () => false }, { lastRow: 0 }])
-    assert.throws(() => run({}, opt), /缺本次/);
-  ledger.prepare("UPDATE api_request_ledger SET provider='sp_api' WHERE rowid=1").run();
-  assert.throws(() => run(), /缺本次/);
 });
 
 test('a fresh grant isolates an expired challenge, leaving prior work, holds and the shared pool untouched', () => {

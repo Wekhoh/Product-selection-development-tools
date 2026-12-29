@@ -10,24 +10,55 @@ import { hasSpApiResult } from '../src/adapters/sp-api.mjs';
 
 export const digest = (value) => sha256Hex(canonicalJson(value));
 
-// Only this monthly dictionary miss has a confirmed zero-unit failure
-// contract. A generic NOT_FOUND, a missing meter or a mismatched copy does not.
-export function unlistedTrend(raw, params, bill = inspectMcpReceiptBilling(raw)) {
-  const data = raw?.structuredContent, keyword = params?.keyword;
-  if (raw?.isError !== true || raw.content?.length !== 1 || raw.content[0]?.type !== 'text' ||
-      typeof data?.requestId !== 'string' || !data.requestId.trim() ||
-      params?.granularity !== 'MONTH' || typeof keyword !== 'string' || !keyword.trim() ||
-      bill.ss_mcp !== 0 || bill.sif != null || bill.uncertain || bill.invalid_ss_mcp || bill.invalid_sif)
-    return false;
+// Compare the native copies in memory. Neither a parse error nor a partial
+// match permits releasing a hold on the strength of a discarded original.
+function mirrors(raw, ...parts) {
+  return Object.keys(raw).length === 3 && Array.isArray(raw.content) && raw.content.length === parts.length &&
+    parts.every((part, i) => {
+      const block = raw.content[i];
+      return block?.type === 'text' && Object.keys(block).length === 2 && digest(mcpTextBlockJson(block)) === digest(part);
+    });
+}
+
+// Only this monthly dictionary miss has a confirmed zero-unit error contract.
+export function unlistedTrend(raw, params) {
+  const requestId = raw?.structuredContent?.requestId, keyword = params?.keyword;
+  if (raw?.isError !== true || typeof requestId !== 'string' || !requestId.trim() ||
+      params?.granularity !== 'MONTH' || typeof keyword !== 'string' || !keyword.trim()) return false;
   const expected = {
-    requestId: data.requestId,
+    requestId,
     billing: { chargedUnits: 0, reason: 'NOT_FOUND' },
     error: { code: 'NOT_FOUND', retryable: false, message: '关键词未被月度统计词库收录: ' + keyword },
   };
-  try {
-    return Object.keys(raw).length === 3 && digest(data) === digest(expected) &&
-      digest(JSON.parse(raw.content[0].text)) === digest(expected);
-  } catch { return false; }
+  return digest(raw.structuredContent) === digest(expected) && mirrors(raw, expected);
+}
+
+// SellerSprite V2 separates the business result and the itemized charge.
+// The same identity, units and balance must survive in both representations.
+export function discardedMeter(raw, bill = inspectMcpReceiptBilling(raw)) {
+  if (bill.uncertain || bill.invalid_ss_mcp || bill.invalid_sif || bill.sif != null || bill.is_error) return;
+  const { billing, ...body } = raw?.structuredContent ?? {};
+  if (raw?.isError !== false || !Object.keys(body).length ||
+      typeof billing?.requestId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(billing.requestId) ||
+      !Number.isSafeInteger(billing.chargedUnits) || billing.chargedUnits < 0 ||
+      !Number.isSafeInteger(billing.remainingUnits) || billing.remainingUnits < 0 ||
+      Object.keys(billing).length !== 3 || (body.requestId != null && body.requestId !== billing.requestId)) return;
+  if (mirrors(raw, body, { billing }))
+    return 'Matched meter ' + digest(billing) + ', remaining ' + billing.remainingUnits;
+}
+
+// Settlement proves cost only. An unavailable service, a quota problem or
+// a remote error cannot become an ordinary gap through a statement note.
+export function settledGap(row, read, units) {
+  if (row.raw === null) return !row.note.startsWith(row.hash + ' ') &&
+    /^[a-f0-9]{64} Withheld [a-z-]+\. Reconcile before use\. \| /.test(row.note);
+  const raw = JSON.parse(row.raw);
+  if (!raw || digest(raw) !== row.hash) return false;
+  if (!isPayloadUpstreamFailure(raw) && !inspectMcpReceiptBilling(raw).is_error)
+    return !row.note.startsWith(row.hash + ' ');
+  const params = JSON.parse(row.params);
+  return read?.provider === 'sellersprite' && read.step === 'research' && read.tool === 'keyword_trend' &&
+    !units && params.keyword === read.evidence?.mainKeyword && unlistedTrend(raw, params);
 }
 
 // Do not let envelope precedence hide contradictory native quota readings.
@@ -41,26 +72,6 @@ export function quotaBody(raw) {
   if (balances.length && balances.every(value => value === balances[0]) &&
       copies.every(c => c?.billing?.remainingUnits === undefined || c.billing.remainingUnits === balances[0]))
     return body.remainingUnits === balances[0] ? body : { ...body, remainingUnits: balances[0] };
-}
-
-// A discarded page is never evidence. Only the exact two matching meters on
-// the native one-point discovery response can establish its cost without it.
-export function discardedPageMeter(raw) {
-  const data = raw?.structuredContent, bill = data?.billing;
-  if (raw?.isError !== false || raw.content?.length !== 2 || !Array.isArray(data?.items) ||
-      data.dataMode !== 'NEAR_30_DAYS' || !data.page || typeof data.page !== 'object' ||
-      typeof bill?.requestId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(bill.requestId) ||
-      bill.chargedUnits !== 1 || !Number.isSafeInteger(bill.remainingUnits) || bill.remainingUnits < 0)
-    return;
-  const body = { dataMode: data.dataMode, dataMonth: data.dataMonth, items: data.items, page: data.page };
-  try {
-    const meter = { requestId: bill.requestId, chargedUnits: 1, remainingUnits: bill.remainingUnits };
-    if (Object.keys(raw).length === 3 && digest(data) === digest({ ...body, billing: meter }) &&
-        [body, { billing: meter }].every((part, i) => {
-          const block = raw.content[i];
-          return block.type === 'text' && Object.keys(block).length === 2 && digest(JSON.parse(block.text)) === digest(part);
-        })) return 'Withheld discovery page. Matched meter ' + digest(meter) + ', remaining ' + meter.remainingUnits;
-  } catch { /* An unreadable mirror cannot establish the charge. */ }
 }
 
 // One host invocation always runs in the same checkout. Reuse its Git path,
@@ -280,19 +291,22 @@ export function evidencePages(db, state) {
   return { discoveries, pages };
 }
 
-export function ordinaryQuery(params) {
-  const allowed = ['marketplace', 'keyword', 'page', 'orderfield', 'desc', 'includefields'];
+export function ordinaryFields(params) {
   return (
     Boolean(params.keyword?.trim()) &&
     (params.orderField ?? params.orderfield) === 'total_units' &&
     params.desc === true &&
-    String(params.page?.cursor) === '0' &&
+    [0, '0'].includes(params.page?.cursor) &&
     Number.isInteger(params.page.size) &&
     params.page.size >= 1 &&
     params.page.size <= 100 &&
-    (params.marketplace ?? 'US') === 'US' &&
-    Object.keys(params).every((key) => allowed.includes(key.toLowerCase()))
+    (params.marketplace ?? 'US') === 'US'
   );
+}
+
+export function ordinaryQuery(params) {
+  const allowed = ['marketplace', 'keyword', 'page', 'orderfield', 'desc', 'includefields'];
+  return ordinaryFields(params) && Object.keys(params).every(key => allowed.includes(key.toLowerCase()));
 }
 
 export function newcomerQuery(params, asOf) {

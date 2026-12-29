@@ -155,14 +155,20 @@ export function inspectMcpReceiptBilling(payload) {
     if (count === null) result['invalid_' + lane] = true;
     // The same receipt can be wrapped more than once. Never add its copies
     // or let an outer zero hide a reported charge.
-    else result[lane] = Math.max(result[lane] ?? 0, count);
+    else {
+      if (result[lane] != null && result[lane] !== count) result.uncertain = true;
+      result[lane] = Math.max(result[lane] ?? 0, count);
+    }
   };
-  const visit = (value, depth) => {
+  // Compare only meter copies. IDs on unrelated business objects belong to
+  // the result, not necessarily to the billed request.
+  const meters = ['billing', '_billing', '_quota', 'quota'], observed = {};
+  const visit = (value, depth, meter = false) => {
     if (value == null || depth > 6) return;
     if (typeof value === 'string') {
       if (/^\s*[\[{]/.test(value)) {
         try {
-          visit(JSON.parse(value), depth + 1);
+          visit(JSON.parse(value), depth + 1, meter);
         } catch {
           /* Non-JSON tool text. */
         }
@@ -178,12 +184,19 @@ export function inspectMcpReceiptBilling(payload) {
       return;
     }
     if (Array.isArray(value)) {
-      for (const block of value) visit(block, depth + 1);
+      for (const block of value) visit(block, depth + 1, meter);
       return;
     }
     if (typeof value !== 'object') return;
     if (value.isError === true || value.is_error === true) result.is_error = true;
     if (value.billing_status === 'unknown_not_exposed') result.uncertain = true;
+    if (meter || value.chargedUnits != null) {
+      for (const field of ['requestId', 'remainingUnits']) {
+        if (value[field] === undefined) continue;
+        if (Object.hasOwn(observed, field) && observed[field] !== value[field]) result.uncertain = true;
+        observed[field] = value[field];
+      }
+    }
     charge('sif', value.sif_units);
     charge('ss_mcp', value.ss_mcp_units);
     // Wrappers are visited below. Inspect each spelling on its own node.
@@ -192,10 +205,7 @@ export function inspectMcpReceiptBilling(payload) {
     charge('ss_mcp', value.chargedUnits);
     if (typeof value.text === 'string') visit(mcpTextBlockJson(value) ?? value.text, depth + 1);
     for (const key of [
-      'billing',
-      '_billing',
-      '_quota',
-      'quota',
+      ...meters,
       'structuredContent',
       'content',
       'response',
@@ -205,7 +215,7 @@ export function inspectMcpReceiptBilling(payload) {
       'error',
       'errors',
     ]) {
-      if (value[key] != null) visit(value[key], depth + 1);
+      if (value[key] != null) visit(value[key], depth + 1, meters.includes(key));
     }
   };
   // A difference between account balances cannot settle a particular

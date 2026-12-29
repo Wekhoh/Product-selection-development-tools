@@ -7,12 +7,18 @@ import { report, recordFeedback } from './delivery.mjs';
 
 test('early termination stops elapsed time while the 120-minute observation still matures', () => {
   const minute = 60_000;
-  const batch = { started: 1, events: [], members: {}, publication: {}, aborted: { at: 1 + 42 * minute } };
+  using db = progress(':memory:');
+  const events = ['correctUnsentCatalog', 'recoverTrend', 'recoverDiscovery', 'recover1688', 'recoverRead', 'closeStopped']
+    .flatMap((op, i) => [{ op: 'pause', asin: 'source', at: (6 * i + 1) * minute }, { op, at: (6 * i + 2) * minute }]);
+  events.splice(1, 0, { op: 'pause', asin: 'other', at: 1.5 * minute }); // A second cause does not restart the clock.
+  const batch = { id: 'clock', started: 1, events, members: {}, publication: {}, aborted: { at: 1 + 42 * minute } };
+  assert.equal(outcomes(db, batch, 42 * minute).resumptions, 5);
   for (const minutes of [42, 119, 120, 125]) {
     const at = batch.started + minutes * minute;
     const stats = timingStats(batch, at);
     const display = report(batch, { cards: [], pending: [] }, at);
     assert.equal(stats.elapsedMs, 42 * minute);
+    assert.equal(stats.windows.pause.unionMs, 6 * minute);
     assert.equal(stats.validAt120, minutes < 120 ? null : 0);
     assert.equal(stats.validAt120, display.timing.validAt120);
     assert.equal(display.formalDeliveries, 0);

@@ -4,7 +4,6 @@ import { createInterface } from 'node:readline';
 import { basename, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import timers from 'node:timers/promises';
-import { validateProviderCall } from '../src/provider-guards.mjs';
 import {
   assertNoRawPii,
   containsRawEmail,
@@ -48,6 +47,8 @@ const reads = {
   ]),
   sp_api: new Set(['sp_api_read_only']),
 };
+
+export const supportsRead = (provider, tool) => Object.hasOwn(reads, provider) && reads[provider].has(tool);
 
 function registrations(names) {
   const select = `import json,sys,tomllib
@@ -441,20 +442,19 @@ async function connect(name, config, send) {
   if (name === 'sellersprite' && methods.get('asin_detail')?.properties?.asins?.type !== 'array') {
     throw new Error('SellerSprite V2 batch schema unavailable. Legacy connection refused.');
   }
-  const validate = (tool, params, options) => {
+  const validate = (tool, params) => {
     const schema = methods.get(tool);
     if (!schema) throw new Error(name + '/' + tool + ' unavailable on this connection.');
     for (const key of schema.required ?? []) {
       if (params[key] == null)
-        throw Object.assign(new Error(tool + ' requires ' + key), { code: 'UNSUPPORTED_READ_SCHEMA' });
+        throw Object.assign(new Error(tool + ' requires ' + key), { code: 'INVALID_READ_FIELDS' });
     }
     if (schema.properties && Object.keys(params).some((k) => !Object.hasOwn(schema.properties, k))) {
-      throw Object.assign(new Error(tool + ' received an unsupported field.'), { code: 'UNSUPPORTED_READ_SCHEMA' });
+      throw Object.assign(new Error(tool + ' received an unsupported field.'), { code: 'INVALID_READ_FIELDS' });
     }
     if ((params.marketplace ?? params.country ?? 'US') !== 'US') throw new Error('US observations only.');
     assertNoRawPii(params, 'MCP request');
     if (containsSecretToken(params) || containsRawEmail(params)) throw new Error('Unsafe request.');
-    validateProviderCall(name, tool, params, { ...options, native: true, throwOnError: true });
   };
   return {
     server,
@@ -501,8 +501,7 @@ export async function connectLocalMcp(names, load = registrations, options = {})
           },
         ])
       ),
-      validate: ({ provider, tool_name, params, provider_guard_context }) =>
-        clients.get(provider).validate(tool_name, params, provider_guard_context),
+      validate: ({ provider, tool_name, params }) => clients.get(provider).validate(tool_name, params),
       callTool: (tool, params, context) => clients.get(context.provider).call(tool, params, context.beforeSend),
     };
   } catch (error) {

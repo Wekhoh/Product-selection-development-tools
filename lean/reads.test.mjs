@@ -12,7 +12,7 @@ import { readForStep, readBatch, readGroup, refreshBalances } from './reads.mjs'
 import { get, progress } from './progress.mjs';
 import { researchStatus } from './assessment.mjs';
 import { comparisonTask } from './comparison.mjs';
-import { digest, receipt, spReadStatus, unlistedTrend, discardedPageMeter } from './receipts.mjs';
+import { digest, receipt, spReadStatus, unlistedTrend, discardedMeter } from './receipts.mjs';
 import { restrictionFacts } from './fees/evidence.mjs';
 import { isolatedHost, saveReceipt } from './ledger.fixture.mjs';
 import { authorize, batchStatus, dispatchGrant, displayReport, inspectPage, openBatch } from './batch.mjs';
@@ -40,6 +40,7 @@ async function setup(t, remaining = 1) {
   const modelLedger = new OpenAiBudgetLedger(store, { testMode: true });
   t.after(() => modelLedger.close());
   t.after(() => store.close());
+  if (remaining == null) return store;
   await store.executeGuardedRequest(
     {
       account_scope: 'selection',
@@ -56,12 +57,7 @@ async function setup(t, remaining = 1) {
 }
 
 test('two exact free quota reads on the existing store, never a billed or uncertain retry', async (t) => {
-  const store = new SelectionStore(':memory:');
-  const budget = new OpenAiBudgetLedger(store, { testMode: true });
-  t.after(() => {
-    budget.close();
-    store.close();
-  });
+  const store = await setup(t, null);
   const sent = [];
   const client = {
     supports: () => true,
@@ -99,7 +95,12 @@ test('only concordant native meters settle discarded pages as failures, never as
     { ...raw, isError: true }, { ...raw, content: [block(payload)] },
     ...[{ chargedUnits: 0 }, { requestId: 'another' }, { remainingUnits: 17 }].map(change =>
       ({ ...raw, content: [block(payload), block({ billing: { ...billing, ...change } })] })),
-  ]) assert.equal(discardedPageMeter(altered), undefined);
+  ]) assert.equal(discardedMeter(altered), undefined);
+  for (const delta of [{}, { remainingUnits: 18 }, { requestId: 'different' }, { chargedUnits: 2 }]) {
+    const body = { ...payload, _billing: { ...billing, ...delta } };
+    const copy = { ...raw, structuredContent: { ...body, billing }, content: [block(body), block({ billing })] };
+    assert.equal(!!discardedMeter(copy), !Object.keys(delta).length);
+  }
   const req = requestUS({ asOf: day, route: 3 });
   let calls = 0;
   const client = { supports: () => true, validate() {}, callTool: () => { calls++; return raw; } };
@@ -109,10 +110,24 @@ test('only concordant native meters settle discarded pages as failures, never as
   assert.deepEqual([row.status, row.billing_status, row.ss_mcp_units, row.repeat_submission_allowed,
     row.unknown_reserved_ss_mcp_units, row.response_payload_json, row.payload_sha256],
     ['failed', 'known', 1, 0, 0, null, digest(raw)]);
+  assert.match(row.reconciliation_note, /Withheld personal-data\. Matched meter/);
   assert.equal(JSON.stringify(row).includes('never retain'), false);
   assert.throws(() => receipt(store.db, result.id, 'asin_list'), /未成功/);
   assert.equal((await readForStep(store, client, req, permit)).status, 'held');
   assert.equal(calls, 1);
+
+  // Same evidence rule for case data, including explicit zero units.
+  const f = await groupFixture(t);
+  const zero = { ...billing, chargedUnits: 0 };
+  const discarded = { ...raw, structuredContent: { ...payload, billing: zero }, content: [block(payload), block({ billing: zero })] };
+  const rows = await f.run(f.input(f.detail, ordinary('tray'), f.detail), async () => ({
+    supports: () => true, validate() {}, close() {},
+    callTool(tool) { return tool === 'asin_detail' ? discarded : { items: [], billing }; },
+  }));
+  assert.deepEqual(rows.map(r => r.status), ['failed', 'reuse', 'held']);
+  assert.equal(rows[0].id, rows[2].id);
+  assert.equal(f.status().pendingRequests.length, 0);
+  assert.equal(pending(f.store.db).sellersprite.net, 4);
 });
 
 test('a withheld discovery receipt can bind one distinct free reading, never a second business call', async (t) => {
@@ -293,13 +308,20 @@ test('only an explicitly incomplete empty review page unlocks one follow-up befo
   assert.equal(pending(store.db).sellersprite.net, 1);
 });
 
-test('persist request before reading, concurrent unrelated progress and exact receive after reconnect', async (t) => {
-  const store = await setup(t, 4);
-  using db = progress(':memory:');
-  const id = 'memory';
-  const grant = { ...permit, batch: id };
-  openBatch(db, { id, asOf: day, target: 2, slots: 1, started: Date.now(), deadline: grant.deadline });
+async function sampleBatch(t, id, units, slots = 1, target = 2) {
+  const store = await setup(t, units);
+  const db = progress(':memory:');
+  t.after(() => db.close());
+  const grant = { ...permit, batch: id, slots, target };
+  const batch = openBatch(db, { id, asOf: day, target, slots, started: Date.now(), deadline: grant.deadline });
   const status = (input) => batchStatus(db, store.db, id, input);
+  const act = (op, fields) => status({ question: status().question, op, ...fields });
+  return { db, store, grant, batch, status, act };
+}
+
+test('persist request before reading, concurrent unrelated progress and exact receive after reconnect', async (t) => {
+  const id = 'memory';
+  const { store, db, grant, status } = await sampleBatch(t, id, 4);
   const reply = Promise.withResolvers();
   let calls = 0;
   const client = {
@@ -337,11 +359,8 @@ test('persist request before reading, concurrent unrelated progress and exact re
 });
 
 test('a queued seller call sees a later stop before HTTP. An altered grant cannot reach any transport', async (t) => {
-  const store = await setup(t, 4);
-  using db = progress(':memory:');
-  const id = 'queue',
-    grant = { ...permit, batch: id, slots: 1, target: 2 };
-  const batch = openBatch(db, { id, asOf: day, target: 2, slots: 1, started: Date.now(), deadline: grant.deadline });
+  const id = 'queue';
+  const { store, db, grant, batch, status } = await sampleBatch(t, id, 4);
   for (const change of [
     { target: 5 },
     { slots: 2 },
@@ -374,7 +393,6 @@ test('a queued seller call sees a later stop before HTTP. An altered grant canno
     },
   }));
   t.after(() => client.close());
-  const status = () => batchStatus(db, store.db, id);
   const queued = readBatch(db, store, client, id, { question: status().question, route: 1 }, grant);
   assert.equal(status().pendingRequests.length, 1);
   batchStatus(db, store.db, id, { question: status().question, op: 'pause', reason: 'owner stop' });
@@ -384,11 +402,8 @@ test('a queued seller call sees a later stop before HTTP. An altered grant canno
 });
 
 test('a charged but truncated reply closes the page and keeps billing and the original', async (t) => {
-  const store = await setup(t, 4);
-  using db = progress(':memory:');
-  const id = 'truncated',
-    grant = { ...permit, batch: id };
-  openBatch(db, { id, asOf: day, target: 2, slots: 1, started: Date.now(), deadline: grant.deadline });
+  const id = 'truncated';
+  const { store, db, grant, status } = await sampleBatch(t, id, 4);
   let sent = 0;
   const client = {
     supports: () => true,
@@ -400,7 +415,6 @@ test('a charged but truncated reply closes the page and keeps billing and the or
       billing: { chargedUnits: ++sent },
     }),
   };
-  const status = () => batchStatus(db, store.db, id);
   const received = await readBatch(db, store, client, id, { question: status().question, route: 1 }, grant);
   const inspect = () => inspectPage(db, store.db, id, { key: received.key });
   assert.equal(inspect().status, 'unusable');
@@ -413,16 +427,22 @@ test('a charged but truncated reply closes the page and keeps billing and the or
   assert.equal(sent, 1);
 });
 
+const ordinary = (keyword, size = 100) => ({ provider: 'sellersprite', tool: 'asin_list',
+  params: { marketplace: 'US', keyword, orderField: 'total_units', desc: true, page: { size, cursor: 0 } } });
+
+function identifyTrays(act, seen, selected) {
+  act('compare', { display: seen.display, shown: seen.choices.map((c) => c.row.asin), selected, reason: 'different kits' });
+  for (const asin of selected) {
+    const { id, question } = act('identify', { asin }).tasks.find((t) => t.asin === asin);
+    act('answer', { asin, answer: { id, question, text: 'tray', description: 'tray',
+      buyerNeed: 'carry drinks', core: 'tray with rim',
+      components: [{ id: 'tray', perSet: 1 }], reason: 'one' } });
+  }
+}
+
 test('two active products reuse the same page. A new ban also stops an already assigned product', async (t) => {
-  const store = await setup(t, 8);
-  using db = progress(':memory:');
-  const id = 'keywords',
-    asin = 'B000000001',
-    other = 'B000000002';
-  const grant = { ...permit, batch: id };
-  openBatch(db, { id, asOf: day, target: 2, slots: 2, started: Date.now(), deadline: grant.deadline });
-  const status = () => batchStatus(db, store.db, id);
-  const act = (op, fields) => batchStatus(db, store.db, id, { question: status().question, op, ...fields });
+  const id = 'keywords', asin = 'B000000001', other = 'B000000002';
+  const { db, store, grant, status, act } = await sampleBatch(t, id, 8, 2);
   const origin = {
     asin,
     title: 'tray',
@@ -453,48 +473,12 @@ test('two active products reuse the same page. A new ban also stops an already a
     },
   };
   const discovery = await readBatch(db, store, client, id, { question: status().question, route: 1 }, grant);
-  act('receive', { key: discovery.key });
-  act('compare', {
-    display: status().display, shown: status().choices.map((item) => item.row.asin),
-    selected: [asin, other],
-    reason: 'product use',
-  });
-  for (const child of [asin, other]) {
-    const task = act('identify', { asin: child }).tasks.find((row) => row.asin === child);
-    act('answer', {
-      asin: child,
-      answer: {
-        id: task.id,
-        question: task.question,
-        text: 'tray',
-        description: 'tray',
-        buyerNeed: 'carry drinks', core: 'tray with rim',
-        components: [{ id: 'tray', perSet: 1 }],
-        reason: 'one',
-      },
-    });
-  }
-  const query = (keyword, gap, size = 100, child = asin) => {
+  identifyTrays(act, act('receive', { key: discovery.key }), [asin, other]);
+  const query = (keyword, gap, size, child = asin) => {
     const plan = status();
-    const request = {
-      provider: 'sellersprite',
-      tool: 'asin_list',
-      gap,
-      params: { marketplace: 'US', keyword, orderField: 'total_units', desc: true, page: { size, cursor: 0 } },
-    };
-    return readBatch(
-      db,
-      store,
-      client,
-      id,
-      {
-        question: plan.question,
-        asin: child,
-        cardQuestion: plan.tasks.find((row) => row.asin === child)?.question,
-        request,
-      },
-      grant
-    );
+    const cardQuestion = plan.tasks.find((row) => row.asin === child)?.question;
+    return readBatch(db, store, client, id, { question: plan.question, asin: child, cardQuestion,
+      request: { ...ordinary(keyword, size), gap } }, grant);
   };
   const first = query('tray');
   const waiting = status().pendingRequests[0];
@@ -529,31 +513,17 @@ test('two active products reuse the same page. A new ban also stops an already a
 });
 
 async function groupFixture(t, units = 5, slots = 2, group = 'A') {
-  const store = await setup(t, units);
-  const db = progress(':memory:');
-  t.after(() => db.close());
-  const id = 'same-group', grant = { ...permit, batch: id };
-  const asin = 'B000000001', second = 'B000000002';
+  const id = 'same-group', asin = 'B000000001', second = 'B000000002';
+  const { db, store, grant, status, act } = await sampleBatch(t, id, units, slots, slots);
   const children = [asin, second, 'B000000003'].slice(0, slots);
-  openBatch(db, { id, asOf: day, target: slots, slots, started: Date.now(), deadline: permit.deadline });
-  const status = () => batchStatus(db, store.db, id);
-  const act = (op, args) => batchStatus(db, store.db, id, { op, question: status().question, ...args });
   const availableDate = group === 'D' ? '2026-09-26' : '2026-11-15';
   saveReceipt(store.db, day, 'asin_list', requestUS({ asOf: day, group }).params, {
     items: children.map((asin) => ({ asin, title: 'tray', price: 35, monthlySales: 300,
       monthlySalesScope: 'representative_variant', bestSellingVariant: true, reviewCount: 4, availableDate })),
     dataMode: 'NEAR_30_DAYS', page: { cursor: 0, hasMore: false },
   });
-  const seen = act('observe', { route: 1, group });
-  act('compare', { display: seen.display, shown: seen.choices.map((c) => c.row.asin), selected: children, reason: 'different kits' });
+  identifyTrays(act, act('observe', { route: 1, group }), children);
   const task = (asin) => status().tasks.find((r) => r.asin === asin);
-  for (const child of children) {
-    act('identify', { asin: child });
-    const { id, question } = task(child);
-    act('answer', { asin: child, answer: { id, question, text: 'tray', description: 'tray',
-      buyerNeed: 'carry drinks', core: 'tray with rim',
-      components: [{ id: 'tray', perSet: 1 }], reason: 'one' } });
-  }
   const catalog = { provider: 'sp_api', tool: 'sp_api_read_only', params: { region: 'NA',
     endpoint: 'catalogItems_getCatalogItem', parameters: { asin, marketplaceIds: ['ATVPDKIKX0DER'] } } };
   const history = (asin) => ({ provider: 'sellersprite', tool: 'keepa_trend', params: { asin, marketplace: 'US' } });
@@ -562,7 +532,8 @@ async function groupFixture(t, units = 5, slots = 2, group = 'A') {
     categoryId: '12:34', days: 365, marketplace: 'US',
   } };
   const input = (...items) => ({ op: 'reads', question: status().question, items: items.map((request) => {
-    const child = request.params.asin ?? request.params.parameters?.asin ?? asin;
+    const subject = request.params?.asin ?? request.params?.parameters?.asin;
+    const child = children.includes(subject) ? subject : asin;
     return { asin: child, cardQuestion: task(child).question, request };
   }) });
   const run = (input, connect) => readGroup(db, store, id, input, grant, connect);
@@ -617,10 +588,27 @@ test('a revised kit explicitly adopts the same bid and exposure receipts once an
   assert.equal(get(db, id).reads.length, 2);
 });
 
+function caseSettlement({ db, store, status }, asin, receipt, row, units, evidenceSha256) {
+  const { batch, question, reason } = status();
+  const snapshot = () => JSON.parse(db.prepare('SELECT state FROM rehearsals WHERE id=?').get(batch).state);
+  const original = snapshot(), event = original.events.findLast(e => e.op === 'pause');
+  assert.equal(event.reason, reason);
+  const approval = { question, receipt, eventHash: event.hash, hash: row.payload_sha256,
+    attempt: row.attempt_id, requestKey: row.logical_request_key, units, evidenceSha256 };
+  const settle = (proof = evidenceSha256) => store.reconcileUnknownAttempt(row.attempt_id, {
+    matchedRequestKey: row.logical_request_key, evidenceSha256: proof, note: 'confirmed', units,
+    confirmedZeroCharge: units === 0, authorize: () => true,
+  });
+  const recover = (patch, at) => batchStatus(db, store.db, batch,
+    { op: 'recoverRead', question, asin, receipt, reason: 'verified original' },
+    at, undefined, { ...permit, batch, recoverRead: { ...approval, ...patch } });
+  return { original, snapshot, settle, recover };
+}
+
 test('unlisted monthly keyword is a locked zero-cost gap, with scoped recovery for an old hold', async (t) => {
   const f = await groupFixture(t);
   sourceFirst(f);
-  const { store, db, asin, task, run, input, act, status } = f;
+  const { store, asin, run, input, act, status } = f;
   enterResearch(f);
   const params = { marketplace: 'US', keyword: 'tray', granularity: 'MONTH', metrics: ['purchaseVolume', 'searchVolume'] };
   const request = { provider: 'sellersprite', tool: 'keyword_trend', params,
@@ -647,20 +635,12 @@ test('unlisted monthly keyword is a locked zero-cost gap, with scoped recovery f
     ['failed', 'known', 0, 0]);
   assert.notEqual(status().action, 'paused');
   assert.equal(status().pendingRequests.length, 0);
-  const batch = 'same-group';
-  const snapshot = () => JSON.parse(db.prepare('SELECT state FROM rehearsals WHERE id=?').get(batch).state);
   // Reproduce the earlier classification without changing the original envelope.
   store.db.prepare("UPDATE api_request_ledger SET status='unknown_needs_reconciliation',billing_status='unknown_not_exposed',unknown_reserved_ss_mcp_units=1 WHERE rowid=?").run(result.id);
-  act('pause', { asin, reason: 'sellersprite/keyword_trend 请求异常，核对权限、原登记与实际费用' });
-  const original = snapshot(), { question } = status();
-  const recovery = { question, receipt: result.id, hash: row.payload_sha256,
-    requestKey: row.logical_request_key, eventHash: original.events.at(-1).hash };
-  const recover = (patch, at) => batchStatus(db, store.db, batch,
-    { op: 'recoverTrend', question, asin, receipt: result.id, reason: 'verified original' },
-    at, undefined, { ...permit, batch, recoverTrend: { ...recovery, ...patch } });
+  act('pause', { asin, reason: status().reason });
+  const { original, snapshot, settle, recover } = caseSettlement(f, asin, result.id, row, 0, digest(raw));
   assert.throws(() => recover(), /在途/);
-  store.reconcileUnknownAttempt(row.attempt_id, { matchedRequestKey: row.logical_request_key,
-    evidenceSha256: row.payload_sha256, note: 'original', units: 0, confirmedZeroCharge: true, authorize: () => true });
+  settle();
   assert.throws(() => recover({ hash: 'wrong' }), /原件/);
   assert.throws(() => recover({ eventHash: 'wrong' }), /暂停/);
   assert.throws(() => recover({}, original.deadline), /暂停/);
@@ -675,13 +655,52 @@ test('unlisted monthly keyword is a locked zero-cost gap, with scoped recovery f
   assert.equal(sends, 1);
 });
 
+test('one exact case settlement survives lease release and restart but cannot clear access or quota failures', async t => {
+  for (const mode of ['solo', 'denied', 'missing', 'offline', 'cancelled']) {
+    const denied = mode === 'denied', concurrent = !denied && mode !== 'solo';
+    const f = await groupFixture(t, 5, 2, 'D');
+    const { store, asin, second, act, status, input, run, history } = f;
+    sourceFirst(f);
+    act('take', { asin, binding: { loggedIn: true, targetId: 'local', tabId: 't1', offer: '987' } });
+    const payload = { contact_name: 'not retained', billing: { chargedUnits: 2 },
+      ...(denied && { isError: true, error: { code: 'UNAUTHORIZED' } }) };
+    let observed, sends = 0;
+    const [result, sp] = await run(input(history(second), ...(concurrent ? [f.catalog] : [])), async (_, [provider]) => {
+      if (provider === 'sp_api') {
+        await new Promise(setImmediate);
+        observed = status().action;
+        if (mode === 'offline') throw Error('connection failed');
+      }
+      return { supports: () => provider !== 'sp_api' || mode !== 'missing', validate() {}, close() {},
+        callTool() { sends++; return payload; } };
+    });
+    assert.equal(sends, 1);
+    if (concurrent) assert.deepEqual([observed, sp.status, sp.id], ['paused', 'not_sent', undefined]);
+    const { question: prior } = status();
+    const row = store.db.prepare('SELECT * FROM api_request_ledger WHERE rowid=?').get(result.id);
+    assert.deepEqual([result.status, row.ss_mcp_units, row.unknown_reserved_ss_mcp_units], ['held', 2, 1]);
+    assert.equal(row.payload_sha256, digest(payload));
+    act('release', { asin });
+    const { settle, recover } = caseSettlement(f, second, result.id, row, 2, digest('provider itemization'));
+    assert.throws(() => settle(row.payload_sha256), /依据/);
+    settle();
+    assert.throws(() => recover({ question: prior }), /暂停/);
+    if (denied || mode === 'missing' || mode === 'offline') {
+      assert.throws(() => recover(), denied ? /未核清/ : /暂停/);
+      if (!denied) assert.match(displayReport(f.db, status().batch, undefined, store.db).pause, /必要 SP-API/);
+      assert.equal(status().action, 'paused');
+    } else {
+      assert.notEqual(recover().action, 'paused');
+      assert.equal(status().reads.find(r => r.id === result.id).status, 'failed');
+      assert.equal((await run(input(history(second)), assert.fail))[0].status, 'held');
+    }
+  }
+});
+
 test('ordinary pages bind the entire child roster before history, with one material purchase gap per case', async (t) => {
   const { store, db, asin, act, task, input, run, history } = await groupFixture(t);
   const peer = 'B900000001', missing = 'B900000002', small = 'B900000003';
   const base = { parent: 'P900000001', title: '80 L tray', availableDate: '2026-11-15', fulfillment: 'FBA' };
-  const page = (keyword) => ({ provider: 'sellersprite', tool: 'asin_list',
-    params: { keyword, orderField: 'total_units', desc: true, page: { cursor: 0, size: 100 }, marketplace: 'US' } });
-  const order = (request) => ({ ...input(), items: [{ asin, cardQuestion: task(asin).question, request }] });
   const answer = (data) => act('answer', { asin, answer: { ...data, id: task(asin).id, question: task(asin).question } });
   const state = () => get(db, task(asin).id, store.db);
   let calls = 0;
@@ -704,14 +723,14 @@ test('ordinary pages bind the entire child roster before history, with one mater
       return { items: rows, billing: { chargedUnits: 1 }, dataMode: 'NEAR_30_DAYS' };
     },
   });
-  await assert.rejects(run(order(history(peer)), connect), /锁定/);
+  await assert.rejects(run(input(history(peer)), connect), /锁定/);
   const kit = { comparables: [{ asin: peer, tier: 'different', reason: '80 L alternate fastener' },
     { asin: missing, tier: 'direct', reason: 'same 80 L kit' },
     { asin: small, tier: 'excluded', reason: 'smaller size' }], packaging: [], reason: 'same use' };
-  const [first] = await run(input(page('tray')), connect);
+  const [first] = await run(input(ordinary('tray')), connect);
   answer({ ...kit, comparables: kit.comparables.filter((r) => r.asin !== missing) });
   assert.equal(state().prices.temporary, true);
-  const [own, extraPage] = await run(input(history(asin), page('tray large')), connect);
+  const [own, extraPage] = await run(input(history(asin), ordinary('tray large')), connect);
   assert.deepEqual([extraPage.status, own.status], ['reuse', 'not_sent']);
   assert.equal(calls, 2);
   const roster = comparisonTask(store.db, state());
@@ -731,18 +750,18 @@ test('ordinary pages bind the entire child roster before history, with one mater
   const gap = { provider: 'sif', tool: 'ops_get_asin_sales_list', gap: { reason: 'could provide the first direct comparison' },
     params: { country: 'US', dimension: 'asin', asins: [missing], timePieceType: 'latelyDay', timePieceValue: '30',
       pageNum: 1, pageSize: 100 } };
-  await assert.rejects(run({ ...order(gap), items: [...order(gap).items, ...order(history(peer)).items] }, connect), /依次核实/);
+  await assert.rejects(run(input(gap, history(peer)), connect), /依次核实/);
   assert.equal(calls, 2);
   for (const request of [{ ...gap, gap: {} }, { ...gap, params: { ...gap.params, asins: [peer] } },
     { ...gap, params: { ...gap.params, pageNum: 2 } }])
-    await assert.rejects(run(order(request), connect), /补一次/);
+    await assert.rejects(run(input(request), connect), /补一次/);
   saveReceipt(store.db, day, 'query_quota', {}, { remainingTotal: 5, costThisCall: 0 }, { provider: 'sif' });
-  const [extra] = await run(order(gap), connect);
+  const [extra] = await run(input(gap), connect);
   assert.equal(extra.status, 'reuse');
   assert.equal(state().prices.peers[0].asin, missing);
   assert.equal(state().prices.peers[0].demand.display, '200+');
-  await assert.rejects(run(order(gap), connect), /补一次/);
-  await assert.rejects(run(order(history(peer)), connect), /锁定/);
+  await assert.rejects(run(input(gap), connect), /补一次/);
+  await assert.rejects(run(input(history(peer)), connect), /锁定/);
   assert.equal(calls, 3);
   assert.equal(pending(store.db).sif.net, 4);
 });
@@ -751,10 +770,8 @@ test('a cached target history waits for the extra page and only prices a still a
   for (const mature of [true, false]) {
     const { store, db, asin, act, task, input, run, history, availableDate } = await groupFixture(t);
     const card = () => get(db, task(asin).id, store.db);
-    const page = (keyword) => ({ provider: 'sellersprite', tool: 'asin_list', params: {
-      keyword, marketplace: 'US', orderField: 'total_units', desc: true, page: { cursor: 0, size: 100 } } });
     const row = { title: 'tray', fulfillment: 'FBA', availableDate, amzUnit: 50, amzUnitDate: day };
-    const first = saveReceipt(store.db, day, 'asin_list', page('tray').params,
+    const first = saveReceipt(store.db, day, 'asin_list', ordinary('tray').params,
       { items: [{ ...row, asin, parent: 'P000000001' }] });
     const answer = (pages, comparables) => act('answer', { asin, answer: { id: task(asin).id,
       question: task(asin).question, pages, comparables, packaging: [], reason: 'same kit' } });
@@ -764,7 +781,20 @@ test('a cached target history waits for the extra page and only prices a still a
       asin, ts: [availableDate, day].map((d) => Date.parse(d) / 1000), series: { buybox: [35, 35] },
     });
     const peer = 'B900000001';
-    const [price, extra] = await run(input(history(asin), page('drink tray')), async () => ({
+    for (const error of [{ includeFields: 'title' }, { desc: 'true' }, { page: { cursor: 'abc', size: 100 } }]) {
+      const malformed = ordinary('typo');
+      Object.assign(malformed.params, error);
+      const blocked = await run(input(history(asin), malformed), assert.fail);
+      assert.ok(blocked.every(r => r.status === 'not_sent' && !r.id));
+    }
+    // Some field mismatches are known only after the installed schema arrives.
+    const schema = await run(input(history(asin), ordinary('drink tray')), async () => ({
+      supports: () => true, close() {}, callTool: assert.fail,
+      validate() { throw Object.assign(Error('field'), { code: 'INVALID_READ_FIELDS' }); },
+    }));
+    assert.ok(schema.every(r => r.status === 'not_sent' && !r.id));
+    assert.equal(card().step, 'pricing');
+    const [price, extra] = await run(input(history(asin), ordinary('drink tray')), async () => ({
       supports: () => true, close() {}, validate() {},
       callTool: () => ({ items: [{ ...row, asin: peer, parent: 'P900000001',
         availableDate: mature ? '2026-09-17' : availableDate }], billing: { chargedUnits: 1 } }),
@@ -782,8 +812,6 @@ test('a cached target history waits for the extra page and only prices a still a
 
 test('the first peer history locks the draw across later pages and a correction cannot refund five reads', async (t) => {
   const { store, db, asin, act, task, input, run, history, demand } = await groupFixture(t, 7);
-  const page = (keyword) => ({ provider: 'sellersprite', tool: 'asin_list', params: {
-    keyword, orderField: 'total_units', desc: true, page: { cursor: 0, size: 100 }, marketplace: 'US' } });
   const base = { title: 'tray', availableDate: '2026-09-26', fulfillment: 'FBA', amzUnit: 50, amzUnitDate: day };
   const rows = (i, price) => Array.from({ length: 5 }, (_, j) => ({
     ...base, asin: 'B9000000' + i + j, parent: 'P9000000' + i + j, price,
@@ -806,17 +834,16 @@ test('the first peer history locks the draw across later pages and a correction 
   const answer = (fields) => act('answer', { asin, answer: { id: task(asin).id, question: task(asin).question,
     packaging: [], reason: 'tray size and lining', ...fields } });
   const prices = () => get(db, task(asin).id, store.db).prices;
-  const request = (...items) => run({ ...input(), items: items.map((request) =>
-    ({ asin, cardQuestion: task(asin).question, request })) }, connect);
+  const request = (...items) => run(input(...items), connect);
   const initial = { parents: first.map((r) => r.parent), tier: 'different', reason: 'includes liner' };
   const direct = { parents: [...later, gap].map((r) => r.parent), tier: 'direct', reason: 'plain tray' };
   const status = (results) => results.map((r) => r.status);
-  assert.deepEqual(status(await request(history(asin), page('tray'), demand)), ['not_sent', 'reuse', 'not_sent']);
+  assert.deepEqual(status(await request(history(asin), ordinary('tray'), demand)), ['not_sent', 'reuse', 'not_sent']);
   answer({ comparables: [initial] });
   assert.equal(prices().target, null);
   const draw = prices().peers.map((p) => p.asin);
   assert.deepEqual(status(await request(history(asin), history(draw[0]))), ['not_sent', 'reuse']);
-  await run(input(page('drink tray')), connect);
+  await run(input(ordinary('drink tray')), connect);
   answer({ comparables: [initial, direct] });
   assert.deepEqual(prices().peers.map((p) => p.asin), draw);
   assert.partialDeepStrictEqual(prices().observed, { count: 11, passing: 5, below: 5, missing: 1 });
@@ -845,9 +872,7 @@ test('CLI groups 199 children under 30 parent references and still requires the 
     sku: { size: i ? '80 L' : '60 L', color: 'shade ' + Math.floor(i / 30) },
   }));
   const terms = ['travel tray', 'carry tray'];
-  const request = (keyword) => ({ provider: 'sellersprite', tool: 'asin_list', params: {
-    keyword, orderField: 'total_units', desc: true, page: { cursor: 0, size: 100 }, marketplace: 'US' } });
-  await run(input(...terms.map(request)), async () => ({
+  await run(input(...terms.map(word => ordinary(word))), async () => ({
     supports: () => true, close() {}, validate() {},
     async callTool(tool, params, { beforeSend }) {
       beforeSend();
@@ -1043,19 +1068,20 @@ test('an owner pause stops queued work and preserves the response already on the
 });
 
 test('a group stops on exhausted quota, uncertain charges or required SP-API failures', async (t) => {
-  for (const fault of ['quota', 'unknown', 'connect', 'unsupported']) {
+  for (const fault of ['quota', 'unknown', 'connect', 'unsupported', 'schema']) {
     const { store, asin, status, input, run, history, detail, catalog } = await groupFixture(t, 1, 2, 'D');
     const sent = [];
     const connect = async (_, [provider]) => {
       if (fault === 'connect') throw Error('no connection');
-      return { supports: () => fault !== 'unsupported', validate() {}, close() {},
+      return { supports: () => fault !== 'unsupported', close() {},
+        validate() { if (fault === 'schema') throw Object.assign(Error('service'), { code: 'UNSUPPORTED_READ_SCHEMA' }); },
         callTool(tool, params, { beforeSend }) {
           beforeSend();
           sent.push(tool);
           return fault === 'unknown' ? { billing_status: 'unknown_not_exposed' } : { billing: { chargedUnits: 1 } };
         } };
     };
-    const api = ['connect', 'unsupported'].includes(fault);
+    const api = ['connect', 'unsupported', 'schema'].includes(fault);
     const rows = await run(input(...(api ? [catalog, catalog] : [history(asin), detail])), connect);
     assert.equal(status().action, 'paused', fault);
     assert.equal(rows[0].status, api ? 'not_sent' : fault === 'quota' ? 'reuse' : 'held');
@@ -1168,47 +1194,71 @@ test('a verified historical tool error can end after expiry even without a saved
   assert.equal(status().report.registered, false);
 });
 
-test('wrong SP-API identities and embedded fee errors stop new groups and cannot be reused from history', async (t) => {
+test('SP-API failures and identity conflicts stop the group and lock the original, including completed history', async (t) => {
   const child = 'B000000001', other = 'B000000002';
-  const empty = { restrictions: [] };
+  const empty = { restrictions: [] }, error = block(failureText);
   const feeError = { FeesEstimateResult: { Status: 'ClientError', Error: { Code: 'InvalidInput' } } };
   const url = 'https://example.test/restrictions?asin=' + other;
-  for (const [kind, payload, expected] of [
-    ['echo', response(empty, { asin: other }), 'held'],
-    ['URL and echo', response(empty, { asin: other }, url), 'held'],
-    ['body', response({ ...empty, asin: other }), 'held'],
-    ['condition', response(empty, { asin: child, conditionType: 'used_like_new' }), 'held'],
-    ['seller', response(empty, { asin: child, sellerId: 'other-store' }), 'held'],
-    ['site', response(empty, { asin: child, marketplaceIds: ['OTHER'] }), 'held'],
-    ['catalog', { asin: other, attributes: {} }, 'held'],
+  const identities = [
+    ['echo', response(empty, { asin: other })],
+    ['URL and echo', response(empty, { asin: other }, url)],
+    ['body', response({ ...empty, asin: other })],
+    ['condition', response(empty, { asin: child, conditionType: 'used_like_new' })],
+    ['seller', response(empty, { asin: child, sellerId: 'other-store' })],
+    ['site', response(empty, { asin: child, marketplaceIds: ['OTHER'] })],
+    ['catalog', { asin: other, attributes: {} }],
     ['fees', response({ payload: feeError }), 'failed'],
+  ];
+  for (const example of [
+    ...identities, ['new', error, 'failed'], ['historical', error, 'failed'],
+    ['meter', { ...error, billing: { chargedUnits: 1 } }], ['lost'],
+    ['damaged', block('unknown response')], ['catalogText', block('unknown response')],
+    ['missing', response({ asin: child })], ['uncertain', { ...response(empty), billing_status: 'unknown_not_exposed' }],
   ]) {
-    const { store, asin, status, run, input, catalog } = await groupFixture(t);
+    const [kind, payload, expected = 'held'] = example;
+    const { store, db, asin, status, task, run, input, catalog, demand } = await groupFixture(t);
     assert.equal(asin, child);
-    const request = kind === 'catalog' ? catalog : accessRead(asin);
+    const card = task(asin).id;
+    const request = kind.startsWith('catalog') ? catalog : accessRead(asin);
     if (kind === 'seller') request.params.parameters.sellerId = 'test-store';
     if (kind === 'fees') request.params = { region: 'NA', method: 'POST',
       endpoint: 'productFees_getMyFeesEstimateForASIN', parameters: { asin } };
     const { tool, provider } = request;
+    if (kind === 'historical') saveReceipt(store.db, day, tool, request.params, payload, { provider });
     let sends = 0;
     const rows = await run(input(request, request), async () => ({
       supports: () => true, validate() {}, close() {},
-      callTool() { sends++; return payload; },
+      callTool(_tool, _params, { beforeSend }) {
+        beforeSend();
+        sends++;
+        if (kind === 'lost') throw Error('lost RPC response');
+        return payload;
+      },
     }));
-    const { id } = rows[0];
-    assert.deepEqual(rows.map((r) => r.status), [expected, 'not_sent'], kind);
-    assert.equal(sends, 1);
-    assert.equal(status().failure.id, id);
-    const saved = store.db.prepare('SELECT status, normalized_params_json params FROM api_request_ledger WHERE rowid=?').get(id);
-    assert.equal(saved.status, expected === 'failed' ? 'failed' : 'unknown_needs_reconciliation');
-    const params = JSON.parse(saved.params);
-    const history = await setup(t);
-    const old = saveReceipt(history.db, day, tool, params, payload, { provider });
-    for (const [db, ref] of [[store.db, id], [history.db, old]]) {
-      assert.equal(spReadStatus(db, ref), expected, kind);
-      assert.throws(() => receipt(db, ref, tool, provider));
-      assert.deepEqual(lookup(db, { day, tool, provider, params }), { status: 'held', id: ref });
+    const { id } = rows[0], state = status();
+    assert.deepEqual(rows.map(r => r.status), [expected, 'not_sent'], kind);
+    assert.equal(sends, kind === 'historical' ? 0 : 1);
+    assert.deepEqual([state.action, state.pauseRecorded, state.failure.id, state.report.registered],
+      ['paused', true, id, false], kind);
+    assert.equal(state.pendingRequests.length, expected === 'failed' ? 0 : 1, kind);
+    if (request.params.endpoint === 'listingsRestrictions_getListingsRestrictions')
+      assert.equal(get(db, card, store.db).access.status, expected, kind);
+    const row = store.db.prepare('SELECT * FROM api_request_ledger WHERE rowid=?').get(id);
+    if (kind !== 'historical') assert.equal(row.status, expected === 'failed' ? 'failed' : 'unknown_needs_reconciliation');
+    if (kind === 'new') assert.deepEqual([row.repeat_submission_allowed, row.billing_status, row.payload_sha256],
+      [0, 'known', digest(payload)]);
+    const params = JSON.parse(row.normalized_params_json);
+    const check = (ledger, ref) => {
+      assert.equal(spReadStatus(ledger, ref), expected, kind);
+      assert.throws(() => receipt(ledger, ref, tool, provider));
+      assert.deepEqual(lookup(ledger, { day, tool, provider, params }), { status: 'held', id: ref });
+    };
+    check(store.db, id);
+    if (identities.includes(example)) {
+      const prior = await setup(t);
+      check(prior.db, saveReceipt(prior.db, day, tool, params, payload, { provider }));
     }
+    await assert.rejects(run({ op: 'reads', question: state.question, items: [demand] }), /批次/);
   }
 });
 
@@ -1224,53 +1274,6 @@ test('a valid new result is reusable whether empty or restricted', async (t) => 
     assert.equal(spReadStatus(store.db, row.id), 'completed');
     assert.deepEqual(lookup(store.db, { day, ...request }), { status: 'reuse', id: row.id });
     assert.equal(status().failure, undefined);
-  }
-});
-
-test('new and historical SP-API failures stop the group without releasing uncertain billing', async (t) => {
-  for (const kind of ['new', 'historical', 'meter', 'lost', 'damaged', 'missing', 'uncertain', 'catalogText']) {
-    const { db, store, asin, task, status, run, input, demand, catalog } = await groupFixture(t);
-    const card = task(asin).id;
-    const request = kind === 'catalogText' ? catalog : accessRead(asin);
-    const { provider, tool, params } = request;
-    const payload = block(failureText);
-    if (kind === 'historical') saveReceipt(store.db, day, tool, params, payload, { provider });
-    let sends = 0;
-    const rows = await run(input(request, request), async () => ({
-      supports: () => true, validate() {}, close() {},
-      callTool(_tool, _params, { beforeSend }) {
-        beforeSend();
-        sends++;
-        if (kind === 'lost') throw Error('lost RPC response');
-        if (kind === 'meter') return { ...payload, billing: { chargedUnits: 1 } };
-        if (kind === 'damaged' || kind === 'catalogText') return block('unknown response');
-        if (kind === 'missing') return response({ asin });
-        if (kind === 'uncertain') return { ...response({ restrictions: [] }), billing_status: 'unknown_not_exposed' };
-        return payload;
-      },
-    }));
-    assert.equal(sends, kind === 'historical' ? 0 : 1);
-    const { id } = rows[0];
-    const known = ['new', 'historical'].includes(kind);
-    assert.deepEqual(rows.map((r) => r.status), [known ? 'failed' : 'held', 'not_sent'], kind);
-    const state = status();
-    assert.equal(state.action, 'paused');
-    assert.equal(state.pauseRecorded, true);
-    assert.equal(state.pendingRequests.length, known ? 0 : 1);
-    assert.equal(state.failure.id, id);
-    if (request !== catalog) assert.equal(get(db, card, store.db).access.status, rows[0].status, kind);
-    assert.equal(state.report.registered, false);
-    const original = store.db.prepare('SELECT * FROM api_request_ledger WHERE rowid=?').get(id);
-    if (kind === 'new') {
-      assert.equal(original.status, 'failed');
-      assert.equal(original.repeat_submission_allowed, 0);
-      assert.equal(original.billing_status, 'known');
-      assert.equal(original.payload_sha256, digest(payload));
-    }
-    if (!known) assert.equal(original.status, 'unknown_needs_reconciliation', kind);
-    assert.deepEqual(lookup(store.db, { day, provider, tool, params: JSON.parse(original.normalized_params_json) }),
-      { status: 'held', id });
-    await assert.rejects(run({ op: 'reads', question: state.question, items: [demand] }), /批次/);
   }
 });
 
@@ -1395,20 +1398,17 @@ test('a service stop permits only original settlement before an explicit unregis
 
 test('a nested meter cannot hide a charge. A new ambiguous bill persists a batch stop', async (t) => {
   const charged = { billing: { chargedUnits: 0 }, structuredContent: { _billing: { chargedUnits: 1 } } };
-  assert.equal(inspectMcpReceiptBilling(charged).ss_mcp, 1);
-  const store = await setup(t, 3);
-  using db = progress(':memory:');
+  const bill = inspectMcpReceiptBilling(charged);
+  assert.deepEqual([bill.ss_mcp, bill.uncertain], [1, true]);
   const id = 'billing';
-  const grant = { ...permit, batch: id };
-  openBatch(db, { id, asOf: day, target: 1, slots: 1, started: Date.now(), deadline: grant.deadline });
-  const status = () => batchStatus(db, store.db, id);
+  const { db, store, grant, status } = await sampleBatch(t, id, 3, 1, 1);
   let calls = 0;
   const client = {
     supports: () => true,
     validate: () => {},
     callTool: async () => {
       calls++;
-      return { ...charged, billing_status: 'unknown_not_exposed' };
+      return charged;
     },
   };
   const read = () => readBatch(db, store, client, id, { question: status().question, route: 1 }, grant);
@@ -1506,10 +1506,7 @@ test('跨日仅在选中后刷新同一子体，先登记后取数，旧版、�
   assert.equal(states[1].quotes, undefined);
   assert.equal(states[1].review, undefined);
   assert.equal(sent, 1);
-  const request = { provider: 'sp_api', tool: 'sp_api_read_only', params: {
-    region: 'NA', endpoint: 'listingsRestrictions_getListingsRestrictions',
-    parameters: { asin, marketplaceIds: ['ATVPDKIKX0DER'], conditionType: 'new_new' },
-  } };
+  const request = accessRead(asin);
   client.callTool = () => ({ asin, restrictions: [{ reasons: [{ message: 'This product type is prohibited.' }] }] });
   const resultAccess = await read({ ...now.tasks[0], request });
   assert.equal(resultAccess.access, 'prohibited');

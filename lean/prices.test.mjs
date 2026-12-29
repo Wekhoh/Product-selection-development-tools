@@ -358,21 +358,15 @@ test('request failure, valid empty, filtered discovery, tampering, missing field
   assert.equal(field({}, 'a', false).status, 'not_requested');
 });
 
+const bowl = { ...purpose, text: 'with lid', description: 'bowl + lid', components: [{ id: 'bowl', perSet: 1 }] };
+
 test('answer binds version, literal and same originals, duplicate returns present state', () => {
   const peer = listing('B900000004');
   const extra = { ...listing('B900000005'), title: 'Replacement lid only', bestSellingVariant: false };
   using main = ledger([peer, extra]);
   using db = progress(':memory:');
   const first = current(begin(db, main, { asin: target.asin, pages: [1] }));
-  const spec = {
-    ...purpose,
-    id: first.id,
-    question: first.question,
-    description: 'bowl + lid',
-    components: [{ id: 'bowl', perSet: 1 }],
-    text: 'with lid',
-    reason: 'matched',
-  };
+  const spec = { ...bowl, id: first.id, question: first.question, reason: 'matched' };
   assert.throws(() => submit(db, main, { ...spec, text: 'three bowls' }));
   const next = current(submit(db, main, spec));
   assert.throws(() => submit(db, main, { ...spec, description: 'new' }));
@@ -407,7 +401,7 @@ test('adopting an existing history preserves its slot even across an explicit pr
   const answer = (fields) => card = submit(db, main, {
     id: card.id, question: current(card).question, packaging: [], reason: 'verify lid', ...fields,
   });
-  answer({ ...purpose, text: 'with lid', description: 'bowl + lid', components: [{ id: 'bowl', perSet: 1 }] });
+  answer(bowl);
   const first = { asin: peer.asin, tier: 'different', reason: 'similar size' };
   const direct = { asins: others.map((p) => p.asin), tier: 'direct', reason: 'matching sizes' };
   answer({ comparables: [first], records: { [peer.asin]: low } });
@@ -431,17 +425,7 @@ test('a clearance target cannot be used for the sale price, whether marked on th
         .run(JSON.stringify(body), digest(body));
     }
     const { id, question } = current(begin(db, main, { asin: target.asin, pages: [1], origin: 5 }));
-    const priced = current(
-      submit(db, main, {
-        ...purpose,
-        id,
-        question,
-        description: 'bowl',
-        components: [{ id: 'bowl', perSet: 1 }],
-        text: 'bowl',
-        reason: 'one',
-      })
-    );
+    const priced = current(submit(db, main, { ...bowl, id, question, text: 'bowl', description: 'bowl', reason: 'one' }));
     const next = submit(db, main, {
       id,
       question: priced.question,
@@ -461,15 +445,7 @@ test('a discovery target can be absent from the ordinary page, a new kit cannot 
   using db = progress(':memory:');
   const start = { asin: target.asin, origin: 5 };
   const card = current(begin(db, main, start));
-  const bind = {
-    ...purpose,
-    id: card.id,
-    question: card.question,
-    description: 'bowl + lid',
-    components: [{ id: 'bowl', perSet: 1 }],
-    text: 'with lid',
-    reason: 'one',
-  };
+  const bind = { ...bowl, id: card.id, question: card.question, reason: 'one' };
   const price = current(submit(db, main, bind));
   const data = {
     id: card.id,
@@ -492,18 +468,26 @@ test('a discovery target can be absent from the ordinary page, a new kit cannot 
   assert.equal(get(db, card.id).prices.options[0].saleUsd, 45);
 });
 
+function listedBowl(db, main, reasons) {
+  const { asin } = target;
+  const restrictions = saveReceipt(main, asOf, 'sp_api_read_only',
+    { endpoint: 'listingsRestrictions_getListingsRestrictions', parameters: { asin, conditionType: 'new_new' } },
+    { restrictions: [{ reasons }] }, { provider: 'sp_api' });
+  const { id, question } = current(begin(db, main, { asin, origin: 5 }));
+  const card = submit(db, main, { ...purpose, id, question, text: 'Large bowl', description: target.title,
+    reason: 'matching lid', components: [{ id: 'kit', perSet: 1 }], terms: { restrictions } });
+  return { card, restrictions };
+}
+
 test('an existing listing gate needs a scoped own-label judgment, which is lost when the kit changes', () => {
   using main = ledger();
   using db = progress(':memory:');
   const { asin } = target;
-  const restrictions = saveReceipt(main, asOf, 'sp_api_read_only',
-    { endpoint: 'listingsRestrictions_getListingsRestrictions', parameters: { asin, conditionType: 'new_new' } },
-    { restrictions: [{ reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'This product has other listing limitations.' },
-      { message: 'You need approval to list in this brand.' }] }] }, { provider: 'sp_api' });
-  let card = begin(db, main, { asin, origin: 5 });
+  let { card, restrictions } = listedBowl(db, main, [
+    { reasonCode: 'NOT_ELIGIBLE', message: 'This product has other listing limitations.' },
+    { message: 'You need approval to list in this brand.' },
+  ]);
   const answer = (data) => card = submit(db, main, { id: card.id, question: current(card).question, ...data });
-  answer({ ...purpose, text: 'Large bowl', description: target.title, reason: 'matching lid',
-    components: [{ id: 'kit', perSet: 1 }], terms: { restrictions } });
   assert.equal(accessReady(card), false);
   const listing = { id: restrictions, status: 'own_label', reason: 'gate covers this ASIN and its brand, new unbranded mold' };
   assert.throws(() => answer({ listing: { ...listing, id: restrictions + 1 } }), /原件/);
@@ -524,13 +508,8 @@ test('a confirmed product prohibition ends immediately, brand approval permits e
     using db = progress(':memory:');
     const { asin } = target;
     const message = ban ? 'This product type is prohibited.' : 'Brand approval required.';
-    const restrictions = saveReceipt(main, asOf, 'sp_api_read_only',
-      { endpoint: 'listingsRestrictions_getListingsRestrictions', parameters: { asin, conditionType: 'new_new' } },
-      { restrictions: [{ reasons: [{ message }] }] }, { provider: 'sp_api' });
-    let card = begin(db, main, { asin, origin: 5 });
+    let { card, restrictions } = listedBowl(db, main, [{ message }]);
     const reply = (data) => card = submit(db, main, { id: card.id, question: current(card).question, ...data });
-    reply({ ...purpose, text: 'Large bowl', description: target.title, reason: 'matching lid', components: [{ id: 'kit', perSet: 1 }],
-      terms: { restrictions } });
     if (ban) {
       assert.deepEqual([card.step, card.outcome, card.prices], ['closed', 'prohibited', undefined]);
       continue;

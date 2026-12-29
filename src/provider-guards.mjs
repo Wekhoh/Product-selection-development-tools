@@ -29,13 +29,19 @@ export function freeBalanceRead({ provider, tool_name, tool_version = 'v1', para
   );
 }
 
-const asin = /^[A-Z0-9]{10}$/i;
+const validAsin = value => typeof value === 'string' && /^[A-Z0-9]{10}$/i.test(value.trim());
 const categoryPath = /^\d+(?::\d+)+$/;
 const deepTools = ['category_stats_list', 'category_report_detail', 'category_demand_report'];
 
 function sellerRead(tool, p, add) {
   if (tool === 'quota_remaining' && Object.keys(p).length) add('余额查询参数不符');
   if (tool === 'asin_list') {
+    if (p.categoryId != null && typeof p.categoryId !== 'string') return add('类目路径须为文本');
+    if (p.keyword != null && !nonemptyStr(p.keyword)) add('需要有效产品词');
+    if (p.page != null && (!isPlainObject(p.page) || !Number.isSafeInteger(p.page.size) || p.page.size < 1))
+      add('商品分页须给出有效条数');
+    const fields = p.includeFields ?? p.includefields;
+    if (fields != null && (!Array.isArray(fields) || !fields.every(nonemptyStr))) add('字段须为文本列表');
     const id = p.categoryId?.trim();
     if (
       (id?.includes(':') || p.categoryIdExact) &&
@@ -47,7 +53,11 @@ function sellerRead(tool, p, add) {
   if (deepTools.includes(tool) || (tool === 'category_search' && p.categoryId != null)) {
     if (!nonemptyStr(p.categoryId) || !categoryPath.test(p.categoryId.trim())) add('需要完整子类目路径');
   }
-  if (tool === 'asin_review_list' && !asin.test(p.asin)) add('评论查询缺少 ASIN');
+  if (tool === 'asin_review_list' && p.size != null && (!Number.isSafeInteger(p.size) || p.size < 1))
+    add('评论条数须为正整数');
+  if (['asin_review_list', 'keepa_trend'].includes(tool) && !validAsin(p.asin)) add('缺少有效 ASIN');
+  if (tool === 'asin_detail' && (!Array.isArray(p.asins) || !p.asins.length || !p.asins.every(validAsin)))
+    add('缺少有效 ASIN 列表');
   if (
     tool === 'external_call' &&
     (!['social_reddit_search', 'live_category_bestsellers', 'live_category_newreleases'].includes(p.id) ||
@@ -62,7 +72,7 @@ function sifRead(tool, p, add) {
     if (p.timePieceType !== 'latelyDay' || p.timePieceValue !== '30') add('SIF 需要明确最近 30 天');
     if (typeof p.isListingSearch !== 'boolean' || (p.listingSearch != null && p.listingSearch !== p.isListingSearch))
       add('需要明确父子体查询范围');
-    if (p.asin != null && !asin.test(p.asin)) add('ASIN 无效');
+    if (p.asin != null && !validAsin(p.asin)) add('ASIN 无效');
   }
   if (tool === 'market_get_asin_keyword_signals' && (p.time_type !== 'lately' || String(p.time_value) !== '30'))
     add('关键词信号需要明确最近 30 天');
@@ -104,6 +114,14 @@ function spRead(tool, params, add) {
     add('仅允许已登记的目录、费用或限制核对');
     return;
   }
+  if (Object.hasOwn(params, 'marketplace')) add('SP-API 请用 parameters 中的站点参数');
+  const p = params.parameters;
+  if (params.endpoint !== 'productFees_getMyFeesEstimates' && !isPlainObject(p)) add('缺少 parameters');
+  else if (['catalogItems_getCatalogItem', 'listingsRestrictions_getListingsRestrictions',
+    'productFees_getMyFeesEstimateForASIN'].includes(params.endpoint) && !validAsin(p.asin ?? p.Asin))
+    add('缺少有效 ASIN');
+  if (p?.includedData != null && (!Array.isArray(p.includedData) || !p.includedData.every(nonemptyStr)))
+    add('includedData 须为文本列表');
   const [method, version] = operation;
   if ([params.method, params.httpMethod].some((value) => value != null && String(value).toUpperCase() !== method))
     add('SP-API 方法与端点不符');
@@ -134,7 +152,8 @@ export function spApiObservationSpec(spec) {
 export function validateProviderCall(provider, tool, params, { throwOnError = false } = {}) {
   const issues = [];
   const add = (message) => issues.push(message);
-  if (!isPlainObject(params) || (params.country ?? 'US') !== 'US' || (params.marketplace ?? 'US') !== 'US')
+  if (!nonemptyStr(tool) || (tool === 'sp_api_read_only' && provider !== 'sp_api')) add('工具或来源不符');
+  else if (!isPlainObject(params) || (params.country ?? 'US') !== 'US' || (params.marketplace ?? 'US') !== 'US')
     add('仅支持美站参数');
   else if (provider === 'sp_api') spRead(tool, params, add);
   else if (provider === 'sellersprite') sellerRead(tool, params, add);

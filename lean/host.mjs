@@ -37,10 +37,10 @@ async function runStep(grant, action) {
     throw Error('独审授权仅限本款事实及同版对照');
   if (grant.closeStopped && !['status', 'report', 'closeStopped'].includes(input.op))
     throw Error('中止授权仅可核对并中止原批');
-  if (grant.recoverDiscovery && !['status', 'report', 'recoverDiscovery'].includes(input.op))
-    throw Error('发现恢复授权仅可核对并接回原请求');
-  if (grant.recoverTrend && !['status', 'report', 'recoverTrend'].includes(input.op))
-    throw Error('趋势恢复授权仅可核对并恢复原批');
+  if (grant.recoverTrend || grant.recoverDiscovery || grant.catalogCorrection)
+    throw Error('旧恢复许可已停用');
+  if (grant.recoverRead && !['status', 'report', 'recoverRead'].includes(input.op))
+    throw Error('恢复授权仅可核对并接回原请求');
   const { batch: id, day: asOf, target, slots, deadline, rules } = grant;
   if (Object.hasOwn(grant, 'feedback') || input.op === 'feedback') {
     if (!grant.feedback || input.op !== 'feedback' || Object.keys(input).length !== 1)
@@ -79,9 +79,6 @@ async function runStep(grant, action) {
   if (input.op === 'status' || input.op === 'report' || plan.action === 'registered') return plan;
   if (input.op === 'inspect') return sanitizeWorkflowEvidence(inspectPage(db, store.db, id, input), 'page');
   if (!matchesQuestion(plan, input)) throw Error('请按最新批次问题接续');
-  if (input.op === 'read' && input.request?.provider === 'sp_api' &&
-      Object.hasOwn(input.request.params ?? {}, 'marketplace'))
-    throw Error('marketplace 属于账本字段，SP-API 请用 parameters 中的站点参数，未派发');
   if (input.op === 'recover1688') {
     const saved = JSON.parse(db.prepare('SELECT state FROM rehearsals WHERE id=?').get(id).state);
     authorize(db, store.db, saved, grant);
@@ -113,7 +110,7 @@ async function runStep(grant, action) {
       if (balances) return await refreshBalances(store, open, dispatchGrant(db, store.db, grant));
       return await readBatch(db, store, open, id, input, grant);
     } catch (error) {
-      if (balances || connecting || input.request?.provider === 'sp_api') stop('连接、可用额度或必要 SP-API 待核实');
+      if (balances || connecting) stop('连接或可用额度待核实');
       throw error;
     } finally {
       await client?.close();

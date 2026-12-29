@@ -4,11 +4,11 @@ import { spApiObservationSpec, validateProviderCall } from '../src/provider-guar
 import { executeIdempotentTask, workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { DEFAULT_DECISIONS_MODEL } from '../src/openai/decision-answers.mjs';
 import { hasCurrentSchema, BUDGET_SCHEMA, SELECTION_SCHEMA } from '../src/sqlite-connection.mjs';
-import { digest, ledgerFile, quotaBody, receipt, ordinaryQuery, ordinaryPage, newcomerQuery, readStatus, spReadStatus } from './receipts.mjs';
+import { digest, ledgerFile, quotaBody, receipt, ordinaryFields, ordinaryQuery, ordinaryPage, newcomerQuery, readStatus, spReadStatus } from './receipts.mjs';
 import { lookup, pending } from './locks.mjs';
-import { connectLocalMcp } from './local-mcp.mjs';
+import { connectLocalMcp, supportsRead } from './local-mcp.mjs';
 import { readDecision } from './luna.mjs';
-import { batchStatus as batch, dispatchGrant, inspectPage, matchesQuestion } from './batch.mjs';
+import { batchStatus as batch, dispatchGrant, inspectPage, matchesQuestion, spUnavailable } from './batch.mjs';
 import { listingFields, refreshTarget } from './domestic-us.mjs';
 import { accessReady, current, get, batchResearch } from './progress.mjs';
 import { checkThirdTerm, needsAllNewCheck, unattachedPages } from './comparison.mjs';
@@ -39,7 +39,6 @@ const research = new Set([
   'market_get_asin_keyword_signals',
   'ops_get_listing_traffic_overview',
 ]);
-const external = new Set(['social_reddit_search', 'live_category_bestsellers', 'live_category_newreleases']);
 
 // Only a future authorized host can supply an open shared store and the
 // dispatch check. The replay CLI deliberately has neither a grant nor a sender.
@@ -142,14 +141,17 @@ function restrictionRead(request, card) {
     params.parameters?.asin === card?.asin && params.parameters?.conditionType === 'new_new';
 }
 
+function readIssue(request, card) {
+  const { provider, tool, params } = request ?? {};
+  if (!supportsRead(provider, tool)) return '只读方法与来源不符';
+  const issue = validateProviderCall(provider, tool, params).issues[0];
+  if (issue) return issue;
+  if (tool === 'asin_list' && (card?.step === 'pricing' || card?.pendingComparison) && !ordinaryFields(params))
+    return '核对普通页的产品词、销量降序和首页参数';
+}
+
 function requiredStage(request, card, ledger) {
   const { tool, provider, params } = request;
-  if (provider === 'sp_api' && tool !== 'sp_api_read_only') throw Error('仅限只读 SP-API');
-  if (
-    tool === 'external_call' &&
-    (!external.has(params.id) || Object.keys(params).some((k) => !['id', 'arguments'].includes(k)))
-  )
-    throw Error('外部方法不符');
   if (!card && request.route >= 1 && request.route <= 5 && discovery.has(tool)) return 'discovery';
   if (card?.step === 'refresh' && digest(request) === digest(refreshTarget(card.asin))) return 'refresh';
   if (card && ['spec', 'pricing', 'sourcing'].includes(card.step) && restrictionRead(request, card)) {
@@ -291,9 +293,14 @@ function pricePrerequisite(ledger, { tool, params }, card) {
 // Reuse the original transport, validator and metering transaction. A thrown
 // or unmetered response is never treated as an empty page or retried here.
 export async function readForStep(store, client, request, grant, card) {
+  const reason = readIssue(request, card);
+  if (reason) return { status: 'not_sent', reason };
+  return executeRead(store, client, request, grant, card, requiredStage(request, card, store.db));
+}
+
+async function executeRead(store, client, request, grant, card, stage) {
   const { db } = store;
   const { provider, tool, params } = request;
-  const stage = requiredStage(request, card, db);
   const day = card?.asOf ?? request.asOf ?? grant?.day;
   if (day !== grant?.day || (card && card.frozen)) throw Error('当前版本或查询日期不符');
   assertOpen(db, grant);
@@ -347,10 +354,18 @@ export async function readForStep(store, client, request, grant, card) {
   if (wait) return { status: 'not_sent', reason: wait };
   // A single card's connection and the transport must observe the same
   // permission, including the receipt this read is about to reserve.
-  if (typeof client === 'function') client = await client(grant, provider);
-  if (!client.supports(provider, tool))
-    throw Object.assign(Error('当前连接不支持此方法'), { code: 'UNSUPPORTED_READ_SCHEMA' });
-  client.validate(spec);
+  let available = false;
+  try {
+    if (typeof client === 'function') client = await client(grant, provider);
+    available = client.supports(provider, tool);
+    if (!available) throw Object.assign(Error('当前连接不支持此方法'), { code: 'UNSUPPORTED_READ_SCHEMA' });
+    client.validate(spec);
+  } catch (error) {
+    if (card && error.code === 'INVALID_READ_FIELDS')
+      return { status: 'not_sent', reason: '本次参数与已连接的方法不符，请核对字段' };
+    if (!available && provider === 'sp_api' && !error.not_dispatched) error.serviceUnavailable = true;
+    throw error;
+  }
   spec.beforeReserve = () => assertOpen(db, grant);
   const row = db.prepare('SELECT rowid id FROM api_request_ledger WHERE attempt_id=?');
   const result = await store.executeGuardedRequest(spec, async ({ attempt_id }) => {
@@ -363,10 +378,8 @@ export async function readForStep(store, client, request, grant, card) {
   // Another reader can win the reservation while this provider connects.
   // No request went out from here, and the existing owner still has its row.
   if (!result.allowed && result.status === 'held') return { status: 'held', id: row.get(result.attempt_id).id };
-  if (result.discarded)
-    return { status: 'failed', id: row.get(result.attempt_id).id, reason: '发现页未保留，计量已核实，不能补造或重发' };
-  if (result.trendGap)
-    return { status: 'failed', id: row.get(result.attempt_id).id, reason: '月度词库未收录，明确零扣费，保留缺口不重发' };
+  if (result.gap)
+    return { status: 'failed', id: row.get(result.attempt_id).id, reason: '资料不可用，计量已核实，保留缺口不重发' };
   if (provider === 'sp_api' && result.status === 'failed') throw Error('必要 SP-API 返回错误，保留原件并停派');
   if (!result.completed) throw Error('请求在途或结果未明，请保留登记并暂停');
   const { id } = row.get(result.attempt_id);
@@ -393,14 +406,18 @@ async function readItem(db, store, client, id, input, grant, group) {
   )
     throw Error('批次、许可或问题不符');
   const permission = dispatchGrant(db, store.db, grant, input.asin, input.cardQuestion);
-  let attempt, card;
+  let attempt, card, stage;
   if (input.asin) {
     const task = plan.tasks.find((t) => t.asin === input.asin);
     if ((!task?.id && task?.step !== 'refresh') || task.question !== input.cardQuestion) throw Error('商品问题已变化');
     const binding = task.id && (group ?? readCard(db, store.db, task));
     card = task.id ? binding.original ?? get(db, task.id, store.db) :
       { step: 'refresh', batch: id, asin: input.asin, asOf: plan.asOf };
-    requiredStage(input.request, card, store.db);
+    if (!group) {
+      const reason = readIssue(input.request, card);
+      if (reason) return { status: 'not_sent', reason };
+    }
+    stage = requiredStage(input.request, card, store.db);
     if (usesPeerSample(input.request, card.asin) && unattachedPages(store.db, card).length)
       throw Error('先判断已取得的普通页，再锁定竞品取样');
     if (card.step === 'research') card.batchReads = batchResearch(card, plan);
@@ -427,6 +444,9 @@ async function readItem(db, store, client, id, input, grant, group) {
       if (page.status === 'held') return { status: 'held', id: page.id };
       throw Error('仅可派发尚未取得的接口页');
     }
+    const reason = readIssue(page.request);
+    if (reason) return { status: 'not_sent', reason };
+    stage = requiredStage(page.request, null, store.db);
     // A connection failure must not strand an unsent discovery page as requested.
     if (typeof client === 'function') client = await client(permission, page.request.provider);
     const draft = batchStatus(db, store.db, id, { ...input, op: 'prepare' }, grant);
@@ -435,7 +455,7 @@ async function readItem(db, store, client, id, input, grant, group) {
   }
   const request = attempt?.request ?? input.request;
   try {
-    const result = await readForStep(store, client, request, permission, card);
+    const result = await executeRead(store, client, request, permission, card, stage);
     if (result.status === 'paused') throw Error('权限、额度或暂停状态不允许派发');
     if (request.provider === 'sp_api' && result.status === 'held' &&
         ['failed', 'held'].includes(spReadStatus(store.db, result.id))) {
@@ -459,7 +479,7 @@ async function readItem(db, store, client, id, input, grant, group) {
     if (error.code === 'INELIGIBLE_READ' || (error.not_dispatched && error.code === 'READ_STOPPED')) throw error;
     // The tool list or its schema rejected this request before a reservation.
     // Preserve the gap without treating it as zero results or a billing stop.
-    if (error.code === 'UNSUPPORTED_READ_SCHEMA' && request.provider !== 'sp_api') {
+    if (['UNSUPPORTED_READ_SCHEMA', 'INVALID_READ_FIELDS'].includes(error.code) && request.provider !== 'sp_api') {
       if (card && request.tool === 'ops_get_asin_sales_list')
         db.prepare("UPDATE cases SET state=json_set(state,'$.sifUnavailable',json('true')) WHERE id=? AND revision=?")
           .run(card.id, card.revision);
@@ -480,11 +500,14 @@ async function readItem(db, store, client, id, input, grant, group) {
     // Preserve the original request under its old identity. Do not allow a
     // fresh worker to keep dispatching after a new billing or access incident.
     const latest = batchStatus(db, store.db, id);
+    const service = error.serviceUnavailable && request.provider === 'sp_api';
+    const incident = latest.failure && latest.reason === latest.failure.reason;
     if (latest.action !== 'registered' && (latest.action !== 'paused' ||
-        (latest.failure && !latest.pauseRecorded && latest.reason === latest.failure.reason))) {
+        (incident && (!latest.pauseRecorded || (service && latest.failure.provider))))) {
       batchStatus(db, store.db, id, {
-        question: latest.question, op: 'pause', asin: input.asin,
-        reason: latest.failure?.reason ?? request.provider + '/' + request.tool + ' 请求异常，核对权限、原登记与实际费用',
+        question: latest.question, op: 'pause', asin: !service && latest.failure ? latest.failure.asin : input.asin,
+        reason: service ? spUnavailable : latest.failure?.reason ??
+          request.provider + '/' + request.tool + ' 请求异常，核对权限、原登记与实际费用',
       }, grant);
     }
     throw error;
@@ -546,24 +569,30 @@ export async function readGroup(db, store, id, input, grant, connect = connectRe
   const rows = input.items.map(({ asin, cardQuestion, request }, index) => {
     const task = plan.tasks.find((t) => t.asin === asin);
     if (!task?.id || task.question !== cardQuestion) throw Error('商品问题已变化');
-    const { provider, tool, params } = request;
-    if (provider === 'sp_api' && Object.hasOwn(params ?? {}, 'marketplace'))
-      throw Error('SP-API 请用 parameters 中的站点参数');
-    validateProviderCall(provider, tool, params, { throwOnError: true });
     if (!cards.has(asin)) cards.set(asin, readCard(db, store.db, task));
-    requiredStage(request, cards.get(asin).original, store.db);
-    return { index, asin, provider, tool, request };
+    return { index, asin, provider: request?.provider, tool: request?.tool, request,
+      reason: readIssue(request, cards.get(asin).original) };
   });
   const results = [];
   for (const [asin, jobs] of Map.groupBy(rows, (row) => row.asin)) {
-    const pages = jobs.filter((r) => r.tool === 'asin_list');
-    if ((pages.length && jobs.some((r) => usesPeerSample(r.request, asin))) ||
-        (jobs.some((r) => r.tool === 'ops_get_asin_sales_list') && jobs.some((r) => peerHistory(r.request, asin))))
+    const card = cards.get(asin).original;
+    const pages = jobs.filter(r => r.tool === 'asin_list');
+    if (pages.some(r => r.reason)) {
+      for (const row of jobs) if (!row.reason && usesPeerSample(row.request, asin))
+        row.reason = '先纠正同款普通页参数，再核定价样本';
+    }
+    const ready = jobs.filter(r => !r.reason);
+    for (const row of ready) requiredStage(row.request, card, store.db);
+    if ((pages.length && ready.some(r => usesPeerSample(r.request, asin))) ||
+        (jobs.some(r => r.tool === 'ops_get_asin_sales_list') && ready.some(r => peerHistory(r.request, asin))))
       throw Error('同款普通页、购买缺口和竞品历史价须依次核实');
-    if (pages.length && cards.get(asin).original.prices?.temporary) {
-      // Only reorder this target and its pages. Results still use the caller's indices.
-      const ordered = [...pages, ...jobs.filter((r) => r.tool === 'keepa_trend')];
-      const slots = ordered.map((r) => r.index).sort((a, b) => a - b);
+    if (pages.length && card.prices?.temporary) {
+      // Resolve each page before this provisional target, including schema
+      // refusals learned only after connection. Preserve caller result order.
+      const targets = ready.filter(r => r.tool === 'keepa_trend');
+      for (const row of targets) row.pages = pages;
+      const ordered = [...pages, ...targets];
+      const slots = ordered.map(r => r.index).sort((a, b) => a - b);
       slots.forEach((slot, i) => { rows[slot] = ordered[i]; });
     }
   }
@@ -577,7 +606,7 @@ export async function readGroup(db, store, id, input, grant, connect = connectRe
     const dial = () => connect(store, [provider], permission);
     const open = async () => client ??= await (grant.measure ? grant.measure('connection', dial) : dial());
     try {
-      for (const { index, asin, tool, request } of jobs) {
+      for (const { index, asin, tool, request, reason, pages } of jobs) {
         const card = cards.get(asin);
         let row;
         const record = (receiptId) => {
@@ -585,6 +614,10 @@ export async function readGroup(db, store, id, input, grant, connect = connectRe
           card.record(receiptId);
         };
         const item = { asin, provider, tool };
+        if (reason || pages?.some(p => results[p.index]?.status !== 'reuse')) {
+          results[index] = { ...item, status: 'not_sent', reason: reason ?? '先核实同款补页，再用临时价' };
+          continue;
+        }
         try {
           const query = { asin, request, question: input.question, cardQuestion: card.question() };
           const answer = await readItem(db, store, open, id, query, grant, { question: card.question, record });
