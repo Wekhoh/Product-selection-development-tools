@@ -4,9 +4,9 @@ import { resolve } from 'node:path';
 import { digest, discoveryTarget, ledgerFile, spReadStatus, readStatus } from './receipts.mjs';
 import { historyOpened, pricesChanged } from './prices.mjs';
 import { attachPages, choose, marketPages, comparisonRows, resolveComparisons, reprice } from './comparison.mjs';
-import { investigate, research } from './assessment.mjs';
+import { investigate, research, assessListing } from './assessment.mjs';
 import { context, audit } from './review.mjs';
-import { restrictionFacts } from './fees/evidence.mjs';
+import { listingAllowed, restrictionFacts } from './fees/evidence.mjs';
 import { evidenceDay } from '../src/utils/dates.mjs';
 
 export const localRoot = resolve(import.meta.dirname, '../.local/lean');
@@ -113,7 +113,7 @@ export function get(db, id, ledger) {
       // Status is also the recovery path. Never inherit an earlier clearance
       // or throw away the case just because this read has no usable result.
       try {
-        state.access = restrictionFacts(ledger, state.asin, access.id, state.asOf) ?? { status: 'no_result' };
+        state.access = restrictionFacts(ledger, state.asin, access.id, state.asOf, state) ?? { status: 'no_result' };
         state.terms = { ...state.terms, restrictions: access.id };
       } catch {
         const status = spReadStatus(ledger, access.id);
@@ -125,8 +125,8 @@ export function get(db, id, ledger) {
 }
 
 export function accessReady(card) {
-  const status = card.access?.status ?? card.facts?.restriction?.status;
-  return status ? ['brand_only', 'clear'].includes(status) : card.mode !== 'selection';
+  const access = card.access ?? card.facts?.restriction;
+  return access ? listingAllowed(access) : card.mode !== 'selection';
 }
 
 function updatedPrices(ledger, state) {
@@ -176,7 +176,6 @@ function resetAssessment(step, reason) {
     feedback: null,
     demand: null,
     outcome: null,
-    rescue: null,
     scopeConfirmed: false,
   };
   if (step !== 'research') Object.assign(reset, { supply: null, bounds: null, scenarios: [], facts: null });
@@ -192,8 +191,16 @@ function step(state, answer, ledger, root) {
     const access = restrictionFacts(ledger, state.asin, id, state.asOf) ?? { status: 'no_result' };
     state = { ...state, access, terms: { ...state.terms, restrictions: id } };
   }
-  if (state.access?.status === 'prohibited')
-    return { access: state.access, terms: state.terms, step: 'closed', outcome: 'prohibited', missing: [] };
+  if (answer.listing) {
+    if (!['spec', 'pricing'].includes(state.step) || state.prices || answer.correct || answer.reuse)
+      throw Error('在本版定价前核实准入');
+    state = { ...state, access: assessListing(state, answer.listing) };
+    if (state.step === 'pricing' && accessReady(state))
+      return { access: state.access, terms: state.terms, missing: ['分别选定价格与包装参照'] };
+  }
+  if (['prohibited', 'no_path'].includes(state.access?.status))
+    return { access: state.access, terms: state.terms, step: 'closed', outcome: state.access.status, missing: [] };
+  if (state.step === 'pricing' && !answer.correct && !accessReady(state)) throw Error('先核准新品准入适用性');
   if (state.access && Object.hasOwn(answer.terms ?? {}, 'restrictions') && id == null)
     throw Error('不能取消已核的商品准入依据');
   if (state.step === 'sourcing' && !answer.correct &&
@@ -356,7 +363,7 @@ export function submit(db, ledger, answer, root = localRoot, batch = null, at = 
   }
   const source = state.step === 'research' ? { ...state, batchReads: batchResearch(state, plan) } : state;
   const update = replace ? { superseded: state.asin + '-v' + (state.version + 1) } : step(source, applied, ledger, root);
-  if (key && !answer.correct) update[key] = answer.question;
+  if (key && !answer.correct && !answer.listing) update[key] = answer.question;
   const result = { ...state, ...update, revision: state.revision + 1 };
   if (update.step === 'preview') result.review.reviewedAt = state.mode === 'selection' ? Date.now() : at;
   if (!['blind', 'contrast'].includes(state.step) || answer.correct)
@@ -390,7 +397,7 @@ export function submit(db, ledger, answer, root = localRoot, batch = null, at = 
         priceRetry: state.priceRetry,
         sifUnavailable: state.sifUnavailable,
         extraTerm: state.extraTerm,
-        reads: state.reads,
+        reads: state.reads?.map((r) => ({ ...r, version: r.version ?? state.version })),
         peerRecords: state.peerRecords,
       };
       db.prepare('INSERT INTO cases VALUES (?,?,?)').run(next.id, next.revision, JSON.stringify(next));

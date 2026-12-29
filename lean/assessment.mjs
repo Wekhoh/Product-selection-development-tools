@@ -1,11 +1,12 @@
-import { cost, costFacts, goodsBound, packagingRescue } from './cost.mjs';
+import { cost, costFacts, goodsBound } from './cost.mjs';
 import { profitable, quote, sourcing } from './sourcing.mjs';
-import { score, launches, trafficSource, categoryScope, categorySample } from './score.mjs';
+import { score, launches, trafficSource, childTraffic, categoryScope, categorySample, categoryFields } from './score.mjs';
 import { isRepresentative } from './domestic-us.mjs';
 import { BUSINESS_THRESHOLDS as limits } from '../src/business-thresholds.mjs';
 import { digest, receipt, evidencePages, newcomerQuery } from './receipts.mjs';
 import { researchSources, selectedWords, wordKey, providerFor } from './research-evidence.mjs';
 import { observation } from '../src/provider-lookups.mjs';
+import { coverageIssue } from '../src/adapters/mcp-envelope.mjs';
 import { collectCatalogItemNodes, US } from '../src/adapters/sp-api.mjs';
 import { evidenceDay, validIsoDate } from '../src/utils/dates.mjs';
 import { nonemptyStr } from '../src/utils/objects.mjs';
@@ -106,7 +107,7 @@ export function investigate(state, answer, ledger, root) {
     offerPages: state.offerPages,
     root,
   });
-  if (supply.factories === limits.max_1688_factories_to_check && !state.thirdLead)
+  if (supply.checkedFactories === limits.max_1688_factories_to_check && !state.thirdLead)
     throw Error('第三家须事先说明可能改变结论的依据');
   Object.assign(base, {
     material,
@@ -121,16 +122,7 @@ export function investigate(state, answer, ledger, root) {
     ...base, step: 'closed', outcome: 'pending_value',
     missing: supply.unsupported.map((c) => '待核售价依据 ' + c.asin + ' · ' + c.feature + ' · ' + c.impact),
   };
-  if (supply.action === 'stop') {
-    const rescue = packagingRescue(base.scenarios.filter((s) => s.applicable !== false), facts, answer.trim);
-    return {
-      ...base,
-      step: 'closed',
-      rescue,
-      outcome: rescue.eligible ? 'pending_packaging' : 'below_margin',
-      missing: [],
-    };
-  }
+  if (supply.action === 'stop') return { ...base, step: 'closed', outcome: 'below_margin', missing: [] };
   if (supply.action === 'continue') return { ...base, step: 'research', missing: ['评分资料及公开初查'] };
   const gaps = {
     wait_quote: supply.estimateUnresolved ? '高成本估算未过线，待核常规复购价' : '缺可核同套报价',
@@ -159,6 +151,19 @@ function publicSource(source, day) {
   );
 }
 
+// The GET concerns this seller listing an existing ASIN in new condition.
+export function assessListing(state, { id, status, reason, path, source }) {
+  const raw = state.access;
+  if (raw?.status !== 'pending' || raw.evidence?.id !== id || !nonemptyStr(reason) ||
+      !['own_label', 'conditional', 'prohibited', 'no_path'].includes(status))
+    throw Error('须对照本款新品限制原件说明自有品牌新链接适用性');
+  const needsSource = status !== 'own_label' || raw.restrictions.some((s) =>
+    !['competitor_brand_only', 'existing_listing'].includes(s));
+  if ((source || needsSource) && !publicSource(source, state.asOf)) throw Error('缺同日适用的公开准入依据');
+  if (status === 'conditional' && !nonemptyStr(path)) throw Error('缺认证或审批的可行路径');
+  return { ...raw, status, decision: { id, version: state.version, status, reason, path, source } };
+}
+
 export function clearance({ rights, access, asin, version } = {}, state) {
   if (state && (asin !== state.asin || version !== state.version)) return 'pending';
   const evidenced = (check) =>
@@ -166,11 +171,13 @@ export function clearance({ rights, access, asin, version } = {}, state) {
     Array.isArray(check.sources) &&
     check.sources.length &&
     check.sources.every((source) => publicSource(source, state?.asOf));
-  if ((rights?.status === 'confirmed' && evidenced(rights)) || (access?.status === 'prohibited' && evidenced(access)))
+  if ((rights?.status === 'confirmed' && evidenced(rights)) || (['prohibited', 'no_path'].includes(access?.status) && evidenced(access)))
     return 'excluded';
   if (
     ![rights, access].every((c) => evidenced(c) && c.complete === true) ||
-    access.status !== 'clear' ||
+    !['clear', 'conditional'].includes(access.status) ||
+    (access.status === 'conditional' && !nonemptyStr(access.path)) ||
+    (state?.facts?.restriction?.status === 'conditional' && access.status !== 'conditional') ||
     access.unresolvedMandatory === true
   )
     return 'pending';
@@ -335,10 +342,10 @@ function trafficFor(asin, answer, sources) {
     const items = snapshot?.analyzed === false ? [] : body.items;
     for (const [i, row] of items.entries()) {
       if (!nonemptyStr(row?.keyword)) continue;
-      const j = !single && Array.isArray(row.matchedAsins) ? row.matchedAsins.findIndex((m) => m.asin === asin) : -1;
-      if (!single && j < 0) continue;
-      const share = single ? row.trafficShare : row.matchedAsins[j].trafficShare;
-      const path = 'items[' + i + ']' + (single ? '' : '.matchedAsins[' + j + ']') + '.trafficShare';
+      const child = childTraffic(row, asin, single);
+      if (!child) continue;
+      const { share } = child;
+      const path = 'items[' + i + '].' + child.path;
       rows.push(row);
       terms.push(row.keyword);
       shares.push(share);
@@ -348,6 +355,7 @@ function trafficFor(asin, answer, sources) {
       shares.every((v) => v === 0) ? 'zero' : entries.length ? 'observed' : 'missing_share';
     traffic.sellerSprite = { ...params, dataRange: body.dataRange, items: rows };
   }
+  if (result.status !== 'observed') result.status = coverageIssue(body) ?? result.status;
   if (!needsFallback(result.status)) {
     if (answer.fallback != null) throw Error('已有可用结构或未确认补反查条件，不能混用 SIF');
     return result;
@@ -391,11 +399,8 @@ function productPages(state, answer, ledger, sources) {
   const { pick, own, gap } = sources;
   const ordinary = [], supplement = [], pages = [], terms = new Set(), targets = [];
   const { discoveries, pages: ordinaryPages } = evidencePages(ledger, state);
-  const stamp = ledger.prepare(`SELECT COALESCE(finished_at,created_at) observedAt, normalized_params_json params
-    FROM api_request_ledger WHERE rowid=?`);
-  for (const { ref, path, row } of discoveries) {
+  for (const { ref, path, row, keyword } of discoveries) {
     targets.push({ id: ref.id, path, row });
-    const { keyword } = JSON.parse(stamp.get(ref.id).params);
     if (nonemptyStr(keyword)) terms.add(keyword);
   }
   const fixed = own.find((r) => r.tool === 'ops_get_listing_traffic_overview' && r.evidence?.sameType)?.evidence;
@@ -409,23 +414,20 @@ function productPages(state, answer, ledger, sources) {
     new Set(a).size === new Set(b).size && a.every((v) => b.includes(v));
   if (fixed && (!same(typePages, initial) || !same(sameType, fixed.sameType) ||
       !same(inherited, fixed.inherited ?? []))) throw Error('曝光取数后不能另选新品样本');
-  const annotate = (rows, id) => {
-    const { observedAt } = stamp.get(id);
-    return rows.map((row, i) => ({
+  const annotate = (rows, { ref: { id }, observedAt }) => rows.map((row, i) => ({
       ...row, observedAt,
       origin: { id, path: 'items[' + i + ']' },
       sameType: sameType?.includes(row.asin),
       inherited: inherited.includes(row.asin),
       monthlySales: isRepresentative(row) ? row.monthlySales : null,
     }));
-  };
   for (const page of ordinaryPages) {
     const { ref, keyword } = page;
     terms.add(keyword);
     const index = page.rows.findIndex((r) => r.asin === state.asin);
     if (index >= 0) targets.push({ id: ref.id, path: 'items[' + index + ']', row: page.rows[index] });
     if (!typePages.includes(ref.id)) continue;
-    const rows = annotate(page.rows, ref.id);
+    const rows = annotate(page.rows, page);
     ordinary.push(...rows);
     pages.push({ keyword, id: ref.id, hasMore: page.page?.hasMore, tailUnits: rows.at(-1)?.monthlySales });
   }
@@ -445,7 +447,7 @@ function productPages(state, answer, ledger, sources) {
     page.supplemented = !issue && Array.isArray(body.items) && !body.page?.truncated &&
       (body.page?.cursor == null || Number(body.page.cursor) === 0) &&
       (!body.dataMode || body.dataMode === 'NEAR_30_DAYS');
-    if (page.supplemented) supplement.push(...annotate(body.items, ref.id));
+    if (page.supplemented) supplement.push(...annotate(body.items, extra));
     else gap([12, 13], issue ?? 'missing', '新品页已查，未取得有效同口径结果', { keyword });
   }
   return { market, terms, targets };
@@ -458,19 +460,19 @@ export function checkResearchRead(ledger, state, { tool, provider, params, evide
   if (state.step !== 'research' || !profitable(state))
     throw Error('尚未通过盈利调查');
   const sources = researchSources(ledger, state, reuseId);
-  const { read, find, own } = sources;
+  const { read, find, history } = sources;
   const origin = providerFor(tool);
   if (provider && provider !== origin) throw Error('评分请求来源不符');
   const p = observation(origin, tool, params).fields;
   const prior = (match) => find(tool, match).length > 0;
   if (tool === 'asin_review_list') {
-    const first = find(tool, (r) => r.asin === state.asin, own);
+    const first = find(tool, (r) => r.asin === state.asin, history);
     if (p.star != null && (!Array.isArray(p.star) || ![1, 2, 3].every((star) => p.star.includes(star))))
       throw Error('评论必须覆盖 1～3 星');
     if (!first.length) {
       if (p.asin !== state.asin) throw Error('首次评论须查目标子体');
     } else if (first.length !== 1 || ![state.asin, state.target.parent].includes(p.asin) ||
-        own.some((r) => r.tool === tool && !first.includes(r.id) && r.id !== reuseId) ||
+        history.some((r) => r.tool === tool && !first.includes(r.id) && r.id !== reuseId) ||
         !feedbackFor(state, first, read).canSupplement) throw Error('评论补查条件或次数不符');
     return;
   }
@@ -513,6 +515,12 @@ export function checkResearchRead(ledger, state, { tool, provider, params, evide
     if (!choices.mainKeyword || !match(p) || (!monthly && !['WEB', 'SHOPPING'].includes(p.gprop ?? 'WEB')) ||
         (monthly && p.metrics && !['purchaseVolume', 'searchVolume'].every((v) => p.metrics.includes(v))) || prior(match))
       throw Error('需求趋势须先选通用主词，同渠道只查一次');
+    if (!monthly && !reuseId) {
+      const inside = trends({ mainKeyword: choices.mainKeyword }, sources, state.asOf).filter((r) => r.channel === 'MONTH');
+      if (!inside.length || inside.some((r) => ['requested', 'held'].includes(r.status)) ||
+          (inside.some(usableTrend) && !nonemptyStr(evidence.trendGap)))
+        throw Error('先查站内主词趋势，已有站内依据须说明影响需求判断的缺口才补站外趋势');
+    }
     return;
   }
   if (tool === 'keyword_batch_info' || tool === 'market_assess_keyword_promotion') {
@@ -563,12 +571,13 @@ function bidRows(answer, sources, asOf, citations) {
     const found = rows(body).filter(matches);
     if (found.length > 1) return { status: 'ambiguous' };
     const [row] = found;
-    if (!row) return { status: Array.isArray(body[records]) && !body[records].length ? 'empty' : 'missing' };
-    if (!acceptable(row, body)) return { status: row.resultStatus === 'no_data' ? 'NO_DATA' : 'invalid' };
+    const cut = coverageIssue(body);
+    if (!row) return { status: cut ?? (Array.isArray(body[records]) && !body[records].length ? 'empty' : 'missing') };
+    if (!acceptable(row, body)) return { status: row.resultStatus === 'no_data' ? cut ?? 'NO_DATA' : 'invalid' };
     const amount = price(row);
     const path = records + '[' + rows(body).indexOf(row) + '].';
     const refFor = (key) => ({ id: ref.id, keyword, path: path + key });
-    return { status: priced(amount) ? 'observed' : amount === 0 ? 'zero' : 'missing',
+    return { status: priced(amount) ? 'observed' : cut ?? (amount === 0 ? 'zero' : 'missing'),
       price: priced(amount) ? amount : undefined, month, volume: row.searchVolume,
       priceRef: refFor(field), volumeRef: refFor('searchVolume') };
   }
@@ -595,8 +604,15 @@ function bidRows(answer, sources, asOf, citations) {
   });
 }
 
+function monthGaps(series, first, last) {
+  const index = (m) => Number(m.slice(0, 4)) * 12 + Number(m.slice(5));
+  const present = new Set(series.map((r) => r.date).filter((m) => m >= first && m <= last && validIsoDate(m + '-01')));
+  return index(last) - index(first) + 1 - present.size;
+}
+
 // Compare observed complete months with the same month last year. A missing
 // month is not zero. A zero baseline never yields a growth percentage.
+const usableTrend = (d) => d.count > 0 && ['observed', 'zero'].includes(d.status);
 function trends(answer, sources, asOf) {
   const result = [];
   const keyword = answer.mainKeyword;
@@ -613,8 +629,7 @@ function trends(answer, sources, asOf) {
       (monthly ? body.granularity : body.gprop) === channel;
     const raw = sources.pick([5], monthly ? 'keyword_trend' : 'keyword_google_trend',
       (p) => wordKey(p.keyword) === wordKey(keyword) && (monthly ? !p.granularity || p.granularity === channel : (p.gprop ?? 'WEB') === channel),
-      supplied, '需求趋势词或渠道', ({ body }) => verified(body) &&
-        !body.truncated && !body.page?.truncated && body.dataStatus !== 'TRUNCATED' && body.series);
+      supplied, '需求趋势词或渠道', ({ body }) => verified(body) && !coverageIssue(body) && body.series);
     if (!raw) continue;
     const { body, issue } = raw;
     const id = raw.ref?.id;
@@ -633,11 +648,12 @@ function trends(answer, sources, asOf) {
             : validIsoDate(date) && date >= from && date <= asOf)
       );
       const samples = new Map(points.map((p) => [p.date, p.value]));
-      const status = issue ?? (!verified(body) ? 'scope' :
-        body.truncated === true || body.page?.truncated === true || body.dataStatus === 'TRUNCATED'
-        ? 'truncated' : samples.size !== points.length ? 'ambiguous' : samples.size ?
+      const dates = [...samples.keys()].sort();
+      const status = issue ?? (!verified(body) ? 'scope' : coverageIssue(body)) ??
+        (samples.size !== points.length ? 'ambiguous' : samples.size ?
           points.every((p) => p.value === 0) ? 'zero' : 'observed' :
           Array.isArray(body.series?.[metric]) && !body.series[metric].length ? 'empty' : 'missing');
+      const absentMonths = monthly && dates.length > 1 ? monthGaps(series, dates[0], dates.at(-1)) : 0;
       const yoy = monthly
         ? points.map(({ date, value }) => {
             const prior = samples.get(String(Number(date.slice(0, 4)) - 1) + date.slice(4));
@@ -651,6 +667,11 @@ function trends(answer, sources, asOf) {
         channel,
         metric,
         count: samples.size,
+        from: dates[0], through: dates.at(-1),
+        missing: absentMonths + series.filter((p) => p.value == null).length,
+        ...(absentMonths && { absentMonths }),
+        requestedThrough: body.requestedEndDate,
+        observedAt: raw.observedAt,
         yoy,
         status,
       });
@@ -727,7 +748,7 @@ function sourcedGrades(answer, product, demand, traffic) {
     if (!nonemptyStr(grade?.source) || !nonemptyStr(grade.reason)) continue;
     let citations = [];
     if (id === 5 && grade.source === 'demand')
-      citations = demand.filter((d) => d.count > 0 && ['observed', 'zero'].includes(d.status))
+      citations = demand.filter(usableTrend)
         .map(({ id, path, keyword }) => ({ id, path, keyword }));
     else if (id === 6 && grade.source === 'traffic') citations = traffic;
     else if (id === 5 || id === 6) continue;
@@ -766,9 +787,9 @@ function profitSources(state, index) {
 
 function reviewReads(state, supplied, sources) {
   const tool = 'asin_review_list';
-  const { own, find, read, gap } = sources;
+  const { history, find, read, gap } = sources;
   if (supplied?.length) return feedbackFor(state, supplied, read);
-  const ids = own.filter((r) => r.tool === tool).map((r) => r.id);
+  const ids = history.filter((r) => r.tool === tool).map((r) => r.id);
   if (ids.length) return feedbackFor(state, ids, read);
   const matching = find(tool, (p) => p.asin === state.asin &&
     (p.star == null || [1, 2, 3].every((n) => p.star.includes(n))));
@@ -811,18 +832,17 @@ function researchData(ledger, state, answer) {
   const sources = researchSources(ledger, state);
   const { pick, gap, refs, researchGaps } = sources;
   const { market, terms, targets } = productPages(state, answer, ledger, sources);
-  const items = [4, 7, 8, 9, 10, 11];
+  const items = Object.keys(categoryFields).map(Number);
   const tool = 'category_report_detail';
-  const usable = ({ body }) => categorySample(body, target.nodeIdPath, asOf) &&
-    ['totalSales', 'competition', 'brandConcentration', 'sellerConcentration', 'newCount', 'newSalesRatio']
-      .some((key) => Number.isFinite(body[key]));
+  const usable = ({ body }) => categorySample(body, target.nodeIdPath) &&
+    Object.values(categoryFields).some((key) => Number.isFinite(body[key]));
   const report = pick(items, tool, (p) => categoryScope(p, target.nodeIdPath), answer.category, '类目或统计口径', usable);
   if (answer.category && report.body.categoryId && report.body.categoryId !== target.nodeIdPath) throw Error('类目不符');
   const category = report && !report.issue && usable(report) ? report : null;
   if (!report && !sources.own.some((r) => r.tool === tool)) gap(items, 'not_requested', '尚未查同类目近 30 天报告');
   else if (!category && report?.issue !== 'ambiguous') gap(items, report?.issue ?? 'scope',
     report?.issue === 'period' ? '类目报告日期不适用，保留来源日' : '已查，类目、样本或统计口径未核实',
-    { id: report?.ref.id, periodEnd: report?.periodEnd });
+    { id: report?.ref.id, ...report?.period });
 
   const reverse = trafficFor(asin, answer, sources);
   for (const keyword of reverse.terms) terms.add(keyword);
@@ -846,7 +866,7 @@ function researchData(ledger, state, answer) {
   const demand = trends(chosen, sources, asOf);
   if (!words.mainKeyword) gap([5], 'not_selected', '先选有出处的通用主词');
   else if (!demand.length) gap([5], 'not_requested', '尚未查主词月购买量与搜索量');
-  else if (!demand.some((r) => ['observed', 'zero'].includes(r.status)))
+  else if (!demand.some(usableTrend))
     gap([5], demand[0].status, '已有趋势记录，缺有效主词序列');
   else if (!answer.judgements?.[5]) gap([5], 'judgement', '已有主词趋势，待判断需求机会');
 
@@ -901,8 +921,7 @@ export function research(state, answer, ledger) {
     asin, asOf,
     nodeIdPath: target.nodeIdPath,
     returnRate: rate?.source_id?.id && rate.source_field && rate.value === facts.returnRate ? rate.value : null,
-    category: category?.body,
-    categoryParams: category?.params,
+    category: category && { ...category.body, observedAt: category.observedAt },
     judgements,
     bids,
     remainingRepresentative,
@@ -918,18 +937,10 @@ export function research(state, answer, ledger) {
   evidenceRefs[1] = profit('margin');
   evidenceRefs[2] = profit('contributionUsd');
   evidenceRefs[3] = quotes.filter(({ path }) => assessment.bid.method !== 'single' || !path.endsWith('.searchVolume'));
-  const fields = {
-    4: 'totalSales',
-    7: 'competition',
-    8: 'brandConcentration',
-    9: 'sellerConcentration',
-    10: 'newCount',
-    11: 'newSalesRatio',
-  };
   if (category) {
-    for (const [item, path] of Object.entries(fields)) evidenceRefs[item] = [{ id: category.ref.id, path }];
+    for (const [item, path] of Object.entries(categoryFields)) evidenceRefs[item] = [{ id: category.ref.id, path }];
     evidenceRefs[10].push({ id: category.ref.id, path: 'sampleProducts' });
-    const unavailable = assessment.items.filter((r) => fields[r.id] && r.status === 'unknown').map((r) => r.id);
+    const unavailable = assessment.items.filter((r) => categoryFields[r.id] && r.status === 'unknown').map((r) => r.id);
     if (unavailable.length) researchGaps.push({ items: unavailable, status: 'missing', reason: '类目样本或对应指标缺有效字段' });
   }
   const cohort = [...market.ordinary, ...market.supplement];

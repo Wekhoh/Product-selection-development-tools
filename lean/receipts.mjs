@@ -83,10 +83,10 @@ function unmeteredOriginal(raw) {
 }
 
 // Read originals only. An old run, a model decision or an exported card cannot be a source.
-export function receipt(db, id, tool, provider = 'sellersprite', diagnosticOf) {
+export function receipt(db, id, tool, provider = 'sellersprite') {
   if (!Number.isSafeInteger(id) || id < 1) throw Error('原件编号无效');
   const row = db
-    .prepare(`SELECT tool_name,provider,marketplace,observation_cutoff_date day,
+    .prepare(`SELECT tool_name,provider,marketplace,observation_cutoff_date day,finished_at observedAt,
     status,payload_sha256 hash,response_payload_json,normalized_params_json,reconciliation_note,
     billing_status,ss_mcp_units,sif_units,unknown_reserved_ss_mcp_units,unknown_reserved_sif_units
     FROM api_request_ledger WHERE rowid=?`)
@@ -94,8 +94,7 @@ export function receipt(db, id, tool, provider = 'sellersprite', diagnosticOf) {
   if (!row || row.tool_name !== tool || row.provider !== provider || row.marketplace !== 'US')
     throw Error('原件来源、站点或工具不符 ' + id);
   if (row.status !== 'completed') throw Error('请求未成功 ' + id);
-  if (row.reconciliation_note?.startsWith(diagnosticPrefix) &&
-      row.reconciliation_note !== diagnosticPrefix + diagnosticOf + '.') throw Error('独立诊断不得用作选品原件');
+  if (row.reconciliation_note?.startsWith(diagnosticPrefix)) throw Error('独立诊断不得用作选品原件');
   let content = row.response_payload_json;
   if (!content && db.location()) {
     const file = db.prepare('SELECT raw_artifact_path file FROM api_request_ledger WHERE rowid=?').get(id).file;
@@ -128,7 +127,7 @@ export function receipt(db, id, tool, provider = 'sellersprite', diagnosticOf) {
     if (!settledFreeRead(row) || !unmeteredOriginal(raw)) throw Error('SP-API 费用或占用待核 ' + id);
     if (!hasSpApiResult(body, params, raw)) throw Error('SP-API 子体、站点或业务结果未核实 ' + id);
   }
-  return { ref: { id, tool, provider, day: row.day, hash: row.hash, request: digest(params) }, params, body };
+  return { ref: { id, tool, provider, day: row.day, hash: row.hash, request: digest(params) }, observedAt: row.observedAt, params, body };
 }
 
 // A historical "completed" receipt can be a tool error. Only a verified,
@@ -202,6 +201,7 @@ function listing(row, id) {
     'monthlySalesScope',
     'amzUnit',
     'amzUnitDate',
+    'rating',
     'reviewCount',
     'price',
     'pkgDimensions',
@@ -223,13 +223,13 @@ function listing(row, id) {
 }
 
 export function discoveryTarget(db, id, asin) {
-  const { ref, body } = receipt(db, id, 'asin_list');
+  const { ref, body, params, observedAt } = receipt(db, id, 'asin_list');
   const found = body.items?.filter((row) => row.asin === asin);
   if (found?.length !== 1 || body.page?.truncated || (body.marketplace && body.marketplace !== 'US'))
     throw Error('来源未唯一命中该子体');
   const index = body.items.indexOf(found[0]);
   const rows = body.items.map((row) => listing(row, id));
-  return { ref, row: rows[index], rows, path: 'items[' + index + ']' };
+  return { ref, observedAt, dataMode: body.dataMode, keyword: params.keyword, row: rows[index], rows, path: 'items[' + index + ']' };
 }
 
 // Discovery pages preserve comparable products and counterevidence, but only
@@ -274,7 +274,7 @@ export function newcomerQuery(params, asOf) {
 }
 
 export function ordinaryPage(db, id) {
-  const { ref, body, params } = receipt(db, id, 'asin_list');
+  const { ref, body, params, observedAt } = receipt(db, id, 'asin_list');
   if (
     !ordinaryQuery(params) ||
     (body.page?.cursor != null && Number(body.page.cursor) !== 0) ||
@@ -285,5 +285,5 @@ export function ordinaryPage(db, id) {
   )
     throw Error('需要无发现筛选的销量降序普通首页 ' + id);
   const rows = body.items.map((row) => listing(row, id));
-  return { ref, keyword: params.keyword, rows, page: body.page };
+  return { ref, observedAt, keyword: params.keyword, rows, page: body.page };
 }

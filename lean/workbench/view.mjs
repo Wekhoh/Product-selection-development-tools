@@ -2,7 +2,7 @@ import { canonicalJson, sha256Hex } from '../../src/utils/objects.mjs';
 import { hasValidRasterMagicBytes } from '../../src/utils/raster.mjs';
 import { BARE_GOODS_DISCLOSURE_ZH, BUSINESS_THRESHOLDS as policy } from '../../src/business-thresholds.mjs';
 import { sanitizeDiagnosticText } from '../../src/contracts.mjs';
-import { evidenceRecords } from '../review.mjs';
+import { evidenceRecords, documentNotes } from '../review.mjs';
 
 const number = (v) => (Number.isFinite(v) ? v.toFixed(2) : '—');
 const usd = (v) => (Number.isFinite(v) ? '$' + number(v) : '—');
@@ -28,7 +28,7 @@ function photo({ type, label, data }) {
   return { type, label, bytes, mime: 'image/' + parts[1] };
 }
 
-function order({ selected: q, comparison }) {
+function order({ selected: q, comparison, checkedFactories, factories, exhaustion }) {
   const { selection: s } = q;
   const optional = q.extraCnyPerSet > 0;
   const estimate = q.basis === 'conservative';
@@ -60,7 +60,9 @@ function order({ selected: q, comparison }) {
           (r.moq ? '，起订 ' + r.moq + r.unit : '，最低起订量未确认')
       )
       .join('；'),
-    quantities: q.sets + ' 套，每套裸货' + (estimateLabel ? '估算' : '') + ' ' + cny(q.goodsCnyPerSet),
+    sources: checkedFactories != null && `已核结算 ${checkedFactories} 家，适用独立货源 ${factories} 家` +
+      (exhaustion ? '，其余同规格线索已逐项排查' : ''),
+    quantities: (q.selfAssembly ? '同厂采购后自行组套，' : '') + q.sets + ' 套，每套裸货' + (estimateLabel ? '估算' : '') + ' ' + cny(q.goodsCnyPerSet),
     settlementLabel: estimate ? '保守估算' : restored ? '首单还原' : '厂家实结',
     settlement: [
       cost,
@@ -115,7 +117,8 @@ function money({ prices, scenarios, facts }) {
           : w.feesChanged === false ? '按较重值复算费用不变，拿样复称' : '费用影响待核'),
       s.basis?.fx && '每美元兑 ' + s.basis.fx.cnyPerUsd + ' 元人民币',
       s.basis?.collectionRate && '收款费按预估净打款的 ' + percent(s.basis.collectionRate) + ' 计',
-      '退货率 ' + percent(s.returnRate),
+      '退货率 ' + percent(s.returnRate) + (facts.returnEvidence?.fallback_used ? '，采用上级均值' : '') +
+        '，报告更新于 ' + (facts.returnEvidence?.lastUpdatedTime ?? '未知日期'),
       s.fees.couponUsd === null && '优惠券费用未知，测算暂未扣除',
     ].filter(Boolean);
     return {
@@ -157,7 +160,7 @@ function money({ prices, scenarios, facts }) {
 
 const statusText = {
   not_requested: '未查', pending: '等待回执', failed: '请求失败', empty: '无结果', no_snapshot: '无快照',
-  no_data: '无数据', missing: '缺字段', insufficient: '历史不足', truncated: '数据截断',
+  no_data: '无数据', missing: '缺字段', insufficient: '历史不足', truncated: '数据截断', partial: '部分覆盖',
   missing_share: '缺份额', zero: '记录为零', period: '周期不适用', held: '未决', requested: '等回执',
   not_sent: '未发送', scope: '范围不符',
   not_selected: '未选定', judgement: '待判断', ambiguous: '多份依据待确认', invalid: '口径不符',
@@ -278,7 +281,9 @@ function researchNotes(state, id) {
       const status = statusText[d.status?.toLowerCase()];
       const kind = d.channel === 'MONTH' ? (d.metric === 'purchaseVolume' ? '月购买量' : '月搜索量')
         : d.channel === 'WEB' ? '网页趋势' : '购物趋势';
-      return status && kind + status;
+      const months = d.absentMonths ?? 0, blanks = (d.missing ?? 0) - months;
+      const missing = (months ? '，缺 ' + months + ' 个月的记录' : '') + (blanks ? '，有 ' + blanks + ' 个空值' : '');
+      return (status || missing) && kind + (status ?? '') + (d.through ? '（有值至 ' + d.through + '）' : '') + missing;
     });
     return issues.filter(Boolean).join('、');
   }
@@ -313,7 +318,8 @@ function categoryFacts({ category: c, newAvgSales }) {
       : c.periodEnd
         ? '截至 ' + c.periodEnd
         : '统计日期待核';
-  const basis = `卖家精灵 · 美站小类 ${c.categoryId} · ${period} · 近 ${c.days} 天畅销样本 ${c.sampleProducts} 款`;
+  const basis = `卖家精灵 · 美站小类 ${c.categoryId} · ${period} · 近 ${c.days} 天畅销样本 ${c.sampleProducts} 款` +
+    (c.observedAt ? ' · 截止日可能未完，取得于 ' + c.observedAt : '');
   const shareText = (value) => (value == null ? '待核' : percent(value));
   const average =
     c.newCount === 0
@@ -428,7 +434,6 @@ function publicChecks({ risk, checks }) {
     summary: [r.feature, r.retained].filter(Boolean).map(sanitizeDiagnosticText).join(' · '),
     trademark: mark && ['可分离厂标', mark.feature, mark.source, '无标供货和成本待核'].map(sanitizeDiagnosticText).join(' · '),
     checks: [r.check, mark?.check].map(sanitizeDiagnosticText).filter(Boolean),
-    patents: [],
     links,
     flags: flagged ? [{ identifier: sanitizeDiagnosticText(r.identifier), feature: sanitizeDiagnosticText(r.feature),
       url: publicLink(source), checked_on: source?.day, locator: sanitizeDiagnosticText(source?.locator),
@@ -539,19 +544,18 @@ export function project(state, batch, n) {
     evidence,
     scenes,
     costRows,
-    quoteTarget: '—',
     buyerNeed: sanitizeDiagnosticText(spec.buyerNeed),
     core: sanitizeDiagnosticText(spec.core),
     lead: state.entryReason,
     conclusion: state.counterEvidence,
-    samples,
-    questions: [],
-    operations: { alerts: [rights.trademark].filter(Boolean), pending: samples, recorded: [] },
+    samples: [...new Set(samples)],
     reviewNotes: [
       state.checks.access.feature,
+      ...documentNotes(q),
+      state.facts.restriction?.decision?.reason,
+      state.checks.access.path && '准入路径待落实 · ' + state.checks.access.path,
       state.facts.restriction?.status === 'brand_only' && '美亚限制该品牌刊登，需另核自有品牌准入',
     ].filter(Boolean),
-    issues: [],
     gaps: state.missing,
     researchGaps: (state.researchGaps ?? []).map(researchGap),
     traffic: trafficNote(state.trafficEvidence),
@@ -614,7 +618,7 @@ export function original(batch, items) {
             d.buyerNeed && '买家需求 · ' + d.buyerNeed,
             d.core && '核心配置 · ' + d.core,
             d.lead,
-            d.conclusion,
+            d.conclusion && '可能推翻判断的证据 · ' + d.conclusion,
             c.why,
             ...d.scenes.map((s) => s.headline),
             ...new Set(d.scenes.flatMap((s) => s.notes)),
@@ -644,6 +648,7 @@ export function original(batch, items) {
             d.checkout.settlement,
             d.checkout.completion,
             d.checkout.alternative,
+            d.checkout.sources,
             d.checkout.difference,
             d.checkout.adverse && '不利情形 · ' + d.checkout.adverse,
             d.rights.status,

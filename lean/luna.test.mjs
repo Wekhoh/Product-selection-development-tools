@@ -97,7 +97,7 @@ test('page registration retains unsubmitted rows and original position 59 withou
     [['999', 1, 'inspect first'], [offers[58].offer, 59, 'inspect first'], ['997', 3, 'unknown']]
   );
   assert.ok(page.rows.every((row) => row.seen && !row.sent && !row.inspected));
-  const registered = planOffers({ spec }, { offers, positions: [59, 3, 1] });
+  const registered = planOffers({ spec }, { offers, positions: [59, 3, 1], reason: 'identify kit' }, true);
   assert.throws(() => receivedOffers(source.db, registered.order, registered.page, 'foreign'));
   receivedOffers(source.db, registered.order, registered.page, id);
   assert.deepEqual(registered.page.rows.filter((row) => row.sent).map((row) => row.position), [1, 3, 59]);
@@ -131,12 +131,14 @@ test('offer page binds images and spec, keeps order within each grade and labels
   ];
   const page = offerPage(offers);
   assert.ok(!JSON.stringify(page.rows).includes('base64'));
-  const registered = planOffers({ spec }, { offers }, false).page;
+  const { page: registered, order } = planOffers({ spec }, { offers });
+  assert.equal(order, false);
+  assert.throws(() => planOffers({ spec }, { offers }, true), /具体问题/);
   const card = { spec, offerPages: [registered] };
   assert.throws(() => planOffers(card, { page: registered.key }), /原缩略图/);
   assert.throws(() => planOffers(card, { page: registered.key, offers: offers.map(({ thumbnail, ...row }) => row) }));
   const task = supplierOrder(spec, page.select());
-  assert.equal(planOffers(card, { page: registered.key, offers }).order.logicalRequestId, task.logicalRequestId);
+  assert.equal(planOffers(card, { page: registered.key, offers, reason: 'kit contents' }, true).order.logicalRequestId, task.logicalRequestId);
   const answers = ['g2', 'g0', 'g1', 'g0'].map((choice, i) => ({ type: 'choice', name: 'q' + i, choice }));
   const source = example(t, answers.reverse());
   const { attempt_id: id, logical_request_id: logical } = await source.run(task);

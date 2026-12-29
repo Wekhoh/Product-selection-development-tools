@@ -1,8 +1,15 @@
+import { evidenceDay } from '../utils/dates.mjs';
 import { isPayloadUpstreamFailure } from './mcp-envelope.mjs';
 
 // A category report can contain a labelled nodePath instead of the full ID path.
 // In that case the saved request establishes the path, with any returned ID as a cross-check.
-function reportFor(path, { ref, body, params }) {
+function reportFor(path, { ref, body, params, observedAt }) {
+  if ([body.market, body.marketplace, params.marketplace].some((site) => site && site !== 'US'))
+    throw Error('退货率报告站点不符');
+  const updated = body.lastUpdatedTime;
+  if (updated != null && (!evidenceDay(updated) || (observedAt
+    ? Date.parse(updated) > Date.parse(observedAt) : evidenceDay(updated) > ref.day)))
+    throw Error('退货率报告更新时间不符');
   const requested = params.node_paths;
   const node = requested?.[0];
   if (
@@ -32,7 +39,7 @@ function reportFor(path, { ref, body, params }) {
   }
   // An unrecognized successful response cannot prove that a leaf has no data.
   const missing = empty || rates === null || rates?.returnRatio === null;
-  return { ref, node, leaf, average, missing, period: body.dataMonth ?? body.period ?? null };
+  return { ref, node, leaf, average, missing, observedAt, lastUpdatedTime: updated ?? null, period: body.dataMonth ?? body.period ?? null };
 }
 
 export function categoryReturnForLeaf(nodeIdPath, originals, asOf) {
@@ -59,6 +66,8 @@ export function categoryReturnForLeaf(nodeIdPath, originals, asOf) {
       target_leaf_node: nodes.at(-1),
       source_node: row.node.split(':').at(-1),
       period: row.period,
+      lastUpdatedTime: row.lastUpdatedTime,
+      observedAt: row.observedAt,
       fallback_used: fallback,
       tag: fallback ? '细类退货率缺失，使用大类均值' : null,
       ...(missingLeaf && { missing_leaf_receipt: missingLeaf }),

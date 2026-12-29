@@ -7,17 +7,23 @@ import { OpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { requestKeys } from '../src/provider-lookups.mjs';
 import { digest } from './receipts.mjs';
 
-// Only the child can see this synthetic tree. No credentials, shared path
-// or subprocess access is passed through to the real host entry.
-export function isolatedHost(cwd) {
+export function copyRuntime(cwd, includeFixtures = false) {
   for (const part of ['src', 'lean']) {
     const from = resolve(import.meta.dirname, '..', part);
     cpSync(from, resolve(cwd, part), { recursive: true, filter(path) {
       const file = lstatSync(path);
       if (file.isDirectory()) return !path.slice(from.length).includes('.');
-      return file.isFile() && (/\.mjs$/.test(path) || /[\\/](?:profile|isolated-1688)\.json$/.test(path));
+      if (!file.isFile()) return false;
+      if (/[\\/](?:profile|isolated-1688)\.json$/.test(path)) return true;
+      return /\.(?:m?js|css|svg)$/.test(path) && (includeFixtures || !/\.(?:fixture|test)\./.test(path));
     } });
   }
+}
+
+// Only the child can see this synthetic tree. No credentials, shared path
+// or subprocess access is passed through to the real host entry.
+export function isolatedHost(cwd) {
+  copyRuntime(cwd, true);
   const local = resolve(cwd, '.local');
   mkdirSync(local);
   return (args, input, actor = 'synthetic-host') => execFileSync(process.execPath, [
@@ -54,6 +60,7 @@ export function saveReceipt(db, day, tool, params, body, { provider = 'sellerspr
     status: 'completed',
     repeat_submission_allowed: 1,
     created_at: stamped,
+    finished_at: stamped,
     updated_at: stamped,
     response_payload_json: JSON.stringify(body),
     payload_sha256: digest(body),
@@ -64,22 +71,4 @@ export function saveReceipt(db, day, tool, params, body, { provider = 'sellerspr
   return db
     .prepare(`INSERT INTO api_request_ledger (${names}) VALUES (${names.map(() => '?')})`)
     .run(...Object.values(row)).lastInsertRowid;
-}
-
-// A redacted local-tool envelope. No live IDs, credentials or response data.
-export function diagnosticFixture(db, day) {
-  const parameters = { asin: 'B000000099', conditionType: 'new_new', marketplaceIds: ['ATVPDKIKX0DER'],
-    sellerId: 'fixture' };
-  const params = { region: 'NA', method: 'GET', endpoint: 'listingsRestrictions_getListingsRestrictions', parameters };
-  const text = '# SP-API Error\n\n❌ **Status**: undefined undefined\n\n## Request Details\n' +
-    '- **Endpoint**: ' + params.endpoint + '\n- **Method**: GET\n\n### Parameters\n```json\n' +
-    JSON.stringify(parameters) + '\n```\n\n## Response\n### Error\n- **Code**: ECONNRESET\n' +
-    '- **Message**: Client network socket disconnected before secure TLS connection was established\n\n### Recommendations';
-  const payload = { content: [{ type: 'text', text }] };
-  const id = saveReceipt(db, day, 'sp_api_read_only', params, payload, {
-    provider: 'sp_api', tool_version: '2021-08-01', finished_at: day + 'T00:01:00.000Z',
-  });
-  const { requestKey } = db.prepare('SELECT logical_request_key requestKey FROM api_request_ledger WHERE rowid=?').get(id);
-  return { day, mode: 'authorized', deadline: Date.now() + 120000,
-    diagnostic: { id, hash: digest(payload), requestKey } };
 }

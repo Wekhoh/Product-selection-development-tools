@@ -97,15 +97,16 @@ test('only a verified US new-listing check distinguishes brand gates, product ba
   const help = ' <a href="/gp/help/example" target="_blank">Learn more</a>';
   assert.equal(scope(limited + help, target, 'NOT_ELIGIBLE'), 'brand_only');
   assert.equal(scope(limited + ' Category approval required.', target, 'NOT_ELIGIBLE'), 'pending');
-  assert.equal(scope(limited + ' This product is prohibited.', target, 'NOT_ELIGIBLE'), 'prohibited');
+  assert.equal(scope(limited + ' This product is prohibited.', target, 'NOT_ELIGIBLE'), 'pending');
   assert.equal(scope(limited, target, 'RECALLED'), 'pending');
-  assert.equal(scope('This product type is prohibited for sale'), 'prohibited');
+  assert.equal(scope('This product is prohibited. You need approval to list in this category.', target, 'NOT_ELIGIBLE'), 'pending');
+  assert.equal(scope('This product is prohibited. This product type is prohibited for sale.'), 'prohibited');
   assert.equal(scope('Safety recall'), 'pending');
   assert.equal(scope('Unknown restriction'), 'pending');
   assert.throws(() => scope('Brand approval', peer), /SP-API/);
   assert.equal(scope('You need approval to list products in this brand.', target, 'APPROVAL_REQUIRED'), 'brand_only');
   assert.equal(scope('Brand approval required. Category approval required.'), 'pending');
-  assert.equal(scope('Brand approval required. This product is banned.'), 'prohibited');
+  assert.equal(scope('Brand approval required. This product is banned.'), 'pending');
   assert.equal(scope('You are prohibited from listing this ASIN.', target, 'NOT_ELIGIBLE'), 'pending');
   assert.equal(scope('This product is not prohibited.'), 'pending');
   const check = (body, observed) => restrictionFacts(db, target, record(body, observed), day);
@@ -131,6 +132,15 @@ test('current and legacy item dimensions check the listing, but only complete re
   assert.equal(read({ weight: '16 oz' }).itemWeights[0].kg, 0.45359237);
   assert.deepEqual(read({ weight: '16' }).itemWeights, []);
   assert.equal(read({ pkgDimensions: '22 x 14 x 5' }).pkg, null);
+});
+
+test('the US retail box for a rack stays fixed regardless of an oversized factory carton', () => {
+  using db = memoryLedger();
+  const { state, catalog } = setup(db);
+  const terms = { asin: target, catalog: catalog(target, { attributes: attributes(1.6) }) };
+  const expected = costFacts(db, terms, state);
+  assert.equal(expected.package.source, 'sp_api_catalog');
+  assert.deepEqual(costFacts(db, { ...terms, package: { source: '1688', kg: 8, cm: [80, 28, 18] } }, state), expected);
 });
 
 test('printed net weight checks the actual parcel, FBA bracket and exact margin before and after pricing', () => {

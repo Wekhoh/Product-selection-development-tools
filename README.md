@@ -4,7 +4,7 @@ Independent product reviewers use the [case-only entry](docs/INDEPENDENT-REVIEW.
 
 Research one representative retail set for each promising direction for an independent US seller. Each card explains the buyer's need, entry case, comparable prices, per-set contribution and pre-ad margin, the strongest counterevidence and what to check with a sample. The owner decides which directions to pursue.
 
-Five discovery routes share one investigation and [business policy](docs/SPEC.md). An independent reader checks the evidence behind each proposed card. One report evolves as approved versions appear, change or are withdrawn. The batch is registered once. The 120-minute observation and the authorized stop time are reported separately.
+Five discovery routes share one investigation and [business policy](docs/SPEC.md). An independent reader checks the evidence behind each proposed card. One report evolves as approved versions appear, change or are withdrawn. The batch is registered once. [Costs and owner feedback](docs/RUNBOOK.md#outcomes-and-owner-feedback) use that frozen version. The 120-minute observation and the authorized stop time are reported separately.
 
 ## Offline verification
 

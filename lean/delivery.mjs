@@ -109,6 +109,7 @@ export function milestones(batch, cards, at) {
   const times = (field) => rows.map((r) => r?.[field]).filter(Number.isFinite).sort((a, b) => a - b);
   const reviewed = times('reviewed'), visible = times('visible');
   return {
+    reviewed, visible,
     firstReviewed: reviewed[0] ?? null,
     fifthReviewed: reviewed[4] ?? null,
     firstVisible: visible[0] ?? null,
@@ -201,4 +202,30 @@ export function register(db, batch, projected, artifact, at) {
     formalAt120: withinObservation ? formal : 0,
     formalAfter120: withinObservation ? 0 : formal,
   };
+}
+
+// A later owner message is a separate answer, never a card revision or
+// a rule. The same source cannot silently replace a different response.
+export function recordFeedback(db, batch, input) {
+  const row = db.prepare("SELECT state->'$.final' report FROM rehearsals WHERE id=?").get(batch);
+  const final = row?.report && JSON.parse(row.report);
+  const { report, source, id, revision, choice, correction, effort, reason } = input;
+  const card = final?.cards.find((c) => c.id === id && c.revision === revision);
+  const kind = effort ? 'effort' : choice ? 'choice' : 'correction';
+  if (!final?.registered || final.mode !== 'selection' || final.batch !== batch || final.hash !== report ||
+      !text(source) || [choice, correction, effort].filter((v) => v != null).length !== 1 ||
+      (reason != null && !text(reason)) ||
+      (effort ? id != null || revision != null ||
+        ![effort.totalMs, effort.interventions].every((n) => Number.isSafeInteger(n) && n >= 0)
+        : !card || !(text(correction) || ['值得深究', '暂时保留', '这次不考虑'].includes(choice))))
+    throw Error('须有主人原话出处及匹配的正式登记，判断、事实纠错和全批人工投入分开记录');
+  const value = { report, source, id, revision, choice, correction, reason,
+    effort: effort && { totalMs: effort.totalMs, interventions: effort.interventions } };
+  const key = 'feedback/' + batch + '/' + digest([source, id, kind]);
+  const hash = digest(value);
+  const saved = db.prepare('INSERT INTO answers VALUES (?,?,?,?) ON CONFLICT(question) DO NOTHING')
+    .run(key, hash, JSON.stringify(value), new Date().toISOString());
+  if (!saved.changes && db.prepare('SELECT decision_hash FROM answers WHERE question=?').get(key).decision_hash !== hash)
+    throw Error('同一出处内容冲突，请保留原记录并核实新出处');
+  return { batch, id, kind, saved: !!saved.changes };
 }

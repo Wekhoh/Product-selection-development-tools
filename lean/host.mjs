@@ -1,17 +1,16 @@
 // One step by the authorized host. No persistent worker or
 // startup answers. Permission, local credential paths and the dedicated
 // browser registration are supplied by the host, never by an action payload.
-import { SelectionStore, diagnosticRequest } from '../src/store.mjs';
-import { pauses } from './locks.mjs';
-import { newListingRestriction } from '../src/adapters/sp-api.mjs';
+import { SelectionStore } from '../src/store.mjs';
 import { hasCurrentSchema, BUDGET_SCHEMA, SELECTION_SCHEMA } from '../src/sqlite-connection.mjs';
 import { sanitizeWorkflowEvidence } from '../src/contracts.mjs';
-import { ledgerFile, sharedLedger, digest, receipt } from './receipts.mjs';
+import { ledgerFile, sharedLedger, digest } from './receipts.mjs';
 import { accessReady, activeFile, get, progress } from './progress.mjs';
 import { openBatch, batchStatus, dispatchGrant, inspectPage, recoveryTab, authorize, matchesQuestion, summarize } from './batch.mjs';
 import { confirmOffer, confirmHome } from './browser.mjs';
 import { planOffers, readDecision } from './luna.mjs';
 import { connectReads, decideWithLuna, readBatch, readGroup, refreshBalances } from './reads.mjs';
+import { recordFeedback } from './delivery.mjs';
 import { timer } from './timing.mjs';
 
 export async function selectionStep(grant, action) {
@@ -27,20 +26,26 @@ async function runStep(grant, action) {
     process.env.CI ||
     process.env.NODE_TEST_CONTEXT ||
     grant?.fixture ||
-    grant?.mode !== 'authorized' ||
+    grant?.mode !== 'authorized' || !grant.batch ||
     grant.check?.() !== true
   )
     throw Error('缺当前正式授权');
   const input = sanitizeWorkflowEvidence(action, 'selection');
   const reviewing = Object.hasOwn(grant, 'reviewCase');
   if (reviewing && (!grant.reviewCase || input.op !== 'answer' || grant.reviewCase !== input.answer?.id ||
-      input.answer?.correct || input.answer?.quotes || input.answer?.terms || input.answer?.reuse))
+      input.answer?.correct || input.answer?.quotes || input.answer?.listing || input.answer?.terms || input.answer?.reuse))
     throw Error('独审授权仅限本款事实及同版对照');
   if (grant.closeStopped && !['status', 'report', 'closeStopped'].includes(input.op))
     throw Error('中止授权仅可核对并中止原批');
   if (grant.recoverTrend && !['status', 'report', 'recoverTrend'].includes(input.op))
     throw Error('趋势恢复授权仅可核对并恢复原批');
   const { batch: id, day: asOf, target, slots, deadline, rules } = grant;
+  if (Object.hasOwn(grant, 'feedback') || input.op === 'feedback') {
+    if (!grant.feedback || input.op !== 'feedback' || Object.keys(input).length !== 1)
+      throw Error('仅限主人单独确认的原反馈');
+    using db = progress(activeFile);
+    return recordFeedback(db, id, sanitizeWorkflowEvidence(grant.feedback, 'feedback'));
+  }
   if (grant.browser?.daily && (grant.browser.daily.batch !== id ||
       input.op === 'recover1688')) throw Error('日常 Chrome 只用于本次授权新批，不能恢复暂停。');
   // Fail before constructing either writable component if it would initialize
@@ -52,11 +57,6 @@ async function runStep(grant, action) {
   }
   using resources = new globalThis.DisposableStack();
   const store = resources.adopt(new SelectionStore(ledgerFile()), (value) => value.close());
-  if (grant.diagnostic || input.op === 'diagnose') {
-    if (!grant.diagnostic || input.op !== 'diagnose' || Object.keys(input).length !== 1 || grant.closeStopped)
-      throw Error('诊断仅限本笔独立只读复查');
-    return await diagnose(store, grant);
-  }
   using db = progress(activeFile);
   const measure = timer(db, id);
   grant = { ...grant, measure };
@@ -99,26 +99,22 @@ async function runStep(grant, action) {
   if (input.op === 'reads') return await readGroup(db, store, id, input, grant);
   if (input.op === 'read' || input.op === 'balances') {
     const balances = input.op === 'balances';
-    const request = balances ? null : input.asin ? input.request : inspectPage(db, store.db, id, input).request;
-    const providers = balances ? ['sellersprite', 'sif'] : [request.provider];
     let client, connecting = false;
-    const open = async (permission) => {
+    const open = async (permission, provider) => {
+      const providers = balances ? ['sellersprite', 'sif'] : [provider];
       connecting = true;
       client = await measure('connection', () => connectReads(store, providers, permission));
       connecting = false;
       return client;
     };
     try {
-      if (!balances && input.asin) return await readBatch(db, store, open, id, input, grant);
-      const permission = dispatchGrant(db, store.db, grant);
-      await open(permission);
-      if (balances) return await refreshBalances(store, client, permission);
-      return await readBatch(db, store, client, id, input, grant);
+      if (balances) return await refreshBalances(store, open, dispatchGrant(db, store.db, grant));
+      return await readBatch(db, store, open, id, input, grant);
     } catch (error) {
-      if (balances || connecting || request.provider === 'sp_api') stop('连接、可用额度或必要 SP-API 待核实');
+      if (balances || connecting || input.request?.provider === 'sp_api') stop('连接、可用额度或必要 SP-API 待核实');
       throw error;
     } finally {
-      client?.close();
+      await client?.close();
     }
   }
   if (input.op === 'uses' || input.op === 'offers') {
@@ -128,7 +124,7 @@ async function runStep(grant, action) {
     const card = !uses && task?.id && get(db, task.id, store.db);
     if (!uses && (task?.question !== input.cardQuestion || card?.step !== 'sourcing' || !accessReady(card)))
       throw Error('未到本版货源查看步骤');
-    const next = !uses && (input.offers || input.page) && planOffers(card, input).order;
+    const next = !uses && (input.offers || input.page) && planOffers(card, input, true).order;
     const request = next?.logicalRequestId ?? input.request;
     const prepared = next ? status({ ...input, op: 'prepareOffers' }) : plan;
     const order = prepared.decisions?.[request];
@@ -189,27 +185,4 @@ async function runStep(grant, action) {
     }
   }
   return status(input);
-}
-
-async function diagnose(store, grant) {
-  const spec = diagnosticRequest(store.db, grant);
-  const client = await connectReads(store, [spec.provider], grant);
-  try {
-    client.validate(spec);
-    const check = () => {
-      if (!grant.check() || Date.now() >= grant.deadline || pauses(store.db).length ||
-          grant.day !== new Date().toISOString().slice(0, 10))
-        throw Object.assign(Error('诊断许可已失效，未发送'), { not_dispatched: true });
-    };
-    spec.beforeReserve = check;
-    const outcome = await store.executeGuardedRequest(spec, async () => ({
-      payload: await client.callTool(spec.tool_name, spec.params, { provider: spec.provider, beforeSend: check }),
-    }), grant);
-    const { id } = store.db.prepare('SELECT rowid id FROM api_request_ledger WHERE attempt_id=?').get(outcome.attempt_id);
-    const original = outcome.completed && receipt(store.db, id, spec.tool_name, spec.provider, grant.diagnostic.id);
-    const result = original && newListingRestriction(original.body, spec.params.parameters.asin, original.ref);
-    return { id, status: outcome.status, result: result?.status ?? null };
-  } finally {
-    await client.close();
-  }
 }

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { history, sharedLedger, ordinaryPage } from './receipts.mjs';
 import { presentations } from './history.mjs';
-import { timingStats } from './timing.mjs';
+import { outcomes, spending, timingStats } from './timing.mjs';
 import { progress, begin, current, get, submit, localRoot, viewSelection, batchResearch } from './progress.mjs';
 import { researchStatus } from './assessment.mjs';
 import { comparisonTask } from './comparison.mjs';
@@ -32,7 +32,15 @@ async function run(command, arg) {
     using db = viewSelection(readSelection);
     const row = db.prepare('SELECT state FROM rehearsals WHERE id=?').get(arg);
     if (!row) throw Error('缺有效批次编号');
-    return timingStats(JSON.parse(row.state));
+    const batch = JSON.parse(row.state);
+    const times = timingStats(batch);
+    let costs;
+    if (process.argv.includes('--full') && batch.dispatches && !batch.final && !batch.aborted) {
+      using ledger = sharedLedger();
+      const plan = batchStatus(db, ledger, arg);
+      costs = spending(batch, ledger, plan.reads, plan.report.cards);
+    }
+    return { ...times, outcomes: outcomes(db, batch, times.elapsedMs, costs) };
   }
   if (readSelection && !['status', 'batch', 'inspect', 'report', 'packet', 'holds', 'serve-report'].includes(command))
     throw Error('正式结果只允许读取，不能从此处派发或登记');
@@ -66,7 +74,7 @@ async function run(command, arg) {
     const state = get(db, arg, ledger);
     if (state?.step !== 'sourcing') throw Error('未到采购步骤');
     const { ref, ...selection } = input();
-    const { order: task } = planOffers(state, selection);
+    const { order: task } = planOffers(state, selection, true);
     return ref ? readDecision(ledger, task, ref) : task;
   }
   if (command === 'lookup') return lookup(ledger, input());

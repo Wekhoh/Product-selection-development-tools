@@ -354,6 +354,12 @@ export function unwrapMcpEnvelope(rawPayload) {
   return attachNoDataSentinel(bindRestrictionsScope(rawPayload), outerNoData);
 }
 
+// Missing fields on a cut response do not establish a business data gap.
+export function coverageIssue(body) {
+  if (body.truncated === true || body.page?.truncated === true || body.dataStatus === 'TRUNCATED') return 'truncated';
+  if (body.dataStatus === 'PARTIAL') return 'partial';
+}
+
 export function terminalReceiptPage(raw) {
   const body = unwrapMcpEnvelope(raw);
   if (!body || typeof body !== 'object' || body.dataStatus === 'NO_DATA') return false;

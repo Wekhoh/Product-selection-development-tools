@@ -128,6 +128,7 @@ function basket(root, spec, selection, record, cache) {
   const rows = new Map(record.rows.map((row) => [row.sku, row]));
   check(rows.size === lines.length, 'duplicate_sku');
   check(rows.has(coreEvidence?.sku) && nonemptyStr(coreEvidence.source), 'core_evidence');
+  check(typeof coreEvidence.sameUnit === 'boolean', 'confirm_core_and_sales_unit');
   let sets = Infinity;
   let subtotal = toBigRat(0);
   for (const line of lines) {
@@ -194,6 +195,8 @@ function basket(root, spec, selection, record, cache) {
     sets,
     lineTotalCny: ratToNumber(subtotal),
     factoryComplete: !extras.length,
+    selfAssembly: lines.length > 1 || record.rows.some((row) =>
+      spec.components.find((part) => part.id === row.id).perSet > row.pieces),
     extraCnyPerSet: ratToNumber(extra),
     goodsCnyPerSet: ratToNumber(addBigRat(factoryUnit, extra)),
   };
@@ -212,7 +215,7 @@ export function quote({ root, spec, selection, receipt, window } = {}, cache) {
       check([selection.difference, selection.adverse, selection.check].every(nonemptyStr), 'yellow_basis');
     if (selection.priceConflicts != null)
       check(Array.isArray(selection.priceConflicts) && selection.priceConflicts.every((c) =>
-        [c?.asin, c?.feature, c?.impact].every(nonemptyStr)), 'price_conflict');
+        c?.scope === 'price' && [c.asin, c.feature, c.impact].every(nonemptyStr)), 'price_conflict');
     check(
       nonemptyStr(spec?.asin) && count(spec.version) && Array.isArray(spec.components) && spec.components.length,
       'spec'
@@ -252,6 +255,8 @@ export function quote({ root, spec, selection, receipt, window } = {}, cache) {
       'checkout'
     );
     original(root, record.screen, true, cache);
+    const attributes = record.attributes ?? [];
+    check(Array.isArray(attributes) && attributes.every((a) => nonemptyStr(a?.name) && nonemptyStr(a.value)), 'attributes');
     const values = basket(root, spec, selection, record, cache);
     const {
       offer,
@@ -266,9 +271,11 @@ export function quote({ root, spec, selection, receipt, window } = {}, cache) {
     } = record;
     check(Array.isArray(aliases) && aliases.every(nonemptyStr), 'factory');
     return {
-      valid: true,
-      status: values.basis === 'conservative' ? 'estimated' : 'verified',
+      valid: selection.coreEvidence.sameUnit,
+      ...(!selection.coreEvidence.sameUnit && { issue: 'different_core_or_sales_unit' }),
+      status: !selection.coreEvidence.sameUnit ? 'mismatch' : values.basis === 'conservative' ? 'estimated' : 'verified',
       specHash,
+      unverifiedDocuments: attributes.filter((a) => a.unverifiedDocument === true).map(({ name, value }) => ({ name, value })),
       selection,
       receipt,
       offer,
@@ -295,8 +302,10 @@ export function quote({ root, spec, selection, receipt, window } = {}, cache) {
 
 // One supplier may appear under several shop keys or links. Merge every
 // connected group before counting so a later alias cannot create a new check.
+export const factoryKey = (id) => id?.trim().toLowerCase();
+
 function identities(offer) {
-  return new Set([offer.factory, ...offer.aliases].map((id) => id.trim().toLowerCase()));
+  return new Set([offer.factory, ...offer.aliases].map(factoryKey));
 }
 
 function supplierGroups(offers) {
@@ -347,7 +356,7 @@ function exhausted(evidence, selected, known, offers, material, root, knownOffer
       if (!nonemptyStr(row?.offer)) return false;
       seen.add(row.offer);
       if (row.offer === selected.offer && row.factory === selected.factory) found = true;
-      else if (!known.has(row.factory?.trim().toLowerCase()) && !nonemptyStr(row.mismatch)) return false;
+      else if (!known.has(factoryKey(row.factory)) && !nonemptyStr(row.mismatch)) return false;
     }
   }
   for (const saved of offerPages ?? []) {
@@ -355,7 +364,7 @@ function exhausted(evidence, selected, known, offers, material, root, knownOffer
     if (!page || page.rows.length !== saved.rows.length) return false;
     for (const row of saved.rows) {
       const entry = page.rows.find((r) => r.position === row.position && r.offer === row.offer);
-      if (!entry || (!row.inspected && !known.has(row.factory?.trim().toLowerCase()) &&
+      if (!entry || (!row.inspected && !known.has(factoryKey(row.factory)) &&
           !(row.loaded && nonemptyStr(entry.mismatch) && nonemptyStr(entry.quote) && row.title?.includes(entry.quote))))
         return false;
     }
@@ -370,11 +379,12 @@ function exhausted(evidence, selected, known, offers, material, root, knownOffer
 
 // Full calculations carry the exact comparison. A projected scenario may
 // contain just its unrounded margin.
-const reaches = (s) => s.meetsFloor ?? (Number.isFinite(s.margin) && s.margin >= rules.pre_ad_margin_floor);
-export const meetsFloor = (s) => s.applicable !== false && reaches(s);
+const reaches = (s) => Number.isFinite(s.margin) && s.margin >= rules.pre_ad_margin_floor && s.meetsFloor !== false;
+const passes = (s) => Number.isFinite(s.saleUsd) && s.saleUsd >= rules.minimum_reference_price_usd && reaches(s);
+export const meetsFloor = (s) => s.applicable !== false && passes(s);
 
 export function profitable(state) {
-  return state.supply?.action === 'continue' && state.scenarios?.some((s) => s.applicable !== false && s.meetsFloor === true);
+  return state.supply?.action === 'continue' && state.scenarios?.some(meetsFloor);
 }
 
 function bounds(offer, scenarioCount) {
@@ -383,7 +393,7 @@ function bounds(offer, scenarioCount) {
     !count(scenarioCount) ||
     !Array.isArray(scenarios) ||
     scenarios.length !== scenarioCount ||
-    !scenarios.every((s) => Number.isFinite(s?.margin) && Number.isFinite(s.contributionUsd))
+    !scenarios.every((s) => s?.applicable === false || (Number.isFinite(s?.margin) && Number.isFinite(s.contributionUsd)))
   )
     return null;
   const applicable = scenarios.filter((s) => s.applicable !== false);
@@ -393,9 +403,12 @@ function bounds(offer, scenarioCount) {
     upper: margins.length ? Math.max(...margins) : null,
     allPass: !!margins.length && applicable.every(meetsFloor),
     anyPass: applicable.some(meetsFloor),
-    unsupported: scenarios.filter((s) => s.applicable === false && (reaches(s) || !margins.length)).map((s) => s.objection),
+    unsupported: scenarios.filter((s) => s.applicable === false && passes(s)).map((s) => s.objection),
   };
 }
+
+const sameUnit = (q) => q.valid && q.selection.coreEvidence?.sameUnit === true;
+export const applicableOffer = (q) => sameUnit(q) && q.scenarios?.some((s) => s.applicable !== false);
 
 // Called again with current quotes and recalculated scenarios after any
 // correction. Do not retain a prior stop decision or a superseded high cost.
@@ -404,8 +417,8 @@ export function sourcing(
   { spec, pricesClosed, scenarioCount, exhaustion, thirdLead, material, root, knownOffers, offerPages } = {}
 ) {
   const specHash = specKey(spec);
-  const usable = offers.filter((q) => q?.valid && q.specHash === specHash && positive(q.goodsCnyPerSet));
-  const groups = supplierGroups(usable);
+  const checked = offers.filter((q) => q?.specHash === specHash && positive(q.goodsCnyPerSet));
+  const groups = supplierGroups(checked);
   if (groups.length > rules.max_1688_factories_to_check) throw Error('超出供应商调查上限');
   const lead =
     thirdLead?.specHash === specHash &&
@@ -415,21 +428,27 @@ export function sourcing(
     nonemptyStr(thirdLead.factory);
   if (
     groups.length === rules.max_1688_factories_to_check &&
-    !(lead && usable.some((q) => q.offer === thirdLead.offer && q.factory === thirdLead.factory))
+    !(lead && checked.some((q) => q.offer === thirdLead.offer && q.factory === thirdLead.factory))
   )
     throw Error('第三家必须对应已核准线索');
+  const checkThird = groups.length === rules.max_1688_factories_to_check - 1 && lead &&
+    groups.every((group) => !group.has('offer:' + thirdLead.offer) && !group.has(factoryKey(thirdLead.factory)));
+  const usable = checked.filter(applicableOffer);
+  const counted = groups.filter((g) => usable.some((q) => g.has('offer:' + q.offer)));
   const reliable = (q) => q.factoryComplete && q.basis !== 'conservative';
   const cheapest = (list) => list.toSorted((a, b) =>
     a.goodsCnyPerSet - b.goodsCnyPerSet || Number(reliable(b)) - Number(reliable(a)))[0] ?? null;
   // A lower quote cannot supply a more expensive kit's selling features.
   // Among offers that can support a passing scenario keep the lowest cost.
-  const ranges = new Map(usable.map((q) => [q, bounds(q, scenarioCount)]));
+  const ranges = new Map(checked.filter(sameUnit).map((q) => [q, bounds(q, scenarioCount)]));
   const passing = usable.filter((q) => ranges.get(q)?.anyPass);
   const selected = cheapest(passing.length ? passing : usable);
-  const result = { selected, factories: groups.length, lower: null, upper: null };
-  if (!selected) return { ...result, action: 'wait_quote' };
+  const result = { selected, checkedFactories: groups.length, factories: counted.length, lower: null, upper: null };
+  if (!selected) return { ...result, action: checkThird ? 'check_third' : 'wait_quote' };
   const range = ranges.get(selected);
-  if (pricesClosed !== true || !range) return { ...result, action: 'wait_cost' };
+  // Missing fees on a different applicable price can still reverse a rejection.
+  if (pricesClosed !== true || (!passing.length && usable.some((q) => !ranges.get(q))))
+    return { ...result, action: 'wait_cost' };
 
   const comparison = reliable(selected) ? null : cheapest(usable.filter(reliable));
   const other = ranges.get(comparison);
@@ -440,22 +459,16 @@ export function sourcing(
     onlyEstimatePasses: other ? !other.anyPass && range.anyPass : null,
     crossing: !range.allPass && range.anyPass,
   };
-  if (groups.length < rules.min_1688_factories_before_cost_kill) {
-    if (reliable(selected) && range.allPass) return { ...report, action: 'continue' };
-    if (!exhausted(exhaustion, selected, groups[0], offers, material, root, knownOffers, offerPages))
+  if (counted.length < rules.min_1688_factories_before_cost_kill && reliable(selected) && range.allPass)
+    return { ...report, action: 'continue' };
+  if (checkThird) return { ...report, action: 'check_third' };
+  if (counted.length < rules.min_1688_factories_before_cost_kill) {
+    if (!exhausted(exhaustion, selected, counted[0], offers, material, root, knownOffers, offerPages))
       return { ...report, action: 'check_second' };
     report.exhaustion = exhaustion;
-  } else if (
-    groups.length < rules.max_1688_factories_to_check &&
-    lead &&
-    groups.every(
-      (group) => !group.has('offer:' + thirdLead.offer) && !group.has(thirdLead.factory.trim().toLowerCase())
-    )
-  ) {
-    return { ...report, action: 'check_third' };
   }
   if (!range.anyPass) {
-    const lead = cheapest(usable.filter((q) => ranges.get(q)?.unsupported.length));
+    const lead = cheapest([...ranges.keys()].filter((q) => ranges.get(q)?.unsupported.length));
     if (lead) return { ...report, selected: lead, ...ranges.get(lead), action: 'lead' };
   }
   // A high estimate proves a pass at that cost, never a definite failure.

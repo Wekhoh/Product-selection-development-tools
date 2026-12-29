@@ -40,6 +40,7 @@ function discovery(coverage) {
 function milestones(report) {
   const t = report.timing ?? { firstVisible: report.firstVisible };
   const formal = report.registered && report.mode === 'selection';
+  const ss = (report.spending ?? report.aborted?.spending)?.sellersprite;
   return [
     '北京时间 · 首张签审 ' + time(t.firstReviewed) + '，可见 ' + time(t.firstVisible),
     '第五张签审 ' + time(t.fifthReviewed) + '，可见 ' + time(t.fifthVisible),
@@ -47,6 +48,9 @@ function milestones(report) {
     '授权截止 ' + time(report.deadline),
     formal && '正式登记 ' + time(report.checkedAt) + '，共 ' + count(report.formalDeliveries) +
       '，其中 120 分钟后登记 ' + count(report.formalAfter120) + '，授权截止后登记 ' + count(report.afterDeadline),
+    ss && ('卖家精灵已核 ' + ss.known + ' 点，其中发现 ' + ss.discovery + ' 点' +
+      (ss.held ? '，另有 ' + ss.held + ' 笔待核' : formal && report.formalDeliveries
+        ? '，平均每张登记卡 ' + Number((ss.known / report.formalDeliveries).toFixed(2)) + ' 点' : '')),
     nonemptyStr(report.closeReason) && '收口原因 · ' + sanitizeDiagnosticText(report.closeReason),
     nonemptyStr(report.pause) && '停派原因 · ' + sanitizeDiagnosticText(report.pause),
     report.aborted && '中止时间 · ' + time(report.aborted.at) + '，' + sanitizeDiagnosticText(report.aborted.reason),

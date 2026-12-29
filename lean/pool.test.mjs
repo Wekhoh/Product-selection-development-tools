@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { pool, observe, opportunities, purchase, classification, shortlist, compare, reserve } from './pool.mjs';
+import { digest } from './receipts.mjs';
+import { pool, applyStops, observe, opportunities, purchase, classification, shortlist, compare, reserve } from './pool.mjs';
 
 const row = (i) => ({
   asin: 'B' + String(i).padStart(9, '0'),
@@ -53,7 +54,7 @@ test('same need counts once, unknown and different kits remain, historical stops
   assert.deepEqual(shown(p), []);
   const decisions = {};
   for (const i of [1, 2, 3])
-    decisions[row(i).asin] = { quote: 'panels', opportunity: i < 3 ? 'two' : 'four', reason: 'package count' };
+    decisions[row(i).asin] = { quote: 'panels', unit: 'pack', opportunity: i < 3 ? 'two' : 'four', reason: 'package count' };
   observe(
     p,
     {
@@ -116,7 +117,7 @@ test('an old sighting is not a ban, a deferred kit with no ASIN is held, alterna
   const list = pool(),
     same = 'same';
   const decisions = Object.fromEntries(
-    [1, 2].map((i) => [row(i).asin, { quote: 'pair', reason: 'only colour', opportunity: same }])
+    [1, 2].map((i) => [row(i).asin, { quote: 'pair', reason: 'only colour', opportunity: same, unit: 'pair' }])
   );
   decisions[row(3).asin] = { match: 'held-kit' };
   observe(
@@ -241,15 +242,53 @@ test('same volume, different sale units, colour variants and replacement of a bl
     ...row(i), title: '120 L basket ' + colour, parent: 'B000000888', sku: i === 2 ? 'two pack' : 'single',
   }));
   const decisions = Object.fromEntries(rows.map(({ asin, sku }) => [asin,
-    { quote: '120 L basket', reason: 'different set cost or only colour', opportunity: sku }]));
+    { quote: '120 L basket', reason: 'different set cost or only colour', opportunity: 'basket', unit: sku }]));
   observe(list, { ...scope, rows, route: 3, ref: { hash: 'original' }, at: 1, decisions });
-  assert.deepEqual(shown(list), [rows[0].asin, rows[2].asin]);
+  assert.deepEqual(shown(list), [rows[0].asin]);
+  assert.equal(opportunities(list, scope).length, 2);
   compare(list, scope, { shown: shown(list), selected: [rows[0].asin], slots: 1, at: 10, reason: 'first basket' });
   assert.equal(opportunities(list, scope).length, 2);
   assert.deepEqual(shown(list), [rows[2].asin]);
   list.items[rows[0].asin].status = 'blocked';
   assert.equal(opportunities(list, scope).length, 2);
-  assert.ok(shown(list).includes(rows[1].asin));
+  const pair = { shown: shown(list), selected: [rows[2].asin], slots: 1, at: 12, reason: 'potentially distinct' };
+  assert.throws(() => compare(list, scope, pair), /实质差异/);
+  assert.throws(() => compare(list, scope, { ...pair, distinct: { [rows[2].asin]:
+    { quote: rows[2].asin, reason: 'new link' } } }), /实质差异/);
+  compare(list, scope, { ...pair, distinct: { [rows[2].asin]: { quote: 'two pack', reason: 'separate economics' } } });
+  assert.deepEqual(shown(list), [rows[1].asin]);
+});
+
+test('an unverified size rotates without inheriting a delivery, an exact historical match still stops', () => {
+  const list = pool();
+  const [small, large, relisted] = [24, 32, 33].map((n) => ({
+    ...row(n), title: 'magnetic tumbler ' + (n === 32 ? 32 : 24) + 'oz', parent: 'P' + n,
+  }));
+  const rows = [small, large, relisted];
+  const opportunity = 'magnetic tumbler';
+  const legacy = digest(['need', opportunity]);
+  const decisions = Object.fromEntries(rows.map(({ asin }) => [asin, { opportunity, quote: 'magnetic', reason: 'same use' }]));
+  observe(list, { ...scope, rows, decisions, route: 5, at: 1, ref: { hash: 'initial' } });
+  assert.equal(opportunities(list, scope).length, 1);
+  const pass = () => compare(list, scope, { shown: shown(list), slots: 1, selected: [], at: 2, reason: 'not now' });
+  pass();
+  assert.deepEqual(shown(list), [large.asin]);
+  pass(); pass();
+  assert.deepEqual(shown(list), []);
+  // Recreate the predecessor's broad key and inherited holds.
+  list.groups[legacy] = { first: 'old', entered: 1, last: { asin: small.asin } };
+  for (const item of Object.values(list.items)) {
+    Object.assign(item, { key: legacy, first: 'old', hold: 'delivered' });
+    delete item.display;
+    delete item.last;
+  }
+  list.items[small.asin].status = 'registered';
+  list.items[relisted.asin].match = { match: 'delivered-kit' };
+  applyStops(list, [{ asin: small.asin, opportunity: legacy, reason: 'delivered', hash: 'delivered-kit' }]);
+  assert.deepEqual(shown(list), [large.asin]);
+  assert.equal(shortlist(list, scope)[0].related.length, 2);
+  assert.equal(opportunities(list, { ...scope, onlyNew: true }).length, 0);
+  assert.equal(list.items[relisted.asin].hold, 'delivered');
 });
 
 test('reserve credits previews once, caps optional expansion and reopens only on an actual crossing', () => {

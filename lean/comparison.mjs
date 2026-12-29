@@ -1,7 +1,7 @@
 import { digest, evidencePages, ordinaryPage, readStatus } from './receipts.mjs';
 import { priceFromOriginals, purchaseEvidence, sifPurchase } from './prices.mjs';
+import { familyRow } from './domestic-us.mjs';
 import { nonemptyStr } from '../src/utils/objects.mjs';
-import { validEvidenceDate } from '../src/utils/dates.mjs';
 
 export function marketPages(ledger, ids, day) {
   const pages = ids.map((id) => ordinaryPage(ledger, id));
@@ -52,7 +52,7 @@ export function choose(row, choice) {
 
 // Use one observation for each fact. Never pair a bucket with a sibling's
 // date, or a monthly number with a representative flag from a different row.
-function mergeChild(rows, day) {
+function mergeChild(rows, day, supporting = []) {
   const parents = new Set(rows.map((r) => r.parent).filter(nonemptyStr));
   const current = rows[0];
   const common = { ...current, clearance: rows.some((r) => r.clearance === true) };
@@ -61,7 +61,7 @@ function mergeChild(rows, day) {
   if (new Set(variants.map((r) => digest(r.sku))).size > 1) return { ...common, conflict: 'sku' };
   const price = rows.find((r) => Number.isFinite(r.price) && r.price > 0);
   const birth = rows.find((r) => r.availableDate);
-  const purchases = rows.map((row) => ({ row, ...purchaseEvidence(row, day) }));
+  const purchases = [...rows, ...supporting].map((row) => ({ row, ...purchaseEvidence(row, day) }));
   const bucket = purchases.filter((p) => p.source === 'amzUnit').sort((a, b) => b.day.localeCompare(a.day))[0];
   const estimate = bucket ? null : purchases.find((p) => p.source === 'representative_variant');
   const identity = (bucket ?? estimate)?.row ?? current;
@@ -69,41 +69,54 @@ function mergeChild(rows, day) {
     ...common, parent: [...parents][0], availableDate: birth?.availableDate, sku: variants[0]?.sku,
     bestSellingVariant: identity.bestSellingVariant, variations: identity.variations,
     price: price?.price, priceOrigin: price?.origin,
-    amzUnit: bucket?.units, amzUnitDate: bucket?.day, amzOrigin: bucket?.origin,
+    amzUnit: bucket?.units, amzUnitDate: bucket?.row.amzUnitDate, amzOrigin: bucket?.origin,
+    observedAt: identity.observedAt,
     monthlySales: estimate?.units, monthlySalesScope: estimate?.source, salesOrigin: estimate?.origin,
   };
 }
 
 export function comparisonRows(ledger, state) {
   const { discoveries, pages } = evidencePages(ledger, state);
-  const source = ledger.prepare('SELECT coalesce(finished_at,created_at) at FROM api_request_ledger WHERE rowid=?');
   const market = new Map();
-  for (const { ref, rows } of pages) {
-    const { at } = source.get(ref.id);
-    const time = validEvidenceDate(at) ? Date.parse(at) : 0;
+  function add(row, { ref, observedAt }, path) {
+    if (!nonemptyStr(row.asin)) throw Error('普通页商品缺少子体身份');
+    if (!market.has(row.asin)) market.set(row.asin, []);
+    market.get(row.asin).push({ ...row, origin: { id: ref.id, path }, observedAt });
+  }
+  for (const page of pages) page.rows.forEach((row, index) => add(row, page, 'items[' + index + ']'));
+  for (const page of discoveries) add(page.row, page, page.path);
+  // Discovery can fill demand for a child the ordinary search already
+  // contains. It cannot add a peer or replace its observed price.
+  const supporting = new Map();
+  for (const { rows, ref, observedAt, dataMode } of discoveries) {
+    if (dataMode !== 'NEAR_30_DAYS') continue;
     rows.forEach((row, index) => {
-      if (!nonemptyStr(row.asin)) throw Error('普通页商品缺少子体身份');
-      if (!market.has(row.asin)) market.set(row.asin, []);
-      market.get(row.asin).push({ ...row, origin: { id: ref.id, path: 'items[' + index + ']' }, time });
+      if (row.asin === state.asin || !row.parent || familyRow(row) || !market.has(row.asin)) return;
+      if (!market.get(row.asin).every((p) => p.parent === row.parent &&
+          (p.sku != null && row.sku != null ? digest(p.sku) === digest(row.sku) : p.title === row.title))) return;
+      if (!supporting.has(row.asin)) supporting.set(row.asin, []);
+      supporting.get(row.asin).push({ ...row, origin: { id: ref.id, path: 'items[' + index + ']' }, observedAt });
     });
   }
-  // The target is allowed to come from discovery. Keep its known family
-  // and age even if a projected ordinary row omits those fields.
-  for (const { ref, row, path } of discoveries) {
-    if (!market.has(row.asin)) market.set(row.asin, []);
-    const { at } = source.get(ref.id);
-    market.get(row.asin).push({ ...row, origin: { id: ref.id, path }, time: validEvidenceDate(at) ? Date.parse(at) : 0 });
-  }
   for (const [asin, observations] of market) {
-    observations.sort((a, b) => b.time - a.time || b.origin.id - a.origin.id);
-    market.set(asin, mergeChild(observations, state.asOf));
+    observations.sort((a, b) => (Date.parse(b.observedAt) || 0) - (Date.parse(a.observedAt) || 0) || b.origin.id - a.origin.id);
+    market.set(asin, mergeChild(observations, state.asOf, supporting.get(asin)));
   }
+  // A parent rollup may appear as a priced row alongside the actual colours.
+  // Keep it traceable without presenting it as a purchasable child.
+  const summaries = new Set();
+  for (const row of market.values()) {
+    if (familyRow(row) || (row.asin !== row.parent && market.has(row.parent))) summaries.add(row.parent);
+  }
+  if (summaries.has(state.asin)) throw Error('目标是父体汇总行，须先核实实际子体');
+  for (const id of summaries) market.delete(id);
   const all = new Map(market);
   for (const { rows } of discoveries) for (const row of rows) {
+    if (summaries.has(row.asin) || familyRow(row)) continue;
     if (!all.has(row.asin)) all.set(row.asin, row);
     else if (row.clearance === true) all.set(row.asin, { ...all.get(row.asin), clearance: true });
   }
-  return { market, all };
+  return { market, all, summaries: [...summaries] };
 }
 
 function families(market, target) {
@@ -114,7 +127,7 @@ function families(market, target) {
 
 export function comparisonTask(ledger, state, full = false) {
   const attached = attachPages(ledger, state);
-  const { market } = comparisonRows(ledger, attached);
+  const { market, summaries } = comparisonRows(ledger, attached);
   const groups = [];
   let count = 0;
   for (const [parent, rows] of families(market, state.asin)) {
@@ -132,7 +145,7 @@ export function comparisonTask(ledger, state, full = false) {
     groups.push(group);
     count += children.length;
   }
-  return { pages: attached.pages, count, families: groups };
+  return { pages: attached.pages, count, families: groups, summaries };
 }
 
 // Validate a parent shorthand against exactly this roster. Persist concrete

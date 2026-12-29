@@ -50,7 +50,7 @@ function fixture(t) {
     target: original.rows[0],
     pages: [original.ref],
     facts: { asin, returnRate: 0.05 },
-    scenarios: [{ margin: 0.3, contributionUsd: 10, meetsFloor: true, returnRate: 0.05 }],
+    scenarios: [{ saleUsd: 40, margin: 0.3, contributionUsd: 10, meetsFloor: true, returnRate: 0.05 }],
   };
   const checks = {
     asin,
@@ -125,6 +125,13 @@ test('public checks, red warning, and the two grade decisions remain separate', 
   checks.access.unresolvedMandatory = true;
   assert.equal(run().risk, 'pending');
   checks.access.unresolvedMandatory = false;
+  checks.access.status = 'conditional';
+  assert.equal(run().risk, 'pending');
+  checks.access.path = 'same model lab test before listing';
+  assert.equal(run().risk, 'red');
+  checks.access.status = 'no_path';
+  assert.equal(run().outcome, 'excluded');
+  checks.access.status = 'clear';
   checks.rights.sources[0].day = '2026-12-21';
   assert.equal(run().risk, 'pending');
   checks.rights.sources[0] = source('design');
@@ -236,7 +243,7 @@ test('one matching category report, independent missing fields and dates', (t) =
     categoryId: nodeIdPath,
     sampleProducts: 100,
     sampleStatus: 'OK',
-    periodEnd: day,
+    periodStart: '2026-11-21', periodEnd: day,
     dataRange: 'LAST_30_DAYS',
     totalSales: 42400,
     competition: 0.513,
@@ -253,6 +260,18 @@ test('one matching category report, independent missing fields and dates', (t) =
   assert.equal(result.evidenceRefs[10][0].id, category);
   assert.deepEqual(result.evidenceRefs[10].map((r) => r.path), ['newCount', 'sampleProducts']);
   assert.equal(result.evidenceRefs[9], undefined);
+  const local = { ...report, sellerConcentration: 0.41, periodStart: '2026-11-22', periodEnd: '2026-12-21' };
+  const received = day + 'T19:48:19.580Z';
+  const snapshot = (patch, finished_at = received) => run({
+    category: add('category_report_detail', params, { ...local, ...patch }, { finished_at }),
+  }).score;
+  const six = snapshot({});
+  assert.equal(six.category.observedAt, received);
+  assert.ok([4, 7, 8, 9, 10, 11].every((n) => six.items[n - 1].points != null));
+  assert.equal(snapshot({}, day + 'T15:59:59Z').category, null);
+  assert.equal(snapshot({}, null).category, null);
+  for (const patch of [{ periodStart: null }, { periodEnd: null }, { periodStart: day }, { dataStatus: 'TRUNCATED' },
+    { periodStart: '2026-11-23', periodEnd: '2026-12-22' }]) assert.equal(snapshot(patch).category, null);
   const stale = run({ category: add('category_report_detail', params, { ...report, periodEnd: '2026-12-01' }) });
   assert.equal(stale.score.category, null);
   assert.deepEqual(stale.researchGaps.find((g) => g.status === 'period').items, [4, 7, 8, 9, 10, 11]);
@@ -274,7 +293,7 @@ test('only a matching unsettled batch read defers review, then the same answer u
   const { state, ledger, checks, add, run } = fixture(t);
   const tool = 'category_report_detail';
   const params = { dataRange: 'LAST_30_DAYS', sampleCount: 100, topN: 10, newReleaseNum: 3, node_paths: [nodeIdPath] };
-  const report = { categoryId: nodeIdPath, dataRange: params.dataRange, periodEnd: day, sampleProducts: 100,
+  const report = { categoryId: nodeIdPath, dataRange: params.dataRange, periodStart: '2026-11-21', periodEnd: day, sampleProducts: 100,
     sampleStatus: 'OK', totalSales: 42400 };
   const other = add(tool, { ...params, node_paths: ['40:50'] }, {}, { status: 'in_flight' });
   const failed = add(tool, params, {}, { status: 'failed' });
@@ -306,12 +325,13 @@ test('five offset snapshots survive a calendar-only category mismatch, retaining
   state.batch = 'one';
   const category = add('category_report_detail', {
     categoryId: nodeIdPath, dataRange: 'LAST_30_DAYS', sampleCount: 100, topN: 10, newReleaseNum: 3,
-  }, { categoryId: nodeIdPath, dataRange: 'LAST_30_DAYS', periodEnd: '2026-12-21', sampleProducts: 100,
+  }, { categoryId: nodeIdPath, dataRange: 'LAST_30_DAYS', periodStart: '2026-11-22', periodEnd: '2026-12-21', sampleProducts: 100,
     sampleStatus: 'OK', totalSales: 42000, newCount: 2, competition: 0.7 });
   const categoryRead = entry(category, 'category_report_detail');
   const primary = 'keyword_asin_list', params = { asins: [asin], variationScope: 'CURRENT' };
   const brands = ['alpha bottle', 'alpha', 'alpha pro', 'alpha small'];
-  const make = (items, periodEnd) => add(primary, params, { periodEnd, dataRange: 'LAST_30_DAYS', items });
+  const make = (items, periodEnd) => add(primary, params, { periodEnd, dataRange: 'LAST_30_DAYS', items },
+    { finished_at: day + 'T19:48:05Z' });
   const other = make([{ keyword, trafficShare: 1 }], day);
   state.batchReads = [{ ...entry(other, primary), batch: 'other' }];
   for (const [positive, total] of [[38, 1.0004], [61, 1.0003], [48, 0.9997], [91, 1.0004], [17, 1]]) {
@@ -342,6 +362,15 @@ test('five offset snapshots survive a calendar-only category mismatch, retaining
   assert.equal(run().reverseStatus, 'ambiguous');
   assert.equal(run({ reverse: other }).reverseStatus, 'observed');
   state.batchReads = [];
+  const tiny = { asin, trafficShare: 0.000031 };
+  state.reads = [entry(make([{ keyword, trafficShare: 0, matchedAsins: [tiny] },
+    { keyword: 'sibling', trafficShare: 1, matchedAsins: [{ ...tiny, asin: parent }] }], day), primary)];
+  const specific = run({ judgements: { 6: trafficGrade } });
+  assert.equal(specific.trafficEvidence.totalShare, tiny.trafficShare);
+  assert.equal(specific.evidenceRefs[6][0].path, 'items[0].matchedAsins[0].trafficShare');
+  assert.equal(item(specific, 3), null);
+  state.reads = [entry(make([{ keyword, trafficShare: 1 }], day + 'T19:49:00Z'), primary)];
+  assert.equal(run().reverseStatus, 'period');
   state.reads = [entry(make([{ keyword, trafficShare: 1 }], day + 'T03:48:00'), primary)];
   assert.equal(run().reverseStatus, 'period');
 });
@@ -390,9 +419,43 @@ test('choose generic terms before price or trend, reuse by word and fill only th
   state.batchReads = [{ ...entry(sameBatch, promotion), asin: 'B000000099' }];
   const combined = run();
   assert.equal(combined.score.bid.price, 0.695);
+  state.batchReads.push(entry(demand, trend));
+  const web = { keyword: generic, gprop: 'WEB' };
+  assert.throws(() => check('keyword_google_trend', web), /站内/);
+  assert.doesNotThrow(() => check('keyword_google_trend', web, { ...choice, trendGap: 'unresolved seasonality' }));
+  const changed = { ...state, version: 2, reads: state.reads.map((r) => ({ ...r, version: 1 })) };
+  const fresh = researchStatus(ledger, changed);
+  assert.deepEqual([fresh.keywords, fresh.mainKeyword, fresh.bids, fresh.demand], [[], undefined, [], []]);
+  assert.equal(researchStatus(ledger, changed, { keywords: [keyword] }).bids[0].exactPpc, 0.35);
   assert.ok(combined.refs.some((r) => r.id === sameBatch));
   assert.ok(combined.evidenceRefs[3].some((r) => r.id === sameBatch && r.keyword === generic));
   assert.throws(() => check(promotion, { keywords: [generic] }), /精准价/);
+});
+
+test('cut reverse and bid pages do not justify SIF lookups but retain attributable fields', (t) => {
+  const { state, add, ledger, run } = fixture(t);
+  const keywords = [keyword], seller = 'keyword_batch_info', primary = 'keyword_asin_list';
+  const check = (tool, params) => checkResearchRead(ledger, state, { tool, params, evidence: { keywords } });
+  for (const [cut, items, status] of [
+    [{ page: { truncated: true } }, [], 'truncated'],
+    [{ truncated: true, dataStatus: 'NO_DATA' }, [], 'truncated'],
+    [{ dataStatus: 'PARTIAL' }, [{ keyword, trafficShare: 0, exactPpc: 0 }], 'partial'],
+  ]) {
+    const reverse = add(primary, { asins: [asin], variationScope: 'CURRENT' }, { dataRange: 'LAST_30_DAYS', items, ...cut });
+    const bids = add(seller, { keywords }, { items, ...cut });
+    state.reads = [entry(reverse, primary), entry(bids, seller, { keywords })];
+    assert.throws(() => check('market_get_asin_keyword_signals',
+      { asin, listingSearch: false, time_type: 'lately', time_value: '30' }), /补反查/);
+    assert.throws(() => check('market_assess_keyword_promotion', { keywords }), /精准价/);
+    assert.equal(run().reverseStatus, status);
+    assert.equal(researchStatus(ledger, state).bids[0].sellerStatus, status);
+  }
+  const items = [{ keyword, trafficShare: 0.3, exactPpc: 0.8 }];
+  state.reads = [entry(add(primary, { asins: [asin], variationScope: 'CURRENT' },
+    { dataRange: 'LAST_30_DAYS', items, truncated: true }), primary),
+    entry(add(seller, { keywords }, { items, dataStatus: 'TRUNCATED' }), seller, { keywords })];
+  assert.equal(run().trafficEvidence.totalShare, 0.3);
+  assert.equal(researchStatus(ledger, state).bids[0].exactPpc, 0.8);
 });
 
 test('bids require sourced words, month series preserve zero and actual traffic stays separate', (t) => {
@@ -460,7 +523,15 @@ test('bids require sourced words, month series preserve zero and actual traffic 
   assert.deepEqual(run({ ...fields, bidSif: failed }).evidenceRefs[3], result.evidenceRefs[3]);
   assert.equal(item(result, 5), 4);
   assert.equal(item(result, 6), null);
-  assert.equal(result.demand[0].count, 3);
+  assert.partialDeepStrictEqual(result.demand[0], { count: 3, absentMonths: 11, missing: 12 });
+  for (const [dataStatus, status] of [['PARTIAL', 'partial'], ['TRUNCATED', 'truncated']]) {
+    const web = add('keyword_google_trend', { keyword }, { keyword, gprop: 'WEB', dataStatus, coverageRate: 1,
+      requestedEndDate: day, series: { interest: [{ date: '2026-08-02', value: 100 }] } });
+    const alone = run({ ...fields, trend: undefined, web });
+    assert.partialDeepStrictEqual(alone.demand[0], { status, through: '2026-08-02', requestedThrough: day });
+    assert.equal(item(alone, 5), null);
+    assert.equal(item(run({ ...fields, web }), 5), 4);
+  }
   const short = add('keyword_trend', { keyword }, { keyword, granularity: 'MONTH', page: { truncated: true },
     series: { purchaseVolume: [{ date: '2026-11', value: 0 }] } });
   const truncated = run({ ...fields, trend: short });
@@ -626,7 +697,7 @@ test('21 scores trace to the chosen scenario, real source keys, child and cohort
   ] }, sif);
   const category = add('category_report_detail',
     { datarange: 'LAST_30_DAYS', samplecount: 100, topn: 10, newreleasenum: 3, node_paths: [nodeIdPath] },
-    { categoryId: nodeIdPath, sampleProducts: 100, sampleStatus: 'OK', periodEnd: day, dataRange: 'LAST_30_DAYS',
+    { categoryId: nodeIdPath, sampleProducts: 100, sampleStatus: 'OK', periodStart: '2026-11-21', periodEnd: day, dataRange: 'LAST_30_DAYS',
       totalSales: 41000, competition: 0.5, brandConcentration: 0.56, sellerConcentration: 0.62, newCount: 6,
       newSalesRatio: 0.03 });
   const trend = add('keyword_trend', { keyword }, { keyword, granularity: 'MONTH',

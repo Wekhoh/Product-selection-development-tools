@@ -1,17 +1,21 @@
 import { optionalReceipt, readStatus } from './receipts.mjs';
-import { evidenceDay } from '../src/utils/dates.mjs';
+import { BUSINESS_THRESHOLDS as limits } from '../src/business-thresholds.mjs';
+import { calendarDaysBetweenIso, evidenceDay, sellerSnapshotAge } from '../src/utils/dates.mjs';
+import { coverageIssue } from '../src/adapters/mcp-envelope.mjs';
 import { nonemptyStr } from '../src/utils/objects.mjs';
 
 export const wordKey = (word) => nonemptyStr(word) ? word.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ') : '';
 export const providerFor = (tool) => /^(market|ops)_/.test(tool) ? 'sif' : 'sellersprite';
 const bids = ['keyword_batch_info', 'market_assess_keyword_promotion'];
 const trends = ['keyword_trend', 'keyword_google_trend'];
+export const bindsSelection = (tool) => bids.includes(tool) || trends.includes(tool) || tool === 'ops_get_listing_traffic_overview';
 
 // The host supplies the batch membership. Match the request before opening
 // the payload, so other cases' originals never enter this case by proximity.
 export function researchSources(ledger, state, reuseId) {
-  const own = (state.reads ?? []).filter((e) => (!e.batch || e.batch === state.batch) && (!e.step || e.step === 'research'));
-  const rows = [...own, ...(state.batchReads ?? [])].filter((e) =>
+  const history = (state.reads ?? []).filter((e) => (!e.batch || e.batch === state.batch) && (!e.step || e.step === 'research'));
+  const own = history.filter((e) => e.version == null || e.version === state.version);
+  const rows = [...history, ...(state.batchReads ?? [])].filter((e) =>
     (!e.batch || e.batch === state.batch) && (!e.step || e.step === 'research' ||
       (e.step === 'discovery' && e.tool === 'keyword_batch_info')));
   const query = ledger.prepare(`SELECT provider, tool_name tool, marketplace, account_scope account, mode,
@@ -50,13 +54,18 @@ export function researchSources(ledger, state, reuseId) {
     if ((body.marketplace && body.marketplace !== 'US') || (body.country && body.country !== 'US'))
       throw Error('评分原件站点不符 ' + id);
     const end = evidenceDay(body.periodEnd);
-    const current = tool === 'category_report_detail' || tool === 'keyword_asin_list';
-    if (body.periodEnd != null && (!end || end > state.asOf || (current && end !== state.asOf))) {
+    const category = tool === 'category_report_detail';
+    if (raw.failed) raw.issue = 'failed';
+    else if (body.dataStatus === 'NO_DATA') raw.issue = coverageIssue(body) ?? 'NO_DATA';
+    else if (category ? !raw.observedAt ||
+        sellerSnapshotAge(body.periodEnd, raw.observedAt, state.asOf) !== 0 ||
+        calendarDaysBetweenIso(evidenceDay(body.periodStart), end) !== limits.monthly_sales_days_basis - 1
+      : body.periodEnd != null && (!end || end > state.asOf || (tool === 'keyword_asin_list' && end !== state.asOf) ||
+        (raw.observedAt && body.periodEnd.includes('T') && Date.parse(body.periodEnd) > Date.parse(raw.observedAt)))) {
       raw.issue = 'period';
-      raw.periodEnd = body.periodEnd;
+      raw.period = { periodStart: body.periodStart, periodEnd: body.periodEnd, observedAt: raw.observedAt };
       raw.body = {};
-    } else if (raw.failed) raw.issue = 'failed';
-    else if (body.dataStatus === 'NO_DATA') raw.issue = 'NO_DATA';
+    }
     originals.set(id, raw);
     return raw;
   }
@@ -83,7 +92,7 @@ export function researchSources(ledger, state, reuseId) {
     }
     return read(valid[0] ?? ids[0], tool);
   }
-  return { own, refs, researchGaps, pending, gap, request, find, read, pick };
+  return { own, history, refs, researchGaps, pending, gap, request, find, read, pick };
 }
 
 // Use the choices made at dispatch, never another case's choices. The

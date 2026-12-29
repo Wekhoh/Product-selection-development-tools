@@ -336,7 +336,8 @@ test('按高成本估算保留实付与运费，每个售价的余量、券费�
   card.supply.onlyEstimatePasses = true;
   card.supply.comparison = { goodsCnyPerSet: 45, scenarios: [{ margin: 0.29 }, { margin: 0.23 }] };
   card.facts.restriction = { status: 'brand_only' };
-  card.demand = [{ channel: 'MONTH', metric: 'purchaseVolume', status: 'truncated' }];
+  card.demand = [{ channel: 'MONTH', metric: 'purchaseVolume', status: 'truncated' },
+    { channel: 'MONTH', metric: 'searchVolume', status: 'observed', absentMonths: 1, missing: 3 }];
   card.prices.target = { ...card.prices.peers[0], asin: card.asin, usd: 40 };
   card.prices.peers.push(
     { ...card.prices.peers[0], asin: 'TEST000004', usd: 25 },
@@ -366,7 +367,7 @@ test('按高成本估算保留实付与运费，每个售价的余量、券费�
   assert.match(html, /裸货 ¥6000.00.*&lt;200件&gt;.*实付商品金额 ¥5432.00.*国内运费另列 ¥80.00/);
   assert.match(read('money'), /每套成本余量.*\+\$1\.60.*−\$0\.35.*费用不变.*不能当作可降价幅度/);
   assert.match(read('money'), /优惠券费用.*\$0\.00.*未知，暂未扣/);
-  assert.match(read('score'), /月购买量数据截断/);
+  assert.match(read('score'), /月购买量数据截断.*月搜索量.*缺 1 个月的记录.*2 个空值/);
   assert.match(read('market'), /\$25\.00.*低于价线.*请求失败.*数据截断.*自然流量占比.*0\.00%/);
   assert.match(read('risk'), /限制该品牌刊登/);
   assert.match(read('sample'), /齐套对照.*¥45\.00.*23\.00%–29\.00%/);
@@ -643,8 +644,10 @@ test('同一入口增改、重排、撤回、故障恢复和定稿，旧详情�
   Object.assign(report.timing, { fifthReviewed: at(127), fifthVisible: at(128) });
   report.cards.push(makeCard(5));
   Object.assign(report, { shortfall: 0, registered: true, formalDeliveries: 5, checkedAt: at(129), afterDeadline: 0 });
+  report.spending = { sellersprite: { known: 70, discovery: 6, held: 0 } };
   const frozen = structuredClone(report);
   await handlers.tick();
+  assert.match(root.textContent, /已核 70 点，其中发现 6 点，平均每张登记卡 14 点/);
   assert.match(root.textContent, /第五张签审 .*10:07:00.000，可见 .*10:08:00.000.*120 分钟有效 4 张/);
   assert.match(root.textContent, /授权截止 .*10:10:00.000.*正式登记 .*10:09:00.000，共 5 张/);
   assert.equal(handlers.tick, undefined);

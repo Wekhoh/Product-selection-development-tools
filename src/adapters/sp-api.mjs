@@ -272,11 +272,13 @@ export function newListingRestriction(body, asin, ref) {
     'single_asin_recall_scope_check',
     'category_or_product_approval',
     'unknown_restriction_needs_review',
+    'existing_listing',
     'competitor_brand_only',
   ];
   const scope = precedence.find((name) => scopes.has(name)) ?? 'clear';
   const known = { clear: 'clear', competitor_brand_only: 'brand_only', hard_category_ban: 'prohibited' };
-  return { asin, scope, status: known[scope] ?? 'pending', evidence: ref };
+  return { asin, scope, status: known[scope] ?? 'pending', evidence: ref, condition: 'new_new',
+    restrictions: [...scopes] };
 }
 
 // NOT_ELIGIBLE can concern a particular brand or account. Neither the code
@@ -291,8 +293,12 @@ function restrictionScope(reason) {
     return 'single_asin_recall_scope_check';
   const ban =
     /^(?:(?:the )?sale of )?this (?:product(?: type)?|category|item) is (?:prohibited|banned|not permitted|illegal)(?: for sale)?(?: on Amazon(?:\.com)?| in the United States)?$/i;
-  if (code !== 'APPROVAL_REQUIRED' && message.split(/[.!?;](?:\s+|$)/).some((part) => ban.test(part)))
-    return 'hard_category_ban';
+  if (code !== 'APPROVAL_REQUIRED') {
+    const bans = message.split(/[.!?;](?:\s+|$)/).filter((part) => ban.test(part));
+    if (bans.some((part) => /product type|category|sale of this|in the United States/i.test(part)))
+      return 'hard_category_ban';
+    if (bans.length) return 'unknown_restriction_needs_review';
+  }
 
   // A brand exception only applies if it accounts for the entire reason.
   const contribution =
@@ -306,6 +312,9 @@ function restrictionScope(reason) {
         /^this brand is (?:prohibited|restricted|gated)(?: for unauthorized sellers?)?\.?$/i.test(message)))
   )
     return 'competitor_brand_only';
+  if (['APPROVAL_REQUIRED', 'NOT_ELIGIBLE'].includes(code) &&
+      /^(?:You need approval to list this product|This product has other listing limitations)\.?$/i.test(message))
+    return 'existing_listing';
   if (
     code === 'NOT_ELIGIBLE' ||
     code === 'APPROVAL_REQUIRED' ||

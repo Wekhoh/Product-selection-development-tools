@@ -1,6 +1,6 @@
 /* The comparison desk and reader share one column grid and one type scale. */
 .rWrap{width:calc(100% - 2 * var(--pad));max-width:var(--sheetMax);margin-inline:auto}
-.readerPage{--paper:#fffefa;--line:1px solid var(--stroke);--tint:#f6efdf;--body:#1c2924}
+.readerPage{--paper:#fffefa;--line:1px solid var(--stroke);--tint:#f6efdf}
 .readerPage h1{font:680 clamp(1.88rem,2.4vw,2.44rem)/1.36 var(--display);letter-spacing:.01em;color:var(--fir)}
 .readerPage h2{font-size:1.45rem}
 .readerPage h3{font-size:1.18rem}
@@ -24,11 +24,11 @@
 .rSelect{font-weight:510;background:none;border:0;max-width:100%;line-height:1.5}
 .readerPage .xInline{margin:0;padding:0;border:0;white-space:nowrap}
 .rEmpty{padding:60px 16px;text-align:center;display:grid;gap:20px;justify-items:center}
-.rAbsent{display:grid;place-items:center;min-height:160px;color:var(--muted);background:var(--light)}
+.rAbsent{display:grid;place-items:center;min-height:160px;color:var(--ink-2);background:var(--light)}
 .rScroll{overflow:auto;max-width:100%;scrollbar-width:thin}
 .readerPage table{width:100%;border-spacing:0;font-size:.95rem}
 .readerPage :is(th,td){padding:14px 12px;border-bottom:var(--line);text-align:right;vertical-align:middle;font-weight:520}
-.readerPage thead th{background:#edf0e8;color:var(--muted);font-size:.86rem;white-space:nowrap;font-weight:530}
+.readerPage thead th{background:#edf0e8;color:var(--ink-2);font-size:.86rem;white-space:nowrap;font-weight:530}
 .readerPage tr:last-child td,.readerPage tbody tr:last-child th{border-bottom:0}
 .readerPage th:first-child{text-align:left}
 .readerPage thead button{font-weight:inherit}
@@ -80,7 +80,7 @@
 .rStep:disabled{opacity:.32}
 .peekPhoto{display:block;position:relative;width:100%;height:clamp(158px,23vh,264px);background:#fff;cursor:zoom-in;margin:6px 0}
 .peekPhoto img{height:100%;width:100%}
-.peekPhoto small{background:#ffffffed;position:absolute;left:0;bottom:0;max-width:100%;font-size:.78rem;text-align:left;color:var(--muted);padding:3px}
+.peekPhoto small{background:white;position:absolute;left:0;bottom:0;max-width:100%;font-size:.78rem;text-align:left;color:var(--muted);padding:3px}
 .rPeek .rQuery{font-size:.92rem;margin:3px 0;gap:6px}
 .rPeek .rQuery>.rLink,.rPeek .rTerms{display:none}
 .rPeek .rStats{border-top:var(--line);padding:13px 0;gap:8px}
@@ -189,7 +189,7 @@
 .rBlock>:is(p,ul,.rFact,.rLink,.rLine,.rPair,.rCall,.rightsRead,.rScroll,.rSplit,.rFold){margin-top:14px}
 .rBlock>.rLink{margin-right:22px}
 .rBlock h2{margin:0 0 13px}
-.rBlock p,.rRail p,.rList,.rFact p,.rFold p{line-height:1.85;white-space:pre-line;color:var(--body);overflow-wrap:anywhere}
+.rBlock p,.rRail p,.rList,.rFact p,.rFold p{line-height:1.85;white-space:pre-line;color:var(--ink-2);overflow-wrap:anywhere}
 .rList{padding-left:1.24rem;margin:0}
 .rList li+li{margin-top:8px}
 .rList li::marker{color:var(--green)}

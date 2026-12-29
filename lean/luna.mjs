@@ -61,7 +61,8 @@ export function offerPage(offers) {
 
 // Bind the page separately from the normalized request. The local page can
 // change position or contain additional rows while a paid answer is reused.
-export function planOffers(card, input, prepare = true) {
+export function planOffers(card, input, prepare = false) {
+  if (prepare && !text(input.reason)) throw Error('请说明货源辅助能解决的具体问题');
   const prior = card.offerPages?.find((p) => p.key === input.page);
   const ref = input.ref ?? prior?.ref;
   if (prior && !input.offers && prior.rows.some((r) => r.thumbnailHash))

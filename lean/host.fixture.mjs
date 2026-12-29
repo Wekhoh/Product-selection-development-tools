@@ -3,7 +3,7 @@
 // Production authorization, SQLite schemas, timing and dispatch remain real.
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { markSchemaCurrent, SELECTION_SCHEMA } from '../src/sqlite-connection.mjs';
@@ -29,7 +29,7 @@ registerHooks({
   },
 });
 
-const { memoryLedger, diagnosticFixture, saveReceipt } = await import('./ledger.fixture.mjs');
+const { memoryLedger, saveReceipt } = await import('./ledger.fixture.mjs');
 const { requestUS } = await import('./domestic-us.mjs');
 const { selectionStep } = await import('./host.mjs');
 const { ledgerFile } = await import('./receipts.mjs');
@@ -51,11 +51,10 @@ if (!import.meta.main || process.argv[2] === 'review') {
   const access = { region: 'NA', method: 'GET', endpoint: 'listingsRestrictions_getListingsRestrictions',
     parameters: { asin, marketplaceIds: ['ATVPDKIKX0DER'], conditionType: 'new_new' } };
   const peer = 'B900000001';
-  let diagnostic, ordinary;
+  let ordinary;
   {
     using seed = memoryLedger();
     markSchemaCurrent(seed, SELECTION_SCHEMA);
-    diagnostic = { ...diagnosticFixture(seed, new Date().toISOString().slice(0, 10)), check: () => true };
     saveReceipt(seed, day, 'quota_remaining', {}, { remainingUnits: 20 });
     saveReceipt(seed, day, 'asin_list', requestUS({ asOf: day }).params, {
       items: [{ asin, title: 'tray', price: 35, monthlySales: 100, monthlySalesScope: 'representative_variant',
@@ -69,35 +68,12 @@ if (!import.meta.main || process.argv[2] === 'review') {
         availableDate: '2026-11-15', amzUnit: 50, amzUnitDate: day })) });
     await backup(seed, ledger);
   }
-  let calls = 0;
-  const sent = Promise.withResolvers();
-  globalThis.connect = async ([provider]) => {
-    assert.equal(provider, 'sp_api');
-    return { validate() {}, close() {}, callTool(tool, params, { beforeSend }) {
-      beforeSend();
-      assert.equal(tool, 'sp_api_read_only');
-      assert.equal(params.parameters.sellerId, 'fixture');
-      assert.equal(params.marketplace, undefined);
-      calls++;
-      return sent.promise;
-    } };
-  };
-  const diagnose = () => step('diagnose', {}, diagnostic);
-  await assert.rejects(step('diagnose', { diagnostic: diagnostic.diagnostic }), /诊断/);
-  await assert.rejects(step('diagnose', { params: {} }, diagnostic), /诊断/);
-  const once = diagnose();
-  await new Promise(setImmediate);
-  assert.equal(calls, 1);
-  await assert.rejects(diagnose(), /唯一原件/);
-  sent.resolve({ restrictions: [] });
-  assert.equal((await once).result, 'clear');
-  await assert.rejects(diagnose(), /唯一原件/);
-  assert.equal(calls, 1);
-  assert.equal(existsSync(progress), false);
   const api = (params) => ({ provider: 'sp_api', tool: 'sp_api_read_only', params });
   const start = await step('start');
+  // No transport has been installed yet. Discovery must find the saved page locally.
+  assert.equal((await step('read', { question: start.question, route: 1 })).status, 'reuse');
   const page = await step('observe', { question: start.question, route: 1 });
-  const selected = await step('compare', { question: page.question, shown: [asin], selected: [asin], reason: 'tray' });
+  const selected = await step('compare', { question: page.question, display: page.display, shown: [asin], selected: [asin], reason: 'tray' });
   const ready = await step('identify', { question: selected.question, asin });
   const query = (plan, ...requests) => ({ question: plan.question,
     items: requests.map((request) => ({ asin, cardQuestion: plan.tasks[0].question, request })) });
@@ -205,6 +181,9 @@ if (!import.meta.main || process.argv[2] === 'review') {
   assert.equal(closed.report.registered, false);
   assert.equal(closed.report.formalDeliveries, 0);
   assert.equal(closed.aborted.receipt, receipt);
+  const usage = closed.aborted.spending;
+  assert.partialDeepStrictEqual(usage.sellersprite, { attempts: 4, known: 4, reused: 1, discovery: 0 });
+  assert.partialDeepStrictEqual(usage.sp_api, { attempts: 2, failed: 1, completed: 1, reused: 1 });
   await assert.rejects(step('close', { question: closed.question, reason: 'bypass' }), /中止/);
   await assert.rejects(step('start', {}, { ...next, check: () => false }), /授权/);
   using db = new DatabaseSync(progress);
@@ -213,8 +192,17 @@ if (!import.meta.main || process.argv[2] === 'review') {
   assert.equal(JSON.parse(frozen).spans.filter((s) => s.kind === 'api').length, 6);
   assert.equal(db.prepare('SELECT count(*) n FROM rehearsals').get().n, 1);
   assert.partialDeepStrictEqual(await step('start', {}, next), {
-    batch: 'next', action: 'compare', tasks: [], reads: 0, choices: [{ row: { asin }, status: 'waiting' }],
+    batch: 'next', action: 'compare', tasks: [], reads: 0, choices: [{ row: { asin } }],
   });
+  const feedback = { report: 'signed', source: 'owner-line', id: 'item', revision: 1, choice: '暂时保留' };
+  const permit = { mode: grant.mode, check: grant.check, batch: 'evaluated', feedback };
+  const final = { batch: permit.batch, mode: 'selection', registered: true, hash: feedback.report,
+    cards: [{ id: feedback.id, revision: 1 }] };
+  db.prepare('INSERT INTO rehearsals VALUES (?,?)').run(permit.batch, JSON.stringify({ final }));
+  await assert.rejects(step('feedback', {}, grant), /单独确认/);
+  await assert.rejects(step('feedback', { choice: '值得深究' }, permit), /单独确认/);
+  await assert.rejects(step('status', {}, permit), /单独确认/);
+  assert.equal((await step('feedback', {}, permit)).saved, true);
   assert.equal(original(), frozen);
   assert.equal((await step('status')).aborted.receipt, receipt);
   assert.equal(sends.length, 5);

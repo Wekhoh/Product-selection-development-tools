@@ -21,7 +21,7 @@ import {
   ceilDivBig,
 } from '../src/utils/rational.mjs';
 import { kaiqiProductCharge } from './fees/kaiqi.mjs';
-import { validPackage, supported, unsupportedFees } from './fees/evidence.mjs';
+import { validPackage, supported, unsupportedFees, listingAllowed } from './fees/evidence.mjs';
 
 export { costFacts } from './fees/evidence.mjs';
 
@@ -150,7 +150,7 @@ function calculate(saleUsd, facts, coupon, quote) {
   if (
     restriction?.asin !== asin ||
     !supported(restriction?.evidence) ||
-    !['clear', 'brand_only', 'prohibited'].includes(restriction.status)
+    !(listingAllowed(restriction) || restriction.status === 'prohibited')
   )
     missing.push('restriction');
   else if (restriction.status === 'prohibited') return { prohibited: true, missing: ['prohibited'] };
@@ -243,54 +243,5 @@ function calculate(saleUsd, facts, coupon, quote) {
       band: table.band,
       version: table.version,
     },
-  };
-}
-
-// A supported, physically feasible single-side change is a reminder for sampling.
-// It cannot replace the unmodified margin or qualify a card for delivery.
-export function packagingRescue(scenarios, facts, trim) {
-  if (
-    !scenarios?.length ||
-    !facts?.package ||
-    ![0, 1, 2].includes(trim?.axis) ||
-    !positive(trim.mm) ||
-    trim.mm > policy.borderline_package_rescue_max_mm ||
-    !supported(trim.evidence) ||
-    trim.feasible === false
-  )
-    return { eligible: false };
-  const goods = scenarios[0].goodsCnyPerSet;
-  if (
-    scenarios.some(
-      (row) =>
-        row.meetsFloor !== false || row.goodsCnyPerSet !== goods || !(row.saleUsd >= policy.minimum_reference_price_usd)
-    )
-  )
-    return { eligible: false };
-
-  const cm = [...facts.package.cm];
-  cm[trim.axis] = ratToNumber(subtract(ratio(cm[trim.axis]), divide(ratio(trim.mm), ratio(10))));
-  if (!positive(cm[trim.axis])) return { eligible: false };
-  const adjusted = { ...facts, package: { ...facts.package, cm } };
-  if (facts.alternativePackage) adjusted.alternativePackage = { ...facts.alternativePackage, cm };
-  const trials = scenarios.map((row) => cost(row.saleUsd, goods, adjusted, row.coupon));
-  if (trials.some((row) => row.missing)) return { eligible: false };
-  const passing = trials.filter((row, index) => {
-    const before = scenarios[index];
-    const bracketFell =
-      row.fees.fulfillmentUsd < before.fees.fulfillmentUsd ||
-      row.basis.specialHandlingUsd < before.basis.specialHandlingUsd ||
-      row.basis.perReturnUsd < before.basis.perReturnUsd ||
-      row.fees.placementUsd < before.fees.placementUsd;
-    return bracketFell && row.meetsFloor;
-  });
-  if (!passing.length) return { eligible: false };
-  return {
-    eligible: true,
-    trim,
-    cm,
-    scenarios: trials,
-    passingPricesUsd: passing.map((row) => row.saleUsd),
-    countsTowardTarget: false,
   };
 }

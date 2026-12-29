@@ -32,10 +32,10 @@ const otherSizes = (asin) => [
   { asins: rows.filter((row) => row.asin !== asin).map((row) => row.asin), tier: 'excluded', reason: 'Other sizes' },
 ];
 
-function mock() {
+function mock(items = rows) {
   const db = memoryLedger();
   const add = (tool, params, body) => saveReceipt(db, config.asOf, tool, params, body);
-  const body = { items: rows, page: { cursor: 0, hasMore: false }, dataMode: 'NEAR_30_DAYS' };
+  const body = { items, page: { cursor: 0, hasMore: false }, dataMode: 'NEAR_30_DAYS' };
   add('asin_list', requestUS(config).params, body);
   add('asin_list', { keyword: 'tray', desc: true, orderfield: 'total_units', page: { size: 100, cursor: '0' } }, body);
   for (const { asin } of rows)
@@ -67,7 +67,18 @@ test('restart uses persisted comparisons and questions, one browser, a slow case
   assert.equal(plan.choices.length, 3);
   assert.equal(read(first).attempts.length, 1);
   const shown = plan.choices.map((r) => r.row.asin);
-  act('compare', { shown, selected: shown.slice(0, 2), reason: 'sets differ' });
+  const page = summarize(plan);
+  assert.ok(page.display && page.choices.every((r) => !r.sources && !r.key && r.row.availableDate && r.row.fulfillment));
+  const selection = { shown, selected: shown.slice(0, 2), reason: 'sets differ' };
+  assert.throws(() => act('compare', selection), /完整比较/);
+  assert.throws(() => act('compare', { ...selection, display: page.display, shown: shown.slice(0, 2) }), /名单/);
+  assert.equal(read().display, page.display);
+  act('compare', { ...selection, display: page.display });
+  {
+    using db = progress(path);
+    const event = JSON.parse(db.prepare('SELECT state FROM rehearsals').get().state).events.at(-1);
+    assert.deepEqual(event.origins.map(([s]) => s[0]), [1, 1, 1]);
+  }
   assert.equal(plan.slots, 0);
   const answer = (asin, payload) => {
     const task = plan.tasks.find((t) => t.asin === asin);
@@ -177,6 +188,7 @@ test('one hard requirement needs the same price and margin, exact tie breaks bef
     { saleUsd: 45, margin: 0.35 },
   ];
   assert.equal(eligible(rules, {}, { scenarios }), false);
+  assert.equal(eligible({}, {}, { scenarios: [{ saleUsd: 29.98, margin: 0.5 }, { saleUsd: 50, margin: 0.29 }] }), false);
   assert.equal(eligible({ ...rules, minMargin: 0.35 }, {}, { scenarios }), true);
   assert.equal(eligible({ ...rules, minMargin: 0.35, conservative: true }, {}, { scenarios }), false);
   const b = rehearsal({ ...config, target: 1 });
@@ -188,7 +200,7 @@ test('one hard requirement needs the same price and margin, exact tie breaks bef
       asin: id,
       step: 'preview',
       review: { passed: true },
-      scenarios: [{ margin: i === 0 ? 0.3 : 0.35 }],
+      scenarios: [{ saleUsd: 40, margin: i === 0 ? 0.3 : 0.35 }],
       score: { lower: 50, covered: i === 0 ? 100 : 40 },
     };
   });
@@ -303,7 +315,7 @@ test('one pool across restarts, actual domestic rounds, prerequisite gaps and fi
     batchStatus(db, ledger, options.id, op ? { op, question: plan.question, ...fields } : null, at);
   let plan = read();
   const act = (op, fields) => (plan = read(op, fields));
-  const items = [...rows, { ...rows[0], asin: 'B000000004' }];
+  const items = [...rows, { ...rows[0], asin: 'B000000004', parent: 'P000000004' }];
   const body = { items, page: { cursor: 0, hasMore: false }, dataMode: 'NEAR_30_DAYS' };
   ledger
     .prepare('UPDATE api_request_ledger SET response_payload_json=?,payload_sha256=? WHERE rowid=1')
@@ -322,7 +334,7 @@ test('one pool across restarts, actual domestic rounds, prerequisite gaps and fi
   assert.equal(plan.coverage['4:0'], 'blocked');
   assert.equal(plan.choices.length, 4);
   const shown = plan.choices.map((item) => item.row.asin);
-  act('compare', { shown, selected: [shown[0]], backup: [shown[1]], reason: 'spec' });
+  act('compare', { display: plan.display, shown, selected: [shown[0]], backup: [shown[1]], reason: 'spec' });
   plan = read(null, {}, 1000);
   read('register', { artifact: plan.report }, 1001);
   options.id = 'second';
@@ -348,6 +360,67 @@ test('one pool across restarts, actual domestic rounds, prerequisite gaps and fi
   assert.equal(plan.action, 'discover');
   assert.equal(plan.choices.length, 0);
   assert.equal(act('observe', { route: 1 }).choices.length, 0);
+  const next = { ...rows[0], asin: 'B000000005', title: 'tray pair', parent: 'P000000005', monthlySales: 550 };
+  const request = inspectPage(db, ledger, options.id, { route: 1, group: 'B' }).request;
+  saveReceipt(ledger, options.asOf, 'asin_list', request.params, { ...body, items: [next, { ...rows[0], monthlySales: 550 }] });
+  act('observe', { route: 1, group: 'B' });
+  assert.deepEqual(summarize(plan).choices.map((r) => r.row.asin), [next.asin]);
+  act('compare', { display: plan.display, shown: [next.asin], selected: [next.asin], reason: 'new retail set' });
+  assert.equal(act('identify', { asin: next.asin }).tasks[0].step, 'spec');
+  act('close', { reason: 'end sample' });
+  act('register', { artifact: plan.report });
+  options.id = 'ordinary';
+  openBatch(db, options, ledger);
+  assert.deepEqual(new Set(read().choices.map((r) => r.row.asin)), new Set([...shown, next.asin]));
+});
+
+test('two saturated A pages shift only the next search windows, including after an intervening pool-only batch', () => {
+  using db = progress(':memory:');
+  using ledger = memoryLedger();
+  let id = 'initial';
+  const status = (input, at = 10) => batchStatus(db, ledger, id, input, at);
+  const act = (op, input) => status({ op, question: status().question, ...input });
+  const inspect = (route) => inspectPage(db, ledger, id, { route, windows: { [route]: 61 } }).request;
+  const finish = () => act('register', { artifact: act('close', { reason: 'sample' }).report });
+  openBatch(db, { ...config, id }, ledger);
+  for (const route of [1, 3]) {
+    const request = inspect(route);
+    const items = Array.from({ length: 100 }, (_, i) => ({ ...rows[0],
+      asin: 'B' + route + String(i).padStart(8, '0'), parent: 'P' + route + String(i).padStart(8, '0'),
+      rating: 3.9, monthlySales: request.params.sales.max - i % (route === 1 ? 5 : 8),
+      sellerId: 'shop', sellerName: 'Sample', fulfillment: 'FBM',
+    }));
+    saveReceipt(ledger, config.asOf, 'asin_list', request.params,
+      { items, dataMode: 'NEAR_30_DAYS', page: { cursor: 0, hasMore: true, nextCursor: 100 } });
+    act('observe', { route, decisions: Object.fromEntries(items.map(({ asin }) => [asin, { inScope: true }])) });
+  }
+  finish();
+  id = 'pool';
+  openBatch(db, { ...config, id }, ledger);
+  assert.equal(status().first.length, 0);
+  finish();
+  id = 'new';
+  const { salesWindows } = openBatch(db, { ...config, id, rules: { onlyNew: true } }, ledger);
+  assert.deepEqual(salesWindows, { 1: 280, 3: 530 });
+  assert.deepEqual([status().first.length, status().supply.available], [10, 0]);
+  assert.equal(inspectPage(db, ledger, id, { route: 2 }).shops.length, 0);
+  assert.throws(() => act('fbm'), /FBM/);
+  for (const route of [1, 3]) assert.deepEqual(inspect(route).params.sales, { min: 60, max: salesWindows[route] });
+  const first = inspect(1);
+  const following = requestUS({ asOf: config.asOf, previous: { request: first, nextCursor: 100 } }, [first], salesWindows);
+  assert.deepEqual(following.params.sales, first.params.sales);
+  assert.equal(following.params.page.cursor, 100);
+  assert.throws(() => requestUS({ asOf: config.asOf }, [first, following, following], salesWindows), /次数/);
+  for (const route of [1, 3]) {
+    const items = Array.from({ length: 40 }, (_, i) => ({ ...rows[0], rating: 3.9,
+      asin: 'C' + route + String(i).padStart(8, '0'), parent: 'Q' + route + String(i).padStart(8, '0') }));
+    saveReceipt(ledger, config.asOf, 'asin_list', inspect(route).params,
+      { items, dataMode: 'NEAR_30_DAYS', page: { cursor: 0, hasMore: route === 3 } });
+    act('observe', { route });
+  }
+  finish();
+  id = 'next';
+  assert.deepEqual(openBatch(db, { ...config, id, rules: { onlyNew: true } }, ledger).salesWindows, { 1: 390, 3: 530 });
 });
 
 test('2R 开局保留在查，缺证让位后才开放首查，单页仍可比较', () => {
@@ -364,7 +437,7 @@ test('2R 开局保留在查，缺证让位后才开放首查，单页仍可比�
   const act = (op, data) => (plan = batchStatus(db, ledger, config.id, { op, question: plan.question, ...data }, 11));
   assert.deepEqual([plan.supply.available, plan.supply.discovery], [2, false]);
   const shown = plan.choices.map((item) => item.row.asin);
-  act('compare', { shown, selected: [shown[0]], reason: 'retail set' });
+  act('compare', { display: plan.display, shown, selected: [shown[0]], reason: 'retail set' });
   assert.deepEqual([plan.slots, plan.supply.available, plan.first.length], [0, 2, 0]);
   act('wait', { asin: shown[0], reason: 'unknown quantity', resumeWhen: 'retail unit count' });
   assert.deepEqual([plan.slots, plan.supply.available, plan.first.length], [1, 1, 10]);
@@ -377,7 +450,7 @@ test('整轮跳过不虚增 E，首查和同一缺口只补一轮，用尽后可
   using db = progress(':memory:');
   using ledger = memoryLedger();
   const list = pool();
-  const items = Array.from({ length: 10 }, (_, i) => ({ ...rows[0], asin: 'B00000000' + i }));
+  const items = Array.from({ length: 10 }, (_, i) => ({ ...rows[0], asin: 'B00000000' + i, parent: 'P00000000' + i }));
   observe(list, { batch: 'prior', route: 5, ref: { hash: 'prior' }, rows: items, at: 1 });
   db.prepare('INSERT INTO candidate_pool VALUES (1,?)').run(JSON.stringify(list));
   openBatch(db, config, ledger);
@@ -385,7 +458,7 @@ test('整轮跳过不虚增 E，首查和同一缺口只补一轮，用尽后可
   const act = (op, data) => read({ op, question: read().question, ...data });
   const plan = read();
   assert.deepEqual([plan.supply.available, plan.supply.optional, plan.first.length], [10, false, 0]);
-  act('compare', { shown: plan.choices.map((item) => item.row.asin), selected: [], reason: 'all unsuitable' });
+  act('compare', { display: plan.display, shown: plan.choices.map((item) => item.row.asin), selected: [], reason: 'all unsuitable' });
   assert.deepEqual([read().action, read().supply.available, read().first.length], ['discover', 0, 10]);
   const empty = (route, group = 'A') => {
     const { request } = inspectPage(db, ledger, config.id, { route, group });
@@ -434,7 +507,7 @@ test('a missing prerequisite can arrive later. A wait or an unstarted case is no
   act('fbm', {});
   assert.equal(plan.coverage['3:C'], 'reused');
   const shown = plan.choices.map((item) => item.row.asin);
-  act('compare', { shown, selected: [shown[0]], reason: 'tray' });
+  act('compare', { display: plan.display, shown, selected: [shown[0]], reason: 'tray' });
   act('finish', { asin: shown[0], reason: 'not enough time' });
   const { items, groups } = JSON.parse(db.prepare('SELECT state FROM candidate_pool').get().state);
   assert.equal(items[shown[0]].status, 'waiting');
@@ -515,7 +588,7 @@ test('3B can finish the selected term at 4R. Only an exact positive conversion s
   });
   const stock = step({ route: 1, group: 'C' }, {
     page, dataMode: 'NEAR_30_DAYS',
-    items: [4, 5, 6, 7].map((i) => ({ ...rows[0], asin: 'B00000000' + i, price: 100 })),
+    items: [4, 5, 6, 7].map((i) => ({ ...rows[0], asin: 'B00000000' + i, parent: 'P00000000' + i, price: 100 })),
   }).plan;
   assert.equal(stock.supply.optional, false);
   assert.throws(() => batchStatus(db, ledger, config.id, {
@@ -535,7 +608,7 @@ test('3B can finish the selected term at 4R. Only an exact positive conversion s
   const { asin } = rows[0];
   let next = plan;
   const act = (op, data) => next = batchStatus(db, ledger, config.id, { op, question: next.question, ...data }, 12);
-  act('compare', { shown: plan.choices.map((r) => r.row.asin), selected: [asin], reason: 'actual purchases' });
+  act('compare', { display: plan.display, shown: plan.choices.map((r) => r.row.asin), selected: [asin], reason: 'actual purchases' });
   const ordinary = saveReceipt(ledger, config.asOf, 'asin_list', {
     keyword: 'tray set', orderField: 'total_units', desc: true, page: { cursor: 0, size: 100 },
   }, { items: [{ asin, title: 'tray 1' }] });
@@ -591,7 +664,7 @@ test('one page at a time. External reuse reduces new lookups and the monthly scr
     sales: { min: 60 },
   };
   const body = (row) => ({ items: [row], dataMode: 'NEAR_30_DAYS', page: { cursor: 0 } });
-  insert({ tool: 'asin_list', params: terms }, body({ ...rows[0], asin: 'B000000004' }));
+  insert({ tool: 'asin_list', params: terms }, body({ ...rows[0], asin: 'B000000004', parent: 'P000000004' }));
   act('directions', { route: 5, choices, month: '202611' });
   assert.equal(plan.plans[5].reused.length, 1);
   assert.equal(plan.choices.length, 1);
@@ -609,7 +682,7 @@ test('one page at a time. External reuse reduces new lookups and the monthly scr
   act('screen', { choices: [{ need: 'tray 1', reason: 'popular' }] });
   const locate = inspect(product).request;
   assert.equal(locate.params.keyword, 'tray 1');
-  insert(locate, body({ ...rows[1], asin: 'B000000005' }));
+  insert(locate, body({ ...rows[1], asin: 'B000000005', parent: 'P000000005' }));
   assert.equal(inspect(product).page.rows[0].asin, 'B000000005');
   act('observe', product);
   assert.equal(plan.choices.length, 5);
@@ -741,15 +814,15 @@ test('冻结交付名单覆盖单卡预览。暂停池、独立批和后续正�
 
 test('同方向换代表，旧款迟回不可抢占；真实新证据才恢复，空位与缺口分离', () => {
   using db = progress(':memory:');
-  using ledger = mock();
+  using ledger = mock([rows[0], { ...rows[1], sku: 'one tray per pack' }, rows[2]]);
   openBatch(db, config);
   const read = (input) => batchStatus(db, ledger, config.id, input, 15);
   const act = (op, fields) => read({ question: read().question, op, ...fields });
   const [a, b, c] = rows.map((r) => r.asin);
-  const relation = { quote: 'tray', opportunity: 'same size', reason: 'colour only' };
+  const relation = { quote: 'tray', opportunity: 'same size', unit: 'one', reason: 'colour only' };
   act('observe', { route: 1, decisions: { [a]: relation, [b]: relation } });
-  const compare = (selected) => act('compare', {
-    shown: read().choices.map((item) => item.row.asin), selected, reason: 'compare alternative',
+  const compare = (selected, distinct) => act('compare', {
+    display: read().display, shown: read().choices.map((item) => item.row.asin), selected, distinct, reason: 'compare alternative',
   });
   compare([a]);
   const gap = { asin: a, reason: 'unclear set count', resumeWhen: 'pack count' };
@@ -763,7 +836,9 @@ test('同方向换代表，旧款迟回不可抢占；真实新证据才恢复�
     items: [{ ...rows[0], title: 'tray pack of 2' }], dataMode: 'NEAR_30_DAYS', page: { cursor: 0 },
   });
   change.quote = 'pack of 2';
-  compare([b]);
+  assert.throws(() => compare([b]), /实质差异/);
+  assert.equal(waiting.choices.find((r) => r.row.asin === b).related[0].gap, gap.resumeWhen);
+  compare([b], { [b]: { quote: 'one tray per pack', reason: 'alternate explicitly confirms pack count' } });
   assert.throws(() => act('resume', { asin: a, change }), /已有代表/);
   act('finish', { asin: b, reason: 'could not investigate before switch' });
   const resumed = act('resume', { asin: a, change });
@@ -779,7 +854,7 @@ test('别款先答不影响同版迟回，同款新回执即使步骤不变也�
   const read = (input) => batchStatus(db, ledger, config.id, input, 15);
   const act = (op, fields) => read({ question: read().question, op, ...fields });
   const shown = act('observe', { route: 1 }).choices.map((item) => item.row.asin);
-  act('compare', { shown, selected: shown.slice(0, 2), reason: 'different sets' });
+  act('compare', { display: read().display, shown, selected: shown.slice(0, 2), reason: 'different sets' });
   for (const asin of shown.slice(0, 2)) act('identify', { asin, pages: [2] });
   const plan = read();
   const [one, two] = plan.tasks.map(({ id, asin, question }) => ({
@@ -811,7 +886,7 @@ test('待外部变化的方向不算储备，下一批展示旧结论，仅凭�
   const act = (op, fields) => read({ question: read().question, op, ...fields });
   openBatch(db, { ...config, id }, ledger);
   const shown = act('observe', { route: 1 }).choices.map((r) => r.row.asin);
-  act('compare', { shown, selected: [asin], reason: 'inspect' });
+  act('compare', { display: read().display, shown, selected: [asin], reason: 'inspect' });
   act('wait', { asin, reason: 'unspecified count', resumeWhen: 'retail pack count' });
   const closing = act('close', { reason: 'operator stopped discovery' });
   assert.equal(closing.report.unexaminedAtClose.opportunities, 2);
@@ -846,6 +921,61 @@ test('待外部变化的方向不算储备，下一批展示旧结论，仅凭�
   assert.equal(found.change.kind, 'refutes');
   assert.equal(updated.supply.available, 3);
   assert.throws(() => act('reconsider', { asin, change }), /待证/);
+});
+
+test('an older economic decision can be found and corrected without releasing a separate hold', () => {
+  using db = progress(':memory:');
+  using ledger = mock();
+  const prior = rehearsal(config);
+  const [a, b, c] = rows.map((r) => r.asin);
+  observe(prior.list, { batch: config.id, route: 1, ref: { hash: 'old' }, rows, at: 1 });
+  prior.list.items[c].status = 'ended';
+  prior.list.items[c].previous = { reason: 'excluded' };
+  prior.list.groups[c].closed = 'excluded';
+  for (const asin of [a, b]) {
+    prior.list.items[asin].status = 'ended';
+    prior.list.groups[asin].closed = 'below_margin';
+  }
+  prior.list.items[b].hold = 'paused_external';
+  db.prepare('INSERT INTO candidate_pool VALUES(1,?)').run(JSON.stringify(prior.list));
+  const id = 'after';
+  const sealed = JSON.stringify({ ...prior, list: undefined, final: { registered: true } });
+  db.prepare('INSERT INTO rehearsals VALUES(?,?)').run(config.id, sealed);
+  openBatch(db, { ...config, id }, ledger);
+  const read = (input) => batchStatus(db, ledger, id, input, 12);
+  const plan = read();
+  assert.deepEqual(plan.deferred.map((r) => [r.asin, r.status, r.reason]), [[a, 'ended', 'below_margin']]);
+  const change = { addresses: 'below_margin', quote: 'tray', kind: 'correction', reason: 'wrong set', reference: 'original pack' };
+  const restore = (asin) => read({ op: 'reconsider', question: plan.question, asin, change });
+  assert.throws(() => restore(b), /冻结/);
+  assert.throws(() => read({ op: 'reconsider', question: plan.question, asin: c,
+    change: { ...change, addresses: 'excluded' } }), /可纠正/);
+  assert.ok(restore(a).choices.some((item) => item.row.asin === a));
+  assert.equal(db.prepare('SELECT state FROM rehearsals WHERE id=?').get(config.id).state, sealed);
+});
+
+test('判断纠正与规则变化须对应本款原缺口，不能伪造新回执或解除另一款的等待', () => {
+  using db = progress(':memory:');
+  using ledger = mock();
+  openBatch(db, config, ledger);
+  const read = (input) => batchStatus(db, ledger, config.id, input, 10);
+  const act = (op, fields) => read({ question: read().question, op, ...fields });
+  const shown = act('observe', { route: 1 }).choices.map((r) => r.row.asin);
+  const [a, b] = shown;
+  act('compare', { display: read().display, shown, selected: [a, b], reason: 'different kits' });
+  for (const asin of [a, b]) act('wait', { asin, reason: 'retail carton', resumeWhen: 'pack size' });
+  const change = { addresses: 'pack size', quote: 'carton', kind: 'rule', reason: 'use US box only' };
+  assert.throws(() => act('resume', { asin: a, change }), /原件位置/);
+  change.reference = 'owner decision on US packaging';
+  assert.throws(() => act('resume', { asin: a, change: { ...change, quote: 'other product' } }), /原文/);
+  const resolved = act('resume', { asin: a, change });
+  assert.deepEqual(resolved.waiting.map((r) => r.asin), [b]);
+  assert.equal(resolved.tasks[0].change.ref.id, undefined);
+  act('wait', { asin: a, reason: 'retail carton', resumeWhen: 'pack size' });
+  assert.throws(() => act('resume', { asin: a, change }), /同一依据/);
+  change.kind = 'correction';
+  change.reference = 'US box in item dimensions, receipt 1';
+  assert.equal(act('resume', { asin: a, change }).tasks[0].change.kind, 'correction');
 });
 
 test('第二路仅核会影响资格的独立商品，辅助答案不能直接归店，未归店保留独立线索', () => {
@@ -886,8 +1016,8 @@ test('第二路仅核会影响资格的独立商品，辅助答案不能直接�
   assert.equal(inquiry().shops[0].id, 'S1');
   const query = { route: 2, sellerId: 'S1' };
   const { request } = inspectPage(db, ledger, id, query);
-  const other = { ...items[0], asin: 'B000000099', sellerId: 'S2' };
-  save(request, [{ ...items[0], sellerId: null }, other, { ...other, asin: 'B000000098', sellerId: null }]);
+  const other = { ...items[0], asin: 'B000000099', parent: 'P000000099', sellerId: 'S2' };
+  save(request, [{ ...items[0], sellerId: null }, other, { ...other, asin: 'B000000098', parent: 'P000000098', sellerId: null }]);
   const result = act('observe', query);
   const last = result.attempts.at(-1);
   assert.deepEqual(last.identity, { matched: 0, verified: 1, mismatched: 1, missing: 1 });

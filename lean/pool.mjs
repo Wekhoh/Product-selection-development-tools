@@ -1,7 +1,7 @@
 import { nonemptyStr as text } from '../src/utils/objects.mjs';
 import { BUSINESS_THRESHOLDS as policy } from '../src/business-thresholds.mjs';
 import { digest } from './receipts.mjs';
-import { isRepresentative } from './domestic-us.mjs';
+import { isRepresentative, listingFields, familyRow } from './domestic-us.mjs';
 
 // Owner blueprint, 新旧候选小批比较 and 什么时候补充候选, amended 2026-12-29.
 const perSide = 5,
@@ -72,6 +72,42 @@ export function stopped(stops, asin, key, match) {
     (key && s.opportunity === key));
 }
 
+const economicStop = (reason) => ['below_price', 'below_margin', 'below_margin_bound'].includes(reason);
+
+export function reconsiderable(list, item) {
+  const closed = item && list.groups[item.key].closed;
+  return (!closed && item?.status === 'blocked') ||
+    (economicStop(closed) && ['blocked', 'ended'].includes(item.status));
+}
+
+// Before units were explicit, 'need' was also used for delivery holds.
+// Split ambiguous siblings on loading the next working pool. Never release
+// an exact ASIN, a cited match, a settled case or any other kind of stop.
+export function applyStops(list, stops) {
+  for (const [asin, item] of Object.entries(list.items)) {
+    const label = item.relation?.opportunity;
+    if (label && !item.display && item.key === digest(['need', label])) {
+      item.display = item.key;
+      const group = list.groups[item.key];
+      if (!['registered', 'preview', 'active'].includes(item.status)) {
+        const { first, entered } = group;
+        list.groups[asin] = group.last?.asin === asin ? { ...group } : { first: item.first ?? first, entered };
+        if (item.status === 'ended') list.groups[asin].closed = group.closed;
+        else delete list.groups[asin].closed;
+        if (item.hold === 'delivered' && !item.match && stops.some((s) =>
+          s.opportunity === item.key && s.reason === 'delivered' && s.asin !== asin)) delete item.hold;
+        item.key = asin;
+      }
+    }
+    const hold = stopped(stops, asin, item.key, item.match?.match);
+    if (hold) item.hold = hold.reason;
+    const reason = list.groups[item.key]?.closed;
+    if (economicStop(reason) && item.status === 'ended' && !item.hold && !item.exclusion)
+      item.previous ??= { reason, seen: item.sources.map((s) => s.ref.hash) };
+    delete item.row.inScope;
+  }
+}
+
 export function semantics(row) {
   const { asin, title, nodeIdPath, nodeLabelPath, sku, variant, kit, keyword, context } = row;
   const fields = asin
@@ -96,7 +132,7 @@ export function classification(rows, cache) {
 export function purchase(row) {
   return (
     /^[A-Z0-9]{10}$/.test(row.asin) &&
-    text(row.title) &&
+    text(row.title) && !familyRow(row) &&
     (!row.currency || row.currency === 'USD') &&
     Number.isFinite(row.price) &&
     row.price >= policy.minimum_reference_price_usd &&
@@ -142,16 +178,19 @@ export function observe(list, { batch, route, ref, rows, keyword, decisions = {}
     const row = mergeFacts(prior, incoming, ref);
     if (!/^[A-Z0-9]{10}$/.test(asin) || !text(row.title)) continue;
     const decision = decisions[asin] ?? {};
-    const { exclude, quote, reason, opportunity } = decision;
+    const { exclude, quote, reason, opportunity, unit } = decision;
+    if ((unit != null && !text(unit)) || ((opportunity != null || unit) && !text(opportunity)))
+      throw Error('销售单位须对应具体需求');
     if ((exclude || opportunity) && !(text(quote) && row.title.includes(quote) && text(reason)))
       throw Error('缺归组或排除的商品原文');
     if (exclude && !exclusions.includes(exclude)) throw Error('不属于已定排除项');
-    const key = opportunity ? digest(['need', opportunity]) : (prior?.key ?? asin);
+    const display = opportunity ? digest(['need', opportunity.trim()]) : prior?.display;
+    const key = unit ? digest(['unit', display, unit.trim()]) : opportunity ? asin : (prior?.key ?? asin);
     if (prior && prior.key !== key && prior.status !== 'waiting') throw Error('在查或冻结对象不可重组');
     const item = (list.items[asin] ??= { status: 'waiting', sources: [], first: batch });
     // A changed original is a cue to check the recorded gap, not permission
     // to resume. A different page hash alone says nothing about this child.
-    if (item.status === 'blocked' && item.previous && !item.previous.seen?.includes(ref.hash)) {
+    if (['blocked', 'ended'].includes(item.status) && item.previous && !item.previous.seen?.includes(ref.hash)) {
       const fields = ['title', 'variant', 'sku', 'kit', 'price', 'pkgDimensions', 'pkgWeight', 'fulfillment',
         'sellerId', 'material', 'dimensions', 'weight', 'monthlySales', 'conversion']
         .filter((key) => incoming[key] != null && digest(incoming[key]) !== digest(prior.row[key] ?? null));
@@ -171,7 +210,7 @@ export function observe(list, { batch, route, ref, rows, keyword, decisions = {}
     const fingerprint = semantics(row).key;
     if (item.fingerprint !== fingerprint && !['禁售', '确认侵权'].includes(item.exclusion?.exclude)) item.exclusion = null;
     if (exclude) item.exclusion = { ...decision, ref };
-    if (opportunity) item.relation = decision;
+    if (opportunity) Object.assign(item, { relation: decision, display });
     const hold = stopped(stops, asin, key, decision.match);
     if (decision.match && !hold) throw Error('历史身份不存在');
     if (decision.match && hold?.batch && !(text(quote) && row.title.includes(quote) && text(reason)))
@@ -181,45 +220,42 @@ export function observe(list, { batch, route, ref, rows, keyword, decisions = {}
   }
 }
 
+const family = (item) => item.display ?? item.row.parent ?? item.key;
+
 function order(a, b) {
   return (a.compared ?? a.entered) - (b.compared ?? b.entered) ||
     (a.turn ?? 0) - (b.turn ?? 0) || Number(b.preferred) - Number(a.preferred) || a.row.asin.localeCompare(b.row.asin);
 }
 
 export function opportunities(list, { batch, onlyNew, permit = () => true, prefer, slots }) {
-  const byNeed = new Map();
-  const reserved = new Set(
-    Object.values(list.items)
-      .filter((item) => ['preview', 'registered'].includes(item.status))
-      .map((item) => item.key)
-  );
+  const byUnit = new Map();
+  const reserved = new Set(Object.values(list.items)
+    .filter((item) => ['preview', 'registered'].includes(item.status)).map((item) => item.key));
   for (const item of Object.values(list.items)) {
-    const group = list.groups[item.key];
-    if (
-      reserved.has(item.key) ||
-      item.hold ||
-      item.exclusion ||
-      !purchase(item.row) ||
-      !permit(item.row) ||
-      (onlyNew && group.first !== batch) ||
-      !['waiting', 'active'].includes(item.status)
-    )
-      continue;
-    if (group.closed && !(item.relation?.remedy && item.relation.reason)) continue;
-    const { key, row, status, sources, fingerprint, day, relation, previous, change } = item;
-    const preferred = prefer?.(row) === true;
-    const prior = byNeed.get(item.key);
-    if (!prior || status === 'active' || (prior.status !== 'active' && !prior.preferred && preferred))
-      byNeed.set(key, { ...group, key, row, status, sources, fingerprint, day, relation, previous, change, preferred });
+    const { key, row, status, sources, fingerprint, day, relation, display, previous, change } = item;
+    const group = list.groups[key];
+    if (reserved.has(key) || item.hold || item.exclusion || !purchase(row) || !permit(row) ||
+        (onlyNew && (group.first !== batch || item.first !== batch)) || !['waiting', 'active'].includes(status) ||
+        (group.closed && !(economicStop(group.closed) && (change || (relation?.remedy && relation.reason))))) continue;
+    const last = item.last ?? (group.last?.asin === row.asin ? group.last : undefined);
+    const entry = { ...group, key, row, status, sources, fingerprint, day, relation, display, previous, change,
+      preferred: prefer?.(row) === true, last, recommended: group.recommended && group.last?.asin === row.asin };
+    if (status === 'waiting' && last?.batch === batch) {
+      entry.unchanged = (last.skipped ?? last.basis) === basis(entry);
+      if (last.skipped && entry.unchanged && (!slots || last.slots === slots)) continue;
+    }
+    // Unresolved siblings rotate for comparison but cannot inflate reserve.
+    const seat = relation?.unit ? key : family(item);
+    const prior = byUnit.get(seat);
+    if (!prior || status === 'active' || (prior.status !== 'active' && representative(entry, prior) < 0))
+      byUnit.set(seat, entry);
   }
-  // Reserve and comparison share the same decision. Skipping the entire
-  // slate suspends its unchanged offers, without deleting the observations.
-  return [...byNeed.values()].filter((item) => {
-    const { last } = item;
-    if (item.status === 'active' || last?.batch !== batch) return true;
-    item.unchanged = (last.skipped ?? last.basis) === basis(item);
-    return !(last.skipped && item.unchanged && (!slots || last.slots === slots));
-  });
+  return [...byUnit.values()];
+}
+
+function representative(a, b) {
+  return Number(!!b.recommended) - Number(!!a.recommended) ||
+    Number(!!a.unchanged) - Number(!!b.unchanged) || (a.last?.turn ?? 0) - (b.last?.turn ?? 0) || order(a, b);
 }
 
 // A multi-route observation has one seat. Reassign it if doing so lets a
@@ -248,10 +284,27 @@ function newSide(fresh) {
   return [...new Set([...represented, ...fresh])].sort(turns);
 }
 
+const visibleFields = [...listingFields.filter((k) => !['sellerId', 'sellerName', 'imageUrl', 'nodeIdPath'].includes(k)),
+  'variant', 'kit', 'itemDimensions', 'material', 'amzUnit', 'amzUnitDate', 'clearance'];
+
+function visibleRow(row) {
+  const fields = Object.fromEntries(visibleFields.filter((k) => row[k] != null).map((k) => [k, row[k]]));
+  if (row.conversion) fields.conversion = { share: row.conversion.share, period: row.conversion.period };
+  return fields;
+}
+
 function basis(item) {
-  const { price, monthlySales, rating, reviewCount, conversion, fulfillment, pkgDimensions, pkgWeight } = item.row;
-  return digest([item.fingerprint, price, monthlySales, rating, reviewCount, conversion?.share, fulfillment,
-    pkgDimensions, pkgWeight, item.change?.ref?.hash]);
+  return digest([item.fingerprint, visibleRow(item.row), item.relation?.unit, item.change?.ref?.hash]);
+}
+
+// Operator-facing rows omit route, ranking hints and receipt identifiers.
+// Preserve the exact references in the comparison event instead.
+export function slate(choices) {
+  return choices.map(({ row, day, relation, related, previous, change }) => ({
+    row: visibleRow(row), day, need: relation?.opportunity, unit: relation?.unit, related,
+    previous: previous && { reason: previous.reason, resumeWhen: previous.resumeWhen },
+    change: change && { kind: change.kind, reason: change.reason },
+  }));
 }
 
 // Start with the longest wait. Rotate the search terms and, within each
@@ -280,7 +333,13 @@ function oldSide(ordered, limit) {
 }
 
 export function shortlist(list, scope, available = opportunities(list, scope)) {
-  const waiting = available.filter((item) => item.status === 'waiting');
+  const families = new Map();
+  for (const item of available) {
+    if (item.status !== 'waiting') continue;
+    const prior = families.get(family(item));
+    if (!prior || representative(item, prior) < 0) families.set(family(item), item);
+  }
+  const waiting = [...families.values()];
   const fresh = [];
   const old = waiting.filter((item) => item.first !== scope.batch && item.recommended).sort(order).slice(0, priority);
   for (const item of old) item.priority = true;
@@ -300,10 +359,19 @@ export function shortlist(list, scope, available = opportunities(list, scope)) {
     fresh.push(...newer.slice(0, freshSlots));
     old.push(...oldSide(older, 2 * perSide - fresh.length - old.length));
   }
-  return [...fresh, ...old];
+  const shown = [...fresh, ...old];
+  const byFamily = new Map(shown.map((item) => [family(item), item]));
+  for (const other of Object.values(list.items)) {
+    const item = byFamily.get(family(other));
+    if (!item || item.row.asin === other.row.asin || (other.status === 'waiting' && !other.hold)) continue;
+    const { asin, title, sku, variant, kit } = other.row;
+    (item.related ??= []).push({ asin, title, sku, variant, kit, unit: other.relation?.unit,
+      status: other.hold ?? other.status, gap: other.previous?.resumeWhen ?? other.previous?.reason });
+  }
+  return shown;
 }
 
-export function compare(list, scope, { shown, selected, backup = [], at, slots, reason }) {
+export function compare(list, scope, { shown, selected, backup = [], at, slots, reason, distinct = {} }) {
   const snapshot = shortlist(list, { ...scope, slots });
   if (
     !text(reason) ||
@@ -318,6 +386,14 @@ export function compare(list, scope, { shown, selected, backup = [], at, slots, 
     (backup.length && selected.length !== slots)
   )
     throw Error('比较名单或调查空位不符');
+  for (const { row, related } of snapshot) {
+    if (!related || !selected.includes(row.asin)) continue;
+    const note = distinct[row.asin];
+    const { title, sku, variant, kit, material, dimensions, itemDimensions, pkgDimensions, price } = row;
+    if (!text(note?.quote) || !text(note.reason) || ![title, sku, variant, kit, material, dimensions, itemDimensions, pkgDimensions, price]
+        .some((v) => v != null && (typeof v === 'string' ? v : JSON.stringify(v)).includes(note.quote)))
+      throw Error('同组已有调查或交付，请说明本款的实质差异或解决原缺口的依据');
+  }
   list.turn = (list.turn ?? 0) + 1;
   for (const item of snapshot) {
     const group = list.groups[item.key];
@@ -325,7 +401,7 @@ export function compare(list, scope, { shown, selected, backup = [], at, slots, 
     group.turn = list.turn;
     group.compared = at;
     group.shown = (group.shown ?? 0) + 1;
-    group.last = { batch: scope.batch, asin, result: 'shown' };
+    group.last = list.items[asin].last = { batch: scope.batch, asin, turn: list.turn, result: 'shown' };
     if (selected.length) group.last.basis = basis(item);
     else Object.assign(group.last, { skipped: basis(item), slots });
     if (item.priority || selected.includes(asin)) {

@@ -79,7 +79,7 @@ function overview(c, d, rows) {
       fact('买家需求', d.buyerNeed), fact('核心配置', d.core),
       fact('可能推翻判断的证据', d.conclusion),
       link(c, 'review', '核对意见与证据缺口')), block('下一步核实', list(d.samples.slice(0, 3)),
-      d.samples.length === 0 && para('先核实销售规格与包装，再按本款问题向供应商确认。'), link(c, 'sample', '查看实物、报价与问厂清单'))),
+      d.samples.length === 0 && para('先核实销售规格与包装，再按本款问题向供应商确认。'), link(c, 'sample', '查看实物、报价与拿样事项'))),
       box('rRail', h3('本款规格'), para(c.variant), X.copy('规格', c.variant),
         c.long !== c.title && fold('原报告中的产品描述', para(c.long)), note(c, 'missing', '待核项目', c.pending.map(r => r.label).join('、') || '无待核评分', 'compared'))));
 }
@@ -159,7 +159,6 @@ function money(c, d, key) {
     block('每卖出一套', para('退款后净收入减去单套净成本，得到广告前贡献。贡献除以净收入得到毛利率。各项单独取整，点击费用名查看原始口径。'),
       table(['每套 · 美元', ...labels], rows, 'costTable')),
     focus(block('采购预算', fact('30% 毛利线', c.cap !== '—' ? `保留 30% 广告前毛利时，每套裸货上限为 ${c.cap}。当前裸货 ${c.cost}，距上限 ${c.gap}。` : '原卡未提供可核实的采购上限。'),
-      d.quoteTarget !== '—' && d.quoteTarget !== c.cap && fact('按分询价', '原报告封顶金额四舍五入展示。询价目标向下取到分，为 ' + d.quoteTarget + ' / 套。'),
       d.checkout && fact(d.checkout.label, [d.checkout.money, d.checkout.quantities, d.checkout.completion].filter(Boolean)),
       link(c, 'sample', '看报价与结算截图')), key === 'cap'),
     block('包装、物流与测算前提', list([...new Set(scenes.flatMap(s => s.notes))])));
@@ -167,58 +166,34 @@ function money(c, d, key) {
 
 function sample(c, d, key) {
   const order = d.checkout;
-  const { alerts, pending, recorded } = d.operations;
-  const questions = d.questions;
-  return box('', alerts.length > 0 && block('下单前预警', list(alerts)),
+  return box('', d.rights.trademark && block('下单前预警', para(d.rights.trademark)),
     focus(block('核对商品与结算截图', picturePair(c, d, false), fact('目标规格', c.title),
       c.variant !== c.title && fact('参照变体', c.variant),
     order ? [
       fact('核心配置', d.core), fact('实物依据', order.coreEvidence),
       fact(order.label, [order.difference, order.basis].filter(Boolean)),
-      fact('不利情形', order.adverse),
+      fact('不利情形', order.adverse), fact('供货核验', order.sources),
       fact('起订与套数', order.quantities), fact('生效规格', order.sku),
       fact(order.settlementLabel, order.settlement), fact('补件估算', order.completion),
       fact('齐套对照', order.alternative), fact('首批备货', order.money),
     ] : fact('报价口径', `1688 裸货价 ${c.cost} / 套，${c.order ? '按 ' + c.order + ' 套报价' : '报价数量待核'}，未计国内运费。`),
     link(c, 'cap', '核对采购预算与单套收支')), ['quote', 'pictures'].includes(key)),
-    (pending.length > 0 || recorded.length > 0) && block('下单前核查',
-      pending.length > 0 && fact('待核事项', pending),
-      recorded.length > 0 && fold('已核对与已披露的事项', list(recorded))),
-    block('拿样时重点确认', list(d.samples) || para('未列出单独的拿样事项。请核对下方清单。'),
-      c.pending.map(row => link(c, 'why' + row.index, row.label + ' · ' + row.w + ' 分待核'))),
-    focus(block('发给工厂前', questions.length ? box('rSplit', small('仅复制文字，由你确认后自行发送。'),
-      X.copy('问厂清单', questions.join('\n\n'))) : para('原卡缺少可核对的问厂清单。'), questions.map(para)), key === 'questions'));
-}
-function patentInfo(p, expanded) {
-  const entry = fold(p.id + '　' + p.label, small(p.legalStatus || '法律状态待核'), fact('附图保护特征', p.features),
-    fact('相似在哪里', p.similarities), fact('具体差异', p.differences), fact('还缺什么', p.gaps), fact('核实建议', p.action),
-    para(p.limitation), p.url && external('查看专利原文与附图', p.url));
-  entry.open = expanded;
-  return entry;
+    focus(block('拿样时重点确认', list(d.samples) || para('未列出单独的拿样事项。'),
+      c.pending.map(row => link(c, 'why' + row.index, row.label + ' · ' + row.w + ' 分待核'))), key === 'questions'));
 }
 function risks(c, d, key) {
   const r = d.rights;
-  const urgent = r.patents.filter(p => p.needsCheck);
-  const feedback = d.returns;
-  const checks = [...new Set([r.action, ...r.checks].filter(Boolean))];
   return box('', focus(block('专利与侵权风险',
     box('rightsRead ' + r.tone, h3(r.status), para(r.summary)),
     (r.flags ?? []).map(f => box('rightsEvidence', box('rLine', f.url ? external(f.identifier, f.url) : h3(f.identifier),
       small([f.checked_on, f.locator].filter(Boolean).join(' · '))), fact('对应特征', f.feature), fact('疑似风险', f.risk), fact('待核问题', f.question))),
-    fact('原报告判断', r.detail),
-    fact('技术专利待办', r.utility), fact('商标与标识', r.trademark),
-    fact('下一步', checks), para(r.limitation), outLinks(r.links) || null,
+    fact('商标与标识', r.trademark), r.checks.length && fact('下一步', r.checks), outLinks(r.links) || null,
     link(c, 'why20', '核对权利风险评分')), key === 'patent'),
-    r.patents.length > 0 && block('逐份比对外观附图', para('以下结论仅限本次比对的专利附图。局部相似需要进一步核查，外观不同也不能排除其他权利风险。'),
-      [...urgent, ...r.patents.filter(p => !urgent.includes(p))].map(p => patentInfo(p, urgent.includes(p)))),
     block('产品准入与材料', link(c, 'why21', '查看适用条件和合规依据'), list(d.reviewNotes), list(d.gaps)),
     focus(block('核验与反证', el('strong', '', c.review), para(d.conclusion),
-      d.issues.map(({ label, items }) => fold(label, items.map(para))),
-      external('查看原卡复核记录与冲突项', c.origin)), key === 'review'),
-    block('投诉与退货线索', para(feedback?.summary || '原报告缺少可核对的退货原因分析。'),
-      feedback?.causes.map(row => fold(row.summary, fact('反证与限制', row.counter), fact('向工厂核实', row.action),
-        row.quotes.map(q => box('rQuote', small([q.verified ? '已核规格' : '规格待核', q.sku, q.stars && q.stars + ' 星'].filter(Boolean).join(' · ')), para(q.excerpt))))),
-      fact('缺口', feedback?.missing), para(feedback?.note), link(c, 'questions', '查看问厂清单')));
+      external('查看同版原卡', c.origin)), key === 'review'),
+    block('投诉与退货线索', link(c, 'why14', '核对核心功能评价'), link(c, 'why16', '核对退货率与来源'),
+      link(c, 'questions', '查看拿样事项')));
 }
 function evidence(c, d, key) {
   const refs = d.evidence;

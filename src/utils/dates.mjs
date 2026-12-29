@@ -29,6 +29,19 @@ export function evidenceDay(value) {
   return validEvidenceDate(value) ? new Date(value).toISOString().slice(0, 10) : null;
 }
 
+// Only SellerSprite category endpoints and child purchase tiers have a
+// verified local-day convention. Keep the label intact, including partial days.
+export function sellerSnapshotAge(value, observedAt, asOf) {
+  const day = evidenceDay(value);
+  if (!day) return null;
+  if (!observedAt) return calendarDaysBetweenIso(day, asOf);
+  if (!validEvidenceDate(observedAt) || !observedAt.includes('T')) return null;
+  const received = Date.parse(observedAt);
+  if (!validIsoDate(value) && Date.parse(value) > received) return null;
+  const offset = validIsoDate(value) ? 8 * 3600000 : 0;
+  return calendarDaysBetweenIso(day, new Date(received + offset).toISOString().slice(0, 10));
+}
+
 export function calendarDaysBetweenIso(earlierIso, laterIso) {
   if (!validIsoDate(earlierIso) || !validIsoDate(laterIso)) return null;
   const a = Date.parse(`${earlierIso}T00:00:00Z`);

@@ -211,11 +211,19 @@ function feeFacts(db, asin, id) {
   return referralFromEstimate(body, request, asin, ref);
 }
 
-export function restrictionFacts(db, asin, id, asOf) {
+export function listingAllowed(access) {
+  return ['clear', 'brand_only', 'own_label', 'conditional'].includes(access?.status);
+}
+
+export function restrictionFacts(db, asin, id, asOf, state) {
   const { ref, body, request } = amazon(db, id, asin, 'listingsRestrictions_getListingsRestrictions');
   if (asOf != null && ref.day !== asOf) throw Error('刊登限制观察日不符');
   if (request.conditionType !== 'new_new') throw Error('需要美国站新品刊登限制');
-  return newListingRestriction(body, asin, ref);
+  const raw = newListingRestriction(body, asin, ref);
+  const decision = state?.access?.decision;
+  if (raw?.status !== 'pending' || !decision || decision.version !== state.version ||
+      digest(state.access.evidence) !== digest(ref)) return raw;
+  return { ...raw, decision, status: decision.status };
 }
 
 export function unsupportedFees(input) {
@@ -250,6 +258,6 @@ export function costFacts(db, input, state) {
     referral: many(fees)
       .map((id) => feeFacts(db, asin, id))
       .filter(Boolean),
-    restriction: restrictions ? restrictionFacts(db, asin, restrictions, state?.asOf) : null,
+    restriction: restrictions ? restrictionFacts(db, asin, restrictions, state?.asOf, state) : null,
   };
 }

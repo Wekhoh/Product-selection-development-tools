@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { pricePlan, priceHistory, priceFromOriginals, purchaseEvidence, scenarios, sifPurchase } from './prices.mjs';
-import { begin, progress, current, submit, get } from './progress.mjs';
+import { begin, progress, current, submit, get, accessReady } from './progress.mjs';
 import { comparisonRows } from './comparison.mjs';
 import { digest, field, ordinaryPage, receipt } from './receipts.mjs';
 import { memoryLedger, saveReceipt } from './ledger.fixture.mjs';
@@ -82,11 +82,19 @@ test('six colors contribute one observed range, with a child selected on compara
 });
 
 test('date and scope distinguish child purchase floors from representative estimates', () => {
-  const peer = { ...listing('other'), bestSellingVariant: false, amzUnit: 10, amzUnitDate: day(29) };
+  const peer = { ...listing('other'), parent: 'family', bestSellingVariant: false, amzUnit: 10, amzUnitDate: day(28) };
   const pick = (fields) => pricePlan(target, [{ ...peer, ...fields }], asOf).selected[0];
   assert.equal(pick({}).demand.source, 'amzUnit');
+  assert.equal(pick({ amzUnitDate: day(29) }), undefined);
+  assert.equal(pick({ amzUnitDate: day(29), bestSellingVariant: true }).demand.source, 'representative_variant');
+  assert.equal(pick({ amzUnitDate: day(29), observedAt: asOf + 'T15:59:59Z' }).demand.source, 'amzUnit');
   assert.equal(pick({ amzUnitDate: '2026-12-20T02:00:00+08:00' }).demand.day, asOf);
   assert.equal(pick({ amzUnitDate: '2026-12-19T02:00:00' }), undefined);
+  const observedAt = asOf + 'T19:49:17Z';
+  assert.equal(pick({ amzUnitDate: day(-1), observedAt }).demand.day, day(-1));
+  assert.equal(pick({ amzUnitDate: day(-1), observedAt: asOf + 'T12:00:00Z' }), undefined);
+  assert.equal(pick({ amzUnitDate: '2026-12-20T03:49:18+08:00', observedAt }), undefined);
+  assert.equal(pick({ amzUnitDate: day(29), observedAt }), undefined);
   for (const amzUnitDate of [day(30), day(-1), null, '2026-02-30']) assert.equal(pick({ amzUnitDate }), undefined);
   for (const amzUnit of [0, 9]) assert.equal(pick({ bestSellingVariant: true, amzUnit }), undefined);
   const missing = { amzUnitDate: null, bestSellingVariant: true, salesOrigin: { id: 2, path: 'items[0]' } };
@@ -106,7 +114,7 @@ test('date and scope distinguish child purchase floors from representative estim
 });
 
 test('a representative flag cannot qualify an estimate from a different observation', () => {
-  const known = { ...listing('B900000001'), variations: 6, monthlySales: 162 };
+  const known = { ...listing('B900000001'), parent: 'P900000001', variations: 6, monthlySales: 162 };
   const unknown = { ...known, asin: 'B900000002', parent: 'P900000002', bestSellingVariant: undefined };
   using db = ledger([known, unknown]);
   const second = saveReceipt(db, asOf, 'asin_list',
@@ -116,6 +124,17 @@ test('a representative flag cannot qualify an estimate from a different observat
   const pages = [1, second].map((id) => ordinaryPage(db, id).ref);
   const { market } = comparisonRows(db, { pages, asin: target.asin, asOf });
   assert.equal(purchaseEvidence(market.get(unknown.asin), asOf), null);
+  const discovery = (fields) => {
+    const id = saveReceipt(db, asOf, 'asin_list', { sales: { min: 60 } },
+      { dataMode: 'NEAR_30_DAYS', items: [target, { ...unknown, ...fields, price: 99, amzUnit: 50, amzUnitDate: asOf }] });
+    const origin = receipt(db, id, 'asin_list').ref;
+    const row = comparisonRows(db, { pages, origin, asin: target.asin, asOf }).market.get(unknown.asin);
+    assert.equal(row.price, unknown.price);
+    return purchaseEvidence(row, asOf);
+  };
+  assert.equal(discovery({ parent: 'other' }), null);
+  assert.equal(discovery({ title: 'different unit' }), null);
+  assert.equal(discovery({}).units, 50);
   assert.partialDeepStrictEqual(purchaseEvidence(market.get(known.asin), asOf),
     { source: 'representative_variant', units: 162, origin: { id: 1, path: 'items[1]' } });
 });
@@ -171,15 +190,15 @@ test('the family draw is stable before price reads and keeps all visible counter
   assert.partialDeepStrictEqual(plan.observed, { count: 20, below: 12, passing: 8, crossing: 0, missing: 0 });
   const sampled = plan.selected.map((row) => row.asin);
   assert.equal(new Set(sampled).size, 5);
-  // Removing one child's demand can create a useful gap only for an
-  // original winner. No purchase tier can change the order of parents.
-  for (const row of rows) {
-    const missing = rows.map((other) => other === row ? { ...row, bestSellingVariant: false } : other);
-    assert.deepEqual(pricePlan(target, missing, asOf).sifCandidates, sampled.includes(row.asin) ? [row.asin] : []);
-  }
-  const gap = { ...listing('gap'), parent: rows[0].parent, bestSellingVariant: false };
-  assert.deepEqual(pricePlan(target, [rows[0], gap], asOf).sifCandidates, ['gap']);
-  for (const fields of [{ tier: 'different' }, { tier: 'excluded' }, { fulfillment: 'FBM' }, { clearance: true }])
+  const gap = { ...listing('gap'), parent: 'family', bestSellingVariant: false, price: 999 };
+  const candidates = (...peers) => pricePlan(target, [...peers, gap], asOf).sifCandidates;
+  assert.deepEqual(candidates(), ['gap']);
+  assert.deepEqual(candidates(rows[0]), ['gap']);
+  assert.deepEqual(candidates(...rows.slice(0, 3)), []);
+  assert.deepEqual(candidates(...rows.map((r) => ({ ...r, tier: 'different' }))), ['gap']);
+  assert.deepEqual(candidates({ ...rows[0], parent: 'family' }), []);
+  for (const fields of [{ parent: 'gap' }, { tier: 'different' }, { tier: 'excluded' }, { fulfillment: 'FBM' },
+    { clearance: true }, { amzUnit: 0, amzUnitDate: asOf }])
     assert.deepEqual(pricePlan(target, [rows[0], { ...gap, ...fields }], asOf).sifCandidates, []);
   const altered = rows.toReversed().map((row) => ({ ...row, price: sampled.includes(row.asin) ? null : 99 }));
   assert.deepEqual(pricePlan(target, [...altered, ...altered], asOf).selected.map((row) => row.asin), sampled);
@@ -473,12 +492,38 @@ test('a discovery target can be absent from the ordinary page, a new kit cannot 
   assert.equal(get(db, card.id).prices.options[0].saleUsd, 45);
 });
 
+test('an existing listing gate needs a scoped own-label judgment, which is lost when the kit changes', () => {
+  using main = ledger();
+  using db = progress(':memory:');
+  const { asin } = target;
+  const restrictions = saveReceipt(main, asOf, 'sp_api_read_only',
+    { endpoint: 'listingsRestrictions_getListingsRestrictions', parameters: { asin, conditionType: 'new_new' } },
+    { restrictions: [{ reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'This product has other listing limitations.' },
+      { message: 'You need approval to list in this brand.' }] }] }, { provider: 'sp_api' });
+  let card = begin(db, main, { asin, origin: 5 });
+  const answer = (data) => card = submit(db, main, { id: card.id, question: current(card).question, ...data });
+  answer({ ...purpose, text: 'Large bowl', description: target.title, reason: 'matching lid',
+    components: [{ id: 'kit', perSet: 1 }], terms: { restrictions } });
+  assert.equal(accessReady(card), false);
+  const listing = { id: restrictions, status: 'own_label', reason: 'gate covers this ASIN and its brand, new unbranded mold' };
+  assert.throws(() => answer({ listing: { ...listing, id: restrictions + 1 } }), /原件/);
+  assert.throws(() => answer({ listing: { ...listing, status: 'conditional' } }), /公开/);
+  answer({ listing });
+  assert.equal(accessReady(card), true);
+  answer({ comparables: [], packaging: [], records: { [asin]: 2 }, reason: 'target only' });
+  answer({});
+  assert.equal(card.facts.restriction.decision.id, restrictions);
+  answer({ correct: 'spec', reason: 'larger size' });
+  assert.equal(card.access, undefined);
+  assert.equal(accessReady({ ...card, mode: 'selection' }), false);
+});
+
 test('a confirmed product prohibition ends immediately, brand approval permits early target sourcing with open comparison', () => {
   for (const ban of [true, false]) {
     using main = ledger();
     using db = progress(':memory:');
     const { asin } = target;
-    const message = ban ? 'This product is prohibited.' : 'Brand approval required.';
+    const message = ban ? 'This product type is prohibited.' : 'Brand approval required.';
     const restrictions = saveReceipt(main, asOf, 'sp_api_read_only',
       { endpoint: 'listingsRestrictions_getListingsRestrictions', parameters: { asin, conditionType: 'new_new' } },
       { restrictions: [{ reasons: [{ message }] }] }, { provider: 'sp_api' });

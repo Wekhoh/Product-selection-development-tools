@@ -100,7 +100,12 @@ test('an unseeded start sends A, rechecks the same representative and separates 
   assert.equal(launch('2026-09-25T01:00:00').status, 'missing');
   assert.equal(readUS(initial, page([product(1, { reviewCount: null, childReviewCount: 2 })])).status, 'missing');
   assert.equal(readUS(initial, page([product(1, { monthlySales: 0 })])).status, 'no_match');
-  assert.equal(readUS(initial, page([])).status, 'empty');
+  const end = { ...page([]), page: { cursor: 0, hasMore: false } };
+  assert.equal(readUS(initial, end).status, 'empty');
+  assert.equal(readUS(initial, end).covered, true);
+  for (const change of [{ dataStatus: 'PARTIAL' }, { truncated: true }, { page: { cursor: 0 } },
+    { items: [{ asin: 'B000000001' }] }])
+    assert.ok(!readUS(initial, { ...end, ...change }).covered);
   assert.throws(() => readUS(initial, { ...page([]), isError: true }));
   assert.throws(() => readUS(initial, { ...page([]), dataMode: 'MONTHLY' }));
 });
@@ -296,6 +301,10 @@ test('only unopposed same-day evidence for the same US child can fill a missing 
   assert.deepEqual(observed.independent, [rows[1], ...rows.slice(3)]);
   assert.deepEqual(observed.identity, { matched: 1, verified: 1, mismatched: 1, missing: 4 });
   assert.equal(rows[2].sellerId, null);
+  const namesake = { ...rows[0], sellerName: 'Other' };
+  const changed = readUS(query, page([namesake]), evidence);
+  assert.deepEqual(changed.rows, []);
+  assert.deepEqual(changed.independent, [namesake]);
   for (const sellerId of ['elsewhere', 123]) {
     const conflict = readUS(query, page([rows[2], { ...rows[2], sellerId }]), evidence);
     assert.deepEqual(conflict.rows, []);

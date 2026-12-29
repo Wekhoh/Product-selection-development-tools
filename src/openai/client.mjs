@@ -138,6 +138,7 @@ export class OpenAiClient {
       authorize,
     });
     try {
+      policy.onReserved?.(row.attempt_id);
       const receipt = await this.#send(DECISIONS, signal, body);
       const { response, httpStatus } = receipt;
       if (response?.id != null) this.ledger.recordProviderResponseId(row.attempt_id, response.id);

@@ -1,4 +1,5 @@
 import { BUSINESS_THRESHOLDS as limits } from '../src/business-thresholds.mjs';
+import { coverageIssue } from '../src/adapters/mcp-envelope.mjs';
 import { calendarDaysBetweenIso, evidenceDay, validIsoDate } from '../src/utils/dates.mjs';
 import { canonicalJson, deepFreeze, nonemptyStr } from '../src/utils/objects.mjs';
 
@@ -77,9 +78,13 @@ const firstPage = () => ({ cursor: 0, size: usSampling.pageSize });
 const knownUS = (row) =>
   (!row.marketplace || row.marketplace === 'US') &&
   (!row.currency || row.currency === 'USD' || (row.marketplace === 'US' && row.currency === '$'));
+export function familyRow(row) {
+  return row.asin && row.asin === row.parent && row.variations > 1;
+}
+
 export function isRepresentative(row) {
   return (
-    row.monthlySalesScope === 'representative_variant' &&
+    !familyRow(row) && row.monthlySalesScope === 'representative_variant' &&
     (row.bestSellingVariant === true || (row.variations === 1 && row.bestSellingVariant == null))
   );
 }
@@ -421,9 +426,37 @@ function supplyGap(request, input, prior) {
   else throw Error('默认只复用已有 FBM 线索');
 }
 
+// Descending 100-row A pages repeatedly landed next to the same upper
+// bound. Skip intervals already covered to the floor and bisect the largest gap, keeping
+// the original floor, all other filters, page budget and pagination intact.
+export function salesWindows(db, mode) {
+  const rows = db.prepare(`SELECT DISTINCT a.value->>'$.request.route' route, a.value->>'$.request.params.sales.max' ceiling,
+      a.value->>'$.covered' covered
+    FROM rehearsals r, json_each(r.state, '$.attempts') a
+    WHERE r.state->>'$.mode'=? AND a.value->>'$.request.group'='A' AND a.value->>'$.request.params.page.cursor'=0
+      AND a.value->>'$.request.tool'='asin_list' AND (a.value->>'$.covered'=1
+        OR (a.value->>'$.status'='observed' AND a.value->>'$.observed'=?)) ORDER BY ceiling`).all(mode, usSampling.pageSize);
+  const windows = {};
+  for (const route of [1, 3]) {
+    const [min, max] = route === 1 ? usSampling.bands.A.sales : usSampling.gapSales;
+    const seen = rows.filter((r) => r.route === route && Number.isInteger(r.ceiling) && inRange(r.ceiling, { min, max }));
+    if (seen.at(-1)?.ceiling !== max) continue;
+    let start = (seen.findLast((r) => r.covered)?.ceiling ?? min - 1) + 1, width = 0;
+    for (const { ceiling } of seen) {
+      if (ceiling < start) continue;
+      if (ceiling - start > width) {
+        width = ceiling - start;
+        windows[route] = start + Math.floor(width / 2);
+      }
+      start = ceiling + 1;
+    }
+  }
+  return windows;
+}
+
 // The scheduler owns round IDs and reserve decisions. History includes every dispatched
 // attempt, including failures and unresolved calls. Reusing an observation adds no attempt.
-export function requestUS(input, history = []) {
+export function requestUS(input, history = [], windows = {}) {
   const { route = 1, asOf, round = 'initial', group = 'A' } = input;
   if (!validIsoDate(asOf) || !nonemptyStr(round)) throw Error('缺少观察日或轮次');
   const prior = history.filter((row) => row.route === route && row.round === round);
@@ -437,6 +470,9 @@ export function requestUS(input, history = []) {
     includeFields: [...listingFields],
   };
   const request = { provider: 'sellersprite', tool: 'asin_list', route, group, round, asOf, params };
+  const window = () => {
+    if (group === 'A' && inRange(windows[route], params.sales)) params.sales.max = windows[route];
+  };
   if (route === 1) {
     const cap = round === 'initial' ? usSampling.initial : usSampling.refill;
     if (prior.length >= cap) throw Error('第一路本轮次数已用尽');
@@ -445,6 +481,7 @@ export function requestUS(input, history = []) {
       if (group === 'F' && input.requested !== true && input.repeatedAndShort !== true)
         throw Error('未触发快速增长选项');
       Object.assign(params, bandFilters(group, asOf, input.lower));
+      window();
       if (input.previous) {
         const { request: previous, nextCursor } = input.previous;
         const matching = history.some((row) => canonicalJson(row) === canonicalJson(previous));
@@ -480,7 +517,10 @@ export function requestUS(input, history = []) {
       throw Error('店铺或同名目录已登记，请复用原证或保留未决状态');
     request.sellerId = shop.id;
     params.sellerInclude = [shop.name];
-  } else if (route === 3) supplyGap(request, input, prior);
+  } else if (route === 3) {
+    supplyGap(request, input, prior);
+    window();
+  }
   else throw Error('非美站站内入口');
   if (input.previous && !(route === 1 && ['A', 'B', 'C', 'D'].includes(group))) throw Error('该入口不翻页');
   if (
@@ -512,13 +552,13 @@ function directoryRows(page, evidence) {
     else conflicts.add(row.asin);
   }
   for (const row of page.leads)
-    if (!noId(row) && row.sellerId !== sellerId) conflicts.add(row.asin);
+    if (!compatible(row) || (!noId(row) && row.sellerId !== sellerId)) conflicts.add(row.asin);
   const identity = { matched: 0, verified: 0, mismatched: 0, missing: 0 };
   page.identity = identity;
   page.independent = [];
   const owned = [];
   for (const row of page.leads) {
-    if (row.sellerId === sellerId) {
+    if (row.sellerId === sellerId && compatible(row) && knownUS(row) && !conflicts.has(row.asin)) {
       identity.matched++;
       owned.push(row);
     } else if (
@@ -607,5 +647,7 @@ export function readUS(request, body, evidence = []) {
       );
     page.status = absent ? 'missing' : 'no_match';
   }
+  if (group === 'A' && params.page?.cursor === 0 && body.page.hasMore === false && !body.page.nextCursor &&
+      !coverageIssue(body) && body.dataStatus !== 'NO_DATA' && page.status !== 'missing') page.covered = true;
   return page;
 }

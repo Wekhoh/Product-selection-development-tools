@@ -14,6 +14,7 @@ import { accessReady, current, get, batchResearch } from './progress.mjs';
 import { attachPages, checkThirdTerm } from './comparison.mjs';
 import { peerHistoryAllowed } from './prices.mjs';
 import { checkResearchRead } from './assessment.mjs';
+import { bindsSelection } from './research-evidence.mjs';
 import { profitable } from './sourcing.mjs';
 
 const batchStatus = (db, ledger, id, input, grant) => batch(db, ledger, id, input, undefined, undefined, grant, true);
@@ -88,6 +89,7 @@ export async function refreshBalances(store, client, grant) {
   ]) {
     const prior = lookup(store.db, { provider, tool, params, day: grant.day });
     if (prior.status === 'reuse' && summary[provider].day === grant.day && summary[provider].net != null) continue;
+    if (prior.status === 'absent' && typeof client === 'function') client = await client(grant);
     if (prior.status !== 'absent' || !client.supports(provider, tool))
       throw Error(provider + ' 额度查询已占用或不可用');
     const spec = {
@@ -103,7 +105,8 @@ export async function refreshBalances(store, client, grant) {
       beforeReserve: () => assertOpen(store.db, grant),
     };
     client.validate(spec);
-    const result = await store.executeGuardedRequest(spec, async () => {
+    const result = await store.executeGuardedRequest(spec, async ({ attempt_id }) => {
+      grant.reserved?.(attempt_id, provider, 'balance');
       assertOpen(store.db, grant);
       const payload = await callTool(store.db, grant, client, provider, tool, params);
       const bill = inspectMcpReceiptBilling(payload);
@@ -227,13 +230,19 @@ function priorPage(ledger, card, request, reads, db) {
   }
 }
 
+// A new kit inherits the receipt but must choose its own words and cohort.
+function recorded(card, id) {
+  return card.reads?.some((r) => r.id === id &&
+    (!bindsSelection(r.tool) || r.version == null || r.version === card.version));
+}
+
 // Persist the shared ledger identity between reservation and the actual
 // connector call. An interruption leaves enough information to fetch the
 // original without resending or exposing the connector's private arguments.
 function recordRead(db, card, request, id, question) {
-  if (card.reads?.some((entry) => entry.id === id)) return;
+  if (recorded(card, id)) return;
   const { provider, tool } = request;
-  const entry = { id, question, step: card.step, provider, tool, at: Date.now() };
+  const entry = { id, question, version: card.version, step: card.step, provider, tool, at: Date.now() };
   if (card.step === 'refresh') {
     const path = '$.members.' + card.asin;
     const saved = db.prepare(`UPDATE rehearsals SET state=json_set(state,?,json_array(json(?)))
@@ -247,7 +256,7 @@ function recordRead(db, card, request, id, question) {
   if (tool === 'asin_list') Object.assign(entry, { keyword: request.params.keyword, gap: request.gap });
   if (tool === 'ops_get_asin_sales_list') Object.assign(entry, { child: request.params.asins[0], reason: request.gap.reason });
   if (card.step === 'research' && request.evidence) {
-    const keys = ['keywords', 'mainKeyword', 'brandKeywords', 'typePages', 'sameType', 'inherited'];
+    const keys = ['keywords', 'mainKeyword', 'brandKeywords', 'trendGap', 'typePages', 'sameType', 'inherited'];
     entry.evidence = Object.fromEntries(keys.filter((key) => request.evidence[key] !== undefined)
       .map((key) => [key, request.evidence[key]]));
   }
@@ -315,13 +324,14 @@ export async function readForStep(store, client, request, grant, card) {
   if (prior.status !== 'absent') return prior;
   // A single card's connection and the transport must observe the same
   // permission, including the receipt this read is about to reserve.
-  if (typeof client === 'function') client = await client(grant);
+  if (typeof client === 'function') client = await client(grant, provider);
   if (!client.supports(provider, tool))
     throw Object.assign(Error('当前连接不支持此方法'), { code: 'UNSUPPORTED_READ_SCHEMA' });
   client.validate(spec);
   spec.beforeReserve = () => assertOpen(db, grant);
   const row = db.prepare('SELECT rowid id FROM api_request_ledger WHERE attempt_id=?');
   const result = await store.executeGuardedRequest(spec, async ({ attempt_id }) => {
+    grant.reserved?.(attempt_id, provider, stage);
     assertOpen(db, grant);
     if (card && grant.recordRead) grant.recordRead(row.get(attempt_id).id);
     const payload = await callTool(db, grant, client, provider, tool, spec.params);
@@ -392,6 +402,8 @@ async function readItem(db, store, client, id, input, grant, group) {
       if (page.status === 'held') return { status: 'held', id: page.id };
       throw Error('仅可派发尚未取得的接口页');
     }
+    // A connection failure must not strand an unsent discovery page as requested.
+    if (typeof client === 'function') client = await client(permission, page.request.provider);
     const draft = batchStatus(db, store.db, id, { ...input, op: 'prepare' }, grant);
     attempt = draft.attempts.at(-1);
     if (attempt.status !== 'requested') throw Error('请求已存在');
@@ -405,7 +417,7 @@ async function readItem(db, store, client, id, input, grant, group) {
       permission.recordRead(result.id);
       throw Error('必要 SP-API 已有失败或未决原件，不重发');
     }
-    if (card && result.status === 'reuse' && !(card.id ? get(db, card.id) : card).reads?.some((entry) => entry.id === result.id)) {
+    if (card && result.status === 'reuse' && !recorded(card.id ? get(db, card.id) : card, result.id)) {
       if (card.id) permission.check();
       permission.recordRead(result.id);
     }
@@ -455,21 +467,20 @@ async function readItem(db, store, client, id, input, grant, group) {
 }
 
 // A read's own reservation or reply can change the projected price.
-// Allow only this invocation's extra receipt IDs. Check the original answers
+// Allow only this invocation's extra records on this version. Check the original answers
 // and every pre-existing receipt, including one settling after a restart.
 function readCard(db, ledger, task) {
   const original = get(db, task.id, ledger);
   if (current(original).question !== task.question) throw Error('商品问题已变化');
-  const attached = new Set((original.reads ?? []).map((r) => r.id));
   const added = new Set();
   const stored = ledger.prepare('SELECT status,payload_sha256,billing_status FROM api_request_ledger WHERE rowid=?');
   const version = (card) => digest([card.revision, card.frozen, card.superseded, card.offerPages?.map((p) => p.key),
-    (card.reads ?? []).filter((r) => !added.has(r.id)).map((r) => [r, stored.get(r.id)])]);
+    (card.reads ?? []).filter((r) => r.version !== original.version || !added.has(r.id)).map((r) => [r, stored.get(r.id)])]);
   const expected = version(original);
   return {
     original,
     record(row) {
-      if (!attached.has(row)) added.add(row);
+      if (!recorded(original, row)) added.add(row);
     },
     question() {
       const card = get(db, task.id, ledger);
@@ -582,6 +593,7 @@ export async function decideWithLuna(client, plan, grant) {
     input: plan.input,
     policy: {
       accountScope: 'openai-default',
+      onReserved: (attempt) => grant.reserved?.(attempt, 'luna', plan.task),
       authorize: () => {
         assertOpen(db, grant);
         return true;

@@ -3,9 +3,9 @@
   color-scheme:light;
   --ui:"Hanken Grotesk","Segoe UI","Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif;
   --display:"Noto Serif SC","Songti SC",STSong,SimSun,serif;
-  --ink:#183e34; --muted:#455951; --green:#106148; --blue:#17644e;
+  --ink:#183e34; --ink-2:#1c1d22; --muted:#383a42; --green:#106148; --blue:#17644e;
   --fir:#123f34; --amber:#884518; --accent:#dcc18c;
-  --ground:#f8f7f1; --stroke:#d9ded3; --light:#eff0e8; --active:#e3ede3;
+  --ground:#fdfcf7; --stroke:#d9ded3; --light:#eff0e8; --active:#e3ede3;
   --sheetMax:1440px; --pad:5vw; --top:60px;
   font:480 16px/1.55 var(--ui); color:var(--ink); background:var(--ground);
   scrollbar-color:#afbeb4 transparent; scrollbar-width:thin; scrollbar-gutter:stable; font-variant-numeric:tabular-nums;

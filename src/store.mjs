@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { diagnosticPrefix, ledgerFile, unlistedTrend } from '../lean/receipts.mjs';
-import { lookup, pauses } from '../lean/locks.mjs';
+import { ledgerFile, unlistedTrend } from '../lean/receipts.mjs';
+import { lookup } from '../lean/locks.mjs';
 import { hasCurrentSchema, SELECTION_SCHEMA } from './sqlite-connection.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
 import { assertNoRawPii, containsRawEmail, containsSecretToken, sanitizeDiagnosticText } from './contracts.mjs';
@@ -86,7 +86,7 @@ export class SelectionStore {
     this.db.close();
   }
 
-  reserveRequestAttempt(spec, diagnosticGrant) {
+  reserveRequestAttempt(spec) {
     const { db } = this;
     const {
       provider,
@@ -125,13 +125,7 @@ export class SelectionStore {
         params,
         ...(spec.beforeReserve && units > 0 ? { authorized: true, units } : {}),
       });
-      if (diagnosticGrant) {
-        // Recheck the one explicit permission and uniqueness under the same
-        // writer lock as the new reservation. Never update the original row.
-        const exact = requestKeys(diagnosticRequest(db, diagnosticGrant));
-        if (prior.status !== 'held' || prior.id !== diagnosticGrant.diagnostic.id ||
-            exact.logical_request_key !== keys.logical_request_key) throw Error('复查与原请求不符');
-      } else if (prior.status !== 'absent') {
+      if (prior.status !== 'absent') {
         const row = prior.id && db.prepare('SELECT attempt_id FROM api_request_ledger WHERE rowid=?').get(prior.id);
         db.exec('COMMIT');
         const reused = prior.status === 'reuse';
@@ -265,7 +259,7 @@ export class SelectionStore {
     return this.#finish(id, 'completed', {}, evidence, null);
   }
 
-  async executeGuardedRequest(input, executor, diagnosticGrant) {
+  async executeGuardedRequest(input, executor) {
     if (typeof executor !== 'function') throw Error('缺只读连接器');
     const spec = spApiObservationSpec(input);
     validateProviderCall(spec.provider, spec.tool_name, spec.params, { throwOnError: true });
@@ -273,7 +267,7 @@ export class SelectionStore {
     const seller = spec.estimated_ss_mcp_units ?? 0;
     const sif = spec.estimated_sif_units ?? 0;
     if (free || spec.provider === 'sp_api' ? seller || sif : !(seller || sif)) throw Error('请求额度与操作不符');
-    const reservation = this.reserveRequestAttempt(spec, diagnosticGrant);
+    const reservation = this.reserveRequestAttempt(spec);
     if (!reservation.allowed) return reservation;
     const { attempt_id: id } = reservation;
     this.markAttemptInFlight(id);
@@ -313,51 +307,8 @@ export class SelectionStore {
       note =
         sanitizeDiagnosticText(thrown?.message || outcome?.reconciliation_note) ||
         'Verify original and billing before use.';
-    if (diagnosticGrant) note = (diagnosticPrefix + diagnosticGrant.diagnostic.id + '. ' + (note ?? '')).trim();
-    const saved = this.#finish(id, status, bill, evidence, note, serviceFailure || trendGap || !!diagnosticGrant);
+    const saved = this.#finish(id, status, bill, evidence, note, serviceFailure || trendGap);
     if (thrown) throw thrown;
     return trendGap ? { ...saved, trendGap: true } : saved;
   }
-}
-
-// Only a separately authorized, same-day US restriction GET with the local
-// tool's explicit pre-TLS error. Build exclusively from the original, never
-// from action JSON. The normal lookup and all other request locks still apply.
-export function diagnosticRequest(db, grant) {
-  const { id, hash, requestKey } = grant.diagnostic ?? {};
-  const refuse = () => { throw Error('缺单笔授权、同日唯一原件或明确未计费的建连前失败'); };
-  if (!Number.isSafeInteger(id) || grant.mode !== 'authorized' || grant.batch ||
-      grant.check?.() !== true || !(grant.deadline > Date.now()) || pauses(db).length ||
-      (db.location() && (grant.fixture || grant.day !== new Date().toISOString().slice(0, 10)))) refuse();
-  const row = db.prepare(`SELECT * FROM api_request_ledger WHERE rowid=? AND status='completed'
-    AND billing_status='known' AND repeat_submission_allowed=1 AND finished_at IS NOT NULL
-    AND mode='fresh_observation' AND stage='general' AND provider='sp_api' AND tool_name='sp_api_read_only'
-    AND ss_mcp_units=0 AND sif_units=0 AND estimated_ss_mcp_units=0 AND estimated_sif_units=0
-    AND unknown_reserved_ss_mcp_units=0 AND unknown_reserved_sif_units=0`).get(id);
-  if (!row || row.logical_request_key !== requestKey || row.payload_sha256 !== hash ||
-      db.prepare('SELECT count(*) n FROM api_request_ledger WHERE semantic_lock_key=? OR logical_request_key=?')
-        .get(row.semantic_lock_key, requestKey).n !== 1) refuse();
-  const raw = JSON.parse(row.response_payload_json);
-  const { marketplace, ...params } = JSON.parse(row.normalized_params_json);
-  const spec = spApiObservationSpec({ provider: 'sp_api', tool_name: 'sp_api_read_only', params,
-    account_scope: 'selection', marketplace, observation_cutoff_date: grant.day });
-  const q = params.parameters;
-  if (Object.entries(requestKeys(spec)).some(([key, value]) => row[key] !== value) ||
-      params.method !== 'GET' || params.region !== 'NA' || params.endpoint !== 'listingsRestrictions_getListingsRestrictions' ||
-      !q?.sellerId || !/^[A-Z0-9]{10}$/.test(q.asin) || q.conditionType !== 'new_new' ||
-      q.marketplaceIds?.length !== 1 || q.marketplaceIds[0] !== 'ATVPDKIKX0DER') refuse();
-  const message = raw?.content?.[0]?.text;
-  if (sha256Hex(canonicalJson(raw)) !== hash || Object.keys(raw).length !== 1 || !Array.isArray(raw.content) ||
-      raw.content.length !== 1 || raw.content[0].type !== 'text' || Object.keys(raw.content[0]).length !== 2 ||
-      typeof message !== 'string') refuse();
-  const text = message.replaceAll('\r\n', '\n').trim();
-  const request = /### Parameters\n\x60{3}json\n([\s\S]*?)\n\x60{3}\n\n## Response\n/.exec(text);
-  if (!text.startsWith('# SP-API Error\n\n❌ **Status**: undefined undefined\n\n## Request Details\n' +
-        '- **Endpoint**: ' + params.endpoint + '\n- **Method**: GET\n') ||
-      !request || canonicalJson(JSON.parse(request[1])) !== canonicalJson(q) ||
-      !text.slice(request.index + request[0].length).startsWith('### Error\n- **Code**: ECONNRESET\n' +
-        '- **Message**: Client network socket disconnected before secure TLS connection was established\n\n### Recommendations') ||
-      /\b(?:401|403|429)\b|unauthori[sz]ed|forbidden|access denied|quotaexceeded|too many requests|throttl|Response Body/i.test(text))
-    refuse();
-  return spec;
 }

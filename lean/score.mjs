@@ -89,6 +89,17 @@ function bidEvidence({ bids = [], remainingRepresentative }) {
   return { missing, price: divide(sum(weighted), volume), method: 'monthly' };
 }
 
+// The outer share can round a small positive child share to zero.
+export function childTraffic(row, asin, single) {
+  if (!row || (row.asin && row.asin !== asin)) return;
+  const matches = row.matchedAsins;
+  if (matches == null) return single ? { share: row.trafficShare, path: 'trafficShare' } : undefined;
+  if (!Array.isArray(matches)) return;
+  const i = matches.findIndex((entry) => entry?.asin === asin);
+  if (i < 0 || matches.findLastIndex((entry) => entry?.asin === asin) !== i) return;
+  return { share: matches[i].trafficShare, path: 'matchedAsins[' + i + '].trafficShare' };
+}
+
 // Only these two 30-day traffic views support item 6. Search hits and bid terms do not.
 export function trafficSource({ asin, traffic }) {
   if (!nonemptyStr(asin)) return null;
@@ -103,11 +114,7 @@ export function trafficSource({ asin, traffic }) {
   )
     return null;
   const positive = primary.items.some((row) => {
-    if (!row) return false;
-    const share =
-      primary.asins.length === 1
-        ? row.trafficShare
-        : Array.isArray(row.matchedAsins) && row.matchedAsins.find((entry) => entry?.asin === asin)?.trafficShare;
+    const share = childTraffic(row, asin, primary.asins.length === 1)?.share;
     return ratio(share) && share > 0;
   });
   if (positive) return 'sellerSprite';
@@ -132,26 +139,30 @@ export function categoryScope(p, nodeIdPath) {
     p.node_paths[0] === nodeIdPath && p.familymerge !== true && !p.asins?.length;
 }
 
-export function categorySample(report, nodeIdPath, asOf) {
+export const categoryFields = Object.freeze({
+  4: 'totalSales', 7: 'competition', 8: 'brandConcentration', 9: 'sellerConcentration', 10: 'newCount', 11: 'newSalesRatio',
+});
+
+export function categorySample(report, nodeIdPath) {
   const request = profile.category;
   return nodeIdPath && report?.categoryId === nodeIdPath && us(report) &&
-    (!asOf || report.periodEnd == null || evidenceDay(report.periodEnd) === asOf) &&
+    !report.truncated && !report.page?.truncated && !['NO_DATA', 'PARTIAL', 'TRUNCATED'].includes(report.dataStatus) &&
     report.dataRange === request.dataRange && count(report.sampleProducts) && report.sampleProducts > 0 &&
     report.sampleProducts <= request.sampleCount &&
     (report.fullCoverage === true || (report.sampleProducts === request.sampleCount && report.sampleStatus === 'OK'));
 }
 
-function categoryItems({ category: report, nodeIdPath, categoryParams, asOf }, put) {
+function categoryItems({ category: report, nodeIdPath }, put) {
   const request = profile.category;
-  if (!categorySample(report, nodeIdPath, asOf)) return;
-  if (categoryParams && !categoryScope(categoryParams, nodeIdPath)) return;
+  if (!categorySample(report, nodeIdPath)) return;
 
   // Carry only the fields accepted for this cohort. A missing field cannot
   // erase another metric, and a zero denominator cannot support a sales share.
   const category = {
     categoryId: nodeIdPath,
-    periodStart: evidenceDay(report.periodStart),
-    periodEnd: evidenceDay(report.periodEnd),
+    periodStart: report.periodStart,
+    periodEnd: report.periodEnd,
+    observedAt: report.observedAt,
     days: limits.monthly_sales_days_basis,
     topN: request.topN,
     newReleaseNum: request.newReleaseNum,
@@ -160,12 +171,8 @@ function categoryItems({ category: report, nodeIdPath, categoryParams, asOf }, p
     newCount: count(report.newCount) && report.newCount <= report.sampleProducts ? report.newCount : null,
   };
   if (category.totalSales != null) put(4, points(4, rational(category.totalSales)));
-  for (const [id, key] of [
-    [7, 'competition'],
-    [8, 'brandConcentration'],
-    [9, 'sellerConcentration'],
-    [11, 'newSalesRatio'],
-  ]) {
+  for (const id of [7, 8, 9, 11]) {
+    const key = categoryFields[id];
     category[key] = category.totalSales !== 0 && ratio(report[key]) ? report[key] : null;
     if (category[key] != null) put(id, points(id, rational(category[key])));
   }

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { memoryLedger, saveReceipt } from './ledger.fixture.mjs';
-import { cost, costFacts, goodsBound, packagingRescue } from './cost.mjs';
+import { cost, costFacts, goodsBound } from './cost.mjs';
 
 const asin = 'B000000001';
 const facts = {
@@ -140,32 +140,6 @@ test('2027 fuel applies to the base fee alone, and physical thresholds use exact
   assert.equal(oversize.basis.perReturnUsd, 157.35);
 });
 
-test('one evidenced 3mm trim crosses the 18-inch bracket and saves one price only as an advisory', () => {
-  const inputs = { ...facts, package: { ...facts.package, cm: [46, 24, 10] } };
-  const scenarios = [cost(50, 86, inputs), cost(50.01, 86, inputs, { listUsd: 53, evidence: 'observed coupon' })];
-  const trim = { axis: 0, mm: 3, evidence: 'permitted empty carton space' };
-  const result = packagingRescue(scenarios, inputs, trim);
-  assert.deepEqual(result.passingPricesUsd, [50]);
-  assert.equal(packagingRescue(scenarios, withItemWeight(inputs, 0.9), trim).eligible, false);
-  assert.deepEqual(
-    result.scenarios.map((row) => row.fees.couponUsd),
-    [0, 1.30025]
-  );
-  assert.equal(result.countsTowardTarget, false);
-  assert.equal(result.scenarios[0].basis.tier, 'large_standard');
-  assert.equal(scenarios[0].basis.tier, 'small_bulky');
-  assert.ok(scenarios.every((s) => s.margin < 0.3));
-  assert.deepEqual(inputs.package.cm, [46, 24, 10]);
-  for (const change of [{ mm: 11 }, { mm: 1 }, { feasible: false }, { evidence: null }]) {
-    assert.equal(packagingRescue(scenarios, inputs, { ...trim, ...change }).eligible, false);
-  }
-  // A smaller volume can recover margin without crossing a fee bracket.
-  const nearFloor = cost(50, 69.4, inputs);
-  const smaller = cost(50, 69.4, { ...inputs, package: { ...inputs.package, cm: [45.9, 24, 10] } });
-  assert.ok(!nearFloor.meetsFloor && smaller.meetsFloor);
-  assert.equal(packagingRescue([nearFloor], inputs, { ...trim, mm: 1 }).eligible, false);
-});
-
 test('volumetric shipment with a peer needs a reason, counts only one applicable surcharge and bond', () => {
   const peer = { ...facts.package, source: 'matched_peer', asin: 'B000000002', cm: [30, 20, 10] };
   assert.deepEqual(cost(50, 35, { ...facts, package: peer }).missing, ['package']);
@@ -234,4 +208,11 @@ test('the 365-day leaf and its own department fallback share one return rate, si
   assert.throws(() => read([7, 6]), /观察日/);
   assert.throws(() => read([8, 6]), /未成功/);
   assert.equal(read([9, 6]).returnRate, null);
+  const latest = (lastUpdatedTime, market = 'US') => saveReceipt(db, '2026-12-01', 'category_demand_report',
+    { days: 365, node_paths: ['11111:22222'] }, { lastUpdatedTime, market, ratioComparison: { returnRatio: 4 } });
+  const time = '2025-06-21T16:00:00Z';
+  assert.partialDeepStrictEqual(read(latest(time)).returnEvidence,
+    { value: 0.04, lastUpdatedTime: time, observedAt: '2026-12-01T00:00:00.000Z' });
+  assert.throws(() => read(latest(time, 'CA')), /站点/);
+  assert.throws(() => read(latest('2026-12-01T00:01:00Z')), /时间/);
 });

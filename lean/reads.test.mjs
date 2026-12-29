@@ -4,16 +4,17 @@ import { mkdirSync, mkdtempDisposableSync } from 'node:fs';
 import { backup } from 'node:sqlite';
 import { resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { SelectionStore, diagnosticRequest } from '../src/store.mjs';
+import { SelectionStore } from '../src/store.mjs';
 import { OpenAiBudgetLedger } from '../src/openai/budget-ledger.mjs';
 import { requestUS } from './domestic-us.mjs';
 import { lookup, pending } from './locks.mjs';
 import { readForStep, readBatch, readGroup, refreshBalances } from './reads.mjs';
 import { get, progress } from './progress.mjs';
+import { researchStatus } from './assessment.mjs';
 import { comparisonTask } from './comparison.mjs';
 import { digest, receipt, spReadStatus, unlistedTrend } from './receipts.mjs';
 import { restrictionFacts } from './fees/evidence.mjs';
-import { diagnosticFixture, isolatedHost, saveReceipt } from './ledger.fixture.mjs';
+import { isolatedHost, saveReceipt } from './ledger.fixture.mjs';
 import { authorize, batchStatus, dispatchGrant, displayReport, inspectPage, openBatch } from './batch.mjs';
 import { connectLocalMcp } from './local-mcp.mjs';
 import { inspectMcpReceiptBilling, isPayloadUpstreamFailure, unwrapMcpEnvelope } from '../src/adapters/mcp-envelope.mjs';
@@ -75,10 +76,12 @@ test('two exact free quota reads on the existing store, never a billed or uncert
       return { remainingUnits: 7 };
     },
   };
-  const read = () => refreshBalances(store, client, permit);
+  let opens = 0;
+  const read = () => refreshBalances(store, () => { opens++; return client; }, permit);
   assert.equal((await read()).sellersprite.net, 7);
   assert.equal((await read()).sif.net, 5);
   assert.deepEqual(sent, ['quota_remaining', 'query_quota']);
+  assert.equal(opens, 1);
   const later = { ...permit, day: '2026-12-27' };
   client.callTool = async () => ({ remainingUnits: 8, billing: { chargedUnits: 1 } });
   await assert.rejects(refreshBalances(store, client, later), /未明/);
@@ -175,7 +178,7 @@ test('card price, supplier cost and research reads persist in the existing schem
   assert.equal((await read('category_demand_report', { categoryId: '12:34', days: 365 })).status, 'reuse');
   card.step = 'research';
   card.supply = { action: 'continue' };
-  card.scenarios = [{ meetsFloor: true }];
+  card.scenarios = [{ saleUsd: 40, margin: 0.32, meetsFloor: true }];
   assert.equal(
     (await read('keyword_asin_list', { asins: [asin], variationScope: 'CURRENT', dataRange: 'LAST_30_DAYS' })).status,
     'reuse'
@@ -202,7 +205,7 @@ test('only an explicitly incomplete empty review page unlocks one follow-up befo
       asOf: day,
       step: 'research',
       supply: { action: 'continue' },
-      scenarios: [{ meetsFloor: true }],
+      scenarios: [{ saleUsd: 40, margin: 0.32, meetsFloor: true }],
       target: { parent: 'P00000000' + i },
       reads: [],
     };
@@ -384,7 +387,7 @@ test('two active products reuse the same page. A new ban also stops an already a
   const discovery = await readBatch(db, store, client, id, { question: status().question, route: 1 }, grant);
   act('receive', { key: discovery.key });
   act('compare', {
-    shown: status().choices.map((item) => item.row.asin),
+    display: status().display, shown: status().choices.map((item) => item.row.asin),
     selected: [asin, other],
     reason: 'product use',
   });
@@ -473,7 +476,7 @@ async function groupFixture(t, units = 5, slots = 2) {
     dataMode: 'NEAR_30_DAYS', page: { cursor: 0, hasMore: false },
   });
   const seen = act('observe', { route: 1 });
-  act('compare', { shown: seen.choices.map((c) => c.row.asin), selected: children, reason: 'different kits' });
+  act('compare', { display: seen.display, shown: seen.choices.map((c) => c.row.asin), selected: children, reason: 'different kits' });
   const task = (asin) => status().tasks.find((r) => r.asin === asin);
   for (const child of children) {
     act('identify', { asin: child });
@@ -507,12 +510,48 @@ function sourceFirst({ store, asin, act, task }) {
     pages: [page], comparables: [], packaging: [], reason: 'single kit' } });
 }
 
+function enterResearch({ db, asin, task }) {
+  db.prepare("UPDATE cases SET state=json_set(state,'$.step','research','$.supply',json(?),'$.scenarios',json(?)) WHERE id=?")
+    .run(JSON.stringify({ action: 'continue' }), JSON.stringify([{ saleUsd: 40, margin: 0.32, meetsFloor: true }]), task(asin).id);
+}
+
+test('a revised kit explicitly adopts the same bid and exposure receipts once and locks its choices', async (t) => {
+  const f = await groupFixture(t);
+  const { db, store, asin, second, task, input, run, act, status } = f;
+  const items = [asin, second].map((asin) => ({ asin, title: 'tray', monthlySales: 100, reviewCount: 5,
+    bestSellingVariant: true, monthlySalesScope: 'representative_variant', availableDate: '2026-11-15' }));
+  const pages = ['tray', 'stand'].map((keyword) => saveReceipt(store.db, day, 'asin_list',
+    { keyword, desc: true, orderfield: 'total_units', page: { size: 100, cursor: '0' } }, { items, page: { hasMore: false } }));
+  db.prepare("UPDATE cases SET state=json_set(state,'$.pages',json(?)) WHERE id=?")
+    .run(JSON.stringify(pages.map((id) => receipt(store.db, id, 'asin_list').ref)), task(asin).id);
+  const keywords = ['tray'];
+  const bid = { tool: 'keyword_batch_info', provider: 'sellersprite', params: { marketplace: 'US', keywords }, evidence: { keywords } };
+  const exposure = { tool: 'ops_get_listing_traffic_overview', provider: 'sif',
+    params: { asin, timePieceType: 'latelyDay', timePieceValue: '30', isListingSearch: false },
+    evidence: { sameType: [asin, second], typePages: pages } };
+  const ids = [bid, exposure].map(({ tool, provider, params }) => saveReceipt(store.db, day, tool, params,
+    provider === 'sif' ? { overview: { nf: { ratio: 0 } } } : { items: [{ keyword: 'tray', exactPpc: 1 }] }, { provider }));
+  const read = () => run(input(bid, exposure, bid), assert.fail);
+  const choices = (changes) => researchStatus(store.db, get(db, task(asin).id), changes);
+  enterResearch(f);
+  assert.deepEqual((await read()).map((r) => r.id), [...ids, ids[0]]);
+  const { id, question } = task(asin);
+  act('answer', { asin, answer: { id, question, correct: 'spec', reason: 'two trays' } });
+  enterResearch(f);
+  assert.deepEqual(choices().keywords, []);
+  assert.deepEqual((await read()).map((r) => r.status), ['reuse', 'reuse', 'reuse']);
+  assert.throws(() => choices({ keywords: ['stand'] }), /取价后/);
+  assert.throws(() => choices({ sameType: [asin] }), /另选/);
+  assert.deepEqual(choices().keywords, keywords);
+  assert.deepEqual(status().reads.map((r) => r.version), [2, 2]);
+  assert.equal(get(db, id).reads.length, 2);
+});
+
 test('unlisted monthly keyword is a locked zero-cost gap, with scoped recovery for an old hold', async (t) => {
   const f = await groupFixture(t);
   sourceFirst(f);
   const { store, db, asin, task, run, input, act, status } = f;
-  db.prepare("UPDATE cases SET state=json_set(state,'$.step','research','$.supply',json(?),'$.scenarios',json(?)) WHERE id=?")
-    .run(JSON.stringify({ action: 'continue' }), JSON.stringify([{ meetsFloor: true }]), task(asin).id);
+  enterResearch(f);
   const params = { marketplace: 'US', keyword: 'tray', granularity: 'MONTH', metrics: ['purchaseVolume', 'searchVolume'] };
   const request = { provider: 'sellersprite', tool: 'keyword_trend', params,
     evidence: { mainKeyword: 'tray', keywords: ['tray'] } };
@@ -587,7 +626,8 @@ test('ordinary pages bind the entire child roster before history, with one mater
       assert.equal(tool, 'asin_list');
       assert.ok(['amzUnit', 'amzUnitDate'].every((k) => params.includeFields.includes(k)));
       const rows = params.keyword === 'tray' ? [
-        { ...base, asin, parent: asin }, { ...base, asin: peer, price: 22, amzUnit: 50, amzUnitDate: day },
+        { ...base, asin, parent: asin }, { ...base, asin: base.parent, price: 28.99, variations: 4 },
+        { ...base, asin: peer, price: 22, amzUnit: 50, amzUnitDate: day },
         { ...base, asin: small, title: '60 L tray', bestSellingVariant: true, monthlySalesScope: 'representative_variant',
           monthlySales: 1500 },
       ] : [{ ...base, asin: peer, amzUnit: 2000 }, { ...base, asin: missing, price: 45 }];
@@ -598,9 +638,11 @@ test('ordinary pages bind the entire child roster before history, with one mater
   const pages = await run(input(page('tray'), page('tray large')), connect);
   assert.equal(calls, 2);
   const roster = comparisonTask(store.db, state());
+  assert.deepEqual(roster.summaries, [base.parent]);
   assert.deepEqual(roster.families[0].children.map((r) => r.asin), [peer, missing, small]);
   assert.doesNotMatch(JSON.stringify(roster), /"price"|amzUnit|margin|score/);
-  const kit = { comparables: [{ parents: [base.parent], except: [small], tier: 'direct', reason: 'same 80 L kit' },
+  const kit = { comparables: [{ asin: peer, tier: 'different', reason: '80 L alternate fastener' },
+    { asin: missing, tier: 'direct', reason: 'same 80 L kit' },
     { asin: small, tier: 'excluded', reason: 'smaller size' }], packaging: [], reason: 'same use' };
   assert.throws(() => answer({ ...kit, comparables: kit.comparables.slice(0, 1) }), /未判断/);
   answer(kit);
@@ -612,7 +654,7 @@ test('ordinary pages bind the entire child roster before history, with one mater
   assert.equal(locked.observed.crossing, 1);
   assert.throws(() => answer({ ...kit, comparables: [{ asins: [peer, missing, small], tier: 'excluded',
     reason: 'try again' }] }), /不能按结果/);
-  const gap = { provider: 'sif', tool: 'ops_get_asin_sales_list', gap: { reason: 'could change the family representative' },
+  const gap = { provider: 'sif', tool: 'ops_get_asin_sales_list', gap: { reason: 'could provide the first direct comparison' },
     params: { country: 'US', dimension: 'asin', asins: [missing], timePieceType: 'latelyDay', timePieceValue: '30',
       pageNum: 1, pageSize: 100 } };
   await assert.rejects(run({ ...order(gap), items: [...order(gap).items, ...order(history(peer)).items] }, connect), /依次核实/);
@@ -906,62 +948,6 @@ test('a group stops on exhausted quota, uncertain charges or required SP-API fai
   }
 });
 
-test('only the exact confirmed pre-TLS GET may be separately checked once, even across competing callers', async (t) => {
-  const store = await setup(t);
-  const { db } = store;
-  const grant = { ...diagnosticFixture(db, day), check: () => true };
-  const { id, hash, requestKey } = grant.diagnostic;
-  const spec = diagnosticRequest(db, grant);
-  const read = () => db.prepare('SELECT * FROM api_request_ledger WHERE rowid=?').get(id);
-  const original = read();
-  let sends = 0;
-  const send = async () => { sends++; return { payload: { restrictions: [] } }; };
-  assert.equal((await store.executeGuardedRequest(spec, send)).status, 'held');
-  const refuse = async (args, overrides) => {
-    await assert.rejects(store.executeGuardedRequest({ ...spec, ...overrides }, send, { ...grant, ...args }));
-    assert.equal(sends, 0);
-  };
-  for (const args of [{ check: () => false }, { check: undefined }, { batch: 'ordinary' },
-    { diagnostic: { id, hash, requestKey: hash } }, { diagnostic: { id, hash: requestKey, requestKey } },
-    { deadline: Date.now() - 1 }, { day: '2026-12-27' }]) await refuse(args);
-  const { parameters } = spec.params;
-  for (const change of [{ sellerId: 'other' }, { asin: 'B000000088' }, { conditionType: 'used' }])
-    await refuse({}, { params: { ...spec.params, parameters: { ...parameters, ...change } } });
-  for (const sql of ["status='in_flight'", "status='unknown_needs_reconciliation'", 'repeat_submission_allowed=0',
-    "billing_status='unknown_not_exposed'", 'ss_mcp_units=1', 'unknown_reserved_sif_units=1',
-    'finished_at=NULL', 'response_payload_json=NULL', "semantic_lock_key='wrong'"]) {
-    db.prepare('UPDATE api_request_ledger SET ' + sql + ' WHERE rowid=?').run(id);
-    await refuse();
-    const key = sql.split('=')[0];
-    db.prepare('UPDATE api_request_ledger SET ' + key + '=? WHERE rowid=?').run(original[key], id);
-  }
-  const replace = db.prepare('UPDATE api_request_ledger SET response_payload_json=?, payload_sha256=? WHERE rowid=?');
-  for (const value of ['HTTP 429', 'Unauthorized', 'Access denied', 'Parameter validation failed', 'ETIMEDOUT']) {
-    const body = JSON.parse(original.response_payload_json.replace('ECONNRESET', value));
-    replace.run(JSON.stringify(body), digest(body), id);
-    await refuse({ diagnostic: { id, hash: digest(body), requestKey } });
-  }
-  replace.run(original.response_payload_json, hash, id);
-  db.exec("INSERT INTO surface_pause_state VALUES ('paused')");
-  await refuse();
-  db.exec("UPDATE surface_pause_state SET status='active'");
-  assert.deepEqual(read(), original);
-  const first = store.executeGuardedRequest(spec, send, grant);
-  await assert.rejects(store.executeGuardedRequest(spec, send, grant));
-  assert.equal((await first).completed, true);
-  await assert.rejects(store.executeGuardedRequest(spec, send, grant));
-  assert.equal(sends, 1);
-  assert.deepEqual(read(), original);
-  const rows = db.prepare('SELECT rowid id,* FROM api_request_ledger WHERE logical_request_key=? ORDER BY rowid').all(requestKey);
-  assert.equal(rows.length, 2);
-  assert.equal(rows[1].semantic_lock_key, original.semantic_lock_key);
-  assert.equal(rows[1].normalized_params_json, original.normalized_params_json);
-  assert.match(rows[1].reconciliation_note, /diagnostic/);
-  assert.throws(() => restrictionFacts(db, parameters.asin, rows[1].id, day), /诊断/);
-  assert.deepEqual(lookup(db, { day, provider: spec.provider, tool: spec.tool_name, params: spec.params }),
-    { status: 'held', id });
-});
-
 const accessRead = (asin) => ({
   provider: 'sp_api', tool: 'sp_api_read_only', params: {
     region: 'NA', method: 'GET', endpoint: 'listingsRestrictions_getListingsRestrictions',
@@ -978,6 +964,13 @@ const response = (body, params, url = '') => block('# SP-API Response\n' + url +
 test('SP-API text failures are not empty results, restrictions, or retryable requests', async (t) => {
   const store = await setup(t);
   const target = 'B000000001', { provider, tool, params } = accessRead(target);
+  const old = accessRead('B000000099');
+  const original = saveReceipt(store.db, day, tool, old.params, block(failureText), { provider });
+  const check = saveReceipt(store.db, day, tool, old.params, { restrictions: [] }, {
+    provider, reconciliation_note: 'Independent SP-API diagnostic of ' + original + '.',
+  });
+  assert.throws(() => restrictionFacts(store.db, 'B000000099', check, day), /诊断/);
+  assert.deepEqual(lookup(store.db, { ...old, day }), { status: 'held', id: original });
   for (const payload of [block(failureText), block('\uFEFF  ## SP API Request Failed: timeout'),
     block('❌ SP-API failure'), block(failureText.slice(failureText.indexOf('## Response'))),
     block('# SP-API Request Error\n## Error Message\nParameter validation failed: Missing required field'),
@@ -992,7 +985,7 @@ test('SP-API text failures are not empty results, restrictions, or retryable req
   for (const [body, expected] of [
     [{ restrictions: [] }, 'clear'],
     [{ dataStatus: 'NO_DATA', restrictions: [] }, undefined],
-    [{ restrictions: [{ reasons: [{ message: 'This product is prohibited.' }] }] }, 'prohibited'],
+    [{ restrictions: [{ reasons: [{ message: 'This product type is prohibited.' }] }] }, 'prohibited'],
     [{ restrictions: [{ reasons: [{ message: 'Check SP-API Error for further information.' }] }] }, 'pending'],
   ]) {
     const payload = response(body);
@@ -1233,7 +1226,7 @@ test('a service stop permits only original settlement before an explicit unregis
   const id = status().batch;
   sourceFirst(f);
   const { assistance: [model] } = act('prepareOffers', { asin, cardQuestion: task(asin).question,
-    offers: [{ offer: '987', title: 'tray' }] });
+    reason: 'resolve ambiguous contents', offers: [{ offer: '987', title: 'tray' }] });
   store.db.prepare("INSERT INTO openai_request_ledger(status,logical_request_id) VALUES ('in_progress',?)").run(model.key);
   const page = act('prepare', { route: 3 }).attempts.at(-1);
   act('take', { asin, binding: { loggedIn: true, targetId: 'local', tabId: 't1', offer: '987' } });
@@ -1347,7 +1340,7 @@ test('跨日仅在选中后刷新同一子体，先登记后取数，旧版、�
   const page = (item) => ({ items: [item], dataMode: 'NEAR_30_DAYS', page: { cursor: 0, hasMore: false } });
   const status = (id, input) => batchStatus(db, store.db, id, input);
   const act = (id, op, fields) => status(id, { question: status(id).question, op, ...fields });
-  const choose = (id) => act(id, 'compare', { shown: [asin], selected: [asin], reason: 'retail set' });
+  const choose = (id) => act(id, 'compare', { display: status(id).display, shown: [asin], selected: [asin], reason: 'retail set' });
   openBatch(db, { ...config, id: 'before', asOf: old }, store.db);
   saveReceipt(store.db, old, 'asin_list', requestUS({ asOf: old }).params, page(target));
   act('before', 'observe', { route: 1 });
@@ -1399,7 +1392,7 @@ test('跨日仅在选中后刷新同一子体，先登记后取数，旧版、�
     region: 'NA', endpoint: 'listingsRestrictions_getListingsRestrictions',
     parameters: { asin, marketplaceIds: ['ATVPDKIKX0DER'], conditionType: 'new_new' },
   } };
-  client.callTool = () => ({ asin, restrictions: [{ reasons: [{ message: 'This product is prohibited.' }] }] });
+  client.callTool = () => ({ asin, restrictions: [{ reasons: [{ message: 'This product type is prohibited.' }] }] });
   const resultAccess = await read({ ...now.tasks[0], request });
   assert.equal(resultAccess.access, 'prohibited');
   assert.equal(status(id).tasks.length, 0);

@@ -1,13 +1,14 @@
 import { BUSINESS_THRESHOLDS as limits } from '../src/business-thresholds.mjs';
-import { calendarDaysBetweenIso as days, evidenceDay } from '../src/utils/dates.mjs';
+import { calendarDaysBetweenIso as days, evidenceDay, sellerSnapshotAge, validIsoDate } from '../src/utils/dates.mjs';
 import { digest, optionalReceipt, readStatus } from './receipts.mjs';
 import { isRepresentative } from './domestic-us.mjs';
+import { coverageIssue } from '../src/adapters/mcp-envelope.mjs';
 
 const positive = (value) => Number.isFinite(value) && value > 0;
 const usd = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
 const iso = (time) => new Date(time).toISOString().slice(0, 10);
 const dayMs = 86400000;
-const isTruncated = (body) => body.truncated === true || body.page?.truncated === true || body.dataStatus === 'TRUNCATED';
+const isTruncated = (body) => coverageIssue(body) === 'truncated';
 
 function center(values, value) {
   const ordered = values.toSorted((a, b) => value(a) - value(b));
@@ -140,13 +141,12 @@ export function priceHistory(listing, body, asOf, temporary = false) {
   return { temporary, truncated, selected: selected ?? null, snapshots };
 }
 
-function recentPurchase(day, asOf) {
-  const age = days(day, asOf);
+function recentPurchase(age) {
   return age != null && age >= 0 && age < limits.monthly_sales_days_basis;
 }
 
 export function sifPurchase(db, id, asin, asOf) {
-  const { ref, params, body, failed } = optionalReceipt(db, id, 'ops_get_asin_sales_list', 'sif');
+  const { ref, params, body, failed, observedAt } = optionalReceipt(db, id, 'ops_get_asin_sales_list', 'sif');
   const gap = (status) => ({ ref, status, demand: null });
   if (failed) return gap('failed');
   if (ref.day !== asOf || params.marketplace !== 'US' || params.dimension !== 'asin' ||
@@ -175,7 +175,8 @@ export function sifPurchase(db, id, asin, asOf) {
   const update = /\bData updated through\s+(\d{4}-\d{2}-\d{2})\b/i.exec(body.data_notice)?.[1];
   const day = evidenceDay(row.snapshotUpdateTime || update);
   if (!day) return gap('unclear');
-  if (!recentPurchase(day, asOf)) return gap('mismatch');
+  if ((observedAt && Date.parse(row.snapshotUpdateTime) > Date.parse(observedAt)) ||
+      !recentPurchase(days(day, asOf))) return gap('mismatch');
   // Amazon's displayed tier is a lower bound. Never infer exact orders
   // from a parent series, calendar-month estimate or abbreviated text.
   if (typeof display !== 'string' || !/^(?:0|[1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+)\+$/.test(display.trim()))
@@ -187,13 +188,16 @@ export function sifPurchase(db, id, asin, asOf) {
 }
 
 export function purchaseEvidence(row, asOf) {
-  const day = evidenceDay(row.amzUnitDate);
-  if (Number.isSafeInteger(row.amzUnit) && row.amzUnit >= 0 && day && recentPurchase(day, asOf))
-    return { source: 'amzUnit', units: row.amzUnit, day, origin: row.amzOrigin ?? row.origin };
+  const age = sellerSnapshotAge(row.amzUnitDate, row.observedAt, asOf);
+  // Without a receipt time the UTC+8 source day could already be the next date.
+  if (Number.isSafeInteger(row.amzUnit) && row.amzUnit >= 0 && recentPurchase(age) &&
+      (row.observedAt || !validIsoDate(row.amzUnitDate) || recentPurchase(age + 1)))
+    return { source: 'amzUnit', units: row.amzUnit, day: evidenceDay(row.amzUnitDate),
+      ...(row.observedAt && { observedAt: row.observedAt }), origin: row.amzOrigin ?? row.origin };
   if (isRepresentative(row) && Number.isFinite(row.monthlySales) && row.monthlySales >= 0)
     return { source: 'representative_variant', units: row.monthlySales, day: asOf, origin: row.salesOrigin ?? row.origin };
   const sif = row.sifDemand;
-  return sif?.source === 'sif' && recentPurchase(sif.day, asOf) && Number.isSafeInteger(sif.units) && sif.units >= 0 ? sif : null;
+  return sif?.source === 'sif' && recentPurchase(days(sif.day, asOf)) && Number.isSafeInteger(sif.units) && sif.units >= 0 ? sif : null;
 }
 
 const byId = (a, b) => a < b ? -1 : a > b ? 1 : 0;
@@ -254,10 +258,8 @@ export function pricePlan(target, comparables, asOf, { checked = new Set(), lock
       .sort((a, b) => byTier(a, b) || purchaseFloor(b) - purchaseFloor(a) ||
         Number(b.bestSellingVariant === true) - Number(a.bestSellingVariant === true) || byId(a.asin, b.asin))[0];
     if (first) candidates.push({ row: first, key });
-    // Even the strongest purchase tier cannot outrank a closer sibling
-    // or move the parent ahead of the fixed draw at that tier.
     for (const row of qualified)
-      if (!row.demand && (!first || byTier(row, first) <= 0)) gaps.push({ row, key });
+      if (!row.demand && row.asin !== parent && (!first || byTier(row, first) < 0)) gaps.push({ row, key });
   }
   // A correction can remove a bad match, never refund its history slot.
   let remaining = limits.pricing_competitor_limit - checked.size;
@@ -271,7 +273,12 @@ export function pricePlan(target, comparables, asOf, { checked = new Set(), lock
     if (drawn.length === limits.pricing_competitor_limit) break;
   }
   const selected = drawn.map(({ row }) => row);
+  // No colour completion or filling spare slots. A single read must be
+  // able to add a first peer, a first direct peer or an independent check.
+  const direct = selected.some((row) => row.tier === 'direct');
   const sifCandidates = checked.size ? [] : gaps
+    .filter(({ row }) => !selected.length || (!direct && row.tier === 'direct') ||
+      (selected.length === 1 && row.parent !== selected[0].parent && byTier(row, selected[0]) <= 0))
     .filter((gap) => drawn.length < limits.pricing_competitor_limit || byParent(gap, drawn.at(-1)) <= 0)
     .map(({ row }) => row.asin);
   const own = purchaseEvidence(target, asOf);

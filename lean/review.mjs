@@ -1,9 +1,9 @@
 import { extname } from 'node:path';
 import { statSync } from 'node:fs';
 import { nonemptyStr as text } from '../src/utils/objects.mjs';
-import { sanitizeWorkflowEvidence } from '../src/contracts.mjs';
+import { sanitizeWorkflowEvidence, sanitizeDiagnosticText } from '../src/contracts.mjs';
 import { digest, evidencePages, receipt, optionalReceipt } from './receipts.mjs';
-import { evidenceFile, original, profitable, quote } from './sourcing.mjs';
+import { evidenceFile, original, profitable, quote, applicableOffer, factoryKey } from './sourcing.mjs';
 import { collectCatalogItemNodes } from '../src/adapters/sp-api.mjs';
 import { pricesChanged } from './prices.mjs';
 import { termRows, termLeads } from './domestic-us.mjs';
@@ -19,11 +19,30 @@ function sourceFiles({ material, offerPages, supply }) {
   const images = [material.target, ...material.results, ...material.details,
     ...(offerPages ?? []).map((p) => p.ref).filter(Boolean)];
   const receipts = [];
-  for (const q of supply.offers) if (q.valid) {
+  for (const q of supply.offers) if (q.rows) {
     receipts.push(q.receipt);
     images.push(q.screen, ...q.rows.map((r) => r.photo));
   }
   return { images, receipts };
+}
+
+// Local labels preserve shared identities without revealing names or grouping
+// the offers for the independent reader. The same order is used in both phases.
+function factoryLabels(offers) {
+  const labels = new Map();
+  const label = (id) => {
+    if (!text(id)) return;
+    const key = factoryKey(id);
+    if (!labels.has(key)) labels.set(key, 'F' + (labels.size + 1));
+    return labels.get(key);
+  };
+  for (const q of offers) if (q.rows) [q.factory, ...q.aliases].forEach(label);
+  return label;
+}
+
+export function documentNotes(offer) {
+  return (offer.unverifiedDocuments ?? []).map(({ name, value }) =>
+    '供货页自述「' + sanitizeDiagnosticText(name) + '」为「' + sanitizeDiagnosticText(value) + '」。本次未取得证明，实际持有情况未知。');
 }
 
 function supplierMaterial(state, root, photos) {
@@ -45,8 +64,9 @@ function supplierMaterial(state, root, photos) {
       ({ offer, position, loaded, title, unit, price, moq, variant, kit })),
   }));
   const receipts = [];
+  const label = factoryLabels(state.supply.offers);
   for (const offer of state.supply.offers) {
-    if (!offer.valid) continue;
+    if (!offer.rows) continue;
     const refreshed = quote({
       root, spec: state.spec, selection: offer.selection, receipt: offer.receipt, window: state.window,
     }, cache);
@@ -58,14 +78,9 @@ function supplierMaterial(state, root, photos) {
     const { factory, observedAt, rows, screen, attributes, paidGoodsCny, firstDiscountCny, firstOrder,
       otherDiscounts, regularGoodsCny, includesFreight, freightCny } =
       JSON.parse(original(root, offer.receipt, false, cache));
-    // A checkout crop need not contain the detail page's product attributes.
-    // Keep the actual field/value pairs in the same sealed receipt. A missing
-    // field says nothing about the supplier or possession of a certificate.
-    if (attributes != null)
-      check(Array.isArray(attributes) && attributes.every((a) => text(a?.name) && text(a.value)),
-        '须保留货源属性原文字段和值');
     receipts.push({
-      factory, offer: offer.offer, observedAt, paidGoodsCny, firstDiscountCny, firstOrder,
+      factory: label(factory), aliases: refreshed.aliases.map(label), offer: offer.offer,
+      observedAt, paidGoodsCny, firstDiscountCny, firstOrder,
       attributes: attributes && sanitizeWorkflowEvidence(attributes.map(({ name, value }) =>
         ({ name, value })), 'supplier attributes'),
       otherDiscounts, regularGoodsCny, includesFreight, freightCny, checkout: image(screen),
@@ -88,7 +103,7 @@ function dataUrl({ type, bytes }) {
 
 // Give the reviewer the actual values and units, without seller account
 // identifiers, customer profiles, internal request labels or console links.
-function observations({ ref, body, params }) {
+function observations({ ref, body, params, observedAt }) {
   const pick = (row, keys) => Object.fromEntries(keys.filter((k) => row?.[k] != null).map((k) => [k, row[k]]));
   const { endpoint, parameters } = params;
   if (ref.tool === 'keyword_aba_list') return {
@@ -153,6 +168,8 @@ function observations({ ref, body, params }) {
     'categoryId',
     'periodStart',
     'periodEnd',
+    'sampleStatus', 'fullCoverage', 'lastUpdatedTime', 'dataMonth',
+    'requestedStartDate', 'requestedEndDate', 'coverageStartDate', 'coverageEndDate', 'coverageRate',
     'ratioComparison',
     'totalSales',
     'competition',
@@ -175,7 +192,7 @@ function observations({ ref, body, params }) {
   const records = ref.tool === 'ops_get_asin_sales_list' ? body.asins :
     body.reviews ?? body.items ?? body.top_keywords ?? body.assessments;
   return {
-    ref,
+    ref, observedAt,
     ...pick(body, keys),
     rows: (Array.isArray(records) ? records : undefined)?.map((row) =>
       pick(row, [
@@ -250,7 +267,7 @@ export function evidenceRecords(state) {
 // bytes and the independent signature. A changed input also takes that path.
 export function evidenceStamp(state, ledger, root) {
   const refs = evidenceRecords(state);
-  const query = ledger.prepare(`SELECT status, billing_status, payload_sha256, observation_cutoff_date, updated_at,
+  const query = ledger.prepare(`SELECT status, billing_status, payload_sha256, observation_cutoff_date, updated_at, finished_at,
     normalized_params_json, account_scope, tool_name, provider, marketplace, mode, response_payload_json IS NULL external
     FROM api_request_ledger WHERE rowid=?`);
   const rows = refs.map((r) => query.get(r.id));
@@ -293,6 +310,8 @@ export function packet(state, ledger, root, photos = new Map()) {
     });
   const sources = new Map();
   const supporting = [17, 18].flatMap((item) => (state.evidenceRefs?.[item] ?? []).filter((r) => r.url));
+  const listing = facts.restriction?.decision?.source;
+  if (listing) supporting.push(listing);
   for (const { url, locator, text, day } of [...checks.rights.sources, ...checks.access.sources, ...supporting]) {
     const entry = { url, locator, text, day };
     sources.set(digest(entry), entry);
@@ -359,15 +378,31 @@ export function reviewRead(state, ledger, root, { image, originals = false, inde
   if (originals || state.step !== 'contrast') return { hash, bundle };
   const { asin, version, spec, prices, comparison, priceGaps, scenarios, facts, risk, checks,
     entryReason, counterEvidence, supply, review } = state;
-  const { offer, factory, sets, selection, basis, regularGoodsCny, estimatedGoodsCny, goodsCnyPerSet,
-    freightCny, extraCnyPerSet } = supply.selected;
+  const label = factoryLabels(supply.offers);
+  const identity = (q) => ({ factory: label(q.factory), aliases: q.aliases?.map(label) });
+  const basket = ({ offer, factory, sets, selection, basis, regularGoodsCny, estimatedGoodsCny, goodsCnyPerSet,
+    freightCny, extraCnyPerSet }) => ({
+    offer, factory: label(factory), sets, selection: { ...selection, ...identity(selection) },
+    basis, regularGoodsCny, estimatedGoodsCny, goodsCnyPerSet, freightCny, extraCnyPerSet,
+  });
+  const { exhaustion } = supply;
   return {
     hash, asin, version, findings: review.facts, spec, prices, comparison, priceGaps, facts, risk, checks,
     entryReason, counterEvidence, scenarios, procurement: {
-      offer, factory, sets, selection, basis, regularGoodsCny, estimatedGoodsCny, goodsCnyPerSet,
-      freightCny, extraCnyPerSet, comparison: supply.comparison,
-      alternatives: supply.offers.map((q) => ({ offer: q.selection?.offer, status: q.status,
-        issue: q.issue, reason: q.selection?.reason, goodsCnyPerSet: q.goodsCnyPerSet })),
+      ...basket(supply.selected), documentNotes: documentNotes(supply.selected),
+      comparison: supply.comparison && { ...basket(supply.comparison), scenarios: supply.comparison.scenarios },
+      checked: supply.checkedFactories, applicable: supply.factories,
+      exhausted: exhaustion && { ...exhaustion, pages: exhaustion.pages.map((p) => ({
+        ...p, rows: p.rows.map((r) => ({ ...r, ...identity(r) })),
+      })) },
+      alternatives: supply.offers.map((q) => ({
+        ...identity(q),
+        offer: q.selection?.offer, status: q.status, issue: q.issue, applicable: applicableOffer(q),
+        grade: q.selection?.grade, reason: q.selection?.reason, coreEvidence: q.selection?.coreEvidence,
+        difference: q.selection?.difference, adverse: q.selection?.adverse, conflicts: q.selection?.priceConflicts,
+        selfAssembly: q.selfAssembly, sets: q.sets, goodsCnyPerSet: q.goodsCnyPerSet, freightCny: q.freightCny,
+        scenarios: q.scenarios?.map(({ saleUsd, margin, applicable }) => ({ saleUsd, margin, applicable: applicable !== false })),
+      })),
     },
   };
 }

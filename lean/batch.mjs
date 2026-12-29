@@ -4,13 +4,16 @@ import { realpathSync } from 'node:fs';
 import { accessReady, activeFile, begin, get, localRoot, current, submit } from './progress.mjs';
 import { digest, receipt, ledgerFile, sharedLedger, discoveryTarget, readStatus, unlistedTrend } from './receipts.mjs';
 import { lookup, pauses as sharedPauses } from './locks.mjs';
-import { requestUS, readUS, chooseShops, shopQuestions, termLeads, fbmLeads, monthlyTerms, refreshTarget, usSampling } from './domestic-us.mjs';
+import { requestUS, salesWindows, readUS, chooseShops, shopQuestions, termLeads, fbmLeads, monthlyTerms, refreshTarget, usSampling } from './domestic-us.mjs';
 import { externalPage, externalProducts, externalStart, directions, selectDirections } from './external.mjs';
 import {
   pool,
   observe,
   opportunities,
   shortlist,
+  slate,
+  applyStops,
+  reconsiderable,
   compare,
   reserve,
   historicalStops,
@@ -18,8 +21,10 @@ import {
   inheritedPool,
   stopped,
   classification,
+  semantics,
   purchase,
 } from './pool.mjs';
+import { spending } from './timing.mjs';
 import { eligible, collect, publish, report, register } from './delivery.mjs';
 import { classify, readDecision, planOffers, receivedOffers } from './luna.mjs';
 import { context, reviewRead } from './review.mjs';
@@ -110,6 +115,7 @@ export function rehearsal({ id, asOf, target, slots, started, deadline, rules = 
     revision: 1,
     list,
     attempts: [],
+    dispatches: [],
     external: { 4: [], 5: [] },
     plans: {},
     members: {},
@@ -126,7 +132,9 @@ function cardReads(batch, db, ledger, spOnly = false) {
   if (batch.final) return reads;
   for (const member of Object.values(batch.members)) {
     const state = member.id && get(db, member.id);
-    for (const entry of [...(member.reads ?? []), ...(state?.reads ?? [])]) {
+    const entries = [...(member.reads ?? []), ...(state?.reads ?? [])];
+    // Count a reused receipt once per case and expose the most recent adoption.
+    for (const entry of new Map(entries.map((r) => [r.id, r])).values()) {
       const provider = entry.provider ?? ledger.prepare('SELECT provider FROM api_request_ledger WHERE rowid=?')
         .get(entry.id)?.provider ?? null;
       if (spOnly && provider !== 'sp_api') continue;
@@ -295,10 +303,12 @@ export function schedule(batch, db, at, projected, pauses = [], reads = [], ledg
     .filter(([, member]) => member.wait)
     .map(([asin, member]) => ({ asin, id: member.id, reason: member.wait, resumeWhen: member.resumeWhen }));
   const deferred = Object.values(batch.list.items)
-    .filter((item) => item.status === 'blocked' && !batch.members[item.row.asin] && item.previous)
-    .map((item) => ({ asin: item.row.asin, ...item.previous,
+    .filter((item) => item.previous && reconsiderable(batch.list, item) &&
+      !batch.members[item.row.asin] && !item.hold && !item.exclusion && !batch.rules.onlyNew)
+    .map((item) => ({ asin: item.row.asin, status: item.status, ...item.previous,
       update: item.update?.batch === batch.id ? item.update : undefined }));
-  return { ...result, action, choices, slots, waiting, deferred };
+  const display = choices.length ? digest([result.question, slate(choices)]) : undefined;
+  return { ...result, action, choices, slots, waiting, deferred, display };
 }
 
 function saveOffers(db, id, pages) {
@@ -322,7 +332,10 @@ function take(batch, state, binding, location) {
   if (batch.mode === 'selection' || pages.length)
     check(hits.length === 1, '须先登记货源，重复货号须指定原页与位置');
   const selected = hits[0];
-  if (selected) selected.row.inspected = true;
+  if (selected) {
+    check(selected.row.loaded !== false, '货源尚未加载，请核实实际页面');
+    selected.row.inspected = true;
+  }
   return {
     asin: state.asin,
     page: selected?.page,
@@ -365,18 +378,31 @@ function checkWindow(batch, state, answer, root, page) {
 
 // Only a specific store enquiry can request advisory use labels. A model
 // answer stays separate from the operator's finding about the actual listing.
-function shopInquiry(batch, preferred = []) {
+function shopInquiry(batch, ledger, preferred = []) {
   const prior = batch.attempts.filter((t) => t.request.route === 2);
   const left = usSampling.shops - prior.length;
-  const rows = [];
+  const rows = [], pages = new Map();
   if (left > 0) for (const item of Object.values(batch.list.items)) {
-    if (item.exclusion || item.hold || item.day !== batch.asOf || !item.row.sellerId) continue;
+    if (item.exclusion || item.hold || item.day !== batch.asOf || !item.row.sellerId ||
+        (batch.rules.onlyNew && item.first !== batch.id)) continue;
     const source = item.sources.findLast((s) => s.route !== 2 && s.ref.day === batch.asOf &&
       s.ref.tool === 'asin_list' && s.sellerId === item.row.sellerId);
+    if (!source?.inScope) continue;
+    // Never create a seller lead by joining one page's seller to another's
+    // title, qualifying sales, scope decision or breakout date.
+    const { id } = source.ref;
+    if (!pages.has(id)) pages.set(id, receipt(ledger, id, 'asin_list'));
+    const { ref, body } = pages.get(id);
+    check(ref.hash === source.ref.hash, '卖家原件已变化');
+    const found = body.items.filter((r) => r.asin === item.row.asin);
+    const row = found[0];
+    if (found.length !== 1 || row.sellerId !== source.sellerId || row.sellerName !== item.row.sellerName ||
+        semantics(row).key !== item.fingerprint) continue;
     const checked = batch.list.classes[item.fingerprint]?.confirmed;
-    const used = prior.some((p) => p.request.sellerId === item.row.sellerId ||
-      p.request.params.sellerInclude[0].trim().toLowerCase() === item.row.sellerName?.trim().toLowerCase());
-    rows.push({ ...item.row, use: checked?.use, opportunity: item.key, route: used ? 2 : source?.route, ref: source?.ref });
+    const used = prior.some((p) => p.request.sellerId === row.sellerId ||
+      p.request.params.sellerInclude[0].trim().toLowerCase() === row.sellerName?.trim().toLowerCase());
+    rows.push({ ...row, use: checked?.use, opportunity: item.display ?? item.key, inScope: true,
+      route: used ? 2 : source.route, ref });
   }
   const shops = chooseShops(rows, batch.asOf, preferred).slice(0, Math.max(0, left));
   const queries = shopQuestions(rows, batch.asOf).flatMap(({ items }) => items);
@@ -391,7 +417,7 @@ function shopInquiry(batch, preferred = []) {
 
 function confirmUses(batch, ledger, entries) {
   check(Array.isArray(entries) && entries.length, '缺待核商品');
-  const review = new Map(shopInquiry(batch).review.map((row) => [row.asin, row]));
+  const review = new Map(shopInquiry(batch, ledger).review.map((row) => [row.asin, row]));
   for (const { asin, use, quote, reason } of entries) {
     const row = review.get(asin);
     check(row && text(quote) && text(reason) && text(use), '缺本轮待核用途或依据');
@@ -437,6 +463,9 @@ function source(batch, input, ledger) {
     options.previous = previous;
   }
   if (route === 3 && input.group === 'B' && input.action === 'products') {
+    check(batch.attempts.some((t) => t.request.route === 3 && t.request.group === 'B' &&
+      t.request.tool === 'keyword_aba_list' && t.ref?.id === input.monthly && t.status === 'observed'),
+      '须先经本批成交词入口取得月表');
     const original = receipt(ledger, input.monthly, 'keyword_aba_list');
     check(original.ref.day === batch.asOf, '月表时点不符');
     options.monthly = original.body;
@@ -448,13 +477,10 @@ function source(batch, input, ledger) {
       .map((lead) => lead.conversion);
   }
   if (route === 2) {
-    const { shops } = shopInquiry(batch, [input.sellerId]);
+    const { shops } = shopInquiry(batch, ledger, [input.sellerId]);
     options.shop = shops.find((row) => row.id === input.sellerId);
   }
-  const request = requestUS(
-    options,
-    batch.attempts.map((t) => t.request)
-  );
+  const request = requestUS(options, batch.attempts.map((t) => t.request), batch.salesWindows);
   if (options.purchases && route === 3 && input.group === 'B' && input.action === 'products')
     request.purchases = options.purchases;
   return request;
@@ -566,7 +592,7 @@ export function inspectPage(db, ledger, id, input) {
   const batch = JSON.parse(saved.state);
   if (input.route === 2 && !input.key && !input.sellerId) {
     check(!batch.final, '已定稿，不能再选店');
-    const { shops, review, needed } = shopInquiry({ ...batch, list: readPool(db, batch) });
+    const { shops, review, needed } = shopInquiry({ ...batch, list: readPool(db, batch) }, ledger);
     return { shops, review, keys: needed.map(({ key }) => key) };
   }
   const attempt = input.key && batch.attempts.find((t) => t.key === input.key);
@@ -600,6 +626,7 @@ function acceptPage(batch, ledger, attempt, result, { decisions }, at) {
   attempt.status = page.status;
   attempt.observed = page.observed ?? page.leads?.length ?? page.rows.length;
   attempt.qualified = page.rows.length;
+  if (page.covered) attempt.covered = true;
   attempt.nextCursor = page.nextCursor;
   attempt.identity = page.identity;
   attempt.issues = page.issues;
@@ -632,14 +659,15 @@ function acceptPage(batch, ledger, attempt, result, { decisions }, at) {
     if (route !== 2) for (const row of rows) {
       if (!text(row.sellerId)) continue;
       const origin = batch.list.items[row.asin]?.sources.find((s) => s.ref.id === raw.ref.id && s.route === route);
-      if (origin) origin.sellerId = row.sellerId;
+      if (origin) Object.assign(origin, { sellerId: row.sellerId, inScope: row.inScope === true });
     }
   } else if (request.tool === 'keyword_aba_list') {
     const leads = termLeads(page.leads, raw.ref);
     for (const lead of leads) if (lead.conversion?.share > 0) (batch.conversions ??= {})[lead.asin] = lead.conversion;
     attempt.related = leads.length;
     const enriched = leads
-      .filter((lead) => lead.conversion?.share > 0 && batch.list.items[lead.asin]?.day === batch.asOf)
+      .filter((lead) => lead.conversion?.share > 0 && batch.list.items[lead.asin]?.day === batch.asOf &&
+        (!batch.rules.onlyNew || batch.list.items[lead.asin].first === batch.id))
       .map((lead) => ({ ...batch.list.items[lead.asin].row, conversion: lead.conversion }));
     if (enriched.length)
       observe(batch.list, { batch: batch.id, route, ref: raw.ref, rows: enriched, at }, stops(batch, ledger));
@@ -718,20 +746,29 @@ export function checkUnsentCatalog(batch, plan, grant, ledger, at) {
 }
 
 function checkRepresentative(batch, item, ledger) {
+  check(!batch.rules.onlyNew || item.first === batch.id, '全新批不恢复旧方向');
   check(!item.hold && !item.exclusion && !stopped(stops(batch, ledger), item.row.asin, item.key, item.match?.match),
     '有适用的冻结、排除或交付');
   check(!Object.values(batch.list.items).some((other) => other !== item && other.key === item.key &&
     ['active', 'preview', 'registered'].includes(other.status)), '这一方向已有代表');
 }
 
-// A new source can reopen an investigation. It does not, by itself, change
-// the price, kit, procurement evidence or the signed outcome.
+// A change restores an opportunity for scrutiny. It never supplies a price,
+// a clearance, or a new copy of a frozen case.
 function changedEvidence(batch, item, change, ledger, root) {
   const prior = item.previous;
   check(prior && text(change?.addresses) && change.addresses === (prior.resumeWhen ?? prior.reason) &&
-    ['supports', 'refutes'].includes(change.kind) && text(change.reason) && text(change.quote),
-    '须说明原缺口、新证据及其影响');
+    text(change.reason) && text(change.quote), '须说明原缺口、变化及其影响');
   const asin = item.row.asin;
+  if (['rule', 'correction'].includes(change.kind)) {
+    const { kind, reference, reason, quote, addresses } = change;
+    check(text(reference) && [prior.reason, prior.resumeWhen, item.row.title, item.row.sku]
+      .some((s) => text(s) && s.includes(quote)), '须给出决定或纠错原件位置及对应原文');
+    const hash = digest([asin, kind, reference, addresses]);
+    check(!prior.seen?.includes(hash) && hash !== item.change?.ref.hash, '仍是同一依据');
+    return { kind, reason, quote, addresses, ref: { reference, hash, day: batch.asOf } };
+  }
+  check(['supports', 'refutes'].includes(change.kind), '变化依据类型不符');
   let ref, source;
   if (change.file) {
     source = JSON.parse(original(root, change.file));
@@ -818,7 +855,7 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
       grant.check?.() === true, '缺本次独立中止授权或原件不符');
     checkStopped(batch, plan, ledger, input.receipt);
     batch.pause = plan.failure.reason;
-    batch.aborted = { at, question: plan.question, receipt: input.receipt, reason };
+    batch.aborted = { at, question: plan.question, receipt: input.receipt, reason, spending: spending(batch, ledger, plan.reads) };
     return;
   }
   if (op === 'correctUnsentCatalog') {
@@ -854,7 +891,9 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
   }
   if (op === 'register') {
     check(plan.action === 'report', '仍有可执行工作、在途请求或未释放的页面');
+    const costs = spending(batch, ledger, plan.reads, projected.cards);
     batch.final = register(db, batch, report(batch, projected, at), input.artifact, at);
+    batch.final.spending = costs;
     if (plan.assistance.length) batch.unapplied = plan.assistance;
     delete batch.decisions;
     const accepted = new Set(batch.final.cards.map((card) => card.asin));
@@ -896,7 +935,7 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
   } else if (op === 'fbm') {
     const rows = fbmLeads(
       Object.values(batch.list.items)
-        .filter((item) => item.day === batch.asOf)
+        .filter((item) => item.day === batch.asOf && (!batch.rules.onlyNew || item.first === batch.id))
         .map((item) => item.row)
     );
     check((unstarted(batch.first['3:C']) || batch.first['3:C'] === 'missing_prerequisite') && rows.length, '需已有明确 FBM 证据');
@@ -979,7 +1018,7 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
     }
     saveOffers(db, card.id, pages);
   } else if (op === 'prepareUses') {
-    const { needed } = shopInquiry(batch);
+    const { needed } = shopInquiry(batch, ledger);
     const requested = new Set(input.keys);
     const entries = needed.filter(({ key }) => requested.has(key));
     check(entries.length && entries.length === requested.size, '只可核影响本轮店铺资格的未明用途');
@@ -993,7 +1032,7 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
     for (const { key } of entries) batch.list.classes[key] = { status: 'prepared', request: task.logicalRequestId };
   } else if (op === 'classify') {
     const task = batch.decisions?.[input.request];
-    check(task?.task === 'lean-use', '没有本批准备好的归类');
+    check(task?.task === 'lean-use' && text(input.ref), '请指定本批归类及原回执编号');
     for (const { key, use, ref } of readDecision(ledger, task, input.ref)) {
       check(batch.list.classes[key]?.request === input.request, '不属于本次归类');
       const { confirmed } = batch.list.classes[key];
@@ -1005,27 +1044,32 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
     confirmUses(batch, ledger, input.entries);
   } else if (op === 'compare') {
     check(plan.choices?.length, '须先核验待交付商品或等待空位');
+    check(input.display === plan.display, '请先查看本次完整比较名单');
     const selected = compare(batch.list, scope(batch), { ...input, at, slots: plan.slots });
     for (const item of selected) {
       const { row, key, sources } = item;
-      batch.members[row.asin] = { row, key, sources, last: at, previous: item.previous, change: item.change };
+      batch.members[row.asin] = { row, key, sources, last: at, previous: item.previous, change: item.change,
+        distinct: input.distinct?.[row.asin] };
     }
   } else if (op === 'reconsider') {
     const item = batch.list.items[asin];
-    check(item?.status === 'blocked' && (!member || member.done?.startsWith('pending_')), '须为待证项');
+    check(reconsiderable(batch.list, item) &&
+      (!member || item.status === 'ended' || member.done?.startsWith('pending_')), '须为待证项或可纠正的原结论');
     checkRepresentative(batch, item, ledger);
     attachChange(batch, item, input, ledger, root, at);
     if (member) {
       check(plan.slots > 0, '尚无空位');
       const prior = get(db, member.id, ledger);
-      const correct = member.done === 'pending_price' ? 'pricing' : 'sourcing';
+      const correct = ['pending_price', 'below_price'].includes(member.done) ? 'pricing' : 'sourcing';
       submit(db, ledger, { id: member.id, question: current(prior).question, correct, reason: item.change.reason },
         root, batch.id, at);
       delete member.done;
       delete member.lead;
       Object.assign(member, { previous: item.previous, change: item.change, last: at });
+      item.status = 'active';
+      return correct;
     }
-    item.status = member ? 'active' : 'waiting';
+    item.status = 'waiting';
   } else if (op === 'refill') {
     check(plan.supply.canRefill && !batch.exhausted && text(reason), '同一缺口不得重复补量');
     batch.refill = { used: true, threshold: 2 * plan.supply.remaining, round: 'gap-' + batch.revision };
@@ -1101,6 +1145,7 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
         const deferred = next.outcome?.startsWith('pending_');
         if (deferred) defer(batch, member, item, next.outcome, next.missing.join('、') || next.outcome, next);
         else {
+          defer(batch, member, item, next.outcome, undefined, next);
           item.status = 'ended';
           batch.list.groups[item.key].closed = next.outcome;
         }
@@ -1265,7 +1310,15 @@ export function dispatchGrant(db, ledger, grant, asin, cardQuestion) {
     return true;
   };
   check(checkNow(), '批次、许可或问题不符，已停止派发');
-  return { ...grant, check: checkNow };
+  // The guarded reservation is the only reliable indication of new spend.
+  // Keep its opaque identity before send, independently of case revisions.
+  const reserved = (attempt, provider, step) => {
+    const result = db.prepare(`UPDATE rehearsals SET state=json_insert(state,'$.dispatches[#]',json(?))
+      WHERE id=? AND state->'$.final' IS NULL AND json_type(state,'$.dispatches')='array'`)
+      .run(JSON.stringify({ attempt, provider, step, asin }), grant.batch);
+    if (!result.changes) throw Object.assign(Error('未能关联本批预留，停止派发'), { not_dispatched: true });
+  };
+  return { ...grant, check: checkNow, reserved };
 }
 
 export function openBatch(db, config, ledger, grant) {
@@ -1301,6 +1354,7 @@ export function openBatch(db, config, ledger, grant) {
     const round = (previous?.round ?? 1) + Number(!!startedLast);
     const { list, ...batch } = rehearsal({ ...config, round });
     batch.mode = mode;
+    batch.salesWindows = salesWindows(db, mode);
     batch.delivered = registeredStops(db).map(({ kit, ...row }) => row);
     if (fresh) Object.assign(batch, fresh);
     else if (previous) {
@@ -1325,12 +1379,7 @@ export function openBatch(db, config, ledger, grant) {
             resumeWhen: member.resumeWhen, seen: item.sources.map((s) => s.ref.hash) };
         } else if (item.status === 'active' || item.status === 'preview') item.status = 'waiting';
       }
-      const held = ledger ? stops(batch, ledger) : batch.delivered;
-      for (const [asin, item] of Object.entries(source.items)) {
-        const hold = stopped(held, asin, item.key, item.match?.match);
-        if (hold) item.hold = hold.reason;
-        delete item.row.inScope;
-      }
+      applyStops(source, ledger ? stops(batch, ledger) : batch.delivered);
       savePool(db, batch, source);
     }
     db.prepare('INSERT INTO rehearsals VALUES (?,?)').run(batch.id, JSON.stringify(batch));
@@ -1372,6 +1421,7 @@ export function summarize(result) {
   const pages = compact ? attempts.slice(-1) : attempts;
   return {
     ...status,
+    choices: status.choices && slate(status.choices),
     deferred: compact ? deferred?.length : deferred,
     changes: compact ? deferred?.filter((item) => item.update)
       .map(({ asin, reason, resumeWhen, update }) => ({ asin, reason, resumeWhen, ...update })) : undefined,
@@ -1408,15 +1458,21 @@ export function batchStatus(db, ledger, id, input, at = Date.now(), root = local
     const hash = input && !batch.final && digest(input);
     if (hash && !batch.events.some((e) => e.hash === hash)) {
       check(matchesQuestion(plan, input), '批次问题已更新');
-      advance(batch, input, db, ledger, plan, data, at, root, grant);
+      const correct = advance(batch, input, db, ledger, plan, data, at, root, grant);
       if (batch.mode === 'selection') at = batch.final?.checkedAt ?? Date.now();
       const member = batch.members[input.asin];
       batch.events.push({
         at, op: input.op, asin: input.asin, reason: input.reason, hash,
         ...(input.op === 'recoverTrend' && { receipt: input.receipt }),
-        ...(input.op === 'compare' && { shown: input.shown, selected: input.selected, backup: input.backup }),
+        ...(['receiveOffers', 'classify'].includes(input.op) && { decision: input.ref }),
+        ...(input.change && { change: batch.list.items[input.asin]?.change }),
+        ...(input.op === 'compare' && {
+          display: input.display, shown: input.shown, selected: input.selected, backup: input.backup,
+          origins: plan.choices.map(({ sources }) => sources.map(({ route, independent, ref }) =>
+            [route, ref.id, independent === true])),
+        }),
         step: input.op === 'answer' ? get(db, member.id)?.step : undefined,
-        correct: input.answer?.correct, done: member?.done,
+        correct: input.op === 'answer' ? input.answer.correct : correct, done: member?.done,
       });
       batch.revision++;
       const stopping = input.op === 'pause' || input.op === 'closeStopped';

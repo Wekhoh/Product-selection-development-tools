@@ -38,8 +38,6 @@ export const BUSINESS_THRESHOLDS = deepFreeze({
   min_1688_factories_before_cost_kill: 2,
   // 2026-11-24 · US FBA 2027 Amazon-optimized $0 inbound placement requires >= 5 identical cartons + multi-warehouse headhaul basis
   amazon_optimized_min_cartons: 5,
-  // 2026-11-24 · Owner 2026-11-24 item #5: single-side compression > 0 mm && <= 10 mm (1 cm) crossing FBA tier to >= 30% margin
-  borderline_package_rescue_max_mm: 10,
   // 2026-11-24 · Owner 2026-11-24 item #1: sole default 2027 off-peak fulfillment/sales window
   fba_2027_off_peak_sales_window: { from: '2027-02-01', through: '2027-10-14' },
   // 2026-11-24 · Official Amazon 2027 off-peak monthly storage schedule (Feb–Sep $0.78/$0.56; Oct–Dec peak storage)
