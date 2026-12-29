@@ -1,5 +1,6 @@
 import { nonemptyStr as text } from '../src/utils/objects.mjs';
 import { validIsoDate } from '../src/utils/dates.mjs';
+import { requestKeys } from '../src/provider-lookups.mjs';
 import { realpathSync } from 'node:fs';
 import { accessReady, activeFile, begin, get, localRoot, current, submit } from './progress.mjs';
 import { digest, receipt, ledgerFile, sharedLedger, discoveryTarget, readStatus, unlistedTrend } from './receipts.mjs';
@@ -145,7 +146,28 @@ function cardReads(batch, db, ledger, spOnly = false) {
   return reads;
 }
 
-function requiredStop(reads, pause) {
+const discoveryReason = 'sellersprite/asin_list 请求异常，核对权限、原登记与实际费用';
+
+// Ledger and batch commits are separate. A withheld page still needs its pause
+// after manual settlement, unlike a native terminal failure with an agreed meter.
+function discoveryStop(batch, ledger) {
+  if (!ledger || !batch?.dispatches?.length) return;
+  for (const { key, request, status } of batch.attempts) {
+    if (status !== 'requested' || request.provider !== 'sellersprite' || request.tool !== 'asin_list') continue;
+    const expected = requestKeys({ provider: request.provider, tool_name: request.tool, tool_version: 'v2',
+      params: request.params, observation_cutoff_date: batch.asOf });
+    const row = ledger.prepare(`SELECT rowid id, attempt_id, status, reconciliation_note note FROM api_request_ledger
+      WHERE logical_request_key=? AND stage='discovery' AND payload_sha256 IS NOT NULL AND response_payload_json IS NULL
+      AND status IN ('unknown_needs_reconciliation','failed') AND repeat_submission_allowed=0`)
+      .get(expected.logical_request_key);
+    if (row && (row.status !== 'failed' || /^[a-f0-9]{64} /.test(row.note)) &&
+        batch.dispatches.some(d => d.attempt === row.attempt_id && d.provider === 'sellersprite' && d.step === 'discovery'))
+      return { id: row.id, discovery: key, status: row.status === 'failed' ? 'failed' : 'held', reason: discoveryReason };
+  }
+}
+
+function requiredStop(reads, batch, ledger) {
+  const pause = batch?.pause;
   // Responses can finish in a different order from the batch members.
   // Honor the recorded stop only while the same receipt still supports it.
   let first;
@@ -156,7 +178,7 @@ function requiredStop(reads, pause) {
     if (!pause || reason === pause) return failure;
     first ??= failure;
   }
-  return first;
+  return first ?? discoveryStop(batch, ledger);
 }
 
 function inventory(batch, projected) {
@@ -209,7 +231,7 @@ export function schedule(batch, db, at, projected, pauses = [], reads = [], ledg
         pendingRequests.push({ key, status: status === 'in_progress' ? 'requested' : 'held' });
     }
   }
-  const failure = requiredStop(reads, batch.pause);
+  const failure = requiredStop(reads, batch, ledger);
   const paused = pauses.length || batch.pause || failure;
   const supply = reserve({
     target: batch.target,
@@ -845,9 +867,48 @@ function recoverTrend(batch, plan, ledger, input, grant, at) {
   delete batch.pause;
 }
 
+// Only a separate settlement can clear the old withheld-discovery stop.
+// Consume the other finished pages in this same transaction or stay paused.
+function recoverDiscovery(batch, plan, ledger, input, grant, at) {
+  const permit = grant?.recoverDiscovery, last = batch.events.at(-1);
+  const held = batch.attempts.find(t => t.key === input.key && t.status === 'requested');
+  check(plan.action === 'paused' && plan.failure?.discovery === input.key && plan.failure?.id === input.receipt &&
+    !batch.browser && !batch.closeReason && !batch.exhausted &&
+    !sharedPauses(ledger).length && at < batch.deadline && grant?.check?.() === true &&
+    permit?.question === plan.question && permit.receipt === input.receipt && text(input.reason) &&
+    last?.op === 'pause' && last.hash === permit.eventHash && last.reason === batch.pause && !last.asin &&
+    batch.pause === discoveryReason && held,
+    '发现请求或原暂停不符');
+  const row = ledger.prepare(`SELECT reconciliation_note note FROM api_request_ledger
+    WHERE rowid=? AND attempt_id=? AND logical_request_key=? AND payload_sha256=? AND response_payload_json IS NULL
+    AND observation_cutoff_date=? AND marketplace='US' AND account_scope='selection' AND mode='fresh_observation'
+    AND provider='sellersprite' AND stage='discovery' AND tool_name='asin_list' AND status='failed'
+    AND billing_status='known' AND repeat_submission_allowed=0 AND ss_mcp_units=? AND sif_units=0
+    AND unknown_reserved_ss_mcp_units=0 AND unknown_reserved_sif_units=0
+    AND NOT EXISTS (SELECT 1 FROM api_request_ledger WHERE status IN ('reserved','in_flight')
+      OR (account_scope='selection' AND marketplace='US' AND created_at>=?
+        AND (billing_status!='known' OR status IN ('unknown_needs_reconciliation','permanently_locked')
+          OR unknown_reserved_ss_mcp_units>0 OR unknown_reserved_sif_units>0)))`)
+    .get(input.receipt, permit.attempt, permit.requestKey, permit.hash, batch.asOf, permit.units,
+      new Date(batch.started).toISOString());
+  check(positive(permit.units) &&
+    /^[a-f0-9]{64}$/.test(permit.evidenceSha256) &&
+    row?.note?.startsWith(permit.evidenceSha256 + ' '), '未核清该笔费用、失败锁或在途');
+  for (const page of plan.pendingRequests) {
+    check(page.request && page.status === 'requested', '仍有其他在途');
+    const hit = lookup(ledger, { ...page.request, day: batch.asOf });
+    check(page === held ? hit.status === 'held' && hit.id === input.receipt :
+      hit.status === 'reuse' && hit.id === input.completed?.[page.key]?.id, '待接原件不符');
+    intake(batch, ledger, { op: 'receive', key: page.key, decisions: input.completed?.[page.key]?.decisions }, at, plan);
+  }
+  check(held.status === 'failed' && held.ref.id === input.receipt, '发现失败未保留');
+  delete batch.pause;
+}
+
 function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
   const { op, asin, reason } = input;
   check(!batch.aborted, '原批已中止，禁止恢复或登记');
+  if (op === 'recoverDiscovery') return recoverDiscovery(batch, plan, ledger, input, grant, at);
   if (op === 'recoverTrend') return recoverTrend(batch, plan, ledger, input, grant, at);
   if (op === 'closeStopped') {
     const permit = grant?.closeStopped;
@@ -887,6 +948,7 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
   if (plan.action === 'paused') {
     // Settle pre-existing work only. No new request, page or review.
     check(plan.failure && plan.reason === plan.failure.reason &&
+      (op !== 'receive' || !discoveryStop(batch, ledger)) &&
       ['receive', 'unavailable', 'release'].includes(op) && !sharedPauses(ledger).length, '全局暂停');
   }
   if (op === 'register') {
@@ -1292,7 +1354,7 @@ export function dispatchGrant(db, ledger, grant, asin, cardQuestion) {
       Date.now() >= grant.deadline ||
       batch.asOf !== grant.day ||
       sharedPauses(ledger).length ||
-      requiredStop(cardReads(batch, db, ledger, true))
+      requiredStop(cardReads(batch, db, ledger, true), batch, ledger)
     )
       return false;
     if (Object.keys(batch.publication ?? {}).length >= batch.target) {
@@ -1405,7 +1467,7 @@ export function displayReport(db, id, previous, ledger, at = Date.now(), root = 
     using original = ledger ? null : sharedLedger();
     const data = collect(batch, db, ledger ?? original, root, at, false,
       previous?.batch === id && !previous.registered ? previous.cards : undefined);
-    const failure = requiredStop(cardReads(batch, db, ledger ?? original, true), batch.pause);
+    const failure = requiredStop(cardReads(batch, db, ledger ?? original, true), batch, ledger ?? original);
     return report(batch, data, at, failure);
   } finally {
     db.exec('ROLLBACK');
@@ -1460,10 +1522,11 @@ export function batchStatus(db, ledger, id, input, at = Date.now(), root = local
       check(matchesQuestion(plan, input), '批次问题已更新');
       const correct = advance(batch, input, db, ledger, plan, data, at, root, grant);
       if (batch.mode === 'selection') at = batch.final?.checkedAt ?? Date.now();
+      if (input.op === 'recoverDiscovery') check(at < batch.deadline, '接页已到截止时间，保留暂停');
       const member = batch.members[input.asin];
       batch.events.push({
         at, op: input.op, asin: input.asin, reason: input.reason, hash,
-        ...(input.op === 'recoverTrend' && { receipt: input.receipt }),
+        ...(['recoverTrend', 'recoverDiscovery'].includes(input.op) && { receipt: input.receipt }),
         ...(['receiveOffers', 'classify'].includes(input.op) && { decision: input.ref }),
         ...(input.change && { change: batch.list.items[input.asin]?.change }),
         ...(input.op === 'compare' && {

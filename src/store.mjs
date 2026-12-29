@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { ledgerFile, unlistedTrend } from '../lean/receipts.mjs';
+import { ledgerFile, unlistedTrend, discardedPageMeter } from '../lean/receipts.mjs';
 import { lookup } from '../lean/locks.mjs';
 import { hasCurrentSchema, SELECTION_SCHEMA } from './sqlite-connection.mjs';
 import { canonicalJson, sha256Hex } from './utils/objects.mjs';
@@ -125,7 +125,22 @@ export class SelectionStore {
         params,
         ...(spec.beforeReserve && units > 0 ? { authorized: true, units } : {}),
       });
-      if (prior.status !== 'absent') {
+      // A separate, free meter reading after a withheld page. Use the original
+      // key. Under this lock only one observer can still see the old anchor.
+      if (spec.balanceAfter !== undefined) {
+        const { anchor, receipt, requestKey, hash } = spec.balanceAfter ?? {};
+        if (!(provider === 'sellersprite' && freeBalanceRead(spec) && !units && spec.beforeReserve &&
+          prior.status === 'reuse' && prior.id === anchor && receipt > anchor &&
+          /^[a-f0-9]{64}$/.test(hash) && db.prepare(`SELECT 1 FROM api_request_ledger
+            WHERE rowid=? AND rowid=(SELECT max(rowid) FROM api_request_ledger WHERE provider='sellersprite')
+            AND provider='sellersprite' AND tool_name='asin_list' AND stage='discovery'
+            AND account_scope='selection' AND marketplace='US' AND observation_cutoff_date=?
+            AND logical_request_key=? AND payload_sha256=? AND response_payload_json IS NULL
+            AND status='unknown_needs_reconciliation' AND billing_status='unknown_not_exposed'
+            AND repeat_submission_allowed=0 AND reconciliation_note='Original withheld after validation. Reconcile before use.'
+            AND NOT EXISTS (SELECT 1 FROM api_request_ledger WHERE status IN ('reserved','in_flight'))`)
+            .get(receipt, day, requestKey, hash))) throw Error('独立余额复核的原件、占用或起点不符');
+      } else if (prior.status !== 'absent') {
         const row = prior.id && db.prepare('SELECT attempt_id FROM api_request_ledger WHERE rowid=?').get(prior.id);
         db.exec('COMMIT');
         const reused = prior.status === 'reuse';
@@ -294,21 +309,28 @@ export class SelectionStore {
       !invalid && !bill.ss_mcp && !bill.sif;
     const trendGap = spec.provider === 'sellersprite' && spec.tool_name === 'keyword_trend' &&
       evidence.json && !thrown && !outcome.error && unlistedTrend(outcome.payload, spec.params, bill);
+    const discarded = evidence.withheld && evidence.hash && !thrown && !outcome.error && !invalid &&
+      !bill.is_error && !upstream && bill.ss_mcp === 1 && bill.sif == null && seller === 1 &&
+      spec.provider === 'sellersprite' && spec.tool_name === 'asin_list' && spec.tool_version === 'v2' &&
+      spec.stage === 'discovery' && discardedPageMeter(outcome.payload);
     const failed = thrown || !evidence.json || outcome?.error || bill.is_error || upstream ||
       (spec.provider === 'sp_api' && !hasSpApiResult(unwrapMcpEnvelope(outcome.payload), spec.params, outcome.payload));
     const unknown = invalid || unmetered || bill.ss_mcp > seller || bill.sif > sif || failed;
-    const status = stopped || serviceFailure || trendGap ? 'failed' : unknown ? 'unknown_needs_reconciliation' : 'completed';
+    const lockedFailure = Boolean(serviceFailure || trendGap || discarded);
+    const status = stopped || lockedFailure ? 'failed' : unknown ? 'unknown_needs_reconciliation' : 'completed';
     let note = null;
     if (stopped) note = 'Stopped locally before dispatch.';
     else if (serviceFailure) note = 'SP-API returned an error. No business result. Do not resend.';
     else if (trendGap) note = 'Monthly trend not listed. Zero units. Do not resend.';
+    else if (discarded) note = discarded;
     else if (evidence.withheld) note = 'Original withheld after validation. Reconcile before use.';
     else if (unknown)
       note =
         sanitizeDiagnosticText(thrown?.message || outcome?.reconciliation_note) ||
         'Verify original and billing before use.';
-    const saved = this.#finish(id, status, bill, evidence, note, serviceFailure || trendGap);
+    const saved = this.#finish(id, status, bill, evidence, note, lockedFailure);
     if (thrown) throw thrown;
+    if (discarded) return { ...saved, discarded: true };
     return trendGap ? { ...saved, trendGap: true } : saved;
   }
 }

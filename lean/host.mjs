@@ -37,6 +37,8 @@ async function runStep(grant, action) {
     throw Error('独审授权仅限本款事实及同版对照');
   if (grant.closeStopped && !['status', 'report', 'closeStopped'].includes(input.op))
     throw Error('中止授权仅可核对并中止原批');
+  if (grant.recoverDiscovery && !['status', 'report', 'recoverDiscovery'].includes(input.op))
+    throw Error('发现恢复授权仅可核对并接回原请求');
   if (grant.recoverTrend && !['status', 'report', 'recoverTrend'].includes(input.op))
     throw Error('趋势恢复授权仅可核对并恢复原批');
   const { batch: id, day: asOf, target, slots, deadline, rules } = grant;

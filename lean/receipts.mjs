@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { dirname, resolve, sep } from 'node:path';
 import { readFileSync, realpathSync } from 'node:fs';
 import { canonicalJson, sha256Hex } from '../src/utils/objects.mjs';
-import { inspectMcpReceiptBilling, isPayloadUpstreamFailure, parseMcpReceiptText, unwrapMcpEnvelope } from '../src/adapters/mcp-envelope.mjs';
+import { inspectMcpReceiptBilling, isPayloadUpstreamFailure, mcpTextBlockJson, parseMcpReceiptText, unwrapMcpEnvelope } from '../src/adapters/mcp-envelope.mjs';
 import { calendarDaysBetweenIso } from '../src/utils/dates.mjs';
 import { BUSINESS_THRESHOLDS as limits } from '../src/business-thresholds.mjs';
 import { hasSpApiResult } from '../src/adapters/sp-api.mjs';
@@ -28,6 +28,39 @@ export function unlistedTrend(raw, params, bill = inspectMcpReceiptBilling(raw))
     return Object.keys(raw).length === 3 && digest(data) === digest(expected) &&
       digest(JSON.parse(raw.content[0].text)) === digest(expected);
   } catch { return false; }
+}
+
+// Do not let envelope precedence hide contradictory native quota readings.
+export function quotaBody(raw) {
+  const body = unwrapMcpEnvelope(raw);
+  if (!body) return;
+  const blocks = Array.isArray(raw) ? raw : raw.content;
+  const copies = [raw, raw.structuredContent, ...(Array.isArray(blocks) ? blocks.map(mcpTextBlockJson) : [])];
+  const balances = copies.flatMap(c => [c?.remainingUnits, c?.data?.remainingUnits])
+    .filter(value => value !== undefined);
+  if (balances.length && balances.every(value => value === balances[0]) &&
+      copies.every(c => c?.billing?.remainingUnits === undefined || c.billing.remainingUnits === balances[0]))
+    return body.remainingUnits === balances[0] ? body : { ...body, remainingUnits: balances[0] };
+}
+
+// A discarded page is never evidence. Only the exact two matching meters on
+// the native one-point discovery response can establish its cost without it.
+export function discardedPageMeter(raw) {
+  const data = raw?.structuredContent, bill = data?.billing;
+  if (raw?.isError !== false || raw.content?.length !== 2 || !Array.isArray(data?.items) ||
+      data.dataMode !== 'NEAR_30_DAYS' || !data.page || typeof data.page !== 'object' ||
+      typeof bill?.requestId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(bill.requestId) ||
+      bill.chargedUnits !== 1 || !Number.isSafeInteger(bill.remainingUnits) || bill.remainingUnits < 0)
+    return;
+  const body = { dataMode: data.dataMode, dataMonth: data.dataMonth, items: data.items, page: data.page };
+  try {
+    const meter = { requestId: bill.requestId, chargedUnits: 1, remainingUnits: bill.remainingUnits };
+    if (Object.keys(raw).length === 3 && digest(data) === digest({ ...body, billing: meter }) &&
+        [body, { billing: meter }].every((part, i) => {
+          const block = raw.content[i];
+          return block.type === 'text' && Object.keys(block).length === 2 && digest(JSON.parse(block.text)) === digest(part);
+        })) return 'Withheld discovery page. Matched meter ' + digest(meter) + ', remaining ' + meter.remainingUnits;
+  } catch { /* An unreadable mirror cannot establish the charge. */ }
 }
 
 // One host invocation always runs in the same checkout. Reuse its Git path,
@@ -118,7 +151,7 @@ export function receipt(db, id, tool, provider = 'sellersprite') {
       throw Error('原件格式无效 ' + id);
     }
   }
-  const body = unwrapMcpEnvelope(raw);
+  const body = tool === 'quota_remaining' ? quotaBody(raw) : unwrapMcpEnvelope(raw);
   // The first file-backed receipts used the exact UTF-8 bytes before canonical storage.
   if (!body || (digest(raw) !== row.hash && digest(body) !== row.hash && sha256Hex(content) !== row.hash))
     throw Error('原件内容或摘要无效 ' + id);

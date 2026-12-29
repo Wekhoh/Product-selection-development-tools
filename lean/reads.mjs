@@ -4,7 +4,7 @@ import { spApiObservationSpec, validateProviderCall } from '../src/provider-guar
 import { executeIdempotentTask, workflowLogicalRequestId } from '../src/openai/idempotent-executor.mjs';
 import { DEFAULT_DECISIONS_MODEL } from '../src/openai/decision-answers.mjs';
 import { hasCurrentSchema, BUDGET_SCHEMA, SELECTION_SCHEMA } from '../src/sqlite-connection.mjs';
-import { digest, ledgerFile, receipt, ordinaryQuery, ordinaryPage, newcomerQuery, readStatus, spReadStatus } from './receipts.mjs';
+import { digest, ledgerFile, quotaBody, receipt, ordinaryQuery, ordinaryPage, newcomerQuery, readStatus, spReadStatus } from './receipts.mjs';
 import { lookup, pending } from './locks.mjs';
 import { connectLocalMcp } from './local-mcp.mjs';
 import { readDecision } from './luna.mjs';
@@ -87,10 +87,18 @@ export async function refreshBalances(store, client, grant) {
     ['sellersprite', 'quota_remaining', 'v2', 'remainingUnits', {}],
     ['sif', 'query_quota', 'v1', 'remainingTotal', { returnFields: ['remainingTotal', 'costThisCall'] }],
   ]) {
+    if (grant.balanceAfter !== undefined && provider !== 'sellersprite') break;
     const prior = lookup(store.db, { provider, tool, params, day: grant.day });
-    if (prior.status === 'reuse' && summary[provider].day === grant.day && summary[provider].net != null) continue;
-    if (prior.status === 'absent' && typeof client === 'function') client = await client(grant);
-    if (prior.status !== 'absent' || !client.supports(provider, tool))
+    if (grant.balanceAfter !== undefined) {
+      if (prior.status !== 'reuse' || prior.id !== grant.balanceAfter?.anchor ||
+          summary[provider].day !== grant.day || summary[provider].net == null)
+        throw Error('不能复核已变化或缺失的余额起点');
+    } else {
+      if (prior.status === 'reuse' && summary[provider].day === grant.day && summary[provider].net != null) continue;
+      if (prior.status !== 'absent') throw Error(provider + ' 额度查询已占用或不可用');
+    }
+    if (typeof client === 'function') client = await client(grant);
+    if (!client.supports(provider, tool))
       throw Error(provider + ' 额度查询已占用或不可用');
     const spec = {
       provider,
@@ -102,6 +110,7 @@ export async function refreshBalances(store, client, grant) {
       observation_cutoff_date: grant.day,
       estimated_ss_mcp_units: 0,
       estimated_sif_units: 0,
+      balanceAfter: grant.balanceAfter,
       beforeReserve: () => assertOpen(store.db, grant),
     };
     client.validate(spec);
@@ -110,7 +119,7 @@ export async function refreshBalances(store, client, grant) {
       assertOpen(store.db, grant);
       const payload = await callTool(store.db, grant, client, provider, tool, params);
       const bill = inspectMcpReceiptBilling(payload);
-      const body = unwrapMcpEnvelope(payload);
+      const body = tool === 'quota_remaining' ? quotaBody(payload) : unwrapMcpEnvelope(payload);
       const known =
         Number.isSafeInteger(body?.[field]) &&
         body[field] >= 0 &&
@@ -340,6 +349,8 @@ export async function readForStep(store, client, request, grant, card) {
   // Another reader can win the reservation while this provider connects.
   // No request went out from here, and the existing owner still has its row.
   if (!result.allowed && result.status === 'held') return { status: 'held', id: row.get(result.attempt_id).id };
+  if (result.discarded)
+    return { status: 'failed', id: row.get(result.attempt_id).id, reason: '发现页未保留，计量已核实，不能补造或重发' };
   if (result.trendGap)
     return { status: 'failed', id: row.get(result.attempt_id).id, reason: '月度词库未收录，明确零扣费，保留缺口不重发' };
   if (provider === 'sp_api' && result.status === 'failed') throw Error('必要 SP-API 返回错误，保留原件并停派');

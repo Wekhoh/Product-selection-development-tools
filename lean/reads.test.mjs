@@ -12,7 +12,7 @@ import { readForStep, readBatch, readGroup, refreshBalances } from './reads.mjs'
 import { get, progress } from './progress.mjs';
 import { researchStatus } from './assessment.mjs';
 import { comparisonTask } from './comparison.mjs';
-import { digest, receipt, spReadStatus, unlistedTrend } from './receipts.mjs';
+import { digest, receipt, spReadStatus, unlistedTrend, discardedPageMeter } from './receipts.mjs';
 import { restrictionFacts } from './fees/evidence.mjs';
 import { isolatedHost, saveReceipt } from './ledger.fixture.mjs';
 import { authorize, batchStatus, dispatchGrant, displayReport, inspectPage, openBatch } from './batch.mjs';
@@ -30,7 +30,7 @@ test('an action, a fixture or a test worker cannot authorize the production host
   await assert.rejects(selectionStep({ ...permit, fixture: false, check: () => false }, { op: 'start' }), /正式授权/);
 });
 
-test('selectionStep keeps grouped connections and databases through reply, stop and independent closeout', () => {
+test('selectionStep keeps grouped connections through reply, independent closeout and scoped discovery recovery', () => {
   using folder = mkdtempDisposableSync(resolve(tmpdir(), 'selection-host-'));
   isolatedHost(folder.path)(['lean/host.fixture.mjs']);
 });
@@ -73,7 +73,7 @@ test('two exact free quota reads on the existing store, never a billed or uncert
         return { remainingTotal: 5, costThisCall: 0 };
       }
       assert.deepEqual(params, {});
-      return { remainingUnits: 7 };
+      return { structuredContent: { remainingUnits: 7 }, content: [{ type: 'text', text: '{"remainingUnits":7}' }] };
     },
   };
   let opens = 0;
@@ -87,6 +87,58 @@ test('two exact free quota reads on the existing store, never a billed or uncert
   await assert.rejects(refreshBalances(store, client, later), /未明/);
   await assert.rejects(refreshBalances(store, client, later), /占用/);
   assert.equal(store.db.prepare('SELECT count(*) n FROM api_request_ledger').get().n, 3);
+});
+
+test('only concordant native meters settle discarded pages as failures, never as product evidence', async (t) => {
+  const store = await setup(t, 20);
+  const payload = { items: [{ contact_name: 'never retain' }], page: { cursor: 0 }, dataMode: 'NEAR_30_DAYS', dataMonth: null };
+  const billing = { chargedUnits: 1, remainingUnits: 19, requestId: '00000000-0000-0000-0000-000000000000' };
+  const block = part => ({ type: 'text', text: JSON.stringify(part) });
+  const raw = { isError: false, structuredContent: { ...payload, billing }, content: [block(payload), block({ billing })] };
+  for (const altered of [
+    { ...raw, isError: true }, { ...raw, content: [block(payload)] },
+    ...[{ chargedUnits: 0 }, { requestId: 'another' }, { remainingUnits: 17 }].map(change =>
+      ({ ...raw, content: [block(payload), block({ billing: { ...billing, ...change } })] })),
+  ]) assert.equal(discardedPageMeter(altered), undefined);
+  const req = requestUS({ asOf: day, route: 3 });
+  let calls = 0;
+  const client = { supports: () => true, validate() {}, callTool: () => { calls++; return raw; } };
+  const result = await readForStep(store, client, req, permit);
+  assert.equal(result.status, 'failed');
+  const row = store.db.prepare('SELECT * FROM api_request_ledger WHERE rowid=?').get(result.id);
+  assert.deepEqual([row.status, row.billing_status, row.ss_mcp_units, row.repeat_submission_allowed,
+    row.unknown_reserved_ss_mcp_units, row.response_payload_json, row.payload_sha256],
+    ['failed', 'known', 1, 0, 0, null, digest(raw)]);
+  assert.equal(JSON.stringify(row).includes('never retain'), false);
+  assert.throws(() => receipt(store.db, result.id, 'asin_list'), /未成功/);
+  assert.equal((await readForStep(store, client, req, permit)).status, 'held');
+  assert.equal(calls, 1);
+});
+
+test('a withheld discovery receipt can bind one distinct free reading, never a second business call', async (t) => {
+  const store = await setup(t, 10);
+  const req = requestUS({ asOf: day, route: 3 });
+  const withheld = { billing: { chargedUnits: 1 }, items: [{ contact_name: 'private sample' }] };
+  let sent = 0;
+  const client = { supports: () => true, validate() {}, callTool: async (tool) => {
+    sent++;
+    if (tool === 'asin_list') return withheld;
+    assert.equal(tool, 'quota_remaining');
+    return { structuredContent: { remainingUnits: 9, billing: { chargedUnits: 0 } } };
+  } };
+  await assert.rejects(readForStep(store, client, req, permit), /未明/);
+  const row = store.db.prepare('SELECT rowid, * FROM api_request_ledger WHERE tool_name=?').get('asin_list');
+  assert.deepEqual([row.response_payload_json, row.payload_sha256, row.ss_mcp_units, row.unknown_reserved_ss_mcp_units],
+    [null, digest(withheld), 1, 1]);
+  const balanceAfter = { anchor: 1, receipt: row.rowid, requestKey: row.logical_request_key, hash: row.payload_sha256 };
+  const check = (patch) => refreshBalances(store, client, { ...permit, balanceAfter: { ...balanceAfter, ...patch } });
+  await assert.rejects(check({ hash: 'a'.repeat(64) }), /原件/);
+  await assert.rejects(check({ anchor: 0 }), /起点/);
+  assert.equal((await check()).sellersprite.remaining, 9);
+  await assert.rejects(check(), /起点/);
+  assert.equal((await readForStep(store, client, req, permit)).status, 'held');
+  assert.equal(sent, 2);
+  assert.deepEqual(store.db.prepare('SELECT rowid,* FROM api_request_ledger WHERE rowid=?').get(row.rowid), row);
 });
 
 test('actual store reserves before dispatch, one slot, no retry after uncertainty or across a cutoff', async (t) => {
