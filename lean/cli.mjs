@@ -4,6 +4,7 @@ import { presentations } from './history.mjs';
 import { outcomes, spending, timingStats } from './timing.mjs';
 import { progress, begin, current, get, submit, localRoot, viewSelection, batchResearch } from './progress.mjs';
 import { researchStatus } from './assessment.mjs';
+import { unitStatus } from './fees/evidence.mjs';
 import { comparisonTask } from './comparison.mjs';
 import { reviewRead, context } from './review.mjs';
 import { lookup, pending } from './locks.mjs';
@@ -101,12 +102,12 @@ async function run(command, arg) {
     if (!state) throw Error('未知商品');
     if (['blind', 'contrast'].includes(state.step) && !state.authors?.includes(context()))
       return reviewTask(db, ledger, arg, { contrast: state.step === 'contrast' });
-    const output = current(state);
+    const output = { ...current(state), catalog: unitStatus(ledger, state) };
     if ((state.step === 'pricing' || state.pendingComparison) && !state.frozen && !state.superseded) {
       if (process.argv.includes('--full'))
         return { ...output, roster: comparisonTask(ledger, state, true), pendingRequests: pending(ledger) };
       const { id, question, step, spec, asOf, access, missing, pricingQuestion, pendingComparison } = output;
-      return { id, question, step, spec, asOf, access, missing, pricingQuestion, pendingComparison,
+      return { id, question, step, spec, asOf, access, missing, pricingQuestion, pendingComparison, catalog: output.catalog,
         comparison: comparisonTask(ledger, state), selected: state.prices?.peers.map((p) => p.asin),
         purchaseGaps: state.sifUnavailable ? [] : state.prices?.sifCandidates,
         priceGaps: state.prices?.missing, pendingRequests: pending(ledger) };

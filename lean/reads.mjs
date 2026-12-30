@@ -15,6 +15,7 @@ import { checkThirdTerm, needsAllNewCheck, unattachedPages } from './comparison.
 import { matureForPricing, peerHistoryAllowed } from './prices.mjs';
 import { checkResearchRead } from './assessment.mjs';
 import { bindsSelection } from './research-evidence.mjs';
+import { isUnitCatalog, unitRequest, unitStatus } from './fees/evidence.mjs';
 import { profitable } from './sourcing.mjs';
 
 const batchStatus = (db, ledger, id, input, grant) => batch(db, ledger, id, input, undefined, undefined, grant, true);
@@ -42,13 +43,13 @@ const research = new Set([
 
 // Only a future authorized host can supply an open shared store and the
 // dispatch check. The replay CLI deliberately has neither a grant nor a sender.
-function assertOpen(db, grant) {
+function assertOpen(db, grant, sendingTool) {
   if (
     !grant ||
     grant.mode !== 'authorized' ||
     !(Date.now() < grant.deadline) ||
     typeof grant.check !== 'function' ||
-    grant.check() !== true
+    grant.check(sendingTool) !== true
   )
     throw Error('无有效派发许可或已停机');
   if (
@@ -63,7 +64,7 @@ function assertOpen(db, grant) {
 }
 
 function callTool(db, grant, client, provider, tool, params) {
-  const send = () => client.callTool(tool, params, { provider, beforeSend: () => assertOpen(db, grant) });
+  const send = () => client.callTool(tool, params, { provider, beforeSend: () => assertOpen(db, grant, tool) });
   return grant.measure ? grant.measure('api', send) : send();
 }
 
@@ -141,6 +142,11 @@ function restrictionRead(request, card) {
     params.parameters?.asin === card?.asin && params.parameters?.conditionType === 'new_new';
 }
 
+function targetCatalog({ provider, tool, params }, card) {
+  return provider === 'sp_api' && params?.endpoint === 'catalogItems_getCatalogItem' &&
+    isUnitCatalog(spApiObservationSpec({ provider, tool_name: tool, params }).params, card.asin);
+}
+
 function readIssue(request, card) {
   const { provider, tool, params } = request ?? {};
   if (!supportsRead(provider, tool)) return '只读方法与来源不符';
@@ -158,6 +164,9 @@ function requiredStage(request, card, ledger) {
     if (card.access?.status === 'prohibited') throw Error('商品已禁售，停止派发');
     return card.step;
   }
+  // A group may put this GET immediately after restrictions in the same
+  // provider lane. Check the actual result at dispatch, even for local reuse.
+  if (card?.step === 'spec' && targetCatalog(request, card)) return 'spec';
   if (card && !accessReady(card)) throw Error('先核准美国站新品商品准入');
   if (provider === 'sp_api' && params?.endpoint === 'listingsRestrictions_getListingsRestrictions')
     throw Error('准入必须对应目标子体和新品');
@@ -272,6 +281,7 @@ function recordRead(db, card, request, id, question) {
       .map((key) => [key, request.evidence[key]]));
   }
   if (restrictionRead(request, card)) entry.restrictions = true;
+  if (targetCatalog(request, card)) entry.catalog = true;
   const saved = db
     .prepare(`UPDATE cases SET state=json_insert(
     json_insert(state,'$.reads',json_array()),'$.reads[#]',json(?)) WHERE id=? AND revision=?`)
@@ -279,9 +289,15 @@ function recordRead(db, card, request, id, question) {
   if (!saved.changes) throw Error('商品问题已变化，保留原登记');
 }
 
+function needsPackageCheck(ledger, tool, card) {
+  return (tool === 'keepa_trend' || tool === 'category_demand_report') && unitStatus(ledger, card)?.weightConflict;
+}
+
 function pricePrerequisite(ledger, { tool, params }, card) {
   const target = tool === 'keepa_trend' && params.asin === card.asin;
   const returns = tool === 'category_demand_report';
+  if (needsPackageCheck(ledger, tool, card))
+    return '先核当前销售单位的美站包裹与净重矛盾，有新依据后再查';
   if (!target && !returns) return;
   if (needsAllNewCheck(ledger, card))
     return '先核新增普通页，确认仍适用全新品临时价';
@@ -301,6 +317,8 @@ export async function readForStep(store, client, request, grant, card) {
 async function executeRead(store, client, request, grant, card, stage) {
   const { db } = store;
   const { provider, tool, params } = request;
+  if (stage === 'spec' && !restrictionRead(request, card) && !['clear', 'brand_only'].includes(card.access?.status))
+    return { status: 'not_sent', reason: '先核准美国站新品商品准入' };
   const day = card?.asOf ?? request.asOf ?? grant?.day;
   if (day !== grant?.day || (card && card.frozen)) throw Error('当前版本或查询日期不符');
   assertOpen(db, grant);
@@ -351,6 +369,13 @@ async function executeRead(store, client, request, grant, card, stage) {
     }
   }
   if (prior.status !== 'absent') return prior;
+  // A later attributes-only read is covered by the earlier full unit request.
+  // Resolve both through the ledger. An exact hold must win over a wider hit.
+  if (targetCatalog(request, card) && spec.params.parameters.includedData.length === 1 &&
+      card.reads?.some(r => r.catalog)) {
+    const full = lookup(db, { ...unitRequest(card.asin), day });
+    if (full.status !== 'absent') return full;
+  }
   if (wait) return { status: 'not_sent', reason: wait };
   // A single card's connection and the transport must observe the same
   // permission, including the receipt this read is about to reserve.
@@ -366,7 +391,7 @@ async function executeRead(store, client, request, grant, card, stage) {
     if (!available && provider === 'sp_api' && !error.not_dispatched) error.serviceUnavailable = true;
     throw error;
   }
-  spec.beforeReserve = () => assertOpen(db, grant);
+  spec.beforeReserve = () => assertOpen(db, grant, tool);
   const row = db.prepare('SELECT rowid id FROM api_request_ledger WHERE attempt_id=?');
   const result = await store.executeGuardedRequest(spec, async ({ attempt_id }) => {
     grant.reserved?.(attempt_id, provider, stage);
@@ -421,7 +446,7 @@ async function readItem(db, store, client, id, input, grant, group) {
     if (usesPeerSample(input.request, card.asin) && unattachedPages(store.db, card).length)
       throw Error('先判断已取得的普通页，再锁定竞品取样');
     if (card.step === 'research') card.batchReads = batchResearch(card, plan);
-    if (binding) permission.check = groupGuard(() => dispatchGrant(db, store.db, grant, input.asin, binding.question()));
+    if (binding) permission.check = groupGuard(tool => dispatchGrant(db, store.db, grant, input.asin, binding.question(tool)));
     permission.recordRead = (row) => {
       recordRead(db, card, input.request, row, input.cardQuestion);
       binding?.record(row);
@@ -530,11 +555,14 @@ function readCard(db, ledger, task) {
     record(row) {
       if (!recorded(original, row)) added.add(row);
     },
-    question() {
+    question(sendingTool) {
       const card = get(db, task.id, ledger);
       // A qualifying history in this group opens sourcing while the rest of the locked draw is still due.
       const priced = added.size && task.step === 'pricing' && card?.step === 'sourcing';
       if (!card || (!priced && card.step !== task.step) || version(card) !== expected) throw Error('商品依据已变化');
+      // A parallel catalog may settle while connecting or queued. Reuse
+      // and existing holds do not reserve or send, so they still pass.
+      if (needsPackageCheck(ledger, sendingTool, card)) throw Error('先核美站包重');
       return current(card).question;
     },
   };
@@ -543,9 +571,9 @@ function readCard(db, ledger, task) {
 // This guard is local and runs before the reservation and again at the
 // transport. A queued read cancelled here has not reached the provider.
 function groupGuard(check) {
-  return () => {
+  return (tool) => {
     try {
-      if (check()) return true;
+      if (check(tool)) return true;
     } catch {
       // The card may have changed, been closed or lost authorization.
     }

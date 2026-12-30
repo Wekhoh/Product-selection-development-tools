@@ -128,7 +128,7 @@ function observations({ ref, body, params, observedAt }) {
             'bullet_point', 'product_description', 'special_feature', 'included_components', 'item_name',
             'finish_type', 'care_instructions', 'specific_uses_for_product', 'material',
             'size',
-            'number_of_items',
+            'number_of_items', 'number_of_pieces', 'unit_count',
             'item_package_quantity',
           ]),
         })),

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { memoryLedger, saveReceipt } from '../ledger.fixture.mjs';
 import { discoveryTarget, ordinaryPage } from '../receipts.mjs';
 import { cost, costFacts, goodsBound } from '../cost.mjs';
-import { listingMeasurements, restrictionFacts } from './evidence.mjs';
+import { catalogDetails, listingMeasurements, restrictionFacts } from './evidence.mjs';
 
 const target = 'B000000001';
 const peer = 'B000000002';
@@ -164,6 +164,15 @@ test('a conflicting child size or incomplete package projections cannot price th
   const size = (value) => ({ attributes: { ...attributes(1), size: [{ value }] } });
   assert.equal(read(size('King')).package.kg, 1);
   assert.equal(read(size('Queen')).package, null);
+  const bySize = size => catalogDetails(db, state, catalog(target, {
+    summaries: [{ size, marketplaceId: us }, { size: 'Other', marketplaceId: 'OTHER' }],
+    attributes: { included_components: [{ value: 'tray and rack' }] },
+  }));
+  const wrong = bySize('Queen');
+  assert.deepEqual(wrong.size, ['Queen']);
+  assert.equal(wrong.included_components, undefined);
+  assert.equal(wrong.status, 'size_mismatch');
+  assert.deepEqual(bySize('King').included_components, ['tray and rack']);
   const otherSize = read({}, { packageAsin: peer, peerCatalog: catalog(peer, { attributes: attributes(1) }) });
   assert.equal(otherSize.package, null);
   const split = read({
@@ -246,6 +255,9 @@ test('package counts follow the locked set, with separate units for a box and it
   state.spec.components.push({ id: 'stand', perSet: 1 });
   state.spec.catalogCounts = { items: 1, packages: 1, text: 'wood tray', reason: 'one assembled kit' };
   assert.equal(read(box(1)).kg, 0.4);
+  assert.equal(read(box(3)), null);
+  delete state.spec.catalogCounts.items;
+  assert.equal(read(box(undefined)).kg, 0.4);
   assert.equal(read(box(3)), null);
   state.spec.catalogCounts.text = 'another product';
   assert.throws(() => read(box(1)), /件数/);
