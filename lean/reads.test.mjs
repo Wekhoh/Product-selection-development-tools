@@ -430,13 +430,14 @@ test('a charged but truncated reply closes the page and keeps billing and the or
 const ordinary = (keyword, size = 100) => ({ provider: 'sellersprite', tool: 'asin_list',
   params: { marketplace: 'US', keyword, orderField: 'total_units', desc: true, page: { size, cursor: 0 } } });
 
-function identifyTrays(act, seen, selected) {
+const traySpec = { text: 'tray', description: 'tray', buyerNeed: 'carry drinks', core: 'tray with rim',
+  components: [{ id: 'tray', perSet: 1 }], reason: 'one' };
+
+function identifyTrays(act, seen, selected, beforeSpec) {
   act('compare', { display: seen.display, shown: seen.choices.map((c) => c.row.asin), selected, reason: 'different kits' });
   for (const asin of selected) {
     const { id, question } = act('identify', { asin }).tasks.find((t) => t.asin === asin);
-    act('answer', { asin, answer: { id, question, text: 'tray', description: 'tray',
-      buyerNeed: 'carry drinks', core: 'tray with rim',
-      components: [{ id: 'tray', perSet: 1 }], reason: 'one' } });
+    if (!beforeSpec) act('answer', { asin, answer: { id, question, ...traySpec } });
   }
 }
 
@@ -512,7 +513,7 @@ test('two active products reuse the same page. A new ban also stops an already a
   assert.equal(sent, 5);
 });
 
-async function groupFixture(t, units = 5, slots = 2, group = 'A') {
+async function groupFixture(t, units = 5, slots = 2, group = 'A', beforeSpec = false) {
   const id = 'same-group', asin = 'B000000001', second = 'B000000002';
   const { db, store, grant, status, act } = await sampleBatch(t, id, units, slots, slots);
   const children = [asin, second, 'B000000003'].slice(0, slots);
@@ -522,7 +523,7 @@ async function groupFixture(t, units = 5, slots = 2, group = 'A') {
       monthlySalesScope: 'representative_variant', bestSellingVariant: true, reviewCount: 4, availableDate })),
     dataMode: 'NEAR_30_DAYS', page: { cursor: 0, hasMore: false },
   });
-  identifyTrays(act, act('observe', { route: 1, group }), children);
+  identifyTrays(act, act('observe', { route: 1, group }), children, beforeSpec);
   const task = (asin) => status().tasks.find((r) => r.asin === asin);
   const catalog = { provider: 'sp_api', tool: 'sp_api_read_only', params: { region: 'NA',
     endpoint: 'catalogItems_getCatalogItem', parameters: { asin, marketplaceIds: ['ATVPDKIKX0DER'] } } };
@@ -1262,19 +1263,111 @@ test('SP-API failures and identity conflicts stop the group and lock the origina
   }
 });
 
-test('a valid new result is reusable whether empty or restricted', async (t) => {
-  for (const [body, expected] of [[{ restrictions: [] }, 'clear'], [{ dataStatus: 'NO_DATA' }, 'no_result'],
-    [{ restrictions: [{ reasons: [{ reasonCode: 'NOT_ELIGIBLE' }] }] }, 'pending']]) {
-    const { store, asin, status, run, input } = await groupFixture(t);
+test('only clear and brand-only allow the following same-child catalog before spec', async (t) => {
+  const restriction = (message) => ({ restrictions: [{ reasons: [{ reasonCode: 'NOT_ELIGIBLE', message }] }] });
+  for (const [body, expected, eligible] of [[{ restrictions: [] }, 'clear', true],
+    [restriction('This brand is restricted'), 'brand_only', true], [{ dataStatus: 'NO_DATA' }, 'no_result', false],
+    [restriction('This product has other listing limitations'), 'pending', false]]) {
+    const { store, asin, status, run, task, catalog, input } = await groupFixture(t, 5, 1, 'D', true);
     const request = accessRead(asin);
-    const [row] = await run(input(request), async () => ({
-      supports: () => true, validate() {}, close() {}, callTool: () => response(body, request.params.parameters),
+    const sent = [];
+    const [row, second] = await run(input(request, catalog), async () => ({
+      supports: () => true, validate() {}, close() {}, callTool(tool, params) {
+        sent.push(params.endpoint);
+        return response(sent.length === 1 ? body : { dataStatus: 'NO_DATA' }, params.parameters);
+      },
     }));
+    assert.equal(sent.length, eligible ? 2 : 1);
+    assert.equal(second.status, eligible ? 'reuse' : 'not_sent');
+    assert.deepEqual(task(asin).catalog, eligible ? { id: second.id, status: 'unknown' } : undefined);
     assert.equal(row.access, expected);
     assert.equal(spReadStatus(store.db, row.id), 'completed');
     assert.deepEqual(lookup(store.db, { day, ...request }), { status: 'reuse', id: row.id });
     assert.equal(status().failure, undefined);
   }
+});
+
+const side = { value: 20, unit: 'cm' };
+const trayBox = {
+  item_package_dimensions: [{ length: side, width: side, height: side }],
+  item_package_weight: [{ value: 2.5, unit: 'kg' }], item_weight: [{ value: 2610, unit: 'g' }],
+};
+
+test('a same-group package conflict stops only uncommitted reads on that case', async t => {
+  for (const at of ['connect', 'queue', 'sent']) {
+    const { store, asin, second, input, run, task, status, history, catalog } = await groupFixture(t, 5, 2, 'D');
+    const gate = Promise.withResolvers(), sent = [];
+    const job = run(input(history(asin), catalog, history(second)), async (_, [provider]) => {
+      if (provider === 'sellersprite' && at === 'connect') await gate.promise;
+      return { supports: () => true, validate() {}, close() {}, async callTool(tool, params, { beforeSend }) {
+        if (at === 'queue' && params.asin === asin) await gate.promise;
+        beforeSend();
+        if (provider === 'sp_api') return { asin, attributes: trayBox };
+        sent.push(params.asin);
+        if (at === 'sent' && params.asin === asin) await gate.promise;
+        return { ...params, billing: { chargedUnits: 1 } };
+      } };
+    });
+    await new Promise(setImmediate);
+    const next = task(asin).next;
+    gate.resolve();
+    const rows = await job;
+    assert.equal(next, 'check_package');
+    assert.deepEqual(rows.map(r => r.status), [at === 'sent' ? 'reuse' : 'not_sent', 'reuse', 'reuse']);
+    assert.equal(!!rows[0].id, at !== 'connect');
+    assert.deepEqual(sent, at === 'sent' ? [asin, second] : [second]);
+    assert.equal(pending(store.db).sellersprite.net, 5 - sent.length);
+    assert.deepEqual([status().action, status().pendingRequests.length], ['advance', 0]);
+  }
+});
+
+test('a package contradiction follows the actual set, holds only this case and releases on measured evidence', async t => {
+  const { db, store, asin, second, input, run, catalog, status, task, act, history, demand } = await groupFixture(t, 5, 2, 'D', true);
+  const answer = data => act('answer', { asin, answer: { id: task(asin).id, question: task(asin).question, ...data } });
+  const sent = [];
+  const read = (...items) => run(input(...items), async () => ({
+    supports: () => true, validate() {}, close() {}, callTool(tool, params, { beforeSend }) {
+      beforeSend();
+      sent.push(tool);
+      if (tool !== catalog.tool) return { ...params, billing: { chargedUnits: 1 } };
+      if (params.endpoint === catalog.params.endpoint) return { asin, attributes: { ...trayBox, number_of_items: [{ value: 5 }] } };
+      return { restrictions: [{ reasons: [{ reasonCode: 'NOT_ELIGIBLE', message: 'This product has other listing limitations' }] }] };
+    },
+  }));
+  const [access, early] = await read(accessRead(asin), catalog);
+  assert.equal(early.status, 'not_sent');
+  const listing = { id: access.id, status: 'own_label', reason: 'existing listing only' };
+  answer({ ...traySpec, listing });
+  const [original] = await read(catalog);
+  assert.equal(task(asin).catalog.status, 'unknown'); // the one-piece assumption does not match
+  answer({ correct: 'spec', reason: 'four trays plus one rack' });
+  assert.equal(task(asin).next, 'check_access');
+  assert.deepEqual(task(asin).catalog.items, [5]);
+  answer({ ...traySpec, listing, components: [{ id: 'tray', perSet: 4 }, { id: 'rack', perSet: 1 }],
+    catalogCounts: { items: 5, reason: 'rack included' } });
+  assert.equal(task(asin).next, 'check_package');
+  assert.partialDeepStrictEqual(task(asin).catalog, { id: original.id, packageEvidence: { id: original.id },
+    weightConflict: { packageKg: 2.5, itemKg: 2.61, displayMatch: false } });
+  const b = task(second);
+  act('answer', { asin: second, answer: { id: b.id, question: b.question, ...traySpec } });
+  const results = await read(history(asin), demand, history(second), catalog);
+  assert.deepEqual(results.map(r => r.status), ['not_sent', 'not_sent', 'reuse', 'reuse']);
+  assert.equal(results[3].id, original.id);
+  assert.equal(status().pendingRequests.length, 0);
+  const addresses = 'US pack';
+  act('wait', { asin, reason: 'net exceeds carton', resumeWhen: addresses });
+  const change = { addresses, kind: 'supports', tool: catalog.tool, id: original.id, quote: '2610', reason: 'same original' };
+  assert.throws(() => act('resume', { asin, change }), /同一依据/);
+  act('resume', { asin, change: { kind: 'correction', reference: 'sample A', quote: 'carton', reason: 'measured', addresses } });
+  assert.equal(task(asin).next, 'check_package');
+  const sample = { asin, source: 'owner_confirmed_sample', cm: [20, 20, 20], kg: 2.8, evidence: 'sample A' };
+  const measured = version => answer({ correct: 'pricing', reason: 'measured carton', terms: { package: { ...sample, version } } });
+  for (const version of [undefined, 1]) assert.throws(() => measured(version), /实测/);
+  measured(2);
+  assert.equal(task(asin).catalog.weightConflict, undefined);
+  assert.equal((await read(history(asin)))[0].status, 'reuse');
+  assert.equal(get(db, task(asin).id).terms.catalog, original.id);
+  assert.deepEqual(sent, [catalog.tool, catalog.tool, 'keepa_trend', 'keepa_trend']);
 });
 
 test('two independent failures keep the first verified pause in either return order', async (t) => {
@@ -1417,34 +1510,6 @@ test('a nested meter cannot hide a charge. A new ambiguous bill persists a batch
   assert.equal(pending(store.db).held, 1);
   await assert.rejects(read);
   assert.equal(calls, 1);
-});
-
-test('the single-item catalog control records the actual API version and attributes on the shared schema', async (t) => {
-  const store = await setup(t);
-  const asin = 'B000000001';
-  const params = {
-    region: 'NA',
-    endpoint: 'catalogItems_getCatalogItem',
-    parameters: { asin, marketplaceIds: ['ATVPDKIKX0DER'], includedData: ['dimensions'] },
-  };
-  const client = {
-    supports: () => true,
-    validate: () => {},
-    callTool: async (tool, input) => {
-      assert.equal(tool, 'sp_api_read_only');
-      assert.deepEqual(input.parameters.includedData, ['attributes']);
-      return { asin, attributes: {} };
-    },
-  };
-  const saved = await readForStep(store, client, { provider: 'sp_api', tool: 'sp_api_read_only', params }, permit, {
-    step: 'sourcing',
-    asOf: day,
-    asin,
-  });
-  assert.equal(
-    store.db.prepare('SELECT tool_version version FROM api_request_ledger WHERE rowid=?').get(saved.id).version,
-    '2020-12-01'
-  );
 });
 
 test('跨日仅在选中后刷新同一子体，先登记后取数，旧版、错款和中断重发都被拦住', async (t) => {

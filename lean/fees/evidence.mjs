@@ -1,6 +1,7 @@
 import { digest, evidencePages, receipt } from '../receipts.mjs';
 import {
   catalogPackage,
+  collectCatalogItemNodes,
   measuredMass,
   metric,
   newListingRestriction,
@@ -112,6 +113,54 @@ export function validPackage(pkg, asin) {
   return pkg.asin === asin && ['sp_api_catalog', 'amazon_listing'].includes(pkg.source);
 }
 
+// Compare the normalized request, including when the receipt is reused.
+export function isUnitCatalog(params, asin) {
+  if (params?.endpoint !== 'catalogItems_getCatalogItem' || params.region !== 'NA' || params.method !== 'GET') return false;
+  // Only the ledger adds this field. The wire request uses marketplaceIds.
+  const { marketplace = 'US', parameters: p, ...operation } = params;
+  const fields = p?.includedData ?? [];
+  return marketplace === 'US' && p?.asin === asin && Array.isArray(p.marketplaceIds) &&
+    p.marketplaceIds.length === 1 && p.marketplaceIds[0] === US && Array.isArray(fields) &&
+    fields.every(k => ['attributes', 'dimensions', 'summaries'].includes(k)) &&
+    Object.keys(p).every(k => ['asin', 'marketplaceIds', 'includedData'].includes(k)) &&
+    Object.keys(operation).every(k => ['region', 'endpoint', 'method'].includes(k));
+}
+
+// Use only the child and site already checked by catalogPackage.
+function catalogFields(body, asin) {
+  const node = collectCatalogItemNodes(body).find(n => n.asin === asin);
+  const us = r => {
+    const site = r?.marketplace_id ?? r?.marketplaceId;
+    return r && (!site || site === US);
+  };
+  const attributes = node.attributes ?? {};
+  const summaries = (node.summaries ?? []).filter(us);
+  const values = key => many(attributes[key]).filter(us).map(r => r.value).filter(v => v != null);
+  const summary = key => summaries.map(r => r[key]).filter(v => v != null);
+  return {
+    values, items: values('number_of_items'),
+    packages: [...values('item_package_quantity'), ...summary('packageQuantity')],
+    size: [...values('size'), ...summary('size')], units: many(attributes.unit_count).filter(us),
+  };
+}
+
+// A bonus, a mixed kit and a single outer box can all have different counts.
+export function catalogDetails(db, state, id) {
+  const { ref, body } = amazon(db, id, state.asin, 'catalogItems_getCatalogItem');
+  if (ref.day !== state.asOf || body.dataStatus === 'NO_DATA') return;
+  catalogPackage(body, state.asin, ref);
+  const { items, packages, size, units, values } = catalogFields(body, state.asin);
+  if (size.some(s => !sizeMatches(state.asin, state.target.sku, s))) return { id, size, status: 'size_mismatch' };
+  const details = { id, items, packages };
+  if (size.length) details.size = size;
+  if (units.length) details.unit_count = units.map(r => ({ value: r.value, unit: r.type?.value }));
+  for (const key of ['item_name', 'number_of_pieces', 'included_components', 'bullet_point']) {
+    const rows = values(key);
+    if (rows.length) details[key] = rows;
+  }
+  return details;
+}
+
 function retailCounts(state) {
   const { components = [], catalogCounts } = state?.spec ?? {};
   if (!catalogCounts) {
@@ -120,8 +169,9 @@ function retailCounts(state) {
   }
   const { items, packages, reason, text } = catalogCounts;
   const positiveCount = (value) => Number.isSafeInteger(value) && value > 0;
+  const packageOnly = items == null && components.length > 1 && packages != null;
   if (
-    !positiveCount(items) ||
+    (!packageOnly && !positiveCount(items)) ||
     (packages != null && !positiveCount(packages)) ||
     !nonemptyStr(reason) ||
     !nonemptyStr(text) ||
@@ -131,7 +181,7 @@ function retailCounts(state) {
   return { items, packages };
 }
 
-function ownerMeasurement(sample, asin, version) {
+export function ownerMeasurement(sample, asin, version) {
   if ((sample.version != null && version != null && sample.version !== version) || !validPackage(sample, asin))
     throw Error('主人实测缺少同款包装、单位或原件依据');
   const { source, cm, kg, evidence } = sample;
@@ -159,7 +209,12 @@ function retailPackage(db, input, state, refs) {
     if (request.includedData && !request.includedData.some((k) => k === 'dimensions' || k === 'attributes'))
       throw Error('未请求包装字段');
     refs.set(ref.id, ref);
-    return catalogPackage(body, child, ref, expected);
+    const record = catalogPackage(body, child, ref, expected);
+    if (expected.items == null && expected.packages != null) {
+      const { items, packages } = catalogFields(body, child);
+      if (items.length || !packages.length) return { mismatch: true };
+    }
+    return record;
   }
 
   const primary = readCatalog(asin, catalog);
@@ -204,6 +259,33 @@ function retailPackage(db, input, state, refs) {
   if (!peers.length) return { package: null };
   const peer = readCatalog(packageAsin, peerCatalog);
   return peer.mismatch ? { package: null } : selected(peer, peers, choice);
+}
+
+export function unitRequest(asin) {
+  const parameters = { asin, marketplaceIds: [US], includedData: ['attributes', 'summaries'] };
+  return { provider: 'sp_api', tool: 'sp_api_read_only',
+    params: { region: 'NA', method: 'GET', endpoint: 'catalogItems_getCatalogItem', parameters } };
+}
+
+// Before spending on pricing, only a contradiction independent of fees
+// and display precision is decisive. Final costing still checks both.
+export function unitStatus(db, state) {
+  if (!state || state.frozen || state.superseded) return;
+  if (state.step === 'spec' && !state.reads?.some(r => r.catalog) && (!state.access || listingAllowed(state.access)))
+    return { request: unitRequest(state.asin) };
+  if (!state.terms?.catalog || !['pricing', 'sourcing'].includes(state.step)) return state.catalog;
+  const details = state.catalog ?? { id: state.terms.catalog };
+  const refs = new Map();
+  try {
+    const { package: pkg, weightConflict } = retailPackage(db, { ...state.terms, asin: state.asin }, state, refs);
+    if (weightConflict?.displayMatch === false)
+      return { ...details, weightConflict, packageEvidence: pkg.evidence, refs: [...refs.values()] };
+    if (pkg) return details;
+  } catch {
+    // A disputed projection cannot block status, corrections or other cases.
+    // Costing still requires the original, including every referenced page.
+  }
+  return { ...details, status: 'unknown' };
 }
 
 function feeFacts(db, asin, id) {

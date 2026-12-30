@@ -6,7 +6,7 @@ import { historyOpened, pricesChanged } from './prices.mjs';
 import { attachPages, choose, marketPages, comparisonRows, needsAllNewCheck, resolveComparisons, reprice } from './comparison.mjs';
 import { investigate, research, assessListing } from './assessment.mjs';
 import { context, audit } from './review.mjs';
-import { listingAllowed, restrictionFacts } from './fees/evidence.mjs';
+import { catalogDetails, isUnitCatalog, listingAllowed, ownerMeasurement, restrictionFacts } from './fees/evidence.mjs';
 import { evidenceDay } from '../src/utils/dates.mjs';
 
 export const localRoot = resolve(import.meta.dirname, '../.local/lean');
@@ -61,6 +61,8 @@ function required(text) {
   return text;
 }
 
+const specQuestion = '按美站实物逐项填 perSet，分清件数和包装数。有目录计数的混合套装或不同口径用 catalogCounts 说明';
+
 export function begin(db, ledger, { asin, pages = [], version = 1, origin }) {
   if (!/^[A-Z0-9]{10}$/.test(asin) || !Number.isSafeInteger(version) || version < 1) throw Error('无效子体或规格版本');
   if (!Array.isArray(pages) || pages.length > 2) throw Error('普通首页先用一至两个有出处的产品词');
@@ -83,7 +85,7 @@ export function begin(db, ledger, { asin, pages = [], version = 1, origin }) {
     asOf: discovery?.ref.day ?? originals[0].ref.day,
     pages: originals.map((page) => page.ref),
     target,
-    missing: ['核准美站零售套装，按每套中各组件的实含数量填 perSet，另核包装数'],
+    missing: [specQuestion],
     delivered: false,
   };
   const prior = get(db, id);
@@ -104,9 +106,19 @@ export function get(db, id, ledger) {
   if ((extra && ['completed', 'failed', 'not_sent'].includes(readStatus(ledger, extra.id, 'sif'))) || pricesChanged(ledger, state))
     state = updatedPrices(ledger, state);
   if (state.reads?.length) {
-    const settled = ledger.prepare(`SELECT rowid id,status,payload_sha256 hash,billing_status billing
+    const settled = ledger.prepare(`SELECT rowid id,status,payload_sha256 hash,billing_status billing,
+      CASE WHEN tool_name='sp_api_read_only' AND json_valid(normalized_params_json) THEN normalized_params_json END params
       FROM api_request_ledger WHERE rowid=? AND status NOT IN ('reserved','in_flight')`);
-    const rows = state.reads.map((entry) => settled.get(entry.id)).filter(Boolean);
+    const rows = [];
+    for (const entry of state.reads) {
+      const row = settled.get(entry.id);
+      if (!row) continue;
+      const { params, ...identity } = row;
+      rows.push(identity);
+      // An exact reuse adds no new read. Recover its role from the same ledger row.
+      if (params && !entry.catalog && !entry.restrictions && isUnitCatalog(JSON.parse(params), state.asin))
+        entry.catalog = true;
+    }
     if (rows.length) Object.defineProperty(state, 'settled', { value: digest(rows) });
     const access = state.reads.findLast((e) => e.restrictions && rows.some((r) => r.id === e.id));
     if (access) {
@@ -119,6 +131,17 @@ export function get(db, id, ledger) {
         const status = spReadStatus(ledger, access.id);
         state.access = { status: status === 'completed' ? 'held' : status, receipt: access.id };
       }
+    }
+    const catalog = state.reads.findLast(e => e.catalog && rows.some(r => r.id === e.id && r.status === 'completed'));
+    if (catalog && !state.terms?.catalog && ['spec', 'pricing', 'sourcing'].includes(state.step)) {
+      let details;
+      try {
+        details = catalogDetails(ledger, state, catalog.id);
+        if (details && !details.status) state.terms = { ...state.terms, catalog: catalog.id };
+      } catch {
+        // The shared stop check owns failed receipts. Keep status readable.
+      }
+      Object.defineProperty(state, 'catalog', { value: details ?? { id: catalog.id, status: 'unknown' } });
     }
   }
   return state;
@@ -192,6 +215,10 @@ function step(state, answer, ledger, root) {
     const access = restrictionFacts(ledger, state.asin, id, state.asOf) ?? { status: 'no_result' };
     state = { ...state, access, terms: { ...state.terms, restrictions: id } };
   }
+  if (['spec', 'pricing'].includes(state.step) && answer.terms?.package?.source === 'owner_confirmed_sample') {
+    const sample = ownerMeasurement(answer.terms.package, state.asin, state.version);
+    state = { ...state, terms: { ...state.terms, package: sample } };
+  }
   if (answer.listing) {
     if (!['spec', 'pricing'].includes(state.step) || state.prices || answer.correct || answer.reuse)
       throw Error('在本版定价前核实准入');
@@ -212,10 +239,8 @@ function step(state, answer, ledger, root) {
     state = { ...state, step: 'pricing' };
   }
   const result = advance(state, answer, ledger, root);
-  if (state.access) {
-    result.access = state.access;
-    result.terms ??= state.terms;
-  }
+  if (state.access) result.access = state.access;
+  if (state.terms) result.terms ??= state.terms;
   return result;
 }
 
@@ -343,6 +368,10 @@ export function submit(db, ledger, answer, root = localRoot, batch = null, at = 
   const previous = db.prepare('SELECT decision_hash FROM answers WHERE question=?').get(answer.question);
   if (previous?.decision_hash === digest(answer)) return state.superseded ? get(db, state.superseded) : state;
   if (!answer.question || current(state).question !== answer.question || previous) throw Error('问题已变更');
+  // A fresh measurement must name its set. Reading an older answer supplies no new evidence.
+  const sample = answer.terms?.package;
+  if (sample?.source === 'owner_confirmed_sample' && sample.version !== state.version)
+    throw Error('主人实测必须明确对应当前规格版本');
   const replace = answer.correct === 'spec';
   if (replace && (!state.spec || !required(answer.reason))) throw Error('须说明换套装原因');
   // Keep one answer per question. The original factual inputs of the same
@@ -392,7 +421,7 @@ export function submit(db, ledger, answer, root = localRoot, batch = null, at = 
         origin: state.origin,
         otherOrigins: state.otherOrigins,
         target: state.target,
-        missing: ['核准新零售套装'],
+        missing: [specQuestion],
         delivered: false,
         previous: state.id,
         priceRetry: state.priceRetry,

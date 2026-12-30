@@ -25,6 +25,7 @@ import {
   semantics,
   purchase,
 } from './pool.mjs';
+import { unitStatus } from './fees/evidence.mjs';
 import { spending } from './timing.mjs';
 import { eligible, collect, publish, report, register } from './delivery.mjs';
 import { classify, readDecision, planOffers, receivedOffers } from './luna.mjs';
@@ -280,10 +281,13 @@ export function schedule(batch, db, at, projected, pauses = [], reads = [], ledg
     const refresh = !card && !originIds(batch.list.items[asin], batch.asOf).length &&
       !reads.some((r) => r.asin === asin && r.step === 'refresh' && r.status === 'completed');
     const step = card?.step ?? (refresh ? 'refresh' : 'identify');
+    const catalog = unitStatus(ledger, card);
     tasks.push({
       asin,
       step,
-      canTake: step === 'sourcing' && accessReady(card) && !batch.browser,
+      ...(['spec', 'sourcing'].includes(step) && { title: card.target.title, sku: card.target.sku }),
+      catalog,
+      canTake: step === 'sourcing' && accessReady(card) && !catalog?.weightConflict && !batch.browser,
       access: card?.access?.status,
       question: card ? current(card).question : refresh ? refreshKey(batch, member) : question(batch),
       request: refresh ? refreshTarget(asin) : undefined,
@@ -299,7 +303,7 @@ export function schedule(batch, db, at, projected, pauses = [], reads = [], ledg
       evidence: member.sources,
       spec: card?.spec,
       next: card && !accessReady(card) ? (card.access?.status === 'prohibited' ? 'stop_prohibited' : 'check_access') :
-        card?.supply?.action,
+        catalog?.weightConflict ? 'check_package' : card?.supply?.action,
       offerPages: card?.offerPages?.map(({ key, rows }) => ({
         key, seen: rows.length, loaded: rows.filter((r) => r.loaded === true).length,
         unknown: rows.filter((r) => r.loaded == null).length,
@@ -797,8 +801,9 @@ function changedEvidence(batch, item, change, ledger, root) {
   return { addresses: change.addresses, reason: change.reason, kind: change.kind, quote: change.quote, ref };
 }
 
-function defer(batch, member, item, reason, resumeWhen, card) {
-  const originals = [card?.prices?.target?.ref, card?.facts?.restriction?.evidence, card?.facts?.package?.evidence];
+function defer(batch, member, item, reason, resumeWhen, card, catalog) {
+  const originals = [card?.prices?.target?.ref, card?.access?.evidence, card?.facts?.restriction?.evidence,
+    card?.facts?.package?.evidence, ...(card?.facts?.packageRefs ?? []), ...(catalog?.refs ?? [])];
   item.status = 'blocked';
   item.previous = {
     batch: batch.id, id: member.id, reason, resumeWhen,
@@ -1202,7 +1207,7 @@ function advance(batch, input, db, ledger, plan, projected, at, root, grant) {
         member.wait = reason;
         member.resumeWhen = input.resumeWhen;
         member.withdrawn = op === 'withdraw';
-        defer(batch, member, item, reason, input.resumeWhen, state);
+        defer(batch, member, item, reason, input.resumeWhen, state, plan.tasks.find(t => t.asin === asin)?.catalog);
       }
     } else if (op === 'resume' || op === 'restore') {
       check(member.wait && plan.slots > 0, '未暂缓或尚无空位');

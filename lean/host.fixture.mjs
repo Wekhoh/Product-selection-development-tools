@@ -81,23 +81,57 @@ if (!import.meta.main || process.argv[2] === 'review') {
   const query = (plan, ...requests) => ({ question: plan.question,
     items: requests.map((request) => ({ asin, cardQuestion: plan.tasks[0].question, request })) });
   const typo = api({ ...access, marketplace: 'US' });
-  const one = await step('read', { ...query(ready, typo).items[0], question: ready.question });
+  const single = (p, request) => step('read', { question: p.question, ...query(p, request).items[0] });
+  const catalog = (id, extra) => api({ region: 'NA', endpoint: 'catalogItems_getCatalogItem',
+    parameters: { asin: id, marketplaceIds: ['ATVPDKIKX0DER'], ...extra } });
+  const target = ready.tasks[0].catalog.request;
+  assert.equal(ready.tasks[0].title, 'tray');
+  const one = await single(ready, typo);
   assert.equal(one.status, 'not_sent');
-  const [invalid, allowed] = await step('reads', query(ready, typo, api(access)));
+  assert.equal((await single(ready, target)).status, 'not_sent');
+  const contents = 'tray with a removable rack';
+  globalThis.connect = async ([provider]) => ({
+    supports: () => true, close() {},
+    validate(spec) { assert.equal(spec.tool_version, '2020-12-01'); },
+    callTool(tool, params, { beforeSend }) {
+      beforeSend();
+      assert.equal(provider, 'sp_api');
+      assert.equal(tool, 'sp_api_read_only');
+      assert.deepEqual(params.parameters.includedData, ['attributes', 'summaries']);
+      assert.equal(params.parameters.asin, asin);
+      return { asin, summaries: null, attributes: { number_of_items: [{ value: 2 }], item_package_quantity: [{ value: 1 }],
+        unit_count: [{ value: 1, type: { value: 'Count' } }], included_components: [{ value: 'one tray' }],
+        bullet_point: [{ value: contents }, { value: 'other market', marketplace_id: 'OTHER' }] } };
+    },
+  });
+  const lower = catalog(asin.toLowerCase(), { includedData: target.params.parameters.includedData });
+  const [invalid, allowed, savedCatalog] = await step('reads', query(ready, typo, api(access), lower));
+  delete globalThis.connect;
   assert.equal(invalid.reason, one.reason);
   assert.equal(invalid.id, undefined);
   assert.equal(allowed.access, 'clear');
   const spec = await step('status');
+  assert.equal(savedCatalog.status, 'reuse');
+  const unit = spec.tasks[0].catalog;
+  assert.equal(unit.id, savedCatalog.id);
+  assert.deepEqual([unit.items, unit.packages, unit.unit_count, unit.included_components, unit.bullet_point],
+    [[2], [1], [{ value: 1, unit: 'Count' }], ['one tray'], [contents]]);
+  assert.equal((await single(spec, target)).id, savedCatalog.id);
+  await assert.rejects(single(ready, target), /问题/);
+  for (const other of [catalog(peer), catalog(asin, { marketplaceIds: ['ATVPDKIKX0DER','OTHER'] }),
+    catalog(asin, { identifiers: [peer] }), api({ ...target.params, region: 'EU' })])
+    await assert.rejects(single(spec, other), /当前步骤/);
   const identified = await step('answer', { asin, question: spec.question, answer: {
     id: spec.tasks[0].id, question: spec.tasks[0].question, text: 'tray', description: 'tray',
     buyerNeed: 'carry drinks', core: 'tray with rim',
-    components: [{ id: 'tray', perSet: 1 }], reason: 'one',
+    components: [{ id: 'tray', perSet: 1 }, { id: 'rack', perSet: 1 }], reason: 'one kit',
+    catalogCounts: { items: 2, packages: 1, reason: contents },
   } });
   const history = (asin) => ({ provider: 'sellersprite', tool: 'keepa_trend', params: { asin, marketplace: 'US' } });
   const demand = (categoryId) => ({ provider: 'sellersprite', tool: 'category_demand_report',
     params: { categoryId, days: 365, marketplace: 'US' } });
-  const single = (p, request) => step('read', { asin, question: p.question, cardQuestion: p.tasks[0].question, request });
-  // No transport yet. Neither a young target nor a return report can reserve a point here.
+  // Transport is absent. Reuse the same catalog and leave premature paid calls unsent.
+  assert.equal((await single(identified, catalog(asin, { includedData: ['dimensions'] }))).id, savedCatalog.id);
   assert.equal((await single(identified, history(asin))).status, 'not_sent');
   const pageQuery = (desc = true, cursor = 0) => ({ provider: 'sellersprite', tool: 'asin_list',
     params: { keyword: 'tray', page: { size: 100, cursor }, orderField: 'total_units', desc } });
@@ -134,8 +168,6 @@ if (!import.meta.main || process.argv[2] === 'review') {
   assert.equal(plan.tasks[0].step, 'sourcing');
   assert.equal((await single(plan, history(peer))).id, pair[1].id);
   assert.equal(histories, 2);
-  const catalog = (id) => api({ region: 'NA', endpoint: 'catalogItems_getCatalogItem',
-    parameters: { asin: id, marketplaceIds: ['ATVPDKIKX0DER'] } });
   const opens = [], sends = [], closes = [];
   let fail = false, available = Promise.withResolvers(), drain = Promise.withResolvers();
   globalThis.connect = async ([provider]) => {
@@ -157,9 +189,8 @@ if (!import.meta.main || process.argv[2] === 'review') {
       },
     };
   };
-  const malformed = catalog(asin);
-  malformed.params.parameters.includedData = 'dimensions';
-  const requests = [demand('12:34'), catalog(asin), demand('12:35'), demand('12:34'),
+  const malformed = catalog(asin, { includedData: 'dimensions' });
+  const requests = [demand('12:34'), catalog(peer), demand('12:35'), demand('12:34'),
     malformed, demand('12'), catalog([asin]), { ...demand('12:34'), provider: 'sif' },
     { provider: 'sellersprite', tool: 'asin_list', params: { keyword: 'tray', page: { size: '100' } } }];
   await assert.rejects(step('reads', query(plan, pageQuery())), /当前步骤/);
@@ -213,13 +244,15 @@ if (!import.meta.main || process.argv[2] === 'review') {
   assert.equal(closed.aborted.receipt, receipt);
   const usage = closed.aborted.spending;
   assert.partialDeepStrictEqual(usage.sellersprite, { attempts: 5, known: 5, reused: 1, discovery: 0 });
-  assert.partialDeepStrictEqual(usage.sp_api, { attempts: 2, failed: 1, completed: 1, reused: 1 });
+  assert.partialDeepStrictEqual(usage.sp_api, { attempts: 3, failed: 1, completed: 2, reused: 1 });
   await assert.rejects(step('close', { question: closed.question, reason: 'bypass' }), /中止/);
   await assert.rejects(step('start', {}, { ...next, check: () => false }), /授权/);
   using db = new DatabaseSync(progress);
   const original = () => db.prepare("SELECT state FROM rehearsals WHERE id='host'").get().state;
   const frozen = original();
-  assert.equal(JSON.parse(frozen).spans.filter((s) => s.kind === 'api').length, 7);
+  assert.equal(JSON.parse(frozen).spans.filter((s) => s.kind === 'api').length, 8);
+  using log = new DatabaseSync(ledger, { readOnly: true });
+  assert.equal(log.prepare('SELECT tool_version v FROM api_request_ledger WHERE rowid=?').get(unit.id).v, '2020-12-01');
   assert.equal(db.prepare('SELECT count(*) n FROM rehearsals').get().n, 1);
   assert.partialDeepStrictEqual(await step('start', {}, next), {
     batch: 'next', action: 'compare', tasks: [], reads: 0, choices: [{ row: { asin } }],
